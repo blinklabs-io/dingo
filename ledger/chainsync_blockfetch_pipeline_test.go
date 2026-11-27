@@ -1067,3 +1067,86 @@ func requireBlockfetchReservationOpen(t *testing.T, done chan struct{}) {
 	default:
 	}
 }
+
+// TestBlockfetchPrefetchFinishedBeforeDispatchReturnsKeepsNextBatch covers a
+// pre-queued request whose terminal event the ledger handles before its own
+// dispatch returns: the active batch ends while the dispatch is outside the
+// mutex, and the peer answers the pre-queued range at once. Nothing of that
+// request is left outstanding, so the discard latch must stay clear; armed, it
+// drops the next batch dispatched on the connection instead.
+func TestBlockfetchPrefetchFinishedBeforeDispatchReturnsKeepsNextBatch(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	testChain, _ := buildDeepCatchupChain(t, BlockfetchBatchSize+50)
+	connId := testChainsyncConnId(6309, 3001)
+
+	var ls *LedgerState
+	var requestCount uint64
+	var interleaveErr error
+	ls = &LedgerState{
+		chain: testChain,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			BlockfetchRequestRangeFunc: func(
+				gotConnId ouroboros.ConnectionId,
+				_ ocommon.Point,
+				_ ocommon.Point,
+			) (uint64, error) {
+				requestCount++
+				if requestCount == 2 {
+					// The pre-queued dispatch is outside the mutex: the
+					// active batch ends, then both requests' BatchDone
+					// events arrive in send order.
+					ls.chainsyncBlockfetchMutex.Lock()
+					ls.blockfetchRequestRangeCleanup()
+					for _, requestId := range []uint64{1, 2} {
+						if err := ls.handleEventBlockfetchBatchDone(
+							BlockfetchEvent{
+								ConnectionId: gotConnId,
+								BatchDone:    true,
+								RequestId:    requestId,
+							},
+							nil,
+						); err != nil && interleaveErr == nil {
+							interleaveErr = err
+						}
+					}
+					ls.chainsyncBlockfetchMutex.Unlock()
+				}
+				return requestCount, nil
+			},
+		},
+	}
+	ls.publishSnapshotsLocked()
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	err := ls.startQueuedBlockfetchLocked(connId, nil)
+	ls.chainsyncBlockfetchMutex.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, interleaveErr)
+	require.Equal(t, uint64(2), requestCount)
+
+	// The next batch on the same connection sends request 3.
+	ls.chainsyncBlockfetchMutex.Lock()
+	err = ls.startQueuedBlockfetchLocked(connId, nil)
+	nextBatchCurrent := ls.blockfetchEventCurrent(BlockfetchEvent{
+		ConnectionId: connId,
+		RequestId:    3,
+	})
+	ls.chainsyncBlockfetchMutex.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), requestCount)
+	assert.True(
+		t,
+		nextBatchCurrent,
+		"the next batch's own blocks must be accepted, not discarded for a "+
+			"request that had already finished",
+	)
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	ls.blockfetchRequestRangeCleanup()
+	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
+	ls.chainsyncBlockfetchMutex.Unlock()
+}
