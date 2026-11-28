@@ -246,6 +246,11 @@ func seedMaterializedLiveOutput(
 	require.Equal(t, output, entry, "PruneBlock materialized the output")
 }
 
+// datumRowUpsert seeds a datum row that an output of the fixture already named,
+// which holds an unrevealed row for the hash.
+const datumRowUpsert = "ON CONFLICT (hash) DO UPDATE SET " +
+	"raw_datum = excluded.raw_datum, added_slot = excluded.added_slot"
+
 // An output of a block that expired before the migration, whose entry is raw
 // CBOR, holds its payload: the column names the payload by its position inside
 // the live output, and the payload still reads.
@@ -262,7 +267,8 @@ func TestMigratePayloadOffsetsLocatesPayloadInRawLiveOutput(t *testing.T) {
 	}})
 	raw := rawSQLiteMetadataFixture(t, db)
 	_, err := raw.Exec(
-		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 100)",
+		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 100) "+
+			datumRowUpsert,
 		datumHash.Bytes(), datum,
 	)
 	require.NoError(t, err)
@@ -294,7 +300,8 @@ func TestMigratePayloadOffsetsResolvesAnOrphanThroughALiveOutput(t *testing.T) {
 	// transaction that produced the live output is the canonical carrier.
 	raw := rawSQLiteMetadataFixture(t, db)
 	_, err := raw.Exec(
-		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 999)",
+		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 999) "+
+			datumRowUpsert,
 		datumHash.Bytes(), datum,
 	)
 	require.NoError(t, err)
@@ -365,7 +372,8 @@ func TestMigratePayloadOffsetsRelocatesAnExpiredRowToALaterLiveOutput(
 
 	raw := rawSQLiteMetadataFixture(t, db)
 	_, err = raw.Exec(
-		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 100)",
+		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 100) "+
+			datumRowUpsert,
 		datumHash.Bytes(), datum,
 	)
 	require.NoError(t, err)

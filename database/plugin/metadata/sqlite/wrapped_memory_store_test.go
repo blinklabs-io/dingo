@@ -64,16 +64,17 @@ func TestWrappedInMemoryStoreMigratesItself(t *testing.T) {
 				"wrapped store was restored from the template",
 			)
 
-			var complete int
-			var highest int64
+			// Stable versions do not rise along the chain, so the last
+			// migration is found by its version and not as the maximum.
+			var complete, last int
 			require.NoError(t, writeDB.QueryRowContext(
 				t.Context(),
-				"SELECT COUNT(*), COALESCE(MAX(version), 0) "+
+				"SELECT COUNT(*), COALESCE(SUM(version = ?), 0) "+
 					"FROM schema_migrations WHERE phase = ?",
-				string(migrations.PhaseComplete),
-			).Scan(&complete, &highest))
+				target, string(migrations.PhaseComplete),
+			).Scan(&complete, &last))
 			require.Equal(t, len(registry), complete)
-			require.Equal(t, target, highest,
+			require.Equal(t, 1, last,
 				"schema not migrated to version "+strconv.FormatInt(target, 10))
 		})
 	}
