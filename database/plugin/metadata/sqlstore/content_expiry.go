@@ -110,7 +110,9 @@ func (s *Store) PrepareBlockExpiry(
 // expired-payload marker naming the newest one. Otherwise no canonical
 // transaction carries the row and it is deleted, so the same transaction
 // applied in a replacement block writes it afresh instead of leaving it
-// naming a body that is released later.
+// naming a body that is released later. A datum a live output still names by
+// id is reverted to an unrevealed row instead, which the replacement block's
+// reveal fills in place.
 func (s *Store) rollbackContentRows(
 	ctx context.Context,
 	db queryer,
@@ -136,11 +138,33 @@ func (s *Store) rollbackContentRows(
 			if err != nil {
 				return err
 			}
-			if marker == nil {
+			named := false
+			if marker == nil && c.table == "datum" {
+				// An output names its datum by row id. The un-spend of the
+				// abandoned blocks has run, so a live output naming the row
+				// is one of an earlier block.
+				err = db.QueryRowContext(ctx,
+					"SELECT EXISTS (SELECT 1 FROM utxo "+
+						"WHERE datum_id = ? AND deleted_slot = 0)",
+					row.key,
+				).Scan(&named)
+				if err != nil {
+					return err
+				}
+			}
+			switch {
+			case named:
+				// The row reverts to unrevealed, and the replacement
+				// block's reveal fills it in place.
+				_, err = db.ExecContext(ctx, fmt.Sprintf(
+					"UPDATE %s SET %s = ?, %s = 0 WHERE %s = ?",
+					c.table, c.column, c.slot, c.key,
+				), []byte{}, row.key)
+			case marker == nil:
 				_, err = db.ExecContext(ctx, fmt.Sprintf(
 					"DELETE FROM %s WHERE %s = ?", c.table, c.key,
 				), row.key)
-			} else {
+			default:
 				_, err = db.ExecContext(ctx, fmt.Sprintf(
 					"UPDATE %s SET %s = ?, %s = ? WHERE %s = ?",
 					c.table, c.column, c.slot, c.key,
