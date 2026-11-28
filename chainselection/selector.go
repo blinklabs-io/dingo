@@ -5038,8 +5038,7 @@ func (cs *ChainSelector) HandlePeerRollbackEvent(evt event.Event) {
 		cs.mutex.Lock()
 		defer cs.mutex.Unlock()
 		delete(cs.awaiting, e.ConnectionId)
-		delete(cs.pendingPeerTips, e.ConnectionId)
-		delete(cs.pendingPeerTipFrontiers, e.ConnectionId)
+		cs.retirePendingPeerTipsLocked(e.ConnectionId)
 		cs.rollbackEagernessDeliveryLocked(e.ConnectionId, e.Point)
 		if deliveredTip := cs.deliveredPeerTips[e.ConnectionId]; deliveredTip != nil {
 			deliveredTip.ApplyRollback(e.Point, e.Tip)
@@ -5079,6 +5078,26 @@ func (cs *ChainSelector) HandlePeerRollbackEvent(evt event.Event) {
 	}
 }
 
+// retirePendingPeerTipsLocked drops connId's staged candidates for a rollback
+// and marks their admission IDs resolved. The ledger still admits the headers
+// it queued before the rollback and then commits their candidates; an unstaged
+// candidate above committedPeerTips would otherwise fall back to an observed
+// update and make a header the peer abandoned its frontier again. Admission
+// IDs grow with delivery order on a connection, so every candidate staged
+// after the rollback has a higher ID and is unaffected. Must be called with
+// cs.mutex held.
+func (cs *ChainSelector) retirePendingPeerTipsLocked(
+	connId ouroboros.ConnectionId,
+) {
+	for _, candidate := range cs.pendingPeerTips[connId] {
+		if candidate.update.AdmissionID > cs.committedPeerTips[connId] {
+			cs.committedPeerTips[connId] = candidate.update.AdmissionID
+		}
+	}
+	delete(cs.pendingPeerTips, connId)
+	delete(cs.pendingPeerTipFrontiers, connId)
+}
+
 // localPointBlockNumber resolves point's block number on the node's own chain
 // through LocalPointBlockNumber, returning 0 when it is unknown. Must be called
 // without cs.mutex held.
@@ -5116,8 +5135,7 @@ func (cs *ChainSelector) applyRollbackToTrackedPeer(
 		return false
 	}
 	delete(cs.awaiting, e.ConnectionId)
-	delete(cs.pendingPeerTips, e.ConnectionId)
-	delete(cs.pendingPeerTipFrontiers, e.ConnectionId)
+	cs.retirePendingPeerTipsLocked(e.ConnectionId)
 	cs.prunePeerTipRejectionReportsLocked()
 	peerTip.ApplyRollback(e.Point, e.Tip)
 	peerTip.restoreRollbackBlockNumber(e.Point, pointBlock)
