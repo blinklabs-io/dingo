@@ -685,7 +685,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// chainManager and chainsyncState have no Stop/Close method (see
 	// quiesceForLiveLifecycleOp) — they're simply dropped here so
 	// reinitializeStorage starts from a clean slate.
-	n.chainManager = nil
+	n.setChainManager(nil)
 	n.publishChainsyncState(nil)
 
 	// Every component reinitialized below (or, for Truncate, opened
@@ -752,7 +752,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	if err := n.openUtxoSet(); err != nil {
 		return err
 	}
@@ -771,7 +771,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	n.dmqStake.setLedgerState(state)
 	// n.ouroboros is rewired in one place, once every rebuilt dependency
 	// exists; see the NewOuroboros call in reinitializeNetworkingCore.
-	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
+	if err := n.configureChainLedgerRole(); err != nil {
 		return fmt.Errorf(
 			"failed to reconfigure chain security parameter: %w",
 			err,
@@ -1037,6 +1037,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	}
 	ouroborosCfg := n.ouroborosConfig
 	ouroborosCfg.LedgerState = n.ledgerState
+	ouroborosCfg.ChainLedger = newSDKLedgerRole(n.ledgerState)
 	ouroborosCfg.LeiosAnnouncementLedger = n.ledgerState
 	ouroborosCfg.Mempool = n.mempool
 	ouroborosCfg.ChainMempool = n.chainMempool
@@ -1534,14 +1535,7 @@ func (n *Node) Snapshot(
 		defer cleanup()
 	}
 	if stagedIndexer != "" {
-		manifestOpts = append(
-			manifestOpts,
-			lifecycle.WithIndexerBackup(
-				stagedIndexer,
-				indexerMeta.TipSlot,
-				indexerMeta.TipHash,
-			),
-		)
+		manifestOpts = append(manifestOpts, lifecycle.WithIndexerBackup(stagedIndexer, indexerMeta.TipSlot, indexerMeta.TipHash))
 	}
 	manifest, err := lifecycle.SnapshotToCloud(
 		ctx,
@@ -2145,9 +2139,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 		),
 	}
 	if n.hasIndexerDB() && n.config.cfg != nil &&
-		storageadopt.SupportsAPIAdoption(
-			n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider,
-		) {
+		storageadopt.SupportsAPIAdoption(n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider) {
 		restoreStorage.AdoptLegacyAPI = func(ctx context.Context, stagingDir string) error {
 			cfg := *n.config.cfg
 			cfg.StorageMode = "api"
@@ -2157,11 +2149,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			cfg.Plugins.Storage.Blob = n.config.pluginSelections[plugin.CapabilityStorageBlob]
 			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
 			return storageadopt.AdoptStagedAPI(
-				ctx,
-				cfg,
-				n.config.logger,
-				n.config.cardanoNodeConfig,
-				stagingDir,
+				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,
 				bark.ArchiveStore,
 			)
 		}

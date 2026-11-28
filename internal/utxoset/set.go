@@ -53,11 +53,6 @@ type Config struct {
 	// when below one.
 	CheckpointDir  string
 	CheckpointKeep int
-	// RetainRewardRecords keeps the reward records an IndexerDB writer has
-	// not copied past the rollback window, so a writer that lags, or a
-	// database moved to the IndexerDB layout, still finds the credits it has not
-	// applied.
-	RetainRewardRecords bool
 	// MemTableSize is Badger's memtable size in bytes; zero uses
 	// DefaultMemTableSize.
 	MemTableSize int64
@@ -78,12 +73,9 @@ const pruneEvery = 1000
 
 // Set is the live UTxO set in Badger. It implements ledger.UtxoSetWriter.
 type Set struct {
-	// retainRewards loads the reward stake and derived rows of every epoch
-	// rather than the window's, for a reader that copies them.
-	retainRewards bool
-	store         *badgerutxo.Store
-	logger        *slog.Logger
-	m             *metrics
+	store  *badgerutxo.Store
+	logger *slog.Logger
+	m      *metrics
 	// unregister releases the metrics Open registered. A snapshot view
 	// shares them and has none.
 	unregister func()
@@ -266,27 +258,23 @@ func Open(cfg Config) (*Set, error) {
 		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
 		badgerutxo.WithMemTableSize(memTable),
 		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
+		badgerutxo.WithRetention(badgerutxo.Retention{
+			RewardEpochs:   uint64(ledger.RewardInputEpochWindow),
+			SnapshotEpochs: ledgerdb.PoolSnapshotRetentionBackstopEpochs,
+		}),
 	)
 	if err != nil {
 		return nil, err
 	}
 	m, unregister := newMetrics(cfg.Registerer)
 	set := &Set{
-		store:         store,
-		dir:           cfg.Dir,
-		logger:        logger.With("component", "utxoset"),
-		m:             m,
-		unregister:    unregister,
-		history:       cfg.HistorySlots,
-		retainRewards: cfg.RetainRewardRecords,
-		pruneJournal:  store.PruneJournal,
-	}
-	if err := store.SetRewardConsumer(cfg.RetainRewardRecords); err != nil {
-		_ = store.Close()
-		return nil, fmt.Errorf(
-			"utxoset: set the reward record consumer: %w",
-			err,
-		)
+		store:        store,
+		dir:          cfg.Dir,
+		logger:       logger.With("component", "utxoset"),
+		m:            m,
+		unregister:   unregister,
+		history:      cfg.HistorySlots,
+		pruneJournal: store.PruneJournal,
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil
@@ -488,14 +476,7 @@ func (s *Set) ApplyLedgerChanges(
 		GovernanceIDs:     governanceIDs(lc),
 		RewardBlocks:      rewardBlockOps(lc),
 		Rows: slices.Concat(
-			drepRows(
-				lc,
-			),
-			pools,
-			poolEvents,
-			registrations,
-			genesisMIR,
-			opCertRows(lc),
+			drepRows(lc), pools, poolEvents, registrations, genesisMIR, opCertRows(lc),
 			committeeRows(lc),
 			governanceRows(lc),
 			pparamUpdateRows(lc),
@@ -820,10 +801,7 @@ func (s *Set) beginReconcile(ctx context.Context) error {
 // the metadata store of a v0.94.2 database that kept them there. It is the
 // family load ReconcileReleased runs once the outputs agree with that
 // database, without the output reconciliation.
-func (s *Set) LoadLedgerState(
-	ctx context.Context,
-	ldb ledgerdb.LedgerDB,
-) error {
+func (s *Set) LoadLedgerState(ctx context.Context, ldb ledgerdb.LedgerDB) error {
 	return s.loadFamilies(ctx, ldb)
 }
 
@@ -850,8 +828,7 @@ func (s *Set) loadEmptyFamilies() error {
 		if !loaded {
 			return fmt.Errorf(
 				"utxoset: the live UTxO set at slot %d does not hold the %s ledger state",
-				tip.Slot,
-				family,
+				tip.Slot, family,
 			)
 		}
 	}
@@ -887,9 +864,6 @@ func (s *Set) loadFamilies(ctx context.Context, ldb ledgerdb.LedgerDB) error {
 		return err
 	}
 	if err := s.ensureDrepState(ctx, ldb); err != nil {
-		return err
-	}
-	if err := s.ensureDRepHistory(ctx, ldb); err != nil {
 		return err
 	}
 	if err := s.ensurePools(ctx, ldb); err != nil {
@@ -1361,21 +1335,15 @@ func (s *Set) recoverFromJournal(
 			if err != nil {
 				s.logger.Warn(
 					"the ledger rolled back to a live UTxO set point but reported an error",
-					"slot",
-					p.Slot,
-					"error",
-					err,
+					"slot", p.Slot, "error", err,
 				)
 			}
 			s.m.resumes.Inc()
 			s.logger.Info(
 				"rolled the live UTxO set and the ledger back to a point both hold",
-				"slot",
-				p.Slot,
-				"ledger_slot",
-				ledgerTip.Slot,
-				"points_tried",
-				i+1,
+				"slot", p.Slot,
+				"ledger_slot", ledgerTip.Slot,
+				"points_tried", i+1,
 			)
 			return true, nil
 		}
@@ -1393,8 +1361,7 @@ func isOrigin(p ocommon.Point) bool {
 // migrated from the layout they are in to the one this release writes, and
 // this release carries no such migration.
 func (s *Set) layoutError() error {
-	if incomplete, err := s.store.BootstrapIncomplete(); err == nil &&
-		incomplete {
+	if incomplete, err := s.store.BootstrapIncomplete(); err == nil && incomplete {
 		return errors.New(
 			"utxoset: a load of the live UTxO set did not finish, so its contents are partial, and the metadata store no longer holds the ledger state to rebuild them from",
 		)
@@ -1409,8 +1376,7 @@ func (s *Set) layoutError() error {
 	}
 	return fmt.Errorf(
 		"utxoset: the live UTxO set was written with %s and this release reads layout version %d; it holds ledger state the metadata store no longer has, and this release has no migration of the set's rows from that layout, so start the release that wrote it",
-		from,
-		current,
+		from, current,
 	)
 }
 
@@ -1429,10 +1395,7 @@ func (s *Set) noBaseError(
 	}
 	return fmt.Errorf(
 		"utxoset: the live UTxO set at slot %d %s the ledger at slot %d: its rollback journal reaches back only to %s and the ledger cannot resume from any point it holds, and no metadata store holds an earlier copy of the ledger state",
-		setTip.Slot,
-		relation,
-		ledgerTip.Slot,
-		floor,
+		setTip.Slot, relation, ledgerTip.Slot, floor,
 	)
 }
 

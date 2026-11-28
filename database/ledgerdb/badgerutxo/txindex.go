@@ -254,7 +254,6 @@ func (s *Store) MergeTxIndexBackfill(
 	}
 	s.txIndexBackfillMu.Lock()
 	defer s.txIndexBackfillMu.Unlock()
-	defer s.rewriteRows()()
 	encodedProgress, err := encodeTxIndexBackfillProgress(progress)
 	if err != nil {
 		return err
@@ -318,7 +317,6 @@ func (s *Store) ResetTxIndexBackfill() error {
 	}
 	s.txIndexBackfillMu.Lock()
 	defer s.txIndexBackfillMu.Unlock()
-	defer s.rewriteRows()()
 	if err := s.update(func(txn *badger.Txn) error {
 		return txn.Delete(txIndexBackfillKey)
 	}); err != nil {
