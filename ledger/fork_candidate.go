@@ -27,12 +27,15 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // forkCandidate is a preferred peer suffix whose bodies are fetched while the
@@ -287,6 +290,15 @@ func (ls *LedgerState) startForkCandidateWorkerLocked(candidate *forkCandidate) 
 }
 
 func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
+	observation := ls.beginForkObservation(candidate)
+	outcome := "stale"
+	var observationErr error
+	if observation != nil {
+		defer func() {
+			observation.SetAttributes(attribute.String("fork.outcome", outcome))
+			tracing.End(observation, observationErr)
+		}()
+	}
 	if !ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
 		return
 	}
@@ -297,6 +309,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	if err := ls.validateForkCandidate(
 		ls.lifecycleContext(), candidate.ancestor, candidate.localTip, blocks,
 	); err != nil {
+		outcome, observationErr = "invalid", err
 		ls.config.Logger.Warn(
 			"rejecting fork candidate before rollback",
 			"component", "ledger",
@@ -305,6 +318,15 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 			"error", err,
 		)
 		return
+	}
+	if observation != nil {
+		at := time.Now()
+		observation.AddEvent("fork.validated", trace.WithTimestamp(at))
+		for _, block := range blocks {
+			tracing.ObserveHeader(ls.lifecycleContext(), "block.fork_validated", block, at,
+				attribute.String("fork.id", observation.SpanContext().SpanID().String()),
+			)
+		}
 	}
 	if !ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
 		return
@@ -330,6 +352,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 			return nil
 		},
 	); err != nil {
+		outcome, observationErr = "rollback_failed", err
 		ls.config.Logger.Warn(
 			"validated fork candidate became unavailable before switch",
 			"component", "ledger",
@@ -339,6 +362,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	}
 	tail, err := ls.installForkCandidate(candidate, &pending)
 	if err != nil {
+		outcome, observationErr = "install_failed", err
 		// The chain now sits at the ancestor with the suffix dropped, and the
 		// peer will not resend it on its own: drop what was queued and
 		// re-intersect so the pipeline resumes from the ancestor.
@@ -356,6 +380,10 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 			&pending,
 		)
 		return
+	}
+	outcome = "installed"
+	if observation != nil {
+		ls.traceForkInstalled(candidate, blocks, observation)
 	}
 	ls.clearHeaderMismatches()
 	ls.clearRollbackHistory()

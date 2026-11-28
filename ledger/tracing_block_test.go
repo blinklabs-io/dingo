@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -27,10 +28,81 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteForkObservationsSeparateValidationInstallationAndApplication(t *testing.T) {
+	fixture := newForkCandidateFixture(t, 432000)
+	blocks, err := fixtures.GenerateAlonzoChain(
+		fixture.ancestorTip.BlockNumber+1,
+		lcommon.NewBlake2b256(fixture.ancestorTip.Point.Hash),
+		fixture.currentTip.Point.Slot+9, 1, 2)
+	require.NoError(t, err)
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	tracing.SetNearTip(false)
+	runLedgerPipeline(t, fixture)
+	deliverForkCandidate(t, fixture, blocks)
+	requireLedgerTipAt(t, fixture, blocks[len(blocks)-1])
+	testutil.WaitForCondition(t, func() bool {
+		return len(spansNamed(recorder.Ended(), "block.applied")) >= len(blocks)
+	}, testutil.AsyncWait, "applied block observations")
+	selected := spansNamed(recorder.Ended(), "block.selected")
+	validated := spansNamed(recorder.Ended(), "block.fork_validated")
+	require.Len(t, selected, len(blocks))
+	require.Len(t, validated, len(blocks))
+	for i, block := range blocks {
+		attrs := spanAttributes(selected[i])
+		require.Equal(t, block.Hash().String(), attrs["block.hash"].AsString())
+		require.Equal(t, block.PrevHash().String(), attrs["block.parent"].AsString())
+		require.Equal(t, "ledger", attrs["selection.validation"].AsString())
+		require.False(t, validated[i].StartTime().After(selected[i].StartTime()))
+	}
+	candidates := spansNamed(recorder.Ended(), "ledger.fork.candidate")
+	require.Len(t, candidates, 1)
+	require.Equal(t, "installed", spanAttributes(candidates[0])["fork.outcome"].AsString())
+	require.Equal(t, hex.EncodeToString(fixture.currentTip.Point.Hash), spanAttributes(candidates[0])["fork.old_tip.hash"].AsString())
+	var applied []sdktrace.ReadOnlySpan
+	for _, span := range spansNamed(recorder.Ended(), "block.applied") {
+		for _, block := range blocks {
+			if spanAttributes(span)["block.hash"].AsString() == block.Hash().String() {
+				applied = append(applied, span)
+			}
+		}
+	}
+	require.Len(t, applied, len(blocks))
+	for _, span := range applied {
+		require.NotEmpty(t, spanAttributes(span)["ledger.snapshot_generation"].AsString())
+		require.NotZero(t, spanAttributes(span)["batch.size"].AsInt64())
+	}
+	rollbacks := spansNamed(recorder.Ended(), "ledger.rollback.attempt")
+	require.NotEmpty(t, rollbacks)
+	committed := false
+	for _, rollback := range rollbacks {
+		committed = committed || spanAttributes(rollback)["rollback.committed"].AsBool()
+	}
+	require.True(t, committed)
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteRefusedRollbackDoesNotReportCommittedEffects(t *testing.T) {
+	fixture := newChainsyncRollbackFixture(t)
+	fixture.ls.mithrilLedgerSlot = fixture.currentTip.Point.Slot
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	err := fixture.ls.rollbackWithBlocks(t.Context(), fixture.ancestorTip.Point, nil, false)
+	require.ErrorIs(t, err, ErrRollbackExceedsMithrilBoundary)
+	rollbacks := spansNamed(recorder.Ended(), "ledger.rollback.attempt")
+	require.Len(t, rollbacks, 1)
+	require.False(t, spanAttributes(rollbacks[0])["rollback.committed"].AsBool())
+	require.Equal(t, codes.Error, rollbacks[0].Status().Code)
+	require.Empty(t, spansNamed(recorder.Ended(), "block.rolled_back"))
+	require.Equal(t, fixture.currentTip.Point, fixture.ls.Tip().Point)
+}
 
 func spansNamed(
 	spans []sdktrace.ReadOnlySpan,

@@ -1086,6 +1086,8 @@ func buildDingoConfig(
 		// Enable metrics with default prometheus registry
 		dingo.WithPrometheusRegistry(prometheus.DefaultRegisterer),
 		dingo.WithTracing(cfg.Tracing),
+		dingo.WithTracingComplete(cfg.TracingComplete),
+		dingo.WithTracingTransportCapacity(cfg.TracingTransportCapacity),
 		dingo.WithTracingStdout(cfg.TracingStdout),
 		dingo.WithTracingEndpoint(cfg.TracingEndpoint),
 		dingo.WithTracingServiceName(cfg.TracingServiceName),

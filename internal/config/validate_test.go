@@ -71,6 +71,21 @@ func TestValidateDefaultsPass(t *testing.T) {
 	assert.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
 }
 
+func TestValidateCompleteTracingCapacity(t *testing.T) {
+	t.Parallel()
+	for _, capacity := range []int{-1, 0, 1, 65536, 1000000, 1000001} {
+		cfg := validTestConfig()
+		cfg.TracingComplete = true
+		cfg.TracingTransportCapacity = capacity
+		err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
+		if capacity < 1 || capacity > 1000000 {
+			require.ErrorContains(t, err, "tracingTransportCapacity")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
 func TestValidateUnixSocketModes(t *testing.T) {
 	t.Parallel()
 

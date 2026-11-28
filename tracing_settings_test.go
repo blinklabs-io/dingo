@@ -202,3 +202,17 @@ func TestStandaloneTracingOffIsNoop(t *testing.T) {
 	require.NoError(t, shutdown(context.Background()))
 	require.Same(t, previous, otel.GetTracerProvider())
 }
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestStandaloneCompleteTracingPreservesRecordingFailures(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	stop, err := SetupStandaloneTracing(t.Context(), NewConfig(
+		WithTracingComplete(true), WithTracingEndpoint(server.URL)))
+	require.NoError(t, err)
+	tracing.MarkIncomplete()
+	require.ErrorContains(t, stop(t.Context()), "incomplete trace recording")
+	require.False(t, tracing.Enabled())
+}

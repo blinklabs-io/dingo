@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -1255,13 +1256,25 @@ type kesLifetimeRefusal struct {
 }
 
 // checkAndForgeProduction implements production mode forging.
-func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
+func (f *BlockForger) checkAndForgeProduction(ctx context.Context) (retErr error) {
 	forgeStartTime := time.Now()
+	var attempt *forgeAttempt
+	if tracing.Complete() {
+		ctx, attempt = beginForgeAttempt(ctx, forgeStartTime)
+		if f.creds != nil {
+			poolID := f.creds.GetPoolID()
+			attempt.span.SetAttributes(attribute.String("forge.pool", hex.EncodeToString(poolID[:])))
+		}
+		defer func() { attempt.finish(ctx, retErr) }()
+	}
 
 	// Get current slot from slot clock
 	currentSlot, err := f.slotClock.CurrentSlot()
 	if err != nil {
 		return fmt.Errorf("failed to get current slot: %w", err)
+	}
+	if attempt != nil {
+		attempt.span.SetAttributes(tracing.Unsigned("forge.slot", currentSlot))
 	}
 	if f.leiosPrebuild != nil {
 		f.leiosPrebuild.expire(currentSlot)
@@ -1295,10 +1308,21 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var endKES func(...attribute.KeyValue)
+	if attempt != nil {
+		endKES = beginForgePhase(ctx, "block.forge.kes_advance")
+	}
 	opCertStart, maxEvolutions, opCertExpiry, stateErr := f.creds.updateKESForSlot(
 		kesPeriod,
 	)
+	if endKES != nil {
+		endKES(tracing.Unsigned("forge.kes_period", kesPeriod),
+			attribute.Bool("forge.phase.failed", stateErr != nil))
+	}
 	metricsGeneration := f.creds.acquireCredentialGeneration()
+	if attempt != nil {
+		attempt.span.SetAttributes(tracing.Unsigned("forge.credential_generation", metricsGeneration.id))
+	}
 	f.updateKESMetrics(kesPeriod, metricsGeneration)
 	metricsGeneration.release()
 	// The KES state above is updated unconditionally, but a refusal caused by
@@ -1673,7 +1697,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	}
 
 	if kesRefusal != nil {
-		if !f.checkLeaderSafe(currentSlot) {
+		if !f.checkLeaderObserved(ctx, currentSlot) {
 			f.logger.Debug(
 				"forge check: not leader for slot",
 				"current_slot", currentSlot,
@@ -1693,6 +1717,9 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	}
 
 	generation := f.creds.acquireCredentialGeneration()
+	if attempt != nil {
+		attempt.span.SetAttributes(tracing.Unsigned("forge.credential_generation", generation.id))
+	}
 	generationReleased := false
 	defer func() {
 		if !generationReleased {
@@ -1718,7 +1745,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	}
 
 	// Check if we're the leader for this slot only after the KES gate.
-	isLeader := f.checkLeaderSafe(currentSlot)
+	isLeader := f.checkLeaderObserved(ctx, currentSlot)
 	if !isLeader {
 		f.logger.Debug(
 			"forge check: not leader for slot",
@@ -2378,6 +2405,12 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	endAdopt()
 	adoptedAt := time.Now()
 	forgeAdopted = true
+	if attempt != nil {
+		attempt.adopted = true
+		tracing.ObserveHeader(ctx, "block.forge.self_adopted", block, adoptedAt,
+			attribute.String("forge.attempt", attempt.span.SpanContext().SpanID().String()),
+		)
+	}
 	leaderSlotMissed = false
 	reportSlot(true)
 	// End the root before publication and process its child phases afterwards.
@@ -3589,9 +3622,22 @@ func (f *BlockForger) buildBlock(ctx context.Context,
 	generation *credentialGeneration,
 	constraints blockSelectionConstraints,
 	blockCtx *BlockContext,
-) (ledger.Block, []byte, error) {
+) (retBlock ledger.Block, retCbor []byte, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
+	}
+	attempt := forgeAttemptFrom(ctx)
+	var signedCount uint64
+	if attempt != nil {
+		signedCount = attempt.signedCount
+		attempt.buildCount++
+		end := beginForgePhase(ctx, "block.forge.build_pass")
+		defer func() {
+			end(tracing.Unsigned("forge.build_pass", attempt.buildCount),
+				attribute.Bool("forge.empty_body", constraints.emptyBody),
+				attribute.Bool("forge.explicit_context", blockCtx != nil),
+				attribute.Bool("forge.phase.failed", retErr != nil))
+		}()
 	}
 	var (
 		block     ledger.Block
@@ -3650,6 +3696,9 @@ func (f *BlockForger) buildBlock(ctx context.Context,
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	if attempt != nil && block != nil && attempt.signedCount == signedCount {
+		recordSignedCandidate(ctx, block, len(blockCbor), time.Time{})
 	}
 	// Custom builders cannot consume the package-private immutable snapshot.
 	// Reject their output (and any default-builder output racing a callback
@@ -4090,9 +4139,28 @@ func (f *BlockForger) verifiedEbSlotSafe() (slot uint64) {
 // leader" for this slot, the same conservative outcome as a checker
 // that simply returns false.
 func (f *BlockForger) checkLeaderSafe(slot uint64) (isLeader bool) {
+	return f.checkLeaderSafeForAttempt(slot, nil)
+}
+
+func (f *BlockForger) checkLeaderObserved(ctx context.Context, slot uint64) bool {
+	a := forgeAttemptFrom(ctx)
+	if a == nil {
+		return f.checkLeaderSafe(slot)
+	}
+	end := beginForgePhase(ctx, "block.forge.leader_check")
+	a.leaderChecked = true
+	a.leader = f.checkLeaderSafeForAttempt(slot, a)
+	end(attribute.Bool("forge.leader", a.leader), attribute.Bool("forge.checker_panic", a.checkerPanic))
+	return a.leader
+}
+
+func (f *BlockForger) checkLeaderSafeForAttempt(slot uint64, attempt *forgeAttempt) (isLeader bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			isLeader = false
+			if attempt != nil {
+				attempt.checkerPanic = true
+			}
 			f.reportForgeCallbackPanic("selection", r)
 		}
 	}()
@@ -4712,6 +4780,7 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 			if !errors.Is(err, errLeiosPrebuildStale) {
 				endConsume(
 					attribute.Bool("forge.prebuilt", true),
+					attribute.String("forge.prebuild_result", reason),
 					attribute.Int("forge.candidates", cached.candidates),
 					attribute.Int("forge.selected", len(cached.bodies)),
 				)
@@ -4723,7 +4792,7 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 			}
 			reason = "stale"
 		}
-		endConsume(attribute.Bool("forge.prebuilt", false))
+		endConsume(attribute.Bool("forge.prebuilt", false), attribute.String("forge.prebuild_result", reason))
 		if f.metrics != nil {
 			f.metrics.leiosPrebuildTotal.WithLabelValues(reason).Inc()
 		}

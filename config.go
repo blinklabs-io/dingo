@@ -247,9 +247,10 @@ type Config struct {
 	intersectPoints   []ocommon.Point
 	listeners         []ListenerConfig
 
-	// Programmatic API-only fields (not in YAML/env):
+	// Tracing mirrors populated by programmatic options or loaded configuration.
 	tracing            bool
 	tracingStdout      bool
+	tracingComplete    bool
 	tracingEndpoint    string
 	tracingServiceName string
 	tracingSampleRatio float64
@@ -895,13 +896,14 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 	// Start with a default internal config
 	c := Config{
 		cfg: &internalconfig.Config{
-			BindAddr:             "0.0.0.0",
-			StorageMode:          string(StorageModeCore),
-			RunMode:              internalconfig.RunModeServe,
-			ValidateHistorical:   true,
-			StrictUtxoValidation: true,
-			TracingServiceName:   "dingo",
-			TracingSampleRatio:   1,
+			BindAddr:                 "0.0.0.0",
+			StorageMode:              string(StorageModeCore),
+			RunMode:                  internalconfig.RunModeServe,
+			ValidateHistorical:       true,
+			StrictUtxoValidation:     true,
+			TracingServiceName:       "dingo",
+			TracingSampleRatio:       1,
+			TracingTransportCapacity: 65536,
 			// Fail closed: self-validate locally-forged blocks before
 			// adoption and diffusion unless an operator explicitly opts
 			// out. Mirrors internalconfig's own package-level default
@@ -1003,8 +1005,11 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 func (c *Config) syncCompatFields() {
 	// A collector endpoint turns tracing on. The tracing flag alone still
 	// enables it with the OTEL_EXPORTER_OTLP_* destination.
-	if c.tracingEndpoint != "" {
+	if c.tracingEndpoint != "" || c.tracingComplete {
 		c.tracing = true
+	}
+	if c.tracingComplete {
+		c.tracingSampleRatio = 1
 	}
 	c.cfg.ApplyRunModeOverrides(c.cfg.RunMode)
 	c.dataDir, c.bindAddr = c.cfg.DatabasePath, c.cfg.BindAddr
@@ -1428,6 +1433,7 @@ func NewConfigFromInternal(
 		chainsyncStallTimeout: chainsyncDur,
 		tracing:               cfg.Tracing,
 		tracingStdout:         cfg.TracingStdout,
+		tracingComplete:       cfg.TracingComplete,
 		tracingEndpoint:       cfg.TracingEndpoint,
 		tracingServiceName:    cfg.TracingServiceName,
 		tracingSampleRatio:    cfg.TracingSampleRatio,
@@ -1602,6 +1608,22 @@ func WithTopologyConfig(
 func WithTracing(tracing bool) ConfigOptionFunc {
 	return func(c *Config) {
 		c.tracing = tracing
+	}
+}
+
+// WithTracingComplete enables unsampled lifecycle observations and recording
+// integrity checks. Enabling it also enables tracing.
+func WithTracingComplete(complete bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.tracingComplete = complete
+	}
+}
+
+// WithTracingTransportCapacity bounds request-write records retained during
+// complete tracing. A recording that exceeds this bound is incomplete.
+func WithTracingTransportCapacity(capacity int) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.TracingTransportCapacity = capacity
 	}
 }
 
@@ -3594,6 +3616,11 @@ func (c *Config) Tracing() bool {
 // TracingStdout returns whether tracing output goes to stdout.
 func (c *Config) TracingStdout() bool {
 	return c.tracingStdout
+}
+
+// TracingComplete reports whether unsampled lifecycle observations are enabled.
+func (c *Config) TracingComplete() bool {
+	return c.tracingComplete
 }
 
 // TracingEndpoint returns the OTLP HTTP collector URL, or empty to use the

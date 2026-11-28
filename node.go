@@ -217,9 +217,10 @@ type Node struct {
 	scheduleComputeGate chan struct{}
 	// leaderSchedulerRef mirrors leaderElection for readers outside the
 	// node lifecycle goroutine, such as the ledger rollback callback.
-	leaderSchedulerRef atomic.Pointer[leaderSchedulerRef]
-	rtsMetrics         *rtsMetrics
-	shutdownFuncs      []func(context.Context) error
+	leaderSchedulerRef   atomic.Pointer[leaderSchedulerRef]
+	rtsMetrics           *rtsMetrics
+	shutdownFuncs        []func(context.Context) error
+	requestWriteRecorder *muxer.WriteRecorder
 	// promGatherer reads the registry the node's metrics live in. The
 	// configured registerer is wrapped before use, and the wrappers hide
 	// the Gatherer, so it is kept from before the wrap.
@@ -722,6 +723,7 @@ func (n *Node) newOuroborosConfig(
 ) ouroborosPkg.OuroborosConfig {
 	return ouroborosPkg.OuroborosConfig{
 		Logger:                         n.config.logger,
+		RequestWriteRecorder:           n.requestWriteRecorder,
 		EventBus:                       n.eventBus,
 		ConnManager:                    n.connManager,
 		LedgerState:                    n.ledgerState,

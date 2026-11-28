@@ -302,6 +302,18 @@
 # CLI: --tracing  Env: DINGO_TRACING_ENABLED
 # tracing: false
 
+# Retain every lifecycle observation, including catch-up, and export source
+# sequences and final counts at graceful shutdown. This enables tracing and
+# sets the sample ratio to 1. A missing final record, sequence gap or failed
+# completeness check invalidates a recording.
+# CLI: --tracing-complete  Env: DINGO_TRACING_COMPLETE
+# tracingComplete: false
+
+# Maximum request-write records retained until complete tracing shuts down.
+# Default: 65536; range: 1..1000000. Exhaustion invalidates the recording.
+# CLI: --tracing-transport-capacity  Env: DINGO_TRACING_TRANSPORT_CAPACITY
+# tracingTransportCapacity: 65536
+
 # Export traces to stdout instead of OTLP. Requires tracing to also be
 # enabled. Mostly useful for local debugging.
 # CLI: --tracing-stdout  Env: DINGO_TRACING_STDOUT

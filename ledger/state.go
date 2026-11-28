@@ -2737,7 +2737,11 @@ func cloneEpochs(values []models.Epoch) []models.Epoch {
 // publishSnapshotsLocked publishes a consistent, immutable view of the
 // writer-owned fields. Callers must hold ls.Lock, except during construction
 // and single-threaded startup before the LedgerState is made visible.
-func (ls *LedgerState) publishSnapshotsLocked() {
+func (ls *LedgerState) publishSnapshotsLocked() time.Time {
+	var previous *tipSnapshot
+	if tracing.Complete() {
+		previous = ls.tip.Load()
+	}
 	ls.txValidationCommitMutex.Lock()
 	defer ls.txValidationCommitMutex.Unlock()
 	generation := snapshotGenerationCounter.Add(1)
@@ -2774,7 +2778,15 @@ func (ls *LedgerState) publishSnapshotsLocked() {
 		currentTip:           cloneTip(ls.currentTip),
 		currentTipBlockNonce: cloneSnapshotBytes(ls.currentTipBlockNonce),
 	})
+	var publishedAt time.Time
+	if tracing.Complete() {
+		publishedAt = time.Now()
+	}
 	ls.notifySnapshotPublished()
+	if !publishedAt.IsZero() {
+		ls.tracePublishedView(previous, next.contextGeneration, publishedAt)
+	}
+	return publishedAt
 }
 
 // sameHeaderVerificationContext reports whether two consensus snapshots give
@@ -4700,7 +4712,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	publishResync bool,
 	retainIntent bool,
 	emitUndo bool,
-) error {
+) (retErr error) {
 	// Rolling back to the point we already sit at is a no-op. Skip
 	// it entirely so we don't publish a "local ledger rollback"
 	// resync event for a rollback that didn't move the ledger. That
@@ -4715,6 +4727,26 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	hasUntickedClosure := ls.untickedClosure != nil &&
 		ls.untickedClosure.point.Slot > point.Slot
 	ls.RUnlock()
+	committed := false
+	if tracing.Complete() {
+		_, observation := tracing.StartBlock(ctx, tracing.StageRollback,
+			"ledger.rollback.attempt", currentTip.Point.Hash, nil)
+		observation.SetAttributes(tipObservationAttrs("rollback.from", currentTip)...)
+		observation.SetAttributes(
+			attribute.String("rollback.requested.hash", hex.EncodeToString(point.Hash)),
+			tracing.Unsigned("rollback.requested.slot", point.Slot),
+			tracing.Unsigned("ledger.rollback_generation", ls.blockfetchRollbackGeneration.Load()),
+		)
+		defer func() {
+			at := time.Now()
+			observation.SetAttributes(
+				attribute.Bool("rollback.committed", committed),
+				attribute.String("rollback.resolved.hash", hex.EncodeToString(point.Hash)),
+				tracing.Unsigned("rollback.resolved.slot", point.Slot),
+			)
+			tracing.EndAt(observation, retErr, at)
+		}()
+	}
 	sameTip := currentTip.Point.Slot == point.Slot &&
 		bytes.Equal(currentTip.Point.Hash, point.Hash)
 	if sameTip && !repairSameTip && !hasUntickedClosure {
@@ -4956,6 +4988,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	if err != nil {
 		return err
 	}
+	committed = true
 	var undoErr error
 	if emitUndo {
 		undoErr = ls.emitRollbackTransactionEvents(ctx, rollbackBlocks)
@@ -9518,6 +9551,7 @@ func (ls *LedgerState) processBlocksFromSource(
 			// the commit stage.
 			var bodyElapsed time.Duration
 			var tracedBlocks []ledger.Block
+			var publishedBlocks []appliedBlockObservation
 			err = ls.submitBlockApplyDBTxn(
 				ctx,
 				snapshotTip,
@@ -9527,6 +9561,7 @@ func (ls *LedgerState) processBlocksFromSource(
 					bodyStart := time.Now()
 					defer func() { bodyElapsed = time.Since(bodyStart) }()
 					tracedBlocks = tracedBlocks[:0]
+					publishedBlocks = publishedBlocks[:0]
 					replayWorkers := startReplayHeaderJobs(
 						ctx, nextBatch[i:end], verifiedReplayHeaders,
 						replayHeaderJobs, verifyReplayHeader,
@@ -9777,6 +9812,9 @@ func (ls *LedgerState) processBlocksFromSource(
 							expectedPrevHash = tmpPoint.Hash
 							parentEnvelope = envelopeParentFromBlock(next)
 							blocksProcessed++
+							if tracing.Complete() {
+								publishedBlocks = append(publishedBlocks, appliedBlockObservation{block: next, snapshotCovered: true})
+							}
 							continue
 						}
 						// Process block. Phase 2 (Plutus evaluation) always
@@ -9854,6 +9892,9 @@ func (ls *LedgerState) processBlocksFromSource(
 						}
 						if tracing.Enabled() {
 							tracedBlocks = append(tracedBlocks, next)
+						}
+						if tracing.Complete() {
+							publishedBlocks = append(publishedBlocks, appliedBlockObservation{block: next, validated: shouldValidateBlock})
 						}
 						// Update expected prev hash for next block in batch
 						expectedPrevHash = tmpPoint.Hash
@@ -10115,8 +10156,10 @@ func (ls *LedgerState) processBlocksFromSource(
 				// Capture tip for logging while holding the lock
 				tipForLog = ls.currentTip
 				checker = ls.config.ForgedBlockChecker
-				ls.publishSnapshotsLocked()
+				publishedAt := ls.publishSnapshotsLocked()
+				publishedGeneration := ls.snapshotGeneration
 				ls.Unlock()
+				tracePublishedBlocks(ctx, publishedBlocks, publishedGeneration, publishedAt)
 				ls.publishTipEvent(ctx, pendingTip, nil)
 				if !trustedReplay {
 					ls.observeBlockAdoptions(chunkAdopted)
@@ -10259,6 +10302,12 @@ func (ls *LedgerState) ledgerProcessBlock(
 	)
 	if span.IsRecording() {
 		span.SetAttributes(tracing.Uint64("block.slot", point.Slot))
+		if tracing.Complete() {
+			span.SetAttributes(
+				attribute.Bool("ledger.validation_only", forkCandidateValidationFrom(ctx)),
+				attribute.Bool("ledger.validation_enabled", shouldValidate),
+			)
+		}
 	}
 	defer func() {
 		if err != nil {

@@ -25,6 +25,7 @@ import (
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/internal/version"
+	"github.com/blinklabs-io/gouroboros/muxer"
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -70,8 +71,16 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		}
 		pools = append(pools, pool)
 	}
+	if n.config.tracingComplete {
+		capacity := n.config.cfg.TracingTransportCapacity
+		var err error
+		n.requestWriteRecorder, err = muxer.NewWriteRecorder(capacity)
+		if err != nil {
+			return fmt.Errorf("tracing transport capacity: %w", err)
+		}
+	}
 	traceExporter, err := n.traceExporter(ctx)
-	if errors.Is(err, errAutoexportFailed) {
+	if errors.Is(err, errAutoexportFailed) && !n.config.tracingComplete {
 		// Only the standard OTEL_* variables chose this exporter; a typo
 		// there must not stop the node, so tracing stays off instead.
 		n.config.logger.Warn(
@@ -90,12 +99,29 @@ func (n *Node) setupTracing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tracerProvider := newTracerProvider(
-		traceExporter,
-		res,
-		n.config.tracingSampleRatio,
-	)
-	n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
+	var tracerProvider *trace.TracerProvider
+	if n.config.tracingComplete {
+		completion := tracing.NewCompletion(traceExporter)
+		tracerProvider = trace.NewTracerProvider(
+			trace.WithSpanProcessor(completion),
+			trace.WithResource(res),
+			trace.WithSampler(trace.AlwaysSample()),
+		)
+		n.shutdownFuncs = append(n.shutdownFuncs, func(ctx context.Context) error {
+			transportErr := traceRequestWrites(ctx, n.requestWriteRecorder, tracerProvider)
+			if transportErr != nil {
+				completion.Invalidate()
+			}
+			return errors.Join(transportErr, completion.Finalize(ctx, tracerProvider))
+		})
+	} else {
+		tracerProvider = newTracerProvider(
+			traceExporter,
+			res,
+			n.config.tracingSampleRatio,
+		)
+		n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
+	}
 	otel.SetTracerProvider(tracerProvider)
 	logger := n.config.logger
 	otel.SetErrorHandler(
@@ -110,6 +136,7 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		),
 	)
 	tracing.Configure(tracing.Config{
+		Complete:          n.config.tracingComplete,
 		SampleRatio:       n.config.tracingSampleRatio,
 		AlwaysSamplePools: pools,
 	})
@@ -286,7 +313,7 @@ func SetupStandaloneTracing(
 		return nil, err
 	}
 	return func(ctx context.Context) error {
-		tracing.Disable()
+		defer tracing.Disable()
 		defer func() {
 			otel.SetTextMapPropagator(previousPropagator)
 			// A provider that was never configured forwards to the one

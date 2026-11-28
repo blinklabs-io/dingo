@@ -473,6 +473,27 @@ Event delivery details are specified in [event/doc.go](event/doc.go). Local
 lock protocols, queue sizing, timers and worker scheduling are documented
 beside their implementation.
 
+## Lifecycle observations
+
+Complete tracing observes native boundaries in networking, forging, chain
+selection and ledger publication through the existing OpenTelemetry exporter.
+It is disabled by default. Observations do not participate in consensus or
+change which ledger views a forge attempt acquires. Native stages retain their
+own names and order, including retries and unsuccessful attempts.
+
+Receipt, decode, protocol send calls, request transport writes, validated fork
+installation and applied-tip publication are separate facts. An asynchronous
+EventBus delivery time cannot substitute for any of those boundaries. Applied
+blocks share the timestamp and generation of their actual publication chunk.
+
+The bounded nonblocking exporter can lose observations under pressure. Source
+sequences, final counts and request recorder loss counters make that loss
+detectable; shutdown returns an error for an incomplete recording. Consumers
+must reconcile the recording and successful shutdown before certifying a
+measurement. The [benchmark reference](docs/benchmarks.md#complete-lifecycle-observations)
+defines the observation identities and boundaries. This adds no stored schema
+or database format.
+
 ## External interfaces
 
 Node-to-node protocols exchange chain data and participate in peer governance.
