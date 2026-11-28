@@ -202,7 +202,7 @@ func overlayPrefetchQuery(keys int) string {
 	values := strings.TrimSuffix(strings.Repeat("(?, ?), ", keys), ", ")
 	return `-- name: BatchOverlayPrefetchInputs :many
 SELECT u.id, t.hash, u.output_idx, u.credential_tag,
-       ` + uCredentialHash("staking_key_id") + `, u.amount,
+       ` + uStakingKeyExpr + `, u.amount,
        u.deleted_slot, u.spent_at_tx_id
 FROM (VALUES ` + values + `) AS k
 CROSS JOIN "transaction" AS t ON t.hash = k.column1

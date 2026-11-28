@@ -358,7 +358,7 @@ func joinN(n int, sep, item string) string {
 func utxoStakeConsumedDeltaQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoStakeConsumedDeltaBatch :many\n" +
 		"SELECT t.hash, u.output_idx, u.credential_tag, " +
-		uCredentialHash("staking_key_id") + ", u.amount" +
+		uStakingKeyExpr + ", u.amount" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
@@ -369,7 +369,7 @@ func utxoStakeConsumedDeltaQuery(n int, sqlite bool) string {
 func utxoStakeRefsByTxIDQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoStakeRefsByTxIDs :many\n" +
 		"SELECT t.hash, u.output_idx, u.deleted_slot, u.credential_tag, " +
-		uCredentialHash("staking_key_id") + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
+		uStakingKeyExpr + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
 // utxoDeletionRowsQuery is the lookup of every output row of the
@@ -382,7 +382,7 @@ func utxoDeletionRowsQuery(n int, lockRows, sqlite bool) string {
 	}
 	query := "-- name: " + name + " :many\n" +
 		"SELECT u.id, t.hash, u.output_idx, u.deleted_slot, " +
-		"u.credential_tag, " + uCredentialHash("staking_key_id") +
+		"u.credential_tag, " + uStakingKeyExpr +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 	if lockRows {
 		query += " ORDER BY u.id FOR UPDATE OF u"

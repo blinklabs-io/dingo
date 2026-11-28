@@ -39,8 +39,7 @@ const (
 const poolOpCertKeyExpr = "(SELECT c.hash FROM credential AS c " +
 	"WHERE c.id = pool_opcert_sequence.pool_key_id)"
 
-// uCredentialHash projects the hash of the credential that column of an
-// output aliased u names.
-func uCredentialHash(column string) string {
-	return "(SELECT c.hash FROM credential AS c WHERE c.id = u." + column + ")"
-}
+// uStakingKeyExpr projects the stake credential hash of an output aliased u
+// from the credential dictionary by id.
+const uStakingKeyExpr = "(SELECT c.hash FROM credential AS c " +
+	"WHERE c.id = u.staking_key_id)"
