@@ -224,7 +224,15 @@ func (n *Node) quiesceComponentStops() []namedStop {
 			stop: n.indexerPlannerStatsMgr.Stop,
 		})
 	}
-	if n.storageFeatureBackfill != nil {
+	if n.historyExpiry != nil {
+		stops = append(stops, namedStop{
+			name: "history expiry",
+			stop: func() error {
+				return n.historyExpiry.Stop(context.Background())
+			},
+		})
+	}
+	if n.storageFeatureBackfill.Load() != nil {
 		stops = append(stops, namedStop{
 			name: "storage feature backfill",
 			stop: func() error {
@@ -326,14 +334,23 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// what a quiesce-level test asserts against, and a call site that went
 	// back to a direct Stop would drop out of it.
 	deadline, _ := ctx.Deadline()
+	historyExpiryDrainConfirmed := true
 	for _, cs := range componentStopsForQuiesce(n) {
 		if cs.name == "block producer credentials" &&
 			errors.Is(err, errStorageDrainUnconfirmed) {
 			continue
 		}
+		if cs.name == "storage feature backfill" &&
+			!historyExpiryDrainConfirmed {
+			continue
+		}
 		if stopErr := stopWithDeadline(
 			max(time.Until(deadline), 0), cs.name, cs.stop,
 		); stopErr != nil {
+			if cs.name == "history expiry" &&
+				errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				historyExpiryDrainConfirmed = false
+			}
 			err = errors.Join(err, stopErr)
 		}
 	}
@@ -420,14 +437,6 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 			err = errors.Join(
 				err,
 				fmt.Errorf("block promotion shutdown: %w", stopErr),
-			)
-		}
-	}
-	if n.historyExpiry != nil {
-		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
-			err = errors.Join(
-				err,
-				fmt.Errorf("history expiry shutdown: %w", stopErr),
 			)
 		}
 	}
@@ -801,13 +810,6 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err := refuseHistoryExpiryOverImmutable(n.config, n.db); err != nil {
 		return err
 	}
-	if n.config.historyExpiry.Enabled {
-		n.historyExpiry = n.newHistoryExpiryPruner()
-		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf("failed to restart history expiry: %w", err)
-		}
-	}
-
 	// Unconditional and independent of history expiry: see the matching
 	// comment in node.go's startup path.
 	n.committeeAuthSync = committeeauth.NewSyncer(committeeauth.SyncerConfig{
@@ -897,6 +899,12 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 	n.publishStartedLedgerState()
 	if err := n.startStorageFeatureBackfill(n.ctx); err != nil { //nolint:contextcheck
 		return fmt.Errorf("failed to restart storage feature backfill: %w", err)
+	}
+	if n.config.historyExpiry.Enabled {
+		n.historyExpiry = n.newHistoryExpiryPruner()
+		if err := n.historyExpiry.Start(n.ctx); err != nil { //nolint:contextcheck
+			return fmt.Errorf("failed to restart history expiry: %w", err)
+		}
 	}
 
 	if err := n.snapshotMgr.CaptureGenesisSnapshot(ctx); err != nil {

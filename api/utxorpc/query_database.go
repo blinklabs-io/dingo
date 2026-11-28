@@ -272,7 +272,29 @@ func (q *ledgerQueryDatabase) Datums(
 		if q.datumDB == nil {
 			return nil, errors.New("datum index is unavailable")
 		}
-		return q.datumDB.GetDatums(ctx, hashes)
+		indexed, err := q.datumDB.GetDatums(ctx, hashes)
+		if err != nil {
+			return nil, err
+		}
+		var missing [][]byte
+		var missingIndexes []int
+		for i, datum := range indexed {
+			if datum == nil {
+				missing = append(missing, hashes[i])
+				missingIndexes = append(missingIndexes, i)
+			}
+		}
+		if len(missing) == 0 {
+			return indexed, nil
+		}
+		live, err := q.ledger.InlineDatums(ctx, missing)
+		if err != nil {
+			return nil, err
+		}
+		for i, datum := range live {
+			indexed[missingIndexes[i]] = datum
+		}
+		return indexed, nil
 	}
 	return q.ledger.InlineDatums(ctx, hashes)
 }

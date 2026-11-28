@@ -67,6 +67,21 @@ func TestNewEnablesDeclaredStorageFeatures(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, n.Stop()) })
 
 	require.Equal(t, []plugin.StorageFeature{
+		plugin.StorageFeatureTxHistoryBackfill,
+		plugin.StorageFeatureUtxorpc,
+	}, n.config.storageFeatures)
+}
+
+func TestUtxorpcDatumIndexRequiresExplicitOptIn(t *testing.T) {
+	t.Parallel()
+
+	n, err := New(storageRequirementsTestConfig(
+		WithStorageMode(StorageModeCore),
+		WithUtxorpcDatumIndex(true),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, n.Stop()) })
+	require.Equal(t, []plugin.StorageFeature{
 		plugin.StorageFeatureDatumIndex,
 		plugin.StorageFeatureTxHistoryBackfill,
 		plugin.StorageFeatureUtxorpc,

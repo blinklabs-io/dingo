@@ -24,9 +24,13 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -149,6 +153,42 @@ type featureRecordingQueryDB struct {
 	*recordingQueryDB
 	featureReady map[ReadinessKind]bool
 }
+
+type datumFallbackLedger struct {
+	datums    map[string]*models.Datum
+	requested [][]byte
+}
+
+func (*datumFallbackLedger) UtxosByRefsBounded(
+	context.Context,
+	[]models.UtxoId,
+	int64,
+) ([]models.Utxo, error) {
+	return nil, nil
+}
+
+func (*datumFallbackLedger) UtxosByAddressBoundedPage(
+	context.Context,
+	*models.UtxoWithOrderingQuery,
+	int,
+	int64,
+) (models.UtxoAddressPage, error) {
+	return models.UtxoAddressPage{}, nil
+}
+
+func (l *datumFallbackLedger) InlineDatums(
+	_ context.Context,
+	hashes [][]byte,
+) ([]*models.Datum, error) {
+	out := make([]*models.Datum, len(hashes))
+	for i, hash := range hashes {
+		l.requested = append(l.requested, bytes.Clone(hash))
+		out[i] = l.datums[string(hash)]
+	}
+	return out, nil
+}
+
+func (*datumFallbackLedger) Tip() ochainsync.Tip { return ochainsync.Tip{} }
 
 func (d *featureRecordingQueryDB) ReadyFeature(
 	kind ReadinessKind,
@@ -346,6 +386,51 @@ func TestQueryServiceGatesDatumAndTransactionBackfillsIndependently(
 	)
 	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
 	require.Equal(t, 1, db.txs)
+}
+
+func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
+	t.Parallel()
+	core, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(
+		t,
+		core,
+		dbtest.IndexerOptions{},
+	)
+	require.NoError(t, err)
+	indexedRaw := []byte{0x01}
+	indexedHash := lcommon.Blake2b256Hash(indexedRaw).Bytes()
+	archive := testutil.NewPayloadArchive()
+	datumDB.Metadata().(types.PayloadResolverSetter).SetPayloadResolver(archive)
+	txn := datumDB.Transaction(t.Context(), true)
+	defer txn.Rollback() //nolint:errcheck
+	txn.Metadata().(types.PayloadLocatorSetter).SetPayloadLocator(archive)
+	require.NoError(t, datumDB.SetDatum(indexedRaw, 1, txn))
+	require.NoError(t, txn.Commit())
+	liveRaw := []byte{0x02}
+	liveHash := lcommon.Blake2b256Hash(liveRaw).Bytes()
+	missingHash := bytes.Repeat([]byte{0x03}, 32)
+	ledger := &datumFallbackLedger{datums: map[string]*models.Datum{
+		string(liveHash): {Hash: liveHash, RawDatum: liveRaw},
+	}}
+	db := NewFeatureLedgerQueryDatabase(
+		ledger,
+		datumDB,
+		true,
+		false,
+		nil,
+	)
+
+	got, err := db.Datums(
+		t.Context(),
+		[][]byte{indexedHash, liveHash, missingHash},
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, indexedRaw, got[0].RawDatum)
+	require.Equal(t, liveRaw, got[1].RawDatum)
+	require.Nil(t, got[2])
+	require.Equal(t, [][]byte{liveHash, missingHash}, ledger.requested)
 }
 
 func coreTestOutput(

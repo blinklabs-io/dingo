@@ -152,6 +152,9 @@
       # provider: "builtin"
       # config:
         # port: 9090
+        # Persist a datum-only IndexerDB profile for ReadData. False keeps
+        # datum reads on the live UTxO set and opens no profile database.
+        # datumIndex: false
     # mcp:
       # Built-in Model Context Protocol (MCP) server for AI agent integration.
       # SQL tools require plugins.storage.metadata.provider: "sqlite".

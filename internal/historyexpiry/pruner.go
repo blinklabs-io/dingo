@@ -80,6 +80,10 @@ type Pruner struct {
 	cancel context.CancelFunc
 }
 
+var errExpiryAboveCeiling = errors.New(
+	"history expiry: block is above the current ceiling",
+)
+
 func NewPruner(cfg PrunerConfig) *Pruner {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -106,6 +110,15 @@ func (p *Pruner) pruneBlock(
 		}
 		if release != nil {
 			defer release()
+		}
+	}
+	if p.config.Ceiling != nil {
+		ceiling, ok, err := p.config.Ceiling(ctx)
+		if err != nil {
+			return fmt.Errorf("history expiry: read current ceiling: %w", err)
+		}
+		if !ok || next.Slot > ceiling {
+			return errExpiryAboveCeiling
 		}
 	}
 	if p.config.BeforeExpire != nil {
@@ -208,6 +221,9 @@ func (p *Pruner) recheckHeld(
 		err = p.expire(ctx, &database.BlobBlockResult{
 			Slot: block.Slot, Hash: block.Hash,
 		})
+		if errors.Is(err, errExpiryAboveCeiling) {
+			return append(kept, held[i:]...), false
+		}
 		if err == nil ||
 			errors.Is(err, types.ErrHistoryExpired) ||
 			errors.Is(err, models.ErrBlockNotFound) ||
@@ -376,6 +392,9 @@ func (p *Pruner) prune(ctx context.Context) {
 				}
 			}
 			if err := p.expire(ctx, next); err != nil {
+				if errors.Is(err, errExpiryAboveCeiling) {
+					return
+				}
 				if ctx.Err() != nil {
 					return
 				}

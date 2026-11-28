@@ -25,8 +25,26 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDefaultScopeExcludesCoreAndIndexerProfileSchemas(t *testing.T) {
+	t.Parallel()
+	scope := pgScope{}
+	predicate := scope.predicate("table_schema")
+	require.Contains(t, predicate, `dingo\_core\_`)
+	require.Contains(t, predicate, `dingo\_indexer\_`)
+	require.Contains(t, predicate, " AND ")
+	negated := scope.negated("nspname")
+	require.Contains(t, negated, `dingo\_core\_`)
+	require.Contains(t, negated, `dingo\_indexer\_`)
+	require.Contains(t, negated, " OR ")
+	require.Equal(t, []string{
+		"--exclude-schema=" + metadata.CoreNamespacePrefix + "*",
+		"--exclude-schema=" + metadata.IndexerProfileNamespacePrefix + "*",
+	}, scope.dumpArgs())
+}
 
 // TestConnEnvParsesURIStyleDSN validates that a URI-style postgres DSN is
 // correctly decomposed into the PG* environment variables pg_dump/

@@ -266,13 +266,22 @@ func (n *Node) shutdown() error {
 	// a goroutine using ledger state or the database failed to finish; phase 3
 	// then skips closing both.
 	storageDrainConfirmed := true
+	historyExpiryDrainConfirmed := true
 	for _, cs := range componentStopsForShutdownPhase1(n) {
 		if cs.name == "block producer credentials" && !storageDrainConfirmed {
+			continue
+		}
+		if cs.name == "storage feature backfill" &&
+			!historyExpiryDrainConfirmed {
 			continue
 		}
 		if stopErr := stopWithDeadline(
 			max(time.Until(deadline), 0), cs.name, cs.stop,
 		); stopErr != nil {
+			if cs.name == "history expiry" &&
+				errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				historyExpiryDrainConfirmed = false
+			}
 			if errors.Is(stopErr, errStorageDrainUnconfirmed) {
 				storageDrainConfirmed = false
 			}
@@ -342,13 +351,6 @@ func (n *Node) shutdown() error {
 				fmt.Errorf("block promotion shutdown: %w", stopErr))
 		}
 	}
-	if n.historyExpiry != nil {
-		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
-			err = errors.Join(
-				err,
-				fmt.Errorf("history expiry shutdown: %w", stopErr))
-		}
-	}
 
 	// API providers are stopped before consumers and stateful dependencies.
 	if n.pluginHost != nil {
@@ -415,16 +417,6 @@ func (n *Node) shutdown() error {
 		}
 		err = errors.Join(err, stopErr)
 	}
-	if stopErr := stopWithDeadline(
-		max(time.Until(deadline), 0), "storage feature backfill",
-		func() error { return n.stopStorageFeatureBackfill(ctx) },
-	); stopErr != nil {
-		if errors.Is(stopErr, errStorageDrainUnconfirmed) {
-			storageDrainConfirmed = false
-		}
-		err = errors.Join(err, stopErr)
-	}
-
 	n.config.logger.Info(
 		"shutdown phase 1 complete",
 		"elapsed", time.Since(shutdownStart).Round(time.Millisecond),

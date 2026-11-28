@@ -67,6 +67,9 @@ type Config struct {
 	// StorageMode controls retention of API-only transaction detail. Empty
 	// selects the consensus-focused core mode.
 	StorageMode string
+	// IndexerProfile names a restricted metadata schema. Empty selects the
+	// complete metadata schema.
+	IndexerProfile string
 	// Namespace names the provider-owned consensus namespace this store
 	// opened, the PostgreSQL schema or MySQL database derived from the
 	// adopted IndexerDB. Empty for a store opened on its configured location.
@@ -176,6 +179,7 @@ type Store struct {
 	dialect                 Dialect
 	logger                  *slog.Logger
 	storageMode             string
+	indexerProfile          string
 	namespace               string
 	// liveUtxo, when set, holds the live UTxO set: the store writes no utxo
 	// rows and resolves inputs through it. Set before the first write.
@@ -412,6 +416,7 @@ func New(config Config) (*Store, error) {
 		dialect:                     config.Dialect,
 		logger:                      config.Logger,
 		storageMode:                 config.StorageMode,
+		indexerProfile:              config.IndexerProfile,
 		namespace:                   config.Namespace,
 		committeeAuthRetentionSlots: config.CommitteeAuthRetentionSlots,
 		migrations:                  config.Migrations,

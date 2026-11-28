@@ -412,6 +412,42 @@ func TestLiveTxIndexWriteTakesOwnershipFromBackfill(t *testing.T) {
 	require.Nil(t, gotProgress)
 }
 
+// Taking a backfilled row into live ownership is itself journaled. Rolling
+// that live block back restores the ownership marker, so a later lineage reset
+// removes the historical row instead of leaving an orphan behind.
+func TestLiveTxIndexOwnershipRollsBackToBackfill(t *testing.T) {
+	t.Parallel()
+	set := openRecoverySet(t, utxoset.Config{})
+	rollbackPoint := slotPoint(20)
+	require.NoError(t, set.ApplyLedgerChanges(
+		&rollbackPoint,
+		ledger.LedgerChanges{},
+	))
+	point := slotPoint(30)
+	entry := ledger.TxIndexEntry{
+		Hash: txIndexHash(0xe6), BlockHash: point.Hash, Slot: point.Slot,
+		Type: 7, Valid: true,
+	}
+	progress := txIndexBackfillProgress(
+		4, 10, 3, 30, point.Hash, false,
+	)
+	require.NoError(t, set.MergeTxIndexBackfill(
+		[]ledger.TxIndexEntry{entry},
+		progress,
+	))
+	require.NoError(t, set.ApplyLedgerChanges(
+		&point,
+		ledger.LedgerChanges{TxIndex: []ledger.TxIndexEntry{entry}},
+	))
+
+	_, err := set.Rollback(rollbackPoint)
+	require.NoError(t, err)
+	require.NoError(t, set.ResetTxIndexBackfill())
+	got, err := set.TxIndexEntry(entry.Hash)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
 // Durable progress is monotonic and tied to one retained-history floor and
 // lineage. A stale worker cannot move it backwards or rewrite its floor.
 func TestTxIndexBackfillRejectsStaleProgress(t *testing.T) {

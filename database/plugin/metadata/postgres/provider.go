@@ -110,7 +110,7 @@ func RegisterProvider(host *plugin.Host) error {
 					return nil, nil, err
 				}
 			}
-			store, err := openScopedStore(cfg, deps, namespace)
+			store, err := openScopedStoreProfile(cfg, deps, namespace, profile)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -131,6 +131,15 @@ func openScopedStore(
 	cfg Config,
 	deps metadata.ProviderDependencies,
 	namespace string,
+) (*sqlstore.Store, error) {
+	return openScopedStoreProfile(cfg, deps, namespace, "")
+}
+
+func openScopedStoreProfile(
+	cfg Config,
+	deps metadata.ProviderDependencies,
+	namespace string,
+	profile string,
 ) (*sqlstore.Store, error) {
 	if cfg.PoolMaxOpenConns < 0 ||
 		cfg.PoolMaxIdleConns < 0 ||
@@ -171,6 +180,9 @@ func openScopedStore(
 	db.SetConnMaxLifetime(connMaxLifetime)
 	scope := pgScope{schema: namespace}
 	registry, err := migrations.PostgresRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(profile, "postgres")
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -183,6 +195,7 @@ func openScopedStore(
 		Dialect:             sqlstore.PostgresDialect(),
 		Logger:              deps.Logger,
 		StorageMode:         deps.StorageMode,
+		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
 		MigrationLocker: migrations.NewAdvisoryLocker(

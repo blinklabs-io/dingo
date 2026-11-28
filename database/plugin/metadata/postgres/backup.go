@@ -688,11 +688,10 @@ func pgQuoteIdentifier(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-// pgScope bounds the whole-database operations of a store to its own
-// schemas. The consensus schema of an adopted IndexerDB shares the database
-// with it: the consensus store covers only that schema, and the IndexerDB
-// every schema except the consensus ones, so neither backs up, restores or
-// resets the other.
+// pgScope bounds the whole-database operations of a store to its own schemas.
+// Consensus and partial-IndexerDB schemas share the configured API database;
+// each derived store covers only its exact schema, while the default store
+// excludes every derived namespace.
 type pgScope struct {
 	// schema is the consensus schema, empty for a store on its configured
 	// schema.
@@ -705,15 +704,21 @@ func (p pgScope) predicate(column string) string {
 	if p.schema != "" {
 		return column + " = '" + strings.ReplaceAll(p.schema, "'", "''") + "'"
 	}
-	return column + ` NOT LIKE '` +
-		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%'`
+	return "(" + column + ` NOT LIKE '` +
+		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%' AND ` +
+		column + ` NOT LIKE '` +
+		strings.ReplaceAll(metadata.IndexerProfileNamespacePrefix, "_", `\_`) +
+		`%')`
 }
 
-// negated returns an SQL condition on column selecting the consensus
-// schemas a scope without a schema leaves out.
+// negated returns an SQL condition on column selecting the derived schemas a
+// scope without a schema leaves out.
 func (p pgScope) negated(column string) string {
-	return column + ` LIKE '` +
-		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%'`
+	return "(" + column + ` LIKE '` +
+		strings.ReplaceAll(metadata.CoreNamespacePrefix, "_", `\_`) + `%' OR ` +
+		column + ` LIKE '` +
+		strings.ReplaceAll(metadata.IndexerProfileNamespacePrefix, "_", `\_`) +
+		`%')`
 }
 
 // dumpArgs returns the pg_dump arguments selecting the schemas in scope.
@@ -721,5 +726,8 @@ func (p pgScope) dumpArgs() []string {
 	if p.schema != "" {
 		return []string{"--schema=" + p.schema}
 	}
-	return []string{"--exclude-schema=" + metadata.CoreNamespacePrefix + "*"}
+	return []string{
+		"--exclude-schema=" + metadata.CoreNamespacePrefix + "*",
+		"--exclude-schema=" + metadata.IndexerProfileNamespacePrefix + "*",
+	}
 }

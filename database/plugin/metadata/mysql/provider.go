@@ -323,6 +323,9 @@ func openStore(
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(connMaxLifetime)
 	registry, err := migrations.MySQLRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(profile, "mysql")
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -335,6 +338,7 @@ func openStore(
 		Dialect:             sqlstore.MySQLDialect(),
 		Logger:              deps.Logger,
 		StorageMode:         deps.StorageMode,
+		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
 		MigrationLocker: migrations.NewAdvisoryLocker(

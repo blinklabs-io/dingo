@@ -59,6 +59,9 @@ type storageFeatureBackfill struct {
 	expiryMu     sync.RWMutex
 
 	mu        sync.Mutex
+	stopOnce  sync.Once
+	stopDone  chan struct{}
+	stopping  bool
 	datumErr  error
 	txErr     error
 	datumTip  ocommon.Point
@@ -123,6 +126,7 @@ func (n *Node) startStorageFeatureBackfill(ctx context.Context) error {
 		),
 		datumWake: make(chan struct{}, 1),
 		txWake:    make(chan struct{}, 1),
+		stopDone:  make(chan struct{}),
 	}
 	if !m.datumEnabled && !m.txEnabled {
 		return nil
@@ -135,7 +139,7 @@ func (n *Node) startStorageFeatureBackfill(ctx context.Context) error {
 	m.tipSub = n.eventBus.SubscribeFunc(ledger.TipEventType, func(event.Event) {
 		m.wake()
 	})
-	n.storageFeatureBackfill = m
+	n.storageFeatureBackfill.Store(m)
 	if m.datumEnabled {
 		m.wg.Add(1)
 		go m.run(workerCtx, plugin.StorageFeatureDatumIndex, m.datumWake)
@@ -198,10 +202,8 @@ func (m *storageFeatureBackfill) run(
 		switch feature {
 		case plugin.StorageFeatureDatumIndex:
 			err = m.backfillDatums(ctx)
-			m.datumReady.Store(err == nil)
 		case plugin.StorageFeatureTxHistoryBackfill:
 			err = m.backfillTransactions(ctx)
-			m.txReady.Store(err == nil)
 		case plugin.StorageFeatureBark,
 			plugin.StorageFeatureBlockfrost,
 			plugin.StorageFeatureCIP26,
@@ -215,7 +217,7 @@ func (m *storageFeatureBackfill) run(
 		default:
 			return
 		}
-		m.setError(feature, err)
+		m.publishResult(feature, err)
 		if errors.Is(err, errStorageFeatureBackfillReset) {
 			continue
 		}
@@ -267,6 +269,33 @@ func (m *storageFeatureBackfill) setError(
 		m.datumErr = err
 	case plugin.StorageFeatureTxHistoryBackfill:
 		m.txErr = err
+	case plugin.StorageFeatureBark,
+		plugin.StorageFeatureBlockfrost,
+		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureKupo,
+		plugin.StorageFeatureMCP,
+		plugin.StorageFeatureMesh,
+		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureUtxorpc:
+	default:
+	}
+}
+
+func (m *storageFeatureBackfill) publishResult(
+	feature plugin.StorageFeature,
+	err error,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ready := err == nil && !m.stopping
+	switch feature {
+	case plugin.StorageFeatureDatumIndex:
+		m.datumErr = err
+		m.datumReady.Store(ready)
+	case plugin.StorageFeatureTxHistoryBackfill:
+		m.txErr = err
+		m.txReady.Store(ready)
 	case plugin.StorageFeatureBark,
 		plugin.StorageFeatureBlockfrost,
 		plugin.StorageFeatureCIP26,
@@ -413,25 +442,38 @@ func (m *storageFeatureBackfill) prepareBlockExpiry(
 }
 
 func (n *Node) stopStorageFeatureBackfill(ctx context.Context) error {
-	m := n.storageFeatureBackfill
+	m := n.storageFeatureBackfill.Load()
 	if m == nil {
 		return nil
 	}
-	m.datumReady.Store(false)
-	m.txReady.Store(false)
-	n.storageFeatureBackfill = nil
-	if m.tipSub != 0 {
-		n.eventBus.Unsubscribe(ledger.TipEventType, m.tipSub)
+	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		m.stopping = true
+		m.datumReady.Store(false)
+		m.txReady.Store(false)
+		if m.stopDone == nil {
+			m.stopDone = make(chan struct{})
+		}
+		done := m.stopDone
+		tipSub := m.tipSub
 		m.tipSub = 0
-	}
-	if m.cancel != nil {
-		m.cancel()
-	}
-	done := make(chan struct{})
-	go func() {
-		m.wg.Wait()
-		close(done)
-	}()
+		cancel := m.cancel
+		m.mu.Unlock()
+		if tipSub != 0 {
+			n.eventBus.Unsubscribe(ledger.TipEventType, tipSub)
+		}
+		if cancel != nil {
+			cancel()
+		}
+		go func() {
+			m.wg.Wait()
+			n.storageFeatureBackfill.CompareAndSwap(m, nil)
+			close(done)
+		}()
+	})
+	m.mu.Lock()
+	done := m.stopDone
+	m.mu.Unlock()
 	select {
 	case <-done:
 		return nil
@@ -822,7 +864,7 @@ func (m *storageFeatureBackfill) finishTransactionBackfill(
 	if generation != m.txGen.Load() {
 		return errStorageFeatureBackfillReset
 	}
-	if progress == nil {
+	if progress == nil || progress.Lineage == nil {
 		m.txFloor.Store(0)
 		m.setTip(plugin.StorageFeatureTxHistoryBackfill, ocommon.Point{})
 		m.node.config.logger.Info(

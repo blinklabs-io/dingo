@@ -1553,6 +1553,14 @@ func WithUtxorpcPort(port uint) ConfigOptionFunc {
 	}
 }
 
+// WithUtxorpcDatumIndex enables the optional persistent datum index used by
+// UTxO RPC datum reads. Disabled by default.
+func WithUtxorpcDatumIndex(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.Plugins.API.Utxorpc.Config["datumIndex"] = enabled
+	}
+}
+
 // WithAPIConfig sets the shared api.tls policy applied to every
 // selected plugins.api.* provider (Blockfrost, Kupo, Mesh, UTxORPC) unless
 // that provider's own plugins.api.<name>.config.tls overrides a field.

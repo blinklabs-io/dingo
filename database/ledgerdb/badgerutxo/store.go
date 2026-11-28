@@ -103,6 +103,9 @@ type Store struct {
 	// txIndexBackfillMu serializes transaction-index backfill merges and a
 	// lineage reset, whose DropPrefix must not race a historical merge.
 	txIndexBackfillMu sync.Mutex
+	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
+	// and before its deletion transaction. Only tests set it.
+	afterTxIndexBackfillOwnedScan func()
 	// budgetEntries, budgetBytes and afterChunk replace Badger's limits and
 	// observe a chunked batch between transactions. Only tests set them.
 	budgetEntries, budgetBytes int64

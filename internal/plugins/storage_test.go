@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
@@ -240,13 +241,49 @@ func TestOpenIndexerProfileUsesDedicatedSQLiteDirectory(t *testing.T) {
 		deps,
 	)
 	require.NoError(t, err)
+	lastIndex := uint64(3)
+	require.NoError(t, indexer.Metadata().SetBackfillCheckpoint(
+		&models.BackfillCheckpoint{
+			Phase: "datum_index/v1", LastIndexID: &lastIndex,
+			LastSlot: 7, StartedAt: time.Now(), UpdatedAt: time.Now(),
+		},
+		nil,
+	))
+	require.NoError(t, indexer.Metadata().SetSyncState(
+		"storage_feature/datum_index/v1/floor", "7", nil,
+	))
 	require.NoError(t, indexer.Close())
-	require.FileExists(t, filepath.Join(
+	profilePath := filepath.Join(
 		dataDir,
 		IndexerDirName,
 		"datum_index",
 		"metadata.sqlite",
-	))
+	)
+	require.FileExists(t, profilePath)
+	raw, err := sql.Open("sqlite", "file:"+profilePath+"?mode=ro")
+	require.NoError(t, err)
+	defer raw.Close()
+	rows, err := raw.QueryContext(t.Context(), `
+SELECT name FROM sqlite_master
+WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+ORDER BY name`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		tables = append(tables, name)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []string{
+		"backfill_checkpoint",
+		"datum",
+		"node_settings",
+		"node_settings_gate",
+		"schema_migrations",
+		"sync_state",
+	}, tables)
 	require.NoFileExists(t, filepath.Join(
 		dataDir,
 		IndexerDirName,

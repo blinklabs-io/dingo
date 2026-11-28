@@ -377,7 +377,7 @@ func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 		if !datumEnabled && !txEnabled {
 			return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
 		}
-		backfill := n.storageFeatureBackfill
+		backfill := n.storageFeatureBackfill.Load()
 		ready := func(kind utxorpc.ReadinessKind) (bool, error) {
 			if backfill == nil {
 				return false, nil

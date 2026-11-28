@@ -120,6 +120,22 @@ func journalRow(txn *badger.Txn, slot uint64, pk []byte) error {
 	return txn.Set(jk, before)
 }
 
+func takeTxIndexBackfillOwnership(
+	txn *badger.Txn,
+	slot uint64,
+	key []byte,
+) error {
+	marker := txIndexBackfillOwnedKey(key[1:])
+	_, owned, err := getRow(txn, marker)
+	if err != nil || !owned {
+		return err
+	}
+	if err := journalRow(txn, slot, marker); err != nil {
+		return err
+	}
+	return txn.Delete(marker)
+}
+
 func putRows(txn *badger.Txn, puts []RowPut) error {
 	for _, p := range puts {
 		if p.WipeRewardEpoch {
@@ -163,7 +179,7 @@ func putRows(txn *badger.Txn, puts []RowPut) error {
 			return err
 		}
 		if !p.Delete && p.Key[0] == TxIndexTag {
-			if err := txn.Delete(txIndexBackfillOwnedKey(p.Key[1:])); err != nil {
+			if err := takeTxIndexBackfillOwnership(txn, p.Slot, p.Key); err != nil {
 				return err
 			}
 		}

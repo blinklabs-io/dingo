@@ -161,6 +161,30 @@ func TestTxIndexEntriesForBlockUsesCanonicalExpandedIndexes(t *testing.T) {
 	}
 }
 
+func TestTransactionBodyLevelUtxorpcUsesChildBody(t *testing.T) {
+	t.Parallel()
+	tx := &dijkstra.DijkstraTransaction{
+		Body: dijkstra.DijkstraTransactionBody{
+			TxFee: 99,
+			TxSubTransactions: cbor.NewSetType(
+				[]dijkstra.DijkstraSubTransaction{{
+					Body: dijkstra.DijkstraSubTransactionBody{Ttl: 42},
+				}},
+				true,
+			),
+		},
+		TxIsValid: true,
+	}
+	levels := TransactionLevelsForApply(tx)
+	require.Len(t, levels, 2)
+	child := levels[0]
+	converted, err := child.Utxorpc()
+	require.NoError(t, err)
+	require.Equal(t, child.Hash().Bytes(), converted.Hash)
+	require.NotEqual(t, tx.Hash().Bytes(), converted.Hash)
+	require.EqualValues(t, 42, converted.GetValidity().GetTtl())
+}
+
 func TestTxIndexEntriesForBlockRejectsOutOfRangeEra(t *testing.T) {
 	t.Parallel()
 	point := ocommon.NewPoint(42, bytes.Repeat([]byte{0x42}, 32))

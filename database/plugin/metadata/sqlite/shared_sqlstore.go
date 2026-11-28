@@ -609,6 +609,17 @@ func NewSQLStore(
 	return store, err
 }
 
+func newProfileSQLStore(
+	config Config,
+	dependencies metadata.ProviderDependencies,
+	profile string,
+) (*sqlstore.Store, error) {
+	store, _, _, err := openSQLStoreWithDialectProfile(
+		config, dependencies, sqlstore.SQLiteDialect(), profile,
+	)
+	return store, err
+}
+
 // BeforeOpenDataDir, when non-nil, is called with the resolved data directory
 // of every file-backed store immediately before the database file is opened.
 // It exists so a test binary can place an already-migrated database in the
@@ -650,6 +661,15 @@ func openSQLStoreWithDialect(
 	dependencies metadata.ProviderDependencies,
 	dialect sqlstore.Dialect,
 ) (*sqlstore.Store, *sql.DB, *sql.DB, error) {
+	return openSQLStoreWithDialectProfile(config, dependencies, dialect, "")
+}
+
+func openSQLStoreWithDialectProfile(
+	config Config,
+	dependencies metadata.ProviderDependencies,
+	dialect sqlstore.Dialect,
+	profile string,
+) (*sqlstore.Store, *sql.DB, *sql.DB, error) {
 	if config.MaxConnections < 0 {
 		return nil, nil, nil, errors.New(
 			"SQLite maxConnections must not be negative",
@@ -673,6 +693,12 @@ func openSQLStoreWithDialect(
 		maxConnections = DefaultMaxConnections
 	}
 	registry, err := migrations.SQLiteRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(
+			profile,
+			dialect.Name(),
+		)
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -814,6 +840,7 @@ func openSQLStoreWithDialect(
 		Dialect:                 dialect,
 		Logger:                  dependencies.Logger,
 		StorageMode:             dependencies.StorageMode,
+		IndexerProfile:          profile,
 		Migrations:              registry,
 		MigrationLocker:         locker,
 		Prepare:                 prepare,

@@ -126,7 +126,7 @@ type Node struct {
 	indexerDB              *database.Database
 	datumIndexDB           *database.Database
 	indexerStore           *indexerdb.Store
-	storageFeatureBackfill *storageFeatureBackfill
+	storageFeatureBackfill atomic.Pointer[storageFeatureBackfill]
 	releasingBlocks        atomic.Bool
 	indexerWriter          IndexerWriter
 	indexerWakeSub         event.EventSubscriberId
@@ -1259,6 +1259,12 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return err
 	}
 	started = append(started, func() {
+		if !ledgerStateDrainConfirmed {
+			n.config.logger.Error(
+				"skipping storage feature database close during startup-failure cleanup because its worker drain was not confirmed",
+			)
+			return
+		}
 		if err := n.closeStorageFeatureStores(); err != nil {
 			n.config.logger.Error(
 				"storage feature database close failed",
@@ -1266,18 +1272,6 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 	})
-
-	if n.config.historyExpiry.Enabled {
-		n.historyExpiry = n.newHistoryExpiryPruner()
-
-		if err := n.historyExpiry.Start(n.ctx); err != nil {
-			return fmt.Errorf("failed to start history expiry: %w", err)
-		}
-
-		started = append(started, func() {
-			_ = n.historyExpiry.Stop(context.Background())
-		})
-	}
 
 	// Unconditional and independent of history expiry: the committee
 	// hot-key authorization pruner in the metadata store always runs and
@@ -1437,6 +1431,15 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 	})
+	if n.config.historyExpiry.Enabled {
+		n.historyExpiry = n.newHistoryExpiryPruner()
+		if err := n.historyExpiry.Start(n.ctx); err != nil {
+			return fmt.Errorf("failed to start history expiry: %w", err)
+		}
+		started = append(started, func() {
+			_ = n.historyExpiry.Stop(context.Background())
+		})
+	}
 	// The promoter reads the started ledger's immutable point, so it starts
 	// after the ledger has prepared its epoch cache.
 	if n.immutableEnabled() {

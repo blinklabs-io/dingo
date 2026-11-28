@@ -133,23 +133,41 @@ func (n *Node) newPeerGovernor() *peergov.PeerGovernor {
 }
 
 func (n *Node) newHistoryExpiryPruner() *historyexpiry.Pruner {
-	return historyexpiry.NewPruner(n.newHistoryExpiryPrunerConfig())
+	return historyexpiry.NewPruner(n.newHistoryExpiryPrunerConfig(
+		n.storageFeatureBackfill.Load(),
+	))
 }
 
-func (n *Node) newHistoryExpiryPrunerConfig() historyexpiry.PrunerConfig {
+func (n *Node) newHistoryExpiryPrunerConfig(
+	backfill *storageFeatureBackfill,
+) historyexpiry.PrunerConfig {
 	prunerFreq := n.config.historyExpiry.Frequency
 	if prunerFreq <= 0 {
 		prunerFreq = time.Hour
 	}
 	return historyexpiry.PrunerConfig{
-		LedgerState:  n.ledgerState,
-		DB:           n.db,
-		Logger:       n.config.logger,
-		Frequency:    prunerFreq,
-		Ceiling:      n.historyExpiryCeiling,
-		Held:         n.historyExpiryHeld,
-		ExpireGuard:  n.storageFeatureExpiryGuard,
-		BeforeExpire: n.prepareIndexerBlockExpiry,
+		LedgerState: n.ledgerState,
+		DB:          n.db,
+		Logger:      n.config.logger,
+		Frequency:   prunerFreq,
+		Ceiling: func(ctx context.Context) (uint64, bool, error) {
+			return n.historyExpiryCeilingWithManager(ctx, backfill)
+		},
+		Held: n.historyExpiryHeld,
+		ExpireGuard: func(
+			ctx context.Context, slot uint64, hash []byte,
+		) (func(), error) {
+			return n.storageFeatureExpiryGuardWithManager(
+				ctx, slot, hash, backfill,
+			)
+		},
+		BeforeExpire: func(
+			ctx context.Context, slot uint64, hash []byte,
+		) error {
+			return n.prepareIndexerBlockExpiryWithManager(
+				ctx, slot, hash, backfill,
+			)
+		},
 	}
 }
 
@@ -161,11 +179,22 @@ func (n *Node) prepareIndexerBlockExpiry(
 	slot uint64,
 	hash []byte,
 ) error {
+	return n.prepareIndexerBlockExpiryWithManager(
+		ctx, slot, hash, n.storageFeatureBackfill.Load(),
+	)
+}
+
+func (n *Node) prepareIndexerBlockExpiryWithManager(
+	ctx context.Context,
+	slot uint64,
+	hash []byte,
+	backfill *storageFeatureBackfill,
+) error {
 	if n.indexerDB != nil {
 		return n.indexerDB.PrepareBlockExpiry(ctx, slot, hash)
 	}
-	if m := n.storageFeatureBackfill; m != nil {
-		return m.prepareBlockExpiry(ctx, slot)
+	if backfill != nil {
+		return backfill.prepareBlockExpiry(ctx, slot)
 	}
 	if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
 		n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {
@@ -177,14 +206,25 @@ func (n *Node) prepareIndexerBlockExpiry(
 // storageFeatureExpiryGuard keeps the feature worker from reading or
 // committing a block between its synchronous reset and physical expiry.
 func (n *Node) storageFeatureExpiryGuard(
+	ctx context.Context,
+	slot uint64,
+	hash []byte,
+) (func(), error) {
+	return n.storageFeatureExpiryGuardWithManager(
+		ctx, slot, hash, n.storageFeatureBackfill.Load(),
+	)
+}
+
+func (n *Node) storageFeatureExpiryGuardWithManager(
 	_ context.Context,
 	_ uint64,
 	_ []byte,
+	backfill *storageFeatureBackfill,
 ) (func(), error) {
 	if n.indexerDB != nil {
 		return nil, nil
 	}
-	m := n.storageFeatureBackfill
+	m := backfill
 	if m == nil {
 		if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
 			n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {
@@ -216,7 +256,18 @@ func (n *Node) historyExpiryHeld(
 // historyExpiryCeiling keeps history expiry behind every derived-store writer
 // that reads block bodies from the consensus store. It expires nothing an
 // IndexerDB or plugin SDK feature backfill has not durably indexed.
-func (n *Node) historyExpiryCeiling(context.Context) (uint64, bool, error) {
+func (n *Node) historyExpiryCeiling(
+	ctx context.Context,
+) (uint64, bool, error) {
+	return n.historyExpiryCeilingWithManager(
+		ctx, n.storageFeatureBackfill.Load(),
+	)
+}
+
+func (n *Node) historyExpiryCeilingWithManager(
+	_ context.Context,
+	backfill *storageFeatureBackfill,
+) (uint64, bool, error) {
 	ceiling := ^uint64(0)
 	store := n.indexerStore
 	if store != nil {
@@ -232,7 +283,7 @@ func (n *Node) historyExpiryCeiling(context.Context) (uint64, bool, error) {
 	if n.indexerDB != nil {
 		return ceiling, true, nil
 	}
-	m := n.storageFeatureBackfill
+	m := backfill
 	if m == nil {
 		if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
 			n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {

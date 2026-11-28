@@ -1,0 +1,65 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package badgerutxo
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/dgraph-io/badger/v4"
+	"github.com/stretchr/testify/require"
+)
+
+func TestResetTxIndexBackfillRechecksOwnershipBeforeDelete(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	hash := bytes.Repeat([]byte{0x11}, hashLen)
+	blockHash := bytes.Repeat([]byte{0x22}, hashLen)
+	key := TxIndexKey(hash)
+	require.NoError(t, s.MergeTxIndexBackfill(
+		[]TxIndexBackfillRow{{Key: key, Value: []byte("historical")}},
+		TxIndexBackfillProgress{
+			Cursor: 2,
+			Floor:  10,
+			Lineage: &TxIndexBackfillLineage{
+				Index: 1,
+				Slot:  20,
+				Hash:  blockHash,
+			},
+		},
+	))
+
+	s.afterTxIndexBackfillOwnedScan = func() {
+		s.afterTxIndexBackfillOwnedScan = nil
+		require.NoError(t, s.update(func(txn *badger.Txn) error {
+			if err := txn.Delete(txIndexBackfillOwnedKey(hash)); err != nil {
+				return err
+			}
+			return txn.Set(key, []byte("live"))
+		}))
+	}
+	require.NoError(t, s.ResetTxIndexBackfill())
+
+	value, ok, err := s.Row(key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []byte("live"), value)
+	progress, err := s.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Nil(t, progress)
+}

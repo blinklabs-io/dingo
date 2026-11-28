@@ -340,6 +340,9 @@ func (s *Store) ResetTxIndexBackfill() error {
 		if len(owned) == 0 {
 			return nil
 		}
+		if s.afterTxIndexBackfillOwnedScan != nil {
+			s.afterTxIndexBackfillOwnedScan()
+		}
 		for _, marker := range owned {
 			if len(marker) != len(txIndexBackfillOwnedPrefix)+hashLen {
 				return fmt.Errorf(
@@ -350,6 +353,13 @@ func (s *Store) ResetTxIndexBackfill() error {
 		}
 		if err := s.update(func(txn *badger.Txn) error {
 			for _, marker := range owned {
+				_, stillOwned, err := getRow(txn, marker)
+				if err != nil {
+					return err
+				}
+				if !stillOwned {
+					continue
+				}
 				hash := marker[len(txIndexBackfillOwnedPrefix):]
 				if err := txn.Delete(TxIndexKey(hash)); err != nil {
 					return err

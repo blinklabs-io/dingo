@@ -16,6 +16,7 @@ package dingo
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"strconv"
@@ -40,6 +41,65 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStorageFeatureBackfillStopRetainsManagerUntilWorkerExits(t *testing.T) {
+	t.Parallel()
+	n := &Node{}
+	m := &storageFeatureBackfill{
+		node:      n,
+		txEnabled: true,
+		stopDone:  make(chan struct{}),
+	}
+	m.txReady.Store(true)
+	m.wg.Add(1)
+	n.storageFeatureBackfill.Store(m)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := n.stopStorageFeatureBackfill(ctx)
+	require.ErrorIs(t, err, errStorageDrainUnconfirmed)
+	require.Same(t, m, n.storageFeatureBackfill.Load())
+	require.False(t, m.txReady.Load())
+
+	m.publishResult(plugin.StorageFeatureTxHistoryBackfill, nil)
+	require.False(t, m.txReady.Load(), "a stopped worker cannot restore readiness")
+
+	m.wg.Done()
+	require.NoError(t, n.stopStorageFeatureBackfill(t.Context()))
+	require.Nil(t, n.storageFeatureBackfill.Load())
+}
+
+func TestHistoryExpiryCallbacksRemainBoundToTheirBackfillManager(t *testing.T) {
+	t.Parallel()
+	n := &Node{}
+	first := &storageFeatureBackfill{node: n}
+	second := &storageFeatureBackfill{node: n}
+	n.storageFeatureBackfill.Store(first)
+	cfg := n.newHistoryExpiryPrunerConfig(first)
+	n.storageFeatureBackfill.Store(second)
+
+	release, err := cfg.ExpireGuard(t.Context(), 1, nil)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	require.False(t, first.expiryMu.TryLock())
+	require.True(t, second.expiryMu.TryLock())
+	second.expiryMu.Unlock()
+	release()
+	require.True(t, first.expiryMu.TryLock())
+	first.expiryMu.Unlock()
+}
+
+func TestStorageFeatureBackfillStopsAfterHistoryExpiry(t *testing.T) {
+	t.Parallel()
+	n := &Node{}
+	n.storageFeatureBackfill.Store(&storageFeatureBackfill{node: n})
+	n.historyExpiry = n.newHistoryExpiryPruner()
+
+	stops := n.quiesceComponentStops()
+	require.Len(t, stops, 2)
+	require.Equal(t, "history expiry", stops[0].name)
+	require.Equal(t, "storage feature backfill", stops[1].name)
+}
 
 func setDatumFeatureProgress(
 	t *testing.T,
@@ -171,26 +231,6 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	ready, err := worker.readiness(utxorpc.ReadinessTxHistory)
 	require.NoError(t, err)
 	require.True(t, ready)
-
-	// The query database keeps the manager it was constructed with. Quiescing
-	// the node can clear its manager pointer while the API is still draining.
-	n.config.storageFeatures = []plugin.StorageFeature{
-		plugin.StorageFeatureTxHistoryBackfill,
-	}
-	n.storageFeatureBackfill = worker
-	queryDB := n.utxorpcQueryDatabase()
-	n.storageFeatureBackfill = nil
-	featureReadiness, ok := queryDB.(utxorpc.QueryFeatureReadiness)
-	require.True(t, ok)
-	ready, err = featureReadiness.ReadyFeature(utxorpc.ReadinessTxHistory)
-	require.NoError(t, err)
-	require.True(t, ready)
-	n.storageFeatureBackfill = worker
-	require.NoError(t, n.stopStorageFeatureBackfill(t.Context()))
-	ready, err = featureReadiness.ReadyFeature(utxorpc.ReadinessTxHistory)
-	require.NoError(t, err)
-	require.False(t, ready, "stopping the captured manager fails closed")
-
 	ls.SetTipForTesting(ochainsync.Tip{
 		Point:       ocommon.NewPoint(last.SlotNumber()+1, last.Hash().Bytes()),
 		BlockNumber: last.BlockNumber() + 1,
@@ -198,6 +238,29 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	ready, err = worker.readiness(utxorpc.ReadinessTxHistory)
 	require.NoError(t, err)
 	require.False(t, ready, "a newer ledger tip is unavailable until indexed")
+	ls.SetTipForTesting(ochainsync.Tip{
+		Point: ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
+	})
+
+	// The query database keeps the manager it was constructed with. Quiescing
+	// the node can clear its manager pointer while the API is still draining.
+	n.config.storageFeatures = []plugin.StorageFeature{
+		plugin.StorageFeatureTxHistoryBackfill,
+	}
+	n.storageFeatureBackfill.Store(worker)
+	queryDB := n.utxorpcQueryDatabase()
+	n.storageFeatureBackfill.Store(nil)
+	featureReadiness, ok := queryDB.(utxorpc.QueryFeatureReadiness)
+	require.True(t, ok)
+	ready, err = featureReadiness.ReadyFeature(utxorpc.ReadinessTxHistory)
+	require.NoError(t, err)
+	require.True(t, ready)
+	n.storageFeatureBackfill.Store(worker)
+	require.NoError(t, n.stopStorageFeatureBackfill(t.Context()))
+	ready, err = featureReadiness.ReadyFeature(utxorpc.ReadinessTxHistory)
+	require.NoError(t, err)
+	require.False(t, ready, "stopping the captured manager fails closed")
+
 }
 
 func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
@@ -275,6 +338,32 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	require.NotNil(t, progress)
 	require.True(t, progress.Complete)
 	require.Equal(t, blocks[1].SlotNumber(), progress.Floor)
+}
+
+func TestTransactionHistoryBackfillFinishesEmptyResetProgress(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(
+		t,
+		&database.Config{DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	set := livesettest.OpenLedgerDB(t, db)
+	n := &Node{db: db, utxoSet: set}
+	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	worker := &storageFeatureBackfill{node: n}
+
+	require.NoError(t, worker.finishTransactionBackfill(
+		&ledger.TxIndexBackfillProgress{},
+		0,
+		0,
+		time.Now(),
+		set.DataBytes(),
+		0,
+		0,
+	))
+	progress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Nil(t, progress)
 }
 
 func TestDatumBackfillStartsAfterExpiredBlocks(t *testing.T) {
@@ -386,7 +475,7 @@ func TestHistoryExpiryCeilingFollowsStorageFeatureBackfills(t *testing.T) {
 		datumWake:    make(chan struct{}, 1),
 		txWake:       make(chan struct{}, 1),
 	}
-	n.storageFeatureBackfill = m
+	n.storageFeatureBackfill.Store(m)
 
 	ceiling, ok, err := n.historyExpiryCeiling(t.Context())
 	require.NoError(t, err)
@@ -474,7 +563,7 @@ func TestHistoryExpiryResetsReadyStorageFeaturesBeforePruning(t *testing.T) {
 	}
 	m.datumReady.Store(true)
 	m.txReady.Store(true)
-	n.storageFeatureBackfill = m
+	n.storageFeatureBackfill.Store(m)
 
 	release, err := n.storageFeatureExpiryGuard(t.Context(), 20, blockHash)
 	require.NoError(t, err)

@@ -352,6 +352,7 @@ func OpenIndexerDatabase(
 	cfg := *dbConfig
 	cfg.Role = database.RoleIndexer
 	cfg.StorageMode = "api"
+	cfg.IndexerProfile = selections.IndexerProfile
 	cfg.PromRegistry = deps.PromRegistry
 	blocks, err := database.NewIndexerBlobStore(consensus.Blob(), store)
 	if err != nil {

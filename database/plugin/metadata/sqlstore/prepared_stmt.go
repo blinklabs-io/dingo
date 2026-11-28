@@ -40,6 +40,9 @@ var (
 
 // hotList returns the hot statements of the store's dialect.
 func (s *Store) hotList() []string {
+	if s.indexerProfile != "" {
+		return nil
+	}
 	if s.dialect.Name() == "sqlite" {
 		return hotStatements
 	}

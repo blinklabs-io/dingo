@@ -25,9 +25,10 @@ import (
 )
 
 type ProviderConfig struct {
-	Port uint                `yaml:"port"`
-	Host string              `yaml:"host"`
-	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	Port       uint                `yaml:"port"`
+	Host       string              `yaml:"host"`
+	TLS        apiconfig.TLSPolicy `yaml:"tls"`
+	DatumIndex bool                `yaml:"datumIndex"`
 }
 
 type ProviderDependencies struct {
@@ -52,10 +53,13 @@ func RegisterProvider(host *plugin.Host) error {
 			Storage: plugin.StorageRequirements{
 				Tier: plugin.StorageTierCore,
 				Features: []plugin.StorageFeature{
-					plugin.StorageFeatureDatumIndex,
 					plugin.StorageFeatureTxHistoryBackfill,
 					plugin.StorageFeatureUtxorpc,
 				},
+				OptionalFeatures: []plugin.OptionalStorageFeature{{
+					Feature:   plugin.StorageFeatureDatumIndex,
+					ConfigKey: "datumIndex",
+				}},
 			},
 		},
 		func() ProviderConfig {
