@@ -71,7 +71,6 @@ import (
 	"github.com/blinklabs-io/dingo/api/mesh"
 	"github.com/blinklabs-io/dingo/api/utxorpc"
 	"github.com/blinklabs-io/dingo/bark"
-	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -732,7 +731,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 		return fmt.Errorf("consensus database compatibility: %w", err)
 	}
 
-	cm, err := chain.NewManager(ctx, n.db, n.eventBus, n.config.promRegistry)
+	cm, err := n.newChainManager(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
