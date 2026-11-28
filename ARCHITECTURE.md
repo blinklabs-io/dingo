@@ -104,6 +104,12 @@ ledger dependency. Forging receives validation, stake, clock and broadcast
 interfaces. API servers expose local service interfaces; composition supplies
 adapters for the ledger, indexer and mempool they need.
 
+Ouroboros handlers depend on the ledger role they need for protocol handling,
+not the built-in ledger state implementation. Node composition supplies that
+role when it constructs the network protocols. The exported `LedgerState`
+accessor retains its concrete return type for source compatibility; the import
+boundary permits that type only inside the accessor.
+
 `event` owns the communication primitive. Event semantics and payload types
 belong to the component that owns the underlying behavior. A consumer does
 not gain authority to mutate the producer's state merely by subscribing.
@@ -224,9 +230,10 @@ contract into a general historical database API.
 
 The ledger database opens without an SQL metadata store. Its live state is
 held in the journaled Badger set. The API-mode IndexerDB has its own metadata
-store and progress point. Some composition and backfill adapters still read
-retained ledger facts; those adapters do not give validation a dependency on
-the indexer.
+store and progress point. The indexer derives its ledger facts by replaying
+canonical blocks through the same epoch engine the ledger uses; it reads only
+the blocks and the tip from the ledger, and the ledger retains nothing on its
+behalf.
 
 ### Commit and recovery guarantees
 
@@ -273,6 +280,16 @@ mode additionally maintains the IndexerDB. Archive retention and history
 expiry govern stored payload availability independently of ledger validity;
 pruning payloads must preserve live outputs, rollback requirements and the
 trust boundary from which the node can recover.
+
+The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
+metadata and similar columns hold offsets that readers resolve through the
+block stores. Block retention therefore follows the indexer. No block expires
+before the indexer has indexed it, a block stays while an active payload
+(one a live output, a pending parameter update or current Midnight state
+uses) names its bytes, and the ledger keeps the bodies a rollback abandoned
+until the indexer has rolled back past them. An active output whose block has
+expired still resolves through the ledger's live UTxO set; inactive history
+reports that it has expired.
 
 The operator selects the storage mode; consumers do not promote it. Every
 storage consumer, whether a plugin provider or a built-in service, declares the
@@ -423,9 +440,21 @@ is not proof that the rest of the node has stopped.
 
 The SDK is a separate module for plugin and chain-role contracts. It cannot
 import the node module or its internal packages, and Cardano-specific types
-are isolated under `sdk/cardano`. The current role adapters describe seams;
-they do not yet replace the node's execution paths. Import-boundary checks
-cover both modules.
+are isolated under `sdk/cardano`. Ouroboros and chain management read the
+ledger through the SDK ledger role, and chain selection compares neutral SDK points and tips
+through the SDK consensus role. The root composition layer adapts Cardano's
+ledger and observed Praos select views without exposing those concrete
+dependencies to the execution path in either package. A compatibility-only
+alias preserves the original exported `ChainSelectorConfig.Consensus` provider
+type; the import-boundary check exempts that one file and rejects the concrete
+dependency everywhere else. Node composition also adapts the selected built-in
+Cardano mempool provider to the optional SDK mempool role; network transaction
+admission uses that role, while relay, forging and query paths retain the
+domain-owned mempool service. Cardano's default, FIFO and DAG implementations
+remain built in rather than externally supplied. Import-boundary checks cover
+both modules, keep the built-in providers below the SDK role adapter and
+prevent the execution packages from restoring the concrete dependency
+direction.
 
 ## Concurrency and communication
 
@@ -453,6 +482,12 @@ store generation that created their transaction and waits for old users
 before closing it. Request cancellation belongs to the serving instance so
 closing an old connection cannot cancel a replacement's requests.
 
+Closing an Ouroboros connection returns only after the callbacks running on it
+have returned, so a close has the same lock hazard as a publication. Code that
+is a callback of the connection, or holds a lock one takes, only begins the
+shutdown. Other code waits for it under a bounded timeout. A callback that
+blocks must end when the connection begins shutting down.
+
 Event delivery details are specified in [event/doc.go](event/doc.go). Local
 lock protocols, queue sizing, timers and worker scheduling are documented
 beside their implementation.
@@ -467,7 +502,10 @@ to the request, rather than redirecting validation through an API database.
 
 Bark exposes node management, database lifecycle and event services. Its
 remote event stream is a separate delivery boundary; slow remote clients
-must not hold the internal ledger's event consumers. MCP, Midnight and DMQ
+must not hold the internal ledger's event consumers. A node can also follow
+other nodes' event streams: Bark republishes their events on the local
+EventBus under a distinct type that its own event stream does not serve, so
+a followed event is never sent back out. MCP, Midnight and DMQ
 have dedicated adapters and lifecycle ownership. Off-chain metadata enriches
 API results without becoming consensus input.
 

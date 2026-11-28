@@ -1260,6 +1260,23 @@ type TransactionStore interface {
 		types.Txn,
 	) (int, error)
 
+	// CountTransactionsByExactAddress returns the number of applied
+	// transactions with an address_transaction row for the credential pair,
+	// optionally within an inclusive (slot, block index) range, that produce,
+	// spend, return as collateral, consume as collateral or reference an
+	// output whose utxo_address row holds the rendered address. It reads only
+	// utxo_address, so it is complete only in API storage mode once the
+	// UTxO address backfill has finished.
+	CountTransactionsByExactAddress(
+		[]byte, // rendered address (Address.String())
+		[]byte, // paymentKey
+		uint8, // credentialTag
+		[]byte, // stakingKey
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) (int, error)
+
 	// CountTransactionsByPaymentCred returns the total number of
 	// transactions involving the provided payment credential across every
 	// address that carries it, regardless of staking part. paymentScript
@@ -1979,7 +1996,8 @@ type MetadataStore interface {
 
 	// DeleteMidnightRegistrationsByBlock removes all registration rows for
 	// the given block number and returns them so the caller can update the
-	// in-memory tracked-UTxO set. Used during chain rollback.
+	// in-memory tracked-UTxO set. Each row's FullDatum is the resolved datum
+	// and FullDatumOffset the stored offset. Used during chain rollback.
 	DeleteMidnightRegistrationsByBlock(
 		types.Txn,
 		uint64,
@@ -1987,7 +2005,8 @@ type MetadataStore interface {
 
 	// DeleteMidnightDeregistrationsByBlock removes all deregistration rows
 	// for the given block number and returns them so the caller can restore
-	// the in-memory tracked-UTxO set. Used during chain rollback.
+	// the in-memory tracked-UTxO set. Each row's FullDatum is the resolved
+	// datum and FullDatumOffset the stored offset. Used during chain rollback.
 	DeleteMidnightDeregistrationsByBlock(
 		types.Txn,
 		uint64,
@@ -2866,6 +2885,15 @@ type MetadataStore interface {
 		types.Txn,
 	) (uint64, error)
 
+	// GetAssetQuantitiesByPolicyAndName returns the sum of live quantities
+	// for each asset, aligned with the input; an asset with no live holding
+	// totals zero. It reads every asset with a bounded number of statements
+	// rather than one per asset.
+	GetAssetQuantitiesByPolicyAndName(
+		[]models.MintedAsset,
+		types.Txn,
+	) ([]uint64, error)
+
 	// GetAssetMintBurnInfo returns the hash of the earliest transaction that
 	// minted the asset (its initial mint) and the total number of recorded
 	// mint/burn events for the asset. Returns (nil, 0, nil) when the asset has
@@ -3368,9 +3396,9 @@ type MetadataStore interface {
 	DeleteRewardStateAfterSlot(uint64, types.Txn) error
 
 	// DeleteRewardStateBeforeEpoch deletes reward-state rows older than the
-	// retained snapshot window. This is the CORE storage-mode pruning path:
-	// it deletes both reward_stake_input and reward_account_output, except a
-	// credited round's unfolded account outputs. See snapshot.Manager's
+	// retained snapshot window, in every storage mode: it deletes both
+	// reward_stake_input and reward_account_output, except a credited
+	// round's unfolded account outputs. See snapshot.Manager's
 	// cleanupOldSnapshots for the window.
 	DeleteRewardStateBeforeEpoch(context.Context, uint64, types.Txn) error
 
@@ -3588,6 +3616,18 @@ type AddressTransactionIndexRebuilder interface {
 		context.Context,
 		func(context.Context, models.Transaction) ([]models.AddressTransaction, error),
 	) error
+}
+
+// ActivePayloadChecker is implemented by stores whose payload columns name
+// block bytes. History expiry asks it whether a block still holds a payload in
+// use before expiring the block.
+type ActivePayloadChecker interface {
+	BlockHoldsActivePayloads(
+		ctx context.Context,
+		slot uint64,
+		hash []byte,
+		currentEpoch uint64,
+	) (bool, error)
 }
 
 // UtxoSpendStateReader optionally narrows consumed-input recovery reads. A nil

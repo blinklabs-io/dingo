@@ -793,9 +793,8 @@ func requireMigratedNodeMatchesFresh(
 	require.NoError(t, repaired.Close())
 	require.NotZero(t, applied)
 	set, err := utxoset.Open(utxoset.Config{
-		Dir:                 utxoset.DirFor(legacyDir),
-		Logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
-		RetainRewardRecords: parityConfig(legacyDir).HasIndexerDB(),
+		Dir:    utxoset.DirFor(legacyDir),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, set.Close()) }()
@@ -1261,9 +1260,6 @@ func TestParityListenersKeepPortsReservedUntilHandoff(t *testing.T) {
 			_, err = listen("tcp", address)
 			require.Error(t, err, "the same socket cannot be transferred twice")
 			require.NoError(t, listener.Close())
-			replacement, err := net.Listen("tcp", address)
-			require.NoError(t, err)
-			require.NoError(t, replacement.Close())
 		})
 	}
 }

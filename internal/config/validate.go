@@ -294,6 +294,32 @@ func validateBlockProducerPool(p BlockProducerPool, prefix string) []error {
 	return errs
 }
 
+// ValidateBarkEventSources checks the nodes this node follows: every source
+// needs a unique name and an http or https URL.
+func ValidateBarkEventSources(sources []BarkEventSource) []error {
+	var errs []error
+	seen := make(map[string]struct{}, len(sources))
+	for i, src := range sources {
+		key := fmt.Sprintf("barkEventSources[%d]", i)
+		if src.Name == "" {
+			errs = append(errs, fmt.Errorf("%s: name is required", key))
+		} else if _, dup := seen[src.Name]; dup {
+			errs = append(errs, fmt.Errorf(
+				"%s: duplicate name %q", key, src.Name,
+			))
+		}
+		seen[src.Name] = struct{}{}
+		u, err := url.Parse(src.URL)
+		if err != nil || u.Host == "" ||
+			(u.Scheme != "http" && u.Scheme != "https") {
+			errs = append(errs, fmt.Errorf(
+				"%s: url must be an http or https URL, got %q", key, src.URL,
+			))
+		}
+	}
+	return errs
+}
+
 // validateBlockProducerPools checks the pools a block producer forges for:
 // the top-level key settings, or the blockProducerPools list, never both.
 func (c *Config) validateBlockProducerPools() []error {
@@ -988,6 +1014,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			))
 		}
 	}
+	errs = append(errs, ValidateBarkEventSources(c.BarkEventSources)...)
 	if serving && c.BarkEventEnabled && c.BarkPort == 0 {
 		errs = append(
 			errs,
@@ -1398,9 +1425,20 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			}
 		}
 	}
-	// Node-managed Mithril sync runs only inside a serving node, so the
-	// one-shot `dingo mithril sync` and `dingo sync --mithril` paths are
-	// not gated by these settings.
+	// A one-shot sync restores a snapshot regardless of mithril.enabled; a
+	// serving node does so only when node-managed Mithril sync is enabled.
+	if effectiveMode == RunModeSync ||
+		(c.Mithril.Enabled && effectiveMode.RequiresListeners()) {
+		if c.HistoryExpiry.Enabled && c.HasIndexerDB() {
+			errs = append(errs, errors.New(
+				"mithril.enabled with historyExpiry.enabled restores a "+
+					"snapshot that keeps only recent blocks, and the "+
+					"IndexerDB of storageMode api is derived by replaying "+
+					"every block from genesis: disable historyExpiry, or "+
+					"use storageMode core",
+			))
+		}
+	}
 	if c.Mithril.Enabled && effectiveMode.RequiresListeners() {
 		if c.Mithril.BatchChunks < 1 {
 			errs = append(errs, fmt.Errorf(

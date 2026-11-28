@@ -31,8 +31,8 @@ type PlannerStatsResult struct {
 	// Supported is false when the backend has no incremental statistics
 	// maintenance; nothing was run.
 	Supported bool
-	// Skipped is true when a supported backend declined to run, for example
-	// during a bulk load.
+	// Skipped is true when a supported backend declined to run because no
+	// table grew enough since the last completed run.
 	Skipped bool
 	// Changed is true when the stored statistics differ after the run.
 	Changed bool
