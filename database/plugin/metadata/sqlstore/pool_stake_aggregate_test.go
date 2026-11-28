@@ -282,3 +282,53 @@ func TestSQLitePoolStakeAggregateContract(t *testing.T) {
 	t.Parallel()
 	testPoolStakeAggregateContract(t, newMigratedSQLiteStore(t))
 }
+
+// TestRewardBalanceByPoolsSumsActiveDelegators requires the per-pool and
+// network-wide reward balances to sum account.reward over the active
+// accounts delegated to each pool, and the network total to count only
+// active pools, while GetStakeByPools keeps reporting UTxO stake alone.
+func TestRewardBalanceByPoolsSumsActiveDelegators(t *testing.T) {
+	t.Parallel()
+	store, _ := newRowCountingStore(t)
+	active := bytes.Repeat([]byte{0xb1}, 28)
+	other := bytes.Repeat([]byte{0xb2}, 28)
+	unregistered := bytes.Repeat([]byte{0xb3}, 28)
+	seedActivePool(t, store, active)
+	seedActivePool(t, store, other)
+	setReward := func(key []byte, reward uint64) {
+		t.Helper()
+		_, err := store.writeDB.Exec(
+			store.dialect.Rebind("UPDATE account SET reward = ? WHERE staking_key = ?"),
+			reward, key,
+		)
+		require.NoError(t, err)
+	}
+	setReward(seedPoolDelegator(t, store, active, 0, "1000"), 700)
+	setReward(seedPoolDelegator(t, store, active, 1, "2000"), 50)
+	setReward(seedPoolDelegator(t, store, other, 0, "3000"), 9)
+	setReward(seedPoolDelegator(t, store, unregistered, 0, "4000"), 100_000)
+	inactive := seedPoolDelegator(t, store, active, 2, "5000")
+	setReward(inactive, 1_000_000)
+	_, err := store.writeDB.Exec(
+		store.dialect.Rebind("UPDATE account SET active = FALSE WHERE staking_key = ?"),
+		inactive,
+	)
+	require.NoError(t, err)
+	seedPoolTip(t, store)
+
+	balances, err := store.GetRewardBalanceByPools(
+		[][]byte{active, other, unregistered}, nil,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 750, balances[string(active)])
+	require.EqualValues(t, 9, balances[string(other)])
+	require.EqualValues(t, 100_000, balances[string(unregistered)])
+
+	total, err := store.GetActivePoolRewardBalanceTotal(nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 759, total, "only active pools count toward the total")
+
+	stakes, _, err := store.GetStakeByPools([][]byte{active}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 3000, stakes[string(active)], "GetStakeByPools stays UTxO stake")
+}

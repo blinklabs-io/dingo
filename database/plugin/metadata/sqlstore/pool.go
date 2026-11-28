@@ -2760,6 +2760,91 @@ SELECT p.pool_key_hash `+activePoolKeyHashesAtSlotFromSQL+`)`,
 	return total, nil
 }
 
+func (s *Store) GetRewardBalanceByPools(
+	poolKeyHashes [][]byte,
+	txn types.Txn,
+) (map[string]uint64, error) {
+	balances := make(map[string]uint64, len(poolKeyHashes))
+	if len(poolKeyHashes) == 0 {
+		return balances, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	poolKeyHashes = dedupeByteSlices(poolKeyHashes)
+	for start := 0; start < len(poolKeyHashes); start += 400 {
+		end := min(start+400, len(poolKeyHashes))
+		chunk := poolKeyHashes[start:end]
+		args := make([]any, 0, len(chunk))
+		for _, hash := range chunk {
+			args = append(args, hash)
+		}
+		rows, err := db.QueryContext(ctx, `
+SELECT pool, `+s.wideSumExpr("reward")+`
+FROM account
+WHERE active = TRUE AND pool IN (`+bindPlaceholders(len(chunk))+`)
+GROUP BY pool`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("sum delegated reward balances: %w", err)
+		}
+		for rows.Next() {
+			var hash []byte
+			var raw any
+			if err := rows.Scan(&hash, &raw); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			balance, err := poolStakeSumUint64(raw, hash)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			balances[string(hash)] = balance
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return balances, nil
+}
+
+func (s *Store) GetActivePoolRewardBalanceTotal(
+	txn types.Txn,
+) (uint64, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, err
+	}
+	slot, ok, err := activePoolTipSlot(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, nil
+	}
+	epochID, err := activePoolEpochAtSlots(ctx, db, slot, slot)
+	if err != nil {
+		return 0, err
+	}
+	var raw any
+	if err := db.QueryRowContext(ctx,
+		activePoolKeyHashesAtSlotCTE+`
+SELECT `+s.wideSumExpr("account.reward")+`
+FROM account
+WHERE account.active = TRUE AND account.pool IN (
+SELECT p.pool_key_hash `+activePoolKeyHashesAtSlotFromSQL+`)`,
+		slot, slot, epochID,
+	).Scan(&raw); err != nil {
+		return 0, fmt.Errorf("sum active pool reward balances: %w", err)
+	}
+	return poolStakeSumUint64(raw, nil)
+}
+
 // poolStakeSumUint64 decodes a database-side SUM of coin amounts. A total
 // outside uint64 is an error rather than a wrapped value; pool names the pool
 // in the message when the sum is per pool.

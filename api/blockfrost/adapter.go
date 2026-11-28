@@ -1884,7 +1884,41 @@ func (a *NodeAdapter) liveStake(txn dbtypes.Txn) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("get active pool stake total: %w", err)
 	}
-	return total, nil
+	rewards, err := a.db().Metadata().GetActivePoolRewardBalanceTotal(txn)
+	if err != nil {
+		return 0, fmt.Errorf("get active pool reward balance total: %w", err)
+	}
+	return addCoin(total, rewards)
+}
+
+// addPoolRewardBalances adds each pool's delegated reward balances to its
+// UTxO stake. GetStakeByPools sums UTxO stake only, and its ledger callers
+// rely on that, so Blockfrost live stake adds the balances here.
+func addPoolRewardBalances(
+	db *database.Database,
+	poolKeyHashes [][]byte,
+	stakes map[string]uint64,
+	txn dbtypes.Txn,
+) error {
+	balances, err := db.Metadata().GetRewardBalanceByPools(poolKeyHashes, txn)
+	if err != nil {
+		return fmt.Errorf("get delegated reward balances: %w", err)
+	}
+	for pool, balance := range balances {
+		total, err := addCoin(stakes[pool], balance)
+		if err != nil {
+			return fmt.Errorf("live stake for pool %x: %w", pool, err)
+		}
+		stakes[pool] = total
+	}
+	return nil
+}
+
+func addCoin(a, b uint64) (uint64, error) {
+	if b > math.MaxUint64-a {
+		return 0, errors.New("coin amount overflows uint64")
+	}
+	return a + b, nil
 }
 
 // offchainFetchError maps a failed off-chain metadata cache row to
@@ -2197,6 +2231,11 @@ func (a *NodeAdapter) PoolsExtended(
 			err,
 		)
 	}
+	if err := addPoolRewardBalances(
+		db, poolKeyHashes, liveStakeByPool, txn.Metadata(),
+	); err != nil {
+		return nil, 0, err
+	}
 
 	activeStakeByPool := make(map[string]uint64, len(poolKeyHashes))
 	currentEpoch := a.ledgerState.CurrentEpoch()
@@ -2457,7 +2496,17 @@ func (a *NodeAdapter) Account(
 		activeEpoch = &epochID
 	}
 
-	reward := strconv.FormatUint(uint64(account.Reward)+pendingReward, 10)
+	rewardBalance, err := addCoin(uint64(account.Reward), pendingReward)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account reward balance: %w", err)
+	}
+	// The account's balance is its UTxO stake plus its unwithdrawn rewards,
+	// as Blockfrost and the ledger's stake distribution count it.
+	controlledAmount, err = addCoin(controlledAmount, rewardBalance)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account controlled amount: %w", err)
+	}
+	reward := strconv.FormatUint(rewardBalance, 10)
 	return AccountInfo{
 		StakeAddress:       stakeAddress,
 		Active:             delegating,

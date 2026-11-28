@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -119,4 +120,50 @@ func (n *blockingAssociatedAddressesNode) AccountAssociatedAddresses(
 	case <-ctx.Done():
 		return nil, 0, ctx.Err()
 	}
+}
+
+// TestNodeAdapterAccountBalanceIncludesRewards requires controlled_amount to
+// be the account's live UTxO stake plus its unwithdrawn reward balance, the
+// balance withdrawable_amount reports.
+func TestNodeAdapterAccountBalanceIncludesRewards(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, stakingKey := testKeyAddress(t, 0x91, 0x92)
+	seedAddressOutput(t, raw, db, addr, fill32(0x93), 10, 3_000_000, nil, nil)
+	require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+		StakingKey: stakingKey,
+		Reward:     types.Uint64(7_000_000),
+	}))
+
+	got, err := adapter.Account(
+		context.Background(), newRewardHistoryStakeAddress(t, stakingKey),
+	)
+	require.NoError(t, err)
+	require.Equal(t, "7000000", got.WithdrawableAmount)
+	require.Equal(t, "10000000", got.ControlledAmount)
+}
+
+// TestAddPoolRewardBalancesAddsDelegatedRewards requires Blockfrost live
+// stake to add each pool's delegated reward balances to its UTxO stake and
+// to leave a pool with none unchanged.
+func TestAddPoolRewardBalancesAddsDelegatedRewards(t *testing.T) {
+	t.Parallel()
+	_, _, db := newDBBackedAdapter(t)
+	pool := bytes.Repeat([]byte{0xc1}, 28)
+	empty := bytes.Repeat([]byte{0xc2}, 28)
+	for i, reward := range []uint64{4_000_000, 1_000_000} {
+		require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+			StakingKey: bytes.Repeat([]byte{byte(0xd0 + i)}, 28),
+			Pool:       pool,
+			Active:     true,
+			Reward:     types.Uint64(reward),
+		}))
+	}
+	stakes := map[string]uint64{string(pool): 2_000_000, string(empty): 3_000_000}
+
+	require.NoError(t, addPoolRewardBalances(
+		db, [][]byte{pool, empty}, stakes, nil,
+	))
+	require.EqualValues(t, 7_000_000, stakes[string(pool)])
+	require.EqualValues(t, 3_000_000, stakes[string(empty)])
 }
