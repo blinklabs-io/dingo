@@ -28,7 +28,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
-	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -483,50 +482,9 @@ func (ls *LedgerState) foldBlockEtaV(
 	evolvingNonce []byte,
 	block models.Block,
 ) (newNonce []byte, folded bool, err error) {
-	if block.Type == byron.BlockTypeByronEbb ||
-		block.Type == byron.BlockTypeByronMain {
-		return evolvingNonce, false, nil
-	}
-	parsedBlock, err := block.Decode()
-	if err != nil {
-		return nil, false, fmt.Errorf(
-			"decode block at slot %d: %w",
-			block.Slot,
-			err,
-		)
-	}
-	eraId := uint(parsedBlock.Era().Id)
-	era, ok := ls.eraById(eraId)
-	if !ok || era == nil {
-		return nil, false, fmt.Errorf(
-			"fold etaV at slot %d block %x: unknown era ID %d",
-			block.Slot,
-			block.Hash,
-			eraId,
-		)
-	}
-	if era.CalculateEtaVFunc == nil {
-		return nil, false, fmt.Errorf(
-			"fold etaV at slot %d block %x: era ID %d (%s) has no etaV calculator",
-			block.Slot,
-			block.Hash,
-			eraId,
-			era.Name,
-		)
-	}
-	newNonce, err = era.CalculateEtaVFunc(
-		ls.config.CardanoNodeConfig,
-		evolvingNonce,
-		parsedBlock,
+	return epochengine.FoldBlockEtaV(
+		ls.config.CardanoNodeConfig, ls.eraById, evolvingNonce, block,
 	)
-	if err != nil {
-		return nil, false, fmt.Errorf(
-			"calculate etaV at slot %d: %w",
-			block.Slot,
-			err,
-		)
-	}
-	return newNonce, true, nil
 }
 
 // computeCandidateNonceSlow re-decodes every block of the fold from CBOR

@@ -208,6 +208,7 @@ func (h deriveHost) ComputeCandidateNonce(
 	if window < epochLength {
 		cutoff = epochEnd - window
 	}
+	missing := false
 	nonceBefore := func(bound uint64, prev []byte) ([]byte, error) {
 		if bound <= epochStartSlot {
 			return bytes.Clone(prev), nil
@@ -218,18 +219,25 @@ func (h deriveHost) ComputeCandidateNonce(
 			return bytes.Clone(prev), nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("look up block before slot %d: %w", bound, err)
+			return nil, fmt.Errorf(
+				"look up block before slot %d: %w",
+				bound,
+				err,
+			)
 		}
 		nonce, err := h.d.ldb.GetBlockNonce(
 			ocommon.Point{Slot: blk.Slot, Hash: blk.Hash}, txn,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("read nonce of block at slot %d: %w", blk.Slot, err)
+			return nil, fmt.Errorf(
+				"read nonce of block at slot %d: %w",
+				blk.Slot,
+				err,
+			)
 		}
 		if len(nonce) != lcommon.Blake2b256Size {
-			return nil, fmt.Errorf(
-				"block at slot %d has no stored nonce", blk.Slot,
-			)
+			missing = true
+			return nil, nil
 		}
 		return nonce, nil
 	}
@@ -240,6 +248,73 @@ func (h deriveHost) ComputeCandidateNonce(
 	candidate, err := nonceBefore(min(cutoff, epochEnd), prevCandidateNonce)
 	if err != nil {
 		return nil, nil, err
+	}
+	if missing {
+		return h.computeCandidateNonceSlow(
+			ctx, txn, prevEvolvingNonce, prevCandidateNonce,
+			epochStartSlot, epochEnd, min(cutoff, epochEnd),
+		)
+	}
+	return candidate, evolving, nil
+}
+
+func (h deriveHost) computeCandidateNonceSlow(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	prevEvolvingNonce, prevCandidateNonce []byte,
+	startSlot, endSlot, candidateBound uint64,
+) ([]byte, []byte, error) {
+	evolving := bytes.Clone(prevEvolvingNonce)
+	candidate := bytes.Clone(prevCandidateNonce)
+	last, err := h.d.blockBefore(ctx, txn, endSlot)
+	if errors.Is(err, models.ErrBlockNotFound) ||
+		(err == nil && last.Slot < startSlot) {
+		return candidate, evolving, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("look up last epoch block: %w", err)
+	}
+	points := []ocommon.Point{{Slot: last.Slot, Hash: last.Hash}}
+	dbTxn := dbadapter.Unwrap(txn)
+	if dbTxn == nil {
+		return nil, nil, errors.New("block walk needs a transaction")
+	}
+	for points[len(points)-1].Slot >= startSlot {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		parent, ok, err := database.BlockParentPointTxn(
+			dbTxn, points[len(points)-1],
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf("walk epoch blocks: %w", err)
+		}
+		if !ok || parent.Slot < startSlot {
+			break
+		}
+		points = append(points, parent)
+	}
+	slices.Reverse(points)
+	for _, point := range points {
+		block, err := database.BlockByPointTxn(dbTxn, point)
+		if err != nil {
+			return nil, nil, fmt.Errorf(
+				"load block at slot %d: %w", point.Slot, err,
+			)
+		}
+		newNonce, folded, err := epochengine.FoldBlockEtaV(
+			h.d.cfg.NodeConfig, h.EraByID, evolving, block,
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf("recompute candidate nonce: %w", err)
+		}
+		if !folded {
+			continue
+		}
+		evolving = newNonce
+		if block.Slot < candidateBound {
+			candidate = bytes.Clone(evolving)
+		}
 	}
 	return candidate, evolving, nil
 }
@@ -301,7 +376,7 @@ func (deriveHost) RewardPrecomputeBeforeSave() {}
 // blockBefore returns the last block below slot in the IndexerDB's view of the
 // chain.
 func (d *Deriver) blockBefore(
-	_ context.Context,
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	slot uint64,
 ) (models.Block, error) {
@@ -309,5 +384,30 @@ func (d *Deriver) blockBefore(
 	if t == nil {
 		return models.Block{}, errors.New("block lookup needs a transaction")
 	}
-	return database.BlockBeforeSlotTxn(t, slot)
+	latest, ok, err := d.ldb.GetLatestBlockNonce(txn)
+	if err != nil {
+		return models.Block{}, err
+	}
+	if !ok {
+		return models.Block{}, models.ErrBlockNotFound
+	}
+	cur := ocommon.Point{Slot: latest.Slot, Hash: latest.Hash}
+	for cur.Slot >= slot {
+		if err := ctx.Err(); err != nil {
+			return models.Block{}, err
+		}
+		parent, ok, err := database.BlockParentPointTxn(t, cur)
+		if err != nil {
+			return models.Block{}, err
+		}
+		if !ok {
+			return models.Block{}, models.ErrBlockNotFound
+		}
+		cur = parent
+	}
+	block, err := database.BlockByPointTxn(t, cur)
+	if err != nil {
+		return models.Block{}, err
+	}
+	return block, nil
 }
