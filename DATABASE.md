@@ -2691,10 +2691,11 @@ continuing used to seed the resumed evolving-nonce fold (`LedgerState.loadTip` �
 block nonce computed for the rest of that epoch and, through it, the following
 epoch's nonce, which fails VRF verification for every header in that epoch
 regardless of which honest peer serves it (observed live on 4
-independently-synced Preview-testnet nodes). In core storage mode `block_nonce`
-retains only the last 3 epochs plus each epoch's single checkpoint row
-(`ledger/chainsync.go`'s `cleanupBlockNoncesBefore`; API storage mode keeps
-every row for the Blockfrost epoch and pool block lists), so an unbounded
+independently-synced Preview-testnet nodes). The LedgerDB's `block_nonce`
+family retains only the last 3 epochs plus each epoch's single checkpoint row
+in every storage mode (`ledger/chainsync.go`'s
+`cleanupBlockNoncesBefore`). An API node's IndexerDB retains the historical
+block rows used by Blockfrost epoch and pool block lists, so an unbounded
 disaster-recovery truncate — or, for Ouroboros Genesis chain selection, an
 ordinary rollback deeper than the Praos security parameter, since Genesis has no
 k-bound — can land on a slot whose own row was already pruned by that routine
@@ -2991,9 +2992,7 @@ UTxO changes. Their tags and markers are declared in
 |---|---|
 | `n` + slot (8 bytes, big-endian) + block hash | a `block_nonce` row: checkpoint flag (1 byte), then the nonce |
 | `e` + epoch (8 bytes, big-endian) | an `epoch` row: start slot and era (8 bytes each, big-endian), then the row's CBOR |
-| `s` + epoch (8 bytes, big-endian) + type length (1 byte) + type + pool key hash | a `pool_stake_snapshot` row: a `0x00` mark, its captured slot (8 bytes, big-endian), then the row's CBOR. A row written before the slot was kept holds the CBOR alone, which never starts with `0x00` |
-| `$` + captured slot (8 bytes, big-endian) + epoch (8 bytes, big-endian) + type length (1 byte) + type + pool key hash | the capture index of a `pool_stake_snapshot` row; empty value. It reads the rows captured in a slot range without reading the others |
-| `msnapslot` | set once every `s` row carries its captured slot and has its `$` entry. Without it a read of a slot range reads every snapshot row, and the ledger state load at the next start gives each row its slot and entry, in chunks that a restart resumes, then sets it |
+| `s` + epoch (8 bytes, big-endian) + type length (1 byte) + type + pool key hash | a `pool_stake_snapshot` row's CBOR; the encoded row carries its captured slot |
 | `f` + epoch (8 bytes, big-endian) | an `epoch_summary` row's CBOR, without its `id` |
 | `mera` | the last mid-epoch era switch: epoch, slot, source era and target era (8 bytes each, big-endian) |
 | `t` + slot (8 bytes, big-endian) | a `network_state` row: treasury and reserves (8 bytes each, big-endian) |
@@ -3018,9 +3017,8 @@ UTxO changes. Their tags and markers are declared in
 | `h` + tag (1 byte) + key length (1 byte) + stake key + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a stake registration or deregistration certificate: a registered flag, the deposit (absent when unknown), the transaction and block hashes, the transaction slot and which table a registration belongs to; the position orders events inside a slot |
 | `i` + tag (1 byte) + credential length (1 byte) + DRep credential | a DRep's latest registration: the slot and the deposit (absent when unknown) |
 | `mreghist2` | set once every stake registration event and DRep deposit is loaded, each event with its effective slot; the earlier `mreghist` marked events without it and makes the set reload them |
-| `B` + credential tag (1 byte) + key | an account's import baseline: an active flag (1 byte), the baseline slot (8 bytes, big-endian), a deposit-known flag (1 byte) and the deposit (8 bytes, big-endian), then a marker byte, the DRep type (8 bytes, big-endian), and the pool and the DRep the import recorded, each behind a one-byte length. A row written before the set kept the delegations stops after the deposit and reads with none |
+| `B` + credential tag (1 byte) + key | an account's import baseline: an active flag (1 byte), the baseline slot (8 bytes, big-endian), a deposit-known flag (1 byte) and the deposit (8 bytes, big-endian) |
 | `mbaseline` | set once every import baseline is loaded |
-| `mbasedelegs` | set once the import baselines carry their delegations |
 | `K` + credential tag (1 byte) + key length (1 byte) + key + slot (8 bytes, big-endian) | a slot at which a credential was witnessed by an account certificate or a reward withdrawal; empty value. A witness of a Leios closure takes effect at the closure's context slot, before the slot it was applied at, and appends that effective slot (8 bytes, big-endian) to the key; the applied-slot reads (`LastWitnessSlot`) count it at the applied slot and `LastWitnessEffectiveSlot` at the effective slot. A reward withdrawal of such a closure also writes a row of its own, the witness's key with one marker byte (`01`) appended, so a certificate of the closure that witnesses the credential at the same slots does not stand for it (`EachWithdrawalWitness`); the set loads these rows with `IterateAccountWithdrawalEffectiveSlots`, which lists the withdrawals whose transaction context slot differs from their applied slot |
 | `mwitness2` | set once every witness slot is loaded with its effective slot; the earlier `mwitness` marked rows without it and makes the set reload them |
 | `L` + applied slot (8 bytes, big-endian) + kind (1 byte) + transaction hash (32 bytes) + output index (4 bytes, big-endian) | a staked output a Leios closure transaction created (kind 0) or spent (kind 1) whose context slot is before the slot it was applied at: the effective slot (8 bytes), the lovelace (8 bytes) and the credential stake sum key. Only a stake credential output of such a closure has a row, so an output of any other transaction costs no byte (about 92 bytes per row, key and value); the live output's own row is unchanged. Rows are journaled at the applied slot, so a rollback removes them, and pruned with the journal below its floor |
@@ -3077,12 +3075,19 @@ UTxO changes. Their tags and markers are declared in
 | `mrbseq` | a big-endian `uint64` every rollback increments in the transaction that makes it; it differs from a value read earlier exactly when a rollback has run in between (a rollback that undoes several batches increments it several times) |
 | `mrbpend` | the point a rollback in more than one transaction is restoring, set before its first transaction that leaves the set between two states it held and cleared by its last. A store that starts with it finishes the rollback (`Store.ResumeRollback`, which `Set.Reconcile` calls before it rewinds a failure mark), and `ApplyLedgerBatch` refuses with `ErrRollbackPending` until then |
 | `mimport` | a ledger-state import in progress: the snapshot point, then a byte that is `1` once the snapshot's outputs are all in the set. It is written before the import changes a row and removed by the import's last write (`Store.EndImport`); a store that holds it refuses to be reconciled (`ErrImportPending`) or checkpointed |
-| `mexportfloor` | the lowest slot, as a big-endian `uint64`, from which the state journal names every account and DRep row at the slot of its `AddedSlot`, so an export of a slot range reads the journal rather than the table. It is written when a store opens without it, as the tip slot plus one, and reset by a full bootstrap; the effective floor is the larger of it and `mjfloor` |
 | `mloadfloor` | the tip slot plus one at the last load that dropped a row family a rollback undoes through the state journal and whose load writes no entries or tombstones for the rows before the tip. It applies only while one of those families (delegations, genesis delegations, MIR certificates, witnesses, import baselines, stake and pool history, op-certs, accounts, DReps and their links, pools, committee, governance, protocol parameter updates, closure outputs) holds a row; the DRep dormancy counter, the reward block counts and the reward output rows are not among them. A rollback, `HasJournalPoint`, `PointBefore` and `JournalFloor` treat a point below it, other than the tip, as beyond the journal, so a rollback below it takes the journal walk to the nearest point the ledger can resume from; `mjfloor` is separate and still bounds only as-of reads |
+| `mlayout` | the current in-place layout-migration version |
 
-Snapshot prefix wipes and range-tombstone rollbacks delete each snapshot row
-and its capture-index entry in one transaction. Large prefixes use multiple
-transactions while keeping each row and entry together.
+Opening a store or restoring a checkpoint runs the same resumable layout
+migration before the store is used. It removes retired reward-worker, export,
+DRep-history and snapshot-capture-index keys; rewrites snapshot values and
+import baselines to the layouts above; trims retired journal and reward-record
+fields; and applies the configured reward-state and snapshot retention windows.
+Each step is idempotent, and `mlayout` is written only after every step
+finishes, so an interrupted migration resumes safely.
+
+Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
+transactions bounded by the store's batch size, so a large prefix uses several.
 
 A state journal entry whose first value byte is `2` is a range tombstone
 (`RowPut.TombstonePrefix`): its key is a prefix that held no row before the
@@ -6414,73 +6419,28 @@ so this finalizer does not hold one snapshot for the full rebuild.
 
 #### Snapshot and Reward-State Retention
 
-Reward outputs are not pruned in API storage mode, because the Blockfrost
-account reward history reads closed epochs, so their credential index spans
-every epoch. The per-epoch write cost of that index is one WAL frame per inserted
-row; `TestRewardAccountOutputWALFrames` measures the frames per b-tree of
-the table for one epoch's precompute, credit, fold, withdrawals and flag
-changes.
+Every epoch transition runs `cleanupOldSnapshots`. The LedgerDB applies the
+same bounded retention in every storage mode: it keeps the four epochs the
+Shelley rotation and delayed reward model need (current through current-3) and
+prunes older reward inputs and outputs. Pool snapshots use the same default
+window, subject to the deferred-header and acquired-point retention pins below;
+those pins can retain at most 24 epochs.
 
-Every epoch transition runs `cleanupOldSnapshots`, which prunes to the four
-epochs the Shelley rotation and delayed reward model need: current, current-1,
-current-2 for Go, and current-3 so reward calculation can be replayed after a
-rollback across the boundary where those rewards were applied. It only ever
-deletes rows below that window (but see the deferred-header and
-acquired-point retention pins below, which can hold `pool_stake_snapshot` rows
-longer).
+Historical API data is a separate IndexerDB responsibility. Its writer derives
+and retains `reward_stake_input`, `reward_pool_output`,
+`reward_account_output`, and `pool_stake_snapshot` for historical Blockfrost,
+Koios, and point-query reads. A core node has no such historical copy and
+reports data below the LedgerDB window as not retained. The Koios parity
+observer does not alter either store's retention.
 
-`reward_account_output` and `pool_stake_snapshot` are the two tables whose
-retention depends on storage mode. `reward_account_output` is retained
-WITHOUT BOUND, instead of pruned to the window below, when the database is in
-API storage mode (`types.StorageModeAPI`, so the Blockfrost account
-reward-history endpoint can serve an account's full history).
-
-The Koios parity observer changes no retention: the LedgerDB prunes the same
-whether or not it runs. Reward history older than the window is API data,
-which the IndexerDB holds for every epoch. On a node with an IndexerDB the
-observer reads the reward tables from it (`koiosparity.DatabaseSource`,
-`WithIndexerDB`). On a node without one it reads the LedgerDB and records a
-Koios epoch whose stake epoch lies below
-`snapshot.RewardStateRetainedFrom(tip epoch)` as `NOT_CHECKED`, with reason
-`reward_state_pruned`, rather than as a pass or a mismatch.
-
-`pool_stake_snapshot` is likewise retained WITHOUT BOUND in API storage mode
-only (`cleanupOldSnapshots`, `ledger/snapshot/rotation.go`): API
-mode's whole purpose is retaining full history for historical queries, and a
-fixed 3-epoch pool-snapshot window contradicts that for `GetStakeDistribution`/
-`GetPoolDistr2` pinned to an older epoch, the same way an unbounded UTxO table
-does for `GetUTxOWhole`. `VerifyPointQueryable`'s Acquire-time gate
-checks stake retention on every Acquire regardless of which query type
-the caller actually intends to ask, so even removing only UTxO's own window
-still leaves a historical Acquire failing at this pool-snapshot floor
-instead.
-
-`reward_stake_input` is retained WITHOUT BOUND in API storage mode, so the
-Blockfrost epoch stake and account stake-history endpoints can answer for any
-epoch the node has run in that mode. It scales with delegator count, about
-1.3M rows per epoch on mainnet, so this is a storage-retention cost of API
-mode. Core mode prunes it to the window.
-Retention is not retroactive: the table holds only the epochs a node still
-had when it first ran with unbounded retention, so per-credential history
-begins at that epoch on an upgraded node. The Blockfrost endpoints do not
-present the missing earlier epochs as empty: an epoch whose summary reports
-delegators over no `reward_stake_input` rows, an epoch whose snapshot was
-never captured, and an account whose history predates the oldest retained
-row and has no retained row at all each answer `404` with "The requested
-history is not retained by this node". A history that is only partly retained
-lists the retained epochs. A snapshot whose deferred `reward_stake_input` write
-is still marked pending in the IndexerDB sync state answers the same `404` until
-the writer or next reward round completes it, because its rows are a partial
-distribution.
-
-Pruned at `epoch < current-3`:
+Pruned from the LedgerDB at `epoch < current-3`:
 
 | Table | Scales with | Pruned by |
 |---|---|---|
-| `pool_stake_snapshot` | pools per epoch | `DeletePoolStakeSnapshotsBeforeEpoch` (CORE mode only) |
-| `reward_stake_input` | delegators per epoch | `DeleteRewardStateBeforeEpoch` (CORE mode); never in API mode |
-| `reward_pool_output` | pools per epoch | the ledger staging path of `DeleteRewardStateBeforeEpoch` (CORE mode), which prunes the live set's derived reward rows; the SQL store's `DeleteRewardStateBeforeEpoch` does not delete it, and the IndexerDB never prunes it |
-| `reward_account_output` | delegators per epoch | `DeleteRewardStateBeforeEpoch` (CORE mode); never in API mode or the IndexerDB |
+| `pool_stake_snapshot` | pools per epoch | `DeletePoolStakeSnapshotsBeforeEpoch`, through the retention guard |
+| `reward_stake_input` | delegators per epoch | `DeleteRewardStateBeforeEpoch` |
+| `reward_pool_output` | pools per epoch | the ledger staging path of `DeleteRewardStateBeforeEpoch` |
+| `reward_account_output` | delegators per epoch | `DeleteRewardStateBeforeEpoch` |
 
 `cleanupOldSnapshots` calls both reward prunes with no transaction, so the
 store deletes by primary key in batches, each in its own write transaction,
@@ -6595,8 +6555,9 @@ re-checked on a later pass, but a pinned query against a missing snapshot
 simply fails, and the LocalStateQuery protocol has no failure reply mid-query,
 so the connection drops. That is why the floor is announced before the delete
 and Acquire's verify also refuses a point below an announced floor. The pin is
-released on the lifecycle described under SQL Conventions. API storage mode
-never calls the guard, since it retains `pool_stake_snapshot` without bound.
+released on the lifecycle described under SQL Conventions. The guard applies
+to the LedgerDB in every storage mode; the IndexerDB's historical copy does
+not change this consensus-state retention rule.
 
 Releasing the lock before `prune` means a header admitted after the release is
 not pinned by the pass in flight. This is safe because the retention floor is a
@@ -10495,13 +10456,12 @@ distinction matters because a pool that retired effective epoch 243 is still
 departed at 244 and 245, and `= $epoch` matches none of those later epochs.
 
 `pool_registration` and `pool_retirement` are retained for the life of the
-database, while `pool_stake_snapshot` is pruned to `currentEpoch - 3` by
-`Manager.cleanupOldSnapshots` in CORE storage mode (unbounded in API mode --
-see the pool-stake-snapshot retention discussion above). In CORE mode, that
-windowing is why this query, and not a pool-set membership read, is the
-departure evidence available to an observer running behind the node; in API
-mode the snapshot table itself remains a viable alternative, but this query
-is still used uniformly rather than branching behavior on storage mode.
+database, while the LedgerDB's `pool_stake_snapshot` is pruned to
+`currentEpoch - 3` by `Manager.cleanupOldSnapshots` in every storage mode.
+That windowing is why this query, and not a pool-set membership read, is the
+departure evidence available to an observer running behind the ledger. An API
+node's IndexerDB has a separate historical snapshot table, but this query is
+still used uniformly rather than branching behavior on storage mode.
 Backends differ only in identifier quoting (`"transaction"` on SQLite/Postgres,
 `` `transaction` `` on MySQL).
 
