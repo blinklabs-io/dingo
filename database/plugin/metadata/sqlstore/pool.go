@@ -2780,37 +2780,70 @@ func (s *Store) GetRewardBalanceByPools(
 		for _, hash := range chunk {
 			args = append(args, hash)
 		}
-		rows, err := db.QueryContext(ctx, `
-SELECT pool, `+s.wideSumExpr("reward")+`
+		in := `account.active = TRUE AND account.pool IN (` +
+			bindPlaceholders(len(chunk)) + `)`
+		for _, query := range []string{
+			`SELECT account.pool, ` + s.wideSumExpr("account.reward") + `
 FROM account
-WHERE active = TRUE AND pool IN (`+bindPlaceholders(len(chunk))+`)
-GROUP BY pool`, args...)
-		if err != nil {
-			return nil, fmt.Errorf("sum delegated reward balances: %w", err)
-		}
-		for rows.Next() {
-			var hash []byte
-			var raw any
-			if err := rows.Scan(&hash, &raw); err != nil {
-				rows.Close()
+WHERE ` + in + `
+GROUP BY account.pool`,
+			`SELECT account.pool, ` + s.wideSumExpr("rao.amount") + `
+FROM account ` + pendingRewardCreditJoinSQL + `
+WHERE ` + in + `
+GROUP BY account.pool`,
+		} {
+			if err := addPoolRewardSums(
+				ctx, db, query, args, balances,
+			); err != nil {
 				return nil, err
 			}
-			balance, err := poolStakeSumUint64(raw, hash)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			balances[string(hash)] = balance
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
 		}
 	}
 	return balances, nil
+}
+
+// pendingRewardCreditJoinSQL joins each account to the credits of applied
+// reward rounds not yet folded into account.reward, the same rows
+// GetPendingRewardAccountOutputsForCredential returns for one credential.
+// Folding sets folded and adds the amount to account.reward in one write, so
+// a credit is counted once, on one side or the other.
+const pendingRewardCreditJoinSQL = `JOIN reward_account_output rao
+  ON rao.credential_tag = account.credential_tag
+  AND rao.staking_key = account.staking_key
+  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded
+  AND rao.epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`
+
+// addPoolRewardSums adds each pool's sum from query, which selects a pool key
+// hash and a wideSumExpr total, to balances.
+func addPoolRewardSums(
+	ctx context.Context,
+	db queryer,
+	query string,
+	args []any,
+	balances map[string]uint64,
+) error {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("sum delegated reward balances: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hash []byte
+		var raw any
+		if err := rows.Scan(&hash, &raw); err != nil {
+			return err
+		}
+		sum, err := poolStakeSumUint64(raw, hash)
+		if err != nil {
+			return err
+		}
+		total := balances[string(hash)]
+		if ^uint64(0)-total < sum {
+			return fmt.Errorf("pool reward balance overflow for %x", hash)
+		}
+		balances[string(hash)] = total + sum
+	}
+	return rows.Err()
 }
 
 func (s *Store) GetActivePoolRewardBalanceTotal(
@@ -2831,18 +2864,32 @@ func (s *Store) GetActivePoolRewardBalanceTotal(
 	if err != nil {
 		return 0, err
 	}
-	var raw any
-	if err := db.QueryRowContext(ctx,
-		activePoolKeyHashesAtSlotCTE+`
-SELECT `+s.wideSumExpr("account.reward")+`
-FROM account
+	var total uint64
+	for _, sum := range []struct{ column, join string }{
+		{"account.reward", ""},
+		{"rao.amount", pendingRewardCreditJoinSQL},
+	} {
+		var raw any
+		if err := db.QueryRowContext(ctx,
+			activePoolKeyHashesAtSlotCTE+`
+SELECT `+s.wideSumExpr(sum.column)+`
+FROM account `+sum.join+`
 WHERE account.active = TRUE AND account.pool IN (
 SELECT p.pool_key_hash `+activePoolKeyHashesAtSlotFromSQL+`)`,
-		slot, slot, epochID,
-	).Scan(&raw); err != nil {
-		return 0, fmt.Errorf("sum active pool reward balances: %w", err)
+			slot, slot, epochID,
+		).Scan(&raw); err != nil {
+			return 0, fmt.Errorf("sum active pool reward balances: %w", err)
+		}
+		part, err := poolStakeSumUint64(raw, nil)
+		if err != nil {
+			return 0, err
+		}
+		if ^uint64(0)-total < part {
+			return 0, errors.New("active pool reward balance total overflow")
+		}
+		total += part
 	}
-	return poolStakeSumUint64(raw, nil)
+	return total, nil
 }
 
 // poolStakeSumUint64 decodes a database-side SUM of coin amounts. A total

@@ -303,9 +303,11 @@ func TestRewardBalanceByPoolsSumsActiveDelegators(t *testing.T) {
 		)
 		require.NoError(t, err)
 	}
-	setReward(seedPoolDelegator(t, store, active, 0, "1000"), 700)
+	first := seedPoolDelegator(t, store, active, 0, "1000")
+	setReward(first, 700)
 	setReward(seedPoolDelegator(t, store, active, 1, "2000"), 50)
-	setReward(seedPoolDelegator(t, store, other, 0, "3000"), 9)
+	otherDelegator := seedPoolDelegator(t, store, other, 0, "3000")
+	setReward(otherDelegator, 9)
 	setReward(seedPoolDelegator(t, store, unregistered, 0, "4000"), 100_000)
 	inactive := seedPoolDelegator(t, store, active, 2, "5000")
 	setReward(inactive, 1_000_000)
@@ -314,19 +316,46 @@ func TestRewardBalanceByPoolsSumsActiveDelegators(t *testing.T) {
 		inactive,
 	)
 	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		"INSERT INTO reward_credit_round (snapshot_epoch, boundary_slot) VALUES (5, 100)",
+	)
+	require.NoError(t, err)
+	// Only a spendable, unguarded, unfolded output of an applied round is a
+	// pending credit; a folded one is already in account.reward.
+	addOutput := func(
+		key, pool []byte, rewardType string, epoch uint64, amount string,
+		spendable, guarded, folded bool,
+	) {
+		t.Helper()
+		_, err := store.writeDB.Exec(store.dialect.Rebind(`
+INSERT INTO reward_account_output (
+	staking_key, pool_key_hash, reward_type, epoch, credential_tag, amount,
+	spendable, guarded, captured_slot, boundary_slot, folded
+) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 90, 100, ?)`),
+			key, pool, rewardType, epoch, amount, spendable, guarded, folded,
+		)
+		require.NoError(t, err)
+	}
+	addOutput(first, active, "member", 5, "40", true, false, false)
+	addOutput(first, active, "leader", 5, "11", true, false, true)
+	addOutput(first, other, "member", 5, "13", true, true, false)
+	addOutput(first, other, "leader", 5, "17", false, false, false)
+	addOutput(first, active, "member", 6, "19", true, false, false)
+	addOutput(otherDelegator, other, "member", 5, "2", true, false, false)
+	addOutput(inactive, active, "member", 5, "23", true, false, false)
 	seedPoolTip(t, store)
 
 	balances, err := store.GetRewardBalanceByPools(
 		[][]byte{active, other, unregistered}, nil,
 	)
 	require.NoError(t, err)
-	require.EqualValues(t, 750, balances[string(active)])
-	require.EqualValues(t, 9, balances[string(other)])
+	require.EqualValues(t, 790, balances[string(active)])
+	require.EqualValues(t, 11, balances[string(other)])
 	require.EqualValues(t, 100_000, balances[string(unregistered)])
 
 	total, err := store.GetActivePoolRewardBalanceTotal(nil)
 	require.NoError(t, err)
-	require.EqualValues(t, 759, total, "only active pools count toward the total")
+	require.EqualValues(t, 801, total, "only active pools count toward the total")
 
 	stakes, _, err := store.GetStakeByPools([][]byte{active}, nil)
 	require.NoError(t, err)

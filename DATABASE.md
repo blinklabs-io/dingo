@@ -9403,18 +9403,24 @@ caller's transaction; a read transaction's context cancels the statement.
 Both stake reads above sum UTxO stake only, and the ledger's peer selection
 reads `GetStakeByPools` with that meaning. Blockfrost live stake also counts
 the delegators' unwithdrawn rewards, so it adds these reads.
-`GetRewardBalanceByPools` sums `account.reward` over the active accounts
+`GetRewardBalanceByPools` sums the reward balance of the active accounts
 delegated to each requested pool (`GROUP BY pool`, chunked like
 `GetStakeByPools`); a pool with no balance is absent from the result.
 `GetActivePoolRewardBalanceTotal` sums it across the active pool set, with the
 same tip slot and registration/retirement CTE as `GetActivePoolStakeTotal`.
-Both use the engine-side wide sum. Pool detail and `/pools/extended`
+An account's reward balance is `account.reward` plus its pending credits: the
+spendable, unguarded, unfolded `reward_account_output` rows of an applied
+`reward_credit_round`, the rows `GetPendingRewardAccountOutputsForCredential`
+returns. Folding marks a row folded in the write that adds it to
+`account.reward`, so each credit is counted once. Each read runs one wide-sum
+query over `account.reward` and one over the joined pending rows, and adds
+the two in Go, since the columns may differ in type across engines. Pool detail and `/pools/extended`
 `live_stake`, and the network live stake that `/network` and pool
 `live_size` use, are the UTxO read plus the reward read. The account route's
 `controlled_amount` likewise adds the account's reward balance and pending
 reward credits, the value it reports as `withdrawable_amount`, to
-`GetControlledAmountByCredential`. Pending credits are not added to the pool
-sums.
+`GetControlledAmountByCredential`, so a pool's live stake equals the sum of
+its delegators' `controlled_amount`.
 
 ### `GetStakeByPoolsAtSlot`
 
