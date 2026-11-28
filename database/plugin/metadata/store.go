@@ -3601,6 +3601,18 @@ type AddressTransactionIndexRebuilder interface {
 	) error
 }
 
+// DatumIndexer is the narrow optional capability used by a datum-only
+// IndexerDB profile. It records the inline and witness datums carried by a
+// transaction without writing the transaction's other API detail.
+type DatumIndexer interface {
+	IndexTransactionDatums(
+		lcommon.Transaction,
+		uint64,
+		types.Txn,
+	) error
+	DeleteDatumsAtOrAfterSlot(uint64, types.Txn) error
+}
+
 // ActivePayloadChecker is implemented by stores whose payload columns name
 // block bytes. History expiry asks it whether a block still holds a payload in
 // use before expiring the block.

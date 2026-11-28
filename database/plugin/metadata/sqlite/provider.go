@@ -51,7 +51,9 @@ func RegisterProvider(host *hostplugin.Host) error {
 			DurableClose: true,
 		},
 		func() Config { return Config{} },
-		func(_ context.Context, cfg Config, deps metadata.ProviderDependencies) (*sqlstore.Store, hostplugin.Instance, error) {
+		func(ctx context.Context, cfg Config, deps metadata.ProviderDependencies) (*sqlstore.Store, hostplugin.Instance, error) {
+			// The host supplies a profile-specific data directory.
+			_ = metadata.IndexerProfile(ctx)
 			//nolint:contextcheck // the disk-size probe runs on the store's metrics goroutine, not under the plugin start ctx
 			store, err := NewSQLStore(cfg, deps)
 			if err != nil {

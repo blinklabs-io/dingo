@@ -61,15 +61,17 @@ func (t StorageTier) String() string {
 type StorageFeature string
 
 const (
-	StorageFeatureBark             StorageFeature = "bark"
-	StorageFeatureBlockfrost       StorageFeature = "blockfrost"
-	StorageFeatureCIP26            StorageFeature = "cip26"
-	StorageFeatureKupo             StorageFeature = "kupo"
-	StorageFeatureMCP              StorageFeature = "mcp"
-	StorageFeatureMesh             StorageFeature = "mesh"
-	StorageFeatureMidnight         StorageFeature = "midnight"
-	StorageFeatureOffchainMetadata StorageFeature = "offchain-metadata"
-	StorageFeatureUtxorpc          StorageFeature = "utxorpc"
+	StorageFeatureBark              StorageFeature = "bark"
+	StorageFeatureBlockfrost        StorageFeature = "blockfrost"
+	StorageFeatureCIP26             StorageFeature = "cip26"
+	StorageFeatureDatumIndex        StorageFeature = "datum_index"
+	StorageFeatureKupo              StorageFeature = "kupo"
+	StorageFeatureMCP               StorageFeature = "mcp"
+	StorageFeatureMesh              StorageFeature = "mesh"
+	StorageFeatureMidnight          StorageFeature = "midnight"
+	StorageFeatureOffchainMetadata  StorageFeature = "offchain-metadata"
+	StorageFeatureTxHistoryBackfill StorageFeature = "tx_history_backfill"
+	StorageFeatureUtxorpc           StorageFeature = "utxorpc"
 )
 
 // StorageRequirements declares a consumer's minimum tier and named features.

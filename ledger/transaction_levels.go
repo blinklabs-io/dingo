@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/blinklabs-io/gouroboros/ledger/common"
@@ -213,6 +214,34 @@ func TransactionLevelsForApply(tx common.Transaction) []common.Transaction {
 		return levels[len(levels)-1:]
 	}
 	return levels
+}
+
+// expandedTransactionLevelsForApply returns the levels the ledger applies and
+// their first persisted block index. expandedIndexOffset is the number of
+// child levels earlier transactions or deltas in the same block consumed.
+func expandedTransactionLevelsForApply(
+	tx common.Transaction,
+	txIndex int,
+	expandedIndexOffset uint64,
+) ([]common.Transaction, uint64, uint64, error) {
+	if !fitsUint32(txIndex) {
+		return nil, 0, expandedIndexOffset, fmt.Errorf(
+			"transaction index out of range: %d",
+			txIndex,
+		)
+	}
+	levels := TransactionLevelsForApply(tx)
+	childCount := uint64(len(levels)) - 1
+	// #nosec G115 -- txIndex is checked against uint32 above.
+	base := uint64(txIndex) + expandedIndexOffset
+	parent := base + childCount
+	if parent > math.MaxUint32 {
+		return nil, 0, expandedIndexOffset, fmt.Errorf(
+			"expanded transaction index out of range: %d",
+			parent,
+		)
+	}
+	return levels, base, expandedIndexOffset + childCount, nil
 }
 
 func validateTransactionOutputIndexes(txs []common.Transaction) error {

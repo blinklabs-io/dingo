@@ -50,8 +50,12 @@ func RegisterProvider(host *plugin.Host) error {
 			Name:        "builtin",
 			Description: "built-in UTxO RPC Connect server",
 			Storage: plugin.StorageRequirements{
-				Tier:     plugin.StorageTierCore,
-				Features: []plugin.StorageFeature{plugin.StorageFeatureUtxorpc},
+				Tier: plugin.StorageTierCore,
+				Features: []plugin.StorageFeature{
+					plugin.StorageFeatureDatumIndex,
+					plugin.StorageFeatureTxHistoryBackfill,
+					plugin.StorageFeatureUtxorpc,
+				},
 			},
 		},
 		func() ProviderConfig {

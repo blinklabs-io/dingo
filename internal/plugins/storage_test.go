@@ -92,23 +92,31 @@ func openIndexerPair(
 	return runtime, indexer, deps, dataDir
 }
 
-func TestOpenIndexerDatabaseIsASeparateAPIStoreOverTheSharedBlobs(t *testing.T) {
+func TestOpenIndexerDatabaseIsASeparateAPIStoreOverTheSharedBlobs(
+	t *testing.T,
+) {
 	t.Parallel()
 	runtime, indexer, _, dataDir := openIndexerPair(t, nil)
 
 	require.Equal(t, "core", runtime.Database.StorageMode())
 	require.Equal(t, "api", indexer.StorageMode())
-	require.FileExists(t, filepath.Join(dataDir, IndexerDirName, "metadata.sqlite"))
+	require.FileExists(
+		t,
+		filepath.Join(dataDir, IndexerDirName, "metadata.sqlite"),
+	)
 
 	// The indexer sees the ledger's blocks through the shared blob store.
 	require.NoError(t, runtime.Database.BlockCreate(models.Block{
 		Slot: 7, Hash: bytes.Repeat([]byte{7}, 32), Number: 1, Type: 1,
 		Cbor: []byte{0x80},
 	}, nil))
-	blk, err := database.BlockByHash(t.Context(), indexer, bytes.Repeat([]byte{7}, 32))
+	blk, err := database.BlockByHash(
+		t.Context(),
+		indexer,
+		bytes.Repeat([]byte{7}, 32),
+	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), blk.Slot)
-
 }
 
 func TestOpenIndexerDatabaseRegistersMetricsUnderTheIndexerRole(t *testing.T) {
@@ -130,16 +138,28 @@ func TestOpenIndexerDatabaseRegistersMetricsUnderTheIndexerRole(t *testing.T) {
 				}
 			}
 			if role == IndexerMetricsRole {
-				require.True(t, strings.HasPrefix(f.GetName(), IndexerMetricsPrefix),
-					"%s carries the indexer role without the indexer prefix", f.GetName())
+				require.True(
+					t,
+					strings.HasPrefix(f.GetName(), IndexerMetricsPrefix),
+					"%s carries the indexer role without the indexer prefix",
+					f.GetName(),
+				)
 			} else {
 				ledgerSeries++
 				require.False(t, strings.HasPrefix(f.GetName(), IndexerMetricsPrefix))
 			}
 		}
 	}
-	require.NotZero(t, indexerSeries, "the indexer's metrics carry the role label")
-	require.NotZero(t, ledgerSeries, "the ledger database's metrics stay unlabelled")
+	require.NotZero(
+		t,
+		indexerSeries,
+		"the indexer's metrics carry the role label",
+	)
+	require.NotZero(
+		t,
+		ledgerSeries,
+		"the ledger database's metrics stay unlabelled",
+	)
 }
 
 func TestIndexerMetadataSelection(t *testing.T) {
@@ -154,7 +174,15 @@ func TestIndexerMetadataSelection(t *testing.T) {
 		"the consensus store's directory override must not be inherited")
 	_, dir, err = IndexerMetadataSelection(base, "")
 	require.NoError(t, err)
-	require.Empty(t, dir, "an ephemeral IndexerDB must not create a relative directory")
+	require.Empty(
+		t,
+		dir,
+		"an ephemeral IndexerDB must not create a relative directory",
+	)
+	base.IndexerProfile = "datum_index"
+	_, dir, err = IndexerMetadataSelection(base, "/data")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join("/data", IndexerDirName, "datum_index"), dir)
 
 	pg := StorageSelections{Metadata: plugin.Selection{
 		Provider: "postgres", Config: map[string]any{"dsn": "postgres://a/ledger"},
@@ -162,6 +190,11 @@ func TestIndexerMetadataSelection(t *testing.T) {
 	_, _, err = IndexerMetadataSelection(pg, "/data")
 	require.ErrorContains(t, err, "its own namespace",
 		"a server store without the consensus namespace would share its tables")
+	pg.IndexerProfile = "datum_index"
+	sel, _, err = IndexerMetadataSelection(pg, "/data")
+	require.NoError(t, err)
+	require.Equal(t, "postgres://a/ledger", sel.Config["dsn"])
+	pg.IndexerProfile = ""
 	pg.IndexerDB = true
 	sel, _, err = IndexerMetadataSelection(pg, "/data")
 	require.NoError(t, err)
@@ -178,6 +211,47 @@ func TestConfiguredStorageSelectionsSelectsTheConsensusNamespace(t *testing.T) {
 	require.False(t, ConfiguredStorageSelections(cfg).IndexerDB)
 	cfg.ServerCoreNamespace = true
 	require.True(t, ConfiguredStorageSelections(cfg).IndexerDB)
+}
+
+func TestOpenIndexerProfileUsesDedicatedSQLiteDirectory(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	deps := StorageDependencies{DataDir: dataDir, StorageMode: "core"}
+	selections := localStorageSelections()
+	runtime, err := OpenDatabase(
+		t.Context(),
+		&database.Config{DataDir: dataDir, IndexerLayout: "shared"},
+		selections,
+		deps,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, runtime.Close(context.WithoutCancel(t.Context())))
+	})
+
+	profileSelections := selections
+	profileSelections.IndexerProfile = "datum_index"
+	indexer, err := OpenIndexerDatabase(
+		t.Context(),
+		runtime.Host,
+		runtime.Database,
+		&database.Config{DataDir: dataDir, IndexerLayout: "shared"},
+		profileSelections,
+		deps,
+	)
+	require.NoError(t, err)
+	require.NoError(t, indexer.Close())
+	require.FileExists(t, filepath.Join(
+		dataDir,
+		IndexerDirName,
+		"datum_index",
+		"metadata.sqlite",
+	))
+	require.NoFileExists(t, filepath.Join(
+		dataDir,
+		IndexerDirName,
+		"metadata.sqlite",
+	))
 }
 
 // Opening an API IndexerDB over a pending address-history rebuild reads a

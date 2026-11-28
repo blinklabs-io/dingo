@@ -67,8 +67,23 @@ func TestNewEnablesDeclaredStorageFeatures(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, n.Stop()) })
 
 	require.Equal(t, []plugin.StorageFeature{
+		plugin.StorageFeatureDatumIndex,
+		plugin.StorageFeatureTxHistoryBackfill,
 		plugin.StorageFeatureUtxorpc,
 	}, n.config.storageFeatures)
+}
+
+func TestDisabledUtxorpcDoesNotEnableItsStorageFeatures(t *testing.T) {
+	t.Parallel()
+
+	n, err := New(storageRequirementsTestConfig(
+		WithStorageMode(StorageModeCore),
+		WithUtxorpcPort(0),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, n.Stop()) })
+
+	require.Empty(t, n.config.storageFeatures)
 }
 
 func TestAPIStorageTierEnablesEveryDeclaredFeature(t *testing.T) {
@@ -84,11 +99,13 @@ func TestAPIStorageTierEnablesEveryDeclaredFeature(t *testing.T) {
 		plugin.StorageFeatureBark,
 		plugin.StorageFeatureBlockfrost,
 		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureDatumIndex,
 		plugin.StorageFeatureKupo,
 		plugin.StorageFeatureMCP,
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
 		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureTxHistoryBackfill,
 		plugin.StorageFeatureUtxorpc,
 	}, n.config.storageFeatures)
 }

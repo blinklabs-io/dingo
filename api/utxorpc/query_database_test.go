@@ -81,8 +81,16 @@ func TestCoreQueryServiceReadsTheLedgerAndRefusesHistory(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
-	require.Equal(t, ref.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
-	require.Equal(t, ref.GetIndex(), read.Msg.GetItems()[0].GetTxoRef().GetIndex())
+	require.Equal(
+		t,
+		ref.GetHash(),
+		read.Msg.GetItems()[0].GetTxoRef().GetHash(),
+	)
+	require.Equal(
+		t,
+		ref.GetIndex(),
+		read.Msg.GetItems()[0].GetTxoRef().GetIndex(),
+	)
 	tip := core.LS.Tip()
 	require.Equal(t, tip.Point.Slot, read.Msg.GetLedgerTip().GetSlot())
 
@@ -135,6 +143,17 @@ func (d *recordingQueryDB) Tip() (ochainsync.Tip, error) { return d.tip, d.tipEr
 
 func (d *recordingQueryDB) Ready(kind indexerdb.Kind) (bool, error) {
 	return d.ready[kind], nil
+}
+
+type featureRecordingQueryDB struct {
+	*recordingQueryDB
+	featureReady map[ReadinessKind]bool
+}
+
+func (d *featureRecordingQueryDB) ReadyFeature(
+	kind ReadinessKind,
+) (bool, error) {
+	return d.featureReady[kind], nil
 }
 
 // stubQueryDatabase serves the QueryService reads from the rows a ledger stub
@@ -209,7 +228,8 @@ func TestQueryServiceReadsTheQueryDatabase(t *testing.T) {
 	hash := make([]byte, 32)
 	db := &recordingQueryDB{
 		ready: map[indexerdb.Kind]bool{
-			indexerdb.KindCurrent: true, indexerdb.KindHistory: true,
+			indexerdb.KindCurrent: true,
+			indexerdb.KindHistory: true,
 		},
 		tip: ochainsync.Tip{
 			Point:       ocommon.NewPoint(77, []byte{0xaa}),
@@ -282,6 +302,52 @@ func TestQueryServiceRefusesUntilTheIndexerIsReady(t *testing.T) {
 	require.Zero(t, db.datums)
 }
 
+func TestQueryServiceGatesDatumAndTransactionBackfillsIndependently(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := make([]byte, 32)
+	db := &featureRecordingQueryDB{
+		recordingQueryDB: &recordingQueryDB{ready: map[indexerdb.Kind]bool{
+			indexerdb.KindCurrent: true,
+			indexerdb.KindHistory: true,
+		}},
+		featureReady: map[ReadinessKind]bool{
+			ReadinessCurrent:   true,
+			ReadinessTxHistory: true,
+		},
+	}
+	srv := newQuerySrv(db)
+
+	_, err := srv.ReadData(
+		t.Context(),
+		connect.NewRequest(&query.ReadDataRequest{Keys: [][]byte{hash}}),
+	)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Zero(t, db.datums)
+	_, err = srv.ReadTx(
+		t.Context(),
+		connect.NewRequest(&query.ReadTxRequest{Hash: hash}),
+	)
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+	require.Equal(t, 1, db.txs)
+
+	db.featureReady[ReadinessDatumIndex] = true
+	db.featureReady[ReadinessTxHistory] = false
+	_, err = srv.ReadData(
+		t.Context(),
+		connect.NewRequest(&query.ReadDataRequest{Keys: [][]byte{hash}}),
+	)
+	require.ErrorContains(t, err, "unexpected datum read")
+	require.Equal(t, 1, db.datums)
+	_, err = srv.ReadTx(
+		t.Context(),
+		connect.NewRequest(&query.ReadTxRequest{Hash: hash}),
+	)
+	require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Equal(t, 1, db.txs)
+}
+
 func coreTestOutput(
 	t *testing.T,
 	payment, stake byte,
@@ -321,7 +387,9 @@ func coreTestOutput(
 	return raw
 }
 
-func addressPredicate(pattern *utxorpcCardano.AddressPattern) *query.UtxoPredicate {
+func addressPredicate(
+	pattern *utxorpcCardano.AddressPattern,
+) *query.UtxoPredicate {
 	return &query.UtxoPredicate{Match: &query.AnyUtxoPattern{
 		UtxoPattern: &query.AnyUtxoPattern_Cardano{
 			Cardano: &utxorpcCardano.TxOutputPattern{Address: pattern},
@@ -361,16 +429,35 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	var added []ledger.UtxoOutput
 	for i := range 2 * (maxHistoryItems + 1) {
 		added = append(added, ledger.UtxoOutput{
-			Ref:  models.UtxoId{Hash: txid(0x01), Idx: uint32(i)}, //nolint:gosec // small test value
+			Ref: models.UtxoId{
+				Hash: txid(0x01),
+				Idx:  uint32(i),
+			}, //nolint:gosec // small test value
 			Cbor: other,
 		})
 	}
-	added = append(added,
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x10), Idx: 0}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x10), Idx: 1}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x11), Idx: 0}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x12), Idx: 0}, Cbor: targetA},
-		ledger.UtxoOutput{Ref: models.UtxoId{Hash: txid(0x20), Idx: 0}, Cbor: targetDatum},
+	added = append(
+		added,
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x10), Idx: 0},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x10), Idx: 1},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x11), Idx: 0},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x12), Idx: 0},
+			Cbor: targetA,
+		},
+		ledger.UtxoOutput{
+			Ref:  models.UtxoId{Hash: txid(0x20), Idx: 0},
+			Cbor: targetDatum,
+		},
 	)
 	set := livesettest.OpenLedgerDB(t, core.DB)
 	tip := core.LS.Tip().Point
@@ -390,7 +477,11 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
-	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
+	require.Equal(
+		t,
+		liveRef.GetHash(),
+		read.Msg.GetItems()[0].GetTxoRef().GetHash(),
+	)
 	_, err = cli.ReadUtxos(ctx, connect.NewRequest(
 		&query.ReadUtxosRequest{Keys: []*query.TxoRef{spentRef}},
 	))
@@ -413,7 +504,9 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 		require.NoError(t, err)
 		for _, item := range res.Msg.GetItems() {
 			got = append(got, fmt.Sprintf(
-				"%x#%d", item.GetTxoRef().GetHash()[:1], item.GetTxoRef().GetIndex(),
+				"%x#%d",
+				item.GetTxoRef().GetHash()[:1],
+				item.GetTxoRef().GetIndex(),
 			))
 		}
 		token = res.Msg.GetNextToken()
@@ -450,7 +543,10 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 		&models.UtxoWithOrderingQuery{
 			Limit: 10,
 			AddressPatterns: []models.UtxoAddressPattern{{
-				PaymentPart: bytes.Repeat([]byte{0xA1}, lcommon.AddressHashSize),
+				PaymentPart: bytes.Repeat(
+					[]byte{0xA1},
+					lcommon.AddressHashSize,
+				),
 			}},
 		},
 		100, 1<<20,
@@ -465,7 +561,10 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	res, err := cli.SearchUtxos(ctx, connect.NewRequest(
 		&query.SearchUtxosRequest{Predicate: addressPredicate(
 			&utxorpcCardano.AddressPattern{
-				PaymentPart: bytes.Repeat([]byte{0xEE}, lcommon.AddressHashSize),
+				PaymentPart: bytes.Repeat(
+					[]byte{0xEE},
+					lcommon.AddressHashSize,
+				),
 			},
 		)},
 	))

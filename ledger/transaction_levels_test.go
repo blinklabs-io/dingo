@@ -15,14 +15,26 @@
 package ledger
 
 import (
+	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
+
+type outOfRangeEraTransaction struct {
+	common.Transaction
+	txType int
+}
+
+func (t outOfRangeEraTransaction) Type() int {
+	return t.txType
+}
 
 func TestValidateTransactionOutputIndexes(t *testing.T) {
 	t.Parallel()
@@ -57,7 +69,11 @@ func TestValidateTransactionOutputIndexes(t *testing.T) {
 		}
 		err := validateTransactionOutputIndexes([]common.Transaction{tx})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "output index 65536 exceeds maximum 65535")
+		require.Contains(
+			t,
+			err.Error(),
+			"output index 65536 exceeds maximum 65535",
+		)
 	})
 
 	t.Run("rejects sub-transaction output index overflow", func(t *testing.T) {
@@ -77,7 +93,11 @@ func TestValidateTransactionOutputIndexes(t *testing.T) {
 		}
 		err := validateTransactionOutputIndexes([]common.Transaction{tx})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "output index 65536 exceeds maximum 65535")
+		require.Contains(
+			t,
+			err.Error(),
+			"output index 65536 exceeds maximum 65535",
+		)
 	})
 
 	t.Run("collateral return output index overflow", func(t *testing.T) {
@@ -92,6 +112,104 @@ func TestValidateTransactionOutputIndexes(t *testing.T) {
 		}
 		err := validateTransactionOutputIndexes([]common.Transaction{tx})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "collateral return index 65536 exceeds maximum 65535")
+		require.Contains(
+			t,
+			err.Error(),
+			"collateral return index 65536 exceeds maximum 65535",
+		)
 	})
+}
+
+func TestTxIndexEntriesForBlockUsesCanonicalExpandedIndexes(t *testing.T) {
+	t.Parallel()
+	batched := &dijkstra.DijkstraTransaction{
+		Body: dijkstra.DijkstraTransactionBody{
+			TxSubTransactions: cbor.NewSetType(
+				[]dijkstra.DijkstraSubTransaction{
+					{Body: dijkstra.DijkstraSubTransactionBody{}},
+					{Body: dijkstra.DijkstraSubTransactionBody{}},
+				},
+				true,
+			),
+		},
+		TxIsValid: true,
+	}
+	plain := &dijkstra.DijkstraTransaction{TxIsValid: true}
+	point := ocommon.NewPoint(42, bytes.Repeat([]byte{0x42}, 32))
+	entries, err := TxIndexEntriesForBlock(
+		point,
+		[]common.Transaction{batched, plain},
+	)
+	require.NoError(t, err)
+	require.Len(t, entries, 4)
+	require.Equal(t, []uint32{0, 1, 2, 3}, []uint32{
+		entries[0].BlockIndex,
+		entries[1].BlockIndex,
+		entries[2].BlockIndex,
+		entries[3].BlockIndex,
+	})
+	levels := TransactionLevelsForApply(batched)
+	require.Len(t, levels, 3)
+	for idx, level := range levels {
+		require.Equal(t, level.Hash().Bytes(), entries[idx].Hash)
+	}
+	require.Equal(t, plain.Hash().Bytes(), entries[3].Hash)
+	for _, entry := range entries {
+		require.Equal(t, point.Slot, entry.Slot)
+		require.Equal(t, point.Hash, entry.BlockHash)
+		require.True(t, entry.Valid)
+	}
+}
+
+func TestTxIndexEntriesForBlockRejectsOutOfRangeEra(t *testing.T) {
+	t.Parallel()
+	point := ocommon.NewPoint(42, bytes.Repeat([]byte{0x42}, 32))
+	for _, txType := range []int{-1, 1 << 8} {
+		t.Run(fmt.Sprintf("type_%d", txType), func(t *testing.T) {
+			t.Parallel()
+			tx := outOfRangeEraTransaction{
+				Transaction: &dijkstra.DijkstraTransaction{TxIsValid: true},
+				txType:      txType,
+			}
+			_, err := TxIndexEntriesForBlock(
+				point,
+				[]common.Transaction{tx},
+			)
+			require.EqualError(
+				t,
+				err,
+				fmt.Sprintf("transaction era out of range: %d", txType),
+			)
+		})
+	}
+}
+
+func TestTxIndexEntriesForBlockSkipsInvalidDijkstraChildren(t *testing.T) {
+	t.Parallel()
+	invalid := &dijkstra.DijkstraTransaction{
+		Body: dijkstra.DijkstraTransactionBody{
+			TxSubTransactions: cbor.NewSetType(
+				[]dijkstra.DijkstraSubTransaction{{
+					Body: dijkstra.DijkstraSubTransactionBody{},
+				}},
+				true,
+			),
+		},
+		TxIsValid: false,
+	}
+	plain := &dijkstra.DijkstraTransaction{TxIsValid: true}
+	point := ocommon.NewPoint(43, bytes.Repeat([]byte{0x43}, 32))
+	entries, err := TxIndexEntriesForBlock(
+		point,
+		[]common.Transaction{invalid, plain},
+	)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	require.Equal(t, []uint32{0, 1}, []uint32{
+		entries[0].BlockIndex,
+		entries[1].BlockIndex,
+	})
+	require.Equal(t, invalid.Hash().Bytes(), entries[0].Hash)
+	require.False(t, entries[0].Valid)
+	require.Equal(t, plain.Hash().Bytes(), entries[1].Hash)
 }

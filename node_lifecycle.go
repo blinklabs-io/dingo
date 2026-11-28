@@ -224,6 +224,18 @@ func (n *Node) quiesceComponentStops() []namedStop {
 			stop: n.indexerPlannerStatsMgr.Stop,
 		})
 	}
+	if n.storageFeatureBackfill != nil {
+		stops = append(stops, namedStop{
+			name: "storage feature backfill",
+			stop: func() error {
+				ctx, cancel := context.WithTimeout(
+					context.Background(), n.configuredShutdownTimeout(),
+				)
+				defer cancel()
+				return n.stopStorageFeatureBackfill(ctx)
+			},
+		})
+	}
 	return stops
 }
 
@@ -613,6 +625,9 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	if closeErr := n.closeIndexerDatabase(); closeErr != nil {
 		err = errors.Join(err, closeErr)
 	}
+	if closeErr := n.closeStorageFeatureStores(); closeErr != nil {
+		err = errors.Join(err, closeErr)
+	}
 
 	if n.db != nil {
 		if closeErr := n.db.Close(); closeErr != nil {
@@ -880,6 +895,9 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		return fmt.Errorf("failed to restart ledger: %w", err)
 	}
 	n.publishStartedLedgerState()
+	if err := n.startStorageFeatureBackfill(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf("failed to restart storage feature backfill: %w", err)
+	}
 
 	if err := n.snapshotMgr.CaptureGenesisSnapshot(ctx); err != nil {
 		if err := n.handleGenesisSnapshotError(err); err != nil {
@@ -1426,6 +1444,9 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 		{"indexer database", func() error {
 			return n.openIndexerWriter(ctx)
 		}},
+		{"storage feature database", func() error {
+			return n.openStorageFeatureStores(ctx)
+		}},
 		{"midnight indexer", n.reinitializeMidnightIndexer},
 		{"background managers", func() error {
 			return n.reinitializeBackgroundManagers(ctx)
@@ -1513,7 +1534,14 @@ func (n *Node) Snapshot(
 		defer cleanup()
 	}
 	if stagedIndexer != "" {
-		manifestOpts = append(manifestOpts, lifecycle.WithIndexerBackup(stagedIndexer, indexerMeta.TipSlot, indexerMeta.TipHash))
+		manifestOpts = append(
+			manifestOpts,
+			lifecycle.WithIndexerBackup(
+				stagedIndexer,
+				indexerMeta.TipSlot,
+				indexerMeta.TipHash,
+			),
+		)
 	}
 	manifest, err := lifecycle.SnapshotToCloud(
 		ctx,
@@ -2117,7 +2145,9 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 		),
 	}
 	if n.hasIndexerDB() && n.config.cfg != nil &&
-		storageadopt.SupportsAPIAdoption(n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider) {
+		storageadopt.SupportsAPIAdoption(
+			n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider,
+		) {
 		restoreStorage.AdoptLegacyAPI = func(ctx context.Context, stagingDir string) error {
 			cfg := *n.config.cfg
 			cfg.StorageMode = "api"
@@ -2127,7 +2157,11 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			cfg.Plugins.Storage.Blob = n.config.pluginSelections[plugin.CapabilityStorageBlob]
 			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
 			return storageadopt.AdoptStagedAPI(
-				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,
+				ctx,
+				cfg,
+				n.config.logger,
+				n.config.cardanoNodeConfig,
+				stagingDir,
 				bark.ArchiveStore,
 			)
 		}

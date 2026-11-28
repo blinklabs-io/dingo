@@ -289,10 +289,17 @@ storage consumer, whether a plugin provider or a built-in service, declares the
 minimum ordered tier (`core` or `api`) and the named storage features it needs.
 Node composition aggregates the enabled declarations and refuses startup before
 opening storage when the selected mode does not include a consumer's tier,
-naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode:
-UTxO RPC reads live outputs and inline datums from the ledger's UTxO set and
-refuses transaction lookups, which need API storage. The declarations are
-derived again on every startup and add no persisted database contract.
+naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode.
+The built-in UTxO RPC plugin declares the `datum_index` and
+`tx_history_backfill` features. On a core node the first opens an IndexerDB
+profile whose writer populates datum rows only, while the second fills the
+LedgerDB transaction index from retained canonical blocks. Both workers
+persist an independent cursor and chain lineage, resume after a restart, and
+report the earliest retained slot they cover. `ReadData` and `ReadTx` have
+separate readiness gates and answer `Unavailable` until their own feature is
+complete. Disabling the plugin disables both writers and their read paths;
+rows left by an earlier run are never served. API mode continues to answer
+both methods from its full IndexerDB.
 
 ## Rollback and event consistency
 

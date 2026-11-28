@@ -1,0 +1,1091 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dingo
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/blinklabs-io/dingo/api/utxorpc"
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/event"
+	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
+	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/plugin"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+)
+
+const (
+	datumIndexBackfillPhase = "datum_index/v1"
+	datumIndexFloorKey      = "storage_feature/datum_index/v1/floor"
+)
+
+var errStorageFeatureBackfillReset = errors.New(
+	"storage feature backfill was reset for history expiry",
+)
+
+type storageFeatureBackfill struct {
+	node         *Node
+	datumEnabled bool
+	txEnabled    bool
+	datumReady   atomic.Bool
+	txReady      atomic.Bool
+	datumFloor   atomic.Uint64
+	txFloor      atomic.Uint64
+	datumGen     atomic.Uint64
+	txGen        atomic.Uint64
+	expiryMu     sync.RWMutex
+
+	mu        sync.Mutex
+	datumErr  error
+	txErr     error
+	datumTip  ocommon.Point
+	txTip     ocommon.Point
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	datumWake chan struct{}
+	txWake    chan struct{}
+	tipSub    event.EventSubscriberId
+}
+
+func (n *Node) openStorageFeatureStores(ctx context.Context) error {
+	if n.hasIndexerDB() ||
+		!n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) {
+		return nil
+	}
+	deps, err := n.storageDependencies(n.config.dataDir)
+	if err != nil {
+		return err
+	}
+	deps.PromRegistry = n.config.promRegistry
+	selections := n.storageSelections()
+	selections.IndexerProfile = string(plugin.StorageFeatureDatumIndex)
+	db, err := internalplugins.OpenIndexerDatabase(
+		ctx,
+		n.pluginHost,
+		n.db,
+		n.databaseConfig(),
+		selections,
+		deps,
+	)
+	if err != nil {
+		return fmt.Errorf("open datum index: %w", err)
+	}
+	n.datumIndexDB = db
+	return nil
+}
+
+func (n *Node) closeStorageFeatureStores() error {
+	if n.datumIndexDB == nil {
+		return nil
+	}
+	db := n.datumIndexDB
+	n.datumIndexDB = nil
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("datum index close: %w", err)
+	}
+	return nil
+}
+
+func (n *Node) startStorageFeatureBackfill(ctx context.Context) error {
+	if n.hasIndexerDB() {
+		return nil
+	}
+	m := &storageFeatureBackfill{
+		node: n,
+		datumEnabled: n.storageFeatureEnabled(
+			plugin.StorageFeatureDatumIndex,
+		),
+		txEnabled: n.storageFeatureEnabled(
+			plugin.StorageFeatureTxHistoryBackfill,
+		),
+		datumWake: make(chan struct{}, 1),
+		txWake:    make(chan struct{}, 1),
+	}
+	if !m.datumEnabled && !m.txEnabled {
+		return nil
+	}
+	if m.datumEnabled && n.datumIndexDB == nil {
+		return errors.New("datum-index feature has no database")
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.tipSub = n.eventBus.SubscribeFunc(ledger.TipEventType, func(event.Event) {
+		m.wake()
+	})
+	n.storageFeatureBackfill = m
+	if m.datumEnabled {
+		m.wg.Add(1)
+		go m.run(workerCtx, plugin.StorageFeatureDatumIndex, m.datumWake)
+	}
+	if m.txEnabled {
+		m.wg.Add(1)
+		go m.run(
+			workerCtx,
+			plugin.StorageFeatureTxHistoryBackfill,
+			m.txWake,
+		)
+	}
+	return nil
+}
+
+func (m *storageFeatureBackfill) wake() {
+	if m.datumEnabled {
+		m.wakeFeature(plugin.StorageFeatureDatumIndex)
+	}
+	if m.txEnabled {
+		m.wakeFeature(plugin.StorageFeatureTxHistoryBackfill)
+	}
+}
+
+func (m *storageFeatureBackfill) wakeFeature(feature plugin.StorageFeature) {
+	switch feature {
+	case plugin.StorageFeatureDatumIndex:
+		m.datumReady.Store(false)
+		select {
+		case m.datumWake <- struct{}{}:
+		default:
+		}
+	case plugin.StorageFeatureTxHistoryBackfill:
+		m.txReady.Store(false)
+		select {
+		case m.txWake <- struct{}{}:
+		default:
+		}
+	case plugin.StorageFeatureBark,
+		plugin.StorageFeatureBlockfrost,
+		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureKupo,
+		plugin.StorageFeatureMCP,
+		plugin.StorageFeatureMesh,
+		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureUtxorpc:
+	default:
+	}
+}
+
+func (m *storageFeatureBackfill) run(
+	ctx context.Context,
+	feature plugin.StorageFeature,
+	wake <-chan struct{},
+) {
+	defer m.wg.Done()
+	for {
+		var err error
+		switch feature {
+		case plugin.StorageFeatureDatumIndex:
+			err = m.backfillDatums(ctx)
+			m.datumReady.Store(err == nil)
+		case plugin.StorageFeatureTxHistoryBackfill:
+			err = m.backfillTransactions(ctx)
+			m.txReady.Store(err == nil)
+		case plugin.StorageFeatureBark,
+			plugin.StorageFeatureBlockfrost,
+			plugin.StorageFeatureCIP26,
+			plugin.StorageFeatureKupo,
+			plugin.StorageFeatureMCP,
+			plugin.StorageFeatureMesh,
+			plugin.StorageFeatureMidnight,
+			plugin.StorageFeatureOffchainMetadata,
+			plugin.StorageFeatureUtxorpc:
+			return
+		default:
+			return
+		}
+		m.setError(feature, err)
+		if errors.Is(err, errStorageFeatureBackfillReset) {
+			continue
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
+			m.node.config.logger.Error(
+				"storage feature backfill failed",
+				"feature", feature,
+				"error", err,
+			)
+		}
+		if err == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			continue
+		}
+		retry := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			if !retry.Stop() {
+				select {
+				case <-retry.C:
+				default:
+				}
+			}
+			return
+		case <-wake:
+			if !retry.Stop() {
+				select {
+				case <-retry.C:
+				default:
+				}
+			}
+		case <-retry.C:
+		}
+	}
+}
+
+func (m *storageFeatureBackfill) setError(
+	feature plugin.StorageFeature,
+	err error,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch feature {
+	case plugin.StorageFeatureDatumIndex:
+		m.datumErr = err
+	case plugin.StorageFeatureTxHistoryBackfill:
+		m.txErr = err
+	case plugin.StorageFeatureBark,
+		plugin.StorageFeatureBlockfrost,
+		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureKupo,
+		plugin.StorageFeatureMCP,
+		plugin.StorageFeatureMesh,
+		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureUtxorpc:
+	default:
+	}
+}
+
+func (m *storageFeatureBackfill) readiness(
+	kind utxorpc.ReadinessKind,
+) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch kind {
+	case utxorpc.ReadinessDatumIndex:
+		if !m.datumEnabled {
+			return true, nil
+		}
+		return m.datumReady.Load() && pointsEqual(
+			m.datumTip,
+			m.node.ledgerState.Tip().Point,
+		), m.datumErr
+	case utxorpc.ReadinessTxHistory:
+		if !m.txEnabled {
+			return true, nil
+		}
+		return m.txReady.Load() && pointsEqual(
+			m.txTip,
+			m.node.ledgerState.Tip().Point,
+		), m.txErr
+	case utxorpc.ReadinessCurrent:
+		return true, nil
+	default:
+		return true, nil
+	}
+}
+
+// expiryCeiling returns the last slot every enabled feature has durably
+// processed. No block may expire before each feature has committed a cursor.
+func (m *storageFeatureBackfill) expiryCeiling() (uint64, bool, error) {
+	ceiling := ^uint64(0)
+	if m.datumEnabled {
+		cp, err := m.node.datumIndexDB.Metadata().GetBackfillCheckpoint(
+			datumIndexBackfillPhase,
+			nil,
+		)
+		if err != nil {
+			return 0, false, fmt.Errorf(
+				"load datum-index expiry cursor: %w",
+				err,
+			)
+		}
+		if cp == nil || cp.LastIndexID == nil {
+			return 0, false, nil
+		}
+		ceiling = min(ceiling, cp.LastSlot)
+	}
+	if m.txEnabled {
+		progress, err := m.node.utxoSet.TxIndexBackfillProgress()
+		if err != nil {
+			return 0, false, fmt.Errorf(
+				"load transaction-history expiry cursor: %w",
+				err,
+			)
+		}
+		if progress == nil || progress.Lineage == nil {
+			return 0, false, nil
+		}
+		ceiling = min(ceiling, progress.Lineage.Slot)
+	}
+	return ceiling, true, nil
+}
+
+// prepareBlockExpiry is called with expiryMu held exclusively. It clears
+// readiness and every feature row that can name the block before its bytes are
+// removed. The worker wakes while still excluded and retries from the new
+// retained-history floor after the pruner releases the guard.
+func (m *storageFeatureBackfill) prepareBlockExpiry(
+	ctx context.Context,
+	slot uint64,
+) error {
+	if m.datumEnabled {
+		cp, err := m.node.datumIndexDB.Metadata().GetBackfillCheckpoint(
+			datumIndexBackfillPhase,
+			nil,
+		)
+		if err != nil {
+			return fmt.Errorf("load datum-index expiry progress: %w", err)
+		}
+		if cp != nil && cp.LastIndexID != nil && slot <= cp.LastSlot {
+			floorRaw, err := m.node.datumIndexDB.Metadata().GetSyncState(
+				datumIndexFloorKey,
+				nil,
+			)
+			if err != nil {
+				return fmt.Errorf("load datum-index expiry floor: %w", err)
+			}
+			floor, err := strconv.ParseUint(floorRaw, 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse datum-index expiry floor: %w", err)
+			}
+			if slot >= floor {
+				m.datumGen.Add(1)
+				m.wakeFeature(plugin.StorageFeatureDatumIndex)
+				if err := m.resetDatumIndex(ctx, cp); err != nil {
+					return fmt.Errorf(
+						"reset datum index before expiry: %w",
+						err,
+					)
+				}
+				m.datumFloor.Store(0)
+				m.setTip(plugin.StorageFeatureDatumIndex, ocommon.Point{})
+			}
+		}
+	}
+	if m.txEnabled {
+		progress, err := m.node.utxoSet.TxIndexBackfillProgress()
+		if err != nil {
+			return fmt.Errorf(
+				"load transaction-history expiry progress: %w",
+				err,
+			)
+		}
+		if progress != nil && progress.Lineage != nil &&
+			slot >= progress.Floor && slot <= progress.Lineage.Slot {
+			m.txGen.Add(1)
+			m.wakeFeature(plugin.StorageFeatureTxHistoryBackfill)
+			if err := m.node.utxoSet.ResetTxIndexBackfill(); err != nil {
+				return fmt.Errorf(
+					"reset transaction history before expiry: %w",
+					err,
+				)
+			}
+			m.txFloor.Store(0)
+			m.setTip(plugin.StorageFeatureTxHistoryBackfill, ocommon.Point{})
+		}
+	}
+	return nil
+}
+
+func (n *Node) stopStorageFeatureBackfill(ctx context.Context) error {
+	m := n.storageFeatureBackfill
+	if m == nil {
+		return nil
+	}
+	m.datumReady.Store(false)
+	m.txReady.Store(false)
+	n.storageFeatureBackfill = nil
+	if m.tipSub != 0 {
+		n.eventBus.Unsubscribe(ledger.TipEventType, m.tipSub)
+		m.tipSub = 0
+	}
+	if m.cancel != nil {
+		m.cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return errors.Join(
+			errStorageDrainUnconfirmed,
+			fmt.Errorf("storage feature backfill stop: %w", ctx.Err()),
+		)
+	}
+}
+
+func (m *storageFeatureBackfill) backfillDatums(ctx context.Context) error {
+	db := m.node.datumIndexDB
+	generation := m.datumGen.Load()
+	var cp *models.BackfillCheckpoint
+	var start, floor uint64
+	var empty bool
+	var previous *ocommon.Point
+	m.expiryMu.RLock()
+	if generation != m.datumGen.Load() {
+		m.expiryMu.RUnlock()
+		return errStorageFeatureBackfillReset
+	}
+	var err error
+	cp, err = db.Metadata().GetBackfillCheckpoint(datumIndexBackfillPhase, nil)
+	if err == nil {
+		start, previous, floor, empty, err = m.datumResume(ctx, cp)
+	}
+	m.expiryMu.RUnlock()
+	if err != nil {
+		return fmt.Errorf("load datum-index progress: %w", err)
+	}
+	if empty {
+		return m.finishDatumBackfill(ctx, cp, floor, generation)
+	}
+	floorSet := cp != nil && cp.LastIndexID != nil
+	endSlot := m.node.ledgerState.Tip().Point.Slot
+	iterator, err := m.node.db.CanonicalBlocksFromIndex(
+		ctx,
+		start,
+		previous,
+		&endSlot,
+	)
+	if err != nil {
+		return err
+	}
+	defer iterator.Close()
+	for {
+		done, err := m.backfillDatumStep(
+			ctx, iterator, &cp, &floor, &floorSet, generation,
+		)
+		if err != nil {
+			return err
+		}
+		if done {
+			break
+		}
+	}
+	return m.finishDatumBackfill(ctx, cp, floor, generation)
+}
+
+func (m *storageFeatureBackfill) backfillDatumStep(
+	ctx context.Context,
+	iterator *database.BlobBlockIterator,
+	cp **models.BackfillCheckpoint,
+	floor *uint64,
+	floorSet *bool,
+	generation uint64,
+) (bool, error) {
+	m.expiryMu.RLock()
+	defer m.expiryMu.RUnlock()
+	if generation != m.datumGen.Load() {
+		return false, errStorageFeatureBackfillReset
+	}
+	raw, err := iterator.NextRaw()
+	if err != nil {
+		return false, fmt.Errorf("iterate datum-index blocks: %w", err)
+	}
+	if raw == nil {
+		return true, nil
+	}
+	block := retainedBlock(raw)
+	decoded, err := block.Decode()
+	if err != nil {
+		return false, err
+	}
+	transactions, offsets, err := m.datumTransactions(ctx, block, decoded)
+	if err != nil {
+		return false, err
+	}
+	if *cp == nil {
+		*cp = &models.BackfillCheckpoint{
+			Phase:     datumIndexBackfillPhase,
+			StartedAt: time.Now(),
+		}
+	}
+	if !*floorSet {
+		*floor = block.Slot
+		*floorSet = true
+	}
+	index := block.ID
+	(*cp).LastIndexID = &index
+	(*cp).LastSlot = block.Slot
+	(*cp).LastBlockHash = bytes.Clone(block.Hash)
+	(*cp).UpdatedAt = time.Now()
+	(*cp).Completed = false
+	if err := m.node.datumIndexDB.Transaction(ctx, true).Do(
+		func(txn *database.Txn) error {
+			if err := m.node.datumIndexDB.IndexBlockDatums(
+				transactions,
+				block.Slot,
+				offsets,
+				txn,
+			); err != nil {
+				return err
+			}
+			if err := m.node.datumIndexDB.Metadata().SetSyncState(
+				datumIndexFloorKey,
+				strconv.FormatUint(*floor, 10),
+				txn.Metadata(),
+			); err != nil {
+				return err
+			}
+			return m.node.datumIndexDB.Metadata().SetBackfillCheckpoint(
+				*cp,
+				txn.Metadata(),
+			)
+		},
+	); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (m *storageFeatureBackfill) finishDatumBackfill(
+	ctx context.Context,
+	cp *models.BackfillCheckpoint,
+	floor uint64,
+	generation uint64,
+) error {
+	m.expiryMu.RLock()
+	defer m.expiryMu.RUnlock()
+	if generation != m.datumGen.Load() {
+		return errStorageFeatureBackfillReset
+	}
+	if cp == nil {
+		cp = &models.BackfillCheckpoint{
+			Phase:     datumIndexBackfillPhase,
+			StartedAt: time.Now(),
+			UpdatedAt: time.Now(),
+		}
+	}
+	cp.UpdatedAt = time.Now()
+	cp.Completed = true
+	if err := m.node.datumIndexDB.Transaction(ctx, true).Do(func(txn *database.Txn) error {
+		return m.node.datumIndexDB.Metadata().SetBackfillCheckpoint(
+			cp,
+			txn.Metadata(),
+		)
+	}); err != nil {
+		return err
+	}
+	m.datumFloor.Store(floor)
+	m.setTip(plugin.StorageFeatureDatumIndex, checkpointPoint(cp))
+	m.node.config.logger.Info(
+		"storage feature backfill complete",
+		"feature", plugin.StorageFeatureDatumIndex,
+		"earliest_slot", floor,
+	)
+	return nil
+}
+
+func (m *storageFeatureBackfill) datumResume(
+	ctx context.Context,
+	cp *models.BackfillCheckpoint,
+) (uint64, *ocommon.Point, uint64, bool, error) {
+	if cp == nil || cp.LastIndexID == nil {
+		start, empty, err := m.firstRetainedIndex(ctx)
+		return start, nil, 0, empty, err
+	}
+	floorRaw, err := m.node.datumIndexDB.Metadata().GetSyncState(
+		datumIndexFloorKey,
+		nil,
+	)
+	if err != nil {
+		return 0, nil, 0, false, fmt.Errorf("load datum-index floor: %w", err)
+	}
+	floor, err := strconv.ParseUint(floorRaw, 10, 64)
+	if err != nil {
+		return 0, nil, 0, false, fmt.Errorf("parse datum-index floor: %w", err)
+	}
+	if oldest, ok := m.node.db.OldestRetainedSlot(); ok && oldest > floor {
+		if err := m.resetDatumIndex(ctx, cp); err != nil {
+			return 0, nil, 0, false, fmt.Errorf("expire datum index: %w", err)
+		}
+		start, empty, err := m.firstRetainedIndex(ctx)
+		return start, nil, 0, empty, err
+	}
+	block, err := m.node.db.BlockByIndex(*cp.LastIndexID, nil)
+	if err == nil && block.Slot == cp.LastSlot &&
+		bytes.Equal(block.Hash, cp.LastBlockHash) {
+		point := ocommon.NewPoint(cp.LastSlot, cp.LastBlockHash)
+		return *cp.LastIndexID + 1, &point, floor, false, nil
+	}
+	if err := m.resetDatumIndex(ctx, cp); err != nil {
+		return 0, nil, 0, false, fmt.Errorf("reset datum index: %w", err)
+	}
+	start, empty, err := m.firstRetainedIndex(ctx)
+	return start, nil, 0, empty, err
+}
+
+func (m *storageFeatureBackfill) resetDatumIndex(
+	ctx context.Context,
+	cp *models.BackfillCheckpoint,
+) error {
+	reset := &models.BackfillCheckpoint{
+		Phase:     datumIndexBackfillPhase,
+		StartedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+	db := m.node.datumIndexDB
+	if err := db.Transaction(ctx, true).Do(func(txn *database.Txn) error {
+		if err := db.DeleteIndexedDatumsAtOrAfterSlot(0, txn); err != nil {
+			return err
+		}
+		if err := db.Metadata().DeleteSyncState(
+			datumIndexFloorKey,
+			txn.Metadata(),
+		); err != nil {
+			return err
+		}
+		return db.Metadata().SetBackfillCheckpoint(reset, txn.Metadata())
+	}); err != nil {
+		return err
+	}
+	if cp != nil {
+		*cp = *reset
+	}
+	return nil
+}
+
+func (m *storageFeatureBackfill) backfillTransactions(
+	ctx context.Context,
+) error {
+	started := time.Now()
+	bytesBefore := m.node.utxoSet.DataBytes()
+	var blocksScanned, transactionsIndexed uint64
+	generation := m.txGen.Load()
+	var progress *ledger.TxIndexBackfillProgress
+	var start, floor uint64
+	var empty bool
+	var previous *ocommon.Point
+	m.expiryMu.RLock()
+	if generation != m.txGen.Load() {
+		m.expiryMu.RUnlock()
+		return errStorageFeatureBackfillReset
+	}
+	progress, err := m.node.utxoSet.TxIndexBackfillProgress()
+	if err == nil {
+		start, previous, floor, empty, err = m.txResume(ctx, progress)
+	}
+	m.expiryMu.RUnlock()
+	if err != nil {
+		return fmt.Errorf("load transaction-history progress: %w", err)
+	}
+	if empty {
+		return m.finishTransactionBackfill(
+			progress,
+			floor,
+			generation,
+			started,
+			bytesBefore,
+			blocksScanned,
+			transactionsIndexed,
+		)
+	}
+	floorSet := progress != nil && progress.Lineage != nil
+	wasComplete := progress != nil && progress.Complete
+	endSlot := m.node.ledgerState.Tip().Point.Slot
+	iterator, err := m.node.db.CanonicalBlocksFromIndex(
+		ctx,
+		start,
+		previous,
+		&endSlot,
+	)
+	if err != nil {
+		return err
+	}
+	defer iterator.Close()
+	for {
+		done, err := m.backfillTransactionStep(
+			ctx,
+			iterator,
+			&progress,
+			&floor,
+			&floorSet,
+			wasComplete,
+			generation,
+			&blocksScanned,
+			&transactionsIndexed,
+		)
+		if err != nil {
+			return err
+		}
+		if done {
+			break
+		}
+	}
+	return m.finishTransactionBackfill(
+		progress,
+		floor,
+		generation,
+		started,
+		bytesBefore,
+		blocksScanned,
+		transactionsIndexed,
+	)
+}
+
+func (m *storageFeatureBackfill) backfillTransactionStep(
+	ctx context.Context,
+	iterator *database.BlobBlockIterator,
+	progress **ledger.TxIndexBackfillProgress,
+	floor *uint64,
+	floorSet *bool,
+	wasComplete bool,
+	generation uint64,
+	blocksScanned *uint64,
+	transactionsIndexed *uint64,
+) (bool, error) {
+	m.expiryMu.RLock()
+	defer m.expiryMu.RUnlock()
+	if generation != m.txGen.Load() {
+		return false, errStorageFeatureBackfillReset
+	}
+	raw, err := iterator.NextRaw()
+	if err != nil {
+		return false, fmt.Errorf("iterate transaction-history blocks: %w", err)
+	}
+	if raw == nil {
+		return true, nil
+	}
+	block := retainedBlock(raw)
+	transactions, err := m.node.ledgerState.BlockTransactions(ctx, block)
+	if err != nil {
+		return false, err
+	}
+	entries, err := ledger.TxIndexEntriesForBlock(
+		ocommon.NewPoint(block.Slot, block.Hash),
+		transactions,
+	)
+	if err != nil {
+		return false, err
+	}
+	*blocksScanned++
+	*transactionsIndexed += uint64(len(entries))
+	if !*floorSet {
+		*floor = block.Slot
+		*floorSet = true
+	}
+	*progress = &ledger.TxIndexBackfillProgress{
+		Cursor:   block.ID + 1,
+		Floor:    *floor,
+		Complete: wasComplete,
+		Lineage: &ledger.TxIndexBackfillLineage{
+			Index: block.ID,
+			Slot:  block.Slot,
+			Hash:  bytes.Clone(block.Hash),
+		},
+	}
+	if err := m.node.utxoSet.MergeTxIndexBackfill(entries, **progress); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (m *storageFeatureBackfill) finishTransactionBackfill(
+	progress *ledger.TxIndexBackfillProgress,
+	floor uint64,
+	generation uint64,
+	started time.Time,
+	bytesBefore int64,
+	blocksScanned uint64,
+	transactionsIndexed uint64,
+) error {
+	m.expiryMu.RLock()
+	defer m.expiryMu.RUnlock()
+	if generation != m.txGen.Load() {
+		return errStorageFeatureBackfillReset
+	}
+	if progress == nil {
+		m.txFloor.Store(0)
+		m.setTip(plugin.StorageFeatureTxHistoryBackfill, ocommon.Point{})
+		m.node.config.logger.Info(
+			"storage feature backfill complete",
+			"feature", plugin.StorageFeatureTxHistoryBackfill,
+			"earliest_slot", uint64(0),
+			"blocks", blocksScanned,
+			"transactions", transactionsIndexed,
+			"elapsed", time.Since(started),
+			"ledger_db_bytes_before", bytesBefore,
+			"ledger_db_bytes_after", m.node.utxoSet.DataBytes(),
+			"ledger_db_bytes_delta", m.node.utxoSet.DataBytes()-bytesBefore,
+		)
+		return nil
+	}
+	progress.Floor = floor
+	progress.Complete = true
+	if err := m.node.utxoSet.MergeTxIndexBackfill(nil, *progress); err != nil {
+		return err
+	}
+	m.txFloor.Store(floor)
+	m.setTip(
+		plugin.StorageFeatureTxHistoryBackfill,
+		ocommon.NewPoint(progress.Lineage.Slot, progress.Lineage.Hash),
+	)
+	bytesAfter := m.node.utxoSet.DataBytes()
+	m.node.config.logger.Info(
+		"storage feature backfill complete",
+		"feature", plugin.StorageFeatureTxHistoryBackfill,
+		"earliest_slot", floor,
+		"blocks", blocksScanned,
+		"transactions", transactionsIndexed,
+		"elapsed", time.Since(started),
+		"ledger_db_bytes_before", bytesBefore,
+		"ledger_db_bytes_after", bytesAfter,
+		"ledger_db_bytes_delta", bytesAfter-bytesBefore,
+	)
+	return nil
+}
+
+func (m *storageFeatureBackfill) txResume(
+	ctx context.Context,
+	progress *ledger.TxIndexBackfillProgress,
+) (uint64, *ocommon.Point, uint64, bool, error) {
+	if progress == nil {
+		if err := m.node.utxoSet.ResetTxIndexBackfill(); err != nil {
+			return 0, nil, 0, false, fmt.Errorf(
+				"finish transaction-index reset: %w",
+				err,
+			)
+		}
+		start, empty, err := m.firstRetainedIndex(ctx)
+		return start, nil, 0, empty, err
+	}
+	if progress.Lineage == nil {
+		start, empty, err := m.firstRetainedIndex(ctx)
+		return start, nil, 0, empty, err
+	}
+	lineage := progress.Lineage
+	if oldest, ok := m.node.db.OldestRetainedSlot(); ok &&
+		oldest > progress.Floor {
+		if err := m.node.utxoSet.ResetTxIndexBackfill(); err != nil {
+			return 0, nil, 0, false, fmt.Errorf(
+				"expire transaction index: %w",
+				err,
+			)
+		}
+		*progress = ledger.TxIndexBackfillProgress{}
+		start, empty, err := m.firstRetainedIndex(ctx)
+		return start, nil, 0, empty, err
+	}
+	block, err := m.node.db.BlockByIndex(lineage.Index, nil)
+	if err == nil && block.Slot == lineage.Slot &&
+		bytes.Equal(block.Hash, lineage.Hash) {
+		point := ocommon.NewPoint(lineage.Slot, lineage.Hash)
+		return progress.Cursor, &point, progress.Floor, false, nil
+	}
+	if err := m.node.utxoSet.ResetTxIndexBackfill(); err != nil {
+		return 0, nil, 0, false, fmt.Errorf("reset transaction index: %w", err)
+	}
+	*progress = ledger.TxIndexBackfillProgress{}
+	start, empty, err := m.firstRetainedIndex(ctx)
+	return start, nil, 0, empty, err
+}
+
+// firstRetainedIndex finds the first canonical block whose body remains
+// available after history expiry. The expiry cursor is a lower slot bound;
+// the canonical index walk skips every tombstone after that bound so a fresh
+// or reset feature never retries an expired block forever.
+func (m *storageFeatureBackfill) firstRetainedIndex(
+	ctx context.Context,
+) (uint64, bool, error) {
+	startSlot, ok := m.node.db.OldestRetainedSlot()
+	if !ok {
+		if err := m.node.db.RefreshOldestRetainedSlot(ctx); err != nil {
+			return 0, false, err
+		}
+		startSlot, ok = m.node.db.OldestRetainedSlot()
+	}
+	if !ok {
+		cursor, err := m.node.db.GetChainState(
+			database.HistoryExpiryCursorKey,
+			nil,
+		)
+		if err != nil {
+			return 0, false, err
+		}
+		if cursor == "" {
+			return 0, false, nil
+		}
+		startSlot, err = strconv.ParseUint(cursor, 10, 64)
+		if err != nil {
+			return 0, false, fmt.Errorf(
+				"parse history-expiry cursor: %w",
+				err,
+			)
+		}
+	}
+	var start uint64
+	txn := m.node.db.Transaction(ctx, false)
+	if err := txn.Do(func(txn *database.Txn) error {
+		point, err := database.BlockPointAtOrAfterSlotTxn(ctx, txn, startSlot)
+		if err != nil {
+			return err
+		}
+		start, err = database.BlockIDByPointLocalTxn(txn, point)
+		return err
+	}); err != nil {
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return 0, true, nil
+		}
+		return 0, false, err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		index, _, err := m.node.db.BlockPointAtOrAfterIndex(start, nil)
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return 0, true, nil
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		if _, err := m.node.db.BlockByIndex(index, nil); err == nil {
+			return index, false, nil
+		} else if !errors.Is(err, dbtypes.ErrHistoryExpired) {
+			return 0, false, err
+		}
+		if index == ^uint64(0) {
+			return 0, true, nil
+		}
+		start = index + 1
+	}
+}
+
+func retainedBlock(raw *database.BlobBlockResult) models.Block {
+	return models.Block{
+		Hash:     bytes.Clone(raw.Hash),
+		PrevHash: bytes.Clone(raw.PrevHash),
+		Cbor:     bytes.Clone(raw.Cbor),
+		ID:       raw.Index,
+		Slot:     raw.Slot,
+		Number:   raw.Height,
+		Type:     raw.BlockType,
+	}
+}
+
+func (m *storageFeatureBackfill) datumTransactions(
+	ctx context.Context,
+	block models.Block,
+	decoded gledger.Block,
+) ([]lcommon.Transaction, *database.BlockIngestionResult, error) {
+	source := ledger.NewDatabaseClosureSource(m.node.db)
+	closure, err := ledger.LoadCertifiedClosure(ctx, source, decoded)
+	if err != nil {
+		return nil, nil, err
+	}
+	if closure == nil {
+		offsets, err := database.NewBlockIndexer(
+			block.Slot,
+			block.Hash,
+		).WithExtendedOffsets().ComputeOffsets(block.Cbor, decoded)
+		return decoded.Transactions(), offsets, err
+	}
+	if len(decoded.Transactions()) != 0 {
+		return nil, nil, errors.New(
+			"certifying block also contains ranking-block transactions",
+		)
+	}
+	transactions, err := closure.Decode()
+	if err != nil {
+		return nil, nil, err
+	}
+	bodies, err := closure.BodyCbors()
+	if err != nil {
+		return nil, nil, err
+	}
+	transactionBacking, err := source.UsesTransactionBacking(
+		closure.EndorserBlockHash.Bytes(),
+		closure.EndorserBlockSlot,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	var offsets *database.BlockIngestionResult
+	if transactionBacking {
+		offsets, err = ledger.EndorserBlockTransactionOffsets(
+			transactions,
+			bodies,
+			closure.RawTransactions(),
+			closure.EndorserBlockSlot,
+			closure.EndorserBlockHash,
+		)
+	} else {
+		offsets, err = ledger.EndorserBlockOffsets(
+			transactions,
+			bodies,
+			closure.EndorserBlockSlot,
+			closure.EndorserBlockHash,
+		)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	offsets.Payloads, err = closure.PayloadLocator()
+	if err != nil {
+		return nil, nil, err
+	}
+	return transactions, offsets, nil
+}
+
+func checkpointPoint(cp *models.BackfillCheckpoint) ocommon.Point {
+	if cp == nil || cp.LastIndexID == nil {
+		return ocommon.Point{}
+	}
+	return ocommon.NewPoint(cp.LastSlot, cp.LastBlockHash)
+}
+
+func (m *storageFeatureBackfill) setTip(
+	feature plugin.StorageFeature,
+	point ocommon.Point,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch feature {
+	case plugin.StorageFeatureDatumIndex:
+		m.datumTip = point
+	case plugin.StorageFeatureTxHistoryBackfill:
+		m.txTip = point
+	case plugin.StorageFeatureBark,
+		plugin.StorageFeatureBlockfrost,
+		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureKupo,
+		plugin.StorageFeatureMCP,
+		plugin.StorageFeatureMesh,
+		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureUtxorpc:
+	default:
+	}
+}
+
+func pointsEqual(a, b ocommon.Point) bool {
+	return a.Slot == b.Slot && bytes.Equal(a.Hash, b.Hash)
+}

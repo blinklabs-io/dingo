@@ -862,6 +862,57 @@ func storeTransactionDatumIndex(
 	return nil
 }
 
+// IndexTransactionDatums implements metadata.DatumIndexer. It uses the same
+// extraction path as full API transaction ingestion while flushing only datum
+// rows.
+func (s *Store) IndexTransactionDatums(
+	transaction lcommon.Transaction,
+	slot uint64,
+	txn types.Txn,
+) error {
+	db, ctx, err := s.dbFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	rows := &rowBatch{}
+	if err := storeTransactionDatumIndex(
+		rows,
+		transaction,
+		slot,
+		payloadLocate(payloadLocatorFor(txn, nil)),
+	); err != nil {
+		return err
+	}
+	return rows.flush(ctx, db, s, s.dialect.ParameterLimit())
+}
+
+// DeleteDatumsAtOrAfterSlot implements metadata.DatumIndexer. The inclusive
+// boundary removes rows from an abandoned block when its replacement uses the
+// same slot.
+func (s *Store) DeleteDatumsAtOrAfterSlot(
+	slot uint64,
+	txn types.Txn,
+) error {
+	db, ctx, err := s.dbFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	sqlSlot, err := checkedInt64(slot)
+	if err != nil {
+		return err
+	}
+	query := s.dialect.Rebind(`-- name: DeleteDatumsAtOrAfterSlot :exec
+DELETE FROM datum WHERE added_slot >= ?`)
+	if _, err := db.ExecContext(
+		ctx,
+		query,
+		sqlSlot,
+	); err != nil {
+		return fmt.Errorf("delete datums at or after slot %d: %w", slot, err)
+	}
+	return nil
+}
+
 func storeDatumIndexRow(
 	rows *rowBatch,
 	datum *lcommon.Datum,

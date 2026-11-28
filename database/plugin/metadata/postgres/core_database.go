@@ -57,7 +57,10 @@ func coreDSN(dsn, schema string) (string, error) {
 // prepareCoreNamespace selects the consensus schema beside the adopted API
 // schema in the same database, creating it when absent. Creating a schema
 // needs only CREATE on the database: no CREATEDB and no new pg_hba.conf entry.
-func prepareCoreNamespace(ctx context.Context, cfg Config) (Config, string, error) {
+func prepareCoreNamespace(
+	ctx context.Context,
+	cfg Config,
+) (Config, string, error) {
 	dsn := assembleDSN(cfg)
 	parsed, err := pgx.ParseConfig(dsn)
 	if err != nil {
@@ -71,18 +74,27 @@ func prepareCoreNamespace(ctx context.Context, cfg Config) (Config, string, erro
 	var database, schema, role string
 	if err := source.QueryRowContext(ctx, "SELECT current_database(), COALESCE(current_schema(), ''), current_user").
 		Scan(&database, &schema, &role); err != nil {
-		return Config{}, "", describeConnectError(err, parsed.User, parsed.Database)
+		return Config{}, "", describeConnectError(
+			err,
+			parsed.User,
+			parsed.Database,
+		)
 	}
 	if schema == "" {
 		return Config{}, "", fmt.Errorf(
 			"the search_path of role %q on PostgreSQL database %q names no existing schema, so the API schema the consensus schema is derived from is unknown",
-			role, database,
+			role,
+			database,
 		)
 	}
 	name := metadata.CoreNamespaceName(database, schema)
 	var exists bool
 	if err := source.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)", name).Scan(&exists); err != nil {
-		return Config{}, "", fmt.Errorf("check PostgreSQL consensus schema %q: %w", name, err)
+		return Config{}, "", fmt.Errorf(
+			"check PostgreSQL consensus schema %q: %w",
+			name,
+			err,
+		)
 	}
 	if !exists {
 		if _, err := source.ExecContext(ctx, "CREATE SCHEMA "+pgQuoteIdentifier(name)); err != nil {
@@ -93,14 +105,109 @@ func prepareCoreNamespace(ctx context.Context, cfg Config) (Config, string, erro
 			case errors.As(err, &pgErr) && pgErr.Code == "42501":
 				return Config{}, "", fmt.Errorf(
 					"create the consensus schema %q in PostgreSQL database %q: role %q lacks CREATE on the database; run GRANT CREATE ON DATABASE %s TO %s and restart, the API schema %q is unchanged: %w",
-					name, database, role,
-					pgQuoteIdentifier(database), pgQuoteIdentifier(role),
-					schema, err,
+					name,
+					database,
+					role,
+					pgQuoteIdentifier(database),
+					pgQuoteIdentifier(role),
+					schema,
+					err,
 				)
 			default:
 				return Config{}, "", fmt.Errorf(
 					"create the consensus schema %q in PostgreSQL database %q: %w",
-					name, database, err,
+					name,
+					database,
+					err,
+				)
+			}
+		}
+	}
+	selected, err := coreDSN(dsn, name)
+	if err != nil {
+		return Config{}, "", err
+	}
+	cfg.DSN = selected
+	return cfg, name, nil
+}
+
+// prepareIndexerProfileNamespace selects a schema dedicated to one partial
+// IndexerDB beside the configured schema, creating it when absent.
+func prepareIndexerProfileNamespace(
+	ctx context.Context,
+	cfg Config,
+	profile string,
+) (Config, string, error) {
+	dsn := assembleDSN(cfg)
+	parsed, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return Config{}, "", fmt.Errorf("parse PostgreSQL DSN: %w", err)
+	}
+	source, err := sqlstore.OpenDB("pgx", dsn, "postgresql", false)
+	if err != nil {
+		return Config{}, "", fmt.Errorf(
+			"open configured PostgreSQL database: %w",
+			err,
+		)
+	}
+	defer source.Close()
+	var database, schema, role string
+	if err := source.QueryRowContext(
+		ctx,
+		"SELECT current_database(), COALESCE(current_schema(), ''), current_user",
+	).Scan(&database, &schema, &role); err != nil {
+		return Config{}, "", describeConnectError(
+			err,
+			parsed.User,
+			parsed.Database,
+		)
+	}
+	if schema == "" {
+		return Config{}, "", fmt.Errorf(
+			"the search_path of role %q on PostgreSQL database %q names no existing schema, so the IndexerDB profile schema is unknown",
+			role,
+			database,
+		)
+	}
+	name := metadata.IndexerProfileNamespaceName(database, schema, profile)
+	var exists bool
+	if err := source.QueryRowContext(
+		ctx,
+		"SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+		name,
+	).Scan(&exists); err != nil {
+		return Config{}, "", fmt.Errorf(
+			"check PostgreSQL IndexerDB profile schema %q: %w",
+			name,
+			err,
+		)
+	}
+	if !exists {
+		if _, err := source.ExecContext(
+			ctx,
+			"CREATE SCHEMA "+pgQuoteIdentifier(name),
+		); err != nil {
+			var pgErr *pgconn.PgError
+			switch {
+			case errors.As(err, &pgErr) && pgErr.Code == "42P06":
+				// Created concurrently by another process.
+			case errors.As(err, &pgErr) && pgErr.Code == "42501":
+				return Config{}, "", fmt.Errorf(
+					"create the IndexerDB profile schema %q in PostgreSQL database %q: role %q lacks CREATE on the database; run GRANT CREATE ON DATABASE %s TO %s and restart, the configured schema %q is unchanged: %w",
+					name,
+					database,
+					role,
+					pgQuoteIdentifier(database),
+					pgQuoteIdentifier(role),
+					schema,
+					err,
+				)
+			default:
+				return Config{}, "", fmt.Errorf(
+					"create the IndexerDB profile schema %q in PostgreSQL database %q: %w",
+					name,
+					database,
+					err,
 				)
 			}
 		}
@@ -122,13 +229,18 @@ func describeConnectError(err error, role, database string) error {
 		case strings.HasPrefix(pgErr.Code, "28"):
 			return fmt.Errorf(
 				"authenticate role %q to PostgreSQL database %q: check the configured credentials and the server's pg_hba.conf: %w",
-				role, database, err,
+				role,
+				database,
+				err,
 			)
 		case pgErr.Code == "42501":
 			return fmt.Errorf(
 				"connect role %q to PostgreSQL database %q: run GRANT CONNECT ON DATABASE %s TO %s: %w",
-				role, database,
-				pgQuoteIdentifier(database), pgQuoteIdentifier(role), err,
+				role,
+				database,
+				pgQuoteIdentifier(database),
+				pgQuoteIdentifier(role),
+				err,
 			)
 		case pgErr.Code == "3D000":
 			return fmt.Errorf(

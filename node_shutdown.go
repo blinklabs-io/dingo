@@ -415,6 +415,15 @@ func (n *Node) shutdown() error {
 		}
 		err = errors.Join(err, stopErr)
 	}
+	if stopErr := stopWithDeadline(
+		max(time.Until(deadline), 0), "storage feature backfill",
+		func() error { return n.stopStorageFeatureBackfill(ctx) },
+	); stopErr != nil {
+		if errors.Is(stopErr, errStorageDrainUnconfirmed) {
+			storageDrainConfirmed = false
+		}
+		err = errors.Join(err, stopErr)
+	}
 
 	n.config.logger.Info(
 		"shutdown phase 1 complete",
@@ -569,6 +578,15 @@ func (n *Node) shutdown() error {
 				"skipping indexer database close because a storage user drain was not confirmed",
 			)
 		} else if closeErr := n.closeIndexerDatabase(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	if n.datumIndexDB != nil {
+		if !storageDrainConfirmed {
+			n.config.logger.Error(
+				"skipping datum index close because a storage user drain was not confirmed",
+			)
+		} else if closeErr := n.closeStorageFeatureStores(); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}

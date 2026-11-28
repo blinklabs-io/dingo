@@ -473,7 +473,11 @@ func TestPrunerKeepsBlockHeldByActivePayload(t *testing.T) {
 
 	inUse.Store(false)
 	pruner.prune(context.Background())
-	assert.True(t, expired(8, heldHash), "the block expires once nothing uses it")
+	assert.True(
+		t,
+		expired(8, heldHash),
+		"the block expires once nothing uses it",
+	)
 }
 
 // A block that stays held costs a check each round, not a re-scan of the chain
@@ -620,4 +624,40 @@ func TestPrunerRunsBeforeExpireFirst(t *testing.T) {
 	require.True(t, blockIsExpired(t, db, 5, first))
 	require.False(t, blockIsExpired(t, db, 7, second),
 		"a block whose BeforeExpire failed was expired")
+}
+
+// ExpireGuard spans both preparation and physical deletion, then releases.
+// Feature workers therefore cannot re-index a block in the gap between them.
+func TestPrunerHoldsExpireGuardThroughBlockDeletion(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hash := insertTestBlock(t, db, 5, 0x05)
+	var guarded bool
+	pruner := newTestPruner(db, 100, 5)
+	pruner.config.ExpireGuard = func(
+		_ context.Context,
+		slot uint64,
+		blockHash []byte,
+	) (func(), error) {
+		require.False(t, guarded)
+		guarded = true
+		return func() {
+			require.True(t, blockIsExpired(t, db, slot, blockHash),
+				"expiry guard released before physical deletion")
+			guarded = false
+		}, nil
+	}
+	pruner.config.BeforeExpire = func(
+		_ context.Context,
+		_ uint64,
+		_ []byte,
+	) error {
+		require.True(t, guarded, "preparation ran outside the expiry guard")
+		return nil
+	}
+
+	pruner.prune(t.Context())
+
+	require.True(t, blockIsExpired(t, db, 5, hash))
+	require.False(t, guarded, "expiry guard was not released")
 }

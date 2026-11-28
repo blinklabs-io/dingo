@@ -100,6 +100,9 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// txIndexBackfillMu serializes transaction-index backfill merges and a
+	// lineage reset, whose DropPrefix must not race a historical merge.
+	txIndexBackfillMu sync.Mutex
 	// budgetEntries, budgetBytes and afterChunk replace Badger's limits and
 	// observe a chunked batch between transactions. Only tests set them.
 	budgetEntries, budgetBytes int64

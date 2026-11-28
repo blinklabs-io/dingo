@@ -168,6 +168,11 @@ func putRows(txn *badger.Txn, puts []RowPut) error {
 		if err := setRow(txn, p.Key, p.Value, !p.Delete); err != nil {
 			return err
 		}
+		if !p.Delete && p.Key[0] == TxIndexTag {
+			if err := txn.Delete(txIndexBackfillOwnedKey(p.Key[1:])); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -1526,7 +1531,9 @@ func (s *Store) DistinctUint64Keys(prefix []byte) ([]uint64, error) {
 			s.rangeRowsVisited.Add(1)
 			if len(k) < len(prefix)+8 {
 				return fmt.Errorf(
-					"badgerutxo: key %x under prefix %x has no uint64", k, prefix,
+					"badgerutxo: key %x under prefix %x has no uint64",
+					k,
+					prefix,
 				)
 			}
 			v := binary.BigEndian.Uint64(k[len(prefix) : len(prefix)+8])

@@ -146,6 +146,71 @@ func (s *Set) TxIndexLoaded() (bool, error) {
 	return s.store.TxIndexLoaded()
 }
 
+// TxIndexBackfillProgress returns the durable historical transaction-index
+// backfill state, or nil before its first batch commits.
+func (s *Set) TxIndexBackfillProgress() (
+	*ledger.TxIndexBackfillProgress,
+	error,
+) {
+	p, err := s.store.TxIndexBackfillProgress()
+	if err != nil || p == nil {
+		return nil, err
+	}
+	ret := &ledger.TxIndexBackfillProgress{
+		Cursor:   p.Cursor,
+		Floor:    p.Floor,
+		Complete: p.Complete,
+	}
+	if p.Lineage != nil {
+		ret.Lineage = &ledger.TxIndexBackfillLineage{
+			Index: p.Lineage.Index,
+			Slot:  p.Lineage.Slot,
+			Hash:  bytes.Clone(p.Lineage.Hash),
+		}
+	}
+	return ret, nil
+}
+
+// MergeTxIndexBackfill atomically merges historical transaction locations and
+// advances the durable backfill progress. Existing live rows are preserved and
+// must name the same location.
+func (s *Set) MergeTxIndexBackfill(
+	entries []ledger.TxIndexEntry,
+	progress ledger.TxIndexBackfillProgress,
+) error {
+	rows := make([]badgerutxo.TxIndexBackfillRow, 0, len(entries))
+	for _, entry := range entries {
+		value, err := encodeTxIndexEntry(entry)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, badgerutxo.TxIndexBackfillRow{
+			Key:   badgerutxo.TxIndexKey(entry.Hash),
+			Value: value,
+		})
+	}
+	storedProgress := badgerutxo.TxIndexBackfillProgress{
+		Cursor:   progress.Cursor,
+		Floor:    progress.Floor,
+		Complete: progress.Complete,
+	}
+	if progress.Lineage != nil {
+		storedProgress.Lineage = &badgerutxo.TxIndexBackfillLineage{
+			Index: progress.Lineage.Index,
+			Slot:  progress.Lineage.Slot,
+			Hash:  bytes.Clone(progress.Lineage.Hash),
+		}
+	}
+	return s.store.MergeTxIndexBackfill(rows, storedProgress)
+}
+
+// ResetTxIndexBackfill clears durable progress, then removes only rows owned by
+// the historical worker. An interrupted reset remains unavailable and can be
+// retried until every owned row is gone.
+func (s *Set) ResetTxIndexBackfill() error {
+	return s.store.ResetTxIndexBackfill()
+}
+
 // TxIndexEntry returns the index row of the transaction with hash, or nil
 // when the ledger has applied none.
 func (s *Set) TxIndexEntry(hash []byte) (*ledger.TxIndexEntry, error) {

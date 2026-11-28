@@ -95,13 +95,70 @@ func TestCoreProviderCreatesASchemaInTheAPIDatabase(t *testing.T) {
 	require.Equal(t, sourceName, database)
 	require.Equal(t, coreName, gotSchema)
 	var sourceTables, coreTables int
-	require.NoError(t, source.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = $1", schema).
-		Scan(&sourceTables))
+	require.NoError(
+		t,
+		source.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = $1", schema).
+			Scan(&sourceTables),
+	)
 	require.Zero(t, sourceTables,
 		"consensus provisioning must not create tables in the API schema")
-	require.NoError(t, source.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = $1", coreName).
-		Scan(&coreTables))
+	require.NoError(
+		t,
+		source.QueryRowContext(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = $1", coreName).
+			Scan(&coreTables),
+	)
 	require.NotZero(t, coreTables)
+}
+
+func TestIndexerProfileProviderCreatesIsolatedSchema(t *testing.T) {
+	if !isPostgresConfigured() {
+		t.Skip(
+			"PostgreSQL is not configured; CI services exercise namespace provisioning",
+		)
+	}
+	t.Parallel()
+	ctx := context.Background()
+	sourceName, sourceDSN := newCoreTestDatabase(t)
+	profileName := metadata.IndexerProfileNamespaceName(
+		sourceName,
+		"public",
+		"datum_index",
+	)
+	for range 2 {
+		host := plugin.NewHost()
+		require.NoError(t, RegisterProvider(host))
+		store, err := plugin.Resolve[metadata.MetadataStore](
+			metadata.WithIndexerProfile(ctx, "datum_index"),
+			host,
+			plugin.CapabilityStorageMetadata,
+			"postgres",
+			map[string]any{"dsn": sourceDSN},
+			metadata.ProviderDependencies{
+				StorageMode:         "api",
+				GenesisStakingEmpty: true,
+			},
+		)
+		require.NoError(t, err)
+		_, err = store.GetTip(nil)
+		require.NoError(t, err)
+		require.NoError(t, host.Stop(ctx))
+	}
+	db, err := sql.Open("pgx", sourceDSN)
+	require.NoError(t, err)
+	defer db.Close()
+	var sourceTables, profileTables int
+	require.NoError(t, db.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM information_schema.tables WHERE table_schema = $1",
+		"public",
+	).Scan(&sourceTables))
+	require.Zero(t, sourceTables)
+	require.NoError(t, db.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM information_schema.tables WHERE table_schema = $1",
+		profileName,
+	).Scan(&profileTables))
+	require.NotZero(t, profileTables)
 }
 
 // TestCoreProviderNeedsOnlyCreateOnTheDatabase opens the consensus schema as
@@ -120,10 +177,17 @@ func TestCoreProviderNeedsOnlyCreateOnTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, admin.Close()) })
 	role := fmt.Sprintf("core_role_%d", time.Now().UnixNano())
-	_, err = admin.ExecContext(ctx, "CREATE ROLE "+pgQuoteIdentifier(role)+" LOGIN NOCREATEDB PASSWORD 'pw'")
+	_, err = admin.ExecContext(
+		ctx,
+		"CREATE ROLE "+pgQuoteIdentifier(
+			role,
+		)+" LOGIN NOCREATEDB PASSWORD 'pw'",
+	)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = admin.Exec("DROP OWNED BY " + pgQuoteIdentifier(role) + " CASCADE")
+		_, _ = admin.Exec(
+			"DROP OWNED BY " + pgQuoteIdentifier(role) + " CASCADE",
+		)
 	})
 	for _, grant := range []string{
 		"GRANT CONNECT ON DATABASE " + pgQuoteIdentifier(sourceName) + " TO " + pgQuoteIdentifier(role),
@@ -140,17 +204,43 @@ func TestCoreProviderNeedsOnlyCreateOnTheDatabase(t *testing.T) {
 	)
 	_, err = resolveCoreStoreErr(t, roleDSN)
 	require.ErrorContains(t, err, "lacks CREATE on the database")
-	require.ErrorContains(t, err, "GRANT CREATE ON DATABASE "+pgQuoteIdentifier(sourceName)+" TO "+pgQuoteIdentifier(role))
-	require.ErrorContains(t, err, metadata.CoreNamespaceName(sourceName, "public"))
+	require.ErrorContains(
+		t,
+		err,
+		"GRANT CREATE ON DATABASE "+pgQuoteIdentifier(
+			sourceName,
+		)+" TO "+pgQuoteIdentifier(
+			role,
+		),
+	)
+	require.ErrorContains(
+		t,
+		err,
+		metadata.CoreNamespaceName(sourceName, "public"),
+	)
 
-	_, err = admin.ExecContext(ctx, "GRANT CREATE ON DATABASE "+pgQuoteIdentifier(sourceName)+" TO "+pgQuoteIdentifier(role))
+	_, err = admin.ExecContext(
+		ctx,
+		"GRANT CREATE ON DATABASE "+pgQuoteIdentifier(
+			sourceName,
+		)+" TO "+pgQuoteIdentifier(
+			role,
+		),
+	)
 	require.NoError(t, err)
 	store, err := resolveCoreStoreErr(t, roleDSN)
 	require.NoError(t, err)
 	_, err = store.GetTip(nil)
 	require.NoError(t, err)
 
-	_, err = admin.ExecContext(ctx, "REVOKE CONNECT ON DATABASE "+pgQuoteIdentifier(sourceName)+" FROM PUBLIC, "+pgQuoteIdentifier(role))
+	_, err = admin.ExecContext(
+		ctx,
+		"REVOKE CONNECT ON DATABASE "+pgQuoteIdentifier(
+			sourceName,
+		)+" FROM PUBLIC, "+pgQuoteIdentifier(
+			role,
+		),
+	)
 	require.NoError(t, err)
 	_, err = resolveCoreStoreErr(t, roleDSN)
 	require.ErrorContains(t, err, "GRANT CONNECT ON DATABASE")
@@ -165,7 +255,9 @@ func newCoreTestDatabase(t *testing.T) (string, string) {
 	_, err = admin.ExecContext(ctx, "CREATE DATABASE "+pgQuoteIdentifier(name))
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		_, _ = admin.Exec("DROP DATABASE " + pgQuoteIdentifier(name) + " WITH (FORCE)")
+		_, _ = admin.Exec(
+			"DROP DATABASE " + pgQuoteIdentifier(name) + " WITH (FORCE)",
+		)
 		require.NoError(t, admin.Close())
 	})
 	cfg, err := pgx.ParseConfig(postgresAdminDSN())
@@ -184,7 +276,10 @@ func resolveCoreStore(t *testing.T, dsn string) metadata.MetadataStore {
 	return store
 }
 
-func resolveCoreStoreErr(t *testing.T, dsn string) (metadata.MetadataStore, error) {
+func resolveCoreStoreErr(
+	t *testing.T,
+	dsn string,
+) (metadata.MetadataStore, error) {
 	t.Helper()
 	host := plugin.NewHost()
 	require.NoError(t, RegisterProvider(host))
@@ -216,7 +311,13 @@ func TestCoreSchemaScopesWholeDatabaseOperations(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	sourceName, sourceDSN := newCoreTestDatabase(t)
-	api, err := openStore(Config{DSN: sourceDSN}, metadata.ProviderDependencies{StorageMode: "api", GenesisStakingEmpty: true})
+	api, err := openStore(
+		Config{DSN: sourceDSN},
+		metadata.ProviderDependencies{
+			StorageMode:         "api",
+			GenesisStakingEmpty: true,
+		},
+	)
 	require.NoError(t, err)
 	require.NoError(t, api.Start(ctx))
 	t.Cleanup(func() { _ = api.Close() })
@@ -228,9 +329,17 @@ func TestCoreSchemaScopesWholeDatabaseOperations(t *testing.T) {
 	db, err := sql.Open("pgx", sourceDSN)
 	require.NoError(t, err)
 	defer db.Close()
-	apiTables, err := tablesForReset(metadata.AllowResetOfPopulatedTarget(ctx), db, pgScope{})
+	apiTables, err := tablesForReset(
+		metadata.AllowResetOfPopulatedTarget(ctx),
+		db,
+		pgScope{},
+	)
 	require.NoError(t, err)
-	coreTables, err := tablesForReset(metadata.AllowResetOfPopulatedTarget(ctx), db, pgScope{schema: coreName})
+	coreTables, err := tablesForReset(
+		metadata.AllowResetOfPopulatedTarget(ctx),
+		db,
+		pgScope{schema: coreName},
+	)
 	require.NoError(t, err)
 	require.NotEmpty(t, apiTables)
 	require.Len(t, coreTables, len(apiTables))
@@ -246,10 +355,18 @@ func TestCoreSchemaScopesWholeDatabaseOperations(t *testing.T) {
 	err = check.CheckRestoreTarget(ctx)
 	require.ErrorContains(t, err, `DROP SCHEMA "`+coreName+`" CASCADE`)
 
-	require.NoError(t, resetDatabase(metadata.AllowResetOfPopulatedTarget(ctx), db, pgScope{}))
+	require.NoError(
+		t,
+		resetDatabase(metadata.AllowResetOfPopulatedTarget(ctx), db, pgScope{}),
+	)
 	value, err := core.GetSyncState("core-row", nil)
 	require.NoError(t, err)
-	require.Equal(t, "1", value, "resetting the IndexerDB leaves its consensus schema")
+	require.Equal(
+		t,
+		"1",
+		value,
+		"resetting the IndexerDB leaves its consensus schema",
+	)
 }
 
 // TestCoreSchemaBackupRoundTrip backs the IndexerDB and its consensus schema
@@ -265,7 +382,13 @@ func TestCoreSchemaBackupRoundTrip(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	sourceName, sourceDSN := newCoreTestDatabase(t)
-	api, err := openStore(Config{DSN: sourceDSN}, metadata.ProviderDependencies{StorageMode: "api", GenesisStakingEmpty: true})
+	api, err := openStore(
+		Config{DSN: sourceDSN},
+		metadata.ProviderDependencies{
+			StorageMode:         "api",
+			GenesisStakingEmpty: true,
+		},
+	)
 	require.NoError(t, err)
 	require.NoError(t, api.Start(ctx))
 	t.Cleanup(func() { _ = api.Close() })
@@ -282,13 +405,21 @@ func TestCoreSchemaBackupRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		for _, line := range strings.Split(string(list), "\n") {
 			if strings.Contains(line, " TABLE ") {
-				require.Contains(t, line, " "+want+" ", "an archive holds only its own schemas")
+				require.Contains(
+					t,
+					line,
+					" "+want+" ",
+					"an archive holds only its own schemas",
+				)
 			}
 		}
 	}
 	allowed := metadata.AllowResetOfPopulatedTarget(ctx)
 	require.NoError(t, core.(metadata.Resettable).Reset(allowed))
-	require.NoError(t, core.(metadata.Restorer).RestoreFrom(allowed, coreBackup))
+	require.NoError(
+		t,
+		core.(metadata.Restorer).RestoreFrom(allowed, coreBackup),
+	)
 	value, err := core.GetSyncState("core-row", nil)
 	require.NoError(t, err)
 	require.Equal(t, "kept", value)
@@ -325,5 +456,9 @@ func TestCoreSchemaRestoresIntoAnotherDatabase(t *testing.T) {
 	defer db.Close()
 	names, err := coreSchemas(ctx, db)
 	require.NoError(t, err)
-	require.Equal(t, []string{metadata.CoreNamespaceName(targetName, "public")}, names)
+	require.Equal(
+		t,
+		[]string{metadata.CoreNamespaceName(targetName, "public")},
+		names,
+	)
 }

@@ -3028,8 +3028,10 @@ UTxO changes. Their tags and markers are declared in
 | `L` + applied slot (8 bytes, big-endian) + kind (1 byte) + transaction hash (32 bytes) + output index (4 bytes, big-endian) | a staked output a Leios closure transaction created (kind 0) or spent (kind 1) whose context slot is before the slot it was applied at: the effective slot (8 bytes), the lovelace (8 bytes) and the credential stake sum key. Only a stake credential output of such a closure has a row, so an output of any other transaction costs no byte (about 92 bytes per row, key and value); the live output's own row is unchanged. Rows are journaled at the applied slot, so a rollback removes them, and pruned with the journal below its floor |
 | `mclosureutxo` | set once every closure output effect is loaded from the store (`IterateLeiosClosureUtxoEffects`: the `utxo` rows of closure transactions with `leios_transaction_context.slot` different from `added_slot`, or from `deleted_slot` for a spend); a store with no UTxO rows loads none, and the set keeps them from then on |
 | `D` + credential tag (1 byte) + key length (1 byte) + key + applied slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a pool delegation certificate of a stake credential (a stake delegation, or a registration or vote delegation that names a pool): the effective slot (8 bytes; the closure's context slot of a Leios closure's certificate, else the applied slot repeated as zero) and the pool key hash. Journaled at the applied slot, so a rollback removes it |
-| `3` + transaction hash (32 bytes) | the transaction index: one row per transaction the ledger has applied on its chain, valued with the slot of the block it was applied in (8 bytes, big-endian), its position in that block (4 bytes, big-endian), its era id (1 byte), a phase-2 validity flag (1 byte) and the block's hash. A Leios closure transaction names the ranking block that certified its endorser block; a genesis transaction names slot 0 and the genesis hash. Each row is journaled at its block's slot, so a rollback removes the entries of the blocks it undoes. Rows are never pruned: endorser-block deduplication, input provenance in replay recovery and the continuation audit, spent-output resolution and governance proposal repair look up transactions of any age. A row is 79 bytes of key and value, plus a 42-byte state journal entry while its block is inside the rollback window |
+| `3` + transaction hash (32 bytes) | the transaction index: one row per transaction the ledger has applied on its chain, valued with the slot of the block it was applied in (8 bytes, big-endian), its position in that block (4 bytes, big-endian), its era id (1 byte), a phase-2 validity flag (1 byte) and the block's hash. A Leios closure transaction names the ranking block that certified its endorser block; a genesis transaction names slot 0 and the genesis hash. A live-ledger row is journaled at its block's slot, so a rollback removes entries for the blocks it undoes, and is never pruned: endorser-block deduplication, input provenance in replay recovery and the continuation audit, spent-output resolution and governance proposal repair look up transactions of any age. Core `tx_history_backfill` rows are not journaled; each carries an `mtxbo1:` ownership marker until live ledger application takes ownership, and a lineage or retained-floor reset removes only rows that remain marked. A row is 79 bytes of key and value, plus a 42-byte state journal entry while its live-ledger block is inside the rollback window |
 | `mtxindex` | set once the transaction index is loaded from the store (`IterateAppliedTransactions`: every `applied_transaction` row joined to its `transaction` hash, which is the v0.94.2 layout); the rows stream through a write batch, a load that stops partway leaves no marker and starts over, and the ledger indexes every transaction it applies from then on |
+| `mtxbf1:tx_history_backfill` | version byte, completion flag, next canonical block ID, earliest covered slot, optional last block ID/slot/hash; committed atomically with core `tx_history_backfill` rows and removed on a lineage reset |
+| `mtxbo1:` + transaction hash (32 bytes) | one-byte presence marker identifying a `3` row inserted by core `tx_history_backfill`; ordinary ledger application removes the marker as it takes ownership, and a lineage reset removes only marked rows |
 | `mdelegations` | set once every pool delegation certificate is loaded from the store (`IterateStakeDelegationEvents` over the four delegation tables, with the effective slot from `leios_transaction_context`) |
 | `G` + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a `genesis_delegation` row: genesis key hash, delegate hash and VRF key hash |
 | `M` + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a MIR certificate: source pot, target pot or per-credential amounts |
@@ -5191,6 +5193,38 @@ IndexerDB tip, hides blocks above it, and gates its account, block and network
 status routes the same way. The UTxO RPC query service reads UTxOs, datums and transactions from the
 IndexerDB and answers `Unavailable` while it is not ready; sync, watch, submit
 and evaluation read the ledger.
+
+### Core plugin SDK indexes
+
+The built-in UTxO RPC plugin requests two fill-in storage features in core
+mode. `datum_index` opens the IndexerDB metadata store over the consensus block
+store; after schema and node-setting setup, its feature worker writes only
+`datum`, `backfill_checkpoint`, and its
+`storage_feature/datum_index/v1/floor` `sync_state` row. Datum payloads remain
+offset references into retained block bytes. A block's datum rows, last block
+ID/slot/hash, and earliest covered slot commit in one metadata transaction.
+Witness-only and inline datums use the same extraction path as full API
+ingestion. A lineage change or an advancing history-expiry floor clears the
+datum rows and feature progress before the canonical retained range is indexed
+again.
+
+`tx_history_backfill` adds transaction locations for retained pre-anchor
+blocks to the LedgerDB `3` family. Each batch merges rows without replacing an
+identical live-ledger row and refuses a hash that already names another
+location. The rows do not enter the rollback journal. The version-one progress
+record stores the next block ID, earliest covered slot, completion flag, and
+last block ID/slot/hash. Rows and progress commit in one Badger transaction.
+If that lineage no longer exists, or history expiry advances the retained
+floor, completion is cleared first so reads fail closed, then rows owned by
+the historical fill are removed in bounded batches and rebuilt from the
+retained canonical range. Rows already owned by live ledger application are
+preserved. Transaction indexes use the same Dijkstra child-before-parent
+expansion and validity rules as ordinary ledger application.
+
+Each feature has its own readiness state. Enabling a feature on an existing
+database starts or resumes its background fill; disabling it stops writes and
+prevents stale feature rows from being read. Completion means complete from
+the recorded retained-history floor, which is logged as `earliest_slot`.
 
 ## Retained API closure UTxO batches
 

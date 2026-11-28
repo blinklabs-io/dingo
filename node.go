@@ -121,7 +121,9 @@ type Node struct {
 	chainManager           *chain.ChainManager
 	db                     *database.Database
 	indexerDB              *database.Database
+	datumIndexDB           *database.Database
 	indexerStore           *indexerdb.Store
+	storageFeatureBackfill *storageFeatureBackfill
 	releasingBlocks        atomic.Bool
 	indexerWriter          IndexerWriter
 	indexerWakeSub         event.EventSubscriberId
@@ -1239,6 +1241,17 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			n.config.logger.Error("indexer database close failed", "error", err)
 		}
 	})
+	if err := n.openStorageFeatureStores(ctx); err != nil {
+		return err
+	}
+	started = append(started, func() {
+		if err := n.closeStorageFeatureStores(); err != nil {
+			n.config.logger.Error(
+				"storage feature database close failed",
+				"error", err,
+			)
+		}
+	})
 
 	if n.config.historyExpiry.Enabled {
 		n.historyExpiry = n.newHistoryExpiryPruner()
@@ -1392,6 +1405,24 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("failed to start ledger: %w", err)
 	}
 	n.publishStartedLedgerState()
+	if err := n.startStorageFeatureBackfill(n.ctx); err != nil {
+		return fmt.Errorf("start storage feature backfill: %w", err)
+	}
+	started = append(started, func() {
+		stopCtx, cancel := context.WithTimeout(
+			context.Background(), n.configuredShutdownTimeout(),
+		)
+		defer cancel()
+		if err := n.stopStorageFeatureBackfill(stopCtx); err != nil {
+			ledgerStateDrainConfirmed = false
+			runErr = errors.Join(runErr, errStorageDrainUnconfirmed, err)
+			n.config.logger.Error(
+				"storage feature backfill startup rollback did not drain; preserving storage",
+				"error",
+				err,
+			)
+		}
+	})
 	// The promoter reads the started ledger's immutable point, so it starts
 	// after the ledger has prepared its epoch cache.
 	if n.immutableEnabled() {

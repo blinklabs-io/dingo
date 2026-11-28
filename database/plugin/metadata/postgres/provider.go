@@ -86,10 +86,26 @@ func RegisterProvider(host *plugin.Host) error {
 			cfg Config,
 			deps metadata.ProviderDependencies,
 		) (*sqlstore.Store, plugin.Instance, error) {
+			profile := metadata.IndexerProfile(ctx)
+			if deps.CoreNamespace && profile != "" {
+				return nil, nil, errors.New(
+					"PostgreSQL metadata store cannot select both core and IndexerDB profile namespaces",
+				)
+			}
 			namespace := ""
 			if deps.CoreNamespace {
 				var err error
 				cfg, namespace, err = prepareCoreNamespace(ctx, cfg)
+				if err != nil {
+					return nil, nil, err
+				}
+			} else if profile != "" {
+				var err error
+				cfg, namespace, err = prepareIndexerProfileNamespace(
+					ctx,
+					cfg,
+					profile,
+				)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -188,7 +204,9 @@ func openScopedStore(
 			if err != nil && namespace != "" {
 				return fmt.Errorf(
 					"the consensus schema %q beside the IndexerDB is not empty; drop it with DROP SCHEMA %s CASCADE to restore into it: %w",
-					namespace, pgQuoteIdentifier(namespace), err,
+					namespace,
+					pgQuoteIdentifier(namespace),
+					err,
 				)
 			}
 			return err

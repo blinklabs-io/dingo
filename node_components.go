@@ -148,22 +148,52 @@ func (n *Node) newHistoryExpiryPrunerConfig() historyexpiry.PrunerConfig {
 		Frequency:    prunerFreq,
 		Ceiling:      n.historyExpiryCeiling,
 		Held:         n.historyExpiryHeld,
+		ExpireGuard:  n.storageFeatureExpiryGuard,
 		BeforeExpire: n.prepareIndexerBlockExpiry,
 	}
 }
 
-// prepareIndexerBlockExpiry moves the IndexerDB's datum and script rows that
-// name a block about to expire to another block that carries their bytes, or
-// marks them expired so that a later carrier replaces them.
+// prepareIndexerBlockExpiry prepares every derived store before the retained
+// block it depends on is removed. The IndexerDB relocates live payloads; plugin
+// SDK feature indexes reset and rebuild from the new retained-history floor.
 func (n *Node) prepareIndexerBlockExpiry(
 	ctx context.Context,
 	slot uint64,
 	hash []byte,
 ) error {
-	if n.indexerDB == nil {
-		return nil
+	if n.indexerDB != nil {
+		return n.indexerDB.PrepareBlockExpiry(ctx, slot, hash)
 	}
-	return n.indexerDB.PrepareBlockExpiry(ctx, slot, hash)
+	if m := n.storageFeatureBackfill; m != nil {
+		return m.prepareBlockExpiry(ctx, slot)
+	}
+	if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
+		n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {
+		return errors.New("storage feature backfill is not running")
+	}
+	return nil
+}
+
+// storageFeatureExpiryGuard keeps the feature worker from reading or
+// committing a block between its synchronous reset and physical expiry.
+func (n *Node) storageFeatureExpiryGuard(
+	_ context.Context,
+	_ uint64,
+	_ []byte,
+) (func(), error) {
+	if n.indexerDB != nil {
+		return nil, nil
+	}
+	m := n.storageFeatureBackfill
+	if m == nil {
+		if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
+			n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {
+			return nil, errors.New("storage feature backfill is not running")
+		}
+		return nil, nil
+	}
+	m.expiryMu.Lock()
+	return m.expiryMu.Unlock, nil
 }
 
 // historyExpiryHeld keeps a block while a payload column of the IndexerDB that
@@ -183,23 +213,38 @@ func (n *Node) historyExpiryHeld(
 	)
 }
 
-// historyExpiryCeiling keeps history expiry behind the IndexerDB writer,
-// which reads block bodies from the consensus store: it expires nothing the
-// writer has not indexed, and keeps the writer's tip block, which the writer
-// reads again to resume. Without an IndexerDB nothing bounds it.
+// historyExpiryCeiling keeps history expiry behind every derived-store writer
+// that reads block bodies from the consensus store. It expires nothing an
+// IndexerDB or plugin SDK feature backfill has not durably indexed.
 func (n *Node) historyExpiryCeiling(context.Context) (uint64, bool, error) {
+	ceiling := ^uint64(0)
 	store := n.indexerStore
-	if store == nil {
-		return ^uint64(0), true, nil
+	if store != nil {
+		tip, err := store.Tip(nil)
+		if err != nil {
+			return 0, false, err
+		}
+		if tip.IsZero() || tip.Slot == 0 {
+			return 0, false, nil
+		}
+		ceiling = min(ceiling, tip.Slot-1)
 	}
-	tip, err := store.Tip(nil)
-	if err != nil {
-		return 0, false, err
+	if n.indexerDB != nil {
+		return ceiling, true, nil
 	}
-	if tip.IsZero() || tip.Slot == 0 {
-		return 0, false, nil
+	m := n.storageFeatureBackfill
+	if m == nil {
+		if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
+			n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {
+			return 0, false, nil
+		}
+		return ceiling, true, nil
 	}
-	return tip.Slot - 1, true, nil
+	featureCeiling, ok, err := m.expiryCeiling()
+	if err != nil || !ok {
+		return 0, ok, err
+	}
+	return min(ceiling, featureCeiling), true, nil
 }
 
 func (n *Node) newDatabaseLifecycleManager() *dblifecycle.Manager {
