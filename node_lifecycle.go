@@ -670,7 +670,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// chainManager and chainsyncState have no Stop/Close method (see
 	// quiesceForLiveLifecycleOp) — they're simply dropped here so
 	// reinitializeStorage starts from a clean slate.
-	n.chainManager = nil
+	n.setChainManager(nil)
 	n.publishChainsyncState(nil)
 
 	// Every component reinitialized below (or, for Truncate, opened
@@ -737,7 +737,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	if err := n.openUtxoSet(); err != nil {
 		return err
 	}
@@ -756,7 +756,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	n.dmqStake.setLedgerState(state)
 	// n.ouroboros is rewired in one place, once every rebuilt dependency
 	// exists; see the NewOuroboros call in reinitializeNetworkingCore.
-	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
+	if err := n.configureChainLedgerRole(); err != nil {
 		return fmt.Errorf(
 			"failed to reconfigure chain security parameter: %w",
 			err,
