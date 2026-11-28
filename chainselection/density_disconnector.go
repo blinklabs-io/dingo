@@ -43,9 +43,11 @@ type GenesisDensityDisconnect struct {
 	// DominatingDensity is the blocks the dominating peer has delivered in
 	// the window.
 	DominatingDensity uint64
-	// MaxDensity is the density bound ConnectionId was compared against. For
-	// an idling peer this is its delivered density; otherwise it includes all
-	// still-possible slots through the window end.
+	// MaxDensity is the density bound ConnectionId was compared against. It
+	// is the peer's delivered density when the peer is idling, when its head
+	// reached the window end, or when it has sent a header past the window
+	// end; otherwise it also counts every slot between its head and the
+	// window end.
 	MaxDensity uint64
 	// EagernessStandoff is true when ConnectionId was removed to resolve two
 	// forks whose header streams were both held at the Limit on Eagerness.
@@ -106,9 +108,11 @@ func fragmentWindowBounds(
 // For each pair of eligible candidates that fork from a common intersection I,
 // peer B is provably sparser than peer A when A meets B's density bound and
 // either B's window is complete or A offers more than k headers after I. An
-// explicit MsgAwaitReply lowers B's bound to its delivered density. Candidates
-// that do not intersect within their retained fragments and prefix pairs are
-// undecidable. A peer is only disconnected for a rival that is itself still a
+// explicit MsgAwaitReply, or a header B sent past the window end, lowers B's
+// bound to its delivered density. Candidates that do not intersect within
+// their retained fragments are undecidable. A is never a prefix of B; B may
+// be a prefix of A only when B is idling or has sent a header past the
+// window end. A peer is only disconnected for a rival that is itself still a
 // candidate, so the last remaining peer is never disconnected.
 //
 // Callers must hold cs.mutex.
