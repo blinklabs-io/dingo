@@ -503,6 +503,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		}
 	}
 	n.mempool = nil
+	n.chainMempool = nil
 	if n.connManager != nil {
 		if stopErr := n.connManager.Stop(ctx); stopErr != nil {
 			// Unconfirmed connection shutdown leaves traffic able to write
@@ -669,7 +670,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// chainManager and chainsyncState have no Stop/Close method (see
 	// quiesceForLiveLifecycleOp) — they're simply dropped here so
 	// reinitializeStorage starts from a clean slate.
-	n.chainManager = nil
+	n.setChainManager(nil)
 	n.publishChainsyncState(nil)
 
 	// Every component reinitialized below (or, for Truncate, opened
@@ -736,7 +737,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	if err := n.openUtxoSet(); err != nil {
 		return err
 	}
@@ -755,7 +756,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	n.dmqStake.setLedgerState(state)
 	// n.ouroboros is rewired in one place, once every rebuilt dependency
 	// exists; see the NewOuroboros call in reinitializeNetworkingCore.
-	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
+	if err := n.configureChainLedgerRole(); err != nil {
 		return fmt.Errorf(
 			"failed to reconfigure chain security parameter: %w",
 			err,
@@ -965,6 +966,10 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to recreate mempool: %w", err)
 	}
+	n.chainMempool, err = newCardanoMempoolRole(n.mempool)
+	if err != nil {
+		return fmt.Errorf("failed to recreate mempool chain role: %w", err)
+	}
 	n.ledgerState.SetMempool(&ledgerMempoolAdapter{source: n.mempool})
 
 	n.publishChainsyncState(chainsync.NewStateWithConfig(
@@ -1014,8 +1019,10 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	}
 	ouroborosCfg := n.ouroborosConfig
 	ouroborosCfg.LedgerState = n.ledgerState
+	ouroborosCfg.ChainLedger = newSDKLedgerRole(n.ledgerState)
 	ouroborosCfg.LeiosAnnouncementLedger = n.ledgerState
 	ouroborosCfg.Mempool = n.mempool
+	ouroborosCfg.ChainMempool = n.chainMempool
 	ouroborosCfg.ChainsyncState = n.chainsyncState
 	ouroborosCfg.ConnManager = n.connManager
 	ouroborosCfg.PeerGov = n.peerGov

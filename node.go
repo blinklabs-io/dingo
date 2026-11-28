@@ -74,6 +74,8 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
+	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/muxer"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -115,20 +117,23 @@ type Node struct {
 	consensusProvider      nodeconsensus.Provider
 	destinationRegistry    *lifecycle.DestinationRegistry
 	mempool                mempool.Service
-	chainManager           *chain.ChainManager
-	db                     *database.Database
-	indexerDB              *database.Database
-	indexerStore           *indexerdb.Store
-	releasingBlocks        atomic.Bool
-	indexerWriter          IndexerWriter
-	indexerWakeSub         event.EventSubscriberId
-	indexerFactsSub        event.EventSubscriberId
-	afterIndexerRollback   func() error             // test hook; see Truncate
-	afterTruncate          func(*database.Database) // test hook; see Truncate
-	ledgerState            *ledger.LedgerState
-	snapshotMgr            *snapshot.Manager
-	utxoSet                *utxoset.Set
-	utxoSetTempDir         string
+	chainMempool           sdkchain.Mempool
+	// chainManagerMu guards chainManager against the lifecycle teardown
+	// and rebuild that run while the chain selector's callbacks read it.
+	chainManagerMu       sync.RWMutex
+	chainManager         *chain.ChainManager
+	db                   *database.Database
+	indexerDB            *database.Database
+	indexerStore         *indexerdb.Store
+	releasingBlocks      atomic.Bool
+	indexerWriter        IndexerWriter
+	indexerWakeSub       event.EventSubscriberId
+	afterIndexerRollback func() error             // test hook; see Truncate
+	afterTruncate        func(*database.Database) // test hook; see Truncate
+	ledgerState          *ledger.LedgerState
+	snapshotMgr          *snapshot.Manager
+	utxoSet              *utxoset.Set
+	utxoSetTempDir       string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -725,8 +730,10 @@ func (n *Node) newOuroborosConfig(
 		EventBus:                       n.eventBus,
 		ConnManager:                    n.connManager,
 		LedgerState:                    n.ledgerState,
+		ChainLedger:                    newSDKLedgerRole(n.ledgerState),
 		LeiosAnnouncementLedger:        n.ledgerState,
 		Mempool:                        n.mempool,
+		ChainMempool:                   n.chainMempool,
 		ChainsyncState:                 n.chainsyncState,
 		PeerGov:                        n.peerGov,
 		NetworkMagic:                   n.config.networkMagic,
@@ -789,6 +796,24 @@ func (n *Node) newOuroborosConfig(
 		// leaves the limiter off at zero, so the node must set it.
 		MaxTxSubmissionsPerSecond: defaultMaxTxSubmissionsPerSecond,
 	}
+}
+
+func newSDKLedgerRole(state *ledger.LedgerState) sdkchain.Ledger {
+	if state == nil {
+		return nil
+	}
+	role, err := sdkcardano.NewLedgerRole(state)
+	if err != nil {
+		return nil
+	}
+	return role
+}
+
+func newCardanoMempoolRole(source mempool.Service) (sdkchain.Mempool, error) {
+	if source == nil {
+		return nil, nil
+	}
+	return sdkcardano.NewMempoolRole(source)
 }
 
 // chainsyncJumpingConfig connects ChainSync Jumping to the chain selector.
@@ -1118,7 +1143,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("failed to load chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	n.chainsyncIngressEligibilityCache = make(
 		map[ouroboros.ConnectionId]bool,
 	)
@@ -1190,7 +1215,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	})
 	// n.ouroboros is constructed once every dependency exists; see the
 	// NewOuroboros call below.
-	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
+	if err := n.configureChainLedgerRole(); err != nil {
 		return fmt.Errorf(
 			"failed to configure chain security parameter: %w",
 			err,
@@ -1463,6 +1488,10 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("resolve mempool: %w", err)
 	}
+	n.chainMempool, err = newCardanoMempoolRole(n.mempool)
+	if err != nil {
+		return fmt.Errorf("adapt mempool chain role: %w", err)
+	}
 	started = append(
 		started,
 		stopPluginCapability(plugin.CapabilityMempool),
@@ -1525,7 +1554,11 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// Without this initial observation, the plausibility guard treats the
 	// local tip as block zero until the recycler's first tick, leaving a
 	// startup window in which stale peer references cannot enter catch-up mode.
-	n.chainSelector.SetLocalTip(n.ledgerState.Tip())
+	if tip, ok := n.chainManager.LedgerTip(); ok {
+		n.chainSelector.SetLocalChainTip(tip)
+	} else {
+		n.chainSelector.SetLocalTip(n.ledgerState.Tip())
+	}
 	// Published after the seed, so a scrape never reads a limit measured from
 	// block zero.
 	n.chainSelectorForGauges.Store(n.chainSelector)
@@ -2501,7 +2534,7 @@ func (n *Node) buildChainSelectorConfig(
 	genesisWindowSlots uint64,
 ) chainselection.ChainSelectorConfig {
 	config := chainselection.ChainSelectorConfig{
-		Consensus:             n.selectedConsensusProvider(),
+		ConsensusRole:         nodeChainConsensusRole{node: n},
 		Logger:                n.config.logger,
 		EventBus:              n.eventBus,
 		SecurityParam:         securityParam,
@@ -2554,14 +2587,14 @@ func (n *Node) buildChainSelectorConfig(
 			slot, err := ls.CurrentSlot()
 			return slot, err == nil
 		},
-		AppliedTip: func() (ochainsync.Tip, bool) {
-			ls := n.wallClockLedger.Load()
-			if ls == nil {
-				return ochainsync.Tip{}, false
+		AppliedChainTip: func() (sdkchain.Tip, bool) {
+			cm := n.currentChainManager()
+			if n.wallClockLedger.Load() == nil || cm == nil {
+				return sdkchain.Tip{}, false
 			}
-			return ls.Tip(), true
+			return cm.LedgerTip()
 		},
-		PointOnLocalChain: func(point ocommon.Point) bool {
+		ChainPointOnLocalChain: func(point sdkchain.Point) bool {
 			ls := n.wallClockLedger.Load()
 			if ls == nil {
 				return false
@@ -2571,12 +2604,15 @@ func (n *Node) buildChainSelectorConfig(
 				ledger.QueryPoint{Slot: point.Slot, Hash: point.Hash},
 			) == nil
 		},
-		LocalPointBlockNumber: func(point ocommon.Point) (uint64, bool) {
+		LocalChainPointBlockNumber: func(point sdkchain.Point) (uint64, bool) {
 			ls := n.wallClockLedger.Load()
 			if ls == nil {
 				return 0, false
 			}
-			return ls.PrimaryChainPointBlockNumber(context.Background(), point)
+			return ls.PrimaryChainPointBlockNumber(
+				context.Background(),
+				ocommon.Point{Slot: point.Slot, Hash: point.Hash},
+			)
 		},
 	}
 	// The running node publishes its started ledger before constructing the
@@ -3024,4 +3060,16 @@ func wireDeferredRewardStakeInputs(
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)
+}
+
+func (n *Node) currentChainManager() *chain.ChainManager {
+	n.chainManagerMu.RLock()
+	defer n.chainManagerMu.RUnlock()
+	return n.chainManager
+}
+
+func (n *Node) setChainManager(cm *chain.ChainManager) {
+	n.chainManagerMu.Lock()
+	defer n.chainManagerMu.Unlock()
+	n.chainManager = cm
 }
