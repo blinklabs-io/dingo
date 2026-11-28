@@ -26,5 +26,5 @@ func openStore(
 	cfg Config,
 	deps metadata.ProviderDependencies,
 ) (*sqlstore.Store, error) {
-	return openScopedStore(cfg, deps, "")
+	return openScopedStoreProfile(cfg, deps, "", "")
 }

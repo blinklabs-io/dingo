@@ -148,7 +148,10 @@ func TestMeshReportsTheIndexerTip(t *testing.T) {
 // indexed. Without an IndexerDB nothing bounds it.
 func TestHistoryExpiryCeilingFollowsTheIndexerTip(t *testing.T) {
 	t.Parallel()
-	ceiling, ok, err := (&Node{}).historyExpiryCeiling(t.Context())
+	ceiling, ok, err := (&Node{}).historyExpiryCeilingWithManager(
+		t.Context(),
+		nil,
+	)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, ^uint64(0), ceiling)
@@ -160,7 +163,7 @@ func TestHistoryExpiryCeilingFollowsTheIndexerTip(t *testing.T) {
 	store, err := indexerdb.NewStore(idx, idx, 10)
 	require.NoError(t, err)
 	n := &Node{indexerDB: idx, indexerStore: store}
-	_, ok, err = n.historyExpiryCeiling(t.Context())
+	_, ok, err = n.historyExpiryCeilingWithManager(t.Context(), nil)
 	require.NoError(t, err)
 	require.False(t, ok, "nothing is indexed yet")
 
@@ -171,7 +174,7 @@ func TestHistoryExpiryCeilingFollowsTheIndexerTip(t *testing.T) {
 			}, txn)
 		},
 	))
-	ceiling, ok, err = n.historyExpiryCeiling(t.Context())
+	ceiling, ok, err = n.historyExpiryCeilingWithManager(t.Context(), nil)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(49), ceiling)

@@ -260,7 +260,6 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	ready, err = featureReadiness.ReadyFeature(utxorpc.ReadinessTxHistory)
 	require.NoError(t, err)
 	require.False(t, ready, "stopping the captured manager fails closed")
-
 }
 
 func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
@@ -445,7 +444,7 @@ func TestHistoryExpiryCeilingFollowsStorageFeatureBackfills(t *testing.T) {
 	waiting.config.storageFeatures = []plugin.StorageFeature{
 		plugin.StorageFeatureTxHistoryBackfill,
 	}
-	_, ok, err := waiting.historyExpiryCeiling(t.Context())
+	_, ok, err := waiting.historyExpiryCeilingWithManager(t.Context(), nil)
 	require.NoError(t, err)
 	require.False(t, ok, "expiry started before the feature worker")
 
@@ -477,7 +476,7 @@ func TestHistoryExpiryCeilingFollowsStorageFeatureBackfills(t *testing.T) {
 	}
 	n.storageFeatureBackfill.Store(m)
 
-	ceiling, ok, err := n.historyExpiryCeiling(t.Context())
+	ceiling, ok, err := n.historyExpiryCeilingWithManager(t.Context(), m)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(30), ceiling)
@@ -487,11 +486,15 @@ func TestHistoryExpiryStorageFeatureHooksAreNoOpsWhenDisabled(t *testing.T) {
 	t.Parallel()
 	n := &Node{}
 
-	release, err := n.storageFeatureExpiryGuard(t.Context(), 20, nil)
+	release, err := n.storageFeatureExpiryGuardWithManager(
+		t.Context(), 20, nil, nil,
+	)
 	require.NoError(t, err)
 	require.Nil(t, release)
-	require.NoError(t, n.prepareIndexerBlockExpiry(t.Context(), 20, nil))
-	ceiling, ok, err := n.historyExpiryCeiling(t.Context())
+	require.NoError(t, n.prepareIndexerBlockExpiryWithManager(
+		t.Context(), 20, nil, nil,
+	))
+	ceiling, ok, err := n.historyExpiryCeilingWithManager(t.Context(), nil)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, ^uint64(0), ceiling)
@@ -515,10 +518,12 @@ func TestAPIIndexerOwnsHistoryExpiryDespiteDeclaredFeatures(t *testing.T) {
 		plugin.StorageFeatureTxHistoryBackfill,
 	}
 
-	release, err := n.storageFeatureExpiryGuard(t.Context(), 20, nil)
+	release, err := n.storageFeatureExpiryGuardWithManager(
+		t.Context(), 20, nil, nil,
+	)
 	require.NoError(t, err)
 	require.Nil(t, release)
-	_, ok, err := n.historyExpiryCeiling(t.Context())
+	_, ok, err := n.historyExpiryCeilingWithManager(t.Context(), nil)
 	require.NoError(t, err)
 	require.False(t, ok, "the empty full IndexerDB remains the only ceiling")
 }
@@ -565,13 +570,16 @@ func TestHistoryExpiryResetsReadyStorageFeaturesBeforePruning(t *testing.T) {
 	m.txReady.Store(true)
 	n.storageFeatureBackfill.Store(m)
 
-	release, err := n.storageFeatureExpiryGuard(t.Context(), 20, blockHash)
+	release, err := n.storageFeatureExpiryGuardWithManager(
+		t.Context(), 20, blockHash, m,
+	)
 	require.NoError(t, err)
 	require.NotNil(t, release)
-	require.NoError(t, n.prepareIndexerBlockExpiry(
+	require.NoError(t, n.prepareIndexerBlockExpiryWithManager(
 		t.Context(),
 		20,
 		blockHash,
+		m,
 	))
 	release()
 

@@ -171,19 +171,10 @@ func (n *Node) newHistoryExpiryPrunerConfig(
 	}
 }
 
-// prepareIndexerBlockExpiry prepares every derived store before the retained
-// block it depends on is removed. The IndexerDB relocates live payloads; plugin
-// SDK feature indexes reset and rebuild from the new retained-history floor.
-func (n *Node) prepareIndexerBlockExpiry(
-	ctx context.Context,
-	slot uint64,
-	hash []byte,
-) error {
-	return n.prepareIndexerBlockExpiryWithManager(
-		ctx, slot, hash, n.storageFeatureBackfill.Load(),
-	)
-}
-
+// prepareIndexerBlockExpiryWithManager prepares every derived store before the
+// retained block it depends on is removed. The IndexerDB relocates live
+// payloads; plugin SDK feature indexes reset and rebuild from the new retained
+// history floor.
 func (n *Node) prepareIndexerBlockExpiryWithManager(
 	ctx context.Context,
 	slot uint64,
@@ -203,18 +194,8 @@ func (n *Node) prepareIndexerBlockExpiryWithManager(
 	return nil
 }
 
-// storageFeatureExpiryGuard keeps the feature worker from reading or
-// committing a block between its synchronous reset and physical expiry.
-func (n *Node) storageFeatureExpiryGuard(
-	ctx context.Context,
-	slot uint64,
-	hash []byte,
-) (func(), error) {
-	return n.storageFeatureExpiryGuardWithManager(
-		ctx, slot, hash, n.storageFeatureBackfill.Load(),
-	)
-}
-
+// storageFeatureExpiryGuardWithManager keeps the feature worker from reading
+// or committing a block between its synchronous reset and physical expiry.
 func (n *Node) storageFeatureExpiryGuardWithManager(
 	_ context.Context,
 	_ uint64,
@@ -253,17 +234,10 @@ func (n *Node) historyExpiryHeld(
 	)
 }
 
-// historyExpiryCeiling keeps history expiry behind every derived-store writer
-// that reads block bodies from the consensus store. It expires nothing an
-// IndexerDB or plugin SDK feature backfill has not durably indexed.
-func (n *Node) historyExpiryCeiling(
-	ctx context.Context,
-) (uint64, bool, error) {
-	return n.historyExpiryCeilingWithManager(
-		ctx, n.storageFeatureBackfill.Load(),
-	)
-}
-
+// historyExpiryCeilingWithManager keeps history expiry behind every
+// derived-store writer that reads block bodies from the consensus store. It
+// expires nothing an IndexerDB or plugin SDK feature backfill has not durably
+// indexed.
 func (n *Node) historyExpiryCeilingWithManager(
 	_ context.Context,
 	backfill *storageFeatureBackfill,

@@ -258,30 +258,6 @@ func (m *storageFeatureBackfill) run(
 	}
 }
 
-func (m *storageFeatureBackfill) setError(
-	feature plugin.StorageFeature,
-	err error,
-) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	switch feature {
-	case plugin.StorageFeatureDatumIndex:
-		m.datumErr = err
-	case plugin.StorageFeatureTxHistoryBackfill:
-		m.txErr = err
-	case plugin.StorageFeatureBark,
-		plugin.StorageFeatureBlockfrost,
-		plugin.StorageFeatureCIP26,
-		plugin.StorageFeatureKupo,
-		plugin.StorageFeatureMCP,
-		plugin.StorageFeatureMesh,
-		plugin.StorageFeatureMidnight,
-		plugin.StorageFeatureOffchainMetadata,
-		plugin.StorageFeatureUtxorpc:
-	default:
-	}
-}
-
 func (m *storageFeatureBackfill) publishResult(
 	feature plugin.StorageFeature,
 	err error,

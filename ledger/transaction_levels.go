@@ -47,6 +47,7 @@ func (t transactionBodyLevel) Id() common.Blake2b256 { return t.body.Id() }
 func (t transactionBodyLevel) Utxorpc() (*utxorpc.Tx, error) {
 	return t.body.Utxorpc()
 }
+
 func (t transactionBodyLevel) Metadata() common.TransactionMetadatum {
 	if t.hasBodyMetadata {
 		return t.metadata

@@ -124,17 +124,6 @@ func RegisterProvider(host *plugin.Host) error {
 	)
 }
 
-// openScopedStore opens the store at cfg. namespace names the consensus
-// schema cfg selects, empty for the configured schema itself; whole-database
-// operations (backup, restore, reset) stay within the store's own schemas.
-func openScopedStore(
-	cfg Config,
-	deps metadata.ProviderDependencies,
-	namespace string,
-) (*sqlstore.Store, error) {
-	return openScopedStoreProfile(cfg, deps, namespace, "")
-}
-
 func openScopedStoreProfile(
 	cfg Config,
 	deps metadata.ProviderDependencies,
