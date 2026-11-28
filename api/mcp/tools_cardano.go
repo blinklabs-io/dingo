@@ -976,10 +976,10 @@ func registerCardanoTools(
 		var epochNum, blockCount int
 		var rawNonce []byte
 		var blocksNote string
-		if stateDB != nil {
+		readLedger := func() error {
 			read, err := epochSummaryFromLedger(qCtx, stateDB, input.Epoch)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			epochNum, rawNonce, blockCount = read.epoch, read.nonce, read.blockCount
 			blocksNote = retainedWindowNote
@@ -988,41 +988,77 @@ func registerCardanoTools(
 					qCtx, read.startSlot, read.startSlot+read.length-1,
 				)
 				if err != nil {
-					return nil, nil, fmt.Errorf("count epoch blocks: %w", err)
+					return fmt.Errorf("count epoch blocks: %w", err)
 				}
 				blocksNote = ""
 			}
+			return nil
+		}
+		if db == nil {
+			if err := readLedger(); err != nil {
+				return nil, nil, err
+			}
 		} else {
+			found := true
 			if input.Epoch != nil {
 				epochNum = *input.Epoch
 				if epochNum < 0 {
 					return nil, nil, errors.New("epoch must be nonnegative")
 				}
-			} else if err := db.QueryRowContext(qCtx, "SELECT max(epoch_id) FROM epoch").Scan(&epochNum); err != nil {
-				return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+			} else if stateDB == nil {
+				if err := db.QueryRowContext(
+					qCtx, "SELECT max(epoch_id) FROM epoch",
+				).Scan(&epochNum); err != nil {
+					return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+				}
+			} else {
+				var latest sql.NullInt64
+				if err := db.QueryRowContext(
+					qCtx, "SELECT max(epoch_id) FROM epoch",
+				).Scan(&latest); err != nil {
+					return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+				}
+				found = latest.Valid
+				if found {
+					epochNum = int(latest.Int64)
+				}
 			}
 			var startSlot, length uint64
-			err := db.QueryRowContext(qCtx, "SELECT nonce, start_slot, length_in_slots FROM epoch WHERE epoch_id = ?", epochNum).
-				Scan(&rawNonce, &startSlot, &length)
-			if err != nil {
-				return nil, nil, fmt.Errorf("read epoch boundaries: %w", err)
+			if found {
+				err := db.QueryRowContext(qCtx, "SELECT nonce, start_slot, length_in_slots FROM epoch WHERE epoch_id = ?", epochNum).
+					Scan(&rawNonce, &startSlot, &length)
+				if errors.Is(err, sql.ErrNoRows) {
+					found = false
+				} else if err != nil {
+					return nil, nil, fmt.Errorf("read epoch boundaries: %w", err)
+				}
 			}
-			var summaryNonce []byte
-			err = db.QueryRowContext(qCtx, "SELECT epoch_nonce FROM epoch_summary WHERE epoch = ?", epochNum).
-				Scan(&summaryNonce)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, nil, fmt.Errorf("read epoch summary: %w", err)
-			}
-			if len(summaryNonce) > 0 {
-				rawNonce = summaryNonce
-			}
-			if length == 0 || startSlot > ^uint64(0)-length {
-				return nil, nil, errors.New("invalid epoch boundaries")
-			}
-			err = db.QueryRowContext(qCtx, "SELECT count(*) FROM block_nonce WHERE slot >= ? AND slot < ?", startSlot, startSlot+length).
-				Scan(&blockCount)
-			if err != nil {
-				return nil, nil, fmt.Errorf("count recorded epoch blocks: %w", err)
+			if !found && stateDB != nil {
+				if err := readLedger(); err != nil {
+					return nil, nil, err
+				}
+			} else if !found {
+				return nil, nil, fmt.Errorf(
+					"read epoch boundaries: %w", sql.ErrNoRows,
+				)
+			} else {
+				var summaryNonce []byte
+				err := db.QueryRowContext(qCtx, "SELECT epoch_nonce FROM epoch_summary WHERE epoch = ?", epochNum).
+					Scan(&summaryNonce)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, nil, fmt.Errorf("read epoch summary: %w", err)
+				}
+				if len(summaryNonce) > 0 {
+					rawNonce = summaryNonce
+				}
+				if length == 0 || startSlot > ^uint64(0)-length {
+					return nil, nil, errors.New("invalid epoch boundaries")
+				}
+				err = db.QueryRowContext(qCtx, "SELECT count(*) FROM block_nonce WHERE slot >= ? AND slot < ?", startSlot, startSlot+length).
+					Scan(&blockCount)
+				if err != nil {
+					return nil, nil, fmt.Errorf("count recorded epoch blocks: %w", err)
+				}
 			}
 		}
 		nonceHex := "unknown / not recorded"
