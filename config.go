@@ -54,10 +54,11 @@ type StorageMode string
 const (
 	// StorageModeCore stores only consensus and chain state data.
 	// Witnesses, scripts, datums, redeemers, and tx metadata CBOR
-	// are skipped. Suitable for block producers with no APIs.
+	// are skipped. Current-chain consumers such as UTxO RPC may use it.
 	StorageModeCore StorageMode = "core"
 	// StorageModeAPI stores everything needed for API queries
-	// (blockfrost, utxorpc, mesh, kupo) in addition to core data.
+	// (blockfrost, mesh, kupo, and historical UTxO RPC queries) in
+	// addition to core data.
 	StorageModeAPI StorageMode = "api"
 )
 
@@ -272,10 +273,11 @@ type Config struct {
 	// malformedPluginSelections are capabilities WithPluginSelection could
 	// not store. The option cannot return an error, so New reports them.
 	malformedPluginSelections []hostplugin.Capability
-	// splitIndexer is set when the IndexerDB holds the API rows.
-	splitIndexer                    bool
+	// hasIndexerDB is set when the IndexerDB holds the API rows.
+	hasIndexerDB                    bool
 	bindAddr                        string
 	pluginSelections                map[hostplugin.Capability]hostplugin.Selection
+	storageFeatures                 []hostplugin.StorageFeature
 	network                         string
 	tlsCertFilePath, tlsKeyFilePath string
 	// apiConfig mirrors cfg.API -- the shared api.tls policy
@@ -716,6 +718,11 @@ func (n *Node) configValidate() error {
 			return fmt.Errorf("invalid %s %d: must not be negative", name, v)
 		}
 	}
+	if errs := internalconfig.ValidateBarkEventSources(
+		n.config.cfg.BarkEventSources,
+	); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	if n.config.cfg.MinPoolMargin > 10_000 {
 		return fmt.Errorf(
 			"min pool margin (%d) must be in [0, 10000] basis points",
@@ -1025,7 +1032,7 @@ func (c *Config) syncCompatFields() {
 	c.validateHistorical, c.strictUtxoValidation = c.cfg.ValidateHistorical, c.cfg.StrictUtxoValidation
 	// storageMode is the ledger's own store's mode, which is core when the
 	// IndexerDB holds the API rows.
-	c.splitIndexer = c.cfg.SplitIndexer()
+	c.hasIndexerDB = c.cfg.HasIndexerDB()
 	c.runMode, c.startEra, c.storageMode = string(
 		c.cfg.RunMode,
 	), c.cfg.StartEra, StorageMode(
@@ -1540,7 +1547,7 @@ func WithUtxorpcTlsKeyFilePath(path string) ConfigOptionFunc {
 	}
 }
 
-// WithUtxorpcPort specifies the port to use for the gRPC API listener. 0 disables the server (default)
+// WithUtxorpcPort specifies the port to use for the gRPC API listener. 0 disables the server.
 func WithUtxorpcPort(port uint) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.Plugins.API.Utxorpc.Config["port"] = port
@@ -2044,6 +2051,19 @@ func WithShelleyKESAgentRemote(
 		c.cfg.ShelleyKESAgentClientCertFile = certFile
 		c.cfg.ShelleyKESAgentClientKeyFile = keyFile
 		c.cfg.ShelleyKESAgentServerSPKISHA256 = serverSPKISHA256
+	}
+}
+
+// BarkEventSource names one node whose Bark EventService this node follows.
+type BarkEventSource = internalconfig.BarkEventSource
+
+// WithBarkEventSources makes the node follow the EventService of other nodes
+// and republish what it receives on its own EventBus as bark.remote_event.
+// It is off unless sources are given, and independent of whether this node
+// serves its own EventService.
+func WithBarkEventSources(sources ...BarkEventSource) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkEventSources = cloneBarkEventSources(sources)
 	}
 }
 
@@ -2755,14 +2775,17 @@ type IndexerWriterDeps struct {
 	SlotTime                   func(uint64) (time.Time, error)
 	MaxReadyLagBlocks          uint64
 	DelegatorInactivityEnabled bool
+	// Moved, when set, is called after each pass in which the writer moved
+	// its tip, forward or back. It must not block.
+	Moved func()
 }
 
-// IndexerWriterFactory builds the writer of a split layout. It is a seam
+// IndexerWriterFactory builds the writer of an IndexerDB layout. It is a seam
 // because the writer's block indexing lives in a package that imports this
 // one.
 type IndexerWriterFactory func(IndexerWriterDeps) (IndexerWriter, error)
 
-// WithIndexerWriterFactory sets the writer a split layout runs.
+// WithIndexerWriterFactory sets the writer an IndexerDB layout runs.
 func WithIndexerWriterFactory(f IndexerWriterFactory) ConfigOptionFunc {
 	return func(c *Config) {
 		if c.cfg == nil {
@@ -2773,7 +2796,7 @@ func WithIndexerWriterFactory(f IndexerWriterFactory) ConfigOptionFunc {
 }
 
 // WithIndexerMaxReadyLagBlocks sets how far behind the ledger tip the
-// IndexerDB may be while current-state endpoints are ready (split layout).
+// IndexerDB may be while current-state endpoints are ready (IndexerDB layout).
 func WithIndexerMaxReadyLagBlocks(blocks uint64) ConfigOptionFunc {
 	return func(c *Config) {
 		if c.cfg == nil {
@@ -2953,6 +2976,26 @@ func (c *Config) BarkLifecycleEnabled() bool {
 // empty when a random one is drawn for each run.
 func (c *Config) BarkEventNodeID() string {
 	return c.cfg.BarkEventNodeID
+}
+
+// BarkEventSources returns the nodes whose EventService this node follows.
+func (c *Config) BarkEventSources() []BarkEventSource {
+	return cloneBarkEventSources(c.cfg.BarkEventSources)
+}
+
+// cloneBarkEventSources copies the filter slices as well as the sources, so
+// a caller's slice cannot change this node's filters after the fact.
+func cloneBarkEventSources(sources []BarkEventSource) []BarkEventSource {
+	if sources == nil {
+		return nil
+	}
+	out := make([]BarkEventSource, len(sources))
+	for i, src := range sources {
+		src.EventTypes = slices.Clone(src.EventTypes)
+		src.OriginNodeIDs = slices.Clone(src.OriginNodeIDs)
+		out[i] = src
+	}
+	return out
 }
 
 // BarkLifecycleOperatorCertificateFingerprints retains the legacy input.

@@ -2822,10 +2822,11 @@ SELECT amount FROM utxo
 WHERE payment_script = TRUE AND deleted_slot = 0`))
 }
 
-const liveUtxosByAssetPolicyQuery = `-- name: GetLiveUtxosByAssetPolicy :many
+func liveUtxosByAssetPolicyQuery(dialect string) string {
+	return `-- name: GetLiveUtxosByAssetPolicy :many
 SELECT ` + utxoRowColumns + `
 FROM utxo
-WHERE utxo.deleted_slot = 0
+WHERE ` + liveAssetUtxoPredicate(dialect, "utxo") + `
   AND utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
@@ -2833,11 +2834,13 @@ WHERE utxo.deleted_slot = 0
       WHERE i.policy_id = ?
   )
 ORDER BY utxo.id`
+}
 
-const liveUtxosByAssetQuery = `-- name: GetLiveUtxosByAsset :many
+func liveUtxosByAssetQuery(dialect string) string {
+	return `-- name: GetLiveUtxosByAsset :many
 SELECT ` + utxoRowColumns + `
 FROM utxo
-WHERE utxo.deleted_slot = 0
+WHERE ` + liveAssetUtxoPredicate(dialect, "utxo") + `
   AND utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
@@ -2845,6 +2848,7 @@ WHERE utxo.deleted_slot = 0
       WHERE i.policy_id = ? AND i.name = ?
   )
 ORDER BY utxo.id`
+}
 
 func (s *Store) GetUtxosByAssets(
 	policyID []byte,
@@ -2858,11 +2862,11 @@ func (s *Store) GetUtxosByAssets(
 	var ret []models.Utxo
 	if assetName == nil {
 		ret, err = s.queryUtxoModels(
-			ctx, db, liveUtxosByAssetPolicyQuery, policyID,
+			ctx, db, liveUtxosByAssetPolicyQuery(s.dialect.Name()), policyID,
 		)
 	} else {
 		ret, err = s.queryUtxoModels(
-			ctx, db, liveUtxosByAssetQuery, policyID, assetName,
+			ctx, db, liveUtxosByAssetQuery(s.dialect.Name()), policyID, assetName,
 		)
 	}
 	if err != nil {
@@ -2934,33 +2938,6 @@ func fillUtxoAddressOrderByIDs(
 const fillUtxoAddressOrderByTransactionSQL = `-- name: FillUtxoAddressOrderByTransaction :exec
 UPDATE utxo_address` + utxoAddressOrderSet + `
 WHERE utxo_id IN (SELECT id FROM utxo WHERE tx_id = ?)`
-
-// fillUtxoAddressOrderByTransactions is fillUtxoAddressOrderByTransaction for
-// many transactions, in statements of a bounded size.
-func fillUtxoAddressOrderByTransactions(
-	ctx context.Context,
-	db Execer,
-	transactionIDs []int64,
-) error {
-	const chunk = 500
-	for start := 0; start < len(transactionIDs); start += chunk {
-		ids := transactionIDs[start:min(start+chunk, len(transactionIDs))]
-		args := make([]any, len(ids))
-		for i, id := range ids {
-			args[i] = id
-		}
-		if _, err := db.ExecContext(ctx,
-			"-- name: FillUtxoAddressOrderByTransactions :exec\n"+
-				"UPDATE utxo_address"+utxoAddressOrderSet+
-				"\nWHERE utxo_id IN (SELECT id FROM utxo WHERE tx_id IN ("+
-				strings.TrimSuffix(strings.Repeat("?, ", len(ids)), ", ")+"))",
-			args...,
-		); err != nil {
-			return fmt.Errorf("fill UTxO address order: %w", err)
-		}
-	}
-	return nil
-}
 
 func persistUtxoAddress(
 	ctx context.Context,

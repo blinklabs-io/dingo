@@ -274,8 +274,7 @@ var ErrUtxoConflict = errors.New("UTxO already spent")
 
 // ErrBatchUtxoOverlayConflict reports a UNIQUE constraint failure while a
 // batch UTxO overlay wrote its rows. The overlay writes without conflict
-// clauses, so the caller applies the batch again on the per-row path, which
-// repairs rows a snapshot import created ahead of their producer.
+// clauses, so a row it did not expect fails the batch.
 var ErrBatchUtxoOverlayConflict = errors.New(
 	"batch UTxO overlay write conflict",
 )
@@ -581,6 +580,15 @@ type LiveUtxoSource interface {
 		txn Txn,
 		fn func(credentialTag uint8, stakingKey []byte, lovelace uint64) error,
 	) error
+}
+
+// LiveOutputReader is the read-only lookup of a live output's full CBOR in
+// the ledger's live UTxO set. The IndexerDB reads through it to answer for an
+// active output whose block history has expired.
+type LiveOutputReader interface {
+	// LiveUtxoCbor returns the CBOR of the live output at (txID, index), and
+	// false when the output is not live. txn may be nil.
+	LiveUtxoCbor(txn Txn, txID []byte, index uint32) ([]byte, bool, error)
 }
 
 // PointerStake is the lovelace in live outputs at pointer addresses naming
