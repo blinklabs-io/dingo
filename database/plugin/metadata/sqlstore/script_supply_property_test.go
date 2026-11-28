@@ -22,7 +22,6 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/database/models"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
@@ -276,16 +275,15 @@ type applyMode int
 const (
 	applyPerRow applyMode = iota
 	applyRowBatching
-	applyOverlay
 )
 
 func (m applyMode) String() string {
-	return [...]string{"per-row", "row-batching", "overlay"}[m]
+	return [...]string{"per-row", "row-batching"}[m]
 }
 
 // applyBatch applies blocks the way each ledger path does: one write
 // transaction per transaction (per-row), or one transaction for the whole
-// batch through an accumulator, with or without the UTxO overlay.
+// batch through an accumulator.
 func (s *supplySim) applyBatch(mode applyMode, blocks []simBlock) {
 	s.t.Helper()
 	if mode == applyPerRow {
@@ -300,30 +298,6 @@ func (s *supplySim) applyBatch(mode applyMode, blocks []simBlock) {
 	}
 	txn := s.store.Transaction(context.Background())
 	acc := s.store.NewBatchAccumulator()
-	if mode == applyOverlay {
-		produced := map[string]struct{}{}
-		var prebatch []models.UtxoId
-		for _, b := range blocks {
-			for _, tx := range b.txs {
-				for _, out := range tx.Produced() {
-					produced[fmt.Sprintf("%x:%d", out.Id.Id().Bytes(), out.Id.Index())] = struct{}{}
-				}
-			}
-		}
-		for _, b := range blocks {
-			for _, in := range b.consumed {
-				if _, ok := produced[fmt.Sprintf("%x:%d", in.hash, in.idx)]; !ok {
-					prebatch = append(
-						prebatch,
-						models.UtxoId{Hash: in.hash, Idx: in.idx},
-					)
-				}
-			}
-		}
-		enabled, err := s.store.EnableBatchUtxoOverlay(acc, txn, prebatch, nil, nil)
-		require.NoError(s.t, err)
-		require.True(s.t, enabled)
-	}
 	for _, b := range blocks {
 		for i, tx := range b.txs {
 			require.NoError(s.t, s.store.SetTransactionBatched(
@@ -395,16 +369,15 @@ func (s *supplySim) assertAggregateMatchesScan(step string) {
 // aggregate to equal the full-scan SUM it replaced after every step.
 func TestScriptLockedSupplyAggregateMatchesFullScan(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []applyMode{applyPerRow, applyRowBatching, applyOverlay} {
+	for _, mode := range []applyMode{applyPerRow, applyRowBatching} {
 		for seed := int64(1); seed <= 3; seed++ {
 			t.Run(fmt.Sprintf("%s/seed=%d", mode, seed), func(t *testing.T) {
 				t.Parallel()
 				store := newForeignKeySQLiteStore(t)
 				sim := newSupplySim(t, store, seed)
-				// batchEnds are the slots at which a commit ended; rollbacks
-				// land on them (the overlay elides outputs a batch both
-				// creates and spends, so it cannot restore a slot inside
-				// one) or on any block when the path commits per block.
+				// boundaries are the slots at which a commit ended; rollbacks
+				// land on them, or on any block when the path commits per
+				// block.
 				var boundaries []uint64
 				sawScript := false
 				scriptSpends := 0

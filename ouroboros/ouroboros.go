@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/peergov"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	oprotocol "github.com/blinklabs-io/gouroboros/protocol"
@@ -60,8 +61,8 @@ const defaultMaxChainsyncClients = chainsync.DefaultMaxClients
 // defaultCatchUpBandWaitTimeout bounds a catch-up band wait and a Limit on
 // Eagerness wait. A parked roll-forward callback stops its protocol's receive
 // loop. The protocol state timers that can run meanwhile are the chainsync Idle timeout (3673s), the
-// CanAwait timeout (ChainsyncBlockTimeout, at least 269s), the MustReply
-// timeout (135-269s), and dingo's own stall timeout (2m by default, measured
+// CanAwait timeout (ChainsyncBlockTimeout, at least 911s), the MustReply
+// timeout (601-911s), and dingo's own stall timeout (2m by default, measured
 // from the last delivered header). The bound stays under all of them.
 const defaultCatchUpBandWaitTimeout = 60 * time.Second
 
@@ -80,7 +81,7 @@ func catchUpBandWaitTimeoutFor(stall time.Duration) time.Duration {
 // defaultCorroborationHoldTimeout bounds a Genesis corroboration hold. A held
 // roll-forward callback stops its protocol's receive loop, and gouroboros
 // fails a pipelined client that consumes no reply within its CanAwait timeout
-// (ChainsyncBlockTimeout, at least 269s) or MustReply timeout (135-269s), so
+// (ChainsyncBlockTimeout, at least 911s) or MustReply timeout (601-911s), so
 // the bound stays well under them.
 const defaultCorroborationHoldTimeout = 5 * time.Second
 
@@ -134,7 +135,9 @@ type Ouroboros struct {
 	chainsyncState *chainsync.State
 	eventBus       *event.EventBus
 	mempool        mempool.Service
-	ledgerState    *ledger.LedgerState
+	ledgerState    ProtocolLedger
+	chainLedger    sdkchain.Ledger
+	chainMempool   sdkchain.Mempool
 	// lastOriginOnlyIntersectWarn throttles warnOriginOnlyIntersectRescued.
 	// Unix nanoseconds; 0 means "never warned".
 	lastOriginOnlyIntersectWarn atomic.Int64
@@ -412,6 +415,9 @@ type Ouroboros struct {
 	// waiter has seen the tip behind the block; a tip published earlier is
 	// served directly and never reaches the wait.
 	chainsyncServerAppliedWaitHook func()
+	// chainsyncServerAwaitNextHook runs before the post-AwaitReply iterator
+	// read. Tests use it to synchronize failures with the waiter.
+	chainsyncServerAwaitNextHook func()
 	// chainsyncLocalChainTips returns the hashes of the local block tip and
 	// header-queue tip. Tests override it without a LedgerState.
 	chainsyncLocalChainTips func() (tipHash, headerTipHash []byte)
@@ -595,6 +601,7 @@ type Ouroboros struct {
 	leiosPersistGCStarted  atomic.Bool
 	leiosPersistGCMu       sync.Mutex
 	leiosPersistGCStop     chan struct{}
+	leiosPersistGCCancel   context.CancelFunc
 	leiosPersistGCDone     chan struct{}
 }
 
@@ -873,14 +880,21 @@ type OuroborosConfig struct {
 	// Ouroboros, connmanager takes ConfigureListeners and OutboundConnOpts,
 	// and peergov takes RequestPeersFromPeer. Ouroboros must therefore be
 	// built before any of them exists.
-	LedgerState *ledger.LedgerState
+	LedgerState ProtocolLedger
+	// ChainLedger is the neutral SDK role over LedgerState. Node composition
+	// supplies the Cardano adapter so protocol code reads shared chain state
+	// through the plugin boundary.
+	ChainLedger sdkchain.Ledger
 	// LeiosAnnouncementLedger is the narrow ledger read/validation boundary
 	// required when EnableLeios is true. Node composition supplies the same
 	// LedgerState instance through this restricted surface.
 	LeiosAnnouncementLedger LeiosAnnouncementLedger
 	Mempool                 mempool.Service
-	ChainsyncState          *chainsync.State
-	PeerGov                 *peergov.PeerGovernor
+	// ChainMempool is the optional chain role used for transaction admission.
+	// Node composition adapts the selected built-in Cardano mempool provider.
+	ChainMempool   sdkchain.Mempool
+	ChainsyncState *chainsync.State
+	PeerGov        *peergov.PeerGovernor
 }
 
 type blockfetchMetrics struct {
@@ -1003,6 +1017,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		leiosValidationCancel:   leiosValidationCancel,
 		leiosValidationSlots:    make(chan struct{}, 2),
 		mempool:                 cfg.Mempool,
+		chainMempool:            cfg.ChainMempool,
 		chainsyncState:          cfg.ChainsyncState,
 		peerGov:                 cfg.PeerGov,
 		blockFetchStarts:        make(map[blockFetchKey]time.Time),
@@ -1090,15 +1105,16 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 	o.chainsyncHasBestPeer = cfg.ChainsyncHasBestPeer
 	o.initChainsyncJumping()
 	o.blockfetchRangeBytes = func(ocommon.Point, ocommon.Point) uint64 { return 0 }
-	if o.ledgerState != nil {
+	if !isNilInterface(o.ledgerState) {
+		o.chainLedger = cfg.ChainLedger
 		o.blockfetchRangeBytes = o.ledgerState.BlockfetchRangeExpectedBytes
 		o.chainsyncHeaderBackpressure = o.ledgerState.AwaitChainsyncHeaderCapacity
 		o.chainsyncHeaderAdmission = o.ledgerState.AwaitChainsyncHeaderAdmission
 		o.chainsyncObserverHorizonWait = o.ledgerState.AwaitObserverHeaderHorizon
 		o.chainsyncHeaderSlotTime = o.ledgerState.SlotToTime
 		o.chainsyncLocalTipBlock = func() (uint64, uint64) {
-			k := max(o.ledgerState.SecurityParam(), 0)
-			return o.ledgerState.Tip().BlockNumber, uint64(k)
+			k := max(o.ledgerSecurityParam(), 0)
+			return o.ledgerTip().BlockNumber, uint64(k)
 		}
 		o.leiosImmutableSlot = func(
 			ctx context.Context,
@@ -1108,7 +1124,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		}
 		o.leiosPinAdvance = o.ledgerState.AdvanceLeiosPins
 		o.chainsyncHeaderCheckpoint = o.ledgerState.ValidateHeaderCheckpoint
-		if k := o.ledgerState.SecurityParam(); k > 0 {
+		if k := o.ledgerSecurityParam(); k > 0 {
 			o.chainsyncHeaderHistoryLimit = k + 1
 		}
 		o.chainSelectionShouldVerifyHeaderCrypto = o.ledgerState.ShouldVerifyChainSelectionHeaderCrypto
@@ -1750,6 +1766,7 @@ func (o *Ouroboros) HandleOutboundConnEvent(evt event.Event) {
 // replacement, and closing that would tear down a good peer for a failure that
 // belonged to its predecessor.
 func (o *Ouroboros) closeOutboundConnAfterChainsyncFailure(
+	ctx context.Context,
 	connId ouroboros.ConnectionId,
 	startedConn *ouroboros.Connection,
 ) {
@@ -1768,7 +1785,10 @@ func (o *Ouroboros) closeOutboundConnAfterChainsyncFailure(
 		)
 		return
 	}
-	if closeErr := startedConn.Close(); closeErr != nil {
+	if closeErr := connmanager.CloseOuroborosConn(
+		context.WithoutCancel(ctx),
+		startedConn,
+	); closeErr != nil {
 		o.config.Logger.Debug(
 			"failed to close outbound connection after chainsync start failure",
 			"component", "network",
@@ -1867,7 +1887,7 @@ func (o *Ouroboros) HandleInboundConnEvent(evt event.Event) {
 					"connection_id",
 					connId.String(),
 				)
-				conn.Close()
+				_ = connmanager.CloseOuroborosConn(context.Background(), conn)
 				return
 			} else {
 				o.config.Logger.Debug(

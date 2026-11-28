@@ -1,4 +1,4 @@
--- Running total of live script-locked lovelace: one row per slot whose
--- commit changed it, holding the total after that slot. The backfill seeds it
--- from a full scan; the contract drops the index the scan used to need.
-CREATE TABLE IF NOT EXISTS `script_locked_supply` (`slot` integer PRIMARY KEY,`amount` integer NOT NULL);
+-- idx_utxo_address_address is a strict prefix of idx_utxo_address_order, which
+-- serves every lookup by address equally, so the narrower index only doubles
+-- the address-keyed writes and the deferred-index rebuild at the anchor.
+DROP INDEX IF EXISTS `idx_utxo_address_address`;

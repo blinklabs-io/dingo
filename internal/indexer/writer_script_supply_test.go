@@ -99,7 +99,10 @@ func (supplyIndexer) RollbackTo(
 // rollback to a block above the floor still reads the right total.
 func TestWriterTrimsScriptLockedSupplyBehindTheOldestCheckpoint(t *testing.T) {
 	t.Parallel()
-	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	db, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+		Role:    database.RoleIndexer,
+	})
 	require.NoError(t, err)
 	raw, err := dbtest.RawSQLiteMetadata(t, db)
 	require.NoError(t, err)

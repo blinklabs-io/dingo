@@ -64,11 +64,11 @@ func scriptSupply(t *testing.T, db *Database) uint64 {
 	return got
 }
 
-// The rollback sweep drops the supply rows above the rollback slot and the
-// restored UTxO rows agree with what remains.
-func TestTruncateAfterSlotRestoresScriptLockedSupply(t *testing.T) {
+// The IndexerDB's rollback sweep drops the supply rows above the rollback slot
+// and the restored UTxO rows agree with what remains.
+func TestRollbackMetadataAfterSlotRestoresScriptLockedSupply(t *testing.T) {
 	t.Parallel()
-	db := newTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	target := testIndexedBlock(50, 1, 0x15)
 	require.NoError(t, db.BlockCreate(target, nil))
 	for _, u := range []*models.Utxo{
@@ -92,12 +92,11 @@ func TestTruncateAfterSlotRestoresScriptLockedSupply(t *testing.T) {
 
 	require.NoError(t, db.Transaction(context.Background(), true).Do(
 		func(txn *Txn) error {
-			_, _, err := db.TruncateAfterSlot(
+			return db.RollbackMetadataAfterSlot(
 				context.Background(),
 				ocommon.Point{Slot: 50, Hash: target.Hash},
-				0, txn,
+				txn,
 			)
-			return err
 		},
 	))
 	require.EqualValues(t, 300, scriptSupply(t, db))
@@ -112,7 +111,7 @@ func TestImportUtxosCreditsLiveScriptOutputs(t *testing.T) {
 		t.Run(map[bool]string{false: "per-row", true: "batched"}[deferred],
 			func(t *testing.T) {
 				t.Parallel()
-				db := newTestDB(t)
+				db := openTestDBWithStorageMode(t, types.StorageModeCore)
 				require.NoError(t, db.Metadata().CreateUtxo(
 					nil, supplyTestUtxo(1, 10, 0, 100, true),
 				))
@@ -157,7 +156,7 @@ func TestImportUtxosClearedSpendRestoresScriptLockedSupply(t *testing.T) {
 		t.Run(map[bool]string{false: "per-row", true: "batched"}[deferred],
 			func(t *testing.T) {
 				t.Parallel()
-				db := newTestDB(t)
+				db := openTestDBWithStorageMode(t, types.StorageModeCore)
 				out := supplyTestUtxo(1, 10, 0, 100, true)
 				require.NoError(t, db.Metadata().CreateUtxo(nil, out))
 				require.NoError(t, db.MetadataTxn(
@@ -196,7 +195,7 @@ func TestImportUtxosRejectsScriptSupplyOverflow(t *testing.T) {
 		t.Run(map[bool]string{false: "per-row", true: "batched"}[deferred],
 			func(t *testing.T) {
 				t.Parallel()
-				db := newTestDB(t)
+				db := openTestDBWithStorageMode(t, types.StorageModeCore)
 				outs := []models.Utxo{
 					*supplyTestUtxo(1, 10, 0, math.MaxInt64, true),
 					*supplyTestUtxo(2, 10, 0, 1, true),
@@ -226,7 +225,7 @@ func TestImportUtxosRejectsScriptSupplyOverflow(t *testing.T) {
 // replay that re-creates one counts it once.
 func TestUtxosDeleteRolledbackRemovesScriptLockedSupply(t *testing.T) {
 	t.Parallel()
-	db := newTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	for _, u := range []*models.Utxo{
 		supplyTestUtxo(1, 40, 0, 300, true),
 		supplyTestUtxo(2, 40, 0, 200, true),
@@ -267,7 +266,11 @@ func TestUtxosDeleteRolledbackRemovesScriptLockedSupply(t *testing.T) {
 func TestPruneScriptLockedSupplyBefore(t *testing.T) {
 	t.Parallel()
 	dataDir := t.TempDir()
-	db, err := newTestDatabase(t, &Config{DataDir: dataDir})
+	db, err := newTestDatabase(t, &Config{
+		DataDir:     dataDir,
+		Role:        RoleIndexer,
+		StorageMode: types.StorageModeCore,
+	})
 	require.NoError(t, err)
 	for _, u := range []*models.Utxo{
 		supplyTestUtxo(1, 10, 0, 100, true),

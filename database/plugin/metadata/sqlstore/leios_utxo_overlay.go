@@ -173,7 +173,6 @@ SELECT EXISTS(SELECT 1 FROM utxo_pointer WHERE utxo_id IN (` + placeholders + `)
 		}
 	}
 	overlay := &utxoOverlay{
-		retainHistory:   true,
 		apiInputs:       make(map[overlayKey]models.Utxo, len(inputs)),
 		apiTransactions: allowed,
 		created:         make(map[overlayKey]*overlayOutput, len(transactions)),
@@ -252,7 +251,7 @@ func (s *Store) PrepareLeiosClosureBatch(
 		return len(transactions), nil
 	}
 	if overlay := acc.overlay; overlay != nil {
-		if !overlay.retainHistory || len(overlay.apiTransactions) != 0 {
+		if len(overlay.apiTransactions) != 0 {
 			return 0, errors.New("previous closure window is incomplete")
 		}
 		if err := s.FlushBatch(acc, txn); err != nil {
@@ -365,6 +364,9 @@ func plainLeiosOverlayTransaction(tx lcommon.Transaction) bool {
 	return true
 }
 
+// plainLeiosOverlayOutput rejects script-locked outputs, as closure outputs
+// and as inputs, because the overlay stages rows without the per-row insert
+// and spend statements that keep the script_locked_supply aggregate.
 func plainLeiosOverlayOutput(model models.Utxo) bool {
 	return len(model.Assets) == 0 &&
 		!model.PaymentScript && model.Pointer == nil && len(model.DatumHash) == 0 &&
@@ -375,11 +377,7 @@ func retainedOverlayFromQueryer(db queryer) *utxoOverlay {
 	for {
 		switch q := db.(type) {
 		case barrierQueryer:
-			o := q.accumulator.overlay
-			if o != nil && o.retainHistory {
-				return o
-			}
-			return nil
+			return q.accumulator.overlay
 		case countingQueryer:
 			db = q.queryer
 		case dialectQueryer:

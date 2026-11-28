@@ -228,31 +228,6 @@ func (ls *LedgerState) stageDrep(txn ledgerdb.Txn, slot uint64, d models.Drep) {
 	})
 }
 
-// stageDrepHistory stages the DRep history rows the metadata store records
-// beside a write.
-func (ls *LedgerState) stageDrepHistory(
-	txn ledgerdb.Txn,
-	rows ...DRepHistoryChange,
-) {
-	ls.stageLedgerChanges(txn, LedgerChanges{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
-		DRepHistory: rows,
-	})
-}
-
-// stageDrepExpiryHistory stages the activity and expiry epochs of d from slot
-// on, which the metadata store records in drep_expiry_history.
-func (ls *LedgerState) stageDrepExpiryHistory(
-	txn ledgerdb.Txn,
-	slot uint64,
-	d models.Drep,
-) {
-	ls.stageDrepHistory(txn, DRepHistoryChange{
-		Kind: DRepHistoryExpiry, Slot: slot, Tag: d.CredentialTag,
-		Key: bytes.Clone(d.Credential), Activity: d.LastActivityEpoch,
-		Expiry: d.ExpiryEpoch,
-	})
-}
-
 func (ls *LedgerState) stageDrepLink(
 	txn ledgerdb.Txn,
 	slot uint64,
@@ -280,10 +255,6 @@ func (ls *LedgerState) clearAccountDrep(
 	}
 	next := *a
 	next.Drep, next.DrepType, next.AddedSlot = nil, 0, slot
-	ls.stageDrepHistory(txn, DRepHistoryChange{
-		Kind: DRepHistoryClear, Slot: slot, Tag: ref.Tag,
-		Key: bytes.Clone(ref.Key),
-	})
 	ls.stageLedgerChanges(txn, LedgerChanges{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 		Accounts: []AccountChange{{Slot: slot, Account: next}},
 	})
@@ -452,18 +423,16 @@ func (ls *LedgerState) drepStaging(
 	return ar, r
 }
 
-// drepsUnserved is the error of a DRep write the set cannot stage: when the
-// DReps family is drained the SQL write was skipped, so the write would be
-// lost. Otherwise the metadata store holds it and there is nothing to report.
+// drepsUnserved is the error of a DRep write the set cannot stage: no SQL
+// row holds it, so the write would be lost.
 func (s stagingLedgerDB) drepsUnserved() error {
-	return drainedUnserved(nodesettings.FamilyDReps)
+	return ledgerStateUnserved(nodesettings.FamilyDReps)
 }
 
-// failDrepStaging stops the set following the ledger and, when the DReps
-// family is drained and the set alone holds the write, returns err so the
-// write is not lost.
-func (s stagingLedgerDB) failDrepStaging(err error) error {
-	s.ls.failAccountStaging(err)
+// failDrepStaging stops the set following the ledger and, since the set
+// alone holds the write, returns err so the write is not lost.
+func (s stagingLedgerDB) failDrepStaging(txn ledgerdb.Txn, err error) error {
+	s.ls.failAccountStaging(txn, err)
 	return err
 }
 
@@ -482,7 +451,7 @@ func (s stagingLedgerDB) UpdateDRepActivity(
 	}
 	d, err := s.ls.drepView(r, txn, credentialTag, drepCredential)
 	if err != nil {
-		return s.failDrepStaging(err)
+		return s.failDrepStaging(txn, err)
 	}
 	if d == nil {
 		// The metadata store's answer for a missing DRep, which vote
@@ -492,8 +461,7 @@ func (s stagingLedgerDB) UpdateDRepActivity(
 	next := *d
 	next.LastActivityEpoch = activityEpoch
 	next.ExpiryEpoch = activityEpoch + inactivityPeriod
-	s.ls.stageDrep(txn, slot, next)              //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
-	s.ls.stageDrepExpiryHistory(txn, slot, next) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+	s.ls.stageDrep(txn, slot, next) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 	return nil
 }
 
@@ -531,7 +499,7 @@ func (s stagingLedgerDB) InsertDrepIfAbsent(
 	}
 	d, err := s.ls.drepView(r, txn, credentialTag, cred)
 	if err != nil {
-		return s.failDrepStaging(err)
+		return s.failDrepStaging(txn, err)
 	}
 	if d != nil {
 		return nil
@@ -558,14 +526,11 @@ func (s stagingLedgerDB) ResetDormantDRepEpochs(
 	}
 	n, err := s.ls.dormancyView(r, txn)
 	if err != nil {
-		return s.failDrepStaging(err)
+		return s.failDrepStaging(txn, err)
 	}
 	if n != 0 {
 		s.ls.stageLedgerChanges(txn, LedgerChanges{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 			Dormancy: []DormancyChange{{Slot: slot, Epochs: 0}},
-		})
-		s.ls.stageDrepHistory(txn, DRepHistoryChange{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
-			Kind: DRepHistoryDormancy, Slot: slot, Previous: n,
 		})
 	}
 	return nil
@@ -579,7 +544,7 @@ func (s stagingLedgerDB) BumpDormantDRepExpiries(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (int, error) {
-	return s.bumpDrainedDormantDRepExpiries(slot, txn) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+	return s.bumpDormantDRepExpiriesInSet(slot, txn) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 }
 
 func (ls *LedgerState) stageDormantBump(r DRepReader, txn ledgerdb.Txn, slot uint64) error {
@@ -590,11 +555,6 @@ func (ls *LedgerState) stageDormantBump(r DRepReader, txn ledgerdb.Txn, slot uin
 	ls.stageLedgerChanges(txn, LedgerChanges{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 		Dormancy: []DormancyChange{{Slot: slot, Epochs: n + 1}},
 	})
-	ls.stageDrepHistory(
-		txn,
-		DRepHistoryChange{Kind: DRepHistoryEvent, Slot: slot},
-		DRepHistoryChange{Kind: DRepHistoryDormancy, Slot: slot, Previous: n},
-	)
 	refs, err := ls.drepCandidates(r, txn)
 	if err != nil {
 		return err
@@ -610,7 +570,6 @@ func (ls *LedgerState) stageDormantBump(r DRepReader, txn ledgerdb.Txn, slot uin
 		next := *d
 		next.ExpiryEpoch++
 		ls.stageDrep(txn, slot, next)
-		ls.stageDrepExpiryHistory(txn, slot, next)
 	}
 	return nil
 }
@@ -653,7 +612,7 @@ func (s stagingLedgerDB) ClearDanglingDRepDelegations(
 	}
 	n, err := s.ls.stageDanglingClear(ar, r, txn, atSlot) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 	if err != nil {
-		return 0, s.failDrepStaging(err)
+		return 0, s.failDrepStaging(txn, err)
 	}
 	return n, nil
 }
@@ -832,17 +791,17 @@ func (s stagingLedgerDB) GetDormantDRepEpochs(
 	return s.ls.dormancyView(r, txn)
 }
 
-// bumpDrainedDormantDRepExpiries applies the epoch's dormancy bump to the set
+// bumpDormantDRepExpiriesInSet applies the epoch's dormancy bump to the set
 // alone. The metadata store applies it once per boundary slot, so the bump
 // is skipped when the set already holds a counter change at slot, staged in
 // txn or committed, that no staged rollback undoes.
-func (s stagingLedgerDB) bumpDrainedDormantDRepExpiries(
+func (s stagingLedgerDB) bumpDormantDRepExpiriesInSet(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (int, error) {
 	_, r := s.ls.drepStaging(txn)
 	if r == nil {
-		return 0, drainedUnserved(nodesettings.FamilyDReps)
+		return 0, ledgerStateUnserved(nodesettings.FamilyDReps)
 	}
 	var staged []DormancyChange
 	var ceiling *uint64
