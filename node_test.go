@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -36,6 +35,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/api/blockfrost"
@@ -62,6 +63,7 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -1542,6 +1544,7 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 		Logger:         logger,
 		EventBus:       bus,
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		NetworkMagic:   ouroboros_mock.MockNetworkMagic,
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(bus, ledgerState),
@@ -1627,6 +1630,7 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 		Logger:         logger,
 		EventBus:       bus,
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(bus, ledgerState),
 		ConnManager:    connManager,
@@ -4388,6 +4392,23 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
+}
+
+type configTestMempoolRole struct{}
+
+func (*configTestMempoolRole) AddTx(context.Context, sdkchain.Tx) error {
+	return nil
+}
+
+func (*configTestMempoolRole) RemoveTx(string) {}
+
+func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
+	t.Parallel()
+
+	role := &configTestMempoolRole{}
+	n := &Node{config: NewConfig(), chainMempool: role}
+
+	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
 }
 
 func TestNewOuroborosConfigCarriesLeiosMinOfferLead(t *testing.T) {
