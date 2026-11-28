@@ -709,7 +709,7 @@ The Dingo MCP server provides 21 specialized tools:
 | `get_cardano_tip` | Live Cardano slot, height, block hash, and sync state | *none* |
 | `get_block` | Look up block details by slot number or block hash | `hash_or_slot` (string, required) |
 | `get_transaction` | Fetch transaction details by 64-character hex hash | `tx_hash` (string, required) |
-| `get_utxos` | Query unspent outputs for a Bech32 address or payment credential. With an IndexerDB it reads the indexed `utxo` rows; without one it reads the ledger's live UTxO set, pages by `offset` only, and says that cursor pages and the stored row columns need an IndexerDB | `address_or_credential` (string, required), `limit`, `cursor` (full addresses, IndexerDB only; nonzero `offset` rejected), `offset` (payment credentials, and every query without an IndexerDB) |
+| `get_utxos` | Query unspent outputs for a Bech32 address or payment credential. With an IndexerDB it reads the indexed `utxo` rows. Without one, a node pages a full address through the live UTxO set's output index by cursor; a server with no address lookup and no database reads the live UTxO set, pages by `offset` only, and says that cursor pages and the stored row columns need an IndexerDB | `address_or_credential` (string, required), `limit`, `cursor` (full addresses; nonzero `offset` rejected), `offset` (payment credentials, and every query to a server with no address lookup and no database) |
 | `get_account` | Query the stake account from the ledger state: delegation, reward balance, DRep and active fields. Its IndexerDB row references (`id`, `certificate_id`) come from the IndexerDB, and are marked as needing one on a node without it | `stake_address_or_credential` (string, required), `credential_type` (`key` or `script`, required for hex credentials) |
 | `get_epoch_summary` | Summary stats and boundary nonces for an epoch | `epoch` (int, optional) |
 | `resolve_datum_or_script` | Look up and decode Plutus CIP-32 datum or script metadata from hash | `hash` (string, required - 56 or 64 hex chars) |
@@ -888,9 +888,15 @@ Provides historical staking and rewards analytics for any stake pool:
 #### `resolve_datum_or_script`
 Resolves 28-byte script hashes or 32-byte datum hashes stored on-chain:
 - For **Datums**: Decodes raw Plutus CBOR data into structured JSON, displaying
-  constructor tags, fields, and the slot it was added.
+  constructor tags, fields, and the slot of the block its bytes are read
+  from: the first block that carried it, or a later carrier once that block
+  expired.
+  The `datum.raw_datum` and `script.content` columns hold a 52-byte block
+  offset, not the bytes; this tool reads the bytes from the block stores, and a
+  payload whose block expired with no archive returns an error.
 - For **Scripts**: Identifies script type (`Native / MultiSig`, `PlutusV1`,
-  `PlutusV2`, `PlutusV3`), size in bytes, and slot created.
+  `PlutusV2`, `PlutusV3`), size in bytes, and the slot of the block its
+  bytes are read from, as for datums.
 - **Coverage**: Core mode does not populate the API-mode datum, script, or
   redeemer detail indexes. API mode indexes details from transactions it
   processes; available and retained history still limits results. Dingo rejects
