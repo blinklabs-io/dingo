@@ -35,7 +35,8 @@ func TestCompletionExportsSequencesAndFinalCounts(t *testing.T) {
 	c := NewCompletion(exporter)
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
 	for range 3 {
-		_, span := provider.Tracer(Name).Start(t.Context(), "block.header_received")
+		_, span := provider.Tracer(Name).
+			Start(t.Context(), "block.header_received")
 		span.End()
 	}
 	require.NoError(t, provider.ForceFlush(t.Context()))
@@ -44,7 +45,11 @@ func TestCompletionExportsSequencesAndFinalCounts(t *testing.T) {
 	var source string
 	for i, span := range spans {
 		attrs := completionAttrs(span.Attributes())
-		require.Equal(t, strconv.Itoa(i+1), attrs["observation.sequence"].AsString())
+		require.Equal(
+			t,
+			strconv.Itoa(i+1),
+			attrs["observation.sequence"].AsString(),
+		)
 		if i == 0 {
 			source = attrs["observation.source"].AsString()
 			require.NotEmpty(t, source)
@@ -73,7 +78,11 @@ func TestCompletionRejectsUnfinishedSpan(t *testing.T) {
 	c := NewCompletion(tracetest.NewNoopExporter())
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
 	_, span := provider.Tracer(Name).Start(t.Context(), "block.forge.attempt")
-	require.ErrorContains(t, c.Finalize(t.Context(), provider), "started=1 ended=0")
+	require.ErrorContains(
+		t,
+		c.Finalize(t.Context(), provider),
+		"started=1 ended=0",
+	)
 	span.End()
 }
 
@@ -135,7 +144,11 @@ func TestCompletionRejectsInvalidatedRecording(t *testing.T) {
 	c := NewCompletion(exporter)
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
 	c.Invalidate()
-	require.ErrorContains(t, c.Finalize(t.Context(), provider), "incomplete trace recording")
+	require.ErrorContains(
+		t,
+		c.Finalize(t.Context(), provider),
+		"incomplete trace recording",
+	)
 	spans := exporter.snapshot()
 	require.Len(t, spans, 1)
 	attrs := completionAttrs(spans[0].Attributes())
@@ -151,7 +164,11 @@ func TestCompletionRejectsExporterFailure(t *testing.T) {
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
 	_, span := provider.Tracer(Name).Start(t.Context(), "block.body_received")
 	span.End()
-	require.ErrorContains(t, c.Finalize(t.Context(), provider), "export_failures=")
+	require.ErrorContains(
+		t,
+		c.Finalize(t.Context(), provider),
+		"export_failures=",
+	)
 	require.False(t, c.finalized.Load())
 	require.Positive(t, c.failures.Load())
 }
@@ -180,7 +197,11 @@ func TestCompletionRejectsQueueLossWithoutBlockingProducer(t *testing.T) {
 		span.End()
 	}
 	close(exporter.release)
-	require.ErrorContains(t, c.Finalize(t.Context(), provider), "ended=3 exported=2")
+	require.ErrorContains(
+		t,
+		c.Finalize(t.Context(), provider),
+		"ended=3 exported=2",
+	)
 	require.True(t, c.finalized.Load())
 }
 

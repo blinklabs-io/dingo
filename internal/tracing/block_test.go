@@ -65,7 +65,13 @@ func TestDisabledProtocolSessionDoesNotAllocate(t *testing.T) {
 }
 
 func BenchmarkCompleteLifecycleObservation(b *testing.B) {
-	blocks, err := fixtures.GenerateAlonzoChain(1, lcommon.Blake2b256{}, 1, 1, 1)
+	blocks, err := fixtures.GenerateAlonzoChain(
+		1,
+		lcommon.Blake2b256{},
+		1,
+		1,
+		1,
+	)
 	require.NoError(b, err)
 	for _, complete := range []bool{false, true} {
 		name := "disabled"
@@ -75,7 +81,9 @@ func BenchmarkCompleteLifecycleObservation(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			previous := otel.GetTracerProvider()
 			c := NewCompletion(tracetest.NewNoopExporter())
-			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
+			provider := sdktrace.NewTracerProvider(
+				sdktrace.WithSpanProcessor(c),
+			)
 			otel.SetTracerProvider(provider)
 			if complete {
 				Configure(Config{Complete: true})
@@ -90,10 +98,18 @@ func BenchmarkCompleteLifecycleObservation(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; b.Loop(); i++ {
-				ObserveHeader(context.Background(), "block.body.decoded", blocks[0], time.Now())
+				ObserveHeader(
+					context.Background(),
+					"block.body.decoded",
+					blocks[0],
+					time.Now(),
+				)
 				if complete && (i+1)%512 == 0 {
 					b.StopTimer()
-					require.NoError(b, provider.ForceFlush(context.Background()))
+					require.NoError(
+						b,
+						provider.ForceFlush(context.Background()),
+					)
 					b.StartTimer()
 				}
 			}

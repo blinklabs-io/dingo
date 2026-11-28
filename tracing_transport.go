@@ -49,11 +49,20 @@ func traceRequestWrites(
 				attribute.Int("protocol.id", int(meta.ProtocolID)),
 				tracing.Unsigned("request.id", meta.RequestID),
 				tracing.Unsigned("request.start.slot", meta.Start.Slot),
-				attribute.String("request.start.hash", hex.EncodeToString(meta.Start.Hash[:meta.Start.HashLength])),
+				attribute.String(
+					"request.start.hash",
+					hex.EncodeToString(meta.Start.Hash[:meta.Start.HashLength]),
+				),
 				tracing.Unsigned("request.end.slot", meta.End.Slot),
-				attribute.String("request.end.hash", hex.EncodeToString(meta.End.Hash[:meta.End.HashLength])),
+				attribute.String(
+					"request.end.hash",
+					hex.EncodeToString(meta.End.Hash[:meta.End.HashLength]),
+				),
 				attribute.Int("write.failure", int(record.Failure)),
-				attribute.Int("write.first_payload_offset", record.FirstPayloadOffset),
+				attribute.Int(
+					"write.first_payload_offset",
+					record.FirstPayloadOffset,
+				),
 				attribute.Bool("observation.lost", record.Lost),
 			),
 		)
@@ -91,14 +100,18 @@ func traceRequestWrites(
 	}
 	rejected, lost := recorder.Rejected(), recorder.Lost()
 	complete := incomplete == 0 && rejected == 0 && lost == 0 && flushErr == nil
-	_, summary := tracer.Start(ctx, "blockfetch.transport.finalize", trace.WithNewRoot(),
+	_, summary := tracer.Start(
+		ctx,
+		"blockfetch.transport.finalize",
+		trace.WithNewRoot(),
 		trace.WithAttributes(
 			attribute.Bool("observation.complete", complete),
 			attribute.Int("transport.records", len(records)),
 			tracing.Unsigned("transport.incomplete", incomplete),
 			tracing.Unsigned("transport.rejected", rejected),
 			tracing.Unsigned("transport.lost", lost),
-		))
+		),
+	)
 	summary.End()
 	if !complete {
 		return errors.Join(flushErr, fmt.Errorf(

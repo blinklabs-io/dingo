@@ -91,9 +91,18 @@ func ObserveHeader(
 	if !Complete() {
 		return
 	}
-	_, span := StartHeader(ctx, StageApply, name, header, trace.WithTimestamp(at))
+	_, span := StartHeader(
+		ctx,
+		StageApply,
+		name,
+		header,
+		trace.WithTimestamp(at),
+	)
 	span.SetAttributes(
-		attribute.String("block.parent", hex.EncodeToString(header.PrevHash().Bytes())),
+		attribute.String(
+			"block.parent",
+			hex.EncodeToString(header.PrevHash().Bytes()),
+		),
 		Unsigned("block.slot", header.SlotNumber()),
 		Unsigned("block.number", header.BlockNumber()),
 	)

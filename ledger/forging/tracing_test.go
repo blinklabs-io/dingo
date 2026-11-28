@@ -120,12 +120,27 @@ func TestCompleteForgeTerminalOutcomes(t *testing.T) {
 				}
 			}
 			require.Len(t, attempts, 1)
-			require.Equal(t, expected, forgeSpanAttrs(attempts[0])["forge.outcome"].AsString())
+			require.Equal(
+				t,
+				expected,
+				forgeSpanAttrs(attempts[0])["forge.outcome"].AsString(),
+			)
 			if name == "adopted" || name == "validation_error" {
 				require.Len(t, signed, 1)
-				require.Equal(t, block.Hash().String(), forgeSpanAttrs(signed[0])["block.hash"].AsString())
-				require.Equal(t, block.PrevHash().String(), forgeSpanAttrs(signed[0])["block.parent"].AsString())
-				require.False(t, forgeSpanAttrs(signed[0])["forge.signing_time_known"].AsBool())
+				require.Equal(
+					t,
+					block.Hash().String(),
+					forgeSpanAttrs(signed[0])["block.hash"].AsString(),
+				)
+				require.Equal(
+					t,
+					block.PrevHash().String(),
+					forgeSpanAttrs(signed[0])["block.parent"].AsString(),
+				)
+				require.False(
+					t,
+					forgeSpanAttrs(signed[0])["forge.signing_time_known"].AsBool(),
+				)
 				if name == "adopted" {
 					require.Len(t, adopted, 1)
 				} else {
@@ -139,7 +154,9 @@ func TestCompleteForgeTerminalOutcomes(t *testing.T) {
 	}
 }
 
-func forgeSpanAttrs(span sdktrace.ReadOnlySpan) map[attribute.Key]attribute.Value {
+func forgeSpanAttrs(
+	span sdktrace.ReadOnlySpan,
+) map[attribute.Key]attribute.Value {
 	attrs := make(map[attribute.Key]attribute.Value)
 	for _, attr := range span.Attributes() {
 		attrs[attr.Key] = attr.Value
@@ -151,7 +168,10 @@ func forgeSpanAttrs(span sdktrace.ReadOnlySpan) map[attribute.Key]attribute.Valu
 func TestCompleteDefaultBuilderRetainsEverySignedResult(t *testing.T) {
 	recorder := testutil.RecordSpans(t)
 	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
-	tip := ochainsync.Tip{Point: ocommon.NewPoint(1000, testHash32(0xaa)), BlockNumber: 100}
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(1000, testHash32(0xaa)),
+		BlockNumber: 100,
+	}
 	builder := newBlockContextTestBuilder(t, tip)
 	ctx, attempt := beginForgeAttempt(t.Context(), time.Now())
 	var blocks []gledger.Block
@@ -168,7 +188,11 @@ func TestCompleteDefaultBuilderRetainsEverySignedResult(t *testing.T) {
 		require.Len(t, signed, len(blocks))
 		attrs := forgeSpanAttrs(signed[len(signed)-1])
 		require.Equal(t, block.Hash().String(), attrs["block.hash"].AsString())
-		require.Equal(t, block.PrevHash().String(), attrs["block.parent"].AsString())
+		require.Equal(
+			t,
+			block.PrevHash().String(),
+			attrs["block.parent"].AsString(),
+		)
 		require.Equal(t, int64(len(raw)), attrs["block.size"].AsInt64())
 		require.True(t, attrs["forge.signing_time_known"].AsBool())
 		require.Equal(t, attempt.signedAt, signed[len(signed)-1].StartTime())

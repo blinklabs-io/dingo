@@ -323,8 +323,15 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		at := time.Now()
 		observation.AddEvent("fork.validated", trace.WithTimestamp(at))
 		for _, block := range blocks {
-			tracing.ObserveHeader(ls.lifecycleContext(), "block.fork_validated", block, at,
-				attribute.String("fork.id", observation.SpanContext().SpanID().String()),
+			tracing.ObserveHeader(
+				ls.lifecycleContext(),
+				"block.fork_validated",
+				block,
+				at,
+				attribute.String(
+					"fork.id",
+					observation.SpanContext().SpanID().String(),
+				),
 			)
 		}
 	}

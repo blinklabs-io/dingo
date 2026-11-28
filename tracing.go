@@ -112,16 +112,30 @@ func (n *Node) setupTracing(ctx context.Context) error {
 			trace.WithResource(res),
 			trace.WithSampler(trace.AlwaysSample()),
 		)
-		n.shutdownFuncs = append(n.shutdownFuncs, func(ctx context.Context) error {
-			transportErr := errors.Join(
-				traceRequestWrites(ctx, n.requestWriteRecorder, tracerProvider),
-				traceBodyReceives(ctx, n.bodyReceiveRecorder, tracerProvider),
-			)
-			if transportErr != nil {
-				completion.Invalidate()
-			}
-			return errors.Join(transportErr, completion.Finalize(ctx, tracerProvider))
-		})
+		n.shutdownFuncs = append(
+			n.shutdownFuncs,
+			func(ctx context.Context) error {
+				transportErr := errors.Join(
+					traceRequestWrites(
+						ctx,
+						n.requestWriteRecorder,
+						tracerProvider,
+					),
+					traceBodyReceives(
+						ctx,
+						n.bodyReceiveRecorder,
+						tracerProvider,
+					),
+				)
+				if transportErr != nil {
+					completion.Invalidate()
+				}
+				return errors.Join(
+					transportErr,
+					completion.Finalize(ctx, tracerProvider),
+				)
+			},
+		)
 	} else {
 		tracerProvider = newTracerProvider(
 			traceExporter,

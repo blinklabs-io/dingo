@@ -23,6 +23,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -749,7 +750,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	default:
 		mempoolTxs = b.mempool.Transactions()
 	}
-	endSnapshot(attribute.Int("mempool.snapshot_count", len(mempoolTxs)))
+	if tracing.Enabled() {
+		endSnapshot(attribute.Int("mempool.snapshot_count", len(mempoolTxs)))
+	}
 	b.logger.Debug(
 		"found transactions in mempool",
 		"component", "forging",
@@ -1164,7 +1167,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			slot,
 			selectTransactions,
 		)
-		endView(attribute.Bool("forge.phase.failed", selectErr != nil))
+		if tracing.Enabled() {
+			endView(attribute.Bool("forge.phase.failed", selectErr != nil))
+		}
 	default:
 		// No validator configured: skip ledger re-validation entirely
 		// (unchanged from before), but still run the same selection loop
@@ -1526,11 +1531,20 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	} else {
 		err = encodeAndSign(b.chainTip.Tip())
 	}
-	endSign(attribute.Bool("forge.phase.failed", err != nil))
+	if tracing.Enabled() {
+		endSign(attribute.Bool("forge.phase.failed", err != nil))
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	signed := recordSignedHeader(ctx, headerCbor, parentPoint.Hash, slot, nextBlockNumber, actualBlockBodySize)
+	signed := recordSignedHeader(
+		ctx,
+		headerCbor,
+		parentPoint.Hash,
+		slot,
+		nextBlockNumber,
+		actualBlockBodySize,
+	)
 	if signed != nil {
 		at := forgeAttemptFrom(ctx).signedAt
 		defer signed.End(trace.WithTimestamp(at))

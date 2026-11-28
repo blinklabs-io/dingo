@@ -4728,17 +4728,27 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	if tracing.Complete() {
 		_, observation := tracing.StartBlock(ctx, tracing.StageRollback,
 			"ledger.rollback.attempt", currentTip.Point.Hash, nil)
-		observation.SetAttributes(tipObservationAttrs("rollback.from", currentTip)...)
 		observation.SetAttributes(
-			attribute.String("rollback.requested.hash", hex.EncodeToString(point.Hash)),
+			tipObservationAttrs("rollback.from", currentTip)...)
+		observation.SetAttributes(
+			attribute.String(
+				"rollback.requested.hash",
+				hex.EncodeToString(point.Hash),
+			),
 			tracing.Unsigned("rollback.requested.slot", point.Slot),
-			tracing.Unsigned("ledger.rollback_generation", ls.blockfetchRollbackGeneration.Load()),
+			tracing.Unsigned(
+				"ledger.rollback_generation",
+				ls.blockfetchRollbackGeneration.Load(),
+			),
 		)
 		defer func() {
 			at := time.Now()
 			observation.SetAttributes(
 				attribute.Bool("rollback.committed", committed),
-				attribute.String("rollback.resolved.hash", hex.EncodeToString(point.Hash)),
+				attribute.String(
+					"rollback.resolved.hash",
+					hex.EncodeToString(point.Hash),
+				),
 				tracing.Unsigned("rollback.resolved.slot", point.Slot),
 			)
 			tracing.EndAt(observation, retErr, at)
@@ -9810,7 +9820,13 @@ func (ls *LedgerState) processBlocksFromSource(
 							parentEnvelope = envelopeParentFromBlock(next)
 							blocksProcessed++
 							if tracing.Complete() {
-								publishedBlocks = append(publishedBlocks, appliedBlockObservation{block: next, snapshotCovered: true})
+								publishedBlocks = append(
+									publishedBlocks,
+									appliedBlockObservation{
+										block:           next,
+										snapshotCovered: true,
+									},
+								)
 							}
 							continue
 						}
@@ -9891,7 +9907,13 @@ func (ls *LedgerState) processBlocksFromSource(
 							tracedBlocks = append(tracedBlocks, next)
 						}
 						if tracing.Complete() {
-							publishedBlocks = append(publishedBlocks, appliedBlockObservation{block: next, validated: shouldValidateBlock})
+							publishedBlocks = append(
+								publishedBlocks,
+								appliedBlockObservation{
+									block:     next,
+									validated: shouldValidateBlock,
+								},
+							)
 						}
 						// Update expected prev hash for next block in batch
 						expectedPrevHash = tmpPoint.Hash
@@ -10156,7 +10178,12 @@ func (ls *LedgerState) processBlocksFromSource(
 				publishedAt := ls.publishSnapshotsLocked()
 				publishedGeneration := ls.snapshotGeneration
 				ls.Unlock()
-				tracePublishedBlocks(ctx, publishedBlocks, publishedGeneration, publishedAt)
+				tracePublishedBlocks(
+					ctx,
+					publishedBlocks,
+					publishedGeneration,
+					publishedAt,
+				)
 				ls.publishTipEvent(ctx, pendingTip, nil)
 				if !trustedReplay {
 					ls.observeBlockAdoptions(chunkAdopted)
@@ -10301,7 +10328,10 @@ func (ls *LedgerState) ledgerProcessBlock(
 		span.SetAttributes(tracing.Uint64("block.slot", point.Slot))
 		if tracing.Complete() {
 			span.SetAttributes(
-				attribute.Bool("ledger.validation_only", forkCandidateValidationFrom(ctx)),
+				attribute.Bool(
+					"ledger.validation_only",
+					forkCandidateValidationFrom(ctx),
+				),
 				attribute.Bool("ledger.validation_enabled", shouldValidate),
 			)
 		}

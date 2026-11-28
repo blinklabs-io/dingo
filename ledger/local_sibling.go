@@ -145,10 +145,17 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 	}
 	var observation trace.Span
 	if tracing.Complete() {
-		_, observation = tracing.StartHeader(ctx, tracing.StageRollback, "ledger.local_sibling", block)
+		_, observation = tracing.StartHeader(
+			ctx,
+			tracing.StageRollback,
+			"ledger.local_sibling",
+			block,
+		)
 		defer func() {
 			at := time.Now()
-			observation.SetAttributes(attribute.Bool("selection.installed", adopted))
+			observation.SetAttributes(
+				attribute.Bool("selection.installed", adopted),
+			)
 			tracing.EndAt(observation, retErr, at)
 		}()
 	}
@@ -162,9 +169,13 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 
 	parent, incumbentTip, ok := ls.chain.TipPredecessor(ctx)
 	if observation != nil {
-		observation.SetAttributes(tipObservationAttrs("fork.old_tip", incumbentTip)...)
 		observation.SetAttributes(
-			attribute.String("fork.ancestor.hash", hex.EncodeToString(parent.Hash)),
+			tipObservationAttrs("fork.old_tip", incumbentTip)...)
+		observation.SetAttributes(
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(parent.Hash),
+			),
 			tracing.Unsigned("fork.ancestor.slot", parent.Slot),
 		)
 	}
@@ -231,7 +242,9 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 		incumbentView,
 	)
 	if observation != nil {
-		observation.SetAttributes(attribute.Bool("selection.preferred", preferred))
+		observation.SetAttributes(
+			attribute.Bool("selection.preferred", preferred),
+		)
 	}
 	if !preferred {
 		ls.config.Logger.Info(
@@ -293,12 +306,25 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 		)
 	}
 	if observation != nil {
-		tracing.ObserveHeader(ctx, "block.selected", block, time.Now(),
+		tracing.ObserveHeader(
+			ctx,
+			"block.selected",
+			block,
+			time.Now(),
 			attribute.String("selection.validation", "caller"),
-			attribute.String("fork.id", observation.SpanContext().SpanID().String()),
-			attribute.String("fork.ancestor.hash", hex.EncodeToString(parent.Hash)),
+			attribute.String(
+				"fork.id",
+				observation.SpanContext().SpanID().String(),
+			),
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(parent.Hash),
+			),
 			tracing.Unsigned("fork.ancestor.slot", parent.Slot),
-			tracing.Unsigned("ledger.rollback_generation", ls.blockfetchRollbackGeneration.Load()),
+			tracing.Unsigned(
+				"ledger.rollback_generation",
+				ls.blockfetchRollbackGeneration.Load(),
+			),
 		)
 	}
 	pending.drainChain(ls.chain)

@@ -205,9 +205,11 @@ func TestStandaloneTracingOffIsNoop(t *testing.T) {
 
 // Not t.Parallel: installs the process-wide tracing provider and configuration.
 func TestStandaloneCompleteTracingPreservesRecordingFailures(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+	server := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	)
 	t.Cleanup(server.Close)
 	stop, err := SetupStandaloneTracing(t.Context(), NewConfig(
 		WithTracingComplete(true), WithTracingEndpoint(server.URL)))
@@ -226,9 +228,19 @@ func TestCompleteTracingWiresNativeRecorders(t *testing.T) {
 		otel.SetTextMapPropagator(previousPropagator)
 		tracing.Disable()
 	})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
+		),
+	)
 	t.Cleanup(server.Close)
-	n := &Node{config: NewConfig(WithTracingComplete(true), WithTracingSampleRatio(0), WithTracingEndpoint(server.URL))}
+	n := &Node{
+		config: NewConfig(
+			WithTracingComplete(true),
+			WithTracingSampleRatio(0),
+			WithTracingEndpoint(server.URL),
+		),
+	}
 	require.Zero(t, n.config.TracingSampleRatio())
 	require.NoError(t, n.setupTracing(t.Context()))
 	_, span := otel.Tracer("test").Start(t.Context(), "complete.zero_ratio")

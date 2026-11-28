@@ -322,7 +322,9 @@ func LeiosTransactionOutputsApplied(
 		}
 	}
 	if len(inputs) == 0 {
-		return false, errors.New("fetched EB transactions produce no UTxO outputs")
+		return false, errors.New(
+			"fetched EB transactions produce no UTxO outputs",
+		)
 	}
 	result, err := query.Client.GetUTxOByTxIn(inputs)
 	if err != nil {

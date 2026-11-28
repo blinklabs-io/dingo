@@ -42,22 +42,36 @@ func startChainsyncSend(
 	if block == nil {
 		name = "block.rollback.send_call"
 	}
-	_, span := tracing.StartBlock(context.Background(), tracing.StageHeaderReceived,
-		name, point.Hash, nil,
+	_, span := tracing.StartBlock(
+		context.Background(),
+		tracing.StageHeaderReceived,
+		name,
+		point.Hash,
+		nil,
 		trace.WithAttributes(
 			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
-			tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
+			tracing.Unsigned(
+				"protocol.session",
+				tracing.ProtocolSession(ctx.Context()),
+			),
 			attribute.Bool("send.after_await", awaited),
 			tracing.Unsigned("point.slot", point.Slot),
 			attribute.String("point.hash", hex.EncodeToString(point.Hash)),
 			tracing.Unsigned("server.tip.slot", tip.Point.Slot),
 			tracing.Unsigned("server.tip.number", tip.BlockNumber),
-			attribute.String("server.tip.hash", hex.EncodeToString(tip.Point.Hash)),
-		))
+			attribute.String(
+				"server.tip.hash",
+				hex.EncodeToString(tip.Point.Hash),
+			),
+		),
+	)
 	if block != nil {
 		span.SetAttributes(
 			tracing.Unsigned("block.number", block.Number),
-			attribute.String("block.parent", hex.EncodeToString(block.PrevHash)),
+			attribute.String(
+				"block.parent",
+				hex.EncodeToString(block.PrevHash),
+			),
 		)
 	}
 	return span
@@ -80,21 +94,34 @@ type servedRangeObservation struct {
 	outcome   string
 }
 
-func observeServedRange(ctx blockfetch.CallbackContext, start, end ocommon.Point) *servedRangeObservation {
+func observeServedRange(
+	ctx blockfetch.CallbackContext,
+	start, end ocommon.Point,
+) *servedRangeObservation {
 	if !tracing.Complete() {
 		return nil
 	}
 	attrs := make([]attribute.KeyValue, 0, 7)
-	attrs = append(attrs,
+	attrs = append(
+		attrs,
 		attribute.String("peer.connection_id", ctx.ConnectionId.String()),
-		tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
+		tracing.Unsigned(
+			"protocol.session",
+			tracing.ProtocolSession(ctx.Context()),
+		),
 		tracing.Unsigned("range.start.slot", start.Slot),
 		attribute.String("range.start.hash", hex.EncodeToString(start.Hash)),
 		tracing.Unsigned("range.end.slot", end.Slot),
 		attribute.String("range.end.hash", hex.EncodeToString(end.Hash)),
 	)
-	spanCtx, span := tracing.Start(context.Background(), "blockfetch.range.served", attrs...)
-	attrs = append(attrs, attribute.String("range.id", span.SpanContext().SpanID().String()))
+	spanCtx, span := tracing.Start(
+		context.Background(),
+		"blockfetch.range.served",
+		attrs...)
+	attrs = append(
+		attrs,
+		attribute.String("range.id", span.SpanContext().SpanID().String()),
+	)
 	span.SetAttributes(attrs[len(attrs)-1])
 	return &servedRangeObservation{ctx: spanCtx, span: span, attrs: attrs}
 }
@@ -124,8 +151,14 @@ func (r *servedRangeObservation) finish(err error) {
 }
 
 func (r *servedRangeObservation) beginBody(block models.Block) trace.Span {
-	_, span := tracing.StartBlock(r.ctx, tracing.StageBodyReceived,
-		"block.body.send_call", block.Hash, nil, trace.WithAttributes(r.attrs...))
+	_, span := tracing.StartBlock(
+		r.ctx,
+		tracing.StageBodyReceived,
+		"block.body.send_call",
+		block.Hash,
+		nil,
+		trace.WithAttributes(r.attrs...),
+	)
 	span.SetAttributes(
 		tracing.Unsigned("block.slot", block.Slot),
 		tracing.Unsigned("block.number", block.Number),

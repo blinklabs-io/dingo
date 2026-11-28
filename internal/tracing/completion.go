@@ -67,7 +67,10 @@ func (c *Completion) OnStart(ctx context.Context, span sdktrace.ReadWriteSpan) {
 	}
 	span.SetAttributes(
 		attribute.String("observation.source", c.source),
-		attribute.String("observation.sequence", strconv.FormatUint(sequence, 10)),
+		attribute.String(
+			"observation.sequence",
+			strconv.FormatUint(sequence, 10),
+		),
 	)
 	c.batch.OnStart(ctx, span)
 }
@@ -121,23 +124,42 @@ func (c *Completion) Finalize(
 			trace.WithAttributes(
 				attribute.Bool("observation.complete", complete),
 				Unsigned("observation.recording_failures", c.invalid.Load()),
-				attribute.String("observation.started", strconv.FormatUint(started, 10)),
-				attribute.String("observation.ended", strconv.FormatUint(ended, 10)),
-				attribute.String("observation.exported", strconv.FormatUint(exported, 10)),
-				attribute.String("observation.export_failures", strconv.FormatUint(failures, 10)),
-				attribute.String("observation.truncated", strconv.FormatUint(truncated, 10)),
+				attribute.String(
+					"observation.started",
+					strconv.FormatUint(started, 10),
+				),
+				attribute.String(
+					"observation.ended",
+					strconv.FormatUint(ended, 10),
+				),
+				attribute.String(
+					"observation.exported",
+					strconv.FormatUint(exported, 10),
+				),
+				attribute.String(
+					"observation.export_failures",
+					strconv.FormatUint(failures, 10),
+				),
+				attribute.String(
+					"observation.truncated",
+					strconv.FormatUint(truncated, 10),
+				),
 			),
 		)
 		span.End()
 		shutdownErr := provider.Shutdown(ctx)
 		if !complete || !c.finalized.Load() || c.started.Load() != started || c.ended.Load() != ended ||
 			c.exported.Load() != exported || c.failures.Load() != failures ||
-			c.truncated.Load() != truncated || c.invalid.Load() != invalid ||
+			c.truncated.Load() != truncated ||
+			c.invalid.Load() != invalid ||
 			incompleteObservations() != nativeFailures {
 			c.finishErr = fmt.Errorf(
 				"incomplete trace recording: started=%d ended=%d exported=%d export_failures=%d truncated=%d",
-				c.started.Load(), c.ended.Load(), c.exported.Load(),
-				c.failures.Load(), c.truncated.Load(),
+				c.started.Load(),
+				c.ended.Load(),
+				c.exported.Load(),
+				c.failures.Load(),
+				c.truncated.Load(),
 			)
 		}
 		c.finishErr = errors.Join(c.finishErr, flushErr, shutdownErr)

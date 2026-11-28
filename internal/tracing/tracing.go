@@ -44,6 +44,22 @@ func Start(
 	)
 }
 
+// StartAt starts a span at a previously captured native boundary.
+func StartAt(
+	ctx context.Context,
+	name string,
+	at time.Time,
+	attrs ...attribute.KeyValue,
+) (context.Context, trace.Span) {
+	//nolint:spancheck // the caller ends the returned span
+	return otel.Tracer(Name).Start(
+		ctx,
+		name,
+		trace.WithTimestamp(at),
+		trace.WithAttributes(attrs...),
+	)
+}
+
 // End ends span, marking it failed when err is non-nil.
 func End(span trace.Span, err error) {
 	if err != nil {

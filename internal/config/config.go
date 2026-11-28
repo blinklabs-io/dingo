@@ -988,9 +988,9 @@ type Config struct {
 	Tracing bool `yaml:"tracing"                                      envconfig:"DINGO_TRACING_ENABLED"`
 	// TracingComplete enables unsampled lifecycle observations, including
 	// catch-up, with sequence counts and a shutdown finalization record.
-	TracingComplete bool `yaml:"tracingComplete" envconfig:"DINGO_TRACING_COMPLETE"`
+	TracingComplete bool `yaml:"tracingComplete"                              envconfig:"DINGO_TRACING_COMPLETE"`
 	// TracingTransportCapacity bounds retained request-write records per run.
-	TracingTransportCapacity int `yaml:"tracingTransportCapacity" envconfig:"DINGO_TRACING_TRANSPORT_CAPACITY"`
+	TracingTransportCapacity int `yaml:"tracingTransportCapacity"                     envconfig:"DINGO_TRACING_TRANSPORT_CAPACITY"`
 	// TracingEndpoint is the OTLP HTTP collector URL (for example
 	// http://localhost:4318). Setting it enables tracing; empty leaves tracing
 	// to Tracing and the destination to the OTEL_EXPORTER_OTLP_* env vars.

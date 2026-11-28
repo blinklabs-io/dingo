@@ -4827,13 +4827,22 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 	var decodeSpan trace.Span
 	decodeOutcome := o.recordHeaderDecodeCacheOutcome
 	if tracing.Complete() {
-		_, decodeSpan = tracing.Start(context.Background(), "block.header.decode",
+		_, decodeSpan = tracing.StartAt(
+			context.Background(),
+			"block.header.decode",
+			arrivalTime,
 			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
 			attribute.Int("header.size", len(blockData)),
 			tracing.Unsigned("block.type", uint64(blockType)),
-			tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
+			tracing.Unsigned(
+				"protocol.session",
+				tracing.ProtocolSession(ctx.Context()),
+			),
 		)
-		decodeSpan.AddEvent("header.raw_received", trace.WithTimestamp(arrivalTime))
+		decodeSpan.AddEvent(
+			"header.raw_received",
+			trace.WithTimestamp(arrivalTime),
+		)
 		span := decodeSpan
 		decodeOutcome = func(decoded bool) {
 			span.SetAttributes(attribute.Bool("decode.executed", decoded))
@@ -4857,8 +4866,13 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 	)
 	if decodeSpan != nil {
 		decodedAt := time.Now()
-		if header != nil {
-			decodeSpan.SetAttributes(attribute.String("block.hash", hex.EncodeToString(header.Hash().Bytes())))
+		if err == nil && header != nil {
+			decodeSpan.SetAttributes(
+				attribute.String(
+					"block.hash",
+					hex.EncodeToString(header.Hash().Bytes()),
+				),
+			)
 		}
 		decodeErr := err
 		if header == nil && decodeErr == nil {

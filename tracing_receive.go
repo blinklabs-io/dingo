@@ -31,7 +31,11 @@ import (
 
 // Connection shutdown must join the protocol writers before their snapshots
 // are copied; exporter backpressure belongs only on this finalization path.
-func traceBodyReceives(ctx context.Context, recorder *blockfetch.ReceiveRecorder, provider *sdktrace.TracerProvider) error {
+func traceBodyReceives(
+	ctx context.Context,
+	recorder *blockfetch.ReceiveRecorder,
+	provider *sdktrace.TracerProvider,
+) error {
 	records := recorder.Snapshot()
 	tracer := provider.Tracer(tracing.Name)
 	var incomplete, unhandled, failures, frames uint64
@@ -77,7 +81,10 @@ func traceBodyReceives(ctx context.Context, recorder *blockfetch.ReceiveRecorder
 			attribute.Bool("receive.frame.complete", record.FrameComplete),
 			attribute.Int("receive.message_type", int(record.MessageType)),
 			attribute.Int("receive.encoded_size", record.EncodedBytes),
-			attribute.String("receive.encoded_sha256", hex.EncodeToString(record.EncodedHash[:])),
+			attribute.String(
+				"receive.encoded_sha256",
+				hex.EncodeToString(record.EncodedHash[:]),
+			),
 			attribute.Int("block.size", record.BlockBytes),
 			tracing.Unsigned("block.type", uint64(record.BlockType)),
 			attribute.Bool("receive.has_block_type", record.HasBlockType),
@@ -92,13 +99,31 @@ func traceBodyReceives(ctx context.Context, recorder *blockfetch.ReceiveRecorder
 			attribute.Bool("observation.lost", record.Lost),
 			attribute.Bool("observation.incomplete", missing),
 		}
-		attrs = append(attrs, receivePointAttributes("request.start", record.Start)...)
-		attrs = append(attrs, receivePointAttributes("request.end", record.End)...)
+		attrs = append(
+			attrs,
+			receivePointAttributes("request.start", record.Start)...)
+		attrs = append(
+			attrs,
+			receivePointAttributes("request.end", record.End)...)
 		if record.HasPoint {
-			attrs = append(attrs, receivePointAttributes("block", record.Point)...)
-			attrs = append(attrs, attribute.String("block.parent", hex.EncodeToString(record.ParentHash[:])))
+			attrs = append(
+				attrs,
+				receivePointAttributes("block", record.Point)...)
+			attrs = append(
+				attrs,
+				attribute.String(
+					"block.parent",
+					hex.EncodeToString(record.ParentHash[:]),
+				),
+			)
 		}
-		_, span := tracer.Start(ctx, name, trace.WithNewRoot(), trace.WithTimestamp(record.ReceivedAt), trace.WithAttributes(attrs...))
+		_, span := tracer.Start(
+			ctx,
+			name,
+			trace.WithNewRoot(),
+			trace.WithTimestamp(record.ReceivedAt),
+			trace.WithAttributes(attrs...),
+		)
 		for _, event := range []struct {
 			name string
 			at   time.Time
@@ -125,26 +150,45 @@ func traceBodyReceives(ctx context.Context, recorder *blockfetch.ReceiveRecorder
 	}
 	rejected, lost := recorder.Rejected(), recorder.Lost()
 	complete := incomplete == 0 && rejected == 0 && lost == 0 && flushErr == nil
-	_, summary := tracer.Start(ctx, "blockfetch.receive.finalize", trace.WithNewRoot(), trace.WithAttributes(
-		attribute.Bool("observation.complete", complete),
-		attribute.Int("receive.records", len(records)),
-		tracing.Unsigned("receive.frames", frames),
-		tracing.Unsigned("receive.unhandled", unhandled),
-		tracing.Unsigned("receive.failures", failures),
-		tracing.Unsigned("receive.incomplete", incomplete),
-		tracing.Unsigned("receive.rejected", rejected),
-		tracing.Unsigned("receive.lost", lost),
-	))
+	_, summary := tracer.Start(
+		ctx,
+		"blockfetch.receive.finalize",
+		trace.WithNewRoot(),
+		trace.WithAttributes(
+			attribute.Bool("observation.complete", complete),
+			attribute.Int("receive.records", len(records)),
+			tracing.Unsigned("receive.frames", frames),
+			tracing.Unsigned("receive.unhandled", unhandled),
+			tracing.Unsigned("receive.failures", failures),
+			tracing.Unsigned("receive.incomplete", incomplete),
+			tracing.Unsigned("receive.rejected", rejected),
+			tracing.Unsigned("receive.lost", lost),
+		),
+	)
 	summary.End()
 	if !complete {
-		return errors.Join(flushErr, fmt.Errorf("incomplete receive recording: incomplete=%d rejected=%d lost=%d", incomplete, rejected, lost))
+		return errors.Join(
+			flushErr,
+			fmt.Errorf(
+				"incomplete receive recording: incomplete=%d rejected=%d lost=%d",
+				incomplete,
+				rejected,
+				lost,
+			),
+		)
 	}
 	return nil
 }
 
-func receivePointAttributes(prefix string, point muxer.WritePoint) []attribute.KeyValue {
+func receivePointAttributes(
+	prefix string,
+	point muxer.WritePoint,
+) []attribute.KeyValue {
 	return []attribute.KeyValue{
 		tracing.Unsigned(prefix+".slot", point.Slot),
-		attribute.String(prefix+".hash", hex.EncodeToString(point.Hash[:point.HashLength])),
+		attribute.String(
+			prefix+".hash",
+			hex.EncodeToString(point.Hash[:point.HashLength]),
+		),
 	}
 }

@@ -32,7 +32,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func tipObservationAttrs(prefix string, tip ochainsync.Tip) []attribute.KeyValue {
+func tipObservationAttrs(
+	prefix string,
+	tip ochainsync.Tip,
+) []attribute.KeyValue {
 	return []attribute.KeyValue{
 		attribute.String(prefix+".hash", hex.EncodeToString(tip.Point.Hash)),
 		tracing.Unsigned(prefix+".slot", tip.Point.Slot),
@@ -40,24 +43,43 @@ func tipObservationAttrs(prefix string, tip ochainsync.Tip) []attribute.KeyValue
 	}
 }
 
-func (ls *LedgerState) tracePublishedView(previous *tipSnapshot, contextGeneration uint64, at time.Time) {
+func (ls *LedgerState) tracePublishedView(
+	previous *tipSnapshot,
+	contextGeneration uint64,
+	at time.Time,
+) {
 	var oldTip ochainsync.Tip
 	var previousGeneration uint64
 	if previous != nil {
 		oldTip = previous.currentTip
 		previousGeneration = previous.generation
 	}
-	_, span := tracing.StartBlock(context.Background(), tracing.StageCommit,
-		"ledger.view.published", ls.currentTip.Point.Hash, nil, trace.WithTimestamp(at))
+	_, span := tracing.StartBlock(
+		context.Background(),
+		tracing.StageCommit,
+		"ledger.view.published",
+		ls.currentTip.Point.Hash,
+		nil,
+		trace.WithTimestamp(at),
+	)
 	span.SetAttributes(tipObservationAttrs("ledger.old_tip", oldTip)...)
 	span.SetAttributes(tipObservationAttrs("ledger.new_tip", ls.currentTip)...)
 	span.SetAttributes(
 		tracing.Unsigned("ledger.previous_generation", previousGeneration),
 		tracing.Unsigned("ledger.snapshot_generation", ls.snapshotGeneration),
 		tracing.Unsigned("ledger.context_generation", contextGeneration),
-		tracing.Unsigned("ledger.rollback_generation", ls.blockfetchRollbackGeneration.Load()),
-		tracing.Unsigned("ledger.chain_generation", ls.chainRollbackGeneration.Load()),
-		attribute.Bool("ledger.tip_changed", !sameChainTip(oldTip, ls.currentTip)),
+		tracing.Unsigned(
+			"ledger.rollback_generation",
+			ls.blockfetchRollbackGeneration.Load(),
+		),
+		tracing.Unsigned(
+			"ledger.chain_generation",
+			ls.chainRollbackGeneration.Load(),
+		),
+		attribute.Bool(
+			"ledger.tip_changed",
+			!sameChainTip(oldTip, ls.currentTip),
+		),
 	)
 	span.End(trace.WithTimestamp(at))
 }
@@ -68,7 +90,12 @@ type appliedBlockObservation struct {
 	snapshotCovered bool
 }
 
-func tracePublishedBlocks(ctx context.Context, blocks []appliedBlockObservation, generation uint64, at time.Time) {
+func tracePublishedBlocks(
+	ctx context.Context,
+	blocks []appliedBlockObservation,
+	generation uint64,
+	at time.Time,
+) {
 	if !tracing.Complete() {
 		return
 	}
@@ -83,7 +110,9 @@ func tracePublishedBlocks(ctx context.Context, blocks []appliedBlockObservation,
 	}
 }
 
-func (ls *LedgerState) beginForkObservation(candidate *forkCandidate) trace.Span {
+func (ls *LedgerState) beginForkObservation(
+	candidate *forkCandidate,
+) trace.Span {
 	if !tracing.Complete() {
 		return nil
 	}
@@ -94,31 +123,68 @@ func (ls *LedgerState) beginForkObservation(candidate *forkCandidate) trace.Span
 	_, span := tracing.StartBlock(ls.lifecycleContext(), tracing.StageRollback,
 		"ledger.fork.candidate", tip.Hash, nil,
 		trace.WithAttributes(
-			attribute.String("peer.connection_id", candidate.connection.String()),
+			attribute.String(
+				"peer.connection_id",
+				candidate.connection.String(),
+			),
 			tracing.Unsigned("request.id", candidate.requestID),
-			attribute.String("fork.ancestor.hash", hex.EncodeToString(candidate.ancestor.Hash)),
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(candidate.ancestor.Hash),
+			),
 			tracing.Unsigned("fork.ancestor.slot", candidate.ancestor.Slot),
 			tracing.Unsigned("fork.header_generation", candidate.generation),
-			tracing.Unsigned("ledger.rollback_generation", ls.blockfetchRollbackGeneration.Load()),
+			tracing.Unsigned(
+				"ledger.rollback_generation",
+				ls.blockfetchRollbackGeneration.Load(),
+			),
 			attribute.Int("fork.blocks", len(candidate.blocks)),
 		))
-	span.SetAttributes(tipObservationAttrs("fork.old_tip", candidate.localTip)...)
+	span.SetAttributes(
+		tipObservationAttrs("fork.old_tip", candidate.localTip)...)
 	return span
 }
 
-func (ls *LedgerState) traceForkInstalled(candidate *forkCandidate, blocks []ledger.Block, observation trace.Span) {
+func (ls *LedgerState) traceForkInstalled(
+	candidate *forkCandidate,
+	blocks []ledger.Block,
+	observation trace.Span,
+) {
 	at := time.Now()
 	newTip := ls.chain.Tip()
 	attrs := tipObservationAttrs("fork.new_tip", newTip)
-	attrs = append(attrs, tracing.Unsigned("ledger.rollback_generation", ls.blockfetchRollbackGeneration.Load()),
-		tracing.Unsigned("ledger.chain_generation", ls.chainRollbackGeneration.Load()))
-	observation.AddEvent("fork.installed", trace.WithTimestamp(at), trace.WithAttributes(attrs...))
+	attrs = append(
+		attrs,
+		tracing.Unsigned(
+			"ledger.rollback_generation",
+			ls.blockfetchRollbackGeneration.Load(),
+		),
+		tracing.Unsigned(
+			"ledger.chain_generation",
+			ls.chainRollbackGeneration.Load(),
+		),
+	)
+	observation.AddEvent(
+		"fork.installed",
+		trace.WithTimestamp(at),
+		trace.WithAttributes(attrs...),
+	)
 	for i, block := range blocks {
-		tracing.ObserveHeader(ls.lifecycleContext(), "block.selected", block, at,
-			attribute.String("fork.id", observation.SpanContext().SpanID().String()),
+		tracing.ObserveHeader(
+			ls.lifecycleContext(),
+			"block.selected",
+			block,
+			at,
+			attribute.String(
+				"fork.id",
+				observation.SpanContext().SpanID().String(),
+			),
 			attribute.String("selection.validation", "ledger"),
 			attribute.Int("fork.index", i),
-			attribute.String("fork.ancestor.hash", hex.EncodeToString(candidate.ancestor.Hash)),
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(candidate.ancestor.Hash),
+			),
 			tracing.Unsigned("fork.ancestor.slot", candidate.ancestor.Slot),
 		)
 	}
@@ -178,7 +244,10 @@ func traceRollback(
 				span.SetAttributes(
 					tracing.Unsigned("block.slot", block.Slot),
 					tracing.Unsigned("block.number", block.Number),
-					attribute.String("block.parent", hex.EncodeToString(block.PrevHash)),
+					attribute.String(
+						"block.parent",
+						hex.EncodeToString(block.PrevHash),
+					),
 				)
 			}
 		}

@@ -158,10 +158,17 @@ type forgeAttempt struct {
 	adopted       bool
 }
 
+//
 //nolint:spancheck // the returned attempt owns the span; callers defer finish
-func beginForgeAttempt(ctx context.Context, start time.Time) (context.Context, *forgeAttempt) {
-	ctx, span := otel.Tracer(tracing.Name).Start(ctx, "block.forge.attempt", trace.WithTimestamp(start))
-	span.SetAttributes(attribute.String("forge.attempt", span.SpanContext().SpanID().String()))
+func beginForgeAttempt(
+	ctx context.Context,
+	start time.Time,
+) (context.Context, *forgeAttempt) {
+	ctx, span := otel.Tracer(tracing.Name).
+		Start(ctx, "block.forge.attempt", trace.WithTimestamp(start))
+	span.SetAttributes(
+		attribute.String("forge.attempt", span.SpanContext().SpanID().String()),
+	)
 	a := &forgeAttempt{span: span, start: start}
 	ctx = context.WithValue(ctx, forgeAttemptKey{}, a)
 	ctx = context.WithValue(ctx, forgeTraceKey{}, &forgeTrace{active: -1})
@@ -217,7 +224,12 @@ func forgeAttemptFrom(ctx context.Context) *forgeAttempt {
 	return a
 }
 
-func recordSignedCandidate(ctx context.Context, block ledger.Block, size int, at time.Time) {
+func recordSignedCandidate(
+	ctx context.Context,
+	block ledger.Block,
+	size int,
+	at time.Time,
+) {
 	a := forgeAttemptFrom(ctx)
 	if a == nil {
 		return
@@ -228,26 +240,49 @@ func recordSignedCandidate(ctx context.Context, block ledger.Block, size int, at
 	if !knownSigningTime {
 		at = time.Now()
 	}
-	a.span.SetAttributes(attribute.String("block.hash", hex.EncodeToString(hash.Bytes())))
-	tracing.ObserveHeader(ctx, "block.forge.signed", block, at,
-		attribute.String("forge.attempt", a.span.SpanContext().SpanID().String()),
+	a.span.SetAttributes(
+		attribute.String("block.hash", hex.EncodeToString(hash.Bytes())),
+	)
+	tracing.ObserveHeader(
+		ctx,
+		"block.forge.signed",
+		block,
+		at,
+		attribute.String(
+			"forge.attempt",
+			a.span.SpanContext().SpanID().String(),
+		),
 		tracing.Unsigned("forge.candidate", a.signedCount),
 		attribute.Int("block.size", size),
 		attribute.Bool("forge.signing_time_known", knownSigningTime),
 	)
 }
 
-func recordSignedHeader(ctx context.Context, header []byte, parent []byte, slot, number, bodySize uint64) trace.Span {
+func recordSignedHeader(
+	ctx context.Context,
+	header []byte,
+	parent []byte,
+	slot, number, bodySize uint64,
+) trace.Span {
 	a := forgeAttemptFrom(ctx)
 	if a == nil {
 		return nil
 	}
 	a.signedCount++
 	hash := lcommon.Blake2b256Hash(header)
-	_, span := tracing.StartBlock(ctx, tracing.StageForge, "block.forge.signed", hash.Bytes(), nil,
-		trace.WithTimestamp(a.signedAt))
+	_, span := tracing.StartBlock(
+		ctx,
+		tracing.StageForge,
+		"block.forge.signed",
+		hash.Bytes(),
+		nil,
+		trace.WithTimestamp(a.signedAt),
+	)
 	span.SetAttributes(
-		attribute.String("forge.attempt", a.span.SpanContext().SpanID().String()),
+		attribute.String(
+			"forge.attempt",
+			a.span.SpanContext().SpanID().String(),
+		),
 		tracing.Unsigned("forge.candidate", a.signedCount),
 		attribute.Bool("forge.signing_time_known", true),
 		attribute.String("block.parent", hex.EncodeToString(parent)),
@@ -256,7 +291,9 @@ func recordSignedHeader(ctx context.Context, header []byte, parent []byte, slot,
 		attribute.Int("block.header_size", len(header)),
 		tracing.Unsigned("block.body_size", bodySize),
 	)
-	a.span.SetAttributes(attribute.String("block.hash", hex.EncodeToString(hash.Bytes())))
+	a.span.SetAttributes(
+		attribute.String("block.hash", hex.EncodeToString(hash.Bytes())),
+	)
 	return span
 }
 

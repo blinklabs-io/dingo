@@ -253,10 +253,16 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 		blockfetch.WithBlockTimeout(60 * time.Second),
 	}
 	if o.config.RequestWriteRecorder != nil {
-		opts = append(opts, blockfetch.WithWriteRecorder(o.config.RequestWriteRecorder))
+		opts = append(
+			opts,
+			blockfetch.WithWriteRecorder(o.config.RequestWriteRecorder),
+		)
 	}
 	if o.config.BodyReceiveRecorder != nil {
-		opts = append(opts, blockfetch.WithReceiveRecorder(o.config.BodyReceiveRecorder))
+		opts = append(
+			opts,
+			blockfetch.WithReceiveRecorder(o.config.BodyReceiveRecorder),
+		)
 	}
 	return opts
 }
@@ -338,21 +344,33 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 		if ctx.Client != nil {
 			writeSession = ctx.Client.WriteObservationSession()
 		}
-		if writeSession == 0 || ctx.RequestId == 0 || ctx.ReceiveObservationID == 0 || ctx.ReceivedAt.IsZero() {
+		if writeSession == 0 || ctx.RequestId == 0 ||
+			ctx.ReceiveObservationID == 0 ||
+			ctx.ReceivedAt.IsZero() {
 			tracing.MarkIncomplete()
 		}
 		observationAttrs = []attribute.KeyValue{
 			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
 			tracing.Unsigned("peer.session", writeSession),
-			tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
+			tracing.Unsigned(
+				"protocol.session",
+				tracing.ProtocolSession(ctx.Context()),
+			),
 			tracing.Unsigned("request.id", ctx.RequestId),
 			tracing.Unsigned("receive.id", ctx.ReceiveObservationID),
 			attribute.Int("block.size", len(blockData)),
 			tracing.Unsigned("block.type", uint64(blockType)),
 		}
-		_, decodeSpan = tracing.Start(context.Background(), "block.body.decode", observationAttrs...)
+		_, decodeSpan = tracing.StartAt(
+			context.Background(),
+			"block.body.decode",
+			received,
+			observationAttrs...)
 		if !ctx.ReceivedAt.IsZero() {
-			decodeSpan.AddEvent("body.raw_received", trace.WithTimestamp(ctx.ReceivedAt))
+			decodeSpan.AddEvent(
+				"body.raw_received",
+				trace.WithTimestamp(ctx.ReceivedAt),
+			)
 		}
 		decodeSpan.AddEvent("consumer.entered", trace.WithTimestamp(received))
 		span := decodeSpan
@@ -386,16 +404,30 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 	)
 	if decodeSpan != nil {
 		decodedAt := time.Now()
-		if block != nil {
-			decodeSpan.SetAttributes(attribute.String("block.hash", hex.EncodeToString(block.Hash().Bytes())))
+		if err == nil && block != nil {
+			decodeSpan.SetAttributes(
+				attribute.String(
+					"block.hash",
+					hex.EncodeToString(block.Hash().Bytes()),
+				),
+			)
 		}
 		decodeErr := err
 		if block == nil && decodeErr == nil {
 			decodeErr = errors.New("decoded nil block with no error")
 		}
-		tracing.EndAt(decodeSpan, decodeErr, received.Add(decodedAt.Sub(received)))
+		tracing.EndAt(
+			decodeSpan,
+			decodeErr,
+			received.Add(decodedAt.Sub(received)),
+		)
 		if decodeErr == nil && block != nil {
-			tracing.ObserveHeader(context.Background(), "block.body.decoded", block, decodedAt, observationAttrs...)
+			tracing.ObserveHeader(
+				context.Background(),
+				"block.body.decoded",
+				block,
+				decodedAt,
+				observationAttrs...)
 		}
 	}
 	if err != nil {
