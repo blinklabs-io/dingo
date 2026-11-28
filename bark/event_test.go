@@ -17,6 +17,7 @@ package bark
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -520,6 +521,56 @@ func TestEventSubscribeReleasesStalledConnection(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 			tc.release(t, f)
 			waitActive(t, f, 0)
+		})
+	}
+}
+
+// A batch that begin rejects is never sent, so it must not stay marked in
+// flight: the watcher would otherwise end the stream, or close a healthy
+// connection, for a send that does not exist.
+func TestEventSendGuardBeginClearsRejectedBatch(t *testing.T) {
+	t.Parallel()
+
+	errLagged := errors.New("lagged")
+	for _, tc := range []struct {
+		name   string
+		reject func(*eventHub)
+		want   func(*testing.T, error)
+	}{
+		{
+			name: "lagged",
+			reject: func(h *eventHub) {
+				for range 200 {
+					h.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
+				}
+			},
+			want: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, errLagged)
+			},
+		},
+		{
+			name:   "closing",
+			reject: func(h *eventHub) { h.close() },
+			want: func(t *testing.T, err error) {
+				require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newEventFixture(
+				t,
+				func(c *BarkConfig) { c.EventBufferSize = 64 },
+				false,
+			)
+			g := f.hub.guardSends(t.Context())
+			defer g.stop()
+			tc.reject(f.hub)
+			tc.want(t, g.begin(0, func() error { return errLagged }))
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			require.Zero(t, g.sending)
 		})
 	}
 }
