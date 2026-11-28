@@ -31,7 +31,7 @@ import (
 func stopMySQLIdentitySwapAfterRename(t *testing.T) *assetSplitEngine {
 	t.Helper()
 	// Not t.Parallel: the MySQL engine fixtures create a fixed database name.
-	e := newMySQLAssetSplitEngine(t)
+	e := newMySQLAssetSplitEngine(t, "dingo_v73_split")
 	e.run(t, e.registry[:identityMigrationVersion-1])
 	seedMySQLIdentityUpgradeRows(t, e)
 	require.NoError(
