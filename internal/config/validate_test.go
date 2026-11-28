@@ -2620,3 +2620,14 @@ func TestValidateRefusesMithrilSnapshotRestoreInAPIMode(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateRefusesOneShotMithrilSyncWithExpiredAPIHistory(t *testing.T) {
+	t.Parallel()
+	cfg := validTestConfig()
+	cfg.StorageMode = storageModeAPI
+	cfg.Mithril.Enabled = false
+	cfg.HistoryExpiry.Enabled = true
+	require.ErrorContains(
+		t, cfg.validate(RunModeSync, minUnprivilegedPort), "historyExpiry",
+	)
+}
