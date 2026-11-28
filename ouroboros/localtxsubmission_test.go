@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/mempool"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/connection"
@@ -532,7 +533,7 @@ func TestLocalTxSubmissionConnection_EncodeErrorClosesPeer(t *testing.T) {
 		gouroboros.WithLogger(logger),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close(context.Background()) })
 
 	var serverConn *gouroboros.Connection
 	select {
@@ -542,7 +543,7 @@ func TestLocalTxSubmissionConnection_EncodeErrorClosesPeer(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for server connection setup")
 	}
-	t.Cleanup(func() { _ = serverConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close(context.Background()) })
 
 	// The server's rejection cannot be encoded for Babbage. A real connection
 	// must close as a consequence of that protocol error, allowing the client's
@@ -655,6 +656,35 @@ func localTxSubmissionTestMsg(raw []byte) olocaltxsubmission.MsgSubmitTxTransact
 		EraId: uint16(gledger.EraIdConway),
 		Raw:   cbor.Tag{Number: 24, Content: raw},
 	}
+}
+
+type recordingChainMempool struct {
+	added chan sdkchain.Tx
+}
+
+func (m *recordingChainMempool) AddTx(_ context.Context, tx sdkchain.Tx) error {
+	m.added <- tx
+	return nil
+}
+
+func (*recordingChainMempool) RemoveTx(string) {}
+
+func TestLocalTxSubmissionUsesChainMempoolRole(t *testing.T) {
+	t.Parallel()
+
+	role := &recordingChainMempool{added: make(chan sdkchain.Tx, 1)}
+	o := newOuroboros(OuroborosConfig{ChainMempool: role})
+	raw := []byte{0x80}
+
+	require.NoError(t, o.localtxsubmissionServerSubmitTx(
+		localTxSubmissionTestCtx(),
+		localTxSubmissionTestMsg(raw),
+	))
+	tx := testutil.RequireReceive(t, role.added, time.Second, "transaction admission")
+	assert.Equal(t, uint(gledger.EraIdConway), tx.View().Type)
+	encoded, err := tx.Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, raw, encoded)
 }
 
 // TestLocalTxSubmissionServerSubmitTx_AcceptsValidTransaction proves a valid
@@ -782,7 +812,7 @@ func TestLocalTxSubmissionServerSubmitTx_CancelsOnConnectionClose(
 
 	o := newOuroboros(OuroborosConfig{})
 	pool := newBlockingLocalTxMempool()
-	o.mempool = pool
+	setTestMempool(t, o, pool)
 	connDone := make(chan struct{})
 	o.localTxSubmissionConnDoneFunc = func(
 		connection.ConnectionId,
@@ -835,7 +865,7 @@ func TestLocalTxSubmissionProtocol_UnregisteredConnCloseCancels(
 	})
 	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	pool := newBlockingLocalTxMempool()
-	o.mempool = pool
+	setTestMempool(t, o, pool)
 	t.Cleanup(func() { close(pool.release) })
 	conn := newNtCTestClientConn(
 		t,
@@ -855,7 +885,7 @@ func TestLocalTxSubmissionProtocol_UnregisteredConnCloseCancels(
 	)
 	require.NoError(t, valCtx.Err())
 
-	require.NoError(t, conn.Close())
+	require.NoError(t, conn.Close(context.Background()))
 
 	select {
 	case <-valCtx.Done():

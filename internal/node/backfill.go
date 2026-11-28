@@ -201,6 +201,12 @@ type Backfill struct {
 	// always call the setter explicitly rather than assuming the default is
 	// safe for a new call site.
 	delegatorInactivityEnabled bool
+	// delegatorInactivity is the CIP-0163 window in epochs, used when
+	// IndexBlocks renews the expirations of witnessed accounts.
+	delegatorInactivity uint64
+	// witnessed collects the accounts the blocks of one IndexBlocks call
+	// witness; it is nil outside that call.
+	witnessed *witnessedAccounts
 
 	onProgress func(BackfillProgress)
 
@@ -208,9 +214,6 @@ type Backfill struct {
 	// the chain position it continues from; indexBatches counts the batches
 	// written since.
 	indexPrimed bool
-	// rollbackFloor is the Mithril anchor slot RollbackTo keeps rows at or
-	// below; zero when the IndexerDB has no anchor.
-	rollbackFloor uint64
 	// indexChainStart marks that the next block indexed is the first of the
 	// chain, which the ledger records as a nonce checkpoint although no epoch
 	// boundary precedes it.
@@ -272,6 +275,12 @@ func (b *Backfill) SetDelegatorInactivityEnabled(enabled bool) {
 // recovery.
 func (b *Backfill) SetFreshDatabaseBootstrap(enabled bool) {
 	b.freshDatabaseBootstrap = enabled
+}
+
+// SetDelegatorInactivityWindow sets the CIP-0163 inactivity window in epochs
+// IndexBlocks renews witnessed accounts' expirations by.
+func (b *Backfill) SetDelegatorInactivityWindow(epochs uint64) {
+	b.delegatorInactivity = epochs
 }
 
 // SetBatchSize overrides the number of processed blocks accumulated before
@@ -1622,6 +1631,7 @@ func (b *Backfill) processBlockTxsBatched(
 		levels := dledger.TransactionLevelsForApply(tx)
 		childCount := uint64(len(levels)) - 1
 		storageBaseIndex := uint64(txIndex) + storageIndexOffset
+		b.noteWitnessed(epochId, levels)
 		storageParentIndex := storageBaseIndex + childCount
 		if storageParentIndex > math.MaxUint32 {
 			return fmt.Errorf(
@@ -1668,6 +1678,17 @@ func (b *Backfill) processBlockTxsBatched(
 			if stats != nil {
 				stats.SetTransactionBatched += time.Since(setTxStart)
 			}
+			if err := b.creditDirectDeposits(
+				ctx, level, point.Slot, txn,
+			); err != nil {
+				return fmt.Errorf(
+					"direct deposits at slot %d tx %d body %d: %w",
+					point.Slot,
+					txIndex,
+					levelIndex,
+					err,
+				)
+			}
 			if err := b.processBlockGovernanceLevel(
 				ctx,
 				level,
@@ -1706,6 +1727,30 @@ func (b *Backfill) processBlockTxsBatched(
 		}
 	}
 	return nil
+}
+
+// creditDirectDeposits credits the reward accounts a Dijkstra transaction body,
+// of a ranking block or of a certified closure, deposits to, directly after
+// the body's certificates were stored and before the next body's withdrawals,
+// as the ledger orders them. The credit is then in the IndexerDB for an
+// account the same segment registers, which the writer's replay of the
+// ledger's reward credits cannot reach before the blocks are indexed. The
+// journal key makes a credit the replay already applied a no-op.
+//
+// Nothing is credited unless withdrawals debit: a replay that leaves balances
+// to an imported snapshot leaves its credits to the snapshot too.
+func (b *Backfill) creditDirectDeposits(
+	ctx context.Context,
+	level lcommon.Transaction,
+	slot uint64,
+	txn *database.Txn,
+) error {
+	if !b.debitWithdrawals {
+		return nil
+	}
+	return dledger.ApplyDijkstraDirectDeposits(
+		ctx, dbadapter.New(b.db), level, slot, dbadapter.Txn(txn),
+	)
 }
 
 // persistCheckpoint writes the current backfill progress.

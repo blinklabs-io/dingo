@@ -134,8 +134,7 @@ func (m sqlitePlannerStatsMetrics) observe(
 // without an incremental form report Supported=false and are left alone.
 //
 // The run holds one write connection for its duration and so pauses
-// writers; it never runs inside a transaction. It is skipped while a bulk
-// load owns the database.
+// writers; it never runs inside a transaction.
 func (s *Store) OptimizePlannerStatsContext(
 	ctx context.Context,
 	trigger string,
@@ -144,20 +143,14 @@ func (s *Store) OptimizePlannerStatsContext(
 	if s.closed.Load() || !s.ready.Load() {
 		return result, errors.New("sqlstore: store is not ready")
 	}
-	// Before the bulk-mode check and the fingerprint: the fingerprint reads
+	// Before the fingerprint: it reads
 	// SQLite's catalog, which other backends do not have.
 	if !s.dialect.HasIncrementalPlannerStats() {
 		return result, nil
 	}
-	s.scheduledWorkMu.Lock()
-	defer s.scheduledWorkMu.Unlock()
+	s.plannerStatsMu.Lock()
+	defer s.plannerStatsMu.Unlock()
 	started := time.Now()
-	if s.bulkMode {
-		result.Supported = true
-		result.Skipped = true
-		s.plannerStats.observe(trigger, "skipped", time.Since(started))
-		return result, nil
-	}
 	before, _, err := s.plannerStatsFingerprint(ctx)
 	if err != nil {
 		return s.plannerStatsFailed(trigger, started, result, err)

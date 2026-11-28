@@ -29,11 +29,9 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
-	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/config"
-	"github.com/blinklabs-io/dingo/internal/indexer"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/settingsresolve"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
@@ -115,9 +113,6 @@ func seedAPIStore(
 	require.NoError(
 		t, db.Metadata().SetSyncState(migrateProbeKey, "api-row", nil),
 	)
-	require.NoError(t, db.Metadata().SetSyncState(
-		models.RewardStakeInputsPendingKey, migratePendingInputs, nil,
-	))
 	require.NoError(t, rt.Close(t.Context()))
 	return cfg, last
 }
@@ -203,12 +198,6 @@ func requireIndexerDBStores(
 	require.True(t, found,
 		"the transaction entry is in the IndexerDB's own store")
 	require.Equal(t, migrateOffsetTxValue, storedTx)
-	deferred, err := idx.Metadata().GetSyncState(
-		indexer.DeferredStakeInputsKey, nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, migratePendingInputs, deferred,
-		"snapshots the ledger was still writing stay pending for the writer")
 }
 
 // A transaction and an output that no block of the chain produced, such as a
@@ -219,8 +208,6 @@ var (
 	migrateOffsetUtxoValue = []byte{0x82, 0x01, 0x02}
 	migrateOffsetTxValue   = []byte{0x83, 0x03, 0x04, 0x05}
 )
-
-const migratePendingInputs = `{"entries":[{"epoch":7,"boundary_slot":700}]}`
 
 func requireNoMigrationWork(t *testing.T, cfg *config.Config) {
 	t.Helper()
@@ -235,12 +222,12 @@ func requireNoMigrationWork(t *testing.T, cfg *config.Config) {
 func TestMigrateToIndexerDBMovesAnAPIStoreInPlace(t *testing.T) {
 	t.Parallel()
 	cfg, tip := seedAPIStore(t, "api", 5)
-	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger()))
+	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil))
 
 	require.FileExists(t, filepath.Join(indexerDirOf(cfg), "metadata.sqlite"))
 	requireNoMigrationWork(t, cfg)
 	requireIndexerDBStores(t, cfg, tip, 5)
-	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger()),
+	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil),
 		"a migrated directory is left alone")
 }
 
@@ -276,7 +263,7 @@ func TestMigrateToIndexerDBResumesAfterAStopAtEachStep(t *testing.T) {
 			))
 
 			require.NoError(
-				t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger()),
+				t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil),
 			)
 			requireNoMigrationWork(t, cfg)
 			requireIndexerDBStores(t, cfg, tip, 4)
@@ -295,7 +282,7 @@ func TestMigrateToIndexerDBRefusesTooLittleFreeSpace(t *testing.T) {
 	require.ErrorContains(t, err, "not enough free disk space")
 	require.NoDirExists(t, indexerDirOf(cfg))
 	requireNoMigrationWork(t, cfg)
-	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger()),
+	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil),
 		"the original store is untouched and migrates once there is space")
 }
 
@@ -305,20 +292,20 @@ func TestMigrateToIndexerDBLeavesWhatItCannotMigrate(t *testing.T) {
 	t.Run("core store", func(t *testing.T) {
 		t.Parallel()
 		cfg, _ := seedAPIStore(t, "core", 2)
-		require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, logger))
+		require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, logger, nil))
 		require.NoDirExists(t, indexerDirOf(cfg))
 	})
 	t.Run("no chain state", func(t *testing.T) {
 		t.Parallel()
 		cfg, _ := seedAPIStore(t, "api", 0)
-		require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, logger))
+		require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, logger, nil))
 		require.NoDirExists(t, indexerDirOf(cfg))
 	})
 	t.Run("fresh directory", func(t *testing.T) {
 		t.Parallel()
 		cfg, _ := seedAPIStore(t, "api", 0)
 		require.NoError(t, os.RemoveAll(cfg.DatabasePath))
-		require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, logger))
+		require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, logger, nil))
 	})
 }
 
@@ -329,7 +316,7 @@ func TestMigrateToIndexerDBRefusesWhatDoesNotMatch(t *testing.T) {
 		t.Parallel()
 		cfg, _ := seedAPIStore(t, "api", 2)
 		cfg.Network = "preprod"
-		require.ErrorContains(t, MigrateToIndexerDB(t.Context(), cfg, logger),
+		require.ErrorContains(t, MigrateToIndexerDB(t.Context(), cfg, logger, nil),
 			"the database is for network")
 		require.NoDirExists(t, indexerDirOf(cfg))
 	})
@@ -341,7 +328,7 @@ func TestMigrateToIndexerDBRefusesWhatDoesNotMatch(t *testing.T) {
 			filepath.Join(indexerDirOf(cfg), "metadata.sqlite"),
 			nil, 0o600,
 		))
-		err := MigrateToIndexerDB(t.Context(), cfg, logger)
+		err := MigrateToIndexerDB(t.Context(), cfg, logger, nil)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "IndexerDB")
 	})
@@ -369,7 +356,7 @@ func TestMigrateToIndexerDBRefusesAnInterruptedBackfill(t *testing.T) {
 	cfg, _ := seedAPIStore(t, "api", 3)
 	raw := markInterruptedBackfill(t, cfg.DatabasePath)
 
-	err := MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger())
+	err := MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil)
 	require.ErrorIs(t, err, errInterruptedBackfill)
 
 	require.NoDirExists(t, indexerDirOf(cfg))
@@ -388,7 +375,7 @@ func TestMigrateToIndexerDBRefusesAnInterruptedBackfill(t *testing.T) {
 	// A store without the status migrates.
 	_, err = raw.Exec(`DELETE FROM sync_state WHERE sync_key='sync_status'`)
 	require.NoError(t, err)
-	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger()))
+	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil))
 	require.FileExists(t, filepath.Join(indexerDirOf(cfg), "metadata.sqlite"))
 }
 
@@ -396,7 +383,7 @@ func TestMigrateToIndexerDBRecordsCheckpointsBelowTheTip(t *testing.T) {
 	t.Parallel()
 	const numBlocks = 500
 	cfg, _ := seedAPIStore(t, "api", numBlocks)
-	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger()))
+	require.NoError(t, MigrateToIndexerDB(t.Context(), cfg, migrateTestLogger(), nil))
 
 	m := &indexerMigration{cfg: cfg, logger: migrateTestLogger()}
 	deps, err := m.dependencies("core")

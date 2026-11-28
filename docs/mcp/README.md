@@ -475,11 +475,15 @@ a busy error. Set `MCP_SSE_SURVIVAL_TEST=1` when running the MCP tests to
 include the 61-second SSE idle-survival regression.
 
 Epoch nonce reporting reads `epoch_summary.epoch_nonce` with `epoch.nonce` as
-fallback. On a node with an IndexerDB, the recorded block count is the
-IndexerDB's `block_nonce` rows inside the stored epoch slot boundaries, which
-cover every indexed block of the epoch. On a core node the count covers the
-ledger's retained `block_nonce` rows only, so an older epoch reports fewer
-blocks; the output says so after the count.
+fallback. Recorded block counts cover the `block_nonce` rows inside the
+stored epoch slot boundaries. With a SQLite IndexerDB the tool reads the
+epoch, nonce and count from it, and it keeps a row for every indexed block.
+Without one, or while the IndexerDB holds no epoch row (a fresh node before
+its first epoch boundary), the tool reads the epoch and nonce from the ledger
+state; on a
+node with a PostgreSQL or MySQL IndexerDB the count is the IndexerDB's, and on
+a core node it covers the ledger's retained `block_nonce` rows only, so an
+older epoch reports fewer blocks and the output says so after the count.
 Transaction totals cover retained `utxo` rows and cannot reconstruct pruned
 outputs. Pool stake and pledge are reported in lovelace.
 
@@ -888,9 +892,15 @@ Provides historical staking and rewards analytics for any stake pool:
 #### `resolve_datum_or_script`
 Resolves 28-byte script hashes or 32-byte datum hashes stored on-chain:
 - For **Datums**: Decodes raw Plutus CBOR data into structured JSON, displaying
-  constructor tags, fields, and the slot it was added.
+  constructor tags, fields, and the slot of the block its bytes are read
+  from: the first block that carried it, or a later carrier once that block
+  expired.
+  The `datum.raw_datum` and `script.content` columns hold a 52-byte block
+  offset, not the bytes; this tool reads the bytes from the block stores, and a
+  payload whose block expired with no archive returns an error.
 - For **Scripts**: Identifies script type (`Native / MultiSig`, `PlutusV1`,
-  `PlutusV2`, `PlutusV3`), size in bytes, and slot created.
+  `PlutusV2`, `PlutusV3`), size in bytes, and the slot of the block its
+  bytes are read from, as for datums.
 - **Coverage**: Core mode does not populate the API-mode datum, script, or
   redeemer detail indexes. API mode indexes details from transactions it
   processes; available and retained history still limits results. Dingo rejects

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo"
+	"github.com/blinklabs-io/dingo/bark"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/internal/config"
@@ -55,18 +56,30 @@ func newDatabaseService(
 	logger *slog.Logger,
 ) *dblifecycle.Service {
 	svc := dblifecycle.NewService(cfg, registry, logger)
+	svc.SetArchiveStore(bark.ArchiveStore)
 	svc.SetIndexerRollbackFactory(func(
 		consensus, indexer *database.Database,
 	) (dblifecycle.IndexerRoller, error) {
-		return node.NewIndexerService(dingo.IndexerWriterDeps{
-			Consensus:                  consensus,
-			Indexer:                    indexer,
-			Logger:                     logger,
-			MaxReadyLagBlocks:          cfg.Indexer.MaxReadyLagBlocks,
-			DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
-		})
+		return node.NewIndexerService(databaseIndexerDeps(
+			cfg, consensus, indexer, logger,
+		))
 	})
 	return svc
+}
+
+func databaseIndexerDeps(
+	cfg *config.Config,
+	consensus, indexer *database.Database,
+	logger *slog.Logger,
+) dingo.IndexerWriterDeps {
+	return dingo.IndexerWriterDeps{
+		Consensus:                  consensus,
+		Indexer:                    indexer,
+		Logger:                     logger,
+		MaxReadyLagBlocks:          cfg.Indexer.MaxReadyLagBlocks,
+		DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
+		DelegatorInactivity:        cfg.DelegatorInactivity,
+	}
 }
 
 func databaseCommand() *cobra.Command {

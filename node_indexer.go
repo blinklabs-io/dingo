@@ -26,7 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/apiready"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
@@ -70,7 +70,7 @@ func (n *Node) apiReadiness() apiready.Check {
 		return nil
 	}
 	return func(kind indexerdb.Kind) (bool, error) {
-		return store.ReadyServing(kind, n.ledgerState.Tip().BlockNumber)
+		return store.Ready(kind, n.ledgerState.Tip().BlockNumber)
 	}
 }
 
@@ -122,7 +122,38 @@ func (n *Node) openIndexerWriter(ctx context.Context) error {
 	}
 	n.warnMainnetIndexerCapacity(store, localIndexerCapacity)
 	n.indexerDB, n.indexerWriter, n.indexerStore = db, writer, store
+	n.db.SetRolledBackBlockHold(rolledBackBlockHold(store))
 	return nil
+}
+
+// rolledBackBlockHold reports the IndexerDB's tip as the block the ledger's
+// rolled-back bodies are held for.
+func rolledBackBlockHold(store *indexerdb.Store) database.RolledBackBlockHold {
+	return func() (ocommon.Point, bool, error) {
+		tip, err := store.Tip(nil)
+		if err != nil {
+			return ocommon.Point{}, false, err
+		}
+		if tip.IsZero() {
+			return ocommon.Point{}, false, nil
+		}
+		return ocommon.NewPoint(tip.Slot, tip.Hash), true, nil
+	}
+}
+
+// releaseRolledBackBlocks lets the ledger delete the rolled-back bodies the
+// IndexerDB no longer needs. The writer calls it from its own goroutine, so
+// the release runs on one of its own, at most one at a time: a pass that
+// finds one running leaves its work to that run's successor.
+func (n *Node) releaseRolledBackBlocks() {
+	ledgerState := n.ledgerState
+	if ledgerState == nil || !n.releasingBlocks.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer n.releasingBlocks.Store(false)
+		ledgerState.ReleaseRolledBackBlocks(context.Background())
+	}()
 }
 
 // buildIndexerWriter opens an IndexerDB over consensus, with its metadata
@@ -150,13 +181,9 @@ func (n *Node) buildIndexerWriter(
 	if err != nil {
 		return nil, nil, err
 	}
-	var factRows metadata.LedgerFacts
-	if n.ledgerState != nil && consensus == n.db {
-		factRows = n.ledgerState
-	}
+	db.SetLiveOutputs(nodeLiveOutputs{node: n})
 	writer, err := n.config.indexerWriterFactory(IndexerWriterDeps{
 		Consensus:                  consensus,
-		FactRows:                   factRows,
 		Indexer:                    db,
 		NodeConfig:                 n.config.cardanoNodeConfig,
 		Logger:                     n.config.logger,
@@ -164,6 +191,14 @@ func (n *Node) buildIndexerWriter(
 		SlotTime:                   n.indexerSlotTime,
 		MaxReadyLagBlocks:          n.config.indexerMaxReadyLagBlocks,
 		DelegatorInactivityEnabled: n.config.delegatorInactivityEnabled,
+		DelegatorInactivity:        n.config.delegatorInactivity,
+		MinPoolMargin:              n.config.minPoolMargin,
+		PledgeLeverageEnabled:      n.config.pledgeLeverageEnabled,
+		PledgeLeverage:             n.config.pledgeLeverage,
+		FullPotRewardsEnabled:      n.config.fullPotRewardsEnabled,
+		WarmGenesisStake:           n.config.leiosRuntimeEnabled(),
+		Fatal:                      n.cancelForFatal,
+		Moved:                      n.releaseRolledBackBlocks,
 	})
 	if err != nil {
 		return nil, nil, errors.Join(
@@ -172,6 +207,23 @@ func (n *Node) buildIndexerWriter(
 		)
 	}
 	return db, writer, nil
+}
+
+// nodeLiveOutputs is the IndexerDB's read-only view of the ledger's live UTxO
+// set, followed across a live close and reopen of the set.
+type nodeLiveOutputs struct{ node *Node }
+
+// LiveUtxoCbor implements types.LiveOutputReader.
+func (l nodeLiveOutputs) LiveUtxoCbor(
+	_ types.Txn,
+	txID []byte,
+	index uint32,
+) ([]byte, bool, error) {
+	set := l.node.anchoredUtxoSet.Load()
+	if set == nil {
+		return nil, false, nil
+	}
+	return set.Get(txID, index)
 }
 
 // rollbackIndexerForTruncate rolls the IndexerDB back to the block a ledger
@@ -216,9 +268,9 @@ func (n *Node) rollbackIndexerForTruncate(
 	)
 }
 
-// startIndexerWriter starts the writer and wakes it on ledger tip and reward
-// fact events. It runs after the ledger started so the writer sees the tip the
-// ledger recovered to.
+// startIndexerWriter starts the writer and wakes it on ledger tip events. It
+// runs after the ledger started so the writer sees the tip the ledger
+// recovered to.
 func (n *Node) startIndexerWriter(ctx context.Context) error {
 	if n.indexerWriter == nil {
 		return nil
@@ -231,10 +283,6 @@ func (n *Node) startIndexerWriter(ctx context.Context) error {
 	writer := n.indexerWriter
 	n.indexerWakeSub = n.eventBus.SubscribeFunc(
 		ledger.TipEventType,
-		func(event.Event) { writer.Wake() },
-	)
-	n.indexerFactsSub = n.eventBus.SubscribeFunc(
-		ledger.RewardFactsEventType,
 		func(event.Event) { writer.Wake() },
 	)
 	writer.Wake()
@@ -252,10 +300,6 @@ func (n *Node) stopIndexerWriter(ctx context.Context) error {
 		n.eventBus.Unsubscribe(ledger.TipEventType, n.indexerWakeSub)
 		n.indexerWakeSub = 0
 	}
-	if n.indexerFactsSub != 0 {
-		n.eventBus.Unsubscribe(ledger.RewardFactsEventType, n.indexerFactsSub)
-		n.indexerFactsSub = 0
-	}
 	var err error
 	if stopErr := n.indexerWriter.Stop(ctx); stopErr != nil {
 		err = fmt.Errorf("indexer writer shutdown: %w", stopErr)
@@ -268,6 +312,7 @@ func (n *Node) closeIndexerDatabase() error {
 	if n.indexerDB == nil {
 		return nil
 	}
+	n.db.SetRolledBackBlockHold(nil)
 	db := n.indexerDB
 	n.indexerDB = nil
 	n.indexerStore = nil
