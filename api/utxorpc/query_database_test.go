@@ -155,8 +155,9 @@ type featureRecordingQueryDB struct {
 }
 
 type datumFallbackLedger struct {
-	datums    map[string]*models.Datum
-	requested [][]byte
+	datums       map[string]*models.Datum
+	requested    [][]byte
+	extraResults int
 }
 
 func (*datumFallbackLedger) UtxosByRefsBounded(
@@ -180,7 +181,7 @@ func (l *datumFallbackLedger) InlineDatums(
 	_ context.Context,
 	hashes [][]byte,
 ) ([]*models.Datum, error) {
-	out := make([]*models.Datum, len(hashes))
+	out := make([]*models.Datum, len(hashes)+l.extraResults)
 	for i, hash := range hashes {
 		l.requested = append(l.requested, bytes.Clone(hash))
 		out[i] = l.datums[string(hash)]
@@ -431,6 +432,36 @@ func TestFeatureQueryDatabaseFallsBackToLiveInlineDatums(t *testing.T) {
 	require.Equal(t, liveRaw, got[1].RawDatum)
 	require.Nil(t, got[2])
 	require.Equal(t, [][]byte{liveHash, missingHash}, ledger.requested)
+}
+
+func TestFeatureQueryDatabaseRejectsMismatchedLiveDatumResults(t *testing.T) {
+	t.Parallel()
+	core, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(
+		t,
+		core,
+		dbtest.IndexerOptions{},
+	)
+	require.NoError(t, err)
+	ledger := &datumFallbackLedger{extraResults: 1}
+	db := NewFeatureLedgerQueryDatabase(
+		ledger,
+		datumDB,
+		true,
+		false,
+		nil,
+	)
+
+	_, err = db.Datums(
+		t.Context(),
+		[][]byte{bytes.Repeat([]byte{0x01}, 32)},
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"inline datum lookup returned 2 results for 1 hashes",
+	)
 }
 
 func coreTestOutput(

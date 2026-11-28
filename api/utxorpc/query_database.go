@@ -17,6 +17,7 @@ package utxorpc
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database"
@@ -276,6 +277,13 @@ func (q *ledgerQueryDatabase) Datums(
 		if err != nil {
 			return nil, err
 		}
+		if len(indexed) != len(hashes) {
+			return nil, fmt.Errorf(
+				"datum index returned %d results for %d hashes",
+				len(indexed),
+				len(hashes),
+			)
+		}
 		var missing [][]byte
 		var missingIndexes []int
 		for i, datum := range indexed {
@@ -290,6 +298,13 @@ func (q *ledgerQueryDatabase) Datums(
 		live, err := q.ledger.InlineDatums(ctx, missing)
 		if err != nil {
 			return nil, err
+		}
+		if len(live) != len(missingIndexes) {
+			return nil, fmt.Errorf(
+				"inline datum lookup returned %d results for %d hashes",
+				len(live),
+				len(missingIndexes),
+			)
 		}
 		for i, datum := range live {
 			indexed[missingIndexes[i]] = datum
