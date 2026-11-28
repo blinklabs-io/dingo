@@ -30,44 +30,12 @@ func cleanupCorpusTestdata() error {
 	return os.RemoveAll(testdataDir)
 }
 
-// processCleanups holds teardown that must run once after every test in the
-// process, in registration order. A build configuration contributes to it from
-// an init function, so TestMain itself needs no build tags and cannot drift
-// between configurations.
-var processCleanups []func() error
-
-// registerProcessCleanup adds fn to the process teardown chain. Call it from an
-// init function in a build-tagged file.
-func registerProcessCleanup(fn func() error) {
-	processCleanups = append(processCleanups, fn)
-}
-
-// runProcessCleanups runs every registered process teardown in registration
-// order and reports whether any of them failed.
-//
-// Every step always runs: a failure is logged and recorded rather than
-// returning early, so one failed drop or removal never leaves a sibling
-// resource uncleaned as a side effect -- for example the blob directory paired
-// with a schema that failed to drop.
-func runProcessCleanups() bool {
-	cleanupFailed := false
-	for _, cleanup := range processCleanups {
-		if err := cleanup(); err != nil {
-			log.Printf("conformance: process cleanup: %v", err)
-			cleanupFailed = true
-		}
-	}
-	return cleanupFailed
-}
-
-// TestMain runs every registered process teardown after the tests finish, then
-// removes the shared vector extraction (see corpusTestdataRoot). The vector
-// extraction removal runs even when a registered cleanup failed, and any
-// failure is reflected in the exit code.
+// TestMain removes the shared vector extraction (see corpusTestdataRoot) after
+// the tests finish, and fails the run when that removal fails.
 func TestMain(m *testing.M) {
 	code := m.Run()
 
-	cleanupFailed := runProcessCleanups()
+	cleanupFailed := false
 	if err := cleanupCorpusTestdata(); err != nil {
 		log.Printf("conformance: remove shared vector extraction: %v", err)
 		cleanupFailed = true
@@ -78,10 +46,9 @@ func TestMain(m *testing.M) {
 
 // processCleanupExitCode folds a process-cleanup failure into the test run's
 // own exit code. A cleanup failure must fail the run even when every test
-// passed -- otherwise the leaked schema, database, or directory this cleanup
-// exists to remove is invisible to anything that only checks the exit code (CI,
-// a local `go test && echo ok`). A real test failure's exit code is never
-// downgraded, only upgraded from 0.
+// passed, or the leaked directory is invisible to anything that only checks
+// the exit code. A real test failure's exit code is never downgraded, only
+// upgraded from 0.
 func processCleanupExitCode(testExitCode int, cleanupFailed bool) int {
 	if cleanupFailed && testExitCode == 0 {
 		return 1

@@ -36,23 +36,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// seedAddressUtxoAt stores the body of an output of amount paying addr, for a
+// test that commits the output's lifecycle to the set itself.
 func seedAddressUtxoAt(
 	t *testing.T,
 	db *database.Database,
 	addr lcommon.Address,
 	txIdSeed byte,
-	addedSlot uint64,
 	amount uint64,
 ) []byte {
 	t.Helper()
 	txId := bytes.Repeat([]byte{txIdSeed}, 32)
-	require.NoError(t, db.CreateUtxo(t.Context(), nil, &models.Utxo{
-		TxId:       txId,
-		OutputIdx:  0,
-		PaymentKey: addr.PaymentKeyHash().Bytes(),
-		AddedSlot:  addedSlot,
-		Amount:     dbtypes.Uint64(amount),
-	}))
 	encoded, err := cbor.Encode(&shelley.ShelleyTransactionOutput{
 		OutputAddress: addr,
 		OutputAmount:  amount,
@@ -101,10 +95,10 @@ func TestQueryShelleyUtxoByAddress_PinnedPointAnswersAtThatPoint(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	spentLater := seedAddressUtxoAt(t, db, addr, 0x01, 100, 1_000_000)
-	seedAddressUtxoAt(t, db, addr, 0x02, 100, 2_000_000)
-	seedAddressUtxoAt(t, db, addr, 0x03, 600, 3_000_000)
-	spentBefore := seedAddressUtxoAt(t, db, addr, 0x04, 100, 4_000_000)
+	spentLater := seedAddressUtxoAt(t, db, addr, 0x01, 1_000_000)
+	seedAddressUtxoAt(t, db, addr, 0x02, 2_000_000)
+	seedAddressUtxoAt(t, db, addr, 0x03, 3_000_000)
+	spentBefore := seedAddressUtxoAt(t, db, addr, 0x04, 4_000_000)
 	attachQueryUtxoHistory(t, ls, map[uint64][]UtxoEvent{
 		100: {{Added: []UtxoOutput{
 			{Ref: models.UtxoId{Hash: spentLater}, Cbor: queryTestOutputCBOR(t, db, spentLater, 0)},
@@ -195,7 +189,7 @@ func TestPinnedUtxoAddressAndRefQueriesFailClosedWithoutSet(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	txID := seedAddressUtxoAt(t, db, addr, 0x66, 100, 1_000_000)
+	txID := seedAddressUtxoAt(t, db, addr, 0x66, 1_000_000)
 	at := QueryPoint{Slot: 300, Hash: bytes.Repeat([]byte{0x33}, 32)}
 
 	_, err = ls.queryShelleyUtxoByAddress(
@@ -256,6 +250,30 @@ func newStakeSnapshotsLedger(
 	pinnedMajor, liveMajor uint,
 ) *LedgerState {
 	t.Helper()
+	return newStakeSnapshotsLedgerInMode(
+		t, dbtypes.StorageModeCore, pool, pinnedMajor, liveMajor,
+	)
+}
+
+// storageModeLedgerDB reports a storage mode other than the database's: the
+// database holds a live UTxO set only in core mode, so a test that checks how
+// a ledger behaves in another mode names it here.
+type storageModeLedgerDB struct {
+	ledgerdb.LedgerDB
+	mode string
+}
+
+func (d storageModeLedgerDB) StorageMode() string { return d.mode }
+
+// newStakeSnapshotsLedgerInMode is newStakeSnapshotsLedger over a ledger that
+// reports the storage mode named.
+func newStakeSnapshotsLedgerInMode(
+	t *testing.T,
+	storageMode string,
+	pool []byte,
+	pinnedMajor, liveMajor uint,
+) *LedgerState {
+	t.Helper()
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
 	conwayEraId := uint(eras.ConwayEraDesc.Id)
@@ -292,6 +310,9 @@ func newStakeSnapshotsLedger(
 	ls.currentPParams = live
 	ls.currentEpoch = models.Epoch{EpochId: 6}
 	ls.publishSnapshotsLocked()
+	if storageMode != dbtypes.StorageModeCore {
+		ls.ldb = storageModeLedgerDB{LedgerDB: ls.ledgerDB(), mode: storageMode}
+	}
 	return ls
 }
 
@@ -420,7 +441,7 @@ func TestQuery_PinnedPointReachesUtxoByAddressAccountStateAndStakeSnapshots(
 		nil,
 	)
 	require.NoError(t, err)
-	spent := seedAddressUtxoAt(t, db, addr, 0x05, 100, 5_000_000)
+	spent := seedAddressUtxoAt(t, db, addr, 0x05, 5_000_000)
 
 	// The set journals blocks in chain order: the output's block, the pinned
 	// block, then the block that spends the output.
@@ -486,6 +507,37 @@ func TestVerifyPointQueryable_RejectsPointWhoseGoSnapshotIsPruned(
 		t,
 		ls.VerifyPointQueryable(t.Context(), nil, QueryPoint{Slot: 550, Hash: retained}),
 	)
+}
+
+// The LedgerDB answers only the points whose stake snapshots it holds, in
+// every storage mode: a node in API storage mode refuses the older point as a
+// core node does.
+func TestVerifyPointQueryable_RefusesPrunedSnapshotsInEveryStorageMode(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, mode := range []string{dbtypes.StorageModeCore, dbtypes.StorageModeAPI} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ls := newStakeSnapshotsLedgerInMode(
+				t, mode, repeatedBytes(28, 0x26), 10, 10,
+			)
+			require.Equal(t, mode, ls.ledgerDB().StorageMode())
+			require.NoError(t, seedDB(t, ls.db).SetNetworkState(0, 0, 0, nil))
+			pruned := repeatedBytes(32, 0x61)
+			seedBlockAtSlot(t, ls, 450, pruned)
+			err := ls.VerifyPointQueryable(
+				t.Context(), nil, QueryPoint{Slot: 450, Hash: pruned},
+			)
+			require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
+
+			_, _, err = ls.stakeSnapshotsAsOf(
+				ls.loadConsensusSnapshot(), QueryPoint{Slot: 450, Hash: pruned}, nil,
+			)
+			require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
+		})
+	}
 }
 
 // newStakePoolsLedger seeds epochs 0-6 of 100 slots, a pool registered at

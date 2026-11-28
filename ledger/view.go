@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -41,6 +42,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	gleios "github.com/blinklabs-io/gouroboros/ledger/leios"
 )
 
 // ErrNilDecodedOutput is returned when a decoded UTxO output is nil.
@@ -359,7 +361,7 @@ var _ eras.Phase2ResultCacheProvider = (*LedgerView)(nil)
 type mirPendingState struct {
 	// credits holds the per-credential pending rewards, the reference's
 	// iRReserves and iRTreasury.
-	credits map[mirPendingKey]*big.Int
+	credits map[epochengine.MIRPendingKey]*big.Int
 	// totals is the sum of credits per pot.
 	totals [2]*big.Int
 	// transfers is the net pot-to-pot transfer into each pot, the
@@ -389,10 +391,10 @@ func (lv *LedgerView) PendingInstantaneousRewards(
 	if err != nil {
 		return nil, err
 	}
-	total, ok := state.credits[mirPendingKey{
-		pot:        source,
-		tag:        uint8(cred.CredType), // #nosec G115 -- bounded above
-		credential: string(cred.Credential[:]),
+	total, ok := state.credits[epochengine.MIRPendingKey{
+		Pot:        source,
+		Tag:        uint8(cred.CredType), // #nosec G115 -- bounded above
+		Credential: string(cred.Credential[:]),
 	}]
 	if !ok {
 		return nil, nil
@@ -406,7 +408,7 @@ func (lv *LedgerView) PendingInstantaneousRewards(
 func (lv *LedgerView) InstantaneousRewardsTotal(
 	source uint,
 ) (*big.Int, error) {
-	if source > mirPotTreasury {
+	if source > epochengine.MIRPotTreasury {
 		return nil, fmt.Errorf("invalid MIR source pot: %d", source)
 	}
 	state, err := lv.mirPendingState()
@@ -423,7 +425,7 @@ func (lv *LedgerView) InstantaneousRewardsTotal(
 func (lv *LedgerView) InstantaneousPotTransfer(
 	source uint,
 ) (*big.Int, error) {
-	if source > mirPotTreasury {
+	if source > epochengine.MIRPotTreasury {
 		return nil, fmt.Errorf("invalid MIR source pot: %d", source)
 	}
 	state, err := lv.mirPendingState()
@@ -496,14 +498,14 @@ func (lv *LedgerView) loadMIRPending() (*mirPendingState, error) {
 		return nil, err
 	}
 	state := &mirPendingState{
-		credits: make(map[mirPendingKey]*big.Int),
+		credits: make(map[epochengine.MIRPendingKey]*big.Int),
 		totals:  [2]*big.Int{new(big.Int), new(big.Int)},
 		transfers: [2]*big.Int{
 			new(big.Int), new(big.Int),
 		},
 	}
 	for _, effect := range effects {
-		if effect.Pot > mirPotTreasury {
+		if effect.Pot > epochengine.MIRPotTreasury {
 			return nil, fmt.Errorf("invalid MIR source pot: %d", effect.Pot)
 		}
 		if effect.OtherPot > 0 {
@@ -523,10 +525,10 @@ func (lv *LedgerView) loadMIRPending() (*mirPendingState, error) {
 			); err != nil {
 				return nil, fmt.Errorf("MIR reward credential: %w", err)
 			}
-			key := mirPendingKey{
-				pot:        effect.Pot,
-				tag:        reward.CredentialTag,
-				credential: string(reward.Credential),
+			key := epochengine.MIRPendingKey{
+				Pot:        effect.Pot,
+				Tag:        reward.CredentialTag,
+				Credential: string(reward.Credential),
 			}
 			total, ok := state.credits[key]
 			switch {
@@ -1401,7 +1403,7 @@ func (lv *LedgerView) GetAdaPotsWithError() (lcommon.AdaPots, error) {
 	if lv.ls == nil || lv.ls.db == nil {
 		return lcommon.AdaPots{}, ErrNotImplemented
 	}
-	treasury, reserves, err := lv.ls.readNetworkState(lv.txn)
+	treasury, reserves, err := lv.ls.engine().ReadNetworkState(lv.txn)
 	if err != nil {
 		return lcommon.AdaPots{}, lv.storageFault("read ada pots: %w", err)
 	}
@@ -1490,7 +1492,7 @@ func (lv *LedgerView) RewardAccountBalance(
 	if err != nil {
 		return nil, lv.storageFault("get pending reward credit: %w", err)
 	}
-	balance, overflow := addRewardUint64(uint64(account.Reward), pending)
+	balance, overflow := epochengine.AddRewardUint64(uint64(account.Reward), pending)
 	if overflow {
 		return nil, lv.storageFault(
 			"decode stored reward account balance: %w",
@@ -3200,6 +3202,12 @@ func (lv *LedgerView) GetLeiosKeys(
 	return out, nil
 }
 
+// maxLeiosKeyAgeEpochs returns how many epochs a Leios voting key is
+// honoured after its registration, by gOuroboros's MaxKeyAgeEpochs from the
+// Shelley genesis KES parameters. The rule measures the epoch in which the
+// committee's snapshot was taken; every epoch in which a Leios key can be
+// registered or snapshotted is post-Byron, where the epoch length is the
+// Shelley genesis one, so the current era's length is that epoch's length.
 func (ls *LedgerState) maxLeiosKeyAgeEpochs() (uint64, error) {
 	if ls.config.CardanoNodeConfig == nil {
 		return 0, errors.New("cardano configuration unavailable")
@@ -3213,21 +3221,11 @@ func (ls *LedgerState) maxLeiosKeyAgeEpochs() (uint64, error) {
 	if slotsPerKESPeriod == 0 || slotsPerEpoch == 0 {
 		return 0, errors.New("invalid KES-period or epoch length")
 	}
-	maxSlots := new(big.Int).Mul(
-		big.NewInt(int64(genesis.MaxKESEvolutions)),
-		new(big.Int).SetUint64(slotsPerKESPeriod),
+	return gleios.MaxKeyAgeEpochs(
+		uint64(genesis.MaxKESEvolutions),
+		slotsPerKESPeriod,
+		slotsPerEpoch,
 	)
-	divisor := new(big.Int).SetUint64(slotsPerEpoch)
-	epochs, remainder := new(big.Int), new(big.Int)
-	epochs.QuoRem(maxSlots, divisor, remainder)
-	if remainder.Sign() > 0 {
-		epochs.Add(epochs, big.NewInt(1))
-	}
-	epochs.Add(epochs, big.NewInt(2))
-	if !epochs.IsUint64() {
-		return 0, errors.New("maximum Leios key age overflows uint64")
-	}
-	return epochs.Uint64(), nil
 }
 
 // GetPoolStake returns the stake for a specific pool from the snapshot.
