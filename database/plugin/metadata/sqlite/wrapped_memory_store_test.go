@@ -37,7 +37,12 @@ func TestWrappedInMemoryStoreMigratesItself(t *testing.T) {
 	t.Parallel()
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
-	target := registry[len(registry)-1].Version
+	// Stable versions are name hashes, so the newest applied migration need not
+	// carry the highest version; MAX(version) is the registry's maximum.
+	var target int64
+	for _, migration := range registry {
+		target = max(target, migration.Version)
+	}
 
 	for name, deps := range map[string]metadata.ProviderDependencies{
 		"tracing":        {TracingEnabled: true},
