@@ -3112,6 +3112,22 @@ starts with the mark, and a batch that writes the epoch again wipes the
 epoch's prefix first, so rows the stopped attempt wrote and the new one does
 not are gone.
 
+A `RowPut.WipeRewardEpoch` row deletes an epoch's reward output rows and
+their `F` index rows, as many as the epoch holds, so a batch with one always
+writes its rows in transactions of their own, whatever their estimate. The wipe
+runs after the batch's rollback, which is alone in the first transaction when
+the wipe leads, and deletes a bounded number of whole outputs per transaction.
+It is not journaled, so a stopped attempt leaves part of the epoch's outputs
+and the batch applied again deletes the rest, then writes the puts after the
+wipe.
+
+A batch's `PruneNoncesBefore` first deletes the non-checkpoint nonces before
+its slot in as many transactions as they need, after any `RowPut.WipePrefix`
+delete and ahead of the batch's other writes, because nothing bounds how many nonces a prune finds and the
+estimate does not count them. The batch's own prune then finds only the nonces
+the batch wrote. The delete is not journaled and does not move the tip, so a
+stopped attempt leaves part of them and the next prune finishes it.
+
 Snapshot and reward block ops that do not fit beside the batch's other rows
 follow, in order, in transactions of their own before the last. The batch's
 accounts, rows and reward records then go ahead of them in transactions of
@@ -4072,8 +4088,8 @@ whose estimated entries or bytes exceed half of `db.MaxBatchCount` or
 `db.MaxBatchSize` is split at point boundaries, never inside a point. Every
 transaction but the last leaves the tip and the nonces alone: the leading ones
 write the rows, accounts, reward records and snapshot and reward block ops too
-many for the last, and the rest write UTxO changes with one journal record per
-point; the last writes the remaining changes, the other state rows and the
+many for the last (every row of a batch with a reward epoch wipe), and the
+rest write UTxO changes with one journal record per point; the last writes the remaining changes, the other state rows and the
 tip. The first transaction also writes the `mfailed` marker at the batch's
 first slot and the last removes it (or restores a lower mark already there),
 so a batch that stopped between transactions, by error or by crash, starts
@@ -7041,11 +7057,31 @@ does not wait for SQLite locks. The current code first runs PASSIVE, which
 does not wait for readers, and attempts TRUNCATE only after PASSIVE reports
 the WAL fully drained. If a reader at the WAL tip still prevents truncation,
 SQLite returns `busy=1` immediately; the result is logged at `Warn`, and the
-next tick retries. The dedicated connection never occupies `writeDB`, so a
-checkpoint blocked by a reader cannot stall a concurrent write behind the
-write pool's sole connection. SQLite tracks WAL locks at the shared-memory
-and file level rather than per `database/sql` connection, so the dedicated
-connection still observes a snapshot held open through `readDB`.
+next tick retries. The checkpoint statements never run on `writeDB`, so a
+checkpoint blocked by a reader never waits out a busy timeout while holding
+the write pool's sole connection. The truncate attempt does hold that
+connection while it runs (described below), so writes wait for the attempt:
+briefly when a reader makes it busy, and for the copy of the frames committed
+since PASSIVE plus the database fsync when it succeeds. SQLite
+tracks WAL locks at the shared-memory and file level rather than per
+`database/sql` connection, so the dedicated connection still observes a
+snapshot held open through `readDB`.
+
+TRUNCATE also needs an instant with no write transaction open. The IndexerDB
+catch-up writer runs one write transaction after another, and a
+planner-statistics ANALYZE keeps `writeDB`'s connection for minutes, so a
+truncate that only tried found the writer lock held at every tick: PASSIVE
+copied every frame (`checkpointed_frames` equal to `wal_frames`), the truncate
+reported busy, and the WAL grew for the whole catch-up. The truncate attempt
+therefore takes `writeDB`'s connection (`holdWriteConnection`) before it runs
+and gives it back as soon as the attempt returns. While it holds the
+connection no transaction is open on it, and the writer's next transaction
+begins after the attempt. The pool hands a released connection to a randomly
+chosen waiter, so the attempt is granted after a few transactions, or when
+ANALYZE ends, rather than waiting for a gap. PASSIVE still runs before the
+hold, so the hold covers only the frames committed since. A reader that uses
+the WAL at that instant still makes the attempt busy, and a busy attempt is
+retried at the next truncate tick.
 TRUNCATE, not the safer-sounding RESTART, is deliberate: as shown above,
 RESTART does not shrink the file, so it cannot make the gauge move.
 
