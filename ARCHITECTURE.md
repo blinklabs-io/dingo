@@ -440,7 +440,12 @@ ledger and observed Praos select views without exposing those concrete
 dependencies to the execution path in either package. A compatibility-only
 alias preserves the original exported `ChainSelectorConfig.Consensus` provider
 type; the import-boundary check exempts that one file and rejects the concrete
-dependency everywhere else. Import-boundary checks cover both modules and
+dependency everywhere else. Node composition also adapts the selected built-in
+Cardano mempool provider to the optional SDK mempool role; network transaction
+admission uses that role, while relay, forging and query paths retain the
+domain-owned mempool service. Cardano's default, FIFO and DAG implementations
+remain built in rather than externally supplied. Import-boundary checks cover
+both modules, keep the built-in providers below the SDK role adapter and
 prevent the execution packages from restoring the concrete dependency
 direction.
 
