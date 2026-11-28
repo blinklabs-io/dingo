@@ -1603,13 +1603,8 @@ func TestAddressTransactionsApplyResolvedBoundsToCountAndPage(t *testing.T) {
 		}
 		insertAdapterTransaction(t, raw, tx)
 		storePointerOutputCbor(t, db, block.txHash, 0, addr, 1_000_000)
-		// An API-mode writer stores the rendered address with the output.
+		seedUtxoAddress(t, raw, tx.ID, []byte(addr.String()))
 		_, err := raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
-			[]byte(addr.String()), tx.ID)
-		require.NoError(t, err)
-		_, err = raw.Exec(`
 INSERT INTO address_transaction (
     payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index

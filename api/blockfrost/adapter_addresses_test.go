@@ -57,6 +57,25 @@ func testKeyAddress(
 	return addr, payment, staking
 }
 
+// seedUtxoAddress stores the rendered address of a transaction's first output
+// as an API-mode writer does: once in the address dictionary, named by id from
+// the output's utxo_address row.
+func seedUtxoAddress(t *testing.T, raw *sql.DB, txID uint, address []byte) {
+	t.Helper()
+	_, err := raw.Exec(
+		`INSERT INTO address (address) VALUES (?)
+ON CONFLICT (address) DO NOTHING`, address,
+	)
+	require.NoError(t, err)
+	_, err = raw.Exec(
+		`INSERT INTO utxo_address (utxo_id, address_id)
+SELECT u.id, a.id FROM utxo u JOIN address a ON a.address = ?
+WHERE u.tx_id = ? AND u.output_idx = 0`,
+		address, txID,
+	)
+	require.NoError(t, err)
+}
+
 // seedAddressOutput stores one output of a transaction, its output CBOR, and
 // optionally marks it spent by another transaction.
 func seedAddressOutput(
@@ -89,14 +108,7 @@ func seedAddressOutput(
 	}
 	insertAdapterTransaction(t, raw, tx)
 	storePointerOutputCbor(t, db, txHash, 0, addr, amount)
-	// An API-mode writer stores the rendered address with the output.
-	_, err := raw.Exec(
-		`INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
-		[]byte(addr.String()),
-		tx.ID,
-	)
-	require.NoError(t, err)
+	seedUtxoAddress(t, raw, tx.ID, []byte(addr.String()))
 	if spentBy != nil {
 		_, err := raw.Exec(
 			`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = ? WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
