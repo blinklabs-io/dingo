@@ -29,8 +29,9 @@ import (
 
 // QueryDatabase is the store the QueryService reads UTxOs, datums and
 // transaction records from. An API-tier node uses the IndexerDB; a core-tier
-// node uses the ledger's live UTxO set (NewLedgerQueryDatabase). Sync, watch,
-// submit and evaluation stay on the ledger.
+// node uses the ledger's live UTxO set, with optional plugin SDK datum and
+// transaction-history indexes. Sync, watch, submit and evaluation stay on the
+// ledger.
 type QueryDatabase interface {
 	Datums(ctx context.Context, hashes [][]byte) ([]*models.Datum, error)
 	TransactionByHash(
