@@ -116,20 +116,23 @@ type Node struct {
 	consensusProvider      nodeconsensus.Provider
 	destinationRegistry    *lifecycle.DestinationRegistry
 	mempool                mempool.Service
-	chainManager           *chain.ChainManager
-	db                     *database.Database
-	indexerDB              *database.Database
-	indexerStore           *indexerdb.Store
-	releasingBlocks        atomic.Bool
-	indexerWriter          IndexerWriter
-	indexerWakeSub         event.EventSubscriberId
-	indexerFactsSub        event.EventSubscriberId
-	afterIndexerRollback   func() error             // test hook; see Truncate
-	afterTruncate          func(*database.Database) // test hook; see Truncate
-	ledgerState            *ledger.LedgerState
-	snapshotMgr            *snapshot.Manager
-	utxoSet                *utxoset.Set
-	utxoSetTempDir         string
+	// chainManagerMu guards chainManager against the lifecycle teardown
+	// and rebuild that run while the chain selector's callbacks read it.
+	chainManagerMu       sync.RWMutex
+	chainManager         *chain.ChainManager
+	db                   *database.Database
+	indexerDB            *database.Database
+	indexerStore         *indexerdb.Store
+	releasingBlocks      atomic.Bool
+	indexerWriter        IndexerWriter
+	indexerWakeSub       event.EventSubscriberId
+	indexerFactsSub      event.EventSubscriberId
+	afterIndexerRollback func() error             // test hook; see Truncate
+	afterTruncate        func(*database.Database) // test hook; see Truncate
+	ledgerState          *ledger.LedgerState
+	snapshotMgr          *snapshot.Manager
+	utxoSet              *utxoset.Set
+	utxoSetTempDir       string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -1119,7 +1122,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("failed to load chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	n.chainsyncIngressEligibilityCache = make(
 		map[ouroboros.ConnectionId]bool,
 	)
@@ -2560,10 +2563,11 @@ func (n *Node) buildChainSelectorConfig(
 			return slot, err == nil
 		},
 		AppliedChainTip: func() (sdkchain.Tip, bool) {
-			if n.wallClockLedger.Load() == nil || n.chainManager == nil {
+			cm := n.currentChainManager()
+			if n.wallClockLedger.Load() == nil || cm == nil {
 				return sdkchain.Tip{}, false
 			}
-			return n.chainManager.LedgerTip()
+			return cm.LedgerTip()
 		},
 		ChainPointOnLocalChain: func(point sdkchain.Point) bool {
 			ls := n.wallClockLedger.Load()
@@ -3031,4 +3035,16 @@ func wireDeferredRewardStakeInputs(
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)
+}
+
+func (n *Node) currentChainManager() *chain.ChainManager {
+	n.chainManagerMu.RLock()
+	defer n.chainManagerMu.RUnlock()
+	return n.chainManager
+}
+
+func (n *Node) setChainManager(cm *chain.ChainManager) {
+	n.chainManagerMu.Lock()
+	defer n.chainManagerMu.Unlock()
+	n.chainManager = cm
 }

@@ -150,3 +150,34 @@ func TestChainSelectorWallClockFollowsLiveLedgerRebuild(t *testing.T) {
 	_, ok = cfg.WallClockSlot()
 	assert.True(t, ok, "wall clock unavailable after the ledger was rebuilt")
 }
+
+// Restore and Truncate drop and rebuild the chain manager while the
+// selector keeps reading the applied tip.
+func TestBuildChainSelectorConfigAppliedTipSurvivesChainManagerSwap(
+	t *testing.T,
+) {
+	t.Parallel()
+	n, _ := newLiveLifecycleTestNode(t, 4)
+	cm := n.chainManager
+	cfg := n.buildChainSelectorConfig(2160, true, 0)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n.setChainManager(nil)
+			n.setChainManager(cm)
+		}
+	}()
+	for range 20000 {
+		_, _ = cfg.AppliedChainTip()
+	}
+	close(stop)
+	<-done
+}

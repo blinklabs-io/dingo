@@ -669,7 +669,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// chainManager and chainsyncState have no Stop/Close method (see
 	// quiesceForLiveLifecycleOp) — they're simply dropped here so
 	// reinitializeStorage starts from a clean slate.
-	n.chainManager = nil
+	n.setChainManager(nil)
 	n.publishChainsyncState(nil)
 
 	// Every component reinitialized below (or, for Truncate, opened
@@ -736,7 +736,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	if err := n.openUtxoSet(); err != nil {
 		return err
 	}
