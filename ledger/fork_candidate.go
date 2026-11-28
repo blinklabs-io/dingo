@@ -200,9 +200,12 @@ func (ls *LedgerState) startForkCandidateValidation(
 		}
 		ls.config.Logger.Warn(
 			"fork candidate blockfetch timed out without changing the selected chain",
-			"component", "ledger",
-			"connection_id", connection.String(),
-			"candidate_tip_slot", path[len(path)-1].Point.Slot,
+			"component",
+			"ledger",
+			"connection_id",
+			connection.String(),
+			"candidate_tip_slot",
+			path[len(path)-1].Point.Slot,
 		)
 		ls.discardForkCandidateLocked()
 	})
@@ -236,7 +239,8 @@ func (ls *LedgerState) handleForkCandidateBlockfetchEventLocked(
 	if candidate == nil || !candidate.matchesEvent(e) {
 		return false
 	}
-	if released := ls.blockfetchReleasedRequestIds[connIdKey(e.ConnectionId)]; e.RequestId != 0 && released != nil {
+	if released := ls.blockfetchReleasedRequestIds[connIdKey(e.ConnectionId)]; e.RequestId != 0 &&
+		released != nil {
 		if _, stale := released[e.RequestId]; stale {
 			return false
 		}
@@ -262,9 +266,12 @@ func (ls *LedgerState) handleForkCandidateBlockfetchEventLocked(
 	if candidate.err != nil {
 		ls.config.Logger.Warn(
 			"discarding incomplete fork candidate without changing the selected chain",
-			"component", "ledger",
-			"connection_id", candidate.connection.String(),
-			"error", candidate.err,
+			"component",
+			"ledger",
+			"connection_id",
+			candidate.connection.String(),
+			"error",
+			candidate.err,
 		)
 		return true
 	}
@@ -272,7 +279,9 @@ func (ls *LedgerState) handleForkCandidateBlockfetchEventLocked(
 	return true
 }
 
-func (ls *LedgerState) startForkCandidateWorkerLocked(candidate *forkCandidate) {
+func (ls *LedgerState) startForkCandidateWorkerLocked(
+	candidate *forkCandidate,
+) {
 	if ls.closed.Load() {
 		return
 	}
@@ -309,13 +318,17 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	if err := ls.validateForkCandidate(
 		ls.lifecycleContext(), candidate.ancestor, candidate.localTip, blocks,
 	); err != nil {
-		outcome, observationErr = "invalid", err
+		outcome, observationErr = "validation_error", err
 		ls.config.Logger.Warn(
 			"rejecting fork candidate before rollback",
-			"component", "ledger",
-			"connection_id", candidate.connection.String(),
-			"candidate_tip_slot", candidate.path[len(candidate.path)-1].Point.Slot,
-			"error", err,
+			"component",
+			"ledger",
+			"connection_id",
+			candidate.connection.String(),
+			"candidate_tip_slot",
+			candidate.path[len(candidate.path)-1].Point.Slot,
+			"error",
+			err,
 		)
 		return
 	}
@@ -529,7 +542,10 @@ func (ls *LedgerState) validateForkCandidate(
 		currentEpoch := epochs[len(epochs)-1]
 		currentEraPtr, ok := ls.eraById(currentEpoch.EraId)
 		if !ok || currentEraPtr == nil {
-			return fmt.Errorf("unknown fork validation era %d", currentEpoch.EraId)
+			return fmt.Errorf(
+				"unknown fork validation era %d",
+				currentEpoch.EraId,
+			)
 		}
 		currentEra := *currentEraPtr
 		pparams, prevPParams, err := ls.computePParamsIn(
@@ -606,7 +622,11 @@ func (ls *LedgerState) validateForkCandidate(
 				indexer := database.NewBlockIndexer(point.Slot, point.Hash)
 				offsets, err = indexer.ComputeOffsets(block.Cbor(), block)
 				if err != nil {
-					return fmt.Errorf("index candidate block at slot %d: %w", point.Slot, err)
+					return fmt.Errorf(
+						"index candidate block at slot %d: %w",
+						point.Slot,
+						err,
+					)
 				}
 			}
 			delta, err := ls.ledgerProcessBlock(
@@ -616,19 +636,34 @@ func (ls *LedgerState) validateForkCandidate(
 				synthetic,
 			)
 			if err != nil {
-				return fmt.Errorf("validate candidate block at slot %d: %w", point.Slot, err)
+				return fmt.Errorf(
+					"validate candidate block at slot %d: %w",
+					point.Slot,
+					err,
+				)
 			}
 			if delta != nil {
 				if err := delta.apply(ctx, ls, txn); err != nil {
 					delta.Release()
-					return fmt.Errorf("stage candidate block at slot %d: %w", point.Slot, err)
+					return fmt.Errorf(
+						"stage candidate block at slot %d: %w",
+						point.Slot,
+						err,
+					)
 				}
 				delta.Release()
 			}
 			if err := ls.utxoSetValidationError(txn); err != nil {
-				return fmt.Errorf("stage candidate block at slot %d: %w", point.Slot, err)
+				return fmt.Errorf(
+					"stage candidate block at slot %d: %w",
+					point.Slot,
+					err,
+				)
 			}
-			runningTip = ochainsync.Tip{Point: point, BlockNumber: block.BlockNumber()}
+			runningTip = ochainsync.Tip{
+				Point:       point,
+				BlockNumber: block.BlockNumber(),
+			}
 			if err := ls.ledgerDB().SetTip(runningTip, txn); err != nil {
 				return err
 			}
@@ -639,7 +674,11 @@ func (ls *LedgerState) validateForkCandidate(
 					ls.config.CardanoNodeConfig, runningNonce, block,
 				)
 				if err != nil {
-					return fmt.Errorf("calculate candidate nonce at slot %d: %w", point.Slot, err)
+					return fmt.Errorf(
+						"calculate candidate nonce at slot %d: %w",
+						point.Slot,
+						err,
+					)
 				}
 			}
 		}

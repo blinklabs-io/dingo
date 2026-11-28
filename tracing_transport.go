@@ -48,6 +48,7 @@ func traceRequestWrites(
 				tracing.Unsigned("peer.session", meta.Session),
 				attribute.Int("protocol.id", int(meta.ProtocolID)),
 				tracing.Unsigned("request.id", meta.RequestID),
+				tracing.Unsigned("write.attempt", uint64(i)+1),
 				tracing.Unsigned("request.start.slot", meta.Start.Slot),
 				attribute.String(
 					"request.start.hash",
@@ -95,7 +96,9 @@ func traceRequestWrites(
 		// Producers have stopped, so flushing here avoids overflowing the
 		// bounded SDK queue while exporting a long measurement window.
 		if (i+1)%512 == 0 {
-			flushErr = errors.Join(flushErr, provider.ForceFlush(ctx))
+			if err := provider.ForceFlush(ctx); err != nil && flushErr == nil {
+				flushErr = err
+			}
 		}
 	}
 	rejected, lost := recorder.Rejected(), recorder.Lost()

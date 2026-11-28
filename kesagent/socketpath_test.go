@@ -26,9 +26,7 @@ import (
 
 func TestNewClientPinsRelativeSocketPath(t *testing.T) {
 	// Not t.Parallel: t.Chdir changes the process working directory.
-	root, err := os.MkdirTemp("", "kesagent-endpoint-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
+	root := shortSocketTestDir(t)
 	first := filepath.Join(root, "first")
 	second := filepath.Join(root, "second")
 	require.NoError(t, os.Mkdir(first, 0o700))
@@ -41,7 +39,11 @@ func TestNewClientPinsRelativeSocketPath(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Chdir(second)
-	require.Equal(t, filepath.Join(first, "kes-agent.sock"), client.cfg.SocketPath)
+	require.Equal(
+		t,
+		filepath.Join(first, "kes-agent.sock"),
+		client.cfg.SocketPath,
+	)
 }
 
 func TestNewClientCleansAbsoluteSocketPath(t *testing.T) {
@@ -62,9 +64,7 @@ func TestNewClientCleansAbsoluteSocketPath(t *testing.T) {
 
 func TestNewClientResolvesAtSocketPathByPlatform(t *testing.T) {
 	// Not t.Parallel: keep the named path inside sun_path even in long checkouts.
-	root, err := os.MkdirTemp("", "kesagent-endpoint-")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
+	root := shortSocketTestDir(t)
 	t.Chdir(root)
 
 	const configured = "@kes-agent"
@@ -77,6 +77,19 @@ func TestNewClientResolvesAtSocketPathByPlatform(t *testing.T) {
 	want, err := filepath.Abs(configured)
 	require.NoError(t, err)
 	require.Equal(t, want, client.cfg.SocketPath)
+}
+
+func shortSocketTestDir(t *testing.T) string {
+	t.Helper()
+	// A Unix TMPDIR may itself exceed sun_path before adding a socket name.
+	parent := "/tmp"
+	if runtime.GOOS == "windows" {
+		parent = ""
+	}
+	root, err := os.MkdirTemp(parent, "ka-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
+	return root
 }
 
 func TestNewClientRejectsNULPrefixedSocketAddress(t *testing.T) {

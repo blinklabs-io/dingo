@@ -72,7 +72,7 @@ func End(span trace.Span, err error) {
 // EndAt ends a span at the captured boundary, excluding observation export work.
 func EndAt(span trace.Span, err error, at time.Time) {
 	if err != nil {
-		span.RecordError(err)
+		span.RecordError(err, trace.WithTimestamp(at))
 		span.SetStatus(codes.Error, err.Error())
 	}
 	span.End(trace.WithTimestamp(at))

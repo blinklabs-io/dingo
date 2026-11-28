@@ -120,6 +120,20 @@ func (ls *LedgerState) beginForkObservation(
 	if len(candidate.path) > 0 {
 		tip = candidate.path[len(candidate.path)-1].Point
 	}
+	// Completed callbacks carry the ID even when the request call has not
+	// returned to bind candidate.requestID yet. These delivered IDs are immutable.
+	var requestID uint64
+	consistent := len(candidate.blocks) > 0
+	for i, block := range candidate.blocks {
+		if i == 0 {
+			requestID = block.RequestId
+		}
+		consistent = consistent && block.RequestId != 0 &&
+			block.RequestId == requestID
+	}
+	if !consistent {
+		tracing.MarkIncomplete()
+	}
 	_, span := tracing.StartBlock(ls.lifecycleContext(), tracing.StageRollback,
 		"ledger.fork.candidate", tip.Hash, nil,
 		trace.WithAttributes(
@@ -127,7 +141,8 @@ func (ls *LedgerState) beginForkObservation(
 				"peer.connection_id",
 				candidate.connection.String(),
 			),
-			tracing.Unsigned("request.id", candidate.requestID),
+			tracing.Unsigned("request.id", requestID),
+			attribute.Bool("request.correlated", consistent),
 			attribute.String(
 				"fork.ancestor.hash",
 				hex.EncodeToString(candidate.ancestor.Hash),

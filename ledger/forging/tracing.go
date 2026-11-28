@@ -196,16 +196,28 @@ func (a *forgeAttempt) finish(ctx context.Context, err error) {
 		attribute.Bool("forge.leader", a.leader),
 		tracing.Unsigned("forge.signed_count", a.signedCount),
 	)
-	timings := ctx.Value(forgeTraceKey{}).(*forgeTrace)
+	exportForgePhases(ctx, a.span.SpanContext(), a.start, end)
+	tracing.EndAt(a.span, err, a.start.Add(end.Sub(a.start)))
+}
+
+func exportForgePhases(
+	ctx context.Context,
+	root trace.SpanContext,
+	start, end time.Time,
+) {
+	timings, ok := ctx.Value(forgeTraceKey{}).(*forgeTrace)
+	if !ok {
+		return
+	}
 	parents := make([]trace.SpanContext, len(timings.phases))
 	for i, phase := range timings.phases {
-		parent := a.span.SpanContext()
+		parent := root
 		if phase.parent >= 0 {
 			parent = parents[phase.parent]
 		}
 		_, span := otel.Tracer(tracing.Name).Start(
 			trace.ContextWithSpanContext(ctx, parent), phase.name,
-			trace.WithTimestamp(a.start.Add(phase.start.Sub(a.start))),
+			trace.WithTimestamp(start.Add(phase.start.Sub(start))),
 			trace.WithAttributes(phase.attrs...),
 		)
 		parents[i] = span.SpanContext()
@@ -214,9 +226,8 @@ func (a *forgeAttempt) finish(ctx context.Context, err error) {
 			phaseEnd = end
 			span.SetAttributes(attribute.Bool("forge.phase.interrupted", true))
 		}
-		span.End(trace.WithTimestamp(a.start.Add(phaseEnd.Sub(a.start))))
+		span.End(trace.WithTimestamp(start.Add(phaseEnd.Sub(start))))
 	}
-	tracing.EndAt(a.span, err, a.start.Add(end.Sub(a.start)))
 }
 
 func forgeAttemptFrom(ctx context.Context) *forgeAttempt {

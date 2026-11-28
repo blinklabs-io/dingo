@@ -158,9 +158,15 @@ func (p *leiosPrebuildWorker) run(parentCtx context.Context) {
 			started := time.Now()
 			var observation trace.Span
 			if tracing.Complete() {
-				ctx, observation = tracing.Start(
+				ctx = context.WithValue(
+					ctx,
+					forgeTraceKey{},
+					&forgeTrace{active: -1},
+				)
+				ctx, observation = tracing.StartAt(
 					ctx,
 					"block.forge.leios.precompute",
+					started,
 					tracing.Unsigned("precompute.id", request.id),
 					tracing.Unsigned("forge.slot", request.slot),
 					attribute.String(
@@ -190,10 +196,17 @@ func (p *leiosPrebuildWorker) run(parentCtx context.Context) {
 			}
 			p.mu.Unlock()
 			if observation != nil {
+				ended := time.Now()
 				observation.SetAttributes(
 					attribute.String("precompute.outcome", outcome),
 				)
-				tracing.End(observation, err)
+				exportForgePhases(
+					ctx,
+					observation.SpanContext(),
+					started,
+					ended,
+				)
+				tracing.EndAt(observation, err, started.Add(ended.Sub(started)))
 			}
 			if p.observe != nil {
 				p.observe(outcome, time.Since(started), err)

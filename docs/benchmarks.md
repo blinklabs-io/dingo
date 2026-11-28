@@ -23,6 +23,9 @@ blocks; the hash-derived trace ID is only their first 16 bytes. Join on the
 full hash. Unsigned observation identities and generations are decimal strings
 so their entire uint64 domain survives OpenTelemetry's signed integer types.
 An empty point hash denotes origin.
+Complete mode preserves full string values regardless of SDK string-length
+limits; overflowing attribute, event or link counts still invalidates recording.
+It requires an output exporter and rejects `OTEL_TRACES_EXPORTER=none`.
 
 | Observation | Native boundary and interpretation |
 | --- | --- |
@@ -37,7 +40,7 @@ An empty point hash denotes origin.
 | `blockfetch.range.served` | One incoming range, its actual successful block-call count, end-point completion, BatchDone result and terminal outcome. Slot distance is never a block count. |
 | `block.body.send_call` | One BlockFetch server Block call and result, identified by full block ancestry and range ID. No body dump or additional block decode is needed. |
 | `blockfetch.body.transport`, `blockfetch.frame.transport` | Native receipt after outer protocol decoding and before the receive queue, library wrapper/decode, range correlation, callback and handler-completion events. Rejections before a Dingo callback remain visible. Full requested/observed points and encoded-message SHA-256 identify undecodable input without retaining payloads. |
-| `blockfetch.request.transport` | One outgoing range request, keyed by source, `peer.session` and `request.id`. Retains requested points and the native enqueue, dequeue, connection-write and failure timestamps. |
+| `blockfetch.request.transport` | One outgoing range-request attempt, keyed by source and `write.attempt`, including failures before admission. Admitted requests join native receipt by source, `peer.session` and nonzero `request.id`. Retains requested points and the native enqueue, dequeue, connection-write and failure timestamps. |
 | `ledger.fork.candidate` | Candidate body validation through rejection, staleness, failed rollback/install or successful installation. `fork.validated` and `fork.installed` are separate events. Old tip and common ancestor remain attached. |
 | `block.fork_validated` | One candidate block passed the speculative ledger validation transaction, which is rolled back. This does not mean the block was applied. |
 | `block.selected` | A validated peer candidate was installed, or a local sibling was installed after native preference and rollback. `selection.validation` distinguishes ledger validation from the local method's caller-owned validation contract. |
@@ -82,9 +85,14 @@ exports the records after producers stop, followed by
 rejected, lost and incomplete counts. Receive finalization also counts frames,
 native failures and bodies abandoned before handling. A live recorder snapshot
 can itself cause observation loss and is not a measurement export mechanism.
+Shutdown replay uses bounded synchronous batches independently of the live
+nonblocking queue size, so exporter backpressure cannot reach protocol callbacks.
 
 A body callback joins its native record by source, `peer.session` and
-`receive.id`; the native request join additionally uses `request.id`.
+`receive.id`; the native request join additionally uses nonzero `request.id`.
+`write.attempt` distinguishes attempts that fail before receiving a request ID.
+Fork candidate `validation_error` denotes a failed validation procedure, which
+may include storage errors; it does not by itself establish block invalidity.
 `request.block_index` is an ordinal, not a slot difference. Compressed-body
 records share their frame's receipt time and carry `receive.frame_id` and
 `receive.frame_index`. Frame `handling_started` isolates queue waiting;

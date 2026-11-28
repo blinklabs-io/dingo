@@ -507,7 +507,11 @@ An asynchronous EventBus delivery time cannot substitute for any of those
 boundaries. Applied blocks share the timestamp and generation of their actual
 publication chunk.
 
-The bounded nonblocking exporter can lose observations under pressure. Source
+Live spans use a bounded nonblocking exporter and can be lost under pressure.
+Retained transport records are replayed in bounded batches on shutdown, sharing
+the live source and counters while keeping exporter backpressure off producers.
+Export calls are serialized because an exporter need not support concurrency.
+Full string identities are preserved; count-limit truncation is detected. Source
 sequences, final counts and transport recorder loss counters make that loss
 detectable; shutdown returns an error for an incomplete recording. Consumers
 must reconcile the recording and successful shutdown before certifying a

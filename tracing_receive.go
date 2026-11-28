@@ -145,7 +145,9 @@ func traceBodyReceives(
 		}
 		span.End(trace.WithTimestamp(end))
 		if (i+1)%512 == 0 {
-			flushErr = errors.Join(flushErr, provider.ForceFlush(ctx))
+			if err := provider.ForceFlush(ctx); err != nil && flushErr == nil {
+				flushErr = err
+			}
 		}
 	}
 	rejected, lost := recorder.Rejected(), recorder.Lost()

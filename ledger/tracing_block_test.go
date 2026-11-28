@@ -35,6 +35,68 @@ import (
 )
 
 // Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestForkObservationUsesDeliveredRequestBeforeLateBinding(t *testing.T) {
+	fixture := newForkCandidateFixture(t, 432000)
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	candidate := &forkCandidate{
+		connection: fixture.connId,
+		ancestor:   fixture.ancestorTip.Point,
+		blocks:     []BlockfetchEvent{{RequestId: 42}, {RequestId: 42}},
+	}
+	// The range call has delivered bodies but has not returned its request ID.
+	span := fixture.ls.beginForkObservation(candidate)
+	span.End()
+	require.Equal(
+		t,
+		"42",
+		spanAttributes(recorder.Ended()[0])["request.id"].AsString(),
+	)
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestForkObservationDoesNotCallMissingStateInvalid(t *testing.T) {
+	fixture := newChainsyncRollbackFixture(t)
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	blocks, err := fixtures.GenerateAlonzoChain(
+		fixture.ancestorTip.BlockNumber+1,
+		lcommon.NewBlake2b256(
+			fixture.ancestorTip.Point.Hash,
+		),
+		fixture.currentTip.Point.Slot+9,
+		1,
+		1,
+	)
+	require.NoError(t, err)
+	candidate := &forkCandidate{
+		connection: fixture.connId,
+		ancestor:   fixture.ancestorTip.Point,
+		localTip:   fixture.currentTip,
+		generation: fixture.ls.loadConsensusSnapshot().generation,
+		path: []ChainsyncEvent{
+			{
+				Point: ocommon.NewPoint(
+					blocks[0].SlotNumber(),
+					blocks[0].Hash().Bytes(),
+				),
+			},
+		},
+		blocks: []BlockfetchEvent{{RequestId: 42, Block: blocks[0]}},
+	}
+	fixture.ls.finishForkCandidate(candidate)
+	spans := spansNamed(recorder.Ended(), "ledger.fork.candidate")
+	require.Len(t, spans, 1)
+	require.Equal(t, codes.Error, spans[0].Status().Code)
+	require.Equal(
+		t,
+		"validation_error",
+		spanAttributes(spans[0])["fork.outcome"].AsString(),
+	)
+	require.Contains(t, spans[0].Status().Description, "epoch state")
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
 func TestCompleteForkObservationsSeparateValidationInstallationAndApplication(
 	t *testing.T,
 ) {
@@ -51,7 +113,9 @@ func TestCompleteForkObservationsSeparateValidationInstallationAndApplication(
 	deliverForkCandidate(t, fixture, blocks)
 	requireLedgerTipAt(t, fixture, blocks[len(blocks)-1])
 	testutil.WaitForCondition(t, func() bool {
-		return len(spansNamed(recorder.Ended(), "block.applied")) >= len(blocks)
+		spans := recorder.Ended()
+		return len(spansNamed(spans, "block.applied")) >= len(blocks) &&
+			len(spansNamed(spans, "ledger.fork.candidate")) == 1
 	}, testutil.AsyncWait, "applied block observations")
 	selected := spansNamed(recorder.Ended(), "block.selected")
 	validated := spansNamed(recorder.Ended(), "block.fork_validated")

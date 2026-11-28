@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,11 +102,12 @@ func TestCompletionRejectsTruncatedAttributes(t *testing.T) {
 }
 
 type completionTestExporter struct {
-	entered chan struct{}
-	release chan struct{}
-	fail    bool
-	mu      sync.Mutex
-	spans   []sdktrace.ReadOnlySpan
+	entered   chan struct{}
+	release   chan struct{}
+	fail      bool
+	mu        sync.Mutex
+	spans     []sdktrace.ReadOnlySpan
+	shutdowns atomic.Uint64
 }
 
 func (e *completionTestExporter) ExportSpans(
@@ -152,11 +154,76 @@ func TestCompletionRejectsInvalidatedRecording(t *testing.T) {
 	spans := exporter.snapshot()
 	require.Len(t, spans, 1)
 	attrs := completionAttrs(spans[0].Attributes())
-	require.False(t, attrs["observation.complete"].AsBool())
+	require.Equal(t, attribute.BoolValue(false), attrs["observation.complete"])
 	require.Equal(t, "1", attrs["observation.recording_failures"].AsString())
 }
 
-func (*completionTestExporter) Shutdown(context.Context) error { return nil }
+func (e *completionTestExporter) Shutdown(context.Context) error {
+	e.shutdowns.Add(1)
+	return nil
+}
+
+func TestCompletionReplayBatchesAndPreservesExporterOwnership(t *testing.T) {
+	t.Parallel()
+	exporter := &completionTestExporter{}
+	c := NewCompletion(exporter, sdktrace.WithMaxQueueSize(1))
+	main := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
+	replay := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(c.ReplayProcessor(t.Context())),
+	)
+	for range 1025 {
+		_, span := replay.Tracer(Name).Start(t.Context(), "native-record")
+		span.End()
+	}
+	require.NoError(t, replay.Shutdown(t.Context()))
+	require.Zero(t, exporter.shutdowns.Load())
+	require.NoError(t, c.Finalize(t.Context(), main))
+	require.Equal(t, uint64(1), exporter.shutdowns.Load())
+	spans := exporter.snapshot()
+	require.Len(t, spans, 1026)
+	for i, span := range spans {
+		attrs := completionAttrs(span.Attributes())
+		require.Equal(
+			t,
+			strconv.Itoa(i+1),
+			attrs["observation.sequence"].AsString(),
+		)
+	}
+}
+
+func TestCompletionReplayCancellationWhileLiveExporterIsBlocked(t *testing.T) {
+	t.Parallel()
+	exporter := &completionTestExporter{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	c := NewCompletion(exporter, sdktrace.WithMaxExportBatchSize(1))
+	main := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(c))
+	t.Cleanup(
+		func() { close(exporter.release); _ = main.Shutdown(context.Background()) },
+	)
+	_, live := main.Tracer(Name).Start(t.Context(), "live")
+	live.End()
+	select {
+	case <-exporter.entered:
+	case <-time.After(time.Second):
+		t.Fatal("export did not start")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	processor := c.ReplayProcessor(ctx)
+	replay := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(processor))
+	t.Cleanup(func() { _ = replay.Shutdown(context.Background()) })
+	_, native := replay.Tracer(Name).Start(ctx, "native")
+	native.End()
+	cancel()
+	require.ErrorIs(t, processor.ForceFlush(ctx), context.Canceled)
+	require.Equal(t, uint64(1), c.failures.Load())
+	// A live producer must still finish while the shared exporter is blocked.
+	_, next := main.Tracer(Name).Start(t.Context(), "live-after-replay")
+	next.End()
+	require.Equal(t, uint64(3), c.ended.Load())
+}
 
 func TestCompletionRejectsExporterFailure(t *testing.T) {
 	t.Parallel()

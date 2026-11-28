@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"sync"
 
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/tracing"
@@ -56,14 +57,6 @@ func (n *Node) warnIfTracingMisconfigured() {
 }
 
 func (n *Node) setupTracing(ctx context.Context) error {
-	// Set up propagator.
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(
-			propagation.TraceContext{},
-			propagation.Baggage{},
-		),
-	)
-
 	pools := make([][28]byte, 0, len(n.config.tracingAlwaysSamplePools))
 	for _, p := range n.config.tracingAlwaysSamplePools {
 		pool, err := internalconfig.ParsePoolKeyHash(p)
@@ -100,9 +93,15 @@ func (n *Node) setupTracing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if n.config.tracingComplete &&
+		autoexport.IsNoneSpanExporter(traceExporter) {
+		return errors.New(
+			"complete tracing requires a span exporter that produces output",
+		)
+	}
 	res, err := n.telemetryResource(ctx)
 	if err != nil {
-		return err
+		return errors.Join(err, traceExporter.Shutdown(ctx))
 	}
 	var tracerProvider *trace.TracerProvider
 	if n.config.tracingComplete {
@@ -111,22 +110,30 @@ func (n *Node) setupTracing(ctx context.Context) error {
 			trace.WithSpanProcessor(completion),
 			trace.WithResource(res),
 			trace.WithSampler(trace.AlwaysSample()),
+			trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
 		)
 		n.shutdownFuncs = append(
 			n.shutdownFuncs,
 			func(ctx context.Context) error {
+				replay := trace.NewTracerProvider(
+					trace.WithSpanProcessor(completion.ReplayProcessor(ctx)),
+					trace.WithResource(res),
+					trace.WithSampler(trace.AlwaysSample()),
+					trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
+				)
 				transportErr := errors.Join(
 					traceRequestWrites(
 						ctx,
 						n.requestWriteRecorder,
-						tracerProvider,
+						replay,
 					),
 					traceBodyReceives(
 						ctx,
 						n.bodyReceiveRecorder,
-						tracerProvider,
+						replay,
 					),
 				)
+				transportErr = errors.Join(transportErr, replay.Shutdown(ctx))
 				if transportErr != nil {
 					completion.Invalidate()
 				}
@@ -144,6 +151,9 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		)
 		n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
 	}
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{},
+	))
 	otel.SetTracerProvider(tracerProvider)
 	logger := n.config.logger
 	otel.SetErrorHandler(
@@ -317,7 +327,7 @@ func otlpTracesURL(endpoint string) (string, error) {
 // SetupStandaloneTracing installs tracing from cfg for work that runs before
 // or without a Node, such as a Mithril bootstrap ahead of serving. It
 // returns the function that flushes and removes it again; when cfg does not
-// enable tracing, both are no-ops.
+// enable tracing, both are no-ops. Cleanup is safe to call more than once.
 func SetupStandaloneTracing(
 	ctx context.Context,
 	cfg Config,
@@ -334,7 +344,7 @@ func SetupStandaloneTracing(
 	if err := n.setupTracing(ctx); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context) error {
+	shutdown := func(ctx context.Context) error {
 		defer tracing.Disable()
 		defer func() {
 			otel.SetTextMapPropagator(previousPropagator)
@@ -351,5 +361,11 @@ func SetupStandaloneTracing(
 			errs = errors.Join(errs, shutdown(ctx))
 		}
 		return errs
+	}
+	var once sync.Once
+	var shutdownErr error
+	return func(ctx context.Context) error {
+		once.Do(func() { shutdownErr = shutdown(ctx) })
+		return shutdownErr
 	}, nil
 }

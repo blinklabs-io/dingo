@@ -36,6 +36,7 @@ const finalizationSpan = "observation.finalize"
 type Completion struct {
 	source    string
 	batch     sdktrace.SpanProcessor
+	exporter  *completionExporter
 	started   atomic.Uint64
 	ended     atomic.Uint64
 	exported  atomic.Uint64
@@ -53,8 +54,11 @@ func NewCompletion(
 	opts ...sdktrace.BatchSpanProcessorOption,
 ) *Completion {
 	c := &Completion{source: rand.Text()}
+	c.exporter = &completionExporter{
+		exporter: exporter, completion: c, gate: make(chan struct{}, 1),
+	}
 	c.batch = sdktrace.NewBatchSpanProcessor(
-		completionExporter{exporter: exporter, completion: c}, opts...,
+		c.exporter, opts...,
 	)
 	return c
 }
@@ -77,6 +81,11 @@ func (c *Completion) OnStart(ctx context.Context, span sdktrace.ReadWriteSpan) {
 
 // OnEnd counts spans before the SDK can discard them from a full queue.
 func (c *Completion) OnEnd(span sdktrace.ReadOnlySpan) {
+	c.countEnd(span)
+	c.batch.OnEnd(span)
+}
+
+func (c *Completion) countEnd(span sdktrace.ReadOnlySpan) {
 	if span.DroppedAttributes() != 0 || span.DroppedEvents() != 0 ||
 		span.DroppedLinks() != 0 {
 		c.truncated.Add(1)
@@ -84,7 +93,73 @@ func (c *Completion) OnEnd(span sdktrace.ReadOnlySpan) {
 	if span.Name() != finalizationSpan {
 		c.ended.Add(1)
 	}
-	c.batch.OnEnd(span)
+}
+
+// CompleteSpanLimits preserves full identities while retaining the configured
+// count limits, whose overflow is detected by Completion.
+func CompleteSpanLimits() sdktrace.SpanLimits {
+	limits := sdktrace.NewSpanLimits()
+	limits.AttributeValueLengthLimit = -1
+	return limits
+}
+
+// ReplayProcessor batches retained observations on the shutdown caller. Its
+// backpressure cannot reach a live protocol callback or the regular processor.
+// The main provider retains ownership of the shared exporter shutdown.
+func (c *Completion) ReplayProcessor(
+	ctx context.Context,
+) sdktrace.SpanProcessor {
+	return &replayProcessor{completion: c, ctx: ctx}
+}
+
+type replayProcessor struct {
+	completion *Completion
+	ctx        context.Context
+	mu         sync.Mutex
+	spans      []sdktrace.ReadOnlySpan
+	err        error
+}
+
+func (p *replayProcessor) OnStart(
+	ctx context.Context,
+	span sdktrace.ReadWriteSpan,
+) {
+	p.completion.OnStart(ctx, span)
+}
+
+func (p *replayProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
+	p.completion.countEnd(span)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.spans = append(p.spans, span)
+	if len(p.spans) == 512 {
+		p.flush(p.ctx)
+	}
+}
+
+func (p *replayProcessor) flush(ctx context.Context) {
+	if len(p.spans) == 0 {
+		return
+	}
+	// The counters retain every failed batch; repeating accumulated causes
+	// would make the shutdown error grow with the recording window.
+	if err := p.completion.exporter.ExportSpans(ctx, p.spans); err != nil &&
+		p.err == nil {
+		p.err = err
+	}
+	clear(p.spans)
+	p.spans = p.spans[:0]
+}
+
+func (p *replayProcessor) ForceFlush(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.flush(ctx)
+	return p.err
+}
+
+func (p *replayProcessor) Shutdown(ctx context.Context) error {
+	return p.ForceFlush(ctx)
 }
 
 // ForceFlush forwards to the SDK batch processor.
@@ -148,8 +223,10 @@ func (c *Completion) Finalize(
 		)
 		span.End()
 		shutdownErr := provider.Shutdown(ctx)
-		if !complete || !c.finalized.Load() || c.started.Load() != started || c.ended.Load() != ended ||
-			c.exported.Load() != exported || c.failures.Load() != failures ||
+		if !complete || !c.finalized.Load() || c.started.Load() != started ||
+			c.ended.Load() != ended ||
+			c.exported.Load() != exported ||
+			c.failures.Load() != failures ||
 			c.truncated.Load() != truncated ||
 			c.invalid.Load() != invalid ||
 			incompleteObservations() != nativeFailures {
@@ -170,12 +247,21 @@ func (c *Completion) Finalize(
 type completionExporter struct {
 	exporter   sdktrace.SpanExporter
 	completion *Completion
+	gate       chan struct{}
 }
 
 func (e completionExporter) ExportSpans(
 	ctx context.Context,
 	spans []sdktrace.ReadOnlySpan,
 ) error {
+	// SpanExporter does not require concurrent ExportSpans or Shutdown support.
+	select {
+	case e.gate <- struct{}{}:
+		defer func() { <-e.gate }()
+	case <-ctx.Done():
+		e.completion.failures.Add(1)
+		return ctx.Err()
+	}
 	if err := e.exporter.ExportSpans(ctx, spans); err != nil {
 		e.completion.failures.Add(1)
 		return err
@@ -193,5 +279,11 @@ func (e completionExporter) ExportSpans(
 }
 
 func (e completionExporter) Shutdown(ctx context.Context) error {
+	select {
+	case e.gate <- struct{}{}:
+		defer func() { <-e.gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	return e.exporter.Shutdown(ctx)
 }

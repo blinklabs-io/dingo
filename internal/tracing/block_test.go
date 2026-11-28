@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"testing"
 	"time"
 
@@ -30,6 +31,23 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// Not t.Parallel: installs the process-wide tracer provider.
+func TestEndAtKeepsExceptionInsideCapturedBoundary(t *testing.T) {
+	recorder := recordSpans(t)
+	at := time.Now().Add(-time.Hour)
+	_, span := StartAt(
+		t.Context(),
+		"failed-native-operation",
+		at.Add(-time.Second),
+	)
+	EndAt(span, errors.New("native failure"), at)
+	require.Len(t, recorder.Ended(), 1)
+	ended := recorder.Ended()[0]
+	require.Equal(t, at, ended.EndTime())
+	require.Len(t, ended.Events(), 1)
+	require.Equal(t, at, ended.Events()[0].Time)
+}
 
 // Not t.Parallel: every test here installs the process-global tracer
 // provider and the package's block tracing configuration.
