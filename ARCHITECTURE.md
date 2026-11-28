@@ -440,15 +440,21 @@ is not proof that the rest of the node has stopped.
 
 The SDK is a separate module for plugin and chain-role contracts. It cannot
 import the node module or its internal packages, and Cardano-specific types
-are isolated under `sdk/cardano`. Ouroboros reads neutral chain state through
-the SDK ledger role. Node composition adapts the selected built-in Cardano
-mempool provider to the optional SDK mempool role; network transaction
+are isolated under `sdk/cardano`. Ouroboros and chain management read the
+ledger through the SDK ledger role, and chain selection compares neutral SDK points and tips
+through the SDK consensus role. The root composition layer adapts Cardano's
+ledger and observed Praos select views without exposing those concrete
+dependencies to the execution path in either package. A compatibility-only
+alias preserves the original exported `ChainSelectorConfig.Consensus` provider
+type; the import-boundary check exempts that one file and rejects the concrete
+dependency everywhere else. Node composition also adapts the selected built-in
+Cardano mempool provider to the optional SDK mempool role; network transaction
 admission uses that role, while relay, forging and query paths retain the
 domain-owned mempool service. Cardano's default, FIFO and DAG implementations
-remain built in rather than externally supplied. The remaining role adapters
-describe seams that have not yet replaced the node's execution paths.
-Import-boundary checks keep the built-in providers below the SDK role adapter
-and cover both modules.
+remain built in rather than externally supplied. Import-boundary checks cover
+both modules, keep the built-in providers below the SDK role adapter and
+prevent the execution packages from restoring the concrete dependency
+direction.
 
 ## Concurrency and communication
 

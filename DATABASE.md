@@ -97,7 +97,7 @@ behavior, and persisted formats are unchanged. Library callers of Mithril
 local `badger` blob and `sqlite` metadata providers.
 
 The ledger's database keeps no metadata store, so a Mithril import into it
-takes no planner statistics, sets no bulk-load pragmas and drops no deferred
+takes no planner statistics and drops no deferred
 indexes; those belong to the IndexerDB. The `metadata_planner_stats_backfill` sync-state key is a row only a
 v0.94.2 API database holds, recording the history backfill checkpoint its
 statistics were taken after; nothing writes it now. Mithril ready-state cleanup
@@ -147,8 +147,8 @@ limit restored afterwards) on the write connection, outside any transaction, at 
 after each epoch rollover commits, and once a minute in between, though a
 periodic pass starts no sooner than nine times the last pass's duration after
 it ended, so a pass that outlasts the minute is not followed by another at
-once. A pass excludes bulk-mode transitions but not WAL checkpoints, which keep
-the WAL bounded while it runs. `PRAGMA
+once. A pass excludes other planner-statistics passes but not WAL checkpoints,
+which keep the WAL bounded while it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
 in its row count, leaving a steadily growing table with stale statistics. The
 pass holds one write connection throughout, because `analysis_limit` is per
@@ -165,8 +165,8 @@ table, however little it changed since the last one, and sampling bounds the
 index work of each. The write pool has one connection, so writers still wait
 for the run. Sampled analysis updates
 `sqlite_stat1` and does not compute full `sqlite_stat4` histograms; explicit
-full `ANALYZE` remains available for completed backfills. The run is skipped
-during a bulk load. PostgreSQL and MySQL report the operation unsupported.
+full `ANALYZE` remains available for completed backfills. PostgreSQL and MySQL
+report the operation unsupported.
 
 Statistics taken over an imported ledger state misdescribe `utxo`. Every
 imported UTxO is unspent and shares one `added_slot`, so the statistics record
@@ -652,8 +652,7 @@ jitter between runs, so they do not recur at the same offset every day. A run
 that comes due while any connection in the shared SQL pool is in use is
 postponed and rechecked after the shorter of the interval and one minute. For
 PostgreSQL and MySQL, read and write handles share one pool, so read traffic can
-also postpone a run; a bulk-load session that retains a pool connection also
-holds maintenance until that session ends. A job postponed ten consecutive
+also postpone a run. A job postponed ten consecutive
 times logs a warning naming the job.
 
 Dingo stores chain state in two sibling stores:
@@ -1154,9 +1153,7 @@ checksum drift, missing predecessors, unknown phases, inconsistent completion
 state, and a database newer than the binary are hard startup errors. File-backed
 SQLite uses a cross-process lock file and in-memory SQLite uses a process lock. Store
 readiness remains false until the locked, offline run succeeds. PostgreSQL/MySQL
-advisory locks are connection-owned for the complete migration run. Bulk-load
-session settings are held on a dedicated connection for the duration of a bulk
-window and restored before that connection returns to the pool. Optional SQLite
+advisory locks are connection-owned for the complete migration run. Optional SQLite
 VACUUM receives the provider stop context. The SQLite driver requests
 `sqlite3_interrupt` when an `ExecContext` or `QueryContext` context is canceled.
 A progress callback retains cancellation observed before execution, so
@@ -5195,7 +5192,7 @@ erDiagram
 | `node_settings` | `id`, `storage_mode`, `network` | PK `id`; singleton row `id = 1` | An IndexerDB's compatibility mirror of its `storage_mode` and `network` gates, superseded by `node_settings_gate` below. The row is immutable after creation: `InsertNodeSettings` is `ON CONFLICT (id) DO NOTHING` on sqlite/postgres and a no-op `ON DUPLICATE KEY UPDATE` on mysql, and `BackfillNodeSettingsNetwork` only fills an empty `network` once. `metadataGateValues` reads it first and lets `node_settings_gate` override it. The ledger's database reads it once, in the move of a v0.94.2 database's settings into `dingo.dbinfo` (see "Node settings" below), and never writes it. |
 | `node_settings_gate` | `name`, `value`, `recorded_epoch`, `recorded_slot` | PK `name` | An IndexerDB's node settings, one row per gate of `database/nodesettings.Gates()` plus the `alonzo_pparams_unit` marker, as encoded strings. `recorded_epoch`/`recorded_slot` stamp the write and are zero before the first block; every write path converts them with the `checkedInt64` guard. `SettingsStore.GetNodeSettingsGates` reads them as a `nodesettings.Values` map and `SetNodeSettingsGates` upserts one row per gate. Enforcement is `nodesettings.Evaluate`, not this table. A PostgreSQL or MySQL IndexerDB is shared across processes, so `evaluateAndPersistGates` reserves an IndexerDB's first-ever values in one `InsertNodeSettingsGatesIfAbsent` transaction (`ON CONFLICT (name) DO NOTHING` on sqlite/postgres, `INSERT IGNORE` on mysql), rolled back unless every name's insert wins, and a losing opener re-evaluates against the winner's values. On the ledger's database the table holds the per-family state mask, read and written only there, and a v0.94.2 database's settings, which the first open copies into `dingo.dbinfo` (see "Node settings" below); the ledger reads no other row. Migration `v20` seeds the `alonzo_pparams_unit` marker in every store. |
 | `tip` | `id`, `hash`, `slot`, `block_number` | PK `id` | The point an IndexerDB's rows reach, written by its writer. The ledger's database does not use the table: its tip is block-store chain state (`chainstate/tip`). A v0.94.2 database holds the ledger tip here; the first open copies it into the block store and leaves the row, which adopting an API database as an IndexerDB still reads. Nothing advances the row afterwards; a revert of the metadata store (`Database.RevertStoredLedgerAfterSlot`) lowers a row that is above its target in the transaction that reverts the rows, so the row never names a block past the rows it sits beside. A database that never had a row is given none. |
-| `epoch` | `id`, `epoch_id`, `start_slot`, `era_id`, `slot_length`, `length_in_slots`, `nonce`, `evolving_nonce`, `candidate_nonce`, `last_epoch_block_nonce` | PK `id`; unique `epoch_id` | Epoch nonce and era boundary state. Rows may be sparse: when the next applied block jumps over one or more empty epochs, Dingo writes only the target epoch row because consensus ticks once at that target and the ledger `NEWEPOCH` rule does not run for a non-successor signal, with one exception: a jump that crosses the Byron-to-Shelley boundary also writes the first Shelley row, because translation initializes the Shelley state at that epoch. The era history is built from the era geometry, not from the surviving rows alone: epochs between two rows are priced at their era's geometry, and an era change across a gap takes its boundary from the transition epoch (slot geometry when the epoch lengths differ, the scheduled epoch of a `TriggerAtEpoch` era, otherwise the successor of the ledger epoch label), so every era's end equals the next era's start. The hard-fork summary, the node-to-client era-history query and the hard-fork event all use that epoch. A numeric gap therefore preserves the ledger epoch label at the last contiguous row, except that Byron-to-Shelley translation resets it to the first Shelley row. `last_epoch_block_nonce` is the Praos lab carried at the boundary: the previous epoch's last block `PrevHash`, or the previously carried lab when that epoch had no blocks. Join snapshots and rewards with `epoch.epoch_id = ... .epoch`. |
+| `epoch` | `id`, `epoch_id`, `start_slot`, `era_id`, `slot_length`, `length_in_slots`, `nonce`, `evolving_nonce`, `candidate_nonce`, `last_epoch_block_nonce` | PK `id`; unique `epoch_id`; index `start_slot` | Epoch nonce and era boundary state. Rows may be sparse: when the next applied block jumps over one or more empty epochs, Dingo writes only the target epoch row because consensus ticks once at that target and the ledger `NEWEPOCH` rule does not run for a non-successor signal, with one exception: a jump that crosses the Byron-to-Shelley boundary also writes the first Shelley row, because translation initializes the Shelley state at that epoch. The era history is built from the era geometry, not from the surviving rows alone: epochs between two rows are priced at their era's geometry, and an era change across a gap takes its boundary from the transition epoch (slot geometry when the epoch lengths differ, the scheduled epoch of a `TriggerAtEpoch` era, otherwise the successor of the ledger epoch label), so every era's end equals the next era's start. The hard-fork summary, the node-to-client era-history query and the hard-fork event all use that epoch. A numeric gap therefore preserves the ledger epoch label at the last contiguous row, except that Byron-to-Shelley translation resets it to the first Shelley row. `last_epoch_block_nonce` is the Praos lab carried at the boundary: the previous epoch's last block `PrevHash`, or the previously carried lab when that epoch had no blocks. Join snapshots and rewards with `epoch.epoch_id = ... .epoch`. |
 | `block_nonce` | `id`, `hash`, `slot`, `nonce`, `is_checkpoint` | PK `id`; unique `idx_block_nonce_slot_hash` `(slot, hash)` (schema version 56; replaces `hash_slot` `(hash, slot)`, which also left every slot read scanning the table) | Per-block nonce history (cumulative evolving nonce through each block) used by Praos nonce computation, and the durable record of applied block points. Block application writes a row for every applied block of every era; `nonce` is NULL for an era with no evolving nonce (Byron), so readers of applied points (`GetLatestBlockNonce`, `GetBlockNoncesInSlotRange`) must not filter on it. Databases written before every era recorded a point have no row for an applied Byron block. New Mithril imports retain the ledger cursor at the stable imported anchor, so ordinary replay creates subsequent nonce rows. For databases produced by older releases, `healMithrilGapBlockNonces` can reconstruct missing gap-block rows at startup (see below). |
 | `network_state` | `id`, `treasury`, `reserves`, `slot` | PK `id`; unique `slot` | Treasury/reserves at a slot. Genesis sync writes the slot-0 baseline with treasury `0` and reserves equal to `maxLovelaceSupply` minus the combined Byron and Shelley genesis UTxO values. Startup also adds that baseline to an older matching-genesis database when this table is empty. It does not rewrite a non-empty pot history; operators of a pre-feature from-genesis database that already contains later `network_state` rows must resync to reconstruct the correct history. On a network that starts in Byron, the Byron-to-Shelley epoch rollover writes a row at the first Shelley slot whose reserves are `maxLovelaceSupply` minus the live UTxO balance (`GetLiveUtxoLovelace`), replacing the genesis baseline, so value that left circulation during Byron is counted as reserves. An empty live UTxO set means the table was not populated, so the rollover fails and nothing from it is committed. A database that crossed that boundary without this row keeps the genesis value and must resync. Mithril import instead writes the certified `NewEpochState.AccountState` treasury/reserves at the imported tip, to the LedgerDB set. `GetNetworkState` returns the latest row; `GetNetworkStateAsOfSlot` (`slot <= ?` ordered newest-first) resolves the row in effect at an arbitrary historical slot instead, which `ledger.totalCirculatingSupply` uses to answer a pinned `GetStakeDistribution` query's circulating-supply denominator as of that same pinned point rather than always the current one. |
 | `network_donation` | `id`, `slot`, `epoch`, `amount` | PK `id`; unique `slot`; index `epoch` | Per-block Conway treasury donation, tagged with its epoch. `amount` is a plain integer column (not `types.Uint64`) so `SUM` aggregates directly across backends. All donation sources applied under the same block slot, including Leios endorser-block effects recorded under a ranking block, are accumulated before this per-slot row is written. Donations accumulate during an epoch and are moved into `network_state.treasury` at the next epoch boundary; rows are kept (not deleted on apply) so a rollback drops them by slot and re-application re-derives the same total. A ledger-state import (`seedImportedEpochDonations`) deletes the anchor epoch's donations in the LedgerDB set and, when the snapshot's `UTxOState.utxosDonation` is nonzero, writes one row at the anchor slot carrying it, so the next boundary's treasury credit and RATIFY seed include the donations collected before the anchor. That row replaces any rows local replay wrote for the anchor epoch before a catch-up import, since the snapshot total already covers them. `MetadataStore.ListNetworkDonations` returns every row in slot order, for loading the live UTxO set's copy. |
@@ -6395,6 +6392,12 @@ MySQL, with no partial indexes, indexes `(datum_hash(32), deleted_slot)`),
 indexes behind `BlockHoldsActivePayloads`. `TestActivePayloadQueriesUseIndexes`
 pins the plans.
 
+Migration `epoch-start-slot-index` (identifier derived from its name, after
+`active-payload-indexes`, declared in `migration-manifests/`) adds
+`idx_epoch_start_slot` (`epoch(start_slot)`), which serves the newest epoch
+starting at or before a slot. `TestDrepPageResolvesRegistrationEpochBySeek`
+pins the DRep page's use of it.
+
 #### Mithril API reward-live-stake finalization
 
 After historical metadata backfill, API startup rebuilds reward stake from
@@ -6936,8 +6939,7 @@ SQLite moves that journal to an anonymous temp file once it exceeds its
 64 KiB in-memory threshold; with `temp_store=MEMORY` it stays in RAM, bounded
 by the pages one statement touches. Sorter, materialised-subquery and
 index-build temporaries on that connection also stay in RAM. `synchronous` and
-`journal_mode` are unchanged, and `RestoreNormalPragmas` restores
-`temp_store=MEMORY` rather than the SQLite default.
+`journal_mode` are unchanged.
 
 **Periodic forced WAL checkpoint (`checkpointWAL`,
 `database/plugin/metadata/sqlite/shared_sqlstore.go`).** Moving the checkpoint
@@ -6976,21 +6978,6 @@ data, so running it beside the ledger import would create two independent
 SQLite metadata writers. Both phases retain idempotent resume behavior; an
 interruption retries incomplete work without requiring their metadata
 transactions to overlap.
-
-Explicit bulk mode, used by Mithril ledger-state import and by unvalidated
-ledger replay, pauses this scheduled checkpoint callback. Entering bulk mode
-first drains an in-flight callback, so a TRUNCATE attempt cannot take the
-writer lock during the import's metadata writes; restoring normal pragmas
-re-enables it. Bulk mode also caps SQLite auxiliary sorter threads at
-`min(4, GOMAXPROCS-1)` for index builds; normal-mode restore returns the
-setting to 4, the value every connection gets from `sqliteCommonPragmas`, so
-the deferred index rebuild that runs after the restore still sorts with
-helper threads. The writer's `wal_autocheckpoint` stays 0 throughout, so the
-same ticker runs `sqlstore.Config.BulkCheckpoint` instead: `passiveCheckpointWAL`
-issues PASSIVE on its own connection, which never takes the writer lock, and
-keeps backfilling committed import frames so the WAL does not hold the whole
-import. If the caller's final pragma restore fails, the next scheduled
-checkpoint retries it and runs TRUNCATE only after recovery succeeds.
 
 Startup migrations commit on the write connection before `Store.Start` marks
 the store ready and starts the scheduled ticker. `Store.Start` therefore runs
@@ -9627,7 +9614,10 @@ inherit cancellation from the request-backed read transaction. The pool pages
 count first and short-circuit offsets beyond the matching total.
 `GetDrepsPage` instead returns the matching total from the page statement
 (`COUNT(*) OVER ()`), so a non-empty page aggregates the delegation tables
-once; only an empty page past offset 0 issues a separate count. Amount
+once; only an empty page past offset 0 issues a separate count. Every DRep
+row is built before the page is cut, so its registration epoch is one seek on
+`idx_epoch_start_slot` (`ORDER BY start_slot DESC LIMIT 1`); `MAX(epoch_id)`
+over the same range walks the epoch table once per DRep. Amount
 ordering reads the maintained `reward_live_stake` aggregate and falls back to
 an indexed per-account UTxO sum only when that account has no current
 aggregate row. The adapter enriches only
