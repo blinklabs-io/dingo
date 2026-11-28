@@ -305,11 +305,20 @@ func TestEventSubscribeRejectsUnknownType(t *testing.T) {
 	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(stream.Err()))
 }
 
+// eventPublishBurstBound bounds the publish burst in
+// TestEventSlowSubscriberDoesNotStallBusOrOthers. Unlike eventTestWait it
+// measures the publisher itself: 200 in-memory publishes on the test
+// goroutine. A bus that waited on the slow subscriber for even 10 ms per
+// event would exceed it.
+const eventPublishBurstBound = 2 * time.Second
+
 // A subscriber that never reads must not slow the node's own EventBus
 // publishers or other subscribers.
+//
+// Not t.Parallel: the burst is a wall-clock measurement. Sequential tests run
+// before the package's parallel ones are released, so no other bark test
+// competes with the burst for a processor.
 func TestEventSlowSubscriberDoesNotStallBusOrOthers(t *testing.T) {
-	t.Parallel()
-
 	f := newEventFixture(t, nil, false)
 	_ = openSubscribe(t, f) // never read from
 	fast := startSubscribe(t, f)
@@ -319,7 +328,7 @@ func TestEventSlowSubscriberDoesNotStallBusOrOthers(t *testing.T) {
 	for i := range 200 {
 		f.publishChurn("p:" + string(rune('a'+i%26)))
 	}
-	require.Less(t, time.Since(start), eventTestWait)
+	require.Less(t, time.Since(start), eventPublishBurstBound)
 
 	// The fast reader still sees events after the burst.
 	f.publishChurn("tail:1")
