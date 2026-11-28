@@ -707,17 +707,21 @@ func (g *sendGuard) stop() {
 
 // begin marks the batch ending at cursor as in flight. It is stored before
 // the checks below, and the watcher reads it after observing a change, so a
-// lag or close is seen by at least one of them.
+// lag or close is seen by at least one of them. When a check fails no Send
+// follows, so the mark is cleared: the watcher must not end the stream or
+// close the connection for a batch that was never sent.
 func (g *sendGuard) begin(cursor uint64, lagErr func() error) error {
 	g.mu.Lock()
 	g.sending = cursor + 1
 	g.mu.Unlock()
 	select {
 	case <-g.hub.closed:
+		g.end()
 		return errEventServiceClosing()
 	default:
 	}
 	if g.hub.lagged(cursor) {
+		g.end()
 		return lagErr()
 	}
 	return nil
