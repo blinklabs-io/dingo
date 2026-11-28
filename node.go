@@ -730,6 +730,7 @@ func (n *Node) newOuroborosConfig(
 		EventBus:                       n.eventBus,
 		ConnManager:                    n.connManager,
 		LedgerState:                    n.ledgerState,
+		ChainLedger:                    newSDKLedgerRole(n.ledgerState),
 		LeiosAnnouncementLedger:        n.ledgerState,
 		Mempool:                        n.mempool,
 		ChainMempool:                   n.chainMempool,
@@ -795,6 +796,17 @@ func (n *Node) newOuroborosConfig(
 		// leaves the limiter off at zero, so the node must set it.
 		MaxTxSubmissionsPerSecond: defaultMaxTxSubmissionsPerSecond,
 	}
+}
+
+func newSDKLedgerRole(state *ledger.LedgerState) sdkchain.Ledger {
+	if state == nil {
+		return nil
+	}
+	role, err := sdkcardano.NewLedgerRole(state)
+	if err != nil {
+		return nil
+	}
+	return role
 }
 
 func newCardanoMempoolRole(source mempool.Service) (sdkchain.Mempool, error) {
