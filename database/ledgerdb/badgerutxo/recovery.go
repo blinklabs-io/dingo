@@ -328,7 +328,10 @@ func (s *Store) Restore(ctx context.Context, r io.Reader) error {
 	}
 	// A backup written by a store without an index, or before it existed,
 	// carries outputs with no index rows and no completion marker.
-	return s.ensureAddressIndex()
+	if err := s.ensureAddressIndex(); err != nil {
+		return err
+	}
+	return s.migrateLayout()
 }
 
 // backupBatchBytes is how much row data goes into one KVList of a checkpoint

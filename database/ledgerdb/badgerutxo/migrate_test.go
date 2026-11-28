@@ -15,6 +15,7 @@
 package badgerutxo_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -34,7 +35,10 @@ type retiredLayout struct {
 	slot        uint64
 }
 
-func writeRetiredLayout(t *testing.T, dir string) retiredLayout {
+func seedRetiredLayout(
+	t *testing.T,
+	dir string,
+) (retiredLayout, *badgerutxo.Store) {
 	t.Helper()
 	l := retiredLayout{
 		record: badgerutxo.RewardRecord{
@@ -58,6 +62,12 @@ func writeRetiredLayout(t *testing.T, dir string) retiredLayout {
 	require.NoError(t, s.WriteRetiredLayoutForTest(
 		l.record, l.snapshot, l.baselineKey, l.baseline, l.slot,
 	))
+	return l, s
+}
+
+func writeRetiredLayout(t *testing.T, dir string) retiredLayout {
+	t.Helper()
+	l, s := seedRetiredLayout(t, dir)
 	require.NoError(t, s.Close())
 	return l
 }
@@ -104,6 +114,20 @@ func TestLayoutMigrationRemovesRetiredKeys(t *testing.T) {
 	s := open(t, dir)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	requireCurrentLayout(t, s, l)
+}
+
+func TestRestoreMigratesRetiredLayout(t *testing.T) {
+	t.Parallel()
+	l, source := seedRetiredLayout(t, t.TempDir())
+	var backup bytes.Buffer
+	require.NoError(t, source.Backup(t.Context(), &backup))
+	require.NoError(t, source.Close())
+
+	destination := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, destination.Close()) })
+	require.NoError(t, destination.Reset())
+	require.NoError(t, destination.Restore(t.Context(), &backup))
+	requireCurrentLayout(t, destination, l)
 }
 
 func TestLayoutMigrationResumesAfterInterruption(t *testing.T) {
