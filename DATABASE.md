@@ -7317,9 +7317,12 @@ does not wait for SQLite locks. The current code first runs PASSIVE, which
 does not wait for readers, and attempts TRUNCATE only after PASSIVE reports
 the WAL fully drained. If a reader at the WAL tip still prevents truncation,
 SQLite returns `busy=1` immediately; the result is logged at `Warn`, and the
-next tick retries. The checkpoint statements never run on `writeDB`, and the
-truncate attempt returns at once, so a checkpoint blocked by a reader cannot
-stall a concurrent write behind the write pool's sole connection. SQLite
+next tick retries. The checkpoint statements never run on `writeDB`, so a
+checkpoint blocked by a reader never waits out a busy timeout while holding
+the write pool's sole connection. The truncate attempt does hold that
+connection while it runs (described below), so writes wait for the attempt:
+briefly when a reader makes it busy, and for the copy of the frames committed
+since PASSIVE plus the database fsync when it succeeds. SQLite
 tracks WAL locks at the shared-memory and file level rather than per
 `database/sql` connection, so the dedicated connection still observes a
 snapshot held open through `readDB`.

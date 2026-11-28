@@ -364,8 +364,9 @@ const checkpointTruncateEvery = 60
 // snapshot took 30.04s, blocked a concurrent writeDB insert for 29.99s of
 // that, and still finished with busy=1 (no truncation). A dedicated
 // connection with busy_timeout(0) returns the busy=1 outcome immediately.
-// checkpointWAL below uses that dedicated connection instead, so a blocked
-// checkpoint tick never waits while a reader or writer holds a SQLite lock.
+// checkpointWAL below runs its statements on that dedicated connection
+// instead, so a checkpoint blocked by a SQLite lock returns at once rather
+// than waiting out a busy timeout.
 const checkpointBusyTimeout = 0 * time.Millisecond
 
 // checkpointWAL returns a Store.Checkpoint callback that attempts
@@ -373,9 +374,9 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // PASSIVE first and TRUNCATE only once PASSIVE reports the WAL fully drained,
 // see checkpointWALWith -- against a dedicated connection opened fresh for each
 // attempt and closed immediately after -- never against writeDB or readDB.
-// See checkpointBusyTimeout's doc comment for why: writeDB's sole connection
-// has to stay free for real writes, and the whole point of this design is to
-// give up quickly on a blocked checkpoint rather than occupy it. SQLite
+// See checkpointBusyTimeout's doc comment for why: a checkpoint blocked by a
+// SQLite lock has to give up at once rather than occupy writeDB's sole
+// connection for a busy timeout. SQLite
 // tracks WAL locks at the shared-memory/file level rather than per
 // database/sql connection, so a separate connection to the same file still
 // correctly observes (or reports busy against) a snapshot readDB holds open.
@@ -391,7 +392,8 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // The TRUNCATE attempt holds writeDB's only connection (see
 // holdWriteConnection) while it runs, so no write transaction of the write
 // pool is open when it asks SQLite for the writer lock. It issues no statement
-// on that connection.
+// on that connection, but writes wait for the attempt to finish: briefly when
+// it is busy, and for the frame copy and database fsync when it succeeds.
 func checkpointWAL(
 	databaseURI string,
 	writeDB *sql.DB,
