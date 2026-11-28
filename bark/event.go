@@ -16,6 +16,7 @@ package bark
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -47,7 +48,7 @@ const (
 	// full send window unacknowledged before its stream is closed.
 	eventAckTimeout = 30 * time.Second
 	// eventStalledConnGrace is how long a send the guard has already ended
-	// may stay blocked before the guard ends its connection's write as well.
+	// may stay blocked before the guard closes its connection as well.
 	// It applies only to a stream that has lagged out of the ring or is
 	// being closed for shutdown.
 	eventStalledConnGrace = time.Second
@@ -730,7 +731,7 @@ func (g *sendGuard) end() {
 
 // sendError maps a failed Send to the reason the guard ended it, if any.
 func (g *sendGuard) sendError(err error, lagErr func() error) error {
-	// Send has returned, so the watcher must not expire the connection.
+	// Send has returned, so the watcher must not close the connection.
 	g.end()
 	switch g.expired.Load() {
 	case sendExpiredLagged:
@@ -749,21 +750,32 @@ func (g *sendGuard) watch(ctx context.Context) {
 	// The stream reset that ends the send is a frame queued behind the
 	// connection's pending write. A client that has stopped reading the
 	// connection itself, such as a stopped process, never lets that write
-	// finish, so the send stays blocked and the connection's write must be
-	// expired too. That closes the connection and any other call on it,
-	// none of which can progress while the connection is stuck.
+	// finish, so the send stays blocked and the connection must be closed
+	// too. That ends any other call on it, none of which can progress while
+	// the connection is stuck.
 	timer := time.NewTimer(eventStalledConnGrace)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		g.mu.Lock()
 		if g.sending != 0 {
-			_ = g.conn.SetWriteDeadline(time.Unix(1, 0))
+			_ = transportConn(g.conn).Close()
 		}
 		g.mu.Unlock()
 	case <-g.done:
 	case <-ctx.Done():
 	}
+}
+
+// transportConn returns the connection under TLS. Closing a TLS connection
+// first writes close_notify under its own five-second write deadline, which a
+// client that has stopped reading holds for all of it; closing the transport
+// fails that write at once.
+func transportConn(c net.Conn) net.Conn {
+	if tc, ok := c.(*tls.Conn); ok {
+		return tc.NetConn()
+	}
+	return c
 }
 
 // watchSends expires the write of a batch that lags out of the ring or is in
