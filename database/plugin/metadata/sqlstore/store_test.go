@@ -56,8 +56,9 @@ func newTestStore(t *testing.T) *Store {
 	)
 	require.NoError(t, err)
 	store, err := New(Config{
-		WriteDB: db,
-		Dialect: SQLiteDialect(),
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
 	})
 	require.NoError(t, err)
 	require.NoError(t, store.Start(context.Background()))
@@ -102,131 +103,6 @@ func TestTransactionSavepointAndCommit(t *testing.T) {
 		"SELECT COUNT(*) FROM item",
 	).Scan(&count))
 	require.Equal(t, 1, count)
-}
-
-func TestSQLiteBulkModeKeepsPlannerAndWritersAvailable(t *testing.T) {
-	t.Parallel()
-	store := newTestStore(t)
-	store.writeDB.SetMaxOpenConns(1)
-	require.NoError(t, store.SetBulkLoadPragmas())
-	require.NoError(t, store.UpdatePlannerStats())
-
-	first := store.Transaction(t.Context())
-	secondStarted := make(chan struct{})
-	secondDone := make(chan error, 1)
-	go func() {
-		second := store.Transaction(t.Context())
-		close(secondStarted)
-		secondDone <- second.Commit()
-	}()
-
-	select {
-	case <-secondStarted:
-		t.Fatal("second writer bypassed SQLite pool serialization")
-	case <-time.After(50 * time.Millisecond):
-	}
-	require.NoError(t, first.Commit())
-	select {
-	case <-secondStarted:
-	case <-time.After(time.Second):
-		t.Fatal("second writer remained blocked after first commit")
-	}
-	require.NoError(t, <-secondDone)
-	require.NoError(t, store.RestoreNormalPragmas())
-}
-
-func TestBulkModeSerializesAndSuppressesCheckpoints(t *testing.T) {
-	t.Parallel()
-	store := newTestStore(t)
-	gateErr := errors.New("scheduled work gate not held")
-	gateHeld := func() bool {
-		if store.scheduledWorkMu.TryLock() {
-			store.scheduledWorkMu.Unlock()
-			return false
-		}
-		return true
-	}
-	var checkpointCalls atomic.Uint32
-	checkpointErr := errors.New("checkpoint called")
-	store.checkpoint = func(context.Context) error {
-		if !gateHeld() {
-			return gateErr
-		}
-		checkpointCalls.Add(1)
-		return checkpointErr
-	}
-	dialect := store.dialect.(dialect)
-	setBulk := dialect.setBulk
-	dialect.setBulk = func(ctx context.Context, exec Execer) error {
-		if !gateHeld() {
-			return gateErr
-		}
-		return setBulk(ctx, exec)
-	}
-	store.dialect = dialect
-
-	require.ErrorIs(t, store.runCheckpoint(t.Context()), checkpointErr)
-	require.NoError(t, store.SetBulkLoadPragmas())
-	require.NoError(t, store.runCheckpoint(t.Context()))
-	require.Equal(t, uint32(1), checkpointCalls.Load())
-
-	require.NoError(t, store.RestoreNormalPragmas())
-	require.ErrorIs(t, store.runCheckpoint(t.Context()), checkpointErr)
-	require.Equal(t, uint32(2), checkpointCalls.Load())
-}
-
-func TestCheckpointRecoversFailedBulkModeRestore(t *testing.T) {
-	t.Parallel()
-	store := newTestStore(t)
-	dialect := store.dialect.(dialect)
-	restore := dialect.restore
-	restoreErr := errors.New("restore failed")
-	var restoreCalls atomic.Uint32
-	dialect.restore = func(ctx context.Context, exec Execer) error {
-		if restoreCalls.Add(1) == 1 {
-			return restoreErr
-		}
-		return restore(ctx, exec)
-	}
-	store.dialect = dialect
-	var checkpointCalls atomic.Uint32
-	store.checkpoint = func(context.Context) error {
-		checkpointCalls.Add(1)
-		return nil
-	}
-
-	require.NoError(t, store.SetBulkLoadPragmas())
-	require.ErrorIs(t, store.RestoreNormalPragmas(), restoreErr)
-	require.NoError(t, store.runCheckpoint(t.Context()))
-	require.Equal(t, uint32(2), restoreCalls.Load())
-	require.Equal(t, uint32(1), checkpointCalls.Load())
-}
-
-// TestBulkModeRunsBulkCheckpoint pins that the scheduled tick keeps running
-// the bulk-mode hook while the normal checkpoint is suppressed, so a provider
-// can keep the WAL bounded during an import.
-func TestBulkModeRunsBulkCheckpoint(t *testing.T) {
-	t.Parallel()
-	store := newTestStore(t)
-	var checkpointCalls, bulkCalls atomic.Uint32
-	store.checkpoint = func(context.Context) error {
-		checkpointCalls.Add(1)
-		return nil
-	}
-	store.bulkCheckpoint = func(context.Context) error {
-		bulkCalls.Add(1)
-		return nil
-	}
-
-	require.NoError(t, store.SetBulkLoadPragmas())
-	require.NoError(t, store.runCheckpoint(t.Context()))
-	require.Equal(t, uint32(1), bulkCalls.Load())
-	require.Zero(t, checkpointCalls.Load())
-
-	require.NoError(t, store.RestoreNormalPragmas())
-	require.NoError(t, store.runCheckpoint(t.Context()))
-	require.Equal(t, uint32(1), bulkCalls.Load())
-	require.Equal(t, uint32(1), checkpointCalls.Load())
 }
 
 // TestStartRunsBulkCheckpointDuringMigrations pins that the writer-free
@@ -562,7 +438,11 @@ func TestStoreReadinessGatesTransactions(t *testing.T) {
 		),
 	)
 	require.NoError(t, err)
-	store, err := New(Config{WriteDB: db, Dialect: SQLiteDialect()})
+	store, err := New(Config{
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
+	})
 	require.NoError(t, err)
 	transaction := store.Transaction(t.Context())
 	require.ErrorContains(t, transaction.Commit(), "not ready")
@@ -618,8 +498,9 @@ func TestStoreMaintenanceLifecycle(t *testing.T) {
 	started := make(chan struct{})
 	var calls atomic.Uint32
 	store, err := New(Config{
-		WriteDB: db,
-		Dialect: SQLiteDialect(),
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
 		Maintenance: func(ctx context.Context) error {
 			if calls.Add(1) == 1 {
 				close(started)
@@ -657,8 +538,9 @@ func TestStoreCheckpointLifecycle(t *testing.T) {
 	started := make(chan struct{})
 	var calls atomic.Uint32
 	store, err := New(Config{
-		WriteDB: db,
-		Dialect: SQLiteDialect(),
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
 		Checkpoint: func(ctx context.Context) error {
 			if calls.Add(1) == 1 {
 				close(started)
@@ -693,8 +575,9 @@ func TestStoreVacuumTickerIsIndependentFromMaintenance(t *testing.T) {
 	var maintenanceCalls atomic.Uint32
 	var vacuumCalls atomic.Uint32
 	store, err := New(Config{
-		WriteDB: db,
-		Dialect: SQLiteDialect(),
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
 		Maintenance: func(context.Context) error {
 			maintenanceCalls.Add(1)
 			return nil
@@ -736,8 +619,9 @@ func TestStoreCloseContextCanWaitAfterVacuumTimeout(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	store, err := New(Config{
-		WriteDB: db,
-		Dialect: SQLiteDialect(),
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
 		Vacuum: func(ctx context.Context) error {
 			close(started)
 			<-ctx.Done()
@@ -787,8 +671,9 @@ func TestStoreCheckpointTickerIndependentOfVacuum(t *testing.T) {
 	var vacuumCalls atomic.Uint32
 	var checkpointCalls atomic.Uint32
 	store, err := New(Config{
-		WriteDB: db,
-		Dialect: SQLiteDialect(),
+		WriteDB:           db,
+		Dialect:           SQLiteDialect(),
+		LazyHotStatements: true,
 		Vacuum: func(ctx context.Context) error {
 			if vacuumCalls.Add(1) == 1 {
 				close(vacuumStarted)
@@ -866,7 +751,11 @@ func TestStoreStartsForPostgresDialect(t *testing.T) {
 		),
 	)
 	require.NoError(t, err)
-	store, err := New(Config{WriteDB: db, Dialect: PostgresDialect()})
+	store, err := New(Config{
+		WriteDB:           db,
+		Dialect:           PostgresDialect(),
+		LazyHotStatements: true,
+	})
 	require.NoError(t, err)
 	err = store.Start(context.Background())
 	require.NoError(t, err)
@@ -1000,8 +889,5 @@ func TestUpdatePlannerStatsContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, store.UpdatePlannerStatsContext(ctx), context.Canceled)
-	require.NoError(t, store.SetBulkLoadPragmas())
-	require.ErrorIs(t, store.UpdatePlannerStatsContext(ctx), context.Canceled)
-	require.NoError(t, store.RestoreNormalPragmas())
 	require.NoError(t, store.UpdatePlannerStatsContext(t.Context()))
 }

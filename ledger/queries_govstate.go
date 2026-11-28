@@ -47,13 +47,13 @@ var noFuturePParams = cbor.RawMessage{0x81, 0x00}
 // stand at the tip. The reference node also returns the DRep pulsing state it
 // froze at the boundary that opened the epoch and the ratification outcome
 // computed from it. The pulsing snapshot's DRep distribution is the one the
-// boundary recorded and its pool distribution is the boundary's mark snapshot,
-// so neither moves with stake during the epoch; the query is refused when
-// either is missing. A ratification outcome is not stored and cannot be
-// rebuilt from live state. It is empty exactly when no governance action
-// exists to ratify, expire or enact, so the query is answered only then, with
-// empty proposals, no enacted or expired actions, no delay and no scheduled
-// parameter change; while an action is pending it fails with
+// governance boundary snapshot recorded and its pool distribution is the
+// boundary's mark snapshot, so neither moves with stake during the epoch; the
+// query is refused when either is missing. The reply does not encode a
+// ratification outcome. That outcome is empty exactly when no governance
+// action exists to ratify, expire or enact, so the query is answered only
+// then, with empty proposals, no enacted or expired actions, no delay and no
+// scheduled parameter change; while an action is pending it fails with
 // ErrQueryNotAnswered rather than report no outcome.
 //
 // A pinned point is answered only when it is the current tip, which is what a
@@ -408,7 +408,7 @@ func (ls *LedgerState) govStatePulsingState(
 	currentPParams cbor.RawMessage,
 	prevPParams cbor.RawMessage,
 ) (cbor.RawMessage, error) {
-	drepDistr, err := ls.govStateDRepDistribution(epoch, txn)
+	drepDistr, err := ls.govStateDRepDistribution(epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -505,124 +505,46 @@ func drepStateFromReply(reply any) (olocalstatequery.DRepStateResult, error) {
 }
 
 // govStateDRepDistribution returns the DRep distribution the boundary that
-// opened epoch froze for the pulser. Live voting power moves with every stake
-// transfer, reward and registration in the epoch, while the reference pulser
-// keeps the distribution of its boundary, so only the recorded one is served.
-// A boundary this node did not process, such as one before a snapshot import
-// or an upgrade, recorded none, and the query is then refused.
+// opened epoch froze for the pulser, encoded as a bare map: the snapshot
+// carries the map itself, without the single-element wrapper a query reply
+// adds. Live voting power moves with every stake transfer, reward and
+// registration in the epoch, while the reference pulser keeps the
+// distribution of its boundary, so only the boundary snapshot is served. An
+// epoch whose snapshot the live UTxO set does not hold, such as one opened
+// before a snapshot import, is refused.
 func (ls *LedgerState) govStateDRepDistribution(
 	epoch models.Epoch,
-	txn ledgerdb.Txn,
 ) (cbor.RawMessage, error) {
-	snapshot, err := ls.ledgerDB().GetDRepDistributionSnapshot(
-		epoch.EpochId, txn,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("get DRep distribution snapshot: %w", err)
-	}
-	if snapshot == nil {
+	r := ls.governanceBoundaryReader()
+	if r == nil {
 		return nil, queryNotAnswered(
 			"GetGovState", missingDRepDistributionSnapshot,
 		)
 	}
-	return cbor.RawMessage(snapshot.Distribution), nil
-}
-
-// captureDRepDistributionSnapshot records the DRep distribution of a boundary
-// for the epoch it opens. It runs in the rollover transaction after enactment,
-// proposal refunds and donations, before any block of the new epoch, which is
-// the state the reference pulser starts from.
-func (ls *LedgerState) captureDRepDistributionSnapshot(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-	epoch uint64,
-	boundarySlot uint64,
-) error {
-	distr, err := ls.liveDRepDistribution(ctx, txn)
+	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, nil)
 	if err != nil {
-		return fmt.Errorf(
-			"compute DRep distribution of epoch %d: %w",
-			epoch,
-			err,
+		return nil, fmt.Errorf(
+			"read governance boundary snapshot of epoch %d: %w",
+			epoch.EpochId, err,
 		)
 	}
-	if err := ls.ledgerDB().SaveDRepDistributionSnapshot(
-		&models.DRepDistributionSnapshot{
-			Epoch:        epoch,
-			Distribution: distr,
-			BoundarySlot: boundarySlot,
-		},
-		txn,
-	); err != nil {
-		return fmt.Errorf("save DRep distribution of epoch %d: %w", epoch, err)
+	if !ok || snapshot.Epoch != epoch.EpochId {
+		return nil, queryNotAnswered(
+			"GetGovState", missingDRepDistributionSnapshot,
+		)
 	}
-	return nil
-}
-
-// liveDRepDistribution returns the stake delegated to each registered DRep and
-// to the predefined options, encoded as a bare map: the snapshot carries the
-// map itself, without the single-element wrapper a query reply adds.
-func (ls *LedgerState) liveDRepDistribution(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-) (cbor.RawMessage, error) {
-	dreps, err := ls.ledgerDB().GetActiveDreps(ctx, txn)
-	if err != nil {
-		return nil, fmt.Errorf("get active DReps: %w", err)
-	}
-	var distr olocalstatequery.DRepStakeDistrResult
-	if len(dreps) > 0 {
-		creds := make([]models.StakeCredentialRef, len(dreps))
-		for i, drep := range dreps {
-			creds[i] = models.StakeCredentialRef{
-				Tag: drep.CredentialTag,
-				Key: drep.Credential,
-			}
-		}
-		powers, err := ls.ledgerDB().GetDRepVotingPowerBatch(ctx, creds, 0, txn)
-		if err != nil {
-			return nil, fmt.Errorf("get DRep voting power: %w", err)
-		}
-		for i, drep := range dreps {
-			if powers[creds[i].MapKey()] == 0 {
-				continue
-			}
-			distr = append(distr, olocalstatequery.DRepStakeDistrEntry{
-				Drep: lcommon.Drep{
-					Type:       int(drep.CredentialTag),
-					Credential: drep.Credential,
-				},
-				Stake: powers[creds[i].MapKey()],
-			})
-		}
-	}
-	predefined := []struct {
-		modelType uint64
-		drepType  int
-	}{
-		{models.DrepTypeAlwaysAbstain, int(models.DrepTypeAlwaysAbstain)},
-		{
-			models.DrepTypeAlwaysNoConfidence,
-			int(models.DrepTypeAlwaysNoConfidence),
-		},
-	}
-	predefinedTypes := make([]uint64, len(predefined))
-	for i, p := range predefined {
-		predefinedTypes[i] = p.modelType
-	}
-	virtual, err := ls.ledgerDB().GetDRepVotingPowerByType(
-		ctx, predefinedTypes, 0, txn,
+	distr := make(
+		olocalstatequery.DRepStakeDistrResult,
+		0,
+		len(snapshot.DRepDistribution),
 	)
-	if err != nil {
-		return nil, fmt.Errorf("get predefined DRep voting power: %w", err)
-	}
-	for _, p := range predefined {
-		if virtual[p.modelType] == 0 {
-			continue
-		}
+	for _, entry := range snapshot.DRepDistribution {
 		distr = append(distr, olocalstatequery.DRepStakeDistrEntry{
-			Drep:  lcommon.Drep{Type: p.drepType},
-			Stake: virtual[p.modelType],
+			Drep: lcommon.Drep{
+				Type:       int(entry.DRepType),
+				Credential: entry.Credential,
+			},
+			Stake: entry.Stake,
 		})
 	}
 	enc, err := distr.MarshalCBOR()
@@ -645,7 +567,7 @@ func (ls *LedgerState) govStatePoolDistribution(
 	epoch models.Epoch,
 	txn ledgerdb.Txn,
 ) (map[ledger.Blake2b224]uint64, error) {
-	pending, err := loadPendingRatification(ls.db, txn)
+	pending, err := loadPendingRatification(ls.ledgerDB(), txn)
 	if err != nil {
 		return nil, err
 	}

@@ -65,20 +65,26 @@ func TestQueryShelleyGovStateAssemblesLedgerGovernanceState(t *testing.T) {
 	ls.publishSnapshotsLocked()
 
 	policyHash := repeatedBytes(28, 0x61)
-	require.NoError(t, db.SetConstitution(&models.Constitution{
+	require.NoError(t, seedDB(t, db).SetConstitution(&models.Constitution{
 		AnchorURL:  "https://example.com/constitution.txt",
 		AnchorHash: repeatedBytes(32, 0x62),
 		PolicyHash: policyHash,
 		AddedSlot:  1,
 	}, nil))
 	coldCredential := repeatedBytes(28, 0x63)
-	require.NoError(t, db.SetCommitteeMembers(ctx, []*models.CommitteeMember{{
-		ColdCredentialTag: 0,
-		ColdCredHash:      coldCredential,
-		ExpiresEpoch:      42,
-		AddedSlot:         1,
-	}}, nil))
-	require.NoError(t, db.SetCommitteeQuorum(ctx, big.NewRat(2, 3), 1, nil))
+	require.NoError(
+		t,
+		seedDB(t, db).SetCommitteeMembers(ctx, []*models.CommitteeMember{{
+			ColdCredentialTag: 0,
+			ColdCredHash:      coldCredential,
+			ExpiresEpoch:      42,
+			AddedSlot:         1,
+		}}, nil),
+	)
+	require.NoError(
+		t,
+		seedDB(t, db).SetCommitteeQuorum(ctx, big.NewRat(2, 3), 1, nil),
+	)
 
 	govAction, err := cbor.Encode([]any{uint64(lcommon.GovActionTypeInfo)})
 	require.NoError(t, err)
@@ -97,7 +103,7 @@ func TestQueryShelleyGovStateAssemblesLedgerGovernanceState(t *testing.T) {
 		EnactedSlot:   &enactedSlot,
 		AddedSlot:     10,
 	}
-	require.NoError(t, db.SetGovernanceProposal(ctx, enacted, nil))
+	require.NoError(t, seedDB(t, db).SetGovernanceProposal(ctx, enacted, nil))
 	recordGovStateBoundary(t, ls)
 	reply, err := ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
 	require.NoError(t, err)
@@ -165,7 +171,7 @@ func TestQueryShelleyGovStateNoConfidenceReportsNoCommittee(t *testing.T) {
 	)
 	ls.currentEpoch = models.Epoch{EpochId: 0}
 	ls.publishSnapshotsLocked()
-	require.NoError(t, db.SetConstitution(&models.Constitution{
+	require.NoError(t, seedDB(t, db).SetConstitution(&models.Constitution{
 		AnchorURL:  "https://example.com/constitution.txt",
 		AnchorHash: repeatedBytes(32, 0x62),
 		AddedSlot:  1,
@@ -205,14 +211,14 @@ func TestQueryShelleyGovStateCarriesDRepAndPoolStake(t *testing.T) {
 		t, db, repeatedBytes(28, 0x11), repeatedBytes(32, 0xaa), 3_000_000, 0,
 	)
 	drepCredential := stakeCred28(0xc1)
-	require.NoError(t, db.CreateDrep(ctx, nil, &models.Drep{
+	require.NoError(t, seedCreateDrep(t, db, ctx, nil, &models.Drep{
 		Credential:    drepCredential,
 		CredentialTag: 0,
 		ExpiryEpoch:   22,
 		Active:        true,
 		AddedSlot:     10,
 	}))
-	require.NoError(t, db.Metadata().CreateAccount(nil, &models.Account{
+	fxImportAccount(t, db, &models.Account{
 		StakingKey:    stakeCred28(0xd2),
 		CredentialTag: 0,
 		Drep:          drepCredential,
@@ -220,16 +226,16 @@ func TestQueryShelleyGovStateCarriesDRepAndPoolStake(t *testing.T) {
 		Reward:        5_000_000,
 		Active:        true,
 		AddedSlot:     100,
-	}))
-	require.NoError(t, db.Metadata().CreateAccount(nil, &models.Account{
+	})
+	fxImportAccount(t, db, &models.Account{
 		StakingKey:    stakeCred28(0xd3),
 		CredentialTag: 0,
 		DrepType:      models.DrepTypeAlwaysAbstain,
 		Reward:        2_000_000,
 		Active:        true,
 		AddedSlot:     101,
-	}))
-	require.NoError(t, db.SetConstitution(&models.Constitution{
+	})
+	require.NoError(t, seedDB(t, db).SetConstitution(&models.Constitution{
 		AnchorURL:  "https://example.com/constitution.txt",
 		AnchorHash: repeatedBytes(32, 0x62),
 		AddedSlot:  1,
@@ -242,7 +248,17 @@ func TestQueryShelleyGovStateCarriesDRepAndPoolStake(t *testing.T) {
 	ls.currentEpoch = models.Epoch{EpochId: 0}
 	ls.publishSnapshotsLocked()
 
-	recordGovStateBoundary(t, ls)
+	recordGovStateBoundary(t, ls,
+		models.DRepStakeDistributionEntry{
+			Credential: drepCredential,
+			Stake:      5_000_000,
+			DRepType:   uint8(models.DrepTypeAddrKeyHash),
+		},
+		models.DRepStakeDistributionEntry{
+			Stake:    2_000_000,
+			DRepType: uint8(models.DrepTypeAlwaysAbstain),
+		},
+	)
 	reply, err := ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
 	require.NoError(t, err)
 	state := decodeGovStateReply(t, reply)
@@ -283,12 +299,15 @@ func TestQueryShelleyGovStateSeatsGenesisCommitteeWithoutEnactedQuorum(
 	ctx := context.Background()
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
-	require.NoError(t, db.SetCommitteeMembers(ctx, []*models.CommitteeMember{{
-		ColdCredentialTag: 0,
-		ColdCredHash:      repeatedBytes(28, 0x63),
-		ExpiresEpoch:      42,
-		AddedSlot:         1,
-	}}, nil))
+	require.NoError(
+		t,
+		seedDB(t, db).SetCommitteeMembers(ctx, []*models.CommitteeMember{{
+			ColdCredentialTag: 0,
+			ColdCredHash:      repeatedBytes(28, 0x63),
+			ExpiresEpoch:      42,
+			AddedSlot:         1,
+		}}, nil),
+	)
 
 	committee, err := ls.govStateCommittee(ctx, nil)
 	require.NoError(t, err)
@@ -297,13 +316,35 @@ func TestQueryShelleyGovStateSeatsGenesisCommitteeWithoutEnactedQuorum(
 	assert.NotNil(t, committee.Threshold.Rat)
 }
 
-// recordGovStateBoundary records the DRep distribution of the boundary that
-// opened the ledger's current epoch, as the rollover does.
-func recordGovStateBoundary(t *testing.T, ls *LedgerState) {
+// recordGovStateBoundary records the governance boundary snapshot of the
+// ledger's current epoch with the DRep distribution the boundary froze.
+func recordGovStateBoundary(
+	t *testing.T,
+	ls *LedgerState,
+	distribution ...models.DRepStakeDistributionEntry,
+) {
 	t.Helper()
-	epoch := ls.currentEpoch
-	require.NoError(t, ls.captureDRepDistributionSnapshot(
-		context.Background(), nil, epoch.EpochId, epoch.StartSlot,
+	recordGovStateBoundaryOf(t, ls, ls.currentEpoch, distribution...)
+}
+
+// recordGovStateBoundaryOf records the governance boundary snapshot of epoch.
+func recordGovStateBoundaryOf(
+	t *testing.T,
+	ls *LedgerState,
+	epoch models.Epoch,
+	distribution ...models.DRepStakeDistributionEntry,
+) {
+	t.Helper()
+	if ls.boundarySnapshotSeam == nil {
+		ls.boundarySnapshotSeam = &memBoundarySnapshots{}
+	}
+	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
+		&models.GovernanceBoundarySnapshot{
+			Epoch:            epoch.EpochId,
+			BoundarySlot:     epoch.StartSlot,
+			DRepDistribution: distribution,
+		},
+		nil,
 	))
 }
 
@@ -322,7 +363,7 @@ func newGovStateLedger(
 	)
 	ls.currentEpoch = epoch
 	ls.publishSnapshotsLocked()
-	require.NoError(t, db.SetConstitution(&models.Constitution{
+	require.NoError(t, seedDB(t, db).SetConstitution(&models.Constitution{
 		AnchorURL:  "https://example.com/constitution.txt",
 		AnchorHash: repeatedBytes(32, 0x62),
 		AddedSlot:  1,
@@ -382,7 +423,10 @@ func seedGovStateProposal(
 	}
 	require.NoError(
 		t,
-		db.SetGovernanceProposal(context.Background(), proposal, nil),
+		seedDB(
+			t,
+			db,
+		).SetGovernanceProposal(context.Background(), proposal, nil),
 	)
 }
 
@@ -391,6 +435,7 @@ func TestQueryShelleyGovStateRefusesWhileAnActionIsPending(t *testing.T) {
 
 	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 100})
 	seedGovStateProposal(t, db, 0x72, 150, nil)
+	recordGovStateBoundary(t, ls)
 
 	_, err := ls.queryShelleyGovState(context.Background(), QueryPoint{}, nil)
 	require.ErrorIs(t, err, ErrQueryNotAnswered)
@@ -406,6 +451,7 @@ func TestQueryShelleyGovStateRefusesWhenAnActionStoodAtTheBoundary(
 	// pending now but the epoch-start snapshot held it.
 	enactedSlot := uint64(150)
 	seedGovStateProposal(t, db, 0x71, 50, &enactedSlot)
+	recordGovStateBoundary(t, ls)
 
 	_, err := ls.queryShelleyGovState(context.Background(), QueryPoint{}, nil)
 	require.ErrorIs(t, err, ErrQueryNotAnswered)
@@ -420,7 +466,7 @@ func TestQueryShelleyGovStateSnapshotHoldsOnlyBoundaryDReps(t *testing.T) {
 		key  byte
 		slot uint64
 	}{{0xc1, 50}, {0xc2, 150}} {
-		require.NoError(t, db.CreateDrep(ctx, nil, &models.Drep{
+		require.NoError(t, seedCreateDrep(t, db, ctx, nil, &models.Drep{
 			Credential:    stakeCred28(drep.key),
 			CredentialTag: 0,
 			Active:        true,
@@ -456,7 +502,7 @@ func TestQueryShelleyGovStatePreviousParametersFollowTheViewEpoch(
 	for startSlot, epoch := range map[uint64]uint64{
 		1900: 19, 2000: 20, 2100: 21,
 	} {
-		require.NoError(t, db.SetEpoch(
+		require.NoError(t, seedDB(t, db).SetEpoch(
 			startSlot, epoch, nil, nil, nil, nil, conwayEraID, 1, 100, nil,
 		))
 	}
@@ -468,7 +514,7 @@ func TestQueryShelleyGovStatePreviousParametersFollowTheViewEpoch(
 			map[uint][]int64{0: costs},
 		))
 		require.NoError(t, err)
-		require.NoError(t, db.SetPParams(
+		require.NoError(t, seedDB(t, db).SetPParams(
 			encoded, 1900+(epoch-19)*100, epoch, conwayEraID, nil,
 		))
 	}
@@ -476,9 +522,9 @@ func TestQueryShelleyGovStatePreviousParametersFollowTheViewEpoch(
 		Point: ocommon.NewPoint(2050, repeatedBytes(32, 0x0b)),
 	}, nil))
 
-	require.NoError(t, ls.captureDRepDistributionSnapshot(
-		ctx, nil, 20, 2000,
-	))
+	recordGovStateBoundaryOf(
+		t, ls, models.Epoch{EpochId: 20, StartSlot: 2000},
+	)
 	reply, err := ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
 	require.NoError(t, err)
 	state := decodeGovStateReply(t, reply)
@@ -509,10 +555,10 @@ func TestQueryShelleyGovStateConvertsPreviousParametersToTheCurrentEra(
 	ls.currentEra = eras.DijkstraEraDesc
 	ls.currentPParams = dijkstraParams
 	ls.publishSnapshotsLocked()
-	require.NoError(t, db.SetEpoch(
+	require.NoError(t, seedDB(t, db).SetEpoch(
 		1900, 19, nil, nil, nil, nil, uint(eras.ConwayEraDesc.Id), 1, 100, nil,
 	))
-	require.NoError(t, db.SetEpoch(
+	require.NoError(t, seedDB(t, db).SetEpoch(
 		2000,
 		20,
 		nil,
@@ -526,7 +572,7 @@ func TestQueryShelleyGovStateConvertsPreviousParametersToTheCurrentEra(
 	))
 	previous, err := cbor.Encode(conwayParams)
 	require.NoError(t, err)
-	require.NoError(t, db.SetPParams(
+	require.NoError(t, seedDB(t, db).SetPParams(
 		previous, 1900, 19, uint(eras.ConwayEraDesc.Id), nil,
 	))
 	require.NoError(t, db.SetTip(ochainsync.Tip{

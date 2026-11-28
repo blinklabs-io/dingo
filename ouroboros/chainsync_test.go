@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"log/slog"
 	"net"
@@ -29,6 +28,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainselection"
@@ -1301,7 +1303,7 @@ func TestFutureHeaderResyncSuppressesConnectionRemovedDuringArm(t *testing.T) {
 		)),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	require.True(t, manager.AddConnection(conn, false, "127.0.0.1:1234"))
 
 	o := newOuroboros(OuroborosConfig{EventBus: bus})
@@ -1583,6 +1585,7 @@ func TestChainsyncClientRollForwardWithholdsHeaderWithDeferredCryptoVerification
 	o := newOuroboros(OuroborosConfig{
 		EventBus:       bus,
 		LedgerState:    ls,
+		ChainLedger:    newTestChainLedgerRole(t, ls),
 		ChainsyncState: state,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
 			return true
@@ -1765,6 +1768,7 @@ func TestDeferredHeaderRecoveryResyncsWhenAppliedTipAdvancesDuringVerification(
 	o := newOuroboros(OuroborosConfig{
 		EventBus:       bus,
 		LedgerState:    ls,
+		ChainLedger:    newTestChainLedgerRole(t, ls),
 		ChainsyncState: state,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
 			return true
@@ -1883,6 +1887,7 @@ func TestDeferredHeaderRecoveryKeepsPeerWhenDeferredHeaderIsApplied(
 	o := newOuroboros(OuroborosConfig{
 		EventBus:       bus,
 		LedgerState:    ls,
+		ChainLedger:    newTestChainLedgerRole(t, ls),
 		ChainsyncState: state,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
 			return true
@@ -1959,6 +1964,7 @@ func newDeferredHeaderRecoveryFixture(
 	o := newOuroboros(OuroborosConfig{
 		EventBus:       bus,
 		LedgerState:    ls,
+		ChainLedger:    newTestChainLedgerRole(t, ls),
 		ChainsyncState: state,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
 			return true
@@ -2222,7 +2228,8 @@ func TestChainsyncClientRollForwardDefersVerdictStaleBeforeObservation(
 		HeaderCryptoVerificationGenerationCurrent: func(generation uint64) bool {
 			return generation == current.Load()
 		},
-	})
+	},
+	)
 	o := newOuroboros(OuroborosConfig{
 		EventBus:       bus,
 		ChainsyncState: state,
@@ -2296,6 +2303,7 @@ func newDeferredHeaderFixture(
 	o := newOuroboros(OuroborosConfig{
 		EventBus:       bus,
 		LedgerState:    ls,
+		ChainLedger:    newTestChainLedgerRole(t, ls),
 		ChainsyncState: state,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
 			return true
@@ -2904,8 +2912,7 @@ func TestBuildDefaultChainsyncIntersectPointsSurvivesAnchorStorageFaultWhenPoint
 
 	o, _, connId := newOutboundStartTestOuroboros(t, logger, bus)
 	ls, db := newTestLedgerStateWithChain(t, 5)
-	o.ledgerState = ls
-
+	installTestLedger(o, ls)
 	// A healthy node: the ledger tip is a block the chain holds, so the
 	// primary chain tip is not behind it and intersect points come from the
 	// in-memory chain.
@@ -3171,16 +3178,19 @@ func newTestLedgerStateWithChainAtAndConfig(
 	cardanoConfig *cardano.CardanoNodeConfig,
 ) (*ledger.LedgerState, *database.Database) {
 	return newTestLedgerStateWithChainAtAndConfigAndSet(
-		t, blockCount, dataDir, cardanoConfig, livesettest.New(),
+		t, blockCount, dataDir, cardanoConfig, nil,
 	)
 }
 
+// newTestLedgerStateWithChainAtAndConfigAndSet calls prepare, when set, with
+// the LedgerDB set after the chain's blocks are applied to it and before the
+// ledger opens on it.
 func newTestLedgerStateWithChainAtAndConfigAndSet(
 	t *testing.T,
 	blockCount uint64,
 	dataDir string,
 	cardanoConfig *cardano.CardanoNodeConfig,
-	utxoSet ledger.UtxoSetWriter,
+	prepare func(*utxoset.Set),
 ) (*ledger.LedgerState, *database.Database) {
 	t.Helper()
 
@@ -3210,9 +3220,22 @@ func newTestLedgerStateWithChainAtAndConfigAndSet(
 		cm.SetLedger(testSecurityParamLedger{securityParam: 2160}),
 	)
 
+	// Each block is one the ledger applied, so it is a point in the LedgerDB
+	// set's journal, which a query pinned to it reads.
+	set := livesettest.OpenLedgerDB(t, db)
+	for slot := uint64(1); slot <= blockCount; slot++ {
+		point := ocommon.NewPoint(slot, bytes.Repeat([]byte{byte(slot)}, 32))
+		require.NoError(t, set.ApplyUtxoChanges(
+			&point, []ledger.UtxoEvent{{Point: point}},
+		))
+	}
+	if prepare != nil {
+		prepare(set)
+	}
+
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:          db,
-		UtxoSet:           utxoSet,
+		UtxoSet:           set,
 		ChainManager:      cm,
 		CardanoNodeConfig: cardanoConfig,
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -3232,7 +3255,7 @@ func TestChainsyncNeverAsksPeerToReplayFromGenesisDuringRollback(t *testing.T) {
 	o := &Ouroboros{}
 	o.ledgerState, _ = newTestLedgerStateWithChain(t, 5)
 
-	chainTip := o.ledgerState.PrimaryChainTip()
+	chainTip := testLedgerState(t, o).PrimaryChainTip()
 	require.False(
 		t,
 		isOriginPoint(chainTip.Point),
@@ -3347,7 +3370,7 @@ func TestIntersectPointsChainAheadWithLedgerTipRowMissingStaysOriginOnly(
 	require.Error(t, err, "fixture requires the ledger tip row to be absent")
 	require.Greater(
 		t,
-		o.ledgerState.PrimaryChainTip().Point.Slot,
+		testLedgerState(t, o).PrimaryChainTip().Point.Slot,
 		ledgerTipPoint.Slot,
 		"fixture requires the primary chain to be ahead of the ledger tip",
 	)
@@ -3451,8 +3474,7 @@ func TestIntersectPointsChainAheadWithLedgerTipRowPresentAdvertisesChainPoints(
 func TestRollbackWindowIntersectAnchorPropagatesStorageError(t *testing.T) {
 	o := &Ouroboros{}
 	ls, db := newTestLedgerStateWithChain(t, 5)
-	o.ledgerState = ls
-
+	installTestLedger(o, ls)
 	setTestLedgerTip(t, o, ochainsync.Tip{
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
@@ -3489,8 +3511,7 @@ func TestBuildDefaultChainsyncIntersectPointsOffersRollbackPointInWindow(
 
 	o, _, connId := newOutboundStartTestOuroboros(t, logger, bus)
 	ls, _ := newTestLedgerStateWithChain(t, 5)
-	o.ledgerState = ls
-
+	installTestLedger(o, ls)
 	// The window: the chain has been rewound to slot 5 while the ledger tip
 	// still names a block at slot 9 whose row the rewind removed.
 	ls.SetTipForTesting(ochainsync.Tip{
@@ -3547,8 +3568,7 @@ func TestBuildDefaultChainsyncIntersectPointsStaysOriginOnlyOnAheadFork(
 
 	o, _, connId := newOutboundStartTestOuroboros(t, logger, bus)
 	ls, _ := newTestLedgerStateWithChain(t, 5)
-	o.ledgerState = ls
-
+	installTestLedger(o, ls)
 	ls.SetTipForTesting(ochainsync.Tip{
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
@@ -3683,12 +3703,15 @@ func TestOutboundChainsyncStartFailureClosesConnection(t *testing.T) {
 	// A ledger whose database is closed makes the rollback-anchor lookup
 	// return a storage error rather than "no anchor".
 	ls, db := newTestLedgerStateWithChain(t, 5)
-	o.ledgerState = ls
-	o.ledgerState.SetTipForTesting(ochainsync.Tip{
+	installTestLedger(o, ls)
+	testLedgerState(t, o).SetTipForTesting(ochainsync.Tip{
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
 	})
 	require.NoError(t, dbtest.CloseDatabase(db))
+	// The fixture's LedgerDB set opened after the leak baseline; its
+	// background goroutines are not the connection's.
+	require.NoError(t, livesettest.CloseLedgerDB(db))
 	_, _, anchorErr := ls.RollbackWindowIntersectAnchor(context.Background())
 	require.Error(t, anchorErr, "fixture must produce an anchor lookup error")
 
@@ -3750,7 +3773,11 @@ func TestCloseOutboundConnAfterChainsyncFailureClosesStartedConn(t *testing.T) {
 	startedConn := connManager.GetConnectionById(connId)
 	require.NotNil(t, startedConn)
 
-	o.closeOutboundConnAfterChainsyncFailure(connId, startedConn)
+	o.closeOutboundConnAfterChainsyncFailure(
+		context.Background(),
+		connId,
+		startedConn,
+	)
 
 	require.Eventually(
 		t,
@@ -3794,10 +3821,14 @@ func TestCloseOutboundConnAfterChainsyncFailureSparesReplacement(t *testing.T) {
 		ouroboros.WithNodeToNode(true),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = staleConn.Close() })
+	t.Cleanup(func() { _ = staleConn.Close(context.Background()) })
 	require.NotSame(t, replacement, staleConn)
 
-	o.closeOutboundConnAfterChainsyncFailure(connId, staleConn)
+	o.closeOutboundConnAfterChainsyncFailure(
+		context.Background(),
+		connId,
+		staleConn,
+	)
 
 	// The replacement must be left strictly alone. Removal from the manager
 	// is asynchronous, so assert the connection never disappears over a
@@ -4204,7 +4235,7 @@ func newChainsyncServerFixtureServing(
 	cfg.EventBus = bus
 	cfg.Logger = logger
 	o = newOuroboros(cfg)
-	o.ledgerState = ledgerState
+	installTestLedger(o, ledgerState)
 	o.chainsyncState = dchainsync.NewState(bus, ledgerState)
 	for _, tweak := range tweaks {
 		tweak(o)
@@ -4313,7 +4344,7 @@ func (f *chainsyncServerFixture) setTip(
 	block *testBlock,
 	point ocommon.Point,
 ) {
-	f.o.ledgerState.SetTipForTesting(ochainsync.Tip{
+	builtInLedgerState(f.o.ledgerState).SetTipForTesting(ochainsync.Tip{
 		Point:       point,
 		BlockNumber: block.BlockNumber(),
 	})
@@ -4357,7 +4388,7 @@ func (f *chainsyncServerFixture) requireConnectionClosed(
 
 // requireClientUnparked asserts the server dropped the transport, which is the
 // only thing that releases a peer the server has parked in MustReply short of
-// gouroboros' randomized 135-269s MustReply timer. The harness surfaces the
+// gouroboros' randomized 601-911s MustReply timer. The harness surfaces the
 // drop by closing its observed-message stream, so Observe returns
 // csmock.ErrClosed; a server that abandons the wait silently instead leaves
 // Observe blocking until the deadline.
@@ -4800,18 +4831,20 @@ func TestTrustedNtCChainSyncAwaitKeepsIdleDeadlineSuspended(t *testing.T) {
 		EventBus:     bus,
 		Logger:       logger,
 	})
-	o.ledgerState = ledgerState
+	installTestLedger(o, ledgerState)
 	o.chainsyncState = dchainsync.NewState(bus, ledgerState)
 	listeners := o.ConfigureListeners(t.Context(), []connmanager.ListenerConfig{{
 		Listener: listener,
 		UseNtC:   true,
-	}})
+	}},
+	)
 	manager := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{
 		EventBus:              bus,
 		Listeners:             listeners,
 		Logger:                logger,
 		TrustedNtCIdleTimeout: 2 * time.Minute,
-	})
+	},
+	)
 	o.connManager = manager
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -4854,7 +4887,7 @@ func TestTrustedNtCChainSyncAwaitKeepsIdleDeadlineSuspended(t *testing.T) {
 		ouroboros.WithChainSyncConfig(clientConfig),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() { _ = client.Close(context.Background()) })
 
 	serverConn := testutil.RequireReceive(
 		t,
@@ -4997,7 +5030,7 @@ func TestChainsyncServerRequestNextAsyncRollForwardFailureClosesConnection(
 	require.True(t, f.observe(t).IsAwaitReply(), "expected AwaitReply")
 
 	// Stop the protocol so the async send fails, then wake the iterator.
-	f.h.Server().Stop()
+	f.h.Server().Stop(context.Background())
 	block, point := f.appendBlock(t, 1, 1, 0x01)
 	f.setTip(block, point)
 
@@ -5027,7 +5060,7 @@ func TestChainsyncServerRequestNextAsyncRollBackwardFailureClosesConnection(
 	require.True(t, f.observe(t).IsAwaitReply(), "expected AwaitReply")
 
 	// Stop the protocol so the async send fails, then roll back.
-	f.h.Server().Stop()
+	f.h.Server().Stop(context.Background())
 	require.NoError(
 		t,
 		f.o.ledgerState.Chain().
@@ -5474,7 +5507,7 @@ func TestChainsyncServerRequestNextErrorsNameTheFailedStep(t *testing.T) {
 
 		f := newChainsyncServerFixture(t, csmock.ModeNtC)
 		f.registerClientAtOrigin(t)
-		f.h.Server().Stop()
+		f.h.Server().Stop(context.Background())
 
 		err := f.o.chainsyncServerRequestNext(f.callbackContext(), false)
 
@@ -5508,7 +5541,7 @@ func TestChainsyncServerRequestNextMissingConnectionAfterAwaitReply(
 // Once AwaitReply is on the wire the server holds agency in MustReply, so a
 // waiter that gives up without a reply must drop the transport. Every test
 // below asserts the client was released rather than left to gouroboros'
-// randomized 135-269s MustReply timeout, which is what produced the observed
+// randomized 601-911s MustReply timeout, which is what produced the observed
 // reconnect-and-park loop.
 // =============================================================================
 
@@ -5519,13 +5552,36 @@ func TestChainsyncServerRequestNextMissingConnectionAfterAwaitReply(
 func TestChainsyncServerRequestNextIteratorErrorAfterAwaitReplyUnparksClient(
 	t *testing.T,
 ) {
-	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	waiting := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWaiter := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	f := newChainsyncServerFixtureWithConfig(
+		t,
+		csmock.ModeNtC,
+		OuroborosConfig{},
+		func(o *Ouroboros) {
+			o.chainsyncServerAwaitNextHook = func() {
+				close(waiting)
+				<-release
+			}
+		},
+	)
+	t.Cleanup(releaseWaiter)
 	f.parkInAwaitReply(t)
+	testutil.RequireReceive(
+		t,
+		waiting,
+		5*time.Second,
+		"post-AwaitReply iterator waiter did not start",
+	)
 
-	// Break the backing store, then wake the parked iterator so its next
-	// lookup fails for real rather than returning the chain-tip sentinel.
+	// Break the backing store before the waiter reads, so the failure is
+	// immediate and independent of iterator notification timing.
 	require.NoError(t, dbtest.CloseDatabase(f.o.ledgerState.Database()))
-	f.o.ledgerState.Chain().NotifyIterators()
+	releaseWaiter()
 
 	f.requireClientUnparked(
 		t,
@@ -5544,7 +5600,7 @@ func TestChainsyncServerRequestNextNilBlockAfterAwaitReplyUnparksClient(
 	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	f.parkInAwaitReply(t)
 
-	f.o.chainsyncServerServeAwaited(f.callbackContext(), f.conn, nil, nil)
+	f.o.chainsyncServerServeAwaited(f.callbackContext(), connmanager.OuroborosCloser{Conn: f.conn}, nil, nil)
 
 	f.requireClientUnparked(
 		t,
@@ -5640,7 +5696,7 @@ func TestChainsyncServerAwaitedWaiterClosesOnConnectionTeardown(
 	f, logBuf := newChainsyncServerFixtureLogging(t)
 	clientState := f.registerClientAtOrigin(t)
 
-	conn := newStubChainsyncServerConnection(f.conn.Close)
+	conn := newStubChainsyncServerConnection(func() error { return f.conn.Close(context.Background()) })
 	conn.closeErr = errors.New("peer reset")
 	done := make(chan struct{})
 	go func() {
@@ -5692,7 +5748,7 @@ func TestChainsyncServerServeAwaitedCancelledDoesNotCloseConnection(
 
 	f.o.chainsyncServerServeAwaited(
 		f.callbackContext(),
-		f.conn,
+		connmanager.OuroborosCloser{Conn: f.conn},
 		nil,
 		context.Canceled,
 	)
@@ -5723,11 +5779,8 @@ func TestEffectiveChainsyncBlockTimeoutUsesProtocolMaxAsFloor(t *testing.T) {
 		ochainsync.MustReplyTimeoutMax,
 		effectiveChainsyncBlockTimeout(time.Minute),
 	)
-	require.Equal(
-		t,
-		10*time.Minute,
-		effectiveChainsyncBlockTimeout(10*time.Minute),
-	)
+	above := ochainsync.MustReplyTimeoutMax + time.Minute
+	require.Equal(t, above, effectiveChainsyncBlockTimeout(above))
 }
 
 func TestDecodeChainsyncHeaderAcceptsFullByronEbb(t *testing.T) {
@@ -5912,7 +5965,7 @@ func newTestLedgerState(t *testing.T) *ledger.LedgerState {
 
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:     db,
-		UtxoSet:      livesettest.New(),
+		UtxoSet:      livesettest.OpenLedgerDB(t, db),
 		ChainManager: cm,
 		Logger: slog.New(
 			slog.NewJSONHandler(io.Discard, nil),
@@ -5928,7 +5981,7 @@ func setTestLedgerTip(
 	tip ochainsync.Tip,
 ) {
 	t.Helper()
-	o.ledgerState.SetTipForTesting(tip)
+	testLedgerState(t, o).SetTipForTesting(tip)
 }
 
 func snapshotChainsyncNtNTimeouts() map[string]struct {
@@ -6024,7 +6077,7 @@ func TestChainsyncConnectionConfigOptionCreatesPerConnectionBudget(
 			option,
 		)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close() })
+		t.Cleanup(func() { _ = conn.Close(context.Background()) })
 		select {
 		case err, ok := <-mockConn.(*ouroboros_mock.Connection).ErrorChan():
 			require.NoError(t, err)
@@ -6074,7 +6127,7 @@ func TestCloseChainsyncServerConnTearsDownTransport(t *testing.T) {
 		ouroboros.WithLogger(logger),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close(context.Background()) })
 
 	var serverConn *ouroboros.Connection
 	select {
@@ -6084,11 +6137,11 @@ func TestCloseChainsyncServerConnTearsDownTransport(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timeout waiting for server connection setup")
 	}
-	t.Cleanup(func() { _ = serverConn.Close() })
+	t.Cleanup(func() { _ = serverConn.Close(context.Background()) })
 
 	o := newOuroboros(OuroborosConfig{Logger: logger})
 	o.closeChainsyncServerConn(
-		serverConn,
+		connmanager.OuroborosCloser{Conn: serverConn},
 		serverConn.Id().String(),
 		errLeiosClosureUnresolved,
 	)
@@ -6663,7 +6716,8 @@ func TestChainsyncRejectedHeaderRemovesStagedPeerTip(t *testing.T) {
 		SecurityParam:         20,
 		MinCorroboratingPeers: 1,
 		StaleTipThreshold:     time.Hour,
-	})
+	},
+	)
 	witnessConn := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
 	header := newTestBlockHeader(100, 1, 0xaa)
 	tip := ochainsync.Tip{
@@ -6684,8 +6738,7 @@ func TestChainsyncRejectedHeaderRemovesStagedPeerTip(t *testing.T) {
 	})
 	o.eventBus = bus
 	o.chainsyncState = state
-	o.ledgerState = newTestLedgerState(t)
-
+	installTestLedger(o, newTestLedgerState(t))
 	require.NoError(t, o.chainsyncClientRollForward(
 		ochainsync.CallbackContext{ConnectionId: conn},
 		0,
@@ -6711,7 +6764,8 @@ func TestChainsyncRejectedHeaderRemovesStagedPeerTip(t *testing.T) {
 	chainsyncEvent.PeerTipAdmission(false)
 	_, _, found = state.LookupObservedHeader(conn, header.Hash().Bytes())
 	require.True(t, found,
-		"delivery rejection alone must not invalidate another delivery of the point")
+		"delivery rejection alone must not invalidate another delivery of the point",
+	)
 	require.NotNil(t, chainsyncEvent.InvalidatePeerHeaderHistory)
 	chainsyncEvent.InvalidatePeerHeaderHistory()
 	_, _, found = state.LookupObservedHeader(conn, header.Hash().Bytes())
@@ -7508,7 +7562,7 @@ func TestSubscribeChainsyncResyncDoesNotRecycleOnLocalRollbackWithoutPeerHistory
 	o := newOuroboros(OuroborosConfig{EventBus: bus})
 	o.chainsyncState = state
 	o.eventBus = bus
-	o.ledgerState = newTestLedgerState(t)
+	installTestLedger(o, newTestLedgerState(t))
 
 	_, recycleCh := bus.Subscribe(
 		connmanager.ConnectionRecycleRequestedEventType,
@@ -7553,7 +7607,7 @@ func TestSubscribeChainsyncResyncClosesConnectionForFreshSyncReasons(
 		event.ChainsyncResyncReasonPeerTipBehindMithril,
 		event.ChainsyncResyncReasonLiveTxValidationRecovery,
 		event.ChainsyncResyncReasonDeterministicTxValidationRecovery,
-		event.ChainsyncResyncReasonRollbackBelowUtxoPruneFloor,
+		event.ChainsyncResyncReasonRollbackBelowUtxoSetJournal,
 		event.ChainsyncResyncReasonReplayRecoveryNonConverging,
 		event.ChainsyncResyncReasonChainSwitchCursorAhead,
 		// This connection runs no chainsync client, so the local reasons
@@ -8118,7 +8172,7 @@ func newFindIntersectTestOuroboros(t *testing.T) *Ouroboros {
 		EventBus: bus,
 		Logger:   logger,
 	})
-	o.ledgerState = ledgerState
+	installTestLedger(o, ledgerState)
 	o.chainsyncState = dchainsync.NewState(bus, ledgerState)
 	return o
 }
@@ -8177,7 +8231,7 @@ func TestChainsyncResyncDeniesPeerByReason(
 			wantDeniesPeer: false,
 		},
 		{
-			reason: event.ChainsyncResyncReasonRollbackBelowUtxoPruneFloor,
+			reason: event.ChainsyncResyncReasonRollbackBelowUtxoSetJournal,
 			// The rollback cannot be crossed locally, so the stale bearer
 			// must be replaced before the peer can retry its chain.
 			wantDeniesPeer: false,
@@ -8698,7 +8752,7 @@ func TestHandleConnClosedEventPreservesLocalRestartStability(t *testing.T) {
 			bus := event.NewEventBus(nil, logger)
 			defer bus.Close()
 			conn := newChainsyncResyncTestConnection(t, "127.0.0.2:3001")
-			defer conn.Close()
+			defer conn.Close(context.Background())
 			manager := connmanager.NewConnectionManager(
 				connmanager.ConnectionManagerConfig{Logger: logger},
 			)
@@ -8819,7 +8873,7 @@ func TestChainsyncRejectedHeaderOfReplacedCursorParksNoRecovery(t *testing.T) {
 	})
 	o.eventBus = bus
 	o.chainsyncState = state
-	o.ledgerState = newTestLedgerState(t)
+	installTestLedger(o, newTestLedgerState(t))
 
 	require.NoError(t, o.chainsyncClientRollForward(
 		ochainsync.CallbackContext{ConnectionId: conn},

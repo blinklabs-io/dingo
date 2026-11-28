@@ -15,6 +15,7 @@
 package badgerutxo
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -84,11 +85,6 @@ func deleteSlotKeysAfter(txn *badger.Txn, tag byte, slot uint64) error {
 		keys = append(keys, it.Item().KeyCopy(nil))
 	}
 	it.Close()
-	if tag == RewardRecordTag {
-		if err := deleteRewardSeqIndexFor(txn, keys); err != nil {
-			return err
-		}
-	}
 	return deleteKeys(txn, keys)
 }
 
@@ -113,11 +109,6 @@ func deleteSlotKeysWithin(
 		keys = append(keys, it.Item().KeyCopy(nil))
 	}
 	it.Close()
-	if tag == RewardRecordTag {
-		if err := deleteRewardSeqIndexFor(txn, keys); err != nil {
-			return false, err
-		}
-	}
 	return more, deleteKeys(txn, keys)
 }
 
@@ -148,6 +139,7 @@ func (s *Store) NetworkStateAt(slot uint64) (NetworkStateRow, bool, error) {
 	var found bool
 	err := s.view(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
 		opts.Prefix = []byte{NetworkStateTag}
 		opts.Reverse = true
 		it := txn.NewIterator(opts)
@@ -255,4 +247,27 @@ func (s *Store) NetworkStateLoaded() (bool, error) {
 		return err
 	})
 	return ok, err
+}
+
+// DeleteDonationsForEpoch deletes the donation rows of epoch. A ledger-state
+// import replaces them with the snapshot's total for the epoch; the set
+// cannot roll back below the snapshot, so nothing is journaled.
+func (s *Store) DeleteDonationsForEpoch(epoch uint64) error {
+	return s.update(func(txn *badger.Txn) error {
+		var keys [][]byte
+		err := eachPrefix(txn, []byte{DonationTag}, func(k, v []byte) error {
+			_, e, _, err := decodeSlotPair(k, v)
+			if err != nil {
+				return err
+			}
+			if e == epoch {
+				keys = append(keys, bytes.Clone(k))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return deleteKeys(txn, keys)
+	})
 }

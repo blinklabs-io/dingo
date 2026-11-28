@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"regexp"
+	rtrace "runtime/trace"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -99,20 +101,14 @@ type Config struct {
 	// unset (or CheckpointInterval <= 0), this ticker never starts -- the
 	// same convention Maintenance/MaintenanceInterval already use.
 	Checkpoint func(context.Context) error
-	// BulkCheckpoint, when set, runs on the Checkpoint ticker in place of
-	// Checkpoint while bulk-load pragmas are active, which suppress
-	// Checkpoint, and on the same cadence while Start runs migrations, before
-	// the Checkpoint ticker starts. It must not take the writer lock: the
-	// import or migration keeps committing on the write connection
+	// BulkCheckpoint, when set, runs on the Checkpoint cadence while Start
+	// runs migrations, before the Checkpoint ticker starts. It must not take
+	// the writer lock: the migration keeps committing on the write connection
 	// throughout. SQLite uses it for a PASSIVE checkpoint, because its write
-	// connection never checkpoints at commit and an import or upgrade would
-	// otherwise leave its whole write set in the WAL.
+	// connection never checkpoints at commit and an upgrade would otherwise
+	// leave its whole write set in the WAL.
 	BulkCheckpoint     func(context.Context) error
 	CheckpointInterval time.Duration
-	// SyncCommits is an optional provider-owned hook that makes every commit
-	// that returned before it began durable. A provider whose commits are
-	// durable on return leaves it unset.
-	SyncCommits func(context.Context) error
 	// BackupTo and RestoreFrom are optional provider-owned lifecycle hooks.
 	// SQLite supplies them for its file-backed store; other dialects may leave
 	// them unset until a native snapshot mechanism is available.
@@ -166,6 +162,10 @@ type Config struct {
 // Store owns the shared database/sql pools. Provider packages own DSN and
 // driver selection; metadata behavior belongs here.
 type Store struct {
+	// spendMu guards spends, the outputs this store inserted that a later
+	// spend can address by row id (see spendCache).
+	spendMu                 sync.Mutex
+	spends                  spendCache
 	sqlitePath              string
 	scratchDir              string
 	sqliteOverlayInsertRows int
@@ -178,9 +178,9 @@ type Store struct {
 	// liveUtxo, when set, holds the live UTxO set: the store writes no utxo
 	// rows and resolves inputs through it. Set before the first write.
 	liveUtxo types.LiveUtxoSource
-	// rewardLiveStakeDrained is set once the live-stake family is drained:
-	// reward_live_stake holds no rows and no path may read or write it.
-	rewardLiveStakeDrained atomic.Bool
+	// payloads resolves the CBOR offsets the payload columns hold. Set
+	// before the first read.
+	payloads types.PayloadResolver
 
 	// committeeAuthRetentionSlots is the configured rollback window for
 	// auth_committee_hot pruning. Read it through committeeAuthRetention(),
@@ -191,11 +191,6 @@ type Store struct {
 	// non-zero. Only tests set it, to drive the rebuild across many batch
 	// boundaries without a production-sized fixture.
 	rewardLiveStakeBatchSize int
-
-	// utxoDigestRunBytes overrides utxoDigestRunBytes, the size of one sorted
-	// run of the digest spool, when non-zero. Only tests set it, to make the
-	// spool merge many runs.
-	utxoDigestRunBytes int
 
 	// rewardStateDeleteBatchSize fixes the prune batch at that many rows
 	// when non-zero, in place of the adaptive sizing;
@@ -237,11 +232,6 @@ type Store struct {
 	// Test hook runs after a prune has selected its horizon. Production leaves
 	// it nil.
 	committeeAuthPruneLocked func()
-	// drained is the mask of ledger-state families whose rows were deleted,
-	// pushed in by SetDrainedFamilies. A write or rollback delete that names a
-	// drained family's table must not run: the rows would reappear beside a
-	// set that no longer matches them.
-	drained atomic.Uint64
 	// Test hook runs after GetLiveStakeInputsForPools has totalled pending
 	// reward credits and before its pool reads. Production leaves it nil.
 	liveStakePendingTotalsRead func()
@@ -286,26 +276,15 @@ type Store struct {
 	checkpoint       func(context.Context) error
 	bulkCheckpoint   func(context.Context) error
 	checkpointEvery  time.Duration
-	syncCommits      func(context.Context) error
 	checkpointCancel context.CancelFunc
 	checkpointDone   chan struct{}
 	checkpointState  atomic.Uint32
 	ready            atomic.Bool
 	closed           atomic.Bool
 	startMu          sync.Mutex
-	bulkMu           sync.RWMutex
-	bulkConnMu       sync.Mutex
-	bulkConn         *sql.Conn
-	// scheduledWorkMu keeps a scheduled checkpoint from crossing the bulk-mode
-	// transition. bulkMode and bulkRestorePending are protected by it. A Mithril
-	// import can keep bulk mode active for hours; a writer-blocking checkpoint
-	// during that interval adds lock traffic without improving recovery,
-	// because the import is explicitly incomplete until its final ready-state
-	// transaction commits. Only bulkCheckpoint, which must not block the
-	// writer, runs then.
-	scheduledWorkMu    sync.Mutex
-	bulkMode           bool
-	bulkRestorePending bool
+	// plannerStatsMu is held for a whole planner-statistics pass, so two
+	// passes never run at once.
+	plannerStatsMu sync.Mutex
 
 	closeOnce sync.Once
 	closeDone chan struct{}
@@ -428,7 +407,6 @@ func New(config Config) (*Store, error) {
 		checkpoint:                  config.Checkpoint,
 		bulkCheckpoint:              config.BulkCheckpoint,
 		checkpointEvery:             config.CheckpointInterval,
-		syncCommits:                 config.SyncCommits,
 		backupTo:                    config.BackupTo,
 		restoreFrom:                 config.RestoreFrom,
 		prepare:                     config.Prepare,
@@ -482,8 +460,10 @@ func (s *Store) RestoreFrom(ctx context.Context, srcPath string) error {
 	// Like Reset, a restore replaces the on-disk/remote schema and data out
 	// from under any statement prepared before it ran; invalidate the cache
 	// regardless of outcome so a later call always re-prepares against
-	// whatever RestoreFrom actually left behind.
+	// whatever RestoreFrom actually left behind. The restored rows carry
+	// their own ids, so no remembered spend id still names its output.
 	s.closePreparedStatements()
+	s.forgetSpendCache()
 	return err
 }
 
@@ -520,6 +500,8 @@ func (s *Store) Reset(ctx context.Context) error {
 	// whether reset succeeded or failed partway, rather than assume a
 	// partial failure left every cached statement's table intact.
 	s.closePreparedStatements()
+	// The recreated tables restart their id sequences.
+	s.forgetSpendCache()
 	return err
 }
 
@@ -682,21 +664,19 @@ func (s *Store) transaction(
 		}
 	}
 	var (
-		tx      *sql.Tx
-		release func()
-		err     error
+		tx  *sql.Tx
+		err error
 	)
 	if readOnly {
 		tx, err = s.readDB.BeginTx(ctx, s.dialect.BeginOptions(true))
 	} else {
-		tx, release, err = s.beginWriteTx(ctx)
+		tx, err = s.beginWriteTx(ctx)
 	}
 	return &sqlTxn{
 		owner:    s,
 		tx:       tx,
 		ctx:      ctx,
 		readOnly: readOnly,
-		release:  release,
 		beginErr: err,
 	}
 }
@@ -732,12 +712,6 @@ func (s *Store) CloseContext(ctx context.Context) error {
 		// result, closing its own statement instead of caching it -- see
 		// prepared_stmt.go.
 		s.closePreparedStatements()
-		if s.bulkConn != nil {
-			// Restore session variables before releasing the dedicated
-			// connection; this is especially important for pooled PostgreSQL
-			// sessions where session_replication_role is connection-scoped.
-			_ = s.restoreNormalPragmas(ctx)
-		}
 		// Cancel every ticker up front, before waiting on any. Cancelling
 		// stops each ticker's select loop from admitting a new tick, but it
 		// does not interrupt a tick already in flight when its callback is
@@ -844,7 +818,7 @@ const postponeWarnEvery = 10
 
 // waitForTick blocks until a periodic job is due and the shared pool is
 // quiet, and returns false once ctx ends. Any checked-out connection delays
-// the job, including read and bulk-load connections on shared pools.
+// the job, including read connections on shared pools.
 func (s *Store) waitForTick(
 	ctx context.Context,
 	job string,
@@ -981,7 +955,7 @@ func (s *Store) startCheckpointTicker() {
 					return
 				}
 				started := time.Now()
-				err := s.runCheckpoint(ctx)
+				err := s.checkpoint(ctx)
 				s.checkpointState.CompareAndSwap(1, 0)
 				if err != nil {
 					if ctx.Err() == nil {
@@ -1043,34 +1017,6 @@ func (s *Store) startMigrationCheckpoint(ctx context.Context) func() {
 		cancel()
 		<-done
 	}
-}
-
-// SyncCommits implements metadata.CommitSyncer. It is a no-op for a store
-// whose provider commits durably.
-func (s *Store) SyncCommits(ctx context.Context) error {
-	if s.syncCommits == nil {
-		return nil
-	}
-	return s.syncCommits(ctx)
-}
-
-func (s *Store) runCheckpoint(ctx context.Context) error {
-	s.scheduledWorkMu.Lock()
-	defer s.scheduledWorkMu.Unlock()
-	if s.bulkMode {
-		if !s.bulkRestorePending {
-			if s.bulkCheckpoint == nil {
-				return nil
-			}
-			return s.bulkCheckpoint(ctx)
-		}
-		if err := s.restoreNormalPragmas(ctx); err != nil {
-			return fmt.Errorf("restoring normal pragmas: %w", err)
-		}
-		s.bulkMode = false
-		s.bulkRestorePending = false
-	}
-	return s.checkpoint(ctx)
 }
 
 func (s *Store) closeCheckpointAdmission() {
@@ -1193,15 +1139,14 @@ func (s *Store) withWriteTransactionContext(
 		//nolint:contextcheck // txnCtx is the caller transaction's own context
 		return fn(db, txnCtx)
 	}
-	sqlTransaction, release, err := s.beginWriteTx(ctx)
+	sqlTransaction, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return err
 	}
 	sqlTxnState := &sqlTxn{
-		owner:   s,
-		tx:      sqlTransaction,
-		ctx:     ctx,
-		release: release,
+		owner: s,
+		tx:    sqlTransaction,
+		ctx:   ctx,
 	}
 	fnErr := fn(s.instrumentedQueryer(sqlTransaction), ctx)
 	if fnErr != nil {
@@ -1210,25 +1155,8 @@ func (s *Store) withWriteTransactionContext(
 	return sqlTxnState.Commit()
 }
 
-func (s *Store) beginWriteTx(ctx context.Context) (*sql.Tx, func(), error) {
-	s.bulkMu.RLock()
-	conn := s.bulkConn
-	if conn != nil {
-		s.bulkConnMu.Lock()
-		tx, err := conn.BeginTx(ctx, s.dialect.BeginOptions(false))
-		if err != nil {
-			s.bulkConnMu.Unlock()
-			s.bulkMu.RUnlock()
-			return nil, nil, err
-		}
-		return tx, func() {
-			s.bulkConnMu.Unlock()
-			s.bulkMu.RUnlock()
-		}, nil
-	}
-	tx, err := s.writeDB.BeginTx(ctx, s.dialect.BeginOptions(false))
-	s.bulkMu.RUnlock()
-	return tx, nil, err
+func (s *Store) beginWriteTx(ctx context.Context) (*sql.Tx, error) {
+	return s.writeDB.BeginTx(ctx, s.dialect.BeginOptions(false))
 }
 
 // ReserveRead takes one read-pool connection without beginning a
@@ -1371,6 +1299,12 @@ type sqlTxn struct {
 	// overlayAccumulator holds the accumulator whose batch UTxO overlay is
 	// active on this transaction; dbFromTxn then hands out a barrierQueryer.
 	overlayAccumulator *transactionBatchAccumulator
+	// spends holds the spend-cache entries of outputs this transaction
+	// inserted; Commit publishes them once the commit succeeds.
+	spends map[string]spendCacheEntry
+	// locator names payloads by their position in the block being written;
+	// see SetPayloadLocator.
+	locator types.PayloadLocator
 }
 
 func (t *sqlTxn) Commit() error {
@@ -1387,10 +1321,13 @@ func (t *sqlTxn) Commit() error {
 	if t.tx == nil {
 		return nil
 	}
-	err := t.tx.Commit()
+	err := t.commitTx()
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
+	} else if t.owner != nil {
+		t.owner.publishSpendEntries(t.spends)
 	}
+	t.spends = nil
 	for accumulator := range t.batchBefore {
 		accumulator.resetStatement()
 	}
@@ -1398,6 +1335,15 @@ func (t *sqlTxn) Commit() error {
 	t.batchSavepoints = nil
 	t.overlayAccumulator = nil
 	return err
+}
+
+// commitTx commits the SQL transaction inside its trace region, ended by
+// defer so a panicking commit cannot leave it open.
+func (t *sqlTxn) commitTx() error {
+	if t.ctx != nil {
+		defer rtrace.StartRegion(t.ctx, tracing.RegionSQLCommit).End()
+	}
+	return t.tx.Commit()
 }
 
 func (t *sqlTxn) Rollback() error {
@@ -1412,6 +1358,7 @@ func (t *sqlTxn) Rollback() error {
 	t.finished = true
 	defer t.releaseConnection()
 	t.restoreBatches(t.batchBefore)
+	t.spends = nil
 	t.batchBefore = nil
 	t.batchSavepoints = nil
 	t.overlayAccumulator = nil
@@ -1482,6 +1429,8 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
+		// Ids inserted after the savepoint are freed for reuse.
+		t.spends = nil
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {
@@ -1494,101 +1443,6 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 	return nil
 }
 
-// SetBulkLoadPragmas enables backend-specific session tuning.
-func (s *Store) SetBulkLoadPragmas() error {
-	// Take this gate before startMu. CloseContext needs startMu to cancel an
-	// in-flight checkpoint, which lets that callback release this gate instead
-	// of deadlocking a concurrent bulk-mode transition.
-	s.scheduledWorkMu.Lock()
-	defer s.scheduledWorkMu.Unlock()
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	if s.closed.Load() {
-		return errors.New("sqlstore: store is closed")
-	}
-	s.bulkMu.Lock()
-	defer s.bulkMu.Unlock()
-	if s.bulkConn != nil {
-		s.bulkMode = true
-		s.bulkRestorePending = false
-		return nil
-	}
-	if s.dialect.Name() == "sqlite" {
-		if err := s.dialect.SetBulkMode(context.Background(), s.writeDB); err != nil {
-			return err
-		}
-		s.bulkMode = true
-		s.bulkRestorePending = false
-		return nil
-	}
-	conn, err := s.writeDB.Conn(context.Background())
-	if err != nil {
-		return err
-	}
-	if err := s.dialect.SetBulkMode(context.Background(), conn); err != nil {
-		// A backend may apply some session settings before a later setup
-		// statement fails. Restore before releasing the connection so a
-		// pooled session cannot leak partial bulk-load state.
-		restoreErr := s.dialect.RestoreNormalMode(context.Background(), conn)
-		closeErr := conn.Close()
-		return errors.Join(err, restoreErr, closeErr)
-	}
-	s.bulkConn = conn
-	s.bulkMode = true
-	s.bulkRestorePending = false
-	return nil
-}
-
-// SetCatchUpPragmas applies the backend's crash-safe catch-up tuning to the
-// write connection. Unlike SetBulkLoadPragmas it leaves durability alone and
-// does not enter bulk mode, so checkpoints and planner maintenance carry on.
-// RestoreNormalPragmas undoes it. Backends without a SQLite write pool are
-// left untouched.
-func (s *Store) SetCatchUpPragmas() error {
-	s.scheduledWorkMu.Lock()
-	defer s.scheduledWorkMu.Unlock()
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	if s.closed.Load() {
-		return errors.New("sqlstore: store is closed")
-	}
-	if s.dialect.Name() != "sqlite" {
-		return nil
-	}
-	s.bulkMu.Lock()
-	defer s.bulkMu.Unlock()
-	return s.dialect.SetCatchUpMode(context.Background(), s.writeDB)
-}
-
-// RestoreNormalPragmas restores safe backend defaults.
-func (s *Store) RestoreNormalPragmas() error {
-	s.scheduledWorkMu.Lock()
-	defer s.scheduledWorkMu.Unlock()
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	err := s.restoreNormalPragmas(context.Background())
-	if err == nil {
-		s.bulkMode = false
-		s.bulkRestorePending = false
-	} else {
-		s.bulkRestorePending = true
-	}
-	return err
-}
-
-func (s *Store) restoreNormalPragmas(ctx context.Context) error {
-	s.bulkMu.Lock()
-	defer s.bulkMu.Unlock()
-	if s.bulkConn == nil {
-		return s.dialect.RestoreNormalMode(ctx, s.writeDB)
-	}
-	conn := s.bulkConn
-	restoreErr := s.dialect.RestoreNormalMode(ctx, conn)
-	closeErr := conn.Close()
-	s.bulkConn = nil
-	return errors.Join(restoreErr, closeErr)
-}
-
 // UpdatePlannerStats refreshes backend planner statistics.
 func (s *Store) UpdatePlannerStats() error {
 	return s.UpdatePlannerStatsContext(context.Background())
@@ -1596,14 +1450,7 @@ func (s *Store) UpdatePlannerStats() error {
 
 // UpdatePlannerStatsContext refreshes backend planner statistics until canceled.
 func (s *Store) UpdatePlannerStatsContext(ctx context.Context) error {
-	s.bulkMu.RLock()
-	defer s.bulkMu.RUnlock()
-	if s.bulkConn == nil {
-		return s.dialect.UpdatePlannerStats(ctx, s.writeDB)
-	}
-	s.bulkConnMu.Lock()
-	defer s.bulkConnMu.Unlock()
-	return s.dialect.UpdatePlannerStats(ctx, s.bulkConn)
+	return s.dialect.UpdatePlannerStats(ctx, s.writeDB)
 }
 
 func (t *sqlTxn) bindBatch(accumulator *transactionBatchAccumulator) error {
