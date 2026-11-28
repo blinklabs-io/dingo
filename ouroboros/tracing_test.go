@@ -47,6 +47,8 @@ func TestCompleteBlockfetchClientCorrelatesRepeatedRanges(t *testing.T) {
 	tracing.SetNearTip(false)
 	writes, err := muxer.NewWriteRecorder(8)
 	require.NoError(t, err)
+	receives, err := blockfetch.NewReceiveRecorder(8)
+	require.NoError(t, err)
 	var requestIDs []uint64
 	var session uint64
 	raw := testutil.BuildDecodableConwayBlockBytes(t, 42, 7)
@@ -61,6 +63,7 @@ func TestCompleteBlockfetchClientCorrelatesRepeatedRanges(t *testing.T) {
 	t.Run("wire delivery", func(t *testing.T) {
 		o := newTracingTestOuroboros(t)
 		o.config.RequestWriteRecorder = writes
+		o.config.BodyReceiveRecorder = receives
 		peer := newBlockfetchPeerWithOpts(t, o.blockfetchClientConnOpts()...)
 		session = peer.client.WriteObservationSession()
 		require.NotZero(t, session)
@@ -100,7 +103,7 @@ func TestCompleteBlockfetchClientCorrelatesRepeatedRanges(t *testing.T) {
 	require.Len(t, decoded, 2)
 	require.Equal(t, codes.Error, decode[2].Status().Code)
 	require.Equal(t, tracing.Unsigned("request.id", requestIDs[2]).Value, observationAttrs(decode[2])["request.id"])
-	require.Len(t, decode[2].Events(), 2)
+	require.Len(t, decode[2].Events(), 3)
 	for i, span := range decoded {
 		attrs := observationAttrs(span)
 		require.Equal(t, tracing.Unsigned("peer.session", session).Value, attrs["peer.session"])
@@ -108,8 +111,17 @@ func TestCompleteBlockfetchClientCorrelatesRepeatedRanges(t *testing.T) {
 		require.NotEqual(t, "0", attrs["protocol.session"].AsString())
 		require.Equal(t, block.Hash().String(), attrs["block.hash"].AsString())
 		require.Equal(t, i == 0, observationAttrs(decode[i])["decode.executed"].AsBool())
-		require.Len(t, decode[i].Events(), 1)
+		require.Len(t, decode[i].Events(), 2)
 		require.False(t, decode[i].Events()[0].Time.After(span.StartTime()))
+	}
+	nativeReceives := receives.Snapshot()
+	require.Len(t, nativeReceives, 3)
+	for i, r := range nativeReceives {
+		require.Equal(t, session, r.Session)
+		require.Equal(t, requestIDs[i], r.RequestID)
+		require.Equal(t, tracing.Unsigned("receive.id", r.ID).Value, observationAttrs(decode[i])["receive.id"])
+		require.Equal(t, r.ReceivedAt, decode[i].Events()[0].Time)
+		require.False(t, decode[i].Events()[1].Time.Before(r.ReceivedAt))
 	}
 	records := writes.Snapshot()
 	require.Len(t, records, 3)
@@ -158,7 +170,7 @@ func TestCompleteChainsyncSendPointsIncludeAwaitedReplies(t *testing.T) {
 		require.NoError(t, f.o.ledgerState.Chain().AddBlock(t.Context(), block, nil))
 	}
 	point := func(i int) ocommon.Point { return ocommon.NewPoint(blocks[i].SlotNumber(), blocks[i].Hash().Bytes()) }
-	f.o.ledgerState.SetTipForTesting(ochainsync.Tip{Point: point(2), BlockNumber: blocks[2].BlockNumber()})
+	testLedgerState(t, f.o).SetTipForTesting(ochainsync.Tip{Point: point(2), BlockNumber: blocks[2].BlockNumber()})
 	f.drainInitialRollback(t, ocommon.NewPointOrigin())
 	for range 3 {
 		require.NoError(t, f.h.RequestNext())
@@ -167,7 +179,7 @@ func TestCompleteChainsyncSendPointsIncludeAwaitedReplies(t *testing.T) {
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsAwaitReply())
 	require.NoError(t, f.o.ledgerState.Chain().AddBlock(t.Context(), blocks[3], nil))
-	f.o.ledgerState.SetTipForTesting(ochainsync.Tip{Point: point(3), BlockNumber: blocks[3].BlockNumber()})
+	testLedgerState(t, f.o).SetTipForTesting(ochainsync.Tip{Point: point(3), BlockNumber: blocks[3].BlockNumber()})
 	require.True(t, f.observe(t).IsRollForward())
 	require.NoError(t, f.h.RequestNext())
 	require.True(t, f.observe(t).IsAwaitReply())

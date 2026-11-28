@@ -9,10 +9,13 @@ memory allocations; `make bench-leios-db` also prints latency percentiles.
 Set `tracingComplete: true`, `DINGO_TRACING_COMPLETE=true` or
 `--tracing-complete` to record every lifecycle observation during catch-up and
 near the tip. This enables the existing OpenTelemetry tracing destination and
-overrides sampling to one. `tracingStdout` selects the existing JSON stdout
-exporter; otherwise use the configured OTLP HTTP collector. Keep observations
+records all spans regardless of the configured sample ratio. `tracingStdout`
+selects the existing JSON stdout exporter; otherwise use the configured OTLP
+HTTP collector. Keep observations
 from every participating process, including its graceful shutdown result.
 No additional service or package manager is required by the node.
+Tracing uses the process-wide OpenTelemetry provider. Run each benchmark node
+in its own process so its provider lifetime has one owner.
 
 Every span carries a random `observation.source` identifying this provider
 lifetime and a decimal `observation.sequence`. Full block hashes identify
@@ -25,7 +28,7 @@ An empty point hash denotes origin.
 | --- | --- |
 | `block.header.decode` | Raw ChainSync callback entry through decoding or decode failure. `header.raw_received` records entry time; `decode.executed` distinguishes a fresh decode from cached or shared work. |
 | `block.header.decoded` | Decoded header before downstream ingress eligibility, header validation or admission. Includes full ancestry and the callback owner session. |
-| `block.body.decode` | Raw BlockFetch callback entry through decoding or failure, including cache reuse. `body.raw_received` is the receipt boundary. |
+| `block.body.decode` | Dingo raw callback entry through its own decoding or failure, including cache reuse. `consumer.entered` records callback entry; `body.raw_received` uses the earlier library receipt time. `receive.id` joins the native receive record. |
 | `block.body.decoded` | Successfully decoded body before downstream processing. Includes full ancestry, byte size, connection, transport session and request ID. |
 | `block.forge.attempt` | Every production forge invocation, including refusal, non-leadership, recovered leader-checker panic, errors and signed blocks that lose adoption. `forge.attempt` identifies it; slot, pool and credential generation are attached when resolved. |
 | `block.forge.signed` | Signed header result before generation checks or adoption, including results whose block assembly or subsequent validation fails. Full hash, parent, slot, block number, header/body sizes and candidate ordinal are retained. Complete block byte size is attached when assembly succeeds. |
@@ -33,6 +36,7 @@ An empty point hash denotes origin.
 | `block.header.send_call`, `block.rollback.send_call` | Actual ChainSync server call and its result. `point.*` names the point sent; `server.tip.*` separately names the advertised tip. `send.after_await` distinguishes deferred replies. These are not peer receipt timestamps. |
 | `blockfetch.range.served` | One incoming range, its actual successful block-call count, end-point completion, BatchDone result and terminal outcome. Slot distance is never a block count. |
 | `block.body.send_call` | One BlockFetch server Block call and result, identified by full block ancestry and range ID. No body dump or additional block decode is needed. |
+| `blockfetch.body.transport`, `blockfetch.frame.transport` | Native receipt after outer protocol decoding and before the receive queue, library wrapper/decode, range correlation, callback and handler-completion events. Rejections before a Dingo callback remain visible. Full requested/observed points and encoded-message SHA-256 identify undecodable input without retaining payloads. |
 | `blockfetch.request.transport` | One outgoing range request, keyed by source, `peer.session` and `request.id`. Retains requested points and the native enqueue, dequeue, connection-write and failure timestamps. |
 | `ledger.fork.candidate` | Candidate body validation through rejection, staleness, failed rollback/install or successful installation. `fork.validated` and `fork.installed` are separate events. Old tip and common ancestor remain attached. |
 | `block.fork_validated` | One candidate block passed the speculative ledger validation transaction, which is rolled back. This does not mean the block was applied. |
@@ -67,23 +71,44 @@ physical NIC departure or peer receipt. Server send-call completion likewise
 does not prove transport completion. Use receiver observations or external
 packet measurements when the measurement requires those boundaries.
 
-Request records are retained until connection shutdown. Configure their bound
+Request-write and receive records are retained until connection shutdown.
+The receive recorder has the same independent capacity, counting compressed
+frames and expanded bodies separately. Configure each recorder's bound
 with `tracingTransportCapacity`, `DINGO_TRACING_TRANSPORT_CAPACITY` or
 `--tracing-transport-capacity` (default 65536, allowed 1 through 1000000).
 Exhaustion records loss rather than blocking protocol operations. The node
 exports the records after producers stop, followed by
-`blockfetch.transport.finalize` with retained, rejected, lost and incomplete
-counts. A live recorder snapshot can itself cause observation loss and is not
-a measurement export mechanism.
+`blockfetch.transport.finalize` and `blockfetch.receive.finalize` with retained,
+rejected, lost and incomplete counts. Receive finalization also counts frames,
+native failures and bodies abandoned before handling. A live recorder snapshot
+can itself cause observation loss and is not a measurement export mechanism.
+
+A body callback joins its native record by source, `peer.session` and
+`receive.id`; the native request join additionally uses `request.id`.
+`request.block_index` is an ordinal, not a slot difference. Compressed-body
+records share their frame's receipt time and carry `receive.frame_id` and
+`receive.frame_index`. Frame `handling_started` isolates queue waiting;
+expanded-body delay also includes decompression and preceding body handlers.
+A raw-layout fallback can fail typed decoding but succeed in the raw consumer.
+A configured processing pipeline leaves library typed-decode times absent.
+Neither library nor Dingo decoder completion proves ledger validation.
+
+After writers stop, a receipt with no handler entry or completion is exported
+as `abandoned_before_handler`. Its container span describes the receipt point;
+no handling completion or decoder duration is invented. Native failures and
+interrupted handlers retain their outcome and actual reached stages. Known
+failures do not mean recording loss; expected workload outcomes are checked
+separately. Missing timestamps in a started handler, recorder loss and rejected
+recording invalidate measurement completeness.
 
 `observation.finalize` closes the provider lifetime. A consumer must require
 successful node shutdown, exactly one complete finalization record per source,
 contiguous unique sequence numbers through that final record, equal started,
-ended and exported counts, no truncation or recording/export failures, and a
-complete transport finalization. The finalization record's sequence is one
-above the number of ordinary spans. Export order can differ from sequence
-order because spans end on different goroutines. Missing final records, a torn
-output tail, queue saturation, unfinished spans, writer errors and forced
+ended and exported counts, no truncation or recording/export failures, and
+complete request-write and receive finalizations. The finalization record's
+sequence is one above the number of ordinary spans. Export order can differ
+from sequence order because spans end on different goroutines. Missing final
+records, a torn output tail, queue saturation, unfinished spans, writer errors and forced
 termination invalidate certification. The final counts cover the provider
 lifetime; select the measurement window only after reconciling that lifetime.
 

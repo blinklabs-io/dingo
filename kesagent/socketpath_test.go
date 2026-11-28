@@ -61,7 +61,11 @@ func TestNewClientCleansAbsoluteSocketPath(t *testing.T) {
 }
 
 func TestNewClientResolvesAtSocketPathByPlatform(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: keep the named path inside sun_path even in long checkouts.
+	root, err := os.MkdirTemp("", "kesagent-endpoint-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(root)) })
+	t.Chdir(root)
 
 	const configured = "@kes-agent"
 	client, err := NewClient(Config{SocketPath: configured, Mode: ModeServeKey})

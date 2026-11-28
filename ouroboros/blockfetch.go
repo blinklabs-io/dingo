@@ -255,6 +255,9 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 	if o.config.RequestWriteRecorder != nil {
 		opts = append(opts, blockfetch.WithWriteRecorder(o.config.RequestWriteRecorder))
 	}
+	if o.config.BodyReceiveRecorder != nil {
+		opts = append(opts, blockfetch.WithReceiveRecorder(o.config.BodyReceiveRecorder))
+	}
 	return opts
 }
 
@@ -335,7 +338,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 		if ctx.Client != nil {
 			writeSession = ctx.Client.WriteObservationSession()
 		}
-		if writeSession == 0 || ctx.RequestId == 0 {
+		if writeSession == 0 || ctx.RequestId == 0 || ctx.ReceiveObservationID == 0 || ctx.ReceivedAt.IsZero() {
 			tracing.MarkIncomplete()
 		}
 		observationAttrs = []attribute.KeyValue{
@@ -343,11 +346,15 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 			tracing.Unsigned("peer.session", writeSession),
 			tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
 			tracing.Unsigned("request.id", ctx.RequestId),
+			tracing.Unsigned("receive.id", ctx.ReceiveObservationID),
 			attribute.Int("block.size", len(blockData)),
 			tracing.Unsigned("block.type", uint64(blockType)),
 		}
 		_, decodeSpan = tracing.Start(context.Background(), "block.body.decode", observationAttrs...)
-		decodeSpan.AddEvent("body.raw_received", trace.WithTimestamp(received))
+		if !ctx.ReceivedAt.IsZero() {
+			decodeSpan.AddEvent("body.raw_received", trace.WithTimestamp(ctx.ReceivedAt))
+		}
+		decodeSpan.AddEvent("consumer.entered", trace.WithTimestamp(received))
 		span := decodeSpan
 		decodeOutcome = func(decoded bool) {
 			span.SetAttributes(attribute.Bool("decode.executed", decoded))

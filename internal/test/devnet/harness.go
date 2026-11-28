@@ -244,7 +244,7 @@ func (h *TestHarness) dropTipConnection(
 	}
 	h.tipConnectionsMu.Unlock()
 	conn.mu.Lock()
-	_ = conn.conn.Close()
+	_ = conn.conn.Close(context.Background())
 	conn.mu.Unlock()
 }
 
@@ -258,7 +258,7 @@ func (h *TestHarness) closeTipConnections() {
 	h.tipConnectionsMu.Unlock()
 	for _, conn := range connections {
 		conn.mu.Lock()
-		_ = conn.conn.Close()
+		_ = conn.conn.Close(context.Background())
 		conn.mu.Unlock()
 	}
 }
@@ -267,7 +267,6 @@ func chainTipFromConnection(
 	endpoint NodeEndpoint,
 	oConn *ouroboros.Connection,
 ) (ChainTip, error) {
-
 	tip, err := oConn.ChainSync().Client.GetCurrentTip()
 	if err != nil {
 		return ChainTip{}, fmt.Errorf(
@@ -309,7 +308,7 @@ func (h *TestHarness) GetChainTip(
 		if err != nil {
 			return ChainTip{}, err
 		}
-		defer conn.Close() //nolint:errcheck
+		defer conn.Close(context.Background()) //nolint:errcheck
 		return chainTipFromConnection(endpoint, conn)
 	}
 

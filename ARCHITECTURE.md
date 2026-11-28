@@ -495,12 +495,14 @@ change which ledger views a forge attempt acquires. Native stages retain their
 own names and order, including retries and unsuccessful attempts.
 
 Receipt, decode, protocol send calls, request transport writes, validated fork
-installation and applied-tip publication are separate facts. An asynchronous
-EventBus delivery time cannot substitute for any of those boundaries. Applied
-blocks share the timestamp and generation of their actual publication chunk.
+installation and applied-tip publication are separate facts. Native BlockFetch
+receipt and library decode observations include failures before Dingo's callback.
+An asynchronous EventBus delivery time cannot substitute for any of those
+boundaries. Applied blocks share the timestamp and generation of their actual
+publication chunk.
 
 The bounded nonblocking exporter can lose observations under pressure. Source
-sequences, final counts and request recorder loss counters make that loss
+sequences, final counts and transport recorder loss counters make that loss
 detectable; shutdown returns an error for an incomplete recording. Consumers
 must reconcile the recording and successful shutdown before certifying a
 measurement. The [benchmark reference](docs/benchmarks.md#complete-lifecycle-observations)

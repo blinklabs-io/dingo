@@ -1007,9 +1007,6 @@ func (c *Config) syncCompatFields() {
 	if c.tracingEndpoint != "" || c.tracingComplete {
 		c.tracing = true
 	}
-	if c.tracingComplete {
-		c.tracingSampleRatio = 1
-	}
 	c.cfg.ApplyRunModeOverrides(c.cfg.RunMode)
 	c.dataDir, c.bindAddr = c.cfg.DatabasePath, c.cfg.BindAddr
 	c.network, c.networkMagic = c.cfg.Network, c.cfg.NetworkMagic
@@ -1640,7 +1637,8 @@ func WithTracingServiceName(name string) ConfigOptionFunc {
 	}
 }
 
-// WithTracingSampleRatio sets the fraction of new traces sampled, from 0 to 1.
+// WithTracingSampleRatio sets the ordinary tracing sample ratio, from 0 to 1.
+// Complete mode records every span regardless of this setting.
 func WithTracingSampleRatio(ratio float64) ConfigOptionFunc {
 	return func(c *Config) {
 		c.tracingSampleRatio = ratio
@@ -3641,7 +3639,7 @@ func (c *Config) TracingServiceName() string {
 	return c.tracingServiceName
 }
 
-// TracingSampleRatio returns the fraction of new traces sampled.
+// TracingSampleRatio returns the configured trace sampling ratio.
 func (c *Config) TracingSampleRatio() float64 {
 	return c.tracingSampleRatio
 }

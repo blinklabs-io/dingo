@@ -18,6 +18,7 @@ package devnet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -48,7 +49,7 @@ type LeiosEndorserBlockOfferMonitor struct {
 
 func (m *LeiosEndorserBlockOfferMonitor) Stop() {
 	if m != nil && m.conn != nil {
-		_ = m.conn.Close()
+		_ = m.conn.Close(context.Background())
 	}
 }
 
@@ -112,11 +113,11 @@ func WatchLeiosEndorserBlockOffers(
 		return nil, fmt.Errorf("handshake with LeiosNotify peer %s: %w", addr, err)
 	}
 	if protocol := conn.LeiosNotify(); protocol == nil || protocol.Client == nil {
-		_ = conn.Close()
+		_ = conn.Close(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("LeiosNotify client unavailable on %s", addr)
 	}
 	if err := conn.LeiosNotify().Client.Sync(); err != nil {
-		_ = conn.Close()
+		_ = conn.Close(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("start LeiosNotify client for %s: %w", addr, err)
 	}
 	monitor := &LeiosEndorserBlockOfferMonitor{
@@ -129,7 +130,7 @@ func WatchLeiosEndorserBlockOffers(
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
+			_ = conn.Close(context.WithoutCancel(ctx))
 		case err, ok := <-conn.ErrorChan():
 			if ok && err != nil && ctx.Err() == nil {
 				select {
@@ -178,7 +179,7 @@ func FetchLeiosEndorserBlock(
 		_ = rawConn.Close()
 		return nil, fmt.Errorf("handshake with LeiosFetch peer %s: %w", addr, err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 
 	protocol := conn.LeiosFetch()
 	if protocol == nil || protocol.Client == nil {
@@ -251,7 +252,7 @@ func FetchLeiosEndorserBlock(
 
 func leiosFetchBitmaps(count int) (map[uint16]uint64, error) {
 	if count <= 0 {
-		return nil, fmt.Errorf("transaction reference count must be positive")
+		return nil, errors.New("transaction reference count must be positive")
 	}
 	maxCount := (int(^uint16(0)) + 1) * 64
 	if count > maxCount {
@@ -288,12 +289,12 @@ func LeiosTransactionOutputsApplied(
 	if err != nil {
 		return false, fmt.Errorf("create NtC connection: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 	connectionDone := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
+			_ = conn.Close(context.WithoutCancel(ctx))
 		case <-connectionDone:
 		}
 	}()
@@ -321,7 +322,7 @@ func LeiosTransactionOutputsApplied(
 		}
 	}
 	if len(inputs) == 0 {
-		return false, fmt.Errorf("fetched EB transactions produce no UTxO outputs")
+		return false, errors.New("fetched EB transactions produce no UTxO outputs")
 	}
 	result, err := query.Client.GetUTxOByTxIn(inputs)
 	if err != nil {

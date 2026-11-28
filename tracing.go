@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/gouroboros/muxer"
+	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -78,6 +79,10 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("tracing transport capacity: %w", err)
 		}
+		n.bodyReceiveRecorder, err = blockfetch.NewReceiveRecorder(capacity)
+		if err != nil {
+			return fmt.Errorf("tracing receive capacity: %w", err)
+		}
 	}
 	traceExporter, err := n.traceExporter(ctx)
 	if errors.Is(err, errAutoexportFailed) && !n.config.tracingComplete {
@@ -108,7 +113,10 @@ func (n *Node) setupTracing(ctx context.Context) error {
 			trace.WithSampler(trace.AlwaysSample()),
 		)
 		n.shutdownFuncs = append(n.shutdownFuncs, func(ctx context.Context) error {
-			transportErr := traceRequestWrites(ctx, n.requestWriteRecorder, tracerProvider)
+			transportErr := errors.Join(
+				traceRequestWrites(ctx, n.requestWriteRecorder, tracerProvider),
+				traceBodyReceives(ctx, n.bodyReceiveRecorder, tracerProvider),
+			)
 			if transportErr != nil {
 				completion.Invalidate()
 			}

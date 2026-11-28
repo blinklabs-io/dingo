@@ -628,7 +628,10 @@ type OuroborosConfig struct {
 	// RequestWriteRecorder observes BlockFetch request transport writes.
 	// Nil preserves the protocol library's allocation-free disabled path.
 	RequestWriteRecorder *muxer.WriteRecorder
-	Logger               *slog.Logger
+	// BodyReceiveRecorder observes native BlockFetch receipt and library decoding.
+	// Nil preserves the ordinary protocol codec and message allocations.
+	BodyReceiveRecorder *oblockfetch.ReceiveRecorder
+	Logger              *slog.Logger
 	// EventBus and ConnManager are read by both NewOuroboros and Wire.
 	// Supplying them at construction is optional; Wire requires ConnManager
 	// and requires that an EventBus was supplied by one of the two.
