@@ -95,6 +95,12 @@ var utxoCredentialIndexes = []utxoIdentityIndex{
 		columns: []string{"deleted_slot", "payment_script", "amount"},
 	},
 	{
+		name: "idx_utxo_live_datum_hash", table: "utxo",
+		columns:      []string{"datum_id"},
+		where:        "datum_id IS NOT NULL AND deleted_slot = 0",
+		mysqlColumns: []string{"datum_id", "deleted_slot"},
+	},
+	{
 		name: "idx_address_transaction_slot", table: "address_transaction",
 		columns: []string{"slot"},
 	},

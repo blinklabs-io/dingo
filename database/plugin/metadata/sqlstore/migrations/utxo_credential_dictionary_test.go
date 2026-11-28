@@ -25,7 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const utxoCredentialDictionaryVersion = 78
+// utxoCredentialDictionaryVersion is the migration's 1-based position in the registry.
+const utxoCredentialDictionaryVersion = 82
 
 // legacyCredentialUtxo is one by-value utxo row of the schema before the
 // credential dictionary.
@@ -284,6 +285,7 @@ WHERE a.id = ?`, want.ID).Scan(&payment, &staking))
 				"idx_utxo_collateral_return_for_tx_id",
 				"idx_utxo_deleted_payment_script",
 				"idx_utxo_deleted_staking_amount",
+				"idx_utxo_live_datum_hash",
 				"idx_utxo_payment_key",
 				"idx_utxo_spent_at_tx_id",
 				"idx_utxo_staking_deleted_amount",

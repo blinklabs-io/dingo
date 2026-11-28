@@ -204,6 +204,14 @@ func TestRolledBackUtxoWriteLeavesNoDictionaryRows(t *testing.T) {
 func TestUnrevealedDatumRowIsHiddenUntilRevealed(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
+	bindTestPayloads(t, store)
+	locate := testLocate(store)
+	located := func(payload []byte) []byte {
+		t.Helper()
+		offset, err := locate(payload)
+		require.NoError(t, err)
+		return offset
+	}
 	hash := bytes.Repeat([]byte{0xd1}, 32)
 	var datumHash [32]byte
 	copy(datumHash[:], hash)
@@ -220,10 +228,10 @@ func TestUnrevealedDatumRowIsHiddenUntilRevealed(t *testing.T) {
 	// The batch writer reveals it, repeating the hash within one statement.
 	var rows rowBatch
 	raw := []byte{0x82, 0x01, 0x02}
-	rows.add(datumShape, hash, raw, int64(50))
-	rows.add(datumShape, hash, []byte{0x01}, int64(51))
+	rows.add(datumShape, hash, located(raw), int64(50))
+	rows.add(datumShape, hash, located([]byte{0x01}), int64(51))
 	other := bytes.Repeat([]byte{0xd2}, 32)
-	rows.add(datumShape, other, []byte{0x03}, int64(52))
+	rows.add(datumShape, other, located([]byte{0x03}), int64(52))
 	require.NoError(t, rows.flush(
 		context.Background(), store.writeDB, store,
 		store.dialect.ParameterLimit(),
@@ -234,7 +242,7 @@ func TestUnrevealedDatumRowIsHiddenUntilRevealed(t *testing.T) {
 	require.NoError(t, store.writeDB.QueryRow(
 		`SELECT raw_datum, added_slot, id FROM datum WHERE hash = ?`, hash,
 	).Scan(&gotRaw, &gotSlot, &gotID))
-	require.Equal(t, raw, gotRaw, "the first queued reveal fills the row")
+	require.Equal(t, located(raw), gotRaw, "the first queued reveal fills the row")
 	require.Equal(t, int64(50), gotSlot)
 	require.Equal(t, stubID, gotID, "the reveal keeps the id the output holds")
 	revealed, err := store.GetDatum(datumHash, nil)
@@ -246,7 +254,7 @@ func TestUnrevealedDatumRowIsHiddenUntilRevealed(t *testing.T) {
 
 	// A later write of the same hash leaves the revealed datum alone.
 	var again rowBatch
-	again.add(datumShape, hash, []byte{0xff}, int64(99))
+	again.add(datumShape, hash, located([]byte{0xff}), int64(99))
 	require.NoError(t, again.flush(
 		context.Background(), store.writeDB, store,
 		store.dialect.ParameterLimit(),
@@ -254,7 +262,7 @@ func TestUnrevealedDatumRowIsHiddenUntilRevealed(t *testing.T) {
 	require.NoError(t, store.writeDB.QueryRow(
 		`SELECT raw_datum, added_slot FROM datum WHERE hash = ?`, hash,
 	).Scan(&gotRaw, &gotSlot))
-	require.Equal(t, raw, gotRaw)
+	require.Equal(t, located(raw), gotRaw)
 	require.Equal(t, int64(50), gotSlot)
 
 	utxo, err := store.GetUtxo(bytes.Repeat([]byte{1}, 32), 0, nil)
@@ -269,7 +277,11 @@ func TestSetDatumFillsAnUnrevealedRow(t *testing.T) {
 	var datumHash [32]byte
 	copy(datumHash[:], hash)
 	importCredentialUtxos(t, store, credentialUtxo(1, nil, nil, hash, 0))
-	require.NoError(t, store.SetDatum(datumHash, []byte{0x05}, 77, nil))
+	txn := store.Transaction(context.Background())
+	defer txn.Rollback() //nolint:errcheck
+	bindTestPayloads(t, store, txn)
+	require.NoError(t, store.SetDatum(datumHash, []byte{0x05}, 77, txn))
+	require.NoError(t, txn.Commit())
 	got, err := store.GetDatum(datumHash, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)

@@ -25,7 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const blockNonceClusteredVersion = 77
+// blockNonceClusteredVersion is the migration's 1-based position in the registry.
+const blockNonceClusteredVersion = 81
 
 type legacyBlockNonce struct {
 	Hash       []byte

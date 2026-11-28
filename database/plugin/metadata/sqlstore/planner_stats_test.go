@@ -393,22 +393,6 @@ func TestPreparedStatementReplansAfterOptimizeOnSameConnection(t *testing.T) {
 	require.Equal(t, int64(2), run(), "prepared statement must re-plan")
 }
 
-func TestOptimizePlannerStatsSkipsDuringBulkLoad(t *testing.T) {
-	t.Parallel()
-	store := newFilePlannerStatsStore(t, nil)
-	seedStakeRefLookupUtxos(t, store, 300, 16)
-	require.NoError(t, store.SetBulkLoadPragmas())
-	result, err := store.OptimizePlannerStatsContext(
-		context.Background(), PlannerStatsTriggerEpoch,
-	)
-	require.NoError(t, err)
-	require.True(t, result.Skipped)
-	require.False(t, result.Changed)
-	_, exists := stat1Rows(t, store.writeDB)
-	require.False(t, exists)
-	require.NoError(t, store.RestoreNormalPragmas())
-}
-
 func TestOptimizePlannerStatsMetrics(t *testing.T) {
 	t.Parallel()
 	reg := prometheus.NewRegistry()
@@ -558,31 +542,24 @@ func TestRetiringCacheKeepsBorrowedStatementOpen(t *testing.T) {
 }
 
 // A backend without incremental statistics must take the unsupported path
-// without issuing any statement, including the SQLite-only fingerprint and
-// during a bulk load. The closed handle fails any statement that is issued.
+// without issuing any statement, including the SQLite-only fingerprint. The
+// closed handle fails any statement that is issued.
 func TestOptimizePlannerStatsUnsupportedDialectIssuesNoStatement(t *testing.T) {
 	t.Parallel()
-	for _, bulk := range []bool{false, true} {
-		t.Run(fmt.Sprintf("bulk=%v", bulk), func(t *testing.T) {
-			t.Parallel()
-			db, err := sql.Open("sqlite", ":memory:")
-			require.NoError(t, err)
-			require.NoError(t, db.Close())
-			store := &Store{
-				dialect:  PostgresDialect(),
-				writeDB:  db,
-				readDB:   db,
-				bulkMode: bulk,
-			}
-			store.ready.Store(true)
-			result, err := store.OptimizePlannerStatsContext(
-				context.Background(), PlannerStatsTriggerEpoch,
-			)
-			require.NoError(t, err)
-			require.False(t, result.Supported)
-			require.False(t, result.Skipped)
-		})
+	db, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	store := &Store{
+		dialect: PostgresDialect(),
+		writeDB: db,
+		readDB:  db,
 	}
+	store.ready.Store(true)
+	result, err := store.OptimizePlannerStatsContext(
+		context.Background(), PlannerStatsTriggerEpoch,
+	)
+	require.NoError(t, err)
+	require.False(t, result.Supported)
 }
 
 // Every trigger and result series exists from the start, so a scrape before
@@ -600,21 +577,6 @@ func TestPlannerStatsRunSeriesExistBeforeAnyRun(t *testing.T) {
 		}
 	}
 	require.Equal(t, 12, series, "3 triggers x 4 results")
-}
-
-func TestHasPlannerStatsTracksSqliteStat1(t *testing.T) {
-	t.Parallel()
-
-	store := newFilePlannerStatsStore(t, prometheus.NewRegistry())
-	has, err := store.HasPlannerStats(t.Context())
-	require.NoError(t, err)
-	require.False(t, has, "a database never analyzed has no statistics")
-
-	seedPlannerStatsProbeUtxos(t, store)
-	require.NoError(t, store.UpdatePlannerStats())
-	has, err = store.HasPlannerStats(t.Context())
-	require.NoError(t, err)
-	require.True(t, has)
 }
 
 // BenchmarkPlannerStatsResume compares the full ANALYZE a resumed backfill
@@ -688,15 +650,11 @@ SELECT tx_id, output_idx + ?, staking_key_id, credential_tag,
 		require.NoError(t, err)
 	}
 
-	has, err := store.HasPlannerStats(t.Context())
-	require.NoError(t, err)
-	require.True(t, has)
 	result, err := store.OptimizePlannerStatsContext(
 		t.Context(), PlannerStatsTriggerStartup,
 	)
 	require.NoError(t, err)
 	require.True(t, result.Supported)
-	require.False(t, result.Skipped)
 	require.True(t, result.Changed, "the optimizer must re-analyze utxo")
 	resumed := poolPlans(t, store.writeDB, 1)[0]
 

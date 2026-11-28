@@ -1,6 +1,11 @@
--- Hold each address once. utxo_address repeated the encoded address on every
--- output and again in each index over it; it now names the address by id, and
--- its page order index is built on that id. The copy is built next to the
--- original and swapped in under its name by the backfill.
-CREATE TABLE IF NOT EXISTS `address` (`id` integer PRIMARY KEY AUTOINCREMENT,`address` blob NOT NULL,UNIQUE (`address`));
-CREATE TABLE IF NOT EXISTS `utxo_address_dictionary` (`utxo_id` integer PRIMARY KEY,`address_id` integer NOT NULL,`tx_id` integer,`output_idx` integer,`slot` integer,`block_index` integer,CONSTRAINT `fk_utxo_address_dictionary_utxo` FOREIGN KEY (`utxo_id`) REFERENCES `utxo`(`id`) ON DELETE CASCADE,CONSTRAINT `fk_utxo_address_dictionary_address` FOREIGN KEY (`address_id`) REFERENCES `address`(`id`));
+-- History expiry asks, once per block, whether a live output names a datum or
+-- carries a reference script the block holds, and whether an unspent Midnight
+-- registration names the block. Each lookup needs an index to stay a point
+-- read on a large utxo table.
+CREATE INDEX IF NOT EXISTS `idx_utxo_live_datum_hash`
+    ON `utxo` (`datum_hash`)
+    WHERE `datum_hash` IS NOT NULL AND `deleted_slot` = 0;
+CREATE INDEX IF NOT EXISTS `idx_script_created_slot`
+    ON `script` (`created_slot`);
+CREATE INDEX IF NOT EXISTS `idx_midnight_registrations_block_hash`
+    ON `midnight_registrations` (`block_hash`);

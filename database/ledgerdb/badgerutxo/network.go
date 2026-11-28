@@ -85,11 +85,6 @@ func deleteSlotKeysAfter(txn *badger.Txn, tag byte, slot uint64) error {
 		keys = append(keys, it.Item().KeyCopy(nil))
 	}
 	it.Close()
-	if tag == RewardRecordTag {
-		if err := deleteRewardSeqIndexFor(txn, keys); err != nil {
-			return err
-		}
-	}
 	return deleteKeys(txn, keys)
 }
 
@@ -114,11 +109,6 @@ func deleteSlotKeysWithin(
 		keys = append(keys, it.Item().KeyCopy(nil))
 	}
 	it.Close()
-	if tag == RewardRecordTag {
-		if err := deleteRewardSeqIndexFor(txn, keys); err != nil {
-			return false, err
-		}
-	}
 	return more, deleteKeys(txn, keys)
 }
 
@@ -149,6 +139,7 @@ func (s *Store) NetworkStateAt(slot uint64) (NetworkStateRow, bool, error) {
 	var found bool
 	err := s.view(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
 		opts.Prefix = []byte{NetworkStateTag}
 		opts.Reverse = true
 		it := txn.NewIterator(opts)

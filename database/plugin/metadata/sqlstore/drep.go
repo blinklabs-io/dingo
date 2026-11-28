@@ -709,9 +709,6 @@ func (s *Store) GetDRepDelegators(
 	credential []byte,
 	txn types.Txn,
 ) ([]models.StakeCredentialRef, error) {
-	if err := s.refuseDrained("account"); err != nil {
-		return nil, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
@@ -743,9 +740,6 @@ func (s *Store) GetDRepVotingPower(
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (uint64, error) {
-	if err := s.refuseDrained("account", "reward_live_stake"); err != nil {
-		return 0, err
-	}
 	if s.liveUtxo != nil {
 		// No utxo rows to sum; reward_live_stake carries UTxO stake.
 		ref := models.NewStakeCredentialRef(credentialTag, credential)
@@ -791,9 +785,6 @@ func (s *Store) GetDRepVotingPowerBatch(
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (map[string]uint64, error) {
-	if err := s.refuseDrained("account", "reward_live_stake"); err != nil {
-		return nil, err
-	}
 	ret := make(map[string]uint64, len(credentials))
 	if len(credentials) == 0 {
 		return ret, nil
@@ -898,9 +889,6 @@ func (s *Store) GetDRepVotingPowerByType(
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (map[uint64]uint64, error) {
-	if err := s.refuseDrained("account", "reward_live_stake"); err != nil {
-		return nil, err
-	}
 	ret := make(map[uint64]uint64, len(drepTypes))
 	if len(drepTypes) == 0 {
 		return ret, nil
@@ -1289,9 +1277,6 @@ func (s *Store) GetDrepLastRegistrationDeposit(
 func (s *Store) GetDreps(
 	txn types.Txn,
 ) ([]models.DrepListRow, error) {
-	if err := s.refuseDrained("drep"); err != nil {
-		return nil, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
@@ -1383,30 +1368,13 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 	return ret, nil
 }
 
-func (s *Store) GetDrepsPage(
-	page models.DrepListPageQuery,
-	txn types.Txn,
-) ([]models.DrepListRow, int, error) {
-	if err := s.refuseDrained("drep", "account", "reward_live_stake"); err != nil {
-		return nil, 0, err
-	}
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, 0, err
-	}
-	if page.Limit < 1 || page.Offset < 0 {
-		return []models.DrepListRow{}, 0, nil
-	}
-	currentEpoch, err := checkedInt64(page.CurrentEpoch)
-	if err != nil {
-		return nil, 0, err
-	}
-	inactivity, err := checkedInt64(page.InactivityPeriod)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	ctes := `
+// drepPageCTEs lists every DRep and classifies it as retired or expired; its
+// four arguments are the current epoch, whether the inactivity period is
+// known, the period, and the current epoch again. Each row's registration
+// epoch is the newest epoch starting at or before the registration, read by
+// seeking idx_epoch_start_slot: MAX(epoch_id) over the same range walks the
+// epoch table once per DRep, and the list builds every DRep before LIMIT.
+const drepPageCTEs = `
 WITH first_seen AS (
     SELECT cred, tag, MIN(slot) AS slot FROM (
         SELECT drep_credential AS cred, credential_tag AS tag,
@@ -1454,8 +1422,9 @@ listed AS (
            drep.last_activity_epoch, drep.expiry_epoch, drep.active,
            COALESCE(first_seen.slot, drep.added_slot) first_seen_slot,
            COALESCE(last_reg.slot, 0) last_registration_slot,
-           COALESCE((SELECT MAX(epoch_id) FROM epoch
-                     WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)), 0)
+           COALESCE((SELECT epoch_id FROM epoch
+                     WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)
+                     ORDER BY start_slot DESC, epoch_id DESC LIMIT 1), 0)
                registration_epoch,
            NULL predefined
     FROM drep
@@ -1481,6 +1450,28 @@ classified AS (
            END expired
     FROM listed
 ) `
+
+func (s *Store) GetDrepsPage(
+	page models.DrepListPageQuery,
+	txn types.Txn,
+) ([]models.DrepListRow, int, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	if page.Limit < 1 || page.Offset < 0 {
+		return []models.DrepListRow{}, 0, nil
+	}
+	currentEpoch, err := checkedInt64(page.CurrentEpoch)
+	if err != nil {
+		return nil, 0, err
+	}
+	inactivity, err := checkedInt64(page.InactivityPeriod)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	ctes := drepPageCTEs
 	baseArgs := []any{
 		currentEpoch,
 		page.InactivityKnown,
@@ -2095,9 +2086,6 @@ func validBool(value bool) sql.NullBool {
 func (s *Store) GetDrepLastRegistrationDeposits(
 	txn types.Txn,
 ) (map[string]uint64, error) {
-	if err := s.refuseDrained("drep"); err != nil {
-		return nil, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err

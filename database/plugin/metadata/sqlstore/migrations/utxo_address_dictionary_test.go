@@ -25,7 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const utxoAddressDictionaryVersion = 76
+// utxoAddressDictionaryVersion is the migration's 1-based position in the registry.
+const utxoAddressDictionaryVersion = 80
 
 // legacyUtxoAddress is one by-value utxo_address row of the schema before the
 // dictionary. A nil Slot leaves the page position NULL, as a row written

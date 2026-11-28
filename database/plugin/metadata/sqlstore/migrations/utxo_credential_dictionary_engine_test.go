@@ -166,7 +166,7 @@ VALUES (0, 50, 1, 0)`)
 	// earlier phase against rebuilt tables.
 	_, err = e.db.Exec(e.query(`
 UPDATE schema_migrations SET phase = 'expand', dirty = ?, completed_at = NULL
-WHERE version = ?`), true, utxoCredentialDictionaryVersion)
+WHERE version = ?`), true, e.registry[utxoCredentialDictionaryVersion-1].Version)
 	require.NoError(t, err)
 	e.run(t, e.registry)
 	var rows int

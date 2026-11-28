@@ -76,7 +76,7 @@ SELECT pool_key_id, slot, 9 FROM pool_opcert_sequence WHERE slot = ?`), 10)
 	// earlier phase against the rebuilt table.
 	_, err = e.db.Exec(e.query(`
 UPDATE schema_migrations SET phase = 'expand', dirty = ?, completed_at = NULL
-WHERE version = ?`), true, poolOpCertClusteredVersion)
+WHERE version = ?`), true, e.registry[poolOpCertClusteredVersion-1].Version)
 	require.NoError(t, err)
 	e.run(t, e.registry)
 	require.Equal(t, want, contents())

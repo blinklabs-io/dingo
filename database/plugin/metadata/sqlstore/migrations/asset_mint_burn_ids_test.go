@@ -26,7 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const mintBurnIDsVersion = 75
+// mintBurnIDsVersion is the migration's 1-based position in the registry.
+const mintBurnIDsVersion = 79
 
 type legacyMintBurnRow struct {
 	txHash any

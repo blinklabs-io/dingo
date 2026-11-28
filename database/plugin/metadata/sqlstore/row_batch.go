@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 )
 
 // These conservative accounting weights include row/value descriptors and
@@ -42,6 +43,11 @@ type rowShape struct {
 	table   string
 	columns []string
 	suffix  string
+	// conflict, when set, replaces suffix with a clause that differs by
+	// dialect and takes arguments after the rows'. Rows of the shape are
+	// written first-wins on their first column within a statement, as
+	// PostgreSQL refuses to update one row twice in one INSERT.
+	conflict func(dialect string) (string, []any)
 	// resolveAssets marks queued asset holdings, whose rows name an asset by
 	// (policy_id, name) and are written through flushAssetHoldings.
 	resolveAssets bool
@@ -55,10 +61,6 @@ type rowShape struct {
 	// the payment credential hash in column 0 and the stake credential hash in
 	// column 2 and are written with their dictionary ids.
 	resolveCredentials bool
-	// distinctFirstColumn keeps the first queued row of each value of column
-	// 0 at flush. An upsert that updates a conflicting row cannot take one key
-	// twice in one statement on PostgreSQL.
-	distinctFirstColumn bool
 }
 
 var (
@@ -122,21 +124,17 @@ var (
     json_value = excluded.json_value`,
 	}
 	// datum rows are content-addressed and shared between transactions, so
-	// they carry no transaction_id and a revealed datum is never replaced. A
-	// row with an empty raw_datum stands for a datum hash an output names
-	// before any transaction reveals it, and the reveal fills it in. The
-	// added_slot assignment comes first because MySQL reads the updated
-	// raw_datum in the assignments that follow it.
+	// they carry no transaction_id. A row with an empty raw_datum stands for a
+	// datum hash an output names before any transaction reveals it, and the
+	// reveal fills it in. Otherwise a row keeps the block that first carried
+	// it unless that block expired with no other carrier holding the bytes.
 	datumShape = rowShape{
 		name:    "InsertDatumBatch",
 		table:   "datum",
 		columns: []string{"hash", "raw_datum", "added_slot"},
-		suffix: `ON CONFLICT (hash) DO UPDATE SET
-    added_slot = CASE WHEN LENGTH(datum.raw_datum) = 0
-        THEN excluded.added_slot ELSE datum.added_slot END,
-    raw_datum = CASE WHEN LENGTH(datum.raw_datum) = 0
-        THEN excluded.raw_datum ELSE datum.raw_datum END`,
-		distinctFirstColumn: true,
+		conflict: func(dialect string) (string, []any) {
+			return contentConflict(dialect, "datum", "raw_datum", "added_slot", true)
+		},
 	}
 	utxoAddressShape = rowShape{
 		name:           "UpsertUtxoAddressBatch",
@@ -431,9 +429,6 @@ func (b *rowBatch) flush(
 			}
 			rows = resolved
 		}
-		if entry.shape.distinctFirstColumn {
-			rows = distinctByFirstColumn(rows)
-		}
 		if entry.shape.resolveCredentials {
 			resolved, err := resolveCredentialRows(
 				ctx,
@@ -454,17 +449,25 @@ func (b *rowBatch) flush(
 		for start := 0; start < len(rows); start += perStatement {
 			end := min(start+perStatement, len(rows))
 			args := make([]any, 0, (end-start)*width)
-			for _, row := range rows[start:end] {
+			statementRows := rows[start:end]
+			var conflictArgs []any
+			suffix := entry.shape.suffix
+			if entry.shape.conflict != nil {
+				statementRows = firstByKey(statementRows)
+				suffix, conflictArgs = entry.shape.conflict(queryerDialect(db))
+			}
+			for _, row := range statementRows {
 				args = append(args, row...)
 			}
+			args = append(args, conflictArgs...)
 			query := "-- name: " + entry.shape.name + " :exec\n" +
 				"INSERT INTO " + entry.shape.table + " (" +
 				strings.Join(entry.shape.columns, ", ") + ") VALUES " +
 				strings.TrimSuffix(
-					strings.Repeat(placeholder+", ", end-start), ", ",
+					strings.Repeat(placeholder+", ", len(statementRows)), ", ",
 				)
-			if entry.shape.suffix != "" {
-				query += "\n" + entry.shape.suffix
+			if suffix != "" {
+				query += "\n" + suffix
 			}
 			if err := s.execBatch(ctx, db, query, args...); err != nil {
 				return fmt.Errorf(
@@ -552,18 +555,62 @@ func queueUtxoAddress(
 	)
 }
 
-// distinctByFirstColumn returns rows without later rows that repeat the byte
-// value of column 0, in their original order.
-func distinctByFirstColumn(rows [][]any) [][]any {
+// queryerDialect returns the dialect db translates statements for; an
+// untranslated handle is SQLite's.
+func queryerDialect(db queryer) string {
+	if wrapped, ok := unwrapDialectQueryer(db); ok {
+		return wrapped.dialect
+	}
+	return "sqlite"
+}
+
+// firstByKey returns rows without those whose first column repeats an earlier
+// row's.
+func firstByKey(rows [][]any) [][]any {
 	seen := make(map[string]struct{}, len(rows))
-	out := make([][]any, 0, len(rows))
+	kept := make([][]any, 0, len(rows))
 	for _, row := range rows {
 		key, _ := row[0].([]byte)
 		if _, ok := seen[string(key)]; ok {
 			continue
 		}
 		seen[string(key)] = struct{}{}
-		out = append(out, row)
+		kept = append(kept, row)
 	}
-	return out
+	return kept
+}
+
+// contentConflict is the conflict clause of a content-addressed insert: the
+// existing row is replaced only when it holds an expired-payload marker, so the
+// row moves to a carrier whose block still holds the bytes and otherwise keeps
+// the block that first carried them. With replaceEmpty, a row with empty
+// content, an unrevealed placeholder, is replaced as well.
+func contentConflict(
+	dialect, table, content, slot string,
+	replaceEmpty bool,
+) (string, []any) {
+	magic := types.ExpiredPayloadMagic[:]
+	condition := fmt.Sprintf("SUBSTR(%s, 1, 4) = ?", content)
+	if replaceEmpty {
+		condition += fmt.Sprintf(" OR LENGTH(%s) = 0", content)
+	}
+	if dialect == "mysql" {
+		// MySQL applies the assignments in order, each seeing those before
+		// it, so the content column the condition reads is assigned last.
+		return fmt.Sprintf(
+			"ON DUPLICATE KEY UPDATE "+
+				"%[2]s = IF(%[3]s, VALUES(%[2]s), %[2]s), "+
+				"%[1]s = IF(%[3]s, VALUES(%[1]s), %[1]s)",
+			content, slot, condition,
+		), []any{magic, magic}
+	}
+	where := fmt.Sprintf("SUBSTR(%[1]s.%[2]s, 1, 4) = ?", table, content)
+	if replaceEmpty {
+		where += fmt.Sprintf(" OR LENGTH(%[1]s.%[2]s) = 0", table, content)
+	}
+	return fmt.Sprintf(
+		"ON CONFLICT (hash) DO UPDATE SET "+
+			"%[2]s = excluded.%[2]s, %[3]s = excluded.%[3]s WHERE %[4]s",
+		table, content, slot, where,
+	), []any{magic}
 }

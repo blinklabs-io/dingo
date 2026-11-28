@@ -25,7 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const poolOpCertClusteredVersion = 79
+// poolOpCertClusteredVersion is the migration's 1-based position in the registry.
+const poolOpCertClusteredVersion = 83
 
 // legacyPoolOpCert is one by-value pool_opcert_sequence row. A nil Slot or
 // Pool leaves the column NULL, as the nullable legacy columns allow.
