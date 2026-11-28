@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/mempool"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -44,6 +45,9 @@ const (
 )
 
 var (
+	errTxsubmissionMempoolUnavailable = errors.New(
+		"tx-submission: mempool unavailable",
+	)
 	errTxsubmissionAdmissionRetriesExhausted = errors.New(
 		"txsubmission admission retries exhausted",
 	)
@@ -727,10 +731,15 @@ func (o *Ouroboros) txsubmissionServerInit(
 					for {
 						err = retryTxsubmissionAdmission(
 							func() error {
-								return o.mempool.AddTransaction(
+								if isNilInterface(o.chainMempool) {
+									return errTxsubmissionMempoolUnavailable
+								}
+								return o.chainMempool.AddTx(
 									validationCtx,
-									uint(txBody.EraId),
-									txBody.TxBody,
+									sdkchain.NewPayload(
+										sdkchain.TxView{Type: uint(txBody.EraId)},
+										txBody.TxBody,
+									),
 								)
 							},
 							waitForHeadroom,
@@ -888,8 +897,16 @@ func (o *Ouroboros) txsubmissionClientRequestTxIds(
 			break
 		}
 		if blocking && len(tmpTxs) == 0 {
-			// Wait until we see a TX
-			tmpTx := consumer.NextTx(true)
+			// Wait until we see a TX, or until the protocol stops: the
+			// connection's close waits for this callback, and the consumer
+			// is only cancelled after that close completes.
+			var stop <-chan struct{}
+			if ctx.Client != nil {
+				if proto := ctx.Client.ProtocolInstance(); proto != nil {
+					stop = proto.StopChan()
+				}
+			}
+			tmpTx := consumer.NextTxUntil(true, stop)
 			if tmpTx == nil {
 				// The wait ended without a transaction: the protocol, the
 				// connection's consumer or the mempool is stopping. A

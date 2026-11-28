@@ -699,6 +699,7 @@ func TestLiveTruncateRebuildsStorageAndKeepsNodeUsable(t *testing.T) {
 		n.ouroboros().ChainLedger().Tip(),
 	)
 	require.Same(t, n.mempool, n.ouroboros().Mempool())
+	require.Same(t, n.chainMempool, n.ouroboros().ChainMempool())
 	require.Same(t, n.chainsyncState, n.ouroboros().ChainsyncState())
 	require.Same(t, n.connManager, n.ouroboros().ConnManager())
 	require.Same(t, n.peerGov, n.ouroboros().PeerGov())
@@ -961,7 +962,7 @@ func registerGenesisForkTestPeer(
 		t,
 		n.connManager.AddConnection(oConn, false, "127.0.0.1:33273"),
 	)
-	t.Cleanup(func() { _ = oConn.Close() })
+	t.Cleanup(func() { _ = oConn.Close(context.Background()) })
 	return oConn.Id()
 }
 
@@ -1819,8 +1820,9 @@ func TestQuiesceForLiveLifecycleOpHandlesUninitializedOuroborosAndUnconfirmedCon
 	})
 
 	n := &Node{
-		config:      NewConfig(WithLogger(logger)),
-		connManager: cm,
+		config:       NewConfig(WithLogger(logger)),
+		connManager:  cm,
+		chainMempool: &configTestMempoolRole{},
 	}
 
 	// An empty connection manager may complete cleanly or report the expired
@@ -1837,6 +1839,7 @@ func TestQuiesceForLiveLifecycleOpHandlesUninitializedOuroborosAndUnconfirmedCon
 	if err != nil {
 		require.ErrorIs(t, err, errStorageDrainUnconfirmed)
 	}
+	require.Nil(t, n.chainMempool)
 }
 
 func newSwapTestNode(t *testing.T, dataDir string) *Node {

@@ -743,7 +743,7 @@ func newBlockfetchRangeFixtureWithSlotsConfigAndTypes(
 		)),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 	require.True(t, connManager.AddConnection(conn, false, "127.0.0.1:3001"))
 
 	o := newOuroboros(OuroborosConfig{

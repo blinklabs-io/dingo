@@ -117,6 +117,7 @@ type Node struct {
 	consensusProvider      nodeconsensus.Provider
 	destinationRegistry    *lifecycle.DestinationRegistry
 	mempool                mempool.Service
+	chainMempool           sdkchain.Mempool
 	chainManager           *chain.ChainManager
 	db                     *database.Database
 	indexerDB              *database.Database
@@ -730,6 +731,7 @@ func (n *Node) newOuroborosConfig(
 		ChainLedger:                    newSDKLedgerRole(n.ledgerState),
 		LeiosAnnouncementLedger:        n.ledgerState,
 		Mempool:                        n.mempool,
+		ChainMempool:                   n.chainMempool,
 		ChainsyncState:                 n.chainsyncState,
 		PeerGov:                        n.peerGov,
 		NetworkMagic:                   n.config.networkMagic,
@@ -803,6 +805,13 @@ func newSDKLedgerRole(state *ledger.LedgerState) sdkchain.Ledger {
 		return nil
 	}
 	return role
+}
+
+func newCardanoMempoolRole(source mempool.Service) (sdkchain.Mempool, error) {
+	if source == nil {
+		return nil, nil
+	}
+	return sdkcardano.NewMempoolRole(source)
 }
 
 // chainsyncJumpingConfig connects ChainSync Jumping to the chain selector.
@@ -1476,6 +1485,10 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	)
 	if err != nil {
 		return fmt.Errorf("resolve mempool: %w", err)
+	}
+	n.chainMempool, err = newCardanoMempoolRole(n.mempool)
+	if err != nil {
+		return fmt.Errorf("adapt mempool chain role: %w", err)
 	}
 	started = append(
 		started,

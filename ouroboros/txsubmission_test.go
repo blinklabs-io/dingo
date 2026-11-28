@@ -36,6 +36,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/mempool"
+	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
 	"github.com/blinklabs-io/dingo/utxoref"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -375,6 +376,18 @@ func (c *txsubmissionBlockingWaitConsumer) NextTx(
 		c.onBlockingNextTx()
 	}
 	return c.Consumer.NextTx(blocking)
+}
+
+// NextTxUntil is the call the RequestTxIds callback makes for a blocking
+// wait, so it is the one reported.
+func (c *txsubmissionBlockingWaitConsumer) NextTxUntil(
+	blocking bool,
+	stop <-chan struct{},
+) *mempool.MempoolTransaction {
+	if blocking {
+		c.onBlockingNextTx()
+	}
+	return c.Consumer.NextTxUntil(blocking, stop)
 }
 
 // txsubmissionServiceWithoutHeadroom limits the wrapped service's method set
@@ -901,8 +914,16 @@ func newTxSubmissionTestOuroboros(
 			Logger: logger,
 		},
 	)
-	o.mempool = &mempool.FIFO{Mempool: m}
+	setTestMempool(t, o, &mempool.FIFO{Mempool: m})
 	return o, txsubmissionTestConnId(t)
+}
+
+func setTestMempool(t *testing.T, o *Ouroboros, source mempool.Service) {
+	t.Helper()
+	role, err := sdkcardano.NewMempoolRole(source)
+	require.NoError(t, err)
+	o.mempool = source
+	o.chainMempool = role
 }
 
 func txsubmissionTestConnId(t *testing.T) ouroboros.ConnectionId {
@@ -1378,7 +1399,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 		Logger:       logger,
 		PromRegistry: opts.promRegistryA,
 	})
-	nodeA.mempool = nodeAMempool
+	setTestMempool(t, nodeA, nodeAMempool)
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
 	nodeBMempool := mempool.Service(&mempool.FIFO{Mempool: mB})
@@ -1400,7 +1421,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 			onBlockingNextTx: opts.onBlockingNextTxB,
 		}
 	}
-	nodeB.mempool = nodeBMempool
+	setTestMempool(t, nodeB, nodeBMempool)
 	nodeBClientOpts := nodeB.txsubmissionClientConnOpts()
 	if opts.advertiseSizeDelta != 0 {
 		nodeBClientOpts = append(
@@ -1534,8 +1555,8 @@ func newTxSubmissionRelayHarnessWithOpts(
 // so callers can reliably observe goroutine counts settling afterward.
 func (h *txSubmissionRelayHarness) close(t *testing.T) {
 	t.Helper()
-	_ = h.connA.Close()
-	_ = h.connB.Close()
+	_ = h.connA.Close(context.Background())
+	_ = h.connB.Close(context.Background())
 	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = h.cmA.Stop(stopCtx)

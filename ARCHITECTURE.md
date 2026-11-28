@@ -440,9 +440,14 @@ is not proof that the rest of the node has stopped.
 The SDK is a separate module for plugin and chain-role contracts. It cannot
 import the node module or its internal packages, and Cardano-specific types
 are isolated under `sdk/cardano`. Ouroboros reads neutral chain state through
-the SDK ledger role; the remaining role adapters describe seams that have not
-yet replaced the node's execution paths. Import-boundary checks cover both
-modules.
+the SDK ledger role. Node composition adapts the selected built-in Cardano
+mempool provider to the optional SDK mempool role; network transaction
+admission uses that role, while relay, forging and query paths retain the
+domain-owned mempool service. Cardano's default, FIFO and DAG implementations
+remain built in rather than externally supplied. The remaining role adapters
+describe seams that have not yet replaced the node's execution paths.
+Import-boundary checks keep the built-in providers below the SDK role adapter
+and cover both modules.
 
 ## Concurrency and communication
 
@@ -469,6 +474,12 @@ the resources those workers use. Store replacement pins operations to the
 store generation that created their transaction and waits for old users
 before closing it. Request cancellation belongs to the serving instance so
 closing an old connection cannot cancel a replacement's requests.
+
+Closing an Ouroboros connection returns only after the callbacks running on it
+have returned, so a close has the same lock hazard as a publication. Code that
+is a callback of the connection, or holds a lock one takes, only begins the
+shutdown. Other code waits for it under a bounded timeout. A callback that
+blocks must end when the connection begins shutting down.
 
 Event delivery details are specified in [event/doc.go](event/doc.go). Local
 lock protocols, queue sizing, timers and worker scheduling are documented

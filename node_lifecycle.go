@@ -503,6 +503,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		}
 	}
 	n.mempool = nil
+	n.chainMempool = nil
 	if n.connManager != nil {
 		if stopErr := n.connManager.Stop(ctx); stopErr != nil {
 			// Unconfirmed connection shutdown leaves traffic able to write
@@ -581,6 +582,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 		// Withdraw the ledger from the selector's wall-clock hook before
 		// Close tears down the slot clock it reads.
 		n.wallClockLedger.Store(nil)
+		//nolint:contextcheck // Close has no caller context; it bounds its own waits.
 		if closeErr := n.ledgerState.Close(); closeErr != nil {
 			// Fail closed: do not nil n.ledgerState, close n.db, or stop
 			// the storage plugins below -- a goroutine this Close call
@@ -964,6 +966,10 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to recreate mempool: %w", err)
 	}
+	n.chainMempool, err = newCardanoMempoolRole(n.mempool)
+	if err != nil {
+		return fmt.Errorf("failed to recreate mempool chain role: %w", err)
+	}
 	n.ledgerState.SetMempool(&ledgerMempoolAdapter{source: n.mempool})
 
 	n.publishChainsyncState(chainsync.NewStateWithConfig(
@@ -1016,6 +1022,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	ouroborosCfg.ChainLedger = newSDKLedgerRole(n.ledgerState)
 	ouroborosCfg.LeiosAnnouncementLedger = n.ledgerState
 	ouroborosCfg.Mempool = n.mempool
+	ouroborosCfg.ChainMempool = n.chainMempool
 	ouroborosCfg.ChainsyncState = n.chainsyncState
 	ouroborosCfg.ConnManager = n.connManager
 	ouroborosCfg.PeerGov = n.peerGov

@@ -148,6 +148,9 @@ func (o *Ouroboros) ChainLedger() sdkchain.Ledger { return o.chainLedger }
 // Mempool returns the mempool. NewOuroboros guarantees it is non-nil.
 func (o *Ouroboros) Mempool() mempool.Service { return o.mempool }
 
+// ChainMempool returns the optional chain mempool role.
+func (o *Ouroboros) ChainMempool() sdkchain.Mempool { return o.chainMempool }
+
 // ChainsyncState returns the chainsync state. NewOuroboros guarantees it is non-nil.
 func (o *Ouroboros) ChainsyncState() *chainsync.State { return o.chainsyncState }
 

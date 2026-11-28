@@ -63,6 +63,7 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -1378,10 +1379,10 @@ func newHandleConnManagerClosedOwnerConn(
 	)
 	t.Cleanup(func() {
 		if local.conn != nil {
-			_ = local.conn.Close()
+			_ = local.conn.Close(context.Background())
 		}
 		if peer.conn != nil {
-			_ = peer.conn.Close()
+			_ = peer.conn.Close(context.Background())
 		}
 	})
 	require.NoError(t, local.err)
@@ -1433,7 +1434,7 @@ func TestHandleConnManagerClosedOwnerLogsNtCCloseCause(t *testing.T) {
 	}}
 	conn, err := ouroboros.NewConnection()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	cause := errors.New("local client reset")
 	n.handleConnManagerClosedOwner(conn, true, cause)
@@ -4391,6 +4392,23 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
+}
+
+type configTestMempoolRole struct{}
+
+func (*configTestMempoolRole) AddTx(context.Context, sdkchain.Tx) error {
+	return nil
+}
+
+func (*configTestMempoolRole) RemoveTx(string) {}
+
+func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
+	t.Parallel()
+
+	role := &configTestMempoolRole{}
+	n := &Node{config: NewConfig(), chainMempool: role}
+
+	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
 }
 
 func TestNewOuroborosConfigCarriesLeiosMinOfferLead(t *testing.T) {
