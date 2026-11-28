@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -298,12 +299,12 @@ func (h *csjHarness) addPeer(name string, tipBlock uint64) *csjPeer {
 		h.o.chainsyncConnectionConfigOption(t.Context(), true),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close(context.Background()) })
 	select {
 	case err := <-serverErrCh:
 		t.Fatalf("peer connection setup failed: %v", err)
 	case serverConn := <-serverConnCh:
-		t.Cleanup(func() { _ = serverConn.Close() })
+		t.Cleanup(func() { _ = serverConn.Close(context.Background()) })
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for peer connection setup")
 	}
@@ -352,6 +353,23 @@ func (h *csjHarness) awaitRound() {
 		h.o.csj.mu.Lock()
 		defer h.o.csj.mu.Unlock()
 		return !h.o.csj.roundInFlight
+	}, 5*time.Second, time.Millisecond)
+}
+
+// awaitJumps waits for every targeted jumper request to finish. A targeted
+// first jump does not set roundInFlight, and its agreement callback runs
+// before the request clears the jumper's jumping flag.
+func (h *csjHarness) awaitJumps() {
+	h.t.Helper()
+	require.Eventually(h.t, func() bool {
+		h.o.csj.mu.Lock()
+		defer h.o.csj.mu.Unlock()
+		for _, jumper := range h.o.csj.jumpers {
+			if jumper.jumping {
+				return false
+			}
+		}
+		return true
 	}, 5*time.Second, time.Millisecond)
 }
 
@@ -547,6 +565,7 @@ func TestChainsyncJumpingObjectorStreamsFromLastAgreedPoint(t *testing.T) {
 	t.Parallel()
 	h := newCsjHarness(t, true)
 	dynamo, jumpers := h.startDynamoAndJumpers(100, 100)
+	h.awaitJumps()
 	behind, forked := jumpers[0], jumpers[1]
 	behind.tipBlock.Store(17)
 	forked.forkBlock.Store(16)
