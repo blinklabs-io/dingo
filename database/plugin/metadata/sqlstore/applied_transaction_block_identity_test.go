@@ -17,7 +17,6 @@ package sqlstore
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -242,54 +241,4 @@ func blockIdentityPlan(
 	}
 	require.NoError(t, rows.Err())
 	return plan.String()
-}
-
-// TestResolveBlockIDsAssignsOneIdPerDistinctHash resolves more hashes than one
-// statement binds, with repeats, a block that already has a row, and hashes
-// that name no block.
-func TestResolveBlockIDsAssignsOneIdPerDistinctHash(t *testing.T) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	const distinct = 1200
-	hashes := make([]any, 0, 2*distinct+2)
-	for i := range distinct {
-		hash := make([]byte, 32)
-		binary.BigEndian.PutUint64(hash, uint64(i+1))
-		hashes = append(hashes, hash, hash)
-	}
-	hashes = append(hashes, nil, []byte{})
-	existing := hashes[0].([]byte)
-	res, err := store.writeDB.ExecContext(t.Context(),
-		`INSERT INTO block_identity (hash) VALUES (?)`, existing)
-	require.NoError(t, err)
-	existingID, err := res.LastInsertId()
-	require.NoError(t, err)
-
-	txn := store.Transaction(t.Context())
-	t.Cleanup(func() { _ = txn.Rollback() })
-	db, ctx, err := store.dbFromTxn(txn)
-	require.NoError(t, err)
-	ids, err := resolveBlockIDs(ctx, db, hashes)
-	require.NoError(t, err)
-	require.Len(t, ids, distinct)
-	seen := map[int64]bool{}
-	for _, hash := range hashes {
-		id, err := ids.id(hash)
-		require.NoError(t, err)
-		if value, _ := hash.([]byte); len(value) == 0 {
-			require.Nil(t, id)
-			continue
-		}
-		require.Positive(t, id)
-		seen[id.(int64)] = true
-	}
-	require.Len(t, seen, distinct, "each distinct hash has its own id")
-	id, err := ids.id(existing)
-	require.NoError(t, err)
-	require.Equal(t, existingID, id, "an existing row keeps its id")
-	require.NoError(t, txn.Commit())
-	var rows int
-	require.NoError(t, store.readDB.QueryRowContext(t.Context(),
-		`SELECT COUNT(*) FROM block_identity`).Scan(&rows))
-	require.Equal(t, distinct, rows)
 }

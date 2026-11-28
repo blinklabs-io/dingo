@@ -417,6 +417,32 @@ func TestLeiosPersistenceWorkersEachGetFullDrainBudget(t *testing.T) {
 	require.Equal(t, []time.Duration{budget, budget}, waits)
 }
 
+func TestLeiosPersistenceGCStopCancelsWorkerContextSynchronously(t *testing.T) {
+	t.Parallel()
+
+	o := newTestOuroborosWithLeiosDB(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	o.leiosPersistGCMu.Lock()
+	o.leiosPersistGCStop = stop
+	o.leiosPersistGCCancel = cancel
+	o.leiosPersistGCDone = done
+	o.leiosPersistGCMu.Unlock()
+	o.leiosPersistGCStarted.Store(true)
+
+	gotDone, started := o.requestLeiosPersistenceGCStop()
+	require.True(t, started)
+	require.NotNil(t, gotDone)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	select {
+	case <-stop:
+	default:
+		t.Fatal("GC stop was not requested")
+	}
+}
+
 func TestLeiosPersistPauseWaitsForInFlightWrite(t *testing.T) {
 	t.Parallel()
 	o := newTestOuroborosWithLeiosDB(t)
@@ -478,7 +504,7 @@ func TestLeiosPersistPauseForLiveLifecycleOpRefusesWritesForGood(
 	replacement := newTestOuroborosWithLeiosDB(t)
 	newDB := replacement.leiosDatabase()
 	require.NotNil(t, newDB)
-	o.ledgerState = replacement.ledgerState
+	installTestLedger(o, testLedgerState(t, replacement))
 
 	point2, blockRaw2 := testLeiosEndorserBlockRawWithRefs(t, 21, 1)
 	require.ErrorIs(t, o.storeLeiosEndorserBlock(
@@ -713,9 +739,13 @@ func TestLeiosVerifiedEbSlotRestoredByNewOuroboros(t *testing.T) {
 	// A restart: a brand-new Ouroboros over the same database, with nothing
 	// carried over in process and nothing called on it but the constructor.
 	second := newOuroboros(OuroborosConfig{
-		EnableLeios:             true,
-		LedgerState:             first.ledgerState,
-		LeiosAnnouncementLedger: first.ledgerState,
+		EnableLeios: true,
+		LedgerState: first.ledgerState,
+		ChainLedger: newTestChainLedgerRole(
+			t,
+			testLedgerState(t, first),
+		),
+		LeiosAnnouncementLedger: testLedgerState(t, first),
 	})
 	t.Cleanup(func() { require.NoError(t, second.Close()) })
 
@@ -971,9 +1001,13 @@ func TestLeiosPersistenceConstructorStartsGC(t *testing.T) {
 	require.NoError(t, db.SetLeiosEB(latest.Slot, latest.Hash, latestRaw, nil))
 	second := newOuroboros(
 		OuroborosConfig{
-			EnableLeios:                    true,
-			LedgerState:                    first.ledgerState,
-			LeiosAnnouncementLedger:        first.ledgerState,
+			EnableLeios: true,
+			LedgerState: first.ledgerState,
+			ChainLedger: newTestChainLedgerRole(
+				t,
+				testLedgerState(t, first),
+			),
+			LeiosAnnouncementLedger:        testLedgerState(t, first),
 			LeiosPersistenceRetentionSlots: 10,
 		},
 	)

@@ -72,7 +72,8 @@ ORDER BY a.tx_id`)
 // both indexes on a real server.
 func exerciseBlockIdentity(t *testing.T, e *assetSplitEngine) {
 	t.Helper()
-	e.run(t, e.registry[:blockIdentityVersion-1])
+	index := blockIdentityIndex(t, e.registry)
+	e.run(t, e.registry[:index])
 	blocks := blockIdentityTestBlocks()
 	var want []string
 	for i, block := range blocks {
@@ -89,7 +90,7 @@ VALUES (?, ?, ?, ?, TRUE)`), id, block, 10+i, i)
 	}
 
 	registry := append([]migrations.Migration(nil), e.registry...)
-	registry[blockIdentityVersion-1].BatchSize = 5
+	registry[index].BatchSize = 5
 	e.run(t, registry)
 	require.Equal(t, want, engineBlockIdentityRows(t, e))
 

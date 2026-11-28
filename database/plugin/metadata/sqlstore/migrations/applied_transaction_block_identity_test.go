@@ -26,7 +26,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const blockIdentityVersion = 74
+const blockIdentityName = "applied-transaction-block-identity"
+
+var blockIdentityVersion = migrations.StableVersion(blockIdentityName)
+
+// blockIdentityIndex is the position of the block dictionary migration in
+// registry, which is also the number of migrations that run before it.
+func blockIdentityIndex(t *testing.T, registry []migrations.Migration) int {
+	t.Helper()
+	for i, migration := range registry {
+		if migration.Version == blockIdentityVersion {
+			require.Equal(t, blockIdentityName, migration.Name)
+			return i
+		}
+	}
+	require.FailNow(t, "no block dictionary migration in the registry")
+	return 0
+}
 
 func blockIdentityHash(b byte) []byte {
 	return bytes.Repeat([]byte{b}, 32)
@@ -41,7 +57,9 @@ func blockIdentityDB(
 ) (*sql.DB, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
-	migrations.SeedMigratedPrefix(t, path, blockIdentityVersion-1)
+	registry, err := migrations.SQLiteRegistry()
+	require.NoError(t, err)
+	migrations.SeedMigratedPrefix(t, path, blockIdentityIndex(t, registry))
 	db, err := sql.Open("sqlite", "file:"+path+"?"+testDBPragmas)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -68,8 +86,7 @@ func blockIdentityRunner(
 	t.Helper()
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
-	migration := &registry[blockIdentityVersion-1]
-	require.Equal(t, "applied-transaction-block-identity", migration.Name)
+	migration := &registry[blockIdentityIndex(t, registry)]
 	require.NotNil(t, migration.Backfill)
 	if batchSize > 0 {
 		migration.BatchSize = batchSize
