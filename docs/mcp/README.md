@@ -478,7 +478,9 @@ Epoch nonce reporting reads `epoch_summary.epoch_nonce` with `epoch.nonce` as
 fallback. Recorded block counts cover the `block_nonce` rows inside the
 stored epoch slot boundaries. With a SQLite IndexerDB the tool reads the
 epoch, nonce and count from it, and it keeps a row for every indexed block.
-Without one the tool reads the epoch and nonce from the ledger state; on a
+Without one, or while the IndexerDB holds no epoch row (a fresh node before
+its first epoch boundary), the tool reads the epoch and nonce from the ledger
+state; on a
 node with a PostgreSQL or MySQL IndexerDB the count is the IndexerDB's, and on
 a core node it covers the ledger's retained `block_nonce` rows only, so an
 older epoch reports fewer blocks and the output says so after the count.

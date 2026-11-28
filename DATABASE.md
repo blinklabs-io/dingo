@@ -443,7 +443,9 @@ state. With a ledger state, `get_epoch_summary`, `get_governance_state` and
 `GetAllGovernanceProposals`, `GetGovernanceVotes`) and print what the SQL reads
 print. `get_epoch_summary`'s block count comes from the IndexerDB's
 `block_nonce` rows on a node with an IndexerDB, and otherwise from
-`GetBlockNoncesInSlotRange`, which covers only the window the ledger retains. `LedgerDB` also carries `GetLatestEpochSummary`,
+`GetBlockNoncesInSlotRange`, which covers only the window the ledger retains.
+While the IndexerDB holds no `epoch` row, as on a fresh node before its first
+epoch boundary, the tool answers from the ledger state instead. `LedgerDB` also carries `GetLatestEpochSummary`,
 `GetPoolKeyHashesRetiredByEpoch`, `GetGovernanceProposalsRefundedAt` and
 `GetPostSnapshotRewardCreditEvents`, which the in-process Koios parity source
 reads through it. MCP exact-address UTxO queries use `Database.UtxosByAddressPage`: a
@@ -4046,7 +4048,7 @@ Readers outside the ledger's LedgerDB:
 
 | Reader | Behavior |
 |---|---|
-| MCP tools | With a ledger state the tools read through its LedgerDB. On a node with an IndexerDB, `get_utxos` pages exact addresses from it; on a core node it pages them from the live UTxO set (`LedgerState.UtxosByAddressBoundedPage`). On a node with an IndexerDB, `get_epoch_summary` counts an epoch's blocks from the IndexerDB's `block_nonce` rows, which it keeps for every block it indexes; without one the count covers the ledger's retained window and says so. The SQL tools (`sqlite_query`, `sqlite_explain`) query the IndexerDB, every table of it, and on a node without one they report that an IndexerDB is needed. |
+| MCP tools | With a ledger state the tools read through its LedgerDB. On a node with an IndexerDB, `get_utxos` pages exact addresses from it; on a core node it pages them from the live UTxO set (`LedgerState.UtxosByAddressBoundedPage`). On a node with an IndexerDB, `get_epoch_summary` counts an epoch's blocks from the IndexerDB's `block_nonce` rows, which it keeps for every block it indexes; without one, or while it holds no epoch row, the count covers the ledger's retained window and says so. The SQL tools (`sqlite_query`, `sqlite_explain`) query the IndexerDB, every table of it, and on a node without one they report that an IndexerDB is needed. |
 | `internal/node` backfill | Runs on the IndexerDB. |
 | `internal/koiosparity` | `DatabaseSource` reads current ledger state through the ledger's LedgerDB, and the reward tables and transaction sample from the IndexerDB when the node has one. `DingoDB` queries the IndexerDB's SQL tables directly (`<dataDir>/indexer/metadata.sqlite` for a SQLite backend). |
 | `api/blockfrost` | Reads the IndexerDB, and protocol parameters through `Database.GetPParamRows`. |
@@ -7769,7 +7771,10 @@ that construct a ledger without a chain fall back to
 `BlockBeforeSlotTxn`/`BlockBeforeSlot`. That fallback still excludes synthetic
 `ID=0` blobs, but it is not a canonical fork filter in databases that retain
 same-slot fork blobs, so production ledger paths attach the chain index before
-using this lookup. Older blob-scan lab lookup could also save an empty lab here,
+using this lookup. The IndexerDB deriver resolves the boundary block by
+walking parent links back from its latest indexed block, so a fork blob a
+rollback left at a higher slot cannot supply the parent, and when an epoch's
+block has no stored nonce it folds the block CBOR as the ledger does. Older blob-scan lab lookup could also save an empty lab here,
 collapsing the epoch's nonce to the NeutralNonce identity and failing leader-VRF
 checks. A related hazard is the candidate/evolving nonce input: older Mithril
 imports persisted the evolving nonce at one ledger state slot but advanced the
