@@ -189,7 +189,9 @@ lists every loaded dashboard tagged `dingo`, including Traces and Logs and,
 when they are installed, the dingo-operator and Bursa KES agent dashboards.
 The menu keeps the selected time range and template variables; a variable
 carries over only to a dashboard that defines one with the same name, such as
-`$datasource`.
+`$datasource`. Grafana lists the menu by title, so each title starts with a
+number that orders the suite: the Dingo node dashboards 01 to 07, the
+dingo-operator dashboards 08 to 10 and the Bursa KES agent dashboard 11.
 
 ## Dormant metrics
 
