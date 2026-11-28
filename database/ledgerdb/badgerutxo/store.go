@@ -736,7 +736,7 @@ func (s *Store) applyLedgerTxn(
 	// tip before it is the previous record's point.
 	startRecord := func(point ocommon.Point) error {
 		if open {
-			if err := appendJournal(txn, rec); err != nil {
+			if err := s.appendUndoable(txn, rec); err != nil {
 				return err
 			}
 			rec = journalRecord{
@@ -843,7 +843,7 @@ func (s *Store) applyLedgerTxn(
 		}
 	}
 	if open {
-		if err := appendJournal(txn, rec); err != nil {
+		if err := s.appendUndoable(txn, rec); err != nil {
 			return err
 		}
 		chain.last, chain.has, chain.baseline = segment, true, baseline

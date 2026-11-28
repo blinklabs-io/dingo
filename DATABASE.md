@@ -4096,7 +4096,12 @@ with the marker and `Reconcile` rewinds the journal records past the tip, which
 begins only when no chunked batch is part written (`Store.gate`), so a reader
 sees the set before the batch or after it. If Badger still refuses a
 transaction, the budget is halved and the plan redone; a single point it
-refuses is cut into smaller parts.
+refuses is cut into smaller parts. A transaction whose journal record could
+not be undone in one transaction is refused the same way (`appendUndoable`):
+the undo writes every prior value back inline, while the apply stores them in
+one journal value that Badger may keep in its value log, so a point spending
+many large outputs is cut until each record's prior values fit half of
+Badger's limits.
 
 At startup `Reconcile` first rewinds a set that carries the marker, from its
 journal, to the tip before its oldest journaled commit at or after the marked

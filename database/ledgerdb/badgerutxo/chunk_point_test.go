@@ -278,3 +278,77 @@ func TestOnePointSpendingItsOwnOutputsAcrossParts(t *testing.T) {
 	require.NoError(t, err)
 	requireBigPointRolledBack(t, s, start)
 }
+
+// A block that spends outputs whose values are large keeps them in its
+// journal record, which Badger moves to the value log, so the apply fits a
+// transaction the undo, writing every value back inline, does not. Each
+// record is kept small enough to be undone in one transaction.
+func TestSpendOfLargeOutputsRollsBack(t *testing.T) {
+	t.Parallel()
+	s := smallLimitStore(t, t.TempDir())
+	defer s.Close()
+	start := point(0, 0)
+	bootstrap(t, s, start)
+	// 625 removals fit the plan's estimate for an 8 MiB memtable, while
+	// their 16 KiB values come to about eight times Badger's limit.
+	const n, size = 625, 16 << 10
+	created := point(1, 1)
+	add := badgerutxo.Change{Point: created}
+	spend := badgerutxo.Change{Point: point(2, 2)}
+	for i := range uint32(n) {
+		o := bigOut(i)
+		o.Cbor = make([]byte, size)
+		add.Added = append(add.Added, o)
+		spend.Removed = append(spend.Removed, o.Ref)
+	}
+	_, err := s.ApplyBatch(&created, []badgerutxo.Change{add})
+	require.NoError(t, err)
+	spent := spend.Point
+	_, err = s.ApplyBatch(&spent, []badgerutxo.Change{spend})
+	require.NoError(t, err)
+	requireCount(t, s, 0)
+
+	_, err = s.Rollback(created)
+	require.NoError(t, err)
+	requireTip(t, s, created)
+	requireCount(t, s, n)
+	got, ok, err := s.Get(bigOut(n - 1).Ref)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, got, size)
+}
+
+// A single transaction Badger refuses at its last write, the tip, has
+// already chained a journal record. The parts it is written in next still
+// begin from the tip before the block, so the block stays one rollback
+// point: the sizes swept step by less than the tip write across the limit
+// of an 8 MiB memtable, so one of them is refused at the tip.
+func TestRefusedSingleTransactionKeepsTheJournalChain(t *testing.T) {
+	t.Parallel()
+	s := smallLimitStore(t, t.TempDir())
+	defer s.Close()
+	start := point(0, 0)
+	bootstrap(t, s, start)
+	// A plan budget far above the real limit makes every block try one
+	// transaction first.
+	s.SetBudgetForTest(1<<24, 1<<34)
+	const outputs = 20
+	for size := 62_750; size <= 62_880; size++ {
+		c := badgerutxo.Change{Point: point(1, 1)}
+		for i := range uint32(outputs) {
+			o := bigOut(i)
+			o.Cbor = make([]byte, size)
+			c.Added = append(c.Added, o)
+		}
+		tip := c.Point
+		_, err := s.ApplyBatch(&tip, []badgerutxo.Change{c})
+		require.NoError(t, err, "size %d", size)
+		points, err := s.JournalPoints()
+		require.NoError(t, err)
+		require.Len(t, points, 1, "size %d", size)
+		require.Equal(t, start.Slot, points[0].Slot, "size %d", size)
+		_, err = s.Rollback(start)
+		require.NoError(t, err, "size %d", size)
+		requireCount(t, s, 0)
+	}
+}

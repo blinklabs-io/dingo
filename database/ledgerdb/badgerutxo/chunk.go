@@ -48,6 +48,42 @@ const (
 	familyEntriesPerRow = 3
 )
 
+// errRecordTooBig refuses a transaction whose journal record could not be
+// undone in one; applyChunked writes the changes in smaller parts instead.
+var errRecordTooBig = errors.New(
+	"badgerutxo: journal record too big to undo in one transaction",
+)
+
+// appendUndoable appends rec to the journal, or returns errRecordTooBig when
+// undoing it would not fit one transaction. The apply's own transaction says
+// nothing about that: Badger keeps a value of a megabyte or more in its value
+// log, where only a pointer counts against the transaction, so a record of
+// many large prior values commits, while its undo writes every one of them
+// back inline. The bound is half of Badger's own limits, not the plan
+// budget, which tests lower.
+func (s *Store) appendUndoable(txn *badger.Txn, rec journalRecord) error {
+	c := cost{entries: perPointEntries}
+	for _, op := range rec.ops {
+		c = c.add(cost{
+			entries: outputEntries,
+			bytes:   int64(keyBytes + len(op.cbor) + sumBytes + indexBytes),
+		})
+	}
+	if !c.fits(
+		max(s.db.MaxBatchCount()/2, 1),
+		max(s.db.MaxBatchSize()/2, 1),
+	) {
+		return errRecordTooBig
+	}
+	return appendJournal(txn, rec)
+}
+
+// tooBig reports whether err refuses a transaction for its size, so a
+// smaller one may commit.
+func tooBig(err error) bool {
+	return errors.Is(err, badger.ErrTxnTooBig) || errors.Is(err, errRecordTooBig)
+}
+
 // txnBudget returns how many entries and bytes one transaction of a chunked
 // batch may hold: half of Badger's limit, since the plan is an estimate.
 func (s *Store) txnBudget() (entries, bytes int64) {
@@ -391,8 +427,9 @@ func (s *Store) applyChunked(
 			changes = append(changes, u.changes...)
 		}
 		if chunks == 0 && last {
-			// One transaction: no gate, mark or chunk.
-			trial := *res
+			// One transaction: no gate, mark or chunk. A refused attempt
+			// leaves chain as it was for the next.
+			trial, trialChain := *res, chain
 			err := s.update(func(txn *badger.Txn) error {
 				if pre != nil {
 					if err := restoreFailedMark(txn, pre.slot, pre.had); err != nil {
@@ -404,11 +441,11 @@ func (s *Store) applyChunked(
 					tip,
 					batch,
 					changes,
-					&chain,
+					&trialChain,
 					&trial,
 				)
 			})
-			if errors.Is(err, badger.ErrTxnTooBig) && n > 0 &&
+			if tooBig(err) && n > 0 &&
 				(entries > 1 || bytes > 1) {
 				entries, bytes = max(entries/2, 1), max(bytes/2, 1)
 				continue
@@ -473,7 +510,7 @@ func (s *Store) applyChunked(
 				&trial,
 			)
 		})
-		if errors.Is(err, badger.ErrTxnTooBig) &&
+		if tooBig(err) &&
 			max(
 				len(rowChunk), len(accountChunk), len(recordChunk),
 				len(snapChunk), len(blockChunk), int(bulkLimit),
@@ -481,7 +518,7 @@ func (s *Store) applyChunked(
 			entries, bytes = max(entries/2, 1), max(bytes/2, 1)
 			continue
 		}
-		if errors.Is(err, badger.ErrTxnTooBig) && n > 0 {
+		if tooBig(err) && n > 0 {
 			switch {
 			case n > 1 && (entries > 1 || bytes > 1):
 				entries, bytes = max(entries/2, 1), max(bytes/2, 1)
@@ -490,8 +527,9 @@ func (s *Store) applyChunked(
 				familyAlone = true
 				continue
 			case unitOutputs(units[0]) > 1:
-				// The unit's estimate fit and the transaction did not, so
-				// the budget is halved until splitFront cuts the unit.
+				// The unit's estimate fit and the transaction, or the undo
+				// of its record, did not, so the budget is halved until
+				// splitFront cuts the unit.
 				entries = max(min(entries, units[0].cost.entries)/2, 1)
 				bytes = max(min(bytes, units[0].cost.bytes)/2, 1)
 				continue
