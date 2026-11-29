@@ -4958,8 +4958,10 @@ The built-in UTxO RPC plugin always requests transaction-history fill in core
 mode and requests `datum_index` only when `datumIndex` is enabled. The optional
 datum feature opens a restricted IndexerDB metadata store over the consensus
 block store. Its schema contains only `datum`, `backfill_checkpoint`,
-`sync_state`, the node-setting identity tables, and migration bookkeeping; its
-feature worker writes datum progress and the
+`sync_state`, the node-setting identity tables, and migration bookkeeping. The
+`datum` table keeps only the unique `hash` index, never the duplicate
+`idx_datum_hash` that migration `v63` drops from the full schema. Its feature
+worker writes datum progress and the
 `storage_feature/datum_index/v1/floor` `sync_state` row. Datum payloads remain
 offset references into retained block bytes. A block's datum rows, last block
 ID/slot/hash, and earliest covered slot commit in one metadata transaction.
