@@ -542,7 +542,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "go_gc_duration_seconds{instance=~\"$instance\",quantile=\"1\"}",
+          "expr": "go_gc_duration_seconds{instance=~\"$instance\",quantile=~\"1([.]0)?\"}",
           "instant": true,
           "legendFormat": "__auto",
           "range": false,
@@ -1207,7 +1207,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "100 * sum(increase(dingo_blockfetch_block_delay_seconds_bucket{network=\"$network\",instance=~\"$instance\",le=\"1\"}[1h])) / sum(increase(dingo_blockfetch_block_delay_seconds_count{network=\"$network\",instance=~\"$instance\"}[1h]))",
+          "expr": "100 * sum(increase(dingo_blockfetch_block_delay_seconds_bucket{network=\"$network\",instance=~\"$instance\",le=~\"1([.]0)?\"}[1h])) / sum(increase(dingo_blockfetch_block_delay_seconds_count{network=\"$network\",instance=~\"$instance\"}[1h]))",
           "instant": true,
           "legendFormat": "",
           "range": false,
@@ -1218,7 +1218,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "100 * sum(increase(dingo_blockfetch_block_delay_seconds_bucket{network=\"$network\",instance=~\"$instance\",le=\"3\"}[1h])) / sum(increase(dingo_blockfetch_block_delay_seconds_count{network=\"$network\",instance=~\"$instance\"}[1h]))",
+          "expr": "100 * sum(increase(dingo_blockfetch_block_delay_seconds_bucket{network=\"$network\",instance=~\"$instance\",le=~\"3([.]0)?\"}[1h])) / sum(increase(dingo_blockfetch_block_delay_seconds_count{network=\"$network\",instance=~\"$instance\"}[1h]))",
           "instant": true,
           "legendFormat": "",
           "range": false,
@@ -1229,7 +1229,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "100 * sum(increase(dingo_blockfetch_block_delay_seconds_bucket{network=\"$network\",instance=~\"$instance\",le=\"5\"}[1h])) / sum(increase(dingo_blockfetch_block_delay_seconds_count{network=\"$network\",instance=~\"$instance\"}[1h]))",
+          "expr": "100 * sum(increase(dingo_blockfetch_block_delay_seconds_bucket{network=\"$network\",instance=~\"$instance\",le=~\"5([.]0)?\"}[1h])) / sum(increase(dingo_blockfetch_block_delay_seconds_count{network=\"$network\",instance=~\"$instance\"}[1h]))",
           "instant": true,
           "legendFormat": "",
           "range": false,
@@ -4466,7 +4466,7 @@
             "type": "prometheus",
             "uid": "$datasource"
           },
-          "expr": "go_gc_duration_seconds{quantile=\"1\",instance=~\"$instance\"}",
+          "expr": "go_gc_duration_seconds{quantile=~\"1([.]0)?\",instance=~\"$instance\"}",
           "legendFormat": "{{instance}} max",
           "range": true,
           "refId": "C"
