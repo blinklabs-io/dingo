@@ -2938,6 +2938,19 @@ func (ls *LedgerState) SetTipForTesting(tip ochainsync.Tip) {
 	ls.publishSnapshotsLocked()
 }
 
+// SetCurrentPParamsForTesting replaces the current protocol parameters and
+// publishes a matching snapshot generation. It exists for black-box tests of
+// readers of the current parameters, which are otherwise loaded only by
+// Start.
+func (ls *LedgerState) SetCurrentPParamsForTesting(
+	pparams lcommon.ProtocolParameters,
+) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentPParams = pparams
+	ls.publishSnapshotsLocked()
+}
+
 // MarkReachedTipForTesting latches the flag a node sets the first time it
 // reaches the stability window, as a live node at its tip has. It exists for
 // black-box tests that drive a started ledger as a live node without an
