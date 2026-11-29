@@ -18,9 +18,54 @@ import (
 	"bytes"
 	"testing"
 
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBootstrapImportClearsTxIndexBackfillState(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	hash := bytes.Repeat([]byte{0x11}, hashLen)
+	blockHash := bytes.Repeat([]byte{0x22}, hashLen)
+	key := TxIndexKey(hash)
+	require.NoError(t, s.MergeTxIndexBackfill(
+		[]TxIndexBackfillRow{{Key: key, Value: []byte("historical")}},
+		TxIndexBackfillProgress{
+			Cursor: 2,
+			Floor:  10,
+			Lineage: &TxIndexBackfillLineage{
+				Index: 1,
+				Slot:  20,
+				Hash:  blockHash,
+			},
+		},
+	))
+
+	require.NoError(t, s.BootstrapImport(
+		ocommon.Point{Slot: 30, Hash: bytes.Repeat([]byte{0x33}, hashLen)},
+		func(func(Output) error) error { return nil },
+	))
+
+	_, ok, err := s.Row(key)
+	require.NoError(t, err)
+	require.False(t, ok)
+	loaded, err := s.TxIndexLoaded()
+	require.NoError(t, err)
+	require.True(t, loaded)
+	progress, err := s.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.Nil(t, progress)
+	var owned bool
+	require.NoError(t, s.view(func(txn *badger.Txn) error {
+		_, owned, err = getRow(txn, txIndexBackfillOwnedKey(hash))
+		return err
+	}))
+	require.False(t, owned)
+}
 
 func TestResetTxIndexBackfillRechecksOwnershipBeforeDelete(t *testing.T) {
 	t.Parallel()

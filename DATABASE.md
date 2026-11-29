@@ -1532,12 +1532,14 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   `RestoreFrom`'s own precondition check) — a directory wipe does nothing to a
   remote server. Both providers' `Reset` (`resetDatabase` in each package's
   `backup.go`) drops every table it can see through the same query
-  `databaseIsEmpty` already uses to define "empty" — all tables in all
-  non-system schemas for postgres (CASCADE handles FK ordering), all tables in
-  the configured database for mysql (with `FOREIGN_KEY_CHECKS` disabled for the
-  same reason, on a single dedicated `*sql.Conn` pinned for the whole operation
-  since that setting is session-scoped and `*sql.DB` is a pool that could
-  otherwise run the drops on a different, still-FK-enforcing connection) —
+  `databaseIsEmpty` already uses to define "empty" — all tables in the
+  PostgreSQL store's schema scope (the exact derived schema, or every non-system
+  schema except `dingo_core_*` and `dingo_indexer_*` for the default store;
+  CASCADE handles FK ordering), and all tables in the configured database for
+  mysql (with `FOREIGN_KEY_CHECKS` disabled for the same reason, on a single
+  dedicated `*sql.Conn` pinned for the whole operation since that setting is
+  session-scoped and `*sql.DB` is a pool that could otherwise run the drops on
+  a different, still-FK-enforcing connection) —
   deliberately not dropping schemas/databases themselves, since an operator's
   search_path/database naming is left untouched. Both the emptiness check and
   the reset restrict to `table_type = 'BASE TABLE'`, since neither can be told
@@ -1555,7 +1557,7 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   pointed at by a misconfigured DSN, whose real accumulated data `Reset`'s
   unconditional `DROP TABLE` would otherwise destroy with no way back. For
   postgres specifically, that exemption is scoped to `(schema, name)`, not name
-  alone: `resetDatabase` scans every non-system schema, and
+  alone: `resetDatabase` scans every in-scope non-system schema, and
   `migrations/runner.go`'s own `hasUserTables` query creates `schema_migrations`
   in `current_schema()` (typically `public`, but operator-configurable) — a
   same-named table an operator's own tooling created in some other schema is not
@@ -1654,9 +1656,9 @@ type assertion the same way `plugin.LoggerSetter` is (`database/plugin/log.go`):
   also runs with `--single-transaction`, giving it one consistent InnoDB
   snapshot for the whole dump without blocking concurrent writers — without it,
   a node actively writing metadata during the dump could leave a backup mixing
-  rows from different points in time. Both backends refuse to restore into a
-  target that already has tables (`information_schema.tables` is non-empty) —
-  there is no fresh, never-created data directory to enforce this the way
+  rows from different points in time. Both backends refuse to restore when the
+  target already has tables in the operation's schema or database scope — there
+  is no fresh, never-created data directory to enforce this the way
   badger/sqlite's file-based contracts do, so it's checked explicitly instead of
   silently merging into a populated schema/database. `BackupTo` for both is
   published through the same `sqlstore.PublishBackupFile` helper sqlite uses.
@@ -3027,8 +3029,8 @@ UTxO changes. Their tags and markers are declared in
 | `D` + credential tag (1 byte) + key length (1 byte) + key + applied slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a pool delegation certificate of a stake credential (a stake delegation, or a registration or vote delegation that names a pool): the effective slot (8 bytes; the closure's context slot of a Leios closure's certificate, else the applied slot repeated as zero) and the pool key hash. Journaled at the applied slot, so a rollback removes it |
 | `3` + transaction hash (32 bytes) | the transaction index: one row per transaction the ledger has applied on its chain, valued with the slot of the block it was applied in (8 bytes, big-endian), its position in that block (4 bytes, big-endian), its era id (1 byte), a phase-2 validity flag (1 byte) and the block's hash. A Leios closure transaction names the ranking block that certified its endorser block; a genesis transaction names slot 0 and the genesis hash. A live-ledger row is journaled at its block's slot, so a rollback removes entries for the blocks it undoes, and is never pruned: endorser-block deduplication, input provenance in replay recovery and the continuation audit, spent-output resolution and governance proposal repair look up transactions of any age. Core `tx_history_backfill` rows are not journaled; each carries an `mtxbo1:` ownership marker until live ledger application takes ownership, and a lineage or retained-floor reset removes only rows that remain marked. A row is 79 bytes of key and value, plus a 42-byte state journal entry while its live-ledger block is inside the rollback window |
 | `mtxindex` | set once the transaction index is loaded from the store (`IterateAppliedTransactions`: every `applied_transaction` row joined to its `transaction` hash, which is the v0.94.2 layout); the rows stream through a write batch, a load that stops partway leaves no marker and starts over, and the ledger indexes every transaction it applies from then on |
-| `mtxbf1:tx_history_backfill` | version byte, completion flag, next canonical block ID, earliest covered slot, optional last block ID/slot/hash; committed atomically with core `tx_history_backfill` rows and removed on a lineage reset |
-| `mtxbo1:` + transaction hash (32 bytes) | one-byte presence marker identifying a `3` row inserted by core `tx_history_backfill`; ordinary ledger application removes the marker as it takes ownership, and a lineage reset removes only marked rows |
+| `mtxbf1:tx_history_backfill` | version byte, completion flag, next canonical block ID, earliest covered slot, optional last block ID/slot/hash; committed atomically with core `tx_history_backfill` rows and removed on a lineage reset or a full bootstrap/import that replaces the transaction index |
+| `mtxbo1:` + transaction hash (32 bytes) | one-byte presence marker identifying a `3` row inserted by core `tx_history_backfill`; ordinary ledger application removes the marker as it takes ownership, a lineage reset removes only marked rows, and a full bootstrap/import drops the markers with the transaction index |
 | `mdelegations` | set once every pool delegation certificate is loaded from the store (`IterateStakeDelegationEvents` over the four delegation tables, with the effective slot from `leios_transaction_context`) |
 | `G` + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a `genesis_delegation` row: genesis key hash, delegate hash and VRF key hash |
 | `M` + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a MIR certificate: source pot, target pot or per-credential amounts |
@@ -4761,12 +4763,13 @@ Adoption logs it as `namespace`. A refused connection or creation names the
 role or user, the database and the namespace, and the GRANT it needs; the API
 database is not modified first.
 
-The two stores share a PostgreSQL database, so the consensus store's backups,
-restores, resets and restore-target checks cover only its schema, and the
-IndexerDB's cover every schema except those named `dingo_core_*`. A
-consensus-schema archive creates its schema, so its restore drops the emptied
-schema first, and renames the restored schema to this database's consensus
-schema when the archive was taken from a database of another name.
+The stores share a PostgreSQL database, so a derived consensus or restricted
+IndexerDB store's backups, restores, resets and restore-target checks cover only
+its schema. The default IndexerDB's operations cover every non-system schema
+except those named `dingo_core_*` or `dingo_indexer_*`. A derived-schema archive
+creates its schema, so its restore drops the emptied target schema first, and
+renames the restored schema to this database's derived namespace when the
+archive was taken from a database or schema of another name.
 
 The IndexerDB's `database.Database` (`Role: indexer`) reads blocks from the
 ledger's blob store through `database.NewIndexerBlobStore`, which opens only
@@ -4871,10 +4874,11 @@ consensus namespace and restores the API database for adoption at startup. A
 populated namespace is refused by name, with the statement that empties it
 (`DROP SCHEMA "dingo_core_…" CASCADE` on PostgreSQL, ``DROP DATABASE
 `dingo_core_…` `` on MySQL); the IndexerDB's own target check does not count
-the namespace's tables. A live server restore backs up both original databases before
-loading the API backup and rebuilding consensus metadata; the reconcile
-that follows the restore reverts the namespace below the restored tip and
-moves its ledger state into the LedgerDB.
+the consensus namespace's tables or any `dingo_indexer_*` profile schema. A
+live server restore backs up both original databases before loading the API
+backup and rebuilding consensus metadata; the reconcile that follows the
+restore reverts the namespace below the restored tip and moves its ledger state
+into the LedgerDB.
 
 - `snapshot` backs up the IndexerDB before the ledger and refuses a
   directory without an IndexerDB or a backup whose tip is past the ledger.
@@ -4957,9 +4961,15 @@ and evaluation read the ledger.
 The built-in UTxO RPC plugin always requests transaction-history fill in core
 mode and requests `datum_index` only when `datumIndex` is enabled. The optional
 datum feature opens a restricted IndexerDB metadata store over the consensus
-block store. Its schema contains only `datum`, `backfill_checkpoint`,
-`sync_state`, the node-setting identity tables, and migration bookkeeping. The
-`datum` table keeps only the unique `hash` index, never the duplicate
+block store. SQLite keeps it under `<dataDir>/indexer/datum_index`. PostgreSQL
+uses a schema, and MySQL a database, named `dingo_indexer_` followed by the first
+24 bytes of the SHA-256 of the configured database name, a zero byte, the
+configured schema name (empty on MySQL), another zero byte and `datum_index`,
+hex-encoded. Backups, restores, resets and restore-target checks for this store
+cover only that derived namespace. Its schema contains only `datum`,
+`backfill_checkpoint`, `sync_state`, the node-setting identity tables, and
+migration bookkeeping. The `datum` table keeps only the unique `hash` index,
+never the duplicate
 `idx_datum_hash` that migration `v63` drops from the full schema. Its feature
 worker writes datum progress and the
 `storage_feature/datum_index/v1/floor` `sync_state` row. Datum payloads remain
