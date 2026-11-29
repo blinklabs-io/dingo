@@ -37,6 +37,8 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // DeriveConfig is the configuration the epoch-boundary computation reads. It
@@ -94,7 +96,7 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	// A deriver with no node config can still remove facts, which is all a
 	// writer that only rolls the IndexerDB back does.
 	d := &Deriver{cfg: cfg, db: db, adapter: dbadapter.New(db)}
-	d.ldb = d.adapter
+	d.ldb = indexedTipDB{LedgerDB: d.adapter, adapter: d.adapter}
 	d.eraList = cfg.Eras
 	if d.eraList == nil {
 		d.eraList = eras.ErasWithDijkstra
@@ -119,6 +121,30 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 		return nil, fmt.Errorf("configure delegator inactivity: %w", err)
 	}
 	return d, nil
+}
+
+// indexedTipDB is the ledger database the epoch engine reads, with the tip
+// being the newest block the IndexerDB indexed. The writer stores the tip
+// once per batch, after every block of it, so a boundary crossed inside a
+// batch would otherwise read the tip of an earlier batch: the reward update of
+// the epoch it closes is skipped when that tip precedes the update's start
+// window, and its credits never reach the accounts.
+type indexedTipDB struct {
+	ledgerdb.LedgerDB
+	adapter dbadapter.Adapter
+}
+
+func (db indexedTipDB) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
+	latest, ok, err := db.adapter.GetLatestBlockNonce(txn)
+	if err != nil {
+		return ochainsync.Tip{}, fmt.Errorf("read newest indexed block: %w", err)
+	}
+	if !ok {
+		return db.LedgerDB.GetTip(txn)
+	}
+	return ochainsync.Tip{
+		Point: ocommon.Point{Slot: latest.Slot, Hash: latest.Hash},
+	}, nil
 }
 
 var errDeriveHalt = errors.New("indexer: epoch boundary cannot be derived")
