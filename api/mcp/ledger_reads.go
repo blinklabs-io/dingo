@@ -446,11 +446,15 @@ type proposalRead struct {
 	actionIndex, actionType     int
 	proposedEpoch, expiresEpoch int
 	enacted, ratified, expired  *int64
-	deposit                     uint64
-	anchorURL                   string
-	anchorURLValid              bool
-	anchorHash, returnAddress   []byte
-	tally                       map[string]map[string]int
+	// enactedEpochUnknown marks an enacted ledger-state root whose stored
+	// enacted epoch is the snapshot anchor rather than its enactment, so it
+	// prints as enacted without an epoch.
+	enactedEpochUnknown       bool
+	deposit                   uint64
+	anchorURL                 string
+	anchorURLValid            bool
+	anchorHash, returnAddress []byte
+	tally                     map[string]map[string]int
 }
 
 func epochPtr(p *uint64) *int64 {
@@ -476,6 +480,8 @@ func proposalReadOf(p *models.GovernanceProposal) *proposalRead {
 		anchorURLValid: true,
 		anchorHash:     p.AnchorHash,
 		returnAddress:  p.ReturnAddress,
+		enactedEpochUnknown: p.EnactedEpoch != nil &&
+			p.RecordedEnactedEpoch() == nil,
 	}
 }
 
@@ -732,6 +738,9 @@ func proposalStatus(p *proposalRead, withEpoch bool) string {
 	}
 	switch {
 	case p.enacted != nil:
+		if p.enactedEpochUnknown {
+			return "Enacted"
+		}
 		return "Enacted" + suffix(p.enacted)
 	case p.ratified != nil:
 		return "Ratified" + suffix(p.ratified)
