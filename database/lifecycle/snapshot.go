@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
@@ -152,6 +153,10 @@ func Snapshot(
 		}
 	}
 	parentDir := filepath.Dir(dir)
+	var localStarted time.Time
+	if tracing.Complete() {
+		localStarted = time.Now()
+	}
 	if err := requirePrivateSnapshotParent(parentDir); err != nil {
 		return Manifest{}, err
 	}
@@ -173,6 +178,12 @@ func Snapshot(
 			"create snapshot directory %q: %w", dir, err,
 		)
 	}
+	observation := startLocalSnapshotObservation(ctx, trigger, localStarted)
+	defer func() {
+		if err != nil {
+			observation.end(err)
+		}
+	}()
 	snapshotRoot, err := os.OpenRoot(dir)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("open snapshot directory %q: %w", dir, err)
@@ -434,6 +445,7 @@ func Snapshot(
 		return Manifest{}, err
 	}
 	tip, gates := state.tip, state.gates
+	observation.setTip(tip)
 
 	// The chunk files are captured under the same barrier as the blob state
 	// that records their tip, so the two describe one point in time. Linking
@@ -753,7 +765,13 @@ func Snapshot(
 	if err := ctx.Err(); err != nil {
 		return Manifest{}, err
 	}
-	written, err := writeManifestAtRoot(ctx, snapshotRoot, dir, manifest, opts...)
+	var localComplete func()
+	if observation != nil {
+		localComplete = func() { observation.end(nil) }
+	}
+	written, err := writeManifestAtRoot(
+		ctx, snapshotRoot, dir, manifest, localComplete, opts...,
+	)
 	if err != nil {
 		return Manifest{}, err
 	}

@@ -17,16 +17,108 @@ package ouroboros
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/dingo/mempool"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
+	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	"github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/gouroboros/protocol/txsubmission"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+func beginTxReply(
+	session uint64,
+	connection gouroboros.ConnectionId,
+	requested []txsubmission.TxId,
+) (uint64, trace.Span) {
+	if !tracing.Complete() {
+		return 0, nil
+	}
+	ids := make([]string, len(requested))
+	eras := make([]int64, len(requested))
+	for i, tx := range requested {
+		ids[i] = hex.EncodeToString(tx.TxId[:])
+		eras[i] = int64(tx.EraId)
+	}
+	id := tracing.NextOperation()
+	_, span := tracing.Start(context.Background(), "tx.reply",
+		tracing.Unsigned("tx.reply_group", id),
+		tracing.Unsigned("protocol.session", session),
+		attribute.String("peer.connection_id", connection.String()),
+		attribute.Int("tx.reply.requested", len(requested)),
+		attribute.StringSlice("tx.reply.requested_ids", ids),
+		attribute.Int64Slice("tx.reply.requested_eras", eras),
+	)
+	return id, span
+}
+
+func endTxReply(
+	span trace.Span,
+	received, validated int,
+	outcome string,
+	err error,
+) {
+	if span == nil {
+		return
+	}
+	span.SetAttributes(attribute.Int("tx.reply.received", received),
+		attribute.Int("tx.reply.validated", validated),
+		attribute.String("tx.reply.outcome", outcome))
+	tracing.End(span, err)
+}
+
+func finishTxAdmission(submission *tracing.AdmissionSubmission, err error) {
+	outcome := ""
+	switch {
+	case errors.Is(err, context.Canceled),
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, errTxsubmissionAdmissionStopped):
+		outcome = "cancelled"
+	case errors.Is(err, errTxsubmissionMempoolUnavailable),
+		errors.Is(err, errLocalTxSubmissionMempoolUnavailable),
+		errors.Is(err, mempool.ErrMempoolStopped):
+		outcome = "infrastructure"
+	}
+	submission.Finish(outcome)
+}
+
+func (o *Ouroboros) admitObservedTx(ctx context.Context, tx sdkchain.Tx) error {
+	ctx, call := tracing.BeginAdmissionCall(ctx)
+	if isNilInterface(o.chainMempool) {
+		call.Finish("infrastructure", errTxsubmissionMempoolUnavailable)
+		return errTxsubmissionMempoolUnavailable
+	}
+	err := o.chainMempool.AddTx(ctx, tx)
+	if call != nil {
+		outcome := ""
+		switch {
+		case errors.Is(err, context.Canceled),
+			errors.Is(err, context.DeadlineExceeded):
+			outcome = "cancelled"
+		case errors.Is(err, mempool.ErrPendingStateMoved):
+			outcome = "transient"
+		case errors.Is(err, mempool.ErrTransactionAlreadyApplied):
+			outcome = "already_applied"
+		case errors.Is(err, mempool.ErrInputResolution),
+			errors.Is(err, mempool.ErrMempoolStopped),
+			errors.Is(err, mempool.ErrNilValidator):
+			outcome = "infrastructure"
+		default:
+			if _, full := errors.AsType[*mempool.MempoolFullError](err); full {
+				outcome = "capacity"
+			}
+		}
+		call.Finish(outcome, err)
+	}
+	return err
+}
 
 func startChainsyncSend(
 	ctx chainsync.CallbackContext,

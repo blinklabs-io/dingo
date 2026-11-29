@@ -67,6 +67,35 @@ func MarkIncomplete() {
 	}
 }
 
+// NextOperation identifies a native operation within this observation source.
+// Zero means complete observations are disabled or the identity space exhausted.
+func NextOperation() uint64 {
+	bc := state.Load()
+	if bc == nil || !bc.cfg.Complete {
+		return 0
+	}
+	id := bc.nextOperation.Add(1)
+	if id == 0 {
+		bc.incomplete.Add(1)
+	}
+	return id
+}
+
+// Observe records a native fact at its captured boundary. Callers construct
+// attributes outside component locks and guard hot paths with Complete.
+func Observe(
+	ctx context.Context,
+	name string,
+	at time.Time,
+	attrs ...attribute.KeyValue,
+) {
+	if !Complete() {
+		return
+	}
+	_, span := StartAt(ctx, name, at, attrs...)
+	span.End(trace.WithTimestamp(at))
+}
+
 func incompleteObservations() uint64 {
 	if bc := state.Load(); bc != nil && bc.cfg.Complete {
 		return bc.incomplete.Load()

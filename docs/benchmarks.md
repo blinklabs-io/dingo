@@ -47,8 +47,67 @@ It requires an output exporter and rejects `OTEL_TRACES_EXPORTER=none`.
 | `ledger.local_sibling` | Local sibling preference and installation outcome, including losing candidates and errors, with old tip and common ancestor. |
 | `ledger.rollback.attempt` | Requested and resolved rollback target, old tip, rollback generation, error and whether the truncation committed. A later reload error cannot erase a committed truncation. |
 | `block.rolled_back` | Actual removed block membership after the ledger truncation commits. |
-| `ledger.view.published` | Atomic ledger-view publication with old/new applied tips, snapshot/context generations and rollback/chain generations. Same-tip publications remain distinguishable from tip changes. |
+| `ledger.view.published` | Atomic ledger-view publication with old/new applied tips, snapshot/context generations, rollback/chain generations, epoch, qualified UTxO cardinality and density window. Same-tip publications remain distinguishable from tip changes. |
 | `block.applied` | Actual committed chunk membership, full ancestry, common publication timestamp, snapshot generation and batch index/size. Validation-enabled and imported-snapshot coverage are explicit. |
+| `tx.reply` | An NtN body-request procedure and its terminal transport or reply-validation outcome. Requested, returned and validated counts are separate. A failed procedure does not establish ledger invalidity. |
+| `tx.admission.group` | Work handed to admission, identified independently from the reply group. NtN membership is the validated returned subset. Terminal totals account for every member, including cancellation before its first call. NtC and direct groups contain one submission. |
+| `tx.admission.submission` | One logical submission across retry calls, with full transaction ID when decoded, terminal outcome, call count and retry count. A prior insertion remains an insertion if a retry later finds a duplicate; `admission.terminal_status` separately retains the final processing status. |
+| `tx.admission.call` | One actual runtime `AddTx` call, including service failures before the pool is reached. |
+| `tx.admission.attempt` | One pool `AddTransaction` call with its actual insertion/duplicate effect and result. Successful error-only returns are not interpreted as insertions. |
+| `tx.admission.validation_attempt` | Each pool validation/commit attempt, including internal reconciliation retries. An outer call may execute several of these. |
+| `mempool.mutation` | Immutable mutation time, pool identity and sequence, affected IDs, cause, resident count, common transaction-CBOR bytes and retained bytes. Captured under the pool lock and serialized after pool, consumer, mutation, rebuild and validation locks are released. |
+| `snapshot.local` | Actual local snapshot write through durable manifest/root finalization, with trigger, known tip, outcome and monotonic duration. Existing-directory no-ops emit no local write; catalog/cloud work follows local completion. |
+
+Admission identities are source-local decimal strings: `protocol.session`,
+`tx.reply_group`, `admission.group`, `admission.submission`, `admission.call`,
+`admission.attempt` and `admission.validation_attempt`. Protocol/session and
+reply identities are zero where that boundary is inapplicable, such as a
+direct API call. Invalid undecodable input has no transaction hash. Group
+membership is the returned, validated subset, rather than every offered ID.
+Reply observations retain full requested IDs and era tags, including omitted
+or failed replies.
+New, duplicate, already-applied, invalid, capacity, transient, infrastructure
+and cancelled outcomes remain separate. A service returning success without
+an authoritative pool verdict records `unclassified` and invalidates native
+completeness. Native `already_applied` follows the peer path’s existing
+applied-index decision; local submission retains its ledger rejection semantics.
+The ledger supplies its semantic-rule/storage-error distinction through the
+existing validation context. An error from a custom validator without that
+disposition remains unclassified; it is never assumed to prove invalidity.
+Group disposition counts describe actual effects; parallel
+`admission.group.terminal.*` totals retain final processing results. Each set
+sums to group membership, so a committed insertion followed by a duplicate
+retry or a processing failure remains distinguishable in aggregate.
+
+`mempool.transaction_cbor_bytes` sums resident standalone transaction encodings;
+it excludes decoded output storage, relay caches and indexes.
+`mempool.retained_bytes` preserves the existing capacity/admission accounting.
+Join insertion effects to mutations by source, `mempool.id` and
+`mempool.mutation.sequence`; sort mutations by that sequence to reconstruct
+history when observers finish out of order. Manual removal, included
+transactions, invalidated descendants, expiry, capacity eviction and rebuild
+remain different causes. Revalidation classifies included/invalidated IDs using
+the same pinned ledger session; missing classification is explicit and
+invalidates completeness.
+
+Ledger diagnostics read the maintained UTxO count and point from one immutable
+live-set view, without enumerating outputs. A count from a different point is
+unavailable, rather than attached to the published tip. During a durable state
+transition, unrelated publications retain the prior cardinality only for its
+matching tip, epoch and era; the committing writer refreshes it when publishing
+the corresponding state. This includes epoch commits that leave the tip
+unchanged. Availability and provenance are explicit. Density reuses the metrics
+path's selected fragment, carrying its requested window and full start/end
+points. Total-chain fallback sources identify the failed or unavailable window
+lookup. `ledger.diagnostics.capture_ns` measures diagnostic capture inside the
+existing publication boundary. Benchmark measurements include native tracing
+cost; compare disabled and native modes separately.
+
+Count completed local snapshots only when `snapshot.finalized=true` and
+`snapshot.outcome=completed`. Local failures and cancellations retain their
+paired interval. Later catalog or upload failure cannot turn a durably completed
+local write into a failed local snapshot. Scheduler, retry delay, upload and
+pruning spans are separate operations.
 
 `protocol.session` identifies the actual protocol callback owner within the
 source lifetime. Reusing connection addresses cannot merge sessions.
