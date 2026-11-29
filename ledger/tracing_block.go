@@ -26,10 +26,184 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/gouroboros/ledger"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+func tipObservationAttrs(
+	prefix string,
+	tip ochainsync.Tip,
+) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.String(prefix+".hash", hex.EncodeToString(tip.Point.Hash)),
+		tracing.Unsigned(prefix+".slot", tip.Point.Slot),
+		tracing.Unsigned(prefix+".number", tip.BlockNumber),
+	}
+}
+
+func (ls *LedgerState) tracePublishedView(
+	previous *tipSnapshot,
+	contextGeneration uint64,
+	at time.Time,
+) {
+	var oldTip ochainsync.Tip
+	var previousGeneration uint64
+	if previous != nil {
+		oldTip = previous.currentTip
+		previousGeneration = previous.generation
+	}
+	_, span := tracing.StartBlock(
+		context.Background(),
+		tracing.StageCommit,
+		"ledger.view.published",
+		ls.currentTip.Point.Hash,
+		nil,
+		trace.WithTimestamp(at),
+	)
+	span.SetAttributes(tipObservationAttrs("ledger.old_tip", oldTip)...)
+	span.SetAttributes(tipObservationAttrs("ledger.new_tip", ls.currentTip)...)
+	span.SetAttributes(
+		tracing.Unsigned("ledger.previous_generation", previousGeneration),
+		tracing.Unsigned("ledger.snapshot_generation", ls.snapshotGeneration),
+		tracing.Unsigned("ledger.context_generation", contextGeneration),
+		tracing.Unsigned(
+			"ledger.rollback_generation",
+			ls.blockfetchRollbackGeneration.Load(),
+		),
+		tracing.Unsigned(
+			"ledger.chain_generation",
+			ls.chainRollbackGeneration.Load(),
+		),
+		attribute.Bool(
+			"ledger.tip_changed",
+			!sameChainTip(oldTip, ls.currentTip),
+		),
+	)
+	span.End(trace.WithTimestamp(at))
+}
+
+type appliedBlockObservation struct {
+	block           ledger.Block
+	validated       bool
+	snapshotCovered bool
+}
+
+func tracePublishedBlocks(
+	ctx context.Context,
+	blocks []appliedBlockObservation,
+	generation uint64,
+	at time.Time,
+) {
+	if !tracing.Complete() {
+		return
+	}
+	for i, observed := range blocks {
+		tracing.ObserveHeader(ctx, "block.applied", observed.block, at,
+			tracing.Unsigned("ledger.snapshot_generation", generation),
+			attribute.Int("batch.size", len(blocks)),
+			attribute.Int("batch.index", i),
+			attribute.Bool("ledger.validation_enabled", observed.validated),
+			attribute.Bool("ledger.snapshot_covered", observed.snapshotCovered),
+		)
+	}
+}
+
+func (ls *LedgerState) beginForkObservation(
+	candidate *forkCandidate,
+) trace.Span {
+	if !tracing.Complete() {
+		return nil
+	}
+	tip := candidate.ancestor
+	if len(candidate.path) > 0 {
+		tip = candidate.path[len(candidate.path)-1].Point
+	}
+	// Completed callbacks carry the ID even when the request call has not
+	// returned to bind candidate.requestID yet. These delivered IDs are immutable.
+	var requestID uint64
+	consistent := len(candidate.blocks) > 0
+	for i, block := range candidate.blocks {
+		if i == 0 {
+			requestID = block.RequestId
+		}
+		consistent = consistent && block.RequestId != 0 &&
+			block.RequestId == requestID
+	}
+	if !consistent {
+		tracing.MarkIncomplete()
+	}
+	_, span := tracing.StartBlock(ls.lifecycleContext(), tracing.StageRollback,
+		"ledger.fork.candidate", tip.Hash, nil,
+		trace.WithAttributes(
+			attribute.String(
+				"peer.connection_id",
+				candidate.connection.String(),
+			),
+			tracing.Unsigned("request.id", requestID),
+			attribute.Bool("request.correlated", consistent),
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(candidate.ancestor.Hash),
+			),
+			tracing.Unsigned("fork.ancestor.slot", candidate.ancestor.Slot),
+			tracing.Unsigned("fork.header_generation", candidate.generation),
+			tracing.Unsigned(
+				"ledger.rollback_generation",
+				ls.blockfetchRollbackGeneration.Load(),
+			),
+			attribute.Int("fork.blocks", len(candidate.blocks)),
+		))
+	span.SetAttributes(
+		tipObservationAttrs("fork.old_tip", candidate.localTip)...)
+	return span
+}
+
+func (ls *LedgerState) traceForkInstalled(
+	candidate *forkCandidate,
+	blocks []ledger.Block,
+	observation trace.Span,
+) {
+	at := time.Now()
+	newTip := ls.chain.Tip()
+	attrs := tipObservationAttrs("fork.new_tip", newTip)
+	attrs = append(
+		attrs,
+		tracing.Unsigned(
+			"ledger.rollback_generation",
+			ls.blockfetchRollbackGeneration.Load(),
+		),
+		tracing.Unsigned(
+			"ledger.chain_generation",
+			ls.chainRollbackGeneration.Load(),
+		),
+	)
+	observation.AddEvent(
+		"fork.installed",
+		trace.WithTimestamp(at),
+		trace.WithAttributes(attrs...),
+	)
+	for i, block := range blocks {
+		tracing.ObserveHeader(
+			ls.lifecycleContext(),
+			"block.selected",
+			block,
+			at,
+			attribute.String(
+				"fork.id",
+				observation.SpanContext().SpanID().String(),
+			),
+			attribute.String("selection.validation", "ledger"),
+			attribute.Int("fork.index", i),
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(candidate.ancestor.Hash),
+			),
+			tracing.Unsigned("fork.ancestor.slot", candidate.ancestor.Slot),
+		)
+	}
+}
 
 // traceBatchCommit records a block.commit span for every sampled block of a
 // committed batch. Blocks commit together in one database transaction, so
@@ -81,6 +255,16 @@ func traceRollback(
 					hex.EncodeToString(to.Hash),
 				),
 			)
+			if tracing.Complete() {
+				span.SetAttributes(
+					tracing.Unsigned("block.slot", block.Slot),
+					tracing.Unsigned("block.number", block.Number),
+					attribute.String(
+						"block.parent",
+						hex.EncodeToString(block.PrevHash),
+					),
+				)
+			}
 		}
 		span.End()
 	}
@@ -110,6 +294,7 @@ func (ls *LedgerState) rollbackTraceBlocks(
 		return err
 	})
 	if err != nil {
+		tracing.MarkIncomplete()
 		ls.config.Logger.Debug(
 			"cannot read blocks for rollback trace",
 			"component", "ledger",

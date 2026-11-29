@@ -246,9 +246,10 @@ type Config struct {
 	intersectPoints   []ocommon.Point
 	listeners         []ListenerConfig
 
-	// Programmatic API-only fields (not in YAML/env):
+	// Tracing mirrors populated by programmatic options or loaded configuration.
 	tracing            bool
 	tracingStdout      bool
+	tracingComplete    bool
 	tracingEndpoint    string
 	tracingServiceName string
 	tracingSampleRatio float64
@@ -894,13 +895,14 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 	// Start with a default internal config
 	c := Config{
 		cfg: &internalconfig.Config{
-			BindAddr:             "0.0.0.0",
-			StorageMode:          string(StorageModeCore),
-			RunMode:              internalconfig.RunModeServe,
-			ValidateHistorical:   true,
-			StrictUtxoValidation: true,
-			TracingServiceName:   "dingo",
-			TracingSampleRatio:   1,
+			BindAddr:                 "0.0.0.0",
+			StorageMode:              string(StorageModeCore),
+			RunMode:                  internalconfig.RunModeServe,
+			ValidateHistorical:       true,
+			StrictUtxoValidation:     true,
+			TracingServiceName:       "dingo",
+			TracingSampleRatio:       1,
+			TracingTransportCapacity: 65536,
 			// Fail closed: self-validate locally-forged blocks before
 			// adoption and diffusion unless an operator explicitly opts
 			// out. Mirrors internalconfig's own package-level default
@@ -1002,7 +1004,7 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 func (c *Config) syncCompatFields() {
 	// A collector endpoint turns tracing on. The tracing flag alone still
 	// enables it with the OTEL_EXPORTER_OTLP_* destination.
-	if c.tracingEndpoint != "" {
+	if c.tracingEndpoint != "" || c.tracingComplete {
 		c.tracing = true
 	}
 	c.cfg.ApplyRunModeOverrides(c.cfg.RunMode)
@@ -1427,6 +1429,7 @@ func NewConfigFromInternal(
 		chainsyncStallTimeout: chainsyncDur,
 		tracing:               cfg.Tracing,
 		tracingStdout:         cfg.TracingStdout,
+		tracingComplete:       cfg.TracingComplete,
 		tracingEndpoint:       cfg.TracingEndpoint,
 		tracingServiceName:    cfg.TracingServiceName,
 		tracingSampleRatio:    cfg.TracingSampleRatio,
@@ -1604,6 +1607,22 @@ func WithTracing(tracing bool) ConfigOptionFunc {
 	}
 }
 
+// WithTracingComplete enables unsampled lifecycle observations and recording
+// integrity checks. Enabling it also enables tracing.
+func WithTracingComplete(complete bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.tracingComplete = complete
+	}
+}
+
+// WithTracingTransportCapacity bounds request-write records retained during
+// complete tracing. A recording that exceeds this bound is incomplete.
+func WithTracingTransportCapacity(capacity int) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.TracingTransportCapacity = capacity
+	}
+}
+
 // WithTracingEndpoint sets the OTLP HTTP collector URL and enables tracing. Empty leaves tracing to WithTracing and the destination to the OTEL_EXPORTER_OTLP_* env vars.
 func WithTracingEndpoint(endpoint string) ConfigOptionFunc {
 	return func(c *Config) {
@@ -1618,7 +1637,8 @@ func WithTracingServiceName(name string) ConfigOptionFunc {
 	}
 }
 
-// WithTracingSampleRatio sets the fraction of new traces sampled, from 0 to 1.
+// WithTracingSampleRatio sets the ordinary tracing sample ratio, from 0 to 1.
+// Complete mode records every span regardless of this setting.
 func WithTracingSampleRatio(ratio float64) ConfigOptionFunc {
 	return func(c *Config) {
 		c.tracingSampleRatio = ratio
@@ -3603,6 +3623,11 @@ func (c *Config) TracingStdout() bool {
 	return c.tracingStdout
 }
 
+// TracingComplete reports whether unsampled lifecycle observations are enabled.
+func (c *Config) TracingComplete() bool {
+	return c.tracingComplete
+}
+
 // TracingEndpoint returns the OTLP HTTP collector URL, or empty to use the
 // OTEL_EXPORTER_OTLP_* env vars.
 func (c *Config) TracingEndpoint() string {
@@ -3614,7 +3639,7 @@ func (c *Config) TracingServiceName() string {
 	return c.tracingServiceName
 }
 
-// TracingSampleRatio returns the fraction of new traces sampled.
+// TracingSampleRatio returns the configured trace sampling ratio.
 func (c *Config) TracingSampleRatio() float64 {
 	return c.tracingSampleRatio
 }
