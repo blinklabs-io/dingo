@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"log/slog"
 	"net"
@@ -33,6 +32,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainselection"
@@ -364,6 +365,7 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 	ledgerState, err := ledger.NewLedgerState(n.ledgerStateConfig())
 	require.NoError(t, err)
 	n.setLedgerState(ledgerState)
+	require.NoError(t, n.configureChainLedgerRole())
 	if storageMode == StorageModeCore && !seed.legacy {
 		require.NoError(t, n.reconcileUtxoSet(t.Context()))
 	}
@@ -386,6 +388,7 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 		EventBus:       eventBus,
 		NetworkMagic:   2, // preview
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(eventBus, ledgerState),
 		ConnManager:    harnessConnManager,
@@ -691,7 +694,13 @@ func TestLiveTruncateRebuildsStorageAndKeepsNodeUsable(t *testing.T) {
 	// closed ledger, mempool and connection manager.
 	require.NotSame(t, ouroBeforeRestore, n.ouroboros())
 	require.Same(t, n.ledgerState, n.ouroboros().LedgerState())
+	require.Equal(
+		t,
+		newSDKLedgerRole(n.ledgerState).Tip(),
+		n.ouroboros().ChainLedger().Tip(),
+	)
 	require.Same(t, n.mempool, n.ouroboros().Mempool())
+	require.Same(t, n.chainMempool, n.ouroboros().ChainMempool())
 	require.Same(t, n.chainsyncState, n.ouroboros().ChainsyncState())
 	require.Same(t, n.connManager, n.ouroboros().ConnManager())
 	require.Same(t, n.peerGov, n.ouroboros().PeerGov())
@@ -954,7 +963,7 @@ func registerGenesisForkTestPeer(
 		t,
 		n.connManager.AddConnection(oConn, false, "127.0.0.1:33273"),
 	)
-	t.Cleanup(func() { _ = oConn.Close() })
+	t.Cleanup(func() { _ = oConn.Close(context.Background()) })
 	return oConn.Id()
 }
 
@@ -1812,8 +1821,9 @@ func TestQuiesceForLiveLifecycleOpHandlesUninitializedOuroborosAndUnconfirmedCon
 	})
 
 	n := &Node{
-		config:      NewConfig(WithLogger(logger)),
-		connManager: cm,
+		config:       NewConfig(WithLogger(logger)),
+		connManager:  cm,
+		chainMempool: &configTestMempoolRole{},
 	}
 
 	// An empty connection manager may complete cleanly or report the expired
@@ -1830,6 +1840,7 @@ func TestQuiesceForLiveLifecycleOpHandlesUninitializedOuroborosAndUnconfirmedCon
 	if err != nil {
 		require.ErrorIs(t, err, errStorageDrainUnconfirmed)
 	}
+	require.Nil(t, n.chainMempool)
 }
 
 func newSwapTestNode(t *testing.T, dataDir string) *Node {

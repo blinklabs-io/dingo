@@ -744,6 +744,15 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.TracingSampleRatio,
 		))
 	}
+	if c.TracingComplete &&
+		(c.TracingTransportCapacity < 1 || c.TracingTransportCapacity > 1000000) {
+		errs = append(
+			errs,
+			errors.New(
+				"invalid tracingTransportCapacity: must be between 1 and 1000000",
+			),
+		)
+	}
 
 	// SQLite without a data directory is a shared-cache in-memory store whose
 	// table locks block the ledger's writes while any read transaction is
@@ -1425,9 +1434,20 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			}
 		}
 	}
-	// Node-managed Mithril sync runs only inside a serving node, so the
-	// one-shot `dingo mithril sync` and `dingo sync --mithril` paths are
-	// not gated by these settings.
+	// A one-shot sync restores a snapshot regardless of mithril.enabled; a
+	// serving node does so only when node-managed Mithril sync is enabled.
+	if effectiveMode == RunModeSync ||
+		(c.Mithril.Enabled && effectiveMode.RequiresListeners()) {
+		if c.HistoryExpiry.Enabled && c.HasIndexerDB() {
+			errs = append(errs, errors.New(
+				"mithril.enabled with historyExpiry.enabled restores a "+
+					"snapshot that keeps only recent blocks, and the "+
+					"IndexerDB of storageMode api is derived by replaying "+
+					"every block from genesis: disable historyExpiry, or "+
+					"use storageMode core",
+			))
+		}
+	}
 	if c.Mithril.Enabled && effectiveMode.RequiresListeners() {
 		if c.Mithril.BatchChunks < 1 {
 			errs = append(errs, fmt.Errorf(

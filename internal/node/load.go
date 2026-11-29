@@ -480,11 +480,10 @@ func openLoadUtxoSet(
 	// own database decides where its state lives.
 	dataDir := db.DataDir()
 	set, tempDir, err := nodestorage.OpenUtxoSet(nodestorage.UtxoSetConfig{
-		DataDir:             dataDir,
-		Logger:              logger,
-		CardanoNodeConfig:   nodeCfg,
-		RetainRewardRecords: cfg.HasIndexerDB(),
-		CheckpointKeep:      cfg.LedgerUtxoCheckpointKeep,
+		DataDir:           dataDir,
+		Logger:            logger,
+		CardanoNodeConfig: nodeCfg,
+		CheckpointKeep:    cfg.LedgerUtxoCheckpointKeep,
 	})
 	if err != nil {
 		return nil, "", nil, err
@@ -794,7 +793,7 @@ func LoadWithDB(
 	if err := ls.Start(context.WithoutCancel(ctx)); err != nil {
 		return fmt.Errorf("failed to load state: %w", err)
 	}
-	defer ls.Close()
+	defer ls.Close() //nolint:contextcheck // Close has no caller context; it bounds its own waits.
 	defer startLoadAnchorUpdater(ctx, ls, utxoSet)()
 
 	// Capture the genesis stake snapshot (epoch 0) now that ls.Start has

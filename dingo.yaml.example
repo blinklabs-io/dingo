@@ -302,6 +302,18 @@
 # CLI: --tracing  Env: DINGO_TRACING_ENABLED
 # tracing: false
 
+# Retain every lifecycle observation, including catch-up, and export source
+# sequences and final counts at graceful shutdown. This enables tracing and
+# sets the sample ratio to 1. A missing final record, sequence gap or failed
+# completeness check invalidates a recording.
+# CLI: --tracing-complete  Env: DINGO_TRACING_COMPLETE
+# tracingComplete: false
+
+# Maximum request-write records retained until complete tracing shuts down.
+# Default: 65536; range: 1..1000000. Exhaustion invalidates the recording.
+# CLI: --tracing-transport-capacity  Env: DINGO_TRACING_TRANSPORT_CAPACITY
+# tracingTransportCapacity: 65536
+
 # Export traces to stdout instead of OTLP. Requires tracing to also be
 # enabled. Mostly useful for local debugging.
 # CLI: --tracing-stdout  Env: DINGO_TRACING_STDOUT
@@ -365,13 +377,12 @@
 # - "api": Core data plus full transaction metadata (witnesses, scripts, datums,
 #   redeemers). APIs with nonzero configured ports start; MCP is opt-in.
 #
-# Storage mode also controls how long per-account reward history is kept: in
-# "core" mode, per-account reward rows (reward_account_output) are pruned to
-# the same trailing 4-epoch window as the rest of the reward-calculation
-# snapshot state; in "api" mode they are retained for the life of the
-# database so the Blockfrost account reward-history endpoint
-# (GET /accounts/{stake_address}/rewards) can answer for any epoch, at the
-# cost of unbounded growth in that table. See DATABASE.md's "Snapshot and
+# The ledger's own store prunes per-account reward rows (reward_account_output)
+# to the same trailing 4-epoch window as the rest of the reward-calculation
+# snapshot state in either mode. In "api" mode the IndexerDB derives and keeps
+# them for the life of the database, so the Blockfrost account reward-history
+# endpoint (GET /accounts/{stake_address}/rewards) can answer for any epoch, at
+# the cost of unbounded growth in that table. See DATABASE.md's "Snapshot and
 # Reward-State Retention" section for detail.
 #
 # Can be overridden with DINGO_STORAGE_MODE
@@ -1080,7 +1091,7 @@
 # Target number of known (cold) peers
 # CLI: --target-known-peers
 # targetNumberOfKnownPeers: 0
-# Target number of established (warm) peers
+# Target number of established (warm and hot) outbound peers
 # CLI: --target-established-peers
 # targetNumberOfEstablishedPeers: 0
 # Target number of active (hot) peers

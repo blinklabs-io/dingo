@@ -71,6 +71,21 @@ func TestValidateDefaultsPass(t *testing.T) {
 	assert.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
 }
 
+func TestValidateCompleteTracingCapacity(t *testing.T) {
+	t.Parallel()
+	for _, capacity := range []int{-1, 0, 1, 65536, 1000000, 1000001} {
+		cfg := validTestConfig()
+		cfg.TracingComplete = true
+		cfg.TracingTransportCapacity = capacity
+		err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
+		if capacity < 1 || capacity > 1000000 {
+			require.ErrorContains(t, err, "tracingTransportCapacity")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
 func TestValidateUnixSocketModes(t *testing.T) {
 	t.Parallel()
 
@@ -2587,4 +2602,47 @@ func setRemoteKESAgent(c *Config) {
 	c.ShelleyKESAgentClientCertFile = "/keys/kes-client.crt"
 	c.ShelleyKESAgentClientKeyFile = "/keys/kes-client.key"
 	c.ShelleyKESAgentServerSPKISHA256 = strings.Repeat("ab", 32)
+}
+
+// An API-mode node builds its IndexerDB from every block since genesis, which
+// a Mithril snapshot restore with history expiry never keeps, so the
+// combination is refused before any restore begins.
+func TestValidateRefusesMithrilSnapshotRestoreInAPIMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		mithril bool
+		expiry  bool
+		wantErr bool
+	}{
+		{"api, mithril and expiry", storageModeAPI, true, true, true},
+		{"api, mithril only", storageModeAPI, true, false, false},
+		{"api, expiry only", storageModeAPI, false, true, false},
+		{"core, mithril and expiry", storageModeCore, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.StorageMode = tc.mode
+			cfg.Mithril.Enabled = tc.mithril
+			cfg.HistoryExpiry.Enabled = tc.expiry
+			err := cfg.validate(RunModeServe, minUnprivilegedPort)
+			if !tc.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "historyExpiry")
+		})
+	}
+}
+
+func TestValidateRefusesOneShotMithrilSyncWithExpiredAPIHistory(t *testing.T) {
+	t.Parallel()
+	cfg := validTestConfig()
+	cfg.StorageMode = storageModeAPI
+	cfg.Mithril.Enabled = false
+	cfg.HistoryExpiry.Enabled = true
+	require.ErrorContains(
+		t, cfg.validate(RunModeSync, minUnprivilegedPort), "historyExpiry",
+	)
 }

@@ -40,6 +40,7 @@ import (
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -400,7 +401,7 @@ func (o *Ouroboros) markDeferredHeaderRecovery(
 		}
 	}
 	o.deferredHeaderRecoveryMu.Unlock()
-	current := o.ledgerState.Tip().Point
+	current := o.ledgerTip().Point
 	if current.Slot != baseline.Point.Slot ||
 		!bytes.Equal(current.Hash, baseline.Point.Hash) {
 		// The ledger may have advanced during ancestry lookup, before this
@@ -462,7 +463,7 @@ func (o *Ouroboros) recoverWithheldHeaderAncestry(
 	case o.chainsyncLocalChainTips != nil:
 		tipHash, _ = o.chainsyncLocalChainTips()
 	case o.ledgerState != nil:
-		tipHash = o.ledgerState.Tip().Point.Hash
+		tipHash = o.ledgerTip().Point.Hash
 	}
 	if len(tipHash) == 0 {
 		return
@@ -1320,7 +1321,7 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 		"connection_id", cbCtx.ConnectionId.String(),
 		"num_points", len(points),
 	)
-	tip := o.ledgerState.Tip()
+	tip := o.ledgerTip()
 	o.config.Logger.Debug(
 		"chainsync server: got tip",
 		"component", "ouroboros",
@@ -1404,7 +1405,7 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 // ledger processes them, so the tip can be stale. A tip slot behind the
 // block slot is a protocol violation that causes peers to disconnect.
 func (o *Ouroboros) refreshTip(next *chain.ChainIteratorResult) ochainsync.Tip {
-	tip := o.ledgerState.Tip()
+	tip := o.ledgerTip()
 	if !next.Rollback && next.Point.Slot > tip.Point.Slot {
 		tip = ochainsync.Tip{
 			Point:       next.Point,
@@ -1423,7 +1424,7 @@ func (o *Ouroboros) chainsyncServerAheadOfLedger(
 	if next == nil || next.Rollback {
 		return false
 	}
-	appliedTip := o.ledgerState.Tip().Point
+	appliedTip := o.ledgerTip().Point
 	if next.Point.Slot != appliedTip.Slot {
 		if next.Point.Slot > appliedTip.Slot {
 			return true
@@ -1509,7 +1510,7 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 	}()
 	o.recordServedActivity(ctx.ConnectionId)
 	// Create/retrieve chainsync state for connection
-	tip := o.ledgerState.Tip()
+	tip := o.ledgerTip()
 	clientState, err := o.chainsyncState.AddClient(
 		ctx.ConnectionId,
 		tip.Point,
@@ -1535,10 +1536,12 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 			"connection_id", ctx.ConnectionId.String(),
 			"cursor_slot", clientState.Cursor.Slot,
 		)
+		sendSpan := startChainsyncSend(ctx, clientState.Cursor, nil, tip, false)
 		err := ctx.Server.RollBackward(
 			clientState.Cursor,
 			tip,
 		)
+		endSend(sendSpan, err)
 		if err != nil {
 			clientState.UnlockRollbackState()
 			return fmt.Errorf("chainsync server: initial rollback: %w", err)
@@ -1565,7 +1568,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 	}
 	if next != nil {
 		tip = o.refreshTip(next)
+		var sendSpan trace.Span
 		if next.Rollback {
+			sendSpan = startChainsyncSend(ctx, next.Point, nil, tip, false)
 			err = ctx.Server.RollBackward(
 				next.Point,
 				tip,
@@ -1578,12 +1583,14 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 				// last point once the endorser closure is available.
 				return blockErr
 			}
+			sendSpan = startChainsyncSend(ctx, next.Point, &next.Block, tip, false)
 			err = ctx.Server.RollForward(
 				next.Block.Type,
 				blockCbor,
 				tip,
 			)
 		}
+		endSend(sendSpan, err)
 		if err != nil {
 			return fmt.Errorf("chainsync server: send chain event: %w", err)
 		}
@@ -1697,7 +1704,7 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return
 				}
-				appliedTip := o.ledgerState.Tip().Point
+				appliedTip := o.ledgerTip().Point
 				if appliedTip.Slot > next.Point.Slot &&
 					o.chainsyncServerAppliedTipRolledBack(appliedTip) {
 					continue
@@ -1868,10 +1875,13 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
-		if err := ctx.Server.RollBackward(
+		sendSpan := startChainsyncSend(ctx, next.Point, nil, tip, true)
+		err := ctx.Server.RollBackward(
 			next.Point,
 			tip,
-		); err != nil {
+		)
+		endSend(sendSpan, err)
+		if err != nil {
 			o.reportChainsyncServerAsyncError(
 				conn,
 				ctx.ConnectionId.String(),
@@ -1895,11 +1905,14 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 		)
 		return
 	}
-	if err := ctx.Server.RollForward(
+	sendSpan := startChainsyncSend(ctx, next.Point, &next.Block, tip, true)
+	err := ctx.Server.RollForward(
 		next.Block.Type,
 		blockCbor,
 		tip,
-	); err != nil {
+	)
+	endSend(sendSpan, err)
+	if err != nil {
 		o.reportChainsyncServerAsyncError(
 			conn,
 			ctx.ConnectionId.String(),
@@ -2081,7 +2094,7 @@ func (o *Ouroboros) clearObserverHeaderGapAtRollback(
 	}
 	safe := point.Slot == 0 && len(point.Hash) == 0
 	if !safe && o.ledgerState != nil {
-		applied := o.ledgerState.Tip().Point
+		applied := o.ledgerTip().Point
 		safe = point.Slot == applied.Slot &&
 			bytes.Equal(point.Hash, applied.Hash)
 	}
@@ -2114,7 +2127,7 @@ func (o *Ouroboros) clearObserverHeaderGapAtAppliedExtension(
 		!o.chainsyncState.ClientObserverHeaderGap(connId) {
 		return false
 	}
-	applied := o.ledgerState.Tip()
+	applied := o.ledgerTip()
 	if len(applied.Point.Hash) == 0 ||
 		header.BlockNumber() != applied.BlockNumber+1 ||
 		header.SlotNumber() <= applied.Point.Slot {
@@ -2179,7 +2192,7 @@ func (o *Ouroboros) headerAtOrBelowLocalTip(header gledger.BlockHeader) bool {
 	// Origin and the first applied block both have block number zero. Only
 	// a nonempty applied point can make the first header historical.
 	if tipBlock == 0 && (o.ledgerState == nil ||
-		len(o.ledgerState.Tip().Point.Hash) == 0) {
+		len(o.ledgerTip().Point.Hash) == 0) {
 		return false
 	}
 	if _, boundary := header.(*byron.ByronEpochBoundaryBlockHeader); boundary {
@@ -2342,6 +2355,12 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 ) (err error) {
 	switch v := blockData.(type) {
 	case gledger.BlockHeader:
+		if tracing.Complete() {
+			tracing.ObserveHeader(context.Background(), "block.header.decoded", v, time.Now(),
+				attribute.String("peer.connection_id", ctx.ConnectionId.String()),
+				tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
+			)
+		}
 		if o.chainsyncCursorCondemned(ctx) {
 			return nil
 		}
@@ -2991,7 +3010,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		if selectionEligible && ingressEligible && o.config.ChainsyncAwaitEagerness != nil {
 			var appliedTip func() ochainsync.Tip
 			if o.ledgerState != nil {
-				appliedTip = o.ledgerState.Tip
+				appliedTip = o.ledgerTip
 			}
 			admissionCtx, cancelAdmission := chainsyncAdmissionContext(ctx)
 			waitCtx, cancelWait := context.WithTimeout(
@@ -3294,7 +3313,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 					o.chainsyncCursorEpoch(ctx.ConnectionId) == cursorEpoch {
 					o.markDeferredHeaderRecovery(
 						ctx.ConnectionId,
-						o.ledgerState.Tip(),
+						o.ledgerTip(),
 						point,
 						tip,
 						true,
@@ -3400,7 +3419,7 @@ func (o *Ouroboros) verifyHeaderAwaitingLedger(
 			settled = o.config.ChainsyncHeaderVerificationSettled()
 		}
 		if o.ledgerState != nil {
-			*baseline = o.ledgerState.Tip()
+			*baseline = o.ledgerTip()
 		}
 		generation, err := o.chainSelectionVerifyHeaderCrypto(
 			ctx.ConnectionId,
@@ -3946,7 +3965,7 @@ func (o *Ouroboros) updateChainsyncMetrics(
 
 	// Calculate tip delta (our tip slot - peer's tip slot)
 	// Positive means peer is behind us, negative means peer is ahead
-	ourTip := o.ledgerState.Tip()
+	ourTip := o.ledgerTip()
 	// Use signed subtraction to handle the delta correctly
 	// Slots are uint64, but the difference fits in int64 for reasonable cases
 	// Cap at math.MaxInt64 to avoid overflow
@@ -4281,7 +4300,11 @@ func (o *Ouroboros) SubscribeChainsyncResync(ctx context.Context) {
 						"connection_id",
 						connId.String(),
 					)
-					_ = o.connManager.CloseConnectionWithReason(conn, e.Reason)
+					_ = o.connManager.CloseConnectionWithReason(
+						context.WithoutCancel(ctx),
+						conn,
+						e.Reason,
+					)
 				}
 				return
 			}
@@ -4402,7 +4425,11 @@ func (o *Ouroboros) closeConnectionForChainsyncResync(
 		"connection_id", connId.String(),
 		"reason", reason,
 	)
-	_ = o.connManager.CloseConnectionWithReason(conn, reason)
+	_ = o.connManager.CloseConnectionWithReason(
+		context.Background(),
+		conn,
+		reason,
+	)
 }
 
 // chainsyncReintersectRun is one in-place re-intersect of a chainsync client.
@@ -4797,6 +4824,31 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 		arrivalNow = time.Now
 	}
 	arrivalTime := arrivalNow()
+	var decodeSpan trace.Span
+	decodeOutcome := o.recordHeaderDecodeCacheOutcome
+	if tracing.Complete() {
+		_, decodeSpan = tracing.StartAt(
+			context.Background(),
+			"block.header.decode",
+			arrivalTime,
+			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
+			attribute.Int("header.size", len(blockData)),
+			tracing.Unsigned("block.type", uint64(blockType)),
+			tracing.Unsigned(
+				"protocol.session",
+				tracing.ProtocolSession(ctx.Context()),
+			),
+		)
+		decodeSpan.AddEvent(
+			"header.raw_received",
+			trace.WithTimestamp(arrivalTime),
+		)
+		span := decodeSpan
+		decodeOutcome = func(decoded bool) {
+			span.SetAttributes(attribute.Bool("decode.executed", decoded))
+			o.recordHeaderDecodeCacheOutcome(decoded)
+		}
+	}
 	key := hashDecodeInput(blockType, blockData)
 	cacheBytes := decodeCacheChargeForRaw(len(blockData))
 	if !hasCborArrayEnvelope(blockData) {
@@ -4810,8 +4862,24 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 		func() (gledger.BlockHeader, error) {
 			return o.decodeChainsyncHeader(blockType, blockData)
 		},
-		o.recordHeaderDecodeCacheOutcome,
+		decodeOutcome,
 	)
+	if decodeSpan != nil {
+		decodedAt := time.Now()
+		if err == nil && header != nil {
+			decodeSpan.SetAttributes(
+				attribute.String(
+					"block.hash",
+					hex.EncodeToString(header.Hash().Bytes()),
+				),
+			)
+		}
+		decodeErr := err
+		if header == nil && decodeErr == nil {
+			decodeErr = errors.New("decoded nil header with no error")
+		}
+		tracing.EndAt(decodeSpan, decodeErr, decodedAt)
+	}
 	if err != nil {
 		return fmt.Errorf(
 			"decode chain-sync header (block type %d): %w",

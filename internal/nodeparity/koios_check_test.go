@@ -1198,13 +1198,13 @@ func (s *wiringFakeLSQServer) config() localstatequery.Config {
 		),
 		localstatequery.WithQueryFunc(
 			func(
-				_ localstatequery.CallbackContext,
+				ctx localstatequery.CallbackContext,
 				q localstatequery.QueryWrapper,
 			) (any, error) {
 				if s.cancelOnQuery != nil {
 					s.cancelOnQuery()
 					if conn := s.activeConn.Load(); conn != nil {
-						_ = conn.Close()
+						_ = conn.Close(ctx.Context())
 					}
 					return nil, errors.New(
 						"wiringFakeLSQServer: context ended mid-query",
@@ -1236,7 +1236,7 @@ func (s *wiringFakeLSQServer) config() localstatequery.Config {
 					case *localstatequery.ShelleyPoolDistr2Query:
 						if s.killAllPoolDistr.Load() || s.killConnOnNextPoolDistr.CompareAndSwap(true, false) {
 							if conn := s.activeConn.Load(); conn != nil {
-								_ = conn.Close()
+								_ = conn.Close(ctx.Context())
 							}
 							return nil, errors.New(
 								"wiringFakeLSQServer: connection killed for test",
@@ -1288,7 +1288,7 @@ func (s *wiringFakeLSQServer) serve(t *testing.T, listener net.Listener, magic u
 					return
 				}
 				s.activeConn.Store(oconn)
-				defer oconn.Close() //nolint:errcheck
+				defer oconn.Close(context.Background()) //nolint:errcheck
 				<-oconn.ErrorChan()
 			}()
 		}
@@ -1305,7 +1305,7 @@ func dialWiringClient(
 	t.Helper()
 	conn, err := Dial(ctx, addr, magic)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	lsq := conn.LocalStateQuery()
 	require.NotNil(t, lsq)
@@ -2274,6 +2274,9 @@ func TestCheckQueriesReportContextEndedMidQuery(t *testing.T) {
 			lsq.serve(t, listener, magic)
 			client := dialWiringClient(t, ctx, listener.Addr().String(), magic)
 
+			testutil.WaitForCondition(t, func() bool {
+				return lsq.activeConn.Load() != nil
+			}, 5*time.Second, "server connection must be registered before the query")
 			err = check(ctx, client, cache)
 			require.Error(t, err)
 			require.ErrorIs(
@@ -2281,8 +2284,44 @@ func TestCheckQueriesReportContextEndedMidQuery(t *testing.T) {
 				"a context that ends mid-query must not be "+
 					"reported only as a closed protocol",
 			)
+			closeCtx, cancelClose := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancelClose()
+			serverConn := lsq.activeConn.Load()
+			require.NotNil(t, serverConn)
+			require.NoError(t, serverConn.Close(closeCtx),
+				"the cancelled query callback must finish closing its connection")
 		})
 	}
+}
+
+func TestPoolDistributionDisconnectDrainsServerCallback(t *testing.T) {
+	t.Parallel()
+	const magic = 764824073
+
+	lsq := newWiringFakeLSQServer()
+	lsq.killNextPoolDistr()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	lsq.serve(t, listener, magic)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := dialWiringClient(t, ctx, listener.Addr().String(), magic)
+	testutil.WaitForCondition(t, func() bool {
+		return lsq.activeConn.Load() != nil
+	}, 5*time.Second, "server connection must be registered before the query")
+	_, err = client.GetPoolDistr2(nil)
+	require.Error(t, err)
+	require.False(t, lsq.killConnOnNextPoolDistr.Load(),
+		"the pool distribution query must reach the forced disconnect")
+
+	closeCtx, cancelClose := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelClose()
+	serverConn := lsq.activeConn.Load()
+	require.NotNil(t, serverConn)
+	require.NoError(t, serverConn.Close(closeCtx),
+		"the pool distribution callback must finish closing its connection")
 }
 
 func TestReturnRedeemUTxOsRemovesOnlyRedeemAddresses(t *testing.T) {

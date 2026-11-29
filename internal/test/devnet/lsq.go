@@ -17,6 +17,7 @@
 package devnet
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -50,7 +51,7 @@ func RewardAccountsByNtc(
 	if err != nil {
 		return nil, fmt.Errorf("ouroboros.New: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 
 	if err := conn.DialTimeout("tcp", addr, 10*time.Second); err != nil {
 		return nil, fmt.Errorf("dial tcp %s: %w", addr, err)
@@ -125,7 +126,7 @@ func QueryStakeAddressInfoByNtc(
 	if err != nil {
 		return fmt.Errorf("ouroboros.New: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 
 	if err := conn.DialTimeout("tcp", addr, 10*time.Second); err != nil {
 		return fmt.Errorf("dial tcp %s: %w", addr, err)
