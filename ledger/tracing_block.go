@@ -47,6 +47,7 @@ func (ls *LedgerState) tracePublishedView(
 	previous *tipSnapshot,
 	contextGeneration uint64,
 	at time.Time,
+	committed bool,
 ) {
 	var oldTip ochainsync.Tip
 	var previousGeneration uint64
@@ -64,6 +65,7 @@ func (ls *LedgerState) tracePublishedView(
 	)
 	span.SetAttributes(tipObservationAttrs("ledger.old_tip", oldTip)...)
 	span.SetAttributes(tipObservationAttrs("ledger.new_tip", ls.currentTip)...)
+	span.SetAttributes(ls.diagnosticAttrsLocked(committed)...)
 	span.SetAttributes(
 		tracing.Unsigned("ledger.previous_generation", previousGeneration),
 		tracing.Unsigned("ledger.snapshot_generation", ls.snapshotGeneration),

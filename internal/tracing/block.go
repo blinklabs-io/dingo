@@ -44,13 +44,14 @@ type Config struct {
 }
 
 type blockConfig struct {
-	cfg         Config
-	ratioBound  uint64
-	all         bool
-	pools       map[[28]byte]struct{}
-	sessions    sync.Map
-	nextSession atomic.Uint64
-	incomplete  atomic.Uint64
+	cfg           Config
+	ratioBound    uint64
+	all           bool
+	pools         map[[28]byte]struct{}
+	sessions      sync.Map
+	nextSession   atomic.Uint64
+	nextOperation atomic.Uint64
+	incomplete    atomic.Uint64
 }
 
 var (

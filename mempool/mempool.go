@@ -294,6 +294,9 @@ type Mempool struct {
 	transactions           []*MempoolTransaction
 	txByHash               map[string]*MempoolTransaction // O(1) lookup by hash
 	currentSizeBytes       int64                          // Cached total size of all transactions in bytes
+	transactionCborBytes   int64
+	observationID          uint64
+	observationSeq         uint64
 	addresses              addressIndex
 	nextSeq                uint64
 	transactionTTL         time.Duration
@@ -360,6 +363,7 @@ type revalidationCandidate struct {
 	transactions []*MempoolTransaction
 	txByHash     map[string]*MempoolTransaction
 	sizeBytes    int64
+	cborBytes    int64
 	invalid      map[string]*MempoolTransaction
 }
 
@@ -395,6 +399,7 @@ func (c *revalidationCandidate) remove(hashes map[string]struct{}) {
 			delete(c.txByHash, tx.Hash)
 			delete(c.invalid, tx.Hash)
 			c.sizeBytes -= tx.retainedBytes()
+			c.cborBytes -= int64(len(tx.Cbor))
 			continue
 		}
 		remaining = append(remaining, tx)
@@ -414,6 +419,7 @@ func (c *revalidationCandidate) add(
 	c.transactions = append(c.transactions, tx)
 	c.txByHash[at.hash] = tx
 	c.sizeBytes += tx.retainedBytes()
+	c.cborBytes += int64(len(tx.Cbor))
 	delete(c.invalid, at.hash)
 }
 
@@ -960,7 +966,7 @@ func (m *Mempool) Start(ctx context.Context) error {
 		}()
 		go func() {
 			defer m.workerWG.Done()
-			m.expireTransactions()
+			m.expireTransactions(workerCtx)
 		}()
 	})
 	return nil
@@ -1038,6 +1044,8 @@ func (m *Mempool) releaseRelayCacheBytes(size int64) {
 }
 
 func (m *Mempool) Stop(ctx context.Context) error {
+	var observations []mutationObservation
+	defer func() { emitMutationObservations(ctx, observations) }()
 	m.logger.Debug("stopping mempool")
 	m.stopOnce.Do(func() {
 		m.Lock()
@@ -1095,16 +1103,24 @@ func (m *Mempool) Stop(ctx context.Context) error {
 		m.consumers = make(map[ouroboros.ConnectionId]*MempoolConsumer)
 		m.consumersMutex.Unlock()
 
+		var resetHashes []string
+		if tracing.Complete() {
+			for _, tx := range m.transactions {
+				resetHashes = append(resetHashes, tx.Hash)
+			}
+		}
 		m.transactions = []*MempoolTransaction{}
 		m.txByHash = make(map[string]*MempoolTransaction)
 		m.addresses = newAddressIndex()
 		m.currentSizeBytes = 0
+		m.transactionCborBytes = 0
 		m.overlay.reset()
 		if m.dag != nil {
 			m.dag.rebuild(nil)
 		}
 		m.metrics.txsInMempool.Set(0)
 		m.metrics.mempoolBytes.Set(0)
+		m.captureMutationLocked("reset", resetHashes, &observations)
 	})
 
 	if timeoutErr := m.stopTimeoutErr.Load(); timeoutErr != nil {
@@ -1263,7 +1279,7 @@ func (m *Mempool) processChainEvents(
 			m.refreshCapacity()
 			// Eviction does not depend on the overlay rebuild, which may be
 			// skipped while a failed rebuild waits for its retry.
-			m.evictConfirmed()
+			m.evictConfirmed(ctx)
 		},
 		func() error {
 			return m.rebuildAfterChainUpdate(ctx)
@@ -1412,7 +1428,7 @@ func standaloneTransactionCbor(txCbor []byte) []byte {
 
 // evictConfirmed removes the transactions recorded as confirmed by added
 // blocks.
-func (m *Mempool) evictConfirmed() {
+func (m *Mempool) evictConfirmed(ctx context.Context) {
 	m.confirmedMu.Lock()
 	pending := m.pendingConfirmed
 	m.pendingConfirmed = nil
@@ -1424,14 +1440,14 @@ func (m *Mempool) evictConfirmed() {
 	for h := range pending {
 		hashes = append(hashes, h)
 	}
-	m.RemoveTxsByHash(hashes)
+	m.removeTxsByHash(ctx, hashes)
 }
 
 // rebuildAfterChainUpdate evicts confirmed transactions, rebuilds the pool,
 // then revalidates transactions recovered from rolled-back blocks. Descendants
 // of confirmed transactions stay and are judged against the selected chain.
 func (m *Mempool) rebuildAfterChainUpdate(ctx context.Context) error {
-	m.evictConfirmed()
+	m.evictConfirmed(ctx)
 	m.confirmedMu.Lock()
 	rolledBack := m.pendingRolledBack
 	rolledBackOrder := m.pendingRolledBackOrder
@@ -1587,12 +1603,14 @@ var errRevalidationCatchup = errors.New(
 // overlay and are replayed from an ordered journal before the candidate is
 // swapped in during a short mutation-lock hold.
 func (m *Mempool) rebuildOverlay(ctx context.Context) error {
+	observations := newMutationObservations()
+	defer emitCollectedMutations(ctx, observations)
 	if m.validator == nil {
 		return ErrNilValidator
 	}
 	m.rebuildMutex.Lock()
 	defer m.rebuildMutex.Unlock()
-	return m.rebuildOverlayLocked(ctx)
+	return m.rebuildOverlayLocked(ctx, observations)
 }
 
 // reconcileOverlay rebuilds the pool for an admission that validated against
@@ -1602,6 +1620,8 @@ func (m *Mempool) reconcileOverlay(
 	ctx context.Context,
 	seen *utxoOverlay,
 ) error {
+	observations := newMutationObservations()
+	defer emitCollectedMutations(ctx, observations)
 	if m.validator == nil {
 		return ErrNilValidator
 	}
@@ -1613,16 +1633,19 @@ func (m *Mempool) reconcileOverlay(
 	if replaced {
 		return nil
 	}
-	return m.rebuildOverlayLocked(ctx)
+	return m.rebuildOverlayLocked(ctx, observations)
 }
 
 // rebuildOverlayLocked runs rebuildOverlay with rebuildMutex held.
-func (m *Mempool) rebuildOverlayLocked(ctx context.Context) error {
+func (m *Mempool) rebuildOverlayLocked(
+	ctx context.Context,
+	observations *[]mutationObservation,
+) error {
 	// A ledger publication racing the batch invalidates its pinned view. Retry
 	// once from the new live pool; a later chain event provides further retries
 	// without allowing a busy chain to spin here indefinitely.
 	for attempt := range 2 {
-		events, err := m.rebuildOverlayAttempt(ctx)
+		events, err := m.rebuildOverlayAttempt(ctx, observations)
 		if errors.Is(err, errValidationSnapshotChanged) && attempt == 0 {
 			continue
 		}
@@ -1646,6 +1669,7 @@ func (m *Mempool) rebuildOverlayLocked(ctx context.Context) error {
 
 func (m *Mempool) rebuildOverlayAttempt(
 	ctx context.Context,
+	observations *[]mutationObservation,
 ) ([]event.Event, error) {
 	m.mutationMutex.Lock()
 	m.RLock()
@@ -1673,6 +1697,12 @@ func (m *Mempool) rebuildOverlayAttempt(
 	}
 
 	var events []event.Event
+	var appliedLookup func([]byte) (bool, error)
+	ctx, verdict := tracing.BeginValidationObservation(ctx)
+	var removalVerdicts map[string]string
+	if verdict != nil {
+		removalVerdicts = make(map[string]string)
+	}
 	err := m.withTxValidationSession(ctx, func(
 		validate func(
 			gledger.Transaction,
@@ -1683,6 +1713,17 @@ func (m *Mempool) rebuildOverlayAttempt(
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
 	) error {
+		if verdict != nil {
+			originalValidate := validate
+			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
+				verdict.Reset()
+				err := originalValidate(tx, consumed, created, accounts)
+				if err != nil {
+					removalVerdicts[tx.Hash().String()] = verdict.Outcome()
+				}
+				return err
+			}
+		}
 		candidate := newRevalidationCandidate()
 		for _, at := range base {
 			m.revalidateAppliedTx(candidate, at, baseTxs[at.hash], validate)
@@ -1722,6 +1763,11 @@ func (m *Mempool) rebuildOverlayAttempt(
 						invalidHashes = append(invalidHashes, tx.Hash)
 					}
 				}
+				removalKinds := classifyRevalidationRemovals(
+					invalidHashes,
+					appliedLookup,
+					removalVerdicts,
+				)
 
 				m.mutationMutex.Lock()
 				if m.mutationSeq != liveSeq {
@@ -1762,6 +1808,7 @@ func (m *Mempool) rebuildOverlayAttempt(
 					m.txByHash = candidate.txByHash
 					m.addresses.rebuild(candidate.transactions)
 					m.currentSizeBytes = candidate.sizeBytes
+					m.transactionCborBytes = candidate.cborBytes
 					if m.dag != nil {
 						m.dag.rebuild(candidate.overlay.applied)
 					}
@@ -1770,6 +1817,11 @@ func (m *Mempool) rebuildOverlayAttempt(
 						float64(len(candidate.transactions)),
 					)
 					m.metrics.mempoolBytes.Set(float64(candidate.sizeBytes))
+					m.captureRevalidationLocked(
+						invalidHashes,
+						removalKinds,
+						observations,
+					)
 					m.consumersMutex.Unlock()
 					m.Unlock()
 					return nil
@@ -1829,7 +1881,7 @@ func (m *Mempool) rebuildOverlayAttempt(
 			}
 		}
 		return errRevalidationCatchup
-	})
+	}, &appliedLookup)
 	if err != nil {
 		finishJournal()
 		return nil, err
@@ -1957,7 +2009,25 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
+	appliedLookup *func([]byte) (bool, error),
 ) error {
+	if tracing.Complete() {
+		return m.withResolvingTxValidationSession(ctx, func(
+			validate func(
+				gledger.Transaction,
+				map[utxoref.Key]struct{},
+				map[utxoref.Key]lcommon.Utxo,
+				*utxoref.StateOverlay,
+			) error,
+			stillCurrent func() bool,
+			commitIfCurrent func(func() error) (bool, error),
+			_ func([]models.UtxoId) ([]models.Utxo, error),
+			isApplied func([]byte) (bool, error),
+		) error {
+			*appliedLookup = isApplied
+			return fn(validate, stillCurrent, commitIfCurrent)
+		})
+	}
 	if provider, ok := m.validator.(TxValidationSessionProvider); ok {
 		return provider.WithTxValidationSession(ctx, fn)
 	}
@@ -2023,7 +2093,7 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 // expireTransactions periodically removes transactions that have
 // exceeded the configured TTL. It runs every cleanupInterval and
 // stops when the done channel is closed.
-func (m *Mempool) expireTransactions() {
+func (m *Mempool) expireTransactions(ctx context.Context) {
 	if m.cleanupInterval <= 0 {
 		return
 	}
@@ -2033,7 +2103,7 @@ func (m *Mempool) expireTransactions() {
 		select {
 		case <-ticker.C:
 			m.refreshCapacity()
-			m.removeExpiredTransactions()
+			m.removeExpiredTransactions(ctx)
 		case <-m.done:
 			return
 		}
@@ -2045,7 +2115,9 @@ func (m *Mempool) expireTransactions() {
 // atomically under the write lock to prevent TOCTOU races with
 // AddTransaction refreshing LastSeen. Events are published outside
 // the lock (MEM-03).
-func (m *Mempool) removeExpiredTransactions() {
+func (m *Mempool) removeExpiredTransactions(ctx context.Context) {
+	var observations []mutationObservation
+	defer func() { emitMutationObservations(ctx, observations) }()
 	now := time.Now()
 	var events []event.Event
 	var removedCount int
@@ -2067,6 +2139,10 @@ func (m *Mempool) removeExpiredTransactions() {
 	}
 	directExpiredCount := len(expiredHashes)
 	if directExpiredCount > 0 {
+		var directExpired map[string]struct{}
+		if tracing.Complete() {
+			directExpired = maps.Clone(expiredHashes)
+		}
 		var pruned []string
 		if m.dag != nil {
 			allExpired := m.dag.descendants(expiredHashes)
@@ -2089,7 +2165,13 @@ func (m *Mempool) removeExpiredTransactions() {
 		// Remove all from transactions list (backward for safe index handling)
 		for i, v := range slices.Backward(m.transactions) {
 			if _, ok := expiredHashes[v.Hash]; ok {
-				evt := m.removeTransactionByIndexLocked(i)
+				cause := "expired"
+				if directExpired != nil {
+					if _, direct := directExpired[v.Hash]; !direct {
+						cause = "expiry_invalidated_descendant"
+					}
+				}
+				evt := m.removeTransactionByIndexLocked(i, cause, &observations)
 				removedCount++
 				if evt != nil {
 					events = append(events, *evt)
@@ -2132,6 +2214,18 @@ func (m *Mempool) AddTransaction(
 	txType uint,
 	txBytes []byte,
 ) (err error) {
+	ctx, admission := tracing.BeginAdmissionAttempt(ctx)
+	ctx, validationVerdict := tracing.BeginValidationObservation(ctx)
+	var admissionHash string
+	invalidSubmission := false
+	defer func() {
+		if admission != nil {
+			admission.Finish(
+				admissionHash,
+				admissionOutcome(err, invalidSubmission, validationVerdict),
+			)
+		}
+	}()
 	// A transaction's trace is derived from its hash, which is only known
 	// once it decodes; the span is started then, backdated to here.
 	received := time.Now()
@@ -2165,6 +2259,7 @@ func (m *Mempool) AddTransaction(
 		return fmt.Errorf("%w in AddTransaction", ErrNilValidator)
 	}
 	if err := m.rejectOversizedTx(txType, txBytes); err != nil {
+		invalidSubmission = true
 		return err
 	}
 	slots := m.submissionSlots
@@ -2179,13 +2274,23 @@ func (m *Mempool) AddTransaction(
 	// Decode transaction outside the lock (CPU-bound, no shared state)
 	tmpTx, err := safedecode.Transaction(txType, txBytes)
 	if err != nil {
+		invalidSubmission = true
 		return fmt.Errorf("decode transaction: %w", err)
+	}
+	if admission != nil {
+		admissionHash = tmpTx.Hash().String()
+		admission.SetHash(admissionHash)
 	}
 	if translator, ok := m.validator.(SubmittedTxTranslator); ok {
 		originalHash := tmpTx.Hash()
 		originalType := txType
 		tmpTx, err = translator.TranslateSubmittedTx(tmpTx)
 		if err != nil {
+			var eraError interface{ SubmissionEra() uint }
+			invalidSubmission = errors.As(err, &eraError)
+			if _, ok := errors.AsType[*gledger.EraMismatch](err); ok {
+				invalidSubmission = true
+			}
 			return fmt.Errorf("translate transaction: %w", err)
 		}
 		if tmpTx == nil {
@@ -2211,6 +2316,7 @@ func (m *Mempool) AddTransaction(
 		}
 		if txType != originalType {
 			if err := m.rejectOversizedTx(txType, txBytes); err != nil {
+				invalidSubmission = true
 				return &submittedTxValidationError{era: txType, err: err}
 			}
 		}
@@ -2231,6 +2337,7 @@ func (m *Mempool) AddTransaction(
 		if start := tmpTx.ValidityIntervalStart(); start > 0 {
 			currentSlot := m.config.CurrentSlotFunc()
 			if start > currentSlot {
+				invalidSubmission = true
 				return fmt.Errorf(
 					"transaction validity interval start %d is beyond current slot %d",
 					start,
@@ -2247,9 +2354,22 @@ func (m *Mempool) AddTransaction(
 	// already be in the ledger, so the pool is rebuilt and the attempt repeats.
 	for attempt := 0; ; attempt++ {
 		var seen *utxoOverlay
+		var attemptedAt time.Time
+		if admission != nil {
+			attemptedAt = time.Now()
+			admission.BeginValidationAttempt()
+			validationVerdict.Reset()
+		}
 		addEvent, evictedEvents, seen, err = m.addTransactionAttempt(
 			ctx, txType, txBytes, tmpTx, txHash,
 		)
+		if admission != nil {
+			validationOutcome := admissionOutcome(err, false, validationVerdict)
+			if err == nil {
+				validationOutcome = "completed"
+			}
+			admission.EndValidationAttempt(attemptedAt, validationOutcome)
+		}
 		if !errors.Is(err, ErrPendingStateMoved) {
 			break
 		}
@@ -2342,6 +2462,8 @@ func (m *Mempool) addTransactionAttempt(
 	tmpTx gledger.Transaction,
 	txHash string,
 ) (*event.Event, []event.Event, *utxoOverlay, error) {
+	observations := newMutationObservations()
+	defer emitCollectedMutations(ctx, observations)
 	var addEvent *event.Event
 	var evictedEvents []event.Event
 	var seen *utxoOverlay
@@ -2378,6 +2500,13 @@ func (m *Mempool) addTransactionAttempt(
 		existingTx := m.getTransaction(txHash)
 		if existingTx != nil {
 			existingTx.LastSeen = time.Now()
+			tracing.AdmissionEffect(
+				ctx,
+				"duplicate",
+				txHash,
+				m.observationID,
+				0,
+			)
 			m.Unlock()
 			m.logger.Debug(
 				"updated last seen for transaction",
@@ -2479,7 +2608,7 @@ func (m *Mempool) addTransactionAttempt(
 				m.Unlock()
 			}()
 			if needsEviction {
-				evictedEvents = m.evictOldestLocked(targetBytes)
+				evictedEvents = m.evictOldestLocked(targetBytes, observations)
 			}
 			txCbor := slices.Clone(txBytes)
 			m.overlay.applyTx(txHash, txType, tmpTx, txCbor)
@@ -2502,6 +2631,7 @@ func (m *Mempool) addTransactionAttempt(
 			m.txByHash[txHash] = tx
 			m.addresses.add(tx)
 			m.currentSizeBytes += txSize
+			m.transactionCborBytes += int64(len(txCbor))
 			m.notifyHeadroomChangedLocked()
 			m.logger.Debug(
 				"added transaction",
@@ -2512,6 +2642,20 @@ func (m *Mempool) addTransactionAttempt(
 			m.metrics.txsInMempool.Inc()
 			m.metrics.mempoolBytes.Add(float64(txSize))
 			m.recordMutationLocked(mempoolMutation{added: &added, addedTx: tx})
+			if tracing.Complete() {
+				m.captureMutationLocked(
+					"admitted",
+					[]string{txHash},
+					observations,
+				)
+			}
+			tracing.AdmissionEffect(
+				ctx,
+				"admitted",
+				txHash,
+				m.observationID,
+				m.observationSeq,
+			)
 			if m.eventBus != nil {
 				evt := event.NewEvent(
 					AddTransactionEventType,
@@ -2906,6 +3050,8 @@ func (m *Mempool) getTransaction(txHash string) *MempoolTransaction {
 }
 
 func (m *Mempool) RemoveTransaction(txHash string) {
+	var observations []mutationObservation
+	defer func() { emitMutationObservations(context.Background(), observations) }()
 	var events []event.Event
 	m.mutationMutex.Lock()
 	m.Lock()
@@ -2932,7 +3078,11 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 	var removed bool
 	for i, v := range slices.Backward(m.transactions) {
 		if _, ok := toRemove[v.Hash]; ok {
-			evt := m.removeTransactionByIndexLocked(i)
+			cause := "manual"
+			if v.Hash != txHash {
+				cause = "invalidated_descendant"
+			}
+			evt := m.removeTransactionByIndexLocked(i, cause, &observations)
 			removed = true
 			if evt != nil {
 				events = append(events, *evt)
@@ -2971,6 +3121,12 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 // the ledger, so chained pending transactions remain valid and must not be
 // evicted.
 func (m *Mempool) RemoveTxsByHash(hashes []string) {
+	m.removeTxsByHash(context.Background(), hashes)
+}
+
+func (m *Mempool) removeTxsByHash(ctx context.Context, hashes []string) {
+	var observations []mutationObservation
+	defer func() { emitMutationObservations(ctx, observations) }()
 	if len(hashes) == 0 {
 		return
 	}
@@ -2990,7 +3146,11 @@ func (m *Mempool) RemoveTxsByHash(hashes []string) {
 	for i, v := range slices.Backward(m.transactions) {
 		if _, ok := hashSet[v.Hash]; ok {
 			removedHashes[v.Hash] = struct{}{}
-			evt := m.removeTransactionByIndexLocked(i)
+			evt := m.removeTransactionByIndexLocked(
+				i,
+				"included",
+				&observations,
+			)
 			if evt != nil {
 				events = append(events, *evt)
 			}
@@ -3022,6 +3182,8 @@ func (m *Mempool) RemoveTxsByHash(hashes []string) {
 // the caller must publish it after releasing locks (MEM-03).
 func (m *Mempool) removeTransactionByIndexLocked(
 	txIdx int,
+	cause string,
+	observations *[]mutationObservation,
 ) *event.Event {
 	if txIdx >= len(m.transactions) {
 		return nil
@@ -3036,9 +3198,13 @@ func (m *Mempool) removeTransactionByIndexLocked(
 	delete(m.txByHash, tx.Hash)
 	m.addresses.remove(tx)
 	m.currentSizeBytes -= txSize
+	m.transactionCborBytes -= int64(len(tx.Cbor))
 	m.notifyHeadroomChangedLocked()
 	m.metrics.txsInMempool.Dec()
 	m.metrics.mempoolBytes.Sub(float64(txSize))
+	if tracing.Complete() {
+		m.captureMutationLocked(cause, []string{tx.Hash}, observations)
+	}
 	// Update consumer indexes to reflect removed TX
 	for _, consumer := range m.consumers {
 		consumer.nextTxIdxMu.Lock()
@@ -3066,7 +3232,10 @@ func (m *Mempool) removeTransactionByIndexLocked(
 // targetBytes. The caller must hold both the mempool write
 // lock and consumersMutex. Returns events to publish after
 // releasing locks (MEM-03).
-func (m *Mempool) evictOldestLocked(targetBytes int64) []event.Event {
+func (m *Mempool) evictOldestLocked(
+	targetBytes int64,
+	observations *[]mutationObservation,
+) []event.Event {
 	if m.dag != nil {
 		return nil
 	}
@@ -3093,8 +3262,15 @@ func (m *Mempool) evictOldestLocked(targetBytes int64) []event.Event {
 	// Clean up hash map, update metrics, and collect events
 	// for each evicted transaction
 	var events []event.Event
+	var evictedIDs []string
+	var evictedCborBytes int64
+	observe := tracing.Complete()
 	for i := range evicted {
 		tx := m.transactions[i]
+		evictedCborBytes += int64(len(tx.Cbor))
+		if observe {
+			evictedIDs = append(evictedIDs, tx.Hash)
+		}
 		txSize := tx.retainedBytes()
 		delete(m.txByHash, tx.Hash)
 		m.addresses.remove(tx)
@@ -3117,6 +3293,8 @@ func (m *Mempool) evictOldestLocked(targetBytes int64) []event.Event {
 		evicted,
 	)
 	m.currentSizeBytes -= evictedBytes
+	m.transactionCborBytes -= evictedCborBytes
+	m.captureMutationLocked("capacity_evicted", evictedIDs, observations)
 
 	// Adjust all consumer indexes in one pass for front removal
 	for _, consumer := range m.consumers {
@@ -3137,7 +3315,11 @@ func (m *Mempool) evictOldestLocked(targetBytes int64) []event.Event {
 		}
 		for i, v := range slices.Backward(m.transactions) {
 			if _, ok := prunedSet[v.Hash]; ok {
-				evt := m.removeTransactionByIndexLocked(i)
+				evt := m.removeTransactionByIndexLocked(
+					i,
+					"capacity_invalidated_descendant",
+					observations,
+				)
 				if evt != nil {
 					events = append(events, *evt)
 				}
