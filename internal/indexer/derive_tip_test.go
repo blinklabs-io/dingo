@@ -15,11 +15,13 @@
 package indexer
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -79,4 +81,60 @@ func TestDeriverRewardUpdateSeesBlocksIndexedInTheBatch(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, apply, "reward update skipped for an epoch with blocks past its start window")
+}
+
+// A round the epoch engine registers as pending is not on any account until
+// it is folded; the IndexerDB has no later reader that folds it, and a
+// withdrawal is checked against the stored balance.
+func TestDeriverCreditsPendingRewardRoundsToAccounts(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview", cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	consensus, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(), Network: "preview",
+	})
+	require.NoError(t, err)
+	indexerDB, err := dbtest.NewIndexerDatabase(
+		t, consensus, dbtest.IndexerOptions{},
+	)
+	require.NoError(t, err)
+	deriver, err := NewDeriver(indexerDB, DeriveConfig{NodeConfig: cfg})
+	require.NoError(t, err)
+
+	key := bytes.Repeat([]byte{7}, 28)
+	round := models.RewardCreditRound{SnapshotEpoch: 9, BoundarySlot: 1036800}
+	ldb := deriver.ldb
+	err = indexerDB.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			if err := indexerDB.CreateAccount(t.Context(), txn, &models.Account{
+				StakingKey: key, Active: true,
+			}); err != nil {
+				return err
+			}
+			if err := ldb.AddAppliedRewardCreditRound(round, txn); err != nil {
+				return err
+			}
+			if err := ldb.SaveRewardAccountOutputs(
+				[]*models.RewardAccountOutput{{
+					StakingKey: key, PoolKeyHash: bytes.Repeat([]byte{8}, 28),
+					RewardType: "member", Epoch: 9,
+					Amount: 360, Spendable: true, BoundarySlot: 1036800,
+				}}, txn,
+			); err != nil {
+				return err
+			}
+			return deriver.creditRewardRounds(t.Context(), txn)
+		},
+	)
+	require.NoError(t, err)
+
+	txn := indexerDB.Transaction(t.Context(), false)
+	t.Cleanup(txn.Release)
+	account, err := indexerDB.GetAccountByCredential(
+		t.Context(), 0, key, false, txn,
+	)
+	require.NoError(t, err)
+	require.Equal(t, types.Uint64(360), account.Reward)
 }
