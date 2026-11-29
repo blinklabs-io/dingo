@@ -329,7 +329,7 @@ func (f *BlockForger) scheduleLeiosPrebuild(currentSlot uint64) {
 		return
 	}
 	parent := f.slotClock.PrimaryChainTip()
-	applied := f.slotClock.ChainTip()
+	applied := f.appliedTip()
 	if len(parent.Hash) == 0 || parent.Slot != applied.Slot ||
 		!bytes.Equal(parent.Hash, applied.Hash) {
 		return

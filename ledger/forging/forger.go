@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -258,6 +259,7 @@ type BlockForger struct {
 	confirmedTxs     ConfirmedTxRemover
 	blockForged      BlockForgedObserver
 	slotClock        SlotClockProvider
+	ledgerRole       sdkchain.Ledger
 	slotDuration     time.Duration
 	opCertLedgerView LedgerView
 	eraParams        ProtocolParamsProvider
@@ -866,6 +868,19 @@ type ForgerConfig struct {
 	// package directly.
 	BlockValidator BlockValidator
 
+	// ConsensusRole, when set, answers the leader check and validates each
+	// forged block in place of LeaderChecker and BlockValidator. A role that
+	// also implements SlotObserver receives every slot the forger observes.
+	ConsensusRole sdkchain.Consensus
+	// NetworkRole, when set, adopts and propagates each forged block in place
+	// of BlockBroadcaster.
+	NetworkRole sdkchain.Network
+	// LedgerRole, when set, supplies the ledger-applied tip in place of
+	// SlotClock.ChainTip. The tip and security parameter the forge gates read
+	// together still come from ForgeSafetyTipProvider, because the role
+	// returns them from separate calls that can straddle an era change.
+	LedgerRole sdkchain.Ledger
+
 	// Prometheus metrics registry (optional)
 	PromRegistry prometheus.Registerer
 }
@@ -878,6 +893,13 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 
 	if cfg.SlotDuration == 0 {
 		cfg.SlotDuration = time.Second // Default 1 second slots
+	}
+	if cfg.ConsensusRole != nil {
+		cfg.LeaderChecker = consensusLeaderChecker{role: cfg.ConsensusRole}
+		cfg.BlockValidator = consensusBlockValidator{role: cfg.ConsensusRole}
+	}
+	if cfg.NetworkRole != nil {
+		cfg.BlockBroadcaster = networkBlockBroadcaster{role: cfg.NetworkRole}
 	}
 
 	f := &BlockForger{
@@ -892,6 +914,7 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 		confirmedTxs:               cfg.ConfirmedTxs,
 		blockForged:                cfg.BlockForged,
 		slotClock:                  cfg.SlotClock,
+		ledgerRole:                 cfg.LedgerRole,
 		slotTracker:                NewSlotTracker(),
 		leiosChecker:               cfg.LeiosProduceChecker,
 		leiosEBCaster:              cfg.LeiosEBBroadcaster,
@@ -2228,7 +2251,7 @@ func (f *BlockForger) checkAndForgeProduction(
 				"slot",
 				currentSlot,
 				"tip_slot",
-				f.slotClock.ChainTip().Slot,
+				f.appliedTip().Slot,
 				"primary_tip_slot",
 				f.slotClock.PrimaryChainTip().Slot,
 				"attempts",
@@ -3839,7 +3862,7 @@ func (f *BlockForger) tipBlockOwnership(
 	// different tips, so the hash compared below is by construction the hash
 	// of the block at tip.Slot, and a tip that moves mid-cycle can no longer
 	// have one block's hash judged against another block's slot.
-	tip := f.slotClock.ChainTip()
+	tip := f.appliedTip()
 	if tip.Slot != slot || len(tip.Hash) == 0 {
 		return tipOwnershipUnknown, nil, nil
 	}

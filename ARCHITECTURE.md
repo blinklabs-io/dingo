@@ -447,10 +447,19 @@ ledger and observed Praos select views without exposing those concrete
 dependencies to the execution path in either package. A compatibility-only
 alias preserves the original exported `ChainSelectorConfig.Consensus` provider
 type; the import-boundary check exempts that one file and rejects the concrete
-dependency everywhere else. Node composition also adapts the selected built-in
-Cardano mempool provider to the optional SDK mempool role; network transaction
-admission uses that role, while relay, forging and query paths retain the
-domain-owned mempool service. Cardano's default, FIFO and DAG implementations
+dependency everywhere else. The block forger takes each pool's leader check
+and forged-block validation through the SDK consensus role, publishes through
+the SDK network role and reads the ledger-applied tip through the SDK ledger
+role; composition builds the consensus role over that pool's own leader
+schedule, so leader election stays behind the role and neither package
+depends on the other, on chain management or on the network stack. The forge
+gates still read the applied tip and security parameter as one snapshot from
+the forger's own safety interface, which the separate role calls cannot
+provide. The forger's earlier leader, validator and broadcaster interfaces
+remain for embedders and give way to the roles when both are set. Node composition also
+adapts the selected built-in Cardano mempool provider to the optional SDK
+mempool role; network transaction admission uses that role, while relay,
+forging and query paths retain the domain-owned mempool service. Cardano's default, FIFO and DAG implementations
 remain built in rather than externally supplied. Import-boundary checks cover
 both modules, keep the built-in providers below the SDK role adapter and
 prevent the execution packages from restoring the concrete dependency
