@@ -2539,6 +2539,23 @@ type MetadataStore interface {
 	// work done by the caller does not grow with the number of delegators.
 	GetActivePoolStakeTotal(types.Txn) (uint64, error)
 
+	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
+	// reward balances of the active accounts delegated to that pool: the
+	// unwithdrawn rewards GetStakeByPools leaves out. A reward balance is
+	// account.reward plus the credential's pending reward credits, the rows
+	// GetPendingRewardAccountOutputsForCredential returns. A pool with no
+	// delegated reward balance is absent from the map.
+	GetRewardBalanceByPools(
+		[][]byte, // poolKeyHashes
+		types.Txn,
+	) (map[string]uint64, error)
+
+	// GetActivePoolRewardBalanceTotal returns the sum of the reward balances,
+	// as GetRewardBalanceByPools defines them, of the active accounts
+	// delegated to a currently active pool: the reward counterpart of
+	// GetActivePoolStakeTotal.
+	GetActivePoolRewardBalanceTotal(types.Txn) (uint64, error)
+
 	// GetLiveStakeInputsForPools returns every registered credential (including
 	// zero-stake credentials) from the transactionally maintained live reward
 	// aggregate for the requested pools. expiryEpoch applies the live
