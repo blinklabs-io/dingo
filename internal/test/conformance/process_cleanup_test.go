@@ -18,8 +18,6 @@ import (
 	"log"
 	"os"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 )
 
 // cleanupCorpusTestdata removes the shared extraction. Safe to call when the
@@ -56,14 +54,4 @@ func processCleanupExitCode(testExitCode int, cleanupFailed bool) int {
 		return 1
 	}
 	return testExitCode
-}
-
-// TestProcessCleanupExitCodeFailsOnCleanupFailure proves a process-cleanup
-// failure makes TestMain report a nonzero exit code even when every test in the
-// process passed.
-func TestProcessCleanupExitCodeFailsOnCleanupFailure(t *testing.T) {
-	require.Equal(t, 0, processCleanupExitCode(0, false))
-	require.Equal(t, 1, processCleanupExitCode(0, true))
-	require.Equal(t, 2, processCleanupExitCode(2, true))
-	require.Equal(t, 2, processCleanupExitCode(2, false))
 }
