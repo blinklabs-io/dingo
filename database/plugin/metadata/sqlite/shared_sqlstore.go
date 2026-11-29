@@ -362,8 +362,9 @@ const checkpointTruncateEvery = 60
 // snapshot took 30.04s, blocked a concurrent writeDB insert for 29.99s of
 // that, and still finished with busy=1 (no truncation). A dedicated
 // connection with busy_timeout(0) returns the busy=1 outcome immediately.
-// checkpointWAL below uses that dedicated connection instead, so a blocked
-// checkpoint tick never waits while a reader or writer holds a SQLite lock.
+// checkpointWAL below runs its statements on that dedicated connection
+// instead, so a checkpoint blocked by a SQLite lock returns at once rather
+// than waiting out a busy timeout.
 const checkpointBusyTimeout = 0 * time.Millisecond
 
 // checkpointWAL returns a Store.Checkpoint callback that attempts
@@ -371,9 +372,9 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // PASSIVE first and TRUNCATE only once PASSIVE reports the WAL fully drained,
 // see checkpointWALWith -- against a dedicated connection opened fresh for each
 // attempt and closed immediately after -- never against writeDB or readDB.
-// See checkpointBusyTimeout's doc comment for why: writeDB's sole connection
-// has to stay free for real writes, and the whole point of this design is to
-// give up quickly on a blocked checkpoint rather than occupy it. SQLite
+// See checkpointBusyTimeout's doc comment for why: a checkpoint blocked by a
+// SQLite lock has to give up at once rather than occupy writeDB's sole
+// connection for a busy timeout. SQLite
 // tracks WAL locks at the shared-memory/file level rather than per
 // database/sql connection, so a separate connection to the same file still
 // correctly observes (or reports busy against) a snapshot readDB holds open.
@@ -385,13 +386,20 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // count rather than an error -- logged at Warn so a persistently blocked
 // checkpoint (rather than a single slow tick) is visible to an operator, and
 // left for the next tick to retry rather than retried in a loop here.
+//
+// The TRUNCATE attempt holds writeDB's only connection (see
+// holdWriteConnection) while it runs, so no write transaction of the write
+// pool is open when it asks SQLite for the writer lock. It issues no statement
+// on that connection, but writes wait for the attempt to finish: briefly when
+// it is busy, and for the frame copy and database fsync when it succeeds.
 func checkpointWAL(
 	databaseURI string,
+	writeDB *sql.DB,
 	logger *slog.Logger,
 ) func(context.Context) error {
 	return checkpointWALEvery(
 		checkpointTruncateEvery,
-		checkpointWALRunner(databaseURI, logger),
+		checkpointWALRunnerHoldingWriter(databaseURI, writeDB, logger),
 	)
 }
 
@@ -410,9 +418,25 @@ func passiveCheckpointWAL(
 }
 
 // checkpointWALRunner returns a checkpointTick run against a dedicated
-// connection opened for the call.
+// connection opened for the call, with no claim on the write connection.
 func checkpointWALRunner(
 	databaseURI string,
+	logger *slog.Logger,
+) func(context.Context, bool) error {
+	return checkpointWALRunnerHoldingWriter(databaseURI, nil, logger)
+}
+
+// checkpointWALRunnerHoldingWriter is checkpointWALRunner whose TRUNCATE
+// attempt holds writeDB's connection when writeDB is not nil.
+//
+// TRUNCATE needs an instant with no write transaction open, and the catch-up
+// writer runs one write transaction after another while a planner-statistics
+// ANALYZE holds the connection for minutes, so an attempt that merely tries
+// finds the writer lock held at every tick and the WAL is never reset. Holding
+// the connection queues the attempt ahead of the writer's next transaction.
+func checkpointWALRunnerHoldingWriter(
+	databaseURI string,
+	writeDB *sql.DB,
 	logger *slog.Logger,
 ) func(context.Context, bool) error {
 	return func(ctx context.Context, truncate bool) error {
@@ -429,6 +453,13 @@ func checkpointWALRunner(
 			logger,
 			truncate,
 			func(ctx context.Context, mode string) (int, int, int, error) {
+				if mode == "TRUNCATE" && writeDB != nil {
+					release, err := holdWriteConnection(ctx, writeDB)
+					if err != nil {
+						return 0, 0, 0, err
+					}
+					defer release()
+				}
 				var busy, walLog, checkpointed int
 				row := db.QueryRowContext(
 					ctx,
@@ -441,6 +472,22 @@ func checkpointWALRunner(
 			},
 		)
 	}
+}
+
+// holdWriteConnection takes writeDB's only connection and returns the
+// function that gives it back. Once the holder is queued, every release hands
+// the connection to a randomly chosen waiter, so the holder is granted after a
+// few transactions rather than never, and no transaction is open on the
+// connection while it holds it.
+func holdWriteConnection(
+	ctx context.Context,
+	writeDB *sql.DB,
+) (func(), error) {
+	conn, err := writeDB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("hold write connection: %w", err)
+	}
+	return func() { _ = conn.Close() }, nil
 }
 
 // checkpointWALEvery returns a callback that calls run on every invocation,
@@ -793,7 +840,7 @@ func openSQLStoreWithDialect(
 		if checkpointLogger == nil {
 			checkpointLogger = slog.Default()
 		}
-		checkpoint = checkpointWAL(databaseURI, checkpointLogger)
+		checkpoint = checkpointWAL(databaseURI, writeDB, checkpointLogger)
 		bulkCheckpoint = passiveCheckpointWAL(databaseURI, checkpointLogger)
 		backupTo = func(ctx context.Context, dstPath string) error {
 			return backupSQLite(ctx, databasePath, dataDir, dstPath)
