@@ -88,6 +88,11 @@ VALUES ('alonzo_pparams_unit', 'word-v1', 0, 0)`)
 
 func datumProfileStatement(statement string) bool {
 	lower := strings.TrimSpace(strings.ToLower(statement))
+	// The full schema drops this index in a later migration as redundant with
+	// the unique index behind uni_datum_hash, so the profile never creates it.
+	if strings.Contains(lower, "idx_datum_hash") {
+		return false
+	}
 	for _, table := range datumProfileTables {
 		for _, token := range []string{
 			"`" + table + "`",

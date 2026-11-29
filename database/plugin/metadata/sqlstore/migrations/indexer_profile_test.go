@@ -37,6 +37,9 @@ func TestDatumIndexerProfileRegistryIsRestricted(t *testing.T) {
 			for _, table := range datumProfileTables {
 				require.Contains(t, statements, table)
 			}
+			// The unique index behind uni_datum_hash serves every lookup,
+			// so the redundant index the full schema drops is never created.
+			require.NotContains(t, statements, "idx_datum_hash")
 			for _, table := range []string{
 				"address_transaction", "transaction", "utxo",
 			} {
