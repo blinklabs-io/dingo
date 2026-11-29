@@ -235,6 +235,54 @@ func TestNativeAdmissionRetryKeepsOriginalInsertion(t *testing.T) {
 	}
 }
 
+func TestNativeDuplicateDoesNotIdentifyAnotherInsertion(t *testing.T) {
+	// Not t.Parallel: replaces process-global tracing state.
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	pool := newIndexTestPool(t, newMockValidator(), false, nil)
+	parent, child, parentHash, childHash := getDependentTestTxBytes(t)
+	group := tracing.BeginAdmissionGroup("tx-submission", "test-peer", 42, 51,
+		[]string{parentHash, childHash, parentHash})
+	defer group.Finish()
+	for i, tx := range [][]byte{parent, child, parent} {
+		hash := parentHash
+		if i == 1 {
+			hash = childHash
+		}
+		ctx, submission := group.Submission(t.Context(), hash)
+		require.NoError(
+			t,
+			pool.AddTransaction(ctx, uint(conway.EraIdConway), tx),
+		)
+		submission.Finish("")
+	}
+	group.Finish()
+	attempts := admissionSpans(recorder.Ended(), "tx.admission.attempt")
+	mutations := admissionSpans(recorder.Ended(), "mempool.mutation")
+	require.Len(t, attempts, 3)
+	require.Len(t, mutations, 2)
+	for i := range 2 {
+		require.Equal(
+			t,
+			mutationAttribute(t, mutations[i], "mempool.mutation.sequence"),
+			mutationAttribute(t, attempts[i], "mempool.mutation.sequence"),
+		)
+	}
+	require.Equal(
+		t,
+		"duplicate",
+		mutationAttribute(t, attempts[2], "admission.outcome").AsString(),
+	)
+	for _, attr := range attempts[2].Attributes() {
+		require.NotEqual(
+			t,
+			"mempool.mutation.sequence",
+			string(attr.Key),
+			"a duplicate has no mutation and must not identify another transaction's insertion",
+		)
+	}
+}
+
 func TestNativeAdmissionSeparatesFailures(t *testing.T) {
 	// Not t.Parallel: replaces process-global tracing state.
 	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})

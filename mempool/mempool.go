@@ -2505,7 +2505,7 @@ func (m *Mempool) addTransactionAttempt(
 				"duplicate",
 				txHash,
 				m.observationID,
-				m.observationSeq,
+				0,
 			)
 			m.Unlock()
 			m.logger.Debug(

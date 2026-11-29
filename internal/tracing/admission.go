@@ -420,7 +420,7 @@ func (a *AdmissionAttempt) attrs() []attribute.KeyValue {
 	if a.call != nil {
 		call = a.call.id
 	}
-	return append(
+	attrs := append(
 		a.submission.group.attrs(),
 		Unsigned("admission.submission", a.submission.id),
 		Unsigned("admission.call", call),
@@ -434,8 +434,11 @@ func (a *AdmissionAttempt) attrs() []attribute.KeyValue {
 			a.effect,
 		),
 		Unsigned("mempool.id", a.pool),
-		Unsigned("mempool.mutation.sequence", a.mutation),
 	)
+	if a.mutation != 0 {
+		attrs = append(attrs, Unsigned("mempool.mutation.sequence", a.mutation))
+	}
+	return attrs
 }
 
 // Finish records the call status separately from its actual pool effect.
