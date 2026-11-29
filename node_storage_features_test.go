@@ -339,6 +339,78 @@ func TestTransactionHistoryBackfillStartsAfterExpiredBlocks(t *testing.T) {
 	require.Equal(t, blocks[1].SlotNumber(), progress.Floor)
 }
 
+func TestTransactionHistoryBackfillSkipsRepeatedLeiosClosureTransactions(
+	t *testing.T,
+) {
+	t.Parallel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scenario, err := leiosclosurefixture.New()
+	require.NoError(t, err)
+	db, err := dbtest.NewDatabase(
+		t,
+		&database.Config{DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	scenario.StoreChain(t, db)
+	bus := event.NewEventBus(nil, logger)
+	t.Cleanup(bus.Stop)
+	cm, err := chain.NewManager(t.Context(), db, bus)
+	require.NoError(t, err)
+	set := livesettest.OpenLedgerDB(t, db)
+	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
+		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
+		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+
+	firstPoint := ocommon.NewPoint(
+		leiosclosurefixture.AnnouncingSlot-1,
+		bytes.Repeat([]byte{0x41}, 32),
+	)
+	firstEntries, err := ledger.TxIndexEntriesForBlock(
+		firstPoint,
+		scenario.Txs,
+	)
+	require.NoError(t, err)
+	require.Len(t, firstEntries, 2)
+	require.NoError(t, set.ApplyLedgerChanges(
+		&firstPoint,
+		ledger.LedgerChanges{TxIndex: firstEntries[:1]},
+	))
+	certifyingPoint := ocommon.NewPoint(
+		scenario.Certifying.SlotNumber(),
+		scenario.Certifying.Hash().Bytes(),
+	)
+	ls.SetTipForTesting(ochainsync.Tip{
+		Point:       certifyingPoint,
+		BlockNumber: scenario.Certifying.BlockNumber(),
+	})
+
+	n := &Node{db: db, utxoSet: set, ledgerState: ls}
+	n.config.logger = logger
+	worker := &storageFeatureBackfill{node: n}
+	require.NoError(t, worker.backfillTransactions(t.Context()))
+
+	repeated, err := set.TxIndexEntry(firstEntries[0].Hash)
+	require.NoError(t, err)
+	require.NotNil(t, repeated)
+	require.Equal(t, firstPoint.Slot, repeated.Slot)
+	require.Equal(t, firstPoint.Hash, repeated.BlockHash)
+
+	newEntry, err := set.TxIndexEntry(firstEntries[1].Hash)
+	require.NoError(t, err)
+	require.NotNil(t, newEntry)
+	require.Equal(t, certifyingPoint.Slot, newEntry.Slot)
+	require.Equal(t, certifyingPoint.Hash, newEntry.BlockHash)
+	require.Equal(t, firstEntries[1].BlockIndex, newEntry.BlockIndex)
+	progress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.NotNil(t, progress)
+	require.True(t, progress.Complete)
+	require.Equal(t, scenario.Certifying.Hash().Bytes(), progress.Lineage.Hash)
+}
+
 func TestTransactionHistoryBackfillFinishesEmptyResetProgress(t *testing.T) {
 	t.Parallel()
 	db, err := dbtest.NewDatabase(

@@ -804,6 +804,10 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 	if err != nil {
 		return false, err
 	}
+	entries, err = m.unindexedTxBackfillEntries(ctx, entries)
+	if err != nil {
+		return false, err
+	}
 	*blocksScanned++
 	*transactionsIndexed += uint64(len(entries))
 	if !*floorSet {
@@ -824,6 +828,45 @@ func (m *storageFeatureBackfill) backfillTransactionStep(
 		return false, err
 	}
 	return false, nil
+}
+
+// unindexedTxBackfillEntries keeps the first occurrence of each transaction
+// hash that the LedgerDB has not already indexed. A Leios closure may repeat a
+// transaction from an earlier closure; live apply records its effects once, so
+// historical reconstruction must preserve the first recorded location too.
+func (m *storageFeatureBackfill) unindexedTxBackfillEntries(
+	ctx context.Context,
+	entries []ledger.TxIndexEntry,
+) ([]ledger.TxIndexEntry, error) {
+	hashes := make([][]byte, 0, len(entries))
+	for _, entry := range entries {
+		hashes = append(hashes, entry.Hash)
+	}
+	indexed, err := m.node.ledgerState.ExistingTransactionHashes(ctx, hashes)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"read transaction index during backfill: %w",
+			err,
+		)
+	}
+	existing := make(map[string]struct{}, len(indexed))
+	for _, hash := range indexed {
+		existing[string(hash)] = struct{}{}
+	}
+	ret := make([]ledger.TxIndexEntry, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		key := string(entry.Hash)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if _, ok := existing[key]; ok {
+			continue
+		}
+		ret = append(ret, entry)
+	}
+	return ret, nil
 }
 
 func (m *storageFeatureBackfill) finishTransactionBackfill(

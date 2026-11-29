@@ -4981,9 +4981,10 @@ datum rows and feature progress before the canonical retained range is indexed
 again.
 
 `tx_history_backfill` adds transaction locations for retained pre-anchor
-blocks to the LedgerDB `3` family. Each batch merges rows without replacing an
-identical live-ledger row and refuses a hash that already names another
-location. The rows do not enter the rollback journal. The version-one progress
+blocks to the LedgerDB `3` family. Each batch skips hashes already indexed by
+live ledger application, including a transaction repeated by a later Leios
+closure, and keeps the first occurrence of a hash within the batch. The rows do
+not enter the rollback journal. The version-one progress
 record stores the next block ID, earliest covered slot, completion flag, and
 last block ID/slot/hash. Rows and progress commit in one Badger transaction.
 If that lineage no longer exists, or history expiry advances the retained
