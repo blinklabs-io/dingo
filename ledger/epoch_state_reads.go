@@ -131,16 +131,23 @@ func epochStateOpsOf(batch *utxoSetBatch) epochStateOps {
 	}
 }
 
-// stagedEpochStateOps returns the epoch state changes of the batches txn
-// sees, in staging order. The caller holds utxoSetApplyMu for reading.
-func (ls *LedgerState) stagedEpochStateOps(txn ledgerdb.Txn) []epochStateOps {
+// stagedBatchesSeenBy returns the batches txn sees, oldest first: its own
+// batch and the committed batches not yet applied, or its pin's batches. The
+// caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) stagedBatchesSeenBy(txn ledgerdb.Txn) []*utxoSetBatch {
 	var own *utxoSetBatch
 	if txn != nil {
 		ls.utxoSetMu.Lock()
 		own = ls.utxoSetBatches[txn]
 		ls.utxoSetMu.Unlock()
 	}
-	batches := ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own)
+	return ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own)
+}
+
+// stagedEpochStateOps returns the epoch state changes of the batches txn
+// sees, in staging order. The caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) stagedEpochStateOps(txn ledgerdb.Txn) []epochStateOps {
+	batches := ls.stagedBatchesSeenBy(txn)
 	ls.utxoSetMu.Lock()
 	defer ls.utxoSetMu.Unlock()
 	ops := make([]epochStateOps, 0, len(batches))
