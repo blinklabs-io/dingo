@@ -205,11 +205,6 @@ var Manifest = []Index{
 		Notes:   "Holders and UTxOs of one asset", Critical: true,
 	},
 	{
-		Name: "idx_pool_opcert_sequence_slot", Table: "pool_opcert_sequence",
-		Columns: []string{"slot"},
-		Notes:   "Operational-certificate rollback range", Critical: true,
-	},
-	{
 		Name: "idx_pool_opcert_sequence_pool_sequence", Table: "pool_opcert_sequence",
 		Columns: []string{"pool_key_hash", "sequence"},
 		Notes:   "Latest operational-certificate counter lookup", Critical: true,
@@ -391,6 +386,16 @@ var Retained = []Index{
 		Table:   "applied_transaction",
 		Columns: []string{"slot"},
 		Notes:   "Epoch fee sum by slot range and rollback range scan",
+	},
+	// The epoch engine counts an epoch's blocks per pool by slot range at
+	// every reward-update boundary of a replay, one row per block. Without
+	// this index each boundary scans all of pool_opcert_sequence. Slots only
+	// grow, so a new row lands at the end of the index.
+	{
+		Name:    "idx_pool_opcert_sequence_slot",
+		Table:   "pool_opcert_sequence",
+		Columns: []string{"slot"},
+		Notes:   "Epoch block count by slot range and rollback range scan",
 	},
 	// SetTransaction clears these tables by transaction_id on each write, so
 	// their lookup indexes must remain resident while API backfill grows them.

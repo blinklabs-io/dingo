@@ -5580,6 +5580,9 @@ without it those refreshes scan the growing UTxO table.
 `idx_applied_transaction_slot` remains resident too: the epoch engine sums an
 epoch's fees by slot range at each boundary of an IndexerDB replay, and its
 slot-ordered keys append, so it costs no random page writes.
+`idx_pool_opcert_sequence_slot` stays resident for the same reason: the epoch
+engine counts an epoch's blocks per pool by slot range at each reward-update
+boundary.
 
 On the batched path (`SetTransactionBatched` and
 `SetTransactionBatchedHistorical`, used by API backfill), replay cleanup deletes
