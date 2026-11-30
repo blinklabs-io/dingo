@@ -12,19 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !antithesis
-
-package antithesis_test
+package testutil
 
 import (
 	"testing"
 
-	"github.com/blinklabs-io/dingo/internal/antithesis"
+	"github.com/stretchr/testify/require"
 )
 
-func TestEnabledIsFalseWithoutTag(t *testing.T) {
+// TestExecTransactionInsertRejectsLiteralBlockHash pins that a block hash
+// written as a SQL literal is refused: the row stores the block's
+// block_identity id, which only a bound hash can be resolved to, and copying
+// the literal into block_id would leave a blob no read resolves.
+func TestExecTransactionInsertRejectsLiteralBlockHash(t *testing.T) {
 	t.Parallel()
-	if antithesis.Enabled {
-		t.Fatal("Enabled must be false without the antithesis build tag")
-	}
+	_, err := ExecTransactionInsert(nil,
+		`INSERT INTO "transaction" (hash, block_hash, slot)
+VALUES (zeroblob(32), zeroblob(32), 1)`,
+	)
+	require.ErrorContains(t, err, "block_hash")
 }

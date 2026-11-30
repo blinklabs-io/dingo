@@ -32,6 +32,8 @@ import (
 // makes the same decision for the same block, which is what lets their spans
 // join one trace.
 type Config struct {
+	// Complete retains every stage during catch-up as well as near the tip.
+	Complete bool
 	// SampleRatio is the fraction of blocks traced, from 0 to 1, decided on
 	// the block's hash-derived trace ID exactly as the SDK's
 	// TraceIDRatioBased sampler decides on a trace ID.
@@ -42,10 +44,14 @@ type Config struct {
 }
 
 type blockConfig struct {
-	cfg        Config
-	ratioBound uint64
-	all        bool
-	pools      map[[28]byte]struct{}
+	cfg           Config
+	ratioBound    uint64
+	all           bool
+	pools         map[[28]byte]struct{}
+	sessions      sync.Map
+	nextSession   atomic.Uint64
+	nextOperation atomic.Uint64
+	incomplete    atomic.Uint64
 }
 
 var (
@@ -64,10 +70,11 @@ const forcedSetSize = 4096
 func Configure(cfg Config) {
 	bc := &blockConfig{
 		cfg: Config{
+			Complete:          cfg.Complete,
 			SampleRatio:       cfg.SampleRatio,
 			AlwaysSamplePools: slices.Clone(cfg.AlwaysSamplePools),
 		},
-		all:   cfg.SampleRatio >= 1,
+		all:   cfg.Complete || cfg.SampleRatio >= 1,
 		pools: make(map[[28]byte]struct{}, len(cfg.AlwaysSamplePools)),
 	}
 	if cfg.SampleRatio > 0 && !bc.all {
@@ -86,6 +93,12 @@ func Enabled() bool {
 	return state.Load() != nil
 }
 
+// Complete reports whether unsampled lifecycle observations are enabled.
+func Complete() bool {
+	bc := state.Load()
+	return bc != nil && bc.cfg.Complete
+}
+
 // Disable turns block tracing off again; StartBlock and StartTx return
 // non-recording spans until the next Configure.
 func Disable() {
@@ -102,6 +115,7 @@ func CurrentConfig() Config {
 		return Config{}
 	}
 	return Config{
+		Complete:          bc.cfg.Complete,
 		SampleRatio:       bc.cfg.SampleRatio,
 		AlwaysSamplePools: slices.Clone(bc.cfg.AlwaysSamplePools),
 	}
@@ -214,7 +228,7 @@ func StartBlock(
 	opts ...trace.SpanStartOption,
 ) (context.Context, trace.Span) {
 	bc := state.Load()
-	if bc == nil || (!stage.core() && !nearTip.Load()) ||
+	if bc == nil || (!bc.cfg.Complete && !stage.core() && !nearTip.Load()) ||
 		!bc.sampled(hash, issuerKeyHash) {
 		return ctx, trace.SpanFromContext(context.Background())
 	}
@@ -233,7 +247,7 @@ func StartHeader(
 	opts ...trace.SpanStartOption,
 ) (context.Context, trace.Span) {
 	bc := state.Load()
-	if bc == nil || (!stage.core() && !nearTip.Load()) {
+	if bc == nil || (!bc.cfg.Complete && !stage.core() && !nearTip.Load()) {
 		return ctx, trace.SpanFromContext(context.Background())
 	}
 	hash := h.Hash().Bytes()

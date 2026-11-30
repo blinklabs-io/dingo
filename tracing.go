@@ -21,10 +21,13 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"sync"
 
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/internal/version"
+	"github.com/blinklabs-io/gouroboros/muxer"
+	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -54,14 +57,6 @@ func (n *Node) warnIfTracingMisconfigured() {
 }
 
 func (n *Node) setupTracing(ctx context.Context) error {
-	// Set up propagator.
-	otel.SetTextMapPropagator(
-		propagation.NewCompositeTextMapPropagator(
-			propagation.TraceContext{},
-			propagation.Baggage{},
-		),
-	)
-
 	pools := make([][28]byte, 0, len(n.config.tracingAlwaysSamplePools))
 	for _, p := range n.config.tracingAlwaysSamplePools {
 		pool, err := internalconfig.ParsePoolKeyHash(p)
@@ -70,8 +65,20 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		}
 		pools = append(pools, pool)
 	}
+	if n.config.tracingComplete {
+		capacity := n.config.cfg.TracingTransportCapacity
+		var err error
+		n.requestWriteRecorder, err = muxer.NewWriteRecorder(capacity)
+		if err != nil {
+			return fmt.Errorf("tracing transport capacity: %w", err)
+		}
+		n.bodyReceiveRecorder, err = blockfetch.NewReceiveRecorder(capacity)
+		if err != nil {
+			return fmt.Errorf("tracing receive capacity: %w", err)
+		}
+	}
 	traceExporter, err := n.traceExporter(ctx)
-	if errors.Is(err, errAutoexportFailed) {
+	if errors.Is(err, errAutoexportFailed) && !n.config.tracingComplete {
 		// Only the standard OTEL_* variables chose this exporter; a typo
 		// there must not stop the node, so tracing stays off instead.
 		n.config.logger.Warn(
@@ -86,16 +93,67 @@ func (n *Node) setupTracing(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if n.config.tracingComplete &&
+		autoexport.IsNoneSpanExporter(traceExporter) {
+		return errors.New(
+			"complete tracing requires a span exporter that produces output",
+		)
+	}
 	res, err := n.telemetryResource(ctx)
 	if err != nil {
-		return err
+		return errors.Join(err, traceExporter.Shutdown(ctx))
 	}
-	tracerProvider := newTracerProvider(
-		traceExporter,
-		res,
-		n.config.tracingSampleRatio,
-	)
-	n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
+	var tracerProvider *trace.TracerProvider
+	if n.config.tracingComplete {
+		completion := tracing.NewCompletion(traceExporter)
+		tracerProvider = trace.NewTracerProvider(
+			trace.WithSpanProcessor(completion),
+			trace.WithResource(res),
+			trace.WithSampler(trace.AlwaysSample()),
+			trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
+		)
+		n.shutdownFuncs = append(
+			n.shutdownFuncs,
+			func(ctx context.Context) error {
+				replay := trace.NewTracerProvider(
+					trace.WithSpanProcessor(completion.ReplayProcessor(ctx)),
+					trace.WithResource(res),
+					trace.WithSampler(trace.AlwaysSample()),
+					trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
+				)
+				transportErr := errors.Join(
+					traceRequestWrites(
+						ctx,
+						n.requestWriteRecorder,
+						replay,
+					),
+					traceBodyReceives(
+						ctx,
+						n.bodyReceiveRecorder,
+						replay,
+					),
+				)
+				transportErr = errors.Join(transportErr, replay.Shutdown(ctx))
+				if transportErr != nil {
+					completion.Invalidate()
+				}
+				return errors.Join(
+					transportErr,
+					completion.Finalize(ctx, tracerProvider),
+				)
+			},
+		)
+	} else {
+		tracerProvider = newTracerProvider(
+			traceExporter,
+			res,
+			n.config.tracingSampleRatio,
+		)
+		n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
+	}
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{},
+	))
 	otel.SetTracerProvider(tracerProvider)
 	logger := n.config.logger
 	otel.SetErrorHandler(
@@ -110,6 +168,7 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		),
 	)
 	tracing.Configure(tracing.Config{
+		Complete:          n.config.tracingComplete,
 		SampleRatio:       n.config.tracingSampleRatio,
 		AlwaysSamplePools: pools,
 	})
@@ -268,7 +327,7 @@ func otlpTracesURL(endpoint string) (string, error) {
 // SetupStandaloneTracing installs tracing from cfg for work that runs before
 // or without a Node, such as a Mithril bootstrap ahead of serving. It
 // returns the function that flushes and removes it again; when cfg does not
-// enable tracing, both are no-ops.
+// enable tracing, both are no-ops. Cleanup is safe to call more than once.
 func SetupStandaloneTracing(
 	ctx context.Context,
 	cfg Config,
@@ -285,8 +344,8 @@ func SetupStandaloneTracing(
 	if err := n.setupTracing(ctx); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context) error {
-		tracing.Disable()
+	shutdown := func(ctx context.Context) error {
+		defer tracing.Disable()
 		defer func() {
 			otel.SetTextMapPropagator(previousPropagator)
 			// A provider that was never configured forwards to the one
@@ -302,5 +361,11 @@ func SetupStandaloneTracing(
 			errs = errors.Join(errs, shutdown(ctx))
 		}
 		return errs
+	}
+	var once sync.Once
+	var shutdownErr error
+	return func(ctx context.Context) error {
+		once.Do(func() { shutdownErr = shutdown(ctx) })
+		return shutdownErr
 	}, nil
 }

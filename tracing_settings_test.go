@@ -202,3 +202,56 @@ func TestStandaloneTracingOffIsNoop(t *testing.T) {
 	require.NoError(t, shutdown(context.Background()))
 	require.Same(t, previous, otel.GetTracerProvider())
 }
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestStandaloneCompleteTracingPreservesRecordingFailures(t *testing.T) {
+	server := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	)
+	t.Cleanup(server.Close)
+	stop, err := SetupStandaloneTracing(t.Context(), NewConfig(
+		WithTracingComplete(true), WithTracingEndpoint(server.URL)))
+	require.NoError(t, err)
+	tracing.MarkIncomplete()
+	require.ErrorContains(t, stop(t.Context()), "incomplete trace recording")
+	require.False(t, tracing.Enabled())
+}
+
+// Not t.Parallel: setupTracing replaces process-wide OpenTelemetry state.
+func TestCompleteTracingWiresNativeRecorders(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		otel.SetTextMapPropagator(previousPropagator)
+		tracing.Disable()
+	})
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
+		),
+	)
+	t.Cleanup(server.Close)
+	n := &Node{
+		config: NewConfig(
+			WithTracingComplete(true),
+			WithTracingSampleRatio(0),
+			WithTracingEndpoint(server.URL),
+		),
+	}
+	require.Zero(t, n.config.TracingSampleRatio())
+	require.NoError(t, n.setupTracing(t.Context()))
+	_, span := otel.Tracer("test").Start(t.Context(), "complete.zero_ratio")
+	require.True(t, span.IsRecording())
+	span.End()
+	require.NotNil(t, n.requestWriteRecorder)
+	require.NotNil(t, n.bodyReceiveRecorder)
+	cfg := n.newOuroborosConfig(false, 0, 0)
+	require.Same(t, n.requestWriteRecorder, cfg.RequestWriteRecorder)
+	require.Same(t, n.bodyReceiveRecorder, cfg.BodyReceiveRecorder)
+	for _, stop := range n.shutdownFuncs {
+		require.NoError(t, stop(t.Context()))
+	}
+}

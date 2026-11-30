@@ -79,6 +79,7 @@ import (
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/muxer"
+	oblockfetch "github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	okeepalive "github.com/blinklabs-io/gouroboros/protocol/keepalive"
@@ -225,9 +226,11 @@ type Node struct {
 	scheduleComputeGate chan struct{}
 	// leaderSchedulerRef mirrors leaderElection for readers outside the
 	// node lifecycle goroutine, such as the ledger rollback callback.
-	leaderSchedulerRef atomic.Pointer[leaderSchedulerRef]
-	rtsMetrics         *rtsMetrics
-	shutdownFuncs      []func(context.Context) error
+	leaderSchedulerRef   atomic.Pointer[leaderSchedulerRef]
+	rtsMetrics           *rtsMetrics
+	shutdownFuncs        []func(context.Context) error
+	requestWriteRecorder *muxer.WriteRecorder
+	bodyReceiveRecorder  *oblockfetch.ReceiveRecorder
 	// promGatherer reads the registry the node's metrics live in. The
 	// configured registerer is wrapped before use, and the wrappers hide
 	// the Gatherer, so it is kept from before the wrap.
@@ -730,6 +733,8 @@ func (n *Node) newOuroborosConfig(
 ) ouroborosPkg.OuroborosConfig {
 	return ouroborosPkg.OuroborosConfig{
 		Logger:                         n.config.logger,
+		RequestWriteRecorder:           n.requestWriteRecorder,
+		BodyReceiveRecorder:            n.bodyReceiveRecorder,
 		EventBus:                       n.eventBus,
 		ConnManager:                    n.connManager,
 		LedgerState:                    n.ledgerState,
