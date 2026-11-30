@@ -205,11 +205,13 @@ func TestBlockTransactionsReportsUnavailableClosure(t *testing.T) {
 // An applied certifying block whose endorser-block manifest is not stored
 // still has the transaction list the ledger recorded as its offset backing.
 // The block's transactions come from that list rather than failing as
-// unavailable, and a list that does not decode is corruption, not absence.
+// unavailable, and a list that does not decode, as a list or as one of its
+// transactions, is corruption, not absence.
 func TestBlockTransactionsServesAppliedClosureWithoutManifest(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		txs     func(*leiosCertApplyFixture) []cbor.RawMessage
+		backing []byte
 		wantErr bool
 	}{
 		"applied list": {
@@ -217,10 +219,14 @@ func TestBlockTransactionsServesAppliedClosureWithoutManifest(t *testing.T) {
 				return f.ebTxs
 			},
 		},
-		"undecodable list": {
+		"undecodable transaction": {
 			txs: func(*leiosCertApplyFixture) []cbor.RawMessage {
 				return []cbor.RawMessage{{0x80}}
 			},
+			wantErr: true,
+		},
+		"undecodable list": {
+			backing: []byte{0x82, 0x40},
 			wantErr: true,
 		},
 	} {
@@ -230,12 +236,16 @@ func TestBlockTransactionsServesAppliedClosureWithoutManifest(t *testing.T) {
 			f.ebHash = testLeiosManifest(f).Hash()
 			parent := f.announce()
 			certifier, _, _ := f.certifyingChild(parent)
-			backing, err := database.LeiosEndorserBacking(tc.txs(f))
-			require.NoError(t, err)
+			backing := tc.backing
+			if backing == nil {
+				var err error
+				backing, err = database.LeiosEndorserBacking(tc.txs(f))
+				require.NoError(t, err)
+			}
 			require.NoError(t, f.db.PutLeiosTransactionBacking(
 				parent.SlotNumber(), f.ebHash.Bytes(), backing,
 			))
-			_, err = f.db.GetLeiosEBManifest(
+			_, err := f.db.GetLeiosEBManifest(
 				f.ebHash.Bytes(), parent.SlotNumber(),
 			)
 			require.ErrorIs(t, err, types.ErrBlobKeyNotFound)

@@ -600,3 +600,160 @@ func TestRepairPendingLeiosPinsRotatesPastUnavailablePins(t *testing.T) {
 		)
 	}
 }
+
+// addBlock builds a ranking block on prev at slot and adds it to the primary
+// chain.
+func (p *leiosPinChain) addBlock(
+	number, slot uint64,
+	prev *dijkstra.DijkstraBlock,
+	certified, announce bool,
+) *dijkstra.DijkstraBlock {
+	p.t.Helper()
+	block, _ := p.block(number, slot, prev.Hash().Bytes(), certified, announce)
+	withHeaderHash(p.t, block)
+	require.NoError(p.t, p.ls.chain.AddBlock(p.t.Context(), block, nil))
+	return block
+}
+
+// expire tombstones block's CBOR as history expiry does, keeping its
+// metadata and index entries.
+func (p *leiosPinChain) expire(block *dijkstra.DijkstraBlock) {
+	p.t.Helper()
+	txn := p.db.BlobTxn(true)
+	require.NoError(p.t, txn.Do(func(txn *database.Txn) error {
+		return p.db.Blob().TombstoneBlock(
+			txn.Blob(), block.SlotNumber(), block.Hash().Bytes(),
+		)
+	}))
+}
+
+// History expiry removes the CBOR of blocks below its window, so the pin walk
+// cannot resolve certifications there. Neither reconcile nor the walk may
+// fail on such a block: a failed pass stalls pinning and collection for good.
+// Each starts at the oldest block whose certification can still be resolved.
+func TestAdvanceLeiosPinsStartsAtRetainedHistory(t *testing.T) {
+	t.Parallel()
+	offChain := func(slot uint64) leiosdb.Ref {
+		return leiosdb.Ref{Slot: slot, Hash: bytes.Repeat([]byte{0xBB}, 32)}
+	}
+	for name, tc := range map[string]struct {
+		// setup expires blocks, sets the watermark and returns the immutable
+		// block, which the watermark must reach.
+		setup func(*leiosPinChain, *dijkstra.DijkstraBlock) *dijkstra.DijkstraBlock
+	}{
+		"parent of the immutable block expired, off-chain watermark": {
+			setup: func(
+				p *leiosPinChain, child *dijkstra.DijkstraBlock,
+			) *dijkstra.DijkstraBlock {
+				p.expire(p.certifier)
+				require.NoError(t, p.store.AdvancePinnedThrough(
+					offChain(child.SlotNumber()+3),
+				))
+				return child
+			},
+		},
+		"announcer of the immutable certification expired, off-chain watermark": {
+			setup: func(
+				p *leiosPinChain, child *dijkstra.DijkstraBlock,
+			) *dijkstra.DijkstraBlock {
+				p.expire(p.parent)
+				require.NoError(t, p.store.AdvancePinnedThrough(
+					offChain(child.SlotNumber()+3),
+				))
+				return p.certifier
+			},
+		},
+		"off-chain watermark below the retained history": {
+			setup: func(
+				p *leiosPinChain, child *dijkstra.DijkstraBlock,
+			) *dijkstra.DijkstraBlock {
+				p.expire(p.parent)
+				require.NoError(t, p.store.AdvancePinnedThrough(
+					offChain(p.parent.SlotNumber()-1),
+				))
+				return child
+			},
+		},
+		"on-chain watermark in expired history": {
+			setup: func(
+				p *leiosPinChain, child *dijkstra.DijkstraBlock,
+			) *dijkstra.DijkstraBlock {
+				p.expire(p.parent)
+				require.NoError(t, p.store.AdvancePinnedThrough(leiosdb.Ref{
+					Slot: p.parent.SlotNumber(),
+					Hash: p.parent.Hash().Bytes(),
+				}))
+				return child
+			},
+		},
+		"no watermark, chain beginning expired": {
+			setup: func(
+				p *leiosPinChain, child *dijkstra.DijkstraBlock,
+			) *dijkstra.DijkstraBlock {
+				p.expire(p.parent)
+				return child
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newLeiosPinChain(t, true)
+			child := p.addBlock(
+				3, p.certifier.SlotNumber()+1, p.certifier, false, false,
+			)
+			immutable := tc.setup(p, child)
+			p.immutableAt(immutable)
+
+			require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
+
+			wm, err := p.store.Watermarks()
+			require.NoError(t, err)
+			require.True(t, wm.PinnedThroughSet)
+			require.Equal(t, immutable.SlotNumber(), wm.PinnedThrough.Slot)
+			require.Equal(t, immutable.Hash().Bytes(), wm.PinnedThrough.Hash)
+		})
+	}
+}
+
+// A pin is keyed by the endorser block alone, and another fork can announce
+// the same endorser block at the same slot. A pin whose certifier is not a
+// child of the current chain's announcer was made by a walk along that other
+// fork, so it says nothing about the current chain's earlier certifications:
+// reconcile must not stop there and leave one of those unpinned.
+func TestAdvanceLeiosPinsReconcileIgnoresPinOfAnotherAnnouncer(t *testing.T) {
+	t.Parallel()
+	p := newLeiosPinChain(t, true)
+	firstEB := p.ebRef()
+	p.ebHash = lcommon.NewBlake2b256(leiosTestHash(0xEC))
+	announcer := p.addBlock(
+		3, p.certifier.SlotNumber()+1, p.certifier, false, true,
+	)
+	certifier := p.addBlock(
+		4, announcer.SlotNumber()+1, announcer, true, false,
+	)
+	secondEB := leiosdb.Ref{
+		Slot: announcer.SlotNumber(), Hash: p.ebHash.Bytes(),
+	}
+	forkCertifier := leiosdb.Ref{
+		Slot: certifier.SlotNumber() + 3,
+		Hash: bytes.Repeat([]byte{0xBB}, 32),
+	}
+	_, err := p.store.Pin(secondEB, forkCertifier)
+	require.NoError(t, err)
+	require.NoError(t, p.store.AdvancePinnedThrough(forkCertifier))
+	p.immutableAt(certifier)
+
+	require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
+
+	for _, eb := range []leiosdb.Ref{firstEB, secondEB} {
+		pinned, err := p.store.IsPinned(eb)
+		require.NoError(t, err)
+		require.True(t, pinned, "certification at slot %d is pinned", eb.Slot)
+	}
+	pinnedBy, _, err := p.store.PinCertifier(secondEB)
+	require.NoError(t, err)
+	require.Equal(t, certifier.Hash().Bytes(), pinnedBy.Hash)
+	wm, err := p.store.Watermarks()
+	require.NoError(t, err)
+	require.Equal(t, certifier.Hash().Bytes(), wm.PinnedThrough.Hash)
+}

@@ -363,8 +363,9 @@ func certifiedEndorserBlockRef(
 // only after it validated the closure against its manifest, so that record is
 // the applied closure itself. Without it the result is cause: there is nothing
 // else to serve whole transactions from, and an unapplied block must stay
-// retryable. A stored list that does not decode is corruption and is reported
-// as such, never as unavailable.
+// retryable. Only a missing list is unavailable: a stored list that does not
+// decode is corruption, and any other read failure is reported as itself, so
+// neither falls back to a weaker source.
 func (ls *LedgerState) appliedClosureTransactions(
 	ctx context.Context,
 	decoded ledger.Block,
@@ -388,7 +389,8 @@ func (ls *LedgerState) appliedClosureTransactions(
 	}
 	if err != nil {
 		return nil, fmt.Errorf(
-			"%w: read applied endorser-block transactions: %w", cause, err,
+			"read applied endorser-block transactions of %x: %w",
+			ebHash.Bytes(), err,
 		)
 	}
 	ret := make([]lcommon.Transaction, 0, len(raw))

@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -126,6 +127,28 @@ func (ls *LedgerState) AdvanceLeiosPins(ctx context.Context) error {
 		bytes.Equal(wm.PinnedThrough.Hash, immutable.Hash) {
 		return nil
 	}
+	err = ls.walkLeiosPins(ctx, store, wm, immutable)
+	if !errors.Is(err, types.ErrHistoryExpired) {
+		return err
+	}
+	// History expiry removed blocks the walk had still to visit. Their
+	// certifications can no longer be resolved, so the walk resumes at the
+	// oldest block whose certification still can.
+	floor, ferr := ls.leiosPinReconcileTarget(
+		ctx, store, immutable, wm.PinnedThrough.Slot,
+	)
+	if ferr != nil {
+		return fmt.Errorf("advance Leios pins: retained history: %w", ferr)
+	}
+	if floor.Slot <= wm.PinnedThrough.Slot {
+		return err
+	}
+	if err := store.AdvancePinnedThrough(floor); err != nil {
+		return fmt.Errorf("advance Leios pins: %w", err)
+	}
+	if wm, err = store.Watermarks(); err != nil {
+		return fmt.Errorf("advance Leios pins: %w", err)
+	}
 	return ls.walkLeiosPins(ctx, store, wm, immutable)
 }
 
@@ -144,36 +167,54 @@ func isOriginRef(ref leiosdb.Ref) bool {
 // would never pin those, and the collection bound, which follows the pin
 // watermark, would then delete their content.
 //
-// The target is the announcing block of the newest certification at or below
-// the immutable point whose endorser block is pinned: that pin was made by a
-// walk along a chain containing the announcing block, and so every
-// certification before it. Rolling back to the announcer rather than to the
-// certifier lets the walk re-pin it even when the pin named another child of
-// the same announcer. With no such certification the walk restarts from the
-// chain's beginning.
+// The target is found by leiosPinReconcileTarget, at or below the off-chain
+// watermark's slot unless it is the retained-history boundary.
 func (ls *LedgerState) reconcileLeiosPins(
 	ctx context.Context,
 	store leiosdb.Store,
 	through leiosdb.Ref,
 	immutable ocommon.Point,
 ) error {
-	target, err := ls.leiosPinReconcileTarget(ctx, store, immutable)
+	target, err := ls.leiosPinReconcileTarget(
+		ctx, store, immutable, through.Slot,
+	)
 	if err != nil {
 		return err
 	}
-	// RollbackPins only lowers the watermark, so a target above an off-chain
-	// watermark would leave the walk starting from a block the chain rejects.
-	if target.Slot > through.Slot {
-		target = leiosdb.Ref{}
+	if _, err := store.RollbackPins(target); err != nil {
+		return err
 	}
-	_, err = store.RollbackPins(target)
-	return err
+	// RollbackPins only lowers the watermark, so a retained-history boundary
+	// above the off-chain watermark would leave the walk starting from a
+	// block the chain rejects.
+	if target.Slot > through.Slot {
+		return store.AdvancePinnedThrough(target)
+	}
+	return nil
 }
 
+// leiosPinReconcileTarget walks the primary chain back from the immutable
+// point to a block the pin walk can safely start after.
+//
+// It stops at the announcing block of the newest certification whose
+// endorser block is pinned by a certifier of that same announcer, with the
+// announcer at or below maxSlot: that pin was made by a walk along a chain
+// containing the announcer, and so every certification before it. A pin is
+// keyed only by the endorser block, which another fork can announce at the
+// same slot, so a pin naming a certifier of another announcer proves nothing
+// about this chain. A pin with no recorded certifier comes from the migration,
+// which pinned only certifications of this node's chain below its immutable
+// point. Rolling back to the announcer rather than to the certifier lets the
+// walk re-pin it even when the pin named another child of the same announcer.
+//
+// History expiry ends the walk: at the oldest block whose parent is expired,
+// whose own certification can no longer be resolved, the target is that
+// block. Reaching the chain's beginning, the target is the origin.
 func (ls *LedgerState) leiosPinReconcileTarget(
 	ctx context.Context,
 	store leiosdb.Store,
 	immutable ocommon.Point,
+	maxSlot uint64,
 ) (leiosdb.Ref, error) {
 	primary := ls.Chain()
 	if primary == nil {
@@ -198,19 +239,22 @@ func (ls *LedgerState) leiosPinReconcileTarget(
 		ebHash, ebSlot, referenced, err := ls.leiosEndorserBlockForApply(
 			ctx, decoded,
 		)
+		if errors.Is(err, types.ErrHistoryExpired) {
+			return leiosdb.Ref{Slot: blk.Slot, Hash: blk.Hash}, nil
+		}
 		if err != nil {
 			return leiosdb.Ref{}, fmt.Errorf(
 				"resolve certification at slot %d: %w", blk.Slot, err,
 			)
 		}
-		if referenced {
-			pinned, err := store.IsPinned(
-				leiosdb.Ref{Slot: ebSlot, Hash: ebHash.Bytes()},
+		if referenced && ebSlot <= maxSlot {
+			covered, err := ls.leiosPinCoversAnnouncer(
+				ctx, store, leiosdb.Ref{Slot: ebSlot, Hash: ebHash.Bytes()}, blk,
 			)
 			if err != nil {
 				return leiosdb.Ref{}, err
 			}
-			if pinned {
+			if covered {
 				return leiosdb.Ref{Slot: ebSlot, Hash: blk.PrevHash}, nil
 			}
 		}
@@ -221,6 +265,9 @@ func (ls *LedgerState) leiosPinReconcileTarget(
 		if errors.Is(err, models.ErrBlockNotFound) {
 			return leiosdb.Ref{}, nil
 		}
+		if errors.Is(err, types.ErrHistoryExpired) {
+			return leiosdb.Ref{Slot: blk.Slot, Hash: blk.Hash}, nil
+		}
 		if err != nil {
 			return leiosdb.Ref{}, fmt.Errorf(
 				"read parent of block at slot %d: %w", blk.Slot, err,
@@ -230,8 +277,41 @@ func (ls *LedgerState) leiosPinReconcileTarget(
 	}
 }
 
+// leiosPinCoversAnnouncer reports whether the endorser block certified by
+// certifier is pinned with a certifier that is a child of certifier's parent,
+// the announcing block, or with no recorded certifier.
+func (ls *LedgerState) leiosPinCoversAnnouncer(
+	ctx context.Context,
+	store leiosdb.Store,
+	eb leiosdb.Ref,
+	certifier models.Block,
+) (bool, error) {
+	pinnedBy, pinned, err := store.PinCertifier(eb)
+	if err != nil || !pinned {
+		return false, err
+	}
+	if isOriginRef(pinnedBy) ||
+		(pinnedBy.Slot == certifier.Slot &&
+			bytes.Equal(pinnedBy.Hash, certifier.Hash)) {
+		return true, nil
+	}
+	other, err := ls.BlockByHash(ctx, pinnedBy.Hash)
+	if errors.Is(err, models.ErrBlockNotFound) ||
+		errors.Is(err, types.ErrHistoryExpired) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf(
+			"read certifier of pin at slot %d: %w", eb.Slot, err,
+		)
+	}
+	return other.Slot == pinnedBy.Slot &&
+		bytes.Equal(other.PrevHash, certifier.PrevHash), nil
+}
+
 // leiosPinnedThroughOnChain reports whether the pin watermark's ranking block
-// is on the primary chain.
+// is on the primary chain. Membership is read from retained metadata, so a
+// watermark block whose history expired is still on the chain.
 func (ls *LedgerState) leiosPinnedThroughOnChain(
 	ctx context.Context,
 	through leiosdb.Ref,
@@ -240,13 +320,18 @@ func (ls *LedgerState) leiosPinnedThroughOnChain(
 	if primary == nil {
 		return false, errors.New("primary chain is nil")
 	}
-	_, found, err := primary.PointAtDepthFrom(
-		ctx, ocommon.NewPoint(through.Slot, through.Hash), 0,
+	held, settled := primary.HoldsPointSettled(
+		ctx, ocommon.NewPoint(through.Slot, through.Hash),
 	)
-	if errors.Is(err, models.ErrBlockNotFound) {
-		return false, nil
+	if !settled {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, errors.New(
+			"pin watermark's chain membership changed during the read",
+		)
 	}
-	return found, err
+	return held, nil
 }
 
 func (ls *LedgerState) walkLeiosPins(

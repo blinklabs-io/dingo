@@ -378,6 +378,9 @@ func (a *NodeAdapter) blockTransactionHashes(
 }
 
 // blockTransactionCount counts the top-level transactions block represents.
+// When the ledger cannot read a certifying block's closure it counts the
+// indexed rows instead, the same rows blockTransactionHashes lists, which
+// approximate the closure as indexedClosureRows describes.
 func (a *NodeAdapter) blockTransactionCount(
 	ctx context.Context,
 	block models.Block,

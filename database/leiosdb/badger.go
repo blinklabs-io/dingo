@@ -582,6 +582,32 @@ func (s *BadgerStore) IsPinned(eb Ref) (bool, error) {
 	return pinned, err
 }
 
+// PinCertifier implements Store.
+func (s *BadgerStore) PinCertifier(eb Ref) (Ref, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return Ref{}, false, ErrClosed
+	}
+	var (
+		certifier Ref
+		pinned    bool
+	)
+	err := s.view(func(txn types.Txn) error {
+		val, err := s.get(txn, recordKey(partImmutable, eb, kindPin))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		pinned = true
+		certifier, err = decodeRef(val)
+		return err
+	})
+	return certifier, pinned, err
+}
+
 // Pin implements Store.
 func (s *BadgerStore) Pin(eb, certifier Ref) (PinResult, error) {
 	if len(eb.Hash) == 0 {
