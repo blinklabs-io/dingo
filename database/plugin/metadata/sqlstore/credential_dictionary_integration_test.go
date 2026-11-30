@@ -50,6 +50,14 @@ func TestCredentialDictionariesOnEngines(t *testing.T) {
 			store := newAssetIntegrationStore(t, engine)
 			// The outputs carry no address, which API mode requires.
 			store.storageMode = types.StorageModeCore
+			bindTestPayloads(t, store)
+			locate := testLocate(store)
+			located := func(payload []byte) []byte {
+				t.Helper()
+				offset, err := locate(payload)
+				require.NoError(t, err)
+				return offset
+			}
 			ctx := context.Background()
 			payment, stake := dictionaryHash(0xa1), dictionaryHash(0xb1)
 			hash := bytes.Repeat([]byte{0xd1}, 32)
@@ -77,14 +85,14 @@ func TestCredentialDictionariesOnEngines(t *testing.T) {
 
 			raw := []byte{0x82, 0x01, 0x02}
 			var rows rowBatch
-			rows.add(datumShape, hash, raw, int64(50))
-			rows.add(datumShape, hash, []byte{0x01}, int64(51))
+			rows.add(datumShape, hash, located(raw), int64(50))
+			rows.add(datumShape, hash, located([]byte{0x01}), int64(51))
 			require.NoError(t, rows.flush(
 				ctx, newDialectQueryer(store.writeDB, engine), store,
 				store.dialect.ParameterLimit(),
 			))
 			var again rowBatch
-			again.add(datumShape, hash, []byte{0xff}, int64(99))
+			again.add(datumShape, hash, located([]byte{0xff}), int64(99))
 			require.NoError(t, again.flush(
 				ctx, newDialectQueryer(store.writeDB, engine), store,
 				store.dialect.ParameterLimit(),
