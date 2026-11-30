@@ -860,6 +860,9 @@ func backfillConwayProtocolParameters(
 	return nil
 }
 
+// processBlockGovernanceLevel applies tx's governance effects as the ledger
+// does (ledger/delta.go). The replay starts at genesis, so nothing supplies
+// the proposals, votes or DRep expiries ahead of it.
 func (b *Backfill) processBlockGovernanceLevel(
 	ctx context.Context,
 	tx lcommon.Transaction,
@@ -876,25 +879,37 @@ func (b *Backfill) processBlockGovernanceLevel(
 		return nil
 	}
 	conwayPP := backfillConwayProtocolParameters(pp)
-	if conwayPP == nil &&
-		governance.HistoricalTransactionRequiresConwayParameters(tx) {
+	if conwayPP == nil && governance.TransactionRequiresConwayParameters(tx) {
 		return errors.New(
-			"missing Conway protocol parameters for governance backfill",
+			"missing Conway protocol parameters for governance replay",
 		)
 	}
-	var proposalLifetime uint64
+	var proposalLifetime, drepInactivity uint64
 	if conwayPP != nil {
 		proposalLifetime = conwayPP.GovActionValidityPeriod
+		drepInactivity = conwayPP.DRepInactivityPeriod
 	}
-	if err := governance.ProcessHistoricalTransactionEffects(
+	var protocolMajor uint64
+	if versioned, ok := pp.(lcommon.PoolRuleProtocolParameters); ok {
+		protocolMajor = uint64(versioned.ProtocolMajorVersion())
+	}
+	// The replay indexes only blocks the chain accepted, so the era's
+	// proposal rule is not re-applied: refusing a proposal the chain holds
+	// would stall the indexer on it.
+	validated := true
+	if err := governance.ProcessTransactionEffects(
 		ctx,
 		tx,
 		point,
 		txIndex,
 		epochId,
+		drepInactivity,
 		proposalLifetime,
+		protocolMajor,
 		dbadapter.New(b.db),
 		dbadapter.Txn(txn),
+		pp,
+		&validated,
 	); err != nil {
 		return fmt.Errorf("governance transaction effects: %w", err)
 	}
