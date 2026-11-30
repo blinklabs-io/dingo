@@ -43,6 +43,21 @@ func seedCertifiedEndorserBlock(
 	adapter *NodeAdapter,
 ) (*testfixtures.CertifiedEndorserBlock, string) {
 	t.Helper()
+	f, txHash := seedCertifyingBlocks(t, adapter)
+	require.NoError(t, adapter.ledgerState.Database().SetLeiosEB(
+		f.Announcer.SlotNumber(), f.EndorserHash.Bytes(), f.Manifest,
+		f.Transactions,
+	))
+	return f, txHash
+}
+
+// seedCertifyingBlocks is seedCertifiedEndorserBlock without storing the
+// endorser block.
+func seedCertifyingBlocks(
+	t *testing.T,
+	adapter *NodeAdapter,
+) (*testfixtures.CertifiedEndorserBlock, string) {
+	t.Helper()
 	f, err := testfixtures.GenerateCertifiedEndorserBlock(100)
 	require.NoError(t, err)
 	for _, block := range []gledger.Block{f.Announcer, f.Certifier} {
@@ -56,10 +71,6 @@ func seedCertifiedEndorserBlock(
 			Cbor:     block.Cbor(),
 		}, nil))
 	}
-	require.NoError(t, adapter.ledgerState.Database().SetLeiosEB(
-		f.Announcer.SlotNumber(), f.EndorserHash.Bytes(), f.Manifest,
-		f.Transactions,
-	))
 	setIndexedThrough(t, adapter, f.Certifier)
 	tx, err := safedecode.DijkstraBlockTransaction(f.Transactions[0])
 	require.NoError(t, err)
@@ -308,4 +319,68 @@ func TestNodeAdapterBlockAddressesRepeatedEndorserTransaction(t *testing.T) {
 
 	_, err = adapter.BlockAddresses(ctx, certifier2.Hash().String())
 	require.NoError(t, err)
+}
+
+// A certifying block whose certified closure the ledger can no longer read is
+// served from what is still stored rather than failing: the IndexerDB rows the
+// writer recorded give its transaction count and hashes, and the transaction
+// list the ledger recorded as offset backing gives whole transactions even
+// without the endorser-block manifest.
+func TestNodeAdapterCertifiedBlockWithUnavailableClosure(t *testing.T) {
+	t.Parallel()
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	adapter, raw, _ := newDBBackedAdapter(t, nodeConfig)
+	f, txHash := seedCertifyingBlocks(t, adapter)
+	ctx := context.Background()
+	certifierHash := f.Certifier.Hash().String()
+	seedEpochs(t, adapter, raw, 0, 1)
+	setChainTip(t, adapter, ochainsync.Tip{
+		Point: ocommon.NewPoint(
+			f.Certifier.SlotNumber(),
+			f.Certifier.Hash().Bytes(),
+		),
+		BlockNumber: f.Certifier.BlockNumber(),
+	})
+	hashBytes, err := hex.DecodeString(txHash)
+	require.NoError(t, err)
+	insertAdapterTransaction(t, raw, &models.Transaction{
+		Hash:       hashBytes,
+		BlockHash:  f.Certifier.Hash().Bytes(),
+		BlockIndex: 0,
+		Slot:       f.Certifier.SlotNumber(),
+		Valid:      true,
+	})
+
+	info, err := adapter.BlockByHashOrNumber(ctx, certifierHash)
+	require.NoError(t, err)
+	require.Equal(t, 1, info.TxCount)
+	latest, err := adapter.LatestBlock(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, latest.TxCount)
+	hashes, err := adapter.BlockTransactionHashes(ctx, certifierHash)
+	require.NoError(t, err)
+	require.Equal(t, []string{txHash}, hashes)
+	hashes, err = adapter.LatestBlockTxHashes(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{txHash}, hashes)
+
+	backing, err := database.LeiosEndorserBacking(f.Transactions)
+	require.NoError(t, err)
+	db := adapter.ledgerState.Database()
+	require.NoError(t, db.PutLeiosTransactionBacking(
+		f.Announcer.SlotNumber(), f.EndorserHash.Bytes(), backing,
+	))
+	txCbor, err := adapter.TransactionCBOR(ctx, hashBytes)
+	require.NoError(t, err)
+	require.Equal(t, []byte(f.Transactions[0]), txCbor)
+	cbors, err := adapter.BlockTransactionCBOR(ctx, certifierHash)
+	require.NoError(t, err)
+	require.Equal(t, []BlockTransactionCBORInfo{{
+		TxHash: txHash,
+		CBOR:   hex.EncodeToString(f.Transactions[0]),
+	}}, cbors)
 }

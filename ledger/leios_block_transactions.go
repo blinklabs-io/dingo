@@ -71,6 +71,9 @@ func (ls *LedgerState) BlockTransactions(
 		)
 	}
 	closure, err := ls.CertifiedClosureTransactions(ctx, decoded)
+	if errors.Is(err, ErrCertifiedClosureUnavailable) {
+		closure, err = ls.appliedClosureTransactions(ctx, decoded, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -260,40 +263,14 @@ func LoadCertifiedClosure(
 	src CertifiedClosureSource,
 	decoded ledger.Block,
 ) (*CertifiedClosure, error) {
-	if decoded == nil {
-		return nil, nil
-	}
-	header, ok := decoded.Header().(leiosBlockCertifierHeader)
-	if !ok {
-		return nil, nil
-	}
-	certified, present := header.LeiosCertified()
-	if !present || !certified {
-		return nil, nil
-	}
-
-	parent, err := src.ParentBlock(ctx, header.PrevHash().Bytes())
-	if err != nil {
-		return nil, fmt.Errorf("load certifying block parent: %w", err)
-	}
-	parentBlock, err := parent.Decode()
-	if err != nil {
-		return nil, fmt.Errorf("decode certifying block parent: %w", err)
-	}
-	announcer, ok := parentBlock.Header().(leiosBlockAnnouncerHeader)
-	if !ok {
-		return nil, errors.New(
-			"certifying block parent has no Leios announcement",
-		)
-	}
-	ebHash, _, announced := announcer.LeiosAnnouncement()
-	if !announced {
-		return nil, errors.New(
-			"certifying block parent announced no endorser block",
-		)
+	ebHash, ebSlot, certifies, err := certifiedEndorserBlockRef(
+		ctx, src, decoded,
+	)
+	if err != nil || !certifies {
+		return nil, err
 	}
 	manifestRaw, blockTransactions, err := src.EndorserBlockData(
-		ctx, ebHash.Bytes(), parent.Slot,
+		ctx, ebHash.Bytes(), ebSlot,
 	)
 	if err != nil {
 		return nil, err
@@ -327,10 +304,116 @@ func LoadCertifiedClosure(
 
 	return &CertifiedClosure{
 		EndorserBlockHash: ebHash,
-		EndorserBlockSlot: parent.Slot,
+		EndorserBlockSlot: ebSlot,
 		manifest:          manifest,
 		transactions:      blockTransactions,
 	}, nil
+}
+
+// certifiedEndorserBlockRef names the endorser block a certifying ranking
+// block applies: the one its parent announced, at the parent's slot. certifies
+// is false for a block that certifies nothing.
+func certifiedEndorserBlockRef(
+	ctx context.Context,
+	src CertifiedClosureSource,
+	decoded ledger.Block,
+) (ebHash lcommon.Blake2b256, ebSlot uint64, certifies bool, err error) {
+	if decoded == nil {
+		return ebHash, 0, false, nil
+	}
+	header, ok := decoded.Header().(leiosBlockCertifierHeader)
+	if !ok {
+		return ebHash, 0, false, nil
+	}
+	certified, present := header.LeiosCertified()
+	if !present || !certified {
+		return ebHash, 0, false, nil
+	}
+	parent, err := src.ParentBlock(ctx, header.PrevHash().Bytes())
+	if err != nil {
+		return ebHash, 0, false, fmt.Errorf(
+			"load certifying block parent: %w", err,
+		)
+	}
+	parentBlock, err := parent.Decode()
+	if err != nil {
+		return ebHash, 0, false, fmt.Errorf(
+			"decode certifying block parent: %w", err,
+		)
+	}
+	announcer, ok := parentBlock.Header().(leiosBlockAnnouncerHeader)
+	if !ok {
+		return ebHash, 0, false, errors.New(
+			"certifying block parent has no Leios announcement",
+		)
+	}
+	ebHash, _, announced := announcer.LeiosAnnouncement()
+	if !announced {
+		return ebHash, 0, false, errors.New(
+			"certifying block parent announced no endorser block",
+		)
+	}
+	return ebHash, parent.Slot, true, nil
+}
+
+// appliedClosureTransactions reads the transactions of an applied certified
+// closure whose manifest is no longer readable, so the closure loader reported
+// cause (ErrCertifiedClosureUnavailable). The ledger records the endorser
+// block's transaction list as the backing of the closure's transaction offsets
+// only after it validated the closure against its manifest, so that record is
+// the applied closure itself. Without it the result is cause: there is nothing
+// else to serve whole transactions from, and an unapplied block must stay
+// retryable. A stored list that does not decode is corruption and is reported
+// as such, never as unavailable.
+func (ls *LedgerState) appliedClosureTransactions(
+	ctx context.Context,
+	decoded ledger.Block,
+	cause error,
+) ([]lcommon.Transaction, error) {
+	if ls.db == nil {
+		return nil, cause
+	}
+	ebHash, ebSlot, certifies, err := certifiedEndorserBlockRef(
+		ctx, ledgerClosureSource{ls: ls}, decoded,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !certifies {
+		return nil, cause
+	}
+	raw, err := ls.db.GetLeiosEBBackingTxs(ebHash.Bytes(), ebSlot)
+	if errors.Is(err, types.ErrBlobKeyNotFound) {
+		return nil, cause
+	}
+	if err != nil {
+		return nil, fmt.Errorf(
+			"%w: read applied endorser-block transactions: %w", cause, err,
+		)
+	}
+	ret := make([]lcommon.Transaction, 0, len(raw))
+	for i, txCbor := range raw {
+		tx, err := safedecode.DijkstraBlockTransaction(txCbor)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"decode applied endorser transaction %d of %x: %w",
+				i, ebHash.Bytes(), err,
+			)
+		}
+		ret = append(ret, tx)
+	}
+	if ls.config.Logger != nil {
+		ls.config.Logger.Warn(
+			"certified endorser-block manifest missing; "+
+				"serving the applied transaction list",
+			"component", "ledger",
+			"endorser_block", ebHash.String(),
+			"slot", ebSlot,
+			"transactions", len(ret),
+			"error", cause,
+		)
+	}
+	return ret, nil
 }
 
 // PayloadLocator names the datums, scripts and metadata of the closure's
@@ -451,6 +534,21 @@ func (ls *LedgerState) BlockTransactionCount(
 		)
 	}
 	data, err := ls.loadCertifiedClosure(ctx, decoded)
+	if errors.Is(err, ErrCertifiedClosureUnavailable) {
+		applied, appliedErr := ls.appliedClosureTransactions(
+			ctx, decoded, err,
+		)
+		if appliedErr != nil {
+			return 0, appliedErr
+		}
+		if len(transactions) != 0 {
+			return 0, fmt.Errorf(
+				"certifying Dijkstra block %x also contains ranking-block transactions",
+				block.Hash,
+			)
+		}
+		return len(applied), nil
+	}
 	if err != nil {
 		return 0, err
 	}

@@ -19,12 +19,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -345,15 +347,87 @@ func (a *NodeAdapter) BlockTransactionHashes(
 	if err != nil {
 		return nil, err
 	}
+	return a.blockTransactionHashes(ctx, block)
+}
+
+// blockTransactionHashes returns the hashes of the transactions block
+// represents, in block order.
+func (a *NodeAdapter) blockTransactionHashes(
+	ctx context.Context,
+	block models.Block,
+) ([]string, error) {
 	txs, err := a.ledgerState.BlockTransactions(ctx, block)
 	if err != nil {
-		return nil, fmt.Errorf("get transactions for block %x: %w", block.Hash, err)
+		rows, rowsErr := a.indexedClosureRows(ctx, block, err)
+		if rowsErr != nil {
+			return nil, fmt.Errorf(
+				"get transactions for block %x: %w", block.Hash, rowsErr,
+			)
+		}
+		ret := make([]string, 0, len(rows))
+		for _, row := range rows {
+			ret = append(ret, hex.EncodeToString(row.Hash))
+		}
+		return ret, nil
 	}
 	ret := make([]string, 0, len(txs))
 	for _, tx := range txs {
 		ret = append(ret, tx.Hash().String())
 	}
 	return ret, nil
+}
+
+// blockTransactionCount counts the top-level transactions block represents.
+func (a *NodeAdapter) blockTransactionCount(
+	ctx context.Context,
+	block models.Block,
+) (int, error) {
+	count, err := a.ledgerState.BlockTransactionCount(ctx, block)
+	if err == nil {
+		return count, nil
+	}
+	rows, rowsErr := a.indexedClosureRows(ctx, block, err)
+	if rowsErr != nil {
+		return 0, rowsErr
+	}
+	return len(rows), nil
+}
+
+// indexedClosureRows answers for a certifying block whose certified closure
+// the ledger can no longer read (closureErr is ErrCertifiedClosureUnavailable)
+// from the IndexerDB rows the writer recorded when it applied that closure, as
+// the Mesh block endpoint does. Any other error, and a block with no rows (one
+// not indexed yet, which a later read can still serve whole), returns
+// closureErr unchanged: a closure that is present but invalid is never masked.
+//
+// The rows approximate the closure: they include the bodies of Dijkstra
+// sub-transactions and omit a transaction an earlier endorser block already
+// applied, whose row stays under that block.
+func (a *NodeAdapter) indexedClosureRows(
+	ctx context.Context,
+	block models.Block,
+	closureErr error,
+) ([]models.Transaction, error) {
+	if !errors.Is(closureErr, ledger.ErrCertifiedClosureUnavailable) {
+		return nil, closureErr
+	}
+	rows, err := a.db().GetTransactionsByBlockHash(ctx, block.Hash, nil)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"%w; read indexed transactions: %w", closureErr, err,
+		)
+	}
+	if len(rows) == 0 {
+		return nil, closureErr
+	}
+	slog.Warn(
+		"certified closure unavailable; serving indexed transaction rows",
+		"component", "blockfrost",
+		"block", hex.EncodeToString(block.Hash),
+		"transactions", len(rows),
+		"error", closureErr,
+	)
+	return rows, nil
 }
 
 func transactionCBORInfos(

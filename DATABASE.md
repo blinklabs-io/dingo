@@ -7420,7 +7420,16 @@ with a pin record may read legacy immutable records; without a pin, a partial
 immutable copy from an interrupted old-version pin remains invisible. They
 return `ErrBlobKeyNotFound` for an
 occurrence the store does not hold. Until the migration below finishes, a miss
-also falls back to the shared store's legacy records. The offset resolver
+also falls back to the shared store's legacy records. `GetLeiosEBBackingTxs`
+reads the `t` record of an occurrence with the `a` marker whether or not its
+manifest is stored. The ledger writes that marker only for a closure it
+applied, so when the closure loader reports
+`ledger.ErrCertifiedClosureUnavailable` for an applied certifying block, such
+as a content-pending pin, `LedgerState.BlockTransactions` and
+`BlockTransactionCount` serve that list instead. A `c` record holds payload
+ranges, not whole transactions, and cannot serve them. With no backing list
+the error stands, and Blockfrost then answers a block's transaction count and
+hashes from the IndexerDB rows recorded under it, as Mesh does. The offset resolver
 (`TieredCborCache`) reads a closure from the shared blob store first, so
 synthetic closure blocks written before the LeiosDB stay readable, and then
 from the LeiosDB, and so does recovery of a consumed output
