@@ -18,7 +18,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -95,22 +95,24 @@ func addByronGenesis(
 		},
 	}
 
-	ret.AvvmDistr = maps.Clone(g.AvvmDistr)
-	ret.NonAvvmBalances = maps.Clone(g.NonAvvmBalances)
+	if ret.AvvmDistr, err = byronBalances(g.AvvmDistr, "AVVM"); err != nil {
+		return err
+	}
+	if ret.NonAvvmBalances, err = byronBalances(
+		g.NonAvvmBalances,
+		"non-AVVM",
+	); err != nil {
+		return err
+	}
 	if len(g.BootStakeholders) > 0 {
 		ret.BootStakeholders = make(
 			map[string]uint64,
 			len(g.BootStakeholders),
 		)
-		for k, v := range g.BootStakeholders {
-			if v < 0 {
-				return fmt.Errorf(
-					"byron boot stakeholder %s weight out of range: %d",
-					k,
-					v,
-				)
-			}
-			ret.BootStakeholders[k] = uint64(v)
+		// The Byron ledger keeps only the set of genesis keys, so
+		// cardano-node reports weight 1 whatever the file says.
+		for k := range g.BootStakeholders {
+			ret.BootStakeholders[k] = 1
 		}
 	}
 	if len(g.HeavyDelegation) > 0 {
@@ -132,6 +134,31 @@ func addByronGenesis(
 		}
 	}
 	return nil
+}
+
+// byronBalances renders each lovelace amount in canonical decimal form, as
+// cardano-node does after parsing the genesis file.
+func byronBalances(
+	in map[string]string,
+	label string,
+) (map[string]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		amount, ok := new(big.Int).SetString(v, 10)
+		if !ok || amount.Sign() < 0 {
+			return nil, fmt.Errorf(
+				"byron %s balance for %s is not a lovelace amount: %q",
+				label,
+				k,
+				v,
+			)
+		}
+		out[k] = amount.String()
+	}
+	return out, nil
 }
 
 func addAlonzoGenesis(

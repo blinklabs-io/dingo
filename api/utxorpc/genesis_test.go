@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	"github.com/stretchr/testify/require"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 )
@@ -216,4 +217,43 @@ func TestBuildCardanoGenesisConwayPreview(t *testing.T) {
 	)
 
 	require.Len(t, g.GetCostModels().GetPlutusV3().GetValues(), 251)
+}
+
+// The Byron ledger keeps only the set of genesis keys, so cardano-node
+// reports weight 1 for every boot stakeholder whatever the file says.
+func TestAddByronGenesisBootStakeholdersWeightOne(t *testing.T) {
+	t.Parallel()
+	ret := &utxorpcCardano.Genesis{}
+	err := addByronGenesis(ret, &byron.ByronGenesis{
+		BootStakeholders: map[string]int{
+			"aa": 1,
+			"bb": 2,
+			"cc": -1,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		map[string]uint64{"aa": 1, "bb": 1, "cc": 1},
+		ret.GetBootStakeholders(),
+	)
+}
+
+// cardano-node parses Byron balances to integers and prints them back, so a
+// non-canonical amount in the file comes back in canonical decimal form.
+func TestAddByronGenesisBalancesCanonical(t *testing.T) {
+	t.Parallel()
+	ret := &utxorpcCardano.Genesis{}
+	err := addByronGenesis(ret, &byron.ByronGenesis{
+		AvvmDistr:       map[string]string{"k": "0010"},
+		NonAvvmBalances: map[string]string{"a": "007"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"k": "10"}, ret.GetAvvmDistr())
+	require.Equal(t, map[string]string{"a": "7"}, ret.GetNonAvvmBalances())
+
+	err = addByronGenesis(&utxorpcCardano.Genesis{}, &byron.ByronGenesis{
+		NonAvvmBalances: map[string]string{"a": "lots"},
+	})
+	require.Error(t, err)
 }
