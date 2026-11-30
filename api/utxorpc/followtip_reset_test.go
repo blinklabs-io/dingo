@@ -101,3 +101,30 @@ func requireFollowTipOpeningReset(
 	require.Equal(t, from.Slot, reset.GetSlot())
 	require.Equal(t, from.Hash, reset.GetHash())
 }
+
+// The opening reset reports the primary chain tip, not the ledger tip that
+// lags it while blocks are still being applied.
+func TestConnect_FollowTipOpeningResetReportsChainTip(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks: followTipReplayBlocks,
+		tune: func(cfg *UtxorpcConfig) {
+			cfg.LedgerState = &laggingLedger{
+				UtxorpcLedgerState: cfg.LedgerState,
+				tip:                tipOf(blocks[0]),
+			}
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	stream := followTipFrom(t, ctx, h, blocks[3])
+	tip := stream.Msg().GetTip()
+	last := blocks[len(blocks)-1]
+	require.NotNil(t, tip, "opening reset carries no tip")
+	require.Equal(t, last.Number, tip.GetHeight())
+	require.Equal(t, last.Slot, tip.GetSlot())
+	require.Equal(t, last.Hash, tip.GetHash())
+}
