@@ -365,11 +365,12 @@ func TestConnect_FollowTipCaughtUpStreamNeedsNoReplaySlot(t *testing.T) {
 			// Blocks 1..4 are behind a tip at block 5, which the stream
 			// then reaches. From block 6 the tip has moved to the last
 			// block, as after a fork switch, and another client holds the
-			// only replay slot.
+			// only replay slot. The opening reset reads the tip once
+			// before any block.
 			cfg.LedgerState = &scriptedTipLedger{
 				UtxorpcLedgerState: cfg.LedgerState,
 				chainTip: func(call int) ochainsync.Tip {
-					if call <= caughtUpAt {
+					if call <= caughtUpAt+1 {
 						return tipOf(blocks[caughtUpAt])
 					}
 					holdOnce.Do(func() {
