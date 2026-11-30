@@ -4,6 +4,15 @@ Run benchmark commands from the repository root. The Makefile targets include
 the default `dingo_extra_plugins` build tag. Go test benchmark targets report
 memory allocations; `make bench-leios-db` also prints latency percentiles.
 
+
+## Controlled network trials
+
+The [controlled benchmark guide](../internal/test/devnet/experiment/README.md)
+covers fixed Go benchmark trials against real managed or attached daemons,
+external corpus and reference-generator workloads, independent state and Plutus
+checks, and loaded lifecycle, snapshot and epoch measurements. It defines the
+raw artifacts and quality gates separately from statistical analysis.
+
 ## Complete lifecycle observations
 
 Set `tracingComplete: true`, `DINGO_TRACING_COMPLETE=true` or

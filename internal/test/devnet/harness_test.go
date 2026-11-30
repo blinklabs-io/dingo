@@ -17,6 +17,10 @@
 package devnet
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -131,4 +135,116 @@ func TestHarnessVerifyConsensus(t *testing.T) {
 	// times for convergence.
 	tolerance := 3 * cfg.SecurityParam
 	h.VerifyChainConsensus(tolerance, cfg.ExpectedBlockTime()*20)
+}
+
+func TestHarnessReadinessPreservesCancellationCause(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("managed daemon exited during startup")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	h := &TestHarness{
+		t:         t,
+		endpoints: []NodeEndpoint{{Name: "stopped"}},
+		observers: &ChainObservers{group: NewChainGroup("stopped")},
+	}
+	err := h.waitForAllNodesReady(ctx, 50*time.Millisecond)
+	require.ErrorIs(t, err, cause)
+}
+
+func stalledHandshakePeer(t *testing.T) (string, <-chan net.Conn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := make(chan net.Conn, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+	return listener.Addr().String(), accepted
+}
+
+func TestReadinessCancellationInterruptsTheActiveHandshake(t *testing.T) {
+	t.Parallel()
+	for _, dingo := range []bool{false, true} {
+		t.Run(fmt.Sprint(dingo), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			address, accepted := stalledHandshakePeer(t)
+			endpoint := NodeEndpoint{
+				Name:        "node",
+				Address:     address,
+				IsDingo:     dingo,
+				IsReference: !dingo,
+			}
+			h := &TestHarness{
+				t:              t,
+				endpoints:      []NodeEndpoint{endpoint},
+				networkMagic:   42,
+				tipConnections: map[string]*chainTipConnection{},
+			}
+			t.Cleanup(
+				func() { h.closeTipConnections(context.WithoutCancel(ctx)) },
+			)
+			ready, cancelReady := context.WithCancelCause(ctx)
+			results := make(chan error, 1)
+			finished := make(chan struct{})
+			go func() { defer close(finished); results <- h.waitForAllNodesReady(ready, 10*time.Second) }()
+			var peer net.Conn
+			select {
+			case peer = <-accepted:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			t.Cleanup(func() { _ = peer.Close(); <-finished })
+			cause := errors.New("startup cancelled")
+			cancelReady(cause)
+			select {
+			case err := <-results:
+				require.ErrorIs(t, err, cause)
+			case <-ctx.Done():
+				t.Fatal("readiness did not interrupt its handshake")
+			}
+		})
+	}
+}
+
+func TestObserverStopInterruptsAnUnfinishedHandshake(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	address, accepted := stalledHandshakePeer(t)
+	observers := StartObservers(
+		ctx,
+		[]NodeEndpoint{{Name: "node", Address: address}},
+		42,
+		t.Logf,
+	)
+	var peer net.Conn
+	select {
+	case peer = <-accepted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	done := make(chan struct{})
+	go func() { observers.Stop(); close(done) }()
+	t.Cleanup(func() { _ = peer.Close(); observers.Stop(); <-done })
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("observer shutdown did not cancel its handshake")
+	}
 }
