@@ -4760,6 +4760,22 @@ SQL position columns and Mesh block indexes. History endpoints read only through
 also require that tip to be within `indexer.maxReadyLagBlocks` of the ledger
 tip.
 
+The writer drops the deferred-index manifest when a pass starts more than
+`indexer.DefaultDeferIndexLagBlocks` (200,000) blocks behind the ledger tip, as
+on a replay from genesis, and rebuilds it once the lag is at most
+`indexer.DefaultRebuildIndexLagBlocks` (10,000). Every spent output updates
+each index resident on its row at a random position, so a long replay with the
+manifest in place slows as the UTxO table grows; a rebuild costs one pass over
+each table. The drop sets the `metadata_indexes_pending` marker before the
+first `DROP`, and the rebuild clears it only after every entry exists. The
+writer reads the marker once at its first pass, so a restart inside the cycle
+continues the replay with the indexes dropped and rebuilds at the same lag
+threshold, a restart after the replay but before the rebuild finished rebuilds
+on its first pass, and a restart outside the cycle does neither. A pass that
+starts within the drop lag, as at the tip, never drops. A rollback during the
+cycle runs its range deletes without the indexes. While the marker is set,
+`Store.Ready` is false for current-state and history endpoints alike.
+
 ### IndexerDB stores
 
 With an IndexerDB (`indexer_layout=split`) the ledger's own store opens in core mode and holds no API rows. A
@@ -4966,7 +4982,9 @@ IndexerDB tip, and health is `200` only once it has reached the ledger tip.
 Current-state routes (accounts, addresses, assets, pools, governance, latest
 epoch, Kupo matches) answer 503 with `Retry-After` while the IndexerDB is more
 than `indexer.maxReadyLagBlocks` behind the ledger tip; history routes answer
-from the indexed history and never beyond the IndexerDB tip.
+from the indexed history and never beyond the IndexerDB tip. Every IndexerDB
+route answers 503 while the writer's deferred-index cycle is open, until the
+rebuild has finished.
 Latest-block and epoch answers use the IndexerDB tip, and no history route
 answers beyond it. Midnight hides blocks above that tip.
 The Blockfrost network and network eras routes read the IndexerDB and are gated
@@ -5557,6 +5575,9 @@ per-transaction cleanup remain resident, as do unique indexes used by
 `ON CONFLICT`. `idx_utxo_staking_deleted_amount` also remains
 resident because every API backfill batch uses it to refresh live stake;
 without it those refreshes scan the growing UTxO table.
+`idx_applied_transaction_slot` remains resident too: the epoch engine sums an
+epoch's fees by slot range at each boundary of an IndexerDB replay, and its
+slot-ordered keys append, so it costs no random page writes.
 
 On the batched path (`SetTransactionBatched` and
 `SetTransactionBatchedHistorical`, used by API backfill), replay cleanup deletes

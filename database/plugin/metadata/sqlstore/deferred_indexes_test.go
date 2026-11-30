@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -266,4 +267,34 @@ func TestBulkLoadDefersAddressAndScriptIndexes(t *testing.T) {
 	for _, name := range names {
 		require.NotContains(t, missing, name)
 	}
+}
+
+// The epoch engine sums an epoch's fees by slot range at every epoch boundary
+// of an IndexerDB replay, which runs with the manifest dropped. That read must
+// still seek an index rather than scan every applied transaction.
+func TestEpochFeeSumSeeksResidentIndexWithManifestDropped(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	require.NoError(t, store.DropDeferredIndexes())
+	require.NoError(t, store.refreshReadPool(t.Context()))
+
+	mark := len(recorder.snapshot())
+	// The recording store registers no dingo_coin_sum, so the call itself
+	// fails after the statement has been recorded.
+	_, _ = store.SumTransactionFeesInSlotRange(10, 20, nil)
+	var statement string
+	for _, s := range recorder.snapshot()[mark:] {
+		if strings.Contains(s, "FROM applied_transaction") {
+			statement = s
+		}
+	}
+	require.NotEmpty(t, statement, "the fee sum issued no applied_transaction read")
+	statement = strings.ReplaceAll(statement, "dingo_coin_sum(", "sum(")
+	args := make([]any, strings.Count(statement, "?"))
+	for i := range args {
+		args[i] = int64(15)
+	}
+	plan := queryPlan(t, store.writeDB, statement, args...)
+	require.Contains(t, plan, "idx_applied_transaction_slot", plan)
+	require.NotRegexp(t, `SCAN tx\b`, plan)
 }
