@@ -113,6 +113,51 @@ func TestObservedChainRollBackwardToOriginClearsChain(t *testing.T) {
 	require.Equal(t, uint64(3), snap.MaxRollbackDepth)
 }
 
+func TestObservedChainReintersectionRemovesTheLosingBranch(t *testing.T) {
+	t.Parallel()
+	c := NewObservedChain("node")
+	first := hdr(10, 1, 'a')
+	loser := hdr(20, 2, 'a')
+	c.RollForward(first, tipOf(first))
+	c.RollForward(loser, tipOf(loser))
+	c.ReconcileIntersection(
+		ChainPoint{Slot: first.Slot, Hash: first.Hash},
+		tipOf(loser),
+	)
+	snap := c.Snapshot()
+	require.Len(
+		t,
+		snap.Headers,
+		1,
+		"a reconnect must rewind before receiving the winning catch-up branch",
+	)
+	require.Equal(t, first.Hash, snap.Tip.Hash)
+	require.Zero(
+		t,
+		snap.RollBackwards,
+		"an intersection is not a rollback message",
+	)
+	winner := hdr(20, 2, 'b')
+	c.RollForward(winner, tipOf(winner))
+	require.Equal(t, winner.Hash, c.Snapshot().Tip.Hash)
+	c.RollBackward(
+		ChainPoint{Slot: winner.Slot, Hash: loser.Hash},
+		tipOf(winner),
+	)
+	snap = c.Snapshot()
+	require.Len(
+		t,
+		snap.Headers,
+		1,
+		"equal slots with different full hashes are different chain points",
+	)
+	require.Zero(
+		t,
+		snap.Tip.BlockNumber,
+		"an unknown point cannot borrow a different block's number",
+	)
+}
+
 // A rollback to a slot the observer never saw a header for must still
 // truncate everything above it rather than silently keeping headers that
 // the peer has abandoned.
@@ -597,7 +642,11 @@ func TestAwaitAgreementAboveRequiresMultipleNodes(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err := group.AwaitAgreementAbove(ctx, "multiple connected nodes", 240)
+		_, err := group.AwaitAgreementAbove(
+			ctx,
+			"multiple connected nodes",
+			240,
+		)
 		require.ErrorIs(t, err, context.Canceled)
 	}
 }

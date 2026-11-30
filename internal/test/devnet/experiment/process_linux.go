@@ -1,0 +1,858 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package experiment
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/prometheus/procfs"
+	"golang.org/x/sys/unix"
+)
+
+// ProcessIdentity distinguishes a process generation even when Linux reuses a
+// PID or an executable's pathname is replaced during a trial.
+type ProcessIdentity struct {
+	PID              int      `json:"pid"`
+	Attestation      string   `json:"attestation"`
+	BootID           string   `json:"boot_id"`
+	StartTicks       uint64   `json:"start_ticks"`
+	Executable       string   `json:"executable"`
+	SHA256           string   `json:"executable_sha256"`
+	Arguments        []string `json:"arguments"`
+	WorkingDirectory string   `json:"working_directory"`
+	NetworkNamespace string   `json:"network_namespace"`
+	ExecutableDevice uint64   `json:"executable_device"`
+	ExecutableInode  uint64   `json:"executable_inode"`
+}
+
+// InspectProcess reads the running image, not a potentially replaced pathname.
+func InspectProcess(pid int) (ProcessIdentity, error) {
+	p, err := procfs.NewProc(pid)
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	before, err := p.Stat()
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	base := filepath.Join("/proc", strconv.Itoa(pid))
+	exe, err := os.Readlink(filepath.Join(base, "exe"))
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	image, err := os.Open(filepath.Join(base, "exe"))
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	exeInfo, statErr := image.Stat()
+	h := sha256.New()
+	_, hashErr := io.Copy(h, image)
+	if err = errors.Join(statErr, hashErr, image.Close()); err != nil {
+		return ProcessIdentity{}, err
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	exeStat := exeInfo.Sys().(*syscall.Stat_t)
+	args, err := p.CmdLine()
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	cwd, err := os.Readlink(filepath.Join(base, "cwd"))
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	netns, err := os.Readlink(filepath.Join(base, "ns/net"))
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	after, err := p.Stat()
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	if before.Starttime != after.Starttime {
+		return ProcessIdentity{}, errors.New(
+			"process generation changed during inspection",
+		)
+	}
+	currentInfo, err := os.Stat(filepath.Join(base, "exe"))
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
+	current := currentInfo.Sys().(*syscall.Stat_t)
+	if current.Dev != exeStat.Dev || current.Ino != exeStat.Ino {
+		return ProcessIdentity{}, errors.New(
+			"process executable changed during inspection",
+		)
+	}
+	return ProcessIdentity{
+		PID:              pid,
+		Attestation:      "running-image",
+		BootID:           strings.TrimSpace(string(boot)),
+		StartTicks:       before.Starttime,
+		Executable:       exe,
+		SHA256:           digest,
+		Arguments:        args,
+		WorkingDirectory: cwd,
+		NetworkNamespace: netns,
+		ExecutableDevice: uint64(exeStat.Dev),
+		ExecutableInode:  exeStat.Ino,
+	}, nil
+}
+
+// FileSHA256 hashes the actual bytes used for executable/config provenance.
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(h, f)
+	if err = errors.Join(copyErr, f.Close()); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ProcessSpec names an ordinary executable and its complete argument vector.
+// StateDirectory and InputFiles bind the declared state to immutable config
+// bytes; the experiment manifest supplies network/genesis identities separately.
+type ProcessSpec struct {
+	Name           string            `json:"name"`
+	Executable     string            `json:"executable"`
+	SHA256         string            `json:"sha256"`
+	Arguments      []string          `json:"arguments"`
+	Directory      string            `json:"directory"`
+	Environment    []string          `json:"environment,omitempty"`
+	StateDirectory string            `json:"state_directory"`
+	InputFiles     map[string]string `json:"input_files"`
+	Generation     uint64            `json:"generation"`
+}
+
+// Process owns only the exact child it started. Attachments have no signaling
+// authority. A pidfd prevents a stopped/reaped PID from targeting a successor.
+type Process struct {
+	Spec        ProcessSpec
+	Identity    ProcessIdentity
+	journal     *Journal
+	cmd         *exec.Cmd
+	pidfd       int
+	done        chan struct{}
+	waitErr     error
+	captureWG   sync.WaitGroup
+	captureDone chan struct{}
+	readers     []*os.File
+	captureMu   sync.Mutex
+	captureErr  error
+	closeOnce   sync.Once
+	closeErr    error
+	directory   string
+	exitedAt    time.Time
+	capturedAt  time.Time
+}
+
+// RawArtifact seals one stdout/stderr stream, including ordinary text. A full
+// file digest and length make a lost tail detectable beyond individual frames.
+type RawArtifact struct {
+	Artifact     string `json:"artifact"`
+	Bytes        int64  `json:"bytes"`
+	SHA256       string `json:"sha256"`
+	Complete     bool   `json:"complete"`
+	Error        string `json:"error,omitempty"`
+	Compression  string `json:"compression"`
+	StoredBytes  int64  `json:"stored_bytes"`
+	StoredSHA256 string `json:"stored_sha256"`
+}
+
+func (s ProcessSpec) validate() error {
+	if s.Name == "" || strings.ContainsAny(s.Name, "/\\\x00") ||
+		!filepath.IsAbs(s.Executable) ||
+		!filepath.IsAbs(s.Directory) ||
+		!filepath.IsAbs(s.StateDirectory) ||
+		len(s.SHA256) != 64 ||
+		s.Generation == 0 {
+		return errors.New("incomplete process specification")
+	}
+	for path, want := range s.InputFiles {
+		if !filepath.IsAbs(path) || len(want) != 64 {
+			return errors.New(
+				"input identity requires an absolute path and SHA256",
+			)
+		}
+		got, err := FileSHA256(path)
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return fmt.Errorf("input digest mismatch: %s", path)
+		}
+	}
+	digest, err := FileSHA256(s.Executable)
+	if err != nil {
+		return err
+	}
+	if digest != s.SHA256 {
+		return errors.New("executable digest mismatch")
+	}
+	return nil
+}
+
+func verifyProcess(s ProcessSpec, id ProcessIdentity) error {
+	if id.SHA256 != s.SHA256 || id.WorkingDirectory != s.Directory ||
+		len(id.Arguments) == 0 ||
+		!slices.Equal(id.Arguments[1:], s.Arguments) {
+		return errors.New(
+			"running process identity does not match declared executable, directory and arguments",
+		)
+	}
+	return nil
+}
+
+// StartProcess launches a daemon with private, byte-exact output artifacts.
+// The command is never interpreted by a shell. ctx cancellation is handled by
+// the owner through Stop so graceful finalization can precede forced cleanup.
+func StartProcess(
+	s ProcessSpec,
+	directory string,
+	j *Journal,
+	input *os.File,
+	onJSON func(JSONRecord) error,
+) (*Process, error) {
+	return startProcess(s, directory, j, input, onJSON, nil)
+}
+
+// StartCommand executes the exact opened executable for a finite utility. Its
+// identity attests the launched file descriptor and initial argv, not a sampled
+// live daemon image. Exit before procfs inspection cannot erase its evidence.
+func StartCommand(
+	s ProcessSpec,
+	directory string,
+	j *Journal,
+	onJSON func(JSONRecord) error,
+) (*Process, error) {
+	image, err := os.Open(s.Executable)
+	if err != nil {
+		return nil, err
+	}
+	defer image.Close() //nolint:errcheck
+	return startProcess(s, directory, j, nil, onJSON, image)
+}
+
+func startProcess(
+	s ProcessSpec,
+	directory string,
+	j *Journal,
+	input *os.File,
+	onJSON func(JSONRecord) error,
+	image *os.File,
+) (*Process, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	p := &Process{
+		Spec:        s,
+		journal:     j,
+		pidfd:       -1,
+		done:        make(chan struct{}),
+		captureDone: make(chan struct{}),
+		directory:   directory,
+	}
+	// The plan selects a checksum-verified executable and literal argv; no shell evaluates either.
+	//nolint:gosec // G204: the checksummed artifact and literal argv are the experiment inputs.
+	cmd := exec.Command(s.Executable, s.Arguments...)
+	var commandIdentity ProcessIdentity
+	if image != nil {
+		info, err := image.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New(
+				"finite command executable is not a regular file",
+			)
+		}
+		h := sha256.New()
+		if _, err = io.Copy(h, image); err != nil {
+			return nil, err
+		}
+		digest := hex.EncodeToString(h.Sum(nil))
+		if digest != s.SHA256 {
+			return nil, errors.New(
+				"opened command executable checksum mismatch",
+			)
+		}
+		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			return nil, err
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		commandIdentity = ProcessIdentity{
+			Attestation:      "opened-executable",
+			BootID:           strings.TrimSpace(string(boot)),
+			Executable:       s.Executable,
+			SHA256:           digest,
+			Arguments:        append([]string{s.Executable}, s.Arguments...),
+			WorkingDirectory: s.Directory,
+			ExecutableDevice: uint64(stat.Dev),
+			ExecutableInode:  stat.Ino,
+		}
+		cmd.Path = "/proc/self/fd/3"
+		cmd.ExtraFiles = []*os.File{image}
+	}
+	cmd.Dir = s.Directory
+	cmd.Stdin = input
+	cmd.Env = append([]string{}, s.Environment...)
+	p.cmd = cmd
+	var reads, writes []*os.File
+	var outputs []*os.File
+	cleanup := func() {
+		for _, f := range append(append(reads, writes...), outputs...) {
+			_ = f.Close()
+		}
+	}
+	for _, stream := range []string{"stdout", "stderr"} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		reads = append(reads, r)
+		writes = append(writes, w)
+		f, err := os.OpenFile(
+			filepath.Join(
+				directory,
+				fmt.Sprintf("%s.%d.%s.raw.gz", s.Name, s.Generation, stream),
+			),
+			os.O_WRONLY|os.O_CREATE|os.O_EXCL,
+			0o600,
+		)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		outputs = append(outputs, f)
+		if stream == "stdout" {
+			cmd.Stdout = w
+		} else {
+			cmd.Stderr = w
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		cleanup()
+		return nil, err
+	}
+	for _, w := range writes {
+		_ = w.Close()
+	}
+	for i, stream := range []string{"stdout", "stderr"} {
+		p.captureWG.Add(1)
+		go func(i int, stream string) {
+			defer p.captureWG.Done()
+			var callback func(JSONRecord) error
+			if stream == "stdout" {
+				callback = onJSON
+			}
+			rawHash, storedHash := sha256.New(), sha256.New()
+			compressed := gzip.NewWriter(io.MultiWriter(outputs[i], storedHash))
+			counter := &countWriter{Writer: io.MultiWriter(compressed, rawHash)}
+			err := CaptureStream(
+				reads[i],
+				counter,
+				j,
+				s.Name+"."+stream,
+				s.Generation,
+				func(record JSONRecord) error {
+					if callback != nil {
+						record.Artifact = filepath.Base(outputs[i].Name())
+						return callback(record)
+					}
+					return nil
+				},
+			)
+			// A parser or writer error must not leave the child blocked forever on
+			// a full pipe while its owner is attempting to reap it.
+			closeErr := reads[i].Close()
+			err = errors.Join(
+				err,
+				closeErr,
+				compressed.Close(),
+				outputs[i].Sync(),
+				outputs[i].Close(),
+			)
+			artifact := RawArtifact{
+				Artifact:     filepath.Base(outputs[i].Name()),
+				Compression:  "gzip",
+				Bytes:        counter.bytes,
+				SHA256:       hex.EncodeToString(rawHash.Sum(nil)),
+				StoredSHA256: hex.EncodeToString(storedHash.Sum(nil)),
+			}
+			info, statErr := os.Stat(outputs[i].Name())
+			if statErr == nil {
+				artifact.StoredBytes = info.Size()
+			}
+			err = errors.Join(err, statErr)
+			artifact.Complete = err == nil
+			artifact.Error = errorText(err)
+			err = errors.Join(
+				err,
+				j.Append(
+					s.Name+"."+stream,
+					s.Generation,
+					"stream.final",
+					time.Now(),
+					artifact,
+				),
+			)
+			p.captureMu.Lock()
+			p.captureErr = errors.Join(p.captureErr, err)
+			p.captureMu.Unlock()
+		}(i, stream)
+	}
+	p.readers = reads
+	go func() { p.captureWG.Wait(); p.capturedAt = time.Now(); close(p.captureDone) }()
+	var fdErr error
+	p.pidfd, fdErr = unix.PidfdOpen(cmd.Process.Pid, 0)
+	if fdErr != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		p.captureWG.Wait()
+		return nil, fmt.Errorf(
+			"pidfd process ownership is unavailable: %w",
+			fdErr,
+		)
+	}
+	var id ProcessIdentity
+	var err error
+	if image == nil {
+		id, err = InspectProcess(cmd.Process.Pid)
+	} else {
+		id = commandIdentity
+		id.PID = cmd.Process.Pid
+	}
+	// Reap only after the ownership handle and identity are established. A
+	// short-lived child may already be a zombie, but its pidfd remains exact.
+	go func() { p.waitErr = cmd.Wait(); p.exitedAt = time.Now(); close(p.done) }()
+	if err == nil {
+		err = verifyProcess(s, id)
+	}
+	if err == nil {
+		p.Identity = id
+		err = j.Append(
+			s.Name,
+			s.Generation,
+			"process.start",
+			time.Now(),
+			map[string]any{"identity": id, "spec": s},
+		)
+	}
+	if err != nil {
+		_ = unix.PidfdSendSignal(p.pidfd, unix.SIGKILL, nil, 0)
+		<-p.done
+		p.captureWG.Wait()
+		_ = unix.Close(p.pidfd)
+		return nil, err
+	}
+	return p, nil
+}
+
+type countWriter struct {
+	io.Writer
+	bytes int64
+}
+
+func (w *countWriter) Write(raw []byte) (int, error) {
+	n, err := w.Writer.Write(raw)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// AttachProcess verifies a local daemon without acquiring control over it.
+func AttachProcess(s ProcessSpec, pid int, j *Journal) (*Process, error) {
+	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	id, err := InspectProcess(pid)
+	if err == nil {
+		err = verifyProcess(s, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = j.Append(s.Name, s.Generation, "process.attach", time.Now(), map[string]any{"identity": id, "spec": s}); err != nil {
+		return nil, err
+	}
+	return &Process{Spec: s, Identity: id, journal: j, pidfd: -1}, nil
+}
+
+// Alive rejects process replacement as well as exit.
+func (p *Process) Alive() error {
+	if p.Identity.Attestation != "running-image" {
+		return errors.New("finite command identity cannot attest a live daemon")
+	}
+	proc, err := procfs.NewProc(p.Identity.PID)
+	if err != nil {
+		return err
+	}
+	stat, err := proc.Stat()
+	if err != nil {
+		return err
+	}
+	if stat.Starttime != p.Identity.StartTicks || stat.State == "Z" {
+		return errors.New("process exited or generation changed")
+	}
+	info, err := os.Stat(
+		filepath.Join("/proc", strconv.Itoa(p.Identity.PID), "exe"),
+	)
+	if err != nil {
+		return err
+	}
+	exe := info.Sys().(*syscall.Stat_t)
+	if uint64(exe.Dev) != p.Identity.ExecutableDevice ||
+		exe.Ino != p.Identity.ExecutableInode {
+		return errors.New("process executable changed during trial")
+	}
+	netns, err := os.Readlink(
+		filepath.Join("/proc", strconv.Itoa(p.Identity.PID), "ns/net"),
+	)
+	if err != nil {
+		return err
+	}
+	if netns != p.Identity.NetworkNamespace {
+		return errors.New("process network namespace changed during trial")
+	}
+	return nil
+}
+
+// VerifyState proves the live daemon holds a file in the declared state tree.
+// It runs after readiness, when a database has actually been opened.
+func (p *Process) VerifyState() error {
+	if err := p.Alive(); err != nil {
+		return err
+	}
+	proc, err := procfs.NewProc(p.Identity.PID)
+	if err != nil {
+		return err
+	}
+	targets, err := proc.FileDescriptorTargets()
+	if err != nil {
+		return err
+	}
+	root, err := filepath.EvalSymlinks(p.Spec.StateDirectory)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if strings.HasPrefix(target, root+string(os.PathSeparator)) {
+			return p.Alive()
+		}
+	}
+	return errors.New("declared state tree is not open in the measured daemon")
+}
+
+// VerifyEndpoint ties a local listening socket to this exact process. Network
+// identity is additionally verified by the Ouroboros handshake, not by a label.
+func (p *Process) VerifyEndpoint(address string) error {
+	if err := p.Alive(); err != nil {
+		return err
+	}
+	proc, err := procfs.NewProc(p.Identity.PID)
+	if err != nil {
+		return err
+	}
+	targets, err := proc.FileDescriptorTargets()
+	if err != nil {
+		return err
+	}
+	owned := make(map[uint64]bool)
+	for _, target := range targets {
+		if strings.HasPrefix(target, "socket:[") {
+			n, e := strconv.ParseUint(
+				strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]"),
+				10,
+				64,
+			)
+			if e != nil {
+				return e
+			}
+			owned[n] = true
+		}
+	}
+	if filepath.IsAbs(address) {
+		conn, err := net.DialTimeout("unix", address, 10*time.Second)
+		if err != nil {
+			return err
+		}
+		unixConn, ok := conn.(*net.UnixConn)
+		if !ok {
+			return errors.Join(
+				errors.New("endpoint is not a Unix stream"),
+				conn.Close(),
+			)
+		}
+		raw, err := unixConn.SyscallConn()
+		var credential *unix.Ucred
+		if err == nil {
+			var credentialErr error
+			err = raw.Control(func(fd uintptr) {
+				credential, credentialErr = unix.GetsockoptUcred(
+					int(fd),
+					unix.SOL_SOCKET,
+					unix.SO_PEERCRED,
+				)
+			})
+			err = errors.Join(err, credentialErr)
+		}
+		err = errors.Join(err, conn.Close())
+		if err != nil {
+			return err
+		}
+		if credential == nil || int(credential.Pid) != p.Identity.PID {
+			return errors.New(
+				"unix endpoint peer credentials do not belong to the measured daemon",
+			)
+		}
+		// Secure listeners may bind a temporary path and rename it. Kernel
+		// socket path text does not follow that rename; SO_PEERCRED identifies
+		// the actual listener reached through the declared pathname instead.
+		return errors.Join(
+			p.Alive(),
+			p.journal.Append(
+				p.Spec.Name,
+				p.Spec.Generation,
+				"process.endpoint_probe",
+				time.Now(),
+				map[string]any{
+					"address": address,
+					"kind":    "unix-peer-credentials",
+					"pid":     credential.Pid,
+				},
+			),
+		)
+	} else {
+		host, port, e := net.SplitHostPort(address)
+		if e != nil {
+			return e
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return errors.New("process endpoint identity requires a numeric local IP")
+		}
+		pn, e := strconv.ParseUint(port, 10, 16)
+		if e != nil {
+			return e
+		}
+		for _, table := range []string{"tcp", "tcp6"} {
+			path := filepath.Join("/proc", strconv.Itoa(p.Identity.PID), "net", table)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			matched, err := ownsTCPListener(data, ip, pn, owned)
+			if err != nil {
+				return err
+			}
+			if matched {
+				return p.Alive()
+			}
+		}
+	}
+	return errors.New(
+		"endpoint is not a listening socket owned by the measured daemon",
+	)
+}
+
+// Wait waits for an owned finite command and all its output. It never turns a
+// zero generator exit into evidence that setup, offers or node outcomes passed.
+func (p *Process) Wait(ctx context.Context) error {
+	if p.cmd == nil {
+		return errors.New("cannot wait for an attached process")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.done:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.captureDone:
+	}
+	p.captureMu.Lock()
+	defer p.captureMu.Unlock()
+	return errors.Join(p.waitErr, p.captureErr)
+}
+
+// CompletedBefore checks both process exit and pipe drain against the same
+// monotonic controller deadline. It establishes a finite generator's window
+// membership without treating its UTC log timestamps as a monotonic clock.
+func (p *Process) CompletedBefore(deadline time.Time) bool {
+	if p.cmd == nil || deadline.IsZero() {
+		return false
+	}
+	select {
+	case <-p.done:
+	default:
+		return false
+	}
+	select {
+	case <-p.captureDone:
+	default:
+		return false
+	}
+	return !p.exitedAt.After(deadline) && !p.capturedAt.After(deadline)
+}
+
+// Stop drains and reaps an owned daemon, forcing only that generation when its
+// caller's shutdown deadline expires. An attachment is never signaled.
+func (p *Process) Stop(ctx context.Context) error {
+	if p.cmd == nil {
+		return errors.New("disruption unsupported for attached processes")
+	}
+	p.closeOnce.Do(func() {
+		defer func() { p.closeErr = errors.Join(p.closeErr, unix.Close(p.pidfd)) }()
+		err := unix.PidfdSendSignal(p.pidfd, unix.SIGTERM, nil, 0)
+		if err != nil && !errors.Is(err, unix.ESRCH) {
+			p.closeErr = err
+		}
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			p.closeErr = errors.Join(
+				p.closeErr,
+				ctx.Err(),
+				unix.PidfdSendSignal(p.pidfd, unix.SIGKILL, nil, 0),
+			)
+			<-p.done
+		}
+		select {
+		case <-p.captureDone:
+		case <-ctx.Done():
+			p.closeErr = errors.Join(p.closeErr, ctx.Err())
+			for _, r := range p.readers {
+				_ = r.Close()
+			}
+			<-p.captureDone
+		}
+		p.captureMu.Lock()
+		p.closeErr = errors.Join(p.closeErr, p.captureErr)
+		p.captureMu.Unlock()
+		// A daemon that handles SIGTERM exits normally. An unhandled SIGTERM
+		// is expected only for a deliberate owner stop, not for Wait.
+		var exit *exec.ExitError
+		expectedTerm := errors.As(p.waitErr, &exit) &&
+			exit.Sys().(syscall.WaitStatus).Signaled() &&
+			exit.Sys().(syscall.WaitStatus).Signal() == syscall.SIGTERM
+		if p.waitErr != nil && !expectedTerm {
+			p.closeErr = errors.Join(p.closeErr, p.waitErr)
+		}
+		p.closeErr = errors.Join(
+			p.closeErr,
+			p.journal.Append(
+				p.Spec.Name,
+				p.Spec.Generation,
+				"process.stop",
+				time.Now(),
+				map[string]any{
+					"identity": p.Identity,
+					"error":    errorText(p.closeErr),
+				},
+			),
+		)
+	})
+	return p.closeErr
+}
+
+func errorText(err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// procfs addresses store each 32-bit word in host byte order, including IPv6.
+// Only the requested address family is accepted; a wildcard in the other family
+// does not prove whether the socket permits dual-stack connections.
+func ownsTCPListener(
+	data []byte,
+	expected net.IP,
+	port uint64,
+	owned map[uint64]bool,
+) (bool, error) {
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) == 0 || !strings.Contains(lines[0], "local_address") {
+		return false, errors.New("invalid kernel TCP table header")
+	}
+	for _, line := range lines[1:] {
+		fields := strings.Fields(line)
+		if len(fields) < 10 {
+			return false, errors.New("incomplete kernel TCP socket row")
+		}
+		inode, err := strconv.ParseUint(fields[9], 10, 64)
+		if err != nil {
+			return false, err
+		}
+		if !owned[inode] || fields[3] != "0A" {
+			continue
+		}
+		address, portText, ok := strings.Cut(fields[1], ":")
+		if !ok {
+			return false, errors.New("invalid kernel TCP address")
+		}
+		localPort, err := strconv.ParseUint(portText, 16, 16)
+		if err != nil {
+			return false, err
+		}
+		if localPort != port {
+			continue
+		}
+		raw, err := hex.DecodeString(address)
+		if err != nil || len(raw) != net.IPv4len && len(raw) != net.IPv6len {
+			return false, errors.New("invalid kernel TCP IP encoding")
+		}
+		if (expected.To4() != nil) != (len(raw) == net.IPv4len) {
+			continue
+		}
+		for i := 0; i < len(raw); i += 4 {
+			word := binary.BigEndian.Uint32(raw[i : i+4])
+			binary.NativeEndian.PutUint32(raw[i:i+4], word)
+		}
+		ip := net.IP(raw)
+		if ip.Equal(expected) || ip.IsUnspecified() {
+			return true, nil
+		}
+	}
+	return false, nil
+}

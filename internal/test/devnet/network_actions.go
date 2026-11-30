@@ -1,0 +1,551 @@
+//go:build linux && devnet
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package devnet
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	db "github.com/blinklabs-io/bark/proto/v1alpha1/database"
+	dbconnect "github.com/blinklabs-io/bark/proto/v1alpha1/database/databasev1alpha1connect"
+	lc "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle"
+	lcconnect "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle/lifecyclev1alpha1connect"
+	"github.com/blinklabs-io/dingo/database/lifecycle"
+	"github.com/blinklabs-io/dingo/internal/nodeparity"
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// NetworkAction schedules existing lifecycle APIs during the fixed offer window.
+// MinimumMempool is checked through the actual daemon's NtC snapshot, never
+// inferred from generator throughput. A zero explicitly allows an idle action.
+type NetworkAction struct {
+	ID                string `json:"id"`
+	Node              string `json:"node"`
+	Kind              string `json:"kind"`
+	AtNS              int64  `json:"at_ns"`
+	TimeoutNS         int64  `json:"timeout_ns"`
+	MaximumLatenessNS int64  `json:"maximum_lateness_ns"`
+	BarkURL           string `json:"bark_url"`
+	MinimumMempool    uint32 `json:"minimum_mempool"`
+	SnapshotDirectory string `json:"snapshot_directory,omitempty"`
+	SnapshotFrom      string `json:"snapshot_from,omitempty"`
+}
+
+func (p NetworkExperiment) validateActions() error {
+	seen := make(map[string]NetworkAction)
+	var previous int64 = -1
+	for _, a := range p.Actions {
+		if a.ID == "" || strings.ContainsAny(a.ID, "/\\\x00") || a.AtNS < 0 ||
+			a.AtNS <= previous ||
+			a.TimeoutNS <= 0 ||
+			a.MaximumLatenessNS <= 0 ||
+			a.AtNS >= p.MeasurementNS ||
+			a.TimeoutNS > p.MeasurementNS-a.AtNS {
+			return errors.New(
+				"incomplete, unordered or out-of-window lifecycle action",
+			)
+		}
+		if _, ok := seen[a.ID]; ok {
+			return errors.New("duplicate lifecycle action identity")
+		}
+		var node *ExperimentNode
+		for i := range p.Nodes {
+			if p.Nodes[i].Process.Name == a.Node {
+				node = &p.Nodes[i]
+			}
+		}
+		if node == nil || node.Mode != "managed" || !node.Endpoint.IsDingo ||
+			!node.Eligible ||
+			!node.RequireNative {
+			return errors.New(
+				"lifecycle actions require an eligible managed Dingo with complete native recording",
+			)
+		}
+		u, err := url.Parse(a.BarkURL)
+		if err != nil || u.Scheme != "http" || u.Hostname() == "" ||
+			u.Port() == "" ||
+			u.User != nil ||
+			u.RawQuery != "" ||
+			u.Fragment != "" ||
+			(u.Path != "" && u.Path != "/") {
+			return errors.New(
+				"lifecycle action requires an explicit local plaintext Bark endpoint",
+			)
+		}
+		switch a.Kind {
+		case "snapshot":
+			rel, err := filepath.Rel(p.ArtifactDirectory, a.SnapshotDirectory)
+			if err != nil || !filepath.IsAbs(a.SnapshotDirectory) ||
+				rel == "." ||
+				rel == ".." ||
+				filepath.IsAbs(rel) ||
+				strings.HasPrefix(rel, ".."+string(os.PathSeparator)) ||
+				a.SnapshotFrom != "" {
+				return errors.New(
+					"snapshot payloads must be isolated inside this trial",
+				)
+			}
+			for _, n := range p.Nodes {
+				stateRel, err := filepath.Rel(
+					n.Process.StateDirectory,
+					a.SnapshotDirectory,
+				)
+				if err != nil || stateRel == "." ||
+					(stateRel != ".." && !strings.HasPrefix(stateRel, ".."+string(os.PathSeparator))) {
+					return errors.New(
+						"snapshot directory overlaps daemon state",
+					)
+				}
+				inverse, err := filepath.Rel(
+					a.SnapshotDirectory,
+					n.Process.StateDirectory,
+				)
+				if err != nil || inverse == "." ||
+					(inverse != ".." && !strings.HasPrefix(inverse, ".."+string(os.PathSeparator))) {
+					return errors.New(
+						"snapshot directory overlaps daemon state",
+					)
+				}
+			}
+		case "restore":
+			source, ok := seen[a.SnapshotFrom]
+			if !ok || source.Kind != "snapshot" || source.Node != a.Node ||
+				source.BarkURL != a.BarkURL ||
+				a.SnapshotDirectory != "" {
+				return errors.New(
+					"restore requires an earlier verified snapshot of the same managed node",
+				)
+			}
+		case "restart":
+			if a.SnapshotFrom != "" || a.SnapshotDirectory != "" {
+				return errors.New("restart cannot imply a snapshot operation")
+			}
+		default:
+			return errors.New("unsupported lifecycle action")
+		}
+		if p.Peer != nil && a.Kind != "snapshot" &&
+			a.AtNS <= p.Peer.DurationNS {
+			return errors.New(
+				"managed disruption must follow the external corpus peer's complete offer window",
+			)
+		}
+		seen[a.ID] = a
+		previous = a.AtNS
+	}
+	return nil
+}
+
+type actionSnapshot struct {
+	id       string
+	manifest lifecycle.Manifest
+}
+
+type networkActions struct {
+	plan      NetworkExperiment
+	journal   *experiment.Journal
+	processes map[string]*experiment.Process
+	native    map[string]*experiment.NativeCapture
+	bodies    *BodyCollector
+	snapshots map[string]actionSnapshot
+	peerDone  <-chan error
+}
+
+func (r *networkActions) run(ctx context.Context, start time.Time) error {
+	r.snapshots = make(map[string]actionSnapshot)
+	for _, a := range r.plan.Actions {
+		scheduled := start.Add(time.Duration(a.AtNS))
+		if err := waitExperimentTime(ctx, scheduled); err != nil {
+			return err
+		}
+		began := time.Now()
+		if err := r.journal.Append(a.Node, 0, "action.start", began, map[string]any{"action": a, "scheduled": scheduled.UTC(), "lateness_ns": began.Sub(scheduled).Nanoseconds()}); err != nil {
+			return err
+		}
+		actionCtx, cancel := context.WithTimeout(
+			ctx,
+			time.Duration(a.TimeoutNS),
+		)
+		err := r.execute(actionCtx, a, began.Sub(scheduled))
+		cancel()
+		ended := time.Now()
+		text := ""
+		if err != nil {
+			text = err.Error()
+		}
+		writeErr := r.journal.Append(
+			a.Node,
+			0,
+			"action.end",
+			ended,
+			map[string]any{
+				"id":          a.ID,
+				"duration_ns": ended.Sub(began).Nanoseconds(),
+				"complete":    err == nil,
+				"error":       text,
+			},
+		)
+		if err = errors.Join(err, writeErr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *networkActions) record(
+	node, kind string,
+	message proto.Message,
+) error {
+	raw, err := protojson.Marshal(message)
+	if err != nil {
+		return err
+	}
+	return r.journal.Append(node, 0, kind, time.Now(), json.RawMessage(raw))
+}
+
+func (r *networkActions) execute(
+	ctx context.Context,
+	a NetworkAction,
+	late time.Duration,
+) error {
+	if late < 0 || late > time.Duration(a.MaximumLatenessNS) {
+		return errors.New(
+			"lifecycle action missed its declared scheduling bound",
+		)
+	}
+	if a.Kind != "snapshot" && r.peerDone != nil {
+		select {
+		case err := <-r.peerDone:
+			if err != nil {
+				return err
+			}
+		default:
+			return errors.New(
+				"external corpus peer did not finish before managed disruption",
+			)
+		}
+	}
+	process := r.processes[a.Node]
+	if process == nil {
+		return errors.New("lifecycle process is not owned")
+	}
+	u, err := url.Parse(a.BarkURL)
+	if err != nil {
+		return err
+	}
+	if err = errors.Join(process.Alive(), process.VerifyState(), process.VerifyEndpoint(u.Host)); err != nil {
+		return err
+	}
+	var node ExperimentNode
+	for _, n := range r.plan.Nodes {
+		if n.Process.Name == a.Node {
+			node = n
+		}
+	}
+	conn, err := nodeparity.Dial(ctx, node.NtC, r.plan.NetworkMagic)
+	if err != nil {
+		return err
+	}
+	capacity, size, count, sizesErr := conn.LocalTxMonitor().Client.GetSizes()
+	closeErr := conn.Close(context.WithoutCancel(ctx))
+	if err = errors.Join(sizesErr, closeErr); err != nil {
+		return err
+	}
+	if err = r.journal.Append(a.Node, 0, "action.mempool", time.Now(), map[string]any{"id": a.ID, "capacity_bytes": capacity, "size_bytes": size, "transactions": count}); err != nil {
+		return err
+	}
+	if count < a.MinimumMempool {
+		return errors.New(
+			"lifecycle action did not reach its declared loaded mempool",
+		)
+	}
+	transport := &http.Transport{}
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	database := dbconnect.NewDatabaseServiceClient(client, a.BarkURL)
+	switch a.Kind {
+	case "snapshot":
+		response, err := database.CreateSnapshot(
+			ctx,
+			connect.NewRequest(&db.CreateSnapshotRequest{Name: a.ID}),
+		)
+		if err != nil {
+			return err
+		}
+		if err = r.record(a.Node, "snapshot.accepted", response.Msg); err != nil {
+			return err
+		}
+		id := response.Msg.GetSnapshotId()
+		if id == "" || filepath.Base(id) != id || id == "." || id == ".." {
+			return errors.New("invalid snapshot identity")
+		}
+		if err = r.awaitOperation(ctx, a.Node, database, response.Msg.GetOperationId()); err != nil {
+			return err
+		}
+		verify, err := database.VerifySnapshot(
+			ctx,
+			connect.NewRequest(&db.VerifySnapshotRequest{SnapshotId: id}),
+		)
+		if err != nil {
+			return err
+		}
+		if err = r.record(a.Node, "snapshot.verify.accepted", verify.Msg); err != nil {
+			return err
+		}
+		if err = r.awaitOperation(ctx, a.Node, database, verify.Msg.GetOperationId()); err != nil {
+			return err
+		}
+		directory := filepath.Join(a.SnapshotDirectory, id)
+		manifest, err := lifecycle.ReadManifest(directory)
+		if err != nil {
+			return err
+		}
+		digest, err := experiment.FileSHA256(
+			filepath.Join(directory, lifecycle.ManifestFileName),
+		)
+		if err != nil {
+			return err
+		}
+		if len(manifest.TipHash) != 32 || manifest.TipBlockNumber == 0 {
+			return errors.New("snapshot has no complete ledger point")
+		}
+		if err = r.journal.Append(a.Node, 0, "snapshot.verified", time.Now(), map[string]any{"id": a.ID, "manifest": manifest, "manifest_sha256": digest}); err != nil {
+			return err
+		}
+		r.snapshots[a.ID] = actionSnapshot{id: id, manifest: manifest}
+		return r.comparePoint(ctx, node, manifest)
+	case "restore":
+		snapshot, ok := r.snapshots[a.SnapshotFrom]
+		if !ok {
+			return errors.New("snapshot was not verified")
+		}
+		generation, err := r.bodies.BeginDisruption(a.Node)
+		if err != nil {
+			return err
+		}
+		response, err := database.Restore(
+			ctx,
+			connect.NewRequest(&db.RestoreRequest{SnapshotId: snapshot.id}),
+		)
+		if err != nil {
+			return err
+		}
+		if err = r.record(a.Node, "restore.accepted", response.Msg); err != nil {
+			return err
+		}
+		if err = r.awaitOperation(ctx, a.Node, database, response.Msg.GetOperationId()); err != nil {
+			return err
+		}
+		if err = r.comparePoint(ctx, node, snapshot.manifest); err != nil {
+			return err
+		}
+		if err = errors.Join(process.Alive(), process.VerifyState(), process.VerifyEndpoint(node.Endpoint.Address), process.VerifyEndpoint(node.NtC)); err != nil {
+			return err
+		}
+		return r.bodies.EndDisruption(a.Node, generation)
+	case "restart":
+		old := r.native[a.Node].SourceIDs()
+		if len(old) == 0 {
+			return errors.New("restart lacks a native source lifetime")
+		}
+		generation, err := r.bodies.BeginDisruption(a.Node)
+		if err != nil {
+			return err
+		}
+		service := lcconnect.NewLifecycleServiceClient(client, a.BarkURL)
+		response, err := service.Restart(
+			ctx,
+			connect.NewRequest(
+				&lc.RestartRequest{
+					GracefulTimeout: durationpb.New(time.Duration(a.TimeoutNS)),
+				},
+			),
+		)
+		if err != nil {
+			return err
+		}
+		if err = r.record(a.Node, "restart.accepted", response.Msg); err != nil {
+			return err
+		}
+		for {
+			fresh := r.native[a.Node].SourceIDs()
+			changed := false
+			for _, id := range fresh {
+				if !slices.Contains(old, id) {
+					changed = true
+				}
+			}
+			if changed {
+				if err = process.Alive(); err != nil {
+					return err
+				}
+				status, statusErr := service.GetStatus(
+					ctx,
+					connect.NewRequest(&lc.GetStatusRequest{}),
+				)
+				if statusErr == nil &&
+					status.Msg.GetState() == lc.LifecycleState_LIFECYCLE_STATE_RUNNING {
+					if err = r.record(a.Node, "restart.ready", status.Msg); err != nil {
+						return err
+					}
+					if err = errors.Join(process.VerifyState(), process.VerifyEndpoint(node.Endpoint.Address), process.VerifyEndpoint(node.NtC)); err != nil {
+						return err
+					}
+					if err = r.journal.Append(a.Node, 0, "restart.native_lifetimes", time.Now(), map[string]any{"before": old, "after": fresh, "process_identity": process.Identity}); err != nil {
+						return err
+					}
+					return r.bodies.EndDisruption(a.Node, generation)
+				}
+				if statusErr != nil {
+					if err = r.journal.Append(a.Node, 0, "restart.status_unavailable", time.Now(), map[string]any{"error": statusErr.Error()}); err != nil {
+						return err
+					}
+				}
+			}
+			if err = waitExperimentTime(ctx, time.Now().Add(20*time.Millisecond)); err != nil {
+				return err
+			}
+		}
+	}
+	return errors.New("unsupported lifecycle action")
+}
+
+func (r *networkActions) awaitOperation(
+	ctx context.Context,
+	node string,
+	client dbconnect.DatabaseServiceClient,
+	id string,
+) error {
+	if id == "" {
+		return errors.New("asynchronous operation lacks identity")
+	}
+	previous := db.OperationStatus_OPERATION_STATUS_UNSPECIFIED
+	for {
+		response, err := client.GetSnapshotStatus(
+			ctx,
+			connect.NewRequest(&db.GetSnapshotStatusRequest{OperationId: id}),
+		)
+		if err != nil {
+			return err
+		}
+		progress := response.Msg.GetProgress()
+		if progress == nil || progress.GetOperationId() != id {
+			return errors.New("asynchronous progress identity mismatch")
+		}
+		if previous != progress.GetStatus() {
+			if err = r.record(node, "database.operation", response.Msg); err != nil {
+				return err
+			}
+			previous = progress.GetStatus()
+		}
+		switch progress.GetStatus() {
+		case db.OperationStatus_OPERATION_STATUS_COMPLETED:
+			if progress.GetCompletedAt() == nil {
+				return errors.New(
+					"completed asynchronous operation lacks completion time",
+				)
+			}
+			return nil
+		case db.OperationStatus_OPERATION_STATUS_PENDING,
+			db.OperationStatus_OPERATION_STATUS_RUNNING:
+		case db.OperationStatus_OPERATION_STATUS_FAILED,
+			db.OperationStatus_OPERATION_STATUS_CANCELLED:
+			return fmt.Errorf(
+				"database operation %s: %s",
+				id,
+				progress.GetMessage(),
+			)
+		case db.OperationStatus_OPERATION_STATUS_UNSPECIFIED:
+			return errors.New("unspecified asynchronous operation status")
+		default:
+			return errors.New("unknown asynchronous operation status")
+		}
+		if err = waitExperimentTime(ctx, time.Now().Add(20*time.Millisecond)); err != nil {
+			return err
+		}
+	}
+}
+
+func (r *networkActions) comparePoint(
+	ctx context.Context,
+	node ExperimentNode,
+	manifest lifecycle.Manifest,
+) error {
+	point := pcommon.NewPoint(manifest.TipSlot, manifest.TipHash)
+	var reference *nodeparity.Snapshot
+	var local *nodeparity.Snapshot
+	for _, candidate := range r.plan.Nodes {
+		if candidate.Process.Name != node.Process.Name &&
+			!candidate.Endpoint.IsReference {
+			continue
+		}
+		conn, err := nodeparity.Dial(ctx, candidate.NtC, r.plan.NetworkMagic)
+		if err != nil {
+			return err
+		}
+		_, _, waitErr := awaitAppliedMinimum(ctx, conn, manifest.TipBlockNumber)
+		var snapshot *nodeparity.Snapshot
+		if waitErr == nil {
+			snapshot, err = nodeparity.QuerySnapshot(conn, &point)
+		}
+		closeErr := conn.Close(context.WithoutCancel(ctx))
+		if err = errors.Join(waitErr, err, closeErr); err != nil {
+			return err
+		}
+		recording, err := recordLedgerSnapshot(snapshot)
+		if err != nil {
+			return err
+		}
+		if err = r.journal.Append(candidate.Process.Name, 0, "snapshot.ledger", time.Now(), map[string]any{"point_hash": hex.EncodeToString(manifest.TipHash), "point_slot": manifest.TipSlot, "snapshot": recording}); err != nil {
+			return err
+		}
+		if candidate.Endpoint.IsReference {
+			reference = snapshot
+		} else {
+			local = snapshot
+		}
+	}
+	if reference == nil || local == nil {
+		return errors.New(
+			"snapshot correctness lacks independent ledger snapshots",
+		)
+	}
+	if diff := nodeparity.DiffSnapshots(local, reference); !diff.Empty() {
+		return fmt.Errorf(
+			"snapshot ledger differs from reference: %v",
+			diff.Lines(),
+		)
+	}
+	return nil
+}

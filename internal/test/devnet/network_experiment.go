@@ -1,0 +1,901 @@
+//go:build linux && devnet
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package devnet
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/dingo/internal/nodeparity"
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
+)
+
+// ExperimentNode declares eligibility independently of the collector clients.
+type ExperimentNode struct {
+	Process       experiment.ProcessSpec `json:"process"`
+	Mode          string                 `json:"mode"`
+	PID           int                    `json:"pid,omitempty"`
+	Endpoint      NodeEndpoint           `json:"endpoint"`
+	NtC           string                 `json:"ntc"`
+	Eligible      bool                   `json:"eligible"`
+	RequireNative bool                   `json:"require_native"`
+	StatePolicy   string                 `json:"state_policy"`
+	RequiredPoint *experiment.HeaderFact `json:"required_point,omitempty"`
+	Outcomes      *OutcomeExpectation    `json:"expected_outcomes"`
+}
+
+// NetworkExperiment declares one fixed trial. Independent repetitions use new
+// artifact directories and restored state, never Go benchmark calibration.
+type NetworkExperiment struct {
+	Version                   int                       `json:"version"`
+	ID                        string                    `json:"id"`
+	ArtifactDirectory         string                    `json:"artifact_directory"`
+	NetworkMagic              uint32                    `json:"network_magic"`
+	MeasurementNS             int64                     `json:"measurement_ns"`
+	ReadinessNS               int64                     `json:"readiness_ns"`
+	DrainNS                   int64                     `json:"drain_ns"`
+	HostCachePolicy           string                    `json:"host_cache_policy"`
+	RequireUTC                bool                      `json:"require_utc"`
+	ClockUncertaintyNS        int64                     `json:"clock_uncertainty_ns"`
+	StabilityBlocks           uint64                    `json:"stability_blocks"`
+	BodyQueueCapacity         int                       `json:"body_queue_capacity"`
+	Nodes                     []ExperimentNode          `json:"nodes"`
+	Peer                      *experiment.PeerPlan      `json:"peer,omitempty"`
+	Workload                  string                    `json:"workload"`
+	Generator                 *experiment.GeneratorPlan `json:"generator,omitempty"`
+	MinimumInitialUTxOEntries uint64                    `json:"minimum_initial_utxo_entries"`
+	MinimumNewBlocks          uint64                    `json:"minimum_new_blocks"`
+	MinimumEpochTransitions   uint64                    `json:"minimum_epoch_transitions,omitempty"`
+	Actions                   []NetworkAction           `json:"actions,omitempty"`
+	Plutus                    []PlutusCheck             `json:"plutus,omitempty"`
+}
+
+// LoadNetworkExperiment rejects unknown configuration rather than silently
+// omitting a requested workload, reset, collector or correctness check.
+func LoadNetworkExperiment(path string) (NetworkExperiment, error) {
+	var p NetworkExperiment
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return p, err
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err = d.Decode(&p); err != nil {
+		return p, err
+	}
+	var extra any
+	if err = d.Decode(&extra); !errors.Is(err, io.EOF) {
+		return p, errors.New(
+			"multiple or malformed trailing experiment definitions",
+		)
+	}
+	return p, p.Validate()
+}
+
+// Validate checks the declared population and lifecycle before starting work.
+func (p NetworkExperiment) Validate() error {
+	if p.Version != 1 || p.ID == "" || !filepath.IsAbs(p.ArtifactDirectory) ||
+		p.MeasurementNS < int64(time.Second) ||
+		p.ReadinessNS <= 0 ||
+		p.DrainNS <= 0 ||
+		p.StabilityBlocks == 0 ||
+		p.HostCachePolicy == "" ||
+		p.BodyQueueCapacity <= 0 {
+		return errors.New(
+			"incomplete fixed-trial, stability or cache declaration",
+		)
+	}
+	if p.RequireUTC && p.ClockUncertaintyNS <= 0 {
+		return errors.New(
+			"UTC measurements require a positive clock uncertainty bound",
+		)
+	}
+	if p.HostCachePolicy != "uncontrolled" {
+		return errors.New(
+			"host cache treatment must be declared uncontrolled; the runner does not evict or certify host page caches",
+		)
+	}
+	names := make(map[string]bool)
+	addresses := make(map[string]bool)
+	eligible := 0
+	references := 0
+	for _, n := range p.Nodes {
+		if n.Process.Name == "" || n.Endpoint.Name != n.Process.Name ||
+			names[n.Process.Name] ||
+			n.Endpoint.Address == "" ||
+			addresses[n.Endpoint.Address] ||
+			n.Endpoint.Container != "" ||
+			n.NtC == "" ||
+			n.Endpoint.IsDingo == n.Endpoint.IsReference {
+			return errors.New(
+				"missing, duplicate or ambiguous daemon/endpoint identity",
+			)
+		}
+		names[n.Process.Name] = true
+		addresses[n.Endpoint.Address] = true
+		if n.Endpoint.Role != "producer" && n.Endpoint.Role != "relay" {
+			return errors.New(
+				"observer and fetcher clients cannot be cluster nodes",
+			)
+		}
+		if n.Eligible {
+			if n.Outcomes == nil {
+				return errors.New(
+					"eligible node lacks explicit workload outcome expectations",
+				)
+			}
+			if p.Workload == "corpus" && n.RequiredPoint == nil {
+				return errors.New(
+					"corpus replay requires an explicit final full point for each eligible node",
+				)
+			}
+			eligible++
+		}
+		if n.Endpoint.IsReference {
+			references++
+		}
+		switch n.Mode {
+		case "managed":
+			if n.PID != 0 || n.StatePolicy != "fresh" {
+				return errors.New("managed trials require fresh isolated state")
+			}
+			rel, err := filepath.Rel(
+				p.ArtifactDirectory,
+				n.Process.StateDirectory,
+			)
+			if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+				strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return errors.New(
+					"managed state must be isolated inside this trial's artifact directory",
+				)
+			}
+		case "attach":
+			if n.PID <= 0 || n.StatePolicy != "retained" {
+				return errors.New(
+					"attachments require a live PID and retained-state declaration",
+				)
+			}
+		default:
+			return errors.New("unknown process ownership mode")
+		}
+		if n.Outcomes != nil &&
+			n.Outcomes.ConfirmedValid > n.Outcomes.Confirmed {
+			return errors.New(
+				"successful confirmations exceed declared confirmed work",
+			)
+		}
+		if n.RequiredPoint != nil {
+			h := n.RequiredPoint
+			hash, hashErr := hex.DecodeString(h.Hash)
+			parent, parentErr := hex.DecodeString(h.Parent)
+			if hashErr != nil || parentErr != nil || len(hash) != 32 ||
+				len(parent) != 32 ||
+				hex.EncodeToString(hash) != h.Hash ||
+				hex.EncodeToString(parent) != h.Parent ||
+				h.Hash == h.Parent {
+				return errors.New(
+					"corpus target requires canonical full header identities",
+				)
+			}
+		}
+		if n.RequireNative && (!n.Endpoint.IsDingo || n.Mode == "attach") {
+			return errors.New(
+				"native completeness requires a managed Dingo source with shutdown finalization",
+			)
+		}
+	}
+	if eligible < 2 {
+		return errors.New(
+			"network agreement requires at least two explicitly eligible nodes",
+		)
+	}
+	switch p.Workload {
+	case "idle":
+		if p.Peer != nil || p.Generator != nil {
+			return errors.New("idle trials cannot hide an active workload")
+		}
+	case "corpus":
+		if p.Peer == nil || p.Generator != nil || p.Peer.Run != p.ID ||
+			p.Peer.DurationNS <= 0 ||
+			p.Peer.DurationNS > p.MeasurementNS {
+			return errors.New(
+				"corpus workload must match the trial identity and fixed window",
+			)
+		}
+	case "reference":
+		if p.MinimumNewBlocks == 0 {
+			return errors.New(
+				"live reference workload requires positive declared chain progress",
+			)
+		}
+		if p.Generator == nil || p.Peer != nil || !names[p.Generator.Target] {
+			return errors.New(
+				"reference workload requires a declared target and generator",
+			)
+		}
+	default:
+		return errors.New(
+			"workload must explicitly select idle, corpus or reference",
+		)
+	}
+	if references == 0 {
+		return errors.New(
+			"network ledger checks require an independent reference daemon",
+		)
+	}
+	checks := make(map[string]bool)
+	for _, check := range p.Plutus {
+		if checks[check.ID] {
+			return errors.New("duplicate Plutus check identity")
+		}
+		checks[check.ID] = true
+		if err := check.validate(p.Nodes); err != nil {
+			return err
+		}
+	}
+	if p.Peer != nil {
+		for _, r := range p.Peer.Roles {
+			if !names[r.Target] {
+				return errors.New(
+					"external peer role targets an undeclared node",
+				)
+			}
+		}
+	}
+	return p.validateActions()
+}
+
+// RunNetworkExperiment executes real daemons through readiness, a fixed window
+// and stable drain. Raw recordings are finalized even on partial startup or a
+// testing.TB fatal assertion. It does not compute final metric distributions.
+func RunNetworkExperiment(
+	tb testing.TB,
+	ctx context.Context,
+	p NetworkExperiment,
+) (resultErr error) {
+	tb.Helper()
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	runCtx, failRun := context.WithCancelCause(ctx)
+	defer failRun(nil)
+	ctx = runCtx
+	if err := os.Mkdir(p.ArtifactDirectory, 0o700); err != nil {
+		return err
+	}
+	j, f, err := experiment.OpenJournal(
+		filepath.Join(p.ArtifactDirectory, "execution.jsonl"),
+	)
+	if err != nil {
+		return err
+	}
+	var nodes []*experiment.Process
+	var captures []*experiment.NativeCapture
+	nativeSources := make(map[string]*experiment.NativeCapture)
+	processes := make(map[string]*experiment.Process)
+	var actionsDone <-chan error
+	var observers *ChainObservers
+	var bodies *BodyCollector
+	var peer *experiment.ExternalPeer
+	var peerResult <-chan error
+	var generator *experiment.ReferenceGenerator
+	var generatorResult <-chan error
+	var samplerResults []<-chan error
+	transactions := &trialTransactions{plan: p}
+	sampling, cancelSampling := context.WithCancel(context.WithoutCancel(ctx))
+	startSampler := func(node *experiment.Process) {
+		ch := make(chan error, 1)
+		samplerResults = append(samplerResults, ch)
+		go func() {
+			defer close(ch)
+			err := experiment.SampleResources(
+				sampling,
+				node,
+				j,
+				p.RequireUTC,
+				time.Duration(p.ClockUncertaintyNS),
+			)
+			if err != nil {
+				failRun(err)
+			}
+			ch <- err
+		}()
+	}
+	defer func() {
+		if resultErr != nil {
+			failRun(resultErr)
+		}
+		if actionsDone != nil {
+			resultErr = errors.Join(resultErr, <-actionsDone)
+		}
+		cancelSampling()
+		for _, ch := range samplerResults {
+			resultErr = errors.Join(resultErr, <-ch)
+		}
+		stop, stopCancel := context.WithTimeout(
+			context.WithoutCancel(ctx),
+			time.Duration(p.DrainNS),
+		)
+		defer stopCancel()
+		if peer != nil {
+			resultErr = errors.Join(resultErr, peer.Abort(stop))
+			if peerResult != nil {
+				resultErr = errors.Join(resultErr, <-peerResult)
+			}
+		}
+		if generator != nil {
+			resultErr = errors.Join(resultErr, generator.Process.Stop(stop))
+		}
+		if observers != nil {
+			observers.Stop()
+			resultErr = errors.Join(resultErr, observers.Err())
+		}
+		if bodies != nil {
+			resultErr = errors.Join(resultErr, bodies.Finish(stop))
+		}
+		for i := len(nodes) - 1; i >= 0; i-- {
+			if p.Nodes[i].Mode == "managed" {
+				resultErr = errors.Join(resultErr, nodes[i].Stop(stop))
+			}
+		}
+		for _, capture := range captures {
+			resultErr = errors.Join(resultErr, capture.Verify())
+		}
+		if tb.Failed() {
+			resultErr = errors.Join(
+				resultErr,
+				errors.New("benchmark correctness assertion failed"),
+			)
+		}
+		resultErr = errors.Join(
+			resultErr,
+			j.Finish(resultErr),
+			f.Sync(),
+			f.Close(),
+		)
+		if resultErr == nil {
+			for i, n := range nodes {
+				if p.Nodes[i].Mode == "managed" {
+					resultErr = errors.Join(
+						resultErr,
+						os.RemoveAll(n.Spec.StateDirectory),
+					)
+				}
+			}
+			for _, action := range p.Actions {
+				if action.Kind == "snapshot" {
+					resultErr = errors.Join(
+						resultErr,
+						os.RemoveAll(action.SnapshotDirectory),
+					)
+				}
+			}
+		}
+		dir, openErr := os.Open(p.ArtifactDirectory)
+		if openErr == nil {
+			resultErr = errors.Join(resultErr, dir.Sync(), dir.Close())
+		} else {
+			resultErr = errors.Join(resultErr, openErr)
+		}
+	}()
+	if err = j.Append("controller", 0, "trial.preparation", time.Now(), p); err != nil {
+		return err
+	}
+	for _, n := range p.Nodes {
+		var capture *experiment.NativeCapture
+		var observe func(experiment.JSONRecord) error
+		if n.RequireNative {
+			capture = &experiment.NativeCapture{}
+			observe = func(r experiment.JSONRecord) error {
+				if err := capture.Observe(r.Raw); err != nil {
+					return err
+				}
+				return transactions.native(n.Process.Name, r.Raw)
+			}
+		}
+		var proc *experiment.Process
+		if n.Mode == "managed" {
+			if err = prepareFreshExperimentState(n.Process.StateDirectory); err != nil {
+				return err
+			}
+			proc, err = experiment.StartProcess(
+				n.Process,
+				p.ArtifactDirectory,
+				j,
+				nil,
+				observe,
+			)
+		} else {
+			proc, err = experiment.AttachProcess(n.Process, n.PID, j)
+		}
+		if err != nil {
+			return err
+		}
+		nodes = append(nodes, proc)
+		processes[n.Process.Name] = proc
+		startSampler(proc)
+		if capture != nil {
+			captures = append(captures, capture)
+			nativeSources[n.Process.Name] = capture
+		}
+	}
+	if p.Peer != nil {
+		peer, err = experiment.StartPeer(
+			*p.Peer,
+			p.ArtifactDirectory,
+			j,
+			transactions.peer,
+		)
+		if err != nil {
+			return err
+		}
+		ready, cancel := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
+		err = peer.WaitReady(ready)
+		cancel()
+		if err != nil {
+			return err
+		}
+		ch := make(chan error, 1)
+		peerResult = ch
+		go func() {
+			defer close(ch)
+			err := peer.Finish(ctx)
+			if err == nil {
+				err = j.Append(
+					"controller",
+					0,
+					"trial.peer_offers.end",
+					time.Now(),
+					map[string]any{"duration_ns": p.Peer.DurationNS},
+				)
+			}
+			if err != nil {
+				failRun(err)
+			}
+			ch <- err
+		}()
+	}
+	var endpoints []NodeEndpoint
+	for _, n := range p.Nodes {
+		if n.Eligible {
+			endpoints = append(endpoints, n.Endpoint)
+		}
+	}
+	if err = j.Append("header-collector", 0, "collector.roles", time.Now(), map[string]any{"kind": "header-only", "endpoints": endpoints, "eligible_nodes": false}); err != nil {
+		return err
+	}
+	bodies, err = StartBodyCollector(
+		ctx,
+		endpoints,
+		p.NetworkMagic,
+		p.ArtifactDirectory,
+		p.BodyQueueCapacity,
+		j,
+		transactions.body,
+		failRun,
+	)
+	if err != nil {
+		return err
+	}
+	observers = StartObservers(
+		ctx,
+		endpoints,
+		p.NetworkMagic,
+		tb.Logf,
+		WithObservationJournal(j),
+		WithChainEvidenceSink(func(e ChainObservation) error {
+			if err := transactions.header(e); err != nil {
+				return err
+			}
+			return bodies.Enqueue(e)
+		}),
+	)
+	h := newTestHarness(
+		ctx,
+		tb,
+		endpoints,
+		WithNetworkMagic(p.NetworkMagic),
+		WithChainObservers(observers),
+	)
+	defer h.closeTipConnections(context.WithoutCancel(ctx))
+	if err = h.waitForAllNodesReady(ctx, time.Duration(p.ReadinessNS)); err != nil {
+		return err
+	}
+	ready, cancelReady := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
+	initial, progressErr := observers.Group().
+		AwaitAgreementAbove(ready, "initial real chain progress", 0)
+	err = progressErr
+	cancelReady()
+	if err != nil {
+		return err
+	}
+	if p.MinimumInitialUTxOEntries > 0 {
+		stateCtx, cancel := context.WithTimeout(
+			ctx,
+			time.Duration(p.ReadinessNS),
+		)
+		err = verifyInitialState(stateCtx, p, initial, j)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	var epochBaseline map[string]uint64
+	if p.MinimumEpochTransitions > 0 {
+		baselineCtx, cancel := context.WithTimeout(
+			ctx,
+			time.Duration(p.ReadinessNS),
+		)
+		epochBaseline, err = recordEpochBaseline(baselineCtx, p, initial, j)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	for i, node := range nodes {
+		if err = node.VerifyState(); err != nil {
+			return fmt.Errorf("%s state identity: %w", node.Spec.Name, err)
+		}
+		if err = node.VerifyEndpoint(p.Nodes[i].Endpoint.Address); err != nil {
+			return fmt.Errorf(
+				"%s NtN endpoint identity: %w",
+				node.Spec.Name,
+				err,
+			)
+		}
+		if err = node.VerifyEndpoint(p.Nodes[i].NtC); err != nil {
+			return fmt.Errorf(
+				"%s NtC endpoint identity: %w",
+				node.Spec.Name,
+				err,
+			)
+		}
+	}
+	if err = j.Append("controller", 0, "trial.ready", time.Now(), observers.Group().Snapshots()); err != nil {
+		return err
+	}
+	for _, check := range p.Plutus {
+		checkCtx, cancel := context.WithTimeout(
+			ctx,
+			time.Duration(p.ReadinessNS),
+		)
+		err = runPlutusCheck(checkCtx, p, check, nodes, j)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	start := time.Now().Add(250 * time.Millisecond)
+	if peer != nil {
+		if err = peer.Start(start); err != nil {
+			return err
+		}
+	}
+	if err = waitExperimentTime(ctx, start); err != nil {
+		return err
+	}
+	if b, ok := tb.(*testing.B); ok {
+		b.StartTimer()
+		defer b.StopTimer()
+	}
+	if err = j.Append("controller", 0, "trial.measurement.start", time.Now(), map[string]any{"scheduled": start.UTC(), "duration_ns": p.MeasurementNS}); err != nil {
+		return err
+	}
+	if p.Generator != nil {
+		generator, err = experiment.StartGenerator(
+			*p.Generator,
+			p.ArtifactDirectory,
+			j,
+			transactions.generator,
+		)
+		if err != nil {
+			return err
+		}
+		done := make(chan error, 1)
+		generatorResult = done
+		end := start.Add(time.Duration(p.MeasurementNS))
+		offers, cancel := context.WithDeadline(ctx, end)
+		go func() {
+			defer cancel()
+			err := generator.Finish(offers, end)
+			if err != nil {
+				failRun(err)
+			}
+			done <- err
+		}()
+	}
+	if len(p.Actions) > 0 {
+		done := make(chan error, 1)
+		actionsDone = done
+		runner := &networkActions{
+			plan:      p,
+			journal:   j,
+			processes: processes,
+			native:    nativeSources,
+			bodies:    bodies,
+			peerDone:  peerResult,
+		}
+		go func() {
+			defer close(done)
+			err := runner.run(ctx, start)
+			if err != nil {
+				failRun(err)
+			}
+			done <- err
+		}()
+	}
+	if err = waitExperimentTime(ctx, start.Add(time.Duration(p.MeasurementNS))); err != nil {
+		return err
+	}
+	if b, ok := tb.(*testing.B); ok {
+		b.StopTimer()
+	}
+	if actionsDone != nil {
+		if err = <-actionsDone; err != nil {
+			return err
+		}
+	}
+	if generatorResult != nil {
+		if err = <-generatorResult; err != nil {
+			return err
+		}
+	}
+	if err = j.Append("controller", 0, "trial.measurement.end", time.Now(), nil); err != nil {
+		return err
+	}
+	drain, cancelDrain := context.WithTimeout(ctx, time.Duration(p.DrainNS))
+	defer cancelDrain()
+	if peer != nil {
+		select {
+		case err = <-peerResult:
+			if err != nil {
+				return err
+			}
+		case <-drain.Done():
+			return context.Cause(drain)
+		}
+	}
+	var agreed ObservedHeader
+	if err = observers.Group().Await(drain, "post-workload stability", func(snaps []ChainSnapshot) bool {
+		for _, n := range p.Nodes {
+			if n.Eligible && n.RequiredPoint != nil && !transactions.state.HasHeader(n.Process.Name, n.RequiredPoint.Hash) {
+				return false
+			}
+		}
+		var ok bool
+		agreed, ok = stableExperimentHeader(snaps, 0, p.StabilityBlocks)
+		if ok && (agreed.BlockNumber < initial.BlockNumber || agreed.BlockNumber-initial.BlockNumber < p.MinimumNewBlocks) {
+			return false
+		}
+		return ok
+	}); err != nil {
+		return err
+	}
+	point := pcommon.NewPoint(agreed.Slot, agreed.Hash)
+	var reference *nodeparity.Snapshot
+	var referenceName string
+	snapshots := make(map[string]*nodeparity.Snapshot)
+	epochs := make(map[string]uint64)
+	var referenceEpoch uint64
+	appliedTips := make(map[string]ChainPoint)
+	appliedNumbers := make(map[string]uint64)
+	for _, n := range p.Nodes {
+		conn, err := nodeparity.Dial(drain, n.NtC, p.NetworkMagic)
+		if err != nil {
+			return err
+		}
+		if ^uint64(0)-agreed.BlockNumber < p.StabilityBlocks {
+			_ = conn.Close(context.WithoutCancel(drain))
+			return errors.New("stability block number overflow")
+		}
+		minimum := agreed.BlockNumber + p.StabilityBlocks
+		if n.RequiredPoint != nil && n.RequiredPoint.Number > minimum {
+			minimum = n.RequiredPoint.Number
+		}
+		applied, number, tipErr := awaitAppliedMinimum(drain, conn, minimum)
+		if tipErr != nil {
+			_ = conn.Close(context.WithoutCancel(drain))
+			return tipErr
+		}
+		appliedTips[n.Process.Name] = applied
+		appliedNumbers[n.Process.Name] = number
+		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.applied_tip", time.Now(), map[string]any{"point": applied, "block_number": number}); err != nil {
+			_ = conn.Close(context.WithoutCancel(drain))
+			return err
+		}
+		snapshot, queryErr := nodeparity.QuerySnapshot(conn, &point)
+		epoch, epochErr := queryPinnedEpoch(conn, &point)
+		queryErr = errors.Join(queryErr, epochErr)
+		closeErr := conn.Close(context.WithoutCancel(drain))
+		if err = errors.Join(queryErr, closeErr); err != nil {
+			return err
+		}
+		recording, recordErr := recordLedgerSnapshot(snapshot)
+		if recordErr != nil {
+			return recordErr
+		}
+		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.snapshot", time.Now(), map[string]any{"point": point, "snapshot": recording, "epoch": epoch}); err != nil {
+			return err
+		}
+		snapshots[n.Process.Name] = snapshot
+		epochs[n.Process.Name] = epoch
+		if n.Endpoint.IsReference {
+			reference = snapshot
+			referenceName = n.Process.Name
+			referenceEpoch = epoch
+		}
+	}
+	if reference == nil {
+		return errors.New(
+			"network trial has no independent reference ledger snapshot",
+		)
+	}
+	if err = verifyEpochTransitions(epochBaseline, epochs, p.MinimumEpochTransitions); err != nil {
+		return err
+	}
+	for name, epoch := range epochs {
+		if epoch != referenceEpoch {
+			return fmt.Errorf(
+				"epoch differs from reference at the explicit point for %s",
+				name,
+			)
+		}
+	}
+	for name, snapshot := range snapshots {
+		diff := nodeparity.DiffSnapshots(snapshot, reference)
+		if !diff.Empty() {
+			return fmt.Errorf(
+				"ledger state differs from reference at the explicit point for %s: %v",
+				name,
+				diff.Lines(),
+			)
+		}
+	}
+	if err = verifyCorpusCheckpoints(drain, p, j); err != nil {
+		return err
+	}
+	if err = observers.Group().Await(drain, "applied-tip headers", func(_ []ChainSnapshot) bool {
+		for _, n := range p.Nodes {
+			if n.Eligible && !transactions.state.HasHeader(n.Process.Name, hex.EncodeToString(appliedTips[n.Process.Name].Hash)) {
+				return false
+			}
+		}
+		return true
+	}); err != nil {
+		return err
+	}
+	for _, n := range p.Nodes {
+		if n.Eligible {
+			tip := appliedTips[n.Process.Name]
+			if err = transactions.state.VerifyAppliedHeader(n.Process.Name, hex.EncodeToString(tip.Hash), tip.Slot, appliedNumbers[n.Process.Name]); err != nil {
+				return err
+			}
+		}
+	}
+	observers.Stop()
+	if err = errors.Join(observers.Err(), bodies.Finish(drain)); err != nil {
+		return err
+	}
+	cancelSampling()
+	for _, ch := range samplerResults {
+		if sampleErr := <-ch; sampleErr != nil {
+			return sampleErr
+		}
+	}
+	for i, node := range nodes {
+		if p.Nodes[i].Mode == "managed" {
+			if err = node.Stop(drain); err != nil {
+				return err
+			}
+		}
+	}
+	for _, capture := range captures {
+		if err = capture.Verify(); err != nil {
+			return err
+		}
+	}
+	for _, n := range p.Nodes {
+		if !n.Eligible {
+			continue
+		}
+		rows, outcomeErr := transactions.state.Outcomes(
+			n.Process.Name,
+			hex.EncodeToString(agreed.Hash),
+			hex.EncodeToString(appliedTips[n.Process.Name].Hash),
+			p.StabilityBlocks,
+		)
+		if outcomeErr != nil {
+			return outcomeErr
+		}
+		if err = j.Append(n.Process.Name, n.Process.Generation, "transactions.outcomes", time.Now(), map[string]any{"point": ChainPoint{Slot: agreed.Slot, Hash: agreed.Hash}, "rows": rows, "unattributed_native": transactions.state.Unattributed(n.Process.Name)}); err != nil {
+			return err
+		}
+		if n.RequiredPoint != nil {
+			if err = transactions.state.VerifyRequiredPoint(n.Process.Name, *n.RequiredPoint, hex.EncodeToString(appliedTips[n.Process.Name].Hash)); err != nil {
+				return err
+			}
+		}
+		if err = verifyExpectedOutcomes(rows, *n.Outcomes); err != nil {
+			return fmt.Errorf("%s workload outcomes: %w", n.Process.Name, err)
+		}
+	}
+	if err = j.Append("controller", 0, "trial.drain.end", time.Now(), map[string]any{"reference": referenceName, "point": point}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func stableExperimentHeader(
+	snaps []ChainSnapshot,
+	minSlot, depth uint64,
+) (ObservedHeader, bool) {
+	if len(snaps) < 2 {
+		return ObservedHeader{}, false
+	}
+	for i := len(snaps[0].Headers) - 1; i >= 0; i-- {
+		h := snaps[0].Headers[i]
+		if h.Slot <= minSlot {
+			continue
+		}
+		stable := true
+		for _, s := range snaps {
+			hash, ok := s.HashAt(h.Slot)
+			if !s.Connected || !ok || !bytes.Equal(hash, h.Hash) ||
+				s.Tip.BlockNumber < h.BlockNumber ||
+				s.Tip.BlockNumber-h.BlockNumber < depth {
+				stable = false
+				break
+			}
+		}
+		if stable {
+			return h, true
+		}
+	}
+	return ObservedHeader{}, false
+}
+
+func prepareFreshExperimentState(path string) error {
+	if !filepath.IsAbs(path) {
+		return errors.New("managed state requires an absolute isolated path")
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		return fmt.Errorf("fresh state must not already exist: %w", err)
+	}
+	return nil
+}
+
+func waitExperimentTime(ctx context.Context, at time.Time) error {
+	timer := time.NewTimer(time.Until(at))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}

@@ -209,32 +209,7 @@ func (c *ObservedChain) RollForward(h ObservedHeader, serverTip ChainTip) {
 func (c *ObservedChain) RollBackward(point ChainPoint, serverTip ChainTip) {
 	c.mu.Lock()
 	before := len(c.headers)
-	if point.IsOrigin() {
-		c.headers = nil
-		c.tip = ChainTip{}
-	} else {
-		keep := 0
-		for _, h := range c.headers {
-			if h.Slot > point.Slot {
-				break
-			}
-			keep++
-		}
-		c.headers = c.headers[:keep]
-		// Recover the block number from the retained chain: the
-		// rollback point is normally a header we already saw, but a
-		// point below the retained window leaves the nearest header
-		// below it as the best available answer.
-		var blockNum uint64
-		if keep > 0 {
-			blockNum = c.headers[keep-1].BlockNumber
-		}
-		c.tip = ChainTip{
-			SlotNumber:  point.Slot,
-			BlockNumber: blockNum,
-			Hash:        point.Hash,
-		}
-	}
+	c.rewindLocked(point)
 	// Truncation only ever shrinks the slice, so the difference is
 	// non-negative.
 	//nolint:gosec // before >= len(c.headers) by construction
@@ -246,6 +221,46 @@ func (c *ObservedChain) RollBackward(point ChainPoint, serverTip ChainTip) {
 	c.rollBackwards++
 	c.mu.Unlock()
 	c.notify.signal()
+}
+
+// ReconcileIntersection resets the current branch to the peer's full agreed
+// point before catch-up. Reconnecting is not itself a RollBackward message.
+func (c *ObservedChain) ReconcileIntersection(
+	point ChainPoint,
+	serverTip ChainTip,
+) {
+	c.mu.Lock()
+	c.rewindLocked(point)
+	c.serverTip = serverTip
+	c.mu.Unlock()
+	c.notify.signal()
+}
+
+func (c *ObservedChain) rewindLocked(point ChainPoint) {
+	if point.IsOrigin() {
+		c.headers = nil
+		c.tip = ChainTip{}
+	} else {
+		keep := 0
+		for _, h := range c.headers {
+			if h.Slot > point.Slot || (h.Slot == point.Slot && !bytes.Equal(h.Hash, point.Hash)) {
+				break
+			}
+			keep++
+		}
+		c.headers = c.headers[:keep]
+		// A neighboring slot or a different hash cannot supply the block
+		// number of a point absent from the retained window.
+		var blockNum uint64
+		if keep > 0 && c.headers[keep-1].Slot == point.Slot && bytes.Equal(c.headers[keep-1].Hash, point.Hash) {
+			blockNum = c.headers[keep-1].BlockNumber
+		}
+		c.tip = ChainTip{
+			SlotNumber:  point.Slot,
+			BlockNumber: blockNum,
+			Hash:        point.Hash,
+		}
+	}
 }
 
 // Connected records that the observer established (or re-established) a

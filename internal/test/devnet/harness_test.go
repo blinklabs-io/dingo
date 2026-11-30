@@ -17,6 +17,8 @@
 package devnet
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -131,4 +133,18 @@ func TestHarnessVerifyConsensus(t *testing.T) {
 	// times for convergence.
 	tolerance := 3 * cfg.SecurityParam
 	h.VerifyChainConsensus(tolerance, cfg.ExpectedBlockTime()*20)
+}
+
+func TestHarnessReadinessPreservesCancellationCause(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("managed daemon exited during startup")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	h := &TestHarness{
+		t:         t,
+		endpoints: []NodeEndpoint{{Name: "stopped"}},
+		observers: &ChainObservers{group: NewChainGroup("stopped")},
+	}
+	err := h.waitForAllNodesReady(ctx, 50*time.Millisecond)
+	require.ErrorIs(t, err, cause)
 }

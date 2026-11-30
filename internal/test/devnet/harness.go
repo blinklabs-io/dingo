@@ -45,7 +45,7 @@ const ChainStartTimeout = 90 * time.Second
 // TestHarness manages connections to DevNet nodes and provides
 // helper methods for querying chain state and verifying consensus.
 type TestHarness struct {
-	t                *testing.T
+	t                testing.TB
 	endpoints        []NodeEndpoint
 	networkMagic     uint32
 	observers        *ChainObservers
@@ -62,7 +62,16 @@ type chainTipConnection struct {
 // The default network magic (42) is used unless overridden with
 // WithNetworkMagic.
 func NewTestHarness(
-	t *testing.T,
+	t testing.TB,
+	endpoints []NodeEndpoint,
+	opts ...HarnessOptionFunc,
+) *TestHarness {
+	return newTestHarness(t.Context(), t, endpoints, opts...)
+}
+
+func newTestHarness(
+	ctx context.Context,
+	t testing.TB,
 	endpoints []NodeEndpoint,
 	opts ...HarnessOptionFunc,
 ) *TestHarness {
@@ -76,8 +85,10 @@ func NewTestHarness(
 	for _, opt := range opts {
 		opt(h)
 	}
-	t.Cleanup(h.closeTipConnections)
-	h.startFailureCapture()
+	t.Cleanup(func() { h.closeTipConnections(context.WithoutCancel(ctx)) })
+	if h.observers == nil {
+		h.startFailureCapture(ctx)
+	}
 	return h
 }
 
@@ -97,13 +108,13 @@ const captureTimeout = time.Minute
 // cannot forget it. It stays off unless run-tests.sh gave it somewhere to
 // write and the topology names containers to read, which keeps it out of
 // the way of tests that construct endpoints they never dial.
-func (h *TestHarness) startFailureCapture() {
+func (h *TestHarness) startFailureCapture(ctx context.Context) {
 	root, _ := ArtifactDir()
 	plan, ok := PlanFailureCapture(root, h.t.Name(), h.endpoints)
 	if !ok {
 		return
 	}
-	obsCtx, cancelObs := context.WithCancel(context.Background())
+	obsCtx, cancelObs := context.WithCancel(ctx)
 	observers := StartObservers(
 		obsCtx, h.endpoints, h.networkMagic, h.t.Logf,
 	)
@@ -118,13 +129,13 @@ func (h *TestHarness) startFailureCapture() {
 		}
 		snapshots := observers.Group().Snapshots()
 		capCtx, cancelCap := context.WithTimeout(
-			context.Background(), captureTimeout,
+			context.WithoutCancel(ctx), captureTimeout,
 		)
 		defer cancelCap()
 		// A nil source still preserves the observed chains, which
 		// are recorded in-process and need no Docker.
 		var src ArtifactSource
-		if ctl, err := NewNodeControl(h.t.Logf); err != nil {
+		if ctl, err := newNodeControl(capCtx, h.t.Logf); err != nil {
 			h.t.Logf(
 				"harness: docker unusable for failure capture: %v", err,
 			)
@@ -137,6 +148,13 @@ func (h *TestHarness) startFailureCapture() {
 
 // HarnessOptionFunc configures a TestHarness.
 type HarnessOptionFunc func(*TestHarness)
+
+// WithChainObservers borrows an experiment's existing sessions and durable
+// evidence capture instead of adding an undeclared second set of clients.
+// The experiment retains responsibility for stopping its observers.
+func WithChainObservers(observers *ChainObservers) HarnessOptionFunc {
+	return func(h *TestHarness) { h.observers = observers }
+}
 
 // WithNetworkMagic overrides the default network magic value.
 func WithNetworkMagic(magic uint32) HarnessOptionFunc {
@@ -235,6 +253,7 @@ func (h *TestHarness) persistentTipConnection(
 }
 
 func (h *TestHarness) dropTipConnection(
+	ctx context.Context,
 	endpoint NodeEndpoint,
 	conn *chainTipConnection,
 ) {
@@ -244,11 +263,11 @@ func (h *TestHarness) dropTipConnection(
 	}
 	h.tipConnectionsMu.Unlock()
 	conn.mu.Lock()
-	_ = conn.conn.Close(context.Background())
+	_ = conn.conn.Close(context.WithoutCancel(ctx))
 	conn.mu.Unlock()
 }
 
-func (h *TestHarness) closeTipConnections() {
+func (h *TestHarness) closeTipConnections(ctx context.Context) {
 	h.tipConnectionsMu.Lock()
 	connections := make([]*chainTipConnection, 0, len(h.tipConnections))
 	for _, conn := range h.tipConnections {
@@ -258,7 +277,7 @@ func (h *TestHarness) closeTipConnections() {
 	h.tipConnectionsMu.Unlock()
 	for _, conn := range connections {
 		conn.mu.Lock()
-		_ = conn.conn.Close(context.Background())
+		_ = conn.conn.Close(context.WithoutCancel(ctx))
 		conn.mu.Unlock()
 	}
 }
@@ -288,6 +307,13 @@ func chainTipFromConnection(
 func (h *TestHarness) GetChainTip(
 	endpoint NodeEndpoint,
 ) (ChainTip, error) {
+	return h.getChainTip(h.t.Context(), endpoint)
+}
+
+func (h *TestHarness) getChainTip(
+	ctx context.Context,
+	endpoint NodeEndpoint,
+) (ChainTip, error) {
 	if h.observers != nil {
 		chain := h.observers.Chain(endpoint.Name)
 		if chain == nil {
@@ -308,7 +334,7 @@ func (h *TestHarness) GetChainTip(
 		if err != nil {
 			return ChainTip{}, err
 		}
-		defer conn.Close(context.Background()) //nolint:errcheck
+		defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 		return chainTipFromConnection(endpoint, conn)
 	}
 
@@ -320,7 +346,7 @@ func (h *TestHarness) GetChainTip(
 	tip, err := chainTipFromConnection(endpoint, conn.conn)
 	conn.mu.Unlock()
 	if err != nil {
-		h.dropTipConnection(endpoint, conn)
+		h.dropTipConnection(ctx, endpoint, conn)
 	}
 	return tip, err
 }
@@ -554,26 +580,38 @@ func (h *TestHarness) WaitForChainStart(timeout time.Duration) ChainTip {
 // endpoints so the total wait is bounded by timeout, not N*timeout.
 func (h *TestHarness) WaitForAllNodesReady(timeout time.Duration) {
 	h.t.Helper()
-	deadline := time.Now().Add(timeout)
+	require.NoError(h.t, h.waitForAllNodesReady(h.t.Context(), timeout))
+}
+
+func (h *TestHarness) waitForAllNodesReady(
+	ctx context.Context,
+	timeout time.Duration,
+) error {
+	h.t.Helper()
+	ready, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
 	for _, ep := range h.endpoints {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			h.t.Fatalf(
-				"deadline expired before checking %s", ep.Name,
-			)
-		}
-		require.Eventually(h.t, func() bool {
-			_, err := h.GetChainTip(ep)
-			if err != nil {
-				h.t.Logf(
-					"WaitForAllNodesReady: %s not ready: %v",
-					ep.Name, err,
-				)
-				return false
+		for {
+			if err := context.Cause(ready); err != nil {
+				return fmt.Errorf("readiness for %s: %w", ep.Name, err)
 			}
-			return true
-		}, remaining, 2*time.Second,
-			"%s did not become ready within %s", ep.Name, timeout,
-		)
+			if _, err := h.getChainTip(ready, ep); err == nil {
+				break
+			} else {
+				h.t.Logf("WaitForAllNodesReady: %s not ready: %v", ep.Name, err)
+			}
+			select {
+			case <-ready.Done():
+				return fmt.Errorf(
+					"readiness for %s: %w",
+					ep.Name,
+					context.Cause(ready),
+				)
+			case <-ticker.C:
+			}
+		}
 	}
+	return nil
 }

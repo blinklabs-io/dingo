@@ -528,6 +528,31 @@ measurement. The [benchmark reference](docs/benchmarks.md#complete-lifecycle-obs
 defines the observation identities and boundaries. This adds no stored schema
 or database format.
 
+## Benchmark orchestration
+
+The opt-in Linux benchmark adapters live in `internal/test/devnet` and the
+`cmd/dingo` test binary. They share readiness and chain-agreement helpers through
+`testing.TB`, then control ordinary managed daemons or verify existing isolated
+processes. Attachments never grant lifecycle control. Process ownership uses
+kernel PID-generation handles; runtime resources belong to the daemon, not the
+benchmark controller.
+
+`internal/test/devnet/experiment` owns the durable evidence journal, raw stream
+framing, native completeness checks, external workload adapters and transaction
+ancestry accounting. Header observers and separate body-fetch clients retain
+full history independently of the scenario helper's bounded memory. They are
+collector roles rather than eligible cluster nodes. Declared disruptions pause
+body collection and keep queued work until the managed node is ready again.
+
+Corpus replay, the reference generator, existing evaluation and Bark lifecycle
+APIs exercise production operations without test hooks in node components.
+Correctness queries acquire explicit full points on Dingo and the independent
+reference. Fixed windows, fresh mutable state, cache declarations, asynchronous
+completion and recording quality are prerequisites for interpreting the output.
+The [controlled benchmark guide](internal/test/devnet/experiment/README.md)
+describes execution and artifacts. This changes no database format or runtime
+component boundary.
+
 ## External interfaces
 
 Node-to-node protocols exchange chain data and participate in peer governance.
