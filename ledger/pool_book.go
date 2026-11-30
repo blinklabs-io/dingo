@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"cmp"
 	"math"
+	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -46,6 +48,84 @@ type poolBook struct {
 	// staged is the staged pool events the read sees, taken at its first
 	// use. A book serves one read.
 	staged *stagedPoolHistory
+	// applies is ls.utxoSetApplies as staged was taken.
+	applies uint64
+	// share keeps the committed histories of the reads of one LedgerView,
+	// when the book serves one.
+	share *poolHistoryShare
+}
+
+// poolHistoryShare keeps the committed pool histories the reads of one
+// LedgerView took. A transaction's validation reads a pool's state and
+// registrations several times, and checks its VRF and BLS keys against every
+// pool; each read built its own book and read the committed history again.
+// A pool re-registered thousands of times made each of those reads decode
+// thousands of events, and one Musashi endorser block of 3023 transactions
+// took sixteen minutes to apply. A kept history serves a later read only
+// while no batch has begun applying to the set since the earlier read took
+// its staged batches: a batch applied in between is then in neither the
+// kept history nor the later read's staged batches.
+type poolHistoryShare struct {
+	mu      sync.Mutex
+	txn     ledgerdb.Txn
+	hist    PoolHistoryReader
+	applies uint64
+	pools   map[string][]PoolEvent
+}
+
+// newPoolHistoryShare returns a share for the reads made in txn.
+func newPoolHistoryShare(txn ledgerdb.Txn) *poolHistoryShare {
+	return &poolHistoryShare{txn: txn}
+}
+
+// get returns a copy of the history kept for pool when it was read from hist
+// with no batch begun applying since applies.
+func (s *poolHistoryShare) get(
+	hist PoolHistoryReader,
+	applies uint64,
+	pool []byte,
+) ([]PoolEvent, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pools == nil || s.applies != applies ||
+		!samePoolHistoryReader(s.hist, hist) {
+		return nil, false
+	}
+	events, ok := s.pools[string(pool)]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(events), true
+}
+
+// put keeps events, pool's history read from hist after a read took its
+// staged batches at applies, and drops what was kept at any other applies
+// or from any other reader.
+func (s *poolHistoryShare) put(
+	hist PoolHistoryReader,
+	applies uint64,
+	pool []byte,
+	events []PoolEvent,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pools == nil || s.applies != applies ||
+		!samePoolHistoryReader(s.hist, hist) {
+		s.pools = make(map[string][]PoolEvent)
+		s.applies = applies
+		s.hist = hist
+	}
+	s.pools[string(pool)] = slices.Clone(events)
+}
+
+// samePoolHistoryReader reports whether a and b are one reader. Readers of a
+// type that cannot be compared are never the same.
+func samePoolHistoryReader(a, b PoolHistoryReader) bool {
+	ta := reflect.TypeOf(a)
+	if ta == nil || ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // poolBook returns the set's pool book, or
@@ -68,7 +148,7 @@ func (ls *LedgerState) poolBook(txn ledgerdb.Txn) (*poolBook, error) {
 // stagedHistory returns the staged pool events the read sees.
 func (b *poolBook) stagedHistory() *stagedPoolHistory {
 	if b.staged == nil {
-		b.staged = b.ls.stagedPoolHistory(b.txn)
+		b.staged, b.applies = b.ls.stagedPoolHistory(b.txn)
 	}
 	return b.staged
 }
@@ -78,11 +158,28 @@ func (b *poolBook) stagedHistory() *stagedPoolHistory {
 // applies in between shows in both and its events replace themselves.
 func (b *poolBook) events(pool []byte) ([]PoolEvent, error) {
 	staged := b.stagedHistory()
-	committed, err := b.hist.PoolHistory(pool)
+	committed, err := b.committed(pool)
 	if err != nil {
 		return nil, err
 	}
 	return staged.view(committed, pool), nil
+}
+
+// committed returns pool's committed events, from the book's share when it
+// keeps them for the batches the read's staged events were taken at.
+func (b *poolBook) committed(pool []byte) ([]PoolEvent, error) {
+	if b.share == nil {
+		return b.hist.PoolHistory(pool)
+	}
+	if events, ok := b.share.get(b.hist, b.applies, pool); ok {
+		return events, nil
+	}
+	events, err := b.hist.PoolHistory(pool)
+	if err != nil {
+		return nil, err
+	}
+	b.share.put(b.hist, b.applies, pool, events)
+	return events, nil
 }
 
 // pools returns every pool with a certificate event, sorted by key hash.

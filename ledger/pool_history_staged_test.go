@@ -121,7 +121,7 @@ func TestStagedPoolHistoryViewMatchesSequentialApply(t *testing.T) {
 			batches = append(batches, b)
 		}
 		ls := overlayLedger(batches...)
-		staged := ls.stagedPoolHistory(nil)
+		staged, _ := ls.stagedPoolHistory(nil)
 		for _, p := range pools {
 			want := sequentialPoolHistoryView(committed[string(p)], batches, p)
 			got := staged.view(slices.Clone(committed[string(p)]), p)

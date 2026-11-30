@@ -153,10 +153,14 @@ type stagedPoolRef struct {
 	batch, index int
 }
 
-// stagedPoolHistory returns the pool events of the batches txn sees.
-func (ls *LedgerState) stagedPoolHistory(txn ledgerdb.Txn) *stagedPoolHistory {
+// stagedPoolHistory returns the pool events of the batches txn sees, and
+// the count of batches begun applying to the set as it took them.
+func (ls *LedgerState) stagedPoolHistory(
+	txn ledgerdb.Txn,
+) (*stagedPoolHistory, uint64) {
 	ls.utxoSetApplyMu.RLock()
 	defer ls.utxoSetApplyMu.RUnlock()
+	applies := ls.utxoSetApplies.Load()
 	batches := ls.stagedBatchesSeenBy(txn)
 	ls.utxoSetMu.Lock()
 	defer ls.utxoSetMu.Unlock()
@@ -186,7 +190,7 @@ func (ls *LedgerState) stagedPoolHistory(txn ledgerdb.Txn) *stagedPoolHistory {
 		}
 		h.batches = append(h.batches, sb)
 	}
-	return h
+	return h, applies
 }
 
 func (h *stagedPoolHistory) event(r stagedPoolRef) PoolEvent {
