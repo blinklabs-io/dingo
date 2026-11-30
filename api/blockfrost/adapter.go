@@ -4113,7 +4113,9 @@ func (a *NodeAdapter) Transaction(
 	ctx context.Context,
 	hash []byte,
 ) (TransactionInfo, error) {
-	tx, block, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, block, decodedTx, earlierInBlock, err := a.decodedTransactionInBlock(
+		ctx, hash,
+	)
 	if err != nil {
 		return TransactionInfo{}, err
 	}
@@ -4162,6 +4164,7 @@ func (a *NodeAdapter) Transaction(
 		decodedTx,
 		uint(decodedTx.Type()), //nolint:gosec // era IDs are small
 		tx.Slot,
+		earlierInBlock,
 	)
 	if err != nil {
 		return TransactionInfo{}, fmt.Errorf(
@@ -4377,7 +4380,7 @@ func (a *NodeAdapter) TransactionCBOR(
 	ctx context.Context,
 	hash []byte,
 ) ([]byte, error) {
-	_, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	_, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4440,7 +4443,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 	ctx context.Context,
 	hash []byte,
 ) (TransactionUTXOsInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return TransactionUTXOsInfo{}, err
 	}
@@ -4625,7 +4628,7 @@ func (a *NodeAdapter) TransactionDelegations(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionDelegationInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4701,7 +4704,7 @@ func (a *NodeAdapter) TransactionStakeAddresses(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionStakeAddressInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4773,7 +4776,7 @@ func (a *NodeAdapter) TransactionWithdrawals(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionWithdrawalInfo, error) {
-	_, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	_, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4797,7 +4800,7 @@ func (a *NodeAdapter) TransactionMIRs(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionMIRInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4868,7 +4871,7 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionPoolUpdateInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4962,7 +4965,7 @@ func (a *NodeAdapter) TransactionPoolRetires(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionPoolRetireInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4997,7 +5000,7 @@ func (a *NodeAdapter) TransactionRedeemers(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionRedeemerInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -5089,7 +5092,7 @@ func (a *NodeAdapter) TransactionRequiredSigners(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionRequiredSignerInfo, error) {
-	_, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	_, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -5136,36 +5139,58 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 	return ret, nil
 }
 
-func findTransactionInSlice(
+// transactionIndexInSlice returns the position of the transaction with hash
+// in txs, trying the stored block index first, or -1 when it is absent.
+func transactionIndexInSlice(
 	txs []lcommon.Transaction,
 	hash []byte,
 	index uint32,
-) lcommon.Transaction {
+) int {
 	if int(index) < len(txs) && bytes.Equal(txs[index].Hash().Bytes(), hash) {
-		return txs[index]
+		return int(index)
 	}
-	for _, tx := range txs {
+	for i, tx := range txs {
 		if bytes.Equal(tx.Hash().Bytes(), hash) {
-			return tx
+			return i
 		}
 	}
-	return nil
+	return -1
 }
 
 func (a *NodeAdapter) decodedTransactionByHash(
 	ctx context.Context,
 	hash []byte,
-) (*models.Transaction, models.Block, lcommon.Transaction, error) {
+) (*models.Transaction, lcommon.Transaction, error) {
+	tx, _, decodedTx, _, err := a.decodedTransactionInBlock(ctx, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tx, decodedTx, nil
+}
+
+// decodedTransactionInBlock returns the stored transaction with hash, its
+// block, the decoded transaction and the decoded transactions before it in
+// the block.
+func (a *NodeAdapter) decodedTransactionInBlock(
+	ctx context.Context,
+	hash []byte,
+) (
+	*models.Transaction,
+	models.Block,
+	lcommon.Transaction,
+	[]lcommon.Transaction,
+	error,
+) {
 	tx, err := a.db().GetTransactionByHash(ctx, hash, nil)
 	if err != nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"get transaction by hash %x: %w",
 			hash,
 			err,
 		)
 	}
 	if tx == nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"transaction %x: %w",
 			hash,
 			ErrTransactionNotFound,
@@ -5174,14 +5199,14 @@ func (a *NodeAdapter) decodedTransactionByHash(
 	block, err := a.ledgerState.BlockByHash(ctx, tx.BlockHash)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
-			return nil, models.Block{}, nil, fmt.Errorf(
+			return nil, models.Block{}, nil, nil, fmt.Errorf(
 				"transaction %x block %x: %w",
 				hash,
 				tx.BlockHash,
 				ErrTransactionNotFound,
 			)
 		}
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"get block for transaction %x: %w",
 			hash,
 			err,
@@ -5189,23 +5214,23 @@ func (a *NodeAdapter) decodedTransactionByHash(
 	}
 	decodedTransactions, err := a.ledgerState.BlockTransactions(ctx, block)
 	if err != nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"get transactions for block %x for transaction %x: %w",
 			tx.BlockHash,
 			hash,
 			err,
 		)
 	}
-	decodedTx := findTransactionInSlice(decodedTransactions, hash, tx.BlockIndex)
-	if decodedTx == nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+	index := transactionIndexInSlice(decodedTransactions, hash, tx.BlockIndex)
+	if index < 0 || index >= len(decodedTransactions) {
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"transaction %x not found in block %x: %w",
 			hash,
 			tx.BlockHash,
 			ErrTransactionNotFound,
 		)
 	}
-	return tx, block, decodedTx, nil
+	return tx, block, decodedTransactions[index], decodedTransactions[:index], nil
 }
 
 type transactionCertificate struct {
@@ -5758,19 +5783,28 @@ func (a *NodeAdapter) transactionDeposit(
 	tx lcommon.Transaction,
 	eraID uint,
 	slot uint64,
+	earlierInBlock []lcommon.Transaction,
 ) (uint64, error) {
-	return a.transactionDepositFrom(a.db(), ctx, tx, eraID, slot)
+	db := a.db()
+	return a.transactionDepositFrom(db, ctx, tx, eraID, slot, &poolStateBefore{
+		ctx:            ctx,
+		db:             db,
+		slot:           slot,
+		storedBefore:   slot,
+		earlierInBlock: earlierInBlock,
+	})
 }
 
 // transactionDepositFrom prices the deposits of tx under the rules of era
 // eraID, an era ID rather than a block type, with the protocol parameters
-// stored in db.
+// stored in db. pools is the pool registration state tx is validated against.
 func (a *NodeAdapter) transactionDepositFrom(
 	db *database.Database,
 	ctx context.Context,
 	tx lcommon.Transaction,
 	eraID uint,
 	slot uint64,
+	pools *poolStateBefore,
 ) (uint64, error) {
 	era := eras.GetEraById(eraID)
 	if era == nil || era.CertDepositFunc == nil {
@@ -5781,6 +5815,10 @@ func (a *NodeAdapter) transactionDepositFrom(
 		return 0, err
 	}
 	var total uint64
+	// The ledger charges a pool registration's deposit at most once per pool
+	// in a transaction, and only when the pool is not registered before it;
+	// re-registering a registered pool updates its parameters for free.
+	seenPools := make(map[lcommon.PoolKeyHash]struct{})
 	for _, cert := range tx.Certificates() {
 		deposit, err := era.CertDepositFunc(cert, pparams)
 		if err != nil {
@@ -5789,9 +5827,130 @@ func (a *NodeAdapter) transactionDepositFrom(
 			}
 			return 0, err
 		}
+		if reg, ok := cert.(*lcommon.PoolRegistrationCertificate); ok &&
+			deposit > 0 {
+			if _, seen := seenPools[reg.Operator]; seen {
+				continue
+			}
+			seenPools[reg.Operator] = struct{}{}
+			due, err := lcommon.PoolRegistrationDepositDue(
+				pools, pools.slot, reg.Operator,
+			)
+			if err != nil {
+				return 0, fmt.Errorf(
+					"pool %x registration deposit: %w",
+					reg.Operator.Bytes(),
+					err,
+				)
+			}
+			if !due {
+				continue
+			}
+		}
 		total += deposit
 	}
 	return total, nil
+}
+
+// poolStateBefore is the pool registration state immediately before a
+// transaction, for lcommon.PoolRegistrationDepositDue. That rule reads only
+// PoolCurrentState and EpochForSlot; the embedded LedgerState is nil and
+// any other query panics.
+//
+// The stored pool rows already include the transaction's own certificates
+// and those of the transactions after it in its block, so only rows before
+// storedBefore are read, and the certificates of the block's earlier
+// transactions are replayed on top of them in chain order.
+type poolStateBefore struct {
+	lcommon.LedgerState
+	ctx context.Context
+	db  *database.Database
+	// slot is the slot the transaction is validated at.
+	slot uint64
+	// storedBefore bounds the stored rows that precede the transaction.
+	storedBefore   uint64
+	earlierInBlock []lcommon.Transaction
+}
+
+// PoolCurrentState reports the pool's latest registration and the epoch of
+// its pending retirement, as ledger.PoolLatestEvents resolves them, from the
+// state before the transaction. PoolRegistered reads only whether the
+// registration is present, so a placeholder certificate stands in for it.
+func (s *poolStateBefore) PoolCurrentState(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, *uint64, error) {
+	history := &models.Pool{}
+	pool, err := s.db.GetPool(s.ctx, pkh, true, nil)
+	switch {
+	case errors.Is(err, models.ErrPoolNotFound):
+	case err != nil:
+		return nil, nil, err
+	default:
+		for _, reg := range pool.Registration {
+			if reg.AddedSlot < s.storedBefore {
+				history.Registration = append(history.Registration, reg)
+			}
+		}
+		for _, ret := range pool.Retirement {
+			if ret.AddedSlot < s.storedBefore {
+				history.Retirement = append(history.Retirement, ret)
+			}
+		}
+	}
+	// Replayed rows sit at storedBefore, after every stored row kept above,
+	// and their certificate IDs order them within it.
+	var position uint
+	for _, tx := range s.earlierInBlock {
+		if !tx.IsValid() {
+			continue
+		}
+		for _, cert := range tx.Certificates() {
+			position++
+			switch c := cert.(type) {
+			case *lcommon.PoolRegistrationCertificate:
+				if c.Operator == pkh {
+					history.Registration = append(
+						history.Registration,
+						models.PoolRegistration{
+							AddedSlot:     s.storedBefore,
+							CertificateID: position,
+						},
+					)
+				}
+			case *lcommon.PoolRetirementCertificate:
+				if c.PoolKeyHash == pkh {
+					history.Retirement = append(
+						history.Retirement,
+						models.PoolRetirement{
+							AddedSlot:     s.storedBefore,
+							CertificateID: position,
+							Epoch:         c.Epoch,
+						},
+					)
+				}
+			}
+		}
+	}
+	latest, retirementEpoch := ledger.PoolLatestEvents(history)
+	if latest == nil {
+		return nil, nil, nil
+	}
+	return &lcommon.PoolRegistrationCertificate{Operator: pkh},
+		retirementEpoch, nil
+}
+
+// EpochForSlot returns the stored epoch holding slot.
+func (s *poolStateBefore) EpochForSlot(slot uint64) (uint64, error) {
+	txn := s.db.Transaction(s.ctx, false)
+	defer txn.Release()
+	epoch, err := s.db.GetEpochBySlot(slot, txn)
+	if err != nil {
+		return 0, err
+	}
+	if epoch == nil {
+		return 0, fmt.Errorf("no epoch holds slot %d", slot)
+	}
+	return epoch.EpochId, nil
 }
 
 func (a *NodeAdapter) protocolParamsForSlot(
