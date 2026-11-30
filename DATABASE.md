@@ -9519,6 +9519,9 @@ active pool set `GetActivePoolKeyHashes` resolves (the tip slot and the
 registration/retirement CTE). Completeness and the fallback are the same as for
 `GetStakeByPools`, evaluated across the whole active set. It runs on the
 caller's transaction; a read transaction's context cancels the statement.
+Even complete, the aggregate visits every active delegator's account and
+aggregate row, so its cost grows with the delegator count (seconds on
+mainnet).
 
 ### `GetRewardBalanceByPools` and `GetActivePoolRewardBalanceTotal`
 
@@ -9538,7 +9541,12 @@ returns. Folding marks a row folded in the write that adds it to
 query over `account.reward` and one over the joined pending rows, and adds
 the two in Go, since the columns may differ in type across engines. Pool detail and `/pools/extended`
 `live_stake`, and the network live stake that `/network` and pool
-`live_size` use, are the UTxO read plus the reward read. The account route's
+`live_size` use, are the UTxO read plus the reward read. The Blockfrost
+adapter keeps that network total in memory under the IndexerDB tip (slot and
+hash) stored in the read transaction it was summed in, so requests at one tip
+share one computation. The IndexerDB writer moves its tip in the transaction
+that changes these rows, so an applied or rolled-back block changes the key
+and the next request sums the total again. The account route's
 `controlled_amount` likewise adds the account's reward balance and pending
 reward credits, the value it reports as `withdrawable_amount`, to
 `GetControlledAmountByCredential`, so a pool's live stake equals the sum of

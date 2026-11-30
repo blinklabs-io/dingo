@@ -20,24 +20,26 @@ import (
 	"sync"
 )
 
-// activePoolCacheKey identifies the chain state an active pool list was
-// computed at. The active set only changes when a block is applied or rolled
-// back, and either moves the tip, so a list is valid for exactly one tip
-// point.
-type activePoolCacheKey struct {
+// tipCacheKey identifies the chain state a cached value was computed at. The
+// IndexerDB's rows only change when a block is applied or rolled back, and
+// either moves its tip in the same transaction, so a value read from one
+// snapshot is valid for exactly the tip stored in that snapshot. The hash
+// tells a block on another fork at the same slot apart.
+type tipCacheKey struct {
 	slot uint64
 	hash string
 }
 
-// activePoolCache holds the ordered active pool key hashes for the latest tip
-// it served. Computing them ranks every pool registration and retirement
-// certificate ever recorded, so concurrent requests at one tip share a single
-// computation and later ones reuse its result. The zero value is ready to use.
-type activePoolCache struct {
+// tipCache holds a value derived from the chain state for the latest tip it
+// served. Concurrent requests at one tip share a single computation and later
+// ones reuse its result; a request at any other tip recomputes, so a value is
+// never served for a state it was not read from. The zero value is ready to
+// use.
+type tipCache[T any] struct {
 	mu      sync.Mutex
 	valid   bool
-	key     activePoolCacheKey
-	hashes  [][]byte
+	key     tipCacheKey
+	value   T
 	loading chan struct{}
 	// onWait is a test hook, nil in production. It is called, without mu
 	// held, just before a caller parks on an in-flight load, so a test can
@@ -46,22 +48,23 @@ type activePoolCache struct {
 	onWait func()
 }
 
-// get returns the active pool key hashes for key, calling load when no list
-// for key is cached. load must compute the list from the state key names; see
-// PoolsList. A caller that finds a load in flight waits for it, or for ctx,
-// and then rechecks the cache; a failed or panicking load is not cached and
-// releases the waiters. The returned slice is the caller's to reorder.
-func (c *activePoolCache) get(
+// get returns the value for key, calling load when no value for key is
+// cached. load must compute the value from the snapshot whose stored tip is
+// key. A caller that finds a load in flight waits for it, or for ctx, and then
+// rechecks the cache; a failed or panicking load is not cached and releases
+// the waiters. The cache keeps the value load returns, so a caller must not
+// modify what get returns.
+func (c *tipCache[T]) get(
 	ctx context.Context,
-	key activePoolCacheKey,
-	load func() ([][]byte, error),
-) ([][]byte, error) {
+	key tipCacheKey,
+	load func() (T, error),
+) (T, error) {
 	for {
 		c.mu.Lock()
 		if c.valid && c.key == key {
-			hashes := slices.Clone(c.hashes)
+			value := c.value
 			c.mu.Unlock()
-			return hashes, nil
+			return value, nil
 		}
 		if wait := c.loading; wait != nil {
 			onWait := c.onWait
@@ -73,7 +76,8 @@ func (c *activePoolCache) get(
 			case <-wait:
 				continue
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				var zero T
+				return zero, ctx.Err()
 			}
 		}
 		done := make(chan struct{})
@@ -86,26 +90,44 @@ func (c *activePoolCache) get(
 
 // run executes load and releases the in-flight slot in a defer, so a panic in
 // load cannot leave later callers waiting on a channel nothing will close.
-func (c *activePoolCache) run(
-	key activePoolCacheKey,
+func (c *tipCache[T]) run(
+	key tipCacheKey,
 	done chan struct{},
-	load func() ([][]byte, error),
-) ([][]byte, error) {
+	load func() (T, error),
+) (T, error) {
 	var (
-		hashes   [][]byte
+		value    T
 		err      error
 		returned bool
 	)
 	defer func() {
 		c.mu.Lock()
 		if returned && err == nil {
-			c.valid, c.key, c.hashes = true, key, slices.Clone(hashes)
+			c.valid, c.key, c.value = true, key, value
 		}
 		c.loading = nil
 		c.mu.Unlock()
 		close(done)
 	}()
-	hashes, err = load()
+	value, err = load()
 	returned = true
-	return hashes, err
+	return value, err
+}
+
+// activePoolCache holds the ordered active pool key hashes for the latest tip
+// it served. Computing them ranks every pool registration and retirement
+// certificate ever recorded.
+type activePoolCache struct {
+	tipCache[[][]byte]
+}
+
+// get is tipCache.get returning a copy of the list, which the caller may
+// reorder.
+func (c *activePoolCache) get(
+	ctx context.Context,
+	key tipCacheKey,
+	load func() ([][]byte, error),
+) ([][]byte, error) {
+	hashes, err := c.tipCache.get(ctx, key, load)
+	return slices.Clone(hashes), err
 }
