@@ -37,6 +37,8 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // DeriveConfig is the configuration the epoch-boundary computation reads. It
@@ -84,6 +86,9 @@ type Deriver struct {
 	affected []models.StakeCredentialRef
 	cur      *models.Epoch
 	loaded   bool
+	// indexed is the newest block indexed in the batch, nil before the batch
+	// indexes one.
+	indexed *ochainsync.Tip
 }
 
 // NewDeriver builds the deriver over the IndexerDB.
@@ -94,7 +99,7 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	// A deriver with no node config can still remove facts, which is all a
 	// writer that only rolls the IndexerDB back does.
 	d := &Deriver{cfg: cfg, db: db, adapter: dbadapter.New(db)}
-	d.ldb = d.adapter
+	d.ldb = indexedTipDB{LedgerDB: d.adapter, d: d}
 	d.eraList = cfg.Eras
 	if d.eraList == nil {
 		d.eraList = eras.ErasWithDijkstra
@@ -121,12 +126,104 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	return d, nil
 }
 
+// indexedTipDB is the ledger database the epoch engine reads, with the tip
+// being the newest block the writer indexed in the batch being written. The
+// writer stores the tip once per batch, after every block of it, so a boundary
+// crossed inside a batch would otherwise read the tip of an earlier batch: the
+// reward update of the epoch it closes is skipped when that tip precedes the
+// update's start window, and its credits never reach the accounts. Before the
+// batch has indexed a block the stored tip is the previous batch's last block,
+// which is the newest indexed block.
+type indexedTipDB struct {
+	ledgerdb.LedgerDB
+	d *Deriver
+}
+
+func (db indexedTipDB) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
+	if db.d.indexed != nil {
+		return *db.d.indexed, nil
+	}
+	return db.d.adapter.GetTip(txn)
+}
+
+// BeginBatch prepares the deriver for the blocks of one writer transaction. It
+// writes every reward credit still pending to its account, which a database
+// whose boundaries an earlier build derived holds: that build left the
+// round's credits unfolded, and a withdrawal is checked against the stored
+// balance, so none of the blocks may be indexed before they are on the
+// accounts.
+func (d *Deriver) BeginBatch(ctx context.Context, txn *database.Txn) error {
+	d.indexed = nil
+	return d.creditRewardRounds(ctx, txn)
+}
+
+// Indexed records the newest block the writer indexed in the batch.
+func (d *Deriver) Indexed(block models.Block) {
+	d.indexed = &ochainsync.Tip{
+		Point:       ocommon.Point{Slot: block.Slot, Hash: block.Hash},
+		BlockNumber: block.Number,
+	}
+}
+
+// rewardCreditChunk bounds the credits one claim reads.
+const rewardCreditChunk = 1_000
+
+// creditRewardRounds writes every pending reward credit to its account. The
+// epoch engine registers a round's credits as pending and leaves the folding
+// to the ledger, which folds a credential's credits before a withdrawal reads
+// its balance and compacts the rest in the background. The IndexerDB has
+// neither, and the block indexer checks a withdrawal against the stored
+// balance, so the boundary writes them at once.
+func (d *Deriver) creditRewardRounds(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+) error {
+	// Completed rounds stay listed, so the common case is settled by one
+	// existence check instead of a claim per retained round.
+	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
+	if err != nil {
+		return fmt.Errorf("check pending reward credits: %w", err)
+	}
+	if !pending {
+		return nil
+	}
+	rounds, err := d.ldb.GetPendingRewardCreditRounds(txn)
+	if err != nil {
+		return fmt.Errorf("read pending reward credit rounds: %w", err)
+	}
+	for _, round := range rounds {
+		for {
+			outputs, err := d.ldb.ClaimUnfoldedRewardCredits(
+				round.SnapshotEpoch, rewardCreditChunk, txn,
+			)
+			if err != nil {
+				return fmt.Errorf("claim reward credits: %w", err)
+			}
+			if len(outputs) == 0 {
+				break
+			}
+			credits, err := epochengine.RewardCreditsForOutputs(round, outputs)
+			if err != nil {
+				return err
+			}
+			if err := d.ldb.AddAccountRewardsByCredential(
+				ctx, credits, txn,
+			); err != nil {
+				return fmt.Errorf(
+					"credit reward round %d: %w", round.SnapshotEpoch, err,
+				)
+			}
+		}
+	}
+	return nil
+}
+
 var errDeriveHalt = errors.New("indexer: epoch boundary cannot be derived")
 
 // Reset drops the epoch the deriver holds, so the next batch reads it again.
 // The writer calls it whenever a transaction fails or rows are rolled back.
 func (d *Deriver) Reset() {
-	d.cur, d.loaded = nil, false
+	d.cur, d.loaded, d.indexed = nil, false, nil
 }
 
 func (d *Deriver) load(txn *database.Txn) error {
@@ -480,6 +577,11 @@ func (d *Deriver) successorEpoch(
 		if err := eng.ApplyStakeRewards(ctx, txn, newEpoch, boundary, false); err != nil {
 			return fmt.Errorf("apply stake rewards: %w", err)
 		}
+	}
+	// Credited whether or not this boundary applied an update: a round left
+	// pending by an earlier boundary is on no account either.
+	if err := d.creditRewardRounds(ctx, txn); err != nil {
+		return err
 	}
 	if err := eng.ApplyMIRCerts(
 		ctx, txn, prev.StartSlot, boundary, prev.EraId,

@@ -836,6 +836,9 @@ func (w *Writer) deriveAndIndex(
 	txn *database.Txn,
 	blocks []models.Block,
 ) error {
+	if err := w.derive.BeginBatch(ctx, txn); err != nil {
+		return fmt.Errorf("credit pending rewards: %w", err)
+	}
 	rest := blocks
 	for len(rest) > 0 {
 		n, err := w.derive.Split(txn, rest)
@@ -846,6 +849,7 @@ func (w *Writer) deriveAndIndex(
 			if err := w.indexBlocks(ctx, txn, rest[:n]); err != nil {
 				return err
 			}
+			w.derive.Indexed(rest[n-1])
 			rest = rest[n:]
 			continue
 		}
