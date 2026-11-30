@@ -54,16 +54,22 @@ WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
 )
 INSERT INTO utxo
-    (id, tx_id, output_idx, credential_tag, staking_key,
+    (id, tx_id, output_idx, credential_tag, staking_key_id,
      added_slot, deleted_slot, amount)
-SELECT i, i, 0, 0, randomblob(28), 1,
+SELECT i, i, 0, 0, i, 1,
        CASE WHEN i %% 5 = 0 THEN i ELSE 0 END, '1'
 FROM n`, assetPlanUtxos))
 	exec(fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
 )
-INSERT INTO utxo_address (utxo_id, address) SELECT i, randomblob(57) FROM n`,
+INSERT INTO address (id, address) SELECT i, randomblob(57) FROM n`,
+		assetPlanUtxos))
+	exec(fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO utxo_address (utxo_id, address_id) SELECT i, i FROM n`,
 		assetPlanUtxos))
 	exec(fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (
@@ -133,9 +139,9 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 					`SELECT COUNT(*) FROM (SELECT 1` + holders +
 						`) AS holders`, []any{policy, name}},
 				{"asset holders page",
-					`SELECT ua.address, dingo_uint64_sum(a.amount)` +
+					`SELECT ad.address, dingo_uint64_sum(a.amount)` +
 						` AS quantity` + holders +
-						` ORDER BY quantity DESC, ua.address DESC` +
+						` ORDER BY quantity DESC, ad.address DESC` +
 						` LIMIT ? OFFSET ?`,
 					[]any{policy, name, 10, 0}},
 				{"live utxos by asset", liveUtxosByAssetQuery("sqlite"),

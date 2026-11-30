@@ -119,6 +119,12 @@ const (
 	indexerOffsetsSchemaRelease                         = "indexer-cbor-offsets"
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
+	utxoEdgeClusteredSchemaRelease                      = "utxo-edge-clustered"
+	assetMintBurnIDsSchemaRelease                       = "asset-mint-burn-ids"
+	utxoAddressDictionarySchemaRelease                  = "utxo-address-dictionary"
+	blockNonceClusteredSchemaRelease                    = "block-nonce-clustered"
+	utxoCredentialDictionarySchemaRelease               = "utxo-credential-dictionary" //nolint:gosec // a migration name, not a credential
+	poolOpCertClusteredSchemaRelease                    = "pool-opcert-clustered"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -652,6 +658,36 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = appliedTransactionBlockIdentityBackfill(dialect)
 			migration.BatchSize = appliedTransactionBlockIdentityBatchSize
+		}
+		if version.Name == utxoEdgeClusteredSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoEdgeClusteredBackfill(dialect)
+			migration.BatchSize = utxoEdgeClusteredBatchSize
+		}
+		if version.Name == assetMintBurnIDsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetMintBurnIDsBackfill(dialect)
+			migration.BatchSize = assetMintBurnIDsBatchSize
+		}
+		if version.Name == utxoAddressDictionarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoAddressDictionaryBackfill(dialect)
+			migration.BatchSize = utxoAddressDictionaryBatchSize
+		}
+		if version.Name == blockNonceClusteredSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = blockNonceClusteredBackfill(dialect)
+			migration.BatchSize = blockNonceClusteredBatchSize
+		}
+		if version.Name == utxoCredentialDictionarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoCredentialDictionaryBackfill(dialect)
+			migration.BatchSize = utxoCredentialDictionaryBatchSize
+		}
+		if version.Name == poolOpCertClusteredSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolOpCertClusteredBackfill(dialect)
+			migration.BatchSize = poolOpCertClusteredBatchSize
 		}
 		ret = append(ret, migration)
 	}

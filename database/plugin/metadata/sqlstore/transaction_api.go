@@ -66,6 +66,7 @@ func (s *Store) applyTransactionMetadataLabels(
 func (s *Store) applyTransactionAssetMintBurn(
 	transaction lcommon.Transaction,
 	hash []byte,
+	transactionID int64,
 	slot uint64,
 	index uint32,
 	rows *rowBatch,
@@ -81,10 +82,9 @@ func (s *Store) applyTransactionAssetMintBurn(
 	) {
 		rows.add(
 			assetMintBurnShape,
-			asset.TxHash,
+			transactionID,
 			asset.PolicyId,
 			asset.Name,
-			asset.Fingerprint,
 			asset.Slot,
 			asset.Quantity,
 			asset.TxIndex,
@@ -282,7 +282,8 @@ func addressTransactionInputQuery(size int) string {
 			query.WriteString(" UNION ALL ")
 		}
 		query.WriteString(`
-SELECT payment_key, payment_script, credential_tag, staking_key
+SELECT ` + utxoPaymentKeyExpr + `, payment_script, credential_tag,
+       ` + utxoStakingKeyExpr + `
 FROM utxo WHERE ` + refEq)
 	}
 	return query.String()
@@ -676,8 +677,8 @@ func storeScriptContent[T lcommon.Script](
 	if err != nil {
 		return fmt.Errorf("locate script %s: %w", script.Hash(), err)
 	}
-	conflict, conflictArgs := expiredContentConflict(
-		queryerDialect(db), "script", "content", "created_slot",
+	conflict, conflictArgs := contentConflict(
+		queryerDialect(db), "script", "content", "created_slot", false,
 	)
 	if _, err := db.ExecContext(ctx, `-- name: InsertScriptIfAbsent :exec
 INSERT INTO script (hash, content, created_slot, type)

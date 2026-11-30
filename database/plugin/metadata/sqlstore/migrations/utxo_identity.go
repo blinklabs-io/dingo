@@ -764,7 +764,7 @@ func (b identityBackfill) swapMySQL(
 	case utxoExists && identityExists && !legacyExists:
 		autoIncrementTable = "utxo"
 		for _, fk := range utxoChildForeignKeys {
-			exists, err := b.mysqlConstraintExists(
+			exists, err := mysqlConstraintExists(
 				ctx, batch, fk.table, fk.name,
 			)
 			if err != nil {
@@ -840,7 +840,7 @@ func (b identityBackfill) swapMySQL(
 		}
 	}
 	for _, fk := range utxoChildForeignKeys {
-		exists, err := b.mysqlConstraintExists(ctx, batch, fk.table, fk.name)
+		exists, err := mysqlConstraintExists(ctx, batch, fk.table, fk.name)
 		if err != nil {
 			return err
 		}
@@ -902,7 +902,7 @@ WHERE table_schema = DATABASE() AND table_name = ?`, table).Scan(&value); err !=
 	return value, nil
 }
 
-func (b identityBackfill) mysqlConstraintExists(
+func mysqlConstraintExists(
 	ctx context.Context,
 	batch Batch,
 	table, name string,

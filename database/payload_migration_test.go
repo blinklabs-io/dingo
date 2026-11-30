@@ -131,6 +131,46 @@ func TestMigratePayloadOffsetsRemovesRowsNoCanonicalTransactionCarries(
 	require.Zero(t, count, "the orphaned script row was kept")
 }
 
+// An output names its datum by row id, so an orphaned datum row that an
+// output still names reverts to an unrevealed row instead of being removed,
+// and the output keeps its datum hash.
+func TestMigratePayloadOffsetsKeepsAnOrphanedDatumRowAnOutputNames(
+	t *testing.T,
+) {
+	t.Parallel()
+	pair := newIndexerTestDB(t, nil)
+	raw := rawSQLiteMetadataFixture(t, pair.indexer)
+	datum := []byte{0xd8, 0x79, 0x81}
+	hash := lcommon.Blake2b256Hash(datum).Bytes()
+	txHash := bytes.Repeat([]byte{0x5a}, 32)
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 999)", []any{hash, datum}},
+		{`INSERT INTO "transaction" (hash) VALUES (?)`, []any{txHash}},
+		{`INSERT INTO utxo (tx_id, output_idx, credential_tag, datum_id, amount, added_slot, deleted_slot)
+SELECT t.id, 0, 0, d.id, '1', 10, 20 FROM "transaction" t, datum d
+WHERE t.hash = ? AND d.hash = ?`, []any{txHash, hash}},
+	} {
+		_, err := raw.Exec(stmt.query, stmt.args...)
+		require.NoError(t, err)
+	}
+
+	var outputs int
+	require.NoError(t, raw.QueryRow("SELECT COUNT(*) FROM utxo").Scan(&outputs))
+	require.Equal(t, 1, outputs)
+
+	require.NoError(t, pair.indexer.MigratePayloadOffsets(t.Context()))
+
+	var named []byte
+	var length int
+	require.NoError(t, raw.QueryRow(`SELECT d.hash, LENGTH(d.raw_datum)
+FROM utxo u JOIN datum d ON d.id = u.datum_id`).Scan(&named, &length))
+	require.Equal(t, hash, named, "the output still names its datum")
+	require.Zero(t, length, "the row is unrevealed")
+}
+
 // An orphaned row whose content a canonical transaction carries is pointed at
 // the canonical block that carries it, and its slot follows, so the block is
 // the one the active-payload check holds.

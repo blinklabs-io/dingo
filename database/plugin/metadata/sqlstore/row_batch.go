@@ -51,6 +51,16 @@ type rowShape struct {
 	// resolveAssets marks queued asset holdings, whose rows name an asset by
 	// (policy_id, name) and are written through flushAssetHoldings.
 	resolveAssets bool
+	// resolveMintBurn marks queued mint and burn events, whose rows name an
+	// asset by (policy_id, name) and are written through flushAssetMintBurn.
+	resolveMintBurn bool
+	// resolveAddress marks queued address rows, which carry the encoded
+	// address in column 1 and are written with its dictionary id.
+	resolveAddress bool
+	// resolveCredentials marks queued address-transaction rows, which carry
+	// the payment credential hash in column 0 and the stake credential hash in
+	// column 2 and are written with their dictionary ids.
+	resolveCredentials bool
 }
 
 var (
@@ -97,9 +107,10 @@ var (
 		name:  "InsertAddressTransactionBatch",
 		table: "address_transaction",
 		columns: []string{
-			"payment_key", "payment_script", "staking_key", "credential_tag",
-			"transaction_id", "slot", "tx_index",
+			"payment_key_id", "payment_script", "staking_key_id",
+			"credential_tag", "transaction_id", "slot", "tx_index",
 		},
+		resolveCredentials: true,
 	}
 	metadataLabelShape = rowShape{
 		name:  "UpsertTransactionMetadataLabelBatch",
@@ -113,21 +124,24 @@ var (
     json_value = excluded.json_value`,
 	}
 	// datum rows are content-addressed and shared between transactions, so
-	// they carry no transaction_id. A row keeps the block that first carried
+	// they carry no transaction_id. A row with an empty raw_datum stands for a
+	// datum hash an output names before any transaction reveals it, and the
+	// reveal fills it in. Otherwise a row keeps the block that first carried
 	// it unless that block expired with no other carrier holding the bytes.
 	datumShape = rowShape{
 		name:    "InsertDatumBatch",
 		table:   "datum",
 		columns: []string{"hash", "raw_datum", "added_slot"},
 		conflict: func(dialect string) (string, []any) {
-			return expiredContentConflict(dialect, "datum", "raw_datum", "added_slot")
+			return contentConflict(dialect, "datum", "raw_datum", "added_slot", true)
 		},
 	}
 	utxoAddressShape = rowShape{
-		name:    "UpsertUtxoAddressBatch",
-		table:   "utxo_address",
-		columns: []string{"utxo_id", "address"},
-		suffix:  "ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address",
+		name:           "UpsertUtxoAddressBatch",
+		table:          "utxo_address",
+		columns:        []string{"utxo_id", "address_id"},
+		suffix:         "ON CONFLICT (utxo_id) DO UPDATE SET address_id = excluded.address_id",
+		resolveAddress: true,
 	}
 	// utxoAddressOrderedShape writes the row with the page position that
 	// fillUtxoAddressOrderByIDs would otherwise set by a second statement,
@@ -137,20 +151,22 @@ var (
 		name:  "UpsertUtxoAddressOrderedBatch",
 		table: "utxo_address",
 		columns: []string{
-			"utxo_id", "address", "tx_id", "output_idx", "slot", "block_index",
+			"utxo_id", "address_id", "tx_id", "output_idx", "slot",
+			"block_index",
 		},
-		suffix: "ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address, " +
+		suffix: "ON CONFLICT (utxo_id) DO UPDATE SET address_id = excluded.address_id, " +
 			"tx_id = excluded.tx_id, output_idx = excluded.output_idx, " +
 			"slot = excluded.slot, block_index = excluded.block_index",
+		resolveAddress: true,
 	}
 	assetMintBurnShape = rowShape{
 		name:  "InsertAssetMintBurnBatch",
 		table: "asset_mint_burn",
 		columns: []string{
-			"tx_hash", "policy_id", "name", "fingerprint", "slot",
-			"quantity", "tx_index",
+			"transaction_id", "policy_id", "name", "slot", "quantity",
+			"tx_index",
 		},
-		suffix: "ON CONFLICT (tx_hash, policy_id, name) DO NOTHING",
+		resolveMintBurn: true,
 	}
 )
 
@@ -397,15 +413,43 @@ func (b *rowBatch) flush(
 			}
 			continue
 		}
+		if entry.shape.resolveMintBurn {
+			if err := flushAssetMintBurn(
+				ctx, db, s, entry.rows, parameterLimit,
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		rows := entry.rows
+		if entry.shape.resolveAddress {
+			resolved, err := resolveAddressRows(ctx, db, rows, parameterLimit)
+			if err != nil {
+				return err
+			}
+			rows = resolved
+		}
+		if entry.shape.resolveCredentials {
+			resolved, err := resolveCredentialRows(
+				ctx,
+				db,
+				rows,
+				parameterLimit,
+			)
+			if err != nil {
+				return err
+			}
+			rows = resolved
+		}
 		width := len(entry.shape.columns)
 		perStatement := max(1, parameterLimit/width)
 		placeholder := "(" + strings.TrimSuffix(
 			strings.Repeat("?, ", width), ", ",
 		) + ")"
-		for start := 0; start < len(entry.rows); start += perStatement {
-			end := min(start+perStatement, len(entry.rows))
+		for start := 0; start < len(rows); start += perStatement {
+			end := min(start+perStatement, len(rows))
 			args := make([]any, 0, (end-start)*width)
-			statementRows := entry.rows[start:end]
+			statementRows := rows[start:end]
 			var conflictArgs []any
 			suffix := entry.shape.suffix
 			if entry.shape.conflict != nil {
@@ -432,7 +476,7 @@ func (b *rowBatch) flush(
 			}
 			if entry.shape.name == utxoAddressShape.name {
 				ids := make([]int64, 0, end-start)
-				for _, row := range entry.rows[start:end] {
+				for _, row := range rows[start:end] {
 					id, _ := row[0].(int64)
 					ids = append(ids, id)
 				}
@@ -536,28 +580,37 @@ func firstByKey(rows [][]any) [][]any {
 	return kept
 }
 
-// expiredContentConflict is the conflict clause of a content-addressed
-// insert: the existing row is replaced only when it holds an expired-payload
-// marker, so the row moves to a carrier whose block still holds the bytes and
-// otherwise keeps the block that first carried them.
-func expiredContentConflict(
+// contentConflict is the conflict clause of a content-addressed insert: the
+// existing row is replaced only when it holds an expired-payload marker, so the
+// row moves to a carrier whose block still holds the bytes and otherwise keeps
+// the block that first carried them. With replaceEmpty, a row with empty
+// content, an unrevealed placeholder, is replaced as well.
+func contentConflict(
 	dialect, table, content, slot string,
+	replaceEmpty bool,
 ) (string, []any) {
 	magic := types.ExpiredPayloadMagic[:]
+	condition := fmt.Sprintf("SUBSTR(%s, 1, 4) = ?", content)
+	if replaceEmpty {
+		condition += fmt.Sprintf(" OR LENGTH(%s) = 0", content)
+	}
 	if dialect == "mysql" {
 		// MySQL applies the assignments in order, each seeing those before
 		// it, so the content column the condition reads is assigned last.
 		return fmt.Sprintf(
 			"ON DUPLICATE KEY UPDATE "+
-				"%[2]s = IF(SUBSTR(%[1]s, 1, 4) = ?, VALUES(%[2]s), %[2]s), "+
-				"%[1]s = IF(SUBSTR(%[1]s, 1, 4) = ?, VALUES(%[1]s), %[1]s)",
-			content, slot,
+				"%[2]s = IF(%[3]s, VALUES(%[2]s), %[2]s), "+
+				"%[1]s = IF(%[3]s, VALUES(%[1]s), %[1]s)",
+			content, slot, condition,
 		), []any{magic, magic}
+	}
+	where := fmt.Sprintf("SUBSTR(%[1]s.%[2]s, 1, 4) = ?", table, content)
+	if replaceEmpty {
+		where += fmt.Sprintf(" OR LENGTH(%[1]s.%[2]s) = 0", table, content)
 	}
 	return fmt.Sprintf(
 		"ON CONFLICT (hash) DO UPDATE SET "+
-			"%[2]s = excluded.%[2]s, %[3]s = excluded.%[3]s "+
-			"WHERE SUBSTR(%[1]s.%[2]s, 1, 4) = ?",
-		table, content, slot,
+			"%[2]s = excluded.%[2]s, %[3]s = excluded.%[3]s WHERE %[4]s",
+		table, content, slot, where,
 	), []any{magic}
 }

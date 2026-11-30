@@ -22,28 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type utxoAddressPosition struct {
-	TxID       int64
-	OutputIdx  int64
-	Slot       int64
-	BlockIndex int64
-}
-
-func readUtxoAddressPosition(
-	t *testing.T,
-	store *Store,
-	utxoID int64,
-) utxoAddressPosition {
-	t.Helper()
-	var pos utxoAddressPosition
-	require.NoError(t, store.writeDB.QueryRowContext(
-		context.Background(),
-		`SELECT tx_id, output_idx, slot, block_index
-FROM utxo_address WHERE utxo_id = ?`, utxoID,
-	).Scan(&pos.TxID, &pos.OutputIdx, &pos.Slot, &pos.BlockIndex))
-	return pos
-}
-
 func queuedShapeNames(rows *rowBatch) []string {
 	var names []string
 	for _, entry := range rows.entries {
@@ -52,38 +30,6 @@ func queuedShapeNames(rows *rowBatch) []string {
 		}
 	}
 	return names
-}
-
-// seedProducedOutput stores a transaction applied at slot/blockIndex with one
-// output at outputIdx, as the writer has it when it queues the address row.
-func seedProducedOutput(
-	t *testing.T,
-	store *Store,
-	txID, slot, blockIndex, outputIdx int64,
-	appliedRow bool,
-) int64 {
-	t.Helper()
-	ctx := context.Background()
-	_, err := store.writeDB.ExecContext(ctx,
-		`INSERT INTO "transaction" (id, hash) VALUES (?, ?)`,
-		txID, []byte{byte(txID), 1, 2, 3},
-	)
-	require.NoError(t, err)
-	if appliedRow {
-		_, err = store.writeDB.ExecContext(ctx,
-			`INSERT INTO applied_transaction (tx_id, slot, block_index)
-VALUES (?, ?, ?)`, txID, slot, blockIndex,
-		)
-		require.NoError(t, err)
-	}
-	result, err := store.writeDB.ExecContext(ctx,
-		`INSERT INTO utxo (tx_id, output_idx, amount, added_slot, deleted_slot)
-VALUES (?, ?, '1', ?, 0)`, txID, outputIdx, slot,
-	)
-	require.NoError(t, err)
-	id, err := result.LastInsertId()
-	require.NoError(t, err)
-	return id
 }
 
 func TestQueueUtxoAddressWritesFillPosition(t *testing.T) {
