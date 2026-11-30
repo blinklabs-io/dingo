@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,4 +57,43 @@ FROM datum WHERE hash = ?`, hash.Bytes(),
 	unrevealed, err := c.store.GetDatum(hash, nil)
 	require.NoError(t, err)
 	require.Nil(t, unrevealed, "readers see no revealed datum")
+}
+
+// A spent output keeps naming its datum by row id, and the store still reads
+// it, so a rollback that abandons the reveal keeps the row for a spent output
+// of an earlier block too.
+func TestRollbackKeepsTheDatumRowASpentOutputNames(t *testing.T) {
+	t.Parallel()
+	c := newExpiringChain(t)
+	raw := []byte{0x82, 0x01, 0x06}
+	hash := lcommon.Blake2b256Hash(raw)
+	producer := bytes.Repeat([]byte{0x11}, 32)
+
+	c.apply(100, expiryTestTx(t, 0x11, nil, datumHashOutput(t, raw)))
+	input, err := mockledger.NewTransactionInputBuilder().
+		WithTxId(producer).WithIndex(0).Build()
+	require.NoError(t, err)
+	change, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress(expiryTestAddress).WithLovelace(1_000_000).Build()
+	require.NoError(t, err)
+	spend, err := mockledger.NewTransactionBuilder().
+		WithId(bytes.Repeat([]byte{0x33}, 32)).
+		WithInputs(input).WithOutputs(change).WithValid(true).Build()
+	require.NoError(t, err)
+	c.apply(120, spend)
+	c.apply(200, expiryTestTx(t, 0x22, witnessDatum(raw)), raw)
+
+	require.NoError(t, c.store.DeleteTransactionsAfterSlot(150, nil))
+
+	got, err := c.store.GetUtxoIncludingSpent(producer, 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.NotZero(t, got.DeletedSlot, "the output stays spent")
+	require.Equal(t, hash.Bytes(), got.DatumHash,
+		"the spent output still names its datum")
+	var rows int
+	require.NoError(t, c.store.writeDB.QueryRow(
+		`SELECT COUNT(*) FROM datum WHERE hash = ?`, hash.Bytes(),
+	).Scan(&rows))
+	require.Equal(t, 1, rows, "the row the spent output names is kept")
 }
