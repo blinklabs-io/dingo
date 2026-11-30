@@ -1678,6 +1678,12 @@ type LedgerState struct {
 	// to config.UtxoSet and dropped from the maps, and for reading while a
 	// reader merges committed batches over the set.
 	utxoSetApplyMu sync.RWMutex
+	// utxoSetApplies counts the batches begun applying to config.UtxoSet. It
+	// is raised under utxoSetApplyMu held exclusively, before the set
+	// changes, so a reader that takes it with the staged batches under the
+	// read lock knows the set's ledger-driven rows changed since when it
+	// differs.
+	utxoSetApplies atomic.Uint64
 	tipDensity     densityObservation
 	cardinality    cardinalityObservation
 	// utxoSetByMeta finds an open transaction's batch from the metadata

@@ -32,6 +32,9 @@ import (
 type stagingLedgerDB struct {
 	ledgerdb.LedgerDB
 	ls *LedgerState
+	// poolShare keeps the committed pool histories of one LedgerView's
+	// reads, for the reads made in its transaction.
+	poolShare *poolHistoryShare
 }
 
 func (s stagingLedgerDB) SavePoolStakeSnapshots(
