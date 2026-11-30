@@ -16,6 +16,7 @@ package dingo
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -78,6 +79,7 @@ import (
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/muxer"
+	oblockfetch "github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	okeepalive "github.com/blinklabs-io/gouroboros/protocol/keepalive"
@@ -222,9 +224,11 @@ type Node struct {
 	scheduleComputeGate chan struct{}
 	// leaderSchedulerRef mirrors leaderElection for readers outside the
 	// node lifecycle goroutine, such as the ledger rollback callback.
-	leaderSchedulerRef atomic.Pointer[leaderSchedulerRef]
-	rtsMetrics         *rtsMetrics
-	shutdownFuncs      []func(context.Context) error
+	leaderSchedulerRef   atomic.Pointer[leaderSchedulerRef]
+	rtsMetrics           *rtsMetrics
+	shutdownFuncs        []func(context.Context) error
+	requestWriteRecorder *muxer.WriteRecorder
+	bodyReceiveRecorder  *oblockfetch.ReceiveRecorder
 	// promGatherer reads the registry the node's metrics live in. The
 	// configured registerer is wrapped before use, and the wrappers hide
 	// the Gatherer, so it is kept from before the wrap.
@@ -727,6 +731,8 @@ func (n *Node) newOuroborosConfig(
 ) ouroborosPkg.OuroborosConfig {
 	return ouroborosPkg.OuroborosConfig{
 		Logger:                         n.config.logger,
+		RequestWriteRecorder:           n.requestWriteRecorder,
+		BodyReceiveRecorder:            n.bodyReceiveRecorder,
 		EventBus:                       n.eventBus,
 		ConnManager:                    n.connManager,
 		LedgerState:                    n.ledgerState,
@@ -917,6 +923,33 @@ var _ mempool.ResolvingTxValidationSessionProvider = (*ledger.LedgerState)(nil)
 // by interface assertion; losing the method would leave applied closure
 // transactions in the pool until revalidation happened to catch them.
 var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
+
+// newChainManager loads a chain manager from the node's database and gives it
+// the network genesis hash. Every manager the node runs on needs that hash:
+// without it a chain rolled back to origin checks only the block number of its
+// first header, not its previous hash.
+func (n *Node) newChainManager(ctx context.Context) (*chain.ChainManager, error) {
+	cm, err := chain.NewManager(
+		ctx,
+		n.db,
+		n.eventBus,
+		n.config.promRegistry,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if nc := n.config.cardanoNodeConfig; nc != nil &&
+		nc.ByronGenesisHash != "" {
+		genesisHash, err := hex.DecodeString(nc.ByronGenesisHash)
+		if err != nil {
+			return nil, fmt.Errorf("decode Byron genesis hash: %w", err)
+		}
+		if err := cm.SetGenesisHash(genesisHash); err != nil {
+			return nil, fmt.Errorf("configure chain genesis hash: %w", err)
+		}
+	}
+	return cm, nil
+}
 
 //nolint:contextcheck // Run is the lifecycle boundary and derives n.ctx from the caller context.
 func (n *Node) Run(ctx context.Context) (runErr error) {
@@ -1133,13 +1166,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err := n.mithrilSnapshotStartup(n.ctx); err != nil {
 		return err
 	}
-	// Load chain manager
-	cm, err := chain.NewManager(
-		ctx,
-		n.db,
-		n.eventBus,
-		n.config.promRegistry,
-	)
+	cm, err := n.newChainManager(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load chain manager: %w", err)
 	}

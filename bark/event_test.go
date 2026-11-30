@@ -17,12 +17,16 @@ package bark
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/peergov"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -54,6 +59,18 @@ func newEventFixture(
 	publish bool,
 ) *eventFixture {
 	t.Helper()
+	return newEventFixtureOn(t, mutate, publish, nil)
+}
+
+// newEventFixtureOn is newEventFixture with the server's listener passed
+// through wrap, when it is not nil.
+func newEventFixtureOn(
+	t *testing.T,
+	mutate func(*BarkConfig),
+	publish bool,
+	wrap func(net.Listener) net.Listener,
+) *eventFixture {
+	t.Helper()
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	cfg := BarkConfig{
@@ -72,6 +89,10 @@ func newEventFixture(
 	)
 	mux.Handle(path, handler)
 	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.ConnContext = eventConnContext
+	if wrap != nil {
+		srv.Listener = wrap(srv.Listener)
+	}
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	// Cleanups run last-in first-out: the hub must end its streams before
@@ -380,6 +401,18 @@ func TestEventSubscribeDetachesClientThatStopsReading(t *testing.T) {
 		f.hub.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
 	}
 	waitActive(t, f, 0)
+	// Only the stream was stuck, so its connection stays open for the
+	// client's other calls.
+	var reused bool
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+	})
+	_, err := f.client.ListEventTypes(
+		ctx,
+		connect.NewRequest(&eventv1alpha1.ListEventTypesRequest{}),
+	)
+	require.NoError(t, err)
+	require.True(t, reused, "the detached stream's connection was closed")
 }
 
 // A stuck client must not hold shutdown either: closing the hub ends its
@@ -425,6 +458,170 @@ func TestEventAckDetachesClientThatStopsReading(t *testing.T) {
 		f.hub.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
 	}
 	waitActive(t, f, 0)
+}
+
+// Resetting a stream cannot reach a connection write held by an unread
+// client. Block that write explicitly so lag and shutdown exercise transport
+// closure without depending on socket buffers or compression throughput.
+func TestEventSubscribeReleasesStalledConnection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		release func(*testing.T, *eventFixture)
+	}{
+		{name: "lagged", release: func(_ *testing.T, f *eventFixture) {
+			for range 200 {
+				f.hub.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
+			}
+		}},
+		{name: "shutdown", release: func(t *testing.T, f *eventFixture) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, f.srv.Config.Shutdown(ctx))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			accepted := make(chan *blockedWriteConn, 1)
+			f := newEventFixtureOn(
+				t,
+				func(c *BarkConfig) { c.EventBufferSize = 64 },
+				false,
+				func(l net.Listener) net.Listener {
+					return &blockingListener{Listener: l, accepted: accepted}
+				},
+			)
+			f.srv.Config.RegisterOnShutdown(f.hub.close)
+			stream := openSubscribe(t, f, eventtype.PeerChurn)
+			f.hub.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
+			stream.wait(t)
+			recvEvent(t, func() (*eventv1alpha1.Event, error) {
+				if !stream.Receive() {
+					return nil, stream.Err()
+				}
+				return stream.Msg().GetEvent(), nil
+			})
+			conn := testutil.RequireReceive(t, accepted, 5*time.Second,
+				"the subscription connection was not accepted")
+			t.Cleanup(func() { _ = conn.Close() })
+			// Complete one response before blocking the data write, so the
+			// gate cannot catch TLS negotiation or HTTP/2 setup frames.
+			conn.block.Store(true)
+			blob := make([]byte, 64<<10)
+			_, err := cryptorand.Read(blob)
+			require.NoError(t, err)
+			f.hub.append(&eventv1alpha1.Event{
+				EventType: eventtype.PeerChurn,
+				TypedData: &anypb.Any{TypeUrl: "type.test/blob", Value: blob},
+			})
+			testutil.RequireReceive(t, conn.blocked, 5*time.Second,
+				"the subscription did not enter the blocked connection write")
+			tc.release(t, f)
+			testutil.RequireReceive(t, conn.closed, 5*time.Second,
+				"the stalled transport was not closed")
+			waitActive(t, f, 0)
+		})
+	}
+}
+
+// A batch that begin rejects is never sent, so it must not stay marked in
+// flight: the watcher would otherwise end the stream, or close a healthy
+// connection, for a send that does not exist.
+func TestEventSendGuardBeginClearsRejectedBatch(t *testing.T) {
+	t.Parallel()
+
+	errLagged := errors.New("lagged")
+	for _, tc := range []struct {
+		name   string
+		reject func(*eventHub)
+		want   func(*testing.T, error)
+	}{
+		{
+			name: "lagged",
+			reject: func(h *eventHub) {
+				for range 200 {
+					h.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
+				}
+			},
+			want: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, errLagged)
+			},
+		},
+		{
+			name:   "closing",
+			reject: func(h *eventHub) { h.close() },
+			want: func(t *testing.T, err error) {
+				require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newEventFixture(
+				t,
+				func(c *BarkConfig) { c.EventBufferSize = 64 },
+				false,
+			)
+			g := f.hub.guardSends(t.Context())
+			defer g.stop()
+			tc.reject(f.hub)
+			tc.want(t, g.begin(0, func() error { return errLagged }))
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			require.Zero(t, g.sending)
+		})
+	}
+}
+
+type blockingListener struct {
+	net.Listener
+	accepted chan *blockedWriteConn
+}
+
+func (l *blockingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	tc := &blockedWriteConn{
+		Conn: c, blocked: make(chan struct{}), closed: make(chan struct{}),
+	}
+	select {
+	case l.accepted <- tc:
+	default:
+	}
+	return tc, nil
+}
+
+// blockedWriteConn models a connection write held by an unread client. Once
+// armed, a data write larger than HTTP/2's 4 KiB output buffer stays blocked
+// until the transport closes. Small frames can be buffered after Send returns;
+// blocking those would not establish an in-flight Send for the guard to end.
+type blockedWriteConn struct {
+	net.Conn
+	block     atomic.Bool
+	blocked   chan struct{}
+	closed    chan struct{}
+	blockOnce sync.Once
+	closeOnce sync.Once
+}
+
+func (c *blockedWriteConn) Write(p []byte) (int, error) {
+	if c.block.Load() && len(p) > 4<<10 {
+		c.blockOnce.Do(func() { close(c.blocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blockedWriteConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { close(c.closed) })
+	return err
 }
 
 // appendBlockingBatch fills a 64-slot ring under one lock, so the handler reads

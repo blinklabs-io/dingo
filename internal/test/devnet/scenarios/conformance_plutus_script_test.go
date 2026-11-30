@@ -477,7 +477,7 @@ func plutusQuery[T any](
 	if err != nil {
 		return zero, fmt.Errorf("ouroboros.New: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 	if err := conn.DialTimeout("tcp", addr, 10*time.Second); err != nil {
 		return zero, fmt.Errorf("dial %s: %w", addr, err)
 	}
@@ -535,7 +535,7 @@ func plutusSubmit(addr string, magic uint32, era int, tx []byte) error {
 	if err != nil {
 		return fmt.Errorf("ouroboros.New: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 	if err := conn.DialTimeout("tcp", addr, 10*time.Second); err != nil {
 		return fmt.Errorf("dial %s: %w", addr, err)
 	}

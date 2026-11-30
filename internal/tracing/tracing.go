@@ -19,6 +19,7 @@ package tracing
 import (
 	"context"
 	"math"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -43,6 +44,22 @@ func Start(
 	)
 }
 
+// StartAt starts a span at a previously captured native boundary.
+func StartAt(
+	ctx context.Context,
+	name string,
+	at time.Time,
+	attrs ...attribute.KeyValue,
+) (context.Context, trace.Span) {
+	//nolint:spancheck // the caller ends the returned span
+	return otel.Tracer(Name).Start(
+		ctx,
+		name,
+		trace.WithTimestamp(at),
+		trace.WithAttributes(attrs...),
+	)
+}
+
 // End ends span, marking it failed when err is non-nil.
 func End(span trace.Span, err error) {
 	if err != nil {
@@ -50,6 +67,15 @@ func End(span trace.Span, err error) {
 		span.SetStatus(codes.Error, err.Error())
 	}
 	span.End()
+}
+
+// EndAt ends a span at the captured boundary, excluding observation export work.
+func EndAt(span trace.Span, err error, at time.Time) {
+	if err != nil {
+		span.RecordError(err, trace.WithTimestamp(at))
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End(trace.WithTimestamp(at))
 }
 
 // Uint64 is attribute.Int64 for an unsigned value. A value above the int64

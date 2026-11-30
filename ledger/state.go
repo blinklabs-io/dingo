@@ -1678,6 +1678,8 @@ type LedgerState struct {
 	// to config.UtxoSet and dropped from the maps, and for reading while a
 	// reader merges committed batches over the set.
 	utxoSetApplyMu sync.RWMutex
+	tipDensity     densityObservation
+	cardinality    cardinalityObservation
 	// utxoSetByMeta finds an open transaction's batch from the metadata
 	// transaction the metadata store writes in, for LiveUtxoCbor.
 	utxoSetByMeta map[types.Txn]*utxoSetBatch
@@ -2735,6 +2737,22 @@ func cloneEpochs(values []models.Epoch) []models.Epoch {
 // writer-owned fields. Callers must hold ls.Lock, except during construction
 // and single-threaded startup before the LedgerState is made visible.
 func (ls *LedgerState) publishSnapshotsLocked() {
+	ls.publishSnapshotsWithDiagnosticsLocked(false)
+}
+
+// publishCommittedSnapshotsLocked publishes the durable writer's matching
+// in-memory state, including same-point epoch changes, during its transition.
+func (ls *LedgerState) publishCommittedSnapshotsLocked() time.Time {
+	return ls.publishSnapshotsWithDiagnosticsLocked(true)
+}
+
+func (ls *LedgerState) publishSnapshotsWithDiagnosticsLocked(
+	committed bool,
+) time.Time {
+	var previous *tipSnapshot
+	if tracing.Complete() {
+		previous = ls.tip.Load()
+	}
 	ls.txValidationCommitMutex.Lock()
 	defer ls.txValidationCommitMutex.Unlock()
 	generation := snapshotGenerationCounter.Add(1)
@@ -2771,7 +2789,20 @@ func (ls *LedgerState) publishSnapshotsLocked() {
 		currentTip:           cloneTip(ls.currentTip),
 		currentTipBlockNonce: cloneSnapshotBytes(ls.currentTipBlockNonce),
 	})
+	var publishedAt time.Time
+	if tracing.Complete() {
+		publishedAt = time.Now()
+	}
 	ls.notifySnapshotPublished()
+	if !publishedAt.IsZero() {
+		ls.tracePublishedView(
+			previous,
+			next.contextGeneration,
+			publishedAt,
+			committed,
+		)
+	}
+	return publishedAt
 }
 
 // sameHeaderVerificationContext reports whether two consensus snapshots give
@@ -2935,6 +2966,19 @@ func (ls *LedgerState) SetTipForTesting(tip ochainsync.Tip) {
 	ls.Lock()
 	defer ls.Unlock()
 	ls.currentTip = cloneTip(tip)
+	ls.publishSnapshotsLocked()
+}
+
+// SetCurrentPParamsForTesting replaces the current protocol parameters and
+// publishes a matching snapshot generation. It exists for black-box tests of
+// readers of the current parameters, which are otherwise loaded only by
+// Start.
+func (ls *LedgerState) SetCurrentPParamsForTesting(
+	pparams lcommon.ProtocolParameters,
+) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentPParams = pparams
 	ls.publishSnapshotsLocked()
 }
 
@@ -4697,7 +4741,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	publishResync bool,
 	retainIntent bool,
 	emitUndo bool,
-) error {
+) (retErr error) {
 	// Rolling back to the point we already sit at is a no-op. Skip
 	// it entirely so we don't publish a "local ledger rollback"
 	// resync event for a rollback that didn't move the ledger. That
@@ -4712,6 +4756,36 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	hasUntickedClosure := ls.untickedClosure != nil &&
 		ls.untickedClosure.point.Slot > point.Slot
 	ls.RUnlock()
+	committed := false
+	if tracing.Complete() {
+		_, observation := tracing.StartBlock(ctx, tracing.StageRollback,
+			"ledger.rollback.attempt", currentTip.Point.Hash, nil)
+		observation.SetAttributes(
+			tipObservationAttrs("rollback.from", currentTip)...)
+		observation.SetAttributes(
+			attribute.String(
+				"rollback.requested.hash",
+				hex.EncodeToString(point.Hash),
+			),
+			tracing.Unsigned("rollback.requested.slot", point.Slot),
+			tracing.Unsigned(
+				"ledger.rollback_generation",
+				ls.blockfetchRollbackGeneration.Load(),
+			),
+		)
+		defer func() {
+			at := time.Now()
+			observation.SetAttributes(
+				attribute.Bool("rollback.committed", committed),
+				attribute.String(
+					"rollback.resolved.hash",
+					hex.EncodeToString(point.Hash),
+				),
+				tracing.Unsigned("rollback.resolved.slot", point.Slot),
+			)
+			tracing.EndAt(observation, retErr, at)
+		}()
+	}
 	sameTip := currentTip.Point.Slot == point.Slot &&
 		bytes.Equal(currentTip.Point.Hash, point.Hash)
 	if sameTip && !repairSameTip && !hasUntickedClosure {
@@ -4953,6 +5027,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	if err != nil {
 		return err
 	}
+	committed = true
 	var undoErr error
 	if emitUndo {
 		undoErr = ls.emitRollbackTransactionEvents(ctx, rollbackBlocks)
@@ -5251,7 +5326,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// the cutoff on a different fork after rollback.
 	ls.resetNextEpochNonceReady()
 	ls.updateTipMetrics(newTipDensity)
-	ls.publishSnapshotsLocked()
+	ls.publishCommittedSnapshotsLocked()
 	// Every rollback that truncates metadata reaches this point, whether a
 	// peer rollback, a fork switch or a recovery rewind. Clear after the
 	// rolled-back tip is published; see electingVrfMemo.
@@ -8926,7 +9001,7 @@ func (ls *LedgerState) processBlocksFromSource(
 			// carry its own AtEpoch override or already-met quorum.
 			ls.evaluateTriggerAtEpoch()
 			ls.queueProtocolVersionBumpEvaluation(ctx)
-			ls.publishSnapshotsLocked()
+			ls.publishCommittedSnapshotsLocked()
 			ls.Unlock()
 			finishValidationTransition()
 
@@ -9515,6 +9590,7 @@ func (ls *LedgerState) processBlocksFromSource(
 			// the commit stage.
 			var bodyElapsed time.Duration
 			var tracedBlocks []ledger.Block
+			var publishedBlocks []appliedBlockObservation
 			err = ls.submitBlockApplyDBTxn(
 				ctx,
 				snapshotTip,
@@ -9524,6 +9600,7 @@ func (ls *LedgerState) processBlocksFromSource(
 					bodyStart := time.Now()
 					defer func() { bodyElapsed = time.Since(bodyStart) }()
 					tracedBlocks = tracedBlocks[:0]
+					publishedBlocks = publishedBlocks[:0]
 					replayWorkers := startReplayHeaderJobs(
 						ctx, nextBatch[i:end], verifiedReplayHeaders,
 						replayHeaderJobs, verifyReplayHeader,
@@ -9774,6 +9851,15 @@ func (ls *LedgerState) processBlocksFromSource(
 							expectedPrevHash = tmpPoint.Hash
 							parentEnvelope = envelopeParentFromBlock(next)
 							blocksProcessed++
+							if tracing.Complete() {
+								publishedBlocks = append(
+									publishedBlocks,
+									appliedBlockObservation{
+										block:           next,
+										snapshotCovered: true,
+									},
+								)
+							}
 							continue
 						}
 						// Process block. Phase 2 (Plutus evaluation) always
@@ -9851,6 +9937,15 @@ func (ls *LedgerState) processBlocksFromSource(
 						}
 						if tracing.Enabled() {
 							tracedBlocks = append(tracedBlocks, next)
+						}
+						if tracing.Complete() {
+							publishedBlocks = append(
+								publishedBlocks,
+								appliedBlockObservation{
+									block:     next,
+									validated: shouldValidateBlock,
+								},
+							)
 						}
 						// Update expected prev hash for next block in batch
 						expectedPrevHash = tmpPoint.Hash
@@ -10112,8 +10207,15 @@ func (ls *LedgerState) processBlocksFromSource(
 				// Capture tip for logging while holding the lock
 				tipForLog = ls.currentTip
 				checker = ls.config.ForgedBlockChecker
-				ls.publishSnapshotsLocked()
+				publishedAt := ls.publishCommittedSnapshotsLocked()
+				publishedGeneration := ls.snapshotGeneration
 				ls.Unlock()
+				tracePublishedBlocks(
+					ctx,
+					publishedBlocks,
+					publishedGeneration,
+					publishedAt,
+				)
 				ls.publishTipEvent(ctx, pendingTip, nil)
 				if !trustedReplay {
 					ls.observeBlockAdoptions(chunkAdopted)
@@ -10256,6 +10358,15 @@ func (ls *LedgerState) ledgerProcessBlock(
 	)
 	if span.IsRecording() {
 		span.SetAttributes(tracing.Uint64("block.slot", point.Slot))
+		if tracing.Complete() {
+			span.SetAttributes(
+				attribute.Bool(
+					"ledger.validation_only",
+					forkCandidateValidationFrom(ctx),
+				),
+				attribute.Bool("ledger.validation_enabled", shouldValidate),
+			)
+		}
 	}
 	defer func() {
 		if err != nil {
@@ -11075,13 +11186,18 @@ func (ls *LedgerState) logLeiosEndorserBlockApplyResult(
 // updateTipMetrics updates gauges from in-memory state. Call under ls.Lock().
 // The density value must be computed before taking the lock because fragment
 // density can require database lookups.
-func (ls *LedgerState) updateTipMetrics(density float64) {
+func (ls *LedgerState) updateTipMetrics(density densityObservation) {
 	ls.metrics.blockNum.Set(float64(ls.currentTip.BlockNumber))
 	ls.metrics.slotNum.Set(float64(ls.currentTip.Point.Slot))
 	ls.metrics.slotInEpoch.Set(
 		float64(ls.currentTip.Point.Slot - ls.currentEpoch.StartSlot),
 	)
-	ls.metrics.density.Set(density)
+	ls.metrics.density.Set(density.value)
+	if tracing.Complete() {
+		density.tip = cloneTip(density.tip)
+		density.oldest = cloneTip(density.oldest)
+		ls.tipDensity = density
+	}
 	ls.metrics.registerChainPositionGauges()
 }
 
@@ -11091,21 +11207,30 @@ func (ls *LedgerState) chainFragmentDensity(
 	ctx context.Context,
 	tip ochainsync.Tip,
 	securityParam int,
-) float64 {
+) densityObservation {
 	tipSlot := tip.Point.Slot
 	tipBlockNum := tip.BlockNumber
+	ret := densityObservation{tip: tip, window: max(0, securityParam)}
 	if tipSlot == 0 || tipBlockNum == 0 {
-		return 0
+		ret.source = "zero_height"
+		if tipSlot == 0 && tipBlockNum == 0 && len(tip.Point.Hash) == 0 {
+			ret.source = "genesis"
+		}
+		return ret
 	}
+	ret.value = totalChainDensity(tipSlot, tipBlockNum)
 	if ls.db == nil {
-		return totalChainDensity(tipSlot, tipBlockNum)
+		ret.source = "total_chain_missing_database"
+		return ret
 	}
 	if securityParam <= 0 {
-		return totalChainDensity(tipSlot, tipBlockNum)
+		ret.source = "total_chain_no_security_param"
+		return ret
 	}
 	tipBlock, err := database.BlockByPoint(ctx, ls.db, tip.Point)
 	if err != nil {
-		return totalChainDensity(tipSlot, tipBlockNum)
+		ret.source = "total_chain_tip_unavailable"
+		return ret
 	}
 	oldestIndex := database.BlockInitialIndex
 	if tipBlock.ID > uint64(securityParam) {
@@ -11113,14 +11238,21 @@ func (ls *LedgerState) chainFragmentDensity(
 	}
 	oldestBlock, err := ls.ledgerDB().BlockByIndex(oldestIndex, nil)
 	if err != nil {
-		return totalChainDensity(tipSlot, tipBlockNum)
+		ret.source = "total_chain_window_unavailable"
+		return ret
 	}
-	return fragmentDensity(
+	ret.source = "selected_fragment"
+	ret.oldest = ochainsync.Tip{
+		Point:       ocommon.NewPoint(oldestBlock.Slot, oldestBlock.Hash),
+		BlockNumber: oldestBlock.Number,
+	}
+	ret.value = fragmentDensity(
 		tipBlock.Slot,
 		tipBlock.Number,
 		oldestBlock.Slot,
 		oldestBlock.Number,
 	)
+	return ret
 }
 
 func totalChainDensity(tipSlot, tipBlockNum uint64) float64 {
@@ -15740,7 +15872,26 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 			isApplied txValidationAppliedFunc,
 			_ forging.TxRefScriptSizeFunc,
 		) error {
-			return fn(validate, stillCurrent, commitIfCurrent, resolve, isApplied)
+			if tracing.Complete() {
+				originalValidate := validate
+				validate = func(tx ledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
+					err := originalValidate(tx, consumed, created, accounts)
+					if err != nil {
+						tracing.RecordValidationVerdict(
+							ctx,
+							isSemanticTxValidationError(err),
+						)
+					}
+					return err
+				}
+			}
+			return fn(
+				validate,
+				stillCurrent,
+				commitIfCurrent,
+				resolve,
+				isApplied,
+			)
 		},
 	)
 }

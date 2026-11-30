@@ -744,6 +744,15 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.TracingSampleRatio,
 		))
 	}
+	if c.TracingComplete &&
+		(c.TracingTransportCapacity < 1 || c.TracingTransportCapacity > 1000000) {
+		errs = append(
+			errs,
+			errors.New(
+				"invalid tracingTransportCapacity: must be between 1 and 1000000",
+			),
+		)
+	}
 
 	// SQLite without a data directory is a shared-cache in-memory store whose
 	// table locks block the ledger's writes while any read transaction is

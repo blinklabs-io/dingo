@@ -356,6 +356,33 @@ var importBoundaryRules = []importBoundaryRule{
 			"built-in ledger implementation",
 	},
 	{
+		from: "ledger/forging",
+		forbidden: []string{
+			"chain",
+			"chainselection",
+			"consensus",
+			"ledger/leader",
+			"ouroboros",
+		},
+		forbiddenExact: []string{"ledger"},
+		reason: "block production consumes the leader check, forged-block " +
+			"validation and block publication through the sdk/chain " +
+			"consensus and network roles",
+	},
+	{
+		from: "ledger/leader",
+		forbidden: []string{
+			"chain",
+			"chainselection",
+			"ledger/forging",
+			"ouroboros",
+		},
+		forbiddenExact: []string{"ledger"},
+		reason: "leader election is the schedule behind the sdk/chain " +
+			"consensus role and reads ledger state only through its own " +
+			"provider interfaces",
+	},
+	{
 		from:      "mempool",
 		forbidden: []string{"sdk"},
 		reason: "built-in mempool providers stay below the chain-role boundary; " +

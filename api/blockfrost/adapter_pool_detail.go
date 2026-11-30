@@ -134,6 +134,11 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 			"get live stake for pool %x: %w", poolKeyHash, err,
 		)
 	}
+	if err := addPoolRewardBalances(
+		db, [][]byte{pool.PoolKeyHash}, liveStakeByPool, txn.Metadata(),
+	); err != nil {
+		return PoolDetailInfo{}, err
+	}
 	liveStake := liveStakeByPool[string(pool.PoolKeyHash)]
 	liveDelegators := delegatorsByPool[string(pool.PoolKeyHash)]
 
