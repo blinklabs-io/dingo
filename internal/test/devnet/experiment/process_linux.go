@@ -75,10 +75,13 @@ func InspectProcess(pid int) (ProcessIdentity, error) {
 	if err != nil {
 		return ProcessIdentity{}, err
 	}
-	exeInfo, statErr := image.Stat()
+	exeInfo, err := image.Stat()
+	if err != nil {
+		return ProcessIdentity{}, errors.Join(err, image.Close())
+	}
 	h := sha256.New()
 	_, hashErr := io.Copy(h, image)
-	if err = errors.Join(statErr, hashErr, image.Close()); err != nil {
+	if err = errors.Join(hashErr, image.Close()); err != nil {
 		return ProcessIdentity{}, err
 	}
 	digest := hex.EncodeToString(h.Sum(nil))
@@ -598,9 +601,9 @@ func (p *Process) VerifyEndpoint(address string) error {
 	}
 	owned := make(map[uint64]bool)
 	for _, target := range targets {
-		if strings.HasPrefix(target, "socket:[") {
+		if socket, ok := strings.CutPrefix(target, "socket:["); ok {
 			n, e := strconv.ParseUint(
-				strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]"),
+				strings.TrimSuffix(socket, "]"),
 				10,
 				64,
 			)

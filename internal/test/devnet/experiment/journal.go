@@ -44,7 +44,7 @@ type Record struct {
 	Kind           string          `json:"kind"`
 	At             time.Time       `json:"collected_at"`
 	ElapsedNS      int64           `json:"elapsed_ns"`
-	Occurrence     time.Time       `json:"occurrence,omitempty"`
+	Occurrence     time.Time       `json:"occurrence"`
 	Data           json.RawMessage `json:"data"`
 }
 

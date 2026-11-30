@@ -192,6 +192,13 @@ func (c *NativeCapture) Verify() error {
 			}
 		}
 		final := s.final["observation.finalize"]
+		finalSequence, err := nativeUint(final, "observation.sequence")
+		if err != nil || finalSequence != uint64(len(s.sequences)) {
+			return fmt.Errorf(
+				"source %s: invalid finalization sequence",
+				source,
+			)
+		}
 		for _, name := range []string{"observation.started", "observation.ended", "observation.exported"} {
 			n, err := nativeUint(final, name)
 			if err != nil || n != uint64(len(s.sequences))-1 {

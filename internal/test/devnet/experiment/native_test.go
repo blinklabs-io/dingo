@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -86,6 +87,33 @@ func TestNativeCaptureVerifiesActualPrettySDKExportAndFinalization(
 	)
 	require.Len(t, records, 4)
 	require.NoError(t, quality.Verify())
+	var misplacedFinalizer NativeCapture
+	for _, raw := range records {
+		var decoded nativeSpan
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		for i := range decoded.Attributes {
+			attr := &decoded.Attributes[i]
+			if attr.Key != "observation.sequence" {
+				continue
+			}
+			var sequence string
+			require.NoError(t, json.Unmarshal(attr.Value.Value, &sequence))
+			if sequence == "1" {
+				sequence = strconv.Itoa(len(records))
+			} else if sequence == strconv.Itoa(len(records)) {
+				sequence = "1"
+			}
+			attr.Value.Value = json.RawMessage(strconv.Quote(sequence))
+		}
+		changed, marshalErr := json.Marshal(decoded)
+		require.NoError(t, marshalErr)
+		require.NoError(t, misplacedFinalizer.Observe(changed))
+	}
+	require.ErrorContains(
+		t,
+		misplacedFinalizer.Verify(),
+		"finalization sequence",
+	)
 	require.ErrorContains(t, quality.Observe(records[0]), "duplicate")
 	var missing NativeCapture
 	for _, raw := range records[:len(records)-1] {
