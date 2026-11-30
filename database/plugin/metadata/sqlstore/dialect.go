@@ -227,7 +227,6 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 	"utxo": {
 		"payment_key": true, "staking_key": true, "amount": true,
 	},
-	"applied_transaction":  {"block_hash": true},
 	"pool_opcert_sequence": {"pool_key_hash": true},
 	"asset_mint_burn": {
 		"policy_id": true, "name": true, "fingerprint": true,
@@ -408,7 +407,7 @@ func (d dialect) SupportsReturning() bool {
 	return d.name != "mysql"
 }
 
-// sqliteAnalysisLimit is the rows per index a periodic ANALYZE samples.
+// sqliteAnalysisLimit is the rows per index a bounded ANALYZE samples.
 const sqliteAnalysisLimit = 1000
 
 // sqliteBoundedAnalyze runs ANALYZE under analysis_limit, then restores the

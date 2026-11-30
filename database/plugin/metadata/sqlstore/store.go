@@ -285,6 +285,10 @@ type Store struct {
 	// plannerStatsMu is held for a whole planner-statistics pass, so two
 	// passes never run at once.
 	plannerStatsMu sync.Mutex
+	// plannerStatsSizes is each table's highest rowid when the last
+	// planner-statistics pass completed, nil before any has. Protected by
+	// plannerStatsMu.
+	plannerStatsSizes map[string]int64
 
 	closeOnce sync.Once
 	closeDone chan struct{}

@@ -84,7 +84,7 @@ SELECT i, (i * 13) %% %d + 1, '3' FROM n WHERE (i * 13) %% %d <> (i * 7) %% %d`,
 		assetPlanAssets))
 	if analyze {
 		_, err := store.OptimizePlannerStatsContext(
-			t.Context(), PlannerStatsTriggerPeriodic,
+			t.Context(), PlannerStatsTriggerStartup,
 		)
 		require.NoError(t, err)
 	}

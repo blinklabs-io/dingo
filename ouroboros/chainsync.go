@@ -1380,8 +1380,10 @@ func (o *Ouroboros) chainsyncServerFindIntersect(
 	if intersectPoint == nil {
 		return retPoint, tip, ochainsync.ErrIntersectNotFound
 	}
-	// Add our client to the chainsync state
-	_, err = o.chainsyncState.AddClient(
+	// IntersectFound moves the client's read pointer even when the
+	// connection was already being served, so the next RequestNext rolls back
+	// to this point rather than continuing from the old position.
+	_, err = o.chainsyncState.ResetClient(
 		cbCtx.ConnectionId,
 		*intersectPoint,
 		cbCtx.Server,
@@ -1509,11 +1511,14 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 		}
 	}()
 	o.recordServedActivity(ctx.ConnectionId)
-	// Create/retrieve chainsync state for connection
 	tip := o.ledgerTip()
+	// A client that has not intersected yet starts at origin, as the ChainSync
+	// protocol initialises a new consumer's read pointer at genesis. Starting
+	// it at the tip would skip the whole chain for a client that asks for the
+	// next update before choosing an intersection.
 	clientState, err := o.chainsyncState.AddClient(
 		ctx.ConnectionId,
-		tip.Point,
+		ocommon.NewPointOrigin(),
 		ctx.Server,
 	)
 	if err != nil {
