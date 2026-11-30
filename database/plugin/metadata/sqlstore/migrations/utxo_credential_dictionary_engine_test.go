@@ -75,7 +75,7 @@ func exerciseCredentialDictionary(t *testing.T, e *assetSplitEngine) {
 		require.NoError(t, err)
 	}
 
-	e.run(t, e.registry)
+	e.run(t, e.registry[:utxoCredentialDictionaryVersion])
 
 	hashes := func() []string {
 		rows, err := e.db.Query(`
@@ -164,11 +164,13 @@ VALUES (0, 50, 1, 0)`)
 
 	// A crash between the contract phase and its completion replays every
 	// earlier phase against rebuilt tables.
+	// A crash leaves every later migration unapplied, and the runner refuses
+	// to resume one whose successor is complete, so the registry ends here.
 	_, err = e.db.Exec(e.query(`
 UPDATE schema_migrations SET phase = 'expand', dirty = ?, completed_at = NULL
 WHERE version = ?`), true, e.registry[utxoCredentialDictionaryVersion-1].Version)
 	require.NoError(t, err)
-	e.run(t, e.registry)
+	e.run(t, e.registry[:utxoCredentialDictionaryVersion])
 	var rows int
 	require.NoError(t, e.db.QueryRow(
 		`SELECT COUNT(*) FROM utxo`).Scan(&rows))

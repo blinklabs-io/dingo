@@ -35,7 +35,7 @@ INSERT INTO pool_opcert_sequence (pool_key_hash, slot, sequence)
 VALUES (?, ?, ?)`), row.Pool, *row.Slot, row.Sequence)
 		require.NoError(t, err)
 	}
-	e.run(t, e.registry)
+	e.run(t, e.registry[:poolOpCertClusteredVersion])
 
 	contents := func() []string {
 		rows, err := e.db.Query(`
@@ -74,11 +74,13 @@ SELECT pool_key_id, slot, 9 FROM pool_opcert_sequence WHERE slot = ?`), 10)
 
 	// A crash between the contract phase and its completion replays every
 	// earlier phase against the rebuilt table.
+	// A crash leaves every later migration unapplied, and the runner refuses
+	// to resume one whose successor is complete, so the registry ends here.
 	_, err = e.db.Exec(e.query(`
 UPDATE schema_migrations SET phase = 'expand', dirty = ?, completed_at = NULL
 WHERE version = ?`), true, e.registry[poolOpCertClusteredVersion-1].Version)
 	require.NoError(t, err)
-	e.run(t, e.registry)
+	e.run(t, e.registry[:poolOpCertClusteredVersion])
 	require.Equal(t, want, contents())
 }
 
