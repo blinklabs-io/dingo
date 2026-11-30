@@ -488,7 +488,7 @@ func (a *NodeAdapter) blockInfoFromBlock(
 			err,
 		)
 	}
-	transactionCount, err := a.blockTransactionCount(ctx, block)
+	transactionCount, err := a.ledgerState.BlockTransactionCount(ctx, block)
 	if err != nil {
 		return BlockInfo{}, fmt.Errorf("get transactions for block %x: %w", block.Hash, err)
 	}
@@ -712,9 +712,13 @@ func (a *NodeAdapter) LatestBlockTxHashes(ctx context.Context) (
 	if err != nil {
 		return nil, fmt.Errorf("get latest block: %w", err)
 	}
-	ret, err := a.blockTransactionHashes(ctx, block)
+	txs, err := a.ledgerState.BlockTransactions(ctx, block)
 	if err != nil {
 		return nil, fmt.Errorf("get transactions for latest block: %w", err)
+	}
+	ret := make([]string, 0, len(txs))
+	for _, tx := range txs {
+		ret = append(ret, tx.Hash().String())
 	}
 	return ret, nil
 }

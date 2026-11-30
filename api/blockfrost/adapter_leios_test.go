@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
@@ -322,10 +324,12 @@ func TestNodeAdapterBlockAddressesRepeatedEndorserTransaction(t *testing.T) {
 }
 
 // A certifying block whose certified closure the ledger can no longer read is
-// served from what is still stored rather than failing: the IndexerDB rows the
-// writer recorded give its transaction count and hashes, and the transaction
-// list the ledger recorded as offset backing gives whole transactions even
-// without the endorser-block manifest.
+// served only from the transaction list the ledger recorded as offset backing
+// when it applied the closure, which gives the exact top-level transactions
+// even without the endorser-block manifest. Without that list its count and
+// hashes fail as unavailable rather than being read from the IndexerDB rows
+// recorded under it: those include Dijkstra sub-transactions and omit a
+// transaction an earlier endorser block already applied.
 func TestNodeAdapterCertifiedBlockWithUnavailableClosure(t *testing.T) {
 	t.Parallel()
 	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
@@ -354,7 +358,29 @@ func TestNodeAdapterCertifiedBlockWithUnavailableClosure(t *testing.T) {
 		Slot:       f.Certifier.SlotNumber(),
 		Valid:      true,
 	})
+	insertAdapterTransaction(t, raw, &models.Transaction{
+		Hash:       bytes.Repeat([]byte{0xab}, 32),
+		BlockHash:  f.Certifier.Hash().Bytes(),
+		BlockIndex: 1,
+		Slot:       f.Certifier.SlotNumber(),
+		Valid:      true,
+	})
 
+	_, err = adapter.BlockByHashOrNumber(ctx, certifierHash)
+	require.ErrorIs(t, err, ledger.ErrCertifiedClosureUnavailable)
+	_, err = adapter.LatestBlock(ctx)
+	require.ErrorIs(t, err, ledger.ErrCertifiedClosureUnavailable)
+	_, err = adapter.BlockTransactionHashes(ctx, certifierHash)
+	require.ErrorIs(t, err, ledger.ErrCertifiedClosureUnavailable)
+	_, err = adapter.LatestBlockTxHashes(ctx)
+	require.ErrorIs(t, err, ledger.ErrCertifiedClosureUnavailable)
+
+	backing, err := database.LeiosEndorserBacking(f.Transactions)
+	require.NoError(t, err)
+	db := adapter.ledgerState.Database()
+	require.NoError(t, db.PutLeiosTransactionBacking(
+		f.Announcer.SlotNumber(), f.EndorserHash.Bytes(), backing,
+	))
 	info, err := adapter.BlockByHashOrNumber(ctx, certifierHash)
 	require.NoError(t, err)
 	require.Equal(t, 1, info.TxCount)
@@ -367,13 +393,6 @@ func TestNodeAdapterCertifiedBlockWithUnavailableClosure(t *testing.T) {
 	hashes, err = adapter.LatestBlockTxHashes(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{txHash}, hashes)
-
-	backing, err := database.LeiosEndorserBacking(f.Transactions)
-	require.NoError(t, err)
-	db := adapter.ledgerState.Database()
-	require.NoError(t, db.PutLeiosTransactionBacking(
-		f.Announcer.SlotNumber(), f.EndorserHash.Bytes(), backing,
-	))
 	txCbor, err := adapter.TransactionCBOR(ctx, hashBytes)
 	require.NoError(t, err)
 	require.Equal(t, []byte(f.Transactions[0]), txCbor)

@@ -7428,8 +7428,10 @@ applied, so when the closure loader reports
 as a content-pending pin, `LedgerState.BlockTransactions` and
 `BlockTransactionCount` serve that list instead. A `c` record holds payload
 ranges, not whole transactions, and cannot serve them. With no backing list
-the error stands, and Blockfrost then answers a block's transaction count and
-hashes from the IndexerDB rows recorded under it, as Mesh does. The offset resolver
+the error stands, and the Blockfrost block routes return it rather than the
+IndexerDB rows recorded under the block: those rows include Dijkstra
+sub-transactions and omit a transaction an earlier endorser block applied, so
+they do not give the block's transaction list or count. The offset resolver
 (`TieredCborCache`) reads a closure from the shared blob store first, so
 synthetic closure blocks written before the LeiosDB stay readable, and then
 from the LeiosDB, and so does recovery of a consumed output

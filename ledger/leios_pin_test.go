@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -719,41 +720,95 @@ func TestAdvanceLeiosPinsStartsAtRetainedHistory(t *testing.T) {
 // the same endorser block at the same slot. A pin whose certifier is not a
 // child of the current chain's announcer was made by a walk along that other
 // fork, so it says nothing about the current chain's earlier certifications:
-// reconcile must not stop there and leave one of those unpinned.
+// reconcile must not stop there and leave one of those unpinned. The fork's
+// certifier may be stored, when its parent is what tells it apart, stored
+// with its history expired, or gone; and the fork may not have pinned the
+// endorser block at all.
 func TestAdvanceLeiosPinsReconcileIgnoresPinOfAnotherAnnouncer(t *testing.T) {
 	t.Parallel()
-	p := newLeiosPinChain(t, true)
-	firstEB := p.ebRef()
-	p.ebHash = lcommon.NewBlake2b256(leiosTestHash(0xEC))
-	announcer := p.addBlock(
-		3, p.certifier.SlotNumber()+1, p.certifier, false, true,
+	const (
+		forkPinNotStored = iota
+		forkPinStored
+		forkPinExpired
+		forkUnpinned
 	)
-	certifier := p.addBlock(
-		4, announcer.SlotNumber()+1, announcer, true, false,
-	)
-	secondEB := leiosdb.Ref{
-		Slot: announcer.SlotNumber(), Hash: p.ebHash.Bytes(),
-	}
-	forkCertifier := leiosdb.Ref{
-		Slot: certifier.SlotNumber() + 3,
-		Hash: bytes.Repeat([]byte{0xBB}, 32),
-	}
-	_, err := p.store.Pin(secondEB, forkCertifier)
-	require.NoError(t, err)
-	require.NoError(t, p.store.AdvancePinnedThrough(forkCertifier))
-	p.immutableAt(certifier)
+	for name, fork := range map[string]int{
+		"certifier not stored":                     forkPinNotStored,
+		"stored certifier under another announcer": forkPinStored,
+		"certifier history expired":                forkPinExpired,
+		"endorser block not pinned":                forkUnpinned,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newLeiosPinChain(t, true)
+			firstEB := p.ebRef()
+			p.ebHash = lcommon.NewBlake2b256(leiosTestHash(0xEC))
+			announcer := p.addBlock(
+				3, p.certifier.SlotNumber()+1, p.certifier, false, true,
+			)
+			certifier := p.addBlock(
+				4, announcer.SlotNumber()+1, announcer, true, false,
+			)
+			secondEB := leiosdb.Ref{
+				Slot: announcer.SlotNumber(), Hash: p.ebHash.Bytes(),
+			}
+			forkCertifier := leiosdb.Ref{
+				Slot: certifier.SlotNumber() + 3,
+				Hash: bytes.Repeat([]byte{0xBB}, 32),
+			}
+			if fork == forkPinStored || fork == forkPinExpired {
+				// The fork's announcer is the current announcer's sibling, so
+				// the fork's certifier has a parent the current one does not.
+				forkAnnouncer, _ := p.block(
+					3, announcer.SlotNumber(), p.parent.Hash().Bytes(),
+					false, true,
+				)
+				withHeaderHash(t, forkAnnouncer)
+				forkBlock, _ := p.block(
+					4, forkCertifier.Slot, forkAnnouncer.Hash().Bytes(),
+					true, false,
+				)
+				withHeaderHash(t, forkBlock)
+				require.NoError(t, p.db.BlockCreate(models.Block{
+					ID:       1000,
+					Hash:     forkBlock.Hash().Bytes(),
+					PrevHash: forkBlock.PrevHash().Bytes(),
+					Slot:     forkBlock.SlotNumber(),
+					Number:   forkBlock.BlockNumber(),
+					Type:     uint(forkBlock.Type()),
+					Cbor:     forkBlock.Cbor(),
+				}, nil))
+				forkCertifier.Hash = forkBlock.Hash().Bytes()
+				got, err := p.ls.BlockByHash(t.Context(), forkCertifier.Hash)
+				require.NoError(t, err, "the fork's certifier is stored")
+				require.NotEqual(t, announcer.Hash().Bytes(), got.PrevHash)
+				if fork == forkPinExpired {
+					p.expire(forkBlock)
+					_, err := p.ls.BlockByHash(t.Context(), forkCertifier.Hash)
+					require.ErrorIs(t, err, dbtypes.ErrHistoryExpired)
+				}
+			}
+			if fork != forkUnpinned {
+				_, err := p.store.Pin(secondEB, forkCertifier)
+				require.NoError(t, err)
+			}
+			require.NoError(t, p.store.AdvancePinnedThrough(forkCertifier))
+			p.immutableAt(certifier)
 
-	require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
+			require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
 
-	for _, eb := range []leiosdb.Ref{firstEB, secondEB} {
-		pinned, err := p.store.IsPinned(eb)
-		require.NoError(t, err)
-		require.True(t, pinned, "certification at slot %d is pinned", eb.Slot)
+			for _, eb := range []leiosdb.Ref{firstEB, secondEB} {
+				pinned, err := p.store.IsPinned(eb)
+				require.NoError(t, err)
+				require.True(t, pinned,
+					"certification at slot %d is pinned", eb.Slot)
+			}
+			pinnedBy, _, err := p.store.PinCertifier(secondEB)
+			require.NoError(t, err)
+			require.Equal(t, certifier.Hash().Bytes(), pinnedBy.Hash)
+			wm, err := p.store.Watermarks()
+			require.NoError(t, err)
+			require.Equal(t, certifier.Hash().Bytes(), wm.PinnedThrough.Hash)
+		})
 	}
-	pinnedBy, _, err := p.store.PinCertifier(secondEB)
-	require.NoError(t, err)
-	require.Equal(t, certifier.Hash().Bytes(), pinnedBy.Hash)
-	wm, err := p.store.Watermarks()
-	require.NoError(t, err)
-	require.Equal(t, certifier.Hash().Bytes(), wm.PinnedThrough.Hash)
 }
