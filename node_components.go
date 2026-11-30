@@ -185,7 +185,7 @@ func (n *Node) prepareIndexerBlockExpiryWithManager(
 		return n.indexerDB.PrepareBlockExpiry(ctx, slot, hash)
 	}
 	if backfill != nil {
-		return backfill.prepareBlockExpiry(ctx, slot)
+		return backfill.prepareBlockExpiry(ctx, slot, hash)
 	}
 	if n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) ||
 		n.storageFeatureEnabled(plugin.StorageFeatureTxHistoryBackfill) {

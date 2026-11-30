@@ -227,6 +227,7 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	worker.setTip(
 		plugin.StorageFeatureTxHistoryBackfill,
 		ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
+		last.BlockNumber(),
 	)
 	ready, err := worker.readiness(utxorpc.ReadinessTxHistory)
 	require.NoError(t, err)

@@ -3645,6 +3645,7 @@ type DatumIndexer interface {
 		types.Txn,
 	) error
 	DeleteDatumsAtOrAfterSlot(uint64, types.Txn) error
+	DeleteDatumsBeforeSlot(uint64, types.Txn) error
 }
 
 // ActivePayloadChecker is implemented by stores whose payload columns name

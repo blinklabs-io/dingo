@@ -374,3 +374,59 @@ func (s *Store) ResetTxIndexBackfill() error {
 		}
 	}
 }
+
+// AdjustTxIndexBackfill atomically deletes the rows the historical worker
+// inserted for hashes and replaces the durable progress. It serves history
+// expiry, which raises the floor past a block's transactions, and rollback,
+// which moves the lineage back to the last block both chains share. Rows live
+// apply owns are left alone. It refuses when no backfill has committed.
+func (s *Store) AdjustTxIndexBackfill(
+	hashes [][]byte,
+	progress TxIndexBackfillProgress,
+) error {
+	if s.snap != nil {
+		return ErrSnapshotReadOnly
+	}
+	s.txIndexBackfillMu.Lock()
+	defer s.txIndexBackfillMu.Unlock()
+	encodedProgress, err := encodeTxIndexBackfillProgress(progress)
+	if err != nil {
+		return err
+	}
+	for _, hash := range hashes {
+		if len(hash) != hashLen {
+			return fmt.Errorf(
+				"badgerutxo: %x is not a transaction hash",
+				hash,
+			)
+		}
+	}
+	return s.update(func(txn *badger.Txn) error {
+		old, err := readTxIndexBackfillProgress(txn)
+		if err != nil {
+			return err
+		}
+		if old == nil {
+			return errors.New(
+				"badgerutxo: no transaction index backfill to adjust",
+			)
+		}
+		for _, hash := range hashes {
+			marker := txIndexBackfillOwnedKey(hash)
+			_, owned, err := getRow(txn, marker)
+			if err != nil {
+				return err
+			}
+			if !owned {
+				continue
+			}
+			if err := txn.Delete(TxIndexKey(hash)); err != nil {
+				return err
+			}
+			if err := txn.Delete(marker); err != nil {
+				return err
+			}
+		}
+		return txn.Set(txIndexBackfillKey, encodedProgress)
+	})
+}

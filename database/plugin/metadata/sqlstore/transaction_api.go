@@ -913,6 +913,28 @@ DELETE FROM datum WHERE added_slot >= ?`)
 	return nil
 }
 
+// DeleteDatumsBeforeSlot implements metadata.DatumIndexer. History expiry uses
+// it to drop the rows of blocks whose bytes are about to be removed.
+func (s *Store) DeleteDatumsBeforeSlot(
+	slot uint64,
+	txn types.Txn,
+) error {
+	db, ctx, err := s.dbFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	sqlSlot, err := checkedInt64(slot)
+	if err != nil {
+		return err
+	}
+	query := s.dialect.Rebind(`-- name: DeleteDatumsBeforeSlot :exec
+DELETE FROM datum WHERE added_slot < ?`)
+	if _, err := db.ExecContext(ctx, query, sqlSlot); err != nil {
+		return fmt.Errorf("delete datums before slot %d: %w", slot, err)
+	}
+	return nil
+}
+
 func storeDatumIndexRow(
 	rows *rowBatch,
 	datum *lcommon.Datum,

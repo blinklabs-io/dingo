@@ -83,3 +83,25 @@ func (d *Database) DeleteIndexedDatumsAtOrAfterSlot(
 	}
 	return indexer.DeleteDatumsAtOrAfterSlot(slot, txn.Metadata())
 }
+
+// DeleteIndexedDatumsBeforeSlot removes datum-index rows below slot. The caller
+// owns txn so deletion and the floor that records it commit together.
+func (d *Database) DeleteIndexedDatumsBeforeSlot(
+	slot uint64,
+	txn *Txn,
+) error {
+	if txn == nil || txn.Metadata() == nil {
+		return types.ErrNilTxn
+	}
+	if err := d.requireStore("DeleteIndexedDatumsBeforeSlot"); err != nil {
+		return err
+	}
+	indexer, ok := d.metadata.(metadata.DatumIndexer)
+	if !ok {
+		return fmt.Errorf(
+			"metadata provider %T does not support datum indexing",
+			d.metadata,
+		)
+	}
+	return indexer.DeleteDatumsBeforeSlot(slot, txn.Metadata())
+}

@@ -204,6 +204,28 @@ func (s *Set) MergeTxIndexBackfill(
 	return s.store.MergeTxIndexBackfill(rows, storedProgress)
 }
 
+// AdjustTxIndexBackfill deletes the rows the historical worker owns for hashes
+// and replaces the durable progress in one commit, so expiry and rollback never
+// leave a row without the progress that covers it.
+func (s *Set) AdjustTxIndexBackfill(
+	hashes [][]byte,
+	progress ledger.TxIndexBackfillProgress,
+) error {
+	stored := badgerutxo.TxIndexBackfillProgress{
+		Cursor:   progress.Cursor,
+		Floor:    progress.Floor,
+		Complete: progress.Complete,
+	}
+	if progress.Lineage != nil {
+		stored.Lineage = &badgerutxo.TxIndexBackfillLineage{
+			Index: progress.Lineage.Index,
+			Slot:  progress.Lineage.Slot,
+			Hash:  bytes.Clone(progress.Lineage.Hash),
+		}
+	}
+	return s.store.AdjustTxIndexBackfill(hashes, stored)
+}
+
 // ResetTxIndexBackfill clears durable progress, then removes only rows owned by
 // the historical worker. An interrupted reset remains unavailable and can be
 // retried until every owned row is gone.
