@@ -40,6 +40,7 @@ import (
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -1535,10 +1536,12 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 			"connection_id", ctx.ConnectionId.String(),
 			"cursor_slot", clientState.Cursor.Slot,
 		)
+		sendSpan := startChainsyncSend(ctx, clientState.Cursor, nil, tip, false)
 		err := ctx.Server.RollBackward(
 			clientState.Cursor,
 			tip,
 		)
+		endSend(sendSpan, err)
 		if err != nil {
 			clientState.UnlockRollbackState()
 			return fmt.Errorf("chainsync server: initial rollback: %w", err)
@@ -1565,7 +1568,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 	}
 	if next != nil {
 		tip = o.refreshTip(next)
+		var sendSpan trace.Span
 		if next.Rollback {
+			sendSpan = startChainsyncSend(ctx, next.Point, nil, tip, false)
 			err = ctx.Server.RollBackward(
 				next.Point,
 				tip,
@@ -1578,12 +1583,14 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 				// last point once the endorser closure is available.
 				return blockErr
 			}
+			sendSpan = startChainsyncSend(ctx, next.Point, &next.Block, tip, false)
 			err = ctx.Server.RollForward(
 				next.Block.Type,
 				blockCbor,
 				tip,
 			)
 		}
+		endSend(sendSpan, err)
 		if err != nil {
 			return fmt.Errorf("chainsync server: send chain event: %w", err)
 		}
@@ -1868,10 +1875,13 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
-		if err := ctx.Server.RollBackward(
+		sendSpan := startChainsyncSend(ctx, next.Point, nil, tip, true)
+		err := ctx.Server.RollBackward(
 			next.Point,
 			tip,
-		); err != nil {
+		)
+		endSend(sendSpan, err)
+		if err != nil {
 			o.reportChainsyncServerAsyncError(
 				conn,
 				ctx.ConnectionId.String(),
@@ -1895,11 +1905,14 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 		)
 		return
 	}
-	if err := ctx.Server.RollForward(
+	sendSpan := startChainsyncSend(ctx, next.Point, &next.Block, tip, true)
+	err := ctx.Server.RollForward(
 		next.Block.Type,
 		blockCbor,
 		tip,
-	); err != nil {
+	)
+	endSend(sendSpan, err)
+	if err != nil {
 		o.reportChainsyncServerAsyncError(
 			conn,
 			ctx.ConnectionId.String(),
@@ -2342,6 +2355,12 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 ) (err error) {
 	switch v := blockData.(type) {
 	case gledger.BlockHeader:
+		if tracing.Complete() {
+			tracing.ObserveHeader(context.Background(), "block.header.decoded", v, time.Now(),
+				attribute.String("peer.connection_id", ctx.ConnectionId.String()),
+				tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
+			)
+		}
 		if o.chainsyncCursorCondemned(ctx) {
 			return nil
 		}
@@ -4805,6 +4824,31 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 		arrivalNow = time.Now
 	}
 	arrivalTime := arrivalNow()
+	var decodeSpan trace.Span
+	decodeOutcome := o.recordHeaderDecodeCacheOutcome
+	if tracing.Complete() {
+		_, decodeSpan = tracing.StartAt(
+			context.Background(),
+			"block.header.decode",
+			arrivalTime,
+			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
+			attribute.Int("header.size", len(blockData)),
+			tracing.Unsigned("block.type", uint64(blockType)),
+			tracing.Unsigned(
+				"protocol.session",
+				tracing.ProtocolSession(ctx.Context()),
+			),
+		)
+		decodeSpan.AddEvent(
+			"header.raw_received",
+			trace.WithTimestamp(arrivalTime),
+		)
+		span := decodeSpan
+		decodeOutcome = func(decoded bool) {
+			span.SetAttributes(attribute.Bool("decode.executed", decoded))
+			o.recordHeaderDecodeCacheOutcome(decoded)
+		}
+	}
 	key := hashDecodeInput(blockType, blockData)
 	cacheBytes := decodeCacheChargeForRaw(len(blockData))
 	if !hasCborArrayEnvelope(blockData) {
@@ -4818,8 +4862,24 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 		func() (gledger.BlockHeader, error) {
 			return o.decodeChainsyncHeader(blockType, blockData)
 		},
-		o.recordHeaderDecodeCacheOutcome,
+		decodeOutcome,
 	)
+	if decodeSpan != nil {
+		decodedAt := time.Now()
+		if err == nil && header != nil {
+			decodeSpan.SetAttributes(
+				attribute.String(
+					"block.hash",
+					hex.EncodeToString(header.Hash().Bytes()),
+				),
+			)
+		}
+		decodeErr := err
+		if header == nil && decodeErr == nil {
+			decodeErr = errors.New("decoded nil header with no error")
+		}
+		tracing.EndAt(decodeSpan, decodeErr, decodedAt)
+	}
 	if err != nil {
 		return fmt.Errorf(
 			"decode chain-sync header (block type %d): %w",

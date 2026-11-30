@@ -186,10 +186,10 @@ $(PROTOC):
 # first with a 40m -timeout and the rest with 60m. ./ledger alone runs 9-13
 # minutes here.
 test: mod-tidy ## Run mod-tidy, then all tests with race detection
-	go test $(GO_TAG_FLAGS) -v -race $(RACE_GCFLAGS) -timeout 30m ./...
+	go test $(GO_TAG_FLAGS) -v -race $(RACE_GCFLAGS) -timeout 60m ./...
 	@for dir in $(NESTED_GO_MODULE_DIRS); do \
 		echo "go test -race ./... ($$dir)"; \
-		(cd $$dir && go test -v -race $(RACE_GCFLAGS) -timeout 30m ./...) || exit 1; \
+		(cd $$dir && go test -v -race $(RACE_GCFLAGS) -timeout 60m ./...) || exit 1; \
 	done
 
 test-live-lifecycle: ## Run the live two-node lifecycle integration tests with race detection

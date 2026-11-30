@@ -119,6 +119,7 @@ const (
 	utxoAddressPrefixIndexDropSchemaRelease             = "utxo-address-prefix-index-drop"
 	indexerOffsetsSchemaRelease                         = "indexer-cbor-offsets"
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
+	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
 	scriptLockedSupplySchemaRelease                     = "script-locked-supply-aggregate"
 )
 
@@ -652,6 +653,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = assetIdentityHoldingsBackfill(dialect)
 			migration.BatchSize = assetIdentityHoldingsBatchSize
+		}
+		if version.Name == appliedTransactionBlockIdentitySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = appliedTransactionBlockIdentityBackfill(dialect)
+			migration.BatchSize = appliedTransactionBlockIdentityBatchSize
 		}
 		ret = append(ret, migration)
 	}
@@ -2326,6 +2332,7 @@ func translateSchemaSQLInSchema(
 				"idx_account_drep":                    "account",
 				"idx_datum_hash":                      "datum",
 				"idx_script_hash":                     "script",
+				"idx_applied_transaction_block_hash":  "applied_transaction",
 				"idx_utxo_address_address":            "utxo_address",
 			} {
 				value = strings.ReplaceAll(

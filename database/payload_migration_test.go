@@ -64,10 +64,11 @@ func TestMigratePayloadOffsetsReadsBlocksFromTheBlockStores(t *testing.T) {
 		scriptHash, script,
 	)
 	exec(`INSERT INTO "transaction" (id, hash) VALUES (1, ?)`, txHash)
+	exec("INSERT INTO block_identity (hash) VALUES (?)", block.Hash)
 	exec(
 		`INSERT INTO applied_transaction
-(tx_id, block_hash, metadata, slot, type, fee, collateral_fee, ttl, block_index, valid)
-VALUES (1, ?, ?, 100, 0, '0', '0', '0', 0, 1)`,
+(tx_id, block_id, metadata, slot, type, fee, collateral_fee, ttl, block_index, valid)
+VALUES (1, (SELECT id FROM block_identity WHERE hash = ?), ?, 100, 0, '0', '0', '0', 0, 1)`,
 		block.Hash, metadata,
 	)
 
@@ -163,9 +164,10 @@ func TestMigratePayloadOffsetsRepointsOrphanedRowsToACanonicalCarrier(
 		scriptHash, script)
 	exec(`INSERT INTO "transaction" (id, hash) VALUES (1, ?)`,
 		bytes.Repeat([]byte{0x11}, 32))
+	exec("INSERT INTO block_identity (hash) VALUES (?)", block.Hash)
 	exec(`INSERT INTO applied_transaction
-(tx_id, block_hash, slot, type, fee, collateral_fee, ttl, block_index, valid)
-VALUES (1, ?, 100, 0, '0', '0', '0', 0, 1)`, block.Hash)
+(tx_id, block_id, slot, type, fee, collateral_fee, ttl, block_index, valid)
+VALUES (1, (SELECT id FROM block_identity WHERE hash = ?), 100, 0, '0', '0', '0', 0, 1)`, block.Hash)
 	exec("INSERT INTO plutus_data (data, transaction_id) VALUES (?, 1)", datum)
 	exec("INSERT INTO witness_scripts (script_hash, transaction_id, type) VALUES (?, 1, 1)",
 		scriptHash)
@@ -215,9 +217,10 @@ func TestMigratePayloadOffsetsFailsWhenACarrierBlockLacksTheBytes(
 		lcommon.Blake2b256Hash(datum).Bytes(), datum)
 	exec(`INSERT INTO "transaction" (id, hash) VALUES (1, ?)`,
 		bytes.Repeat([]byte{0x11}, 32))
+	exec("INSERT INTO block_identity (hash) VALUES (?)", block.Hash)
 	exec(`INSERT INTO applied_transaction
-(tx_id, block_hash, slot, type, fee, collateral_fee, ttl, block_index, valid)
-VALUES (1, ?, 100, 0, '0', '0', '0', 0, 1)`, block.Hash)
+(tx_id, block_id, slot, type, fee, collateral_fee, ttl, block_index, valid)
+VALUES (1, (SELECT id FROM block_identity WHERE hash = ?), 100, 0, '0', '0', '0', 0, 1)`, block.Hash)
 	exec("INSERT INTO plutus_data (data, transaction_id) VALUES (?, 1)", datum)
 
 	err := pair.indexer.MigratePayloadOffsets(t.Context())

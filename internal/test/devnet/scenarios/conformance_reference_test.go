@@ -278,7 +278,7 @@ func queryLedgerConsensusSample(
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 	snapshot, err := nodeparity.QuerySnapshot(conn, point)
 	if err != nil {
 		return nil, err
