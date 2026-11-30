@@ -550,9 +550,11 @@ func (d *Deriver) successorEpoch(
 		if err := eng.ApplyStakeRewards(ctx, txn, newEpoch, boundary, false); err != nil {
 			return fmt.Errorf("apply stake rewards: %w", err)
 		}
-		if err := d.creditRewardRounds(ctx, txn); err != nil {
-			return err
-		}
+	}
+	// Credited whether or not this boundary applied an update: a round left
+	// pending by an earlier boundary is on no account either.
+	if err := d.creditRewardRounds(ctx, txn); err != nil {
+		return err
 	}
 	if err := eng.ApplyMIRCerts(
 		ctx, txn, prev.StartSlot, boundary, prev.EraId,
