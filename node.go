@@ -2163,7 +2163,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 
 	// The IndexerDB's planner maintenance starts only after every API
 	// listener is serving. Its startup pass runs first on the manager's
-	// worker, serialized with later epoch and periodic refreshes, without
+	// worker, serialized with later epoch refreshes, without
 	// delaying API availability.
 	if n.indexerDB != nil {
 		if err := n.startIndexerPlannerStatsManager(n.ctx, true); err != nil { //nolint:contextcheck

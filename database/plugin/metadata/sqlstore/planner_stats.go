@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	// PlannerStatsTriggerStartup labels the run made before block processing.
+	// PlannerStatsTriggerStartup labels the run made when the node starts.
 	PlannerStatsTriggerStartup = types.PlannerStatsTriggerStartup
 	// PlannerStatsTriggerEpoch labels a run made after an epoch rollover.
 	PlannerStatsTriggerEpoch = types.PlannerStatsTriggerEpoch
@@ -76,7 +76,7 @@ func newPlannerStatsMetrics(
 			prometheus.CounterOpts{
 				Name: sqlMetricNamePrefix + "planner_stats_runs_total",
 				Help: "Incremental planner-statistics runs by trigger " +
-					"(startup, epoch, anchor) and result " +
+					"(startup, epoch) and result " +
 					"(changed, unchanged, skipped, error).",
 			}, []string{"trigger", "result"},
 		)),
@@ -101,7 +101,6 @@ func newPlannerStatsMetrics(
 	// has not happened yet reads zero instead of no data.
 	for _, trigger := range []string{
 		PlannerStatsTriggerStartup, PlannerStatsTriggerEpoch,
-		types.PlannerStatsTriggerAnchor,
 	} {
 		for _, result := range []string{
 			"changed", "unchanged", "skipped", "error",
@@ -151,8 +150,8 @@ func (m sqlitePlannerStatsMetrics) observe(
 // The run holds one write connection for its duration and so pauses
 // writers; it never runs inside a transaction. An epoch run is skipped until a
 // table has grown by plannerStatsGrowthNumerator/plannerStatsGrowthDenominator,
-// and at least plannerStatsMinGrowthRows, since the last completed run; every
-// other trigger always executes. The table sizes of the last run are kept in
+// and at least plannerStatsMinGrowthRows, since the last completed run; a
+// startup run always executes. The table sizes of the last run are kept in
 // memory only: a restart runs a startup pass anyway, so nothing needs to
 // survive one.
 func (s *Store) OptimizePlannerStatsContext(

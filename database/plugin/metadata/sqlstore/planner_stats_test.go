@@ -401,7 +401,6 @@ func TestOptimizePlannerStatsMetrics(t *testing.T) {
 	seedStakeRefLookupUtxos(t, store, 300, 16)
 	for _, trigger := range []string{
 		PlannerStatsTriggerStartup, PlannerStatsTriggerEpoch,
-		types.PlannerStatsTriggerAnchor,
 	} {
 		_, err := store.OptimizePlannerStatsContext(
 			context.Background(),
@@ -433,10 +432,6 @@ func TestOptimizePlannerStatsMetrics(t *testing.T) {
 		"result=unchanged,trigger=epoch,":   0,
 		"result=skipped,trigger=epoch,":     1,
 		"result=error,trigger=epoch,":       0,
-		"result=changed,trigger=anchor,":    0,
-		"result=unchanged,trigger=anchor,":  1,
-		"result=skipped,trigger=anchor,":    0,
-		"result=error,trigger=anchor,":      0,
 	}, got)
 }
 
@@ -577,7 +572,7 @@ func TestPlannerStatsRunSeriesExistBeforeAnyRun(t *testing.T) {
 			series = len(family.GetMetric())
 		}
 	}
-	require.Equal(t, 12, series, "3 triggers x 4 results")
+	require.Equal(t, 8, series, "2 triggers x 4 results")
 }
 
 // BenchmarkPlannerStatsResume compares the full ANALYZE a resumed backfill
@@ -696,7 +691,7 @@ func insertGrowthRows(tb testing.TB, db *sql.DB, table string, n int) {
 
 // An epoch pass re-analyzes every table, so it runs only once some table
 // has grown by a quarter (and by at least the minimum row count) since the
-// last pass; startup and anchor passes always run.
+// last pass; a startup pass always runs.
 func TestOptimizePlannerStatsEpochPassWaitsForGrowth(t *testing.T) {
 	t.Parallel()
 	store := newFilePlannerStatsStore(t, nil)
@@ -745,11 +740,9 @@ func TestOptimizePlannerStatsEpochPassWaitsForGrowth(t *testing.T) {
 		"a table past a quarter of its size must run the epoch pass")
 	require.Equal(t, int64(3), passes.Load())
 
-	require.False(t, optimize(types.PlannerStatsTriggerAnchor).Skipped,
-		"the anchor pass must run without growth")
 	require.False(t, optimize(PlannerStatsTriggerStartup).Skipped,
 		"the startup pass must run without growth")
-	require.Equal(t, int64(5), passes.Load())
+	require.Equal(t, int64(4), passes.Load())
 }
 
 // A large file whose tables are small must still be re-analyzed once a table

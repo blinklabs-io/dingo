@@ -155,19 +155,17 @@ again at 6250, though that is still below the last completed pass. The
 measure is per table and not the file size: a large database whose
 `transaction` and `certs` tables were recorded at almost no rows still passes as
 they fill, and a vacuum that shrinks the file does not suppress later passes.
-Startup and anchor passes always run. The table sizes of the last pass
+A startup pass always runs. The table sizes of the last pass
 are held in memory, since a restart runs a startup pass. A pass excludes
 other planner-statistics passes but not WAL checkpoints, which keep the WAL bounded while
 it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
 in its row count, leaving a steadily growing table with stale statistics. The
 pass holds one write connection throughout, because `analysis_limit` is per
-connection. The IndexerDB takes one more pass when it reaches the Mithril
-anchor, a full `ANALYZE` on a backend without the bounded form. Only an API
-node's IndexerDB, which holds the API history, has a manager: the node starts
-its listeners first and runs that pass on the manager worker, so planner
-maintenance does not delay API availability:
-statistics recorded at startup can understate tables that block application then
+connection. Only an API node's IndexerDB, which holds the API history, has a
+manager: the node starts its listeners first and runs the startup pass on the
+manager worker, so planner maintenance does not delay API availability. Epoch
+passes follow because statistics recorded at startup can understate tables that block application then
 fills (a node bootstrapped from Mithril records `transaction` and `certs` at
 almost no rows), and every query that reaches `transaction` through `certs` then
 plans a full scan per lookup until the next run. Every pass that runs
@@ -406,7 +404,7 @@ the partial index for a spent-row range.
 `dingo_database_sql_planner_stats_runs_total{trigger,result}`,
 `dingo_database_sql_planner_stats_duration_seconds{trigger}` and
 `dingo_database_sql_planner_stats_errors_total` report runs (`trigger` is
-`startup`, `epoch` or `anchor`; `result` is `changed`, `unchanged`, `skipped`
+`startup` or `epoch`; `result` is `changed`, `unchanged`, `skipped`
 or `error`). `plannerStatsRefreshEnabled` (environment
 `DINGO_PLANNER_STATS_REFRESH_ENABLED`, default true) disables the whole
 mechanism and exists only as an escape hatch.

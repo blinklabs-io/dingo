@@ -17,13 +17,10 @@ package types
 import "time"
 
 const (
-	// PlannerStatsTriggerStartup labels the run made before block processing.
+	// PlannerStatsTriggerStartup labels the run made when the node starts.
 	PlannerStatsTriggerStartup = "startup"
 	// PlannerStatsTriggerEpoch labels a run made after an epoch rollover.
 	PlannerStatsTriggerEpoch = "epoch"
-	// PlannerStatsTriggerAnchor labels the IndexerDB's run when it reaches
-	// the Mithril anchor.
-	PlannerStatsTriggerAnchor = "anchor"
 )
 
 // PlannerStatsResult reports one incremental planner-statistics run.
