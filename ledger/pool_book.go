@@ -43,6 +43,9 @@ type poolBook struct {
 	state  PoolReader
 	hist   PoolHistoryReader
 	lister PoolHistoryLister
+	// staged is the staged pool events the read sees, taken at its first
+	// use. A book serves one read.
+	staged *stagedPoolHistory
 }
 
 // poolBook returns the set's pool book, or
@@ -62,8 +65,24 @@ func (ls *LedgerState) poolBook(txn ledgerdb.Txn) (*poolBook, error) {
 	}, nil
 }
 
+// stagedHistory returns the staged pool events the read sees.
+func (b *poolBook) stagedHistory() *stagedPoolHistory {
+	if b.staged == nil {
+		b.staged = b.ls.stagedPoolHistory(b.txn)
+	}
+	return b.staged
+}
+
+// events returns pool's events as the read sees the set, oldest first. The
+// staged events are taken before the committed ones, so a batch the set
+// applies in between shows in both and its events replace themselves.
 func (b *poolBook) events(pool []byte) ([]PoolEvent, error) {
-	return b.ls.poolHistoryView(b.hist, b.txn, pool)
+	staged := b.stagedHistory()
+	committed, err := b.hist.PoolHistory(pool)
+	if err != nil {
+		return nil, err
+	}
+	return staged.view(committed, pool), nil
 }
 
 // pools returns every pool with a certificate event, sorted by key hash.
@@ -83,10 +102,8 @@ func (b *poolBook) pools() ([][]byte, error) {
 	for _, p := range listed {
 		add(p)
 	}
-	for _, o := range b.ls.stagedOps(b.txn) {
-		for _, c := range o.poolEvents {
-			add(c.Pool)
-		}
+	for _, p := range b.stagedHistory().pools {
+		add(p)
 	}
 	slices.SortFunc(out, bytes.Compare)
 	return out, nil
