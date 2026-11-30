@@ -842,6 +842,13 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			mcpHost = c.BindAddr
 		}
 	}
+	utxorpcHost := "127.0.0.1"
+	if host, ok := c.Plugins.API.Utxorpc.Config["host"].(string); ok {
+		utxorpcHost = host
+		if host == "" {
+			utxorpcHost = c.BindAddr
+		}
+	}
 	// Each entry's host is the bind address the listener actually uses
 	// at runtime: bindAddr for public listeners, privateBindAddr for the
 	// private listener, debugBindAddr for pprof, metricsBindAddr for
@@ -882,7 +889,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		},
 		{
 			"plugins.api.utxorpc.config.port",
-			c.BindAddr,
+			utxorpcHost,
 			utxorpcPort,
 			serving,
 			false,

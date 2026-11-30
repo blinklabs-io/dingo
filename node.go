@@ -730,6 +730,7 @@ func (n *Node) newOuroborosConfig(
 	keepAliveTimeout time.Duration,
 ) ouroborosPkg.OuroborosConfig {
 	return ouroborosPkg.OuroborosConfig{
+		TracingContext:                 n.ctx,
 		Logger:                         n.config.logger,
 		RequestWriteRecorder:           n.requestWriteRecorder,
 		BodyReceiveRecorder:            n.bodyReceiveRecorder,
@@ -953,6 +954,15 @@ func (n *Node) newChainManager(ctx context.Context) (*chain.ChainManager, error)
 
 //nolint:contextcheck // Run is the lifecycle boundary and derives n.ctx from the caller context.
 func (n *Node) Run(ctx context.Context) (runErr error) {
+	ctx = tracing.WithChainInstance(ctx, n.config.chainInstanceName)
+	tracingReady := false
+	if n.config.processTracing != nil && n.config.processTracingOwner {
+		defer func() {
+			if !tracingReady {
+				n.config.processTracing.FailReady(runErr)
+			}
+		}()
+	}
 	// A signal can cancel ctx while this function is still constructing
 	// components. Hold the lifecycle gate until either the startup cleanup has
 	// finished or every component has started, so the command layer's Stop
@@ -982,11 +992,27 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	}()
 
 	// Configure tracing
-	n.warnIfTracingMisconfigured()
-	if n.config.tracing {
+	if n.config.processTracingOwner {
+		n.warnIfTracingMisconfigured()
+	}
+	if n.config.tracing && n.config.processTracingOwner {
 		if err := n.setupTracing(ctx); err != nil {
+			if n.config.processTracing != nil {
+				n.config.processTracing.signalReady(err)
+				tracingReady = true
+			}
 			return fmt.Errorf("failed to set up tracing: %w", err)
 		}
+	}
+	if n.config.tracing && n.config.processTracing != nil &&
+		!n.config.processTracingOwner {
+		if err := n.setupTracing(ctx); err != nil {
+			return fmt.Errorf("failed to set up tracing recorders: %w", err)
+		}
+	}
+	if n.config.processTracing != nil && n.config.processTracingOwner {
+		n.config.processTracing.signalReady(nil)
+		tracingReady = true
 	}
 	if err := n.setupMetricExport(ctx); err != nil {
 		return fmt.Errorf("failed to set up metric export: %w", err)
@@ -2247,7 +2273,9 @@ func (n *Node) shutdownTelemetry() {
 		}
 	}
 	n.shutdownFuncs = nil
-	tracing.Disable()
+	if n.config.processTracingOwner && n.config.processTracing == nil {
+		tracing.Disable()
+	}
 }
 
 // cancelForFatal records the first component failure before cancelling the

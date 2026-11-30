@@ -70,6 +70,34 @@ func TestResourceHonorsOTELResourceAttributes(t *testing.T) {
 	require.NotEmpty(t, attrs["service.version"])
 }
 
+// Not t.Parallel: reads OTEL_RESOURCE_ATTRIBUTES through t.Setenv.
+func TestMultiNodeTracingResourceDoesNotClaimOneNetwork(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	n := &Node{config: NewConfig(
+		WithNetwork("preview"),
+		WithNetworkMagic(2),
+		WithTracingResourceNetworkAttributes(false),
+	)}
+	res, err := n.telemetryResource(t.Context())
+	require.NoError(t, err)
+	attrs := map[string]string{}
+	for _, kv := range res.Attributes() {
+		attrs[string(kv.Key)] = kv.Value.Emit()
+	}
+	require.NotContains(t, attrs, "cardano.network.name")
+	require.NotContains(t, attrs, "cardano.network.magic")
+}
+
+// Not t.Parallel: changes the process-wide block tracing configuration.
+func TestPeerShutdownKeepsProcessTracingEnabled(t *testing.T) {
+	tracing.Configure(tracing.Config{SampleRatio: 1})
+	t.Cleanup(tracing.Disable)
+	n := &Node{config: NewConfig(WithProcessTracingOwner(false))}
+	n.shutdownTelemetry()
+	require.True(t, tracing.Enabled())
+}
+
 type blockingExporter struct{ release chan struct{} }
 
 func (b blockingExporter) ExportSpans(

@@ -639,6 +639,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 				}
 				// Request TX content for TxIds from above
 				replyID, replyObservation := beginTxReply(
+					o.tracingContext(),
 					session,
 					ctx.ConnectionId,
 					requestTxIds,

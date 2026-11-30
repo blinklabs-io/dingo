@@ -625,6 +625,10 @@ func (o *Ouroboros) nodeToNodeNetworkMagic() uint32 {
 // interchangeable — see the dependency block at the bottom of the struct and
 // the field-ownership table on Wire.
 type OuroborosConfig struct {
+	// TracingContext carries the owning node's chain attribution into protocol
+	// callbacks, whose library callback contexts intentionally retain only
+	// protocol ownership.
+	TracingContext context.Context
 	// RequestWriteRecorder observes BlockFetch request transport writes.
 	// Nil preserves the protocol library's allocation-free disabled path.
 	RequestWriteRecorder *muxer.WriteRecorder
@@ -902,6 +906,13 @@ type OuroborosConfig struct {
 	ChainMempool   sdkchain.Mempool
 	ChainsyncState *chainsync.State
 	PeerGov        *peergov.PeerGovernor
+}
+
+func (o *Ouroboros) tracingContext() context.Context {
+	if o.config.TracingContext != nil {
+		return o.config.TracingContext
+	}
+	return context.Background()
 }
 
 type blockfetchMetrics struct {

@@ -1541,7 +1541,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 			"connection_id", ctx.ConnectionId.String(),
 			"cursor_slot", clientState.Cursor.Slot,
 		)
-		sendSpan := startChainsyncSend(ctx, clientState.Cursor, nil, tip, false)
+		sendSpan := startChainsyncSend(
+			o.tracingContext(), ctx, clientState.Cursor, nil, tip, false,
+		)
 		err := ctx.Server.RollBackward(
 			clientState.Cursor,
 			tip,
@@ -1575,7 +1577,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 		tip = o.refreshTip(next)
 		var sendSpan trace.Span
 		if next.Rollback {
-			sendSpan = startChainsyncSend(ctx, next.Point, nil, tip, false)
+			sendSpan = startChainsyncSend(
+				o.tracingContext(), ctx, next.Point, nil, tip, false,
+			)
 			err = ctx.Server.RollBackward(
 				next.Point,
 				tip,
@@ -1588,7 +1592,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 				// last point once the endorser closure is available.
 				return blockErr
 			}
-			sendSpan = startChainsyncSend(ctx, next.Point, &next.Block, tip, false)
+			sendSpan = startChainsyncSend(
+				o.tracingContext(), ctx, next.Point, &next.Block, tip, false,
+			)
 			err = ctx.Server.RollForward(
 				next.Block.Type,
 				blockCbor,
@@ -1880,7 +1886,9 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
-		sendSpan := startChainsyncSend(ctx, next.Point, nil, tip, true)
+		sendSpan := startChainsyncSend(
+			o.tracingContext(), ctx, next.Point, nil, tip, true,
+		)
 		err := ctx.Server.RollBackward(
 			next.Point,
 			tip,
@@ -1910,7 +1918,9 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 		)
 		return
 	}
-	sendSpan := startChainsyncSend(ctx, next.Point, &next.Block, tip, true)
+	sendSpan := startChainsyncSend(
+		o.tracingContext(), ctx, next.Point, &next.Block, tip, true,
+	)
 	err := ctx.Server.RollForward(
 		next.Block.Type,
 		blockCbor,
@@ -2361,7 +2371,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 	switch v := blockData.(type) {
 	case gledger.BlockHeader:
 		if tracing.Complete() {
-			tracing.ObserveHeader(context.Background(), "block.header.decoded", v, time.Now(),
+			tracing.ObserveHeader(o.tracingContext(), "block.header.decoded", v, time.Now(),
 				attribute.String("peer.connection_id", ctx.ConnectionId.String()),
 				tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
 			)
@@ -2432,7 +2442,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		}
 		defer o.csjObserveHeaderSent(ctx.ConnectionId)()
 		_, span := tracing.StartHeader(
-			context.Background(),
+			o.tracingContext(),
 			tracing.StageHeaderReceived,
 			"block.header_received",
 			v,
@@ -4833,7 +4843,7 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 	decodeOutcome := o.recordHeaderDecodeCacheOutcome
 	if tracing.Complete() {
 		_, decodeSpan = tracing.StartAt(
-			context.Background(),
+			o.tracingContext(),
 			"block.header.decode",
 			arrivalTime,
 			attribute.String("peer.connection_id", ctx.ConnectionId.String()),

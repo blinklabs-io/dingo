@@ -527,6 +527,32 @@ func TestValidate(t *testing.T) {
 			modify: func(c *Config) { c.BindAddr = "127.0.0.2"; setPluginPort(&c.Plugins.API.Mcp, c.RelayPort) },
 		},
 		{
+			name: "UTxORPC default host collides with MCP default host",
+			modify: func(c *Config) {
+				c.BindAddr = "127.0.0.2"
+				setPluginPort(&c.Plugins.API.Mcp, 14000)
+				setPluginPort(&c.Plugins.API.Utxorpc, 14000)
+			},
+			wantErr: "is assigned to both",
+		},
+		{
+			name: "UTxORPC empty host inherits node bind address",
+			modify: func(c *Config) {
+				c.BindAddr = "127.0.0.2"
+				c.Plugins.API.Utxorpc.Config["host"] = ""
+				setPluginPort(&c.Plugins.API.Utxorpc, c.RelayPort)
+			},
+			wantErr: "is assigned to both",
+		},
+		{
+			name: "UTxORPC distinct host avoids MCP collision",
+			modify: func(c *Config) {
+				setPluginPort(&c.Plugins.API.Mcp, 14000)
+				setPluginPort(&c.Plugins.API.Utxorpc, 14000)
+				c.Plugins.API.Utxorpc.Config["host"] = "127.0.0.2"
+			},
+		},
+		{
 			name: "optional port disabled with zero",
 			modify: func(c *Config) {
 				c.StorageMode = storageModeAPI

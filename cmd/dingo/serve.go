@@ -38,21 +38,38 @@ import (
 func serveRun(
 	cmd *cobra.Command, _ []string, cfg *config.Config,
 ) error {
-	logger, err := commonRun(cmd.Context(), cfg)
+	chains := cfg.ChainConfigs()
+	if len(chains) == 0 {
+		return errors.New("no chain configurations")
+	}
+	logger, err := commonRun(cmd.Context(), cfg, chains[0].Config)
 	if err != nil {
 		return err
 	}
 	applyDebugProfilingRates(logger, os.Stderr, cfg)
 
-	probe := bindServeHealthProbe(cfg, logger)
-	if err := runServePreflight(cmd.Context(), cfg, logger, probe); err != nil {
-		return err
+	for i, chain := range chains {
+		applyDebugLevelOverride(chain.Config, globalFlags.debug)
+		chainLogger := logger.With("chain", chain.Name)
+		if i > 0 {
+			if err := node.MigrateToIndexerDB(
+				cmd.Context(), chain.Config, chainLogger,
+			); err != nil {
+				return fmt.Errorf("chain %q: migrate to the IndexerDB layout: %w", chain.Name, err)
+			}
+		}
+		probe := bindServeHealthProbe(chain.Config, chainLogger)
+		if err := runServePreflight(
+			cmd.Context(), chain.Config, chainLogger, probe,
+		); err != nil {
+			return fmt.Errorf("chain %q preflight: %w", chain.Name, err)
+		}
 	}
 
-	// Run node. The node runs Mithril catch-up itself under mithril.enabled;
-	// nodemithril supplies the mithril package it cannot import.
-	if err := node.Run(
-		cmd.Context(), cfg, logger,
+	// Run the configured node instances. Each node runs Mithril catch-up under
+	// mithril.enabled; nodemithril supplies the mithril package it cannot import.
+	if err := node.RunChains(
+		cmd.Context(), chains, logger,
 		dingo.WithMithrilCatchUp(nodemithril.New),
 		dingo.WithMithrilLedgerReimport(nodemithril.NewReimporter),
 	); err != nil {

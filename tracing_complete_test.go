@@ -298,3 +298,45 @@ func TestCompleteNativeReplaySurvivesSmallLiveQueue(t *testing.T) {
 	require.Equal(t, "1", attempts[0])
 	require.Equal(t, "130", attempts[records-1])
 }
+
+// Not t.Parallel: changes OTEL environment and global tracing state.
+func TestProcessCompleteTracingReplaysEveryNamedNode(t *testing.T) {
+	e := completeExporterForTest(t)
+	close(e.release)
+	process := NewProcessTracing()
+	owner := &Node{config: NewConfig(
+		WithTracingComplete(true),
+		WithTracingTransportCapacity(2),
+		WithChainInstanceName("preview"),
+		WithProcessTracing(process, true),
+	)}
+	peer := &Node{config: NewConfig(
+		WithTracingComplete(true),
+		WithTracingTransportCapacity(2),
+		WithChainInstanceName("mainnet"),
+		WithProcessTracing(process, false),
+	)}
+	require.NoError(t, owner.setupTracing(t.Context()))
+	require.NoError(t, peer.setupTracing(t.Context()))
+	require.NotNil(t, owner.requestWriteRecorder)
+	require.NotNil(t, peer.requestWriteRecorder)
+	owner.requestWriteRecorder.Begin(muxer.WriteMetadata{ProtocolID: 3}).
+		Fail(muxer.WriteFailureCanceled)
+	peer.requestWriteRecorder.Begin(muxer.WriteMetadata{ProtocolID: 3}).
+		Fail(muxer.WriteFailureCanceled)
+
+	require.NoError(t, process.Shutdown(t.Context()))
+	require.NoError(t, process.Shutdown(t.Context()))
+	chains := map[string]int{}
+	for _, span := range e.spans {
+		if span.Name() != "blockfetch.request.transport" {
+			continue
+		}
+		for _, attr := range span.Attributes() {
+			if attr.Key == "dingo.chain.instance" {
+				chains[attr.Value.AsString()]++
+			}
+		}
+	}
+	require.Equal(t, map[string]int{"preview": 1, "mainnet": 1}, chains)
+}

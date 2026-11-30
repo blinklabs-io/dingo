@@ -191,6 +191,7 @@ func (c *Config) RecordSourceProvenance(configFile string) error {
 		switch {
 		case err == nil:
 			recordYAMLProvenance(c, buf)
+			recordNamedChainYAMLProvenance(c, buf)
 		case os.IsNotExist(err):
 			// No config file present: nothing to record from YAML.
 		default:
@@ -198,7 +199,40 @@ func (c *Config) RecordSourceProvenance(configFile string) error {
 		}
 	}
 	recordEnvProvenance(c)
+	for _, chain := range c.namedChains {
+		recordEnvProvenance(chain)
+	}
 	return nil
+}
+
+func recordNamedChainYAMLProvenance(cfg *Config, buf []byte) {
+	if len(cfg.namedChains) == 0 {
+		return
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(buf, &doc); err != nil || len(doc.Content) == 0 {
+		return
+	}
+	root := doc.Content[0]
+	effective := root
+	if configNode := mappingValue(root, "config"); configNode != nil {
+		effective = configNode
+	}
+	chains := mappingValue(effective, "chains")
+	if chains == nil || chains.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(chains.Content); i += 2 {
+		name := chains.Content[i].Value
+		chainCfg := cfg.namedChains[name]
+		if chainCfg == nil {
+			continue
+		}
+		// Root settings are inherited by every named chain. The chain overlay
+		// then marks its own keys, matching the same precedence as decoding.
+		recordYAMLNodeProvenance(chainCfg, root, mappingValue(root, "config"))
+		recordYAMLNodeProvenance(chainCfg, chains.Content[i+1], nil)
+	}
 }
 
 // recordYAMLProvenance marks each tracked field present as a key in the
@@ -215,7 +249,14 @@ func recordYAMLProvenance(cfg *Config, buf []byte) {
 		return
 	}
 	root := doc.Content[0]
-	configNode := mappingValue(root, "config")
+	recordYAMLNodeProvenance(cfg, root, mappingValue(root, "config"))
+}
+
+func recordYAMLNodeProvenance(
+	cfg *Config,
+	root *yaml.Node,
+	configNode *yaml.Node,
+) {
 	for _, path := range provenanceFieldPaths {
 		segments := yamlSegmentsForField(path)
 		if segments == nil {
@@ -237,7 +278,7 @@ func recordYAMLProvenance(cfg *Config, buf []byte) {
 // soon as any segment is absent.
 func yamlNodeForPath(node *yaml.Node, segments []string) *yaml.Node {
 	for _, seg := range segments {
-		node = mappingValue(node, seg)
+		node = mergedMappingValue(node, seg)
 		if node == nil {
 			return nil
 		}
