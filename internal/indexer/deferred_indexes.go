@@ -87,6 +87,15 @@ func (w *Writer) manageDeferredIndexes(
 		if err != nil {
 			return fmt.Errorf("read deferred index marker: %w", err)
 		}
+		if pending {
+			// A cycle another binary opened may have dropped an index this
+			// one retains; the replay below needs it.
+			if e, ok := mgr.(metadata.RetainedIndexEnsurer); ok {
+				if err := e.EnsureRetainedIndexesContext(ctx); err != nil {
+					return fmt.Errorf("restore retained indexes: %w", err)
+				}
+			}
+		}
 		w.deferring, w.deferringSet = pending, true
 	}
 	lag := indexLag(tip, target)

@@ -16,6 +16,7 @@ package indexer
 
 import (
 	"context"
+	"database/sql"
 	"sync"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,6 +151,69 @@ func TestRestartMidReplayResumesAndRebuilds(t *testing.T) {
 	)
 	require.Zero(t, second.missing[25])
 	requireManifestComplete(t, store)
+}
+
+// A cycle opened by a binary whose manifest held a now-retained index leaves
+// that index missing; the resumed replay restores it before its first batch.
+func TestResumedCycleRestoresRetainedIndexes(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(
+		t,
+		&database.Config{Role: database.RoleIndexer, DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	store, err := indexerdb.NewStore(db, db, 10)
+	require.NoError(t, err)
+	chain := newFakeChain(30, "a")
+	require.NoError(
+		t,
+		store.Database().Metadata().(metadata.DeferredIndexManager).
+			DropDeferredIndexes(),
+	)
+	raw, err := dbtest.RawSQLiteMetadata(t, store.Database())
+	require.NoError(t, err)
+	_, err = raw.Exec("DROP INDEX idx_applied_transaction_slot")
+	require.NoError(t, err)
+
+	probe := &retainedProbe{indexProbe: newIndexProbe(store), raw: raw}
+	// Lag 30 is above the rebuild lag, so the resumed step only continues.
+	w := NewWriter(store, chain, probe, nil, 5).WithDeferredIndexes(12, 6)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.NotEmpty(t, probe.present)
+	for first, present := range probe.present {
+		require.True(
+			t, present, "batch at block %d ran without the retained index",
+			first,
+		)
+	}
+	requireManifestComplete(t, store)
+}
+
+// retainedProbe records whether idx_applied_transaction_slot exists when each
+// batch is written.
+type retainedProbe struct {
+	*indexProbe
+	raw     *sql.DB
+	present map[uint64]bool
+}
+
+func (p *retainedProbe) IndexBlocks(
+	ctx context.Context,
+	txn *database.Txn,
+	blocks []models.Block,
+) error {
+	var n int
+	if err := p.raw.QueryRow(
+		`SELECT count(*) FROM sqlite_master
+		 WHERE type = 'index' AND name = 'idx_applied_transaction_slot'`,
+	).Scan(&n); err != nil {
+		return err
+	}
+	if p.present == nil {
+		p.present = map[uint64]bool{}
+	}
+	p.present[blocks[0].Number] = n == 1
+	return p.indexProbe.IndexBlocks(ctx, txn, blocks)
 }
 
 // A restart after the replay caught up but before the rebuild finished
