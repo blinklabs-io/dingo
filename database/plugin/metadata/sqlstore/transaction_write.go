@@ -721,6 +721,22 @@ func (a *transactionBatchAccumulator) resetStatement() {
 	}
 }
 
+// historicalCertificateDeltas is the stake refresh the certificates of a
+// historical replay owe the live aggregate. A replay that leaves account state
+// to a final rebuild owes none. One that applies the reward credits and
+// debits as it goes (DebitWithdrawals) has no rebuild before the epoch
+// boundaries it crosses read the aggregate, so each registration, delegation
+// and deregistration must reach its row as it does on live ingestion.
+func historicalCertificateDeltas(
+	a *transactionBatchAccumulator,
+	refs []models.StakeCredentialRef,
+) []stakeCredentialDelta {
+	if a == nil || !a.debitWithdrawals {
+		return nil
+	}
+	return refsToStakeCredentialDeltas(refs)
+}
+
 // SetDebitWithdrawals selects whether withdrawals applied through this
 // accumulator on the historical-replay path debit the account's reward
 // balance. A replay that also replays the reward credits needs the debit; one
@@ -1364,6 +1380,9 @@ func (s *Store) setTransactionWithAccumulator(
 				phase.next(ctx, "dingo.sqlstore.tx.supply_stake")
 				if historicalBackfill {
 					batchedStakeDeltas = mergeStakeCredentialDeltas(
+						historicalCertificateDeltas(
+							batchedAccumulator, certificateRefs,
+						),
 						consumed, produced,
 					)
 					return nil
@@ -1627,6 +1646,9 @@ func (s *Store) setTransactionWithAccumulator(
 				// running stake totals aligned with the outputs it inserts and
 				// inputs it spends.
 				batchedStakeDeltas = mergeStakeCredentialDeltas(
+					historicalCertificateDeltas(
+						batchedAccumulator, certificateRefs,
+					),
 					consumedStakeDeltas,
 					producedStakeDeltas,
 				)
