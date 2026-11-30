@@ -142,3 +142,68 @@ func TestConnect_SyncBlockRefErrorCodes(t *testing.T) {
 		})
 	}
 }
+
+// Origin, slot 0 with no hash, is the point before the first block: a start
+// token or intersect naming it serves the chain from its first block.
+func TestConnect_SyncOriginRefIsAccepted(t *testing.T) {
+	t.Parallel()
+
+	const numBlocks = 5
+	blocks := loadTestChainBlocks(t, numBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks: numBlocks,
+	})
+	client := syncconnect.NewSyncServiceClient(
+		h.Client, h.Server.URL, connect.WithGRPC(),
+	)
+
+	t.Run("DumpHistory", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		resp, err := client.DumpHistory(ctx, connect.NewRequest(
+			&sync.DumpHistoryRequest{StartToken: &sync.BlockRef{Slot: 0}},
+		))
+		require.NoError(t, err)
+		require.NotEmpty(t, resp.Msg.GetBlock())
+		require.Equal(
+			t,
+			blocks[0].Number,
+			resp.Msg.GetBlock()[0].GetCardano().GetHeader().GetHeight(),
+		)
+	})
+
+	t.Run("FollowTip", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		stream, err := client.FollowTip(ctx, connect.NewRequest(
+			&sync.FollowTipRequest{Intersect: []*sync.BlockRef{{Slot: 0}}},
+		))
+		require.NoError(t, err)
+		// The stream may open with a reset to origin before the first block.
+		for range 2 {
+			require.True(t, stream.Receive(), "%v", stream.Err())
+			if stream.Msg().GetReset_() == nil {
+				break
+			}
+		}
+		apply := stream.Msg().GetApply().GetCardano().GetHeader()
+		require.NotNil(t, apply, "no block applied after origin")
+		require.Equal(t, blocks[0].Number, apply.GetHeight())
+	})
+
+	t.Run("WatchTx", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		watchClient := watchconnect.NewWatchServiceClient(
+			h.Client, h.Server.URL, connect.WithGRPC(),
+		)
+		stream, err := watchClient.WatchTx(ctx, connect.NewRequest(
+			&watch.WatchTxRequest{Intersect: []*watch.BlockRef{{Slot: 0}}},
+		))
+		require.NoError(t, err)
+		require.True(t, stream.Receive(), "%v", stream.Err())
+	})
+}

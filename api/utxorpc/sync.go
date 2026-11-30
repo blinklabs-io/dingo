@@ -36,7 +36,7 @@ type syncServiceServer struct {
 
 // blockRefHashError rejects a block reference whose hash is not a block
 // header hash. Origin, slot 0 with no hash, names no block to fetch but is a
-// point a stream can follow from, so allowOrigin admits it.
+// point to read or follow the chain from, so allowOrigin admits it.
 func blockRefHashError(slot uint64, hash []byte, allowOrigin bool) error {
 	if len(hash) == lcommon.Blake2b256Size ||
 		(allowOrigin && slot == 0 && len(hash) == 0) {
@@ -186,7 +186,7 @@ func (s *syncServiceServer) DumpHistory(
 	inclusive := true
 	if startToken != nil {
 		if err := blockRefHashError(
-			startToken.GetSlot(), startToken.GetHash(), false,
+			startToken.GetSlot(), startToken.GetHash(), true,
 		); err != nil {
 			return nil, err
 		}
