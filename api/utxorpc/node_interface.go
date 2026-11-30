@@ -43,6 +43,9 @@ type UtxorpcLedgerState interface {
 		ctx context.Context,
 		hash []byte,
 	) (models.Block, error)
+	// BlockNumberAtPoint returns the primary chain's block number at point
+	// from retained metadata, so it answers after the block body expired.
+	BlockNumberAtPoint(point ocommon.Point) (uint64, error)
 	CardanoNodeConfig() *cardano.CardanoNodeConfig
 	// OldestRetainedSlot returns the slot of the oldest block whose body is
 	// still stored, with ok=false when that is not known. It does no I/O.

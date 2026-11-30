@@ -390,17 +390,20 @@ func (s *syncServiceServer) followTipResponse(
 		// Handle rollback-to-origin (genesis) separately
 		// Origin point has slot=0 and empty hash, no block to fetch
 		if next.Point.Slot > 0 || len(next.Point.Hash) > 0 {
-			rollbackBlock, err := s.utxorpc.config.LedgerState.GetBlock(
+			// The reset names a point, not a block, so its height comes
+			// from retained metadata: the opening reset can name an
+			// intersect whose body has expired while later blocks remain.
+			number, err := s.utxorpc.config.LedgerState.BlockNumberAtPoint(
 				next.Point,
 			)
 			if err != nil {
 				s.utxorpc.config.Logger.Error(
-					"failed to get rollback block",
+					"failed to get reset block number",
 					"error", err,
 				)
 				return nil, err
 			}
-			height = rollbackBlock.Number
+			height = number
 			// Convert slot to timestamp (milliseconds)
 			slotTime, err := s.utxorpc.config.LedgerState.SlotToTime(
 				next.Point.Slot,

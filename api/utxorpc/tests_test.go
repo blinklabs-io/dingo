@@ -84,9 +84,9 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// followTipTimestampLedger stubs the SlotToTime/GetBlock/Tip boundary that
-// followTipResponse calls. Everything else panics if reached, so a call that
-// slips past a returned error is visible immediately.
+// followTipTimestampLedger stubs the SlotToTime/BlockNumberAtPoint/Tip
+// boundary that followTipResponse calls. Everything else panics if reached, so
+// a call that slips past a returned error is visible immediately.
 type followTipTimestampLedger struct {
 	UtxorpcLedgerState
 
@@ -106,11 +106,11 @@ func (l *followTipTimestampLedger) Tip() ochainsync.Tip {
 	return l.tip
 }
 
-func (l *followTipTimestampLedger) GetBlock(
+func (l *followTipTimestampLedger) BlockNumberAtPoint(
 	ocommon.Point,
-) (models.Block, error) {
+) (uint64, error) {
 	l.blockCalls++
-	return l.block, l.blockErr
+	return l.block.Number, l.blockErr
 }
 
 func (l *followTipTimestampLedger) SlotToTime(
