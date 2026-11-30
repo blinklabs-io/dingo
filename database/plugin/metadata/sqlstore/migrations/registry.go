@@ -520,32 +520,25 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			if nativeContractErr != nil {
 				return nil, nativeContractErr
 			}
+			// Native SQL replaces only the translated statements; the
+			// migration still takes its backfill below.
 			if nativeExpand != nil || nativeContract != nil {
 				sqlForDialect = SQL{
 					Expand:   nativeExpand,
 					Contract: nativeContract,
 				}
-				ret = append(ret, Migration{
-					Version:          version.Version,
-					After:            version.After,
-					Name:             version.Name,
-					BackfillRevision: "none",
-					SQL: map[string]SQL{
-						dialect: sqlForDialect,
-					},
-				})
-				continue
+			} else {
+				sqlForDialect.Expand = translateSchemaSQLInSchema(
+					loaded[index].Expand,
+					dialect,
+					wholeSchema,
+				)
+				sqlForDialect.Contract = translateSchemaSQLInSchema(
+					loaded[index].Contract,
+					dialect,
+					wholeSchema,
+				)
 			}
-			sqlForDialect.Expand = translateSchemaSQLInSchema(
-				loaded[index].Expand,
-				dialect,
-				wholeSchema,
-			)
-			sqlForDialect.Contract = translateSchemaSQLInSchema(
-				loaded[index].Contract,
-				dialect,
-				wholeSchema,
-			)
 		}
 		migration := Migration{
 			Version:          version.Version,

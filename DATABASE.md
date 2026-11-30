@@ -304,7 +304,9 @@ in `utxo_identity.go`) and never an application row. An output an import stored
 before its producer was applied is one row under the producer's id; applying
 the producer repairs the collateral-return marker and restamps the output's
 creation position (`created_slot`, `created_block_index`) from its application
-row.
+row. `insertTransactionRows` restamps the position too, whenever the identity
+row already existed, because gap and metadata-only ingestion write the
+application row without replaying the outputs.
 
 `"transaction".id` is `AUTOINCREMENT` on SQLite (an identity sequence on
 PostgreSQL and MySQL) and that is load-bearing: `utxo.tx_id`,
@@ -5354,8 +5356,11 @@ keeps them equal to that value: an insert reads the position from the
 producer's application row when one exists, the conflict repairs that link a
 replayed producer to a stored output (`repairConflictedUtxo` and the single-row
 repair in `insertUtxoModelCheckedWithRows`) restamp it from the application
-row, and `hydrateImportedUtxo`, which restamps `added_slot`, restamps the
-position with it. Rollback removes an application row only above its target
+row, `insertTransactionRows` restamps the outputs of a producer whose
+identity row already existed when it writes the application row, which covers
+ingestion that applies a producer without replaying its outputs, and
+`hydrateImportedUtxo`, which restamps `added_slot`, restamps the position with
+it. Rollback removes an application row only above its target
 slot, and an output whose producer sits there was added there too, so it is
 removed with it. `GetUtxosWithHistory`, which serves Kupo matches, orders by
 the stored position through `idx_utxo_created_position`, so a creation bound,
@@ -6465,9 +6470,13 @@ keeps) adds the nullable
 output's creation position described under the imported-output invariants: the
 producer's `applied_transaction.slot` and `block_index`, or `added_slot` and `0`
 while the producer has no application row. A batched backfill (cursor: last
-`utxo.id`) fills existing rows before the index is built.
+`utxo.id`) fills existing rows before the index is built, on every engine:
+PostgreSQL and MySQL run native expand and contract SQL, and a migration with
+native SQL keeps the backfill the registry assigns it.
 `TestUtxoCreatedPositionBackfillStampsCreationPosition` pins the backfill,
-`TestUtxoCreatedPositionFollowsProducerApplication` the writers and
+`TestNativeSQLMigrationsKeepTheirBackfill` its registration on the native
+engines, `TestUtxoCreatedPositionFollowsProducerApplication` and
+`TestUtxoCreatedPositionFollowsApplicationWithoutOutputs` the writers and
 `TestUtxoHistoryReadsCreationPositionIndex` the history read's plans.
 
 #### Mithril API reward-live-stake finalization

@@ -107,3 +107,41 @@ VALUES (?, ?, ?, TRUE)`, id, slot, index)
 		return nil
 	}))
 }
+
+// TestUtxoCreatedPositionFollowsApplicationWithoutOutputs checks the
+// application row write when no output insert follows it, as in gap and
+// metadata-only ingestion: an output imported before its producer was
+// applied takes the producer's position when it is first applied, and the
+// new position when it is applied again at another one.
+func TestUtxoCreatedPositionFollowsApplicationWithoutOutputs(t *testing.T) {
+	t.Parallel()
+	store := newAPIModeSQLiteStore(t, nil)
+	imported := utxoInsertResultFixture(t, 1)
+	imported.AddedSlot = 500
+	type position struct{ added, slot, blockIndex int64 }
+	require.NoError(t, store.withWriteTransaction(nil, func(db queryer, ctx context.Context) error {
+		read := func() position {
+			var p position
+			require.NoError(t, db.QueryRowContext(ctx, `
+SELECT added_slot, created_slot, created_block_index FROM utxo
+WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)
+  AND output_idx = ?`, imported.TxId, imported.OutputIdx,
+			).Scan(&p.added, &p.slot, &p.blockIndex))
+			return p
+		}
+		apply := func(slot uint64, index uint32) {
+			_, _, err := store.insertTransactionUnbatched(ctx, db,
+				imported.TxId, nil, nil, slot, 0, "0", "0", "0", index, true,
+			)
+			require.NoError(t, err)
+		}
+		_, err := store.insertUtxoModelChecked(ctx, db, imported, true)
+		require.NoError(t, err)
+		require.Equal(t, position{500, 500, 0}, read())
+		apply(300, 2)
+		require.Equal(t, position{500, 300, 2}, read())
+		apply(320, 5)
+		require.Equal(t, position{500, 320, 5}, read())
+		return nil
+	}))
+}

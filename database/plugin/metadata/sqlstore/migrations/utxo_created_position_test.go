@@ -91,3 +91,47 @@ WHERE type = 'index' AND name = 'idx_utxo_created_position'`,
 	require.Contains(t, definition,
 		"(`created_slot`, `created_block_index`, `output_idx`, `tx_id`)")
 }
+
+// TestNativeSQLMigrationsKeepTheirBackfill checks that a migration whose
+// PostgreSQL or MySQL statements are native SQL rather than translated from
+// SQLite still carries the backfill the SQLite registry gives it. The
+// utxo-created-position expand adds its columns with no fill, so without the
+// backfill every existing output keeps a NULL creation position on those
+// engines. MySQL alone skips the partial-index backfills, since it has no
+// partial indexes.
+func TestNativeSQLMigrationsKeepTheirBackfill(t *testing.T) {
+	t.Parallel()
+	sqlite, err := migrations.SQLiteRegistry()
+	require.NoError(t, err)
+	backfilled := make(map[string]string, len(sqlite))
+	for _, migration := range sqlite {
+		if migration.Backfill != nil {
+			backfilled[migration.Name] = migration.BackfillRevision
+		}
+	}
+	require.Contains(t, backfilled, "utxo-created-position")
+	for dialect, load := range map[string]func() ([]migrations.Migration, error){
+		"postgres": migrations.PostgresRegistry,
+		"mysql":    migrations.MySQLRegistry,
+	} {
+		registry, err := load()
+		require.NoError(t, err)
+		for _, migration := range registry {
+			revision, want := backfilled[migration.Name]
+			switch migration.Name {
+			case "utxo-spender-partial-indexes",
+				"utxo-staking-partial-indexes",
+				"utxo-spent-staking-index":
+				if dialect == "mysql" {
+					want = false
+				}
+			}
+			require.Equal(t, want, migration.Backfill != nil,
+				"%s %s backfill", dialect, migration.Name)
+			if want {
+				require.Equal(t, revision, migration.BackfillRevision,
+					"%s %s backfill revision", dialect, migration.Name)
+			}
+		}
+	}
+}

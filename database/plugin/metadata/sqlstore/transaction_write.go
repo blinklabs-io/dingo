@@ -241,6 +241,12 @@ UPDATE applied_transaction
 SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?
 WHERE tx_id = ?`
 
+// restampUtxoCreatedPositionSQL sets the creation position of a
+// transaction's outputs to its application row's slot and block index.
+const restampUtxoCreatedPositionSQL = `-- name: RestampUtxoCreatedPosition :exec
+UPDATE utxo SET created_slot = ?, created_block_index = ?
+WHERE tx_id = ?`
+
 // consumeUtxoSQL is the PostgreSQL and MySQL spend of one input. SQLite
 // spends through consumeUtxoSQLiteReturningSQL and consumeUtxosBatchQuery.
 const consumeUtxoSQL = `-- name: ConsumeUtxo :execrows
@@ -530,12 +536,12 @@ type transactionRowOps struct {
 }
 
 // insertIdentityRow returns the id of the identity row of hash, inserting the
-// row if absent.
+// row if absent, and whether this call inserted it.
 func insertIdentityRow(
 	dialect string,
 	ops transactionRowOps,
 	hash any,
-) (int64, error) {
+) (int64, bool, error) {
 	var (
 		id  int64
 		err error
@@ -549,13 +555,14 @@ func insertIdentityRow(
 			id, err = insertedRowID(result)
 		}
 	}
+	inserted := err == nil
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ops.queryRow(transactionIdentityIDSQL, hash).Scan(&id)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("insert transaction identity: %w", err)
+		return 0, false, fmt.Errorf("insert transaction identity: %w", err)
 	}
-	return id, nil
+	return id, inserted, nil
 }
 
 // insertTransactionRows resolves the identity row of args[0], inserting it
@@ -575,7 +582,7 @@ func insertTransactionRows(
 			len(args),
 		)
 	}
-	id, err := insertIdentityRow(dialect, ops, args[0])
+	id, identityInserted, err := insertIdentityRow(dialect, ops, args[0])
 	if err != nil {
 		return 0, false, err
 	}
@@ -599,6 +606,20 @@ func insertTransactionRows(
 			blockID, args[8], args[3], args[6], id,
 		); err != nil {
 			return 0, false, fmt.Errorf("update applied transaction: %w", err)
+		}
+	}
+	// An output stored before its producer was applied, or applied at
+	// another position, still carries its old creation position, and a write
+	// that applies the producer without replaying its outputs, such as gap
+	// or metadata-only ingestion, reaches no output insert to restamp it. A
+	// freshly inserted identity row has no outputs yet.
+	if !identityInserted {
+		if _, err := ops.exec(
+			restampUtxoCreatedPositionSQL, args[3], args[8], id,
+		); err != nil {
+			return 0, false, fmt.Errorf(
+				"restamp UTxO creation position: %w", err,
+			)
 		}
 	}
 	if ops.refreshAddressOrder {
