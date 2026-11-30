@@ -176,6 +176,11 @@ func (a *NodeAdapter) governanceDescription(
 	case *conway.ConwayParameterChangeGovAction,
 		*dijkstra.DijkstraParameterChangeGovAction:
 		update, previous, policy := parameterChangeParts(action)
+		if update == nil {
+			return nil, fmt.Errorf(
+				"unsupported parameter change action %T", action,
+			)
+		}
 		params, err := proposalParameters(update, proposal.ProposedEpoch)
 		if err != nil {
 			return nil, err
