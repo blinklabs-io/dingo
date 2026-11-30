@@ -292,18 +292,10 @@ func collectMidnightYAMLFields(buf []byte) map[string]struct{} {
 		return nil
 	}
 	root := doc.Content[0]
-	midnight := mappingValue(root, "midnight")
-	if configNode := mappingValue(root, "config"); configNode != nil {
-		midnight = mappingValue(configNode, "midnight")
+	if configNode := mergedMappingValue(root, "config"); configNode != nil {
+		root = configNode
 	}
-	if midnight == nil || midnight.Kind != yaml.MappingNode {
-		return nil
-	}
-	fields := map[string]struct{}{}
-	for i := 0; i+1 < len(midnight.Content); i += 2 {
-		fields[midnight.Content[i].Value] = struct{}{}
-	}
-	return fields
+	return collectMidnightYAMLFieldsFromNode(root)
 }
 
 func collectMidnightYAMLFieldsFromNode(node *yaml.Node) map[string]struct{} {
@@ -1096,8 +1088,9 @@ func mergeDMQOverlay(base, decoded DMQConfig, node *yaml.Node) DMQConfig {
 		}
 		destination.Field(i).Set(source.Field(i))
 	}
+	networkMagic := mergedMappingValue(node, "networkMagic")
 	result.networkMagicSet = base.networkMagicSet ||
-		mergedMappingValue(node, "networkMagic") != nil
+		(networkMagic != nil && networkMagic.ShortTag() != "!!null")
 	return result
 }
 

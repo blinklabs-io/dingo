@@ -123,35 +123,12 @@ func chainListeners(c *Config, mode RunMode) []chainListener {
 	add("healthPort", c.BindAddr, c.HealthPort, aux)
 	add("barkPort", c.BarkHost, c.BarkPort, serving)
 
-	mcpHost := "127.0.0.1"
-	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
-		mcpHost = host
-		if host == "" {
-			mcpHost = c.BindAddr
-		}
-	}
-	blockfrostHost := c.BindAddr
-	if c.Plugins.API.Blockfrost.Provider == "builtin" {
-		blockfrostHost = "127.0.0.1"
-		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
-			blockfrostHost = host
-			if host == "" {
-				blockfrostHost = c.BindAddr
-			}
-		}
-	}
-	utxorpcHost := "127.0.0.1"
-	if host, ok := c.Plugins.API.Utxorpc.Config["host"].(string); ok {
-		utxorpcHost = host
-		if host == "" {
-			utxorpcHost = c.BindAddr
-		}
-	}
-	add("plugins.api.mcp.config.port", mcpHost,
+	apiHosts := effectiveAPIListenerHosts(c)
+	add("plugins.api.mcp.config.port", apiHosts.mcp,
 		APIPluginPort(c.Plugins.API.Mcp), serving)
-	add("plugins.api.utxorpc.config.port", utxorpcHost,
+	add("plugins.api.utxorpc.config.port", apiHosts.utxorpc,
 		APIPluginPort(c.Plugins.API.Utxorpc), serving)
-	add("plugins.api.blockfrost.config.port", blockfrostHost,
+	add("plugins.api.blockfrost.config.port", apiHosts.blockfrost,
 		APIPluginPort(c.Plugins.API.Blockfrost),
 		serving && apiSelectionActive(
 			c.Plugins.API.Blockfrost, apiStorage, 3000,
@@ -831,7 +808,8 @@ func ValidateChainResources(
 		}
 		for _, listener := range chainListeners(chain.Config, mode) {
 			for _, owner := range ports[listener.port] {
-				if !bindAddrsOverlap(owner.host, listener.host) {
+				if owner.chain == chain.Name ||
+					!bindAddrsOverlap(owner.host, listener.host) {
 					continue
 				}
 				return fmt.Errorf(

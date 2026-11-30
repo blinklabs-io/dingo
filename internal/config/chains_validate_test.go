@@ -182,6 +182,23 @@ func TestValidateChainResourcesRejectsSharedEnabledAuxiliaryPath(
 	require.ErrorContains(t, err, "dmq.socketPath")
 }
 
+func TestValidateChainResourcesAllowsOneChainDualStackDMQ(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{
+		DatabasePath: "/data/first",
+		DMQ: DMQConfig{
+			Enabled:           true,
+			N2NPort:           4001,
+			ListenAddress:     "0.0.0.0",
+			ListenIPv6Address: "::",
+		},
+	}
+	require.NoError(t, ValidateChainResources(
+		[]NamedChainConfig{namedResourceConfig("first", cfg)},
+		RunModeServe,
+	))
+}
+
 func TestValidateChainResourcesRejectsSharedStorageOverride(t *testing.T) {
 	t.Parallel()
 	err := ValidateChainResources([]NamedChainConfig{

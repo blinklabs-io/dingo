@@ -340,3 +340,40 @@ func TestProcessCompleteTracingReplaysEveryNamedNode(t *testing.T) {
 	}
 	require.Equal(t, map[string]int{"preview": 1, "mainnet": 1}, chains)
 }
+
+// Not t.Parallel: changes OTEL environment and global tracing state.
+func TestCompleteTracingReplayCarriesChainInstance(t *testing.T) {
+	e := completeExporterForTest(t)
+	close(e.release)
+	n := &Node{config: NewConfig(
+		WithTracingComplete(true),
+		WithTracingTransportCapacity(1),
+		WithChainInstanceName("preview"),
+	)}
+	require.NoError(t, n.setupTracing(t.Context()))
+	n.requestWriteRecorder.Begin(muxer.WriteMetadata{ProtocolID: 3}).
+		Fail(muxer.WriteFailureCanceled)
+	require.NoError(t, n.shutdownFuncs[0](t.Context()))
+
+	wantSpans := map[string]bool{
+		"blockfetch.request.transport":  false,
+		"blockfetch.transport.finalize": false,
+		"blockfetch.receive.finalize":   false,
+	}
+	for _, span := range e.spans {
+		if _, ok := wantSpans[span.Name()]; !ok {
+			continue
+		}
+		var chain string
+		for _, attr := range span.Attributes() {
+			if attr.Key == "dingo.chain.instance" {
+				chain = attr.Value.AsString()
+			}
+		}
+		require.Equal(t, "preview", chain, span.Name())
+		wantSpans[span.Name()] = true
+	}
+	for name, found := range wantSpans {
+		require.True(t, found, name)
+	}
+}

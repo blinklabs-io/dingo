@@ -121,6 +121,48 @@ chains:
 	require.True(t, chain.DMQ.NetworkMagicExplicit())
 }
 
+func TestLoadConfig_NamedChainDMQNullNetworkMagicExplicitness(t *testing.T) {
+	tests := []struct {
+		name         string
+		rootDMQ      string
+		wantExplicit bool
+	}{
+		{
+			name:         "absent remains absent",
+			rootDMQ:      "dmq: {}\n",
+			wantExplicit: false,
+		},
+		{
+			name: "inherited explicit remains explicit",
+			rootDMQ: `dmq:
+  networkMagic: 0
+`,
+			wantExplicit: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resetGlobalConfig()
+			unsetEnv(t, "DINGO_DMQ_NETWORK_MAGIC")
+			configFile := writeNamedChainsConfig(t, test.rootDMQ+`chains:
+  preview:
+    dmq:
+      networkMagic: null
+`)
+
+			cfg, err := LoadConfig(configFile)
+			require.NoError(t, err)
+			chain := cfg.ChainConfigs()[0].Config
+			require.Zero(t, chain.DMQ.NetworkMagic)
+			require.Equal(
+				t,
+				test.wantExplicit,
+				chain.DMQ.NetworkMagicExplicit(),
+			)
+		})
+	}
+}
+
 func TestLoadConfig_NamedChainExtraPluginOverlayInheritsRoot(t *testing.T) {
 	resetGlobalConfig()
 	configFile := writeNamedChainsConfig(t, `
@@ -287,6 +329,28 @@ chains:
 	require.Len(t, chains, 2)
 	require.Equal(t, "merged", chains[0].Name)
 	require.Equal(t, previewPolicy, chains[0].Config.Midnight.CNightPolicyID)
+}
+
+func TestApplyFlagsPreservesMergedRootMidnightYAML(t *testing.T) {
+	resetGlobalConfig()
+	previewPolicy := midnightNetworkDefaults["preview"].CNightPolicyID
+	mainnetPolicy := midnightNetworkDefaults["mainnet"].CNightPolicyID
+	configFile := writeNamedChainsConfig(t, `
+network: preview
+midnight:
+  <<:
+    - cnightPolicyId: "`+previewPolicy+`"
+    - cnightPolicyId: "`+mainnetPolicy+`"
+`)
+	cfg, err := LoadConfig(configFile)
+	require.NoError(t, err)
+	require.Equal(t, previewPolicy, cfg.Midnight.CNightPolicyID)
+
+	cmd := &cobra.Command{Use: "test"}
+	RegisterFlags(cmd)
+	require.NoError(t, cmd.PersistentFlags().Set("network", "mainnet"))
+	require.NoError(t, ApplyFlags(cmd, cfg))
+	require.Equal(t, previewPolicy, cfg.Midnight.CNightPolicyID)
 }
 
 func TestRecordSourceProvenanceVisitsNamedChains(t *testing.T) {

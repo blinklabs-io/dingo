@@ -55,7 +55,7 @@ func serveRun(
 			if err := node.MigrateToIndexerDB(
 				cmd.Context(), chain.Config, chainLogger,
 			); err != nil {
-				return fmt.Errorf("chain %q: migrate to the IndexerDB layout: %w", chain.Name, err)
+				return serveMigrationError(cmd.Context(), chain.Name, err)
 			}
 		}
 		probe := bindServeHealthProbe(chain.Config, chainLogger)
@@ -76,6 +76,51 @@ func serveRun(
 		return err
 	}
 	return nil
+}
+
+func serveMigrationError(ctx context.Context, chain string, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) &&
+		isOnlyContextError(err) {
+		return errShutdownRequested
+	}
+	return fmt.Errorf(
+		"chain %q: migrate to the IndexerDB layout: %w",
+		chain,
+		err,
+	)
+}
+
+func isOnlyContextError(err error) bool {
+	if err == nil || (!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded)) {
+		return false
+	}
+	return !hasNonContextError(err)
+}
+
+func hasNonContextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type multiUnwrapper interface {
+		Unwrap() []error
+	}
+	if joined, ok := err.(multiUnwrapper); ok {
+		for _, child := range joined.Unwrap() {
+			if hasNonContextError(child) {
+				return true
+			}
+		}
+		return false
+	}
+	type unwrapper interface {
+		Unwrap() error
+	}
+	if wrapped, ok := err.(unwrapper); ok {
+		return hasNonContextError(wrapped.Unwrap())
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded)
 }
 
 // bindServeHealthProbe binds the health listener for the preflight. A held

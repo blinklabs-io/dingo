@@ -228,9 +228,21 @@ func (n *Node) setupTracing(ctx context.Context) error {
 			)
 			var transportErr error
 			if n.config.processTracing == nil {
+				chainCtx := tracing.WithChainInstance(
+					ctx,
+					n.config.chainInstanceName,
+				)
 				transportErr = errors.Join(
-					traceRequestWrites(ctx, n.requestWriteRecorder, replay),
-					traceBodyReceives(ctx, n.bodyReceiveRecorder, replay),
+					traceRequestWrites(
+						chainCtx,
+						n.requestWriteRecorder,
+						replay,
+					),
+					traceBodyReceives(
+						chainCtx,
+						n.bodyReceiveRecorder,
+						replay,
+					),
 				)
 			} else {
 				n.config.processTracing.mu.Lock()
