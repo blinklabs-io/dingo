@@ -165,11 +165,23 @@ SELECT deleted_slot, spent_at_tx_id, (SELECT spender.hash FROM "transaction" AS 
 FROM utxo WHERE `
 
 	// repairConflictedUtxoHead marks the collateral return of a producer
-	// whose output an import stored before the producer was applied. The
-	// row already carries the producer's id; only the marker is missing.
+	// whose output an import stored before the producer was applied; the
+	// row already carries the producer's id. A replay that applies the
+	// producer, for the first time or at another position, also restamps the
+	// creation position from its application row, as utxoInsertValues does
+	// for a new output.
 	repairConflictedUtxoHead = `-- name: RepairConflictedUtxo :one
 UPDATE utxo
-SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?)
+SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
 WHERE `
 	repairConflictedUtxoTail = `
 RETURNING id`
@@ -198,10 +210,23 @@ WHERE `
 	countUtxoByRefHead = `
 SELECT COUNT(*) FROM utxo WHERE `
 
+	// hydrateUtxoHead restamps added_slot, so the creation position, which
+	// falls back to it while the producer is unapplied, takes the new value
+	// from a bound argument: MySQL evaluates a SET list left to right, so the
+	// column would read differently there than on the other engines.
 	hydrateUtxoHead = `-- name: HydrateUtxo :execrows
 UPDATE utxo
 SET added_slot = ?,
-    collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?)
+    collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id),
+        ?
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
 WHERE `
 
 	clearStaleUtxoSpendHead = `-- name: ClearStaleUtxoSpend :execrows
@@ -213,11 +238,26 @@ WHERE `
 	utxoInsertColumns = `
     tx_id, output_idx, collateral_return_for_tx_id, spent_at_tx_id,
     payment_key, staking_key, credential_tag, datum_hash, amount,
-    payment_script, added_slot, deleted_slot`
+    payment_script, added_slot, deleted_slot, created_slot,
+    created_block_index`
+
+	// utxoInsertValues are the placeholders of utxoInsertColumns. The
+	// creation position is read from the producer's application row when it
+	// has one, so every insert path stores the position the history read
+	// orders by: an output applied with its producer takes the producer's
+	// slot and block index, an imported one added_slot and 0.
+	utxoInsertValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = ?), ?
+    ),
+    COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a WHERE a.tx_id = ?),
+        0
+    )`
 
 	insertUtxoIgnoreConflictStatement = `-- name: InsertUtxoIfAbsent :one
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (` + utxoInsertValues + `)
 ON CONFLICT (tx_id, output_idx) DO NOTHING
 RETURNING id`
 )
@@ -230,11 +270,11 @@ RETURNING id`
 const (
 	insertUtxoResultStatement = `-- name: InsertUtxoResult :execresult
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+) VALUES (` + utxoInsertValues + `)`
 
 	insertUtxoResultIgnoreStatement = `-- name: InsertUtxoIfAbsentResult :execresult
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (` + utxoInsertValues + `)
 ON CONFLICT (tx_id, output_idx) DO NOTHING`
 )
 
@@ -331,7 +371,7 @@ func newSQLiteRefStatements() *sqliteRefStatements {
 			"RETURNING " + utxoConsumedHash +
 			", output_idx, credential_tag, staking_key, amount"
 	}
-	const row = "(?,?,?,?,?,?,?,?,?,?,?,?)"
+	const row = "(" + utxoInsertValues + ")"
 	for n := 1; n <= utxoInsertBatchSize; n++ {
 		st.insertBatch[n] = "-- name: InsertUtxoBatch :many\n" +
 			"INSERT INTO utxo (" + utxoInsertColumns + "\n) VALUES " +

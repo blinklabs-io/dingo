@@ -47,9 +47,10 @@ import (
 const (
 	// overlayPrefetchChunk keys use two bind parameters each.
 	overlayPrefetchChunk = 400
-	// overlayUtxoInsertColumns is the explicit-id utxo insert width; the
-	// dialect's conservative SQLite bound fits 76 rows.
-	overlayUtxoInsertColumns = 13
+	// overlayUtxoInsertColumns is the explicit-id utxo insert's bind
+	// parameter count per row; the dialect's conservative SQLite bound fits
+	// 62 rows.
+	overlayUtxoInsertColumns = 16
 	overlayMarkChunk         = 333
 	overlayPointerColumns    = 4
 )
@@ -567,9 +568,7 @@ func (s *Store) insertOverlayUtxos(
 	if err != nil {
 		return err
 	}
-	row := "(" + strings.TrimSuffix(
-		strings.Repeat("?, ", overlayUtxoInsertColumns), ", ",
-	) + ")"
+	row := "(?, " + utxoInsertValues + ")"
 	for start := 0; start < len(outputs); start += perStatement {
 		end := min(start+perStatement, len(outputs))
 		args := make([]any, 0, (end-start)*overlayUtxoInsertColumns)

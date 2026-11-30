@@ -310,7 +310,11 @@ the position columns and runs the cleanup. Imports and recovered inputs create
 only the identity row of a producer they have to name (`transactionIdentityIDs`
 in `utxo_identity.go`) and never an application row. An output an import stored
 before its producer was applied is one row under the producer's id; applying
-the producer repairs only the collateral-return marker.
+the producer repairs the collateral-return marker and restamps the output's
+creation position (`created_slot`, `created_block_index`) from its application
+row. `insertTransactionRows` restamps the position too, whenever the identity
+row already existed, because gap and metadata-only ingestion write the
+application row without replaying the outputs.
 
 `"transaction".id` is `AUTOINCREMENT` on SQLite (an identity sequence on
 PostgreSQL and MySQL) and that is load-bearing: `utxo.tx_id`,
@@ -5349,7 +5353,8 @@ An imported output carries the anchor slot as `added_slot`, so a rollback
 deletes it like any row created at the anchor and keeps no import-time state
 of its own. Nothing can delete one that the producer's replay would not: a
 replayed producer links an already-stored row without restamping it
-(`repairConflictedUtxo` writes only the collateral-return marker), and
+(`repairConflictedUtxo` writes the collateral-return marker and the
+creation position below, never `added_slot`), and
 `hydrateImportedUtxo`, reached through `ImportUtxos` for a producer recovered
 from the block store, restamps it with the producer's block slot, which is at
 or before the anchor, so it only lowers `added_slot`. A row recovered from the
@@ -5365,6 +5370,24 @@ it. `TruncateAfterSlot` applies the target slot itself to its other deletions;
 since both callers refuse a target below the anchor, those never reach an
 imported governance proposal, whose `added_slot` is the start slot of the
 epoch it was proposed in, at or before the anchor.
+
+An output's creation position is its producer's `applied_transaction` slot
+and block index, or its `added_slot` and `0` while the producer is unapplied.
+`utxo.created_slot` and `utxo.created_block_index` store it, and every writer
+keeps them equal to that value: an insert reads the position from the
+producer's application row when one exists, the conflict repairs that link a
+replayed producer to a stored output (`repairConflictedUtxo` and the single-row
+repair in `insertUtxoModelCheckedWithRows`) restamp it from the application
+row, `insertTransactionRows` restamps the outputs of a producer whose
+identity row already existed when it writes the application row, which covers
+ingestion that applies a producer without replaying its outputs, and
+`hydrateImportedUtxo`, which restamps `added_slot`, restamps the position with
+it. Rollback removes an application row only above its target
+slot, and an output whose producer sits there was added there too, so it is
+removed with it. `GetUtxosWithHistory`, which serves Kupo matches, orders by
+the stored position through `idx_utxo_created_position`, so a creation bound,
+a page cursor and either direction read an index range in order and stop at
+the page limit.
 
 The Mithril sync cleanup of a rejected stored tail
 (`deleteBlobBlocksAboveSlotExcept`) is a rollback entry point of another kind:
@@ -5515,7 +5538,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are never deleted. Rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table on every insert, with the lookup and the insert in `hotStatements`, and keeps no copy, so a rolled-back insert leaves no stale id behind. |
 | `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. |
 | `leios_transaction_context` | `transaction_id`, `slot` | PK and FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_leios_transaction_context_slot` on `slot` | Records the parent-ledger execution slot for Musashi closure transactions whose physical transaction slot remains the certifying ranking block's slot. The cascade removes context during rollback with its transaction. |
-| `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `spent_at_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `deleted_slot` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `idx_utxo_spent_at_tx_id` (partial, non-NULL rows only, except on MySQL), `payment_key`, `staking_key` (partial), `added_slot`; composites `idx_utxo_deleted_staking_amount` (`deleted_slot`, `credential_tag`, `staking_key`, `amount`; spent rows only, `WHERE deleted_slot > 0`, on MySQL `deleted_slot` alone), `idx_utxo_staking_deleted_amount` (`credential_tag`, `staking_key`, `deleted_slot`, `amount`), and `idx_utxo_deleted_payment_script` (`deleted_slot`, `payment_script`, `amount`) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. The spender is `spent_at_tx_id -> transaction.id`; reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's and spender's hashes are not stored on the row; readers project them from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `deleted_slot = 0` is the live-output sentinel; a nonzero value and `spent_at_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, deleted_slot, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the `(deleted_slot, payment_script, amount)` composite backs the network script-locked supply sum (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. |
+| `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `spent_at_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `deleted_slot`, `created_slot`, `created_block_index` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `idx_utxo_spent_at_tx_id` (partial, non-NULL rows only, except on MySQL), `payment_key`, `staking_key` (partial), `added_slot`; composites `idx_utxo_deleted_staking_amount` (`deleted_slot`, `credential_tag`, `staking_key`, `amount`; spent rows only, `WHERE deleted_slot > 0`, on MySQL `deleted_slot` alone), `idx_utxo_staking_deleted_amount` (`credential_tag`, `staking_key`, `deleted_slot`, `amount`), and `idx_utxo_deleted_payment_script` (`deleted_slot`, `payment_script`, `amount`) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. The spender is `spent_at_tx_id -> transaction.id`; reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's and spender's hashes are not stored on the row; readers project them from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. `deleted_slot = 0` is the live-output sentinel; a nonzero value and `spent_at_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, deleted_slot, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the `(deleted_slot, payment_script, amount)` composite backs the network script-locked supply sum (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. |
 | `utxo_collateral_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_collateral_edge_tx_id` (`tx_id`) | Authoritative many-to-many collateral relationship, keyed by the naming transaction's row id. Apply and rollback maintain edges independently; rollback deletes by transaction id. |
 | `utxo_reference_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_edge_tx_id` (`tx_id`) | Authoritative many-to-many reference-input relationship, same shape as the collateral edge table. |
 | `utxo_offset` | `tx_id`, `output_idx`, `data` | PK `(tx_id, output_idx)` (`WITHOUT ROWID` on SQLite) | IndexerDB only. The CBOR entry of each output the IndexerDB indexed: a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR, which only an entry copied from a released store whose history expiry materialized it holds; history expiry rewrites no entry here. Keyed by identity, as `utxo` rows are looked up; written and removed in the IndexerDB transaction that writes or removes the `utxo` row. Not carried into a consensus namespace. |
@@ -6457,6 +6480,26 @@ Migration `epoch-start-slot-index` (identifier derived from its name, after
 `idx_epoch_start_slot` (`epoch(start_slot)`), which serves the newest epoch
 starting at or before a slot. `TestDrepPageResolvesRegistrationEpochBySeek`
 pins the DRep page's use of it.
+
+Migration `utxo-created-position` (identifier derived from its name, after
+`epoch-start-slot-index`, declared in `migration-manifests/`; it shares that
+predecessor with `applied-transaction-block-identity`, which runs first by
+stable version, and reads only `applied_transaction` columns that migration
+keeps) adds the nullable
+`created_slot` and `created_block_index` columns to `utxo` and the
+`idx_utxo_created_position` index
+`(created_slot, created_block_index, output_idx, tx_id)`. The columns hold the
+output's creation position described under the imported-output invariants: the
+producer's `applied_transaction.slot` and `block_index`, or `added_slot` and `0`
+while the producer has no application row. A batched backfill (cursor: last
+`utxo.id`) fills existing rows before the index is built, on every engine:
+PostgreSQL and MySQL run native expand and contract SQL, and a migration with
+native SQL keeps the backfill the registry assigns it.
+`TestUtxoCreatedPositionBackfillStampsCreationPosition` pins the backfill,
+`TestNativeSQLMigrationsKeepTheirBackfill` its registration on the native
+engines, `TestUtxoCreatedPositionFollowsProducerApplication` and
+`TestUtxoCreatedPositionFollowsApplicationWithoutOutputs` the writers and
+`TestUtxoHistoryReadsCreationPositionIndex` the history read's plans.
 
 #### Mithril API reward-live-stake finalization
 

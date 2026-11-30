@@ -388,3 +388,25 @@ func parseTransactionInsert(query string) ([]string, []string, error) {
 	}
 	return columns, values, nil
 }
+
+// StampUtxoCreatedPositions fills utxo.created_slot and created_block_index
+// on rows a fixture inserted with raw SQL, from the producer's application
+// row or added_slot and 0, as the store's writers and the migration backfill
+// do. Readers that order by creation position skip a row without one.
+func StampUtxoCreatedPositions(tb testing.TB, db Execer) {
+	tb.Helper()
+	if _, err := db.ExecContext(context.Background(), `
+UPDATE utxo SET
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
+WHERE created_slot IS NULL`); err != nil {
+		tb.Fatalf("stamp UTxO creation positions: %v", err)
+	}
+}
