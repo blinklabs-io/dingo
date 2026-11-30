@@ -4833,12 +4833,19 @@ block rows and tip advance atomic. A failed batch rolls back its SQL writes and
 resets the deriver's in-memory epoch state before retrying. A rollback removes
 derived facts after its target in the same transaction that moves the tip.
 
-The epoch transition reads the newest indexed block, not the batch-end tip row,
-as the tip when it decides whether the closing epoch had a reward update. It
-also writes every pending reward credit to its account at the boundary: the
-IndexerDB has no later fold before a withdrawal, and the block indexer checks a
-withdrawal against the stored balance. The credits carry the journal rows the
-ledger's fold writes, so a rollback removes them the same way.
+The epoch transition reads the newest block the writer indexed in the batch,
+not the batch-end tip row, as the tip when it decides whether the closing epoch
+had a reward update; before the batch has indexed a block it reads the stored
+tip, the previous batch's last block. It does not depend on `block_nonce` rows,
+which the indexer writes only while it computes nonces. The IndexerDB has no
+later fold before a withdrawal, and the block indexer checks a withdrawal
+against the stored balance, so every pending reward credit is written to its
+account at each boundary and, once, when the writer begins a batch: a database
+whose boundaries an earlier build derived holds rounds that build left
+unfolded, and they reach their accounts before any block of the batch is
+indexed. Rounds with nothing unfolded are skipped by one existence check. The
+credits carry the journal rows the ledger's fold writes, so a rollback removes
+them the same way.
 
 `pparam_update`, certificates, transactions and UTxOs are derived by block
 replay and not copied. An empty IndexerDB on a chain that starts at genesis is

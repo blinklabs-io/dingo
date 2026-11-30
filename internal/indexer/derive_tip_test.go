@@ -34,6 +34,8 @@ import (
 // indexed. A boundary crossed inside the batch must still see the blocks
 // indexed before it as the tip, as the ledger's rollover does, or the reward
 // update of the epoch it closes is judged against a tip from an earlier batch.
+// The newest indexed block is known to the writer whether or not the indexer
+// computed block nonces.
 func TestDeriverRewardUpdateSeesBlocksIndexedInTheBatch(t *testing.T) {
 	t.Parallel()
 	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
@@ -65,11 +67,13 @@ func TestDeriverRewardUpdateSeesBlocksIndexedInTheBatch(t *testing.T) {
 	))
 	generated, err := testfixtures.GenerateConwayChainAt(2, lateSlot, 2)
 	require.NoError(t, err)
-	for _, b := range generated {
-		require.NoError(t, indexerDB.SetBlockNonce(
-			b.Hash().Bytes(), b.SlotNumber(), nil, false, nil,
-		))
-	}
+	// No block_nonce row exists: the tip must not depend on nonce rows,
+	// which the indexer writes only while it computes nonces.
+	last := generated[len(generated)-1]
+	deriver.Indexed(models.Block{
+		Slot: last.SlotNumber(), Hash: last.Hash().Bytes(),
+		Number: last.BlockNumber(),
+	})
 
 	txn := indexerDB.Transaction(t.Context(), false)
 	t.Cleanup(txn.Release)
