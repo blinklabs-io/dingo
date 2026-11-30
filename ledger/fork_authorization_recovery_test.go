@@ -29,7 +29,16 @@ import (
 
 func TestForkAncestryAuthorizationRecovery(t *testing.T) {
 	t.Parallel()
-	for _, state := range []string{"stale", "unstamped", "missing", "current"} {
+	// "tip-moved" republishes the snapshots without changing anything header
+	// verification depends on, as every rollback and applied block does; its
+	// verdict stays current. "stale" changes the epoch nonce, which expires it.
+	for _, state := range []string{
+		"stale",
+		"unstamped",
+		"missing",
+		"current",
+		"tip-moved",
+	} {
 		t.Run(state, func(t *testing.T) {
 			t.Parallel()
 			fixture := newChainsyncRollbackFixture(t)
@@ -63,8 +72,13 @@ func TestForkAncestryAuthorizationRecovery(t *testing.T) {
 					),
 					BlockHeader: parent,
 				})
-				if state == "stale" {
+				if state == "stale" || state == "tip-moved" {
 					ls.Lock()
+					if state == "stale" {
+						epoch := ls.currentEpoch
+						epoch.Nonce = testHashBytes("authorization-new-nonce")
+						ls.currentEpoch = epoch
+					}
 					ls.publishSnapshotsLocked()
 					ls.Unlock()
 					require.NotEqual(
@@ -100,11 +114,11 @@ func TestForkAncestryAuthorizationRecovery(t *testing.T) {
 			require.True(t, resolved)
 			assert.Equal(t, fixture.currentTip, ls.chain.Tip())
 			assert.Equal(t, fixture.currentTip, ls.currentTip)
-			if state == "current" {
+			if state == "current" || state == "tip-moved" {
 				assert.Equal(t, 2, ls.chain.HeaderCount())
 				select {
 				case e := <-resyncCh:
-					t.Fatalf("current ancestry unexpectedly resynced: %+v", e)
+					t.Fatalf("%s ancestry unexpectedly resynced: %+v", state, e)
 				default:
 				}
 				return

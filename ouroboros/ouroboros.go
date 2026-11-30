@@ -404,8 +404,12 @@ type Ouroboros struct {
 	// claimDeferredRecoveryRecycle.
 	deferredRecoveryRecycleMu sync.Mutex
 	deferredRecoveryRecycleAt map[string]time.Time
-	deferredHeaderRecoveryMu  sync.Mutex
-	deferredHeaderRecovery    map[ouroboros.ConnectionId]deferredHeaderRecoveryState
+	// deferredRecoveryCooldown is the per-address window
+	// claimDeferredRecoveryRecycle enforces; zero means
+	// chainsyncDeferredRecoveryRepeatCooldown.
+	deferredRecoveryCooldown time.Duration
+	deferredHeaderRecoveryMu sync.Mutex
+	deferredHeaderRecovery   map[ouroboros.ConnectionId]deferredHeaderRecoveryState
 	// chainsyncServerPrevHashFunc replaces the primary-chain lookup of a
 	// block's previous hash in the node-to-client ChainSync waiter. Tests set
 	// it to inject a lookup failure.
@@ -1134,6 +1138,11 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		if k := o.ledgerSecurityParam(); k > 0 {
 			o.chainsyncHeaderHistoryLimit = k + 1
 		}
+		o.deferredRecoveryCooldown = deferredRecoveryCooldownFor(
+			o.ledgerSecurityParam(),
+			o.ledgerState.ActiveSlotCoeff(),
+			o.ledgerSlotLength(),
+		)
 		o.chainSelectionShouldVerifyHeaderCrypto = o.ledgerState.ShouldVerifyChainSelectionHeaderCrypto
 		o.chainSelectionVerifyHeaderCrypto = o.ledgerState.ValidatePeerChainSelectionHeaderCryptoWithGeneration
 		o.chainsyncLocalChainTips = func() ([]byte, []byte) {

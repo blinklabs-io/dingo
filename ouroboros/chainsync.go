@@ -65,7 +65,8 @@ const (
 	// after a fresh intersection delivers them again on every reconnect, and
 	// while the ledger lags each applied block would recycle it again without
 	// being able to change the verdict. The withheld header stays parked and
-	// the next applied block after the cooldown retries it.
+	// the next applied block after the cooldown retries it. It is the upper
+	// bound; see deferredRecoveryCooldownFor.
 	chainsyncDeferredRecoveryRepeatCooldown = 30 * time.Second
 
 	chainsyncIntersectPointCount = 100
@@ -705,7 +706,7 @@ func (o *Ouroboros) retryDeferredHeadersAfterLedgerAdvance(evt event.Event) {
 
 // claimDeferredRecoveryRecycle reports whether a deferred-header recovery
 // may re-intersect a connection at now, and records it when so. It admits one
-// per chainsyncDeferredRecoveryRepeatCooldown for each remote address, so a
+// per deferredRecoveryCooldown for each remote address, so a
 // peer that reconnects into the same deferral is not recycled again at once.
 // A connection with no remote address is never limited.
 func (o *Ouroboros) claimDeferredRecoveryRecycle(
@@ -716,22 +717,46 @@ func (o *Ouroboros) claimDeferredRecoveryRecycle(
 		return true
 	}
 	key := connId.RemoteAddr.String()
+	cooldown := o.deferredRecoveryCooldown
+	if cooldown <= 0 {
+		cooldown = chainsyncDeferredRecoveryRepeatCooldown
+	}
 	o.deferredRecoveryRecycleMu.Lock()
 	defer o.deferredRecoveryRecycleMu.Unlock()
 	if at, ok := o.deferredRecoveryRecycleAt[key]; ok &&
-		now.Sub(at) < chainsyncDeferredRecoveryRepeatCooldown {
+		now.Sub(at) < cooldown {
 		return false
 	}
 	if o.deferredRecoveryRecycleAt == nil {
 		o.deferredRecoveryRecycleAt = make(map[string]time.Time)
 	}
 	for addr, at := range o.deferredRecoveryRecycleAt {
-		if now.Sub(at) >= chainsyncDeferredRecoveryRepeatCooldown {
+		if now.Sub(at) >= cooldown {
 			delete(o.deferredRecoveryRecycleAt, addr)
 		}
 	}
 	o.deferredRecoveryRecycleAt[key] = now
 	return true
+}
+
+// deferredRecoveryCooldownFor returns the recovery window for a network with
+// security parameter k, active slot coefficient f and the given slot length.
+// A recovery is what re-fetches the withheld ancestor of a peer's fork that
+// overtook ours, and the peer's fork keeps growing while it waits. A window
+// longer than the time the network takes to produce k blocks lets that fork
+// pass k first, after which it can never be adopted, so the window is held to
+// a quarter of that time and never above
+// chainsyncDeferredRecoveryRepeatCooldown.
+func deferredRecoveryCooldownFor(
+	k int,
+	f float64,
+	slotLength time.Duration,
+) time.Duration {
+	if k <= 0 || f <= 0 || slotLength <= 0 {
+		return chainsyncDeferredRecoveryRepeatCooldown
+	}
+	kBlocks := time.Duration(float64(k) / f * float64(slotLength))
+	return min(chainsyncDeferredRecoveryRepeatCooldown, kBlocks/4)
 }
 
 // releaseDeferredRecoveryRecycle returns the window taken by
