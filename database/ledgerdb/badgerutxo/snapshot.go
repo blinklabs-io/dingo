@@ -18,7 +18,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/dgraph-io/badger/v4"
 )
 
@@ -110,7 +109,7 @@ func (s *Store) snapshotChecked(
 		return nil, err
 	}
 	sn.idle = sync.NewCond(&sn.mu)
-	return &Store{db: s.db, agg: s.agg, snap: sn}, nil
+	return &Store{db: s.db, agg: s.agg, indexer: s.indexer, snap: sn}, nil
 }
 
 // view runs fn on the snapshot's transaction, or on a fresh read
@@ -202,11 +201,11 @@ func (s *Store) BootstrapIncomplete() (bool, error) {
 }
 
 func (s *Store) dropPrefix(prefixes ...[]byte) error {
-	if drained := nodesettings.FamilyMask(s.loadsRefused.Load()); drained != 0 {
+	if s.loadsRefused.Load() {
 		var held bool
 		err := s.view(func(txn *badger.Txn) error {
 			for _, p := range prefixes {
-				if !tagDrained(drained, p) {
+				if !loadRefused(p) {
 					continue
 				}
 				opts := badger.DefaultIteratorOptions
@@ -257,7 +256,6 @@ func (s *Store) dropPrefixAlways(prefixes ...[]byte) error {
 			break
 		}
 	}
-	defer s.rewriteRows()()
 	return s.db.DropPrefix(prefixes...)
 }
 
@@ -279,7 +277,7 @@ func (s *Store) newWriteBatch() *badger.WriteBatch {
 // loaded.
 func rollsBackWithoutJournal(tag byte) bool {
 	switch tag {
-	case NonceTag, EpochTag, SnapshotTag, SnapshotSlotTag, SummaryTag, NetworkStateTag,
+	case NonceTag, EpochTag, SnapshotTag, SummaryTag, NetworkStateTag,
 		DonationTag, PParamsTag, PParamsSlotTag, RewardRecordTag,
 		RewardStakeInputTag, RewardPoolInputTag, RewardSnapshotTag,
 		RewardPotsTag, RewardDerivedTag, RewardCursorTag,
@@ -297,9 +295,9 @@ func rollsBackWithoutJournal(tag byte) bool {
 // load is accepted today.
 var journaledFamilyTags = []byte{
 	AccountTag, AccountPoolTag, AccountDRepTag, DRepTag, DRepLinkTag,
-	DRepHistoryTag, PoolTag, PoolHistoryTag, StakeHistoryTag, DRepDepositTag,
+	PoolTag, PoolHistoryTag, StakeHistoryTag, DRepDepositTag,
 	OpCertTag, GenesisDelegationTag, MIRCertTag, CommitteeMemberTag,
 	CommitteeQuorumTag, ConstitutionTag, HotAuthTag, ResignTag, ProposalTag,
 	VoteTag, PParamUpdateTag, ImportBaselineTag, WitnessTag, ClosureUtxoTag,
-	DelegationTag,
+	DelegationTag, TxIndexTag,
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/offchainmetadata"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -235,14 +236,27 @@ func (a *NodeAdapter) dataTipAt(txn *database.Txn) (ochainsync.Tip, error) {
 }
 
 // rewardStakeInputsIncomplete reports whether a snapshot in [from, through)
-// still has stake inputs being written. The ledger store records that state;
-// the IndexerDB's own transaction is not valid there, so it is read from the
-// ledger store's committed state.
+// still has stake inputs being written, as the IndexerDB records it in its own
+// sync state.
 func (a *NodeAdapter) rewardStakeInputsIncomplete(
+	txn *database.Txn,
 	from uint64,
 	through uint64,
 ) (bool, error) {
-	return a.ledgerState.RewardStakeInputsIncompleteCommitted(from, through)
+	raw, err := a.db().GetSyncState(models.RewardStakeInputsPendingKey, txn)
+	if err != nil {
+		return false, err
+	}
+	entries, err := epochengine.ParseRewardStakeInputsPending(raw)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if e.Epoch >= from && e.Epoch < through {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // db is the database API rows are read from.
@@ -532,7 +546,7 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		Epoch:     epoch.EpochId,
 		EpochSlot: block.Slot - epoch.StartSlot,
 		Time:      slotTime.Unix(),
-		Size:      uint64(len(block.Cbor)),
+		Size:      blockSize(block, decodedBlock),
 		TxCount:   transactionCount,
 		SlotLeader: blockIssuer(
 			decodedBlock.IssuerVkey(),
@@ -605,6 +619,19 @@ func (a *NodeAdapter) nextBlockHash(
 	}
 	hash := hex.EncodeToString(next.Hash)
 	return &hash, nil
+}
+
+// blockSize returns the Blockfrost block size. cardano-db-sync stores the
+// header's block_body_size for Shelley-based blocks (pHeaderBlockSize) and
+// the length of the whole encoded block for Byron, whose headers carry no
+// body size (Byron.blockLength and boundaryBlockLength).
+func blockSize(block models.Block, decoded gledger.Block) uint64 {
+	switch block.Type {
+	case gledger.BlockTypeByronEbb, gledger.BlockTypeByronMain:
+		return uint64(len(block.Cbor))
+	default:
+		return decoded.Header().BlockBodySize()
+	}
 }
 
 // praosHeaderFields extracts the Blockfrost block_vrf, op_cert, and
@@ -1857,7 +1884,41 @@ func (a *NodeAdapter) liveStake(txn dbtypes.Txn) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("get active pool stake total: %w", err)
 	}
-	return total, nil
+	rewards, err := a.db().Metadata().GetActivePoolRewardBalanceTotal(txn)
+	if err != nil {
+		return 0, fmt.Errorf("get active pool reward balance total: %w", err)
+	}
+	return addCoin(total, rewards)
+}
+
+// addPoolRewardBalances adds each pool's delegated reward balances to its
+// UTxO stake. GetStakeByPools sums UTxO stake only, and its ledger callers
+// rely on that, so Blockfrost live stake adds the balances here.
+func addPoolRewardBalances(
+	db *database.Database,
+	poolKeyHashes [][]byte,
+	stakes map[string]uint64,
+	txn dbtypes.Txn,
+) error {
+	balances, err := db.Metadata().GetRewardBalanceByPools(poolKeyHashes, txn)
+	if err != nil {
+		return fmt.Errorf("get delegated reward balances: %w", err)
+	}
+	for pool, balance := range balances {
+		total, err := addCoin(stakes[pool], balance)
+		if err != nil {
+			return fmt.Errorf("live stake for pool %x: %w", pool, err)
+		}
+		stakes[pool] = total
+	}
+	return nil
+}
+
+func addCoin(a, b uint64) (uint64, error) {
+	if b > math.MaxUint64-a {
+		return 0, errors.New("coin amount overflows uint64")
+	}
+	return a + b, nil
 }
 
 // offchainFetchError maps a failed off-chain metadata cache row to
@@ -2170,6 +2231,11 @@ func (a *NodeAdapter) PoolsExtended(
 			err,
 		)
 	}
+	if err := addPoolRewardBalances(
+		db, poolKeyHashes, liveStakeByPool, txn.Metadata(),
+	); err != nil {
+		return nil, 0, err
+	}
 
 	activeStakeByPool := make(map[string]uint64, len(poolKeyHashes))
 	currentEpoch := a.ledgerState.CurrentEpoch()
@@ -2430,7 +2496,17 @@ func (a *NodeAdapter) Account(
 		activeEpoch = &epochID
 	}
 
-	reward := strconv.FormatUint(uint64(account.Reward)+pendingReward, 10)
+	rewardBalance, err := addCoin(uint64(account.Reward), pendingReward)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account reward balance: %w", err)
+	}
+	// The account's balance is its UTxO stake plus its unwithdrawn rewards,
+	// as Blockfrost and the ledger's stake distribution count it.
+	controlledAmount, err = addCoin(controlledAmount, rewardBalance)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account controlled amount: %w", err)
+	}
+	reward := strconv.FormatUint(rewardBalance, 10)
 	return AccountInfo{
 		StakeAddress:       stakeAddress,
 		Active:             delegating,
@@ -2829,8 +2905,8 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	}
 	ret := make([]AccountRewardHistoryInfo, 0, len(rows))
 	for _, row := range rows {
-		// row.Epoch is the snapshot epoch (stakeRewardEpochsForNewEpoch's
-		// "snapshot" = newEpoch-3 in ledger/reward_calculation.go, which is
+		// row.Epoch is the snapshot epoch (StakeRewardEpochsForNewEpoch's
+		// "snapshot" = newEpoch-3 in ledger/epochengine/reward_calculation.go, which is
 		// what rewardAccountOutputs persists into this column), not the
 		// earned epoch Blockfrost reports. Rewards computed from that
 		// snapshot are credited at the boundary into newEpoch, i.e. they

@@ -40,7 +40,7 @@ type AddressTransactionRebuildSource struct {
 
 type AppliedTransaction struct {
 	TxID          int64
-	BlockHash     []byte
+	BlockID       sql.NullInt64
 	Metadata      []byte
 	Slot          sql.NullInt64
 	Type          sql.NullInt64
@@ -84,6 +84,11 @@ type BackfillCheckpoint struct {
 	StartedAt     sql.NullTime
 	UpdatedAt     sql.NullTime
 	Completed     sql.NullBool
+}
+
+type BlockIdentity struct {
+	ID   int64
+	Hash []byte
 }
 
 type BlockNonce struct {
@@ -562,6 +567,11 @@ type TransactionMetadataLabel struct {
 	JsonValue     sql.NullString
 }
 
+type TransactionOffset struct {
+	Hash []byte
+	Data []byte
+}
+
 type Utxo struct {
 	ID                      int64
 	TxID                    int64
@@ -576,6 +586,8 @@ type Utxo struct {
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
 	DeletedSlot             sql.NullInt64
+	CreatedSlot             sql.NullInt64
+	CreatedBlockIndex       sql.NullInt64
 }
 
 type UtxoAddress struct {
@@ -585,4 +597,10 @@ type UtxoAddress struct {
 	OutputIdx  sql.NullInt64
 	Slot       sql.NullInt64
 	BlockIndex sql.NullInt64
+}
+
+type UtxoOffset struct {
+	TxID      []byte
+	OutputIdx int64
+	Data      []byte
 }

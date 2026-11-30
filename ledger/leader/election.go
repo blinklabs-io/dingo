@@ -121,7 +121,7 @@ type TachysDistributionProvider interface {
 //     delegations must match").
 //
 // Dingo relies on the same invariant, maintained at the same point: see
-// ledger/poolreap.go, which calls ClearDelegationsToRetiredPool for each
+// ledger/epochengine/poolreap.go, which calls ClearDelegationsToRetiredPool for each
 // reaped pool (failing to clear inflates the total active
 // stake above the network's and makes every other pool's eligibility region too
 // small). Dingo also runs its SNAP stake read before POOLREAP, matching
@@ -340,6 +340,9 @@ func NewElection(
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// A node forging for several pools runs one election per pool, so every
+	// record names its pool.
+	logger = logger.With("pool_id", hex.EncodeToString(poolId[:]))
 	return &Election{
 		poolId:            poolId,
 		vrfSeed:           vrfSeed,
@@ -522,7 +525,6 @@ func (e *Election) start(ctx context.Context, afterWait func()) error {
 	e.logger.Info(
 		"leader election started",
 		"component", "leader",
-		"pool_id", hex.EncodeToString(e.poolId[:]),
 	)
 
 	return nil

@@ -23,6 +23,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -35,6 +36,8 @@ import (
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/vrf"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -571,6 +574,8 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	}
 
 	// Get current chain tip
+	endContext := beginForgePhase(ctx, "block.forge.context")
+	defer endContext()
 	currentTip := b.chainTip.Tip()
 
 	// Resolve the block context: the parent this block names and the block
@@ -722,6 +727,8 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	// left of the slot -- and the empty-body fallback in particular runs
 	// only because the slot budget has already run out.
 	var mempoolTxs []MempoolTransaction
+	endContext()
+	endSnapshot := beginForgePhase(ctx, "block.forge.mempool_snapshot")
 	switch {
 	case constraints.emptyBody:
 		// Empty-body fallback: no selection pass could complete against
@@ -742,6 +749,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// announcing block's state, which already spent its inputs.
 	default:
 		mempoolTxs = b.mempool.Transactions()
+	}
+	if tracing.Enabled() {
+		endSnapshot(attribute.Int("mempool.snapshot_count", len(mempoolTxs)))
 	}
 	b.logger.Debug(
 		"found transactions in mempool",
@@ -781,6 +791,8 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		validate TxValidationFunc,
 		stillCurrent func() bool,
 	) error {
+		endSelection := beginForgePhase(ctx, "block.forge.select")
+		defer endSelection()
 		if limits.era == eraDijkstra {
 			// Base the cheap screen on the encoded size of an empty
 			// body rather than on zero, so it accounts for the body
@@ -1148,12 +1160,16 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// on the empty-body fallback path and on genuinely idle
 		// producers.
 	case b.txValidator != nil:
+		endView := beginForgePhase(ctx, "block.forge.ledger_view_session")
 		selectErr = withTxValidationSessionAtSlot(
 			ctx,
 			b.txValidator,
 			slot,
 			selectTransactions,
 		)
+		if tracing.Enabled() {
+			endView(attribute.Bool("forge.phase.failed", selectErr != nil))
+		}
 	default:
 		// No validator configured: skip ledger re-validation entirely
 		// (unchanged from before), but still run the same selection loop
@@ -1205,6 +1221,8 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	}
 
 	// Encode the transaction metadata set (always non-nil, initialized above).
+	endAssembly := beginForgePhase(ctx, "block.forge.assemble")
+	defer endAssembly()
 	metadataCbor, err := cbor.Encode(transactionMetadataSet)
 	if err != nil {
 		return nil, nil, fmt.Errorf(
@@ -1292,11 +1310,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		nonceVrf, leaderVrf lcommon.VrfResult
 	)
 	if limits.era.isTPraos() {
-		nonceInput, err := vrf.MkSeedTPraos(
-			int64(slot),
+		nonceInput, err := eras.VRFSeedTPraos(
+			slot,
 			epochNonce,
 			vrf.SeedEta(),
-		) // #nosec G115 -- validated above
+		)
 		if err != nil {
 			return nil, nil, fmt.Errorf(
 				"failed to create TPraos nonce VRF input: %w",
@@ -1310,11 +1328,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				err,
 			)
 		}
-		leaderInput, err := vrf.MkSeedTPraos(
-			int64(slot),
+		leaderInput, err := eras.VRFSeedTPraos(
+			slot,
 			epochNonce,
 			vrf.SeedL(),
-		) // #nosec G115 -- validated above
+		)
 		if err != nil {
 			return nil, nil, fmt.Errorf(
 				"failed to create TPraos leader VRF input: %w",
@@ -1331,7 +1349,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		nonceVrf = lcommon.VrfResult{Output: nonceOutput, Proof: nonceProof}
 		leaderVrf = lcommon.VrfResult{Output: leaderOutput, Proof: leaderProof}
 	} else {
-		alpha, err := vrf.MkInputVrf(int64(slot), epochNonce) // #nosec G115 -- validated above
+		alpha, err := eras.VRFInputPraos(slot, epochNonce)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create VRF input: %w", err)
 		}
@@ -1455,6 +1473,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	// providers that only expose Tip; their final read remains advisory and
 	// AddBlock is still the authoritative admission check.
 	var headerCbor []byte
+	endAssembly()
+	endSign := beginForgePhase(ctx, "block.forge.sign")
+	defer endSign()
 	encodeAndSign := func(reTip ochainsync.Tip) error {
 		if !tipsEqual(reTip, currentTip) {
 			return fmt.Errorf(
@@ -1475,6 +1496,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		signature, err := credentials.kesSign(kesPeriod, headerBodyCbor)
 		if err != nil {
 			return fmt.Errorf("failed to sign block header: %w", err)
+		}
+		if attempt := forgeAttemptFrom(ctx); attempt != nil {
+			attempt.signedAt = time.Now()
 		}
 
 		// Build the block CBOR using the pre-encoded header body to
@@ -1507,8 +1531,23 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	} else {
 		err = encodeAndSign(b.chainTip.Tip())
 	}
+	if tracing.Enabled() {
+		endSign(attribute.Bool("forge.phase.failed", err != nil))
+	}
 	if err != nil {
 		return nil, nil, err
+	}
+	signed := recordSignedHeader(
+		ctx,
+		headerCbor,
+		parentPoint.Hash,
+		slot,
+		nextBlockNumber,
+		actualBlockBodySize,
+	)
+	if signed != nil {
+		at := forgeAttemptFrom(ctx).signedAt
+		defer signed.End(trace.WithTimestamp(at))
 	}
 	blockCbor, err := encodeBlockCbor(
 		limits.era,
@@ -1524,6 +1563,9 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			"failed to marshal forged block to CBOR: %w",
 			err,
 		)
+	}
+	if signed != nil {
+		signed.SetAttributes(attribute.Int("block.size", len(blockCbor)))
 	}
 
 	// Re-decode block from CBOR via the era-correct constructor.

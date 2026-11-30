@@ -155,7 +155,7 @@ var flagSpecs = []flagSpec{
 	boolFlag(
 		"SkipRewardLiveStakeBackfillCheck",
 		"skip-reward-live-stake-backfill-check",
-		"skip the reward_live_stake startup consistency check (advanced/diagnostic use only, unsafe to leave enabled permanently)",
+		"no effect; accepted so existing configurations still load",
 	),
 	boolFlag(
 		"Tracing",
@@ -167,6 +167,16 @@ var flagSpecs = []flagSpec{
 		"tracing-endpoint",
 		"",
 		"OTLP HTTP collector URL for spans; setting it enables tracing (default: OTEL_EXPORTER_OTLP_* env vars)",
+	),
+	boolFlag(
+		"TracingComplete",
+		"tracing-complete",
+		"record unsampled lifecycle observations with recording integrity checks",
+	),
+	intFlag(
+		"TracingTransportCapacity",
+		"tracing-transport-capacity",
+		"maximum request-write records retained with complete tracing (1..1000000)",
 	),
 	stringFlag(
 		"TracingServiceName",
@@ -947,7 +957,7 @@ var flagSpecs = []flagSpec{
 	intFlag(
 		"BackfillBatchSize",
 		"backfill-batch-size",
-		"API-mode metadata backfill block batch size",
+		"accepted for configuration compatibility; has no effect",
 	),
 	boolFlag(
 		"BlockPipelineEnabled",
@@ -983,7 +993,7 @@ var flagSpecs = []flagSpec{
 	boolFlag(
 		"LedgerApplyRowBatchingEnabled",
 		"ledger-apply-row-batching-enabled",
-		"in core storage mode, write the deltas of blocks that are not validated with multi-row batched inserts instead of per-row statements, as API mode always does (not consensus-affecting; default off)",
+		"accepted for released configurations; has no effect",
 	),
 
 	boolFlag(
@@ -1064,6 +1074,11 @@ var flagSpecs = []flagSpec{
 		"",
 		"remote KES agent profile to sign for, named when the agent admits a session",
 	),
+	boolFlag(
+		"ShelleyKESAgentShared",
+		"shelley-kes-agent-shared",
+		"require a live upstream before using this sign-mode KES agent because another producer shares it",
+	),
 	durationFlag(
 		"ShelleyKeyWatchInterval",
 		"shelley-key-watch-interval",
@@ -1132,7 +1147,7 @@ var flagSpecs = []flagSpec{
 	boolFlag(
 		"PlannerStatsRefreshEnabled",
 		"planner-stats-refresh-enabled",
-		"keep SQLite planner statistics current with a bounded ANALYZE at startup, after each epoch rollover and once a minute",
+		"keep SQLite planner statistics current with a bounded ANALYZE at startup and after epoch rollovers",
 	),
 
 	boolFlag(

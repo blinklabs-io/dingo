@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -48,11 +49,11 @@ const (
 	// recent block, then fall back to exponentially older points to avoid
 	// origin intersects when the peer lags by more than a few dozen blocks.
 	intersectDensePointCount = 32
-	// rollbackHighWaterSyncKey names the sync-state row holding the highest
+	// rollbackHighWaterKey names the chain state value holding the highest
 	// block index the persistent chain held before its most recent
 	// rollback. The in-memory anchor is rebuilt from it on load; without it a
 	// restart would measure the next rollback from the already-lowered tip.
-	rollbackHighWaterSyncKey = database.RollbackHighWaterSyncKey
+	rollbackHighWaterKey = database.RollbackHighWaterKey
 )
 
 type Chain struct {
@@ -74,7 +75,7 @@ type Chain struct {
 	// lowers it.
 	rollbackAnchorBlockIndex uint64
 	// persistedRollbackAnchor is the value last written under
-	// rollbackHighWaterSyncKey, so repeated rollbacks from one anchor write
+	// rollbackHighWaterKey, so repeated rollbacks from one anchor write
 	// it once.
 	persistedRollbackAnchor uint64
 	// mutationGeneration counts mutations of the in-memory block state:
@@ -272,6 +273,18 @@ func (c *Chain) Tip() ochainsync.Tip {
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 	return c.currentTip
+}
+
+// ChainTip returns the current tip without exposing the wire protocol type.
+func (c *Chain) ChainTip() sdkchain.Tip {
+	tip := c.Tip()
+	return sdkchain.Tip{
+		Point: sdkchain.Point{
+			Slot: tip.Point.Slot,
+			Hash: bytes.Clone(tip.Point.Hash),
+		},
+		BlockNumber: tip.BlockNumber,
+	}
 }
 
 // TipRelation returns the current tip, the number of blocks between point and
@@ -554,9 +567,9 @@ const originTipHash = "origin"
 // a matching queued header, which this same check anchored when the header was
 // queued.)
 //
-// A chain that has never been mutated is deliberately excluded. It has no
-// anchor yet -- the chain package does not know the network's genesis hash --
-// and it is the state the bulk block importer fills from a local immutable
+// A chain that has never been mutated is deliberately excluded. Without a
+// genesis hash on the manager (see originAnchored) it has no anchor yet, and
+// it is the state the bulk block importer fills from a local immutable
 // database, which legitimately establishes the chain's first block itself.
 func (c *Chain) atOriginAfterMutation() bool {
 	return c.tipBlockIndex < initialBlockIndex &&
@@ -566,12 +579,11 @@ func (c *Chain) atOriginAfterMutation() bool {
 // firstBlockNumberValid reports whether blockNumber is the one a chain emptied
 // back to origin may accept as its first block.
 //
-// The chain package has no knowledge of the network's genesis hash, so the
-// prev-hash half of the continuity check cannot be applied at origin. The block
-// number is the whole of the anchor available here: it closes the truncated
-// prefix, but a candidate that carries block number 0 is still
-// accepted whatever its hash and prev hash say. Binding the first block's hash
-// as well needs the genesis hash, which belongs to the ledger, not here.
+// The block number closes the truncated prefix. It is the whole anchor for a
+// raw block, and for a header on a manager without a genesis hash: a candidate
+// that carries block number 0 is then accepted whatever its prev hash says.
+// Headers on a manager with a genesis hash also have their prev hash checked;
+// see originHeaderPrevHashValid.
 func firstBlockNumberValid(blockNumber uint64) bool {
 	return blockNumber == firstBlockNumber
 }
@@ -589,6 +601,36 @@ func newBlockNotFitChainOriginError(
 		blockPrevHash,
 		originTipHash,
 	)
+}
+
+// originAnchored reports whether the manager knows the network's genesis hash,
+// which is what lets the first header of an empty chain be held to the
+// reference's Origin rules even when the chain has never been mutated. A
+// manager without one -- the bulk importer, which establishes the first block
+// itself -- leaves a fresh chain unanchored.
+func (c *Chain) originAnchored() bool {
+	return c.manager != nil && c.manager.genesisHash.Load() != nil
+}
+
+// originHeaderPrevHashValid reports whether header may be the first header of
+// an empty chain by its previous hash. A Byron chain starts with an epoch
+// boundary header naming the configured genesis hash; a Byron main header
+// always names a block, so it never starts a chain. A later-era header must
+// carry the null previous hash, which decodes to the zero hash. Without a
+// configured genesis hash nothing is checked, because the Byron anchor cannot
+// be known.
+func (c *Chain) originHeaderPrevHashValid(
+	header ledger.BlockHeader,
+	prevHash []byte,
+) bool {
+	if !c.originAnchored() {
+		return true
+	}
+	if header.Era().Id == byron.EraIdByron {
+		return IsByronBoundaryHeader(header) &&
+			bytes.Equal(prevHash, *c.manager.genesisHash.Load())
+	}
+	return !slices.ContainsFunc(prevHash, func(b byte) bool { return b != 0 })
 }
 
 func (c *Chain) headerTip() ochainsync.Tip {
@@ -784,11 +826,19 @@ func (c *Chain) addBlockHeader(
 				parent.Slot,
 			)
 		}
-	} else if c.atOriginAfterMutation() &&
+	} else if (c.atOriginAfterMutation() ||
+		c.originAnchored()) &&
 		!firstBlockNumberValid(queued.blockNumber) {
-		// The chain was rolled back to origin, so there is no tip to chain
-		// onto and the checks above cannot run. Anchor the first header on
-		// its block number instead; see atOriginAfterMutation.
+		// There is no tip to chain onto, so the checks above cannot run.
+		// Anchor the first header on its block number instead; see
+		// atOriginAfterMutation and originAnchored.
+		return newBlockNotFitChainOriginError(
+			headerHash.String(),
+			headerPrevHash.String(),
+		)
+	} else if !c.originHeaderPrevHashValid(header, queued.prevHash) {
+		// The reference requires the genesis hash as the previous hash of
+		// the first header at Origin.
 		return newBlockNotFitChainOriginError(
 			headerHash.String(),
 			headerPrevHash.String(),
@@ -2025,33 +2075,6 @@ func (c *Chain) RollbackDeferredWithPreflight(
 	return c.rollbackWithMutationBarrierHeld(ctx, point, false)
 }
 
-// RollbackDeferredThen rewinds the chain like RollbackDeferred and runs after
-// the rewind before admitting another persistent-chain mutation. Event
-// publication stays deferred until the caller has released its own outer locks.
-func (c *Chain) RollbackDeferredThen(
-	ctx context.Context,
-	point ocommon.Point,
-	after func() error,
-) ([]event.Event, error) {
-	if c == nil {
-		return nil, errors.New("chain is nil")
-	}
-	return c.rollbackLockedThen(ctx, point, false, after)
-}
-
-// RollbackUnboundedDeferredThen is RollbackDeferredThen without the security
-// parameter bound. It is restricted to startup reconciliation of local state.
-func (c *Chain) RollbackUnboundedDeferredThen(
-	ctx context.Context,
-	point ocommon.Point,
-	after func() error,
-) ([]event.Event, error) {
-	if c == nil {
-		return nil, errors.New("chain is nil")
-	}
-	return c.rollbackLockedThen(ctx, point, true, after)
-}
-
 // rollbackForkDepth returns the number of blocks a rollback to
 // rollbackBlockIndex removes from the chain. The rollback point is normally at
 // or behind the tip, but it can sit ahead of the tip: rolled-back blocks stay
@@ -2087,7 +2110,7 @@ func (c *Chain) rollbackForkDepth(
 	return 0
 }
 
-// persistRollbackAnchorLocked records anchor under rollbackHighWaterSyncKey
+// persistRollbackAnchorLocked records anchor under rollbackHighWaterKey
 // before a rollback removes the blocks above it, so a crash or restart cannot
 // lose the high-water mark. Callers must hold c.mutex.
 func (c *Chain) persistRollbackAnchorLocked(anchor uint64) error {
@@ -2095,8 +2118,8 @@ func (c *Chain) persistRollbackAnchorLocked(anchor uint64) error {
 		anchor == c.persistedRollbackAnchor {
 		return nil
 	}
-	if err := c.manager.db.SetSyncState(
-		rollbackHighWaterSyncKey,
+	if err := c.manager.db.SetChainState(
+		rollbackHighWaterKey,
 		strconv.FormatUint(anchor, 10),
 		nil,
 	); err != nil {
@@ -2282,6 +2305,21 @@ func (c *Chain) HoldsQueuedHeader(point ocommon.Point) bool {
 	return err == nil && index >= 0
 }
 
+// QueuedHeaderBlockNumber returns the block number of point when it is a
+// header queued on this chain ahead of its blocks.
+func (c *Chain) QueuedHeaderBlockNumber(point ocommon.Point) (uint64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	index, err := c.findQueuedHeader(point)
+	if err != nil || index < 0 {
+		return 0, false
+	}
+	return c.headers[index].blockNumber, true
+}
+
 // HoldsQueuedHeaderHash reports whether hash is queued on this chain ahead of
 // its blocks.
 func (c *Chain) HoldsQueuedHeaderHash(hash []byte) bool {
@@ -2402,31 +2440,13 @@ func (c *Chain) rollbackLocked(
 	point ocommon.Point,
 	unbounded bool,
 ) ([]event.Event, error) {
-	return c.rollbackLockedThen(ctx, point, unbounded, nil)
-}
-
-func (c *Chain) rollbackLockedThen(
-	ctx context.Context,
-	point ocommon.Point,
-	unbounded bool,
-	after func() error,
-) ([]event.Event, error) {
 	// Wait for any chain-owned batch transaction that has already applied to
-	// the in-memory chain to conclude, so the removal loop below cannot ask
-	// the store for an index whose write has not committed yet. See the
+	// the in-memory chain to conclude, so the removal loop cannot ask the
+	// store for an index whose write has not committed yet. See the
 	// batchCommitMutex field.
 	c.batchCommitMutex.Lock()
 	defer c.batchCommitMutex.Unlock()
-	events, err := c.rollbackWithMutationBarrierHeld(ctx, point, unbounded)
-	if err != nil {
-		return events, err
-	}
-	if after != nil {
-		if err := after(); err != nil {
-			return events, err
-		}
-	}
-	return events, nil
+	return c.rollbackWithMutationBarrierHeld(ctx, point, unbounded)
 }
 
 func (c *Chain) rollbackWithMutationBarrierHeld(

@@ -60,20 +60,24 @@ func TestWrappedInMemoryStoreMigratesItself(t *testing.T) {
 			}
 			require.NotEmpty(t, check, "migration runner never reported")
 			require.Contains(
-				t, check, "current_version=0 ",
+				t, check, "completed_migrations=0 ",
 				"wrapped store was restored from the template",
 			)
 
-			var complete, highest int
+			var complete, targetComplete int
+			// Stable migration versions are name digests, so the newest
+			// migration is the registry's last entry, not the largest
+			// version.
 			require.NoError(t, writeDB.QueryRowContext(
 				t.Context(),
-				"SELECT COUNT(*), COALESCE(MAX(version), 0) "+
+				"SELECT COUNT(*), COALESCE(SUM(CASE WHEN version = ? "+
+					"THEN 1 ELSE 0 END), 0) "+
 					"FROM schema_migrations WHERE phase = ?",
-				string(migrations.PhaseComplete),
-			).Scan(&complete, &highest))
+				target, string(migrations.PhaseComplete),
+			).Scan(&complete, &targetComplete))
 			require.Equal(t, len(registry), complete)
-			require.Equal(t, target, highest,
-				"schema not migrated to version "+strconv.Itoa(target))
+			require.Equal(t, 1, targetComplete,
+				"schema not migrated to version "+strconv.FormatInt(target, 10))
 		})
 	}
 }

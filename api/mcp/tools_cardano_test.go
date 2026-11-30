@@ -281,8 +281,10 @@ func TestCardanoToolsTransactionFallback(t *testing.T) {
 	_, err = db.Exec(`
 		CREATE TABLE "transaction" (id INTEGER PRIMARY KEY, hash BLOB);
 		INSERT INTO "transaction" VALUES (1, X'1111111111111111111111111111111111111111111111111111111111111111');
-		CREATE TABLE applied_transaction (tx_id INTEGER PRIMARY KEY, block_hash BLOB, slot INTEGER, fee INTEGER, block_index INTEGER);
-		INSERT INTO applied_transaction VALUES (1, X'1111111111111111111111111111111111111111111111111111111111111111', 777, 190000, 3);
+		CREATE TABLE block_identity (id INTEGER PRIMARY KEY, hash BLOB NOT NULL UNIQUE);
+		INSERT INTO block_identity VALUES (1, X'1111111111111111111111111111111111111111111111111111111111111111');
+		CREATE TABLE applied_transaction (tx_id INTEGER PRIMARY KEY, block_id INTEGER, slot INTEGER, fee INTEGER, block_index INTEGER);
+		INSERT INTO applied_transaction VALUES (1, 1, 777, 190000, 3);
 
 		CREATE TABLE account (staking_key BLOB, credential_tag INTEGER, balance INTEGER);
  INSERT INTO account VALUES (X'99999999999999999999999999999999999999999999999999999999', 0, 12345);
@@ -459,7 +461,7 @@ func TestCardanoToolsWithMetadataSchema(t *testing.T) {
 	for _, args := range []map[string]any{{"epoch": 9}, {}} {
 		summary = callTool(t, cs, "get_epoch_summary", args, false)
 		require.Contains(t, summary, "bbbb")
-		require.Contains(t, summary, "Recorded Blocks**: 2")
+		require.Contains(t, summary, "Recorded Blocks**: 2\n")
 	}
 	_, err = db.Exec("DROP TABLE utxo")
 	require.NoError(t, err)

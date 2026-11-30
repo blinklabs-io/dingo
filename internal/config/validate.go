@@ -264,6 +264,24 @@ func validateBlockProducerPool(p BlockProducerPool, prefix string) []error {
 		errs = append(errs, err)
 	}
 	errs = append(errs, validateRemoteKESAgent(p, prefix)...)
+	if p.ShelleyKESAgentShared {
+		mode := p.ShelleyKESAgentMode
+		if mode == "" {
+			switch {
+			case len(p.RemoteAgentAddresses()) > 0:
+				mode = "sign"
+			case p.ShelleyKESAgentSocket != "":
+				mode = "serve-key"
+			}
+		}
+		if mode != "sign" ||
+			(p.ShelleyKESAgentSocket == "" && len(p.RemoteAgentAddresses()) == 0) {
+			errs = append(errs, fmt.Errorf(
+				"%sshelleyKesAgentShared requires a KES agent in sign mode",
+				prefix,
+			))
+		}
+	}
 	if p.ShelleyOperationalCertificate == "" {
 		missing = append(missing, prefix+"shelleyOperationalCertificate")
 	}
@@ -272,6 +290,32 @@ func validateBlockProducerPool(p BlockProducerPool, prefix string) []error {
 			"blockProducer enabled but missing required key paths: %v",
 			missing,
 		))
+	}
+	return errs
+}
+
+// ValidateBarkEventSources checks the nodes this node follows: every source
+// needs a unique name and an http or https URL.
+func ValidateBarkEventSources(sources []BarkEventSource) []error {
+	var errs []error
+	seen := make(map[string]struct{}, len(sources))
+	for i, src := range sources {
+		key := fmt.Sprintf("barkEventSources[%d]", i)
+		if src.Name == "" {
+			errs = append(errs, fmt.Errorf("%s: name is required", key))
+		} else if _, dup := seen[src.Name]; dup {
+			errs = append(errs, fmt.Errorf(
+				"%s: duplicate name %q", key, src.Name,
+			))
+		}
+		seen[src.Name] = struct{}{}
+		u, err := url.Parse(src.URL)
+		if err != nil || u.Host == "" ||
+			(u.Scheme != "http" && u.Scheme != "https") {
+			errs = append(errs, fmt.Errorf(
+				"%s: url must be an http or https URL, got %q", key, src.URL,
+			))
+		}
 	}
 	return errs
 }
@@ -290,7 +334,7 @@ func (c *Config) validateBlockProducerPools() []error {
 				"shelleyKesAgentMode, shelleyKesAgentAddress, "+
 				"shelleyKesAgentClientCertFile, shelleyKesAgentClientKeyFile, "+
 				"shelleyKesAgentServerSpkiSha256, shelleyKesAgentPlaintext and "+
-				"shelleyKesAgentProfile; set them in each pool",
+				"shelleyKesAgentProfile and shelleyKesAgentShared; set them in each pool",
 		))
 	}
 	opCerts := make(map[string]int, len(c.BlockProducerPools))
@@ -700,6 +744,15 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.TracingSampleRatio,
 		))
 	}
+	if c.TracingComplete &&
+		(c.TracingTransportCapacity < 1 || c.TracingTransportCapacity > 1000000) {
+		errs = append(
+			errs,
+			errors.New(
+				"invalid tracingTransportCapacity: must be between 1 and 1000000",
+			),
+		)
+	}
 
 	// SQLite without a data directory is a shared-cache in-memory store whose
 	// table locks block the ledger's writes while any read transaction is
@@ -739,7 +792,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	//     that port for the hours the bootstrap takes and a refused probe
 	//     has the container replaced mid-download;
 	//   - bark: serving modes only (not storage-gated);
-	//   - UTxORPC, Blockfrost, Kupo, Mesh, Midnight: serving modes under API
+	//   - MCP, UTxORPC: serving modes (not storage-gated);
+	//   - Blockfrost, Kupo, Mesh, Midnight: serving modes under API
 	//     storage. ApplyRunModeOverrides forces API storage for a serving
 	//     dev-mode config before validation; `dingo serve` with runMode "dev"
 	//     still runs dev, so the configured mode is consulted alongside the
@@ -830,7 +884,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			"plugins.api.utxorpc.config.port",
 			c.BindAddr,
 			utxorpcPort,
-			apiListeners,
+			serving,
 			false,
 		},
 		{
@@ -969,6 +1023,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			))
 		}
 	}
+	errs = append(errs, ValidateBarkEventSources(c.BarkEventSources)...)
 	if serving && c.BarkEventEnabled && c.BarkPort == 0 {
 		errs = append(
 			errs,
@@ -1379,9 +1434,20 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			}
 		}
 	}
-	// Node-managed Mithril sync runs only inside a serving node, so the
-	// one-shot `dingo mithril sync` and `dingo sync --mithril` paths are
-	// not gated by these settings.
+	// A one-shot sync restores a snapshot regardless of mithril.enabled; a
+	// serving node does so only when node-managed Mithril sync is enabled.
+	if effectiveMode == RunModeSync ||
+		(c.Mithril.Enabled && effectiveMode.RequiresListeners()) {
+		if c.HistoryExpiry.Enabled && c.HasIndexerDB() {
+			errs = append(errs, errors.New(
+				"mithril.enabled with historyExpiry.enabled restores a "+
+					"snapshot that keeps only recent blocks, and the "+
+					"IndexerDB of storageMode api is derived by replaying "+
+					"every block from genesis: disable historyExpiry, or "+
+					"use storageMode core",
+			))
+		}
+	}
 	if c.Mithril.Enabled && effectiveMode.RequiresListeners() {
 		if c.Mithril.BatchChunks < 1 {
 			errs = append(errs, fmt.Errorf(
@@ -1430,27 +1496,6 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		))
 	}
 
-	// The Midnight indexer needs the api-mode indexes to function, so
-	// midnight.enabled requires storageMode "api". Reject the contradiction
-	// up front rather than letting it start indexer-less/silently. Dev mode
-	// force-upgrades storage mode to api at startup (node.Run), so it is
-	// exempted here the same way apiListeners above is.
-	if c.Midnight.Enabled && c.StorageMode != storageModeAPI &&
-		effectiveMode != RunModeDev && !c.RunMode.IsDevMode() {
-		errs = append(errs, fmt.Errorf(
-			"midnight.enabled requires storageMode %q, got %q: "+
-				"set storageMode to %q or disable midnight.enabled",
-			storageModeAPI, c.StorageMode, storageModeAPI,
-		))
-	}
-	if c.Midnight.ServerEnabled && c.StorageMode != storageModeAPI &&
-		effectiveMode != RunModeDev && !c.RunMode.IsDevMode() {
-		errs = append(errs, fmt.Errorf(
-			"midnight.serverEnabled requires storageMode %q, got %q: "+
-				"set storageMode to %q or disable midnight.serverEnabled",
-			storageModeAPI, c.StorageMode, storageModeAPI,
-		))
-	}
 	if (c.Midnight.AuthTokenPolicyID == "") !=
 		(c.Midnight.AuthTokenAssetName == "") {
 		errs = append(errs, errors.New(

@@ -27,7 +27,9 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -88,14 +90,15 @@ const (
 
 	// Reasons for a forge skipped by the primary-chain-tip gate, used as the
 	// "reason" label on dingo_forge_stale_tip_skip_total and in the log line.
-	forgeStaleTipReasonHashDiverged       = "primary_tip_hash_diverged"
-	forgeStaleTipReasonPrimaryTipBehind   = "primary_tip_behind_applied"
-	forgeStaleTipReasonPrimaryNotAncestor = "applied_tip_not_primary_ancestor"
-	forgeStaleTipReasonBlockGap           = "unapplied_block_gap"
-	forgeStaleTipReasonHeaderFrontier     = "admitted_header_ahead"
-	forgeStaleTipReasonPeerHeightGap      = "peer_height_gap"
-	forgeStaleTipReasonAppliedStale       = "applied_tip_stale"
-	forgeStaleTipReasonEbManifestAhead    = "eb_manifest_ahead"
+	forgeStaleTipReasonHashDiverged        = "primary_tip_hash_diverged"
+	forgeStaleTipReasonPrimaryTipBehind    = "primary_tip_behind_applied"
+	forgeStaleTipReasonPrimaryNotAncestor  = "applied_tip_not_primary_ancestor"
+	forgeStaleTipReasonBlockGap            = "unapplied_block_gap"
+	forgeStaleTipReasonHeaderFrontier      = "admitted_header_ahead"
+	forgeStaleTipReasonPeerHeightGap       = "peer_height_gap"
+	forgeStaleTipReasonAppliedStale        = "applied_tip_stale"
+	forgeStaleTipReasonEbManifestAhead     = "eb_manifest_ahead"
+	forgeStaleTipReasonSharedKESNoUpstream = "shared_kes_no_upstream"
 	// This reason is recorded from a PRE-leader-check refusal: the primary
 	// chain tip already holds a block at the current slot that the ledger has
 	// not applied, so forging would parent a block for slot S on a tip already
@@ -152,7 +155,7 @@ const (
 	// stable snapshot in time, so a transaction-free block was forged to
 	// keep the slot.
 	forgeSelectionResultEmpty = "empty"
-	// forgeSelectionResultLost: the slot produced no block at all.
+	// forgeSelectionResultLost: this node adopted no block for the slot.
 	forgeSelectionResultLost = "lost"
 )
 
@@ -165,7 +168,15 @@ const (
 	forgeTimingOutcomeEmpty = "empty"
 	// forgeTimingOutcomeLost: no block was produced for the slot.
 	forgeTimingOutcomeLost = "lost"
+	// forgeTimingOutcomeSharedKESYielded: another producer sharing this
+	// pool's signer already produced its header for the slot.
+	forgeTimingOutcomeSharedKESYielded = "shared_kes_yielded"
 )
+
+func isSharedKESSlotAlreadySigned(err error) bool {
+	var refusal interface{ SharedKESSlotAlreadySigned() }
+	return errors.As(err, &refusal)
+}
 
 // The "forge timing" line also carries an "adopted" field. outcome describes
 // what block production produced; adopted describes whether it reached the
@@ -195,6 +206,8 @@ func forgeStaleTipMessage(reason string) string {
 		return "forge skip: newest known block is stale"
 	case forgeStaleTipReasonEbManifestAhead:
 		return "forge skip: corroborated endorser block is ahead of the applied tip"
+	case forgeStaleTipReasonSharedKESNoUpstream:
+		return "forge skip: shared KES signer has no live upstream"
 	default:
 		return "forge skip: " + reason
 	}
@@ -246,6 +259,7 @@ type BlockForger struct {
 	confirmedTxs     ConfirmedTxRemover
 	blockForged      BlockForgedObserver
 	slotClock        SlotClockProvider
+	ledgerRole       sdkchain.Ledger
 	slotDuration     time.Duration
 	opCertLedgerView LedgerView
 	eraParams        ProtocolParamsProvider
@@ -291,6 +305,7 @@ type BlockForger struct {
 	forgeUpstreamStalenessSlots uint64
 	forgeAppliedStalenessSlots  uint64
 	forgeEbStalenessSlots       uint64
+	sharedKESSigner             bool
 	leiosVerifiedEbSlot         func() uint64
 	forgeStaleGapThresholdSlots uint64
 
@@ -785,6 +800,11 @@ type ForgerConfig struct {
 	// healthy. Operators who enable it should set it well above the expected
 	// announcement-to-apply lag.
 	ForgeEndorserBlockStalenessSlots uint64
+	// SharedKESSigner requires a live upstream connection before forging. A
+	// shared sign-mode KES agent accepts only the first header for a slot, so a
+	// disconnected producer must not consume that signature on a stale parent.
+	// False preserves the intentional no-upstream behavior of a solo producer.
+	SharedKESSigner bool
 	// LeiosVerifiedEbSlot optionally reports the highest slot for which this
 	// node has corroborated a Leios endorser block, which is proof a ranking
 	// block exists at that slot even if its header has not arrived. Advisory
@@ -848,6 +868,19 @@ type ForgerConfig struct {
 	// package directly.
 	BlockValidator BlockValidator
 
+	// ConsensusRole, when set, answers the leader check and validates each
+	// forged block in place of LeaderChecker and BlockValidator. A role that
+	// also implements SlotObserver receives every slot the forger observes.
+	ConsensusRole sdkchain.Consensus
+	// NetworkRole, when set, adopts and propagates each forged block in place
+	// of BlockBroadcaster.
+	NetworkRole sdkchain.Network
+	// LedgerRole, when set, supplies the ledger-applied tip in place of
+	// SlotClock.ChainTip. The tip and security parameter the forge gates read
+	// together still come from ForgeSafetyTipProvider, because the role
+	// returns them from separate calls that can straddle an era change.
+	LedgerRole sdkchain.Ledger
+
 	// Prometheus metrics registry (optional)
 	PromRegistry prometheus.Registerer
 }
@@ -860,6 +893,13 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 
 	if cfg.SlotDuration == 0 {
 		cfg.SlotDuration = time.Second // Default 1 second slots
+	}
+	if cfg.ConsensusRole != nil {
+		cfg.LeaderChecker = consensusLeaderChecker{role: cfg.ConsensusRole}
+		cfg.BlockValidator = consensusBlockValidator{role: cfg.ConsensusRole}
+	}
+	if cfg.NetworkRole != nil {
+		cfg.BlockBroadcaster = networkBlockBroadcaster{role: cfg.NetworkRole}
 	}
 
 	f := &BlockForger{
@@ -874,6 +914,7 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 		confirmedTxs:               cfg.ConfirmedTxs,
 		blockForged:                cfg.BlockForged,
 		slotClock:                  cfg.SlotClock,
+		ledgerRole:                 cfg.LedgerRole,
 		slotTracker:                NewSlotTracker(),
 		leiosChecker:               cfg.LeiosProduceChecker,
 		leiosEBCaster:              cfg.LeiosEBBroadcaster,
@@ -913,6 +954,7 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 	f.forgeUpstreamStalenessSlots = cfg.ForgeUpstreamStalenessSlots
 	f.forgeAppliedStalenessSlots = cfg.ForgeAppliedTipStalenessSlots
 	f.forgeEbStalenessSlots = cfg.ForgeEndorserBlockStalenessSlots
+	f.sharedKESSigner = cfg.SharedKESSigner
 	f.leiosVerifiedEbSlot = cfg.LeiosVerifiedEbSlot
 	if cfg.ForgeEBSelectionReserve <= 0 {
 		cfg.ForgeEBSelectionReserve = defaultForgeEBSelectionReserve
@@ -1237,13 +1279,29 @@ type kesLifetimeRefusal struct {
 }
 
 // checkAndForgeProduction implements production mode forging.
-func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
+func (f *BlockForger) checkAndForgeProduction(
+	ctx context.Context,
+) (retErr error) {
 	forgeStartTime := time.Now()
+	var attempt *forgeAttempt
+	if tracing.Complete() {
+		ctx, attempt = beginForgeAttempt(ctx, forgeStartTime)
+		if f.creds != nil {
+			poolID := f.creds.GetPoolID()
+			attempt.span.SetAttributes(
+				attribute.String("forge.pool", hex.EncodeToString(poolID[:])),
+			)
+		}
+		defer func() { attempt.finish(ctx, retErr) }()
+	}
 
 	// Get current slot from slot clock
 	currentSlot, err := f.slotClock.CurrentSlot()
 	if err != nil {
 		return fmt.Errorf("failed to get current slot: %w", err)
+	}
+	if attempt != nil {
+		attempt.span.SetAttributes(tracing.Unsigned("forge.slot", currentSlot))
 	}
 	if f.leiosPrebuild != nil {
 		f.leiosPrebuild.expire(currentSlot)
@@ -1277,10 +1335,26 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var endKES func(...attribute.KeyValue)
+	if attempt != nil {
+		endKES = beginForgePhase(ctx, "block.forge.kes_advance")
+	}
 	opCertStart, maxEvolutions, opCertExpiry, stateErr := f.creds.updateKESForSlot(
 		kesPeriod,
 	)
+	if endKES != nil {
+		endKES(tracing.Unsigned("forge.kes_period", kesPeriod),
+			attribute.Bool("forge.phase.failed", stateErr != nil))
+	}
 	metricsGeneration := f.creds.acquireCredentialGeneration()
+	if attempt != nil {
+		attempt.span.SetAttributes(
+			tracing.Unsigned(
+				"forge.credential_generation",
+				metricsGeneration.id,
+			),
+		)
+	}
 	f.updateKESMetrics(kesPeriod, metricsGeneration)
 	metricsGeneration.release()
 	// The KES state above is updated unconditionally, but a refusal caused by
@@ -1403,8 +1477,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	// slot early -- and leaving it uncounted is what keeps could_not_forge
 	// counting lost blocks rather than leader checks. The same condition met
 	// DURING production does reach could_not_forge, because leadership is
-	// proven by then; see errChainTipAheadOfSlot and ARCHITECTURE.md for both
-	// signatures and why they are not made to match. A scheduled leader slot
+	// proven by then; see errChainTipAheadOfSlot. A scheduled leader slot
 	// swallowed here is still attributable: logGateSkip raises the line to
 	// Warn with leader_slot.
 	//
@@ -1656,7 +1729,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	}
 
 	if kesRefusal != nil {
-		if !f.checkLeaderSafe(currentSlot) {
+		if !f.checkLeaderObserved(ctx, currentSlot) {
 			f.logger.Debug(
 				"forge check: not leader for slot",
 				"current_slot", currentSlot,
@@ -1676,6 +1749,11 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	}
 
 	generation := f.creds.acquireCredentialGeneration()
+	if attempt != nil {
+		attempt.span.SetAttributes(
+			tracing.Unsigned("forge.credential_generation", generation.id),
+		)
+	}
 	generationReleased := false
 	defer func() {
 		if !generationReleased {
@@ -1701,7 +1779,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	}
 
 	// Check if we're the leader for this slot only after the KES gate.
-	isLeader := f.checkLeaderSafe(currentSlot)
+	isLeader := f.checkLeaderObserved(ctx, currentSlot)
 	if !isLeader {
 		f.logger.Debug(
 			"forge check: not leader for slot",
@@ -2104,8 +2182,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 		// TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork
 		// and its siblings. Reporting a fallback result there would
 		// credit or blame a path that never ran, and a refusal is not a
-		// forge this node lost; see ARCHITECTURE.md on reading the two
-		// together.
+		// forge this node lost.
 		if buildStats.fallbackResult != "" {
 			result := buildStats.fallbackResult
 			if !forgeAdopted {
@@ -2153,6 +2230,15 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	buildStats = stats
 	buildDuration = time.Since(producingAt)
 	if err != nil {
+		if f.sharedKESSigner && isSharedKESSlotAlreadySigned(err) {
+			leaderSlotMissed = false
+			forgeOutcome = forgeTimingOutcomeSharedKESYielded
+			f.logger.Info(
+				"forge skip: shared KES signer already signed this slot",
+				"slot", currentSlot,
+			)
+			return nil
+		}
 		f.incCouldNotForge()
 		if isTipGateRefusal(err) {
 			// The chain moved under this slot while the forge was
@@ -2165,7 +2251,7 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 				"slot",
 				currentSlot,
 				"tip_slot",
-				f.slotClock.ChainTip().Slot,
+				f.appliedTip().Slot,
 				"primary_tip_slot",
 				f.slotClock.PrimaryChainTip().Slot,
 				"attempts",
@@ -2353,6 +2439,19 @@ func (f *BlockForger) checkAndForgeProduction(ctx context.Context) error {
 	endAdopt()
 	adoptedAt := time.Now()
 	forgeAdopted = true
+	if attempt != nil {
+		attempt.adopted = true
+		tracing.ObserveHeader(
+			ctx,
+			"block.forge.self_adopted",
+			block,
+			adoptedAt,
+			attribute.String(
+				"forge.attempt",
+				attempt.span.SpanContext().SpanID().String(),
+			),
+		)
+	}
 	leaderSlotMissed = false
 	reportSlot(true)
 	// End the root before publication and process its child phases afterwards.
@@ -2610,13 +2709,14 @@ type forgeTipGates struct {
 	primaryTipNotAncestor bool
 	// newestKnown is the most recent locally authenticated block position:
 	// selected block, admitted verified header, or corroborated endorser block.
-	newestKnown   uint64
-	effectiveGap  uint64
-	ebGap         uint64
-	peerHeightGap uint64
-	upstreamStale bool
-	appliedStale  bool
-	ebStale       bool
+	newestKnown         uint64
+	effectiveGap        uint64
+	ebGap               uint64
+	peerHeightGap       uint64
+	upstreamStale       bool
+	appliedStale        bool
+	ebStale             bool
+	sharedKESNoUpstream bool
 	// syncSkip is the upstream-sync gate's verdict: this node is too far
 	// behind the network to forge. It lives here, with the rest of the
 	// gates, because it is decided from the SAME upstream pair as
@@ -2843,6 +2943,7 @@ func (f *BlockForger) evaluateTipGates(r forgeTipReading) forgeTipGates {
 		f.forgeAppliedStalenessSlots > 0 &&
 		r.currentSlot > g.newestKnown &&
 		r.currentSlot-g.newestKnown > f.forgeAppliedStalenessSlots
+	g.sharedKESNoUpstream = f.sharedKESSigner && !r.upstreamLive
 	if r.upstreamBlockNumber > r.appliedTipBlockNumber {
 		g.peerHeightGap = r.upstreamBlockNumber - r.appliedTipBlockNumber
 	}
@@ -2879,6 +2980,8 @@ func (f *BlockForger) evaluateTipGates(r forgeTipReading) forgeTipGates {
 		)
 
 	switch {
+	case g.sharedKESNoUpstream:
+		g.staleReason = forgeStaleTipReasonSharedKESNoUpstream
 	case g.primaryTipBehind:
 		g.staleReason = forgeStaleTipReasonPrimaryTipBehind
 	case g.primaryTipDiverged:
@@ -2927,6 +3030,8 @@ func (f *BlockForger) countStaleTipSkip(reason string) {
 		f.metrics.forgeStaleTipSkipAppliedStale.Inc()
 	case forgeStaleTipReasonEbManifestAhead:
 		f.metrics.forgeStaleTipSkipEbAhead.Inc()
+	case forgeStaleTipReasonSharedKESNoUpstream:
+		f.metrics.forgeStaleTipSkipSharedKESNoUpstream.Inc()
 	}
 }
 
@@ -2943,7 +3048,6 @@ var (
 	// increments for every failed build before asking whether the failure
 	// was a tip-gate refusal -- correct, because a build attempt runs after
 	// the leader check. The entry gate runs before it and counts nothing;
-	// ARCHITECTURE.md records what an operator sees in each case.
 	errChainTipAheadOfSlot = errors.New(
 		"chain tip is ahead of the forged slot",
 	)
@@ -3221,7 +3325,9 @@ type forgeBuildStats struct {
 	// so the caller counts it once adoption has succeeded and counts the
 	// slot lost otherwise. Empty when selection completed on the first
 	// attempt, and when the fallback build itself failed -- that path is
-	// already counted where it happens, because no adoption follows it.
+	// already counted where it happens, because no adoption follows it --
+	// except that a build refused because a shared KES signer already signed
+	// the slot is a yield to the signing producer and is counted nowhere.
 	fallbackResult string
 }
 
@@ -3415,6 +3521,10 @@ func (f *BlockForger) buildBlockForSlot(
 			*blockCtx,
 		)
 		if emptyErr != nil {
+			if f.sharedKESSigner &&
+				isSharedKESSlotAlreadySigned(emptyErr) {
+				return nil, nil, stats, emptyErr
+			}
 			f.observeSelectionFallback(forgeSelectionResultLost)
 			f.logger.Error(
 				"leader slot lost: selection was aborted and no empty block could be built",
@@ -3553,9 +3663,22 @@ func (f *BlockForger) buildBlock(ctx context.Context,
 	generation *credentialGeneration,
 	constraints blockSelectionConstraints,
 	blockCtx *BlockContext,
-) (ledger.Block, []byte, error) {
+) (retBlock ledger.Block, retCbor []byte, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
+	}
+	attempt := forgeAttemptFrom(ctx)
+	var signedCount uint64
+	if attempt != nil {
+		signedCount = attempt.signedCount
+		attempt.buildCount++
+		end := beginForgePhase(ctx, "block.forge.build_pass")
+		defer func() {
+			end(tracing.Unsigned("forge.build_pass", attempt.buildCount),
+				attribute.Bool("forge.empty_body", constraints.emptyBody),
+				attribute.Bool("forge.explicit_context", blockCtx != nil),
+				attribute.Bool("forge.phase.failed", retErr != nil))
+		}()
 	}
 	var (
 		block     ledger.Block
@@ -3614,6 +3737,9 @@ func (f *BlockForger) buildBlock(ctx context.Context,
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	if attempt != nil && block != nil && attempt.signedCount == signedCount {
+		recordSignedCandidate(ctx, block, len(blockCbor), time.Time{})
 	}
 	// Custom builders cannot consume the package-private immutable snapshot.
 	// Reject their output (and any default-builder output racing a callback
@@ -3736,7 +3862,7 @@ func (f *BlockForger) tipBlockOwnership(
 	// different tips, so the hash compared below is by construction the hash
 	// of the block at tip.Slot, and a tip that moves mid-cycle can no longer
 	// have one block's hash judged against another block's slot.
-	tip := f.slotClock.ChainTip()
+	tip := f.appliedTip()
 	if tip.Slot != slot || len(tip.Hash) == 0 {
 		return tipOwnershipUnknown, nil, nil
 	}
@@ -4054,9 +4180,37 @@ func (f *BlockForger) verifiedEbSlotSafe() (slot uint64) {
 // leader" for this slot, the same conservative outcome as a checker
 // that simply returns false.
 func (f *BlockForger) checkLeaderSafe(slot uint64) (isLeader bool) {
+	return f.checkLeaderSafeForAttempt(slot, nil)
+}
+
+func (f *BlockForger) checkLeaderObserved(
+	ctx context.Context,
+	slot uint64,
+) bool {
+	a := forgeAttemptFrom(ctx)
+	if a == nil {
+		return f.checkLeaderSafe(slot)
+	}
+	end := beginForgePhase(ctx, "block.forge.leader_check")
+	a.leaderChecked = true
+	a.leader = f.checkLeaderSafeForAttempt(slot, a)
+	end(
+		attribute.Bool("forge.leader", a.leader),
+		attribute.Bool("forge.checker_panic", a.checkerPanic),
+	)
+	return a.leader
+}
+
+func (f *BlockForger) checkLeaderSafeForAttempt(
+	slot uint64,
+	attempt *forgeAttempt,
+) (isLeader bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			isLeader = false
+			if attempt != nil {
+				attempt.checkerPanic = true
+			}
 			f.reportForgeCallbackPanic("selection", r)
 		}
 	}()
@@ -4441,11 +4595,8 @@ func (f *BlockForger) VRFProofForSlot(
 		return nil, nil, fmt.Errorf("slot %d exceeds int64 max", slot)
 	}
 
-	// Create VRF input: MkInputVrf(slot, epochNonce)
-	alpha, err := vrf.MkInputVrf(
-		int64(slot),
-		epochNonce,
-	) // #nosec G115 -- validated above
+	// Create VRF input from the slot and epoch nonce.
+	alpha, err := eras.VRFInputPraos(slot, epochNonce)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create VRF input: %w", err)
 	}
@@ -4677,11 +4828,14 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 				cached,
 			)
 			if !errors.Is(err, errLeiosPrebuildStale) {
-				endConsume(
-					attribute.Bool("forge.prebuilt", true),
-					attribute.Int("forge.candidates", cached.candidates),
-					attribute.Int("forge.selected", len(cached.bodies)),
-				)
+				if tracing.Enabled() {
+					endConsume(
+						attribute.Bool("forge.prebuilt", true),
+						attribute.String("forge.prebuild_result", reason),
+						attribute.Int("forge.candidates", cached.candidates),
+						attribute.Int("forge.selected", len(cached.bodies)),
+					)
+				}
 				if f.metrics != nil {
 					f.metrics.leiosPrebuildTotal.WithLabelValues(reason).Inc()
 				}
@@ -4690,7 +4844,12 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 			}
 			reason = "stale"
 		}
-		endConsume(attribute.Bool("forge.prebuilt", false))
+		if tracing.Enabled() {
+			endConsume(
+				attribute.Bool("forge.prebuilt", false),
+				attribute.String("forge.prebuild_result", reason),
+			)
+		}
 		if f.metrics != nil {
 			f.metrics.leiosPrebuildTotal.WithLabelValues(reason).Inc()
 		}

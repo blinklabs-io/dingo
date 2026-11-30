@@ -25,12 +25,58 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestLeiosPrebuildExportsNativePhases(t *testing.T) {
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	done := make(chan struct{}, 1)
+	worker := newLeiosPrebuildWorker(
+		t.Context(),
+		func(ctx context.Context, request leiosPrebuildRequest) (*preparedLeiosEndorserBlock, error) {
+			finish := beginForgePhase(ctx, "block.forge.build")
+			selectDone := beginForgePhase(ctx, "block.forge.select")
+			selectDone()
+			finish()
+			return testLeiosPrebuildResult(request), nil
+		},
+		func(string, time.Duration, error) { done <- struct{}{} },
+	)
+	t.Cleanup(worker.stop)
+	worker.request(testLeiosPrebuildRequest(10, 1))
+	testutil.RequireReceive(
+		t,
+		done,
+		testutil.AsyncWait,
+		"precompute completion",
+	)
+	spans := recorder.Ended()
+	require.Len(t, spans, 3)
+	require.Equal(t, "block.forge.build", spans[0].Name())
+	require.Equal(t, "block.forge.select", spans[1].Name())
+	require.Equal(t, "block.forge.leios.precompute", spans[2].Name())
+	require.Equal(
+		t,
+		spans[2].SpanContext().SpanID(),
+		spans[0].Parent().SpanID(),
+	)
+	require.Equal(
+		t,
+		spans[0].SpanContext().SpanID(),
+		spans[1].Parent().SpanID(),
+	)
+	for _, span := range spans {
+		require.False(t, span.StartTime().Before(spans[2].StartTime()))
+		require.False(t, span.EndTime().After(spans[2].EndTime()))
+	}
+}
 
 func testLeiosPrebuildRequest(slot uint64, parent byte) leiosPrebuildRequest {
 	return leiosPrebuildRequest{

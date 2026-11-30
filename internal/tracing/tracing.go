@@ -18,6 +18,8 @@ package tracing
 
 import (
 	"context"
+	"math"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -42,6 +44,22 @@ func Start(
 	)
 }
 
+// StartAt starts a span at a previously captured native boundary.
+func StartAt(
+	ctx context.Context,
+	name string,
+	at time.Time,
+	attrs ...attribute.KeyValue,
+) (context.Context, trace.Span) {
+	//nolint:spancheck // the caller ends the returned span
+	return otel.Tracer(Name).Start(
+		ctx,
+		name,
+		trace.WithTimestamp(at),
+		trace.WithAttributes(attrs...),
+	)
+}
+
 // End ends span, marking it failed when err is non-nil.
 func End(span trace.Span, err error) {
 	if err != nil {
@@ -51,8 +69,21 @@ func End(span trace.Span, err error) {
 	span.End()
 }
 
-// Uint64 is attribute.Int64 for an unsigned value. Slots and epochs stay far
-// below the int64 limit, so the conversion cannot overflow in practice.
+// EndAt ends a span at the captured boundary, excluding observation export work.
+func EndAt(span trace.Span, err error, at time.Time) {
+	if err != nil {
+		span.RecordError(err, trace.WithTimestamp(at))
+		span.SetStatus(codes.Error, err.Error())
+	}
+	span.End(trace.WithTimestamp(at))
+}
+
+// Uint64 is attribute.Int64 for an unsigned value. A value above the int64
+// limit is recorded as that limit, so a corrupt slot or number read back
+// from storage never wraps to a negative attribute.
 func Uint64(key string, v uint64) attribute.KeyValue {
-	return attribute.Int64(key, int64(v)) //nolint:gosec // see above
+	if v > math.MaxInt64 {
+		return attribute.Int64(key, math.MaxInt64)
+	}
+	return attribute.Int64(key, int64(v))
 }

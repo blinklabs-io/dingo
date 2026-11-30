@@ -22,7 +22,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/mempool"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -77,8 +79,21 @@ func (o *Ouroboros) localtxsubmissionServerSubmitTx(
 	ctx olocaltxsubmission.CallbackContext,
 	tx olocaltxsubmission.MsgSubmitTxTransaction,
 ) error {
+	var group *tracing.AdmissionGroup
+	if tracing.Complete() {
+		group = tracing.BeginAdmissionGroup(
+			"local-tx-submission",
+			ctx.ConnectionId.String(),
+			tracing.ProtocolSession(ctx.Context()),
+			0,
+			[]string{""},
+		)
+	}
+	defer group.Finish()
 	rawTx, ok := tx.Raw.Content.([]byte)
 	if !ok {
+		_, submission := group.Submission(context.Background(), "")
+		submission.Finish("invalid")
 		o.config.Logger.Warn(
 			fmt.Sprintf(
 				"received local-tx-submission payload with unexpected content type: %T",
@@ -93,7 +108,9 @@ func (o *Ouroboros) localtxsubmissionServerSubmitTx(
 			"local-tx-submission: unexpected transaction content type",
 		)
 	}
-	if o.mempool == nil {
+	if isNilInterface(o.chainMempool) {
+		_, submission := group.Submission(context.Background(), "")
+		submission.Finish("infrastructure")
 		return errLocalTxSubmissionMempoolUnavailable
 	}
 	// The listener starts protocols before registering the connection, so the
@@ -102,8 +119,10 @@ func (o *Ouroboros) localtxsubmissionServerSubmitTx(
 	// signal cannot be used, as it closes only after this callback returns.
 	connDone := o.localTxSubmissionConnDone(ctx.ConnectionId)
 	var protoStop <-chan struct{}
-	if ctx.Server != nil && ctx.Server.Protocol != nil {
-		protoStop = ctx.Server.StopChan()
+	if ctx.Server != nil {
+		if proto := ctx.Server.ProtocolInstance(); proto != nil {
+			protoStop = proto.StopChan()
+		}
 	}
 	valCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -118,7 +137,12 @@ func (o *Ouroboros) localtxsubmissionServerSubmitTx(
 			}
 		}()
 	}
-	err := o.mempool.AddTransaction(valCtx, uint(tx.EraId), rawTx)
+	admissionCtx, submission := group.Submission(valCtx, "")
+	err := o.admitObservedTx(
+		admissionCtx,
+		sdkchain.NewPayload(sdkchain.TxView{Type: uint(tx.EraId)}, rawTx),
+	)
+	finishTxAdmission(submission, err)
 	if err != nil {
 		o.config.Logger.Error(
 			fmt.Sprintf(

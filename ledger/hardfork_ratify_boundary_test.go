@@ -165,8 +165,9 @@ func newHardForkRatifyLiveStakeFixture(
 
 	// Live delegation state at the decisive ratio (0.6283, mark[742] in the
 	// real incident) -- no pool_stake_snapshot row exists for epoch 742 at
-	// all. ImportPool + CreateAccount + CreateUtxo is exactly how a normal
-	// block-processing run builds the stake the SNAP-point calculator reads.
+	// all. A pool, a delegated account and a live output are what a normal
+	// block-processing run builds the stake the SNAP-point calculator reads
+	// from.
 	seedLiveDelegatedStake(t, db, hfrLiveYesPool, 6_283)
 	seedLiveDelegatedStake(t, db, hfrLiveSilentPool, 3_717)
 
@@ -292,12 +293,41 @@ func seedLiveDelegatedStake(
 	poolKeyHash string,
 	amount uint64,
 ) {
+	seedLiveDelegatedStakeAtSlotWithRewardAccount(
+		t, db, poolKeyHash, amount, 74_100, false,
+	)
+}
+
+func seedLiveDelegatedStakeAtSlot(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash string,
+	amount uint64,
+	addedSlot uint64,
+) {
+	seedLiveDelegatedStakeAtSlotWithRewardAccount(
+		t, db, poolKeyHash, amount, addedSlot, true,
+	)
+}
+
+func seedLiveDelegatedStakeAtSlotWithRewardAccount(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash string,
+	amount uint64,
+	addedSlot uint64,
+	setRewardAccount bool,
+) {
 	t.Helper()
 	stakingKey := append([]byte(nil), []byte(poolKeyHash)...)
 	for len(stakingKey) < 28 {
 		stakingKey = append(stakingKey, 0)
 	}
 	stakingKey = stakingKey[:28]
+	rewardAccount := []byte(nil)
+	if setRewardAccount {
+		rewardAccount = stakingKey
+	}
 
 	require.NoError(t, fxImportPool(t, db, context.Background(), nil, &models.Pool{
 		PoolKeyHash: []byte(poolKeyHash),
@@ -306,22 +336,22 @@ func seedLiveDelegatedStake(
 		Cost:        340_000_000,
 		Margin:      &types.Rat{Rat: big.NewRat(1, 100)},
 	}, &models.PoolRegistration{
-		PoolKeyHash: []byte(poolKeyHash),
-		AddedSlot:   74_100,
-		Pledge:      1_000_000,
-		Cost:        340_000_000,
-		Margin:      &types.Rat{Rat: big.NewRat(1, 100)},
-		VrfKeyHash:  make([]byte, 32),
+		PoolKeyHash:   []byte(poolKeyHash),
+		RewardAccount: rewardAccount,
+		AddedSlot:     addedSlot,
+		Pledge:        1_000_000,
+		Cost:          340_000_000,
+		Margin:        &types.Rat{Rat: big.NewRat(1, 100)},
+		VrfKeyHash:    make([]byte, 32),
 	}))
 	require.NoError(t, seedCreateAccount(t, db, context.Background(), nil, &models.Account{
 		StakingKey: stakingKey,
 		Pool:       []byte(poolKeyHash),
-		AddedSlot:  74_100,
+		AddedSlot:  addedSlot,
 		Active:     true,
 	}))
 	txID := repeatByte(32, poolKeyHash[len(poolKeyHash)-1])
-	ls := seedLedgerOf(db)
-	require.NotNil(t, ls, "the database has no open LedgerDB set")
+	ls := seedLedgerOf(t, db)
 	seedTestStakedOutput(t, ls, txID, 0, stakingKey, amount)
 }
 

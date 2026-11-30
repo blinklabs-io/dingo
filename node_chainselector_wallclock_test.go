@@ -36,6 +36,21 @@ func TestBuildChainSelectorConfigWallClockSlot(t *testing.T) {
 	assert.Zero(t, slot)
 }
 
+func TestBuildChainSelectorConfigAppliedTipFollowsPublishedLedger(
+	t *testing.T,
+) {
+	t.Parallel()
+	n, _ := newLiveLifecycleTestNode(t, 4)
+	cfg := n.buildChainSelectorConfig(2160, true, 0)
+	require.NotNil(t, cfg.AppliedChainTip)
+	_, ok := cfg.AppliedChainTip()
+	require.True(t, ok)
+
+	n.wallClockLedger.Store(nil)
+	_, ok = cfg.AppliedChainTip()
+	require.False(t, ok)
+}
+
 func TestBuildChainSelectorConfigWiresHeaderVerificationGeneration(
 	t *testing.T,
 ) {
@@ -134,4 +149,35 @@ func TestChainSelectorWallClockFollowsLiveLedgerRebuild(t *testing.T) {
 	require.NoError(t, err)
 	_, ok = cfg.WallClockSlot()
 	assert.True(t, ok, "wall clock unavailable after the ledger was rebuilt")
+}
+
+// Restore and Truncate drop and rebuild the chain manager while the
+// selector keeps reading the applied tip.
+func TestBuildChainSelectorConfigAppliedTipSurvivesChainManagerSwap(
+	t *testing.T,
+) {
+	t.Parallel()
+	n, _ := newLiveLifecycleTestNode(t, 4)
+	cm := n.chainManager
+	cfg := n.buildChainSelectorConfig(2160, true, 0)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n.setChainManager(nil)
+			n.setChainManager(cm)
+		}
+	}()
+	for range 20000 {
+		_, _ = cfg.AppliedChainTip()
+	}
+	close(stop)
+	<-done
 }

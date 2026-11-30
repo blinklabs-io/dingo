@@ -17,12 +17,14 @@ package ouroboros
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/leiosheader"
@@ -136,6 +138,23 @@ type blockfetchSendDrainWaiter interface {
 	WaitSendQueueDrained(time.Duration) bool
 }
 
+// blockfetchPacedServer gives the gOuroboros block-fetch server the send-queue
+// wait that blockfetchServerWaitForSendDrain looks for. Server does not
+// promote the wait of its protocol instance, so without this wrapper that
+// function's type assertion fails and the sender runs ahead of the peer.
+type blockfetchPacedServer struct {
+	*blockfetch.Server
+}
+
+var _ blockfetchSendDrainWaiter = blockfetchPacedServer{}
+
+// WaitSendQueueDrained waits on the server's current protocol instance.
+func (s blockfetchPacedServer) WaitSendQueueDrained(
+	timeout time.Duration,
+) bool {
+	return s.ProtocolInstance().WaitSendQueueDrained(timeout)
+}
+
 // managedConnection is what a protocol handler may do with a connection the
 // connection manager owns: wait for its teardown and drop the transport. It
 // deliberately has no ErrorChan: the manager is the only receiver of that
@@ -156,7 +175,12 @@ type connWithDone struct {
 
 func (c connWithDone) Done() <-chan struct{} { return c.done }
 
-func (c connWithDone) Close() error { return c.conn.Close() }
+// Close waits, for a bounded time, until no callback of the connection is
+// still running. It is only used from goroutines the callbacks start, never
+// from a callback of the connection itself.
+func (c connWithDone) Close() error {
+	return connmanager.CloseOuroborosConn(context.Background(), c.conn)
+}
 
 func (c connWithDone) CloseError() error {
 	if c.closeErr == nil {
@@ -203,7 +227,7 @@ func (o *Ouroboros) blockfetchServerConnOpts() []blockfetch.BlockFetchOptionFunc
 }
 
 func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc {
-	return []blockfetch.BlockFetchOptionFunc{
+	opts := []blockfetch.BlockFetchOptionFunc{
 		// Take the raw block callback so dingo decodes the block itself. This
 		// lets the Musashi-scoped Conway-with-Leios-header decode run; the
 		// decoded callback would let gouroboros' strict Conway decode fail
@@ -228,6 +252,19 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 		blockfetch.WithBatchStartTimeout(60 * time.Second),
 		blockfetch.WithBlockTimeout(60 * time.Second),
 	}
+	if o.config.RequestWriteRecorder != nil {
+		opts = append(
+			opts,
+			blockfetch.WithWriteRecorder(o.config.RequestWriteRecorder),
+		)
+	}
+	if o.config.BodyReceiveRecorder != nil {
+		opts = append(
+			opts,
+			blockfetch.WithReceiveRecorder(o.config.BodyReceiveRecorder),
+		)
+	}
+	return opts
 }
 
 // decodeBlockfetchBlock decodes a fetched block, choosing the decoder by block
@@ -299,6 +336,49 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 	// The block's trace is only known once it has decoded, so the span is
 	// started afterwards and backdated to cover the decode.
 	received := time.Now()
+	var decodeSpan trace.Span
+	var observationAttrs []attribute.KeyValue
+	decodeOutcome := o.recordBlockDecodeCacheOutcome
+	if tracing.Complete() {
+		var writeSession uint64
+		if ctx.Client != nil {
+			writeSession = ctx.Client.WriteObservationSession()
+		}
+		if writeSession == 0 || ctx.RequestId == 0 ||
+			ctx.ReceiveObservationID == 0 ||
+			ctx.ReceivedAt.IsZero() {
+			tracing.MarkIncomplete()
+		}
+		observationAttrs = []attribute.KeyValue{
+			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
+			tracing.Unsigned("peer.session", writeSession),
+			tracing.Unsigned(
+				"protocol.session",
+				tracing.ProtocolSession(ctx.Context()),
+			),
+			tracing.Unsigned("request.id", ctx.RequestId),
+			tracing.Unsigned("receive.id", ctx.ReceiveObservationID),
+			attribute.Int("block.size", len(blockData)),
+			tracing.Unsigned("block.type", uint64(blockType)),
+		}
+		_, decodeSpan = tracing.StartAt(
+			context.Background(),
+			"block.body.decode",
+			received,
+			observationAttrs...)
+		if !ctx.ReceivedAt.IsZero() {
+			decodeSpan.AddEvent(
+				"body.raw_received",
+				trace.WithTimestamp(ctx.ReceivedAt),
+			)
+		}
+		decodeSpan.AddEvent("consumer.entered", trace.WithTimestamp(received))
+		span := decodeSpan
+		decodeOutcome = func(decoded bool) {
+			span.SetAttributes(attribute.Bool("decode.executed", decoded))
+			o.recordBlockDecodeCacheOutcome(decoded)
+		}
+	}
 	key := hashDecodeInput(blockType, blockData)
 	cacheBytes := decodeCacheChargeForRaw(len(blockData))
 	if !hasCborArrayEnvelope(blockData) {
@@ -320,8 +400,36 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 			// Wrapped with the block type below.
 			return block, err
 		},
-		o.recordBlockDecodeCacheOutcome,
+		decodeOutcome,
 	)
+	if decodeSpan != nil {
+		decodedAt := time.Now()
+		if err == nil && block != nil {
+			decodeSpan.SetAttributes(
+				attribute.String(
+					"block.hash",
+					hex.EncodeToString(block.Hash().Bytes()),
+				),
+			)
+		}
+		decodeErr := err
+		if block == nil && decodeErr == nil {
+			decodeErr = errors.New("decoded nil block with no error")
+		}
+		tracing.EndAt(
+			decodeSpan,
+			decodeErr,
+			received.Add(decodedAt.Sub(received)),
+		)
+		if decodeErr == nil && block != nil {
+			tracing.ObserveHeader(
+				context.Background(),
+				"block.body.decoded",
+				block,
+				decodedAt,
+				observationAttrs...)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf(
 			"decode block-fetch block (block type %d): %w",
@@ -370,7 +478,15 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 	ctx blockfetch.CallbackContext,
 	start ocommon.Point,
 	end ocommon.Point,
-) error {
+) (retErr error) {
+	observation := observeServedRange(ctx, start, end)
+	if observation != nil {
+		defer func() {
+			if !observation.handedOff {
+				observation.finish(retErr)
+			}
+		}()
+	}
 	o.recordServedActivity(ctx.ConnectionId)
 	// Validate that start is not after end
 	if start.Slot > end.Slot {
@@ -512,7 +628,7 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 			return nil
 		}
 	}
-	appliedTip := o.ledgerState.Tip()
+	appliedTip := o.ledgerTip()
 	tipIter, tipErr := o.ledgerState.GetChainFromPoint(appliedTip.Point, true)
 	if tipErr == nil {
 		tipIter.Cancel()
@@ -547,7 +663,7 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 		return nil
 	}
 	maxBlocks := maxBlockFetchBlocksForSecurityParam(
-		o.ledgerState.SecurityParam(),
+		o.ledgerSecurityParam(),
 	)
 	// maxBlockFetchBlocksForSecurityParam never returns negative.
 	maxBlocksU64 := uint64(maxBlocks) // #nosec G115
@@ -600,6 +716,9 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 	// Start async process to send requested block range. The goroutine owns
 	// the reservation from here on.
 	handedOff = true
+	if observation != nil {
+		observation.handedOff = true
+	}
 	go func() {
 		defer release()
 		rawConn, connDone := o.connManager.GetConnectionWithDone(
@@ -607,6 +726,10 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 		)
 		if rawConn == nil {
 			chainIter.Cancel()
+			if observation != nil {
+				observation.outcome = "connection_closed"
+				observation.finish(nil)
+			}
 			return
 		}
 		conn := connWithDone{conn: rawConn, done: connDone}
@@ -615,9 +738,10 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 			start,
 			end,
 			chainIter,
-			ctx.Server,
+			blockfetchPacedServer{Server: ctx.Server},
 			conn,
 			maxBlocks,
+			observation,
 		)
 		if err != nil {
 			o.reportBlockfetchServerAsyncError(
@@ -711,7 +835,15 @@ func (o *Ouroboros) blockfetchServerSendBatch(
 	server blockfetchBatchServer,
 	conn managedConnection,
 	maxBlocks int,
-) error {
+	observations ...*servedRangeObservation,
+) (retErr error) {
+	var observation *servedRangeObservation
+	if len(observations) > 0 {
+		observation = observations[0]
+	}
+	if observation != nil {
+		defer func() { observation.finish(retErr) }()
+	}
 	defer chainIter.Cancel()
 	if err := server.StartBatch(); err != nil {
 		o.config.Logger.Error(
@@ -738,6 +870,9 @@ Loop:
 	for {
 		select {
 		case <-conn.Done():
+			if observation != nil {
+				observation.outcome = "connection_closed"
+			}
 			return nil
 		default:
 			next, iterErr := chainIter.Next(false)
@@ -810,10 +945,15 @@ Loop:
 				return errBlockfetchRangeExceededMaxBlocks
 			}
 			blockBytes := next.Block.Cbor
+			var sendSpan trace.Span
+			if observation != nil {
+				sendSpan = observation.beginBody(next.Block)
+			}
 			err := server.Block(
 				next.Block.Type,
 				blockBytes,
 			)
+			endSend(sendSpan, err)
 			if err != nil {
 				// After StartBatch(), the only safe recovery for a
 				// failed stream is to drop the transport.
@@ -834,6 +974,10 @@ Loop:
 			}
 			if o.blockfetchMetrics != nil {
 				o.blockfetchMetrics.servedBlockCount.Inc()
+			}
+			if observation != nil {
+				observation.sent++
+				observation.reached = reachedEnd
 			}
 			if err := o.blockfetchServerWaitForSendDrain(
 				connectionID,
@@ -867,6 +1011,9 @@ Loop:
 			"failed to send BatchDone after StartBatch",
 		)
 		return fmt.Errorf("blockfetch BatchDone failed: %w", err)
+	}
+	if observation != nil {
+		observation.batchDone = true
 	}
 	return nil
 }
@@ -976,7 +1123,13 @@ func (o *Ouroboros) blockfetchRecordNoBlocksAndMaybeClose(
 	if conn == nil {
 		return
 	}
-	o.closeBlockfetchConnection(conn, connId.String(), closeReason)
+	// This runs inside the connection's blockfetch callback, so only begin
+	// the shutdown: waiting for the callback here would wait for ourselves.
+	o.closeBlockfetchConnection(
+		connmanager.OuroborosCloser{Conn: conn, Begin: true},
+		connId.String(),
+		closeReason,
+	)
 }
 
 // blockfetchRecordNoBlocks increments the failed-lookup counter for connId and

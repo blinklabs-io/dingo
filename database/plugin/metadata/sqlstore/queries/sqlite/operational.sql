@@ -49,6 +49,34 @@ ON CONFLICT (sync_key) DO UPDATE SET value = excluded.value;
 DELETE FROM sync_state
 WHERE sync_key = ?;
 
+-- name: GetUtxoOffset :one
+SELECT data
+FROM utxo_offset
+WHERE tx_id = ? AND output_idx = ?;
+
+-- name: SetUtxoOffset :exec
+INSERT INTO utxo_offset (tx_id, output_idx, data)
+VALUES (?, ?, ?)
+ON CONFLICT (tx_id, output_idx) DO UPDATE SET data = excluded.data;
+
+-- name: DeleteUtxoOffset :exec
+DELETE FROM utxo_offset
+WHERE tx_id = ? AND output_idx = ?;
+
+-- name: GetTransactionOffset :one
+SELECT data
+FROM transaction_offset
+WHERE hash = ?;
+
+-- name: SetTransactionOffset :exec
+INSERT INTO transaction_offset (hash, data)
+VALUES (?, ?)
+ON CONFLICT (hash) DO UPDATE SET data = excluded.data;
+
+-- name: DeleteTransactionOffset :exec
+DELETE FROM transaction_offset
+WHERE hash = ?;
+
 -- name: GetEpoch :one
 SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
        last_epoch_block_nonce, era_id, slot_length, length_in_slots
@@ -206,16 +234,6 @@ ON CONFLICT (slot) DO UPDATE SET
 -- name: DeleteNetworkDonationsAfterSlot :exec
 DELETE FROM network_donation
 WHERE slot > ?;
-
--- name: GetImportCheckpoint :one
-SELECT id, import_key, phase
-FROM import_checkpoint
-WHERE import_key = ?;
-
--- name: SetImportCheckpoint :exec
-INSERT INTO import_checkpoint (import_key, phase)
-VALUES (?, ?)
-ON CONFLICT (import_key) DO UPDATE SET phase = excluded.phase;
 
 -- name: GetBackfillCheckpoint :one
 SELECT id, phase, last_slot, last_index_id, last_block_hash,
@@ -693,9 +711,6 @@ DELETE FROM reward_account_output WHERE captured_slot > ?;
 
 -- name: DeleteRewardStakeInputsBeforeEpoch :exec
 DELETE FROM reward_stake_input WHERE epoch < ?;
-
--- name: DeleteRewardAccountOutputsBeforeEpoch :exec
-DELETE FROM reward_account_output WHERE epoch < ?;
 
 -- name: CreateMidnightAssetCreate :one
 INSERT INTO midnight_asset_creates (
@@ -1178,10 +1193,11 @@ JOIN registration_drep r
 WHERE d.active = TRUE;
 
 -- name: GetTransactionByHash :one
-SELECT t.hash, a.block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
+SELECT t.hash, b.hash AS block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
        a.collateral_fee, a.ttl, a.block_index, a.valid
 FROM "transaction" AS t
 JOIN applied_transaction AS a ON a.tx_id = t.id
+LEFT JOIN block_identity AS b ON b.id = a.block_id
 WHERE t.hash = ?;
 
 -- name: GetTransactionSlotByHash :one
@@ -1203,11 +1219,12 @@ JOIN applied_transaction AS a ON a.tx_id = t.id
 WHERE t.hash = ?;
 
 -- name: GetTransactionsByBlockHash :many
-SELECT t.hash, a.block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
+SELECT t.hash, b.hash AS block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
        a.collateral_fee, a.ttl, a.block_index, a.valid
-FROM applied_transaction AS a
+FROM block_identity AS b
+JOIN applied_transaction AS a ON a.block_id = b.id
 JOIN "transaction" AS t ON t.id = a.tx_id
-WHERE a.block_hash = ?
+WHERE b.hash = ?
 ORDER BY a.block_index ASC;
 
 -- name: SumTransactionFeesInSlotRange :many

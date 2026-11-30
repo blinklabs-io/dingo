@@ -47,6 +47,8 @@ import (
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/settingsresolve"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -747,7 +749,7 @@ func requireMigratedNodeMatchesFresh(
 	// before anything opens the consensus store, and the node then moves the
 	// UTxO set and the ledger state into the LedgerDB and the blocks into the
 	// ImmutableDB.
-	require.NoError(t, MigrateToSplit(
+	require.NoError(t, MigrateToIndexerDB(
 		t.Context(), parityConfig(legacyDir),
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	))
@@ -770,14 +772,38 @@ func requireMigratedNodeMatchesFresh(
 	)
 
 	// The migrated directory is left as a node writes one: the ledger and
-	// the live UTxO set at the tip, and every graduated ledger-state family
-	// drained from the metadata store.
+	// the live UTxO set at the tip.
 	tipHash, err := hex.DecodeString(ids.latestHash)
 	require.NoError(t, err)
 	migrated.stop()
 	requireLoadedStorage(
 		t, legacyDir, ocommon.NewPoint(ids.latestSlot, tipHash),
 	)
+
+	// The migrated node applied no block of its own, so the LedgerDB's
+	// transaction index holds exactly the released version's applied
+	// transactions, less the genesis transactions whose only output was a
+	// zero-coin Byron output: the start removes those from both stores
+	// before the index is built.
+	repaired, err := sql.Open("sqlite", "file:"+filepath.Join(
+		legacyDir, internalplugins.IndexerDirName, "metadata.sqlite",
+	)+"?mode=ro")
+	require.NoError(t, err)
+	applied := rowCount(t, repaired, "applied_transaction")
+	require.NoError(t, repaired.Close())
+	require.NotZero(t, applied)
+	set, err := utxoset.Open(utxoset.Config{
+		Dir:    utxoset.DirFor(legacyDir),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, set.Close()) }()
+	indexed := 0
+	require.NoError(t, set.EachTxIndexEntry(func(ledger.TxIndexEntry) error {
+		indexed++
+		return nil
+	}))
+	require.Equal(t, applied, indexed)
 }
 
 // requireNodesServeTheSame starts a node over freshDir and one over
@@ -1210,33 +1236,4 @@ func TestStartupRefusesAReleasedInterruptedBackfillUntouched(t *testing.T) {
 		`SELECT value FROM sync_state WHERE sync_key='sync_status'`,
 	).Scan(&status))
 	require.Equal(t, "backfill", status)
-}
-
-func TestParityListenersKeepPortsReservedUntilHandoff(t *testing.T) {
-	t.Parallel()
-	ports, listen := parityListeners(t)
-	for name, port := range ports {
-		t.Run(name, func(t *testing.T) {
-			address := net.JoinHostPort(
-				"127.0.0.1",
-				strconv.FormatUint(uint64(port), 10),
-			)
-			intruder, err := net.Listen("tcp", address)
-			if intruder != nil {
-				_ = intruder.Close()
-			}
-			if err == nil {
-				t.Fatal("API socket was released before handoff")
-			}
-			listener, err := listen("tcp", address)
-			require.NoError(t, err)
-			require.Equal(t, address, listener.Addr().String())
-			_, err = listen("tcp", address)
-			require.Error(t, err, "the same socket cannot be transferred twice")
-			require.NoError(t, listener.Close())
-			replacement, err := net.Listen("tcp", address)
-			require.NoError(t, err)
-			require.NoError(t, replacement.Close())
-		})
-	}
 }

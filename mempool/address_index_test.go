@@ -658,7 +658,7 @@ func TestAddressIndexExpiryPrunesDescendants(t *testing.T) {
 		f.m.Lock()
 		f.m.txByHash[f.parent].LastSeen = time.Now().Add(-2 * time.Hour)
 		f.m.Unlock()
-		f.m.removeExpiredTransactions()
+		f.m.removeExpiredTransactions(t.Context())
 		require.Empty(t, f.hashesFor(f.addrA))
 		require.Empty(t, f.hashesFor(f.addrB))
 		require.Empty(t, f.hashesFor(f.funder))
@@ -851,6 +851,7 @@ func (v *sessionConnValidator) WithResolvingTxValidationSession(
 		func() bool,
 		func(func() error) (bool, error),
 		func([]models.UtxoId) ([]models.Utxo, error),
+		func([]byte) (bool, error),
 	) error,
 ) error {
 	validate, resolve, done := v.open()
@@ -860,6 +861,7 @@ func (v *sessionConnValidator) WithResolvingTxValidationSession(
 		func() bool { return true },
 		func(commit func() error) (bool, error) { return true, commit() },
 		resolve,
+		func([]byte) (bool, error) { return false, nil },
 	)
 }
 

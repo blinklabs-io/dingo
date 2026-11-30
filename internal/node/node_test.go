@@ -25,7 +25,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
@@ -709,24 +708,6 @@ func TestMetricsServerUsesDedicatedBindAddress(t *testing.T) {
 	}
 }
 
-// TestMetricsServerIgnoresLegacyAuthToken proves a configured, now-ignored
-// MetricsAuthToken does not gate /metrics: an anonymous request succeeds.
-func TestMetricsServerIgnoresLegacyAuthToken(t *testing.T) {
-	t.Parallel()
-
-	srv := newMetricsServer(&config.Config{
-		MetricsPort:      12798,
-		MetricsAuthToken: "legacy-secret",
-	})
-	require.NotNil(t, srv)
-	rec := httptest.NewRecorder()
-	srv.Handler.ServeHTTP(
-		rec,
-		httptest.NewRequest(http.MethodGet, "/metrics", nil),
-	)
-	require.Equal(t, http.StatusOK, rec.Code)
-}
-
 func TestMetricsServerDisabledByZeroPort(t *testing.T) {
 	t.Parallel()
 
@@ -1007,6 +988,38 @@ func TestBuildDingoConfigWiresBarkEventNodeID(t *testing.T) {
 	)
 	if got := built.BarkEventNodeID(); got != "relay-eu-1" {
 		t.Fatalf("expected Bark event node ID to flow through, got %q", got)
+	}
+}
+
+// TestBuildDingoConfigWiresBarkEventSources pins that sources loaded from
+// YAML reach the node; without them the node silently follows nothing.
+func TestBuildDingoConfigWiresBarkEventSources(t *testing.T) {
+	t.Parallel()
+
+	want := []config.BarkEventSource{{
+		Name:       "upstream",
+		URL:        "http://upstream:9090",
+		EventTypes: []string{"chain.update"},
+	}}
+	cfg := &config.Config{BarkEventSources: want}
+
+	built := buildDingoConfig(
+		cfg,
+		slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+		nil,
+		nil,
+		false,
+		dingo.StorageModeCore,
+		30*time.Second,
+		chainsync.DefaultStallTimeout,
+		chainsync.HeaderSyncStrategyPrimary,
+	)
+
+	got := built.BarkEventSources()
+	if len(got) != 1 || got[0].Name != want[0].Name ||
+		got[0].URL != want[0].URL ||
+		!slices.Equal(got[0].EventTypes, want[0].EventTypes) {
+		t.Fatalf("expected Bark event sources to flow through, got %+v", got)
 	}
 }
 

@@ -53,6 +53,13 @@ type NodeControl struct {
 func NewNodeControl(
 	logf func(format string, args ...any),
 ) (*NodeControl, error) {
+	return newNodeControl(context.Background(), logf)
+}
+
+func newNodeControl(
+	parent context.Context,
+	logf func(string, ...any),
+) (*NodeControl, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -80,7 +87,7 @@ func NewNodeControl(
 			composeFile, err,
 		)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	if _, err := runCompose(
 		ctx, composeFile, composeProject, "version",
