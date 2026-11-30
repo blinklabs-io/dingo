@@ -917,11 +917,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 		circulating = total - treasury - locked
 	}
 
-	activeStakeEpoch := uint64(0)
-	currentEpoch := a.ledgerState.CurrentEpoch()
-	if currentEpoch >= 2 {
-		activeStakeEpoch = currentEpoch - 2
-	}
+	activeStakeEpoch := activeStakeLabel(a.ledgerState.CurrentEpoch())
 	activeStake, err := meta.GetTotalActiveStake(
 		activeStakeEpoch,
 		"mark",
@@ -2238,11 +2234,7 @@ func (a *NodeAdapter) PoolsExtended(
 	}
 
 	activeStakeByPool := make(map[string]uint64, len(poolKeyHashes))
-	currentEpoch := a.ledgerState.CurrentEpoch()
-	activeStakeEpoch := uint64(0)
-	if currentEpoch >= 2 {
-		activeStakeEpoch = currentEpoch - 2
-	}
+	activeStakeEpoch := activeStakeLabel(a.ledgerState.CurrentEpoch())
 	snapshots, err := db.Metadata().GetPoolStakeSnapshotsForPools(
 		activeStakeEpoch,
 		"mark",
