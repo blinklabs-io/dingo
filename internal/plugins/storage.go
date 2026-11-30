@@ -282,6 +282,7 @@ func ResolveIndexerMetadata(
 			PromRegistry:        deps.PromRegistry,
 			TracingEnabled:      deps.TracingEnabled,
 			GenesisStakingEmpty: deps.GenesisStakingEmpty,
+			StatementGuard:      deps.StatementGuard,
 		},
 	)
 	if err != nil {

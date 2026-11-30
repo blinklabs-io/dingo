@@ -192,6 +192,52 @@ func TestDerivedFactsEqualTheLedgers(t *testing.T) {
 	requireGoldenFacts(t, raw)
 }
 
+// missingProbe records how many manifest indexes were missing at each
+// IndexBlocks call.
+type missingProbe struct {
+	*Backfill
+	idx     *database.Database
+	missing []int
+}
+
+func (p *missingProbe) IndexBlocks(
+	ctx context.Context,
+	txn *database.Txn,
+	blocks []models.Block,
+) error {
+	names, err := p.idx.Metadata().(metadata.MissingDeferredIndexLister).
+		MissingDeferredIndexes()
+	if err != nil {
+		return err
+	}
+	p.missing = append(p.missing, len(names))
+	return p.Backfill.IndexBlocks(ctx, txn, blocks)
+}
+
+// Replaying the chain with the deferred indexes dropped derives the same facts
+// as the ledger computed, the early batches run without the manifest, and the
+// rebuild restores it before the replay ends.
+func TestDerivedFactsEqualTheLedgersWithDeferredIndexes(t *testing.T) {
+	t.Parallel()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	idx, raw := newEquivalenceIndexer(t, consensus)
+	store, bf, d := deriveParts(t, idx)
+	probe := &missingProbe{Backfill: bf, idx: idx}
+	w := deriveWriterOver(
+		store, indexer.NewDatabaseSource(consensus), probe, bf, d, 700,
+	).WithDeferredIndexes(4000, 3000)
+	require.NoError(t, w.CatchUp(context.Background()))
+
+	require.NotEmpty(t, probe.missing)
+	require.NotZero(t, probe.missing[0], "the first batch runs with the manifest dropped")
+	require.Zero(t, probe.missing[len(probe.missing)-1], "the last batch runs indexed")
+	names, err := idx.Metadata().(metadata.MissingDeferredIndexLister).
+		MissingDeferredIndexes()
+	require.NoError(t, err)
+	require.Empty(t, names)
+	requireGoldenFacts(t, raw)
+}
+
 // pointAt is the last canonical block at or below the given fraction of the
 // chain's last slot.
 func pointAt(

@@ -140,6 +140,15 @@ type Writer struct {
 	// consecutive passes that failed with the same error, zero on success.
 	failures   func(int)
 	afterBatch func(indexerdb.Tip) // test seam: called after each committed batch
+
+	// deferDropLag and deferRebuildLag are the lag thresholds, in blocks, of
+	// the deferred-index cycle; see WithDeferredIndexes.
+	deferDropLag    uint64
+	deferRebuildLag uint64
+	// deferring is whether the cycle is open, read once from the durable
+	// marker and kept in step with it afterwards.
+	deferring    bool
+	deferringSet bool
 }
 
 // NewWriter builds a writer. batchBlocks <= 0 selects DefaultBatchBlocks.
@@ -164,6 +173,9 @@ func NewWriter(
 		batch:  batchBlocks,
 		limit:  batchBlocks,
 		wake:   make(chan struct{}, 1),
+
+		deferDropLag:    DefaultDeferIndexLagBlocks,
+		deferRebuildLag: DefaultRebuildIndexLagBlocks,
 	}
 	return w
 }
@@ -386,6 +398,9 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	target, err := w.src.LedgerTip(ctx)
 	if err != nil {
 		return false, fmt.Errorf("read ledger tip: %w", err)
+	}
+	if err := w.manageDeferredIndexes(ctx, tip, target); err != nil {
+		return false, err
 	}
 	if !tip.IsZero() &&
 		(bytes.Equal(tip.Hash, target.Point.Hash) ||
