@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"time"
 
 	dingo "github.com/blinklabs-io/dingo"
@@ -106,12 +107,7 @@ func hasNonContextError(err error) bool {
 		Unwrap() []error
 	}
 	if joined, ok := err.(multiUnwrapper); ok {
-		for _, child := range joined.Unwrap() {
-			if hasNonContextError(child) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(joined.Unwrap(), hasNonContextError)
 	}
 	type unwrapper interface {
 		Unwrap() error
