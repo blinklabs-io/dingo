@@ -260,14 +260,15 @@ func TestFetchBlockAssetsAreCanonical(t *testing.T) {
 func TestFollowTipApplyAssetsAreCanonical(t *testing.T) {
 	t.Parallel()
 	block := orderTestBlock(t)
-	srv := newFollowTipTimestampServer(&followTipTimestampLedger{
+	stub := &followTipTimestampLedger{
 		tip: ochainsync.Tip{Point: ocommon.NewPoint(200, []byte{0xaa})},
-	})
+	}
+	srv := newFollowTipTimestampServer(stub)
 	for range 10 {
 		resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 			Point: ocommon.NewPoint(block.Slot, make([]byte, 32)),
 			Block: block,
-		})
+		}, stub.tip)
 		require.NoError(t, err)
 		apply, ok := resp.GetAction().(*sync.FollowTipResponse_Apply)
 		require.True(t, ok)
