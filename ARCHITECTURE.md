@@ -155,9 +155,10 @@ sequenceDiagram
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than
-classified as an invalid peer header. State changes can invalidate a cached
-verdict, so retained candidates must be checked against the relevant ledger
-generation before they are relied on again.
+classified as an invalid peer header. A change to any of those inputs
+invalidates a cached verdict, so retained candidates must be checked against
+the current verification context before they are relied on again; a tip that
+only moves, including by rollback, leaves the context and its verdicts intact.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
