@@ -4771,7 +4771,9 @@ first `DROP`, and the rebuild clears it only after every entry exists. The
 writer reads the marker once at its first pass, so a restart inside the cycle
 continues the replay with the indexes dropped and rebuilds at the same lag
 threshold, a restart after the replay but before the rebuild finished rebuilds
-on its first pass, and a restart outside the cycle does neither. A pass that
+on its first pass, and a restart outside the cycle does neither. A resumed
+cycle first recreates any retained index a prior binary had dropped, so the
+replay never runs without them. A pass that
 starts within the drop lag, as at the tip, never drops. A rollback during the
 cycle runs its range deletes without the indexes. While the marker is set,
 `Store.Ready` is false for current-state and history endpoints alike.
