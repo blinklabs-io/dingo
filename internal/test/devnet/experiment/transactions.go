@@ -430,6 +430,24 @@ func (a *TransactionAccounting) HasHeader(node, hash string) bool {
 	return a.node(node).blocks[hash] != nil
 }
 
+// IsCanonical tests full ancestry at the observer's retained point. A missing
+// ancestry record is an error, rather than proof that a block was superseded.
+func (a *TransactionAccounting) IsCanonical(node, hash string) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := a.node(node)
+	if n.blocks[hash] == nil {
+		return false, errors.New(
+			"canonical membership lacks an observed header",
+		)
+	}
+	chain, err := ancestry(n, n.tip)
+	if err != nil {
+		return false, err
+	}
+	return chain[hash], nil
+}
+
 // VerifyAppliedHeader joins a ledger query to the independently observed header.
 func (a *TransactionAccounting) VerifyAppliedHeader(
 	node, hash string,

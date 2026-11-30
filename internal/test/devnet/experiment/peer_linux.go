@@ -43,11 +43,11 @@ type PeerRecord struct {
 	Complete       *bool     `json:"recording_complete"`
 	Error          string    `json:"error"`
 	Stats          *struct {
-		Produced  uint64 `json:"produced"`
-		Delivered uint64 `json:"delivered"`
-		Dropped   uint64 `json:"dropped"`
-		Discarded uint64 `json:"discarded"`
-		Finalized bool   `json:"finalized"`
+		Produced  *uint64 `json:"produced"`
+		Delivered *uint64 `json:"delivered"`
+		Dropped   *uint64 `json:"dropped"`
+		Discarded *uint64 `json:"discarded"`
+		Finalized bool    `json:"finalized"`
 	} `json:"stats"`
 	TransactionRefs []struct {
 		Era  uint16 `json:"era"`
@@ -89,6 +89,7 @@ type ExternalPeer struct {
 	sequences map[string]uint64
 	finals    map[string]bool
 	final     bool
+	start     time.Time
 	err       error
 	closeOnce sync.Once
 	closeErr  error
@@ -96,6 +97,7 @@ type ExternalPeer struct {
 
 // StartPeer uses the existing executable's benchmark subcommand and protocol.
 func StartPeer(
+	ctx context.Context,
 	plan PeerPlan,
 	directory string,
 	j *Journal,
@@ -164,6 +166,7 @@ func StartPeer(
 	}
 	p.control = write
 	proc, err := StartProcess(
+		ctx,
 		plan.Process,
 		directory,
 		j,
@@ -227,18 +230,20 @@ func (p *ExternalPeer) accept(r PeerRecord, roles map[string]PeerRole) error {
 		}
 		p.prepared = true
 	case "ready":
-		if roles[r.Role].ID == "" || p.ready[r.Role] != "" || r.Endpoint == "" {
+		if roles[r.Role].ID == "" || p.ready[r.Role] != "" ||
+			r.Endpoint != roles[r.Role].Endpoint {
 			return errors.New("unexpected or duplicate external ready role")
 		}
 		p.ready[r.Role] = r.Endpoint
 	case "source_final":
 		s := r.Stats
 		if roles[r.Role].ID == "" || p.finals[r.Role] || s == nil ||
+			s.Produced == nil || s.Delivered == nil || s.Dropped == nil || s.Discarded == nil ||
 			!s.Finalized ||
-			s.Produced != s.Delivered ||
-			s.Dropped != 0 ||
-			s.Discarded != 0 ||
-			s.Delivered != p.sequences[r.Role] {
+			*s.Produced != *s.Delivered ||
+			*s.Dropped != 0 ||
+			*s.Discarded != 0 ||
+			*s.Delivered != p.sequences[r.Role] {
 			return errors.New("external peer source finalization is incomplete")
 		}
 		p.finals[r.Role] = true
@@ -295,8 +300,14 @@ func (p *ExternalPeer) Start(at time.Time) error {
 	if !p.prepared || len(p.ready) != len(p.plan.Roles) {
 		return errors.New("external peer not ready")
 	}
-	return json.NewEncoder(p.control).
-		Encode(map[string]any{"version": 1, "kind": "start", "run": p.plan.Run, "start": at.UTC()})
+	if !p.start.IsZero() || at.IsZero() || !at.After(time.Now()) {
+		return errors.New("external peer requires one future start")
+	}
+	if err := json.NewEncoder(p.control).Encode(map[string]any{"version": 1, "kind": "start", "run": p.plan.Run, "start": at.UTC()}); err != nil {
+		return err
+	}
+	p.start = at
+	return nil
 }
 
 // Finish waits for a normal full-duration completion and every source footer.
@@ -305,6 +316,17 @@ func (p *ExternalPeer) Finish(ctx context.Context) error {
 	err = errors.Join(err, p.closeInput())
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.start.IsZero() ||
+		p.Process.exitedAt.Before(
+			p.start.Add(time.Duration(p.plan.DurationNS)),
+		) {
+		err = errors.Join(
+			err,
+			errors.New(
+				"external peer exited before its declared offer window ended",
+			),
+		)
+	}
 	if !p.prepared || !p.final || len(p.finals) != len(p.plan.Roles) {
 		err = errors.Join(err, errors.New("external peer missing finalization"))
 	}

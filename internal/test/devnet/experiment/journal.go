@@ -31,6 +31,7 @@ import (
 	"os"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Record retains collector order separately from source order and occurrence.
@@ -105,8 +106,11 @@ func (j *Journal) Append(
 	if j.closed {
 		return errors.New("journal already finalized")
 	}
-	if source == "" || kind == "" || kind == "journal.final" {
-		return errors.New("invalid source or reserved record kind")
+	if source == "" || kind == "" || kind == "journal.final" ||
+		!utf8.ValidString(source) ||
+		!utf8.ValidString(kind) {
+		j.err = errors.New("invalid source or reserved record kind")
+		return j.err
 	}
 	payload, err := json.Marshal(data)
 	if err != nil {
@@ -192,6 +196,7 @@ func (j *Journal) Err() error { j.mu.Lock(); defer j.mu.Unlock(); return j.err }
 // ReadJournal verifies framing, order, digest and finalization before accepting
 // a recording. visit can stream records into a reducer without retaining them.
 // Any partial effects of visit must be discarded if this function fails.
+// Filesystem trial acceptance additionally requires ReadCompletedTrial.
 func ReadJournal(in io.Reader, visit func(Record) error) error {
 	reader := bufio.NewReader(in)
 	digest := sha256.New()

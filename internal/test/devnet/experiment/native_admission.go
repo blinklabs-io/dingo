@@ -36,16 +36,12 @@ func NativeAdmissions(raw []byte) ([]AdmissionFact, error) {
 	}
 	var facts []AdmissionFact
 	for _, row := range rows {
-		var span nativeSpan
-		if err := json.Unmarshal(row, &span); err != nil {
+		span, attrs, err := decodeNativeSpan(row)
+		if err != nil {
 			return nil, err
 		}
-		if span.Name != "tx.admission.submission" {
+		if span == nil || span.Name != "tx.admission.submission" {
 			continue
-		}
-		attrs := make(map[string]json.RawMessage, len(span.Attributes))
-		for _, a := range span.Attributes {
-			attrs[a.Key] = a.Value.Value
 		}
 		var v AdmissionFact
 		if err := json.Unmarshal(attrs["observation.source"], &v.Source); err != nil {

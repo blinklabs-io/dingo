@@ -190,10 +190,13 @@ func (r *networkActions) run(ctx context.Context, start time.Time) error {
 		if err := r.journal.Append(a.Node, 0, "action.start", began, map[string]any{"action": a, "scheduled": scheduled.UTC(), "lateness_ns": began.Sub(scheduled).Nanoseconds()}); err != nil {
 			return err
 		}
-		actionCtx, cancel := context.WithTimeout(
-			ctx,
-			time.Duration(a.TimeoutNS),
-		)
+		deadline := began.Add(time.Duration(a.TimeoutNS))
+		if end := start.Add(time.Duration(r.plan.MeasurementNS)); end.Before(
+			deadline,
+		) {
+			deadline = end
+		}
+		actionCtx, cancel := context.WithDeadline(ctx, deadline)
 		err := r.execute(actionCtx, a, began.Sub(scheduled))
 		cancel()
 		ended := time.Now()
@@ -261,7 +264,7 @@ func (r *networkActions) execute(
 	if err != nil {
 		return err
 	}
-	if err = errors.Join(process.Alive(), process.VerifyState(), process.VerifyEndpoint(u.Host)); err != nil {
+	if err = errors.Join(process.Alive(), process.VerifyState(), process.VerifyEndpoint(ctx, u.Host)); err != nil {
 		return err
 	}
 	var node ExperimentNode
@@ -350,7 +353,7 @@ func (r *networkActions) execute(
 		if !ok {
 			return errors.New("snapshot was not verified")
 		}
-		generation, err := r.bodies.BeginDisruption(a.Node)
+		generation, err := r.bodies.BeginDisruption(ctx, a.Node)
 		if err != nil {
 			return err
 		}
@@ -370,7 +373,7 @@ func (r *networkActions) execute(
 		if err = r.comparePoint(ctx, node, snapshot.manifest); err != nil {
 			return err
 		}
-		if err = errors.Join(process.Alive(), process.VerifyState(), process.VerifyEndpoint(node.Endpoint.Address), process.VerifyEndpoint(node.NtC)); err != nil {
+		if err = errors.Join(process.Alive(), process.VerifyState(), process.VerifyEndpoint(ctx, node.Endpoint.Address), process.VerifyEndpoint(ctx, node.NtC)); err != nil {
 			return err
 		}
 		return r.bodies.EndDisruption(a.Node, generation)
@@ -379,7 +382,7 @@ func (r *networkActions) execute(
 		if len(old) == 0 {
 			return errors.New("restart lacks a native source lifetime")
 		}
-		generation, err := r.bodies.BeginDisruption(a.Node)
+		generation, err := r.bodies.BeginDisruption(ctx, a.Node)
 		if err != nil {
 			return err
 		}
@@ -419,7 +422,7 @@ func (r *networkActions) execute(
 					if err = r.record(a.Node, "restart.ready", status.Msg); err != nil {
 						return err
 					}
-					if err = errors.Join(process.VerifyState(), process.VerifyEndpoint(node.Endpoint.Address), process.VerifyEndpoint(node.NtC)); err != nil {
+					if err = errors.Join(process.VerifyState(), process.VerifyEndpoint(ctx, node.Endpoint.Address), process.VerifyEndpoint(ctx, node.NtC)); err != nil {
 						return err
 					}
 					if err = r.journal.Append(a.Node, 0, "restart.native_lifetimes", time.Now(), map[string]any{"before": old, "after": fresh, "process_identity": process.Identity}); err != nil {

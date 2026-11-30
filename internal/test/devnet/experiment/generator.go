@@ -83,6 +83,7 @@ type GeneratorEvent struct {
 type GeneratorCapture struct {
 	mu              sync.Mutex
 	offers          map[string]uint64
+	sessionOffers   map[string]map[string]bool
 	pulls           uint64
 	pullIDs         map[string]uint64
 	prepared        uint64
@@ -154,6 +155,7 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 	}
 	if c.offers == nil {
 		c.offers = make(map[string]uint64)
+		c.sessionOffers = make(map[string]map[string]bool)
 		c.pullIDs = make(map[string]uint64)
 		c.outstanding = make(map[string][]string)
 		c.expectedMissing = make(map[string][]string)
@@ -197,8 +199,12 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 	}
 	switch kind {
 	case "SubmissionClientReplyTxIds":
+		if c.sessionOffers[e.Thread] == nil {
+			c.sessionOffers[e.Thread] = make(map[string]bool)
+		}
 		for _, id := range e.IDs {
 			c.offers[id]++
+			c.sessionOffers[e.Thread][id] = true
 		}
 	case "SubmissionClientUnAcked":
 		c.outstanding[e.Thread] = slices.Clone(e.IDs)
@@ -212,6 +218,11 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 		wanted := make(map[string]bool)
 		available := make(map[string]int)
 		for _, id := range e.IDs {
+			if !c.sessionOffers[e.Thread][id] {
+				return nil, errors.New(
+					"reference body request lacks an announcement on its submission session",
+				)
+			}
 			wanted[id] = true
 			c.pullIDs[id]++
 		}

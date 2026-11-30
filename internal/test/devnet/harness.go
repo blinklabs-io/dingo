@@ -19,6 +19,7 @@ package devnet
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -56,6 +57,7 @@ type TestHarness struct {
 type chainTipConnection struct {
 	mu   sync.Mutex
 	conn *ouroboros.Connection
+	raw  net.Conn
 }
 
 // NewTestHarness creates a new test harness for the given endpoints.
@@ -209,14 +211,31 @@ func (h *TestHarness) ReferenceNode() (NodeEndpoint, bool) {
 }
 
 func (h *TestHarness) dialTipConnection(
+	ctx context.Context,
 	endpoint NodeEndpoint,
-) (*ouroboros.Connection, error) {
-	conn, err := net.DialTimeout("tcp", endpoint.Address, 10*time.Second)
+) (*chainTipConnection, error) {
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(
+		ctx,
+		"tcp",
+		endpoint.Address,
+	)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"failed to connect to %s (%s): %w",
 			endpoint.Name, endpoint.Address, err,
 		)
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(
+		ctx,
+		func() { defer close(interrupted); _ = conn.Close() },
+	)
+	if deadline, ok := ctx.Deadline(); ok {
+		if err = conn.SetDeadline(deadline); err != nil {
+			stop()
+			_ = conn.Close()
+			return nil, err
+		}
 	}
 
 	oConn, err := ouroboros.NewConnection(
@@ -225,17 +244,27 @@ func (h *TestHarness) dialTipConnection(
 		ouroboros.WithNodeToNode(true),
 		ouroboros.WithKeepAlive(true),
 	)
+	if !stop() {
+		<-interrupted
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
 	if err != nil {
 		_ = conn.Close()
+		if oConn != nil {
+			_ = oConn.Close(context.WithoutCancel(ctx))
+		}
 		return nil, fmt.Errorf(
 			"failed to establish ouroboros connection to %s: %w",
 			endpoint.Name, err,
 		)
 	}
-	return oConn, nil
+	return &chainTipConnection{conn: oConn, raw: conn}, nil
 }
 
 func (h *TestHarness) persistentTipConnection(
+	ctx context.Context,
 	endpoint NodeEndpoint,
 ) (*chainTipConnection, error) {
 	h.tipConnectionsMu.Lock()
@@ -243,13 +272,45 @@ func (h *TestHarness) persistentTipConnection(
 	if conn := h.tipConnections[endpoint.Address]; conn != nil {
 		return conn, nil
 	}
-	oConn, err := h.dialTipConnection(endpoint)
+	conn, err := h.dialTipConnection(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
-	conn := &chainTipConnection{conn: oConn}
 	h.tipConnections[endpoint.Address] = conn
 	return conn, nil
+}
+
+func queryTipWithContext(
+	ctx context.Context,
+	endpoint NodeEndpoint,
+	conn *chainTipConnection,
+) (tip ChainTip, resultErr error) {
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(
+		ctx,
+		func() { defer close(interrupted); _ = conn.raw.Close() },
+	)
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			resultErr = cause
+		}
+	}()
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return ChainTip{}, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.raw.SetDeadline(deadline); err != nil {
+			return ChainTip{}, err
+		}
+	}
+	tip, resultErr = chainTipFromConnection(endpoint, conn.conn)
+	resultErr = errors.Join(resultErr, conn.raw.SetDeadline(time.Time{}))
+	return tip, resultErr
 }
 
 func (h *TestHarness) dropTipConnection(
@@ -330,21 +391,19 @@ func (h *TestHarness) getChainTip(
 		return snapshot.ServerTip, nil
 	}
 	if !endpoint.IsDingo {
-		conn, err := h.dialTipConnection(endpoint)
+		conn, err := h.dialTipConnection(ctx, endpoint)
 		if err != nil {
 			return ChainTip{}, err
 		}
-		defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
-		return chainTipFromConnection(endpoint, conn)
+		defer conn.conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
+		return queryTipWithContext(ctx, endpoint, conn)
 	}
 
-	conn, err := h.persistentTipConnection(endpoint)
+	conn, err := h.persistentTipConnection(ctx, endpoint)
 	if err != nil {
 		return ChainTip{}, err
 	}
-	conn.mu.Lock()
-	tip, err := chainTipFromConnection(endpoint, conn.conn)
-	conn.mu.Unlock()
+	tip, err := queryTipWithContext(ctx, endpoint, conn)
 	if err != nil {
 		h.dropTipConnection(ctx, endpoint, conn)
 	}

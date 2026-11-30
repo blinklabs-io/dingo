@@ -55,28 +55,31 @@ func ReadClockQuality() ClockQuality {
 // ResourceSample measures the actual daemon generation, not the Go controller.
 // CPUSeconds and I/O are cumulative counters; RSSBytes and OSThreads are gauges.
 type ResourceSample struct {
-	Identity   ProcessIdentity `json:"identity"`
-	Scheduled  time.Time       `json:"scheduled"`
-	At         time.Time       `json:"at"`
-	ElapsedNS  int64           `json:"elapsed_ns"`
-	IntervalNS int64           `json:"interval_ns"`
-	ReadNS     int64           `json:"read_ns"`
-	CPUSeconds float64         `json:"cpu_seconds"`
-	RSSBytes   uint64          `json:"rss_bytes"`
-	OSThreads  int             `json:"os_threads"`
-	ReadBytes  uint64          `json:"read_bytes"`
-	WriteBytes uint64          `json:"write_bytes"`
-	ReadChars  uint64          `json:"read_chars"`
-	WriteChars uint64          `json:"write_chars"`
-	Clock      ClockQuality    `json:"clock"`
-	Error      string          `json:"error,omitempty"`
+	Identity       ProcessIdentity `json:"identity"`
+	Scheduled      time.Time       `json:"scheduled"`
+	At             time.Time       `json:"at"`
+	ElapsedNS      int64           `json:"elapsed_ns"`
+	IntervalNS     int64           `json:"interval_ns"`
+	ReadNS         int64           `json:"read_ns"`
+	CounterStartNS int64           `json:"counter_start_ns"`
+	CounterEndNS   int64           `json:"counter_end_ns"`
+	CPUSeconds     float64         `json:"cpu_seconds"`
+	RSSBytes       uint64          `json:"rss_bytes"`
+	OSThreads      int             `json:"os_threads"`
+	ReadBytes      uint64          `json:"read_bytes"`
+	WriteBytes     uint64          `json:"write_bytes"`
+	ReadChars      uint64          `json:"read_chars"`
+	WriteChars     uint64          `json:"write_chars"`
+	Clock          ClockQuality    `json:"clock"`
+	Error          string          `json:"error,omitempty"`
 }
 
 // ReadResources brackets procfs reads with generation checks. Sampling latency,
 // missed deadlines and inaccessible counters are retained as quality failures.
 func ReadResources(
 	p *Process,
-	scheduled, start, previous time.Time,
+	scheduled, start time.Time,
+	previous *ResourceSample,
 ) (ResourceSample, error) {
 	begin := time.Now()
 	s := ResourceSample{
@@ -86,9 +89,6 @@ func ReadResources(
 		ElapsedNS: begin.Sub(start).Nanoseconds(),
 		Clock:     ReadClockQuality(),
 	}
-	if !previous.IsZero() {
-		s.IntervalNS = begin.Sub(previous).Nanoseconds()
-	}
 	read := func() error {
 		if err := p.Alive(); err != nil {
 			return err
@@ -97,6 +97,13 @@ func ReadResources(
 		if err != nil {
 			return err
 		}
+		s.CounterStartNS = time.Since(start).Nanoseconds()
+		defer func() {
+			end := time.Now()
+			s.At = end.UTC()
+			s.ElapsedNS = end.Sub(start).Nanoseconds()
+			s.CounterEndNS = s.ElapsedNS
+		}()
 		stat, err := proc.Stat()
 		if err != nil {
 			return err
@@ -126,21 +133,41 @@ func ReadResources(
 	s.ReadNS = time.Since(begin).Nanoseconds()
 	if begin.Sub(scheduled) < 0 ||
 		begin.Sub(scheduled) > 100*time.Millisecond ||
+		s.CounterEndNS-scheduled.Sub(start).
+			Nanoseconds() >
+			int64(
+				100*time.Millisecond,
+			) ||
 		s.ReadNS > int64(100*time.Millisecond) {
 		err = errors.Join(
 			err,
 			errors.New("resource sampling missed 1000ms +/-10% deadline"),
 		)
 	}
-	if !previous.IsZero() &&
-		(s.IntervalNS < int64(900*time.Millisecond) || s.IntervalNS > int64(1100*time.Millisecond)) {
-		err = errors.Join(
-			err,
-			errors.New("resource sampling interval outside 1000ms +/-10%"),
-		)
+	if previous != nil {
+		s.IntervalNS = s.CounterEndNS - previous.CounterEndNS
+		err = errors.Join(err, resourceIntervalError(*previous, s))
 	}
 	s.Error = errorText(err)
 	return s, err
+}
+
+func resourceIntervalError(previous, current ResourceSample) error {
+	// Every kernel observation lies inside its read bracket. Bound the
+	// interval for every possible pair, rather than only collector starts.
+	minimum := current.CounterStartNS - previous.CounterEndNS
+	maximum := current.CounterEndNS - previous.CounterStartNS
+	if previous.CounterStartNS < 0 ||
+		current.CounterStartNS < previous.CounterEndNS ||
+		previous.CounterStartNS > previous.CounterEndNS ||
+		current.CounterStartNS > current.CounterEndNS ||
+		minimum < int64(900*time.Millisecond) ||
+		maximum > int64(1100*time.Millisecond) {
+		return errors.New(
+			"resource counter observation interval outside 1000ms +/-10%",
+		)
+	}
+	return nil
 }
 
 // SampleResources takes an initial baseline, then samples on a fixed one-second
@@ -154,7 +181,10 @@ func SampleResources(
 	maxUncertainty time.Duration,
 ) error {
 	start := time.Now()
-	previous := time.Time{}
+	if err := j.Append(p.Spec.Name, p.Spec.Generation, "resource.sampler.start", start, map[string]any{"controller_elapsed_ns": start.Sub(j.start).Nanoseconds(), "period_ns": int64(time.Second), "tolerance_ns": int64(100 * time.Millisecond)}); err != nil {
+		return err
+	}
+	var previous *ResourceSample
 	for n := int64(0); ; n++ {
 		scheduled := start.Add(time.Duration(n) * time.Second)
 		if wait := time.Until(scheduled); wait > 0 {
@@ -172,7 +202,7 @@ func SampleResources(
 		default:
 		}
 		s, err := ReadResources(p, scheduled, start, previous)
-		previous = start.Add(time.Duration(s.ElapsedNS))
+		previous = &s
 		if requireUTC &&
 			(!s.Clock.Synchronized || s.Clock.UncertaintyNS < 0 || maxUncertainty <= 0 || s.Clock.UncertaintyNS > int64(maxUncertainty)) {
 			err = errors.Join(

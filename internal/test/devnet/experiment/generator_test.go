@@ -19,6 +19,7 @@ package experiment
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,38 @@ func generatorTrace(
 	)
 	require.NoError(t, err)
 	return raw
+}
+
+func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
+	t.Parallel()
+	raw := []byte(
+		`[{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"WaitBenchmark":[]}]`,
+	)
+	require.NoError(t, verifyGeneratorScriptTarget(raw, "127.0.0.1:5101"))
+	require.ErrorContains(
+		t,
+		verifyGeneratorScriptTarget(raw, "127.0.0.1:5102"),
+		"destination",
+	)
+	multiple := strings.Replace(
+		string(raw),
+		`"port":5101}`,
+		`"port":5101},{"addr":"127.0.0.1","port":5102}`,
+		1,
+	)
+	require.ErrorContains(
+		t,
+		verifyGeneratorScriptTarget([]byte(multiple), "127.0.0.1:5101"),
+		"destination",
+	)
+	require.ErrorContains(
+		t,
+		verifyGeneratorScriptTarget(
+			[]byte(`[{"WaitBenchmark":[]}]`),
+			"127.0.0.1:5101",
+		),
+		"no verified",
+	)
 }
 
 func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {
@@ -118,6 +151,11 @@ func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 	t.Parallel()
 	id := fmt.Sprintf("%064x", 1)
 	for name, records := range map[string][][]byte{
+		"announcement_on_different_session": {
+			generatorTrace(t, "SubmissionClientReplyTxIds", "worker-a", []string{id}, nil),
+			generatorTrace(t, "SubmissionClientUnAcked", "worker-b", []string{id}, nil),
+			generatorTrace(t, "TraceBenchTxSubServReq", "worker-b", []string{id}, nil),
+		},
 		"normal_detail_omits_ids":    {generatorTrace(t, "SubmissionClientReplyTxIds", "worker", nil, nil)},
 		"body_pull_without_snapshot": {generatorTrace(t, "TraceBenchTxSubServReq", "worker", []string{id}, nil)},
 		"truncated_hash":             {generatorTrace(t, "SubmissionClientReplyTxIds", "worker", []string{"1234"}, nil)},

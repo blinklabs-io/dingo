@@ -19,6 +19,7 @@ package devnet
 import (
 	"flag"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -30,6 +31,7 @@ func BenchmarkControlledNetwork(b *testing.B) {
 	}
 	if flag.Lookup("test.benchtime").Value.String() != "1x" ||
 		flag.Lookup("test.count").Value.String() != "1" ||
+		strings.Contains(flag.Lookup("test.cpu").Value.String(), ",") ||
 		b.N != 1 {
 		b.Fatal(
 			"network trials require -benchtime=1x -count=1; independent trials restore state and use distinct artifacts",

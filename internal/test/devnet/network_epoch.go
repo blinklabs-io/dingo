@@ -18,6 +18,7 @@ package devnet
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -53,6 +54,16 @@ func recordEpochBaseline(
 	initial ObservedHeader,
 	j *experiment.Journal,
 ) (map[string]uint64, error) {
+	return recordEpochPoint(ctx, p, initial, j, "epoch.baseline")
+}
+
+func recordEpochPoint(
+	ctx context.Context,
+	p NetworkExperiment,
+	initial ObservedHeader,
+	j *experiment.Journal,
+	kind string,
+) (map[string]uint64, error) {
 	epochs := make(map[string]uint64)
 	point := pcommon.NewPoint(initial.Slot, initial.Hash)
 	for _, n := range p.Nodes {
@@ -85,7 +96,7 @@ func recordEpochBaseline(
 			return j.Append(
 				n.Process.Name,
 				n.Process.Generation,
-				"epoch.baseline",
+				kind,
 				time.Now(),
 				map[string]any{"point": point, "epoch": epoch},
 			)
@@ -96,6 +107,49 @@ func recordEpochBaseline(
 		}
 	}
 	return epochs, nil
+}
+
+func awaitStableEpochPoint(
+	ctx context.Context,
+	minimum uint64,
+	baseline map[string]uint64,
+	next func(context.Context) (ObservedHeader, error),
+	query func(context.Context, ObservedHeader) (map[string]uint64, error),
+) (ObservedHeader, error) {
+	if minimum > 0 && len(baseline) == 0 {
+		return ObservedHeader{}, errors.New("missing epoch baseline")
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	last := ""
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return ObservedHeader{}, err
+		}
+		candidate, err := next(ctx)
+		if err != nil {
+			return ObservedHeader{}, err
+		}
+		if minimum == 0 {
+			return candidate, nil
+		}
+		hash := hex.EncodeToString(candidate.Hash)
+		if hash != last {
+			epochs, err := query(ctx, candidate)
+			if err != nil {
+				return ObservedHeader{}, err
+			}
+			if verifyEpochTransitions(baseline, epochs, minimum) == nil {
+				return candidate, nil
+			}
+			last = hash
+		}
+		select {
+		case <-ctx.Done():
+			return ObservedHeader{}, context.Cause(ctx)
+		case <-ticker.C:
+		}
+	}
 }
 
 func verifyEpochTransitions(

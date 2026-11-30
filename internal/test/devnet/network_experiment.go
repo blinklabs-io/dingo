@@ -52,27 +52,28 @@ type ExperimentNode struct {
 // NetworkExperiment declares one fixed trial. Independent repetitions use new
 // artifact directories and restored state, never Go benchmark calibration.
 type NetworkExperiment struct {
-	Version                   int                       `json:"version"`
-	ID                        string                    `json:"id"`
-	ArtifactDirectory         string                    `json:"artifact_directory"`
-	NetworkMagic              uint32                    `json:"network_magic"`
-	MeasurementNS             int64                     `json:"measurement_ns"`
-	ReadinessNS               int64                     `json:"readiness_ns"`
-	DrainNS                   int64                     `json:"drain_ns"`
-	HostCachePolicy           string                    `json:"host_cache_policy"`
-	RequireUTC                bool                      `json:"require_utc"`
-	ClockUncertaintyNS        int64                     `json:"clock_uncertainty_ns"`
-	StabilityBlocks           uint64                    `json:"stability_blocks"`
-	BodyQueueCapacity         int                       `json:"body_queue_capacity"`
-	Nodes                     []ExperimentNode          `json:"nodes"`
-	Peer                      *experiment.PeerPlan      `json:"peer,omitempty"`
-	Workload                  string                    `json:"workload"`
-	Generator                 *experiment.GeneratorPlan `json:"generator,omitempty"`
-	MinimumInitialUTxOEntries uint64                    `json:"minimum_initial_utxo_entries"`
-	MinimumNewBlocks          uint64                    `json:"minimum_new_blocks"`
-	MinimumEpochTransitions   uint64                    `json:"minimum_epoch_transitions,omitempty"`
-	Actions                   []NetworkAction           `json:"actions,omitempty"`
-	Plutus                    []PlutusCheck             `json:"plutus,omitempty"`
+	Version                   int                        `json:"version"`
+	ID                        string                     `json:"id"`
+	ArtifactDirectory         string                     `json:"artifact_directory"`
+	NetworkMagic              uint32                     `json:"network_magic"`
+	MeasurementNS             int64                      `json:"measurement_ns"`
+	ReadinessNS               int64                      `json:"readiness_ns"`
+	DrainNS                   int64                      `json:"drain_ns"`
+	HostCachePolicy           string                     `json:"host_cache_policy"`
+	RequireUTC                bool                       `json:"require_utc"`
+	ClockUncertaintyNS        int64                      `json:"clock_uncertainty_ns"`
+	StabilityBlocks           uint64                     `json:"stability_blocks"`
+	BodyQueueCapacity         int                        `json:"body_queue_capacity"`
+	Nodes                     []ExperimentNode           `json:"nodes"`
+	Peer                      *experiment.PeerPlan       `json:"peer,omitempty"`
+	Workload                  string                     `json:"workload"`
+	Generator                 *experiment.GeneratorPlan  `json:"generator,omitempty"`
+	MinimumInitialUTxOEntries uint64                     `json:"minimum_initial_utxo_entries"`
+	MinimumNewBlocks          uint64                     `json:"minimum_new_blocks"`
+	MinimumEpochTransitions   uint64                     `json:"minimum_epoch_transitions,omitempty"`
+	Actions                   []NetworkAction            `json:"actions,omitempty"`
+	Plutus                    []PlutusCheck              `json:"plutus,omitempty"`
+	BodyArchive               []experiment.BlockArtifact `json:"body_archive,omitempty"`
 }
 
 // LoadNetworkExperiment rejects unknown configuration rather than silently
@@ -238,6 +239,14 @@ func (p NetworkExperiment) Validate() error {
 				"reference workload requires a declared target and generator",
 			)
 		}
+		for _, n := range p.Nodes {
+			if n.Process.Name == p.Generator.Target &&
+				p.Generator.Endpoint != n.Endpoint.Address {
+				return errors.New(
+					"generator endpoint differs from its declared node",
+				)
+			}
+		}
 	default:
 		return errors.New(
 			"workload must explicitly select idle, corpus or reference",
@@ -264,6 +273,14 @@ func (p NetworkExperiment) Validate() error {
 				return errors.New(
 					"external peer role targets an undeclared node",
 				)
+			}
+			for _, n := range p.Nodes {
+				if r.Target == n.Process.Name && r.Kind != "upstream" &&
+					r.Endpoint != n.Endpoint.Address {
+					return errors.New(
+						"external peer endpoint differs from its declared target",
+					)
+				}
 			}
 		}
 	}
@@ -372,38 +389,41 @@ func RunNetworkExperiment(
 				errors.New("benchmark correctness assertion failed"),
 			)
 		}
-		resultErr = errors.Join(
-			resultErr,
-			j.Finish(resultErr),
-			f.Sync(),
-			f.Close(),
-		)
-		if resultErr == nil {
+		cleanup := func() (cleanupErr error) {
 			for i, n := range nodes {
 				if p.Nodes[i].Mode == "managed" {
-					resultErr = errors.Join(
-						resultErr,
+					cleanupErr = errors.Join(
+						cleanupErr,
 						os.RemoveAll(n.Spec.StateDirectory),
 					)
 				}
 			}
 			for _, action := range p.Actions {
 				if action.Kind == "snapshot" {
-					resultErr = errors.Join(
-						resultErr,
+					cleanupErr = errors.Join(
+						cleanupErr,
 						os.RemoveAll(action.SnapshotDirectory),
 					)
 				}
 			}
+			return cleanupErr
 		}
-		dir, openErr := os.Open(p.ArtifactDirectory)
-		if openErr == nil {
-			resultErr = errors.Join(resultErr, dir.Sync(), dir.Close())
-		} else {
-			resultErr = errors.Join(resultErr, openErr)
-		}
+		resultErr = experiment.FinishRecording(
+			j,
+			f,
+			p.ArtifactDirectory,
+			resultErr,
+			cleanup,
+		)
 	}()
 	if err = j.Append("controller", 0, "trial.preparation", time.Now(), p); err != nil {
+		return err
+	}
+	bodyArchive, err := experiment.OpenBodyArchive(p.BodyArchive)
+	if err != nil {
+		return err
+	}
+	if err = j.Append("body-archive", 0, "collector.roles", time.Now(), map[string]any{"kind": "retained-corpus-artifacts", "eligible_nodes": false, "inputs": p.BodyArchive}); err != nil {
 		return err
 	}
 	for _, n := range p.Nodes {
@@ -423,13 +443,19 @@ func RunNetworkExperiment(
 			if err = prepareFreshExperimentState(n.Process.StateDirectory); err != nil {
 				return err
 			}
+			startup, cancel := context.WithTimeout(
+				ctx,
+				time.Duration(p.ReadinessNS),
+			)
 			proc, err = experiment.StartProcess(
+				startup,
 				n.Process,
 				p.ArtifactDirectory,
 				j,
 				nil,
 				observe,
 			)
+			cancel()
 		} else {
 			proc, err = experiment.AttachProcess(n.Process, n.PID, j)
 		}
@@ -445,16 +471,18 @@ func RunNetworkExperiment(
 		}
 	}
 	if p.Peer != nil {
+		ready, cancel := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
 		peer, err = experiment.StartPeer(
+			ready,
 			*p.Peer,
 			p.ArtifactDirectory,
 			j,
 			transactions.peer,
 		)
 		if err != nil {
+			cancel()
 			return err
 		}
-		ready, cancel := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
 		err = peer.WaitReady(ready)
 		cancel()
 		if err != nil {
@@ -498,6 +526,10 @@ func RunNetworkExperiment(
 		j,
 		transactions.body,
 		failRun,
+		BodyCollectionSources{
+			Archive:     bodyArchive,
+			IsCanonical: transactions.state.IsCanonical,
+		},
 	)
 	if err != nil {
 		return err
@@ -561,14 +593,14 @@ func RunNetworkExperiment(
 		if err = node.VerifyState(); err != nil {
 			return fmt.Errorf("%s state identity: %w", node.Spec.Name, err)
 		}
-		if err = node.VerifyEndpoint(p.Nodes[i].Endpoint.Address); err != nil {
+		if err = node.VerifyEndpoint(ctx, p.Nodes[i].Endpoint.Address); err != nil {
 			return fmt.Errorf(
 				"%s NtN endpoint identity: %w",
 				node.Spec.Name,
 				err,
 			)
 		}
-		if err = node.VerifyEndpoint(p.Nodes[i].NtC); err != nil {
+		if err = node.VerifyEndpoint(ctx, p.Nodes[i].NtC); err != nil {
 			return fmt.Errorf(
 				"%s NtC endpoint identity: %w",
 				node.Spec.Name,
@@ -607,19 +639,21 @@ func RunNetworkExperiment(
 		return err
 	}
 	if p.Generator != nil {
+		end := start.Add(time.Duration(p.MeasurementNS))
+		offers, cancel := context.WithDeadline(ctx, end)
 		generator, err = experiment.StartGenerator(
+			offers,
 			*p.Generator,
 			p.ArtifactDirectory,
 			j,
 			transactions.generator,
 		)
 		if err != nil {
+			cancel()
 			return err
 		}
 		done := make(chan error, 1)
 		generatorResult = done
-		end := start.Add(time.Duration(p.MeasurementNS))
-		offers, cancel := context.WithDeadline(ctx, end)
 		go func() {
 			defer cancel()
 			err := generator.Finish(offers, end)
@@ -655,6 +689,10 @@ func RunNetworkExperiment(
 	if b, ok := tb.(*testing.B); ok {
 		b.StopTimer()
 	}
+	ended := time.Now()
+	if err = j.Append("controller", 0, "trial.measurement.end", ended, map[string]any{"scheduled": start.Add(time.Duration(p.MeasurementNS)).UTC(), "wake_lateness_ns": ended.Sub(start.Add(time.Duration(p.MeasurementNS))).Nanoseconds()}); err != nil {
+		return err
+	}
 	if actionsDone != nil {
 		if err = <-actionsDone; err != nil {
 			return err
@@ -665,7 +703,7 @@ func RunNetworkExperiment(
 			return err
 		}
 	}
-	if err = j.Append("controller", 0, "trial.measurement.end", time.Now(), nil); err != nil {
+	if err = j.Append("controller", 0, "trial.workers.complete", time.Now(), nil); err != nil {
 		return err
 	}
 	drain, cancelDrain := context.WithTimeout(ctx, time.Duration(p.DrainNS))
@@ -680,20 +718,49 @@ func RunNetworkExperiment(
 			return context.Cause(drain)
 		}
 	}
-	var agreed ObservedHeader
-	if err = observers.Group().Await(drain, "post-workload stability", func(snaps []ChainSnapshot) bool {
-		for _, n := range p.Nodes {
-			if n.Eligible && n.RequiredPoint != nil && !transactions.state.HasHeader(n.Process.Name, n.RequiredPoint.Hash) {
-				return false
-			}
-		}
-		var ok bool
-		agreed, ok = stableExperimentHeader(snaps, 0, p.StabilityBlocks)
-		if ok && (agreed.BlockNumber < initial.BlockNumber || agreed.BlockNumber-initial.BlockNumber < p.MinimumNewBlocks) {
-			return false
-		}
-		return ok
-	}); err != nil {
+	nextStable := func(ctx context.Context) (ObservedHeader, error) {
+		var selected ObservedHeader
+		err := observers.Group().
+			Await(ctx, "post-workload stability", func(snaps []ChainSnapshot) bool {
+				for _, n := range p.Nodes {
+					if n.Eligible && n.RequiredPoint != nil &&
+						!transactions.state.HasHeader(
+							n.Process.Name,
+							n.RequiredPoint.Hash,
+						) {
+						return false
+					}
+				}
+				var ok bool
+				selected, ok = stableExperimentHeader(
+					snaps,
+					0,
+					p.StabilityBlocks,
+				)
+				if ok &&
+					(selected.BlockNumber < initial.BlockNumber || selected.BlockNumber-initial.BlockNumber < p.MinimumNewBlocks) {
+					return false
+				}
+				return ok
+			})
+		return selected, err
+	}
+	agreed, err := awaitStableEpochPoint(
+		drain,
+		p.MinimumEpochTransitions,
+		epochBaseline,
+		nextStable,
+		func(ctx context.Context, candidate ObservedHeader) (map[string]uint64, error) {
+			return recordEpochPoint(
+				ctx,
+				p,
+				candidate,
+				j,
+				"epoch.stable_candidate",
+			)
+		},
+	)
+	if err != nil {
 		return err
 	}
 	point := pcommon.NewPoint(agreed.Slot, agreed.Hash)

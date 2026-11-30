@@ -56,8 +56,15 @@ func CaptureStream(
 	source string,
 	session uint64,
 	onJSON func(JSONRecord) error,
-) error {
-	r := bufio.NewReader(io.TeeReader(in, completeWriter{raw}))
+) (resultErr error) {
+	writer := &completeWriter{Writer: raw}
+	r := bufio.NewReader(io.TeeReader(in, writer))
+	defer func() {
+		if resultErr != nil && writer.err == nil {
+			_, drainErr := io.Copy(io.Discard, r)
+			resultErr = errors.Join(resultErr, drainErr)
+		}
+	}()
 	var offset int64
 	for {
 		start := offset
@@ -67,6 +74,9 @@ func CaptureStream(
 		for {
 			b, err := r.ReadByte()
 			if err != nil {
+				if writer.err != nil {
+					return writer.err
+				}
 				if !errors.Is(err, io.EOF) {
 					return err
 				}
@@ -148,12 +158,16 @@ func CaptureStream(
 	}
 }
 
-type completeWriter struct{ io.Writer }
+type completeWriter struct {
+	io.Writer
+	err error
+}
 
-func (w completeWriter) Write(p []byte) (int, error) {
+func (w *completeWriter) Write(p []byte) (int, error) {
 	n, err := w.Writer.Write(p)
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
+	w.err = errors.Join(w.err, err)
 	return n, err
 }

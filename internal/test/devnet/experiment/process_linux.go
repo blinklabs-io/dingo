@@ -234,7 +234,15 @@ func (s ProcessSpec) validate() error {
 }
 
 func verifyProcess(s ProcessSpec, id ProcessIdentity) error {
-	if id.SHA256 != s.SHA256 || id.WorkingDirectory != s.Directory ||
+	wantDirectory, err := os.Stat(s.Directory)
+	if err != nil {
+		return err
+	}
+	actualDirectory, err := os.Stat(id.WorkingDirectory)
+	if err != nil {
+		return err
+	}
+	if id.SHA256 != s.SHA256 || !os.SameFile(wantDirectory, actualDirectory) ||
 		len(id.Arguments) == 0 ||
 		!slices.Equal(id.Arguments[1:], s.Arguments) {
 		return errors.New(
@@ -248,19 +256,21 @@ func verifyProcess(s ProcessSpec, id ProcessIdentity) error {
 // The command is never interpreted by a shell. ctx cancellation is handled by
 // the owner through Stop so graceful finalization can precede forced cleanup.
 func StartProcess(
+	ctx context.Context,
 	s ProcessSpec,
 	directory string,
 	j *Journal,
 	input *os.File,
 	onJSON func(JSONRecord) error,
 ) (*Process, error) {
-	return startProcess(s, directory, j, input, onJSON, nil)
+	return startProcess(ctx, s, directory, j, input, onJSON, nil)
 }
 
 // StartCommand executes the exact opened executable for a finite utility. Its
 // identity attests the launched file descriptor and initial argv, not a sampled
 // live daemon image. Exit before procfs inspection cannot erase its evidence.
 func StartCommand(
+	ctx context.Context,
 	s ProcessSpec,
 	directory string,
 	j *Journal,
@@ -271,10 +281,11 @@ func StartCommand(
 		return nil, err
 	}
 	defer image.Close() //nolint:errcheck
-	return startProcess(s, directory, j, nil, onJSON, image)
+	return startProcess(ctx, s, directory, j, nil, onJSON, image)
 }
 
 func startProcess(
+	ctx context.Context,
 	s ProcessSpec,
 	directory string,
 	j *Journal,
@@ -282,6 +293,12 @@ func startProcess(
 	onJSON func(JSONRecord) error,
 	image *os.File,
 ) (*Process, error) {
+	if _, bounded := ctx.Deadline(); !bounded {
+		return nil, errors.New("process startup requires a declared deadline")
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
@@ -336,7 +353,9 @@ func startProcess(
 		cmd.ExtraFiles = []*os.File{image}
 	}
 	cmd.Dir = s.Directory
-	cmd.Stdin = input
+	if input != nil {
+		cmd.Stdin = input
+	}
 	cmd.Env = append([]string{}, s.Environment...)
 	p.cmd = cmd
 	var reads, writes []*os.File
@@ -451,10 +470,10 @@ func startProcess(
 	if fdErr != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		p.captureWG.Wait()
+		drainErr := p.drainFailedStartup(ctx)
 		return nil, fmt.Errorf(
 			"pidfd process ownership is unavailable: %w",
-			fdErr,
+			errors.Join(fdErr, drainErr),
 		)
 	}
 	var id ProcessIdentity
@@ -484,11 +503,28 @@ func startProcess(
 	if err != nil {
 		_ = unix.PidfdSendSignal(p.pidfd, unix.SIGKILL, nil, 0)
 		<-p.done
-		p.captureWG.Wait()
+		err = errors.Join(err, p.drainFailedStartup(ctx))
 		_ = unix.Close(p.pidfd)
 		return nil, err
 	}
 	return p, nil
+}
+
+func (p *Process) drainFailedStartup(ctx context.Context) error {
+	select {
+	case <-p.captureDone:
+	case <-ctx.Done():
+		for _, reader := range p.readers {
+			_ = reader.Close()
+		}
+		<-p.captureDone
+		p.captureMu.Lock()
+		p.captureErr = errors.Join(p.captureErr, context.Cause(ctx))
+		p.captureMu.Unlock()
+	}
+	p.captureMu.Lock()
+	defer p.captureMu.Unlock()
+	return p.captureErr
 }
 
 type countWriter struct {
@@ -587,7 +623,7 @@ func (p *Process) VerifyState() error {
 
 // VerifyEndpoint ties a local listening socket to this exact process. Network
 // identity is additionally verified by the Ouroboros handshake, not by a label.
-func (p *Process) VerifyEndpoint(address string) error {
+func (p *Process) VerifyEndpoint(ctx context.Context, address string) error {
 	if err := p.Alive(); err != nil {
 		return err
 	}
@@ -614,7 +650,11 @@ func (p *Process) VerifyEndpoint(address string) error {
 		}
 	}
 	if filepath.IsAbs(address) {
-		conn, err := net.DialTimeout("unix", address, 10*time.Second)
+		conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(
+			ctx,
+			"unix",
+			address,
+		)
 		if err != nil {
 			return err
 		}
@@ -691,10 +731,115 @@ func (p *Process) VerifyEndpoint(address string) error {
 				return p.Alive()
 			}
 		}
+		if ip.To4() != nil {
+			return p.verifyAcceptedTCP(ctx, address)
+		}
 	}
 	return errors.New(
 		"endpoint is not a listening socket owned by the measured daemon",
 	)
+}
+
+func kernelTCPEndpoint(ip net.IP, port int, ipv6 bool) string {
+	if ipv6 {
+		ip = ip.To16()
+	} else {
+		ip = ip.To4()
+	}
+	var encoded strings.Builder
+	for i := 0; i < len(ip); i += 4 {
+		fmt.Fprintf(&encoded, "%08X", binary.NativeEndian.Uint32(ip[i:i+4]))
+	}
+	return fmt.Sprintf("%s:%04X", encoded.String(), port)
+}
+
+func (p *Process) verifyAcceptedTCP(ctx context.Context, address string) error {
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(probe, "tcp4", address)
+	if err != nil {
+		return err
+	}
+	defer conn.Close() //nolint:errcheck
+	local, localOK := conn.LocalAddr().(*net.TCPAddr)
+	remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)
+	if !localOK || !remoteOK {
+		return errors.New("endpoint probe has no TCP tuple")
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		proc, err := procfs.NewProc(p.Identity.PID)
+		if err != nil {
+			return err
+		}
+		targets, err := proc.FileDescriptorTargets()
+		if err != nil {
+			return err
+		}
+		owned := make(map[string]bool)
+		for _, target := range targets {
+			if socket, ok := strings.CutPrefix(target, "socket:["); ok {
+				owned[strings.TrimSuffix(socket, "]")] = true
+			}
+		}
+		for _, family := range []string{"tcp", "tcp6"} {
+			data, err := os.ReadFile(
+				filepath.Join(
+					"/proc",
+					strconv.Itoa(p.Identity.PID),
+					"net",
+					family,
+				),
+			)
+			if err != nil {
+				return err
+			}
+			serverTuple := kernelTCPEndpoint(
+				remote.IP,
+				remote.Port,
+				family == "tcp6",
+			)
+			clientTuple := kernelTCPEndpoint(
+				local.IP,
+				local.Port,
+				family == "tcp6",
+			)
+			for _, line := range strings.Split(string(data), "\n")[1:] {
+				fields := strings.Fields(line)
+				if len(fields) < 10 || fields[3] != "01" || !owned[fields[9]] ||
+					fields[1] != serverTuple ||
+					fields[2] != clientTuple {
+					continue
+				}
+				if err := p.Alive(); err != nil {
+					return err
+				}
+				return p.journal.Append(
+					p.Spec.Name,
+					p.Spec.Generation,
+					"process.endpoint_probe",
+					time.Now(),
+					map[string]any{
+						"kind":                "tcp-accepted-socket",
+						"endpoint":            address,
+						"server_socket_inode": fields[9],
+						"identity":            p.Identity,
+					},
+				)
+			}
+		}
+		select {
+		case <-probe.Done():
+			return errors.Join(
+				context.Cause(probe),
+				errors.New(
+					"TCP endpoint has no accepted socket owned by the measured daemon",
+				),
+			)
+		case <-ticker.C:
+		}
+	}
 }
 
 // Wait waits for an owned finite command and all its output. It never turns a
@@ -703,15 +848,28 @@ func (p *Process) Wait(ctx context.Context) error {
 	if p.cmd == nil {
 		return errors.New("cannot wait for an attached process")
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-p.done:
+	for _, completed := range []<-chan struct{}{p.done, p.captureDone} {
+		select {
+		case <-completed:
+			continue
+		default:
+		}
+		select {
+		case <-completed:
+		case <-ctx.Done():
+			select {
+			case <-completed:
+			default:
+				return context.Cause(ctx)
+			}
+		}
 	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-p.captureDone:
+	if ctx.Err() == context.Canceled {
+		return context.Cause(ctx)
+	}
+	if deadline, bounded := ctx.Deadline(); bounded &&
+		!p.CompletedBefore(deadline) {
+		return context.DeadlineExceeded
 	}
 	p.captureMu.Lock()
 	defer p.captureMu.Unlock()
@@ -789,8 +947,14 @@ func (p *Process) Stop(ctx context.Context) error {
 				"process.stop",
 				time.Now(),
 				map[string]any{
-					"identity": p.Identity,
-					"error":    errorText(p.closeErr),
+					"identity":    p.Identity,
+					"error":       errorText(p.closeErr),
+					"exited_at":   p.exitedAt.UTC(),
+					"captured_at": p.capturedAt.UTC(),
+					"exited_elapsed_ns": p.exitedAt.Sub(p.journal.start).
+						Nanoseconds(),
+					"captured_elapsed_ns": p.capturedAt.Sub(p.journal.start).
+						Nanoseconds(),
 				},
 			),
 		)

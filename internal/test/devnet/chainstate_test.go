@@ -66,6 +66,43 @@ func TestObservedChainRollForwardTracksTip(t *testing.T) {
 		"the peer-reported tip is recorded alongside our own")
 }
 
+func TestObservedRewindKeepsTheExactSuccessorOfASameSlotBoundary(t *testing.T) {
+	t.Parallel()
+	c := NewObservedChain("node")
+	before, boundary, regular, next := hdr(
+		99,
+		8,
+		'a',
+	), hdr(
+		100,
+		9,
+		'b',
+	), hdr(
+		100,
+		10,
+		'c',
+	), hdr(
+		101,
+		11,
+		'd',
+	)
+	for _, h := range []ObservedHeader{before, boundary, regular, next} {
+		c.RollForward(h, tipOf(h))
+	}
+	c.ReconcileIntersection(
+		ChainPoint{Slot: regular.Slot, Hash: regular.Hash},
+		tipOf(next),
+	)
+	require.Equal(t, tipOf(regular), c.Snapshot().Tip)
+	require.Len(t, c.Snapshot().Headers, 3)
+	c.ReconcileIntersection(
+		ChainPoint{Slot: 100, Hash: []byte("unknown")},
+		tipOf(next),
+	)
+	require.Zero(t, c.Snapshot().Tip.BlockNumber)
+	require.Len(t, c.Snapshot().Headers, 1)
+}
+
 func TestObservedChainRollBackwardTruncatesToPoint(t *testing.T) {
 	t.Parallel()
 	c := NewObservedChain("dingo-1")

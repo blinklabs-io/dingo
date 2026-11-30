@@ -19,9 +19,12 @@ package devnet
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +35,73 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestWorkloadEndpointsMustIdentifyTheirDeclaredNode(t *testing.T) {
+	t.Parallel()
+	p := NetworkExperiment{
+		Version: 1, ID: "trial", ArtifactDirectory: "/trial",
+		MeasurementNS: int64(time.Minute), ReadinessNS: int64(time.Second),
+		DrainNS: int64(time.Second), StabilityBlocks: 1, BodyQueueCapacity: 1,
+		HostCachePolicy: "uncontrolled", Workload: "reference", MinimumNewBlocks: 1,
+		Generator: &experiment.GeneratorPlan{
+			Target:   "dingo",
+			Endpoint: "127.0.0.1:5101",
+		},
+	}
+	for _, name := range []string{"dingo", "reference"} {
+		port := "5101"
+		if name == "reference" {
+			port = "5102"
+		}
+		p.Nodes = append(p.Nodes, ExperimentNode{
+			Process: experiment.ProcessSpec{
+				Name:           name,
+				StateDirectory: "/trial/" + name,
+			},
+			Mode: "managed", StatePolicy: "fresh", Eligible: true,
+			Endpoint: NodeEndpoint{
+				Name:        name,
+				Address:     "127.0.0.1:" + port,
+				Role:        "relay",
+				IsDingo:     name == "dingo",
+				IsReference: name == "reference",
+			},
+			NtC: "/trial/" + name + ".socket", Outcomes: &OutcomeExpectation{},
+			RequiredPoint: &experiment.HeaderFact{
+				Hash:   strings.Repeat("01", 32),
+				Parent: strings.Repeat("02", 32),
+				Slot:   1,
+				Number: 1,
+			},
+		})
+	}
+	require.NoError(t, p.Validate())
+	p.Generator.Endpoint = "127.0.0.1:5102"
+	require.ErrorContains(t, p.Validate(), "generator endpoint")
+	p.Generator = nil
+	p.Workload = "corpus"
+	p.Peer = &experiment.PeerPlan{
+		Run:        "trial",
+		DurationNS: int64(time.Second),
+		Roles: []experiment.PeerRole{
+			{
+				ID:       "txpeer",
+				Kind:     "txpeer",
+				Target:   "dingo",
+				Endpoint: "127.0.0.1:5101",
+			},
+		},
+	}
+	require.NoError(t, p.Validate())
+	p.Peer.Roles[0].Endpoint = "127.0.0.1:5102"
+	require.ErrorContains(t, p.Validate(), "peer endpoint")
+	p.Peer.Roles[0].Kind = "upstream"
+	require.NoError(
+		t,
+		p.Validate(),
+		"upstream roles listen for the target's outgoing connection",
+	)
+}
 
 func TestActionPlanRejectsUnownedDisruptionsAndIncompleteSchedules(
 	t *testing.T,
@@ -92,7 +162,7 @@ func TestActionPlanRejectsUnownedDisruptionsAndIncompleteSchedules(
 
 type actionOperationServer struct {
 	dbconnect.UnimplementedDatabaseServiceHandler
-	calls    int
+	calls    atomic.Int32
 	terminal db.OperationStatus
 }
 
@@ -100,9 +170,8 @@ func (s *actionOperationServer) GetSnapshotStatus(
 	_ context.Context,
 	req *connect.Request[db.GetSnapshotStatusRequest],
 ) (*connect.Response[db.GetSnapshotStatusResponse], error) {
-	s.calls++
 	status := db.OperationStatus_OPERATION_STATUS_RUNNING
-	if s.calls > 1 {
+	if s.calls.Add(1) > 1 {
 		status = s.terminal
 	}
 	progress := &db.OperationProgress{
@@ -144,8 +213,8 @@ func TestActionWaitsForAsynchronousCompletionAndRejectsFailure(t *testing.T) {
 			)
 			require.Equal(
 				t,
-				2,
-				handler.calls,
+				int32(2),
+				handler.calls.Load(),
 				"an accepted/running operation is not complete",
 			)
 			if terminal == db.OperationStatus_OPERATION_STATUS_COMPLETED {
@@ -174,18 +243,19 @@ func TestDisruptionGatePreservesSourceAndGenerationOwnership(t *testing.T) {
 	collector := &BodyCollector{
 		sources: map[string]*bodySource{"node": source},
 		ctx:     ctx,
+		journal: experiment.NewJournal(io.Discard),
 	}
-	generation, err := collector.BeginDisruption("node")
+	generation, err := collector.BeginDisruption(ctx, "node")
 	require.NoError(t, err)
 	require.ErrorIs(t, connection.Err(), context.Canceled)
-	_, gate, next := collector.sourceConnection(source)
+	gate, next := source.ready, source.connectionContext
 	require.NoError(t, next.Err())
 	select {
 	case <-gate:
 		t.Fatal("disrupted source released before node readiness")
 	default:
 	}
-	_, err = collector.BeginDisruption("node")
+	_, err = collector.BeginDisruption(ctx, "node")
 	require.Error(t, err)
 	require.Error(t, collector.EndDisruption("node", generation-1))
 	require.NoError(t, collector.EndDisruption("node", generation))

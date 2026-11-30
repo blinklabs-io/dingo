@@ -72,6 +72,7 @@ func BenchmarkLiveDevnet(b *testing.B) {
 	}
 	if flag.Lookup("test.benchtime").Value.String() != "1x" ||
 		flag.Lookup("test.count").Value.String() != "1" ||
+		strings.Contains(flag.Lookup("test.cpu").Value.String(), ",") ||
 		b.N != 1 {
 		b.Fatal("live trials require -benchtime=1x -count=1")
 	}
@@ -462,6 +463,7 @@ func prepareLiveDevnet(
 		Generator: &experiment.GeneratorPlan{
 			Process:        generator,
 			Target:         "dingo",
+			Endpoint:       "127.0.0.1:5101",
 			DeclaredOffers: 1,
 			MinimumPulls:   1,
 		},
@@ -559,7 +561,18 @@ func generateReferenceDevnet(
 			},
 			InputFiles: inputs,
 		}
-		child, err := experiment.StartCommand(spec, directory, journal, nil)
+		commandCtx, cancelCommand := context.WithTimeout(
+			ctx,
+			time.Duration(p.ReadinessNS),
+		)
+		defer cancelCommand()
+		child, err := experiment.StartCommand(
+			commandCtx,
+			spec,
+			directory,
+			journal,
+			nil,
+		)
 		if err != nil {
 			return err
 		}
@@ -571,7 +584,7 @@ func generateReferenceDevnet(
 			defer cancel()
 			resultErr = errors.Join(resultErr, child.Stop(stop))
 		}()
-		return child.Wait(ctx)
+		return child.Wait(commandCtx)
 	}
 	if err = command("network-genesis", []string{"latest", "genesis", "create-testnet-data", "--spec-shelley", specPath, "--genesis-keys", "1", "--pools", "1", "--stake-delegators", "1", "--stuffed-utxo", strconv.FormatUint(p.StuffedUTxO, 10), "--utxo-keys", "1", "--total-supply", "45000000000000000", "--delegated-supply", "22500000000000000", "--testnet-magic", "42", "--start-time", start.Format(time.RFC3339), "--out-dir", filepath.Join(p.Directory, "cardano")}, map[string]string{specPath: digest}); err != nil {
 		return err

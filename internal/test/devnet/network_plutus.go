@@ -18,6 +18,7 @@ package devnet
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
@@ -91,7 +93,7 @@ func (p PlutusCheck) validate(nodes []ExperimentNode) error {
 		len(p.CLI.Arguments) != 0 {
 		return errors.New("incomplete frozen Plutus check")
 	}
-	if _, err := time.Parse(time.RFC3339, p.SystemStart); err != nil {
+	if _, err := referenceCLISystemStart(p.SystemStart); err != nil {
 		return err
 	}
 	u, err := url.Parse(p.RPC)
@@ -159,7 +161,7 @@ func runOracleCommand(
 			spec.InputFiles[args[i+1]] = digest
 		}
 	}
-	child, err := experiment.StartCommand(spec, directory, j, nil)
+	child, err := experiment.StartCommand(ctx, spec, directory, j, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -235,30 +237,49 @@ func verifyFrozenPoint(
 	return nil
 }
 
-func compareReferenceBudgets(reference []byte, got *cardano.TxEval) error {
+func compareReferenceBudgets(
+	reference []byte,
+	got *cardano.TxEval,
+	keys []lcommon.RedeemerKey,
+) error {
 	var expected []referenceBudget
 	if err := json.Unmarshal(reference, &expected); err != nil {
 		return err
 	}
 	if got == nil || len(got.GetErrors()) != 0 || len(expected) == 0 ||
-		len(expected) != len(got.GetRedeemers()) {
+		len(expected) != len(got.GetRedeemers()) || len(expected) != len(keys) {
 		return errors.New(
 			"independent phase-2 verdict or redeemer population mismatch",
 		)
 	}
 	redeemers := append([]*cardano.Redeemer(nil), got.GetRedeemers()...)
+	identities := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		identity := fmt.Sprintf("%d:%d", uint16(key.Tag)+1, key.Index)
+		if key.Tag > lcommon.RedeemerTagProposing || identities[identity] {
+			return errors.New("invalid signed transaction redeemer identity")
+		}
+		identities[identity] = true
+	}
 	for _, r := range redeemers {
 		if r == nil || r.GetExUnits() == nil ||
 			r.GetPurpose() == cardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED {
 			return errors.New("missing Dingo redeemer identity or budget")
 		}
+		identity := fmt.Sprintf("%d:%d", r.GetPurpose(), r.GetIndex())
+		if !identities[identity] {
+			return errors.New(
+				"dingo redeemer identity differs from the signed transaction",
+			)
+		}
+		delete(identities, identity)
 	}
-	// The CLI emits Map ScriptWitnessIndex entries in ledger purpose/index order.
+	// renderScriptCostsWithScriptHashesMap prepends each ascending map entry.
 	sort.Slice(redeemers, func(i, k int) bool {
 		if redeemers[i].GetPurpose() != redeemers[k].GetPurpose() {
-			return redeemers[i].GetPurpose() < redeemers[k].GetPurpose()
+			return redeemers[i].GetPurpose() > redeemers[k].GetPurpose()
 		}
-		return redeemers[i].GetIndex() < redeemers[k].GetIndex()
+		return redeemers[i].GetIndex() > redeemers[k].GetIndex()
 	})
 	var memory, steps uint64
 	for i, want := range expected {
@@ -307,6 +328,10 @@ func runPlutusCheck(
 	nodes []*experiment.Process,
 	j *experiment.Journal,
 ) error {
+	systemStart, err := referenceCLISystemStart(check.SystemStart)
+	if err != nil {
+		return err
+	}
 	var dingo, reference ExperimentNode
 	for _, n := range p.Nodes {
 		if n.Process.Name == check.Dingo {
@@ -322,7 +347,7 @@ func runPlutusCheck(
 	}
 	for _, n := range nodes {
 		if n.Spec.Name == check.Dingo {
-			if err = n.VerifyEndpoint(u.Host); err != nil {
+			if err = n.VerifyEndpoint(ctx, u.Host); err != nil {
 				return err
 			}
 		}
@@ -349,6 +374,9 @@ func runPlutusCheck(
 	}
 	before := make(map[string]*nodeparity.Snapshot)
 	for _, node := range []ExperimentNode{dingo, reference} {
+		if err = verifyEvaluationSystemStart(ctx, node, p.NetworkMagic, check, j); err != nil {
+			return err
+		}
 		snapshot, err := captureEvaluationState(
 			ctx,
 			p.NetworkMagic,
@@ -415,20 +443,25 @@ func runPlutusCheck(
 		connect.WithGRPC(),
 	)
 	for i, input := range check.Transactions {
-		digest, err := experiment.FileSHA256(input.Path)
-		if err != nil {
-			return err
-		}
-		if digest != input.SHA256 {
-			return errors.New("evaluation transaction checksum mismatch")
-		}
 		raw, err := os.ReadFile(input.Path)
 		if err != nil {
 			return err
 		}
+		sum := sha256.Sum256(raw)
+		digest := hex.EncodeToString(sum[:])
+		if digest != input.SHA256 {
+			return errors.New("evaluation transaction checksum mismatch")
+		}
 		tx, err := gledger.NewTransactionFromCbor(input.Type, raw)
 		if err != nil {
 			return err
+		}
+		var expectedKeys []lcommon.RedeemerKey
+		if witness := tx.Witnesses(); witness != nil &&
+			witness.Redeemers() != nil {
+			for key := range witness.Redeemers().Iter() {
+				expectedKeys = append(expectedKeys, key)
+			}
 		}
 		refs := make(map[string]bool)
 		for _, set := range [][]lcommon.TransactionInput{tx.Inputs(), tx.ReferenceInputs(), tx.Collateral()} {
@@ -488,7 +521,7 @@ func runPlutusCheck(
 			"calculate-plutus-script-cost",
 			"offline",
 			"--start-time-utc",
-			check.SystemStart,
+			systemStart,
 			"--era-history-file",
 			filepath.Join(p.ArtifactDirectory, check.ID+"-era-history.json"),
 			"--utxo-file",
@@ -532,14 +565,34 @@ func runPlutusCheck(
 				return err
 			}
 			got := result.Msg.GetReport().GetCardano()
-			if err = compareReferenceBudgets(oracle, got); err != nil {
-				return err
-			}
+			comparisonErr := compareReferenceBudgets(oracle, got, expectedKeys)
 			native, err := protojson.Marshal(result.Msg)
 			if err != nil {
-				return err
+				return errors.Join(comparisonErr, err)
 			}
-			if err = j.Append(check.Dingo, dingo.Process.Generation, "plutus.independent_evaluation", time.Now(), map[string]any{"iteration": iteration, "cache_policy": check.CachePolicy, "point": check.Point, "transaction_hash": tx.Hash().String(), "transaction_sha256": digest, "rpc_roundtrip_ns": elapsed, "reference": json.RawMessage(oracle), "dingo": json.RawMessage(native)}); err != nil {
+			comparison := ""
+			if comparisonErr != nil {
+				comparison = comparisonErr.Error()
+			}
+			writeErr := j.Append(
+				check.Dingo,
+				dingo.Process.Generation,
+				"plutus.independent_evaluation",
+				time.Now(),
+				map[string]any{
+					"iteration":          iteration,
+					"cache_policy":       check.CachePolicy,
+					"point":              check.Point,
+					"transaction_hash":   tx.Hash().String(),
+					"transaction_sha256": digest,
+					"rpc_roundtrip_ns":   elapsed,
+					"reference":          json.RawMessage(oracle),
+					"dingo":              json.RawMessage(native),
+					"matches":            comparisonErr == nil,
+					"comparison_error":   comparison,
+				},
+			)
+			if err = errors.Join(comparisonErr, writeErr); err != nil {
 				return err
 			}
 		}
@@ -568,6 +621,90 @@ func runPlutusCheck(
 		}
 	}
 	return nil
+}
+
+func referenceCLISystemStart(text string) (string, error) {
+	parsed, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		return "", err
+	}
+	if point := strings.IndexAny(text, ".,"); point >= 0 {
+		for _, digit := range text[point+1:] {
+			if digit < '0' || digit > '9' {
+				break
+			}
+			if digit != '0' {
+				return "", errors.New(
+					"reference CLI cannot represent a fractional system start",
+				)
+			}
+		}
+	}
+	return parsed.UTC().Format(time.RFC3339), nil
+}
+
+func verifyDeclaredSystemStart(
+	declared time.Time,
+	actual *localstatequery.SystemStartResult,
+) error {
+	utc := declared.UTC()
+	hour, minute, second := utc.Clock()
+	picoseconds := big.NewInt(
+		(int64(hour)*3600+int64(minute)*60+int64(second))*1_000_000_000_000 + int64(
+			utc.Nanosecond(),
+		)*1000,
+	)
+	if actual == nil || actual.Year.Cmp(big.NewInt(int64(utc.Year()))) != 0 ||
+		actual.Day != int64(utc.YearDay()) ||
+		actual.Picoseconds.Cmp(picoseconds) != 0 {
+		return errors.New(
+			"declared evaluation system start differs from the managed network",
+		)
+	}
+	return nil
+}
+
+func verifyEvaluationSystemStart(
+	ctx context.Context,
+	node ExperimentNode,
+	magic uint32,
+	check PlutusCheck,
+	j *experiment.Journal,
+) error {
+	declared, err := time.Parse(time.RFC3339Nano, check.SystemStart)
+	if err != nil {
+		return err
+	}
+	hash, err := hex.DecodeString(check.Point.Hash)
+	if err != nil {
+		return err
+	}
+	point := pcommon.NewPoint(check.Point.Slot, hash)
+	conn, err := nodeparity.Dial(ctx, node.NtC, magic)
+	if err != nil {
+		return err
+	}
+	client := conn.LocalStateQuery().Client
+	query := func() error {
+		if err := client.Acquire(&point); err != nil {
+			return err
+		}
+		actual, queryErr := client.GetSystemStart()
+		if err := errors.Join(queryErr, client.Release()); err != nil {
+			return err
+		}
+		if err := verifyDeclaredSystemStart(declared, actual); err != nil {
+			return err
+		}
+		return j.Append(
+			node.Process.Name,
+			node.Process.Generation,
+			"component.system_start",
+			time.Now(),
+			actual,
+		)
+	}
+	return errors.Join(query(), conn.Close(context.WithoutCancel(ctx)))
 }
 
 func captureEvaluationState(

@@ -541,8 +541,12 @@ benchmark controller.
 framing, native completeness checks, external workload adapters and transaction
 ancestry accounting. Header observers and separate body-fetch clients retain
 full history independently of the scenario helper's bounded memory. They are
-collector roles rather than eligible cluster nodes. Declared disruptions pause
-body collection and keep queued work until the managed node is ready again.
+collector roles rather than eligible cluster nodes. Declared disruptions first
+quiesce active body requests, then keep queued work until the managed node is
+ready again. Explicit corpus archives retain unavailable losing bodies without
+claiming that the measured node served them; final canonical bodies still require
+measured-node fetches. Filesystem result acceptance requires a synced completion
+receipt bound to the journal digest, in addition to its logical footer.
 
 Corpus replay, the reference generator, existing evaluation and Bark lifecycle
 APIs exercise production operations without test hooks in node components.

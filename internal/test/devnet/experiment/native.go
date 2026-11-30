@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 type nativeSpan struct {
@@ -80,35 +82,74 @@ func (c *NativeCapture) Observe(raw []byte) error {
 	return nil
 }
 
-func (c *NativeCapture) observe(raw []byte) error {
+func decodeNativeSpan(
+	raw []byte,
+) (*nativeSpan, map[string]json.RawMessage, error) {
 	var span nativeSpan
 	if err := json.Unmarshal(raw, &span); err != nil {
-		return err
+		return nil, nil, err
 	}
-	if len(span.SpanContext) == 0 {
-		return nil
+	if len(span.SpanContext) == 0 ||
+		bytes.Equal(span.SpanContext, []byte("null")) {
+		if span.Name == "tx.admission.submission" {
+			return nil, nil, errors.New(
+				"terminal native submission lacks a span identity",
+			)
+		}
+		return nil, nil, nil
+	}
+	var identity struct {
+		TraceID string `json:"TraceID"`
+		SpanID  string `json:"SpanID"`
+	}
+	if err := json.Unmarshal(span.SpanContext, &identity); err != nil {
+		return nil, nil, err
+	}
+	if _, err := trace.TraceIDFromHex(identity.TraceID); err != nil {
+		return nil, nil, errors.New("native span lacks a valid trace identity")
+	}
+	if _, err := trace.SpanIDFromHex(identity.SpanID); err != nil {
+		return nil, nil, errors.New("native span lacks a valid span identity")
 	}
 	if span.Name == "" || span.StartTime.IsZero() ||
 		span.EndTime.Before(span.StartTime) {
-		return errors.New(
+		return nil, nil, errors.New(
 			"native span has an invalid name or negative/missing interval",
 		)
 	}
 	attrs := make(map[string]json.RawMessage, len(span.Attributes))
 	for _, a := range span.Attributes {
 		if _, exists := attrs[a.Key]; exists {
-			return errors.New("duplicate native attribute")
+			return nil, nil, errors.New("duplicate native attribute")
 		}
 		attrs[a.Key] = a.Value.Value
 	}
 	var source string
 	if err := json.Unmarshal(attrs["observation.source"], &source); err != nil ||
 		source == "" {
-		return errors.New("native span lacks observation.source")
+		return nil, nil, errors.New("native span lacks observation.source")
 	}
 	seq, err := nativeUint(attrs, "observation.sequence")
 	if err != nil || seq == 0 {
-		return errors.New("native span lacks a positive source sequence")
+		return nil, nil, errors.New(
+			"native span lacks a positive source sequence",
+		)
+	}
+	return &span, attrs, nil
+}
+
+func (c *NativeCapture) observe(raw []byte) error {
+	span, attrs, err := decodeNativeSpan(raw)
+	if err != nil || span == nil {
+		return err
+	}
+	var source string
+	if err := json.Unmarshal(attrs["observation.source"], &source); err != nil {
+		return err
+	}
+	seq, err := nativeUint(attrs, "observation.sequence")
+	if err != nil {
+		return err
 	}
 	if c.sources == nil {
 		c.sources = make(map[string]*nativeSource)
@@ -233,7 +274,10 @@ func (c *NativeCapture) Verify() error {
 func nativeCount(attrs map[string]json.RawMessage, key string) (uint64, error) {
 	// These population counts are SDK INT64 attributes; source IDs and the
 	// separately unsigned counters retain their decimal-string encoding.
-	var count uint64
+	var count *uint64
 	err := json.Unmarshal(attrs[key], &count)
-	return count, err
+	if err != nil || count == nil {
+		return 0, errors.New("missing or null native population count")
+	}
+	return *count, nil
 }

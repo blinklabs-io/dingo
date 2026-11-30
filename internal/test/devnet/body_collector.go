@@ -43,20 +43,23 @@ import (
 // The gzip artifact contains length-prefixed CBOR; Offset addresses the CBOR
 // bytes in that uncompressed stream, after its eight-byte big-endian length.
 type FetchedBody struct {
-	Node          string                       `json:"node"`
-	FetchSession  uint64                       `json:"fetch_session"`
-	HeaderSession uint64                       `json:"header_session"`
-	Request       uint64                       `json:"request"`
-	Header        ObservedHeader               `json:"header"`
-	Transactions  []experiment.BodyTransaction `json:"transactions"`
-	Artifact      string                       `json:"artifact"`
-	Offset        uint64                       `json:"offset"`
-	Bytes         uint64                       `json:"bytes"`
-	SHA256        string                       `json:"sha256"`
-	HeaderAt      time.Time                    `json:"header_at"`
-	FetchStart    time.Time                    `json:"fetch_start"`
-	FetchEnd      time.Time                    `json:"fetch_end"`
-	FetchNS       int64                        `json:"fetch_ns"`
+	Source          string                       `json:"source"`
+	Archive         *experiment.BlockArtifact    `json:"archive,omitempty"`
+	Node            string                       `json:"node"`
+	FetchSession    uint64                       `json:"fetch_session"`
+	HeaderSession   uint64                       `json:"header_session"`
+	Request         uint64                       `json:"request"`
+	Header          ObservedHeader               `json:"header"`
+	Transactions    []experiment.BodyTransaction `json:"transactions"`
+	Artifact        string                       `json:"artifact"`
+	Offset          uint64                       `json:"offset"`
+	Bytes           uint64                       `json:"bytes"`
+	SHA256          string                       `json:"sha256"`
+	HeaderAt        time.Time                    `json:"header_at"`
+	FetchStart      time.Time                    `json:"fetch_start"`
+	FetchEnd        time.Time                    `json:"fetch_end"`
+	FetchNS         int64                        `json:"fetch_ns"`
+	HeaderToFetchNS int64                        `json:"header_to_fetch_ns"`
 }
 
 type bodySource struct {
@@ -69,25 +72,34 @@ type bodySource struct {
 	ready             chan struct{}
 	connectionContext context.Context
 	cancelConnection  context.CancelFunc
+	active            chan struct{}
 }
 
 // BodyCollector owns explicitly declared block-fetch clients. Its bounded
 // queue never stalls ChainSync: overflow is an experiment failure, not a drop
 // that can be silently omitted from outcome populations.
 type BodyCollector struct {
-	mu      sync.Mutex
-	closed  bool
-	sources map[string]*bodySource
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	done    chan struct{}
-	errMu   sync.Mutex
-	err     error
-	journal *experiment.Journal
-	magic   uint32
-	observe func(FetchedBody) error
-	fail    func(error)
+	mu       sync.Mutex
+	closed   bool
+	sources  map[string]*bodySource
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	done     chan struct{}
+	errMu    sync.Mutex
+	err      error
+	journal  *experiment.Journal
+	magic    uint32
+	observe  func(FetchedBody) error
+	fail     func(error)
+	evidence BodyCollectionSources
+}
+
+// BodyCollectionSources separates measured-node serving from explicitly
+// retained corpus bodies. IsCanonical resolves final full-hash ancestry.
+type BodyCollectionSources struct {
+	Archive     *experiment.BodyArchive
+	IsCanonical func(node, hash string) (bool, error)
 }
 
 // StartBodyCollector creates one separate fetch connection for each endpoint.
@@ -101,6 +113,7 @@ func StartBodyCollector(
 	j *experiment.Journal,
 	observe func(FetchedBody) error,
 	fail func(error),
+	evidence BodyCollectionSources,
 ) (*BodyCollector, error) {
 	if capacity <= 0 {
 		return nil, errors.New(
@@ -122,14 +135,15 @@ func StartBodyCollector(
 	}
 	run, cancel := context.WithCancel(ctx)
 	c := &BodyCollector{
-		sources: make(map[string]*bodySource),
-		ctx:     run,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		journal: j,
-		magic:   magic,
-		observe: observe,
-		fail:    fail,
+		sources:  make(map[string]*bodySource),
+		ctx:      run,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		journal:  j,
+		magic:    magic,
+		observe:  observe,
+		fail:     fail,
+		evidence: evidence,
 	}
 	for _, ep := range endpoints {
 		path := filepath.Join(directory, ep.Name+".bodies.cbor.gz")
@@ -215,13 +229,18 @@ func (c *BodyCollector) recordError(err error) {
 	c.cancel()
 }
 
-// BeginDisruption closes a declared source connection before a managed restart.
-// Only failures crossing this explicit boundary are eligible for a new attempt.
-func (c *BodyCollector) BeginDisruption(node string) (uint64, error) {
+// BeginDisruption pauses queued work and drains the active request before
+// closing its connection. A request error cannot be relabeled as cancellation
+// by a disruption that starts after that error.
+func (c *BodyCollector) BeginDisruption(
+	ctx context.Context,
+	node string,
+) (uint64, error) {
+	start := time.Now()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	s := c.sources[node]
 	if c.closed || s == nil {
+		c.mu.Unlock()
 		return 0, errors.New(
 			"cannot disrupt an unknown or finalized body source",
 		)
@@ -229,13 +248,37 @@ func (c *BodyCollector) BeginDisruption(node string) (uint64, error) {
 	select {
 	case <-s.ready:
 	default:
+		c.mu.Unlock()
 		return 0, errors.New("body source already has an active disruption")
 	}
+	gate := make(chan struct{})
+	s.ready = gate
+	active := s.active
+	c.mu.Unlock()
+	if active != nil {
+		select {
+		case <-active:
+		case <-ctx.Done():
+			c.mu.Lock()
+			close(gate)
+			c.mu.Unlock()
+			return 0, context.Cause(ctx)
+		}
+	}
+	c.mu.Lock()
 	s.cancelConnection()
 	s.generation++
-	s.ready = make(chan struct{})
 	s.connectionContext, s.cancelConnection = context.WithCancel(c.ctx)
-	return s.generation, nil
+	generation := s.generation
+	c.mu.Unlock()
+	err := c.journal.Append(
+		node+".blockfetch",
+		generation,
+		"body.quiesced",
+		time.Now(),
+		map[string]any{"duration_ns": time.Since(start).Nanoseconds()},
+	)
+	return generation, err
 }
 
 // EndDisruption releases queued work after the same managed node is ready.
@@ -255,18 +298,76 @@ func (c *BodyCollector) EndDisruption(node string, generation uint64) error {
 	return nil
 }
 
-func (c *BodyCollector) sourceConnection(
+func (c *BodyCollector) beginSourceWork(
+	ctx context.Context,
 	s *bodySource,
-) (uint64, <-chan struct{}, context.Context) {
+) (uint64, context.Context, chan struct{}, error) {
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return 0, nil, nil, err
+		}
+		c.mu.Lock()
+		ready := s.ready
+		select {
+		case <-ready:
+			active := make(chan struct{})
+			s.active = active
+			generation, connection := s.generation, s.connectionContext
+			c.mu.Unlock()
+			return generation, connection, active, nil
+		default:
+			c.mu.Unlock()
+		}
+		select {
+		case <-ctx.Done():
+			return 0, nil, nil, context.Cause(ctx)
+		case <-ready:
+		}
+	}
+}
+
+func (c *BodyCollector) endSourceWork(s *bodySource, active chan struct{}) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return s.generation, s.ready, s.connectionContext
+	s.active = nil
+	close(active)
+	c.mu.Unlock()
 }
 
 func (c *BodyCollector) run(ctx context.Context, s *bodySource) {
 	var resultErr error
+	unserved := make(map[string]bool)
 	var count, offset, attempt, connectionGeneration uint64
 	defer func() {
+		for hash, archived := range unserved {
+			if !archived {
+				resultErr = errors.Join(
+					resultErr,
+					errors.New(
+						"missing body invalidates losing or current-branch history",
+					),
+				)
+				continue
+			}
+			if c.evidence.IsCanonical == nil {
+				resultErr = errors.Join(
+					resultErr,
+					errors.New(
+						"retained body lacks a canonical ancestry resolver",
+					),
+				)
+				continue
+			}
+			canonical, err := c.evidence.IsCanonical(s.endpoint.Name, hash)
+			if err != nil || canonical {
+				resultErr = errors.Join(
+					resultErr,
+					err,
+					errors.New(
+						"missing current-branch node body cannot be certified by a corpus artifact",
+					),
+				)
+			}
+		}
 		resultErr = errors.Join(
 			resultErr,
 			s.gzip.Close(),
@@ -288,6 +389,7 @@ func (c *BodyCollector) run(ctx context.Context, s *bodySource) {
 				time.Now(),
 				map[string]any{
 					"records":            count,
+					"node_unavailable":   len(unserved),
 					"uncompressed_bytes": offset,
 					"artifact":           filepath.Base(s.path),
 					"sha256":             digest,
@@ -319,131 +421,156 @@ func (c *BodyCollector) run(ctx context.Context, s *bodySource) {
 			}
 			e = next
 		}
-	fetchAgain:
-		generation, ready, connectionContext := c.sourceConnection(s)
-		select {
-		case <-ctx.Done():
-			resultErr = context.Cause(ctx)
-			return
-		case <-ready:
-		}
-		if conn != nil && connectionGeneration != generation {
-			_ = conn.Close(context.WithoutCancel(ctx))
-			conn = nil
-		}
-		if conn == nil {
-			var err error
-			//nolint:contextcheck // This is the per-source child of the collection context, cancelled at a declared disruption.
-			conn, err = dialBodyCollector(
-				connectionContext,
-				s.endpoint.Address,
-				c.magic,
+		processed := func() bool {
+			generation, connectionContext, active, err := c.beginSourceWork(
+				ctx,
+				s,
 			)
 			if err != nil {
-				current, _, _ := c.sourceConnection(s)
-				writeErr := c.journal.Append(
-					s.endpoint.Name+".blockfetch",
-					generation,
-					"body.connection.failed",
-					time.Now(),
-					map[string]any{
-						"header":              e.Header,
-						"error":               err.Error(),
-						"declared_disruption": current != generation,
-					},
-				)
-				if writeErr != nil {
-					resultErr = writeErr
-					return
-				}
-				if current != generation && ctx.Err() == nil {
-					goto fetchAgain
-				}
 				resultErr = err
-				return
+				return false
 			}
-			connectionGeneration = generation
-		}
-		attempt++
-		start := time.Now()
-		block, err := conn.BlockFetch().Client.GetBlock(
-			pcommon.NewPoint(e.Header.Slot, e.Header.Hash),
-		)
-		end := time.Now()
-		if err != nil {
-			current, _, _ := c.sourceConnection(s)
-			if writeErr := c.journal.Append(s.endpoint.Name+".blockfetch", generation, "body.attempt.failed", end, map[string]any{"attempt": attempt, "header": e.Header, "error": err.Error(), "declared_disruption": current != generation, "duration_ns": end.Sub(start).Nanoseconds()}); writeErr != nil {
-				resultErr = writeErr
-				return
-			}
-			if current != generation && ctx.Err() == nil {
+			defer c.endSourceWork(s, active)
+			if conn != nil && connectionGeneration != generation {
 				_ = conn.Close(context.WithoutCancel(ctx))
 				conn = nil
-				// The interrupted header stays ahead of all queued work.
-				goto fetchAgain
 			}
-			resultErr = fmt.Errorf("fetch observed full block: %w", err)
-			return
-		}
-		if block.Hash().String() != hex.EncodeToString(e.Header.Hash) ||
-			block.PrevHash().
-				String() !=
-				hex.EncodeToString(
-					e.Header.PrevHash,
-				) ||
-			block.SlotNumber() != e.Header.Slot ||
-			block.BlockNumber() != e.Header.BlockNumber {
-			resultErr = errors.New(
-				"fetched body does not match the observed full header",
+			if conn == nil {
+				var err error
+				//nolint:contextcheck // This is the per-source child of the collection context, cancelled at a declared disruption.
+				conn, err = dialBodyCollector(
+					connectionContext,
+					s.endpoint.Address,
+					c.magic,
+				)
+				if err != nil {
+					writeErr := c.journal.Append(
+						s.endpoint.Name+".blockfetch",
+						generation,
+						"body.connection.failed",
+						time.Now(),
+						map[string]any{
+							"header":              e.Header,
+							"error":               err.Error(),
+							"declared_disruption": false,
+						},
+					)
+					if writeErr != nil {
+						resultErr = writeErr
+						return false
+					}
+					resultErr = err
+					return false
+				}
+				connectionGeneration = generation
+			}
+			attempt++
+			start := time.Now()
+			block, err := conn.BlockFetch().Client.GetBlock(
+				pcommon.NewPoint(e.Header.Slot, e.Header.Hash),
 			)
-			return
-		}
-		raw := block.Cbor()
-		digest := sha256.Sum256(raw)
-		var size [8]byte
-		binary.BigEndian.PutUint64(size[:], uint64(len(raw)))
-		if _, err = s.gzip.Write(size[:]); err == nil {
-			_, err = s.gzip.Write(raw)
-		}
-		if err != nil {
-			resultErr = err
-			return
-		}
-		count++
-		body := FetchedBody{
-			Node:          e.Node,
-			FetchSession:  connectionGeneration,
-			HeaderSession: e.Session,
-			Request:       attempt,
-			Header:        *e.Header,
-			Artifact:      filepath.Base(s.path),
-			Offset:        offset + 8,
-			Bytes:         uint64(len(raw)),
-			SHA256:        hex.EncodeToString(digest[:]),
-			HeaderAt:      e.At.UTC(),
-			FetchStart:    start.UTC(),
-			FetchEnd:      end.UTC(),
-			FetchNS:       end.Sub(start).Nanoseconds(),
-		}
-		for _, tx := range block.Transactions() {
-			body.Transactions = append(
-				body.Transactions,
-				experiment.BodyTransaction{
-					Hash:          tx.Hash().String(),
-					DeclaredValid: tx.IsValid(),
-				},
-			)
-		}
-		offset += 8 + uint64(len(raw))
-		if err = c.journal.Append(e.Node+".blockfetch", connectionGeneration, "body.fetched", end, body); err != nil {
-			resultErr = err
-			return
-		}
-		if c.observe != nil {
-			if err = c.observe(body); err != nil {
+			end := time.Now()
+			var archive *experiment.BlockArtifact
+			source := "measured-node"
+			if err != nil {
+				if writeErr := c.journal.Append(s.endpoint.Name+".blockfetch", generation, "body.attempt.failed", end, map[string]any{"attempt": attempt, "header": e.Header, "error": err.Error(), "declared_disruption": false, "duration_ns": end.Sub(start).Nanoseconds()}); writeErr != nil {
+					resultErr = writeErr
+					return false
+				}
+				if !errors.Is(err, blockfetch.ErrNoBlocks) {
+					resultErr = fmt.Errorf("fetch observed full block: %w", err)
+					return false
+				}
+				hash := hex.EncodeToString(e.Header.Hash)
+				unserved[hash] = false
+				start = time.Now()
+				var entry experiment.BlockArtifact
+				block, entry, err = c.evidence.Archive.Read(hash)
+				end = time.Now()
+				if errors.Is(err, experiment.ErrArchivedBodyAbsent) {
+					return true
+				}
+				if err != nil {
+					resultErr = err
+					return false
+				}
+				archive = &entry
+				source = "corpus-archive"
+				unserved[hash] = true
+			} else {
+				delete(unserved, hex.EncodeToString(e.Header.Hash))
+			}
+			if block.Hash().String() != hex.EncodeToString(e.Header.Hash) ||
+				block.PrevHash().
+					String() !=
+					hex.EncodeToString(
+						e.Header.PrevHash,
+					) ||
+				block.SlotNumber() != e.Header.Slot ||
+				block.BlockNumber() != e.Header.BlockNumber {
+				resultErr = errors.New(
+					"fetched body does not match the observed full header",
+				)
+				return false
+			}
+			raw := block.Cbor()
+			digest := sha256.Sum256(raw)
+			var size [8]byte
+			binary.BigEndian.PutUint64(size[:], uint64(len(raw)))
+			if _, err = s.gzip.Write(size[:]); err == nil {
+				_, err = s.gzip.Write(raw)
+			}
+			if err != nil {
 				resultErr = err
-				return
+				return false
 			}
+			count++
+			body := FetchedBody{
+				Source:          source,
+				Archive:         archive,
+				Node:            e.Node,
+				FetchSession:    connectionGeneration,
+				HeaderSession:   e.Session,
+				Request:         attempt,
+				Header:          *e.Header,
+				Artifact:        filepath.Base(s.path),
+				Offset:          offset + 8,
+				Bytes:           uint64(len(raw)),
+				SHA256:          hex.EncodeToString(digest[:]),
+				HeaderAt:        e.At.UTC(),
+				FetchStart:      start.UTC(),
+				FetchEnd:        end.UTC(),
+				FetchNS:         end.Sub(start).Nanoseconds(),
+				HeaderToFetchNS: start.Sub(e.At).Nanoseconds(),
+			}
+			if archive != nil {
+				body.FetchSession = 0
+				body.Request = 0
+			}
+			for _, tx := range block.Transactions() {
+				body.Transactions = append(
+					body.Transactions,
+					experiment.BodyTransaction{
+						Hash:          tx.Hash().String(),
+						DeclaredValid: tx.IsValid(),
+					},
+				)
+			}
+			offset += 8 + uint64(len(raw))
+			if err = c.journal.Append(e.Node+".blockfetch", connectionGeneration, "body.fetched", end, body); err != nil {
+				resultErr = err
+				return false
+			}
+			if c.observe != nil {
+				if err = c.observe(body); err != nil {
+					resultErr = err
+					return false
+				}
+			}
+			return true
+		}()
+		if !processed {
+			return
 		}
 	}
 }

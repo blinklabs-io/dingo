@@ -251,6 +251,8 @@ func (o *ChainObservers) session(
 	if err != nil {
 		return false, fmt.Errorf("dial %s: %w", ep.Address, err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stop()
 
 	rollForward := func(
 		_ chainsync.CallbackContext,

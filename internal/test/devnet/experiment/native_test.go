@@ -62,9 +62,12 @@ func TestNativeCaptureVerifiesActualPrettySDKExportAndFinalization(
 	}
 	_, span := tracer.Start(
 		t.Context(),
-		"chain.receive",
+		"tx.admission.submission",
 		trace.WithAttributes(
 			attribute.String("long", strings.Repeat("x", 128*1024)),
+			attribute.String("admission.submission", "1"),
+			attribute.String("tx.hash", strings.Repeat("1", 64)),
+			attribute.String("admission.outcome", "invalid"),
 		),
 	)
 	span.End()
@@ -87,6 +90,16 @@ func TestNativeCaptureVerifiesActualPrettySDKExportAndFinalization(
 	)
 	require.Len(t, records, 4)
 	require.NoError(t, quality.Verify())
+	facts, err := NativeAdmissions(records[2])
+	require.NoError(t, err)
+	require.Len(t, facts, 1)
+	var missingIdentity nativeSpan
+	require.NoError(t, json.Unmarshal(records[2], &missingIdentity))
+	missingIdentity.SpanContext = nil
+	uncertified, err := json.Marshal(missingIdentity)
+	require.NoError(t, err)
+	_, err = NativeAdmissions(uncertified)
+	require.ErrorContains(t, err, "identity")
 	var misplacedFinalizer NativeCapture
 	for _, raw := range records {
 		var decoded nativeSpan
@@ -128,4 +141,21 @@ func TestNativeCaptureVerifiesActualPrettySDKExportAndFinalization(
 	)
 	var invalid NativeCapture
 	require.ErrorContains(t, invalid.Observe(negative), "interval")
+}
+
+func TestNativeCountsRequireExplicitNumericZero(t *testing.T) {
+	t.Parallel()
+	value, err := nativeCount(
+		map[string]json.RawMessage{"count": json.RawMessage(`0`)},
+		"count",
+	)
+	require.NoError(t, err)
+	require.Zero(t, value)
+	_, err = nativeCount(
+		map[string]json.RawMessage{"count": json.RawMessage(`null`)},
+		"count",
+	)
+	require.Error(t, err)
+	_, err = nativeCount(map[string]json.RawMessage{}, "count")
+	require.Error(t, err)
 }

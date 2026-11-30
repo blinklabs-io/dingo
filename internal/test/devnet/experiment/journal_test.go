@@ -20,7 +20,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -79,6 +82,22 @@ func TestJournalRetainsConcurrentSourcesAndLosingHistory(t *testing.T) {
 }
 
 type shortWriter struct{}
+
+type eofWriter struct{}
+
+func (eofWriter) Write([]byte) (int, error) { return 0, io.EOF }
+
+type failedSyncFile struct {
+	*os.File
+	failure error
+}
+
+func (f failedSyncFile) Sync() error {
+	if f.failure != nil {
+		return f.failure
+	}
+	return f.File.Sync()
+}
 
 func TestJournalRequiresExactFramingAndFinalizerIdentity(t *testing.T) {
 	t.Parallel()
@@ -201,4 +220,143 @@ func TestStreamRejectsCorruptionAndWriterFailure(t *testing.T) {
 			nil,
 		),
 	)
+}
+
+func TestStreamFailureRetainsTheUnparsedRawTail(t *testing.T) {
+	t.Parallel()
+	for name, input := range map[string]string{
+		"parser":   `{"broken":no}` + "\n" + strings.Repeat("diagnostic tail\n", 20000),
+		"callback": `{"valid":true}` + "\n" + strings.Repeat("diagnostic tail\n", 20000),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var raw bytes.Buffer
+			err := CaptureStream(
+				strings.NewReader(input),
+				&raw,
+				NewJournal(io.Discard),
+				"node",
+				1,
+				func(JSONRecord) error {
+					return errors.New("consumer failed")
+				},
+			)
+			require.Error(t, err)
+			require.Equal(t, input, raw.String())
+		})
+	}
+}
+
+func TestRawSinkEOFCannotCertifyEmptyCapture(t *testing.T) {
+	t.Parallel()
+	require.ErrorIs(
+		t,
+		CaptureStream(
+			strings.NewReader(`{"present":true}`),
+			eofWriter{},
+			NewJournal(io.Discard),
+			"node",
+			1,
+			nil,
+		),
+		io.EOF,
+	)
+	require.NoError(
+		t,
+		CaptureStream(
+			strings.NewReader(""),
+			eofWriter{},
+			NewJournal(io.Discard),
+			"node",
+			1,
+			nil,
+		),
+	)
+}
+
+func TestJournalIdentitiesMustRoundTripWithoutReplacement(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	j := NewJournal(&out)
+	require.NoError(t, j.Append("節点", 1, "境界", time.Time{}, nil))
+	require.NoError(t, j.Finish(nil))
+	require.NoError(t, ReadJournal(&out, func(r Record) error {
+		require.Equal(t, "節点", r.Source)
+		require.Equal(t, "境界", r.Kind)
+		return nil
+	}))
+	for _, source := range []string{string([]byte{0xff}), string([]byte{0xfe})} {
+		j := NewJournal(io.Discard)
+		require.Error(t, j.Append(source, 1, "event", time.Time{}, nil))
+		require.Error(t, j.Finish(nil))
+	}
+}
+
+func TestTrialReceiptRequiresSuccessfulSyncAndExactJournal(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			directory := t.TempDir()
+			path := filepath.Join(directory, "execution.jsonl")
+			j, file, err := OpenJournal(path)
+			require.NoError(t, err)
+			defer file.Close() //nolint:errcheck
+			require.NoError(
+				t,
+				j.Append(
+					"node",
+					1,
+					"event",
+					time.Time{},
+					map[string]int{"value": 1},
+				),
+			)
+			var syncErr error
+			if fail {
+				syncErr = errors.New("sync failed")
+			}
+			cleaned := false
+			err = FinishRecording(
+				j,
+				failedSyncFile{file, syncErr},
+				directory,
+				nil,
+				func() error { cleaned = true; return nil },
+			)
+			if fail {
+				require.ErrorIs(t, err, syncErr)
+				require.False(t, cleaned)
+				require.ErrorIs(
+					t,
+					ReadCompletedTrial(directory, nil),
+					os.ErrNotExist,
+				)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, cleaned)
+			require.NoError(t, ReadCompletedTrial(directory, nil))
+			replacement, err := os.Create(path)
+			require.NoError(t, err)
+			defer replacement.Close() //nolint:errcheck
+			changed := NewJournal(replacement)
+			require.NoError(
+				t,
+				changed.Append(
+					"node",
+					1,
+					"event",
+					time.Time{},
+					map[string]int{"value": 2},
+				),
+			)
+			require.NoError(t, changed.Finish(nil))
+			require.NoError(t, replacement.Sync())
+			require.NoError(t, replacement.Close())
+			require.ErrorContains(
+				t,
+				ReadCompletedTrial(directory, nil),
+				"receipt",
+			)
+		})
+	}
 }

@@ -20,11 +20,14 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,6 +38,7 @@ import (
 type GeneratorPlan struct {
 	Process             ProcessSpec `json:"process"`
 	Target              string      `json:"target"`
+	Endpoint            string      `json:"endpoint"`
 	DeclaredOffers      uint64      `json:"declared_offers"`
 	MinimumPulls        uint64      `json:"minimum_pulls"`
 	ExpectedUnavailable uint64      `json:"expected_unavailable"`
@@ -51,6 +55,7 @@ type ReferenceGenerator struct {
 // StartGenerator starts the real NtN generator after network readiness. A
 // successful exit without the declared offers, pulls and summary cannot pass.
 func StartGenerator(
+	ctx context.Context,
 	p GeneratorPlan,
 	directory string,
 	j *Journal,
@@ -71,6 +76,13 @@ func StartGenerator(
 			"reference generator script is not a declared checksummed input",
 		)
 	}
+	raw, err := os.ReadFile(input)
+	if err != nil {
+		return nil, err
+	}
+	if err = verifyGeneratorScriptTarget(raw, p.Endpoint); err != nil {
+		return nil, err
+	}
 	for _, arg := range p.Process.Arguments {
 		if arg == "--cardano-tracer" || arg == "-t" ||
 			strings.HasPrefix(arg, "--cardano-tracer=") {
@@ -81,6 +93,7 @@ func StartGenerator(
 	}
 	g := &ReferenceGenerator{plan: p}
 	proc, err := StartCommand(
+		ctx,
 		p.Process,
 		directory,
 		j,
@@ -108,6 +121,67 @@ func StartGenerator(
 	}
 	g.Process = proc
 	return g, nil
+}
+
+func verifyGeneratorScriptTarget(raw []byte, endpoint string) error {
+	if _, _, err := net.SplitHostPort(endpoint); err != nil {
+		return err
+	}
+	var commands []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &commands); err != nil {
+		return err
+	}
+	benchmarks := 0
+	for _, command := range commands {
+		submit, ok := command["Submit"]
+		if !ok {
+			continue
+		}
+		var arguments []json.RawMessage
+		if err := json.Unmarshal(submit, &arguments); err != nil ||
+			len(arguments) != 4 {
+			return errors.New("invalid generator Submit action")
+		}
+		var destination map[string]json.RawMessage
+		if err := json.Unmarshal(arguments[1], &destination); err != nil {
+			return err
+		}
+		benchmark, ok := destination["Benchmark"]
+		if !ok {
+			continue
+		}
+		var parameters []json.RawMessage
+		if err := json.Unmarshal(benchmark, &parameters); err != nil ||
+			len(parameters) != 3 {
+			return errors.New("invalid generator Benchmark destination")
+		}
+		var targets []struct {
+			Address string `json:"addr"`
+			Port    uint16 `json:"port"`
+		}
+		if err := json.Unmarshal(parameters[0], &targets); err != nil ||
+			len(targets) == 0 {
+			return errors.New("generator Benchmark lacks target endpoints")
+		}
+		for _, target := range targets {
+			if target.Port == 0 ||
+				net.JoinHostPort(
+					target.Address,
+					strconv.FormatUint(uint64(target.Port), 10),
+				) != endpoint {
+				return errors.New(
+					"generator script destination differs from its declared target",
+				)
+			}
+		}
+		benchmarks++
+	}
+	if benchmarks == 0 {
+		return errors.New(
+			"generator script has no verified Benchmark submission",
+		)
+	}
+	return nil
 }
 
 // Finish checks the source barrier after all submission workers, complete pipe

@@ -29,6 +29,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -242,11 +243,19 @@ func (c *ObservedChain) rewindLocked(point ChainPoint) {
 		c.tip = ChainTip{}
 	} else {
 		keep := 0
-		for _, h := range c.headers {
-			if h.Slot > point.Slot || (h.Slot == point.Slot && !bytes.Equal(h.Hash, point.Hash)) {
+		for i, header := range slices.Backward(c.headers) {
+			if header.Slot == point.Slot && bytes.Equal(header.Hash, point.Hash) {
+				keep = i + 1
 				break
 			}
-			keep++
+		}
+		if keep == 0 {
+			for _, h := range c.headers {
+				if h.Slot >= point.Slot {
+					break
+				}
+				keep++
+			}
 		}
 		c.headers = c.headers[:keep]
 		// A neighboring slot or a different hash cannot supply the block
