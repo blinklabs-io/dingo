@@ -4684,6 +4684,112 @@ func TestChainsyncServerRequestNextEmitsInitialRollbackToIntersect(
 	)
 }
 
+// appendLinkedBlock adds block number n at slot n, linked to prev, and
+// publishes it as the ledger tip. Its CBOR is the one-element array [n], so a
+// test can tell which block a RollForward carried.
+func (f *chainsyncServerFixture) appendLinkedBlock(
+	t *testing.T,
+	n int,
+	prev gledger.Blake2b256,
+) (ocommon.Point, gledger.Blake2b256) {
+	t.Helper()
+	header, ok := newTestBlockHeader(
+		uint64(n),
+		uint64(n),
+		byte(n),
+	).(*testBlockHeader)
+	require.True(t, ok)
+	header.prevHash = prev
+	block := &testBlock{
+		BlockHeader: header,
+		blockType:   1,
+		cbor:        testLinkedBlockCbor(n),
+	}
+	require.NoError(
+		t,
+		f.o.ledgerState.Chain().AddBlock(context.Background(), block, nil),
+	)
+	point := ocommon.NewPoint(uint64(n), header.hash.Bytes())
+	f.setTip(block, point)
+	return point, header.hash
+}
+
+// testLinkedBlockCbor is the CBOR appendLinkedBlock gives block n (n < 24).
+func testLinkedBlockCbor(n int) []byte {
+	return []byte{0x81, byte(n)}
+}
+
+// appendLinkedBlocks adds blocks 1..n with appendLinkedBlock and returns each
+// block's point.
+func (f *chainsyncServerFixture) appendLinkedBlocks(
+	t *testing.T,
+	n int,
+) []ocommon.Point {
+	t.Helper()
+	points := make([]ocommon.Point, 0, n)
+	var prev gledger.Blake2b256
+	for i := 1; i <= n; i++ {
+		var point ocommon.Point
+		point, prev = f.appendLinkedBlock(t, i, prev)
+		points = append(points, point)
+	}
+	return points
+}
+
+// requireServesFromIntersect asserts the replies a client must get once its
+// read pointer is at intersect: a RollBackward to intersect, a RollForward of
+// each of the given appendLinkedBlock blocks in order, then AwaitReply at the
+// tip.
+func (f *chainsyncServerFixture) requireServesFromIntersect(
+	t *testing.T,
+	intersect ocommon.Point,
+	blocks ...int,
+) {
+	t.Helper()
+	require.NoError(t, f.h.RequestNext())
+	msg := f.observe(t)
+	require.True(t, msg.IsRollBackward(), "expected RollBackward first")
+	gotPoint, ok := msg.Point()
+	require.True(t, ok)
+	require.Equal(t, intersect, gotPoint, "rollback must target the intersect")
+	for _, n := range blocks {
+		require.NoError(t, f.h.RequestNext())
+		msg := f.observe(t)
+		require.True(
+			t,
+			msg.IsRollForward(),
+			"expected RollForward of block %d",
+			n,
+		)
+		_, blockCbor, _, ok := msg.RollForwardNtC()
+		require.True(t, ok)
+		require.Equal(t, testLinkedBlockCbor(n), blockCbor, "block %d", n)
+	}
+	require.NoError(t, f.h.RequestNext())
+	require.True(t, f.observe(t).IsAwaitReply(), "expected AwaitReply at tip")
+}
+
+// TestChainsyncServerFindIntersectAfterRequestNextMovesReadPointer verifies a
+// client that sends RequestNext before its first FindIntersect is still served
+// from the intersection it is told was found, not from the position its
+// earlier RequestNext created.
+func TestChainsyncServerFindIntersectAfterRequestNextMovesReadPointer(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	point1 := f.appendLinkedBlocks(t, 3)[0]
+
+	require.NoError(t, f.h.RequestNext())
+	require.True(t, f.observe(t).IsRollBackward(), "expected RollBackward")
+
+	require.NoError(t, f.h.FindIntersect([]ocommon.Point{point1}))
+	require.True(t, f.observe(t).IsIntersectFound(), "expected IntersectFound")
+
+	f.requireServesFromIntersect(t, point1, 2, 3)
+}
+
 // TestChainsyncServerRequestNextEmitsRollForwardWithExactBlock verifies an
 // available iterator block is sent immediately as a RollForward carrying the
 // exact block type, block CBOR and tip.
