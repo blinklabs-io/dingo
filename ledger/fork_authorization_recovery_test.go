@@ -116,6 +116,14 @@ func TestForkAncestryAuthorizationRecovery(t *testing.T) {
 			assert.Equal(t, fixture.currentTip, ls.currentTip)
 			if state == "current" || state == "tip-moved" {
 				assert.Equal(t, 2, ls.chain.HeaderCount())
+				assert.Equal(
+					t,
+					ls.loadConsensusSnapshot().generation,
+					ls.chain.QueuedHeaderCryptoVerificationGeneration(
+						ocommon.NewPoint(parent.SlotNumber(), parent.Hash().Bytes()),
+					),
+					"retained ancestry must be queued with the current verdict",
+				)
 				select {
 				case e := <-resyncCh:
 					t.Fatalf("%s ancestry unexpectedly resynced: %+v", state, e)
