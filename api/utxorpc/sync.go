@@ -22,6 +22,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync/syncconnect"
@@ -31,6 +32,25 @@ import (
 type syncServiceServer struct {
 	syncconnect.UnimplementedSyncServiceHandler
 	utxorpc *Utxorpc
+}
+
+// blockRefHashError rejects a block reference whose hash is not a block
+// header hash. Origin, slot 0 with no hash, names no block to fetch but is a
+// point a stream can follow from, so allowOrigin admits it.
+func blockRefHashError(slot uint64, hash []byte, allowOrigin bool) error {
+	if len(hash) == lcommon.Blake2b256Size ||
+		(allowOrigin && slot == 0 && len(hash) == 0) {
+		return nil
+	}
+	return connect.NewError(
+		connect.CodeInvalidArgument,
+		fmt.Errorf(
+			"block ref at slot %d has a %d-byte hash, want %d",
+			slot,
+			len(hash),
+			lcommon.Blake2b256Size,
+		),
+	)
 }
 
 // FetchBlock
@@ -69,6 +89,11 @@ func (s *syncServiceServer) FetchBlock(
 	var points []ocommon.Point
 	if len(ref) > 0 {
 		for _, blockRef := range ref {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), false,
+			); err != nil {
+				return nil, err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -92,6 +117,12 @@ func (s *syncServiceServer) FetchBlock(
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, readStateContextError(ctxErr)
+			}
+			if errors.Is(err, models.ErrBlockNotFound) {
+				return nil, connect.NewError(
+					connect.CodeNotFound,
+					fmt.Errorf("block not found at slot %d", point.Slot),
+				)
 			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
@@ -154,6 +185,11 @@ func (s *syncServiceServer) DumpHistory(
 	var startPoint ocommon.Point
 	inclusive := true
 	if startToken != nil {
+		if err := blockRefHashError(
+			startToken.GetSlot(), startToken.GetHash(), false,
+		); err != nil {
+			return nil, err
+		}
 		startPoint = ocommon.NewPoint(
 			startToken.GetSlot(),
 			startToken.GetHash(),
@@ -230,6 +266,11 @@ func (s *syncServiceServer) FollowTip(
 	var points []ocommon.Point
 	if len(intersect) > 0 {
 		for _, blockRef := range intersect {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), true,
+			); err != nil {
+				return err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -251,10 +292,10 @@ func (s *syncServiceServer) FollowTip(
 		return s.utxorpc.historyExpiredError(err)
 	}
 	if point == nil {
-		s.utxorpc.config.Logger.Error(
-			"nil point returned",
+		return connect.NewError(
+			connect.CodeNotFound,
+			errors.New("no intersection found"),
 		)
-		return errors.New("nil point returned")
 	}
 
 	// Create our chain iterator
