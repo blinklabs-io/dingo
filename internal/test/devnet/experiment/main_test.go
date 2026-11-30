@@ -1,3 +1,5 @@
+//go:build linux
+
 // Copyright 2026 Blink Labs Software
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,14 +14,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package plannerstats
+package experiment
 
-import "time"
+import (
+	"testing"
 
-// SetTickSource replaces the periodic trigger so an external test package
-// can fire it without waiting on the clock.
-func SetTickSource(m *Manager, tick <-chan time.Time) {
-	m.newTick = func() (<-chan time.Time, func()) {
-		return tick, func() {}
-	}
+	"go.uber.org/goleak"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
 }

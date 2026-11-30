@@ -20,8 +20,8 @@ Two networks are available, selected by a Docker Compose profile:
 
 The Go test harness lives alongside this directory: `internal/test/devnet/`
 (helpers and config loader at the top level, runnable scenarios under
-`internal/test/devnet/scenarios/`). Every Go file in the tree has a `linux`
-build constraint because the harness requires a native Linux Docker engine,
+`internal/test/devnet/scenarios/`). The scenario harness has a `linux`
+build constraint because it requires a native Linux Docker engine,
 Bash, Linux container networking, and Unix ownership semantics. Code that talks
 to a running network additionally requires the `devnet` build tag, and
 conformance-only tests also require `devnet_conformance` (see Test scenarios
@@ -33,6 +33,13 @@ only the `linux` constraint, so its unit tests run in the ordinary Linux
 `go test ./...` with no Docker involved. That is what keeps an invalid
 accelerated spec or a broken rollback rule from only surfacing as a mysterious
 DevNet stall.
+
+The [controlled benchmark adapters](experiment/README.md) also reuse these
+helpers through `testing.TB` while controlling ordinary daemon executables.
+Their record framing, journal and transaction-accounting logic runs without
+a network in Linux unit tests. All adapter files retain the directory-wide
+Linux build constraint. The adapters do
+not require the scenario deployment environment.
 
 ## Topology — dingo mode (default)
 
@@ -644,8 +651,8 @@ chain tip/growth) can be compared against the reference implementation
 
 `internal/test/devnet/endpoints_conformance.go`'s `DingoProducerNtcAddr()`
 and `CardanoProducerNtcAddr()` return these host addresses, and
-`internal/nodeparity`'s `SnapshotAtTip(addr, magic)` (shared with
-`cmd/node-parity`; this scenario is not the only caller) queries one node's
+`internal/nodeparity`'s `SnapshotAtTip(addr, magic)` (shared with the
+live parity tests; this scenario is not the only caller) queries one node's
 current protocol parameters, stake distribution, and whole UTxO set
 (normalized into a comparable form) via a single acquired LocalStateQuery
 session; `DiffSnapshots(a, b)` reports every divergence between two such

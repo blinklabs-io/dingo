@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
@@ -58,8 +59,54 @@ type ChainObservers struct {
 	magic     uint32
 	logf      func(format string, args ...any)
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	journal *experiment.Journal
+	errMu   sync.Mutex
+	err     error
+	sink    func(ChainObservation) error
+}
+
+// ChainObservation identifies a received header or a full intersection/rollback
+// point. At is callback occurrence, not the later body-fetch completion time.
+type ChainObservation struct {
+	Node    string
+	Session uint64
+	Kind    string
+	At      time.Time
+	Header  *ObservedHeader
+	Point   *ChainPoint
+	Tip     ChainTip
+}
+
+// ObserverOption configures evidence collection for controlled experiments.
+type ObserverOption func(*ChainObservers)
+
+// WithObservationJournal retains every header, rollback and connection boundary
+// independently of the bounded scenario state. It adds a header-only client;
+// it does not fetch bodies or make this client an eligible cluster member.
+func WithObservationJournal(j *experiment.Journal) ObserverOption {
+	return func(o *ChainObservers) { o.journal = j }
+}
+
+// WithChainEvidenceSink feeds a declared external collector. The sink must
+// enqueue without blocking and report overflow; a loss invalidates capture.
+func WithChainEvidenceSink(sink func(ChainObservation) error) ObserverOption {
+	return func(o *ChainObservers) { o.sink = sink }
+}
+
+func (o *ChainObservers) collect(e ChainObservation) error {
+	if o.sink == nil {
+		return nil
+	}
+	if err := o.sink(e); err != nil {
+		o.errMu.Lock()
+		o.err = errors.Join(o.err, err)
+		o.errMu.Unlock()
+		o.cancel()
+		return err
+	}
+	return nil
 }
 
 // StartObservers opens a ChainSync session to every endpoint and follows
@@ -71,6 +118,7 @@ func StartObservers(
 	endpoints []NodeEndpoint,
 	magic uint32,
 	logf func(format string, args ...any),
+	opts ...ObserverOption,
 ) *ChainObservers {
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -89,6 +137,9 @@ func StartObservers(
 		logf:      logf,
 		cancel:    cancel,
 	}
+	for _, opt := range opts {
+		opt(o)
+	}
 	for _, ep := range endpoints {
 		o.wg.Add(1)
 		go func(ep NodeEndpoint) {
@@ -97,6 +148,30 @@ func StartObservers(
 		}(ep)
 	}
 	return o
+}
+
+// Err reports a durable recording failure. Reconnecting cannot repair a lost
+// record, so this error cancels all sessions and invalidates the experiment.
+func (o *ChainObservers) Err() error { o.errMu.Lock(); defer o.errMu.Unlock(); return o.err }
+
+func (o *ChainObservers) record(
+	node string,
+	session uint64,
+	kind string,
+	at time.Time,
+	data any,
+) error {
+	if o.journal == nil {
+		return nil
+	}
+	err := o.journal.Append(node+".chainsync", session, kind, at, data)
+	if err != nil {
+		o.errMu.Lock()
+		o.err = errors.Join(o.err, err)
+		o.errMu.Unlock()
+		o.cancel()
+	}
+	return err
 }
 
 // Group returns the observed chains, for waiting on conditions.
@@ -126,8 +201,16 @@ func (o *ChainObservers) follow(ctx context.Context, ep NodeEndpoint) {
 		return
 	}
 	backoff := observerMinBackoff
+	var session uint64
 	for ctx.Err() == nil {
-		established, err := o.session(ctx, ep, chain)
+		session++
+		if err := o.record(ep.Name, session, "chain.connect_attempt", time.Now(), ep); err != nil {
+			return
+		}
+		established, err := o.session(ctx, ep, chain, session)
+		if recordErr := o.record(ep.Name, session, "chain.disconnect", time.Now(), map[string]any{"error": fmt.Sprint(err), "established": established}); recordErr != nil {
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -161,12 +244,15 @@ func (o *ChainObservers) session(
 	ctx context.Context,
 	ep NodeEndpoint,
 	chain *ObservedChain,
+	session uint64,
 ) (established bool, err error) {
 	dialer := &net.Dialer{Timeout: observerDialTimeout}
 	rawConn, err := dialer.DialContext(ctx, "tcp", ep.Address)
 	if err != nil {
 		return false, fmt.Errorf("dial %s: %w", ep.Address, err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stop()
 
 	rollForward := func(
 		_ chainsync.CallbackContext,
@@ -174,6 +260,7 @@ func (o *ChainObservers) session(
 		headerAny any,
 		tip chainsync.Tip,
 	) error {
+		at := time.Now()
 		header, ok := headerAny.(lcommon.BlockHeader)
 		if !ok {
 			return fmt.Errorf(
@@ -198,6 +285,12 @@ func (o *ChainObservers) session(
 			certified, present := dijkstraHeader.LeiosCertified()
 			observed.LeiosCertified = present && certified
 		}
+		if err := o.record(ep.Name, session, "chain.roll_forward", at, map[string]any{"header": observed, "tip": tipFrom(tip)}); err != nil {
+			return err
+		}
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_forward", At: at, Header: &observed, Tip: tipFrom(tip)}); err != nil {
+			return err
+		}
 		chain.RollForward(
 			observed,
 			tipFrom(tip),
@@ -209,6 +302,14 @@ func (o *ChainObservers) session(
 		point pcommon.Point,
 		tip chainsync.Tip,
 	) error {
+		at := time.Now()
+		observedPoint := ChainPoint{Slot: point.Slot, Hash: point.Hash}
+		if err := o.record(ep.Name, session, "chain.roll_backward", at, map[string]any{"point": observedPoint, "tip": tipFrom(tip)}); err != nil {
+			return err
+		}
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_backward", At: at, Point: &observedPoint, Tip: tipFrom(tip)}); err != nil {
+			return err
+		}
 		chain.RollBackward(
 			ChainPoint{Slot: point.Slot, Hash: point.Hash},
 			tipFrom(tip),
@@ -217,10 +318,21 @@ func (o *ChainObservers) session(
 	}
 	intersectFound := func(
 		_ chainsync.CallbackContext,
-		_ pcommon.Point,
+		point pcommon.Point,
 		tip chainsync.Tip,
 	) error {
-		chain.ObserveServerTip(tipFrom(tip))
+		at := time.Now()
+		observedPoint := ChainPoint{Slot: point.Slot, Hash: point.Hash}
+		if err := o.record(ep.Name, session, "chain.intersect", at, map[string]any{"point": observedPoint, "tip": tipFrom(tip)}); err != nil {
+			return err
+		}
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "intersect", At: at, Point: &observedPoint, Tip: tipFrom(tip)}); err != nil {
+			return err
+		}
+		chain.ReconcileIntersection(
+			ChainPoint{Slot: point.Slot, Hash: point.Hash},
+			tipFrom(tip),
+		)
 		return nil
 	}
 
@@ -256,6 +368,9 @@ func (o *ChainObservers) session(
 		return false, fmt.Errorf("observer %s: sync: %w", ep.Name, err)
 	}
 	chain.Connected()
+	if err := o.record(ep.Name, session, "chain.connected", time.Now(), ep); err != nil {
+		return false, err
+	}
 	o.logf("observer %s: following chain from %s", ep.Name, ep.Address)
 
 	select {
