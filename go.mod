@@ -21,8 +21,8 @@ require (
 	github.com/blinklabs-io/bursa v0.25.0
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
-	github.com/blinklabs-io/gouroboros v0.222.0
-	github.com/blinklabs-io/ouroboros-mock v0.21.4
+	github.com/blinklabs-io/gouroboros v0.224.0
+	github.com/blinklabs-io/ouroboros-mock v0.22.0
 	github.com/blinklabs-io/plutigo v0.13.1
 	github.com/blockfrost/blockfrost-go v0.5.0
 	github.com/btcsuite/btcd/btcutil v1.2.0
@@ -66,7 +66,7 @@ require (
 	google.golang.org/grpc/cmd/protoc-gen-go-grpc v1.6.2
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.61.0
+	modernc.org/sqlite v1.63.0
 )
 
 // XXX: uncomment when testing local changes to gouroboros
@@ -229,7 +229,7 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261026165753-2ffab32bce7e // indirect
 	gopkg.in/ini.v1 v1.67.3 // indirect
 	lukechampine.com/blake3 v1.1.6 // indirect
-	modernc.org/libc v1.79.0 // indirect
+	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )

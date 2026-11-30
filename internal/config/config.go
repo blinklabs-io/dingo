@@ -986,6 +986,11 @@ type Config struct {
 	// Spans are sent via OTLP HTTP; the destination defaults to the
 	// standard OTEL_EXPORTER_OTLP_* env vars unless TracingEndpoint is set.
 	Tracing bool `yaml:"tracing"                                      envconfig:"DINGO_TRACING_ENABLED"`
+	// TracingComplete enables unsampled lifecycle observations, including
+	// catch-up, with sequence counts and a shutdown finalization record.
+	TracingComplete bool `yaml:"tracingComplete"                              envconfig:"DINGO_TRACING_COMPLETE"`
+	// TracingTransportCapacity bounds retained request-write records per run.
+	TracingTransportCapacity int `yaml:"tracingTransportCapacity"                     envconfig:"DINGO_TRACING_TRANSPORT_CAPACITY"`
 	// TracingEndpoint is the OTLP HTTP collector URL (for example
 	// http://localhost:4318). Setting it enables tracing; empty leaves tracing
 	// to Tracing and the destination to the OTEL_EXPORTER_OTLP_* env vars.
@@ -2143,6 +2148,7 @@ func newDefaultConfig() *Config {
 		Tracing:                             false,
 		TracingStdout:                       false,
 		TracingSampleRatio:                  1,
+		TracingTransportCapacity:            65536,
 		Network:                             "preview",
 		NetworkMagic:                        0,
 		MetricsPort:                         12798,
@@ -2752,8 +2758,11 @@ func (c *Config) ApplyDefaults() {
 		c.KoiosParity.GraceHours = 24
 	}
 	// A collector endpoint turns tracing on; see TracingEndpoint.
-	if c.TracingEndpoint != "" {
+	if c.TracingEndpoint != "" || c.TracingComplete {
 		c.Tracing = true
+	}
+	if c.TracingComplete {
+		c.TracingSampleRatio = 1
 	}
 }
 

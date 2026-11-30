@@ -188,7 +188,8 @@ func (s *Store) survivingCarrierMarker(
 		}
 		var hash []byte
 		err = db.QueryRowContext(ctx,
-			"SELECT block_hash FROM applied_transaction WHERE slot = ? LIMIT 1",
+			"SELECT "+appliedBlockHashSQL("applied_transaction")+
+				" FROM applied_transaction WHERE slot = ? LIMIT 1",
 			carrierSlot,
 		).Scan(&hash)
 		if err != nil {

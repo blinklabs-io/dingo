@@ -1852,7 +1852,8 @@ func TestMempool_Eviction_OldestTxsEvictedFirst(t *testing.T) {
 
 	m.Lock()
 	m.consumersMutex.Lock()
-	m.evictOldestLocked(200)
+	var observations []mutationObservation
+	m.evictOldestLocked(200, &observations)
 
 	// Should have evicted tx-sized-0, tx-sized-1, tx-sized-2
 	require.Equal(
@@ -2118,7 +2119,7 @@ func TestMempool_TTL_ConsumerIndexAdjustedOnExpiry(t *testing.T) {
 		require.NotNil(t, tx)
 	}
 
-	m.removeExpiredTransactions()
+	m.removeExpiredTransactions(t.Context())
 	m.RLock()
 	require.Len(t, m.transactions, 3, "expired transactions should be removed")
 	m.RUnlock()
@@ -2168,7 +2169,7 @@ func TestMempool_TTL_LastSeenUpdatePreventsExpiry(t *testing.T) {
 	m.txByHash["refresh-tx"].LastSeen = time.Now()
 	m.Unlock()
 
-	m.removeExpiredTransactions()
+	m.removeExpiredTransactions(t.Context())
 
 	m.RLock()
 	defer m.RUnlock()
@@ -2223,10 +2224,10 @@ func TestMempool_TTL_ConcurrentExpiryAndAddition(t *testing.T) {
 		<-start
 		<-expiredInserted
 		for range 200 {
-			m.removeExpiredTransactions()
+			m.removeExpiredTransactions(t.Context())
 		}
 		<-addDone
-		m.removeExpiredTransactions()
+		m.removeExpiredTransactions(t.Context())
 	})
 
 	// Goroutine reading transactions via consumer
@@ -2550,7 +2551,7 @@ func TestMempool_RemovalsContinueDuringRevalidation(t *testing.T) {
 				m.transactions[0].LastSeen = time.Now().Add(-time.Hour)
 				m.transactionTTL = time.Minute
 				m.Unlock()
-				m.removeExpiredTransactions()
+				m.removeExpiredTransactions(t.Context())
 			},
 		},
 	}

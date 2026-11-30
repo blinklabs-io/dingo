@@ -190,8 +190,7 @@ func (o *ChainObservers) session(
 			BodySize:    header.BlockBodySize(),
 		}
 		if dijkstraHeader, ok := header.(*gdijkstra.DijkstraBlockHeader); ok {
-			announcementHash, announcementSize, announces :=
-				dijkstraHeader.LeiosAnnouncement()
+			announcementHash, announcementSize, announces := dijkstraHeader.LeiosAnnouncement()
 			if announces {
 				observed.LeiosAnnouncementHash = announcementHash.Bytes()
 				observed.LeiosAnnouncementSize = announcementSize
@@ -245,7 +244,7 @@ func (o *ChainObservers) session(
 			"ouroboros handshake with %s: %w", ep.Name, err,
 		)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 
 	cs := conn.ChainSync()
 	if cs == nil || cs.Client == nil {

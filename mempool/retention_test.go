@@ -205,7 +205,7 @@ func TestMempoolDuplicateOfExpiredTransactionIsChargedAgain(t *testing.T) {
 		tx.LastSeen = time.Now().Add(-2 * time.Minute)
 	}
 	pool.Unlock()
-	pool.removeExpiredTransactions()
+	pool.removeExpiredTransactions(t.Context())
 	require.Empty(t, pool.Transactions())
 	require.Zero(t, pool.currentSizeBytes)
 

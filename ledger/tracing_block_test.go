@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -27,10 +28,175 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestForkObservationUsesDeliveredRequestBeforeLateBinding(t *testing.T) {
+	fixture := newForkCandidateFixture(t, 432000)
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	candidate := &forkCandidate{
+		connection: fixture.connId,
+		ancestor:   fixture.ancestorTip.Point,
+		blocks:     []BlockfetchEvent{{RequestId: 42}, {RequestId: 42}},
+	}
+	// The range call has delivered bodies but has not returned its request ID.
+	span := fixture.ls.beginForkObservation(candidate)
+	span.End()
+	require.Equal(
+		t,
+		"42",
+		spanAttributes(recorder.Ended()[0])["request.id"].AsString(),
+	)
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestForkObservationDoesNotCallMissingStateInvalid(t *testing.T) {
+	fixture := newChainsyncRollbackFixture(t)
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	blocks, err := fixtures.GenerateAlonzoChain(
+		fixture.ancestorTip.BlockNumber+1,
+		lcommon.NewBlake2b256(
+			fixture.ancestorTip.Point.Hash,
+		),
+		fixture.currentTip.Point.Slot+9,
+		1,
+		1,
+	)
+	require.NoError(t, err)
+	candidate := &forkCandidate{
+		connection: fixture.connId,
+		ancestor:   fixture.ancestorTip.Point,
+		localTip:   fixture.currentTip,
+		generation: fixture.ls.loadConsensusSnapshot().generation,
+		path: []ChainsyncEvent{
+			{
+				Point: ocommon.NewPoint(
+					blocks[0].SlotNumber(),
+					blocks[0].Hash().Bytes(),
+				),
+			},
+		},
+		blocks: []BlockfetchEvent{{RequestId: 42, Block: blocks[0]}},
+	}
+	fixture.ls.finishForkCandidate(candidate)
+	spans := spansNamed(recorder.Ended(), "ledger.fork.candidate")
+	require.Len(t, spans, 1)
+	require.Equal(t, codes.Error, spans[0].Status().Code)
+	require.Equal(
+		t,
+		"validation_error",
+		spanAttributes(spans[0])["fork.outcome"].AsString(),
+	)
+	require.Contains(t, spans[0].Status().Description, "epoch state")
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteForkObservationsSeparateValidationInstallationAndApplication(
+	t *testing.T,
+) {
+	fixture := newForkCandidateFixture(t, 432000)
+	blocks, err := fixtures.GenerateAlonzoChain(
+		fixture.ancestorTip.BlockNumber+1,
+		lcommon.NewBlake2b256(fixture.ancestorTip.Point.Hash),
+		fixture.currentTip.Point.Slot+9, 1, 2)
+	require.NoError(t, err)
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	tracing.SetNearTip(false)
+	runLedgerPipeline(t, fixture)
+	deliverForkCandidate(t, fixture, blocks)
+	requireLedgerTipAt(t, fixture, blocks[len(blocks)-1])
+	testutil.WaitForCondition(t, func() bool {
+		spans := recorder.Ended()
+		return len(spansNamed(spans, "block.applied")) >= len(blocks) &&
+			len(spansNamed(spans, "ledger.fork.candidate")) == 1
+	}, testutil.AsyncWait, "applied block observations")
+	selected := spansNamed(recorder.Ended(), "block.selected")
+	validated := spansNamed(recorder.Ended(), "block.fork_validated")
+	require.Len(t, selected, len(blocks))
+	require.Len(t, validated, len(blocks))
+	for i, block := range blocks {
+		attrs := spanAttributes(selected[i])
+		require.Equal(t, block.Hash().String(), attrs["block.hash"].AsString())
+		require.Equal(
+			t,
+			block.PrevHash().String(),
+			attrs["block.parent"].AsString(),
+		)
+		require.Equal(t, "ledger", attrs["selection.validation"].AsString())
+		require.False(
+			t,
+			validated[i].StartTime().After(selected[i].StartTime()),
+		)
+	}
+	candidates := spansNamed(recorder.Ended(), "ledger.fork.candidate")
+	require.Len(t, candidates, 1)
+	require.Equal(
+		t,
+		"installed",
+		spanAttributes(candidates[0])["fork.outcome"].AsString(),
+	)
+	require.Equal(
+		t,
+		hex.EncodeToString(fixture.currentTip.Point.Hash),
+		spanAttributes(candidates[0])["fork.old_tip.hash"].AsString(),
+	)
+	var applied []sdktrace.ReadOnlySpan
+	for _, span := range spansNamed(recorder.Ended(), "block.applied") {
+		for _, block := range blocks {
+			if spanAttributes(span)["block.hash"].AsString() == block.Hash().
+				String() {
+				applied = append(applied, span)
+			}
+		}
+	}
+	require.Len(t, applied, len(blocks))
+	for _, span := range applied {
+		require.NotEmpty(
+			t,
+			spanAttributes(span)["ledger.snapshot_generation"].AsString(),
+		)
+		require.NotZero(t, spanAttributes(span)["batch.size"].AsInt64())
+	}
+	rollbacks := spansNamed(recorder.Ended(), "ledger.rollback.attempt")
+	require.NotEmpty(t, rollbacks)
+	committed := false
+	for _, rollback := range rollbacks {
+		committed = committed ||
+			spanAttributes(rollback)["rollback.committed"].AsBool()
+	}
+	require.True(t, committed)
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteRefusedRollbackDoesNotReportCommittedEffects(t *testing.T) {
+	fixture := newChainsyncRollbackFixture(t)
+	fixture.ls.mithrilLedgerSlot = fixture.currentTip.Point.Slot
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	err := fixture.ls.rollbackWithBlocks(
+		t.Context(),
+		fixture.ancestorTip.Point,
+		nil,
+		false,
+	)
+	require.ErrorIs(t, err, ErrRollbackExceedsMithrilBoundary)
+	rollbacks := spansNamed(recorder.Ended(), "ledger.rollback.attempt")
+	require.Len(t, rollbacks, 1)
+	require.False(
+		t,
+		spanAttributes(rollbacks[0])["rollback.committed"].AsBool(),
+	)
+	require.Equal(t, codes.Error, rollbacks[0].Status().Code)
+	require.Empty(t, spansNamed(recorder.Ended(), "block.rolled_back"))
+	require.Equal(t, fixture.currentTip.Point, fixture.ls.Tip().Point)
+}
 
 func spansNamed(
 	spans []sdktrace.ReadOnlySpan,

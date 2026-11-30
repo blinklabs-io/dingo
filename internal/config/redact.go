@@ -403,6 +403,8 @@ var logPlainConfigFields = []string{
 	"TokenRegistry.UserAgent",
 	"Topology",
 	"Tracing",
+	"TracingComplete",
+	"TracingTransportCapacity",
 	"TracingServiceName",
 	"TracingSampleRatio",
 	"TracingAlwaysSamplePools",
