@@ -70,3 +70,40 @@ VALUES (?, ?, 0, ?, 500, 0)`, paymentID, stakeID, txID)
 		require.Equal(t, tc.want, got, "order %s", tc.order)
 	}
 }
+
+// TestAddressTransactionsByCredentialReturnBlockHash reads the block hash of
+// a credential's transaction, which applied_transaction holds only as a
+// block_identity id, and counts the same range.
+func TestAddressTransactionsByCredentialReturnBlockHash(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	stake := dictionaryHash(0x52)
+	paymentID := fixtureCredentialID(t, store, dictionaryHash(0x12))
+	stakeID := fixtureCredentialID(t, store, stake)
+	blockHash := bytes.Repeat([]byte{0x79}, 32)
+	txID := testutil.InsertAppliedTransaction(t, store.writeDB,
+		testutil.AppliedTransaction{
+			Hash:      bytes.Repeat([]byte{0x7a}, 32),
+			BlockHash: blockHash,
+			Slot:      600,
+		})
+	_, err := store.writeDB.ExecContext(t.Context(), `
+INSERT INTO address_transaction
+    (payment_key_id, staking_key_id, credential_tag, transaction_id, slot,
+     tx_index)
+VALUES (?, ?, 0, ?, 600, 0)`, paymentID, stakeID, txID)
+	require.NoError(t, err)
+
+	rows, err := store.GetAddressTransactionsByCredential(
+		0, stake, 10, 0, "asc", nil, nil, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, blockHash, rows[0].BlockHash)
+
+	count, err := store.CountAddressTransactionsByCredential(
+		0, stake, nil, nil, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+}
