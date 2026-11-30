@@ -54,11 +54,43 @@ type clientUpdate struct {
 	cbor     []byte
 }
 
+// TestChainsyncStateResetClientCancelsReplacedIterator verifies ResetClient
+// cancels the iterator it replaces. The chain tracks every iterator until it is
+// cancelled, so an uncancelled one would leak on each re-intersect.
+func TestChainsyncStateResetClientCancelsReplacedIterator(t *testing.T) {
+	t.Parallel()
+
+	f := newChainsyncServerFixture(t, csmock.ModeNtC)
+	tip := f.appendLinkedBlocks(t, 1)[0]
+	connId := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
+	replaced, err := f.o.chainsyncState.AddClient(connId, tip)
+	require.NoError(t, err)
+	replacedIter := replaced.ChainIter
+	t.Cleanup(replacedIter.Cancel)
+
+	_, err = f.o.chainsyncState.ResetClient(connId, ocommon.NewPointOrigin())
+	require.NoError(t, err)
+
+	// At the tip, a blocking Next returns only on a new block or cancellation.
+	nextErr := make(chan error, 1)
+	go func() {
+		_, err := replacedIter.Next(true)
+		nextErr <- err
+	}()
+	err = testutil.RequireReceive(
+		t,
+		nextErr,
+		2*time.Second,
+		"replaced iterator's Next",
+	)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 // TestChainsyncServerGouroborosClientReintersectMovesReadPointer drives Dingo's
 // real server callbacks with the gouroboros chainsync client over loopback TCP,
 // through the Sync-then-Reintersect sequence Dingo's own client uses to resync
 // in place. The client re-intersects while its request is parked at the tip,
-// so a new block answers that request just before the FindIntersect.
+// so new blocks answer that request before the FindIntersect.
 func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 	t *testing.T,
 ) {
@@ -107,8 +139,17 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 	}()
 
 	updates := make(chan clientUpdate, 32)
+	intersected := make(chan struct{}, 2)
 	clientCfg := ochainsync.NewConfig(
 		ochainsync.WithPipelineLimit(1),
+		ochainsync.WithIntersectFoundFunc(func(
+			_ ochainsync.CallbackContext,
+			_ ocommon.Point,
+			_ ochainsync.Tip,
+		) error {
+			intersected <- struct{}{}
+			return nil
+		}),
 		ochainsync.WithRollForwardRawFunc(func(
 			_ ochainsync.CallbackContext,
 			_ uint,
@@ -191,6 +232,7 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 			[]ocommon.Point{ocommon.NewPointOrigin()},
 		),
 	)
+	testutil.RequireReceive(t, intersected, 5*time.Second, "Sync intersect")
 	requireRollBackward(ocommon.NewPointOrigin())
 	requireRollForward(1)
 	requireRollForward(2)
@@ -208,10 +250,31 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 		)
 		reintersected <- reintersectResult{point: point, err: err}
 	}()
-	// Reintersect waits for the parked request to be answered before it sends
-	// FindIntersect; block 4 answers it.
-	_, _ = f.appendLinkedBlock(t, 4, gledger.NewBlake2b256(points[2].Hash))
-	requireRollForward(4)
+	// Reintersect stops the sync loop, then waits for the parked request to be
+	// answered before it sends FindIntersect. The loop may send one more
+	// RequestNext before it sees the stop, so keep answering parked requests
+	// with new blocks until the intersection arrives. A request parked before
+	// FindIntersect holds Reintersect back, so once intersected is ready any
+	// park is the resumed sync's.
+	last := 3
+	prev := gledger.NewBlake2b256(points[2].Hash)
+	for {
+		last++
+		_, prev = f.appendLinkedBlock(t, last, prev)
+		requireRollForward(last)
+		select {
+		case <-intersected:
+		case <-parked:
+			select {
+			case <-intersected:
+			default:
+				continue
+			}
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "Reintersect neither intersected nor parked")
+		}
+		break
+	}
 	result := testutil.RequireReceive(
 		t,
 		reintersected,
@@ -222,7 +285,7 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 	require.Equal(t, points[0], result.point, "IntersectFound point")
 
 	requireRollBackward(points[0])
-	requireRollForward(2)
-	requireRollForward(3)
-	requireRollForward(4)
+	for block := 2; block <= last; block++ {
+		requireRollForward(block)
+	}
 }
