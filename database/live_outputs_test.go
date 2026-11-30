@@ -305,9 +305,14 @@ func TestMigratePayloadOffsetsResolvesAnOrphanThroughALiveOutput(t *testing.T) {
 		datumHash.Bytes(), datum,
 	)
 	require.NoError(t, err)
+	_, err = raw.Exec(
+		"INSERT INTO block_identity (hash) VALUES (?) ON CONFLICT (hash) DO NOTHING",
+		bytes.Repeat([]byte{0xbc}, 32),
+	)
+	require.NoError(t, err)
 	_, err = raw.Exec(`INSERT INTO applied_transaction
-(tx_id, block_hash, slot, type, fee, collateral_fee, ttl, block_index, valid)
-SELECT id, ?, 100, 0, '0', '0', '0', 0, 1 FROM "transaction" WHERE hash = ?`,
+(tx_id, block_id, slot, type, fee, collateral_fee, ttl, block_index, valid)
+SELECT id, (SELECT id FROM block_identity WHERE hash = ?), 100, 0, '0', '0', '0', 0, 1 FROM "transaction" WHERE hash = ?`,
 		bytes.Repeat([]byte{0xbc}, 32), txID)
 	require.NoError(t, err)
 
@@ -377,9 +382,14 @@ func TestMigratePayloadOffsetsRelocatesAnExpiredRowToALaterLiveOutput(
 		datumHash.Bytes(), datum,
 	)
 	require.NoError(t, err)
+	_, err = raw.Exec(
+		"INSERT INTO block_identity (hash) VALUES (?) ON CONFLICT (hash) DO NOTHING",
+		bytes.Repeat([]byte{0xbc}, 32),
+	)
+	require.NoError(t, err)
 	_, err = raw.Exec(`INSERT INTO applied_transaction
-(tx_id, block_hash, slot, type, fee, collateral_fee, ttl, block_index, valid)
-SELECT id, ?, 200, 0, '0', '0', '0', 0, 1 FROM "transaction" WHERE hash = ?`,
+(tx_id, block_id, slot, type, fee, collateral_fee, ttl, block_index, valid)
+SELECT id, (SELECT id FROM block_identity WHERE hash = ?), 200, 0, '0', '0', '0', 0, 1 FROM "transaction" WHERE hash = ?`,
 		bytes.Repeat([]byte{0xbc}, 32), txID)
 	require.NoError(t, err)
 

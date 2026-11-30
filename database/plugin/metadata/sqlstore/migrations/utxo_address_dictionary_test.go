@@ -26,7 +26,7 @@ import (
 )
 
 // utxoAddressDictionaryVersion is the migration's 1-based position in the registry.
-const utxoAddressDictionaryVersion = 80
+const utxoAddressDictionaryVersion = 81
 
 // legacyUtxoAddress is one by-value utxo_address row of the schema before the
 // dictionary. A nil Slot leaves the page position NULL, as a row written

@@ -27,7 +27,7 @@ import (
 )
 
 // edgeClusteredVersion is the migration's 1-based position in the registry.
-const edgeClusteredVersion = 78
+const edgeClusteredVersion = 79
 
 // edgeClusteredDB returns a database migrated through the version before the
 // rebuild, holding utxo rows 1..utxos and the given (tx_id, utxo_id) edges in

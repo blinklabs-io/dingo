@@ -26,7 +26,7 @@ import (
 )
 
 // utxoCredentialDictionaryVersion is the migration's 1-based position in the registry.
-const utxoCredentialDictionaryVersion = 82
+const utxoCredentialDictionaryVersion = 83
 
 // legacyCredentialUtxo is one by-value utxo row of the schema before the
 // credential dictionary.

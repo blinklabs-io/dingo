@@ -60,6 +60,8 @@ func (e *assetSplitEngine) query(q string) string {
 	return out.String()
 }
 
+// newPostgresAssetSplitEngine returns an engine on a fresh schema of the
+// given name, so tests running in parallel never share one.
 func newPostgresAssetSplitEngine(
 	t *testing.T,
 	schema string,
@@ -108,6 +110,8 @@ WHERE schemaname = $1 AND tablename = $2 AND indexname = $3`,
 	}
 }
 
+// newMySQLAssetSplitEngine returns an engine on a fresh database of the given
+// name, so tests running in parallel never share one.
 func newMySQLAssetSplitEngine(
 	t *testing.T,
 	database string,

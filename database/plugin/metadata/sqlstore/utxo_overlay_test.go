@@ -68,6 +68,10 @@ func overlayStoreState(t testing.TB, store *Store) string {
 		        ua.block_index
 		 FROM utxo_address ua JOIN address a ON a.id = ua.address_id`,
 		`SELECT * FROM utxo_pointer`,
+		`SELECT a.tx_id, b.hash, a.slot, a.block_index
+		 FROM applied_transaction a
+		 LEFT JOIN block_identity b ON b.id = a.block_id
+		 ORDER BY a.tx_id`,
 		`SELECT credential_tag, staking_key, utxo_stake, reward_stake,
 		        total_stake, updated_slot FROM reward_live_stake`,
 		`SELECT * FROM sqlite_sequence WHERE name = 'utxo'`,

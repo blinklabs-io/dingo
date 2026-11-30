@@ -1729,7 +1729,7 @@ WHERE utxo.staking_key_id IS NOT NULL
 }
 
 // IterateAppliedTransactions calls fn with every applied transaction. It
-// reads only columns a v0.94.2 store holds.
+// reads only values a v0.94.2 store holds.
 func (s *Store) IterateAppliedTransactions(
 	txn types.Txn,
 	fn func(models.AppliedTransaction) error,
@@ -1739,7 +1739,8 @@ func (s *Store) IterateAppliedTransactions(
 		return err
 	}
 	rows, err := db.QueryContext(ctx, `
-SELECT t.hash, a.block_hash, a.slot, a.type, a.block_index, a.valid
+SELECT t.hash, `+appliedBlockHashSQL("a")+`, a.slot, a.type, a.block_index,
+       a.valid
 FROM applied_transaction a
 JOIN "transaction" t ON t.id = a.tx_id`)
 	if err != nil {

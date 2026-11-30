@@ -27,7 +27,7 @@ import (
 )
 
 // mintBurnIDsVersion is the migration's 1-based position in the registry.
-const mintBurnIDsVersion = 79
+const mintBurnIDsVersion = 80
 
 type legacyMintBurnRow struct {
 	txHash any
