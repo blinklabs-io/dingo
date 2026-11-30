@@ -314,12 +314,11 @@ func (p *ExternalPeer) Start(at time.Time) error {
 func (p *ExternalPeer) Finish(ctx context.Context) error {
 	err := p.Process.Wait(ctx)
 	err = errors.Join(err, p.closeInput())
+	exitedAt, exited := p.Process.exitTime()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.start.IsZero() ||
-		p.Process.exitedAt.Before(
-			p.start.Add(time.Duration(p.plan.DurationNS)),
-		) {
+	if p.start.IsZero() || !exited ||
+		exitedAt.Before(p.start.Add(time.Duration(p.plan.DurationNS))) {
 		err = errors.Join(
 			err,
 			errors.New(

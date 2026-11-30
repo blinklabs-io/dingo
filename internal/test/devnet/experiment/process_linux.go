@@ -876,6 +876,18 @@ func (p *Process) Wait(ctx context.Context) error {
 	return errors.Join(p.waitErr, p.captureErr)
 }
 
+// exitTime returns when the process exited, and false while it is not yet
+// reaped. The reaper writes the time before closing done, so reading it earlier
+// races with that write.
+func (p *Process) exitTime() (time.Time, bool) {
+	select {
+	case <-p.done:
+		return p.exitedAt, true
+	default:
+		return time.Time{}, false
+	}
+}
+
 // CompletedBefore checks both process exit and pipe drain against the same
 // monotonic controller deadline. It establishes a finite generator's window
 // membership without treating its UTC log timestamps as a monotonic clock.

@@ -17,7 +17,10 @@
 package experiment
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -63,4 +66,45 @@ func TestPeerReadyAndFinalCountersBindDeclaredEvidence(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Finish must not read the reaper's exit time unless the process is reaped:
+// Wait returns early when its context is cancelled, while the reaper is still
+// writing it.
+func TestPeerFinishWithCancelledContextDoesNotReadUnreapedExit(t *testing.T) {
+	t.Parallel()
+	read, write, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = read.Close() })
+	child := &Process{
+		cmd:         &exec.Cmd{},
+		done:        make(chan struct{}),
+		captureDone: make(chan struct{}),
+	}
+	reaped := make(chan struct{})
+	release := make(chan struct{})
+	go func() {
+		defer close(reaped)
+		<-release
+		child.exitedAt = time.Now()
+		close(child.done)
+	}()
+	peer := ExternalPeer{
+		Process: child,
+		plan: PeerPlan{
+			DurationNS: int64(time.Millisecond),
+			Roles:      []PeerRole{{ID: "role"}},
+		},
+		control:  write,
+		prepared: true,
+		final:    true,
+		finals:   map[string]bool{"role": true},
+		start:    time.Now().Add(-time.Hour),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	close(release)
+	err = peer.Finish(ctx)
+	<-reaped
+	require.ErrorIs(t, err, context.Canceled)
 }
