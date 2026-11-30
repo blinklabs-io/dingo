@@ -1140,6 +1140,17 @@ func TestConnect_ReadEraSummary(t *testing.T) {
 	require.NotEmpty(t, s.GetSummaries())
 	require.NotEmpty(t, s.GetSummaries()[0].GetName())
 	require.NotNil(t, s.GetSummaries()[0].GetStart())
+	// cardano-node names eras in lower case.
+	for _, summary := range s.GetSummaries() {
+		require.Contains(
+			t,
+			[]string{
+				"byron", "shelley", "allegra", "mary",
+				"alonzo", "babbage", "conway", "dijkstra",
+			},
+			summary.GetName(),
+		)
+	}
 }
 
 func TestConnect_FetchBlock(t *testing.T) {
