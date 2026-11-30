@@ -631,6 +631,7 @@ VALUES (?, ?, ?, 0, ?, 0, '1000000', 0, ?)`)
 		require.NoError(t, err)
 	}
 	require.NoError(t, stmt.Close())
+	testutil.StampUtxoCreatedPositions(t, tx)
 	require.NoError(t, tx.Commit())
 	for start := 0; start < count; start += 1000 {
 		chunk := ids[start:min(start+1000, count)]

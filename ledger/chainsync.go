@@ -2812,6 +2812,7 @@ func (ls *LedgerState) findPeerForkPath(
 	if history != nil {
 		limit = max(limit, len(history.order))
 	}
+	currentGeneration, contextGeneration := ls.currentHeaderVerificationContext()
 	for depth := 0; depth < limit &&
 		len(prevHash) > 0; depth++ {
 		// Resolve the ancestor by O(1) hash index only: database.BlockByHash
@@ -2870,8 +2871,15 @@ func (ls *LedgerState) findPeerForkPath(
 			// replaying an incomplete candidate path.
 			return nil, nil, nil
 		}
-		if !ls.headerCryptoVerificationGenerationCurrent(
+		// A verdict made earlier in the current consensus context is still
+		// valid: every rollback and applied block publishes a new generation,
+		// including the rollback that this resolution itself performs, so
+		// requiring the exact generation expires the replayed ancestry before
+		// it can be used and re-intersects the peer forever.
+		if !headerVerdictInContext(
 			recordEvent.HeaderCryptoVerificationGeneration,
+			contextGeneration,
+			currentGeneration,
 		) {
 			// A nonzero stamp was issued locally. Its expiration requires
 			// replay, without attributing our snapshot change to the peer.
@@ -6538,6 +6546,18 @@ func (ls *LedgerState) queuedHeaderCryptoVerdictCurrent(
 	return ls.headerCryptoVerificationGenerationCurrent(generation)
 }
 
+// refreshHeaderVerdictStamp returns the current verification generation for a
+// verdict stamped earlier in the current consensus context, and stamp
+// otherwise. Tip-only snapshot changes do not alter what header verification
+// checks, so such a verdict is still current.
+func (ls *LedgerState) refreshHeaderVerdictStamp(stamp uint64) uint64 {
+	current, contextGeneration := ls.currentHeaderVerificationContext()
+	if headerVerdictInContext(stamp, contextGeneration, current) {
+		return current
+	}
+	return stamp
+}
+
 // addForkPathHeader re-queues one header of a resolved fork path with its
 // retained producer-authorization generation.
 func (ls *LedgerState) addForkPathHeader(
@@ -6559,7 +6579,9 @@ func (ls *LedgerState) addForkPathHeaderPinned(
 	incomingCryptoVerificationGeneration uint64,
 	incomingGenerationPinned bool,
 ) error {
-	verificationGeneration := forkEvent.HeaderCryptoVerificationGeneration
+	verificationGeneration := ls.refreshHeaderVerdictStamp(
+		forkEvent.HeaderCryptoVerificationGeneration,
+	)
 	if pointMatches(forkEvent.Point, incomingPoint) {
 		verificationGeneration = incomingCryptoVerificationGeneration
 	}

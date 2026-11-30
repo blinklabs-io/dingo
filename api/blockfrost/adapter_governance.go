@@ -175,8 +175,13 @@ func (a *NodeAdapter) governanceDescription(
 	switch act := action.(type) {
 	case *conway.ConwayParameterChangeGovAction,
 		*dijkstra.DijkstraParameterChangeGovAction:
-		updateCbor, previous, policy := parameterChangeParts(action)
-		params, err := proposalParameters(updateCbor, proposal.ProposedEpoch)
+		update, previous, policy := parameterChangeParts(action)
+		if update == nil {
+			return nil, fmt.Errorf(
+				"unsupported parameter change action %T", action,
+			)
+		}
+		params, err := proposalParameters(update, proposal.ProposedEpoch)
 		if err != nil {
 			return nil, err
 		}
@@ -262,17 +267,19 @@ func (a *NodeAdapter) governanceDescription(
 	return encoded, nil
 }
 
-// parameterChangeParts returns the stored parameter update, previous action
-// and policy hash of a parameter change action of either era; the update is
-// nil for any other action.
+// parameterChangeParts returns the parameter update, previous action and
+// policy hash of a parameter change action of either era; the update is nil
+// for any other action. A Dijkstra update is reduced to the parameters
+// Conway defines: Blockfrost has no field for the ones Dijkstra adds.
 func parameterChangeParts(
 	action lcommon.GovAction,
-) ([]byte, *lcommon.GovActionId, []byte) {
+) (*conway.ConwayProtocolParameterUpdate, *lcommon.GovActionId, []byte) {
 	switch act := action.(type) {
 	case *conway.ConwayParameterChangeGovAction:
-		return act.ParamUpdate.Cbor(), act.ActionId, act.PolicyHash
+		return &act.ParamUpdate, act.ActionId, act.PolicyHash
 	case *dijkstra.DijkstraParameterChangeGovAction:
-		return act.ParamUpdate.Cbor(), act.ActionId, act.PolicyHash
+		return governance.ConwayFieldsFromDijkstraUpdate(&act.ParamUpdate),
+			act.ActionId, act.PolicyHash
 	default:
 		return nil, nil, nil
 	}
@@ -406,13 +413,13 @@ func (a *NodeAdapter) GovernanceProposalParameters(
 	if err != nil {
 		return GovernanceProposalParametersInfo{}, err
 	}
-	updateCbor, _, _ := parameterChangeParts(action)
-	if updateCbor == nil {
+	update, _, _ := parameterChangeParts(action)
+	if update == nil {
 		return GovernanceProposalParametersInfo{}, fmt.Errorf(
 			"unsupported parameter change action %T", action,
 		)
 	}
-	params, err := proposalParameters(updateCbor, proposal.ProposedEpoch)
+	params, err := proposalParameters(update, proposal.ProposedEpoch)
 	if err != nil {
 		return GovernanceProposalParametersInfo{}, err
 	}

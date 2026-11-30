@@ -26,6 +26,8 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -219,6 +221,41 @@ func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "an info action has no parameters")
 	_, err = fx.adapter.GovernanceProposalParameters(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+}
+
+// A Dijkstra parameter change may set parameters that only Dijkstra defines
+// (the endorser-block limits, keys 45-48). Blockfrost has no field for them,
+// so they are omitted, while the parameters it does define are still filled.
+func TestNodeAdapterGovernanceProposalParametersDijkstraOnlyKeys(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
+		&dijkstra.DijkstraProtocolParameters{},
+	)
+	ctx := context.Background()
+	update := map[uint]any{
+		0:  uint(44),
+		45: uint(600_000),
+		46: uint(5_000_000),
+		47: []uint64{1_440_000_000, 400_000_000_000},
+		48: uint(8_000_000),
+	}
+	fx.addProposal(t, 0x03, 0, lcommon.GovActionTypeParameterChange,
+		mustCbor(t, []any{0, nil, update, nil}), 100)
+	ref := GovActionRef{TxHash: fill32(0x03), Index: 0}
+
+	info, err := fx.adapter.GovernanceProposalParameters(ctx, ref)
+	require.NoError(t, err)
+	params := info.Parameters
+	require.NotNil(t, params.MinFeeA)
+	assert.Equal(t, uint64(44), *params.MinFeeA)
+	assert.Nil(t, params.MaxBlockExMem, "endorser-block units are not block units")
+	assert.Nil(t, params.MaxBlockSize)
+
+	detail, err := fx.adapter.GovernanceProposal(ctx, ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
+	assert.Contains(t, string(detail.Description), `"min_fee_a":44`)
 }
 
 func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
@@ -937,13 +974,19 @@ func TestNodeAdapterCommitteeVotesReportOnlyRecordedAnchors(t *testing.T) {
 // update that leaves them alone reports null.
 func TestProposalParametersKeepEmptyCostModels(t *testing.T) {
 	t.Parallel()
-	ret, err := proposalParameters(mustCbor(t, map[uint]any{18: map[uint][]int64{}}), 1)
+	decode := func(update map[uint]any) *conway.ConwayProtocolParameterUpdate {
+		var ret conway.ConwayProtocolParameterUpdate
+		_, err := cbor.Decode(mustCbor(t, update), &ret)
+		require.NoError(t, err)
+		return &ret
+	}
+	ret, err := proposalParameters(decode(map[uint]any{18: map[uint][]int64{}}), 1)
 	require.NoError(t, err)
 	encoded, err := json.Marshal(ret)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"cost_models":{}`)
 
-	ret, err = proposalParameters(mustCbor(t, map[uint]any{0: uint(44)}), 1)
+	ret, err = proposalParameters(decode(map[uint]any{0: uint(44)}), 1)
 	require.NoError(t, err)
 	encoded, err = json.Marshal(ret)
 	require.NoError(t, err)

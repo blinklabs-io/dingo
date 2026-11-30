@@ -486,4 +486,21 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 		&query.ReadDataRequest{Keys: [][]byte{bytes.Repeat([]byte{0x77}, 32)}},
 	))
 	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	// The output carries the inline datum itself, not only its hash.
+	datumRead, err := cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{
+			{Hash: txid(0x20), Index: 0},
+		}},
+	))
+	require.NoError(t, err)
+	require.Len(t, datumRead.Msg.GetItems(), 1)
+	gotDatum := datumRead.Msg.GetItems()[0].GetCardano().GetDatum()
+	require.Equal(t, hash.Bytes(), gotDatum.GetHash())
+	require.Equal(
+		t, int64(4242), gotDatum.GetPayload().GetBigInt().GetInt(),
+	)
+	rawDatum, err := data.Encode(datum)
+	require.NoError(t, err)
+	require.Equal(t, rawDatum, gotDatum.GetOriginalCbor())
 }

@@ -425,3 +425,35 @@ type laggingLedger struct {
 }
 
 func (l *laggingLedger) Tip() ochainsync.Tip { return l.tip }
+
+// The tip in a FollowTip response is the chain's, never behind the block the
+// response applies. The ledger tip lags the primary chain while blocks are
+// still being applied, so it cannot stand in for it.
+func TestConnect_FollowTipTipIsNotBehindAppliedBlock(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks: followTipReplayBlocks,
+		tune: func(cfg *UtxorpcConfig) {
+			cfg.LedgerState = &laggingLedger{
+				UtxorpcLedgerState: cfg.LedgerState,
+				tip:                tipOf(blocks[0]),
+			}
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	stream := followTipFrom(t, ctx, h, blocks[0])
+	last := blocks[len(blocks)-1]
+	for i := 1; i < len(blocks); i++ {
+		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
+		msg := stream.Msg()
+		apply := msg.GetApply().GetCardano().GetHeader()
+		require.NotNil(t, apply, "block %d is not an apply", i)
+		require.GreaterOrEqual(t, msg.GetTip().GetHeight(), apply.GetHeight())
+		require.Equal(t, last.Number, msg.GetTip().GetHeight())
+		require.Equal(t, last.Hash, msg.GetTip().GetHash())
+	}
+}

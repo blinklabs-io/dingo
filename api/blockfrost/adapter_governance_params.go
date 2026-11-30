@@ -51,20 +51,14 @@ func decimalPointer[T ~uint | ~uint64 | ~int64](v *T) *string {
 	return &out
 }
 
-// proposalParameters renders a stored protocol parameter update. Parameters
-// the update leaves unset are null. Parameters Blockfrost lists that Conway
-// has no counterpart for (decentralisation, extra entropy, minimum UTxO
-// value, coins per UTxO word) stay null.
+// proposalParameters renders a protocol parameter update. Parameters the
+// update leaves unset are null. Parameters Blockfrost lists that Conway has
+// no counterpart for (decentralisation, extra entropy, minimum UTxO value,
+// coins per UTxO word) stay null.
 func proposalParameters(
-	updateCbor []byte,
+	update *conway.ConwayProtocolParameterUpdate,
 	proposedEpoch uint64,
 ) (ProposalParametersResponse, error) {
-	var update conway.ConwayProtocolParameterUpdate
-	if _, err := cbor.Decode(updateCbor, &update); err != nil {
-		return ProposalParametersResponse{}, fmt.Errorf(
-			"decode protocol parameter update: %w", err,
-		)
-	}
 	ret := ProposalParametersResponse{
 		Epoch:                  &proposedEpoch,
 		MinFeeA:                uintPointer(update.MinFeeA),

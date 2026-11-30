@@ -200,19 +200,9 @@ var Manifest = []Index{
 		Notes:   "Block transaction grouping in block order", Critical: true,
 	},
 	{
-		Name: "idx_applied_transaction_slot", Table: "applied_transaction",
-		Columns: []string{"slot"},
-		Notes:   "Rollback and transaction history ordering", Critical: true,
-	},
-	{
 		Name: "idx_asset_holding_asset_id", Table: "asset_holding",
 		Columns: []string{"asset_id"},
 		Notes:   "Holders and UTxOs of one asset", Critical: true,
-	},
-	{
-		Name: "idx_pool_opcert_sequence_slot", Table: "pool_opcert_sequence",
-		Columns: []string{"slot"},
-		Notes:   "Operational-certificate rollback range", Critical: true,
 	},
 	{
 		Name: "idx_pool_opcert_sequence_pool_sequence", Table: "pool_opcert_sequence",
@@ -386,6 +376,26 @@ var Retained = []Index{
 		},
 		Where: "staking_key IS NOT NULL",
 		Notes: "Per-batch live-stake SUM during API-mode backfill",
+	},
+	// The epoch engine sums an epoch's transaction fees by slot range at every
+	// epoch boundary of a replay. Without this index each boundary scans all
+	// of applied_transaction. Slots only grow, so a new row lands at the end
+	// of the index and keeping it resident costs no random page writes.
+	{
+		Name:    "idx_applied_transaction_slot",
+		Table:   "applied_transaction",
+		Columns: []string{"slot"},
+		Notes:   "Epoch fee sum by slot range and rollback range scan",
+	},
+	// The epoch engine counts an epoch's blocks per pool by slot range at
+	// every reward-update boundary of a replay, one row per block. Without
+	// this index each boundary scans all of pool_opcert_sequence. Slots only
+	// grow, so a new row lands at the end of the index.
+	{
+		Name:    "idx_pool_opcert_sequence_slot",
+		Table:   "pool_opcert_sequence",
+		Columns: []string{"slot"},
+		Notes:   "Epoch block count by slot range and rollback range scan",
 	},
 	// SetTransaction clears these tables by transaction_id on each write, so
 	// their lookup indexes must remain resident while API backfill grows them.
