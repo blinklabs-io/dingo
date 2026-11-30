@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"net"
 	"net/url"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -572,6 +573,35 @@ func remoteBlobDestinationsOverlap(a, b remoteBlobDestination) bool {
 	return false
 }
 
+// snapshotCloudDestinationKey matches the bucket and object-prefix identity
+// used by the lifecycle S3 and GCS destinations after the configured per-node
+// prefix is applied. Those providers ignore URI credentials, query and
+// fragment values.
+func snapshotCloudDestinationKey(
+	base string,
+	prefix string,
+) (string, bool, error) {
+	if base == "" {
+		return "", false, nil
+	}
+	parsed, err := url.Parse(base)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false, errors.New("invalid snapshot cloud destination")
+	}
+	effectivePath := parsed.Path
+	if prefix != "" {
+		effectivePath = strings.TrimRight(effectivePath, "/") + "/" + prefix
+	}
+	if effectivePath != "" {
+		effectivePath = path.Clean(effectivePath)
+	}
+	return strings.Join([]string{
+		strings.ToLower(parsed.Scheme),
+		strings.ToLower(parsed.Host),
+		strings.Trim(effectivePath, "/"),
+	}, "\x00"), true, nil
+}
+
 func chainNetworkIdentity(cfg *Config) string {
 	if cfg.NetworkMagic != 0 {
 		return "magic:" + strconv.FormatUint(uint64(cfg.NetworkMagic), 10)
@@ -621,6 +651,7 @@ func ValidateChainResources(
 		remoteBlobDestination
 	}
 	blobOwners := make([]blobOwner, 0, len(chains))
+	snapshotCloudOwners := make(map[string]string)
 	producerOwners := make(map[string]struct {
 		chain   string
 		setting string
@@ -676,7 +707,8 @@ func ValidateChainResources(
 				path:    chain.Config.KoiosParity.CachePath,
 			})
 		}
-		if chain.Config.DatabaseLifecycle.SnapshotEnabled {
+		if chain.Config.DatabaseLifecycle.SnapshotEnabled ||
+			chain.Config.BarkPort > 0 {
 			pathItems = append(pathItems, pathResource{
 				setting: "databaseLifecycle.snapshotDir",
 				path:    chain.Config.DatabaseLifecycle.SnapshotDir,
@@ -752,6 +784,24 @@ func ValidateChainResources(
 				chain:                 chain.Name,
 				remoteBlobDestination: blobDestination,
 			})
+		}
+		snapshotDestination, configured, err := snapshotCloudDestinationKey(
+			chain.Config.DatabaseLifecycle.SnapshotCloudDestination,
+			chain.Config.DatabaseLifecycle.SnapshotCloudDestinationPrefix,
+		)
+		if err != nil {
+			return fmt.Errorf("chain %q: %w", chain.Name, err)
+		}
+		if configured {
+			if owner, exists := snapshotCloudOwners[snapshotDestination]; exists &&
+				owner != chain.Name {
+				return fmt.Errorf(
+					"chains %q and %q use the same snapshot cloud destination",
+					owner,
+					chain.Name,
+				)
+			}
+			snapshotCloudOwners[snapshotDestination] = chain.Name
 		}
 		for i, pool := range chainProducerPools(chain.Config) {
 			for _, identity := range []struct {

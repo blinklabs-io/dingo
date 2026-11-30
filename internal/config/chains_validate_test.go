@@ -425,6 +425,150 @@ func TestValidateChainResourcesAllowsDistinctRemoteBlobDestination(
 	}
 }
 
+func TestValidateChainResourcesRejectsSharedSnapshotCloudDestination(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		firstBase    string
+		firstPrefix  string
+		secondBase   string
+		secondPrefix string
+	}{
+		{
+			name:         "same inherited destination",
+			firstBase:    "s3://snapshots/shared",
+			firstPrefix:  "cardano",
+			secondBase:   "s3://snapshots/shared",
+			secondPrefix: "cardano",
+		},
+		{
+			name:        "base includes effective prefix",
+			firstBase:   "s3://snapshots/shared",
+			firstPrefix: "cardano",
+			secondBase:  "s3://snapshots/shared/cardano/",
+		},
+		{
+			name:         "ignored URI fields and normalized path",
+			firstBase:    "s3://first:secret@snapshots/root//stage/..",
+			firstPrefix:  "cardano",
+			secondBase:   "s3://second:different@snapshots/root/%63ardano?region=west#copy",
+			secondPrefix: "",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			config := func(databasePath, base, prefix string) *Config {
+				return &Config{
+					DatabasePath: databasePath,
+					DatabaseLifecycle: DatabaseLifecycleConfig{
+						SnapshotCloudDestination:       base,
+						SnapshotCloudDestinationPrefix: prefix,
+					},
+				}
+			}
+			err := ValidateChainResources([]NamedChainConfig{
+				namedResourceConfig(
+					"first",
+					config("/data/first", test.firstBase, test.firstPrefix),
+				),
+				namedResourceConfig(
+					"second",
+					config("/data/second", test.secondBase, test.secondPrefix),
+				),
+			}, RunModeServe)
+			require.ErrorContains(t, err, "snapshot cloud destination")
+			require.NotContains(t, err.Error(), "secret")
+			require.NotContains(t, err.Error(), "different")
+		})
+	}
+}
+
+func TestValidateChainResourcesAllowsDistinctSnapshotCloudDestination(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		firstBase    string
+		firstPrefix  string
+		secondBase   string
+		secondPrefix string
+	}{
+		{
+			name:         "prefix",
+			firstBase:    "s3://snapshots/shared",
+			firstPrefix:  "first",
+			secondBase:   "s3://snapshots/shared",
+			secondPrefix: "second",
+		},
+		{
+			name:       "bucket",
+			firstBase:  "s3://snapshots-a/shared",
+			secondBase: "s3://snapshots-b/shared",
+		},
+		{
+			name:       "scheme",
+			firstBase:  "s3://snapshots/shared",
+			secondBase: "gcs://snapshots/shared",
+		},
+		{
+			name:       "path",
+			firstBase:  "s3://snapshots/first",
+			secondBase: "s3://snapshots/second",
+		},
+	}
+	config := func(databasePath, base, prefix string) *Config {
+		return &Config{
+			DatabasePath: databasePath,
+			DatabaseLifecycle: DatabaseLifecycleConfig{
+				SnapshotCloudDestination:       base,
+				SnapshotCloudDestinationPrefix: prefix,
+			},
+		}
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			require.NoError(t, ValidateChainResources([]NamedChainConfig{
+				namedResourceConfig(
+					"first", config(
+						"/data/first", test.firstBase, test.firstPrefix,
+					),
+				),
+				namedResourceConfig(
+					"second", config(
+						"/data/second", test.secondBase, test.secondPrefix,
+					),
+				),
+			}, RunModeServe))
+		})
+	}
+}
+
+func TestValidateChainResourcesRejectsSharedBarkSnapshotDir(t *testing.T) {
+	t.Parallel()
+	err := ValidateChainResources([]NamedChainConfig{
+		namedResourceConfig("first", &Config{
+			DatabasePath: "/data/first",
+			BarkPort:     4001,
+			DatabaseLifecycle: DatabaseLifecycleConfig{
+				SnapshotDir: "/snapshots/shared",
+			},
+		}),
+		namedResourceConfig("second", &Config{
+			DatabasePath: "/data/second",
+			BarkPort:     4002,
+			DatabaseLifecycle: DatabaseLifecycleConfig{
+				SnapshotDir: "/snapshots/shared",
+			},
+		}),
+	}, RunModeServe)
+	require.ErrorContains(t, err, "databaseLifecycle.snapshotDir")
+}
+
 func TestValidateChainResourcesUsesRemoteBlobNamespace(t *testing.T) {
 	t.Parallel()
 	const (
