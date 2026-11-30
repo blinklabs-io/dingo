@@ -275,6 +275,13 @@ API reads use the IndexerDB, while consensus reads continue to use the
 LedgerDB. Query readiness and a pinned point must reflect the store that
 actually serves the query; a lagging indexer cannot claim a newer ledger view.
 
+The IndexerDB keeps the network's script-locked lovelace as a running
+aggregate rather than summing its output rows on each read. The writes that
+create and spend outputs update it in the same transaction, the writer trims
+it to the oldest retained checkpoint, and a rollback below the retained rows
+rebuilds it from the restored outputs. [DATABASE.md](DATABASE.md) specifies
+the table and its invariants.
+
 Core mode keeps the data needed to validate, forge and serve the chain. API
 mode additionally maintains the IndexerDB. Archive retention and history
 expiry govern stored payload availability independently of ledger validity;

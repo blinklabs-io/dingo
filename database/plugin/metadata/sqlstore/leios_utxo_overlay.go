@@ -364,6 +364,9 @@ func plainLeiosOverlayTransaction(tx lcommon.Transaction) bool {
 	return true
 }
 
+// plainLeiosOverlayOutput rejects script-locked outputs, as closure outputs
+// and as inputs, because the overlay stages rows without the per-row insert
+// and spend statements that keep the script_locked_supply aggregate.
 func plainLeiosOverlayOutput(model models.Utxo) bool {
 	return len(model.Assets) == 0 &&
 		!model.PaymentScript && model.Pointer == nil && len(model.DatumHash) == 0 &&

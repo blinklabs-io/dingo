@@ -190,11 +190,6 @@ var Manifest = []Index{
 	// missing index (single full scan), but the per-batch incremental
 	// refresh cannot.
 	{
-		Name: "idx_utxo_deleted_payment_script", Table: "utxo",
-		Columns: []string{"deleted_slot", "payment_script", "amount"},
-		Notes:   "Script-locked supply", Critical: true,
-	},
-	{
 		Name: "idx_applied_transaction_block_id", Table: "applied_transaction",
 		Columns: []string{"block_id", "block_index"},
 		Notes:   "Block transaction grouping in block order", Critical: true,

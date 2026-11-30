@@ -451,6 +451,9 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 		if err := w.store.AddCheckpoint(newTip, txn); err != nil {
 			return err
 		}
+		if err := w.store.PruneScriptLockedSupply(txn); err != nil {
+			return err
+		}
 		return w.store.SetTip(newTip, txn)
 	}
 	txn := w.store.Database().Transaction(ctx, true)
