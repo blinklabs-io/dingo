@@ -311,6 +311,104 @@ func TestAdvanceLeiosPinsReconcilesPinsAboveTruncatedChain(t *testing.T) {
 	require.Equal(t, p.parent.SlotNumber(), wm.PinnedThrough.Slot)
 }
 
+// A pin watermark on a block the chain no longer holds, at or above the
+// immutable point, comes from another fork: a truncation whose pin rollback
+// never ran, or a restored LeiosDB ahead of its chain. The current chain can
+// certify, below the immutable point, an endorser block that fork did not pin
+// or pinned with its own certifier. Reconciling to the immutable point would
+// leave that certification unwalked, and the collection bound, which follows
+// the pin watermark, would delete its content.
+func TestAdvanceLeiosPinsReconcilePinsCertificationBelowImmutablePoint(
+	t *testing.T,
+) {
+	t.Parallel()
+	for name, pinnedByFork := range map[string]bool{
+		"unpinned by the fork":           false,
+		"pinned by the fork's certifier": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newLeiosPinChain(t, true)
+			forkBlock := leiosdb.Ref{
+				Slot: p.certifier.SlotNumber() + 3,
+				Hash: bytes.Repeat([]byte{0xBB}, 32),
+			}
+			if pinnedByFork {
+				_, err := p.store.Pin(p.ebRef(), forkBlock)
+				require.NoError(t, err)
+			}
+			require.NoError(t, p.store.AdvancePinnedThrough(forkBlock))
+			p.immutableAt(p.certifier)
+
+			require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
+
+			pinned, err := p.store.IsPinned(p.ebRef())
+			require.NoError(t, err)
+			require.True(t, pinned,
+				"the current chain's certification is pinned")
+			wm, err := p.store.Watermarks()
+			require.NoError(t, err)
+			require.Equal(t, p.certifier.SlotNumber(), wm.PinnedThrough.Slot)
+			require.Equal(t, p.certifier.Hash().Bytes(), wm.PinnedThrough.Hash)
+			_, err = p.store.GarbageCollect(
+				t.Context(), p.certifier.SlotNumber(),
+			)
+			require.NoError(t, err)
+			got, err := p.store.Get(p.ebRef())
+			require.NoError(t, err)
+			require.Equal(t, p.ebTxs, got.Txs)
+		})
+	}
+}
+
+// A certified endorser block whose manifest is missing but whose transaction
+// list the ledger applied is repaired from that list without a peer or cache:
+// the rebuilt manifest hashes to the endorser block's hash.
+func TestAdvanceLeiosPinsRepairsManifestFromAppliedTransactions(t *testing.T) {
+	t.Parallel()
+	p := newLeiosPinChain(t, false)
+	backing, err := database.LeiosEndorserBacking(p.ebTxs)
+	require.NoError(t, err)
+	require.NoError(t, p.db.PutLeiosTransactionBacking(
+		p.parent.SlotNumber(), p.ebHash.Bytes(), backing,
+	))
+	p.immutableAt(p.certifier)
+
+	require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
+
+	pending, err := p.store.PendingPins()
+	require.NoError(t, err)
+	require.Empty(t, pending)
+	got, err := p.store.Get(p.ebRef())
+	require.NoError(t, err)
+	require.Equal(t, p.manifest, got.Manifest)
+	require.Equal(t, p.ebTxs, got.Txs)
+}
+
+// A transaction list that does not rebuild the endorser block's manifest
+// leaves the pin pending rather than storing a manifest for another block.
+func TestAdvanceLeiosPinsKeepsPinPendingWhenAppliedTransactionsMismatch(
+	t *testing.T,
+) {
+	t.Parallel()
+	p := newLeiosPinChain(t, false)
+	other := []cbor.RawMessage{{0x80}}
+	backing, err := database.LeiosEndorserBacking(other)
+	require.NoError(t, err)
+	require.NoError(t, p.db.PutLeiosTransactionBacking(
+		p.parent.SlotNumber(), p.ebHash.Bytes(), backing,
+	))
+	p.immutableAt(p.certifier)
+
+	require.NoError(t, p.ls.AdvanceLeiosPins(t.Context()))
+
+	pending, err := p.store.PendingPins()
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	_, err = p.db.GetLeiosEBManifest(p.ebHash.Bytes(), p.parent.SlotNumber())
+	require.ErrorIs(t, err, dbtypes.ErrBlobKeyNotFound)
+}
+
 // An ordinary rollback of the applied tip lowers the immutable point while the
 // certifying block is still on the chain. The pin, its content and its
 // closure stay, because offsets into the closure still resolve through them.

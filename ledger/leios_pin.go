@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -87,32 +88,36 @@ func (ls *LedgerState) AdvanceLeiosPins(ctx context.Context) error {
 	if !found {
 		return nil
 	}
-	immutableRef := leiosdb.Ref{Slot: immutable.Slot, Hash: immutable.Hash}
 	wm, err := store.Watermarks()
 	if err != nil {
 		return fmt.Errorf("advance Leios pins: %w", err)
 	}
-	if wm.PinnedThroughSet && wm.PinnedThrough.Slot >= immutable.Slot {
+	if wm.PinnedThroughSet && !isOriginRef(wm.PinnedThrough) {
 		// The immutable point is derived from the applied tip, so an
 		// ordinary rollback lowers it while the pinned blocks are still on
 		// the chain. Those pins stay: only a chain that no longer contains
 		// the pinned-through block was truncated below the watermark, as when
-		// a crash fell between the truncation's commit and the pin rollback.
+		// a crash fell between the truncation's commit and the pin rollback,
+		// or a restored LeiosDB is ahead of a chain that took another fork.
 		// A watermark at the immutable slot is included: a different block at
 		// that slot is a removed one, and the walk cannot start from it.
 		onChain, err := ls.leiosPinnedThroughOnChain(ctx, wm.PinnedThrough)
 		if err != nil {
 			return fmt.Errorf("advance Leios pins: %w", err)
 		}
-		if onChain {
+		switch {
+		case onChain && wm.PinnedThrough.Slot >= immutable.Slot:
 			ls.repairPendingLeiosPins(ctx, store)
 			return nil
-		}
-		if _, err := store.RollbackPins(immutableRef); err != nil {
-			return fmt.Errorf("advance Leios pins: reconcile: %w", err)
-		}
-		if wm, err = store.Watermarks(); err != nil {
-			return fmt.Errorf("advance Leios pins: %w", err)
+		case !onChain:
+			if err := ls.reconcileLeiosPins(
+				ctx, store, wm.PinnedThrough, immutable,
+			); err != nil {
+				return fmt.Errorf("advance Leios pins: reconcile: %w", err)
+			}
+			if wm, err = store.Watermarks(); err != nil {
+				return fmt.Errorf("advance Leios pins: %w", err)
+			}
 		}
 	}
 	ls.repairPendingLeiosPins(ctx, store)
@@ -122,6 +127,107 @@ func (ls *LedgerState) AdvanceLeiosPins(ctx context.Context) error {
 		return nil
 	}
 	return ls.walkLeiosPins(ctx, store, wm, immutable)
+}
+
+func isOriginRef(ref leiosdb.Ref) bool {
+	return ref.Slot == 0 && len(ref.Hash) == 0
+}
+
+// reconcileLeiosPins rolls the pins back to a point on the primary chain at or
+// below its fork from the chain the off-chain pin watermark was walked on, so
+// the next walk pins every certification of the current chain that the old
+// walk did not.
+//
+// The immutable point is not such a point. The current chain can certify,
+// below it, an endorser block the old chain did not, or certified with a block
+// whose pin the rollback removes. Starting the walk at the immutable point
+// would never pin those, and the collection bound, which follows the pin
+// watermark, would then delete their content.
+//
+// The target is the announcing block of the newest certification at or below
+// the immutable point whose endorser block is pinned: that pin was made by a
+// walk along a chain containing the announcing block, and so every
+// certification before it. Rolling back to the announcer rather than to the
+// certifier lets the walk re-pin it even when the pin named another child of
+// the same announcer. With no such certification the walk restarts from the
+// chain's beginning.
+func (ls *LedgerState) reconcileLeiosPins(
+	ctx context.Context,
+	store leiosdb.Store,
+	through leiosdb.Ref,
+	immutable ocommon.Point,
+) error {
+	target, err := ls.leiosPinReconcileTarget(ctx, store, immutable)
+	if err != nil {
+		return err
+	}
+	// RollbackPins only lowers the watermark, so a target above an off-chain
+	// watermark would leave the walk starting from a block the chain rejects.
+	if target.Slot > through.Slot {
+		target = leiosdb.Ref{}
+	}
+	_, err = store.RollbackPins(target)
+	return err
+}
+
+func (ls *LedgerState) leiosPinReconcileTarget(
+	ctx context.Context,
+	store leiosdb.Store,
+	immutable ocommon.Point,
+) (leiosdb.Ref, error) {
+	primary := ls.Chain()
+	if primary == nil {
+		return leiosdb.Ref{}, errors.New("primary chain is nil")
+	}
+	blk, err := primary.BlockByPoint(ctx, immutable, nil)
+	if err != nil {
+		return leiosdb.Ref{}, fmt.Errorf(
+			"read immutable block at slot %d: %w", immutable.Slot, err,
+		)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return leiosdb.Ref{}, err
+		}
+		decoded, err := blk.Decode()
+		if err != nil {
+			return leiosdb.Ref{}, fmt.Errorf(
+				"decode block at slot %d: %w", blk.Slot, err,
+			)
+		}
+		ebHash, ebSlot, referenced, err := ls.leiosEndorserBlockForApply(
+			ctx, decoded,
+		)
+		if err != nil {
+			return leiosdb.Ref{}, fmt.Errorf(
+				"resolve certification at slot %d: %w", blk.Slot, err,
+			)
+		}
+		if referenced {
+			pinned, err := store.IsPinned(
+				leiosdb.Ref{Slot: ebSlot, Hash: ebHash.Bytes()},
+			)
+			if err != nil {
+				return leiosdb.Ref{}, err
+			}
+			if pinned {
+				return leiosdb.Ref{Slot: ebSlot, Hash: blk.PrevHash}, nil
+			}
+		}
+		if len(blk.PrevHash) == 0 {
+			return leiosdb.Ref{}, nil
+		}
+		parent, err := ls.BlockByHash(ctx, blk.PrevHash)
+		if errors.Is(err, models.ErrBlockNotFound) {
+			return leiosdb.Ref{}, nil
+		}
+		if err != nil {
+			return leiosdb.Ref{}, fmt.Errorf(
+				"read parent of block at slot %d: %w", blk.Slot, err,
+			)
+		}
+		blk = parent
+	}
 }
 
 // leiosPinnedThroughOnChain reports whether the pin watermark's ranking block
@@ -301,14 +407,18 @@ func leiosRefAfter(a, b leiosdb.Ref) bool {
 }
 
 // repairLeiosPin stores the content of a pinned endorser block from the
-// in-memory cache and, when allowFetch is set, from the backfiller. Failure
-// leaves the pin pending for a later pass.
+// transaction list the ledger applied, then from the in-memory cache and,
+// when allowFetch is set, from the backfiller. Failure leaves the pin pending
+// for a later pass.
 func (ls *LedgerState) repairLeiosPin(
 	ctx context.Context,
 	store leiosdb.Store,
 	ref leiosdb.Ref,
 	allowFetch bool,
 ) {
+	if ls.repairLeiosPinFromBacking(store, ref) {
+		return
+	}
 	data := ls.config.EndorserBlockDataProvider
 	if data == nil {
 		return
@@ -338,6 +448,53 @@ func (ls *LedgerState) repairLeiosPin(
 			"error", err,
 		)
 	}
+}
+
+// repairLeiosPinFromBacking rebuilds a missing manifest from the transaction
+// list the ledger stored as the endorser block's offset backing. A manifest is
+// its transaction references, each the hash and size of one listed
+// transaction, and it is content-addressed, so a rebuilt manifest is stored
+// only when it hashes to the endorser block's hash: one encoded differently
+// from the original, or a list that is not the block's, repairs nothing.
+func (ls *LedgerState) repairLeiosPinFromBacking(
+	store leiosdb.Store,
+	ref leiosdb.Ref,
+) bool {
+	txs, err := ls.db.GetLeiosEBBackingTxs(ref.Hash, ref.Slot)
+	if err != nil || len(txs) == 0 {
+		return false
+	}
+	refs := make([]lcommon.LeiosTransactionReference, len(txs))
+	for i, tx := range txs {
+		if uint64(len(tx)) > math.MaxUint32 {
+			return false
+		}
+		refs[i] = lcommon.LeiosTransactionReference{
+			TransactionHash: lcommon.Blake2b256Hash(tx),
+			TransactionSize: uint32(len(tx)), // #nosec G115 -- bounded above
+		}
+	}
+	manifest, err := lcommon.LeiosEndorserBlock{
+		TransactionReferences: refs,
+	}.MarshalCBOR()
+	if err != nil ||
+		!bytes.Equal(lcommon.Blake2b256Hash(manifest).Bytes(), ref.Hash) {
+		return false
+	}
+	// A nil transaction list writes only the manifest; the list is already
+	// stored as the backing.
+	if err := store.PutVolatile(
+		ref, leiosdb.Content{Manifest: manifest},
+	); err != nil {
+		ls.config.Logger.Warn(
+			"failed to repair content-pending Leios pin from its applied transactions",
+			"component", "ledger",
+			"eb_slot", ref.Slot,
+			"error", err,
+		)
+		return false
+	}
+	return true
 }
 
 // MigrateLeiosStore moves the endorser-block records of the shared blob store

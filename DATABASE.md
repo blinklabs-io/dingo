@@ -7452,16 +7452,30 @@ one transaction. Legacy payloads are first copied to their immutable layout.
 Afterward the watermark advances. A pin whose content is not in the store is recorded
 content-pending (`q` index, the
 `dingo_ledger_leios_pins_content_pending_total` counter) and never blocks the
-walk. Later passes repair a pending pin from the in-memory endorser-block
-cache and then from the endorser-block backfiller, a few per pass. Pinning is
+walk. The pin itself, and later passes a few at a time, repair a pending pin
+first from the transaction list the ledger applied (the `t` record with the
+`a` marker): the manifest is rebuilt from it as one (hash, size) reference per
+transaction and stored only when it hashes to the endorser block's hash. A
+manifest encoded other than canonically, or a missing transaction list, falls
+through to the in-memory endorser-block cache and then to the endorser-block
+backfiller, which fetches from peers. Pinning is
 idempotent, so a crash after a pin and before the watermark advances repeats
 that pin. With no watermark yet the walk starts at the chain's beginning.
 The immutable point is derived from the applied tip, so an ordinary rollback of
 the tip lowers it. A pin watermark above the immutable point is therefore left
 alone while the watermark's ranking block is still on the primary chain; pins
-are rolled back from the walk only when that block is no longer on the chain.
-The same check covers a watermark at the immutable point's slot: another block
-at that slot is a removed one. Repair of content-pending pins rotates through
+are rolled back from the walk only when that block is no longer on the chain,
+at any slot. The same check covers a watermark at the immutable point's slot:
+another block at that slot is a removed one. The rollback target is not the
+immutable point, because the current chain can certify below it an endorser
+block the other fork's walk did not pin, or pinned with a certifier the
+rollback removes; a walk starting at the immutable point would never pin it
+and collection would delete it. The walk goes back from the immutable point to
+the newest certifying block whose endorser block is pinned and rolls back to
+that block's parent, the announcer, so the walk re-pins it under its current
+certifier and everything after it. With none, or a target above the off-chain
+watermark, the pins roll back to the chain's beginning and the walk restarts
+there. Repair of content-pending pins rotates through
 the list with a cursor, so pins that stay unavailable do not keep later ones
 from being tried.
 
@@ -7546,7 +7560,7 @@ closure and a surviving certification pins the block again. The pin watermark mo
 the target's slot, so the re-applied chain can store and pin again. A crash
 between the commit and the pin rollback leaves pins above the chain, which the
 next pin walk finds the pin watermark's ranking block off the chain and rolls
-the pins back to the immutable point. A pin with an unknown
+the pins back as described under certification. A pin with an unknown
 certifier (written by the migration from a marker) is kept.
 
 **Snapshot and restore.** Certified offset backing lives only in the LeiosDB, so
