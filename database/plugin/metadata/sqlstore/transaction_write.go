@@ -533,6 +533,11 @@ type transactionRowOps struct {
 	// written. API storage mode sets it; a staged UTxO overlay does not,
 	// because it writes its outputs' address rows after the application row.
 	refreshAddressOrder bool
+	// skipCreatedPositionRestamp is set under a staged UTxO overlay, which
+	// is admitted only when none of its transactions' outputs is stored, so
+	// there is no stored output to restamp, and which forbids writes to utxo
+	// before its flush.
+	skipCreatedPositionRestamp bool
 }
 
 // insertIdentityRow returns the id of the identity row of hash, inserting the
@@ -613,7 +618,7 @@ func insertTransactionRows(
 	// that applies the producer without replaying its outputs, such as gap
 	// or metadata-only ingestion, reaches no output insert to restamp it. A
 	// freshly inserted identity row has no outputs yet.
-	if !identityInserted {
+	if !identityInserted && !ops.skipCreatedPositionRestamp {
 		if _, err := ops.exec(
 			restampUtxoCreatedPositionSQL, args[3], args[8], id,
 		); err != nil {
@@ -701,7 +706,8 @@ func (a *transactionBatchAccumulator) insertTransaction(
 		dialect = "mysql"
 	}
 	id, isNew, err := insertTransactionRows(dialect, transactionRowOps{
-		refreshAddressOrder: a.apiRowsOnly() && a.overlay == nil,
+		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
+		skipCreatedPositionRestamp: a.overlay != nil,
 		insertIdentity: func(hash any) (sql.Result, error) {
 			a.countInsert()
 			return a.transactionInsert.ExecContext(ctx, hash)
