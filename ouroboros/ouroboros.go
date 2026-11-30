@@ -36,6 +36,7 @@ import (
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/muxer"
 	oprotocol "github.com/blinklabs-io/gouroboros/protocol"
 	oblockfetch "github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -624,7 +625,13 @@ func (o *Ouroboros) nodeToNodeNetworkMagic() uint32 {
 // interchangeable — see the dependency block at the bottom of the struct and
 // the field-ownership table on Wire.
 type OuroborosConfig struct {
-	Logger *slog.Logger
+	// RequestWriteRecorder observes BlockFetch request transport writes.
+	// Nil preserves the protocol library's allocation-free disabled path.
+	RequestWriteRecorder *muxer.WriteRecorder
+	// BodyReceiveRecorder observes native BlockFetch receipt and library decoding.
+	// Nil preserves the ordinary protocol codec and message allocations.
+	BodyReceiveRecorder *oblockfetch.ReceiveRecorder
+	Logger              *slog.Logger
 	// EventBus and ConnManager are read by both NewOuroboros and Wire.
 	// Supplying them at construction is optional; Wire requires ConnManager
 	// and requires that an EventBus was supplied by one of the two.

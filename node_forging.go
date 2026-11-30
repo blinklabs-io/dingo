@@ -839,18 +839,30 @@ func (n *Node) newPoolForger(
 		n.config.validateForgedBlock,
 	)
 
+	consensusRole, networkRole, ledgerRole, err := n.forgerChainRoles(
+		election,
+		blockValidator,
+		broadcaster,
+		n.ledgerState,
+	)
+	if err != nil {
+		_ = election.Stop()
+		return poolForging{}, fmt.Errorf("create forger chain roles: %w", err)
+	}
+
 	// Create the block forger with the real leader election
 	forgerCfg := forging.ForgerConfig{
-		Mode:             forging.ModeProduction,
-		Logger:           n.config.logger,
-		Credentials:      creds,
-		LeaderChecker:    election,
-		BlockBuilder:     builder,
-		BlockBroadcaster: broadcaster,
-		ConfirmedTxs:     mempoolAdapter,
-		BlockForged:      blockForged,
-		SlotClock:        slotClock,
-		SharedKESSigner:  sharedKESSigner,
+		Mode:            forging.ModeProduction,
+		Logger:          n.config.logger,
+		Credentials:     creds,
+		ConsensusRole:   consensusRole,
+		NetworkRole:     networkRole,
+		LedgerRole:      ledgerRole,
+		BlockBuilder:    builder,
+		ConfirmedTxs:    mempoolAdapter,
+		BlockForged:     blockForged,
+		SlotClock:       slotClock,
+		SharedKESSigner: sharedKESSigner,
 		// Equal-slot alternative forging. When a rival block already
 		// occupies the slot this node leads, the forger builds an
 		// alternative on the rival's predecessor and offers it to chain
@@ -865,7 +877,6 @@ func (n *Node) newPoolForger(
 		LeiosVerifiedEbSlot: func() uint64 {
 			return n.ouroboros().MaxVerifiedEndorserBlockSlot()
 		},
-		BlockValidator:      blockValidator,
 		ForgeFence:          forgeFence,
 		PromRegistry:        reg,
 		SlotArbiter:         arbiter,

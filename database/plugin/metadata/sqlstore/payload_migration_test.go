@@ -97,10 +97,11 @@ func seedReleasedPayloadRows(t *testing.T, store *Store) migrationFixture {
 		bytes.Repeat([]byte{0x22}, 28), fx.script,
 	)
 	exec(`INSERT INTO "transaction" (id, hash) VALUES (1, ?)`, txHash)
+	exec("INSERT INTO block_identity (hash) VALUES (?)", blockHash)
 	exec(
 		`INSERT INTO applied_transaction
-(tx_id, block_hash, metadata, slot, type, fee, collateral_fee, ttl, block_index, valid)
-VALUES (1, ?, ?, 5, 0, '0', '0', '0', 0, 1)`,
+(tx_id, block_id, metadata, slot, type, fee, collateral_fee, ttl, block_index, valid)
+VALUES (1, (SELECT id FROM block_identity WHERE hash = ?), ?, 5, 0, '0', '0', '0', 0, 1)`,
 		blockHash, fx.metadata,
 	)
 	exec(

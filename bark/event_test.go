@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/peergov"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -459,10 +460,9 @@ func TestEventAckDetachesClientThatStopsReading(t *testing.T) {
 	waitActive(t, f, 0)
 }
 
-// A client whose process stops reads nothing on its connection, so the server
-// blocks in the connection write itself, where resetting the stream cannot
-// reach it. The stream must still be detached once it lags out of the ring,
-// and shutdown must not wait for the stalled client.
+// Resetting a stream cannot reach a connection write held by an unread
+// client. Block that write explicitly so lag and shutdown exercise transport
+// closure without depending on socket buffers or compression throughput.
 func TestEventSubscribeReleasesStalledConnection(t *testing.T) {
 	t.Parallel()
 
@@ -484,42 +484,43 @@ func TestEventSubscribeReleasesStalledConnection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			accepted := make(chan *writeTrackingConn, 1)
+			accepted := make(chan *blockedWriteConn, 1)
 			f := newEventFixtureOn(
 				t,
 				func(c *BarkConfig) { c.EventBufferSize = 64 },
 				false,
 				func(l net.Listener) net.Listener {
-					return &trackingListener{Listener: l, accepted: accepted}
+					return &blockingListener{Listener: l, accepted: accepted}
 				},
 			)
 			f.srv.Config.RegisterOnShutdown(f.hub.close)
-			client, stall := stallingEventClient(t, f)
-			s := &subStream{ready: make(chan struct{})}
-			go func() {
-				defer close(s.ready)
-				s.stream, s.err = client.Subscribe(
-					t.Context(),
-					connect.NewRequest(&eventv1alpha1.SubscribeRequest{}),
-				)
-			}()
-			waitActive(t, f, 1)
-			// Stall before the batch: with receive windows this large, a
-			// client still reading could take the whole batch before it
-			// stopped, and the server's write would never block.
-			stall()
-			appendBlockingBatch(f)
-			conn := <-accepted
-			// The server is stuck once a connection write makes no progress
-			// between two polls.
-			var last uint64
-			require.Eventually(t, func() bool {
-				n := conn.written.Load()
-				stuck := conn.writing.Load() > 0 && n == last
-				last = n
-				return stuck
-			}, 5*time.Second, 10*time.Millisecond)
+			stream := openSubscribe(t, f, eventtype.PeerChurn)
+			f.hub.append(&eventv1alpha1.Event{EventType: eventtype.PeerChurn})
+			stream.wait(t)
+			recvEvent(t, func() (*eventv1alpha1.Event, error) {
+				if !stream.Receive() {
+					return nil, stream.Err()
+				}
+				return stream.Msg().GetEvent(), nil
+			})
+			conn := testutil.RequireReceive(t, accepted, 5*time.Second,
+				"the subscription connection was not accepted")
+			t.Cleanup(func() { _ = conn.Close() })
+			// Complete one response before blocking the data write, so the
+			// gate cannot catch TLS negotiation or HTTP/2 setup frames.
+			conn.block.Store(true)
+			blob := make([]byte, 64<<10)
+			_, err := cryptorand.Read(blob)
+			require.NoError(t, err)
+			f.hub.append(&eventv1alpha1.Event{
+				EventType: eventtype.PeerChurn,
+				TypedData: &anypb.Any{TypeUrl: "type.test/blob", Value: blob},
+			})
+			testutil.RequireReceive(t, conn.blocked, 5*time.Second,
+				"the subscription did not enter the blocked connection write")
 			tc.release(t, f)
+			testutil.RequireReceive(t, conn.closed, 5*time.Second,
+				"the stalled transport was not closed")
 			waitActive(t, f, 0)
 		})
 	}
@@ -575,71 +576,19 @@ func TestEventSendGuardBeginClearsRejectedBatch(t *testing.T) {
 	}
 }
 
-// stallingEventClient returns a client of f whose connection stops being read
-// once stall is called, as when the client process is stopped. Its receive
-// windows exceed the stream, so the server can block only on the connection.
-func stallingEventClient(
-	t *testing.T,
-	f *eventFixture,
-) (eventconnect.EventServiceClient, func()) {
-	t.Helper()
-	var stalled atomic.Bool
-	resume := make(chan struct{})
-	base, ok := f.srv.Client().Transport.(*http.Transport)
-	require.True(t, ok)
-	transport := &http.Transport{
-		TLSClientConfig:   base.TLSClientConfig.Clone(),
-		ForceAttemptHTTP2: true,
-		HTTP2: &http.HTTP2Config{
-			MaxReceiveBufferPerConnection: 1 << 30,
-			MaxReceiveBufferPerStream:     1 << 30,
-		},
-		DialContext: func(
-			ctx context.Context,
-			network, addr string,
-		) (net.Conn, error) {
-			var d net.Dialer
-			c, err := d.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return &stallingConn{Conn: c, stalled: &stalled, resume: resume}, nil
-		},
-	}
-	t.Cleanup(func() {
-		close(resume)
-		transport.CloseIdleConnections()
-	})
-	return eventconnect.NewEventServiceClient(
-		&http.Client{Transport: transport},
-		f.srv.URL,
-	), func() { stalled.Store(true) }
-}
-
-type stallingConn struct {
-	net.Conn
-	stalled *atomic.Bool
-	resume  chan struct{}
-}
-
-func (c *stallingConn) Read(p []byte) (int, error) {
-	if c.stalled.Load() {
-		<-c.resume
-	}
-	return c.Conn.Read(p)
-}
-
-type trackingListener struct {
+type blockingListener struct {
 	net.Listener
-	accepted chan *writeTrackingConn
+	accepted chan *blockedWriteConn
 }
 
-func (l *trackingListener) Accept() (net.Conn, error) {
+func (l *blockingListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	tc := &writeTrackingConn{Conn: c}
+	tc := &blockedWriteConn{
+		Conn: c, blocked: make(chan struct{}), closed: make(chan struct{}),
+	}
 	select {
 	case l.accepted <- tc:
 	default:
@@ -647,20 +596,32 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 	return tc, nil
 }
 
-// writeTrackingConn counts the bytes its writes complete and the writes in
-// progress.
-type writeTrackingConn struct {
+// blockedWriteConn models a connection write held by an unread client. Once
+// armed, a data write larger than HTTP/2's 4 KiB output buffer stays blocked
+// until the transport closes. Small frames can be buffered after Send returns;
+// blocking those would not establish an in-flight Send for the guard to end.
+type blockedWriteConn struct {
 	net.Conn
-	writing atomic.Int32
-	written atomic.Uint64
+	block     atomic.Bool
+	blocked   chan struct{}
+	closed    chan struct{}
+	blockOnce sync.Once
+	closeOnce sync.Once
 }
 
-func (c *writeTrackingConn) Write(p []byte) (int, error) {
-	c.writing.Add(1)
-	defer c.writing.Add(-1)
-	n, err := c.Conn.Write(p)
-	c.written.Add(uint64(n)) //nolint:gosec // n is never negative
-	return n, err
+func (c *blockedWriteConn) Write(p []byte) (int, error) {
+	if c.block.Load() && len(p) > 4<<10 {
+		c.blockOnce.Do(func() { close(c.blocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blockedWriteConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { close(c.closed) })
+	return err
 }
 
 // appendBlockingBatch fills a 64-slot ring under one lock, so the handler reads

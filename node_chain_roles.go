@@ -19,6 +19,8 @@ import (
 	"errors"
 
 	"github.com/blinklabs-io/dingo/chainselection"
+	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
+	"github.com/blinklabs-io/dingo/ledger/forging"
 	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	cardanochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -32,11 +34,17 @@ type nodeChainConsensusRole struct {
 var _ sdkchain.Consensus = nodeChainConsensusRole{}
 
 func (r nodeChainConsensusRole) Compare(a, b sdkchain.Tip) sdkchain.Comparison {
-	cardanoA := toCardanoTip(a)
-	cardanoB := toCardanoTip(b)
-	viewA, _ := r.node.selectorLocalTipPraosView(cardanoA)
-	viewB, _ := r.node.selectorLocalTipPraosView(cardanoB)
-	return r.compareCardano(cardanoA, cardanoB, viewA, viewB)
+	return r.compareCardanoTips(toCardanoTip(a), toCardanoTip(b))
+}
+
+// compareCardanoTips compares two Cardano tips using the local Praos select
+// views of each, as Compare does for neutral tips.
+func (r nodeChainConsensusRole) compareCardanoTips(
+	a, b cardanochainsync.Tip,
+) sdkchain.Comparison {
+	viewA, _ := r.node.selectorLocalTipPraosView(a)
+	viewB, _ := r.node.selectorLocalTipPraosView(b)
+	return r.compareCardano(a, b, viewA, viewB)
 }
 
 // CompareObservedTips retains the Cardano select views already collected by
@@ -109,4 +117,49 @@ func (n *Node) configureChainLedgerRole() error {
 		return err
 	}
 	return n.chainManager.SetLedgerRole(role)
+}
+
+// forgerConsensusRole is the consensus role one pool's forger consumes. It
+// keeps the pool's own leader scheduler reachable for slot observation, which
+// the neutral role does not carry.
+type forgerConsensusRole struct {
+	*sdkcardano.ConsensusRole
+	scheduler nodeconsensus.LeaderScheduler
+}
+
+func (r forgerConsensusRole) ObserveSlot(slot uint64) {
+	if observer, ok := r.scheduler.(forging.SlotObserver); ok {
+		observer.ObserveSlot(slot)
+	}
+}
+
+// forgerChainRoles builds the consensus, network and ledger roles for one
+// pool's forger. The leader check comes from that pool's scheduler rather than
+// the node-wide one, because each forged pool has its own schedule.
+func (n *Node) forgerChainRoles(
+	scheduler nodeconsensus.LeaderScheduler,
+	validator sdkcardano.ForgedBlockValidator,
+	broadcaster sdkcardano.NetworkSink,
+	ledgerSource sdkcardano.LedgerSource,
+) (sdkchain.Consensus, sdkchain.Network, sdkchain.Ledger, error) {
+	consensusRole, err := sdkcardano.NewConsensusRole(
+		scheduler,
+		validator,
+		nodeChainConsensusRole{node: n}.compareCardanoTips,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	networkRole, err := sdkcardano.NewNetworkRole(broadcaster)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ledgerRole, err := sdkcardano.NewLedgerRole(ledgerSource)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return forgerConsensusRole{
+		ConsensusRole: consensusRole,
+		scheduler:     scheduler,
+	}, networkRole, ledgerRole, nil
 }

@@ -648,7 +648,7 @@ func TestAddressIndexExpiryPrunesDescendants(t *testing.T) {
 		f.m.Lock()
 		f.m.txByHash[f.parent].LastSeen = time.Now().Add(-2 * time.Hour)
 		f.m.Unlock()
-		f.m.removeExpiredTransactions()
+		f.m.removeExpiredTransactions(t.Context())
 		require.Empty(t, f.hashesFor(f.addrA))
 		require.Empty(t, f.hashesFor(f.addrB))
 		require.Empty(t, f.hashesFor(f.funder))
