@@ -273,6 +273,23 @@ func (s *syncServiceServer) FollowTip(
 
 	defer chainIter.Cancel()
 
+	// Open with a reset to the point the stream follows from: a client that
+	// offered several intersect candidates cannot otherwise tell which one
+	// matched, and one that offered none learns the tip it starts at.
+	resetResp, err := s.followTipResponse(&chain.ChainIteratorResult{
+		Point:    *point,
+		Rollback: true,
+	})
+	if err != nil {
+		return s.utxorpc.historyExpiredError(err)
+	}
+	if err := stream.Send(resetResp); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+
 	peerAddr := req.Peer().Addr
 	var releaseReplay func()
 	defer func() {

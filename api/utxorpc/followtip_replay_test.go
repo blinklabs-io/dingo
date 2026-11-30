@@ -204,6 +204,7 @@ func followTipFrom(
 		}),
 	)
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, intersect)
 	return stream
 }
 

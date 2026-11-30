@@ -1856,6 +1856,7 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		},
 	}))
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, inter)
 
 	for i := range 2 {
 		require.True(
