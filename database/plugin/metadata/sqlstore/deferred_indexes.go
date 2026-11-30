@@ -32,6 +32,7 @@ var (
 	_ metadata.MissingDeferredIndexLister   = (*Store)(nil)
 	_ metadata.ContextDeferredIndexBuilder  = (*Store)(nil)
 	_ metadata.DeferredIndexProgressBuilder = (*Store)(nil)
+	_ metadata.RetainedIndexEnsurer         = (*Store)(nil)
 )
 
 // withDeferredIndexWriteContext runs fn in one write transaction, with every
@@ -60,6 +61,15 @@ func (s *Store) withDeferredIndexWriteContext(
 			}
 			return fn(db, ctx)
 		},
+	)
+}
+
+// EnsureRetainedIndexesContext creates every deferred.Retained index missing
+// from the schema, for a cycle opened by a binary that dropped one.
+func (s *Store) EnsureRetainedIndexesContext(ctx context.Context) error {
+	return s.withDeferredIndexWriteContext(
+		ctx,
+		func(queryer, context.Context) error { return nil },
 	)
 }
 

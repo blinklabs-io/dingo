@@ -33,6 +33,20 @@ func queryNotAnswered(name, missing string) error {
 }
 
 const (
+	// missingRatificationOutcome is what GetGovState reports for the ratify
+	// state while a governance action is pending.
+	missingRatificationOutcome = "the completed ratification outcome of the " +
+		"epoch boundary, which the reply does not encode, while a " +
+		"governance action is pending"
+	// missingDRepDistributionSnapshot is what GetGovState reports when the
+	// live UTxO set holds no boundary snapshot of the epoch.
+	missingDRepDistributionSnapshot = "the DRep stake distribution of the " +
+		"boundary that opened the epoch, which the governance boundary " +
+		"snapshot of that epoch is not retained to supply"
+	// missingBoundaryPoolSnapshot is what GetGovState reports while the
+	// boundary's mark pool snapshot is still being written.
+	missingBoundaryPoolSnapshot = "the mark pool stake snapshot of the " +
+		"boundary that opened the epoch, which is still being written"
 	// missingEpochState is the whole ledger state the debug queries return.
 	missingEpochState = "the whole epoch state in the ledger's encoding, " +
 		"which is not held in that form"

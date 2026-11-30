@@ -1021,7 +1021,11 @@ func (s *Store) hydrateImportedUtxo(
 			ctx, db,
 			u.hydrate,
 			u.bindRef(
-				[]any{addedSlot, nullableUint(utxo.CollateralReturnForTxID)},
+				[]any{
+					addedSlot,
+					nullableUint(utxo.CollateralReturnForTxID),
+					addedSlot,
+				},
 				utxo.TxId, utxo.OutputIdx,
 			)...,
 		); err != nil {
@@ -2496,8 +2500,21 @@ func (s *Store) GetUtxosWithHistory(
 		return nil, err
 	}
 
-	createdSlotExpr := `COALESCE(created_transaction.slot, utxo.added_slot)`
-	createdBlockIndexExpr := `COALESCE(created_transaction.block_index, 0)`
+	// created_slot and created_block_index store COALESCE(producer
+	// application slot, added_slot) and COALESCE(producer block index, 0),
+	// the position this read orders by. idx_utxo_created_position holds that
+	// order, so a creation bound, a page cursor and either direction read an
+	// index range in order and stop at the limit.
+	createdSlotExpr := `utxo.created_slot`
+	createdBlockIndexExpr := `utxo.created_block_index`
+	// Every live row shares deleted_slot = 0, but statistics can rate the
+	// liveness indexes selective; offered one with no address to narrow the
+	// set, SQLite would read the whole live set and sort it instead of
+	// walking the creation-position index.
+	deletedSlotColumn := "utxo.deleted_slot"
+	if query.MatchAllAddresses && s.dialect.Name() == "sqlite" {
+		deletedSlotColumn = "+utxo.deleted_slot"
+	}
 	var afterTxID any
 	predicate := "1 = 1"
 	args := []any{}
@@ -2526,9 +2543,9 @@ func (s *Store) GetUtxosWithHistory(
 	switch query.Status {
 	case models.UtxoHistoryStatusAll:
 	case models.UtxoHistoryStatusUnspent:
-		predicate += " AND utxo.deleted_slot = 0"
+		predicate += " AND " + deletedSlotColumn + " = 0"
 	case models.UtxoHistoryStatusSpent:
-		predicate += " AND utxo.deleted_slot > 0"
+		predicate += " AND " + deletedSlotColumn + " > 0"
 	}
 	if query.FilterByAsset {
 		if len(query.AssetPolicyID) == 0 {
@@ -2593,11 +2610,14 @@ func (s *Store) GetUtxosWithHistory(
 		if err != nil {
 			return nil, err
 		}
-		comparison := ">"
+		comparison, bound := ">", ">="
 		if query.Descending {
-			comparison = "<"
+			comparison, bound = "<", "<="
 		}
+		// The leading slot bound repeats the first term of the keyset
+		// comparison as a plain range, which the index can seek.
 		predicate += `
+ AND ` + createdSlotExpr + ` ` + bound + ` ?
  AND (
      ` + createdSlotExpr + ` ` + comparison + ` ?
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` ` + comparison + ` ?)
@@ -2608,6 +2628,7 @@ func (s *Store) GetUtxosWithHistory(
  )`
 		args = append(
 			args,
+			query.After.Slot,
 			query.After.Slot,
 			query.After.Slot,
 			query.After.BlockIndex,
@@ -3618,6 +3639,9 @@ func (p utxoInsertParams) args() []any {
 		p.PaymentScript,
 		p.AddedSlot,
 		p.DeletedSlot,
+		p.TxID,
+		p.AddedSlot,
+		p.TxID,
 	}
 }
 
