@@ -340,7 +340,8 @@ func TestDAGDoesNotWatermarkEvict(t *testing.T) {
 
 	pool.Lock()
 	pool.consumersMutex.Lock()
-	assert.Empty(t, pool.evictOldestLocked(0))
+	var observations []mutationObservation
+	assert.Empty(t, pool.evictOldestLocked(0, &observations))
 	pool.consumersMutex.Unlock()
 	pool.Unlock()
 	assert.Len(t, pool.Transactions(), 2)

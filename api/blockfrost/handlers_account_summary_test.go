@@ -17,13 +17,21 @@ package blockfrost
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,4 +127,141 @@ func (n *blockingAssociatedAddressesNode) AccountAssociatedAddresses(
 	case <-ctx.Done():
 		return nil, 0, ctx.Err()
 	}
+}
+
+// TestNodeAdapterAccountBalanceIncludesRewards requires controlled_amount to
+// be the account's live UTxO stake plus its unwithdrawn reward balance, the
+// balance withdrawable_amount reports.
+func TestNodeAdapterAccountBalanceIncludesRewards(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, stakingKey := testKeyAddress(t, 0x91, 0x92)
+	seedAddressOutput(t, raw, db, addr, fill32(0x93), 10, 3_000_000, nil, nil)
+	require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+		StakingKey: stakingKey,
+		Reward:     types.Uint64(7_000_000),
+	}))
+
+	got, err := adapter.Account(
+		context.Background(), newRewardHistoryStakeAddress(t, stakingKey),
+	)
+	require.NoError(t, err)
+	require.Equal(t, "7000000", got.WithdrawableAmount)
+	require.Equal(t, "10000000", got.ControlledAmount)
+}
+
+// TestAddPoolRewardBalancesAddsDelegatedRewards requires Blockfrost live
+// stake to add each pool's delegated reward balances to its UTxO stake and
+// to leave a pool with none unchanged.
+func TestAddPoolRewardBalancesAddsDelegatedRewards(t *testing.T) {
+	t.Parallel()
+	_, _, db := newDBBackedAdapter(t)
+	pool := bytes.Repeat([]byte{0xc1}, 28)
+	empty := bytes.Repeat([]byte{0xc2}, 28)
+	for i, reward := range []uint64{4_000_000, 1_000_000} {
+		require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+			StakingKey: bytes.Repeat([]byte{byte(0xd0 + i)}, 28),
+			Pool:       pool,
+			Active:     true,
+			Reward:     types.Uint64(reward),
+		}))
+	}
+	stakes := map[string]uint64{string(pool): 2_000_000, string(empty): 3_000_000}
+
+	require.NoError(t, addPoolRewardBalances(
+		db, [][]byte{pool, empty}, stakes, nil,
+	))
+	require.EqualValues(t, 7_000_000, stakes[string(pool)])
+	require.EqualValues(t, 3_000_000, stakes[string(empty)])
+}
+
+// TestNodeAdapterLiveStakeIncludesRewards requires every Blockfrost live-stake
+// figure (the /network total, pool detail live_stake and live_size, and
+// /pools/extended live_stake) to be the delegators' UTxO stake plus their
+// reward balances, folded and pending alike.
+func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
+	t.Parallel()
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	adapter, raw, db := newDBBackedAdapter(t, nodeConfig)
+	seedEpochs(t, adapter, raw, 0, 1)
+	setChainTip(t, adapter, ochainsync.Tip{
+		Point:       ocommon.NewPoint(500, fill32(0x80)),
+		BlockNumber: 5,
+	})
+	adapter.ledgerState.SetCurrentPParamsForTesting(
+		&conway.ConwayProtocolParameters{NOpt: 500},
+	)
+
+	pool := bytes.Repeat([]byte{0x81}, lcommon.Blake2b224Size)
+	require.NoError(t, db.Metadata().ImportPool(
+		&models.Pool{
+			PoolKeyHash:   pool,
+			VrfKeyHash:    fill32(0x82),
+			RewardAccount: bytes.Repeat([]byte{0x83}, lcommon.Blake2b224Size),
+		},
+		&models.PoolRegistration{
+			PoolKeyHash:   pool,
+			VrfKeyHash:    fill32(0x82),
+			RewardAccount: bytes.Repeat([]byte{0x83}, lcommon.Blake2b224Size),
+			AddedSlot:     10,
+		},
+		nil,
+	))
+	require.NoError(t, db.Metadata().SavePoolStakeSnapshot(
+		&models.PoolStakeSnapshot{
+			Epoch: 0, SnapshotType: "mark", PoolKeyHash: pool,
+			TotalStake: types.Uint64(1_000_000),
+		},
+		nil,
+	))
+
+	const utxoStake, folded, pending = 3_000_000, 7_000_000, 2_000_000
+	addr, _, stakingKey := testKeyAddress(t, 0x84, 0x85)
+	seedAddressOutput(t, raw, db, addr, fill32(0x86), 10, utxoStake, nil, nil)
+	require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+		StakingKey: stakingKey,
+		Pool:       pool,
+		Active:     true,
+		Reward:     types.Uint64(folded),
+		AddedSlot:  1,
+	}))
+	_, err = raw.Exec(
+		"INSERT INTO reward_credit_round (snapshot_epoch, boundary_slot) VALUES (5, 100)",
+	)
+	require.NoError(t, err)
+	require.NoError(t, db.Metadata().SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{{
+			Epoch:       5,
+			StakingKey:  stakingKey,
+			PoolKeyHash: pool,
+			RewardType:  "member",
+			Amount:      pending,
+			Spendable:   true,
+		}},
+		nil,
+	))
+	const want = utxoStake + folded + pending
+
+	network, err := adapter.Network(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, strconv.Itoa(want), network.Stake.Live)
+
+	poolID := hex.EncodeToString(pool)
+	detail, err := adapter.PoolDetail(context.Background(), poolID)
+	require.NoError(t, err)
+	require.Equal(t, strconv.Itoa(want), detail.LiveStake)
+	// The pool holds all the live stake, so a network total that left out
+	// the rewards would put live_size above 1.
+	require.InDelta(t, 1.0, detail.LiveSize, 1e-9)
+
+	pools, _, err := adapter.PoolsExtended(
+		context.Background(), PaginationParams{Count: 10, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Len(t, pools, 1)
+	require.Equal(t, strconv.Itoa(want), pools[0].LiveStake)
 }

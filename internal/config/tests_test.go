@@ -679,6 +679,14 @@ func TestApplyDefaultsTracingEndpointEnablesTracing(t *testing.T) {
 	require.True(t, cfg.Tracing)
 }
 
+func TestApplyDefaultsCompleteTracingRetainsAllObservations(t *testing.T) {
+	t.Parallel()
+	cfg := &Config{TracingComplete: true, TracingSampleRatio: 0.1}
+	cfg.ApplyDefaults()
+	require.True(t, cfg.Tracing)
+	require.Equal(t, 1.0, cfg.TracingSampleRatio)
+}
+
 func TestParsePoolKeyHash(t *testing.T) {
 	t.Parallel()
 

@@ -550,7 +550,7 @@ func (q *governanceLSQ) Close() {
 		_ = q.client.Release()
 		q.acquired = false
 	}
-	_ = q.conn.Close()
+	_ = q.conn.Close(context.Background())
 	q.conn = nil
 	q.client = nil
 }
@@ -565,12 +565,12 @@ func (q *governanceLSQ) Refresh() error {
 		return fmt.Errorf("ouroboros.New: %w", err)
 	}
 	if err := conn.DialTimeout("tcp", q.addr, 10*time.Second); err != nil {
-		_ = conn.Close()
+		_ = conn.Close(context.Background())
 		return fmt.Errorf("dial %s: %w", q.addr, err)
 	}
 	protocol := conn.LocalStateQuery()
 	if protocol == nil || protocol.Client == nil {
-		_ = conn.Close()
+		_ = conn.Close(context.Background())
 		return fmt.Errorf("LocalStateQuery unavailable at %s", q.addr)
 	}
 	q.conn = conn
@@ -752,7 +752,7 @@ func (q *governanceLSQ) pendingInputs() (map[governanceInput]struct{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ouroboros.New: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 	if err := conn.DialTimeout("tcp", q.addr, 10*time.Second); err != nil {
 		return nil, fmt.Errorf("dial %s: %w", q.addr, err)
 	}
@@ -1139,7 +1139,7 @@ func submitGovernanceTransaction(
 	if err != nil {
 		return fmt.Errorf("ouroboros.New: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 	if err := conn.DialTimeout("tcp", addr, 10*time.Second); err != nil {
 		return fmt.Errorf("dial %s: %w", addr, err)
 	}
