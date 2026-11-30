@@ -2027,7 +2027,7 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 // natively; MySQL's dialect layer emulates it from the insert result.
 const insertUtxoQuery = `-- name: InsertUtxo :one
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (` + utxoInsertValues + `)
 RETURNING id`
 
 // utxoSQL.insertIgnore leaves an existing output untouched: its conflict
@@ -2131,8 +2131,10 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 		}
 		if err == nil {
 			// An import can create an output before its producer is
-			// applied. The row already carries the producer's id; only the
-			// collateral-return marker is missing.
+			// applied. The row already carries the producer's id; it lacks
+			// the collateral-return marker, and its creation position is
+			// restamped from the application row as repairConflictedUtxoHead
+			// does.
 			//
 			// The stake credential deliberately is not repaired here. A
 			// pointer address's credential is not stored on the row at all
@@ -2142,7 +2144,16 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 				ctx,
 				`-- name: RepairConflictedUtxoByID :exec
 UPDATE utxo
-SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?)
+SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
 WHERE id = ?`,
 				params.CollateralReturnForTxID,
 				id,

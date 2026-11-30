@@ -586,6 +586,8 @@ type Utxo struct {
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
 	DeletedSlot             sql.NullInt64
+	CreatedSlot             sql.NullInt64
+	CreatedBlockIndex       sql.NullInt64
 }
 
 type UtxoAddress struct {

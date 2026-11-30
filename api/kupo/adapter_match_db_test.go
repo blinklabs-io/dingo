@@ -136,6 +136,7 @@ INSERT INTO utxo (
 			}
 		}
 	}
+	testutil.StampUtxoCreatedPositions(t, tx)
 	require.NoError(t, tx.Commit())
 	require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
 		for _, r := range refs {

@@ -536,6 +536,7 @@ INSERT INTO address_transaction (
 			encoded,
 		)
 	}))
+	testutil.StampUtxoCreatedPositions(t, raw)
 	return row
 }
 
@@ -1142,6 +1143,7 @@ INSERT INTO utxo (
 				return err
 			}
 		}
+		testutil.StampUtxoCreatedPositions(t, metadataTxn)
 		return metadataTxn.Commit()
 	}))
 

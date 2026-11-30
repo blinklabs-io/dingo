@@ -1015,8 +1015,10 @@ func insertAdapterUtxo(
 INSERT INTO utxo (
     tx_id, collateral_return_for_tx_id, payment_key,
     staking_key, credential_tag, added_slot, deleted_slot, amount, output_idx,
-    payment_script
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    payment_script, created_slot, created_block_index
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    COALESCE((SELECT slot FROM applied_transaction WHERE tx_id = ?), ?),
+    COALESCE((SELECT block_index FROM applied_transaction WHERE tx_id = ?), 0))`,
 		producer,
 		utxo.CollateralReturnForTxID,
 		utxo.PaymentKey,
@@ -1027,6 +1029,9 @@ INSERT INTO utxo (
 		strconv.FormatUint(uint64(utxo.Amount), 10),
 		utxo.OutputIdx,
 		utxo.PaymentScript,
+		producer,
+		utxo.AddedSlot,
+		producer,
 	)
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
