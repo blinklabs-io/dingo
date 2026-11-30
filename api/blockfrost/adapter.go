@@ -4156,7 +4156,13 @@ func (a *NodeAdapter) Transaction(
 	if tx.CollateralReturn != nil && !tx.Valid {
 		utxoCount++
 	}
-	deposit, err := a.transactionDeposit(ctx, decodedTx, block.Type, tx.Slot)
+	// Transaction types share era IDs; block types are one higher.
+	deposit, err := a.transactionDeposit(
+		ctx,
+		decodedTx,
+		uint(decodedTx.Type()), //nolint:gosec // era IDs are small
+		tx.Slot,
+	)
 	if err != nil {
 		return TransactionInfo{}, fmt.Errorf(
 			"calculate deposit for transaction %x: %w",
@@ -5750,23 +5756,24 @@ func aggregateTransactionOutputAmount(
 func (a *NodeAdapter) transactionDeposit(
 	ctx context.Context,
 	tx lcommon.Transaction,
-	blockEraID uint,
+	eraID uint,
 	slot uint64,
 ) (uint64, error) {
-	return a.transactionDepositFrom(a.db(), ctx, tx, blockEraID, slot)
+	return a.transactionDepositFrom(a.db(), ctx, tx, eraID, slot)
 }
 
-// transactionDepositFrom prices the deposits of tx with the protocol
-// parameters stored in db.
+// transactionDepositFrom prices the deposits of tx under the rules of era
+// eraID, an era ID rather than a block type, with the protocol parameters
+// stored in db.
 func (a *NodeAdapter) transactionDepositFrom(
 	db *database.Database,
 	ctx context.Context,
 	tx lcommon.Transaction,
-	blockEraID uint,
+	eraID uint,
 	slot uint64,
 ) (uint64, error) {
-	blockEra := eras.GetEraById(blockEraID)
-	if blockEra == nil || blockEra.CertDepositFunc == nil {
+	era := eras.GetEraById(eraID)
+	if era == nil || era.CertDepositFunc == nil {
 		return 0, nil
 	}
 	pparams, err := a.protocolParamsForSlotFrom(db, ctx, slot)
@@ -5775,7 +5782,7 @@ func (a *NodeAdapter) transactionDepositFrom(
 	}
 	var total uint64
 	for _, cert := range tx.Certificates() {
-		deposit, err := blockEra.CertDepositFunc(cert, pparams)
+		deposit, err := era.CertDepositFunc(cert, pparams)
 		if err != nil {
 			if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
 				return 0, nil
