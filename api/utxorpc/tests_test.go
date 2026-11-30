@@ -152,7 +152,7 @@ func TestFollowTipResponse_RollbackSlotToTimeErrorPropagates(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    rollbackPoint,
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, resp, "no response should be built when SlotToTime fails")
@@ -173,7 +173,7 @@ func TestFollowTipResponse_RollbackSucceedsWithTimestamp(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    rollbackPoint,
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -198,7 +198,7 @@ func TestFollowTipResponse_RollbackToOrigin(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    ocommon.NewPoint(0, nil),
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.NoError(t, err)
 	require.Zero(t, stub.blockCalls, "rollback to origin must not fetch a block")
@@ -233,7 +233,7 @@ func TestFollowTipResponse_TipSlotToTimeErrorPropagates(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    ocommon.NewPoint(0, nil),
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, resp)
@@ -1140,6 +1140,17 @@ func TestConnect_ReadEraSummary(t *testing.T) {
 	require.NotEmpty(t, s.GetSummaries())
 	require.NotEmpty(t, s.GetSummaries()[0].GetName())
 	require.NotNil(t, s.GetSummaries()[0].GetStart())
+	// cardano-node names eras in lower case.
+	for _, summary := range s.GetSummaries() {
+		require.Contains(
+			t,
+			[]string{
+				"byron", "shelley", "allegra", "mary",
+				"alonzo", "babbage", "conway", "dijkstra",
+			},
+			summary.GetName(),
+		)
+	}
 }
 
 func TestConnect_FetchBlock(t *testing.T) {

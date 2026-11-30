@@ -155,9 +155,10 @@ sequenceDiagram
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than
-classified as an invalid peer header. State changes can invalidate a cached
-verdict, so retained candidates must be checked against the relevant ledger
-generation before they are relied on again.
+classified as an invalid peer header. A change to any of those inputs
+invalidates a cached verdict, so retained candidates must be checked against
+the current verification context before they are relied on again; a tip that
+only moves, including by rollback, leaves the context and its verdicts intact.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
@@ -280,6 +281,12 @@ mode additionally maintains the IndexerDB. Archive retention and history
 expiry govern stored payload availability independently of ledger validity;
 pruning payloads must preserve live outputs, rollback requirements and the
 trust boundary from which the node can recover.
+
+While the IndexerDB is far behind the ledger, as on a replay from genesis, its
+writer drops the deferred secondary indexes the replay does not read and
+rebuilds them once the lag is small. A durable marker spans the cycle so a
+restart resumes it, and the API stays unready until the rebuild finishes. The
+indexes the epoch engine and the row writer read during replay stay resident.
 
 The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
 metadata and similar columns hold offsets that readers resolve through the

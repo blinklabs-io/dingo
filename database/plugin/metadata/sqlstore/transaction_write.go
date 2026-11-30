@@ -241,6 +241,12 @@ UPDATE applied_transaction
 SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?
 WHERE tx_id = ?`
 
+// restampUtxoCreatedPositionSQL sets the creation position of a
+// transaction's outputs to its application row's slot and block index.
+const restampUtxoCreatedPositionSQL = `-- name: RestampUtxoCreatedPosition :exec
+UPDATE utxo SET created_slot = ?, created_block_index = ?
+WHERE tx_id = ?`
+
 // consumeUtxoSQL is the PostgreSQL and MySQL spend of one input. SQLite
 // spends through consumeUtxoSQLiteReturningSQL and consumeUtxosBatchQuery.
 const consumeUtxoSQL = `-- name: ConsumeUtxo :execrows
@@ -527,15 +533,20 @@ type transactionRowOps struct {
 	// written. API storage mode sets it; a staged UTxO overlay does not,
 	// because it writes its outputs' address rows after the application row.
 	refreshAddressOrder bool
+	// skipCreatedPositionRestamp is set under a staged UTxO overlay, which
+	// is admitted only when none of its transactions' outputs is stored, so
+	// there is no stored output to restamp, and which forbids writes to utxo
+	// before its flush.
+	skipCreatedPositionRestamp bool
 }
 
 // insertIdentityRow returns the id of the identity row of hash, inserting the
-// row if absent.
+// row if absent, and whether this call inserted it.
 func insertIdentityRow(
 	dialect string,
 	ops transactionRowOps,
 	hash any,
-) (int64, error) {
+) (int64, bool, error) {
 	var (
 		id  int64
 		err error
@@ -549,13 +560,14 @@ func insertIdentityRow(
 			id, err = insertedRowID(result)
 		}
 	}
+	inserted := err == nil
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ops.queryRow(transactionIdentityIDSQL, hash).Scan(&id)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("insert transaction identity: %w", err)
+		return 0, false, fmt.Errorf("insert transaction identity: %w", err)
 	}
-	return id, nil
+	return id, inserted, nil
 }
 
 // insertTransactionRows resolves the identity row of args[0], inserting it
@@ -575,7 +587,7 @@ func insertTransactionRows(
 			len(args),
 		)
 	}
-	id, err := insertIdentityRow(dialect, ops, args[0])
+	id, identityInserted, err := insertIdentityRow(dialect, ops, args[0])
 	if err != nil {
 		return 0, false, err
 	}
@@ -599,6 +611,20 @@ func insertTransactionRows(
 			blockID, args[8], args[3], args[6], id,
 		); err != nil {
 			return 0, false, fmt.Errorf("update applied transaction: %w", err)
+		}
+	}
+	// An output stored before its producer was applied, or applied at
+	// another position, still carries its old creation position, and a write
+	// that applies the producer without replaying its outputs, such as gap
+	// or metadata-only ingestion, reaches no output insert to restamp it. A
+	// freshly inserted identity row has no outputs yet.
+	if !identityInserted && !ops.skipCreatedPositionRestamp {
+		if _, err := ops.exec(
+			restampUtxoCreatedPositionSQL, args[3], args[8], id,
+		); err != nil {
+			return 0, false, fmt.Errorf(
+				"restamp UTxO creation position: %w", err,
+			)
 		}
 	}
 	if ops.refreshAddressOrder {
@@ -680,7 +706,8 @@ func (a *transactionBatchAccumulator) insertTransaction(
 		dialect = "mysql"
 	}
 	id, isNew, err := insertTransactionRows(dialect, transactionRowOps{
-		refreshAddressOrder: a.apiRowsOnly() && a.overlay == nil,
+		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
+		skipCreatedPositionRestamp: a.overlay != nil,
 		insertIdentity: func(hash any) (sql.Result, error) {
 			a.countInsert()
 			return a.transactionInsert.ExecContext(ctx, hash)
@@ -2027,7 +2054,7 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 // natively; MySQL's dialect layer emulates it from the insert result.
 const insertUtxoQuery = `-- name: InsertUtxo :one
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (` + utxoInsertValues + `)
 RETURNING id`
 
 // utxoSQL.insertIgnore leaves an existing output untouched: its conflict
@@ -2131,8 +2158,10 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 		}
 		if err == nil {
 			// An import can create an output before its producer is
-			// applied. The row already carries the producer's id; only the
-			// collateral-return marker is missing.
+			// applied. The row already carries the producer's id; it lacks
+			// the collateral-return marker, and its creation position is
+			// restamped from the application row as repairConflictedUtxoHead
+			// does.
 			//
 			// The stake credential deliberately is not repaired here. A
 			// pointer address's credential is not stored on the row at all
@@ -2142,7 +2171,16 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 				ctx,
 				`-- name: RepairConflictedUtxoByID :exec
 UPDATE utxo
-SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?)
+SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
 WHERE id = ?`,
 				params.CollateralReturnForTxID,
 				id,

@@ -22,6 +22,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync/syncconnect"
@@ -322,15 +323,16 @@ func (s *syncServiceServer) FollowTip(
 			return s.utxorpc.historyExpiredError(err)
 		}
 		if next != nil {
+			// The tip is the primary chain's, the stage the iterator reads:
+			// the ledger tip lags it while blocks are still being applied.
+			// Read once, it both charges this block and is the tip the
+			// response reports, so the two cannot disagree.
+			tip := s.utxorpc.config.LedgerState.PrimaryChainTip()
 			// A block behind the tip is replayed history and is charged
 			// against the replay limits; a block at the tip is live
-			// following and is not. The tip is the primary chain's, the
-			// stage the iterator reads: the ledger tip lags it while blocks
-			// are still being applied, and blocks in that gap would be
-			// served uncharged. Rollbacks are not charged.
+			// following and is not. Rollbacks are not charged.
 			if !next.Rollback {
-				tipNumber := s.utxorpc.config.LedgerState.PrimaryChainTip().BlockNumber
-				if next.Block.Number < tipNumber {
+				if next.Block.Number < tip.BlockNumber {
 					if !caughtUp && releaseReplay == nil {
 						releaseReplay, err = s.utxorpc.replays.acquireSlot(
 							peerAddr,
@@ -350,7 +352,7 @@ func (s *syncServiceServer) FollowTip(
 					}
 				}
 			}
-			resp, err := s.followTipResponse(next)
+			resp, err := s.followTipResponse(next, tip)
 			if err != nil {
 				return s.utxorpc.historyExpiredError(err)
 			}
@@ -371,7 +373,7 @@ func (s *syncServiceServer) FollowTip(
 }
 
 // followTipResponse builds the FollowTipResponse for one chain iterator
-// result.
+// result, reporting tip as the chain tip after the action.
 //
 // Timestamp is a plain proto3 uint64, the same as height (see blockRefFromTip
 // in blockref.go): a zero beside a non-origin slot asserts the block was
@@ -380,6 +382,7 @@ func (s *syncServiceServer) FollowTip(
 // error rather than silently reported as Timestamp 0.
 func (s *syncServiceServer) followTipResponse(
 	next *chain.ChainIteratorResult,
+	tip ochainsync.Tip,
 ) (*sync.FollowTipResponse, error) {
 	var resp *sync.FollowTipResponse
 
@@ -459,8 +462,6 @@ func (s *syncServiceServer) followTipResponse(
 		}
 	}
 
-	// Populate Tip field with current chain tip
-	tip := s.utxorpc.config.LedgerState.Tip()
 	tipTime, err := s.utxorpc.config.LedgerState.SlotToTime(
 		tip.Point.Slot,
 	)

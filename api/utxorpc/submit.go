@@ -16,12 +16,15 @@ package utxorpc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -350,9 +353,21 @@ func (s *submitServiceServer) EvalTx(
 		return nil, err
 	}
 	// Populate response
-	redeemerData := redeemerPlutusDataByKey(tx)
-	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerExUnits))
-	for key, val := range redeemerExUnits {
+	redeemerData := redeemerDataByKey(tx)
+	// cardano-node lists redeemers in (purpose, index) order; ranging over
+	// the map alone would order them differently on every call.
+	redeemerKeys := slices.SortedFunc(
+		maps.Keys(redeemerExUnits),
+		func(a, b lcommon.RedeemerKey) int {
+			return cmp.Or(
+				cmp.Compare(a.Tag, b.Tag),
+				cmp.Compare(a.Index, b.Index),
+			)
+		},
+	)
+	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerKeys))
+	for _, key := range redeemerKeys {
+		val := redeemerExUnits[key]
 		purpose := cardano.RedeemerPurpose(key.Tag + 1)
 		if _, ok := cardano.RedeemerPurpose_name[int32(purpose)]; !ok {
 			continue
@@ -366,16 +381,19 @@ func (s *submitServiceServer) EvalTx(
 				Memory: uint64(val.Memory), // nolint:gosec
 			},
 		}
-		if pd, ok := redeemerData[key]; ok {
-			payload, payloadErr := plutusDataToCardano(pd)
-			if payloadErr != nil {
-				s.utxorpc.config.Logger.Warn(
-					"Could not map redeemer Plutus data",
-					"error",
-					payloadErr,
-				)
-			} else {
-				r.Payload = payload
+		if datum, ok := redeemerData[key]; ok {
+			r.OriginalCbor = datum.Cbor()
+			if datum.Data != nil {
+				payload, payloadErr := plutusDataToCardano(datum.Data)
+				if payloadErr != nil {
+					s.utxorpc.config.Logger.Warn(
+						"Could not map redeemer Plutus data",
+						"error",
+						payloadErr,
+					)
+				} else {
+					r.Payload = payload
+				}
 			}
 		}
 		tmpRedeemers = append(tmpRedeemers, r)

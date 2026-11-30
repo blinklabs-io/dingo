@@ -422,8 +422,11 @@ func withdrawalHistoryQuery(
 	stakingKey []byte,
 ) (string, []any) {
 	return `
-SELECT ard.tx_hash, ard.amount, tx.slot, tx.block_index, ` +
-		appliedBlockHashSQL("tx") + `
+SELECT ard.tx_hash AS tx_hash,
+       ard.amount AS amount,
+       tx.slot AS tx_slot,
+       tx.block_index AS block_index,
+       ` + appliedBlockHashSQL("tx") + ` AS block_hash
 FROM account_reward_delta ard
 JOIN "transaction" th ON th.hash = ard.tx_hash
 JOIN applied_transaction tx ON tx.tx_id = th.id

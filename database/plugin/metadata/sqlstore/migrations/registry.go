@@ -113,6 +113,7 @@ const (
 	ledgerStateDrainSchemaRelease                       = "ledger-state-drain-latch"
 	immutableDBSchemaRelease                            = "immutable-db"
 	utxoAddressOrderSchemaRelease                       = "utxo-address-order-index"
+	utxoCreatedPositionSchemaRelease                    = "utxo-created-position"
 	rewardJournalCredentialIndexSchemaRelease           = "reward-journal-credential-index"
 	assetIdentityHoldingsSchemaRelease                  = "asset-identity-holdings"
 	utxoAddressPrefixIndexDropSchemaRelease             = "utxo-address-prefix-index-drop"
@@ -519,32 +520,25 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			if nativeContractErr != nil {
 				return nil, nativeContractErr
 			}
+			// Native SQL replaces only the translated statements; the
+			// migration still takes its backfill below.
 			if nativeExpand != nil || nativeContract != nil {
 				sqlForDialect = SQL{
 					Expand:   nativeExpand,
 					Contract: nativeContract,
 				}
-				ret = append(ret, Migration{
-					Version:          version.Version,
-					After:            version.After,
-					Name:             version.Name,
-					BackfillRevision: "none",
-					SQL: map[string]SQL{
-						dialect: sqlForDialect,
-					},
-				})
-				continue
+			} else {
+				sqlForDialect.Expand = translateSchemaSQLInSchema(
+					loaded[index].Expand,
+					dialect,
+					wholeSchema,
+				)
+				sqlForDialect.Contract = translateSchemaSQLInSchema(
+					loaded[index].Contract,
+					dialect,
+					wholeSchema,
+				)
 			}
-			sqlForDialect.Expand = translateSchemaSQLInSchema(
-				loaded[index].Expand,
-				dialect,
-				wholeSchema,
-			)
-			sqlForDialect.Contract = translateSchemaSQLInSchema(
-				loaded[index].Contract,
-				dialect,
-				wholeSchema,
-			)
 		}
 		migration := Migration{
 			Version:          version.Version,
@@ -592,6 +586,10 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		if version.Name == utxoAddressOrderSchemaRelease {
 			migration.BackfillRevision = "1"
 			migration.Backfill = utxoAddressOrderBackfill
+		}
+		if version.Name == utxoCreatedPositionSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoCreatedPositionBackfill
 		}
 		if version.Name == utxoTransactionIdentitySchemaRelease {
 			migration.BackfillRevision = "1"
@@ -2719,6 +2717,58 @@ UPDATE utxo_address SET
 WHERE utxo_id > ? AND utxo_id <= ?`), lastID, upper.Int64)
 	if err != nil {
 		return BatchResult{}, fmt.Errorf("fill UTxO address order: %w", err)
+	}
+	rows, _ := result.RowsAffected()
+	return BatchResult{
+		Cursor: strconv.FormatInt(upper.Int64, 10),
+		Rows:   rows,
+	}, nil
+}
+
+// utxoCreatedPositionBackfill stamps each existing output with its creation
+// position, the producer's application slot and block index or added_slot
+// and 0 while the producer is unapplied, in utxo id ranges. The cursor is the
+// last utxo id covered.
+func utxoCreatedPositionBackfill(
+	ctx context.Context,
+	batch Batch,
+) (BatchResult, error) {
+	lastID := int64(0)
+	if batch.Cursor != "" {
+		parsed, err := strconv.ParseInt(batch.Cursor, 10, 64)
+		if err != nil {
+			return BatchResult{}, fmt.Errorf(
+				"parse UTxO creation position cursor: %w", err,
+			)
+		}
+		lastID = parsed
+	}
+	var upper sql.NullInt64
+	if err := batch.Tx.QueryRowContext(ctx, batch.Rebind(`
+SELECT MAX(id) FROM (
+    SELECT id FROM utxo WHERE id > ? ORDER BY id LIMIT ?
+) AS page`), lastID, batch.Limit).Scan(&upper); err != nil {
+		return BatchResult{}, fmt.Errorf(
+			"read UTxO creation position range: %w", err,
+		)
+	}
+	if !upper.Valid {
+		return BatchResult{Cursor: batch.Cursor, Done: true}, nil
+	}
+	result, err := batch.Tx.ExecContext(ctx, batch.Rebind(`
+UPDATE utxo SET
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
+WHERE id > ? AND id <= ?`), lastID, upper.Int64)
+	if err != nil {
+		return BatchResult{}, fmt.Errorf("fill UTxO creation position: %w", err)
 	}
 	rows, _ := result.RowsAffected()
 	return BatchResult{

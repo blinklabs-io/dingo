@@ -345,8 +345,9 @@ func (s *queryServiceServer) ReadEraSummary(
 				Epoch: epoch.EpochId,
 			}
 			// Create a new era summary when era changes
+			// cardano-node reports era names in lower case.
 			summary := &utxorpcCardano.EraSummary{
-				Name:  eraDescriptor.Name,
+				Name:  strings.ToLower(eraDescriptor.Name),
 				Start: startBoundary,
 			}
 			// Get the protocol params for the era epoch
@@ -1135,6 +1136,22 @@ func buildCardanoGenesis(
 		)
 		for k, v := range shelleyGenesis.InitialFunds {
 			ret.InitialFunds[k] = lcommon.ToUtxorpcBigInt(v)
+		}
+	}
+
+	if byronGenesis := nodeConfig.ByronGenesis(); byronGenesis != nil {
+		if err := addByronGenesis(ret, byronGenesis); err != nil {
+			return nil, fmt.Errorf("byron genesis: %w", err)
+		}
+	}
+	if alonzoGenesis := nodeConfig.AlonzoGenesis(); alonzoGenesis != nil {
+		if err := addAlonzoGenesis(ret, alonzoGenesis); err != nil {
+			return nil, fmt.Errorf("alonzo genesis: %w", err)
+		}
+	}
+	if conwayGenesis := nodeConfig.ConwayGenesis(); conwayGenesis != nil {
+		if err := addConwayGenesis(ret, conwayGenesis); err != nil {
+			return nil, fmt.Errorf("conway genesis: %w", err)
 		}
 	}
 

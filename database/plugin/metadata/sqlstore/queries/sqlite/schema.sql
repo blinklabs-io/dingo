@@ -460,6 +460,8 @@ CREATE TABLE utxo (
     payment_script BOOLEAN,
     added_slot INTEGER,
     deleted_slot INTEGER,
+    created_slot INTEGER,
+    created_block_index INTEGER,
     UNIQUE (tx_id, output_idx)
 );
 
