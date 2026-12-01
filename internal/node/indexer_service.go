@@ -67,6 +67,22 @@ func NewIndexerService(
 	); err != nil {
 		return nil, fmt.Errorf("repair indexer genesis outputs: %w", err)
 	}
+	// pool_live_stake sums reward_live_stake as it stands, and the network
+	// live stake reads only pool_live_stake, so a reward_live_stake row that
+	// disagrees with its account (left by an older account writer, or
+	// missing) would stay in or out of every total until its credential is
+	// next touched. Refresh those rows once, before anything reads them.
+	healed, err := deps.Indexer.HealRewardLiveStake(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if healed > 0 && deps.Logger != nil {
+		deps.Logger.Info(
+			"refreshed reward live stake rows that disagreed with accounts",
+			"component", "indexer",
+			"credentials", healed,
+		)
+	}
 	w, store, err := newIndexerWriter(
 		deps, indexer.NewDatabaseSource(deps.Consensus),
 		indexer.DefaultBatchBlocks,
