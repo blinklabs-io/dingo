@@ -394,10 +394,26 @@ construction and voting rules belong with [the Leios implementation](ledger/leio
 
 ## Composition and resource lifecycle
 
-Node composition owns one in-process `plugin.Host`. Providers register
-explicitly on that instance. Factories retain typed configuration and service
-contracts; registry type erasure stays at the host boundary. Domain packages
-neither self-register during initialization nor share a global registry.
+A Dingo process runs one or more named node compositions. A flat configuration
+runs one instance named `cardano`; a `chains:` mapping runs the named instances
+in stable name order. Each instance owns its storage, chain listeners,
+lifecycle, plugin host and EventBus. A failure or clean exit in one instance
+stops the other instances in reverse startup order so the process has one
+supervised lifetime. Mutable paths and overlapping listener addresses are
+rejected before startup.
+
+An EventBus is the event namespace for one chain instance. Identical event
+type names on two instances do not share subscribers or delivery queues.
+Prometheus collectors use both `chain` (the instance name) and `network`
+labels; this keeps two instances on the same Cardano network distinct. One
+instance owns the process metrics endpoint, profiling endpoint and OTLP export
+for the shared process registry.
+
+Each named chain composition owns one in-process `plugin.Host`. Providers
+register explicitly on that instance. Factories retain typed configuration and
+service contracts; registry type erasure stays at the host boundary. Domain
+packages neither self-register during initialization nor share a global
+registry.
 
 A capability names a versioned contract. Configuration selects a provider for
 that contract; the host rejects undeclared or incompatible selections.
@@ -445,11 +461,12 @@ stored by an interrupted batch remain replayable from the durable point.
 Network discovery and rollback have their own coordination; pausing one loop
 is not proof that the rest of the node has stopped.
 
-The SDK is a separate module for plugin and chain-role contracts. It cannot
-import the node module or its internal packages, and Cardano-specific types
-are isolated under `sdk/cardano`. Ouroboros and chain management read the
-ledger through the SDK ledger role, and chain selection compares neutral SDK points and tips
-through the SDK consensus role. The root composition layer adapts Cardano's
+The plugin SDK is a separate module for plugin and chain-role contracts; it is
+not an API client SDK. It cannot import the node module or its internal
+packages, and Cardano-specific types are isolated under `sdk/cardano`.
+Ouroboros and chain management read the ledger through the SDK ledger role,
+and chain selection compares neutral SDK points and tips through the SDK
+consensus role. The root composition layer adapts Cardano's
 ledger and observed Praos select views without exposing those concrete
 dependencies to the execution path in either package. A compatibility-only
 alias preserves the original exported `ChainSelectorConfig.Consensus` provider

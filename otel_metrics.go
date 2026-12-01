@@ -23,11 +23,15 @@ import (
 	promBridge "go.opentelemetry.io/contrib/bridges/prometheus"
 	"go.opentelemetry.io/contrib/exporters/autoexport"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 )
 
 // setupMetricExport pushes the node's Prometheus registry over OTLP when
 // OTEL_METRICS_EXPORTER asks for it. The /metrics endpoint is unaffected.
 func (n *Node) setupMetricExport(ctx context.Context) error {
+	if n.config.metricExportDisabled {
+		return nil
+	}
 	if v := os.Getenv("OTEL_METRICS_EXPORTER"); v == "" || v == "none" {
 		return nil
 	}
@@ -51,7 +55,7 @@ func (n *Node) setupMetricExport(ctx context.Context) error {
 		)
 		return nil
 	}
-	res, err := n.telemetryResource(ctx)
+	res, err := n.metricTelemetryResource(ctx)
 	if err != nil {
 		return err
 	}
@@ -61,6 +65,15 @@ func (n *Node) setupMetricExport(ctx context.Context) error {
 	)
 	n.shutdownFuncs = append(n.shutdownFuncs, provider.Shutdown)
 	return nil
+}
+
+func (n *Node) metricTelemetryResource(
+	ctx context.Context,
+) (*resource.Resource, error) {
+	if n.config.metricExportNetworkDisabled {
+		return n.telemetryResourceForNetwork(ctx, "", 0)
+	}
+	return n.telemetryResource(ctx)
 }
 
 // newMetricReader builds the reader OTEL_METRICS_EXPORTER selects, fed by

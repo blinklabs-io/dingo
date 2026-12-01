@@ -38,6 +38,30 @@ func TestMetricExportOffByDefault(t *testing.T) {
 	require.Empty(t, n.shutdownFuncs)
 }
 
+func TestMetricExportCanBeOwnedByAnotherChainInstance(t *testing.T) {
+	t.Setenv("OTEL_METRICS_EXPORTER", "console")
+	n := &Node{config: NewConfig(WithMetricExportEnabled(false))}
+	require.NoError(t, n.setupMetricExport(context.Background()))
+	require.Empty(t, n.shutdownFuncs)
+}
+
+func TestMultiNodeMetricResourceDoesNotClaimOneNetwork(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	n := &Node{config: NewConfig(
+		WithNetwork("preview"),
+		WithNetworkMagic(2),
+		WithMetricExportNetworkAttributes(false),
+	)}
+	res, err := n.metricTelemetryResource(context.Background())
+	require.NoError(t, err)
+	attrs := map[string]string{}
+	for _, kv := range res.Attributes() {
+		attrs[string(kv.Key)] = kv.Value.Emit()
+	}
+	require.NotContains(t, attrs, "cardano.network.name")
+	require.NotContains(t, attrs, "cardano.network.magic")
+}
+
 func TestMetricExportPushesRegistry(t *testing.T) {
 	t.Setenv("OTEL_METRICS_EXPORTER", "console")
 	reg := prometheus.NewRegistry()

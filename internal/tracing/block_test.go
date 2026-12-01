@@ -54,7 +54,7 @@ func TestEndAtKeepsExceptionInsideCapturedBoundary(t *testing.T) {
 
 func resetForTest() {
 	state.Store(nil)
-	nearTip.Store(false)
+	unscopedNearTip.Store(false)
 	forced.mu.Lock()
 	clear(forced.set)
 	clear(forced.ring)
@@ -465,4 +465,65 @@ func TestSpanCarriesFullBlockHash(t *testing.T) {
 		}
 	}
 	require.Equal(t, hex.EncodeToString(h), got)
+}
+
+func TestSpansCarryChainInstance(t *testing.T) {
+	configure(t, Config{SampleRatio: 1})
+	recorder := recordSpans(t)
+	ctx := WithChainInstance(t.Context(), "preview")
+
+	_, span := Start(ctx, "node.start")
+	span.End()
+	_, span = StartWithOptions(ctx, "node.ready", trace.WithNewRoot())
+	span.End()
+	_, span = StartBlock(
+		ctx, StageApply, "block.apply", randomHash(t), nil,
+	)
+	span.End()
+
+	require.Len(t, recorder.Ended(), 3)
+	for _, ended := range recorder.Ended() {
+		var got string
+		for _, kv := range ended.Attributes() {
+			if kv.Key == "dingo.chain.instance" {
+				got = kv.Value.AsString()
+			}
+		}
+		require.Equal(t, "preview", got, ended.Name())
+	}
+}
+
+func TestNearTipStateIsScopedToChainInstance(t *testing.T) {
+	configure(t, Config{SampleRatio: 1})
+	recorder := recordSpans(t)
+	nearCtx := WithChainInstance(t.Context(), "near")
+	catchupCtx := WithChainInstance(t.Context(), "catchup")
+	SetNearTipFor(nearCtx, true)
+	SetNearTipFor(catchupCtx, false)
+
+	_, nearSpan := StartBlock(
+		nearCtx,
+		StageHeaderReceived,
+		"block.header.received",
+		randomHash(t),
+		nil,
+	)
+	nearSpan.End()
+	_, catchupSpan := StartBlock(
+		catchupCtx,
+		StageHeaderReceived,
+		"block.header.received",
+		randomHash(t),
+		nil,
+	)
+	catchupSpan.End()
+
+	require.Len(t, recorder.Ended(), 1)
+	var chain string
+	for _, attr := range recorder.Ended()[0].Attributes() {
+		if attr.Key == "dingo.chain.instance" {
+			chain = attr.Value.AsString()
+		}
+	}
+	require.Equal(t, "near", chain)
 }
