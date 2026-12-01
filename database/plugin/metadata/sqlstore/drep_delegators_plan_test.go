@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata/internal/drepquery"
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
 	"github.com/stretchr/testify/require"
 )
@@ -101,15 +100,6 @@ UPDATE account SET drep = ? WHERE rowid = (SELECT min(rowid) FROM account)`,
 		plan := queryPlan(t, store.writeDB, drepDelegatorsLiveSQL(true),
 			int64(100), drepType, target)
 		requireDrepIndex(t, "GetDRepDelegatorsAtSlot", plan)
-	})
-
-	t.Run("GetDRepVotingPower", func(t *testing.T) {
-		query, args := drepquery.VotingPowerSQL("sqlite", drepType, target, 0)
-		plan := queryPlan(t, store.writeDB, query, args...)
-		require.NotContains(t, plan, drepTypeIndex,
-			"GetDRepVotingPower plan:\n%s", plan)
-		require.Contains(t, plan, "SEARCH a USING INDEX "+drepIndex,
-			"GetDRepVotingPower plan:\n%s", plan)
 	})
 
 	t.Run("removeAllDrepDelegatorsPV10", func(t *testing.T) {

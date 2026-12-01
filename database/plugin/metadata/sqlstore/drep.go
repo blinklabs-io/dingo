@@ -734,50 +734,23 @@ func (s *Store) GetDRepDelegators(
 	return ret, nil
 }
 
+// GetDRepVotingPower answers one DRep through GetDRepVotingPowerBatch, whose
+// reads start from the DRep's delegators. A query that starts from utxo
+// instead walks every live output to find the few the delegators hold.
 func (s *Store) GetDRepVotingPower(
 	credentialTag uint8,
 	credential []byte,
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (uint64, error) {
-	if s.liveUtxo != nil {
-		// No utxo rows to sum; reward_live_stake carries UTxO stake.
-		ref := models.NewStakeCredentialRef(credentialTag, credential)
-		byCredential, err := s.GetDRepVotingPowerBatch(
-			[]models.StakeCredentialRef{ref}, expiryEpoch, txn,
-		)
-		if err != nil {
-			return 0, err
-		}
-		return byCredential[ref.MapKey()], nil
-	}
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return 0, err
-	}
-	query, args := drepquery.VotingPowerSQL(
-		s.dialect.Name(),
-		credentialTag,
-		credential,
-		expiryEpoch,
-	)
-	var stake int64
-	if err := db.QueryRowContext(
-		ctx,
-		s.dialect.Rebind(query),
-		args...,
-	).Scan(&stake); err != nil {
-		return 0, fmt.Errorf("get drep voting power: %w", err)
-	}
-	byCredential, _, err := s.pendingDRepCredits(
-		ctx, db, expiryEpoch, "drep", []any{credential},
+	ref := models.NewStakeCredentialRef(credentialTag, credential)
+	byCredential, err := s.GetDRepVotingPowerBatch(
+		[]models.StakeCredentialRef{ref}, expiryEpoch, txn,
 	)
 	if err != nil {
 		return 0, err
 	}
-	return uint64(stake) + byCredential[models.NewStakeCredentialRef(
-		credentialTag, credential,
-	).MapKey()], nil
+	return byCredential[ref.MapKey()], nil
 }
 
 func (s *Store) GetDRepVotingPowerBatch(
