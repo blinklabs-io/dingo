@@ -33,15 +33,117 @@ import (
 // rolled-back transaction or savepoint, so a cached id could name an identity
 // that was never committed.
 
+// asset_holding.deleted_slot always equals the deleted_slot of the holding's
+// utxo row. Live asset reads select holdings by (asset_id, deleted_slot = 0)
+// and never read the utxo row of a spent holder, so a holding whose copy
+// disagrees with its output is answered as live, or hidden, by every asset
+// read. Every statement that writes utxo.deleted_slot is therefore followed,
+// in the same transaction, by one that copies it onto the output's holdings,
+// or preceded by one that clears them when the spend is about to be undone;
+// and every holding insert reads the value from its utxo row, which an
+// import or a provenance repair may have written spent.
+
 // insertAssetHoldingQuery stores one holding when the asset's identity
 // already exists. It affects no row when the identity is missing or the
 // holding is already present. The cast types utxo_id for PostgreSQL, which
 // otherwise infers text for a bare bind parameter in a SELECT list.
 const insertAssetHoldingQuery = `-- name: InsertAssetHolding :exec
-INSERT INTO asset_holding (utxo_id, asset_id, amount)
-SELECT CAST(? AS BIGINT), id, ? FROM asset_identity
+INSERT INTO asset_holding (utxo_id, asset_id, amount, deleted_slot)
+SELECT CAST(? AS BIGINT), id, ?,
+       (SELECT u.deleted_slot FROM utxo AS u WHERE u.id = ?)
+FROM asset_identity
 WHERE policy_id = ? AND name = ?
 ON CONFLICT (utxo_id, asset_id) DO NOTHING`
+
+// syncAssetHoldingsByIDQuery copies the deleted_slot of n utxo rows, named
+// by primary key, onto their holdings.
+func syncAssetHoldingsByIDQuery(n int) string {
+	return "-- name: SyncAssetHoldingsByID :exec\n" +
+		"UPDATE asset_holding SET deleted_slot = (\n" +
+		"    SELECT u.deleted_slot FROM utxo AS u\n" +
+		"    WHERE u.id = asset_holding.utxo_id\n" +
+		")\nWHERE utxo_id IN (" + bindPlaceholders(n) + ")"
+}
+
+// syncAssetHoldingsByIDs copies the deleted_slot of the utxo rows ids onto
+// their holdings. It writes nothing in core storage mode, which keeps no
+// holdings.
+func (s *Store) syncAssetHoldingsByIDs(
+	ctx context.Context,
+	db queryer,
+	ids []int64,
+) error {
+	if !s.storesUtxoAssets() || len(ids) == 0 {
+		return nil
+	}
+	chunk := max(1, s.dialect.ParameterLimit())
+	for start := 0; start < len(ids); start += chunk {
+		end := min(start+chunk, len(ids))
+		args := make([]any, 0, end-start)
+		for _, id := range ids[start:end] {
+			args = append(args, id)
+		}
+		query := syncAssetHoldingsByIDQuery(end - start)
+		var err error
+		if end-start <= utxoSpendBatchSize {
+			_, err = s.execCached(ctx, db, query, args...)
+		} else {
+			_, err = db.ExecContext(ctx, s.dialect.Rebind(query), args...)
+		}
+		if err != nil {
+			return fmt.Errorf("sync asset holding spend state: %w", err)
+		}
+	}
+	return nil
+}
+
+// syncAssetHoldingsByRef copies the deleted_slot of the output named by
+// (hash, idx) onto its holdings.
+func (s *Store) syncAssetHoldingsByRef(
+	ctx context.Context,
+	db queryer,
+	hash []byte,
+	idx any,
+) error {
+	if !s.storesUtxoAssets() {
+		return nil
+	}
+	u := s.utxoSQL()
+	if _, err := s.execCached(
+		ctx, db, u.syncHoldingsByRef, u.refArgs(hash, idx)...,
+	); err != nil {
+		return fmt.Errorf("sync asset holding spend state: %w", err)
+	}
+	return nil
+}
+
+// clearAssetHoldingsSpentWhere marks live the holdings of every output that
+// utxoFilter, a predicate over utxo aliased u, selects. A caller about to
+// clear those outputs' spends runs it first, while the filter still finds
+// them. MySQL updates through a join: an IN subquery in a single-table UPDATE
+// is not reliably planned as a semijoin there, and would test every holding.
+func (s *Store) clearAssetHoldingsSpentWhere(
+	ctx context.Context,
+	db queryer,
+	utxoFilter string,
+	args ...any,
+) error {
+	if !s.storesUtxoAssets() {
+		return nil
+	}
+	query := `UPDATE asset_holding SET deleted_slot = 0
+WHERE utxo_id IN (SELECT u.id FROM utxo AS u WHERE ` + utxoFilter + `)`
+	if s.dialect.Name() == "mysql" {
+		query = `UPDATE asset_holding AS h JOIN utxo AS u ON u.id = h.utxo_id
+SET h.deleted_slot = 0 WHERE ` + utxoFilter
+	}
+	if _, err := db.ExecContext(
+		ctx, s.dialect.Rebind(query), args...,
+	); err != nil {
+		return fmt.Errorf("clear asset holding spend state: %w", err)
+	}
+	return nil
+}
 
 const insertAssetIdentityQuery = `-- name: InsertAssetIdentity :exec
 INSERT INTO asset_identity (policy_id, name) VALUES (?, ?)
@@ -63,7 +165,7 @@ func (s *Store) insertAssetHolding(
 	// identity may also write nothing.
 	for attempt := range 2 {
 		result, err := s.execCached(ctx, db, insertAssetHoldingQuery,
-			utxoID, amount, policy, name,
+			utxoID, amount, utxoID, policy, name,
 		)
 		if err != nil {
 			return fmt.Errorf("insert asset holding: %w", err)
@@ -234,18 +336,23 @@ func flushAssetHoldings(
 		}
 		return 0
 	})
-	const width = 3
+	const width = 4
 	perStatement := max(1, parameterLimit/width)
 	for start := 0; start < len(holdings); start += perStatement {
 		end := min(start+perStatement, len(holdings))
 		args := make([]any, 0, (end-start)*width)
 		for _, item := range holdings[start:end] {
-			args = append(args, item.utxo, item.asset, item.amount)
+			args = append(args, item.utxo, item.asset, item.amount, item.utxo)
 		}
 		query := "-- name: InsertAssetHoldingBatch :exec\n" +
-			"INSERT INTO asset_holding (utxo_id, asset_id, amount) VALUES " +
+			"INSERT INTO asset_holding\n" +
+			"(utxo_id, asset_id, amount, deleted_slot) VALUES " +
 			strings.TrimSuffix(
-				strings.Repeat("(?, ?, ?), ", end-start), ", ",
+				strings.Repeat(
+					"(?, ?, ?, (SELECT u.deleted_slot FROM utxo AS u "+
+						"WHERE u.id = ?)), ",
+					end-start,
+				), ", ",
 			) +
 			"\nON CONFLICT (utxo_id, asset_id) DO NOTHING"
 		if err := s.execBatch(ctx, db, query, args...); err != nil {

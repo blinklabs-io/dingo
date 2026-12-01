@@ -27,7 +27,10 @@ type SQLExecer interface {
 // InsertAssetHolding writes one asset_holding row, creating the asset's
 // asset_identity row when it does not exist. A nil name is the empty name. It
 // writes through plain SQL so a test can seed a metadata schema without the
-// store's write path.
+// store's write path. The holding copies its utxo row's deleted_slot, as the
+// store's writers do, so the output must exist first; a test that later
+// changes utxo.deleted_slot directly must update asset_holding.deleted_slot
+// with it.
 func InsertAssetHolding(
 	tb testing.TB,
 	db SQLExecer,
@@ -47,9 +50,10 @@ ON CONFLICT (policy_id, name) DO NOTHING`,
 		tb.Fatalf("insert asset identity: %v", err)
 	}
 	if _, err := db.Exec(
-		`INSERT INTO asset_holding (utxo_id, asset_id, amount)
-SELECT ?, id, ? FROM asset_identity WHERE policy_id = ? AND name = ?`,
-		utxoID, amount, policyID, name,
+		`INSERT INTO asset_holding (utxo_id, asset_id, amount, deleted_slot)
+SELECT ?, id, ?, (SELECT u.deleted_slot FROM utxo AS u WHERE u.id = ?)
+FROM asset_identity WHERE policy_id = ? AND name = ?`,
+		utxoID, amount, utxoID, policyID, name,
 	); err != nil {
 		tb.Fatalf("insert asset holding: %v", err)
 	}

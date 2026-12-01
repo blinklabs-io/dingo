@@ -34,7 +34,7 @@ func legacyConsumeUtxosBatchQuery(rowCount int, returnStake bool) string {
 	), ",")
 	returning := utxoConsumedHash + ", output_idx"
 	if returnStake {
-		returning += ", credential_tag, staking_key, amount"
+		returning += ", credential_tag, staking_key, amount, id"
 	}
 	return `UPDATE utxo
 SET deleted_slot = ?, spent_at_tx_id = ?
@@ -114,6 +114,7 @@ type consumedRow struct {
 	tag       sql.NullInt64
 	key       string
 	amount    sql.NullString
+	id        int64
 }
 
 // TestConsumeUtxosBatchQueryMatchesLegacy proves the point-lookup form spends
@@ -199,7 +200,7 @@ func TestConsumeUtxosBatchQueryMatchesLegacy(t *testing.T) {
 			var txID, key []byte
 			if returnStake {
 				require.NoError(t, rows.Scan(
-					&txID, &r.outputIdx, &r.tag, &key, &r.amount,
+					&txID, &r.outputIdx, &r.tag, &key, &r.amount, &r.id,
 				))
 			} else {
 				require.NoError(t, rows.Scan(&txID, &r.outputIdx))
