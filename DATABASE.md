@@ -6581,7 +6581,12 @@ After historical metadata backfill, API startup rebuilds reward stake from
 running UTxO totals initialized by the Mithril snapshot and kept current during
 replay. `SetTransactionBatchedHistorical` applies net deltas for outputs it
 actually inserts and inputs it actually spends; a first touch without an
-existing running-total row establishes its total from the live UTxOs. This is
+existing running-total row establishes its total from the live UTxOs. A replay
+that also debits withdrawals (the indexer's block replay, which derives account
+state itself and has no finalizer before the epoch boundaries it crosses) also
+refreshes the row of every credential a registration, delegation or
+deregistration certificate touches, so `pool_key_hash` and `registered` are
+current when a boundary reads the aggregate. This is
 required because replay writes UTxO rows before the finalizer reuses those
 totals. The finalizer rejects a live UTxO stake key without a populated total
 rather than treating the missing row as zero.

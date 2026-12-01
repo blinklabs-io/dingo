@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -76,6 +78,8 @@ type governanceChain struct {
 	// postEnactmentSPO makes the Dijkstra ratification branch observable: the
 	// no-vote pool retires at the boundary, moving the yes stake over threshold.
 	postEnactmentSPO bool
+	// deriverLog, when set, receives the deriver's debug log.
+	deriverLog io.Writer
 }
 
 func newGovernanceChain(epoch models.Epoch, major uint) *governanceChain {
@@ -469,8 +473,12 @@ func requireGovernanceEquality(
 	// two boundaries from a block of each new epoch.
 	idx := newIndexerDBForDerive(t)
 	chain.seedIndexer(t, idx, f)
+	var deriverLog io.Writer = io.Discard
+	if chain.deriverLog != nil {
+		deriverLog = chain.deriverLog
+	}
 	d, err := indexer.NewDeriver(idx, indexer.DeriveConfig{
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:     slog.New(slog.NewTextHandler(deriverLog, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		NodeConfig: f.ls.config.CardanoNodeConfig,
 	})
 	require.NoError(t, err)
@@ -777,11 +785,36 @@ func TestDerivedMIREqualsTheLedgers(t *testing.T) {
 // ledger.
 func TestDerivedPostEnactmentRatificationEqualsTheLedgers(t *testing.T) {
 	t.Parallel()
+	var log syncBuffer
 	facts := requireGovernanceEquality(t, 11, func(c *governanceChain) {
 		c.postEnactmentSPO = true
+		c.deriverLog = &log
 		c.withHardForkTo(12)
 	})
+	// The boundary that enacts Dijkstra takes its distribution from the live
+	// aggregate after enactment; reconstructing it from history is the cost
+	// that grows with the chain.
+	require.Contains(t, log.String(), "computed snap-point stake distribution")
+	require.NotContains(t, log.String(), "no snap-point stake distribution")
 	proposals := strings.Join(facts["governance_proposal"], "\n")
 	require.Contains(t, proposals, "ratified_epoch=6")
 	require.Contains(t, proposals, "enacted_epoch=7")
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
