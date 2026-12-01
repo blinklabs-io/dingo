@@ -447,4 +447,35 @@ func TestHeaderBlockNumberFollowsByronParentKind(t *testing.T) {
 			&numberErr,
 		)
 	})
+	// An epoch with no main blocks leaves one boundary block parenting the
+	// next, and that one takes its parent's number plus one.
+	t.Run("boundary after boundary parent", func(t *testing.T) {
+		t.Parallel()
+		parent := blocks[0]
+		require.Equal(t, gledger.BlockTypeByronEbb, parent.Type())
+		boundaryHeader := func(number uint64) *byron.ByronEpochBoundaryBlockHeader {
+			h := &byron.ByronEpochBoundaryBlockHeader{PrevBlock: parent.Hash()}
+			h.ConsensusData.Epoch = 1
+			h.ConsensusData.Difficulty.Value = number
+			return h
+		}
+		for _, tc := range []struct {
+			name   string
+			number uint64
+			admit  bool
+		}{
+			{"parent+1 admitted", parent.BlockNumber() + 1, true},
+			{"parent's number rejected", parent.BlockNumber(), false},
+		} {
+			c := newEraOrderTestChain(t)
+			require.NoError(t, c.AddBlock(context.Background(), parent, nil))
+			err := c.AddBlockHeader(context.Background(), boundaryHeader(tc.number))
+			if tc.admit {
+				require.NoError(t, err, tc.name)
+				continue
+			}
+			var numberErr chain.BlockNumberNotContiguousError
+			require.ErrorAs(t, err, &numberErr, tc.name)
+		}
+	})
 }
