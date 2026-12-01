@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
@@ -32,6 +34,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -397,4 +400,82 @@ func TestHardForkInitiation_NeverRatifiesWithoutCurrentBoundaryHook(
 		"without SetCurrentBoundarySPOStakeHook wired, governance falls "+
 			"back to reading the not-yet-persisted mark[742] row and must "+
 			"see zero SPO stake, never ratifying")
+}
+
+// validationRolloverRatifiedEpoch runs a validation-only rollover over the
+// live-stake fixture with ctx, and returns the fixture proposal's ratified
+// epoch as the rollover's transaction saw it before rolling back.
+func validationRolloverRatifiedEpoch(
+	t *testing.T,
+	ctx context.Context,
+) (*hardForkRatifyLiveStakeFixture, *uint64) {
+	t.Helper()
+	f := newHardForkRatifyLiveStakeFixture(t, false)
+	f.ls.SetValidationBoundarySPOStakeHook(
+		func(
+			txn ledgerdb.Txn,
+			evt event.EpochTransitionEvent,
+			incomingEraID uint,
+		) ([]*models.PoolStakeSnapshot, error) {
+			return f.snapshotMgr.ValidationBoundarySPOStakeRows(
+				ctx, txn, evt, incomingEraID,
+			)
+		},
+	)
+	seedEmptyRewardBasisForRollover(t, f.db, f.ls.currentEpoch, f.pparams)
+	errRollback := errors.New("roll back the validation")
+	var ratified *uint64
+	err := f.db.Transaction(ctx, true).Do(
+		func(txn *database.Txn) error {
+			result, err := f.ls.processEpochRolloverWithOptions(
+				ctx, dbadapter.Txn(txn), f.ls.currentEpoch,
+				eras.ConwayEraDesc, f.pparams, false, false, nil, true, nil,
+			)
+			require.NoError(t, err)
+			require.Equal(t, uint64(742), result.NewCurrentEpoch.EpochId)
+			inTxn, err := f.ls.ledgerDB().GetGovernanceProposal(
+				ctx, f.proposal.TxHash, f.proposal.ActionIndex,
+				dbadapter.Txn(txn),
+			)
+			require.NoError(t, err)
+			require.NotNil(t, inTxn)
+			ratified = inTxn.RatifiedEpoch
+			return errRollback
+		},
+	)
+	require.ErrorIs(t, err, errRollback)
+	require.NoError(t, f.ls.WaitEpochBoundaryJob(ctx))
+	return f, ratified
+}
+
+// TestValidationRolloverRatifiesInItsTransaction pins that the validation-only
+// rollover fork candidate validation runs ratifies in the transaction it
+// validates in, so the candidate's next boundary enacts what the candidate
+// ratified, and leaves nothing behind once that transaction rolls back.
+func TestValidationRolloverRatifiesInItsTransaction(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.WithValue(
+		t.Context(), forkCandidateValidationContextKey{}, true,
+	)
+	f, ratified := validationRolloverRatifiedEpoch(t, ctx)
+	require.NotNil(t, ratified,
+		"the validation rollover must ratify in its own transaction")
+	assert.Equal(t, uint64(742), *ratified)
+	assert.Nil(t, f.reloadProposal(t).RatifiedEpoch,
+		"a rolled-back validation must leave the proposal unratified")
+}
+
+// TestTxValidationRolloverLeavesRatificationUndecided pins that a
+// validation-only rollover outside fork candidate validation, which a
+// slot-pinned transaction validation session ticks for a slot past the
+// applied epoch, does not run RATIFY: that session never reaches the
+// boundary that would enact the result.
+func TestTxValidationRolloverLeavesRatificationUndecided(t *testing.T) {
+	t.Parallel()
+
+	f, ratified := validationRolloverRatifiedEpoch(t, t.Context())
+	assert.Nil(t, ratified,
+		"a transaction validation tick must not ratify")
+	assert.Nil(t, f.reloadProposal(t).RatifiedEpoch)
 }

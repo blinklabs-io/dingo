@@ -1644,3 +1644,47 @@ func TestDijkstraBoundarySnapshotIncludesEnactmentCredits(t *testing.T) {
 		})
 	}
 }
+
+// TestValidationBoundarySPOStakeRowsLeavesNoManagerState pins that the
+// validation read returns the rows CurrentBoundarySPOStakeRows would, and
+// leaves the pending boundary and the configuration lock untouched, which a
+// rolled-back fork validation must not disturb.
+func TestValidationBoundarySPOStakeRowsLeavesNoManagerState(t *testing.T) {
+	t.Parallel()
+
+	db := setupTestDB(t)
+	seedEpochs(t, db, []models.Epoch{
+		{EpochId: 0, StartSlot: 0, LengthInSlots: 432000},
+	})
+	poolHash := []byte("gbvalidation_pool_1234567890")
+	seedPoolAndDelegations(t, db, poolHash, []markerDelegation{
+		{
+			stakingKey:  bytes.Repeat([]byte{0xf2}, 28),
+			utxoAmounts: []types.Uint64{75_000_000},
+		},
+	}, 500)
+
+	mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
+	evt := event.EpochTransitionEvent{
+		PreviousEpoch: 0,
+		NewEpoch:      1,
+		BoundarySlot:  432000,
+		SnapshotSlot:  431999,
+	}
+
+	txn := db.Transaction(context.Background(), true)
+	rows, err := mgr.ValidationBoundarySPOStakeRows(
+		context.Background(), txn, evt, eras.ShelleyEraDesc.Id,
+	)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit())
+
+	require.Len(t, rows, 1)
+	require.Equal(t, uint64(75_000_000), uint64(rows[0].TotalStake))
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	require.Nil(t, mgr.pendingBoundary,
+		"the validation read must not stash a pending boundary")
+	require.False(t, mgr.configurationLocked,
+		"the validation read must not lock the configuration")
+}
