@@ -321,7 +321,9 @@ func (s *snapshotServer) withSignatureRequest(
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req registerSignatureRequest
-		if err := decodeJSONBody(r, &req); err != nil {
+		if err := decodeJSONBody(
+			w, r, &req, registerSignatureBodyLimit,
+		); err != nil {
 			writeAPIError(w, err)
 			return
 		}
