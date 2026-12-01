@@ -152,6 +152,12 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+A test network that explicitly starts Shelley at epoch zero seeds its initial
+Set/Go snapshots from genesis staking. This applies independently of the runtime
+mode; version-triggered networks retain an empty bootstrap Go snapshot. The
+stake-snapshot query reads the stored genesis Mark for these seeded positions
+until normal snapshot rotation replaces them.
+
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than

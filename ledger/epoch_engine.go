@@ -41,7 +41,6 @@ func (ls *LedgerState) engine() *epochengine.Engine {
 			FullPotRewardsEnabled:       ls.config.FullPotRewardsEnabled,
 			DelegatorInactivityEnabled:  ls.config.DelegatorInactivityEnabled,
 			DelegatorInactivity:         ls.config.DelegatorInactivity,
-			WarmGenesisStake:            ls.config.WarmGenesisStake,
 			RewardUpdateStabilityWindow: ls.rewardUpdateWindowOverride,
 			FatalErrorFunc:              ls.config.FatalErrorFunc,
 			HaltError:                   errHaltLedgerPipeline,
