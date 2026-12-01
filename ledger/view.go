@@ -1105,6 +1105,17 @@ func poolRegistrationCertificate(
 	return &cert, nil
 }
 
+// consensusSnapshot is the consensus view this view's transaction validates
+// against: the one registered for a rollback-only validation transaction, so
+// a fork candidate that crosses an epoch boundary is never checked against
+// the incumbent chain's epoch cache, and the live one otherwise.
+func (lv *LedgerView) consensusSnapshot() *consensusSnapshot {
+	if snapshot := lv.ls.validationConsensus(lv.txn); snapshot != nil {
+		return snapshot
+	}
+	return lv.ls.loadConsensusSnapshot()
+}
+
 // EpochForSlot returns the epoch containing the given slot, satisfying
 // gouroboros' optional common.EpochState capability.
 //
@@ -1116,7 +1127,11 @@ func poolRegistrationCertificate(
 // the retirement-epoch bound on pool retirement certificates is
 // skipped for the same reason.
 func (lv *LedgerView) EpochForSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	snapshot := lv.consensusSnapshot()
+	if snapshot == nil {
+		return 0, errors.New("epoch cache snapshot not yet published")
+	}
+	epoch, err := epochForSlotInCache(snapshot.epochCache, slot)
 	if err != nil {
 		return 0, err
 	}
@@ -2042,7 +2057,7 @@ func (lv *LedgerView) committeeSnapshot() (
 	if lv.committeeStatePinned {
 		return lv.committeeEpoch, lv.committeePParams
 	}
-	state := lv.ls.loadConsensusSnapshot()
+	state := lv.consensusSnapshot()
 	return state.currentEpoch.EpochId, state.currentPParams
 }
 
@@ -2558,7 +2573,7 @@ func (lv *LedgerView) drepRegistrationDeposit(
 // that rule can read, and a future era gains it by implementing the accessor
 // rather than by being added to a list here.
 func (lv *LedgerView) currentDRepDeposit() (uint64, bool) {
-	snapshot := lv.ls.loadConsensusSnapshot()
+	snapshot := lv.consensusSnapshot()
 	if snapshot == nil || snapshot.currentPParams == nil ||
 		snapshot.currentEra.CertDepositFunc == nil {
 		return 0, false
