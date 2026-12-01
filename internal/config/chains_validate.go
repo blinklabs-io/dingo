@@ -792,7 +792,12 @@ func ValidateChainResources(
 		if err != nil {
 			return fmt.Errorf("chain %q: %w", chain.Name, err)
 		}
-		if configured {
+		// A chain with no upload path never mounts the snapshot service, so
+		// an inherited destination is not in use.
+		uploads := chain.Config.DatabaseLifecycle.SnapshotEnabled ||
+			(chain.Config.BarkPort > 0 &&
+				chain.Config.DatabaseLifecycle.SnapshotDir != "")
+		if configured && uploads {
 			if owner, exists := snapshotCloudOwners[snapshotDestination]; exists &&
 				owner != chain.Name {
 				return fmt.Errorf(

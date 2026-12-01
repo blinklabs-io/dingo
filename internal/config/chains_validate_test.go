@@ -464,6 +464,7 @@ func TestValidateChainResourcesRejectsSharedSnapshotCloudDestination(
 				return &Config{
 					DatabasePath: databasePath,
 					DatabaseLifecycle: DatabaseLifecycleConfig{
+						SnapshotEnabled:                true,
 						SnapshotCloudDestination:       base,
 						SnapshotCloudDestinationPrefix: prefix,
 					},
@@ -484,6 +485,25 @@ func TestValidateChainResourcesRejectsSharedSnapshotCloudDestination(
 			require.NotContains(t, err.Error(), "different")
 		})
 	}
+}
+
+func TestValidateChainResourcesIgnoresSnapshotDestinationWithoutUpload(
+	t *testing.T,
+) {
+	t.Parallel()
+	config := func(databasePath string, enabled bool) *Config {
+		return &Config{
+			DatabasePath: databasePath,
+			DatabaseLifecycle: DatabaseLifecycleConfig{
+				SnapshotEnabled:          enabled,
+				SnapshotCloudDestination: "s3://snapshots/shared",
+			},
+		}
+	}
+	require.NoError(t, ValidateChainResources([]NamedChainConfig{
+		namedResourceConfig("first", config("/data/first", true)),
+		namedResourceConfig("second", config("/data/second", false)),
+	}, RunModeServe))
 }
 
 func TestValidateChainResourcesAllowsDistinctSnapshotCloudDestination(
@@ -524,6 +544,7 @@ func TestValidateChainResourcesAllowsDistinctSnapshotCloudDestination(
 		return &Config{
 			DatabasePath: databasePath,
 			DatabaseLifecycle: DatabaseLifecycleConfig{
+				SnapshotEnabled:                true,
 				SnapshotCloudDestination:       base,
 				SnapshotCloudDestinationPrefix: prefix,
 			},
