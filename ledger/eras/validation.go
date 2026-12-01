@@ -541,7 +541,15 @@ func validateParameterChangeExcludesProtocolVersion(
 	_ lcommon.LedgerState,
 	_ lcommon.ProtocolParameters,
 ) error {
-	for i, proposal := range tx.ProposalProcedures() {
+	return validateProposalsExcludeProtocolVersion(tx.ProposalProcedures())
+}
+
+// validateProposalsExcludeProtocolVersion applies
+// validateParameterChangeExcludesProtocolVersion to one level's proposals.
+func validateProposalsExcludeProtocolVersion(
+	proposals []lcommon.ProposalProcedure,
+) error {
+	for i, proposal := range proposals {
 		var setsProtocolVersion bool
 		switch action := proposal.GovAction().(type) {
 		case *conway.ConwayParameterChangeGovAction:
