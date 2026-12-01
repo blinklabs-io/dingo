@@ -43,6 +43,7 @@ import (
 	betaquery "github.com/utxorpc/go-codegen/utxorpc/v1beta/query"
 	betaqueryconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/query/queryconnect"
 	betasubmit "github.com/utxorpc/go-codegen/utxorpc/v1beta/submit"
+	betasubmitconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/submit/submitconnect"
 	betasync "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync"
 	betasyncconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync/syncconnect"
 	betawatch "github.com/utxorpc/go-codegen/utxorpc/v1beta/watch"
@@ -425,6 +426,28 @@ func TestBetaMempoolItemEncodesBetaFields(t *testing.T) {
 	require.True(t, ok, "converted to %T", converted)
 	require.NotNil(t, item.GetCardano())
 	requireRichBetaTx(t, item.GetCardano(), env)
+}
+
+func TestBetaReadMempoolEncodesBetaFields(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	ctx := betaCtx(t)
+	require.NoError(t, env.h.MP.AddTransaction(
+		ctx,
+		uint(env.richTx.Type()),
+		env.richTx.Cbor(),
+	))
+	cli := betasubmitconnect.NewSubmitServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	resp, err := cli.ReadMempool(
+		ctx,
+		connect.NewRequest(&betasubmit.ReadMempoolRequest{}),
+	)
+	require.NoError(t, err)
+	require.Len(t, resp.Msg.GetItems(), 1)
+	require.NotNil(t, resp.Msg.GetItems()[0].GetCardano())
+	requireRichBetaTx(t, resp.Msg.GetItems()[0].GetCardano(), env)
 }
 
 func TestBetaReadTxEncodesBetaFields(t *testing.T) {
