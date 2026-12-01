@@ -892,8 +892,12 @@ func newUtxorpcConnectHarness(
 		Logger:                slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		CardanoNodeConfig:     nodeCfg,
 		ManualBlockProcessing: true,
+		// Nonzero sizes keep NewLedgerState from replacing the config with
+		// the defaults, which would drop Disabled and start workers.
 		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
-			Disabled: true,
+			WorkerPoolSize: 1,
+			TaskQueueSize:  1,
+			Disabled:       true,
 		},
 	})
 	require.NoError(t, err)
