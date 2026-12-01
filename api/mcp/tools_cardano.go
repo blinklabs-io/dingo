@@ -1347,7 +1347,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0
+				 WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{
@@ -1362,7 +1362,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND u.deleted_slot = 0
+				 WHERE i.policy_id = ? AND h.deleted_slot = 0
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{policyBytes, limit, offset}
@@ -1556,22 +1556,20 @@ func registerCardanoTools(
 		var circQuery string
 		var circArgs []any
 		if len(rawName) > 0 {
-			circQuery = `SELECT h.amount, u.id
+			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 JOIN utxo u ON h.utxo_id = u.id
-						 WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0 LIMIT ?`
 			circArgs = []any{
 				policyBytes,
 				rawName,
 				limits.assetScanLimit(),
 			}
 		} else {
-			circQuery = `SELECT h.amount, u.id
+			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 JOIN utxo u ON h.utxo_id = u.id
-						 WHERE i.policy_id = ? AND u.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND h.deleted_slot = 0 LIMIT ?`
 			circArgs = []any{policyBytes, limits.assetScanLimit()}
 		}
 		if err := func() error {

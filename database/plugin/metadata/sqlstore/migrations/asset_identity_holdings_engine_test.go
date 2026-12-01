@@ -216,7 +216,7 @@ VALUES (?, ?, ?, ?, ?)`), row.name, row.policy, []byte("fp"), row.utxo,
 	require.True(t, e.tableExists(t, "asset_holding"))
 	require.True(
 		t,
-		e.indexExists(t, "asset_holding", "idx_asset_holding_asset_id"),
+		e.indexExists(t, "asset_holding", "idx_asset_holding_asset_deleted"),
 	)
 
 	holdings := func() []string {

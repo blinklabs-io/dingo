@@ -105,6 +105,12 @@ SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
 			txHash,
 		)
 		require.NoError(t, err)
+		// A spend made in SQL must update the holdings' copy of
+		// deleted_slot, as the store's writers do.
+		_, err = raw.Exec(
+			`UPDATE asset_holding SET deleted_slot = (SELECT u.deleted_slot FROM utxo u WHERE u.id = asset_holding.utxo_id)`,
+		)
+		require.NoError(t, err)
 	}
 	return tx
 }
