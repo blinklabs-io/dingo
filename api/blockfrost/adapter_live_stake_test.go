@@ -159,7 +159,8 @@ func (fx liveStakeFixture) networkLiveStake(t *testing.T) string {
 }
 
 // setReward writes key's folded reward balance, as an applied block that
-// credits or withdraws rewards does.
+// credits or withdraws rewards does, and rebuilds the live stake rows derived
+// from it, which that block's writes keep current.
 func (fx liveStakeFixture) setReward(t *testing.T, key []byte, reward uint64) {
 	t.Helper()
 	_, err := fx.raw.Exec(
@@ -167,12 +168,12 @@ func (fx liveStakeFixture) setReward(t *testing.T, key []byte, reward uint64) {
 		strconv.FormatUint(reward, 10), key,
 	)
 	require.NoError(t, err)
+	require.NoError(t, fx.db.Metadata().RebuildRewardLiveStake(0, nil))
 }
 
 // TestNodeAdapterNetworkLiveStakeMatchesPools requires the network live
 // stake to be the sum of every active pool's live stake, UTxO stake plus
-// folded and pending rewards, and to equal the UTxO scan the store falls
-// back to when the maintained per-credential aggregate is incomplete.
+// folded and pending rewards.
 func TestNodeAdapterNetworkLiveStakeMatchesPools(t *testing.T) {
 	t.Parallel()
 	fx := newLiveStakeFixture(t)
@@ -193,19 +194,6 @@ func TestNodeAdapterNetworkLiveStakeMatchesPools(t *testing.T) {
 		)
 	}
 	require.Equal(t, fx.want, pools)
-
-	// Removing one credential's aggregate row makes the store sum the UTxO
-	// table instead. A new tip makes the adapter read the total again.
-	_, err := fx.raw.Exec(
-		"DELETE FROM reward_live_stake WHERE staking_key = ?",
-		fx.stakingKeys[0],
-	)
-	require.NoError(t, err)
-	setIndexerTip(t, fx.adapter, ochainsync.Tip{
-		Point:       ocommon.NewPoint(600, fill32(0x94)),
-		BlockNumber: 6,
-	})
-	require.Equal(t, want, fx.networkLiveStake(t))
 }
 
 // TestNodeAdapterNetworkLiveStakeFollowsTip requires the network live stake

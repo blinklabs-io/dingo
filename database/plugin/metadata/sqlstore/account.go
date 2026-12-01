@@ -979,6 +979,17 @@ WHERE pool_key_hash = ?`,
 					err,
 				)
 			}
+			// No reward_live_stake row delegates to the pool any more, so its
+			// pool_live_stake sums are all zero.
+			if _, err := db.ExecContext(ctx,
+				`DELETE FROM pool_live_stake WHERE pool_key_hash = ?`,
+				poolKeyHash,
+			); err != nil {
+				return fmt.Errorf(
+					"clear pool live stake of retired pool: %w",
+					err,
+				)
+			}
 			return nil
 		},
 	)

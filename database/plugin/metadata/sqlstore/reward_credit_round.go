@@ -105,7 +105,7 @@ func (s *Store) SetPendingRewardCreditRounds(
 				return err
 			}
 		}
-		return nil
+		return s.rebuildPoolPendingReward(ctx, db)
 	})
 }
 
@@ -123,7 +123,13 @@ func (s *Store) AddAppliedRewardCreditRound(
 		), epoch); err != nil {
 			return fmt.Errorf("replace applied reward credit round: %w", err)
 		}
-		return insertRewardCreditRound(ctx, db, s.dialect, round)
+		if err := insertRewardCreditRound(
+			ctx, db, s.dialect, round,
+		); err != nil {
+			return err
+		}
+		// Crediting a round makes its unfolded outputs pending at once.
+		return s.rebuildPoolPendingReward(ctx, db)
 	})
 }
 
@@ -297,14 +303,21 @@ func (s *Store) FoldRewardAccountOutputs(
 			for _, epoch := range epochs {
 				args = append(args, epoch)
 			}
+			where := `credential_tag = ? AND staking_key = ?
+  AND epoch IN (` + bindPlaceholders(len(epochs)) + `)
+  AND ` + credentialUnfoldedRewardCreditPredicate
+			folded, err := s.pendingRewardAmount(ctx, db, where, args)
+			if err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
 UPDATE reward_account_output SET folded = TRUE
-WHERE credential_tag = ? AND staking_key = ?
-  AND epoch IN (`+bindPlaceholders(len(epochs))+`)
-  AND `+credentialUnfoldedRewardCreditPredicate), args...); err != nil {
+WHERE `+where), args...); err != nil {
 				return fmt.Errorf("fold reward account outputs: %w", err)
 			}
-			return nil
+			return s.removeCredentialPendingReward(
+				ctx, db, credentialTag, stakingKey, folded,
+			)
 		},
 	)
 }
@@ -318,14 +331,22 @@ func (s *Store) FoldPendingRewardAccountOutputs(
 		return nil
 	}
 	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		where := `credential_tag = ? AND staking_key = ?
+  AND ` + credentialUnfoldedRewardCreditPredicate
+		args := []any{credentialTag, stakingKey}
+		folded, err := s.pendingRewardAmount(ctx, db, where, args)
+		if err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
 UPDATE reward_account_output SET folded = TRUE
-WHERE credential_tag = ? AND staking_key = ?
-  AND `+credentialUnfoldedRewardCreditPredicate+`
-  AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`), credentialTag, stakingKey); err != nil {
+WHERE `+where+`
+  AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`), args...); err != nil {
 			return fmt.Errorf("fold pending reward account outputs: %w", err)
 		}
-		return nil
+		return s.removeCredentialPendingReward(
+			ctx, db, credentialTag, stakingKey, folded,
+		)
 	})
 }
 
@@ -385,6 +406,9 @@ ORDER BY rao.id`
 		), ids...); err != nil {
 			return nil, fmt.Errorf("fold claimed reward credits: %w", err)
 		}
+	}
+	if err := s.removeClaimedPendingReward(ctx, db, ret); err != nil {
+		return nil, err
 	}
 	return ret, nil
 }

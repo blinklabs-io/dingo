@@ -125,19 +125,14 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		marginCost, _ = pool.Margin.Float64()
 	}
 
-	// Live stake and delegator count.
-	liveStakeByPool, delegatorsByPool, err := db.Metadata().GetStakeByPools(
+	// Live stake, reward balances included, and delegator count.
+	liveStakeByPool, delegatorsByPool, err := db.Metadata().GetPoolLiveStakes(
 		[][]byte{pool.PoolKeyHash}, txn.Metadata(),
 	)
 	if err != nil {
 		return PoolDetailInfo{}, fmt.Errorf(
 			"get live stake for pool %x: %w", poolKeyHash, err,
 		)
-	}
-	if err := addPoolRewardBalances(
-		db, [][]byte{pool.PoolKeyHash}, liveStakeByPool, txn.Metadata(),
-	); err != nil {
-		return PoolDetailInfo{}, err
 	}
 	liveStake := liveStakeByPool[string(pool.PoolKeyHash)]
 	liveDelegators := delegatorsByPool[string(pool.PoolKeyHash)]

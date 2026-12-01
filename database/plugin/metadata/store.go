@@ -2535,8 +2535,9 @@ type MetadataStore interface {
 
 	// GetActivePoolStakeTotal returns the total delegated stake across every
 	// currently active pool: the sum GetStakeByPools reports for the pools
-	// GetActivePoolKeyHashes returns. The database computes the total, so the
-	// work done by the caller does not grow with the number of delegators.
+	// GetActivePoolKeyHashes returns. It reads one maintained per-pool row
+	// for each active pool, so its cost does not grow with the number of
+	// delegators.
 	GetActivePoolStakeTotal(types.Txn) (uint64, error)
 
 	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
@@ -2555,6 +2556,16 @@ type MetadataStore interface {
 	// delegated to a currently active pool: the reward counterpart of
 	// GetActivePoolStakeTotal.
 	GetActivePoolRewardBalanceTotal(types.Txn) (uint64, error)
+
+	// GetPoolLiveStakes returns, per requested pool key hash, the pool's
+	// live stake as Blockfrost reports it (the GetStakeByPools stake plus
+	// the GetRewardBalanceByPools balance) and its delegator count, from one
+	// maintained row per pool. A requested pool with no delegators maps to
+	// zero in both.
+	GetPoolLiveStakes(
+		[][]byte, // poolKeyHashes
+		types.Txn,
+	) (map[string]uint64, map[string]uint64, error)
 
 	// GetLiveStakeInputsForPools returns every registered credential (including
 	// zero-stake credentials) from the transactionally maintained live reward

@@ -114,6 +114,7 @@ const (
 	immutableDBSchemaRelease                            = "immutable-db"
 	utxoAddressOrderSchemaRelease                       = "utxo-address-order-index"
 	utxoCreatedPositionSchemaRelease                    = "utxo-created-position"
+	poolLiveStakeSchemaRelease                          = "pool-live-stake"
 	rewardJournalCredentialIndexSchemaRelease           = "reward-journal-credential-index"
 	assetIdentityHoldingsSchemaRelease                  = "asset-identity-holdings"
 	utxoAddressPrefixIndexDropSchemaRelease             = "utxo-address-prefix-index-drop"
@@ -590,6 +591,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		if version.Name == utxoCreatedPositionSchemaRelease {
 			migration.BackfillRevision = "1"
 			migration.Backfill = utxoCreatedPositionBackfill
+		}
+		if version.Name == poolLiveStakeSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolLiveStakeBackfill
+			migration.BatchSize = poolLiveStakeBatchPools
 		}
 		if version.Name == utxoTransactionIdentitySchemaRelease {
 			migration.BackfillRevision = "1"

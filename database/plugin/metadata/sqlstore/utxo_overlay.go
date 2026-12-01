@@ -898,6 +898,8 @@ type stakeRowState struct {
 	dbID int64
 	// dbPool is the row's pool_key_hash as stored, nil for NULL.
 	dbPool []byte
+	// dbShare is the row's contribution to pool_live_stake as stored.
+	dbShare liveStakeShare
 	// id is the row's id after the replayed blocks, 0 when they deleted it.
 	id       int64
 	hasTotal bool
@@ -1018,7 +1020,7 @@ func (s *Store) replayStakeSegments(
 			st.slot = pending.slot
 		}
 	}
-	written, err := writeStakeRowStates(ctx, db, ordered)
+	written, err := s.writeStakeRowStates(ctx, db, ordered)
 	if err != nil {
 		return err
 	}
@@ -1044,7 +1046,8 @@ func stakeKeyValues(n int) string {
 // or dropped for catch-up. TestBatchUtxoOverlayStatementPlans pins both.
 func overlayStakeRowsQuery(n int) string {
 	return `-- name: BatchOverlayRewardLiveStakeRows :many
-SELECT r.credential_tag, r.staking_key, r.id, r.utxo_stake, r.pool_key_hash
+SELECT r.credential_tag, r.staking_key, r.id, r.utxo_stake, r.pool_key_hash,
+       r.reward_stake, r.registered
 FROM (VALUES ` + stakeKeyValues(n) + `) AS k
 CROSS JOIN reward_live_stake AS r INDEXED BY idx_reward_live_stake_cred
   ON r.credential_tag = k.column1 AND r.staking_key = k.column2`
@@ -1100,13 +1103,17 @@ func scanStakeRows(
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			tag  int64
-			key  []byte
-			id   int64
-			raw  sql.NullString
-			pool []byte
+			tag        int64
+			key        []byte
+			id         int64
+			raw        sql.NullString
+			pool       []byte
+			reward     sql.NullString
+			registered sql.NullBool
 		)
-		if err := rows.Scan(&tag, &key, &id, &raw, &pool); err != nil {
+		if err := rows.Scan(
+			&tag, &key, &id, &raw, &pool, &reward, &registered,
+		); err != nil {
 			return err
 		}
 		st, ok := states[models.NewStakeCredentialRef(uint8(tag), key).MapKey()]
@@ -1127,6 +1134,18 @@ func scanStakeRows(
 			}
 			st.hasTotal = true
 		}
+		var storedReward uint64
+		if reward.Valid && reward.String != "" {
+			storedReward, err = parseUint64(
+				"reward live stake reward", reward.String,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		st.dbShare = newLiveStakeShare(
+			registered.Bool, pool, st.utxo, storedReward,
+		)
 	}
 	return rows.Err()
 }
@@ -1176,9 +1195,10 @@ const (
 
 // writeStakeRowStates writes each credential's replayed row: rows the
 // replay removed or moved to a new id are deleted, rows under a new id are
-// inserted with it, and rows that keep their id are updated in place. It
-// returns the highest id it inserted, or zero when none.
-func writeStakeRowStates(
+// inserted with it, and rows that keep their id are updated in place. Each
+// credential's pool_live_stake share moves from its stored row to its written
+// one. It returns the highest id it inserted, or zero when none.
+func (s *Store) writeStakeRowStates(
 	ctx context.Context,
 	db queryer,
 	ordered []*stakeRowState,
@@ -1192,6 +1212,7 @@ func writeStakeRowStates(
 		// is not rewritten; see applyRewardLiveStakeAggregateWithPrior.
 		keptPool []any
 		written  int64
+		shares   poolLiveStakeDeltas
 	)
 	for _, st := range ordered {
 		replaced := st.id == 0 || st.id != st.dbID
@@ -1199,12 +1220,28 @@ func writeStakeRowStates(
 			deletes = append(deletes, st.dbID)
 		}
 		if st.id == 0 {
+			if err := s.addShareChange(
+				ctx, db, st.ref, st.dbShare, liveStakeShare{}, &shares,
+			); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		row, keep, err := rewardLiveStakeRowValues(
 			st.ref, st.account, st.slot, st.utxo,
 		)
 		if err != nil {
+			return 0, err
+		}
+		var next liveStakeShare
+		if keep {
+			next = newLiveStakeShare(
+				row.registered, row.pool, row.utxo, row.reward,
+			)
+		}
+		if err := s.addShareChange(
+			ctx, db, st.ref, st.dbShare, next, &shares,
+		); err != nil {
 			return 0, err
 		}
 		if !keep {
@@ -1289,6 +1326,9 @@ WHERE reward_live_stake.id = v.column1`
 		},
 	); err != nil {
 		return 0, overlayWriteError("update reward live stake rows", err)
+	}
+	if err := s.applyPoolLiveStakeDeltas(ctx, db, &shares); err != nil {
+		return 0, overlayWriteError("update pool live stake", err)
 	}
 	return written, nil
 }
