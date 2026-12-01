@@ -204,7 +204,9 @@ func convertAlphaField(
 	}
 	if fd.Kind() != dfd.Kind() ||
 		fd.IsList() != dfd.IsList() ||
-		fd.IsMap() || dfd.IsMap() {
+		fd.IsMap() != dfd.IsMap() ||
+		(fd.IsMap() && (fd.MapKey().Kind() != dfd.MapKey().Kind() ||
+			fd.MapValue().Kind() != dfd.MapValue().Kind())) {
 		return fmt.Errorf(
 			"%s is not wire-compatible with %s",
 			fd.FullName(),
@@ -212,6 +214,20 @@ func convertAlphaField(
 		)
 	}
 	switch {
+	case fd.IsMap():
+		dstMap := dst.Mutable(dfd).Map()
+		var mapErr error
+		v.Map().Range(func(k protoreflect.MapKey, mv protoreflect.Value) bool {
+			if fd.MapValue().Message() == nil {
+				dstMap.Set(k, mv)
+				return true
+			}
+			elem := dstMap.NewValue()
+			mapErr = convertAlphaToBeta(mv.Message(), elem.Message())
+			dstMap.Set(k, elem)
+			return mapErr == nil
+		})
+		return mapErr
 	case fd.IsList():
 		srcList := v.List()
 		dstList := dst.Mutable(dfd).List()

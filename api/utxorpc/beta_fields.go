@@ -74,7 +74,10 @@ func (v wireVersion) cardanoBlock(
 		return nil, err
 	}
 	canonicalizeBlockAssets(ret)
-	if v == wireV1Beta {
+	// gouroboros converts no Byron block or transaction: the message comes
+	// back empty although the ledger block holds transactions, so v1alpha
+	// answers with an empty block and v1beta has nothing to attach to.
+	if v == wireV1Beta && len(ret.GetBody().GetTx()) > 0 {
 		txs := block.Transactions()
 		if len(txs) != len(ret.GetBody().GetTx()) {
 			return nil, errors.New(
@@ -139,6 +142,11 @@ func attachBetaOutputFields(
 func attachBetaTxFields(dst *cardano.Tx, src lcommon.Transaction) error {
 	if dst == nil {
 		return errors.New("transaction converted to nil")
+	}
+	if proto.Size(dst) == 0 {
+		// An era gouroboros does not convert (Byron): the v1alpha response
+		// is an empty transaction, and v1beta sends the same.
+		return nil
 	}
 	outputs := src.Outputs()
 	if len(outputs) != len(dst.GetOutputs()) {
