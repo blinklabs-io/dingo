@@ -108,7 +108,7 @@ func TestNativeHostForgeRetainsUnqualifiedOccurrenceAndDuration(t *testing.T) {
 	require.Equal(t, "unqualified", unqualified.Value.Membership)
 	require.Contains(t, unqualified.WindowUnavailable, "coverage")
 	require.NotNil(t, unqualified.Value.LowerNS)
-	require.Len(t, groups[0].Quantiles, 5)
+	require.Len(t, groups[0].Quantiles, len(ioStandardCentiles()))
 	for _, quantile := range groups[0].Quantiles {
 		require.EqualValues(t, 1, quantile.MinimumPopulation)
 		require.EqualValues(t, 2, quantile.MaximumPopulation)

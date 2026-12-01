@@ -22,7 +22,7 @@ import (
 	"slices"
 )
 
-// ScalarWindowQuantile encloses a nearest-rank scalar percentile for every
+// ScalarWindowQuantile encloses an IO CDF scalar centile for every
 // admitted nonempty window population. Bounds are canonical exact rationals in
 // the distribution's unit; nil denotes an unbounded endpoint, never zero.
 type ScalarWindowQuantile struct {
@@ -146,7 +146,7 @@ func BoundScalarWindowQuantile(
 			"excluded":    0,
 		},
 	}
-	if numerator == 0 || denominator == 0 || numerator > denominator {
+	if denominator == 0 || numerator > denominator {
 		return q, errors.New("invalid scalar percentile fraction")
 	}
 	mandatoryLower := make([]scalarEndpoint, 0, len(samples))
@@ -215,12 +215,7 @@ func BoundScalarWindowQuantile(
 	var minimum, maximum *big.Rat
 	for k := 0; k <= len(optionalLower); k++ {
 		population := q.MinimumPopulation + uint64(k)
-		product := new(
-			big.Int,
-		).Mul(new(big.Int).SetUint64(population), new(big.Int).SetUint64(numerator))
-		product.Add(product, new(big.Int).SetUint64(denominator-1))
-		product.Quo(product, new(big.Int).SetUint64(denominator))
-		rank := product.Uint64()
+		rank := ioCentileRank(population, numerator, denominator)
 		lo, err := scalarRank(mandatoryLower, optionalLower[:k], rank, true)
 		if err != nil {
 			return q, err

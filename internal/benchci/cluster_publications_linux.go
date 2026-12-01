@@ -397,12 +397,12 @@ func ReduceClusterPublications(
 			}
 			members = append(members, member)
 		}
-		for _, fraction := range [][2]uint64{{1, 2}, {9, 10}, {19, 20}, {99, 100}, {1, 1}} {
+		for _, fraction := range ioAdoptionCentiles() {
 			quantile, err := BoundPropagationFraction(
 				population,
 				members,
-				fraction[0],
-				fraction[1],
+				fraction.Numerator,
+				fraction.Denominator,
 			)
 			if err != nil {
 				return nil, err

@@ -46,12 +46,12 @@ func TestPropagationKeepsNonadoptingMembersInTheDenominator(t *testing.T) {
 		}, {Node: "b", AfterNS: 3}, {Node: "c", AfterNS: 5},
 	}, three.FirstAdoptions)
 	require.Equal(t, []string{"d", "e"}, three.NotObserved)
-	four, err := PropagationFraction(population, arrivals, 10, 4, 5)
+	five, err := PropagationFraction(population, arrivals, 10, 4, 5)
 	require.NoError(t, err)
-	require.Equal(t, uint64(4), four.Required)
-	require.Nil(t, four.ReachedAfterNS)
-	require.EqualValues(t, 10, four.HorizonNS)
-	require.Len(t, four.Population, 5)
+	require.Equal(t, uint64(5), five.Required)
+	require.Nil(t, five.ReachedAfterNS)
+	require.EqualValues(t, 10, five.HorizonNS)
+	require.Len(t, five.Population, 5)
 	require.Equal(t, []string{"e", "d", "c", "b", "a"}, population)
 }
 
@@ -158,7 +158,7 @@ func TestPropagationRejectsUnknownMembersAndInvalidIntervals(t *testing.T) {
 		_, err := PropagationFraction(population, nil, 10, 1, 1)
 		require.Error(t, err)
 	}
-	for _, fraction := range [][2]uint64{{0, 1}, {1, 0}, {2, 1}} {
+	for _, fraction := range [][2]uint64{{1, 0}, {2, 1}} {
 		_, err := PropagationFraction(
 			[]string{"a"},
 			nil,

@@ -33,14 +33,14 @@ func TestLatencyQuantileBoundsCompatibleCompletedPopulations(t *testing.T) {
 		{Item: "b", DurationNS: &four, HorizonNS: 10},
 		{Item: "unknown", HorizonNS: 2},
 	}
-	for _, fraction := range [][2]uint64{{1, 3}, {1, 2}, {1, 1}} {
+	for _, fraction := range [][2]uint64{{0, 1}, {1, 3}, {1, 1}} {
 		bounds, err := LatencyQuantile(population, fraction[0], fraction[1])
 		require.NoError(t, err)
 		for _, completion := range []int64{3, 4, 5, 100} {
 			values := []int64{one, four, completion}
 			slices.Sort(values)
-			// Independent nearest ranks for the three explicitly requested fractions.
-			index := map[[2]uint64]int{{1, 3}: 0, {1, 2}: 1, {1, 1}: 2}[fraction]
+			// Independent IO CDF indexes for the three requested centiles.
+			index := map[[2]uint64]int{{0, 1}: 0, {1, 3}: 1, {1, 1}: 2}[fraction]
 			value := values[index]
 			if bounds.LowerExclusive {
 				require.Greater(t, value, bounds.LowerNS)
@@ -153,7 +153,7 @@ func TestLatencyQuantileRejectsIncompleteAndContradictoryPopulations(
 		_, err := LatencyQuantile(population, 1, 2)
 		require.Error(t, err)
 	}
-	for _, fraction := range [][2]uint64{{0, 1}, {1, 0}, {2, 1}} {
+	for _, fraction := range [][2]uint64{{1, 0}, {2, 1}} {
 		_, err := LatencyQuantile(
 			[]LatencyObservation{{Item: "a", HorizonNS: 1}},
 			fraction[0],

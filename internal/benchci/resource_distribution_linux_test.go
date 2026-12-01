@@ -335,8 +335,8 @@ func TestResourceDistributionMissingSamplerAndRuntimePopulations(t *testing.T) {
 	)
 	if len(common.Samples) != 2 || *common.Samples[0].Lower != "17" ||
 		*native.Samples[0].Lower != "9" ||
-		common.Quantiles[4].MaximumPopulation != 2 ||
-		common.Quantiles[4].Upper != nil {
+		common.Quantiles[len(common.Quantiles)-1].MaximumPopulation != 2 ||
+		common.Quantiles[len(common.Quantiles)-1].Upper != nil {
 		t.Fatalf("missing/CBOR occupancy: %+v", common)
 	}
 	goHeap := findResourceGroup(t, result, "go_heap_allocated_bytes")
@@ -701,8 +701,8 @@ func TestResourceDistributionDensitySourcesRemainSeparate(t *testing.T) {
 	}
 	fragment := findResourceGroup(t, result, "ledger_selected_fragment_density")
 	if len(fragment.Samples) != 2 ||
-		fragment.Quantiles[4].MinimumPopulation != 2 ||
-		fragment.Quantiles[4].MaximumPopulation != 2 {
+		fragment.Quantiles[len(fragment.Quantiles)-1].MinimumPopulation != 2 ||
+		fragment.Quantiles[len(fragment.Quantiles)-1].MaximumPopulation != 2 {
 		t.Fatal(
 			"fallback publication disappeared from selected-fragment denominator",
 		)
@@ -711,7 +711,7 @@ func TestResourceDistributionDensitySourcesRemainSeparate(t *testing.T) {
 		fragment.Samples[1].Lower != nil ||
 		fragment.Samples[1].Upper != nil ||
 		fragment.Samples[1].Unavailable == "" ||
-		fragment.Quantiles[4].Upper != nil {
+		fragment.Quantiles[len(fragment.Quantiles)-1].Upper != nil {
 		t.Fatalf("fallback entered finite selected-fragment CDF: %+v", fragment)
 	}
 	alternate := findResourceGroup(

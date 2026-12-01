@@ -141,7 +141,7 @@ func TestClusterPublicationsRetainFixedPopulationAndUpperWitnesses(
 	require.Equal(t, "inside", row.SlotOccurrence.Location)
 	require.Len(t, row.SlotCalendars, 3)
 	require.Len(t, row.Evidence, 2)
-	require.Len(t, row.Quantiles, 5)
+	require.Len(t, row.Quantiles, len(ioAdoptionCentiles()))
 	require.Equal(t, []string{"dingo", "reference"}, row.CanonicalNodes)
 	require.Equal(t, []string{"missing"}, row.CanonicalUnknownNodes)
 	require.Empty(t, row.NonCanonicalNodes)

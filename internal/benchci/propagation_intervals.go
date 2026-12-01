@@ -48,8 +48,8 @@ type PropagationQuantile struct {
 	UpperNS     *int64                `json:"upper_ns"`
 }
 
-// BoundPropagationFraction uses ceil(numerator/denominator * population) and
-// separate endpoint order statistics. Every declared node needs one explicit
+// BoundPropagationFraction uses locli's zero-based CDF selection and separate
+// endpoint order statistics. Every declared node needs one explicit
 // bounded, left_censored, right_censored or unknown interval. Missing evidence
 // must be supplied as unknown, never silently turned into a horizon bound.
 func BoundPropagationFraction(
@@ -58,7 +58,7 @@ func BoundPropagationFraction(
 	numerator, denominator uint64,
 ) (PropagationQuantile, error) {
 	var result PropagationQuantile
-	if len(population) == 0 || numerator == 0 || denominator == 0 || numerator > denominator {
+	if len(population) == 0 || denominator == 0 || numerator > denominator {
 		return result, errors.New("invalid interval propagation population or fraction")
 	}
 	declared := map[string]bool{}
@@ -145,7 +145,7 @@ func BoundPropagationFraction(
 		}
 		return cmp.Compare(*a, *b)
 	})
-	required := populationFraction(uint64(len(population)), numerator, denominator)
+	required := ioCentileRank(uint64(len(population)), numerator, denominator)
 	result = PropagationQuantile{
 		Population:  slices.Clone(population),
 		Members:     members,

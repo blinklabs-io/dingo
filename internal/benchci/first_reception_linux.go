@@ -466,8 +466,12 @@ func ReduceFirstReceptionDistributions(
 			g.Samples,
 			func(a, b WindowIntervalSample) int { return cmp.Compare(a.Item, b.Item) },
 		)
-		for _, f := range [][2]uint64{{1, 2}, {9, 10}, {19, 20}, {99, 100}, {1, 1}} {
-			q, err := BoundWindowIntervalQuantile(g.Samples, f[0], f[1])
+		for _, f := range ioStandardCentiles() {
+			q, err := BoundWindowIntervalQuantile(
+				g.Samples,
+				f.Numerator,
+				f.Denominator,
+			)
 			if err != nil {
 				return nil, err
 			}

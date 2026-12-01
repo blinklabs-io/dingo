@@ -34,8 +34,8 @@ type WindowIntervalSample struct {
 	Unavailable string `json:"unavailable"`
 }
 
-// WindowIntervalQuantile encloses the nearest-rank quantile for every permitted
-// nonempty window population. A possibly empty population has no quantile.
+// WindowIntervalQuantile encloses the IO CDF centile for every permitted
+// nonempty window population. A possibly empty population has no centile.
 // Unknown values and optional members cannot disappear from its denominator.
 type WindowIntervalQuantile struct {
 	Numerator         uint64            `json:"numerator"`
@@ -136,7 +136,7 @@ func BoundWindowIntervalQuantile(
 			"after":       0,
 		},
 	}
-	if numerator == 0 || denominator == 0 || numerator > denominator {
+	if denominator == 0 || numerator > denominator {
 		return result, errors.New("invalid interval quantile fraction")
 	}
 	insideLower := make([]*int64, 0, len(samples))
@@ -207,7 +207,7 @@ func BoundWindowIntervalQuantile(
 		)
 	}
 	for count := 0; count <= len(optionalLower); count++ {
-		rank := populationFraction(
+		rank := ioCentileRank(
 			uint64(len(insideLower)+count),
 			numerator,
 			denominator,

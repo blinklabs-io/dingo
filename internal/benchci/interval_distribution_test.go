@@ -46,7 +46,7 @@ func TestWindowIntervalQuantileMatchesIndependentSubsetAndEndpointEnumeration(t 
 					},
 				)
 			}
-			for _, fraction := range [][2]uint64{{1, 10}, {1, 2}, {3, 4}, {1, 1}} {
+			for _, fraction := range [][2]uint64{{0, 1}, {1, 10}, {1, 2}, {3, 4}, {1, 1}} {
 				first := true
 				var wantLower, wantUpper int64
 				for subset := 0; subset < 1<<optional; subset++ {
@@ -65,8 +65,11 @@ func TestWindowIntervalQuantileMatchesIndependentSubsetAndEndpointEnumeration(t 
 							}
 						}
 						slices.Sort(values)
-						rank := (uint64(len(values))*fraction[0] + fraction[1] - 1) / fraction[1]
-						value := values[rank-1]
+						index := min(
+							uint64(len(values))*fraction[0]/fraction[1],
+							uint64(len(values)-1),
+						)
+						value := values[index]
 						if first {
 							wantLower, wantUpper = value, value
 							first = false
@@ -117,8 +120,8 @@ func TestWindowIntervalQuantileRetainsUnknownOptionalAndExcludedMembers(t *testi
 		{Item: "known", Membership: "inside", LowerNS: new(int64(10)), UpperNS: new(int64(20))},
 	}, 1, 2)
 	require.NoError(t, err)
-	require.Nil(t, got.LowerNS)
-	require.EqualValues(t, 20, *got.UpperNS)
+	require.EqualValues(t, 10, *got.LowerNS)
+	require.Nil(t, got.UpperNS)
 	got, err = BoundWindowIntervalQuantile(
 		[]WindowIntervalSample{
 			{Item: "maybe", Membership: "boundary", LowerNS: new(int64(0)), UpperNS: new(int64(0))},
@@ -166,11 +169,26 @@ func TestWindowIntervalQuantileRejectsInvalidMembersAndFractions(t *testing.T) {
 		_, err := BoundWindowIntervalQuantile(samples, 1, 2)
 		require.Error(t, err)
 	}
-	for _, fraction := range [][2]uint64{{0, 1}, {1, 0}, {2, 1}} {
+	for _, fraction := range [][2]uint64{{1, 0}, {2, 1}} {
 		_, err := BoundWindowIntervalQuantile(nil, fraction[0], fraction[1])
 		require.Error(t, err)
 	}
 	got, err := BoundWindowIntervalQuantile(nil, 1, 2)
 	require.NoError(t, err)
 	require.NotEmpty(t, got.Unavailable)
+}
+
+func TestWindowIntervalQuantileUsesIOCentileIndex(t *testing.T) {
+	t.Parallel()
+	got, err := BoundWindowIntervalQuantile(
+		[]WindowIntervalSample{
+			{Item: "first", Membership: "inside", LowerNS: new(int64(10)), UpperNS: new(int64(10))},
+			{Item: "second", Membership: "inside", LowerNS: new(int64(20)), UpperNS: new(int64(20))},
+		},
+		1,
+		2,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, *got.LowerNS)
+	require.EqualValues(t, 20, *got.UpperNS)
 }

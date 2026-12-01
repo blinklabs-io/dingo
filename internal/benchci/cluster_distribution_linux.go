@@ -52,12 +52,15 @@ type ClusterPublicationDistribution struct {
 func ReduceClusterPublicationDistributions(
 	rows []ClusterPublicationPropagation,
 ) ([]ClusterPublicationDistribution, error) {
-	fractions := [][2]uint64{{1, 2}, {9, 10}, {19, 20}, {99, 100}, {1, 1}}
-	groups := make([]ClusterPublicationDistribution, len(fractions))
-	for i, f := range fractions {
+	adoptionCentiles := ioAdoptionCentiles()
+	groups := make(
+		[]ClusterPublicationDistribution,
+		len(adoptionCentiles),
+	)
+	for i, f := range adoptionCentiles {
 		groups[i] = ClusterPublicationDistribution{
-			Numerator:        f[0],
-			Denominator:      f[1],
+			Numerator:        f.Numerator,
+			Denominator:      f.Denominator,
 			Unit:             "ns",
 			WindowPopulation: "block_slot_start",
 		}
@@ -78,7 +81,7 @@ func ReduceClusterPublicationDistributions(
 			)
 		}
 		seen[row.Hash] = true
-		if len(row.Quantiles) != len(fractions) {
+		if len(row.Quantiles) != len(adoptionCentiles) {
 			return nil, errors.New(
 				"cluster block is missing a required fraction",
 			)
@@ -110,8 +113,12 @@ func ReduceClusterPublicationDistributions(
 				return nil, errors.New("cluster distribution changed its declared node denominator")
 			}
 		}
-		for i, f := range fractions {
-			q, ok := byFraction[fmt.Sprintf("%d/%d", f[0], f[1])]
+		for i, f := range adoptionCentiles {
+			q, ok := byFraction[fmt.Sprintf(
+				"%d/%d",
+				f.Numerator,
+				f.Denominator,
+			)]
 			if !ok {
 				return nil, errors.New(
 					"cluster block omitted a required fraction",
@@ -157,8 +164,12 @@ func ReduceClusterPublicationDistributions(
 		for j, s := range g.Samples {
 			values[j] = s.Value
 		}
-		for _, f := range fractions {
-			q, err := BoundWindowIntervalQuantile(values, f[0], f[1])
+		for _, f := range ioStandardCentiles() {
+			q, err := BoundWindowIntervalQuantile(
+				values,
+				f.Numerator,
+				f.Denominator,
+			)
 			if err != nil {
 				return nil, err
 			}

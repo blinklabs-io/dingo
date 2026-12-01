@@ -46,8 +46,8 @@ type PropagationSample struct {
 	ReachedAfterNS *int64               `json:"reached_after_ns"`
 }
 
-// PropagationFraction computes when ceil(numerator/denominator * population)
-// distinct declared members first adopted one block. Duplicate adoptions count
+// PropagationFraction computes locli's adoption centile across the declared
+// population. Duplicate adoptions count
 // once, using their earliest occurrence. Later and absent members remain in the
 // denominator. Call separately for each full block hash after chain filtering.
 func PropagationFraction(
@@ -57,7 +57,7 @@ func PropagationFraction(
 	numerator, denominator uint64,
 ) (PropagationSample, error) {
 	var result PropagationSample
-	if len(population) == 0 || horizonNS <= 0 || numerator == 0 ||
+	if len(population) == 0 || horizonNS <= 0 ||
 		denominator == 0 || numerator > denominator {
 		return result, errors.New(
 			"invalid propagation population, horizon or fraction",
@@ -86,7 +86,7 @@ func PropagationFraction(
 			first[arrival.Node] = arrival.AfterNS
 		}
 	}
-	count := populationFraction(uint64(len(population)), numerator, denominator)
+	count := ioCentileRank(uint64(len(population)), numerator, denominator)
 	result = PropagationSample{
 		Population: slices.Clone(population), Numerator: numerator,
 		Denominator: denominator, Required: count, HorizonNS: horizonNS,

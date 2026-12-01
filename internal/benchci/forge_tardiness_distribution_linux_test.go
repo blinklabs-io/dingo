@@ -35,14 +35,14 @@ func TestForgeTardinessDistributionRetainsInsideMissingValues(t *testing.T) {
 	require.Equal(t, "native_forge_attempt_start", group.Boundary)
 	require.Equal(t, "ns", group.Unit)
 	require.Len(t, group.Samples, 3)
-	require.Len(t, group.Quantiles, 5)
-	median := group.Quantiles[0]
+	require.Len(t, group.Quantiles, len(ioStandardCentiles()))
+	median := group.Quantiles[7]
 	require.EqualValues(t, 3, median.MinimumPopulation)
 	require.EqualValues(t, 3, median.MaximumPopulation)
 	require.Len(t, median.Unbounded, 1)
 	require.EqualValues(t, -111, *median.LowerNS)
 	require.EqualValues(t, 110, *median.UpperNS)
-	require.Nil(t, group.Quantiles[4].UpperNS)
+	require.Nil(t, group.Quantiles[len(group.Quantiles)-1].UpperNS)
 	*group.Samples[0].LowerNS = 999
 	require.EqualValues(t, 89, *rows[0].LowerNS)
 	raw, err := json.Marshal(groups)

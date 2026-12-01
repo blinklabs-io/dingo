@@ -19,7 +19,6 @@ package benchci
 import (
 	"cmp"
 	"errors"
-	"math/bits"
 	"slices"
 )
 
@@ -33,9 +32,9 @@ type LatencyObservation struct {
 	HorizonNS  int64  `json:"horizon_ns"`
 }
 
-// QuantileBounds describes a nearest-rank population quantile without dropping
+// QuantileBounds describes an IO CDF population centile without dropping
 // censored members. Nil UpperNS means no finite upper bound is established.
-// ValueNS is present only when the observations identify the quantile exactly.
+// ValueNS is present only when the observations identify the centile exactly.
 type QuantileBounds struct {
 	Population     uint64   `json:"population"`
 	Observed       uint64   `json:"observed"`
@@ -54,8 +53,8 @@ type latencyBound struct {
 	exclusive bool
 }
 
-// LatencyQuantile retains the full population in ceil(fraction * population).
-// For unequal observation horizons it reports the possible quantile interval;
+// LatencyQuantile retains the full population using locli's zero-based CDF
+// selection. For unequal observation horizons it reports the possible interval;
 // neither an observation horizon nor an uncensored-only quantile substitutes
 // for an unknown value. All observations describe the same metric and units.
 func LatencyQuantile(
@@ -63,7 +62,7 @@ func LatencyQuantile(
 	numerator, denominator uint64,
 ) (QuantileBounds, error) {
 	var result QuantileBounds
-	if len(observations) == 0 || numerator == 0 || denominator == 0 ||
+	if len(observations) == 0 || denominator == 0 ||
 		numerator > denominator {
 		return result, errors.New(
 			"invalid latency population or quantile fraction",
@@ -112,7 +111,7 @@ func LatencyQuantile(
 		}
 		return -1
 	})
-	rank := populationFraction(
+	rank := ioCentileRank(
 		uint64(len(observations)),
 		numerator,
 		denominator,
@@ -137,15 +136,4 @@ func LatencyQuantile(
 		}
 	}
 	return result, nil
-}
-
-// populationFraction requires a positive population and 0 < numerator <=
-// denominator. That bounds Div64's high word and the result by population.
-func populationFraction(population, numerator, denominator uint64) uint64 {
-	hi, lo := bits.Mul64(population, numerator)
-	count, remainder := bits.Div64(hi, lo, denominator)
-	if remainder != 0 {
-		count++
-	}
-	return count
 }

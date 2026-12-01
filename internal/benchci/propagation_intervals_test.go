@@ -37,7 +37,7 @@ func TestPropagationIntervalsKeepUnknownSeparateFromProvenNonarrival(t *testing.
 		{Node: "c", State: "bounded", LowerNS: propagationBound(30), UpperNS: propagationBound(30)},
 		{Node: "d", State: "unknown", Reason: "follower can coalesce transient selections"},
 	}
-	result, err := BoundPropagationFraction(population, rows, 3, 4)
+	result, err := BoundPropagationFraction(population, rows, 1, 2)
 	require.NoError(t, err)
 	require.EqualValues(t, 3, result.Required)
 	require.EqualValues(t, 20, *result.LowerNS)
@@ -58,7 +58,7 @@ func TestPropagationIntervalsKeepUnknownSeparateFromProvenNonarrival(t *testing.
 		LowerNS: propagationBound(40),
 		Reason:  "complete native source has no adoption through the qualified horizon",
 	}
-	result, err = BoundPropagationFraction(population, rows, 3, 4)
+	result, err = BoundPropagationFraction(population, rows, 1, 2)
 	require.NoError(t, err)
 	require.EqualValues(t, 30, *result.LowerNS)
 	require.EqualValues(t, 30, *result.UpperNS)
@@ -97,7 +97,7 @@ func TestPropagationIntervalEndpointsEncloseIndependentEnumeratedOutcomes(t *tes
 				}
 			}
 		}
-		result, err := BoundPropagationFraction(names, rows, uint64(rank), 3)
+		result, err := BoundPropagationFraction(names, rows, uint64(rank-1), 3)
 		require.NoError(t, err)
 		require.Equal(t, minimum, *result.LowerNS)
 		require.Equal(t, maximum, *result.UpperNS)
@@ -135,7 +135,7 @@ func TestPropagationIntervalEndpointsEncloseIndependentEnumeratedOutcomes(t *tes
 		result, err := BoundPropagationFraction(
 			[]string{"a", "b", "c", "d"},
 			input,
-			uint64(rank),
+			uint64(rank-1),
 			4,
 		)
 		require.NoError(t, err)
@@ -194,7 +194,7 @@ func TestPropagationIntervalResultOwnsItsRetainedBounds(t *testing.T) {
 
 func TestPropagationIntervalsRejectMissingPopulationAndInventedBounds(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"empty-population", "duplicate-node", "empty-node", "missing-member", "foreign-member", "duplicate-arrival", "zero-numerator", "zero-denominator", "overfull-fraction", "reversed-bounds", "missing-lower", "missing-upper", "false-unknown", "false-right-censor", "false-left-censor", "missing-provenance", "unknown-state"} {
+	for _, kind := range []string{"empty-population", "duplicate-node", "empty-node", "missing-member", "foreign-member", "duplicate-arrival", "zero-denominator", "overfull-fraction", "reversed-bounds", "missing-lower", "missing-upper", "false-unknown", "false-right-censor", "false-left-censor", "missing-provenance", "unknown-state"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			population := []string{"a"}
@@ -220,8 +220,6 @@ func TestPropagationIntervalsRejectMissingPopulationAndInventedBounds(t *testing
 				input[0].Node = "b"
 			case "duplicate-arrival":
 				input = append(input, input[0])
-			case "zero-numerator":
-				numerator = 0
 			case "zero-denominator":
 				denominator = 0
 			case "overfull-fraction":

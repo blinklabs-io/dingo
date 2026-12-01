@@ -262,8 +262,11 @@ slots, calendar horizons or UTC qualification produce retained unavailable rows,
 never zero tardiness. These UTC-derived offsets are not native monotonic phase
 durations.
 
-`forge_tardiness_distributions` keeps the raw interval samples and p50, p90,
-p95, p99 and p100 nearest-rank bounds for each distinct native boundary. Known
+`forge_tardiness_distributions` keeps the raw interval samples and the IO
+standard CDF centiles for each distinct native boundary. The centiles are p0,
+p1, p5, p10, p20, p30, p40, p50, p60, p70, p75, p80, p85, p87.5, p90, p92.5,
+p95, p97, p98, p99, p99.5, p99.7, p99.8, p99.9, p99.95, p99.97, p99.98,
+p99.99 and p100. Known
 inside-window attempts remain mandatory even if their slot or value is missing.
 Boundary and unqualified memberships remain optional, with an explicit minimum
 and maximum population. Before/after samples retain their identities and counts.
@@ -566,8 +569,9 @@ acquired slot calendar, and contradictory calendars invalidate the result.
 Slot-start window membership is retained separately from witness membership,
 including ambiguous edges, missing bodies, losing candidates and later rollbacks.
 Calendar rounding and measured UTC error remain separate; negative offsets are
-preserved. Each p50/p90/p95/p99/p100 cluster fraction retains the entire member
-population and unbounded lower or upper endpoints.
+preserved. Each IO adoption fraction (p50, p80, p90, p92, p94, p96, p98 and
+p100) retains the entire member population and unbounded lower or upper
+endpoints.
 
 Admission window results also bound the not-accepted/processed ratio when native
 batch completions touch a window edge. Each complete boundary batch is optional
@@ -587,7 +591,7 @@ values. Shared preparation appears once, with its own scope. Failed attempts,
 losing signed candidates and native outcomes retain their source/parent IDs.
 Open reference iterations contribute optional unbounded samples to every possible
 next native edge, rather than disappearing from a completed-phase distribution.
-Raw intervals and p50/p90/p95/p99/p100 bounds preserve uncertain membership and
+Raw intervals and IO standard CDF centiles preserve uncertain membership and
 missing clocks. These populations remain distinct from slot-start tardiness and
 slot-start cluster-propagation populations.
 
@@ -597,9 +601,11 @@ reference trace and causal-bound populations. Each timing retains its source
 sequence and full block hash when known. Window membership selects the actual
 destination observation; sends before adoption and signed reverse ordering stay
 visible. Unknown pairs remain unbounded samples and uncertain window members
-remain optional in nearest-rank percentile bounds. Raw per-item timings remain
-attached, including retries and failed transport phases. These relative timings
-do not replace slot-start-to-first-notice or slot-start-to-first-fetch metrics.
+remain optional in IO CDF centile bounds. For a population of size `N` and
+fraction `p`, the selected zero-based index is `min(floor(N*p), N-1)`, matching
+the IO analysis. Raw per-item timings remain attached, including retries and
+failed transport phases. These relative timings do not replace
+slot-start-to-first-notice or slot-start-to-first-fetch metrics.
 
 During an explicitly managed restart or restore, a refused or absent owned
 endpoint remains a recorded read attempt with its original error, sequence and

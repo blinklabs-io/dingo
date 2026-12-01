@@ -52,8 +52,8 @@ func clusterDistributionBlock(
 		CanonicalNodes:        []string{"a"},
 		CanonicalUnknownNodes: []string{"missing"},
 	}
-	for _, f := range [][2]uint64{{1, 2}, {9, 10}, {19, 20}, {99, 100}, {1, 1}} {
-		q, err := BoundPropagationFraction(population, members, f[0], f[1])
+	for _, f := range ioAdoptionCentiles() {
+		q, err := BoundPropagationFraction(population, members, f.Numerator, f.Denominator)
 		require.NoError(t, err)
 		row.Quantiles = append(row.Quantiles, q)
 	}
@@ -71,10 +71,10 @@ func TestClusterDistributionsKeepNodeAndBlockDenominatorsSeparate(
 	}
 	groups, err := ReduceClusterPublicationDistributions(rows)
 	require.NoError(t, err)
-	require.Len(t, groups, 5)
+	require.Len(t, groups, len(ioAdoptionCentiles()))
 	for _, g := range groups {
 		require.Len(t, g.Samples, 3)
-		require.Len(t, g.Quantiles, 5)
+		require.Len(t, g.Quantiles, len(ioStandardCentiles()))
 		require.Equal(t, "block_slot_start", g.WindowPopulation)
 		for _, s := range g.Samples {
 			require.Len(t, s.Population, 3)
@@ -112,7 +112,7 @@ func TestClusterDistributionsRejectDroppedMembersAndFractions(t *testing.T) {
 			case "member":
 				row.Quantiles[0].Members = row.Quantiles[0].Members[:2]
 			case "fraction":
-				row.Quantiles = row.Quantiles[:4]
+				row.Quantiles = row.Quantiles[:len(row.Quantiles)-1]
 			case "duplicate":
 				row.Quantiles[1] = row.Quantiles[0]
 			case "denominator":

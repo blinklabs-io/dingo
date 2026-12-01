@@ -345,11 +345,11 @@ func ReduceForgePhaseDistributions(
 		for i, sample := range group.Samples {
 			values[i] = sample.Value
 		}
-		for _, fraction := range [][2]uint64{{1, 2}, {9, 10}, {19, 20}, {99, 100}, {1, 1}} {
+		for _, fraction := range ioStandardCentiles() {
 			quantile, err := BoundWindowIntervalQuantile(
 				values,
-				fraction[0],
-				fraction[1],
+				fraction.Numerator,
+				fraction.Denominator,
 			)
 			if err != nil {
 				return nil, err

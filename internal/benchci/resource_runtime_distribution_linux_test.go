@@ -99,8 +99,8 @@ func TestResourceRuntimeReferenceRatesPreserveOptionalAndRefresh(t *testing.T) {
 		)
 	}
 	if mut.Samples[0].Unavailable == "" || mut.Samples[2].Unavailable == "" ||
-		mut.Quantiles[4].MaximumPopulation != 3 ||
-		mut.Quantiles[4].Upper != nil {
+		mut.Quantiles[len(mut.Quantiles)-1].MaximumPopulation != 3 ||
+		mut.Quantiles[len(mut.Quantiles)-1].Upper != nil {
 		t.Fatal("optional reference counters dropped or invented")
 	}
 	live := findResourceGroup(t, result, "reference_live_latest_gc_bytes")
@@ -249,7 +249,7 @@ func TestResourceRuntimeHighCPUIntervalsAndCensoredRuns(t *testing.T) {
 	}
 	g := findResourceGroup(t, result, "proc_high_cpu_definite_span_duration")
 	if g.Unit != "ns" || g.Samples[0].Context["threshold_cores"] != "17/20" ||
-		g.Quantiles[4].Upper != nil {
+		g.Quantiles[len(g.Quantiles)-1].Upper != nil {
 		t.Fatal("high CPU censoring/units lost")
 	}
 }

@@ -33,8 +33,8 @@ type ForgeTardinessDistribution struct {
 	Quantiles []WindowIntervalQuantile `json:"quantiles"`
 }
 
-// ReduceForgeTardinessDistributions produces explicit nearest-rank bounds for
-// p50, p90, p95, p99 and p100. Retained raw intervals support other CDF queries.
+// ReduceForgeTardinessDistributions produces explicit bounds for locli's
+// standard centiles. Retained raw intervals preserve every source member.
 // Native boundary groups stay separate even if a caller supplies both runtimes.
 func ReduceForgeTardinessDistributions(
 	rows []ForgeTardiness,
@@ -91,8 +91,12 @@ func ReduceForgeTardinessDistributions(
 			func(a, b WindowIntervalSample) int { return cmp.Compare(a.Item, b.Item) },
 		)
 		group := ForgeTardinessDistribution{Boundary: name, Unit: "ns", Samples: samples}
-		for _, fraction := range [][2]uint64{{1, 2}, {9, 10}, {19, 20}, {99, 100}, {1, 1}} {
-			quantile, err := BoundWindowIntervalQuantile(samples, fraction[0], fraction[1])
+		for _, fraction := range ioStandardCentiles() {
+			quantile, err := BoundWindowIntervalQuantile(
+				samples,
+				fraction.Numerator,
+				fraction.Denominator,
+			)
 			if err != nil {
 				return nil, err
 			}

@@ -65,7 +65,7 @@ func TestScalarDistributionExhaustiveOptionalPopulation(t *testing.T) {
 		},
 	}
 	for denominator := uint64(1); denominator <= 9; denominator++ {
-		for numerator := uint64(1); numerator <= denominator; numerator++ {
+		for numerator := uint64(0); numerator <= denominator; numerator++ {
 			q, err := BoundScalarWindowQuantile(samples, numerator, denominator)
 			if err != nil {
 				t.Fatal(err)
@@ -92,8 +92,11 @@ func TestScalarDistributionExhaustiveOptionalPopulation(t *testing.T) {
 						values,
 						func(a, b *big.Rat) int { return a.Cmp(b) },
 					)
-					rank := (uint64(len(values))*numerator + denominator - 1) / denominator
-					value := values[rank-1]
+					index := min(
+						uint64(len(values))*numerator/denominator,
+						uint64(len(values)-1),
+					)
+					value := values[index]
 					if wantLo == nil || value.Cmp(wantLo) < 0 {
 						wantLo = new(big.Rat).Set(value)
 					}
@@ -227,8 +230,8 @@ func TestScalarDistributionPrecisionUnknownAndInvalid(t *testing.T) {
 			}
 		})
 	}
-	if _, err := BoundScalarWindowQuantile(nil, 0, 1); err == nil {
-		t.Fatal("accepted zero fraction")
+	if _, err := BoundScalarWindowQuantile(nil, 1, 0); err == nil {
+		t.Fatal("accepted zero denominator")
 	}
 	if _, err := scalarFloat(math.Inf(1)); err == nil {
 		t.Fatal("accepted nonfinite source")
