@@ -17,6 +17,7 @@ package utxorpc
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"math/big"
 	"net/http/httptest"
 	"testing"
@@ -41,6 +42,7 @@ import (
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 	betaquery "github.com/utxorpc/go-codegen/utxorpc/v1beta/query"
 	betaqueryconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/query/queryconnect"
+	betasubmit "github.com/utxorpc/go-codegen/utxorpc/v1beta/submit"
 	betasync "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync"
 	betasyncconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync/syncconnect"
 	betawatch "github.com/utxorpc/go-codegen/utxorpc/v1beta/watch"
@@ -400,6 +402,29 @@ func TestBetaWatchTxEncodesBetaFields(t *testing.T) {
 		return
 	}
 	t.Fatalf("stream ended before the rich transaction: %v", stream.Err())
+}
+
+// A v1beta submit service builds mempool items with the v1beta-only fields,
+// as the sync, query and watch services build blocks and transactions.
+func TestBetaMempoolItemEncodesBetaFields(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	srv := &submitServiceServer{
+		utxorpc: NewUtxorpc(UtxorpcConfig{Logger: discardLogger()}),
+		version: wireV1Beta,
+	}
+	record := srv.mempoolTxRecord(
+		hex.EncodeToString(env.richTx.Hash().Bytes()),
+		uint(env.richTx.Type()),
+		env.richTx.Cbor(),
+		env.richTx,
+	)
+	converted, err := alphaToBetaMessage(record)
+	require.NoError(t, err)
+	item, ok := converted.(*betasubmit.TxInMempool)
+	require.True(t, ok, "converted to %T", converted)
+	require.NotNil(t, item.GetCardano())
+	requireRichBetaTx(t, item.GetCardano(), env)
 }
 
 func TestBetaReadTxEncodesBetaFields(t *testing.T) {

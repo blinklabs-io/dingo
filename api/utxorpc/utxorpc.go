@@ -404,7 +404,7 @@ func (u *Utxorpc) newServeMux() *http.ServeMux {
 		compress1KB,
 	)
 	_, betaSubmitAlphaHandler := submitconnect.NewSubmitServiceHandler(
-		&submitServiceServer{utxorpc: u},
+		&submitServiceServer{utxorpc: u, version: wireV1Beta},
 		betaCompress1KB,
 	)
 	betaSubmitPath := "/" + betasubmitconnect.SubmitServiceName + "/"
