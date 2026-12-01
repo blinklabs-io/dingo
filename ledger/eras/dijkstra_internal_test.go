@@ -406,6 +406,84 @@ func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
 	require.False(t, IsSemanticRuleValidationError(err))
 }
 
+// An unused language's malformed cost model must not reject a transaction
+// whose needed scripts all use another language, including when an input or
+// reference input merely carries an unexecuted script of the unused language.
+func TestValidateTxDijkstraIgnoresUnusedMalformedCostModel(t *testing.T) {
+	// Not t.Parallel: swaps package-level validation rules and the eval-context seam.
+	disablePhase1RulesForTest(t)
+	original := pooledDijkstraEvalContext
+	t.Cleanup(func() { pooledDijkstraEvalContext = original })
+	pooledDijkstraEvalContext = func(
+		version lang.LanguageVersion,
+		protoMajor uint,
+		model []int64,
+	) (*cek.EvalContext, error) {
+		if version == lang.LanguageVersionV1 {
+			return nil, errors.New("malformed Plutus V1 cost model")
+		}
+		return original(version, protoMajor, model)
+	}
+	spendIn := shelley.MustNewShelleyTransactionInput(
+		"a228b482a1aae768e4a796380f49e021d9c21f70d3c12cb186b188dedfc0ee11", 0,
+	)
+	refIn := shelley.MustNewShelleyTransactionInput(
+		"b228b482a1aae768e4a796380f49e021d9c21f70d3c12cb186b188dedfc0ee22", 0,
+	)
+	unusedV1Output := func() babbage.BabbageTransactionOutput {
+		return babbage.BabbageTransactionOutput{
+			OutputAddress: newTestKeyAddress(t),
+			OutputAmount:  mary.MaryTransactionOutputValue{Amount: 2_000_000},
+			TxOutScriptRef: &lcommon.ScriptRef{
+				Type:   lcommon.ScriptRefTypePlutusV1,
+				Script: lcommon.PlutusV1Script([]byte{0x01, 0x02}),
+			},
+		}
+	}
+	tests := []struct {
+		name  string
+		setup func(*gdijkstra.DijkstraTransaction, *mockLedgerState)
+	}{
+		{name: "witness scripts only", setup: func(
+			*gdijkstra.DijkstraTransaction, *mockLedgerState,
+		) {
+		}},
+		{name: "unused reference script on reference input", setup: func(
+			tx *gdijkstra.DijkstraTransaction, ls *mockLedgerState,
+		) {
+			ls.addUtxo(refIn, unusedV1Output())
+			tx.Body.TxReferenceInputs = cbor.NewSetType(
+				[]shelley.ShelleyTransactionInput{refIn},
+				false,
+			)
+		}},
+		{name: "unused reference script on spent input", setup: func(
+			tx *gdijkstra.DijkstraTransaction, ls *mockLedgerState,
+		) {
+			ls.addUtxo(spendIn, unusedV1Output())
+			tx.Body.TxInputs = conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{spendIn},
+			)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := newDijkstraGuardingValidityOutcomeTx(
+				t,
+				true,
+				lang.LanguageVersionV4,
+				false,
+				lcommon.ExUnits{Steps: 1_000_000, Memory: 1_000_000},
+			)
+			ls := newMockLedgerState()
+			tc.setup(tx, ls)
+			pp := dijkstraValidityOutcomePParams(t)
+			pp.CostModels[0] = []int64{1, 2, 3}
+			require.NoError(t, ValidateTxDijkstra(tx, 0, ls, pp))
+		})
+	}
+}
+
 // TestValidateTxDijkstraSkipPhase2StillValidatesRequiredRedeemers pins the
 // Dijkstra phase-1 boundary through Dingo's production entry point. Historical
 // replay may skip script execution, but a reference-script spend must still

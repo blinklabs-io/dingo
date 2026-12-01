@@ -514,7 +514,7 @@ func ValidateTxDijkstra(
 	if err != nil {
 		return semanticRuleValidationErrorFor(err)
 	}
-	if err := validateDijkstraEvalContexts(phase2Tx, tmpPparams); err != nil {
+	if err := validateDijkstraEvalContexts(phase2Tx, ls, tmpPparams); err != nil {
 		return localRuleValidationErrorFor(err)
 	}
 	if err := validateDijkstraPlutusV4ReferenceInputOverlap(phase2Tx, ls); err != nil {
@@ -633,8 +633,40 @@ func (e BlsKeyAlreadyRegisteredError) Error() string {
 	)
 }
 
+// dijkstraUsedPlutusVersions returns the cost-model keys (0 for V1 .. 3 for
+// V4) of the Plutus languages whose scripts the transaction needs. Scripts
+// that are only reachable, such as an unrelated reference script on a spent
+// or reference input, do not count.
+//
+// gouroboros does not export its needed-script derivation across the
+// transaction and sub-transaction levels, which pool available scripts, so
+// the set is read from UtxoValidateCostModelsPresent: it reports each needed
+// language that has no cost model, and each reported language is given a
+// placeholder model until the rule passes. A failure other than a missing
+// cost model ends the probe; the evaluator reports it.
+func dijkstraUsedPlutusVersions(
+	tx *gdijkstra.DijkstraTransaction,
+	ls lcommon.LedgerState,
+	pp *gdijkstra.DijkstraProtocolParameters,
+) map[uint]struct{} {
+	used := make(map[uint]struct{}, 4)
+	probe := *pp
+	probe.CostModels = make(map[uint][]int64, 4)
+	for range 4 {
+		err := gdijkstra.UtxoValidateCostModelsPresent(tx, 0, ls, &probe)
+		var missing lcommon.MissingCostModelError
+		if !errors.As(err, &missing) {
+			break
+		}
+		used[missing.Version] = struct{}{}
+		probe.CostModels[missing.Version] = []int64{0}
+	}
+	return used
+}
+
 func validateDijkstraEvalContexts(
 	tx *gdijkstra.DijkstraTransaction,
+	ls lcommon.LedgerState,
 	pp *gdijkstra.DijkstraProtocolParameters,
 ) error {
 	hasRedeemers := func(redeemers lcommon.TransactionWitnessRedeemers) bool {
@@ -659,6 +691,7 @@ func validateDijkstraEvalContexts(
 	if !needsContext {
 		return nil
 	}
+	used := dijkstraUsedPlutusVersions(tx, ls, pp)
 	versions := []struct {
 		key      uint
 		language lang.LanguageVersion
@@ -669,6 +702,9 @@ func validateDijkstraEvalContexts(
 		{key: 3, language: lang.LanguageVersionV4},
 	}
 	for _, version := range versions {
+		if _, isUsed := used[version.key]; !isUsed {
+			continue
+		}
 		model, ok := pp.CostModels[version.key]
 		if !ok || len(model) == 0 {
 			continue
