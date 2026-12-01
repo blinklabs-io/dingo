@@ -2888,7 +2888,6 @@ type IndexerWriterDeps struct {
 	PledgeLeverage        uint
 	FullPotRewardsEnabled bool
 	DelegatorInactivity   uint64
-	WarmGenesisStake      bool
 	// Fatal stops the node when the writer stops on an error no retry can
 	// clear. Nil leaves the writer stopped.
 	Fatal func(error)

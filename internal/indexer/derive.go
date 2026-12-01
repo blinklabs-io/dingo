@@ -56,7 +56,6 @@ type DeriveConfig struct {
 	FullPotRewardsEnabled      bool
 	DelegatorInactivityEnabled bool
 	DelegatorInactivity        uint64
-	WarmGenesisStake           bool
 }
 
 // Deriver derives the ledger facts of the IndexerDB. It is the second host
@@ -113,7 +112,6 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 		FullPotRewardsEnabled:      cfg.FullPotRewardsEnabled,
 		DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
 		DelegatorInactivity:        cfg.DelegatorInactivity,
-		WarmGenesisStake:           cfg.WarmGenesisStake,
 		FatalErrorFunc:             func(error) {},
 		HaltError:                  errDeriveHalt,
 	}, deriveHost{d: d})

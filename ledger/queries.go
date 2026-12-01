@@ -1629,6 +1629,16 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 	epoch = ledgerEpochLabelInCache(epoch, consensus.epochCache)
 	setEpoch, hasSet := priorEpoch(epoch, 1)
 	goEpoch, hasGo := priorEpoch(epoch, 2)
+	// Explicit Shelley-at-zero bootstraps seed Set and Go from genesis Mark.
+	// Those seeded positions keep reading mark[0] until rotation replaces them.
+	if shelleyDeclaredAtGenesis(ls.config.CardanoNodeConfig) {
+		if !hasSet {
+			setEpoch, hasSet = 0, true
+		}
+		if !hasGo {
+			goEpoch, hasGo = 0, true
+		}
+	}
 
 	// From protocol version 11, GetStakeSnapshots omits any pool whose
 	// mark/set/go stake are all zero, regardless of the reason (unregistered,
