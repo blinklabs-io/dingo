@@ -13531,6 +13531,21 @@ func (ls *LedgerState) GetBlockContext(
 	return ret, nil
 }
 
+// BlockNumberAtPoint returns the block number the primary chain records at
+// point. It reads only retained block metadata, never the body, so it answers
+// for a block whose body has expired. It returns models.ErrBlockNotFound when
+// point is not on the primary chain.
+func (ls *LedgerState) BlockNumberAtPoint(point ocommon.Point) (uint64, error) {
+	number, onChain, err := ls.primaryChainBlockNumberAtPoint(point)
+	if err != nil {
+		return 0, err
+	}
+	if !onChain {
+		return 0, models.ErrBlockNotFound
+	}
+	return number, nil
+}
+
 func (ls *LedgerState) primaryChainTipAtOrAheadOfLedgerTip(
 	ctx context.Context,
 ) bool {
