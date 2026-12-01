@@ -1150,7 +1150,19 @@ func TestPeerOfferedLedgerInvalidEndorserBlockIsNotVoted(t *testing.T) {
 	require.Equal(
 		t,
 		dledger.EndorserBlockValidationInvalid,
-		o.EndorserBlockValidation(point.Hash, point.Slot),
+		o.EndorserBlockValidation(
+			point.Hash,
+			point.Slot,
+			data.semanticValidationParent,
+		),
+	)
+	otherBasis := bytes.Repeat([]byte{0xb2}, len(data.semanticValidationParent))
+	require.NotEqual(t, data.semanticValidationParent, otherBasis)
+	require.Equal(
+		t,
+		dledger.EndorserBlockValidationUnknown,
+		o.EndorserBlockValidation(point.Hash, point.Slot, otherBasis),
+		"a verdict recorded against one announcing block must not be reported for another",
 	)
 	require.Empty(
 		t,
@@ -1208,7 +1220,7 @@ func TestPeerOfferedEndorserBlockLocalValidationFailureRemainsRetryable(
 	require.Equal(
 		t,
 		dledger.EndorserBlockValidationUnknown,
-		o.EndorserBlockValidation(point.Hash, point.Slot),
+		o.EndorserBlockValidation(point.Hash, point.Slot, nil),
 	)
 	_, providerOK := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
 	require.True(t, providerOK)

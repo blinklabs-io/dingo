@@ -153,12 +153,13 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		EndorserBlockValidation: func(
 			ebHash []byte,
 			ebSlot uint64,
+			basis []byte,
 		) ledger.EndorserBlockValidationStatus {
 			o := n.ouroboros()
 			if o == nil {
 				return ledger.EndorserBlockValidationUnknown
 			}
-			return o.EndorserBlockValidation(ebHash, ebSlot)
+			return o.EndorserBlockValidation(ebHash, ebSlot, basis)
 		},
 		// Actively fetches a referenced endorser block by point and caches
 		// it. Used during historical catch-up: the prototype relay serves

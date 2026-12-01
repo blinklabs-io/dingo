@@ -2612,13 +2612,17 @@ func (o *Ouroboros) EndorserBlockDataByHash(
 }
 
 // EndorserBlockValidation reports the cached semantic verdict for an endorser
-// block occurrence.
+// block occurrence as validated against basis, the hash of the ranking block
+// that announced it. The occurrence is content-addressed and shared across
+// forks, but its verdict depends on the announcing block's ledger state, so a
+// verdict recorded against a different basis is reported as Unknown.
 func (o *Ouroboros) EndorserBlockValidation(
 	ebHash []byte,
 	ebSlot uint64,
+	basis []byte,
 ) ledger.EndorserBlockValidationStatus {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok {
+	if !ok || !slices.Equal(data.semanticValidationParent, basis) {
 		return ledger.EndorserBlockValidationUnknown
 	}
 	switch data.semanticValidationStatus {
