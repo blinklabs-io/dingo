@@ -3883,6 +3883,15 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
+	// The match is on the exact address, so a foreign-network address would
+	// list nothing rather than being rejected as Blockfrost does.
+	if addr.NetworkId() != uint(a.networkID()) {
+		return nil, 0, fmt.Errorf(
+			"address %q network mismatch: %w",
+			address,
+			ErrInvalidAddress,
+		)
+	}
 
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
 		ctx, params.From, true,
