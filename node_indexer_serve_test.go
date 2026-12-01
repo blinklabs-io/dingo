@@ -83,6 +83,37 @@ func requireWriterStarted(
 	}
 }
 
+// reserveAPIListeners binds one loopback listener per API port and returns a
+// listener factory that hands each to the server that asks for its address.
+// A port probed and released (freeLoopbackPort) can be taken by another test
+// before the server binds it, which fails the node's startup.
+func reserveAPIListeners(
+	t *testing.T,
+	count int,
+) ([]uint, func(string, string) (net.Listener, error)) {
+	t.Helper()
+	ports := make([]uint, 0, count)
+	reserved := make(map[string]net.Listener, count)
+	for range count {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close() })
+		ports = append(ports, uint(l.Addr().(*net.TCPAddr).Port)) // #nosec G115 -- a TCP port
+		reserved[l.Addr().String()] = l
+	}
+	var mu sync.Mutex
+	return ports, func(network, address string) (net.Listener, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		l, ok := reserved[address]
+		if network != "tcp" || !ok {
+			return nil, fmt.Errorf("no reserved listener for %s %s", network, address)
+		}
+		delete(reserved, address)
+		return l, nil
+	}
+}
+
 func freeLoopbackPort(t *testing.T) uint {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -97,9 +128,9 @@ func freeLoopbackPort(t *testing.T) uint {
 func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 	t.Parallel()
 	cardanoCfg := newNodeTestCardanoNodeCfg(t)
-	utxorpcPort := freeLoopbackPort(t)
-	blockfrostPort := freeLoopbackPort(t)
-	meshPort := freeLoopbackPort(t)
+	apiPorts, apiListen := reserveAPIListeners(t, 4)
+	utxorpcPort, blockfrostPort, meshPort, kupoPort :=
+		apiPorts[0], apiPorts[1], apiPorts[2], apiPorts[3]
 	writer := newStartSignalWriter()
 	var indexerDB atomic.Pointer[database.Database]
 	var slotTime atomic.Pointer[func(uint64) (time.Time, error)]
@@ -115,6 +146,7 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 		// API storage mode keeps the consensus store in core mode; the API
 		// servers must still start.
 		WithStorageMode(StorageModeAPI),
+		WithAPIListenerFactory(apiListen),
 		WithIndexerWriterFactory(
 			func(deps IndexerWriterDeps) (IndexerWriter, error) {
 				indexerDB.Store(deps.Indexer)
@@ -135,7 +167,6 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 	))
 	require.NoError(t, err)
 	n.config.listeners = nil
-	kupoPort := freeLoopbackPort(t)
 	n.config.pluginSelections[plugin.CapabilityAPIKupo] = plugin.Selection{
 		Provider: "builtin",
 		Config:   map[string]any{"port": kupoPort},
@@ -152,7 +183,7 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 		testutil.RequireReceive(t, runDone, 30*time.Second, "node run returned")
 	})
 	requireWriterStarted(t, writer, runErr)
-	requireStartupComplete(t, n)
+	requireStartupComplete(t, n, runErr)
 
 	clock := slotTime.Load()
 	require.NotNil(t, clock)
@@ -249,12 +280,19 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 		"UTxO RPC reports the IndexerDB tip, not the ledger tip")
 }
 
-// runIndexerNode starts a node over dbPath and returns when its IndexerDB
-// writer is running, with a function that stops it.
-func runIndexerNode(t *testing.T, dbPath string) func() {
+// startIndexerNode starts a node over dbPath without waiting for it, with
+// every API server on a reserved socket: the default ports are shared by every
+// node in the process, so two nodes running at once would fail each other's
+// startup. tweak, when non-nil, adjusts the node before it runs.
+func startIndexerNode(
+	t *testing.T,
+	dbPath string,
+	tweak func(*Node),
+) (*Node, *startSignalWriter, <-chan error, func()) {
 	t.Helper()
 	cardanoCfg := newNodeTestCardanoNodeCfg(t)
 	writer := newStartSignalWriter()
+	apiPorts, apiListen := reserveAPIListeners(t, 4)
 	n, err := New(NewConfig(
 		WithPluginSelection(plugin.CapabilityStorageBlob, plugin.Selection{
 			Provider: "badger", Config: map[string]any{"memTableSize": int64(8 << 20)},
@@ -264,6 +302,10 @@ func runIndexerNode(t *testing.T, dbPath string) func() {
 		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
 		WithPrometheusRegistry(prometheus.NewRegistry()),
 		WithStorageMode(StorageModeAPI),
+		WithAPIListenerFactory(apiListen),
+		WithUtxorpcPort(apiPorts[0]),
+		WithBlockfrostPort(apiPorts[1]),
+		WithMeshPort(apiPorts[2]),
 		WithIndexerWriterFactory(
 			func(IndexerWriterDeps) (IndexerWriter, error) {
 				return writer, nil
@@ -278,6 +320,13 @@ func runIndexerNode(t *testing.T, dbPath string) func() {
 	))
 	require.NoError(t, err)
 	n.config.listeners = nil
+	n.config.pluginSelections[plugin.CapabilityAPIKupo] = plugin.Selection{
+		Provider: "builtin",
+		Config:   map[string]any{"port": apiPorts[3]},
+	}
+	if tweak != nil {
+		tweak(n)
+	}
 	runErr := make(chan error, 1)
 	runDone := make(chan struct{})
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -295,17 +344,30 @@ func runIndexerNode(t *testing.T, dbPath string) func() {
 		})
 	}
 	t.Cleanup(stop)
+	return n, writer, runErr, stop
+}
+
+// runIndexerNode starts a node over dbPath and returns when its IndexerDB
+// writer is running, with a function that stops it.
+func runIndexerNode(t *testing.T, dbPath string) func() {
+	t.Helper()
+	n, writer, runErr, stop := startIndexerNode(t, dbPath, nil)
 	requireWriterStarted(t, writer, runErr)
-	requireStartupComplete(t, n)
+	requireStartupComplete(t, n, runErr)
 	return stop
 }
 
-// requireStartupComplete waits for Run to finish starting. The writer starts
-// partway through startup, and Run holds startupLifecycleMu until the rest
-// (the genesis snapshot among it) is done, so a Stop issued at that point
-// waits out the remainder inside its shutdown timeout, which a loaded machine
-// can exceed. Startup is complete once the mutex is free.
-func requireStartupComplete(t *testing.T, n *Node) {
+// startupError waits for Run to finish starting and returns the error that
+// stopped it, or nil when the node is up. The writer starts partway through
+// startup, and Run holds startupLifecycleMu until the rest (the genesis
+// snapshot among it) is done, so a Stop issued at that point waits out the
+// remainder inside its shutdown timeout, which a loaded machine can exceed.
+//
+// A free mutex does not mean the node is up: a startup step after the writer
+// can fail, and the rollback cancels the node, closes the IndexerDB and only
+// then releases the mutex. The cancelled context is what tells a rollback
+// from a start; Run's error follows it.
+func startupError(t *testing.T, n *Node, runErr <-chan error) error {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		if !n.startupLifecycleMu.TryLock() {
@@ -314,6 +376,45 @@ func requireStartupComplete(t *testing.T, n *Node) {
 		n.startupLifecycleMu.Unlock()
 		return true
 	}, testutil.AsyncWait, 10*time.Millisecond, "node startup completes")
+	if n.ctx.Err() == nil {
+		return nil
+	}
+	return testutil.RequireReceive(t, runErr, 30*time.Second, "node run error")
+}
+
+// requireStartupComplete fails the test, with Run's own error, when startup
+// did not complete.
+func requireStartupComplete(t *testing.T, n *Node, runErr <-chan error) {
+	t.Helper()
+	require.NoError(t, startupError(t, n, runErr), "node startup failed")
+}
+
+// A startup step that fails after the writer has started rolls the node back
+// and closes the IndexerDB the writer factory handed out. The wait must
+// report that failure; a test that went on to write would see only the closed
+// store.
+func TestStartupFailureAfterWriterStartIsReported(t *testing.T) {
+	t.Parallel()
+	held, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Close() })
+	n, writer, runErr, _ := startIndexerNode(t, t.TempDir(), func(n *Node) {
+		reserved := n.config.apiListenerFactory
+		n.config.apiListenerFactory = func(network, address string) (net.Listener, error) {
+			if address == held.Addr().String() {
+				return net.Listen(network, address)
+			}
+			return reserved(network, address)
+		}
+		n.config.pluginSelections[plugin.CapabilityAPIKupo] = plugin.Selection{
+			Provider: "builtin",
+			Config:   map[string]any{"port": held.Addr().(*net.TCPAddr).Port},
+		}
+	})
+	requireWriterStarted(t, writer, runErr)
+	require.ErrorContains(
+		t, startupError(t, n, runErr), "address already in use",
+	)
 }
 
 // A node persists its consensus store in core mode, which a second

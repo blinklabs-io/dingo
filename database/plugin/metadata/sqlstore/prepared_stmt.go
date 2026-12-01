@@ -58,6 +58,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 		u.repairConflicted,
 		u.hydrate,
 		u.clearStaleSpend,
+		u.syncHoldingsByRef,
 		u.amountByOutput,
 		u.idByOutput,
 		u.idByRef,
@@ -68,6 +69,8 @@ func hotStatementsFor(u *utxoSQL) []string {
 		transactionIdentityInsertSQL,
 		transactionIdentityInsertReturningSQL,
 		transactionIdentityIDSQL,
+		blockIdentityIDSQL,
+		blockIdentityInsertSQL,
 		appliedTransactionInsertSQL,
 		appliedTransactionUpdateSQL,
 		committeeHotAuthorizationDeleteIDQuery,
@@ -126,7 +129,10 @@ func hotStatementsFor(u *utxoSQL) []string {
 		}
 	}
 	for n := 1; n <= utxoSpendBatchSize; n++ {
-		queries = append(queries, consumeUtxosByIDQuery(n))
+		queries = append(queries,
+			consumeUtxosByIDQuery(n),
+			syncAssetHoldingsByIDQuery(n),
+		)
 	}
 	if !u.sqlite {
 		return append(queries, consumeUtxoSQL)

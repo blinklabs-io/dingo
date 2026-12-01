@@ -20,12 +20,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrNotChainTipSibling reports a block offered to AdoptLocalForgedSibling
@@ -102,8 +106,9 @@ func (ls *LedgerState) compareConsensusTips(
 // This is the local counterpart of what a peer-delivered competing block does
 // today. When a peer sends a header that does not fit our tip, chainsync's
 // tryResolveFork compares it against the local tip with
-// praos.ComparePraosTips, and if it wins, rolls the chain and ledger back to
-// the common ancestor and adopts the peer's chain from there. A block this
+// praos.ComparePraosTips, and if it wins, fetches and validates the peer's
+// suffix, then rolls the chain and ledger back to the common ancestor and
+// adopts the peer's chain from there (finishForkCandidate). A block this
 // node forges itself at a slot a rival already occupies is the same situation
 // with the same arbitration, but it arrives through the forger rather than
 // through a connection, so it cannot enter that path: tryResolveFork is keyed
@@ -116,11 +121,11 @@ func (ls *LedgerState) compareConsensusTips(
 //     views, the same comparison tryResolveFork makes, with no preference for
 //     the local block. A candidate that does not strictly win is dropped.
 //   - The mutation is rollbackChainAndStateDeferred to the common parent
-//     followed by the adoption of the winner, the same sequence tryResolveFork
-//     performs. It runs under chainsyncMutex, which is the lock that path
-//     holds, so a rollback driven from the forge loop is serialized against
-//     concurrent chainsync header handling exactly as one driven from a peer
-//     is.
+//     followed by the adoption of the winner, the same sequence
+//     finishForkCandidate performs. It runs under chainsyncMutex, which is the
+//     lock that path holds, so a rollback driven from the forge loop is
+//     serialized against concurrent chainsync header handling exactly as one
+//     driven from a peer is.
 //
 // The rollback is always exactly one block deep, to the block both candidates
 // name as parent, and it is only reached after the candidate has been checked
@@ -131,12 +136,28 @@ func (ls *LedgerState) compareConsensusTips(
 // block is discarded undiffused.
 func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 	block gledger.Block,
-) (bool, error) {
+) (adopted bool, retErr error) {
 	if ls == nil || ls.chain == nil {
 		return false, errors.New("ledger state unavailable")
 	}
 	if block == nil {
 		return false, errors.New("proposed block is nil")
+	}
+	var observation trace.Span
+	if tracing.Complete() {
+		_, observation = tracing.StartHeader(
+			ctx,
+			tracing.StageRollback,
+			"ledger.local_sibling",
+			block,
+		)
+		defer func() {
+			at := time.Now()
+			observation.SetAttributes(
+				attribute.Bool("selection.installed", adopted),
+			)
+			tracing.EndAt(observation, retErr, at)
+		}()
 	}
 	// Registered before the mutex is taken so defer's LIFO order runs it
 	// after the unlock: publishing under ls.chainsyncMutex deadlocks the
@@ -147,6 +168,17 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 	defer ls.chainsyncMutex.Unlock()
 
 	parent, incumbentTip, ok := ls.chain.TipPredecessor(ctx)
+	if observation != nil {
+		observation.SetAttributes(
+			tipObservationAttrs("fork.old_tip", incumbentTip)...)
+		observation.SetAttributes(
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(parent.Hash),
+			),
+			tracing.Unsigned("fork.ancestor.slot", parent.Slot),
+		)
+	}
 	if !ok {
 		return false, fmt.Errorf(
 			"%w: chain tip has no resolvable predecessor",
@@ -202,13 +234,19 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 	}
 	candidateView, _ := praos.GetPraosTiebreakerView(block.Header())
 	incumbentView := ls.localTipPraosView(ctx, incumbentTip)
-	if !consensusPrefersCandidateSibling(
+	preferred := consensusPrefersCandidateSibling(
 		ls.config.Consensus,
 		candidateTip,
 		incumbentTip,
 		candidateView,
 		incumbentView,
-	) {
+	)
+	if observation != nil {
+		observation.SetAttributes(
+			attribute.Bool("selection.preferred", preferred),
+		)
+	}
+	if !preferred {
 		ls.config.Logger.Info(
 			"locally forged block lost chain selection to the block already at the tip",
 			"component", "ledger",
@@ -265,6 +303,28 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 			"adopt locally forged sibling %x: %w",
 			blockHash,
 			err,
+		)
+	}
+	if observation != nil {
+		tracing.ObserveHeader(
+			ctx,
+			"block.selected",
+			block,
+			time.Now(),
+			attribute.String("selection.validation", "caller"),
+			attribute.String(
+				"fork.id",
+				observation.SpanContext().SpanID().String(),
+			),
+			attribute.String(
+				"fork.ancestor.hash",
+				hex.EncodeToString(parent.Hash),
+			),
+			tracing.Unsigned("fork.ancestor.slot", parent.Slot),
+			tracing.Unsigned(
+				"ledger.rollback_generation",
+				ls.blockfetchRollbackGeneration.Load(),
+			),
 		)
 	}
 	pending.drainChain(ls.chain)

@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -870,6 +871,14 @@ func newAdapterFixture(
 
 	raw, err := dbtest.RawSQLiteMetadata(t, indexerDB)
 	require.NoError(t, err)
+	archive := testutil.NewPayloadArchive()
+	// A test that wraps the metadata store with a narrower interface reads no
+	// payloads, so it keeps the store's own resolver.
+	if resolver, ok := indexerDB.Metadata().(types.PayloadResolverSetter); ok {
+		resolver.SetPayloadResolver(archive)
+		fixtureArchives.Store(raw, archive)
+		t.Cleanup(func() { fixtureArchives.Delete(raw) })
+	}
 
 	return &adapterFixture{
 		adapter:   adapter,
@@ -1006,8 +1015,10 @@ func insertAdapterUtxo(
 INSERT INTO utxo (
     tx_id, collateral_return_for_tx_id, payment_key,
     staking_key, credential_tag, added_slot, deleted_slot, amount, output_idx,
-    payment_script
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    payment_script, created_slot, created_block_index
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    COALESCE((SELECT slot FROM applied_transaction WHERE tx_id = ?), ?),
+    COALESCE((SELECT block_index FROM applied_transaction WHERE tx_id = ?), 0))`,
 		producer,
 		utxo.CollateralReturnForTxID,
 		utxo.PaymentKey,
@@ -1018,6 +1029,9 @@ INSERT INTO utxo (
 		strconv.FormatUint(uint64(utxo.Amount), 10),
 		utxo.OutputIdx,
 		utxo.PaymentScript,
+		producer,
+		utxo.AddedSlot,
+		producer,
 	)
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
@@ -1039,6 +1053,24 @@ INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
 	}
 }
 
+// fixtureArchives maps each fixture's raw SQL handle to the archive its
+// IndexerDB resolves payload offsets from.
+var fixtureArchives sync.Map
+
+// payloadColumn returns what a payload column holds for payload: the offset of
+// its bytes in the fixture's archive, as the IndexerDB writer records it.
+func payloadColumn(t *testing.T, raw any, payload []byte) []byte {
+	t.Helper()
+	if len(payload) == 0 {
+		return nil
+	}
+	archive, ok := fixtureArchives.Load(raw)
+	require.True(t, ok, "no payload archive for this fixture")
+	offset, err := archive.(*testutil.PayloadArchive).LocatePayload(payload)
+	require.NoError(t, err)
+	return offset
+}
+
 func insertAdapterTransaction(
 	t *testing.T,
 	raw sqlExecer,
@@ -1058,7 +1090,7 @@ INSERT INTO "transaction" (
 		id,
 		tx.Hash,
 		tx.BlockHash,
-		tx.Metadata,
+		payloadColumn(t, raw, tx.Metadata),
 		tx.Slot,
 		tx.Type,
 		strconv.FormatUint(uint64(tx.Fee), 10),
@@ -1586,7 +1618,13 @@ func TestAddressTransactionsApplyResolvedBoundsToCountAndPage(t *testing.T) {
 		}
 		insertAdapterTransaction(t, raw, tx)
 		storePointerOutputCbor(t, db, block.txHash, 0, addr, 1_000_000)
+		// An API-mode writer stores the rendered address with the output.
 		_, err := raw.Exec(`
+INSERT INTO utxo_address (utxo_id, address)
+SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
+			[]byte(addr.String()), tx.ID)
+		require.NoError(t, err)
+		_, err = raw.Exec(`
 INSERT INTO address_transaction (
     payment_key, payment_script, staking_key, credential_tag,
     transaction_id, slot, tx_index

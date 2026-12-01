@@ -61,6 +61,7 @@ func TestGetUtxosByAsset(t *testing.T) {
 			utxo_id INTEGER NOT NULL,
 			asset_id INTEGER NOT NULL,
 			amount TEXT,
+			deleted_slot INTEGER DEFAULT 0,
 			PRIMARY KEY (utxo_id, asset_id)
 		) WITHOUT ROWID;
 	`)
@@ -250,8 +251,11 @@ func TestGetAssetInfo(t *testing.T) {
 			url TEXT,
 			decimals INTEGER
 		);
+		CREATE TABLE block_identity (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE
+		);
 		CREATE TABLE applied_transaction (
-			tx_id INTEGER PRIMARY KEY, slot INTEGER, block_hash BLOB
+			tx_id INTEGER PRIMARY KEY, slot INTEGER, block_id INTEGER
 		);
 		CREATE TABLE utxo (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -268,6 +272,7 @@ func TestGetAssetInfo(t *testing.T) {
 			utxo_id INTEGER NOT NULL,
 			asset_id INTEGER NOT NULL,
 			amount TEXT,
+			deleted_slot INTEGER DEFAULT 0,
 			PRIMARY KEY (utxo_id, asset_id)
 		) WITHOUT ROWID;
 		CREATE TABLE asset_mint_burn (

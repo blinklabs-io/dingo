@@ -86,6 +86,11 @@ type ApplyResult struct {
 type Store struct {
 	db  *badger.DB
 	agg Aggregator
+	// indexer derives the output index rows; nil keeps no index.
+	indexer Indexer
+	// afterIndexBatch observes the output index build between its
+	// transactions; an error stops it there. Only tests set it.
+	afterIndexBatch func(done int) error
 	// snap is set on a store returned by Snapshot: every read goes through
 	// its transaction and every write is refused.
 	snap *snapshot
@@ -107,16 +112,14 @@ type Store struct {
 	afterBootstrapFlush func() error
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
-	// added holds, for each family, the index of rows below the export floor
-	// that eachRowAddedIn serves. rowsRewritten counts the operations that can
-	// put a row below the floor, each of which invalidates it.
-	added         addedIndexes
-	rowsRewritten atomic.Uint64
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
 	// and added-row readers stepped over.
 	rangeRowsVisited atomic.Uint64
-	// rewardIndexVisited counts the index entries credit pages examined.
-	rewardIndexVisited atomic.Uint64
+	// retention is the window the layout migration prunes to.
+	retention Retention
+	// migrationHook observes the layout migration between its steps; an error
+	// stops it there. Only tests set it.
+	migrationHook func(step string) error
 	// memTableSize replaces Badger's memtable size when positive.
 	memTableSize int64
 	// blockCacheSize replaces Badger's block cache size when positive.
@@ -125,7 +128,7 @@ type Store struct {
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
 var ErrLoadsRefused = errors.New(
-	"badgerutxo: a row family cannot be reloaded from a source that has lost rows",
+	"badgerutxo: a row family cannot be reloaded while the set holds its rows",
 )
 
 // RefuseLoads makes a Load* method fail with ErrLoadsRefused, changing
@@ -135,12 +138,6 @@ var ErrLoadsRefused = errors.New(
 // holds no row loses none.
 func (s *Store) RefuseLoads() {
 	s.loadsRefused.Store(true)
-}
-
-// LoadsRefused reports whether RefuseLoads was called. In-place upgrades of
-// the set's rows use it to avoid querying a source that holds none.
-func (s *Store) LoadsRefused() bool {
-	return s.loadsRefused.Load()
 }
 
 // Open opens or creates the store in dir.
@@ -180,13 +177,13 @@ func Open(dir string, options ...Option) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
-	if err := s.ensureRewardSeqIndex(); err != nil {
+	if err := s.ensureAddressIndex(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
-	if err := s.ensureExportFloor(); err != nil {
+	if err := s.migrateLayout(); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		return nil, fmt.Errorf("badgerutxo: migrate %s: %w", dir, err)
 	}
 	return s, nil
 }
@@ -396,7 +393,6 @@ func (s *Store) bootstrap(
 	// The journal describes history the new contents do not share.
 	// The tip is cleared, so no floor is raised: the contents the floors
 	// describe are gone with the rows.
-	defer s.rewriteRows()()
 	if err := s.db.DropPrefix(prefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop for bootstrap: %w", err)
 	}
@@ -407,6 +403,11 @@ func (s *Store) bootstrap(
 	err := feed(func(o Output) error {
 		n++
 		s.addOutput(sums, o.Cbor, 1)
+		for _, k := range s.indexKeys(o.Ref, o.Cbor) {
+			if err := wb.Set(k, nil); err != nil {
+				return err
+			}
+		}
 		return wb.Set(utxoKey(o.Ref), o.Cbor)
 	})
 	if err != nil {
@@ -439,6 +440,9 @@ func (s *Store) bootstrap(
 			return err
 		}
 		if err := txn.Set(formatKey, []byte{formatVersion}); err != nil {
+			return err
+		}
+		if err := s.markAddressIndexed(txn); err != nil {
 			return err
 		}
 		if importing {
@@ -534,14 +538,30 @@ type LedgerBatch struct {
 	RewardBlocks []RewardBlockOp
 }
 
-// ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces and
-// the nonce prune are written in the same transaction as the UTxO changes.
-// A rollback deletes the nonces above the point it restores, so nonces need
-// no journal.
+// ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces are
+// written with the UTxO changes. The nonce prune is not: after any
+// RowPut.WipePrefix delete, the non-checkpoint nonces before
+// PruneNoncesBefore are deleted in transactions of their own, ahead of the
+// UTxO changes and the tip. An error before the first UTxO transaction
+// leaves the prune committed and the tip and UTxOs unchanged; the next prune
+// deletes any nonces it left. An error after a UTxO transaction has
+// committed leaves the tip unchanged and, for a batch with a tip, changes or
+// slotted rows, a failure mark from which startup rewinds the partial
+// changes. A rollback deletes the nonces above the point
+// it restores, so nonces need no journal.
 func (s *Store) ApplyLedgerBatch(
 	tip *ocommon.Point,
 	batch LedgerBatch,
 ) (ApplyResult, error) {
+	// A wipe runs after the batch's first transaction has committed, so its
+	// key is checked before anything is written.
+	for _, r := range batch.Rows {
+		if r.WipeRewardEpoch && len(r.Key) != 8 {
+			return ApplyResult{}, errors.New(
+				"badgerutxo: a reward epoch wipe needs an 8-byte epoch",
+			)
+		}
+	}
 	changes := batch.Changes
 	var res ApplyResult
 	var pending bool
@@ -577,6 +597,17 @@ func (s *Store) ApplyLedgerBatch(
 		if err := s.deletePrefixRows(r.Key); err != nil {
 			return ApplyResult{}, fmt.Errorf(
 				"badgerutxo: wipe prefix %x: %w", r.Key, err,
+			)
+		}
+	}
+	// A prune can find more nonces than one transaction deletes, so they go
+	// in transactions of their own first; the batch's own prune then finds
+	// only the nonces the batch wrote.
+	if batch.PruneNoncesBefore > 0 {
+		if err := s.pruneNoncesBulk(batch.PruneNoncesBefore); err != nil {
+			return ApplyResult{}, fmt.Errorf(
+				"badgerutxo: prune nonces before slot %d: %w",
+				batch.PruneNoncesBefore, err,
 			)
 		}
 	}
@@ -778,6 +809,9 @@ func (s *Store) applyLedgerTxn(
 			if err := txn.Delete(utxoKey(r)); err != nil {
 				return err
 			}
+			if err := s.deleteIndex(txn, r, v); err != nil {
+				return err
+			}
 			s.addOutput(sums, v, -1)
 			count--
 		}
@@ -788,11 +822,17 @@ func (s *Store) applyLedgerTxn(
 			}
 			if live {
 				res.Duplicate = append(res.Duplicate, o.Ref)
+				if err := s.deleteIndex(txn, o.Ref, v); err != nil {
+					return err
+				}
 				s.addOutput(sums, v, -1)
 			} else {
 				count++
 			}
 			if err := txn.Set(utxoKey(o.Ref), o.Cbor); err != nil {
+				return err
+			}
+			if err := s.setIndex(txn, o.Ref, o.Cbor); err != nil {
 				return err
 			}
 			s.addOutput(sums, o.Cbor, 1)
@@ -939,6 +979,9 @@ func (s *Store) RemoveOutputs(
 					continue
 				}
 				if err := txn.Delete(utxoKey(r)); err != nil {
+					return err
+				}
+				if err := s.deleteIndex(txn, r, v); err != nil {
 					return err
 				}
 				s.addOutput(sums, v, -1)

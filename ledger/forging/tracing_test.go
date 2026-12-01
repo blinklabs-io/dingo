@@ -25,6 +25,8 @@ import (
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -71,6 +73,133 @@ func TestProductionForgeStageSpans(t *testing.T) {
 	t.Run("failed broadcast", func(t *testing.T) {
 		testProductionForgeStageSpans(t, errors.New("broadcast failed"))
 	})
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteForgeTerminalOutcomes(t *testing.T) {
+	for _, name := range []string{"adopted", "not_leader", "checker_panic", "refused", "validation_error"} {
+		t.Run(name, func(t *testing.T) {
+			spans := testutil.RecordSpans(t)
+			testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+			raw := testutil.BuildDecodableConwayBlockBytes(t, 10, 2)
+			block, err := gledger.NewBlockFromCbor(gledger.BlockTypeConway, raw)
+			require.NoError(t, err)
+			var logs bytes.Buffer
+			clock := newTimingClock()
+			validator := &forgerTestValidator{}
+			f := newTimingForger(t, &logs, clock,
+				&forgerTestBuilder{block: block, cbor: raw},
+				&forgerTestBroadcaster{}, validator)
+			expected := name
+			switch name {
+			case "not_leader":
+				f.leaderChecker = &forgerNotLeader{}
+			case "checker_panic":
+				f.leaderChecker = &forgerTestPanicOnceLeader{}
+			case "refused":
+				clock.chainTipSlot = 11
+			case "validation_error":
+				validator.err = errors.New("invalid candidate")
+				expected = "error"
+			}
+			err = f.checkAndForgeProduction(t.Context())
+			if name == "validation_error" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			var attempts, signed, adopted []sdktrace.ReadOnlySpan
+			for _, span := range spans.Ended() {
+				switch span.Name() {
+				case "block.forge.attempt":
+					attempts = append(attempts, span)
+				case "block.forge.signed":
+					signed = append(signed, span)
+				case "block.forge.self_adopted":
+					adopted = append(adopted, span)
+				}
+			}
+			require.Len(t, attempts, 1)
+			require.Equal(
+				t,
+				expected,
+				forgeSpanAttrs(attempts[0])["forge.outcome"].AsString(),
+			)
+			if name == "adopted" || name == "validation_error" {
+				require.Len(t, signed, 1)
+				require.Equal(
+					t,
+					block.Hash().String(),
+					forgeSpanAttrs(signed[0])["block.hash"].AsString(),
+				)
+				require.Equal(
+					t,
+					block.PrevHash().String(),
+					forgeSpanAttrs(signed[0])["block.parent"].AsString(),
+				)
+				require.False(
+					t,
+					forgeSpanAttrs(signed[0])["forge.signing_time_known"].AsBool(),
+				)
+				if name == "adopted" {
+					require.Len(t, adopted, 1)
+				} else {
+					require.Empty(t, adopted)
+				}
+			} else {
+				require.Empty(t, signed)
+				require.Empty(t, adopted)
+			}
+		})
+	}
+}
+
+func forgeSpanAttrs(
+	span sdktrace.ReadOnlySpan,
+) map[attribute.Key]attribute.Value {
+	attrs := make(map[attribute.Key]attribute.Value)
+	for _, attr := range span.Attributes() {
+		attrs[attr.Key] = attr.Value
+	}
+	return attrs
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteDefaultBuilderRetainsEverySignedResult(t *testing.T) {
+	recorder := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(1000, testHash32(0xaa)),
+		BlockNumber: 100,
+	}
+	builder := newBlockContextTestBuilder(t, tip)
+	ctx, attempt := beginForgeAttempt(t.Context(), time.Now())
+	var blocks []gledger.Block
+	for range 2 {
+		block, raw, err := builder.BuildBlock(ctx, 1001, 0)
+		require.NoError(t, err)
+		blocks = append(blocks, block)
+		var signed []sdktrace.ReadOnlySpan
+		for _, span := range recorder.Ended() {
+			if span.Name() == "block.forge.signed" {
+				signed = append(signed, span)
+			}
+		}
+		require.Len(t, signed, len(blocks))
+		attrs := forgeSpanAttrs(signed[len(signed)-1])
+		require.Equal(t, block.Hash().String(), attrs["block.hash"].AsString())
+		require.Equal(
+			t,
+			block.PrevHash().String(),
+			attrs["block.parent"].AsString(),
+		)
+		require.Equal(t, int64(len(raw)), attrs["block.size"].AsInt64())
+		require.True(t, attrs["forge.signing_time_known"].AsBool())
+		require.Equal(t, attempt.signedAt, signed[len(signed)-1].StartTime())
+	}
+	require.Equal(t, blocks[0].Hash(), blocks[1].Hash())
+	require.Equal(t, uint64(2), attempt.signedCount)
+	attempt.finish(ctx, nil)
 }
 
 type tracingSlotArbiter struct {

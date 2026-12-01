@@ -72,21 +72,15 @@ type testChainSyncServer struct {
 	// event count sends on release once per expected event, keeping
 	// exactly one reply in flight at a time.
 	release chan struct{}
+	// requested identifies a callback before it waits on the reply gate.
+	requested chan string
 	// failNextSync, when set, makes the next FindIntersect that offers a
 	// point answer IntersectNotFound instead of the origin intersection, so
 	// that client's Sync fails after the connection was accepted. It is
 	// cleared once used.
 	failNextSync bool
-	// stopped is closed when the test that created this server ends.
-	// requestNext selects on it alongside release so a session's final
-	// RequestNext call (issued after the test has stopped calling
-	// allowNext) unblocks and returns an error instead of leaking the
-	// whole per-connection goroutine set (recvLoop, sendLoop, stateLoop,
-	// and this callback itself -- recvLoop cannot even check its own
-	// shutdown signal until handleMessage, which is blocked waiting for
-	// this callback, returns) for the rest of the test binary's run.
-	// Verified: without this, a single WatchBlocks test leaks 5 goroutines
-	// (confirmed via a goroutine-stack dump).
+	// stopped releases all gated callbacks when the fixture ends. Each
+	// connection must also release its callback when its protocol stops.
 	stopped chan struct{}
 }
 
@@ -114,10 +108,11 @@ func newTestChainSyncServer(
 	chain, err := csmock.BuildChain(1, common.Blake2b256{}, 0, 20, blockCount)
 	require.NoError(t, err)
 	s := &testChainSyncServer{
-		conns:   make(map[string]*ouroboros.Connection),
-		chain:   chain,
-		release: make(chan struct{}),
-		stopped: make(chan struct{}),
+		conns:     make(map[string]*ouroboros.Connection),
+		chain:     chain,
+		release:   make(chan struct{}),
+		requested: make(chan string, 1),
+		stopped:   make(chan struct{}),
 	}
 	t.Cleanup(func() { close(s.stopped) })
 	return s
@@ -157,9 +152,15 @@ func (s *testChainSyncServer) requestNext(
 	ctx chainsync.CallbackContext,
 ) error {
 	select {
+	case s.requested <- ctx.ConnectionId.RemoteAddr.String():
+	default:
+	}
+	select {
 	case <-s.release:
 	case <-s.stopped:
 		return errors.New("test server stopped")
+	case <-ctx.Server.StopChan():
+		return errors.New("test protocol stopped")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -215,7 +216,7 @@ func (s *testChainSyncServer) serve(listener net.Listener, magic uint32) {
 					_ = conn.Close()
 					return
 				}
-				defer oconn.Close() //nolint:errcheck
+				defer oconn.Close(context.Background()) //nolint:errcheck
 				s.mu.Lock()
 				s.conns[conn.RemoteAddr().String()] = oconn
 				s.mu.Unlock()
@@ -432,6 +433,8 @@ func requireReconnectsQuicklyAfterEstablishedDrop(
 	t.Cleanup(cancel)
 	w := WatchBlocks(ctx, addr, magic, logf)
 	t.Cleanup(w.Close)
+	// Release the gate before watcher cleanup even if the close assertion fails.
+	t.Cleanup(func() { close(server.release) })
 
 	// Let several dial attempts fail first (the gate is closed), so the
 	// watcher's backoff grows well past watcherMinBackoff before the
@@ -449,6 +452,10 @@ func requireReconnectsQuicklyAfterEstablishedDrop(
 	// it starts may fail before it is established, so the reply is released
 	// with a bound that covers those waits rather than allowNext's own.
 	listener.open()
+	firstRequest := testutil.RequireReceive(
+		t, server.requested, 2*watcherMaxBackoff+dialTimeout,
+		"established session's first RequestNext",
+	)
 	select {
 	case server.release <- struct{}{}:
 	case <-time.After(2*watcherMaxBackoff + dialTimeout):
@@ -459,11 +466,19 @@ func requireReconnectsQuicklyAfterEstablishedDrop(
 		"watcher must deliver an event once connected",
 	)
 	conn := server.servedConn(t)
+	nextRequest := testutil.RequireReceive(
+		t, server.requested, 5*time.Second,
+		"established session's pending RequestNext",
+	)
+	require.Equal(t, firstRequest, nextRequest)
 
 	// Force this specific session to end, and capture the log count so we
 	// can identify the *next* one below.
 	before := logCount()
-	require.NoError(t, conn.Close())
+	closeCtx, cancelClose := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelClose()
+	require.NoError(t, conn.Close(closeCtx),
+		"closing a session must drain its gated ChainSync callback")
 
 	testutil.WaitForCondition(t, func() bool {
 		return logCount() > before
@@ -614,8 +629,11 @@ func TestWatchBlocks_CloseStopsPromptlyAgainstUnresponsivePeer(t *testing.T) {
 	t.Cleanup(func() { _ = listener.Close() })
 
 	findIntersectCalled := make(chan struct{})
-	stall := make(chan struct{}) // never closed: FindIntersect never replies
+	stall := make(chan struct{})
+	t.Cleanup(func() { close(stall) })
+	serverDone := make(chan struct{})
 	go func() {
+		defer close(serverDone)
 		conn, err := listener.Accept()
 		if err != nil {
 			return
@@ -627,10 +645,13 @@ func TestWatchBlocks_CloseStopsPromptlyAgainstUnresponsivePeer(t *testing.T) {
 			ouroboros.WithChainSyncConfig(chainsync.NewConfig(
 				chainsync.WithFindIntersectFunc(
 					func(
-						_ chainsync.CallbackContext, _ []pcommon.Point,
+						ctx chainsync.CallbackContext, _ []pcommon.Point,
 					) (pcommon.Point, chainsync.Tip, error) {
 						close(findIntersectCalled)
-						<-stall
+						select {
+						case <-stall:
+						case <-ctx.Server.StopChan():
+						}
 						return pcommon.Point{}, chainsync.Tip{}, nil
 					},
 				),
@@ -639,7 +660,7 @@ func TestWatchBlocks_CloseStopsPromptlyAgainstUnresponsivePeer(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer oconn.Close() //nolint:errcheck
+		defer oconn.Close(context.Background()) //nolint:errcheck
 		<-oconn.ErrorChan()
 	}()
 
@@ -674,6 +695,8 @@ func TestWatchBlocks_CloseStopsPromptlyAgainstUnresponsivePeer(t *testing.T) {
 				"completed the handshake and then never replied to GetCurrentTip",
 		)
 	}
+	testutil.RequireReceive(t, serverDone, 5*time.Second,
+		"the stopped server must drain its FindIntersect callback")
 }
 
 // TestWatchBlocks_RetriesOnUnreachableAddr covers the actual retry

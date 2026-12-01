@@ -23,7 +23,9 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/mempool"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -44,6 +46,9 @@ const (
 )
 
 var (
+	errTxsubmissionMempoolUnavailable = errors.New(
+		"tx-submission: mempool unavailable",
+	)
 	errTxsubmissionAdmissionRetriesExhausted = errors.New(
 		"txsubmission admission retries exhausted",
 	)
@@ -458,6 +463,12 @@ func (o *Ouroboros) txsubmissionServerInit(
 		validationCtx, cancelValidation := context.WithCancel(context.Background())
 		defer cancelValidation()
 		validationCtx = mempool.WithPeerSubmission(validationCtx)
+		var session uint64
+		if tracing.Complete() {
+			session = tracing.ProtocolSession(ctx.Context())
+		}
+		var admissionGroup *tracing.AdmissionGroup
+		defer func() { admissionGroup.Finish() }()
 		go func() {
 			select {
 			case <-connDone:
@@ -627,8 +638,14 @@ func (o *Ouroboros) txsubmissionServerInit(
 					requestTxIds = append(requestTxIds, requestedTx.TxId)
 				}
 				// Request TX content for TxIds from above
+				replyID, replyObservation := beginTxReply(
+					session,
+					ctx.ConnectionId,
+					requestTxIds,
+				)
 				txs, err := ctx.Server.RequestTxs(requestTxIds)
 				if err != nil {
+					endTxReply(replyObservation, len(txs), 0, "transport", err)
 					o.config.Logger.Error(
 						fmt.Sprintf(
 							"failed to get Txs: %s",
@@ -645,6 +662,17 @@ func (o *Ouroboros) txsubmissionServerInit(
 					requestedTxs,
 					txs,
 					o.decodeTxsubmissionTx,
+				)
+				replyOutcome := "validated"
+				if err != nil {
+					replyOutcome = "invalid"
+				}
+				endTxReply(
+					replyObservation,
+					len(txs),
+					len(validatedTxs),
+					replyOutcome,
+					err,
 				)
 				o.recordTxsubmissionReplyOutcome(
 					validatedTxs,
@@ -695,9 +723,30 @@ func (o *Ouroboros) txsubmissionServerInit(
 					continue
 				}
 				consecutiveReplyMismatches = 0
+				if tracing.Complete() && len(validatedTxs) > 0 {
+					hashes := make([]string, len(validatedTxs))
+					for i, tx := range validatedTxs {
+						hashes[i] = tx.tx.Hash().String()
+					}
+					admissionGroup = tracing.BeginAdmissionGroup(
+						"tx-submission",
+						ctx.ConnectionId.String(),
+						session,
+						replyID,
+						hashes,
+					)
+				}
 				for _, validatedTx := range validatedTxs {
 					txBody := validatedTx.body
 					tx := validatedTx.tx
+					submissionCtx := validationCtx
+					var submission *tracing.AdmissionSubmission
+					if admissionGroup != nil {
+						submissionCtx, submission = admissionGroup.Submission(
+							validationCtx,
+							tx.Hash().String(),
+						)
+					}
 					o.config.Logger.Debug(
 						"received tx",
 						"tx_hash", tx.Hash(),
@@ -727,10 +776,12 @@ func (o *Ouroboros) txsubmissionServerInit(
 					for {
 						err = retryTxsubmissionAdmission(
 							func() error {
-								return o.mempool.AddTransaction(
-									validationCtx,
-									uint(txBody.EraId),
-									txBody.TxBody,
+								return o.admitObservedTx(
+									submissionCtx,
+									sdkchain.NewPayload(
+										sdkchain.TxView{Type: uint(txBody.EraId)},
+										txBody.TxBody,
+									),
 								)
 							},
 							waitForHeadroom,
@@ -790,6 +841,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 							return
 						}
 					}
+					finishTxAdmission(submission, err)
 					if permanentlyRejected {
 						continue
 					}
@@ -836,12 +888,21 @@ func (o *Ouroboros) txsubmissionServerInit(
 						continue
 					}
 				}
+				admissionGroup.Finish()
+				admissionGroup = nil
 			}
 		}
 	}()
 	return nil
 }
 
+// txsubmissionClientRequestTxIds answers a peer's RequestTxIds from the
+// connection's mempool consumer. A blocking request waits for a transaction.
+// When that wait is released without one (shutdown stopping the mempool, or
+// connection cleanup cancelling the consumer), or the consumer is already
+// gone, it returns ErrStopServerProcess so the client answers with MsgDone:
+// the protocol forbids an empty reply to a blocking request. The metric for
+// this callback records that stop as a success, not an error.
 func (o *Ouroboros) txsubmissionClientRequestTxIds(
 	ctx txsubmission.CallbackContext,
 	blocking bool,
@@ -852,6 +913,13 @@ func (o *Ouroboros) txsubmissionClientRequestTxIds(
 	ret := []txsubmission.TxIdAndSize{}
 	consumer := o.mempool.FindConsumer(connId)
 	if consumer == nil {
+		// The consumer is gone once the connection closes or the mempool
+		// stops. A blocking request is then answered as a stop is: with
+		// MsgDone, since an error here is reported as the connection's
+		// protocol error.
+		if blocking {
+			return nil, txsubmission.ErrStopServerProcess
+		}
 		return nil, fmt.Errorf(
 			"no mempool consumer for connection: %s",
 			connId.String(),
@@ -874,10 +942,23 @@ func (o *Ouroboros) txsubmissionClientRequestTxIds(
 			break
 		}
 		if blocking && len(tmpTxs) == 0 {
-			// Wait until we see a TX
-			tmpTx := consumer.NextTx(true)
+			// Wait until we see a TX, or until the protocol stops: the
+			// connection's close waits for this callback, and the consumer
+			// is only cancelled after that close completes.
+			var stop <-chan struct{}
+			if ctx.Client != nil {
+				if proto := ctx.Client.ProtocolInstance(); proto != nil {
+					stop = proto.StopChan()
+				}
+			}
+			tmpTx := consumer.NextTxUntil(true, stop)
 			if tmpTx == nil {
-				break
+				// The wait ended without a transaction: the protocol, the
+				// connection's consumer or the mempool is stopping. A
+				// blocking request may not be answered with no IDs, and
+				// gOuroboros refuses such a reply as a protocol violation.
+				// The reference ends this wait with MsgDone.
+				return nil, txsubmission.ErrStopServerProcess
 			}
 			tmpTxs = append(tmpTxs, tmpTx)
 		} else {

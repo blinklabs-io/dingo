@@ -16,9 +16,11 @@ package bark
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -45,6 +47,11 @@ const (
 	// eventAckTimeout is how long an acknowledging subscriber may leave a
 	// full send window unacknowledged before its stream is closed.
 	eventAckTimeout = 30 * time.Second
+	// eventStalledConnGrace is how long a send the guard has already ended
+	// may stay blocked before the guard closes its connection as well.
+	// It applies only to a stream that has lagged out of the ring or is
+	// being closed for shutdown.
+	eventStalledConnGrace = time.Second
 )
 
 // eventHub turns the node's EventBus traffic into the Event Service's
@@ -74,6 +81,12 @@ type eventHub struct {
 	active  int
 	perHost map[string]int
 	ackIDs  map[string]struct{}
+	// joinedAt holds the head position handed to each acknowledging
+	// subscriber that joined without a cursor, until it acknowledges an
+	// event. Its client learns that position only from the ready response;
+	// if the stream drops before the client reads it, the reconnect again
+	// carries no cursor and must resume here rather than at the new head.
+	joinedAt map[string]uint64
 }
 
 type busSubscription struct {
@@ -104,11 +117,12 @@ func newEventHub(cfg BarkConfig) *eventHub {
 		maxPerHost: maxPerHost,
 		// A send window of half the ring leaves the other half for
 		// events arriving while the client catches up on acks.
-		window:  max(uint64(size/2), 1),
-		ring:    make([]*eventv1alpha1.Event, size),
-		wake:    make(chan struct{}),
-		perHost: make(map[string]int),
-		ackIDs:  make(map[string]struct{}),
+		window:   max(uint64(size/2), 1),
+		ring:     make([]*eventv1alpha1.Event, size),
+		wake:     make(chan struct{}),
+		perHost:  make(map[string]int),
+		ackIDs:   make(map[string]struct{}),
+		joinedAt: make(map[string]uint64),
 	}
 }
 
@@ -173,6 +187,7 @@ func (h *eventHub) append(ev *eventv1alpha1.Event) {
 func (h *eventHub) appendLocked(ev *eventv1alpha1.Event) {
 	h.last++
 	ev.Sequence = h.last
+	ev.RunId = h.idPrefix
 	if ev.GetId() == "" {
 		ev.Id = h.idPrefix + "-" + strconv.FormatUint(h.last, 10)
 	}
@@ -185,13 +200,6 @@ func (h *eventHub) appendLocked(ev *eventv1alpha1.Event) {
 	h.ring[(h.last-1)%uint64(len(h.ring))] = ev
 	close(h.wake)
 	h.wake = make(chan struct{})
-}
-
-// position returns the sequence of the newest event.
-func (h *eventHub) position() uint64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.last
 }
 
 // oldestLocked returns the lowest sequence still in the ring.
@@ -297,6 +305,33 @@ func (h *eventHub) claimSubscriberID(id string) (release func(), ok bool) {
 		delete(h.ackIDs, id)
 		h.mu.Unlock()
 	}, true
+}
+
+// joinPositionLocked returns where a subscriber joining without a cursor
+// starts: the position recorded when this id last joined, while that position
+// is still buffered, otherwise the current head. Recorded positions that have
+// left the ring are dropped, which keeps the map to ids whose start is still
+// servable. Callers hold h.mu.
+func (h *eventHub) joinPositionLocked(id string, head, oldest uint64) uint64 {
+	for other, pos := range h.joinedAt {
+		if pos < head && pos+1 < oldest {
+			delete(h.joinedAt, other)
+		}
+	}
+	pos, ok := h.joinedAt[id]
+	if !ok {
+		pos = head
+		h.joinedAt[id] = pos
+	}
+	return pos
+}
+
+// forgetJoinPosition drops the recorded join position once the subscriber has
+// acknowledged an event: from then on its client resumes with its own cursor.
+func (h *eventHub) forgetJoinPosition(id string) {
+	h.mu.Lock()
+	delete(h.joinedAt, id)
+	h.mu.Unlock()
 }
 
 // eventServiceHandler implements the EventService on top of eventHub.
@@ -433,14 +468,21 @@ func (s *eventServiceHandler) SubscribeWithAck(
 	defer releaseID()
 
 	cursor := start.GetLastAckedSequence()
-	head := s.hub.position()
-	if cursor == 0 {
-		cursor = head
-	}
+	previousRun := start.GetLastAckedRunId()
 	s.hub.mu.Lock()
+	head := s.hub.last
 	oldest := s.hub.oldestLocked()
+	runID := s.hub.idPrefix
+	restarted := previousRun != "" && previousRun != runID
+	joined := !restarted && previousRun == "" && cursor == 0
+	if restarted {
+		cursor = oldest - 1
+	} else if joined {
+		cursor = s.hub.joinPositionLocked(id, head, oldest)
+	}
 	s.hub.mu.Unlock()
-	if cursor > head || (cursor < head && cursor+1 < oldest) {
+	if !restarted &&
+		(cursor > head || (cursor < head && cursor+1 < oldest)) {
 		return connect.NewError(
 			connect.CodeOutOfRange,
 			fmt.Errorf(
@@ -454,6 +496,16 @@ func (s *eventServiceHandler) SubscribeWithAck(
 	)
 	log.Info("event subscription opened", "resume_from", cursor)
 	defer log.Info("event subscription closed")
+	if start.GetAcceptReady() {
+		if err := stream.Send(&eventv1alpha1.SubscribeWithAckResponse{
+			Ready: &eventv1alpha1.SubscribeWithAckReady{
+				RunId:              runID,
+				ResumeFromSequence: cursor,
+			},
+		}); err != nil {
+			return err
+		}
+	}
 
 	var win ackWindow
 	ackCh := make(chan struct{}, 1)
@@ -484,6 +536,10 @@ func (s *eventServiceHandler) SubscribeWithAck(
 				return
 			}
 			win.ack(seq)
+			if joined {
+				joined = false
+				s.hub.forgetJoinPosition(id)
+			}
 			select {
 			case ackCh <- struct{}{}:
 			default:
@@ -569,6 +625,14 @@ func errEventServiceClosing() error {
 
 type responseControllerKey struct{}
 
+type eventConnKey struct{}
+
+// eventConnContext is the http.Server ConnContext that gives each request
+// its connection, which sendGuard needs when the connection itself is stuck.
+func eventConnContext(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, eventConnKey{}, c)
+}
+
 // newEventServiceHTTPHandler mounts the Event Service with each call's
 // http.ResponseController in its context, which sendGuard needs to end a
 // blocked send.
@@ -603,6 +667,9 @@ const (
 type sendGuard struct {
 	hub *eventHub
 	rc  *http.ResponseController
+	// conn is the stream's connection, nil when the server does not record
+	// it.
+	conn net.Conn
 	// mu binds the watcher's lag check and expiry to one batch: the handler
 	// cannot move to the next batch between them.
 	mu sync.Mutex
@@ -621,6 +688,7 @@ type sendGuard struct {
 func (h *eventHub) guardSends(ctx context.Context) *sendGuard {
 	g := &sendGuard{hub: h, done: make(chan struct{})}
 	g.rc, _ = ctx.Value(responseControllerKey{}).(*http.ResponseController)
+	g.conn, _ = ctx.Value(eventConnKey{}).(net.Conn)
 	if g.rc != nil {
 		g.exited = make(chan struct{})
 		go g.watch(ctx)
@@ -639,17 +707,21 @@ func (g *sendGuard) stop() {
 
 // begin marks the batch ending at cursor as in flight. It is stored before
 // the checks below, and the watcher reads it after observing a change, so a
-// lag or close is seen by at least one of them.
+// lag or close is seen by at least one of them. When a check fails no Send
+// follows, so the mark is cleared: the watcher must not end the stream or
+// close the connection for a batch that was never sent.
 func (g *sendGuard) begin(cursor uint64, lagErr func() error) error {
 	g.mu.Lock()
 	g.sending = cursor + 1
 	g.mu.Unlock()
 	select {
 	case <-g.hub.closed:
+		g.end()
 		return errEventServiceClosing()
 	default:
 	}
 	if g.hub.lagged(cursor) {
+		g.end()
 		return lagErr()
 	}
 	return nil
@@ -663,6 +735,8 @@ func (g *sendGuard) end() {
 
 // sendError maps a failed Send to the reason the guard ended it, if any.
 func (g *sendGuard) sendError(err error, lagErr func() error) error {
+	// Send has returned, so the watcher must not close the connection.
+	g.end()
 	switch g.expired.Load() {
 	case sendExpiredLagged:
 		return lagErr()
@@ -674,6 +748,43 @@ func (g *sendGuard) sendError(err error, lagErr func() error) error {
 
 func (g *sendGuard) watch(ctx context.Context) {
 	defer close(g.exited)
+	if !g.watchSends(ctx) || g.conn == nil {
+		return
+	}
+	// The stream reset that ends the send is a frame queued behind the
+	// connection's pending write. A client that has stopped reading the
+	// connection itself, such as a stopped process, never lets that write
+	// finish, so the send stays blocked and the connection must be closed
+	// too. That ends any other call on it, none of which can progress while
+	// the connection is stuck.
+	timer := time.NewTimer(eventStalledConnGrace)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		g.mu.Lock()
+		if g.sending != 0 {
+			_ = transportConn(g.conn).Close()
+		}
+		g.mu.Unlock()
+	case <-g.done:
+	case <-ctx.Done():
+	}
+}
+
+// transportConn returns the connection under TLS. Closing a TLS connection
+// first writes close_notify under its own five-second write deadline, which a
+// client that has stopped reading holds for all of it; closing the transport
+// fails that write at once.
+func transportConn(c net.Conn) net.Conn {
+	if tc, ok := c.(*tls.Conn); ok {
+		return tc.NetConn()
+	}
+	return c
+}
+
+// watchSends expires the write of a batch that lags out of the ring or is in
+// flight when the hub closes, and reports whether it did.
+func (g *sendGuard) watchSends(ctx context.Context) bool {
 	for {
 		g.hub.mu.Lock()
 		wake := g.hub.wake
@@ -681,17 +792,19 @@ func (g *sendGuard) watch(ctx context.Context) {
 		if g.expireIf(sendExpiredLagged, func(s uint64) bool {
 			return g.hub.lagged(s - 1)
 		}) {
-			return
+			return true
 		}
 		select {
 		case <-wake:
 		case <-g.hub.closed:
-			g.expireIf(sendExpiredClosing, func(uint64) bool { return true })
-			return
+			return g.expireIf(
+				sendExpiredClosing,
+				func(uint64) bool { return true },
+			)
 		case <-g.done:
-			return
+			return false
 		case <-ctx.Done():
-			return
+			return false
 		}
 	}
 }
@@ -778,8 +891,11 @@ func (s *eventServiceHandler) validatePublished(
 	info, ok := eventtype.Lookup(ev.GetEventType())
 	if !ok {
 		return &eventv1alpha1.PublishFailure{
-			Code:    eventv1alpha1.PublishFailureCode_PUBLISH_FAILURE_CODE_UNKNOWN_EVENT_TYPE,
-			Message: fmt.Sprintf("event type %q is not registered", ev.GetEventType()),
+			Code: eventv1alpha1.PublishFailureCode_PUBLISH_FAILURE_CODE_UNKNOWN_EVENT_TYPE,
+			Message: fmt.Sprintf(
+				"event type %q is not registered",
+				ev.GetEventType(),
+			),
 		}
 	}
 	if ev.GetOriginNodeId() == "" || ev.GetOriginNodeId() == s.hub.nodeID {
@@ -789,7 +905,8 @@ func (s *eventServiceHandler) validatePublished(
 		}
 	}
 	if td := ev.GetTypedData(); td != nil {
-		if !info.HasTypedPayload || td.MessageName() != protoreflect.FullName(info.PayloadMessage) {
+		if !info.HasTypedPayload ||
+			td.MessageName() != protoreflect.FullName(info.PayloadMessage) {
 			return &eventv1alpha1.PublishFailure{
 				Code:    eventv1alpha1.PublishFailureCode_PUBLISH_FAILURE_CODE_INVALID_EVENT,
 				Message: "typed_data does not match the event type's payload",
@@ -881,7 +998,10 @@ func (s *eventServiceHandler) GetEventSchema(
 	if !ok {
 		return nil, connect.NewError(
 			connect.CodeNotFound,
-			fmt.Errorf("event type %q is not registered", req.Msg.GetEventType()),
+			fmt.Errorf(
+				"event type %q is not registered",
+				req.Msg.GetEventType(),
+			),
 		)
 	}
 	resp := &eventv1alpha1.GetEventSchemaResponse{Info: infoToProto(info)}

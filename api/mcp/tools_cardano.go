@@ -261,7 +261,7 @@ func registerCardanoTools(
 			queries := []struct{ sql, source string }{
 				{"SELECT slot, hash, block_number FROM tip ORDER BY id DESC LIMIT 1", "metadata_tip"},
 				{"SELECT slot, hash, height FROM blocks ORDER BY slot DESC LIMIT 1", "metadata_blocks"},
-				{"SELECT slot, block_hash, 0 FROM applied_transaction ORDER BY slot DESC LIMIT 1", "metadata_transaction"},
+				{"SELECT a.slot, b.hash, 0 FROM applied_transaction a LEFT JOIN block_identity b ON b.id = a.block_id ORDER BY a.slot DESC LIMIT 1", "metadata_transaction"},
 			}
 			for _, query := range queries {
 				err := db.QueryRowContext(qCtx, query.sql).Scan(&slot, &rawHash, &blockHeight)
@@ -394,12 +394,25 @@ func registerCardanoTools(
 				}
 			}
 		} else {
-			if !bySlot {
-				where = "block_hash = ? OR block_hash = ?"
+			// Dingo's applied_transaction names its block through
+			// block_identity; the db-sync style tx table keeps a block_hash
+			// column.
+			sources := []struct{ from, where, hash string }{
+				{
+					"applied_transaction a JOIN block_identity b ON b.id = a.block_id",
+					"a.slot = ?", "b.hash",
+				},
+				{"tx", "slot = ?", "block_hash"},
 			}
-			for _, table := range []string{"applied_transaction", "tx"} {
+			for i := range sources {
+				if !bySlot {
+					sources[i].where = sources[i].hash + " = ? OR " +
+						sources[i].hash + " = ?"
+				}
+			}
+			for _, source := range sources {
 				// HAVING avoids scanning NULL aggregates when no transaction matches.
-				ok, err := scan("SELECT count(*), coalesce(sum(fee), 0), min(slot), min(block_hash) FROM "+table+" WHERE "+where+" HAVING count(*) > 0", &txCount, &totalFees, &slot, &rawHash)
+				ok, err := scan("SELECT count(*), coalesce(sum(fee), 0), min(slot), min("+source.hash+") FROM "+source.from+" WHERE "+source.where+" HAVING count(*) > 0", &txCount, &totalFees, &slot, &rawHash)
 				if err != nil {
 					return nil, nil, fmt.Errorf("read block transactions: %w", err)
 				}
@@ -976,10 +989,10 @@ func registerCardanoTools(
 		var epochNum, blockCount int
 		var rawNonce []byte
 		var blocksNote string
-		if stateDB != nil {
+		readLedger := func() error {
 			read, err := epochSummaryFromLedger(qCtx, stateDB, input.Epoch)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			epochNum, rawNonce, blockCount = read.epoch, read.nonce, read.blockCount
 			blocksNote = retainedWindowNote
@@ -988,41 +1001,77 @@ func registerCardanoTools(
 					qCtx, read.startSlot, read.startSlot+read.length-1,
 				)
 				if err != nil {
-					return nil, nil, fmt.Errorf("count epoch blocks: %w", err)
+					return fmt.Errorf("count epoch blocks: %w", err)
 				}
 				blocksNote = ""
 			}
+			return nil
+		}
+		if db == nil {
+			if err := readLedger(); err != nil {
+				return nil, nil, err
+			}
 		} else {
+			found := true
 			if input.Epoch != nil {
 				epochNum = *input.Epoch
 				if epochNum < 0 {
 					return nil, nil, errors.New("epoch must be nonnegative")
 				}
-			} else if err := db.QueryRowContext(qCtx, "SELECT max(epoch_id) FROM epoch").Scan(&epochNum); err != nil {
-				return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+			} else if stateDB == nil {
+				if err := db.QueryRowContext(
+					qCtx, "SELECT max(epoch_id) FROM epoch",
+				).Scan(&epochNum); err != nil {
+					return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+				}
+			} else {
+				var latest sql.NullInt64
+				if err := db.QueryRowContext(
+					qCtx, "SELECT max(epoch_id) FROM epoch",
+				).Scan(&latest); err != nil {
+					return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+				}
+				found = latest.Valid
+				if found {
+					epochNum = int(latest.Int64)
+				}
 			}
 			var startSlot, length uint64
-			err := db.QueryRowContext(qCtx, "SELECT nonce, start_slot, length_in_slots FROM epoch WHERE epoch_id = ?", epochNum).
-				Scan(&rawNonce, &startSlot, &length)
-			if err != nil {
-				return nil, nil, fmt.Errorf("read epoch boundaries: %w", err)
+			if found {
+				err := db.QueryRowContext(qCtx, "SELECT nonce, start_slot, length_in_slots FROM epoch WHERE epoch_id = ?", epochNum).
+					Scan(&rawNonce, &startSlot, &length)
+				if errors.Is(err, sql.ErrNoRows) {
+					found = false
+				} else if err != nil {
+					return nil, nil, fmt.Errorf("read epoch boundaries: %w", err)
+				}
 			}
-			var summaryNonce []byte
-			err = db.QueryRowContext(qCtx, "SELECT epoch_nonce FROM epoch_summary WHERE epoch = ?", epochNum).
-				Scan(&summaryNonce)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, nil, fmt.Errorf("read epoch summary: %w", err)
-			}
-			if len(summaryNonce) > 0 {
-				rawNonce = summaryNonce
-			}
-			if length == 0 || startSlot > ^uint64(0)-length {
-				return nil, nil, errors.New("invalid epoch boundaries")
-			}
-			err = db.QueryRowContext(qCtx, "SELECT count(*) FROM block_nonce WHERE slot >= ? AND slot < ?", startSlot, startSlot+length).
-				Scan(&blockCount)
-			if err != nil {
-				return nil, nil, fmt.Errorf("count recorded epoch blocks: %w", err)
+			if !found && stateDB != nil {
+				if err := readLedger(); err != nil {
+					return nil, nil, err
+				}
+			} else if !found {
+				return nil, nil, fmt.Errorf(
+					"read epoch boundaries: %w", sql.ErrNoRows,
+				)
+			} else {
+				var summaryNonce []byte
+				err := db.QueryRowContext(qCtx, "SELECT epoch_nonce FROM epoch_summary WHERE epoch = ?", epochNum).
+					Scan(&summaryNonce)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, nil, fmt.Errorf("read epoch summary: %w", err)
+				}
+				if len(summaryNonce) > 0 {
+					rawNonce = summaryNonce
+				}
+				if length == 0 || startSlot > ^uint64(0)-length {
+					return nil, nil, errors.New("invalid epoch boundaries")
+				}
+				err = db.QueryRowContext(qCtx, "SELECT count(*) FROM block_nonce WHERE slot >= ? AND slot < ?", startSlot, startSlot+length).
+					Scan(&blockCount)
+				if err != nil {
+					return nil, nil, fmt.Errorf("count recorded epoch blocks: %w", err)
+				}
 			}
 		}
 		nonceHex := "unknown / not recorded"
@@ -1108,6 +1157,15 @@ func registerCardanoTools(
 		err = db.QueryRowContext(qCtx, "SELECT raw_datum, added_slot FROM datum WHERE hash = ? LIMIT 1", hashBytes).
 			Scan(&rawDatum, &addedSlot)
 		if err == nil {
+			rawDatum, err = limits.payloadColumn(rawDatum)
+			if err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{
+						Text: fmt.Sprintf("Error: cannot read the datum: %v", err),
+					}},
+				}, nil, nil
+			}
 			slotStr := "unknown"
 			if addedSlot.Valid {
 				slotStr = strconv.FormatInt(addedSlot.Int64, 10)
@@ -1154,6 +1212,15 @@ func registerCardanoTools(
 		err = db.QueryRowContext(qCtx, "SELECT content, created_slot, type FROM script WHERE hash = ? LIMIT 1", hashBytes).
 			Scan(&content, &createdSlot, &scriptType)
 		if err == nil {
+			content, err = limits.payloadColumn(content)
+			if err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{
+						Text: fmt.Sprintf("Error: cannot read the script: %v", err),
+					}},
+				}, nil, nil
+			}
 			slotStr := "unknown"
 			if createdSlot.Valid {
 				slotStr = strconv.FormatInt(createdSlot.Int64, 10)
@@ -1280,7 +1347,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0
+				 WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{
@@ -1295,7 +1362,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND u.deleted_slot = 0
+				 WHERE i.policy_id = ? AND h.deleted_slot = 0
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{policyBytes, limit, offset}
@@ -1489,22 +1556,20 @@ func registerCardanoTools(
 		var circQuery string
 		var circArgs []any
 		if len(rawName) > 0 {
-			circQuery = `SELECT h.amount, u.id
+			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 JOIN utxo u ON h.utxo_id = u.id
-						 WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0 LIMIT ?`
 			circArgs = []any{
 				policyBytes,
 				rawName,
 				limits.assetScanLimit(),
 			}
 		} else {
-			circQuery = `SELECT h.amount, u.id
+			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 JOIN utxo u ON h.utxo_id = u.id
-						 WHERE i.policy_id = ? AND u.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND h.deleted_slot = 0 LIMIT ?`
 			circArgs = []any{policyBytes, limits.assetScanLimit()}
 		}
 		if err := func() error {

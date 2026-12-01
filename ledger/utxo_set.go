@@ -84,9 +84,6 @@ type LedgerChanges struct {
 	DReps     []DRepChange
 	DRepLinks []DRepLinkChange
 	Dormancy  []DormancyChange
-	// DRepHistory are the history rows the commit's DRep changes recorded, in
-	// order.
-	DRepHistory []DRepHistoryChange
 	// Pools are the commit's pool state changes, in order.
 	Pools []PoolChange
 	// PoolEvents are the pool registration and retirement certificates the
@@ -183,33 +180,6 @@ type DRepLinkChange struct {
 	Live  bool
 }
 
-// DRepHistoryKind is what a DRepHistoryChange records.
-type DRepHistoryKind uint8
-
-// The DRep history kinds, the rows of the metadata store's
-// drep_expiry_history, drep_dormancy_history, drep_expiry_epoch_event and
-// account_drep_clear tables.
-const (
-	DRepHistoryExpiry DRepHistoryKind = iota
-	DRepHistoryDormancy
-	DRepHistoryEvent
-	DRepHistoryClear
-)
-
-// DRepHistoryChange is a DRep history row recorded at Slot. Tag and Key name
-// the DRep of an expiry row and the account of a clear; Activity and Expiry
-// are an expiry row's epochs; Previous is the dormancy counter a dormancy
-// row records.
-type DRepHistoryChange struct {
-	Kind     DRepHistoryKind
-	Slot     uint64
-	Tag      uint8
-	Key      []byte
-	Activity uint64
-	Expiry   uint64
-	Previous uint64
-}
-
 // DormancyChange sets the DRep dormancy counter at Slot.
 type DormancyChange struct {
 	Slot   uint64
@@ -227,9 +197,6 @@ type RewardRecord struct {
 	Amount uint64
 	// PostSnapshot marks a credit a boundary applied after its SNAP point.
 	PostSnapshot bool
-	// Seq orders the records the set holds by when it wrote them. The set
-	// assigns it; it is zero on a record being staged.
-	Seq uint64
 }
 
 // AccountChange is an account as the change at Slot leaves it.
@@ -315,6 +282,15 @@ type utxoSetBatch struct {
 	// changes apply.
 	rollbackTo *ocommon.Point
 	changes    []UtxoEvent
+	// validationOnly keeps speculative fork validation from stopping the
+	// live set when its private overlay cannot be prepared.
+	validationOnly bool
+	// consensus is the consensus view of the fork candidate a validation-only
+	// batch stages. The live view does not hold an epoch the candidate opens
+	// or its parameters, so every rule that reads the epoch cache, epoch or
+	// parameters while txn validates reads this one.
+	consensus     *consensusSnapshot
+	validationErr error
 	// nonces are the block nonces txn wrote, and pruneNoncesBefore the
 	// slot its nonce prune reached, for a set that keeps nonces.
 	nonces            []models.BlockNonce
@@ -335,7 +311,6 @@ type utxoSetBatch struct {
 	dreps         []DRepChange
 	drepLinks     []DRepLinkChange
 	dormancy      []DormancyChange
-	drepHistory   []DRepHistoryChange
 	pools         []PoolChange
 	poolEvents    []PoolEventChange
 	stakeEvents   []StakeEventChange
@@ -382,7 +357,7 @@ func (b *utxoSetBatch) hasWrites() bool {
 		len(b.pparams) > 0 || len(b.accounts) > 0 ||
 		len(b.rewardRecords) > 0 || len(b.dreps) > 0 ||
 		len(b.drepLinks) > 0 || len(b.dormancy) > 0 ||
-		len(b.drepHistory) > 0 || len(b.pools) > 0 || len(b.poolEvents) > 0 ||
+		len(b.pools) > 0 || len(b.poolEvents) > 0 ||
 		len(b.stakeEvents) > 0 || len(b.delegations) > 0 ||
 		len(b.drepDeposits) > 0 ||
 		len(b.genesisDelegs) > 0 || len(b.mirCerts) > 0 ||
@@ -455,6 +430,9 @@ func (ls *LedgerState) stageUtxoSet(
 	})
 	if r, readable := ls.config.UtxoSet.(UtxoSetReader); readable {
 		if err := ls.stageUtxoOverlay(r, txn, batch, changes); err != nil {
+			if ls.recordValidationFailure(txn, err) {
+				return
+			}
 			slot := uint64(0)
 			if tip != nil {
 				slot = tip.Slot
@@ -688,6 +666,7 @@ func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) *UtxoEvent {
 // applyUtxoSetLocked is applyUtxoSet under utxoSetApplyMu. It returns the
 // change a rollback made, for publishing once the lock is released.
 func (ls *LedgerState) applyUtxoSetLocked(batch *utxoSetBatch) *UtxoEvent {
+	ls.utxoSetApplies.Add(1)
 	w := ls.config.UtxoSet
 	if w == nil || ls.utxoSetFailed.Load() {
 		return nil
@@ -738,7 +717,6 @@ func (ls *LedgerState) applyUtxoSetLocked(batch *utxoSetBatch) *UtxoEvent {
 			DReps:               batch.dreps,
 			DRepLinks:           batch.drepLinks,
 			Dormancy:            batch.dormancy,
-			DRepHistory:         batch.drepHistory,
 			Pools:               batch.pools,
 			PoolEvents:          batch.poolEvents,
 			StakeEvents:         batch.stakeEvents,
@@ -1174,6 +1152,9 @@ func (ls *LedgerState) stageUtxoSetRollback(
 		return
 	}
 	if err := ls.stageUtxoSetRollbackChecked(txn, point); err != nil {
+		if ls.recordValidationFailure(txn, err) {
+			return
+		}
 		ls.failUtxoSet(
 			point.Slot,
 			"live UTxO set rollback preview failed; it stops following the ledger until startup resumes it",
@@ -1212,6 +1193,90 @@ func (ls *LedgerState) stageUtxoSetRollbackChecked(
 		err = ls.stageUtxoOverlay(r, txn, b, []UtxoEvent{preview})
 	}
 	return err
+}
+
+// stageUtxoSetRollbackForValidation prepares a rollback overlay that is
+// discarded with txn. A preview failure rejects the candidate without
+// changing the live set's failure state.
+func (ls *LedgerState) stageUtxoSetRollbackForValidation(
+	txn ledgerdb.Txn,
+	point ocommon.Point,
+) error {
+	ls.utxoSetBatchForTxn(txn, func(b *utxoSetBatch) {
+		b.validationOnly = true
+	})
+	ls.stageUtxoSetRollback(txn, point)
+	return ls.utxoSetValidationError(txn)
+}
+
+// setForkValidationConsensus gives txn's validation-only batch the consensus
+// view of the fork candidate it validates.
+func (ls *LedgerState) setForkValidationConsensus(
+	txn ledgerdb.Txn,
+	snapshot *consensusSnapshot,
+) {
+	ls.utxoSetBatchForTxn(txn, func(b *utxoSetBatch) {
+		b.consensus = snapshot
+	})
+}
+
+// forkValidationConsensus returns the consensus view of the fork candidate
+// txn validates, nil when txn is not a fork validation.
+func (ls *LedgerState) forkValidationConsensus(
+	txn ledgerdb.Txn,
+) *consensusSnapshot {
+	if txn == nil {
+		return nil
+	}
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	if batch := ls.utxoSetBatches[txn]; batch != nil && batch.validationOnly {
+		return batch.consensus
+	}
+	return nil
+}
+
+// stagingEpoch is the epoch txn stages against: the candidate's while txn
+// validates a fork candidate, the live one otherwise.
+func (ls *LedgerState) stagingEpoch(txn ledgerdb.Txn) uint64 {
+	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+		return snapshot.currentEpoch.EpochId
+	}
+	ls.RLock()
+	defer ls.RUnlock()
+	return ls.currentEpoch.EpochId
+}
+
+// recordValidationFailure keeps err on txn's batch and reports true when txn
+// only validates a fork candidate. Its staging is discarded with txn, so a
+// failure rejects the candidate and must not stop the live set.
+func (ls *LedgerState) recordValidationFailure(
+	txn ledgerdb.Txn,
+	err error,
+) bool {
+	if txn == nil {
+		return false
+	}
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	batch := ls.utxoSetBatches[txn]
+	if batch == nil || !batch.validationOnly {
+		return false
+	}
+	if batch.validationErr == nil {
+		batch.validationErr = err
+	}
+	return true
+}
+
+func (ls *LedgerState) utxoSetValidationError(txn ledgerdb.Txn) error {
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	batch := ls.utxoSetBatches[txn]
+	if batch == nil {
+		return nil
+	}
+	return batch.validationErr
 }
 
 // LiveUtxoStake implements types.LiveUtxoSource: the lovelace in live
@@ -1382,30 +1447,6 @@ func (ls *LedgerState) iterateLiveUtxos(
 		}
 	}
 	return nil
-}
-
-// liveUtxoLovelace is the lovelace in every live output as txn sees the UTxO
-// set.
-func (ls *LedgerState) liveUtxoLovelace(
-	txn ledgerdb.Txn,
-) (uint64, error) {
-	var total uint64
-	err := ls.iterateLiveUtxos(txn, func(u *models.Utxo) error {
-		out, err := u.Decode()
-		if err != nil {
-			return fmt.Errorf("decode utxo %x#%d: %w", u.TxId, u.OutputIdx, err)
-		}
-		amount, err := models.CheckedUint64FromBigInt(out.Amount())
-		if err != nil {
-			return err
-		}
-		if total > ^uint64(0)-amount {
-			return errors.New("live UTxO lovelace overflows uint64")
-		}
-		total += amount
-		return nil
-	})
-	return total, err
 }
 
 // utxoIncludingSpent resolves txID#index whether or not it is still live,

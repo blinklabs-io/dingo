@@ -328,6 +328,11 @@ func (s *Store) SetUtxoDeletedAtSlot(
 					outputIndex,
 				)
 			}
+			if err := s.syncAssetHoldingsByRef(
+				ctx, db, txID, outputIndex,
+			); err != nil {
+				return err
+			}
 			refs, err := queryUtxoStakeRefs(
 				ctx,
 				db,
@@ -421,6 +426,13 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 			if err != nil {
 				return err
 			}
+			if err := s.clearAssetHoldingsSpentWhere(
+				ctx, db,
+				"u.deleted_slot > ? AND u.deleted_slot > 0",
+				slotValue,
+			); err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(
 				ctx,
 				utxoUnspendAfterSlotQuery,
@@ -480,6 +492,9 @@ func (s *Store) MarkUtxosDeletedAtSlot(
 				); err != nil {
 					return err
 				}
+			}
+			if err := s.syncAssetHoldingsByIDs(ctx, db, rowIDs); err != nil {
+				return err
 			}
 			return s.refreshRewardLiveStakeRefs(ctx, db, stakeRefs, atSlot)
 		},
@@ -1021,7 +1036,11 @@ func (s *Store) hydrateImportedUtxo(
 			ctx, db,
 			u.hydrate,
 			u.bindRef(
-				[]any{addedSlot, nullableUint(utxo.CollateralReturnForTxID)},
+				[]any{
+					addedSlot,
+					nullableUint(utxo.CollateralReturnForTxID),
+					addedSlot,
+				},
 				utxo.TxId, utxo.OutputIdx,
 			)...,
 		); err != nil {
@@ -1061,6 +1080,11 @@ func (s *Store) hydrateImportedUtxo(
 				"clear stale spend on re-imported live UTxO: %w",
 				err,
 			)
+		}
+		if err := s.syncAssetHoldingsByRef(
+			ctx, db, utxo.TxId, utxo.OutputIdx,
+		); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2231,11 +2255,14 @@ func utxoOrderingClauses(
 		if query.MatchAllAddresses {
 			// Nothing else narrows the live UTxO set, so probing the
 			// holdings once per live UTxO costs the same however few hold
-			// the asset. Resolve the asset's holdings first and look the
-			// UTxOs up by primary key.
+			// the asset. Resolve the asset's live holdings first, a range
+			// of the (asset_id, deleted_slot) index that skips every
+			// holding of a spent output, and look the UTxOs up by primary
+			// key.
 			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
 				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
-				"asset_identity i WHERE " + identityFilter + "))"
+				"asset_identity i WHERE " + identityFilter + ")" +
+				" AND h.deleted_slot = 0)"
 		} else {
 			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
 				"JOIN asset_identity i ON i.id = h.asset_id " +
@@ -2496,8 +2523,21 @@ func (s *Store) GetUtxosWithHistory(
 		return nil, err
 	}
 
-	createdSlotExpr := `COALESCE(created_transaction.slot, utxo.added_slot)`
-	createdBlockIndexExpr := `COALESCE(created_transaction.block_index, 0)`
+	// created_slot and created_block_index store COALESCE(producer
+	// application slot, added_slot) and COALESCE(producer block index, 0),
+	// the position this read orders by. idx_utxo_created_position holds that
+	// order, so a creation bound, a page cursor and either direction read an
+	// index range in order and stop at the limit.
+	createdSlotExpr := `utxo.created_slot`
+	createdBlockIndexExpr := `utxo.created_block_index`
+	// Every live row shares deleted_slot = 0, but statistics can rate the
+	// liveness indexes selective; offered one with no address to narrow the
+	// set, SQLite would read the whole live set and sort it instead of
+	// walking the creation-position index.
+	deletedSlotColumn := "utxo.deleted_slot"
+	if query.MatchAllAddresses && s.dialect.Name() == "sqlite" {
+		deletedSlotColumn = "+utxo.deleted_slot"
+	}
 	var afterTxID any
 	predicate := "1 = 1"
 	args := []any{}
@@ -2526,9 +2566,9 @@ func (s *Store) GetUtxosWithHistory(
 	switch query.Status {
 	case models.UtxoHistoryStatusAll:
 	case models.UtxoHistoryStatusUnspent:
-		predicate += " AND utxo.deleted_slot = 0"
+		predicate += " AND " + deletedSlotColumn + " = 0"
 	case models.UtxoHistoryStatusSpent:
-		predicate += " AND utxo.deleted_slot > 0"
+		predicate += " AND " + deletedSlotColumn + " > 0"
 	}
 	if query.FilterByAsset {
 		if len(query.AssetPolicyID) == 0 {
@@ -2593,11 +2633,14 @@ func (s *Store) GetUtxosWithHistory(
 		if err != nil {
 			return nil, err
 		}
-		comparison := ">"
+		comparison, bound := ">", ">="
 		if query.Descending {
-			comparison = "<"
+			comparison, bound = "<", "<="
 		}
+		// The leading slot bound repeats the first term of the keyset
+		// comparison as a plain range, which the index can seek.
 		predicate += `
+ AND ` + createdSlotExpr + ` ` + bound + ` ?
  AND (
      ` + createdSlotExpr + ` ` + comparison + ` ?
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` ` + comparison + ` ?)
@@ -2608,6 +2651,7 @@ func (s *Store) GetUtxosWithHistory(
  )`
 		args = append(
 			args,
+			query.After.Slot,
 			query.After.Slot,
 			query.After.Slot,
 			query.After.BlockIndex,
@@ -2629,8 +2673,8 @@ func (s *Store) GetUtxosWithHistory(
 SELECT ` + utxoRowColumns + `,
        ` + createdSlotExpr + `,
        ` + createdBlockIndexExpr + `,
-       created_transaction.block_hash,
-       spent_transaction.block_hash
+       ` + appliedBlockHashSQL("created_transaction") + `,
+       ` + appliedBlockHashSQL("spent_transaction") + `
 FROM utxo
 LEFT JOIN applied_transaction AS created_transaction
     ON created_transaction.tx_id = utxo.tx_id
@@ -2822,29 +2866,33 @@ SELECT amount FROM utxo
 WHERE payment_script = TRUE AND deleted_slot = 0`))
 }
 
-const liveUtxosByAssetPolicyQuery = `-- name: GetLiveUtxosByAssetPolicy :many
+func liveUtxosByAssetPolicyQuery() string {
+	return `-- name: GetLiveUtxosByAssetPolicy :many
 SELECT ` + utxoRowColumns + `
 FROM utxo
-WHERE utxo.deleted_slot = 0
-  AND utxo.id IN (
+WHERE utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
       JOIN asset_holding h ON h.asset_id = i.id
       WHERE i.policy_id = ?
+        AND h.deleted_slot = 0
   )
 ORDER BY utxo.id`
+}
 
-const liveUtxosByAssetQuery = `-- name: GetLiveUtxosByAsset :many
+func liveUtxosByAssetQuery() string {
+	return `-- name: GetLiveUtxosByAsset :many
 SELECT ` + utxoRowColumns + `
 FROM utxo
-WHERE utxo.deleted_slot = 0
-  AND utxo.id IN (
+WHERE utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
       JOIN asset_holding h ON h.asset_id = i.id
       WHERE i.policy_id = ? AND i.name = ?
+        AND h.deleted_slot = 0
   )
 ORDER BY utxo.id`
+}
 
 func (s *Store) GetUtxosByAssets(
 	policyID []byte,
@@ -2858,11 +2906,11 @@ func (s *Store) GetUtxosByAssets(
 	var ret []models.Utxo
 	if assetName == nil {
 		ret, err = s.queryUtxoModels(
-			ctx, db, liveUtxosByAssetPolicyQuery, policyID,
+			ctx, db, liveUtxosByAssetPolicyQuery(), policyID,
 		)
 	} else {
 		ret, err = s.queryUtxoModels(
-			ctx, db, liveUtxosByAssetQuery, policyID, assetName,
+			ctx, db, liveUtxosByAssetQuery(), policyID, assetName,
 		)
 	}
 	if err != nil {
@@ -2934,33 +2982,6 @@ func fillUtxoAddressOrderByIDs(
 const fillUtxoAddressOrderByTransactionSQL = `-- name: FillUtxoAddressOrderByTransaction :exec
 UPDATE utxo_address` + utxoAddressOrderSet + `
 WHERE utxo_id IN (SELECT id FROM utxo WHERE tx_id = ?)`
-
-// fillUtxoAddressOrderByTransactions is fillUtxoAddressOrderByTransaction for
-// many transactions, in statements of a bounded size.
-func fillUtxoAddressOrderByTransactions(
-	ctx context.Context,
-	db Execer,
-	transactionIDs []int64,
-) error {
-	const chunk = 500
-	for start := 0; start < len(transactionIDs); start += chunk {
-		ids := transactionIDs[start:min(start+chunk, len(transactionIDs))]
-		args := make([]any, len(ids))
-		for i, id := range ids {
-			args[i] = id
-		}
-		if _, err := db.ExecContext(ctx,
-			"-- name: FillUtxoAddressOrderByTransactions :exec\n"+
-				"UPDATE utxo_address"+utxoAddressOrderSet+
-				"\nWHERE utxo_id IN (SELECT id FROM utxo WHERE tx_id IN ("+
-				strings.TrimSuffix(strings.Repeat("?, ", len(ids)), ", ")+"))",
-			args...,
-		); err != nil {
-			return fmt.Errorf("fill UTxO address order: %w", err)
-		}
-	}
-	return nil
-}
 
 func persistUtxoAddress(
 	ctx context.Context,
@@ -3641,6 +3662,9 @@ func (p utxoInsertParams) args() []any {
 		p.PaymentScript,
 		p.AddedSlot,
 		p.DeletedSlot,
+		p.TxID,
+		p.AddedSlot,
+		p.TxID,
 	}
 }
 

@@ -41,6 +41,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
@@ -724,14 +725,6 @@ func (ls *LedgerState) clearDeferredHeaderValidation(point ocommon.Point) {
 	delete(ls.deferredHeaderValidation, headerValidationPointKey(point))
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) consumeDeferredHeaderValidation(
-	point ocommon.Point,
-) bool {
-	_, ok := ls.takeDeferredHeaderValidation(point)
-	return ok
-}
-
 // takeDeferredHeaderValidation removes point's deferred marker and returns the
 // connection that supplied its block.
 func (ls *LedgerState) takeDeferredHeaderValidation(
@@ -750,7 +743,7 @@ func (ls *LedgerState) takeDeferredHeaderValidation(
 
 // evictStaleDeferredHeadersLocked drops deferred-header entries that are
 // provably abandoned. A canonical deferred header is consumed by
-// consumeDeferredHeaderValidation when its block is applied, so an entry still
+// takeDeferredHeaderValidation when its block is applied, so an entry still
 // present once the cursor has passed its slot is on a fork; keeping it forever
 // would pin its epoch's pool_stake_snapshot rows forever.
 //
@@ -836,7 +829,7 @@ func (ls *LedgerState) deletePersistedDeferredMarkers(mapKeys []string) error {
 	// The membership test is taken under the lock, but the lock is released
 	// before the delete, so no durable write is made while holding a mutex
 	// block apply takes inside its transaction
-	// (consumeDeferredHeaderValidation). A point
+	// (takeDeferredHeaderValidation). A point
 	// re-deferred (and re-persisted) between the membership test
 	// and the delete keeps its live pin in the in-memory set for the running
 	// process, so the retention floor still covers it; only its durable marker
@@ -1105,7 +1098,22 @@ func (ls *LedgerState) clearPersistentDeferredHeaderValidation(
 func (ls *LedgerState) deferredHeaderValidationRequired(
 	point ocommon.Point,
 ) (bool, ouroboros.ConnectionId, error) {
-	source, required := ls.takeDeferredHeaderValidation(point)
+	return ls.deferredHeaderValidationRequiredWithMode(point, true)
+}
+
+func (ls *LedgerState) deferredHeaderValidationRequiredWithMode(
+	point ocommon.Point,
+	consume bool,
+) (bool, ouroboros.ConnectionId, error) {
+	var source ouroboros.ConnectionId
+	var required bool
+	if consume {
+		source, required = ls.takeDeferredHeaderValidation(point)
+	} else {
+		ls.deferredHeaderValidationMu.Lock()
+		source, required = ls.deferredHeaderValidation[headerValidationPointKey(point)]
+		ls.deferredHeaderValidationMu.Unlock()
+	}
 	ls.deferredHeaderValidationMu.Lock()
 	belowFloor := point.Slot < ls.deferredHeaderValidationFloor
 	ls.deferredHeaderValidationMu.Unlock()
@@ -1203,7 +1211,16 @@ func (ls *LedgerState) verifyDeferredBlockHeaderState(
 	point ocommon.Point,
 	block gledger.Block,
 ) error {
-	required, source, err := ls.deferredHeaderValidationRequired(point)
+	var required bool
+	var source ouroboros.ConnectionId
+	var err error
+	if forkCandidateValidationFrom(ctx) {
+		required, source, err = ls.deferredHeaderValidationRequiredWithMode(
+			point, false,
+		)
+	} else {
+		required, source, err = ls.deferredHeaderValidationRequired(point)
+	}
 	if err != nil {
 		return err
 	}
@@ -1274,6 +1291,9 @@ func (ls *LedgerState) handleEventBlockfetch(evt event.Event) {
 	}
 	// The hold discarded the batch these events belong to.
 	if ls.NetworkIngestHeld() {
+		return
+	}
+	if ls.handleForkCandidateBlockfetchEventLocked(e) {
 		return
 	}
 	if e.BatchDone {
@@ -1535,6 +1555,10 @@ func (ls *LedgerState) handleConnectionClosedEvent(evt event.Event) {
 	// A close is the terminal ordering barrier for every request on this
 	// connection, including one whose BatchDone was never delivered.
 	ls.releaseAllBlockfetchRequestsLocked(e.ConnectionId)
+	if ls.forkCandidate != nil &&
+		sameConnectionId(ls.forkCandidate.connection, e.ConnectionId) {
+		ls.discardForkCandidateLocked()
+	}
 	if sameConnectionId(ls.selectedBlockfetchConnId, e.ConnectionId) {
 		ls.setSelectedBlockfetchConnId(ouroboros.ConnectionId{})
 	}
@@ -2788,6 +2812,7 @@ func (ls *LedgerState) findPeerForkPath(
 	if history != nil {
 		limit = max(limit, len(history.order))
 	}
+	currentGeneration, contextGeneration := ls.currentHeaderVerificationContext()
 	for depth := 0; depth < limit &&
 		len(prevHash) > 0; depth++ {
 		// Resolve the ancestor by O(1) hash index only: database.BlockByHash
@@ -2846,8 +2871,15 @@ func (ls *LedgerState) findPeerForkPath(
 			// replaying an incomplete candidate path.
 			return nil, nil, nil
 		}
-		if !ls.headerCryptoVerificationGenerationCurrent(
+		// A verdict made earlier in the current consensus context is still
+		// valid: every rollback and applied block publishes a new generation,
+		// including the rollback that this resolution itself performs, so
+		// requiring the exact generation expires the replayed ancestry before
+		// it can be used and re-intersects the peer forever.
+		if !headerVerdictInContext(
 			recordEvent.HeaderCryptoVerificationGeneration,
+			contextGeneration,
+			currentGeneration,
 		) {
 			// A nonzero stamp was issued locally. Its expiration requires
 			// replay, without attributing our snapshot change to the peer.
@@ -4165,6 +4197,7 @@ func (ls *LedgerState) resetChainsyncResyncState(
 	ls.bufferedHeaderEvents = nil
 	ls.bufferedHeaderMutex.Unlock()
 	ls.clearQueuedHeaders()
+	ls.discardForkCandidateLocked()
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
@@ -6513,6 +6546,18 @@ func (ls *LedgerState) queuedHeaderCryptoVerdictCurrent(
 	return ls.headerCryptoVerificationGenerationCurrent(generation)
 }
 
+// refreshHeaderVerdictStamp returns the current verification generation for a
+// verdict stamped earlier in the current consensus context, and stamp
+// otherwise. Tip-only snapshot changes do not alter what header verification
+// checks, so such a verdict is still current.
+func (ls *LedgerState) refreshHeaderVerdictStamp(stamp uint64) uint64 {
+	current, contextGeneration := ls.currentHeaderVerificationContext()
+	if headerVerdictInContext(stamp, contextGeneration, current) {
+		return current
+	}
+	return stamp
+}
+
 // addForkPathHeader re-queues one header of a resolved fork path with its
 // retained producer-authorization generation.
 func (ls *LedgerState) addForkPathHeader(
@@ -6534,7 +6579,9 @@ func (ls *LedgerState) addForkPathHeaderPinned(
 	incomingCryptoVerificationGeneration uint64,
 	incomingGenerationPinned bool,
 ) error {
-	verificationGeneration := forkEvent.HeaderCryptoVerificationGeneration
+	verificationGeneration := ls.refreshHeaderVerdictStamp(
+		forkEvent.HeaderCryptoVerificationGeneration,
+	)
 	if pointMatches(forkEvent.Point, incomingPoint) {
 		verificationGeneration = incomingCryptoVerificationGeneration
 	}
@@ -6569,7 +6616,8 @@ func (ls *LedgerState) addForkPathHeaderPinned(
 // a fresh FindIntersect on that connection rather than repeated mismatch
 // counting.
 //
-// Returns true if the fork was resolved (chain rolled back or a re-sync was
+// Returns true if the fork was handled (headers extended the local tip,
+// fetching and validating a candidate below it started, or a re-sync was
 // requested), false if the common ancestor was not found yet. Unexpected
 // internal failures are returned as errors so callers do not treat them as
 // ordinary header mismatches.
@@ -6803,45 +6851,22 @@ func (ls *LedgerState) tryResolveForkPinned(
 		}
 		return true, nil
 	}
-	reverifyAfterRollback := incomingGenerationPinned
-	if reverifyAfterRollback {
-		// Rollback publishes a new producer-authorization generation and needs
-		// the generation write lock, so release the old generation before the
-		// destructive transition. The retained suffix must then be verified
-		// against the resulting ledger state before it is queued again.
+	if incomingGenerationPinned {
+		// Candidate fetching and validation outlive this admission call. Retain
+		// the stamped verdict on the copied path, but do not hold the generation
+		// lock across network or database work.
 		releaseIncomingGeneration()
 	}
-
-	ls.config.Logger.Info(
-		"fork detected: rolling back to common ancestor",
-		"component", "ledger",
-		"local_tip_slot", localTip.Point.Slot,
-		"peer_tip_slot", e.Tip.Point.Slot,
-		"ancestor_slot", ancestorBlock.Slot,
-		"ancestor_hash", hex.EncodeToString(ancestorBlock.Hash),
-		"connection_id", e.ConnectionId.String(),
-	)
-
-	if err := ls.rollbackChainAndStateDeferred(ls.lifecycleContext(), rollbackPoint, pending); err != nil {
+	if err := ls.chain.ValidateRollback(ls.lifecycleContext(), rollbackPoint); err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
-			// The ancestor resolved but the chain no longer holds it at that
-			// index, so rolling back would splice a continuation onto a parent
-			// the chain does not have. Re-intersect instead of
-			// treating this as an internal failure.
 			ls.config.Logger.Warn(
 				"fork ancestor is no longer on the local chain, triggering chainsync re-sync",
-				"component",
-				"ledger",
-				"error",
-				err,
-				"ancestor_slot",
-				ancestorBlock.Slot,
-				"ancestor_hash",
-				hex.EncodeToString(ancestorBlock.Hash),
-				"local_tip_slot",
-				ls.chain.Tip().Point.Slot,
-				"connection_id",
-				e.ConnectionId.String(),
+				"component", "ledger",
+				"error", err,
+				"ancestor_slot", ancestorBlock.Slot,
+				"ancestor_hash", hex.EncodeToString(ancestorBlock.Hash),
+				"local_tip_slot", ls.chain.Tip().Point.Slot,
+				"connection_id", e.ConnectionId.String(),
 			)
 			ls.requestChainsyncResync(
 				e.ConnectionId,
@@ -6857,16 +6882,7 @@ func (ls *LedgerState) tryResolveForkPinned(
 			)
 			if reconcileErr != nil {
 				if errors.Is(reconcileErr, ErrRollbackExceedsMithrilBoundary) {
-					// Same reasoning as handleEventChainsyncRollback's
-					// matching branch: the common ancestor
-					// reconciliation found here sits at or below the
-					// Mithril boundary, so route it through the
-					// identical classified resync rather than a
-					// generic reconciliation error
-					return true, ls.handleMithrilBoundaryRollback(
-						e,
-						pending,
-					)
+					return true, ls.handleMithrilBoundaryRollback(e, pending)
 				}
 				return false, fmt.Errorf(
 					"reconcile primary chain and ledger after over-K fork resolution: %w",
@@ -6878,23 +6894,13 @@ func (ls *LedgerState) tryResolveForkPinned(
 				ls.setChainsyncState(SyncingChainsyncState)
 				return true, nil
 			}
-			// Fork exceeds security parameter K. We must not
-			// follow a chain that requires rolling back more
-			// than K blocks — this is a fundamental Ouroboros
-			// security guarantee. Trigger a chainsync re-sync
-			// immediately rather than waiting for
-			// headerMismatchResyncThreshold retries.
 			ls.config.Logger.Error(
-				"fork exceeds security parameter K, "+
-					"rejecting fork resolution",
+				"fork exceeds security parameter K, rejecting fork resolution",
 				"component", "ledger",
 				"ancestor_slot", ancestorBlock.Slot,
-				"local_tip_slot",
-				ls.chain.Tip().Point.Slot,
+				"local_tip_slot", ls.chain.Tip().Point.Slot,
 				"peer_tip_slot", e.Tip.Point.Slot,
 			)
-			// Only this connection is resynced, so only its count
-			// is reset.
 			ls.resetHeaderMismatches(connIdKey(e.ConnectionId))
 			ls.clearRollbackHistory()
 			pending.add(
@@ -6909,96 +6915,27 @@ func (ls *LedgerState) tryResolveForkPinned(
 				),
 			)
 			return true, nil
-		} else {
-			ls.config.Logger.Error(
-				"failed to roll back to common ancestor",
-				"component", "ledger",
-				"error", err,
-				"ancestor_slot", ancestorBlock.Slot,
-			)
-			return false, fmt.Errorf(
-				"failed to roll back to common ancestor: %w",
-				err,
-			)
 		}
+		return false, fmt.Errorf("validate candidate rollback point: %w", err)
 	}
-	// This fork rollback is genuine forward progress. Clear evidence from
-	// stale-ancestor / failed-rollback cycles so an unrelated later fork does
-	// not inherit the old divergence count.
-	ls.clearUnrecoverableRollbacks()
-
-	// Mark state as rollback so the next block header event logs
-	// "switched to fork" and increments the fork metric.
-	ls.setChainsyncState(RollbackChainsyncState)
-	// Rollback succeeded — re-add the known peer fork segment from the
-	// common ancestor forward. Re-adding only the latest mismatching header
-	// works for one-block forks but fails once the winning fork is already
-	// several headers ahead.
-	for _, forkEvent := range forkPath {
-		if reverifyAfterRollback {
-			generation, err := ls.validatePeerChainSelectionHeaderCryptoWithGeneration(
-				ls.lifecycleContext(), e.ConnectionId, forkEvent.BlockHeader,
-			)
-			if err != nil {
-				ls.config.Logger.Debug(
-					"failed to revalidate fork header after rollback",
-					"component", "ledger",
-					"error", err,
-					"slot", forkEvent.Point.Slot,
-					"connection_id", e.ConnectionId.String(),
-				)
-				ls.requestChainsyncResync(
-					e.ConnectionId,
-					event.ChainsyncResyncReasonPersistentFork,
-					pending,
-				)
-				return true, nil
-			}
-			forkEvent.HeaderCryptoVerificationGeneration = generation
-			if pointMatches(forkEvent.Point, e.Point) {
-				incomingCryptoVerificationGeneration = generation
-			}
-		}
-		if err := ls.addForkPathHeader(
-			forkEvent, e.Point, incomingCryptoVerificationGeneration,
-		); err != nil {
-			ls.config.Logger.Warn(
-				"failed to queue header after fork rollback",
-				"component", "ledger",
-				"error", err,
-				"slot", forkEvent.Point.Slot,
-				"connection_id", forkEvent.ConnectionId.String(),
-			)
-			// The failure (typically ErrHeaderQueueFull) leaves whatever
-			// was already queued -- from this loop's earlier iterations,
-			// or from the rollback above having preserved existing queued
-			// headers -- exactly where it was. If nothing is currently
-			// fetching it, kick a fetch so the backlog still drains
-			// instead of stalling forever; see
-			// ensureBlockfetchDrainingAfterForkQueueFailure.
-			ls.ensureBlockfetchDrainingAfterForkQueueFailure(
-				e.ConnectionId,
-				pending,
-			)
-			// Do not reset mismatch state — let the caller know the
-			// resolution failed so subsequent mismatch tracking proceeds.
-			return false, nil
-		}
-	}
-	ls.clearHeaderMismatches()
-	ls.clearRollbackHistory()
-	if ls.config.BlockfetchRequestRangeFunc != nil &&
-		ls.chain.HeaderCount() > 0 {
-		ls.chainsyncBlockfetchMutex.Lock()
-		if err := ls.restartQueuedBlockfetchAfterForkLocked(e.ConnectionId, pending); err != nil {
-			ls.config.Logger.Warn(
-				"failed to start blockfetch after fork rollback",
-				"component", "ledger",
-				"error", err,
-				"connection_id", e.ConnectionId.String(),
-			)
-		}
-		ls.chainsyncBlockfetchMutex.Unlock()
+	ls.config.Logger.Info(
+		"preferred fork detected: fetching candidate bodies before rollback",
+		"component", "ledger",
+		"local_tip_slot", localTip.Point.Slot,
+		"peer_tip_slot", e.Tip.Point.Slot,
+		"ancestor_slot", ancestorBlock.Slot,
+		"ancestor_hash", hex.EncodeToString(ancestorBlock.Hash),
+		"connection_id", e.ConnectionId.String(),
+	)
+	if err := ls.startForkCandidateValidation(
+		e.ConnectionId, rollbackPoint, localTip, forkPath,
+	); err != nil {
+		ls.requestChainsyncResync(
+			e.ConnectionId,
+			event.ChainsyncResyncReasonPersistentFork,
+			pending,
+		)
+		return true, nil //nolint:nilerr // re-intersection is the recovery
 	}
 	return true, nil
 }
@@ -7530,10 +7467,10 @@ func (ls *LedgerState) recoverBlockfetchRestartFailureLocked(
 // already-queued headers when nothing is currently fetching them. The main
 // header path does the same through ensureBlockfetchDrainingQueuedHeaders
 // when it rejects a header with ErrHeaderQueueFull. This entry point is
-// called after tryResolveFork fails to append a fork-resolution header path
-// onto the chain's header queue (most commonly because the queue is already
-// at ErrHeaderQueueFull capacity): the success paths in tryResolveFork
-// restart blockfetch via restartQueuedBlockfetchAfterForkLocked, but a
+// called after tryResolveFork's fork-extension branch fails to append a
+// header path onto the chain's header queue (most commonly because the queue
+// is already at ErrHeaderQueueFull capacity): its success path restarts
+// blockfetch via restartQueuedBlockfetchAfterForkLocked, but a
 // partial failure previously just returned without doing so. Once the queue
 // is completely full and no blockfetch is in flight, every later header --
 // from any peer, fork or not -- fails chain.AddBlockHeader's capacity check
@@ -8627,7 +8564,7 @@ func (ls *LedgerState) createGenesisBlock(ctx context.Context) error {
 		// would either duplicate an already-imported live UTxO or
 		// resurrect one genuinely spent long ago as live again --
 		// exactly the divergence found via
-		// cmd/node-parity against a real cardano-node. The synthetic
+		// node-parity against a real cardano-node. The synthetic
 		// genesis block CBOR above is still stored unconditionally: other
 		// code depends on it existing structurally (e.g. this function's
 		// own HasGenesisCbor short-circuit above, and the Shelley genesis
@@ -9122,7 +9059,7 @@ func (ls *LedgerState) ensureGenesisNetworkState() error {
 	if err != nil {
 		return fmt.Errorf("generate Shelley genesis UTxOs: %w", err)
 	}
-	reserves, err := genesisReserveBalance(
+	reserves, err := epochengine.GenesisReserveBalance(
 		shelleyGenesis.MaxLovelaceSupply,
 		slices.Concat(byronUtxos, shelleyUtxos),
 	)
@@ -10670,13 +10607,12 @@ func (ls *LedgerState) captureEpochBoundarySnapshot(
 
 // cleanupBlockNoncesBefore prunes non-checkpoint block nonces older than
 // startSlot. Nonce computation needs only the recent window and the
-// checkpoints, but the Blockfrost epoch and pool block lists read every
-// block's row, so API storage mode keeps them all.
+// checkpoints.
 func (ls *LedgerState) cleanupBlockNoncesBefore(
 	ctx context.Context,
 	startSlot uint64,
 ) {
-	if startSlot == 0 || ls.ledgerDB().StorageMode() == types.StorageModeAPI {
+	if startSlot == 0 {
 		return
 	}
 	ls.config.Logger.Debug(

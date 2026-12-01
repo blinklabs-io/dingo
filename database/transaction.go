@@ -482,6 +482,7 @@ func (d *Database) SetTransactionWithOpts(
 	// rather than wedging the pipeline with ErrUtxoConflict on a
 	// legitimate cross-EB double-consume. Ranking-block application keeps the
 	// hard conflict check.
+	bindPayloadLocator(txn.Metadata(), offsets)
 	setTxErr := error(nil)
 	if opts.LedgerContextSlot != nil {
 		if !opts.SkipConsumedInputRecovery {
@@ -526,6 +527,16 @@ func (d *Database) SetTransactionWithOpts(
 	}
 
 	return nil
+}
+
+// bindPayloadLocator tells the metadata transaction which block the next
+// transaction it writes was decoded from, so the payload columns record
+// offsets into that block.
+func bindPayloadLocator(metadataTxn types.Txn, offsets *BlockIngestionResult) {
+	if setter, ok := metadataTxn.(types.PayloadLocatorSetter); ok &&
+		offsets != nil {
+		setter.SetPayloadLocator(offsets.Payloads)
+	}
 }
 
 // SetTransactionMetadataOnly records transaction metadata, certificates, and
@@ -1716,6 +1727,31 @@ func (d *Database) CountTransactionsByAddress(
 	to *models.AddressTransactionPosition,
 	txn *Txn,
 ) (int, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	indexed, err := d.exactAddressIndexComplete(txn)
+	if err != nil {
+		return 0, err
+	}
+	if indexed {
+		paymentKey, credentialTag, stakingKey, err := addressTransactionKeys(addr)
+		if err != nil {
+			return 0, err
+		}
+		return d.transactionStore().CountTransactionsByExactAddress(
+			[]byte(addr.String()),
+			paymentKey,
+			credentialTag,
+			stakingKey,
+			from,
+			to,
+			txn.Metadata(),
+		)
+	}
+	// Without a complete utxo_address index, match each candidate's decoded
+	// outputs instead. This reads every candidate's history.
 	txs, err := d.getTransactionsByExactAddress(
 		ctx,
 		addr,
@@ -2073,6 +2109,9 @@ func deleteTxBlobs(d *Database, txHashes [][]byte, txn *Txn) error {
 				len(txHashes),
 			)
 		}
+	} else if store, h, release, ok := indexerEntryWriter(txn); ok {
+		deleteBatch(store, h, txHashes)
+		release()
 	} else {
 		for start := 0; start < len(txHashes); start += batchSize {
 			end := min(start+batchSize, len(txHashes))

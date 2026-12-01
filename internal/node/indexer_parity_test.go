@@ -749,7 +749,7 @@ func requireMigratedNodeMatchesFresh(
 	// before anything opens the consensus store, and the node then moves the
 	// UTxO set and the ledger state into the LedgerDB and the blocks into the
 	// ImmutableDB.
-	require.NoError(t, MigrateToSplit(
+	require.NoError(t, MigrateToIndexerDB(
 		t.Context(), parityConfig(legacyDir),
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	))
@@ -772,8 +772,7 @@ func requireMigratedNodeMatchesFresh(
 	)
 
 	// The migrated directory is left as a node writes one: the ledger and
-	// the live UTxO set at the tip, and every graduated ledger-state family
-	// drained from the metadata store.
+	// the live UTxO set at the tip.
 	tipHash, err := hex.DecodeString(ids.latestHash)
 	require.NoError(t, err)
 	migrated.stop()
@@ -796,7 +795,6 @@ func requireMigratedNodeMatchesFresh(
 	set, err := utxoset.Open(utxoset.Config{
 		Dir:    utxoset.DirFor(legacyDir),
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Only:   true, RetainRewardRecords: parityConfig(legacyDir).SplitIndexer(),
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, set.Close()) }()
@@ -1238,33 +1236,4 @@ func TestStartupRefusesAReleasedInterruptedBackfillUntouched(t *testing.T) {
 		`SELECT value FROM sync_state WHERE sync_key='sync_status'`,
 	).Scan(&status))
 	require.Equal(t, "backfill", status)
-}
-
-func TestParityListenersKeepPortsReservedUntilHandoff(t *testing.T) {
-	t.Parallel()
-	ports, listen := parityListeners(t)
-	for name, port := range ports {
-		t.Run(name, func(t *testing.T) {
-			address := net.JoinHostPort(
-				"127.0.0.1",
-				strconv.FormatUint(uint64(port), 10),
-			)
-			intruder, err := net.Listen("tcp", address)
-			if intruder != nil {
-				_ = intruder.Close()
-			}
-			if err == nil {
-				t.Fatal("API socket was released before handoff")
-			}
-			listener, err := listen("tcp", address)
-			require.NoError(t, err)
-			require.Equal(t, address, listener.Addr().String())
-			_, err = listen("tcp", address)
-			require.Error(t, err, "the same socket cannot be transferred twice")
-			require.NoError(t, listener.Close())
-			replacement, err := net.Listen("tcp", address)
-			require.NoError(t, err)
-			require.NoError(t, replacement.Close())
-		})
-	}
 }

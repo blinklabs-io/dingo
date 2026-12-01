@@ -639,7 +639,7 @@ func (m Manifest) CheckCompatibility(
 	gates nodesettings.Values,
 ) error {
 	if gates["indexer_layout"] == "split" && m.StorageMode == "core" && m.IndexerSHA256 == "" {
-		return errors.New("snapshot has no IndexerDB payload for the split layout")
+		return errors.New("snapshot has no IndexerDB payload for the IndexerDB layout")
 	}
 	if err := m.CheckPluginMatch(blobPlugin, metadataPlugin); err != nil {
 		return err
@@ -782,6 +782,7 @@ func writeManifestAtRoot(
 	root *os.Root,
 	dir string,
 	m Manifest,
+	localComplete func(),
 	opts ...ManifestOption,
 ) (Manifest, error) {
 	m, data, err := prepareManifest(dir, m, opts...)
@@ -815,6 +816,11 @@ func writeManifestAtRoot(
 	}
 	if err := snapshotRootMatchesPath(root, dir); err != nil {
 		return Manifest{}, err
+	}
+	// Catalog reconciliation can access cloud storage. The local artifacts
+	// are already durable, so that work is outside the local-write interval.
+	if localComplete != nil {
+		localComplete()
 	}
 	if err := publishManifestToCatalog(ctx, dir, m, opts...); err != nil {
 		return Manifest{}, err

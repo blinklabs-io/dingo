@@ -16,6 +16,7 @@ package dingo
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -74,8 +75,11 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
+	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/muxer"
+	oblockfetch "github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	okeepalive "github.com/blinklabs-io/gouroboros/protocol/keepalive"
@@ -84,6 +88,11 @@ import (
 )
 
 type Node struct {
+	// blockfetchRangeOverride replaces the Ouroboros blockfetch range request
+	// when set, so a test can serve candidate bodies without a live peer.
+	blockfetchRangeOverride atomic.Pointer[func(
+		ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
+	) (uint64, error)]
 	connManager *connmanager.ConnectionManager
 	peerGovMu   sync.RWMutex
 	peerGov     *peergov.PeerGovernor
@@ -110,19 +119,23 @@ type Node struct {
 	consensusProvider      nodeconsensus.Provider
 	destinationRegistry    *lifecycle.DestinationRegistry
 	mempool                mempool.Service
-	chainManager           *chain.ChainManager
-	db                     *database.Database
-	indexerDB              *database.Database
-	indexerStore           *indexerdb.Store
-	indexerWriter          IndexerWriter
-	indexerWakeSub         event.EventSubscriberId
-	indexerFactsSub        event.EventSubscriberId
-	afterIndexerRollback   func() error             // test hook; see Truncate
-	afterTruncate          func(*database.Database) // test hook; see Truncate
-	ledgerState            *ledger.LedgerState
-	snapshotMgr            *snapshot.Manager
-	utxoSet                *utxoset.Set
-	utxoSetTempDir         string
+	chainMempool           sdkchain.Mempool
+	// chainManagerMu guards chainManager against the lifecycle teardown
+	// and rebuild that run while the chain selector's callbacks read it.
+	chainManagerMu       sync.RWMutex
+	chainManager         *chain.ChainManager
+	db                   *database.Database
+	indexerDB            *database.Database
+	indexerStore         *indexerdb.Store
+	releasingBlocks      atomic.Bool
+	indexerWriter        IndexerWriter
+	indexerWakeSub       event.EventSubscriberId
+	afterIndexerRollback func() error             // test hook; see Truncate
+	afterTruncate        func(*database.Database) // test hook; see Truncate
+	ledgerState          *ledger.LedgerState
+	snapshotMgr          *snapshot.Manager
+	utxoSet              *utxoset.Set
+	utxoSetTempDir       string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -151,6 +164,7 @@ type Node struct {
 	bark                    *bark.Bark
 	eventNodeIDOnce         sync.Once
 	eventNodeIDValue        string
+	remoteEvents            *bark.RemoteEvents
 	historyExpiry           *historyexpiry.Pruner
 	blockPromoter           *blockpromote.Promoter
 	committeeAuthSync       *committeeauth.Syncer
@@ -210,9 +224,11 @@ type Node struct {
 	scheduleComputeGate chan struct{}
 	// leaderSchedulerRef mirrors leaderElection for readers outside the
 	// node lifecycle goroutine, such as the ledger rollback callback.
-	leaderSchedulerRef atomic.Pointer[leaderSchedulerRef]
-	rtsMetrics         *rtsMetrics
-	shutdownFuncs      []func(context.Context) error
+	leaderSchedulerRef   atomic.Pointer[leaderSchedulerRef]
+	rtsMetrics           *rtsMetrics
+	shutdownFuncs        []func(context.Context) error
+	requestWriteRecorder *muxer.WriteRecorder
+	bodyReceiveRecorder  *oblockfetch.ReceiveRecorder
 	// promGatherer reads the registry the node's metrics live in. The
 	// configured registerer is wrapped before use, and the wrappers hide
 	// the Gatherer, so it is kept from before the wrap.
@@ -318,6 +334,18 @@ type Node struct {
 	chainSelectedNonePendingSet bool
 	chainSelectedNoneWake       chan struct{}
 	chainSelectedNoneWorkerDone chan struct{}
+
+	// Genesis disconnects queued by the chain-selector hooks for the
+	// node-owned worker (node_peer_disconnect.go), in report order.
+	peerDisconnectMu         sync.Mutex
+	peerDisconnectPending    map[string]func() func()
+	peerDisconnectOrder      []string
+	peerDisconnectWake       chan struct{}
+	peerDisconnectWorkerDone chan struct{}
+	// closePeerConnOverride, when set, replaces looking a disconnected peer's
+	// connection up and closing it, so a test can stand in a connection whose
+	// Close waits for one of its callbacks.
+	closePeerConnOverride func(ouroboros.ConnectionId, string)
 
 	// snapshotMu serializes Snapshot calls against each other and against
 	// a concurrent Restore/Truncate (which closes n.db out from under an
@@ -444,6 +472,11 @@ func New(cfg Config) (*Node, error) {
 	if err := n.configValidate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
 	}
+	storageFeatures, err := n.storagePlan()
+	if err != nil {
+		return nil, fmt.Errorf("invalid storage configuration: %w", err)
+	}
+	n.config.storageFeatures = storageFeatures
 	// Wrap the prometheus registry with a "network" label so all metrics
 	// registered by subsystems carry the network name automatically.
 	// This must happen before any component registers metrics.
@@ -509,8 +542,7 @@ func New(cfg Config) (*Node, error) {
 // fields ever configured TLS for, and promoting them to a shared default
 // would silently switch Blockfrost/Kupo/Mesh from plaintext to TLS on upgrade
 // for any deployment that set them, breaking existing plaintext clients.
-// See ARCHITECTURE.md's "API security" section for this compatibility
-// decision. Returns the zero TLSPolicy (no effect on the merge) unless
+// Returns the zero TLSPolicy (no effect on the merge) unless
 // both root fields are set.
 func legacyUtxorpcTLSPolicy(cfg *Config) apiconfig.TLSPolicy {
 	if cfg.tlsCertFilePath == "" || cfg.tlsKeyFilePath == "" {
@@ -615,14 +647,7 @@ func (n *Node) apiPluginSelection(
 	}
 	portValue, ok := selection.Config["port"]
 	if !ok {
-		defaultPorts := map[plugin.Capability]uint{
-			plugin.CapabilityAPIBlockfrost: 3000,
-			plugin.CapabilityAPIKupo:       0,
-			plugin.CapabilityAPIMesh:       8080,
-			plugin.CapabilityAPIUtxorpc:    9090,
-			plugin.CapabilityAPIMcp:        0,
-		}
-		return selection, defaultPorts[capability], nil
+		return selection, defaultAPIPort(capability), nil
 	}
 	var port uint64
 	switch value := portValue.(type) {
@@ -656,6 +681,16 @@ func (n *Node) apiPluginSelection(
 		)
 	}
 	return selection, uint(port), nil
+}
+
+var defaultAPIPorts = map[plugin.Capability]uint{
+	plugin.CapabilityAPIBlockfrost: 3000,
+	plugin.CapabilityAPIMesh:       8080,
+	plugin.CapabilityAPIUtxorpc:    9090,
+}
+
+func defaultAPIPort(capability plugin.Capability) uint {
+	return defaultAPIPorts[capability]
 }
 
 // effectiveBarkHost decides the interface Bark actually binds to.
@@ -696,11 +731,15 @@ func (n *Node) newOuroborosConfig(
 ) ouroborosPkg.OuroborosConfig {
 	return ouroborosPkg.OuroborosConfig{
 		Logger:                         n.config.logger,
+		RequestWriteRecorder:           n.requestWriteRecorder,
+		BodyReceiveRecorder:            n.bodyReceiveRecorder,
 		EventBus:                       n.eventBus,
 		ConnManager:                    n.connManager,
 		LedgerState:                    n.ledgerState,
+		ChainLedger:                    newSDKLedgerRole(n.ledgerState),
 		LeiosAnnouncementLedger:        n.ledgerState,
 		Mempool:                        n.mempool,
+		ChainMempool:                   n.chainMempool,
 		ChainsyncState:                 n.chainsyncState,
 		PeerGov:                        n.peerGov,
 		NetworkMagic:                   n.config.networkMagic,
@@ -763,6 +802,24 @@ func (n *Node) newOuroborosConfig(
 		// leaves the limiter off at zero, so the node must set it.
 		MaxTxSubmissionsPerSecond: defaultMaxTxSubmissionsPerSecond,
 	}
+}
+
+func newSDKLedgerRole(state *ledger.LedgerState) sdkchain.Ledger {
+	if state == nil {
+		return nil
+	}
+	role, err := sdkcardano.NewLedgerRole(state)
+	if err != nil {
+		return nil
+	}
+	return role
+}
+
+func newCardanoMempoolRole(source mempool.Service) (sdkchain.Mempool, error) {
+	if source == nil {
+		return nil, nil
+	}
+	return sdkcardano.NewMempoolRole(source)
 }
 
 // chainsyncJumpingConfig connects ChainSync Jumping to the chain selector.
@@ -866,6 +923,39 @@ var _ mempool.ResolvingTxValidationSessionProvider = (*ledger.LedgerState)(nil)
 // by interface assertion; losing the method would leave applied closure
 // transactions in the pool until revalidation happened to catch them.
 var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
+
+// The mempool keeps the outputs of the pool transactions a block confirmed
+// resolvable until the ledger's applied tip reaches that block, reading the
+// tip from the same validator by interface assertion; losing the method would
+// let revalidation drop their descendants while the ledger lags the chain.
+var _ mempool.AppliedTipProvider = (*ledger.LedgerState)(nil)
+
+// newChainManager loads a chain manager from the node's database and gives it
+// the network genesis hash. Every manager the node runs on needs that hash:
+// without it a chain rolled back to origin checks only the block number of its
+// first header, not its previous hash.
+func (n *Node) newChainManager(ctx context.Context) (*chain.ChainManager, error) {
+	cm, err := chain.NewManager(
+		ctx,
+		n.db,
+		n.eventBus,
+		n.config.promRegistry,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if nc := n.config.cardanoNodeConfig; nc != nil &&
+		nc.ByronGenesisHash != "" {
+		genesisHash, err := hex.DecodeString(nc.ByronGenesisHash)
+		if err != nil {
+			return nil, fmt.Errorf("decode Byron genesis hash: %w", err)
+		}
+		if err := cm.SetGenesisHash(genesisHash); err != nil {
+			return nil, fmt.Errorf("configure chain genesis hash: %w", err)
+		}
+	}
+	return cm, nil
+}
 
 //nolint:contextcheck // Run is the lifecycle boundary and derives n.ctx from the caller context.
 func (n *Node) Run(ctx context.Context) (runErr error) {
@@ -993,7 +1083,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return err
 	}
-	if n.storageSelections().SplitIndexer {
+	if n.storageSelections().IndexerDB {
 		if err := n.checkServerAdopted(n.ctx, deps); err != nil {
 			return err
 		}
@@ -1082,17 +1172,11 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err := n.mithrilSnapshotStartup(n.ctx); err != nil {
 		return err
 	}
-	// Load chain manager
-	cm, err := chain.NewManager(
-		ctx,
-		n.db,
-		n.eventBus,
-		n.config.promRegistry,
-	)
+	cm, err := n.newChainManager(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	n.chainsyncIngressEligibilityCache = make(
 		map[ouroboros.ConnectionId]bool,
 	)
@@ -1164,7 +1248,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	})
 	// n.ouroboros is constructed once every dependency exists; see the
 	// NewOuroboros call below.
-	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
+	if err := n.configureChainLedgerRole(); err != nil {
 		return fmt.Errorf(
 			"failed to configure chain security parameter: %w",
 			err,
@@ -1254,7 +1338,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// storage mode are required: the indexer depends on the api-mode indexes to
 	// function, and storage mode alone is no longer sufficient to start it (an
 	// api-mode deployment may not want Midnight indexing at all).
-	if midnightIndexerActive(n.apiStorageMode(), n.config.midnight) {
+	if midnightIndexerActive(n.config.storageFeatures, n.config.midnight) {
 		if err := n.prepareEpochCache(ctx); err != nil {
 			return fmt.Errorf(
 				"load epoch cache before Midnight indexer start: %w",
@@ -1437,6 +1521,10 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("resolve mempool: %w", err)
 	}
+	n.chainMempool, err = newCardanoMempoolRole(n.mempool)
+	if err != nil {
+		return fmt.Errorf("adapt mempool chain role: %w", err)
+	}
 	started = append(
 		started,
 		stopPluginCapability(plugin.CapabilityMempool),
@@ -1499,7 +1587,11 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// Without this initial observation, the plausibility guard treats the
 	// local tip as block zero until the recycler's first tick, leaving a
 	// startup window in which stale peer references cannot enter catch-up mode.
-	n.chainSelector.SetLocalTip(n.ledgerState.Tip())
+	if tip, ok := n.chainManager.LedgerTip(); ok {
+		n.chainSelector.SetLocalChainTip(tip)
+	} else {
+		n.chainSelector.SetLocalTip(n.ledgerState.Tip())
+	}
 	// Published after the seed, so a scrape never reads a limit measured from
 	// block zero.
 	n.chainSelectorForGauges.Store(n.chainSelector)
@@ -1515,6 +1607,8 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// deferral worker first so a contended one-shot transition is never lost.
 	n.startChainSelectedNoneWorker(n.ctx)
 	started = append(started, n.waitChainSelectedNoneWorker)
+	n.startPeerDisconnectWorker(n.ctx)
+	started = append(started, n.waitPeerDisconnectWorker)
 	n.subscribeChainSelectorEvents()
 	n.subscribeCaughtUpMarkerEvents()
 	n.subscribeLedgerStateEvents()
@@ -1702,14 +1796,17 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// On startup failure or panic, stop the recycler and wait for it before
 	// unwinding later components that the recycler can still touch.
 	started = append(started, n.waitChainsyncStallRecycler)
-	// Resolve UTxO RPC only in API mode with a non-zero configured port.
+	// Resolve UTxO RPC when the selected provider is enabled by the storage
+	// plan and its configured port is non-zero.
 	utxorpcSelection, utxorpcPort, err := n.apiPluginSelection(
 		plugin.CapabilityAPIUtxorpc,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to select UTxO RPC API plugin: %w", err)
 	}
-	if n.apiStorageMode().IsAPI() && utxorpcPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIUtxorpc, utxorpcSelection, utxorpcPort,
+	) {
 		err = plugin.ResolveProvider(
 			n.ctx, n.pluginHost, plugin.CapabilityAPIUtxorpc,
 			utxorpcSelection.Provider, utxorpcSelection.Config,
@@ -1799,9 +1896,31 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		})
 	}
 
+	if err := n.startRemoteEvents(); err != nil { //nolint:contextcheck
+		return err
+	}
+	if n.remoteEvents != nil {
+		started = append(started, func() { //nolint:contextcheck
+			// Bounded: a source blocked publishing to a full subscriber
+			// would otherwise hold failed-startup cleanup forever.
+			ctx, cancel := context.WithTimeout(
+				context.Background(),
+				n.configuredShutdownTimeout(),
+			)
+			defer cancel()
+			if err := n.remoteEvents.Stop(ctx); err != nil {
+				n.config.logger.Error(
+					"failed to stop remote event subscriber during cleanup",
+					"error",
+					err,
+				)
+			}
+		})
+	}
+
 	// Configure the Midnight gRPC server only after the operator explicitly
 	// enables it in API mode. The indexer has an independent opt-in.
-	if midnightServerActive(n.apiStorageMode(), n.config.midnight) {
+	if midnightServerActive(n.config.storageFeatures, n.config.midnight) {
 		var err error
 		n.midnightServer, err = midnightserver.New(
 			n.midnightServerConfig(),
@@ -1845,7 +1964,9 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("failed to select Blockfrost API plugin: %w", err)
 	}
-	if n.apiStorageMode().IsAPI() && blockfrostPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIBlockfrost, blockfrostSelection, blockfrostPort,
+	) {
 		adapter, err := blockfrost.NewNodeAdapter(
 			n.ledgerState,
 			n.mempool,
@@ -1884,7 +2005,9 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		// apiPluginSelection names the capability in its errors.
 		return err
 	}
-	if n.apiStorageMode().IsAPI() && kupoPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIKupo, kupoSelection, kupoPort,
+	) {
 		adapter, err := kupo.NewNodeAdapter(
 			n.ledgerState, n.indexerStore,
 		)
@@ -1916,7 +2039,9 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	if err != nil {
 		return fmt.Errorf("failed to select Mesh API plugin: %w", err)
 	}
-	if n.apiStorageMode().IsAPI() && meshPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIMesh, meshSelection, meshPort,
+	) {
 		var genesisHash string
 		if nc := n.config.cardanoNodeConfig; nc != nil {
 			genesisHash = nc.ByronGenesisHash
@@ -1964,7 +2089,9 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		// apiPluginSelection names the capability in its errors.
 		return err
 	}
-	if mcpPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIMcp, mcpSelection, mcpPort,
+	) {
 		err = plugin.ResolveProvider(
 			n.ctx, n.pluginHost, plugin.CapabilityAPIMcp,
 			mcpSelection.Provider, mcpSelection.Config,
@@ -1973,6 +2100,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 				Database:           n.apiDatabase(),
 				LedgerState:        n.ledgerState,
 				Ready:              n.apiReadiness(),
+				AddressLookup:      n.mcpAddressLookup(),
 				Mempool:            n.mempool,
 				Host:               n.config.bindAddr,
 				Network:            n.config.network,
@@ -1988,7 +2116,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		)
 	}
 
-	if n.apiStorageMode().IsAPI() {
+	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {
 		fetcher, err := offchainmetadata.New(
 			n.offchainMetadataConfig(),
 		)
@@ -2008,7 +2136,8 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 				)
 			}
 		})
-		if n.config.tokenRegistry.Enabled {
+		if n.storageFeatureEnabled(plugin.StorageFeatureCIP26) &&
+			n.config.tokenRegistry.Enabled {
 			sync, err := n.newTokenRegistrySync()
 			if err != nil {
 				return fmt.Errorf("creating token registry sync: %w", err)
@@ -2040,7 +2169,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 
 	// The IndexerDB's planner maintenance starts only after every API
 	// listener is serving. Its startup pass runs first on the manager's
-	// worker, serialized with later epoch and periodic refreshes, without
+	// worker, serialized with later epoch refreshes, without
 	// delaying API availability.
 	if n.indexerDB != nil {
 		if err := n.startIndexerPlannerStatsManager(n.ctx, true); err != nil { //nolint:contextcheck
@@ -2173,8 +2302,12 @@ func applyPeerTargets(cfg Config, peerGovConfig *peergov.PeerGovernorConfig) {
 }
 
 // midnightServerActive centralizes the startup and live-reinitialization gate.
-func midnightServerActive(storageMode StorageMode, cfg MidnightConfig) bool {
-	return storageMode.IsAPI() && cfg.ServerEnabled && cfg.Port > 0
+func midnightServerActive(
+	features []plugin.StorageFeature,
+	cfg MidnightConfig,
+) bool {
+	return slices.Contains(features, plugin.StorageFeatureMidnight) &&
+		cfg.ServerEnabled && cfg.Port > 0
 }
 
 // logErrIfNotNil logs err at Error level if non-nil, so a cleanup step run
@@ -2434,7 +2567,7 @@ func (n *Node) buildChainSelectorConfig(
 	genesisWindowSlots uint64,
 ) chainselection.ChainSelectorConfig {
 	config := chainselection.ChainSelectorConfig{
-		Consensus:             n.selectedConsensusProvider(),
+		ConsensusRole:         nodeChainConsensusRole{node: n},
 		Logger:                n.config.logger,
 		EventBus:              n.eventBus,
 		SecurityParam:         securityParam,
@@ -2487,14 +2620,14 @@ func (n *Node) buildChainSelectorConfig(
 			slot, err := ls.CurrentSlot()
 			return slot, err == nil
 		},
-		AppliedTip: func() (ochainsync.Tip, bool) {
-			ls := n.wallClockLedger.Load()
-			if ls == nil {
-				return ochainsync.Tip{}, false
+		AppliedChainTip: func() (sdkchain.Tip, bool) {
+			cm := n.currentChainManager()
+			if n.wallClockLedger.Load() == nil || cm == nil {
+				return sdkchain.Tip{}, false
 			}
-			return ls.Tip(), true
+			return cm.LedgerTip()
 		},
-		PointOnLocalChain: func(point ocommon.Point) bool {
+		ChainPointOnLocalChain: func(point sdkchain.Point) bool {
 			ls := n.wallClockLedger.Load()
 			if ls == nil {
 				return false
@@ -2503,6 +2636,16 @@ func (n *Node) buildChainSelectorConfig(
 				context.Background(),
 				ledger.QueryPoint{Slot: point.Slot, Hash: point.Hash},
 			) == nil
+		},
+		LocalChainPointBlockNumber: func(point sdkchain.Point) (uint64, bool) {
+			ls := n.wallClockLedger.Load()
+			if ls == nil {
+				return 0, false
+			}
+			return ls.PrimaryChainPointBlockNumber(
+				context.Background(),
+				ocommon.Point{Slot: point.Slot, Hash: point.Hash},
+			)
 		},
 	}
 	// The running node publishes its started ledger before constructing the
@@ -2950,4 +3093,16 @@ func wireDeferredRewardStakeInputs(
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)
+}
+
+func (n *Node) currentChainManager() *chain.ChainManager {
+	n.chainManagerMu.RLock()
+	defer n.chainManagerMu.RUnlock()
+	return n.chainManager
+}
+
+func (n *Node) setChainManager(cm *chain.ChainManager) {
+	n.chainManagerMu.Lock()
+	defer n.chainManagerMu.Unlock()
+	n.chainManager = cm
 }

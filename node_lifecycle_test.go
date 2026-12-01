@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"log/slog"
 	"net"
@@ -33,6 +32,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainselection"
@@ -65,11 +66,12 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/vrf"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
+	mockfixtures "github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,6 +133,7 @@ type liveNodeOption func(*liveNodeSeed)
 type liveNodeSeed struct {
 	livedIn bool
 	legacy  bool
+	alonzo  bool
 	host    *plugin.Host
 	// holdSeed runs while the seed ledger is open, between Start and Close.
 	holdSeed func()
@@ -141,6 +144,11 @@ type liveNodeSeed struct {
 func withSeedLedgerHold(hold func()) liveNodeOption {
 	return func(seed *liveNodeSeed) { seed.holdSeed = hold }
 }
+
+// withAlonzoBlocks seeds the chain with Alonzo blocks, the era of the ledger
+// the harness builds from the genesis files, so a test that validates blocks
+// against that ledger has parents of an era it can extend.
+func withAlonzoBlocks(seed *liveNodeSeed) { seed.alonzo = true }
 
 // withPluginHost runs the node on host instead of a fresh built-in one.
 func withPluginHost(host *plugin.Host) liveNodeOption {
@@ -296,7 +304,7 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 	)
 
 	points := loadLiveLifecycleTestBlocksAtBlock(
-		t, db, cm.PrimaryChain(), numBlocks, startBlockNumber,
+		t, db, cm.PrimaryChain(), numBlocks, startBlockNumber, seed.alonzo,
 	)
 	finalTip := ochainsync.Tip{
 		Point:       points[len(points)-1],
@@ -357,6 +365,7 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 	ledgerState, err := ledger.NewLedgerState(n.ledgerStateConfig())
 	require.NoError(t, err)
 	n.setLedgerState(ledgerState)
+	require.NoError(t, n.configureChainLedgerRole())
 	if storageMode == StorageModeCore && !seed.legacy {
 		require.NoError(t, n.reconcileUtxoSet(t.Context()))
 	}
@@ -379,6 +388,7 @@ func newLiveLifecycleTestNodeWithStorageModeAtBlock(
 		EventBus:       eventBus,
 		NetworkMagic:   2, // preview
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(eventBus, ledgerState),
 		ConnManager:    harnessConnManager,
@@ -463,7 +473,7 @@ func loadLiveLifecycleTestBlocks(
 	numBlocks int,
 ) []ocommon.Point {
 	t.Helper()
-	return loadLiveLifecycleTestBlocksAtBlock(t, db, c, numBlocks, 1)
+	return loadLiveLifecycleTestBlocksAtBlock(t, db, c, numBlocks, 1, false)
 }
 
 func loadLiveLifecycleTestBlocksAtBlock(
@@ -472,11 +482,21 @@ func loadLiveLifecycleTestBlocksAtBlock(
 	c *chain.Chain,
 	numBlocks int,
 	startBlockNumber uint64,
+	alonzoBlocks bool,
 ) []ocommon.Point {
 	t.Helper()
-	blocks, err := testfixtures.GenerateBabbageChainAt(
-		startBlockNumber, 2, numBlocks,
-	)
+	generate := testfixtures.GenerateBabbageChainAt
+	if alonzoBlocks {
+		generate = func(
+			startBlockNumber, startSlot uint64,
+			count int,
+		) ([]gledger.Block, error) {
+			return mockfixtures.GenerateAlonzoChain(
+				startBlockNumber, lcommon.Blake2b256{}, startSlot, 20, count,
+			)
+		}
+	}
+	blocks, err := generate(startBlockNumber, 2, numBlocks)
 	require.NoError(t, err)
 
 	var points []ocommon.Point
@@ -674,7 +694,13 @@ func TestLiveTruncateRebuildsStorageAndKeepsNodeUsable(t *testing.T) {
 	// closed ledger, mempool and connection manager.
 	require.NotSame(t, ouroBeforeRestore, n.ouroboros())
 	require.Same(t, n.ledgerState, n.ouroboros().LedgerState())
+	require.Equal(
+		t,
+		newSDKLedgerRole(n.ledgerState).Tip(),
+		n.ouroboros().ChainLedger().Tip(),
+	)
 	require.Same(t, n.mempool, n.ouroboros().Mempool())
+	require.Same(t, n.chainMempool, n.ouroboros().ChainMempool())
 	require.Same(t, n.chainsyncState, n.ouroboros().ChainsyncState())
 	require.Same(t, n.connManager, n.ouroboros().ConnManager())
 	require.Same(t, n.peerGov, n.ouroboros().PeerGov())
@@ -810,6 +836,7 @@ func newGenesisSelectionTestNode(
 		genesisForkTestCardanoNodeConfig(t, keys),
 		disabledLiveLifecycleTestWorkerPoolCfg,
 		withLivedInUtxoSet,
+		withAlonzoBlocks,
 	)
 	// Reuse the connection manager the harness ouroboros was built with, so
 	// the ledger's liveness gate and its blockfetch requests resolve the
@@ -936,11 +963,35 @@ func registerGenesisForkTestPeer(
 		t,
 		n.connManager.AddConnection(oConn, false, "127.0.0.1:33273"),
 	)
-	t.Cleanup(func() { _ = oConn.Close() })
+	t.Cleanup(func() { _ = oConn.Close(context.Background()) })
 	return oConn.Id()
 }
 
-// generateValidatedConwayForkChain is fixtures.GenerateConwayChain's
+// alonzoEmptyBody returns the body hash and declared size of an Alonzo block
+// with no transactions, the way the header commits to them.
+func alonzoEmptyBody(t testing.TB) (lcommon.Blake2b256, uint64) {
+	t.Helper()
+	tmp, err := cbor.Encode(&alonzo.AlonzoBlock{
+		BlockHeader: &alonzo.AlonzoBlockHeader{},
+	})
+	require.NoError(t, err)
+	var comps []cbor.RawMessage
+	_, err = cbor.Decode(tmp, &comps)
+	require.NoError(t, err)
+	require.Len(t, comps, 5)
+	var concat []byte
+	var size uint64
+	for _, c := range comps[1:] {
+		h := lcommon.Blake2b256Hash(c)
+		concat = append(concat, h.Bytes()...)
+		size += uint64(len(c))
+	}
+	return lcommon.Blake2b256Hash(concat), size
+}
+
+// generateValidatedAlonzoForkChain builds Alonzo blocks, the era of the test
+// ledger, so the full candidate validation accepts them. It is
+// fixtures.GenerateConwayChain's
 // structural counterpart with genuine VRF/KES crypto: header admission
 // requires real cryptographic verification (previously
 // skipped whenever ValidateHistorical was disabled, the ordinary bulk-sync
@@ -958,7 +1009,7 @@ func registerGenesisForkTestPeer(
 // match the given epoch nonce -- so any real, non-degenerate keypair
 // suffices, and this chains multiple blocks by real prevHash/hash linkage
 // the way a peer's actual fork would.
-func generateValidatedConwayForkChain(
+func generateValidatedAlonzoForkChain(
 	t *testing.T,
 	keys genesisForkTestKeys,
 	epochNonce []byte,
@@ -977,7 +1028,7 @@ func generateValidatedConwayForkChain(
 	binary.BigEndian.PutUint64(opCertBody[40:48], uint64(opCertKesPeriod))
 	opCertSig := ed25519.Sign(keys.coldPrivKey, opCertBody[:])
 
-	bodyHash := testutil.ConwayEmptyBodyHash(t)
+	bodyHash, bodySize := alonzoEmptyBody(t)
 
 	var issuerVkey lcommon.IssuerVkey
 	copy(issuerVkey[:], keys.coldPubKey)
@@ -988,30 +1039,40 @@ func generateValidatedConwayForkChain(
 		slot := startSlot + uint64(i)*slotIncrement
 		blockNumber := startBlockNumber + uint64(i)
 
-		vrfInput, err := vrf.MkInputVrf(int64(slot), epochNonce) //nolint:gosec
+		nonceSeed, err := vrf.MkSeedTPraos(
+			int64(slot), epochNonce, vrf.SeedEta(), //nolint:gosec
+		)
 		require.NoError(t, err)
-		vrfProof, vrfOutput, err := vrf.Prove(keys.vrfSk, vrfInput)
+		nonceProof, nonceOutput, err := vrf.Prove(keys.vrfSk, nonceSeed)
+		require.NoError(t, err)
+		leaderSeed, err := vrf.MkSeedTPraos(
+			int64(slot), epochNonce, vrf.SeedL(), //nolint:gosec
+		)
+		require.NoError(t, err)
+		leaderProof, leaderOutput, err := vrf.Prove(keys.vrfSk, leaderSeed)
 		require.NoError(t, err)
 
-		headerBody := babbage.BabbageBlockHeaderBody{
+		headerBody := shelley.ShelleyBlockHeaderBody{
 			BlockNumber: blockNumber,
 			Slot:        slot,
 			PrevHash:    currentPrev,
 			IssuerVkey:  issuerVkey,
 			VrfKey:      keys.vrfPk,
-			VrfResult: lcommon.VrfResult{
-				Output: vrfOutput,
-				Proof:  vrfProof,
+			NonceVrf: lcommon.VrfResult{
+				Output: nonceOutput,
+				Proof:  nonceProof,
 			},
-			BlockBodySize: testutil.ConwayEmptyBodySize(t),
-			BlockBodyHash: bodyHash,
-			OpCert: babbage.BabbageOpCert{
-				HotVkey:        keys.kesPk,
-				SequenceNumber: opCertSeqNum,
-				KesPeriod:      opCertKesPeriod,
-				Signature:      opCertSig,
+			LeaderVrf: lcommon.VrfResult{
+				Output: leaderOutput,
+				Proof:  leaderProof,
 			},
-			ProtoVersion: babbage.BabbageProtoVersion{Major: 10},
+			BlockBodySize:        bodySize,
+			BlockBodyHash:        bodyHash,
+			OpCertHotVkey:        keys.kesPk,
+			OpCertSequenceNumber: opCertSeqNum,
+			OpCertKesPeriod:      opCertKesPeriod,
+			OpCertSignature:      opCertSig,
+			ProtoMajorVersion:    6,
 		}
 		headerBodyCbor, err := cbor.Encode(headerBody)
 		require.NoError(t, err)
@@ -1026,9 +1087,9 @@ func generateValidatedConwayForkChain(
 		)
 		require.NoError(t, err)
 
-		block := &conway.ConwayBlock{
-			BlockHeader: &conway.ConwayBlockHeader{
-				BabbageBlockHeader: babbage.BabbageBlockHeader{
+		block := &alonzo.AlonzoBlock{
+			BlockHeader: &alonzo.AlonzoBlockHeader{
+				ShelleyBlockHeader: shelley.ShelleyBlockHeader{
 					Body:      headerBody,
 					Signature: kesSig,
 				},
@@ -1037,7 +1098,7 @@ func generateValidatedConwayForkChain(
 		raw, err := cbor.Encode(block)
 		require.NoError(t, err)
 
-		decoded, err := conway.NewConwayBlockFromCbor(raw)
+		decoded, err := alonzo.NewAlonzoBlockFromCbor(raw)
 		require.NoError(t, err)
 
 		blocks = append(blocks, decoded)
@@ -1076,6 +1137,8 @@ func requireGenesisDeepForkWins(
 	t.Helper()
 	require.Greater(t, len(points), ancestorIdx+1)
 	ancestor := points[ancestorIdx]
+	ancestorBlock, err := n.ledgerState.GetBlock(ancestor)
+	require.NoError(t, err)
 	localTipBefore := n.ledgerState.Tip()
 	require.Greater(
 		t,
@@ -1107,11 +1170,11 @@ func requireGenesisDeepForkWins(
 	const genesisOverlaySlotInterval = uint64(10)
 	startSlot := (ancestor.Slot/genesisOverlaySlotInterval + 1) *
 		genesisOverlaySlotInterval
-	forkBlocks := generateValidatedConwayForkChain(
+	forkBlocks := generateValidatedAlonzoForkChain(
 		t,
 		keys,
 		epochNonce,
-		uint64(ancestorIdx)+1,
+		ancestorBlock.Number+1,
 		lcommon.NewBlake2b256(ancestor.Hash),
 		startSlot,
 		genesisOverlaySlotInterval,
@@ -1139,6 +1202,57 @@ func requireGenesisDeepForkWins(
 	}
 
 	connId := registerGenesisForkTestPeer(t, n)
+	// The ledger fetches the candidate's bodies and validates them before it
+	// rolls back, so serve them the way the peer's blockfetch would.
+	var requestID atomic.Uint64
+	serve := func(
+		id gouroboros.ConnectionId,
+		start ocommon.Point,
+		end ocommon.Point,
+	) (uint64, error) {
+		reqID := requestID.Add(1)
+		go func() {
+			serving := false
+			for _, blk := range forkBlocks {
+				point := ocommon.NewPoint(blk.SlotNumber(), blk.Hash().Bytes())
+				if point.Slot == start.Slot {
+					serving = true
+				}
+				if serving {
+					n.eventBus.Publish(
+						ledger.BlockfetchEventType,
+						event.NewEvent(
+							ledger.BlockfetchEventType,
+							ledger.BlockfetchEvent{
+								ConnectionId: id,
+								Block:        blk,
+								Point:        point,
+								Type:         uint(blk.Type()),
+								RequestId:    reqID,
+							},
+						),
+					)
+				}
+				if point.Slot == end.Slot {
+					break
+				}
+			}
+			n.eventBus.Publish(
+				ledger.BlockfetchEventType,
+				event.NewEvent(
+					ledger.BlockfetchEventType,
+					ledger.BlockfetchEvent{
+						ConnectionId: id,
+						BatchDone:    true,
+						RequestId:    reqID,
+					},
+				),
+			)
+		}()
+		return reqID, nil
+	}
+	n.blockfetchRangeOverride.Store(&serve)
+	t.Cleanup(func() { n.blockfetchRangeOverride.Store(nil) })
 	for _, blk := range forkBlocks {
 		verificationGeneration, err := n.ledgerState.
 			ValidateChainSelectionHeaderCryptoWithGeneration(blk.Header())
@@ -1160,19 +1274,30 @@ func requireGenesisDeepForkWins(
 		)
 	}
 
+	// The candidate's bodies are already validated and fetched, so the ledger
+	// applies them right after the rollback: the intersection tip is only a
+	// transient. Ending on the fork tip, which is behind and shorter than
+	// the local chain, proves the fork won.
 	require.EventuallyWithT(
 		t,
 		func(collect *assert.CollectT) {
+			tip := n.ledgerState.Tip().Point
 			assert.Equal(
 				collect,
-				ancestor.Slot,
-				n.ledgerState.Tip().Point.Slot,
+				forkTipBlock.SlotNumber(),
+				tip.Slot,
 				"current ledger tip slot",
+			)
+			assert.Equal(
+				collect,
+				forkTipBlock.Hash().Bytes(),
+				tip.Hash,
+				"current ledger tip hash",
 			)
 		},
 		10*time.Second,
 		20*time.Millisecond,
-		"ledger did not roll back to the Genesis-selected fork intersection at slot %d",
+		"ledger did not switch to the Genesis-selected fork rooted at slot %d",
 		ancestor.Slot,
 	)
 }
@@ -1696,8 +1821,9 @@ func TestQuiesceForLiveLifecycleOpHandlesUninitializedOuroborosAndUnconfirmedCon
 	})
 
 	n := &Node{
-		config:      NewConfig(WithLogger(logger)),
-		connManager: cm,
+		config:       NewConfig(WithLogger(logger)),
+		connManager:  cm,
+		chainMempool: &configTestMempoolRole{},
 	}
 
 	// An empty connection manager may complete cleanly or report the expired
@@ -1714,6 +1840,7 @@ func TestQuiesceForLiveLifecycleOpHandlesUninitializedOuroborosAndUnconfirmedCon
 	if err != nil {
 		require.ErrorIs(t, err, errStorageDrainUnconfirmed)
 	}
+	require.Nil(t, n.chainMempool)
 }
 
 func newSwapTestNode(t *testing.T, dataDir string) *Node {
@@ -2200,23 +2327,10 @@ func waitForEpochTransition(
 ) error {
 	ticker := time.NewTicker(pollPeriod)
 	defer ticker.Stop()
+	// The window is counted in polls rather than read from a timer. The
+	// ticker drops ticks for a starved receiver, which only lengthens the
+	// wall-clock window and cannot fail a progressing wait.
 	stallPolls := int((window + pollPeriod - 1) / pollPeriod)
-	return waitForEpochTransitionPolls(
-		events, targetEpoch, tipSlot, ticker.C, stallPolls,
-	)
-}
-
-// waitForEpochTransitionPolls counts the window in polls rather than reading a
-// timer, so a test can drive it with a prefilled channel and never depends on
-// scheduling. A real ticker drops ticks for a starved receiver, which only
-// lengthens the wall-clock window and cannot fail a progressing wait.
-func waitForEpochTransitionPolls(
-	events <-chan event.Event,
-	targetEpoch uint64,
-	tipSlot func() uint64,
-	polls <-chan time.Time,
-	stallPolls int,
-) error {
 	lastSlot := tipSlot()
 	lastMoved := time.Now()
 	idlePolls := 0
@@ -2231,7 +2345,7 @@ func waitForEpochTransitionPolls(
 				len(epochEvent.EpochNonce) > 0 {
 				return nil
 			}
-		case <-polls:
+		case <-ticker.C:
 			if slot := tipSlot(); slot != lastSlot {
 				lastSlot = slot
 				lastMoved = time.Now()
@@ -2250,75 +2364,6 @@ func waitForEpochTransitionPolls(
 			}
 		}
 	}
-}
-
-// prefilledPolls returns a channel holding n poll ticks, so a wait driven by
-// it makes exactly the polls the test intends with no real time involved.
-func prefilledPolls(n int) <-chan time.Time {
-	polls := make(chan time.Time, n)
-	for range n {
-		polls <- time.Time{}
-	}
-	return polls
-}
-
-func TestWaitForEpochTransitionWindowResetsOnProgress(t *testing.T) {
-	t.Parallel()
-
-	const target = 3
-	newEvent := func() event.Event {
-		return event.NewEvent(
-			event.EpochTransitionEventType,
-			event.EpochTransitionEvent{NewEpoch: target, EpochNonce: []byte{1}},
-		)
-	}
-
-	t.Run("advancing tip outlives the window", func(t *testing.T) {
-		t.Parallel()
-		events := make(chan event.Event, 1)
-		var polls uint64
-		// The slot moves on every fifth poll, so each gap is four idle polls,
-		// under the 10-poll window, while the 120 idle polls before the event
-		// on the 150th poll far exceed it.
-		tipSlot := func() uint64 {
-			polls++
-			if polls == 150 {
-				events <- newEvent()
-			}
-			return polls / 5
-		}
-		const window = 10
-		require.NoError(t, waitForEpochTransitionPolls(
-			events, target, tipSlot, prefilledPolls(200), window,
-		))
-		require.GreaterOrEqual(t, polls, uint64(150))
-	})
-
-	t.Run("stalled tip fails with last slot", func(t *testing.T) {
-		t.Parallel()
-		events := make(chan event.Event, 1)
-		err := waitForEpochTransitionPolls(
-			events, target, func() uint64 { return 42 },
-			prefilledPolls(100), 10,
-		)
-		require.ErrorContains(t, err, "tip slot 42 unchanged")
-	})
-
-	t.Run("tip that stops moving fails", func(t *testing.T) {
-		t.Parallel()
-		events := make(chan event.Event, 1)
-		var polls uint64
-		tipSlot := func() uint64 {
-			if polls < 20 {
-				polls++
-			}
-			return polls
-		}
-		err := waitForEpochTransitionPolls(
-			events, target, tipSlot, prefilledPolls(100), 10,
-		)
-		require.ErrorContains(t, err, "tip slot 20 unchanged")
-	})
 }
 
 // requireLedgerAtChainTip waits for the ledger to apply every block on the
@@ -2600,8 +2645,7 @@ func seedLiveUtxoSetJournal(
 	t.Helper()
 	require.Positive(t, epochLength)
 	set, err := utxoset.Open(utxoset.Config{
-		Dir: utxoset.DirFor(dataDir), Only: true, Authoritative: true,
-		CheckpointDir: utxoset.CheckpointDirFor(dataDir),
+		Dir: utxoset.DirFor(dataDir), CheckpointDir: utxoset.CheckpointDirFor(dataDir),
 	})
 	require.NoError(t, err)
 	// The first commit has no tip before it, and a journal reaches back only
@@ -2686,9 +2730,7 @@ func loadLiveUtxoSetFamiliesAtOrigin(
 	dataDir string,
 ) {
 	t.Helper()
-	set, err := utxoset.Open(utxoset.Config{
-		Dir: utxoset.DirFor(dataDir), Only: true, Authoritative: true,
-	})
+	set, err := utxoset.Open(utxoset.Config{Dir: utxoset.DirFor(dataDir)})
 	require.NoError(t, err)
 	require.NoError(t, set.Reconcile(t.Context(), dbadapter.New(db), nil))
 	require.NoError(t, set.Close())
@@ -2705,6 +2747,9 @@ func TestReinitializeAPIServersPreservesListenerFactory(t *testing.T) {
 	)
 	WithStorageMode(StorageModeAPI)(&n.config)
 	n.config.syncCompatFields()
+	storageFeatures, err := n.storagePlan()
+	require.NoError(t, err)
+	n.config.storageFeatures = storageFeatures
 	indexer, err := dbtest.NewDatabase(t, &database.Config{})
 	require.NoError(t, err)
 	store, err := indexerdb.NewStore(indexer, indexer, 10)

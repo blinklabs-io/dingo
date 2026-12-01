@@ -336,17 +336,13 @@ type stateMetrics struct {
 	// value on a Mithril-bootstrapped node explains a stake shortfall; a
 	// rising value on any node is a live divergence from the network.
 	skippedStakeRewardRounds prometheus.Counter
-	// Incremented each time a trusted batch's UTxO overlay hit a write
-	// conflict and the batch was applied again on the per-row path. Each
-	// increment is a batch that ran at the slower per-row speed; a rising
-	// value means the store holds rows the overlay does not expect.
 	// Incremented each time GetStakeDistribution or GetPoolDistr2 omits a
 	// pool that holds stake at the queried snapshot but has no resolvable
 	// registration/VRF key hash on record. This is a deliberate fallback
 	// (see poolStakeDistribution's own comment), not a failure, so it
 	// does not abort the query -- but a sustained nonzero value means a
 	// real cross-node comparison tool would see dingo's reply as short by
-	// that many pools, the exact condition found via cmd/node-parity against a
+	// that many pools, the exact condition found via node-parity against a
 	// real cardano-node without any other visible symptom. Making this a metric
 	// rather than only the existing WARN log lets that be caught by an alert
 	// instead of requiring a manual diff to notice again.

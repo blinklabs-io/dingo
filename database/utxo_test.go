@@ -280,7 +280,6 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 				err = db.RollbackMetadataAfterSlot(
 					t.Context(),
 					ocommon.NewPoint(10, []byte("rollback")),
-					0,
 					nil,
 				)
 			}
@@ -537,6 +536,7 @@ INSERT INTO address_transaction (
 			encoded,
 		)
 	}))
+	testutil.StampUtxoCreatedPositions(t, raw)
 	return row
 }
 
@@ -1143,6 +1143,7 @@ INSERT INTO utxo (
 				return err
 			}
 		}
+		testutil.StampUtxoCreatedPositions(t, metadataTxn)
 		return metadataTxn.Commit()
 	}))
 

@@ -18,7 +18,5 @@ internal/test/archive-demo/tmp/
 .devnet/
 .validation/
 .tools/
-koios-parity
-node-parity
 *.prof
 *.test

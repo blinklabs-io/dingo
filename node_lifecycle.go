@@ -71,7 +71,6 @@ import (
 	"github.com/blinklabs-io/dingo/api/mesh"
 	"github.com/blinklabs-io/dingo/api/utxorpc"
 	"github.com/blinklabs-io/dingo/bark"
-	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -503,6 +502,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 		}
 	}
 	n.mempool = nil
+	n.chainMempool = nil
 	if n.connManager != nil {
 		if stopErr := n.connManager.Stop(ctx); stopErr != nil {
 			// Unconfirmed connection shutdown leaves traffic able to write
@@ -581,6 +581,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 		// Withdraw the ledger from the selector's wall-clock hook before
 		// Close tears down the slot clock it reads.
 		n.wallClockLedger.Store(nil)
+		//nolint:contextcheck // Close has no caller context; it bounds its own waits.
 		if closeErr := n.ledgerState.Close(); closeErr != nil {
 			// Fail closed: do not nil n.ledgerState, close n.db, or stop
 			// the storage plugins below -- a goroutine this Close call
@@ -668,7 +669,7 @@ func (n *Node) closeStorageForLiveLifecycleOp(ctx context.Context) error {
 	// chainManager and chainsyncState have no Stop/Close method (see
 	// quiesceForLiveLifecycleOp) — they're simply dropped here so
 	// reinitializeStorage starts from a clean slate.
-	n.chainManager = nil
+	n.setChainManager(nil)
 	n.publishChainsyncState(nil)
 
 	// Every component reinitialized below (or, for Truncate, opened
@@ -731,11 +732,11 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 		return fmt.Errorf("consensus database compatibility: %w", err)
 	}
 
-	cm, err := chain.NewManager(ctx, n.db, n.eventBus, n.config.promRegistry)
+	cm, err := n.newChainManager(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to reload chain manager: %w", err)
 	}
-	n.chainManager = cm
+	n.setChainManager(cm)
 	if err := n.openUtxoSet(); err != nil {
 		return err
 	}
@@ -754,7 +755,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 	n.dmqStake.setLedgerState(state)
 	// n.ouroboros is rewired in one place, once every rebuilt dependency
 	// exists; see the NewOuroboros call in reinitializeNetworkingCore.
-	if err := n.chainManager.SetLedger(n.ledgerState); err != nil {
+	if err := n.configureChainLedgerRole(); err != nil {
 		return fmt.Errorf(
 			"failed to reconfigure chain security parameter: %w",
 			err,
@@ -822,7 +823,7 @@ func (n *Node) reinitializeCoreStorage(ctx context.Context) error {
 // Startup era history preparation publishes both the epoch cache and applied tip so
 // timestamp conversion uses the persisted tip's forecast horizon.
 func (n *Node) reinitializeMidnightIndexer() error {
-	if !midnightIndexerActive(n.apiStorageMode(), n.config.midnight) {
+	if !midnightIndexerActive(n.config.storageFeatures, n.config.midnight) {
 		return nil
 	}
 	if err := n.prepareEpochCache(n.ctx); err != nil {
@@ -964,6 +965,10 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to recreate mempool: %w", err)
 	}
+	n.chainMempool, err = newCardanoMempoolRole(n.mempool)
+	if err != nil {
+		return fmt.Errorf("failed to recreate mempool chain role: %w", err)
+	}
 	n.ledgerState.SetMempool(&ledgerMempoolAdapter{source: n.mempool})
 
 	n.publishChainsyncState(chainsync.NewStateWithConfig(
@@ -1013,8 +1018,10 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	}
 	ouroborosCfg := n.ouroborosConfig
 	ouroborosCfg.LedgerState = n.ledgerState
+	ouroborosCfg.ChainLedger = newSDKLedgerRole(n.ledgerState)
 	ouroborosCfg.LeiosAnnouncementLedger = n.ledgerState
 	ouroborosCfg.Mempool = n.mempool
+	ouroborosCfg.ChainMempool = n.chainMempool
 	ouroborosCfg.ChainsyncState = n.chainsyncState
 	ouroborosCfg.ConnManager = n.connManager
 	ouroborosCfg.PeerGov = n.peerGov
@@ -1106,7 +1113,9 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.apiStorageMode().IsAPI() && utxorpcPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIUtxorpc, utxorpcSelection, utxorpcPort,
+	) {
 		err = plugin.ResolveProvider(
 			n.ctx, n.pluginHost, plugin.CapabilityAPIUtxorpc,
 			utxorpcSelection.Provider, utxorpcSelection.Config,
@@ -1128,7 +1137,7 @@ func (n *Node) reinitializeAPIServers() error {
 		n.bark.ResumeDB(n.db)
 	}
 
-	if midnightServerActive(n.apiStorageMode(), n.config.midnight) {
+	if midnightServerActive(n.config.storageFeatures, n.config.midnight) {
 		var err error
 		n.midnightServer, err = midnightserver.New(
 			n.midnightServerConfig(),
@@ -1150,7 +1159,9 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.apiStorageMode().IsAPI() && blockfrostPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIBlockfrost, blockfrostSelection, blockfrostPort,
+	) {
 		adapter, err := blockfrost.NewNodeAdapter(
 			n.ledgerState, n.mempool, n.indexerStore,
 		)
@@ -1178,7 +1189,9 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.apiStorageMode().IsAPI() && kupoPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIKupo, kupoSelection, kupoPort,
+	) {
 		adapter, err := kupo.NewNodeAdapter(
 			n.ledgerState, n.indexerStore,
 		)
@@ -1206,7 +1219,9 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if n.apiStorageMode().IsAPI() && meshPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIMesh, meshSelection, meshPort,
+	) {
 		var genesisHash string
 		if nc := n.config.cardanoNodeConfig; nc != nil {
 			genesisHash = nc.ByronGenesisHash
@@ -1246,7 +1261,9 @@ func (n *Node) reinitializeAPIServers() error {
 	if err != nil {
 		return err
 	}
-	if mcpPort > 0 {
+	if n.apiProviderEnabled(
+		plugin.CapabilityAPIMcp, mcpSelection, mcpPort,
+	) {
 		err = plugin.ResolveProvider(
 			n.ctx, n.pluginHost, plugin.CapabilityAPIMcp,
 			mcpSelection.Provider, mcpSelection.Config,
@@ -1255,6 +1272,7 @@ func (n *Node) reinitializeAPIServers() error {
 				Database:           n.apiDatabase(),
 				LedgerState:        n.ledgerState,
 				Ready:              n.apiReadiness(),
+				AddressLookup:      n.mcpAddressLookup(),
 				Mempool:            n.mempool,
 				Host:               n.config.bindAddr,
 				Network:            n.config.network,
@@ -1266,7 +1284,7 @@ func (n *Node) reinitializeAPIServers() error {
 		}
 	}
 
-	if n.apiStorageMode().IsAPI() {
+	if n.storageFeatureEnabled(plugin.StorageFeatureOffchainMetadata) {
 		fetcher, err := offchainmetadata.New(
 			n.offchainMetadataConfig(),
 		)
@@ -1277,7 +1295,8 @@ func (n *Node) reinitializeAPIServers() error {
 		if err := n.offchainMetadataFetcher.Start(n.ctx); err != nil { //nolint:contextcheck
 			return fmt.Errorf("restarting off-chain metadata fetcher: %w", err)
 		}
-		if n.config.tokenRegistry.Enabled {
+		if n.storageFeatureEnabled(plugin.StorageFeatureCIP26) &&
+			n.config.tokenRegistry.Enabled {
 			sync, err := n.newTokenRegistrySync()
 			if err != nil {
 				return fmt.Errorf("recreate token registry sync: %w", err)
@@ -1357,7 +1376,7 @@ func (n *Node) storageSelections() internalplugins.StorageSelections {
 	return internalplugins.StorageSelections{
 		Blob:     n.config.pluginSelections[plugin.CapabilityStorageBlob],
 		Metadata: n.config.pluginSelections[plugin.CapabilityStorageMetadata],
-		SplitIndexer: n.splitIndexer() ||
+		IndexerDB: n.hasIndexerDB() ||
 			(n.config.cfg != nil && n.config.cfg.ServerCoreNamespace),
 	}
 }
@@ -1478,7 +1497,7 @@ func (n *Node) Snapshot(
 		stagedIndexer string
 		indexerMeta   indexerPayload
 	)
-	if n.splitIndexer() {
+	if n.hasIndexerDB() {
 		if err := n.checkIndexerSnapshotSupported(); err != nil {
 			return lifecycle.Manifest{}, err
 		}
@@ -1578,7 +1597,7 @@ func (n *Node) Restore(
 	restoreStorage := n.restoreStorageConfig()
 	validateManifest := func(m lifecycle.Manifest) error {
 		compatibilityGates := n.nodeSettingsGateValues()
-		if n.splitIndexer() {
+		if n.hasIndexerDB() {
 			compatibilityGates["indexer_layout"] = n.indexerLayout()
 		}
 		if n.config.networkMagic != 0 {
@@ -1605,7 +1624,7 @@ func (n *Node) Restore(
 		}
 		return nil
 	}
-	if n.splitIndexer() {
+	if n.hasIndexerDB() {
 		// Refuse an incompatible snapshot before pausing the node. Restore
 		// validates the manifest again before touching any staged stores.
 		manifest, err := lifecycle.PeekManifest(
@@ -2097,7 +2116,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			n.config.cardanoNodeConfig, "", n.config.network,
 		),
 	}
-	if n.splitIndexer() && n.config.cfg != nil &&
+	if n.hasIndexerDB() && n.config.cfg != nil &&
 		storageadopt.SupportsAPIAdoption(n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider) {
 		restoreStorage.AdoptLegacyAPI = func(ctx context.Context, stagingDir string) error {
 			cfg := *n.config.cfg
@@ -2109,6 +2128,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
 			return storageadopt.AdoptStagedAPI(
 				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,
+				bark.ArchiveStore,
 			)
 		}
 	}

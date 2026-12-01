@@ -16,10 +16,12 @@
 package sqlstore
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
@@ -27,13 +29,29 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-const assetHolderGroups = `
+// Live asset reads select an asset's holdings with deleted_slot = 0, a range
+// of idx_asset_holding_asset_deleted, so they read neither the holdings nor
+// the utxo rows of spent outputs. The holding's copy of its output's
+// deleted_slot is what makes that possible; see asset_holding.go.
+
+func assetHolderGroups() string {
+	return `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS a ON a.asset_id = i.id
-INNER JOIN utxo AS u ON u.id = a.utxo_id
-INNER JOIN utxo_address AS ua ON ua.utxo_id = u.id
-WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0
+INNER JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
+WHERE i.policy_id = ? AND i.name = ? AND a.deleted_slot = 0
 GROUP BY ua.address`
+}
+
+func assetHolderAddressCheckQuery() string {
+	return `
+SELECT 1 FROM asset_identity AS i
+INNER JOIN asset_holding AS a ON a.asset_id = i.id
+LEFT JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
+WHERE i.policy_id = ? AND i.name = ? AND a.deleted_slot = 0
+  AND ua.utxo_id IS NULL
+LIMIT 1`
+}
 
 func (s *Store) GetAssetHolders(
 	query models.AssetHolderQuery,
@@ -48,14 +66,10 @@ func (s *Store) GetAssetHolders(
 	}
 	args := []any{query.PolicyID, nonNilName(query.AssetName)}
 	var missing int
-	err = db.QueryRowContext(ctx, s.dialect.Rebind(`
-SELECT 1 FROM asset_identity AS i
-INNER JOIN asset_holding AS a ON a.asset_id = i.id
-INNER JOIN utxo AS u ON u.id = a.utxo_id
-LEFT JOIN utxo_address AS ua ON ua.utxo_id = u.id
-WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0
-  AND ua.utxo_id IS NULL
-LIMIT 1`), args...).Scan(&missing)
+	holderGroups := assetHolderGroups()
+	err = db.QueryRowContext(ctx, s.dialect.Rebind(
+		assetHolderAddressCheckQuery(),
+	), args...).Scan(&missing)
 	if err == nil {
 		return nil, 0, errors.New("live UTxO address is unavailable")
 	}
@@ -64,7 +78,7 @@ LIMIT 1`), args...).Scan(&missing)
 	}
 	var total int
 	if err := db.QueryRowContext(ctx, s.dialect.Rebind(
-		`SELECT COUNT(*) FROM (SELECT 1`+assetHolderGroups+`) AS holders`,
+		`SELECT COUNT(*) FROM (SELECT 1`+holderGroups+`) AS holders`,
 	), args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count asset holders: %w", err)
 	}
@@ -79,7 +93,7 @@ LIMIT 1`), args...).Scan(&missing)
 	if s.dialect.Name() == "sqlite" {
 		sumExpression = "dingo_uint64_sum(a.amount)"
 	} else {
-		overflowSQL := `SELECT 1` + assetHolderGroups +
+		overflowSQL := `SELECT 1` + holderGroups +
 			` HAVING ` + sumExpression +
 			` > CAST('18446744073709551615' AS DECIMAL(20, 0)) LIMIT 1`
 		var overflow int
@@ -96,7 +110,7 @@ LIMIT 1`), args...).Scan(&missing)
 		}
 	}
 	pageSQL := `SELECT ua.address, ` + sumExpression + ` AS quantity` +
-		assetHolderGroups + ` ORDER BY quantity ` + direction +
+		holderGroups + ` ORDER BY quantity ` + direction +
 		`, ua.address ` + direction + ` LIMIT ? OFFSET ?`
 	rows, err := db.QueryContext(
 		ctx,
@@ -158,9 +172,32 @@ func assetQuantityQuery(sumExpression string) string {
 SELECT ` + sumExpression + `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS h ON h.asset_id = i.id
-INNER JOIN utxo ON h.utxo_id = utxo.id
-WHERE i.policy_id = ? AND i.name = ? AND utxo.deleted_slot = 0
+WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0
   AND h.amount IS NOT NULL`
+}
+
+// assetQuantitySum is the dialect's aggregate over h.amount. The sqlite
+// aggregate refuses a total past 64 bits itself; the others sum DECIMAL(20, 0)
+// and parseAssetQuantity rejects a total past 64 bits.
+func (s *Store) assetQuantitySum() string {
+	if s.dialect.Name() == "sqlite" {
+		return "dingo_uint64_sum(h.amount)"
+	}
+	return "SUM(CAST(h.amount AS DECIMAL(20, 0)))"
+}
+
+func parseAssetQuantity(raw sql.NullString) (uint64, error) {
+	if !raw.Valid {
+		return 0, nil
+	}
+	total, err := strconv.ParseUint(raw.String, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return 0, errors.New("asset quantity overflow")
+		}
+		return 0, fmt.Errorf("decode asset quantity: %w", err)
+	}
+	return total, nil
 }
 
 // GetAssetQuantityByPolicyAndName sums the live holdings of an asset in the
@@ -176,30 +213,121 @@ func (s *Store) GetAssetQuantityByPolicyAndName(
 	if err != nil {
 		return 0, err
 	}
-	sumExpression := "SUM(CAST(h.amount AS DECIMAL(20, 0)))"
-	if s.dialect.Name() == "sqlite" {
-		sumExpression = "dingo_uint64_sum(h.amount)"
-	}
 	var raw sql.NullString
 	err = db.QueryRowContext(ctx, s.dialect.Rebind(
-		assetQuantityQuery(sumExpression)),
+		assetQuantityQuery(s.assetQuantitySum())),
 		policyID[:], nonNilName(assetName),
 	).Scan(&raw)
 	if err != nil {
-		// The sqlite aggregate refuses a sum beyond 64 bits itself.
 		return 0, err
 	}
-	if !raw.Valid {
-		return 0, nil
+	return parseAssetQuantity(raw)
+}
+
+// GetAssetQuantitiesByPolicyAndName sums the live holdings of every asset in
+// assets with one grouped statement per bind-parameter chunk, rather than one
+// statement per asset. The result is aligned with assets; an asset with no
+// live holding totals zero.
+func (s *Store) GetAssetQuantitiesByPolicyAndName(
+	assets []models.MintedAsset,
+	txn types.Txn,
+) ([]uint64, error) {
+	ret := make([]uint64, len(assets))
+	if len(assets) == 0 {
+		return ret, nil
 	}
-	total, err := strconv.ParseUint(raw.String, 10, 64)
+	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
-		if errors.Is(err, strconv.ErrRange) {
-			return 0, errors.New("asset quantity overflow")
-		}
-		return 0, fmt.Errorf("decode asset quantity: %w", err)
+		return nil, err
 	}
-	return total, nil
+	// policy_id is a fixed 28 bytes, so policy || name is an unambiguous key.
+	key := func(policyID, name []byte) string {
+		return string(policyID) + string(name)
+	}
+	unique := make([]models.MintedAsset, 0, len(assets))
+	seen := make(map[string]struct{}, len(assets))
+	for _, asset := range assets {
+		k := key(asset.PolicyId, asset.Name)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, asset)
+	}
+	// Each asset binds its policy ID and name.
+	chunkSize := max(s.dialect.ParameterLimit()/2, 1)
+	totals := make(map[string]uint64, len(unique))
+	sum := s.assetQuantitySum()
+	for start := 0; start < len(unique); start += chunkSize {
+		chunk := unique[start:min(start+chunkSize, len(unique))]
+		query, args := assetQuantitiesQuery(sum, chunk)
+		if err := s.sumAssetQuantityChunk(
+			ctx, db, query, args, totals, key,
+		); err != nil {
+			return nil, err
+		}
+	}
+	for i, asset := range assets {
+		ret[i] = totals[key(asset.PolicyId, asset.Name)]
+	}
+	return ret, nil
+}
+
+// assetQuantitiesQuery is the grouped quantity statement for assets, with
+// its arguments, totalling each asset's live holdings with sumExpression.
+// Grouping leads with h.asset_id: grouping by (policy_id, name) alone lets
+// SQLite scan the asset_identity unique index for its order instead of
+// searching it once per requested key.
+func assetQuantitiesQuery(
+	sumExpression string,
+	assets []models.MintedAsset,
+) (string, []any) {
+	var where strings.Builder
+	args := make([]any, 0, 2*len(assets))
+	for i, asset := range assets {
+		if i > 0 {
+			where.WriteString(" OR ")
+		}
+		where.WriteString("(i.policy_id = ? AND i.name = ?)")
+		args = append(args, asset.PolicyId, nonNilName(asset.Name))
+	}
+	return `
+SELECT i.policy_id, i.name, ` + sumExpression + `
+FROM asset_identity AS i
+INNER JOIN asset_holding AS h ON h.asset_id = i.id
+WHERE h.deleted_slot = 0 AND h.amount IS NOT NULL
+  AND (` + where.String() + `)
+GROUP BY h.asset_id, i.policy_id, i.name`, args
+}
+
+// sumAssetQuantityChunk runs one grouped quantity statement and records each
+// total in totals under key.
+func (s *Store) sumAssetQuantityChunk(
+	ctx context.Context,
+	db queryer,
+	query string,
+	args []any,
+	totals map[string]uint64,
+	key func(policyID, name []byte) string,
+) error {
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var policyID, name []byte
+		var raw sql.NullString
+		if err := rows.Scan(&policyID, &name, &raw); err != nil {
+			return err
+		}
+		total, err := parseAssetQuantity(raw)
+		if err != nil {
+			return err
+		}
+		totals[key(policyID, name)] = total
+	}
+	return rows.Err()
 }
 
 func (s *Store) GetAssetMintBurnInfo(

@@ -40,6 +40,7 @@ func TestSQLiteOverlayInsertRetainsClosureHistoryThroughBarriers(t *testing.T) {
 				txn := store.Transaction(t.Context())
 				t.Cleanup(func() { _ = txn.Rollback() })
 				acc := store.NewLeiosClosureBatchAccumulator()
+				bindTestPayloads(t, store, acc)
 				enabled, err := store.EnableLeiosClosureUtxoOverlay(
 					acc,
 					txn,
@@ -76,7 +77,7 @@ func TestSQLiteOverlayInsertRetainsClosureHistoryThroughBarriers(t *testing.T) {
 				}
 				require.NoError(t, store.FlushBatch(acc, txn))
 				require.NoError(t, txn.Commit())
-				wantStatements := uint64(2)
+				wantStatements := uint64(3)
 				if limit != 0 {
 					wantStatements = 1
 				}
@@ -110,6 +111,7 @@ func TestRetainedOverlayBarrierFlushesBeforeAssetReads(t *testing.T) {
 			txn := store.Transaction(t.Context())
 			t.Cleanup(func() { _ = txn.Rollback() })
 			acc := store.NewLeiosClosureBatchAccumulator()
+			bindTestPayloads(t, store, acc)
 			enabled, err := store.EnableLeiosClosureUtxoOverlay(
 				acc, txn, transactions,
 			)

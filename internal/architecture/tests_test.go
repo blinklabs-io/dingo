@@ -294,9 +294,22 @@ func requiresBuildTag(expr constraint.Expr, tag string) bool {
 const modulePath = "github.com/blinklabs-io/dingo"
 
 type importBoundaryRule struct {
-	from      string
-	forbidden []string
-	reason    string
+	from           string
+	forbidden      []string
+	forbiddenExact []string
+	// forbiddenTypes rejects concrete types from otherwise permitted imports.
+	// Tests may still compose the concrete implementation with the interface;
+	// this constraint applies to production files only.
+	forbiddenTypes map[string][]string
+	// forbiddenTypeFunctionExemptions permits a forbidden concrete type only
+	// inside the named function. It exists for exported compatibility APIs;
+	// execution paths remain subject to forbiddenTypes.
+	forbiddenTypeFunctionExemptions map[string]map[string][]string
+	reason                          string
+	// fileImportExemptions maps one repository-relative Go file to the
+	// forbidden packages it may import. Keep each exemption exact and name
+	// the compatibility or composition reason beside it.
+	fileImportExemptions map[string][]string
 	// testImportExemptions maps a repository-relative _test.go file to the
 	// forbidden packages it may import. Keep each entry to a test that must
 	// compose both sides of the boundary, and name the reason beside it.
@@ -304,9 +317,77 @@ type importBoundaryRule struct {
 }
 
 // importBoundaryRules encode reviewed package directions for critical domains.
-// When an architecture review approves a new dependency, update this list in
-// the same change as ARCHITECTURE.md and keep the reason field explicit.
+// Update this list when a dependency direction changes and keep its reason
+// explicit. Update ARCHITECTURE.md when that changes an ownership boundary.
 var importBoundaryRules = []importBoundaryRule{
+	{
+		from: "chain",
+		forbidden: []string{
+			"ledger",
+			"chainselection",
+		},
+		forbiddenExact: []string{"consensus"},
+		reason: "chain consumes ledger and consensus through sdk/chain roles " +
+			"and neutral points and tips",
+	},
+	{
+		from:           "chainselection",
+		forbidden:      []string{"chain", "ledger"},
+		forbiddenExact: []string{"consensus"},
+		reason: "chain selection consumes consensus through the sdk/chain role " +
+			"and neutral points and tips",
+		fileImportExemptions: map[string][]string{
+			// Preserves the exported ChainSelectorConfig.Consensus field's
+			// exact pre-SDK type while production composition uses ConsensusRole.
+			"chainselection/consensus_compat.go": {"consensus"},
+		},
+	},
+	{
+		from: "ouroboros",
+		forbiddenTypes: map[string][]string{
+			"ledger": {"LedgerState"},
+		},
+		forbiddenTypeFunctionExemptions: map[string]map[string][]string{
+			"ouroboros/wiring.go": {
+				"LedgerState": {"ledger.LedgerState"},
+			},
+		},
+		reason: "network protocols depend on the ledger role instead of the " +
+			"built-in ledger implementation",
+	},
+	{
+		from: "ledger/forging",
+		forbidden: []string{
+			"chain",
+			"chainselection",
+			"consensus",
+			"ledger/leader",
+			"ouroboros",
+		},
+		forbiddenExact: []string{"ledger"},
+		reason: "block production consumes the leader check, forged-block " +
+			"validation and block publication through the sdk/chain " +
+			"consensus and network roles",
+	},
+	{
+		from: "ledger/leader",
+		forbidden: []string{
+			"chain",
+			"chainselection",
+			"ledger/forging",
+			"ouroboros",
+		},
+		forbiddenExact: []string{"ledger"},
+		reason: "leader election is the schedule behind the sdk/chain " +
+			"consensus role and reads ledger state only through its own " +
+			"provider interfaces",
+	},
+	{
+		from:      "mempool",
+		forbidden: []string{"sdk"},
+		reason: "built-in mempool providers stay below the chain-role boundary; " +
+			"node composition adapts them to the SDK role",
+	},
 	{
 		from: "ledger",
 		forbidden: []string{
@@ -316,7 +397,7 @@ var importBoundaryRules = []importBoundaryRule{
 		},
 		reason: "ledger owns validation and state, while node wiring translates " +
 			"neutral events/callbacks into networking or mempool actions",
-		testImportExemptions: map[string][]string{
+		fileImportExemptions: map[string][]string{
 			// Drives a Dijkstra collateral-return transaction through both
 			// mempool admission and ledger block application.
 			"ledger/dijkstra_collateral_return_production_test.go": {
@@ -467,6 +548,120 @@ func TestImportBoundaries(t *testing.T) {
 	}
 }
 
+func TestImportBoundaryCompatibilityExemptionIsFileScoped(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := t.TempDir()
+	rule := importBoundaryRule{
+		from:           "chainselection",
+		forbidden:      []string{"ledger"},
+		forbiddenExact: []string{"consensus"},
+		reason:         "test boundary",
+		fileImportExemptions: map[string][]string{
+			"chainselection/consensus_compat.go": {"consensus"},
+		},
+	}
+	tests := []struct {
+		name          string
+		relPath       string
+		importPath    string
+		wantViolation bool
+	}{
+		{
+			name:       "exact compatibility file",
+			relPath:    "chainselection/consensus_compat.go",
+			importPath: modulePath + "/consensus",
+		},
+		{
+			name:          "sibling file",
+			relPath:       "chainselection/selector.go",
+			importPath:    modulePath + "/consensus",
+			wantViolation: true,
+		},
+		{
+			name:          "nested file with matching basename",
+			relPath:       "chainselection/internal/consensus_compat.go",
+			importPath:    modulePath + "/consensus",
+			wantViolation: true,
+		},
+		{
+			name:          "different forbidden package",
+			relPath:       "chainselection/consensus_compat.go",
+			importPath:    modulePath + "/ledger",
+			wantViolation: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			file := filepath.Join(
+				repoRoot,
+				filepath.FromSlash(test.relPath),
+			)
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				t.Fatalf("create fixture directory: %v", err)
+			}
+			source := fmt.Sprintf(
+				"package fixture\nimport _ %q\n",
+				test.importPath,
+			)
+			if err := os.WriteFile(file, []byte(source), 0o600); err != nil {
+				t.Fatalf("write fixture: %v", err)
+			}
+			violations, err := importBoundaryViolationsForFile(
+				repoRoot,
+				rule,
+				file,
+			)
+			if err != nil {
+				t.Fatalf("check fixture: %v", err)
+			}
+			if test.wantViolation && len(violations) == 0 {
+				t.Fatal("expected forbidden import violation")
+			}
+			if !test.wantViolation && len(violations) != 0 {
+				t.Fatalf("unexpected violations: %v", violations)
+			}
+		})
+	}
+}
+
+func TestForbiddenTypeFunctionExemptionIsScopedToNamedFunction(t *testing.T) {
+	repoRoot := t.TempDir()
+	packageDir := filepath.Join(repoRoot, "ouroboros")
+	if err := os.MkdirAll(packageDir, 0o755); err != nil {
+		t.Fatalf("create fixture package: %v", err)
+	}
+	file := filepath.Join(packageDir, "wiring.go")
+	source := `package ouroboros
+import "github.com/blinklabs-io/dingo/ledger"
+type Ouroboros struct{}
+func (*Ouroboros) LedgerState() *ledger.LedgerState { return nil }
+func (*Ouroboros) OtherLedgerState() *ledger.LedgerState { return nil }
+`
+	if err := os.WriteFile(file, []byte(source), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	rule := importBoundaryRule{
+		from: "ouroboros",
+		forbiddenTypes: map[string][]string{
+			"ledger": {"LedgerState"},
+		},
+		forbiddenTypeFunctionExemptions: map[string]map[string][]string{
+			"ouroboros/wiring.go": {
+				"LedgerState": {"ledger.LedgerState"},
+			},
+		},
+		reason: "test boundary",
+	}
+	violations, err := importBoundaryViolationsForFile(repoRoot, rule, file)
+	if err != nil {
+		t.Fatalf("check fixture boundary: %v", err)
+	}
+	if len(violations) != 1 || !strings.Contains(violations[0], "uses ledger.LedgerState") {
+		t.Fatalf("violations = %v, want only OtherLedgerState's result", violations)
+	}
+}
+
 // importBoundaryViolations checks one boundary rule, parsing files in parallel
 // while bounding concurrent parser work to the configured Go CPU parallelism.
 func importBoundaryViolations(
@@ -535,10 +730,7 @@ func importBoundaryViolationsForFile(
 	if err != nil {
 		return nil, err
 	}
-	var exempt []string
-	if strings.HasSuffix(relFile, "_test.go") {
-		exempt = rule.testImportExemptions[relFile]
-	}
+	exempt := rule.fileImportExemptions[relFile]
 
 	var violations []string
 	for _, importPath := range imports {
@@ -557,7 +749,134 @@ func importBoundaryViolationsForFile(
 				),
 			)
 		}
+		for _, forbidden := range rule.forbiddenExact {
+			if importPath != modulePath+"/"+forbidden ||
+				slices.Contains(exempt, forbidden) {
+				continue
+			}
+			violations = append(
+				violations,
+				fmt.Sprintf(
+					"%s imports %s: %s",
+					relFile,
+					importPath,
+					rule.reason,
+				),
+			)
+		}
 	}
+	if !strings.HasSuffix(relFile, "_test.go") {
+		typeViolations, err := forbiddenTypeViolationsForFile(
+			file,
+			relFile,
+			rule,
+		)
+		if err != nil {
+			return nil, err
+		}
+		violations = append(violations, typeViolations...)
+	}
+	return violations, nil
+}
+
+func forbiddenTypeViolationsForFile(
+	file string,
+	relFile string,
+	rule importBoundaryRule,
+) ([]string, error) {
+	if len(rule.forbiddenTypes) == 0 {
+		return nil, nil
+	}
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, nil, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parse types for %s: %w", file, err)
+	}
+
+	aliases := make(map[string]map[string]struct{})
+	var violations []string
+	for _, importSpec := range parsed.Imports {
+		importPath := strings.Trim(importSpec.Path.Value, `"`)
+		for packagePath, typeNames := range rule.forbiddenTypes {
+			if importPath != modulePath+"/"+packagePath {
+				continue
+			}
+			alias := filepath.Base(importPath)
+			if importSpec.Name != nil {
+				alias = importSpec.Name.Name
+			}
+			if alias == "_" {
+				continue
+			}
+			if alias == "." {
+				violations = append(violations, fmt.Sprintf(
+					"%s dot-imports %s: %s",
+					relFile,
+					importPath,
+					rule.reason,
+				))
+				continue
+			}
+			if aliases[alias] == nil {
+				aliases[alias] = make(map[string]struct{})
+			}
+			for _, typeName := range typeNames {
+				aliases[alias][typeName] = struct{}{}
+			}
+		}
+	}
+	functionExemptions := make(map[token.Pos]struct{})
+	fileExemptions := rule.forbiddenTypeFunctionExemptions[relFile]
+	for _, declaration := range parsed.Decls {
+		function, ok := declaration.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		allowedResults := fileExemptions[function.Name.Name]
+		if len(allowedResults) == 0 {
+			continue
+		}
+		ast.Inspect(function, func(node ast.Node) bool {
+			selector, ok := node.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			ident, ok := selector.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if slices.Contains(allowedResults, ident.Name+"."+selector.Sel.Name) {
+				functionExemptions[selector.Pos()] = struct{}{}
+			}
+			return true
+		})
+	}
+	ast.Inspect(parsed, func(node ast.Node) bool {
+		selector, ok := node.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		ident, ok := selector.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		typeNames := aliases[ident.Name]
+		if _, forbidden := typeNames[selector.Sel.Name]; !forbidden {
+			return true
+		}
+		if _, exempt := functionExemptions[selector.Pos()]; exempt {
+			return true
+		}
+		violations = append(violations, fmt.Sprintf(
+			"%s:%d uses %s.%s: %s",
+			relFile,
+			fset.Position(selector.Pos()).Line,
+			ident.Name,
+			selector.Sel.Name,
+			rule.reason,
+		))
+		return true
+	})
 	return violations, nil
 }
 

@@ -61,9 +61,8 @@ type transactionBatchAccumulator struct {
 	debitWithdrawals bool
 	// debitWithdrawalsSet records that the caller chose debitWithdrawals,
 	// which a certified closure honours: its default is to debit.
-	debitWithdrawalsSet  bool
-	validatedAPIRowsOnly bool
-	transactionInsert    *sql.Stmt
+	debitWithdrawalsSet bool
+	transactionInsert   *sql.Stmt
 	// store routes the applied-transaction statements through the Store's
 	// prepared statements; nil runs them unprepared.
 	store                *Store
@@ -89,9 +88,12 @@ type transactionBatchAccumulator struct {
 	// nonces holds block nonces queued by QueueBlockNonce, in application
 	// order, until FlushBatch writes them.
 	nonces []models.BlockNonce
-	// overlay stages UTxO writes in memory when EnableBatchUtxoOverlay
-	// attached one; nil on the per-row path.
+	// overlay stages UTxO writes in memory when
+	// EnableLeiosClosureUtxoOverlay attached one; nil on the per-row path.
 	overlay *utxoOverlay
+	// locator names payloads by their position in the block of the
+	// transaction being applied; see SetPayloadLocator.
+	locator types.PayloadLocator
 }
 
 type poolOpCertSequenceKey struct {
@@ -229,14 +231,20 @@ SELECT id FROM "transaction" WHERE hash = ?`
 // write paths can skip replay cleanup after an insert that created it.
 const appliedTransactionInsertSQL = `-- name: InsertAppliedTransaction :execresult
 INSERT INTO applied_transaction (
-    tx_id, block_hash, metadata, slot, type, fee, collateral_fee, ttl,
+    tx_id, block_id, metadata, slot, type, fee, collateral_fee, ttl,
     block_index, valid
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (tx_id) DO NOTHING`
 
 const appliedTransactionUpdateSQL = `-- name: UpdateAppliedTransactionOnConflict :exec
 UPDATE applied_transaction
-SET block_hash = ?, block_index = ?, slot = ?, collateral_fee = ?
+SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?
+WHERE tx_id = ?`
+
+// restampUtxoCreatedPositionSQL sets the creation position of a
+// transaction's outputs to its application row's slot and block index.
+const restampUtxoCreatedPositionSQL = `-- name: RestampUtxoCreatedPosition :exec
+UPDATE utxo SET created_slot = ?, created_block_index = ?
 WHERE tx_id = ?`
 
 // consumeUtxoSQL is the PostgreSQL and MySQL spend of one input. SQLite
@@ -252,7 +260,7 @@ UPDATE utxo
 SET deleted_slot = ?, spent_at_tx_id = ?
 WHERE ` + refEq + `
   AND deleted_slot = 0 AND spent_at_tx_id IS NULL
-RETURNING ` + utxoConsumedHash + `, output_idx, credential_tag, staking_key, amount`
+RETURNING ` + utxoConsumedHash + `, output_idx, credential_tag, staking_key, amount, id`
 
 // insertUtxoBatchQuery is the SQLite batched insert of rowCount outputs, one
 // of the sizes in sqliteRefs.
@@ -288,9 +296,10 @@ func consumeUtxosBatchQuery(rowCount int, returnStake bool) string {
 func scanConsumedUtxoRows(
 	rows *sql.Rows,
 	returnStake bool,
-) (map[string]struct{}, []stakeCredentialDelta, error) {
+) (map[string]struct{}, []stakeCredentialDelta, []int64, error) {
 	updated := make(map[string]struct{})
 	var deltas []stakeCredentialDelta
+	var ids []int64
 	for rows.Next() {
 		var (
 			txID      []byte
@@ -298,37 +307,39 @@ func scanConsumedUtxoRows(
 			tag       int64
 			key       []byte
 			amount    sql.NullString
+			id        int64
 		)
 		if returnStake {
 			if err := rows.Scan(
-				&txID, &outputIdx, &tag, &key, &amount,
+				&txID, &outputIdx, &tag, &key, &amount, &id,
 			); err != nil {
 				_ = rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
+			ids = append(ids, id)
 			delta, ok, err := consumedUtxoStakeDelta(tag, key, amount)
 			if err != nil {
 				_ = rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if ok {
 				deltas = append(deltas, delta)
 			}
 		} else if err := rows.Scan(&txID, &outputIdx); err != nil {
 			_ = rows.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		updated[utxoIdentityKey(txID, outputIdx)] = struct{}{}
 	}
 	rowsErr := rows.Err()
 	closeErr := rows.Close()
 	if rowsErr != nil {
-		return nil, nil, rowsErr
+		return nil, nil, nil, rowsErr
 	}
 	if closeErr != nil {
-		return nil, nil, closeErr
+		return nil, nil, nil, closeErr
 	}
-	return updated, deltas, nil
+	return updated, deltas, ids, nil
 }
 
 func utxoIdentityKey(txID []byte, outputIdx uint32) string {
@@ -523,17 +534,22 @@ type transactionRowOps struct {
 	// refreshAddressOrder asks for the address-page position of the
 	// transaction's outputs to be refreshed after its application row is
 	// written. API storage mode sets it; a staged UTxO overlay does not,
-	// because it refreshes when it writes the staged rows.
+	// because it writes its outputs' address rows after the application row.
 	refreshAddressOrder bool
+	// skipCreatedPositionRestamp is set under a staged UTxO overlay, which
+	// is admitted only when none of its transactions' outputs is stored, so
+	// there is no stored output to restamp, and which forbids writes to utxo
+	// before its flush.
+	skipCreatedPositionRestamp bool
 }
 
 // insertIdentityRow returns the id of the identity row of hash, inserting the
-// row if absent.
+// row if absent, and whether this call inserted it.
 func insertIdentityRow(
 	dialect string,
 	ops transactionRowOps,
 	hash any,
-) (int64, error) {
+) (int64, bool, error) {
 	var (
 		id  int64
 		err error
@@ -547,18 +563,19 @@ func insertIdentityRow(
 			id, err = insertedRowID(result)
 		}
 	}
+	inserted := err == nil
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ops.queryRow(transactionIdentityIDSQL, hash).Scan(&id)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("insert transaction identity: %w", err)
+		return 0, false, fmt.Errorf("insert transaction identity: %w", err)
 	}
-	return id, nil
+	return id, inserted, nil
 }
 
 // insertTransactionRows resolves the identity row of args[0], inserting it
 // if absent, then writes the application row. args are the ten values of
-// applied_transaction in column order after the hash: hash, block_hash,
+// applied_transaction in column order after the hash: hash, block hash,
 // metadata, slot, type, fee, collateral_fee, ttl, block_index, valid. It
 // returns the identity row id and whether the application row was created;
 // on a replay the application row's position fields are updated.
@@ -573,11 +590,15 @@ func insertTransactionRows(
 			len(args),
 		)
 	}
-	id, err := insertIdentityRow(dialect, ops, args[0])
+	id, identityInserted, err := insertIdentityRow(dialect, ops, args[0])
 	if err != nil {
 		return 0, false, err
 	}
-	applied := append([]any{id}, args[1:]...)
+	blockID, err := resolveBlockID(ops.queryRow, ops.exec, args[1])
+	if err != nil {
+		return 0, false, err
+	}
+	applied := append([]any{id, blockID}, args[2:]...)
 	result, err := ops.exec(appliedTransactionInsertSQL, applied...)
 	if err != nil {
 		return 0, false, fmt.Errorf("insert applied transaction: %w", err)
@@ -590,9 +611,23 @@ func insertTransactionRows(
 	if !created {
 		if _, err := ops.exec(
 			appliedTransactionUpdateSQL,
-			args[1], args[8], args[3], args[6], id,
+			blockID, args[8], args[3], args[6], id,
 		); err != nil {
 			return 0, false, fmt.Errorf("update applied transaction: %w", err)
+		}
+	}
+	// An output stored before its producer was applied, or applied at
+	// another position, still carries its old creation position, and a write
+	// that applies the producer without replaying its outputs, such as gap
+	// or metadata-only ingestion, reaches no output insert to restamp it. A
+	// freshly inserted identity row has no outputs yet.
+	if !identityInserted && !ops.skipCreatedPositionRestamp {
+		if _, err := ops.exec(
+			restampUtxoCreatedPositionSQL, args[3], args[8], id,
+		); err != nil {
+			return 0, false, fmt.Errorf(
+				"restamp UTxO creation position: %w", err,
+			)
 		}
 	}
 	if ops.refreshAddressOrder {
@@ -674,7 +709,8 @@ func (a *transactionBatchAccumulator) insertTransaction(
 		dialect = "mysql"
 	}
 	id, isNew, err := insertTransactionRows(dialect, transactionRowOps{
-		refreshAddressOrder: a.apiRowsOnly() && a.overlay == nil,
+		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
+		skipCreatedPositionRestamp: a.overlay != nil,
 		insertIdentity: func(hash any) (sql.Result, error) {
 			a.countInsert()
 			return a.transactionInsert.ExecContext(ctx, hash)
@@ -690,6 +726,9 @@ func (a *transactionBatchAccumulator) insertTransaction(
 			return db.ExecContext(ctx, query, args...)
 		},
 		queryRow: func(query string, args ...any) *sql.Row {
+			if a.store != nil {
+				return a.store.queryRowCached(ctx, db, query, args...)
+			}
 			return db.QueryRowContext(ctx, query, args...)
 		},
 	}, args)
@@ -965,22 +1004,8 @@ func (s *Store) NewLeiosClosureBatchAccumulator() types.MetadataBatchAccumulator
 	}
 }
 
-// NewValidatedBlockBatchAccumulator defers API indexes while keeping every
-// stateful transaction effect visible to subsequent validation.
-func (s *Store) NewValidatedBlockBatchAccumulator() types.MetadataBatchAccumulator {
-	if s.storageMode != types.StorageModeAPI {
-		return nil
-	}
-	return &transactionBatchAccumulator{
-		sqlite:               s.dialect.Name() == "sqlite",
-		validatedAPIRowsOnly: true,
-		sqlOperations:        s.sqlOperations,
-		store:                s,
-	}
-}
-
 func (a *transactionBatchAccumulator) apiRowsOnly() bool {
-	return a.leiosAPIRowsOnly || a.validatedAPIRowsOnly
+	return a.leiosAPIRowsOnly
 }
 
 // LeiosClosureRowsOnly identifies the ordered API-detail accumulator.
@@ -996,8 +1021,7 @@ func (s *Store) SetTransactionLeiosClosureBatched(
 	txn types.Txn, protocolMajor uint64,
 ) error {
 	acc, ok := accumulator.(*transactionBatchAccumulator)
-	if !ok || !acc.leiosAPIRowsOnly ||
-		(acc.overlay != nil && !acc.overlay.retainHistory) {
+	if !ok || !acc.leiosAPIRowsOnly {
 		return errors.New("closure batching requires an API-only accumulator")
 	}
 	if txn == nil {
@@ -1135,6 +1159,24 @@ func (s *Store) setTransactionWithAccumulator(
 		}
 	}
 	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
+	locate := payloadLocate(payloadLocatorFor(txn, batchedAccumulator))
+	if metadataValue != nil {
+		var err error
+		if metadataValue, err = locate(metadataValue); err != nil {
+			return fmt.Errorf("locate transaction metadata: %w", err)
+		}
+		for i := range metadataLabels {
+			metadataLabels[i].CborValue, err = locate(
+				metadataLabels[i].CborValue,
+			)
+			if err != nil {
+				return fmt.Errorf(
+					"locate metadata label %d: %w",
+					metadataLabels[i].Label, err,
+				)
+			}
+		}
+	}
 	if batchedAccumulator != nil && txn == nil {
 		defer batchedAccumulator.resetStatement()
 	}
@@ -1147,7 +1189,7 @@ func (s *Store) setTransactionWithAccumulator(
 	if batchedAccumulator != nil {
 		overlay = batchedAccumulator.overlay
 	}
-	if overlay != nil && overlay.retainHistory {
+	if overlay != nil {
 		if !batchedAccumulator.leiosAPIRowsOnly ||
 			!tolerateConsumedInputConflict ||
 			historicalBackfill ||
@@ -1217,21 +1259,7 @@ func (s *Store) setTransactionWithAccumulator(
 				return err
 			}
 			phase.next(ctx, "dingo.sqlstore.tx.identity")
-			if overlay != nil && !overlay.retainHistory {
-				transactionID, err = overlay.stageTransaction(
-					hash,
-					point.Hash,
-					metadataValue,
-					point.Slot,
-					transaction.Type(),
-					decimalUint64(transactionFee(transaction)),
-					decimalUint64(types.Uint64(collateralFee)),
-					decimalUint64(types.Uint64(transaction.TTL())),
-					index,
-					transaction.IsValid(),
-				)
-				transactionIsNew = true
-			} else if batched := batchedAccumulator; batched != nil {
+			if batched := batchedAccumulator; batched != nil {
 				var id uint
 				id, transactionIsNew, err = batched.insertTransaction(ctx, db,
 					hash,
@@ -1376,21 +1404,15 @@ func (s *Store) setTransactionWithAccumulator(
 					skipped,
 					produced,
 				)
-				if overlay.retainHistory {
-					for i := range producedModels {
-						output := overlay.created[newOverlayKey(producedModels[i].TxId, producedModels[i].OutputIdx)]
-						producedModels[i].ID = uint(output.id)
-					}
-					phase.next(ctx, "dingo.sqlstore.tx.api_details")
-					if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew); err != nil {
-						return err
-					}
-					if err := staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit()); err != nil {
-						return err
-					}
-					return nil
+				for i := range producedModels {
+					output := overlay.created[newOverlayKey(producedModels[i].TxId, producedModels[i].OutputIdx)]
+					producedModels[i].ID = uint(output.id)
 				}
-				return nil
+				phase.next(ctx, "dingo.sqlstore.tx.api_details")
+				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate); err != nil {
+					return err
+				}
+				return staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit())
 			}
 			producedModelPtrs := make([]*models.Utxo, len(producedModels))
 			for i := range producedModels {
@@ -1443,6 +1465,7 @@ func (s *Store) setTransactionWithAccumulator(
 				producedModels,
 				&staged,
 				transactionIsNew,
+				locate,
 			); err != nil {
 				return err
 			}
@@ -1487,6 +1510,9 @@ func (s *Store) setTransactionWithAccumulator(
 				end := min(start+utxoSpendBatchSize, len(uniqueConsumed))
 				batch := uniqueConsumed[start:end]
 				updated := make(map[string]struct{}, len(batch))
+				// spentIDs collects the rows this batch spent by id, whose
+				// holdings take the new deleted_slot below.
+				var spentIDs []int64
 				// Outputs this store inserted are spent by row id; the rest,
 				// and any cached row the update did not find live, go by
 				// reference below.
@@ -1498,6 +1524,9 @@ func (s *Store) setTransactionWithAccumulator(
 					)
 					if err != nil {
 						return err
+					}
+					for key := range cachedUpdated {
+						spentIDs = append(spentIDs, cached[key].id)
 					}
 					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
 					rest := make([]models.UtxoId, 0, len(batch))
@@ -1519,7 +1548,7 @@ func (s *Store) setTransactionWithAccumulator(
 					if err != nil {
 						return err
 					}
-					updatedRows, deltas, scanErr := scanConsumedUtxoRows(
+					updatedRows, deltas, ids, scanErr := scanConsumedUtxoRows(
 						rows,
 						true,
 					)
@@ -1527,6 +1556,7 @@ func (s *Store) setTransactionWithAccumulator(
 						return scanErr
 					}
 					updated = updatedRows
+					spentIDs = append(spentIDs, ids...)
 					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
 				} else if s.dialect.Name() == "sqlite" && len(batch) == 1 {
 					rows, err := s.queryRowsCached(
@@ -1539,13 +1569,14 @@ func (s *Store) setTransactionWithAccumulator(
 					if err != nil {
 						return err
 					}
-					updatedRows, deltas, scanErr := scanConsumedUtxoRows(
+					updatedRows, deltas, ids, scanErr := scanConsumedUtxoRows(
 						rows, true,
 					)
 					if scanErr != nil {
 						return scanErr
 					}
 					updated = updatedRows
+					spentIDs = append(spentIDs, ids...)
 					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
 				} else {
 					for _, ref := range batch {
@@ -1562,8 +1593,18 @@ func (s *Store) setTransactionWithAccumulator(
 						}
 						if affected > 0 {
 							updated[utxoIdentityKey(ref.Hash, ref.Idx)] = struct{}{}
+							if err := s.syncAssetHoldingsByRef(
+								ctx, db, ref.Hash, ref.Idx,
+							); err != nil {
+								return err
+							}
 						}
 					}
+				}
+				if err := s.syncAssetHoldingsByIDs(
+					ctx, db, spentIDs,
+				); err != nil {
+					return err
 				}
 
 				for _, utxoID := range batch {
@@ -1711,7 +1752,7 @@ func (s *Store) setTransactionWithAccumulator(
 	if err != nil || batchedAccumulator == nil {
 		return err
 	}
-	retained := batchedAccumulator.overlay != nil && batchedAccumulator.overlay.retainHistory
+	retained := batchedAccumulator.overlay != nil
 	if !batchedAccumulator.apiRowsOnly() || retained {
 		if err := batchedAccumulator.addStakeDeltas(batchedStakeDeltas, point.Slot); err != nil {
 			return err
@@ -1919,7 +1960,7 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 			}
 			// The delete below removes these transactions' certificate and
 			// context rows, the keys their pool certificates rank by. A
-			// drained pools family has no pool rows to refresh.
+			// store without pool rows has none to refresh.
 			var poolHashes [][]byte
 			poolHashes, err = poolHashesOfTransactions(ctx, db, txIDs)
 			if err != nil {
@@ -1959,6 +2000,13 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 						err,
 					)
 				}
+				if err := s.clearAssetHoldingsSpentWhere(
+					ctx, db,
+					"u.spent_at_tx_id IN ("+bindPlaceholders(len(idArgs))+")",
+					idArgs...,
+				); err != nil {
+					return err
+				}
 				if _, err := db.ExecContext(ctx, `
 UPDATE utxo SET spent_at_tx_id = NULL, deleted_slot = 0
 WHERE spent_at_tx_id IN (`+bindPlaceholders(len(idArgs))+`)`,
@@ -1993,6 +2041,9 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 				`DELETE FROM applied_transaction WHERE slot > ?`,
 				slot,
 			); err != nil {
+				return err
+			}
+			if err := s.rollbackContentRows(ctx, db, slot); err != nil {
 				return err
 			}
 			// A rolled-back transaction's identity row is deleted unless
@@ -2031,7 +2082,7 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 // natively; MySQL's dialect layer emulates it from the insert result.
 const insertUtxoQuery = `-- name: InsertUtxo :one
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (` + utxoInsertValues + `)
 RETURNING id`
 
 // utxoSQL.insertIgnore leaves an existing output untouched: its conflict
@@ -2135,8 +2186,10 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 		}
 		if err == nil {
 			// An import can create an output before its producer is
-			// applied. The row already carries the producer's id; only the
-			// collateral-return marker is missing.
+			// applied. The row already carries the producer's id; it lacks
+			// the collateral-return marker, and its creation position is
+			// restamped from the application row as repairConflictedUtxoHead
+			// does.
 			//
 			// The stake credential deliberately is not repaired here. A
 			// pointer address's credential is not stored on the row at all
@@ -2146,7 +2199,16 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 				ctx,
 				`-- name: RepairConflictedUtxoByID :exec
 UPDATE utxo
-SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?)
+SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
 WHERE id = ?`,
 				params.CollateralReturnForTxID,
 				id,

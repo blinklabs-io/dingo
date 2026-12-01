@@ -32,7 +32,6 @@ import (
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -2650,15 +2649,11 @@ func (ls *LedgerState) verifyBlockLeaderEligibilityFromSnapshot(
 // gone because they fell below the retention window (currentEpoch-3, see
 // snapshot.Manager.cleanupOldSnapshots). Pruning deletes whole epochs, and
 // epoch_summary rows survive it, so an epoch with no rows at all is the
-// signature; a populated snapshot that lacks the pool is not pruned. API
-// storage mode never prunes.
+// signature; a populated snapshot that lacks the pool is not pruned.
 func (ls *LedgerState) poolSnapshotPruned(
 	snapshotEpoch uint64,
 	snapshotType string,
 ) bool {
-	if ls.ledgerDB().StorageMode() == types.StorageModeAPI {
-		return false
-	}
 	current := ls.loadConsensusSnapshot().currentEpoch.EpochId
 	if current < 3 || snapshotEpoch >= current-3 {
 		return false
@@ -3725,7 +3720,7 @@ func (ls *LedgerState) oldestRequiredSnapshotEpochLocked() (uint64, bool) {
 // caller's pool-snapshot prune. The prune must NOT run under the lock: it opens
 // the single sqlite write connection (SetMaxOpenConns(1)) via Transaction(true),
 // and block apply holds that connection before taking this same mutex through
-// consumeDeferredHeaderValidation. Holding the mutex across prune therefore
+// takeDeferredHeaderValidation. Holding the mutex across prune therefore
 // inverts the lock order (mutex→write-conn here vs. write-conn→mutex on apply)
 // and deadlocks the node on the single write connection. Under
 // the lock it, in order:
@@ -3770,7 +3765,7 @@ func (ls *LedgerState) PrunePoolSnapshotsWithRetentionFloor(
 	// Read BEFORE taking deferredHeaderValidationMu: both of these take
 	// ls.RWMutex (calculateStabilityWindow reads ls.currentEra under RLock),
 	// and block apply holds the ls lock before taking
-	// deferredHeaderValidationMu via consumeDeferredHeaderValidation. Taking
+	// deferredHeaderValidationMu via takeDeferredHeaderValidation. Taking
 	// the ls lock under this mutex would invert that order.
 	tipSlot := ls.loadTipSnapshot().currentTip.Point.Slot
 	rollbackHorizon := ls.calculateStabilityWindow()

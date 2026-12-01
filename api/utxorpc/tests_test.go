@@ -84,9 +84,9 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// followTipTimestampLedger stubs the SlotToTime/GetBlock/Tip boundary that
-// followTipResponse calls. Everything else panics if reached, so a call that
-// slips past a returned error is visible immediately.
+// followTipTimestampLedger stubs the SlotToTime/BlockNumberAtPoint/Tip
+// boundary that followTipResponse calls. Everything else panics if reached, so
+// a call that slips past a returned error is visible immediately.
 type followTipTimestampLedger struct {
 	UtxorpcLedgerState
 
@@ -106,11 +106,11 @@ func (l *followTipTimestampLedger) Tip() ochainsync.Tip {
 	return l.tip
 }
 
-func (l *followTipTimestampLedger) GetBlock(
+func (l *followTipTimestampLedger) BlockNumberAtPoint(
 	ocommon.Point,
-) (models.Block, error) {
+) (uint64, error) {
 	l.blockCalls++
-	return l.block, l.blockErr
+	return l.block.Number, l.blockErr
 }
 
 func (l *followTipTimestampLedger) SlotToTime(
@@ -152,7 +152,7 @@ func TestFollowTipResponse_RollbackSlotToTimeErrorPropagates(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    rollbackPoint,
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, resp, "no response should be built when SlotToTime fails")
@@ -173,7 +173,7 @@ func TestFollowTipResponse_RollbackSucceedsWithTimestamp(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    rollbackPoint,
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -198,7 +198,7 @@ func TestFollowTipResponse_RollbackToOrigin(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    ocommon.NewPoint(0, nil),
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.NoError(t, err)
 	require.Zero(t, stub.blockCalls, "rollback to origin must not fetch a block")
@@ -233,7 +233,7 @@ func TestFollowTipResponse_TipSlotToTimeErrorPropagates(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    ocommon.NewPoint(0, nil),
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, resp)
@@ -582,23 +582,6 @@ func TestReflection_V1AlphaListsBothApiVersions(t *testing.T) {
 		assert.Containsf(t, got, want,
 			"v1alpha reflection must advertise %s", want)
 	}
-}
-
-// TestServedServiceNames_CoversBothApiVersions pins the served set itself: both
-// API versions of all four services, and nothing else.
-func TestServedServiceNames_CoversBothApiVersions(t *testing.T) {
-	t.Parallel()
-
-	assert.ElementsMatch(t, []string{
-		"utxorpc.v1alpha.query.QueryService",
-		"utxorpc.v1beta.query.QueryService",
-		"utxorpc.v1alpha.submit.SubmitService",
-		"utxorpc.v1beta.submit.SubmitService",
-		"utxorpc.v1alpha.sync.SyncService",
-		"utxorpc.v1beta.sync.SyncService",
-		"utxorpc.v1alpha.watch.WatchService",
-		"utxorpc.v1beta.watch.WatchService",
-	}, servedServiceNames())
 }
 
 func gzipRequestBody(t *testing.T, body []byte) []byte {
@@ -1157,6 +1140,17 @@ func TestConnect_ReadEraSummary(t *testing.T) {
 	require.NotEmpty(t, s.GetSummaries())
 	require.NotEmpty(t, s.GetSummaries()[0].GetName())
 	require.NotNil(t, s.GetSummaries()[0].GetStart())
+	// cardano-node names eras in lower case.
+	for _, summary := range s.GetSummaries() {
+		require.Contains(
+			t,
+			[]string{
+				"byron", "shelley", "allegra", "mary",
+				"alonzo", "babbage", "conway", "dijkstra",
+			},
+			summary.GetName(),
+		)
+	}
 }
 
 func TestConnect_FetchBlock(t *testing.T) {
@@ -1873,6 +1867,7 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		},
 	}))
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, inter)
 
 	for i := range 2 {
 		require.True(

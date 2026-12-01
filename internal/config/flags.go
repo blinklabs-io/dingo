@@ -168,6 +168,16 @@ var flagSpecs = []flagSpec{
 		"",
 		"OTLP HTTP collector URL for spans; setting it enables tracing (default: OTEL_EXPORTER_OTLP_* env vars)",
 	),
+	boolFlag(
+		"TracingComplete",
+		"tracing-complete",
+		"record unsampled lifecycle observations with recording integrity checks",
+	),
+	intFlag(
+		"TracingTransportCapacity",
+		"tracing-transport-capacity",
+		"maximum request-write records retained with complete tracing (1..1000000)",
+	),
 	stringFlag(
 		"TracingServiceName",
 		"tracing-service-name",
@@ -1137,7 +1147,7 @@ var flagSpecs = []flagSpec{
 	boolFlag(
 		"PlannerStatsRefreshEnabled",
 		"planner-stats-refresh-enabled",
-		"keep SQLite planner statistics current with a bounded ANALYZE at startup, after each epoch rollover and once a minute",
+		"keep SQLite planner statistics current with a bounded ANALYZE at startup and after epoch rollovers",
 	),
 
 	boolFlag(

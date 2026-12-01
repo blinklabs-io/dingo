@@ -201,7 +201,7 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 				}, time.Second, 10*time.Millisecond,
 					"core block processing must wait for planner completion")
 				release()
-				requireStartupComplete(t, n)
+				requireStartupComplete(t, n, runErr)
 				require.NotNil(t, n.wallClockLedger.Load())
 			}
 		})

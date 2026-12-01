@@ -47,12 +47,12 @@ func plutusDatumCBORToCardano(raw []byte) (*cardano.PlutusData, error) {
 	return proto, nil
 }
 
-// redeemerPlutusDataByKey returns Plutus redeemer payloads from the
-// transaction witness set, keyed by redeemer tag and index.
-func redeemerPlutusDataByKey(
+// redeemerDataByKey returns the redeemer data from the transaction witness
+// set, keyed by redeemer tag and index.
+func redeemerDataByKey(
 	tx gledger.Transaction,
-) map[lcommon.RedeemerKey]pdata.PlutusData {
-	out := make(map[lcommon.RedeemerKey]pdata.PlutusData)
+) map[lcommon.RedeemerKey]lcommon.Datum {
+	out := make(map[lcommon.RedeemerKey]lcommon.Datum)
 	ws := tx.Witnesses()
 	if ws == nil {
 		return out
@@ -62,9 +62,7 @@ func redeemerPlutusDataByKey(
 		return out
 	}
 	for k, v := range r.Iter() {
-		if v.Data.Data != nil {
-			out[k] = v.Data.Data
-		}
+		out[k] = v.Data
 	}
 	return out
 }

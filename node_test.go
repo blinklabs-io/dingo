@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -36,6 +35,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/api/blockfrost"
@@ -62,6 +63,7 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -466,6 +468,11 @@ func TestNewInvalidConfigPreservesMetricsRegistry(t *testing.T) {
 		{"era", WithStartEra("invalid"), "invalid start era"},
 		{"margin", WithMinPoolMargin(10001), "min pool margin"},
 		{"leverage", WithPledgeLeverage(true, 0), "pledge leverage"},
+		{
+			"bark event source",
+			WithBarkEventSources(BarkEventSource{Name: "a", URL: "ftp://x"}),
+			"barkEventSources[0]",
+		},
 		{
 			"bark event limit",
 			WithBarkEventService(true, false, 0, -1, 0),
@@ -1241,27 +1248,27 @@ func TestMidnightServerActiveRequiresExplicitEnablement(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		storageMode StorageMode
-		config      MidnightConfig
-		want        bool
+		name     string
+		features []plugin.StorageFeature
+		config   MidnightConfig
+		want     bool
 	}{
 		{
-			name:        "disabled despite configured default port",
-			storageMode: StorageModeAPI,
-			config:      MidnightConfig{Port: 50051},
+			name:     "disabled despite configured default port",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
+			config:   MidnightConfig{Port: 50051},
 		},
 		{
-			name:        "indexer enabled without server",
-			storageMode: StorageModeAPI,
+			name:     "indexer enabled without server",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
 			config: MidnightConfig{
 				Enabled: true,
 				Port:    50051,
 			},
 		},
 		{
-			name:        "enabled in api mode",
-			storageMode: StorageModeAPI,
+			name:     "enabled in api mode",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
 			config: MidnightConfig{
 				ServerEnabled: true,
 				Port:          50051,
@@ -1269,23 +1276,22 @@ func TestMidnightServerActiveRequiresExplicitEnablement(t *testing.T) {
 			want: true,
 		},
 		{
-			name:        "enabled in core mode",
-			storageMode: StorageModeCore,
+			name: "enabled in core mode",
 			config: MidnightConfig{
 				ServerEnabled: true,
 				Port:          50051,
 			},
 		},
 		{
-			name:        "enabled with zero port",
-			storageMode: StorageModeAPI,
-			config:      MidnightConfig{ServerEnabled: true},
+			name:     "enabled with zero port",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
+			config:   MidnightConfig{ServerEnabled: true},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := midnightServerActive(tt.storageMode, tt.config); got != tt.want {
+			if got := midnightServerActive(tt.features, tt.config); got != tt.want {
 				t.Fatalf("midnightServerActive() = %v, want %v", got, tt.want)
 			}
 		})
@@ -1373,10 +1379,10 @@ func newHandleConnManagerClosedOwnerConn(
 	)
 	t.Cleanup(func() {
 		if local.conn != nil {
-			_ = local.conn.Close()
+			_ = local.conn.Close(context.Background())
 		}
 		if peer.conn != nil {
-			_ = peer.conn.Close()
+			_ = peer.conn.Close(context.Background())
 		}
 	})
 	require.NoError(t, local.err)
@@ -1428,7 +1434,7 @@ func TestHandleConnManagerClosedOwnerLogsNtCCloseCause(t *testing.T) {
 	}}
 	conn, err := ouroboros.NewConnection()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	cause := errors.New("local client reset")
 	n.handleConnManagerClosedOwner(conn, true, cause)
@@ -1538,6 +1544,7 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 		Logger:         logger,
 		EventBus:       bus,
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		NetworkMagic:   ouroboros_mock.MockNetworkMagic,
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(bus, ledgerState),
@@ -1623,6 +1630,7 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 		Logger:         logger,
 		EventBus:       bus,
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(bus, ledgerState),
 		ConnManager:    connManager,
@@ -1709,7 +1717,16 @@ func registerAPIProbe(
 	probe *apiLifecycleProbe,
 ) {
 	t.Helper()
-	descriptor := plugin.Descriptor{Capability: capability, Name: name}
+	descriptor := plugin.Descriptor{
+		Capability: capability,
+		Name:       name,
+		Storage: plugin.StorageRequirements{
+			Tier: plugin.StorageTierCore,
+			Features: []plugin.StorageFeature{
+				plugin.StorageFeature("test-" + capability.Name()),
+			},
+		},
+	}
 	var err error
 	switch capability {
 	case plugin.CapabilityAPIUtxorpc:
@@ -3238,7 +3255,7 @@ func TestDevModeUsesTheStandardBlockProducer(t *testing.T) {
 	)}
 
 	assert.True(t, node.config.blockProducer)
-	assert.True(t, node.config.splitIndexer)
+	assert.True(t, node.config.hasIndexerDB)
 	assert.Equal(t, StorageModeCore, node.config.storageMode)
 	assert.False(t, node.ledgerStateConfig().ForgeBlocks)
 }
@@ -3812,8 +3829,8 @@ func TestShutdownDoesNotCloseDatabaseWhenLedgerDrainIsUnconfirmed(
 // down becomes available -- so driving the real path here would mean
 // injecting a failure at a specific point inside that sequence rather than
 // calling one self-contained function. This test therefore only proves the
-// guard logic is correct given the order Run() is documented (here and in
-// ARCHITECTURE.md) to register it in; it cannot catch a future edit to Run()
+// guard logic is correct given Run()'s current registration order;
+// it cannot catch a future edit to Run()
 // that reorders the db.Close/pluginHost.Stop/ledgerState.Close registrations
 // relative to each other. Matches this file's existing convention for
 // exercising cleanupFailedStartup with a hand-built `started` (see the
@@ -4375,6 +4392,23 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
+}
+
+type configTestMempoolRole struct{}
+
+func (*configTestMempoolRole) AddTx(context.Context, sdkchain.Tx) error {
+	return nil
+}
+
+func (*configTestMempoolRole) RemoveTx(string) {}
+
+func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
+	t.Parallel()
+
+	role := &configTestMempoolRole{}
+	n := &Node{config: NewConfig(), chainMempool: role}
+
+	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
 }
 
 func TestNewOuroborosConfigCarriesLeiosMinOfferLead(t *testing.T) {

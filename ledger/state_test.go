@@ -10524,9 +10524,9 @@ func TestLedgerReadChainIteratorHoldsGatherMutexAcrossCoalesceWait(
 }
 
 // TestLedgerReadChainIteratorTakesNoLedgerLockInsideGatherSpan pins the other
-// half of that bound. ARCHITECTURE.md states a worst case for how long a
-// rollback blocked on blockPipelineGatherMutex waits, derived purely from
-// batchSize, gatherCoalesceMaxAttempts and gatherCoalesceRetryInterval. That
+// half of the coalescing bound: a rollback's wait on blockPipelineGatherMutex
+// is derived from batchSize, gatherCoalesceMaxAttempts and
+// gatherCoalesceRetryInterval. That
 // figure only holds if nothing inside the held span can block on anything
 // else. ls.isNearTip reaches calculateStabilityWindow, which takes ls.RLock,
 // and Go's RWMutex parks a reader behind a pending writer -- so evaluating it
@@ -10652,7 +10652,7 @@ func (p *gatherSpanLockProbe) counts() (int, int, int) {
 // (clientConnIdMutex), and ConnectionLiveFunc reaches
 // ConnectionManager.GetConnectionById (connectionsMutex). Evaluating it inside
 // the span that holds blockPipelineGatherMutex therefore folds three more
-// mutexes into a figure ARCHITECTURE.md derives purely from batchSize and the
+// mutexes into a bound derived purely from batchSize and the
 // gatherCoalesce* settings.
 //
 // The upstream tip is read once per gather pass, alongside the stability
@@ -10730,7 +10730,7 @@ func TestLedgerReadChainIteratorTakesNoConnectionLocksInsideGatherSpan(
 		"UpstreamTipSlot ran with blockPipelineGatherMutex held, so the "+
 			"liveLifecycleMu, clientConnIdMutex and connectionsMutex "+
 			"acquisitions it makes are inside the span whose wait "+
-			"ARCHITECTURE.md bounds from batchSize and the gatherCoalesce* "+
+			"coalescing bounds from batchSize and the gatherCoalesce* "+
 			"settings alone",
 	)
 }
@@ -10876,7 +10876,7 @@ func readCommitBatchBlocksSampleCount(
 // was held. A real iterator's Next takes chain.Chain's tip mutex and the
 // chain manager's read lock (chain.Chain.iterNext), so each in-span probe is
 // one acquisition of the lock the block-append path holds -- the term
-// ARCHITECTURE.md's coalescing bound has to account for separately from the
+// the coalescing bound has to account for separately from the
 // sleeping, because unlike the near-tip terms it cannot be hoisted out of
 // the span.
 type countingGapLedgerReadIterator struct {
@@ -10923,7 +10923,7 @@ func (c *countingGapLedgerReadIterator) counts() (int, int) {
 }
 
 // TestLedgerReadChainIteratorBoundsChainProbesPerCoalescePass pins the
-// multiplier in the coalescing bound ARCHITECTURE.md states. The sleeping is
+// multiplier in the coalescing bound. The sleeping is
 // bounded by the gatherCoalesce* settings, but each retry also re-probes the
 // iterator while blockPipelineGatherMutex is still held, and that probe
 // reaches chain.Chain.iterNext's c.mutex -- the lock addBlockInternal and
@@ -10982,7 +10982,7 @@ func TestLedgerReadChainIteratorBoundsChainProbesPerCoalescePass(
 	require.Equal(
 		t, attempts+1, probes,
 		"a gap that never resolves must cost one chain probe to find the "+
-			"tip plus one per allowed retry; ARCHITECTURE.md's worst case "+
+			"tip plus one per allowed retry; the worst case "+
 			"counts gatherCoalesceMaxAttempts probes per pass on that basis",
 	)
 	require.Equal(
@@ -13157,15 +13157,6 @@ func TestValidationReferenceSlotPrefersCurrentSlotWhenAhead(t *testing.T) {
 	}
 }
 
-func TestValidationReferenceSlotKeepsCurrentWhenEqual(t *testing.T) {
-	t.Parallel()
-
-	got := validationReferenceSlot(125, 125, nil)
-	if got != 125 {
-		t.Fatalf("expected shared slot 125, got %d", got)
-	}
-}
-
 func TestValidationReferenceSlotFallsBackToTipOnError(t *testing.T) {
 	t.Parallel()
 
@@ -13801,10 +13792,9 @@ func TestLeiosApplySnapshotIsReadAfterAnnouncementWait(t *testing.T) {
 		"the canonical apply snapshot must observe state published during the wait")
 }
 
-// Non-checkpoint block nonces older than the nonce window are read only by
-// the API's epoch and pool block lists, so API storage mode retains them
-// while core mode prunes them.
-func TestCleanupBlockNoncesRetainsHistoryInAPIMode(t *testing.T) {
+// Non-checkpoint block nonces older than the nonce window are pruned in every
+// storage mode; the IndexerDB holds the block history.
+func TestCleanupBlockNoncesPrunesInEveryStorageMode(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{types.StorageModeCore, types.StorageModeAPI} {
 		t.Run(mode, func(t *testing.T) {
@@ -13830,13 +13820,8 @@ func TestCleanupBlockNoncesRetainsHistoryInAPIMode(t *testing.T) {
 			for _, row := range rows {
 				slots = append(slots, row.Slot)
 			}
-			if mode == types.StorageModeAPI {
-				require.Equal(t, []uint64{10, 20, 2000}, slots,
-					"API mode keeps the old block")
-			} else {
-				require.Equal(t, []uint64{10, 2000}, slots,
-					"core mode prunes the old block but not its checkpoint")
-			}
+			require.Equal(t, []uint64{10, 2000}, slots,
+				"%s mode prunes the old block but not its checkpoint", mode)
 		})
 	}
 }

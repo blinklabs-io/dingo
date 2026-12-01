@@ -204,6 +204,7 @@ func followTipFrom(
 		}),
 	)
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, intersect)
 	return stream
 }
 
@@ -364,11 +365,12 @@ func TestConnect_FollowTipCaughtUpStreamNeedsNoReplaySlot(t *testing.T) {
 			// Blocks 1..4 are behind a tip at block 5, which the stream
 			// then reaches. From block 6 the tip has moved to the last
 			// block, as after a fork switch, and another client holds the
-			// only replay slot.
+			// only replay slot. The opening reset reads the tip once
+			// before any block.
 			cfg.LedgerState = &scriptedTipLedger{
 				UtxorpcLedgerState: cfg.LedgerState,
 				chainTip: func(call int) ochainsync.Tip {
-					if call <= caughtUpAt {
+					if call <= caughtUpAt+1 {
 						return tipOf(blocks[caughtUpAt])
 					}
 					holdOnce.Do(func() {
@@ -425,3 +427,35 @@ type laggingLedger struct {
 }
 
 func (l *laggingLedger) Tip() ochainsync.Tip { return l.tip }
+
+// The tip in a FollowTip response is the chain's, never behind the block the
+// response applies. The ledger tip lags the primary chain while blocks are
+// still being applied, so it cannot stand in for it.
+func TestConnect_FollowTipTipIsNotBehindAppliedBlock(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks: followTipReplayBlocks,
+		tune: func(cfg *UtxorpcConfig) {
+			cfg.LedgerState = &laggingLedger{
+				UtxorpcLedgerState: cfg.LedgerState,
+				tip:                tipOf(blocks[0]),
+			}
+		},
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	stream := followTipFrom(t, ctx, h, blocks[0])
+	last := blocks[len(blocks)-1]
+	for i := 1; i < len(blocks); i++ {
+		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
+		msg := stream.Msg()
+		apply := msg.GetApply().GetCardano().GetHeader()
+		require.NotNil(t, apply, "block %d is not an apply", i)
+		require.GreaterOrEqual(t, msg.GetTip().GetHeight(), apply.GetHeight())
+		require.Equal(t, last.Number, msg.GetTip().GetHeight())
+		require.Equal(t, last.Hash, msg.GetTip().GetHash())
+	}
+}

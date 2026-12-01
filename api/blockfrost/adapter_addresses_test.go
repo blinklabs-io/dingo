@@ -89,12 +89,26 @@ func seedAddressOutput(
 	}
 	insertAdapterTransaction(t, raw, tx)
 	storePointerOutputCbor(t, db, txHash, 0, addr, amount)
+	// An API-mode writer stores the rendered address with the output.
+	_, err := raw.Exec(
+		`INSERT INTO utxo_address (utxo_id, address)
+SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
+		[]byte(addr.String()),
+		tx.ID,
+	)
+	require.NoError(t, err)
 	if spentBy != nil {
 		_, err := raw.Exec(
 			`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = ? WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
 			spentBy,
 			slot+1,
 			txHash,
+		)
+		require.NoError(t, err)
+		// A spend made in SQL must update the holdings' copy of
+		// deleted_slot, as the store's writers do.
+		_, err = raw.Exec(
+			`UPDATE asset_holding SET deleted_slot = (SELECT u.deleted_slot FROM utxo u WHERE u.id = asset_holding.utxo_id)`,
 		)
 		require.NoError(t, err)
 	}
@@ -623,6 +637,7 @@ VALUES (?, ?, ?, 0, ?, 0, '1000000', 0, ?)`)
 		require.NoError(t, err)
 	}
 	require.NoError(t, stmt.Close())
+	testutil.StampUtxoCreatedPositions(t, tx)
 	require.NoError(t, tx.Commit())
 	for start := 0; start < count; start += 1000 {
 		chunk := ids[start:min(start+1000, count)]

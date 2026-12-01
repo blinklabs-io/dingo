@@ -33,7 +33,6 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/promutil"
 	"github.com/blinklabs-io/dingo/internal/version"
@@ -54,10 +53,11 @@ type StorageMode string
 const (
 	// StorageModeCore stores only consensus and chain state data.
 	// Witnesses, scripts, datums, redeemers, and tx metadata CBOR
-	// are skipped. Suitable for block producers with no APIs.
+	// are skipped. Current-chain consumers such as UTxO RPC may use it.
 	StorageModeCore StorageMode = "core"
 	// StorageModeAPI stores everything needed for API queries
-	// (blockfrost, utxorpc, mesh, kupo) in addition to core data.
+	// (blockfrost, mesh, kupo, and historical UTxO RPC queries) in
+	// addition to core data.
 	StorageModeAPI StorageMode = "api"
 )
 
@@ -93,10 +93,9 @@ type ImmutableDBConfig struct {
 // observer. When Enabled, Run() subscribes an observer to the
 // node's own EventBus (event.EpochTransitionEventType) that validates each
 // newly closed epoch's committed reward state directly against Koios
-// reference data as the node advances — see internal/koiosparity and
-// ARCHITECTURE.md's "Koios Parity Tracker" section. This is a one-off
-// validation aid, not a permanent subsystem; leave Enabled false for normal
-// node operation.
+// reference data as the node advances — see internal/koiosparity/README.md.
+// This is a one-off validation aid, not a permanent subsystem; leave Enabled
+// false for normal node operation.
 type KoiosParityConfig struct {
 	// Enabled subscribes the observer to epoch.transition when true.
 	Enabled bool
@@ -247,9 +246,10 @@ type Config struct {
 	intersectPoints   []ocommon.Point
 	listeners         []ListenerConfig
 
-	// Programmatic API-only fields (not in YAML/env):
+	// Tracing mirrors populated by programmatic options or loaded configuration.
 	tracing            bool
 	tracingStdout      bool
+	tracingComplete    bool
 	tracingEndpoint    string
 	tracingServiceName string
 	tracingSampleRatio float64
@@ -273,10 +273,11 @@ type Config struct {
 	// malformedPluginSelections are capabilities WithPluginSelection could
 	// not store. The option cannot return an error, so New reports them.
 	malformedPluginSelections []hostplugin.Capability
-	// splitIndexer is set when the IndexerDB holds the API rows.
-	splitIndexer                    bool
+	// hasIndexerDB is set when the IndexerDB holds the API rows.
+	hasIndexerDB                    bool
 	bindAddr                        string
 	pluginSelections                map[hostplugin.Capability]hostplugin.Selection
+	storageFeatures                 []hostplugin.StorageFeature
 	network                         string
 	tlsCertFilePath, tlsKeyFilePath string
 	// apiConfig mirrors cfg.API -- the shared api.tls policy
@@ -717,6 +718,11 @@ func (n *Node) configValidate() error {
 			return fmt.Errorf("invalid %s %d: must not be negative", name, v)
 		}
 	}
+	if errs := internalconfig.ValidateBarkEventSources(
+		n.config.cfg.BarkEventSources,
+	); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	if n.config.cfg.MinPoolMargin > 10_000 {
 		return fmt.Errorf(
 			"min pool margin (%d) must be in [0, 10000] basis points",
@@ -889,13 +895,14 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 	// Start with a default internal config
 	c := Config{
 		cfg: &internalconfig.Config{
-			BindAddr:             "0.0.0.0",
-			StorageMode:          string(StorageModeCore),
-			RunMode:              internalconfig.RunModeServe,
-			ValidateHistorical:   true,
-			StrictUtxoValidation: true,
-			TracingServiceName:   "dingo",
-			TracingSampleRatio:   1,
+			BindAddr:                 "0.0.0.0",
+			StorageMode:              string(StorageModeCore),
+			RunMode:                  internalconfig.RunModeServe,
+			ValidateHistorical:       true,
+			StrictUtxoValidation:     true,
+			TracingServiceName:       "dingo",
+			TracingSampleRatio:       1,
+			TracingTransportCapacity: 65536,
 			// Fail closed: self-validate locally-forged blocks before
 			// adoption and diffusion unless an operator explicitly opts
 			// out. Mirrors internalconfig's own package-level default
@@ -997,7 +1004,7 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 func (c *Config) syncCompatFields() {
 	// A collector endpoint turns tracing on. The tracing flag alone still
 	// enables it with the OTEL_EXPORTER_OTLP_* destination.
-	if c.tracingEndpoint != "" {
+	if c.tracingEndpoint != "" || c.tracingComplete {
 		c.tracing = true
 	}
 	c.cfg.ApplyRunModeOverrides(c.cfg.RunMode)
@@ -1026,7 +1033,7 @@ func (c *Config) syncCompatFields() {
 	c.validateHistorical, c.strictUtxoValidation = c.cfg.ValidateHistorical, c.cfg.StrictUtxoValidation
 	// storageMode is the ledger's own store's mode, which is core when the
 	// IndexerDB holds the API rows.
-	c.splitIndexer = c.cfg.SplitIndexer()
+	c.hasIndexerDB = c.cfg.HasIndexerDB()
 	c.runMode, c.startEra, c.storageMode = string(
 		c.cfg.RunMode,
 	), c.cfg.StartEra, StorageMode(
@@ -1422,6 +1429,7 @@ func NewConfigFromInternal(
 		chainsyncStallTimeout: chainsyncDur,
 		tracing:               cfg.Tracing,
 		tracingStdout:         cfg.TracingStdout,
+		tracingComplete:       cfg.TracingComplete,
 		tracingEndpoint:       cfg.TracingEndpoint,
 		tracingServiceName:    cfg.TracingServiceName,
 		tracingSampleRatio:    cfg.TracingSampleRatio,
@@ -1541,7 +1549,7 @@ func WithUtxorpcTlsKeyFilePath(path string) ConfigOptionFunc {
 	}
 }
 
-// WithUtxorpcPort specifies the port to use for the gRPC API listener. 0 disables the server (default)
+// WithUtxorpcPort specifies the port to use for the gRPC API listener. 0 disables the server.
 func WithUtxorpcPort(port uint) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.Plugins.API.Utxorpc.Config["port"] = port
@@ -1599,6 +1607,22 @@ func WithTracing(tracing bool) ConfigOptionFunc {
 	}
 }
 
+// WithTracingComplete enables unsampled lifecycle observations and recording
+// integrity checks. Enabling it also enables tracing.
+func WithTracingComplete(complete bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.tracingComplete = complete
+	}
+}
+
+// WithTracingTransportCapacity bounds request-write records retained during
+// complete tracing. A recording that exceeds this bound is incomplete.
+func WithTracingTransportCapacity(capacity int) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.TracingTransportCapacity = capacity
+	}
+}
+
 // WithTracingEndpoint sets the OTLP HTTP collector URL and enables tracing. Empty leaves tracing to WithTracing and the destination to the OTEL_EXPORTER_OTLP_* env vars.
 func WithTracingEndpoint(endpoint string) ConfigOptionFunc {
 	return func(c *Config) {
@@ -1613,7 +1637,8 @@ func WithTracingServiceName(name string) ConfigOptionFunc {
 	}
 }
 
-// WithTracingSampleRatio sets the fraction of new traces sampled, from 0 to 1.
+// WithTracingSampleRatio sets the ordinary tracing sample ratio, from 0 to 1.
+// Complete mode records every span regardless of this setting.
 func WithTracingSampleRatio(ratio float64) ConfigOptionFunc {
 	return func(c *Config) {
 		c.tracingSampleRatio = ratio
@@ -2045,6 +2070,19 @@ func WithShelleyKESAgentRemote(
 		c.cfg.ShelleyKESAgentClientCertFile = certFile
 		c.cfg.ShelleyKESAgentClientKeyFile = keyFile
 		c.cfg.ShelleyKESAgentServerSPKISHA256 = serverSPKISHA256
+	}
+}
+
+// BarkEventSource names one node whose Bark EventService this node follows.
+type BarkEventSource = internalconfig.BarkEventSource
+
+// WithBarkEventSources makes the node follow the EventService of other nodes
+// and republish what it receives on its own EventBus as bark.remote_event.
+// It is off unless sources are given, and independent of whether this node
+// serves its own EventService.
+func WithBarkEventSources(sources ...BarkEventSource) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkEventSources = cloneBarkEventSources(sources)
 	}
 }
 
@@ -2746,24 +2784,35 @@ type IndexerWriterDeps struct {
 	// Consensus is the ledger's database, read for blocks and the tip.
 	// Indexer is the IndexerDB's own database.
 	Consensus, Indexer *database.Database
-	// FactRows supplies the ledger facts the writer copies. A writer that
-	// only rolls the IndexerDB back needs none.
-	FactRows     metadata.LedgerFacts
-	NodeConfig   *cardano.CardanoNodeConfig
-	Logger       *slog.Logger
-	PromRegistry prometheus.Registerer
+	NodeConfig         *cardano.CardanoNodeConfig
+	Logger             *slog.Logger
+	PromRegistry       prometheus.Registerer
 	// SlotTime converts a slot to wall-clock time, for the lag in seconds.
 	SlotTime                   func(uint64) (time.Time, error)
 	MaxReadyLagBlocks          uint64
 	DelegatorInactivityEnabled bool
+	// The settings the epoch-boundary computation reads, which the ledger
+	// runs with too.
+	MinPoolMargin         uint
+	PledgeLeverageEnabled bool
+	PledgeLeverage        uint
+	FullPotRewardsEnabled bool
+	DelegatorInactivity   uint64
+	WarmGenesisStake      bool
+	// Fatal stops the node when the writer stops on an error no retry can
+	// clear. Nil leaves the writer stopped.
+	Fatal func(error)
+	// Moved, when set, is called after each pass in which the writer moved
+	// its tip, forward or back. It must not block.
+	Moved func()
 }
 
-// IndexerWriterFactory builds the writer of a split layout. It is a seam
+// IndexerWriterFactory builds the writer of an IndexerDB layout. It is a seam
 // because the writer's block indexing lives in a package that imports this
 // one.
 type IndexerWriterFactory func(IndexerWriterDeps) (IndexerWriter, error)
 
-// WithIndexerWriterFactory sets the writer a split layout runs.
+// WithIndexerWriterFactory sets the writer an IndexerDB layout runs.
 func WithIndexerWriterFactory(f IndexerWriterFactory) ConfigOptionFunc {
 	return func(c *Config) {
 		if c.cfg == nil {
@@ -2774,7 +2823,7 @@ func WithIndexerWriterFactory(f IndexerWriterFactory) ConfigOptionFunc {
 }
 
 // WithIndexerMaxReadyLagBlocks sets how far behind the ledger tip the
-// IndexerDB may be while current-state endpoints are ready (split layout).
+// IndexerDB may be while current-state endpoints are ready (IndexerDB layout).
 func WithIndexerMaxReadyLagBlocks(blocks uint64) ConfigOptionFunc {
 	return func(c *Config) {
 		if c.cfg == nil {
@@ -2954,6 +3003,26 @@ func (c *Config) BarkLifecycleEnabled() bool {
 // empty when a random one is drawn for each run.
 func (c *Config) BarkEventNodeID() string {
 	return c.cfg.BarkEventNodeID
+}
+
+// BarkEventSources returns the nodes whose EventService this node follows.
+func (c *Config) BarkEventSources() []BarkEventSource {
+	return cloneBarkEventSources(c.cfg.BarkEventSources)
+}
+
+// cloneBarkEventSources copies the filter slices as well as the sources, so
+// a caller's slice cannot change this node's filters after the fact.
+func cloneBarkEventSources(sources []BarkEventSource) []BarkEventSource {
+	if sources == nil {
+		return nil
+	}
+	out := make([]BarkEventSource, len(sources))
+	for i, src := range sources {
+		src.EventTypes = slices.Clone(src.EventTypes)
+		src.OriginNodeIDs = slices.Clone(src.OriginNodeIDs)
+		out[i] = src
+	}
+	return out
 }
 
 // BarkLifecycleOperatorCertificateFingerprints retains the legacy input.
@@ -3554,6 +3623,11 @@ func (c *Config) TracingStdout() bool {
 	return c.tracingStdout
 }
 
+// TracingComplete reports whether unsampled lifecycle observations are enabled.
+func (c *Config) TracingComplete() bool {
+	return c.tracingComplete
+}
+
 // TracingEndpoint returns the OTLP HTTP collector URL, or empty to use the
 // OTEL_EXPORTER_OTLP_* env vars.
 func (c *Config) TracingEndpoint() string {
@@ -3565,7 +3639,7 @@ func (c *Config) TracingServiceName() string {
 	return c.tracingServiceName
 }
 
-// TracingSampleRatio returns the fraction of new traces sampled.
+// TracingSampleRatio returns the configured trace sampling ratio.
 func (c *Config) TracingSampleRatio() float64 {
 	return c.tracingSampleRatio
 }

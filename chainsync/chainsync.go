@@ -532,6 +532,49 @@ func (s *State) AddClient(
 	return s.clients[connId], nil
 }
 
+// ResetClient registers a server-side (N2C) chainsync client at
+// intersectPoint, replacing any client already registered for the
+// connection. The client's next update is a rollback to intersectPoint, as
+// the ChainSync protocol requires after IntersectFound, whatever the
+// connection had been served before.
+//
+// The replaced entry's iterator is cancelled, and the entry itself is
+// swapped rather than modified, so a goroutine still holding the old entry
+// never races with the new iterator.
+func (s *State) ResetClient(
+	connId connection.ConnectionId,
+	intersectPoint ocommon.Point,
+	owners ...*ochainsync.Server,
+) (*ChainsyncClientState, error) {
+	s.Lock()
+	defer s.Unlock()
+	if s.chainProvider == nil {
+		return nil, errors.New("no chain provider available")
+	}
+	chainIter, err := s.chainProvider.GetChainFromPoint(
+		intersectPoint,
+		false,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"GetChainFromPoint failed: %w", err,
+		)
+	}
+	if existing, ok := s.clients[connId]; ok &&
+		existing != nil && existing.ChainIter != nil {
+		existing.ChainIter.Cancel()
+	}
+	s.clients[connId] = &ChainsyncClientState{
+		Cursor:               intersectPoint,
+		ChainIter:            chainIter,
+		NeedsInitialRollback: true,
+	}
+	if len(owners) > 0 && owners[0] != nil {
+		s.clientOwners[connId] = owners[0]
+	}
+	return s.clients[connId], nil
+}
+
 // LookupClient returns a snapshot of the registered server-side (N2C)
 // chainsync client state for a connection, or false if no client is
 // registered for it.

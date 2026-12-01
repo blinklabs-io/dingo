@@ -267,6 +267,11 @@ func (s *watchServiceServer) WatchTx(
 	var points []ocommon.Point
 	if len(intersect) > 0 {
 		for _, blockRef := range intersect {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), true,
+			); err != nil {
+				return err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -288,10 +293,10 @@ func (s *watchServiceServer) WatchTx(
 		return s.utxorpc.historyExpiredError(err)
 	}
 	if point == nil {
-		s.utxorpc.config.Logger.Error(
-			"nil point returned",
+		return connect.NewError(
+			connect.CodeNotFound,
+			errors.New("no intersection found"),
 		)
-		return errors.New("nil point returned")
 	}
 	if err := s.utxorpc.checkReplayDistance(*point); err != nil {
 		return s.utxorpc.historyExpiredError(err)

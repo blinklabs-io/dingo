@@ -85,10 +85,10 @@ type Index struct {
 	// in the manifest test failure message when the
 	// classification is questioned.
 	Notes string
-	// Critical marks indexes that must be present before the API
-	// can serve traffic. Critical indexes are rebuilt first so
-	// that the node can accept queries while the remaining lazy
-	// indexes finish in the background.
+	// Critical marks indexes that a live API query or the rollback
+	// path filters on, so serving degrades while one is missing.
+	// The MCP maintenance status reports a missing critical index
+	// apart from the lazy remainder.
 	//
 	// Criteria for Critical=true:
 	//   - Any WHERE predicate on the index column used by a live
@@ -108,19 +108,6 @@ type Index struct {
 	// depends on, other witness/redeemer secondary indexes, and any
 	// column that is only SELECTed or SET but never filtered.
 	Critical bool
-}
-
-// CriticalManifest returns the subset of Manifest entries that are
-// marked Critical=true. These are the indexes that must be present
-// before the API can serve traffic.
-func CriticalManifest() []Index {
-	var out []Index
-	for _, idx := range Manifest {
-		if idx.Critical {
-			out = append(out, idx)
-		}
-	}
-	return out
 }
 
 // SyncStateKey is the sync_state row that marks an in-flight (or
@@ -208,24 +195,14 @@ var Manifest = []Index{
 		Notes:   "Script-locked supply", Critical: true,
 	},
 	{
-		Name: "idx_applied_transaction_block_hash", Table: "applied_transaction",
-		Columns: []string{"block_hash"},
-		Notes:   "Block transaction grouping", Critical: true,
+		Name: "idx_applied_transaction_block_id", Table: "applied_transaction",
+		Columns: []string{"block_id", "block_index"},
+		Notes:   "Block transaction grouping in block order", Critical: true,
 	},
 	{
-		Name: "idx_applied_transaction_slot", Table: "applied_transaction",
-		Columns: []string{"slot"},
-		Notes:   "Rollback and transaction history ordering", Critical: true,
-	},
-	{
-		Name: "idx_asset_holding_asset_id", Table: "asset_holding",
-		Columns: []string{"asset_id"},
-		Notes:   "Holders and UTxOs of one asset", Critical: true,
-	},
-	{
-		Name: "idx_pool_opcert_sequence_slot", Table: "pool_opcert_sequence",
-		Columns: []string{"slot"},
-		Notes:   "Operational-certificate rollback range", Critical: true,
+		Name: "idx_asset_holding_asset_deleted", Table: "asset_holding",
+		Columns: []string{"asset_id", "deleted_slot", "utxo_id"},
+		Notes:   "Live holders and history of one asset", Critical: true,
 	},
 	{
 		Name: "idx_pool_opcert_sequence_pool_sequence", Table: "pool_opcert_sequence",
@@ -399,6 +376,26 @@ var Retained = []Index{
 		},
 		Where: "staking_key IS NOT NULL",
 		Notes: "Per-batch live-stake SUM during API-mode backfill",
+	},
+	// The epoch engine sums an epoch's transaction fees by slot range at every
+	// epoch boundary of a replay. Without this index each boundary scans all
+	// of applied_transaction. Slots only grow, so a new row lands at the end
+	// of the index and keeping it resident costs no random page writes.
+	{
+		Name:    "idx_applied_transaction_slot",
+		Table:   "applied_transaction",
+		Columns: []string{"slot"},
+		Notes:   "Epoch fee sum by slot range and rollback range scan",
+	},
+	// The epoch engine counts an epoch's blocks per pool by slot range at
+	// every reward-update boundary of a replay, one row per block. Without
+	// this index each boundary scans all of pool_opcert_sequence. Slots only
+	// grow, so a new row lands at the end of the index.
+	{
+		Name:    "idx_pool_opcert_sequence_slot",
+		Table:   "pool_opcert_sequence",
+		Columns: []string{"slot"},
+		Notes:   "Epoch block count by slot range and rollback range scan",
 	},
 	// SetTransaction clears these tables by transaction_id on each write, so
 	// their lookup indexes must remain resident while API backfill grows them.

@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -460,6 +461,92 @@ func TestLedgerStateToolsReportAbsentRows(t *testing.T) {
 	}
 }
 
+// With an IndexerDB beside the ledger state, get_epoch_summary reads the
+// IndexerDB alone: the ledger prunes the block nonces it counts, and the
+// IndexerDB holds every epoch. The answer is the one a session with no ledger
+// state gives.
+func TestEpochSummaryReadsTheIndexerDBBesideTheLedgerState(t *testing.T) {
+	t.Parallel()
+	nodeDB, err := dbtest.NewReleasedDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	raw, err := dbtest.RawSQLiteMetadata(t, nodeDB)
+	require.NoError(t, err)
+	seedLedgerStateRows(t, raw)
+	rec := &recordingLedgerDB{LedgerDB: dbadapter.New(nodeDB)}
+
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "test", Version: "1"}, nil,
+	)
+	registerCardanoTools(
+		server, raw, recordedLedgerState{ldb: rec}, nil, "preview",
+		5*time.Second, newReadLimits(), indexerReads{},
+	)
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(t.Context(), st, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ss.Close() })
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).
+		Connect(t.Context(), ct, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close() })
+	viaSQL := newToolSession(t, raw, 100)
+
+	for _, args := range []map[string]any{{}, {"epoch": 5}} {
+		rec.taken()
+		got := callTool(t, cs, "get_epoch_summary", args, false)
+		require.Empty(t, rec.taken(), "no read of the LedgerDB")
+		require.Equal(t, callTool(t, viaSQL, "get_epoch_summary", args, false), got)
+	}
+}
+
+func TestEpochSummaryFallsBackWhileTheIndexerIsEmpty(t *testing.T) {
+	t.Parallel()
+	nodeDB, err := dbtest.NewReleasedDatabase(
+		t, &database.Config{DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	ledgerSQL, err := dbtest.RawSQLiteMetadata(t, nodeDB)
+	require.NoError(t, err)
+	seedLedgerStateRows(t, ledgerSQL)
+	idx, err := dbtest.NewIndexerDatabase(t, nodeDB, dbtest.IndexerOptions{})
+	require.NoError(t, err)
+	indexerSQL, err := dbtest.RawSQLiteMetadata(t, idx)
+	require.NoError(t, err)
+	rec := &recordingLedgerDB{LedgerDB: dbadapter.New(nodeDB)}
+
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "test", Version: "1"}, nil,
+	)
+	registerCardanoTools(
+		server, indexerSQL, recordedLedgerState{ldb: rec}, nil, "preview",
+		5*time.Second, newReadLimits(), indexerReads{
+			epochBlocks: indexerEpochBlocks(idx),
+		},
+	)
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(t.Context(), st, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ss.Close() })
+	cs, err := mcp.NewClient(
+		&mcp.Implementation{Name: "test", Version: "1"}, nil,
+	).Connect(t.Context(), ct, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cs.Close() })
+
+	for _, tc := range []struct {
+		args  map[string]any
+		epoch int
+	}{{map[string]any{}, 6}, {map[string]any{"epoch": 5}, 5}} {
+		rec.taken()
+		got := callTool(t, cs, "get_epoch_summary", tc.args, false)
+		require.Contains(
+			t, got, fmt.Sprintf("### Epoch Summary: `%d`", tc.epoch),
+		)
+		require.Contains(t, got, "- **Recorded Blocks**: 0\n")
+		require.NotEmpty(t, rec.taken(), "the empty IndexerDB falls back")
+	}
+}
+
 // TestEpochSummaryCountsIndexerBlocksOnAnAPINode gives the ledger one retained
 // block nonce of epoch 5, as pruning leaves an older epoch, and the IndexerDB
 // all four of its blocks. An API node reports the IndexerDB's count; a core
@@ -491,4 +578,36 @@ func TestEpochSummaryCountsIndexerBlocksOnAnAPINode(t *testing.T) {
 		t, ledgerToolSession(t, ldb), "get_epoch_summary", args, false,
 	)
 	require.Contains(t, core, "- **Recorded Blocks**: 1"+retainedWindowNote+"\n")
+}
+
+// A ledger-state import seeds an enacted root in the LedgerDB at added_slot 0
+// whose enacted_epoch is the snapshot anchor. The LedgerDB read must list it
+// as enacted, match it with the enacted filter, and leave out the anchor
+// epoch. The IndexerDB behind the SQL read is derived from genesis and holds
+// no such row.
+func TestSeededRootProposalReadsEnactedWithoutEpoch(t *testing.T) {
+	t.Parallel()
+	nodeDB, err := dbtest.NewReleasedDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	raw, err := dbtest.RawSQLiteMetadata(t, nodeDB)
+	require.NoError(t, err)
+	txHash := bytes.Repeat([]byte{0x06}, 32)
+	_, err = raw.Exec(`INSERT INTO governance_proposal
+ (id,tx_hash,action_index,action_type,proposed_epoch,expires_epoch,enacted_epoch,anchor_url,anchor_hash,deposit,return_address,added_slot)
+ VALUES (1,?,0,2,0,0,1458,'',?,0,?,0)`,
+		txHash, make([]byte, 32), make([]byte, 29))
+	require.NoError(t, err)
+	viaLedger := ledgerToolSession(t, dbadapter.New(nodeDB))
+	hash := hex.EncodeToString(txHash)
+	for _, args := range []map[string]any{
+		{"tx_hash": hash, "status": "enacted"},
+		{"status": "enacted"},
+		{"status": "all"},
+	} {
+		got := callTool(t, viaLedger, "get_governance_proposal", args, false)
+		require.Contains(t, got, hash, "%v", args)
+		require.Contains(t, got, "Enacted", "%v", args)
+		require.NotContains(t, got, "1458", "%v", args)
+		require.NotContains(t, got, "Active", "%v", args)
+	}
 }

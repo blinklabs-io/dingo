@@ -18,15 +18,36 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"testing"
+	"time"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/protocol"
+	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
+
+// Not t.Parallel: installs the process-wide tracer provider.
+func TestEndAtKeepsExceptionInsideCapturedBoundary(t *testing.T) {
+	recorder := recordSpans(t)
+	at := time.Now().Add(-time.Hour)
+	_, span := StartAt(
+		t.Context(),
+		"failed-native-operation",
+		at.Add(-time.Second),
+	)
+	EndAt(span, errors.New("native failure"), at)
+	require.Len(t, recorder.Ended(), 1)
+	ended := recorder.Ended()[0]
+	require.Equal(t, at, ended.EndTime())
+	require.Len(t, ended.Events(), 1)
+	require.Equal(t, at, ended.Events()[0].Time)
+}
 
 // Not t.Parallel: every test here installs the process-global tracer
 // provider and the package's block tracing configuration.
@@ -39,6 +60,79 @@ func resetForTest() {
 	clear(forced.ring)
 	forced.next = 0
 	forced.mu.Unlock()
+}
+
+func TestCompleteProtocolSessionUsesCallbackOwner(t *testing.T) {
+	configure(t, Config{Complete: true})
+	first := protocol.New(protocol.ProtocolConfig{})
+	second := protocol.New(protocol.ProtocolConfig{})
+	id := ProtocolSession(first.CallbackContext())
+	require.NotZero(t, id)
+	require.Equal(t, id, ProtocolSession(first.CallbackContext()))
+	require.NotEqual(t, id, ProtocolSession(second.CallbackContext()))
+	require.Zero(t, incompleteObservations())
+	require.Zero(t, ProtocolSession(context.Background()))
+	require.Equal(t, uint64(1), incompleteObservations())
+}
+
+func TestDisabledProtocolSessionDoesNotAllocate(t *testing.T) {
+	resetForTest()
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_ = ProtocolSession(context.Background())
+	}))
+}
+
+func BenchmarkCompleteLifecycleObservation(b *testing.B) {
+	blocks, err := fixtures.GenerateAlonzoChain(
+		1,
+		lcommon.Blake2b256{},
+		1,
+		1,
+		1,
+	)
+	require.NoError(b, err)
+	for _, complete := range []bool{false, true} {
+		name := "disabled"
+		if complete {
+			name = "complete"
+		}
+		b.Run(name, func(b *testing.B) {
+			previous := otel.GetTracerProvider()
+			c := NewCompletion(tracetest.NewNoopExporter())
+			provider := sdktrace.NewTracerProvider(
+				sdktrace.WithSpanProcessor(c),
+			)
+			otel.SetTracerProvider(provider)
+			if complete {
+				Configure(Config{Complete: true})
+			} else {
+				Disable()
+			}
+			b.Cleanup(func() {
+				require.NoError(b, c.Finalize(context.Background(), provider))
+				Disable()
+				otel.SetTracerProvider(previous)
+			})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; b.Loop(); i++ {
+				ObserveHeader(
+					context.Background(),
+					"block.body.decoded",
+					blocks[0],
+					time.Now(),
+				)
+				if complete && (i+1)%512 == 0 {
+					b.StopTimer()
+					require.NoError(
+						b,
+						provider.ForceFlush(context.Background()),
+					)
+					b.StartTimer()
+				}
+			}
+		})
+	}
 }
 
 func recordSpans(t *testing.T) *tracetest.SpanRecorder {
@@ -258,6 +352,23 @@ func TestDisableStopsBlockTracing(t *testing.T) {
 	)
 	defer span.End()
 	require.False(t, span.IsRecording())
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestCompleteIncludesCatchupIngressWithoutSampling(t *testing.T) {
+	configure(t, Config{Complete: true, SampleRatio: 0})
+	SetNearTip(false)
+	recorder := recordSpans(t)
+	hash := randomHash(t)
+	_, blockSpan := StartBlock(context.Background(), StageBodyReceived,
+		"block.body_received", hash, nil)
+	blockSpan.End()
+	_, headerSpan := StartHeader(context.Background(), StageHeaderReceived,
+		"block.header_received", fakeHeader{era: lcommon.Era{Id: 6}})
+	headerSpan.End()
+	require.True(t, Complete())
+	require.True(t, BlockSampled(hash, nil))
+	require.Len(t, recorder.Ended(), 2)
 }
 
 type countingHeader struct {

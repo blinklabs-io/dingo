@@ -1164,13 +1164,6 @@ type LeiosClosureBatcher interface {
 	) error
 }
 
-// ValidatedBlockBatcher optionally defers API-only transaction indexes until
-// the end of a validated block. UTxOs, assets, datums, scripts and stake must
-// remain visible to the next transaction's validation.
-type ValidatedBlockBatcher interface {
-	NewValidatedBlockBatchAccumulator() types.MetadataBatchAccumulator
-}
-
 // TransactionStore owns chain transactions: the transaction table, the
 // per-transaction metadata it carries, and the address and metadata-label
 // indexes derived from it.
@@ -1264,6 +1257,23 @@ type TransactionStore interface {
 		[]byte, // paymentKey
 		uint8, // credentialTag
 		[]byte, // stakingKey
+		types.Txn,
+	) (int, error)
+
+	// CountTransactionsByExactAddress returns the number of applied
+	// transactions with an address_transaction row for the credential pair,
+	// optionally within an inclusive (slot, block index) range, that produce,
+	// spend, return as collateral, consume as collateral or reference an
+	// output whose utxo_address row holds the rendered address. It reads only
+	// utxo_address, so it is complete only in API storage mode once the
+	// UTxO address backfill has finished.
+	CountTransactionsByExactAddress(
+		[]byte, // rendered address (Address.String())
+		[]byte, // paymentKey
+		uint8, // credentialTag
+		[]byte, // stakingKey
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
 		types.Txn,
 	) (int, error)
 
@@ -1986,7 +1996,8 @@ type MetadataStore interface {
 
 	// DeleteMidnightRegistrationsByBlock removes all registration rows for
 	// the given block number and returns them so the caller can update the
-	// in-memory tracked-UTxO set. Used during chain rollback.
+	// in-memory tracked-UTxO set. Each row's FullDatum is the resolved datum
+	// and FullDatumOffset the stored offset. Used during chain rollback.
 	DeleteMidnightRegistrationsByBlock(
 		types.Txn,
 		uint64,
@@ -1994,7 +2005,8 @@ type MetadataStore interface {
 
 	// DeleteMidnightDeregistrationsByBlock removes all deregistration rows
 	// for the given block number and returns them so the caller can restore
-	// the in-memory tracked-UTxO set. Used during chain rollback.
+	// the in-memory tracked-UTxO set. Each row's FullDatum is the resolved
+	// datum and FullDatumOffset the stored offset. Used during chain rollback.
 	DeleteMidnightDeregistrationsByBlock(
 		types.Txn,
 		uint64,
@@ -2527,6 +2539,23 @@ type MetadataStore interface {
 	// work done by the caller does not grow with the number of delegators.
 	GetActivePoolStakeTotal(types.Txn) (uint64, error)
 
+	// GetRewardBalanceByPools returns, per pool key hash, the sum of the
+	// reward balances of the active accounts delegated to that pool: the
+	// unwithdrawn rewards GetStakeByPools leaves out. A reward balance is
+	// account.reward plus the credential's pending reward credits, the rows
+	// GetPendingRewardAccountOutputsForCredential returns. A pool with no
+	// delegated reward balance is absent from the map.
+	GetRewardBalanceByPools(
+		[][]byte, // poolKeyHashes
+		types.Txn,
+	) (map[string]uint64, error)
+
+	// GetActivePoolRewardBalanceTotal returns the sum of the reward balances,
+	// as GetRewardBalanceByPools defines them, of the active accounts
+	// delegated to a currently active pool: the reward counterpart of
+	// GetActivePoolStakeTotal.
+	GetActivePoolRewardBalanceTotal(types.Txn) (uint64, error)
+
 	// GetLiveStakeInputsForPools returns every registered credential (including
 	// zero-stake credentials) from the transactionally maintained live reward
 	// aggregate for the requested pools. expiryEpoch applies the live
@@ -2872,6 +2901,15 @@ type MetadataStore interface {
 		[]byte, // assetName
 		types.Txn,
 	) (uint64, error)
+
+	// GetAssetQuantitiesByPolicyAndName returns the sum of live quantities
+	// for each asset, aligned with the input; an asset with no live holding
+	// totals zero. It reads every asset with a bounded number of statements
+	// rather than one per asset.
+	GetAssetQuantitiesByPolicyAndName(
+		[]models.MintedAsset,
+		types.Txn,
+	) ([]uint64, error)
 
 	// GetAssetMintBurnInfo returns the hash of the earliest transaction that
 	// minted the asset (its initial mint) and the total number of recorded
@@ -3375,9 +3413,10 @@ type MetadataStore interface {
 	DeleteRewardStateAfterSlot(uint64, types.Txn) error
 
 	// DeleteRewardStateBeforeEpoch deletes reward-state rows older than the
-	// retained snapshot window. This is the CORE storage-mode pruning path:
-	// it deletes both reward_stake_input and reward_account_output. See
-	// rewardstate.DeleteStateBeforeEpoch for the full rationale.
+	// retained snapshot window, in every storage mode: it deletes both
+	// reward_stake_input and reward_account_output, except a credited
+	// round's unfolded account outputs. See snapshot.Manager's
+	// cleanupOldSnapshots for the window.
 	DeleteRewardStateBeforeEpoch(context.Context, uint64, types.Txn) error
 
 	// Network state methods
@@ -3596,6 +3635,18 @@ type AddressTransactionIndexRebuilder interface {
 	) error
 }
 
+// ActivePayloadChecker is implemented by stores whose payload columns name
+// block bytes. History expiry asks it whether a block still holds a payload in
+// use before expiring the block.
+type ActivePayloadChecker interface {
+	BlockHoldsActivePayloads(
+		ctx context.Context,
+		slot uint64,
+		hash []byte,
+		currentEpoch uint64,
+	) (bool, error)
+}
+
 // UtxoSpendStateReader optionally narrows consumed-input recovery reads. A nil
 // result means the reference is absent, including from any pending UTxO overlay.
 // Providers must observe the same transaction and overlay visibility as
@@ -3609,14 +3660,6 @@ type UtxoSpendStateReader interface {
 // must not mutate state or change the result of the ordered backfill writer.
 type BackfillInputPrefetcher interface {
 	PrefetchBackfillInputs(context.Context, []models.UtxoId) error
-}
-
-// BulkLoadOptimizer is an optional interface that metadata stores can
-// implement to provide optimized settings for bulk loading operations.
-// The load command checks for this interface and uses it when available.
-type BulkLoadOptimizer interface {
-	SetBulkLoadPragmas() error
-	RestoreNormalPragmas() error
 }
 
 // LeiosClosureUtxoOverlay optionally batches plain certified-closure UTxO
@@ -3647,28 +3690,6 @@ type LeiosClosureBatchPreparer interface {
 	) (int, error)
 }
 
-// BatchUtxoOverlay is an optional interface for metadata stores that can
-// stage a trusted block-apply batch's UTxO writes in memory. After
-// EnableBatchUtxoOverlay reports true, the accumulator's batched transaction
-// writes resolve their inputs from the overlay and FlushBatch writes the net
-// UTxO change; a store returns false, changing nothing, where it does not
-// support the overlay. inputs are the batch's consumed inputs that it does
-// not itself produce, and deleteOnSpend the subset of them an earlier
-// transaction of the same trusted batch committed, whose rows are deleted
-// when spent. producers are the hashes of the transactions the batch
-// applies, read up front so that a producer an import already stored an
-// identity row for is not reported as a conflict. A write the overlay cannot
-// apply without a conflict fails with types.ErrBatchUtxoOverlayConflict.
-type BatchUtxoOverlay interface {
-	EnableBatchUtxoOverlay(
-		accumulator types.MetadataBatchAccumulator,
-		txn types.Txn,
-		inputs []models.UtxoId,
-		deleteOnSpend []models.UtxoId,
-		producers [][]byte,
-	) (bool, error)
-}
-
 // PlannerStatsUpdater is an optional interface for metadata stores that can
 // collect query-planner statistics. SQLite and PostgreSQL run ANALYZE; MySQL
 // refreshes statistics through deferred-index maintenance instead.
@@ -3683,8 +3704,7 @@ type ContextPlannerStatsUpdater interface {
 
 // IncrementalPlannerStatsUpdater is an optional interface for metadata stores
 // whose planner statistics can be maintained incrementally while the node
-// runs. trigger labels the run for metrics ("startup", "epoch", "periodic"
-// or "anchor"). A store that does not implement it, or whose backend has no
+// runs. trigger labels the run for metrics ("startup" or "epoch"). A store that does not implement it, or whose backend has no
 // incremental form, leaves statistics untouched.
 type IncrementalPlannerStatsUpdater interface {
 	OptimizePlannerStatsContext(
@@ -3696,18 +3716,6 @@ type IncrementalPlannerStatsUpdater interface {
 // PlannerStatsBackfillSyncKey records the completed backfill whose planner
 // statistics were refreshed after rebuilding critical indexes.
 const PlannerStatsBackfillSyncKey = "metadata_planner_stats_backfill"
-
-// RewardOutputPruner is the optional capability a metadata store offers to
-// prune reward account outputs while leaving the stake inputs untouched.
-type RewardOutputPruner interface {
-	// DeleteRewardAccountOutputsBeforeEpoch is the reward account output half
-	// of MetadataStore.DeleteRewardStateBeforeEpoch.
-	DeleteRewardAccountOutputsBeforeEpoch(
-		ctx context.Context,
-		epoch uint64,
-		txn types.Txn,
-	) error
-}
 
 // RewardSeedFailureSlotReader is implemented by a metadata store that returns
 // the slot an imported reward-basis failure was captured at with its reason.

@@ -48,11 +48,11 @@ func (ls *LedgerState) stageGenesisStaking(
 		return
 	}
 	if err := ls.stageGenesisAccounts(r, txn, stakeDelegations, keyDeposit); err != nil {
-		ls.failAccountStaging(err)
+		ls.failAccountStaging(txn, err)
 		return
 	}
 	if err := ls.stageGenesisPools(txn, pools, poolDeposit); err != nil {
-		ls.failAccountStaging(err)
+		ls.failAccountStaging(txn, err)
 	}
 }
 
@@ -101,9 +101,6 @@ func (ls *LedgerState) stageGenesisAccounts(
 			Active:    true,
 			AddedSlot: a.AddedSlot,
 			Deposit:   deposit,
-			Pool:      a.Pool,
-			Drep:      a.Drep,
-			DrepType:  a.DrepType,
 		})
 	}
 	return nil
@@ -176,12 +173,12 @@ func (ls *LedgerState) stageGenesisGovernance(
 	dr := ls.drepReader(txn)
 	if dr != nil {
 		if err := ls.stageGenesisDReps(dr, txn, initialDReps); err != nil {
-			ls.failAccountStaging(err)
+			ls.failAccountStaging(txn, err)
 			return
 		}
 	}
 	if err := ls.stageGenesisDelegations(r, dr, txn, delegs); err != nil {
-		ls.failAccountStaging(err)
+		ls.failAccountStaging(txn, err)
 	}
 }
 
@@ -221,9 +218,6 @@ func (ls *LedgerState) stageGenesisDReps(
 		if prev == nil || !sameDrep(*prev, drep) {
 			ls.stageDrep(txn, 0, drep)
 		}
-		// ImportDrep records the expiry history whether or not the row
-		// changed, so a set that holds the DRep without its history gets it.
-		ls.stageDrepExpiryHistory(txn, drep.AddedSlot, drep)
 		if hr == nil {
 			continue
 		}
