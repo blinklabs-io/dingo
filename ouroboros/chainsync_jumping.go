@@ -1232,6 +1232,11 @@ func (o *Ouroboros) csjJump(
 		j.mu.Unlock()
 		return
 	}
+	// A reconnect may have replaced the state during the callback.
+	if found {
+		state.lastAgreed = point
+		state.agreed = true
+	}
 	if agreedHead {
 		j.mu.Unlock()
 		return

@@ -1046,9 +1046,13 @@ func TestChainsyncJumpingDynamoRestartJumpsAtOnce(t *testing.T) {
 	h.fragment.Store(15)
 	h.deliver(dynamo.connId, 15)
 	h.awaitRound()
+	// The round ends before its jump request does, and a jumper still
+	// jumping is skipped by the next round.
+	h.awaitJumps()
 	h.fragment.Store(11)
 	h.deliver(dynamo.connId, 12)
 	h.awaitRound()
+	h.awaitJumps()
 	h.fragment.Store(12)
 	h.deliver(dynamo.connId, 12)
 	points := jumper.requireJump(t, "jump after the dynamo restarted")
