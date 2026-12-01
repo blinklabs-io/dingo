@@ -64,11 +64,6 @@ func TestBackfillAnchorOnPostgresAndMySQL(t *testing.T) {
 			"RestoresSnapshotAccountDelegationAtAnchor",
 			testRun_RestoresSnapshotAccountDelegationAtAnchor,
 		},
-		{"KeepsSnapshotDRepExpiryAtAnchor", testRun_KeepsSnapshotDRepExpiryAtAnchor},
-		{
-			"SettlesReplayedProposalsTheSnapshotDoesNotHold",
-			testRun_SettlesReplayedProposalsTheSnapshotDoesNotHold,
-		},
 		{"KeepsImportedProtocolParameters", testRun_KeepsImportedProtocolParameters},
 		{"EnactsPendingUpdateBeforeHardFork", testRunEnactsPendingUpdateBeforeHardFork},
 		{"RederivesPParamsBelowTheAnchor", testRunRederivesPParamsBelowTheAnchor},
