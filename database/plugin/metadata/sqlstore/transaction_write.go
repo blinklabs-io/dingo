@@ -48,8 +48,8 @@ func transactionFee(transaction lcommon.Transaction) types.Uint64 {
 }
 
 // transactionBatchAccumulator owns statements that are safe to reuse for one
-// metadata transaction.  API backfill keeps one SQL transaction open across a
-// block window; preparing the transaction upsert for every row defeats much
+// metadata transaction.  The IndexerDB writer keeps one SQL transaction open
+// across a block window; preparing the transaction upsert for every row defeats much
 // of that batching.  The statement is deliberately scoped to the accumulator
 // (and therefore to one caller transaction), because database/sql statements
 // prepared on a transaction must not escape it.
@@ -65,11 +65,9 @@ type transactionBatchAccumulator struct {
 	transactionInsert   *sql.Stmt
 	// store routes the applied-transaction statements through the Store's
 	// prepared statements; nil runs them unprepared.
-	store                *Store
-	mysql                bool
-	sqlite               bool
-	backfillBatchLimits  func() (int64, int)
-	backfillBatchFlushed func(int64)
+	store  *Store
+	mysql  bool
+	sqlite bool
 	// sqlOperations is the same counter instrumentedQueryer increments for
 	// every other query path (see metrics.go); nil when Config.PromRegistry
 	// was nil. insertTransaction executes transactionInsert directly against
@@ -787,7 +785,7 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.overlay = nil
 }
 
-// Len reports pending metadata rows for the API backfill batch bound.
+// Len reports pending metadata rows for the IndexerDB writer batch bound.
 func (a *transactionBatchAccumulator) Len() int {
 	length := len(a.stakeDeltaOrder) + len(a.opCertOrder) + len(a.nonces)
 	for i := range a.rows.entries {
@@ -797,7 +795,7 @@ func (a *transactionBatchAccumulator) Len() int {
 }
 
 // EstimatedSizeBytes reports queued SQL argument payload and per-value
-// overhead for the API backfill memory bound. It is an estimate, not RSS.
+// overhead for the IndexerDB writer memory bound. It is an estimate, not RSS.
 func (a *transactionBatchAccumulator) EstimatedSizeBytes() int64 {
 	if !a.rows.trackSize {
 		return 0
@@ -807,16 +805,6 @@ func (a *transactionBatchAccumulator) EstimatedSizeBytes() int64 {
 
 func (a *transactionBatchAccumulator) EnableSizeTracking() {
 	a.rows.enableSizeTracking()
-}
-
-// SetBackfillBatchLimitCallbacks lets API backfill bound temporary detail
-// rows and account for rows flushed into its open SQL transaction.
-func (a *transactionBatchAccumulator) SetBackfillBatchLimitCallbacks(
-	remaining func() (int64, int),
-	flushed func(int64),
-) {
-	a.backfillBatchLimits = remaining
-	a.backfillBatchFlushed = flushed
 }
 
 func (s *Store) NewBatchAccumulator() types.MetadataBatchAccumulator {
@@ -945,7 +933,7 @@ func (s *Store) SetTransactionBatched(
 }
 
 // SetTransactionBatchedHistorical is the historical-replay variant. It keeps
-// the public MetadataStore contract stable while allowing API backfill to
+// the public MetadataStore contract stable while allowing the IndexerDB writer to
 // preserve snapshot-boundary reward balances instead of applying live-slot
 // withdrawal sufficiency checks.
 func (s *Store) SetTransactionBatchedHistorical(
@@ -1241,23 +1229,6 @@ func (s *Store) setTransactionWithAccumulator(
 		func(db queryer, ctx context.Context) error {
 			phase := startPhases(ctx, "dingo.sqlstore.tx.prepare")
 			defer phase.end()
-			if historicalBackfill && txn != nil &&
-				batchedAccumulator != nil &&
-				batchedAccumulator.backfillBatchLimits != nil {
-				staged.enableSizeTracking()
-				maxBytes, maxRows := batchedAccumulator.backfillBatchLimits()
-				staged.setFlushLimit(
-					maxBytes,
-					maxRows,
-					func() error {
-						return staged.flush(
-							ctx, db, s, s.dialect.ParameterLimit(),
-						)
-					},
-					batchedAccumulator.backfillBatchFlushed,
-					batchedAccumulator.backfillBatchLimits,
-				)
-			}
 			var (
 				collateralFee uint64
 				err           error
@@ -1763,11 +1734,6 @@ func (s *Store) setTransactionWithAccumulator(
 			)
 		},
 	)
-	if err == nil && staged.flushErr != nil {
-		err = fmt.Errorf(
-			"flushing bounded metadata rows: %w", staged.flushErr,
-		)
-	}
 	if err == nil {
 		s.rememberInsertedOutputs(txn, insertedSpends)
 	}
@@ -2554,7 +2520,7 @@ func (s *Store) applyTransactionWithdrawals(
 		if amount.Sign() == 0 {
 			continue
 		}
-		// Historical API backfill replays withdrawals before the imported
+		// Historical replay applies withdrawals before the imported
 		// snapshot balance's intervening credits are available. Record the
 		// withdrawal history, but leave that trusted boundary balance untouched,
 		// unless the caller replays the credits too. A debited replay may reach

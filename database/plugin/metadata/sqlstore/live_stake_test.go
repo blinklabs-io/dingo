@@ -614,16 +614,10 @@ func TestApplyUtxoStakeDeltaOverflowAndUnderflow(t *testing.T) {
 	})
 }
 
-// TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal is the
-// load-bearing test for the whole design: the incremental
-// running total this change introduces trades away sumCredentialUtxoStake's
-// self-healing full-scan property, so it depends entirely on
-// RewardLiveStakeNeedsBackfill actually
-// detecting a corrupted running total and RebuildRewardLiveStake actually
-// correcting it. This proves both halves against a corruption that exactly
-// simulates a missed or double-applied delta: the stored total is wrong, and
-// nothing about the incremental path itself would ever notice.
-func TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal(t *testing.T) {
+// RebuildRewardLiveStake corrects a running total that no longer matches the
+// utxo table, as a missed or double-applied delta would leave it. The stored
+// total is corrupted directly because the incremental path would never notice.
+func TestRebuildRewardLiveStakeHealsCorruptedRunningTotal(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	ctx := context.Background()
@@ -640,11 +634,7 @@ func TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal(t *testing.T) {
 	// supposed to track and without touching total_stake. This is
 	// deliberately not a call through any production code path: it stands in
 	// for a bug in that path, and leaving total_stake at its previous
-	// (correct) value isolates RewardLiveStakeNeedsBackfill's utxo_stake
-	// comparison specifically -- total_stake alone would still agree with
-	// the authoritative recomputation here (reward_stake is 0 for this
-	// unregistered credential), so this corruption is only caught if the
-	// utxo_stake check runs.
+	// (correct) value.
 	const corrupted = "999999999"
 	_, err := store.writeDB.ExecContext(ctx, `
 UPDATE reward_live_stake SET utxo_stake = ?
@@ -670,14 +660,6 @@ WHERE credential_tag = ? AND staking_key = ?`,
 			"scan, or this test proves nothing",
 	)
 
-	needed, err := store.RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.True(
-		t,
-		needed,
-		"expected the corrupted running total to be detected as drift",
-	)
-
 	require.NoError(t, store.RebuildRewardLiveStake(2, nil))
 
 	require.Equal(
@@ -687,90 +669,6 @@ WHERE credential_tag = ? AND staking_key = ?`,
 		"expected the corrupted running total healed back to the "+
 			"authoritative scan",
 	)
-
-	stillNeeded, err := store.RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.False(
-		t,
-		stillNeeded,
-		"expected no further drift to be reported after the rebuild",
-	)
-}
-
-// TestRebuildRewardLiveStakeFromRunningTotalsLatestDelegationSelection runs
-// the same shapes through the Mithril finalization path, which reaches the
-// same ranked query with the running-total join attached.
-func TestRebuildRewardLiveStakeFromRunningTotalsLatestDelegationSelection(
-	t *testing.T,
-) {
-	t.Parallel()
-	authoritative := newMigratedSQLiteStore(t)
-	runningTotals := newMigratedSQLiteStore(t)
-	for _, store := range []*Store{authoritative, runningTotals} {
-		populateRewardLiveStakeRebuildFixture(t, store)
-		insertLatestDelegationRow(
-			t, store, 0, []byte{0x10, 0x11}, []byte{0xa0, 0xa1}, 12, 3, 4,
-		)
-		insertLatestDelegationRow(
-			t, store, 0, []byte{0x10, 0x11}, []byte{0xc0, 0xc1}, 13, 4, 5,
-		)
-		insertLatestDelegationRow(
-			t, store, 1, []byte{0x30, 0x31}, []byte{0xb0, 0xb1}, 32, 6, 7,
-		)
-	}
-	require.NoError(t, authoritative.RebuildRewardLiveStake(100, nil))
-	require.NoError(
-		t,
-		runningTotals.RebuildRewardLiveStakeFromRunningTotals(100, nil),
-	)
-	require.Equal(
-		t,
-		readRewardLiveStakeSnapshot(t, authoritative),
-		readRewardLiveStakeSnapshot(t, runningTotals),
-	)
-	snapshot := readRewardLiveStakeSnapshot(t, runningTotals)
-	require.Equal(t, int64(32), snapshotRow(t, snapshot, 1, []byte{0x30, 0x31}).delegationSlot)
-	require.Equal(t, int64(10), snapshotRow(t, snapshot, 0, []byte{0x10, 0x11}).delegationSlot)
-}
-
-func populateRewardLiveStakeRebuildFixture(t testing.TB, store *Store) {
-	t.Helper()
-	delegated := models.NewStakeCredentialRef(0, []byte{0x10, 0x11})
-	accountOnly := models.NewStakeCredentialRef(0, []byte{0x20, 0x21})
-	scriptDelegated := models.NewStakeCredentialRef(1, []byte{0x30, 0x31})
-	for _, account := range []*models.Account{
-		{
-			StakingKey: delegated.Key, CredentialTag: delegated.Tag,
-			Pool: []byte{0xa0, 0xa1}, AddedSlot: 10, CreatedSlot: 10,
-			Reward: types.Uint64(100), Active: true,
-		},
-		{
-			StakingKey: accountOnly.Key, CredentialTag: accountOnly.Tag,
-			AddedSlot: 20, CreatedSlot: 20, Reward: types.Uint64(7), Active: true,
-		},
-		{
-			StakingKey: scriptDelegated.Key, CredentialTag: scriptDelegated.Tag,
-			Pool: []byte{0xb0, 0xb1}, AddedSlot: 30, CreatedSlot: 30,
-			Reward: types.Uint64(11), Active: true,
-		},
-	} {
-		require.NoError(t, store.ImportAccount(account, nil))
-	}
-	utxos := []models.Utxo{
-		{
-			TxId: bytesForRebuildTest(0x41), StakingKey: delegated.Key,
-			CredentialTag: delegated.Tag, AddedSlot: 11, Amount: types.Uint64(50),
-		},
-		{
-			TxId: bytesForRebuildTest(0x42), StakingKey: delegated.Key,
-			CredentialTag: delegated.Tag, AddedSlot: 12, Amount: types.Uint64(75),
-		},
-		{
-			TxId: bytesForRebuildTest(0x43), StakingKey: scriptDelegated.Key,
-			CredentialTag: scriptDelegated.Tag, AddedSlot: 31, Amount: types.Uint64(9),
-		},
-	}
-	require.NoError(t, store.ImportUtxos(utxos, nil))
 }
 
 func readRewardLiveStakeSnapshot(
@@ -804,55 +702,6 @@ FROM reward_live_stake ORDER BY credential_tag, staking_key`)
 	}
 	require.NoError(t, rows.Err())
 	return ret
-}
-
-// TestRebuildRewardLiveStakeFromRunningTotalsMatchesAuthoritativeRebuild
-// compares every aggregate column on one fixture, including an account with
-// no UTxO and key/script credentials delegated to pools.
-func TestRebuildRewardLiveStakeFromRunningTotalsMatchesAuthoritativeRebuild(
-	t *testing.T,
-) {
-	t.Parallel()
-	authoritative := newMigratedSQLiteStore(t)
-	runningTotals := newMigratedSQLiteStore(t)
-	populateRewardLiveStakeRebuildFixture(t, authoritative)
-	populateRewardLiveStakeRebuildFixture(t, runningTotals)
-	_, err := runningTotals.writeDB.Exec(`
-INSERT INTO reward_live_stake
-    (credential_tag, staking_key, utxo_stake, reward_stake, total_stake,
-     registered, updated_slot, calculation_version)
-VALUES (0, ?, '999', '999', '1998', false, 1, 0)`, []byte{0xee, 0xef})
-	require.NoError(t, err)
-	require.NoError(t, authoritative.RebuildRewardLiveStake(100, nil))
-	require.NoError(t, runningTotals.RebuildRewardLiveStakeFromRunningTotals(100, nil))
-	require.Equal(
-		t,
-		readRewardLiveStakeSnapshot(t, authoritative),
-		readRewardLiveStakeSnapshot(t, runningTotals),
-	)
-}
-
-func TestRebuildRewardLiveStakeFromRunningTotalsRejectsMissingUtxoTotal(
-	t *testing.T,
-) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	ref := models.NewStakeCredentialRef(0, []byte{0x51, 0x52})
-	require.NoError(t, store.ImportUtxos([]models.Utxo{{
-		TxId:          bytesForRebuildTest(0x53),
-		StakingKey:    ref.Key,
-		CredentialTag: ref.Tag,
-		AddedSlot:     11,
-		Amount:        types.Uint64(50),
-	}}, nil))
-	_, err := store.writeDB.Exec(
-		`DELETE FROM reward_live_stake WHERE credential_tag = ? AND staking_key = ?`,
-		ref.Tag,
-		ref.Key,
-	)
-	require.NoError(t, err)
-	err = store.RebuildRewardLiveStakeFromRunningTotals(100, nil)
-	require.ErrorContains(t, err, "missing reward live stake running total")
 }
 
 // legacySumCredentialUtxoStake reproduces refreshRewardLiveStakeAggregate's

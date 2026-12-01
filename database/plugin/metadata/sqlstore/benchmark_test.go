@@ -442,32 +442,13 @@ VALUES (?, 0, ?, ?, ?)`)
 	require.NoError(tb, tx.Commit())
 }
 
-func logRewardLiveStakeBatchPlan(b *testing.B, store *Store) {
-	b.Helper()
-	lastKey := make([]byte, 28)
-	binary.BigEndian.PutUint64(lastKey, rewardLiveStakeRebuildBatch-1)
-	query, args := rewardLiveStakeCredentialQuery(true, stakeKeyRange{
-		hi: &stakeKeyBound{tag: 0, key: lastKey},
-	})
-	rows, err := store.writeDB.Query("EXPLAIN QUERY PLAN "+query, args...)
-	require.NoError(b, err)
-	defer rows.Close()
-	for rows.Next() {
-		var id, parent, notUsed int
-		var detail string
-		require.NoError(b, rows.Scan(&id, &parent, &notUsed, &detail))
-		b.Logf("query_plan=%s", detail)
-	}
-	require.NoError(b, rows.Err())
-}
-
 func rewardLiveStakeBatchQuery(
 	keys stakeKeyRange,
 	forceCredentialIndex bool,
 	constrainDelegationRange bool,
 	forceAccountFirst bool,
 ) (string, []any, error) {
-	query, args := rewardLiveStakeCredentialQuery(true, keys)
+	query, args := rewardLiveStakeCredentialQuery(keys)
 	if constrainDelegationRange {
 		accountRange, rangeArgs := keys.predicate(
 			"a.credential_tag",
@@ -617,72 +598,6 @@ func logRewardLiveStakeRangeQueryPlan(
 	require.NoError(b, rows.Err())
 }
 
-// BenchmarkRebuildRewardLiveStakeFromRunningTotals measures the Mithril
-// bootstrap finalizer over live key histories and deregistered-key history.
-func BenchmarkRebuildRewardLiveStakeFromRunningTotals(b *testing.B) {
-	runTxn := func(runBatch func(types.Txn) error) error {
-		return runBatch(nil)
-	}
-	for _, scenario := range []struct {
-		credentials     int
-		assignmentsEach int
-		deadAssignments int
-	}{
-		{credentials: 100_000, assignmentsEach: 3},
-		{credentials: 100_000, assignmentsEach: 3, deadAssignments: 1_200_000},
-		{credentials: 100_000, assignmentsEach: 20},
-	} {
-		name := fmt.Sprintf(
-			"keys=%d/assignments=%d/dead=%d",
-			scenario.credentials,
-			scenario.assignmentsEach,
-			scenario.deadAssignments,
-		)
-		b.Run(name, func(b *testing.B) {
-			for _, path := range []struct {
-				name    string
-				rebuild func(*Store) error
-			}{
-				{
-					name: "single-transaction",
-					rebuild: func(store *Store) error {
-						return store.RebuildRewardLiveStakeFromRunningTotals(
-							1_000_000,
-							nil,
-						)
-					},
-				},
-				{
-					name: "per-range-transactions",
-					rebuild: func(store *Store) error {
-						return store.RebuildRewardLiveStakeFromRunningTotalsInBatches(
-							1_000_000,
-							runTxn,
-						)
-					},
-				},
-			} {
-				b.Run(path.name, func(b *testing.B) {
-					store := newMigratedSQLiteStore(b)
-					seedRewardLiveStakeScaleFixture(
-						b,
-						store,
-						scenario.credentials,
-						scenario.assignmentsEach,
-						80,
-						scenario.deadAssignments,
-					)
-					logRewardLiveStakeBatchPlan(b, store)
-					b.ResetTimer()
-					for b.Loop() {
-						require.NoError(b, path.rebuild(store))
-					}
-				})
-			}
-		})
-	}
-}
-
 func BenchmarkRewardLiveStakeRangeQuery(b *testing.B) {
 	store := newMigratedSQLiteStore(b)
 	seedRewardLiveStakeScaleFixture(b, store, 100_000, 20, 80, 0)
@@ -747,49 +662,6 @@ func BenchmarkRewardLiveStakeRangeQuery(b *testing.B) {
 				)
 				require.NoError(b, err)
 				require.Equal(b, currentRows, rows)
-			}
-		})
-	}
-}
-
-// BenchmarkRebuildRewardLiveStakeFinalizers compares the two finalization
-// paths on a 20,000-live-UTxO fixture. Reproduce with:
-//
-//	go test ./database/plugin/metadata/sqlstore -run '^$' \
-//	  -bench BenchmarkRebuildRewardLiveStakeFinalizers -benchtime=1x -count=1
-func BenchmarkRebuildRewardLiveStakeFinalizers(b *testing.B) {
-	for _, path := range []struct {
-		name string
-		fast bool
-	}{
-		{name: "authoritative"},
-		{name: "running_totals", fast: true},
-	} {
-		b.Run(path.name, func(b *testing.B) {
-			store := newMigratedSQLiteStore(b)
-			ref := models.NewStakeCredentialRef(0, []byte{1, 2, 3})
-			amounts := make([]uint64, 20_000)
-			for i := range amounts {
-				amounts[i] = uint64(i + 1)
-			}
-			seedCredentialUtxos(b, store, 99, ref, amounts, nil)
-			require.NoError(b, store.ImportAccount(&models.Account{
-				StakingKey: ref.Key, CredentialTag: ref.Tag,
-				AddedSlot: 1, CreatedSlot: 1, Reward: types.Uint64(100), Active: true,
-			}, nil))
-			require.NoError(b, store.RebuildRewardLiveStake(100, nil))
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				var err error
-				if path.fast {
-					err = store.RebuildRewardLiveStakeFromRunningTotals(100, nil)
-				} else {
-					err = store.RebuildRewardLiveStake(100, nil)
-				}
-				if err != nil {
-					b.Fatal(err)
-				}
 			}
 		})
 	}

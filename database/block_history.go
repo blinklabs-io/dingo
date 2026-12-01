@@ -121,7 +121,7 @@ func blockHistoryRetained(
 	return below == 0, nil
 }
 
-// backfillPhase mirrors node.BackfillPhase, the checkpoint phase of the
+// backfillPhase is the checkpoint phase of the
 // historical metadata backfill.
 const backfillPhase = "metadata"
 

@@ -333,39 +333,6 @@ func histogramSampleCount(
 	return 0
 }
 
-// histogramSampleSum returns the summed observed duration recorded for
-// dingo_database_sql_query_duration_seconds under the given op/query label
-// pair, or 0 if no such series has been observed yet.
-func histogramSampleSum(
-	t *testing.T,
-	reg *prometheus.Registry,
-	op, query string,
-) float64 {
-	t.Helper()
-	families, err := reg.Gather()
-	require.NoError(t, err)
-	for _, family := range families {
-		if family.GetName() != "dingo_database_sql_query_duration_seconds" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			var gotOp, gotQuery string
-			for _, label := range metric.GetLabel() {
-				switch label.GetName() {
-				case "op":
-					gotOp = label.GetValue()
-				case "query":
-					gotQuery = label.GetValue()
-				}
-			}
-			if gotOp == op && gotQuery == query {
-				return metric.GetHistogram().GetSampleSum()
-			}
-		}
-	}
-	return 0
-}
-
 // TestSQLQueryDurationHistogramMultiRowMeasuresDispatchNotIteration proves
 // (and pins) the measurement gap documented on countingQueryer.QueryContext
 // (metrics.go) and in DATABASE.md: for a multi-row SELECT, the histogram

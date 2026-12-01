@@ -48,8 +48,7 @@ func (b *Backfill) AbortIndexing() {
 }
 
 // IndexBlocks writes the history rows of consecutive canonical blocks inside
-// txn, the per-block work of Run without its checkpointing, so the indexer
-// writer can commit rows and tip together. The first block of a call must
+// txn, so the indexer writer can commit rows and tip together. The first block of a call must
 // follow the previous call's last block, or follow the writer's tip after a
 // rollback; the running nonce and epoch state are rebuilt from the stored
 // parent in the second case.
@@ -337,7 +336,7 @@ func (b *Backfill) indexBlock(
 	// tip; consumed-input recovery is needed only for the first batch after
 	// the writer adopted rows from an interrupted backfill.
 	return b.processBlockTxsBatched(
-		ctx, txs, point, epochId, txEraId, pp, offsets, acc, txn, nil,
+		ctx, txs, point, epochId, txEraId, pp, offsets, acc, txn,
 		b.indexBatches > 0,
 	)
 }

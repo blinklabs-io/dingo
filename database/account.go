@@ -203,39 +203,6 @@ func (d *Database) ResetAccountExpirationActivation(
 	return refs, err
 }
 
-// RestoreImportedAccountStates sets each account whose import baseline was
-// recorded at or after minBaselineSlot back to that baseline's registration
-// and delegation, leaving reward untouched. Historical API backfill calls it
-// once replay reaches the Mithril anchor: replay applies certificates but not
-// POOLREAP or the PV10 HARDFORK rule, both of which clear delegations the
-// snapshot already reflects. Returns the number of accounts changed.
-func (d *Database) RestoreImportedAccountStates(
-	ctx context.Context,
-	minBaselineSlot uint64,
-	txn *Txn,
-) (int, error) {
-	if d.metadata == nil {
-		err := errNoMetadataStore(nodesettings.FamilyAccounts)
-		return 0, err
-	}
-	var n int
-	err := d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
-		restored, err := d.metadata.RestoreImportedAccountStates(
-			minBaselineSlot,
-			txn.Metadata(),
-		)
-		if err != nil {
-			return err
-		}
-		n = restored
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
 // ClearDanglingDRepDelegations applies the cardano-ledger Conway HARDFORK
 // STS rule at protocol major version 10 (Plomin): it clears credential-backed
 // account delegations to inactive DReps and rebuilds the reverse delegator set
@@ -277,35 +244,6 @@ func (d *Database) ClearDanglingDRepDelegations(
 		return 0, err
 	}
 	return n, nil
-}
-
-// ReconcileImportedDRepDelegations preserves authoritative account targets
-// at the import anchor while applying the PV10 cleanup to replay-only rows.
-func (d *Database) ReconcileImportedDRepDelegations(
-	ctx context.Context,
-	atSlot uint64,
-	txn *Txn,
-) error {
-	if d.metadata == nil {
-		err := errNoMetadataStore(nodesettings.FamilyAccounts)
-		return err
-	}
-	if d.metadata == nil {
-		err := errNoMetadataStore(nodesettings.FamilyDReps)
-		return err
-	}
-	return d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
-		if err := d.metadata.ReconcileImportedDRepDelegations(
-			atSlot, txn.Metadata(),
-		); err != nil {
-			return fmt.Errorf(
-				"reconcile imported DRep memberships at slot %d: %w",
-				atSlot,
-				err,
-			)
-		}
-		return nil
-	})
 }
 
 // RestoreAccountStateAtSlot reverts account delegation state to the given

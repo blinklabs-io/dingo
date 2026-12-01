@@ -1715,41 +1715,6 @@ func (s *Store) ClearDanglingDRepDelegations(
 	return cleared, err
 }
 
-func (s *Store) ReconcileImportedDRepDelegations(
-	atSlot uint64,
-	txn types.Txn,
-) error {
-	slot, err := checkedInt64(atSlot)
-	if err != nil {
-		return err
-	}
-	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
-		var dangling int
-		err := db.QueryRowContext(ctx, s.dialect.Rebind(`
--- name: CountImportedDanglingDRepTargetsAtAnchor :one
-SELECT COUNT(*) FROM account a
-JOIN account_import_baseline b
-  ON b.credential_tag = a.credential_tag AND b.staking_key = a.staking_key
-WHERE b.added_slot = ?
-  AND a.drep IS NOT NULL AND a.drep_type IN (0, 1)
-  AND NOT EXISTS (
-      SELECT 1 FROM drep d
-      WHERE d.credential_tag = a.drep_type AND d.credential = a.drep
-        AND d.active = TRUE
-  )`), slot).Scan(&dangling)
-		if err != nil {
-			return fmt.Errorf("validate imported DRep targets: %w", err)
-		}
-		if dangling != 0 {
-			return fmt.Errorf(
-				"snapshot anchor contains %d dangling DRep delegations", dangling,
-			)
-		}
-		_, err = s.clearDanglingDRepDelegations(ctx, db, slot)
-		return err
-	})
-}
-
 func (s *Store) clearDanglingDRepDelegations(
 	ctx context.Context,
 	db queryer,

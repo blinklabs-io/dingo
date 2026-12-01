@@ -584,8 +584,6 @@ func TestSharedSQLStoreDrepParity(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	_, err = store.RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
 	require.NoError(t, store.RebuildRewardLiveStake(88, nil))
 	gotLiveStakeAfterRebuild, err := store.GetLiveStakeInputsForPools(
 		[][]byte{[]byte("pool-a")},

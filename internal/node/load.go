@@ -1492,7 +1492,7 @@ func CopyImmutableBlobsBounded(
 
 // CopyImmutableBlobsBoundedWithoutUtxoOffsets copies immutable blocks without
 // materializing API UTxO offset references. Callers must leave the completion
-// marker unset so a later API backfill rebuilds those references.
+// marker unset: it claims every block has its offset references.
 func CopyImmutableBlobsBoundedWithoutUtxoOffsets(
 	ctx context.Context,
 	logger *slog.Logger,
