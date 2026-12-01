@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/mempool"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/stretchr/testify/require"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
 	"google.golang.org/protobuf/proto"
@@ -181,6 +182,43 @@ func TestReadMempool_UndecodableEntryKeepsRef(t *testing.T) {
 	require.Equal(t, []byte{0xff}, items[1].GetNativeBytes())
 
 	requireParsedMempoolItem(t, items[2], txCbor)
+}
+
+// panickingConversionTx is a pooled transaction whose UTxO RPC conversion
+// panics.
+type panickingConversionTx struct {
+	gledger.Transaction
+}
+
+func (panickingConversionTx) Utxorpc() (*cardano.Tx, error) {
+	panic("conversion failed")
+}
+
+// A conversion that panics leaves the item referenced but unparsed instead of
+// unwinding through the mempool handler.
+func TestMempoolTxRecord_ConversionPanicKeepsRef(t *testing.T) {
+	t.Parallel()
+
+	txHash, txCbor, _ := firstTxInFixtureBlocks(t, 40)
+	txType := mustTxType(t, txCbor)
+	decoded, err := gledger.NewTransactionFromCbor(txType, txCbor)
+	require.NoError(t, err)
+	srv := &submitServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
+		Logger: discardLogger(),
+	})}
+
+	var record *submit.TxInMempool
+	require.NotPanics(t, func() {
+		record = srv.mempoolTxRecord(
+			hex.EncodeToString(txHash),
+			txType,
+			txCbor,
+			panickingConversionTx{Transaction: decoded},
+		)
+	})
+	require.Equal(t, txHash, record.GetRef())
+	require.Nil(t, record.GetCardano())
+	require.Equal(t, txCbor, record.GetNativeBytes())
 }
 
 func mustTxType(t *testing.T, txCbor []byte) uint {

@@ -513,7 +513,7 @@ func (s *submitServiceServer) mempoolTxRecord(
 		tx = decoded
 	}
 	record.Ref = tx.Hash().Bytes()
-	parsed, err := tx.Utxorpc()
+	parsed, err := convertMempoolTx(tx)
 	if err != nil {
 		s.utxorpc.config.Logger.Warn(
 			"failed to convert mempool transaction",
@@ -525,6 +525,20 @@ func (s *submitServiceServer) mempoolTxRecord(
 	canonicalizeTxAssets(parsed)
 	record.ParsedState = &submit.TxInMempool_Cardano{Cardano: parsed}
 	return record
+}
+
+// convertMempoolTx converts a pooled transaction, reporting a panic inside the
+// conversion as an error. The transaction stays in the pool, so a panic left
+// to unwind would fail every ReadMempool until it leaves; as an error, the
+// item falls back to its reference and native bytes like a decode failure.
+func convertMempoolTx(tx gledger.Transaction) (ret *cardano.Tx, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			ret = nil
+			err = fmt.Errorf("convert transaction: panic: %v", recovered)
+		}
+	}()
+	return tx.Utxorpc()
 }
 
 // WatchMempool subscribes to mempool add-transaction events and streams
