@@ -43,6 +43,8 @@ import (
 	betaqueryconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/query/queryconnect"
 	betasync "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync"
 	betasyncconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync/syncconnect"
+	betawatch "github.com/utxorpc/go-codegen/utxorpc/v1beta/watch"
+	betawatchconnect "github.com/utxorpc/go-codegen/utxorpc/v1beta/watch/watchconnect"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -371,6 +373,35 @@ func TestBetaFollowTipEncodesBetaFields(t *testing.T) {
 	requireRichBetaTx(t, txs[0], env)
 }
 
+func TestBetaWatchTxEncodesBetaFields(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	cli := betawatchconnect.NewWatchServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	stream, err := cli.WatchTx(
+		betaCtx(t),
+		connect.NewRequest(&betawatch.WatchTxRequest{
+			Intersect: []*betawatch.BlockRef{{
+				Slot:   env.blocks[0].Slot,
+				Hash:   env.blocks[0].Hash,
+				Height: env.blocks[0].Number,
+			}},
+		}),
+	)
+	require.NoError(t, err)
+	richHash := env.richTx.Hash().Bytes()
+	for stream.Receive() {
+		tx := stream.Msg().GetApply().GetCardano()
+		if tx == nil || !bytes.Equal(tx.GetHash(), richHash) {
+			continue
+		}
+		requireRichBetaTx(t, tx, env)
+		return
+	}
+	t.Fatalf("stream ended before the rich transaction: %v", stream.Err())
+}
+
 func TestBetaReadTxEncodesBetaFields(t *testing.T) {
 	t.Parallel()
 	env := newBetaTestEnv(t)
@@ -409,6 +440,38 @@ func TestBetaReadUtxosEncodesOriginalCbor(t *testing.T) {
 	require.NotEmpty(t, want)
 	require.Equal(t, want, item.GetNativeBytes())
 	require.Equal(t, want, item.GetCardano().GetOriginalCbor())
+}
+
+func TestBetaSearchUtxosEncodesOriginalCbor(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	out := env.richTx.Outputs()[0]
+	addr, err := out.Address().Bytes()
+	require.NoError(t, err)
+	cli := betaqueryconnect.NewQueryServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	resp, err := cli.SearchUtxos(
+		betaCtx(t),
+		connect.NewRequest(&betaquery.SearchUtxosRequest{
+			Predicate: &betaquery.UtxoPredicate{
+				Match: &betaquery.AnyUtxoPattern{
+					UtxoPattern: &betaquery.AnyUtxoPattern_Cardano{
+						Cardano: &betacardano.TxOutputPattern{
+							Address: &betacardano.AddressPattern{
+								ExactAddress: addr,
+							},
+						},
+					},
+				},
+			},
+		}),
+	)
+	require.NoError(t, err)
+	require.Len(t, resp.Msg.GetItems(), 1)
+	want := out.Cbor()
+	require.NotEmpty(t, want)
+	require.Equal(t, want, resp.Msg.GetItems()[0].GetCardano().GetOriginalCbor())
 }
 
 // v1alpha responses are unchanged: no v1beta-only fields, and the v1alpha
