@@ -860,6 +860,27 @@ func backfillConwayProtocolParameters(
 	return nil
 }
 
+// resetDormancyBeforeCertificates applies a valid level's proposal-induced
+// dormancy reset before its certificates are stored, where ledger/delta.go
+// does, so a PV9 DRep registration or update in the same transaction is
+// dated against the reset count.
+func (b *Backfill) resetDormancyBeforeCertificates(
+	ctx context.Context,
+	tx lcommon.Transaction,
+	point ocommon.Point,
+	txn *database.Txn,
+) error {
+	if !tx.IsValid() {
+		return nil
+	}
+	if err := governance.ResetDormantDRepExpiryBeforeCertificates(
+		ctx, tx, point, dbadapter.New(b.db), dbadapter.Txn(txn),
+	); err != nil {
+		return fmt.Errorf("resetting DRep dormancy at slot %d: %w", point.Slot, err)
+	}
+	return nil
+}
+
 // processBlockGovernanceLevel applies tx's governance effects as the ledger
 // does (ledger/delta.go). The replay starts at genesis, so nothing supplies
 // the proposals, votes or DRep expiries ahead of it.
@@ -1667,6 +1688,11 @@ func (b *Backfill) processBlockTxsBatched(
 			}
 			setTxStart := time.Now()
 			b.indexedTxs++
+			if err := b.resetDormancyBeforeCertificates(
+				ctx, level, point, txn,
+			); err != nil {
+				return err
+			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx,
 				level, point, uint32(storageIndex), //nolint:gosec

@@ -861,6 +861,95 @@ func TestBackfillTransactionsUseBabbageProtocolMajorForDRepCertificates(
 	require.Nil(t, account.Drep, "PV9 DRep deregistration clears the stale reverse delegation")
 }
 
+// TestBackfillResetsDormancyBeforeRegistrationCertificates replays a PV9
+// transaction that registers a DRep and carries a proposal. The ledger resets
+// the dormant-epoch count before the transaction's certificates, so the
+// registration's expiry takes no dormant epochs.
+func TestBackfillResetsDormancyBeforeRegistrationCertificates(t *testing.T) {
+	t.Parallel()
+
+	db := newIndexerTestDB(t)
+	backfill := NewBackfill(db, nil, slog.Default())
+	drepCredential := bytes.Repeat([]byte{0x79}, lcommon.Blake2b224Size)
+	require.NoError(t, db.SetImportedDormantDRepEpochs(context.Background(), 3, nil))
+
+	pparams := &conway.ConwayProtocolParameters{
+		ProtocolVersion:         lcommon.ProtocolParametersProtocolVersion{Major: 9},
+		DRepDeposit:             500,
+		DRepInactivityPeriod:    20,
+		GovActionValidityPeriod: 20,
+	}
+	rewardAddress, err := lcommon.NewAddressFromBytes(
+		append([]byte{0xE1}, bytes.Repeat([]byte{0x7A}, lcommon.Blake2b224Size)...),
+	)
+	require.NoError(t, err)
+	var anchorHash [32]byte
+	copy(anchorHash[:], bytes.Repeat([]byte{0x7B}, lcommon.Blake2b256Size))
+	proposal := conway.ConwayProposalProcedure{
+		PPDeposit:       1,
+		PPRewardAccount: rewardAddress,
+		PPGovAction: conway.ConwayGovAction{
+			Type:   uint(lcommon.GovActionTypeInfo),
+			Action: &lcommon.InfoGovAction{Type: uint(lcommon.GovActionTypeInfo)},
+		},
+		PPAnchor: lcommon.GovAnchor{
+			Url:      "https://example.com/backfill-dormancy",
+			DataHash: anchorHash,
+		},
+	}
+	credentialHash := lcommon.NewBlake2b224(drepCredential)
+	tx := mockledger.NewTransactionBuilder().WithCertificates(
+		&lcommon.RegistrationDrepCertificate{
+			CertType:       uint(lcommon.CertificateTypeRegistrationDrep),
+			DrepCredential: lcommon.Credential{CredType: 0, Credential: credentialHash},
+			Amount:         500,
+		},
+	)
+	tx.WithId(bytes.Repeat([]byte{0x7C}, lcommon.Blake2b256Size))
+	tx.WithType(gledger.TxTypeConway)
+	tx.WithValid(true)
+	tx.WithProposalProcedures(proposal)
+	point := ocommon.Point{
+		Slot: 100,
+		Hash: bytes.Repeat([]byte{0x7D}, lcommon.Blake2b256Size),
+	}
+	var txHash [32]byte
+	copy(txHash[:], tx.Hash().Bytes())
+	var blockHash [32]byte
+	copy(blockHash[:], point.Hash)
+	acc := db.NewBatchAccumulator()
+	txn := db.Transaction(context.Background(), true)
+	defer txn.Release()
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		if err := backfill.processBlockTxsBatched(context.Background(),
+			[]lcommon.Transaction{tx},
+			point,
+			100,
+			uint(conway.EraIdConway),
+			pparams,
+			&database.BlockIngestionResult{
+				TxOffsets: map[[32]byte]database.CborOffset{
+					txHash: {BlockSlot: point.Slot, BlockHash: blockHash, ByteLength: 1},
+				},
+				UtxoOffsets: make(map[database.UtxoRef]database.CborOffset),
+			},
+			acc,
+			txn,
+			nil,
+			false,
+		); err != nil {
+			return err
+		}
+		return db.FlushBatch(acc, txn)
+	}))
+
+	drep, err := db.GetDrepByCredential(context.Background(), 0, drepCredential, true, nil)
+	require.NoError(t, err)
+	require.NotNil(t, drep)
+	assert.Equal(t, uint64(100), drep.LastActivityEpoch)
+	assert.Equal(t, uint64(120), drep.ExpiryEpoch, "dormant epochs counted")
+}
+
 type fixedBackfillBatchMetrics struct {
 	rows  int
 	bytes int64
