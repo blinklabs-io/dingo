@@ -285,7 +285,7 @@ func TestRollbackAndReapplyNeverReusesTransactionID(t *testing.T) {
 		t.Helper()
 		id, _, err := store.insertTransactionUnbatched(
 			context.Background(), store.writeDB,
-			hash, nil, nil, 10, 0, "0", "0", "0", 0, true,
+			hash, nil, nil, 10, 0, "0", "0", "0", 0, true, nil,
 		)
 		require.NoError(t, err)
 		return id

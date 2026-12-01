@@ -3645,6 +3645,7 @@ type utxoInsertParams struct {
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
 	DeletedSlot             sql.NullInt64
+	CborOffset              []byte
 }
 
 // args returns the values in insertUtxoQuery's placeholder order.
@@ -3665,6 +3666,7 @@ func (p utxoInsertParams) args() []any {
 		p.TxID,
 		p.AddedSlot,
 		p.TxID,
+		p.CborOffset,
 	}
 }
 
@@ -3722,6 +3724,7 @@ func createUtxoParams(
 			Bool:  utxo.PaymentScript,
 			Valid: true,
 		},
+		CborOffset: utxo.CborOffset,
 	}, nil
 }
 

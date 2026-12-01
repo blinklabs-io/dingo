@@ -4387,11 +4387,13 @@ between any two leaves a node that starts and continues:
    opens the consensus store): copy, rename, latch. It checks the volume holds
    a second copy of the store and refuses with the sizes otherwise. The released
    store's UTxO and transaction offset entries (`u` and `t` blob keys) are
-   copied into the IndexerDB's `utxo_offset` and `transaction_offset` tables
-   before the rename, in batches of 1000 per IndexerDB transaction, because the
-   IndexerDB reads an output's CBOR from its own entries and a block can only
-   rebuild the outputs it produced; the entries of outputs no block produced,
-   such as genesis outputs, exist only in the blob store. A copy that stops
+   copied into the `cbor_offset` column of the IndexerDB's `utxo` and
+   `applied_transaction` rows before the rename, in batches of 1000 per
+   IndexerDB transaction, because the IndexerDB reads an output's CBOR from its
+   own entries and a block can only rebuild the outputs it produced; the
+   entries of outputs no block produced, such as genesis outputs, exist only in
+   the blob store. An entry whose row the copied store does not hold is not
+   copied: the entry is a column of its row. A copy that stops
    leaves only the work directory, which the next start removes before copying
    again. The `u` and `t` keys stay: they are the ledger's own entries.
    The copy's payload columns
@@ -4493,7 +4495,7 @@ between any two leaves a node that starts and continues:
       a time. The copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
       `asset_holding`, `asset_identity`, `redeemer_script`,
-      `transaction_metadata_label`, `transaction_offset`, `utxo_offset`) and
+      `transaction_metadata_label`) and
       any table whose foreign keys reference one of those. Core mode writes no asset holdings, so the
       namespace holds none, as the store of a node that ran in core mode from
       its first block holds none. That includes the `utxo` rows and
@@ -4820,11 +4822,15 @@ schema when the archive was taken from a database of another name.
 
 The IndexerDB's `database.Database` (`Role: indexer`) reads blocks from the
 ledger's blob store through `database.NewIndexerBlobStore`, which opens only
-read transactions on it. Its UTxO and transaction CBOR entries live in its own
-metadata store, in the `utxo_offset` and `transaction_offset` tables
-(`metadata.IndexerOffsetStore`), and each IndexerDB transaction writes them in
-the same SQL transaction as the rows they belong to, so they commit and roll
-back together. The IndexerDB writes no key to the ledger's blob store: every
+read transactions on it. Its UTxO and transaction CBOR entries are the
+`cbor_offset` column of its own `utxo` and `applied_transaction` rows. A replay
+writes an entry in the statement that writes its row: the block's offsets reach
+the metadata transaction or batch accumulator (`types.CborOffsetSetter`) before
+each transaction is applied, so an entry commits and rolls back with its row
+and costs no statement of its own. The blob store reads the column of the row
+(`GetUtxo`, `GetTx`) and writes it only for an entry that changes after its
+row exists, such as one a read recovered from the block (`SetUtxo`, `SetTx`;
+`DeleteUtxo` and `DeleteTx` clear it). The IndexerDB writes no key to the ledger's blob store: every
 blob write is refused with `database.ErrIndexerBlocksReadOnly`, because blocks
 and their indexes belong to the ledger. Its metrics register with
 `role="indexer"` and an `indexer_` name prefix: one collector name cannot be
@@ -4899,8 +4905,9 @@ A certifying ranking block carries no transactions of its own: the writer reads
 the endorser block its parent announced (`ledger.LoadCertifiedClosure` over the
 ledger's blob store, with the same manifest, count, hash and size checks as the
 ledger) and applies its transactions in manifest order, skipping those already
-stored. Offsets are written to the IndexerDB's `transaction_offset` and
-`utxo_offset` tables and point into the endorser-block blob the ledger stored. A closure whose ranking block starts an
+stored. Offsets are written to the `cbor_offset` column of the IndexerDB's
+`applied_transaction` and `utxo` rows and point into the endorser-block blob
+the ledger stored. A closure whose ranking block starts an
 epoch is applied with the previous epoch's parameters and dated by
 `leios_transaction_context` at the parent's slot, as the ledger applies it ahead
 of the boundary. A closure that cannot be read stops the writer.
@@ -4961,8 +4968,9 @@ A node that starts over an existing SQLite API-mode database, with no
 consensus store; no resync or command is needed.
 The metadata store is copied (`VACUUM INTO`) through
 `<databasePath>/.indexer-migrate-*`; the copy gets the ledger tip as its tip
-and checkpoint, the released store's UTxO and transaction offset entries in its
-`utxo_offset` and `transaction_offset` tables, and the `indexer_layout` latch,
+and checkpoint, the released store's UTxO and transaction offset entries in the
+`cbor_offset` column of its `utxo` and `applied_transaction` rows, and the
+`indexer_layout` latch,
 and a rename publishes it as `<databasePath>/indexer`. The consensus store then latches `indexer_layout` and
 moves from API to core, the one direction `storage_mode` allows. Its API rows
 stay on disk and are never read or written again. Progress is logged.
@@ -5559,13 +5567,11 @@ the stored blocks as they age past the window, as it does on any node.
 |---|---|---|---|
 | `transaction` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` (`idx_transaction_hash`, `NOT NULL`) | Identity table: one row per transaction hash the store knows, either applied (it has an `applied_transaction` row) or named only by an imported or recovered output (it has none). Everything else about a transaction lives in `applied_transaction`; child tables (`certs`, `key_witness`, `plutus_data`, `redeemer`, `redeemer_script`, `witness_scripts`, `leios_transaction_context`, `address_transaction`, `transaction_metadata_label`) keep their `transaction_id` column, which still names `transaction.id`. A Dijkstra batch has one row for each sub-transaction body followed by one for the enclosing body; each row uses that body's hash. |
 | `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are never deleted. Rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table on every insert, with the lookup and the insert in `hotStatements`, and keeps no copy, so a rolled-back insert leaves no stale id behind. |
-| `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. |
+| `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata`, `cbor_offset` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. `cbor_offset` is IndexerDB only: the `DOFF` or `DTXP` CBOR offset of the transaction, written in the statement that writes the row, or NULL for a row the replay did not write; a replay of an applied row sets it when it carries one. |
 | `leios_transaction_context` | `transaction_id`, `slot` | PK and FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_leios_transaction_context_slot` on `slot` | Records the parent-ledger execution slot for Musashi closure transactions whose physical transaction slot remains the certifying ranking block's slot. The cascade removes context during rollback with its transaction. |
-| `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `spent_at_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `deleted_slot`, `created_slot`, `created_block_index` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `idx_utxo_spent_at_tx_id` (partial, non-NULL rows only, except on MySQL), `payment_key`, `staking_key` (partial), `added_slot`; composites `idx_utxo_deleted_staking_amount` (`deleted_slot`, `credential_tag`, `staking_key`, `amount`; spent rows only, `WHERE deleted_slot > 0`, on MySQL `deleted_slot` alone), `idx_utxo_staking_deleted_amount` (`credential_tag`, `staking_key`, `deleted_slot`, `amount`), and `idx_utxo_deleted_payment_script` (`deleted_slot`, `payment_script`, `amount`) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. The spender is `spent_at_tx_id -> transaction.id`; reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's and spender's hashes are not stored on the row; readers project them from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. `deleted_slot = 0` is the live-output sentinel; a nonzero value and `spent_at_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, deleted_slot, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the `(deleted_slot, payment_script, amount)` composite backs the network script-locked supply sum (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. |
+| `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `spent_at_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `deleted_slot`, `created_slot`, `created_block_index`, `cbor_offset` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `idx_utxo_spent_at_tx_id` (partial, non-NULL rows only, except on MySQL), `payment_key`, `staking_key` (partial), `added_slot`; composites `idx_utxo_deleted_staking_amount` (`deleted_slot`, `credential_tag`, `staking_key`, `amount`; spent rows only, `WHERE deleted_slot > 0`, on MySQL `deleted_slot` alone), `idx_utxo_staking_deleted_amount` (`credential_tag`, `staking_key`, `deleted_slot`, `amount`), and `idx_utxo_deleted_payment_script` (`deleted_slot`, `payment_script`, `amount`) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. The spender is `spent_at_tx_id -> transaction.id`; reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's and spender's hashes are not stored on the row; readers project them from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. `deleted_slot = 0` is the live-output sentinel; a nonzero value and `spent_at_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, deleted_slot, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the `(deleted_slot, payment_script, amount)` composite backs the network script-locked supply sum (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. `cbor_offset` is IndexerDB only: the CBOR entry of the output, a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR once something rewrote it; it is written in the statement that writes the row, and a conflicting insert of an output an import stored first sets it when the replay carries one. NULL means no entry, and the read of the output then recovers its CBOR from the block. A row that is deleted takes its entry with it. The consensus namespace copy carries the column with the rest of the row. |
 | `utxo_collateral_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_collateral_edge_tx_id` (`tx_id`) | Authoritative many-to-many collateral relationship, keyed by the naming transaction's row id. Apply and rollback maintain edges independently; rollback deletes by transaction id. |
 | `utxo_reference_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_edge_tx_id` (`tx_id`) | Authoritative many-to-many reference-input relationship, same shape as the collateral edge table. |
-| `utxo_offset` | `tx_id`, `output_idx`, `data` | PK `(tx_id, output_idx)` (`WITHOUT ROWID` on SQLite) | IndexerDB only. The CBOR entry of each output the IndexerDB indexed: a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR, which only an entry copied from a released store whose history expiry materialized it holds; history expiry rewrites no entry here. Keyed by identity, as `utxo` rows are looked up; written and removed in the IndexerDB transaction that writes or removes the `utxo` row. Not carried into a consensus namespace. |
-| `transaction_offset` | `hash`, `data` | PK `hash` (`WITHOUT ROWID` on SQLite) | IndexerDB only. The `DOFF` or `DTXP` CBOR offset of each transaction the IndexerDB indexed, keyed by transaction hash; written and removed in the IndexerDB transaction that writes or removes the transaction rows. Not carried into a consensus namespace. |
 | `utxo_pointer` | `utxo_id`, `ptr_slot`, `ptr_tx_index`, `ptr_cert_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_pointer_target` (`ptr_slot`, `ptr_tx_index`, `ptr_cert_index`) | One row per output at a pointer address (address types 4 and 5). Such an address names the position of a stake registration certificate -- `(slot, transaction index in block, certificate index in transaction)` -- instead of carrying a stake credential, so the `utxo` row has no `staking_key` and the position is recorded here. The credential is resolved when stake is computed, not at write time, because it is a function of the certificate history at the slot being evaluated: a pointer may name a position no certificate occupies yet, de-registration removes the reference permanently, and Conway stops counting pointer stake altogether. The cascade is how rollback reaches these rows. Nothing validates an address's pointer payload, so a component above `int64` is dropped rather than stored or raised: no certificate can occupy such a position, and failing the write would stall ingestion of a block the network accepted. |
 | `utxo_reference_script` | `utxo_id`, `script_hash` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_script_hash` (`script_hash`) | API-mode index of the script an output carries as a reference script, written when the output is created from its decoded `script_ref`, and when it is imported from a ledger-state snapshot, recovered as a consumed input, or created through `CreateUtxo`. The script is a property of the output, so re-applying it overwrites the row. Spent outputs keep their row; listings join `utxo` and keep `deleted_slot = 0`. The cascade is how rollback reaches these rows. Outputs created before migration `v45` have no row. |
 | `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)` | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
@@ -6607,6 +6613,18 @@ all three. The deferred-index manifest names the new index. While a bulk load's
 once. `TestAssetHoldingDeletedSlotBackfillCopiesSpendState` pins the backfill
 and the index.
 
+Migration `indexer-cbor-offset-columns` (identifier derived from its name, after
+`pool-live-stake`, declared in `migration-manifests/`) adds the nullable
+`cbor_offset` column to `utxo` and `applied_transaction` on all three engines.
+A resumable backfill copies the entries of `utxo_offset` (through the producer's
+`transaction.hash` and `tx_id`) and of `transaction_offset` (through
+`transaction.hash`) into the column of the row each describes, in ranges of
+50,000 rows with the cursor `<phase>:<last key>`; a row without an entry stays
+NULL and an entry without a row is not copied. The contract phase drops
+`utxo_offset` and `transaction_offset`. The SQL is native on every engine.
+`TestIndexerCborOffsetColumnsMoveEntriesIntoRows` pins the backfill on SQLite
+and `TestIndexerDBRowsCarryTheirCborOffsets` the rows a replay writes.
+
 #### Asset holding spend state
 
 `asset_holding.deleted_slot` equals the owning `utxo.deleted_slot` at every
@@ -7553,8 +7571,8 @@ only the legacy `em`/`et`/`ec` keys of a database that has not yet migrated.
 | `nodesettings/storeid` | Opaque `uuid.NewString()` bytes, minted on first use and never overwritten thereafter | This blob store's identity for the `blob_store_id` node settings gate (`Database.blobStoreID`), compared only for equality against the value latched in the node settings (`dingo.dbinfo` for the ledger). Its presence also tells a v0.94.2 data directory from a fresh one when the ledger opens. |
 
 The `u` and `t` keys are the ledger's. An IndexerDB keeps its own UTxO and
-transaction entries in its `utxo_offset` and `transaction_offset` tables and
-writes no key to this store.
+transaction entries in the `cbor_offset` column of its `utxo` and
+`applied_transaction` rows and writes no key to this store.
 
 Positive retention values must cover at least the network stability window,
 `ceil(3k/f)` slots, where `k` and the exact active slot coefficient `f` come
@@ -8168,10 +8186,10 @@ row that names it second (`deleteUtxoBlobs`, `deleteTxBlobs`, called from
 `UtxosDeleteRolledback` and `TransactionsDeleteRolledback`). Metadata is the source of truth, so the order
 cannot be reversed and a blob failure cannot abort the metadata delete: a
 rolled-back UTxO must not stay in the live set because its blob is stuck. On
-an IndexerDB the entries are rows of its `utxo_offset` and `transaction_offset`
-tables, deleted through the same metadata transaction as the rows that name
-them (`indexerEntryWriter`); a failed entry delete there leaves an unnamed row
-and is counted the same way.
+an IndexerDB the entries are the `cbor_offset` column of the rows that name
+them: the column goes with the row, and the delete through the blob store only
+clears the column through the same metadata transaction
+(`indexerEntryWriter`); a failed clear there is counted the same way.
 
 The consequence is that a failed blob delete strands an object permanently. It
 is not the same orphan the durability contract above describes: those sit

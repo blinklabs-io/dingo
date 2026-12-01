@@ -386,7 +386,8 @@ func (d *Database) SetTransactionWithOpts(
 	}
 	// Store offset reference
 	offsetData := EncodeTxOffset(&txOffset)
-	if !opts.OffsetsPersisted {
+	inRow := entriesRideWithRows(blob)
+	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
 		}
@@ -451,7 +452,7 @@ func (d *Database) SetTransactionWithOpts(
 		}
 		// Store offset reference. The live UTxO set holds output bytes
 		// itself.
-		if opts.OffsetsPersisted || d.liveUtxo {
+		if opts.OffsetsPersisted || d.liveUtxo || inRow {
 			continue
 		}
 		offsetData := EncodeUtxoOffset(&offset)
@@ -483,6 +484,7 @@ func (d *Database) SetTransactionWithOpts(
 	// legitimate cross-EB double-consume. Ranking-block application keeps the
 	// hard conflict check.
 	bindPayloadLocator(txn.Metadata(), offsets)
+	bindCborOffsets(blob, txn.Metadata(), offsets)
 	setTxErr := error(nil)
 	if opts.LedgerContextSlot != nil {
 		if !opts.SkipConsumedInputRecovery {
@@ -649,9 +651,12 @@ func (d *Database) SetGapBlockTransaction(
 			point.Slot,
 		)
 	}
-	offsetData := EncodeTxOffset(&txOffset)
-	if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
-		return fmt.Errorf("set gap block tx offset: %w", err)
+	if !entriesRideWithRows(blob) {
+		if err := blob.SetTx(
+			blobTxn, txHashBytes, EncodeTxOffset(&txOffset),
+		); err != nil {
+			return fmt.Errorf("set gap block tx offset: %w", err)
+		}
 	}
 	// The produced outputs live in the LedgerDB UTxO set, so only their
 	// offsets' presence is checked here.
@@ -677,6 +682,7 @@ func (d *Database) SetGapBlockTransaction(
 	if err := d.requireStore("SetGapBlockTransaction"); err != nil {
 		return err
 	}
+	bindCborOffsets(blob, txn.Metadata(), offsets)
 	if err := d.transactionStore().SetGapBlockTransaction(
 		tx, point, idx, certDeposits, txn.Metadata(), protocolMajor,
 	); err != nil {
@@ -1251,7 +1257,8 @@ func (d *Database) SetGenesisTransaction(
 
 		// The metadata store still needs the model of a live-set output: its
 		// stake credential feeds reward_live_stake.
-		if !d.liveUtxo {
+		inRow := entriesRideWithRows(blob)
+		if !d.liveUtxo && !inRow {
 			offsetData := EncodeUtxoOffset(&offset)
 			if err := blob.SetUtxo(
 				blobTxn, txId, outputIdx, offsetData,
@@ -1277,6 +1284,9 @@ func (d *Database) SetGenesisTransaction(
 				outputIdx,
 				err,
 			)
+		}
+		if inRow {
+			model.CborOffset = EncodeUtxoOffset(&offset)
 		}
 		utxoModels[i] = model
 	}

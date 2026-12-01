@@ -45,7 +45,7 @@ func insertBlockIdentityTx(
 	}
 	_, _, err := store.insertTransactionUnbatched(ctx, db,
 		blockIdentityTestHash(txHash), block, nil, 10, 0,
-		"1", "0", "0", index, true,
+		"1", "0", "0", index, true, nil,
 	)
 	require.NoError(t, err)
 }
@@ -148,7 +148,7 @@ func TestBlockIdentityRollbackKeepsLaterWritesReadable(t *testing.T) {
 			}
 			_, _, err := acc.insertTransaction(ctx, db,
 				blockIdentityTestHash(tx), block, nil, 10, 0,
-				"1", "0", "0", idx, true,
+				"1", "0", "0", idx, true, nil,
 			)
 			require.NoError(t, err)
 		}

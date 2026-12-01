@@ -356,7 +356,8 @@ func (d *Database) SetTransactionBatchedWithOpts(
 
 	blobStart := time.Now()
 	offsetData := EncodeTxOffset(&txOffset)
-	if !opts.OffsetsPersisted {
+	inRow := entriesRideWithRows(blob)
+	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
 		}
@@ -383,7 +384,7 @@ func (d *Database) SetTransactionBatchedWithOpts(
 			)
 		}
 		if opts.SkipProducedUtxoOffsetWrites || opts.OffsetsPersisted ||
-			d.liveUtxo {
+			d.liveUtxo || inRow {
 			// Offset is required to be computed (validated above) so a
 			// regression in the indexer is still caught, but the blob
 			// write itself is elided: the immutable-copy phase already
@@ -435,6 +436,8 @@ func (d *Database) SetTransactionBatchedWithOpts(
 	if setter, ok := acc.(types.PayloadLocatorSetter); ok && offsets != nil {
 		setter.SetPayloadLocator(offsets.Payloads)
 	}
+	bindCborOffsets(blob, metadataTxn, offsets)
+	bindCborOffsets(blob, acc, offsets)
 	var metadataErr error
 	if closureBatch {
 		if err := d.requireStore("SetTransactionBatchedWithOpts"); err != nil {

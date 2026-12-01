@@ -374,7 +374,7 @@ func TestBlockIdentityStatementsComeFromThePreparedCache(t *testing.T) {
 	insertBlockIdentityTx(ctx, t, store, db, 0x41, blockIdentityTestHash(0x51), 0)
 	_, _, err = acc.insertTransaction(ctx, db,
 		blockIdentityTestHash(0x42), blockIdentityTestHash(0x52), nil, 10, 0,
-		"1", "0", "0", 0, true,
+		"1", "0", "0", 0, true, nil,
 	)
 	require.NoError(t, err)
 	require.NoError(t, txn.Commit())

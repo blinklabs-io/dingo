@@ -49,8 +49,8 @@ const (
 	overlayPrefetchChunk = 400
 	// overlayUtxoInsertColumns is the explicit-id utxo insert's bind
 	// parameter count per row; the dialect's conservative SQLite bound fits
-	// 62 rows.
-	overlayUtxoInsertColumns = 16
+	// 58 rows.
+	overlayUtxoInsertColumns = 17
 	overlayMarkChunk         = 333
 	overlayPointerColumns    = 4
 )

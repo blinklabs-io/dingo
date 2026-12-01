@@ -315,7 +315,11 @@ type Utxo struct {
 	// DatumOffset is the stored CBOR offset of Datum. Only
 	// GetMidnightCandidates sets it.
 	DatumOffset []byte
-	ScriptRef   []byte // Reference script bytes, not stored in metadata DB
+	// CborOffset is the output's CBOR entry in the IndexerDB: an encoded
+	// block offset, or the raw CBOR once the block has expired. A writer sets
+	// it and the row is written with it; readers of the row leave it empty.
+	CborOffset []byte
+	ScriptRef  []byte // Reference script bytes, not stored in metadata DB
 	// ReferenceScriptHash is the hash of the script the output carries as a
 	// reference script. It is not a utxo column; API storage mode indexes it
 	// in utxo_reference_script.

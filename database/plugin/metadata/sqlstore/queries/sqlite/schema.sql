@@ -35,19 +35,6 @@ CREATE TABLE sync_state (
     value TEXT NOT NULL
 );
 
-CREATE TABLE utxo_offset (
-    tx_id BLOB NOT NULL,
-    output_idx INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (tx_id, output_idx)
-) WITHOUT ROWID;
-
-CREATE TABLE transaction_offset (
-    hash BLOB NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (hash)
-) WITHOUT ROWID;
-
 CREATE TABLE epoch (
     nonce BLOB,
     evolving_nonce BLOB,
@@ -462,6 +449,7 @@ CREATE TABLE utxo (
     deleted_slot INTEGER,
     created_slot INTEGER,
     created_block_index INTEGER,
+    cbor_offset BLOB,
     UNIQUE (tx_id, output_idx)
 );
 
@@ -575,7 +563,8 @@ CREATE TABLE applied_transaction (
     collateral_fee TEXT,
     ttl TEXT,
     block_index INTEGER,
-    valid BOOLEAN
+    valid BOOLEAN,
+    cbor_offset BLOB
 );
 
 CREATE TABLE address_transaction (

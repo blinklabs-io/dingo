@@ -793,7 +793,7 @@ func TestTransactionBatchAccumulatorResetClosesStatement(t *testing.T) {
 		[]byte{0x01},
 		[]byte{0x02},
 		nil, 1, 0,
-		"0", "0", "0", 0, true,
+		"0", "0", "0", 0, true, nil,
 	}
 	_, _, err = acc.insertTransaction(ctx, db, oldStmtArgs...)
 	require.NoError(t, err)

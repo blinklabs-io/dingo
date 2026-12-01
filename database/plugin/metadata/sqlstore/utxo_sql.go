@@ -171,7 +171,7 @@ FROM utxo WHERE `
 	// row already carries the producer's id. A replay that applies the
 	// producer, for the first time or at another position, also restamps the
 	// creation position from its application row, as utxoInsertValues does
-	// for a new output.
+	// for a new output, and stores the entry the replay carries.
 	repairConflictedUtxoHead = `-- name: RepairConflictedUtxo :one
 UPDATE utxo
 SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
@@ -183,7 +183,8 @@ SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
         (SELECT a.block_index FROM applied_transaction AS a
          WHERE a.tx_id = utxo.tx_id),
         0
-    )
+    ),
+    cbor_offset = COALESCE(?, cbor_offset)
 WHERE `
 	repairConflictedUtxoTail = `
 RETURNING id`
@@ -247,7 +248,7 @@ WHERE utxo_id = (SELECT id FROM utxo WHERE `
     tx_id, output_idx, collateral_return_for_tx_id, spent_at_tx_id,
     payment_key, staking_key, credential_tag, datum_hash, amount,
     payment_script, added_slot, deleted_slot, created_slot,
-    created_block_index`
+    created_block_index, cbor_offset`
 
 	// utxoInsertValues are the placeholders of utxoInsertColumns. The
 	// creation position is read from the producer's application row when it
@@ -261,7 +262,8 @@ WHERE utxo_id = (SELECT id FROM utxo WHERE `
     COALESCE(
         (SELECT a.block_index FROM applied_transaction AS a WHERE a.tx_id = ?),
         0
-    )`
+    ),
+    ?`
 
 	insertUtxoIgnoreConflictStatement = `-- name: InsertUtxoIfAbsent :one
 INSERT INTO utxo (` + utxoInsertColumns + `

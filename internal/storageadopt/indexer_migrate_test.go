@@ -29,7 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/config"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
@@ -114,6 +114,28 @@ func seedAPIStore(
 		t, db.Metadata().SetSyncState(migrateProbeKey, "api-row", nil),
 	)
 	require.NoError(t, rt.Close(t.Context()))
+	// The IndexerDB keeps an entry in the row it describes, so the output and
+	// the transaction the entries name have rows in the store it copies.
+	raw, err := sql.Open(
+		"sqlite",
+		"file:"+filepath.Join(cfg.DatabasePath, "metadata.sqlite")+
+			"?_pragma=busy_timeout(30000)",
+	)
+	require.NoError(t, err)
+	for _, statement := range []string{
+		`INSERT INTO "transaction" (hash) VALUES (?)`,
+		`INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, amount)
+SELECT id, 3, 1, 0, '1' FROM "transaction" WHERE hash = ?`,
+		`INSERT INTO utxo_address (utxo_id, address, tx_id, output_idx, slot, block_index)
+SELECT u.id, x'0a0b', u.tx_id, 3, 1, 0 FROM utxo AS u
+JOIN "transaction" AS t ON t.id = u.tx_id WHERE t.hash = ?`,
+		`INSERT INTO applied_transaction (tx_id, slot)
+SELECT id, 1 FROM "transaction" WHERE hash = ?`,
+	} {
+		_, err := raw.Exec(statement, migrateOffsetTx)
+		require.NoError(t, err, statement)
+	}
+	require.NoError(t, raw.Close())
 	return cfg, last
 }
 
@@ -187,13 +209,16 @@ func requireIndexerDBStores(
 	gotTx, err := idx.Blob().GetTx(blobTxn, migrateOffsetTx)
 	require.NoError(t, err, "the IndexerDB serves the ledger's transaction entries")
 	require.Equal(t, migrateOffsetTxValue, gotTx)
-	offsets, ok := idx.Metadata().(metadata.IndexerOffsetStore)
+	offsets, ok := idx.Metadata().(interface {
+		GetUtxoCborOffset(types.Txn, []byte, uint32) ([]byte, bool, error)
+		GetTransactionCborOffset(types.Txn, []byte) ([]byte, bool, error)
+	})
 	require.True(t, ok)
-	storedUtxo, found, err := offsets.GetUtxoOffset(nil, migrateOffsetTx, 3)
+	storedUtxo, found, err := offsets.GetUtxoCborOffset(nil, migrateOffsetTx, 3)
 	require.NoError(t, err)
 	require.True(t, found, "the output entry is in the IndexerDB's own store")
 	require.Equal(t, migrateOffsetUtxoValue, storedUtxo)
-	storedTx, found, err := offsets.GetTransactionOffset(nil, migrateOffsetTx)
+	storedTx, found, err := offsets.GetTransactionCborOffset(nil, migrateOffsetTx)
 	require.NoError(t, err)
 	require.True(t, found,
 		"the transaction entry is in the IndexerDB's own store")

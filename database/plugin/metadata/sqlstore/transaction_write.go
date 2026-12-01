@@ -94,6 +94,9 @@ type transactionBatchAccumulator struct {
 	// locator names payloads by their position in the block of the
 	// transaction being applied; see SetPayloadLocator.
 	locator types.PayloadLocator
+	// offsets names the CBOR entries of the transaction being applied; see
+	// SetCborOffsets.
+	offsets types.CborOffsetSource
 }
 
 type poolOpCertSequenceKey struct {
@@ -232,13 +235,14 @@ SELECT id FROM "transaction" WHERE hash = ?`
 const appliedTransactionInsertSQL = `-- name: InsertAppliedTransaction :execresult
 INSERT INTO applied_transaction (
     tx_id, block_id, metadata, slot, type, fee, collateral_fee, ttl,
-    block_index, valid
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    block_index, valid, cbor_offset
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (tx_id) DO NOTHING`
 
 const appliedTransactionUpdateSQL = `-- name: UpdateAppliedTransactionOnConflict :exec
 UPDATE applied_transaction
-SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?
+SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?,
+    cbor_offset = COALESCE(?, cbor_offset)
 WHERE tx_id = ?`
 
 // restampUtxoCreatedPositionSQL sets the creation position of a
@@ -347,7 +351,7 @@ func utxoIdentityKey(txID []byte, outputIdx uint32) string {
 }
 
 const (
-	// 32 UTxOs use 480 bind parameters, below SQLite's conservative limit.
+	// 32 UTxOs use 512 bind parameters, below SQLite's conservative limit.
 	utxoInsertBatchSize = 32
 	utxoSpendBatchSize  = 8
 )
@@ -378,7 +382,7 @@ func (s *Store) insertUtxoModelsChecked(
 	for start := 0; start < len(utxos); start += utxoInsertBatchSize {
 		end := min(start+utxoInsertBatchSize, len(utxos))
 		chunk := utxos[start:end]
-		args := make([]any, 0, len(chunk)*12)
+		args := make([]any, 0, len(chunk)*16)
 		for _, utxo := range chunk {
 			params, err := createUtxoParams(utxo)
 			if err != nil {
@@ -484,7 +488,8 @@ func (s *Store) repairConflictedUtxo(
 	var id int64
 	u := s.utxoSQL()
 	args := u.bindRef(
-		[]any{params.CollateralReturnForTxID}, utxo.TxId, params.OutputIdx,
+		[]any{params.CollateralReturnForTxID, params.CborOffset},
+		utxo.TxId, params.OutputIdx,
 	)
 	if err := s.queryRowCached(ctx, db, u.repairConflicted, args...).
 		Scan(&id); err != nil {
@@ -574,19 +579,20 @@ func insertIdentityRow(
 }
 
 // insertTransactionRows resolves the identity row of args[0], inserting it
-// if absent, then writes the application row. args are the ten values of
+// if absent, then writes the application row. args are the values of
 // applied_transaction in column order after the hash: hash, block hash,
-// metadata, slot, type, fee, collateral_fee, ttl, block_index, valid. It
-// returns the identity row id and whether the application row was created;
-// on a replay the application row's position fields are updated.
+// metadata, slot, type, fee, collateral_fee, ttl, block_index, valid,
+// cbor_offset. It returns the identity row id and whether the application row
+// was created; on a replay the application row's position fields are updated,
+// and its entry when the replay has one.
 func insertTransactionRows(
 	dialect string,
 	ops transactionRowOps,
 	args []any,
 ) (int64, bool, error) {
-	if len(args) != 10 {
+	if len(args) != 11 {
 		return 0, false, fmt.Errorf(
-			"insert transaction: got %d arguments, want 10",
+			"insert transaction: got %d arguments, want 11",
 			len(args),
 		)
 	}
@@ -611,7 +617,7 @@ func insertTransactionRows(
 	if !created {
 		if _, err := ops.exec(
 			appliedTransactionUpdateSQL,
-			blockID, args[8], args[3], args[6], id,
+			blockID, args[8], args[3], args[6], args[10], id,
 		); err != nil {
 			return 0, false, fmt.Errorf("update applied transaction: %w", err)
 		}
@@ -1176,6 +1182,11 @@ func (s *Store) setTransactionWithAccumulator(
 	}
 	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
 	locate := payloadLocate(payloadLocatorFor(txn, batchedAccumulator))
+	offsets := cborOffsetsFor(txn, batchedAccumulator)
+	var txOffset []byte
+	if offsets != nil {
+		txOffset = offsets.TransactionCborOffset(hash)
+	}
 	if metadataValue != nil {
 		var err error
 		if metadataValue, err = locate(metadataValue); err != nil {
@@ -1288,6 +1299,7 @@ func (s *Store) setTransactionWithAccumulator(
 					decimalUint64(types.Uint64(transaction.TTL())),
 					index,
 					transaction.IsValid(),
+					txOffset,
 				)
 				transactionID = int64(id)
 			} else {
@@ -1302,6 +1314,7 @@ func (s *Store) setTransactionWithAccumulator(
 					decimalUint64(types.Uint64(transaction.TTL())),
 					index,
 					transaction.IsValid(),
+					txOffset,
 				)
 			}
 			if err != nil {
@@ -1386,6 +1399,11 @@ func (s *Store) setTransactionWithAccumulator(
 				}
 				blockIndex := index
 				model.BlockIndex = &blockIndex
+				if offsets != nil {
+					model.CborOffset = offsets.UtxoCborOffset(
+						model.TxId, model.OutputIdx,
+					)
+				}
 				producedModels = append(producedModels, model)
 			}
 			if overlay != nil {
@@ -1829,6 +1847,10 @@ func (s *Store) SetGapBlockTransaction(
 			if err != nil {
 				return err
 			}
+			var txOffset []byte
+			if offsets := cborOffsetsFor(txn, nil); offsets != nil {
+				txOffset = offsets.TransactionCborOffset(hash)
+			}
 			rowID, _, err := s.insertTransactionUnbatched(
 				ctx,
 				db,
@@ -1842,6 +1864,7 @@ func (s *Store) SetGapBlockTransaction(
 				decimalUint64(types.Uint64(transaction.TTL())),
 				index,
 				transaction.IsValid(),
+				txOffset,
 			)
 			transactionID := rowID
 			if err != nil {
@@ -1884,7 +1907,7 @@ func (s *Store) SetGenesisTransaction(
 		func(db queryer, ctx context.Context) error {
 			id, _, err := s.insertTransactionUnbatched(
 				ctx, db,
-				hash, blockHash, nil, 0, 0, "0", "0", "0", 0, true,
+				hash, blockHash, nil, 0, 0, "0", "0", "0", 0, true, nil,
 			)
 			if err != nil {
 				return fmt.Errorf(
@@ -2230,9 +2253,11 @@ SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
         (SELECT a.block_index FROM applied_transaction AS a
          WHERE a.tx_id = utxo.tx_id),
         0
-    )
+    ),
+    cbor_offset = COALESCE(?, cbor_offset)
 WHERE id = ?`,
 				params.CollateralReturnForTxID,
+				params.CborOffset,
 				id,
 			)
 		}

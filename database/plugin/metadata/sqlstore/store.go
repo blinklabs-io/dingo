@@ -53,7 +53,7 @@ type Config struct {
 	ScratchDir string
 	// SQLiteOverlayInsertRows opts an eager-preparing SQLite provider into
 	// wider overlay INSERTs after transaction-local limit and trigger checks.
-	// Zero retains the dialect's parameter bound; the maximum is 2047 rows.
+	// Zero retains the dialect's parameter bound; the maximum is MaxSQLiteOverlayInsertRows.
 	SQLiteOverlayInsertRows int
 	// LazyHotStatements defers preparing the hot-statement cache from Start
 	// to the first use on the write pool or in each transaction. It is off by
@@ -346,9 +346,10 @@ func New(config Config) (*Store, error) {
 		return nil, errors.New("sqlstore: dialect is required")
 	}
 	if config.SQLiteOverlayInsertRows < 0 ||
-		config.SQLiteOverlayInsertRows > maxSQLiteOverlayInsertRows {
-		return nil, errors.New(
-			"sqlstore: SQLite overlay insert rows must be between 0 and 2047",
+		config.SQLiteOverlayInsertRows > MaxSQLiteOverlayInsertRows {
+		return nil, fmt.Errorf(
+			"sqlstore: SQLite overlay insert rows must be between 0 and %d",
+			MaxSQLiteOverlayInsertRows,
 		)
 	}
 	if config.SQLiteOverlayInsertRows > 0 && config.Dialect.Name() != "sqlite" {
@@ -1309,6 +1310,9 @@ type sqlTxn struct {
 	// locator names payloads by their position in the block being written;
 	// see SetPayloadLocator.
 	locator types.PayloadLocator
+	// offsets names the CBOR entries the rows are written with; see
+	// SetCborOffsets.
+	offsets types.CborOffsetSource
 }
 
 func (t *sqlTxn) Commit() error {

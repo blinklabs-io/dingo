@@ -49,6 +49,7 @@ type AppliedTransaction struct {
 	Ttl           sql.NullString
 	BlockIndex    sql.NullInt64
 	Valid         sql.NullBool
+	CborOffset    []byte
 }
 
 type AssetHolding struct {
@@ -568,11 +569,6 @@ type TransactionMetadataLabel struct {
 	JsonValue     sql.NullString
 }
 
-type TransactionOffset struct {
-	Hash []byte
-	Data []byte
-}
-
 type Utxo struct {
 	ID                      int64
 	TxID                    int64
@@ -589,6 +585,7 @@ type Utxo struct {
 	DeletedSlot             sql.NullInt64
 	CreatedSlot             sql.NullInt64
 	CreatedBlockIndex       sql.NullInt64
+	CborOffset              []byte
 }
 
 type UtxoAddress struct {
@@ -598,10 +595,4 @@ type UtxoAddress struct {
 	OutputIdx  sql.NullInt64
 	Slot       sql.NullInt64
 	BlockIndex sql.NullInt64
-}
-
-type UtxoOffset struct {
-	TxID      []byte
-	OutputIdx int64
-	Data      []byte
 }

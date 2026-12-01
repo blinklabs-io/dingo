@@ -170,7 +170,7 @@ func TestIndexedAddressPageFollowsLaterApplication(t *testing.T) {
 	hash := bytes.Repeat([]byte{4}, 32)
 	_, _, err := fx.store.insertTransactionUnbatched(
 		context.Background(), fx.store.writeDB,
-		hash, nil, nil, uint64(5), 0, "0", "0", "0", uint32(7), true,
+		hash, nil, nil, uint64(5), 0, "0", "0", "0", uint32(7), true, nil,
 	)
 	require.NoError(t, err)
 	keys := fx.page(t, models.UtxoWithOrderingQuery{})
