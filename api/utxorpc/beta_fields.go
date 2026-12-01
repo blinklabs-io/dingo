@@ -22,6 +22,7 @@ import (
 	"math"
 	"slices"
 
+	"connectrpc.com/connect"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
@@ -202,24 +203,36 @@ func attachBetaTxFields(dst *cardano.Tx, src lcommon.Transaction) error {
 	})
 }
 
-func betaRedeemerPurpose(tag lcommon.RedeemerTag) betacardano.RedeemerPurpose {
+// betaRedeemerPurpose maps a redeemer tag to its v1beta purpose. The schema
+// has no purpose for guarding redeemers (Dijkstra), and UNSPECIFIED would make
+// a valid guarding redeemer indistinguishable from an unset tag, so a tag
+// without a purpose is an Unimplemented error rather than an ambiguous value.
+func betaRedeemerPurpose(
+	tag lcommon.RedeemerTag,
+) (betacardano.RedeemerPurpose, error) {
 	switch tag {
 	case lcommon.RedeemerTagSpend:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_SPEND, nil
 	case lcommon.RedeemerTagMint:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_MINT, nil
 	case lcommon.RedeemerTagCert:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_CERT
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_CERT, nil
 	case lcommon.RedeemerTagReward:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_REWARD
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_REWARD, nil
 	case lcommon.RedeemerTagVoting:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_VOTE
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_VOTE, nil
 	case lcommon.RedeemerTagProposing:
-		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_PROPOSE
+		return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_PROPOSE, nil
 	case lcommon.RedeemerTagGuarding:
-		// No guard purpose in the schema.
 	}
-	return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED
+	return betacardano.RedeemerPurpose_REDEEMER_PURPOSE_UNSPECIFIED,
+		connect.NewError(
+			connect.CodeUnimplemented,
+			fmt.Errorf(
+				"redeemer tag %d has no UTxO RPC v1beta purpose",
+				tag,
+			),
+		)
 }
 
 // betaRedeemers lists every witness-set redeemer, ordered by purpose then
@@ -239,6 +252,10 @@ func betaRedeemers(
 		if err != nil {
 			return nil, fmt.Errorf("redeemer payload: %w", err)
 		}
+		purpose, err := betaRedeemerPurpose(key.Tag)
+		if err != nil {
+			return nil, err
+		}
 		betaPayload := &betacardano.PlutusData{}
 		if err := convertAlphaToBeta(
 			payload.ProtoReflect(),
@@ -247,7 +264,7 @@ func betaRedeemers(
 			return nil, fmt.Errorf("redeemer payload: %w", err)
 		}
 		ret = append(ret, &betacardano.Redeemer{
-			Purpose: betaRedeemerPurpose(key.Tag),
+			Purpose: purpose,
 			Payload: betaPayload,
 			Index:   key.Index,
 			ExUnits: &betacardano.ExUnits{

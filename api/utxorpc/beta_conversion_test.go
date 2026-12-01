@@ -15,10 +15,14 @@
 package utxorpc
 
 import (
+	"math/big"
 	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -155,6 +159,28 @@ func TestBetaConversionReportsEvalErrorsAndTraces(t *testing.T) {
 	require.Equal(t, "script failed", beta.GetErrors()[0].GetMsg())
 	require.Len(t, beta.GetTraces(), 1)
 	require.Equal(t, "trace line", beta.GetTraces()[0].GetMsg())
+}
+
+// v1beta has no purpose for a guarding redeemer, so the transaction fails with
+// Unimplemented rather than carrying a redeemer whose purpose reads as unset.
+// v1alpha, which has no witness-set redeemers, still converts it.
+func TestBetaGuardingRedeemerIsUnimplemented(t *testing.T) {
+	t.Parallel()
+	tx := richConwayTx(t)
+	tx.WitnessSet.WsRedeemers.Redeemers[lcommon.RedeemerKey{
+		Tag:   lcommon.RedeemerTagGuarding,
+		Index: 0,
+	}] = lcommon.RedeemerValue{
+		Data:    lcommon.Datum{Data: data.NewInteger(big.NewInt(1))},
+		ExUnits: lcommon.ExUnits{Memory: 1, Steps: 1},
+	}
+
+	_, err := wireV1Alpha.cardanoTx(tx)
+	require.NoError(t, err)
+
+	_, err = wireV1Beta.cardanoTx(tx)
+	require.Error(t, err)
+	require.Equal(t, connect.CodeUnimplemented, connect.CodeOf(err))
 }
 
 // gouroboros converts no Byron block or transaction, so v1alpha answers with
