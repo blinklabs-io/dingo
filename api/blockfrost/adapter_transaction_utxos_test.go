@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
-	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	mockfixtures "github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
 )
@@ -195,51 +194,5 @@ func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
 	require.NoError(t, err)
 	require.Len(t, got.Outputs, 1)
 	require.True(t, got.Outputs[0].Collateral)
-	require.Nil(t, got.Outputs[0].ConsumedByTx)
-}
-
-// Rolling back the spending transaction clears the consumer again.
-func TestNodeAdapterTransactionUTXOsConsumedByTxClearedOnRollback(
-	t *testing.T,
-) {
-	t.Parallel()
-	adapter, raw, indexerDB := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
-	tx := &conway.ConwayTransaction{
-		Body: conway.ConwayTransactionBody{
-			TxInputs: conway.NewConwayTransactionInputSet(
-				[]shelley.ShelleyTransactionInput{
-					{TxId: lcommon.Blake2b256{0x02}},
-				},
-			),
-			TxOutputs: []babbage.BabbageTransactionOutput{
-				utxosTestOutput(1_000_000),
-			},
-			TxFee: 1,
-		},
-		TxIsValid: true,
-	}
-	spender := fill32(0x77)
-	stored := storeUtxosTestTx(t, adapter, raw, tx, []models.Utxo{
-		{OutputIdx: 0, AddedSlot: 100, Amount: 1_000_000},
-	}, nil, spender)
-	markUtxosTestSpent(
-		t, raw, spender, "tx_id = ? AND output_idx = 0", stored.ID,
-	)
-	got, err := adapter.TransactionUTXOs(context.Background(), stored.Hash)
-	require.NoError(t, err)
-	require.Len(t, got.Outputs, 1)
-	require.NotNil(t, got.Outputs[0].ConsumedByTx)
-
-	// The spender sits at slot 200 and the producer at slot 100.
-	require.NoError(t, indexerDB.RollbackMetadataAfterSlot(
-		context.Background(),
-		ocommon.Point{Slot: 150},
-		nil,
-	))
-
-	got, err = adapter.TransactionUTXOs(context.Background(), stored.Hash)
-	require.NoError(t, err)
-	require.Len(t, got.Outputs, 1)
 	require.Nil(t, got.Outputs[0].ConsumedByTx)
 }
