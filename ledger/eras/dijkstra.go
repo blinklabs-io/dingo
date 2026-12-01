@@ -480,7 +480,10 @@ func ValidateTxDijkstra(
 				errs = append(errs, semanticRuleValidationErrorFor(err))
 			}
 		}
-		if err := validateDijkstraPoolBlsKeyUniqueness(tx, ls); err != nil {
+		if err := validateDijkstraPoolBlsKeyUniqueness(
+			levelBodies,
+			ls,
+		); err != nil {
 			errs = append(errs, semanticRuleValidationErrorFor(err))
 		}
 	}
@@ -604,21 +607,16 @@ func dijkstraLevelBodies(
 	return bodies, nil
 }
 
+// validateDijkstraPoolBlsKeyUniqueness needs levelBodies in ledger application
+// order, as dijkstraLevelBodies returns them: each registration enters the
+// overlay before the next level's registrations are checked against it.
 func validateDijkstraPoolBlsKeyUniqueness(
-	tx lcommon.Transaction,
+	levelBodies []lcommon.TransactionBody,
 	ls lcommon.LedgerState,
 ) error {
-	levels := []lcommon.LedgerEffectLevel{{Body: tx}}
-	if leveled, ok := tx.(lcommon.LeveledTransaction); ok {
-		var err error
-		levels, err = leveled.LedgerEffectLevels()
-		if err != nil {
-			return fmt.Errorf("resolve Dijkstra transaction levels: %w", err)
-		}
-	}
 	var overlay *blsstate.Overlay
-	for _, level := range levels {
-		for _, certificate := range level.Body.Certificates() {
+	for _, body := range levelBodies {
+		for _, certificate := range body.Certificates() {
 			registration, ok := certificate.(*lcommon.PoolRegistrationCertificate)
 			if !ok || registration.LeiosKey == nil {
 				continue
