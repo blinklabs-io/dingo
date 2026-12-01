@@ -406,6 +406,38 @@ func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
 	require.False(t, IsSemanticRuleValidationError(err))
 }
 
+// An unused language's malformed cost model must not reject a transaction
+// whose scripts all use another language.
+func TestValidateTxDijkstraIgnoresUnusedMalformedCostModel(t *testing.T) {
+	// Not t.Parallel: swaps package-level validation rules and the eval-context seam.
+	disablePhase1RulesForTest(t)
+	tx := newDijkstraGuardingValidityOutcomeTx(
+		t,
+		true,
+		lang.LanguageVersionV4,
+		false,
+		lcommon.ExUnits{Steps: 1_000_000, Memory: 1_000_000},
+	)
+	pp := dijkstraValidityOutcomePParams(t)
+	pp.CostModels[0] = []int64{1, 2, 3}
+	original := pooledDijkstraEvalContext
+	t.Cleanup(func() { pooledDijkstraEvalContext = original })
+	pooledDijkstraEvalContext = func(
+		version lang.LanguageVersion,
+		protoMajor uint,
+		model []int64,
+	) (*cek.EvalContext, error) {
+		if version == lang.LanguageVersionV1 {
+			return nil, errors.New("malformed Plutus V1 cost model")
+		}
+		return original(version, protoMajor, model)
+	}
+	require.NoError(
+		t,
+		ValidateTxDijkstra(tx, 0, newMockLedgerState(), pp),
+	)
+}
+
 // TestValidateTxDijkstraSkipPhase2StillValidatesRequiredRedeemers pins the
 // Dijkstra phase-1 boundary through Dingo's production entry point. Historical
 // replay may skip script execution, but a reference-script spend must still

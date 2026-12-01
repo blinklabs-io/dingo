@@ -514,7 +514,7 @@ func ValidateTxDijkstra(
 	if err != nil {
 		return semanticRuleValidationErrorFor(err)
 	}
-	if err := validateDijkstraEvalContexts(phase2Tx, tmpPparams); err != nil {
+	if err := validateDijkstraEvalContexts(phase2Tx, ls, tmpPparams); err != nil {
 		return localRuleValidationErrorFor(err)
 	}
 	if err := validateDijkstraPlutusV4ReferenceInputOverlap(phase2Tx, ls); err != nil {
@@ -633,8 +633,60 @@ func (e BlsKeyAlreadyRegisteredError) Error() string {
 	)
 }
 
+// dijkstraUsedPlutusVersions returns the cost-model keys (0 for V1 .. 3 for
+// V4) of Plutus scripts the transaction can run: witness-set scripts of the
+// transaction and its sub-transactions, and reference scripts on their
+// inputs and reference inputs. An input that cannot be resolved contributes
+// nothing; the evaluator reports it.
+func dijkstraUsedPlutusVersions(
+	tx *gdijkstra.DijkstraTransaction,
+	ls lcommon.LedgerState,
+) map[uint]struct{} {
+	used := make(map[uint]struct{}, 4)
+	addWitnesses := func(w gdijkstra.DijkstraTransactionWitnessSet) {
+		if len(w.PlutusV1Scripts()) > 0 {
+			used[0] = struct{}{}
+		}
+		if len(w.PlutusV2Scripts()) > 0 {
+			used[1] = struct{}{}
+		}
+		if len(w.PlutusV3Scripts()) > 0 {
+			used[2] = struct{}{}
+		}
+		if len(w.PlutusV4Scripts()) > 0 {
+			used[3] = struct{}{}
+		}
+	}
+	addInputs := func(inputs ...[]lcommon.TransactionInput) {
+		if ls == nil {
+			return
+		}
+		for _, set := range inputs {
+			for _, input := range set {
+				utxo, err := ls.UtxoById(input)
+				if err != nil || utxo.Output == nil {
+					continue
+				}
+				if version, ok := lcommon.PlutusScriptVersion(
+					utxo.Output.ScriptRef(),
+				); ok {
+					used[version] = struct{}{}
+				}
+			}
+		}
+	}
+	addWitnesses(tx.WitnessSet)
+	addInputs(tx.Body.Inputs(), tx.Body.ReferenceInputs())
+	for _, subTx := range tx.Body.TxSubTransactions.Items() {
+		addWitnesses(subTx.WitnessSet)
+		addInputs(subTx.Body.Inputs(), subTx.Body.ReferenceInputs())
+	}
+	return used
+}
+
 func validateDijkstraEvalContexts(
 	tx *gdijkstra.DijkstraTransaction,
+	ls lcommon.LedgerState,
 	pp *gdijkstra.DijkstraProtocolParameters,
 ) error {
 	hasRedeemers := func(redeemers lcommon.TransactionWitnessRedeemers) bool {
@@ -659,6 +711,7 @@ func validateDijkstraEvalContexts(
 	if !needsContext {
 		return nil
 	}
+	used := dijkstraUsedPlutusVersions(tx, ls)
 	versions := []struct {
 		key      uint
 		language lang.LanguageVersion
@@ -669,6 +722,9 @@ func validateDijkstraEvalContexts(
 		{key: 3, language: lang.LanguageVersionV4},
 	}
 	for _, version := range versions {
+		if _, isUsed := used[version.key]; !isUsed {
+			continue
+		}
 		model, ok := pp.CostModels[version.key]
 		if !ok || len(model) == 0 {
 			continue
