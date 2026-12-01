@@ -270,3 +270,18 @@ func TestPointTimestamp_RejectsPreEpochTime(t *testing.T) {
 	_, err := u.pointTimestamp(10, make([]byte, 32))
 	require.Error(t, err)
 }
+
+// Without a ledger state a real point's time cannot be computed, so it is an
+// Unavailable status, as ReadState reports, rather than a nil-interface panic
+// in the database-only query handlers. The origin needs no ledger.
+func TestPointTimestamp_MissingLedgerStateIsUnavailable(t *testing.T) {
+	t.Parallel()
+	u := &Utxorpc{}
+	require.NotPanics(t, func() {
+		_, err := u.pointTimestamp(10, make([]byte, 32))
+		require.Equal(t, connect.CodeUnavailable, connect.CodeOf(err))
+	})
+	ts, err := u.pointTimestamp(0, nil)
+	require.NoError(t, err)
+	require.Zero(t, ts)
+}

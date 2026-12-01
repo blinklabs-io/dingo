@@ -15,8 +15,10 @@
 package utxorpc
 
 import (
+	"errors"
 	"fmt"
 
+	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
@@ -41,6 +43,16 @@ type blockRef struct {
 func (u *Utxorpc) pointTimestamp(slot uint64, hash []byte) (uint64, error) {
 	if slot == 0 && len(hash) == 0 {
 		return 0, nil
+	}
+	// LedgerState is optional (Utxorpc.Start admits an untyped nil), and the
+	// slot-to-time conversion needs it. Handlers that read only the database
+	// reach this too, so a missing ledger is a status, as in ReadState, rather
+	// than a nil-interface panic.
+	if u.config.LedgerState == nil {
+		return 0, connect.NewError(
+			connect.CodeUnavailable,
+			errors.New("ledger state not available"),
+		)
 	}
 	slotTime, err := u.config.LedgerState.SlotToTime(slot)
 	if err != nil {
