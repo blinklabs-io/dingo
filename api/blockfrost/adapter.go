@@ -5405,6 +5405,21 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 			Tag:   lcommon.RedeemerTag(redeemer.Tag),
 			Index: redeemer.Index,
 		}
+		if key.Tag == lcommon.RedeemerTagGuarding {
+			scriptHash, err := guardingRedeemerScriptHash(decodedTx, key.Index)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"resolve guarding redeemer for transaction %x index=%d: %w",
+					hash,
+					redeemer.Index,
+					err,
+				)
+			}
+			ret[key] = transactionRedeemerMetadata{
+				ScriptHash: hex.EncodeToString(scriptHash.Bytes()),
+			}
+			continue
+		}
 		purpose, err := gscript.BuildScriptPurpose(
 			key,
 			resolvedInputs,
@@ -5455,6 +5470,37 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 		ret[key] = metadata
 	}
 	return ret, nil
+}
+
+// guardingRedeemerScriptHash resolves a guarding redeemer, which
+// gscript.BuildScriptPurpose cannot: it takes no guards set. The index is a
+// position in the body's guards (key 14) in serialized order, and only a
+// script credential there names a script.
+func guardingRedeemerScriptHash(
+	tx lcommon.Transaction,
+	index uint32,
+) (lcommon.ScriptHash, error) {
+	var guards []lcommon.Credential
+	if guarded, ok := tx.(interface {
+		GuardingCredentials() []lcommon.Credential
+	}); ok {
+		guards = guarded.GuardingCredentials()
+	}
+	if uint64(index) >= uint64(len(guards)) {
+		return lcommon.ScriptHash{}, fmt.Errorf(
+			"guard index %d out of range of %d guards",
+			index,
+			len(guards),
+		)
+	}
+	guard := guards[index]
+	if guard.CredType != lcommon.CredentialTypeScriptHash {
+		return lcommon.ScriptHash{}, fmt.Errorf(
+			"guard index %d is not a script credential",
+			index,
+		)
+	}
+	return lcommon.ScriptHash(guard.Credential), nil
 }
 
 func (a *NodeAdapter) transactionInputInfoFromUtxo(
@@ -5608,7 +5654,7 @@ func redeemerPurpose(tag lcommon.RedeemerTag) string {
 	case lcommon.RedeemerTagProposing:
 		return "proposing"
 	case lcommon.RedeemerTagGuarding:
-		return "guarding"
+		return "guard"
 	default:
 		return ""
 	}
