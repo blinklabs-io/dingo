@@ -400,3 +400,51 @@ func TestSlotOrderRejectsByronMainBlockReusingSlot(t *testing.T) {
 		&slotErr,
 	)
 }
+
+// TestHeaderBlockNumberFollowsByronParentKind holds header admission to the
+// Byron numbering that block validation applies: a boundary block takes a
+// regular parent's number, and a main block takes its parent's number plus
+// one. A header numbered otherwise would rank as a chain extension and attract
+// fetches for a block that cannot apply.
+func TestHeaderBlockNumberFollowsByronParentKind(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadPreprodByronChain(t)
+	last := blocks[len(blocks)-1]
+	lastHeader, ok := last.Header().(*byron.ByronMainBlockHeader)
+	require.True(t, ok)
+	nextEpoch := lastHeader.ConsensusData.SlotId.Epoch + 1
+
+	t.Run("boundary after regular parent", func(t *testing.T) {
+		t.Parallel()
+		ebbHeader := &byron.ByronEpochBoundaryBlockHeader{PrevBlock: last.Hash()}
+		ebbHeader.ConsensusData.Epoch = nextEpoch
+		ebbHeader.ConsensusData.Difficulty.Value = last.BlockNumber() + 1
+		c := newEraOrderTestChain(t)
+		require.NoError(t, c.AddBlock(context.Background(), last, nil))
+		var numberErr chain.BlockNumberNotContiguousError
+		require.ErrorAs(
+			t,
+			c.AddBlockHeader(context.Background(), ebbHeader),
+			&numberErr,
+		)
+	})
+	t.Run("main after boundary parent", func(t *testing.T) {
+		t.Parallel()
+		ebbHeader := &byron.ByronEpochBoundaryBlockHeader{PrevBlock: last.Hash()}
+		ebbHeader.ConsensusData.Epoch = nextEpoch
+		ebbHeader.ConsensusData.Difficulty.Value = last.BlockNumber()
+		mainHeader := &byron.ByronMainBlockHeader{PrevBlock: ebbHeader.Hash()}
+		mainHeader.ConsensusData.SlotId.Epoch = nextEpoch
+		mainHeader.ConsensusData.Difficulty.Value = last.BlockNumber()
+		c := newEraOrderTestChain(t)
+		require.NoError(t, c.AddBlock(context.Background(), last, nil))
+		require.NoError(t, c.AddBlockHeader(context.Background(), ebbHeader))
+		var numberErr chain.BlockNumberNotContiguousError
+		require.ErrorAs(
+			t,
+			c.AddBlockHeader(context.Background(), mainHeader),
+			&numberErr,
+		)
+	})
+}
