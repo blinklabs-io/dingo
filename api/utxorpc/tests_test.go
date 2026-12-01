@@ -84,9 +84,9 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// followTipTimestampLedger stubs the SlotToTime/GetBlock/Tip boundary that
-// followTipResponse calls. Everything else panics if reached, so a call that
-// slips past a returned error is visible immediately.
+// followTipTimestampLedger stubs the SlotToTime/BlockNumberAtPoint/Tip
+// boundary that followTipResponse calls. Everything else panics if reached, so
+// a call that slips past a returned error is visible immediately.
 type followTipTimestampLedger struct {
 	UtxorpcLedgerState
 
@@ -106,11 +106,11 @@ func (l *followTipTimestampLedger) Tip() ochainsync.Tip {
 	return l.tip
 }
 
-func (l *followTipTimestampLedger) GetBlock(
+func (l *followTipTimestampLedger) BlockNumberAtPoint(
 	ocommon.Point,
-) (models.Block, error) {
+) (uint64, error) {
 	l.blockCalls++
-	return l.block, l.blockErr
+	return l.block.Number, l.blockErr
 }
 
 func (l *followTipTimestampLedger) SlotToTime(
@@ -1140,6 +1140,17 @@ func TestConnect_ReadEraSummary(t *testing.T) {
 	require.NotEmpty(t, s.GetSummaries())
 	require.NotEmpty(t, s.GetSummaries()[0].GetName())
 	require.NotNil(t, s.GetSummaries()[0].GetStart())
+	// cardano-node names eras in lower case.
+	for _, summary := range s.GetSummaries() {
+		require.Contains(
+			t,
+			[]string{
+				"byron", "shelley", "allegra", "mary",
+				"alonzo", "babbage", "conway", "dijkstra",
+			},
+			summary.GetName(),
+		)
+	}
 }
 
 func TestConnect_FetchBlock(t *testing.T) {
@@ -1856,6 +1867,7 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		},
 	}))
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, inter)
 
 	for i := range 2 {
 		require.True(

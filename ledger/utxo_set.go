@@ -666,6 +666,7 @@ func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) *UtxoEvent {
 // applyUtxoSetLocked is applyUtxoSet under utxoSetApplyMu. It returns the
 // change a rollback made, for publishing once the lock is released.
 func (ls *LedgerState) applyUtxoSetLocked(batch *utxoSetBatch) *UtxoEvent {
+	ls.utxoSetApplies.Add(1)
 	w := ls.config.UtxoSet
 	if w == nil || ls.utxoSetFailed.Load() {
 		return nil

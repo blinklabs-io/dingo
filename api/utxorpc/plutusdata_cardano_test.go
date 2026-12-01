@@ -277,10 +277,10 @@ func TestPlutusDatumCBORToCardano_NestedInvalidConstructorTag(t *testing.T) {
 	)
 }
 
-// TestRedeemerPlutusDataByKey_DecodedWitness verifies that redeemer
+// TestRedeemerDataByKey_DecodedWitness verifies that redeemer
 // Plutus data from a decoded Conway transaction is keyed identically to
 // ledger evaluation (tag + index).
-func TestRedeemerPlutusDataByKey_DecodedWitness(t *testing.T) {
+func TestRedeemerDataByKey_DecodedWitness(t *testing.T) {
 	t.Parallel()
 
 	txHash := make([]byte, 32)
@@ -331,13 +331,15 @@ func TestRedeemerPlutusDataByKey_DecodedWitness(t *testing.T) {
 	tx, err := conway.NewConwayTransactionFromCbor(txCbor)
 	require.NoError(t, err)
 
-	m := redeemerPlutusDataByKey(tx)
+	m := redeemerDataByKey(tx)
 	key := lcommon.RedeemerKey{
 		Tag:   lcommon.RedeemerTagSpend,
 		Index: 0,
 	}
-	got, ok := m[key]
+	datum, ok := m[key]
 	require.True(t, ok)
+	require.Equal(t, exCbor, datum.Cbor())
+	got := datum.Data
 	bs, ok := got.(*pdata.ByteString)
 	require.True(t, ok)
 	require.Equal(t, []byte{0x01, 0x02, 0x03}, bs.Inner)

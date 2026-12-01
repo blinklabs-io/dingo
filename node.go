@@ -924,6 +924,12 @@ var _ mempool.ResolvingTxValidationSessionProvider = (*ledger.LedgerState)(nil)
 // transactions in the pool until revalidation happened to catch them.
 var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
 
+// The mempool keeps the outputs of the pool transactions a block confirmed
+// resolvable until the ledger's applied tip reaches that block, reading the
+// tip from the same validator by interface assertion; losing the method would
+// let revalidation drop their descendants while the ledger lags the chain.
+var _ mempool.AppliedTipProvider = (*ledger.LedgerState)(nil)
+
 // newChainManager loads a chain manager from the node's database and gives it
 // the network genesis hash. Every manager the node runs on needs that hash:
 // without it a chain rolled back to origin checks only the block number of its
