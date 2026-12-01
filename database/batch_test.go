@@ -249,6 +249,7 @@ func consumedInputRowsAfterIngest(
 	storeBlockOffsetsOnly(t, db, candidate.consumerBlock)
 	acc := db.NewBatchAccumulator()
 	txn := db.Transaction(context.Background(), true)
+	defer txn.Release()
 	require.NoError(t, db.SetTransactionBatchedWithOpts(
 		context.Background(),
 		candidate.consumerTx,
@@ -264,7 +265,6 @@ func consumedInputRowsAfterIngest(
 	))
 	require.NoError(t, db.FlushBatch(acc, txn))
 	require.NoError(t, txn.Commit())
-	txn.Release()
 
 	consumed := candidate.consumerTx.Consumed()
 	require.NotEmpty(t, consumed)
@@ -273,9 +273,8 @@ func consumedInputRowsAfterIngest(
 		utxo, err := db.Metadata().GetUtxoIncludingSpent(
 			input.Id().Bytes(), input.Index(), nil,
 		)
-		if err == nil && utxo != nil {
-			found[i] = true
-		}
+		require.NoError(t, err)
+		found[i] = utxo != nil
 	}
 	return found
 }

@@ -5919,10 +5919,12 @@ no stale logical withdrawal row and deterministically applies the subtraction
 again.
 
 The IndexerDB writer's replay (`historicalBackfill`) applies
-already-ledger-validated canonical withdrawals from genesis, so it skips the
-era-neutral upper-bound check. The writer enables `DebitWithdrawals`, which
-debits `account.reward` as live ingestion does; without it a replayed
-withdrawal leaves the balance untouched. The withdrawal is still required to
+already-ledger-validated canonical withdrawals from genesis with
+`DebitWithdrawals` enabled: each withdrawal debits `account.reward` as live
+ingestion does, and one that exceeds the balance fails with
+`ErrRewardWithdrawalExceedsBalance`. Without `DebitWithdrawals` a replayed
+withdrawal is recorded but leaves the balance untouched and is not checked
+against it. The withdrawal is still required to
 resolve an *active* `account` row for the credential during live ingestion.
 During historical replay an inactive row is accepted, but a missing one is
 not:
