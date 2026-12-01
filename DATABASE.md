@@ -6400,7 +6400,7 @@ overlay against the per-transaction path. The table is not a deferred index
 and the far-behind catch-up drops nothing it uses.
 
 Migration `pool-live-stake` (identifier derived from its name, after
-`utxo-created-position`, declared in `migration-manifests/`, with native
+`asset-holding-deleted-slot`, declared in `migration-manifests/`, with native
 PostgreSQL and MySQL SQL) creates `pool_live_stake` and fills it with a batched
 backfill: each batch takes the next pools in key order that a registered
 `reward_live_stake` row delegates to (cursor: hex of the last pool key hash,
