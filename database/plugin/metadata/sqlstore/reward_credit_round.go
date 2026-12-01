@@ -118,6 +118,10 @@ func (s *Store) AddAppliedRewardCreditRound(
 		return fmt.Errorf("applied reward credit epoch: %w", err)
 	}
 	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		credited, err := s.creditedEpochsIntersect(ctx, db, []int64{epoch})
+		if err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
 			`DELETE FROM reward_credit_round WHERE snapshot_epoch = ?`,
 		), epoch); err != nil {
@@ -128,8 +132,19 @@ func (s *Store) AddAppliedRewardCreditRound(
 		); err != nil {
 			return err
 		}
-		// Crediting a round makes its unfolded outputs pending at once.
-		return s.rebuildPoolPendingReward(ctx, db)
+		// Re-crediting a round leaves its outputs pending as they were.
+		if credited {
+			return nil
+		}
+		// Crediting a round makes its unfolded outputs pending at once; only
+		// that round's outputs change, so only they are summed.
+		var deltas poolLiveStakeDeltas
+		if err := s.addPoolPendingShares(
+			ctx, db, "prc.epoch = ?", []any{epoch}, &deltas,
+		); err != nil {
+			return err
+		}
+		return s.applyPoolLiveStakeDeltas(ctx, db, &deltas)
 	})
 }
 

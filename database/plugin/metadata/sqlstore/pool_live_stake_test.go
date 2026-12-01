@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -158,6 +159,11 @@ func TestPoolLiveStakeMatchesAccountScan(t *testing.T) {
 	))
 	check("credited round")
 	require.Positive(t, sum("pending_reward"))
+	require.NoError(t, store.AddAppliedRewardCreditRound(
+		models.RewardCreditRound{SnapshotEpoch: 1, BoundarySlot: w.slot + 1},
+		nil,
+	))
+	check("re-credited round")
 	require.NoError(t, store.SaveRewardAccountOutputs(
 		[]*models.RewardAccountOutput{{
 			StakingKey:   w.creds[2].stake.Bytes(),
@@ -299,10 +305,10 @@ func TestActivePoolTotalsReadNoAccounts(t *testing.T) {
 	conn, err := store.writeDB.Conn(context.Background())
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	for _, columns := range []string{
-		"pls.utxo_stake", "pls.reward_stake + pls.pending_reward",
+	for _, columns := range [][]string{
+		{"pls.utxo_stake"}, {"pls.reward_stake", "pls.pending_reward"},
 	} {
-		plan := connQueryPlan(t, conn, poolLiveStakeTotalsQuery(columns),
+		plan := connQueryPlan(t, conn, store.poolLiveStakeTotalsQuery(columns),
 			int64(1), int64(1), int64(1))
 		require.Contains(t, plan, "SEARCH pls USING PRIMARY KEY")
 		for _, table := range []string{
@@ -311,4 +317,76 @@ func TestActivePoolTotalsReadNoAccounts(t *testing.T) {
 			require.NotContains(t, strings.ToLower(plan), table, plan)
 		}
 	}
+}
+
+// TestPoolLiveStakeFollowsImportedAccountWriters proves the account writers
+// that restore an import baseline or deactivate stale accounts move their
+// credentials' shares between pools in the same transaction.
+func TestPoolLiveStakeFollowsImportedAccountWriters(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	w := newStakeWorkload(t, store, 8, 3)
+	for _, pool := range w.pools {
+		seedActivePool(t, store, pool)
+	}
+	seedPoolTip(t, store)
+	w.register(8)
+	requirePoolLiveStakeMatchesScan(t, store, "register")
+
+	moved, dropped := w.creds[0], w.creds[1]
+	target := w.pools[0]
+	if string(target) == string(moved.pool) {
+		target = w.pools[1]
+	}
+	baseline := w.slot + 1
+	for _, row := range []struct {
+		cred   *stakeWorkloadCred
+		pool   []byte
+		active bool
+	}{{moved, target, true}, {dropped, nil, false}} {
+		_, err := store.writeDB.Exec(`
+INSERT INTO account_import_baseline (
+    credential_tag, staking_key, pool, drep, drep_type, active, added_slot,
+    deposit_amount
+) VALUES (0, ?, ?, NULL, 0, ?, ?, NULL)`,
+			row.cred.stake.Bytes(), row.pool, row.active, baseline,
+		)
+		require.NoError(t, err)
+	}
+	restored, err := store.RestoreImportedAccountStates(baseline, nil)
+	require.NoError(t, err)
+	require.Equal(t, 2, restored)
+	requirePoolLiveStakeMatchesScan(t, store, "restore")
+
+	require.NoError(t, store.DeactivateAccounts(nil, []models.StakeCredentialRef{
+		models.NewStakeCredentialRef(0, w.creds[2].stake.Bytes()),
+		models.NewStakeCredentialRef(0, w.creds[3].stake.Bytes()),
+	}, baseline+1))
+	requirePoolLiveStakeMatchesScan(t, store, "deactivate")
+}
+
+// TestGetActivePoolStakeTotalRejectsTotalPastUint64 proves per-pool rows that
+// each fit in int64 but sum past uint64 are an error rather than a wrapped or
+// failed sum, on SQLite as on the wide-sum dialects.
+func TestGetActivePoolStakeTotalRejectsTotalPastUint64(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	for i := range 3 {
+		pool := []byte(strings.Repeat(string(rune('a'+i)), 28))
+		seedActivePool(t, store, pool)
+		_, err := store.writeDB.Exec(`
+INSERT INTO pool_live_stake (
+    pool_key_hash, utxo_stake, reward_stake, pending_reward, delegators
+) VALUES (?, ?, ?, ?, 1)`,
+			pool, int64(math.MaxInt64), int64(math.MaxInt64),
+			int64(math.MaxInt64),
+		)
+		require.NoError(t, err)
+	}
+	seedPoolTip(t, store)
+
+	_, err := store.GetActivePoolStakeTotal(nil)
+	require.ErrorContains(t, err, "outside uint64")
+	_, err = store.GetActivePoolRewardBalanceTotal(nil)
+	require.ErrorContains(t, err, "outside uint64")
 }

@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -362,7 +364,8 @@ WHERE r.registered = TRUE AND r.pool_key_hash IS NOT NULL
 }
 
 // addPoolPendingShares adds, per pool, the pending reward credits of the
-// credentials whose reward_live_stake rows match where and delegate to it.
+// credentials whose reward_live_stake rows delegate to it, restricted by
+// where, a predicate over the live stake row r and the output prc.
 func (s *Store) addPoolPendingShares(
 	ctx context.Context,
 	db queryer,
@@ -454,35 +457,42 @@ func (s *Store) rebuildPoolPendingReward(
 }
 
 // creditedEpochsIntersect reports whether any of epochs is a credited round,
-// so its outputs' credits are pending.
+// so its outputs' credits are pending. The probe is chunked to the dialect's
+// bind limit.
 func (s *Store) creditedEpochsIntersect(
 	ctx context.Context,
 	db queryer,
 	epochs []int64,
 ) (bool, error) {
-	if len(epochs) == 0 {
-		return false, nil
+	chunk := max(1, s.dialect.ParameterLimit())
+	for start := 0; start < len(epochs); start += chunk {
+		end := min(start+chunk, len(epochs))
+		args := make([]any, 0, end-start)
+		for _, epoch := range epochs[start:end] {
+			args = append(args, epoch)
+		}
+		var exists bool
+		if err := db.QueryRowContext(ctx, s.dialect.Rebind(
+			`SELECT EXISTS (SELECT 1 FROM reward_credit_round WHERE snapshot_epoch IN (`+
+				bindPlaceholders(len(args))+`))`,
+		), args...).Scan(&exists); err != nil {
+			return false, fmt.Errorf("check credited reward rounds: %w", err)
+		}
+		if exists {
+			return true, nil
+		}
 	}
-	args := make([]any, len(epochs))
-	for i, epoch := range epochs {
-		args[i] = epoch
-	}
-	var exists bool
-	if err := db.QueryRowContext(ctx, s.dialect.Rebind(
-		`SELECT EXISTS (SELECT 1 FROM reward_credit_round WHERE snapshot_epoch IN (`+
-			bindPlaceholders(len(epochs))+`))`,
-	), args...).Scan(&exists); err != nil {
-		return false, fmt.Errorf("check credited reward rounds: %w", err)
-	}
-	return exists, nil
+	return false, nil
 }
 
-// poolLiveStakeTotals sums the pool_live_stake rows of the pools active at
-// the tip. A negative row means a writer lost an update; it is reported
-// rather than summed.
+// poolLiveStakeTotals sums columns over the pool_live_stake rows of the
+// pools active at the tip, and adds the column totals. Each column is summed
+// with wideSumExpr, so a total past int64 reaches the uint64 check instead of
+// failing SQLite's integer SUM. A negative row means a writer lost an update;
+// it is reported rather than summed.
 func (s *Store) poolLiveStakeTotals(
 	txn types.Txn,
-	columns string,
+	columns ...string,
 ) (uint64, error) {
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
@@ -499,13 +509,16 @@ func (s *Store) poolLiveStakeTotals(
 	if err != nil {
 		return 0, err
 	}
-	var (
-		negative sql.NullInt64
-		raw      any
-	)
-	if err := db.QueryRowContext(ctx, poolLiveStakeTotalsQuery(columns),
+	var negative sql.NullInt64
+	raws := make([]any, len(columns))
+	dest := make([]any, 0, 1+len(columns))
+	dest = append(dest, &negative)
+	for i := range raws {
+		dest = append(dest, &raws[i])
+	}
+	if err := db.QueryRowContext(ctx, s.poolLiveStakeTotalsQuery(columns),
 		slot, slot, epochID,
-	).Scan(&negative, &raw); err != nil {
+	).Scan(dest...); err != nil {
 		return 0, fmt.Errorf("sum pool live stake: %w", err)
 	}
 	if negative.Int64 > 0 {
@@ -514,17 +527,37 @@ func (s *Store) poolLiveStakeTotals(
 			negative.Int64,
 		)
 	}
-	return poolStakeSumUint64(raw, nil)
+	total := new(big.Int)
+	for _, raw := range raws {
+		text, err := signedAmountText(raw)
+		if err != nil {
+			return 0, err
+		}
+		if text == "" {
+			continue
+		}
+		part, err := parseBigInt("pool stake amount", text)
+		if err != nil {
+			return 0, err
+		}
+		total.Add(total, part)
+	}
+	return poolStakeSumUint64(total.String(), nil)
 }
 
 // poolLiveStakeTotalsQuery counts the negative rows of the active pools and
-// sums columns over them. Its binds are the tip slot twice and the epoch.
-func poolLiveStakeTotalsQuery(columns string) string {
+// sums each of columns over them. Its binds are the tip slot twice and the
+// epoch.
+func (s *Store) poolLiveStakeTotalsQuery(columns []string) string {
+	sums := make([]string, 0, len(columns))
+	for _, column := range columns {
+		sums = append(sums, s.wideSumExpr(column))
+	}
 	return activePoolKeyHashesAtSlotCTE + `
 SELECT SUM(CASE WHEN pls.utxo_stake < 0 OR pls.reward_stake < 0
                   OR pls.pending_reward < 0 OR pls.delegators < 0
                 THEN 1 ELSE 0 END),
-       SUM(` + columns + `)
+       ` + strings.Join(sums, ", ") + `
 FROM pool_live_stake pls
 WHERE pls.pool_key_hash IN (
 SELECT p.pool_key_hash ` + activePoolKeyHashesAtSlotFromSQL + `)`
@@ -630,26 +663,54 @@ SELECT EXISTS (
 }
 
 // pendingRewardAmount sums the outputs matching where, a predicate over
-// reward_account_output, that are pending: in a credited round.
+// reward_account_output, that are pending: in a credited round. A fold calls
+// it before marking those outputs folded and subtracts the sum from the
+// pool. On PostgreSQL and MySQL the rows are read with FOR UPDATE, as
+// claimUnfoldedRewardCreditsIn reads them: a concurrent fold or claim of the
+// same outputs waits, re-reads them as folded and sums nothing, so a credit
+// leaves pending_reward once. A locking read also sees the latest committed
+// rows under MySQL's repeatable-read snapshot. FOR UPDATE does not combine
+// with an aggregate, so the amounts are summed here.
 func (s *Store) pendingRewardAmount(
 	ctx context.Context,
 	db queryer,
 	where string,
 	args []any,
 ) (uint64, error) {
-	var total int64
-	if err := db.QueryRowContext(ctx, s.dialect.Rebind(`
-SELECT COALESCE(SUM(CAST(amount AS `+s.pendingCreditCastType()+`)), 0)
-FROM reward_account_output
-WHERE `+where+`
-  AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`),
-		args...).Scan(&total); err != nil {
+	query := `
+SELECT amount FROM reward_account_output
+WHERE ` + where + `
+  AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`
+	if s.dialect.Name() != "sqlite" {
+		query += " FOR UPDATE"
+	}
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
 		return 0, fmt.Errorf("sum folded reward credits: %w", err)
 	}
-	if total < 0 {
-		return 0, fmt.Errorf("negative pending reward credit %d", total)
+	defer rows.Close()
+	var total uint64
+	for rows.Next() {
+		var amount sql.NullString
+		if err := rows.Scan(&amount); err != nil {
+			return 0, fmt.Errorf("sum folded reward credits: %w", err)
+		}
+		if !amount.Valid || amount.String == "" {
+			continue
+		}
+		value, err := parseUint64("pending reward credit", amount.String)
+		if err != nil {
+			return 0, err
+		}
+		if ^uint64(0)-total < value {
+			return 0, errors.New("folded reward credits overflow")
+		}
+		total += value
 	}
-	return uint64(total), nil
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("sum folded reward credits: %w", err)
+	}
+	return total, nil
 }
 
 func (s *Store) removeCredentialPendingReward(

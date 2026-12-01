@@ -2795,7 +2795,7 @@ func (s *Store) GetActivePoolRewardBalanceTotal(
 	txn types.Txn,
 ) (uint64, error) {
 	return s.poolLiveStakeTotals(
-		txn, "pls.reward_stake + pls.pending_reward",
+		txn, "pls.reward_stake", "pls.pending_reward",
 	)
 }
 

@@ -1877,12 +1877,13 @@ func (a *NodeAdapter) drepAnchorMetadata(
 // network-wide live-stake total, read within txn so it stays in the same
 // snapshot as the caller's other reads.
 //
-// The database sums it over every active delegator, which on mainnet takes
-// seconds, so the total is cached under the tip stored in the snapshot it was
-// read from (see tipCacheKey): requests at one tip share one computation, and
-// a block applied or rolled back moves the tip and so recomputes it. The tip
-// is read from txn rather than from the ledger, whose tip can leave and return
-// to the same point while txn's snapshot is read.
+// The database ranks every pool registration and retirement certificate to
+// find the active pools, then sums their pool_live_stake rows. The total is
+// cached under the tip stored in the snapshot it was read from (see
+// tipCacheKey): requests at one tip share one computation, and a block
+// applied or rolled back moves the tip and so recomputes it. The tip is read
+// from txn rather than from the ledger, whose tip can leave and return to the
+// same point while txn's snapshot is read.
 func (a *NodeAdapter) liveStake(
 	ctx context.Context,
 	txn *database.Txn,

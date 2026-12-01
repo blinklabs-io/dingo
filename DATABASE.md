@@ -6368,29 +6368,30 @@ equals the sums over the committed `reward_live_stake` rows delegating to it
 and their credentials' pending credits. It follows `reward_live_stake`, not
 `account`, so it equals the account scans `GetStakeByPools` and
 `GetRewardBalanceByPools` while `reward_live_stake` mirrors its accounts, which
-the refresh on every account write maintains. `RestoreImportedAccountStates`
-and `DeactivateAccounts` change accounts without that refresh; the
-reward-live-stake rebuild that follows them in backfill and Mithril
-reconciliation rewrites both tables. Every writer updates the row in its own
-transaction:
+the refresh on every account write maintains. Every writer updates the row in
+its own transaction:
 
 | Writer | Change |
 |---|---|
 | `applyRewardLiveStakeAggregateWithPrior` (every per-credential refresh: block application, deltas, rewards, withdrawals, folds into `account.reward`, account restore and rollback sweeps, genesis) | Reads the stored row's share (pool, `utxo_stake`, `reward_stake`, registration) with its running total, then adds the difference to the new share. A credential that leaves or joins a pool moves its count and its pending credits, summed for that credential, with it. |
+| `RestoreImportedAccountStates`, `DeactivateAccounts` | Read the credentials their bulk account update changes (a restored registration or delegation, a deactivated active account), then refresh each one's row as above, keeping its stored running UTxO total. |
 | The Leios closure overlay's `writeStakeRowStates` | The same move, from each credential's stored row to the row it writes. |
 | `ClearDelegationsToRetiredPool` | Deletes the reaped pool's row; no row delegates to it any more. |
 | `RebuildRewardLiveStake`, `RebuildRewardLiveStakeFromRunningTotals` and the batched finalizer | Recompute every row after their clear or orphan deletion, then each key range subtracts the sums of the rows it replaces and adds those of the rows it writes, in the range's transaction, so an interrupted batched rebuild commits consistent rows. |
-| `AddAppliedRewardCreditRound`, `SetPendingRewardCreditRounds` | Recompute every `pending_reward`: a credited round makes all its unfolded outputs pending at once. |
+| `AddAppliedRewardCreditRound` | Crediting a round not yet credited adds the pending credits of that round's outputs, per pool, read through the `epoch`-leading unique index; the cost follows that round's outputs, every one of which becomes pending. Re-crediting a credited round changes nothing. |
+| `SetPendingRewardCreditRounds` | Recomputes every `pending_reward`: it replaces the whole credited set. No production path calls it. |
 | `DeleteRewardStateAfterSlot` | Recomputes every `pending_reward` when the rollback drops a credited round or an output of one; the check probes `reward_credit_round.boundary_slot` and `idx_reward_account_output_captured_slot`, so a rollback that changes no pending credit visits only the rows it deletes. |
 | `SaveRewardAccountOutputs`, `DeleteRewardOutputsForEpoch` | Recompute every `pending_reward` when the outputs belong to a credited round; outputs saved before their round is credited change nothing. |
-| `FoldRewardAccountOutputs`, `FoldPendingRewardAccountOutputs`, `ClaimPendingRewardCreditsForCredential`, `ClaimUnfoldedRewardCredits` | Subtract the credits they fold from the pool each credential's row delegates to. |
+| `FoldRewardAccountOutputs`, `FoldPendingRewardAccountOutputs`, `ClaimPendingRewardCreditsForCredential`, `ClaimUnfoldedRewardCredits` | Subtract the credits they fold from the pool each credential's row delegates to. On PostgreSQL and MySQL each reads the pending outputs it folds with `FOR UPDATE` before marking them, so a concurrent fold or claim of the same outputs waits, re-reads them as folded and subtracts nothing. |
 
 A block's writes therefore add one upsert of a small row per touched delegated
 credential whose stake or reward changed (`AddPoolLiveStake`, a prepared hot
 statement), plus a pending-credit lookup when a credential changes pool. The amounts are signed `BIGINT`: every lovelace amount
 fits, and a stored amount past `int64` fails the write rather than wrapping.
-`TestPoolLiveStakeMatchesAccountScan` drives every writer above and compares
-each row and both network totals with the account scans after every step;
+`TestPoolLiveStakeMatchesAccountScan` drives every writer above except the two
+import-baseline writers, which `TestPoolLiveStakeFollowsImportedAccountWriters`
+covers, and compares each row and both network totals with the account scans
+after every step;
 `TestPoolLiveStakeRangeRebuildMovesShares` checks each committed range of the
 batched rebuild, and `TestLeiosRetainedStakeMatchesPerTransactionState` the
 overlay against the per-transaction path. The table is not a deferred index
@@ -9568,7 +9569,10 @@ CTE), one primary-key probe per active pool. It visits no account,
 (`TestActivePoolTotalsReadNoAccounts` pins the plan), so its cost follows the
 pool registrations rather than the delegators. The same statement counts the
 active pools' rows with a negative column and fails if there is one, since a
-negative sum means a writer lost an update. A sum outside `uint64` is an error.
+negative sum means a writer lost an update. Each column is summed with the wide
+sum (`NUMERIC`, `DECIMAL(65,0)`, the SQLite arbitrary-precision aggregate), so a
+total outside `uint64` is an error on every engine rather than SQLite's integer
+`SUM` overflow (`TestGetActivePoolStakeTotalRejectsTotalPastUint64`).
 It runs on the caller's transaction; a read transaction's context cancels the
 statement.
 
@@ -9581,8 +9585,8 @@ the delegators' unwithdrawn rewards, so it adds these reads.
 delegated to each requested pool (`GROUP BY pool`, chunked like
 `GetStakeByPools`); a pool with no balance is absent from the result.
 `GetActivePoolRewardBalanceTotal` sums it across the active pool set from
-`pool_live_stake.reward_stake + pending_reward`, in the statement
-`GetActivePoolStakeTotal` uses.
+`pool_live_stake.reward_stake` and `pending_reward`, each wide-summed and added
+in Go, in the statement `GetActivePoolStakeTotal` uses.
 An account's reward balance is `account.reward` plus its pending credits: the
 spendable, unguarded, unfolded `reward_account_output` rows of an applied
 `reward_credit_round`, the rows `GetPendingRewardAccountOutputsForCredential`
@@ -9601,7 +9605,10 @@ adapter keeps that network total in memory under the IndexerDB tip (slot and
 hash) stored in the read transaction it was summed in, so requests at one tip
 share one computation. The IndexerDB writer moves its tip in the transaction
 that changes these rows, so an applied or rolled-back block changes the key
-and the next request sums the total again. The account route's
+and the next request sums the total again. Historical backfill (replay,
+anchor restore, live-stake rebuild) and catch-up import reconciliation change
+these rows without moving the tip, so a total cached while they run can lag
+them until the next block. The account route's
 `controlled_amount` likewise adds the account's reward balance and pending
 reward credits, the value it reports as `withdrawable_amount`, to
 `GetControlledAmountByCredential`, so a pool's live stake equals the sum of

@@ -20,11 +20,18 @@ import (
 	"sync"
 )
 
-// tipCacheKey identifies the chain state a cached value was computed at. The
-// IndexerDB's rows only change when a block is applied or rolled back, and
-// either moves its tip in the same transaction, so a value read from one
-// snapshot is valid for exactly the tip stored in that snapshot. The hash
-// tells a block on another fork at the same slot apart.
+// tipCacheKey identifies the chain state a cached value was computed at. A
+// block applied or rolled back moves the IndexerDB's tip in the same
+// transaction as its row changes, so a value read from one snapshot stays
+// valid until the tip moves. The hash tells a block on another fork at the
+// same slot apart.
+//
+// Writers outside block application change rows without moving the tip:
+// historical backfill, which replays certificates over imported accounts,
+// restores them at the snapshot anchor and rebuilds the live stake aggregates,
+// and the catch-up import's reconciliation, which deactivates stale accounts
+// and retires stale pools. A value cached while one of them runs can lag its
+// writes until the next block moves the tip.
 type tipCacheKey struct {
 	slot uint64
 	hash string

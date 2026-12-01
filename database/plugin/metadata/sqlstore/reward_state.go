@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1036,8 +1035,10 @@ func (s *Store) SaveRewardAccountOutputs(
 			// Outputs are normally saved before their round is credited.
 			// Written into a credited round, they change pending credits.
 			epochs := make([]int64, 0, 1)
+			seenEpochs := make(map[int64]struct{}, 1)
 			for _, value := range uniqueParams {
-				if !slices.Contains(epochs, value.Epoch) {
+				if _, ok := seenEpochs[value.Epoch]; !ok {
+					seenEpochs[value.Epoch] = struct{}{}
 					epochs = append(epochs, value.Epoch)
 				}
 			}
