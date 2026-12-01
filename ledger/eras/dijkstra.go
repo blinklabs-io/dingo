@@ -463,26 +463,41 @@ func ValidateTxDijkstra(
 			)
 		}
 	}
+	// Sub-transaction effects enter ledger state like the enclosing body's, so
+	// the local checks below cover every level.
+	levelBodies, err := dijkstraLevelBodies(tx)
+	if err != nil {
+		return semanticRuleValidationErrorFor(err)
+	}
 	// Pool registration is an ENTITIES transition, so its operator-configured
 	// margin floor applies only when the transaction's body effects are valid.
 	if tx.IsValid() {
-		if err := checkPoolMarginFloor(
-			tx.Certificates(),
-			minPoolMarginFromLedgerState(ls),
+		for _, body := range levelBodies {
+			if err := checkPoolMarginFloor(
+				body.Certificates(),
+				minPoolMarginFromLedgerState(ls),
+			); err != nil {
+				errs = append(errs, semanticRuleValidationErrorFor(err))
+			}
+		}
+		if err := validateDijkstraPoolBlsKeyUniqueness(
+			levelBodies,
+			ls,
 		); err != nil {
 			errs = append(errs, semanticRuleValidationErrorFor(err))
 		}
-		if err := validateDijkstraPoolBlsKeyUniqueness(tx, ls); err != nil {
-			errs = append(errs, semanticRuleValidationErrorFor(err))
-		}
 	}
-	if err := validateParameterChangeExcludesProtocolVersion(tx, slot, ls, pp); err != nil {
-		errs = append(
-			errs,
-			semanticRuleValidationErrorFor(fmt.Errorf(
-				"dijkstra parameter-change validation: %w", err,
-			)),
-		)
+	for _, body := range levelBodies {
+		if err := validateProposalsExcludeProtocolVersion(
+			body.ProposalProcedures(),
+		); err != nil {
+			errs = append(
+				errs,
+				semanticRuleValidationErrorFor(fmt.Errorf(
+					"dijkstra parameter-change validation: %w", err,
+				)),
+			)
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -572,21 +587,36 @@ func dijkstraTransactionHasRedeemers(tx lcommon.Transaction) bool {
 // to prove the phase-2 result cache skips repeated evaluations.
 var validateDijkstraPhase2 = gdijkstra.UtxoValidatePlutusScripts
 
-func validateDijkstraPoolBlsKeyUniqueness(
+// dijkstraLevelBodies returns the body of every ledger-effect level of tx:
+// each sub-transaction before the enclosing transaction.
+func dijkstraLevelBodies(
 	tx lcommon.Transaction,
+) ([]lcommon.TransactionBody, error) {
+	leveled, ok := tx.(lcommon.LeveledTransaction)
+	if !ok {
+		return []lcommon.TransactionBody{tx}, nil
+	}
+	levels, err := leveled.LedgerEffectLevels()
+	if err != nil {
+		return nil, fmt.Errorf("resolve Dijkstra transaction levels: %w", err)
+	}
+	bodies := make([]lcommon.TransactionBody, 0, len(levels))
+	for _, level := range levels {
+		bodies = append(bodies, level.Body)
+	}
+	return bodies, nil
+}
+
+// validateDijkstraPoolBlsKeyUniqueness needs levelBodies in ledger application
+// order, as dijkstraLevelBodies returns them: each registration enters the
+// overlay before the next level's registrations are checked against it.
+func validateDijkstraPoolBlsKeyUniqueness(
+	levelBodies []lcommon.TransactionBody,
 	ls lcommon.LedgerState,
 ) error {
-	levels := []lcommon.LedgerEffectLevel{{Body: tx}}
-	if leveled, ok := tx.(lcommon.LeveledTransaction); ok {
-		var err error
-		levels, err = leveled.LedgerEffectLevels()
-		if err != nil {
-			return fmt.Errorf("resolve Dijkstra transaction levels: %w", err)
-		}
-	}
 	var overlay *blsstate.Overlay
-	for _, level := range levels {
-		for _, certificate := range level.Body.Certificates() {
+	for _, body := range levelBodies {
+		for _, certificate := range body.Certificates() {
 			registration, ok := certificate.(*lcommon.PoolRegistrationCertificate)
 			if !ok || registration.LeiosKey == nil {
 				continue
