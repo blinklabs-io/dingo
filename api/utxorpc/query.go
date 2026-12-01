@@ -271,7 +271,10 @@ func (s *queryServiceServer) ReadParams(
 	}
 
 	// Get chain point (slot, hash, and height)
-	br := blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response parameters
 	tmpPparams, err := protoParams.Utxorpc()
@@ -282,9 +285,10 @@ func (s *queryServiceServer) ReadParams(
 		Cardano: tmpPparams,
 	}
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 	resp.Values = &query.AnyChainParams{
 		Params: acpc,
@@ -528,13 +532,17 @@ func (s *queryServiceServer) ReadUtxos(
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response utxos
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 
 	return connect.NewResponse(resp), nil
@@ -546,11 +554,15 @@ func (s *queryServiceServer) searchUtxosLedgerTip() (*query.ChainPoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 	return &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}, nil
 }
 
@@ -823,13 +835,17 @@ func (s *queryServiceServer) ReadData(
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response utxos
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 
 	return connect.NewResponse(resp), nil
@@ -926,16 +942,20 @@ func (s *queryServiceServer) ReadTx(
 	}
 	canonicalizeTxAssets(tmpTx)
 
-	brForTx := blockRefFromModel(block)
+	brForTx, err := s.utxorpc.blockRefFromModel(block)
+	if err != nil {
+		return nil, err
+	}
 	anyTx := &query.AnyChainTx{
 		NativeBytes: tx.Cbor(),
 		Chain: &query.AnyChainTx_Cardano{
 			Cardano: tmpTx,
 		},
 		BlockRef: &query.ChainPoint{
-			Slot:   brForTx.Slot,
-			Hash:   brForTx.Hash,
-			Height: brForTx.Height,
+			Slot:      brForTx.Slot,
+			Hash:      brForTx.Hash,
+			Height:    brForTx.Height,
+			Timestamp: brForTx.Timestamp,
 		},
 	}
 
@@ -944,15 +964,19 @@ func (s *queryServiceServer) ReadTx(
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response utxos
 	resp := &query.ReadTxResponse{
 		Tx: anyTx,
 		LedgerTip: &query.ChainPoint{
-			Slot:   br.Slot,
-			Hash:   br.Hash,
-			Height: br.Height,
+			Slot:      br.Slot,
+			Hash:      br.Hash,
+			Height:    br.Height,
+			Timestamp: br.Timestamp,
 		},
 	}
 

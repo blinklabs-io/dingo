@@ -2499,6 +2499,10 @@ type tipHeightLedgerStub struct {
 	blockLookups int
 }
 
+func (s *tipHeightLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
+}
+
 func (s *tipHeightLedgerStub) Tip() ochainsync.Tip {
 	return s.tip
 }

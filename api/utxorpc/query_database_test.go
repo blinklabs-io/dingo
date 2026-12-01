@@ -196,6 +196,12 @@ func (stubQueryDatabase) Ready(indexerdb.Kind) (bool, error) {
 // ledger instead of the query database.
 type panicLedger struct{ UtxorpcLedgerState }
 
+// SlotToTime is genesis arithmetic rather than a ledger data read, so the
+// chain points a query reports may still take their timestamps from it.
+func (panicLedger) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
+}
+
 func newQuerySrv(db QueryDatabase) *queryServiceServer {
 	return &queryServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
 		Logger:        discardLogger(),

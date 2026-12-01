@@ -65,6 +65,10 @@ type readStateLedgerStub struct {
 	tipCalls int
 }
 
+func (s *readStateLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
+}
+
 type blockingReadStateLedgerStub struct {
 	UtxorpcLedgerState
 	started chan struct{}
