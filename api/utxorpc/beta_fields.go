@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -26,6 +27,27 @@ import (
 	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 	"google.golang.org/protobuf/proto"
 )
+
+// storedBytesCharge is what a response retaining n stored CBOR bytes is
+// charged against MaxResponseBytes. A v1beta response carries those bytes
+// twice: decoded, and verbatim as original_cbor (a block's original_cbor
+// fields are slices of the block, so twice the block bounds them).
+func (v wireVersion) storedBytesCharge(n int) int {
+	if v == wireV1Beta {
+		return 2 * n
+	}
+	return n
+}
+
+// storedBytesLimit is the stored-CBOR bound a storage read must apply for a
+// response limit, the inverse of storedBytesCharge. An unlimited bound (zero
+// or less, or math.MaxInt64) stays unlimited.
+func (v wireVersion) storedBytesLimit(limit int64) int64 {
+	if v != wireV1Beta || limit <= 0 || limit == math.MaxInt64 {
+		return limit
+	}
+	return max(limit/2, 1)
+}
 
 // cardanoTx converts tx to the v1alpha Tx. For a v1beta service it also
 // attaches the fields only v1beta defines, read from the ledger transaction.

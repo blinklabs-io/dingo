@@ -50,6 +50,7 @@ var (
 	betaTestPolicy   = lcommon.Blake2b224{0x11, 0x22, 0x33}
 	betaTestMintName = []byte("MINT")
 	betaTestBurnName = []byte("BURN")
+	betaTestOutName  = []byte("OUT")
 	betaTestDRep     = [28]byte{0xd1}
 	betaTestVoteTx   = [32]byte{0xaa, 0xbb}
 )
@@ -75,6 +76,11 @@ func richConwayTx(t *testing.T) *conway.ConwayTransaction {
 			},
 		},
 	)
+	outAssets := lcommon.NewMultiAsset[lcommon.MultiAssetTypeOutput](
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeOutput{
+			betaTestPolicy: {cbor.NewByteString(betaTestOutName): big.NewInt(77)},
+		},
+	)
 	voter := &lcommon.Voter{Type: lcommon.VoterTypeDRepKeyHash, Hash: betaTestDRep}
 	return &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{
@@ -87,6 +93,7 @@ func richConwayTx(t *testing.T) *conway.ConwayTransaction {
 				OutputAddress: address,
 				OutputAmount: mary.MaryTransactionOutputValue{
 					Amount: 2_000_000,
+					Assets: &outAssets,
 				},
 			}},
 			TxFee:  1,
@@ -228,6 +235,15 @@ func requireRichBetaTx(t *testing.T, tx *betacardano.Tx, env *betaTestEnv) {
 			string(betaTestBurnName): -3,
 		}, quantities)
 	})
+	t.Run("output_asset_quantity", func(t *testing.T) {
+		require.Len(t, tx.GetOutputs(), 1)
+		groups := tx.GetOutputs()[0].GetAssets()
+		require.Len(t, groups, 1)
+		require.Len(t, groups[0].GetAssets(), 1)
+		asset := groups[0].GetAssets()[0]
+		require.Equal(t, betaTestOutName, asset.GetName())
+		require.Equal(t, int64(77), asset.GetQuantity().GetInt())
+	})
 	t.Run("votes", func(t *testing.T) {
 		require.Len(t, tx.GetVotes(), 1)
 		vote := tx.GetVotes()[0]
@@ -344,6 +360,10 @@ func TestBetaFollowTipEncodesBetaFields(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, stream.Receive(), "stream error: %v", stream.Err())
+	if stream.Msg().GetReset_() != nil {
+		// The opening reset to the intersection.
+		require.True(t, stream.Receive(), "stream error: %v", stream.Err())
+	}
 	apply := stream.Msg().GetApply()
 	require.NotNil(t, apply, "expected an apply action: %v", stream.Msg())
 	txs := apply.GetCardano().GetBody().GetTx()
@@ -412,8 +432,11 @@ func TestAlphaResponsesUnchangedByBetaSupport(t *testing.T) {
 
 	ledgerBlock, err := gledger.NewBlockFromCbor(env.blocks[1].Type, env.blocks[1].Cbor)
 	require.NoError(t, err)
-	want, err := wireV1Alpha.cardanoBlock(ledgerBlock)
+	// The response before v1beta support: gouroboros' conversion with the
+	// canonical asset order, built without the wire-version builders.
+	want, err := ledgerBlock.Utxorpc()
 	require.NoError(t, err)
+	canonicalizeBlockAssets(want)
 	require.True(t, proto.Equal(want, resp.Msg.GetBlock()[0].GetCardano()))
 
 	tx := resp.Msg.GetBlock()[0].GetCardano().GetBody().GetTx()[0]
@@ -427,6 +450,66 @@ func TestAlphaResponsesUnchangedByBetaSupport(t *testing.T) {
 		minted++
 	}
 	require.Equal(t, 2, minted)
+}
+
+// A v1beta response carries the stored bytes twice, so MaxResponseBytes
+// charges them twice: a limit that holds the v1alpha response exactly is
+// exceeded by the v1beta one.
+func TestBetaResponseLimitChargesOriginalCbor(t *testing.T) {
+	t.Parallel()
+
+	t.Run("FetchBlock", func(t *testing.T) {
+		t.Parallel()
+		env := newBetaTestEnv(t)
+		env.h.U.config.MaxResponseBytes = int64(
+			len(env.blocks[0].Cbor) + len(env.blocks[1].Cbor),
+		)
+		alpha, err := syncconnect.NewSyncServiceClient(
+			env.h.Client, env.url, connect.WithGRPC(),
+		).FetchBlock(betaCtx(t), connect.NewRequest(&alphasync.FetchBlockRequest{
+			Ref: []*alphasync.BlockRef{
+				{Slot: env.blocks[0].Slot, Hash: env.blocks[0].Hash},
+				{Slot: env.blocks[1].Slot, Hash: env.blocks[1].Hash},
+			},
+		}))
+		require.NoError(t, err)
+		require.Len(t, alpha.Msg.GetBlock(), 2)
+
+		_, err = env.betaSync().FetchBlock(
+			betaCtx(t),
+			connect.NewRequest(&betasync.FetchBlockRequest{
+				Ref: []*betasync.BlockRef{
+					{Slot: env.blocks[0].Slot, Hash: env.blocks[0].Hash},
+					{Slot: env.blocks[1].Slot, Hash: env.blocks[1].Hash},
+				},
+			}),
+		)
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+	})
+
+	t.Run("ReadUtxos", func(t *testing.T) {
+		t.Parallel()
+		env := newBetaTestEnv(t)
+		out := env.richTx.Outputs()[0].Cbor()
+		require.NotEmpty(t, out)
+		env.h.U.config.MaxResponseBytes = int64(2 * len(out))
+		hash := env.richTx.Hash().Bytes()
+
+		alpha, err := queryconnect.NewQueryServiceClient(
+			env.h.Client, env.url, connect.WithGRPC(),
+		).ReadUtxos(betaCtx(t), connect.NewRequest(&query.ReadUtxosRequest{
+			Keys: []*query.TxoRef{{Hash: hash}, {Hash: hash}},
+		}))
+		require.NoError(t, err)
+		require.Len(t, alpha.Msg.GetItems(), 2)
+
+		_, err = betaqueryconnect.NewQueryServiceClient(
+			env.h.Client, env.url, connect.WithGRPC(),
+		).ReadUtxos(betaCtx(t), connect.NewRequest(&betaquery.ReadUtxosRequest{
+			Keys: []*betaquery.TxoRef{{Hash: hash}, {Hash: hash}},
+		}))
+		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+	})
 }
 
 // A v1alpha Query response never carries original_cbor either.

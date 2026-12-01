@@ -129,10 +129,11 @@ func (s *syncServiceServer) FetchBlock(
 			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
-		if !budget.fits(len(block.Cbor)) {
+		charge := s.version.storedBytesCharge(len(block.Cbor))
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(block.Cbor))
+		budget.add(charge)
 		acb, err := anyChainBlockFromModel(s.version, block)
 		if err != nil {
 			return nil, err

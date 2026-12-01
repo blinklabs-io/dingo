@@ -462,7 +462,7 @@ func (s *queryServiceServer) ReadUtxos(
 	utxos, err := s.utxorpc.queryDB().UtxosByRefsBounded(
 		ctx,
 		refs,
-		budget.limit,
+		s.version.storedBytesLimit(budget.limit),
 	)
 	if err != nil {
 		if errors.Is(err, database.ErrUtxoBytesExceeded) {
@@ -484,10 +484,11 @@ func (s *queryServiceServer) ReadUtxos(
 		if !ok {
 			return nil, database.ErrUtxoNotFound
 		}
-		if !budget.fits(len(utxo.Cbor)) {
+		charge := s.version.storedBytesCharge(len(utxo.Cbor))
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(utxo.Cbor))
+		budget.add(charge)
 		var aud query.AnyUtxoData
 		ret, err := utxo.Decode()
 		if err != nil {
@@ -663,7 +664,7 @@ func (s *queryServiceServer) SearchUtxos(
 		ctx,
 		utxoQ,
 		int(maxAllowed)+1,
-		s.utxorpc.responseByteLimit(),
+		s.version.storedBytesLimit(s.utxorpc.responseByteLimit()),
 	)
 	if err != nil {
 		return nil, err

@@ -25,13 +25,16 @@
 //
 // # API versions
 //
-// Method logic is implemented once, on the v1alpha messages. The v1beta
-// services reuse it and encode every response as the matching v1beta message
-// (see betaCodec), because the two cardano schemas are not wire-compatible.
+// Methods present in both versions are implemented once, on the v1alpha
+// messages. The v1beta services reuse them and encode every response as the
+// matching v1beta message (see betaCodec), because the two cardano schemas are
+// not wire-compatible. ReadState exists only in v1beta and is implemented on
+// the v1beta messages directly.
 // The v1beta-only fields Tx.votes, WitnessSet.redeemers and
 // WitnessSet.bootstrap_witnesses, and TxOutput.original_cbor, are read from
 // the ledger objects the response is built from; original_cbor is the stored
-// output encoding, never a re-encoding.
+// output encoding, never a re-encoding. Because a v1beta response carries
+// stored bytes twice, MaxResponseBytes charges them twice for v1beta.
 //
 // # Predicate evaluation
 //
