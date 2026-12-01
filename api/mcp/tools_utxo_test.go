@@ -61,6 +61,7 @@ func TestGetUtxosByAsset(t *testing.T) {
 			utxo_id INTEGER NOT NULL,
 			asset_id INTEGER NOT NULL,
 			amount TEXT,
+			deleted_slot INTEGER DEFAULT 0,
 			PRIMARY KEY (utxo_id, asset_id)
 		) WITHOUT ROWID;
 	`)
@@ -271,6 +272,7 @@ func TestGetAssetInfo(t *testing.T) {
 			utxo_id INTEGER NOT NULL,
 			asset_id INTEGER NOT NULL,
 			amount TEXT,
+			deleted_slot INTEGER DEFAULT 0,
 			PRIMARY KEY (utxo_id, asset_id)
 		) WITHOUT ROWID;
 		CREATE TABLE asset_mint_burn (

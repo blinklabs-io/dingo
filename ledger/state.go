@@ -1678,6 +1678,12 @@ type LedgerState struct {
 	// to config.UtxoSet and dropped from the maps, and for reading while a
 	// reader merges committed batches over the set.
 	utxoSetApplyMu sync.RWMutex
+	// utxoSetApplies counts the batches begun applying to config.UtxoSet. It
+	// is raised under utxoSetApplyMu held exclusively, before the set
+	// changes, so a reader that takes it with the staged batches under the
+	// read lock knows the set's ledger-driven rows changed since when it
+	// differs.
+	utxoSetApplies atomic.Uint64
 	tipDensity     densityObservation
 	cardinality    cardinalityObservation
 	// utxoSetByMeta finds an open transaction's batch from the metadata
@@ -13523,6 +13529,21 @@ func (ls *LedgerState) GetBlockContext(
 		return models.Block{}, err
 	}
 	return ret, nil
+}
+
+// BlockNumberAtPoint returns the block number the primary chain records at
+// point. It reads only retained block metadata, never the body, so it answers
+// for a block whose body has expired. It returns models.ErrBlockNotFound when
+// point is not on the primary chain.
+func (ls *LedgerState) BlockNumberAtPoint(point ocommon.Point) (uint64, error) {
+	number, onChain, err := ls.primaryChainBlockNumberAtPoint(point)
+	if err != nil {
+		return 0, err
+	}
+	if !onChain {
+		return 0, models.ErrBlockNotFound
+	}
+	return number, nil
 }
 
 func (ls *LedgerState) primaryChainTipAtOrAheadOfLedgerTip(

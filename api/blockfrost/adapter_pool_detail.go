@@ -137,16 +137,11 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	liveStake := liveStakeByPool[string(pool.PoolKeyHash)]
 	liveDelegators := delegatorsByPool[string(pool.PoolKeyHash)]
 
-	// Active stake: the Mark snapshot at currentEpoch-2, matching
-	// PoolsExtended and Network. A single targeted row lookup rather than
-	// GetPoolStakeSnapshotsByEpoch's full-network fetch-then-linear-scan:
-	// on mainnet that call returns ~3,000 pools' rows to find the one that
-	// matches.
+	// A single targeted row lookup rather than GetPoolStakeSnapshotsByEpoch's
+	// full-network fetch-then-linear-scan: on mainnet that call returns
+	// ~3,000 pools' rows to find the one that matches.
 	currentEpoch := a.ledgerState.CurrentEpoch()
-	activeStakeEpoch := uint64(0)
-	if currentEpoch >= 2 {
-		activeStakeEpoch = currentEpoch - 2
-	}
+	activeStakeEpoch := activeStakeLabel(currentEpoch)
 	snapshot, err := db.Metadata().GetPoolStakeSnapshot(
 		activeStakeEpoch, "mark", pool.PoolKeyHash, txn.Metadata(),
 	)
@@ -178,7 +173,7 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	// on live_saturation below. 0.0 is a value a real pool can
 	// legitimately have (no active stake), so it cannot double as a
 	// placeholder for "no snapshot captured for this epoch yet".
-	// activeStakeEpoch floors to 0 for currentEpoch < 2, and any node
+	// activeStakeEpoch is 0 in epochs 0 and 1, and any node
 	// missing that epoch's snapshot hits this through the normal path,
 	// not a pathological one. Error instead of silently reporting every
 	// pool as 0% active-saturated, consistent with the protocol-parameters

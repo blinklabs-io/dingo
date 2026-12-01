@@ -113,6 +113,9 @@ type Set struct {
 	scratchReimport atomic.Pointer[ScratchReimportFunc]
 	// dir is the set's directory.
 	dir string
+	// poolMemo keeps decoded pool history rows; see poolHistoryMemo. A
+	// snapshot view shares its set's. Nil keeps none.
+	poolMemo *poolHistoryMemo
 	// pruneJournal trims the rollback journal; a field so a test can fail
 	// it, which a healthy store never does right after a commit.
 	pruneJournal func(beforeSlot uint64) error
@@ -158,10 +161,11 @@ func (s *Set) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
 		return nil, nil, err
 	}
 	view := &Set{
-		store:   store,
-		logger:  s.logger,
-		m:       s.m,
-		history: s.history,
+		store:    store,
+		logger:   s.logger,
+		m:        s.m,
+		history:  s.history,
+		poolMemo: s.poolMemo,
 	}
 	return view, func() { _ = store.Close() }, nil
 }
@@ -270,6 +274,7 @@ func Open(cfg Config) (*Set, error) {
 		unregister:   unregister,
 		history:      cfg.HistorySlots,
 		pruneJournal: store.PruneJournal,
+		poolMemo:     newPoolHistoryMemo(),
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil

@@ -536,6 +536,15 @@ func (s *Store) writeOverlay(
 	if err := markOverlaySpends(ctx, db, o.marks); err != nil {
 		return err
 	}
+	if len(o.marks) > 0 {
+		ids := make([]int64, len(o.marks))
+		for i, mark := range o.marks {
+			ids[i] = mark.id
+		}
+		if err := s.syncAssetHoldingsByIDs(ctx, db, ids); err != nil {
+			return overlayWriteError("mark batch asset holdings spent", err)
+		}
+	}
 	o.marks = nil
 	if !final {
 		return nil

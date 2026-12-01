@@ -121,6 +121,7 @@ const (
 	indexerOffsetsSchemaRelease                         = "indexer-cbor-offsets"
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
+	assetHoldingDeletedSlotSchemaRelease                = "asset-holding-deleted-slot"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -656,6 +657,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = appliedTransactionBlockIdentityBackfill(dialect)
 			migration.BatchSize = appliedTransactionBlockIdentityBatchSize
+		}
+		if version.Name == assetHoldingDeletedSlotSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetHoldingDeletedSlotBackfill
+			migration.BatchSize = assetHoldingDeletedSlotBatchSize
 		}
 		ret = append(ret, migration)
 	}
@@ -2327,6 +2333,7 @@ func translateSchemaSQLInSchema(
 				"idx_script_hash":                     "script",
 				"idx_applied_transaction_block_hash":  "applied_transaction",
 				"idx_utxo_address_address":            "utxo_address",
+				"idx_asset_holding_asset_id":          "asset_holding",
 			} {
 				value = strings.ReplaceAll(
 					value,
