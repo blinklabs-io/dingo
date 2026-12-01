@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	mockcerts "github.com/blinklabs-io/ouroboros-mock/certificates"
@@ -87,7 +88,7 @@ func indexDepositTestBlockAt(
 		BlockIndex: uint32(index), //nolint:gosec // test block index is small
 		Slot:       block.SlotNumber(),
 		Type:       int(txs[index].Type()),
-		Valid:      true,
+		Valid:      txs[index].IsValid(),
 	})
 	return hash
 }
@@ -213,6 +214,62 @@ func TestNodeAdapterTransactionDepositUsesTheBlockEra(t *testing.T) {
 	}
 }
 
+// A transaction that fails phase-2 validation applies only its collateral,
+// so its stake registration charges no deposit, while its valid twin's does.
+func TestNodeAdapterTransactionInvalidTransactionHasNoDeposit(t *testing.T) {
+	t.Parallel()
+	certs := []lcommon.CertificateWrapper{{
+		Type: uint(lcommon.CertificateTypeStakeRegistration),
+		Certificate: &lcommon.StakeRegistrationCertificate{
+			CertType: uint(lcommon.CertificateTypeStakeRegistration),
+			StakeCredential: lcommon.Credential{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.CredentialHash{0x01},
+			},
+		},
+	}}
+	tests := []struct {
+		name  string
+		index int
+		want  string
+	}{
+		{name: "valid", index: 0, want: "3000000"},
+		{name: "invalid", index: 1, want: "0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			adapter.slotTime = testSlotTime
+			invalid := depositTestConwayTx(2, certs).(*conway.ConwayTransaction)
+			invalid.TxIsValid = false
+			block, err := mockfixtures.NewBlockBuilder(
+				gledger.GetEraById(uint8(conway.EraIdConway)),
+			).
+				WithBlockNumber(1).
+				WithSlot(100).
+				WithTransactions(depositTestConwayTx(1, certs), invalid).
+				Build()
+			require.NoError(t, err)
+			require.False(t, block.Transactions()[1].IsValid())
+			hash := indexDepositTestBlockAt(
+				t, adapter, db, raw, block, conway.EraIdConway, tc.index,
+			)
+			pparams := mockledger.NewMockConwayProtocolParams()
+			pparams.KeyDeposit = depositTestKeyDeposit
+			ppCbor, err := cbor.Encode(&pparams)
+			require.NoError(t, err)
+			require.NoError(t, db.SetPParams(
+				ppCbor, block.SlotNumber(), 1, conway.EraIdConway, nil,
+			))
+
+			got, err := adapter.Transaction(context.Background(), hash)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Deposit)
+		})
+	}
+}
+
 // depositTestPoolDeposit differs from the mock parameters' default so the
 // reported deposit can only have come from the stored parameters.
 const depositTestPoolDeposit = 400_000_000
@@ -279,6 +336,9 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 		earlier []lcommon.CertificateWrapper
 		certs   []lcommon.CertificateWrapper
 		want    string
+		// wantRetiring, when set, is the pending retirement epoch the
+		// replayed state before the transaction must report.
+		wantRetiring *uint64
 	}{
 		{
 			// The transaction's own registration row is already stored at
@@ -296,6 +356,17 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 			name: "registered pool re-registers without a deposit",
 			stored: func(t *testing.T, db *database.Database, _ sqlExecer) {
 				storeRegistration(t, db, 10)
+			},
+			certs: []lcommon.CertificateWrapper{registration},
+			want:  "0",
+		},
+		{
+			// Only the newest stored registration is after the
+			// transaction; the earlier one still registers the pool.
+			name: "registered pool re-registered after the transaction",
+			stored: func(t *testing.T, db *database.Database, _ sqlExecer) {
+				storeRegistration(t, db, 10)
+				storeRegistration(t, db, 1000)
 			},
 			certs: []lcommon.CertificateWrapper{registration},
 			want:  "0",
@@ -335,9 +406,10 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 				storeRegistration(t, db, blockSlot)
 				storeRetirement(t, raw, blockSlot, 5)
 			},
-			earlier: []lcommon.CertificateWrapper{registration, retirement},
-			certs:   []lcommon.CertificateWrapper{registration},
-			want:    "0",
+			earlier:      []lcommon.CertificateWrapper{registration, retirement},
+			certs:        []lcommon.CertificateWrapper{registration},
+			want:         "0",
+			wantRetiring: new(uint64(5)),
 		},
 	}
 	for _, tc := range tests {
@@ -375,6 +447,126 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 			got, err := adapter.Transaction(context.Background(), hash)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got.Deposit)
+			if tc.wantRetiring != nil {
+				state := &poolStateBefore{
+					ctx:          context.Background(),
+					db:           adapter.db(),
+					slot:         blockSlot,
+					storedBefore: blockSlot,
+					preceding: bodiesAppliedBefore(
+						txs[:len(txs)-1], txs[len(txs)-1],
+					),
+				}
+				reg, retiring, err := state.PoolCurrentState(operator)
+				require.NoError(t, err)
+				require.NotNil(t, reg)
+				require.NotNil(t, retiring)
+				require.Equal(t, *tc.wantRetiring, *retiring)
+			}
+		})
+	}
+}
+
+// A Dijkstra sub-transaction is applied before its enclosing body, so a pool
+// it registers is registered for the bodies after it in the block, including
+// the enclosing body itself.
+func TestNodeAdapterTransactionPoolDepositReplaysSubTransactions(
+	t *testing.T,
+) {
+	t.Parallel()
+	const blockSlot = 100
+	operator := lcommon.PoolKeyHash{0x0b}
+	cert, err := mockcerts.NewPoolRegistration(0).
+		WithOperator(operator[:]).
+		WithVrfKeyHash(make([]byte, lcommon.Blake2b256Size)).
+		WithRewardAccountKey(make([]byte, lcommon.Blake2b224Size)).
+		WithCost(340_000_000).
+		WithMargin(1, 100).
+		Build()
+	require.NoError(t, err)
+	registration := []lcommon.CertificateWrapper{{
+		Type:        uint(lcommon.CertificateTypePoolRegistration),
+		Certificate: cert,
+	}}
+	dijkstraTx := func(
+		fee uint64,
+		certs, subCerts []lcommon.CertificateWrapper,
+	) *dijkstra.DijkstraTransaction {
+		tx := &dijkstra.DijkstraTransaction{
+			Body: dijkstra.DijkstraTransactionBody{
+				TxInputs: conway.NewConwayTransactionInputSet(
+					[]shelley.ShelleyTransactionInput{
+						{TxId: lcommon.Blake2b256{0x03}},
+					},
+				),
+				TxFee:          fee,
+				TxCertificates: certs,
+			},
+			TxIsValid: true,
+		}
+		if subCerts != nil {
+			tx.Body.TxSubTransactions = cbor.NewSetType(
+				[]dijkstra.DijkstraSubTransaction{{
+					Body: dijkstra.DijkstraSubTransactionBody{
+						TxCertificates: subCerts,
+					},
+				}},
+				false,
+			)
+		}
+		return tx
+	}
+	tests := []struct {
+		name    string
+		earlier []lcommon.Transaction
+		tx      lcommon.Transaction
+	}{
+		{
+			name: "sub-transaction of an earlier transaction",
+			earlier: []lcommon.Transaction{
+				dijkstraTx(2, nil, registration),
+			},
+			tx: dijkstraTx(1, registration, nil),
+		},
+		{
+			name: "sub-transaction of the transaction",
+			tx:   dijkstraTx(1, registration, registration),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter, _, db := newDBBackedAdapter(t)
+			require.NoError(t, db.SetEpoch(
+				blockSlot, 1, nil, nil, nil, nil,
+				dijkstra.EraIdDijkstra, 1000, 1000, nil,
+			))
+			pparams := dijkstra.DijkstraProtocolParameters{
+				ConwayProtocolParameters: mockledger.NewMockConwayProtocolParams(),
+			}
+			pparams.PoolDeposit = depositTestPoolDeposit
+			ppCbor, err := cbor.Encode(&pparams)
+			require.NoError(t, err)
+			require.NoError(t, db.SetPParams(
+				ppCbor, blockSlot, 1, dijkstra.EraIdDijkstra, nil,
+			))
+			// The block's certificates are stored at its slot.
+			require.NoError(t, db.Metadata().ImportPool(
+				&models.Pool{PoolKeyHash: operator[:]},
+				&models.PoolRegistration{
+					PoolKeyHash:   operator[:],
+					AddedSlot:     blockSlot,
+					DepositAmount: types.Uint64(depositTestPoolDeposit),
+				},
+				nil,
+			))
+
+			got, err := adapter.transactionDeposit(
+				context.Background(), tc.tx, dijkstra.EraIdDijkstra,
+				blockSlot, tc.earlier,
+			)
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), got)
 		})
 	}
 }

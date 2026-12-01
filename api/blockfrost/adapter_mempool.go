@@ -177,8 +177,10 @@ func (a *NodeAdapter) mempoolDeposit(
 	return a.transactionDepositFrom(db, ctx, tx, epoch.EraId, slot, &poolStateBefore{
 		ctx:          ctx,
 		db:           db,
+		txn:          txn,
 		slot:         slot,
 		storedBefore: math.MaxUint64,
+		preceding:    bodiesAppliedBefore(nil, tx),
 	})
 }
 

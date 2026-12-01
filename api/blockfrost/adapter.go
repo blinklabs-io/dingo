@@ -5786,13 +5786,31 @@ func (a *NodeAdapter) transactionDeposit(
 	earlierInBlock []lcommon.Transaction,
 ) (uint64, error) {
 	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
 	return a.transactionDepositFrom(db, ctx, tx, eraID, slot, &poolStateBefore{
-		ctx:            ctx,
-		db:             db,
-		slot:           slot,
-		storedBefore:   slot,
-		earlierInBlock: earlierInBlock,
+		ctx:          ctx,
+		db:           db,
+		txn:          txn,
+		slot:         slot,
+		storedBefore: slot,
+		preceding:    bodiesAppliedBefore(earlierInBlock, tx),
 	})
+}
+
+// bodiesAppliedBefore returns the transaction bodies the ledger applies
+// before tx's own body: every level of the earlier transactions, then tx's
+// Dijkstra sub-transactions, each in ledger apply order.
+func bodiesAppliedBefore(
+	earlier []lcommon.Transaction,
+	tx lcommon.Transaction,
+) []lcommon.Transaction {
+	var ret []lcommon.Transaction
+	for _, e := range earlier {
+		ret = append(ret, ledger.TransactionLevelsForApply(e)...)
+	}
+	levels := ledger.TransactionLevelsForApply(tx)
+	return append(ret, levels[:len(levels)-1]...)
 }
 
 // transactionDepositFrom prices the deposits of tx under the rules of era
@@ -5808,6 +5826,12 @@ func (a *NodeAdapter) transactionDepositFrom(
 ) (uint64, error) {
 	era := eras.GetEraById(eraID)
 	if era == nil || era.CertDepositFunc == nil {
+		return 0, nil
+	}
+	// A transaction that fails phase-2 validation applies only its
+	// collateral: the ledger stages none of its certificates and charges no
+	// deposit.
+	if !tx.IsValid() {
 		return 0, nil
 	}
 	pparams, err := a.protocolParamsForSlotFrom(db, ctx, slot)
@@ -5853,23 +5877,29 @@ func (a *NodeAdapter) transactionDepositFrom(
 }
 
 // poolStateBefore is the pool registration state immediately before a
-// transaction, for lcommon.PoolRegistrationDepositDue. That rule reads only
-// PoolCurrentState and EpochForSlot; the embedded LedgerState is nil and
+// transaction body, for lcommon.PoolRegistrationDepositDue. That rule reads
+// only PoolCurrentState and EpochForSlot; the embedded LedgerState is nil and
 // any other query panics.
 //
 // The stored pool rows already include the transaction's own certificates
 // and those of the transactions after it in its block, so only rows before
-// storedBefore are read, and the certificates of the block's earlier
-// transactions are replayed on top of them in chain order.
+// storedBefore are read, and the certificates of the bodies applied before
+// it in the block are replayed on top of them in apply order.
 type poolStateBefore struct {
 	lcommon.LedgerState
 	ctx context.Context
 	db  *database.Database
+	// txn is the read every stored-state query shares, so they see one
+	// snapshot. A database serving pools from a PoolSource reads its
+	// committed state without it.
+	txn *database.Txn
 	// slot is the slot the transaction is validated at.
 	slot uint64
 	// storedBefore bounds the stored rows that precede the transaction.
-	storedBefore   uint64
-	earlierInBlock []lcommon.Transaction
+	storedBefore uint64
+	// preceding holds the bodies applied before the transaction's own body
+	// that are not among the stored rows before storedBefore.
+	preceding []lcommon.Transaction
 }
 
 // PoolCurrentState reports the pool's latest registration and the epoch of
@@ -5880,12 +5910,14 @@ func (s *poolStateBefore) PoolCurrentState(
 	pkh lcommon.PoolKeyHash,
 ) (*lcommon.PoolRegistrationCertificate, *uint64, error) {
 	history := &models.Pool{}
-	pool, err := s.db.GetPool(s.ctx, pkh, true, nil)
-	switch {
-	case errors.Is(err, models.ErrPoolNotFound):
-	case err != nil:
+	// GetPools loads every registration and retirement. GetPool loads only
+	// the newest of each, which hides the earlier rows once a row after
+	// storedBefore is dropped.
+	pools, err := s.db.GetPools(s.ctx, []lcommon.PoolKeyHash{pkh}, s.txn)
+	if err != nil {
 		return nil, nil, err
-	default:
+	}
+	for _, pool := range pools {
 		for _, reg := range pool.Registration {
 			if reg.AddedSlot < s.storedBefore {
 				history.Registration = append(history.Registration, reg)
@@ -5900,11 +5932,11 @@ func (s *poolStateBefore) PoolCurrentState(
 	// Replayed rows sit at storedBefore, after every stored row kept above,
 	// and their certificate IDs order them within it.
 	var position uint
-	for _, tx := range s.earlierInBlock {
-		if !tx.IsValid() {
+	for _, body := range s.preceding {
+		if !body.IsValid() {
 			continue
 		}
-		for _, cert := range tx.Certificates() {
+		for _, cert := range body.Certificates() {
 			position++
 			switch c := cert.(type) {
 			case *lcommon.PoolRegistrationCertificate:
@@ -5941,9 +5973,7 @@ func (s *poolStateBefore) PoolCurrentState(
 
 // EpochForSlot returns the stored epoch holding slot.
 func (s *poolStateBefore) EpochForSlot(slot uint64) (uint64, error) {
-	txn := s.db.Transaction(s.ctx, false)
-	defer txn.Release()
-	epoch, err := s.db.GetEpochBySlot(slot, txn)
+	epoch, err := s.db.GetEpochBySlot(slot, s.txn)
 	if err != nil {
 		return 0, err
 	}
