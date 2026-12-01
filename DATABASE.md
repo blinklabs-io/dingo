@@ -5019,9 +5019,10 @@ worker writes datum progress and the
 offset references into retained block bytes. A block's datum rows, last block
 ID/slot/hash, and earliest covered slot commit in one metadata transaction.
 Witness-only and inline datums use the same extraction path as full API
-ingestion. A lineage change or an advancing history-expiry floor clears the
-datum rows and feature progress before the canonical retained range is indexed
-again.
+ingestion. History expiry deletes the expiring block's datum rows and raises
+the earliest covered slot; a lost lineage rewinds the index to the last
+retained common block, and the index is rebuilt from the retained canonical
+range only when no such block remains.
 
 `tx_history_backfill` adds transaction locations for retained pre-anchor
 blocks to the LedgerDB `3` family. Each batch skips hashes already indexed by
@@ -5030,10 +5031,12 @@ closure, and keeps the first occurrence of a hash within the batch. The rows do
 not enter the rollback journal. The version-one progress
 record stores the next block ID, earliest covered slot, completion flag, and
 last block ID/slot/hash. Rows and progress commit in one Badger transaction.
-If that lineage no longer exists, or history expiry advances the retained
-floor, completion is cleared first so reads fail closed, then rows owned by
-the historical fill are removed in bounded batches and rebuilt from the
-retained canonical range. Rows already owned by live ledger application are
+If that lineage no longer exists, the cursor moves back by the security
+parameter; history expiry removes only the expiring block's owned rows and
+raises the earliest covered slot. Only when no covered block remains is
+completion cleared first so reads fail closed, then rows owned by the
+historical fill removed in bounded batches and rebuilt from the retained
+canonical range. Rows already owned by live ledger application are
 preserved. Transaction indexes use the same Dijkstra child-before-parent
 expansion and validity rules as ordinary ledger application.
 

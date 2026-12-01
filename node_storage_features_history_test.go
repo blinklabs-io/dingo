@@ -53,7 +53,7 @@ func newFeatureChain(t *testing.T, count int) *featureChain {
 	datumDB, err := dbtest.NewIndexerDatabase(t, db, dbtest.IndexerOptions{})
 	require.NoError(t, err)
 	bus := event.NewEventBus(nil, logger)
-	t.Cleanup(bus.Stop)
+	t.Cleanup(bus.Close)
 	cm, err := chain.NewManager(t.Context(), db, bus)
 	require.NoError(t, err)
 	set := livesettest.OpenLedgerDB(t, db)
@@ -189,6 +189,9 @@ func TestHistoryExpiryAdvancesFeatureFloorsWithoutReset(t *testing.T) {
 	require.Equal(t, strconv.FormatUint(last.Slot, 10), floor)
 	require.Equal(t, last.Slot, c.worker.datumFloor.Load())
 	require.Equal(t, last.Slot, c.worker.txFloor.Load())
+	// Each raised floor restarts a pass that holds the earlier one.
+	require.Equal(t, uint64(2), c.worker.datumGen.Load())
+	require.Equal(t, uint64(2), c.worker.txGen.Load())
 }
 
 // A reorg removes the block a feature last indexed. The feature resumes from a

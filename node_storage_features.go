@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/api/utxorpc"
+	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
@@ -75,6 +76,7 @@ type storageFeatureBackfill struct {
 	datumWake      chan struct{}
 	txWake         chan struct{}
 	tipSub         event.EventSubscriberId
+	rollbackSub    event.EventSubscriberId
 }
 
 func (n *Node) openStorageFeatureStores(ctx context.Context) error {
@@ -143,6 +145,22 @@ func (n *Node) startStorageFeatureBackfill(ctx context.Context) error {
 	m.tipSub = n.eventBus.SubscribeFunc(ledger.TipEventType, func(event.Event) {
 		m.wake()
 	})
+	// A rollback withdraws readiness at once: the feature still holds the
+	// rolled-back block until its worker rewinds, so it must not answer.
+	m.rollbackSub = n.eventBus.SubscribeFunc(
+		chain.ChainUpdateEventType,
+		func(evt event.Event) {
+			if _, ok := evt.Data.(chain.ChainRollbackEvent); !ok {
+				return
+			}
+			if m.datumEnabled {
+				m.invalidate(plugin.StorageFeatureDatumIndex)
+			}
+			if m.txEnabled {
+				m.invalidate(plugin.StorageFeatureTxHistoryBackfill)
+			}
+		},
+	)
 	n.storageFeatureBackfill.Store(m)
 	if m.datumEnabled {
 		m.wg.Add(1)
@@ -223,6 +241,7 @@ func (m *storageFeatureBackfill) run(
 	defer m.wg.Done()
 	for {
 		var err error
+		generation := m.generation(feature)
 		switch feature {
 		case plugin.StorageFeatureDatumIndex:
 			err = m.backfillDatums(ctx)
@@ -241,10 +260,18 @@ func (m *storageFeatureBackfill) run(
 		default:
 			return
 		}
-		m.publishResult(feature, err)
-		if errors.Is(err, errStorageFeatureBackfillReset) {
+		// Expiry changes the generation after a pass has released
+		// expiryMu; its result then describes a state that no longer
+		// exists, so it is neither published nor kept.
+		if errors.Is(err, errStorageFeatureBackfillReset) ||
+			generation != m.generation(feature) {
+			m.publishResult(feature, errStorageFeatureBackfillReset)
+			if ctx.Err() != nil {
+				return
+			}
 			continue
 		}
+		m.publishResult(feature, err)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			m.node.config.logger.Error(
 				"storage feature backfill failed",
@@ -280,6 +307,29 @@ func (m *storageFeatureBackfill) run(
 		case <-retry.C:
 		}
 	}
+}
+
+// generation returns the feature's current expiry generation.
+func (m *storageFeatureBackfill) generation(
+	feature plugin.StorageFeature,
+) uint64 {
+	switch feature {
+	case plugin.StorageFeatureDatumIndex:
+		return m.datumGen.Load()
+	case plugin.StorageFeatureTxHistoryBackfill:
+		return m.txGen.Load()
+	case plugin.StorageFeatureBark,
+		plugin.StorageFeatureBlockfrost,
+		plugin.StorageFeatureCIP26,
+		plugin.StorageFeatureKupo,
+		plugin.StorageFeatureMCP,
+		plugin.StorageFeatureMesh,
+		plugin.StorageFeatureMidnight,
+		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureUtxorpc:
+	default:
+	}
+	return 0
 }
 
 func (m *storageFeatureBackfill) publishResult(
@@ -466,6 +516,9 @@ func (m *storageFeatureBackfill) expireDatumBlock(
 			return fmt.Errorf("expire datum-index block: %w", err)
 		}
 		m.datumFloor.Store(next)
+		// A pass in flight holds the earlier floor; restarting it reads the
+		// raised one before it writes progress again.
+		m.datumGen.Add(1)
 		return nil
 	}
 	m.datumGen.Add(1)
@@ -506,6 +559,7 @@ func (m *storageFeatureBackfill) expireTxBlock(
 			return fmt.Errorf("expire transaction-history block: %w", err)
 		}
 		m.txFloor.Store(next)
+		m.txGen.Add(1)
 		return nil
 	}
 	m.txGen.Add(1)
@@ -560,10 +614,15 @@ func (n *Node) stopStorageFeatureBackfill(ctx context.Context) error {
 		done := m.stopDone
 		tipSub := m.tipSub
 		m.tipSub = 0
+		rollbackSub := m.rollbackSub
+		m.rollbackSub = 0
 		cancel := m.cancel
 		m.mu.Unlock()
 		if tipSub != 0 {
 			n.eventBus.Unsubscribe(ledger.TipEventType, tipSub)
+		}
+		if rollbackSub != 0 {
+			n.eventBus.Unsubscribe(chain.ChainUpdateEventType, rollbackSub)
 		}
 		if cancel != nil {
 			cancel()
