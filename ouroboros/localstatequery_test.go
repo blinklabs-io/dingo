@@ -91,13 +91,8 @@ func TestLocalstatequeryServerAcquire_PointAheadOfTip_GracefulFailure(
 ) {
 	t.Parallel()
 
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 
 	tipHash := bytes.Repeat([]byte{1}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -137,13 +132,8 @@ func TestLocalstatequeryServerAcquire_PointAheadOfTip_GracefulFailure(
 func TestLocalstatequeryServerAcquire_PointOnChain_Succeeds(t *testing.T) {
 	t.Parallel()
 
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 
 	tipHash := bytes.Repeat([]byte{2}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -196,16 +186,8 @@ func TestLocalstatequeryServerAcquire_UnexpectedError_MappedToPointTooOld(
 ) {
 	t.Parallel()
 
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-		config: OuroborosConfig{
-			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		},
-	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 
 	tipHash := bytes.Repeat([]byte{2}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -265,13 +247,8 @@ func TestLocalstatequeryServerAcquire_PastRetentionFloor_MappedToPointTooOld(
 ) {
 	t.Parallel()
 
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 
 	tipHash := bytes.Repeat([]byte{2}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -354,13 +331,8 @@ func TestLocalstatequeryProtocol_LiveSetHistoryTooOld(t *testing.T) {
 func TestLocalstatequeryServerAcquire_VolatileTip_ClearsPoint(t *testing.T) {
 	t.Parallel()
 
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-	}
 	ls, _ := newTestLedgerStateWithChain(t, 1)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 
 	connID := ouroboros.ConnectionId{}
 	o.localstatequeryAcquiredPoints[connID] = ledger.QueryPoint{Slot: 1}
@@ -403,13 +375,8 @@ func TestLocalstatequeryProtocol_PointAheadOfTip_ConnectionSurvivesAndStaysUsabl
 ) {
 	t.Parallel()
 
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 
 	tipHash := bytes.Repeat([]byte{1}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -499,18 +466,80 @@ func TestLocalstatequeryProtocol_PointAheadOfTip_ConnectionSurvivesAndStaysUsabl
 	require.NoError(t, client.Release())
 }
 
+// newDirectLocalStateQueryTestOuroboros returns a bare Ouroboros over ls for
+// tests that call the LocalStateQuery callbacks directly. A successful
+// Acquire arms the view-lifetime timer (5 minutes by default), and the
+// timer's callback logs through config.Logger. A session the test leaves open
+// keeps that timer running after the test, so in a package run longer than
+// the lifetime it fires and, with no logger, panics the whole test binary. The
+// fixture therefore carries a logger and closes every session at cleanup,
+// registered after the ledger's cleanup so it runs first, before the database
+// closes.
+func newDirectLocalStateQueryTestOuroboros(
+	t *testing.T,
+	ls *ledger.LedgerState,
+) *Ouroboros {
+	t.Helper()
+	o := &Ouroboros{
+		config: OuroborosConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+		localstatequeryAcquiredPoints: make(
+			map[ouroboros.ConnectionId]ledger.QueryPoint,
+		),
+		ledgerState: ls,
+	}
+	t.Cleanup(o.closeLocalStateQuerySessions)
+	return o
+}
+
+// TestLocalstatequeryDirectTestOuroborosSurvivesViewExpiry checks the fixture
+// above against the expiry timer a successful Acquire arms: the timer's
+// callback must be able to log, and no timer may outlive the test. A bare
+// &Ouroboros{} failed both, and a package run past the 5 minute lifetime
+// panicked in expireLocalStateQuerySession on a nil logger.
+func TestLocalstatequeryDirectTestOuroborosSurvivesViewExpiry(t *testing.T) {
+	t.Parallel()
+	connID := ouroboros.ConnectionId{}
+	var o *Ouroboros
+	var session *localstatequerySession
+	if !t.Run("acquire", func(t *testing.T) {
+		ls, _ := newTestLedgerStateWithChain(t, 1)
+		o = newDirectLocalStateQueryTestOuroboros(t, ls)
+		require.NoError(t, o.localstatequeryServerAcquire(
+			olocalstatequery.CallbackContext{ConnectionId: connID},
+			olocalstatequery.AcquireVolatileTip{},
+			false,
+		))
+		o.localstatequeryAcquireMutex.Lock()
+		session = o.localstatequerySessions[connID]
+		o.localstatequeryAcquireMutex.Unlock()
+		require.NotNil(t, session, "Acquire must record a session")
+		require.NotNil(t, session.expiry, "Acquire must arm the expiry timer")
+		// What the timer runs when the lifetime passes.
+		require.NotPanics(t, func() {
+			o.expireLocalStateQuerySession(connID, session)
+		}, "the expiry callback must be able to log")
+	}) {
+		return
+	}
+	o.localstatequeryAcquireMutex.Lock()
+	remaining := len(o.localstatequerySessions)
+	o.localstatequeryAcquireMutex.Unlock()
+	require.Zero(t, remaining, "the fixture must close its sessions at cleanup")
+	require.False(t, session.expiry.Stop(),
+		"the expiry timer must be stopped before the test ends, not left to "+
+			"fire later in the package run",
+	)
+}
+
 // newPinTestOuroboros returns an Ouroboros whose ledger accepts a specific
 // point at slot 2, the same fixture as
 // TestLocalstatequeryServerAcquire_PointOnChain_Succeeds.
 func newPinTestOuroboros(t *testing.T) (*Ouroboros, ocommon.Point) {
 	t.Helper()
-	o := &Ouroboros{
-		localstatequeryAcquiredPoints: make(
-			map[ouroboros.ConnectionId]ledger.QueryPoint,
-		),
-	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
-	o.ledgerState = ls
+	o := newDirectLocalStateQueryTestOuroboros(t, ls)
 	tipHash := bytes.Repeat([]byte{2}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
 		Point: ocommon.NewPoint(2, tipHash),
@@ -522,7 +551,6 @@ func newPinTestOuroboros(t *testing.T) (*Ouroboros, ocommon.Point) {
 	// GetAccountState needs a network_state row at or before the acquired
 	// slot; genesis sync writes this slot-0 baseline on a real node.
 	require.NoError(t, testLedgerState(t, o).LedgerDB().SetNetworkState(0, 0, 0, nil))
-	o.config.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	return o, ocommon.NewPoint(2, tipHash)
 }
 
