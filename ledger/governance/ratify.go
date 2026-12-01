@@ -395,7 +395,7 @@ func parameterChangeDRepGroups(
 		if a == nil {
 			return allDRepParameterGroups
 		}
-		update = conwayFieldsFromDijkstraUpdate(&a.ParamUpdate)
+		update = ConwayFieldsFromDijkstraUpdate(&a.ParamUpdate)
 		if a.ParamUpdate.MaxRefScriptSizePerBlock != nil ||
 			a.ParamUpdate.MaxRefScriptSizePerTx != nil ||
 			a.ParamUpdate.RefScriptCostStride != nil ||
@@ -445,7 +445,10 @@ func parameterChangeDRepGroups(
 	return groups
 }
 
-func conwayFieldsFromDijkstraUpdate(
+// ConwayFieldsFromDijkstraUpdate returns the parameters of a Dijkstra update
+// that Conway also defines. Dijkstra keeps their keys and types, so the
+// result is a Conway update; the parameters only Dijkstra defines are dropped.
+func ConwayFieldsFromDijkstraUpdate(
 	update *gdijkstra.DijkstraProtocolParameterUpdate,
 ) *conway.ConwayProtocolParameterUpdate {
 	return &conway.ConwayProtocolParameterUpdate{

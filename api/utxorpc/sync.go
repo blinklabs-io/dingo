@@ -22,6 +22,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
@@ -32,6 +33,25 @@ import (
 type syncServiceServer struct {
 	syncconnect.UnimplementedSyncServiceHandler
 	utxorpc *Utxorpc
+}
+
+// blockRefHashError rejects a block reference whose hash is not a block
+// header hash. Origin, slot 0 with no hash, names no block to fetch but is a
+// point to read or follow the chain from, so allowOrigin admits it.
+func blockRefHashError(slot uint64, hash []byte, allowOrigin bool) error {
+	if len(hash) == lcommon.Blake2b256Size ||
+		(allowOrigin && slot == 0 && len(hash) == 0) {
+		return nil
+	}
+	return connect.NewError(
+		connect.CodeInvalidArgument,
+		fmt.Errorf(
+			"block ref at slot %d has a %d-byte hash, want %d",
+			slot,
+			len(hash),
+			lcommon.Blake2b256Size,
+		),
+	)
 }
 
 // FetchBlock
@@ -70,6 +90,11 @@ func (s *syncServiceServer) FetchBlock(
 	var points []ocommon.Point
 	if len(ref) > 0 {
 		for _, blockRef := range ref {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), false,
+			); err != nil {
+				return nil, err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -93,6 +118,12 @@ func (s *syncServiceServer) FetchBlock(
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, readStateContextError(ctxErr)
+			}
+			if errors.Is(err, models.ErrBlockNotFound) {
+				return nil, connect.NewError(
+					connect.CodeNotFound,
+					fmt.Errorf("block not found at slot %d", point.Slot),
+				)
 			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
@@ -155,6 +186,11 @@ func (s *syncServiceServer) DumpHistory(
 	var startPoint ocommon.Point
 	inclusive := true
 	if startToken != nil {
+		if err := blockRefHashError(
+			startToken.GetSlot(), startToken.GetHash(), true,
+		); err != nil {
+			return nil, err
+		}
 		startPoint = ocommon.NewPoint(
 			startToken.GetSlot(),
 			startToken.GetHash(),
@@ -231,6 +267,11 @@ func (s *syncServiceServer) FollowTip(
 	var points []ocommon.Point
 	if len(intersect) > 0 {
 		for _, blockRef := range intersect {
+			if err := blockRefHashError(
+				blockRef.GetSlot(), blockRef.GetHash(), true,
+			); err != nil {
+				return err
+			}
 			blockIdx := blockRef.GetSlot()
 			blockHash := blockRef.GetHash()
 			slot := blockIdx
@@ -252,10 +293,10 @@ func (s *syncServiceServer) FollowTip(
 		return s.utxorpc.historyExpiredError(err)
 	}
 	if point == nil {
-		s.utxorpc.config.Logger.Error(
-			"nil point returned",
+		return connect.NewError(
+			connect.CodeNotFound,
+			errors.New("no intersection found"),
 		)
-		return errors.New("nil point returned")
 	}
 
 	// Create our chain iterator
@@ -273,6 +314,23 @@ func (s *syncServiceServer) FollowTip(
 	}
 
 	defer chainIter.Cancel()
+
+	// Open with a reset to the point the stream follows from: a client that
+	// offered several intersect candidates cannot otherwise tell which one
+	// matched, and one that offered none learns the tip it starts at.
+	resetResp, err := s.followTipResponse(
+		&chain.ChainIteratorResult{Point: *point, Rollback: true},
+		s.utxorpc.config.LedgerState.PrimaryChainTip(),
+	)
+	if err != nil {
+		return s.utxorpc.historyExpiredError(err)
+	}
+	if err := stream.Send(resetResp); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
 
 	peerAddr := req.Peer().Addr
 	var releaseReplay func()
@@ -376,17 +434,20 @@ func (s *syncServiceServer) followTipResponse(
 		// Handle rollback-to-origin (genesis) separately
 		// Origin point has slot=0 and empty hash, no block to fetch
 		if next.Point.Slot > 0 || len(next.Point.Hash) > 0 {
-			rollbackBlock, err := s.utxorpc.config.LedgerState.GetBlock(
+			// The reset names a point, not a block, so its height comes
+			// from retained metadata: the opening reset can name an
+			// intersect whose body has expired while later blocks remain.
+			number, err := s.utxorpc.config.LedgerState.BlockNumberAtPoint(
 				next.Point,
 			)
 			if err != nil {
 				s.utxorpc.config.Logger.Error(
-					"failed to get rollback block",
+					"failed to get reset block number",
 					"error", err,
 				)
 				return nil, err
 			}
-			height = rollbackBlock.Number
+			height = number
 			// Convert slot to timestamp (milliseconds)
 			slotTime, err := s.utxorpc.config.LedgerState.SlotToTime(
 				next.Point.Slot,

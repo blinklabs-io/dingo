@@ -206,7 +206,7 @@ FROM asset_identity`,
 	require.Contains(t, strings.ToUpper(definition), "WITHOUT ROWID")
 	var indexSQL string
 	require.NoError(t, db.QueryRow(
-		`SELECT sql FROM sqlite_master WHERE name = 'idx_asset_holding_asset_id'`,
+		`SELECT sql FROM sqlite_master WHERE name = 'idx_asset_holding_asset_deleted'`,
 	).Scan(&indexSQL))
 	require.Contains(t, indexSQL, "asset_holding")
 }
@@ -438,9 +438,10 @@ SET phase = 'expand', dirty = 1, completed_at = NULL WHERE version = ?`,
 
 // TestAssetIdentityHoldingsBuildsIndexesWithDeferredMarkerPending migrates a
 // database whose deferred-index marker is pending, as an interrupted bulk load
-// leaves it, and requires the new holdings index to exist at once: the
-// migration builds it in its own expand phase and never leaves it for the
-// deferred rebuild.
+// leaves it, and requires a holdings index by asset to exist at once: the
+// migration builds one in its own expand phase, and asset-holding-deleted-slot
+// replaces it in its contract phase, neither leaving it for the deferred
+// rebuild.
 func TestAssetIdentityHoldingsBuildsIndexesWithDeferredMarkerPending(
 	t *testing.T,
 ) {
@@ -462,7 +463,7 @@ func TestAssetIdentityHoldingsBuildsIndexesWithDeferredMarkerPending(
 	var count int
 	require.NoError(t, db.QueryRow(`
 SELECT COUNT(*) FROM sqlite_master
-WHERE type = 'index' AND name = 'idx_asset_holding_asset_id'`).Scan(&count))
+WHERE type = 'index' AND name = 'idx_asset_holding_asset_deleted'`).Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, db.QueryRow(
 		`SELECT COUNT(*) FROM sync_state WHERE sync_key = ?`,

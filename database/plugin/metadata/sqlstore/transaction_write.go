@@ -260,7 +260,7 @@ UPDATE utxo
 SET deleted_slot = ?, spent_at_tx_id = ?
 WHERE ` + refEq + `
   AND deleted_slot = 0 AND spent_at_tx_id IS NULL
-RETURNING ` + utxoConsumedHash + `, output_idx, credential_tag, staking_key, amount`
+RETURNING ` + utxoConsumedHash + `, output_idx, credential_tag, staking_key, amount, id`
 
 // insertUtxoBatchQuery is the SQLite batched insert of rowCount outputs, one
 // of the sizes in sqliteRefs.
@@ -296,9 +296,10 @@ func consumeUtxosBatchQuery(rowCount int, returnStake bool) string {
 func scanConsumedUtxoRows(
 	rows *sql.Rows,
 	returnStake bool,
-) (map[string]struct{}, []stakeCredentialDelta, error) {
+) (map[string]struct{}, []stakeCredentialDelta, []int64, error) {
 	updated := make(map[string]struct{})
 	var deltas []stakeCredentialDelta
+	var ids []int64
 	for rows.Next() {
 		var (
 			txID      []byte
@@ -306,37 +307,39 @@ func scanConsumedUtxoRows(
 			tag       int64
 			key       []byte
 			amount    sql.NullString
+			id        int64
 		)
 		if returnStake {
 			if err := rows.Scan(
-				&txID, &outputIdx, &tag, &key, &amount,
+				&txID, &outputIdx, &tag, &key, &amount, &id,
 			); err != nil {
 				_ = rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
+			ids = append(ids, id)
 			delta, ok, err := consumedUtxoStakeDelta(tag, key, amount)
 			if err != nil {
 				_ = rows.Close()
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if ok {
 				deltas = append(deltas, delta)
 			}
 		} else if err := rows.Scan(&txID, &outputIdx); err != nil {
 			_ = rows.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		updated[utxoIdentityKey(txID, outputIdx)] = struct{}{}
 	}
 	rowsErr := rows.Err()
 	closeErr := rows.Close()
 	if rowsErr != nil {
-		return nil, nil, rowsErr
+		return nil, nil, nil, rowsErr
 	}
 	if closeErr != nil {
-		return nil, nil, closeErr
+		return nil, nil, nil, closeErr
 	}
-	return updated, deltas, nil
+	return updated, deltas, ids, nil
 }
 
 func utxoIdentityKey(txID []byte, outputIdx uint32) string {
@@ -1507,6 +1510,9 @@ func (s *Store) setTransactionWithAccumulator(
 				end := min(start+utxoSpendBatchSize, len(uniqueConsumed))
 				batch := uniqueConsumed[start:end]
 				updated := make(map[string]struct{}, len(batch))
+				// spentIDs collects the rows this batch spent by id, whose
+				// holdings take the new deleted_slot below.
+				var spentIDs []int64
 				// Outputs this store inserted are spent by row id; the rest,
 				// and any cached row the update did not find live, go by
 				// reference below.
@@ -1518,6 +1524,9 @@ func (s *Store) setTransactionWithAccumulator(
 					)
 					if err != nil {
 						return err
+					}
+					for key := range cachedUpdated {
+						spentIDs = append(spentIDs, cached[key].id)
 					}
 					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
 					rest := make([]models.UtxoId, 0, len(batch))
@@ -1539,7 +1548,7 @@ func (s *Store) setTransactionWithAccumulator(
 					if err != nil {
 						return err
 					}
-					updatedRows, deltas, scanErr := scanConsumedUtxoRows(
+					updatedRows, deltas, ids, scanErr := scanConsumedUtxoRows(
 						rows,
 						true,
 					)
@@ -1547,6 +1556,7 @@ func (s *Store) setTransactionWithAccumulator(
 						return scanErr
 					}
 					updated = updatedRows
+					spentIDs = append(spentIDs, ids...)
 					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
 				} else if s.dialect.Name() == "sqlite" && len(batch) == 1 {
 					rows, err := s.queryRowsCached(
@@ -1559,13 +1569,14 @@ func (s *Store) setTransactionWithAccumulator(
 					if err != nil {
 						return err
 					}
-					updatedRows, deltas, scanErr := scanConsumedUtxoRows(
+					updatedRows, deltas, ids, scanErr := scanConsumedUtxoRows(
 						rows, true,
 					)
 					if scanErr != nil {
 						return scanErr
 					}
 					updated = updatedRows
+					spentIDs = append(spentIDs, ids...)
 					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
 				} else {
 					for _, ref := range batch {
@@ -1582,8 +1593,18 @@ func (s *Store) setTransactionWithAccumulator(
 						}
 						if affected > 0 {
 							updated[utxoIdentityKey(ref.Hash, ref.Idx)] = struct{}{}
+							if err := s.syncAssetHoldingsByRef(
+								ctx, db, ref.Hash, ref.Idx,
+							); err != nil {
+								return err
+							}
 						}
 					}
+				}
+				if err := s.syncAssetHoldingsByIDs(
+					ctx, db, spentIDs,
+				); err != nil {
+					return err
 				}
 
 				for _, utxoID := range batch {
@@ -1978,6 +1999,13 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 						"scan affected stake credentials for rollback: %w",
 						err,
 					)
+				}
+				if err := s.clearAssetHoldingsSpentWhere(
+					ctx, db,
+					"u.spent_at_tx_id IN ("+bindPlaceholders(len(idArgs))+")",
+					idArgs...,
+				); err != nil {
+					return err
 				}
 				if _, err := db.ExecContext(ctx, `
 UPDATE utxo SET spent_at_tx_id = NULL, deleted_slot = 0

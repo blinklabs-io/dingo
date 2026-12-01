@@ -200,9 +200,9 @@ var Manifest = []Index{
 		Notes:   "Block transaction grouping in block order", Critical: true,
 	},
 	{
-		Name: "idx_asset_holding_asset_id", Table: "asset_holding",
-		Columns: []string{"asset_id"},
-		Notes:   "Holders and UTxOs of one asset", Critical: true,
+		Name: "idx_asset_holding_asset_deleted", Table: "asset_holding",
+		Columns: []string{"asset_id", "deleted_slot", "utxo_id"},
+		Notes:   "Live holders and history of one asset", Critical: true,
 	},
 	{
 		Name: "idx_pool_opcert_sequence_pool_sequence", Table: "pool_opcert_sequence",

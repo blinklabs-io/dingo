@@ -1009,7 +1009,8 @@ and `idx_asset_utxo_id`, never drops a source that was not fully copied.
 - Rows that land on one `(utxo, policy, name)` (a `NULL` name and an empty name
   of one asset on one output) merge when their amount text is identical, and
   fail the migration when it differs.
-- The migration builds `idx_asset_holding_asset_id` itself and never drops it.
+- The migration builds `idx_asset_holding_asset_id` itself and never drops it
+  (migration `asset-holding-deleted-slot` later replaces it).
   A pending `metadata_indexes_pending` marker left by an interrupted bulk load
   does not change that; `idx_asset_policy_id` leaves the manifest because its
   table is dropped.
@@ -1043,8 +1044,9 @@ with a deadlock that only a retry of the whole transaction recovers from. The
 node runs one metadata writer.
 
 Every hot asset read resolves the asset through the `asset_identity` unique
-key and reads its holdings through `idx_asset_holding_asset_id` or the
-`(utxo_id, asset_id)` primary key; `TestAssetReadsNeverScanAssetTables` fails
+key and reads its holdings through `idx_asset_holding_asset_id` (since
+migration `asset-holding-deleted-slot`, `idx_asset_holding_asset_deleted`) or
+the `(utxo_id, asset_id)` primary key; `TestAssetReadsNeverScanAssetTables` fails
 on a plan step that scans either table.
 `TestAssetHoldingInsertsDirtyFewPages` compares WAL frames per commit against
 a table shaped like the legacy `asset` table over the same rows.
@@ -5567,7 +5569,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `utxo_pointer` | `utxo_id`, `ptr_slot`, `ptr_tx_index`, `ptr_cert_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_pointer_target` (`ptr_slot`, `ptr_tx_index`, `ptr_cert_index`) | One row per output at a pointer address (address types 4 and 5). Such an address names the position of a stake registration certificate -- `(slot, transaction index in block, certificate index in transaction)` -- instead of carrying a stake credential, so the `utxo` row has no `staking_key` and the position is recorded here. The credential is resolved when stake is computed, not at write time, because it is a function of the certificate history at the slot being evaluated: a pointer may name a position no certificate occupies yet, de-registration removes the reference permanently, and Conway stops counting pointer stake altogether. The cascade is how rollback reaches these rows. Nothing validates an address's pointer payload, so a component above `int64` is dropped rather than stored or raised: no certificate can occupy such a position, and failing the write would stall ingestion of a block the network accepted. |
 | `utxo_reference_script` | `utxo_id`, `script_hash` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_script_hash` (`script_hash`) | API-mode index of the script an output carries as a reference script, written when the output is created from its decoded `script_ref`, and when it is imported from a ledger-state snapshot, recovered as a consumed input, or created through `CreateUtxo`. The script is a property of the output, so re-applying it overwrites the row. Spent outputs keep their row; listings join `utxo` and keep `deleted_slot = 0`. The cascade is how rollback reaches these rows. Outputs created before migration `v45` have no row. |
 | `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)` | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
-| `asset_holding` | `utxo_id`, `asset_id`, `amount` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_id` (`asset_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. `idx_asset_holding_asset_id` serves holders, quantity and UTxO lookups by asset and is a critical deferred index. Use `utxo.deleted_slot = 0` for live balances. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
+| `asset_holding` | `utxo_id`, `asset_id`, `amount`, `deleted_slot` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_deleted` (`asset_id`, `deleted_slot`, `utxo_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; `deleted_slot` is a copy of the output's `utxo.deleted_slot` (nullable, default 0), so `deleted_slot = 0` selects the live holdings without reading `utxo`. Every writer keeps the copy equal to its output's value (see [Asset holding spend state](#asset-holding-spend-state)). `idx_asset_holding_asset_deleted` serves live holders, quantities and UTxO lookups by asset as the range `(asset_id, 0)`, and full-history reads by `asset_id` alone; it is a critical deferred index. Use `asset_holding.deleted_slot = 0` for live balances. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
 | `asset_mint_burn` | `id`, `tx_hash`, `policy_id`, `name`, `fingerprint`, `slot`, `quantity`, `tx_index` | PK `id`; unique `(tx_hash, policy_id, name)` (`idx_asset_mint_burn_unique`); composite `(policy_id, name, slot)` (`idx_asset_mint_burn_lookup`); indexes `fingerprint`, `slot` | API-mode-only mint/burn history: one row per `(transaction, asset)` for every tx that mints or burns the asset. Populated from `tx.AssetMint()` during indexing; `quantity` is a signed decimal string (negative for burns). Unlike `asset_holding` (holdings of retained outputs), this preserves full history so Blockfrost `/assets/{asset}` can derive `initial_mint_tx_hash` (earliest event by `(slot, tx_index, id)`) and `mint_or_burn_count` (row count). The unique key makes re-applying a transaction after a rollback idempotent. The lookup and slot indexes are deferred during bulk import and restored before API or rollback traffic; the fingerprint index is rebuilt by background maintenance. Rows with `slot > rollback_slot` are deleted alongside `transaction` on rollback. |
 | `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `payment_key`, `transaction_id`, `slot`; composite `(credential_tag, staking_key, slot, tx_index, payment_key)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The composite index supports credential-scoped pagination and its leading columns cover simple credential lookups. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
 | `transaction_metadata_label` | `id`, `transaction_id`, `label`, `slot`, `cbor_value`, `json_value` | PK `id`; unique `(transaction_id, label)`; indexes `label`, `slot`, `idx_transaction_metadata_label_label_slot` `(label, slot, transaction_id)` (schema version 58) | API-mode per-label metadata index. Join to `transaction.id`. `GetTransactionsByMetadataLabel` drives from the label rows through the `(label, slot, transaction_id)` index and joins `transaction` and `applied_transaction`, so a page reads its first rows in slot order and sorts only ties within a slot (by `block_index`, `id`) instead of every transaction carrying the label. `cbor_value` is the `DOFF` offset of the label's value CBOR in the transaction's block; no query reads it. A label row's `slot` equals its transaction's `slot`. The label, slot and label-slot indexes are deferred during bulk import and restored before API or rollback traffic; the unique key remains for idempotent inserts. |
@@ -6516,6 +6518,51 @@ native SQL keeps the backfill the registry assigns it.
 engines, `TestUtxoCreatedPositionFollowsProducerApplication` and
 `TestUtxoCreatedPositionFollowsApplicationWithoutOutputs` the writers and
 `TestUtxoHistoryReadsCreationPositionIndex` the history read's plans.
+
+Migration `asset-holding-deleted-slot` (identifier derived from its name, after
+`utxo-created-position`, declared in `migration-manifests/`) adds
+`asset_holding.deleted_slot` (nullable, default 0, so every existing holding
+starts live). A resumable backfill reads `asset_holding` in `utxo_id` ranges
+of 50,000 rows and copies `utxo.deleted_slot` onto the holdings of outputs
+whose value is not 0, committing each range with its cursor (the last
+`utxo_id`). The contract phase creates `idx_asset_holding_asset_deleted`
+(`asset_id`, `deleted_slot`, `utxo_id`) and drops `idx_asset_holding_asset_id`,
+which it replaces; on MySQL the drop is translated to `DROP INDEX ... ON
+asset_holding`, the new index's `asset_id` prefix serving the foreign key.
+The SQL is the translated SQLite form on every engine, so the backfill runs on
+all three. The deferred-index manifest names the new index. While a bulk load's
+`metadata_indexes_pending` marker is set the contract phase still builds it,
+once. `TestAssetHoldingDeletedSlotBackfillCopiesSpendState` pins the backfill
+and the index.
+
+#### Asset holding spend state
+
+`asset_holding.deleted_slot` equals the owning `utxo.deleted_slot` at every
+commit. Live asset reads trust it and do not read the holder's `utxo` row, so a
+holding whose copy disagrees is reported live or hidden. In API storage mode
+every writer of `utxo.deleted_slot` keeps it, in the same transaction:
+
+| Writer | Mirror |
+| --- | --- |
+| Block apply on SQLite: `ConsumeUtxoReturningStake`, `ConsumeUtxosBatchReturningStake` and the spend cache's `ConsumeUtxosByID` | The spends return the row ids; one `SyncAssetHoldingsByID` per spend batch copies `deleted_slot` from `utxo` |
+| Block apply on PostgreSQL and MySQL: `ConsumeUtxo` | `SyncAssetHoldingsByRef` per input the update spent |
+| Batched historical replay overlay: `BatchOverlayMarkSpent` | `SyncAssetHoldingsByID` over the marked row ids |
+| `SetUtxoDeletedAtSlot`, and the stale-spend clear of a re-imported live output | `SyncAssetHoldingsByRef` |
+| `MarkUtxosDeletedAtSlot` | `SyncAssetHoldingsByID` over the row ids it marked |
+| `SetUtxosNotDeletedAfterSlot`, `DeleteTransactionsAfterSlot` (spends undone) | Before the `utxo` update, holdings of the outputs it will restore are set to 0, selected through `utxo` (on MySQL with an `UPDATE ... JOIN`) |
+| `DeleteUtxosAfterSlot`, genesis removal | Holdings are deleted by the `ON DELETE CASCADE` |
+| Every holding insert (`InsertAssetHolding`, `InsertAssetHoldingBatch`) | Reads `deleted_slot` from the output's `utxo` row, which an import of spent outputs or a provenance repair may have written spent |
+
+Core storage mode writes no holdings and skips these statements. The holdings
+of an output created and spent inside one batch overlay are never written, as
+before. `TestAssetHoldingSpendStateFollowsUtxo` checks the invariant after each
+writer. The copy costs one primary-key update per spent input, and a spend moves
+the holding's entry within `idx_asset_holding_asset_deleted` instead of leaving
+it in place; outputs without assets update no row. The index is in the
+deferred-index manifest, so a far-behind IndexerDB replay that has dropped the
+manifest pays only the primary-key update. The spend copies find their rows
+by primary key or by the `(tx_id, output_idx)` unique key, neither of which is
+deferred.
 
 #### Mithril API reward-live-stake finalization
 
@@ -9179,13 +9226,13 @@ SELECT SUM(CAST(amount AS DECIMAL(65, 0))) FROM utxo WHERE deleted_slot = 0;
 -- Live UTxOs containing a policy/name pair
 SELECT u.*
 FROM utxo u
-WHERE u.deleted_slot = 0
-  AND u.id IN (
+WHERE u.id IN (
     SELECT h.utxo_id
     FROM asset_identity i
     JOIN asset_holding h ON h.asset_id = i.id
     WHERE i.policy_id = decode($1, 'hex')
       AND i.name = decode($2, 'hex')
+      AND h.deleted_slot = 0
   );
 ```
 
@@ -9194,11 +9241,10 @@ WHERE u.deleted_slot = 0
 SELECT COALESCE(SUM(CAST(h.amount AS DECIMAL(20, 0))), 0) AS quantity
 FROM asset_identity i
 JOIN asset_holding h ON h.asset_id = i.id
-JOIN utxo u ON u.id = h.utxo_id
 WHERE i.policy_id = decode($1, 'hex')
   AND i.name = decode($2, 'hex')
-  AND h.amount IS NOT NULL
-  AND u.deleted_slot = 0;
+  AND h.deleted_slot = 0
+  AND h.amount IS NOT NULL;
 ```
 
 `GetAssetQuantityByPolicyAndName` runs this as one aggregate row, so the sum
@@ -9208,14 +9254,17 @@ sum `DECIMAL(20, 0)` and the store rejects a total past 64 bits). The holdings
 are all read, with no holding cap. The scan runs under the caller's
 transaction context and stops when that context ends.
 
-On SQLite these reads, and the `GetAssetHolders` statements, write the
-liveness test as `+u.deleted_slot = 0`. `deleted_slot = 0` matches nearly every
-row, yet with no planner statistics, or with the bounded statistics the store
-gathers, SQLite ranks `idx_utxo_deleted_payment_script (deleted_slot=?)` above
-the asset's holdings and probes `asset_holding` once per live output, so one
-asset's lookup costs the whole live UTxO set. The unary plus keeps that index
-out of the plan: the asset's identity row and its holdings drive, and `utxo` is
-reached by primary key. Other backends keep the plain predicate.
+These reads, and the `GetAssetHolders` statements, test liveness on the
+holding's own `deleted_slot` (see
+[Asset holding spend state](#asset-holding-spend-state)): the asset's live
+holdings are the range `(asset_id, 0)` of `idx_asset_holding_asset_deleted`, so
+an asset that moves often costs its live holders, not every output that ever
+held it. The quantity and holder statements read no `utxo` row; the holder
+statements join `utxo_address` by the holding's `utxo_id`. With no `utxo`
+predicate in them, `idx_utxo_deleted_payment_script (deleted_slot=?)` cannot
+drive them. `TestLiveAssetReadsSeekLiveHoldings` pins these plans with and
+without planner statistics, and `TestLiveAssetReadsAnswerLiveHolders` their
+results.
 
 `GetAssetQuantitiesByPolicyAndName` (the Blockfrost `/assets` and
 `/assets/policy/{policy_id}` page quantities) totals a whole page of assets
@@ -9374,16 +9423,16 @@ pattern never needs exact-address filtering.
 
 `UtxoWithOrderingQuery.FilterByAsset` combined with `MatchAllAddresses` has no
 address to narrow the live set, so both queries resolve the asset through
-`asset_identity` (`(policy_id, name)` unique key), read its holdings through
-`idx_asset_holding_asset_id`, and look the live UTxOs up by primary key; on SQLite
-the statement hides `idx_utxo_deleted_payment_script` from the planner so the
-holdings drive. Probing the holdings once per live UTxO instead costs the
-same however few UTxOs hold the policy. The cost of the asset-first form scales
-with the currently retained holdings under the policy; spent UTxO rows are
-removed during pruning. A policy with many retained holdings relative to its
-live UTxOs can still read more than a live scan would. With an address filter
-the asset filter remains a per-row `EXISTS` over
-the already narrowed set.
+`asset_identity` (`(policy_id, name)` unique key), read its live holdings
+(`h.deleted_slot = 0`) through `idx_asset_holding_asset_deleted`, and look the
+UTxOs up by primary key; on SQLite the statement hides
+`idx_utxo_deleted_payment_script` from the planner so the holdings drive.
+Probing the holdings once per live UTxO instead costs the same however few
+UTxOs hold the policy. Spent outputs keep their `utxo` and `asset_holding`
+rows (pruning does not remove them), so testing liveness on `utxo` would read
+every output that ever held the asset; the holding's copy of `deleted_slot`
+keeps the cost at the live holders. With an address filter the asset filter
+remains a per-row `EXISTS` over the already narrowed set.
 
 `AddressUTXOs` (exact address) pages through the API-mode `utxo_address`
 index once its startup backfill has completed: `UtxoRefsByIndexedAddressPage`

@@ -520,7 +520,8 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 				epochStartSlot:        snapshot.currentEpochStartSlot,
 				preverifiedSignatures: signatures[tx.LeiosHash()],
 			}).pinCommitteeState(snapshot.currentEpoch, pp).
-				pinSyntheticV2CostModel(synthetic)
+				pinSyntheticV2CostModel(synthetic).
+				sharePoolHistory()
 			err = validationEra.ValidateTxFunc(
 				tx,
 				referenceSlot,
