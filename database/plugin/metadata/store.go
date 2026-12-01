@@ -3626,13 +3626,6 @@ type UtxoSpendStateReader interface {
 	GetUtxoSpendState([]byte, uint32, types.Txn) (*models.UtxoSpendState, error)
 }
 
-// BackfillInputPrefetcher optionally warms metadata pages for the consumed
-// inputs of upcoming historical blocks. The operation is advisory only: it
-// must not mutate state or change the result of the ordered backfill writer.
-type BackfillInputPrefetcher interface {
-	PrefetchBackfillInputs(context.Context, []models.UtxoId) error
-}
-
 // LeiosClosureUtxoOverlay optionally batches plain certified-closure UTxO
 // writes in API mode while retaining spent rows and their address history.
 // Eligibility is established without mutations in the caller's transaction;

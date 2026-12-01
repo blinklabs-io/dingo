@@ -5639,17 +5639,6 @@ dialects write one row per statement. UTxO spends and certificate rows stay
 per statement: a later transaction in the same window reads them for
 double-spend detection, live-stake deltas, and certificate state.
 
-File-backed SQLite backfill reads and decodes one block ahead of the ordered
-writer. Before that block enters the write path, its distinct consumed UTxO
-references are divided across the metadata read pool and read through
-independent snapshots. The results are discarded: the write transaction still
-performs every authoritative lookup and mutation in canonical block and
-transaction order. The read-ahead only warms the transaction and UTxO pages
-while the preceding block is being written, raises disk queue depth when those
-pages have fallen out of cache, and holds at most one decoded block in the
-handoff buffer. In-memory SQLite and other metadata providers keep the ordered
-path without this prefetch.
-
 Indexes used by per-transaction cleanup remain resident during import.
 The IndexerDB writer rebuilds the whole manifest before the IndexerDB serves
 traffic, including the mint/burn fingerprint, datum-slot, certificate-query,
@@ -11116,10 +11105,11 @@ LIMIT 50;
 ```
 # Historical replay withdrawals
 
-The IndexerDB writer replays historical withdrawal transactions. Its
-transaction-ingest option records the withdrawal history without applying the
-live-path balance-sufficiency check; normal ledger ingestion retains that
-validation.
+The IndexerDB writer replays historical withdrawal transactions with
+`DebitWithdrawals` enabled, so a replayed withdrawal debits `account.reward`
+and one above the balance fails with `ErrRewardWithdrawalExceedsBalance`, as on
+the live path. Only an ingest without `DebitWithdrawals` records the withdrawal
+without debiting or checking the balance.
 
 # Spent UTxO rows and rollback
 
