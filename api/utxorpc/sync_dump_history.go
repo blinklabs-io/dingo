@@ -52,6 +52,7 @@ func effectiveDumpHistoryMaxItems(requested, defaultItems uint32) uint32 {
 // a first block larger than maxBytes is still returned: the continuation token
 // must advance.
 func collectDumpHistoryPage(
+	version wireVersion,
 	ctx context.Context,
 	iter dumpHistoryIterator,
 	maxItems uint32,
@@ -80,7 +81,7 @@ func collectDumpHistoryPage(
 		if next.Rollback {
 			continue
 		}
-		acb, err := anyChainBlockFromModel(next.Block)
+		acb, err := anyChainBlockFromModel(version, next.Block)
 		if err != nil {
 			return nil, nil, false, err
 		}

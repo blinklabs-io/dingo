@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -381,33 +382,54 @@ func (u *Utxorpc) newServeMux() *http.ServeMux {
 		&watchServiceServer{utxorpc: u},
 		compress1KB,
 	)
-	// v1beta uses the same wire-compatible messages as v1alpha, but with
-	// versioned protobuf descriptors. Reuse the handlers after rewriting only
-	// the service path so both API versions can share this listener. This also
-	// preserves streaming behavior without duplicating every service method.
+	// v1beta shares the method implementations: its handlers are built from
+	// the same service structs, selecting v1beta-only fields, and encode
+	// responses through betaCodec (see beta_encoding.go). The request path is
+	// rewritten to the v1alpha service path so all protocols and streaming
+	// behavior are served by one implementation.
+	betaCompress1KB := connect.WithOptions(append(
+		slices.Clone(handlerOpts),
+		betaCodecOptions()...,
+	)...)
+	_, betaQueryAlphaHandler := queryconnect.NewQueryServiceHandler(
+		&queryServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaQueryPath := "/" + betaqueryconnect.QueryServiceName + "/"
 	betaQueryHandler := betaVersionedQueryHandler(
 		u,
 		queryPath,
-		queryHandler,
+		betaQueryAlphaHandler,
 		betaQueryPath,
 		compress1KB,
 	)
+	_, betaSubmitAlphaHandler := submitconnect.NewSubmitServiceHandler(
+		&submitServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaSubmitPath := "/" + betasubmitconnect.SubmitServiceName + "/"
 	betaSubmitHandler := rewriteVersionHandler(
-		submitHandler,
+		betaSubmitAlphaHandler,
 		betaSubmitPath,
 		submitPath,
 	)
+	_, betaSyncAlphaHandler := syncconnect.NewSyncServiceHandler(
+		&syncServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaSyncPath := "/" + betasyncconnect.SyncServiceName + "/"
 	betaSyncHandler := rewriteVersionHandler(
-		syncHandler,
+		betaSyncAlphaHandler,
 		betaSyncPath,
 		syncPath,
 	)
+	_, betaWatchAlphaHandler := watchconnect.NewWatchServiceHandler(
+		&watchServiceServer{utxorpc: u, version: wireV1Beta},
+		betaCompress1KB,
+	)
 	betaWatchPath := "/" + betawatchconnect.WatchServiceName + "/"
 	betaWatchHandler := rewriteVersionHandler(
-		watchHandler,
+		betaWatchAlphaHandler,
 		betaWatchPath,
 		watchPath,
 	)
@@ -468,9 +490,10 @@ func servedServiceNames() []string {
 }
 
 // rewriteVersionHandler adapts a v1beta service path to the corresponding
-// v1alpha handler. The alpha and beta protobuf messages have identical wire
-// fields for the implemented methods, so Connect, gRPC, gRPC-Web, and streaming
-// requests can all be handled by the existing implementation.
+// v1alpha handler. Request messages are wire-compatible between the versions,
+// so Connect, gRPC, gRPC-Web, and streaming requests are handled by the
+// existing implementation; the handler must be built with betaCodecOptions so
+// responses are encoded as v1beta messages.
 func rewriteVersionHandler(
 	httpHandler http.Handler,
 	fromPrefix, toPrefix string,

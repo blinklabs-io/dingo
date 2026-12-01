@@ -45,6 +45,8 @@ import (
 type queryServiceServer struct {
 	queryconnect.UnimplementedQueryServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // ErrByronProtocolParams reports that the ledger holds no current protocol
@@ -154,6 +156,7 @@ func parseSearchUtxosStartToken(
 }
 
 func searchUtxoModelToAnyData(
+	version wireVersion,
 	utxo *models.UtxoWithOrdering,
 ) (*query.AnyUtxoData, error) {
 	var aud query.AnyUtxoData
@@ -164,11 +167,10 @@ func searchUtxoModelToAnyData(
 	if ret == nil {
 		return nil, errors.New("decode returned empty utxo")
 	}
-	tmpUtxo, err := ret.Utxorpc()
+	tmpUtxo, err := version.cardanoOutput(ret)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert UTxO: %w", err)
 	}
-	canonicalizeOutputAssets(tmpUtxo)
 	audc := query.AnyUtxoData_Cardano{
 		Cardano: tmpUtxo,
 	}
@@ -460,7 +462,7 @@ func (s *queryServiceServer) ReadUtxos(
 	utxos, err := s.utxorpc.queryDB().UtxosByRefsBounded(
 		ctx,
 		refs,
-		budget.limit,
+		s.version.storedBytesLimit(budget.limit),
 	)
 	if err != nil {
 		if errors.Is(err, database.ErrUtxoBytesExceeded) {
@@ -482,10 +484,11 @@ func (s *queryServiceServer) ReadUtxos(
 		if !ok {
 			return nil, database.ErrUtxoNotFound
 		}
-		if !budget.fits(len(utxo.Cbor)) {
+		charge := s.version.storedBytesCharge(len(utxo.Cbor))
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(utxo.Cbor))
+		budget.add(charge)
 		var aud query.AnyUtxoData
 		ret, err := utxo.Decode()
 		if err != nil {
@@ -494,11 +497,10 @@ func (s *queryServiceServer) ReadUtxos(
 		if ret == nil {
 			return nil, errors.New("decode returned empty utxo")
 		}
-		tmpUtxo, err := ret.Utxorpc()
+		tmpUtxo, err := s.version.cardanoOutput(ret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert UTxO: %w", err)
 		}
-		canonicalizeOutputAssets(tmpUtxo)
 		audc := query.AnyUtxoData_Cardano{
 			Cardano: tmpUtxo,
 		}
@@ -662,7 +664,7 @@ func (s *queryServiceServer) SearchUtxos(
 		ctx,
 		utxoQ,
 		int(maxAllowed)+1,
-		s.utxorpc.responseByteLimit(),
+		s.version.storedBytesLimit(s.utxorpc.responseByteLimit()),
 	)
 	if err != nil {
 		return nil, err
@@ -672,7 +674,7 @@ func (s *queryServiceServer) SearchUtxos(
 	utxos, cursor := trimSearchUtxoPage(page, pageCap)
 	items := make([]*query.AnyUtxoData, 0, len(utxos))
 	for i := range utxos {
-		aud, err := searchUtxoModelToAnyData(&utxos[i])
+		aud, err := searchUtxoModelToAnyData(s.version, &utxos[i])
 		if err != nil {
 			return nil, err
 		}
@@ -920,11 +922,10 @@ func (s *queryServiceServer) ReadTx(
 		)
 	}
 
-	tmpTx, err := tx.Utxorpc()
+	tmpTx, err := s.version.cardanoTx(tx)
 	if err != nil {
 		return nil, fmt.Errorf("convert transaction: %w", err)
 	}
-	canonicalizeTxAssets(tmpTx)
 
 	brForTx := blockRefFromModel(block)
 	anyTx := &query.AnyChainTx{
