@@ -362,7 +362,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 			tracing.Unsigned("block.type", uint64(blockType)),
 		}
 		_, decodeSpan = tracing.StartAt(
-			context.Background(),
+			o.tracingContext(),
 			"block.body.decode",
 			received,
 			observationAttrs...)
@@ -423,7 +423,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 		)
 		if decodeErr == nil && block != nil {
 			tracing.ObserveHeader(
-				context.Background(),
+				o.tracingContext(),
 				"block.body.decoded",
 				block,
 				decodedAt,
@@ -448,7 +448,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 		)
 	}
 	_, span := tracing.StartHeader(
-		context.Background(),
+		o.tracingContext(),
 		tracing.StageBodyReceived,
 		"block.body_received",
 		block,
@@ -479,7 +479,7 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 	start ocommon.Point,
 	end ocommon.Point,
 ) (retErr error) {
-	observation := observeServedRange(ctx, start, end)
+	observation := observeServedRange(o.tracingContext(), ctx, start, end)
 	if observation != nil {
 		defer func() {
 			if !observation.handedOff {

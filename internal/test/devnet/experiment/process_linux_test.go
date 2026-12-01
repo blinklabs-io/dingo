@@ -28,6 +28,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -434,6 +435,59 @@ func TestTCPListenerOwnership(t *testing.T) {
 	require.Error(t, err)
 }
 
+// completedAt is when a waited process completed: the later of its reaper's
+// exit time and its capture goroutine's drain time. CompletedBefore requires
+// both, and nothing orders the two goroutines that write them.
+func completedAt(p *Process) time.Time {
+	if p.exitedAt.After(p.capturedAt) {
+		return p.exitedAt
+	}
+	return p.capturedAt
+}
+
+// requireWaitAcceptsExpiredDeadlineAfterCompletion checks that a deadline
+// which expired after the process completed is not reported as a timeout.
+func requireWaitAcceptsExpiredDeadlineAfterCompletion(
+	t *testing.T,
+	p *Process,
+) {
+	t.Helper()
+	expired, cancelExpired := context.WithDeadline(
+		t.Context(),
+		completedAt(p).Add(time.Millisecond),
+	)
+	defer cancelExpired()
+	<-expired.Done()
+	for range 100 {
+		require.NoError(t, p.Wait(expired))
+	}
+}
+
+// The reaper and capture goroutines finish in either order. A process reaped
+// after its pipes drained has completed at its exit time, not its drain time.
+func TestWaitAcceptsExpiredDeadlineAfterLateReap(t *testing.T) {
+	t.Parallel()
+	capturedAt := time.Now().Add(-time.Hour)
+	p := &Process{
+		cmd:         &exec.Cmd{},
+		done:        make(chan struct{}),
+		captureDone: make(chan struct{}),
+		capturedAt:  capturedAt,
+		exitedAt:    capturedAt.Add(10 * time.Millisecond),
+	}
+	close(p.done)
+	close(p.captureDone)
+	requireWaitAcceptsExpiredDeadlineAfterCompletion(t, p)
+	// A deadline between drain and exit still precedes completion.
+	early, cancelEarly := context.WithDeadline(
+		t.Context(),
+		capturedAt.Add(5*time.Millisecond),
+	)
+	defer cancelEarly()
+	<-early.Done()
+	require.ErrorIs(t, p.Wait(early), context.DeadlineExceeded)
+}
+
 func TestFiniteCommandCapturesAnImmediateExit(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -465,15 +519,7 @@ func TestFiniteCommandCapturesAnImmediateExit(t *testing.T) {
 		_ = child.Stop(stop)
 	})
 	require.NoError(t, child.Wait(ctx))
-	expired, cancelExpired := context.WithDeadline(
-		ctx,
-		child.capturedAt.Add(time.Millisecond),
-	)
-	defer cancelExpired()
-	<-expired.Done()
-	for range 100 {
-		require.NoError(t, child.Wait(expired))
-	}
+	requireWaitAcceptsExpiredDeadlineAfterCompletion(t, child)
 	cancelled, cancelWait := context.WithCancel(ctx)
 	cancelWait()
 	require.ErrorIs(t, child.Wait(cancelled), context.Canceled)

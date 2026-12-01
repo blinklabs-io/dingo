@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"time"
 
 	dingo "github.com/blinklabs-io/dingo"
@@ -38,27 +39,84 @@ import (
 func serveRun(
 	cmd *cobra.Command, _ []string, cfg *config.Config,
 ) error {
-	logger, err := commonRun(cmd.Context(), cfg)
+	chains := cfg.ChainConfigs()
+	if len(chains) == 0 {
+		return errors.New("no chain configurations")
+	}
+	logger, err := commonRun(cmd.Context(), cfg, chains[0].Config)
 	if err != nil {
 		return err
 	}
 	applyDebugProfilingRates(logger, os.Stderr, cfg)
 
-	probe := bindServeHealthProbe(cfg, logger)
-	if err := runServePreflight(cmd.Context(), cfg, logger, probe); err != nil {
-		return err
+	for i, chain := range chains {
+		applyDebugLevelOverride(chain.Config, globalFlags.debug)
+		chainLogger := logger.With("chain", chain.Name)
+		if i > 0 {
+			if err := node.MigrateToIndexerDB(
+				cmd.Context(), chain.Config, chainLogger,
+			); err != nil {
+				return serveMigrationError(cmd.Context(), chain.Name, err)
+			}
+		}
+		probe := bindServeHealthProbe(chain.Config, chainLogger)
+		if err := runServePreflight(
+			cmd.Context(), chain.Config, chainLogger, probe,
+		); err != nil {
+			return fmt.Errorf("chain %q preflight: %w", chain.Name, err)
+		}
 	}
 
-	// Run node. The node runs Mithril catch-up itself under mithril.enabled;
-	// nodemithril supplies the mithril package it cannot import.
-	if err := node.Run(
-		cmd.Context(), cfg, logger,
+	// Run the configured node instances. Each node runs Mithril catch-up under
+	// mithril.enabled; nodemithril supplies the mithril package it cannot import.
+	if err := node.RunChains(
+		cmd.Context(), chains, logger,
 		dingo.WithMithrilCatchUp(nodemithril.New),
 		dingo.WithMithrilLedgerReimport(nodemithril.NewReimporter),
 	); err != nil {
 		return err
 	}
 	return nil
+}
+
+func serveMigrationError(ctx context.Context, chain string, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) &&
+		isOnlyContextError(err) {
+		return errShutdownRequested
+	}
+	return fmt.Errorf(
+		"chain %q: migrate to the IndexerDB layout: %w",
+		chain,
+		err,
+	)
+}
+
+func isOnlyContextError(err error) bool {
+	if err == nil || (!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded)) {
+		return false
+	}
+	return !hasNonContextError(err)
+}
+
+func hasNonContextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type multiUnwrapper interface {
+		Unwrap() []error
+	}
+	if joined, ok := err.(multiUnwrapper); ok {
+		return slices.ContainsFunc(joined.Unwrap(), hasNonContextError)
+	}
+	type unwrapper interface {
+		Unwrap() error
+	}
+	if wrapped, ok := err.(unwrapper); ok {
+		return hasNonContextError(wrapped.Unwrap())
+	}
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded)
 }
 
 // bindServeHealthProbe binds the health listener for the preflight. A held

@@ -387,8 +387,11 @@ func newTracingTestOuroboros(t *testing.T) *Ouroboros {
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, _ = bus.Subscribe(ledger.ChainsyncEventType)
+	traceCtx := tracing.WithChainInstance(t.Context(), "preview")
+	tracing.SetNearTipFor(traceCtx, true)
 	return newOuroboros(OuroborosConfig{
-		EventBus: bus,
+		EventBus:       bus,
+		TracingContext: traceCtx,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
 			return true
 		},
@@ -419,6 +422,11 @@ func TestChainsyncClientRollForwardRecordsSpan(t *testing.T) {
 	require.Equal(t, connID.String(), attrs["peer.connection_id"].AsString())
 	require.Equal(t, int64(100), attrs["block.slot"].AsInt64())
 	require.Equal(t, int64(1), attrs["block.number"].AsInt64())
+	require.Equal(
+		t,
+		"preview",
+		attrs["dingo.chain.instance"].AsString(),
+	)
 	require.Equal(
 		t,
 		tracing.BlockTraceID(header.Hash().Bytes()),

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -370,4 +371,68 @@ func TestDerivedFactsFollowARollback(t *testing.T) {
 	require.NoError(t, w.CatchUp(ctx))
 	require.Equal(t, full, factDump(t, raw))
 	requireGoldenFacts(t, raw)
+}
+
+// messageRecorder keeps every record it is given.
+type messageRecorder struct {
+	mu   *sync.Mutex
+	msgs *[]string
+}
+
+func (messageRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h messageRecorder) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	*h.msgs = append(*h.msgs, r.Message)
+	return nil
+}
+
+func (h messageRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h messageRecorder) WithGroup(string) slog.Handler      { return h }
+
+// Every boundary the replay crosses takes its stake distribution from the live
+// aggregate at the SNAP point. Reconstructing it from the whole history at each
+// boundary makes catching up quadratic in the chain's length.
+func TestDerivedBoundaryStakeIsNotReconstructedFromHistory(t *testing.T) {
+	t.Parallel()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	idx, _ := newEquivalenceIndexer(t, consensus)
+	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview",
+		cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	var (
+		mu   sync.Mutex
+		msgs []string
+	)
+	logger := slog.New(messageRecorder{mu: &mu, msgs: &msgs})
+	store, err := indexerdb.NewStore(idx, idx, 10)
+	require.NoError(t, err)
+	bf := NewBackfill(idx, nodeCfg, logger)
+	d, err := indexer.NewDeriver(idx, indexer.DeriveConfig{
+		Logger: logger, NodeConfig: nodeCfg,
+	})
+	require.NoError(t, err)
+	w := deriveWriterOver(
+		store, indexer.NewDatabaseSource(consensus), bf, bf, d, 700,
+	)
+	require.NoError(t, w.CatchUp(context.Background()))
+
+	mu.Lock()
+	defer mu.Unlock()
+	var computed, reconstructed int
+	for _, m := range msgs {
+		switch m {
+		case "computed snap-point stake distribution":
+			computed++
+		case "no snap-point stake distribution for boundary; reading at persist time":
+			reconstructed++
+		}
+	}
+	require.NotZero(t, computed)
+	// Only the genesis epoch, which no block has been indexed under, is
+	// seeded from history.
+	require.LessOrEqual(t, reconstructed, 1)
 }

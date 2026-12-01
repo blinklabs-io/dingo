@@ -593,6 +593,15 @@ func (d *Deriver) successorEpoch(
 		BoundarySlot:  boundary,
 		SnapshotSlot:  boundary - 1,
 	}
+	// The SNAP-point read, from the live reward-stake aggregate the block
+	// rows maintain: its cost does not grow with the chain's history. The
+	// RATIFY tally and the snapshot capture below take it from the manager.
+	// A Dijkstra boundary reads it after enactment instead.
+	if currentEra.Id < eras.DijkstraEraDesc.Id {
+		if err := d.snap.ComputeEpochBoundarySnapshot(ctx, txn, evt); err != nil {
+			return fmt.Errorf("compute epoch %d snapshot: %w", newEpoch, err)
+		}
+	}
 	dijkstra := currentEra.Id >= eras.DijkstraEraDesc.Id
 	var spo *governance.SPOVotingState
 	if !dijkstra {
@@ -714,6 +723,12 @@ func (d *Deriver) successorEpoch(
 	evt.EpochNonce = nonce
 	evt.ProtocolVersion = protocolMajor(newPParams)
 	if afterEnactment {
+		// Dijkstra's SNAP follows POOLREAP, enactment and HARDFORK, so its read
+		// is taken here, replacing the one above, which only a Conway rule
+		// set's SNAP point wants.
+		if err := d.snap.ComputeEpochBoundarySnapshot(ctx, txn, evt); err != nil {
+			return fmt.Errorf("compute epoch %d snapshot: %w", newEpoch, err)
+		}
 		if spo, err = d.spoState(ctx, txn, evt, currentEra.Id); err != nil {
 			return err
 		}
@@ -730,10 +745,9 @@ func (d *Deriver) successorEpoch(
 	return nil
 }
 
-// spoState is the pool stake the boundary's RATIFY tallies. It reads the
-// distribution from the IndexerDB's history as of the boundary rather than
-// from a live aggregate, which a replay that has not reached the end of the
-// chain does not keep.
+// spoState is the pool stake the boundary's RATIFY tallies. It takes the
+// SNAP-point distribution the boundary computed, and reconstructs it from the
+// IndexerDB's history only where a stake rule changes at the boundary.
 func (d *Deriver) spoState(
 	ctx context.Context,
 	txn *database.Txn,
