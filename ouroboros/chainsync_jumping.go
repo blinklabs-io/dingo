@@ -1213,6 +1213,15 @@ func (o *Ouroboros) csjJump(
 	// agreement. An earlier dynamo point it holds is still recorded, so its
 	// frozen record keeps the highest point it shares with the dynamo.
 	agreedHead := found && pointsEqual(point, points[0])
+	// The point is stored before the agreement is published: a dynamo that
+	// drops as soon as the agreement is observed must find this jumper's
+	// agreed point when the jumper is promoted in its place.
+	j.mu.Lock()
+	if state, ok := j.jumpers[jumper]; ok && found {
+		state.lastAgreed = point
+		state.agreed = true
+	}
+	j.mu.Unlock()
 	if found && j.cfg.RecordAgreement(jumper, dynamo, point, tip) &&
 		agreedHead {
 		j.count(func(m *csjMetrics) prometheus.Counter { return m.agreed })
@@ -1222,10 +1231,6 @@ func (o *Ouroboros) csjJump(
 	if !ok {
 		j.mu.Unlock()
 		return
-	}
-	if found {
-		state.lastAgreed = point
-		state.agreed = true
 	}
 	if agreedHead {
 		j.mu.Unlock()

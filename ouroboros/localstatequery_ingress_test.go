@@ -99,6 +99,8 @@ func TestLocalstatequeryProtocol_RequestAboveIngressCapIsRefused(
 			}
 			ls, db := newTestLedgerStateWithChain(t, 2)
 			o.ledgerState = ls
+			// The session's expiry timer outlives the test unless it is closed.
+			t.Cleanup(o.closeLocalStateQuerySessions)
 			require.NoError(t, db.SetTip(ochainsync.Tip{
 				Point: ocommon.NewPoint(1, bytes.Repeat([]byte{1}, 32)),
 			}, nil))

@@ -62,6 +62,9 @@ type csjAgreement struct {
 	jumper ouroboros.ConnectionId
 	dynamo ouroboros.ConnectionId
 	point  ocommon.Point
+	// stored reports whether the jumper's agreed point was already recorded
+	// when the agreement was published.
+	stored bool
 }
 
 // csjPeer is one remote peer: a real gouroboros ChainSync server over a pipe
@@ -201,10 +204,16 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 			point ocommon.Point,
 			_ ochainsync.Tip,
 		) bool {
+			j := h.o.csj
+			j.mu.Lock()
+			state, ok := j.jumpers[jumper]
+			stored := ok && state.agreed && pointsEqual(state.lastAgreed, point)
+			j.mu.Unlock()
 			h.agreements <- csjAgreement{
 				jumper: jumper,
 				dynamo: dynamo,
 				point:  point,
+				stored: stored,
 			}
 			return true
 		},
@@ -398,6 +407,11 @@ func (h *csjHarness) requireAgreement(
 	require.Equal(h.t, jumper, got.jumper)
 	require.Equal(h.t, dynamo, got.dynamo)
 	require.Equal(h.t, point, got.point)
+	require.True(
+		h.t,
+		got.stored,
+		"agreement published before the jumper's agreed point was stored",
+	)
 }
 
 // requireAgreements receives one agreement per jumper, in any order.
