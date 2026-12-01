@@ -2347,6 +2347,11 @@ func TestConnect_Beta_ReadState_StakePoolDistribution(t *testing.T) {
 	require.Equal(t, tip.Point.Slot, out.Msg.GetLedgerTip().GetSlot())
 	require.Equal(t, tip.Point.Hash, out.Msg.GetLedgerTip().GetHash())
 	require.Equal(t, tip.BlockNumber, out.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		out.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 // TestConnect_Beta_ReadState_PoolFilter covers the bounded request form over

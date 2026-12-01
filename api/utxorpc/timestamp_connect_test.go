@@ -102,6 +102,20 @@ func TestConnect_QueryLedgerTip_ReportsTimestamp(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, want, read.Msg.GetLedgerTip().GetTimestamp())
+
+	params, err := cli.ReadParams(
+		ctx,
+		connect.NewRequest(&query.ReadParamsRequest{}),
+	)
+	require.NoError(t, err)
+	require.Equal(t, want, params.Msg.GetLedgerTip().GetTimestamp())
+
+	data, err := cli.ReadData(
+		ctx,
+		connect.NewRequest(&query.ReadDataRequest{}),
+	)
+	require.NoError(t, err)
+	require.Equal(t, want, data.Msg.GetLedgerTip().GetTimestamp())
 }
 
 func TestConnect_ReadTx_ReportsTimestamps(t *testing.T) {
