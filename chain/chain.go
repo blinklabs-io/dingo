@@ -540,6 +540,10 @@ func headerBlockNumberFollows(
 	if !parentFound {
 		return blockNumberContiguous(eraId, blockNumber, parentNumber)
 	}
+	// parent.Known is deliberately not consulted: Boundary comes from the
+	// stored block type, and a Byron boundary block's type always has a known
+	// era, so a parent of unknown era is never a boundary block. Falling back
+	// for it would readmit a boundary header numbered parent+1.
 	if boundary && !parent.Boundary {
 		return blockNumber == parentNumber
 	}
