@@ -181,6 +181,8 @@ type NodeAdapter struct {
 	summaryLimits addressSummaryLimits
 	// activePools caches the ordered active pool list per tip point.
 	activePools activePoolCache
+	// liveStakeTotal caches the network-wide live stake per tip point.
+	liveStakeTotal tipCache[uint64]
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
@@ -931,7 +933,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 		)
 	}
 
-	liveStake, err := a.liveStake(txn.Metadata())
+	liveStake, err := a.liveStake(ctx, txn)
 	if err != nil {
 		return NetworkInfo{}, err
 	}
@@ -1867,24 +1869,44 @@ func (a *NodeAdapter) drepAnchorMetadata(
 	return ret
 }
 
-// liveStake returns the delegated stake across every active pool for the
-// network-wide live-stake total, summed by the database. txn scopes the read
-// to the caller's transaction (nil for no transaction, matching every other
-// call in this file that takes a *types.Txn-shaped parameter): passing the
-// caller's txn
-// keeps this read in the same snapshot as the caller's other reads, rather
-// than potentially straddling a block boundary against them.
-func (a *NodeAdapter) liveStake(txn dbtypes.Txn) (uint64, error) {
-	total, err := a.db().Metadata().
-		GetActivePoolStakeTotal(txn)
+// liveStake returns the delegated stake across every active pool, the
+// network-wide live-stake total, read within txn so it stays in the same
+// snapshot as the caller's other reads.
+//
+// The database ranks every pool registration and retirement certificate to
+// find the active pools, then sums their pool_live_stake rows. The total is
+// cached under the tip stored in the snapshot it was read from (see
+// tipCacheKey): requests at one tip share one computation, and a block
+// applied or rolled back moves the tip and so recomputes it. The tip is read
+// from txn rather than from the ledger, whose tip can leave and return to the
+// same point while txn's snapshot is read.
+func (a *NodeAdapter) liveStake(
+	ctx context.Context,
+	txn *database.Txn,
+) (uint64, error) {
+	db := a.db()
+	tip, err := db.GetTip(txn)
 	if err != nil {
-		return 0, fmt.Errorf("get active pool stake total: %w", err)
+		return 0, fmt.Errorf("get tip: %w", err)
 	}
-	rewards, err := a.db().Metadata().GetActivePoolRewardBalanceTotal(txn)
-	if err != nil {
-		return 0, fmt.Errorf("get active pool reward balance total: %w", err)
-	}
-	return addCoin(total, rewards)
+	return a.liveStakeTotal.get(
+		ctx,
+		tipCacheKey{slot: tip.Point.Slot, hash: string(tip.Point.Hash)},
+		func() (uint64, error) {
+			total, err := db.Metadata().GetActivePoolStakeTotal(txn.Metadata())
+			if err != nil {
+				return 0, fmt.Errorf("get active pool stake total: %w", err)
+			}
+			rewards, err := db.Metadata().
+				GetActivePoolRewardBalanceTotal(txn.Metadata())
+			if err != nil {
+				return 0, fmt.Errorf(
+					"get active pool reward balance total: %w", err,
+				)
+			}
+			return addCoin(total, rewards)
+		},
+	)
 }
 
 // addPoolRewardBalances adds each pool's delegated reward balances to its

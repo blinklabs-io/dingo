@@ -105,7 +105,7 @@ func (s *Store) SetPendingRewardCreditRounds(
 				return err
 			}
 		}
-		return nil
+		return s.rebuildPoolPendingReward(ctx, db)
 	})
 }
 
@@ -118,12 +118,33 @@ func (s *Store) AddAppliedRewardCreditRound(
 		return fmt.Errorf("applied reward credit epoch: %w", err)
 	}
 	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		credited, err := s.creditedEpochsIntersect(ctx, db, []int64{epoch})
+		if err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
 			`DELETE FROM reward_credit_round WHERE snapshot_epoch = ?`,
 		), epoch); err != nil {
 			return fmt.Errorf("replace applied reward credit round: %w", err)
 		}
-		return insertRewardCreditRound(ctx, db, s.dialect, round)
+		if err := insertRewardCreditRound(
+			ctx, db, s.dialect, round,
+		); err != nil {
+			return err
+		}
+		// Re-crediting a round leaves its outputs pending as they were.
+		if credited {
+			return nil
+		}
+		// Crediting a round makes its unfolded outputs pending at once; only
+		// that round's outputs change, so only they are summed.
+		var deltas poolLiveStakeDeltas
+		if err := s.addPoolPendingShares(
+			ctx, db, "prc.epoch = ?", []any{epoch}, &deltas,
+		); err != nil {
+			return err
+		}
+		return s.applyPoolLiveStakeDeltas(ctx, db, &deltas)
 	})
 }
 
@@ -297,14 +318,21 @@ func (s *Store) FoldRewardAccountOutputs(
 			for _, epoch := range epochs {
 				args = append(args, epoch)
 			}
+			where := `credential_tag = ? AND staking_key = ?
+  AND epoch IN (` + bindPlaceholders(len(epochs)) + `)
+  AND ` + credentialUnfoldedRewardCreditPredicate
+			folded, err := s.pendingRewardAmount(ctx, db, where, args)
+			if err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
 UPDATE reward_account_output SET folded = TRUE
-WHERE credential_tag = ? AND staking_key = ?
-  AND epoch IN (`+bindPlaceholders(len(epochs))+`)
-  AND `+credentialUnfoldedRewardCreditPredicate), args...); err != nil {
+WHERE `+where), args...); err != nil {
 				return fmt.Errorf("fold reward account outputs: %w", err)
 			}
-			return nil
+			return s.removeCredentialPendingReward(
+				ctx, db, credentialTag, stakingKey, folded,
+			)
 		},
 	)
 }
@@ -318,14 +346,22 @@ func (s *Store) FoldPendingRewardAccountOutputs(
 		return nil
 	}
 	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		where := `credential_tag = ? AND staking_key = ?
+  AND ` + credentialUnfoldedRewardCreditPredicate
+		args := []any{credentialTag, stakingKey}
+		folded, err := s.pendingRewardAmount(ctx, db, where, args)
+		if err != nil {
+			return err
+		}
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
 UPDATE reward_account_output SET folded = TRUE
-WHERE credential_tag = ? AND staking_key = ?
-  AND `+credentialUnfoldedRewardCreditPredicate+`
-  AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`), credentialTag, stakingKey); err != nil {
+WHERE `+where+`
+  AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`), args...); err != nil {
 			return fmt.Errorf("fold pending reward account outputs: %w", err)
 		}
-		return nil
+		return s.removeCredentialPendingReward(
+			ctx, db, credentialTag, stakingKey, folded,
+		)
 	})
 }
 
@@ -385,6 +421,9 @@ ORDER BY rao.id`
 		), ids...); err != nil {
 			return nil, fmt.Errorf("fold claimed reward credits: %w", err)
 		}
+	}
+	if err := s.removeClaimedPendingReward(ctx, db, ret); err != nil {
+		return nil, err
 	}
 	return ret, nil
 }
