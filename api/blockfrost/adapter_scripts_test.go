@@ -508,12 +508,13 @@ func TestTransactionRedeemerMetadataResolvesGuardingRedeemer(t *testing.T) {
 	scriptGuard := bytes.Repeat([]byte{0xa2}, lcommon.AddressHashSize)
 	policy := bytes.Repeat([]byte{0xa3}, lcommon.AddressHashSize)
 
-	// #6.258([[0, keyGuard], [1, scriptGuard]]): the key-hash credential is
-	// serialized first, so the script guard is index 1.
-	guardsCbor := []byte{0xd9, 0x01, 0x02, 0x82, 0x82, 0x00, 0x58, 0x1c}
-	guardsCbor = append(guardsCbor, keyGuard...)
-	guardsCbor = append(guardsCbor, 0x82, 0x01, 0x58, 0x1c)
+	// #6.258([[1, scriptGuard], [0, keyGuard]]): the script guard is
+	// serialized first although a sorted set would put the key-hash
+	// credential first, so the indices only hold in serialized order.
+	guardsCbor := []byte{0xd9, 0x01, 0x02, 0x82, 0x82, 0x01, 0x58, 0x1c}
 	guardsCbor = append(guardsCbor, scriptGuard...)
+	guardsCbor = append(guardsCbor, 0x82, 0x00, 0x58, 0x1c)
+	guardsCbor = append(guardsCbor, keyGuard...)
 	var guards dijkstra.DijkstraGuards
 	_, err := cbor.Decode(guardsCbor, &guards)
 	require.NoError(t, err)
@@ -546,10 +547,10 @@ func TestTransactionRedeemerMetadataResolvesGuardingRedeemer(t *testing.T) {
 
 	metadata, err := metadataFor(
 		models.Redeemer{Tag: uint8(lcommon.RedeemerTagMint), Index: 0},
-		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 1},
+		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 0},
 	)
 	require.NoError(t, err)
-	guardKey := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagGuarding, Index: 1}
+	guardKey := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagGuarding, Index: 0}
 	mintKey := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint, Index: 0}
 	require.Contains(t, metadata, guardKey)
 	require.Equal(t, hex.EncodeToString(scriptGuard), metadata[guardKey].ScriptHash)
@@ -559,7 +560,7 @@ func TestTransactionRedeemerMetadataResolvesGuardingRedeemer(t *testing.T) {
 	require.Equal(t, "guard", redeemerPurpose(lcommon.RedeemerTagGuarding))
 
 	_, err = metadataFor(
-		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 0},
+		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 1},
 	)
 	require.ErrorContains(t, err, "not a script credential")
 	_, err = metadataFor(
