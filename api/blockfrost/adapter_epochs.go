@@ -41,6 +41,15 @@ func epochStakeLabel(epoch uint64) (uint64, bool) {
 	return epoch - 1, true
 }
 
+// activeStakeLabel is epochStakeLabel for the routes whose schema has no null
+// active stake: they read the genesis snapshot (label 0) in epoch 0. Every
+// current-epoch active stake goes through it so that it agrees with
+// /epochs/{current} and /pools/{id}/history.
+func activeStakeLabel(epoch uint64) uint64 {
+	label, _ := epochStakeLabel(epoch)
+	return label
+}
+
 // epochInfoFor assembles the Blockfrost epoch summary for an epoch row. The
 // slot range is capped at tipSlot so the current epoch reports only what has
 // been synced.
