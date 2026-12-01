@@ -642,6 +642,23 @@ func (p *PeerChainTip) observedHistoryConflictsAt(point ocommon.Point) bool {
 	return false
 }
 
+// observedHistoryContains reports whether this peer's recorded delivered
+// header history contains exactly point. Unlike observedHistoryConflictsAt, a
+// false result is not evidence of divergence: it also covers a point outside
+// the retained window.
+func (p *PeerChainTip) observedHistoryContains(point ocommon.Point) bool {
+	if p == nil || len(point.Hash) == 0 {
+		return false
+	}
+	for _, historyTip := range p.observedTipHistory {
+		if historyTip.Point.Slot == point.Slot &&
+			bytes.Equal(historyTip.Point.Hash, point.Hash) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *PeerChainTip) observedDensity(window uint64) uint64 {
 	if p == nil || len(p.observedSlots) == 0 {
 		return 0

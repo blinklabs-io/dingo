@@ -4063,6 +4063,34 @@ func (cs *ChainSelector) comparePeerTips(
 	)
 }
 
+// genesisDensityWinLocked reports whether, in Genesis mode, challenger has
+// strictly more observed blocks than incumbent in the Genesis window. That is
+// a different chain winning on density, so neither the equal-length Praos
+// check nor the head micro-fork pin applies to it. A pair that is the same
+// chain is excluded, because the density gap then measures how many headers
+// each peer has served: either one's delivered history contains the other's
+// tip, or the two hold the sameCanonicalChain allowance. The allowance covers
+// a delivery lead beyond the k+1 retained history, which containment alone
+// reads as a fork.
+func (cs *ChainSelector) genesisDensityWinLocked(
+	incumbentTip *PeerChainTip,
+	challengerTip *PeerChainTip,
+) bool {
+	if cs.mode != SelectionModeGenesis {
+		return false
+	}
+	window := cs.genesisWindowSlotsLocked()
+	return challengerTip.observedDensity(window) >
+		incumbentTip.observedDensity(window) &&
+		!challengerTip.observedHistoryContains(
+			incumbentTip.SelectionTip().Point,
+		) &&
+		!incumbentTip.observedHistoryContains(
+			challengerTip.SelectionTip().Point,
+		) &&
+		!sameCanonicalChain(incumbentTip, challengerTip)
+}
+
 func (cs *ChainSelector) comparePeerTipsPraos(
 	connIdA ouroboros.ConnectionId,
 	peerTipA *PeerChainTip,
@@ -4496,8 +4524,10 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 //     (progress-aware escape — cannot pin to a dead peer forever).
 //   - the challenger is genuinely ahead of the incumbent by more than
 //     catchUpPinHeadMargin blocks (a real longer chain, not a head micro-fork).
+//   - in Genesis mode the challenger is denser than the incumbent in the
+//     Genesis window (a different chain, not a head micro-fork).
 //
-// The last two releases are DISCRETIONARY and are rate-limited by
+// The last three releases are DISCRETIONARY and are rate-limited by
 // SwitchBackCooldown, both per abandoned connection and globally across every
 // discretionary hand-off; the releases above them are mandatory and ungated.
 //
@@ -4581,7 +4611,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 	if cs.localTipStalledLocked() || cs.longerChainEscapeLocked(
 		incumbentTip,
 		challengerTip,
-	) {
+	) || cs.genesisDensityWinLocked(incumbentTip, challengerTip) {
 		if cs.switchBackDebouncedLocked(challengerConn) {
 			cs.config.Logger.Debug(
 				"debouncing switch back to recently abandoned connection",
@@ -4726,7 +4756,8 @@ func (cs *ChainSelector) evaluateBestPeerLocked() (
 			if !ok {
 				return false, nil, nil, corroborationEvent
 			}
-			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual {
+			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual &&
+				!cs.genesisDensityWinLocked(previousPeerTip, newPeerTip) {
 				// When two peers have delivered the same observed frontier,
 				// or the reference implementation's equal-length Praos
 				// tiebreaker is not armed, keep following the incumbent.
