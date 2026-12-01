@@ -421,8 +421,21 @@ admission and local snapshot facts, reference observations, common mempool
 snapshots and runtime diagnostics. Missing configured sampler finalizers, lost
 samples, substituted generations and counter resets invalidate this component
 result. Acquisition/read brackets crossing a measurement edge remain boundary
-observations. This result alone does not certify the complete experiment
-catalogue or the remaining derived metrics.
+observations. This result describes one recording; complete-suite acceptance
+separately checks the required observables, derived families and catalogue.
+
+Per-node `first_receptions` retain the earliest peer notice and completed body
+decode for each block. Locally forged blocks are explicitly excluded from peer
+reception populations; missing or uncertain receptions remain visible in
+`first_reception_distributions` with their bounds and denominator membership.
+Per-node `resource_distributions` retain scalar units, observation windows,
+snapshot context and censored or unavailable samples. Runtime-specific metrics
+keep their own names and meanings. Genesis, zero-height and whole-chain density
+fallbacks retain separate source-qualified distributions; their publications
+remain unknown members of the selected-fragment density population. Top-level
+`cluster_publication_distributions` retain the declared eligible node population
+for each block, including nodes with missing or censored publication times;
+collectors never enter that population.
 
 Reference admission accounting additionally retains the exact configuration
 bytes in `reference_tx_configuration`, bound by SHA-256 to the daemon's

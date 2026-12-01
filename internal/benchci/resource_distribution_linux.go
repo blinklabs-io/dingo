@@ -873,6 +873,14 @@ func ReduceResourceDistributions(
 		} else if s.Unavailable == "" {
 			s.Unavailable = "selected-fragment density was unavailable"
 		}
+		if ledger.Density != nil &&
+			ledger.Density.Source != "selected_fragment" {
+			if err = add("ledger_density_"+ledger.Density.Source, "blocks/slot", "immutable_ledger_publication/"+ledger.Density.Source, s, at); err != nil {
+				return nil, err
+			}
+			s.Lower, s.Upper = nil, nil
+			s.Unavailable = "selected-fragment density unavailable for native source " + ledger.Density.Source
+		}
 		if err = add("ledger_selected_fragment_density", "blocks/slot", "immutable_ledger_publication", s, at); err != nil {
 			return nil, err
 		}

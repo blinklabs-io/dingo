@@ -655,3 +655,89 @@ func TestResourceDistributionControllerReadNeedsCapturedHostCoverage(
 		t.Fatal("accepted reversed controller read bracket")
 	}
 }
+
+func TestResourceDistributionDensitySourcesRemainSeparate(t *testing.T) {
+	node, window, model, host := resourceDistributionFixture()
+	tip := SnapshotPoint{Hash: "tip", Slot: 30, Number: 20}
+	selected := NativeLedgerView{
+		Observation: experiment.NativeObservation{
+			Source:   "native",
+			Sequence: 1,
+			StartUTC: resourceWall(400),
+			EndUTC:   resourceWall(400),
+		},
+		NewTip: tip,
+		Density: &NativeLedgerDensity{
+			Value:                 0.5,
+			Source:                "selected_fragment",
+			RequestedWindowBlocks: 20,
+			Start: SnapshotPoint{
+				Hash:   "start",
+				Slot:   10,
+				Number: 10,
+			},
+			End: tip,
+		},
+	}
+	fallback := NativeLedgerView{
+		Observation: experiment.NativeObservation{
+			Source:   "native",
+			Sequence: 2,
+			StartUTC: resourceWall(600),
+			EndUTC:   resourceWall(600),
+		},
+		NewTip: tip,
+		Density: &NativeLedgerDensity{
+			Value:                 20.0 / 30.0,
+			Source:                "total_chain_window_unavailable",
+			RequestedWindowBlocks: 20,
+			End:                   tip,
+		},
+	}
+	node.LedgerViews = []NativeLedgerView{selected, fallback}
+	result, err := ReduceResourceDistributions(node, 1, window, model, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragment := findResourceGroup(t, result, "ledger_selected_fragment_density")
+	if len(fragment.Samples) != 2 ||
+		fragment.Quantiles[4].MinimumPopulation != 2 ||
+		fragment.Quantiles[4].MaximumPopulation != 2 {
+		t.Fatal(
+			"fallback publication disappeared from selected-fragment denominator",
+		)
+	}
+	if *fragment.Samples[0].Lower != "1/2" ||
+		fragment.Samples[1].Lower != nil ||
+		fragment.Samples[1].Upper != nil ||
+		fragment.Samples[1].Unavailable == "" ||
+		fragment.Quantiles[4].Upper != nil {
+		t.Fatalf("fallback entered finite selected-fragment CDF: %+v", fragment)
+	}
+	alternate := findResourceGroup(
+		t,
+		result,
+		"ledger_density_total_chain_window_unavailable",
+	)
+	expected, err := scalarFloat(fallback.Density.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alternate.Population != "immutable_ledger_publication/total_chain_window_unavailable" ||
+		len(alternate.Samples) != 1 ||
+		*alternate.Samples[0].Lower != *expected ||
+		*alternate.Samples[0].Upper != *expected ||
+		alternate.Samples[0].Unavailable != "" {
+		t.Fatalf("fallback value lost or mixed: %+v", alternate)
+	}
+	if alternate.Samples[0].Context["density_source"] != "total_chain_window_unavailable" ||
+		alternate.Samples[0].Context["density_requested_blocks"] != "20" ||
+		alternate.Samples[0].Point.Hash != tip.Hash ||
+		alternate.Samples[0].Point.Number == nil ||
+		*alternate.Samples[0].Point.Number != tip.Number {
+		t.Fatal("fallback point/window/source provenance lost")
+	}
+	if findResourceGroup(t, result, "ledger_density_total_chain_window_unavailable.snapshot_outside").Samples[0].Membership != "inside" {
+		t.Fatal("source-specific snapshot projection lost")
+	}
+}
