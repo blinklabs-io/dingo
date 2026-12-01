@@ -426,13 +426,14 @@ func TestRefreshRewardLiveStakeRefsBoundsTxScopedStatementRetention(t *testing.T
 
 	// None of refCount's unseeded credentials has an account row or live
 	// UTxOs, so every ref takes the early DELETE-and-return path and never
-	// reaches rewardLiveStakeUpsertQuery -- only rewardLiveStakeAccountQuery
-	// and sumCredentialUtxoStakeQuery are consulted here, so 2 is the exact
-	// bound, not just an upper one.
+	// reaches rewardLiveStakeUpsertQuery -- only rewardLiveStakeAccountQuery,
+	// sumCredentialUtxoStakeQuery and the stored-row read
+	// rewardLiveStakeUtxoStakeQuery (whose pool share a delete removes) are
+	// consulted here, so 3 is the exact bound, not just an upper one.
 	require.LessOrEqual(
 		t,
 		retained,
-		2,
+		3,
 		"expected bounded Tx-scoped statement retention for %d refs, got %d",
 		refCount,
 		retained,

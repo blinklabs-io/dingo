@@ -125,19 +125,14 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		marginCost, _ = pool.Margin.Float64()
 	}
 
-	// Live stake and delegator count.
-	liveStakeByPool, delegatorsByPool, err := db.Metadata().GetStakeByPools(
+	// Live stake, reward balances included, and delegator count.
+	liveStakeByPool, delegatorsByPool, err := db.Metadata().GetPoolLiveStakes(
 		[][]byte{pool.PoolKeyHash}, txn.Metadata(),
 	)
 	if err != nil {
 		return PoolDetailInfo{}, fmt.Errorf(
 			"get live stake for pool %x: %w", poolKeyHash, err,
 		)
-	}
-	if err := addPoolRewardBalances(
-		db, [][]byte{pool.PoolKeyHash}, liveStakeByPool, txn.Metadata(),
-	); err != nil {
-		return PoolDetailInfo{}, err
 	}
 	liveStake := liveStakeByPool[string(pool.PoolKeyHash)]
 	liveDelegators := delegatorsByPool[string(pool.PoolKeyHash)]
@@ -190,10 +185,9 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		)
 	}
 
-	// Network-wide total live stake, for live_size, summed by the database
-	// within txn so it stays in the same snapshot as the reads above (see
-	// liveStake's doc comment for the one read that still can't).
-	totalLiveStake, err := a.liveStake(txn.Metadata())
+	// Network-wide total live stake, for live_size, read within txn so it
+	// stays in the same snapshot as the reads above.
+	totalLiveStake, err := a.liveStake(ctx, txn)
 	if err != nil {
 		return PoolDetailInfo{}, err
 	}
@@ -208,7 +202,7 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	// CurrentProtocolParams reads the ledger state's own cached current
 	// parameters rather than a value scoped to txn — the same convention
 	// PoolsExtended and Network already rely on for their own out-of-txn
-	// reads (see liveStake). It matters less here in practice than it
+	// reads. It matters less here in practice than it
 	// would for a live-stake read: protocol parameters only change at
 	// epoch boundaries via governance action, not every block, so the
 	// window in which this could disagree with the rest of this

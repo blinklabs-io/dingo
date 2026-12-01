@@ -55,6 +55,28 @@ func (d *Database) RebuildRewardLiveStake(
 	return nil
 }
 
+// HealRewardLiveStake refreshes, in one metadata write transaction, the
+// reward_live_stake rows that disagree with their accounts, stamped with the
+// metadata tip slot, and returns how many it refreshed. The per-pool live
+// stake rows move with them.
+func (d *Database) HealRewardLiveStake(ctx context.Context) (int, error) {
+	var healed int
+	err := d.MetadataTxn(ctx, true).Do(func(t *Txn) error {
+		tip, err := d.metadata.GetTip(t.Metadata())
+		if err != nil {
+			return fmt.Errorf("read metadata tip: %w", err)
+		}
+		healed, err = d.metadata.HealRewardLiveStake(
+			tip.Point.Slot, t.Metadata(),
+		)
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("heal reward live stake: %w", err)
+	}
+	return healed, nil
+}
+
 // DeleteRewardStateAfterSlot deletes reward-state rows captured from
 // rolled-back blocks.
 func (d *Database) DeleteRewardStateAfterSlot(

@@ -979,6 +979,17 @@ WHERE pool_key_hash = ?`,
 					err,
 				)
 			}
+			// No reward_live_stake row delegates to the pool any more, so its
+			// pool_live_stake sums are all zero.
+			if _, err := db.ExecContext(ctx,
+				`DELETE FROM pool_live_stake WHERE pool_key_hash = ?`,
+				poolKeyHash,
+			); err != nil {
+				return fmt.Errorf(
+					"clear pool live stake of retired pool: %w",
+					err,
+				)
+			}
 			return nil
 		},
 	)
@@ -1015,6 +1026,12 @@ func (s *Store) DeactivateAccounts(
 					args = append(args, ref.Tag, ref.Key)
 				}
 				predicate := strings.Join(predicates, " OR ")
+				deactivated, err := s.accountRefsWhere(
+					ctx, db, "active = TRUE AND ("+predicate+")", args...,
+				)
+				if err != nil {
+					return fmt.Errorf("DeactivateAccounts: %w", err)
+				}
 				if _, err := db.ExecContext(
 					ctx,
 					s.dialect.Rebind(`
@@ -1044,10 +1061,63 @@ ON CONFLICT (credential_tag, staking_key) DO UPDATE SET
 				)...); err != nil {
 					return fmt.Errorf("DeactivateAccounts: %w", err)
 				}
+				if err := s.refreshAccountLiveStakeRows(
+					ctx, db, deactivated, atSlot,
+				); err != nil {
+					return fmt.Errorf("DeactivateAccounts: %w", err)
+				}
 			}
 			return nil
 		},
 	)
+}
+
+// accountRefsWhere returns the credentials of the account rows matching
+// where, a predicate over account.
+func (s *Store) accountRefsWhere(
+	ctx context.Context,
+	db queryer,
+	where string,
+	args ...any,
+) ([]models.StakeCredentialRef, error) {
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+SELECT credential_tag, staking_key FROM account WHERE `+where), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []models.StakeCredentialRef
+	for rows.Next() {
+		var (
+			tag uint8
+			key []byte
+		)
+		if err := rows.Scan(&tag, &key); err != nil {
+			return nil, err
+		}
+		refs = append(refs, models.NewStakeCredentialRef(tag, key))
+	}
+	return refs, rows.Err()
+}
+
+// refreshAccountLiveStakeRows refreshes the reward_live_stake rows, and with
+// them the pool_live_stake rows, of credentials whose registration or
+// delegation a bulk account write changed. The stored running UTxO total is
+// kept: the account write moved no UTxO.
+func (s *Store) refreshAccountLiveStakeRows(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) error {
+	for _, ref := range refs {
+		if err := s.refreshRewardLiveStakeAggregateDelta(
+			ctx, db, ref, slot, 0,
+		); err != nil {
+			return fmt.Errorf("refresh reward live stake: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetAccountSumsByCredential(

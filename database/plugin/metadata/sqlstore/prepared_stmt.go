@@ -53,6 +53,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 		rewardLiveStakeUpsertQuery,
 		rewardLiveStakeUpsertKeepPoolQuery,
 		rewardLiveStakeUtxoStakeQuery,
+		poolLiveStakeAddQuery,
 		insertUtxoQuery,
 		u.insertIgnore,
 		u.repairConflicted,

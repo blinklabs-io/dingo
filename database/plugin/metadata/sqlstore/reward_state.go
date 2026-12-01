@@ -867,23 +867,43 @@ func (s *Store) DeleteRewardOutputsForEpoch(
 	epoch uint64,
 	txn types.Txn,
 ) error {
-	return s.deleteRewardPair(
-		"outputs for epoch",
-		epoch,
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return err
+	}
+	err = s.withWriteTransaction(
 		txn,
-		func(q *sqlitequery.Queries, ctx context.Context, value int64) error {
+		func(db queryer, ctx context.Context) error {
+			q := s.operationalQueries(db)
+			credited, err := s.creditedEpochsIntersect(
+				ctx, db, []int64{sqlEpoch},
+			)
+			if err != nil {
+				return err
+			}
 			if err := q.DeleteRewardPoolOutputsForEpoch(
 				ctx,
-				value,
+				sqlEpoch,
 			); err != nil {
 				return err
 			}
-			return q.DeleteRewardAccountOutputsForEpoch(
+			if err := q.DeleteRewardAccountOutputsForEpoch(
 				ctx,
-				value,
-			)
+				sqlEpoch,
+			); err != nil {
+				return err
+			}
+			// The outputs of a credited round were pending credits.
+			if credited {
+				return s.rebuildPoolPendingReward(ctx, db)
+			}
+			return nil
 		},
 	)
+	if err != nil {
+		return fmt.Errorf("delete reward outputs for epoch: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) SaveRewardPoolOutputs(
@@ -1011,6 +1031,23 @@ func (s *Store) SaveRewardAccountOutputs(
 						id,
 					)
 				}
+			}
+			// Outputs are normally saved before their round is credited.
+			// Written into a credited round, they change pending credits.
+			epochs := make([]int64, 0, 1)
+			seenEpochs := make(map[int64]struct{}, 1)
+			for _, value := range uniqueParams {
+				if _, ok := seenEpochs[value.Epoch]; !ok {
+					seenEpochs[value.Epoch] = struct{}{}
+					epochs = append(epochs, value.Epoch)
+				}
+			}
+			credited, err := s.creditedEpochsIntersect(ctx, db, epochs)
+			if err != nil {
+				return err
+			}
+			if credited {
+				return s.rebuildPoolPendingReward(ctx, db)
 			}
 			return nil
 		},
@@ -1344,6 +1381,12 @@ func (s *Store) DeleteRewardStateAfterSlot(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			q := s.operationalQueries(db)
+			pendingChanged, err := s.rollbackChangesPendingReward(
+				ctx, db, sqlSlot,
+			)
+			if err != nil {
+				return err
+			}
 			pair := sqlitequery.DeleteRewardSnapshotsAfterSlotParams{
 				CapturedSlot: sqlSlot,
 				BoundarySlot: sqlSlot,
@@ -1417,7 +1460,15 @@ func (s *Store) DeleteRewardStateAfterSlot(
 			); err != nil {
 				return err
 			}
-			return s.deleteRewardCreditRoundsAfterSlot(ctx, db, slot)
+			if err := s.deleteRewardCreditRoundsAfterSlot(
+				ctx, db, slot,
+			); err != nil {
+				return err
+			}
+			if pendingChanged {
+				return s.rebuildPoolPendingReward(ctx, db)
+			}
+			return nil
 		},
 	)
 	if err != nil {
