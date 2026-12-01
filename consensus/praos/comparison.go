@@ -42,7 +42,8 @@ const (
 //  3. Otherwise, for a Praos-era view, prefer a candidate with the same
 //     issuer and slot only when it has a higher opcert issue number.
 //  4. Otherwise compare the tip VRF only when the era's VRF tiebreaker flavor
-//     is armed. Conway restricts this to tips at most 5 slots apart.
+//     is armed. Conway restricts this to tips at most 5 slots apart,
+//     including when compared with an earlier Shelley-family era.
 //
 // If no rule applies, this returns ChainEqual so callers keep the incumbent.
 func ComparePraosTips(
@@ -139,6 +140,12 @@ func praosVRFArmed(ours, cand PraosTiebreakerView) bool {
 func praosTiebreakerConfig(
 	ours, cand PraosTiebreakerView,
 ) (PraosTiebreakerConfig, bool) {
+	// The hard-fork combinator uses the later era's chain-order config for
+	// Shelley-family pairs. Only Conway and later have a restricted config.
+	if ours.TiebreakerConfig.Flavor == PraosTiebreakerUnrestricted &&
+		cand.TiebreakerConfig.Flavor == PraosTiebreakerRestricted {
+		return cand.TiebreakerConfig, true
+	}
 	if ours.TiebreakerConfig.known() {
 		return ours.TiebreakerConfig, true
 	}
