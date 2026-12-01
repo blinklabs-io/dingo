@@ -42,8 +42,10 @@ func (p GoRuntimeSampling) Validate() error {
 	host, port, err := net.SplitHostPort(p.Address)
 	ip, ipErr := netip.ParseAddr(host)
 	number, portErr := strconv.ParseUint(port, 10, 16)
-	if err != nil || ipErr != nil || portErr != nil || number == 0 || ip.IsUnspecified() ||
-		p.PeriodNS <= 0 || p.ReadTimeoutNS <= 0 ||
+	if err != nil || ipErr != nil || portErr != nil || number == 0 ||
+		ip.IsUnspecified() ||
+		p.PeriodNS <= 0 ||
+		p.ReadTimeoutNS <= 0 ||
 		p.ReadTimeoutNS > p.PeriodNS ||
 		p.MaximumBytes <= 0 ||
 		p.MaximumBytes == math.MaxInt64 {
@@ -165,25 +167,31 @@ func SampleGoRuntime(
 			return nil
 		}
 		count++
+		readStart := time.Now()
 		sample := GoRuntimeSample{
 			Identity:    p.Identity,
 			Sequence:    count,
 			Address:     plan.Address,
 			ScheduledNS: scheduled.Sub(j.start).Nanoseconds(),
-			ReadStartNS: time.Since(j.start).Nanoseconds(),
+			ReadStartNS: readStart.Sub(j.start).Nanoseconds(),
 		}
-		readCtx, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx),
-			time.Duration(plan.ReadTimeoutNS),
+		readCtx, cancel := samplingReadContext(
+			ctx,
+			readStart,
+			plan.ReadTimeoutNS,
 		)
 		err := p.VerifyEndpoint(readCtx, plan.Address)
 		if err == nil {
 			sample.Exposition, err = readGoRuntime(readCtx, client, plan)
 			err = errors.Join(err, p.VerifyEndpoint(readCtx, plan.Address))
 		}
-		err = errors.Join(err, readCtx.Err())
+		readEnd := time.Now()
+		err = errors.Join(
+			err,
+			samplingReadBudgetError(readStart, readEnd, plan.ReadTimeoutNS),
+		)
 		cancel()
-		sample.ReadEndNS = time.Since(j.start).Nanoseconds()
+		sample.ReadEndNS = readEnd.Sub(j.start).Nanoseconds()
 		sample.Complete, sample.Error = err == nil, errorText(err)
 		if action := availability.unavailable(p, plan.Address, err); action != "" {
 			sample.UnavailableAction, sample.UnavailableKind = action, "endpoint_absent"

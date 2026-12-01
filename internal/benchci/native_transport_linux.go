@@ -230,7 +230,10 @@ func ReduceNativeTransport(
 					switch event.Name {
 					case "write_failed":
 						failures++
-					case "enqueue_started", "dequeued", "write_started", "write_completed":
+					case "enqueue_started",
+						"dequeued",
+						"write_started",
+						"write_completed":
 						return nil, errors.New(
 							"unassigned native request claims queue or write activity",
 						)
@@ -272,8 +275,17 @@ func ReduceNativeTransport(
 			Request:         request,
 			CompressedFrame: o.Name == "blockfetch.frame.transport",
 		}
-		for field, target := range map[string]*uint64{"receive.id": &row.Receive, "receive.frame_id": &row.Frame, "receive.frame_index": &row.FrameIndex, "receive.frame.blocks": &row.FrameBlocks, "request.block_index": &row.RangeIndex} {
-			if *target, err = nativeUnsignedValue(o.Attributes, field); err != nil {
+		for _, field := range []struct {
+			name   string
+			target *uint64
+		}{
+			{"receive.id", &row.Receive},
+			{"receive.frame_id", &row.Frame},
+			{"receive.frame_index", &row.FrameIndex},
+			{"receive.frame.blocks", &row.FrameBlocks},
+			{"request.block_index", &row.RangeIndex},
+		} {
+			if *field.target, err = nativeUnsignedValue(o.Attributes, field.name); err != nil {
 				return nil, err
 			}
 		}

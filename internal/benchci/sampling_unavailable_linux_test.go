@@ -190,3 +190,55 @@ func TestUnavailableSamplerReadsNeverBecomeEmptyMeasurements(t *testing.T) {
 		})
 	}
 }
+
+func TestUnavailableRestoreReadRejectsUnqualifiedSchedule(t *testing.T) {
+	t.Parallel()
+	window := MeasurementWindow{StartNS: 1_000_000_000, EndNS: 121_000_000_000}
+	read := ReadBracket{StartNS: 62_000_000_000, EndNS: 62_001_000_000}
+	for _, change := range []string{"missing lateness", "negative lateness", "late", "early start", "outside window", "negative declaration", "no lateness bound", "timeout outside window"} {
+		t.Run(change, func(t *testing.T) {
+			node := unavailableReadFixture(t)
+			start := &node.runtimeActionRows[0]
+			var data map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(start.Data, &data))
+			switch change {
+			case "missing lateness":
+				delete(data, "lateness_ns")
+			case "negative lateness":
+				data["lateness_ns"] = json.RawMessage(`-1`)
+			case "late":
+				raw, err := json.Marshal(
+					node.runtimeActions[0].MaximumLatenessNS + 1,
+				)
+				require.NoError(t, err)
+				data["lateness_ns"] = raw
+			case "early start":
+				start.ElapsedNS = window.StartNS + node.runtimeActions[0].AtNS - 1
+			case "outside window":
+				start.ElapsedNS = window.EndNS
+			case "negative declaration":
+				node.runtimeActions[0].AtNS = -1
+			case "no lateness bound":
+				node.runtimeActions[0].MaximumLatenessNS = 0
+			case "timeout outside window":
+				node.runtimeActions[0].TimeoutNS = window.EndNS - window.StartNS + 1
+			}
+			action, err := json.Marshal(node.runtimeActions[0])
+			require.NoError(t, err)
+			data["action"] = action
+			start.Data, err = json.Marshal(data)
+			require.NoError(t, err)
+			_, err = node.unavailableRead(
+				"go_runtime",
+				"restart",
+				"endpoint_absent",
+				"dial absent",
+				62,
+				read.StartNS,
+				read,
+				window,
+			)
+			require.Error(t, err)
+		})
+	}
+}

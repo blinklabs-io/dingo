@@ -65,8 +65,8 @@ func TestReferenceEventLogRequiresExplicitNativeProfileAndOutput(t *testing.T) {
 		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments = append(s.Arguments, "+RTS", "-lg", "-RTS") },
 		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments = append([]string{"--RTS"}, s.Arguments...) },
 		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments[4] = "-A1m" },
-		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments[5] = "-l-g" },
-		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments[6] = "-ol/other" },
+		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments[4] = "-l-g" },
+		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments[5] = "-ol/other" },
 		func(_ *ReferenceEventLog, s *ProcessSpec) { s.Arguments = append(s.Arguments, "-lg") },
 		func(_ *ReferenceEventLog, s *ProcessSpec) {
 			s.Arguments = append(s.Arguments[:7], "--nonmoving-gc", "-RTS")

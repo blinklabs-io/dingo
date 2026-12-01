@@ -59,7 +59,9 @@ func TestLocalSnapshotOutcomesKeepTheirOwnNativeDurations(t *testing.T) {
 	for _, outcome := range []string{"completed", "failed", "cancelled"} {
 		observation := snapshotObservationFixture(t)
 		observation.Attributes["snapshot.outcome"], _ = json.Marshal(outcome)
-		observation.Attributes["snapshot.finalized"], _ = json.Marshal(outcome == "completed")
+		observation.Attributes["snapshot.finalized"], _ = json.Marshal(
+			outcome == "completed",
+		)
 		snapshot, err := ReduceNativeSnapshot(observation)
 		require.NoError(t, err)
 		require.Equal(t, outcome, snapshot.Outcome)
@@ -129,4 +131,15 @@ func TestLocalSnapshotCannotBorrowSuccessTimingOrLedgerPoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, snapshot.DurationNS)
 	require.Equal(t, &SnapshotPoint{}, snapshot.Point)
+}
+
+func TestNativeAttributeTypeErrorRetainsItsKeyAndCause(t *testing.T) {
+	observation := snapshotObservationFixture(t)
+	observation.Attributes["snapshot.duration_ns"] = json.RawMessage(
+		`"5000000"`,
+	)
+	_, err := ReduceNativeSnapshot(observation)
+	require.ErrorContains(t, err, "snapshot.duration_ns")
+	var cause *json.UnmarshalTypeError
+	require.ErrorAs(t, err, &cause)
 }

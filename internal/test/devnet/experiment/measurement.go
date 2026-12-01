@@ -47,14 +47,24 @@ func (j *Journal) MeasureBoundary(
 	}
 	now := time.Now()
 	if scheduled.Before(j.start) || now.Before(scheduled) {
-		return errors.New("measurement boundary precedes recording or has not occurred")
+		return errors.New(
+			"measurement boundary precedes recording or has not occurred",
+		)
 	}
-	return j.Append("controller", 0, "trial.measurement."+kind, now, MeasurementBoundary{
-		Scheduled: scheduled.UTC(), ScheduledNS: scheduled.Sub(j.start).Nanoseconds(),
-		OccurredNS: now.Sub(j.start).Nanoseconds(), DurationNS: int64(duration),
-		WakeLatenessNS: now.Sub(scheduled).Nanoseconds(),
-	})
+	return j.Append(
+		"controller",
+		0,
+		"trial.measurement."+kind,
+		now,
+		MeasurementBoundary{
+			Scheduled: scheduled.UTC(), ScheduledNS: scheduled.Sub(j.start).Nanoseconds(),
+			OccurredNS: now.Sub(j.start).
+				Nanoseconds(),
+			DurationNS:     int64(duration),
+			WakeLatenessNS: now.Sub(scheduled).Nanoseconds(),
+		},
+	)
 }
 
-// Equal deliberately ignores the monotonic component that Round(0) removes.
+// nativeMonotonicTime detects the monotonic component removed by Round(0).
 func nativeMonotonicTime(at time.Time) bool { return at != at.Round(0) }

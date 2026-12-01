@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -114,4 +115,20 @@ func TestSamplingDisruptionAllowsClosedStateDuringSameProcessReexec(
 	p.Identity = identity
 	end()
 	require.Empty(t, disruptions.unavailable(p, endpoint, missing))
+}
+
+func TestIPv6SamplerEndpointAbsencePreservesTypedDialFailure(t *testing.T) {
+	t.Parallel()
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	identity, err := InspectProcess(os.Getpid())
+	require.NoError(t, err)
+	process := &Process{Identity: identity}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err = process.VerifyEndpoint(ctx, address)
+	require.Error(t, err)
+	require.True(t, absentEndpoint(err, address), "%v", err)
 }

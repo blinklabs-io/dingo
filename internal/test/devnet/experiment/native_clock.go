@@ -103,7 +103,10 @@ func readNativeStatus(raw json.RawMessage) (*NativeStatus, error) {
 	if status.Code == nil {
 		return nil, errors.New("native status lacks its explicit SDK code")
 	}
-	return &NativeStatus{Code: *status.Code, Description: status.Description}, nil
+	return &NativeStatus{
+		Code:        *status.Code,
+		Description: status.Description,
+	}, nil
 }
 
 // NativeObservations shares record classification and validation with capture
@@ -213,6 +216,9 @@ func nativeAttributes(
 		if _, ok := result[attr.Key]; ok {
 			return nil, errors.New("duplicate native attribute")
 		}
+		if len(attr.Value.Value) == 0 {
+			return nil, errors.New("native attribute lacks its nested value")
+		}
 		result[attr.Key] = attr.Value.Value
 	}
 	return result, nil
@@ -298,7 +304,9 @@ func nativeEvents(span *nativeSpan, clock NativeClock) ([]NativeEvent, error) {
 		}
 		for _, key := range []string{"observation.clock_origin", "observation.start_ns", "observation.end_ns"} {
 			if _, ok := attrs[key]; ok {
-				return nil, errors.New("native event contains span clock metadata")
+				return nil, errors.New(
+					"native event contains span clock metadata",
+				)
 			}
 		}
 		observation := NativeEvent{

@@ -57,8 +57,18 @@ func TestResourceRatesUseReadBracketsAndPreserveCounterUnits(t *testing.T) {
 	require.InDelta(t, 0.49504950495049505, result.CPUCoreLower, 1e-14)
 	require.InDelta(t, 0.5050505050505051, result.CPUCoreUpper, 1e-14)
 	require.EqualValues(t, 1000, result.ReadBytes.Delta)
-	require.InDelta(t, 990.0990099009902, result.ReadBytes.PerSecondLower, 1e-10)
-	require.InDelta(t, 1010.1010101010102, result.ReadBytes.PerSecondUpper, 1e-10)
+	require.InDelta(
+		t,
+		990.0990099009902,
+		result.ReadBytes.PerSecondLower,
+		1e-10,
+	)
+	require.InDelta(
+		t,
+		1010.1010101010102,
+		result.ReadBytes.PerSecondUpper,
+		1e-10,
+	)
 	require.EqualValues(t, 2000, result.WriteBytes.Delta)
 	require.EqualValues(t, 3000, result.ReadChars.Delta)
 	require.EqualValues(t, 4000, result.WriteChars.Delta)
@@ -111,7 +121,9 @@ func TestResourceWindowBoundariesAreRetainedWithoutProration(t *testing.T) {
 	require.Equal(t, "after", result.Location)
 }
 
-func TestResourceZeroWorkAndFullWidthCounterDeltasRemainMeasurable(t *testing.T) {
+func TestResourceZeroWorkAndFullWidthCounterDeltasRemainMeasurable(
+	t *testing.T,
+) {
 	t.Parallel()
 	before, after := resourceCounterPair()
 	after.CPUSeconds = before.CPUSeconds
@@ -132,7 +144,11 @@ func TestResourceZeroWorkAndFullWidthCounterDeltasRemainMeasurable(t *testing.T)
 		after,
 		MeasurementWindow{StartNS: 0, EndNS: math.MaxInt64},
 	)
-	require.NoError(t, err, "the exact cadence and read-time bounds are inclusive")
+	require.NoError(
+		t,
+		err,
+		"the exact cadence and read-time bounds are inclusive",
+	)
 }
 
 func TestResourceRatesRejectGapsResetsAndMixedGenerations(t *testing.T) {
@@ -167,4 +183,18 @@ func TestResourceRatesRejectGapsResetsAndMixedGenerations(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestResourceReadDiagnosticsIdentifySourceSequenceAndCondition(
+	t *testing.T,
+) {
+	before, after := resourceCounterPair()
+	after.RSSBytes = 0
+	_, err := ReduceResourceInterval(
+		before,
+		after,
+		MeasurementWindow{StartNS: 0, EndNS: 2_000_000_000},
+	)
+	require.ErrorContains(t, err, `source "node" sequence 2`)
+	require.ErrorContains(t, err, "RSS bytes are zero")
 }

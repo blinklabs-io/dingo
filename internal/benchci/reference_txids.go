@@ -17,7 +17,6 @@
 package benchci
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,7 +76,9 @@ func ParseReferenceWireTxIDs(raw json.RawMessage) ([]ReferenceWireTxID, error) {
 		var era uint16
 		for scanner.take("S") {
 			if era == 255 {
-				return nil, errors.New("reference hard-fork transaction alternative overflows")
+				return nil, errors.New(
+					"reference hard-fork transaction alternative overflows",
+				)
 			}
 			era++
 			if err := scanner.want("("); err != nil {
@@ -93,8 +94,7 @@ func ParseReferenceWireTxIDs(raw json.RawMessage) ([]ReferenceWireTxID, error) {
 			return nil, errors.New("truncated reference transaction hash")
 		}
 		hash := scanner.rest[:64]
-		decoded, err := hex.DecodeString(hash)
-		if err != nil || len(decoded) != 32 || hex.EncodeToString(decoded) != hash {
+		if !referenceHash(hash) {
 			return nil, errors.New("invalid full reference transaction hash")
 		}
 		scanner.rest = scanner.rest[64:]

@@ -18,6 +18,7 @@ package benchci
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -87,7 +88,8 @@ func ReduceForgeTardiness(
 	}
 	if node.ReferenceForge != nil {
 		for _, attempt := range node.ReferenceForge.Attempts {
-			if attempt.Source != node.Name || attempt.Generation != generation ||
+			if attempt.Source != node.Name ||
+				attempt.Generation != generation ||
 				len(attempt.Observations) == 0 {
 				return nil, errors.New(
 					"reference forge tardiness crosses source lifetimes or lacks its loop entry",
@@ -119,9 +121,15 @@ func ReduceForgeTardiness(
 	for index := range rows {
 		row := &rows[index]
 		if row.Source == "" || row.Sequence == 0 {
-			return nil, errors.New("forge tardiness lacks native record identity")
+			return nil, errors.New(
+				"forge tardiness lacks native record identity",
+			)
 		}
-		occurrence, qualificationErr := QualifyUTCOccurrence(row.At, bound, window)
+		occurrence, qualificationErr := QualifyUTCOccurrence(
+			row.At,
+			bound,
+			window,
+		)
 		if qualificationErr == nil {
 			row.Occurrence = &occurrence
 			row.Inside = occurrence.Location == "inside"
@@ -136,15 +144,22 @@ func ReduceForgeTardiness(
 		var chosen *SlotStartBounds
 		for _, clock := range node.SlotClocks {
 			if clock.Source != node.Name || clock.Generation != generation {
-				return nil, errors.New("forge calendar crosses daemon generations")
+				return nil, errors.New(
+					"forge calendar crosses daemon generations",
+				)
 			}
 			start, err := clock.Schedule.SlotStart(slot)
-			if err != nil {
+			if errors.Is(err, errSlotClockCoverage) {
 				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("forge slot calendar: %w", err)
 			}
 			if chosen != nil &&
 				(!chosen.Earliest.Equal(start.Earliest) || !chosen.Latest.Equal(start.Latest)) {
-				return nil, errors.New("forge slot has contradictory acquired calendar boundaries")
+				return nil, errors.New(
+					"forge slot has contradictory acquired calendar boundaries",
+				)
 			}
 			chosen = &start
 			row.Calendars = append(

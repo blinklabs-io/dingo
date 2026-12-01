@@ -211,6 +211,7 @@ func suiteBehaviorInputs(plan json.RawMessage, inputRoot string) (any, error) {
 		p["id"] = "<trial-id>"
 	}
 	files := map[string]any{}
+	verifiedAddresses := map[string][]byte{}
 	names := []string{}
 	for name := range expected {
 		names = append(names, name)
@@ -231,6 +232,9 @@ func suiteBehaviorInputs(plan json.RawMessage, inputRoot string) (any, error) {
 				"comparison input %s differs from attested source",
 				name,
 			)
+		}
+		if filepath.Base(name) == "faucet.addr" {
+			verifiedAddresses[name] = raw
 		}
 		switch strings.ToLower(filepath.Ext(name)) {
 		case ".json":
@@ -270,10 +274,7 @@ func suiteBehaviorInputs(plan json.RawMessage, inputRoot string) (any, error) {
 			suiteProfileGenerator(v, refs)
 		}
 		if filepath.Base(name) == "faucet.addr" {
-			raw, err := root.ReadFile(name)
-			if err != nil {
-				return nil, err
-			}
+			raw := verifiedAddresses[name]
 			address, err := common.NewAddress(strings.TrimSpace(string(raw)))
 			if err != nil {
 				return nil, err

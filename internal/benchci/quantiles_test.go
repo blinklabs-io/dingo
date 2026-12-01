@@ -138,7 +138,7 @@ func TestLatencyQuantileDistinguishesExactZeroAndUnknown(t *testing.T) {
 		1,
 	)
 	require.NoError(t, err)
-	require.EqualValues(t, math.MaxInt64, result.LowerNS)
+	require.EqualValues(t, int64(math.MaxInt64), result.LowerNS)
 	require.True(t, result.LowerExclusive)
 	require.Nil(t, result.UpperNS)
 	require.Nil(t, result.ValueNS)

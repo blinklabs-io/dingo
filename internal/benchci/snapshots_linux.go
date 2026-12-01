@@ -51,10 +51,16 @@ func nativeValue(attrs map[string]json.RawMessage, key string, into any) error {
 	if len(attrs[key]) == 0 || bytes.Equal(attrs[key], []byte("null")) {
 		return fmt.Errorf("native observation lacks %s", key)
 	}
-	return json.Unmarshal(attrs[key], into)
+	if err := json.Unmarshal(attrs[key], into); err != nil {
+		return fmt.Errorf("native observation attribute %s: %w", key, err)
+	}
+	return nil
 }
 
-func nativeUnsignedValue(attrs map[string]json.RawMessage, key string) (uint64, error) {
+func nativeUnsignedValue(
+	attrs map[string]json.RawMessage,
+	key string,
+) (uint64, error) {
 	var text string
 	if err := nativeValue(attrs, key, &text); err != nil {
 		return 0, err
@@ -68,7 +74,9 @@ func nativeUnsignedValue(attrs map[string]json.RawMessage, key string) (uint64, 
 
 // ReduceNativeSnapshot requires both native timing evidence and the writer's
 // explicit local duration. A successful asynchronous request is not a snapshot.
-func ReduceNativeSnapshot(observation experiment.NativeObservation) (NativeSnapshot, error) {
+func ReduceNativeSnapshot(
+	observation experiment.NativeObservation,
+) (NativeSnapshot, error) {
 	var result NativeSnapshot
 	if observation.Name != "snapshot.local" || observation.Source == "" ||
 		observation.Sequence == 0 {
@@ -92,7 +100,8 @@ func ReduceNativeSnapshot(observation experiment.NativeObservation) (NativeSnaps
 			return result, err
 		}
 	}
-	if trigger == "" || (outcome != "completed" && outcome != "failed" && outcome != "cancelled") ||
+	if trigger == "" ||
+		(outcome != "completed" && outcome != "failed" && outcome != "cancelled") ||
 		finalized != (outcome == "completed") {
 		return result, errors.New("inconsistent native local snapshot outcome")
 	}
@@ -101,7 +110,9 @@ func ReduceNativeSnapshot(observation experiment.NativeObservation) (NativeSnaps
 		return result, err
 	}
 	if reportedDuration < 0 || reportedDuration != duration {
-		return result, errors.New("snapshot duration differs from its native interval")
+		return result, errors.New(
+			"snapshot duration differs from its native interval",
+		)
 	}
 	result = NativeSnapshot{
 		Observation: observation,
@@ -116,7 +127,10 @@ func ReduceNativeSnapshot(observation experiment.NativeObservation) (NativeSnaps
 		if err != nil {
 			return NativeSnapshot{}, err
 		}
-		point.Number, err = nativeUnsignedValue(attrs, "snapshot.tip_block_number")
+		point.Number, err = nativeUnsignedValue(
+			attrs,
+			"snapshot.tip_block_number",
+		)
 		if err != nil {
 			return NativeSnapshot{}, err
 		}
@@ -125,8 +139,11 @@ func ReduceNativeSnapshot(observation experiment.NativeObservation) (NativeSnaps
 		}
 		hash, hashErr := hex.DecodeString(point.Hash)
 		if hashErr != nil ||
-			len(hash) != 32 && (point.Hash != "" || point.Slot != 0 || point.Number != 0) {
-			return NativeSnapshot{}, errors.New("invalid full snapshot ledger point")
+			len(hash) != 32 &&
+				(point.Hash != "" || point.Slot != 0 || point.Number != 0) {
+			return NativeSnapshot{}, errors.New(
+				"invalid full snapshot ledger point",
+			)
 		}
 		result.Point = &point
 	} else {

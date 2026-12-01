@@ -168,22 +168,25 @@ func TestSlotClockPreservesLargePicosecondsAndNegativeUnixRounding(
 ) {
 	t.Parallel()
 	wire, eras := slotClockFixture(t)
-	// A relative picosecond count beyond JSON's exact integer range stays exact.
+	// Large picosecond counts retain every digit, including a fractional
+	// system start that cannot be represented exactly in binary64.
 	eras[0].([]any)[1].([]any)[0] = new(big.Int).SetUint64(864000000000000000)
 	var err error
 	wire.EraHistoryCBOR, err = cbor.Encode(eras)
 	require.NoError(t, err)
 	wire.SystemStartCBOR, err = cbor.Encode(
-		[]any{uint64(1900), uint64(1), uint64(1)},
+		[]any{uint64(1900), uint64(1), uint64(10000000000000001)},
 	)
 	require.NoError(t, err)
 	model, err := DecodeSlotClock(wire)
 	require.NoError(t, err)
+	require.Equal(t, "-2208978799999999999999", model.SystemStartPicoseconds)
+	require.Equal(t, "864000000000000000", *model.Eras[0].EndPicoseconds)
 	boundary, err := model.SlotStart(0)
 	require.NoError(t, err)
 	require.Equal(
 		t,
-		time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(1900, 1, 1, 2, 46, 40, 0, time.UTC),
 		boundary.Earliest,
 	)
 	require.Equal(t, boundary.Earliest.Add(time.Nanosecond), boundary.Latest)

@@ -36,11 +36,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(t *testing.T) {
+func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(
+	t *testing.T,
+) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	blocks, err := fixtures.GenerateConwayChainWithTransactions(1, common.Blake2b256{}, 100, 10, 8)
+	blocks, err := fixtures.GenerateConwayChainWithTransactions(
+		1,
+		common.Blake2b256{},
+		100,
+		10,
+		8,
+	)
 	require.NoError(t, err)
 	// The devnet runner's TMPDIR can already exceed sun_path's pathname budget.
 	socketDirectory, err := os.MkdirTemp("/tmp", "dingo-selected-")
@@ -77,16 +85,22 @@ func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(t *testing.
 						return pcommon.NewPointOrigin(), tip, nil
 					},
 				),
-				chainsync.WithRequestNextFunc(func(c chainsync.CallbackContext) error {
-					mu.Lock()
-					defer mu.Unlock()
-					if next == len(blocks) {
-						return c.Server.AwaitReply()
-					}
-					block := blocks[next]
-					next++
-					return c.Server.RollForward(uint(block.Type()), block.Cbor(), tip)
-				}),
+				chainsync.WithRequestNextFunc(
+					func(c chainsync.CallbackContext) error {
+						mu.Lock()
+						defer mu.Unlock()
+						if next == len(blocks) {
+							return c.Server.AwaitReply()
+						}
+						block := blocks[next]
+						next++
+						return c.Server.RollForward(
+							uint(block.Type()),
+							block.Cbor(),
+							tip,
+						)
+					},
+				),
 			)),
 		)
 		if err != nil {
@@ -97,7 +111,9 @@ func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(t *testing.
 		serverDone <- server.Close(context.WithoutCancel(ctx))
 	}()
 	directory := t.TempDir()
-	journal, file, err := experiment.OpenJournal(filepath.Join(directory, "execution.jsonl"))
+	journal, file, err := experiment.OpenJournal(
+		filepath.Join(directory, "execution.jsonl"),
+	)
 	require.NoError(t, err)
 	observer := StartObservers(
 		ctx,
@@ -107,7 +123,9 @@ func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(t *testing.
 		WithSelectedChainProtocol(),
 		WithObservationJournal(journal),
 	)
-	t.Cleanup(func() { cancel(); observer.Stop(); _ = file.Close(); <-serverDone })
+	t.Cleanup(
+		func() { cancel(); observer.Stop(); _ = file.Close(); <-serverDone },
+	)
 	require.NoError(t, observer.AwaitSelectedReady(ctx))
 	for _, block := range blocks {
 		err = observer.Group().
@@ -131,23 +149,38 @@ func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(t *testing.
 	require.NoError(t, err)
 	defer input.Close()
 	count := 0
-	require.NoError(t, experiment.ReadJournal(input, func(row experiment.Record) error {
-		require.Equal(t, "reference.selected_chain", row.Source)
-		if row.Kind != "chain.roll_forward" {
+	require.NoError(
+		t,
+		experiment.ReadJournal(input, func(row experiment.Record) error {
+			require.Equal(t, "reference.selected_chain", row.Source)
+			if row.Kind != "chain.roll_forward" {
+				return nil
+			}
+			var body struct {
+				Header ObservedHeader `json:"header"`
+				Type   uint           `json:"block_type"`
+				CBOR   []byte         `json:"block_cbor"`
+			}
+			require.NoError(t, json.Unmarshal(row.Data, &body))
+			require.Less(t, count, len(blocks))
+			require.EqualValues(t, blocks[count].Type(), body.Type)
+			require.Equal(t, blocks[count].Cbor(), body.CBOR)
+			require.Equal(t, blocks[count].Hash().Bytes(), body.Header.Hash)
+			count++
 			return nil
-		}
-		var body struct {
-			Header ObservedHeader `json:"header"`
-			Type   uint           `json:"block_type"`
-			CBOR   []byte         `json:"block_cbor"`
-		}
-		require.NoError(t, json.Unmarshal(row.Data, &body))
-		require.Less(t, count, len(blocks))
-		require.EqualValues(t, blocks[count].Type(), body.Type)
-		require.Equal(t, blocks[count].Cbor(), body.CBOR)
-		require.Equal(t, blocks[count].Hash().Bytes(), body.Header.Hash)
-		count++
-		return nil
-	}))
+		}),
+	)
 	require.Equal(t, len(blocks), count)
+}
+
+func TestSelectedChainObserverWithoutMembersIsReady(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	selected := StartObservers(ctx, nil, 42, nil, WithSelectedChainProtocol())
+	defer selected.Stop()
+	require.NoError(t, selected.AwaitSelectedReady(ctx))
+	headers := StartObservers(ctx, nil, 42, nil)
+	defer headers.Stop()
+	require.ErrorContains(t, headers.AwaitSelectedReady(ctx), "NtC mode")
 }

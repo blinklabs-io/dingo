@@ -1631,9 +1631,7 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 	goEpoch, hasGo := priorEpoch(epoch, 2)
 	// Explicit Shelley-at-zero bootstraps seed Set and Go from genesis Mark.
 	// Those seeded positions keep reading mark[0] until rotation replaces them.
-	genesis := ls.config.CardanoNodeConfig
-	if genesis != nil && genesis.TestShelleyHardForkAtEpoch != nil &&
-		*genesis.TestShelleyHardForkAtEpoch == 0 {
+	if shelleyDeclaredAtGenesis(ls.config.CardanoNodeConfig) {
 		if !hasSet {
 			setEpoch, hasSet = 0, true
 		}

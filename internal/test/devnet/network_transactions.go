@@ -18,10 +18,13 @@ package devnet
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -37,33 +40,73 @@ type trialTransactions struct {
 	plan  NetworkExperiment
 }
 
-func (t *trialTransactions) referenceAdmissions() error {
+func (t *trialTransactions) referenceAdmissions(
+	artifacts map[string]experiment.RawArtifact,
+) error {
 	for _, node := range t.plan.Nodes {
 		if node.ReferenceTxConfiguration == nil {
 			continue
 		}
 		if node.Mode != "managed" {
-			return errors.New("reference admission accounting requires a sealed managed source")
+			return errors.New(
+				"reference admission accounting requires a sealed managed source",
+			)
 		}
 		if err := node.ReferenceTxConfiguration.Validate(node.Process); err != nil {
 			return err
 		}
-		name := fmt.Sprintf("%s.%d.stdout.raw.gz", node.Process.Name, node.Process.Generation)
+		name := fmt.Sprintf(
+			"%s.%d.stdout.raw.gz",
+			node.Process.Name,
+			node.Process.Generation,
+		)
+		artifact, ok := artifacts[node.Process.Name]
+		if !ok || artifact.Artifact != name || artifact.Compression != "gzip" ||
+			!artifact.Complete ||
+			artifact.Error != "" ||
+			artifact.Bytes < 0 ||
+			artifact.StoredBytes <= 0 {
+			return errors.New(
+				"reference admission source lacks its finalized stdout manifest",
+			)
+		}
 		file, err := os.Open(filepath.Join(t.plan.ArtifactDirectory, name))
 		if err != nil {
 			return err
 		}
-		stream, err := gzip.NewReader(file)
+		info, err := file.Stat()
+		if err != nil {
+			return errors.Join(err, file.Close())
+		}
+		if !info.Mode().IsRegular() || info.Size() != artifact.StoredBytes {
+			return errors.Join(
+				errors.New(
+					"reference admission stored source length or type differs",
+				),
+				file.Close(),
+			)
+		}
+		stored := admissionArtifactHash{Hash: sha256.New()}
+		original := admissionArtifactHash{Hash: sha256.New()}
+		stream, err := gzip.NewReader(io.TeeReader(file, &stored))
 		if err != nil {
 			return errors.Join(err, file.Close())
 		}
 		facts, readErr := benchci.ReadReferenceAdmissionFactsV1(
-			stream,
+			io.TeeReader(stream, &original),
 			node.Process.Name+".stdout",
 			node.Process.Generation,
 		)
 		if err = errors.Join(readErr, stream.Close(), file.Close()); err != nil {
 			return err
+		}
+		if stored.bytes != artifact.StoredBytes ||
+			original.bytes != artifact.Bytes ||
+			hex.EncodeToString(stored.Sum(nil)) != artifact.StoredSHA256 ||
+			hex.EncodeToString(original.Sum(nil)) != artifact.SHA256 {
+			return errors.New(
+				"reference admission stdout differs from finalized source manifest",
+			)
 		}
 		for _, fact := range facts {
 			if err = t.state.Admission(node.Process.Name, fact); err != nil {
@@ -283,4 +326,15 @@ func verifyExpectedOutcomes(
 		)
 	}
 	return nil
+}
+
+type admissionArtifactHash struct {
+	hash.Hash
+	bytes int64
+}
+
+func (h *admissionArtifactHash) Write(data []byte) (int, error) {
+	n, err := h.Hash.Write(data)
+	h.bytes += int64(n)
+	return n, err
 }

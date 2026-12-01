@@ -213,6 +213,8 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		p.VerifyEndpoint(ctx, filepath.Join(s.StateDirectory, "node.socket")),
 	)
 	require.Error(t, p.VerifyEndpoint(ctx, "127.0.0.1:1"))
+	_, err = p.FinalizedStreamArtifact("stdout")
+	require.ErrorContains(t, err, "not finalized")
 	attached, err := AttachProcess(s, p.Identity.PID, j)
 	require.NoError(t, err)
 	require.Error(
@@ -301,6 +303,10 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		if r.Kind == "stream.final" {
 			var artifact RawArtifact
 			require.NoError(t, json.Unmarshal(r.Data, &artifact))
+			stream := strings.TrimPrefix(r.Source, p.Spec.Name+".")
+			owned, err := p.FinalizedStreamArtifact(stream)
+			require.NoError(t, err)
+			require.Equal(t, artifact, owned)
 			require.True(t, artifact.Complete)
 			require.Equal(t, "gzip", artifact.Compression)
 			path := filepath.Join(p.directory, artifact.Artifact)

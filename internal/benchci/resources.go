@@ -19,6 +19,7 @@ package benchci
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 )
@@ -106,23 +107,49 @@ func ReduceResourceInterval(
 		id.BootID == "" || id.PID <= 0 || id.StartTicks == 0 ||
 		imageErr != nil || len(image) != 32 || id != after.Identity ||
 		before.Sequence == 0 || after.Sequence <= before.Sequence {
-		return result, errors.New("invalid resource window, generation or source order")
+		return result, errors.New(
+			"invalid resource window, generation or source order",
+		)
 	}
 	for _, sample := range []ResourceCounters{before, after} {
-		if sample.Read.StartNS < 0 || sample.Read.EndNS < sample.Read.StartNS ||
-			sample.Read.EndNS-sample.Read.StartNS > int64(100*time.Millisecond) ||
-			math.IsNaN(sample.CPUSeconds) || math.IsInf(sample.CPUSeconds, 0) ||
-			sample.CPUSeconds < 0 || sample.RSSBytes == 0 || sample.OSThreads <= 0 {
-			return result, errors.New("invalid resource read bracket, counter or gauge")
+		var condition string
+		switch {
+		case sample.Read.StartNS < 0:
+			condition = "negative read start"
+		case sample.Read.EndNS < sample.Read.StartNS:
+			condition = "read end precedes read start"
+		case sample.Read.EndNS-sample.Read.StartNS > int64(100*time.Millisecond):
+			condition = "read bracket exceeds 100ms"
+		case math.IsNaN(sample.CPUSeconds) || math.IsInf(sample.CPUSeconds, 0):
+			condition = "CPU seconds are not finite"
+		case sample.CPUSeconds < 0:
+			condition = "CPU seconds are negative"
+		case sample.RSSBytes == 0:
+			condition = "RSS bytes are zero"
+		case sample.OSThreads <= 0:
+			condition = "OS thread count is not positive"
+		}
+		if condition != "" {
+			return result, fmt.Errorf(
+				"invalid resource read bracket, counter or gauge: source %q sequence %d: %s",
+				sample.Identity.Source,
+				sample.Sequence,
+				condition,
+			)
 		}
 	}
 	minimum := after.Read.StartNS - before.Read.EndNS
 	maximum := after.Read.EndNS - before.Read.StartNS
-	if minimum < int64(900*time.Millisecond) || maximum > int64(1100*time.Millisecond) {
-		return result, errors.New("resource read interval outside one second +/-10 percent")
+	if minimum < int64(900*time.Millisecond) ||
+		maximum > int64(1100*time.Millisecond) {
+		return result, errors.New(
+			"resource read interval outside one second +/-10 percent",
+		)
 	}
-	if after.CPUSeconds < before.CPUSeconds || after.ReadBytes < before.ReadBytes ||
-		after.WriteBytes < before.WriteBytes || after.ReadChars < before.ReadChars ||
+	if after.CPUSeconds < before.CPUSeconds ||
+		after.ReadBytes < before.ReadBytes ||
+		after.WriteBytes < before.WriteBytes ||
+		after.ReadChars < before.ReadChars ||
 		after.WriteChars < before.WriteChars {
 		return result, errors.New("resource cumulative counter decreased")
 	}

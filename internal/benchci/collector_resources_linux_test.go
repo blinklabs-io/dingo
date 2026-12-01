@@ -230,8 +230,12 @@ func TestRecordedHostClockRetainsLocalBoundsWithoutUTCQualification(
 	require.Empty(t, result.HostClockUnavailable)
 	require.False(t, result.UTCWindow.Clock.Synchronized)
 	require.Len(t, result.HostClock.Pairs, 7)
-	require.EqualValues(t, 2_149_999_998, result.HostWindow.Start.EarliestNS)
-	require.EqualValues(t, 5_150_000_002, result.HostWindow.End.LatestNS)
+	require.EqualValues(
+		t,
+		int64(2_149_999_998),
+		result.HostWindow.Start.EarliestNS,
+	)
+	require.EqualValues(t, int64(5_150_000_002), result.HostWindow.End.LatestNS)
 }
 
 func TestRecordedHostClockRejectsLostPairsStepsAndIdentityChanges(

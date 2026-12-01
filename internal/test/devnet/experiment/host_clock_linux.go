@@ -34,7 +34,7 @@ func ReadHostClockPair() HostClockPair {
 	err = errors.Join(err, unix.ClockGettime(unix.CLOCK_MONOTONIC, &after))
 	pair := HostClockPair{Error: errorText(err)}
 	for _, ts := range []unix.Timespec{before, wall, after} {
-		if ts.Sec < 0 || ts.Sec > (math.MaxInt64-999999999)/1000000000 ||
+		if ts.Sec < 0 || int64(ts.Sec) > (math.MaxInt64-999999999)/1000000000 ||
 			ts.Nsec < 0 ||
 			ts.Nsec >= 1000000000 {
 			pair.Error = errorText(
@@ -47,7 +47,7 @@ func ReadHostClockPair() HostClockPair {
 		}
 	}
 	pair.BeforeNS, pair.AfterNS = before.Nano(), after.Nano()
-	pair.WallUTC = time.Unix(wall.Sec, wall.Nsec).UTC()
+	pair.WallUTC = time.Unix(int64(wall.Sec), int64(wall.Nsec)).UTC()
 	if _, _, e := pair.OffsetBounds(); e != nil {
 		pair.Error = errorText(errors.Join(err, e))
 	}

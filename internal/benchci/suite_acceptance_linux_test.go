@@ -653,3 +653,131 @@ func TestSuiteDuplicateNegativeSourcesAreNotIndependentControls(t *testing.T) {
 		}
 	}
 }
+
+func TestSuiteDistributionCoverageExcludesAuxiliaryNodes(t *testing.T) {
+	node := func(eligible bool) any {
+		return map[string]any{
+			"eligible": eligible,
+			"first_reception_distributions": []any{
+				map[string]any{
+					"samples": []any{
+						map[string]any{
+							"item":       "block",
+							"lower_ns":   1,
+							"upper_ns":   2,
+							"membership": "inside",
+						},
+					},
+				},
+			},
+			"resource_distributions": map[string]any{
+				"groups": []any{
+					map[string]any{
+						"metric": "proc_rss_bytes",
+						"samples": []any{
+							map[string]any{
+								"lower":      "1",
+								"upper":      "2",
+								"membership": "inside",
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+	trial := SuiteTrialEvidence{
+		Families:      map[int]uint64{},
+		Distributions: map[string]uint64{},
+	}
+	suiteNodeDistributions(&trial, []any{node(false)})
+	if trial.Families[10] != 0 || trial.Families[15] != 0 ||
+		trial.Distributions["proc_rss_bytes"] != 0 {
+		t.Fatal("auxiliary metrics satisfied measured coverage")
+	}
+	suiteNodeDistributions(&trial, []any{node(true)})
+	if trial.Families[10] != 1 || trial.Families[15] != 1 ||
+		trial.Distributions["proc_rss_bytes"] != 1 {
+		t.Fatalf("measured metrics lost: %+v", trial)
+	}
+}
+
+func TestSuiteLoadRequiresMatchingStableValidMeasuredInclusion(t *testing.T) {
+	body := experiment.RecordedBody{
+		Node:   "dingo",
+		Header: experiment.RecordedBodyHeader{Hash: []byte{1}},
+	}
+	confirmed := experiment.TransactionOutcome{
+		Hash:  "tx",
+		State: "confirmed",
+		Inclusions: []experiment.InclusionFact{
+			{
+				Header:        experiment.HeaderFact{Hash: "01"},
+				Canonical:     true,
+				Applied:       true,
+				Stable:        true,
+				DeclaredValid: true,
+			},
+		},
+	}
+	if !suiteConfirmedBodyTransaction(
+		body,
+		"tx",
+		[]experiment.TransactionOutcome{confirmed},
+	) {
+		t.Fatal("actual confirmed valid inclusion rejected")
+	}
+	for _, change := range []string{"archive", "different transaction", "outstanding", "different block", "fork", "unapplied", "unstable", "collateral"} {
+		t.Run(change, func(t *testing.T) {
+			b := body
+			outcome := confirmed
+			outcome.Inclusions = slices.Clone(confirmed.Inclusions)
+			switch change {
+			case "archive":
+				b.Archive = &experiment.BlockArtifact{}
+			case "different transaction":
+				outcome.Hash = "other"
+			case "outstanding":
+				outcome.State = "outstanding"
+			case "different block":
+				outcome.Inclusions[0].Header.Hash = "02"
+			case "fork":
+				outcome.Inclusions[0].Canonical = false
+			case "unapplied":
+				outcome.Inclusions[0].Applied = false
+			case "unstable":
+				outcome.Inclusions[0].Stable = false
+			case "collateral":
+				outcome.Inclusions[0].DeclaredValid = false
+			}
+			if suiteConfirmedBodyTransaction(
+				b,
+				"tx",
+				[]experiment.TransactionOutcome{outcome},
+			) {
+				t.Fatal("unmeasured or unsuccessful body credited as load")
+			}
+		})
+	}
+}
+
+func TestSuiteMissingProfilesRetainRepetitionDiagnostics(t *testing.T) {
+	seen := map[string]bool{}
+	for range 2 {
+		members := make([]SuiteTrialEvidence, 10)
+		if err := suiteDistinctComparedProfile(seen, members); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifySuiteRepetitions(members); err == nil ||
+			!strings.Contains(err.Error(), "lacks a source identity") {
+			t.Fatalf("missing evidence waived: %v", err)
+		}
+	}
+	members := []SuiteTrialEvidence{{ProfileSHA256: "same"}}
+	if err := suiteDistinctComparedProfile(seen, members); err != nil {
+		t.Fatal(err)
+	}
+	if err := suiteDistinctComparedProfile(seen, members); err == nil {
+		t.Fatal("duplicate measured profiles accepted")
+	}
+}

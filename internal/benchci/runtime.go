@@ -42,7 +42,8 @@ type GoRuntimeDiagnostics struct {
 }
 
 // DecodeGoRuntime uses the existing Prometheus text format parser and requires
-// each named standard Go diagnostic's actual type and single unlabeled series.
+// each named diagnostic's actual type and one unique series. The standard
+// diagnostics are unlabeled except go_info, which requires its version label.
 func DecodeGoRuntime(raw []byte) (GoRuntimeDiagnostics, error) {
 	var result GoRuntimeDiagnostics
 	parser := expfmt.NewTextParser(model.LegacyValidation)
@@ -55,7 +56,9 @@ func DecodeGoRuntime(raw []byte) (GoRuntimeDiagnostics, error) {
 		if family == nil || family.Type == nil || family.GetType() != kind ||
 			len(family.GetMetric()) != 1 ||
 			family.GetMetric()[0].TimestampMs != nil {
-			return nil, errors.New("missing, ambiguous or mistyped Go runtime diagnostic: " + name)
+			return nil, errors.New(
+				"missing, ambiguous or mistyped Go runtime diagnostic: " + name,
+			)
 		}
 		return family.GetMetric()[0], nil
 	}
@@ -71,24 +74,32 @@ func DecodeGoRuntime(raw []byte) (GoRuntimeDiagnostics, error) {
 		}
 		if len(metric.GetLabel()) != 0 || metric.GetGauge() == nil ||
 			metric.GetGauge().Value == nil {
-			return GoRuntimeDiagnostics{}, errors.New("invalid Go runtime gauge: " + name)
+			return GoRuntimeDiagnostics{}, errors.New(
+				"invalid Go runtime gauge: " + name,
+			)
 		}
 		*value = metric.GetGauge().GetValue()
 	}
-	allocation, err := one("go_memstats_alloc_bytes_total", dto.MetricType_COUNTER)
+	allocation, err := one(
+		"go_memstats_alloc_bytes_total",
+		dto.MetricType_COUNTER,
+	)
 	if err != nil {
 		return GoRuntimeDiagnostics{}, err
 	}
 	if len(allocation.GetLabel()) != 0 || allocation.GetCounter() == nil ||
 		allocation.GetCounter().Value == nil {
-		return GoRuntimeDiagnostics{}, errors.New("invalid Go allocation counter")
+		return GoRuntimeDiagnostics{}, errors.New(
+			"invalid Go allocation counter",
+		)
 	}
 	result.AllocatedBytesTotal = allocation.GetCounter().GetValue()
 	gc, err := one("go_gc_duration_seconds", dto.MetricType_SUMMARY)
 	if err != nil {
 		return GoRuntimeDiagnostics{}, err
 	}
-	if len(gc.GetLabel()) != 0 || gc.GetSummary() == nil || gc.GetSummary().SampleCount == nil ||
+	if len(gc.GetLabel()) != 0 || gc.GetSummary() == nil ||
+		gc.GetSummary().SampleCount == nil ||
 		gc.GetSummary().SampleSum == nil {
 		return GoRuntimeDiagnostics{}, errors.New("invalid Go GC summary")
 	}
@@ -100,7 +111,8 @@ func DecodeGoRuntime(raw []byte) (GoRuntimeDiagnostics, error) {
 	if err != nil {
 		return GoRuntimeDiagnostics{}, err
 	}
-	if info.GetGauge() == nil || info.GetGauge().GetValue() != 1 || len(info.GetLabel()) != 1 ||
+	if info.GetGauge() == nil || info.GetGauge().GetValue() != 1 ||
+		len(info.GetLabel()) != 1 ||
 		info.GetLabel()[0].GetName() != "version" ||
 		info.GetLabel()[0].GetValue() == "" {
 		return GoRuntimeDiagnostics{}, errors.New("missing Go runtime version")
@@ -108,7 +120,9 @@ func DecodeGoRuntime(raw []byte) (GoRuntimeDiagnostics, error) {
 	result.Version = info.GetLabel()[0].GetValue()
 	for _, value := range []float64{result.HeapAllocatedBytes, result.HeapInUseBytes, result.HeapSystemBytes, result.AllocatedBytesTotal, result.LastGCUnixSeconds, result.GCDurationSecondsSum} {
 		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
-			return GoRuntimeDiagnostics{}, errors.New("invalid Go runtime diagnostic value")
+			return GoRuntimeDiagnostics{}, errors.New(
+				"invalid Go runtime diagnostic value",
+			)
 		}
 	}
 	return result, nil
@@ -166,7 +180,8 @@ func ReduceReferenceRuntime(
 	}
 	if previous != nil {
 		before := previous.Observation
-		if before.Source != observation.Source || before.Generation != observation.Generation ||
+		if before.Source != observation.Source ||
+			before.Generation != observation.Generation ||
 			before.Sequence >= observation.Sequence ||
 			before.UTC.After(observation.UTC) {
 			return ReferenceRuntimeDiagnostics{}, errors.New(

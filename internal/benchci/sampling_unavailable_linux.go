@@ -74,12 +74,19 @@ func (n *resourceNodeCapture) unavailableRead(
 			"unavailable read names an undeclared disruption",
 		)
 	}
+	if declared.AtNS < 0 || declared.TimeoutNS <= 0 ||
+		declared.MaximumLatenessNS <= 0 ||
+		declared.AtNS >= window.EndNS-window.StartNS ||
+		declared.TimeoutNS > window.EndNS-window.StartNS-declared.AtNS {
+		return result, errors.New("invalid unavailable-read action schedule")
+	}
 	var start, end *experiment.Record
 	for _, row := range n.runtimeActionRows {
 		switch row.Kind {
 		case "action.start":
 			var data struct {
-				Action runtimeAction `json:"action"`
+				Action     runtimeAction `json:"action"`
+				LatenessNS *int64        `json:"lateness_ns"`
 			}
 			if err := json.Unmarshal(row.Data, &data); err != nil {
 				return result, err
@@ -88,6 +95,10 @@ func (n *resourceNodeCapture) unavailableRead(
 				continue
 			}
 			if start != nil || data.Action != *declared ||
+				data.LatenessNS == nil || *data.LatenessNS < 0 ||
+				*data.LatenessNS > declared.MaximumLatenessNS ||
+				row.ElapsedNS < window.StartNS+declared.AtNS ||
+				row.ElapsedNS >= window.EndNS ||
 				row.Source != n.plan.Process.Name ||
 				row.Session != 0 {
 				return result, errors.New(

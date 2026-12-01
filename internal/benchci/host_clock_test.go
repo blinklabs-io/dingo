@@ -103,3 +103,15 @@ func TestHostClockRejectsStepsFailedReadsAndMissingDomains(t *testing.T) {
 		require.Nil(t, model)
 	}
 }
+
+func TestHostClockWindowDistinguishesOverlappingBoundariesFromCoverage(
+	t *testing.T,
+) {
+	model, err := ReduceHostClockPairs("boot", "time:[1]", hostClockFixture())
+	require.NoError(t, err)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	_, err = model.Window(at.Add(150), at.Add(153))
+	require.ErrorContains(t, err, "boundaries are not ordered")
+	_, err = model.Window(at.Add(100), at.Add(250))
+	require.ErrorContains(t, err, "coverage")
+}

@@ -66,17 +66,8 @@ func QualifyUTCOccurrence(
 		)
 	}
 	uncertainty := time.Duration(source.UncertaintyNS)
-	controller := time.Duration(window.Clock.UncertaintyNS)
 	result.Earliest, result.Latest = at.Add(-uncertainty), at.Add(uncertainty)
-	result.Location = "boundary"
-	switch {
-	case result.Latest.Before(window.Start.Add(-controller)):
-		result.Location = "before"
-	case !result.Earliest.Before(window.End.Add(controller)):
-		result.Location = "after"
-	case !result.Earliest.Before(window.Start.Add(controller)) && result.Latest.Before(window.End.Add(-controller)):
-		result.Location = "inside"
-	}
+	result.Location = classifyUTCInterval(result, window)
 	return result, nil
 }
 

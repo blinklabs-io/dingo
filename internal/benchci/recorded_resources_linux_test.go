@@ -190,7 +190,7 @@ func resourceRecordingFixture(
 		base.Add(4200*time.Millisecond),
 		map[string]any{
 			"samples":               5,
-			"controller_elapsed_ns": 4_200_000_000,
+			"controller_elapsed_ns": int64(4_200_000_000),
 			"complete":              true,
 		},
 	)

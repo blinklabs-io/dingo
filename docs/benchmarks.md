@@ -222,6 +222,10 @@ records, a torn output tail, queue saturation, unfinished spans, writer errors a
 termination invalidate certification. The final counts cover the provider
 lifetime; select the measurement window only after reconciling that lifetime.
 
+Exporter clock and completion metadata are added after the SDK enforces its
+user-attribute limit. They do not consume that limit; the SDK's original
+dropped-attribute counts remain intact and invalidate a complete capture.
+
 Complete exports retain a per-source `observation.clock_origin` and signed
 nanosecond `observation.start_ns` / `observation.end_ns` offsets. The offsets
 are present when `observation.monotonic=true`; event attributes carry their

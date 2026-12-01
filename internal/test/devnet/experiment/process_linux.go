@@ -196,6 +196,7 @@ type Process struct {
 	readers     []*os.File
 	captureMu   sync.Mutex
 	captureErr  error
+	artifacts   map[string]RawArtifact
 	closeOnce   sync.Once
 	closeErr    error
 	directory   string
@@ -475,6 +476,10 @@ func startProcess(
 				),
 			)
 			p.captureMu.Lock()
+			if p.artifacts == nil {
+				p.artifacts = make(map[string]RawArtifact)
+			}
+			p.artifacts[stream] = artifact
 			p.captureErr = errors.Join(p.captureErr, err)
 			p.captureMu.Unlock()
 		}(i, stream)
@@ -754,13 +759,8 @@ func (p *Process) VerifyEndpoint(ctx context.Context, address string) error {
 				return p.Alive()
 			}
 		}
-		if ip.To4() != nil {
-			return p.verifyAcceptedTCP(ctx, address)
-		}
+		return p.verifyAcceptedTCP(ctx, address)
 	}
-	return errors.New(
-		"endpoint is not a listening socket owned by the measured daemon",
-	)
 }
 
 func kernelTCPEndpoint(ip net.IP, port int, ipv6 bool) string {
@@ -779,7 +779,7 @@ func kernelTCPEndpoint(ip net.IP, port int, ipv6 bool) string {
 func (p *Process) verifyAcceptedTCP(ctx context.Context, address string) error {
 	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(probe, "tcp4", address)
+	conn, err := (&net.Dialer{}).DialContext(probe, "tcp", address)
 	if err != nil {
 		return err
 	}
@@ -1057,4 +1057,26 @@ func ownsTCPListener(
 		}
 	}
 	return false, nil
+}
+
+// FinalizedStreamArtifact returns the owned stream manifest only after every
+// capture writer has closed and the process's capture completed successfully.
+func (p *Process) FinalizedStreamArtifact(stream string) (RawArtifact, error) {
+	select {
+	case <-p.captureDone:
+	default:
+		return RawArtifact{}, errors.New("process streams have not finalized")
+	}
+	p.captureMu.Lock()
+	defer p.captureMu.Unlock()
+	if p.captureErr != nil {
+		return RawArtifact{}, p.captureErr
+	}
+	artifact, ok := p.artifacts[stream]
+	if !ok || !artifact.Complete || artifact.Error != "" {
+		return RawArtifact{}, errors.New(
+			"process lacks a complete finalized stream",
+		)
+	}
+	return artifact, nil
 }

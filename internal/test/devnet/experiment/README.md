@@ -424,6 +424,13 @@ result. Acquisition/read brackets crossing a measurement edge remain boundary
 observations. This result describes one recording; complete-suite acceptance
 separately checks the required observables, derived families and catalogue.
 
+Suite acceptance describes the declared Go experiment suite. Its namespace
+coverage counts eligible reference observations; derived-family coverage
+combines qualified native and reference measurements. Results retain source
+stage identities, capture provenance, measurement populations and uncertainty.
+Comparison with stock IO workbench reports additionally requires a matching
+profile, analysis population and metric mapping.
+
 Per-node `first_receptions` retain the earliest peer notice and completed body
 decode for each block. Locally forged blocks are explicitly excluded from peer
 reception populations; missing or uncertain receptions remain visible in

@@ -174,6 +174,9 @@ func (o *ChainObservers) AwaitSelectedReady(ctx context.Context) error {
 	if !o.nodeToClient {
 		return errors.New("selected-chain readiness requires NtC mode")
 	}
+	if len(o.endpoints) == 0 {
+		return nil
+	}
 	select {
 	case <-o.selectedReady:
 		return nil
@@ -337,7 +340,10 @@ func (o *ChainObservers) session(
 		if o.nodeToClient {
 			block, ok := headerAny.(lcommon.Block)
 			if !ok || len(block.Cbor()) == 0 {
-				return fmt.Errorf("selected-chain observer %s: missing full block CBOR", ep.Name)
+				return fmt.Errorf(
+					"selected-chain observer %s: missing full block CBOR",
+					ep.Name,
+				)
 			}
 			data["block_type"], data["block_cbor"] = block.Type(), block.Cbor()
 		}
@@ -401,23 +407,25 @@ func (o *ChainObservers) session(
 		// stops a producer.
 		ouroboros.WithKeepAlive(!o.nodeToClient),
 		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-			chainsync.WithAwaitReplyFunc(func(_ chainsync.CallbackContext) error {
-				if !o.nodeToClient {
-					return nil
-				}
-				if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
-					return err
-				}
-				o.readyMu.Lock()
-				defer o.readyMu.Unlock()
-				if !o.selectedAtTip[ep.Name] {
-					o.selectedAtTip[ep.Name] = true
-					if len(o.selectedAtTip) == len(o.endpoints) {
-						close(o.selectedReady)
+			chainsync.WithAwaitReplyFunc(
+				func(_ chainsync.CallbackContext) error {
+					if !o.nodeToClient {
+						return nil
 					}
-				}
-				return nil
-			}),
+					if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
+						return err
+					}
+					o.readyMu.Lock()
+					defer o.readyMu.Unlock()
+					if !o.selectedAtTip[ep.Name] {
+						o.selectedAtTip[ep.Name] = true
+						if len(o.selectedAtTip) == len(o.endpoints) {
+							close(o.selectedReady)
+						}
+					}
+					return nil
+				},
+			),
 			chainsync.WithRollForwardFunc(rollForward),
 			chainsync.WithRollBackwardFunc(rollBackward),
 			chainsync.WithIntersectFoundFunc(intersectFound),

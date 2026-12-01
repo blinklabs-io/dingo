@@ -244,6 +244,8 @@ func clockPicosecondsBounds(pico *big.Int) (time.Time, time.Time, error) {
 		nil
 }
 
+var errSlotClockCoverage = errors.New("outside queried era-clock coverage")
+
 // SlotStart uses the matching era's actual begin time and slot geometry,
 // including Byron/Shelley slot-length changes and empty bootstrap eras.
 func (s SlotClockSchedule) SlotStart(slot uint64) (SlotStartBounds, error) {
@@ -277,7 +279,7 @@ func (s SlotClockSchedule) SlotStart(slot uint64) (SlotStartBounds, error) {
 		}, nil
 	}
 	return SlotStartBounds{}, fmt.Errorf(
-		"slot %d is outside queried era-clock coverage",
-		slot,
+		"slot %d is %w",
+		slot, errSlotClockCoverage,
 	)
 }

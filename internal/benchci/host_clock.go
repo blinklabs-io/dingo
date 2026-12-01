@@ -147,14 +147,22 @@ func (m HostClockModel) Window(start, end time.Time) (HostWindow, error) {
 	if err != nil {
 		return HostWindow{}, err
 	}
-	if result.Start.EarliestNS < m.FirstNS || result.End.LatestNS > m.LastNS ||
-		result.End.EarliestNS <= result.Start.LatestNS {
+	if result.Start.EarliestNS < m.FirstNS || result.End.LatestNS > m.LastNS {
 		return HostWindow{}, errors.New(
 			"common-host measurement window exceeds paired clock coverage",
 		)
 	}
+	if result.End.EarliestNS <= result.Start.LatestNS {
+		return HostWindow{}, errors.New(
+			"common-host measurement window boundaries are not ordered",
+		)
+	}
 	return result, nil
 }
+
+var errHostClockCoverage = errors.New(
+	"occurrence exceeds paired host clock coverage",
+)
 
 // Occurrence preserves the wall read's own uncertainty and kernel-domain
 // mapping. A source outside the recorded capture cannot qualify a local join.
@@ -163,8 +171,11 @@ func (m HostClockModel) Occurrence(
 	window HostWindow,
 ) (HostMembership, error) {
 	if window.BootID != m.BootID || window.TimeNamespace != m.TimeNamespace ||
-		window.Start.EarliestNS > window.Start.LatestNS || window.End.EarliestNS > window.End.LatestNS ||
-		window.Start.LatestNS >= window.End.EarliestNS || window.Start.EarliestNS < m.FirstNS || window.End.LatestNS > m.LastNS {
+		window.Start.EarliestNS > window.Start.LatestNS ||
+		window.End.EarliestNS > window.End.LatestNS ||
+		window.Start.LatestNS >= window.End.EarliestNS ||
+		window.Start.EarliestNS < m.FirstNS ||
+		window.End.LatestNS > m.LastNS {
 		return HostMembership{}, errors.New(
 			"occurrence and window use different or invalid host clock domains",
 		)
@@ -174,9 +185,7 @@ func (m HostClockModel) Occurrence(
 		return HostMembership{}, err
 	}
 	if result.EarliestNS < m.FirstNS || result.LatestNS > m.LastNS {
-		return HostMembership{}, errors.New(
-			"occurrence exceeds paired host clock coverage",
-		)
+		return HostMembership{}, errHostClockCoverage
 	}
 	result.Location = classifyHostInterval(result, window)
 	return result, nil

@@ -94,7 +94,7 @@ func runtimeRestartFixture(
 			"id":          a.ID,
 			"complete":    true,
 			"error":       "",
-			"duration_ns": 5_002_000_000,
+			"duration_ns": int64(5_002_000_000),
 		},
 	)
 	return a, rows, identity, MeasurementWindow{
@@ -254,9 +254,21 @@ func TestRecordedRuntimeRejectsAnUnplannedCounterReset(t *testing.T) {
 func TestRuntimeRestartRejectsUnplannedNativeLifetime(t *testing.T) {
 	t.Parallel()
 	_, _, identity, window := runtimeRestartFixture(t)
-	result, err := qualifyRuntimeRestarts(nil, nil, identity, []string{"first"}, window)
+	result, err := qualifyRuntimeRestarts(
+		nil,
+		nil,
+		identity,
+		[]string{"first"},
+		window,
+	)
 	require.NoError(t, err)
 	require.Empty(t, result)
-	_, err = qualifyRuntimeRestarts(nil, nil, identity, []string{"first", "second"}, window)
+	_, err = qualifyRuntimeRestarts(
+		nil,
+		nil,
+		identity,
+		[]string{"first", "second"},
+		window,
+	)
 	require.ErrorContains(t, err, "unaccounted runtime restart history")
 }

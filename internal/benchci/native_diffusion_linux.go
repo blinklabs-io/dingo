@@ -35,6 +35,7 @@ type NativeDiffusionBoundary struct {
 
 // NativeDiffusionDelta preserves signed ordering. A body can be fetched before
 // its header is noticed, so such an interval is retained rather than clamped.
+// Inside records window membership independently of a known native duration.
 type NativeDiffusionDelta struct {
 	FromHost            *HostMembership          `json:"from_host"`
 	ToHost              *HostMembership          `json:"to_host"`
@@ -68,6 +69,7 @@ type NativeFetchLifecycle struct {
 	Source                 string                   `json:"source"`
 	Point                  *ReferencePoint          `json:"point"`
 	RequestSequence        *uint64                  `json:"request_sequence"`
+	RequestUnavailable     string                   `json:"request_unavailable"`
 	ConsumerSequences      []uint64                 `json:"consumer_sequences"`
 	NoticeSequences        []uint64                 `json:"notice_sequences"`
 	FirstNotice            *uint64                  `json:"first_notice"`
@@ -120,7 +122,10 @@ func diffusionBoundary(
 	return b, nil
 }
 
-func diffusionDelta(name string, from, to *NativeDiffusionBoundary) (NativeDiffusionDelta, error) {
+func diffusionDelta(
+	name string,
+	from, to *NativeDiffusionBoundary,
+) (NativeDiffusionDelta, error) {
 	d := NativeDiffusionDelta{Name: name, From: from, To: to}
 	if from == nil || to == nil || from.OffsetNS == nil || to.OffsetNS == nil {
 		d.Unavailable = "one or both native boundaries are unavailable"
@@ -152,11 +157,20 @@ func diffusionReceiveKey(o experiment.NativeObservation) (string, error) {
 	for i, key := range []string{"peer.session", "request.id", "receive.id"} {
 		value, err := nativeUnsignedValue(o.Attributes, key)
 		if err != nil || value == 0 {
-			return "", errors.New("consumer decode lacks its transport incarnation")
+			return "", errors.New(
+				"consumer decode lacks its transport incarnation",
+			)
 		}
 		ids[i] = value
 	}
-	return fmt.Sprintf("%s/%s/%d/%d/%d", o.Source, connection, ids[0], ids[1], ids[2]), nil
+	return fmt.Sprintf(
+		"%s/%s/%d/%d/%d",
+		o.Source,
+		connection,
+		ids[0],
+		ids[1],
+		ids[2],
+	), nil
 }
 
 // ReduceNativeDiffusion joins source-native ingress and successful consumer
@@ -175,7 +189,9 @@ func ReduceNativeDiffusion(
 		}
 		key := fmt.Sprintf("%s/%d", o.Source, o.Sequence)
 		if o.Source == "" || o.Sequence == 0 || seen[key] {
-			return nil, errors.New("missing or duplicate native diffusion observation identity")
+			return nil, errors.New(
+				"missing or duplicate native diffusion observation identity",
+			)
 		}
 		seen[key] = true
 		if o.Name == "block.header.decode" {
@@ -183,11 +199,15 @@ func ReduceNativeDiffusion(
 			var err error
 			if err = nativeValue(o.Attributes, "peer.connection_id", &notice.Connection); err != nil ||
 				notice.Connection == "" {
-				return nil, errors.New("header notice lacks its peer connection")
+				return nil, errors.New(
+					"header notice lacks its peer connection",
+				)
 			}
 			if notice.ProtocolSession, err = nativeUnsignedValue(o.Attributes, "protocol.session"); err != nil ||
 				notice.ProtocolSession == 0 {
-				return nil, errors.New("header notice lacks its protocol incarnation")
+				return nil, errors.New(
+					"header notice lacks its protocol incarnation",
+				)
 			}
 			if _, ok := o.Attributes["block.hash"]; ok {
 				if notice.Hash, err = forgeHash(o.Attributes, "block.hash"); err != nil {
@@ -212,9 +232,10 @@ func ReduceNativeDiffusion(
 	}
 	for _, body := range transport.Bodies {
 		f := NativeFetchLifecycle{
-			BodySequence: body.Observation.Sequence,
-			Source:       body.Observation.Source,
-			Point:        body.Point,
+			BodySequence:       body.Observation.Sequence,
+			Source:             body.Observation.Source,
+			Point:              body.Point,
+			RequestUnavailable: body.RequestUnavailable,
 		}
 		var first *NativeDiffusionBoundary
 		missingNoticeClock := false
@@ -223,14 +244,21 @@ func ReduceNativeDiffusion(
 				notice.Observation.Source != body.Observation.Source {
 				continue
 			}
-			f.NoticeSequences = append(f.NoticeSequences, notice.Observation.Sequence)
+			f.NoticeSequences = append(
+				f.NoticeSequences,
+				notice.Observation.Sequence,
+			)
 			if notice.Raw.OffsetNS == nil {
 				missingNoticeClock = true
 				continue
 			}
 			if first != nil &&
-				!notice.Raw.Observation.Clock.OriginUTC.Equal(*first.Observation.Clock.OriginUTC) {
-				return nil, errors.New("one native source uses inconsistent clock origins")
+				!notice.Raw.Observation.Clock.OriginUTC.Equal(
+					*first.Observation.Clock.OriginUTC,
+				) {
+				return nil, errors.New(
+					"one native source uses inconsistent clock origins",
+				)
 			}
 			if first == nil || *notice.Raw.OffsetNS < *first.OffsetNS ||
 				*notice.Raw.OffsetNS == *first.OffsetNS &&
@@ -265,16 +293,24 @@ func ReduceNativeDiffusion(
 				request := candidates[0]
 				seq := request.Observation.Sequence
 				f.RequestSequence = &seq
-				a, err := diffusionBoundary(request.Observation, "write_started")
+				a, err := diffusionBoundary(
+					request.Observation,
+					"write_started",
+				)
 				if err != nil {
 					return nil, err
 				}
 				write = &a
-				b, err := diffusionBoundary(request.Observation, "write_completed")
+				b, err := diffusionBoundary(
+					request.Observation,
+					"write_completed",
+				)
 				if err != nil {
 					return nil, err
 				}
 				complete = &b
+			} else {
+				f.RequestUnavailable = "receive has no unique native request attempt"
 			}
 		}
 		key, keyErr := diffusionReceiveKey(body.Observation)

@@ -35,7 +35,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-func capturedClockRecords(t *testing.T, status ...codes.Code) []json.RawMessage {
+func capturedClockRecords(
+	t *testing.T,
+	status ...codes.Code,
+) []json.RawMessage {
 	t.Helper()
 	var output bytes.Buffer
 	exporter, err := stdouttrace.New(
@@ -359,4 +362,40 @@ func TestNativeStatusSurvivesActualSDKExport(t *testing.T) {
 	observations, err := NativeObservations(changed)
 	require.NoError(t, err)
 	require.Nil(t, observations[0].Status)
+}
+
+func TestNativeObservationsRejectMissingNestedAttributeValue(t *testing.T) {
+	t.Parallel()
+	raw := capturedClockRecords(t)[2]
+	for _, site := range []string{"span", "event"} {
+		t.Run(site, func(t *testing.T) {
+			var record map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &record))
+			attribute := json.RawMessage(
+				`{"Key":"user.malformed","Value":{"Type":"INT64"}}`,
+			)
+			if site == "span" {
+				var attrs []json.RawMessage
+				require.NoError(t, json.Unmarshal(record["Attributes"], &attrs))
+				encoded, err := json.Marshal(append(attrs, attribute))
+				require.NoError(t, err)
+				record["Attributes"] = encoded
+			} else {
+				var events []map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(record["Events"], &events))
+				var attrs []json.RawMessage
+				require.NoError(t, json.Unmarshal(events[0]["Attributes"], &attrs))
+				encoded, err := json.Marshal(append(attrs, attribute))
+				require.NoError(t, err)
+				events[0]["Attributes"] = encoded
+				encoded, err = json.Marshal(events)
+				require.NoError(t, err)
+				record["Events"] = encoded
+			}
+			changed, err := json.Marshal(record)
+			require.NoError(t, err)
+			_, err = NativeObservations(changed)
+			require.ErrorContains(t, err, "nested value")
+		})
+	}
 }

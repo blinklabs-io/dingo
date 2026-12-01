@@ -67,8 +67,11 @@ func streamFixture(
 	require.Positive(t, dot)
 	name, suffix := source[:dot], source[dot+1:]
 	artifact := RawArtifact{
-		Artifact: name + "." + strconv.FormatUint(session, 10) + "." + suffix + ".raw.gz",
-		Bytes:    int64(len(raw)), StoredBytes: int64(stored.Len()),
+		Artifact: name + "." + strconv.FormatUint(
+			session,
+			10,
+		) + "." + suffix + ".raw.gz",
+		Bytes: int64(len(raw)), StoredBytes: int64(stored.Len()),
 		SHA256: fixtureDigest(raw), StoredSHA256: fixtureDigest(stored.Bytes()),
 		Complete: true, Compression: "gzip",
 	}
@@ -79,10 +82,16 @@ func streamFixture(
 		edit(&frames, &artifact)
 	}
 	for _, frame := range frames {
-		require.NoError(t, j.Append(source, session, "stream.frame", time.Time{}, frame))
+		require.NoError(
+			t,
+			j.Append(source, session, "stream.frame", time.Time{}, frame),
+		)
 	}
 	if artifact.Artifact != "" {
-		require.NoError(t, j.Append(source, session, "stream.final", time.Now(), artifact))
+		require.NoError(
+			t,
+			j.Append(source, session, "stream.final", time.Now(), artifact),
+		)
 	}
 }
 
@@ -104,7 +113,13 @@ func completedStreamFixture(
 	streamFixture(t, j, directory, "node.stderr", 1, nil, nil)
 	require.NoError(
 		t,
-		j.Append("node", 1, "resource.sample", time.Time{}, map[string]int{"value": 7}),
+		j.Append(
+			"node",
+			1,
+			"resource.sample",
+			time.Time{},
+			map[string]int{"value": 7},
+		),
 	)
 	require.NoError(t, FinishRecording(j, file, directory, nil, nil))
 	return directory
@@ -123,30 +138,50 @@ func TestRecordedStreamsReplayExactNativeExports(t *testing.T) {
 	var replayed []json.RawMessage
 	var native NativeCapture
 	var resources, streams int
-	require.NoError(t, ReadCompletedStreams(directory, func(row Record, frame *JSONRecord) error {
-		switch row.Kind {
-		case "resource.sample":
-			resources++
-		case "stream.final":
-			streams++
-		}
-		if frame != nil {
-			require.Equal(t, "node.stdout", row.Source)
-			require.EqualValues(t, 1, row.Session)
-			require.Equal(t, "node.1.stdout.raw.gz", frame.Artifact)
-			replayed = append(replayed, bytes.Clone(frame.Raw))
-			return native.Observe(frame.Raw)
-		}
-		return nil
-	}))
-	require.Equal(t, rows, replayed, "the original pretty SDK exports survive byte for byte")
+	require.NoError(
+		t,
+		ReadCompletedStreams(
+			directory,
+			func(row Record, frame *JSONRecord) error {
+				switch row.Kind {
+				case "resource.sample":
+					resources++
+				case "stream.final":
+					streams++
+				}
+				if frame != nil {
+					require.Equal(t, "node.stdout", row.Source)
+					require.EqualValues(t, 1, row.Session)
+					require.Equal(t, "node.1.stdout.raw.gz", frame.Artifact)
+					replayed = append(replayed, bytes.Clone(frame.Raw))
+					return native.Observe(frame.Raw)
+				}
+				return nil
+			},
+		),
+	)
+	require.Equal(
+		t,
+		rows,
+		replayed,
+		"the original pretty SDK exports survive byte for byte",
+	)
 	require.NoError(t, native.Verify())
 	require.Equal(t, 1, resources)
-	require.Equal(t, 2, streams, "empty stderr still requires a complete sealed artifact")
+	require.Equal(
+		t,
+		2,
+		streams,
+		"empty stderr still requires a complete sealed artifact",
+	)
 	wantErr := errors.New("reducer failure")
-	require.ErrorIs(t, ReadCompletedStreams(directory, func(Record, *JSONRecord) error {
-		return wantErr
-	}), wantErr)
+	require.ErrorIs(
+		t,
+		ReadCompletedStreams(directory, func(Record, *JSONRecord) error {
+			return wantErr
+		}),
+		wantErr,
+	)
 }
 
 func TestRecordedStreamsRejectIncompleteOrAlteredEvidence(t *testing.T) {
@@ -169,17 +204,30 @@ func TestRecordedStreamsRejectIncompleteOrAlteredEvidence(t *testing.T) {
 		"wrong stored digest":   func(_ *[]Frame, a *RawArtifact) { a.StoredSHA256 = strings.Repeat("f", 64) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			directory := completedStreamFixture(t, []byte("{\"value\":7}\ntrailing text\n"), edit)
+			directory := completedStreamFixture(
+				t,
+				[]byte("{\"value\":7}\ntrailing text\n"),
+				edit,
+			)
 			require.Error(t, ReadCompletedStreams(directory, nil))
 		})
 	}
 	for _, name := range []string{"missing receipt", "missing artifact", "truncated gzip", "changed gzip", "extra gzip tail"} {
 		t.Run(name, func(t *testing.T) {
-			directory := completedStreamFixture(t, []byte("{\"value\":7}\n"), nil)
+			directory := completedStreamFixture(
+				t,
+				[]byte("{\"value\":7}\n"),
+				nil,
+			)
 			path := filepath.Join(directory, "node.1.stdout.raw.gz")
 			switch name {
 			case "missing receipt":
-				require.NoError(t, os.Remove(filepath.Join(directory, "execution.complete.json")))
+				require.NoError(
+					t,
+					os.Remove(
+						filepath.Join(directory, "execution.complete.json"),
+					),
+				)
 			case "missing artifact":
 				require.NoError(t, os.Remove(path))
 			default:
@@ -212,7 +260,10 @@ func TestRecordedStreamsReplayActualCommandCapture(t *testing.T) {
 	child, err := StartCommand(ctx, spec, directory, j, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		stop, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 20*time.Second)
+		stop, cancel := context.WithTimeout(
+			context.WithoutCancel(t.Context()),
+			20*time.Second,
+		)
 		defer cancel()
 		require.NoError(t, child.Stop(stop))
 	})
@@ -220,13 +271,19 @@ func TestRecordedStreamsReplayActualCommandCapture(t *testing.T) {
 	require.NoError(t, child.Stop(ctx))
 	require.NoError(t, FinishRecording(j, file, directory, nil, nil))
 	var finite int
-	require.NoError(t, ReadCompletedStreams(directory, func(_ Record, frame *JSONRecord) error {
-		if frame != nil {
-			require.Equal(t, `{"finite":true}`, string(frame.Raw))
-			finite++
-		}
-		return nil
-	}))
+	require.NoError(
+		t,
+		ReadCompletedStreams(
+			directory,
+			func(_ Record, frame *JSONRecord) error {
+				if frame != nil {
+					require.Equal(t, `{"finite":true}`, string(frame.Raw))
+					finite++
+				}
+				return nil
+			},
+		),
+	)
 	require.Equal(t, 1, finite)
 }
 
@@ -235,21 +292,46 @@ func TestRecordedStreamsKeepSourceGenerationsSeparate(t *testing.T) {
 	directory := t.TempDir()
 	j, file, err := OpenJournal(filepath.Join(directory, "execution.jsonl"))
 	require.NoError(t, err)
-	streamFixture(t, j, directory, "producer.a.stdout", 1, []byte(`{"generation":1}`), nil)
-	streamFixture(t, j, directory, "producer.a.stdout", 2, []byte(`{"generation":2}`), nil)
+	streamFixture(
+		t,
+		j,
+		directory,
+		"producer.a.stdout",
+		1,
+		[]byte(`{"generation":1}`),
+		nil,
+	)
+	streamFixture(
+		t,
+		j,
+		directory,
+		"producer.a.stdout",
+		2,
+		[]byte(`{"generation":2}`),
+		nil,
+	)
 	require.NoError(t, FinishRecording(j, file, directory, nil, nil))
 	var generations []uint64
-	require.NoError(t, ReadCompletedStreams(directory, func(row Record, frame *JSONRecord) error {
-		if frame != nil {
-			generations = append(generations, row.Session)
-			require.Equal(
-				t,
-				`{"generation":`+strconv.FormatUint(row.Session, 10)+`}`,
-				string(frame.Raw),
-			)
-		}
-		return nil
-	}))
+	require.NoError(
+		t,
+		ReadCompletedStreams(
+			directory,
+			func(row Record, frame *JSONRecord) error {
+				if frame != nil {
+					generations = append(generations, row.Session)
+					require.Equal(
+						t,
+						`{"generation":`+strconv.FormatUint(
+							row.Session,
+							10,
+						)+`}`,
+						string(frame.Raw),
+					)
+				}
+				return nil
+			},
+		),
+	)
 	require.Equal(t, []uint64{1, 2}, generations)
 }
 
@@ -258,17 +340,36 @@ func TestRecordedStreamsRejectRepeatedFinalizationAndLateFrames(t *testing.T) {
 	for _, lateFrame := range []bool{false, true} {
 		t.Run(strconv.FormatBool(lateFrame), func(t *testing.T) {
 			directory := t.TempDir()
-			j, file, err := OpenJournal(filepath.Join(directory, "execution.jsonl"))
+			j, file, err := OpenJournal(
+				filepath.Join(directory, "execution.jsonl"),
+			)
 			require.NoError(t, err)
 			raw := []byte(`{"value":7}`)
 			var artifact RawArtifact
-			streamFixture(t, j, directory, "node.stdout", 1, raw, func(_ *[]Frame, a *RawArtifact) {
-				artifact = *a
-			})
+			streamFixture(
+				t,
+				j,
+				directory,
+				"node.stdout",
+				1,
+				raw,
+				func(_ *[]Frame, a *RawArtifact) {
+					artifact = *a
+				},
+			)
 			if lateFrame {
-				require.NoError(t, j.Append("node.stdout", 1, "stream.frame", time.Time{}, Frame{
-					Offset: 0, Bytes: int64(len(raw)), SHA256: fixtureDigest(raw), JSON: true,
-				}))
+				require.NoError(
+					t,
+					j.Append(
+						"node.stdout",
+						1,
+						"stream.frame",
+						time.Time{},
+						Frame{
+							Offset: 0, Bytes: int64(len(raw)), SHA256: fixtureDigest(raw), JSON: true,
+						},
+					),
+				)
 			} else {
 				require.NoError(t, j.Append("node.stdout", 1, "stream.final", time.Now(), artifact))
 			}
@@ -276,4 +377,28 @@ func TestRecordedStreamsRejectRepeatedFinalizationAndLateFrames(t *testing.T) {
 			require.Error(t, ReadCompletedStreams(directory, nil))
 		})
 	}
+}
+
+func TestRecordedStreamsPreserveNonJSONControlCharacterPrefixes(t *testing.T) {
+	t.Parallel()
+	raw := []byte("\f{\"ordinary\":true}\n\v[1]\n \t\r{\"value\":7}\n")
+	directory := completedStreamFixture(t, raw, nil)
+	var got []json.RawMessage
+	require.NoError(
+		t,
+		ReadCompletedStreams(
+			directory,
+			func(_ Record, frame *JSONRecord) error {
+				if frame != nil {
+					got = append(got, bytes.Clone(frame.Raw))
+				}
+				return nil
+			},
+		),
+	)
+	require.Equal(
+		t,
+		[]json.RawMessage{json.RawMessage(" \t\r{\"value\":7}")},
+		got,
+	)
 }

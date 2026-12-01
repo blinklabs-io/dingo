@@ -80,7 +80,7 @@ func (n *resourceNodeCapture) observeReferenceEventLog(
 		)
 	}
 	pid := n.result.Identity.PID
-	if pid <= 0 || pid > math.MaxUint32 {
+	if pid <= 0 || uint64(pid) > math.MaxUint32 {
 		return errors.New("GHC process identity exceeds the native PID range")
 	}
 	collections, err := readRecordedGHCFile(

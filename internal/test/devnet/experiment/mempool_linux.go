@@ -159,17 +159,19 @@ func SampleMempool(
 			return nil
 		}
 		count++
+		readStart := time.Now()
 		s := MempoolSample{
 			Identity: p.Identity, Sequence: count, Endpoint: endpoint,
 			ScheduledNS: scheduled.Sub(j.start).
 				Nanoseconds(),
-			ReadStartNS:     time.Since(j.start).Nanoseconds(),
+			ReadStartNS:     readStart.Sub(j.start).Nanoseconds(),
 			Transactions:    make([][]byte, 0),
 			SlotUnavailable: "LocalTxMonitor client API does not expose the acquired slot",
 		}
-		readCtx, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx),
-			time.Duration(plan.ReadTimeoutNS),
+		readCtx, cancel := samplingReadContext(
+			ctx,
+			readStart,
+			plan.ReadTimeoutNS,
 		)
 		err := func() error {
 			if err := p.VerifyEndpoint(readCtx, endpoint); err != nil {
@@ -183,9 +185,13 @@ func SampleMempool(
 			err = errors.Join(err, conn.Close(context.WithoutCancel(readCtx)))
 			return errors.Join(err, p.VerifyEndpoint(readCtx, endpoint))
 		}()
-		err = errors.Join(err, readCtx.Err())
+		readEnd := time.Now()
+		err = errors.Join(
+			err,
+			samplingReadBudgetError(readStart, readEnd, plan.ReadTimeoutNS),
+		)
 		cancel()
-		s.ReadEndNS = time.Since(j.start).Nanoseconds()
+		s.ReadEndNS = readEnd.Sub(j.start).Nanoseconds()
 		s.Complete, s.Error = err == nil, errorText(err)
 		if action := availability.unavailable(p, endpoint, err); action != "" {
 			s.UnavailableAction, s.UnavailableKind = action, "endpoint_absent"

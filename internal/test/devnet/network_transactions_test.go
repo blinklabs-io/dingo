@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -184,36 +185,45 @@ func TestValidWorkloadCannotPassWithOnlyServingOrCollateralInclusion(
 	)
 }
 
-func TestReferenceAdmissionsReplaySealedManagedSourceIntoOutcomes(t *testing.T) {
+func TestReferenceAdmissionsReplaySealedManagedSourceIntoOutcomes(
+	t *testing.T,
+) {
 	t.Parallel()
 	directory := t.TempDir()
 	config := []byte(
-		`{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Debug","backends":["Stdout MachineFormat"]}}}`,
+		`{"TxSubmissionInitDelay":0,"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Debug","backends":["Stdout MachineFormat"]}}}`,
 	)
 	digest := sha256.Sum256(config)
 	configPath := filepath.Join(directory, "reference.json")
 	tracker := trialTransactions{
-		plan: NetworkExperiment{ArtifactDirectory: directory, Nodes: []ExperimentNode{{
-			Process: experiment.ProcessSpec{
-				Name:       "oracle",
-				Generation: 2,
-				Arguments:  []string{"--config", configPath},
-				InputFiles: map[string]string{configPath: hex.EncodeToString(digest[:])},
-			},
-			Mode: "managed", ReferenceTxConfiguration: &experiment.ReferenceTxConfiguration{Path: configPath, JSON: config},
-		}}},
+		plan: NetworkExperiment{
+			ArtifactDirectory: directory,
+			Nodes: []ExperimentNode{{
+				Process: experiment.ProcessSpec{
+					Name:       "oracle",
+					Generation: 2,
+					Arguments:  []string{"--config", configPath},
+					InputFiles: map[string]string{
+						configPath: hex.EncodeToString(digest[:]),
+					},
+				},
+				Mode: "managed", ReferenceTxConfiguration: &experiment.ReferenceTxConfiguration{Path: configPath, JSON: config},
+			}},
+		},
 	}
 	tx := strings.Repeat("a", 64)
 	id := `[HardForkGenTxId {getHardForkGenTxId = Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash "` + tx + `"}})}]`
 	path := filepath.Join(directory, "oracle.2.stdout.raw.gz")
-	writeSource := func(torn bool) {
+	writeSource := func(torn bool) map[string]experiment.RawArtifact {
 		t.Helper()
 		file, err := os.Create(path)
 		require.NoError(t, err)
 		stream := gzip.NewWriter(file)
 		for i, suffix := range []string{"Collected", "RejectedFromMempool", "Processed"} {
 			data := map[string]any{
-				"peer": map[string]string{"connectionId": "127.0.0.1:1 127.0.0.1:2"},
+				"peer": map[string]string{
+					"connectionId": "127.0.0.1:1 127.0.0.1:2",
+				},
 			}
 			if i < 2 {
 				data["count"] = 1
@@ -245,17 +255,33 @@ func TestReferenceAdmissionsReplaySealedManagedSourceIntoOutcomes(t *testing.T) 
 		}
 		require.NoError(t, stream.Close())
 		require.NoError(t, file.Close())
+		return referenceAdmissionArtifactFixture(t, path)
 	}
-	writeSource(true)
-	require.Error(t, tracker.referenceAdmissions())
-	writeSource(false)
-	require.NoError(t, tracker.referenceAdmissions())
+	require.Error(t, tracker.referenceAdmissions(writeSource(true)))
+	manifests := writeSource(false)
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	stored[9] ^= 1 // A gzip OS-header change preserves every valid admission record.
+	require.NoError(t, os.WriteFile(path, stored, 0o600))
+	freshTampered := trialTransactions{plan: tracker.plan}
+	require.ErrorContains(
+		t,
+		freshTampered.referenceAdmissions(manifests),
+		"finalized source manifest",
+	)
+	manifests = writeSource(false)
+	require.NoError(t, tracker.referenceAdmissions(manifests))
 	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
 	require.NoError(
 		t,
 		tracker.state.Offer(
 			"oracle",
-			experiment.OfferIdentity{Source: "generator", RecordID: "1", Hash: tx, At: time.Now()},
+			experiment.OfferIdentity{
+				Source:   "generator",
+				RecordID: "1",
+				Hash:     tx,
+				At:       time.Now(),
+			},
 		),
 	)
 	for n := 1; n <= 2; n++ {
@@ -278,15 +304,49 @@ func TestReferenceAdmissionsReplaySealedManagedSourceIntoOutcomes(t *testing.T) 
 	require.Len(t, rows, 1)
 	require.Equal(t, "rejected", rows[0].State)
 	require.Equal(t, "rejected", rows[0].Admissions[0].Outcome)
-	require.Contains(t, rows[0].Admissions[0].Source, "oracle.stdout/2/17/frame:")
-	require.NoError(t, verifyExpectedOutcomes(rows, OutcomeExpectation{Rejected: 1}))
-	require.Error(t, tracker.referenceAdmissions())
+	require.Contains(
+		t,
+		rows[0].Admissions[0].Source,
+		"oracle.stdout/2/17/frame:",
+	)
+	require.NoError(
+		t,
+		verifyExpectedOutcomes(rows, OutcomeExpectation{Rejected: 1}),
+	)
+	require.Error(t, tracker.referenceAdmissions(manifests))
 	corrupted, err := os.ReadFile(path)
 	require.NoError(t, err)
 	corrupted[len(corrupted)-8] ^= 1
 	require.NoError(t, os.WriteFile(path, corrupted, 0o600))
 	fresh := trialTransactions{plan: tracker.plan}
-	require.ErrorContains(t, fresh.referenceAdmissions(), "invalid checksum")
+	require.ErrorContains(
+		t,
+		fresh.referenceAdmissions(manifests),
+		"invalid checksum",
+	)
 	tracker.plan.Nodes[0].ReferenceTxConfiguration.JSON = []byte(`{}`)
-	require.Error(t, tracker.referenceAdmissions())
+	require.Error(t, tracker.referenceAdmissions(manifests))
+}
+
+func referenceAdmissionArtifactFixture(
+	t *testing.T,
+	path string,
+) map[string]experiment.RawArtifact {
+	t.Helper()
+	stored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	stream, err := gzip.NewReader(bytes.NewReader(stored))
+	require.NoError(t, err)
+	raw, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.NoError(t, stream.Close())
+	rawHash := sha256.Sum256(raw)
+	storedHash := sha256.Sum256(stored)
+	return map[string]experiment.RawArtifact{"oracle": {
+		Artifact: filepath.Base(path), Compression: "gzip", Complete: true,
+		Bytes: int64(len(raw)), StoredBytes: int64(len(stored)),
+		SHA256: hex.EncodeToString(
+			rawHash[:],
+		), StoredSHA256: hex.EncodeToString(storedHash[:]),
+	}}
 }

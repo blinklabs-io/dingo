@@ -137,6 +137,11 @@ func (p NetworkExperiment) Validate() error {
 			)
 		}
 		if n.ReferenceTxConfiguration != nil {
+			if n.Mode != "managed" {
+				return errors.New(
+					"reference admission requires a sealed managed source",
+				)
+			}
 			if !n.Endpoint.IsReference {
 				return errors.New(
 					"reference admission configuration requires a reference node",
@@ -1086,7 +1091,22 @@ func RunNetworkExperiment(
 			return err
 		}
 	}
-	if err = transactions.referenceAdmissions(); err != nil {
+	referenceArtifacts := make(map[string]experiment.RawArtifact)
+	for _, node := range p.Nodes {
+		if node.ReferenceTxConfiguration == nil {
+			continue
+		}
+		process := processes[node.Process.Name]
+		if process == nil {
+			return fmt.Errorf("missing reference process %s", node.Process.Name)
+		}
+		artifact, artifactErr := process.FinalizedStreamArtifact("stdout")
+		if artifactErr != nil {
+			return artifactErr
+		}
+		referenceArtifacts[node.Process.Name] = artifact
+	}
+	if err = transactions.referenceAdmissions(referenceArtifacts); err != nil {
 		return err
 	}
 	for _, n := range p.Nodes {

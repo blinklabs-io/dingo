@@ -33,6 +33,8 @@ type NativeForgeHostTiming struct {
 	NativeDurationNS  *int64                       `json:"native_duration_ns"`
 	Inside            bool                         `json:"inside"`
 	NativeUnavailable string                       `json:"native_unavailable"`
+	StartUnavailable  string                       `json:"start_unavailable"`
+	EndUnavailable    string                       `json:"end_unavailable"`
 }
 
 // QualifyNativeHostForge qualifies all attempts, phases, candidates, adoption
@@ -70,22 +72,32 @@ func QualifyNativeHostForge(
 			observation.StartUTC,
 			window,
 		)
-		if err != nil {
-			return err
+		startErr := err
+		if startErr != nil && !errors.Is(startErr, errHostClockCoverage) {
+			return startErr
 		}
-		end, err := model.Occurrence(
+		end, endErr := model.Occurrence(
 			observation.EndUTC,
 			observation.EndUTC,
 			window,
 		)
-		if err != nil {
-			return err
+		if endErr != nil && !errors.Is(endErr, errHostClockCoverage) {
+			return endErr
 		}
 		row := NativeForgeHostTiming{
 			Observation: observation,
 			Start:       start,
 			End:         end,
-			Inside:      start.Location == "inside" && end.Location == "inside",
+			Inside: startErr == nil && endErr == nil &&
+				start.Location == "inside" && end.Location == "inside",
+		}
+		if startErr != nil {
+			row.Start.Location = "unqualified"
+			row.StartUnavailable = startErr.Error()
+		}
+		if endErr != nil {
+			row.End.Location = "unqualified"
+			row.EndUnavailable = endErr.Error()
 		}
 		duration, err := observation.Clock.DurationNS()
 		if err == nil {

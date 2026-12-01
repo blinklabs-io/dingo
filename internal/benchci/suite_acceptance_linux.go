@@ -262,14 +262,8 @@ func ReadSuiteAcceptance(
 				comparedSources[trial.JournalSHA256] = true
 				members = append(members, trial)
 			}
-			if len(members) > 0 {
-				profile := members[0].ProfileSHA256
-				if comparedProfiles[profile] {
-					return nil, errors.New(
-						"comparison configuration identities describe the same measured profile",
-					)
-				}
-				comparedProfiles[profile] = true
+			if err := suiteDistinctComparedProfile(comparedProfiles, members); err != nil {
+				return nil, err
 			}
 			if err := verifySuiteRepetitions(members); err != nil {
 				result.Missing = append(
@@ -748,41 +742,7 @@ func readSuiteTrial(
 	if err = json.Unmarshal(encoded, &projection); err != nil {
 		return trial, err
 	}
-	for _, value := range suiteArray(projection["nodes"]) {
-		n := suiteObject(value)
-		for _, group := range suiteArray(n["first_reception_distributions"]) {
-			trial.Families[10] += suiteIntervalPopulation(
-				suiteObject(group)["samples"],
-			)
-		}
-		resource := suiteObject(n["resource_distributions"])
-		for _, rawGroup := range suiteArray(resource["groups"]) {
-			group := suiteObject(rawGroup)
-			metric, _ := group["metric"].(string)
-			if strings.Contains(metric, ".snapshot_") {
-				continue
-			}
-			samples := suiteScalarPopulation(group["samples"])
-			trial.Distributions[metric] += samples
-			switch metric {
-			case "proc_cpu_cores",
-				"proc_read_bytes_per_second",
-				"proc_write_bytes_per_second",
-				"proc_rss_bytes",
-				"proc_os_threads":
-				trial.Families[15] += samples
-			case "native_snapshot_durable_duration",
-				"reference_snapshot_closed_files_duration":
-				trial.Families[17] += samples
-			case "go_heap_allocated_bytes", "ghc_live_after_major_gc_bytes":
-				trial.Families[18] += samples
-			case "monitored_mempool_common_cbor_bytes":
-				trial.Families[22] += samples
-			case "ledger_utxo_entries", "ledger_selected_fragment_density":
-				trial.Families[23] += samples
-			}
-		}
-	}
+	suiteNodeDistributions(&trial, projection["nodes"])
 	for _, group := range suiteArray(projection["cluster_publication_distributions"]) {
 		trial.Families[14] += suiteIntervalPopulation(
 			suiteObject(group)["samples"],
@@ -839,12 +799,19 @@ func readSuiteTrial(
 		}
 	}
 
+	eligible := make(map[string]bool, len(recording.Nodes))
+	for _, node := range recording.Nodes {
+		eligible[node.Name] = node.Eligible
+	}
 	validValue, validPlutus := map[string]bool{}, map[string]bool{}
 	headers := map[string]experiment.RecordedBodyHeader{}
 	err = experiment.ReadCompletedBodies(
 		directory,
 		func(_ experiment.Record, b experiment.BodyEvidence) error {
 			headers[hex.EncodeToString(b.Body.Header.Hash)] = b.Body.Header
+			if b.Body.Archive != nil || !eligible[b.Body.Node] {
+				return nil
+			}
 			block, e := ledger.NewBlockFromCbor(b.Body.BlockType, b.CBOR)
 			if e != nil {
 				return e
@@ -856,7 +823,12 @@ func readSuiteTrial(
 						valid = v.DeclaredValid
 					}
 				}
-				if !valid || !offered[tx.Hash().String()] {
+				if !valid || !offered[tx.Hash().String()] ||
+					!suiteConfirmedBodyTransaction(
+						b.Body,
+						tx.Hash().String(),
+						outcomes[b.Body.Node],
+					) {
 					continue
 				}
 				scripts := 0
@@ -1082,4 +1054,89 @@ func suiteComparedProfile(
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func suiteConfirmedBodyTransaction(
+	body experiment.RecordedBody,
+	hash string,
+	outcomes []experiment.TransactionOutcome,
+) bool {
+	if body.Archive != nil {
+		return false
+	}
+	block := hex.EncodeToString(body.Header.Hash)
+	for _, outcome := range outcomes {
+		if outcome.Hash != hash || outcome.State != "confirmed" {
+			continue
+		}
+		for _, inclusion := range outcome.Inclusions {
+			if inclusion.Header.Hash == block && inclusion.Canonical &&
+				inclusion.Applied && inclusion.Stable && inclusion.DeclaredValid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func suiteNodeDistributions(trial *SuiteTrialEvidence, nodes any) {
+	for _, value := range suiteArray(nodes) {
+		n := suiteObject(value)
+		eligible, _ := n["eligible"].(bool)
+		if !eligible {
+			continue
+		}
+		for _, group := range suiteArray(n["first_reception_distributions"]) {
+			trial.Families[10] += suiteIntervalPopulation(
+				suiteObject(group)["samples"],
+			)
+		}
+		resource := suiteObject(n["resource_distributions"])
+		for _, rawGroup := range suiteArray(resource["groups"]) {
+			group := suiteObject(rawGroup)
+			metric, _ := group["metric"].(string)
+			if strings.Contains(metric, ".snapshot_") {
+				continue
+			}
+			samples := suiteScalarPopulation(group["samples"])
+			trial.Distributions[metric] += samples
+			switch metric {
+			case "proc_cpu_cores",
+				"proc_read_bytes_per_second",
+				"proc_write_bytes_per_second",
+				"proc_rss_bytes",
+				"proc_os_threads":
+				trial.Families[15] += samples
+			case "native_snapshot_durable_duration",
+				"reference_snapshot_closed_files_duration":
+				trial.Families[17] += samples
+			case "go_heap_allocated_bytes", "ghc_live_after_major_gc_bytes":
+				trial.Families[18] += samples
+			case "monitored_mempool_common_cbor_bytes":
+				trial.Families[22] += samples
+			case "ledger_utxo_entries", "ledger_selected_fragment_density":
+				trial.Families[23] += samples
+			}
+		}
+	}
+}
+
+func suiteDistinctComparedProfile(
+	seen map[string]bool,
+	members []SuiteTrialEvidence,
+) error {
+	if len(members) == 0 {
+		return nil
+	}
+	profile := members[0].ProfileSHA256
+	if profile == "" {
+		return nil
+	}
+	if seen[profile] {
+		return errors.New(
+			"comparison configuration identities describe the same measured profile",
+		)
+	}
+	seen[profile] = true
+	return nil
 }

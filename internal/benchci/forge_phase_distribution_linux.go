@@ -126,6 +126,7 @@ func ReduceForgePhaseDistributions(
 				)
 			}
 			sample.Value.Membership = host.End.Location
+			sample.WindowUnavailable = host.EndUnavailable
 		} else {
 			sample.WindowUnavailable = "common-host phase completion was not qualified"
 		}
@@ -174,6 +175,7 @@ func ReduceForgePhaseDistributions(
 					}
 					if host, ok := nativeHost[key]; ok {
 						sample.Value.Membership = host.End.Location
+						sample.WindowUnavailable = host.EndUnavailable
 					} else {
 						sample.WindowUnavailable = "candidate interval endpoint observation was not qualified"
 					}
@@ -331,7 +333,9 @@ func ReduceForgePhaseDistributions(
 	for _, key := range keys {
 		group := groups[key]
 		if group == nil {
-			return nil, errors.New("forge phase is missing its distribution population")
+			return nil, errors.New(
+				"forge phase is missing its distribution population",
+			)
 		}
 		slices.SortFunc(
 			group.Samples,

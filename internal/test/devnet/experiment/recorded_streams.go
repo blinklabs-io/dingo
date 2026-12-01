@@ -111,7 +111,9 @@ func ReadCompletedStreams(
 		}
 		stream := streams[recordedStreamKey{row.Source, row.Session}]
 		if stream == nil || stream.final {
-			return errors.New("raw frame lacks a finalizer or follows finalization")
+			return errors.New(
+				"raw frame lacks a finalizer or follows finalization",
+			)
 		}
 		if stream.reader == nil {
 			if err := stream.open(root); err != nil {
@@ -195,7 +197,7 @@ func (s *recordedStream) frame(payload json.RawMessage) (*JSONRecord, error) {
 		hex.EncodeToString(digest[:]) != frame.SHA256 {
 		return nil, errors.New("raw stream frame length or digest mismatch")
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.TrimLeft(raw, " \t\r\n")
 	looksJSON := bytes.HasPrefix(trimmed, []byte("{")) ||
 		bytes.HasPrefix(trimmed, []byte("["))
 	if frame.JSON != looksJSON || (frame.JSON && !json.Valid(raw)) {
@@ -211,7 +213,8 @@ func (s *recordedStream) frame(payload json.RawMessage) (*JSONRecord, error) {
 
 func (s *recordedStream) finish() error {
 	var tail [1]byte
-	if n, err := io.ReadFull(s.reader, tail[:]); n != 0 || !errors.Is(err, io.EOF) {
+	if n, err := io.ReadFull(s.reader, tail[:]); n != 0 ||
+		!errors.Is(err, io.EOF) {
 		return errors.New("raw stream has an unexpected or corrupt tail")
 	}
 	if s.raw.bytes != s.artifact.Bytes ||
