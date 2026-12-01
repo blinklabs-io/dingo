@@ -238,3 +238,21 @@ func TestConnect_FollowTip_ApplyReportsBlockTimestamp(t *testing.T) {
 	}
 	cancel()
 }
+
+// preEpochLedger maps every slot to a time before the Unix epoch.
+type preEpochLedger struct {
+	UtxorpcLedgerState
+}
+
+func (preEpochLedger) SlotToTime(uint64) (time.Time, error) {
+	return time.UnixMilli(-1000), nil
+}
+
+// The timestamp field is unsigned, so a slot time before the Unix epoch is an
+// error rather than a value wrapped to the far future.
+func TestPointTimestamp_RejectsPreEpochTime(t *testing.T) {
+	t.Parallel()
+	u := &Utxorpc{config: UtxorpcConfig{LedgerState: preEpochLedger{}}}
+	_, err := u.pointTimestamp(10, make([]byte, 32))
+	require.Error(t, err)
+}

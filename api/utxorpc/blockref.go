@@ -46,7 +46,17 @@ func (u *Utxorpc) pointTimestamp(slot uint64, hash []byte) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("convert slot %d to time: %w", slot, err)
 	}
-	return uint64(slotTime.UnixMilli()), nil
+	millis := slotTime.UnixMilli()
+	if millis < 0 {
+		// The field is unsigned; a negative value would wrap to a far-future
+		// time instead of failing.
+		return 0, fmt.Errorf(
+			"slot %d time %s precedes the Unix epoch",
+			slot,
+			slotTime,
+		)
+	}
+	return uint64(millis), nil
 }
 
 // blockRefFromModel builds a blockRef from a database block model.
