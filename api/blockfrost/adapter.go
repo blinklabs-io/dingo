@@ -1229,13 +1229,9 @@ func (a *NodeAdapter) AssetAddresses(
 	assetName []byte,
 	params PaginationParams,
 ) ([]AssetHolderInfo, int, error) {
-	policyIDBytes, err := hex.DecodeString(policyID)
+	policy, err := decodePolicyID(policyID)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"decode asset policy ID %q: %w",
-			policyID,
-			err,
-		)
+		return nil, 0, err
 	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
@@ -1245,7 +1241,7 @@ func (a *NodeAdapter) AssetAddresses(
 		return nil, 0, ErrInvalidPaginationParameters
 	}
 	rows, total, err := db.AssetHolders(ctx, models.AssetHolderQuery{
-		PolicyID:   policyIDBytes,
+		PolicyID:   policy[:],
 		AssetName:  assetName,
 		Descending: params.Order == PaginationOrderDesc,
 		Limit:      params.Count,
@@ -1260,12 +1256,19 @@ func (a *NodeAdapter) AssetAddresses(
 		)
 	}
 	if total == 0 {
-		return nil, 0, fmt.Errorf(
-			"asset %s%x: %w",
-			policyID,
-			assetName,
-			ErrAssetNotFound,
-		)
+		known, err := a.assetKnown(policy, assetName, txn.Metadata())
+		if err != nil {
+			return nil, 0, err
+		}
+		if !known {
+			return nil, 0, fmt.Errorf(
+				"asset %s%x: %w",
+				policyID,
+				assetName,
+				ErrAssetNotFound,
+			)
+		}
+		return []AssetHolderInfo{}, 0, nil
 	}
 	holders := make([]AssetHolderInfo, len(rows))
 	for i := range rows {

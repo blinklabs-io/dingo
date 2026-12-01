@@ -684,3 +684,29 @@ func TestNodeAdapterAssetIdentityWithoutHoldingsIs404(t *testing.T) {
 	)
 	require.ErrorIs(t, err, ErrAssetNotFound)
 }
+
+// TestNodeAdapterAssetAddressesBurnedAssetIsEmpty requires an asset whose
+// supply was fully burned to list no holders rather than read as unknown, the
+// same distinction the UTxO and history listings make.
+func TestNodeAdapterAssetAddressesBurnedAssetIsEmpty(t *testing.T) {
+	t.Parallel()
+	adapter, raw, _ := newDBBackedAdapter(t)
+	policy := bytes.Repeat([]byte{0xc8}, lcommon.AddressHashSize)
+	policyHex := hex.EncodeToString(policy)
+	seedMintBurn(t, raw, fill32(0x71), policy, "burned", 1, "3")
+	seedMintBurn(t, raw, fill32(0x72), policy, "burned", 2, "-3")
+	params := PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc}
+
+	holders, total, err := adapter.AssetAddresses(
+		context.Background(), policyHex, []byte("burned"), params,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 0, total)
+	require.NotNil(t, holders)
+	require.Empty(t, holders)
+
+	_, _, err = adapter.AssetAddresses(
+		context.Background(), policyHex, []byte("never"), params,
+	)
+	require.ErrorIs(t, err, ErrAssetNotFound)
+}
