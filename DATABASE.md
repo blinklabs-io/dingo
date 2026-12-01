@@ -6363,7 +6363,7 @@ of `reward_live_stake` (no index covers `registered`), each with one probe of
 the other table's credential index, which SQLite is held to with `INDEXED BY`
 since stale planner statistics otherwise choose a full inner scan per row. A
 row of another calculation version is not drift: its pool share is unchanged,
-and a version bump rewrites every row, which needs the batched
+and a version bump rewrites every row, which needs
 `RebuildRewardLiveStake`, not a per-credential refresh at startup. No startup
 path runs that rebuild on a version change today, so a bump must ship its own. Filtering the backfill on `account.active` instead would break
 the invariant: the next refresh of such a credential subtracts the share its
