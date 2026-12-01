@@ -1706,21 +1706,24 @@ func (u *rewardLiveStakeUpserter) Close() error {
 }
 
 // rewardLiveStakeDriftQuery selects the credentials whose reward_live_stake
-// row a refresh would change in a way pool_live_stake sees: an active account
-// with no row, a row of another calculation version or with no UTxO stake, or
-// a row whose registration or pool differs from the account's; and a
-// registered row whose account is inactive or gone. Older account writers
-// changed account rows without refreshing reward_live_stake, and pool_live_stake
-// sums whatever reward_live_stake holds.
+// row disagrees with its account in a way pool_live_stake sees: an active
+// account with no row, a row with no UTxO stake, or a row whose registration
+// or pool differs from the account's; and a registered row whose account is
+// inactive or gone. Older account writers changed account rows without
+// refreshing reward_live_stake, and pool_live_stake sums whatever
+// reward_live_stake holds. A row of another calculation version is not
+// drift here: its pool share is the same, and a version bump rewrites every
+// row, which is RebuildRewardLiveStake's batched job rather than one
+// refresh per credential at startup. The two placeholders take each join's
+// SQLite index guard.
 const rewardLiveStakeDriftQuery = `
 SELECT a.credential_tag, a.staking_key
 FROM account a
-LEFT JOIN reward_live_stake r
+LEFT JOIN reward_live_stake r%s
   ON r.credential_tag = a.credential_tag
  AND r.staking_key = a.staking_key
 WHERE a.active = TRUE AND LENGTH(a.staking_key) > 0
   AND (r.id IS NULL
-    OR r.calculation_version <> ?
     OR r.utxo_stake IS NULL OR r.utxo_stake = ''
     OR r.registered = FALSE
     OR (COALESCE(LENGTH(r.pool_key_hash), 0) = 0) <>
@@ -1729,11 +1732,24 @@ WHERE a.active = TRUE AND LENGTH(a.staking_key) > 0
 UNION
 SELECT r.credential_tag, r.staking_key
 FROM reward_live_stake r
-LEFT JOIN account a
+LEFT JOIN account a%s
   ON a.credential_tag = r.credential_tag
  AND a.staking_key = r.staking_key
 WHERE r.registered = TRUE AND (a.active IS NULL OR a.active = FALSE)
 ORDER BY 1, 2`
+
+// rewardLiveStakeDriftSQL is rewardLiveStakeDriftQuery for the store's
+// dialect. On SQLite each join probes its credential index: with stale or
+// tiny planner statistics SQLite otherwise picks a full scan of the inner
+// table per outer row.
+func (s *Store) rewardLiveStakeDriftSQL() string {
+	liveIndex, accountIndex := "", ""
+	if s.dialect.Name() == "sqlite" {
+		liveIndex = " INDEXED BY idx_reward_live_stake_cred"
+		accountIndex = " INDEXED BY idx_account_credential"
+	}
+	return fmt.Sprintf(rewardLiveStakeDriftQuery, liveIndex, accountIndex)
+}
 
 // HealRewardLiveStake refreshes, from the utxo table and its account, the
 // reward_live_stake row of every credential rewardLiveStakeDriftQuery
@@ -1751,8 +1767,7 @@ func (s *Store) HealRewardLiveStake(
 		func(db queryer, ctx context.Context) error {
 			rows, err := db.QueryContext(
 				ctx,
-				s.dialect.Rebind(rewardLiveStakeDriftQuery),
-				models.RewardStakeCalculationVersion,
+				s.dialect.Rebind(s.rewardLiveStakeDriftSQL()),
 			)
 			if err != nil {
 				return fmt.Errorf("find drifted reward live stake: %w", err)

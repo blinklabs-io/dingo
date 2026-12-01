@@ -2616,8 +2616,8 @@ type MetadataStore interface {
 	RewardLiveStakeNeedsBackfill(types.Txn) (bool, error)
 
 	// HealRewardLiveStake refreshes the reward_live_stake rows that disagree
-	// with their accounts (missing, stale, or registered to another pool or
-	// to an inactive account), moving their pool_live_stake shares, stamps
+	// with their accounts (missing, without UTxO stake, or registered to
+	// another pool or to an inactive account), moving their pool_live_stake shares, stamps
 	// them with the slot, and returns how many it refreshed.
 	HealRewardLiveStake(uint64, types.Txn) (int, error)
 
