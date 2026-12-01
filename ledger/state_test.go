@@ -8042,9 +8042,9 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 	)
 	var captured, discarded []uint64
 	f.ls.SetDeferredEpochBoundarySnapshotHooks(
-		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) (bool, error) {
 			captured = append(captured, evt.NewEpoch)
-			return nil
+			return true, nil
 		},
 		func(epoch uint64) { discarded = append(discarded, epoch) },
 		func(

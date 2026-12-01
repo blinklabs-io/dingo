@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS `drep_voting_power` (`drep_type` BIGINT NOT NULL,`drep` VARBINARY(255) NOT NULL,`power` BIGINT NOT NULL DEFAULT 0,`missing` BIGINT NOT NULL DEFAULT 0,PRIMARY KEY (`drep_type`,`drep`));

@@ -125,6 +125,9 @@ func (s *Set) FinishImport() error {
 	if err := s.store.EndImport(); err != nil {
 		return fmt.Errorf("utxoset: finish import: %w", err)
 	}
+	if err := s.ensureDerivedRows(); err != nil {
+		return fmt.Errorf("utxoset: finish import: %w", err)
+	}
 	return nil
 }
 

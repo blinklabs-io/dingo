@@ -284,10 +284,13 @@ func (m *Manager) writePreparedSnapshot(
 		if deferStakeInputs {
 			m.mu.Lock()
 			m.deferredStakeInputs = &DeferredRewardStakeInputs{
+				db:           ldb,
 				txn:          txn,
-				Epoch:        epoch,
-				BoundarySlot: prepared.evt.BoundarySlot,
-				Inputs:       bundle.stakeInputs,
+				epoch:        epoch,
+				capturedSlot: bundle.snapshot.CapturedSlot,
+				boundarySlot: bundle.snapshot.BoundarySlot,
+				inputs:       bundle.stakeInputs,
+				incremental:  bundle.incremental,
 			}
 			m.mu.Unlock()
 		}
@@ -413,6 +416,14 @@ type rewardStateBundle struct {
 	snapshot    *models.RewardSnapshot
 	poolInputs  []*models.RewardPoolInput
 	stakeInputs []*models.RewardStakeInput
+	// incremental is set when stakeInputs holds only the candidates' inputs.
+	incremental *incrementalBundle
+}
+
+// incrementalBundle is what saving a partial stakeInputs needs besides it.
+type incrementalBundle struct {
+	candidates    []models.StakeCredentialRef
+	excludedPools [][]byte
 }
 
 // buildRewardStateInputs computes the reward-state bundle without writing any
@@ -482,6 +493,27 @@ func (m *Manager) buildRewardStateInputs(
 		return nil, err
 	}
 
+	var incremental *incrementalBundle
+	if effective.Incremental != nil {
+		incremental = &incrementalBundle{
+			candidates: append(
+				append(
+					[]models.StakeCredentialRef(nil),
+					effective.Incremental.Candidates...,
+				),
+				effective.Incremental.Owners...,
+			),
+		}
+		for poolKey := range rewardDistribution.PoolStakes {
+			if _, ok := effective.PoolStakes[poolKey]; !ok {
+				incremental.excludedPools = append(
+					incremental.excludedPools,
+					append([]byte(nil), poolKey[:]...),
+				)
+			}
+		}
+	}
+
 	totalActiveStake := rewardTotalActiveStake(rewardDistribution)
 	// The full reward-stake distribution's sum minus the post-exclusion
 	// distribution's sum is exactly the stake degraded-pool exclusion removed
@@ -510,6 +542,7 @@ func (m *Manager) buildRewardStateInputs(
 		},
 		poolInputs:  poolInputs,
 		stakeInputs: stakeInputs,
+		incremental: incremental,
 	}, nil
 }
 
@@ -543,6 +576,9 @@ func rewardStakeDistribution(
 		}
 	}
 	deduped := dedupeStakeInputs(dist.StakeInputs)
+	if dist.Incremental != nil {
+		return incrementalRewardStakeDistribution(dist, deduped)
+	}
 	reward := &StakeDistribution{
 		Slot:           dist.Slot,
 		StakeInputs:    deduped,
@@ -599,7 +635,44 @@ func (m *Manager) saveRewardStateInputRows(
 	if deferStakeInputs {
 		return nil
 	}
-	if err := meta.SaveRewardStakeInputs(bundle.stakeInputs, metaTxn); err != nil {
+	return saveStakeInputRows(
+		meta, metaTxn, epoch,
+		bundle.snapshot.CapturedSlot, bundle.snapshot.BoundarySlot,
+		bundle.stakeInputs, bundle.incremental,
+	)
+}
+
+// saveStakeInputRows stores the per-credential stake inputs of epoch: as a
+// delta over the latest stored set when incremental is set, as the whole set
+// otherwise.
+func saveStakeInputRows(
+	meta ledgerdb.LedgerDB,
+	txn ledgerdb.Txn,
+	epoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	inputs []*models.RewardStakeInput,
+	incremental *incrementalBundle,
+) error {
+	if incremental != nil {
+		capture, ok := meta.(ledgerdb.RewardStakeCapture)
+		if !ok {
+			return errors.New("incremental stake inputs need a stake capture store")
+		}
+		if err := capture.SaveRewardStakeInputDelta(
+			epoch,
+			capturedSlot,
+			boundarySlot,
+			inputs,
+			incremental.candidates,
+			incremental.excludedPools,
+			txn,
+		); err != nil {
+			return fmt.Errorf("save reward stake inputs: %w", err)
+		}
+		return nil
+	}
+	if err := meta.SaveRewardStakeInputSet(epoch, inputs, txn); err != nil {
 		return fmt.Errorf("save reward stake inputs: %w", err)
 	}
 	return nil
@@ -708,6 +781,13 @@ func cloneStakeDistributionForRewardInputs(
 		StakeInputs: append([]StakeInput(nil), dist.StakeInputs...),
 		TotalStake:  dist.TotalStake,
 		TotalPools:  dist.TotalPools,
+	}
+	if dist.Incremental != nil {
+		inc := *dist.Incremental
+		inc.Candidates = append(
+			[]models.StakeCredentialRef(nil), inc.Candidates...,
+		)
+		clone.Incremental = &inc
 	}
 	maps.Copy(clone.PoolStakes, dist.PoolStakes)
 	maps.Copy(clone.DelegatorCount, dist.DelegatorCount)
@@ -843,9 +923,18 @@ func (m *Manager) rewardInputs(
 	if err != nil {
 		return nil, nil, err
 	}
+	inputDistribution := distribution
+	if distribution.Incremental != nil {
+		inputDistribution, err = withOwnerStakeInputs(
+			distribution, ownerSets, meta, metaTxn,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	stakeInputs, ownerStakeByPool := rewardStakeInputs(
 		epoch,
-		distribution,
+		inputDistribution,
 		evt,
 		ownerSets,
 	)
@@ -986,6 +1075,11 @@ func rewardPoolBlockCounts(
 func validateRewardStakeInputTotals(distribution *StakeDistribution) error {
 	if distribution == nil {
 		return errors.New("missing stake distribution")
+	}
+	if distribution.Incremental != nil {
+		// The inputs are not the whole set, so they cannot sum to the pool
+		// totals; the totals come from the maintained per-pool stake.
+		return nil
 	}
 	stakeByPool := make(
 		map[lcommon.PoolKeyHash]uint64,

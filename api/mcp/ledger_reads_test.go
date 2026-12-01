@@ -65,6 +65,13 @@ func (r *recordingLedgerDB) GetEpochs(
 	return r.LedgerDB.GetEpochs(txn)
 }
 
+func (r *recordingLedgerDB) GetLatestEpoch(
+	txn ledgerdb.Txn,
+) (*models.Epoch, error) {
+	r.note("GetLatestEpoch")
+	return r.LedgerDB.GetLatestEpoch(txn)
+}
+
 func (r *recordingLedgerDB) GetEpoch(
 	epoch uint64,
 	txn ledgerdb.Txn,
