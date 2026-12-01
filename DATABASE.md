@@ -10035,9 +10035,9 @@ due. `ledger/governance.LoadDRepVotingState` computes `expiryEpoch` as
 `GetDRepVotingPowerByType` (the `AlwaysAbstain`/`AlwaysNoConfidence`
 predefined options); `ledger.LedgerState.processEpochRollover` threads the
 gate flag in from config through `governance.ProcessEpoch`'s `EpochInput`.
-`GetDRepVotingPower` (the single-DRep, non-batch form used by point-in-time
-API/ledger-view queries, not the epoch-boundary tally) accepts the same
-parameter but its callers always pass `0`.
+`GetDRepVotingPower`, the one-DRep entry point used by point-in-time
+API/ledger-view queries rather than the epoch-boundary tally, accepts the same
+parameter and passes it to the batch query, but its callers always pass `0`.
 
 None of the three queries add an active governance proposal's own deposit to
 its return account's delegated DRep voting power (CIP-1694 counts an active
