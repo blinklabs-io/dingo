@@ -48,6 +48,17 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   for an epoch trial. Size the window for the unchanged Shelley timing input.
 - `require_utc` and `clock_uncertainty_ns`: qualification for UTC comparisons.
 
+An optional `io_profile` binds the trial to one named profile from the pinned
+reference registry. It records the registry revision, registered family,
+resolved duration and artifact revisions. Every resolved profile, genesis,
+protocol-parameter, topology, dataset, generator, filter, snapshot-policy and
+node-configuration input is either a checksummed process input or has an
+explicit non-applicability reason. Effective transaction-submission startup,
+storage backend, runtime options, tracing mode and snapshot policy are declared
+for every eligible measured node. A profile identity with missing inputs,
+changed bytes, settings for an unmeasured node or a duration different from the
+measurement window is rejected before process launch.
+
 The reference CLI generates a new network from the embedded Shelley timing
 specification. Generated genesis files remain immutable. Single-producer profiles assign the generated pool credentials to the selected
 implementation and leave the other as a relay. Every profile connects both

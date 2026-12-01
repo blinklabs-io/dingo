@@ -76,6 +76,9 @@ func TestWorkloadEndpointsMustIdentifyTheirDeclaredNode(t *testing.T) {
 		})
 	}
 	require.NoError(t, p.Validate())
+	p.IOProfile = &experiment.IOProfileResolution{SourceRevision: "main"}
+	require.ErrorContains(t, p.Validate(), "unknown or unpinned IO profile")
+	p.IOProfile = nil
 	attached := p
 	attached.Nodes = append([]ExperimentNode(nil), p.Nodes...)
 	attached.Nodes[1].Mode = "attach"

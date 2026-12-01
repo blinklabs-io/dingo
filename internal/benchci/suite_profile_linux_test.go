@@ -97,7 +97,7 @@ func TestSuiteBehaviorProfileNormalizesOnlyFreshBootstrapIdentity(t *testing.T) 
 
 func TestSuiteBehaviorProfilePreservesActualWorkloadAndUnknownConfiguration(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"tps", "script", "fund_amount", "unknown_config", "slot_length", "action", "environment", "utc", "queue"} {
+	for _, change := range []string{"tps", "script", "fund_amount", "unknown_config", "slot_length", "action", "environment", "utc", "queue", "io_profile"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
 			plan, root := suiteProfileFixture(t, 0)
@@ -132,6 +132,12 @@ func TestSuiteBehaviorProfilePreservesActualWorkloadAndUnknownConfiguration(t *t
 					p["require_utc"] = true
 				case "queue":
 					p["body_queue_capacity"] = 1
+				case "io_profile":
+					p["io_profile"] = map[string]any{
+						"source_revision": "a50e4069858cdd53c5dee0d56e3c443943c0390d",
+						"name":            "fast",
+						"family":          "empty",
+					}
 				}
 				plan, err = json.Marshal(p)
 				require.NoError(t, err)

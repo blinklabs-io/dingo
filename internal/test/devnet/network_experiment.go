@@ -57,28 +57,29 @@ type ExperimentNode struct {
 // NetworkExperiment declares one fixed trial. Independent repetitions use new
 // artifact directories and restored state, never Go benchmark calibration.
 type NetworkExperiment struct {
-	Version                   int                        `json:"version"`
-	ID                        string                     `json:"id"`
-	ArtifactDirectory         string                     `json:"artifact_directory"`
-	NetworkMagic              uint32                     `json:"network_magic"`
-	MeasurementNS             int64                      `json:"measurement_ns"`
-	ReadinessNS               int64                      `json:"readiness_ns"`
-	DrainNS                   int64                      `json:"drain_ns"`
-	HostCachePolicy           string                     `json:"host_cache_policy"`
-	RequireUTC                bool                       `json:"require_utc"`
-	ClockUncertaintyNS        int64                      `json:"clock_uncertainty_ns"`
-	StabilityBlocks           uint64                     `json:"stability_blocks"`
-	BodyQueueCapacity         int                        `json:"body_queue_capacity"`
-	Nodes                     []ExperimentNode           `json:"nodes"`
-	Peer                      *experiment.PeerPlan       `json:"peer,omitempty"`
-	Workload                  string                     `json:"workload"`
-	Generator                 *experiment.GeneratorPlan  `json:"generator,omitempty"`
-	MinimumInitialUTxOEntries uint64                     `json:"minimum_initial_utxo_entries"`
-	MinimumNewBlocks          uint64                     `json:"minimum_new_blocks"`
-	MinimumEpochTransitions   uint64                     `json:"minimum_epoch_transitions,omitempty"`
-	Actions                   []NetworkAction            `json:"actions,omitempty"`
-	Plutus                    []PlutusCheck              `json:"plutus,omitempty"`
-	BodyArchive               []experiment.BlockArtifact `json:"body_archive,omitempty"`
+	Version                   int                             `json:"version"`
+	ID                        string                          `json:"id"`
+	ArtifactDirectory         string                          `json:"artifact_directory"`
+	NetworkMagic              uint32                          `json:"network_magic"`
+	MeasurementNS             int64                           `json:"measurement_ns"`
+	ReadinessNS               int64                           `json:"readiness_ns"`
+	DrainNS                   int64                           `json:"drain_ns"`
+	HostCachePolicy           string                          `json:"host_cache_policy"`
+	RequireUTC                bool                            `json:"require_utc"`
+	ClockUncertaintyNS        int64                           `json:"clock_uncertainty_ns"`
+	StabilityBlocks           uint64                          `json:"stability_blocks"`
+	BodyQueueCapacity         int                             `json:"body_queue_capacity"`
+	Nodes                     []ExperimentNode                `json:"nodes"`
+	Peer                      *experiment.PeerPlan            `json:"peer,omitempty"`
+	Workload                  string                          `json:"workload"`
+	Generator                 *experiment.GeneratorPlan       `json:"generator,omitempty"`
+	MinimumInitialUTxOEntries uint64                          `json:"minimum_initial_utxo_entries"`
+	MinimumNewBlocks          uint64                          `json:"minimum_new_blocks"`
+	MinimumEpochTransitions   uint64                          `json:"minimum_epoch_transitions,omitempty"`
+	Actions                   []NetworkAction                 `json:"actions,omitempty"`
+	Plutus                    []PlutusCheck                   `json:"plutus,omitempty"`
+	BodyArchive               []experiment.BlockArtifact      `json:"body_archive,omitempty"`
+	IOProfile                 *experiment.IOProfileResolution `json:"io_profile,omitempty"`
 }
 
 // LoadNetworkExperiment rejects unknown configuration rather than silently
@@ -304,6 +305,44 @@ func (p NetworkExperiment) Validate() error {
 		return errors.New(
 			"network ledger checks require an independent reference daemon",
 		)
+	}
+	if p.IOProfile != nil {
+		eligibleNames := make([]string, 0, eligible)
+		declaredInputs := map[string]string{}
+		addInputs := func(inputs map[string]string) error {
+			for path, digest := range inputs {
+				if prior := declaredInputs[path]; prior != "" && prior != digest {
+					return errors.New("processes disagree on a shared profile input")
+				}
+				declaredInputs[path] = digest
+			}
+			return nil
+		}
+		for _, node := range p.Nodes {
+			if node.Eligible {
+				eligibleNames = append(eligibleNames, node.Process.Name)
+			}
+			if err := addInputs(node.Process.InputFiles); err != nil {
+				return err
+			}
+		}
+		if p.Generator != nil {
+			if err := addInputs(p.Generator.Process.InputFiles); err != nil {
+				return err
+			}
+		}
+		if p.Peer != nil {
+			if err := addInputs(p.Peer.Process.InputFiles); err != nil {
+				return err
+			}
+		}
+		if err := p.IOProfile.Validate(
+			p.MeasurementNS,
+			eligibleNames,
+			declaredInputs,
+		); err != nil {
+			return err
+		}
 	}
 	checks := make(map[string]bool)
 	for _, check := range p.Plutus {

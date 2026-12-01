@@ -362,8 +362,9 @@ func readSuiteTrial(
 				IsReference bool   `json:"IsReference"`
 			} `json:"endpoint"`
 		} `json:"nodes"`
-		Generator *experiment.GeneratorPlan `json:"generator"`
-		Peer      *experiment.PeerPlan      `json:"peer"`
+		Generator *experiment.GeneratorPlan       `json:"generator"`
+		Peer      *experiment.PeerPlan            `json:"peer"`
+		IOProfile *experiment.IOProfileResolution `json:"io_profile"`
 	}
 	if err = json.Unmarshal(recording.Plan, &plan); err != nil {
 		return trial, err
@@ -422,6 +423,9 @@ func readSuiteTrial(
 		"stability": plan.StabilityBlocks,
 		"cache":     plan.HostCachePolicy,
 		"epochs":    plan.MinimumEpochTransitions,
+	}
+	if plan.IOProfile != nil {
+		profile["io_profile"] = plan.IOProfile
 	}
 	initial := map[string]uint64{}
 	initialEpochs := map[string]uint64{}
