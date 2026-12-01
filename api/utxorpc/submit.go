@@ -470,15 +470,61 @@ func (s *submitServiceServer) ReadMempool(
 	)
 	mempoolItems := make([]*submit.TxInMempool, 0, len(txs))
 	for _, tx := range txs {
-		record := &submit.TxInMempool{
-			NativeBytes: tx.Cbor,
-			Stage:       submit.Stage_STAGE_MEMPOOL,
-		}
-		mempoolItems = append(mempoolItems, record)
+		mempoolItems = append(
+			mempoolItems,
+			s.mempoolTxRecord(tx.Hash, tx.Type, tx.Cbor, nil),
+		)
 	}
 	resp.Items = mempoolItems
 
 	return connect.NewResponse(resp), nil
+}
+
+// mempoolTxRecord builds the TxInMempool for a pooled transaction, decoding
+// txCbor with the era the pool recorded unless the caller already holds the
+// decoded tx. The pool admitted these bytes, so decoding normally succeeds;
+// if decoding or conversion fails the item is still reported, referenced by
+// the pool's hash and without a parsed form, so a snapshot never silently
+// omits a pooled transaction.
+func (s *submitServiceServer) mempoolTxRecord(
+	hash string,
+	txType uint,
+	txCbor []byte,
+	tx gledger.Transaction,
+) *submit.TxInMempool {
+	record := &submit.TxInMempool{
+		NativeBytes: txCbor,
+		Stage:       submit.Stage_STAGE_MEMPOOL,
+	}
+	if ref, err := hex.DecodeString(hash); err == nil &&
+		len(ref) == len(lcommon.Blake2b256{}) {
+		record.Ref = ref
+	}
+	if tx == nil {
+		decoded, err := safedecode.Transaction(txType, txCbor)
+		if err != nil || decoded == nil {
+			s.utxorpc.config.Logger.Warn(
+				"failed to decode mempool transaction",
+				"hash", hash,
+				"error", err,
+			)
+			return record
+		}
+		tx = decoded
+	}
+	record.Ref = tx.Hash().Bytes()
+	parsed, err := tx.Utxorpc()
+	if err != nil {
+		s.utxorpc.config.Logger.Warn(
+			"failed to convert mempool transaction",
+			"hash", hash,
+			"error", err,
+		)
+		return record
+	}
+	canonicalizeTxAssets(parsed)
+	record.ParsedState = &submit.TxInMempool_Cardano{Cardano: parsed}
+	return record
 }
 
 // WatchMempool subscribes to mempool add-transaction events and streams
@@ -568,10 +614,7 @@ func (s *submitServiceServer) WatchMempool(
 				return
 			}
 			if err := queue.offer(&submit.WatchMempoolResponse{
-				Tx: &submit.TxInMempool{
-					NativeBytes: txRawBytes,
-					Stage:       submit.Stage_STAGE_MEMPOOL,
-				},
+				Tx: s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx),
 			}); err != nil {
 				select {
 				case errCh <- err:
