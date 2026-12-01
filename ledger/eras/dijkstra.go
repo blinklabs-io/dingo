@@ -634,52 +634,32 @@ func (e BlsKeyAlreadyRegisteredError) Error() string {
 }
 
 // dijkstraUsedPlutusVersions returns the cost-model keys (0 for V1 .. 3 for
-// V4) of Plutus scripts the transaction can run: witness-set scripts of the
-// transaction and its sub-transactions, and reference scripts on their
-// inputs and reference inputs. An input that cannot be resolved contributes
-// nothing; the evaluator reports it.
+// V4) of the Plutus languages whose scripts the transaction needs. Scripts
+// that are only reachable, such as an unrelated reference script on a spent
+// or reference input, do not count.
+//
+// gouroboros does not export its needed-script derivation across the
+// transaction and sub-transaction levels, which pool available scripts, so
+// the set is read from UtxoValidateCostModelsPresent: it reports each needed
+// language that has no cost model, and each reported language is given a
+// placeholder model until the rule passes. A failure other than a missing
+// cost model ends the probe; the evaluator reports it.
 func dijkstraUsedPlutusVersions(
 	tx *gdijkstra.DijkstraTransaction,
 	ls lcommon.LedgerState,
+	pp *gdijkstra.DijkstraProtocolParameters,
 ) map[uint]struct{} {
 	used := make(map[uint]struct{}, 4)
-	addWitnesses := func(w gdijkstra.DijkstraTransactionWitnessSet) {
-		if len(w.PlutusV1Scripts()) > 0 {
-			used[0] = struct{}{}
+	probe := *pp
+	probe.CostModels = make(map[uint][]int64, 4)
+	for range 4 {
+		err := gdijkstra.UtxoValidateCostModelsPresent(tx, 0, ls, &probe)
+		var missing lcommon.MissingCostModelError
+		if !errors.As(err, &missing) {
+			break
 		}
-		if len(w.PlutusV2Scripts()) > 0 {
-			used[1] = struct{}{}
-		}
-		if len(w.PlutusV3Scripts()) > 0 {
-			used[2] = struct{}{}
-		}
-		if len(w.PlutusV4Scripts()) > 0 {
-			used[3] = struct{}{}
-		}
-	}
-	addInputs := func(inputs ...[]lcommon.TransactionInput) {
-		if ls == nil {
-			return
-		}
-		for _, set := range inputs {
-			for _, input := range set {
-				utxo, err := ls.UtxoById(input)
-				if err != nil || utxo.Output == nil {
-					continue
-				}
-				if version, ok := lcommon.PlutusScriptVersion(
-					utxo.Output.ScriptRef(),
-				); ok {
-					used[version] = struct{}{}
-				}
-			}
-		}
-	}
-	addWitnesses(tx.WitnessSet)
-	addInputs(tx.Body.Inputs(), tx.Body.ReferenceInputs())
-	for _, subTx := range tx.Body.TxSubTransactions.Items() {
-		addWitnesses(subTx.WitnessSet)
-		addInputs(subTx.Body.Inputs(), subTx.Body.ReferenceInputs())
+		used[missing.Version] = struct{}{}
+		probe.CostModels[missing.Version] = []int64{0}
 	}
 	return used
 }
@@ -711,7 +691,7 @@ func validateDijkstraEvalContexts(
 	if !needsContext {
 		return nil
 	}
-	used := dijkstraUsedPlutusVersions(tx, ls)
+	used := dijkstraUsedPlutusVersions(tx, ls, pp)
 	versions := []struct {
 		key      uint
 		language lang.LanguageVersion
