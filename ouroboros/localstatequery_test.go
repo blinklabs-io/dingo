@@ -144,8 +144,6 @@ func TestLocalstatequeryServerAcquire_PointOnChain_Succeeds(t *testing.T) {
 	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
 	o.ledgerState = ls
-	// The session's expiry timer outlives the test unless it is closed.
-	t.Cleanup(o.closeLocalStateQuerySessions)
 
 	tipHash := bytes.Repeat([]byte{2}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -363,8 +361,6 @@ func TestLocalstatequeryServerAcquire_VolatileTip_ClearsPoint(t *testing.T) {
 	}
 	ls, _ := newTestLedgerStateWithChain(t, 1)
 	o.ledgerState = ls
-	// The session's expiry timer outlives the test unless it is closed.
-	t.Cleanup(o.closeLocalStateQuerySessions)
 
 	connID := ouroboros.ConnectionId{}
 	o.localstatequeryAcquiredPoints[connID] = ledger.QueryPoint{Slot: 1}
@@ -414,8 +410,6 @@ func TestLocalstatequeryProtocol_PointAheadOfTip_ConnectionSurvivesAndStaysUsabl
 	}
 	ls, db := newTestLedgerStateWithChain(t, 2)
 	o.ledgerState = ls
-	// The session's expiry timer outlives the test unless it is closed.
-	t.Cleanup(o.closeLocalStateQuerySessions)
 
 	tipHash := bytes.Repeat([]byte{1}, 32)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
