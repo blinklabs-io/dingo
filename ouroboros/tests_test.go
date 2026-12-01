@@ -1145,8 +1145,6 @@ func TestPeerOfferedLedgerInvalidEndorserBlockIsNotVoted(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, data.slotVerified)
 	require.Equal(t, leiosEBValidationInvalid, data.semanticValidationStatus)
-	_, providerOK := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
-	require.False(t, providerOK)
 	require.Equal(
 		t,
 		dledger.EndorserBlockValidationInvalid,
@@ -1156,19 +1154,151 @@ func TestPeerOfferedLedgerInvalidEndorserBlockIsNotVoted(t *testing.T) {
 			data.semanticValidationParent,
 		),
 	)
-	otherBasis := bytes.Repeat([]byte{0xb2}, len(data.semanticValidationParent))
-	require.NotEqual(t, data.semanticValidationParent, otherBasis)
-	require.Equal(
-		t,
-		dledger.EndorserBlockValidationUnknown,
-		o.EndorserBlockValidation(point.Hash, point.Slot, otherBasis),
-		"a verdict recorded against one announcing block must not be reported for another",
-	)
 	require.Empty(
 		t,
 		votes.ebs,
 		"a hash- and size-valid endorser block with a ledger-invalid transaction must not be voted on",
 	)
+}
+
+// A fork can certify the same endorser block under a different announcing
+// block, and no tip-bound revalidation runs while the ledger validates such a
+// fork as a candidate. The closure must therefore stay readable whatever
+// verdict another announcing block left on the shared occurrence, so the
+// ledger validates its transactions in the fork's own state.
+func TestEndorserBlockClosureAvailableUnderVerdictForOtherBasis(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		ledger   func(release <-chan struct{}) *fakeLeiosAnnouncementLedger
+		verdict  uint8
+		reported dledger.EndorserBlockValidationStatus
+	}{
+		{
+			name: "invalid",
+			ledger: func(<-chan struct{}) *fakeLeiosAnnouncementLedger {
+				return &fakeLeiosAnnouncementLedger{
+					txValidationErr: fmt.Errorf(
+						"%w: invalid on this basis",
+						dledger.ErrInvalidLeiosEndorserBlockTransactions,
+					),
+				}
+			},
+			verdict:  leiosEBValidationInvalid,
+			reported: dledger.EndorserBlockValidationInvalid,
+		},
+		{
+			name: "valid",
+			ledger: func(<-chan struct{}) *fakeLeiosAnnouncementLedger {
+				return &fakeLeiosAnnouncementLedger{}
+			},
+			verdict:  leiosEBValidationValid,
+			reported: dledger.EndorserBlockValidationValid,
+		},
+		{
+			name: "pending",
+			ledger: func(release <-chan struct{}) *fakeLeiosAnnouncementLedger {
+				return &fakeLeiosAnnouncementLedger{
+					txValidationFunc: func(
+						context.Context,
+						gledger.BlockHeader,
+					) error {
+						<-release
+						return nil
+					},
+				}
+			},
+			verdict:  leiosEBValidationPending,
+			reported: dledger.EndorserBlockValidationPending,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			txRaw := testDijkstraTx(t, 11)
+			blockRaw, err := cbor.Encode(&lcommon.LeiosEndorserBlock{
+				TransactionReferences: []lcommon.LeiosTransactionReference{{
+					TransactionHash: lcommon.Blake2b256Hash(txRaw),
+					TransactionSize: uint32(len(txRaw)),
+				}},
+			})
+			require.NoError(t, err)
+			point := ocommon.NewPoint(
+				43,
+				lcommon.Blake2b256Hash(blockRaw).Bytes(),
+			)
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseValidation := func() { releaseOnce.Do(func() { close(release) }) }
+			o := newOuroboros(OuroborosConfig{
+				EnableLeios:             true,
+				LeiosAnnouncementLedger: tc.ledger(release),
+			})
+			defer func() { require.NoError(t, o.Close()) }()
+			defer releaseValidation()
+			o.leiosVotes = &fakeLeiosVoteHandler{}
+			require.NoError(t, o.storeLeiosEndorserBlock(
+				point,
+				blockRaw,
+				nil,
+				leiosStorePeerOffered,
+			))
+			announceTestEndorserBlock(
+				t,
+				o,
+				point.Slot,
+				testEbHash(point),
+				len(blockRaw),
+			)
+			require.NoError(t, o.storeLeiosEndorserBlock(
+				point,
+				blockRaw,
+				[]cbor.RawMessage{txRaw},
+				leiosStorePeerOffered,
+			))
+			var basis []byte
+			require.Eventually(t, func() bool {
+				data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
+				if !ok || data.semanticValidationStatus != tc.verdict {
+					return false
+				}
+				basis = slices.Clone(data.semanticValidationParent)
+				return true
+			}, 2*time.Second, 5*time.Millisecond)
+			require.NotEmpty(t, basis)
+			otherBasis := bytes.Repeat([]byte{0xc3}, len(basis))
+			require.NotEqual(t, basis, otherBasis)
+
+			require.Equal(
+				t,
+				tc.reported,
+				o.EndorserBlockValidation(point.Hash, point.Slot, basis),
+			)
+			require.Equal(
+				t,
+				dledger.EndorserBlockValidationUnknown,
+				o.EndorserBlockValidation(point.Hash, point.Slot, otherBasis),
+				"a verdict recorded against one announcing block must not be reported for another",
+			)
+			txs, ok := o.EndorserBlockTxsByHash(point.Hash, point.Slot)
+			require.True(
+				t,
+				ok,
+				"the ledger must be able to validate the closure on another basis",
+			)
+			require.Equal(t, []cbor.RawMessage{txRaw}, txs)
+			manifest, txs, ok := o.EndorserBlockDataByHash(
+				point.Hash,
+				point.Slot,
+			)
+			require.True(t, ok)
+			require.Equal(t, blockRaw, manifest)
+			require.Equal(t, []cbor.RawMessage{txRaw}, txs)
+			releaseValidation()
+			o.leiosValidationWG.Wait()
+		})
+	}
 }
 
 func TestPeerOfferedEndorserBlockLocalValidationFailureRemainsRetryable(
