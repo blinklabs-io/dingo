@@ -15,24 +15,10 @@
 package drepquery
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
-
-func TestVotingPowerSQLPostgresPlaceholderReuse(t *testing.T) {
-	t.Parallel()
-	credential := []byte("credential")
-	offSQL, offArgs := VotingPowerSQL("postgres", 1, credential, 0)
-	require.NotContains(t, offSQL, "expiration_epoch")
-	require.Equal(t, []any{credential, uint8(1)}, offArgs)
-
-	onSQL, onArgs := VotingPowerSQL("postgres", 1, credential, 5)
-	require.Equal(t, 2, strings.Count(onSQL, "expiration_epoch >= $3"))
-	require.NotContains(t, onSQL, "expiration_epoch >= ?")
-	require.Equal(t, []any{credential, uint8(1), uint64(5)}, onArgs)
-}
 
 func TestCollectionArgsExpiryOrder(t *testing.T) {
 	values := []uint64{2, 3}

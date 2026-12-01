@@ -6382,7 +6382,7 @@ naming columns they do not change.
 | `idx_account_drep` | dropped | Prefix of `idx_account_drep_active_staking_key`. |
 | `idx_account_drep_active_staking_key`, `idx_account_drep_type_active_staking_key`, `idx_account_active_pool_staking_key` | kept | DRep power, delegator and pool-delegator readers. Written only when drep, drep type, active or pool change. |
 
-Account lookups by one DRep credential (`GetDRepDelegators`, `GetDRepDelegatorsAtSlot`, `GetDRepVotingPower`, and the protocol-version-10 delegator clear in `removeAllDrepDelegators`) match `drep_type` as `+drep_type = ?`. When the sampled planner statistics hold no account with the requested DRep type, as after an `ANALYZE` taken before any script-hash DRep delegation, SQLite rates `idx_account_drep_type_active_staking_key` as selective as `idx_account_drep_active_staking_key` and can choose it, although it matches every account delegated to a DRep of that type. The unary plus keeps `drep_type` out of index selection; PostgreSQL and MySQL accept it on an integer column, and dialect translation leaves it unchanged.
+Account lookups by one DRep credential (`GetDRepDelegators`, `GetDRepDelegatorsAtSlot`, and the protocol-version-10 delegator clear in `removeAllDrepDelegators`) match `drep_type` as `+drep_type = ?`. When the sampled planner statistics hold no account with the requested DRep type, as after an `ANALYZE` taken before any script-hash DRep delegation, SQLite rates `idx_account_drep_type_active_staking_key` as selective as `idx_account_drep_active_staking_key` and can choose it, although it matches every account delegated to a DRep of that type. The unary plus keeps `drep_type` out of index selection; PostgreSQL and MySQL accept it on an integer column, and dialect translation leaves it unchanged.
 
 `updateCertificateAccount` reads the stored `active`, `pool`, `drep` and
 `drep_type` and names only the changed ones in the conflict branch of the
@@ -10003,6 +10003,7 @@ backs the retiring map of `GetPoolState` at an acquired point.
 
 ### `GetDRepVotingPower`, `GetDRepVotingPowerBatch`, `GetDRepVotingPowerByType`
 
+`GetDRepVotingPower` answers its one DRep through `GetDRepVotingPowerBatch`.
 `GetDRepVotingPowerBatch` and `GetDRepVotingPowerByType` first total each
 DRep's power from its delegators' `reward_live_stake.utxo_stake` running total
 plus `account.reward`, one indexed lookup per delegator
@@ -10071,15 +10072,14 @@ scanned every live `utxo` row and ran a correlated `EXISTS` subquery against
 `account` per row — on a node with millions of live UTxOs and a small
 delegated-account set, that shape cost 620-650ms per call against 16-35ms for
 the account-first join, with byte-identical results, and ran at every epoch
-boundary via `LoadDRepVotingState`. `GetDRepVotingPower` (the single-credential
-form) still uses that correlated `EXISTS` form; its only callers are
-`LedgerView.GetDRepVotingPower` and the Blockfrost adapter's single-DRep
-lookup, neither on the per-epoch tally path.
+boundary via `LoadDRepVotingState`. The single-credential
+`GetDRepVotingPower` does not use that form either: it reads through the batch
+form, so the Blockfrost DRep detail costs a walk of the DRep's delegators, not
+of the IndexerDB's whole staked `utxo` index, which keeps every spent row.
 
 The expiry clause's bind position is always textually ahead of the
-pre-existing predicate it shares a `WHERE` with (the `IN (...)` chunk for the
-batch/by-type variants, or the `drep = ?`/`drep_type = ?` equality for the
-single-DRep variant), so callers append args in
+pre-existing predicate it shares a `WHERE` with (the `IN (...)` chunk), so
+callers append args in
 "inner expiry, inner predicate, outer expiry, outer predicate" order,
 omitting both expiry args when the gate is off:
 
