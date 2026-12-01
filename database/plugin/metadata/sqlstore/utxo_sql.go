@@ -75,6 +75,7 @@ type utxoSQL struct {
 	countByRef         string
 	hydrate            string
 	clearStaleSpend    string
+	syncHoldingsByRef  string
 	insertIgnore       string
 	insertResult       string
 	insertResultIgnore string
@@ -103,8 +104,9 @@ func newUtxoSQL(sqlite bool) *utxoSQL {
 		hydrate:    hydrateUtxoHead + refEq,
 		clearStaleSpend: clearStaleUtxoSpendHead + refEq +
 			clearStaleUtxoSpendTail,
-		insertIgnore:    insertUtxoIgnoreConflictStatement,
-		historyTxFilter: " AND utxo.tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?)",
+		syncHoldingsByRef: syncAssetHoldingsByRefHead + refEq + ")",
+		insertIgnore:      insertUtxoIgnoreConflictStatement,
+		historyTxFilter:   " AND utxo.tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?)",
 	}
 	if sqlite {
 		u.insertResult = insertUtxoResultStatement
@@ -234,6 +236,12 @@ UPDATE utxo
 SET deleted_slot = 0, spent_at_tx_id = NULL
 WHERE `
 	clearStaleUtxoSpendTail = ` AND deleted_slot > 0`
+
+	syncAssetHoldingsByRefHead = `-- name: SyncAssetHoldingsByRef :exec
+UPDATE asset_holding SET deleted_slot = (
+    SELECT u.deleted_slot FROM utxo AS u WHERE u.id = asset_holding.utxo_id
+)
+WHERE utxo_id = (SELECT id FROM utxo WHERE `
 
 	utxoInsertColumns = `
     tx_id, output_idx, collateral_return_for_tx_id, spent_at_tx_id,
@@ -369,7 +377,7 @@ func newSQLiteRefStatements() *sqliteRefStatements {
 			"UPDATE utxo\nSET deleted_slot = ?, spent_at_tx_id = ?\n" +
 			"WHERE id IN (" + arms + ")\n" +
 			"RETURNING " + utxoConsumedHash +
-			", output_idx, credential_tag, staking_key, amount"
+			", output_idx, credential_tag, staking_key, amount, id"
 	}
 	const row = "(" + utxoInsertValues + ")"
 	for n := 1; n <= utxoInsertBatchSize; n++ {

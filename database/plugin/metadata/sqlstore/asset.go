@@ -29,36 +29,26 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// liveAssetUtxoPredicate selects the live outputs among an asset's holdings.
-// On SQLite the unary plus keeps the liveness index out of the plan: it
-// matches nearly every row, yet statistics can rank it above the asset's
-// holdings, and driving from it probes the holdings once per live output.
-func liveAssetUtxoPredicate(dialect, utxoAlias string) string {
-	if dialect == "sqlite" {
-		return "+" + utxoAlias + ".deleted_slot = 0"
-	}
-	return utxoAlias + ".deleted_slot = 0"
-}
+// Live asset reads select an asset's holdings with deleted_slot = 0, a range
+// of idx_asset_holding_asset_deleted, so they read neither the holdings nor
+// the utxo rows of spent outputs. The holding's copy of its output's
+// deleted_slot is what makes that possible; see asset_holding.go.
 
-func assetHolderGroups(dialect string) string {
+func assetHolderGroups() string {
 	return `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS a ON a.asset_id = i.id
-INNER JOIN utxo AS u ON u.id = a.utxo_id
-INNER JOIN utxo_address AS ua ON ua.utxo_id = u.id
-WHERE i.policy_id = ? AND i.name = ? AND ` +
-		liveAssetUtxoPredicate(dialect, "u") + `
+INNER JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
+WHERE i.policy_id = ? AND i.name = ? AND a.deleted_slot = 0
 GROUP BY ua.address`
 }
 
-func assetHolderAddressCheckQuery(dialect string) string {
+func assetHolderAddressCheckQuery() string {
 	return `
 SELECT 1 FROM asset_identity AS i
 INNER JOIN asset_holding AS a ON a.asset_id = i.id
-INNER JOIN utxo AS u ON u.id = a.utxo_id
-LEFT JOIN utxo_address AS ua ON ua.utxo_id = u.id
-WHERE i.policy_id = ? AND i.name = ? AND ` +
-		liveAssetUtxoPredicate(dialect, "u") + `
+LEFT JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
+WHERE i.policy_id = ? AND i.name = ? AND a.deleted_slot = 0
   AND ua.utxo_id IS NULL
 LIMIT 1`
 }
@@ -76,10 +66,9 @@ func (s *Store) GetAssetHolders(
 	}
 	args := []any{query.PolicyID, nonNilName(query.AssetName)}
 	var missing int
-	dialect := s.dialect.Name()
-	holderGroups := assetHolderGroups(dialect)
+	holderGroups := assetHolderGroups()
 	err = db.QueryRowContext(ctx, s.dialect.Rebind(
-		assetHolderAddressCheckQuery(dialect),
+		assetHolderAddressCheckQuery(),
 	), args...).Scan(&missing)
 	if err == nil {
 		return nil, 0, errors.New("live UTxO address is unavailable")
@@ -178,14 +167,12 @@ func (s *Store) AssetHeld(
 
 // assetQuantityQuery totals the live holdings of one asset with
 // sumExpression, which reads h.amount.
-func assetQuantityQuery(dialect, sumExpression string) string {
+func assetQuantityQuery(sumExpression string) string {
 	return `
 SELECT ` + sumExpression + `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS h ON h.asset_id = i.id
-INNER JOIN utxo ON h.utxo_id = utxo.id
-WHERE i.policy_id = ? AND i.name = ? AND ` +
-		liveAssetUtxoPredicate(dialect, "utxo") + `
+WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0
   AND h.amount IS NOT NULL`
 }
 
@@ -228,7 +215,7 @@ func (s *Store) GetAssetQuantityByPolicyAndName(
 	}
 	var raw sql.NullString
 	err = db.QueryRowContext(ctx, s.dialect.Rebind(
-		assetQuantityQuery(s.dialect.Name(), s.assetQuantitySum())),
+		assetQuantityQuery(s.assetQuantitySum())),
 		policyID[:], nonNilName(assetName),
 	).Scan(&raw)
 	if err != nil {
@@ -273,7 +260,7 @@ func (s *Store) GetAssetQuantitiesByPolicyAndName(
 	sum := s.assetQuantitySum()
 	for start := 0; start < len(unique); start += chunkSize {
 		chunk := unique[start:min(start+chunkSize, len(unique))]
-		query, args := assetQuantitiesQuery(s.dialect.Name(), sum, chunk)
+		query, args := assetQuantitiesQuery(sum, chunk)
 		if err := s.sumAssetQuantityChunk(
 			ctx, db, query, args, totals, key,
 		); err != nil {
@@ -292,7 +279,7 @@ func (s *Store) GetAssetQuantitiesByPolicyAndName(
 // SQLite scan the asset_identity unique index for its order instead of
 // searching it once per requested key.
 func assetQuantitiesQuery(
-	dialect, sumExpression string,
+	sumExpression string,
 	assets []models.MintedAsset,
 ) (string, []any) {
 	var where strings.Builder
@@ -308,8 +295,7 @@ func assetQuantitiesQuery(
 SELECT i.policy_id, i.name, ` + sumExpression + `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS h ON h.asset_id = i.id
-INNER JOIN utxo ON h.utxo_id = utxo.id
-WHERE ` + liveAssetUtxoPredicate(dialect, "utxo") + ` AND h.amount IS NOT NULL
+WHERE h.deleted_slot = 0 AND h.amount IS NOT NULL
   AND (` + where.String() + `)
 GROUP BY h.asset_id, i.policy_id, i.name`, args
 }

@@ -424,6 +424,12 @@ func TestNodeAdapterAssetUTXOs(t *testing.T) {
 				tx.Hash,
 			)
 			require.NoError(t, err)
+			// A spend made in SQL must update the holdings' copy of
+			// deleted_slot, as the store's writers do.
+			_, err = raw.Exec(
+				`UPDATE asset_holding SET deleted_slot = (SELECT u.deleted_slot FROM utxo u WHERE u.id = asset_holding.utxo_id)`,
+			)
+			require.NoError(t, err)
 		}
 	}
 	datum := lcommon.Datum{Data: data.NewInteger(big.NewInt(42))}

@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
@@ -34,11 +35,16 @@ func TestUtxoCreatedPositionBackfillStampsCreationPosition(t *testing.T) {
 	t.Parallel()
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
-	last := registry[len(registry)-1]
-	require.Equal(t, "utxo-created-position", last.Name)
+	// Later migrations follow this one; run the registry only through it.
+	index := slices.IndexFunc(registry, func(m migrations.Migration) bool {
+		return m.Name == "utxo-created-position"
+	})
+	require.GreaterOrEqual(t, index, 0)
+	registry = registry[:index+1]
+	last := registry[index]
 
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
-	migrations.SeedMigratedPrefix(t, path, len(registry)-1)
+	migrations.SeedMigratedPrefix(t, path, index)
 	db, err := sql.Open("sqlite", "file:"+path+"?"+testDBPragmas)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })

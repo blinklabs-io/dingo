@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
@@ -210,6 +211,88 @@ func TestNodeAdapterPoolHistory(t *testing.T) {
 
 	_, _, err = fx.adapter.PoolHistory(ctx, "not-a-pool", PaginationParams{Count: 1, Page: 1})
 	assert.ErrorIs(t, err, ErrInvalidPoolID)
+}
+
+// The current-epoch active stake that /network, /pools/extended and
+// /pools/{id} report must be the distribution /epochs/{current} and the
+// current row of /pools/{id}/history report, not the previous epoch's.
+func TestNodeAdapterCurrentActiveStakeMatchesCurrentEpoch(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
+		&conway.ConwayProtocolParameters{NOpt: 500},
+	)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	for _, snapshot := range []struct {
+		label uint64
+		stake string
+	}{{0, "700"}, {1, "900"}, {2, "1100"}} {
+		_, err := fx.raw.Exec(
+			`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (?, 'mark', ?, ?, 1, 0)`,
+			snapshot.label,
+			fx.poolA,
+			snapshot.stake,
+		)
+		require.NoError(t, err)
+	}
+
+	current, err := fx.adapter.CurrentEpoch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), current.Epoch)
+	require.NotNil(t, current.ActiveStake)
+	history, _, err := fx.adapter.PoolHistory(
+		ctx,
+		poolID,
+		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderDesc},
+	)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.Equal(t, current.Epoch, history[0].Epoch)
+
+	network, err := fx.adapter.Network(ctx)
+	require.NoError(t, err)
+	assert.Equal(
+		t,
+		*current.ActiveStake,
+		network.Stake.Active,
+		"/network stake.active",
+	)
+
+	extended, _, err := fx.adapter.PoolsExtended(
+		ctx,
+		PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	var found bool
+	for _, pool := range extended {
+		if pool.PoolID == poolID {
+			found = true
+			assert.Equal(
+				t,
+				history[0].ActiveStake,
+				pool.ActiveStake,
+				"/pools/extended active_stake",
+			)
+		}
+	}
+	assert.True(t, found, "pool listed by /pools/extended")
+
+	detail, err := fx.adapter.PoolDetail(ctx, poolID)
+	require.NoError(t, err)
+	assert.Equal(
+		t,
+		history[0].ActiveStake,
+		detail.ActiveStake,
+		"/pools/{id} active_stake",
+	)
+	assert.InDelta(
+		t,
+		history[0].ActiveSize,
+		detail.ActiveSize,
+		1e-12,
+		"/pools/{id} active_size",
+	)
 }
 
 func TestNodeAdapterPoolDelegatorsAndBlocks(t *testing.T) {

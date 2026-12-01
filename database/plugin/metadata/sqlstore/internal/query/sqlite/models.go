@@ -52,9 +52,10 @@ type AppliedTransaction struct {
 }
 
 type AssetHolding struct {
-	UtxoID  int64
-	AssetID int64
-	Amount  sql.NullString
+	UtxoID      int64
+	AssetID     int64
+	Amount      sql.NullString
+	DeletedSlot sql.NullInt64
 }
 
 type AssetIdentity struct {

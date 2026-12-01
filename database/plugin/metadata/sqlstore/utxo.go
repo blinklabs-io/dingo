@@ -328,6 +328,11 @@ func (s *Store) SetUtxoDeletedAtSlot(
 					outputIndex,
 				)
 			}
+			if err := s.syncAssetHoldingsByRef(
+				ctx, db, txID, outputIndex,
+			); err != nil {
+				return err
+			}
 			refs, err := queryUtxoStakeRefs(
 				ctx,
 				db,
@@ -421,6 +426,13 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 			if err != nil {
 				return err
 			}
+			if err := s.clearAssetHoldingsSpentWhere(
+				ctx, db,
+				"u.deleted_slot > ? AND u.deleted_slot > 0",
+				slotValue,
+			); err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(
 				ctx,
 				utxoUnspendAfterSlotQuery,
@@ -480,6 +492,9 @@ func (s *Store) MarkUtxosDeletedAtSlot(
 				); err != nil {
 					return err
 				}
+			}
+			if err := s.syncAssetHoldingsByIDs(ctx, db, rowIDs); err != nil {
+				return err
 			}
 			return s.refreshRewardLiveStakeRefs(ctx, db, stakeRefs, atSlot)
 		},
@@ -1065,6 +1080,11 @@ func (s *Store) hydrateImportedUtxo(
 				"clear stale spend on re-imported live UTxO: %w",
 				err,
 			)
+		}
+		if err := s.syncAssetHoldingsByRef(
+			ctx, db, utxo.TxId, utxo.OutputIdx,
+		); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -2235,11 +2255,14 @@ func utxoOrderingClauses(
 		if query.MatchAllAddresses {
 			// Nothing else narrows the live UTxO set, so probing the
 			// holdings once per live UTxO costs the same however few hold
-			// the asset. Resolve the asset's holdings first and look the
-			// UTxOs up by primary key.
+			// the asset. Resolve the asset's live holdings first, a range
+			// of the (asset_id, deleted_slot) index that skips every
+			// holding of a spent output, and look the UTxOs up by primary
+			// key.
 			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
 				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
-				"asset_identity i WHERE " + identityFilter + "))"
+				"asset_identity i WHERE " + identityFilter + ")" +
+				" AND h.deleted_slot = 0)"
 		} else {
 			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
 				"JOIN asset_identity i ON i.id = h.asset_id " +
@@ -2843,30 +2866,30 @@ SELECT amount FROM utxo
 WHERE payment_script = TRUE AND deleted_slot = 0`))
 }
 
-func liveUtxosByAssetPolicyQuery(dialect string) string {
+func liveUtxosByAssetPolicyQuery() string {
 	return `-- name: GetLiveUtxosByAssetPolicy :many
 SELECT ` + utxoRowColumns + `
 FROM utxo
-WHERE ` + liveAssetUtxoPredicate(dialect, "utxo") + `
-  AND utxo.id IN (
+WHERE utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
       JOIN asset_holding h ON h.asset_id = i.id
       WHERE i.policy_id = ?
+        AND h.deleted_slot = 0
   )
 ORDER BY utxo.id`
 }
 
-func liveUtxosByAssetQuery(dialect string) string {
+func liveUtxosByAssetQuery() string {
 	return `-- name: GetLiveUtxosByAsset :many
 SELECT ` + utxoRowColumns + `
 FROM utxo
-WHERE ` + liveAssetUtxoPredicate(dialect, "utxo") + `
-  AND utxo.id IN (
+WHERE utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
       JOIN asset_holding h ON h.asset_id = i.id
       WHERE i.policy_id = ? AND i.name = ?
+        AND h.deleted_slot = 0
   )
 ORDER BY utxo.id`
 }
@@ -2883,11 +2906,11 @@ func (s *Store) GetUtxosByAssets(
 	var ret []models.Utxo
 	if assetName == nil {
 		ret, err = s.queryUtxoModels(
-			ctx, db, liveUtxosByAssetPolicyQuery(s.dialect.Name()), policyID,
+			ctx, db, liveUtxosByAssetPolicyQuery(), policyID,
 		)
 	} else {
 		ret, err = s.queryUtxoModels(
-			ctx, db, liveUtxosByAssetQuery(s.dialect.Name()), policyID, assetName,
+			ctx, db, liveUtxosByAssetQuery(), policyID, assetName,
 		)
 	}
 	if err != nil {
