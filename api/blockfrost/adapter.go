@@ -4470,6 +4470,12 @@ func (a *NodeAdapter) TransactionUTXOs(
 				decodedOutput,
 			)
 		}
+		// Blockfrost reports no consumer for a collateral output, even one a
+		// later transaction spent.
+		var consumedByTx *string
+		if !isCollateralReturn {
+			consumedByTx = optionalHexString(output.SpentAtTxHash)
+		}
 		outputs = append(outputs, TransactionOutputInfo{
 			Address:             address,
 			Amount:              addressAmountsFromUtxo(output),
@@ -4477,6 +4483,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 			DataHash:            optionalHexString(output.DatumHash),
 			InlineDatum:         inlineDatum,
 			ReferenceScriptHash: referenceScriptHash,
+			ConsumedByTx:        consumedByTx,
 			Collateral:          isCollateralReturn,
 		})
 	}
