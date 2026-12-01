@@ -118,6 +118,17 @@ paired interval. Later catalog or upload failure cannot turn a durably completed
 local write into a failed local snapshot. Scheduler, retry delay, upload and
 pruning spans are separate operations.
 
+Reference nodes also have an independent node-to-client ChainSync follower.
+It records full blocks with their original CBOR, full-hash intersections and
+rollbacks, every observed protocol incarnation, and the final canonical path.
+Its first `AwaitReply` must precede the measurement window so initial catch-up
+cannot masquerade as a new adoption. Callback receipt is an external upper
+bound on selection; it is not the node's internal selection timestamp.
+A follower can coalesce transient internal selections. Keep its observed path
+separate from native adoption traces, and retain disconnects and censored
+intervals rather than inferring that an unobserved block was never selected.
+The collector is excluded from the declared node population.
+
 `protocol.session` identifies the actual protocol callback owner within the
 source lifetime. Reusing connection addresses cannot merge sessions.
 `peer.session` on BlockFetch bodies is the released transport recorder's
@@ -126,6 +137,18 @@ IDs distinguish retries of an identical range. The serving range uses
 `range.id` for its own source-local identity. Connection IDs alone are
 insufficient for these joins. Missing callback or transport identity invalidates
 the recording.
+
+The recorded-source reducer preserves every header notice and body receive.
+It joins application decode to the exact BlockFetch connection, client session,
+request and receive identity; protocol wrapper decoding remains a separate
+phase. Notice-to-write and write-to-decode durations use native monotonic
+offsets from the same exporter lifetime. Missing clocks and ambiguous matches
+remain unavailable, and repeated fetches remain separate observations. Native
+selection, commit, applied publication and rollback remain distinct stages.
+Applied batches retain every declared index and join their immutable published
+generation and full tip. Per-block commit spans cover one whole transaction;
+they must not be summed as separate transaction times. Verified corpus bodies
+check full hashes, positions and recorded ancestry; absent bodies stay explicit.
 
 Forge phases record native leader checks, context resolution, mempool
 snapshotting, ledger-view sessions, selection, body/header assembly, signing,
@@ -136,6 +159,17 @@ or cache-result reason. These phases do not manufacture reference-node stages
 or acquire another ledger view to imitate them. For externally supplied block
 builders the node can observe only callback completion, so signed results
 explicitly report `forge.signing_time_known=false`.
+
+Reference header callback entry is bounded between the serving peer's header
+send call and the reference `DownloadedHeader` trace, after matching the entire
+full-point FIFO for a unique protocol incarnation. The trace follows decoder
+delivery and idle bookkeeping, so its timestamp is retained separately.
+Reference request writes are bounded by dispatch and serving-peer receipt.
+Successful protocol decode lies after that request receipt and before the
+reference typed-block handler; the handler's native delay and the later
+post-storage completion trace supply independent upper bounds. Native-delay
+availability remains explicit. These intervals propagate endpoint uncertainty;
+they do not assert reference-runtime monotonic phase measurements.
 
 Transport timestamps describe a `net.Conn.Write` boundary. They do not prove
 physical NIC departure or peer receipt. Server send-call completion likewise
@@ -187,6 +221,16 @@ from sequence order because spans end on different goroutines. Missing final
 records, a torn output tail, queue saturation, unfinished spans, writer errors and forced
 termination invalidate certification. The final counts cover the provider
 lifetime; select the measurement window only after reconciling that lifetime.
+
+Complete exports retain a per-source `observation.clock_origin` and signed
+nanosecond `observation.start_ns` / `observation.end_ns` offsets. The offsets
+are present when `observation.monotonic=true`; event attributes carry their
+own `observation.monotonic` flag and `observation.elapsed_ns` offset. The
+exporter computes them before serialization strips Go's monotonic component.
+Wall-only timestamps have a false flag and absent offsets. These offsets qualify
+intervals within one observation source. Cross-source and slot-relative joins
+still require measured clock qualification. Original UTC timestamps remain
+available for that separate assessment.
 
 ## Benchmarks
 

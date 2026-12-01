@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,16 +38,20 @@ import (
 
 // ExperimentNode declares eligibility independently of the collector clients.
 type ExperimentNode struct {
-	Process       experiment.ProcessSpec `json:"process"`
-	Mode          string                 `json:"mode"`
-	PID           int                    `json:"pid,omitempty"`
-	Endpoint      NodeEndpoint           `json:"endpoint"`
-	NtC           string                 `json:"ntc"`
-	Eligible      bool                   `json:"eligible"`
-	RequireNative bool                   `json:"require_native"`
-	StatePolicy   string                 `json:"state_policy"`
-	RequiredPoint *experiment.HeaderFact `json:"required_point,omitempty"`
-	Outcomes      *OutcomeExpectation    `json:"expected_outcomes"`
+	Process                  experiment.ProcessSpec               `json:"process"`
+	Mode                     string                               `json:"mode"`
+	PID                      int                                  `json:"pid,omitempty"`
+	Endpoint                 NodeEndpoint                         `json:"endpoint"`
+	NtC                      string                               `json:"ntc"`
+	Eligible                 bool                                 `json:"eligible"`
+	RequireNative            bool                                 `json:"require_native"`
+	StatePolicy              string                               `json:"state_policy"`
+	RequiredPoint            *experiment.HeaderFact               `json:"required_point,omitempty"`
+	Outcomes                 *OutcomeExpectation                  `json:"expected_outcomes"`
+	MempoolSampling          *experiment.MempoolSampling          `json:"mempool_sampling,omitempty"`
+	GoRuntimeSampling        *experiment.GoRuntimeSampling        `json:"go_runtime_sampling,omitempty"`
+	ReferenceTxConfiguration *experiment.ReferenceTxConfiguration `json:"reference_tx_configuration,omitempty"`
+	ReferenceEventLog        *experiment.ReferenceEventLog        `json:"reference_eventlog,omitempty"`
 }
 
 // NetworkExperiment declares one fixed trial. Independent repetitions use new
@@ -126,6 +131,44 @@ func (p NetworkExperiment) Validate() error {
 	eligible := 0
 	references := 0
 	for _, n := range p.Nodes {
+		if n.Process.Name == "benchmark-collector" {
+			return errors.New(
+				"benchmark-collector is reserved for the controller resource sampler",
+			)
+		}
+		if n.ReferenceTxConfiguration != nil {
+			if !n.Endpoint.IsReference {
+				return errors.New(
+					"reference admission configuration requires a reference node",
+				)
+			}
+			if err := n.ReferenceTxConfiguration.Validate(n.Process); err != nil {
+				return err
+			}
+		}
+		if n.ReferenceEventLog != nil {
+			if !n.Endpoint.IsReference || n.Mode != "managed" {
+				return errors.New(
+					"reference eventlog requires a managed reference node",
+				)
+			}
+			if err := n.ReferenceEventLog.Validate(n.Process, p.ArtifactDirectory); err != nil {
+				return err
+			}
+		}
+		if n.GoRuntimeSampling != nil {
+			if !n.Endpoint.IsDingo {
+				return errors.New("go runtime sampling requires a Dingo node")
+			}
+			if err := n.GoRuntimeSampling.Validate(); err != nil {
+				return err
+			}
+		}
+		if n.MempoolSampling != nil {
+			if err := n.MempoolSampling.Validate(); err != nil {
+				return err
+			}
+		}
 		if n.Process.Name == "" || n.Endpoint.Name != n.Process.Name ||
 			names[n.Process.Name] ||
 			n.Endpoint.Address == "" ||
@@ -312,17 +355,41 @@ func RunNetworkExperiment(
 		return err
 	}
 	var nodes []*experiment.Process
+	var collector *experiment.Process
 	var captures []*experiment.NativeCapture
 	nativeSources := make(map[string]*experiment.NativeCapture)
 	processes := make(map[string]*experiment.Process)
 	var actionsDone <-chan error
 	var observers *ChainObservers
+	var selectedObservers *ChainObservers
 	var bodies *BodyCollector
 	var peer *experiment.ExternalPeer
 	var peerResult <-chan error
 	var generator *experiment.ReferenceGenerator
 	var generatorResult <-chan error
 	var samplerResults []<-chan error
+	eventlogsCaptured := false
+	clockFinalized := false
+	finishHostClock := func() error {
+		if collector == nil || clockFinalized {
+			return nil
+		}
+		clockFinalized = true
+		return collector.RecordHostClock("final", j)
+	}
+	captureEventLogs := func() error {
+		if eventlogsCaptured {
+			return nil
+		}
+		eventlogsCaptured = true
+		var captureErr error
+		for i, node := range nodes {
+			if plan := p.Nodes[i].ReferenceEventLog; plan != nil {
+				captureErr = errors.Join(captureErr, plan.Capture(node, j))
+			}
+		}
+		return captureErr
+	}
 	transactions := &trialTransactions{plan: p}
 	sampling, cancelSampling := context.WithCancel(context.WithoutCancel(ctx))
 	startSampler := func(node *experiment.Process) {
@@ -368,6 +435,10 @@ func RunNetworkExperiment(
 		if generator != nil {
 			resultErr = errors.Join(resultErr, generator.Process.Stop(stop))
 		}
+		if selectedObservers != nil {
+			selectedObservers.Stop()
+			resultErr = errors.Join(resultErr, selectedObservers.Err())
+		}
 		if observers != nil {
 			observers.Stop()
 			resultErr = errors.Join(resultErr, observers.Err())
@@ -375,11 +446,13 @@ func RunNetworkExperiment(
 		if bodies != nil {
 			resultErr = errors.Join(resultErr, bodies.Finish(stop))
 		}
-		for i := len(nodes) - 1; i >= 0; i-- {
+		for i, node := range slices.Backward(nodes) {
 			if p.Nodes[i].Mode == "managed" {
-				resultErr = errors.Join(resultErr, nodes[i].Stop(stop))
+				resultErr = errors.Join(resultErr, node.Stop(stop))
 			}
 		}
+		resultErr = errors.Join(resultErr, captureEventLogs())
+		resultErr = errors.Join(resultErr, finishHostClock())
 		for _, capture := range captures {
 			resultErr = errors.Join(resultErr, capture.Verify())
 		}
@@ -419,6 +492,29 @@ func RunNetworkExperiment(
 	if err = j.Append("controller", 0, "trial.preparation", time.Now(), p); err != nil {
 		return err
 	}
+	collectorIdentity, err := experiment.InspectProcess(os.Getpid())
+	if err != nil {
+		return err
+	}
+	collectorSpec := experiment.ProcessSpec{
+		Name: "benchmark-collector", Generation: 1, Executable: collectorIdentity.Executable, SHA256: collectorIdentity.SHA256,
+		Arguments: collectorIdentity.Arguments[1:], Directory: collectorIdentity.WorkingDirectory, StateDirectory: p.ArtifactDirectory,
+	}
+	if err = j.Append("controller", 0, "collector.declaration", time.Now(), map[string]any{"process": collectorSpec, "pid": collectorIdentity.PID}); err != nil {
+		return err
+	}
+	collector, err = experiment.AttachProcess(
+		collectorSpec,
+		collectorIdentity.PID,
+		j,
+	)
+	if err != nil {
+		return err
+	}
+	if err = collector.RecordHostClock("start", j); err != nil {
+		return err
+	}
+	startSampler(collector)
 	bodyArchive, err := experiment.OpenBodyArchive(p.BodyArchive)
 	if err != nil {
 		return err
@@ -547,6 +643,28 @@ func RunNetworkExperiment(
 			return bodies.Enqueue(e)
 		}),
 	)
+	var selectedEndpoints []NodeEndpoint
+	for _, node := range p.Nodes {
+		if !node.Eligible || !node.Endpoint.IsReference {
+			continue
+		}
+		ep := node.Endpoint
+		ep.Address = node.NtC
+		selectedEndpoints = append(selectedEndpoints, ep)
+	}
+	if len(selectedEndpoints) > 0 {
+		if err = j.Append("selected-chain-collector", 0, "collector.roles", time.Now(), map[string]any{"kind": "selected-chain-node-to-client", "endpoints": selectedEndpoints, "eligible_nodes": false}); err != nil {
+			return err
+		}
+		selectedObservers = StartObservers(
+			ctx,
+			selectedEndpoints,
+			p.NetworkMagic,
+			tb.Logf,
+			WithSelectedChainProtocol(),
+			WithObservationJournal(j),
+		)
+	}
 	h := newTestHarness(
 		ctx,
 		tb,
@@ -589,6 +707,7 @@ func RunNetworkExperiment(
 			return err
 		}
 	}
+	disruptions := &experiment.SamplingDisruptions{}
 	for i, node := range nodes {
 		if err = node.VerifyState(); err != nil {
 			return fmt.Errorf("%s state identity: %w", node.Spec.Name, err)
@@ -606,6 +725,54 @@ func RunNetworkExperiment(
 				node.Spec.Name,
 				err,
 			)
+		}
+		if plan := p.Nodes[i].MempoolSampling; plan != nil {
+			ch := make(chan error, 1)
+			samplerResults = append(samplerResults, ch)
+			go func() {
+				defer close(ch)
+				err := experiment.SampleMempool(
+					sampling,
+					node,
+					p.Nodes[i].NtC,
+					p.NetworkMagic,
+					*plan,
+					j,
+					disruptions,
+				)
+				if err != nil {
+					failRun(err)
+				}
+				ch <- err
+			}()
+		}
+	}
+	for i, node := range nodes {
+		if plan := p.Nodes[i].GoRuntimeSampling; plan != nil {
+			ch := make(chan error, 1)
+			samplerResults = append(samplerResults, ch)
+			go func() {
+				defer close(ch)
+				err := experiment.SampleGoRuntime(
+					sampling,
+					node,
+					*plan,
+					j,
+					disruptions,
+				)
+				if err != nil {
+					failRun(err)
+				}
+				ch <- err
+			}()
+		}
+	}
+	if selectedObservers != nil {
+		ready, cancel := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
+		err = selectedObservers.AwaitSelectedReady(ready)
+		cancel()
+		if err != nil {
+			return err
 		}
 	}
 	if err = j.Append("controller", 0, "trial.ready", time.Now(), observers.Group().Snapshots()); err != nil {
@@ -635,7 +802,7 @@ func RunNetworkExperiment(
 		b.StartTimer()
 		defer b.StopTimer()
 	}
-	if err = j.Append("controller", 0, "trial.measurement.start", time.Now(), map[string]any{"scheduled": start.UTC(), "duration_ns": p.MeasurementNS}); err != nil {
+	if err = j.MeasureBoundary("start", start, time.Duration(p.MeasurementNS)); err != nil {
 		return err
 	}
 	if p.Generator != nil {
@@ -667,6 +834,7 @@ func RunNetworkExperiment(
 		done := make(chan error, 1)
 		actionsDone = done
 		runner := &networkActions{
+			sampling:  disruptions,
 			plan:      p,
 			journal:   j,
 			processes: processes,
@@ -689,8 +857,7 @@ func RunNetworkExperiment(
 	if b, ok := tb.(*testing.B); ok {
 		b.StopTimer()
 	}
-	ended := time.Now()
-	if err = j.Append("controller", 0, "trial.measurement.end", ended, map[string]any{"scheduled": start.Add(time.Duration(p.MeasurementNS)).UTC(), "wake_lateness_ns": ended.Sub(start.Add(time.Duration(p.MeasurementNS))).Nanoseconds()}); err != nil {
+	if err = j.MeasureBoundary("end", start.Add(time.Duration(p.MeasurementNS)), time.Duration(p.MeasurementNS)); err != nil {
 		return err
 	}
 	if actionsDone != nil {
@@ -769,6 +936,8 @@ func RunNetworkExperiment(
 	snapshots := make(map[string]*nodeparity.Snapshot)
 	epochs := make(map[string]uint64)
 	var referenceEpoch uint64
+	var referenceEra uint64
+	eras := make(map[string]uint64)
 	appliedTips := make(map[string]ChainPoint)
 	appliedNumbers := make(map[string]uint64)
 	for _, n := range p.Nodes {
@@ -796,25 +965,47 @@ func RunNetworkExperiment(
 			return err
 		}
 		snapshot, queryErr := nodeparity.QuerySnapshot(conn, &point)
-		epoch, epochErr := queryPinnedEpoch(conn, &point)
+		clockContext, epochErr := queryPinnedClockContext(conn, &point)
+		ledgerContext := clockContext.Context
 		queryErr = errors.Join(queryErr, epochErr)
+		if queryErr == nil && n.Endpoint.IsReference {
+			horizonPoint := pcommon.NewPoint(applied.Slot, applied.Hash)
+			horizon, horizonErr := queryPinnedClockContext(conn, &horizonPoint)
+			queryErr = errors.Join(queryErr, horizonErr)
+			if horizonErr == nil {
+				queryErr = j.Append(
+					n.Process.Name,
+					n.Process.Generation,
+					"epoch.clock_horizon",
+					time.Now(),
+					map[string]any{
+						"point": horizonPoint, "epoch": horizon.Context.Epoch, "era": horizon.Context.Era, "slot_clock": horizon.Clock,
+					},
+				)
+			}
+		}
 		closeErr := conn.Close(context.WithoutCancel(drain))
 		if err = errors.Join(queryErr, closeErr); err != nil {
 			return err
+		}
+		if snapshot == nil {
+			return errors.New("final state query returned no ledger snapshot")
 		}
 		recording, recordErr := recordLedgerSnapshot(snapshot)
 		if recordErr != nil {
 			return recordErr
 		}
-		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.snapshot", time.Now(), map[string]any{"point": point, "snapshot": recording, "epoch": epoch}); err != nil {
+		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.snapshot", time.Now(), map[string]any{"point": point, "snapshot": recording, "epoch": ledgerContext.Epoch, "era": ledgerContext.Era, "slot_clock": clockContext.Clock}); err != nil {
 			return err
 		}
 		snapshots[n.Process.Name] = snapshot
-		epochs[n.Process.Name] = epoch
+		epochs[n.Process.Name] = ledgerContext.Epoch
+		eras[n.Process.Name] = ledgerContext.Era
 		if n.Endpoint.IsReference {
 			reference = snapshot
 			referenceName = n.Process.Name
-			referenceEpoch = epoch
+			referenceEpoch = ledgerContext.Epoch
+			referenceEra = ledgerContext.Era
 		}
 	}
 	if reference == nil {
@@ -826,14 +1017,17 @@ func RunNetworkExperiment(
 		return err
 	}
 	for name, epoch := range epochs {
-		if epoch != referenceEpoch {
+		if epoch != referenceEpoch || eras[name] != referenceEra {
 			return fmt.Errorf(
-				"epoch differs from reference at the explicit point for %s",
+				"epoch or era differs from reference at the explicit point for %s",
 				name,
 			)
 		}
 	}
 	for name, snapshot := range snapshots {
+		if snapshot == nil {
+			return errors.New("final comparison lacks a node ledger snapshot")
+		}
 		diff := nodeparity.DiffSnapshots(snapshot, reference)
 		if !diff.Empty() {
 			return fmt.Errorf(
@@ -881,10 +1075,19 @@ func RunNetworkExperiment(
 			}
 		}
 	}
+	if err = captureEventLogs(); err != nil {
+		return err
+	}
+	if err = finishHostClock(); err != nil {
+		return err
+	}
 	for _, capture := range captures {
 		if err = capture.Verify(); err != nil {
 			return err
 		}
+	}
+	if err = transactions.referenceAdmissions(); err != nil {
+		return err
 	}
 	for _, n := range p.Nodes {
 		if !n.Eligible {
@@ -924,8 +1127,7 @@ func stableExperimentHeader(
 	if len(snaps) < 2 {
 		return ObservedHeader{}, false
 	}
-	for i := len(snaps[0].Headers) - 1; i >= 0; i-- {
-		h := snaps[0].Headers[i]
+	for _, h := range slices.Backward(snaps[0].Headers) {
 		if h.Slot <= minSlot {
 			continue
 		}

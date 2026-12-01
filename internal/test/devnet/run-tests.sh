@@ -134,6 +134,12 @@ fi
 # environment or .env value.
 if [[ "${MODE}" == "conformance" ]]; then
   export COMPOSE_PROFILES="conformance"
+  # Epoch-zero bootstrap stake snapshots follow the current reference rules.
+  # The 11.2 genesis schema also requires its Dijkstra defaults.
+  if [[ -z "${DEVNET_CARDANO_NODE_IMAGE:-}" ]]; then
+    export DEVNET_CARDANO_NODE_IMAGE="ghcr.io/intersectmbo/cardano-node@sha256:086caa65be8bd06703d1ceb18b7159982d5302fc6484af1848864a9d4878015d"
+    export DEVNET_NODE_DIJKSTRA_GENESIS="${DEVNET_NODE_DIJKSTRA_GENESIS:-1}"
+  fi
   GO_TAGS="devnet devnet_conformance"
   HEALTH_SERVICES=(dingo-producer cardano-producer cardano-relay)
   TXPUMP_SERVICE="txpump"

@@ -1781,6 +1781,11 @@ func (o *Ouroboros) chainsyncServerAppliedParent(
 	appliedTip ocommon.Point,
 	next ocommon.Point,
 ) (bool, error) {
+	// Origin has no stored block or parent. A slot-zero block can already
+	// be in the iterator while the ledger still publishes origin.
+	if appliedTip.Slot == 0 && len(appliedTip.Hash) == 0 {
+		return false, nil
+	}
 	prevHash, err := o.chainsyncServerPrevHash(appliedTip)
 	if err != nil {
 		return false, err

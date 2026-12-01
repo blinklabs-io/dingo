@@ -390,7 +390,13 @@ func runPlutusCheck(
 		}
 		before[node.Process.Name] = snapshot
 	}
-	if diff := nodeparity.DiffSnapshots(before[dingo.Process.Name], before[reference.Process.Name]); !diff.Empty() {
+	dingoBefore, referenceBefore := before[dingo.Process.Name], before[reference.Process.Name]
+	if dingoBefore == nil || referenceBefore == nil {
+		return errors.New(
+			"component evaluation lacks an initial ledger snapshot",
+		)
+	}
+	if diff := nodeparity.DiffSnapshots(dingoBefore, referenceBefore); !diff.Empty() {
 		return fmt.Errorf(
 			"component input state differs from reference: %v",
 			diff.Lines(),
@@ -612,7 +618,11 @@ func runPlutusCheck(
 		if err != nil {
 			return err
 		}
-		if diff := nodeparity.DiffSnapshots(after, before[n.Process.Name]); !diff.Empty() {
+		baseline := before[n.Process.Name]
+		if after == nil || baseline == nil {
+			return errors.New("component comparison lacks a ledger snapshot")
+		}
+		if diff := nodeparity.DiffSnapshots(after, baseline); !diff.Empty() {
 			return fmt.Errorf(
 				"read-only component evaluation changed ledger state for %s: %v",
 				n.Process.Name,
@@ -727,6 +737,9 @@ func captureEvaluationState(
 	snapshot, queryErr := nodeparity.QuerySnapshot(conn, &point)
 	if err = errors.Join(queryErr, conn.Close(context.WithoutCancel(ctx))); err != nil {
 		return nil, err
+	}
+	if snapshot == nil {
+		return nil, errors.New("component query returned no ledger snapshot")
 	}
 	raw, err := recordLedgerSnapshot(snapshot)
 	if err != nil {

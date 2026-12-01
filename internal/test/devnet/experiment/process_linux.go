@@ -52,6 +52,7 @@ type ProcessIdentity struct {
 	Arguments        []string `json:"arguments"`
 	WorkingDirectory string   `json:"working_directory"`
 	NetworkNamespace string   `json:"network_namespace"`
+	TimeNamespace    string   `json:"time_namespace"`
 	ExecutableDevice uint64   `json:"executable_device"`
 	ExecutableInode  uint64   `json:"executable_inode"`
 }
@@ -98,6 +99,10 @@ func InspectProcess(pid int) (ProcessIdentity, error) {
 	if err != nil {
 		return ProcessIdentity{}, err
 	}
+	timens, err := processTimeNamespace(pid)
+	if err != nil {
+		return ProcessIdentity{}, err
+	}
 	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
 		return ProcessIdentity{}, err
@@ -131,9 +136,20 @@ func InspectProcess(pid int) (ProcessIdentity, error) {
 		Arguments:        args,
 		WorkingDirectory: cwd,
 		NetworkNamespace: netns,
+		TimeNamespace:    timens,
 		ExecutableDevice: uint64(exeStat.Dev),
 		ExecutableInode:  exeStat.Ino,
 	}, nil
+}
+
+func processTimeNamespace(pid int) (string, error) {
+	value, err := os.Readlink(
+		filepath.Join("/proc", strconv.Itoa(pid), "ns/time"),
+	)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return value, err
 }
 
 // FileSHA256 hashes the actual bytes used for executable/config provenance.
@@ -591,6 +607,13 @@ func (p *Process) Alive() error {
 	}
 	if netns != p.Identity.NetworkNamespace {
 		return errors.New("process network namespace changed during trial")
+	}
+	timens, err := processTimeNamespace(p.Identity.PID)
+	if err != nil {
+		return err
+	}
+	if timens != p.Identity.TimeNamespace {
+		return errors.New("process time namespace changed during trial")
 	}
 	return nil
 }

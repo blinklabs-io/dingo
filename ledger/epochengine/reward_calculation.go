@@ -1004,10 +1004,11 @@ func (e *Engine) CalculateStakeRewardApplication(
 		)
 	}
 
-	// Prototype test networks warm Set/Go from genesis staking. Standard
-	// cardano-node leaves Go empty until the snapshot pipeline advances.
+	// An explicit Shelley-at-zero bootstrap seeds Set/Go from genesis Mark,
+	// as seedInitialStakeSnapshots does in the reference consensus node.
+	// Version-triggered networks retain the empty bootstrap Go snapshot.
 	genesisConfig := e.config.CardanoNodeConfig
-	warmGenesis := e.config.WarmGenesisStake && genesisConfig != nil &&
+	warmGenesis := genesisConfig != nil &&
 		genesisConfig.TestShelleyHardForkAtEpoch != nil &&
 		*genesisConfig.TestShelleyHardForkAtEpoch == 0
 	if epochs.Bootstrap && !warmGenesis {

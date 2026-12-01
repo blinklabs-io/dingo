@@ -14,7 +14,28 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
 `cmd/dingo` contains `BenchmarkLiveDevnet`. Set
 `DEVNET_LIVE_BENCHMARK_PLAN` to a JSON file containing:
 
-- `producer`: `dingo` or `reference`.
+- `producer`: `dingo`, `reference` or `both`. The `both` profile generates
+  two distinct pools and delegators, assigns one pool's credentials to each
+  implementation and connects the producers bidirectionally.
+- Positive `workers`: the Dingo `GOMAXPROCS` and reference RTS capability count.
+- `generator_target`: `dingo` or `reference`; positive `transaction_count` and
+  `transactions_per_second` declare the actual NtN workload.
+- Optional `transaction_fee_lovelace`: the exact fee passed to the generator;
+  omission preserves 2000000 lovelace, while explicit zero stays zero.
+- Optional `expected_outcomes`: complete `dingo` and `reference` partitions of
+  the distinct workload IDs into confirmed, rejected and outstanding, with
+  confirmed-valid no greater than confirmed. Omission requires every ID to be
+  confirmed valid at both nodes. A rejection workload declares per-node results
+  explicitly; a relay that never receives the invalid transaction remains
+  outstanding rather than acquiring an invented refusal.
+- Optional `dingo_native_observation`: omission or true enables complete Dingo
+  native tracing. False disables the existing Dingo tracing/export switches and
+  its native-capture requirement for matched observation-cost trials. Independent
+  NtC canonical-chain and whole-ledger checks remain required. This control
+  accepts only uninterrupted workloads with every transaction confirmed valid
+  at both nodes, because native refusals and lifecycle lifetimes cannot be
+  checked with that source disabled. Reference tracing, resource sampling and
+  any declared runtime/mempool samplers remain identical across the pair.
 - `directory`: a new absolute directory owned by this trial.
 - `dingo`, `reference`, `generator`, `cli`: objects with absolute executable
   `path` and its hexadecimal `sha256`.
@@ -28,11 +49,16 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
 - `require_utc` and `clock_uncertainty_ns`: qualification for UTC comparisons.
 
 The reference CLI generates a new network from the embedded Shelley timing
-specification. Generated genesis files remain immutable. The selected producer
-receives the generated pool credentials; the other implementation is a relay.
-The actual Haskell transaction generator submits one funded transaction through
-NtN. The trial requires chain growth and stable successful confirmation at both
-nodes, then compares protocol parameters, stake distribution and the whole UTxO
+specification. Generated genesis files remain immutable. Single-producer profiles assign the generated pool credentials to the selected
+implementation and leave the other as a relay. Every profile connects both
+nodes bidirectionally so either node can pull transactions from the other,
+including when the generator submits through the relay. The two-producer profile uses
+separate pool credentials and the reference CLI's actual genesis stake layout;
+it does not duplicate one pool's identity across daemons.
+The actual Haskell transaction generator spends and replenishes its funded
+wallet using the upstream `Take`/`Cycle`/`NtoM` script operations, submitting the
+declared count and rate through NtN to the selected target. The trial requires
+chain growth and the declared exact outcome partition at both nodes, then compares protocol parameters, stake distribution and the whole UTxO
 set at an explicit common point. A requested epoch trial additionally requires
 every node to advance the declared epoch count at pinned query points.
 
@@ -43,6 +69,14 @@ go test -tags devnet ./cmd/dingo -run '^$' -bench '^BenchmarkLiveDevnet$' -bench
 ```
 
 ## Explicit network or deterministic corpus
+
+The managed live preparer accepts an explicit `active_slots_coefficient` in
+`(0,1]` to exercise leader and non-leader iterations. It changes only the
+generated Shelley specification; the embedded configuration remains intact.
+Omitting it preserves the original specification bytes. The actual generated
+genesis and its hashes remain part of each trial's inputs.
+Before launch, both generated configurations pass the node's existing genesis
+validation, including the epoch length and randomness stability window.
 
 `internal/test/devnet` contains `BenchmarkControlledNetwork`. Set
 `DEVNET_BENCHMARK_PLAN` to a `NetworkExperiment` JSON definition, then run:
@@ -86,6 +120,15 @@ Archive reads retain their distinct provenance and timing; they cannot establish
 that the measured node served a body. Missing bodies and archived replacements
 for final canonical bodies invalidate the trial.
 
+`experiment.ReadCompletedBodies` independently replays the sealed body artifacts.
+It checks each eight-byte length prefix, contiguous CBOR extent, per-body and
+stored digest, gzip completion and final population. The recorded block type
+supplies era context to the decoder; protocol major numbers are not used to
+guess an era. Full decoded header identity and ordered transaction IDs/validity
+must match the journal. Original CBOR remains available to the visitor. An
+archive body retains archive provenance, and the external collector's timings
+do not become native node fetch or application timings.
+
 Optional `plutus` checks use exact signed Conway transactions and frozen full
 ledger points. The independent reference CLI resolves actual inputs, reference
 inputs, collateral, protocol parameters and era history. Its offline evaluator's
@@ -124,6 +167,15 @@ The node must expose the requested existing Bark services: configure
   asynchronous restore must complete and its state must match the reference at
   the manifest point before body collection resumes.
 
+Go runtime scrapes retain a separate runtime lifetime across a planned restart.
+A successful action must bind the same attested kernel process to a new, fully
+finalized native SDK source and a running daemon. Reads entirely before and
+after the controller's restart interval belong to successive runtime lifetimes;
+reads overlapping it keep their original values with unknown lifetime membership.
+Go cumulative counters are checked within each qualified runtime lifetime.
+An unplanned decrease remains an error. Procfs CPU and I/O counters stay bound
+to the unchanged kernel process and are not reset at the runtime boundary.
+
 The corpus peer requires uninterrupted sessions during its declared offer
 window. Disruptive actions must follow successful peer finalization; a queued
 transaction can provide verified loaded lifecycle work after offers stop.
@@ -144,9 +196,23 @@ Parser failures retain the remaining raw stream when its artifact writer is stil
 usable. Filesystem consumers must use `ReadCompletedTrial`, which requires the
 durable `execution.complete.json` receipt and verifies the journal's full digest;
 a logical journal footer alone does not certify successful filesystem recording.
+`ReadCompletedStreams` additionally verifies every recorded stdout/stderr file,
+its compressed and uncompressed digests, contiguous frame coverage and terminal
+lengths. It replays the original JSON bytes alongside journal records without
+retaining the entire run in memory. Reducer effects remain provisional until
+the reader succeeds. Native source finalizers and body artifacts require their
+own checks before benchmark results can be accepted.
 
 Header followers and separate body fetchers are declared collector clients and
 do not enter the eligible node denominator. Their traffic is real interference.
+Reference nodes also have an independent NtC selected-chain follower. Before
+measurement, every such follower must reach its initial `AwaitReply` barrier.
+The journal retains full original block CBOR, full-hash rollbacks and all
+connection attempts, including failed startup attempts. `resources.json` retains
+the observed path, original-body digests and final canonical points. Follower
+receipt bounds internal selection from above; the protocol may coalesce
+transient selections, so missing internal history remains censored. Reconnects
+and initial backlog are explicit rather than counted as new adoptions.
 Selected process I/O, CPU, resident memory and current OS thread counts come from
 the actual daemon PID. Samples use a fixed 1000 ms grid with a 10 percent bound;
 late, failed or generation-mismatched samples remain recorded and invalidate the
@@ -155,6 +221,81 @@ interval between adjacent brackets must meet the cadence bound. A journal anchor
 aligns sampler time with the controller. Measurement end precedes worker joins;
 worker completion and process exit/capture times remain separate boundaries.
 Controller allocations are never substituted for node memory.
+Measurement boundary records retain both planned offsets in the journal's
+monotonic clock and actual wakeup offsets. The planned start and end define a
+half-open window; collector latency and late wakeups cannot extend it.
+`benchci.ReadResourceRecording` checks source ownership, stream finalization,
+native completeness and every sampler observation before returning resource
+results. CPU and I/O rates retain the possible read-time interval, exact byte
+deltas and the original memory/thread gauges. Intervals touching window
+boundaries remain explicitly classified instead of being prorated. The
+whole-window CPU totals use the nearest cumulative observations bracketing each
+planned boundary. Lower and upper CPU-second bounds retain work uncertainty at
+both edges; each retains the exact source counters used. Collector CPU remains
+in its own population. A CPU-per-processed index additionally requires a
+qualified processed population over the same window.
+Local snapshot attempts retain their source lifetime and actual durable-write
+outcome; choosing them by benchmark window requires separate clock qualification.
+The reader also reconciles native admission groups, logical submissions, runtime
+calls, pool attempts and validation attempts. Retry counts cannot inflate the
+submitted population. An insertion must match its atomic pool mutation, and a
+duplicate cannot claim that insertion again. Submitted minus admitted counts all
+non-insertion dispositions; invalid, duplicate, capacity, transient,
+infrastructure and cancelled results remain separate. Pool validation rejection
+counts exclude service failures and duplicate handling. An empty submitted
+population has no rejection ratio. Atomic pool sequences order occupancy samples
+independently of exporter order, preserving common transaction-CBOR bytes
+separately from retained capacity bytes. These are source-lifetime populations;
+measurement-window selection and CPU alignment require the corresponding clock
+qualification.
+
+`forge_tardiness` retains every native attempt and reference loop entry,
+including non-leaders, refusals and incomplete attempts. It uses the queried
+slot calendar at the recorded acquired points, preserving every covering clock
+record and refusing contradictory boundaries. Dingo's boundary is its native
+attempt start; the reference boundary is `StartLeadershipCheck`, before context
+acquisition. These are explicit correspondences rather than claims that the
+internal loops have identical stages. Measured absolute UTC uncertainty bounds
+the event once; calendar rounding supplies its separate nanosecond enclosure.
+Negative offsets and ambiguous window boundaries remain visible. Missing native
+slots, calendar horizons or UTC qualification produce retained unavailable rows,
+never zero tardiness. These UTC-derived offsets are not native monotonic phase
+durations.
+
+`forge_tardiness_distributions` keeps the raw interval samples and p50, p90,
+p95, p99 and p100 nearest-rank bounds for each distinct native boundary. Known
+inside-window attempts remain mandatory even if their slot or value is missing.
+Boundary and unqualified memberships remain optional, with an explicit minimum
+and maximum population. Before/after samples retain their identities and counts.
+For every possible optional-member count, the calculation bounds the rank using
+the smallest possible lower endpoints and largest possible upper endpoints.
+Binary rank selection avoids enumerating subsets. Unbounded values remain
+infinite endpoints; a possibly empty window has no quantile. The result retains
+signed values, full membership accounting and unavailable provenance. It fits no
+latency distribution and does not substitute an uncensored-only percentile.
+
+The recorded reader also reconciles the native forge graph. Attempt outcomes,
+leader checks, numbered build passes, every signed candidate and actual
+self-adoption remain distinct. Nested phases retain their own intervals and
+attributes; overlapping intervals are not summed or reordered into reference
+phases. Background precomputation remains outside the attempt population, with
+its own requested slot, parent and outcome. Candidate timing names its actual
+source boundaries; a custom builder without a signing instant cannot supply a
+signing-completion duration. Repeated signing of an identical header retains
+multiple candidates. A self-adoption naming only that hash retains all matching
+candidate numbers instead of assigning an unproven signing instance.
+
+Reference stdout is decoded separately by `benchci.DecodeReferenceObservation`.
+All 25 observable namespaces retain their actual fields, optional-field absence,
+attested process generation and source timestamp. Native formatter spellings
+for a server rollback to origin and a forge genesis parent remain in the raw
+payload, with field-specific point/hash decoders. An abbreviated transaction ID
+is never treated as a full ID. Detailed transaction CBOR can establish the full
+ID and standalone byte length, including Byron's canonical ID rule. A shortened
+ID without CBOR stays unavailable for identity joins. Reference mempool capacity
+bytes remain distinct from standalone transaction-CBOR bytes.
+The normalized native reader also retains the SDK status. An absent status is
+unknown, and `Unset` does not establish successful decoding or completion.
 
 Local intervals use Go's monotonic clock. Cross-host and slot-relative results
 require a synchronized kernel clock within the declared uncertainty. A run with
@@ -163,9 +304,302 @@ clock evidence prevents unsupported UTC latency claims. Native completeness
 requires all SDK and transport finalizers, positive identity, complete sequence
 populations and zero loss counters. A still-running attached source cannot
 certify a shutdown-finalized native recording.
+The native reader retains source-local span and event offsets independently of
+diagnostic UTC. Clock origins must remain constant within a source lifetime.
+Missing or explicitly wall-only offsets cannot establish monotonic intervals;
+valid native offsets remain usable when a UTC adjustment reverses the serialized
+wall timestamps. Events retain their own timing evidence, including receipt
+events that precede their containing decode span.
 
 Successful trials remove owned databases and snapshot payloads after recording
 and verification. Failures retain raw evidence and state for diagnosis. Copy only
 needed raw files when collecting failure evidence: sparse database files can
 expand when copied. After diagnosis and process reaping, remove only the trial's
 regenerable state. Execution and raw artifacts require no statistical reducer.
+
+### External mempool and runtime samples
+
+A node can declare `mempool_sampling` with positive `period_ns` and
+`read_timeout_ns` no larger than the period. The collector verifies the daemon's
+NtC endpoint ownership, acquires once, reads GetSizes and every NextTx through
+end of snapshot, and releases before closing. Raw standalone transaction CBOR,
+native size/capacity/count and controller acquisition/read brackets are retained.
+An unknown acquired slot remains null because the current client API does not
+expose it. The common byte total comes from the actual complete transaction
+membership; it is independent of the native capacity accounting. Periodic
+snapshots do not establish native mutation times.
+
+A Dingo node can also declare `go_runtime_sampling` with a numeric `address`,
+positive `period_ns`, `read_timeout_ns` within the period and `maximum_bytes`.
+Enable the existing metrics endpoint at that address. The collector verifies
+its daemon ownership and retains the original Prometheus exposition and read
+bracket. It rejects redirects, non-200 replies and responses exceeding the
+declared budget. It introduces no node runtime instrumentation. The live-devnet
+plan accepts both sampling declarations and configures the existing Go metrics
+endpoint when requested; mempool sampling applies to both implementations.
+
+The recorded analysis retains Go heap allocation/in-use/system gauges at scrape
+time, cumulative allocations, GC count/duration and last-GC time under separate
+names. Heap gauges are not GHC Live-after-major-GC measurements. Reference
+resource records retain optional Live/Heap/Alloc and major/minor-GC counters.
+Live reflects the most recent collection, major or minor. Major/minor deltas
+retain that distinction. A major-count increase can coincide with a later minor
+collection, so it does not establish that the latest Live gauge describes the
+major collection. The first observation's prior refresh remains unknown.
+Missing values stay null.
+
+Managed reference nodes can declare `reference_eventlog` with a `path` inside
+the trial's artifact directory. The existing live preparer enables stock GHC
+9.6.7 moving-collector events with explicit `-T`, `-lg` and `-ol` RTS arguments
+and an empty `GHCRTS`. After the process exits, the collector seals the complete
+binary file and records its process identity, byte length and SHA-256. Replay
+checks every event buffer and terminator, binds the native PID, and separates
+initiating-capability collection statistics from parallel worker participation.
+Major-GC live memory comes from that collection's own `HEAP_LIVE` event;
+periodic Resources gauges cannot substitute for it. Native collection durations
+remain independent of UTC qualification.
+
+GHC wall anchors use separate wall/native clock reads. Their full conservative
+read-skew bounds and same-boot collector clock coverage accompany any qualified
+window membership. Contradictory anchors fail reduction. Unqualified and
+boundary rows remain visible. Reference snapshot completion durations preserve
+their original fractional seconds and enclosing nanosecond bounds. Their
+boundary covers writing and closing the state, table and metadata files;
+Dingo's durable local completion remains a separately named boundary. Actual
+major-GC live observations are split into during, outside, boundary or
+unqualified snapshot-write observations without extending those windows.
+
+The Linux collector also brackets `CLOCK_REALTIME` reads with
+`CLOCK_MONOTONIC` reads before daemon startup, at every collector sample and
+after daemon exit. A common-host model requires all paired bounds to admit the
+same offset, complete window coverage and matching process boot and time
+namespace identities. Clock steps, failed reads or changed domains cannot
+qualify these joins. This establishes a local clock relationship independently
+of absolute UTC accuracy; it does not qualify cross-host latency. Older
+recordings without these paired sources retain an explicit unavailable reason.
+GHC host-clock rows retain the runtime anchor's separate wall/native read skew.
+
+Admission windows count completed native pool attempts, including retries and
+non-insertion outcomes. Reference V1 windows count actual submitted verdict
+members at the corresponding `Processed` completion, including buffered bodies
+from earlier wire batches. Every before/inside/after/boundary occurrence remains
+in the result, and incomplete reference batches remain explicit. Logical
+submissions, service calls, validation attempts and wire receipts remain separate
+source-lifetime populations. The native non-insertion ratio and reference
+not-accepted ratio retain their source meanings; capacity and cancellation are
+not relabeled as validation rejection.
+
+The whole-node CPU index uses cumulative-counter bounds around both edges of
+that same declared window. It retains CPU seconds per processed transaction as
+bounds when edge membership is uncertain, and includes other node work. It is
+not a marginal validation cost. A zero or incomplete population cannot produce
+a ratio; a possible zero denominator cannot produce a finite upper CPU index.
+
+Epoch baseline and stable-candidate records also retain system-start and
+era-history replies from one explicitly acquired NtC point, alongside its era
+and epoch. Their CBOR encodings preserve the decoded reply values, including
+large picosecond integers; they do not claim to reproduce original packet
+framing. Slot calendars use each queried era's actual begin time and millisecond
+slot length, retain empty bootstrap eras and finite forecast horizons, and
+bound subnanosecond remainders instead of truncating them. Acquired point,
+epoch/era, source generation and geometry contradictions fail reduction.
+Calendar geometry does not establish host UTC accuracy or qualify slot-relative
+latency. Older recordings without those replies retain an unavailable reason.
+
+The live preparer accepts an explicit `reference_snapshots` policy with
+`interval_slots`, `offset_slots`, `keep`, `rate_limit_seconds`,
+`min_delay_seconds` and `max_delay_seconds`. These populate the reference
+node's ordinary `LedgerDB.Snapshots` configuration. Its optional `actions`
+use the existing fixed-trial lifecycle declarations. They require one numeric
+loopback Bark endpoint for the owned Dingo node, and snapshot payloads live in
+the trial's `run/snapshots` directory. The preparer configures the existing
+Bark and database lifecycle settings; no node runtime API is added.
+
+Both fixed-trial benchmark entrypoints write `resources.json` only after durable
+recording verification. It includes daemon resource intervals, native forge,
+admission and local snapshot facts, reference observations, common mempool
+snapshots and runtime diagnostics. Missing configured sampler finalizers, lost
+samples, substituted generations and counter resets invalidate this component
+result. Acquisition/read brackets crossing a measurement edge remain boundary
+observations. This result alone does not certify the complete experiment
+catalogue or the remaining derived metrics.
+
+Reference admission accounting additionally retains the exact configuration
+bytes in `reference_tx_configuration`, bound by SHA-256 to the daemon's
+`--config` input. The live preparer explicitly selects `TxSubmissionLogicV1`,
+detailed unthrottled machine tracing for the complete `TxSubmission.TxInbound`
+namespace, and zero initial transaction-request delay. The reducer counts
+actual accepted/rejected verdict membership separately from received batches.
+It preserves a negative native received-minus-accepted residual as diagnostic
+data. It does not count that residual as a validation rejection or silently
+apply V1 ordering to V2. Missing pairs remain incomplete, and a zero actual
+submission population has no rejection ratio. These are source-lifetime facts;
+qualified window joins and complete catalogue acceptance remain separate.
+After managed daemons stop and their streams seal, the controller replays these
+same V1 verdicts into per-node transaction outcomes. Verdict identities retain
+the source generation, native thread, original frame offset and member ordinal.
+A native refusal without a published reason remains `rejected`, rather than
+claiming invalidity or capacity exhaustion. An accepted attempt or stable
+canonical inclusion takes precedence over an earlier refusal. Received bodies
+and processed residuals alone leave the transaction outstanding. Incomplete
+batches or torn streams invalidate the replay; parsing runs outside measurement.
+
+The controller uses the same procfs sampler under its own `benchmark-collector`
+identity. `resources.json.collector` retains its CPU, RSS and I/O samples and
+intervals separately from `nodes`; it never changes eligible cluster counts.
+These costs cover the live controller and in-process collectors, not later
+offline analysis or the incremental node cost of enabling observation. Every
+resource sampler seals its sample count and stop boundary. The reader requires
+a baseline before the measurement window and a closing sample after it, in
+addition to checking each interval and preserving uncertain boundary intervals.
+
+Reference block-fetch completion retains the native `delay` as a rounded
+binary64 value. Its interval encloses the formatter conversion, rather than
+assuming that the shortest printed decimal is the exact native duration.
+The pinned receiver reads this time after typed-message decoding and before
+header/body matching and block storage. The later completion log timestamp
+therefore remains a separate boundary. Calendar reconstruction requires the
+full block identity and an acquired descendant on independently verified
+body ancestry. A clock queried on another fork cannot supply that geometry.
+Shared-host membership uses the paired kernel clock model; this does not
+certify absolute UTC or turn the collector's own fetch into a node receipt.
+The benchmark reference configuration enables Debug only for the required
+namespaces, including `ChainSync.ServerHeader.Update`. Its native rising trace
+precedes protocol-driver handoff; its falling trace follows that handoff and
+omits the `risingEdge` field. The reducer pairs both edges by process generation,
+thread, both peer endpoints, full point and direction. Their common-host
+enclosure bounds handoff rather than certifying a socket write or peer receipt.
+An absent edge remains unavailable; Info-only captures cannot supply a complete
+handoff interval. Block-fetch server dispatch traces likewise indicate the
+start of sending, not completion.
+Per-block reference results bind full hashes to their daemon generation and
+retain every send and publication separately. A blocking rising forward update
+is an announcement; catch-up sends retain a separate name. The result names
+post-publication traces explicitly and preserves reverse or overlapping timing
+intervals. An unqualified receive prevents a fabricated first decode boundary,
+and repeated signing of the same hash leaves the forging instance ambiguous.
+Detailed ChainDB publication records retain the entire newly selected suffix,
+including each member's full hash, slot and block number. The reducer checks
+those members and their ancestry against independently decoded original CBOR.
+One post-publication trace bounds a native chunk from above; it cannot assign
+each member an internal application timestamp. Empty or omitted native suffixes
+and unavailable bodies remain explicit. The reference node limits empty-event
+extension traces, so adjacent recorded tips cannot establish every intervening
+selection or a rollback path. The independent NtC canonical path remains a
+separate source, and native fork switches retain their own publication records.
+The mandatory final ledger checkpoint captures these clock replies even when
+a trial does not require an epoch transition.
+
+Native signing records the genesis parent as an empty signing input, while
+the decoded origin header exposes a fixed-size zero parent hash. The reducer
+retains both raw encodings and records this correspondence only for block
+number zero. Other parent mismatches fail reconciliation.
+
+The Dingo reply omits eras with no stored epoch rows, whereas the reference
+retains empty bootstrap eras. The native summary position is kept separately
+from the acquired era ID. Every recorded Dingo clock requires an independent
+reference acquisition at the same full point with equal epoch, era and
+calendar geometry. The result retains the reference source and journal
+sequence. The native reply stays intact; the reader does not fabricate
+missing eras or select a reference query merely because its slot matches.
+
+Native request attempts can fail admission before the protocol assigns a
+request ID. These retain the source, connection/session and write-attempt
+identity with request ID zero, their terminal cancellation or enqueue failure,
+and their original timing evidence. They cannot claim enqueue or write activity
+or join to a received body. They remain in the attempt population while
+unobserved queue/write phases remain unavailable.
+
+The reference request trace precedes the actual transport write. In a
+controlled shared-host trial, the reader bounds that write between the
+reference dispatch and the owned Dingo peer's typed request callback. It
+requires a unique complete FIFO mapping of sender threads and peer protocol
+incarnations, full endpoint tuples, and matching attested boot, time and
+network namespaces. Retries and ambiguous reused tuples remain explicit.
+Requested membership follows verified full-hash parent links; the reference
+formatter's block-number span remains separate because Byron epoch-boundary
+blocks can share their predecessor's number. Server send counts and serving
+outcomes remain separate from requested membership and peer receipt.
+
+Handler entry also has an independent causal interval: it follows the
+serving-peer request callback and precedes the reference completion log.
+Only a unique full-hash request membership can supply that interval. A
+single-point range retains its exact named hash even when the external
+collector has no body artifact. The result keeps this causal interval
+separate from the calendar-derived native delay and intersects them when
+both exist. Missing calendar or body data stays explicit; an independent
+causal interval can still prove that a closing receipt lies after the
+measurement window. Contradictory clock and protocol evidence fails reduction.
+
+Cluster publication results retain every captured full body, signed candidate
+and final canonical member independently. Canonical membership, exclusion and
+missing canonical histories have separate populations. The declared eligible node list fixes
+all propagation denominators; collectors are excluded. Dingo application batches
+must match their immutable publication, while reference witnesses retain the
+selected suffix and native generation. These post-publication timestamps provide
+upper bounds on first adoption, rather than its atomic instant. The earliest
+qualified witness supplies each member's upper bound; all reapplications remain
+in the evidence. Missing witnesses remain unknown, never inferred nonadoptions
+at the observation horizon. Native selection and external follower receipts do
+not substitute for applied publications. Full-body ancestry must bind each
+acquired slot calendar, and contradictory calendars invalidate the result.
+Slot-start window membership is retained separately from witness membership,
+including ambiguous edges, missing bodies, losing candidates and later rollbacks.
+Calendar rounding and measured UTC error remain separate; negative offsets are
+preserved. Each p50/p90/p95/p99/p100 cluster fraction retains the entire member
+population and unbounded lower or upper endpoints.
+
+Admission window results also bound the not-accepted/processed ratio when native
+batch completions touch a window edge. Each complete boundary batch is optional
+as a whole; accepted and nonaccepted verdicts cannot be selected independently.
+Bounds retain exact integer numerator/denominator witnesses and selected batch
+identities, using all attainable batch memberships. Possible empty windows and
+incomplete sources have no finite ratio. Native non-insertion dispositions remain
+separate from validation rejections; these ratio bounds do not relabel duplicate,
+capacity, cancellation or infrastructure outcomes as failed validation.
+
+Forge phase distributions group source-native spans, independent precomputation,
+reference trace edges and native candidate intervals separately. Phase windows
+select completion occurrences; an operation starting earlier retains its whole
+native duration when its completion belongs to the window. Candidate intervals
+select their endpoint observation and retain unknown signing times as unknown
+values. Shared preparation appears once, with its own scope. Failed attempts,
+losing signed candidates and native outcomes retain their source/parent IDs.
+Open reference iterations contribute optional unbounded samples to every possible
+next native edge, rather than disappearing from a completed-phase distribution.
+Raw intervals and p50/p90/p95/p99/p100 bounds preserve uncertain membership and
+missing clocks. These populations remain distinct from slot-start tardiness and
+slot-start cluster-propagation populations.
+
+Diffusion distributions retain separate native block-lifetime, body-receive,
+request-attempt and compressed-frame populations, alongside the corresponding
+reference trace and causal-bound populations. Each timing retains its source
+sequence and full block hash when known. Window membership selects the actual
+destination observation; sends before adoption and signed reverse ordering stay
+visible. Unknown pairs remain unbounded samples and uncertain window members
+remain optional in nearest-rank percentile bounds. Raw per-item timings remain
+attached, including retries and failed transport phases. These relative timings
+do not replace slot-start-to-first-notice or slot-start-to-first-fetch metrics.
+
+During an explicitly managed restart or restore, a refused or absent owned
+endpoint remains a recorded read attempt with its original error, sequence and
+read bracket. The reader accepts that absence only inside the successfully
+completed declared operation with complete native sources; restart also requires
+the verified new SDK lifetime. Unavailable reads have their own exported list
+and supply no fabricated heap, counter or empty-mempool value. Timeouts,
+permission or ownership errors, malformed replies, partial snapshots and
+unexpected endpoint absence still invalidate the trial. Read budgets and the
+scheduled attempt population remain unchanged.
+
+A complete recorded source suite is checked with
+`BENCHCI_SUITE_FILE=/absolute/suite.json BENCHCI_SUITE_RESULT=/absolute/new-result.json go test -count=1 -timeout=60m ./internal/benchci -run '^TestSuiteFiles$'`.
+The declaration contains `coverage` recording directories, `comparisons` with
+named `configurations` and their independent recording `directories`, and
+`controls` with `kind` and `directory` for rejected loss/overload sources. Each
+compared configuration supplies `input_directories`, mapping its recording paths
+to relocated original input roots; their original input checksums must match.
+The check requires every observable, derived family, scalar distribution and
+catalogue case, ten independent trials per compared configuration, and measured
+collector overhead. It writes the evidence result exclusively and fails on any
+missing coverage. Workload families remain separate comparison populations;
+matching era context does not claim an era transition.

@@ -17,11 +17,15 @@
 package devnet
 
 import (
+	"compress/gzip"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
+	"github.com/blinklabs-io/dingo/internal/benchci"
 	"github.com/blinklabs-io/dingo/internal/nodeparity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -31,6 +35,43 @@ import (
 type trialTransactions struct {
 	state experiment.TransactionAccounting
 	plan  NetworkExperiment
+}
+
+func (t *trialTransactions) referenceAdmissions() error {
+	for _, node := range t.plan.Nodes {
+		if node.ReferenceTxConfiguration == nil {
+			continue
+		}
+		if node.Mode != "managed" {
+			return errors.New("reference admission accounting requires a sealed managed source")
+		}
+		if err := node.ReferenceTxConfiguration.Validate(node.Process); err != nil {
+			return err
+		}
+		name := fmt.Sprintf("%s.%d.stdout.raw.gz", node.Process.Name, node.Process.Generation)
+		file, err := os.Open(filepath.Join(t.plan.ArtifactDirectory, name))
+		if err != nil {
+			return err
+		}
+		stream, err := gzip.NewReader(file)
+		if err != nil {
+			return errors.Join(err, file.Close())
+		}
+		facts, readErr := benchci.ReadReferenceAdmissionFactsV1(
+			stream,
+			node.Process.Name+".stdout",
+			node.Process.Generation,
+		)
+		if err = errors.Join(readErr, stream.Close(), file.Close()); err != nil {
+			return err
+		}
+		for _, fact := range facts {
+			if err = t.state.Admission(node.Process.Name, fact); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (t *trialTransactions) header(e ChainObservation) error {
