@@ -163,6 +163,11 @@ func (b *Backfill) indexClosure(
 			b.indexedTxs++
 			storageIndex := uint32(base) + uint32(levelIndex) //nolint:gosec
 			updateEpoch, paramUpdates := level.ProtocolParameterUpdates()
+			if err := b.resetDormancyBeforeCertificates(
+				ctx, level, point, txn,
+			); err != nil {
+				return err
+			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx, level, point, storageIndex,
 				updateEpoch, paramUpdates,
