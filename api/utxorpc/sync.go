@@ -33,6 +33,8 @@ import (
 type syncServiceServer struct {
 	syncconnect.UnimplementedSyncServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // blockRefHashError rejects a block reference whose hash is not a block
@@ -131,7 +133,7 @@ func (s *syncServiceServer) FetchBlock(
 			return nil, budget.exceeded()
 		}
 		budget.add(len(block.Cbor))
-		acb, err := anyChainBlockFromModel(block)
+		acb, err := anyChainBlockFromModel(s.version, block)
 		if err != nil {
 			return nil, err
 		}
@@ -215,6 +217,7 @@ func (s *syncServiceServer) DumpHistory(
 	defer chainIter.Cancel()
 
 	blocks, lastModel, hasMore, err := collectDumpHistoryPage(
+		s.version,
 		ctx,
 		chainIter,
 		maxItems,
@@ -465,11 +468,10 @@ func (s *syncServiceServer) followTipResponse(
 			)
 			return nil, err
 		}
-		tmpBlock, err := block.Utxorpc()
+		tmpBlock, err := s.version.cardanoBlock(block)
 		if err != nil {
 			return nil, fmt.Errorf("convert block: %w", err)
 		}
-		canonicalizeBlockAssets(tmpBlock)
 		var acb sync.AnyChainBlock
 		acbc := sync.AnyChainBlock_Cardano{
 			Cardano: tmpBlock,

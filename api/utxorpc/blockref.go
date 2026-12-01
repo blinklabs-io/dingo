@@ -58,16 +58,18 @@ func blockRefFromTip(tip ochainsync.Tip) blockRef {
 
 // anyChainBlockFromModel decodes a stored block via gouroboros ledger.Block and
 // ledger.Block.Utxorpc, then attaches raw CBOR as NativeBytes.
-func anyChainBlockFromModel(block models.Block) (*sync.AnyChainBlock, error) {
+func anyChainBlockFromModel(
+	version wireVersion,
+	block models.Block,
+) (*sync.AnyChainBlock, error) {
 	ret, err := block.Decode()
 	if err != nil {
 		return nil, err
 	}
-	tmpBlock, err := ret.Utxorpc()
+	tmpBlock, err := version.cardanoBlock(ret)
 	if err != nil {
 		return nil, fmt.Errorf("convert block: %w", err)
 	}
-	canonicalizeBlockAssets(tmpBlock)
 	var acb sync.AnyChainBlock
 	acb.Chain = &sync.AnyChainBlock_Cardano{Cardano: tmpBlock}
 	acb.NativeBytes = block.Cbor

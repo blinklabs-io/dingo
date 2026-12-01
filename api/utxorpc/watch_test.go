@@ -170,6 +170,7 @@ func requireFixtureWatchTxAppliedCount(t *testing.T, block models.Block) int {
 	decoded, err := gledger.NewBlockFromCbor(block.Type, block.Cbor)
 	require.NoError(t, err)
 	applied, _, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		decoded.Transactions(), block.Slot, block.Number, block.Hash,
 		func(gledger.Transaction) bool { return true },
 	)
@@ -354,6 +355,7 @@ func TestWatchTxBuildMessages_IdleOnEmptyBlock(t *testing.T) {
 
 	wantHash := append([]byte(nil), blk.Hash().Bytes()...)
 	appliedTxs, out, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
@@ -382,6 +384,7 @@ func TestWatchTxBuildMessages_IdleWhenNoPredicateMatch(t *testing.T) {
 
 	metaHash := append([]byte(nil), blk.Hash().Bytes()...)
 	appliedTxs, out, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
@@ -408,6 +411,7 @@ func TestWatchTxBuildMessages_ApplyWhenMatching(t *testing.T) {
 	require.NoError(t, err)
 
 	appliedTxs, out, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
@@ -654,6 +658,7 @@ func TestWatchTxBuildMessages_SkipsConversionWhenPredicateRejects(
 	build := func(send bool) func() {
 		return func() {
 			_, _, err := watchTxBuildForwardMessagesForTransactions(
+				wireV1Alpha,
 				txs,
 				blk.SlotNumber(),
 				blk.BlockNumber(),

@@ -23,6 +23,16 @@
 // answers UTxO and inline datum reads from the ledger's live UTxO set and
 // refuses transaction reads (ErrQueryNeedsAPIStorage).
 //
+// # API versions
+//
+// Method logic is implemented once, on the v1alpha messages. The v1beta
+// services reuse it and encode every response as the matching v1beta message
+// (see betaCodec), because the two cardano schemas are not wire-compatible.
+// The v1beta-only fields Tx.votes, WitnessSet.redeemers and
+// WitnessSet.bootstrap_witnesses, and TxOutput.original_cbor, are read from
+// the ledger objects the response is built from; original_cbor is the stored
+// output encoding, never a re-encoding.
+//
 // # Predicate evaluation
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
