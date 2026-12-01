@@ -10021,8 +10021,10 @@ All three DRep voting-power queries take an `expiryEpoch uint64` argument that
 drives the same CIP-0163 reward-account inactivity exclusion as
 `GetStakeByPoolsAtSlot` (see above), applied to the DRep governance
 denominator instead of the leader-election/reward/SPO one. `expiryEpoch == 0`
-disables the gate and the generated SQL and bind args are byte-identical to
-the pre-CIP query. A nonzero value adds
+disables the gate; the SQL and bind args `GetDRepVotingPowerBatch` and
+`GetDRepVotingPowerByType` then generate are byte-identical to the pre-CIP
+queries. `GetDRepVotingPower` emits the batch form's queries for its one
+credential, not a separate single-DRep query. A nonzero value adds
 `AND (<alias>.expiration_epoch = 0 OR <alias>.expiration_epoch >= expiryEpoch)`
 to both the inner subquery's `WHERE ... active = 1/true` (aliased `ax`) and
 the outer query's `WHERE ... active = 1/true` (aliased `a`), keeping an
