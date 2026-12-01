@@ -260,7 +260,7 @@ func pointerStakeInputsSQL(
  JOIN utxo
    ON utxo.id = utxo_pointer.utxo_id
   AND utxo.added_slot <= ?
-  AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)
+  AND `+liveAtSlot+`
  JOIN certs
    ON certs.slot = utxo_pointer.ptr_slot
   AND certs.cert_index = utxo_pointer.ptr_cert_index
@@ -304,7 +304,7 @@ JOIN pointer_resolution
 JOIN utxo
   ON utxo.id = pointer_resolution.utxo_id
  AND utxo.added_slot <= ?
- AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)
+ AND ` + liveAtSlot + `
 ` + expiryJoin + expiryPredicate
 	args = append(args, slotValue, slotValue)
 	if expiryEpoch > 0 {

@@ -373,9 +373,9 @@ func TestNodeAdapterScriptUTXOs(t *testing.T) {
 		require.NoError(t, err)
 		if tx == spentTx {
 			_, err := raw.Exec(
-				`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 51 WHERE id = ?`,
-				spender.Hash,
+				`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) VALUES (?, (SELECT id FROM "transaction" WHERE hash = ?), 51)`,
 				utxoID,
+				spender.Hash,
 			)
 			require.NoError(t, err)
 		}

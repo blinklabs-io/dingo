@@ -123,6 +123,7 @@ const (
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
 	assetHoldingDeletedSlotSchemaRelease                = "asset-holding-deleted-slot"
 	indexerCborOffsetColumnsSchemaRelease               = "indexer-cbor-offset-columns"
+	utxoSpendRowsSchemaRelease                          = "utxo-spend-rows"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -668,6 +669,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = indexerCborOffsetBackfill(dialect)
 			migration.BatchSize = indexerCborOffsetBatchSize
+		}
+		if version.Name == utxoSpendRowsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoSpendRowsBackfill(dialect)
+			migration.BatchSize = utxoSpendRowsBatchSize
 		}
 		ret = append(ret, migration)
 	}

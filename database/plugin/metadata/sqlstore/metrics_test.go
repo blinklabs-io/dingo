@@ -54,7 +54,7 @@ func TestClassifySQLStatementName(t *testing.T) {
 		},
 		{
 			name:     "sqlc update, lowercase keyword",
-			query:    "-- name: TouchThing :exec\nupdate utxo set deleted_slot = ? where id = ?",
+			query:    "-- name: TouchThing :exec\nupdate utxo set amount = ? where id = ?",
 			wantOp:   "update",
 			wantName: "TouchThing",
 		},

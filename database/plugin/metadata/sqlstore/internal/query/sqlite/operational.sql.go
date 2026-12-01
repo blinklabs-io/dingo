@@ -1594,7 +1594,8 @@ func (q *Queries) GetConstitution(ctx context.Context) (Constitution, error) {
 const getControlledAmountByCredential = `-- name: GetControlledAmountByCredential :many
 SELECT amount
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0
+WHERE credential_tag = ? AND staking_key = ?
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
 `
 
 type GetControlledAmountByCredentialParams struct {
@@ -2246,7 +2247,8 @@ const getLiveUtxoRefsBySlot = `-- name: GetLiveUtxoRefsBySlot :many
 SELECT t.hash AS tx_hash, u.output_idx
 FROM utxo AS u
 JOIN "transaction" AS t ON t.id = u.tx_id
-WHERE u.deleted_slot = 0 AND u.added_slot = ?
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
+  AND u.added_slot = ?
 ORDER BY u.id
 `
 
@@ -3137,7 +3139,8 @@ func (q *Queries) GetScript(ctx context.Context, hash []byte) (Script, error) {
 const getScriptLockedSupply = `-- name: GetScriptLockedSupply :many
 SELECT amount
 FROM utxo
-WHERE payment_script = TRUE AND deleted_slot = 0
+WHERE payment_script = TRUE
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
 `
 
 func (q *Queries) GetScriptLockedSupply(ctx context.Context) ([]sql.NullString, error) {

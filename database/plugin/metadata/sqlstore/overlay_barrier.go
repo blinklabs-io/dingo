@@ -152,11 +152,12 @@ func overlayReadBarrierAll(ctx context.Context, db queryer) error {
 	return overlayReadBarrier(ctx, db, "SELECT 1 FROM reward_live_stake")
 }
 
-// readsOverlayTables reports whether query names utxo, utxo_pointer or
-// reward_live_stake as a whole identifier, so utxo_address and utxo_id do
-// not match.
+// readsOverlayTables reports whether query names utxo, utxo_spend,
+// utxo_pointer or reward_live_stake as a whole identifier, so utxo_address
+// and utxo_id do not match.
 func readsOverlayTables(query string) bool {
 	return containsIdentifier(query, "utxo") ||
+		containsIdentifier(query, "utxo_spend") ||
 		containsIdentifier(query, "utxo_pointer") ||
 		containsIdentifier(query, "reward_live_stake")
 }

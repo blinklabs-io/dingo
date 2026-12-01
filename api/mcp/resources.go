@@ -40,7 +40,7 @@ backfill all historical transaction metadata. Pruning also limits history.
 | Concept | cardano-db-sync | Dingo SQLite |
 | :--- | :--- | :--- |
 | Transactions | tx | "transaction": id, hash (every known transaction); applied_transaction: tx_id, block_id (block_identity.id; block_identity.hash is the block hash), slot, block_index, fee (applied transactions) |
-| Outputs | tx_out, tx_in | utxo: tx_id (producer row id), output_idx, amount, deleted_slot, spent_at_tx_id |
+| Outputs | tx_out, tx_in | utxo: tx_id (producer row id), output_idx, amount; utxo_spend: utxo_id, spender_tx_id, slot (one row per spent output) |
 | Stake accounts | stake_address and delegation/reward tables | account: staking_key, credential_tag, pool, drep, reward, active |
 | Datums | datum | datum: hash, raw_datum (52-byte block offset of the CBOR, not the CBOR) |
 | Native assets | multi_asset and output/mint relations | asset_identity: id, policy_id, name; asset_holding: utxo_id, asset_id, amount (output holdings) |
@@ -68,7 +68,7 @@ knows, including a producer named only by an imported output;
 applied_transaction holds the rows of transactions applied to the chain and
 has no size or deposit column. Transaction hash and block hash are different
 identities. utxo.tx_id is the row id of the producing transaction, the
-collateral return included, and utxo.spent_at_tx_id the row id of the
+collateral return included, and utxo_spend.spender_tx_id the row id of the
 spender; both refer to "transaction".id. To relate outputs to a transaction,
 filter on utxo.tx_id; the unique (tx_id, output_idx) index leads with it.
 
@@ -81,11 +81,11 @@ SELECT hex(t.hash) AS tx_hash, u.output_idx, u.amount AS lovelace,
        hex(u.datum_hash) AS datum_hash
 FROM utxo u
 JOIN "transaction" t ON t.id = u.tx_id
-WHERE u.deleted_slot = 0
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
 LIMIT 20;
 ~~~
 
-Retained spent rows also exist: deleted_slot = 0 selects unspent outputs.
+Retained spent outputs also exist: an output with no utxo_spend row is unspent.
 There is no utxo.address text column. A payment_key filter deliberately searches
 across address forms sharing a credential; payment_script distinguishes key
 from script payment credentials. For a complete Bech32 address, use get_utxos
@@ -170,7 +170,8 @@ ORDER BY m.name, p.cid`)
 	defer rows.Close()
 	descriptions := map[string]string{
 		"transaction":         "Retained transaction metadata",
-		"utxo":                "Retained outputs; deleted_slot = 0 selects unspent outputs",
+		"utxo":                "Retained outputs; an output with no utxo_spend row is unspent",
+		"utxo_spend":          "Spent outputs: spender_tx_id and slot per utxo_id",
 		"account":             "Stake accounts identified by credential_tag and staking_key",
 		"asset_identity":      "Distinct native assets by policy_id and name",
 		"asset_holding":       "Native asset quantity per utxo_id and asset_id",

@@ -570,8 +570,8 @@ func seedAssetHolderRows(
 	t.Cleanup(func() { _ = txn.Rollback() })
 	txIDs := testutil.NewTransactionIDs(t, txn)
 	utxoStmt, err := txn.Prepare(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`)
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`)
 	require.NoError(t, err)
 	defer utxoStmt.Close()
 	addressStmt, err := txn.Prepare(`
@@ -1014,9 +1014,9 @@ func insertAdapterUtxo(
 	result, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, collateral_return_for_tx_id, payment_key,
-    staking_key, credential_tag, added_slot, deleted_slot, amount, output_idx,
+    staking_key, credential_tag, added_slot, amount, output_idx,
     payment_script, created_slot, created_block_index
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
     COALESCE((SELECT slot FROM applied_transaction WHERE tx_id = ?), ?),
     COALESCE((SELECT block_index FROM applied_transaction WHERE tx_id = ?), 0))`,
 		producer,
@@ -1025,7 +1025,6 @@ INSERT INTO utxo (
 		utxo.StakingKey,
 		utxo.CredentialTag,
 		utxo.AddedSlot,
-		utxo.DeletedSlot,
 		strconv.FormatUint(uint64(utxo.Amount), 10),
 		utxo.OutputIdx,
 		utxo.PaymentScript,
@@ -1036,6 +1035,13 @@ INSERT INTO utxo (
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
 	require.NoError(t, err)
+	if utxo.DeletedSlot != 0 {
+		_, err = raw.Exec(
+			`INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)`,
+			utxoID, utxo.DeletedSlot,
+		)
+		require.NoError(t, err)
+	}
 	if len(utxo.Address) > 0 {
 		_, err = raw.Exec(`
 INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,

@@ -79,7 +79,7 @@ func churnAmount(n uint64) string {
 }
 
 // seedChurnUtxos inserts n outputs directly: every second row is spent, each
-// with its own ascending deleted_slot, the rest live. Returns the live rows'
+// with its own ascending spend slot, the rest live. Returns the live rows'
 // (tx_id, output_idx) so a measured transaction can spend them.
 func seedChurnUtxos(
 	tb testing.TB,
@@ -92,8 +92,12 @@ func seedChurnUtxos(
 	require.NoError(tb, err)
 	stmt, err := tx.Prepare(
 		"INSERT INTO utxo (tx_id, output_idx, payment_key, credential_tag, " +
-			"staking_key, added_slot, deleted_slot, amount, payment_script) " +
-			"VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?)",
+			"staking_key, added_slot, amount, payment_script) " +
+			"VALUES (?, 0, ?, ?, ?, ?, ?, ?)",
+	)
+	require.NoError(tb, err)
+	spend, err := tx.Prepare(
+		"INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)",
 	)
 	require.NoError(tb, err)
 	identity, err := tx.Prepare(`INSERT INTO "transaction" (hash) VALUES (?)`)
@@ -116,12 +120,19 @@ func seedChurnUtxos(
 		require.NoError(tb, err)
 		producer, err := res.LastInsertId()
 		require.NoError(tb, err)
-		_, err = stmt.Exec(
+		inserted, err := stmt.Exec(
 			producer, churnHash('p', i, 0, 28), int64(0), stakingKey,
-			int64(i), deleted, churnAmount(i), kind == churnScript,
+			int64(i), churnAmount(i), kind == churnScript,
 		)
 		require.NoError(tb, err)
+		if deleted != 0 {
+			id, err := inserted.LastInsertId()
+			require.NoError(tb, err)
+			_, err = spend.Exec(id, deleted)
+			require.NoError(tb, err)
+		}
 	}
+	require.NoError(tb, spend.Close())
 	require.NoError(tb, stmt.Close())
 	require.NoError(tb, identity.Close())
 	require.NoError(tb, tx.Commit())

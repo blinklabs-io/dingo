@@ -802,8 +802,8 @@ func (d *Database) ensureTransactionConsumedUtxos(
 		// This check is deliberately after the existing-row repair above so a
 		// partially-written row from a resumed backfill (DeletedSlot ==
 		// point.Slot, SpentAtTxHash == nil) still gets its spender link
-		// backfilled — batchSpendUtxos only updates rows where deleted_slot
-		// = 0 and would not fix it later.
+		// backfilled — the batched spend only spends outputs with no spend
+		// row and would not fix it later.
 		if inFlight != nil &&
 			inFlight.HasInFlightProducer(inputTxId, input.Index()) {
 			continue

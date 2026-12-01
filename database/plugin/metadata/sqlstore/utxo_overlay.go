@@ -49,9 +49,8 @@ const (
 	overlayPrefetchChunk = 400
 	// overlayUtxoInsertColumns is the explicit-id utxo insert's bind
 	// parameter count per row; the dialect's conservative SQLite bound fits
-	// 58 rows.
-	overlayUtxoInsertColumns = 17
-	overlayMarkChunk         = 333
+	// 66 rows.
+	overlayUtxoInsertColumns = 15
 	overlayPointerColumns    = 4
 )
 
@@ -195,18 +194,17 @@ SELECT seq FROM sqlite_sequence WHERE name = ?`, table).Scan(&seq)
 }
 
 // overlayPrefetchQuery reads pre-batch rows by key. CROSS JOIN fixes the loop
-// order: the transaction hash index, then the unique output index. Without it
-// sqlite_stat1's view of the liveness columns can drive SQLite to a
-// deleted_slot index (see consumeUtxosBatchQuery).
+// order: the transaction hash index, then the unique output index.
 // TestBatchUtxoOverlayStatementPlans pins the plan.
 func overlayPrefetchQuery(keys int) string {
 	values := strings.TrimSuffix(strings.Repeat("(?, ?), ", keys), ", ")
 	return `-- name: BatchOverlayPrefetchInputs :many
 SELECT u.id, t.hash, u.output_idx, u.credential_tag,
-       u.staking_key, u.amount, u.deleted_slot, u.spent_at_tx_id
+       u.staking_key, u.amount, s.slot, s.spender_tx_id
 FROM (VALUES ` + values + `) AS k
 CROSS JOIN "transaction" AS t ON t.hash = k.column1
-CROSS JOIN utxo AS u ON u.tx_id = t.id AND u.output_idx = k.column2`
+CROSS JOIN utxo AS u ON u.tx_id = t.id AND u.output_idx = k.column2
+LEFT JOIN utxo_spend AS s ON s.utxo_id = u.id`
 }
 
 func prefetchOverlayInputs(
@@ -478,7 +476,7 @@ func overlayConflict(
 	txID int64,
 ) error {
 	return fmt.Errorf(
-		"%w: %x:%d (already spent_at_tx_id=%d deleted_slot=%d, this_tx_id=%d)",
+		"%w: %x:%d (already spent by tx_id=%d at slot=%d, this_tx_id=%d)",
 		types.ErrUtxoConflict,
 		input.Hash,
 		input.Idx,
@@ -533,17 +531,33 @@ func (s *Store) writeOverlay(
 	}
 	o.unwritten = 0
 	o.writtenUpTo = len(o.order)
-	if err := markOverlaySpends(ctx, db, o.marks); err != nil {
-		return err
+	spends := make([]utxoSpendRow, 0, len(o.marks))
+	for _, out := range pending {
+		if out.spentBy != nil {
+			slot, err := checkedInt64(out.spentSlot)
+			if err != nil {
+				return err
+			}
+			spends = append(spends, utxoSpendRow{
+				utxoID:      out.id,
+				spenderTxID: sql.NullInt64{Int64: out.spentByID, Valid: true},
+				slot:        slot,
+			})
+		}
 	}
-	if len(o.marks) > 0 {
-		ids := make([]int64, len(o.marks))
-		for i, mark := range o.marks {
-			ids[i] = mark.id
+	for _, mark := range o.marks {
+		slot, err := checkedInt64(mark.slot)
+		if err != nil {
+			return err
 		}
-		if err := s.syncAssetHoldingsByIDs(ctx, db, ids); err != nil {
-			return overlayWriteError("mark batch asset holdings spent", err)
-		}
+		spends = append(spends, utxoSpendRow{
+			utxoID:      mark.id,
+			spenderTxID: sql.NullInt64{Int64: mark.txID, Valid: true},
+			slot:        slot,
+		})
+	}
+	if err := s.insertUtxoSpends(ctx, db, spends); err != nil {
+		return overlayWriteError("insert batch UTxO spends", err)
 	}
 	o.marks = nil
 	if !final {
@@ -556,15 +570,6 @@ func (s *Store) writeOverlay(
 		queueOverlayRelations(&accumulator.rows, out)
 	}
 	return nil
-}
-
-// overlaySpentByArg is the spender row id an overlay output is written with,
-// NULL while the output is live.
-func overlaySpentByArg(out *overlayOutput) any {
-	if out.spentBy == nil {
-		return nil
-	}
-	return out.spentByID
 }
 
 func (s *Store) insertOverlayUtxos(
@@ -585,12 +590,6 @@ func (s *Store) insertOverlayUtxos(
 			params, err := createUtxoParams(&out.model)
 			if err != nil {
 				return err
-			}
-			params.SpentAtTxID = sql.NullInt64{}
-			if spender := overlaySpentByArg(out); spender != nil {
-				params.SpentAtTxID = sql.NullInt64{
-					Int64: spender.(int64), Valid: true,
-				}
 			}
 			args = append(args, out.id)
 			args = append(args, params.args()...)
@@ -646,53 +645,6 @@ VALUES ` + strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", rows), ", ")
 		}
 	}
 	return nil
-}
-
-// overlayMarkQuery marks spends by primary key. The rows are joined from the
-// VALUES list onto utxo's rowid, so no index on the liveness columns is ever
-// a candidate.
-func overlayMarkQuery(rows int) string {
-	return `-- name: BatchOverlayMarkSpent :exec
-UPDATE utxo SET deleted_slot = v.column2, spent_at_tx_id = v.column3
-FROM (VALUES ` +
-		strings.TrimSuffix(strings.Repeat("(?, ?, ?), ", rows), ", ") + `) AS v
-WHERE utxo.id = v.column1`
-}
-
-func markOverlaySpends(
-	ctx context.Context,
-	db queryer,
-	marks []overlayMark,
-) error {
-	args := make([]any, 0, 3*min(len(marks), overlayMarkChunk))
-	rows := 0
-	flush := func() error {
-		if rows == 0 {
-			return nil
-		}
-		if _, err := db.ExecContext(
-			ctx, overlayMarkQuery(rows), args...,
-		); err != nil {
-			return overlayWriteError("mark batch UTxO spends", err)
-		}
-		args = args[:0]
-		rows = 0
-		return nil
-	}
-	for _, mark := range marks {
-		slot, err := checkedInt64(mark.slot)
-		if err != nil {
-			return err
-		}
-		args = append(args, mark.id, slot, mark.txID)
-		rows++
-		if rows == overlayMarkChunk {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-	}
-	return flush()
 }
 
 // queueOverlayRelations queues out's holdings. An output the batch created

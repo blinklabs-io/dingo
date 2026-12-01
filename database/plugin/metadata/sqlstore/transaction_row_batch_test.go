@@ -361,8 +361,8 @@ func TestAddressTransactionIndexUsesOnlyRequestedOutputFromProducer(t *testing.T
 		_, err := store.writeDB.Exec(`
 INSERT INTO utxo (
     tx_id, output_idx, payment_key, credential_tag, added_slot,
-    deleted_slot, amount, payment_script
-) VALUES (?, ?, ?, 0, 1, 0, '1000000', FALSE)`,
+    amount, payment_script
+) VALUES (?, ?, ?, 0, 1, '1000000', FALSE)`,
 			testutil.TransactionID(t, store.writeDB, producerID), outputIndex, paymentKey,
 		)
 		require.NoError(t, err)
@@ -435,8 +435,8 @@ func TestAddressTransactionIndexPreservesCredentialKindForInvalidInputs(t *testi
 		_, err := store.writeDB.ExecContext(ctx, `
 INSERT INTO utxo (
     tx_id, output_idx, payment_key, payment_script, staking_key,
-    credential_tag, added_slot, deleted_slot, amount
-) VALUES (?, 0, ?, ?, ?, 0, 1, 0, '1000000')`,
+    credential_tag, added_slot, amount
+) VALUES (?, 0, ?, ?, ?, 0, 1, '1000000')`,
 			testutil.TransactionID(t, store.writeDB, output.txHash),
 			payment, output.script, staking,
 		)
@@ -820,12 +820,13 @@ func TestBatchedStakeDeltasCoalesceUntilFlush(t *testing.T) {
 	} {
 		txID := make([]byte, 32)
 		txID[0] = byte(i + 1)
-		_, err := store.writeDB.ExecContext(t.Context(), `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, ?, 1, ?, ?)`,
-			testutil.TransactionID(t, store.writeDB, txID), credential.Key, int64(credential.Tag), row.deletedSlot, row.amount,
+		result, err := store.writeDB.ExecContext(t.Context(), `
+INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES (?, 0, ?, ?, 1, ?)`,
+			testutil.TransactionID(t, store.writeDB, txID), credential.Key, int64(credential.Tag), row.amount,
 		)
 		require.NoError(t, err)
+		seedSpend(t, store.writeDB, result, row.deletedSlot)
 	}
 	_, err := store.writeDB.ExecContext(t.Context(), `
 INSERT INTO reward_live_stake (
@@ -993,11 +994,15 @@ func TestBatchedRowsOfFailedWriteAreNotQueued(t *testing.T) {
 
 	tx, point := apiDetailTx(t, 23)
 	_, err := store.writeDB.ExecContext(context.Background(), `
-INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, spent_at_tx_id, amount)
-VALUES (?, 0, 1, 5, ?, '1')`,
+INSERT INTO utxo (tx_id, output_idx, added_slot, amount)
+VALUES (?, 0, 1, '1')`,
 		testutil.TransactionID(t, store.writeDB, tx.Inputs()[0].Id().Bytes()),
-		int64(999999),
 	)
+	require.NoError(t, err)
+	other := testutil.TransactionID(t, store.writeDB, bytes32(0xc7))
+	_, err = store.writeDB.ExecContext(context.Background(), `
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, ?, 5 FROM utxo`, other)
 	require.NoError(t, err)
 	err = store.SetTransactionBatchedHistorical(
 		tx, point, 0, nil, true, true, acc, nil, 0,

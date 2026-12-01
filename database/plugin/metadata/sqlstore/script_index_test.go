@@ -206,7 +206,7 @@ func TestGetScriptReferenceUtxos(t *testing.T) {
 	// 0x42's holder is spent.
 	_, err := rawDB(t, store, txn).ExecContext(
 		context.Background(),
-		`UPDATE utxo SET deleted_slot = 7 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`,
+		`INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 7 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`,
 		bytes.Repeat([]byte{0x42}, 32),
 	)
 	require.NoError(t, err)
@@ -221,7 +221,7 @@ func TestGetScriptReferenceUtxos(t *testing.T) {
 	require.Equal(t, 1, total)
 
 	_, err = rawDB(t, store, txn).ExecContext(
-		context.Background(), `UPDATE utxo SET deleted_slot = 0`,
+		context.Background(), `DELETE FROM utxo_spend`,
 	)
 	require.NoError(t, err)
 	utxos, err = store.GetScriptReferenceUtxos(script.Hash(), 0, 0, false, txn)

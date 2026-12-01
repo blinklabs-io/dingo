@@ -35,25 +35,68 @@ import (
 // sqliteRefStatements; nothing builds SQL text per call. PostgreSQL and MySQL
 // build the text of the exact length.
 
+// A spend is a row of utxo_spend keyed by the spent output, not a column of
+// the output. An output with no spend row is live. Every statement that reads
+// spend state composes these fragments, so the meaning of "live" and "spent"
+// is stated once.
+const (
+	utxoLiveHead = "NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = "
+
+	// liveUtxo selects the outputs of a statement that names the table
+	// utxo.
+	liveUtxo = utxoLiveHead + "utxo.id)"
+
+	// utxoSpendJoin is the left join that makes s.slot and s.spender_tx_id
+	// readable beside the output; s.utxo_id IS NULL selects the live ones.
+	utxoSpendJoin = " LEFT JOIN utxo_spend s ON s.utxo_id = utxo.id"
+
+	// utxoSpentJoin is the inner join of the spent outputs.
+	utxoSpentJoin = " JOIN utxo_spend s ON s.utxo_id = utxo.id"
+)
+
+// Statements that already join utxo_spend as s (utxoSpendJoin) test liveness
+// on the join instead of probing the spend table a second time.
+const (
+	liveJoined       = "s.utxo_id IS NULL"
+	liveAtSlotJoined = "(s.utxo_id IS NULL OR s.slot > ?)"
+)
+
+// liveAtSlot tests that an output of the table utxo was not yet spent as of a
+// slot: no spend row at or before the slot, which takes one bound argument. A
+// spend after the slot, or none, is live.
+const liveAtSlot = utxoLiveHead + "utxo.id AND s.slot <= ?)"
+
+// liveUtxoOf is liveUtxo over the output id column idColumn, for a statement
+// that aliases the output table or reads the id from a child row such as
+// asset_holding.utxo_id.
+func liveUtxoOf(idColumn string) string {
+	return utxoLiveHead + idColumn + ")"
+}
+
 const (
 	// refEq is the reference predicate of every statement over one output.
 	refEq      = `tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`
 	refEqAlias = `u.tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND u.output_idx = ?`
 
-	utxoRowByHashFrom = ` FROM "transaction" AS t `
-	utxoRowByHashOn   = ` utxo AS u ON u.tx_id = t.id WHERE t.hash IN (`
+	utxoRowByHashFrom  = ` FROM "transaction" AS t `
+	utxoRowByHashOn    = ` utxo AS u ON u.tx_id = t.id`
+	utxoRowByHashSpend = ` LEFT JOIN utxo_spend AS s ON s.utxo_id = u.id`
+	utxoRowByHashWhere = ` WHERE t.hash IN (`
 )
 
 // utxoRowByHashJoin selects the rows of the outputs of the transactions whose
-// hashes follow it. On SQLite the join starts from the transaction hash
-// index; a plain JOIN lets SQLite choose to scan utxo instead, and CROSS JOIN
-// fixes the loop order. PostgreSQL does not accept ON after CROSS JOIN and
-// plans the lookup from the hash index on its own.
+// hashes follow it, with s.slot and s.spender_tx_id for the spent ones. On
+// SQLite the join starts from the transaction hash index; a plain JOIN lets
+// SQLite choose to scan utxo instead, and CROSS JOIN fixes the loop order.
+// PostgreSQL does not accept ON after CROSS JOIN and plans the lookup from
+// the hash index on its own.
 func utxoRowByHashJoin(sqlite bool) string {
+	join := "JOIN"
 	if sqlite {
-		return utxoRowByHashFrom + "CROSS JOIN" + utxoRowByHashOn
+		join = "CROSS JOIN"
 	}
-	return utxoRowByHashFrom + "JOIN" + utxoRowByHashOn
+	return utxoRowByHashFrom + join + utxoRowByHashOn + utxoRowByHashSpend +
+		utxoRowByHashWhere
 }
 
 // utxoSQL holds the statement text of one dialect family for every statement
@@ -63,7 +106,6 @@ type utxoSQL struct {
 	sqlite bool
 
 	getSpendState      string
-	getSpendStateHash  string
 	repairConflicted   string
 	getLiveByRef       string
 	getIncludingSpent  string
@@ -71,11 +113,9 @@ type utxoSQL struct {
 	idByOutput         string
 	amountByOutput     string
 	spendScriptHash    string
-	markDeletedAtSlot  string
 	countByRef         string
 	hydrate            string
 	clearStaleSpend    string
-	syncHoldingsByRef  string
 	insertIgnore       string
 	insertResult       string
 	insertResultIgnore string
@@ -90,21 +130,16 @@ func newUtxoSQL(sqlite bool) *utxoSQL {
 	u := &utxoSQL{
 		sqlite:            sqlite,
 		getSpendState:     getUtxoSpendStateHead + refEq,
-		getSpendStateHash: getUtxoSpendStateHashHead + refEq,
 		repairConflicted:  repairConflictedUtxoHead + refEq + repairConflictedUtxoTail,
-		getLiveByRef:      getLiveUtxoByRefHead + refEq + " AND deleted_slot = 0",
+		getLiveByRef:      getLiveUtxoByRefHead + refEq + " AND s.utxo_id IS NULL",
 		getIncludingSpent: getUtxoIncludingSpentByRefHead + refEq,
 		idByRef:           utxoIDByRefHead + refEq,
 		idByOutput:        utxoIDByOutputHead + refEq,
 		amountByOutput:    utxoAmountByOutputHead + refEq,
 		spendScriptHash:   spendScriptHashHead + refEq,
-		markDeletedAtSlot: markUtxoDeletedAtSlotHead + refEq +
-			markUtxoDeletedAtSlotTail,
-		countByRef: countUtxoByRefHead + refEq,
-		hydrate:    hydrateUtxoHead + refEq,
-		clearStaleSpend: clearStaleUtxoSpendHead + refEq +
-			clearStaleUtxoSpendTail,
-		syncHoldingsByRef: syncAssetHoldingsByRefHead + refEq + ")",
+		countByRef:        countUtxoByRefHead + refEq,
+		hydrate:           hydrateUtxoHead + refEq,
+		clearStaleSpend:   clearStaleUtxoSpendHead + refEq + ")",
 		insertIgnore:      insertUtxoIgnoreConflictStatement,
 		historyTxFilter:   " AND utxo.tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?)",
 	}
@@ -155,16 +190,9 @@ func (u *utxoSQL) bindHashes(args []any, hashes [][]byte, size int) []any {
 // predicate sits between them.
 const (
 	getUtxoSpendStateHead = `-- name: GetUtxoSpendState :one
-SELECT deleted_slot, spent_at_tx_id
-FROM utxo WHERE `
-
-	// getUtxoSpendStateHashHead projects the spender's hash for readers
-	// that report it; the apply path compares transaction ids and uses
-	// getUtxoSpendStateHead.
-	getUtxoSpendStateHashHead = `-- name: GetUtxoSpendStateWithHash :one
-SELECT deleted_slot, spent_at_tx_id, (SELECT spender.hash FROM "transaction" AS spender
-    WHERE spender.id = utxo.spent_at_tx_id)
-FROM utxo WHERE `
+SELECT COALESCE(s.slot, 0), s.spender_tx_id, (SELECT spender.hash FROM "transaction" AS spender
+    WHERE spender.id = s.spender_tx_id)
+FROM utxo` + utxoSpendJoin + ` WHERE `
 
 	// repairConflictedUtxoHead marks the collateral return of a producer
 	// whose output an import stored before the producer was applied; the
@@ -190,9 +218,9 @@ WHERE `
 RETURNING id`
 
 	getLiveUtxoByRefHead = "-- name: GetLiveUtxoByRef :one\nSELECT " +
-		utxoRowColumns + " FROM utxo WHERE "
+		utxoRowColumns + " FROM utxo" + utxoSpendJoin + " WHERE "
 	getUtxoIncludingSpentByRefHead = "-- name: GetUtxoIncludingSpentByRef :one\nSELECT " +
-		utxoRowColumns + " FROM utxo WHERE "
+		utxoRowColumns + " FROM utxo" + utxoSpendJoin + " WHERE "
 
 	utxoIDByRefHead        = "-- name: ResolveUtxoIDByRef :one\nSELECT id FROM utxo WHERE "
 	utxoIDByOutputHead     = "-- name: GetUtxoIDByOutput :one\nSELECT id FROM utxo WHERE "
@@ -201,14 +229,6 @@ RETURNING id`
 	spendScriptHashHead = `-- name: GetSpendScriptHashByOutput :one
 SELECT payment_key, payment_script FROM utxo
 WHERE `
-
-	markUtxoDeletedAtSlotHead = `
-UPDATE utxo
-SET deleted_slot = ?, spent_at_tx_id = ?
-WHERE `
-	markUtxoDeletedAtSlotTail = `
-  AND spent_at_tx_id IS NULL
-  AND (deleted_slot = 0 OR deleted_slot = ?)`
 
 	countUtxoByRefHead = `
 SELECT COUNT(*) FROM utxo WHERE `
@@ -233,21 +253,13 @@ SET added_slot = ?,
 WHERE `
 
 	clearStaleUtxoSpendHead = `-- name: ClearStaleUtxoSpend :execrows
-UPDATE utxo
-SET deleted_slot = 0, spent_at_tx_id = NULL
-WHERE `
-	clearStaleUtxoSpendTail = ` AND deleted_slot > 0`
-
-	syncAssetHoldingsByRefHead = `-- name: SyncAssetHoldingsByRef :exec
-UPDATE asset_holding SET deleted_slot = (
-    SELECT u.deleted_slot FROM utxo AS u WHERE u.id = asset_holding.utxo_id
-)
+DELETE FROM utxo_spend
 WHERE utxo_id = (SELECT id FROM utxo WHERE `
 
 	utxoInsertColumns = `
-    tx_id, output_idx, collateral_return_for_tx_id, spent_at_tx_id,
+    tx_id, output_idx, collateral_return_for_tx_id,
     payment_key, staking_key, credential_tag, datum_hash, amount,
-    payment_script, added_slot, deleted_slot, created_slot,
+    payment_script, added_slot, created_slot,
     created_block_index, cbor_offset`
 
 	// utxoInsertValues are the placeholders of utxoInsertColumns. The
@@ -255,7 +267,7 @@ WHERE utxo_id = (SELECT id FROM utxo WHERE `
 	// has one, so every insert path stores the position the history read
 	// orders by: an output applied with its producer takes the producer's
 	// slot and block index, an imported one added_slot and 0.
-	utxoInsertValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+	utxoInsertValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     COALESCE(
         (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = ?), ?
     ),
@@ -315,15 +327,15 @@ func sizeFor(sizes []int, n int) int {
 // sqliteRefStatements are the SQLite statement texts over lists of
 // references, keyed by size. They are composed once and read-only.
 type sqliteRefStatements struct {
-	stakeConsumedDelta map[int]string
-	stakeRefsByTxIDs   map[int]string
-	deletionRows       map[int]string
-	exactRefs          map[int]string
-	deleteRefs         map[int]string
-	addressInputs      map[int]string
-	edgeInsert         map[string]map[int]string
-	consumeBatch       [2]map[int]string
-	insertBatch        map[int]string
+	spendLookup      map[int]string
+	stakeRefsByTxIDs map[int]string
+	deletionRows     map[int]string
+	exactRefs        map[int]string
+	deleteRefs       map[int]string
+	addressInputs    map[int]string
+	edgeInsert       map[string]map[int]string
+	spendInsert      map[int]string
+	insertBatch      map[int]string
 }
 
 // sqliteRefs is the statement set of SQLite. This is the one place that
@@ -335,21 +347,21 @@ var sqliteRefs = newSQLiteRefStatements()
 
 func newSQLiteRefStatements() *sqliteRefStatements {
 	st := &sqliteRefStatements{
-		stakeConsumedDelta: make(map[int]string),
-		stakeRefsByTxIDs:   make(map[int]string),
-		deletionRows:       make(map[int]string),
-		exactRefs:          make(map[int]string),
-		deleteRefs:         make(map[int]string),
-		addressInputs:      make(map[int]string),
+		spendLookup:      make(map[int]string),
+		stakeRefsByTxIDs: make(map[int]string),
+		deletionRows:     make(map[int]string),
+		exactRefs:        make(map[int]string),
+		deleteRefs:       make(map[int]string),
+		addressInputs:    make(map[int]string),
 		edgeInsert: map[string]map[int]string{
 			utxoCollateralEdgeTable: {},
 			utxoReferenceEdgeTable:  {},
 		},
-		consumeBatch: [2]map[int]string{{}, {}},
-		insertBatch:  make(map[int]string),
+		spendInsert: make(map[int]string),
+		insertBatch: make(map[int]string),
 	}
 	for _, n := range sqliteInListSizes {
-		st.stakeConsumedDelta[n] = utxoStakeConsumedDeltaQuery(n, true)
+		st.spendLookup[n] = utxoSpendLookupQuery(n, true)
 		st.stakeRefsByTxIDs[n] = utxoStakeRefsByTxIDQuery(n, true)
 		st.deletionRows[n] = utxoDeletionRowsQuery(n, false, true)
 	}
@@ -367,19 +379,8 @@ func newSQLiteRefStatements() *sqliteRefStatements {
 			bySize[n] = utxoReferenceInsertBatchQuery(table, n)
 		}
 	}
-	const arm = "SELECT id FROM utxo WHERE " + refEq +
-		" AND deleted_slot = 0 AND spent_at_tx_id IS NULL"
-	for n := 2; n <= utxoSpendBatchSize; n++ {
-		arms := joinN(n, " UNION ALL ", arm)
-		st.consumeBatch[0][n] = "-- name: ConsumeUtxosBatch :many\n" +
-			"UPDATE utxo\nSET deleted_slot = ?, spent_at_tx_id = ?\n" +
-			"WHERE id IN (" + arms + ")\nRETURNING " + utxoConsumedHash +
-			", output_idx"
-		st.consumeBatch[1][n] = "-- name: ConsumeUtxosBatchReturningStake :many\n" +
-			"UPDATE utxo\nSET deleted_slot = ?, spent_at_tx_id = ?\n" +
-			"WHERE id IN (" + arms + ")\n" +
-			"RETURNING " + utxoConsumedHash +
-			", output_idx, credential_tag, staking_key, amount, id"
+	for n := 1; n <= utxoInsertBatchSize; n++ {
+		st.spendInsert[n] = utxoSpendInsertQuery(n)
 	}
 	const row = "(" + utxoInsertValues + ")"
 	for n := 1; n <= utxoInsertBatchSize; n++ {
@@ -392,32 +393,38 @@ func newSQLiteRefStatements() *sqliteRefStatements {
 	return st
 }
 
-// utxoConsumedHash projects the producer's hash of a row a statement
-// returns, so the caller can match returned rows to the references it bound.
-const utxoConsumedHash = `(SELECT p.hash FROM "transaction" AS p WHERE p.id = utxo.tx_id)`
+// utxoSpendInsertQuery is the insert of n spend rows; each takes the spent
+// output's id, the spender's transaction id and the slot.
+func utxoSpendInsertQuery(n int) string {
+	return "-- name: InsertUtxoSpends :exec\n" +
+		"INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) VALUES " +
+		joinN(n, ",", "(?, ?, ?)")
+}
 
 func joinN(n int, sep, item string) string {
 	return strings.TrimSuffix(strings.Repeat(item+sep, n), sep)
 }
 
-// utxoStakeConsumedDeltaQuery is the lookup of the consumed outputs' stake
-// credentials by producer hash. It reads every output of each named
-// transaction and the caller matches (hash, output_idx) in Go, so the lookup
-// stays on the leading column of the unique output index however many
+// utxoSpendLookupQuery is the lookup of the outputs a spend names, with the
+// stake credential and amount their spend removes from the live stake and the
+// spend row, if any, that already covers them. It reads every output of each
+// named transaction and the caller matches (hash, output_idx) in Go, so the
+// lookup stays on the leading column of the unique output index however many
 // references the batch names.
-func utxoStakeConsumedDeltaQuery(n int, sqlite bool) string {
-	return "-- name: GetUtxoStakeConsumedDeltaBatch :many\n" +
-		"SELECT t.hash, u.output_idx, u.credential_tag, u.staking_key, u.amount" +
+func utxoSpendLookupQuery(n int, sqlite bool) string {
+	return "-- name: GetUtxoSpendLookup :many\n" +
+		"SELECT t.hash, u.output_idx, u.id, u.credential_tag, u.staking_key, " +
+		"u.amount, s.spender_tx_id, s.slot" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
 // utxoStakeRefsByTxIDQuery is the lookup of the stake credentials of every
-// output of the transactions named by n hashes. It carries no
-// "deleted_slot = 0" predicate, which would let the planner drive the lookup
-// from a deleted_slot index; the caller filters in Go.
+// output of the transactions named by n hashes. It carries no liveness
+// predicate, which would let the planner drive the lookup from the spend
+// table; the caller filters on the slot, 0 for a live output, in Go.
 func utxoStakeRefsByTxIDQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoStakeRefsByTxIDs :many\n" +
-		"SELECT t.hash, u.output_idx, u.deleted_slot, u.credential_tag, " +
+		"SELECT t.hash, u.output_idx, COALESCE(s.slot, 0), u.credential_tag, " +
 		"u.staking_key" + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
@@ -430,7 +437,7 @@ func utxoDeletionRowsQuery(n int, lockRows, sqlite bool) string {
 		name = "LockUtxoRowsByTxIDs"
 	}
 	query := "-- name: " + name + " :many\n" +
-		"SELECT u.id, t.hash, u.output_idx, u.deleted_slot, " +
+		"SELECT u.id, t.hash, u.output_idx, COALESCE(s.slot, 0), " +
 		"u.credential_tag, u.staking_key" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 	if lockRows {
@@ -450,16 +457,34 @@ func utxoRefsExactQuery(n int) string {
 	) + ")"
 }
 
-// stakeConsumedDelta is the lookup of the consumed outputs' stake
-// credentials by transaction hash, for up to the 400 hashes of one batch.
-func (u *utxoSQL) stakeConsumedDelta(hashes [][]byte) (string, []any) {
+// spendLookup is the lookup of the outputs a spend names by transaction hash,
+// for up to the 400 hashes of one batch.
+func (u *utxoSQL) spendLookup(hashes [][]byte) (string, []any) {
 	if !u.sqlite {
-		return utxoStakeConsumedDeltaQuery(len(hashes), false),
+		return utxoSpendLookupQuery(len(hashes), false),
 			u.bindHashes(make([]any, 0, len(hashes)), hashes, len(hashes))
 	}
 	size := sizeFor(sqliteInListSizes[:], len(hashes))
-	return sqliteRefs.stakeConsumedDelta[size],
+	return sqliteRefs.spendLookup[size],
 		u.bindHashes(make([]any, 0, size), hashes, size)
+}
+
+// spendLookupQuery is the statement text of spendLookup for a list of size
+// hashes.
+func (u *utxoSQL) spendLookupQuery(size int) string {
+	if !u.sqlite {
+		return utxoSpendLookupQuery(size, false)
+	}
+	return sqliteRefs.spendLookup[size]
+}
+
+// spendInsert is the insert of n spend rows, at most utxoInsertBatchSize on
+// SQLite.
+func (u *utxoSQL) spendInsert(n int) string {
+	if !u.sqlite {
+		return utxoSpendInsertQuery(n)
+	}
+	return sqliteRefs.spendInsert[n]
 }
 
 // stakeRefsByTxIDs is the lookup of the stake credentials of every output of
@@ -543,15 +568,6 @@ func (u *utxoSQL) exactRefs(refs []models.UtxoId) (string, []any) {
 		args = append(args, nil, nil)
 	}
 	return sqliteRefs.exactRefs[size], args
-}
-
-// stakeConsumedDeltaQuery is the statement text of stakeConsumedDelta for a
-// list of size hashes.
-func (u *utxoSQL) stakeConsumedDeltaQuery(size int) string {
-	if !u.sqlite {
-		return utxoStakeConsumedDeltaQuery(size, false)
-	}
-	return sqliteRefs.stakeConsumedDelta[size]
 }
 
 // addressInputsQuery is the input-address lookup of size references.

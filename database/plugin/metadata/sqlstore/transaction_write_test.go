@@ -144,8 +144,8 @@ func seedConsumedUtxo(
 ) {
 	t.Helper()
 	_, err := store.writeDB.ExecContext(context.Background(), `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, ?, ?, ?, ?, 0, ?)`,
+INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES (?, ?, ?, ?, ?, ?)`,
 		testutil.TransactionID(t, store.writeDB, fx.consumedTxID),
 		0,
 		fx.ref.Key,
@@ -599,8 +599,8 @@ func TestSetTransactionBatchedInputsReturnConsumedStake(t *testing.T) {
 	require.NoError(t, err)
 	seedConsumedUtxo(t, store, fx)
 	_, err = store.writeDB.ExecContext(ctx, `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, ?, 1, 0, ?)`,
+INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES (?, 0, ?, ?, 1, ?)`,
 		testutil.TransactionID(t, store.writeDB, secondTxID),
 		fx.ref.Key,
 		int64(fx.ref.Tag),
@@ -749,7 +749,8 @@ func TestSetTransactionLeiosClosureSkippedInputAppliesNoDelta(t *testing.T) {
 
 	const otherSpenderID = 999999
 	_, err := store.writeDB.ExecContext(ctx, `
-UPDATE utxo SET deleted_slot = 900, spent_at_tx_id = ?
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, ?, 900 FROM utxo
 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`, otherSpenderID, fx.consumedTxID)
 	require.NoError(t, err)
 

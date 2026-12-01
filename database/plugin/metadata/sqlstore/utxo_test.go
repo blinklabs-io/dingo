@@ -82,6 +82,28 @@ func BenchmarkGetUtxoPreparedStatementCache(b *testing.B) {
 	}
 }
 
+// seedSpend spends the output an insert result names at slot; a zero slot
+// leaves it live.
+func seedSpend(
+	tb testing.TB,
+	db interface {
+		Exec(string, ...any) (sql.Result, error)
+	},
+	result sql.Result,
+	slot int64,
+) {
+	tb.Helper()
+	if slot == 0 {
+		return
+	}
+	id, err := result.LastInsertId()
+	require.NoError(tb, err)
+	_, err = db.Exec(
+		"INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)", id, slot,
+	)
+	require.NoError(tb, err)
+}
+
 func seedUtxoLookupRows(tb testing.TB, store *Store, count int) {
 	tb.Helper()
 	tx, err := store.writeDB.BeginTx(context.Background(), nil)
@@ -92,8 +114,8 @@ func seedUtxoLookupRows(tb testing.TB, store *Store, count int) {
 	ids := testutil.NewTransactionIDs(tb, tx)
 	stmt, err := tx.PrepareContext(
 		context.Background(),
-		"INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, amount) "+
-			"VALUES (?, 0, ?, 0, '1000000')",
+		"INSERT INTO utxo (tx_id, output_idx, added_slot, amount) "+
+			"VALUES (?, 0, ?, '1000000')",
 	)
 	if err != nil {
 		tb.Fatal(err)
@@ -153,7 +175,7 @@ func getUtxoGeneratedOneShot(
 // the same shape described by queryUtxoStakeRefs.
 func legacyGetUtxosByRefsQuery(refs []models.UtxoId) (string, []any) {
 	predicate, args := sqliteOrOfRefs(refs)
-	return "deleted_slot = 0 AND (" + predicate + ")", args
+	return liveUtxo + " AND (" + predicate + ")", args
 }
 
 // legacyGetUtxosByRefsAsOfQuery rebuilds GetUtxosByRefsAsOf's pre-fix
@@ -164,7 +186,7 @@ func legacyGetUtxosByRefsAsOfQuery(
 ) (string, []any) {
 	predicate, idArgs := sqliteOrOfRefs(refs)
 	args := append([]any{sqlSlot, sqlSlot}, idArgs...)
-	return "added_slot <= ? AND (deleted_slot = 0 OR deleted_slot > ?) AND (" +
+	return "added_slot <= ? AND " + liveAtSlot + " AND (" +
 		predicate + ")", args
 }
 
@@ -202,19 +224,7 @@ func TestGetUtxosByRefsUsesTxIDIndex(t *testing.T) {
 			t.Logf("tx_id-IN GetUtxosByRefs plan (n=%d): %s", nTerms, newPlan)
 
 			require.Contains(t, newPlan, "idx_utxo_tx_id_output_idx")
-			require.NotContains(t, newPlan, "idx_utxo_deleted_payment_script")
-			require.NotContains(t, newPlan, "idx_utxo_deleted_staking_amount")
-
-			if nTerms >= 4 {
-				require.Contains(
-					t,
-					legacyPlan,
-					"idx_utxo_deleted",
-					"expected the legacy predicate to fall back to a "+
-						"deleted-slot index past a handful of terms: %s",
-					legacyPlan,
-				)
-			}
+			require.NotContains(t, newPlan, "SCAN u")
 		})
 	}
 }
@@ -301,15 +311,16 @@ func TestGetUtxosByRefsAsOfReturnsSameRows(t *testing.T) {
 	ids := testutil.NewTransactionIDs(t, tx)
 	stmt, err := tx.Prepare(
 		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
-			"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(t, err)
 	for _, r := range rows {
 		id := utxoIDAt(r.i)
 		key := make([]byte, 28)
 		key[0] = byte(r.i)
-		_, err := stmt.Exec(ids.ID(id.Hash), id.Idx, key, 0, r.addedSlot, r.deletedSlot, "1000000")
+		result, err := stmt.Exec(ids.ID(id.Hash), id.Idx, key, 0, r.addedSlot, "1000000")
 		require.NoError(t, err)
+		seedSpend(t, tx, result, r.deletedSlot)
 	}
 	require.NoError(t, stmt.Close())
 	require.NoError(t, tx.Commit())
@@ -354,8 +365,8 @@ func TestGetUtxosByRefsAsOfRejectsOutOfDomainSlot(t *testing.T) {
 	id := utxoIDAt(0)
 	_, err := store.writeDB.Exec(
 		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, "+
-			"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		testutil.TransactionID(t, store.writeDB, id.Hash), id.Idx, make([]byte, 28), 0, 100, 0, "1000000",
+			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
+		testutil.TransactionID(t, store.writeDB, id.Hash), id.Idx, make([]byte, 28), 0, 100, "1000000",
 	)
 	require.NoError(t, err)
 	refs := []models.UtxoId{id}
@@ -453,21 +464,9 @@ func BenchmarkGetUtxosByRefs(b *testing.B) {
 	}
 }
 
-func legacyMarkUtxosDeletedAtSlotQuery(
-	ids []models.UtxoId,
-	slot int64,
-) (string, []any) {
-	predicate, idArgs := sqliteOrOfRefs(ids)
-	args := append([]any{slot}, idArgs...)
-	return "UPDATE utxo SET deleted_slot = ? WHERE deleted_slot = 0 AND (" +
-		predicate + ")", args
-}
-
 // TestMarkUtxosDeletedAtSlotUsesTxIDIndex pins the lookup plan before the
-// method updates the selected primary keys. The former OR-of-pairs update
-// prefers a deleted_slot index after a few terms, which turns a bounded
-// batch into a scan of nearly every live UTxO. Selecting by tx_id and
-// filtering output indexes in Go keeps the lookup on the output index.
+// method records the spends of the selected primary keys. Selecting by tx_id
+// and filtering output indexes in Go keeps the lookup on the output index.
 func TestMarkUtxosDeletedAtSlotUsesTxIDIndex(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
@@ -481,36 +480,13 @@ func TestMarkUtxosDeletedAtSlotUsesTxIDIndex(t *testing.T) {
 				ids[i] = utxoIDAt(i * 7)
 			}
 
-			legacyQuery, legacyArgs := legacyMarkUtxosDeletedAtSlotQuery(
-				ids,
-				1,
-			)
-			legacyPlan := queryPlan(
-				t,
-				store.writeDB,
-				legacyQuery,
-				legacyArgs...,
-			)
-			t.Logf("legacy MarkUtxosDeletedAtSlot plan (n=%d): %s", nTerms, legacyPlan)
-
 			txIDs, _ := distinctUtxoTxIDs(ids)
 			query, args := sqliteUtxoSQL.deletionRows(txIDs, false)
 			newPlan := queryPlan(t, store.writeDB, query, args...)
 			t.Logf("tx_id-IN mark lookup plan (n=%d): %s", nTerms, newPlan)
 
 			require.Contains(t, newPlan, "idx_utxo_tx_id_output_idx")
-			require.NotContains(t, newPlan, "idx_utxo_deleted_payment_script")
-			require.NotContains(t, newPlan, "idx_utxo_deleted_staking_amount")
-
-			if nTerms >= 4 {
-				require.Contains(
-					t,
-					legacyPlan,
-					"idx_utxo_deleted",
-					"expected the legacy update to fall back to a deleted-slot index: %s",
-					legacyPlan,
-				)
-			}
+			require.NotContains(t, newPlan, "SCAN u")
 		})
 	}
 }
@@ -546,18 +522,18 @@ func TestMarkUtxosDeletedAtSlotUpdatesOnlyRequestedLiveRows(t *testing.T) {
 		{txID: []byte("transaction-c"), outputIdx: 0, deletedSlot: 9},
 	}
 	for i, row := range rows {
-		_, err := store.writeDB.Exec(
+		result, err := store.writeDB.Exec(
 			"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, "+
-				"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 			testutil.TransactionID(t, store.writeDB, row.txID),
 			row.outputIdx,
 			[]byte{byte(i + 1)},
 			0,
 			1,
-			row.deletedSlot,
 			"1000000",
 		)
 		require.NoError(t, err)
+		seedSpend(t, store.writeDB, result, row.deletedSlot)
 	}
 
 	require.NoError(t, store.MarkUtxosDeletedAtSlot(
@@ -575,81 +551,12 @@ func TestMarkUtxosDeletedAtSlotUpdatesOnlyRequestedLiveRows(t *testing.T) {
 	for i, row := range rows {
 		var got int64
 		require.NoError(t, store.writeDB.QueryRow(
-			"SELECT deleted_slot FROM utxo WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
+			"SELECT COALESCE((SELECT slot FROM utxo_spend WHERE utxo_id = utxo.id), 0) FROM utxo WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
 			row.txID,
 			row.outputIdx,
 		).Scan(&got))
 		require.Equal(t, want[i], got)
 	}
-}
-
-// TestMarkUtxosDeletedAtSlotUpdatePlansOnPrimaryKey pins the plan of the
-// statement MarkUtxosDeletedAtSlot actually executes -- markUtxosDeletedQuery
-// builds the only UPDATE in that method -- rather than only the lookup that
-// precedes it.
-//
-// The lookup fix alone left the update carrying "deleted_slot = 0", and with
-// no sqlite_stat1 SQLite drives that form from
-// idx_utxo_deleted_payment_script (deleted_slot=?) from two terms upwards,
-// evaluating "id IN (...)" against every live row. That is
-// whole-table pass moved from the first statement to the second. Statistics
-// hide it, so this test must not run ANALYZE.
-func TestMarkUtxosDeletedAtSlotUpdatePlansOnPrimaryKey(t *testing.T) {
-	skipPlanTestUnderRace(t)
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	seedStakeRefLookupUtxos(t, store, 2_000, 256)
-
-	for _, nRows := range []int{1, 2, 4, 64, 400, 998} {
-		t.Run(fmt.Sprintf("rows=%d", nRows), func(t *testing.T) {
-			rowIDs := make([]int64, nRows)
-			for i := range rowIDs {
-				rowIDs[i] = int64(i + 1)
-			}
-
-			query, args := markUtxosDeletedQuery(rowIDs, 1, false)
-			plan := queryPlan(t, store.writeDB, query, args...)
-			require.Contains(
-				t, plan, "INTEGER PRIMARY KEY",
-				"the update must resolve rows by primary key: %s", plan,
-			)
-			require.NotContains(t, plan, "idx_utxo_deleted")
-
-			// Control: the guarded form this replaced, planned on the same
-			// statistics-free database.
-			guardedArgs := make([]any, 0, len(args))
-			guardedArgs = append(guardedArgs, args...)
-			guardedPlan := queryPlan(
-				t,
-				store.writeDB,
-				strings.Replace(
-					query,
-					"WHERE id IN (",
-					"WHERE deleted_slot = 0 AND id IN (",
-					1,
-				),
-				guardedArgs...,
-			)
-			if nRows >= 2 {
-				require.Contains(
-					t, guardedPlan, "idx_utxo_deleted",
-					"expected the guarded update to fall back to a "+
-						"deleted-slot index: %s", guardedPlan,
-				)
-			}
-		})
-	}
-}
-
-func TestMarkUtxosDeletedQueryRetainsLivenessGuardForConcurrentWriters(t *testing.T) {
-	t.Parallel()
-	query, args := markUtxosDeletedQuery([]int64{1, 2}, 10, true)
-	require.Equal(
-		t,
-		"UPDATE utxo SET deleted_slot = ? WHERE deleted_slot = 0 AND id IN (?,?)",
-		query,
-	)
-	require.Equal(t, []any{int64(10), int64(1), int64(2)}, args)
 }
 
 // The DISTINCT-bearing statements this package used to run in the rollback
@@ -660,7 +567,7 @@ const (
 	legacyDistinctAddedAfterSlotQuery = "SELECT DISTINCT credential_tag, " +
 		"staking_key FROM utxo WHERE added_slot > ?"
 	legacyDistinctDeletedAfterSlotQuery = "SELECT DISTINCT credential_tag, " +
-		"staking_key FROM utxo WHERE deleted_slot > ?"
+		"staking_key FROM utxo" + utxoSpentJoin + " WHERE s.slot > ?"
 )
 
 // newMigratedSQLiteStore opens a SQLite store carrying the real migrated
@@ -718,7 +625,7 @@ func seedRollbackUtxos(
 	ids := testutil.NewTransactionIDs(tb, tx)
 	stmt, err := tx.Prepare(
 		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
-			"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
 	for i := range n {
@@ -746,16 +653,16 @@ func seedRollbackUtxos(
 			// A settled spend, well below the rollback point.
 			deletedSlot = addedSlot + 1
 		}
-		_, err := stmt.Exec(
+		result, err := stmt.Exec(
 			ids.ID(txID),
 			i%4,
 			key,
 			int64(cred%2),
 			addedSlot,
-			deletedSlot,
 			"1000000",
 		)
 		require.NoError(tb, err)
+		seedSpend(tb, tx, result, deletedSlot)
 	}
 	require.NoError(tb, stmt.Close())
 	require.NoError(tb, tx.Commit())
@@ -843,10 +750,10 @@ func TestRollbackStakeRefQueriesUseSlotIndexes(t *testing.T) {
 					wantSearch:  "idx_utxo_added_slot (added_slot>?)",
 				},
 				{
-					name:        "deleted_slot",
+					name:        "spend_slot",
 					query:       utxoStakeRefsDeletedAfterSlotQuery,
 					legacyQuery: legacyDistinctDeletedAfterSlotQuery,
-					wantSearch:  "(deleted_slot>?)",
+					wantSearch:  "idx_utxo_spend_slot (slot>?)",
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -939,20 +846,20 @@ func TestRollbackStakeRefsDedupeMatchesSQLDistinct(t *testing.T) {
 	ids := testutil.NewTransactionIDs(t, tx)
 	stmt, err := tx.Prepare(
 		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
-			"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(t, err)
 	for i, row := range rows {
-		_, err := stmt.Exec(
+		result, err := stmt.Exec(
 			ids.ID([]byte{byte(i)}),
 			0,
 			row.stakingKey,
 			row.credentialTag,
 			row.addedSlot,
-			row.deletedSlot,
 			"1000000",
 		)
 		require.NoError(t, err)
+		seedSpend(t, tx, result, row.deletedSlot)
 	}
 	require.NoError(t, stmt.Close())
 	require.NoError(t, tx.Commit())
@@ -1315,7 +1222,7 @@ func legacyUtxoStakeRefsQuery(
 	query := "SELECT DISTINCT credential_tag, staking_key FROM utxo WHERE (" +
 		predicate + ")"
 	if liveOnly {
-		query += " AND deleted_slot = 0"
+		query += " AND " + liveUtxo
 	}
 	return query, args
 }
@@ -1349,7 +1256,7 @@ func seedStakeRefLookupUtxos(
 	ids := testutil.NewTransactionIDs(tb, tx)
 	stmt, err := tx.Prepare(
 		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
-			"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
 	for i := range n {
@@ -1369,16 +1276,16 @@ func seedStakeRefLookupUtxos(
 			// rows to exclude.
 			deletedSlot = int64(i + 1)
 		}
-		_, err := stmt.Exec(
+		result, err := stmt.Exec(
 			ids.ID(txID),
 			i%4,
 			key,
 			int64(cred%2),
 			int64(i),
-			deletedSlot,
 			"1000000",
 		)
 		require.NoError(tb, err)
+		seedSpend(tb, tx, result, deletedSlot)
 	}
 	require.NoError(tb, stmt.Close())
 	require.NoError(tb, tx.Commit())
@@ -1398,19 +1305,12 @@ func utxoIDAt(i int) models.UtxoId {
 // per-batch lookup queryUtxoStakeRefs runs from DeleteUtxos (liveOnly) and
 // the per-transaction write path (transaction_write.go, not liveOnly).
 //
-// The old OR-of-(tx_id = ? AND output_idx = ?) form abandons the unique
-// output index once liveOnly's "deleted_slot = 0" gives the
-// planner a falsely attractive alternative: idx_utxo_deleted_staking_amount
-// matches nearly every live row, so past a handful of OR terms SQLite drives
-// off that index instead and visits the whole table. The
-// tx_id-IN form this test also exercises stays on the output index
-// regardless of term count, because a plain IN list has no such competing
-// index to be lured by.
+// The tx_id-IN form stays on the output index regardless of term count,
+// because a plain IN list has no competing index to be lured by.
 func TestQueryUtxoStakeRefsUsesTxIDIndex(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
-	useFullSpentStakingIndex(t, store)
 	seedStakeRefLookupUtxos(t, store, 2_000, 256)
 
 	for _, nTerms := range []int{2, 4, 8, 64, 400} {
@@ -1443,32 +1343,8 @@ func TestQueryUtxoStakeRefsUsesTxIDIndex(t *testing.T) {
 					"index: %s",
 				newPlan,
 			)
-			require.NotContains(
-				t,
-				newPlan,
-				"idx_utxo_deleted_staking_amount",
-				"tx_id-IN lookup must not fall back to the deleted-slot "+
-					"index: %s",
-				newPlan,
-			)
-
-			if nTerms >= 4 {
-				// This assertion documents the defect the fix avoids: at
-				// >=4 OR terms, the legacy statement is expected to abandon
-				// the index. If a future SQLite/modernc.org upgrade changes
-				// this planner behavior, this sub-test -- not the fix
-				// above -- is the one to revisit.
-				require.Contains(
-					t,
-					legacyPlan,
-					"idx_utxo_deleted_staking_amount",
-					"expected the legacy OR-predicate to fall back to the "+
-						"deleted-slot index past a handful of terms "+
-						"(if this fails, the planner defect issue #4067 "+
-						"describes may no longer reproduce): %s",
-					legacyPlan,
-				)
-			}
+			require.NotContains(t, newPlan, "SCAN u",
+				"tx_id-IN lookup must not scan: %s", newPlan)
 		})
 	}
 }
@@ -2242,11 +2118,10 @@ func TestMergeStakeCredentialDeltasSumsPerCredential(t *testing.T) {
 	)
 }
 
-// TestQueryUtxoStakeConsumedDeltasNegatesAmounts proves
-// queryUtxoStakeConsumedDeltas reports the exact negative delta for each
-// spent input's credential, grouping and summing when several consumed
-// inputs share a credential.
-func TestQueryUtxoStakeConsumedDeltasNegatesAmounts(t *testing.T) {
+// TestSpendUtxosReturnsNegativeStakeDeltas proves spendUtxos reports the exact
+// negative delta for each spent input's credential, one per input, and records
+// a spend row for each.
+func TestSpendUtxosReturnsNegativeStakeDeltas(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	ctx := context.Background()
@@ -2261,16 +2136,26 @@ func TestQueryUtxoStakeConsumedDeltasNegatesAmounts(t *testing.T) {
 		{Hash: utxoTxIDForGroup(0, 1), Idx: 0},
 		{Hash: utxoTxIDForGroup(1, 0), Idx: 0},
 	}
-	deltas, err := store.queryUtxoStakeConsumedDeltas(ctx, store.writeDB, ids)
+	spender := testutil.TransactionID(t, store.writeDB, []byte("spender"))
+	spent, skipped, err := store.spendUtxos(
+		ctx, store.writeDB, ids, 77, spender, false,
+	)
 	require.NoError(t, err)
+	require.Empty(t, skipped)
 
-	byKey := make(map[string]int64, len(deltas))
-	for _, d := range deltas {
-		byKey[d.ref.MapKey()] = d.delta
+	byKey := make(map[string]int64, len(spent))
+	for _, d := range spent {
+		byKey[d.ref.MapKey()] += d.delta
 	}
 	require.Equal(t, int64(-10_000_000), byKey[refA.MapKey()])
 	require.Equal(t, int64(-9_000_000), byKey[refB.MapKey()])
-	require.Len(t, deltas, 2)
+	require.Len(t, spent, 3)
+	var rows int
+	require.NoError(t, store.writeDB.QueryRow(
+		"SELECT COUNT(*) FROM utxo_spend WHERE slot = 77 AND spender_tx_id = ?",
+		spender,
+	).Scan(&rows))
+	require.Equal(t, 3, rows)
 }
 
 // utxoTxIDForGroup reproduces seedCredentialUtxos' tx_id derivation from
@@ -2300,7 +2185,7 @@ func TestExactAddressOrderingUsesPaymentIndex(t *testing.T) {
 	require.NoError(t, err)
 	pattern, err := models.ExactUtxoAddressPattern(address)
 	require.NoError(t, err)
-	_, predicate, args, err := utxoOrderingClauses(
+	from, predicate, args, err := utxoOrderingClauses(
 		&models.UtxoWithOrderingQuery{
 			AddressPatterns: []models.UtxoAddressPattern{pattern},
 		},
@@ -2310,10 +2195,9 @@ func TestExactAddressOrderingUsesPaymentIndex(t *testing.T) {
 	plan := queryPlan(
 		t,
 		store.writeDB,
-		"SELECT utxo.id FROM utxo WHERE "+predicate,
+		"SELECT utxo.id FROM "+from+" WHERE "+predicate,
 		args...)
 	require.Contains(t, plan, "idx_utxo_payment_key")
-	require.NotContains(t, plan, "idx_utxo_deleted_payment_script")
 	require.NotContains(t, plan, "SCAN utxo")
 }
 
@@ -2430,9 +2314,9 @@ func TestUtxosByExactRefsLoadsOnlyRequestedOutputs(t *testing.T) {
 	otherTx := bytes.Repeat([]byte{0xCD}, 32)
 	insert := func(tx []byte, idx int) {
 		_, err := store.writeDB.Exec(
-			"INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, "+
-				"amount) VALUES (?, ?, ?, ?, ?)",
-			testutil.TransactionID(t, store.writeDB, tx), idx, 1, 0, "1",
+			"INSERT INTO utxo (tx_id, output_idx, added_slot, "+
+				"amount) VALUES (?, ?, ?, ?)",
+			testutil.TransactionID(t, store.writeDB, tx), idx, 1, "1",
 		)
 		require.NoError(t, err)
 	}

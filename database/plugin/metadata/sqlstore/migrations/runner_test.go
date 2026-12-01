@@ -1246,3 +1246,21 @@ FROM (SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name)`).Scan(
 		})
 	}
 }
+
+func TestParseMySQLDropForeignKeyStatement(t *testing.T) {
+	t.Parallel()
+	table, name, ok := parseMySQLDropForeignKeyStatement(
+		"ALTER TABLE `utxo` DROP FOREIGN KEY `fk_utxo_spent_at_tx`;",
+	)
+	require.True(t, ok)
+	require.Equal(t, "utxo", table)
+	require.Equal(t, "fk_utxo_spent_at_tx", name)
+	for _, statement := range []string{
+		"ALTER TABLE `utxo` DROP COLUMN `spent_at_tx_id`",
+		"ALTER TABLE `utxo` DROP FOREIGN KEY",
+		"DROP INDEX `idx_utxo_spent_at_tx_id` ON `utxo`",
+	} {
+		_, _, ok := parseMySQLDropForeignKeyStatement(statement)
+		require.False(t, ok, statement)
+	}
+}

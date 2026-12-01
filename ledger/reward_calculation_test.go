@@ -8185,8 +8185,8 @@ VALUES (?, ?, 0, ?, ?, ?, 1, 1, 1, ?)`)
 	txStmt := prepare(`INSERT INTO "transaction" (hash) VALUES (?)`)
 	utxoStmt := prepare(`
 INSERT INTO utxo (tx_id, output_idx, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, payment_script)
-VALUES (?, ?, ?, ?, 0, 1, 0, ?, 0)`)
+    added_slot, amount, payment_script)
+VALUES (?, ?, ?, ?, 0, 1, ?, 0)`)
 	stakeInputStmt := prepare(`
 INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch,
     credential_tag, stake, owner, registered, captured_slot, boundary_slot)

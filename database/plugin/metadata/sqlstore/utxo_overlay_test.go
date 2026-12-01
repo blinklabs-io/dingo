@@ -141,7 +141,8 @@ func TestReadsOverlayTables(t *testing.T) {
 	t.Parallel()
 	for query, want := range map[string]bool{
 		"SELECT amount FROM utxo WHERE id = ?":                     true,
-		`UPDATE "utxo" SET deleted_slot = 1`:                       true,
+		`UPDATE "utxo" SET amount = 1`:                             true,
+		"INSERT INTO utxo_spend (utxo_id) VALUES (?)":              true,
 		"SELECT * FROM utxo_pointer":                               true,
 		"SELECT utxo_stake FROM reward_live_stake":                 true,
 		"SELECT * FROM utxo_address WHERE utxo_id = ?":             false,
@@ -156,10 +157,11 @@ func TestReadsOverlayTables(t *testing.T) {
 
 // TestBatchUtxoOverlayStatementPlans pins the plans of the overlay's bulk
 // statements against a skewed utxo table: the prefetch probes
-// the output indexes once per key, the spend mark finds rows by primary key,
-// and the live-stake prefetches probe the unique credential indexes of
-// reward_live_stake and account. No plan may use a deleted_slot
-// index or scan utxo, with no statistics or with statistics.
+// the output indexes once per key and finds each spend row by primary key,
+// the spend lookup does the same by transaction hash, and the live-stake
+// prefetches probe the unique credential indexes of reward_live_stake and
+// account. No plan may scan utxo or the spend table, with no statistics or
+// with statistics.
 func TestBatchUtxoOverlayStatementPlans(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	// Not t.Parallel: the stages rewrite this store's statistics and
@@ -172,11 +174,9 @@ func TestBatchUtxoOverlayStatementPlans(t *testing.T) {
 	defer func() { require.NoError(t, conn.Close()) }()
 	const keys = 5
 	prefetchArgs := make([]any, 0, 2*keys)
-	markArgs := make([]any, 0, 3*keys)
 	stakeArgs := make([]any, 0, 2*keys)
 	for i := range keys {
 		prefetchArgs = append(prefetchArgs, skewedUtxoTxID(i*7), i%4)
-		markArgs = append(markArgs, int64(i+1), int64(9), make([]byte, 32))
 		stakeArgs = append(stakeArgs, 0, skewedUtxoTxID(i)[:28])
 	}
 
@@ -197,26 +197,16 @@ func TestBatchUtxoOverlayStatementPlans(t *testing.T) {
 	}
 	for _, stage := range stages {
 		stage.setup()
-		for _, returnStake := range []bool{false, true} {
-			args := []any{int64(1), int64(1)}
-			for i := range keys {
-				args = sqliteUtxoSQL.bindRef(args, skewedUtxoTxID(i*7), i%4)
-			}
-			spend := connQueryPlan(
-				t, conn, consumeUtxosBatchQuery(keys, returnStake), args...,
-			)
-			require.NotContains(
-				t,
-				spend,
-				"idx_utxo_deleted",
-				stage.name+": "+spend,
-			)
-			require.NotContains(t, spend, "SCAN utxo", stage.name+": "+spend)
-			require.Equal(t, keys, strings.Count(
-				spend,
-				"USING INDEX idx_utxo_tx_id_output_idx (tx_id=? AND output_idx=?)",
-			), stage.name+": "+spend)
+		hashes := make([][]byte, keys)
+		for i := range keys {
+			hashes[i] = skewedUtxoTxID(i * 7)
 		}
+		lookupQuery, lookupArgs := sqliteUtxoSQL.spendLookup(hashes)
+		spend := connQueryPlan(t, conn, lookupQuery, lookupArgs...)
+		require.Contains(t, spend,
+			"SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
+			stage.name+": "+spend)
+		require.NotContains(t, spend, "SCAN", stage.name+": "+spend)
 		prefetch := connQueryPlan(
 			t, conn, overlayPrefetchQuery(keys),
 			slices.Clone(prefetchArgs)...,
@@ -228,9 +218,6 @@ func TestBatchUtxoOverlayStatementPlans(t *testing.T) {
 			"SEARCH u USING INDEX idx_utxo_tx_id_output_idx (tx_id=? AND output_idx=?)",
 			stage.name+": "+prefetch)
 		require.NotContains(t, prefetch, "SCAN u", stage.name+": "+prefetch)
-		mark := connQueryPlan(t, conn, overlayMarkQuery(keys), markArgs...)
-		require.Contains(t, mark, "USING INTEGER PRIMARY KEY (rowid=?)",
-			stage.name+": "+mark)
 		stakeRows := connQueryPlan(
 			t, conn, overlayStakeRowsQuery(keys), stakeArgs...,
 		)
@@ -246,12 +233,10 @@ func TestBatchUtxoOverlayStatementPlans(t *testing.T) {
 				"(credential_tag=? AND staking_key=?)",
 			stage.name+": "+stakeAccounts)
 		for name, plan := range map[string]string{
-			"prefetch": prefetch, "mark": mark,
+			"prefetch": prefetch, "spend": spend,
 			"stake_rows": stakeRows, "stake_accounts": stakeAccounts,
 		} {
 			t.Logf("%s/%s:\n%s", stage.name, name, plan)
-			require.NotContains(t, plan, "deleted",
-				stage.name+"/"+name+": "+plan)
 			require.NotContains(t, plan, "SCAN utxo",
 				stage.name+"/"+name+": "+plan)
 			require.NotContains(t, plan, "SCAN u ",

@@ -16,7 +16,6 @@ package sqlstore
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -30,11 +29,11 @@ import (
 // any spend exists, the shape a ledger-state import leaves behind.
 const importedUtxoRows = 2000
 
-// newImportStatsStore returns a store whose utxo statistics were taken over
-// a never-spent UTxO set and are now stale: every spent_at_tx_id was NULL at
-// ANALYZE, so idx_utxo_spent_at_tx_id is recorded as a single value covering
-// the whole table, and the spends added afterwards do not grow the table
-// enough for the incremental refresh to revisit it. The fixture writes that
+// newImportStatsStore returns a store whose spend statistics were taken over
+// a spend table in which one spender covers every row and are now stale:
+// idx_utxo_spend_spender_tx_id is recorded as a single value covering the
+// whole table, and the spends added afterwards do not grow the table enough
+// for the incremental refresh to revisit it. The fixture writes that
 // statistic itself rather than relying on ANALYZE to produce it, so the test
 // keeps exercising the worst case if the index stops analyzing that way.
 func newImportStatsStore(t *testing.T, spenders int) (*Store, []int64) {
@@ -57,12 +56,15 @@ WITH RECURSIVE n(i) AS (
 )
 INSERT INTO utxo
     (tx_id, output_idx, credential_tag, staking_key,
-     added_slot, deleted_slot, amount)
-SELECT i, 0, i %% 2, randomblob(28), 1, 0, '1' FROM n`,
+     added_slot, amount)
+SELECT i, 0, i %% 2, randomblob(28), 1, '1' FROM n`,
 		importedUtxoRows))
+	exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, 1, 1 FROM utxo`)
 	exec("ANALYZE")
+	exec(`DELETE FROM utxo_spend`)
 	exec(
-		`UPDATE sqlite_stat1 SET stat = ? WHERE idx = 'idx_utxo_spent_at_tx_id'`,
+		`UPDATE sqlite_stat1 SET stat = ? WHERE idx = 'idx_utxo_spend_spender_tx_id'`,
 		fmt.Sprintf("%d %d", importedUtxoRows, importedUtxoRows),
 	)
 
@@ -73,23 +75,24 @@ SELECT i, 0, i %% 2, randomblob(28), 1, 0, '1' FROM n`,
 			testutil.AppliedTransaction{Hash: hash, Slot: 10})
 		ids = append(ids, id)
 		exec(
-			`UPDATE utxo SET spent_at_tx_id = ?, deleted_slot = 10 WHERE id = ?`,
-			id,
+			`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, ?, 10)`,
 			i+1,
+			id,
 		)
 	}
 	require.NoError(t, store.refreshReadPool(context.Background()))
 
 	var stat string
 	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_utxo_spent_at_tx_id'`,
+		`SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_utxo_spend_spender_tx_id'`,
 	).Scan(&stat))
 	want := fmt.Sprintf("%d %d", importedUtxoRows, importedUtxoRows)
 	require.Equal(
 		t,
 		want,
 		stat,
-		"idx_utxo_spent_at_tx_id statistics must describe the never-spent import",
+		"idx_utxo_spend_spender_tx_id statistics must describe the single-spender table",
 	)
 	return store, ids
 }
@@ -117,12 +120,11 @@ func explainQueryPlan(
 	return strings.Join(details, "\n")
 }
 
-// A rollback whose chunk holds a single transaction hash planned this lookup
-// as a pass over every utxo row: with spent_at_tx_id recorded as one value,
-// SQLite walked idx_utxo_staking_deleted_amount in credential order to satisfy
-// the DISTINCT, testing each row's spent_at_tx_id. On a mainnet-sized table
-// that held the ledger write lock for tens of seconds per rollback. The lookup
-// must search the spender index whatever the statistics say.
+// A rollback whose chunk holds a single transaction hash could plan this
+// lookup as a pass over every spend row when the spender column is recorded as
+// one value. On a mainnet-sized table that holds the ledger write lock for
+// tens of seconds per rollback. The lookup must search the spender index
+// whatever the statistics say.
 func TestRollbackSpentStakeRefsQuerySearchesSpenderIndex(t *testing.T) {
 	t.Parallel()
 	store, ids := newImportStatsStore(t, 3)
@@ -135,9 +137,9 @@ func TestRollbackSpentStakeRefsQuerySearchesSpenderIndex(t *testing.T) {
 			args[i] = ids[i]
 		}
 		plan := explainQueryPlan(t, store, query, args...)
-		require.NotContains(t, plan, "SCAN utxo",
-			"%d spender(s) must not scan utxo, plan:\n%s", n, plan)
-		require.Contains(t, plan, "idx_utxo_spent_at_tx_id",
+		require.NotContains(t, plan, "SCAN",
+			"%d spender(s) must not scan, plan:\n%s", n, plan)
+		require.Contains(t, plan, "idx_utxo_spend_spender_tx_id",
 			"%d spender(s) must search the spender index, plan:\n%s", n, plan)
 	}
 }
@@ -146,8 +148,9 @@ func TestRollbackSpentStakeRefsQuerySearchesSpenderIndex(t *testing.T) {
 // lookup used before it named the spender index and moved DISTINCT into Go.
 func legacyDistinctSpentStakeRefsQuery(n int) string {
 	return `
-SELECT DISTINCT credential_tag, staking_key FROM utxo
-WHERE spent_at_tx_id IN (` + bindPlaceholders(n) + `)`
+SELECT DISTINCT utxo.credential_tag, utxo.staking_key FROM utxo` +
+		utxoSpentJoin + `
+WHERE s.spender_tx_id IN (` + bindPlaceholders(n) + `)`
 }
 
 // The rewritten lookup, deduplicated in Go, must return exactly the
@@ -183,15 +186,22 @@ func TestRollbackSpentStakeRefsMatchLegacyDistinct(t *testing.T) {
 		{nil, 0, keyB},   // unspent
 	}
 	for i, row := range rows {
-		_, err := store.writeDB.Exec(
+		result, err := store.writeDB.Exec(
 			`INSERT INTO utxo
-    (tx_id, output_idx, credential_tag, staking_key, spent_at_tx_id,
-     added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, ?, ?, 1, 0, '1')`,
+    (tx_id, output_idx, credential_tag, staking_key, added_slot, amount)
+VALUES (?, 0, ?, ?, 1, '1')`,
 			testutil.TransactionID(t, store.writeDB, []byte{byte(i)}),
-			row.tag, row.key, row.spender,
+			row.tag, row.key,
 		)
 		require.NoError(t, err)
+		if row.spender != nil {
+			utxoID, err := result.LastInsertId()
+			require.NoError(t, err)
+			_, err = store.writeDB.Exec(
+				`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, ?, 0)`, utxoID, row.spender)
+			require.NoError(t, err)
+		}
 	}
 
 	ctx := context.Background()
@@ -251,14 +261,19 @@ func TestDeleteTransactionsAfterSlotRefreshesEachCredentialOnce(t *testing.T) {
 			Hash: []byte(fmt.Sprintf("%032d", 1)), Slot: 10,
 		})
 	for i, key := range [][]byte{keyA, keyA, keyB} {
-		_, err := store.writeDB.Exec(
+		result, err := store.writeDB.Exec(
 			`INSERT INTO utxo
-    (tx_id, output_idx, credential_tag, staking_key, spent_at_tx_id,
-     added_slot, deleted_slot, amount)
-VALUES (?, 0, 0, ?, ?, 1, 10, '1')`,
+    (tx_id, output_idx, credential_tag, staking_key, added_slot, amount)
+VALUES (?, 0, 0, ?, 1, '1')`,
 			testutil.TransactionID(t, store.writeDB, []byte{byte(i)}),
-			key, spender,
+			key,
 		)
+		require.NoError(t, err)
+		utxoID, err := result.LastInsertId()
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(
+			`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, ?, 10)`, utxoID, spender)
 		require.NoError(t, err)
 	}
 
@@ -272,7 +287,7 @@ VALUES (?, 0, 0, ?, ?, 1, 10, '1')`,
 	)
 }
 
-// "transaction".id is AUTOINCREMENT so that utxo.tx_id, spent_at_tx_id and the
+// "transaction".id is AUTOINCREMENT so that utxo.tx_id, spender_tx_id and the
 // edge tables, which name a transaction by id, cannot come to name a
 // different transaction after a rollback deletes its row. A rolled-back
 // transaction applied again takes a new id, and the output it spent is
@@ -291,19 +306,25 @@ func TestRollbackAndReapplyNeverReusesTransactionID(t *testing.T) {
 		return id
 	}
 	first := insert()
-	_, err := store.writeDB.Exec(
-		`INSERT INTO utxo (tx_id, output_idx, spent_at_tx_id, added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, 1, 10, '1')`,
-		testutil.TransactionID(t, store.writeDB, bytes32(0x44)), first,
+	result, err := store.writeDB.Exec(
+		`INSERT INTO utxo (tx_id, output_idx, added_slot, amount)
+VALUES (?, 0, 1, '1')`,
+		testutil.TransactionID(t, store.writeDB, bytes32(0x44)),
 	)
+	require.NoError(t, err)
+	utxoID, err := result.LastInsertId()
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, ?, 10)`, utxoID, first)
 	require.NoError(t, err)
 
 	require.NoError(t, store.DeleteTransactionsAfterSlot(5, nil))
 	second := insert()
 	require.Greater(t, second, first, "a deleted transaction id must not be reused")
 
-	var spentBy sql.NullInt64
+	var spends int
 	require.NoError(t, store.writeDB.QueryRow(
-		"SELECT spent_at_tx_id FROM utxo").Scan(&spentBy))
-	require.False(t, spentBy.Valid, "rollback must unspend the output")
+		"SELECT COUNT(*) FROM utxo_spend").Scan(&spends))
+	require.Zero(t, spends, "rollback must unspend the output")
 }

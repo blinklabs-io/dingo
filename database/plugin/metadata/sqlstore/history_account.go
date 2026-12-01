@@ -200,13 +200,14 @@ func accountAssetRows(
 	visit func(policyID, name []byte, quantity *big.Int, spent bool) error,
 ) error {
 	query := `SELECT i.policy_id AS policy_id, i.name AS name,
-a.amount AS amount, u.deleted_slot AS deleted_slot
+a.amount AS amount, COALESCE(s.slot, 0) AS deleted_slot
 FROM utxo u
 JOIN asset_holding a ON a.utxo_id = u.id
 JOIN asset_identity i ON i.id = a.asset_id
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.credential_tag = ? AND u.staking_key = ?`
 	if liveOnly {
-		query += " AND u.deleted_slot = 0"
+		query += " AND s.utxo_id IS NULL"
 	}
 	args := []any{credentialTag, stakingKey}
 	if maxRows > 0 {
@@ -335,7 +336,7 @@ func (s *Store) GetAccountAddressTotals(
 		query string
 	}{
 		{&ret.ReceivedLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key = ?`},
-		{&ret.SentLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key = ? AND deleted_slot <> 0`},
+		{&ret.SentLovelace, `SELECT utxo.amount FROM utxo` + utxoSpentJoin + ` WHERE utxo.credential_tag = ? AND utxo.staking_key = ?`},
 	} {
 		value, err := sumSignedRowsBounded(
 			ctx,

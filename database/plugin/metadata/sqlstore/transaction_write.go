@@ -251,99 +251,10 @@ const restampUtxoCreatedPositionSQL = `-- name: RestampUtxoCreatedPosition :exec
 UPDATE utxo SET created_slot = ?, created_block_index = ?
 WHERE tx_id = ?`
 
-// consumeUtxoSQL is the PostgreSQL and MySQL spend of one input. SQLite
-// spends through consumeUtxoSQLiteReturningSQL and consumeUtxosBatchQuery.
-const consumeUtxoSQL = `-- name: ConsumeUtxo :execrows
-UPDATE utxo
-SET deleted_slot = ?, spent_at_tx_id = ?
-WHERE ` + refEq + `
-  AND deleted_slot = 0 AND spent_at_tx_id IS NULL`
-
-const consumeUtxoSQLiteReturningSQL = `-- name: ConsumeUtxoReturningStake :one
-UPDATE utxo
-SET deleted_slot = ?, spent_at_tx_id = ?
-WHERE ` + refEq + `
-  AND deleted_slot = 0 AND spent_at_tx_id IS NULL
-RETURNING ` + utxoConsumedHash + `, output_idx, credential_tag, staking_key, amount, id`
-
 // insertUtxoBatchQuery is the SQLite batched insert of rowCount outputs, one
 // of the sizes in sqliteRefs.
 func insertUtxoBatchQuery(rowCount int) string {
 	return sqliteRefs.insertBatch[rowCount]
-}
-
-// consumeUtxosBatchQuery is the SQLite batched spend for rowCount inputs, one
-// of the statements of sqliteRefs. Each input is its own "id = <reference>"
-// arm of an id subquery, the shape of consumeUtxoSQLiteReturningSQL, so SQLite
-// resolves it through the unique producer or imported index whatever its
-// statistics say.
-//
-// A row-value "(tx_id, output_idx) IN (...)" list or a join against VALUES
-// does not hold that plan. "deleted_slot = 0" and "spent_at_tx_id IS NULL"
-// match every live row, but spent rows carry many distinct values with few
-// rows each, so sqlite_stat1 reports both columns as selective and SQLite
-// drives the statement from a deleted_slot-leading index, visiting every live
-// UTxO per transaction. The liveness predicates stay inside each arm, where
-// the fully bound key already pins the plan; the outer statement carries
-// none, because any predicate on deleted_slot there lets the planner choose
-// that index again (see markUtxosDeletedQuery).
-//
-// Arguments are the two SET values followed by hash, index, hash, index per
-// input.
-func consumeUtxosBatchQuery(rowCount int, returnStake bool) string {
-	if returnStake {
-		return sqliteRefs.consumeBatch[1][rowCount]
-	}
-	return sqliteRefs.consumeBatch[0][rowCount]
-}
-
-func scanConsumedUtxoRows(
-	rows *sql.Rows,
-	returnStake bool,
-) (map[string]struct{}, []stakeCredentialDelta, []int64, error) {
-	updated := make(map[string]struct{})
-	var deltas []stakeCredentialDelta
-	var ids []int64
-	for rows.Next() {
-		var (
-			txID      []byte
-			outputIdx uint32
-			tag       int64
-			key       []byte
-			amount    sql.NullString
-			id        int64
-		)
-		if returnStake {
-			if err := rows.Scan(
-				&txID, &outputIdx, &tag, &key, &amount, &id,
-			); err != nil {
-				_ = rows.Close()
-				return nil, nil, nil, err
-			}
-			ids = append(ids, id)
-			delta, ok, err := consumedUtxoStakeDelta(tag, key, amount)
-			if err != nil {
-				_ = rows.Close()
-				return nil, nil, nil, err
-			}
-			if ok {
-				deltas = append(deltas, delta)
-			}
-		} else if err := rows.Scan(&txID, &outputIdx); err != nil {
-			_ = rows.Close()
-			return nil, nil, nil, err
-		}
-		updated[utxoIdentityKey(txID, outputIdx)] = struct{}{}
-	}
-	rowsErr := rows.Err()
-	closeErr := rows.Close()
-	if rowsErr != nil {
-		return nil, nil, nil, rowsErr
-	}
-	if closeErr != nil {
-		return nil, nil, nil, closeErr
-	}
-	return updated, deltas, ids, nil
 }
 
 func utxoIdentityKey(txID []byte, outputIdx uint32) string {
@@ -351,7 +262,7 @@ func utxoIdentityKey(txID []byte, outputIdx uint32) string {
 }
 
 const (
-	// 32 UTxOs use 512 bind parameters, below SQLite's conservative limit.
+	// 32 UTxOs use 448 bind parameters, below SQLite's conservative limit.
 	utxoInsertBatchSize = 32
 	utxoSpendBatchSize  = 8
 )
@@ -382,7 +293,7 @@ func (s *Store) insertUtxoModelsChecked(
 	for start := 0; start < len(utxos); start += utxoInsertBatchSize {
 		end := min(start+utxoInsertBatchSize, len(utxos))
 		chunk := utxos[start:end]
-		args := make([]any, 0, len(chunk)*16)
+		args := make([]any, 0, len(chunk)*14)
 		for _, utxo := range chunk {
 			params, err := createUtxoParams(utxo)
 			if err != nil {
@@ -437,6 +348,9 @@ func (s *Store) insertUtxoModelsChecked(
 			}
 			utxo.ID = id
 			inserted[start+i] = true
+			if err := s.persistUtxoSpend(ctx, db, int64(id), utxo); err != nil {
+				return nil, err
+			}
 			var err error
 			if deferredRows != nil {
 				err = s.persistUtxoRelationsWithDeferredAssets(
@@ -1245,7 +1159,6 @@ func (s *Store) setTransactionWithAccumulator(
 		transactionIsNew   bool
 		batchedStakeDeltas []stakeCredentialDelta
 		repairedUtxoIDs    []int64
-		insertedSpends     map[string]spendCacheEntry
 	)
 	err := s.withWriteTransaction(
 		txn,
@@ -1465,9 +1378,6 @@ func (s *Store) setTransactionWithAccumulator(
 			if err != nil {
 				return fmt.Errorf("create transaction outputs: %w", err)
 			}
-			insertedSpends = s.insertedSpendEntries(
-				producedModelPtrs, producedInserted,
-			)
 			if batchedAccumulator != nil && s.storageMode == types.StorageModeAPI {
 				for i, created := range producedInserted {
 					if !created {
@@ -1519,194 +1429,36 @@ func (s *Store) setTransactionWithAccumulator(
 					return err
 				}
 			}
-			// spentRefs holds only the inputs this write actually moved from
-			// live to deleted, and is what the live-stake delta is derived
-			// from. skippedRefs holds the inputs whose UPDATE matched nothing
-			// because the row was already spent -- by an earlier certified
-			// endorser block on the Leios closure path, or by an earlier
-			// application of this same transaction. Those changed nothing in
-			// the utxo table, so they contribute no delta; they
-			// are still refreshed at zero delta so the set of credentials this
-			// write touches is unchanged from the full-scan path.
+			// Only an input this write spent contributes a stake delta. An
+			// input whose output already has a spend row -- an earlier
+			// certified endorser block on the Leios closure path, or an
+			// earlier application of this same transaction -- changed
+			// nothing, so it is refreshed at zero delta: the set of
+			// credentials this write touches stays what a full scan would
+			// find.
 			phase.next(ctx, "dingo.sqlstore.tx.spend")
-			var spentRefs []models.UtxoId
-			if s.dialect.Name() != "sqlite" {
-				spentRefs = make(
-					[]models.UtxoId,
-					0,
-					len(transaction.Consumed()),
-				)
-			}
-			var skippedRefs []models.UtxoId
+			var skippedStakeDeltas []stakeCredentialDelta
 			consumedStakeDeltas := make(
 				[]stakeCredentialDelta, 0, len(transaction.Consumed()),
 			)
-			u := s.utxoSQL()
 			uniqueConsumed := uniqueConsumedInputs(transaction)
 			for start := 0; start < len(uniqueConsumed); start += utxoSpendBatchSize {
 				end := min(start+utxoSpendBatchSize, len(uniqueConsumed))
-				batch := uniqueConsumed[start:end]
-				updated := make(map[string]struct{}, len(batch))
-				// spentIDs collects the rows this batch spent by id, whose
-				// holdings take the new deleted_slot below.
-				var spentIDs []int64
-				// Outputs this store inserted are spent by row id; the rest,
-				// and any cached row the update did not find live, go by
-				// reference below.
-				var cachedUpdated map[string]struct{}
-				if cached := s.takeCachedSpends(txn, batch); len(cached) > 0 {
-					var deltas []stakeCredentialDelta
-					cachedUpdated, deltas, err = s.spendCachedRows(
-						ctx, db, cached, point.Slot, transactionID,
-					)
-					if err != nil {
-						return err
-					}
-					for key := range cachedUpdated {
-						spentIDs = append(spentIDs, cached[key].id)
-					}
-					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
-					rest := make([]models.UtxoId, 0, len(batch))
-					for _, ref := range batch {
-						if _, ok := cachedUpdated[utxoIdentityKey(ref.Hash, ref.Idx)]; !ok {
-							rest = append(rest, ref)
-						}
-					}
-					batch = rest
-				}
-				if s.dialect.Name() == "sqlite" && len(batch) > 1 {
-					query := consumeUtxosBatchQuery(len(batch), true)
-					args := make([]any, 0, 2+len(batch)*4)
-					args = append(args, point.Slot, transactionID)
-					for _, ref := range batch {
-						args = u.bindRef(args, ref.Hash, ref.Idx)
-					}
-					rows, err := s.queryRowsCached(ctx, db, query, args...)
-					if err != nil {
-						return err
-					}
-					updatedRows, deltas, ids, scanErr := scanConsumedUtxoRows(
-						rows,
-						true,
-					)
-					if scanErr != nil {
-						return scanErr
-					}
-					updated = updatedRows
-					spentIDs = append(spentIDs, ids...)
-					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
-				} else if s.dialect.Name() == "sqlite" && len(batch) == 1 {
-					rows, err := s.queryRowsCached(
-						ctx, db, consumeUtxoSQLiteReturningSQL,
-						u.bindRef(
-							[]any{point.Slot, transactionID},
-							batch[0].Hash, batch[0].Idx,
-						)...,
-					)
-					if err != nil {
-						return err
-					}
-					updatedRows, deltas, ids, scanErr := scanConsumedUtxoRows(
-						rows, true,
-					)
-					if scanErr != nil {
-						return scanErr
-					}
-					updated = updatedRows
-					spentIDs = append(spentIDs, ids...)
-					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
-				} else {
-					for _, ref := range batch {
-						result, err := s.execCached(
-							ctx, db, consumeUtxoSQL,
-							point.Slot, transactionID, ref.Hash, ref.Idx,
-						)
-						if err != nil {
-							return err
-						}
-						affected, err := result.RowsAffected()
-						if err != nil {
-							return err
-						}
-						if affected > 0 {
-							updated[utxoIdentityKey(ref.Hash, ref.Idx)] = struct{}{}
-							if err := s.syncAssetHoldingsByRef(
-								ctx, db, ref.Hash, ref.Idx,
-							); err != nil {
-								return err
-							}
-						}
-					}
-				}
-				if err := s.syncAssetHoldingsByIDs(
-					ctx, db, spentIDs,
-				); err != nil {
+				spent, skipped, err := s.spendUtxos(
+					ctx, db, uniqueConsumed[start:end],
+					point.Slot, transactionID,
+					tolerateConsumedInputConflict,
+				)
+				if err != nil {
 					return err
 				}
-
-				for _, utxoID := range batch {
-					if _, ok := updated[utxoIdentityKey(utxoID.Hash, utxoID.Idx)]; ok {
-						if s.dialect.Name() != "sqlite" {
-							spentRefs = append(spentRefs, utxoID)
-						}
-						continue
-					}
-					if !historicalBackfill {
-						skippedRefs = append(skippedRefs, utxoID)
-					}
-					var (
-						deletedSlot uint64
-						spentBy     sql.NullInt64
-					)
-					err = s.queryRowCached(ctx, db, u.getSpendState,
-						u.refArgs(utxoID.Hash, utxoID.Idx)...,
-					).Scan(&deletedSlot, &spentBy)
-					if errors.Is(err, sql.ErrNoRows) {
-						continue
-					}
-					if err != nil {
-						return err
-					}
-					if spentBy.Valid && spentBy.Int64 == transactionID {
-						continue
-					}
-					if deletedSlot == 0 && !spentBy.Valid {
-						return fmt.Errorf(
-							"consume UTxO %x#%d: row was not updated",
-							utxoID.Hash,
-							utxoID.Idx,
-						)
-					}
-					if tolerateConsumedInputConflict {
-						continue
-					}
-					return fmt.Errorf(
-						"%w: %x:%d (already spent_at_tx_id=%v deleted_slot=%d, this_tx_id=%d)",
-						types.ErrUtxoConflict,
-						utxoID.Hash,
-						utxoID.Idx,
-						spentBy.Int64,
-						deletedSlot,
-						transactionID,
-					)
+				consumedStakeDeltas = append(consumedStakeDeltas, spent...)
+				if !historicalBackfill {
+					skippedStakeDeltas = append(skippedStakeDeltas, skipped...)
 				}
 			}
 			phase.next(ctx, "dingo.sqlstore.tx.supply_stake")
 			if historicalBackfill {
-				if s.dialect.Name() != "sqlite" {
-					// Appended: deltas of outputs spent by row id are already in.
-					refDeltas, err := s.queryUtxoStakeConsumedDeltas(
-						ctx,
-						db,
-						spentRefs,
-					)
-					if err != nil {
-						return err
-					}
-					consumedStakeDeltas = append(
-						consumedStakeDeltas, refDeltas...,
-					)
-				}
 				// Historical replay defers account-derived fields to the final
 				// rebuild, but it still changes the live UTxO set. Keep its
 				// running stake totals aligned with the outputs it inserts and
@@ -1723,33 +1475,6 @@ func (s *Store) setTransactionWithAccumulator(
 				}
 				return s.refreshRewardLiveStakeDeltas(
 					ctx, db, batchedStakeDeltas, point.Slot,
-				)
-			}
-			if s.dialect.Name() != "sqlite" {
-				// Appended: deltas of outputs spent by row id are already in.
-				refDeltas, err := s.queryUtxoStakeConsumedDeltas(
-					ctx,
-					db,
-					spentRefs,
-				)
-				if err != nil {
-					return err
-				}
-				consumedStakeDeltas = append(consumedStakeDeltas, refDeltas...)
-			}
-			// An input this write did not actually spend still names a
-			// credential the full-scan path would have refreshed, so keep it
-			// in the touch set at zero delta rather than dropping it.
-			var skippedStakeDeltas []stakeCredentialDelta
-			if len(skippedRefs) > 0 {
-				skippedStakeRefs, err := queryUtxoStakeRefs(
-					ctx, db, u, skippedRefs, false,
-				)
-				if err != nil {
-					return err
-				}
-				skippedStakeDeltas = refsToStakeCredentialDeltas(
-					skippedStakeRefs,
 				)
 			}
 			// Merge every credential this transaction touched -- via its
@@ -1785,9 +1510,6 @@ func (s *Store) setTransactionWithAccumulator(
 		err = fmt.Errorf(
 			"flushing bounded metadata rows: %w", staged.flushErr,
 		)
-	}
-	if err == nil {
-		s.rememberInsertedOutputs(txn, insertedSpends)
 	}
 	if err != nil || batchedAccumulator == nil {
 		return err
@@ -1964,7 +1686,7 @@ const (
 	rollbackIdentityDelete = `DELETE FROM "transaction" WHERE id IN (`
 	rollbackIdentityGuard  = `)
   AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.tx_id = "transaction".id)
-  AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.spent_at_tx_id = "transaction".id)
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend sp WHERE sp.spender_tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo_reference_edge e WHERE e.tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo_collateral_edge e WHERE e.tx_id = "transaction".id)`
 )
@@ -2045,16 +1767,8 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 						err,
 					)
 				}
-				if err := s.clearAssetHoldingsSpentWhere(
-					ctx, db,
-					"u.spent_at_tx_id IN ("+bindPlaceholders(len(idArgs))+")",
-					idArgs...,
-				); err != nil {
-					return err
-				}
 				if _, err := db.ExecContext(ctx, `
-UPDATE utxo SET spent_at_tx_id = NULL, deleted_slot = 0
-WHERE spent_at_tx_id IN (`+bindPlaceholders(len(idArgs))+`)`,
+DELETE FROM utxo_spend WHERE spender_tx_id IN (`+bindPlaceholders(len(idArgs))+`)`,
 					idArgs...,
 				); err != nil {
 					return err
@@ -2266,6 +1980,11 @@ WHERE id = ?`,
 		return false, err
 	}
 	utxo.ID = uint(id)
+	if inserted {
+		if err := s.persistUtxoSpend(ctx, db, id, &resolved); err != nil {
+			return false, err
+		}
+	}
 	// A pointer address names a certificate position rather than carrying a
 	// credential, so the position is recorded alongside the output and
 	// resolved when stake is computed. This runs on the
@@ -2648,31 +2367,28 @@ INSERT INTO leios_transaction_context (transaction_id, slot) VALUES (?, ?) ON CO
 // reads. It is a deferred index, so it can be absent while a bulk-load
 // rebuild is pending.
 var rollbackSpentStakeRefsIndex = deferred.Index{
-	Name:  "idx_utxo_spent_at_tx_id",
-	Table: "utxo",
+	Name:  "idx_utxo_spend_spender_tx_id",
+	Table: "utxo_spend",
 }
 
 // rollbackSpentStakeRefsQuery returns the statement that collects the stake
 // credentials of the UTxOs spent by n rolled-back transactions.
 //
-// On SQLite the statement names idx_utxo_spent_at_tx_id whenever that index
-// exists. Its statistics are unreliable: utxo statistics taken over an
-// imported, never-spent UTxO set record spent_at_tx_id as one value covering
-// every row, and the table never grows enough afterwards for the incremental
-// refresh to re-analyze it. With those statistics a single-hash lookup was
-// planned as a pass over every utxo row, holding the ledger write lock for
-// tens of seconds on a mainnet-sized table. Without the index any plan scans,
-// so the hint is dropped rather than failing the rollback.
+// On SQLite the statement names idx_utxo_spend_spender_tx_id whenever that
+// index exists, so statistics that predate the spends of a bulk load cannot
+// steer a single-hash lookup into a pass over every spend row. Without the
+// index any plan scans, so the hint is dropped rather than failing the
+// rollback.
 //
-// There is no DISTINCT: it lets SQLite satisfy the query by walking
-// idx_utxo_staking_deleted_amount in credential order, and the caller
-// deduplicates in Go across all chunks anyway.
+// There is no DISTINCT: it can let SQLite satisfy the query by walking an
+// index in credential order, and the caller deduplicates in Go across all
+// chunks anyway.
 func (s *Store) rollbackSpentStakeRefsQuery(
 	ctx context.Context,
 	db queryer,
 	n int,
 ) (string, error) {
-	from := "FROM utxo"
+	from := "FROM utxo_spend AS s"
 	if s.dialect.Name() == "sqlite" {
 		exists, err := s.deferredIndexExists(
 			ctx, db, rollbackSpentStakeRefsIndex,
@@ -2687,8 +2403,9 @@ func (s *Store) rollbackSpentStakeRefsQuery(
 		}
 	}
 	return "-- name: GetRollbackSpentStakeRefs\n" +
-		"SELECT credential_tag, staking_key " + from + "\n" +
-		"WHERE spent_at_tx_id IN (" + bindPlaceholders(n) + ")", nil
+		"SELECT utxo.credential_tag, utxo.staking_key " + from + "\n" +
+		"JOIN utxo ON utxo.id = s.utxo_id\n" +
+		"WHERE s.spender_tx_id IN (" + bindPlaceholders(n) + ")", nil
 }
 
 const insertAccountWithdrawalWitnessSQL = `-- name: InsertAccountWithdrawalWitness :exec

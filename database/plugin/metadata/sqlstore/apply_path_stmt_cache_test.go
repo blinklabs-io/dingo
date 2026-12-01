@@ -276,9 +276,10 @@ func TestApplyPathUtxoStatementsComeFromThePreparedCache(t *testing.T) {
 	statements := []struct{ name, query string }{
 		{"input resolution (live)", u.getLiveByRef},
 		{"input resolution (including spent)", u.getIncludingSpent},
-		{"spend marking", consumeUtxoSQLiteReturningSQL},
-		{"spend marking (batch)", consumeUtxosBatchQuery(2, true)},
-		{"spend state", u.getSpendState},
+		{"spend lookup", u.spendLookupQuery(1)},
+		{"spend lookup (batch)", u.spendLookupQuery(2)},
+		{"spend insert", u.spendInsert(1)},
+		{"spend insert (batch)", u.spendInsert(2)},
 		{"output insert", u.insertResultIgnore},
 		{"output insert (batch)", insertUtxoBatchQuery(2)},
 		{"un-spend of a stale spend", u.clearStaleSpend},
@@ -414,8 +415,9 @@ func buildTwoInputTwoOutputTx(
 		hash := make([]byte, 32)
 		hash[0], hash[1], hash[2] = seed, 0xcc, i
 		_, err := store.writeDB.Exec(
-			`INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, 0, 0, 1, 0, '1000000')`, hash,
+			`INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, amount)
+VALUES (?, 0, 0, 1, '1000000')`,
+			testutilTransactionID(t, store, hash),
 		)
 		require.NoError(t, err)
 		input, err := mockledger.NewTransactionInputBuilder().

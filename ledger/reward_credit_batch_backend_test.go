@@ -65,7 +65,8 @@ func drepPowerOracle(
 	t.Helper()
 	utxo := make(map[string]uint64)
 	rows, err := raw.Query(`SELECT credential_tag, staking_key, amount FROM utxo
-WHERE deleted_slot = 0 AND staking_key IS NOT NULL`)
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
+  AND staking_key IS NOT NULL`)
 	require.NoError(t, err)
 	for rows.Next() {
 		var tag int64
@@ -157,15 +158,22 @@ func TestDRepVotingPowerFromLiveStakeMatchesDefinition(t *testing.T) {
 					if u == 2 {
 						deleted = 99
 					}
+					producer := backendTransactionID(t, raw, backend.name, txID)
 					_, err := raw.Exec(backendRebind(backend.name, `
 INSERT INTO utxo (tx_id, output_idx, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, payment_script)
-VALUES (?, 0, ?, ?, 0, 1, ?, ?, FALSE)`),
-						backendTransactionID(t, raw, backend.name, txID),
+    added_slot, amount, payment_script)
+VALUES (?, 0, ?, ?, 0, 1, ?, FALSE)`),
+						producer,
 						rewardBatchKey(0x51, i*3+u), account.StakingKey,
-						deleted, strconv.Itoa(10_000_000+i*17+u),
+						strconv.Itoa(10_000_000+i*17+u),
 					)
 					require.NoError(t, err)
+					if deleted != 0 {
+						_, err := raw.Exec(backendRebind(backend.name, `
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, ? FROM utxo WHERE tx_id = ?`), deleted, producer)
+						require.NoError(t, err)
+					}
 				}
 			}
 			// Refresh the live stake aggregate of the active accounts the

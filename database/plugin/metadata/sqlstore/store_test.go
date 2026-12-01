@@ -232,12 +232,12 @@ func TestCreateUtxoBindsEmptyNullableHashesAsSQLNull(t *testing.T) {
 		AddedSlot: 1,
 	}
 	require.NoError(t, store.CreateUtxo(nil, utxo))
-	var spent any
+	var spends int
 	require.NoError(t, store.writeDB.QueryRow(
-		"SELECT spent_at_tx_id FROM utxo WHERE id = ?",
+		"SELECT COUNT(*) FROM utxo_spend WHERE utxo_id = ?",
 		utxo.ID,
-	).Scan(&spent))
-	require.Nil(t, spent)
+	).Scan(&spends))
+	require.Zero(t, spends)
 }
 
 func TestGetStakeByPoolsUsesLiveCredentialAggregate(t *testing.T) {

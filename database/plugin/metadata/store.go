@@ -815,14 +815,14 @@ type UtxoStore interface {
 	GetUtxosAddedAfterSlot(uint64, types.Txn) ([]models.Utxo, error)
 
 	// GetLiveUtxosBySlot returns the references ({TxId, OutputIdx}) of all
-	// live UTxOs (deleted_slot = 0) created at the given slot. Used by the
+	// live (unspent) UTxOs created at the given slot. Used by the
 	// pruner to materialize block-referenced UTxO bytes before deleting the
 	// source block.
 	GetLiveUtxosBySlot(uint64, types.Txn) ([]models.UtxoId, error)
 
 	// GetUtxosBySlot returns the references ({TxId, OutputIdx}) of every
-	// UTxO created at the given slot, including rows soft-marked as spent
-	// (deleted_slot != 0). Used by the pruner in API storage mode to
+	// UTxO created at the given slot, including rows with a spend
+	// row. Used by the pruner in API storage mode to
 	// materialize CBOR bytes for retained spent UTxOs before tombstoning
 	// the source block, since API mode keeps spent rows past the stability
 	// window for historical transaction queries.
