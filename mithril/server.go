@@ -322,7 +322,7 @@ func (s *snapshotServer) withSignatureRequest(
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req registerSignatureRequest
 		if err := decodeJSONBody(
-			w, r, &req, registerSignatureBodyLimit,
+			w, r, &req, s.cfg.Aggregator.signatureBodyLimit(),
 		); err != nil {
 			writeAPIError(w, err)
 			return

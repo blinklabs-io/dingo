@@ -48,14 +48,11 @@ const (
 	// generous room for whitespace.
 	jsonFramingBytes = 64 << 10
 
-	// registerSignerBodyLimit and registerSignatureBodyLimit are the largest
-	// bodies a protocol-valid request can need. A body beyond them cannot hold
-	// a valid key or signature, so it is refused before it is buffered.
-	registerSignerBodyLimit    = 2*2*stmVerificationKeyBytes + jsonFramingBytes
-	registerSignatureBodyLimit = 2*maxSTMSingleSignatureBytes + jsonFramingBytes
-
-	maxSTMSingleSignatureBytes = stmSingleSignatureFixedBytes +
-		8*stmMaxLotteryIndices
+	// registerSignerBodyLimit is the largest body a protocol-valid signer
+	// registration can need. A body beyond it cannot hold a valid key, so it
+	// is refused before it is buffered. Signature registration has the
+	// equivalent bound in Aggregator.signatureBodyLimit.
+	registerSignerBodyLimit = 2*2*stmVerificationKeyBytes + jsonFramingBytes
 )
 
 var (
@@ -734,6 +731,21 @@ type registerSignatureRequest struct {
 	Signature string `json:"signature"`
 }
 
+// maxSignatureIndexes is the most lottery indices one signature can carry
+// under this aggregator's parameters.
+func (a *Aggregator) maxSignatureIndexes() uint64 {
+	return min(a.cfg.Parameters.M, uint64(stmMaxLotteryIndices))
+}
+
+// signatureBodyLimit is the largest body a protocol-valid signature
+// registration can need under this aggregator's parameters: a signature
+// carrying every lottery index, hex-encoded, plus JSON framing.
+func (a *Aggregator) signatureBodyLimit() int64 {
+	maxBytes := stmSingleSignatureFixedBytes + 8*a.maxSignatureIndexes()
+	// #nosec G115 -- maxSignatureIndexes is at most stmMaxLotteryIndices.
+	return int64(2*maxBytes) + jsonFramingBytes
+}
+
 func (a *Aggregator) handleRegisterSignatures(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -774,7 +786,7 @@ func (a *Aggregator) registerSignature(
 	}
 	a.mu.Unlock()
 
-	maxIndexes := min(a.cfg.Parameters.M, uint64(stmMaxLotteryIndices))
+	maxIndexes := a.maxSignatureIndexes()
 	if uint64(len(req.Signature)) > 2*(stmSingleSignatureFixedBytes+8*maxIndexes) {
 		return badRequest("malformed signature")
 	}

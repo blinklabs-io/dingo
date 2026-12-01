@@ -441,7 +441,13 @@ func TestAggregatorRefusesOversizedRequestBodies(t *testing.T) {
 	code, body = f.post("/register-signatures", registerSignatureRequest{
 		PartyID:       "pool1",
 		SignedMessage: strings.Repeat("0", 64),
-		Signature:     strings.Repeat("00", registerSignatureBodyLimit),
+		// A signature carrying every index of the configured lottery, plus
+		// the JSON framing allowance, fits; this is twice that, yet far below
+		// what the largest possible lottery would need.
+		Signature: strings.Repeat(
+			"00",
+			int(stmSingleSignatureFixedBytes+8*f.params.M)+jsonFramingBytes,
+		),
 	})
 	require.Equal(t, http.StatusRequestEntityTooLarge, code, body)
 }
