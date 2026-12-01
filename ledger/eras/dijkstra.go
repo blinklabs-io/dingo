@@ -586,7 +586,9 @@ var validateDijkstraPhase2 = gdijkstra.UtxoValidatePlutusScripts
 
 // dijkstraLevelBodies returns the body of every ledger-effect level of tx:
 // each sub-transaction before the enclosing transaction.
-func dijkstraLevelBodies(tx lcommon.Transaction) ([]lcommon.TransactionBody, error) {
+func dijkstraLevelBodies(
+	tx lcommon.Transaction,
+) ([]lcommon.TransactionBody, error) {
 	leveled, ok := tx.(lcommon.LeveledTransaction)
 	if !ok {
 		return []lcommon.TransactionBody{tx}, nil

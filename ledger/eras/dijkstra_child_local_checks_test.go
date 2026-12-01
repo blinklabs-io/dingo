@@ -86,3 +86,34 @@ func TestValidateTxDijkstraAppliesLocalChecksToChildLevels(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateTxDijkstraSkipsChildMarginFloorWhenInvalid pins the validity
+// scoping for child levels: a declared-invalid transaction applies only its
+// collateral, so its sub-transactions' pool registrations never reach the
+// ENTITIES transition and the margin floor must not reject them.
+func TestValidateTxDijkstraSkipsChildMarginFloorWhenInvalid(t *testing.T) {
+	t.Parallel()
+	tx, state, params := newDijkstraScopingTx(
+		t, false, func(b *gdijkstra.DijkstraTransactionBody) {
+			b.TxSubTransactions = cbor.NewSetType(
+				[]gdijkstra.DijkstraSubTransaction{{
+					Body: gdijkstra.DijkstraSubTransactionBody{
+						TxCertificates: []lcommon.CertificateWrapper{{
+							Type: uint(
+								lcommon.CertificateTypePoolRegistration,
+							),
+							Certificate: dijkstraScopingPoolCert(
+								t, dijkstraScopingSignerHash(),
+							),
+						}},
+					},
+				}},
+				true,
+			)
+		},
+	)
+	err := ValidateTxDijkstra(tx, 0, state, params)
+	if err != nil {
+		require.NotContains(t, err.Error(), "below minimum pool margin")
+	}
+}

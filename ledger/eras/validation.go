@@ -544,8 +544,9 @@ func validateParameterChangeExcludesProtocolVersion(
 	return validateProposalsExcludeProtocolVersion(tx.ProposalProcedures())
 }
 
-// validateProposalsExcludeProtocolVersion applies
-// validateParameterChangeExcludesProtocolVersion to one level's proposals.
+// validateProposalsExcludeProtocolVersion checks one transaction level's
+// proposals, so a Dijkstra sub-transaction is held to the rule
+// validateParameterChangeExcludesProtocolVersion describes.
 func validateProposalsExcludeProtocolVersion(
 	proposals []lcommon.ProposalProcedure,
 ) error {
