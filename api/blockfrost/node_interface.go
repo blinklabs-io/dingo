@@ -1032,10 +1032,17 @@ type TransactionPoolUpdateInfo struct {
 	VrfKey        string
 }
 
-// TransactionPoolMetadataInfo holds on-chain pool metadata pointer data.
+// TransactionPoolMetadataInfo holds a pool registration certificate's
+// metadata anchor plus the off-chain document fields fetched for that anchor's
+// URL and hash. The off-chain fields are nil when no valid document was
+// fetched for the anchor.
 type TransactionPoolMetadataInfo struct {
-	URL  string
-	Hash string
+	URL         string
+	Hash        string
+	Ticker      *string
+	Name        *string
+	Description *string
+	Homepage    *string
 }
 
 // TransactionPoolRelayInfo holds one pool relay from a pool registration cert.

@@ -620,10 +620,15 @@ type TransactionPoolUpdateResponse struct {
 	VrfKey        string                           `json:"vrf_key"`
 }
 
-// TransactionPoolMetadataResponse represents pool metadata pointer data.
+// TransactionPoolMetadataResponse represents a pool registration
+// certificate's metadata anchor and the off-chain fields fetched for it.
 type TransactionPoolMetadataResponse struct {
-	Hash string `json:"hash"`
-	URL  string `json:"url"`
+	Ticker      *string `json:"ticker"`
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Homepage    *string `json:"homepage"`
+	Hash        string  `json:"hash"`
+	URL         string  `json:"url"`
 }
 
 // TransactionPoolRelayResponse represents one relay in a pool registration cert.

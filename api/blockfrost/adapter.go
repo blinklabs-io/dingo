@@ -4910,12 +4910,25 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		return nil, err
 	}
 
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+
 	networkID := a.networkID()
 	ret := []TransactionPoolUpdateInfo{}
 	for _, cert := range certs {
 		c, ok := cert.Certificate.(*lcommon.PoolRegistrationCertificate)
 		if !ok {
 			continue
+		}
+		metadata, err := transactionPoolMetadata(db, txn, c.PoolMetadata)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get pool metadata for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
 		}
 		owners := make([]string, 0, len(c.PoolOwners))
 		for _, owner := range c.PoolOwners {
@@ -4952,19 +4965,11 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		}
 
 		ret = append(ret, TransactionPoolUpdateInfo{
-			ActiveEpoch: epoch.EpochId + 2,
-			CertIndex:   cert.Index,
-			FixedCost:   strconv.FormatUint(c.Cost, 10),
-			MarginCost:  ratToFloat64(&c.Margin),
-			Metadata: func() *TransactionPoolMetadataInfo {
-				if c.PoolMetadata == nil {
-					return nil
-				}
-				return &TransactionPoolMetadataInfo{
-					URL:  c.PoolMetadata.Url,
-					Hash: hex.EncodeToString(c.PoolMetadata.Hash.Bytes()),
-				}
-			}(),
+			ActiveEpoch:   epoch.EpochId + 2,
+			CertIndex:     cert.Index,
+			FixedCost:     strconv.FormatUint(c.Cost, 10),
+			MarginCost:    ratToFloat64(&c.Margin),
+			Metadata:      metadata,
 			Owners:        owners,
 			Pledge:        strconv.FormatUint(c.Pledge, 10),
 			PoolID:        lcommon.PoolId(c.Operator).String(),
@@ -4972,6 +4977,45 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			RewardAccount: rewardAccount,
 			VrfKey:        hex.EncodeToString(c.VrfKeyHash.Bytes()),
 		})
+	}
+	return ret, nil
+}
+
+// transactionPoolMetadata returns a pool registration certificate's metadata
+// anchor with the off-chain fields of the document fetched for that anchor's
+// URL and hash. A document fetched for a later registration at the same URL
+// carries a different hash and is not used.
+func transactionPoolMetadata(
+	db *database.Database,
+	txn *database.Txn,
+	anchor *lcommon.PoolMetadata,
+) (*TransactionPoolMetadataInfo, error) {
+	if anchor == nil {
+		return nil, nil
+	}
+	metadataHash := anchor.Hash.Bytes()
+	doc, err := db.Metadata().GetOffchainMetadata(
+		models.OffchainMetadataSourcePool,
+		anchor.Url,
+		metadataHash,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret := &TransactionPoolMetadataInfo{
+		URL:  anchor.Url,
+		Hash: hex.EncodeToString(metadataHash),
+	}
+	// tx_content_pool_certs has no error object, so a failed fetch reads the
+	// same as one never made: the anchor with null off-chain fields.
+	if fields := buildPoolExtendedMetadata(
+		anchor.Url, metadataHash, doc,
+	); fields != nil {
+		ret.Ticker = fields.Ticker
+		ret.Name = fields.Name
+		ret.Description = fields.Description
+		ret.Homepage = fields.Homepage
 	}
 	return ret, nil
 }
