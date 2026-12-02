@@ -145,40 +145,23 @@ func (d *Deriver) compactRewardCredits(
 	return nil
 }
 
-// FoldWithdrawals writes the unfolded reward credits of every credential the
-// blocks withdraw from to its account, before the blocks are indexed. The
-// block indexer checks a withdrawal against the stored balance, and credits
-// of a round that is not folded are not on the account.
-func (d *Deriver) FoldWithdrawals(
-	ctx context.Context,
-	txn *database.Txn,
-	blocks []models.Block,
-) error {
+// PendingRewardCredits reports whether a credited round has credits that are
+// not folded. Until the next boundary credits a round, only folds clear it, so
+// a batch that finds none has no withdrawal to fold credits for.
+func (d *Deriver) PendingRewardCredits(txn *database.Txn) (bool, error) {
 	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
 	if err != nil {
-		return fmt.Errorf("check pending reward credits: %w", err)
+		return false, fmt.Errorf("check pending reward credits: %w", err)
 	}
-	if !pending {
-		return nil
-	}
-	var txs []lcommon.Transaction
-	for _, block := range blocks {
-		decoded, err := block.Decode()
-		if err != nil {
-			return fmt.Errorf("decode block at slot %d: %w", block.Slot, err)
-		}
-		txs = append(txs, decoded.Transactions()...)
-	}
-	return d.foldWithdrawalsOf(ctx, txn, txs)
+	return pending, nil
 }
 
-// foldWithdrawalsOf folds the credits of the credentials txs withdraw from.
-func (d *Deriver) foldWithdrawalsOf(
-	ctx context.Context,
-	txn ledgerdb.Txn,
+// WithdrawalCredentials returns the stake credentials txs withdraw from, in
+// transaction order.
+func WithdrawalCredentials(
 	txs []lcommon.Transaction,
-) error {
-	seen := map[string]struct{}{}
+) []models.StakeCredentialRef {
+	var refs []models.StakeCredentialRef
 	for _, tx := range txs {
 		for address := range tx.Withdrawals() {
 			if address == nil {
@@ -188,25 +171,40 @@ func (d *Deriver) foldWithdrawalsOf(
 			if !ok {
 				continue
 			}
-			ref := models.NewStakeCredentialRef(
+			refs = append(refs, models.NewStakeCredentialRef(
 				tag, address.StakeKeyHash().Bytes(),
-			)
-			if _, dup := seen[ref.MapKey()]; dup {
-				continue
-			}
-			seen[ref.MapKey()] = struct{}{}
-			outputs, err := d.ldb.ClaimPendingRewardCreditsForCredential(
-				ref.Tag, ref.Key, txn,
-			)
-			if err != nil {
-				return fmt.Errorf("claim reward credits before withdrawal: %w", err)
-			}
-			if len(outputs) == 0 {
-				continue
-			}
-			if err := d.writeClaimedCredits(ctx, txn, outputs); err != nil {
-				return err
-			}
+			))
+		}
+	}
+	return refs
+}
+
+// FoldWithdrawals writes the unfolded reward credits of creds, the credentials
+// a run of blocks withdraws from, to their accounts, before the run is
+// indexed. The block indexer checks a withdrawal against the stored balance,
+// and credits of a round that is not folded are not on the account.
+func (d *Deriver) FoldWithdrawals(
+	ctx context.Context,
+	txn *database.Txn,
+	creds []models.StakeCredentialRef,
+) error {
+	seen := map[string]struct{}{}
+	for _, ref := range creds {
+		if _, dup := seen[ref.MapKey()]; dup {
+			continue
+		}
+		seen[ref.MapKey()] = struct{}{}
+		outputs, err := d.ldb.ClaimPendingRewardCreditsForCredential(
+			ref.Tag, ref.Key, txn,
+		)
+		if err != nil {
+			return fmt.Errorf("claim reward credits before withdrawal: %w", err)
+		}
+		if len(outputs) == 0 {
+			continue
+		}
+		if err := d.writeClaimedCredits(ctx, txn, outputs); err != nil {
+			return err
 		}
 	}
 	return nil

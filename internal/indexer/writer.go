@@ -106,6 +106,16 @@ type BlockIndexer interface {
 
 // PreparedBlocks is a batch a BlockIndexer is preparing.
 type PreparedBlocks interface {
+	// WithdrawalsAhead waits for the next block IndexBlocks takes from the
+	// batch and returns how many blocks from it, at most limit, are prepared,
+	// with the stake credentials their transactions withdraw from. The count
+	// is at least one for a positive limit. It waits for a later block only
+	// while the batch can prepare it without IndexBlocks taking a block
+	// first, so the count may stop short of limit.
+	WithdrawalsAhead(
+		ctx context.Context,
+		limit int,
+	) (int, []models.StakeCredentialRef, error)
 	// Close stops the preparation and releases what it holds. The writer
 	// calls it once for every prepared batch, indexed or not.
 	Close()
@@ -992,10 +1002,7 @@ func (w *Writer) deriveAndIndex(
 			return err
 		}
 		if n > 0 {
-			if err := w.derive.FoldWithdrawals(ctx, txn, rest[:n]); err != nil {
-				return fmt.Errorf("credit withdrawn rewards: %w", err)
-			}
-			if err := w.indexBlocks(ctx, txn, batch, rest[:n]); err != nil {
+			if err := w.foldAndIndex(ctx, txn, batch, rest[:n]); err != nil {
 				return err
 			}
 			w.derive.Indexed(rest[n-1])
@@ -1014,6 +1021,47 @@ func (w *Writer) deriveAndIndex(
 		if err != nil {
 			return fmt.Errorf("derive ledger facts: %w", err)
 		}
+	}
+	return nil
+}
+
+// foldAndIndex indexes blocks of one epoch, writing the unfolded reward
+// credits of every credential a block withdraws from to its account before
+// that block is indexed. The batch names the credentials of the blocks it has
+// prepared, so blocks go to the indexer in runs, each as long as the batch
+// prepares without the indexer taking a block. Folding a run's credits just
+// before it, rather than the whole epoch's before its first run, is what the
+// writer does when a batch starts at the run's first block.
+func (w *Writer) foldAndIndex(
+	ctx context.Context,
+	txn *database.Txn,
+	batch PreparedBlocks,
+	blocks []models.Block,
+) error {
+	pending, err := w.derive.PendingRewardCredits(txn)
+	if err != nil {
+		return err
+	}
+	if !pending {
+		return w.indexBlocks(ctx, txn, batch, blocks)
+	}
+	for len(blocks) > 0 {
+		n, creds, err := batch.WithdrawalsAhead(ctx, len(blocks))
+		if err != nil {
+			return err
+		}
+		if n < 1 || n > len(blocks) {
+			return fmt.Errorf(
+				"prepared batch returned %d of %d blocks", n, len(blocks),
+			)
+		}
+		if err := w.derive.FoldWithdrawals(ctx, txn, creds); err != nil {
+			return fmt.Errorf("credit withdrawn rewards: %w", err)
+		}
+		if err := w.indexBlocks(ctx, txn, batch, blocks[:n]); err != nil {
+			return err
+		}
+		blocks = blocks[n:]
 	}
 	return nil
 }

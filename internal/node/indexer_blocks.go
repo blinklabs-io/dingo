@@ -147,16 +147,18 @@ func (b *Backfill) IndexBlocks(
 }
 
 // decodedBlock is a block built ahead of the write transaction: decoded, with
-// its op-cert counter, its transactions, and their offsets when it has any.
-// ready is closed once the fields are set.
+// its op-cert counter, its transactions, the stake credentials they withdraw
+// from, and their offsets when it has any. ready is closed once the fields
+// are set.
 type decodedBlock struct {
-	parsed     gledger.Block
-	opCert     opCertCounter
-	txs        []lcommon.Transaction
-	offsets    *database.BlockIngestionResult
-	err        error
-	offsetsErr error
-	ready      chan struct{}
+	parsed      gledger.Block
+	opCert      opCertCounter
+	txs         []lcommon.Transaction
+	withdrawals []models.StakeCredentialRef
+	offsets     *database.BlockIngestionResult
+	err         error
+	offsetsErr  error
+	ready       chan struct{}
 }
 
 // opCertCounter is a block issuer's certificate counter, as
@@ -184,6 +186,7 @@ func (b *Backfill) build(blk models.Block, out *decodedBlock) {
 	if len(out.txs) == 0 {
 		return
 	}
+	out.withdrawals = indexer.WithdrawalCredentials(out.txs)
 	out.offsets, out.offsetsErr = b.computeBlockOffsets(
 		blk.Slot, blk.Hash, blk.Cbor, out.parsed,
 	)
@@ -198,6 +201,7 @@ const defaultDecodeBytes = 32 << 20
 type blockDecoder struct {
 	blocks []models.Block
 	out    []decodedBlock
+	build  func(models.Block, *decodedBlock)
 	// next is the block IndexBlocks takes next, and resolved the first
 	// block whose identities identitiesAhead has not returned.
 	next     int
@@ -234,6 +238,7 @@ func (b *Backfill) decodeBlocks(
 	d := &blockDecoder{
 		blocks: blocks,
 		out:    make([]decodedBlock, len(blocks)),
+		build:  b.build,
 		budget: budget,
 	}
 	d.cond = sync.NewCond(&d.mu)
@@ -248,7 +253,7 @@ func (b *Backfill) decodeBlocks(
 					return
 				}
 				if ctx.Err() == nil {
-					b.build(blocks[i], &d.out[i])
+					d.build(blocks[i], &d.out[i])
 				}
 				close(d.out[i].ready)
 			}
@@ -350,6 +355,56 @@ func (d *blockDecoder) identitiesAhead(
 	}
 	d.resolved = i
 	return txHashes, blockHashes, nil
+}
+
+// WithdrawalsAhead waits for the next block, then returns how many blocks
+// from it, at most limit, are decoded, and the stake credentials their
+// transactions withdraw from. It waits for each later block only while the
+// budget lets a worker claim it: a block the budget holds back is claimed
+// only once the writer takes a block, so the run ends before it. A block that
+// failed to decode ends the run; take reports it.
+func (d *blockDecoder) WithdrawalsAhead(
+	ctx context.Context,
+	limit int,
+) (int, []models.StakeCredentialRef, error) {
+	end := min(d.next+max(limit, 0), len(d.blocks))
+	var creds []models.StakeCredentialRef
+	i := d.next
+	for ; i < end; i++ {
+		if d.heldBack(i) {
+			break
+		}
+		select {
+		case <-d.out[i].ready:
+		case <-ctx.Done():
+			return 0, nil, ctx.Err()
+		}
+		out := &d.out[i]
+		if out.err == nil && out.parsed == nil {
+			// A worker skipped this block after cancellation.
+			if err := ctx.Err(); err != nil {
+				return 0, nil, err
+			}
+			d.build(d.blocks[i], out)
+		}
+		if out.err != nil {
+			i++
+			break
+		}
+		creds = append(creds, out.withdrawals...)
+	}
+	return i - d.next, creds, nil
+}
+
+// heldBack reports whether block i waits for the writer to take a block: the
+// workers claimed every block before it, and the bytes they hold leave the
+// budget no room for it. Only take frees budget, so a block held back stays
+// held back until the writer takes one.
+func (d *blockDecoder) heldBack(i int) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return i == d.claimed && d.held > 0 &&
+		d.held+len(d.blocks[i].Cbor) > d.budget
 }
 
 // Close ends the workers early and waits for them.

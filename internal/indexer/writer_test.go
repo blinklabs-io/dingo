@@ -165,6 +165,12 @@ type unprepared struct{}
 
 func (unprepared) Close() {}
 
+func (unprepared) WithdrawalsAhead(
+	_ context.Context, limit int,
+) (int, []models.StakeCredentialRef, error) {
+	return limit, nil, nil
+}
+
 func (s *syncRowIndexer) Prepare(
 	context.Context, []models.Block,
 ) PreparedBlocks {

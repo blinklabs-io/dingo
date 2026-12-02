@@ -135,8 +135,9 @@ func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Transaction(t.Context(), true).Do(
 		func(txn *database.Txn) error {
-			return d.foldWithdrawalsOf(
-				t.Context(), txn, []lcommon.Transaction{tx},
+			return d.FoldWithdrawals(
+				t.Context(), txn,
+				WithdrawalCredentials([]lcommon.Transaction{tx}),
 			)
 		},
 	))

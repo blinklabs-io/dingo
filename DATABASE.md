@@ -5074,7 +5074,12 @@ reward adds the credits of the credited rounds that are not folded. The block
 indexer checks a withdrawal against the stored balance, so before each run of
 blocks the deriver writes the unfolded credits of every credential a block of
 the run withdraws from to its account (`FoldWithdrawals`), with the journal rows
-a boundary credit writes. At the start of each batch it also folds one chunk
+a boundary credit writes. The decode workers that prepare a batch read those
+credentials from the blocks they decode; while a credited round has unfolded
+credits, the writer indexes an epoch's blocks in runs, each as far as the
+workers have decoded within their byte budget, and folds each run's credentials
+before indexing it. A run boundary is a point a batch boundary could fall on,
+so the folds are the ones smaller batches would make. At the start of each batch it also folds one chunk
 (5000 credits) of the oldest credited round older than the newest two
 (`compactRewardCredits`), which bounds the unfolded set the readers add. A
 rollback clears the folded flags and removes the journal rows of the rounds it
