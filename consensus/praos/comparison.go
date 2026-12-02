@@ -103,7 +103,9 @@ func PreferPraosCandidate(
 			return false
 		}
 	}
-	if !praosVRFArmed(ours, cand) {
+	if ActiveVRFTiebreakerFlavor(
+		ours.Slot, cand.Slot, ours.TiebreakerConfig, cand.TiebreakerConfig,
+	) == PraosTiebreakerUnknown {
 		return false
 	}
 	return CompareVRFOutputs(
@@ -119,40 +121,36 @@ func praosIssueNoArmed(ours, cand PraosTiebreakerView) bool {
 		bytes.Equal(ours.Issuer, cand.Issuer)
 }
 
-func praosVRFArmed(ours, cand PraosTiebreakerView) bool {
-	config, ok := praosTiebreakerConfig(ours, cand)
-	if !ok {
-		return false
+// ActiveVRFTiebreakerFlavor returns the VRF policy for the two slots.
+// Unknown means no known policy applies or the slots are outside its window.
+func ActiveVRFTiebreakerFlavor(
+	slotA, slotB uint64,
+	configA, configB PraosTiebreakerConfig,
+) PraosTiebreakerFlavor {
+	config := praosTiebreakerConfig(configA, configB)
+	if config.Flavor == PraosTiebreakerRestricted &&
+		praosSlotDistance(slotA, slotB) > config.MaxSlotDistance {
+		return PraosTiebreakerUnknown
 	}
-	switch config.Flavor {
-	case PraosTiebreakerUnknown:
-		return false
-	case PraosTiebreakerUnrestricted:
-		return true
-	case PraosTiebreakerRestricted:
-		return praosSlotDistance(ours.Slot, cand.Slot) <=
-			config.MaxSlotDistance
-	default:
-		return false
-	}
+	return config.Flavor
 }
 
 func praosTiebreakerConfig(
-	ours, cand PraosTiebreakerView,
-) (PraosTiebreakerConfig, bool) {
+	a, b PraosTiebreakerConfig,
+) PraosTiebreakerConfig {
 	// The hard-fork combinator uses the later era's chain-order config for
 	// Shelley-family pairs. Only Conway and later have a restricted config.
-	if ours.TiebreakerConfig.Flavor == PraosTiebreakerUnrestricted &&
-		cand.TiebreakerConfig.Flavor == PraosTiebreakerRestricted {
-		return cand.TiebreakerConfig, true
+	if a.Flavor == PraosTiebreakerUnrestricted &&
+		b.Flavor == PraosTiebreakerRestricted {
+		return b
 	}
-	if ours.TiebreakerConfig.known() {
-		return ours.TiebreakerConfig, true
+	if a.known() {
+		return a
 	}
-	if cand.TiebreakerConfig.known() {
-		return cand.TiebreakerConfig, true
+	if b.known() {
+		return b
 	}
-	return PraosTiebreakerConfig{}, false
+	return PraosTiebreakerConfig{}
 }
 
 func praosSlotDistance(a, b uint64) uint64 {
