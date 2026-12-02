@@ -144,24 +144,27 @@ var (
 	)
 )
 
-// IOSlotCoordinates converts an absolute slot through the queried era history.
-// Epoch thresholds are therefore zero-based and remain correct across era
-// boundaries with different epoch lengths.
+// IOSlotCoordinates converts an absolute slot with locli's fixed genesis epoch
+// length. The queried era history establishes coverage only; later-era epoch
+// geometry must not change the zero-based slot divMod result.
 func IOSlotCoordinates(
 	schedule SlotClockSchedule,
 	slot uint64,
 ) (epoch, epochSlot uint64, err error) {
+	if len(schedule.Eras) == 0 ||
+		schedule.Eras[0].BeginSlot != 0 ||
+		schedule.Eras[0].BeginEpoch != 0 ||
+		schedule.Eras[0].EpochLength == 0 {
+		return 0, 0, errors.New(
+			"IO slot filter has invalid genesis epoch geometry",
+		)
+	}
 	for _, era := range schedule.Eras {
 		if slot < era.BeginSlot || era.EndSlot != nil && slot >= *era.EndSlot {
 			continue
 		}
-		if era.EpochLength == 0 {
-			return 0, 0, errors.New("IO slot filter has zero epoch length")
-		}
-		relative := slot - era.BeginSlot
-		return era.BeginEpoch + relative/era.EpochLength,
-			relative % era.EpochLength,
-			nil
+		genesisEpochLength := schedule.Eras[0].EpochLength
+		return slot / genesisEpochLength, slot % genesisEpochLength, nil
 	}
 	return 0, 0, fmt.Errorf(
 		"IO slot filter: slot %d is %w",

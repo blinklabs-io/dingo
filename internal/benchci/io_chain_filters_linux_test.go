@@ -31,7 +31,7 @@ func ioFilterSchedule() SlotClockSchedule {
 	}}
 }
 
-func TestIOSlotFiltersUseZeroBasedEraCoordinates(t *testing.T) {
+func TestIOSlotFiltersUseZeroBasedGenesisCoordinates(t *testing.T) {
 	t.Parallel()
 
 	row, err := NewIOSlotFilterRow(
@@ -81,6 +81,15 @@ func TestIOSlotFiltersUseZeroBasedEraCoordinates(t *testing.T) {
 		"slot has no leadership checks",
 		result.Excluded[0].Decisions[0].Reason,
 	)
+}
+
+func TestIOSlotCoordinatesKeepGenesisEpochLengthAcrossEras(t *testing.T) {
+	t.Parallel()
+
+	epoch, epochSlot, err := IOSlotCoordinates(ioFilterSchedule(), 30)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, epoch)
+	require.Zero(t, epochSlot)
 }
 
 func TestIOBlockFiltersUseStrictByteFullness(t *testing.T) {
