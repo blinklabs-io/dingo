@@ -143,3 +143,34 @@ func TestWriteTrialArtifactsKeepsAnalysisOptional(t *testing.T) {
 	_, err := os.Stat(filepath.Join(directory, ioAnalysisArtifactName))
 	require.True(t, errors.Is(err, os.ErrNotExist))
 }
+
+func TestBuildIOAnalysisArtifactCarriesHighCPUProjection(t *testing.T) {
+	t.Parallel()
+	plan := ioAnalysisReferenceFixture(t)
+	recording := &ResourceRecording{Nodes: []NodeResources{{
+		Name:     "reference",
+		Eligible: true,
+		IOHighCPUSpans: &IOHighCPUSpanAnalysis{
+			SourceRevision:             experiment.IOProfileSourceRevision,
+			ThresholdCentiCPU:          ioHighCPUThresholdCentiCPU,
+			SpanSlotCounts:             []uint64{4, 2},
+			EpochTransitionSlotCounts:  []uint64{2},
+			ExtendedSnapshotSlotCounts: []uint64{4},
+			OtherSlotCounts:            []uint64{2},
+		},
+	}}}
+
+	artifact, err := buildIOAnalysisArtifact(plan, recording)
+	require.NoError(t, err)
+	for _, path := range []string{
+		"/cdfSpanLensCpu",
+		"/cdfSpanLensCpuEpoch",
+		"/cdfSpanLensCpuOther",
+		"/cdfSpanLensCpuSnap",
+	} {
+		require.True(
+			t,
+			ioProjectionFieldForTest(t, artifact.Projected, path).Available,
+		)
+	}
+}

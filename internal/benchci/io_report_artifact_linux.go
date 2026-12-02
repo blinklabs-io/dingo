@@ -92,6 +92,7 @@ func buildIOAnalysisArtifact(
 			Name:         node.Name,
 			SlotCadence:  node.IOSlotCadence,
 			Transactions: node.IOTransactionProjection,
+			HighCPU:      node.IOHighCPUSpans,
 		})
 	}
 	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
