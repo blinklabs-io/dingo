@@ -131,15 +131,47 @@ func (b *Backfill) IndexBlocks(
 	return nil
 }
 
-// decodedBlock is a block decoded ahead of the write transaction, with the
-// offsets of its transactions when it has any. ready is closed once the
-// fields are set.
+// decodedBlock is a block built ahead of the write transaction: decoded, with
+// its op-cert counter, its transactions, and their offsets when it has any.
+// ready is closed once the fields are set.
 type decodedBlock struct {
 	parsed     gledger.Block
+	opCert     opCertCounter
+	txs        []lcommon.Transaction
 	offsets    *database.BlockIngestionResult
 	err        error
 	offsetsErr error
 	ready      chan struct{}
+}
+
+// opCertCounter is a block issuer's certificate counter, as
+// dledger.BlockOpCertCounter reads it.
+type opCertCounter struct {
+	pool        lcommon.PoolKeyHash
+	issueNumber uint64
+	has         bool
+	err         error
+}
+
+// build decodes blk and derives everything about it that depends only on its
+// bytes.
+func (b *Backfill) build(blk models.Block, out *decodedBlock) {
+	out.parsed, out.err = models.DecodeBlockCbor(
+		blk.Type, blk.Cbor,
+		lcommon.VerifyConfig{SkipBodyHashValidation: true},
+	)
+	if out.err != nil {
+		return
+	}
+	c := &out.opCert
+	c.pool, c.issueNumber, c.has, c.err = dledger.BlockOpCertCounter(out.parsed)
+	out.txs = out.parsed.Transactions()
+	if len(out.txs) == 0 {
+		return
+	}
+	out.offsets, out.offsetsErr = b.computeBlockOffsets(
+		blk.Slot, blk.Hash, blk.Cbor, out.parsed,
+	)
 }
 
 // defaultDecodeBytes bounds the block bytes a batch holds decoded ahead of
@@ -201,20 +233,10 @@ func (b *Backfill) decodeBlocks(
 				if !ok {
 					return
 				}
-				out := &d.out[i]
 				if ctx.Err() == nil {
-					blk := blocks[i]
-					out.parsed, out.err = models.DecodeBlockCbor(
-						blk.Type, blk.Cbor,
-						lcommon.VerifyConfig{SkipBodyHashValidation: true},
-					)
-					if out.err == nil && len(out.parsed.Transactions()) != 0 {
-						out.offsets, out.offsetsErr = b.computeBlockOffsets(
-							blk.Slot, blk.Hash, blk.Cbor, out.parsed,
-						)
-					}
+					b.build(blocks[i], &d.out[i])
 				}
-				close(out.ready)
+				close(d.out[i].ready)
 			}
 		})
 	}
@@ -285,30 +307,28 @@ func (b *Backfill) indexBlock(
 	blk models.Block,
 	decoded *decodedBlock,
 ) error {
-	parsed, err := decoded.parsed, decoded.err
-	if err == nil && parsed == nil {
-		// A worker skipped this block after stop or cancellation.
-		if err = ctx.Err(); err == nil {
-			parsed, err = models.DecodeBlockCbor(
-				blk.Type, blk.Cbor,
-				lcommon.VerifyConfig{SkipBodyHashValidation: true},
-			)
+	if decoded.err == nil && decoded.parsed == nil {
+		// A worker skipped this block after cancellation.
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		b.build(blk, decoded)
 	}
-	if err != nil {
-		return fmt.Errorf("parsing block: %w", err)
+	parsed := decoded.parsed
+	if decoded.err != nil {
+		return fmt.Errorf("parsing block: %w", decoded.err)
 	}
 	point := ocommon.NewPoint(blk.Slot, blk.Hash)
 	// One row per block its issuer's certificate counter, as the ledger
 	// records it when it applies the block. Every block has one, including
 	// those without transactions.
-	pool, issueNumber, hasOpCert, err := dledger.BlockOpCertCounter(parsed)
-	if err != nil {
-		return fmt.Errorf("reading block op-cert counter: %w", err)
+	opCert := decoded.opCert
+	if opCert.err != nil {
+		return fmt.Errorf("reading block op-cert counter: %w", opCert.err)
 	}
-	if hasOpCert {
+	if opCert.has {
 		if err := b.db.UpdatePoolOpCertSequenceBatched(
-			ctx, pool, issueNumber, blk.Slot, acc, txn,
+			ctx, opCert.pool, opCert.issueNumber, blk.Slot, acc, txn,
 		); err != nil {
 			return fmt.Errorf("recording op-cert counter: %w", err)
 		}
@@ -319,7 +339,7 @@ func (b *Backfill) indexBlock(
 	if err != nil {
 		return fmt.Errorf("loading certified closure: %w", err)
 	}
-	if closure != nil && len(parsed.Transactions()) != 0 {
+	if closure != nil && len(decoded.txs) != 0 {
 		return errors.New(
 			"certifying block also contains ranking-block transactions",
 		)
@@ -367,25 +387,19 @@ func (b *Backfill) indexBlock(
 		}
 		return nil
 	}
-	txs := parsed.Transactions()
-	if len(txs) == 0 {
+	if len(decoded.txs) == 0 {
 		return nil
 	}
 	txEraId, pp := b.blockEraParams(epochId, eraId, uint(parsed.Era().Id))
-	offsets, err := decoded.offsets, decoded.offsetsErr
-	if offsets == nil && err == nil {
-		offsets, err = b.computeBlockOffsets(
-			blk.Slot, blk.Hash, blk.Cbor, parsed,
-		)
-	}
-	if err != nil {
-		return fmt.Errorf("computing offsets: %w", err)
+	if decoded.offsetsErr != nil {
+		return fmt.Errorf("computing offsets: %w", decoded.offsetsErr)
 	}
 	// Rows and tip commit together, so no committed row can lie past the
 	// tip; consumed-input recovery is needed only for the first batch after
 	// the writer adopted rows from an interrupted backfill.
 	return b.processBlockTxsBatched(
-		ctx, txs, point, epochId, txEraId, pp, offsets, acc, txn, nil,
+		ctx, decoded.txs, point, epochId, txEraId, pp, decoded.offsets,
+		acc, txn, nil,
 		b.indexBatches > 0,
 	)
 }
