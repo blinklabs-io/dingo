@@ -18,19 +18,27 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/indexer"
+	"github.com/blinklabs-io/dingo/internal/test/leiosclosurefixture"
+	dledger "github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -252,4 +260,148 @@ func TestDeferredCreditsSurviveWithdrawalsAndRollback(t *testing.T) {
 	check("full withdrawal", 2, 0)
 	check("rollback", 0, balance)
 	check("reapplied", 2, 0)
+}
+
+func TestDeferredCreditsFundIndexedDijkstraWithdrawals(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"ranking_child", "certified_closure"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			const amount = 250
+			key := slices.Repeat([]byte{0x42}, 28)
+			address, err := lcommon.NewAddressFromParts(
+				lcommon.AddressTypeNoneKey,
+				lcommon.AddressNetworkTestnet,
+				nil,
+				key,
+			)
+			require.NoError(t, err)
+			withdrawals := map[*lcommon.Address]uint64{&address: amount}
+			scenario, err := leiosclosurefixture.New()
+			require.NoError(t, err)
+			inputs := conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{{
+					TxId: lcommon.Blake2b256(scenario.SeedTxID),
+				}},
+			)
+			outputs := []dijkstra.DijkstraTransactionOutput{
+				dijkstraCopyTestOutput(t, 0x43, 4_800_000+amount),
+			}
+			core := newClosureLedgerDB(t)
+			var block gledger.Block
+			if name == "ranking_child" {
+				tx := &dijkstra.DijkstraTransaction{
+					Body: dijkstra.DijkstraTransactionBody{
+						TxFee: 200_000,
+						TxSubTransactions: cbor.NewSetType(
+							[]dijkstra.DijkstraSubTransaction{{
+								Body: dijkstra.DijkstraSubTransactionBody{
+									TxInputs:      inputs,
+									TxOutputs:     outputs,
+									TxWithdrawals: withdrawals,
+								},
+							}},
+							true,
+						),
+					},
+					TxIsValid: true,
+				}
+				block, err = mockfixtures.NewBlockBuilder(
+					gledger.GetEraById(dijkstra.EraIdDijkstra),
+				).WithBlockNumber(1).WithSlot(leiosclosurefixture.AnnouncingSlot).
+					WithTransactions(tx).Build()
+				require.NoError(t, err)
+				require.NoError(
+					t,
+					core.BlockCreate(leiosclosurefixture.Model(block), nil),
+				)
+			} else {
+				raw, err := cbor.Encode([]any{
+					dijkstra.DijkstraTransactionBody{
+						TxInputs:      inputs,
+						TxOutputs:     outputs,
+						TxFee:         200_000,
+						TxWithdrawals: withdrawals,
+					},
+					map[uint]any{},
+					nil,
+					true,
+				})
+				require.NoError(t, err)
+				closure, err := leiosclosurefixture.NewWithTransactions([]cbor.RawMessage{raw})
+				require.NoError(t, err)
+				closure.StoreChain(t, core)
+				block = closure.Certifying
+			}
+			point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+			require.NoError(t, core.SetTip(ochainsync.Tip{
+				Point: point, BlockNumber: block.BlockNumber(),
+			}, nil))
+			idx, raw := newClosureIndexerDB(t, core)
+			scenario.Seed(t, idx)
+			registerRewardAccounts(t, idx, [][]byte{key})
+			require.NoError(t, idx.SetEpoch(
+				0,
+				0,
+				nil,
+				nil,
+				nil,
+				nil,
+				dijkstra.EraIdDijkstra,
+				1_000,
+				2_000,
+				nil,
+			))
+			require.NoError(
+				t,
+				idx.Transaction(ctx, true).Do(func(txn *database.Txn) error {
+					if err := idx.Metadata().SaveRewardAccountOutputs(
+						[]*models.RewardAccountOutput{{
+							StakingKey:   key,
+							PoolKeyHash:  slices.Repeat([]byte{0x44}, 28),
+							RewardType:   "member",
+							Amount:       types.Uint64(amount),
+							Spendable:    true,
+							BoundarySlot: 900,
+						}},
+						txn.Metadata(),
+					); err != nil {
+						return err
+					}
+					return idx.Metadata().AddAppliedRewardCreditRound(
+						models.RewardCreditRound{BoundarySlot: 900},
+						txn.Metadata(),
+					)
+				}),
+			)
+			require.Equal(t, 1, unfoldedRewardRows(t, raw))
+
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			bf := NewBackfill(idx, nil, logger)
+			bf.SetDelegatorInactivityEnabled(false)
+			bf.DisableNonceComputation()
+			bf.SetClosureSource(dledger.NewDatabaseClosureSource(core))
+			store, err := indexerdb.NewStore(idx, idx, 10)
+			require.NoError(t, err)
+			deriver, err := indexer.NewDeriver(idx, indexer.DeriveConfig{})
+			require.NoError(t, err)
+			writer := indexer.NewWriter(store, indexer.NewDatabaseSource(core), bf, nil, 10).
+				WithDeriver(deriver)
+			require.NoError(t, writer.CatchUp(ctx))
+			tip, err := store.Tip(nil)
+			require.NoError(t, err)
+			require.Equal(t, point.Hash, tip.Hash)
+			require.Zero(t, unfoldedRewardRows(t, raw))
+			account, err := idx.GetAccountByCredential(ctx, 0, key, false, nil)
+			require.NoError(t, err)
+			require.Zero(t, account.Reward)
+			rows := journalOf(t, raw, key)
+			require.Len(t, rows, 2)
+			require.Len(t, slices.DeleteFunc(rows, func(row string) bool {
+				return !strings.Contains(row, "|amount=250|") ||
+					!strings.Contains(row, "|withdrawal=1|")
+			}), 1)
+		})
+	}
 }
