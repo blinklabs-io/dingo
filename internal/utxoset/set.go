@@ -68,6 +68,13 @@ var DefaultMemTableSize int64
 // from TestMain, before any set is opened.
 var DefaultBlockCacheSize int64
 
+// StakeKeyCodec names the credential of the stake sums the set keeps, for the
+// DRep voting power its store maintains.
+var StakeKeyCodec = badgerutxo.StakeKeyCodec{
+	Parse: ledger.ParseCredentialStakeKey,
+	Key:   ledger.CredentialStakeKey,
+}
+
 // pruneEvery is how many tip-moving commits pass between journal prunes.
 const pruneEvery = 1000
 
@@ -256,9 +263,10 @@ func Open(cfg Config) (*Set, error) {
 	if memTable == 0 {
 		memTable = DefaultMemTableSize
 	}
-	store, err := badgerutxo.Open(
-		cfg.Dir,
+	storeOpts := []badgerutxo.Option{
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
+		badgerutxo.WithStakeKeyCodec(StakeKeyCodec),
+		badgerutxo.WithLogger(logger.With("component", "utxoset")),
 		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
 		badgerutxo.WithMemTableSize(memTable),
 		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
@@ -266,7 +274,8 @@ func Open(cfg Config) (*Set, error) {
 			RewardEpochs:   uint64(ledger.RewardInputEpochWindow),
 			SnapshotEpochs: ledgerdb.PoolSnapshotRetentionBackstopEpochs,
 		}),
-	)
+	}
+	store, err := badgerutxo.Open(cfg.Dir, storeOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +430,7 @@ func (s *Set) ApplyLedgerChanges(
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
 	}
-	inputRows, err := s.rewardInputPuts(lc)
+	inputRows, captureOps, err := s.rewardInputPuts(lc)
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
 	}
@@ -480,6 +489,7 @@ func (s *Set) ApplyLedgerChanges(
 		RewardRecords:     rewardRecords(lc.RewardRecords),
 		GovernanceIDs:     governanceIDs(lc),
 		RewardBlocks:      rewardBlockOps(lc),
+		StakeCapture:      captureOps,
 		Rows: slices.Concat(
 			drepRows(lc), pools, poolEvents, registrations, genesisMIR, opCertRows(lc),
 			committeeRows(lc),
@@ -823,7 +833,7 @@ func (s *Set) loadEmptyFamilies() error {
 		if err := s.store.LoadMissingFamiliesEmpty(); err != nil {
 			return fmt.Errorf("utxoset: load empty ledger state: %w", err)
 		}
-		return nil
+		return s.ensureDerivedRows()
 	}
 	for _, family := range nodesettings.Families() {
 		loaded, err := ledger.FamilyLoaded(family, s)
@@ -928,7 +938,10 @@ func (s *Set) loadFamilies(ctx context.Context, ldb ledgerdb.LedgerDB) error {
 	if err := s.ensureRatifyPending(ctx, ldb); err != nil {
 		return err
 	}
-	return s.ensurePParamUpdates(ctx, ldb)
+	if err := s.ensurePParamUpdates(ctx, ldb); err != nil {
+		return err
+	}
+	return s.ensureDerivedRows()
 }
 
 // ensureNonces loads the metadata store's block nonces up to the set's tip

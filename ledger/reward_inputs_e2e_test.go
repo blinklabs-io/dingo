@@ -122,3 +122,23 @@ func TestRewardStakeInputPruneReachesTheSet(t *testing.T) {
 	require.Equal(t, before.Snapshot, after.Snapshot)
 	require.Equal(t, before.Pools, after.Pools)
 }
+
+// The boundary's capture reaches the set as a complete stake set, which the
+// set keeps as spans, and a rollback across the boundary drops them.
+func TestBoundaryCaptureOfStakeInputsIsKeptAsSpans(t *testing.T) {
+	t.Parallel()
+	r := newRewardBlocksRun(t, "set", nil, false)
+	s := r.scenario
+	r.write()
+	stakeUp(r)
+	s.Boundary()
+	requireCaptured(t, s.Inputs(6))
+	require.True(t, s.StakeSpans(6),
+		"the boundary capture was written as full rows")
+
+	s.RollbackBeforeBoundary()
+	require.False(t, s.StakeSpans(6))
+	after := s.Inputs(6)
+	require.NoError(t, after.Err)
+	require.Empty(t, after.Stakes)
+}

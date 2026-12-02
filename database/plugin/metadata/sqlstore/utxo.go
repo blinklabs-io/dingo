@@ -1096,12 +1096,14 @@ func (s *Store) refreshRewardLiveStakeRefs(
 	refs []models.StakeCredentialRef,
 	slot uint64,
 ) error {
-	for i := range refs {
-		if err := s.refreshRewardLiveStakeAggregate(ctx, db, refs[i], slot); err != nil {
-			return err
+	return s.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+		for i := range refs {
+			if err := s.refreshRewardLiveStakeAggregate(ctx, db, refs[i], slot); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // stakeCredentialDelta pairs a stake credential with the signed lovelace
@@ -1175,14 +1177,16 @@ func (s *Store) refreshRewardLiveStakeDeltas(
 	deltas []stakeCredentialDelta,
 	slot uint64,
 ) error {
-	for i := range deltas {
-		if err := s.refreshRewardLiveStakeAggregateDelta(
-			ctx, db, deltas[i].ref, slot, deltas[i].delta,
-		); err != nil {
-			return err
+	return s.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+		for i := range deltas {
+			if err := s.refreshRewardLiveStakeAggregateDelta(
+				ctx, db, deltas[i].ref, slot, deltas[i].delta,
+			); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // producedStakeCredentialDelta builds the delta a produced UTxO output

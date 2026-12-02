@@ -318,21 +318,25 @@ func (s *Store) FoldRewardAccountOutputs(
 			for _, epoch := range epochs {
 				args = append(args, epoch)
 			}
-			where := `credential_tag = ? AND staking_key = ?
+			return s.trackDRepPower(ctx, db,
+				[]models.StakeCredentialRef{models.NewStakeCredentialRef(credentialTag, stakingKey)},
+				func(ctx context.Context) error {
+					where := `credential_tag = ? AND staking_key = ?
   AND epoch IN (` + bindPlaceholders(len(epochs)) + `)
   AND ` + credentialUnfoldedRewardCreditPredicate
-			folded, err := s.pendingRewardAmount(ctx, db, where, args)
-			if err != nil {
-				return err
-			}
-			if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
+					folded, err := s.pendingRewardAmount(ctx, db, where, args)
+					if err != nil {
+						return err
+					}
+					if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
 UPDATE reward_account_output SET folded = TRUE
 WHERE `+where), args...); err != nil {
-				return fmt.Errorf("fold reward account outputs: %w", err)
-			}
-			return s.removeCredentialPendingReward(
-				ctx, db, credentialTag, stakingKey, folded,
-			)
+						return fmt.Errorf("fold reward account outputs: %w", err)
+					}
+					return s.removeCredentialPendingReward(
+						ctx, db, credentialTag, stakingKey, folded,
+					)
+				})
 		},
 	)
 }
@@ -346,22 +350,26 @@ func (s *Store) FoldPendingRewardAccountOutputs(
 		return nil
 	}
 	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
-		where := `credential_tag = ? AND staking_key = ?
+		return s.trackDRepPower(ctx, db,
+			[]models.StakeCredentialRef{models.NewStakeCredentialRef(credentialTag, stakingKey)},
+			func(ctx context.Context) error {
+				where := `credential_tag = ? AND staking_key = ?
   AND ` + credentialUnfoldedRewardCreditPredicate
-		args := []any{credentialTag, stakingKey}
-		folded, err := s.pendingRewardAmount(ctx, db, where, args)
-		if err != nil {
-			return err
-		}
-		if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
+				args := []any{credentialTag, stakingKey}
+				folded, err := s.pendingRewardAmount(ctx, db, where, args)
+				if err != nil {
+					return err
+				}
+				if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
 UPDATE reward_account_output SET folded = TRUE
 WHERE `+where+`
   AND epoch IN (SELECT snapshot_epoch FROM reward_credit_round)`), args...); err != nil {
-			return fmt.Errorf("fold pending reward account outputs: %w", err)
-		}
-		return s.removeCredentialPendingReward(
-			ctx, db, credentialTag, stakingKey, folded,
-		)
+					return fmt.Errorf("fold pending reward account outputs: %w", err)
+				}
+				return s.removeCredentialPendingReward(
+					ctx, db, credentialTag, stakingKey, folded,
+				)
+			})
 	})
 }
 
@@ -408,19 +416,34 @@ ORDER BY rao.id`
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]struct{}, len(ret))
+	refs := make([]models.StakeCredentialRef, 0, len(ret))
+	for _, output := range ret {
+		ref := models.NewStakeCredentialRef(output.CredentialTag, output.StakingKey)
+		if _, ok := seen[ref.MapKey()]; !ok {
+			seen[ref.MapKey()] = struct{}{}
+			refs = append(refs, ref)
+		}
+	}
 	chunk := max(1, s.dialect.ParameterLimit())
-	for start := 0; start < len(ret); start += chunk {
-		end := min(start+chunk, len(ret))
-		ids := make([]any, 0, end-start)
-		for _, output := range ret[start:end] {
-			ids = append(ids, output.ID)
+	err = s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+		for start := 0; start < len(ret); start += chunk {
+			end := min(start+chunk, len(ret))
+			ids := make([]any, 0, end-start)
+			for _, output := range ret[start:end] {
+				ids = append(ids, output.ID)
+			}
+			if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+				`UPDATE reward_account_output SET folded = TRUE WHERE id IN (`+
+					bindPlaceholders(len(ids))+`)`,
+			), ids...); err != nil {
+				return fmt.Errorf("fold claimed reward credits: %w", err)
+			}
 		}
-		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
-			`UPDATE reward_account_output SET folded = TRUE WHERE id IN (`+
-				bindPlaceholders(len(ids))+`)`,
-		), ids...); err != nil {
-			return nil, fmt.Errorf("fold claimed reward credits: %w", err)
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if err := s.removeClaimedPendingReward(ctx, db, ret); err != nil {
 		return nil, err
@@ -547,8 +570,18 @@ func (s *Store) deleteRewardCreditRoundsAfterSlot(
 	// A rollback removes account deltas through the same transaction. Outputs
 	// that survive because their snapshot predates the rollback must be
 	// unfolded before their applied-round marker is removed.
+	unfolded, err := s.drepPower().rewardOutputEpochs(ctx, db, "reward_account_output",
+		`folded = TRUE AND epoch IN (
+      SELECT snapshot_epoch FROM reward_credit_round WHERE boundary_slot > ?)`,
+		sqlSlot)
+	if err != nil {
+		return err
+	}
 	if _, err := db.ExecContext(ctx, s.dialect.Rebind(s.rollbackUnfoldRewardAccountOutputsSQL()), sqlSlot); err != nil {
 		return fmt.Errorf("unfold reward account outputs: %w", err)
+	}
+	if err := s.drepPower().rebuildDRepPendingEpochs(ctx, db, unfolded); err != nil {
+		return err
 	}
 	if _, err := db.ExecContext(ctx, s.dialect.Rebind(
 		`DELETE FROM reward_credit_round WHERE boundary_slot > ?`,
@@ -916,6 +949,91 @@ GROUP BY a.drep, a.drep_type`
 			}
 			return rows.Err()
 		}(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return byCredential, byType, nil
+}
+
+// pendingDRepCreditsFor is pendingDRepCredits for a read of voting power. With
+// the inactivity gate off the credits of each DRep's active delegators are the
+// maintained per-round totals, read without a lookup per delegator; a gated
+// read selects delegators by expiration and takes the join.
+func (s *Store) pendingDRepCreditsFor(
+	ctx context.Context,
+	db queryer,
+	expiryEpoch uint64,
+	filterCol string,
+	values []any,
+) (map[string]uint64, map[uint64]uint64, error) {
+	if expiryEpoch != 0 {
+		return s.pendingDRepCredits(ctx, db, expiryEpoch, filterCol, values)
+	}
+	hasPending, err := pendingRewardCreditOutputsExist(ctx, db)
+	if err != nil {
+		return nil, nil, fmt.Errorf("check pending reward credit outputs for DRep power: %w", err)
+	}
+	if !hasPending {
+		return map[string]uint64{}, map[uint64]uint64{}, nil
+	}
+	return s.maintainedPendingDRepCredits(ctx, db, filterCol, values)
+}
+
+// maintainedPendingDRepCredits totals the drep_pending_credit rows of the
+// credited rounds.
+func (s *Store) maintainedPendingDRepCredits(
+	ctx context.Context,
+	db queryer,
+	filterCol string,
+	values []any,
+) (map[string]uint64, map[uint64]uint64, error) {
+	byCredential := make(map[string]uint64)
+	byType := make(map[uint64]uint64)
+	chunkSize := max(1, s.dialect.ParameterLimit())
+	for start := 0; start < len(values); start += chunkSize {
+		end := min(start+chunkSize, len(values))
+		where := "drep_type IN (" + bindPlaceholders(end-start) + ")"
+		if filterCol == "drep" {
+			where = "drep_type IN (0, 1) AND drep IN (" +
+				bindPlaceholders(end-start) + ")"
+		}
+		err := func() error {
+			rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+SELECT drep_type, drep, SUM(amount)
+FROM drep_pending_credit
+WHERE epoch IN (SELECT snapshot_epoch FROM reward_credit_round)
+  AND `+where+`
+GROUP BY drep_type, drep`), values[start:end]...)
+			if err != nil {
+				return fmt.Errorf("get maintained pending drep credits: %w", err)
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var drep []byte
+				var drepType, amount int64
+				if err := rows.Scan(&drepType, &drep, &amount); err != nil {
+					return err
+				}
+				if drepType < 0 || amount < 0 {
+					return fmt.Errorf(
+						"invalid pending drep credit type %d amount %d",
+						drepType, amount,
+					)
+				}
+				if amount == 0 {
+					continue
+				}
+				if drepType <= 1 {
+					key := models.NewStakeCredentialRef(
+						uint8(drepType), drep, //nolint:gosec // 0 or 1
+					).MapKey()
+					byCredential[key] += uint64(amount)
+				}
+				byType[uint64(drepType)] += uint64(amount)
+			}
+			return rows.Err()
+		}()
+		if err != nil {
 			return nil, nil, err
 		}
 	}

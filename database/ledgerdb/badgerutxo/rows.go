@@ -92,6 +92,20 @@ func setRow(txn *badger.Txn, pk, value []byte, present bool) error {
 		}
 		return setAccount(txn, cred[0], cred[1:], &r)
 	}
+	if len(pk) > 0 && pk[0] == RewardOutputTag {
+		if pt := powerOf(txn); pt != nil {
+			var amount uint64
+			if present {
+				var err error
+				if amount, _, _, err = DecodeRewardOutputValue(value); err != nil {
+					return err
+				}
+			}
+			if err := pt.rewardOutput(txn, pk, amount, present); err != nil {
+				return err
+			}
+		}
+	}
 	if !present {
 		return txn.Delete(pk)
 	}
@@ -253,6 +267,18 @@ func (s *Store) deletePrefixes(prefixes [][]byte) error {
 // deletePrefixRows deletes every row under prefix in as many transactions as
 // it takes.
 func (s *Store) deletePrefixRows(prefix []byte) error {
+	// These deletes bypass the writers the DRep power rows follow.
+	if len(prefix) > 0 && (prefix[0] == AccountTag || prefix[0] == AggTag ||
+		prefix[0] == RewardOutputTag) {
+		if err := s.invalidateDRepPower(); err != nil {
+			return err
+		}
+		if prefix[0] != RewardOutputTag {
+			if err := s.InvalidatePoolStake(); err != nil {
+				return err
+			}
+		}
+	}
 	wb := s.newWriteBatch()
 	defer wb.Cancel()
 	err := s.view(func(txn *badger.Txn) error {

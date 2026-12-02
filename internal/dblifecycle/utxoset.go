@@ -46,6 +46,7 @@ func OpenUtxoSet(dataDir string) (*badgerutxo.Store, error) {
 	store, err := badgerutxo.Open(
 		dir,
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
+		badgerutxo.WithStakeKeyCodec(utxoset.StakeKeyCodec),
 		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
 	)
 	if err != nil {
