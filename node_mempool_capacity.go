@@ -18,10 +18,18 @@ import (
 	"math/big"
 
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+)
+
+// The mempool finds its early size checks by asserting these on its
+// validator, so a rename on either side would silently drop them.
+var (
+	_ mempool.TxSizeLimitProvider        = (*ledger.LedgerState)(nil)
+	_ mempool.CurrentTxSizeLimitProvider = (*ledger.LedgerState)(nil)
 )
 
 // leiosQuorumSource is the committee view the mempool capacity consults.

@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	ledgerbyron "github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -168,6 +169,7 @@ func (ls *LedgerState) startForkCandidateValidation(
 		ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	}
 	ls.forkCandidate = candidate
+	ls.recordForkCandidateBodySizes(path)
 	if err := ls.waitForBlockfetchRequestLockedWithSignal(connection, nil); err != nil {
 		ls.forkCandidate = nil
 		return err
@@ -836,4 +838,39 @@ func (ls *LedgerState) restampForkHeaderAfterRollback(
 	}
 	forkEvent.HeaderCryptoVerificationGeneration = ls.CurrentHeaderCryptoVerificationGeneration()
 	return forkEvent
+}
+
+// recordForkCandidateBodySizes publishes the body size each header on path
+// declares, for DeclaredBodySize. A previous candidate's sizes are replaced,
+// not merged: a size keyed by a header hash stays correct for that hash, so a
+// stale entry would never refuse a valid block, but nothing fetches it again.
+func (ls *LedgerState) recordForkCandidateBodySizes(path []ChainsyncEvent) {
+	sizes := make(map[string]uint64, len(path))
+	for _, event := range path {
+		header := event.BlockHeader
+		if header == nil || header.Era().Id == ledgerbyron.EraIdByron {
+			continue
+		}
+		if size := header.BlockBodySize(); size != 0 {
+			sizes[string(event.Point.Hash)] = size
+		}
+	}
+	ls.forkCandidateBodySizes.Store(&sizes)
+}
+
+// DeclaredBodySize returns the body size declared by a header whose block
+// this ledger fetches: one queued on the primary chain, or one on the fork
+// candidate whose bodies are being fetched. The header hash commits to that
+// size, so a block under hash with a body of any other size is invalid. It
+// reports false for any other hash, a Byron header, which declares none, and
+// a header declaring zero.
+func (ls *LedgerState) DeclaredBodySize(hash []byte) (uint64, bool) {
+	if size, ok := ls.chain.QueuedHeaderBodySize(hash); ok {
+		return size, true
+	}
+	if sizes := ls.forkCandidateBodySizes.Load(); sizes != nil {
+		size, ok := (*sizes)[string(hash)]
+		return size, ok
+	}
+	return 0, false
 }

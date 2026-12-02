@@ -876,9 +876,12 @@ type submittedTx struct {
 // fakeMempool is a MeshMempool backed by an in-memory transaction list.
 // Submissions are recorded so tests can assert what reached the mempool.
 type fakeMempool struct {
-	mu        sync.Mutex
-	txs       []mempool.MempoolTransaction
-	addErr    error
+	mu     sync.Mutex
+	txs    []mempool.MempoolTransaction
+	addErr error
+	// sizeErr, when set, is CheckSubmittedTxSize's verdict on every
+	// submission.
+	sizeErr   error
 	submitted []submittedTx
 	// listCalls records the maxItems of each TransactionHashes call.
 	listCalls []int
@@ -887,6 +890,10 @@ type fakeMempool struct {
 	// releases it; later calls run unparked.
 	listEntered chan struct{}
 	listRelease chan struct{}
+}
+
+func (f *fakeMempool) CheckSubmittedTxSize([]byte) error {
+	return f.sizeErr
 }
 
 func (f *fakeMempool) AddTransaction(

@@ -1570,6 +1570,11 @@ type LedgerState struct {
 	persistedBlockSizeMu     sync.Mutex
 	persistedBlockSize       uint64
 	persistedBlockSizeLoaded bool
+	// forkCandidateBodySizes maps each header hash on the latest fork
+	// candidate path to the body size it declares. It is read without
+	// chainsyncBlockfetchMutex by the block-fetch decoder, which can run while
+	// that mutex's holder waits on the same fetch.
+	forkCandidateBodySizes atomic.Pointer[map[string]uint64]
 	// snapshotGeneration is assigned while writers are serialized by Lock.
 	// It lets readers that need both snapshots reject adjacent publications and
 	// generation-tagged work reject snapshots from another LedgerState instance.
@@ -15481,6 +15486,33 @@ func (ls *LedgerState) ByronProtocolParameters() (
 		return nil, errors.New("byron genesis configuration is unavailable")
 	}
 	return params, nil
+}
+
+// ByronBlockSizeLimit returns the largest serialized Byron block that a
+// fetched block of its kind can validly be. An epoch boundary block is bounded
+// by the fixed byronMaxEbbSize; a main block by
+// byronupdate.State.MaxBlockSizeBound. It reports false for a main block while
+// the update state is not built, or does not hold the chain's whole history,
+// since an adoption it never saw could have raised the limit.
+func (ls *LedgerState) ByronBlockSizeLimit(boundary bool) (uint64, bool) {
+	if boundary {
+		return byronMaxEbbSize, true
+	}
+	if ls == nil {
+		return 0, false
+	}
+	ls.RLock()
+	state := ls.byronPBFT.state
+	initialized := ls.byronPBFT.initialized
+	ls.RUnlock()
+	if !initialized || !state.update.Initialized() {
+		return 0, false
+	}
+	bound := state.update.MaxBlockSizeBound()
+	if bound == nil || !bound.IsUint64() {
+		return 0, false
+	}
+	return bound.Uint64(), true
 }
 
 // UtxoByRef returns a single UTxO by reference

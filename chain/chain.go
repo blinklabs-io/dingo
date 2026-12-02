@@ -2346,6 +2346,28 @@ func (c *Chain) QueuedHeaderBlockNumber(point ocommon.Point) (uint64, bool) {
 	return c.headers[index].blockNumber, true
 }
 
+// QueuedHeaderBodySize returns the body size declared by the header queued on
+// this chain under hash. It reports false for a header not queued here, a
+// Byron header, which declares none, and a header declaring zero.
+func (c *Chain) QueuedHeaderBodySize(hash []byte) (uint64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	for _, queued := range c.headers {
+		if !bytes.Equal(queued.point.Hash, hash) {
+			continue
+		}
+		if queued.header.Era().Id == byron.EraIdByron {
+			return 0, false
+		}
+		size := queued.header.BlockBodySize()
+		return size, size != 0
+	}
+	return 0, false
+}
+
 // HoldsQueuedHeaderHash reports whether hash is queued on this chain ahead of
 // its blocks.
 func (c *Chain) HoldsQueuedHeaderHash(hash []byte) bool {

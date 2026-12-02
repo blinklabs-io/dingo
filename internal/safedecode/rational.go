@@ -16,6 +16,7 @@ package safedecode
 
 import (
 	"errors"
+	"math"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 )
@@ -83,6 +84,28 @@ func RejectOversizedRationals(data []byte, maxMagnitudeBytes int) error {
 		return err
 	}
 	return nil
+}
+
+// ArrayFirstItem returns the first element of the CBOR array data starts
+// with and the offset just past it, located by a structural scan that builds
+// nothing. ok is false when data does not start with a non-empty array the
+// scan can walk.
+func ArrayFirstItem(data []byte) (item []byte, end int, ok bool) {
+	if len(data) == 0 || data[0]>>5 != 4 {
+		return nil, 0, false
+	}
+	count, next, indefinite, err := readHead(data, 0, data[0]&0x1f)
+	if err != nil || (!indefinite && count == 0) {
+		return nil, 0, false
+	}
+	// No rational is refused here: the limit only exists for
+	// RejectOversizedRationals.
+	s := scanner{limit: math.MaxInt, maxDepth: cbor.MaxNestedLevels}
+	end, err = s.item(data, next, 1)
+	if err != nil {
+		return nil, 0, false
+	}
+	return data[next:end], end, true
 }
 
 // item walks one data item starting at pos and returns the offset just

@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"go.opentelemetry.io/otel/attribute"
@@ -267,6 +268,87 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 	return opts
 }
 
+// declaredBodySizeFor returns the body size declared by the header of a block
+// this node is fetching.
+func (o *Ouroboros) declaredBodySizeFor(hash []byte) (uint64, bool) {
+	if o.declaredBodySize != nil {
+		return o.declaredBodySize(hash)
+	}
+	if isNilInterface(o.ledgerState) {
+		return 0, false
+	}
+	return o.ledgerState.DeclaredBodySize(hash)
+}
+
+// byronBlockSizeLimitFor returns the largest valid serialized Byron block of
+// the given kind.
+func (o *Ouroboros) byronBlockSizeLimitFor(boundary bool) (uint64, bool) {
+	if o.byronBlockSizeLimit != nil {
+		return o.byronBlockSizeLimit(boundary)
+	}
+	if isNilInterface(o.ledgerState) {
+		return 0, false
+	}
+	return o.ledgerState.ByronBlockSizeLimit(boundary)
+}
+
+// fetchedBlockWithinLimit refuses a fetched block larger than any valid block
+// it could be, before any decoder runs. A Byron block is bounded by the Byron
+// block size limit for its kind. Any later block is bounded by the body size
+// its header declares, when the node holds that header.
+func (o *Ouroboros) fetchedBlockWithinLimit(blockType uint, raw []byte) error {
+	switch blockType {
+	case gledger.BlockTypeByronEbb, gledger.BlockTypeByronMain:
+		limit, ok := o.byronBlockSizeLimitFor(
+			blockType == gledger.BlockTypeByronEbb,
+		)
+		if ok && uint64(len(raw)) > limit {
+			return fmt.Errorf(
+				"byron block of %d bytes exceeds the %d byte limit",
+				len(raw),
+				limit,
+			)
+		}
+		return nil
+	}
+	return blockWithinDeclaredSize(raw, o.declaredBodySizeFor)
+}
+
+// blockWithinDeclaredSize refuses a block longer than its header allows. Block
+// validation requires the body to be exactly the size the header declares,
+// and the body is everything after the header, so a valid block ends at its
+// header plus the declared body, or one break byte later when its array is
+// indefinite-length. The header hash commits to the declared size, so the
+// bound needs no protocol parameters, which a later epoch may change. A block
+// whose header declaredBodySize does not know is left to the decoder.
+func blockWithinDeclaredSize(
+	raw []byte,
+	declaredBodySize func(hash []byte) (uint64, bool),
+) error {
+	header, headerEnd, ok := safedecode.ArrayFirstItem(raw)
+	if !ok {
+		return nil
+	}
+	bodySize, ok := declaredBodySize(lcommon.Blake2b256Hash(header).Bytes())
+	if !ok {
+		return nil
+	}
+	// #nosec G115 -- headerEnd is an offset within raw.
+	limit := uint64(headerEnd) + bodySize
+	if raw[0]&0x1f == 31 {
+		// An indefinite-length array ends with a break byte.
+		limit++
+	}
+	if uint64(len(raw)) > limit {
+		return fmt.Errorf(
+			"block of %d bytes exceeds the %d its header allows",
+			len(raw),
+			limit,
+		)
+	}
+	return nil
+}
+
 // decodeBlockfetchBlock decodes a fetched block, choosing the decoder by block
 // type. On the Musashi prototype network, blocks tagged Conway (block type 7)
 // carry the Leios header extension (leios_certified/leios_announcement) in a
@@ -279,6 +361,9 @@ func (o *Ouroboros) decodeBlockfetchBlock(
 	blockType uint,
 	raw []byte,
 ) (block gledger.Block, err error) {
+	if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
+		return nil, err
+	}
 	// Peer bytes are decoded before the body is compared with the header's
 	// body hash, so refuse a rational the ledger would refuse, whose decode
 	// cost is quadratic in its size, before any decoder runs. Only Dijkstra

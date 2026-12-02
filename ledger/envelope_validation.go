@@ -736,6 +736,14 @@ func (ls *LedgerState) MaxTxSize(txEraId uint) (uint, bool) {
 	return eraMaxTxSize(validationEra.Id, consensusState.currentPParams)
 }
 
+// CurrentTxSizeLimit returns the current era's transaction type and the
+// MaxTxSize ledger validation applies to it, as MaxTxSize reports it.
+func (ls *LedgerState) CurrentTxSizeLimit() (uint, uint, bool) {
+	eraID := ls.loadConsensusSnapshot().currentEra.Id
+	maxSize, known := ls.MaxTxSize(eraID)
+	return eraID, maxSize, known
+}
+
 // eraMaxTxSize returns MaxTxSize from pparams only when they are the type the
 // era's transaction validation accepts. Any other type fails that validation
 // before a size rule could accept the transaction, so no limit is reported.

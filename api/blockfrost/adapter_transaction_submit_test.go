@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/mempool"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -583,4 +584,33 @@ func TestTransactionSubmitInputResolutionFailureIsNotARejection(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLedgerUnavailable)
 	assert.NotErrorIs(t, err, ErrTransactionRejected)
 	assert.ErrorIs(t, err, mempool.ErrInputResolution)
+}
+
+// sizeCheckingSubmitter refuses every submission at the size check that runs
+// before the adapter's own decode.
+type sizeCheckingSubmitter struct {
+	stubSubmitter
+}
+
+func (s *sizeCheckingSubmitter) CheckSubmittedTxSize([]byte) error {
+	return shelley.MaxTxSizeUtxoError{TxSize: 20000, MaxTxSize: 16384}
+}
+
+// TestTransactionSubmitChecksSizeBeforeDecode submits bytes that are both
+// oversized and undecodable: the size refusal must win, since determining the
+// transaction type already runs the era decoders.
+func TestTransactionSubmitChecksSizeBeforeDecode(t *testing.T) {
+	t.Parallel()
+	submitter := &sizeCheckingSubmitter{}
+	adapter := &NodeAdapter{submitter: submitter}
+
+	_, err := adapter.TransactionSubmit(
+		context.Background(), []byte{0x84, 0xff},
+	)
+
+	var sizeErr shelley.MaxTxSizeUtxoError
+	require.ErrorAs(t, err, &sizeErr)
+	var rejected *TransactionRejectedError
+	require.ErrorAs(t, err, &rejected)
+	assert.Zero(t, submitter.calls)
 }
