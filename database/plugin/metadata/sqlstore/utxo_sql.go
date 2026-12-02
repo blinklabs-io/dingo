@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"math/bits"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -330,6 +331,25 @@ var (
 	// delete: 128 references bind 256 arguments.
 	sqliteOrRefSizes = [...]int{1, 2, 4, 8, 16, 32, 64, 128}
 )
+
+// statementRowCounts splits n rows, in order, into statements of at most
+// limit rows whose row counts come from a bounded set: limit, then the powers
+// of two below it. A multi-row statement's text depends on its row count, and
+// a write transaction prepares each text once, so a bounded set of counts lets
+// later flushes in the transaction reuse the statement instead of parsing a
+// new text for every count.
+func statementRowCounts(n, limit int) []int {
+	var counts []int
+	for ; n >= limit; n -= limit {
+		counts = append(counts, limit)
+	}
+	for n > 0 {
+		size := 1 << (bits.Len(uint(n)) - 1)
+		counts = append(counts, size)
+		n -= size
+	}
+	return counts
+}
 
 // sizeFor returns the smallest of sizes that holds n, or the largest.
 func sizeFor(sizes []int, n int) int {
