@@ -475,6 +475,35 @@ func TestFieldMaskWatchTxPerTransaction(t *testing.T) {
 	}
 }
 
+// The containing block is a field of each WatchTx transaction, so a mask can
+// select it like any other field.
+func TestFieldMaskWatchTxSelectsContainingBlock(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	stream, err := betawatchconnect.NewWatchServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	).WatchTx(
+		betaCtx(t),
+		connect.NewRequest(&betawatch.WatchTxRequest{
+			Intersect: []*betawatch.BlockRef{{
+				Slot:   env.blocks[0].Slot,
+				Hash:   env.blocks[0].Hash,
+				Height: env.blocks[0].Number,
+			}},
+			FieldMask: maskOf("block.native_bytes"),
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stream.Close() })
+	require.True(t, stream.Receive(), "stream error: %v", stream.Err())
+	require.True(t, proto.Equal(
+		&betawatch.AnyChainTx{Block: &betawatch.AnyChainBlock{
+			NativeBytes: maskTestNativeBytes(t, env.blocks[1]),
+		}},
+		stream.Msg().GetApply(),
+	), "%v", stream.Msg())
+}
+
 func TestFieldMaskReadStateTopLevel(t *testing.T) {
 	t.Parallel()
 	stub := &readStateLedgerStub{
