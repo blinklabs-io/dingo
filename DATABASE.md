@@ -7726,9 +7726,9 @@ ledger tip's slot; it never reads the index to its end. Every block must carry
 the metadata ID of its index key. Canonical slots must increase, with one
 exception: a Byron epoch boundary block shares its slot with the block after
 it, confirmed from the two blocks' metadata; every other repeated or decreasing
-slot is an error, and on resume the tip's point seeds the comparison. A block
-whose body is missing is skipped by the iterator; the writer's previous-hash
-check then sees the gap and stops the batch before it commits.
+slot is an error, and on resume the tip's point seeds the comparison. A missing
+or expired block body stops the pass with the read error (`ErrBlobKeyNotFound`
+for a missing body) before the batch commits.
 
 `Database.CountBlocksAndOldestSlot` (`database/block_inventory.go`) reads the
 retained block count and oldest retained slot from the checksummed
