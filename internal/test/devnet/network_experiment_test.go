@@ -18,6 +18,7 @@ package devnet
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,7 +115,33 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		topologyExperimentNode("dingo", 5101, true, true),
 		topologyExperimentNode("reference", 5102, false, false),
 	)
-	plan.Nodes[0].Process.InputFiles = map[string]string{path: digest}
+	require.Zero(t, plan.MeasurementNS%int64(time.Second))
+	resolvedPath := filepath.Join(filepath.Dir(path), "resolved-profile.json")
+	resolvedRaw, err := json.Marshal(map[string]any{
+		"name": "fast",
+		"genesis": map[string]any{
+			"slot_duration": 1, "epoch_length": 600,
+			"active_slots_coeff": 0.05, "parameter_k": 3,
+			"utxo": 0, "dreps": 0,
+		},
+		"generator": map[string]any{"epochs": 1, "init_cooldown": 0},
+		"node": map[string]any{
+			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
+		},
+		"derived": map[string]any{
+			"delegators_effective": 1, "utxo_stuffed": 0,
+			"genesis_future_offset": 0,
+			"generator_duration":    plan.MeasurementNS / int64(time.Second),
+			"shutdown_time":         nil,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(resolvedPath, resolvedRaw, 0o600))
+	resolvedDigest, err := experiment.FileSHA256(resolvedPath)
+	require.NoError(t, err)
+	plan.Nodes[0].Process.InputFiles = map[string]string{
+		path: digest, resolvedPath: resolvedDigest,
+	}
 	profileInputs := map[string]experiment.IOProfileInput{}
 	for _, name := range []string{
 		"resolved-profile", "genesis", "protocol-parameters", "topology",
@@ -126,6 +153,9 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 			Reason:      "not used by this validation fixture",
 		}
 	}
+	profileInputs["resolved-profile"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: resolvedPath, SHA256: resolvedDigest,
+	}
 	delay := int64(0)
 	plan.IOProfile = &experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
@@ -133,7 +163,15 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		Family:             "empty",
 		PopulationIdentity: experiment.IOProfilePopulationDefined,
 		MeasurementNS:      plan.MeasurementNS,
-		Inputs:             profileInputs,
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: 1_000_000_000, EpochLength: 600,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			StakeDelegators: 1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs: 1, GeneratorDurationNS: plan.MeasurementNS,
+		},
+		Inputs: profileInputs,
 		ArtifactRevisions: map[string]string{
 			"cardano-node": experiment.IOProfileSourceRevision,
 		},

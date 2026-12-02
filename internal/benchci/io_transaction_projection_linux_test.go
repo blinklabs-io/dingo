@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"math"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -330,6 +332,28 @@ func TestPopulateIOTransactionProjectionUsesAttestedReferenceEvidence(
 func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 	t.Parallel()
 	entry := experiment.IOProfileCatalog()[0]
+	resolvedPath := filepath.Join(t.TempDir(), "resolved-profile.json")
+	resolvedRaw, err := json.Marshal(map[string]any{
+		"name": entry.Name,
+		"genesis": map[string]any{
+			"slot_duration": 1, "epoch_length": 600,
+			"active_slots_coeff": 0.05, "parameter_k": 3,
+			"utxo": 0, "dreps": 0,
+		},
+		"generator": map[string]any{"epochs": 1, "init_cooldown": 0},
+		"node": map[string]any{
+			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
+		},
+		"derived": map[string]any{
+			"delegators_effective": 1, "utxo_stuffed": 0,
+			"genesis_future_offset": 0, "generator_duration": 3,
+			"shutdown_time": nil,
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(resolvedPath, resolvedRaw, 0o600))
+	resolvedDigest, err := experiment.FileSHA256(resolvedPath)
+	require.NoError(t, err)
 	startup := int64(0)
 	inputs := map[string]experiment.IOProfileInput{}
 	for _, name := range []string{
@@ -342,14 +366,25 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 			Reason:      "fixture has no " + name + " input",
 		}
 	}
+	inputs["resolved-profile"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: resolvedPath, SHA256: resolvedDigest,
+	}
 	profile := experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               entry.Name,
 		Family:             entry.Family,
 		PopulationIdentity: entry.PopulationIdentity,
 		MeasurementNS:      3_000_000_000,
-		Inputs:             inputs,
-		ArtifactRevisions:  map[string]string{"registry": "fixture"},
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: 1_000_000_000, EpochLength: 600,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			StakeDelegators: 1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs: 1, GeneratorDurationNS: 3_000_000_000,
+		},
+		Inputs:            inputs,
+		ArtifactRevisions: map[string]string{"registry": "fixture"},
 		NodeSettings: map[string]experiment.IOProfileNodeSettings{
 			"node": {
 				TransactionSubmissionStartupNS: &startup,
@@ -365,15 +400,30 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		false,
 		func(rows []experiment.Record) []experiment.Record {
 			for i := range rows {
-				if rows[i].Kind != "trial.preparation" {
-					continue
+				switch rows[i].Kind {
+				case "trial.preparation":
+					var plan resourcePlan
+					require.NoError(t, json.Unmarshal(rows[i].Data, &plan))
+					plan.IOProfile = &profile
+					plan.Nodes[0].Process.InputFiles = map[string]string{
+						resolvedPath: resolvedDigest,
+					}
+					raw, err := json.Marshal(plan)
+					require.NoError(t, err)
+					rows[i].Data = raw
+				case "process.start":
+					var started struct {
+						Identity experiment.ProcessIdentity `json:"identity"`
+						Spec     experiment.ProcessSpec     `json:"spec"`
+					}
+					require.NoError(t, json.Unmarshal(rows[i].Data, &started))
+					started.Spec.InputFiles = map[string]string{
+						resolvedPath: resolvedDigest,
+					}
+					raw, err := json.Marshal(started)
+					require.NoError(t, err)
+					rows[i].Data = raw
 				}
-				var plan resourcePlan
-				require.NoError(t, json.Unmarshal(rows[i].Data, &plan))
-				plan.IOProfile = &profile
-				raw, err := json.Marshal(plan)
-				require.NoError(t, err)
-				rows[i].Data = raw
 			}
 			return rows
 		},
