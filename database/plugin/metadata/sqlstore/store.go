@@ -1064,7 +1064,7 @@ func (s *Store) dbFromTxn(
 	}
 	db := s.instrumentedQueryer(sqlTransaction.tx)
 	if acc := sqlTransaction.overlayAccumulator; acc != nil &&
-		acc.overlay != nil {
+		(acc.overlay != nil || acc.spends != nil) {
 		db = barrierQueryer{queryer: db, store: s, accumulator: acc}
 	}
 	ctx := sqlTransaction.ctx
@@ -1293,8 +1293,9 @@ type sqlTxn struct {
 	batchBefore     map[*transactionBatchAccumulator]transactionBatchCheckpoint
 	batchSavepoints map[string]map[*transactionBatchAccumulator]transactionBatchCheckpoint
 	savepointOrder  []string
-	// overlayAccumulator holds the accumulator whose batch UTxO overlay is
-	// active on this transaction; dbFromTxn then hands out a barrierQueryer.
+	// overlayAccumulator holds the accumulator whose batch UTxO overlay or
+	// queued spends are active on this transaction; dbFromTxn then hands out
+	// a barrierQueryer.
 	overlayAccumulator *transactionBatchAccumulator
 	// locator names payloads by their position in the block being written;
 	// see SetPayloadLocator.

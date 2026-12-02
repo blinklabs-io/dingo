@@ -91,6 +91,9 @@ type transactionBatchAccumulator struct {
 	// overlay stages UTxO writes in memory when
 	// EnableLeiosClosureUtxoOverlay attached one; nil on the per-row path.
 	overlay *utxoOverlay
+	// spends queues a historical replay's spends until FlushBatch or a read
+	// barrier writes them; see batchSpends.
+	spends *batchSpends
 	// locator names payloads by their position in the block of the
 	// transaction being applied; see SetPayloadLocator.
 	locator types.PayloadLocator
@@ -130,6 +133,7 @@ type transactionBatchCheckpoint struct {
 	nonces          []models.BlockNonce
 	overlay         *utxoOverlay
 	overlayVersion  uint64
+	spends          *batchSpends
 }
 
 func (a *transactionBatchAccumulator) addStakeDeltas(
@@ -177,6 +181,7 @@ func (a *transactionBatchAccumulator) checkpoint() transactionBatchCheckpoint {
 	if a.overlay != nil {
 		checkpoint.overlayVersion = a.overlay.mutations
 	}
+	checkpoint.spends = a.spends.clone()
 	if len(a.stakeDeltas) > 0 {
 		checkpoint.stakeDeltas = make(
 			map[string]pendingStakeCredentialDelta,
@@ -215,6 +220,7 @@ func (a *transactionBatchAccumulator) restore(
 		a.overlay.err == nil {
 		a.overlay.err = errOverlaySavepoint
 	}
+	a.spends = checkpoint.spends.clone()
 }
 
 // Applying a transaction writes two rows. The identity row, which holds only
@@ -715,11 +721,15 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.opCertOrder = nil
 	a.nonces = nil
 	a.overlay = nil
+	a.spends = nil
 }
 
 // Len reports pending metadata rows for the API backfill batch bound.
 func (a *transactionBatchAccumulator) Len() int {
 	length := len(a.stakeDeltaOrder) + len(a.opCertOrder) + len(a.nonces)
+	if a.spends != nil {
+		length += len(a.spends.pending)
+	}
 	for i := range a.rows.entries {
 		length += len(a.rows.entries[i].rows)
 	}
@@ -776,7 +786,7 @@ func (s *Store) FlushBatch(
 	}
 	if !batched.rows.empty() || len(batched.stakeDeltaOrder) > 0 ||
 		len(batched.opCertOrder) > 0 || len(batched.nonces) > 0 ||
-		batched.overlay != nil {
+		batched.overlay != nil || batched.spends != nil {
 		if err := s.flushBlockNonces(batched, txn); err != nil {
 			return err
 		}
@@ -789,6 +799,10 @@ func (s *Store) FlushBatch(
 				if batched.overlay != nil {
 					return s.flushOverlay(ctx, db, batched)
 				}
+				// The spends' stake deltas join the queue below.
+				if err := s.writeBatchSpends(ctx, db, batched); err != nil {
+					return err
+				}
 				if err := batched.rows.flush(
 					ctx, db, s, s.dialect.ParameterLimit(),
 				); err != nil {
@@ -800,7 +814,7 @@ func (s *Store) FlushBatch(
 			return err
 		}
 	}
-	if transaction != nil && batched.overlay != nil {
+	if transaction != nil && (batched.overlay != nil || batched.spends != nil) {
 		transaction.setOverlayAccumulator(nil)
 	}
 	accumulator.Reset()
@@ -1169,7 +1183,24 @@ func (s *Store) setTransactionWithAccumulator(
 		transactionIsNew   bool
 		batchedStakeDeltas []stakeCredentialDelta
 		repairedUtxoIDs    []int64
+		// spends is the batch's spend queue when this write joins it, and
+		// the remaining variables what this write adds to it on success.
+		spends           *batchSpends
+		stagedSpends     []pendingSpend
+		producedForBatch []models.Utxo
+		producedInBatch  []bool
 	)
+	if overlay == nil && historicalBackfill && txn != nil &&
+		batchedAccumulator != nil && !batchedAccumulator.apiRowsOnly() {
+		if batchedAccumulator.spends == nil {
+			batchedAccumulator.spends = newBatchSpends()
+		}
+		spends = batchedAccumulator.spends
+		if transaction, ok := txn.(*sqlTxn); ok {
+			// Its handles now carry the read barrier.
+			transaction.setOverlayAccumulator(batchedAccumulator)
+		}
+	}
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1388,6 +1419,7 @@ func (s *Store) setTransactionWithAccumulator(
 			if err != nil {
 				return fmt.Errorf("create transaction outputs: %w", err)
 			}
+			producedForBatch, producedInBatch = producedModels, producedInserted
 			if batchedAccumulator != nil && s.storageMode == types.StorageModeAPI {
 				for i, created := range producedInserted {
 					if !created {
@@ -1452,6 +1484,18 @@ func (s *Store) setTransactionWithAccumulator(
 				[]stakeCredentialDelta, 0, len(transaction.Consumed()),
 			)
 			uniqueConsumed := uniqueConsumedInputs(transaction)
+			if spends != nil {
+				// The spends and their stake deltas are written with the
+				// batch; see batchSpends.
+				stagedSpends, err = spends.stageSpends(
+					uniqueConsumed, point.Slot, transactionID,
+					tolerateConsumedInputConflict,
+				)
+				if err != nil {
+					return err
+				}
+				uniqueConsumed = nil
+			}
 			for start := 0; start < len(uniqueConsumed); start += utxoSpendBatchSize {
 				end := min(start+utxoSpendBatchSize, len(uniqueConsumed))
 				spent, skipped, err := s.spendUtxos(
@@ -1523,6 +1567,9 @@ func (s *Store) setTransactionWithAccumulator(
 	}
 	if err != nil || batchedAccumulator == nil {
 		return err
+	}
+	if spends != nil {
+		spends.commit(producedForBatch, producedInBatch, stagedSpends)
 	}
 	retained := batchedAccumulator.overlay != nil
 	if !batchedAccumulator.apiRowsOnly() || retained {

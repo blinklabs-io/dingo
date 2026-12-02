@@ -136,6 +136,20 @@ output is live exactly while it has no `utxo_spend` row; `liveUtxo`,
 that test. The write is an append keyed by chain position, so replay inserts no
 spend by looking an output up in a secondary index of a changing column.
 
+A historical replay batch (the IndexerDB writer, API backfill) queues its spends
+in the batch accumulator instead (`batchSpends`, `batch_spends.go`) and writes
+them at `FlushBatch` in chain order, so a batch costs one spend lookup per 400
+producing transactions and one insert per 32 spends rather than both per
+transaction. A spend of an output the batch inserted is resolved from memory;
+any other is resolved by the lookup when the queue is written, which is when a
+conflict with a stored spend is reported. A spend's stake delta joins the
+accumulator's queued deltas only when its row is written, so a reader that nets
+those deltas against `utxo` counts it once. While spends are queued, every
+statement on the batch's transaction that names `utxo_spend` or
+`reward_live_stake` writes them first (`barrierQueryer`), so reads inside the
+batch see them. A rollback to a savepoint or of the transaction restores the
+queue with the rest of the accumulator.
+
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
 indexes by shape alone. `Store.OptimizePlannerStatsContext` runs a

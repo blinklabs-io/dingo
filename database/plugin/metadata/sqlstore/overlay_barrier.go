@@ -26,7 +26,9 @@ import (
 )
 
 // barrierQueryer is the handle dbFromTxn returns for a transaction with an
-// active batch UTxO overlay. Before any statement that names utxo,
+// active batch UTxO overlay or queued batch spends (batchSpends), which it
+// writes before any statement that names utxo_spend or reward_live_stake.
+// With an overlay, before any statement that names utxo,
 // utxo_pointer or reward_live_stake it writes the overlay's pending rows and
 // the ended blocks' stake deltas, so every reader -- known or not -- sees
 // the tables as the per-row path would have them. The check sits on the
@@ -39,6 +41,12 @@ type barrierQueryer struct {
 }
 
 func (q barrierQueryer) barrier(ctx context.Context, query string) error {
+	if q.accumulator.overlay == nil {
+		if q.accumulator.spends.dirty() && readsSpendState(query) {
+			return q.store.writeBatchSpends(ctx, q.queryer, q.accumulator)
+		}
+		return nil
+	}
 	if o := q.accumulator.overlay; o != nil && !o.flushing &&
 		(readsOverlayTables(query) || containsIdentifier(query, "utxo_address") || readsAssetTables(query) ||
 			(containsIdentifier(query, "account") && !deletesAccountRows(query))) {
@@ -150,6 +158,14 @@ func overlayReadBarrier(ctx context.Context, db queryer, query string) error {
 // it first, so the value and the read agree.
 func overlayReadBarrierAll(ctx context.Context, db queryer) error {
 	return overlayReadBarrier(ctx, db, "SELECT 1 FROM reward_live_stake")
+}
+
+// readsSpendState reports whether query names a table queued batch spends
+// change: utxo_spend, or reward_live_stake, whose readers net the queued
+// stake deltas against the utxo table.
+func readsSpendState(query string) bool {
+	return containsIdentifier(query, "utxo_spend") ||
+		containsIdentifier(query, "reward_live_stake")
 }
 
 // readsOverlayTables reports whether query names utxo, utxo_spend,
