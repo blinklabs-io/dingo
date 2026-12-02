@@ -149,6 +149,14 @@ var Manifest = []Index{
 		Columns: []string{"added_slot"},
 		Notes:   "Rollback range scan", Critical: true,
 	},
+	// The spender column's foreign key to transaction(id) needs this index so
+	// that deleting a transaction row does not scan utxo_spend.
+	{
+		Name: "idx_utxo_spend_spender_tx_id", Table: "utxo_spend",
+		Columns: []string{"spender_tx_id"},
+		Notes: "Consumer transaction lookup, rollback and " +
+			"foreign key child index", Critical: true,
+	},
 	// idx_utxo_staking_amount is deliberately NOT deferred.
 	// FlushBatch -> refreshRewardLiveStakeAggregates runs a per-credential
 	// live UTxO SUM (WHERE credential_tag = ? AND staking_key = ? AND the
