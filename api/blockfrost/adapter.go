@@ -756,23 +756,24 @@ func (a *NodeAdapter) CurrentEpoch(
 func (a *NodeAdapter) CurrentProtocolParams() (
 	ProtocolParamsInfo, error,
 ) {
-	pparams := a.ledgerState.GetCurrentPParamsForReporting()
+	// The IndexerDB's epoch row can lag the ledger across a rollover, so the
+	// epoch, its nonce and its parameters all come from one ledger snapshot.
+	epoch, nonce, pparams := a.ledgerState.
+		CurrentEpochNonceAndPParamsForReporting()
 	if pparams == nil {
 		// A Byron prefix has no protocol-parameter CBOR to report. Surface
 		// the sentinel so the handler can answer "not found" rather than
 		// reporting a node fault for an expected stage of a genesis sync.
 		return ProtocolParamsInfo{}, ErrProtocolParamsUnavailable
 	}
-	info, err := protocolParamsInfoFromNative(
-		pparams,
-		a.ledgerState.CurrentEpoch(),
-	)
+	info, err := protocolParamsInfoFromNative(pparams, epoch)
 	if err != nil {
 		return ProtocolParamsInfo{}, fmt.Errorf(
 			"convert current protocol parameters: %w",
 			err,
 		)
 	}
+	info.Nonce = hex.EncodeToString(nonce)
 	return info, nil
 }
 
@@ -877,6 +878,7 @@ func (a *NodeAdapter) EpochProtocolParams(
 			err,
 		)
 	}
+	info.Nonce = hex.EncodeToString(epochRow.Nonce)
 	return info, nil
 }
 
@@ -3037,25 +3039,26 @@ func protocolParamsInfoFromNative(
 	epoch uint64,
 ) (ProtocolParamsInfo, error) {
 	info := ProtocolParamsInfo{
-		Epoch:            epoch,
-		KeyDeposit:       "0",
-		PoolDeposit:      "0",
-		MinPoolCost:      "0",
-		CoinsPerUtxoSize: "0",
-		MaxTxExMem:       "0",
-		MaxTxExSteps:     "0",
-		MaxBlockExMem:    "0",
-		MaxBlockExSteps:  "0",
-		MaxValSize:       "0",
+		Epoch:       epoch,
+		KeyDeposit:  "0",
+		PoolDeposit: "0",
+		MinPoolCost: "0",
+		MinUtxo:     "0",
 	}
 	switch pp := pparams.(type) {
 	case *shelley.ShelleyProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
+		fillTPraosPParamsInfo(&info, pp.Decentralization, pp.ExtraEntropy)
+		info.MinPoolCost = strconv.FormatUint(pp.MinPoolCost, 10)
+		info.MinUtxo = strconv.FormatUint(uint64(pp.MinUtxoValue), 10)
 	case *mary.MaryProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
+		fillTPraosPParamsInfo(&info, pp.Decentralization, pp.ExtraEntropy)
 		info.MinPoolCost = strconv.FormatUint(pp.MinPoolCost, 10)
+		info.MinUtxo = strconv.FormatUint(uint64(pp.MinUtxoValue), 10)
 	case *alonzo.AlonzoProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
+		fillTPraosPParamsInfo(&info, pp.Decentralization, pp.ExtraEntropy)
 		fillAlonzoPParamsInfo(&info, pp.MinPoolCost, pp.AdaPerUtxoByte, pp.ExecutionCosts, pp.MaxTxExUnits, pp.MaxBlockExUnits, pp.MaxValueSize, pp.CollateralPercentage, pp.MaxCollateralInputs, pp.CostModels)
 	case *babbage.BabbageProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
@@ -3132,17 +3135,46 @@ func fillAlonzoPParamsInfo(
 	// Alonzo stores the protocol's per-word value while Babbage and later
 	// store the per-byte value. Blockfrost uses one era-neutral field for
 	// both, so preserve the native unit instead of relabelling it here.
-	info.CoinsPerUtxoSize = strconv.FormatUint(coinsPerUtxoUnit, 10)
-	info.PriceMem = ratToFloat64(executionCosts.MemPrice)
-	info.PriceStep = ratToFloat64(executionCosts.StepPrice)
-	info.MaxTxExMem = exUnitsMemString(maxTxExUnits)
-	info.MaxTxExSteps = exUnitsStepsString(maxTxExUnits)
-	info.MaxBlockExMem = exUnitsMemString(maxBlockExUnits)
-	info.MaxBlockExSteps = exUnitsStepsString(maxBlockExUnits)
-	info.MaxValSize = strconv.FormatUint(uint64(maxValueSize), 10)
-	info.CollateralPercent = uintToInt(collateralPercentage)
-	info.MaxCollateralInputs = uintToInt(maxCollateralInputs)
+	coinsPerUtxo := strconv.FormatUint(coinsPerUtxoUnit, 10)
+	info.CoinsPerUtxoSize = &coinsPerUtxo
+	// Blockfrost reports min_utxo as COALESCE(coins_per_utxo_size,
+	// min_utxo_value), so from Alonzo on it is the coins-per-UTxO value and
+	// the retained genesis minUTxOValue is never shown.
+	info.MinUtxo = coinsPerUtxo
+	priceMem := ratToFloat64(executionCosts.MemPrice)
+	info.PriceMem = &priceMem
+	priceStep := ratToFloat64(executionCosts.StepPrice)
+	info.PriceStep = &priceStep
+	maxTxExMem := exUnitsMemString(maxTxExUnits)
+	info.MaxTxExMem = &maxTxExMem
+	maxTxExSteps := exUnitsStepsString(maxTxExUnits)
+	info.MaxTxExSteps = &maxTxExSteps
+	maxBlockExMem := exUnitsMemString(maxBlockExUnits)
+	info.MaxBlockExMem = &maxBlockExMem
+	maxBlockExSteps := exUnitsStepsString(maxBlockExUnits)
+	info.MaxBlockExSteps = &maxBlockExSteps
+	maxValSize := strconv.FormatUint(uint64(maxValueSize), 10)
+	info.MaxValSize = &maxValSize
+	collateralPercent := uintToInt(collateralPercentage)
+	info.CollateralPercent = &collateralPercent
+	maxCollInputs := uintToInt(maxCollateralInputs)
+	info.MaxCollateralInputs = &maxCollInputs
 	info.CostModelsRaw = costModelsRaw(costModels)
+}
+
+// fillTPraosPParamsInfo maps the decentralisation parameter and extraEntropy,
+// which exist only through Alonzo. Babbage removed both, so later eras keep
+// d at 0 and extra_entropy null, as Blockfrost reports them.
+func fillTPraosPParamsInfo(
+	info *ProtocolParamsInfo,
+	decentralization *cbor.Rat,
+	extraEntropy lcommon.Nonce,
+) {
+	info.DecentralisationParam = ratToFloat64(decentralization)
+	if extraEntropy.Type == lcommon.NonceTypeNonce {
+		entropy := hex.EncodeToString(extraEntropy.Value[:])
+		info.ExtraEntropy = &entropy
+	}
 }
 
 // fillConwayPParamsInfo maps Conway-era governance and reference-script

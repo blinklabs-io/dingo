@@ -610,32 +610,43 @@ type EpochPoolStakeInfo struct {
 // ProtocolParamsInfo holds protocol parameter data needed
 // by the API.
 type ProtocolParamsInfo struct {
-	Epoch               uint64
-	MinFeeA             int
-	MinFeeB             int
-	MaxBlockSize        int
-	MaxTxSize           int
-	MaxBlockHeaderSize  int
-	KeyDeposit          string
-	PoolDeposit         string
-	EMax                int
-	NOpt                int
-	A0                  float64
-	Rho                 float64
-	Tau                 float64
-	ProtocolMajorVer    int
-	ProtocolMinorVer    int
-	MinPoolCost         string
-	CoinsPerUtxoSize    string
-	PriceMem            float64
-	PriceStep           float64
-	MaxTxExMem          string
-	MaxTxExSteps        string
-	MaxBlockExMem       string
-	MaxBlockExSteps     string
-	MaxValSize          string
-	CollateralPercent   int
-	MaxCollateralInputs int
+	Epoch              uint64
+	MinFeeA            int
+	MinFeeB            int
+	MaxBlockSize       int
+	MaxTxSize          int
+	MaxBlockHeaderSize int
+	KeyDeposit         string
+	PoolDeposit        string
+	EMax               int
+	NOpt               int
+	A0                 float64
+	Rho                float64
+	Tau                float64
+	ProtocolMajorVer   int
+	ProtocolMinorVer   int
+	MinPoolCost        string
+	// MinUtxo is minUTxOValue through Mary and the coins-per-UTxO value from
+	// Alonzo on, matching Blockfrost's min_utxo.
+	MinUtxo               string
+	DecentralisationParam float64
+	// ExtraEntropy is the extraEntropy nonce as hex, nil when it is neutral
+	// or the era has no such parameter.
+	ExtraEntropy *string
+	// Nonce is the epoch nonce as hex, empty when the node holds none.
+	Nonce string
+	// Alonzo-era execution, size and collateral parameters. These are nil
+	// for pre-Alonzo eras where they do not exist.
+	CoinsPerUtxoSize    *string
+	PriceMem            *float64
+	PriceStep           *float64
+	MaxTxExMem          *string
+	MaxTxExSteps        *string
+	MaxBlockExMem       *string
+	MaxBlockExSteps     *string
+	MaxValSize          *string
+	CollateralPercent   *int
+	MaxCollateralInputs *int
 	// Conway-era governance and reference-script parameters. These are nil
 	// for pre-Conway eras where they do not apply.
 	PvtMotionNoConfidence      *float64
