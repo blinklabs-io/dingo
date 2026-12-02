@@ -2670,9 +2670,24 @@ func TestHandleTransactionSubmitErrors(t *testing.T) {
 			wantMessage: "transaction body is empty",
 		},
 		{
-			name:        "invalid cbor",
+			name:        "not a cbor list",
 			contentType: "application/cbor",
-			body:        "not-cbor",
+			body:        "invalid CBOR",
+			nodeErr:     ErrInvalidTransaction,
+			wantStatus:  http.StatusBadRequest,
+			wantError:   "Bad Request",
+			wantMessage: `{"contents":{"contents":[` + strings.Repeat(
+				`"DecoderErrorDeserialiseFailure \"Shelley Tx\" `+
+					`(DeserialiseFailure 0 \"expected list len or indef\")",`,
+				5,
+			) + `"DecoderErrorDeserialiseFailure \"Shelley Tx\" ` +
+				`(DeserialiseFailure 0 \"expected list len or indef\")"` +
+				`],"tag":"TxCmdTxReadError"},"tag":"TxSubmitFail"}`,
+		},
+		{
+			name:        "malformed cbor list",
+			contentType: "application/cbor",
+			body:        "\x84\x00",
 			nodeErr:     ErrInvalidTransaction,
 			wantStatus:  http.StatusBadRequest,
 			wantError:   "Bad Request",
@@ -2852,7 +2867,11 @@ func TestHandleEpochParamsInvalidEpoch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Missing, out of range or malformed epoch_number.", resp.Message)
+	assert.Equal(
+		t,
+		"Missing, out of range or malformed epoch_number.",
+		resp.Message,
+	)
 }
 
 func TestHandleEpochParamsNotFound(t *testing.T) {

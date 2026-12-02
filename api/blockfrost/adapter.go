@@ -3617,7 +3617,9 @@ type assetFilter struct {
 
 // parseUTxOAddress parses the address of a UTxO listing. Errors wrap
 // ErrInvalidAddress.
-func (a *NodeAdapter) parseUTxOAddress(address string) (lcommon.Address, error) {
+func (a *NodeAdapter) parseUTxOAddress(
+	address string,
+) (lcommon.Address, error) {
 	addr, err := lcommon.NewAddress(address)
 	if err != nil {
 		return lcommon.Address{}, fmt.Errorf(
@@ -4241,6 +4243,10 @@ func (a *NodeAdapter) Transaction(
 // works while the sentinel is the outermost prefix.
 type TransactionRejectedError struct {
 	Cause error
+	// AllInputsSpent marks a Conway rejection in which none of the
+	// transaction's spending inputs exist, the case cardano-node reports as a
+	// mempool failure ahead of every ledger rule.
+	AllInputsSpent bool
 }
 
 func (e *TransactionRejectedError) Error() string {
@@ -4337,7 +4343,10 @@ func (a *NodeAdapter) TransactionSubmit(
 				err,
 			)
 		}
-		return "", &TransactionRejectedError{Cause: err}
+		return "", &TransactionRejectedError{
+			Cause:          err,
+			AllInputsSpent: allSpendInputsMissing(tx, err),
+		}
 	}
 	return tx.Hash().String(), nil
 }

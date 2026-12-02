@@ -1348,21 +1348,23 @@ func (b *Blockfrost) handleTransactionSubmit(
 				"transaction rejected by the mempool",
 				"error", err,
 			)
-			writeError(
+			if rejected, ok := errors.AsType[*TransactionRejectedError](err); ok &&
+				rejected.AllInputsSpent {
+				writeBadRequest(w, allInputsSpentMessage)
+				return
+			}
+			writeBadRequest(
 				w,
-				http.StatusBadRequest,
-				"Bad Request",
 				"Transaction rejected: "+transactionRejectionReason(err),
 			)
 			return
 		}
 		if errors.Is(err, ErrInvalidTransaction) {
-			writeError(
-				w,
-				http.StatusBadRequest,
-				"Bad Request",
-				"Invalid transaction CBOR.",
-			)
+			if message, ok := notACBORListMessage(txCbor); ok {
+				writeBadRequest(w, message)
+				return
+			}
+			writeBadRequest(w, "Invalid transaction CBOR.")
 			return
 		}
 		if errors.Is(err, ErrMempoolUnavailable) {
