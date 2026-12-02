@@ -598,7 +598,7 @@ func (ls *LedgerState) validateForkCandidate(
 			candidate.prevEraPParams = prevPParams
 			candidate.syntheticV2CostModelInEffect = synthetic
 			candidate.epochCache = slices.Clone(epochCache)
-			ls.setForkValidationConsensus(txn, &candidate)
+			ls.setValidationConsensus(txn, &candidate)
 		}
 		stageConsensus()
 		for _, block := range blocks {

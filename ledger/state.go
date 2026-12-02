@@ -10746,7 +10746,7 @@ func (ls *LedgerState) ledgerProcessBlock(
 				block.BlockNumber(),
 			)
 			delta.Offsets = offsets
-			delta.consensus = ls.forkValidationConsensus(txn)
+			delta.consensus = ls.validationConsensus(txn)
 			delta.expandedIndexOffset = expandedIndexOffset
 			delta.strictConsumedInputs = strictConsumedInputs
 			if !shouldValidate && blockDonation > 0 {
@@ -11035,7 +11035,7 @@ func (ls *LedgerState) ledgerProcessBlock(
 				block.BlockNumber(),
 			)
 			delta.Offsets = offsets
-			delta.consensus = ls.forkValidationConsensus(txn)
+			delta.consensus = ls.validationConsensus(txn)
 		}
 		if err := delta.donate(blockDonation); err != nil {
 			delta.Release()
@@ -15625,6 +15625,7 @@ func validationReferenceSlot(
 }
 
 type txValidationSnapshot struct {
+	consensus      *consensusSnapshot
 	generation     uint64
 	tipPoint       ocommon.Point
 	tip            ochainsync.Tip
@@ -15757,6 +15758,7 @@ func (ls *LedgerState) txValidationSnapshot() txValidationSnapshot {
 		ls.metrics.slotClockFallbacks.Inc()
 	}
 	return txValidationSnapshot{
+		consensus:  consensusState,
 		generation: consensusState.generation,
 		tipPoint: ocommon.Point{
 			Slot: tipState.currentTip.Point.Slot,
@@ -16218,6 +16220,14 @@ func (ls *LedgerState) tickTxValidationSnapshot(
 	if rollover.RealV2CostModelObserved {
 		snapshot.syntheticV2CostModelInEffect = false
 	}
+	projected := *snapshot.consensus
+	projected.currentEpoch = snapshot.currentEpochInfo
+	projected.currentEra = snapshot.currentEra
+	projected.currentPParams = snapshot.currentPParams
+	projected.prevEraPParams = snapshot.prevEraPParams
+	projected.epochCache = rollover.NewEpochCache
+	projected.syntheticV2CostModelInEffect = snapshot.syntheticV2CostModelInEffect
+	snapshot.consensus = &projected
 	return nil
 }
 
@@ -16267,6 +16277,11 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 	// prior certificate and governance changes, but must never persist them.
 	rollbackValidationSession := errRollbackLedgerValidationSession
 	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+		if readWrite || needsTick {
+			//nolint:contextcheck // Validation uses txn and always rolls back.
+			ls.setValidationConsensus(txn, nil)
+		}
+		var projectedConsensus *consensusSnapshot
 		if needsTick {
 			// The snapshot was taken before this transaction was acquired,
 			// and the real rollover may have committed in between; ticking
@@ -16282,6 +16297,12 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 					snapshot.referenceSlot,
 					err,
 				)
+			}
+			projectedConsensus = snapshot.consensus
+			//nolint:contextcheck // Validation uses txn and always rolls back.
+			ls.setValidationConsensus(txn, projectedConsensus)
+			if err := ls.utxoSetValidationError(txn); err != nil {
+				return err
 			}
 		}
 		if validationBlock != nil &&
@@ -16407,6 +16428,7 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 			blockNumber uint64,
 		) error {
 			delta := NewLedgerDelta(point, eraID, blockNumber)
+			delta.consensus = projectedConsensus
 			delta.skipConsumedInputRecovery = leiosClosureSemantics
 			delta.addTransaction(tx, index)
 			defer delta.Release()
@@ -16429,11 +16451,14 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				TxOffsets:   txOffsets,
 				UtxoOffsets: utxoOffsets,
 			}
-			return delta.applyWithoutRecordingDonations(
+			if err := delta.applyWithoutRecordingDonations(
 				ctx,
 				ls,
 				txn,
-			)
+			); err != nil {
+				return err
+			}
+			return ls.utxoSetValidationError(txn)
 		}
 		resolve := func(refs []models.UtxoId) ([]models.Utxo, error) {
 			return ls.utxosByRefsForValidation(refs, txn)
@@ -16473,9 +16498,13 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 		); err != nil {
 			return err
 		}
+		if err := ls.utxoSetValidationError(txn); err != nil {
+			return err
+		}
 		return rollbackValidationSession
 	})
-	if errors.Is(err, rollbackValidationSession) {
+	// A wrapped sentinel can carry a second error from the rollback itself.
+	if err == rollbackValidationSession { //nolint:errorlint // successful rollback returns this exact sentinel
 		return nil
 	}
 	return err

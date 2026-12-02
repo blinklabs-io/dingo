@@ -99,7 +99,7 @@ func TestForkCandidateTransactionDeltasReadCandidateConsensus(t *testing.T) {
 					ls.utxoSetBatchForTxn(dbadapter.Txn(txn), func(b *utxoSetBatch) {
 						b.validationOnly = true
 					})
-					ls.setForkValidationConsensus(dbadapter.Txn(txn), &snapshot)
+					ls.setValidationConsensus(dbadapter.Txn(txn), &snapshot)
 				}
 				delta, err := ls.ledgerProcessBlock(
 					context.Background(), txn,
@@ -182,7 +182,7 @@ func TestForkCandidateStagingUsesCandidateEpoch(t *testing.T) {
 		ls.utxoSetBatchForTxn(wrapped, func(b *utxoSetBatch) {
 			b.validationOnly = true
 		})
-		ls.setForkValidationConsensus(wrapped, &snapshot)
+		ls.setValidationConsensus(wrapped, &snapshot)
 		assert.Equal(t, uint64(13), ls.stagingEpoch(wrapped))
 		return nil
 	}))

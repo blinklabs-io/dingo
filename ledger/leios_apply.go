@@ -565,7 +565,7 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			uint(dijkstra.EraIdDijkstra),
 			rbBlockNumber,
 		)
-		delta.consensus = ls.forkValidationConsensus(txn)
+		delta.consensus = ls.validationConsensus(txn)
 		delta.Offsets = offsets
 		delta.expandedIndexOffset = expandedIndexOffset
 		delta.closureContextSlot = contextSlot
