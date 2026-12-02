@@ -129,12 +129,20 @@ func (s *syncServiceServer) FetchBlock(
 			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
-		charge := s.version.storedBytesCharge(len(block.Cbor))
+		native, err := nativeBlockBytes(block.Type, block.Cbor)
+		if err != nil {
+			return nil, err
+		}
+		// v1beta repeats the stored block's output bytes as original_cbor,
+		// which the envelope header is not part of, so only the stored bytes
+		// are charged per version and the header once.
+		charge := s.version.storedBytesCharge(len(block.Cbor)) +
+			len(native) - len(block.Cbor)
 		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
 		budget.add(charge)
-		acb, err := anyChainBlockFromModel(s.version, block)
+		acb, err := anyChainBlock(s.version, block, native)
 		if err != nil {
 			return nil, err
 		}
@@ -493,12 +501,16 @@ func (s *syncServiceServer) followTipResponse(
 		if err != nil {
 			return nil, fmt.Errorf("convert block: %w", err)
 		}
+		native, err := nativeBlockBytes(next.Block.Type, next.Block.Cbor)
+		if err != nil {
+			return nil, err
+		}
 		var acb sync.AnyChainBlock
 		acbc := sync.AnyChainBlock_Cardano{
 			Cardano: tmpBlock,
 		}
 		acb.Chain = &acbc
-		acb.NativeBytes = next.Block.Cbor
+		acb.NativeBytes = native
 		resp = &sync.FollowTipResponse{
 			Action: &sync.FollowTipResponse_Apply{
 				Apply: &acb,
