@@ -742,7 +742,9 @@ func (a *NodeAdapter) CurrentEpoch(
 			err,
 		)
 	}
-	return a.epochInfoFor(ctx, tipEpoch, tip.Point.Slot)
+	// The latest epoch keeps answering while a bootstrap's backfill is still
+	// filling in the blocks below the anchor.
+	return a.epochInfoFor(ctx, tipEpoch, tip.Point.Slot, false)
 }
 
 // CurrentProtocolParams returns the current protocol
