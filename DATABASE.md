@@ -150,8 +150,9 @@ the batch reads no input address per transaction. The queue also holds each
 transaction's `utxo_collateral_edge` and `utxo_reference_edge` rows, in input
 order and naming each output once per set: the id of an output the batch
 inserted comes from memory and that of a stored one from the same lookup, and
-an output with no stored row has no edge. They are written with the address
-rows, by multi-row `INSERT ... ON CONFLICT (utxo_id, tx_id) DO NOTHING`, so a
+an output with no stored row has no edge. The flush that queues the batch's
+address rows writes the edges on their own first, by multi-row
+`INSERT ... ON CONFLICT (utxo_id, tx_id) DO NOTHING`, so a
 transaction the batch applies twice keeps one edge per output. While edges are
 queued, every statement on the batch's transaction that names an edge table
 writes them first (`barrierQueryer`). A spend's stake delta joins the
@@ -345,8 +346,8 @@ transaction. The writes a replay batch issues many times per transaction take
 their row counts from a bounded set, so a later write reuses the statement
 instead of parsing a new text: the queued outputs are written in statements
 of the largest count the parameter limit allows and then of descending powers
-of two, and the DRep power reads pad their credential list with NULL to the
-next power of two.
+of two, and the account reads that keep the DRep power aggregates current pad
+their credential list with NULL to the next power of two.
 
 Applying a transaction inserts its identity row, `INSERT INTO "transaction"
 (hash) ... ON CONFLICT (hash) DO NOTHING` (the existing id is read back on a
