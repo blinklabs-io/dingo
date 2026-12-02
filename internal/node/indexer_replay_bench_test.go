@@ -17,6 +17,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -147,6 +148,34 @@ func replayStatements(
 	return sqlStatements(tb, reg) - before, probe.batches, probe.blocks
 }
 
+// iterationTB scopes the cleanups and temporary directories of one
+// benchmark iteration, which testing.B would otherwise hold until every
+// iteration has run: each replay opens two stores over copies of the chain.
+type iterationTB struct {
+	testing.TB
+	cleanups []func()
+}
+
+func (t *iterationTB) Cleanup(f func()) {
+	t.cleanups = append(t.cleanups, f)
+}
+
+func (t *iterationTB) TempDir() string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "dingo-replay-bench-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	return dir
+}
+
+// close runs the iteration's cleanups, last registered first.
+func (t *iterationTB) close() {
+	for i := len(t.cleanups) - 1; i >= 0; i-- {
+		t.cleanups[i]()
+	}
+	t.cleanups = nil
+}
+
 // BenchmarkIndexerReplay replays the repository's preview blocks into an
 // IndexerDB, reporting blocks per second and statements per batch.
 func BenchmarkIndexerReplay(b *testing.B) {
@@ -154,7 +183,9 @@ func BenchmarkIndexerReplay(b *testing.B) {
 	var batches, blocks int
 	for range b.N {
 		b.StopTimer()
-		s, bt, bl := replayStatements(b, b.StartTimer, b.StopTimer)
+		iteration := &iterationTB{TB: b}
+		s, bt, bl := replayStatements(iteration, b.StartTimer, b.StopTimer)
+		iteration.close()
 		statements, batches, blocks = s, bt, bl
 	}
 	b.ReportMetric(float64(blocks)*float64(b.N)/b.Elapsed().Seconds(), "blocks/s")

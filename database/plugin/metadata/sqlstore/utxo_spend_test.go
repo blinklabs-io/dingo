@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -122,10 +123,7 @@ func TestSpendIsAnAppendedRow(t *testing.T) {
 	require.Zero(t, live.DeletedSlot)
 	_, _, found := spendRowOf(t, store, fx.consumedTxID, 0)
 	require.False(t, found, "an unspent output has no spend row")
-	var before string
-	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT group_concat(id || ':' || amount) FROM utxo`,
-	).Scan(&before))
+	before := utxoRowsOf(t, store, fx.consumedTxID)
 
 	require.NoError(t, store.SetTransaction(
 		fx.tx, fx.point, 0, fx.certDeposits, false, nil, 0,
@@ -146,12 +144,35 @@ func TestSpendIsAnAppendedRow(t *testing.T) {
 	state, err := store.GetUtxoSpendState(fx.consumedTxID, 0, nil)
 	require.NoError(t, err)
 	require.Equal(t, fx.point.Slot, state.DeletedSlot)
-	var after string
-	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT group_concat(id || ':' || amount) FROM utxo WHERE tx_id =
-(SELECT id FROM "transaction" WHERE hash = ?)`, fx.consumedTxID,
-	).Scan(&after))
-	require.Equal(t, before, after, "a spend must not rewrite the output row")
+	require.Equal(t, before, utxoRowsOf(t, store, fx.consumedTxID),
+		"a spend must not rewrite the output row")
+}
+
+// utxoRowsOf renders every column of the outputs of the transaction hash
+// names, so a comparison sees a change to any of them.
+func utxoRowsOf(t *testing.T, store *Store, hash []byte) []string {
+	t.Helper()
+	rows, err := store.writeDB.Query(
+		`SELECT * FROM utxo WHERE tx_id =
+(SELECT id FROM "transaction" WHERE hash = ?) ORDER BY id`, hash,
+	)
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	var out []string
+	for rows.Next() {
+		values := make([]any, len(cols))
+		dest := make([]any, len(cols))
+		for i := range values {
+			dest[i] = &values[i]
+		}
+		require.NoError(t, rows.Scan(dest...))
+		out = append(out, fmt.Sprintf("%v", values))
+	}
+	require.NoError(t, rows.Err())
+	require.NotEmpty(t, out)
+	return out
 }
 
 // A rollback to a slot removes the spend rows above it and no others, and the

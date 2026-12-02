@@ -627,7 +627,8 @@ SELECT tx_id, output_idx + 4, staking_key, credential_tag,
 
 // A resumed backfill runs the incremental optimizer over statistics collected
 // before the interrupted run, after that run grew the tables. The batched
-// spend lookup must plan as it would after a full ANALYZE of the same data.
+// spend lookup, and the statistics-sensitive probe, must plan as they would
+// after a full ANALYZE of the same data.
 func TestResumedPlannerStatsKeepFullAnalyzeSpendPlan(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
@@ -651,11 +652,36 @@ SELECT tx_id, output_idx + ?, staking_key, credential_tag,
 	require.True(t, result.Supported)
 	require.True(t, result.Changed, "the optimizer must re-analyze utxo")
 	resumed := poolPlans(t, store.writeDB, 1)[0]
+	resumedSpend := spendLookupPlan(t, store)
 
 	require.NoError(t, store.UpdatePlannerStats())
 	full := poolPlans(t, store.writeDB, 1)[0]
 	require.Contains(t, full, "idx_utxo_tx_id_output_idx")
 	require.Equal(t, full, resumed)
+	fullSpend := spendLookupPlan(t, store)
+	require.Contains(t, fullSpend, "idx_utxo_tx_id_output_idx")
+	require.Equal(t, fullSpend, resumedSpend)
+}
+
+// spendLookupPlan returns the plan of the production spend lookup for two
+// stored producers.
+func spendLookupPlan(t *testing.T, store *Store) string {
+	t.Helper()
+	var hashes [][]byte
+	rows, err := store.writeDB.Query(
+		`SELECT hash FROM "transaction" ORDER BY id LIMIT 2`,
+	)
+	require.NoError(t, err)
+	for rows.Next() {
+		var hash []byte
+		require.NoError(t, rows.Scan(&hash))
+		hashes = append(hashes, hash)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Len(t, hashes, 2)
+	query, args := store.utxoSQL().spendLookup(hashes)
+	return queryPlan(t, store.writeDB, query, args...)
 }
 
 // countingOptimizeDialect returns the SQLite dialect with its planner

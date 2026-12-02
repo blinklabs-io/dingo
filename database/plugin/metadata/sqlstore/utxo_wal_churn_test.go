@@ -245,14 +245,13 @@ func walSize(t *testing.T, path string) int64 {
 	return info.Size()
 }
 
-// TestSpentStakingIndexDirtiesFewPagesPerBlock applies blocks of transactions
+// TestSpendSlotIndexDirtiesFewPagesPerBlock applies blocks of transactions
 // through SetTransaction on a populated file-backed WAL database and counts
-// the WAL frames written to idx_utxo_deleted_staking_amount. An index that
-// holds every live output ordered by credential and amount dirties an
-// unrelated leaf for each created and each spent output; one that holds spent
-// outputs only is appended to at its right edge by a spend and untouched by a
-// creation.
-func TestSpentStakingIndexDirtiesFewPagesPerBlock(t *testing.T) {
+// the WAL frames written to idx_utxo_spend_slot. Spend slots only rise, so a
+// block's spends are appended at the index's right edge and dirty a few
+// pages however many outputs it spends; an index keyed on anything else
+// would dirty an unrelated leaf per spend.
+func TestSpendSlotIndexDirtiesFewPagesPerBlock(t *testing.T) {
 	t.Parallel()
 	testutil.SkipUnderRace(
 		t,
@@ -266,7 +265,7 @@ func TestSpentStakingIndexDirtiesFewPagesPerBlock(t *testing.T) {
 		blocks        = 10
 		outputsPerTx  = 2
 		inputsPerTx   = 2
-		measuredIndex = "idx_utxo_deleted_staking_amount"
+		measuredIndex = "idx_utxo_spend_slot"
 	)
 	cases := []struct {
 		mix string
@@ -323,6 +322,9 @@ func TestSpentStakingIndexDirtiesFewPagesPerBlock(t *testing.T) {
 				require.NoError(t, txn.Commit())
 			}
 			counts := walFramesByBtree(t, store, path, start)
+			require.Positive(t, counts[measuredIndex],
+				"%s: no frames attributed to %s; all b-trees: %v",
+				tc.mix, measuredIndex, counts)
 			perBlock := float64(counts[measuredIndex]) / blocks
 			t.Logf(
 				"%s: %.1f frames per block on %s (utxo=%d); all b-trees: %v",

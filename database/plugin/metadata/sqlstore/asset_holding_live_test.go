@@ -536,7 +536,9 @@ func TestAssetHoldingSpendStateFollowsSpendRows(t *testing.T) {
 		require.NotZero(t, spent)
 		require.NotZero(t, total)
 		require.NoError(t, store.SetUtxosNotDeletedAfterSlot(20, nil))
-		holdingSpendCounts(t, store)
+		// Only the slot-20 spend of 0x10#0 and its two holdings remain.
+		spent, _ = holdingSpendCounts(t, store)
+		require.Equal(t, 2, spent)
 	}
 	t.Run("batched", func(t *testing.T) {
 		t.Parallel()

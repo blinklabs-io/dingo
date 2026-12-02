@@ -784,14 +784,25 @@ func TestWriterRefusesABlockHistoryThatDoesNotStartAtGenesis(t *testing.T) {
 		ErrChainNotFromGenesis)
 }
 
-// overlapProbe holds the write of the batch starting at block hold until the
-// batch starting at block next is being prepared, and records whether it had
-// to give up waiting.
+// overlapProbe makes the write of the batch starting at block hold and the
+// preparation of the batch starting at block next wait for each other: each
+// gives up, and records it, unless the other has started. Only a writer that
+// prepares the next batch while the current one is being written passes;
+// one that prepares it before or after that write leaves one side waiting.
 type overlapProbe struct {
 	syncRowIndexer
 	hold, next uint64
 	prepared   chan struct{}
+	writing    chan struct{}
 	gaveUp     atomic.Bool
+}
+
+func (p *overlapProbe) await(ch <-chan struct{}) {
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		p.gaveUp.Store(true)
+	}
 }
 
 func (p *overlapProbe) Prepare(
@@ -799,6 +810,7 @@ func (p *overlapProbe) Prepare(
 ) PreparedBlocks {
 	if blocks[0].Number == p.next {
 		close(p.prepared)
+		p.await(p.writing)
 	}
 	return p.syncRowIndexer.Prepare(ctx, blocks)
 }
@@ -808,11 +820,8 @@ func (p *overlapProbe) IndexBlocks(
 	blocks []models.Block,
 ) error {
 	if blocks[0].Number == p.hold {
-		select {
-		case <-p.prepared:
-		case <-time.After(10 * time.Second):
-			p.gaveUp.Store(true)
-		}
+		close(p.writing)
+		p.await(p.prepared)
 	}
 	return p.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
 }
@@ -823,7 +832,10 @@ func TestCatchUpPreparesNextBatchWhileWriting(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t)
 	chain := newFakeChain(9, "a")
-	idx := &overlapProbe{hold: 3, next: 6, prepared: make(chan struct{})}
+	idx := &overlapProbe{
+		hold: 3, next: 6,
+		prepared: make(chan struct{}), writing: make(chan struct{}),
+	}
 	w := NewWriter(store, chain, idx, nil, 3)
 	require.NoError(t, w.CatchUp(t.Context()))
 	require.False(

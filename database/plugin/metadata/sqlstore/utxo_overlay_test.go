@@ -204,6 +204,12 @@ func TestBatchUtxoOverlayStatementPlans(t *testing.T) {
 		lookupQuery, lookupArgs := sqliteUtxoSQL.spendLookup(hashes)
 		spend := connQueryPlan(t, conn, lookupQuery, lookupArgs...)
 		require.Contains(t, spend,
+			"SEARCH t USING COVERING INDEX idx_transaction_hash (hash=?)",
+			stage.name+": "+spend)
+		require.Contains(t, spend,
+			"SEARCH u USING INDEX idx_utxo_tx_id_output_idx (tx_id=?)",
+			stage.name+": "+spend)
+		require.Contains(t, spend,
 			"SEARCH s USING INTEGER PRIMARY KEY (rowid=?)",
 			stage.name+": "+spend)
 		require.NotContains(t, spend, "SCAN", stage.name+": "+spend)

@@ -232,6 +232,15 @@ func TestCreateUtxoBindsEmptyNullableHashesAsSQLNull(t *testing.T) {
 		AddedSlot: 1,
 	}
 	require.NoError(t, store.CreateUtxo(nil, utxo))
+	var datumHash, paymentKey, stakingKey any
+	require.NoError(t, store.writeDB.QueryRow(
+		"SELECT datum_hash, payment_key, staking_key FROM utxo WHERE id = ?",
+		utxo.ID,
+	).Scan(&datumHash, &paymentKey, &stakingKey))
+	require.Nil(t, datumHash)
+	require.Nil(t, paymentKey)
+	require.Nil(t, stakingKey)
+	// The spender is not a column: an unspent output has no spend row.
 	var spends int
 	require.NoError(t, store.writeDB.QueryRow(
 		"SELECT COUNT(*) FROM utxo_spend WHERE utxo_id = ?",
