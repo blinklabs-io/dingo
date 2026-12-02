@@ -61,7 +61,7 @@ func TestStorageFeatureBackfillStopRetainsManagerUntilWorkerExits(t *testing.T) 
 	require.Same(t, m, n.storageFeatureBackfill.Load())
 	require.False(t, m.txReady.Load())
 
-	m.publishResult(plugin.StorageFeatureTxHistoryBackfill, nil)
+	m.publishResult(plugin.StorageFeatureTxHistoryBackfill, 0, nil)
 	require.False(t, m.txReady.Load(), "a stopped worker cannot restore readiness")
 
 	m.wg.Done()
@@ -240,7 +240,8 @@ func TestTransactionHistoryBackfillResumesFromRetainedBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready, "a newer ledger tip is unavailable until indexed")
 	ls.SetTipForTesting(ochainsync.Tip{
-		Point: ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
+		Point:       ocommon.NewPoint(last.SlotNumber(), last.Hash().Bytes()),
+		BlockNumber: last.BlockNumber(),
 	})
 
 	// The query database keeps the manager it was constructed with. Quiescing

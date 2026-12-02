@@ -3059,7 +3059,7 @@ UTxO changes. Their tags and markers are declared in
 | `3` + transaction hash (32 bytes) | the transaction index: one row per transaction the ledger has applied on its chain, valued with the slot of the block it was applied in (8 bytes, big-endian), its position in that block (4 bytes, big-endian), its era id (1 byte), a phase-2 validity flag (1 byte) and the block's hash. A Leios closure transaction names the ranking block that certified its endorser block; a genesis transaction names slot 0 and the genesis hash. A live-ledger row is journaled at its block's slot, so a rollback removes entries for the blocks it undoes, and is never pruned: endorser-block deduplication, input provenance in replay recovery and the continuation audit, spent-output resolution and governance proposal repair look up transactions of any age. Core `tx_history_backfill` rows are not journaled; each carries an `mtxbo1:` ownership marker until live ledger application takes ownership, and history expiry removes only the marked rows of the block being expired and raises the earliest covered slot, a rollback moves the lineage back by the security parameter, and a reset removes only rows that remain marked. A row is 79 bytes of key and value, plus a 42-byte state journal entry while its live-ledger block is inside the rollback window |
 | `mtxindex` | set once the transaction index is loaded from the store (`IterateAppliedTransactions`: every `applied_transaction` row joined to its `transaction` hash, with its block hash read through `block_identity`); the rows stream through a write batch, a load that stops partway leaves no marker and starts over, and the ledger indexes every transaction it applies from then on |
 | `mtxbf1:tx_history_backfill` | version byte, completion flag, next canonical block ID, earliest covered slot, optional last block ID/slot/hash; committed atomically with core `tx_history_backfill` rows, rewritten with the rows that history expiry or a rollback removes, and removed on a reset or a full bootstrap/import that replaces the transaction index |
-| `mtxbo1:` + transaction hash (32 bytes) | one-byte presence marker identifying a `3` row inserted by core `tx_history_backfill`; ordinary ledger application removes the marker as it takes ownership, a lineage reset removes only marked rows, and a full bootstrap/import drops the markers with the transaction index |
+| `mtxbo1:` + slot (8 bytes, big-endian) + block hash (32 bytes) + transaction hash (32 bytes) | one-byte presence marker identifying a `3` row inserted by core `tx_history_backfill`; the block prefix locates rows to expire even after the announcing body of a certified Leios closure has expired. Ordinary ledger application removes the marker as it takes ownership, a lineage reset removes only marked rows, and a full bootstrap/import drops the markers with the transaction index |
 | `mdelegations` | set once every pool delegation certificate is loaded from the store (`IterateStakeDelegationEvents` over the four delegation tables, with the effective slot from `leios_transaction_context`) |
 | `G` + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a `genesis_delegation` row: genesis key hash, delegate hash and VRF key hash |
 | `M` + slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a MIR certificate: source pot, target pot or per-credential amounts |
@@ -5010,7 +5010,7 @@ uses a schema, and MySQL a database, named `dingo_indexer_` followed by the firs
 configured schema name (empty on MySQL), another zero byte and `datum_index`,
 hex-encoded. Backups, restores, resets and restore-target checks for this store
 cover only that derived namespace. Its schema contains only `datum`,
-`backfill_checkpoint`, `sync_state`, the node-setting identity tables, and
+`datum_occurrence`, `backfill_checkpoint`, `sync_state`, the node-setting identity tables, and
 migration bookkeeping. The `datum` table keeps only the unique `hash` index,
 never the duplicate
 `idx_datum_hash` that migration `v63` drops from the full schema. Its feature
@@ -5019,8 +5019,12 @@ worker writes datum progress and the
 offset references into retained block bytes. A block's datum rows, last block
 ID/slot/hash, and earliest covered slot commit in one metadata transaction.
 Witness-only and inline datums use the same extraction path as full API
-ingestion. History expiry deletes the expiring block's datum rows and raises
-the earliest covered slot; a lost lineage rewinds the index to the last
+ingestion. The profile keeps one occurrence per datum hash and block slot.
+History expiry moves a datum lookup to its first remaining carrier, drops rows
+with no retained carrier, and raises the earliest covered slot in one commit.
+A rollback removes occurrences from the discarded suffix. The occurrence
+schema upgrade replays the optional index from retained blocks to recover
+carriers the original profile did not record. A lost lineage rewinds the index to the last
 retained common block, and the index is rebuilt from the retained canonical
 range only when no such block remains.
 
@@ -5032,9 +5036,11 @@ not enter the rollback journal. The version-one progress
 record stores the next block ID, earliest covered slot, completion flag, and
 last block ID/slot/hash. Rows and progress commit in one Badger transaction.
 If that lineage no longer exists, the cursor moves back by the security
-parameter; history expiry removes only the expiring block's owned rows and
-raises the earliest covered slot. Only when no covered block remains is
-completion cleared first so reads fail closed, then rows owned by the
+parameter. History expiry uses the recorded block occurrence to remove the
+expiring block's owned rows. The earliest covered slot advances with the
+pruning cursor, and expiry of an earlier held block keeps that floor. Only
+when no covered block remains is completion cleared first so reads fail
+closed, then rows owned by the
 historical fill removed in bounded batches and rebuilt from the retained
 canonical range. Rows already owned by live ledger application are
 preserved. Transaction indexes use the same Dijkstra child-before-parent

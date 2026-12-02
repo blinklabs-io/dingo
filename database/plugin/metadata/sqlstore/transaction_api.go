@@ -883,6 +883,14 @@ func (s *Store) IndexTransactionDatums(
 	); err != nil {
 		return err
 	}
+	if s.indexerProfile != "" {
+		// This batch contains only datum rows, all from the same block.
+		for _, entry := range rows.entries {
+			for _, row := range entry.rows {
+				rows.add(datumOccurrenceShape, row...)
+			}
+		}
+	}
 	return rows.flush(ctx, db, s, s.dialect.ParameterLimit())
 }
 
@@ -900,6 +908,13 @@ func (s *Store) DeleteDatumsAtOrAfterSlot(
 	sqlSlot, err := checkedInt64(slot)
 	if err != nil {
 		return err
+	}
+	if s.indexerProfile != "" {
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+			"DELETE FROM datum_occurrence WHERE added_slot >= ?",
+		), sqlSlot); err != nil {
+			return fmt.Errorf("delete datum occurrences at or after slot %d: %w", slot, err)
+		}
 	}
 	query := s.dialect.Rebind(`-- name: DeleteDatumsAtOrAfterSlot :exec
 DELETE FROM datum WHERE added_slot >= ?`)
@@ -926,6 +941,30 @@ func (s *Store) DeleteDatumsBeforeSlot(
 	sqlSlot, err := checkedInt64(slot)
 	if err != nil {
 		return err
+	}
+	if s.indexerProfile != "" {
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+			"DELETE FROM datum_occurrence WHERE added_slot < ?",
+		), sqlSlot); err != nil {
+			return fmt.Errorf("delete datum occurrences before slot %d: %w", slot, err)
+		}
+		// Only look up replacement carriers for rows losing their current
+		// carrier. The occurrence hash/slot index supplies the next one.
+		const nextCarrier = `
+FROM datum_occurrence AS occurrence
+WHERE occurrence.hash = datum.hash
+ORDER BY occurrence.added_slot
+LIMIT 1`
+		query := `-- name: RelocateDatumCarriers :exec
+UPDATE datum
+SET raw_datum = (SELECT occurrence.raw_datum` + nextCarrier + `),
+    added_slot = (SELECT occurrence.added_slot` + nextCarrier + `)
+WHERE added_slot < ?
+  AND EXISTS (SELECT 1 FROM datum_occurrence AS occurrence
+              WHERE occurrence.hash = datum.hash)`
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(query), sqlSlot); err != nil {
+			return fmt.Errorf("relocate datum carriers before slot %d: %w", slot, err)
+		}
 	}
 	query := s.dialect.Rebind(`-- name: DeleteDatumsBeforeSlot :exec
 DELETE FROM datum WHERE added_slot < ?`)

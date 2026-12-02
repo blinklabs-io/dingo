@@ -25,14 +25,19 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
+	"github.com/blinklabs-io/dingo/internal/test/leiosclosurefixture"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	mockfixtures "github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -194,6 +199,114 @@ func TestHistoryExpiryAdvancesFeatureFloorsWithoutReset(t *testing.T) {
 	require.Equal(t, uint64(2), c.worker.txGen.Load())
 }
 
+func TestHistoryExpiryRemovesCertifiedClosureAfterParentExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	scenario, err := leiosclosurefixture.New()
+	require.NoError(t, err)
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	scenario.StoreChain(t, db)
+	parent := leiosclosurefixture.Model(scenario.Announcing)
+	certifier := leiosclosurefixture.Model(scenario.Certifying)
+	next, err := mockfixtures.NewBlockBuilder(
+		gledger.GetEraById(dijkstra.EraIdDijkstra),
+	).WithSlot(certifier.Slot + 10).WithBlockNumber(certifier.Number + 1).
+		WithPreviousHash(scenario.Certifying.Hash()).Build()
+	require.NoError(t, err)
+	tail := leiosclosurefixture.Model(next)
+	require.NoError(t, db.BlockCreate(tail, nil))
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	bus := event.NewEventBus(nil, logger)
+	t.Cleanup(bus.Close)
+	cm, err := chain.NewManager(ctx, db, bus)
+	require.NoError(t, err)
+	set := livesettest.OpenLedgerDB(t, db)
+	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
+		Database: db, UtxoSet: set, ChainManager: cm, EventBus: bus,
+		Logger: logger, PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+	ls.SetTipForTesting(ochainsync.Tip{
+		Point: ocommon.NewPoint(tail.Slot, tail.Hash), BlockNumber: tail.Number,
+	})
+	n := &Node{db: db, utxoSet: set, ledgerState: ls}
+	n.config.logger = logger
+	worker := &storageFeatureBackfill{node: n, txEnabled: true}
+	require.NoError(t, worker.backfillTransactions(ctx))
+
+	for _, tx := range scenario.Txs {
+		got, err := set.TxIndexEntry(tx.Hash().Bytes())
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, certifier.Hash, got.BlockHash)
+	}
+	require.NoError(t, worker.prepareBlockExpiry(ctx, parent.Slot, parent.Hash))
+	_, err = db.PruneBlock(ctx, parent.Slot, parent.Hash)
+	require.NoError(t, err)
+	parentPoint := ocommon.NewPoint(parent.Slot, parent.Hash)
+	_, err = database.BlockByPoint(ctx, db, parentPoint)
+	require.ErrorIs(t, err, types.ErrHistoryExpired)
+	progress, err := set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.NotNil(t, progress)
+	require.Equal(t, certifier.Slot, progress.Floor)
+
+	require.NoError(
+		t, worker.prepareBlockExpiry(ctx, certifier.Slot, certifier.Hash),
+	)
+	_, err = db.PruneBlock(ctx, certifier.Slot, certifier.Hash)
+	require.NoError(t, err)
+	for _, tx := range scenario.Txs {
+		got, err := set.TxIndexEntry(tx.Hash().Bytes())
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+	progress, err = set.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.NotNil(t, progress)
+	require.Equal(t, tail.Slot, progress.Floor)
+	require.True(t, progress.Complete)
+	_, err = database.BlockByPoint(ctx, db, ocommon.NewPoint(tail.Slot, tail.Hash))
+	require.NoError(t, err)
+}
+
+func TestHistoryExpiryDeletesTransactionsOfReleasedHeldBlock(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 3)
+	c.worker.datumEnabled = false
+	c.seedTxIndex(t)
+	ctx := t.Context()
+	held, middle, tail := c.blocks[0], c.blocks[1], c.blocks[2]
+	heldEntries := c.txEntries(t, 0)
+
+	// The pruner can pass a held block and return once its payloads are no
+	// longer in use.
+	require.NoError(t, c.worker.prepareBlockExpiry(ctx, middle.Slot, middle.Hash))
+	_, err := c.node.db.PruneBlock(ctx, middle.Slot, middle.Hash)
+	require.NoError(t, err)
+	for _, entry := range heldEntries {
+		got, err := c.node.utxoSet.TxIndexEntry(entry.Hash)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+	}
+	require.NoError(t, c.worker.prepareBlockExpiry(ctx, held.Slot, held.Hash))
+	_, err = c.node.db.PruneBlock(ctx, held.Slot, held.Hash)
+	require.NoError(t, err)
+	for _, entry := range heldEntries {
+		got, err := c.node.utxoSet.TxIndexEntry(entry.Hash)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+	progress, err := c.node.utxoSet.TxIndexBackfillProgress()
+	require.NoError(t, err)
+	require.NotNil(t, progress)
+	require.Equal(t, tail.Slot, progress.Floor)
+	require.True(t, progress.Complete)
+}
+
 // A reorg removes the block a feature last indexed. The feature resumes from a
 // block both chains share instead of rebuilding all retained history.
 func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
@@ -249,7 +362,7 @@ func TestStorageFeaturesRewindAfterRollback(t *testing.T) {
 // bound; it does not make every read fail until the worker catches up.
 func TestStorageFeatureReadinessToleratesTipLag(t *testing.T) {
 	t.Parallel()
-	c := newFeatureChain(t, 2)
+	c := newFeatureChain(t, 5)
 	last := c.blocks[1]
 	c.node.config.indexerMaxReadyLagBlocks = 2
 	c.worker.datumReady.Store(true)
@@ -260,13 +373,69 @@ func TestStorageFeatureReadinessToleratesTipLag(t *testing.T) {
 	)
 	c.worker.wake()
 	require.True(t, c.worker.datumReady.Load(), "a new block must not clear readiness")
-	for lag, want := range map[uint64]bool{1: true, 2: true, 3: false} {
+	for _, block := range c.blocks[2:] {
 		c.node.ledgerState.SetTipForTesting(ochainsync.Tip{
-			Point:       ocommon.NewPoint(last.Slot+lag, last.Hash),
-			BlockNumber: last.Number + lag,
+			Point:       ocommon.NewPoint(block.Slot, block.Hash),
+			BlockNumber: block.Number,
 		})
 		ready, err := c.worker.readiness(utxorpc.ReadinessDatumIndex)
 		require.NoError(t, err)
-		require.Equal(t, want, ready, "lag %d", lag)
+		lag := block.Number - last.Number
+		require.Equal(t, lag <= 2, ready, "lag %d", lag)
 	}
+}
+
+func TestStorageFeatureReadinessTracksRollbackLineage(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 2)
+	c.node.config.indexerMaxReadyLagBlocks = 1
+	feature := plugin.StorageFeatureDatumIndex
+	common, last := c.blocks[0], c.blocks[1]
+	c.worker.setTip(feature, ocommon.NewPoint(common.Slot, common.Hash), common.Number)
+	c.worker.publishResult(feature, c.worker.generation(feature), nil)
+	ready, err := c.worker.readiness(utxorpc.ReadinessDatumIndex)
+	require.NoError(t, err)
+	require.True(t, ready, "the index is one block behind on the applied chain")
+
+	// The chain rollback can commit before the ledger processes it.
+	require.NoError(t, c.node.db.BlockBlobTxn().Do(func(txn *database.Txn) error {
+		return database.BlockDeleteTxn(txn, last)
+	}))
+	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
+	require.NoError(t, err)
+	require.False(t, ready, "the applied tip has left the canonical chain")
+
+	c.node.ledgerState.SetTipForTesting(ochainsync.Tip{
+		Point:       ocommon.NewPoint(common.Slot, common.Hash),
+		BlockNumber: common.Number,
+	})
+	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
+	require.NoError(t, err)
+	require.True(t, ready, "the rolled-back tip agrees with the indexed point")
+}
+
+func TestStorageFeatureReadinessDiscardsInvalidatedResults(t *testing.T) {
+	t.Parallel()
+	c := newFeatureChain(t, 2)
+	feature := plugin.StorageFeatureDatumIndex
+	last := c.blocks[1]
+	c.worker.setTip(feature, ocommon.NewPoint(last.Slot, last.Hash), last.Number)
+	generation := c.worker.generation(feature)
+	c.worker.publishResult(feature, generation, nil)
+	ready, err := c.worker.readiness(utxorpc.ReadinessDatumIndex)
+	require.NoError(t, err)
+	require.True(t, ready)
+
+	// A pass began before the rollback invalidated its result. Its tip can
+	// still be canonical if the rollback was above the index's coverage.
+	c.worker.invalidate(feature)
+	c.worker.publishResult(feature, generation, nil)
+	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
+	require.NoError(t, err)
+	require.False(t, ready, "a result from before invalidation cannot restore readiness")
+
+	c.worker.publishResult(feature, c.worker.generation(feature), nil)
+	ready, err = c.worker.readiness(utxorpc.ReadinessDatumIndex)
+	require.NoError(t, err)
+	require.True(t, ready, "a new result can restore readiness")
 }

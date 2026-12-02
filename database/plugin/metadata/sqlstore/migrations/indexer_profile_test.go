@@ -28,8 +28,10 @@ func TestDatumIndexerProfileRegistryIsRestricted(t *testing.T) {
 			t.Parallel()
 			registry, err := IndexerProfileRegistry("datum_index", dialect)
 			require.NoError(t, err)
-			require.Len(t, registry, 1)
+			require.Len(t, registry, 2)
 			require.Equal(t, int64(1), registry[0].Version)
+			require.Equal(t, int64(2), registry[1].Version)
+			require.Contains(t, strings.Join(registry[1].SQL[dialect].Expand, "\n"), "datum_occurrence")
 			statements := strings.ToLower(strings.Join(
 				registry[0].SQL[dialect].Expand,
 				"\n",
@@ -54,4 +56,41 @@ func TestIndexerProfileRegistryRejectsUnknownProfile(t *testing.T) {
 	t.Parallel()
 	_, err := IndexerProfileRegistry("future", "sqlite")
 	require.ErrorContains(t, err, `unknown IndexerDB profile "future"`)
+}
+
+func TestDatumOccurrenceUpgradeRebuildsDerivedProgress(t *testing.T) {
+	t.Parallel()
+	db := openTestDB(t)
+	registry, err := IndexerProfileRegistry("datum_index", "sqlite")
+	require.NoError(t, err)
+	runner := Runner{
+		DB: db, Dialect: "sqlite", Registry: registry[:1],
+		Locker: NewProcessLocker(),
+	}
+	ctx := t.Context()
+	require.NoError(t, runner.Run(ctx))
+	for _, statement := range []string{
+		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (x'01', x'02', 30)",
+		"INSERT INTO backfill_checkpoint (phase, last_slot, completed) VALUES ('datum_index/v1', 30, 1)",
+		"INSERT INTO sync_state (sync_key, value) VALUES ('storage_feature/datum_index/v1/floor', '30'), ('other', 'keep')",
+	} {
+		_, err := db.ExecContext(ctx, statement)
+		require.NoError(t, err)
+	}
+	runner.Registry = registry
+	require.NoError(t, runner.Run(ctx))
+	require.NoError(t, runner.Run(ctx))
+	for _, query := range []string{
+		"SELECT COUNT(*) FROM datum",
+		"SELECT COUNT(*) FROM datum_occurrence",
+		"SELECT COUNT(*) FROM backfill_checkpoint WHERE phase = 'datum_index/v1'",
+		"SELECT COUNT(*) FROM sync_state WHERE sync_key = 'storage_feature/datum_index/v1/floor'",
+	} {
+		var count int
+		require.NoError(t, db.QueryRowContext(ctx, query).Scan(&count))
+		require.Zero(t, count, query)
+	}
+	var other string
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT value FROM sync_state WHERE sync_key = 'other'").Scan(&other))
+	require.Equal(t, "keep", other)
 }

@@ -78,12 +78,53 @@ VALUES ('alonzo_pparams_unit', 'word-v1', 0, 0)`)
 		return nil, fmt.Errorf("unsupported metadata dialect %q", dialect)
 	}
 	name := "datum-index-profile-v1"
-	return []Migration{{
+	registry := []Migration{{
 		Version:          1,
 		Name:             name,
 		BackfillRevision: "none",
 		SQL:              map[string]SQL{dialect: sql},
-	}}, nil
+	}}
+	return append(registry, datumOccurrenceMigration(dialect)), nil
+}
+
+func datumOccurrenceMigration(dialect string) Migration {
+	hashType, payloadType := "BLOB", "BLOB"
+	if dialect == "postgres" {
+		hashType, payloadType = "BYTEA", "BYTEA"
+	}
+	index := "CREATE INDEX IF NOT EXISTS idx_datum_occurrence_hash_slot ON datum_occurrence (hash, added_slot)"
+	tableIndex := ""
+	if dialect == "mysql" {
+		hashType = "VARBINARY(32)"
+		tableIndex = ", KEY idx_datum_occurrence_hash_slot (hash, added_slot)"
+	}
+	expand := []string{fmt.Sprintf(`CREATE TABLE IF NOT EXISTS datum_occurrence (
+    hash %s NOT NULL,
+    raw_datum %s NOT NULL,
+    added_slot BIGINT NOT NULL,
+    PRIMARY KEY (added_slot, hash)%s
+)`, hashType, payloadType, tableIndex)}
+	if dialect != "mysql" {
+		expand = append(expand, index)
+	}
+	// V1 kept only the first carrier. Clear the old derived rows and cursor
+	// together so the feature can recover all occurrences from retained blocks.
+	return Migration{
+		Version:          2,
+		After:            1,
+		Name:             "datum-index-occurrences",
+		BackfillRevision: "none",
+		SQL: map[string]SQL{dialect: {
+			Expand: expand,
+			Contract: []string{
+				`DELETE FROM datum WHERE EXISTS (
+    SELECT 1 FROM backfill_checkpoint WHERE phase = 'datum_index/v1'
+)`,
+				`DELETE FROM sync_state WHERE sync_key = 'storage_feature/datum_index/v1/floor'`,
+				`DELETE FROM backfill_checkpoint WHERE phase = 'datum_index/v1'`,
+			},
+		}},
+	}
 }
 
 func datumProfileStatement(statement string) bool {

@@ -44,7 +44,7 @@ const (
 )
 
 var errStorageFeatureBackfillReset = errors.New(
-	"storage feature backfill was reset for history expiry",
+	"storage feature backfill was invalidated",
 )
 
 type storageFeatureBackfill struct {
@@ -186,13 +186,16 @@ func (m *storageFeatureBackfill) wake() {
 	}
 }
 
-// invalidate withdraws a feature's readiness and wakes its worker. A new block
-// only wakes the worker: readiness tolerates the lag until it catches up.
+// invalidate withdraws a feature's readiness, discards any outstanding result,
+// and wakes the worker. A new block only wakes the worker.
 func (m *storageFeatureBackfill) invalidate(feature plugin.StorageFeature) {
+	m.mu.Lock()
 	switch feature {
 	case plugin.StorageFeatureDatumIndex:
+		m.datumGen.Add(1)
 		m.datumReady.Store(false)
 	case plugin.StorageFeatureTxHistoryBackfill:
+		m.txGen.Add(1)
 		m.txReady.Store(false)
 	case plugin.StorageFeatureBark,
 		plugin.StorageFeatureBlockfrost,
@@ -205,6 +208,7 @@ func (m *storageFeatureBackfill) invalidate(feature plugin.StorageFeature) {
 		plugin.StorageFeatureUtxorpc:
 	default:
 	}
+	m.mu.Unlock()
 	m.wakeFeature(feature)
 }
 
@@ -260,18 +264,12 @@ func (m *storageFeatureBackfill) run(
 		default:
 			return
 		}
-		// Expiry changes the generation after a pass has released
-		// expiryMu; its result then describes a state that no longer
-		// exists, so it is neither published nor kept.
-		if errors.Is(err, errStorageFeatureBackfillReset) ||
-			generation != m.generation(feature) {
-			m.publishResult(feature, errStorageFeatureBackfillReset)
+		if !m.publishResult(feature, generation, err) {
 			if ctx.Err() != nil {
 				return
 			}
 			continue
 		}
-		m.publishResult(feature, err)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			m.node.config.logger.Error(
 				"storage feature backfill failed",
@@ -309,7 +307,7 @@ func (m *storageFeatureBackfill) run(
 	}
 }
 
-// generation returns the feature's current expiry generation.
+// generation returns the feature's current rollback and expiry generation.
 func (m *storageFeatureBackfill) generation(
 	feature plugin.StorageFeature,
 ) uint64 {
@@ -334,10 +332,19 @@ func (m *storageFeatureBackfill) generation(
 
 func (m *storageFeatureBackfill) publishResult(
 	feature plugin.StorageFeature,
+	generation uint64,
 	err error,
-) {
+) bool {
+	// Floor advances change the generation under expiryMu. Rollback and
+	// reset invalidation change it under mu, which also guards readiness.
+	m.expiryMu.RLock()
+	defer m.expiryMu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if errors.Is(err, errStorageFeatureBackfillReset) ||
+		generation != m.generation(feature) {
+		return false
+	}
 	ready := err == nil && !m.stopping
 	switch feature {
 	case plugin.StorageFeatureDatumIndex:
@@ -357,40 +364,99 @@ func (m *storageFeatureBackfill) publishResult(
 		plugin.StorageFeatureUtxorpc:
 	default:
 	}
+	return true
 }
 
 func (m *storageFeatureBackfill) readiness(
 	kind utxorpc.ReadinessKind,
 ) (bool, error) {
+	var feature plugin.StorageFeature
+	var ready *atomic.Bool
+	var tip ocommon.Point
+	var number uint64
+	var backfillErr error
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	ledgerNumber := m.node.ledgerState.Tip().BlockNumber
-	maxLag := m.node.config.indexerMaxReadyLagBlocks
 	switch kind {
 	case utxorpc.ReadinessDatumIndex:
-		if !m.datumEnabled {
-			return true, nil
+		if m.datumEnabled {
+			feature = plugin.StorageFeatureDatumIndex
+			ready, backfillErr = &m.datumReady, m.datumErr
+			tip, number = m.datumTip, m.datumTipNumber
 		}
-		return m.datumReady.Load() &&
-			withinLag(m.datumTipNumber, ledgerNumber, maxLag), m.datumErr
 	case utxorpc.ReadinessTxHistory:
-		if !m.txEnabled {
-			return true, nil
+		if m.txEnabled {
+			feature = plugin.StorageFeatureTxHistoryBackfill
+			ready, backfillErr = &m.txReady, m.txErr
+			tip, number = m.txTip, m.txTipNumber
 		}
-		return m.txReady.Load() &&
-			withinLag(m.txTipNumber, ledgerNumber, maxLag), m.txErr
 	case utxorpc.ReadinessCurrent:
-		return true, nil
 	default:
+	}
+	generation := m.generation(feature)
+	m.mu.Unlock()
+	if ready == nil {
 		return true, nil
 	}
+	if backfillErr != nil || !ready.Load() {
+		return false, backfillErr
+	}
+	// A blob provider can require remote reads. Leave rollback free to
+	// invalidate the pass while checking lineage.
+	ok, err := m.featureTipReady(tip, number)
+	return ok && ready.Load() && generation == m.generation(feature), err
 }
 
-// withinLag reports whether a feature that has indexed through block number
-// indexed is close enough to the ledger tip to answer, as the IndexerDB's
-// current-state endpoints are.
-func withinLag(indexed, ledgerNumber, maxLag uint64) bool {
-	return ledgerNumber <= indexed || ledgerNumber-indexed <= maxLag
+// featureTipReady checks both points against the same view of the block
+// index. The chain can switch to a new branch before the applied ledger
+// tip has moved to it.
+func (m *storageFeatureBackfill) featureTipReady(
+	tip ocommon.Point,
+	number uint64,
+) (bool, error) {
+	ledgerTip := m.node.ledgerState.Tip()
+	if tip.Slot > ledgerTip.Point.Slot || number > ledgerTip.BlockNumber ||
+		ledgerTip.BlockNumber-number > m.node.config.indexerMaxReadyLagBlocks {
+		return false, nil
+	}
+	if len(ledgerTip.Point.Hash) == 0 {
+		return len(tip.Hash) == 0, nil
+	}
+	txn := m.node.db.BlobTxn(false)
+	defer txn.Rollback() //nolint:errcheck
+	if len(tip.Hash) == 0 {
+		ledgerIndex, err := featureCanonicalIndex(txn, ledgerTip.Point)
+		return ledgerIndex != 0, err
+	}
+	index, err := featureCanonicalIndex(txn, tip)
+	if err != nil || index == 0 {
+		return false, err
+	}
+	if tip.Slot == ledgerTip.Point.Slot && bytes.Equal(tip.Hash, ledgerTip.Point.Hash) {
+		return true, nil
+	}
+	ledgerIndex, err := featureCanonicalIndex(txn, ledgerTip.Point)
+	return err == nil && index <= ledgerIndex, err
+}
+
+func featureCanonicalIndex(txn *database.Txn, point ocommon.Point) (uint64, error) {
+	index, err := database.BlockIDByPointMetadataTxn(txn, point)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read storage feature point: %w", err)
+	}
+	canonical, err := txn.DB().BlockPointByIndex(index, txn)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read storage feature point index: %w", err)
+	}
+	if canonical.Slot != point.Slot || !bytes.Equal(canonical.Hash, point.Hash) {
+		return 0, nil
+	}
+	return index, nil
 }
 
 // expiryCeiling returns the last slot every enabled feature has durably
@@ -444,13 +510,13 @@ func (m *storageFeatureBackfill) prepareBlockExpiry(
 	if err != nil {
 		return err
 	}
-	if m.datumEnabled {
-		if err := m.expireDatumBlock(ctx, slot, next, hasNext); err != nil {
+	if m.txEnabled {
+		if err := m.expireTxBlock(slot, hash, next, hasNext); err != nil {
 			return err
 		}
 	}
-	if m.txEnabled {
-		if err := m.expireTxBlock(ctx, slot, hash, next, hasNext); err != nil {
+	if m.datumEnabled {
+		if err := m.expireDatumBlock(ctx, slot, next, hasNext); err != nil {
 			return err
 		}
 	}
@@ -521,7 +587,6 @@ func (m *storageFeatureBackfill) expireDatumBlock(
 		m.datumGen.Add(1)
 		return nil
 	}
-	m.datumGen.Add(1)
 	m.invalidate(plugin.StorageFeatureDatumIndex)
 	if err := m.resetDatumIndex(ctx, cp); err != nil {
 		return fmt.Errorf("reset datum index before expiry: %w", err)
@@ -532,7 +597,6 @@ func (m *storageFeatureBackfill) expireDatumBlock(
 }
 
 func (m *storageFeatureBackfill) expireTxBlock(
-	ctx context.Context,
 	slot uint64,
 	hash []byte,
 	next uint64,
@@ -543,26 +607,28 @@ func (m *storageFeatureBackfill) expireTxBlock(
 		return fmt.Errorf("load transaction-history expiry progress: %w", err)
 	}
 	if progress == nil || progress.Lineage == nil ||
-		slot < progress.Floor || slot > progress.Lineage.Slot {
+		slot > progress.Lineage.Slot {
 		return nil
 	}
-	if hasNext && next <= progress.Lineage.Slot {
-		hashes, err := m.blockTransactionHashes(ctx, slot, hash)
-		if err != nil {
-			return err
-		}
+	// A held block can expire after the floor has passed it.
+	beforeFloor := slot < progress.Floor
+	if beforeFloor || (hasNext && next <= progress.Lineage.Slot) {
+		point := ocommon.NewPoint(slot, hash)
 		adjusted := *progress
-		adjusted.Floor = next
+		if !beforeFloor {
+			adjusted.Floor = next
+		}
 		if err := m.node.utxoSet.AdjustTxIndexBackfill(
-			hashes, adjusted,
+			&point, adjusted,
 		); err != nil {
 			return fmt.Errorf("expire transaction-history block: %w", err)
 		}
-		m.txFloor.Store(next)
-		m.txGen.Add(1)
+		if !beforeFloor {
+			m.txFloor.Store(next)
+			m.txGen.Add(1)
+		}
 		return nil
 	}
-	m.txGen.Add(1)
 	m.invalidate(plugin.StorageFeatureTxHistoryBackfill)
 	if err := m.node.utxoSet.ResetTxIndexBackfill(); err != nil {
 		return fmt.Errorf("reset transaction history before expiry: %w", err)
@@ -570,32 +636,6 @@ func (m *storageFeatureBackfill) expireTxBlock(
 	m.txFloor.Store(0)
 	m.setTip(plugin.StorageFeatureTxHistoryBackfill, ocommon.Point{}, 0)
 	return nil
-}
-
-// blockTransactionHashes lists the transactions the block at slot indexes.
-func (m *storageFeatureBackfill) blockTransactionHashes(
-	ctx context.Context,
-	slot uint64,
-	hash []byte,
-) ([][]byte, error) {
-	point := ocommon.NewPoint(slot, hash)
-	block, err := database.BlockByPoint(ctx, m.node.db, point)
-	if err != nil {
-		return nil, fmt.Errorf("load expiring block: %w", err)
-	}
-	transactions, err := m.node.ledgerState.BlockTransactions(ctx, block)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := ledger.TxIndexEntriesForBlock(point, transactions)
-	if err != nil {
-		return nil, err
-	}
-	hashes := make([][]byte, 0, len(entries))
-	for _, entry := range entries {
-		hashes = append(hashes, entry.Hash)
-	}
-	return hashes, nil
 }
 
 func (n *Node) stopStorageFeatureBackfill(ctx context.Context) error {

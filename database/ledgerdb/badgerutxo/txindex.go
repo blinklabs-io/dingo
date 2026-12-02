@@ -20,8 +20,13 @@ import (
 	"errors"
 	"fmt"
 
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
+
+// TxIndexValueHeaderLen covers the slot, position, era and validation flag.
+// The optional block hash immediately follows it.
+const TxIndexValueHeaderLen = 8 + 4 + 1 + 1
 
 const (
 	txIndexBackfillVersion    = byte(1)
@@ -54,17 +59,35 @@ type TxIndexBackfillProgress struct {
 	Lineage  *TxIndexBackfillLineage
 }
 
-// TxIndexBackfillRow is one encoded transaction-index row. Key includes the
-// transaction-index family tag.
+// TxIndexBackfillRow is one encoded transaction-index row with a block
+// location. Key includes the transaction-index family tag.
 type TxIndexBackfillRow struct {
 	Key   []byte
 	Value []byte
 }
 
-func txIndexBackfillOwnedKey(hash []byte) []byte {
-	key := make([]byte, 0, len(txIndexBackfillOwnedPrefix)+len(hash))
+func txIndexBackfillBlockPrefix(slot uint64, blockHash []byte) []byte {
+	key := make([]byte, 0, len(txIndexBackfillOwnedPrefix)+8+2*hashLen)
 	key = append(key, txIndexBackfillOwnedPrefix...)
-	return append(key, hash...)
+	key = binary.BigEndian.AppendUint64(key, slot)
+	return append(key, blockHash...)
+}
+
+func txIndexBackfillOwnedKey(hash, value []byte) []byte {
+	prefix := txIndexBackfillBlockPrefix(
+		binary.BigEndian.Uint64(value), value[TxIndexValueHeaderLen:],
+	)
+	return append(prefix, hash...)
+}
+
+func txIndexBackfillOwnedHash(marker []byte) ([]byte, error) {
+	if len(marker) != len(txIndexBackfillOwnedPrefix)+8+2*hashLen {
+		return nil, fmt.Errorf(
+			"badgerutxo: malformed transaction index backfill ownership key %x",
+			marker,
+		)
+	}
+	return marker[len(marker)-hashLen:], nil
 }
 
 // TxIndexKey is the key of a transaction's index row.
@@ -266,6 +289,12 @@ func (s *Store) MergeTxIndexBackfill(
 				row.Key,
 			)
 		}
+		if len(row.Value) != TxIndexValueHeaderLen+hashLen {
+			return fmt.Errorf(
+				"badgerutxo: transaction index backfill row %x needs a block location",
+				row.Key[1:],
+			)
+		}
 		key := string(row.Key)
 		if prior, ok := seen[key]; ok && !bytes.Equal(prior, row.Value) {
 			return fmt.Errorf("%w: %x", ErrTxIndexBackfillConflict, row.Key[1:])
@@ -298,7 +327,7 @@ func (s *Store) MergeTxIndexBackfill(
 				return err
 			}
 			if err := txn.Set(
-				txIndexBackfillOwnedKey(row.Key[1:]),
+				txIndexBackfillOwnedKey(row.Key[1:], row.Value),
 				loadedMarker,
 			); err != nil {
 				return err
@@ -343,16 +372,12 @@ func (s *Store) ResetTxIndexBackfill() error {
 		if s.afterTxIndexBackfillOwnedScan != nil {
 			s.afterTxIndexBackfillOwnedScan()
 		}
-		for _, marker := range owned {
-			if len(marker) != len(txIndexBackfillOwnedPrefix)+hashLen {
-				return fmt.Errorf(
-					"badgerutxo: malformed transaction index backfill ownership key %x",
-					marker,
-				)
-			}
-		}
 		if err := s.update(func(txn *badger.Txn) error {
 			for _, marker := range owned {
+				hash, err := txIndexBackfillOwnedHash(marker)
+				if err != nil {
+					return err
+				}
 				_, stillOwned, err := getRow(txn, marker)
 				if err != nil {
 					return err
@@ -360,7 +385,6 @@ func (s *Store) ResetTxIndexBackfill() error {
 				if !stillOwned {
 					continue
 				}
-				hash := marker[len(txIndexBackfillOwnedPrefix):]
 				if err := txn.Delete(TxIndexKey(hash)); err != nil {
 					return err
 				}
@@ -375,13 +399,11 @@ func (s *Store) ResetTxIndexBackfill() error {
 	}
 }
 
-// AdjustTxIndexBackfill atomically deletes the rows the historical worker
-// inserted for hashes and replaces the durable progress. It serves history
-// expiry, which raises the floor past a block's transactions, and rollback,
-// which moves the lineage back to the last block both chains share. Rows live
-// apply owns are left alone. It refuses when no backfill has committed.
+// AdjustTxIndexBackfill replaces durable progress and deletes the backfill
+// rows of the given block. Rollback passes a nil point and moves only
+// lineage. It refuses when no backfill has committed.
 func (s *Store) AdjustTxIndexBackfill(
-	hashes [][]byte,
+	expired *ocommon.Point,
 	progress TxIndexBackfillProgress,
 ) error {
 	if s.snap != nil {
@@ -393,13 +415,10 @@ func (s *Store) AdjustTxIndexBackfill(
 	if err != nil {
 		return err
 	}
-	for _, hash := range hashes {
-		if len(hash) != hashLen {
-			return fmt.Errorf(
-				"badgerutxo: %x is not a transaction hash",
-				hash,
-			)
-		}
+	if expired != nil && len(expired.Hash) != hashLen {
+		return fmt.Errorf(
+			"badgerutxo: expiring block hash has %d bytes", len(expired.Hash),
+		)
 	}
 	return s.update(func(txn *badger.Txn) error {
 		old, err := readTxIndexBackfillProgress(txn)
@@ -411,22 +430,46 @@ func (s *Store) AdjustTxIndexBackfill(
 				"badgerutxo: no transaction index backfill to adjust",
 			)
 		}
-		for _, hash := range hashes {
-			marker := txIndexBackfillOwnedKey(hash)
-			_, owned, err := getRow(txn, marker)
-			if err != nil {
-				return err
-			}
-			if !owned {
-				continue
-			}
-			if err := txn.Delete(TxIndexKey(hash)); err != nil {
-				return err
-			}
-			if err := txn.Delete(marker); err != nil {
+		if expired != nil {
+			if err := expireTxIndexBackfillBlock(txn, *expired); err != nil {
 				return err
 			}
 		}
 		return txn.Set(txIndexBackfillKey, encodedProgress)
 	})
+}
+
+func expireTxIndexBackfillBlock(txn *badger.Txn, point ocommon.Point) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = txIndexBackfillBlockPrefix(point.Slot, point.Hash)
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	for it.Rewind(); it.Valid(); it.Next() {
+		marker := it.Item().KeyCopy(nil)
+		hash, err := txIndexBackfillOwnedHash(marker)
+		if err != nil {
+			return err
+		}
+		rowKey := TxIndexKey(hash)
+		value, found, err := getRow(txn, rowKey)
+		if err != nil {
+			return err
+		}
+		if !found || len(value) != TxIndexValueHeaderLen+hashLen ||
+			binary.BigEndian.Uint64(value) != point.Slot ||
+			!bytes.Equal(value[TxIndexValueHeaderLen:], point.Hash) {
+			return fmt.Errorf(
+				"badgerutxo: mismatched backfill ownership for tx %x",
+				hash,
+			)
+		}
+		if err := txn.Delete(rowKey); err != nil {
+			return err
+		}
+		if err := txn.Delete(marker); err != nil {
+			return err
+		}
+	}
+	return nil
 }

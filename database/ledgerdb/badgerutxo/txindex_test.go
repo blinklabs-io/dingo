@@ -16,12 +16,19 @@ package badgerutxo
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
+
+func txIndexTestValue(slot uint64, blockHash []byte) []byte {
+	value := make([]byte, TxIndexValueHeaderLen, TxIndexValueHeaderLen+hashLen)
+	binary.BigEndian.PutUint64(value, slot)
+	return append(value, blockHash...)
+}
 
 func TestBootstrapImportClearsTxIndexBackfillState(t *testing.T) {
 	t.Parallel()
@@ -32,8 +39,9 @@ func TestBootstrapImportClearsTxIndexBackfillState(t *testing.T) {
 	hash := bytes.Repeat([]byte{0x11}, hashLen)
 	blockHash := bytes.Repeat([]byte{0x22}, hashLen)
 	key := TxIndexKey(hash)
+	value := txIndexTestValue(20, blockHash)
 	require.NoError(t, s.MergeTxIndexBackfill(
-		[]TxIndexBackfillRow{{Key: key, Value: []byte("historical")}},
+		[]TxIndexBackfillRow{{Key: key, Value: value}},
 		TxIndexBackfillProgress{
 			Cursor: 2,
 			Floor:  10,
@@ -61,7 +69,7 @@ func TestBootstrapImportClearsTxIndexBackfillState(t *testing.T) {
 	require.Nil(t, progress)
 	var owned bool
 	require.NoError(t, s.view(func(txn *badger.Txn) error {
-		_, owned, err = getRow(txn, txIndexBackfillOwnedKey(hash))
+		_, owned, err = getRow(txn, txIndexBackfillOwnedKey(hash, value))
 		return err
 	}))
 	require.False(t, owned)
@@ -76,8 +84,9 @@ func TestResetTxIndexBackfillRechecksOwnershipBeforeDelete(t *testing.T) {
 	hash := bytes.Repeat([]byte{0x11}, hashLen)
 	blockHash := bytes.Repeat([]byte{0x22}, hashLen)
 	key := TxIndexKey(hash)
+	backfilled := txIndexTestValue(20, blockHash)
 	require.NoError(t, s.MergeTxIndexBackfill(
-		[]TxIndexBackfillRow{{Key: key, Value: []byte("historical")}},
+		[]TxIndexBackfillRow{{Key: key, Value: backfilled}},
 		TxIndexBackfillProgress{
 			Cursor: 2,
 			Floor:  10,
@@ -92,7 +101,7 @@ func TestResetTxIndexBackfillRechecksOwnershipBeforeDelete(t *testing.T) {
 	s.afterTxIndexBackfillOwnedScan = func() {
 		s.afterTxIndexBackfillOwnedScan = nil
 		require.NoError(t, s.update(func(txn *badger.Txn) error {
-			if err := txn.Delete(txIndexBackfillOwnedKey(hash)); err != nil {
+			if err := txn.Delete(txIndexBackfillOwnedKey(hash, backfilled)); err != nil {
 				return err
 			}
 			return txn.Set(key, []byte("live"))

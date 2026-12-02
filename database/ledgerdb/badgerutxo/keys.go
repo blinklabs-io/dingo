@@ -359,8 +359,8 @@ var (
 	// txIndexBackfillKey holds the version-one tx_history_backfill cursor,
 	// retained-history floor, completion flag and canonical lineage.
 	txIndexBackfillKey = []byte("mtxbf1:tx_history_backfill")
-	// txIndexBackfillOwnedPrefix keys the transaction rows created by the
-	// tx_history_backfill worker: prefix followed by a transaction hash.
+	// txIndexBackfillOwnedPrefix keys historical transaction rows by slot,
+	// block hash and transaction hash.
 	txIndexBackfillOwnedPrefix = []byte("mtxbo1:")
 	// rewardInputsKey is set once the store holds the reward inputs of every
 	// epoch reward calculation can still read, up to its tip.

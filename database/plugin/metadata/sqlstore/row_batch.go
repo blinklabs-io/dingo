@@ -123,6 +123,17 @@ var (
 			return expiredContentConflict(dialect, "datum", "raw_datum", "added_slot")
 		},
 	}
+	datumOccurrenceShape = rowShape{
+		name:    "InsertDatumOccurrenceBatch",
+		table:   "datum_occurrence",
+		columns: []string{"hash", "raw_datum", "added_slot"},
+		conflict: func(dialect string) (string, []any) {
+			if dialect == "mysql" {
+				return "ON DUPLICATE KEY UPDATE added_slot = datum_occurrence.added_slot", nil
+			}
+			return "ON CONFLICT (added_slot, hash) DO NOTHING", nil
+		},
+	}
 	utxoAddressShape = rowShape{
 		name:    "UpsertUtxoAddressBatch",
 		table:   "utxo_address",

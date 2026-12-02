@@ -25,11 +25,12 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // txIndexFixedLen is the slot, block index, era id and validity flag that
 // start an index row; the block hash follows.
-const txIndexFixedLen = 8 + 4 + 1 + 1
+const txIndexFixedLen = badgerutxo.TxIndexValueHeaderLen
 
 // txIndexHashLen is the length of a transaction hash and of a block hash.
 const txIndexHashLen = 32
@@ -204,11 +205,10 @@ func (s *Set) MergeTxIndexBackfill(
 	return s.store.MergeTxIndexBackfill(rows, storedProgress)
 }
 
-// AdjustTxIndexBackfill deletes the rows the historical worker owns for hashes
-// and replaces the durable progress in one commit, so expiry and rollback never
-// leave a row without the progress that covers it.
+// AdjustTxIndexBackfill replaces the durable progress and, when expired is
+// non-nil, deletes the historical rows of that block in the same commit.
 func (s *Set) AdjustTxIndexBackfill(
-	hashes [][]byte,
+	expired *ocommon.Point,
 	progress ledger.TxIndexBackfillProgress,
 ) error {
 	stored := badgerutxo.TxIndexBackfillProgress{
@@ -223,7 +223,7 @@ func (s *Set) AdjustTxIndexBackfill(
 			Hash:  bytes.Clone(progress.Lineage.Hash),
 		}
 	}
-	return s.store.AdjustTxIndexBackfill(hashes, stored)
+	return s.store.AdjustTxIndexBackfill(expired, stored)
 }
 
 // ResetTxIndexBackfill clears durable progress, then removes only rows owned by
