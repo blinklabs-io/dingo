@@ -504,6 +504,17 @@ verdict populations or the cumulative whole-window CPU-per-processed result.
 When source evidence cannot construct the projection,
 `io_transaction_projection_unavailable` retains the reason instead of a
 numeric substitute.
+Per-node `io_slot_cadence` projects the pinned timeline onto that same accepted
+slot population. Reference `Resources` CPU shares and `Mempool.AddedTx` or
+`Mempool.RemoveTxs` transaction counts carry forward until their next source
+event; a rejected transaction does not change the mempool count. Dingo density
+is present only when one immutable `ledger.view.published` observation carries
+a `selected_fragment` window whose full end point equals that publication's
+tip. Reference `LedgerMetrics` lacks the fragment endpoints, while Dingo's
+process counters and external atomic mempool acquisitions have different
+cadences, so those fields remain explicitly unavailable instead of borrowing
+the separately named native results. `io_slot_cadence_unavailable` records a
+missing filter or clock population for the whole projection.
 After managed daemons stop and their streams seal, the controller replays these
 same V1 verdicts into per-node transaction outcomes. Verdict identities retain
 the source generation, native thread, original frame offset and member ordinal.

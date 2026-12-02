@@ -387,6 +387,12 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		recording.Nodes[0].IOProjectionUnavailable,
 		"IO chain filters are unavailable",
 	)
+	require.Nil(t, recording.Nodes[0].IOSlotCadence)
+	require.Contains(
+		t,
+		recording.Nodes[0].IOSlotCadenceUnavailable,
+		"IO chain filters are unavailable",
+	)
 }
 
 func TestReferenceIOTransactionProjectionTreatsFirstResourceSampleAsBaseline(
