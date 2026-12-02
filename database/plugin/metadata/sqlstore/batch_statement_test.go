@@ -17,9 +17,13 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/types"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -55,14 +59,17 @@ func TestBatchResolvesEachBlockIdentityOnce(t *testing.T) {
 	require.Len(t, got, 4)
 }
 
-// seedLiveOutput stores output 0 of a transaction hashed seed, live.
+// seedLiveOutput stores output 0 of a transaction hashed seed, live, paid
+// to a payment key derived from seed.
 func seedLiveOutput(t *testing.T, store *Store, seed byte) []byte {
 	t.Helper()
 	hash := bytes.Repeat([]byte{seed}, 32)
 	_, err := store.writeDB.Exec(
-		`INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, amount)
-VALUES (?, 0, 0, 1, '1000000')`,
+		`INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, amount,
+    payment_key, payment_script)
+VALUES (?, 0, 0, 1, '1000000', ?, FALSE)`,
 		testutilTransactionID(t, store, hash),
+		bytes.Repeat([]byte{seed}, 28),
 	)
 	require.NoError(t, err)
 	return hash
@@ -180,6 +187,81 @@ func TestBatchSpendsAreVisibleInsideTheBatch(t *testing.T) {
 		require.Nil(t, spent, "a queued spend must be visible to the batch")
 	}
 	require.NoError(t, store.FlushBatch(acc, txn))
+}
+
+// addressTransactionRows lists every address_transaction row with its
+// transaction's hash, sorted.
+func addressTransactionRows(t *testing.T, store *Store) []string {
+	t.Helper()
+	rows, err := store.writeDB.Query(`
+SELECT a.payment_key, a.payment_script, a.staking_key, a.credential_tag,
+    t.hash, a.slot, a.tx_index
+FROM address_transaction a JOIN "transaction" t ON t.id = a.transaction_id`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var (
+			payment, staking, hash []byte
+			script                 bool
+			tag, slot, index       int64
+		)
+		require.NoError(t, rows.Scan(
+			&payment, &script, &staking, &tag, &hash, &slot, &index,
+		))
+		out = append(out, fmt.Sprintf(
+			"%x %t %x %d %x %d %d", payment, script, staking, tag, hash,
+			slot, index,
+		))
+	}
+	require.NoError(t, rows.Err())
+	slices.Sort(out)
+	return out
+}
+
+// TestBatchIndexesAddressesWithoutPerTransactionReads pins that a batch
+// indexes its transactions' input addresses without a read per transaction,
+// and writes the rows the per-transaction path writes.
+func TestBatchIndexesAddressesWithoutPerTransactionReads(t *testing.T) {
+	t.Parallel()
+	chain := func(
+		spent []byte,
+		apply func(lcommon.Transaction, ocommon.Point),
+	) {
+		for seed := byte(1); seed <= 4; seed++ {
+			tx, point := spenderOf(t, seed, spent, 0)
+			apply(tx, point)
+			spent = bytes.Repeat([]byte{seed}, 32)
+		}
+	}
+	perRow := newAPIModeSQLiteStore(t, nil)
+	chain(seedLiveOutput(t, perRow, 0x54), func(tx lcommon.Transaction, point ocommon.Point) {
+		require.NoError(t, perRow.SetTransaction(
+			tx, point, 0, nil, true, nil, 0,
+		))
+	})
+
+	reg := prometheus.NewRegistry()
+	store := newAPIModeSQLiteStore(t, reg)
+	stored := seedLiveOutput(t, store, 0x54)
+	txn := store.Transaction(context.Background())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
+	defer acc.Reset()
+	chain(stored, func(tx lcommon.Transaction, point ocommon.Point) {
+		require.NoError(t, store.SetTransactionBatchedHistorical(
+			tx, point, 0, nil, true, true, acc, txn, 0,
+		))
+	})
+	require.NoError(t, store.FlushBatch(acc, txn))
+	require.NoError(t, txn.Commit())
+	require.Zero(t, histogramSampleCount(
+		t, reg, "select", "GetAddressTransactionInputs",
+	), "a batch must not read input addresses per transaction")
+	want := addressTransactionRows(t, perRow)
+	require.Len(t, want, 8)
+	require.Equal(t, want, addressTransactionRows(t, store))
 }
 
 // TestBatchSpendsRollBackToASavepoint pins that a rollback to a savepoint

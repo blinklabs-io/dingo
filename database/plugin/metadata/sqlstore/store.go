@@ -1064,7 +1064,7 @@ func (s *Store) dbFromTxn(
 	}
 	db := s.instrumentedQueryer(sqlTransaction.tx)
 	if acc := sqlTransaction.overlayAccumulator; acc != nil &&
-		(acc.overlay != nil || acc.spends != nil) {
+		(acc.overlay != nil || acc.replay != nil) {
 		db = barrierQueryer{queryer: db, store: s, accumulator: acc}
 	}
 	ctx := sqlTransaction.ctx

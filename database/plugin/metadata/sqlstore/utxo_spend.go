@@ -155,6 +155,8 @@ type utxoSpendTarget struct {
 	spent         bool
 	spenderTxID   sql.NullInt64
 	slot          int64
+	paymentKey    []byte
+	paymentScript sql.NullBool
 }
 
 // lookupUtxoSpendTargets reads the outputs refs name, keyed by
@@ -186,6 +188,7 @@ func (s *Store) lookupUtxoSpendTargets(
 					&txID, &outputIdx, &target.id, &target.credentialTag,
 					&target.stakingKey, &target.amount,
 					&target.spenderTxID, &slot,
+					&target.paymentKey, &target.paymentScript,
 				); err != nil {
 					return err
 				}

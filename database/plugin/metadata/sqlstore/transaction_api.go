@@ -103,6 +103,7 @@ func (s *Store) applyTransactionAPIDetails(
 	rows *rowBatch,
 	transactionIsNew bool,
 	locate locateFunc,
+	queue *replayQueue,
 ) error {
 	if s.storageMode != types.StorageModeAPI {
 		return nil
@@ -125,18 +126,27 @@ func (s *Store) applyTransactionAPIDetails(
 	); err != nil {
 		return fmt.Errorf("mark reference inputs: %w", err)
 	}
-	if err := s.indexTransactionAddresses(
-		ctx,
-		db,
-		rows,
-		transactionID,
-		transaction,
-		slot,
-		index,
-		produced,
-		s.dialect.ParameterLimit(),
-		transactionIsNew,
-	); err != nil {
+	var err error
+	if queue != nil {
+		err = s.stageTransactionAddresses(
+			ctx, db, queue, transactionID, transaction, slot, index,
+			produced, transactionIsNew,
+		)
+	} else {
+		err = s.indexTransactionAddresses(
+			ctx,
+			db,
+			rows,
+			transactionID,
+			transaction,
+			slot,
+			index,
+			produced,
+			s.dialect.ParameterLimit(),
+			transactionIsNew,
+		)
+	}
+	if err != nil {
 		return err
 	}
 	if err := s.storeTransactionWitnesses(
@@ -307,44 +317,9 @@ func (s *Store) indexTransactionAddresses(
 			return fmt.Errorf("delete existing address transactions: %w", err)
 		}
 	}
-	addresses := make(map[addressIndexKey]struct{})
-	add := func(payment []byte, paymentScript bool, tag uint8, staking []byte) {
-		if len(payment) == 0 && len(staking) == 0 {
-			return
-		}
-		addresses[addressIndexKey{
-			payment:       string(payment),
-			paymentScript: paymentScript,
-			tag:           tag,
-			staking:       string(staking),
-		}] = struct{}{}
-	}
-	for _, output := range produced {
-		add(
-			output.PaymentKey,
-			output.PaymentScript,
-			output.CredentialTag,
-			output.StakingKey,
-		)
-	}
-	allInputs := make(
-		[]lcommon.TransactionInput,
-		0,
-		len(transaction.Inputs())+
-			len(transaction.Collateral())+
-			len(transaction.ReferenceInputs()),
-	)
-	allInputs = append(allInputs, transaction.Inputs()...)
-	allInputs = append(allInputs, transaction.Collateral()...)
-	allInputs = append(allInputs, transaction.ReferenceInputs()...)
-	refs := make([]models.UtxoId, 0, len(allInputs))
-	for _, input := range allInputs {
-		refs = append(refs, models.UtxoId{
-			Hash: input.Id().Bytes(),
-			Idx:  input.Index(),
-		})
-	}
-	inputRefs := dedupeUtxoIDs(refs)
+	addresses := producedAddresses(produced)
+	add := addresses.add
+	inputRefs := addressInputRefs(transaction)
 	if overlay := retainedOverlayFromQueryer(db); overlay != nil {
 		unresolved := make([]models.UtxoId, 0, len(inputRefs))
 		for _, ref := range inputRefs {
@@ -420,7 +395,38 @@ func (s *Store) indexTransactionAddresses(
 			return err
 		}
 	}
-	for address := range addresses {
+	addresses.queue(rows, transactionID, slot, index)
+	return nil
+}
+
+// addressSet is the distinct addresses a transaction touches.
+type addressSet map[addressIndexKey]struct{}
+
+func (a addressSet) add(
+	payment []byte,
+	paymentScript bool,
+	tag uint8,
+	staking []byte,
+) {
+	if len(payment) == 0 && len(staking) == 0 {
+		return
+	}
+	a[addressIndexKey{
+		payment:       string(payment),
+		paymentScript: paymentScript,
+		tag:           tag,
+		staking:       string(staking),
+	}] = struct{}{}
+}
+
+// queue queues one address_transaction row per address.
+func (a addressSet) queue(
+	rows *rowBatch,
+	transactionID int64,
+	slot uint64,
+	index uint32,
+) {
+	for address := range a {
 		rows.add(
 			addressTransactionShape,
 			[]byte(address.payment),
@@ -432,6 +438,81 @@ func (s *Store) indexTransactionAddresses(
 			index,
 		)
 	}
+}
+
+// producedAddresses is the address set of a transaction's outputs.
+func producedAddresses(produced []models.Utxo) addressSet {
+	addresses := make(addressSet)
+	for _, output := range produced {
+		addresses.add(
+			output.PaymentKey,
+			output.PaymentScript,
+			output.CredentialTag,
+			output.StakingKey,
+		)
+	}
+	return addresses
+}
+
+// addressInputRefs is every distinct output a transaction names as an
+// input, collateral or reference input.
+func addressInputRefs(transaction lcommon.Transaction) []models.UtxoId {
+	inputs := transaction.Inputs()
+	collateral := transaction.Collateral()
+	references := transaction.ReferenceInputs()
+	refs := make(
+		[]models.UtxoId, 0, len(inputs)+len(collateral)+len(references),
+	)
+	for _, set := range [][]lcommon.TransactionInput{
+		inputs, collateral, references,
+	} {
+		for _, input := range set {
+			refs = append(refs, models.UtxoId{
+				Hash: input.Id().Bytes(),
+				Idx:  input.Index(),
+			})
+		}
+	}
+	return dedupeUtxoIDs(refs)
+}
+
+// stageTransactionAddresses is indexTransactionAddresses for a transaction
+// of a replay batch: inputs the batch created are resolved from queue, and
+// the rest when the queue is written, which also queues the rows.
+func (s *Store) stageTransactionAddresses(
+	ctx context.Context,
+	db queryer,
+	queue *replayQueue,
+	transactionID int64,
+	transaction lcommon.Transaction,
+	slot uint64,
+	index uint32,
+	produced []models.Utxo,
+	transactionIsNew bool,
+) error {
+	if !transactionIsNew {
+		if _, err := s.execCached(ctx, db, deleteAddressTransactionSQL,
+			transactionID,
+		); err != nil {
+			return fmt.Errorf("delete existing address transactions: %w", err)
+		}
+	}
+	staged := &pendingAddresses{
+		transactionID: transactionID,
+		slot:          slot,
+		index:         index,
+		known:         producedAddresses(produced),
+	}
+	for _, ref := range addressInputRefs(transaction) {
+		if out, ok := queue.outputs[newOverlayKey(ref.Hash, ref.Idx)]; ok {
+			staged.known.add(
+				out.paymentKey, out.paymentScript, out.tag, out.stakingKey,
+			)
+			continue
+		}
+		staged.unresolved = append(staged.unresolved, ref)
+	}
+	queue.stagedAddresses = staged
 	return nil
 }
 

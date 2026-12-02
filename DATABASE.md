@@ -137,12 +137,16 @@ that test. The write is an append keyed by chain position, so replay inserts no
 spend by looking an output up in a secondary index of a changing column.
 
 A historical replay batch (the IndexerDB writer, API backfill) queues its spends
-in the batch accumulator instead (`batchSpends`, `batch_spends.go`) and writes
+in the batch accumulator instead (`replayQueue`, `replay_queue.go`) and writes
 them at `FlushBatch` in chain order, so a batch costs one spend lookup per 400
 producing transactions and one insert per 32 spends rather than both per
 transaction. A spend of an output the batch inserted is resolved from memory;
 any other is resolved by the lookup when the queue is written, which is when a
-conflict with a stored spend is reported. A spend's stake delta joins the
+conflict with a stored spend is reported. The same queue holds each
+transaction's `address_transaction` rows: the addresses of an input, collateral
+or reference input the batch inserted come from memory, and those of a stored
+one from the same lookup (`spendLookup` also returns the payment credential), so
+the batch reads no input address per transaction. A spend's stake delta joins the
 accumulator's queued deltas only when its row is written, so a reader that nets
 those deltas against `utxo` counts it once. While spends are queued, every
 statement on the batch's transaction that names `utxo_spend` or

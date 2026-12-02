@@ -25,37 +25,58 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 )
 
-// batchSpends queues the spends of a historical replay batch, so a batch
-// writes its utxo_spend rows with a few multi-row statements instead of a
-// lookup and an insert per transaction. DATABASE.md describes the contract;
-// its invariants are:
+// replayQueue queues the spends and the address_transaction rows of a
+// historical replay batch, so a batch writes them with a few multi-row
+// statements instead of lookups and inserts per transaction. DATABASE.md
+// describes the contract; its invariants are:
 //
-//   - A spend of an output the batch created is resolved in memory. Any
-//     other spend is resolved against the stored rows when the queue is
-//     written, by one lookup per 400 producing transactions.
+//   - An output the batch created is resolved in memory. Any other output a
+//     spend or an input names is resolved against the stored rows when the
+//     queue is written, by one lookup per 400 producing transactions.
 //   - A spend's stake delta joins the accumulator's queued deltas when its
 //     row is written, never before, so a reader that nets the queued deltas
 //     against the utxo table counts every spend exactly once.
 //   - Nothing reads utxo_spend or reward_live_stake while spends are
 //     queued: the read barrier (barrierQueryer) writes them first.
-type batchSpends struct {
+type replayQueue struct {
 	// outputs holds the outputs the batch inserted, by reference.
 	outputs map[overlayKey]batchOutput
 	// spenders holds the spender row id of every spend the batch queued
 	// or wrote, by reference.
 	spenders map[overlayKey]int64
 	pending  []pendingSpend
-	writing  bool
-	err      error
+	// addresses holds each transaction's address rows, in application order,
+	// until FlushBatch; addressAt indexes it by transaction row id, so a
+	// transaction applied again replaces its rows.
+	addresses []*pendingAddresses
+	addressAt map[int64]int
+	// stagedAddresses are the address rows of the transaction being written,
+	// which commit queues.
+	stagedAddresses *pendingAddresses
+	writing         bool
+	err             error
 }
 
 // batchOutput is an output the batch inserted, with what its spend removes
 // from the live stake.
 type batchOutput struct {
-	id         int64
-	tag        uint8
-	stakingKey []byte
-	amount     uint64
+	id            int64
+	tag           uint8
+	stakingKey    []byte
+	amount        uint64
+	paymentKey    []byte
+	paymentScript bool
+}
+
+// pendingAddresses are a transaction's address_transaction rows: the
+// addresses known when it was written and the inputs whose address is read
+// when the queue is written.
+type pendingAddresses struct {
+	transactionID int64
+	slot          uint64
+	index         uint32
+	known         addressSet
+	unresolved    []models.UtxoId
 }
 
 // pendingSpend is a queued spend. output is nil when the spent output was
@@ -67,14 +88,15 @@ type pendingSpend struct {
 	slot    uint64
 }
 
-func newBatchSpends() *batchSpends {
-	return &batchSpends{
-		outputs:  make(map[overlayKey]batchOutput),
-		spenders: make(map[overlayKey]int64),
+func newReplayQueue() *replayQueue {
+	return &replayQueue{
+		outputs:   make(map[overlayKey]batchOutput),
+		spenders:  make(map[overlayKey]int64),
+		addressAt: make(map[int64]int),
 	}
 }
 
-func (b *batchSpends) dirty() bool {
+func (b *replayQueue) dirty() bool {
 	return b != nil && len(b.pending) > 0
 }
 
@@ -83,7 +105,7 @@ func (b *batchSpends) dirty() bool {
 // already spent is skipped, as the per-row spend skips it; one another
 // transaction spent is a types.ErrUtxoConflict unless tolerateConflict is set.
 // Nothing changes until commit.
-func (b *batchSpends) stageSpends(
+func (b *replayQueue) stageSpends(
 	refs []models.UtxoId,
 	slot uint64,
 	spender int64,
@@ -112,7 +134,7 @@ func (b *batchSpends) stageSpends(
 
 // commit records a transaction's produced outputs and staged spends once
 // the transaction's write succeeded.
-func (b *batchSpends) commit(
+func (b *replayQueue) commit(
 	produced []models.Utxo,
 	inserted []bool,
 	staged []pendingSpend,
@@ -125,10 +147,21 @@ func (b *batchSpends) commit(
 		}
 		model := &produced[i]
 		b.outputs[newOverlayKey(model.TxId, model.OutputIdx)] = batchOutput{
-			id:         int64(model.ID), //nolint:gosec // row ids are positive
-			tag:        model.CredentialTag,
-			stakingKey: model.StakingKey,
-			amount:     uint64(model.Amount),
+			id:            int64(model.ID), //nolint:gosec // row ids are positive
+			tag:           model.CredentialTag,
+			stakingKey:    model.StakingKey,
+			amount:        uint64(model.Amount),
+			paymentKey:    model.PaymentKey,
+			paymentScript: model.PaymentScript,
+		}
+	}
+	if staged := b.stagedAddresses; staged != nil {
+		b.stagedAddresses = nil
+		if at, ok := b.addressAt[staged.transactionID]; ok {
+			b.addresses[at] = staged
+		} else {
+			b.addressAt[staged.transactionID] = len(b.addresses)
+			b.addresses = append(b.addresses, staged)
 		}
 	}
 	for _, spend := range staged {
@@ -137,49 +170,110 @@ func (b *batchSpends) commit(
 	b.pending = append(b.pending, staged...)
 }
 
-// writeBatchSpends writes the queued spends of accumulator in queue order
-// and queues their stake deltas.
-func (s *Store) writeBatchSpends(
+// writeReplaySpends writes the queued spends of accumulator in queue order
+// and queues their stake deltas. The read barrier calls it.
+func (s *Store) writeReplaySpends(
 	ctx context.Context,
 	db queryer,
 	accumulator *transactionBatchAccumulator,
 ) error {
-	b := accumulator.spends
+	return s.writeReplay(ctx, db, accumulator, false)
+}
+
+// flushReplayQueue writes everything accumulator's queue holds: the spends,
+// and the address rows, which it queues on the accumulator's rows.
+func (s *Store) flushReplayQueue(
+	ctx context.Context,
+	db queryer,
+	accumulator *transactionBatchAccumulator,
+) error {
+	return s.writeReplay(ctx, db, accumulator, true)
+}
+
+func (s *Store) writeReplay(
+	ctx context.Context,
+	db queryer,
+	accumulator *transactionBatchAccumulator,
+	final bool,
+) error {
+	b := accumulator.replay
 	if b == nil || b.writing {
 		return nil
 	}
 	if b.err != nil {
 		return b.err
 	}
-	if len(b.pending) == 0 {
+	if len(b.pending) == 0 && (!final || len(b.addresses) == 0) {
 		return nil
 	}
 	b.writing = true
 	defer func() { b.writing = false }()
-	if err := s.writeQueuedSpends(ctx, db, accumulator); err != nil {
+	var refs []models.UtxoId
+	for _, spend := range b.pending {
+		if spend.output == nil {
+			refs = append(refs, spend.ref)
+		}
+	}
+	if final {
+		for _, pending := range b.addresses {
+			refs = append(refs, pending.unresolved...)
+		}
+	}
+	err := func() error {
+		stored, err := s.lookupUtxoSpendTargets(ctx, db, refs)
+		if err != nil {
+			return err
+		}
+		if err := s.writeQueuedSpends(ctx, db, accumulator, stored); err != nil {
+			return err
+		}
+		if final {
+			queueReplayAddresses(&accumulator.rows, b.addresses, stored)
+		}
+		return nil
+	}()
+	if err != nil {
 		b.err = err
 		return err
 	}
 	b.pending = nil
+	if final {
+		b.addresses = nil
+		clear(b.addressAt)
+	}
 	return nil
+}
+
+// queueReplayAddresses queues the address rows of every pending transaction,
+// with the addresses of its stored inputs.
+func queueReplayAddresses(
+	rows *rowBatch,
+	pending []*pendingAddresses,
+	stored map[string]utxoSpendTarget,
+) {
+	for _, p := range pending {
+		known := maps.Clone(p.known)
+		for _, ref := range p.unresolved {
+			target, ok := stored[utxoIdentityKey(ref.Hash, ref.Idx)]
+			if !ok {
+				continue
+			}
+			known.add(
+				target.paymentKey, target.paymentScript.Bool,
+				uint8(target.credentialTag), target.stakingKey, //nolint:gosec // credential tags are 0 or 1
+			)
+		}
+		known.queue(rows, p.transactionID, p.slot, p.index)
+	}
 }
 
 func (s *Store) writeQueuedSpends(
 	ctx context.Context,
 	db queryer,
 	accumulator *transactionBatchAccumulator,
+	targets map[string]utxoSpendTarget,
 ) error {
-	b := accumulator.spends
-	var unresolved []models.UtxoId
-	for _, spend := range b.pending {
-		if spend.output == nil {
-			unresolved = append(unresolved, spend.ref)
-		}
-	}
-	targets, err := s.lookupUtxoSpendTargets(ctx, db, unresolved)
-	if err != nil {
-		return err
-	}
+	b := accumulator.replay
 	rows := make([]utxoSpendRow, 0, len(b.pending))
 	type spendDelta struct {
 		delta stakeCredentialDelta
@@ -254,14 +348,16 @@ func (s *Store) writeQueuedSpends(
 
 // clone copies the queue for a transaction or savepoint checkpoint, which a
 // rollback restores. Queued entries are never changed in place.
-func (b *batchSpends) clone() *batchSpends {
+func (b *replayQueue) clone() *replayQueue {
 	if b == nil {
 		return nil
 	}
-	return &batchSpends{
-		outputs:  maps.Clone(b.outputs),
-		spenders: maps.Clone(b.spenders),
-		pending:  slices.Clone(b.pending),
-		err:      b.err,
+	return &replayQueue{
+		outputs:   maps.Clone(b.outputs),
+		spenders:  maps.Clone(b.spenders),
+		pending:   slices.Clone(b.pending),
+		addresses: slices.Clone(b.addresses),
+		addressAt: maps.Clone(b.addressAt),
+		err:       b.err,
 	}
 }

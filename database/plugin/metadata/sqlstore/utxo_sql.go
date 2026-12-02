@@ -406,15 +406,16 @@ func joinN(n int, sep, item string) string {
 }
 
 // utxoSpendLookupQuery is the lookup of the outputs a spend names, with the
-// stake credential and amount their spend removes from the live stake and the
-// spend row, if any, that already covers them. It reads every output of each
+// stake credential and amount their spend removes from the live stake, the
+// spend row, if any, that already covers them, and the payment credential a
+// replay batch indexes the spending transaction's addresses by. It reads every output of each
 // named transaction and the caller matches (hash, output_idx) in Go, so the
 // lookup stays on the leading column of the unique output index however many
 // references the batch names.
 func utxoSpendLookupQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoSpendLookup :many\n" +
 		"SELECT t.hash, u.output_idx, u.id, u.credential_tag, u.staking_key, " +
-		"u.amount, s.spender_tx_id, s.slot" +
+		"u.amount, s.spender_tx_id, s.slot, u.payment_key, u.payment_script" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 

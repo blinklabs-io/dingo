@@ -26,7 +26,7 @@ import (
 )
 
 // barrierQueryer is the handle dbFromTxn returns for a transaction with an
-// active batch UTxO overlay or queued batch spends (batchSpends), which it
+// active batch UTxO overlay or queued batch spends (replayQueue), which it
 // writes before any statement that names utxo_spend or reward_live_stake.
 // With an overlay, before any statement that names utxo,
 // utxo_pointer or reward_live_stake it writes the overlay's pending rows and
@@ -42,8 +42,8 @@ type barrierQueryer struct {
 
 func (q barrierQueryer) barrier(ctx context.Context, query string) error {
 	if q.accumulator.overlay == nil {
-		if q.accumulator.spends.dirty() && readsSpendState(query) {
-			return q.store.writeBatchSpends(ctx, q.queryer, q.accumulator)
+		if q.accumulator.replay.dirty() && readsSpendState(query) {
+			return q.store.writeReplaySpends(ctx, q.queryer, q.accumulator)
 		}
 		return nil
 	}

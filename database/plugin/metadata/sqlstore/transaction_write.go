@@ -91,9 +91,9 @@ type transactionBatchAccumulator struct {
 	// overlay stages UTxO writes in memory when
 	// EnableLeiosClosureUtxoOverlay attached one; nil on the per-row path.
 	overlay *utxoOverlay
-	// spends queues a historical replay's spends until FlushBatch or a read
-	// barrier writes them; see batchSpends.
-	spends *batchSpends
+	// replay queues a historical replay's spends and address rows until
+	// FlushBatch, or a read barrier, writes them; see replayQueue.
+	replay *replayQueue
 	// locator names payloads by their position in the block of the
 	// transaction being applied; see SetPayloadLocator.
 	locator types.PayloadLocator
@@ -133,7 +133,7 @@ type transactionBatchCheckpoint struct {
 	nonces          []models.BlockNonce
 	overlay         *utxoOverlay
 	overlayVersion  uint64
-	spends          *batchSpends
+	replay          *replayQueue
 }
 
 func (a *transactionBatchAccumulator) addStakeDeltas(
@@ -181,7 +181,7 @@ func (a *transactionBatchAccumulator) checkpoint() transactionBatchCheckpoint {
 	if a.overlay != nil {
 		checkpoint.overlayVersion = a.overlay.mutations
 	}
-	checkpoint.spends = a.spends.clone()
+	checkpoint.replay = a.replay.clone()
 	if len(a.stakeDeltas) > 0 {
 		checkpoint.stakeDeltas = make(
 			map[string]pendingStakeCredentialDelta,
@@ -220,7 +220,7 @@ func (a *transactionBatchAccumulator) restore(
 		a.overlay.err == nil {
 		a.overlay.err = errOverlaySavepoint
 	}
-	a.spends = checkpoint.spends.clone()
+	a.replay = checkpoint.replay.clone()
 }
 
 // Applying a transaction writes two rows. The identity row, which holds only
@@ -721,14 +721,14 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.opCertOrder = nil
 	a.nonces = nil
 	a.overlay = nil
-	a.spends = nil
+	a.replay = nil
 }
 
 // Len reports pending metadata rows for the API backfill batch bound.
 func (a *transactionBatchAccumulator) Len() int {
 	length := len(a.stakeDeltaOrder) + len(a.opCertOrder) + len(a.nonces)
-	if a.spends != nil {
-		length += len(a.spends.pending)
+	if a.replay != nil {
+		length += len(a.replay.pending) + len(a.replay.addresses)
 	}
 	for i := range a.rows.entries {
 		length += len(a.rows.entries[i].rows)
@@ -786,7 +786,7 @@ func (s *Store) FlushBatch(
 	}
 	if !batched.rows.empty() || len(batched.stakeDeltaOrder) > 0 ||
 		len(batched.opCertOrder) > 0 || len(batched.nonces) > 0 ||
-		batched.overlay != nil || batched.spends != nil {
+		batched.overlay != nil || batched.replay != nil {
 		if err := s.flushBlockNonces(batched, txn); err != nil {
 			return err
 		}
@@ -800,7 +800,7 @@ func (s *Store) FlushBatch(
 					return s.flushOverlay(ctx, db, batched)
 				}
 				// The spends' stake deltas join the queue below.
-				if err := s.writeBatchSpends(ctx, db, batched); err != nil {
+				if err := s.flushReplayQueue(ctx, db, batched); err != nil {
 					return err
 				}
 				if err := batched.rows.flush(
@@ -814,7 +814,7 @@ func (s *Store) FlushBatch(
 			return err
 		}
 	}
-	if transaction != nil && (batched.overlay != nil || batched.spends != nil) {
+	if transaction != nil && (batched.overlay != nil || batched.replay != nil) {
 		transaction.setOverlayAccumulator(nil)
 	}
 	accumulator.Reset()
@@ -1183,19 +1183,20 @@ func (s *Store) setTransactionWithAccumulator(
 		transactionIsNew   bool
 		batchedStakeDeltas []stakeCredentialDelta
 		repairedUtxoIDs    []int64
-		// spends is the batch's spend queue when this write joins it, and
-		// the remaining variables what this write adds to it on success.
-		spends           *batchSpends
+		// replay is the batch's queue when this write joins it, and the
+		// remaining variables what this write adds to it on success.
+		replay           *replayQueue
 		stagedSpends     []pendingSpend
 		producedForBatch []models.Utxo
 		producedInBatch  []bool
 	)
 	if overlay == nil && historicalBackfill && txn != nil &&
 		batchedAccumulator != nil && !batchedAccumulator.apiRowsOnly() {
-		if batchedAccumulator.spends == nil {
-			batchedAccumulator.spends = newBatchSpends()
+		if batchedAccumulator.replay == nil {
+			batchedAccumulator.replay = newReplayQueue()
 		}
-		spends = batchedAccumulator.spends
+		replay = batchedAccumulator.replay
+		replay.stagedAddresses = nil
 		if transaction, ok := txn.(*sqlTxn); ok {
 			// Its handles now carry the read barrier.
 			transaction.setOverlayAccumulator(batchedAccumulator)
@@ -1400,7 +1401,7 @@ func (s *Store) setTransactionWithAccumulator(
 					producedModels[i].ID = uint(output.id)
 				}
 				phase.next(ctx, "dingo.sqlstore.tx.api_details")
-				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate); err != nil {
+				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil); err != nil {
 					return err
 				}
 				return staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit())
@@ -1455,6 +1456,7 @@ func (s *Store) setTransactionWithAccumulator(
 				&staged,
 				transactionIsNew,
 				locate,
+				replay,
 			); err != nil {
 				return err
 			}
@@ -1484,10 +1486,10 @@ func (s *Store) setTransactionWithAccumulator(
 				[]stakeCredentialDelta, 0, len(transaction.Consumed()),
 			)
 			uniqueConsumed := uniqueConsumedInputs(transaction)
-			if spends != nil {
+			if replay != nil {
 				// The spends and their stake deltas are written with the
-				// batch; see batchSpends.
-				stagedSpends, err = spends.stageSpends(
+				// batch; see replayQueue.
+				stagedSpends, err = replay.stageSpends(
 					uniqueConsumed, point.Slot, transactionID,
 					tolerateConsumedInputConflict,
 				)
@@ -1568,8 +1570,8 @@ func (s *Store) setTransactionWithAccumulator(
 	if err != nil || batchedAccumulator == nil {
 		return err
 	}
-	if spends != nil {
-		spends.commit(producedForBatch, producedInBatch, stagedSpends)
+	if replay != nil {
+		replay.commit(producedForBatch, producedInBatch, stagedSpends)
 	}
 	retained := batchedAccumulator.overlay != nil
 	if !batchedAccumulator.apiRowsOnly() || retained {
