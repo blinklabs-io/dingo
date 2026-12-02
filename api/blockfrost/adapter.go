@@ -3615,14 +3615,12 @@ type assetFilter struct {
 	assetName []byte
 }
 
-func (a *NodeAdapter) addressUTXOs(ctx context.Context,
-	address string,
-	params PaginationParams,
-	filter *assetFilter,
-) ([]AddressUTXOInfo, int, error) {
+// parseUTxOAddress parses the address of a UTxO listing. Errors wrap
+// ErrInvalidAddress.
+func (a *NodeAdapter) parseUTxOAddress(address string) (lcommon.Address, error) {
 	addr, err := lcommon.NewAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
+		return lcommon.Address{}, fmt.Errorf(
 			"parse address %q: %w: %w",
 			address,
 			ErrInvalidAddress,
@@ -3632,11 +3630,29 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	// The match is on the exact address, so a foreign-network address would
 	// list nothing rather than being rejected as Blockfrost does.
 	if addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
+		return lcommon.Address{}, fmt.Errorf(
 			"address %q network mismatch: %w",
 			address,
 			ErrInvalidAddress,
 		)
+	}
+	return addr, nil
+}
+
+// ValidateUTxOAddress reports whether the UTxO listings accept address.
+func (a *NodeAdapter) ValidateUTxOAddress(address string) error {
+	_, err := a.parseUTxOAddress(address)
+	return err
+}
+
+func (a *NodeAdapter) addressUTXOs(ctx context.Context,
+	address string,
+	params PaginationParams,
+	filter *assetFilter,
+) ([]AddressUTXOInfo, int, error) {
+	addr, err := a.parseUTxOAddress(address)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	pattern, err := models.ExactUtxoAddressPattern(addr)

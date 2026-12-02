@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -25,15 +26,13 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
 const (
 	testPolicy = "b0d07d45fe9514f80213f4020e5a61241458be626841cde717cb38a7"
 	testAsset  = testPolicy + "6e7574636f696e"
-	// testAddress is a well-formed address for routes that check address
-	// syntax in the handler.
-	testAddress = "addr_test1qprwyxzmswhtjstxvj7epjc28gskffsqcxuurx80qrjdy3uayerntq74us2hsgxymgk3f5nka58z46zcqgctv9c05ctq8g0qn7"
 )
 
 func TestHandleAddressLegacyTransactionsReturnsHashes(t *testing.T) {
@@ -126,7 +125,7 @@ func TestHandleAddressAssetUTXOs(t *testing.T) {
 	node.addressTotalN = 7
 	w := serve(
 		t, node,
-		"/api/v0/addresses/"+testAddress+"/utxos/"+testAsset+"?count=1&page=3&order=desc",
+		"/api/v0/addresses/addr1/utxos/"+testAsset+"?count=1&page=3&order=desc",
 	)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.JSONEq(t, `[{
@@ -138,7 +137,7 @@ func TestHandleAddressAssetUTXOs(t *testing.T) {
 	require.Equal(t, "7", w.Header().Get("X-Pagination-Page-Total"))
 	node.mu.Lock()
 	defer node.mu.Unlock()
-	require.Equal(t, testAddress, node.lastAddress)
+	require.Equal(t, "addr1", node.lastAddress)
 	require.Equal(t, testPolicy, node.lastAssetPolicy)
 	require.Equal(t, []byte("nutcoin"), node.lastAssetName)
 	require.Equal(
@@ -153,12 +152,10 @@ func TestHandleAddressAssetUTXOsRejectsBadInput(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, message string
 	}{
-		{"short asset", "/api/v0/addresses/" + testAddress + "/utxos/abcd", "Invalid or malformed asset format."},
-		{"non hex asset", "/api/v0/addresses/" + testAddress + "/utxos/" + strings.Repeat("zz", 28), "Invalid or malformed asset format."},
-		{"lovelace", "/api/v0/addresses/" + testAddress + "/utxos/lovelace", "Invalid or malformed asset format."},
-		{"bad count", "/api/v0/addresses/" + testAddress + "/utxos/" + testAsset + "?count=0", "querystring/count must be >= 1"},
-		// Blockfrost checks the address before the asset.
-		{"bad address and asset", "/api/v0/addresses/add_testr1stonks/utxos/asset1stonks", "Invalid address for this network or malformed address format."},
+		{"short asset", "/api/v0/addresses/a/utxos/abcd", "Invalid or malformed asset format."},
+		{"non hex asset", "/api/v0/addresses/a/utxos/" + strings.Repeat("zz", 28), "Invalid or malformed asset format."},
+		{"lovelace", "/api/v0/addresses/a/utxos/lovelace", "Invalid or malformed asset format."},
+		{"bad count", "/api/v0/addresses/a/utxos/" + testAsset + "?count=0", "querystring/count must be >= 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -167,9 +164,32 @@ func TestHandleAddressAssetUTXOsRejectsBadInput(t *testing.T) {
 			require.Equal(t, tc.message, errorMessage(t, w.Body.String()))
 		})
 	}
+	// Blockfrost checks the address before the asset, so a well-formed
+	// address the node rejects, here one for another network, is reported
+	// ahead of a malformed asset.
+	foreign, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkMainnet,
+		bytes.Repeat([]byte{0x86}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
 	node := &mockNode{}
+	node.utxoAddressErr = ErrInvalidAddress
+	w := serve(t, node, "/api/v0/addresses/"+foreign.String()+"/utxos/abcd")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(
+		t,
+		"Invalid address for this network or malformed address format.",
+		errorMessage(t, w.Body.String()),
+	)
+	node.mu.Lock()
+	require.Empty(t, node.lastAssetPolicy)
+	node.mu.Unlock()
+
+	node = &mockNode{}
 	node.addressErr = ErrInvalidAddress
-	w := serve(t, node, "/api/v0/addresses/a/utxos/"+testAsset)
+	w = serve(t, node, "/api/v0/addresses/a/utxos/"+testAsset)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.Contains(t, w.Body.String(), "Invalid address")
 }

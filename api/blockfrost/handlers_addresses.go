@@ -132,9 +132,8 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 	}
 	address := r.PathValue("address")
 	// Blockfrost checks the address before the asset, so a request with both
-	// malformed reports the address. The adapter still applies the network
-	// check.
-	if _, _, err := parseAddressOrPaymentCred(address); err != nil {
+	// malformed reports the address.
+	if err := b.node.ValidateUTxOAddress(address); err != nil {
 		writeBadRequest(
 			w,
 			"Invalid address for this network or malformed address format.",

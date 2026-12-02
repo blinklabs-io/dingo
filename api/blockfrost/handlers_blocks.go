@@ -16,10 +16,11 @@ package blockfrost
 
 import (
 	"errors"
-	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // orderedPage returns the page of items selected by params. A descending page
@@ -55,17 +56,33 @@ func parseUintPathOrWriteError(
 	return value, true
 }
 
+// jsNumericLiteral matches the strings JavaScript's Number accepts after
+// trimming (StringNumericLiteral in ECMA-262): an optionally signed decimal or
+// Infinity, or an unsigned hex, octal or binary integer.
+var jsNumericLiteral = regexp.MustCompile(
+	`^(?:[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)` +
+		`|0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+)$`,
+)
+
+// isJSNumber reports what blockfrost-utils isNumber does: false for the empty
+// string, otherwise whether JavaScript's Number(value) is not NaN. Number
+// trims JavaScript whitespace and reads a blank string as 0.
+func isJSNumber(value string) bool {
+	if value == "" {
+		return false
+	}
+	trimmed := strings.TrimFunc(value, func(r rune) bool {
+		return r == '\uFEFF' || (unicode.IsSpace(r) && r != '\u0085')
+	})
+	return trimmed == "" || jsNumericLiteral.MatchString(trimmed)
+}
+
 // invalidBlockIDMessage returns Blockfrost's 400 message for a malformed
-// block identifier. Blockfrost judges input that parses as a number
-// (JavaScript's Number, via blockfrost-utils isNumber) as a block number and
-// anything else, including an empty segment, as a block hash.
+// block identifier: input Blockfrost's isNumber accepts is judged as a block
+// number, anything else, including an empty segment, as a block hash.
 func invalidBlockIDMessage(id string) string {
-	trimmed := strings.TrimSpace(id)
-	if trimmed != "" {
-		f, err := strconv.ParseFloat(trimmed, 64)
-		if (err == nil || errors.Is(err, strconv.ErrRange)) && !math.IsNaN(f) {
-			return "Missing, out of range or malformed block number."
-		}
+	if isJSNumber(id) {
+		return "Missing, out of range or malformed block number."
 	}
 	return "Missing or malformed block hash."
 }

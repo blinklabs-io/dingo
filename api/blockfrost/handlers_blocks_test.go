@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -126,39 +125,47 @@ func TestHandleBlockNavigationErrors(t *testing.T) {
 	}
 }
 
-// TestHandleBlockInvalidIDMessage pins Blockfrost's split of a malformed
-// block identifier: input that parses as a number gets the block number
-// message, anything else the block hash message.
+// TestHandleBlockInvalidIDMessage checks that each block route passes the
+// requested identifier to the message choice.
 func TestHandleBlockInvalidIDMessage(t *testing.T) {
 	t.Parallel()
-	const (
-		hashMsg   = "Missing or malformed block hash."
-		numberMsg = "Missing, out of range or malformed block number."
-	)
-	ids := map[string]string{
-		strings.Repeat("c6", 31) + "3X": hashMsg,
-		strings.Repeat("c6", 32) + "00": hashMsg,
-		"69nice":                        hashMsg,
-		"stonks":                        hashMsg,
-		"-5":                            numberMsg,
-		"1e400":                         numberMsg,
-		"18446744073709551616":          numberMsg,
+	for _, route := range []string{"", "/next", "/previous", "/txs", "/addresses"} {
+		t.Run(route, func(t *testing.T) {
+			t.Parallel()
+			node := &mockNode{}
+			node.navErr = ErrInvalidBlockID
+			node.blockByIDErr = ErrInvalidBlockID
+			w := serve(t, node, "/api/v0/blocks/stonks"+route)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Equal(
+				t,
+				"Missing or malformed block hash.",
+				errorMessage(t, w.Body.String()),
+			)
+		})
 	}
-	for id, want := range ids {
-		for _, route := range []string{"", "/next", "/previous", "/txs", "/addresses"} {
-			t.Run(id+route, func(t *testing.T) {
-				t.Parallel()
-				node := &mockNode{}
-				node.navErr = ErrInvalidBlockID
-				node.blockByIDErr = ErrInvalidBlockID
-				w := serve(t, node, "/api/v0/blocks/"+id+route)
-				require.Equal(t, http.StatusBadRequest, w.Code)
-				require.Equal(t, want, errorMessage(t, w.Body.String()))
-			})
-		}
+}
+
+// TestIsJSNumber pins isJSNumber to JavaScript's Number(value) for the inputs
+// where Go's strconv.ParseFloat disagrees with it.
+func TestIsJSNumber(t *testing.T) {
+	t.Parallel()
+	for value, want := range map[string]bool{
+		"":         false,
+		" ":        true,
+		"-5":       true,
+		"1e400":    true,
+		"Infinity": true,
+		"0b10":     true,
+		"0x1F":     true,
+		"inf":      false,
+		"NaN":      false,
+		"0x1p3":    false,
+		"-0x10":    false,
+		"69nice":   false,
+	} {
+		require.Equal(t, want, isJSNumber(value), "%q", value)
 	}
-	require.Equal(t, hashMsg, invalidBlockIDMessage(""))
-	require.Equal(t, hashMsg, invalidBlockIDMessage("NaN"))
 }
 
 func TestHandleBlockNavigationRejectsInvalidPagination(t *testing.T) {
