@@ -218,4 +218,22 @@ func TestNativeBytesFetchBlockBudgetChargesEnvelope(t *testing.T) {
 	require.NoError(t, fetch(envelope))
 	err := fetch(envelope - 1)
 	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+
+	// v1beta charges the stored bytes twice (original_cbor repeats them) and
+	// the envelope header once, since original_cbor does not include it.
+	betaRefs := make([]*betasync.BlockRef, 0, len(blocks))
+	for _, b := range blocks {
+		betaRefs = append(betaRefs, &betasync.BlockRef{Slot: b.Slot, Hash: b.Hash})
+	}
+	betaLimit := 2*bare + 2*len(blocks)
+	betaFetch := func(limit int) error {
+		env.h.U.config.MaxResponseBytes = int64(limit)
+		_, err := env.betaSync().FetchBlock(betaCtx(t), connect.NewRequest(
+			&betasync.FetchBlockRequest{Ref: betaRefs},
+		))
+		return err
+	}
+	require.NoError(t, betaFetch(betaLimit))
+	err = betaFetch(betaLimit - 1)
+	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
 }

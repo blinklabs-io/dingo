@@ -133,7 +133,11 @@ func (s *syncServiceServer) FetchBlock(
 		if err != nil {
 			return nil, err
 		}
-		charge := s.version.storedBytesCharge(len(native))
+		// v1beta repeats the stored block's output bytes as original_cbor,
+		// which the envelope header is not part of, so only the stored bytes
+		// are charged per version and the header once.
+		charge := s.version.storedBytesCharge(len(block.Cbor)) +
+			len(native) - len(block.Cbor)
 		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
