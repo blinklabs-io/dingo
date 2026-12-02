@@ -15,6 +15,7 @@
 package utxorpc
 
 import (
+	"slices"
 	"sync"
 
 	watch "github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
@@ -81,10 +82,25 @@ func newWatchTxHistoryTracker(
 	}
 }
 
+// watchTxEntrySize is the retained cost of one block's undo entry. Each
+// transaction is charged without its containing block, and each distinct
+// block once: the transactions of a block share one block message, holding
+// the block's stored bytes, so charging it per transaction would count bytes
+// the stream holds only once.
 func watchTxEntrySize(txs []*watch.AnyChainTx) int64 {
 	var n int64
+	var blocks []*watch.AnyChainBlock
 	for _, tx := range txs {
-		n += int64(proto.Size(tx))
+		block := tx.GetBlock()
+		if block == nil {
+			n += int64(proto.Size(tx))
+			continue
+		}
+		n += int64(proto.Size(&watch.AnyChainTx{Chain: tx.GetChain()}))
+		if !slices.Contains(blocks, block) {
+			blocks = append(blocks, block)
+			n += int64(proto.Size(block))
+		}
 	}
 	return n
 }

@@ -146,6 +146,13 @@ func TestClaimUnfoldedRewardCreditsDoesNotScanEveryUnfoldedRow(t *testing.T) {
 	))
 	outputs := make([]*models.RewardAccountOutput, 0, 7)
 	for i := range 5 {
+		// An active account delegating to a DRep is what makes the claim move
+		// the credential's credits between DRep totals.
+		require.NoError(t, store.CreateAccount(nil, &models.Account{
+			StakingKey: bytesRepeat(byte(0x10+i), 28),
+			DrepType:   models.DrepTypeAlwaysAbstain,
+			Active:     true,
+		}))
 		outputs = append(outputs, &models.RewardAccountOutput{
 			Epoch:         1,
 			StakingKey:    bytesRepeat(byte(0x10+i), 28),
@@ -216,7 +223,15 @@ WHERE epoch = 2 AND folded`,
 	rowSeek := regexp.MustCompile(`SEARCH rao USING INTEGER PRIMARY KEY`)
 	idFrom := regexp.MustCompile(`\bFROM reward_account_output o\b`)
 	rowFrom := regexp.MustCompile(`\bFROM reward_account_output rao\b`)
-	var idStatements, rowStatements int
+	// The maintenance read is scoped to the folded credentials and to the
+	// unfolded, spendable, unguarded credits, so an unrelated grouped read
+	// cannot stand in for it.
+	maintenanceRead := regexp.MustCompile(
+		`(?s)FROM reward_account_output\s+WHERE \(credential_tag = \? AND ` +
+			`staking_key IN \(\?(,\?)*\)\) AND spendable AND NOT guarded ` +
+			`AND NOT folded\s+GROUP BY credential_tag, staking_key, epoch`,
+	)
+	var idStatements, rowStatements, maintenanceStatements int
 	for _, statement := range claimSQL {
 		if !strings.Contains(statement, "reward_account_output") ||
 			strings.HasPrefix(strings.TrimSpace(statement), "UPDATE") {
@@ -226,6 +241,15 @@ WHERE epoch = 2 AND folded`,
 		plan := queryPlan(t, store.writeDB, statement, args...)
 		require.NotRegexp(t, prefixOnly, plan, "statement: %s", statement)
 		require.NotRegexp(t, tableScan, plan, "statement: %s", statement)
+		// A claim also keeps drep_pending_credit equal: it reads the pending
+		// credits of each DRep-delegating credential it folds by their
+		// credential index. The checks above already require neither to scan
+		// the table.
+		if strings.Contains(statement, "GROUP BY") {
+			require.Regexp(t, maintenanceRead, statement)
+			maintenanceStatements++
+			continue
+		}
 		switch {
 		case idFrom.MatchString(statement):
 			idStatements++
@@ -240,4 +264,6 @@ WHERE epoch = 2 AND folded`,
 	}
 	require.Equal(t, 3, idStatements, "one id selection per claim")
 	require.Equal(t, 2, rowStatements, "one row read per non-empty claim")
+	require.Positive(t, maintenanceStatements,
+		"a claim must read the credits it moves between DRep totals")
 }

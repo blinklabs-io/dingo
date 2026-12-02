@@ -9896,9 +9896,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	// The snapshot row is written at the end of the
 	// rollover where the new epoch record and the post-enactment protocol
 	// version exist.
-	// A Conway boundary with the deferred-snapshot hooks leaves mark[new
-	// epoch] to its background job, which repeats the live SNAP-point read on
-	// the committed boundary and corrects it for what followed SNAP; without
+	// A Conway boundary with the deferred-snapshot hooks and no usable
+	// previous capture leaves mark[new epoch] to its background job, which
+	// repeats the live SNAP-point read on the committed boundary and corrects
+	// it for what followed SNAP. With a usable capture the boundary reads the
+	// changed credentials at SNAP and captures the mark itself. Without
 	// the live read's hook the boundary keeps its own capture. HARDFORK and era transitions rewrite state the
 	// reconstruction reads, and CIP-0163 activation restamps expiries after
 	// SNAP, so those boundaries capture it here.
@@ -9917,9 +9919,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if snapDeferred {
 		if err := timePhase(
 			currentEpoch.EpochId+1, "snap_capture", func() error {
-				return ls.captureDeferredBoundarySnapshot(
+				var err error
+				snapDeferred, err = ls.captureDeferredBoundarySnapshot(
 					txn, currentEpoch.EpochId, epochStartSlot,
 				)
+				return err
 			},
 		); err != nil {
 			return nil, fmt.Errorf("capture SNAP-point pool retirements: %w", err)

@@ -577,6 +577,79 @@ func TestNodeAdapterBlockListsRefuseUnretainedHistory(t *testing.T) {
 	})
 }
 
+// The epoch summary counts blocks from block_nonce but transactions from the
+// full transaction table, so outside retained block history it would report a
+// zero or partial block_count beside a complete tx_count.
+func TestNodeAdapterEpochSummaryRefusesUnretainedHistory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	page := PaginationParams{Count: 100, Page: 1}
+
+	t.Run("pruned epoch", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		// Epoch 1 keeps only its checkpoint; epoch 2 is retained in full.
+		_, err := fx.raw.Exec(`UPDATE block_nonce SET is_checkpoint = TRUE WHERE slot IN (90000, 172850)`)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(`DELETE FROM block_nonce WHERE slot IN (100000, 110000)`)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(
+			`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, 172870, FALSE)`,
+			fill32(0x15), fill32(0x00),
+		)
+		require.NoError(t, err)
+
+		_, err = fx.adapter.Epoch(ctx, 1)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, _, err = fx.adapter.EpochsBefore(ctx, 2, page)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, _, err = fx.adapter.EpochsAfter(ctx, 0, page)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.Epoch(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 2, info.BlockCount)
+		items, total, err := fx.adapter.EpochsAfter(ctx, 1, page)
+		require.NoError(t, err)
+		assert.Equal(t, 1, total)
+		require.Len(t, items, 1)
+		assert.Equal(t, 2, items[0].BlockCount)
+	})
+
+	t.Run("bootstrap anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "100000", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 1)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, err = fx.adapter.Epoch(ctx, 0)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.Epoch(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, info.BlockCount)
+	})
+
+	// The latest epoch keeps answering while the backfill below an anchor in
+	// the current epoch is still running.
+	t.Run("latest epoch above anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "172840", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 2)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.CurrentEpoch(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), info.Epoch)
+		assert.Equal(t, 1, info.BlockCount)
+	})
+}
+
 // A Mithril-bootstrapped node applies no block at or below its anchor, so the
 // block lists refuse that range until the historical backfill has completed
 // and left block_nonce rows there.

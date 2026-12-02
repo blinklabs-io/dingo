@@ -300,9 +300,25 @@ func (s *Store) GetEpochStakes(
 	if withPool {
 		args = append(args, poolKeyHash)
 	}
+	_, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	if err != nil {
+		return nil, 0, err
+	}
+	countQuery, pageQuery := epochStakesCountQuery(withPool),
+		epochStakesPageQuery(withPool)
+	if delta {
+		// The delta set of an epoch is the spans covering it, paged in the
+		// order full rows are saved, so the row order matches.
+		args = []any{sqlEpoch, sqlEpoch}
+		if withPool {
+			args = append(args, poolKeyHash)
+		}
+		countQuery = epochStakeDeltaCountQuery(withPool)
+		pageQuery = epochStakeDeltaPageQuery(withPool)
+	}
 	var total int
 	if err := db.QueryRowContext(
-		ctx, epochStakesCountQuery(withPool), args...,
+		ctx, countQuery, args...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count epoch stakes: %w", err)
 	}
@@ -311,9 +327,7 @@ func (s *Store) GetEpochStakes(
 	if total == 0 || offset >= total {
 		return ret, total, nil
 	}
-	query, queryArgs := addLimitOffset(
-		epochStakesPageQuery(withPool), args, limit, offset,
-	)
+	query, queryArgs := addLimitOffset(pageQuery, args, limit, offset)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("query epoch stakes: %w", err)
@@ -337,4 +351,24 @@ func (s *Store) GetEpochStakes(
 		return nil, 0, err
 	}
 	return ret, total, nil
+}
+
+const epochStakeDeltaFrom = " FROM reward_stake_input_span" +
+	" WHERE first_epoch <= ? AND last_epoch >= ? AND registered = TRUE"
+
+func epochStakeDeltaWhere(withPool bool) string {
+	if withPool {
+		return epochStakeDeltaFrom + " AND pool_key_hash = ?"
+	}
+	return epochStakeDeltaFrom
+}
+
+func epochStakeDeltaCountQuery(withPool bool) string {
+	return "SELECT COUNT(*)" + epochStakeDeltaWhere(withPool)
+}
+
+func epochStakeDeltaPageQuery(withPool bool) string {
+	return "SELECT pool_key_hash, credential_tag, staking_key, stake" +
+		epochStakeDeltaWhere(withPool) +
+		" ORDER BY pool_key_hash ASC, credential_tag ASC, staking_key ASC"
 }

@@ -15,9 +15,11 @@
 package ledger_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
@@ -27,6 +29,9 @@ func init() {
 	ledger.OpenLiveSetForTest = func(t testing.TB, db *database.Database) ledger.UtxoSetWriter {
 		t.Helper()
 		return livesettest.OpenLedgerDB(t, db)
+	}
+	ledger.DRepSumForbiddenForTest = func(set ledger.UtxoSetWriter) ledger.UtxoSetWriter {
+		return &noDRepSumSet{Set: set.(*utxoset.Set)}
 	}
 	ledger.LiveSetOfForTest = func(db *database.Database) (ledger.UtxoSetWriter, bool) {
 		set, ok := livesettest.LedgerDBOf(db)
@@ -50,4 +55,24 @@ func init() {
 		set := livesettest.OpenLedgerDBAt(t, db, dataDir)
 		return set, func() error { return livesettest.CloseLedgerDB(db) }
 	}
+}
+
+// noDRepSumSet fails the read a DRep power sum makes of the delegators of a
+// DRep, which a power answered from the maintained totals never makes.
+type noDRepSumSet struct{ *utxoset.Set }
+
+func (s *noDRepSumSet) Inner() *utxoset.Set { return s.Set }
+
+func (s *noDRepSumSet) AccountsByDrep(
+	uint64, []byte,
+) ([]models.StakeCredentialRef, error) {
+	return nil, errors.New("DRep power summed from the delegators")
+}
+
+func (s *noDRepSumSet) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
+	view, release, err := s.Set.SnapshotUtxoSet()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &noDRepSumSet{Set: view.(*utxoset.Set)}, release, nil
 }

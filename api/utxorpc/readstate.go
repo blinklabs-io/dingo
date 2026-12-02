@@ -53,6 +53,14 @@ func (s *betaQueryServiceServer) ReadState(
 	ctx context.Context,
 	req *connect.Request[betaquery.ReadStateRequest],
 ) (*connect.Response[betaquery.ReadStateResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&betaquery.ReadStateResponse{},
+		wireV1Beta,
+	)
+	if err != nil {
+		return nil, err
+	}
 	chainQuery := req.Msg.GetQuery()
 	if chainQuery == nil || chainQuery.GetQuery() == nil {
 		return nil, connect.NewError(
@@ -90,6 +98,7 @@ func (s *betaQueryServiceServer) ReadState(
 			ctx,
 			query.StakePoolDistribution,
 			len(req.Msg.GetFieldMask().GetPaths()),
+			mask,
 		)
 	default:
 		return nil, connect.NewError(
@@ -110,6 +119,7 @@ func (s *betaQueryServiceServer) readStakePoolDistribution(
 	ctx context.Context,
 	query *betacardano.GetStakePoolDistribution,
 	fieldMaskPaths int,
+	mask *responseMask,
 ) (*connect.Response[betaquery.ReadStateResponse], error) {
 	// LedgerState is an optional dependency: Utxorpc.Start admits an untyped
 	// nil and documents that handlers check per request (it rejects only a
@@ -213,7 +223,10 @@ func (s *betaQueryServiceServer) readStakePoolDistribution(
 		pools = append(pools, item)
 	}
 
-	tip := s.utxorpc.betaChainPoint(dist.Tip)
+	tip, err := s.utxorpc.betaChainPoint(dist.Tip)
+	if err != nil {
+		return nil, err
+	}
 	resp := &betaquery.ReadStateResponse{
 		Result: &betaquery.AnyChainStateData{
 			Result: &betaquery.AnyChainStateData_Cardano{
@@ -237,6 +250,7 @@ func (s *betaQueryServiceServer) readStakePoolDistribution(
 	if err := ctx.Err(); err != nil {
 		return nil, readStateContextError(err)
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -331,13 +345,17 @@ func poolKeyHashFilter(
 // unknown, and a client cannot tell the two apart.
 func (u *Utxorpc) betaChainPoint(
 	tip ochainsync.Tip,
-) *betaquery.ChainPoint {
-	br := blockRefFromTip(tip)
-	return &betaquery.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+) (*betaquery.ChainPoint, error) {
+	br, err := u.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
 	}
+	return &betaquery.ChainPoint{
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
+	}, nil
 }
 
 // stakeFractionToBetaRational encodes a stake fraction as a protobuf

@@ -52,11 +52,15 @@ func activeStakeLabel(epoch uint64) uint64 {
 
 // epochInfoFor assembles the Blockfrost epoch summary for an epoch row. The
 // slot range is capped at tipSlot so the current epoch reports only what has
-// been synced.
+// been synced. With requireBlocks it reports ErrHistoryNotRetained when
+// block_nonce no longer holds every block of that range: the block figures
+// come from block_nonce while the transaction figures do not, so the summary
+// would otherwise pair a zero or partial block_count with a complete tx_count.
 func (a *NodeAdapter) epochInfoFor(
 	ctx context.Context,
 	epoch models.Epoch,
 	tipSlot uint64,
+	requireBlocks bool,
 ) (EpochInfo, error) {
 	startTime, err := a.ledgerState.SlotToTime(epoch.StartSlot)
 	if err != nil {
@@ -77,6 +81,14 @@ func (a *NodeAdapter) epochInfoFor(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	if requireBlocks {
+		err := checkBlockHistoryRetained(db, txn, epoch.StartSlot, endSlot)
+		if err != nil {
+			return EpochInfo{}, fmt.Errorf(
+				"blocks of epoch %d: %w", epoch.EpochId, err,
+			)
+		}
+	}
 	meta := db.Metadata()
 	slotRanges, ok := meta.(metadata.SlotRangeStore)
 	if !ok {
@@ -221,7 +233,7 @@ func (a *NodeAdapter) Epoch(
 	if err != nil {
 		return EpochInfo{}, err
 	}
-	return a.epochInfoFor(ctx, row, tip.Point.Slot)
+	return a.epochInfoFor(ctx, row, tip.Point.Slot, true)
 }
 
 // currentEpochNumber is the epoch containing the synced tip.
@@ -322,7 +334,7 @@ func (a *NodeAdapter) epochsAround(
 		if err != nil {
 			return nil, 0, err
 		}
-		info, err := a.epochInfoFor(ctx, row, tipSlot)
+		info, err := a.epochInfoFor(ctx, row, tipSlot, true)
 		if err != nil {
 			return nil, 0, err
 		}
