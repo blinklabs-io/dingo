@@ -123,6 +123,15 @@ var (
 			return expiredContentConflict(dialect, "datum", "raw_datum", "added_slot")
 		},
 	}
+	// script rows are content-addressed like datum rows.
+	scriptShape = rowShape{
+		name:    "InsertScriptBatch",
+		table:   "script",
+		columns: []string{"hash", "content", "created_slot", "type"},
+		conflict: func(dialect string) (string, []any) {
+			return expiredContentConflict(dialect, "script", "content", "created_slot")
+		},
+	}
 	utxoAddressShape = rowShape{
 		name:    "UpsertUtxoAddressBatch",
 		table:   "utxo_address",

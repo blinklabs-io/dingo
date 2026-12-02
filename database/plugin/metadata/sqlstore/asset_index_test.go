@@ -220,17 +220,24 @@ func (f assetTxFixture) output(
 	}
 	res, err := f.db.Exec(`
 INSERT INTO utxo (tx_id, collateral_return_for_tx_id, output_idx,
-    added_slot, deleted_slot, amount, spent_at_tx_id, credential_tag)
-VALUES (?, ?, 0, 1, 0, '1',
-    (SELECT id FROM "transaction" WHERE hash = ?), 0)`,
-		transactionID, collateral, spentBy,
+    added_slot, amount, credential_tag)
+VALUES (?, ?, 0, 1, '1', 0)`,
+		transactionID, collateral,
 	)
 	require.NoError(t, err)
+	utxoID, err := res.LastInsertId()
+	require.NoError(t, err)
+	if spentBy != nil {
+		_, err = f.db.Exec(`
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, (SELECT id FROM "transaction" WHERE hash = ?), 1)`,
+			utxoID, spentBy,
+		)
+		require.NoError(t, err)
+	}
 	if !held {
 		return
 	}
-	utxoID, err := res.LastInsertId()
-	require.NoError(t, err)
 	testutil.InsertAssetHolding(t, f.db, utxoID, f.policy, f.name, "1")
 }
 
@@ -289,8 +296,8 @@ func TestGetAssetTransactionsCoversMintCreateAndSpend(t *testing.T) {
 	f.output(t, collateralTx, collateralID, true, nil, true)
 	// A second UTxO of the same transaction does not duplicate the row.
 	_, err := db.Exec(`
-INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, amount, credential_tag)
-VALUES (?, 1, 1, 0, '1', 0)`, createID)
+INSERT INTO utxo (tx_id, output_idx, added_slot, amount, credential_tag)
+VALUES (?, 1, 1, '1', 0)`, createID)
 	require.NoError(t, err)
 	var secondUtxo int64
 	require.NoError(t, db.QueryRow(

@@ -122,26 +122,57 @@ after checking the affected-row count. An ignored conflict preserves its
 existing output ID and provenance-repair behavior. Other metadata backends
 retain their native returning or upsert paths.
 
-A spend of an output the same `Store` inserted addresses the row by primary key
-(`consumeUtxosByIDQuery`) instead of resolving the producer by transaction hash.
-`insertUtxoModelsChecked`'s ids, with the columns a spend's stake delta needs,
-are kept in the in-memory `spendCache`, which is used only when the store keeps
-utxo rows (no live UTxO source) and the dialect accepts `RETURNING` (not MySQL).
-The cache is a hint: the update matches only a live row, and an input it did not
-update takes the by-reference path. SQLite `AUTOINCREMENT` and PostgreSQL
-sequences never reuse a committed row's id, but a rolled-back SQLite insert
-frees its id. An insert's entries are therefore held on its transaction, where
-later writes in that transaction can use them, and are published to the store
-only when `Commit` succeeds. A rollback, a failed commit, a context
-cancellation that rolls the transaction back inside `database/sql`, or
-`ROLLBACK TO SAVEPOINT` discards them.
-`Reset` and `RestoreFrom` replace the rows themselves, so they empty the cache.
+A spend is a row appended to `utxo_spend`, keyed by the spent output's `utxo.id`,
+not an update of the output's row. `spendUtxos` (`utxo_spend.go`) resolves the
+outputs a transaction consumes with one batched read by producer hash
+(`spendLookup`, which also returns each output's stake credential and amount and
+the spend row that already covers it), then inserts one `utxo_spend` row per
+output it spent. The primary key is the output's id, so an output cannot be
+spent twice. An output with no stored row is skipped, one already spent by the
+same transaction is left alone, and one spent by another transaction is a
+`ErrUtxoConflict` unless the caller tolerates it (the Leios closure path). An
+output is live exactly while it has no `utxo_spend` row; `liveUtxo`,
+`liveAtSlot` and `utxoSpendJoin` in `utxo_sql.go` are the only statements of
+that test. The write is an append keyed by chain position, so replay inserts no
+spend by looking an output up in a secondary index of a changing column.
+
+A historical replay batch (the IndexerDB writer, API backfill) queues its spends
+in the batch accumulator instead (`replayQueue`, `replay_queue.go`) and writes
+them at `FlushBatch` in chain order, so a batch costs one spend lookup per 400
+producing transactions and one insert per 32 spends rather than both per
+transaction. A spend of an output the batch inserted is resolved from memory;
+any other is resolved by the lookup when the queue is written, which is when a
+conflict with a stored spend is reported. The same queue holds each
+transaction's `address_transaction` rows: the addresses of an input, collateral
+or reference input the batch inserted come from memory, and those of a stored
+one from the same lookup (`spendLookup` also returns the payment credential), so
+the batch reads no input address per transaction. A spend's stake delta joins the
+accumulator's queued deltas only when its row is written, so a reader that nets
+those deltas against `utxo` counts it once. While spends are queued, every
+statement on the batch's transaction that names `utxo_spend` or
+`reward_live_stake` writes them first (`barrierQueryer`), so reads inside the
+batch see them. A rollback to a savepoint or of the transaction restores the
+queue with the rest of the accumulator.
+
+On SQLite the queue also holds the outputs of every transaction the batch
+applies for the first time and whose identity row it inserted: such a
+transaction has no stored output, so none of its outputs can conflict. Each
+output takes its row id when the transaction is applied, continuing the
+`utxo` sequence (read once whenever nothing is queued) in the order the
+per-transaction inserts would take them, and its address, asset, pointer and
+reference-script rows name that id. The queued rows are written with
+multi-row inserts of 62 outputs, followed by their pointer and
+reference-script rows, at `FlushBatch`, before the queued spends are written,
+before a restamp, and before any statement on the batch's transaction that
+names `utxo`, a `utxo_` table or `asset_holding` (`barrierQueryer`). That
+barrier also keeps any other `utxo` insert -- a transaction applied again or
+whose identity row was stored, which inserts its outputs as before -- from
+taking a reserved id. API backfill, whose detail rows may be written before
+a transaction ends, and PostgreSQL and MySQL insert outputs per transaction.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
-indexes by shape alone: the batched spend `UPDATE` in `consumeUtxosBatchQuery`
-plans as a scan of `idx_utxo_deleted_payment_script (deleted_slot=?)` instead of
-a seek on `idx_utxo_tx_id_output_idx`. `Store.OptimizePlannerStatsContext` runs a
+indexes by shape alone. `Store.OptimizePlannerStatsContext` runs a
 bounded `ANALYZE` (`analysis_limit` of 1000 rows per index, the connection's own
 limit restored afterwards) on the write connection, outside any transaction, at startup,
 and after each epoch rollover commits. There is no timer between rollovers. An
@@ -176,21 +207,19 @@ for the run. Sampled analysis updates
 full `ANALYZE` remains available for completed backfills. PostgreSQL and MySQL
 report the operation unsupported.
 
-Statistics taken over an imported ledger state misdescribe `utxo`. Every
-imported UTxO is unspent and shares one `added_slot`, so the statistics record
-`spent_at_tx_id` and `added_slot` as single values covering the whole table,
-and live operation then holds only about a security window of spent rows, so
-sampled statistics stay close to that shape. Under them, the rollback sweep's stake-credential lookup for
-the UTxOs spent by rolled-back transactions
-(`SELECT credential_tag, staking_key FROM utxo WHERE spent_at_tx_id IN (...)`
-in `DeleteTransactionsAfterSlot`) planned a chunk holding a single
-transaction id as a pass over every `utxo` row, through
-`idx_utxo_staking_deleted_amount`, while the ledger held its write lock. On
-SQLite the statement therefore names `idx_utxo_spent_at_tx_id` with
+Statistics taken over a spend table in which few rows exist, or one spender
+covers most of them, misdescribe `idx_utxo_spend_spender_tx_id`: it is recorded
+as one value covering the whole table, and live operation holds only about a
+security window of spend rows, so sampled statistics stay close to that shape.
+Under them, the rollback sweep's stake-credential lookup for the UTxOs spent by
+rolled-back transactions (`rollbackSpentStakeRefsQuery` in
+`DeleteTransactionsAfterSlot`) could plan a chunk holding a single transaction
+id as a pass over every spend row while the ledger held its write lock. On
+SQLite the statement therefore names `idx_utxo_spend_spender_tx_id` with
 `INDEXED BY` whenever that index exists, and it carries no `DISTINCT`: the
 caller deduplicates the credentials in Go. The index is a critical deferred
-index, so while a bulk-load rebuild is pending the hint is omitted rather
-than failing the rollback; any plan scans without the index.
+index, so while a bulk-load rebuild is pending the hint is omitted rather than
+failing the rollback; any plan scans without the index.
 
 A run counts as having changed statistics when a 64-bit FNV-1a hash of every
 `sqlite_stat1` row (`tbl`, `idx` and `stat`, in order) differs before and
@@ -211,21 +240,15 @@ SQLite already re-plans a statement on the connection that ran the analysis, so
 the swap matters for statements whose cached plan could outlive the change on
 another connection, not for the write connection.
 
-Statistics can be wrong rather than small.
-A Mithril bootstrap analyzes `utxo` before any imported output has been
-spent, and the table stays near that size afterwards. A full index on the
-spender column (`spent_at_tx_id`) would then be recorded as one value covering
-every row. Under those statistics a rollback's one-hash
-`SELECT DISTINCT ... WHERE spent_at_tx_id IN (?)` walked
-`idx_utxo_staking_deleted_amount` across the whole table while holding the
-ledger write lock. The spender index is therefore partial
-(`WHERE spent_at_tx_id IS NOT NULL`): it holds only rows that carry a value,
-so its statistics stay selective whenever they were taken, and its equality
-and `IN` lookups, including the foreign-key checks on `transaction` deletes,
-still search it. `idx_utxo_collateral_return_for_tx_id` is unique and partial
-for the same reason. The deferred-index manifest carries
-the same predicate (`deferred.Index.Where`), so a bulk-load rebuild restores
-them partial. MySQL has no partial indexes and keeps the full indexes its
+Statistics can be wrong rather than small. A Mithril bootstrap analyzes the
+tables before any imported output has been spent, so `utxo_spend` is empty and
+its indexes are recorded as holding nothing. A rollback's one-hash lookup by
+spender must still search `idx_utxo_spend_spender_tx_id`, which the
+`INDEXED BY` hint above guarantees. `idx_utxo_collateral_return_for_tx_id` is
+unique and partial (`WHERE collateral_return_for_tx_id IS NOT NULL`) so its
+statistics stay selective whenever they were taken; the deferred-index manifest
+carries the same predicate (`deferred.Index.Where`), so a bulk-load rebuild
+restores it partial. MySQL has no partial indexes and keeps the full indexes its
 foreign keys require.
 
 The `block_nonce` uniqueness index leads with `slot` (schema version 56).
@@ -247,9 +270,10 @@ user-visible change for anyone reading the metadata database with SQL:
   `tx_id` (primary key, foreign key to `transaction.id` `ON DELETE CASCADE`),
   `block_id` (the `block_identity.id` of the block, `NULL` for a transaction
   with no block), `metadata`, `slot`, `type`, `fee`, `collateral_fee`, `ttl`,
-  `block_index` and `valid`, with `idx_applied_transaction_slot` and
-  `idx_applied_transaction_block_id` on (`block_id`, `block_index`). A row
-  exists exactly when the transaction was applied. Readers that mean an
+  `block_index`, `valid` and `cbor_offset` (IndexerDB only), with
+  `idx_applied_transaction_slot` and `idx_applied_transaction_block_id` on
+  (`block_id`, `block_index`). A row exists exactly when the transaction was
+  applied. Readers that mean an
   applied transaction (the transaction, block, address-history,
   certificate-position and fee readers) join it, so an identity-only row never
   surfaces as a transaction.
@@ -257,25 +281,32 @@ user-visible change for anyone reading the metadata database with SQL:
   hash ever written to `applied_transaction`, so each hash is stored once
   instead of once per transaction row and index entry. Rows are never deleted.
 - `utxo` is `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`,
-  `spent_at_tx_id`, `payment_key`, `staking_key`, `credential_tag`,
-  `datum_hash`, `amount`, `payment_script`, `added_slot` and `deleted_slot`.
-  `tx_id` is `NOT NULL` and is the row id of the producing transaction for
+  `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`,
+  `payment_script`, `added_slot`, `created_slot`, `created_block_index` and
+  `cbor_offset` (IndexerDB only). `tx_id` is `NOT NULL` and is the row id of the producing transaction for
   every output, a collateral return included; `collateral_return_for_tx_id`
   (equal to `tx_id`) marks the return, so a reader that means regular outputs
-  adds `collateral_return_for_tx_id IS NULL`. `spent_at_tx_id` is the row id
-  of the spender. All three columns are foreign keys to `transaction(id)` with
-  no `ON DELETE` action; each is indexed so a delete of a `transaction` row
-  never scans `utxo`. The 32-byte `utxo.tx_id` hash, `referenced_by_tx_id`,
-  `collateral_by_tx_id`, the generated `producer_tx_id` and their indexes are
-  gone. Hashes are projected by joining `transaction`.
+  adds `collateral_return_for_tx_id IS NULL`. Both columns are foreign keys to
+  `transaction(id)` with no `ON DELETE` action; each is indexed so a delete of
+  a `transaction` row never scans `utxo`. The 32-byte `utxo.tx_id` hash,
+  `referenced_by_tx_id`, `collateral_by_tx_id`, the generated `producer_tx_id`
+  and their indexes are gone. Hashes are projected by joining `transaction`.
+- `utxo_spend` is `utxo_id`, `spender_tx_id` and `slot`: one row for each spent
+  output, none for a live one. `utxo_id` is the primary key and a foreign key to
+  `utxo(id)` `ON DELETE CASCADE`, so deleting an output deletes its spend and
+  no output is spent twice. `spender_tx_id` is a foreign key to
+  `transaction(id)` with no `ON DELETE` action, indexed by
+  `idx_utxo_spend_spender_tx_id`; it is NULL for an output marked spent without
+  a known spender. `slot` is the spend's slot, indexed by `idx_utxo_spend_slot`,
+  which rollback reads as a range. A migrated output with an unknown deletion
+  slot keeps a row with a NULL slot and stays out of live and historical
+  liveness reads. The columns are written once and the rows
+  are deleted only by a rollback, a prune of the output, or a live re-import of
+  the output.
 - `utxo_reference_edge` and `utxo_collateral_edge` are `(utxo_id, tx_id)`, both
   integers, primary key `(utxo_id, tx_id)`, foreign key `utxo_id -> utxo(id)`
   `ON DELETE CASCADE` and an index on `tx_id`. The hash-keyed
   `utxo_reference_input` and `utxo_collateral_input` are dropped.
-
-The rebuild recreates `idx_utxo_deleted_staking_amount` in its version 60
-shape: spent rows only (`WHERE deleted_slot > 0`) on SQLite and PostgreSQL, and
-`deleted_slot` alone on MySQL.
 
 One unique index, `idx_utxo_tx_id_output_idx` over `(tx_id, output_idx)`,
 identifies an output whichever way it arrived. It is integer-keyed, so inserts
@@ -316,9 +347,34 @@ row. `insertTransactionRows` restamps the position too, whenever the identity
 row already existed, because gap and metadata-only ingestion write the
 application row without replaying the outputs.
 
+A historical replay batch (the IndexerDB writer) writes these rows set-based.
+Before it applies a run of blocks, the writer hands the hashes of their
+transactions and of the blocks holding them to `ResolveBatchIdentities`
+(`identity_batch.go`), as many blocks as are decoded: one lookup by hash, one
+multi-row `INSERT ... ON CONFLICT (hash) DO NOTHING` of the missing rows and
+one lookup of those per 400 hashes, for `"transaction"` and `block_identity`
+each, plus a read of the application rows of identity rows that were already
+stored. A stored row is found by its hash and kept. The accumulator keeps the
+ids for the rest of the SQL transaction, across a flush, and drops them on
+commit or rollback; a transaction it does not hold is resolved as above. The
+batch queues each application row (`replayQueue`) instead of inserting it, and
+whether the row is new comes from the resolution: a row the batch inserted has
+none, and a stored one has one exactly when the read found it. `FlushBatch`
+writes the queued rows with multi-row upserts, which keep a stored row's
+content and set the position columns, the collateral fee and the entry the
+replay carries, as the single-row update does, and then restamps, with one
+`UPDATE` per 400 transactions, the outputs of every transaction whose identity
+row was stored or which the batch applied twice; a stored output always
+names a stored identity row. Any other statement that names `applied_transaction` inside the
+batch writes the queued rows first (`barrierQueryer`). An output insert or
+repair does not: it names the table only to read its producer's position, and
+the insert binds the position it applies the producer at as the fallback
+(`utxoInsertValues`), so the output of a queued producer takes the same
+position.
+
 `"transaction".id` is `AUTOINCREMENT` on SQLite (an identity sequence on
 PostgreSQL and MySQL) and that is load-bearing: `utxo.tx_id`,
-`utxo.spent_at_tx_id` and the edge tables name a transaction by id, so a
+`utxo_spend.spender_tx_id` and the edge tables name a transaction by id, so a
 deleted transaction's id must never be handed to another row. The migration
 carries the old autoincrement high-water mark over to the new tables.
 
@@ -363,47 +419,27 @@ the unmerged `utxo-spender-tx-ids`,
 upgrade path and is resynced.
 
 The stake-key lookup indexes `idx_utxo_staking_key` and
-`idx_utxo_staking_deleted_amount` include only outputs with a non-NULL
-`staking_key` on SQLite and PostgreSQL (schema version 53). Enterprise
+`idx_utxo_staking_amount` (`credential_tag`, `staking_key`, `amount`) include
+only outputs with a non-NULL `staking_key` on SQLite and PostgreSQL. Enterprise
 outputs cannot contribute to credential stake totals and need no entries in
-these indexes. The deleted-slot-leading indexes are covered separately below.
-Upgrade builds the retained live-stake index immediately;
-the simple stake-key index waits if a deferred rebuild is pending. A deferred
+these indexes. The upgrade builds the retained live-stake index immediately; the
+simple stake-key index waits if a deferred rebuild is pending. A deferred
 rebuild preserves both partial predicates. MySQL keeps full indexes.
 
-`idx_utxo_deleted_staking_amount` (`deleted_slot`, `credential_tag`,
-`staking_key`, `amount`) holds spent outputs only on SQLite and PostgreSQL:
-`WHERE deleted_slot > 0` (schema version 60). A full index holds every live
-output at `deleted_slot = 0` ordered by credential and `amount`, so creating an
-output inserts at a random leaf, and spending it deletes from another and
-re-inserts under the spend slot; on a SQLite genesis sync that was 18.4% of all
-WAL frames. With the partial index a spend appends at the right edge, since
-spend slots only rise, and creating an output writes nothing. Nothing reads the
-live region through it: live per-credential sums and account totals use
-`idx_utxo_staking_deleted_amount`, address lookups use `idx_utxo_staking_key`
-and `idx_utxo_payment_key`, and the as-of readers join by credential or by
-`utxo.id`. The index serves the rollback un-spend and its stake-credential
-sweep and the spent-output history slot range.
-A partial index is usable only when the statement itself implies its predicate,
-and a bound parameter does not, so those statements also state
-`deleted_slot > 0` (`utxoUnspendAfterSlotQuery`,
-`utxoStakeRefsDeletedAfterSlotQuery`, the spent-history filters, which use
-`> 0` rather than `<> 0`). The upgrade drops the index and recreates it partial,
-or only drops it while a deferred rebuild is pending; the rebuild restores it
-partial from the manifest.
-
-MySQL has no partial indexes. The version-60 migration and the deferred rebuild
-give it `idx_utxo_deleted_staking_amount` on `deleted_slot` alone
-(`Index.MySQLColumns`): InnoDB appends the primary key to each secondary entry,
-so live rows cluster at `deleted_slot = 0` in `id` order, which grows, and a
-spend lands under its spend slot. Readers are unchanged. The rollback
-stake-credential sweep no longer has a covering index there and fetches each
-row by primary key. A MySQL upgrade while a deferred rebuild is pending still
-builds the index, because MySQL has no conditional index statement.
-
-`idx_utxo_deleted_payment_script` is a full index; it also leads with
-`deleted_slot`, so while it exists the SQLite planner may choose it instead of
-the partial index for a spent-row range.
+A live per-credential sum reads `idx_utxo_staking_amount` and tests each output
+against the spend table's primary key, `NOT EXISTS (SELECT 1 FROM utxo_spend s
+WHERE s.utxo_id = utxo.id)`; spent outputs stay in the index but cost one probe
+each. Spending an output therefore writes only `utxo_spend`: no `utxo` index
+entry moves, and the spend lands at the end of `utxo_spend`'s primary key and of
+`idx_utxo_spend_slot`, since output ids and spend slots only rise. Creating an
+output writes nothing to the spend table. Rollback reads the spend rows above
+the rollback slot through `idx_utxo_spend_slot` (`utxoUnspendAfterSlotQuery`,
+`utxoStakeRefsDeletedAfterSlotQuery`, the spent-history slot range) and deletes
+them. Address lookups use `idx_utxo_staking_key` and `idx_utxo_payment_key`,
+and the as-of readers join by credential or by `utxo.id`. The script-locked
+supply sum reads `idx_utxo_payment_script_amount`, which holds script outputs
+only so that the exact-address lookups, which bind `payment_script`, are never
+offered an index over it.
 
 `dingo_database_sql_planner_stats_runs_total{trigger,result}`,
 `dingo_database_sql_planner_stats_duration_seconds{trigger}` and
@@ -435,8 +471,8 @@ connection with `query_only` and SQLite limits: 64 KiB per value or encoded row,
 1 MiB of decoded cell data. Settings are restored before returning injected
 connections to their pool. The SQL byte limit is also checked before
 tokenization. Schema inspection binds table names through SQLite table-valued
-PRAGMAs, including reserved identifiers such as `transaction`. UTxO and asset queries use
-`deleted_slot = 0`; native-asset supply is summed from decimal quantities with
+PRAGMAs, including reserved identifiers such as `transaction`. UTxO and asset queries
+keep outputs with no `utxo_spend` row; native-asset supply is summed from decimal quantities with
 arbitrary precision. Asset pages order by UTxO ID and asset ID so policy-only
 queries have a stable order even when one UTxO holds multiple matching assets.
 Asset-name filters match one decoded byte sequence: hexadecimal input takes
@@ -469,11 +505,7 @@ reads through it. MCP exact-address UTxO queries use `Database.UtxosByAddressPag
 context-bound coordinated read transaction scans bounded candidate batches and
 compares output CBOR before returning matches. The continuation cursor records
 the last fully examined candidate, including nonmatches; deadlines can return
-partial progress. Candidate scans skip native-asset loading. SQLite
-exact-payment lookups exclude the low-selectivity `deleted_slot` predicate from
-index selection so snapshot statistics do not select that low-selectivity index
-solely for the liveness filter. The integer liveness filter still applies.
-Existing nonpaged callers retain their pagination and matching semantics. See
+partial progress. Candidate scans skip native-asset loading. Existing nonpaged callers retain their pagination and matching semantics. See
 the [MCP guide](docs/mcp/README.md#metadata-and-query-semantics) for page bounds
 and live-state consistency semantics.
 
@@ -1013,7 +1045,9 @@ and `idx_asset_utxo_id`, never drops a source that was not fully copied.
   of one asset on one output) merge when their amount text is identical, and
   fail the migration when it differs.
 - The migration builds `idx_asset_holding_asset_id` itself and never drops it
-  (migration `asset-holding-deleted-slot` later replaces it).
+  (migration `asset-holding-deleted-slot` later replaced it with an index that
+  also led with the output's spend slot, and migration `utxo-spend-rows`
+  restored `idx_asset_holding_asset_id`).
   A pending `metadata_indexes_pending` marker left by an interrupted bulk load
   does not change that; `idx_asset_policy_id` leaves the manifest because its
   table is dropped.
@@ -1047,9 +1081,8 @@ with a deadlock that only a retry of the whole transaction recovers from. The
 node runs one metadata writer.
 
 Every hot asset read resolves the asset through the `asset_identity` unique
-key and reads its holdings through `idx_asset_holding_asset_id` (since
-migration `asset-holding-deleted-slot`, `idx_asset_holding_asset_deleted`) or
-the `(utxo_id, asset_id)` primary key; `TestAssetReadsNeverScanAssetTables` fails
+key and reads its holdings through `idx_asset_holding_asset_id` or the
+`(utxo_id, asset_id)` primary key; `TestAssetReadsNeverScanAssetTables` fails
 on a plan step that scans either table.
 `TestAssetHoldingInsertsDirtyFewPages` compares WAL frames per commit against
 a table shaped like the legacy `asset` table over the same rows.
@@ -2660,7 +2693,7 @@ after that slot; a family whose rows are already deleted is skipped. A sweep
 given no transaction opens one over both stores, and a transaction with no
 metadata handle is refused, so the rows never revert statement by statement.
 The UTxO and transaction portions of the sweep are
-keyed on slot alone (`added_slot > slot`, `deleted_slot > slot`), unlike
+keyed on slot alone (`added_slot > slot`, spend `slot > slot`), unlike
 `DeleteBlockNoncesAfterPoint`, which is point-aware (`slot > ? OR (slot = ? AND
 hash <> ?)`) so same-slot competitors cannot survive. Because those UTxO/tx
 predicates cannot express a same-slot competitor, a rollback target at the
@@ -3061,7 +3094,7 @@ UTxO changes. Their tags and markers are declared in
 | `K` + credential tag (1 byte) + key length (1 byte) + key + slot (8 bytes, big-endian) | a slot at which a credential was witnessed by an account certificate or a reward withdrawal; empty value. A witness of a Leios closure takes effect at the closure's context slot, before the slot it was applied at, and appends that effective slot (8 bytes, big-endian) to the key; the applied-slot reads (`LastWitnessSlot`) count it at the applied slot and `LastWitnessEffectiveSlot` at the effective slot. A reward withdrawal of such a closure also writes a row of its own, the witness's key with one marker byte (`01`) appended, so a certificate of the closure that witnesses the credential at the same slots does not stand for it (`EachWithdrawalWitness`); the set loads these rows with `IterateAccountWithdrawalEffectiveSlots`, which lists the withdrawals whose transaction context slot differs from their applied slot |
 | `mwitness2` | set once every witness slot is loaded with its effective slot; the earlier `mwitness` marked rows without it and makes the set reload them |
 | `L` + applied slot (8 bytes, big-endian) + kind (1 byte) + transaction hash (32 bytes) + output index (4 bytes, big-endian) | a staked output a Leios closure transaction created (kind 0) or spent (kind 1) whose context slot is before the slot it was applied at: the effective slot (8 bytes), the lovelace (8 bytes) and the credential stake sum key. Only a stake credential output of such a closure has a row, so an output of any other transaction costs no byte (about 92 bytes per row, key and value); the live output's own row is unchanged. Rows are journaled at the applied slot, so a rollback removes them, and pruned with the journal below its floor |
-| `mclosureutxo` | set once every closure output effect is loaded from the store (`IterateLeiosClosureUtxoEffects`: the `utxo` rows of closure transactions with `leios_transaction_context.slot` different from `added_slot`, or from `deleted_slot` for a spend); a store with no UTxO rows loads none, and the set keeps them from then on |
+| `mclosureutxo` | set once every closure output effect is loaded from the store (`IterateLeiosClosureUtxoEffects`: the `utxo` rows of closure transactions with `leios_transaction_context.slot` different from `added_slot`, or from the spend row's `slot` for a spend); a store with no UTxO rows loads none, and the set keeps them from then on |
 | `D` + credential tag (1 byte) + key length (1 byte) + key + applied slot (8 bytes, big-endian) + position (8 bytes, big-endian) | a pool delegation certificate of a stake credential (a stake delegation, or a registration or vote delegation that names a pool): the effective slot (8 bytes; the closure's context slot of a Leios closure's certificate, else the applied slot repeated as zero) and the pool key hash. Journaled at the applied slot, so a rollback removes it |
 | `3` + transaction hash (32 bytes) | the transaction index: one row per transaction the ledger has applied on its chain, valued with the slot of the block it was applied in (8 bytes, big-endian), its position in that block (4 bytes, big-endian), its era id (1 byte), a phase-2 validity flag (1 byte) and the block's hash. A Leios closure transaction names the ranking block that certified its endorser block; a genesis transaction names slot 0 and the genesis hash. Each row is journaled at its block's slot, so a rollback removes the entries of the blocks it undoes. Rows are never pruned: endorser-block deduplication, input provenance in replay recovery and the continuation audit, spent-output resolution and governance proposal repair look up transactions of any age. A row is 79 bytes of key and value, plus a 42-byte state journal entry while its block is inside the rollback window |
 | `4` + DRep type (1 byte) + credential length (1 byte) + credential | the maintained voting power of a DRep: the lovelace of its delegating accounts as UTxO stake (the account's stake sum) plus reward balance, and the number of those accounts (8 bytes, big-endian each). A DRep with no delegating account has no row. The AlwaysAbstain and AlwaysNoConfidence types have an empty credential |
@@ -3862,7 +3895,7 @@ with none of them does nothing.
   `ledger.RepairZeroValueByronGenesis`, so it runs before anything copies
   `utxo` rows into the live set. `Database.RemoveGenesisUtxos`
   (`Store.DeleteUnspentGenesisUtxos`) deletes, per listed output, the `utxo` row
-  that is unspent (`spent_at_tx_id` null, `deleted_slot` zero, not a collateral
+  that is unspent (no `utxo_spend` row, not a collateral
   return), has amount `0`, and no `asset_holding`, `utxo_reference_edge` or
   `utxo_collateral_edge` row. Its `utxo_address`, `utxo_pointer` and
   `utxo_reference_script` rows go with it, and so does its blob output offset
@@ -4532,11 +4565,13 @@ between any two leaves a node that starts and continues:
    opens the consensus store): copy, rename, latch. It checks the volume holds
    a second copy of the store and refuses with the sizes otherwise. The released
    store's UTxO and transaction offset entries (`u` and `t` blob keys) are
-   copied into the IndexerDB's `utxo_offset` and `transaction_offset` tables
-   before the rename, in batches of 1000 per IndexerDB transaction, because the
-   IndexerDB reads an output's CBOR from its own entries and a block can only
-   rebuild the outputs it produced; the entries of outputs no block produced,
-   such as genesis outputs, exist only in the blob store. A copy that stops
+   copied into the `cbor_offset` column of the IndexerDB's `utxo` and
+   `applied_transaction` rows before the rename, in batches of 1000 per
+   IndexerDB transaction, because the IndexerDB reads an output's CBOR from its
+   own entries and a block can only rebuild the outputs it produced; the
+   entries of outputs no block produced, such as genesis outputs, exist only in
+   the blob store. An entry whose row the copied store does not hold is not
+   copied: the entry is a column of its row. A copy that stops
    leaves only the work directory, which the next start removes before copying
    again. The `u` and `t` keys stay: they are the ledger's own entries.
    The copy's payload columns
@@ -4638,7 +4673,7 @@ between any two leaves a node that starts and continues:
       a time. The copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
       `asset_holding`, `asset_identity`, `redeemer_script`,
-      `transaction_metadata_label`, `transaction_offset`, `utxo_offset`) and
+      `transaction_metadata_label`) and
       any table whose foreign keys reference one of those. Core mode writes no asset holdings, so the
       namespace holds none, as the store of a node that ran in core mode from
       its first block holds none. That includes the `utxo` rows and
@@ -4886,8 +4921,8 @@ replacement block writes it afresh rather than leaving it naming an abandoned
 body that is released later. A script carried only in auxiliary data or a
 sub-transaction output has no indexed carrier, so neither step finds it.
 Migration `active-payload-indexes` adds the indexes these lookups use, each a point
-read at 1,000,000 `utxo` rows: `idx_utxo_live_datum_hash` (partial on live rows
-with a datum hash; MySQL keeps a `(datum_hash(32), deleted_slot)` index),
+read at 1,000,000 `utxo` rows: `idx_utxo_datum_hash` (partial on rows
+with a datum hash; MySQL keeps a `(datum_hash(32))` index),
 `idx_script_created_slot` and `idx_midnight_registrations_block_hash`. Not
 held: payment scripts of live outputs, which the scripts endpoint serves by
 hash for any known script rather than for a live output, and the
@@ -4965,11 +5000,15 @@ schema when the archive was taken from a database of another name.
 
 The IndexerDB's `database.Database` (`Role: indexer`) reads blocks from the
 ledger's blob store through `database.NewIndexerBlobStore`, which opens only
-read transactions on it. Its UTxO and transaction CBOR entries live in its own
-metadata store, in the `utxo_offset` and `transaction_offset` tables
-(`metadata.IndexerOffsetStore`), and each IndexerDB transaction writes them in
-the same SQL transaction as the rows they belong to, so they commit and roll
-back together. The IndexerDB writes no key to the ledger's blob store: every
+read transactions on it. Its UTxO and transaction CBOR entries are the
+`cbor_offset` column of its own `utxo` and `applied_transaction` rows. A replay
+writes an entry in the statement that writes its row: the block's offsets reach
+the metadata transaction or batch accumulator (`types.CborOffsetSetter`) before
+each transaction is applied, so an entry commits and rolls back with its row
+and costs no statement of its own. The blob store reads the column of the row
+(`GetUtxo`, `GetTx`) and writes it only for an entry that changes after its
+row exists, such as one a read recovered from the block (`SetUtxo`, `SetTx`;
+`DeleteUtxo` and `DeleteTx` clear it). The IndexerDB writes no key to the ledger's blob store: every
 blob write is refused with `database.ErrIndexerBlocksReadOnly`, because blocks
 and their indexes belong to the ledger. Its metrics register with
 `role="indexer"` and an `indexer_` name prefix: one collector name cannot be
@@ -5060,8 +5099,9 @@ A certifying ranking block carries no transactions of its own: the writer reads
 the endorser block its parent announced (`ledger.LoadCertifiedClosure` over the
 ledger's blob store, with the same manifest, count, hash and size checks as the
 ledger) and applies its transactions in manifest order, skipping those already
-stored. Offsets are written to the IndexerDB's `transaction_offset` and
-`utxo_offset` tables and point into the endorser-block blob the ledger stored. A closure whose ranking block starts an
+stored. Offsets are written to the `cbor_offset` column of the IndexerDB's
+`applied_transaction` and `utxo` rows and point into the endorser-block blob
+the ledger stored. A closure whose ranking block starts an
 epoch is applied with the previous epoch's parameters and dated by
 `leios_transaction_context` at the parent's slot, as the ledger applies it ahead
 of the boundary. A closure that cannot be read stops the writer.
@@ -5122,8 +5162,9 @@ A node that starts over an existing SQLite API-mode database, with no
 consensus store; no resync or command is needed.
 The metadata store is copied (`VACUUM INTO`) through
 `<databasePath>/.indexer-migrate-*`; the copy gets the ledger tip as its tip
-and checkpoint, the released store's UTxO and transaction offset entries in its
-`utxo_offset` and `transaction_offset` tables, and the `indexer_layout` latch,
+and checkpoint, the released store's UTxO and transaction offset entries in the
+`cbor_offset` column of its `utxo` and `applied_transaction` rows, and the
+`indexer_layout` latch,
 and a rename publishes it as `<databasePath>/indexer`. The consensus store then latches `indexer_layout` and
 moves from API to core, the one direction `storage_mode` allows. Its API rows
 stay on disk and are never read or written again. Progress is logged.
@@ -5259,7 +5300,7 @@ same transaction.
   `applied_transaction` join, so a genesis-delegated credential counts at every
   later slot. Any other row whose `certs` or transaction row is missing is
   still ignored.
-- Live UTxOs have `utxo.deleted_slot = 0`. Governance/committee/constitution
+- Live UTxOs have no `utxo_spend` row. Governance/committee/constitution
   soft deletes use nullable `deleted_slot`; `NULL` means active.
 - Certificate history ordering must use `added_slot DESC`, the producing
   transaction's `block_index DESC`, and `cert_index DESC`. `cert_index` resets
@@ -5337,7 +5378,8 @@ erDiagram
     ASSET_IDENTITY ||--o{ ASSET_HOLDING : "asset_id"
     DATUM ||..o{ UTXO : "hash = datum_hash"
     SCRIPT ||..o{ WITNESS_SCRIPTS : "hash = script_hash"
-    TRANSACTION ||--o{ UTXO : "spent_at_tx_id"
+    UTXO ||--o| UTXO_SPEND : "utxo_id"
+    TRANSACTION ||--o{ UTXO_SPEND : "spender_tx_id"
     TRANSACTION ||..o{ UTXO_REFERENCE_EDGE : "tx_id"
     TRANSACTION ||..o{ UTXO_COLLATERAL_EDGE : "tx_id"
     UTXO ||--o{ UTXO_REFERENCE_EDGE : "utxo_id"
@@ -5559,12 +5601,15 @@ An output's creation position is its producer's `applied_transaction` slot
 and block index, or its `added_slot` and `0` while the producer is unapplied.
 `utxo.created_slot` and `utxo.created_block_index` store it, and every writer
 keeps them equal to that value: an insert reads the position from the
-producer's application row when one exists, the conflict repairs that link a
+producer's application row when one exists, and otherwise takes the position
+the writer applies the producer at, which is `added_slot` and `0` for an
+output written without its producer, the conflict repairs that link a
 replayed producer to a stored output (`repairConflictedUtxo` and the single-row
 repair in `insertUtxoModelCheckedWithRows`) restamp it from the application
 row, `insertTransactionRows` restamps the outputs of a producer whose
 identity row already existed when it writes the application row, which covers
-ingestion that applies a producer without replaying its outputs, and
+ingestion that applies a producer without replaying its outputs (a replay
+batch restamps them when it writes its queued application rows), and
 `hydrateImportedUtxo`, which restamps `added_slot`, restamps the position with
 it. Rollback removes an application row only above its target
 slot, and an output whose producer sits there was added there too, so it is
@@ -5719,25 +5764,24 @@ the stored blocks as they age past the window, as it does on any node.
 | Table | Columns | Keys / indexes | Relationships and notes |
 |---|---|---|---|
 | `transaction` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` (`idx_transaction_hash`, `NOT NULL`) | Identity table: one row per transaction hash the store knows, either applied (it has an `applied_transaction` row) or named only by an imported or recovered output (it has none). Everything else about a transaction lives in `applied_transaction`; child tables (`certs`, `key_witness`, `plutus_data`, `redeemer`, `redeemer_script`, `witness_scripts`, `leios_transaction_context`, `address_transaction`, `transaction_metadata_label`) keep their `transaction_id` column, which still names `transaction.id`. A Dijkstra batch has one row for each sub-transaction body followed by one for the enclosing body; each row uses that body's hash. |
-| `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are never deleted. Rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table on every insert, with the lookup and the insert in `hotStatements`, and keeps no copy, so a rolled-back insert leaves no stale id behind. |
-| `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. |
+| `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are never deleted. Rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table, with the lookup and the insert in `hotStatements`. A batch accumulator keeps the ids it resolved for the rest of its SQL transaction, so a block is resolved once per batch however many transactions it holds, by its insert alone on SQLite and MySQL, whose drivers report the inserted id (a conflicting insert, the block applied again, falls back to the lookup); a historical replay batch resolves the blocks of a run of decoded blocks together (`ResolveBatchIdentities`). The accumulator keeps the ids across a flush and drops them with its prepared statement on every commit, rollback and reset, so a rolled-back insert leaves no stale id behind. |
+| `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata`, `cbor_offset` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. `cbor_offset` is IndexerDB only: the `DOFF` or `DTXP` CBOR offset of the transaction, written in the statement that writes the row, or NULL for a row the replay did not write; a replay of an applied row sets it when it carries one. |
 | `leios_transaction_context` | `transaction_id`, `slot` | PK and FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_leios_transaction_context_slot` on `slot` | Records the parent-ledger execution slot for Musashi closure transactions whose physical transaction slot remains the certifying ranking block's slot. The cascade removes context during rollback with its transaction. |
-| `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `spent_at_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `deleted_slot`, `created_slot`, `created_block_index` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `idx_utxo_spent_at_tx_id` (partial, non-NULL rows only, except on MySQL), `payment_key`, `staking_key` (partial), `added_slot`; composites `idx_utxo_deleted_staking_amount` (`deleted_slot`, `credential_tag`, `staking_key`, `amount`; spent rows only, `WHERE deleted_slot > 0`, on MySQL `deleted_slot` alone), `idx_utxo_staking_deleted_amount` (`credential_tag`, `staking_key`, `deleted_slot`, `amount`), and `idx_utxo_deleted_payment_script` (`deleted_slot`, `payment_script`, `amount`) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. The spender is `spent_at_tx_id -> transaction.id`; reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's and spender's hashes are not stored on the row; readers project them from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. `deleted_slot = 0` is the live-output sentinel; a nonzero value and `spent_at_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, deleted_slot, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the `(deleted_slot, payment_script, amount)` composite backs the network script-locked supply sum (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. |
+| `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `created_slot`, `created_block_index`, `cbor_offset` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `payment_key`, `staking_key` (partial), `added_slot`, `datum_hash` (`idx_utxo_datum_hash`, partial except on MySQL); composite `idx_utxo_staking_amount` (`credential_tag`, `staking_key`, `amount`; partial except on MySQL) and `idx_utxo_payment_script_amount` (`amount` of script outputs only, `WHERE payment_script = TRUE`; on MySQL `payment_script`, `amount`) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. Reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's hash is not stored on the row; readers project it from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. The spend of an output is not a column: an output is live while it has no `utxo_spend` row, and its `slot` and `spender_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the `idx_utxo_payment_script_amount` index backs the network script-locked supply sum (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. `cbor_offset` is IndexerDB only: the CBOR entry of the output, a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR once something rewrote it; it is written in the statement that writes the row, and a conflicting insert of an output an import stored first sets it when the replay carries one. NULL means no entry, and the read of the output then recovers its CBOR from the block. A row that is deleted takes its entry with it. The consensus namespace copy carries the column with the rest of the row. |
+| `utxo_spend` | `utxo_id`, `spender_tx_id`, `slot` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `spender_tx_id -> transaction.id` with no `ON DELETE` action; indexes `idx_utxo_spend_spender_tx_id` (`spender_tx_id`) and `idx_utxo_spend_slot` (`slot`) | One row per spent output; an output with no row is live. Written once when the output is spent and deleted by the rollback of its spend slot, by the rollback or prune of its output (the cascade), or when a snapshot import declares the output live again. `spender_tx_id` is NULL for an output marked spent without a known spender. `idx_utxo_spend_spender_tx_id` is a critical deferred index. The primary key refuses a second spend of an output, which the writers report as `ErrUtxoConflict`. Spent outputs keep their `utxo` row and holdings for history. |
 | `utxo_collateral_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_collateral_edge_tx_id` (`tx_id`) | Authoritative many-to-many collateral relationship, keyed by the naming transaction's row id. Apply and rollback maintain edges independently; rollback deletes by transaction id. |
 | `utxo_reference_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_edge_tx_id` (`tx_id`) | Authoritative many-to-many reference-input relationship, same shape as the collateral edge table. |
-| `utxo_offset` | `tx_id`, `output_idx`, `data` | PK `(tx_id, output_idx)` (`WITHOUT ROWID` on SQLite) | IndexerDB only. The CBOR entry of each output the IndexerDB indexed: a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR, which only an entry copied from a released store whose history expiry materialized it holds; history expiry rewrites no entry here. Keyed by identity, as `utxo` rows are looked up; written and removed in the IndexerDB transaction that writes or removes the `utxo` row. Not carried into a consensus namespace. |
-| `transaction_offset` | `hash`, `data` | PK `hash` (`WITHOUT ROWID` on SQLite) | IndexerDB only. The `DOFF` or `DTXP` CBOR offset of each transaction the IndexerDB indexed, keyed by transaction hash; written and removed in the IndexerDB transaction that writes or removes the transaction rows. Not carried into a consensus namespace. |
 | `utxo_pointer` | `utxo_id`, `ptr_slot`, `ptr_tx_index`, `ptr_cert_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_pointer_target` (`ptr_slot`, `ptr_tx_index`, `ptr_cert_index`) | One row per output at a pointer address (address types 4 and 5). Such an address names the position of a stake registration certificate -- `(slot, transaction index in block, certificate index in transaction)` -- instead of carrying a stake credential, so the `utxo` row has no `staking_key` and the position is recorded here. The credential is resolved when stake is computed, not at write time, because it is a function of the certificate history at the slot being evaluated: a pointer may name a position no certificate occupies yet, de-registration removes the reference permanently, and Conway stops counting pointer stake altogether. The cascade is how rollback reaches these rows. Nothing validates an address's pointer payload, so a component above `int64` is dropped rather than stored or raised: no certificate can occupy such a position, and failing the write would stall ingestion of a block the network accepted. |
-| `utxo_reference_script` | `utxo_id`, `script_hash` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_script_hash` (`script_hash`) | API-mode index of the script an output carries as a reference script, written when the output is created from its decoded `script_ref`, and when it is imported from a ledger-state snapshot, recovered as a consumed input, or created through `CreateUtxo`. The script is a property of the output, so re-applying it overwrites the row. Spent outputs keep their row; listings join `utxo` and keep `deleted_slot = 0`. The cascade is how rollback reaches these rows. Outputs created before migration `v45` have no row. |
+| `utxo_reference_script` | `utxo_id`, `script_hash` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_script_hash` (`script_hash`) | API-mode index of the script an output carries as a reference script, written when the output is created from its decoded `script_ref`, and when it is imported from a ledger-state snapshot, recovered as a consumed input, or created through `CreateUtxo`. The script is a property of the output, so re-applying it overwrites the row. Spent outputs keep their row; listings keep the outputs with no `utxo_spend` row. The cascade is how rollback reaches these rows. Outputs created before migration `v45` have no row. |
 | `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)` | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
-| `asset_holding` | `utxo_id`, `asset_id`, `amount`, `deleted_slot` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_deleted` (`asset_id`, `deleted_slot`, `utxo_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; `deleted_slot` is a copy of the output's `utxo.deleted_slot` (nullable, default 0), so `deleted_slot = 0` selects the live holdings without reading `utxo`. Every writer keeps the copy equal to its output's value (see [Asset holding spend state](#asset-holding-spend-state)). `idx_asset_holding_asset_deleted` serves live holders, quantities and UTxO lookups by asset as the range `(asset_id, 0)`, and full-history reads by `asset_id` alone; it is a critical deferred index. Use `asset_holding.deleted_slot = 0` for live balances. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
+| `asset_holding` | `utxo_id`, `asset_id`, `amount` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_id` (`asset_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; a holding is live while its output has no `utxo_spend` row, which a live read tests by the holding's `utxo_id` without reading `utxo`. `idx_asset_holding_asset_id` serves live holders, quantities and UTxO lookups by asset and full-history reads; it is a critical deferred index. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
 | `asset_mint_burn` | `id`, `tx_hash`, `policy_id`, `name`, `fingerprint`, `slot`, `quantity`, `tx_index` | PK `id`; unique `(tx_hash, policy_id, name)` (`idx_asset_mint_burn_unique`); composite `(policy_id, name, slot)` (`idx_asset_mint_burn_lookup`); indexes `fingerprint`, `slot` | API-mode-only mint/burn history: one row per `(transaction, asset)` for every tx that mints or burns the asset. Populated from `tx.AssetMint()` during indexing; `quantity` is a signed decimal string (negative for burns). Unlike `asset_holding` (holdings of retained outputs), this preserves full history so Blockfrost `/assets/{asset}` can derive `initial_mint_tx_hash` (earliest event by `(slot, tx_index, id)`) and `mint_or_burn_count` (row count). The unique key makes re-applying a transaction after a rollback idempotent. The lookup and slot indexes are deferred during bulk import and restored before API or rollback traffic; the fingerprint index is rebuilt by background maintenance. Rows with `slot > rollback_slot` are deleted alongside `transaction` on rollback. |
 | `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `payment_key`, `transaction_id`, `slot`; composite `(credential_tag, staking_key, slot, tx_index, payment_key)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The composite index supports credential-scoped pagination and its leading columns cover simple credential lookups. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
 | `transaction_metadata_label` | `id`, `transaction_id`, `label`, `slot`, `cbor_value`, `json_value` | PK `id`; unique `(transaction_id, label)`; indexes `label`, `slot`, `idx_transaction_metadata_label_label_slot` `(label, slot, transaction_id)` (schema version 58) | API-mode per-label metadata index. Join to `transaction.id`. `GetTransactionsByMetadataLabel` drives from the label rows through the `(label, slot, transaction_id)` index and joins `transaction` and `applied_transaction`, so a page reads its first rows in slot order and sorts only ties within a slot (by `block_index`, `id`) instead of every transaction carrying the label. `cbor_value` is the `DOFF` offset of the label's value CBOR in the transaction's block; no query reads it. A label row's `slot` equals its transaction's `slot`. The label, slot and label-slot indexes are deferred during bulk import and restored before API or rollback traffic; the unique key remains for idempotent inserts. |
 | `key_witness` | `id`, `transaction_id`, `type`, `vkey`, `signature`, `public_key`, `chain_code`, `attributes` | PK `id`; indexes `transaction_id`, `type` | API-mode vkey/bootstrap witnesses. Join to `transaction.id`. The type index is deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
 | `redeemer_script` | `transaction_id`, `tag`, `index`, `script_hash`, `slot`, `tx_index` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_script_position` (`script_hash`, `slot`, `tx_index`, `tag`, `index`) | API-mode index of the script each redeemer executes, one row per attributed redeemer pointer, written by `storeRedeemerScripts` next to the `redeemer` rows. A redeemer pointer does not name its script: it resolves through the transaction body -- the spent input's address for a spend (the index points into the inputs sorted by transaction id and output index, not their body order; the address is read from the stored output's `payment_key` and `payment_script`), the sorted mint policy for a mint, the certificate or withdrawal credential, the voter, the proposal guardrail. A guarding redeemer resolves to the guard at its index in the body's guards set, in serialized order. A pointer that cannot be resolved (an input the index never saw, a spend of an output no script locks, a key-hash guard) has no row rather than failing the block. `slot` and `tx_index` repeat the transaction position so a script's redeemers page in chain order straight off the index; replaying a transaction deletes and rewrites its rows, and the cascade is how rollback reaches them. |
 | `witness_scripts` | `id`, `transaction_id`, `script_hash`, `type` | PK `id`; indexes `transaction_id`, `script_hash`, `type` | API-mode witness-script references. Join `script_hash = script.hash`. The script-hash and type indexes are deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
-| `script` | `id`, `hash`, `content`, `created_slot`, `type` | PK `id`; unique `hash` (`uni_script_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `type` | API-mode de-duplicated scripts by hash. `content` is the `DOFF` offset of the script's raw bytes in a block that carries it, the first one until that block expires, or a `DEXP` marker (see "Payload columns"). The type index is unused by live query predicates and is rebuilt by background maintenance. |
+| `script` | `id`, `hash`, `content`, `created_slot`, `type` | PK `id`; unique `hash` (`uni_script_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `type` | API-mode de-duplicated scripts by hash. `content` is the `DOFF` offset of the script's raw bytes in a block that carries it, the first one until that block expires, or a `DEXP` marker (see "Payload columns"). The type index is unused by live query predicates and is rebuilt by background maintenance. A write queues the row with the transaction's other detail rows, and the batch writes them with multi-row inserts that keep the first row of a hash, as `datum` does. |
 | `plutus_data` | `id`, `transaction_id`, `data` | PK `id`; index `transaction_id` | API-mode Plutus data from witness sets. Join to `transaction.id`. Its transaction-id index remains resident because SetTransaction clears Plutus data on replays. |
 | `redeemer` | `id`, `transaction_id`, `tag`, `index`, `data`, `ex_units_memory`, `ex_units_cpu` | PK `id`; indexes `transaction_id`, `tag`, `index` | API-mode redeemers. Join to `transaction.id`. The tag and index filters are deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears redeemers on replays. |
 | `datum` | `id`, `hash`, `raw_datum`, `added_slot` | PK `id`; unique `hash` (`uni_datum_hash`, which serves hash lookups and is the `ON CONFLICT (hash)` target); index `added_slot` | API-mode datum hash index. `raw_datum` is the `DOFF` offset of the datum's CBOR in a block that carries it, as an inline output datum or a witness-set datum: the first one until that block expires, or a `DEXP` marker (see "Payload columns"). UTxOs can reference it with `utxo.datum_hash = datum.hash`. The `added_slot` index is deferred and rebuilt by background maintenance. |
@@ -5775,7 +5819,7 @@ query-only API indexes are deferred during bulk import; the IndexerDB writer
 rebuilds the whole manifest before the IndexerDB serves the API. The
 transaction-id indexes used by
 per-transaction cleanup remain resident, as do unique indexes used by
-`ON CONFLICT`. `idx_utxo_staking_deleted_amount` also remains
+`ON CONFLICT`. `idx_utxo_staking_amount` also remains
 resident because every API backfill batch uses it to refresh live stake;
 without it those refreshes scan the growing UTxO table.
 `idx_applied_transaction_slot` remains resident too: the epoch engine sums an
@@ -5804,9 +5848,11 @@ rows and writes them before it returns. Indexer replay queues its `block_nonce`
 rows the same way (`SetBlockNonceBatched`); `FlushBatch` writes them first, in
 queue order, with the `SetBlockNonce` upsert semantics, so ids follow
 application order. SQLite uses the multi-row `UpsertBlockNonceBatch`; other
-dialects write one row per statement. UTxO spends and certificate rows stay
-per statement: a later transaction in the same window reads them for
-double-spend detection, live-stake deltas, and certificate state.
+dialects write one row per statement. Certificate rows stay per statement, and
+so do UTxO spends outside a historical replay batch (which queues them in the
+`replayQueue` described with the spend write): a later transaction in the same
+window reads them for double-spend detection, live-stake deltas, and
+certificate state.
 
 File-backed SQLite backfill reads and decodes one block ahead of the ordered
 writer. Before that block enters the write path, its distinct consumed UTxO
@@ -5823,7 +5869,7 @@ Indexes used by per-transaction cleanup remain resident during import.
 The IndexerDB writer rebuilds the whole manifest before the IndexerDB serves
 traffic, including the mint/burn fingerprint, datum-slot, certificate-query,
 and script-type indexes no API query uses. The separate
-`idx_utxo_staking_deleted_amount` remains in `deferred.Retained`, and every
+`idx_utxo_staking_amount` remains in `deferred.Retained`, and every
 drop and rebuild path creates it if absent before touching the manifest.
 
 The child column of an `ON DELETE CASCADE` foreign key whose parent rows the
@@ -6413,8 +6459,8 @@ the verified unchanged case require replay or a trusted ledger-state import.
 `reward_live_stake.utxo_stake` is a per-credential running total, not just a
 cached recomputation. Before this change, every touch (a UTxO gain or loss)
 recomputed a credential's entire live-UTxO total from scratch with
-`sumCredentialUtxoStake`'s `SELECT SUM(...) FROM utxo WHERE ... AND
-deleted_slot = 0` -- correct, and self-healing by construction (the `utxo`
+`sumCredentialUtxoStake`'s `SELECT SUM(...) FROM utxo WHERE ... AND` the
+output has no spend row -- correct, and self-healing by construction (the `utxo`
 table is always the source of truth), but O(live UTxOs held by that
 credential) on every single touch. One real credential already held 20,003
 live UTxOs during from-genesis Preview sync, and this function alone
@@ -6492,12 +6538,11 @@ like a mutation and are not, and both are ordinary rather than exceptional:
   replayed, so gap closure and any re-application collide with a row that is
   already counted. It contributes 0, not its amount
   (`insertUtxoModelChecked` reports which happened).
-- A consumed input whose `UPDATE ... WHERE deleted_slot = 0 AND spent_at_tx_id
-  IS NULL` matched no row, because an earlier certified endorser-block
-  transaction (the Leios closure path) or an earlier application of this same
-  transaction already spent it. It contributes 0, not its negative amount;
-  only inputs the write itself moved from live to deleted reach
-  `queryUtxoStakeConsumedDeltas`.
+- A consumed input whose output already has a `utxo_spend` row, because an
+  earlier certified endorser-block transaction (the Leios closure path) or an
+  earlier application of this same transaction already spent it. It contributes
+  0, not its negative amount; only inputs the write itself spent return a
+  delta from `spendUtxos`.
 
 Both are still refreshed at zero delta, so the set of credentials a write
 touches is identical to the full-scan path's.
@@ -6744,7 +6789,8 @@ Migration `v74` (`utxo-address-prefix-index-drop`, integer version 74) drops
 Migration `active-payload-indexes` (identifier derived from its name,
 after `indexer-cbor-offsets`) adds
 `idx_utxo_live_datum_hash` (`utxo(datum_hash)` over live rows with a datum hash;
-MySQL, with no partial indexes, indexes `(datum_hash(32), deleted_slot)`),
+MySQL, with no partial indexes, indexes `(datum_hash(32), deleted_slot)`;
+migration `utxo-spend-rows` replaces it with `idx_utxo_datum_hash`),
 `idx_script_created_slot` and `idx_midnight_registrations_block_hash`, the
 indexes behind `BlockHoldsActivePayloads`. `TestActivePayloadQueriesUseIndexes`
 pins the plans.
@@ -6789,36 +6835,77 @@ The SQL is the translated SQLite form on every engine, so the backfill runs on
 all three. The deferred-index manifest names the new index. While a bulk load's
 `metadata_indexes_pending` marker is set the contract phase still builds it,
 once. `TestAssetHoldingDeletedSlotBackfillCopiesSpendState` pins the backfill
-and the index.
+and the index. Migration `utxo-spend-rows` removes the column and the index
+again.
 
-#### Asset holding spend state
+Migration `indexer-cbor-offset-columns` (identifier derived from its name, after
+`drep-pending-credit`, declared in `migration-manifests/`) adds the nullable
+`cbor_offset` column to `utxo` and `applied_transaction` on all three engines.
+A resumable backfill copies the entries of `utxo_offset` (through the producer's
+`transaction.hash` and `tx_id`) and of `transaction_offset` (through
+`transaction.hash`) into the column of the row each describes, in ranges of
+50,000 rows with the cursor `<phase>:<last key>`; a row without an entry stays
+NULL and an entry without a row is not copied. The contract phase drops
+`utxo_offset` and `transaction_offset`. The SQL is native on every engine.
+`TestIndexerCborOffsetColumnsMoveEntriesIntoRows` pins the backfill on SQLite
+and `TestIndexerDBRowsCarryTheirCborOffsets` the rows a replay writes.
 
-`asset_holding.deleted_slot` equals the owning `utxo.deleted_slot` at every
-commit. Live asset reads trust it and do not read the holder's `utxo` row, so a
-holding whose copy disagrees is reported live or hidden. In API storage mode
-every writer of `utxo.deleted_slot` keeps it, in the same transaction:
+Migration `utxo-spend-rows` (identifier derived from its name, after
+`indexer-cbor-offset-columns`, declared in `migration-manifests/`) moves the spend of an
+output out of `utxo` into `utxo_spend`. The expand phase creates `utxo_spend`
+and, on SQLite, `utxo_rebuild`, the shape `utxo` takes without the spend
+columns. A resumable backfill reads `utxo` in `id` ranges of 50,000 rows and
+commits each range with its cursor (the last `utxo.id`): for every output
+with `deleted_slot > 0` or a NULL deletion slot it inserts a `utxo_spend` row whose `utxo_id`,
+`spender_tx_id` and `slot` are the output's `id`, `spent_at_tx_id` and
+`deleted_slot`, in id order. An output without a recorded spender keeps a
+NULL spender. An output of unknown availability keeps a NULL slot. On
+SQLite the backfill copies the same range into
+`utxo_rebuild`. SQLite cannot drop `spent_at_tx_id`, which a foreign key names,
+so a final batch checks the row counts, carries the `AUTOINCREMENT` high-water
+mark over and replaces `utxo` with `utxo_rebuild` (`DROP TABLE`, then
+`ALTER TABLE ... RENAME`). The runner turns SQLite foreign keys off for the
+whole migration, so the children of `utxo` (`asset_holding`, `utxo_address`,
+`utxo_pointer`, the edge tables) keep their rows and resolve to the new table by
+name. The copy names the surviving columns explicitly; a later migration that
+adds a `utxo` column must carry it through, as `cbor_offset` is. The contract phase builds the
+indexes of the rebuilt table and of `utxo_spend` (idempotent
+`CREATE INDEX IF NOT EXISTS`), drops `asset_holding.deleted_slot` with
+`idx_asset_holding_asset_deleted`, and recreates `idx_asset_holding_asset_id`.
+PostgreSQL and MySQL instead drop `utxo.spent_at_tx_id` and `utxo.deleted_slot`
+(on MySQL, the foreign key and the indexes naming them first, because MySQL
+keeps the remaining columns of an index when one is dropped). The indexes
+`idx_utxo_spent_at_tx_id`, `idx_utxo_deleted_staking_amount`,
+`idx_utxo_staking_deleted_amount`, `idx_utxo_deleted_payment_script` and
+`idx_utxo_live_datum_hash` are replaced by `idx_utxo_spend_spender_tx_id`,
+`idx_utxo_spend_slot`, `idx_utxo_staking_amount`,
+`idx_utxo_payment_script_amount` and `idx_utxo_datum_hash`.
+`TestUtxoSpendRowsMigrationMovesSpentState` pins the SQLite upgrade and
+`TestUtxoSpendRowsMigrationCarriesCborOffsets` the upgrade of a database that
+still holds `utxo_offset` entries and spent outputs.
 
-| Writer | Mirror |
+#### Spend rows
+
+A holding is live while its output has no `utxo_spend` row, so no writer keeps
+a copy of the spend on the holdings: every writer of a spend writes one
+`utxo_spend` row (or deletes it) and every live asset read tests the holding's
+`utxo_id` against the spend table's primary key.
+
+| Writer | Spend row |
 | --- | --- |
-| Block apply on SQLite: `ConsumeUtxoReturningStake`, `ConsumeUtxosBatchReturningStake` and the spend cache's `ConsumeUtxosByID` | The spends return the row ids; one `SyncAssetHoldingsByID` per spend batch copies `deleted_slot` from `utxo` |
-| Block apply on PostgreSQL and MySQL: `ConsumeUtxo` | `SyncAssetHoldingsByRef` per input the update spent |
-| Batched historical replay overlay: `BatchOverlayMarkSpent` | `SyncAssetHoldingsByID` over the marked row ids |
-| `SetUtxoDeletedAtSlot`, and the stale-spend clear of a re-imported live output | `SyncAssetHoldingsByRef` |
-| `MarkUtxosDeletedAtSlot` | `SyncAssetHoldingsByID` over the row ids it marked |
-| `SetUtxosNotDeletedAfterSlot`, `DeleteTransactionsAfterSlot` (spends undone) | Before the `utxo` update, holdings of the outputs it will restore are set to 0, selected through `utxo` (on MySQL with an `UPDATE ... JOIN`) |
-| `DeleteUtxosAfterSlot`, genesis removal | Holdings are deleted by the `ON DELETE CASCADE` |
-| Every holding insert (`InsertAssetHolding`, `InsertAssetHoldingBatch`) | Reads `deleted_slot` from the output's `utxo` row, which an import of spent outputs or a provenance repair may have written spent |
+| Block apply, every engine: `spendUtxos` | One batched insert per transaction's inputs, after the `spendLookup` read |
+| Batched historical replay overlay | `insertUtxoSpends` over the outputs the overlay marked spent, and the outputs created and spent inside one batch, which are inserted with their spend |
+| `SetUtxoDeletedAtSlot` | Inserts the row, or names the spender of a row an earlier write left without one |
+| `MarkUtxosDeletedAtSlot` | Inserts rows with a NULL spender for the live outputs it names |
+| Import or restore of an output with a `DeletedSlot` | Inserts the row when the output is new; a live re-import of a spent output deletes it |
+| `SetUtxosNotDeletedAfterSlot`, `DeleteTransactionsAfterSlot` (spends undone) | `DELETE FROM utxo_spend` by slot, or by `spender_tx_id` |
+| `DeleteUtxosAfterSlot`, genesis removal, prune | The `utxo` delete cascades to the row and to the holdings |
 
-Core storage mode writes no holdings and skips these statements. The holdings
-of an output created and spent inside one batch overlay are never written, as
-before. `TestAssetHoldingSpendStateFollowsUtxo` checks the invariant after each
-writer. The copy costs one primary-key update per spent input, and a spend moves
-the holding's entry within `idx_asset_holding_asset_deleted` instead of leaving
-it in place; outputs without assets update no row. The index is in the
-deferred-index manifest, so a far-behind IndexerDB replay that has dropped the
-manifest pays only the primary-key update. The spend copies find their rows
-by primary key or by the `(tx_id, output_idx)` unique key, neither of which is
-deferred.
+Core storage mode writes no holdings; its spend rows are the same. The holdings
+of an output created and spent inside one batch overlay are never written.
+`TestAssetHoldingSpendStateFollowsSpendRows` checks the holdings after
+each writer. A spend costs one insert at the end of `utxo_spend`; the holdings
+of the spent output are not touched.
 
 #### Mithril API reward-live-stake finalization
 
@@ -7738,8 +7825,8 @@ only the legacy `em`/`et`/`ec` keys of a database that has not yet migrated.
 | `nodesettings/storeid` | Opaque `uuid.NewString()` bytes, minted on first use and never overwritten thereafter | This blob store's identity for the `blob_store_id` node settings gate (`Database.blobStoreID`), compared only for equality against the value latched in the node settings (`dingo.dbinfo` for the ledger). Its presence also tells a v0.94.2 data directory from a fresh one when the ledger opens. |
 
 The `u` and `t` keys are the ledger's. An IndexerDB keeps its own UTxO and
-transaction entries in its `utxo_offset` and `transaction_offset` tables and
-writes no key to this store.
+transaction entries in the `cbor_offset` column of its `utxo` and
+`applied_transaction` rows and writes no key to this store.
 
 Positive retention values must cover at least the network stability window,
 `ceil(3k/f)` slots, where `k` and the exact active slot coefficient `f` come
@@ -8353,10 +8440,10 @@ row that names it second (`deleteUtxoBlobs`, `deleteTxBlobs`, called from
 `UtxosDeleteRolledback` and `TransactionsDeleteRolledback`). Metadata is the source of truth, so the order
 cannot be reversed and a blob failure cannot abort the metadata delete: a
 rolled-back UTxO must not stay in the live set because its blob is stuck. On
-an IndexerDB the entries are rows of its `utxo_offset` and `transaction_offset`
-tables, deleted through the same metadata transaction as the rows that name
-them (`indexerEntryWriter`); a failed entry delete there leaves an unnamed row
-and is counted the same way.
+an IndexerDB the entries are the `cbor_offset` column of the rows that name
+them: the column goes with the row, and the delete through the blob store only
+clears the column through the same metadata transaction
+(`indexerEntryWriter`); a failed clear there is counted the same way.
 
 The consequence is that a failed blob delete strands an object permanently. It
 is not the same orphan the durability contract above describes: those sit
@@ -8846,11 +8933,12 @@ ORDER BY u.output_idx ASC;
 
 ```sql
 -- Consumed inputs, reference inputs, and collateral inputs.
--- All three join by transaction.id: spent_at_tx_id, and the edge tables'
--- tx_id.
+-- All three join by transaction.id: utxo_spend.spender_tx_id, and the edge
+-- tables' tx_id.
 SELECT 'input' AS role, u.*
 FROM utxo u
-JOIN "transaction" t ON t.id = u.spent_at_tx_id
+JOIN utxo_spend s ON s.utxo_id = u.id
+JOIN "transaction" t ON t.id = s.spender_tx_id
 WHERE t.hash = decode($1, 'hex')
 UNION ALL
 SELECT 'reference_input' AS role, u.*
@@ -8952,7 +9040,7 @@ SELECT u.*, i.policy_id, i.name, h.amount
 FROM utxo u
 LEFT JOIN asset_holding h ON h.utxo_id = u.id
 LEFT JOIN asset_identity i ON i.id = h.asset_id
-WHERE u.deleted_slot = 0
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
   AND u.tx_id = decode($1, 'hex')
   AND u.output_idx = $2;
 ```
@@ -8978,20 +9066,20 @@ block produces; a failed batch falls back to per-input `GetUtxo` reads. Refs
 with no matching live UTxO are simply absent from the result; callers must not
 treat a partial result as an error. It de-duplicates the requested references
 and resolves exactly those (tx hash, output index) pairs in batches of up to
-200, then keeps the live rows in Go. Each pair is its own equality lookup, so
+200, then keeps the rows without a spend row. Each pair is its own equality lookup, so
 SQLite stays on `idx_utxo_tx_id_output_idx` for every reference and reads neither the
 other outputs of the same transactions nor their assets; combining a large
-OR-chain of exact pairs with `deleted_slot = 0` can otherwise make the planner
-scan a deleted-slot index instead.
+OR-chain of exact pairs can otherwise make the planner abandon the output index.
 
 ```sql
 SELECT u.*
 FROM utxo u
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.id IN (
   SELECT id FROM utxo WHERE tx_id = decode($1, 'hex') AND output_idx = $2
   UNION ALL
   SELECT id FROM utxo WHERE tx_id = decode($3, 'hex') AND output_idx = $4
-);
+) AND s.utxo_id IS NULL;
 -- then the assets of the returned rows only
 ```
 
@@ -9002,17 +9090,18 @@ must not hold one read transaction throughout:
 
 ```sql
 SELECT id, tx_id, output_idx FROM utxo
-WHERE id > ? AND added_slot <= ? AND (deleted_slot = 0 OR deleted_slot > ?)
+WHERE id > ? AND added_slot <= ?
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND (s.slot IS NULL OR s.slot <= ?))
 ORDER BY id LIMIT ?
 ```
 
 Each page is a range scan on the row id in its own read transaction, so the
 SQLite WAL can restart between pages. The pages describe one as-of set without
 a shared snapshot because of how `utxo` rows change: a row keeps its `id` for
-its whole life (spends and unspends update it in place; inserts after the walk
-starts carry a later `added_slot` and are excluded), later spends set a
-`deleted_slot` after the slot, which the predicate still includes, and
-nothing deletes a spent row by age. A rollback below the slot
+its whole life (spends and unspends add and delete `utxo_spend` rows and leave
+it in place; inserts after the walk starts carry a later `added_slot` and are
+excluded), later spends have a `utxo_spend.slot` after the slot, which the
+predicate still includes, and nothing deletes a spent row by age. A rollback below the slot
 deletes or unspends rows the walk may already have passed, so
 `UtxosDeleteRolledback` and `UtxosUnspend` mark every walk below whose slot they
 reach, once when they start and again when their transaction finishes, and the
@@ -9025,20 +9114,20 @@ node, and it only corrects rows to what the slot's state already was.
 `GetUtxosByRefs`'s point-pinned sibling, used by the point-pinned
 `GetUTxOByTxIn` n2c query (`ledger.LedgerState.queryShelleyUtxoByTxIn`) when the
 LocalStateQuery session has an acquired point. It uses the same exact-reference
-lookup as `GetUtxosByRefs`, then filters in Go to the as-of-slot bounds: a row
-matches when it was created at-or-before the pinned slot and is either still
-live or was spent strictly after it — `added_slot`/`deleted_slot` already carry
-exactly that per-row history, so this is a real historical reconstruction rather
-than an approximation:
+lookup as `GetUtxosByRefs` and applies the as-of-slot bounds in SQL. It returns
+outputs created at or before the pinned slot that have no spend row or have a
+recorded spend after that slot. Legacy unknown deletion slots stay excluded.
 
 ```sql
 SELECT u.*
 FROM utxo u
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.id IN (
   SELECT id FROM utxo WHERE tx_id = decode($1, 'hex') AND output_idx = $2
   UNION ALL
   SELECT id FROM utxo WHERE tx_id = decode($3, 'hex') AND output_idx = $4
-);
+) AND COALESCE(u.added_slot, 0) <= $5
+  AND (s.utxo_id IS NULL OR s.slot > $5);
 ```
 
 Spent rows are never deleted by age, so a ref this query does not return was
@@ -9048,33 +9137,26 @@ not live at the pinned slot in the store it reads.
 
 This batched mutation resolves the primary keys of the requested
 `(tx_id, output_idx)` pairs by transaction-hash batches, filters sibling
-outputs and already-spent rows in Go, then updates the selected keys in the
-caller's existing write transaction. Keeping lookup and update in one write
-transaction avoids a large OR-chain whose `deleted_slot = 0` predicate can
-defeat `idx_utxo_tx_id_output_idx`. This method is also used during import
+outputs and already-spent rows in Go, then inserts one `utxo_spend` row, with a
+NULL spender, for each selected key in the caller's existing write transaction.
+Keeping lookup and insert in one write transaction avoids a large OR-chain that
+can defeat `idx_utxo_tx_id_output_idx`. This method is also used during import
 reconciliation, outside the ledger apply loop. SQLite rejects a stale
 read-transaction snapshot that attempts to upgrade after another writer
-commits; PostgreSQL and MySQL include `deleted_slot = 0` on the primary-key
-update so a concurrent spend cannot be overwritten.
-
-The update itself carries no `deleted_slot = 0` predicate. With one, SQLite
-plans it as a search of `idx_utxo_deleted_payment_script` on `deleted_slot`
-from two row IDs upwards whenever `sqlite_stat1` is absent, evaluating
-`id IN (...)` against every live row — the same whole-table pass the lookup
-change removes. Liveness is established by the lookup and checked again on
-non-SQLite backends during the update:
+commits; PostgreSQL and MySQL lock the rows the lookup returns, and the primary
+key of `utxo_spend` refuses a second spend of one output:
 
 ```sql
 -- lookup, per batch of up to 400 distinct transaction hashes
-SELECT id, tx_id, output_idx, deleted_slot, credential_tag, staking_key
-FROM utxo WHERE tx_id IN (decode($1, 'hex'), decode($2, 'hex'));
+SELECT u.id, t.hash, u.output_idx, s.utxo_id, u.credential_tag, u.staking_key
+FROM "transaction" t
+JOIN utxo u ON u.tx_id = t.id
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
+WHERE t.hash IN (decode($1, 'hex'), decode($2, 'hex'));
 
--- SQLite update, per batch of row IDs the lookup returned as live
-UPDATE utxo SET deleted_slot = $1 WHERE id IN ($2, $3);
-
--- PostgreSQL/MySQL also guard against a concurrent spend
-UPDATE utxo SET deleted_slot = $1
-WHERE deleted_slot = 0 AND id IN ($2, $3);
+-- per batch of row IDs the lookup returned as live
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES ($1, NULL, $2), ($3, NULL, $2);
 ```
 
 ### `GetRewardStakeInputsInPoolKeyHashRange`
@@ -9218,7 +9300,7 @@ address backfill has set `dingo:utxo-addresses:backfilled`, it calls
 counts when it is applied and produces, spends, returns as collateral,
 consumes as collateral or references an output whose `utxo_address` row holds
 the rendered address (`Address.String()`). Those are the `utxo.tx_id`,
-`utxo.spent_at_tx_id`, `utxo.collateral_return_for_tx_id`,
+`utxo_spend.spender_tx_id`, `utxo.collateral_return_for_tx_id`,
 `utxo_collateral_edge` and `utxo_reference_edge` links, the same sets a
 loaded transaction's outputs, collateral return, inputs, collateral and
 reference inputs come from. The address's outputs are found through
@@ -9233,7 +9315,7 @@ WHERE <key pair condition> [AND (slot, tx_index) range]
   AND transaction_id IN (
     SELECT u.tx_id FROM utxo_address ua JOIN utxo u ON u.id = ua.utxo_id
     WHERE ua.address = $address AND u.tx_id IS NOT NULL
-    UNION SELECT u.spent_at_tx_id ...           -- spends
+    UNION SELECT s.spender_tx_id ...            -- spends
     UNION SELECT u.collateral_return_for_tx_id ... -- collateral returns
     UNION SELECT e.tx_id FROM utxo_address ua
           JOIN utxo_collateral_edge e ON e.utxo_id = ua.utxo_id
@@ -9326,7 +9408,7 @@ bounds. Lovelace and count:
 ```sql
 SELECT amount
 FROM utxo
-WHERE deleted_slot = 0
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
   AND (utxo.payment_script = $1 AND utxo.payment_key = decode($2, 'hex'))
 LIMIT $3;
 ```
@@ -9338,7 +9420,7 @@ SELECT i.policy_id, i.name, h.amount
 FROM utxo
 JOIN asset_holding h ON h.utxo_id = utxo.id
 JOIN asset_identity i ON i.id = h.asset_id
-WHERE utxo.deleted_slot = 0
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
   AND (utxo.payment_script = $1 AND utxo.payment_key = decode($2, 'hex'))
 ORDER BY i.policy_id, i.name;
 ```
@@ -9355,8 +9437,7 @@ address bytes, because the pointer payload is not represented in the
 `utxo` table.
 
 Historical Mesh balance uses the exact rendered address stored in
-`utxo_address`, together with `added_slot <= requested_slot` and
-`deleted_slot = 0 OR deleted_slot > requested_slot`, and aggregates ADA and
+`utxo_address` with the creation and spend slot bounds, and aggregates ADA and
 assets in metadata storage. This avoids materializing a potentially large
 historical UTxO set in the API process.
 
@@ -9410,8 +9491,8 @@ dialect allows once the `LIMIT ?` placeholder is appended.
 `GetUtxosByAddressAsOf` is the point-pinned form, used by `GetUTxOByAddress`
 when the LocalStateQuery session has an acquired point. It shares
 `GetUtxosByAddress`'s chunking and `maxResults` bound but replaces
-`deleted_slot = 0` with `GetUtxosByRefsAsOf`'s as-of predicate,
-`added_slot <= ? AND (deleted_slot = 0 OR deleted_slot > ?)`. Its two slot
+the live test with as-of bounds. It keeps rows created by that slot if they
+have no spend row or have a recorded spend after the slot. Its two slot
 parameters are reserved in every chunk's parameter budget alongside the
 `LIMIT` placeholder. The existing `payment_key` and `staking_key` indexes serve
 it; no index is added.
@@ -9430,7 +9511,7 @@ SELECT
 FROM utxo u
 LEFT JOIN asset_holding h ON h.utxo_id = u.id
 LEFT JOIN asset_identity i ON i.id = h.asset_id
-WHERE u.deleted_slot = 0
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
   AND u.payment_key = decode($1, 'hex')
   AND u.payment_script = $2
 ORDER BY u.added_slot DESC, u.output_idx DESC;
@@ -9442,7 +9523,8 @@ Historical UTxOs at a slot:
 SELECT u.*
 FROM utxo u
 WHERE u.added_slot <= $3
-  AND (u.deleted_slot = 0 OR u.deleted_slot > $3)
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s
+                  WHERE s.utxo_id = u.id AND s.slot <= $3)
   AND u.payment_key = decode($1, 'hex')
   AND u.payment_script = $2;
 ```
@@ -9454,7 +9536,7 @@ SELECT COALESCE(SUM(amount), 0) AS controlled_amount
 FROM utxo
 WHERE credential_tag = $1
   AND staking_key = decode($2, 'hex')
-  AND deleted_slot = 0;
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 ```
 
 ### `GetScriptLockedSupply`
@@ -9466,7 +9548,7 @@ credential is a script), backing blockfrost `/network` `supply.locked`:
 SELECT COALESCE(SUM(amount), 0) AS locked_supply
 FROM utxo
 WHERE payment_script = true
-  AND deleted_slot = 0;
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 ```
 
 ### `GetLiveUtxoLovelace`
@@ -9475,16 +9557,16 @@ Total lovelace of every live UTxO, with the same engine-side aggregate as
 `GetControlledAmountByCredential` (NUMERIC, DECIMAL(65, 0), or
 `dingo_bigint_sum`), so no row is streamed to the caller. The ledger reads it
 once, at the Byron-to-Shelley boundary, to set the Shelley reserves to the
-maximum lovelace supply minus the translated UTxO. SQLite plans it as a scan
-of the covering index `idx_utxo_deleted_payment_script` on `deleted_slot`:
+maximum lovelace supply minus the translated UTxO. It is a pass over `utxo`
+that tests each output against the spend table's primary key:
 
 ```sql
 -- SQLite
-SELECT dingo_bigint_sum(amount) FROM utxo WHERE deleted_slot = 0;
+SELECT dingo_bigint_sum(amount) FROM utxo WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 -- PostgreSQL
-SELECT SUM(CAST(amount AS NUMERIC)) FROM utxo WHERE deleted_slot = 0;
+SELECT SUM(CAST(amount AS NUMERIC)) FROM utxo WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 -- MySQL
-SELECT SUM(CAST(amount AS DECIMAL(65, 0))) FROM utxo WHERE deleted_slot = 0;
+SELECT SUM(CAST(amount AS DECIMAL(65, 0))) FROM utxo WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 ```
 
 ### `GetUtxosByAssets`, Asset Quantity, and Asset Holders
@@ -9499,7 +9581,7 @@ WHERE u.id IN (
     JOIN asset_holding h ON h.asset_id = i.id
     WHERE i.policy_id = decode($1, 'hex')
       AND i.name = decode($2, 'hex')
-      AND h.deleted_slot = 0
+      AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = h.utxo_id)
   );
 ```
 
@@ -9510,7 +9592,7 @@ FROM asset_identity i
 JOIN asset_holding h ON h.asset_id = i.id
 WHERE i.policy_id = decode($1, 'hex')
   AND i.name = decode($2, 'hex')
-  AND h.deleted_slot = 0
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = h.utxo_id)
   AND h.amount IS NOT NULL;
 ```
 
@@ -9521,17 +9603,16 @@ sum `DECIMAL(20, 0)` and the store rejects a total past 64 bits). The holdings
 are all read, with no holding cap. The scan runs under the caller's
 transaction context and stops when that context ends.
 
-These reads, and the `GetAssetHolders` statements, test liveness on the
-holding's own `deleted_slot` (see
-[Asset holding spend state](#asset-holding-spend-state)): the asset's live
-holdings are the range `(asset_id, 0)` of `idx_asset_holding_asset_deleted`, so
-an asset that moves often costs its live holders, not every output that ever
-held it. The quantity and holder statements read no `utxo` row; the holder
+These reads, and the `GetAssetHolders` statements, test liveness against the
+spend table by the holding's own `utxo_id` (see [Spend rows](#spend-rows)): the
+asset's holdings are the range `(asset_id)` of `idx_asset_holding_asset_id`, and
+each costs one probe of the primary key of `utxo_spend`, so an asset that moves
+often costs one probe for every output that ever held it, not a read of its
+`utxo` row. The quantity and holder statements read no `utxo` row; the holder
 statements join `utxo_address` by the holding's `utxo_id`. With no `utxo`
-predicate in them, `idx_utxo_deleted_payment_script (deleted_slot=?)` cannot
-drive them. `TestLiveAssetReadsSeekLiveHoldings` pins these plans with and
-without planner statistics, and `TestLiveAssetReadsAnswerLiveHolders` their
-results.
+predicate in them, no `utxo` index can drive them.
+`TestLiveAssetReadsSeekLiveHoldings` pins these plans with and without planner
+statistics, and `TestLiveAssetReadsAnswerLiveHolders` their results.
 
 `GetAssetQuantitiesByPolicyAndName` (the Blockfrost `/assets` and
 `/assets/policy/{policy_id}` page quantities) totals a whole page of assets
@@ -9602,7 +9683,7 @@ asset order. The quantity of each listed asset is its live holdings, as in
 negative `quantity` is a burn. `GetAssetTransactions` lists the transactions
 that mint or burn an asset (`asset_mint_burn.tx_hash`), produce an output
 holding it (`utxo.tx_id`, a collateral return included, through
-`asset_holding.utxo_id`), or spend one (`utxo.spent_at_tx_id`). The branches are UNIONed
+`asset_holding.utxo_id`), or spend one (`utxo_spend.spender_tx_id`). The branches are UNIONed
 so each starts from an indexed asset or mint/burn lookup and a transaction
 matching several appears once; the inclusive `from`/`to` range filters on the
 transaction's `(slot, block_index)`. The `/assets/{asset}/utxos` listing reuses
@@ -9690,15 +9771,14 @@ pattern never needs exact-address filtering.
 
 `UtxoWithOrderingQuery.FilterByAsset` combined with `MatchAllAddresses` has no
 address to narrow the live set, so both queries resolve the asset through
-`asset_identity` (`(policy_id, name)` unique key), read its live holdings
-(`h.deleted_slot = 0`) through `idx_asset_holding_asset_deleted`, and look the
-UTxOs up by primary key; on SQLite the statement hides
-`idx_utxo_deleted_payment_script` from the planner so the holdings drive.
-Probing the holdings once per live UTxO instead costs the same however few
-UTxOs hold the policy. Spent outputs keep their `utxo` and `asset_holding`
-rows (pruning does not remove them), so testing liveness on `utxo` would read
-every output that ever held the asset; the holding's copy of `deleted_slot`
-keeps the cost at the live holders. With an address filter the asset filter
+`asset_identity` (`(policy_id, name)` unique key), read its holdings through
+`idx_asset_holding_asset_id`, keep those whose output has no `utxo_spend` row,
+and look the UTxOs up by primary key, so the holdings drive. Probing the
+holdings once per live UTxO instead costs the same however few UTxOs hold the
+policy. Spent outputs keep their `utxo` and `asset_holding` rows (pruning does
+not remove them), so testing liveness on `utxo` would read every output that
+ever held the asset; the spend table's primary key keeps the cost at one probe
+per holding. With an address filter the asset filter
 remains a per-row `EXISTS` over the already narrowed set.
 
 `AddressUTXOs` (exact address) pages through the API-mode `utxo_address`
@@ -10083,7 +10163,8 @@ WITH active_delegator_stake AS (
     ON utxo.credential_tag = active_delegation.credential_tag
    AND utxo.staking_key = active_delegation.staking_key
    AND utxo.added_slot <= $1
-   AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > $1)
+   AND NOT EXISTS (SELECT 1 FROM utxo_spend s
+                   WHERE s.utxo_id = utxo.id AND s.slot <= $1)
   -- Gate predicate, emitted only when expiryEpoch > 0.
   WHERE (active_delegation.expiration_epoch = 0
          OR active_delegation.expiration_epoch >= $expiryEpoch
@@ -10110,7 +10191,8 @@ WITH active_delegator_stake AS (
   JOIN utxo
     ON utxo.id = pointer_resolution.utxo_id
    AND utxo.added_slot <= $1
-   AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > $1)
+   AND NOT EXISTS (SELECT 1 FROM utxo_spend s
+                   WHERE s.utxo_id = utxo.id AND s.slot <= $1)
   -- ... same expiry gate and pool predicate as above ...
 )
 SELECT pool_key_hash,
@@ -10446,7 +10528,7 @@ LEFT JOIN (
   FROM account ax
   JOIN utxo ON utxo.credential_tag = ax.credential_tag
            AND utxo.staking_key = ax.staking_key
-           AND utxo.deleted_slot = 0
+           AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
   -- CIP-0163 gate (emitted only when expiryEpoch > 0), ahead of the IN chunk:
   WHERE ax.active = 1 AND (ax.expiration_epoch = 0 OR ax.expiration_epoch >= ?)
     AND ax.drep IN (...)

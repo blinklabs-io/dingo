@@ -39,14 +39,14 @@ var activePayloadQueries = []struct {
 		// output names it by hash, inline or not, so the block must stay.
 		name: "datum named by a live output",
 		query: `SELECT EXISTS (SELECT 1 FROM datum d WHERE d.added_slot = ? AND
-EXISTS (SELECT 1 FROM utxo u WHERE u.datum_hash = d.hash AND u.deleted_slot = 0))`,
+EXISTS (SELECT 1 FROM utxo u WHERE u.datum_hash = d.hash AND ` + liveUtxoOf("u.id") + `))`,
 		bySlot: true,
 	},
 	{
 		name: "reference script of a live output",
 		query: `SELECT EXISTS (SELECT 1 FROM script sc WHERE sc.created_slot = ? AND
 EXISTS (SELECT 1 FROM utxo_reference_script r JOIN utxo u ON u.id = r.utxo_id
-WHERE r.script_hash = sc.hash AND u.deleted_slot = 0))`,
+WHERE r.script_hash = sc.hash AND ` + liveUtxoOf("u.id") + `))`,
 		bySlot: true,
 	},
 	{

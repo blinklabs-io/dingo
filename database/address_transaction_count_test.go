@@ -152,7 +152,7 @@ func spendInput(
 ) {
 	t.Helper()
 	_, err := raw.Exec(
-		`UPDATE utxo SET spent_at_tx_id = ?, deleted_slot = ? WHERE tx_id = ?`,
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, ?, ? FROM utxo WHERE tx_id = ?`,
 		spender, spender, producer,
 	)
 	require.NoError(t, err)

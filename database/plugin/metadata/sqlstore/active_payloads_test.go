@@ -58,7 +58,7 @@ func TestBlockHoldsActivePayloads(t *testing.T) {
 	}))
 	require.True(t, held(slot, blockHash), "a live output names the datum")
 	require.False(t, held(slot+1, otherHash), "another slot is not held")
-	exec("UPDATE utxo SET deleted_slot = ?", slot+2)
+	exec("INSERT INTO utxo_spend (utxo_id, slot) SELECT id, ? FROM utxo", slot+2)
 	require.False(t, held(slot, blockHash), "the output was spent")
 
 	// A reference script of a live output.
@@ -67,7 +67,7 @@ func TestBlockHoldsActivePayloads(t *testing.T) {
 		"INSERT INTO script (hash, content, created_slot, type) VALUES (?, ?, ?, 1)",
 		scriptHash, []byte{0x02}, slot,
 	)
-	exec("UPDATE utxo SET deleted_slot = 0")
+	exec("DELETE FROM utxo_spend")
 	exec("UPDATE utxo SET datum_hash = NULL")
 	require.False(t, held(slot, blockHash))
 	var utxoID int64
@@ -77,7 +77,7 @@ func TestBlockHoldsActivePayloads(t *testing.T) {
 		utxoID, scriptHash,
 	)
 	require.True(t, held(slot, blockHash), "a live output carries the script")
-	exec("UPDATE utxo SET deleted_slot = ?", slot+2)
+	exec("INSERT INTO utxo_spend (utxo_id, slot) SELECT id, ? FROM utxo", slot+2)
 	require.False(t, held(slot, blockHash))
 
 	// A protocol parameter update not yet past the current epoch.
@@ -156,7 +156,7 @@ func TestActivePayloadQueriesUseIndexes(t *testing.T) {
 	t.Parallel()
 	_, db := newManagementTestStoreWithRawDB(t)
 	for name, index := range map[string]string{
-		"datum named by a live output":      "idx_utxo_live_datum_hash",
+		"datum named by a live output":      "idx_utxo_datum_hash",
 		"reference script of a live output": "idx_script_created_slot",
 		"unspent Midnight registration":     "idx_midnight_registrations_block_hash",
 	} {

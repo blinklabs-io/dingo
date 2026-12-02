@@ -4862,13 +4862,13 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// A target sharing the applied tip's slot with a different hash cannot be
 	// expressed by the UTxO and transaction truncation predicates in
 	// database.TruncateAfterSlot. Those are slot-only (added_slot > slot,
-	// deleted_slot > slot), unlike DeleteBlockNoncesAfterPoint beside them,
+	// spend slot > slot), unlike DeleteBlockNoncesAfterPoint beside them,
 	// which is point-aware (slot > ? OR (slot = ? AND hash <> ?)) precisely
 	// because same-slot competitors must not survive a rollback.
 	//
 	// Left alone, such a target truncates nothing at the contested slot: the
 	// abandoned same-slot block's outputs stay live, and the UTxOs it consumed
-	// stay marked spent with deleted_slot equal to the boundary, so the
+	// stay marked spent with a spend slot equal to the boundary, so the
 	// strictly-greater restore never matches them. Once cleanup hard-deletes
 	// those rows there is nothing left to restore at all. The next block that
 	// legitimately spends one of them cannot resolve the input, which Conway

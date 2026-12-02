@@ -389,6 +389,13 @@ func historicalRewardsBatch(
 // The LEFT JOINs in the queries below supply lc and tx. The transaction hash
 // index is unique and leios_transaction_context is keyed by transaction_id, so
 // each delta row joins at most one context row.
+// liveAtSlotClosure is liveAtSlot with each spend's effective slot: the slot
+// of the Leios transaction context its spender belongs to, else the slot it
+// was recorded at. It takes the same one argument.
+const liveAtSlotClosure = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR COALESCE(" +
+	"(SELECT lc.slot FROM leios_transaction_context lc " +
+	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?))"
+
 const historicalRewardEffectiveSlot = "COALESCE(lc.slot, d.added_slot)"
 
 const historicalRewardDeltaJoins = `
@@ -1078,7 +1085,7 @@ active_delegator_stake AS (
    ON utxo.credential_tag = active_delegation.credential_tag
   AND utxo.staking_key = active_delegation.staking_key
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
-  AND (utxo.deleted_slot = 0 OR COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.spent_at_tx_id), utxo.deleted_slot) > ?)
+  AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
 		args = append(args, slot, slot)
 	}
@@ -1120,7 +1127,7 @@ active_delegator_stake AS (
  JOIN utxo
    ON utxo.id = pointer_resolution.utxo_id
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
-  AND (utxo.deleted_slot = 0 OR COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.spent_at_tx_id), utxo.deleted_slot) > ?)
+  AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
 		args = append(args, slot, slot)
 		if expiryEpoch > 0 {
@@ -1685,13 +1692,13 @@ JOIN leios_transaction_context lc ON lc.transaction_id = utxo.tx_id
 WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
   AND lc.slot <> utxo.added_slot`},
 		{true, `
-SELECT t.hash, utxo.output_idx, utxo.deleted_slot, lc.slot,
+SELECT t.hash, utxo.output_idx, s.slot, lc.slot,
        utxo.credential_tag, utxo.staking_key, utxo.amount
-FROM utxo
+FROM utxo` + utxoSpentJoin + `
 JOIN "transaction" t ON t.id = utxo.tx_id
-JOIN leios_transaction_context lc ON lc.transaction_id = utxo.spent_at_tx_id
+JOIN leios_transaction_context lc ON lc.transaction_id = s.spender_tx_id
 WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
-  AND utxo.deleted_slot <> 0 AND lc.slot <> utxo.deleted_slot`},
+  AND lc.slot <> s.slot`},
 	} {
 		if err := func() error {
 			rows, err := db.QueryContext(ctx, q.query)

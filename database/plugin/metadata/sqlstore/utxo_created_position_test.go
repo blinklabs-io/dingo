@@ -131,7 +131,7 @@ WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)
 		}
 		apply := func(slot uint64, index uint32) {
 			_, _, err := store.insertTransactionUnbatched(ctx, db,
-				imported.TxId, nil, nil, slot, 0, "0", "0", "0", index, true,
+				imported.TxId, nil, nil, slot, 0, "0", "0", "0", index, true, nil,
 			)
 			require.NoError(t, err)
 		}
