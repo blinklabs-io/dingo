@@ -190,11 +190,13 @@ func QualifyReferenceHostSnapshots(
 // GHCHostSnapshotLiveData retains every major collection, including ambiguous
 // snapshot boundaries and samples outside the measurement window.
 type GHCHostSnapshotLiveData struct {
-	Collection          uint64                  `json:"collection"`
-	LiveBytes           uint64                  `json:"live_bytes"`
-	Timing              GHCCollectionHostTiming `json:"timing"`
-	SnapshotRelation    string                  `json:"snapshot_relation"`
-	SnapshotCompletions []uint64                `json:"snapshot_completions"`
+	Collection            uint64                  `json:"collection"`
+	LiveBytes             uint64                  `json:"live_bytes"`
+	Timing                GHCCollectionHostTiming `json:"timing"`
+	SnapshotRelation      string                  `json:"snapshot_relation"`
+	SnapshotCompletions   []uint64                `json:"snapshot_completions"`
+	IOSnapshotRelation    string                  `json:"io_snapshot_relation"`
+	IOSnapshotCompletions []uint64                `json:"io_snapshot_completions"`
 }
 
 func correlateGHCHostSnapshots(
@@ -226,26 +228,55 @@ func correlateGHCHostSnapshots(
 			)
 		}
 		row := GHCHostSnapshotLiveData{
-			Collection:       uint64(i),
-			LiveBytes:        *collection.LiveBytes,
-			Timing:           timing,
-			SnapshotRelation: "outside",
+			Collection:         uint64(i),
+			LiveBytes:          *collection.LiveBytes,
+			Timing:             timing,
+			SnapshotRelation:   "outside",
+			IOSnapshotRelation: "outside",
 		}
 		live := timing.Live
 		for _, snapshot := range snapshots {
+			extendedEarliest, err := distributionAdd(
+				snapshot.End.EarliestNS,
+				int64(ioSnapshotAnalysisExtension),
+			)
+			if err != nil {
+				return nil, err
+			}
+			extendedLatest, err := distributionAdd(
+				snapshot.End.LatestNS,
+				int64(ioSnapshotAnalysisExtension),
+			)
+			if err != nil {
+				return nil, err
+			}
+			actualOverlap := live.LatestNS >= snapshot.Start.EarliestNS &&
+				live.EarliestNS < snapshot.End.LatestNS
+			if actualOverlap {
+				row.SnapshotCompletions = append(
+					row.SnapshotCompletions,
+					snapshot.Sequence,
+				)
+				if live.EarliestNS >= snapshot.Start.LatestNS &&
+					live.LatestNS < snapshot.End.EarliestNS {
+					row.SnapshotRelation = "during"
+				} else if row.SnapshotRelation != "during" {
+					row.SnapshotRelation = "boundary"
+				}
+			}
 			if live.LatestNS < snapshot.Start.EarliestNS ||
-				live.EarliestNS >= snapshot.End.LatestNS {
+				live.EarliestNS >= extendedLatest {
 				continue
 			}
-			row.SnapshotCompletions = append(
-				row.SnapshotCompletions,
+			row.IOSnapshotCompletions = append(
+				row.IOSnapshotCompletions,
 				snapshot.Sequence,
 			)
 			if live.EarliestNS >= snapshot.Start.LatestNS &&
-				live.LatestNS < snapshot.End.EarliestNS {
-				row.SnapshotRelation = "during"
-			} else if row.SnapshotRelation != "during" {
-				row.SnapshotRelation = "boundary"
+				live.LatestNS < extendedEarliest {
+				row.IOSnapshotRelation = "during"
+			} else if row.IOSnapshotRelation != "during" {
+				row.IOSnapshotRelation = "boundary"
 			}
 		}
 		rows = append(rows, row)

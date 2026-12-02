@@ -175,6 +175,8 @@ func TestGHCLiveSnapshotCorrelationRetainsBoundaryAndUnqualifiedRows(
 	require.EqualValues(t, 4096, rows[0].LiveBytes)
 	require.Equal(t, "during", rows[0].SnapshotRelation)
 	require.Equal(t, []uint64{77}, rows[0].SnapshotCompletions)
+	require.Equal(t, "during", rows[0].IOSnapshotRelation)
+	require.Equal(t, []uint64{77}, rows[0].IOSnapshotCompletions)
 	timings[0].Live.Earliest = at.Add(895)
 	timings[0].Live.Latest = at.Add(905)
 	rows, err = correlateGHCLiveWithSnapshots(
@@ -193,6 +195,31 @@ func TestGHCLiveSnapshotCorrelationRetainsBoundaryAndUnqualifiedRows(
 	)
 	require.NoError(t, err)
 	require.Equal(t, "outside", rows[0].SnapshotRelation)
+	require.Equal(t, "during", rows[0].IOSnapshotRelation)
+	require.Equal(t, []uint64{77}, rows[0].IOSnapshotCompletions)
+	extendedEnd := snapshot.End.Latest.Add(ioSnapshotAnalysisExtension)
+	timings[0].Live.Earliest = extendedEnd
+	timings[0].Live.Latest = extendedEnd
+	rows, err = correlateGHCLiveWithSnapshots(
+		analysis,
+		timings,
+		[]ReferenceSnapshot{snapshot},
+	)
+	require.NoError(t, err)
+	require.Equal(t, "outside", rows[0].IOSnapshotRelation)
+	require.Empty(t, rows[0].IOSnapshotCompletions)
+	definitelyInside := snapshot.End.Earliest.Add(
+		ioSnapshotAnalysisExtension - time.Nanosecond,
+	)
+	timings[0].Live.Earliest = definitelyInside
+	timings[0].Live.Latest = definitelyInside
+	rows, err = correlateGHCLiveWithSnapshots(
+		analysis,
+		timings,
+		[]ReferenceSnapshot{snapshot},
+	)
+	require.NoError(t, err)
+	require.Equal(t, "during", rows[0].IOSnapshotRelation)
 	timings[0].Live = nil
 	timings[0].Unavailable = "clock unavailable"
 	rows, err = correlateGHCLiveWithSnapshots(
@@ -202,6 +229,7 @@ func TestGHCLiveSnapshotCorrelationRetainsBoundaryAndUnqualifiedRows(
 	)
 	require.NoError(t, err)
 	require.Equal(t, "unqualified", rows[0].SnapshotRelation)
+	require.Equal(t, "unqualified", rows[0].IOSnapshotRelation)
 	require.EqualValues(t, 4096, rows[0].LiveBytes)
 	require.EqualValues(t, 40, rows[0].Timing.NativeDurationNS)
 	rows, err = correlateGHCLiveWithSnapshots(analysis, timings[:1], nil)

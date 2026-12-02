@@ -153,15 +153,20 @@ func ReduceReferenceSnapshots(
 // GHCSnapshotLiveData retains actual major-GC heap measurements alongside every
 // uncertain or outside-window row. Values remain GHC-specific, in bytes.
 type GHCSnapshotLiveData struct {
-	Collection          uint64              `json:"collection"`
-	LiveBytes           uint64              `json:"live_bytes"`
-	Timing              GHCCollectionTiming `json:"timing"`
-	SnapshotRelation    string              `json:"snapshot_relation"`
-	SnapshotCompletions []uint64            `json:"snapshot_completions"`
+	Collection            uint64              `json:"collection"`
+	LiveBytes             uint64              `json:"live_bytes"`
+	Timing                GHCCollectionTiming `json:"timing"`
+	SnapshotRelation      string              `json:"snapshot_relation"`
+	SnapshotCompletions   []uint64            `json:"snapshot_completions"`
+	IOSnapshotRelation    string              `json:"io_snapshot_relation"`
+	IOSnapshotCompletions []uint64            `json:"io_snapshot_completions"`
 }
 
-// correlateGHCLiveWithSnapshots uses the HEAP_LIVE occurrence and unextended
-// half-open snapshot write windows. Boundary overlaps remain ambiguous.
+const ioSnapshotAnalysisExtension = 5 * time.Second
+
+// correlateGHCLiveWithSnapshots retains both the actual half-open snapshot
+// write window and IO's window through five seconds after completion.
+// Boundary overlaps remain ambiguous.
 func correlateGHCLiveWithSnapshots(
 	analysis *GHCCollections,
 	timings []GHCCollectionTiming,
@@ -189,13 +194,15 @@ func correlateGHCLiveWithSnapshots(
 			)
 		}
 		row := GHCSnapshotLiveData{
-			Collection:       uint64(i),
-			LiveBytes:        *collection.LiveBytes,
-			Timing:           timings[i],
-			SnapshotRelation: "outside",
+			Collection:         uint64(i),
+			LiveBytes:          *collection.LiveBytes,
+			Timing:             timings[i],
+			SnapshotRelation:   "outside",
+			IOSnapshotRelation: "outside",
 		}
 		if row.Timing.Live == nil {
 			row.SnapshotRelation = "unqualified"
+			row.IOSnapshotRelation = "unqualified"
 			result = append(result, row)
 			continue
 		}
@@ -209,19 +216,39 @@ func correlateGHCLiveWithSnapshots(
 				)
 			}
 			live := row.Timing.Live
+			actualOverlap := !live.Latest.Before(snapshot.Start.Earliest) &&
+				live.Earliest.Before(snapshot.End.Latest)
+			if actualOverlap {
+				row.SnapshotCompletions = append(
+					row.SnapshotCompletions,
+					snapshot.Observation.Sequence,
+				)
+				if !live.Earliest.Before(snapshot.Start.Latest) &&
+					live.Latest.Before(snapshot.End.Earliest) {
+					row.SnapshotRelation = "during"
+				} else if row.SnapshotRelation != "during" {
+					row.SnapshotRelation = "boundary"
+				}
+			}
+			extendedEarliest := snapshot.End.Earliest.Add(
+				ioSnapshotAnalysisExtension,
+			)
+			extendedLatest := snapshot.End.Latest.Add(
+				ioSnapshotAnalysisExtension,
+			)
 			if live.Latest.Before(snapshot.Start.Earliest) ||
-				!live.Earliest.Before(snapshot.End.Latest) {
+				!live.Earliest.Before(extendedLatest) {
 				continue
 			}
-			row.SnapshotCompletions = append(
-				row.SnapshotCompletions,
+			row.IOSnapshotCompletions = append(
+				row.IOSnapshotCompletions,
 				snapshot.Observation.Sequence,
 			)
 			if !live.Earliest.Before(snapshot.Start.Latest) &&
-				live.Latest.Before(snapshot.End.Earliest) {
-				row.SnapshotRelation = "during"
-			} else if row.SnapshotRelation != "during" {
-				row.SnapshotRelation = "boundary"
+				live.Latest.Before(extendedEarliest) {
+				row.IOSnapshotRelation = "during"
+			} else if row.IOSnapshotRelation != "during" {
+				row.IOSnapshotRelation = "boundary"
 			}
 		}
 		result = append(result, row)

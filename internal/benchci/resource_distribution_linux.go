@@ -39,19 +39,21 @@ type DistributionPoint struct {
 // Bounds are exact rational strings in the group's unit. Context keeps runtime
 // lifetime, ledger publication and snapshot-correlation semantics explicit.
 type ResourceDistributionSample struct {
-	Item                string             `json:"item"`
-	Source              string             `json:"source"`
-	Generation          uint64             `json:"generation"`
-	Sequence            uint64             `json:"sequence"`
-	Membership          string             `json:"membership"`
-	Lower               *string            `json:"lower"`
-	Upper               *string            `json:"upper"`
-	Unavailable         string             `json:"unavailable"`
-	Provenance          string             `json:"provenance"`
-	SnapshotRelation    string             `json:"snapshot_relation"`
-	SnapshotCompletions []string           `json:"snapshot_completions"`
-	Point               *DistributionPoint `json:"point"`
-	Context             map[string]string  `json:"context"`
+	Item                  string             `json:"item"`
+	Source                string             `json:"source"`
+	Generation            uint64             `json:"generation"`
+	Sequence              uint64             `json:"sequence"`
+	Membership            string             `json:"membership"`
+	Lower                 *string            `json:"lower"`
+	Upper                 *string            `json:"upper"`
+	Unavailable           string             `json:"unavailable"`
+	Provenance            string             `json:"provenance"`
+	SnapshotRelation      string             `json:"snapshot_relation"`
+	SnapshotCompletions   []string           `json:"snapshot_completions"`
+	IOSnapshotRelation    string             `json:"io_snapshot_relation"`
+	IOSnapshotCompletions []string           `json:"io_snapshot_completions"`
+	Point                 *DistributionPoint `json:"point"`
+	Context               map[string]string  `json:"context"`
 }
 
 // ResourceDistribution describes a scalar population without confusing bytes,
@@ -480,6 +482,9 @@ func ReduceResourceDistributions(
 			sample.Context = maps.Clone(sample.Context)
 			sample.SnapshotCompletions = slices.Clone(
 				sample.SnapshotCompletions,
+			)
+			sample.IOSnapshotCompletions = slices.Clone(
+				sample.IOSnapshotCompletions,
 			)
 			if sample.Point != nil {
 				point := *sample.Point
@@ -915,11 +920,23 @@ func ReduceResourceDistributions(
 				if at != nil {
 					s.Membership = at.Location
 				}
+				s.SnapshotRelation = h.SnapshotRelation
+				s.IOSnapshotRelation = h.IOSnapshotRelation
+				for _, sequence := range h.SnapshotCompletions {
+					s.SnapshotCompletions = append(s.SnapshotCompletions, fmt.Sprintf("reference_snapshot/%q/%d", node.Name, sequence))
+				}
+				for _, sequence := range h.IOSnapshotCompletions {
+					s.IOSnapshotCompletions = append(s.IOSnapshotCompletions, fmt.Sprintf("reference_snapshot/%q/%d", node.Name, sequence))
+				}
 			} else if u, ok := utc[uint64(i)]; ok && u.Timing.Live != nil {
 				s.Membership = u.Timing.Live.Location
 				s.SnapshotRelation = u.SnapshotRelation
+				s.IOSnapshotRelation = u.IOSnapshotRelation
 				for _, sequence := range u.SnapshotCompletions {
 					s.SnapshotCompletions = append(s.SnapshotCompletions, fmt.Sprintf("reference_snapshot/%q/%d", node.Name, sequence))
+				}
+				for _, sequence := range u.IOSnapshotCompletions {
+					s.IOSnapshotCompletions = append(s.IOSnapshotCompletions, fmt.Sprintf("reference_snapshot/%q/%d", node.Name, sequence))
 				}
 			}
 			if g.LiveBytes == nil || g.LiveEvent == nil {

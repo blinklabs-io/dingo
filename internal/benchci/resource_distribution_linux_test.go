@@ -309,7 +309,10 @@ func TestResourceDistributionMissingSamplerAndRuntimePopulations(t *testing.T) {
 	}
 	node.GHCHostSnapshotLiveData = []GHCHostSnapshotLiveData{
 		{
-			Collection: 1,
+			Collection:            1,
+			SnapshotRelation:      "outside",
+			IOSnapshotRelation:    "during",
+			IOSnapshotCompletions: []uint64{11},
 			Timing: GHCCollectionHostTiming{
 				Live: &HostMembership{
 					EarliestNS: 400,
@@ -347,7 +350,10 @@ func TestResourceDistributionMissingSamplerAndRuntimePopulations(t *testing.T) {
 	ghc := findResourceGroup(t, result, "ghc_live_after_major_gc_bytes")
 	if len(ghc.Samples) != 2 ||
 		*ghc.Samples[0].Lower != "18446744073709551615" ||
-		ghc.Samples[1].Lower != nil {
+		ghc.Samples[1].Lower != nil ||
+		ghc.Samples[0].SnapshotRelation != "outside" ||
+		ghc.Samples[0].IOSnapshotRelation != "during" ||
+		len(ghc.Samples[0].IOSnapshotCompletions) != 1 {
 		t.Fatal("major GC population was conflated with gauges or minors")
 	}
 	node.UnavailableSamplerReads[0].Generation = 2

@@ -100,6 +100,8 @@ func TestGHCHostClockJoinsNativeLiveMemoryAndSnapshotWrites(t *testing.T) {
 			require.Len(t, live, 1)
 			require.EqualValues(t, 4096, live[0].LiveBytes)
 			require.Equal(t, tc.relation, live[0].SnapshotRelation)
+			require.Equal(t, "during", live[0].IOSnapshotRelation)
+			require.Equal(t, []uint64{7}, live[0].IOSnapshotCompletions)
 			require.Equal(t, uint64(0), live[0].Collection)
 		})
 	}
