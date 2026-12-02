@@ -25,14 +25,14 @@ import (
 )
 
 // seedSlotZeroSpend stores an output holding one asset for stakingKey, spent
-// at slot 0 with no recorded spender, and returns it. Its spend row is the
-// only thing that says it is spent.
+// at slot 0 with no recorded spender, and returns it with its row id. Its
+// spend row is the only thing that says it is spent.
 func seedSlotZeroSpend(
 	t *testing.T,
 	store *Store,
 	seed byte,
 	stakingKey []byte,
-) models.Utxo {
+) (models.Utxo, uint) {
 	t.Helper()
 	utxo := accountLimitsUtxo(t, seed, stakingKey)
 	utxo.Assets = []models.Asset{{
@@ -52,7 +52,7 @@ func seedSlotZeroSpend(
 		stored.ID,
 	)
 	require.NoError(t, err)
-	return utxo
+	return utxo, stored.ID
 }
 
 // testSlotZeroSpendIsSpent checks the readers that decide liveness from a
@@ -61,7 +61,7 @@ func seedSlotZeroSpend(
 func testSlotZeroSpendIsSpent(t *testing.T, store *Store) {
 	t.Helper()
 	stakingKey := bytes.Repeat([]byte{0x7a}, 28)
-	utxo := seedSlotZeroSpend(t, store, 0x7b, stakingKey)
+	utxo, id := seedSlotZeroSpend(t, store, 0x7b, stakingKey)
 
 	totals, err := store.GetAccountAddressTotals(
 		0, stakingKey, models.AccountAggregateLimits{}, nil,
@@ -78,10 +78,8 @@ func testSlotZeroSpendIsSpent(t *testing.T, store *Store) {
 	))
 	var slot int64
 	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT s.slot FROM utxo_spend s JOIN utxo u ON u.id = s.utxo_id
-JOIN "transaction" t ON t.id = u.tx_id WHERE t.hash = `+
-			store.dialect.Rebind("?"),
-		utxo.TxId,
+		store.dialect.Rebind("SELECT slot FROM utxo_spend WHERE utxo_id = ?"),
+		id,
 	).Scan(&slot))
 	require.Zero(t, slot, "the slot-0 spend row is kept")
 }
@@ -96,7 +94,7 @@ func TestSlotZeroSpendIsSpent(t *testing.T) {
 func TestOverlayInputSpentAtSlotZeroIsNotLive(t *testing.T) {
 	t.Parallel()
 	store := withAPIStorage(newMigratedSQLiteStore(t))
-	utxo := seedSlotZeroSpend(t, store, 0x7c, bytes.Repeat([]byte{0x7d}, 28))
+	utxo, _ := seedSlotZeroSpend(t, store, 0x7c, bytes.Repeat([]byte{0x7d}, 28))
 	overlay := &utxoOverlay{
 		inputs: map[overlayKey]*overlayInput{},
 		absent: map[overlayKey]struct{}{},
