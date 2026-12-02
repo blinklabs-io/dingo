@@ -112,7 +112,8 @@ func TestProtocolParamsResponsePreservesEraNativeUtxoUnit(t *testing.T) {
 			t.Parallel()
 			info, err := protocolParamsInfoFromNative(tt.pp, 1)
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, info.CoinsPerUtxoSize)
+			require.NotNil(t, info.CoinsPerUtxoSize)
+			assert.Equal(t, tt.want, *info.CoinsPerUtxoSize)
 		})
 	}
 }

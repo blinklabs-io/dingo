@@ -220,7 +220,7 @@ func TestCompatProtocolParamsResponse(t *testing.T) {
 		MinPoolCost:           "170000000",
 		Nonce:                 "abc123",
 		CoinsPerUtxoSize:      &coinsPerUtxoSize,
-		CoinsPerUtxoWord:      "4310",
+		CoinsPerUtxoWord:      &coinsPerUtxoSize,
 		CostModels:            nil,
 		PriceMem:              &priceMem,
 		PriceStep:             &priceStep,
