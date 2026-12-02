@@ -628,8 +628,11 @@ report alongside its resolved `io_profile`, they also write `io-analysis.json`.
 The report must be an absolute, SHA-256-attested process input from the pinned
 IO source revision. The additional artifact records that input's basename and
 digest, the normalized reference report, the Dingo projection, every explicit
-unavailable metric and the differential comparison. It does not replace or
-relabel either input format as the other.
+unavailable metric and the differential comparison. The `projected_report`
+member exports every available projected CDF at its pinned locli JSON path in
+the stock CDF object shape. Unavailable paths remain absent from that member
+and retain their reason in the projection field ledger; the artifact does not
+claim that a partial projection is a complete stock report.
 
 `resources.json` includes daemon resource intervals, native forge,
 admission and local snapshot facts, reference observations, common mempool

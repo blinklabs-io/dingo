@@ -96,6 +96,8 @@ func TestWriteTrialArtifactsEmitsPinnedIODifferential(t *testing.T) {
 	require.Equal(t, plan.ReferenceReportSHA256, artifact.ReferenceInput.SHA256)
 	require.Len(t, artifact.Reference.Metrics, len(IOClusterReportManifest()))
 	require.Len(t, artifact.Projected.Fields, len(IOClusterReportManifest()))
+	require.NotEmpty(t, artifact.ProjectedReport)
+	require.JSONEq(t, `{}`, string(artifact.ProjectedReport))
 	require.False(t, artifact.Comparison.Compatible)
 	require.NotEmpty(t, artifact.Comparison.Differences)
 
@@ -162,6 +164,18 @@ func TestBuildIOAnalysisArtifactCarriesHighCPUProjection(t *testing.T) {
 
 	artifact, err := buildIOAnalysisArtifact(plan, recording)
 	require.NoError(t, err)
+	projectedReport, err := DecodeIOAnalysisReport(artifact.ProjectedReport)
+	require.NoError(t, err)
+	projectedComparison := CompareIOAnalysisReports(
+		artifact.Projected.Report,
+		projectedReport,
+	)
+	require.Truef(
+		t,
+		projectedComparison.Compatible,
+		"%+v",
+		projectedComparison.Differences,
+	)
 	for _, path := range []string{
 		"/cdfSpanLensCpu",
 		"/cdfSpanLensCpuEpoch",

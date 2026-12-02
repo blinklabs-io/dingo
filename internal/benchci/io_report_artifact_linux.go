@@ -37,11 +37,12 @@ type IOAnalysisReference struct {
 // IOAnalysisArtifact is the self-contained differential result for one sealed
 // trial. Reference and projected reports use the same normalized metric shape.
 type IOAnalysisArtifact struct {
-	SourceRevision string                    `json:"source_revision"`
-	ReferenceInput IOAnalysisReference       `json:"reference_input"`
-	Reference      IOAnalysisReport          `json:"reference"`
-	Projected      IOProjectedAnalysisReport `json:"projected"`
-	Comparison     IOReportComparison        `json:"comparison"`
+	SourceRevision  string                    `json:"source_revision"`
+	ReferenceInput  IOAnalysisReference       `json:"reference_input"`
+	Reference       IOAnalysisReport          `json:"reference"`
+	Projected       IOProjectedAnalysisReport `json:"projected"`
+	ProjectedReport json.RawMessage           `json:"projected_report"`
+	Comparison      IOReportComparison        `json:"comparison"`
 }
 
 // WriteTrialArtifacts writes the verified resource result and, when declared,
@@ -99,15 +100,20 @@ func buildIOAnalysisArtifact(
 	if err != nil {
 		return nil, err
 	}
+	projectedRaw, err := EncodeIOClusterAnalysisReport(projected.Report)
+	if err != nil {
+		return nil, err
+	}
 	return &IOAnalysisArtifact{
 		SourceRevision: experiment.IOProfileSourceRevision,
 		ReferenceInput: IOAnalysisReference{
 			Artifact: filepath.Base(analysis.ReferenceReport),
 			SHA256:   analysis.ReferenceReportSHA256,
 		},
-		Reference:  reference,
-		Projected:  projected,
-		Comparison: CompareProjectedIOAnalysisReport(reference, projected),
+		Reference:       reference,
+		Projected:       projected,
+		ProjectedReport: projectedRaw,
+		Comparison:      CompareProjectedIOAnalysisReport(reference, projected),
 	}, nil
 }
 
