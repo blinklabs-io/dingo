@@ -174,8 +174,7 @@ func (s *Store) applyTransactionAPIDetails(
 		return err
 	}
 	if err := storeTransactionIndexedScripts(
-		ctx,
-		db,
+		rows,
 		transaction,
 		slot,
 		locate,
@@ -592,8 +591,6 @@ func (s *Store) storeTransactionWitnesses(
 	seenData := make(map[string]struct{})
 	for _, witnessSet := range allTransactionWitnessSets(transaction) {
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypeNativeScript),
@@ -605,8 +602,6 @@ func (s *Store) storeTransactionWitnesses(
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV4),
@@ -618,8 +613,6 @@ func (s *Store) storeTransactionWitnesses(
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV1),
@@ -631,8 +624,6 @@ func (s *Store) storeTransactionWitnesses(
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV2),
@@ -644,8 +635,6 @@ func (s *Store) storeTransactionWitnesses(
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV3),
@@ -715,8 +704,6 @@ type witnessScriptKey struct {
 }
 
 func storeWitnessScripts[T lcommon.Script](
-	ctx context.Context,
-	db queryer,
 	rows *rowBatch,
 	transactionID int64,
 	scriptType uint8,
@@ -737,16 +724,17 @@ func storeWitnessScripts[T lcommon.Script](
 			transactionID,
 			scriptType,
 		)
-		if err := storeScriptContent(ctx, db, script, scriptType, slot, locate); err != nil {
+		if err := storeScriptContent(rows, script, scriptType, slot, locate); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// storeScriptContent queues script's content row, written first-wins by
+// hash, as datums are.
 func storeScriptContent[T lcommon.Script](
-	ctx context.Context,
-	db queryer,
+	rows *rowBatch,
 	script T,
 	scriptType uint8,
 	slot uint64,
@@ -757,28 +745,12 @@ func storeScriptContent[T lcommon.Script](
 	if err != nil {
 		return fmt.Errorf("locate script %s: %w", script.Hash(), err)
 	}
-	conflict, conflictArgs := expiredContentConflict(
-		queryerDialect(db), "script", "content", "created_slot",
-	)
-	if _, err := db.ExecContext(ctx, `-- name: InsertScriptIfAbsent :exec
-INSERT INTO script (hash, content, created_slot, type)
-VALUES (?, ?, ?, ?)
-`+conflict,
-		append([]any{
-			script.Hash().Bytes(),
-			content,
-			slot,
-			scriptType,
-		}, conflictArgs...)...,
-	); err != nil {
-		return fmt.Errorf("create script content: %w", err)
-	}
+	rows.add(scriptShape, script.Hash().Bytes(), content, slot, scriptType)
 	return nil
 }
 
 func storeTransactionIndexedScripts(
-	ctx context.Context,
-	db queryer,
+	rows *rowBatch,
 	transaction lcommon.Transaction,
 	slot uint64,
 	locate locateFunc,
@@ -806,7 +778,7 @@ func storeTransactionIndexedScripts(
 			return err
 		}
 		if err := storeScriptContent(
-			ctx, db, script, scriptType, slot, locate, output.Cbor(),
+			rows, script, scriptType, slot, locate, output.Cbor(),
 		); err != nil {
 			return fmt.Errorf("store reference script: %w", err)
 		}
@@ -863,8 +835,7 @@ func storeTransactionIndexedScripts(
 	for _, group := range groups {
 		for _, script := range group.scripts {
 			if err := storeScriptContent(
-				ctx,
-				db,
+				rows,
 				script,
 				group.scriptType,
 				slot,

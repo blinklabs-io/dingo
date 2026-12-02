@@ -51,13 +51,14 @@ func TestStoreTransactionIndexedScriptsIncludesReferenceScripts(t *testing.T) {
 	require.NoError(t, err)
 
 	const slot = uint64(42)
+	scriptRows := &rowBatch{}
 	require.NoError(t, storeTransactionIndexedScripts(
-		t.Context(),
-		store.writeDB,
+		scriptRows,
 		tx,
 		slot,
 		testLocate(store),
 	))
+	require.NoError(t, scriptRows.flush(t.Context(), store.writeDB, nil, 999))
 	got, err := store.GetScript(script.Hash(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -268,13 +269,14 @@ func TestStoreTransactionIndexesDijkstraSubTransactionOutputs(t *testing.T) {
 	}
 
 	const slot = uint64(46)
+	scriptRows := &rowBatch{}
 	require.NoError(t, storeTransactionIndexedScripts(
-		t.Context(),
-		store.writeDB,
+		scriptRows,
 		tx,
 		slot,
 		testLocate(store),
 	))
+	require.NoError(t, scriptRows.flush(t.Context(), store.writeDB, nil, 999))
 	gotScript, err := store.GetScript(script.Hash(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, gotScript)
