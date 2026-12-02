@@ -1,5 +1,6 @@
--- utxo_rebuild has replaced utxo, which lost its indexes with the drop. The
--- statements are idempotent, so an interrupted contract phase reruns whole.
+-- utxo_rebuild has replaced utxo, which lost its indexes with the drop. An
+-- interrupted contract phase reruns whole: the index statements are
+-- idempotent, and the runner skips a DROP COLUMN whose column is gone.
 CREATE UNIQUE INDEX IF NOT EXISTS `idx_utxo_tx_id_output_idx`
     ON `utxo`(`tx_id`, `output_idx`);
 CREATE UNIQUE INDEX IF NOT EXISTS `idx_utxo_collateral_return_for_tx_id`

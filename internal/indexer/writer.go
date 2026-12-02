@@ -594,7 +594,14 @@ func (w *Writer) nextBatch(
 		w.ahead = nil
 		<-a.done
 		if a.err == nil && len(a.blocks) > 0 && bytes.Equal(a.after, tip.Hash) {
-			return a.blocks, a.batch, nil
+			current, err := w.aheadCurrent(ctx, a.blocks, throughSlot)
+			if err != nil {
+				a.close()
+				return nil, nil, err
+			}
+			if current {
+				return a.blocks, a.batch, nil
+			}
 		}
 		a.close()
 	}
@@ -608,6 +615,23 @@ func (w *Writer) nextBatch(
 		return nil, nil, err
 	}
 	return blocks, w.idx.Prepare(ctx, blocks), nil
+}
+
+// aheadCurrent reports whether a batch read ahead still belongs to the ledger's
+// chain through throughSlot. A ledger rollback after the read leaves a batch
+// that still links from the committed tip but reaches blocks the ledger
+// abandoned; the batch's links hold, so a canonical last block proves the
+// rest.
+func (w *Writer) aheadCurrent(
+	ctx context.Context,
+	blocks []models.Block,
+	throughSlot uint64,
+) (bool, error) {
+	last := blocks[len(blocks)-1]
+	if last.Slot > throughSlot {
+		return false, nil
+	}
+	return w.src.IsCanonical(ctx, last.Hash)
 }
 
 func (a *readAhead) close() {

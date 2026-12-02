@@ -244,7 +244,7 @@ func (s *Store) DeleteUtxosAfterSlot(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			// No SQL DISTINCT here: it makes SQLite prefer
-			// idx_utxo_staking_deleted_amount (which already yields
+			// idx_utxo_staking_amount (which already yields
 			// (credential_tag, staking_key) order, so the temp B-tree can
 			// be skipped) over the purpose-built idx_utxo_added_slot. That
 			// index has no added_slot column, so the scan is not covering

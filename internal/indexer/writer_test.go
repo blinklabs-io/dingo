@@ -832,3 +832,25 @@ func TestCatchUpPreparesNextBatchWhileWriting(t *testing.T) {
 	)
 	requireMatchesChain(t, store, chain)
 }
+
+// A ledger rollback between two batches leaves the batch read ahead reaching
+// past the new ledger tip, onto blocks the ledger abandoned, though it still
+// links from the committed tip. The writer reads that batch again rather than
+// commit an IndexerDB tip ahead of the ledger.
+func TestReadAheadPastALedgerRollbackIsReadAgain(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(20, "a")
+	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 5)
+	var tips []uint64
+	w.afterBatch = func(tip indexerdb.Tip) {
+		tips = append(tips, tip.BlockNumber)
+		if len(tips) == 1 {
+			<-w.ahead.done
+			chain.extend(7, 0, "a")
+		}
+	}
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.Equal(t, []uint64{4, 6}, tips)
+	requireMatchesChain(t, store, chain)
+}
