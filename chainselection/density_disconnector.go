@@ -167,6 +167,11 @@ func (cs *ChainSelector) genesisDensityDisconnectsLocked() []GenesisDensityDisco
 			if b.idling {
 				comparisonBound = minDensity
 			}
+			// Equal density is enough to disconnect B, as in the reference
+			// (Genesis/Governor.hs, losingPeers): the honest chain is
+			// expected to be strictly denser than every other, and ChainSync
+			// jumping relies on it when two adversaries offer equally dense
+			// chains.
 			if dominating < comparisonBound {
 				continue
 			}

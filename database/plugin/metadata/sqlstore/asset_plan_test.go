@@ -105,8 +105,8 @@ func seedAssetPlanStore(t *testing.T) *Store {
 		binary.BigEndian.PutUint64(txID[24:], uint64(id))
 		_, err := tx.Exec(`
 INSERT INTO utxo (id, tx_id, output_idx, payment_key, staking_key,
-                  credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, ?, 0, ?, ?, 0, ?, 0, '1')`,
+                  credential_tag, added_slot, amount)
+VALUES (?, ?, 0, ?, ?, 0, ?, '1')`,
 			id, txID, []byte{byte(id % 7)}, []byte{byte(id % 11)}, id)
 		require.NoError(t, err)
 		_, err = tx.Exec(
@@ -204,7 +204,7 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 		{MatchAllAddresses: true, FilterByAsset: true, AssetPolicyID: policy, AssetName: name},
 	} {
 		statement, args, err := countUtxosOrderingStatement(&query,
-			utxoOrderingDisqualifiesLivenessIndex("sqlite", &query))
+			utxoOrderingCrossJoin("sqlite", &query))
 		require.NoError(t, err)
 		plan(
 			fmt.Sprintf(

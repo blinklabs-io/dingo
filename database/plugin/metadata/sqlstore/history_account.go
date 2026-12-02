@@ -216,13 +216,15 @@ func accountAssetRows(
 	visit func(policyID, name []byte, quantity *big.Int, spent bool) error,
 ) error {
 	query := `SELECT i.policy_id AS policy_id, i.name AS name,
-a.amount AS amount, u.deleted_slot AS deleted_slot
+a.amount AS amount,
+CASE WHEN s.slot IS NULL THEN 0 ELSE 1 END AS spent
 FROM utxo u
 JOIN asset_holding a ON a.utxo_id = u.id
 JOIN asset_identity i ON i.id = a.asset_id
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.credential_tag = ? AND u.staking_key = ?`
 	if liveOnly {
-		query += " AND u.deleted_slot = 0"
+		query += " AND s.utxo_id IS NULL"
 	}
 	args := []any{credentialTag, stakingKey}
 	if maxRows > 0 {
@@ -232,7 +234,7 @@ WHERE u.credential_tag = ? AND u.staking_key = ?`
 		args = append(args, maxRows+1)
 	}
 	dir := orderDirectionFromString(order)
-	query = "SELECT policy_id, name, amount, deleted_slot FROM (" + query +
+	query = "SELECT policy_id, name, amount, spent FROM (" + query +
 		") capped ORDER BY policy_id " + dir + ", name " + dir
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -251,15 +253,15 @@ WHERE u.credential_tag = ? AND u.staking_key = ?`
 		}
 		var policyID, name []byte
 		var amount string
-		var deletedSlot int64
-		if err := rows.Scan(&policyID, &name, &amount, &deletedSlot); err != nil {
+		var spent int64
+		if err := rows.Scan(&policyID, &name, &amount, &spent); err != nil {
 			return err
 		}
 		quantity, ok := new(big.Int).SetString(amount, 10)
 		if !ok {
 			return fmt.Errorf("decode asset amount %q", amount)
 		}
-		if err := visit(policyID, name, quantity, deletedSlot != 0); err != nil {
+		if err := visit(policyID, name, quantity, spent != 0); err != nil {
 			return err
 		}
 	}
@@ -351,7 +353,7 @@ func (s *Store) GetAccountAddressTotals(
 		query string
 	}{
 		{&ret.ReceivedLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key = ?`},
-		{&ret.SentLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key = ? AND deleted_slot <> 0`},
+		{&ret.SentLovelace, `SELECT utxo.amount FROM utxo` + utxoSpentJoin + ` WHERE utxo.credential_tag = ? AND utxo.staking_key = ?`},
 	} {
 		value, err := sumSignedRowsBounded(
 			ctx,

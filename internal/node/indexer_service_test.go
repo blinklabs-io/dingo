@@ -48,7 +48,7 @@ func rowCount(t *testing.T, raw *sql.DB, table string) int {
 	return n
 }
 
-func openRaw(t *testing.T, path string) *sql.DB {
+func openRaw(t testing.TB, path string) *sql.DB {
 	t.Helper()
 	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(30000)")
 	require.NoError(t, err)

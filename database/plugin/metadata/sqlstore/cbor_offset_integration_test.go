@@ -18,9 +18,14 @@ package sqlstore
 
 import "testing"
 
-func TestPostgresSpendCachedOutputsMatchByReference(t *testing.T) {
-	testSpendCachedOutputsMatchByReference(t, func(t *testing.T) *Store {
-		dsn, schema := newPostgresIntegrationSchema(t)
-		return newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema)
-	})
+// TestCborOffsetColumnsOnEngines runs the IndexerDB entry scenario against
+// PostgreSQL and MySQL schemas migrated through the whole registry.
+func TestCborOffsetColumnsOnEngines(t *testing.T) {
+	t.Parallel()
+	for _, engine := range []string{"postgres", "mysql"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Parallel()
+			requireCborOffsetColumns(t, newAssetIntegrationStore(t, engine))
+		})
+	}
 }

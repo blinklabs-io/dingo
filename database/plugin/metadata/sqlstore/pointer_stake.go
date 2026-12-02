@@ -123,6 +123,30 @@ LIMIT 1`,
 	return models.PointerStakeCountedInEra(uint(eraID.Int64)), nil
 }
 
+// queueUtxoPointer queues the pointer row persistUtxoPointer writes.
+func queueUtxoPointer(
+	rows *rowBatch,
+	utxoID int64,
+	pointer *models.UtxoPointer,
+) {
+	if pointer == nil {
+		return
+	}
+	slot, err := checkedInt64(pointer.Slot)
+	if err != nil {
+		return
+	}
+	txIndex, err := checkedInt64(pointer.TxIndex)
+	if err != nil {
+		return
+	}
+	certIndex, err := checkedInt64(pointer.CertIndex)
+	if err != nil {
+		return
+	}
+	rows.add(utxoPointerShape, utxoID, slot, txIndex, certIndex)
+}
+
 // persistUtxoPointer records the certificate position a pointer address names.
 //
 // The position is a property of the address, so re-applying the same output
@@ -260,7 +284,7 @@ func pointerStakeInputsSQL(
  JOIN utxo
    ON utxo.id = utxo_pointer.utxo_id
   AND utxo.added_slot <= ?
-  AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)
+  AND `+liveAtSlot+`
  JOIN certs
    ON certs.slot = utxo_pointer.ptr_slot
   AND certs.cert_index = utxo_pointer.ptr_cert_index
@@ -304,7 +328,7 @@ JOIN pointer_resolution
 JOIN utxo
   ON utxo.id = pointer_resolution.utxo_id
  AND utxo.added_slot <= ?
- AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)
+ AND ` + liveAtSlot + `
 ` + expiryJoin + expiryPredicate
 	args = append(args, slotValue, slotValue)
 	if expiryEpoch > 0 {

@@ -81,7 +81,7 @@ func TestLeiosAPIBatchPreservesConsumedInputTolerance(t *testing.T) {
 	other := []byte{0xfe}
 	_, err := testutil.ExecTransactionInsert(store.writeDB, `INSERT INTO "transaction" (hash, slot) VALUES (?, 1)`, other)
 	require.NoError(t, err)
-	_, err = store.writeDB.Exec(`UPDATE utxo SET deleted_slot = 1, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?) WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`, other, fx.consumedTxID)
+	_, err = store.writeDB.Exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 1 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`, other, fx.consumedTxID)
 	require.NoError(t, err)
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })

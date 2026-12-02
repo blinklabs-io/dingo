@@ -258,14 +258,17 @@ func testAccountAggregateContract(t *testing.T, store *Store) {
 	} {
 		exec(`
 INSERT INTO utxo (
-    tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot,
-    amount
-) VALUES (?, 0, ?, 0, 1, ?, ?)`,
+    tx_id, output_idx, staking_key, credential_tag, added_slot, amount
+) VALUES (?, 0, ?, 0, 1, ?)`,
 			fixtureIdentityRow(t, store, 0, bytes.Repeat([]byte{byte(i + 1)}, 32)),
 			row.key,
-			row.deleted,
 			row.amount,
 		)
+		if row.deleted != 0 {
+			exec(`
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, ? FROM utxo ORDER BY id DESC LIMIT 1`, row.deleted)
+		}
 	}
 	for i, row := range []struct {
 		amount     string

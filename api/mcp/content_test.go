@@ -326,8 +326,9 @@ VALUES (zeroblob(32), ?, 123, 0, '170001')`,
 	)
 	require.NoError(t, err)
 	_, err = db.Exec(`
-INSERT INTO utxo (tx_id, output_idx, amount, deleted_slot)
-VALUES (1, 0, '1000001', 0), (1, 1, '2000002', 124);
+INSERT INTO utxo (id, tx_id, output_idx, amount)
+VALUES (1, 1, 0, '1000001'), (2, 1, 1, '2000002');
+INSERT INTO utxo_spend (utxo_id, slot) VALUES (2, 124);
 INSERT INTO account (staking_key, credential_tag, reward, active)
 VALUES (zeroblob(28), 0, '111', 1), (zeroblob(28), 1, '222', 1),
        (X'01', 0, '333', 0);

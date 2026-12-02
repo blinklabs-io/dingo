@@ -36,15 +36,17 @@ import (
 )
 
 // utxoRowColumns lists the columns utxoRow scans. The table stores the
-// producer's and the spender's transaction row ids; the hashes every reader
-// reports are projected from the transaction table by row id.
+// producer's transaction row id and the spend, if any, is the utxo_spend row
+// utxoSpendJoin makes available as s, so a statement selecting these columns
+// joins it; a live output has no spend row and reports slot 0. The hashes
+// every reader reports are projected from the transaction table by row id.
 const utxoRowColumns = "utxo.tx_id, " +
 	`(SELECT p.hash FROM "transaction" AS p WHERE p.id = utxo.tx_id) ` +
-	"AS tx_hash, utxo.collateral_return_for_tx_id, utxo.spent_at_tx_id, " +
+	"AS tx_hash, utxo.collateral_return_for_tx_id, s.spender_tx_id, " +
 	`(SELECT spender.hash FROM "transaction" AS spender ` +
-	`WHERE spender.id = utxo.spent_at_tx_id) AS spent_at_tx_hash, ` +
+	`WHERE spender.id = s.spender_tx_id) AS spent_at_tx_hash, ` +
 	"utxo.payment_key, utxo.staking_key, utxo.credential_tag, " +
-	"utxo.datum_hash, utxo.id, utxo.added_slot, utxo.deleted_slot, " +
+	"utxo.datum_hash, utxo.id, utxo.added_slot, COALESCE(s.slot, 0), " +
 	"utxo.amount, utxo.output_idx, utxo.payment_script"
 
 // storesUtxoAssets reports whether output asset rows are maintained. Core
@@ -79,6 +81,9 @@ func (s *Store) CreateUtxo(txn types.Txn, utxo *models.Utxo) error {
 				return s.utxoInsertConflict(ctx, db, err, utxo)
 			}
 			utxo.ID = uint(id)
+			if err := s.persistUtxoSpend(ctx, db, id, &resolved); err != nil {
+				return err
+			}
 			if err := s.persistUtxoAddress(ctx, db, id, utxo); err != nil {
 				return err
 			}
@@ -181,7 +186,7 @@ DELETE FROM "transaction" WHERE hash IN (`
 	orphanIdentityGuard = `)
   AND NOT EXISTS (SELECT 1 FROM applied_transaction a WHERE a.tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.tx_id = "transaction".id)
-  AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.spent_at_tx_id = "transaction".id)
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend sp WHERE sp.spender_tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo_reference_edge e WHERE e.tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo_collateral_edge e WHERE e.tx_id = "transaction".id)`
 )
@@ -217,21 +222,14 @@ func (s *Store) sweepOrphanTransactionIdentities(
 // recompute. They are deliberately free of SQL DISTINCT so the planner keeps
 // using the index that answers the slot predicate; see
 // queryStakeRefsDeduped. TestRollbackStakeRefQueriesUseSlotIndexes pins the
-// resulting SQLite query plans.
-//
-// Statements that read spent rows by deleted_slot also state "deleted_slot > 0".
-// idx_utxo_deleted_staking_amount holds only those rows, and a planner can use
-// a partial index only when the statement itself implies its predicate: it
-// cannot infer positivity from a bound parameter.
+// resulting SQLite query plans. A rollback un-spends the outputs spent after
+// the slot by deleting their spend rows.
 const (
-	utxoUnspendAfterSlotQuery = `
-UPDATE utxo
-SET deleted_slot = 0, spent_at_tx_id = NULL
-WHERE deleted_slot > ? AND deleted_slot > 0`
+	utxoUnspendAfterSlotQuery        = "DELETE FROM utxo_spend WHERE slot > ?"
 	utxoStakeRefsAddedAfterSlotQuery = "SELECT credential_tag, staking_key " +
 		"FROM utxo WHERE added_slot > ?"
 	utxoStakeRefsDeletedAfterSlotQuery = "SELECT credential_tag, staking_key " +
-		"FROM utxo WHERE deleted_slot > ? AND deleted_slot > 0"
+		"FROM utxo" + utxoSpentJoin + " WHERE s.slot > ?"
 )
 
 func (s *Store) DeleteUtxosAfterSlot(
@@ -246,7 +244,7 @@ func (s *Store) DeleteUtxosAfterSlot(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			// No SQL DISTINCT here: it makes SQLite prefer
-			// idx_utxo_staking_deleted_amount (which already yields
+			// idx_utxo_staking_amount (which already yields
 			// (credential_tag, staking_key) order, so the temp B-tree can
 			// be skipped) over the purpose-built idx_utxo_added_slot. That
 			// index has no added_slot column, so the scan is not covering
@@ -294,58 +292,64 @@ func (s *Store) SetUtxoDeletedAtSlot(
 			if err != nil {
 				return err
 			}
-			u := s.utxoSQL()
-			args := u.bindRef([]any{slotValue, spender}, txID, outputIndex)
-			result, err := db.ExecContext(
-				ctx, u.markDeletedAtSlot, append(args, slotValue)...,
-			)
+			target, err := s.spendTarget(ctx, db, txID, outputIndex)
 			if err != nil {
 				return err
 			}
-			affected, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if affected != 1 {
-				var count int
-				if err := db.QueryRowContext(
-					ctx, u.countByRef, u.refArgs(txID, outputIndex)...,
-				).Scan(&count); err != nil {
+			switch {
+			case !target.spent:
+				if err := s.insertUtxoSpends(ctx, db, []utxoSpendRow{{
+					utxoID: target.id, spenderTxID: spender, slot: slotValue,
+				}}); err != nil {
 					return err
 				}
-				if count == 0 {
-					return fmt.Errorf(
-						"%w: %x:%d",
-						types.ErrUtxoNotFound,
-						txID,
-						outputIndex,
-					)
+			case !target.spenderTxID.Valid && target.slot.Valid && target.slot.Int64 == slotValue:
+				// An earlier write spent the output at this slot without
+				// naming the spender.
+				if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+					"UPDATE utxo_spend SET spender_tx_id = ? WHERE utxo_id = ?",
+				), spender, target.id); err != nil {
+					return err
 				}
+			default:
 				return fmt.Errorf(
-					"%w: %x:%d",
-					types.ErrUtxoConflict,
-					txID,
-					outputIndex,
+					"%w: %x:%d", types.ErrUtxoConflict, txID, outputIndex,
 				)
 			}
-			if err := s.syncAssetHoldingsByRef(
-				ctx, db, txID, outputIndex,
-			); err != nil {
-				return err
-			}
-			refs, err := queryUtxoStakeRefs(
-				ctx,
-				db,
-				u,
-				[]models.UtxoId{{Hash: txID, Idx: outputIndex}},
-				false,
+			ref := models.NewStakeCredentialRef(
+				uint8(target.credentialTag), target.stakingKey,
 			)
-			if err != nil {
-				return err
+			if len(ref.Key) == 0 {
+				return nil
 			}
-			return s.refreshRewardLiveStakeRefs(ctx, db, refs, slot)
+			return s.refreshRewardLiveStakeRefs(
+				ctx, db, []models.StakeCredentialRef{ref}, slot,
+			)
 		},
 	)
+}
+
+// spendTarget reads the one stored output (hash, idx), or returns
+// types.ErrUtxoNotFound.
+func (s *Store) spendTarget(
+	ctx context.Context,
+	db queryer,
+	hash []byte,
+	idx uint32,
+) (utxoSpendTarget, error) {
+	targets, err := s.lookupUtxoSpendTargets(
+		ctx, db, []models.UtxoId{{Hash: hash, Idx: idx}},
+	)
+	if err != nil {
+		return utxoSpendTarget{}, err
+	}
+	target, ok := targets[utxoIdentityKey(hash, idx)]
+	if !ok {
+		return utxoSpendTarget{}, fmt.Errorf(
+			"%w: %x:%d", types.ErrUtxoNotFound, hash, idx,
+		)
+	}
+	return target, nil
 }
 
 func (s *Store) GetSpentUtxosMissingAddressAfterSlot(
@@ -392,12 +396,12 @@ func spentUtxosMissingAddressAfterSlotSQL(dialect string) string {
 	if dialect == "sqlite" {
 		// A rowid-ordered LIMIT makes SQLite scan retained history before it
 		// finds the few recent spends. Disqualify that access path so the
-		// deleted-slot range bounds the work, without naming a deferred index.
+		// spend-slot range bounds the work, without naming a deferred index.
 		id = "+utxo.id"
 	}
 	return `-- name: GetSpentUtxosMissingAddressAfterSlot
-SELECT ` + utxoRowColumns + ` FROM utxo
-WHERE utxo.deleted_slot > ? AND utxo.deleted_slot > 0
+SELECT ` + utxoRowColumns + ` FROM utxo` + utxoSpentJoin + `
+WHERE s.slot > ?
   AND ` + id + ` > ?
   AND NOT EXISTS (SELECT 1 FROM utxo_address WHERE utxo_address.utxo_id = utxo.id)
 ORDER BY ` + id + ` LIMIT ?`
@@ -416,7 +420,7 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 		func(db queryer, ctx context.Context) error {
 			// See DeleteUtxosAfterSlot: SQL DISTINCT costs a full index
 			// scan here too, in place of a range search on
-			// idx_utxo_deleted_staking_amount.
+			// idx_utxo_spend_slot.
 			refs, err := queryStakeRefsDeduped(
 				ctx,
 				db,
@@ -424,13 +428,6 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 				slotValue,
 			)
 			if err != nil {
-				return err
-			}
-			if err := s.clearAssetHoldingsSpentWhere(
-				ctx, db,
-				"u.deleted_slot > ? AND u.deleted_slot > 0",
-				slotValue,
-			); err != nil {
 				return err
 			}
 			if _, err := db.ExecContext(
@@ -477,23 +474,11 @@ func (s *Store) MarkUtxosDeletedAtSlot(
 			if err != nil {
 				return err
 			}
-			chunkSize := s.dialect.ParameterLimit() - 1
-			for start := 0; start < len(rowIDs); start += chunkSize {
-				end := min(start+chunkSize, len(rowIDs))
-				query, args := markUtxosDeletedQuery(
-					rowIDs[start:end],
-					slot,
-					s.dialect.Name() != "sqlite",
-				)
-				if _, err := db.ExecContext(
-					ctx,
-					s.dialect.Rebind(query),
-					args...,
-				); err != nil {
-					return err
-				}
+			spends := make([]utxoSpendRow, len(rowIDs))
+			for i, rowID := range rowIDs {
+				spends[i] = utxoSpendRow{utxoID: rowID, slot: slot}
 			}
-			if err := s.syncAssetHoldingsByIDs(ctx, db, rowIDs); err != nil {
+			if err := s.insertUtxoSpends(ctx, db, spends); err != nil {
 				return err
 			}
 			return s.refreshRewardLiveStakeRefs(ctx, db, stakeRefs, atSlot)
@@ -572,7 +557,7 @@ func (s *Store) GetUtxoBalanceByAddress(
 	amountQuery := `
 SELECT amount
 FROM utxo
-WHERE deleted_slot = 0 AND ` + addressPredicate
+WHERE ` + liveUtxo + ` AND ` + addressPredicate
 	amountArgs := args
 	if limits.MaxUtxos > 0 {
 		amountQuery += `
@@ -631,7 +616,7 @@ SELECT i.policy_id, i.name, h.amount
 FROM utxo
 JOIN asset_holding h ON h.utxo_id = utxo.id
 JOIN asset_identity i ON i.id = h.asset_id
-WHERE utxo.deleted_slot = 0 AND `+addressPredicate+`
+WHERE `+liveUtxo+` AND `+addressPredicate+`
 ORDER BY i.policy_id, i.name`),
 		args...,
 	)
@@ -702,8 +687,7 @@ func (s *Store) GetUtxoBalanceByAddressAtSlot(
 		)
 	}
 	return s.getUtxoBalanceByPredicate(
-		"utxo_address.address = ? AND utxo.added_slot <= ? AND "+
-			"(utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)",
+		"utxo_address.address = ? AND utxo.added_slot <= ? AND "+liveAtSlot,
 		[]any{address, slot, slot}, maxResults, txn,
 	)
 }
@@ -903,6 +887,8 @@ func (s *Store) importUtxos(
 					}
 				} else if err != nil {
 					return fmt.Errorf("import UTxO: %w", err)
+				} else if err := s.persistUtxoSpend(ctx, db, id, &item); err != nil {
+					return err
 				}
 				// See CreateUtxo: the pointer position is a separate
 				// row, and persistUtxoPointer converges, so an output
@@ -1081,11 +1067,6 @@ func (s *Store) hydrateImportedUtxo(
 				err,
 			)
 		}
-		if err := s.syncAssetHoldingsByRef(
-			ctx, db, utxo.TxId, utxo.OutputIdx,
-		); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -1252,96 +1233,6 @@ func consumedUtxoStakeDelta(
 	}, true, nil
 }
 
-// queryUtxoStakeConsumedDeltas is queryUtxoStakeRefs's counterpart for the
-// setTransactionWithAccumulator fast path: alongside each spent input's
-// credential it also reads the row's amount, so the caller can pass
-// refreshRewardLiveStakeAggregateDelta the exact negative delta a spend
-// contributes instead of falling back to sumCredentialUtxoStake's full scan.
-//
-// ids must name only the inputs this write actually transitioned from live to
-// deleted -- the ones whose UPDATE reported a row affected -- and not every
-// input the transaction lists. An input the write skipped because the row was
-// already spent (by an earlier certified endorser block on the Leios closure
-// path, or by an earlier application of this same transaction) changed
-// nothing in the utxo table, so subtracting its amount would drive the
-// credential's running total permanently below its real live stake, or fail
-// the write outright on applyUtxoStakeDelta's underflow guard. Those inputs
-// belong in the caller's zero-delta touch set instead.
-//
-// deleted_slot is not filtered on: ids names exactly the inputs this
-// transaction just spent, by (tx_id, output_idx), so the deleted_slot value
-// (already set to this transaction's slot by the caller) does not change
-// which row answers the lookup.
-func (s *Store) queryUtxoStakeConsumedDeltas(
-	ctx context.Context,
-	db queryer,
-	ids []models.UtxoId,
-) ([]stakeCredentialDelta, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	txIDs, wanted := distinctUtxoTxIDs(ids)
-	sums := make(map[string]int64, len(ids))
-	refs := make(map[string]models.StakeCredentialRef, len(ids))
-	order := make([]string, 0, len(ids))
-	for start := 0; start < len(txIDs); start += 400 {
-		end := min(start+400, len(txIDs))
-		query, queryArgs := s.utxoSQL().stakeConsumedDelta(txIDs[start:end])
-		rows, err := s.queryRowsCached(ctx, db, query, queryArgs...)
-		if err != nil {
-			return nil, err
-		}
-		scanErr := func() error {
-			defer rows.Close()
-			for rows.Next() {
-				var txID []byte
-				var outputIdx sql.NullInt64
-				var tag int64
-				var key []byte
-				var raw sql.NullString
-				if err := rows.Scan(
-					&txID, &outputIdx, &tag, &key, &raw,
-				); err != nil {
-					return err
-				}
-				if !outputIdx.Valid {
-					continue
-				}
-				outs, ok := wanted[string(txID)]
-				if !ok {
-					continue
-				}
-				if _, ok := outs[uint32(outputIdx.Int64)]; !ok {
-					continue
-				}
-				delta, ok, err := consumedUtxoStakeDelta(tag, key, raw)
-				if err != nil {
-					return err
-				}
-				if !ok {
-					continue
-				}
-				ref := delta.ref
-				mapKey := ref.MapKey()
-				if _, ok := refs[mapKey]; !ok {
-					order = append(order, mapKey)
-					refs[mapKey] = ref
-				}
-				sums[mapKey] += delta.delta
-			}
-			return rows.Err()
-		}()
-		if scanErr != nil {
-			return nil, scanErr
-		}
-	}
-	ret := make([]stakeCredentialDelta, len(order))
-	for i, key := range order {
-		ret[i] = stakeCredentialDelta{ref: refs[key], delta: sums[key]}
-	}
-	return ret, nil
-}
-
 func currentTipSlot(ctx context.Context, db queryer) (uint64, error) {
 	var slot sql.NullInt64
 	err := db.QueryRowContext(
@@ -1406,13 +1297,13 @@ func queryUtxoStakeRefs(
 			for rows.Next() {
 				var txID []byte
 				var outputIdx sql.NullInt64
-				var deletedSlot sql.NullInt64
+				var spendID sql.NullInt64
 				var tag int64
 				var key []byte
 				if err := rows.Scan(
 					&txID,
 					&outputIdx,
-					&deletedSlot,
+					&spendID,
 					&tag,
 					&key,
 				); err != nil {
@@ -1421,7 +1312,7 @@ func queryUtxoStakeRefs(
 				if len(key) == 0 || !outputIdx.Valid {
 					continue
 				}
-				if liveOnly && deletedSlot.Int64 != 0 {
+				if liveOnly && spendID.Valid {
 					continue
 				}
 				outs, ok := wanted[string(txID)]
@@ -1548,49 +1439,11 @@ func mergeStakeCredentialRefs(
 	return ret
 }
 
-// markUtxosDeletedQuery builds the primary-key update for the live row IDs
-// established by queryUtxoDeletionRows.
-//
-// SQLite updates carry no "deleted_slot = 0" predicate. With one, SQLite
-// plans the statement as SEARCH utxo USING INDEX
-// idx_utxo_deleted_payment_script (deleted_slot=?) from two terms upwards
-// whenever sqlite_stat1 is absent -- every live row visited and "id IN (...)"
-// evaluated per row, which is the whole-table pass, moved
-// from the lookup to the update. Populated statistics change the plan, but a
-// long-running node's utxo statistics are stale or absent, so the plan has to
-// hold without them. Liveness is filtered in queryUtxoDeletionRows instead,
-// inside the same write transaction as this update. This method is also used
-// by import reconciliation, outside the ledger apply loop, so that loop is
-// not a correctness guarantee: SQLite rejects a stale read snapshot that
-// tries to upgrade after another writer commits, while other dialects retain
-// the liveness predicate to protect against that concurrent change.
-func markUtxosDeletedQuery(
-	rowIDs []int64,
-	slot int64,
-	guardLiveRows bool,
-) (string, []any) {
-	args := make([]any, len(rowIDs)+1)
-	args[0] = slot
-	for i, rowID := range rowIDs {
-		args[i+1] = rowID
-	}
-	placeholders := strings.TrimSuffix(
-		strings.Repeat("?,", len(rowIDs)),
-		",",
-	)
-	where := "id IN ("
-	if guardLiveRows {
-		where = "deleted_slot = 0 AND " + where
-	}
-	return "UPDATE utxo SET deleted_slot = ? WHERE " + where +
-		placeholders + ")", args
-}
-
 // queryUtxoDeletionRows resolves live primary keys and the stake references
 // affected by deleting exactly the requested UTxO references. It reads every
 // output for each requested transaction ID once, then applies output-index
 // and liveness matching in Go so SQLite can use the output index without a
-// deleted_slot predicate.
+// predicate on the spend table.
 func queryUtxoDeletionRows(
 	ctx context.Context,
 	db queryer,
@@ -1620,14 +1473,14 @@ func queryUtxoDeletionRows(
 				var rowID int64
 				var txID []byte
 				var outputIdx sql.NullInt64
-				var deletedSlot sql.NullInt64
+				var spendID sql.NullInt64
 				var credentialTag int64
 				var stakingKey []byte
 				if err := rows.Scan(
 					&rowID,
 					&txID,
 					&outputIdx,
-					&deletedSlot,
+					&spendID,
 					&credentialTag,
 					&stakingKey,
 				); err != nil {
@@ -1637,9 +1490,7 @@ func queryUtxoDeletionRows(
 					outputIdx.Int64 > math.MaxUint32 {
 					continue
 				}
-				// Matches the "deleted_slot = 0" predicate this lookup
-				// replaces: a NULL or already-set deleted_slot is not live.
-				if !deletedSlot.Valid || deletedSlot.Int64 != 0 {
+				if spendID.Valid {
 					continue
 				}
 				outputs, ok := wanted[string(txID)]
@@ -1657,11 +1508,9 @@ func queryUtxoDeletionRows(
 							stakeRefs = append(stakeRefs, ref)
 						}
 					}
-					if deletedSlot.Valid && deletedSlot.Int64 == 0 {
-						if _, ok := seenRows[rowID]; !ok {
-							seenRows[rowID] = struct{}{}
-							rowIDs = append(rowIDs, rowID)
-						}
+					if _, ok := seenRows[rowID]; !ok {
+						seenRows[rowID] = struct{}{}
+						rowIDs = append(rowIDs, rowID)
 					}
 				}
 			}
@@ -1716,7 +1565,7 @@ func (s *Store) GetUtxoSpendState(
 	}
 	u := s.utxoSQL()
 	args := u.refArgs(txID, sql.NullInt64{Int64: int64(index), Valid: true})
-	query := u.getSpendStateHash
+	query := u.getSpendState
 	var row *sql.Row
 	if s.readCanUseWriteCache(txn) {
 		row = s.queryRowCached(ctx, db, query, args...)
@@ -1813,13 +1662,13 @@ func scanUtxoRow(row *sql.Row) (utxoRow, error) {
 // 999-parameter configuration and its 500-term compound-select limit.
 const utxoRefsMaxPerQuery = 200
 
-// utxosByExactRefs returns the utxo rows, spent or live, for exactly the
-// distinct (tx_id, output_idx) references in refs. A reference with no row is
-// absent; deleted_slot is left for the caller to filter in Go, so a
-// deleted_slot predicate cannot steer the planner off the output index.
+// utxosByExactRefs looks up the distinct (tx_id, output_idx) references
+// and applies any additional predicate to the matched rows.
 func (s *Store) utxosByExactRefs(
 	txn types.Txn,
 	refs []models.UtxoId,
+	filter string,
+	filterArgs ...any,
 ) ([]models.Utxo, error) {
 	refs = dedupeUtxoIDs(refs)
 	ret := []models.Utxo{}
@@ -1827,6 +1676,10 @@ func (s *Store) utxosByExactRefs(
 		end := min(start+utxoRefsMaxPerQuery, len(refs))
 		batch := refs[start:end]
 		predicate, args := s.utxoSQL().exactRefs(batch)
+		if filter != "" {
+			predicate += " AND " + filter
+			args = append(args, filterArgs...)
+		}
 		utxos, err := s.queryUtxosWithAssets(txn, predicate, args, "")
 		if err != nil {
 			return nil, err
@@ -1844,23 +1697,12 @@ func (s *Store) GetUtxosByRefs(
 	refs []models.UtxoId,
 	txn types.Txn,
 ) ([]models.Utxo, error) {
-	utxos, err := s.utxosByExactRefs(txn, refs)
-	if err != nil {
-		return nil, err
-	}
-	ret := make([]models.Utxo, 0, len(utxos))
-	for _, u := range utxos {
-		if u.DeletedSlot != 0 {
-			continue
-		}
-		ret = append(ret, u)
-	}
-	return ret, nil
+	return s.utxosByExactRefs(txn, refs, liveJoined)
 }
 
 // GetUtxosByRefsAsOf retrieves the UTxOs matching refs as they stood at
-// atSlot: created at-or-before atSlot and either still live (deleted_slot =
-// 0) or spent strictly after it (deleted_slot > atSlot). See the UtxoStore
+// atSlot: created at-or-before atSlot and either still live (no spend row)
+// or spent strictly after it (spend slot > atSlot). See the UtxoStore
 // interface doc comment for the retention caveat callers must enforce
 // themselves -- a row spent long enough ago can already be hard-deleted by
 // the periodic stability-window cleanup regardless of atSlot.
@@ -1869,27 +1711,15 @@ func (s *Store) GetUtxosByRefsAsOf(
 	atSlot uint64,
 	txn types.Txn,
 ) ([]models.Utxo, error) {
-	// Slots are stored as signed SQLite INTEGERs. atSlot is compared in Go
-	// below rather than bound to SQL, so reject an out-of-domain value here
-	// instead of silently matching every live row against it.
-	if _, err := checkedInt64(atSlot); err != nil {
-		return nil, err
-	}
-	utxos, err := s.utxosByExactRefs(txn, refs)
+	slot, err := checkedInt64(atSlot)
 	if err != nil {
 		return nil, err
 	}
-	ret := make([]models.Utxo, 0, len(utxos))
-	for _, u := range utxos {
-		if u.AddedSlot > atSlot {
-			continue
-		}
-		if u.DeletedSlot != 0 && u.DeletedSlot <= atSlot {
-			continue
-		}
-		ret = append(ret, u)
-	}
-	return ret, nil
+	// The exact-ref projection treats a missing legacy creation slot as zero.
+	return s.utxosByExactRefs(
+		txn, refs, "COALESCE(utxo.added_slot, 0) <= ? AND "+liveAtSlotJoined,
+		slot, slot,
+	)
 }
 
 // dedupeUtxoIDs returns ids with duplicate (Hash, Idx) pairs removed,
@@ -1929,7 +1759,7 @@ func dedupeUtxoIDs(ids []models.UtxoId) []models.UtxoId {
 // TestGetUtxosAddedAfterSlotUsesSlotIndex pins the plan.
 var getUtxosAddedAfterSlotQuery = `-- name: GetUtxosAddedAfterSlot :many
 SELECT ` + utxoRowColumns + `
-FROM utxo
+FROM utxo` + utxoSpendJoin + `
 WHERE utxo.added_slot > ?
 ORDER BY utxo.added_slot DESC, utxo.id DESC`
 
@@ -2029,7 +1859,7 @@ func (s *Store) GetUtxosByAddress(
 	return s.utxosByAddressPatterns(
 		"GetUtxosByAddress",
 		patterns,
-		"utxo.deleted_slot = 0",
+		liveJoined,
 		nil,
 		maxResults,
 		txn,
@@ -2049,8 +1879,7 @@ func (s *Store) GetUtxosByAddressAsOf(
 	return s.utxosByAddressPatterns(
 		"GetUtxosByAddressAsOf",
 		patterns,
-		"utxo.added_slot <= ? AND "+
-			"(utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)",
+		"utxo.added_slot <= ? AND "+liveAtSlotJoined,
 		[]any{sqlSlot, sqlSlot},
 		maxResults,
 		txn,
@@ -2195,13 +2024,10 @@ func (s *Store) utxosByAddressPatterns(
 // transaction.
 func utxoOrderingClauses(
 	query *models.UtxoWithOrderingQuery,
-	disqualifyLivenessIndex bool,
+	crossJoin bool,
 ) (string, string, []any, error) {
-	from := "utxo"
-	predicate := "utxo.deleted_slot = 0"
-	if disqualifyLivenessIndex {
-		predicate = "+utxo.deleted_slot = 0"
-	}
+	from := "utxo" + utxoSpendJoin
+	predicate := liveJoined
 	args := []any{}
 	slotExpr, blockIndexExpr := utxoOrderingSlotExpr, utxoOrderingBlockIndexExpr
 	if len(query.IndexedExactAddress) > 0 {
@@ -2215,10 +2041,11 @@ func utxoOrderingClauses(
 		// from being reordered ahead of it. PostgreSQL does not accept ON after
 		// CROSS JOIN and plans the lookup from the address index on its own.
 		join := "JOIN"
-		if disqualifyLivenessIndex {
+		if crossJoin {
 			join = "CROSS JOIN"
 		}
-		from = "utxo_address " + join + " utxo ON utxo.id = utxo_address.utxo_id"
+		from = "utxo_address " + join + " utxo ON utxo.id = utxo_address.utxo_id" +
+			utxoSpendJoin
 		predicate += " AND utxo_address.address = ?"
 		slotExpr = utxoAddressSlotExpr
 		blockIndexExpr = utxoAddressBlockIndexExpr
@@ -2259,14 +2086,13 @@ func utxoOrderingClauses(
 		if query.MatchAllAddresses {
 			// Nothing else narrows the live UTxO set, so probing the
 			// holdings once per live UTxO costs the same however few hold
-			// the asset. Resolve the asset's live holdings first, a range
-			// of the (asset_id, deleted_slot) index that skips every
-			// holding of a spent output, and look the UTxOs up by primary
-			// key.
+			// the asset. Resolve the asset's live holdings first, a range of
+			// idx_asset_holding_asset_id filtered by the spend table, and
+			// look the UTxOs up by primary key.
 			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
 				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
 				"asset_identity i WHERE " + identityFilter + ")" +
-				" AND h.deleted_slot = 0)"
+				" AND " + liveUtxoOf("h.utxo_id") + ")"
 		} else {
 			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
 				"JOIN asset_identity i ON i.id = h.asset_id " +
@@ -2315,41 +2141,21 @@ const (
 	utxoAddressBlockIndexExpr = `utxo_address.block_index`
 )
 
-// utxoOrderingDisqualifiesLivenessIndex reports whether the statement must not
-// be offered the low-selectivity liveness index on utxo, which stale or
-// missing statistics can make look cheaper than the selective lookup beside
-// it and turn into a full live-row scan. That holds for an exact payment
-// lookup, a single stake-key lookup, and an asset filter whose holdings
-// drive the query through the UTxO primary key.
-func utxoOrderingDisqualifiesLivenessIndex(
+// utxoOrderingCrossJoin reports whether the statement fixes the loop order of
+// an exact-address page with CROSS JOIN, which keeps SQLite from reordering the
+// join to utxo ahead of the address index that serves the page order.
+func utxoOrderingCrossJoin(
 	dialect string,
 	query *models.UtxoWithOrderingQuery,
 ) bool {
-	if dialect != "sqlite" {
-		return false
-	}
-	if query.MatchAllAddresses && query.FilterByAsset {
-		return true
-	}
-	if len(query.AddressPatterns) != 1 {
-		return false
-	}
-	pattern := query.AddressPatterns[0]
-	if len(pattern.ExactAddress) == 0 {
-		return !query.MatchAllAddresses && len(pattern.PaymentPart) == 0 &&
-			len(pattern.DelegationPart) != 0
-	}
-	addr, err := lcommon.NewAddressFromBytes(pattern.ExactAddress)
-	return err == nil && addr.PaymentKeyHash() != lcommon.NewBlake2b224(nil)
+	return dialect == "sqlite" && len(query.IndexedExactAddress) > 0
 }
 
 func countUtxosOrderingStatement(
 	query *models.UtxoWithOrderingQuery,
-	disqualifyLivenessIndex bool,
+	crossJoin bool,
 ) (string, []any, error) {
-	from, predicate, args, err := utxoOrderingClauses(
-		query, disqualifyLivenessIndex,
-	)
+	from, predicate, args, err := utxoOrderingClauses(query, crossJoin)
 	if err != nil {
 		return "", nil, err
 	}
@@ -2450,13 +2256,9 @@ func (s *Store) GetUtxosByAddressWithOrdering(
 	if err != nil {
 		return nil, err
 	}
-	hint := utxoOrderingDisqualifiesLivenessIndex(s.dialect.Name(), query)
-	if len(query.IndexedExactAddress) > 0 && s.dialect.Name() == "sqlite" {
-		// Keep the liveness index from becoming the outer loop, which would
-		// visit every live UTxO to find one address's.
-		hint = true
-	}
-	from, predicate, args, err := utxoOrderingClauses(query, hint)
+	from, predicate, args, err := utxoOrderingClauses(
+		query, utxoOrderingCrossJoin(s.dialect.Name(), query),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("GetUtxosByAddressWithOrdering: %w", err)
 	}
@@ -2506,7 +2308,7 @@ func (s *Store) GetUtxosByAddressWithOrdering(
 // GetUtxosWithHistory returns the retained lifecycle of matching outputs,
 // rather than limiting the query to the live UTxO set. The transaction joins
 // are deliberately separate: tx_id identifies the producing transaction and
-// spent_at_tx_id the consuming one.
+// the spend row's spender_tx_id the consuming one.
 func (s *Store) GetUtxosWithHistory(
 	query *models.UtxoHistoryQuery,
 	txn types.Txn,
@@ -2536,14 +2338,6 @@ func (s *Store) GetUtxosWithHistory(
 	// index range in order and stop at the limit.
 	createdSlotExpr := `utxo.created_slot`
 	createdBlockIndexExpr := `utxo.created_block_index`
-	// Every live row shares deleted_slot = 0, but statistics can rate the
-	// liveness indexes selective; offered one with no address to narrow the
-	// set, SQLite would read the whole live set and sort it instead of
-	// walking the creation-position index.
-	deletedSlotColumn := "utxo.deleted_slot"
-	if query.MatchAllAddresses && s.dialect.Name() == "sqlite" {
-		deletedSlotColumn = "+utxo.deleted_slot"
-	}
 	var afterTxID any
 	predicate := "1 = 1"
 	args := []any{}
@@ -2572,9 +2366,9 @@ func (s *Store) GetUtxosWithHistory(
 	switch query.Status {
 	case models.UtxoHistoryStatusAll:
 	case models.UtxoHistoryStatusUnspent:
-		predicate += " AND " + deletedSlotColumn + " = 0"
+		predicate += " AND " + liveJoined
 	case models.UtxoHistoryStatusSpent:
-		predicate += " AND " + deletedSlotColumn + " > 0"
+		predicate += " AND s.slot IS NOT NULL"
 	}
 	if query.FilterByAsset {
 		if len(query.AssetPolicyID) == 0 {
@@ -2622,16 +2416,16 @@ func (s *Store) GetUtxosWithHistory(
 		args = append(args, *query.CreatedBefore)
 	}
 	if query.SpentAfter != nil || query.SpentBefore != nil {
-		// deleted_slot = 0 is the live sentinel and must not match an
-		// inclusive spent bound at slot zero.
-		predicate += " AND utxo.deleted_slot > 0"
+		// A live output has no spend row and must not match an inclusive
+		// spent bound at slot zero.
+		predicate += " AND s.utxo_id IS NOT NULL"
 	}
 	if query.SpentAfter != nil {
-		predicate += " AND utxo.deleted_slot >= ?"
+		predicate += " AND s.slot >= ?"
 		args = append(args, *query.SpentAfter)
 	}
 	if query.SpentBefore != nil {
-		predicate += " AND utxo.deleted_slot <= ?"
+		predicate += " AND s.slot <= ?"
 		args = append(args, *query.SpentBefore)
 	}
 	if query.After != nil {
@@ -2681,11 +2475,11 @@ SELECT ` + utxoRowColumns + `,
        ` + createdBlockIndexExpr + `,
        ` + appliedBlockHashSQL("created_transaction") + `,
        ` + appliedBlockHashSQL("spent_transaction") + `
-FROM utxo
+FROM utxo` + utxoSpendJoin + `
 LEFT JOIN applied_transaction AS created_transaction
     ON created_transaction.tx_id = utxo.tx_id
 LEFT JOIN applied_transaction AS spent_transaction
-    ON spent_transaction.tx_id = utxo.spent_at_tx_id
+    ON spent_transaction.tx_id = s.spender_tx_id
 WHERE ` + predicate + `
 ORDER BY ` + createdSlotExpr + ` ` + orderDirection + `,
          ` + createdBlockIndexExpr + ` ` + orderDirection + `,
@@ -2751,8 +2545,7 @@ func (s *Store) CountUtxosByAddressWithOrdering(
 		return 0, err
 	}
 	statement, args, err := countUtxosOrderingStatement(
-		query,
-		utxoOrderingDisqualifiesLivenessIndex(s.dialect.Name(), query),
+		query, utxoOrderingCrossJoin(s.dialect.Name(), query),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("CountUtxosByAddressWithOrdering: %w", err)
@@ -2784,7 +2577,7 @@ func (s *Store) GetControlledAmountByCredential(
 	return s.sumWideUint64(ctx, db, `
 SELECT `+s.wideSumExpr("amount")+`
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`,
+WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
 		credentialTag,
 		stakingKey,
 	)
@@ -2798,7 +2591,7 @@ func (s *Store) GetLiveUtxoLovelace(txn types.Txn) (uint64, error) {
 	return s.sumWideUint64(ctx, db, `-- name: GetLiveUtxoLovelace :one
 SELECT `+s.wideSumExpr("amount")+`
 FROM utxo
-WHERE deleted_slot = 0`)
+WHERE `+liveUtxo)
 }
 
 func (s *Store) GetUtxoPaymentScriptByCredential(
@@ -2869,19 +2662,19 @@ func (s *Store) GetScriptLockedSupply(txn types.Txn) (uint64, error) {
 	}
 	return sumUint64Rows(ctx, db, s.dialect.Rebind(`
 SELECT amount FROM utxo
-WHERE payment_script = TRUE AND deleted_slot = 0`))
+WHERE payment_script = TRUE AND `+liveUtxo))
 }
 
 func liveUtxosByAssetPolicyQuery() string {
 	return `-- name: GetLiveUtxosByAssetPolicy :many
 SELECT ` + utxoRowColumns + `
-FROM utxo
+FROM utxo` + utxoSpendJoin + `
 WHERE utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
       JOIN asset_holding h ON h.asset_id = i.id
       WHERE i.policy_id = ?
-        AND h.deleted_slot = 0
+        AND ` + liveUtxoOf("h.utxo_id") + `
   )
 ORDER BY utxo.id`
 }
@@ -2889,13 +2682,13 @@ ORDER BY utxo.id`
 func liveUtxosByAssetQuery() string {
 	return `-- name: GetLiveUtxosByAsset :many
 SELECT ` + utxoRowColumns + `
-FROM utxo
+FROM utxo` + utxoSpendJoin + `
 WHERE utxo.id IN (
       SELECT h.utxo_id
       FROM asset_identity i
       JOIN asset_holding h ON h.asset_id = i.id
       WHERE i.policy_id = ? AND i.name = ?
-        AND h.deleted_slot = 0
+        AND ` + liveUtxoOf("h.utxo_id") + `
   )
 ORDER BY utxo.id`
 }
@@ -3055,7 +2848,7 @@ func (s *Store) GetUtxosMissingAddress(
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-		`SELECT `+utxoRowColumns+` FROM utxo
+		`SELECT `+utxoRowColumns+` FROM utxo`+utxoSpendJoin+`
 WHERE utxo.id > ?
   AND NOT EXISTS (SELECT 1 FROM utxo_address WHERE utxo_address.utxo_id = utxo.id)
 ORDER BY utxo.id LIMIT ?`,
@@ -3136,7 +2929,8 @@ func iterateLiveUtxos(
 	}
 	rows, err := db.QueryContext(
 		ctx,
-		"SELECT "+utxoRowColumns+" FROM utxo WHERE deleted_slot = 0",
+		"SELECT "+utxoRowColumns+" FROM utxo"+utxoSpendJoin+
+			" WHERE "+liveJoined,
 	)
 	if err != nil {
 		return err
@@ -3163,7 +2957,7 @@ func iterateLiveUtxos(
 // after atSlot -- the predicate GetUtxosByRefsAsOf applies to a bounded ref
 // list, here applied to the whole table. See the
 // MetadataStore interface doc comment for why this has no indexed
-// shortcut, unlike IterateLiveUtxos' deleted_slot = 0 filter.
+// shortcut, unlike IterateLiveUtxos' live-row filter.
 func (s *Store) IterateUtxosAsOf(
 	atSlot uint64,
 	txn types.Txn,
@@ -3205,8 +2999,8 @@ func (s *Store) iterateUtxosAsOf(
 		return err
 	}
 	query := s.dialect.Rebind(
-		"SELECT " + utxoRowColumns + ` FROM utxo
-WHERE added_slot <= ? AND (deleted_slot = 0 OR deleted_slot > ?)`,
+		"SELECT " + utxoRowColumns + ` FROM utxo` + utxoSpendJoin + `
+WHERE added_slot <= ? AND ` + liveAtSlotJoined,
 	)
 	rows, err := db.QueryContext(ctx, query, sqlSlot, sqlSlot)
 	if err != nil {
@@ -3256,7 +3050,7 @@ func (s *Store) UtxoRefsAsOfAfterID(
 		ctx,
 		s.dialect.Rebind(`SELECT id, (SELECT p.hash FROM "transaction" AS p WHERE p.id = utxo.tx_id),
        output_idx FROM utxo
-WHERE id > ? AND added_slot <= ? AND (deleted_slot = 0 OR deleted_slot > ?)
+WHERE id > ? AND added_slot <= ? AND `+liveAtSlot+`
 ORDER BY id LIMIT ?`),
 		sqlAfterID,
 		sqlSlot,
@@ -3310,7 +3104,8 @@ func (s *Store) queryUtxos(
 	if err != nil {
 		return nil, err
 	}
-	query := "SELECT " + utxoRowColumns + " FROM utxo WHERE " + predicate
+	query := "SELECT " + utxoRowColumns + " FROM utxo" + utxoSpendJoin +
+		" WHERE " + predicate
 	if order != "" {
 		query += " ORDER BY " + order
 	}
@@ -3635,14 +3430,13 @@ func uintPointer(value sql.NullInt64) *uint {
 }
 
 // utxoInsertParams are the values of one utxo insert, in insertUtxoQuery's
-// placeholder order. TxID and SpentAtTxID are transaction row ids; a model
-// that names its producer or spender only by hash is resolved first, see
-// resolveUtxoIdentities.
+// placeholder order. TxID is a transaction row id; a model that names its
+// producer only by hash is resolved first, see resolveUtxoIdentities. A spent
+// model's spend is a utxo_spend row, see persistUtxoSpend.
 type utxoInsertParams struct {
 	TxID                    int64
 	OutputIdx               sql.NullInt64
 	CollateralReturnForTxID sql.NullInt64
-	SpentAtTxID             sql.NullInt64
 	PaymentKey              []byte
 	StakingKey              []byte
 	CredentialTag           int64
@@ -3650,7 +3444,10 @@ type utxoInsertParams struct {
 	Amount                  sql.NullString
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
-	DeletedSlot             sql.NullInt64
+	// BlockIndex is the producer's position in its block when the writer
+	// knows it, else 0.
+	BlockIndex int64
+	CborOffset []byte
 }
 
 // args returns the values in insertUtxoQuery's placeholder order.
@@ -3659,7 +3456,6 @@ func (p utxoInsertParams) args() []any {
 		p.TxID,
 		p.OutputIdx,
 		p.CollateralReturnForTxID,
-		p.SpentAtTxID,
 		p.PaymentKey,
 		p.StakingKey,
 		p.CredentialTag,
@@ -3667,10 +3463,32 @@ func (p utxoInsertParams) args() []any {
 		p.Amount,
 		p.PaymentScript,
 		p.AddedSlot,
-		p.DeletedSlot,
 		p.TxID,
 		p.AddedSlot,
 		p.TxID,
+		p.BlockIndex,
+		p.CborOffset,
+	}
+}
+
+// overlayArgs returns the values in overlayUtxoInsertValues' placeholder
+// order.
+func (p utxoInsertParams) overlayArgs() []any {
+	return []any{
+		p.TxID,
+		p.OutputIdx,
+		p.CollateralReturnForTxID,
+		p.PaymentKey,
+		p.StakingKey,
+		p.CredentialTag,
+		p.DatumHash,
+		p.Amount,
+		p.PaymentScript,
+		p.AddedSlot,
+		p.TxID,
+		p.AddedSlot,
+		p.TxID,
+		p.CborOffset,
 	}
 }
 
@@ -3684,9 +3502,9 @@ func createUtxoParams(
 	if err != nil {
 		return utxoInsertParams{}, err
 	}
-	deletedSlot, err := checkedInt64(utxo.DeletedSlot)
-	if err != nil {
-		return utxoInsertParams{}, err
+	var blockIndex int64
+	if utxo.BlockIndex != nil {
+		blockIndex = int64(*utxo.BlockIndex)
 	}
 	var producer uint
 	switch {
@@ -3703,17 +3521,12 @@ func createUtxoParams(
 	return utxoInsertParams{
 		TxID:                    int64(producer),
 		CollateralReturnForTxID: nullableUint(utxo.CollateralReturnForTxID),
-		SpentAtTxID:             nullableUint(utxo.SpentAtTxID),
 		PaymentKey:              utxo.PaymentKey,
 		StakingKey:              utxo.StakingKey,
 		CredentialTag:           int64(utxo.CredentialTag),
 		DatumHash:               utxo.DatumHash,
 		AddedSlot: sql.NullInt64{
 			Int64: addedSlot,
-			Valid: true,
-		},
-		DeletedSlot: sql.NullInt64{
-			Int64: deletedSlot,
 			Valid: true,
 		},
 		Amount: sql.NullString{
@@ -3728,6 +3541,8 @@ func createUtxoParams(
 			Bool:  utxo.PaymentScript,
 			Valid: true,
 		},
+		BlockIndex: blockIndex,
+		CborOffset: utxo.CborOffset,
 	}, nil
 }
 

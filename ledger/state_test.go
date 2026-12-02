@@ -11722,7 +11722,7 @@ func (f *sameSlotCompetitorFixture) inputInLiveSet(t *testing.T) bool {
 //
 // A rollback target that shares the applied tip's slot but carries a different
 // hash used to fall through to database.TruncateAfterSlot's slot-only UTxO
-// predicates (added_slot > slot, deleted_slot > slot). Nothing at the contested
+// predicates (added_slot > slot, spend slot > slot). Nothing at the contested
 // slot matched, so the UTxOs the abandoned block consumed stayed soft-deleted
 // with no row left to restore them, while the tip was reported as repaired.
 //
@@ -11735,7 +11735,7 @@ func (f *sameSlotCompetitorFixture) inputInLiveSet(t *testing.T) bool {
 //
 // This drives LedgerState.rollback, the entry point every recovery path uses,
 // and asserts live-set membership through the database.UtxoByRef lookup that
-// LedgerView.UtxoById delegates to, rather than querying deleted_slot directly.
+// LedgerView.UtxoById delegates to, rather than querying the spend rows directly.
 func TestRollbackSameSlotCompetitorRestoresConsumedUtxo(t *testing.T) {
 	t.Parallel()
 
