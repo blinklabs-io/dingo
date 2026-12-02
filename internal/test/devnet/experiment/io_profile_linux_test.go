@@ -226,7 +226,6 @@ func TestIOProfileResolutionPinsResolvedLifecycle(t *testing.T) {
 		},
 	}
 	for name, change := range changes {
-		name, change := name, change
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			candidate := profile
@@ -314,7 +313,6 @@ func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
 		"future-start allowance": func(g *IOProfileGenesis) { g.FutureOffsetNS++ },
 	}
 	for name, change := range changes {
-		name, change := name, change
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			candidate := profile
@@ -350,7 +348,6 @@ func TestIOProfileResolutionRejectsMalformedResolvedProfile(t *testing.T) {
 			profile["generator"].(map[string]any)["init_cooldown"] = -1
 		},
 	} {
-		name, mutate := name, mutate
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			profile, declared := ioProfileFixture(t)

@@ -148,12 +148,10 @@ func (s PlutusBudgetSummary) validate() error {
 		s.ProjectedTxFee == nil || *s.ProjectedTxFee == 0 {
 		return errors.New("reference Plutus budget summary is incomplete")
 	}
-	for _, factor := range s.LoopLimitingFactors {
-		if factor == "" {
-			return errors.New(
-				"reference Plutus budget summary has an empty limiting factor",
-			)
-		}
+	if slices.Contains(s.LoopLimitingFactors, "") {
+		return errors.New(
+			"reference Plutus budget summary has an empty limiting factor",
+		)
 	}
 	if !plutusBudgetRemainder(
 		s.BudgetPerTxInput,
