@@ -77,9 +77,10 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	var addedSlot sql.NullInt64
 	var drep []byte
 	var drepType sql.NullInt64
+	var expiration sql.NullInt64
 	accountErr := db.QueryRowContext(ctx, rewardLiveStakeAccountQuery,
 		ref.Tag, ref.Key,
-	).Scan(&reward, &pool, &active, &addedSlot, &drep, &drepType)
+	).Scan(&reward, &pool, &active, &addedSlot, &drep, &drepType, &expiration)
 	if accountErr != nil && !isNoRows(accountErr) {
 		return fmt.Errorf("query reward live stake account: %w", accountErr)
 	}
@@ -116,7 +117,7 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	var shares poolLiveStakeDeltas
 	if isNoRows(accountErr) && total == 0 {
 		if err := s.addShareChange(
-			ctx, db, ref, prior.share, liveStakeShare{}, &shares,
+			ctx, db, ref, prior.share, liveStakeShare{}, expirationOf(expiration), &shares,
 		); err != nil {
 			return err
 		}
@@ -134,7 +135,8 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	}
 	if err := s.addShareChange(
 		ctx, db, ref, prior.share,
-		newLiveStakeShare(registered, pool, utxoStake, rewardStake), &shares,
+		newLiveStakeShare(registered, pool, utxoStake, rewardStake),
+		expirationOf(expiration), &shares,
 	); err != nil {
 		return err
 	}

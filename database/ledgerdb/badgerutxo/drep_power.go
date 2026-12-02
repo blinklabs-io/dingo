@@ -51,6 +51,17 @@ import (
 // the credited epochs are chosen at read time from the round rows, which
 // keeps a round credit from touching every delegator.
 //
+// A CIP-0163 gate at epoch E leaves out the accounts whose expiration epoch
+// is nonzero and below E. Two more families split the totals of the accounts
+// with an expiration by that epoch, so a gated read subtracts the expired
+// part with a range read per DRep:
+//
+//	% <type:1> <len:1> <drep> <exp:8 BE>              power and count
+//	^ <epoch:8 BE> <type:1> <len:1> <drep> <exp:8 BE> unfolded outputs of epoch
+//
+// A contribution records the account's expiration, so the writers move an
+// account's part between those rows as they move it between DReps.
+//
 // drepPowerKey is set when the rows agree with their inputs. A store opened
 // without a stake key codec cannot maintain them and clears it.
 
@@ -91,20 +102,53 @@ func (d drepRef) key(tag byte) ([]byte, error) {
 func drepPowerRowKey(d drepRef) ([]byte, error) { return d.key(DRepPowerTag) }
 
 func drepPendingRowKey(epoch uint64, d drepRef) ([]byte, error) {
+	return drepPendingPrefix(DRepPendingTag, epoch, d)
+}
+
+func drepPendingPrefix(tag byte, epoch uint64, d drepRef) ([]byte, error) {
 	n, err := keyPartLen([]byte(d.drep))
 	if err != nil {
 		return nil, err
 	}
-	k := binary.BigEndian.AppendUint64([]byte{DRepPendingTag}, epoch)
+	k := binary.BigEndian.AppendUint64([]byte{tag}, epoch)
 	k = append(k, d.typ, n)
 	return append(k, d.drep...), nil
 }
 
-// contribution is what one account adds to its DRep's power.
+// expiringRef names a DRepExpiringTag row: a DRep and an expiration epoch.
+type expiringRef struct {
+	drep drepRef
+	exp  uint64
+}
+
+func drepExpiringRowKey(e expiringRef) ([]byte, error) {
+	k, err := e.drep.key(DRepExpiringTag)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(k, e.exp), nil
+}
+
+type expiringPendingKey struct {
+	epoch uint64
+	ref   expiringRef
+}
+
+func drepExpiringPendingRowKey(k expiringPendingKey) ([]byte, error) {
+	p, err := drepPendingPrefix(DRepExpiringPendingTag, k.epoch, k.ref.drep)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(p, k.ref.exp), nil
+}
+
+// contribution is what one account adds to its DRep's power. exp is the
+// account's CIP-0163 expiration epoch, zero when unset.
 type contribution struct {
 	drep   drepRef
 	utxo   uint64
 	reward uint64
+	exp    uint64
 }
 
 func (c contribution) total() uint64 { return c.utxo + c.reward }
@@ -117,17 +161,19 @@ func encodeContribution(c contribution) []byte {
 	b := []byte{c.drep.typ}
 	b = binary.BigEndian.AppendUint64(b, c.utxo)
 	b = binary.BigEndian.AppendUint64(b, c.reward)
+	b = binary.BigEndian.AppendUint64(b, c.exp)
 	return append(b, c.drep.drep...)
 }
 
 func decodeContribution(v []byte) (contribution, error) {
-	if len(v) < 17 {
+	if len(v) < 25 {
 		return contribution{}, errors.New("badgerutxo: malformed DRep contribution")
 	}
 	return contribution{
-		drep:   drepRef{typ: v[0], drep: string(v[17:])},
+		drep:   drepRef{typ: v[0], drep: string(v[25:])},
 		utxo:   binary.BigEndian.Uint64(v[1:]),
 		reward: binary.BigEndian.Uint64(v[9:]),
+		exp:    binary.BigEndian.Uint64(v[17:]),
 	}, nil
 }
 
@@ -168,16 +214,19 @@ type pendingKey struct {
 // the transaction reads them; the totals, which many accounts share, are
 // applied once when the transaction ends.
 type powerTx struct {
-	s       *Store
-	drep    bool
-	deltas  map[drepRef]*powerDelta
-	pending map[pendingKey]int64
+	s               *Store
+	drep            bool
+	deltas          map[drepRef]*powerDelta
+	pending         map[pendingKey]int64
+	expiring        map[expiringRef]*powerDelta
+	expiringPending map[expiringPendingKey]int64
 	// pool is set while the store keeps the pool stake rows, which pools and
 	// dirty are the transaction's changes to.
-	pool  bool
-	pools map[string]*poolDelta
-	dirty map[string]struct{}
-	seq   uint64
+	pool    bool
+	pools   map[string]*poolDelta
+	poolExp map[poolExpKey]*poolDelta
+	dirty   map[string]struct{}
+	seq     uint64
 }
 
 // powerTxns maps an open write transaction to its powerTx, so the writers of
@@ -215,14 +264,17 @@ func (s *Store) beginPower(txn *badger.Txn) (*powerTx, error) {
 		return nil, err
 	}
 	p := &powerTx{
-		s:       s,
-		drep:    drep,
-		deltas:  make(map[drepRef]*powerDelta),
-		pending: make(map[pendingKey]int64),
+		s:               s,
+		drep:            drep,
+		deltas:          make(map[drepRef]*powerDelta),
+		pending:         make(map[pendingKey]int64),
+		expiring:        make(map[expiringRef]*powerDelta),
+		expiringPending: make(map[expiringPendingKey]int64),
 	}
 	if pool {
 		p.pool = true
 		p.pools = make(map[string]*poolDelta)
+		p.poolExp = make(map[poolExpKey]*poolDelta)
 		p.dirty = make(map[string]struct{})
 		if p.seq, err = readJournalSeq(txn); err != nil {
 			return nil, err
@@ -231,7 +283,9 @@ func (s *Store) beginPower(txn *badger.Txn) (*powerTx, error) {
 	return p, nil
 }
 
-func (p *powerTx) add(d drepRef, power, count int64) {
+// add moves the totals of the DRep d, and of its expiration row exp when
+// that is nonzero.
+func (p *powerTx) add(d drepRef, exp uint64, power, count int64) {
 	e := p.deltas[d]
 	if e == nil {
 		e = &powerDelta{}
@@ -239,11 +293,26 @@ func (p *powerTx) add(d drepRef, power, count int64) {
 	}
 	e.power += power
 	e.count += count
+	if exp == 0 {
+		return
+	}
+	r := expiringRef{d, exp}
+	x := p.expiring[r]
+	if x == nil {
+		x = &powerDelta{}
+		p.expiring[r] = x
+	}
+	x.power += power
+	x.count += count
 }
 
-func (p *powerTx) addPending(epoch uint64, d drepRef, amount int64) {
-	if amount != 0 {
-		p.pending[pendingKey{epoch, d}] += amount
+func (p *powerTx) addPending(epoch uint64, d drepRef, exp uint64, amount int64) {
+	if amount == 0 {
+		return
+	}
+	p.pending[pendingKey{epoch, d}] += amount
+	if exp != 0 {
+		p.expiringPending[expiringPendingKey{epoch, expiringRef{d, exp}}] += amount
 	}
 }
 
@@ -319,7 +388,7 @@ func (p *powerTx) drepAccount(
 	}
 	delegates := r != nil && delegatesToDrep(*r)
 	if had && delegates && c.drep.typ == r.DrepType &&
-		c.drep.drep == string(r.Drep) {
+		c.drep.drep == string(r.Drep) && c.exp == r.ExpirationEpoch {
 		if c.reward == r.Reward {
 			return nil
 		}
@@ -331,7 +400,7 @@ func (p *powerTx) drepAccount(
 		if err != nil {
 			return err
 		}
-		p.add(c.drep, next-prev, 0)
+		p.add(c.drep, c.exp, next-prev, 0)
 		c.reward = r.Reward
 		return txn.Set(contribKey(tag, key), encodeContribution(c))
 	}
@@ -352,7 +421,7 @@ func (p *powerTx) drepAccount(
 	}
 	n := contribution{
 		drep: drepRef{typ: r.DrepType, drep: string(r.Drep)}, utxo: utxo,
-		reward: r.Reward,
+		reward: r.Reward, exp: r.ExpirationEpoch,
 	}
 	if err := p.settle(txn, tag, key, n, 1); err != nil {
 		return err
@@ -374,13 +443,13 @@ func (p *powerTx) settle(
 	if err != nil {
 		return err
 	}
-	p.add(c.drep, sign*total, sign)
+	p.add(c.drep, c.exp, sign*total, sign)
 	return eachCredentialOutput(txn, tag, key, func(epoch, amount uint64) error {
 		a, err := i64(amount)
 		if err != nil {
 			return err
 		}
-		p.addPending(epoch, c.drep, sign*a)
+		p.addPending(epoch, c.drep, c.exp, sign*a)
 		return nil
 	})
 }
@@ -411,7 +480,7 @@ func (p *powerTx) sum(txn *badger.Txn, sumKey []byte, next uint64) error {
 	if err != nil {
 		return err
 	}
-	p.add(c.drep, n-prev, 0)
+	p.add(c.drep, c.exp, n-prev, 0)
 	c.utxo = next
 	return txn.Set(contribKey(tag, cred), encodeContribution(c))
 }
@@ -459,7 +528,7 @@ func (p *powerTx) rewardOutput(
 	if err != nil {
 		return err
 	}
-	p.addPending(epoch, c.drep, n-o)
+	p.addPending(epoch, c.drep, c.exp, n-o)
 	return nil
 }
 
@@ -544,15 +613,91 @@ func (p *powerTx) finish(txn *badger.Txn) error {
 			return err
 		}
 	}
+	return p.finishExpiring(txn)
+}
+
+// finishExpiring writes the transaction's changes to the expiration rows.
+func (p *powerTx) finishExpiring(txn *badger.Txn) error {
+	for r, e := range p.expiring {
+		if e.power == 0 && e.count == 0 {
+			continue
+		}
+		k, err := drepExpiringRowKey(r)
+		if err != nil {
+			return err
+		}
+		var power, count uint64
+		if v, ok, err := getRow(txn, k); err != nil {
+			return err
+		} else if ok {
+			if power, count, err = decodePower(v); err != nil {
+				return err
+			}
+		}
+		np, nc := int64(power)+e.power, int64(count)+e.count //nolint:gosec // lovelace and counts fit int64
+		if np < 0 || nc < 0 || (nc == 0 && np != 0) {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x expiring at %d would hold %d lovelace for %d accounts",
+				r.drep.typ, r.drep.drep, r.exp, np, nc,
+			)
+		}
+		if nc == 0 {
+			if err := txn.Delete(k); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := txn.Set(k, encodePower(uint64(np), uint64(nc))); err != nil {
+			return err
+		}
+	}
+	for pk, delta := range p.expiringPending {
+		if delta == 0 {
+			continue
+		}
+		k, err := drepExpiringPendingRowKey(pk)
+		if err != nil {
+			return err
+		}
+		v, ok, err := getRow(txn, k)
+		if err != nil {
+			return err
+		}
+		var cur uint64
+		if ok {
+			if len(v) != 8 {
+				return errors.New("badgerutxo: malformed DRep expiring pending row")
+			}
+			cur = binary.BigEndian.Uint64(v)
+		}
+		next := int64(cur) + delta //nolint:gosec // lovelace fits int64
+		if next < 0 {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending outputs of epoch %d expiring at %d would go negative",
+				pk.ref.drep.typ, pk.ref.drep.drep, pk.epoch, pk.ref.exp,
+			)
+		}
+		if next == 0 {
+			if err := txn.Delete(k); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := txn.Set(k, binary.BigEndian.AppendUint64(nil, uint64(next))); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 // powerState is DRep power computed from the account, sum and reward output
 // rows alone.
 type powerState struct {
-	contribs map[string]contribution // by credKey
-	totals   map[drepRef]powerDelta
-	pending  map[pendingKey]uint64
+	contribs        map[string]contribution // by credKey
+	totals          map[drepRef]powerDelta
+	pending         map[pendingKey]uint64
+	expiring        map[expiringRef]powerDelta
+	expiringPending map[expiringPendingKey]uint64
 }
 
 // recomputePower derives every DRep power row from the rows it is derived
@@ -562,9 +707,11 @@ func (s *Store) recomputePower(
 	progress func(accounts int),
 ) (*powerState, error) {
 	st := &powerState{
-		contribs: make(map[string]contribution),
-		totals:   make(map[drepRef]powerDelta),
-		pending:  make(map[pendingKey]uint64),
+		contribs:        make(map[string]contribution),
+		totals:          make(map[drepRef]powerDelta),
+		pending:         make(map[pendingKey]uint64),
+		expiring:        make(map[expiringRef]powerDelta),
+		expiringPending: make(map[expiringPendingKey]uint64),
 	}
 	seen := 0
 	err := eachPrefix(txn, []byte{AccountTag}, func(k, v []byte) error {
@@ -584,7 +731,7 @@ func (s *Store) recomputePower(
 		}
 		c := contribution{
 			drep: drepRef{typ: r.DrepType, drep: string(r.Drep)}, utxo: utxo,
-			reward: r.Reward,
+			reward: r.Reward, exp: r.ExpirationEpoch,
 		}
 		total, err := i64(c.total())
 		if err != nil {
@@ -595,6 +742,12 @@ func (s *Store) recomputePower(
 		t.power += total
 		t.count++
 		st.totals[c.drep] = t
+		if c.exp != 0 {
+			e := st.expiring[expiringRef{c.drep, c.exp}]
+			e.power += total
+			e.count++
+			st.expiring[expiringRef{c.drep, c.exp}] = e
+		}
 		return nil
 	})
 	if err != nil {
@@ -614,6 +767,9 @@ func (s *Store) recomputePower(
 			return err
 		}
 		st.pending[pendingKey{ref.Epoch, c.drep}] += amount
+		if c.exp != 0 {
+			st.expiringPending[expiringPendingKey{ref.Epoch, expiringRef{c.drep, c.exp}}] += amount
+		}
 		return nil
 	})
 	return st, err
@@ -634,6 +790,8 @@ type DRepContribution struct {
 	Stake uint64
 	// Outputs are its unfolded reward outputs by epoch, credited or not.
 	Outputs []EpochAmount
+	// Expiration is the account's CIP-0163 expiration epoch, zero when unset.
+	Expiration uint64
 }
 
 // ViewDRepPower runs fn over the DRep power rows as one read transaction sees
@@ -670,13 +828,46 @@ func (v *DRepPowerView) Rounds() ([]uint64, error) {
 	return epochs, nil
 }
 
+// eachExpired calls fn with the value of every row under prefix, whose keys
+// end in an 8-byte expiration epoch, with an expiration below expiryEpoch.
+func (v *DRepPowerView) eachExpired(
+	prefix []byte,
+	expiryEpoch uint64,
+	fn func(val []byte) error,
+) error {
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	it := v.txn.NewIterator(opts)
+	defer it.Close()
+	for it.Rewind(); it.Valid(); it.Next() {
+		k := it.Item().Key()
+		if len(k) != len(prefix)+8 {
+			return errors.New("badgerutxo: malformed DRep expiring key")
+		}
+		if binary.BigEndian.Uint64(k[len(prefix):]) >= expiryEpoch {
+			return nil
+		}
+		val, err := it.Item().ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		if err := fn(val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Power returns the power and delegator count of the DRep of typ and
 // credential drep: the totals plus the unfolded outputs of the credited
-// rounds and of the extra epochs, which count as if credited.
+// rounds and of the extra epochs, which count as if credited. With
+// expiryEpoch nonzero it counts only the accounts the CIP-0163 gate at that
+// epoch leaves counted: those whose expiration is unset or not below it.
 func (v *DRepPowerView) Power(
 	typ uint8,
 	drep []byte,
 	extra []uint64,
+	expiryEpoch uint64,
 ) (power, count uint64, err error) {
 	d := drepRef{typ: typ, drep: string(drep)}
 	pk, err := drepPowerRowKey(d)
@@ -687,6 +878,27 @@ func (v *DRepPowerView) Power(
 		return 0, 0, err
 	} else if found {
 		if power, count, err = decodePower(val); err != nil {
+			return 0, 0, err
+		}
+	}
+	if expiryEpoch > 1 {
+		prefix, err := d.key(DRepExpiringTag)
+		if err != nil {
+			return 0, 0, err
+		}
+		err = v.eachExpired(prefix, expiryEpoch, func(val []byte) error {
+			p, c, err := decodePower(val)
+			if err != nil {
+				return err
+			}
+			if p > power || c > count {
+				return fmt.Errorf("badgerutxo: DRep %d/%x expired part exceeds its total", typ, drep)
+			}
+			power -= p
+			count -= c
+			return nil
+		})
+		if err != nil {
 			return 0, 0, err
 		}
 	}
@@ -715,6 +927,26 @@ func (v *DRepPowerView) Power(
 			return 0, 0, errors.New("badgerutxo: malformed DRep pending row")
 		}
 		amount := binary.BigEndian.Uint64(val)
+		if expiryEpoch > 1 {
+			prefix, err := drepPendingPrefix(DRepExpiringPendingTag, e, d)
+			if err != nil {
+				return 0, 0, err
+			}
+			err = v.eachExpired(prefix, expiryEpoch, func(val []byte) error {
+				if len(val) != 8 {
+					return errors.New("badgerutxo: malformed DRep expiring pending row")
+				}
+				expired := binary.BigEndian.Uint64(val)
+				if expired > amount {
+					return fmt.Errorf("badgerutxo: DRep %d/%x expired outputs exceed its total", typ, drep)
+				}
+				amount -= expired
+				return nil
+			})
+			if err != nil {
+				return 0, 0, err
+			}
+		}
 		if amount > math.MaxUint64-power {
 			return 0, 0, fmt.Errorf("badgerutxo: DRep %d/%x power overflow", typ, drep)
 		}
@@ -735,6 +967,7 @@ func (v *DRepPowerView) Contribution(
 	}
 	out := DRepContribution{
 		Type: c.drep.typ, DRep: []byte(c.drep.drep), Stake: c.total(),
+		Expiration: c.exp,
 	}
 	err = eachCredentialOutput(v.txn, tag, key, func(epoch, amount uint64) error {
 		out.Outputs = append(out.Outputs, EpochAmount{epoch, amount})
@@ -754,7 +987,7 @@ func (s *Store) DRepPower(
 ) (power, count uint64, ok bool, err error) {
 	ok, err = s.ViewDRepPower(func(v *DRepPowerView) error {
 		var err error
-		power, count, err = v.Power(typ, drep, nil)
+		power, count, err = v.Power(typ, drep, nil, 0)
 		return err
 	})
 	return power, count, ok, err
@@ -772,9 +1005,16 @@ func (s *Store) invalidateDRepPower() error {
 	}); err != nil {
 		return err
 	}
-	return s.db.DropPrefix(
-		[]byte{DRepPowerTag}, []byte{DRepContribTag}, []byte{DRepPendingTag},
-	)
+	return s.db.DropPrefix(drepPowerPrefixes...)
+}
+
+// drepPowerPrefixes are the families derived from the DRep power inputs.
+var drepPowerPrefixes = [][]byte{
+	{DRepPowerTag},
+	{DRepContribTag},
+	{DRepPendingTag},
+	{DRepExpiringTag},
+	{DRepExpiringPendingTag},
 }
 
 // EnsureDRepPower builds the DRep power rows from the accounts, stake sums
@@ -794,9 +1034,7 @@ func (s *Store) EnsureDRepPower() error {
 	if err != nil || !loaded {
 		return err
 	}
-	if err := s.db.DropPrefix(
-		[]byte{DRepPowerTag}, []byte{DRepContribTag}, []byte{DRepPendingTag},
-	); err != nil {
+	if err := s.db.DropPrefix(drepPowerPrefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop DRep power rows: %w", err)
 	}
 	wb := s.newWriteBatch()
@@ -836,6 +1074,24 @@ func (s *Store) EnsureDRepPower() error {
 				return err
 			}
 		}
+		for r, t := range st.expiring {
+			k, err := drepExpiringRowKey(r)
+			if err != nil {
+				return err
+			}
+			if err := wb.Set(k, encodePower(uint64(t.power), uint64(t.count))); err != nil { //nolint:gosec // lovelace and counts are not negative
+				return err
+			}
+		}
+		for pk, amount := range st.expiringPending {
+			k, err := drepExpiringPendingRowKey(pk)
+			if err != nil {
+				return err
+			}
+			if err := wb.Set(k, binary.BigEndian.AppendUint64(nil, amount)); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -845,6 +1101,9 @@ func (s *Store) EnsureDRepPower() error {
 		return fmt.Errorf("badgerutxo: build DRep power rows: %w", err)
 	}
 	if err := s.update(func(txn *badger.Txn) error {
+		if err := txn.Delete(legacyDRepPowerKey); err != nil {
+			return err
+		}
 		return txn.Set(drepPowerKey, loadedMarker)
 	}); err != nil {
 		return err

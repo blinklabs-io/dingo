@@ -107,10 +107,10 @@ func TestReadAccountPowersChunksMatchSingleRead(t *testing.T) {
 		}))
 	}
 	ctx := context.Background()
-	whole, err := store.drepPower().readAccountPowers(ctx, store.writeDB, refs)
+	whole, _, err := store.drepPower().readAccountPowers(ctx, store.writeDB, refs)
 	require.NoError(t, err)
 	require.Len(t, whole, 5)
-	chunked, err := drepPowerOps{
+	chunked, _, err := drepPowerOps{
 		dialect: smallLimitDialect{Dialect: store.dialect, limit: 3},
 	}.readAccountPowers(ctx, store.writeDB, refs)
 	require.NoError(t, err)

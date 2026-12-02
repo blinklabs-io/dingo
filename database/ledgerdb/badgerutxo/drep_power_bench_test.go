@@ -54,7 +54,8 @@ func benchOutput(cred, n int, amount uint32) badgerutxo.Output {
 }
 
 // benchStore holds delegators accounts, each with one output, spread over 64
-// DReps. With power it keeps the maintained rows.
+// DReps, the i-th with CIP-0163 expiration epoch i/64%16. With power it keeps the
+// maintained rows.
 func benchStore(b *testing.B, delegators int, power bool) *badgerutxo.Store {
 	b.Helper()
 	opts := []badgerutxo.Option{badgerutxo.WithAggregator(benchAgg)}
@@ -78,7 +79,7 @@ func benchStore(b *testing.B, delegators int, power bool) *badgerutxo.Store {
 		for i := range delegators {
 			err := put(badgerutxo.AccountRow{
 				Key: benchCred(i), Active: true, Reward: 5,
-				Drep: []byte{byte(i % 64), 1},
+				Drep: []byte{byte(i % 64), 1}, ExpirationEpoch: uint64(i / 64 % 16),
 			})
 			if err != nil {
 				return err
@@ -98,10 +99,63 @@ func benchRefGen(i int, gen uint32) badgerutxo.Ref {
 }
 
 // BenchmarkDRepPowerBoundaryRead compares the maintained read of every DRep's
-// power with summing each delegator's stake and reward.
+// power with summing each delegator's stake and reward, ungated and with the
+// CIP-0163 gate at epoch 8, which leaves out the accounts expiring at 1 to 7.
 func BenchmarkDRepPowerBoundaryRead(b *testing.B) {
+	const gate = 8
 	for _, n := range []int{10_000, 100_000} {
 		s := benchStore(b, n, true)
+		for d := range 64 {
+			drep := []byte{byte(d), 1}
+			var want uint64
+			require.NoError(b, s.AccountsByDrep(0, drep, func(r badgerutxo.AccountRow) error {
+				if r.ExpirationEpoch != 0 && r.ExpirationEpoch < gate {
+					return nil
+				}
+				sum, err := s.Sum(benchCodec.Key(0, r.Key))
+				want += sum + r.Reward
+				return err
+			}))
+			_, err := s.ViewDRepPower(func(v *badgerutxo.DRepPowerView) error {
+				got, _, err := v.Power(0, drep, nil, gate)
+				require.Equal(b, want, got, "DRep %d", d)
+				return err
+			})
+			require.NoError(b, err)
+		}
+		b.Run(fmt.Sprintf("maintained-gated/%d", n), func(b *testing.B) {
+			for b.Loop() {
+				ok, err := s.ViewDRepPower(func(v *badgerutxo.DRepPowerView) error {
+					for d := range 64 {
+						if _, _, err := v.Power(0, []byte{byte(d), 1}, nil, gate); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				if err != nil || !ok {
+					b.Fatal(err, ok)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("sum-gated/%d", n), func(b *testing.B) {
+			for b.Loop() {
+				for d := range 64 {
+					var total uint64
+					err := s.AccountsByDrep(0, []byte{byte(d), 1}, func(r badgerutxo.AccountRow) error {
+						if r.ExpirationEpoch != 0 && r.ExpirationEpoch < gate {
+							return nil
+						}
+						sum, err := s.Sum(benchCodec.Key(0, r.Key))
+						total += sum + r.Reward
+						return err
+					})
+					if err != nil || total == 0 {
+						b.Fatal(err, total)
+					}
+				}
+			}
+		})
 		b.Run(fmt.Sprintf("maintained/%d", n), func(b *testing.B) {
 			for b.Loop() {
 				for d := range 64 {

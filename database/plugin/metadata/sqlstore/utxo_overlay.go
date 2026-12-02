@@ -1217,7 +1217,8 @@ const (
 // replay removed or moved to a new id are deleted, rows under a new id are
 // inserted with it, and rows that keep their id are updated in place. Each
 // credential's pool_live_stake share moves from its stored row to its written
-// one. It returns the highest id it inserted, or zero when none.
+// one; its caller's trackDRepPower bracket moves the pool_expiring_stake
+// part. It returns the highest id it inserted, or zero when none.
 func (s *Store) writeStakeRowStates(
 	ctx context.Context,
 	db queryer,
@@ -1241,7 +1242,7 @@ func (s *Store) writeStakeRowStates(
 		}
 		if st.id == 0 {
 			if err := s.addShareChange(
-				ctx, db, st.ref, st.dbShare, liveStakeShare{}, &shares,
+				ctx, db, st.ref, st.dbShare, liveStakeShare{}, 0, &shares,
 			); err != nil {
 				return 0, err
 			}
@@ -1260,7 +1261,7 @@ func (s *Store) writeStakeRowStates(
 			)
 		}
 		if err := s.addShareChange(
-			ctx, db, st.ref, st.dbShare, next, &shares,
+			ctx, db, st.ref, st.dbShare, next, 0, &shares,
 		); err != nil {
 			return 0, err
 		}

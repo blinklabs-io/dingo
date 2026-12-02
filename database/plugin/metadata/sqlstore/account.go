@@ -29,6 +29,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -583,30 +584,42 @@ func (s *Store) RenewAccountExpirations(
 	if err != nil {
 		return err
 	}
-	chunkSize := (s.dialect.ParameterLimit() - 1) / 2
-	for start := 0; start < len(refs); start += chunkSize {
-		end := min(start+chunkSize, len(refs))
-		predicates := make([]string, 0, end-start)
-		args := make([]any, 0, 1+(end-start)*2)
-		args = append(args, expiration)
-		for _, ref := range refs[start:end] {
-			predicates = append(
-				predicates,
-				"(credential_tag = ? AND staking_key = ?)",
-			)
-			args = append(args, ref.Tag, ref.Key)
+	// The expiration keys an account's drep_expiring_power and
+	// pool_expiring_stake contributions, and it decides whether a gated
+	// stake capture counts the credential, so the capture reads it again.
+	return s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+		dirty := stakeDirtyBatch{}
+		for _, ref := range refs {
+			dirty.add(ref)
 		}
-		query := "UPDATE account SET expiration_epoch = ? WHERE " +
-			strings.Join(predicates, " OR ")
-		if _, err := db.ExecContext(
-			ctx,
-			s.dialect.Rebind(query),
-			args...,
-		); err != nil {
+		if err := s.drepPower().flushStakeDirty(ctx, db, dirty); err != nil {
 			return err
 		}
-	}
-	return nil
+		chunkSize := (s.dialect.ParameterLimit() - 1) / 2
+		for start := 0; start < len(refs); start += chunkSize {
+			end := min(start+chunkSize, len(refs))
+			predicates := make([]string, 0, end-start)
+			args := make([]any, 0, 1+(end-start)*2)
+			args = append(args, expiration)
+			for _, ref := range refs[start:end] {
+				predicates = append(
+					predicates,
+					"(credential_tag = ? AND staking_key = ?)",
+				)
+				args = append(args, ref.Tag, ref.Key)
+			}
+			query := "UPDATE account SET expiration_epoch = ? WHERE " +
+				strings.Join(predicates, " OR ")
+			if _, err := db.ExecContext(
+				ctx,
+				s.dialect.Rebind(query),
+				args...,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) StampAllActiveAccountExpirations(
@@ -623,10 +636,14 @@ func (s *Store) StampAllActiveAccountExpirations(
 		func(db queryer, ctx context.Context) error {
 			if _, err := db.ExecContext(ctx, `
 INSERT INTO account_inactivity_activation (credential_tag, staking_key)
-SELECT credential_tag, staking_key
-FROM account
-WHERE active = TRUE
-ON CONFLICT (credential_tag, staking_key) DO NOTHING`); err != nil {
+SELECT a.credential_tag, a.staking_key
+FROM account a
+WHERE a.active = TRUE
+  AND NOT EXISTS (
+      SELECT 1 FROM account_inactivity_activation x
+      WHERE x.credential_tag = a.credential_tag
+        AND x.staking_key = a.staking_key
+  )`); err != nil {
 				return err
 			}
 			result, err := db.ExecContext(ctx, `
@@ -637,10 +654,29 @@ UPDATE account SET expiration_epoch = ? WHERE active = TRUE`,
 				return err
 			}
 			affected, err = result.RowsAffected()
-			return err
+			if err != nil {
+				return err
+			}
+			return s.expirationsRewritten(ctx, db)
 		},
 	)
 	return affected, err
+}
+
+// expirationsRewritten follows a write of expiration_epoch to an unbounded
+// set of accounts: the tables split by expiration are recomputed, and the
+// next stake capture reads every credential, since the accounts whose gated
+// stake input changed are not recorded.
+func (s *Store) expirationsRewritten(ctx context.Context, db queryer) error {
+	if err := s.drepPower().rebuildDRepExpiring(ctx, db); err != nil {
+		return err
+	}
+	if err := migrations.RebuildPoolExpiringStake(
+		ctx, db, s.dialect.Rebind,
+	); err != nil && !missingTable(err) {
+		return err
+	}
+	return invalidateRewardStakeCapture(ctx, db)
 }
 
 func (s *Store) AccountInactivityActivationMembership(
@@ -739,11 +775,13 @@ WHERE EXISTS (
 )`); err != nil {
 				return err
 			}
-			_, err = db.ExecContext(
+			if _, err := db.ExecContext(
 				ctx,
 				"DELETE FROM account_inactivity_activation",
-			)
-			return err
+			); err != nil {
+				return err
+			}
+			return s.expirationsRewritten(ctx, db)
 		},
 	)
 	return ret, err
@@ -990,7 +1028,16 @@ WHERE pool_key_hash = ?`,
 				)
 			}
 			// No reward_live_stake row delegates to the pool any more, so its
-			// pool_live_stake sums are all zero.
+			// pool_live_stake and pool_expiring_stake sums are all zero.
+			if _, err := db.ExecContext(ctx,
+				`DELETE FROM pool_expiring_stake WHERE pool_key_hash = ?`,
+				poolKeyHash,
+			); err != nil && !missingTable(err) {
+				return fmt.Errorf(
+					"clear pool expiring stake of retired pool: %w",
+					err,
+				)
+			}
 			if _, err := db.ExecContext(ctx,
 				`DELETE FROM pool_live_stake WHERE pool_key_hash = ?`,
 				poolKeyHash,
@@ -2071,6 +2118,7 @@ func (s *Store) addAccountRewardCreditBatch(
 		addedSlot sql.NullInt64
 		drep      drepPowerKey
 		counts    bool
+		exp       int64
 	}
 	accounts := make(map[string]accountRow, len(order))
 	keysByTag := make(map[uint8][]any)
@@ -2080,7 +2128,8 @@ func (s *Store) addAccountRewardCreditBatch(
 	}
 	for tag, keys := range keysByTag {
 		accountRows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT id, staking_key, reward, pool, added_slot, drep, drep_type FROM account
+SELECT id, staking_key, reward, pool, added_slot, drep, drep_type, expiration_epoch
+FROM account
 WHERE credential_tag = ? AND active = TRUE
   AND staking_key IN (`+bindPlaceholders(len(keys))+`)`),
 			append([]any{tag}, keys...)...,
@@ -2096,8 +2145,10 @@ WHERE credential_tag = ? AND active = TRUE
 			var addedSlot sql.NullInt64
 			var drep []byte
 			var drepType sql.NullInt64
+			var expiration sql.NullInt64
 			if err := accountRows.Scan(
 				&id, &key, &reward, &pool, &addedSlot, &drep, &drepType,
+				&expiration,
 			); err != nil {
 				_ = accountRows.Close()
 				return fmt.Errorf("scan credited account: %w", err)
@@ -2110,9 +2161,10 @@ WHERE credential_tag = ? AND active = TRUE
 			mapKey := models.NewStakeCredentialRef(tag, key).MapKey()
 			row := accountRow{
 				id: id, reward: current, pool: pool, addedSlot: addedSlot,
+				exp: expirationOf(expiration),
 			}
 			row.drep, row.counts = drepPowerKeyOf(
-				sql.NullBool{Bool: true, Valid: true}, drepType, drep,
+				sql.NullBool{Bool: true, Valid: true}, drepType, drep, expiration,
 			)
 			accounts[mapKey] = row
 		}
@@ -2180,6 +2232,7 @@ ON CONFLICT (
 			credited:  entry.amount,
 			drep:      account.drep,
 			counts:    account.counts,
+			exp:       account.exp,
 		})
 	}
 	return s.applyRewardCreditUpdates(ctx, db, txn, updates)

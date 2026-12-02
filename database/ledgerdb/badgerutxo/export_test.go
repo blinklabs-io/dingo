@@ -437,17 +437,64 @@ func (s *Store) auditPoolStake(txn *badger.Txn) error {
 	if err != nil {
 		return err
 	}
-	if len(got) != len(want) {
+	if len(got) != len(want.pools) {
 		return fmt.Errorf(
 			"badgerutxo: %d pool stake rows kept, %d recomputed",
-			len(got), len(want),
+			len(got), len(want.pools),
 		)
 	}
-	for pool, w := range want {
+	for pool, w := range want.pools {
 		if g, ok := got[pool]; !ok || g != w {
 			return fmt.Errorf(
 				"badgerutxo: pool %x holds %+v, recomputed %+v", pool, g, w,
 			)
+		}
+	}
+	gotExp := map[poolExpKey]poolDelta{}
+	err = eachPrefix(txn, []byte{PoolExpiringTag}, func(k, v []byte) error {
+		if len(k) < 10 || int(k[1]) != len(k)-10 {
+			return errors.New("badgerutxo: malformed pool expiring key")
+		}
+		stake, delegators, funded, err := decodePoolStake(v)
+		gotExp[poolExpKey{string(k[2 : len(k)-8]), binary.BigEndian.Uint64(k[len(k)-8:])}] = poolDelta{ //nolint:gosec // lovelace and counts fit int64
+			int64(stake), int64(delegators), int64(funded), //nolint:gosec // lovelace and counts fit int64
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotExp) != len(want.expiring) {
+		return fmt.Errorf(
+			"badgerutxo: %d pool expiring rows kept, %d recomputed",
+			len(gotExp), len(want.expiring),
+		)
+	}
+	for k, w := range want.expiring {
+		if g, ok := gotExp[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: pool %x expiring at %d holds %+v, recomputed %+v",
+				k.pool, k.exp, g, w,
+			)
+		}
+	}
+	gotIndex := map[string]struct{}{}
+	err = eachPrefix(txn, []byte{AccountExpiryTag}, func(k, _ []byte) error {
+		gotIndex[string(k)] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotIndex) != len(want.index) {
+		return fmt.Errorf(
+			"badgerutxo: %d account expiry keys kept, %d recomputed",
+			len(gotIndex), len(want.index),
+		)
+	}
+	for k := range want.index {
+		if _, ok := gotIndex[k]; !ok {
+			return fmt.Errorf("badgerutxo: account expiry key %x missing", k)
 		}
 	}
 	return nil
@@ -554,6 +601,70 @@ func (s *Store) auditPower(txn *badger.Txn) error {
 			return fmt.Errorf(
 				"badgerutxo: DRep %d/%x pending of epoch %d holds %d, recomputed %d",
 				k.drep.typ, k.drep.drep, k.epoch, g, w,
+			)
+		}
+	}
+	return auditExpiringPower(txn, want)
+}
+
+// auditExpiringPower fails when the expiration rows differ from want.
+func auditExpiringPower(txn *badger.Txn, want *powerState) error {
+	gotExpiring := make(map[expiringRef]powerDelta)
+	err := eachPrefix(txn, []byte{DRepExpiringTag}, func(k, v []byte) error {
+		if len(k) < 11 {
+			return errors.New("badgerutxo: malformed DRep expiring key")
+		}
+		d, err := decodeDRepRef(k[1], k[2:len(k)-8])
+		if err != nil {
+			return err
+		}
+		power, count, err := decodePower(v)
+		gotExpiring[expiringRef{d, binary.BigEndian.Uint64(k[len(k)-8:])}] = powerDelta{int64(power), int64(count)} //nolint:gosec // lovelace and counts fit int64
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotExpiring) != len(want.expiring) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep expiring rows kept, %d recomputed",
+			len(gotExpiring), len(want.expiring),
+		)
+	}
+	for r, w := range want.expiring {
+		if g, ok := gotExpiring[r]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x expiring at %d holds %+v, recomputed %+v",
+				r.drep.typ, r.drep.drep, r.exp, g, w,
+			)
+		}
+	}
+	gotPending := make(map[expiringPendingKey]uint64)
+	err = eachPrefix(txn, []byte{DRepExpiringPendingTag}, func(k, v []byte) error {
+		if len(k) < 19 || len(v) != 8 {
+			return errors.New("badgerutxo: malformed DRep expiring pending row")
+		}
+		d, err := decodeDRepRef(k[9], k[10:len(k)-8])
+		gotPending[expiringPendingKey{
+			binary.BigEndian.Uint64(k[1:]),
+			expiringRef{d, binary.BigEndian.Uint64(k[len(k)-8:])},
+		}] = binary.BigEndian.Uint64(v)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotPending) != len(want.expiringPending) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep expiring pending rows kept, %d recomputed",
+			len(gotPending), len(want.expiringPending),
+		)
+	}
+	for k, w := range want.expiringPending {
+		if g, ok := gotPending[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending of epoch %d expiring at %d holds %d, recomputed %d",
+				k.ref.drep.typ, k.ref.drep.drep, k.epoch, k.ref.exp, g, w,
 			)
 		}
 	}

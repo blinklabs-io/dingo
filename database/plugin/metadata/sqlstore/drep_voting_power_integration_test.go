@@ -35,3 +35,19 @@ func TestPostgresDRepPendingCreditMaintained(t *testing.T) {
 func TestMySQLDRepPendingCreditMaintained(t *testing.T) {
 	testDRepPendingCreditScenario(t, newAssetIntegrationStore(t, "mysql"))
 }
+
+func TestPostgresGatedDRepVotingPowerMatchesTheDelegatorScan(t *testing.T) {
+	testGatedDRepVotingPowerScenario(t, newAssetIntegrationStore(t, "postgres"), 2)
+}
+
+func TestMySQLGatedDRepVotingPowerMatchesTheDelegatorScan(t *testing.T) {
+	testGatedDRepVotingPowerScenario(t, newAssetIntegrationStore(t, "mysql"), 3)
+}
+
+func TestPostgresGatedPoolCaptureMatchesTheScan(t *testing.T) {
+	testGatedPoolCaptureScenario(t, newAssetIntegrationStore(t, "postgres"), 2)
+}
+
+func TestMySQLGatedPoolCaptureMatchesTheScan(t *testing.T) {
+	testGatedPoolCaptureScenario(t, newAssetIntegrationStore(t, "mysql"), 3)
+}

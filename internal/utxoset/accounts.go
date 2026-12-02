@@ -373,11 +373,12 @@ func (d drepPowerView) Power(
 	typ uint64,
 	drep []byte,
 	extra []uint64,
+	expiryEpoch uint64,
 ) (power, count uint64, err error) {
 	if typ > 0xff {
 		return 0, 0, nil
 	}
-	return d.v.Power(uint8(typ), drep, extra)
+	return d.v.Power(uint8(typ), drep, extra, expiryEpoch)
 }
 
 func (d drepPowerView) Contribution(
@@ -388,7 +389,10 @@ func (d drepPowerView) Contribution(
 	if err != nil || !ok {
 		return ledger.DRepContribution{}, false, err
 	}
-	out := ledger.DRepContribution{Type: uint64(c.Type), DRep: c.DRep, Stake: c.Stake}
+	out := ledger.DRepContribution{
+		Type: uint64(c.Type), DRep: c.DRep, Stake: c.Stake,
+		Expiration: c.Expiration,
+	}
 	for _, o := range c.Outputs {
 		out.Outputs = append(out.Outputs, ledger.EpochAmount{Epoch: o.Epoch, Amount: o.Amount})
 	}

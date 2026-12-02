@@ -95,7 +95,7 @@ VALUES (?, 0, ?, 0, TRUE, 0, '2')`), stakingKey, drepKey)
 	require.NoError(t, err)
 	require.Equal(t, uint64(25), after[historicalRewardKey{tag: 0, key: string(stakingKey)}])
 
-	byCredential, _, err := store.pendingDRepCredits(
+	byCredential, _, err := store.pendingDRepCreditJoin(
 		context.Background(), store.writeDB, 0, "drep", []any{drepKey},
 	)
 	require.NoError(t, err)

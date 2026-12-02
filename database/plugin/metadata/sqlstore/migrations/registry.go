@@ -125,6 +125,8 @@ const (
 	drepVotingPowerSchemaRelease                        = "drep-voting-power"
 	drepPendingTotalsSchemaRelease                      = "drep-pending-credit"
 	poolLiveStakeFundedSchemaRelease                    = "pool-live-stake-funded"
+	drepExpiringPowerSchemaRelease                      = "drep-expiring-power"
+	poolExpiringStakeSchemaRelease                      = "pool-expiring-stake"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -678,6 +680,14 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = poolLiveStakeFundedBackfill
 			migration.BatchSize = poolLiveStakeBatchPools
+		}
+		if version.Name == drepExpiringPowerSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepExpiringPowerBackfill(dialect)
+		}
+		if version.Name == poolExpiringStakeSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolExpiringStakeBackfill
 		}
 		ret = append(ret, migration)
 	}

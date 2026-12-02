@@ -41,7 +41,7 @@ import (
 // QueryRowContext call is exactly what a cached *sql.Stmt (already
 // dialect-translated at prepare time, see prepareHotStatements) reproduces.
 const rewardLiveStakeAccountQuery = `-- name: GetRewardLiveStakeAccount :one
-SELECT reward, pool, active, added_slot, drep, drep_type
+SELECT reward, pool, active, added_slot, drep, drep_type, expiration_epoch
 FROM account
 WHERE credential_tag = ? AND staking_key = ?`
 
@@ -427,7 +427,7 @@ func (s *Store) applyRewardLiveStakeAggregateWithPrior(
 		ctx, db, rewardLiveStakeAccountQuery, ref.Tag, ref.Key,
 	).Scan(
 		&account.reward, &account.pool, &account.active, &account.addedSlot,
-		&account.drep, &account.drepType,
+		&account.drep, &account.drepType, &account.expiration,
 	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("query reward live stake account: %w", err)
@@ -470,7 +470,7 @@ func (s *Store) applyRewardLiveStakeAggregateWithPrior(
 	}
 	var deltas poolLiveStakeDeltas
 	if err := s.addShareChange(
-		ctx, db, ref, prior.share, next, &deltas,
+		ctx, db, ref, prior.share, next, expirationOf(account.expiration), &deltas,
 	); err != nil {
 		return err
 	}
@@ -523,7 +523,9 @@ func (s *Store) applyLiveStakeDRepPower(
 	keep bool,
 ) error {
 	collector := collectorOf(ctx)
-	key, ok := drepPowerKeyOf(account.active, account.drepType, account.drep)
+	key, ok := drepPowerKeyOf(
+		account.active, account.drepType, account.drep, account.expiration,
+	)
 	if !ok {
 		return nil
 	}
@@ -562,6 +564,8 @@ type liveStakeAccount struct {
 	addedSlot sql.NullInt64
 	drep      []byte
 	drepType  sql.NullInt64
+	// expiration is the account's CIP-0163 expiration_epoch.
+	expiration sql.NullInt64
 }
 
 // liveStakeRowContent is the content of one credential's reward_live_stake
