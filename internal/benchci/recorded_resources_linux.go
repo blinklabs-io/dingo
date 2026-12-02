@@ -100,16 +100,18 @@ type NodeResources struct {
 // ResourceRecording describes resource arithmetic, not full-suite acceptance.
 // The complete declared plan and all boundary intervals remain attached.
 type ResourceRecording struct {
-	ClusterPublicationDistributions []ClusterPublicationDistribution `json:"cluster_publication_distributions"`
-	ClusterPublications             []ClusterPublicationPropagation  `json:"cluster_publications"`
-	Plan                            json.RawMessage                  `json:"plan"`
-	Window                          MeasurementWindow                `json:"window"`
-	UTCWindow                       UTCWindow                        `json:"utc_window"`
-	Nodes                           []NodeResources                  `json:"nodes"`
-	Collector                       *NodeResources                   `json:"collector"`
-	HostClock                       *HostClockModel                  `json:"host_clock"`
-	HostWindow                      *HostWindow                      `json:"host_window"`
-	HostClockUnavailable            string                           `json:"host_clock_unavailable"`
+	ClusterFirstReceptionDistributions []FirstReceptionDistribution     `json:"cluster_first_reception_distributions"`
+	ClusterFirstReceptions             []ClusterFirstReception          `json:"cluster_first_receptions"`
+	ClusterPublicationDistributions    []ClusterPublicationDistribution `json:"cluster_publication_distributions"`
+	ClusterPublications                []ClusterPublicationPropagation  `json:"cluster_publications"`
+	Plan                               json.RawMessage                  `json:"plan"`
+	Window                             MeasurementWindow                `json:"window"`
+	UTCWindow                          UTCWindow                        `json:"utc_window"`
+	Nodes                              []NodeResources                  `json:"nodes"`
+	Collector                          *NodeResources                   `json:"collector"`
+	HostClock                          *HostClockModel                  `json:"host_clock"`
+	HostWindow                         *HostWindow                      `json:"host_window"`
+	HostClockUnavailable               string                           `json:"host_clock_unavailable"`
 }
 
 // WriteResourceRecording verifies a completed trial before writing its resource,
@@ -1151,6 +1153,21 @@ func ReadResourceRecording(directory string) (*ResourceRecording, error) {
 		}
 		publicationGenerations[node.Name] = capture.plan.Process.Generation
 	}
+	clusterReceptions, err := ReduceClusterFirstReceptions(
+		result.Nodes,
+		publicationGenerations,
+	)
+	if err != nil {
+		return nil, err
+	}
+	result.ClusterFirstReceptions = clusterReceptions
+	clusterReceptionDistributions, err := ReduceClusterFirstReceptionDistributions(
+		clusterReceptions,
+	)
+	if err != nil {
+		return nil, err
+	}
+	result.ClusterFirstReceptionDistributions = clusterReceptionDistributions
 	cluster, err := ReduceClusterPublications(
 		result.Nodes,
 		publicationGenerations,

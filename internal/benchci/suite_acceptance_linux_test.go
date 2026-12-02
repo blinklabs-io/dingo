@@ -654,7 +654,9 @@ func TestSuiteDuplicateNegativeSourcesAreNotIndependentControls(t *testing.T) {
 	}
 }
 
-func TestSuiteDistributionCoverageExcludesAuxiliaryNodes(t *testing.T) {
+func TestSuiteDistributionCoverageUsesClusterReceptionAndExcludesAuxiliaryNodes(
+	t *testing.T,
+) {
 	node := func(eligible bool) any {
 		return map[string]any{
 			"eligible": eligible,
@@ -696,9 +698,26 @@ func TestSuiteDistributionCoverageExcludesAuxiliaryNodes(t *testing.T) {
 		t.Fatal("auxiliary metrics satisfied measured coverage")
 	}
 	suiteNodeDistributions(&trial, []any{node(true)})
-	if trial.Families[10] != 1 || trial.Families[15] != 1 ||
+	if trial.Families[10] != 0 || trial.Families[15] != 1 ||
 		trial.Distributions["proc_rss_bytes"] != 1 {
 		t.Fatalf("measured metrics lost: %+v", trial)
+	}
+	suiteClusterDistributions(&trial, map[string]any{
+		"cluster_first_reception_distributions": []any{
+			map[string]any{
+				"samples": []any{
+					map[string]any{
+						"item":       "block",
+						"lower_ns":   1,
+						"upper_ns":   2,
+						"membership": "inside",
+					},
+				},
+			},
+		},
+	})
+	if trial.Families[10] != 1 {
+		t.Fatalf("cluster first reception lost: %+v", trial)
 	}
 }
 

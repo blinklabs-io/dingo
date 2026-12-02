@@ -747,11 +747,7 @@ func readSuiteTrial(
 		return trial, err
 	}
 	suiteNodeDistributions(&trial, projection["nodes"])
-	for _, group := range suiteArray(projection["cluster_publication_distributions"]) {
-		trial.Families[14] += suiteIntervalPopulation(
-			suiteObject(group)["samples"],
-		)
-	}
+	suiteClusterDistributions(&trial, projection)
 	if recording.Collector != nil {
 		trial.CollectorCPU = recording.Collector.WholeNodeCPU
 		trial.BuildSHA256["collector"] = recording.Collector.Identity.SHA256
@@ -1090,11 +1086,6 @@ func suiteNodeDistributions(trial *SuiteTrialEvidence, nodes any) {
 		if !eligible {
 			continue
 		}
-		for _, group := range suiteArray(n["first_reception_distributions"]) {
-			trial.Families[10] += suiteIntervalPopulation(
-				suiteObject(group)["samples"],
-			)
-		}
 		resource := suiteObject(n["resource_distributions"])
 		for _, rawGroup := range suiteArray(resource["groups"]) {
 			group := suiteObject(rawGroup)
@@ -1122,6 +1113,26 @@ func suiteNodeDistributions(trial *SuiteTrialEvidence, nodes any) {
 				trial.Families[23] += samples
 			}
 		}
+	}
+}
+
+func suiteClusterDistributions(
+	trial *SuiteTrialEvidence,
+	projection map[string]any,
+) {
+	for _, group := range suiteArray(
+		projection["cluster_first_reception_distributions"],
+	) {
+		trial.Families[10] += suiteIntervalPopulation(
+			suiteObject(group)["samples"],
+		)
+	}
+	for _, group := range suiteArray(
+		projection["cluster_publication_distributions"],
+	) {
+		trial.Families[14] += suiteIntervalPopulation(
+			suiteObject(group)["samples"],
+		)
 	}
 }
 

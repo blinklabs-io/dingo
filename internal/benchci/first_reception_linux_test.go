@@ -279,3 +279,198 @@ func TestFirstReceptionRejectsForeignOrRepeatedSources(t *testing.T) {
 	_, err = ReduceFirstReceptions(node, 3, graph, nil, bound, window)
 	require.ErrorContains(t, err, "crosses daemon")
 }
+
+func TestClusterFirstReceptionUsesFastestEligibleObserverAndKeepsDenominator(
+	t *testing.T,
+) {
+	t.Parallel()
+	_, _, _, _, at, hash := receptionFixture(t)
+	bound := func(value int64) *int64 { return &value }
+	occurrence := &UTCMembership{
+		Earliest: at,
+		Latest:   at,
+		Location: "inside",
+	}
+	row := func(
+		node string,
+		expected bool,
+		lower, upper int64,
+	) FirstReception {
+		return FirstReception{
+			Node:                  node,
+			Generation:            1,
+			Hash:                  hash,
+			Kind:                  "first_peer_notice",
+			Boundary:              "native_header_callback",
+			ExpectedPeerReception: expected,
+			SlotOccurrence:        occurrence,
+			LowerNS:               bound(lower),
+			UpperNS:               bound(upper),
+		}
+	}
+	nodes := []NodeResources{
+		{
+			Name:            "forger",
+			Eligible:        true,
+			FirstReceptions: []FirstReception{row("forger", false, 0, 0)},
+		},
+		{
+			Name:            "slow",
+			Eligible:        true,
+			FirstReceptions: []FirstReception{row("slow", true, 100, 120)},
+		},
+		{
+			Name:            "fast",
+			Eligible:        true,
+			FirstReceptions: []FirstReception{row("fast", true, 40, 60)},
+		},
+		{Name: "missing", Eligible: true},
+		{
+			Name:            "verifier",
+			FirstReceptions: []FirstReception{row("verifier", true, 1, 2)},
+		},
+	}
+	rows, err := ReduceClusterFirstReceptions(
+		nodes,
+		map[string]uint64{
+			"forger": 1, "slow": 1, "fast": 1, "missing": 1,
+			"verifier": 1,
+		},
+	)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, hash, rows[0].Hash)
+	require.Nil(t, rows[0].LowerNS)
+	if rows[0].UpperNS == nil || *rows[0].UpperNS != 60 {
+		var got any
+		if rows[0].UpperNS != nil {
+			got = *rows[0].UpperNS
+		}
+		t.Fatalf(
+			"fastest observer upper bound = %v, want 60",
+			got,
+		)
+	}
+	require.Equal(
+		t,
+		[]string{`"fast"/1`, `"missing"/1`, `"slow"/1`},
+		rows[0].EligibleObservers,
+	)
+	require.Equal(t, []string{`"forger"/1`}, rows[0].ExcludedLocalObservers)
+	require.Equal(t, []string{`"missing"/1`}, rows[0].UnboundedObservers)
+	require.NotEmpty(t, rows[0].Unavailable)
+
+	groups, err := ReduceClusterFirstReceptionDistributions(rows)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, "fastest_observer_per_block", groups[0].Aggregation)
+	require.Len(t, groups[0].Samples, 1)
+	require.EqualValues(t, 1, groups[0].Quantiles[0].MinimumPopulation)
+	require.Nil(t, groups[0].Quantiles[0].LowerNS)
+	require.EqualValues(t, 60, *groups[0].Quantiles[0].UpperNS)
+	raw, err := json.Marshal(rows)
+	require.NoError(t, err)
+	var decoded []ClusterFirstReception
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, rows, decoded)
+}
+
+func TestClusterFirstReceptionKeepsSoloLocalExclusion(t *testing.T) {
+	t.Parallel()
+	_, _, _, _, _, hash := receptionFixture(t)
+	rows, err := ReduceClusterFirstReceptions(
+		[]NodeResources{
+			{
+				Name:     "solo",
+				Eligible: true,
+				FirstReceptions: []FirstReception{
+					{
+						Node: "solo", Generation: 1, Hash: hash,
+						Kind: "first_peer_notice", Boundary: "native_header_callback",
+					},
+				},
+			},
+		},
+		map[string]uint64{"solo": 1},
+	)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Empty(t, rows[0].EligibleObservers)
+	require.Equal(t, []string{`"solo"/1`}, rows[0].ExcludedLocalObservers)
+	require.NotEmpty(t, rows[0].Unavailable)
+	groups, err := ReduceClusterFirstReceptionDistributions(rows)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Empty(t, groups[0].Samples)
+	require.Equal(t, []string{hash}, groups[0].ExcludedLocalBlocks)
+	for _, quantile := range groups[0].Quantiles {
+		require.Zero(t, quantile.MinimumPopulation)
+		require.NotEmpty(t, quantile.Unavailable)
+	}
+}
+
+func TestFirstReceptionDistributionsRemainPerObserver(t *testing.T) {
+	t.Parallel()
+	_, _, _, _, at, hash := receptionFixture(t)
+	lower, upper := int64(10), int64(20)
+	rows := []FirstReception{
+		{
+			Node: "a", Generation: 1, Hash: hash,
+			Kind: "first_peer_notice", Boundary: "native_header_callback",
+			ExpectedPeerReception: true,
+			SlotOccurrence: &UTCMembership{
+				Earliest: at, Latest: at, Location: "inside",
+			},
+			LowerNS: &lower, UpperNS: &upper,
+		},
+		{
+			Node: "b", Generation: 2, Hash: hash,
+			Kind: "first_peer_notice", Boundary: "native_header_callback",
+			ExpectedPeerReception: true,
+			SlotOccurrence: &UTCMembership{
+				Earliest: at, Latest: at, Location: "inside",
+			},
+			LowerNS: &lower, UpperNS: &upper,
+		},
+	}
+	groups, err := ReduceFirstReceptionDistributions(rows)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, "per_observer", groups[0].Aggregation)
+	require.Equal(t, `"a"/1`, groups[0].Observer)
+	require.Equal(t, `"b"/2`, groups[1].Observer)
+	for _, group := range groups {
+		require.Len(t, group.Samples, 1)
+	}
+}
+
+func TestClusterFirstReceptionRejectsIncomparableObserverBoundaries(
+	t *testing.T,
+) {
+	t.Parallel()
+	_, _, _, _, at, hash := receptionFixture(t)
+	lower, upper := int64(10), int64(20)
+	makeRow := func(node, boundary string) FirstReception {
+		return FirstReception{
+			Node: node, Generation: 1, Hash: hash,
+			Kind: "first_decoded_fetch", Boundary: boundary,
+			ExpectedPeerReception: true,
+			SlotOccurrence: &UTCMembership{
+				Earliest: at, Latest: at, Location: "inside",
+			},
+			LowerNS: &lower, UpperNS: &upper,
+		}
+	}
+	_, err := ReduceClusterFirstReceptions(
+		[]NodeResources{
+			{Name: "a", Eligible: true, FirstReceptions: []FirstReception{
+				makeRow("a", "native_consumer_decode"),
+			}},
+			{Name: "b", Eligible: true, FirstReceptions: []FirstReception{
+				makeRow("b", "reference_protocol_decode_bounds"),
+			}},
+		},
+		map[string]uint64{"a": 1, "b": 1},
+	)
+	require.ErrorContains(t, err, "incomparable boundaries")
+}

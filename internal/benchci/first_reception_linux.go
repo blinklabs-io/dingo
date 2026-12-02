@@ -62,6 +62,8 @@ type FirstReception struct {
 // remains outside a near-tip measurement. Locally forged blocks are explicitly
 // excluded; missing peer receptions remain unbounded members.
 type FirstReceptionDistribution struct {
+	Aggregation         string                   `json:"aggregation"`
+	Observer            string                   `json:"observer"`
 	Kind                string                   `json:"kind"`
 	Boundary            string                   `json:"boundary"`
 	Unit                string                   `json:"unit"`
@@ -69,6 +71,23 @@ type FirstReceptionDistribution struct {
 	Samples             []WindowIntervalSample   `json:"samples"`
 	ExcludedLocalBlocks []string                 `json:"excluded_local_blocks"`
 	Quantiles           []WindowIntervalQuantile `json:"quantiles"`
+}
+
+// ClusterFirstReception retains the eligible observer denominator used to
+// select the fastest reception of one block. Missing observer rows and
+// unbounded observations remain members; the forging node is the only member
+// removed from the peer-reception denominator.
+type ClusterFirstReception struct {
+	Hash                   string         `json:"hash"`
+	Kind                   string         `json:"kind"`
+	Boundary               string         `json:"boundary"`
+	EligibleObservers      []string       `json:"eligible_observers"`
+	ExcludedLocalObservers []string       `json:"excluded_local_observers"`
+	UnboundedObservers     []string       `json:"unbounded_observers"`
+	SlotOccurrence         *UTCMembership `json:"slot_occurrence"`
+	LowerNS                *int64         `json:"lower_ns"`
+	UpperNS                *int64         `json:"upper_ns"`
+	Unavailable            string         `json:"unavailable"`
 }
 
 // ReduceFirstReceptions derives one row per verified or observed full block and
@@ -240,7 +259,9 @@ func ReduceFirstReceptions(
 	for _, k := range keys {
 		row := rows[k]
 		if row == nil {
-			return nil, errors.New("first reception is missing its block population")
+			return nil, errors.New(
+				"first reception is missing its block population",
+			)
 		}
 		var calendar *SlotStartBounds
 		if row.Header != nil {
@@ -408,7 +429,8 @@ func ReduceFirstReceptionDistributions(
 			)
 		}
 		item := fmt.Sprintf("%q/%d/%q", row.Node, row.Generation, row.Hash)
-		key := row.Kind + "/" + row.Boundary
+		observer := fmt.Sprintf("%q/%d", row.Node, row.Generation)
+		key := observer + "/" + row.Kind + "/" + row.Boundary
 		if seen[key+"/"+item] {
 			return nil, errors.New(
 				"duplicate first-reception distribution member",
@@ -417,6 +439,8 @@ func ReduceFirstReceptionDistributions(
 		seen[key+"/"+item] = true
 		if groups[key] == nil {
 			groups[key] = &FirstReceptionDistribution{
+				Aggregation:      "per_observer",
+				Observer:         observer,
 				Kind:             row.Kind,
 				Boundary:         row.Boundary,
 				Unit:             "ns",
@@ -459,7 +483,9 @@ func ReduceFirstReceptionDistributions(
 	for _, k := range keys {
 		g := groups[k]
 		if g == nil {
-			return nil, errors.New("first reception is missing its distribution population")
+			return nil, errors.New(
+				"first reception is missing its distribution population",
+			)
 		}
 		slices.Sort(g.ExcludedLocalBlocks)
 		slices.SortFunc(
@@ -478,6 +504,281 @@ func ReduceFirstReceptionDistributions(
 			g.Quantiles = append(g.Quantiles, q)
 		}
 		result = append(result, *g)
+	}
+	return result, nil
+}
+
+// ReduceClusterFirstReceptions selects the fastest eligible observer for each
+// block and reception kind. It takes the minimum of interval endpoints. A
+// missing lower endpoint at any eligible observer leaves the aggregate lower
+// endpoint unbounded because that observer may have been fastest; any finite
+// upper endpoint still proves an upper bound for the minimum.
+func ReduceClusterFirstReceptions(
+	nodes []NodeResources,
+	generations map[string]uint64,
+) ([]ClusterFirstReception, error) {
+	type member struct {
+		row      *FirstReception
+		identity string
+	}
+	type block struct {
+		members map[string]member
+	}
+	observers := map[string]string{}
+	blocks := map[string]*block{}
+	for _, node := range nodes {
+		if !node.Eligible {
+			continue
+		}
+		generation := generations[node.Name]
+		if node.Name == "" || generation == 0 {
+			return nil, errors.New(
+				"cluster first reception lacks an eligible observer lifetime",
+			)
+		}
+		identity := fmt.Sprintf("%q/%d", node.Name, generation)
+		if previous := observers[node.Name]; previous != "" {
+			return nil, errors.New(
+				"cluster first reception repeats an eligible observer",
+			)
+		}
+		observers[node.Name] = identity
+		for i := range node.FirstReceptions {
+			row := &node.FirstReceptions[i]
+			validBlock := referenceHash(row.Hash) &&
+				row.Kind != "" && row.Boundary != ""
+			if row.Node != node.Name || row.Generation != generation ||
+				!validBlock {
+				return nil, errors.New(
+					"cluster first reception crosses an observer lifetime",
+				)
+			}
+			key := row.Kind + "/" + row.Hash
+			if blocks[key] == nil {
+				blocks[key] = &block{members: map[string]member{}}
+			}
+			if _, ok := blocks[key].members[node.Name]; ok {
+				return nil, errors.New(
+					"cluster first reception repeats an observer block",
+				)
+			}
+			blocks[key].members[node.Name] = member{
+				row: row, identity: identity,
+			}
+		}
+	}
+	keys := make([]string, 0, len(blocks))
+	for key := range blocks {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	result := make([]ClusterFirstReception, 0, len(keys))
+	copyBound := func(value *int64) *int64 {
+		if value == nil {
+			return nil
+		}
+		copyValue := *value
+		return &copyValue
+	}
+	for _, key := range keys {
+		group := blocks[key]
+		if group == nil {
+			return nil, errors.New(
+				"cluster first reception is missing its block population",
+			)
+		}
+		var aggregate ClusterFirstReception
+		fallbackBoundary := ""
+		for name, identity := range observers {
+			m, ok := group.members[name]
+			if !ok {
+				aggregate.EligibleObservers = append(
+					aggregate.EligibleObservers,
+					identity,
+				)
+				aggregate.UnboundedObservers = append(
+					aggregate.UnboundedObservers,
+					identity,
+				)
+				continue
+			}
+			row := m.row
+			if fallbackBoundary == "" {
+				fallbackBoundary = row.Boundary
+			}
+			if aggregate.Hash == "" {
+				aggregate.Hash = row.Hash
+				aggregate.Kind = row.Kind
+			} else if aggregate.Hash != row.Hash || aggregate.Kind != row.Kind {
+				return nil, errors.New(
+					"cluster first reception combines different blocks",
+				)
+			}
+			if !row.ExpectedPeerReception {
+				aggregate.ExcludedLocalObservers = append(
+					aggregate.ExcludedLocalObservers,
+					m.identity,
+				)
+				continue
+			}
+			if row.LowerNS != nil && row.UpperNS != nil {
+				if *row.LowerNS > *row.UpperNS || row.Unavailable != "" {
+					return nil, errors.New(
+						"cluster first reception has invalid finite bounds",
+					)
+				}
+			} else if row.Unavailable == "" {
+				return nil, errors.New(
+					"cluster first reception has unbounded values without provenance",
+				)
+			}
+			aggregate.EligibleObservers = append(
+				aggregate.EligibleObservers,
+				m.identity,
+			)
+			if aggregate.Boundary == "" {
+				aggregate.Boundary = row.Boundary
+			} else if aggregate.Boundary != row.Boundary {
+				return nil, errors.New(
+					"cluster first reception combines incomparable boundaries",
+				)
+			}
+			if row.SlotOccurrence != nil {
+				if aggregate.SlotOccurrence == nil {
+					occurrence := *row.SlotOccurrence
+					aggregate.SlotOccurrence = &occurrence
+				} else if aggregate.SlotOccurrence.Earliest != row.SlotOccurrence.Earliest ||
+					aggregate.SlotOccurrence.Latest != row.SlotOccurrence.Latest ||
+					aggregate.SlotOccurrence.Location != row.SlotOccurrence.Location {
+					return nil, errors.New(
+						"cluster first reception has contradictory slot calendars",
+					)
+				}
+			}
+			if row.LowerNS == nil || row.UpperNS == nil {
+				aggregate.UnboundedObservers = append(
+					aggregate.UnboundedObservers,
+					m.identity,
+				)
+			}
+			if row.LowerNS != nil && (aggregate.LowerNS == nil ||
+				*row.LowerNS < *aggregate.LowerNS) {
+				aggregate.LowerNS = copyBound(row.LowerNS)
+			}
+			if row.UpperNS != nil && (aggregate.UpperNS == nil ||
+				*row.UpperNS < *aggregate.UpperNS) {
+				aggregate.UpperNS = copyBound(row.UpperNS)
+			}
+		}
+		if aggregate.Hash == "" {
+			return nil, errors.New(
+				"cluster first reception lacks a block identity",
+			)
+		}
+		if aggregate.Boundary == "" {
+			aggregate.Boundary = fallbackBoundary
+		}
+		slices.Sort(aggregate.EligibleObservers)
+		slices.Sort(aggregate.ExcludedLocalObservers)
+		slices.Sort(aggregate.UnboundedObservers)
+		if len(aggregate.EligibleObservers) == 0 {
+			aggregate.LowerNS = nil
+			aggregate.UpperNS = nil
+			aggregate.Unavailable = "no peer observer remains after local-producer filtering"
+		} else if len(aggregate.UnboundedObservers) > 0 {
+			aggregate.LowerNS = nil
+			aggregate.Unavailable = "one or more eligible observer receptions are missing or unbounded"
+		}
+		result = append(result, aggregate)
+	}
+	return result, nil
+}
+
+// ReduceClusterFirstReceptionDistributions builds the IO first-reception
+// population: one fastest eligible observer sample per block.
+func ReduceClusterFirstReceptionDistributions(
+	rows []ClusterFirstReception,
+) ([]FirstReceptionDistribution, error) {
+	groups := map[string]*FirstReceptionDistribution{}
+	seen := map[string]bool{}
+	copyBound := func(value *int64) *int64 {
+		if value == nil {
+			return nil
+		}
+		copyValue := *value
+		return &copyValue
+	}
+	for _, row := range rows {
+		if !referenceHash(row.Hash) || row.Kind == "" || row.Boundary == "" {
+			return nil, errors.New(
+				"cluster first-reception distribution lacks block identity",
+			)
+		}
+		key := row.Kind + "/" + row.Boundary
+		if seen[key+"/"+row.Hash] {
+			return nil, errors.New(
+				"duplicate cluster first-reception distribution member",
+			)
+		}
+		seen[key+"/"+row.Hash] = true
+		if groups[key] == nil {
+			groups[key] = &FirstReceptionDistribution{
+				Aggregation:      "fastest_observer_per_block",
+				Kind:             row.Kind,
+				Boundary:         row.Boundary,
+				Unit:             "ns",
+				WindowPopulation: "block_slot_start",
+			}
+		}
+		group := groups[key]
+		if len(row.EligibleObservers) == 0 {
+			group.ExcludedLocalBlocks = append(
+				group.ExcludedLocalBlocks,
+				row.Hash,
+			)
+			continue
+		}
+		membership := "unqualified"
+		if row.SlotOccurrence != nil {
+			membership = row.SlotOccurrence.Location
+		}
+		group.Samples = append(group.Samples, WindowIntervalSample{
+			Item:        row.Hash,
+			Membership:  membership,
+			LowerNS:     copyBound(row.LowerNS),
+			UpperNS:     copyBound(row.UpperNS),
+			Unavailable: row.Unavailable,
+		})
+	}
+	keys := make([]string, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	result := make([]FirstReceptionDistribution, 0, len(keys))
+	for _, key := range keys {
+		group := groups[key]
+		if group == nil {
+			return nil, errors.New(
+				"cluster first reception is missing its distribution population",
+			)
+		}
+		slices.Sort(group.ExcludedLocalBlocks)
+		slices.SortFunc(group.Samples, func(a, b WindowIntervalSample) int {
+			return cmp.Compare(a.Item, b.Item)
+		})
+		for _, fraction := range ioStandardCentiles() {
+			quantile, err := BoundWindowIntervalQuantile(
+				group.Samples,
+				fraction.Numerator,
+				fraction.Denominator,
+			)
+			if err != nil {
+				return nil, err
+			}
+			group.Quantiles = append(group.Quantiles, quantile)
+		}
+		result = append(result, *group)
 	}
 	return result, nil
 }

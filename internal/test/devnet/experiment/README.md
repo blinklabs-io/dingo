@@ -449,6 +449,12 @@ Per-node `first_receptions` retain the earliest peer notice and completed body
 decode for each block. Locally forged blocks are explicitly excluded from peer
 reception populations; missing or uncertain receptions remain visible in
 `first_reception_distributions` with their bounds and denominator membership.
+The per-node distributions identify their observer lifetime explicitly.
+Top-level `cluster_first_receptions` then retain every eligible observer for
+each block and select the fastest interval without dropping missing or
+unbounded observers. Their distributions contain one fastest-observer sample
+per block; the forging observer is recorded separately and excluded from that
+peer denominator.
 Per-node `resource_distributions` retain scalar units, observation windows,
 snapshot context and censored or unavailable samples. Runtime-specific metrics
 keep their own names and meanings. Genesis, zero-height and whole-chain density
