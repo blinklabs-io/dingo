@@ -1696,7 +1696,13 @@ func (b *Backfill) processBlockTxsBatched(
 				return err
 			}
 			if err := b.prepareWithdrawalDebit(ctx, txn, level); err != nil {
-				return err
+				return fmt.Errorf(
+					"preparing withdrawal debit at slot %d tx %d body %d: %w",
+					point.Slot,
+					txIndex,
+					levelIndex,
+					err,
+				)
 			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx,

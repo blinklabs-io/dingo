@@ -63,7 +63,9 @@ func (s *extendedSource) tip() models.Block {
 	return s.extra[s.n-1]
 }
 
-func (s *extendedSource) LedgerTip(ctx context.Context) (ochainsync.Tip, error) {
+func (s *extendedSource) LedgerTip(
+	ctx context.Context,
+) (ochainsync.Tip, error) {
 	if s.n == 0 {
 		return s.ChainSource.LedgerTip(ctx)
 	}
@@ -113,14 +115,20 @@ func (s *extendedSource) BlocksAfter(
 	return out, nil
 }
 
-func (s *extendedSource) IsCanonical(ctx context.Context, hash []byte) (bool, error) {
+func (s *extendedSource) IsCanonical(
+	ctx context.Context,
+	hash []byte,
+) (bool, error) {
 	if i := s.position(hash); i >= 0 {
 		return i < s.n, nil
 	}
 	return s.ChainSource.IsCanonical(ctx, hash)
 }
 
-func (s *extendedSource) BlockByHash(ctx context.Context, hash []byte) (models.Block, error) {
+func (s *extendedSource) BlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
 	if i := s.position(hash); i >= 0 {
 		return s.extra[i], nil
 	}
@@ -329,7 +337,9 @@ func TestDeferredCreditsFundIndexedDijkstraWithdrawals(t *testing.T) {
 					true,
 				})
 				require.NoError(t, err)
-				closure, err := leiosclosurefixture.NewWithTransactions([]cbor.RawMessage{raw})
+				closure, err := leiosclosurefixture.NewWithTransactions(
+					[]cbor.RawMessage{raw},
+				)
 				require.NoError(t, err)
 				closure.StoreChain(t, core)
 				block = closure.Certifying
@@ -386,8 +396,13 @@ func TestDeferredCreditsFundIndexedDijkstraWithdrawals(t *testing.T) {
 			require.NoError(t, err)
 			deriver, err := indexer.NewDeriver(idx, indexer.DeriveConfig{})
 			require.NoError(t, err)
-			writer := indexer.NewWriter(store, indexer.NewDatabaseSource(core), bf, nil, 10).
-				WithDeriver(deriver)
+			writer := indexer.NewWriter(
+				store,
+				indexer.NewDatabaseSource(core),
+				bf,
+				nil,
+				10,
+			).WithDeriver(deriver)
 			require.NoError(t, writer.CatchUp(ctx))
 			tip, err := store.Tip(nil)
 			require.NoError(t, err)
