@@ -84,6 +84,16 @@ func (n *Node) openStorageFeatureStores(ctx context.Context) error {
 		!n.storageFeatureEnabled(plugin.StorageFeatureDatumIndex) {
 		return nil
 	}
+	// A quiesce that failed without closing storage resumes through here
+	// with the previous store and its backfill worker still held. A second
+	// store over the same profile would leak the first one's pool and
+	// goroutines, so the worker stops and the store closes first.
+	if err := n.stopStorageFeatureBackfill(ctx); err != nil {
+		return err
+	}
+	if err := n.closeStorageFeatureStores(); err != nil {
+		return err
+	}
 	deps, err := n.storageDependencies(n.config.dataDir)
 	if err != nil {
 		return err

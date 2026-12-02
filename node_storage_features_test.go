@@ -719,3 +719,28 @@ func TestDatumTransactionsUseCertifiedClosurePayloads(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, leiosclosurefixture.PayloadDatum, resolved)
 }
+
+// A quiesce that failed without closing storage resumes into
+// openStorageFeatureStores with the previous store and worker still held. The
+// store closes before a second one opens over the same profile.
+func TestOpenStorageFeatureStoresReleasesPreviousStore(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(t, db, dbtest.IndexerOptions{})
+	require.NoError(t, err)
+	n := &Node{db: db, datumIndexDB: datumDB}
+	n.config.logger = logger
+	n.config.storageFeatures = []plugin.StorageFeature{
+		plugin.StorageFeatureDatumIndex,
+	}
+	m := &storageFeatureBackfill{node: n, stopDone: make(chan struct{})}
+	n.storageFeatureBackfill.Store(m)
+
+	// The open itself fails here: there is no plugin host. What matters is
+	// that nothing still points at the previous store or its worker.
+	require.Error(t, n.openStorageFeatureStores(t.Context()))
+	require.Nil(t, n.datumIndexDB, "previous store left open")
+	require.Nil(t, n.storageFeatureBackfill.Load(), "previous worker left running")
+}
