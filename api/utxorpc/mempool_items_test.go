@@ -227,3 +227,65 @@ func mustTxType(t *testing.T, txCbor []byte) uint {
 	require.NoError(t, err)
 	return txType
 }
+
+// WatchMempool masks each streamed item.
+func TestConnect_WatchMempool_FieldMaskSelectsItemFields(t *testing.T) {
+	t.Parallel()
+
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{numBlocks: 40})
+	txHash, txCbor, _ := firstTxInFixtureBlocks(t, 40)
+	txType, err := gledger.DetermineTransactionType(txCbor)
+	require.NoError(t, err)
+
+	cli := submitconnect.NewSubmitServiceClient(
+		h.Client,
+		h.Server.URL,
+		connect.WithGRPC(),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	// The stream subscribes after the request is sent, so the event is
+	// republished until the first frame arrives.
+	stopPublish := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPublish:
+				return
+			case <-ticker.C:
+				h.EB.Publish(
+					mempool.AddTransactionEventType,
+					event.NewEvent(
+						mempool.AddTransactionEventType,
+						mempool.AddTransactionEvent{
+							Hash: hex.EncodeToString(txHash),
+							Type: txType,
+							Body: append([]byte(nil), txCbor...),
+						},
+					),
+				)
+			}
+		}
+	}()
+	defer close(stopPublish)
+
+	stream, err := cli.WatchMempool(
+		ctx,
+		connect.NewRequest(&submit.WatchMempoolRequest{
+			FieldMask: maskOf("ref"),
+		}),
+	)
+	require.NoError(t, err)
+	if !stream.Receive() {
+		require.NoError(t, stream.Err())
+		t.Fatal("WatchMempool stream closed without event frame")
+	}
+	item := stream.Msg().GetTx()
+	require.Equal(t, txHash, item.GetRef())
+	require.Empty(t, item.GetNativeBytes())
+	require.Nil(t, item.GetCardano())
+	cancel()
+}

@@ -374,9 +374,9 @@ func TestNodeAdapterScriptUTXOs(t *testing.T) {
 		require.NoError(t, err)
 		if tx == spentTx {
 			_, err := raw.Exec(
-				`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 51 WHERE id = ?`,
-				spender.Hash,
+				`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) VALUES (?, (SELECT id FROM "transaction" WHERE hash = ?), 51)`,
 				utxoID,
+				spender.Hash,
 			)
 			require.NoError(t, err)
 		}
@@ -450,7 +450,7 @@ func TestNodeAdapterScriptUTXOs(t *testing.T) {
 // (transaction id, output index), not into their order in the body.
 func TestTransactionRedeemerMetadataUsesSortedInputs(t *testing.T) {
 	t.Parallel()
-	adapter, _, db := newDBBackedAdapter(t)
+	adapter, raw, db := newDBBackedAdapter(t)
 	scriptHash := bytes.Repeat([]byte{0x9a}, lcommon.AddressHashSize)
 	scriptAddr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeScriptNone,
@@ -461,6 +461,9 @@ func TestTransactionRedeemerMetadataUsesSortedInputs(t *testing.T) {
 	require.NoError(t, err)
 	keyAddr, _, _ := testKeyAddress(t, 0x9b, 0)
 	spent := fill32(0x9c)
+	// An output's CBOR entry is a column of its row.
+	insertAdapterUtxo(t, raw, &models.Utxo{TxId: spent, OutputIdx: 0})
+	insertAdapterUtxo(t, raw, &models.Utxo{TxId: spent, OutputIdx: 1})
 	storePointerOutputCbor(t, db, spent, 0, scriptAddr, 1_000_000)
 	storePointerOutputCbor(t, db, spent, 1, keyAddr, 1_000_000)
 

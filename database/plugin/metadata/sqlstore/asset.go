@@ -29,17 +29,16 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// Live asset reads select an asset's holdings with deleted_slot = 0, a range
-// of idx_asset_holding_asset_deleted, so they read neither the holdings nor
-// the utxo rows of spent outputs. The holding's copy of its output's
-// deleted_slot is what makes that possible; see asset_holding.go.
+// Live asset reads select an asset's holdings through idx_asset_holding_asset_id
+// and keep those whose output has no spend row, so they never read the utxo
+// row of a holder.
 
 func assetHolderGroups() string {
 	return `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS a ON a.asset_id = i.id
 INNER JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
-WHERE i.policy_id = ? AND i.name = ? AND a.deleted_slot = 0
+WHERE i.policy_id = ? AND i.name = ? AND ` + liveUtxoOf("a.utxo_id") + `
 GROUP BY ua.address`
 }
 
@@ -48,7 +47,7 @@ func assetHolderAddressCheckQuery() string {
 SELECT 1 FROM asset_identity AS i
 INNER JOIN asset_holding AS a ON a.asset_id = i.id
 LEFT JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
-WHERE i.policy_id = ? AND i.name = ? AND a.deleted_slot = 0
+WHERE i.policy_id = ? AND i.name = ? AND ` + liveUtxoOf("a.utxo_id") + `
   AND ua.utxo_id IS NULL
 LIMIT 1`
 }
@@ -172,7 +171,7 @@ func assetQuantityQuery(sumExpression string) string {
 SELECT ` + sumExpression + `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS h ON h.asset_id = i.id
-WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0
+WHERE i.policy_id = ? AND i.name = ? AND ` + liveUtxoOf("h.utxo_id") + `
   AND h.amount IS NOT NULL`
 }
 
@@ -295,7 +294,7 @@ func assetQuantitiesQuery(
 SELECT i.policy_id, i.name, ` + sumExpression + `
 FROM asset_identity AS i
 INNER JOIN asset_holding AS h ON h.asset_id = i.id
-WHERE h.deleted_slot = 0 AND h.amount IS NOT NULL
+WHERE ` + liveUtxoOf("h.utxo_id") + ` AND h.amount IS NOT NULL
   AND (` + where.String() + `)
 GROUP BY h.asset_id, i.policy_id, i.name`, args
 }

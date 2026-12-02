@@ -590,9 +590,9 @@ SELECT utxo.tx_id FROM utxo_address
 JOIN utxo ON utxo.id = utxo_address.utxo_id
 WHERE utxo_address.address = ? AND utxo.tx_id IS NOT NULL
 UNION
-SELECT utxo.spent_at_tx_id FROM utxo_address
-JOIN utxo ON utxo.id = utxo_address.utxo_id
-WHERE utxo_address.address = ? AND utxo.spent_at_tx_id IS NOT NULL
+SELECT s.spender_tx_id FROM utxo_address
+JOIN utxo_spend AS s ON s.utxo_id = utxo_address.utxo_id
+WHERE utxo_address.address = ? AND s.spender_tx_id IS NOT NULL
 UNION
 SELECT utxo.collateral_return_for_tx_id FROM utxo_address
 JOIN utxo ON utxo.id = utxo_address.utxo_id

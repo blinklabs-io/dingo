@@ -24,6 +24,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -67,13 +68,37 @@ func newCertifiedEndorserLedger(t *testing.T) *certifiedEndorserLedger {
 	require.NoError(t, err)
 	cm, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
+	// ReadTx reports the block's slot time, which needs a genesis and the
+	// epoch cache a started ledger loads.
+	nodeCfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		"preview/config.json",
+	)
+	require.NoError(t, err)
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
-		Database:     db,
-		UtxoSet:      livesettest.OpenLedgerDB(t, db),
-		ChainManager: cm,
-		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Database:              db,
+		UtxoSet:               livesettest.OpenLedgerDB(t, db),
+		ChainManager:          cm,
+		Logger:                slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		CardanoNodeConfig:     nodeCfg,
+		ManualBlockProcessing: true,
+		// Nonzero sizes keep NewLedgerState from replacing the config with
+		// the defaults, which would drop Disabled and start workers beside
+		// the fixture's direct writes.
+		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
+			WorkerPoolSize: 1,
+			TaskQueueSize:  1,
+			Disabled:       true,
+		},
 	})
 	require.NoError(t, err)
+	require.NoError(t, cm.SetLedger(ls))
+	ledgerCtx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, ls.Start(ledgerCtx))
+	t.Cleanup(func() {
+		cancel()
+		_ = ls.Close()
+	})
 
 	f, err := testfixtures.GenerateCertifiedEndorserBlock(100)
 	require.NoError(t, err)

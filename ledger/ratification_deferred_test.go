@@ -1165,11 +1165,9 @@ func TestConsumePendingRatificationValidationOnlyKeepsStagedStakeInputs(
 			ls.ratificationMu.Unlock()
 			var taken int
 			ls.SetEpochBoundaryDeferredStakeInputsHook(
-				func(
-					ledgerdb.Txn,
-				) (uint64, uint64, []*models.RewardStakeInput, bool) {
+				func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 					taken++
-					return 0, 0, nil, false
+					return nil, false
 				},
 			)
 

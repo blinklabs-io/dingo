@@ -101,8 +101,9 @@ func TestWatchTxTransactionAssetsAreCanonical(t *testing.T) {
 	for range 10 {
 		applied, _, err := watchTxBuildForwardMessagesForTransactions(
 			wireV1Alpha,
-			[]common.Transaction{tx}, 1, 1, []byte{1},
+			[]common.Transaction{tx}, 1, 1, 0, []byte{1}, nil,
 			func(common.Transaction) bool { return true },
+			fixedBlockTimestamp,
 		)
 		require.NoError(t, err)
 		require.Len(t, applied, 1)

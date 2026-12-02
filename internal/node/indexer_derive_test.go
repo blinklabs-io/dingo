@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -43,9 +44,14 @@ var (
 // chain has not reached is left out, and so is the reward pot of the epoch the
 // chain ends in: the ledger computes both ahead of the boundary, in a
 // background job, and the IndexerDB derives them when it crosses it.
-func factDump(t *testing.T, raw *sql.DB) map[string][]string {
+func factDump(
+	t *testing.T,
+	idx *database.Database,
+	raw *sql.DB,
+) map[string][]string {
 	t.Helper()
 	dump := dumpNamedTables(t, raw, factTableNames())
+	dump["reward_stake_input"] = rewardStakeInputLines(t, idx, raw)
 	var last uint64
 	for _, l := range dump["epoch_summary"] {
 		if m := boundaryCol.FindStringSubmatch(l); m != nil {
@@ -76,6 +82,53 @@ func factDump(t *testing.T, raw *sql.DB) map[string][]string {
 	return dump
 }
 
+// rewardStakeInputLines renders every captured epoch's stake inputs as the
+// store reads them, so an epoch kept as changed-credential spans compares
+// equal to the same inputs kept as full rows.
+func rewardStakeInputLines(
+	t *testing.T,
+	idx *database.Database,
+	raw *sql.DB,
+) []string {
+	t.Helper()
+	rows, err := raw.Query(
+		"SELECT epoch FROM reward_stake_input_epoch " +
+			"UNION SELECT epoch FROM reward_stake_input",
+	)
+	require.NoError(t, err)
+	var epochs []uint64
+	for rows.Next() {
+		var e uint64
+		require.NoError(t, rows.Scan(&e))
+		epochs = append(epochs, e)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	b := func(v bool) int {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	var lines []string
+	for _, e := range epochs {
+		inputs, err := idx.Metadata().GetRewardStakeInputs(e, nil)
+		require.NoError(t, err)
+		for _, in := range inputs {
+			lines = append(lines, fmt.Sprintf(
+				"pool_key_hash=%v|staking_key=%v|epoch=%d|credential_tag=%d|"+
+					"stake=%d|owner=%d|registered=%d|captured_slot=%d|"+
+					"boundary_slot=%d|",
+				in.PoolKeyHash, in.StakingKey, in.Epoch, in.CredentialTag,
+				uint64(in.Stake), b(in.Owner), b(in.Registered),
+				in.CapturedSlot, in.BoundarySlot,
+			))
+		}
+	}
+	sort.Strings(lines)
+	return lines
+}
+
 func renderFacts(t *testing.T, dump map[string][]string) string {
 	t.Helper()
 	var sb strings.Builder
@@ -90,7 +143,7 @@ func renderFacts(t *testing.T, dump map[string][]string) string {
 // deriveParts are the store, block indexer and deriver of a node's writer over
 // idx, with no ledger beside it.
 func deriveParts(
-	t *testing.T,
+	t testing.TB,
 	idx *database.Database,
 ) (*indexerdb.Store, *Backfill, *indexer.Deriver) {
 	t.Helper()
@@ -100,7 +153,7 @@ func deriveParts(
 // deriveInactivityParts is deriveParts with CIP-0163 delegator inactivity on
 // and the given window in epochs, or off for a zero window.
 func deriveInactivityParts(
-	t *testing.T,
+	t testing.TB,
 	idx *database.Database,
 	window uint64,
 ) (*indexerdb.Store, *Backfill, *indexer.Deriver) {
@@ -142,7 +195,7 @@ func deriveWriterOver(
 }
 
 func deriveWriter(
-	t *testing.T,
+	t testing.TB,
 	consensus, idx *database.Database,
 ) (*indexer.Writer, *indexerdb.Store) {
 	t.Helper()
@@ -168,9 +221,9 @@ func readGolden(t *testing.T) map[string][]string {
 	return want
 }
 
-func requireGoldenFacts(t *testing.T, raw *sql.DB) {
+func requireGoldenFacts(t *testing.T, idx *database.Database, raw *sql.DB) {
 	t.Helper()
-	want, got := readGolden(t), factDump(t, raw)
+	want, got := readGolden(t), factDump(t, idx, raw)
 	for _, n := range factTableNames() {
 		if len(want[n]) == 0 && len(got[n]) == 0 {
 			continue
@@ -190,7 +243,7 @@ func TestDerivedFactsEqualTheLedgers(t *testing.T) {
 	w, _ := deriveWriter(t, consensus, idx)
 	require.NoError(t, w.CatchUp(context.Background()))
 
-	requireGoldenFacts(t, raw)
+	requireGoldenFacts(t, idx, raw)
 }
 
 // missingProbe records how many manifest indexes were missing at each
@@ -204,6 +257,7 @@ type missingProbe struct {
 func (p *missingProbe) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	names, err := p.idx.Metadata().(metadata.MissingDeferredIndexLister).
@@ -212,7 +266,7 @@ func (p *missingProbe) IndexBlocks(
 		return err
 	}
 	p.missing = append(p.missing, len(names))
-	return p.Backfill.IndexBlocks(ctx, txn, blocks)
+	return p.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 // Replaying the chain with the deferred indexes dropped derives the same facts
@@ -236,13 +290,13 @@ func TestDerivedFactsEqualTheLedgersWithDeferredIndexes(t *testing.T) {
 		MissingDeferredIndexes()
 	require.NoError(t, err)
 	require.Empty(t, names)
-	requireGoldenFacts(t, raw)
+	requireGoldenFacts(t, idx, raw)
 }
 
 // pointAt is the last canonical block at or below the given fraction of the
 // chain's last slot.
 func pointAt(
-	t *testing.T,
+	t testing.TB,
 	src indexer.ChainSource,
 	last uint64,
 	num, den uint64,
@@ -289,7 +343,7 @@ func TestDerivedFactsSurviveRestarts(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, point.Hash, got.Hash)
 	}
-	requireGoldenFacts(t, raw)
+	requireGoldenFacts(t, idx, raw)
 }
 
 // failAfterIndex fails the failOn-th IndexBlocks call after it has written its
@@ -303,9 +357,10 @@ type failAfterIndex struct {
 func (f *failAfterIndex) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
-	if err := f.Backfill.IndexBlocks(ctx, txn, blocks); err != nil {
+	if err := f.Backfill.IndexBlocks(ctx, txn, batch, blocks); err != nil {
 		return err
 	}
 	f.calls++
@@ -331,7 +386,7 @@ func TestDerivedFactsResumeAfterAFailedBatch(t *testing.T) {
 	require.Error(t, w.CatchUp(ctx))
 	require.NoError(t, w.CatchUp(ctx))
 	require.GreaterOrEqual(t, failing.calls, 5)
-	requireGoldenFacts(t, raw)
+	requireGoldenFacts(t, idx, raw)
 }
 
 // A rollback below the writer's tip removes the facts dated after it, and
@@ -347,7 +402,7 @@ func TestDerivedFactsFollowARollback(t *testing.T) {
 	store, bf, d := deriveParts(t, idx)
 	w := deriveWriterOver(store, src, bf, bf, d, 700)
 	require.NoError(t, w.CatchUp(ctx))
-	full := factDump(t, raw)
+	full := factDump(t, idx, raw)
 
 	tip, err := consensus.GetTip(nil)
 	require.NoError(t, err)
@@ -358,7 +413,7 @@ func TestDerivedFactsFollowARollback(t *testing.T) {
 	got, err := store.Tip(nil)
 	require.NoError(t, err)
 	require.Equal(t, point.Hash, got.Hash)
-	short := factDump(t, raw)
+	short := factDump(t, idx, raw)
 	require.Less(t, len(short["epoch"]), len(full["epoch"]),
 		"the rollback must remove epochs, or it checked nothing")
 
@@ -366,11 +421,11 @@ func TestDerivedFactsFollowARollback(t *testing.T) {
 	oracleIdx, oracleRaw := newEquivalenceIndexer(t, consensus)
 	oStore, oBf, oD := deriveParts(t, oracleIdx)
 	require.NoError(t, deriveWriterOver(oStore, cut, oBf, oBf, oD, 700).CatchUp(ctx))
-	require.Equal(t, factDump(t, oracleRaw), short)
+	require.Equal(t, factDump(t, oracleIdx, oracleRaw), short)
 
 	require.NoError(t, w.CatchUp(ctx))
-	require.Equal(t, full, factDump(t, raw))
-	requireGoldenFacts(t, raw)
+	require.Equal(t, full, factDump(t, idx, raw))
+	requireGoldenFacts(t, idx, raw)
 }
 
 // messageRecorder keeps every record it is given.

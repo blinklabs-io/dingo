@@ -142,7 +142,12 @@ func TestHandleScriptRoutesValidateAndMapErrors(t *testing.T) {
 			"/api/v0/scripts/"+testScriptHash+route+"?page=0",
 		)
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(
+			t,
+			"querystring/page must be >= 1",
+			errorMessage(t, w.Body.String()),
+			route,
+		)
 	}
 
 	for _, route := range []string{"", "/cbor"} {

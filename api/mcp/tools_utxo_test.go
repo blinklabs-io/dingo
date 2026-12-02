@@ -48,8 +48,12 @@ func TestGetUtxosByAsset(t *testing.T) {
 			output_idx INTEGER NOT NULL,
 			payment_key BLOB NOT NULL,
 			amount TEXT NOT NULL,
-			deleted_slot INTEGER NOT NULL DEFAULT 0,
 			datum_hash BLOB
+		);
+		CREATE TABLE utxo_spend (
+			utxo_id INTEGER PRIMARY KEY,
+			spender_tx_id INTEGER,
+			slot INTEGER NOT NULL
 		);
 		CREATE TABLE asset_identity (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,7 +65,6 @@ func TestGetUtxosByAsset(t *testing.T) {
 			utxo_id INTEGER NOT NULL,
 			asset_id INTEGER NOT NULL,
 			amount TEXT,
-			deleted_slot INTEGER DEFAULT 0,
 			PRIMARY KEY (utxo_id, asset_id)
 		) WITHOUT ROWID;
 	`)
@@ -83,8 +86,8 @@ func TestGetUtxosByAsset(t *testing.T) {
 
 	// Insert live UTxO 1
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, deleted_slot)
-		VALUES (1, 1, 0, ?, '5000000', 0)
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount)
+		VALUES (1, 1, 0, ?, '5000000')
 	`, payKeyBytes)
 	require.NoError(t, err)
 
@@ -93,9 +96,11 @@ func TestGetUtxosByAsset(t *testing.T) {
 
 	// Insert spent UTxO 2
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, deleted_slot)
-		VALUES (2, 1, 1, ?, '3000000', 100)
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount)
+		VALUES (2, 1, 1, ?, '3000000')
 	`, payKeyBytes)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO utxo_spend (utxo_id, slot) VALUES (2, 100)`)
 	require.NoError(t, err)
 
 	testutil.InsertAssetHolding(t, db, 2, policyBytes, []byte("HOSKY"), "500")
@@ -259,8 +264,12 @@ func TestGetAssetInfo(t *testing.T) {
 		);
 		CREATE TABLE utxo (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			tx_id INTEGER NOT NULL,
-			deleted_slot INTEGER NOT NULL DEFAULT 0
+			tx_id INTEGER NOT NULL
+		);
+		CREATE TABLE utxo_spend (
+			utxo_id INTEGER PRIMARY KEY,
+			spender_tx_id INTEGER,
+			slot INTEGER NOT NULL
 		);
 		CREATE TABLE asset_identity (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,7 +281,6 @@ func TestGetAssetInfo(t *testing.T) {
 			utxo_id INTEGER NOT NULL,
 			asset_id INTEGER NOT NULL,
 			amount TEXT,
-			deleted_slot INTEGER DEFAULT 0,
 			PRIMARY KEY (utxo_id, asset_id)
 		) WITHOUT ROWID;
 		CREATE TABLE asset_mint_burn (
@@ -312,7 +320,7 @@ func TestGetAssetInfo(t *testing.T) {
 
 	// 2. Insert UTxO & live asset
 	_, err = db.Exec(
-		`INSERT INTO utxo (id, tx_id, deleted_slot) VALUES (1, 1, 0)`,
+		`INSERT INTO utxo (id, tx_id) VALUES (1, 1)`,
 	)
 	require.NoError(t, err)
 	testutil.InsertAssetHolding(
@@ -543,8 +551,12 @@ func TestGetUtxosWithMetadataSchema(t *testing.T) {
 			payment_key BLOB,
 			staking_key BLOB,
 			amount TEXT,
-			added_slot INTEGER,
-			deleted_slot INTEGER
+			added_slot INTEGER
+		);
+		CREATE TABLE utxo_spend (
+			utxo_id INTEGER PRIMARY KEY,
+			spender_tx_id INTEGER,
+			slot INTEGER NOT NULL
 		);
 	`)
 	require.NoError(t, err)
@@ -558,15 +570,16 @@ func TestGetUtxosWithMetadataSchema(t *testing.T) {
 
 	// Insert unspent UTxO
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, added_slot, deleted_slot)
-		VALUES (1, ?, 0, ?, '25000000', 50000, 0);
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, added_slot)
+		VALUES (1, ?, 0, ?, '25000000', 50000);
 	`, txHash, payKey)
 	require.NoError(t, err)
 
-	// Insert spent UTxO (deleted_slot > 0)
+	// Insert spent UTxO (has a spend row)
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, added_slot, deleted_slot)
-		VALUES (2, ?, 1, ?, '10000000', 40000, 50001);
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, added_slot)
+		VALUES (2, ?, 1, ?, '10000000', 40000);
+		INSERT INTO utxo_spend (utxo_id, slot) VALUES (2, 50001);
 	`, txHash, payKey)
 	require.NoError(t, err)
 
@@ -644,21 +657,23 @@ func TestGetUtxosByAssetOrdersAcrossSharedHoldings(t *testing.T) {
 	db := newSchemaDB(t)
 	policy := bytes.Repeat([]byte{0xa1}, 28)
 	for id := int64(1); id <= 4; id++ {
-		deleted := int64(0)
-		if id == 4 {
-			deleted = 9
-		}
 		_, err := db.Exec(
 			`INSERT INTO "transaction"(id,hash) VALUES(?,?)`,
 			id, bytes.Repeat([]byte{byte(0x10 * id)}, 32),
 		)
 		require.NoError(t, err)
 		_, err = db.Exec(
-			`INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount,deleted_slot)
-VALUES(?,?,0,zeroblob(28),'1',?)`,
-			id, id, deleted,
+			`INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount)
+VALUES(?,?,0,zeroblob(28),'1')`,
+			id, id,
 		)
 		require.NoError(t, err)
+		if id == 4 {
+			_, err = db.Exec(
+				`INSERT INTO utxo_spend(utxo_id,slot) VALUES(4,9)`,
+			)
+			require.NoError(t, err)
+		}
 	}
 	testutil.InsertAssetHolding(t, db, 1, policy, []byte("A"), "1")
 	testutil.InsertAssetHolding(t, db, 1, policy, []byte("B"), "2")
@@ -702,8 +717,8 @@ func TestGetUtxosByAssetOrdersNamesWithinUtxo(t *testing.T) {
 		)
 		require.NoError(t, err)
 		_, err = db.Exec(
-			`INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount,deleted_slot)
-VALUES(?,?,0,zeroblob(28),'1',0)`,
+			`INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount)
+VALUES(?,?,0,zeroblob(28),'1')`,
 			id, id,
 		)
 		require.NoError(t, err)

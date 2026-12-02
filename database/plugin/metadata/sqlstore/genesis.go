@@ -227,7 +227,10 @@ func insertGenesisAccount(
 	pool, drepCredential []byte,
 	drepType uint64,
 ) error {
-	if _, err := db.ExecContext(ctx, `
+	if err := drepPowerFor(db).trackDRepPower(
+		ctx, db, []models.StakeCredentialRef{models.NewStakeCredentialRef(tag, stakeKey)},
+		func(ctx context.Context) error {
+			_, err := db.ExecContext(ctx, `
 INSERT INTO account (
     staking_key, pool, drep, reward, active, added_slot,
     credential_tag, drep_type, expiration_epoch, created_slot
@@ -235,11 +238,14 @@ INSERT INTO account (
 ON CONFLICT (credential_tag, staking_key) DO UPDATE SET
     pool = excluded.pool, drep = excluded.drep,
     drep_type = excluded.drep_type, active = TRUE`,
-		stakeKey,
-		nullBytes(pool),
-		nullBytes(drepCredential),
-		tag,
-		drepType,
+				stakeKey,
+				nullBytes(pool),
+				nullBytes(drepCredential),
+				tag,
+				drepType,
+			)
+			return err
+		},
 	); err != nil {
 		return err
 	}

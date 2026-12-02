@@ -29,8 +29,9 @@ import (
 )
 
 // pool_live_stake holds, per pool, the sums over the reward_live_stake rows
-// that delegate to it: utxo_stake, reward_stake and the row count, plus the
-// pending reward credits of those credentials. A row delegates to a pool when
+// that delegate to it: utxo_stake, reward_stake, the row count and how many
+// rows hold a positive utxo_stake plus reward_stake (funded), plus the pending
+// reward credits of those credentials. A row delegates to a pool when
 // it is registered and its pool_key_hash is set. Every writer of
 // reward_live_stake, of a pending credit, or of the set of credited rounds
 // updates it in the same transaction, so at every commit each pool's row
@@ -42,6 +43,11 @@ type liveStakeShare struct {
 	pool   []byte
 	utxo   uint64
 	reward uint64
+}
+
+// funded reports whether the row holds a positive stake.
+func (l liveStakeShare) funded() bool {
+	return l.utxo > 0 || l.reward > 0
 }
 
 func newLiveStakeShare(
@@ -57,7 +63,7 @@ func newLiveStakeShare(
 
 // poolLiveStakeChange is a signed change to one pool_live_stake row.
 type poolLiveStakeChange struct {
-	utxo, reward, pending, delegators int64
+	utxo, reward, pending, delegators, funded int64
 }
 
 func (c poolLiveStakeChange) zero() bool {
@@ -98,6 +104,9 @@ func (d *poolLiveStakeDeltas) add(pool []byte, c poolLiveStakeChange) error {
 	); err != nil {
 		return err
 	}
+	if cur.funded, err = addSignedStake(cur.funded, c.funded); err != nil {
+		return err
+	}
 	d.byPool[key] = cur
 	return nil
 }
@@ -111,6 +120,7 @@ func (d *poolLiveStakeDeltas) subtract(other *poolLiveStakeDeltas) error {
 			reward:     -c.reward,
 			pending:    -c.pending,
 			delegators: -c.delegators,
+			funded:     -c.funded,
 		}); err != nil {
 			return err
 		}
@@ -147,7 +157,8 @@ func stakeDifference(next, old uint64) (int64, error) {
 }
 
 // addShareChange records the change one credential's reward_live_stake row
-// makes to the per-pool sums when it goes from old to next. A credential that
+// makes to the per-pool sums when it goes from old to next, and marks the
+// credential dirty for the epoch-boundary stake capture. A credential that
 // leaves or joins a pool takes its pending reward credits with it.
 func (s *Store) addShareChange(
 	ctx context.Context,
@@ -158,6 +169,13 @@ func (s *Store) addShareChange(
 ) error {
 	if old.pool == nil && next.pool == nil {
 		return nil
+	}
+	if bytes.Equal(old.pool, next.pool) && old.utxo == next.utxo &&
+		old.reward == next.reward {
+		return nil
+	}
+	if err := s.drepPower().markStakeDirty(ctx, db, ref); err != nil {
+		return err
 	}
 	if old.pool != nil && next.pool != nil && bytes.Equal(old.pool, next.pool) {
 		utxo, err := stakeDifference(next.utxo, old.utxo)
@@ -170,6 +188,7 @@ func (s *Store) addShareChange(
 		}
 		return deltas.add(next.pool, poolLiveStakeChange{
 			utxo: utxo, reward: reward,
+			funded: fundedDifference(old, next),
 		})
 	}
 	pending, err := s.credentialPendingReward(ctx, db, ref)
@@ -196,11 +215,25 @@ func (s *Store) addShareChange(
 			reward:     side.sign * reward,
 			pending:    side.sign * pending,
 			delegators: side.sign,
+			funded:     side.sign * fundedDifference(liveStakeShare{}, side.share),
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// fundedDifference is the change in a row's funded count when its share goes
+// from old to next.
+func fundedDifference(old, next liveStakeShare) int64 {
+	var diff int64
+	if next.funded() {
+		diff++
+	}
+	if old.funded() {
+		diff--
+	}
+	return diff
 }
 
 // credentialPendingReward is the credential's pending reward credits: the
@@ -225,13 +258,14 @@ func (s *Store) credentialPendingReward(
 // poolLiveStakeAddQuery adds a change to a pool's row, creating it at zero.
 const poolLiveStakeAddQuery = `-- name: AddPoolLiveStake :exec
 INSERT INTO pool_live_stake (
-    pool_key_hash, utxo_stake, reward_stake, pending_reward, delegators
-) VALUES (?, ?, ?, ?, ?)
+    pool_key_hash, utxo_stake, reward_stake, pending_reward, delegators, funded
+) VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT (pool_key_hash) DO UPDATE SET
     utxo_stake = pool_live_stake.utxo_stake + excluded.utxo_stake,
     reward_stake = pool_live_stake.reward_stake + excluded.reward_stake,
     pending_reward = pool_live_stake.pending_reward + excluded.pending_reward,
-    delegators = pool_live_stake.delegators + excluded.delegators`
+    delegators = pool_live_stake.delegators + excluded.delegators,
+    funded = pool_live_stake.funded + excluded.funded`
 
 func (s *Store) applyPoolLiveStakeDeltas(
 	ctx context.Context,
@@ -245,7 +279,7 @@ func (s *Store) applyPoolLiveStakeDeltas(
 		}
 		if _, err := s.execCached(
 			ctx, db, poolLiveStakeAddQuery,
-			[]byte(key), c.utxo, c.reward, c.pending, c.delegators,
+			[]byte(key), c.utxo, c.reward, c.pending, c.delegators, c.funded,
 		); err != nil {
 			return fmt.Errorf("update pool live stake: %w", err)
 		}
@@ -345,8 +379,12 @@ WHERE r.registered = TRUE AND r.pool_key_hash IS NOT NULL
 		if err != nil {
 			return nil, err
 		}
+		funded := int64(0)
+		if u > 0 || r > 0 {
+			funded = 1
+		}
 		if err := deltas.add(pool, poolLiveStakeChange{
-			utxo: u, reward: r, delegators: 1,
+			utxo: u, reward: r, delegators: 1, funded: funded,
 		}); err != nil {
 			return nil, err
 		}
@@ -556,6 +594,7 @@ func (s *Store) poolLiveStakeTotalsQuery(columns []string) string {
 	return activePoolKeyHashesAtSlotCTE + `
 SELECT SUM(CASE WHEN pls.utxo_stake < 0 OR pls.reward_stake < 0
                   OR pls.pending_reward < 0 OR pls.delegators < 0
+                  OR pls.funded < 0
                 THEN 1 ELSE 0 END),
        ` + strings.Join(sums, ", ") + `
 FROM pool_live_stake pls

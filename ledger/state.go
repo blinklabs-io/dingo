@@ -1505,6 +1505,7 @@ type consensusSnapshot struct {
 // that tip. Published snapshots are immutable.
 type tipSnapshot struct {
 	generation           uint64
+	nonceReadyGeneration uint64
 	currentTip           ochainsync.Tip
 	currentTipBlockNonce []byte
 }
@@ -1938,6 +1939,11 @@ type LedgerState struct {
 	// blockfetchProgressContributors identifies every peer that supplied a
 	// unique block in the current batch, including the near-tip shadow.
 	blockfetchProgressContributors []ouroboros.ConnectionId
+
+	// forkCandidateWorkers tracks completed fetches until validation finishes,
+	// so a disconnect or pipeline reset can invalidate them. Guarded by
+	// chainsyncBlockfetchMutex.
+	forkCandidateWorkers map[*forkCandidate]struct{}
 
 	// batchFirstBlockAt and batchLastBlockAt bracket the arrival of the
 	// current batch's blocks, and batchStreamBytes counts the bytes of every
@@ -2426,6 +2432,7 @@ type LedgerState struct {
 	syncUpstreamTipSlot  atomic.Uint64 // latest admitted peer header slot
 	syncUpstreamState    atomic.Pointer[upstreamSyncState]
 	nextNonceReadyEpoch  atomic.Uint64 // last ready epoch emitted for next-epoch nonce stability
+	nonceReadyGeneration uint64        // guarded by the ledger lock
 
 	// Rate-limiting for non-active rollback drop messages
 	dropRollbackLastLog time.Time // last time we logged a drop rollback
@@ -2789,6 +2796,7 @@ func (ls *LedgerState) publishSnapshotsWithDiagnosticsLocked(
 	ls.consensus.Store(next)
 	ls.tip.Store(&tipSnapshot{
 		generation:           generation,
+		nonceReadyGeneration: ls.nonceReadyGeneration,
 		currentTip:           cloneTip(ls.currentTip),
 		currentTipBlockNonce: cloneSnapshotBytes(ls.currentTipBlockNonce),
 	})
@@ -2985,6 +2993,15 @@ func (ls *LedgerState) SetCurrentPParamsForTesting(
 	ls.publishSnapshotsLocked()
 }
 
+// SetCurrentEpochNonceForTesting sets the current epoch's nonce and publishes
+// it, for tests that read the current epoch nonce without running a rollover.
+func (ls *LedgerState) SetCurrentEpochNonceForTesting(nonce []byte) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentEpoch.Nonce = slices.Clone(nonce)
+	ls.publishSnapshotsLocked()
+}
+
 // MarkReachedTipForTesting latches the flag a node sets the first time it
 // reaches the stability window, as a live node at its tip has. It exists for
 // black-box tests that drive a started ledger as a live node without an
@@ -2992,6 +3009,13 @@ func (ls *LedgerState) SetCurrentPParamsForTesting(
 // each under-full batch while it waits for more blocks.
 func (ls *LedgerState) MarkReachedTipForTesting() {
 	ls.reachedTip.Store(true)
+}
+
+// ActiveEras returns the eras this ledger can enter, in order. It includes
+// Dijkstra only when the ledger was configured with EnableDijkstra. The slice
+// is a copy; eraList can return the package-level era tables themselves.
+func (ls *LedgerState) ActiveEras() []eras.EraDesc {
+	return slices.Clone(ls.eraList())
 }
 
 func (ls *LedgerState) eraList() []eras.EraDesc {
@@ -4152,7 +4176,7 @@ func (ls *LedgerState) handleSlotTicks(ctx context.Context) {
 			tick,
 			currentEpoch,
 			currentEra,
-			tipSlot,
+			tipState,
 		)
 
 		if !tick.IsEpochStart {
@@ -4235,7 +4259,7 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	tick SlotTick,
 	currentEpoch models.Epoch,
 	currentEra eras.EraDesc,
-	tipSlot uint64,
+	tip *tipSnapshot,
 ) {
 	if ls.config.EventBus == nil || currentEra.Id == 0 {
 		return
@@ -4246,7 +4270,7 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	}
 
 	cutoffSlot, ready := ls.nextEpochNonceReadyCutoffSlot(currentEpoch)
-	if !ready || tick.Slot < cutoffSlot || tipSlot < cutoffSlot {
+	if !ready || tick.Slot < cutoffSlot || tip.currentTip.Point.Slot < cutoffSlot {
 		return
 	}
 
@@ -4257,7 +4281,17 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	if len(ls.EpochNonce(ctx, readyEpoch)) == 0 {
 		return
 	}
+	// Pair the gate update with the rollback's reset and snapshot publication.
+	// An old tick can finish computing after the new tip has been published.
+	ls.Lock()
+	if tip.nonceReadyGeneration != ls.nonceReadyGeneration ||
+		currentEpoch.EpochId != ls.currentEpoch.EpochId ||
+		ls.nextNonceReadyEpoch.Load() == readyEpoch {
+		ls.Unlock()
+		return
+	}
 	ls.nextNonceReadyEpoch.Store(readyEpoch)
+	ls.Unlock()
 
 	readyEvent := event.EpochNonceReadyEvent{
 		CurrentEpoch: currentEpoch.EpochId,
@@ -4277,7 +4311,9 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	)
 }
 
+// resetNextEpochNonceReady requires the ledger lock through snapshot publication.
 func (ls *LedgerState) resetNextEpochNonceReady() {
+	ls.nonceReadyGeneration++
 	ls.nextNonceReadyEpoch.Store(0)
 }
 
@@ -4350,17 +4386,16 @@ func (ls *LedgerState) epochBoundarySnapshotStakeHook() func(ledgerdb.Txn, event
 // hands over the reward_stake_input rows the authoritative capture staged
 // instead of writing.
 type epochBoundaryDeferredStakeInputsHookHolder struct {
-	fn func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool)
+	fn func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool)
 }
 
 // SetEpochBoundaryDeferredStakeInputsHook installs (or clears, with a nil fn)
-// the hook that returns the epoch, boundary slot and reward_stake_input rows
-// the authoritative epoch-boundary capture staged in a transaction instead of
-// writing them. The ledger writes them in the background once that
-// transaction commits. Install it together with a capture configured to
+// the hook that returns the writer of the reward_stake_input rows the
+// authoritative epoch-boundary capture staged in a transaction instead of
+// writing them. The ledger runs it in the transaction that commits the mark. Install it together with a capture configured to
 // defer those rows (snapshot.Manager.SetDeferRewardStakeInputs).
 func (ls *LedgerState) SetEpochBoundaryDeferredStakeInputsHook(
-	fn func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool),
+	fn func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool),
 ) {
 	if fn == nil {
 		ls.deferredStakeInputsHook.Store(nil)
@@ -4373,7 +4408,7 @@ func (ls *LedgerState) SetEpochBoundaryDeferredStakeInputsHook(
 
 func (ls *LedgerState) epochBoundaryDeferredStakeInputsHook() func(
 	ledgerdb.Txn,
-) (uint64, uint64, []*models.RewardStakeInput, bool) {
+) (func(ledgerdb.Txn) error, bool) {
 	if h := ls.deferredStakeInputsHook.Load(); h != nil {
 		return h.fn
 	}
@@ -4383,7 +4418,7 @@ func (ls *LedgerState) epochBoundaryDeferredStakeInputsHook() func(
 // discardDeferredRewardStakeInputs drops rows a failed capture staged in txn.
 func (ls *LedgerState) discardDeferredRewardStakeInputs(txn ledgerdb.Txn) {
 	if hook := ls.epochBoundaryDeferredStakeInputsHook(); hook != nil {
-		_, _, _, _ = hook(txn)
+		_, _ = hook(txn)
 	}
 }
 
@@ -4843,13 +4878,13 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// A target sharing the applied tip's slot with a different hash cannot be
 	// expressed by the UTxO and transaction truncation predicates in
 	// database.TruncateAfterSlot. Those are slot-only (added_slot > slot,
-	// deleted_slot > slot), unlike DeleteBlockNoncesAfterPoint beside them,
+	// spend slot > slot), unlike DeleteBlockNoncesAfterPoint beside them,
 	// which is point-aware (slot > ? OR (slot = ? AND hash <> ?)) precisely
 	// because same-slot competitors must not survive a rollback.
 	//
 	// Left alone, such a target truncates nothing at the contested slot: the
 	// abandoned same-slot block's outputs stay live, and the UTxOs it consumed
-	// stay marked spent with deleted_slot equal to the boundary, so the
+	// stay marked spent with a spend slot equal to the boundary, so the
 	// strictly-greater restore never matches them. Once cleanup hard-deletes
 	// those rows there is nothing left to restore at all. The next block that
 	// legitimately spends one of them cannot resolve the input, which Conway
@@ -14574,6 +14609,26 @@ func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameter
 		snapshot.syntheticV2CostModelInEffect,
 		ls.config.Logger,
 	)
+}
+
+// CurrentEpochNonceAndPParamsForReporting returns the current epoch, its
+// epoch nonce and the reporting view of its protocol parameters (see
+// GetCurrentPParamsForReporting), all read from one published consensus
+// snapshot, so an epoch rollover cannot pair one epoch's parameters with
+// another epoch's nonce.
+func (ls *LedgerState) CurrentEpochNonceAndPParamsForReporting() (
+	uint64,
+	[]byte,
+	lcommon.ProtocolParameters,
+) {
+	snapshot := ls.loadConsensusSnapshot()
+	return snapshot.currentEpoch.EpochId,
+		slices.Clone(snapshot.currentEpoch.Nonce),
+		withoutSyntheticV2CostModel(
+			snapshot.currentPParams,
+			snapshot.syntheticV2CostModelInEffect,
+			ls.config.Logger,
+		)
 }
 
 // ProtocolParamsForSlot returns the protocol parameters that should

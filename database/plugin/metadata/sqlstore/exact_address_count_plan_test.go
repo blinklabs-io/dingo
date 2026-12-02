@@ -32,8 +32,8 @@ func TestExactAddressTransactionCountSearchesIndexes(t *testing.T) {
 INSERT INTO "transaction"(id,hash) SELECT i,randomblob(32) FROM n`,
 		`INSERT INTO applied_transaction(tx_id,slot,block_index)
 SELECT id,id,0 FROM "transaction"`,
-		`INSERT INTO utxo(tx_id,output_idx,added_slot,deleted_slot,amount)
-SELECT id,0,id,0,'1' FROM "transaction"`,
+		`INSERT INTO utxo(tx_id,output_idx,added_slot,amount)
+SELECT id,0,id,'1' FROM "transaction"`,
 		// One output in 2,000 is at the counted address; the rest are at a
 		// pointer sibling sharing its payment key.
 		`INSERT INTO utxo_address(utxo_id,address)

@@ -65,18 +65,18 @@ func TestHandleAssetsListEmptyAndInvalid(t *testing.T) {
 	require.JSONEq(t, `[]`, w.Body.String())
 	require.Equal(t, "0", w.Header().Get("X-Pagination-Count-Total"))
 
-	for _, path := range []string{
-		"/api/v0/assets?count=101",
-		"/api/v0/assets/policy/" + testPolicy + "?page=0",
+	for path, message := range map[string]string{
+		"/api/v0/assets?count=101":                        "querystring/count must be <= 100",
+		"/api/v0/assets/policy/" + testPolicy + "?page=0": "querystring/page must be >= 1",
 	} {
 		w := serve(t, &mockNode{}, path)
 		require.Equal(t, http.StatusBadRequest, w.Code, path)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(t, message, errorMessage(t, w.Body.String()), path)
 	}
 	for _, policy := range []string{"abcd", strings.Repeat("z", 56), testAsset} {
 		w := serve(t, &mockNode{}, "/api/v0/assets/policy/"+policy)
 		require.Equal(t, http.StatusBadRequest, w.Code, policy)
-		require.Contains(t, w.Body.String(), "Invalid policy ID.")
+		require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 	}
 	node := &mockNode{}
 	node.assetListErr = errors.New("boom")
@@ -95,7 +95,7 @@ func TestHandleAssetListingsMapErrors(t *testing.T) {
 		require.Contains(
 			t,
 			w.Body.String(),
-			"The requested asset could not be found.",
+			"The requested component has not been found.",
 		)
 
 		node = &mockNode{}
@@ -105,11 +105,16 @@ func TestHandleAssetListingsMapErrors(t *testing.T) {
 
 		w = serve(t, &mockNode{}, "/api/v0/assets/abcd/"+route)
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid asset identifier.")
+		require.Contains(t, w.Body.String(), "Invalid or malformed asset format.")
 
 		w = serve(t, &mockNode{}, path+"?count=0")
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(
+			t,
+			"querystring/count must be >= 1",
+			errorMessage(t, w.Body.String()),
+			route,
+		)
 	}
 }
 
@@ -185,7 +190,7 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 
 	w = serve(t, node, "/api/v0/assets/policy/addresses")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid policy ID.")
+	require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 
 	w = serve(t, node, "/api/v0/assets/"+testAsset+"/unknown")
 	require.Equal(t, http.StatusNotFound, w.Code)

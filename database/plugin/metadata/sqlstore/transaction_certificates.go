@@ -755,6 +755,22 @@ func (s *Store) updateCertificateAccount(
 	slot uint64,
 	next certificateAccountState,
 ) error {
+	return s.trackDRepPower(
+		ctx, db, []models.StakeCredentialRef{models.NewStakeCredentialRef(tag, key)},
+		func(ctx context.Context) error {
+			return s.updateCertificateAccountTracked(ctx, db, tag, key, slot, next)
+		},
+	)
+}
+
+func (s *Store) updateCertificateAccountTracked(
+	ctx context.Context,
+	db queryer,
+	tag uint8,
+	key []byte,
+	slot uint64,
+	next certificateAccountState,
+) error {
 	var (
 		active   bool
 		pool     []byte
