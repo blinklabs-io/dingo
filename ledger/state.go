@@ -2985,6 +2985,15 @@ func (ls *LedgerState) SetCurrentPParamsForTesting(
 	ls.publishSnapshotsLocked()
 }
 
+// SetCurrentEpochNonceForTesting sets the current epoch's nonce and publishes
+// it, for tests that read the current epoch nonce without running a rollover.
+func (ls *LedgerState) SetCurrentEpochNonceForTesting(nonce []byte) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentEpoch.Nonce = slices.Clone(nonce)
+	ls.publishSnapshotsLocked()
+}
+
 // MarkReachedTipForTesting latches the flag a node sets the first time it
 // reaches the stability window, as a live node at its tip has. It exists for
 // black-box tests that drive a started ledger as a live node without an
@@ -14574,6 +14583,26 @@ func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameter
 		snapshot.syntheticV2CostModelInEffect,
 		ls.config.Logger,
 	)
+}
+
+// CurrentEpochNonceAndPParamsForReporting returns the current epoch, its
+// epoch nonce and the reporting view of its protocol parameters (see
+// GetCurrentPParamsForReporting), all read from one published consensus
+// snapshot, so an epoch rollover cannot pair one epoch's parameters with
+// another epoch's nonce.
+func (ls *LedgerState) CurrentEpochNonceAndPParamsForReporting() (
+	uint64,
+	[]byte,
+	lcommon.ProtocolParameters,
+) {
+	snapshot := ls.loadConsensusSnapshot()
+	return snapshot.currentEpoch.EpochId,
+		slices.Clone(snapshot.currentEpoch.Nonce),
+		withoutSyntheticV2CostModel(
+			snapshot.currentPParams,
+			snapshot.syntheticV2CostModelInEffect,
+			ls.config.Logger,
+		)
 }
 
 // ProtocolParamsForSlot returns the protocol parameters that should

@@ -192,18 +192,14 @@ func TestProtocolParamsInfoFromNativeEraValues(t *testing.T) {
 func TestCurrentProtocolParamsReportsEpochNonce(t *testing.T) {
 	t.Parallel()
 
-	adapter, store, _ := newDBBackedAdapter(t)
+	// The ledger has entered the epoch but the IndexerDB has no row for it
+	// yet, as right after a rollover: the nonce must come from the ledger.
+	adapter, _, _ := newDBBackedAdapter(t)
 	adapter.ledgerState.SetCurrentPParamsForTesting(
 		&babbage.BabbageProtocolParameters{AdaPerUtxoByte: 4310},
 	)
-	epoch := adapter.ledgerState.CurrentEpoch()
 	nonce := bytes.Repeat([]byte{0x1a, 0x3b}, 16)
-	_, err := store.Exec(`
-INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id, nonce)
-VALUES (?, ?, ?, ?, ?, ?)`,
-		epoch, epoch*432000, 432000, 1000, babbage.EraIdBabbage, nonce,
-	)
-	require.NoError(t, err)
+	adapter.ledgerState.SetCurrentEpochNonceForTesting(nonce)
 
 	info, err := adapter.CurrentProtocolParams()
 	require.NoError(t, err)

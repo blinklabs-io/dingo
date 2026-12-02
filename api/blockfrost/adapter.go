@@ -754,14 +754,16 @@ func (a *NodeAdapter) CurrentEpoch(
 func (a *NodeAdapter) CurrentProtocolParams() (
 	ProtocolParamsInfo, error,
 ) {
-	pparams := a.ledgerState.GetCurrentPParamsForReporting()
+	// The IndexerDB's epoch row can lag the ledger across a rollover, so the
+	// epoch, its nonce and its parameters all come from one ledger snapshot.
+	epoch, nonce, pparams := a.ledgerState.
+		CurrentEpochNonceAndPParamsForReporting()
 	if pparams == nil {
 		// A Byron prefix has no protocol-parameter CBOR to report. Surface
 		// the sentinel so the handler can answer "not found" rather than
 		// reporting a node fault for an expected stage of a genesis sync.
 		return ProtocolParamsInfo{}, ErrProtocolParamsUnavailable
 	}
-	epoch := a.ledgerState.CurrentEpoch()
 	info, err := protocolParamsInfoFromNative(pparams, epoch)
 	if err != nil {
 		return ProtocolParamsInfo{}, fmt.Errorf(
@@ -769,17 +771,7 @@ func (a *NodeAdapter) CurrentProtocolParams() (
 			err,
 		)
 	}
-	// The epoch row carries the nonce the rollover computed, the same
-	// source EpochProtocolParams reports for a past epoch.
-	epochRow, err := a.db().GetEpoch(epoch, nil)
-	if err != nil {
-		return ProtocolParamsInfo{}, fmt.Errorf(
-			"get epoch %d: %w", epoch, err,
-		)
-	}
-	if epochRow != nil {
-		info.Nonce = hex.EncodeToString(epochRow.Nonce)
-	}
+	info.Nonce = hex.EncodeToString(nonce)
 	return info, nil
 }
 
