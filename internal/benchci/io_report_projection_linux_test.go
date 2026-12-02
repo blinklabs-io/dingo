@@ -122,6 +122,14 @@ func ioProjectionTestNode(
 				MillisecondsUpper: new("3/2"),
 			},
 		},
+		HighCPU: &IOHighCPUSpanAnalysis{
+			SourceRevision:             experiment.IOProfileSourceRevision,
+			ThresholdCentiCPU:          ioHighCPUThresholdCentiCPU,
+			SpanSlotCounts:             []uint64{4, 2},
+			EpochTransitionSlotCounts:  []uint64{2},
+			ExtendedSnapshotSlotCounts: []uint64{4},
+			OtherSlotCounts:            []uint64{2},
+		},
 	}
 }
 
@@ -215,7 +223,7 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
 	require.NoError(t, err)
 	require.Len(t, projected.Fields, len(reference.Metrics))
-	require.Len(t, projected.Report.Metrics, 10)
+	require.Len(t, projected.Report.Metrics, 14)
 	require.Equal(
 		t,
 		experiment.IOProfileSourceRevision,
@@ -251,6 +259,22 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 		projected,
 		"/mpResourceCDFs/RSS",
 	).Available)
+	for _, path := range []string{
+		"/cdfSpanLensCpu",
+		"/cdfSpanLensCpuEpoch",
+		"/cdfSpanLensCpuOther",
+		"/cdfSpanLensCpuSnap",
+	} {
+		require.True(t, ioProjectionFieldForTest(t, projected, path).Available)
+	}
+	spanLengths := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfSpanLensCpu",
+	)
+	require.EqualValues(t, 4, spanLengths.Size)
+	require.Equal(t, "3", *spanLengths.Average.CDF.Average.Number)
+	require.Equal(t, [2]string{"2", "4"}, spanLengths.Range)
 
 	starts := ioProjectionFieldForTest(t, projected, "/cdfStarts")
 	require.False(t, starts.Available)
@@ -270,6 +294,75 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	)
 	require.True(t, comparison.Compatible)
 	require.Empty(t, comparison.Differences)
+}
+
+func TestProjectIOClusterAnalysisReportRetainsUnavailableHighCPUSpans(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	node := ioProjectionTestNode("dingo", []uint64{1}, []string{"1"}, 4)
+	node.HighCPU = nil
+
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{node},
+	)
+	require.NoError(t, err)
+	for _, path := range []string{
+		"/cdfSpanLensCpu",
+		"/cdfSpanLensCpuEpoch",
+		"/cdfSpanLensCpuOther",
+		"/cdfSpanLensCpuSnap",
+	} {
+		field := ioProjectionFieldForTest(t, projected, path)
+		require.False(t, field.Available)
+		require.Contains(t, field.Unavailable, "was not recorded")
+	}
+}
+
+func TestProjectIOClusterAnalysisReportDropsEmptyHighCPUNodeCDFs(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	populated := ioProjectionTestNode(
+		"populated",
+		[]uint64{1},
+		[]string{"1"},
+		4,
+	)
+	empty := ioProjectionTestNode("empty", []uint64{1}, []string{"1"}, 4)
+	empty.HighCPU = &IOHighCPUSpanAnalysis{
+		SourceRevision:    experiment.IOProfileSourceRevision,
+		ThresholdCentiCPU: ioHighCPUThresholdCentiCPU,
+	}
+
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{populated, empty},
+	)
+	require.NoError(t, err)
+	spanLengths := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfSpanLensCpu",
+	)
+	require.EqualValues(t, 2, spanLengths.Size)
+	require.Equal(t, [2]string{"2", "4"}, spanLengths.Range)
+
+	emptyOnly, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{empty},
+	)
+	require.NoError(t, err)
+	field := ioProjectionFieldForTest(
+		t,
+		emptyOnly,
+		"/cdfSpanLensCpu",
+	)
+	require.False(t, field.Available)
+	require.Contains(t, field.Unavailable, "no measured node")
 }
 
 func ioProjectionMetricForTest(

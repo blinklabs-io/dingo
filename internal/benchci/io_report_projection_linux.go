@@ -46,6 +46,7 @@ type IOReportProjectionNode struct {
 	Name         string                   `json:"name"`
 	SlotCadence  *IOSlotCadenceAnalysis   `json:"slot_cadence"`
 	Transactions *IOTransactionProjection `json:"transactions"`
+	HighCPU      *IOHighCPUSpanAnalysis   `json:"high_cpu_spans"`
 }
 
 // IOReportProjectionField records whether one required reference path was
@@ -88,6 +89,10 @@ const (
 	ioProjectionCPUPerTransaction
 	ioProjectionResource
 	ioProjectionResourceCPU
+	ioProjectionHighCPUAll
+	ioProjectionHighCPUEpoch
+	ioProjectionHighCPUOther
+	ioProjectionHighCPUSnapshot
 )
 
 type ioReportProjectionSpec struct {
@@ -279,10 +284,10 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 			"/cdfSpanLensCpu",
 			"high-CPU run length",
 			"slots",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionHighCPUAll,
 		"",
 	},
 	{
@@ -290,10 +295,10 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 			"/cdfSpanLensCpuEpoch",
 			"epoch-attributed high-CPU run length",
 			"slots",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionHighCPUEpoch,
 		"",
 	},
 	{
@@ -301,10 +306,10 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 			"/cdfSpanLensCpuOther",
 			"other high-CPU run length",
 			"slots",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionHighCPUOther,
 		"",
 	},
 	{
@@ -312,10 +317,10 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 			"/cdfSpanLensCpuSnap",
 			"snapshot-attributed high-CPU run length",
 			"slots",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionHighCPUSnapshot,
 		"",
 	},
 	{
@@ -1048,8 +1053,36 @@ func ioProjectionNodeValues(
 			"IO transaction projection has an unsupported source revision",
 		)
 	}
+	highCPU := node.HighCPU
+	needsHighCPU := spec.sourceKind >= ioProjectionHighCPUAll &&
+		spec.sourceKind <= ioProjectionHighCPUSnapshot
+	if needsHighCPU && highCPU == nil {
+		return nil, "IO high-CPU span analysis was not recorded", nil
+	}
+	if needsHighCPU {
+		if highCPU.SourceRevision != experiment.IOProfileSourceRevision {
+			return nil, "", errors.New(
+				"IO high-CPU span analysis has an unsupported source revision",
+			)
+		}
+		if highCPU.ThresholdCentiCPU != ioHighCPUThresholdCentiCPU {
+			return nil, "", errors.New(
+				"IO high-CPU span analysis has an unsupported threshold",
+			)
+		}
+	}
 	word := func(value uint64) []*big.Rat {
 		return []*big.Rat{new(big.Rat).SetUint64(value)}
+	}
+	words := func(values []uint64) ([]*big.Rat, string) {
+		if len(values) == 0 {
+			return nil, ""
+		}
+		result := make([]*big.Rat, 0, len(values))
+		for _, value := range values {
+			result = append(result, new(big.Rat).SetUint64(value))
+		}
+		return result, ""
 	}
 	switch spec.sourceKind {
 	case ioProjectionHostSlots:
@@ -1141,6 +1174,18 @@ func ioProjectionNodeValues(
 			values = append(values, value)
 		}
 		return values, "", nil
+	case ioProjectionHighCPUAll:
+		values, reason := words(highCPU.SpanSlotCounts)
+		return values, reason, nil
+	case ioProjectionHighCPUEpoch:
+		values, reason := words(highCPU.EpochTransitionSlotCounts)
+		return values, reason, nil
+	case ioProjectionHighCPUOther:
+		values, reason := words(highCPU.OtherSlotCounts)
+		return values, reason, nil
+	case ioProjectionHighCPUSnapshot:
+		values, reason := words(highCPU.ExtendedSnapshotSlotCounts)
+		return values, reason, nil
 	case ioProjectionUnsupported:
 		return nil, "pinned locli population has no Dingo mapping", nil
 	default:
@@ -1175,11 +1220,19 @@ func ioProjectionMetric(
 				reason,
 			), nil
 		}
+		if len(values) == 0 &&
+			spec.sourceKind >= ioProjectionHighCPUAll &&
+			spec.sourceKind <= ioProjectionHighCPUSnapshot {
+			continue
+		}
 		cdf, err := ioProjectionCDF(values, spec.kind, centiles)
 		if err != nil {
 			return IOReportCDF{}, "", fmt.Errorf("node %s: %w", node.Name, err)
 		}
 		inputs = append(inputs, cdf)
+	}
+	if len(inputs) == 0 {
+		return IOReportCDF{}, "no measured node has an IO high-CPU span population", nil
 	}
 	combined, err := ioProjectionCombineCDFs(inputs, spec.kind, reference)
 	return combined, "", err
