@@ -56,22 +56,22 @@ func plutusBudgetFixture() map[string]any {
 	return map[string]any{
 		"budgetPerBlock": map[string]any{
 			"memory": 62_000_000,
-			"steps":  20_000_000_000,
+			"steps":  uint64(20_000_000_000),
 		},
 		"budgetPerTx": map[string]any{
 			"memory": 14_000_000,
-			"steps":  10_000_000_000,
+			"steps":  uint64(10_000_000_000),
 		},
 		"budgetPerTxInput": map[string]any{
 			"memory": 14_000_000,
-			"steps":  10_000_000_000,
+			"steps":  uint64(10_000_000_000),
 		},
 		"budgetStrategy": map[string]any{
 			"tag": "TargetTxExpenditure",
 		},
 		"budgetTarget": map[string]any{
 			"memory": 14_000_000,
-			"steps":  10_000_000_000,
+			"steps":  uint64(10_000_000_000),
 		},
 		"scriptId":            "fallback: Loop.plutus",
 		"scriptArgDatum":      map[string]any{"int": 0},
@@ -80,15 +80,15 @@ func plutusBudgetFixture() map[string]any {
 		"loopLimitingFactors": []string{"ExceededMemoryLimit"},
 		"budgetUsedPerTxInput": map[string]any{
 			"memory": 13_999_476,
-			"steps":  3_104_924_739,
+			"steps":  uint64(3_104_924_739),
 		},
 		"projectedBudgetUnusedPerBlock": map[string]any{
 			"memory": 6_002_096,
-			"steps":  7_580_301_044,
+			"steps":  uint64(7_580_301_044),
 		},
 		"projectedBudgetUnusedPerTx": map[string]any{
 			"memory": 524,
-			"steps":  6_895_075_261,
+			"steps":  uint64(6_895_075_261),
 		},
 		"projectedTxPerBlock":    4,
 		"projectedLoopsPerBlock": 15_108,
