@@ -146,7 +146,9 @@ func poolHistoryCreditedRewards(
 	if values[1] > values[0] || values[2] > values[0]-values[1] {
 		return 0, fmt.Errorf(
 			"pool history rewards: undistributed %d and unspendable %d exceed total %d",
-			values[1], values[2], values[0],
+			values[1],
+			values[2],
+			values[0],
 		)
 	}
 	return values[0] - values[1] - values[2], nil
