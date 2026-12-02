@@ -5992,7 +5992,8 @@ maximum, rather than being forwarded to the store as an unbounded scan.
 `UpsertMidnightEpochCandidates` call `processBlock` makes while scanning that
 block's transactions — share a single write transaction
 (`Metadata.Transaction()`), committed once at the end of `processBlock` and
-rolled back on any error. `(block_number, tx_index)` is not a unique key: one
+rolled back on any error. The `midnight` checkpoint advance for that block joins
+the same transaction. `(block_number, tx_index)` is not a unique key: one
 transaction can write more than one row to the same table (for example
 several cNIGHT outputs created in one tx, or a create and a registration in
 the same tx). Without this, a live indexer using independent autocommit
