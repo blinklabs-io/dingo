@@ -2820,3 +2820,78 @@ func TestRollbackColdStartEpochAfterRestart(t *testing.T) {
 		"a replacement first block must not snapshot a removed branch's epoch",
 	)
 }
+
+// updateCheckpoint persists a checkpoint without indexing a block, to seed
+// state a test wants to start from.
+func (idx *Indexer) updateCheckpoint(slot uint64) error {
+	cp := &models.BackfillCheckpoint{
+		Phase:    midnightCheckpointPhase,
+		LastSlot: slot,
+	}
+	if err := idx.config.Metadata.SetBackfillCheckpoint(cp, nil); err != nil {
+		return err
+	}
+	idx.checkpointSlot = slot
+	idx.metrics.setCheckpoint(slot)
+	return nil
+}
+
+// checkpointFailStore fails every checkpoint write.
+type checkpointFailStore struct {
+	*testStore
+}
+
+func (checkpointFailStore) SetBackfillCheckpoint(
+	*models.BackfillCheckpoint,
+	types.Txn,
+) error {
+	return errors.New("checkpoint write failed")
+}
+
+// A block's rows and its checkpoint commit together. If the checkpoint cannot
+// be written, no row may remain above the persisted checkpoint, or a rollback
+// of that block after a restart would be discarded as having nothing to undo.
+func TestApplyCommitsRowsAndCheckpointTogether(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	block := testBlock(1, 100, 0xaa)
+	tx := buildTx(
+		t, pad32("aa"),
+		[]lcommon.TransactionInput{buildInput(t, pad32("c0"), 0)},
+		[]lcommon.TransactionOutput{
+			buildCNightOutput(t, testPolicyID, testAssetNameHex, 500),
+		},
+	)
+	build := func(md metadata.MetadataStore) *Indexer {
+		t.Helper()
+		cfg := setupIndexer(t, store).config
+		cfg.Metadata = md
+		cfg.BlockIterator = func(uint64, uint64, func(models.Block) error) error {
+			return nil
+		}
+		cfg.ResolveCommittedBlock = func(b models.Block) (*models.Block, error) {
+			return &b, nil
+		}
+		cfg.BlockTransactions = func(context.Context, models.Block) ([]lcommon.Transaction, error) {
+			return []lcommon.Transaction{tx}, nil
+		}
+		cfg.FatalErrorFunc = func(error) {}
+		idx, err := New(cfg)
+		require.NoError(t, err)
+		return idx
+	}
+
+	failing := build(checkpointFailStore{store})
+	require.True(t, failing.indexApply(block))
+	require.Empty(t, allAssetCreates(t, store), "rows committed without their checkpoint")
+	require.Zero(t, failing.checkpointSlot)
+
+	ok := build(store)
+	require.True(t, ok.indexApply(block))
+	require.Len(t, allAssetCreates(t, store), 1)
+	cp, err := store.GetBackfillCheckpoint(midnightCheckpointPhase, nil)
+	require.NoError(t, err)
+	require.NotNil(t, cp)
+	require.Equal(t, block.Slot, cp.LastSlot)
+	require.Equal(t, block.Slot, ok.checkpointSlot)
+}

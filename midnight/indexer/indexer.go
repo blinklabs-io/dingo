@@ -1105,17 +1105,9 @@ func (idx *Indexer) backfill() error {
 			if err != nil {
 				return err
 			}
-			if err := idx.processBlock(block, txs, timestampMs); err != nil {
+			if err := idx.processBlockCheckpointed(block, txs, timestampMs); err != nil {
 				return fmt.Errorf(
 					"midnight indexer: backfill: process block slot=%d block=%d: %w",
-					block.Slot,
-					block.Number,
-					err,
-				)
-			}
-			if err := idx.updateCheckpoint(block.Slot); err != nil {
-				return fmt.Errorf(
-					"midnight indexer: backfill: checkpoint slot=%d block=%d: %w",
 					block.Slot,
 					block.Number,
 					err,
@@ -1124,20 +1116,6 @@ func (idx *Indexer) backfill() error {
 			return nil
 		},
 	)
-}
-
-// updateCheckpoint persists the last-processed slot to the metadata store.
-func (idx *Indexer) updateCheckpoint(slot uint64) error {
-	cp := &models.BackfillCheckpoint{
-		Phase:    midnightCheckpointPhase,
-		LastSlot: slot,
-	}
-	if err := idx.config.Metadata.SetBackfillCheckpoint(cp, nil); err != nil {
-		return err
-	}
-	idx.checkpointSlot = slot
-	idx.metrics.setCheckpoint(slot)
-	return nil
 }
 
 // Stop unsubscribes from block events, waiting for any in-flight handler
@@ -1399,22 +1377,15 @@ func (idx *Indexer) indexApply(admitted models.Block) bool {
 	// so that the epoch-snapshot write it can trigger is covered by the
 	// same block-scoped write transaction as every other row this block
 	// produces, instead of committing separately beforehand.
-	if err := idx.processBlock(*block, txs, timestampMs); err != nil {
+	write := idx.processBlock
+	if idx.config.BlockIterator != nil {
+		write = idx.processBlockCheckpointed
+	}
+	if err := write(*block, txs, timestampMs); err != nil {
 		idx.fatal(fmt.Errorf(
 			"midnight indexer: process block slot=%d block=%d: %w",
 			block.Slot, block.Number, err,
 		))
-		return true
-	}
-	// Persist checkpoint only after all writes for the block succeeded.
-	if idx.config.BlockIterator != nil {
-		if err := idx.updateCheckpoint(block.Slot); err != nil {
-			idx.fatal(fmt.Errorf(
-				"midnight indexer: checkpoint slot=%d block=%d: %w",
-				block.Slot, block.Number, err,
-			))
-			return true
-		}
 	}
 	return true
 }
@@ -1854,6 +1825,26 @@ func (idx *Indexer) processBlock(
 	txs []lcommon.Transaction,
 	timestampMs uint64,
 ) error {
+	return idx.writeBlock(block, txs, timestampMs, false)
+}
+
+// processBlockCheckpointed is processBlock with the block's slot recorded as
+// the checkpoint in the same transaction as its rows, so a crash can never
+// leave rows above the persisted checkpoint.
+func (idx *Indexer) processBlockCheckpointed(
+	block models.Block,
+	txs []lcommon.Transaction,
+	timestampMs uint64,
+) error {
+	return idx.writeBlock(block, txs, timestampMs, true)
+}
+
+func (idx *Indexer) writeBlock(
+	block models.Block,
+	txs []lcommon.Transaction,
+	timestampMs uint64,
+	checkpoint bool,
+) error {
 	// All of this block's midnight_* writes share one transaction, so a
 	// reader can never observe some but not all rows for a given
 	// (block_number, tx_index) key: rows become visible all at once, on
@@ -1994,6 +1985,19 @@ func (idx *Indexer) processBlock(
 			}
 		}
 	}
+	if checkpoint {
+		cp := &models.BackfillCheckpoint{
+			Phase:    midnightCheckpointPhase,
+			LastSlot: block.Slot,
+		}
+		if err := idx.config.Metadata.SetBackfillCheckpoint(cp, txn); err != nil {
+			return fmt.Errorf(
+				"midnight indexer: checkpoint block=%d: %w",
+				block.Number,
+				err,
+			)
+		}
+	}
 	if err := txn.Commit(); err != nil {
 		return fmt.Errorf(
 			"midnight indexer: commit block=%d: %w",
@@ -2002,6 +2006,10 @@ func (idx *Indexer) processBlock(
 		)
 	}
 	committed = true
+	if checkpoint {
+		idx.checkpointSlot = block.Slot
+		idx.metrics.setCheckpoint(block.Slot)
+	}
 	idx.metrics.recordBlockEvents(counts)
 	return nil
 }

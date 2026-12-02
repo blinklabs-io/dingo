@@ -132,11 +132,11 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			point := ocommon.NewPoint(block.Slot, block.Hash)
 			full, err := database.BlockByPoint(n.ctx, n.db, point)
 			if errors.Is(err, models.ErrBlockNotFound) {
-				// A rollback may have removed the body after the snapshot.
-				committed, checkErr := midnightBlockCommitted(n.db, block)
-				if checkErr != nil || !committed {
-					return nil, checkErr
-				}
+				// A rollback removes the body before it moves the durable
+				// tip, so the block can still be named by the tip. Defer
+				// until the tip moves; the queued Apply is then dropped by
+				// its Undo or no longer resolves as committed.
+				return nil, nil
 			}
 			if err != nil {
 				return nil, err

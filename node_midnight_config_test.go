@@ -175,3 +175,30 @@ func TestMidnightIndexerConfigFollowsReplacedStorage(t *testing.T) {
 	require.Same(t, n.indexerDB.Metadata(), after.Metadata)
 	require.NotSame(t, before.Metadata, after.Metadata)
 }
+
+// A rollback removes a block's body before the durable tip moves. A block the
+// tip still names but whose body is gone must defer, not fail the indexer.
+func TestMidnightResolveCommittedBlockDefersMissingTipBody(t *testing.T) {
+	t.Parallel()
+	db := newMidnightConfigDatabase(t, 0)
+	n := &Node{db: db, ctx: t.Context()}
+	resolve := n.midnightIndexerConfig().ResolveCommittedBlock
+	block := models.Block{
+		ID: 1, Slot: 10, Number: 1,
+		Hash: bytes.Repeat([]byte{1}, 32), Cbor: []byte{0x80},
+	}
+	require.NoError(t, db.BlockCreate(block, nil))
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point:       ocommon.NewPoint(block.Slot, block.Hash),
+		BlockNumber: block.Number,
+	}, nil))
+	txn := db.BlobTxn(true)
+	t.Cleanup(txn.Release)
+	require.NoError(t, database.BlockDeleteTxn(txn, block))
+	require.NoError(t, txn.Commit())
+
+	block.Cbor = nil
+	got, err := resolve(block)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
