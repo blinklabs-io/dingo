@@ -3285,6 +3285,42 @@ func uintToInt(v uint) int {
 
 // AddressUTXOs returns paginated current UTxOs for the
 // requested address.
+// paymentCredAddress decodes a bare payment credential in CIP-5
+// "addr_vkh"/"script" bech32 form to a synthetic enterprise address, and
+// reports false for any other input.
+func paymentCredAddress(address string) (lcommon.Address, bool, error) {
+	// Input that is not bech32 is not a credential; the caller parses it as
+	// an address instead.
+	if hrp, data, err := bech32.Decode(address); err == nil {
+		var addrType uint8
+		switch strings.ToLower(hrp) {
+		case "addr_vkh":
+			addrType = lcommon.AddressTypeKeyNone
+		case "script":
+			addrType = lcommon.AddressTypeScriptNone
+		default:
+			return lcommon.Address{}, false, nil
+		}
+		payload, err := bech32.ConvertBits(data, 5, 8, false)
+		if err != nil {
+			return lcommon.Address{}, true, fmt.Errorf(
+				"decode payment credential payload: %w",
+				err,
+			)
+		}
+		// The network id only affects the synthetic address's textual
+		// form, which is never used; queries match on the credential.
+		addr, err := lcommon.NewAddressFromParts(
+			addrType,
+			lcommon.AddressNetworkTestnet,
+			payload,
+			nil,
+		)
+		return addr, true, err
+	}
+	return lcommon.Address{}, false, nil
+}
+
 // parseAddressOrPaymentCred parses a full address, or a bare payment
 // credential in CIP-5 "addr_vkh"/"script" bech32 form as accepted by the
 // Blockfrost address endpoints. A payment credential maps to a synthetic
@@ -3294,36 +3330,8 @@ func uintToInt(v uint) int {
 func parseAddressOrPaymentCred(
 	address string,
 ) (lcommon.Address, bool, error) {
-	if hrp, data, err := bech32.Decode(address); err == nil {
-		var addrType uint8
-		isPaymentCred := true
-		switch strings.ToLower(hrp) {
-		case "addr_vkh":
-			addrType = lcommon.AddressTypeKeyNone
-		case "script":
-			addrType = lcommon.AddressTypeScriptNone
-		default:
-			isPaymentCred = false
-		}
-		if isPaymentCred {
-			payload, err := bech32.ConvertBits(data, 5, 8, false)
-			if err != nil {
-				return lcommon.Address{}, false, fmt.Errorf(
-					"decode payment credential payload: %w",
-					err,
-				)
-			}
-			// The network id only affects the synthetic address's
-			// textual form, which is never used; queries match on
-			// the credential.
-			addr, err := lcommon.NewAddressFromParts(
-				addrType,
-				lcommon.AddressNetworkTestnet,
-				payload,
-				nil,
-			)
-			return addr, true, err
-		}
+	if addr, ok, err := paymentCredAddress(address); ok || err != nil {
+		return addr, ok, err
 	}
 	addr, err := lcommon.NewAddress(address)
 	if err != nil {
@@ -3660,20 +3668,36 @@ func (a *NodeAdapter) AddressUTXOs(
 	return a.addressUTXOs(ctx, address, params, nil)
 }
 
-// assetFilter restricts a UTxO listing to outputs holding one asset.
+// assetFilter restricts a UTxO listing to outputs holding one asset, or with
+// lovelaceOnly to outputs holding no native asset at all.
 type assetFilter struct {
-	policyID  []byte
-	assetName []byte
+	policyID     []byte
+	assetName    []byte
+	lovelaceOnly bool
 }
 
 // parseUTxOAddress parses the address of a UTxO listing. Errors wrap
 // ErrInvalidAddress.
 func (a *NodeAdapter) parseUTxOAddress(
 	address string,
-) (lcommon.Address, error) {
-	addr, err := lcommon.NewAddress(address)
+) (lcommon.Address, bool, error) {
+	// A bare payment credential lists the UTxOs of every address carrying
+	// it, as Blockfrost's paymentCred does, and has no network to check.
+	addr, isPaymentCred, err := paymentCredAddress(address)
+	if isPaymentCred || err != nil {
+		if err != nil {
+			err = fmt.Errorf(
+				"parse address %q: %w: %w",
+				address,
+				ErrInvalidAddress,
+				err,
+			)
+		}
+		return addr, isPaymentCred, err
+	}
+	addr, err = lcommon.NewAddress(address)
 	if err != nil {
-		return lcommon.Address{}, fmt.Errorf(
+		return lcommon.Address{}, false, fmt.Errorf(
 			"parse address %q: %w: %w",
 			address,
 			ErrInvalidAddress,
@@ -3683,18 +3707,18 @@ func (a *NodeAdapter) parseUTxOAddress(
 	// The match is on the exact address, so a foreign-network address would
 	// list nothing rather than being rejected as Blockfrost does.
 	if addr.NetworkId() != uint(a.networkID()) {
-		return lcommon.Address{}, fmt.Errorf(
+		return lcommon.Address{}, false, fmt.Errorf(
 			"address %q network mismatch: %w",
 			address,
 			ErrInvalidAddress,
 		)
 	}
-	return addr, nil
+	return addr, false, nil
 }
 
 // ValidateUTxOAddress reports whether the UTxO listings accept address.
 func (a *NodeAdapter) ValidateUTxOAddress(address string) error {
-	_, err := a.parseUTxOAddress(address)
+	_, _, err := a.parseUTxOAddress(address)
 	return err
 }
 
@@ -3703,14 +3727,23 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	params PaginationParams,
 	filter *assetFilter,
 ) ([]AddressUTXOInfo, int, error) {
-	addr, err := a.parseUTxOAddress(address)
+	addr, isPaymentCred, err := a.parseUTxOAddress(address)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	pattern, err := models.ExactUtxoAddressPattern(addr)
-	if err != nil {
-		return nil, 0, err
+	var pattern models.UtxoAddressPattern
+	if isPaymentCred {
+		paymentScript := models.PaymentScriptFromAddress(addr)
+		pattern = models.UtxoAddressPattern{
+			PaymentPart:   addr.PaymentKeyHash().Bytes(),
+			PaymentScript: &paymentScript,
+		}
+	} else {
+		pattern, err = models.ExactUtxoAddressPattern(addr)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
@@ -3729,9 +3762,10 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 		total    int
 		indexed  bool
 	)
-	// The address index carries no asset predicate, so an asset-filtered
-	// listing always takes the bounded candidate scan.
-	if filter == nil {
+	// The address index carries no asset predicate and is keyed by the
+	// exact address, so an asset-filtered or payment-credential listing
+	// always takes the bounded candidate scan.
+	if filter == nil && !isPaymentCred {
 		pageRefs, total, indexed, err = db.UtxoRefsByIndexedAddressPage(
 			ctx,
 			addr,
@@ -3748,7 +3782,18 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 			)
 		}
 	}
-	if !indexed {
+	if isPaymentCred {
+		pageRefs, total, err = a.paymentCredUtxoRefs(
+			ctx, pattern, params, offset, filter, txn,
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf(
+				"get address UTxOs for %q: %w",
+				address,
+				err,
+			)
+		}
+	} else if !indexed {
 		query := &models.UtxoWithOrderingQuery{
 			AddressPatterns: []models.UtxoAddressPattern{pattern},
 			Limit:           matchLimit,
@@ -3758,9 +3803,11 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 			// The asset predicate has no index, so scan every candidate to
 			// report the exact total.
 			query.Limit = math.MaxInt
-			query.FilterByAsset = true
-			query.AssetPolicyID = filter.policyID
-			query.AssetName = filter.assetName
+			if !filter.lovelaceOnly {
+				query.FilterByAsset = true
+				query.AssetPolicyID = filter.policyID
+				query.AssetName = filter.assetName
+			}
 		}
 		refs, exhausted, scanErr := db.MatchingUtxoRefsByAddressWithOrderingBounded(
 			ctx,
@@ -3774,6 +3821,18 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 				address,
 				scanErr,
 			)
+		}
+		if filter != nil && filter.lovelaceOnly {
+			// The store has no "holds no asset" predicate, so read every
+			// candidate's assets and keep the pure-lovelace outputs.
+			refs, err = a.lovelaceOnlyUtxoRefs(ctx, refs, txn)
+			if err != nil {
+				return nil, 0, fmt.Errorf(
+					"get address UTxOs for %q: %w",
+					address,
+					err,
+				)
+			}
 		}
 		pageRefs, total = addressUtxoPageRefs(
 			refs,
@@ -3790,6 +3849,14 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 			address,
 			err,
 		)
+	}
+	if len(paged) == 0 {
+		//nolint:contextcheck // UtxosWithHistory takes its context from txn
+		if err := a.checkUTxOListingTarget(
+			address, pattern, filter, txn,
+		); err != nil {
+			return nil, 0, err
+		}
 	}
 	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged)
 	if err != nil {
@@ -3817,6 +3884,12 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	for _, utxo := range paged {
 		txKey := hex.EncodeToString(utxo.TxId)
 		var inlineDatum, referenceScriptHash *string
+		// A payment-credential listing spans address forms, so each row
+		// names the address that holds it.
+		holder := address
+		if isPaymentCred && len(utxo.Address) > 0 {
+			holder = string(utxo.Address)
+		}
 		ref, err := utxoRef(utxo.Utxo)
 		if err != nil {
 			return nil, 0, err
@@ -3826,10 +3899,13 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 				cborBytes,
 			); decodeErr == nil {
 				inlineDatum, referenceScriptHash = utxoDatumAndScriptRef(output)
+				if isPaymentCred {
+					holder = output.Address().String()
+				}
 			}
 		}
 		ret = append(ret, AddressUTXOInfo{
-			Address:             address,
+			Address:             holder,
 			TxHash:              txKey,
 			TxIndex:             utxo.OutputIdx,
 			OutputIndex:         utxo.OutputIdx,
@@ -3841,6 +3917,135 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 		})
 	}
 	return ret, total, nil
+}
+
+// paymentCredUtxoRefs pages a payment-credential UTxO listing. The SQL
+// credential predicate is the whole match, with no exact-address filtering of
+// output CBOR, so the store counts and pages it directly.
+func (a *NodeAdapter) paymentCredUtxoRefs(
+	ctx context.Context,
+	pattern models.UtxoAddressPattern,
+	params PaginationParams,
+	offset int,
+	filter *assetFilter,
+	txn *database.Txn,
+) ([]models.UtxoId, int, error) {
+	db := a.db()
+	query := &models.UtxoWithOrderingQuery{
+		AddressPatterns: []models.UtxoAddressPattern{pattern},
+		Descending:      params.Order == PaginationOrderDesc,
+	}
+	if filter != nil && filter.lovelaceOnly {
+		rows, err := db.UtxosByAddressWithOrdering(ctx, query, txn)
+		if err != nil {
+			return nil, 0, err
+		}
+		refs := make([]models.UtxoId, 0, len(rows))
+		for _, row := range rows {
+			if len(row.Assets) == 0 {
+				refs = append(refs, models.UtxoId{
+					Hash: row.TxId,
+					Idx:  row.OutputIdx,
+				})
+			}
+		}
+		page, total := addressUtxoPageRefs(
+			refs, true, offset, offset+params.Count,
+		)
+		return page, total, nil
+	}
+	if filter != nil {
+		query.FilterByAsset = true
+		query.AssetPolicyID = filter.policyID
+		query.AssetName = filter.assetName
+	}
+	total, err := db.CountUtxosByAddressWithOrdering(ctx, query, txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	if offset >= total {
+		return []models.UtxoId{}, total, nil
+	}
+	query.SkipAssets = true
+	query.Limit = params.Count
+	query.Offset = offset
+	rows, err := db.UtxosByAddressWithOrdering(ctx, query, txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	refs := make([]models.UtxoId, 0, len(rows))
+	for _, row := range rows {
+		refs = append(refs, models.UtxoId{Hash: row.TxId, Idx: row.OutputIdx})
+	}
+	return refs, total, nil
+}
+
+// lovelaceOnlyUtxoRefs keeps the refs, in order, whose outputs hold no
+// native asset: Blockfrost's "lovelace" asset selects exactly those.
+func (a *NodeAdapter) lovelaceOnlyUtxoRefs(
+	ctx context.Context,
+	refs []models.UtxoId,
+	txn *database.Txn,
+) ([]models.UtxoId, error) {
+	rows, err := a.orderedUtxosByRefs(ctx, refs, txn)
+	if err != nil {
+		return nil, err
+	}
+	kept := make([]models.UtxoId, 0, len(rows))
+	for _, row := range rows {
+		if len(row.Assets) == 0 {
+			kept = append(kept, models.UtxoId{
+				Hash: row.TxId,
+				Idx:  row.OutputIdx,
+			})
+		}
+	}
+	return kept, nil
+}
+
+// checkUTxOListingTarget runs Blockfrost's existence checks for a UTxO
+// listing with no rows: an address no output ever paid is not found, and so
+// is an asset never minted, checked after the address.
+func (a *NodeAdapter) checkUTxOListingTarget(
+	address string,
+	pattern models.UtxoAddressPattern,
+	filter *assetFilter,
+	txn *database.Txn,
+) error {
+	// Spent outputs count: Blockfrost asks whether any output ever paid the
+	// address, not whether one is still live.
+	//nolint:contextcheck // UtxosWithHistory takes its context from txn
+	outputs, err := a.db().UtxosWithHistory(&models.UtxoHistoryQuery{
+		AddressPatterns: []models.UtxoAddressPattern{pattern},
+		Status:          models.UtxoHistoryStatusAll,
+		Limit:           1,
+	}, txn)
+	if err != nil {
+		return fmt.Errorf("find outputs of %q: %w", address, err)
+	}
+	if len(outputs) == 0 {
+		return fmt.Errorf("address %q: %w", address, ErrAddressNotFound)
+	}
+	if filter == nil || filter.lovelaceOnly {
+		return nil
+	}
+	known, err := a.assetKnown(
+		lcommon.NewBlake2b224(filter.policyID),
+		filter.assetName,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return err
+	}
+	if !known {
+		return fmt.Errorf(
+			"asset %x%x: %w",
+			filter.policyID,
+			filter.assetName,
+			ErrAssetNotFound,
+		)
+	}
+	return nil
 }
 
 func addressUtxoPageRefs(

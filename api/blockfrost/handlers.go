@@ -1010,16 +1010,7 @@ func (b *Blockfrost) handleAddressUTXOs(
 	address := r.PathValue("address")
 	utxos, total, err := b.node.AddressUTXOs(r.Context(), address, params)
 	if err != nil {
-		b.logger.Error(
-			"failed to get address utxos",
-			"address", address,
-			"error", err,
-		)
-		writeNodeQueryError(
-			w,
-			err,
-			"failed to retrieve address UTxOs",
-		)
+		b.writeAddressQueryError(w, err, address, "address UTxOs")
 		return
 	}
 
