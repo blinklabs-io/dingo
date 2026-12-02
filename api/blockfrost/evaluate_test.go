@@ -69,11 +69,21 @@ func postEvaluate(
 func requireEvaluationEnvelope(
 	t *testing.T,
 	w *httptest.ResponseRecorder,
-) TransactionEvaluationEnvelope {
+) evaluationEnvelope {
 	t.Helper()
-	var got TransactionEvaluationEnvelope
+	var got evaluationEnvelope
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
 	return got
+}
+
+// evaluationEnvelope is the success form of TransactionEvaluationEnvelope as
+// a client decodes it.
+type evaluationEnvelope struct {
+	Type        string                      `json:"type"`
+	ServiceName string                      `json:"servicename"`
+	MethodName  string                      `json:"methodname"`
+	Result      TransactionEvaluationResult `json:"result"`
+	Reflection  ogmiosReflection            `json:"reflection"`
 }
 
 // TestHandleTransactionEvaluateReturnsOgmiosEnvelope pins the response shape
@@ -99,6 +109,8 @@ func TestHandleTransactionEvaluateReturnsOgmiosEnvelope(t *testing.T) {
 		"spend:0": {Memory: 1700, Steps: 476468},
 		"mint:0":  {Memory: 42, Steps: 99},
 	}, got.Result.EvaluationResult)
+	// Blockfrost clients match the response to their request by it.
+	assert.NotEmpty(t, got.Reflection.ID)
 }
 
 // TestHandleTransactionEvaluateAcceptsEncodedPayloads covers the encodings
@@ -135,10 +147,51 @@ func TestHandleTransactionEvaluateAcceptsEncodedPayloads(t *testing.T) {
 	}
 }
 
-func TestHandleTransactionEvaluateRejectsInvalidTransaction(t *testing.T) {
+// An undecodable transaction is the client fault Ogmios returns, relayed by
+// Blockfrost with status 200, on both endpoints.
+func TestHandleTransactionEvaluateInvalidTransactionIsClientFault(
+	t *testing.T,
+) {
 	t.Parallel()
 
-	node := &mockNode{transactionEvaluationErr: ErrInvalidTransaction}
+	for _, tc := range []struct{ target, contentType, body string }{
+		{
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			hex.EncodeToString(rawEvaluateTxCbor),
+		},
+		{
+			"/api/v0/utils/txs/evaluate/utxos",
+			"application/json",
+			`{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor) + `"}`,
+		},
+	} {
+		node := &mockNode{transactionEvaluationErr: fmt.Errorf(
+			"%w: unknown transaction type",
+			ErrInvalidTransaction,
+		)}
+		w := postEvaluate(t, node, tc.target, tc.contentType, tc.body)
+
+		assert.Equal(t, http.StatusOK, w.Code, tc.target)
+		var got ogmiosFault
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+		assert.Equal(t, "jsonwsp/fault", got.Type, tc.target)
+		assert.Equal(t, "client", got.Fault.Code, tc.target)
+		assert.True(t, strings.HasPrefix(
+			got.Fault.String,
+			"Invalid request: Deserialisation failure while decoding "+
+				"serialised transaction. CBOR failed with error: ",
+		), got.Fault.String)
+		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+	}
+}
+
+func TestHandleTransactionEvaluateIncompatibleEra(t *testing.T) {
+	t.Parallel()
+
+	node := &mockNode{
+		transactionEvaluationErr: &IncompatibleEraError{Era: "Mary"},
+	}
 	w := postEvaluate(
 		t,
 		node,
@@ -147,10 +200,17 @@ func TestHandleTransactionEvaluateRejectsInvalidTransaction(t *testing.T) {
 		hex.EncodeToString(rawEvaluateTxCbor),
 	)
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var got ErrorResponse
+	assert.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
-	assert.Equal(t, "Invalid transaction CBOR.", got.Message)
+	assert.Equal(t, "jsonwsp/response", got["type"])
+	assert.Equal(
+		t,
+		map[string]any{
+			"EvaluationFailure": map[string]any{"IncompatibleEra": "Mary"},
+		},
+		got["result"],
+	)
 }
 
 func TestHandleTransactionEvaluateRequiresCBOR(t *testing.T) {
@@ -241,10 +301,11 @@ func TestHandleTransactionEvaluateUtxos(t *testing.T) {
 	}, got.Result.EvaluationResult)
 }
 
-// TestHandleTransactionEvaluateUtxosRejectsAdditionalUtxoSet refuses a set the
-// ledger evaluator cannot honor, rather than returning execution units
-// computed without it.
-func TestHandleTransactionEvaluateUtxosRejectsAdditionalUtxoSet(t *testing.T) {
+// TestHandleTransactionEvaluateUtxosRejectsMalformedAdditionalUtxoSet refuses
+// an entry that names no UTxO rather than evaluating without it.
+func TestHandleTransactionEvaluateUtxosRejectsMalformedAdditionalUtxoSet(
+	t *testing.T,
+) {
 	t.Parallel()
 
 	node := evaluateTestNode()
@@ -273,7 +334,7 @@ func TestHandleTransactionEvaluateUtxosRejectsAdditionalUtxoSet(t *testing.T) {
 	assert.Nil(t, node.transactionEvaluateCbor)
 	var got ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
-	assert.Equal(t, "additionalUtxoSet is not supported.", got.Message)
+	assert.Contains(t, got.Message, "invalid additionalUtxoSet entry 0")
 }
 
 func TestHandleTransactionEvaluateUtxosRequiresJSON(t *testing.T) {
@@ -490,9 +551,10 @@ type stubEvaluator struct {
 	calls   int
 }
 
-func (s *stubEvaluator) EvaluateTxContext(
+func (s *stubEvaluator) EvaluateTxWithUtxosContext(
 	_ context.Context,
 	tx lcommon.Transaction,
+	_ []lcommon.Utxo,
 ) (
 	uint64,
 	lcommon.ExUnits,
@@ -529,6 +591,7 @@ func TestTransactionEvaluateStorageFailureIsNotAnEvaluationFailure(
 			result, err := adapter.TransactionEvaluate(
 				t.Context(),
 				submitTestTxCbor(t),
+				nil,
 			)
 
 			require.Error(t, err)
@@ -561,7 +624,11 @@ func TestTransactionEvaluateScriptFailureStaysAnEvaluationFailure(
 	evaluator := &stubEvaluator{err: evalErr}
 	adapter := &NodeAdapter{evaluator: evaluator}
 
-	_, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrTransactionEvaluation)
@@ -585,7 +652,11 @@ func TestTransactionEvaluateReturnsExecutionUnits(t *testing.T) {
 	}
 	adapter := &NodeAdapter{evaluator: evaluator}
 
-	result, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	result, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.NoError(t, err)
 	assert.Equal(t, 1, evaluator.calls)
@@ -601,7 +672,11 @@ func TestTransactionEvaluateWithoutEvaluatorIsUnavailable(t *testing.T) {
 
 	adapter := &NodeAdapter{}
 
-	_, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.ErrorIs(t, err, ErrLedgerUnavailable)
 }
@@ -649,7 +724,11 @@ func TestTransactionEvaluateOverloadIsReportedAsOverload(t *testing.T) {
 		evaluator: &stubEvaluator{err: ledger.ErrEvaluationBusy},
 	}
 
-	_, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.ErrorIs(t, err, ErrEvaluationOverloaded)
 	assert.NotErrorIs(t, err, ErrTransactionEvaluation)

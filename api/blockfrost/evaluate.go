@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/google/uuid"
 )
 
 const (
@@ -51,12 +53,12 @@ type transactionEvaluateUtxosRequest struct {
 // result.EvaluationResult, so the envelope is part of the wire contract
 // rather than decoration.
 type TransactionEvaluationEnvelope struct {
-	Type        string                      `json:"type"`
-	Version     string                      `json:"version"`
-	ServiceName string                      `json:"servicename"`
-	MethodName  string                      `json:"methodname"`
-	Result      TransactionEvaluationResult `json:"result"`
-	Reflection  any                         `json:"reflection"`
+	Type        string           `json:"type"`
+	Version     string           `json:"version"`
+	ServiceName string           `json:"servicename"`
+	MethodName  string           `json:"methodname"`
+	Result      any              `json:"result"`
+	Reflection  ogmiosReflection `json:"reflection"`
 }
 
 // TransactionEvaluationResult holds the execution units of a successful
@@ -65,20 +67,66 @@ type TransactionEvaluationResult struct {
 	EvaluationResult TransactionEvaluationResponse `json:"EvaluationResult"`
 }
 
-// newTransactionEvaluationEnvelope wraps an execution-unit map in the Ogmios
+// transactionEvaluationFailure is the result of an evaluation Ogmios refuses
+// for a reason other than a script failure.
+type transactionEvaluationFailure struct {
+	EvaluationFailure map[string]string `json:"EvaluationFailure"`
+}
+
+// ogmiosReflection echoes the request mirror Blockfrost sends Ogmios, a
+// fresh identifier per request, which clients match responses by.
+type ogmiosReflection struct {
+	ID string `json:"id"`
+}
+
+// ogmiosFault is the Ogmios v5 response to a request it cannot process.
+// Blockfrost relays it with status 200, as Ogmios answers it.
+type ogmiosFault struct {
+	Type        string           `json:"type"`
+	Version     string           `json:"version"`
+	ServiceName string           `json:"servicename"`
+	Fault       ogmiosFaultBody  `json:"fault"`
+	Reflection  ogmiosReflection `json:"reflection"`
+}
+
+type ogmiosFaultBody struct {
+	Code   string `json:"code"`
+	String string `json:"string"`
+}
+
+func newOgmiosReflection() ogmiosReflection {
+	return ogmiosReflection{ID: uuid.NewString()}
+}
+
+// newTransactionEvaluationEnvelope wraps an evaluation result in the Ogmios
 // v5 response envelope.
 func newTransactionEvaluationEnvelope(
-	result TransactionEvaluationResponse,
+	result any,
 ) TransactionEvaluationEnvelope {
 	return TransactionEvaluationEnvelope{
 		Type:        "jsonwsp/response",
 		Version:     "1.0",
 		ServiceName: "ogmios",
 		MethodName:  "EvaluateTx",
-		Result: TransactionEvaluationResult{
-			EvaluationResult: result,
+		Result:      result,
+		Reflection:  newOgmiosReflection(),
+	}
+}
+
+// newTransactionDecodeFault is the client fault Ogmios returns for a
+// transaction that does not deserialise.
+func newTransactionDecodeFault(err error) ogmiosFault {
+	return ogmiosFault{
+		Type:        "jsonwsp/fault",
+		Version:     "1.0",
+		ServiceName: "ogmios",
+		Fault: ogmiosFaultBody{
+			Code: "client",
+			String: "Invalid request: Deserialisation failure while " +
+				"decoding serialised transaction. CBOR failed with error: " +
+				err.Error() + ".",
 		},
-		Reflection: nil,
+		Reflection: newOgmiosReflection(),
 	}
 }
 
@@ -146,6 +194,7 @@ func (b *Blockfrost) handleTransactionEvaluate(
 		ledger.WithEvaluationSource(r.Context(), r.RemoteAddr),
 		w,
 		payload,
+		nil,
 	)
 }
 
@@ -176,22 +225,16 @@ func (b *Blockfrost) handleTransactionEvaluateUtxos(
 		)
 		return
 	}
-	// Evaluation resolves inputs from the ledger's own UTxO set, so a
-	// caller-supplied set would silently not be honored. Rejecting it keeps
-	// the execution units the endpoint returns truthful.
-	if len(req.AdditionalUtxoSet) > 0 {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"additionalUtxoSet is not supported.",
-		)
+	additional, err := parseAdditionalUtxoSet(req.AdditionalUtxoSet)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Bad Request", err.Error())
 		return
 	}
 	b.evaluateTransaction(
 		ledger.WithEvaluationSource(r.Context(), r.RemoteAddr),
 		w,
 		[]byte(req.Cbor),
+		additional,
 	)
 }
 
@@ -201,6 +244,7 @@ func (b *Blockfrost) evaluateTransaction(
 	ctx context.Context,
 	w http.ResponseWriter,
 	payload []byte,
+	additional []lcommon.Utxo,
 ) {
 	txCbor, err := decodeTransactionPayload(payload)
 	if err != nil {
@@ -212,7 +256,7 @@ func (b *Blockfrost) evaluateTransaction(
 		)
 		return
 	}
-	result, err := b.node.TransactionEvaluate(ctx, txCbor)
+	result, err := b.node.TransactionEvaluate(ctx, txCbor, additional)
 	if err != nil {
 		// Evaluation reads the UTxO set, so a storage fault returns on the
 		// same path as a transaction that cannot be evaluated. Answering it
@@ -242,11 +286,18 @@ func (b *Blockfrost) evaluateTransaction(
 			return
 		}
 		if errors.Is(err, ErrInvalidTransaction) {
-			writeError(
+			writeJSON(w, http.StatusOK, newTransactionDecodeFault(err))
+			return
+		}
+		if eraErr, ok := errors.AsType[*IncompatibleEraError](err); ok {
+			writeJSON(
 				w,
-				http.StatusBadRequest,
-				"Bad Request",
-				"Invalid transaction CBOR.",
+				http.StatusOK,
+				newTransactionEvaluationEnvelope(transactionEvaluationFailure{
+					EvaluationFailure: map[string]string{
+						"IncompatibleEra": eraErr.Era,
+					},
+				}),
 			)
 			return
 		}
@@ -280,7 +331,13 @@ func (b *Blockfrost) evaluateTransaction(
 		)
 		return
 	}
-	writeJSON(w, http.StatusOK, newTransactionEvaluationEnvelope(result))
+	writeJSON(
+		w,
+		http.StatusOK,
+		newTransactionEvaluationEnvelope(
+			TransactionEvaluationResult{EvaluationResult: result},
+		),
+	)
 }
 
 // requireContentType enforces the media type an endpoint accepts, writing the

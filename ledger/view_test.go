@@ -5624,6 +5624,79 @@ func TestLedgerStateEvaluateTxPinsEpochStartSlot(t *testing.T) {
 	require.NoError(t, dbtest.CloseDatabase(db))
 }
 
+// TestLedgerStateEvaluateTxResolvesSuppliedUtxos pins that inputs supplied
+// to an evaluation resolve to the caller's outputs ahead of storage, and that
+// an input not supplied still reaches storage.
+func TestLedgerStateEvaluateTxResolvesSuppliedUtxos(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+
+	suppliedInput, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0xff}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+	missingInput, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0xee}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+	suppliedOutput, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(3_000_000).
+		Build()
+	require.NoError(t, err)
+
+	var resolved lcommon.Utxo
+	var resolveErr, missingErr error
+	capturingEra := eras.ShelleyEraDesc
+	capturingEra.EvaluateTxFunc = func(
+		_ lcommon.Transaction,
+		ls lcommon.LedgerState,
+		_ lcommon.ProtocolParameters,
+	) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+		resolved, resolveErr = ls.UtxoById(suppliedInput)
+		_, missingErr = ls.UtxoById(missingInput)
+		return 0, lcommon.ExUnits{}, nil, nil
+	}
+	ls := &LedgerState{
+		db:             db,
+		currentEra:     capturingEra,
+		currentPParams: dijkstraTestProtocolParameters(),
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	}
+	fxAttachLedgerDB(t, ls)
+	ls.metrics.init(prometheus.NewRegistry())
+	ls.Lock()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+
+	txBuilder := mockledger.NewTransactionBuilder()
+	txBuilder.WithId(bytes.Repeat([]byte{0xda}, lcommon.Blake2b256Size))
+	txBuilder.WithType(gledger.TxTypeShelley)
+	txBuilder.WithValid(true)
+	txBuilder.WithInputs(suppliedInput, missingInput)
+	txBuilder.WithOutputs(suppliedOutput)
+	tx, err := txBuilder.Build()
+	require.NoError(t, err)
+
+	_, _, _, err = ls.EvaluateTxWithUtxosContext(
+		t.Context(),
+		tx,
+		[]lcommon.Utxo{{Id: suppliedInput, Output: suppliedOutput}},
+	)
+	require.NoError(t, err)
+	require.NoError(t, resolveErr)
+	assert.Equal(t, uint64(3_000_000), resolved.Output.Amount().Uint64())
+	require.ErrorIs(t, missingErr, database.ErrUtxoNotFound)
+
+	require.NoError(t, dbtest.CloseDatabase(db))
+}
+
 // TestLedgerViewMinPoolMargin guards the CIP-23 bridge: MinPoolMargin() must
 // forward from the LedgerState embedded via the named ls field, since Go does
 // not promote methods across a named (non-embedded) field. Without this

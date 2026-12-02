@@ -1,0 +1,161 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package blockfrost
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	suppliedTxID   = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	suppliedPolicy = "4dd621146cc23200ca53e23dce710abc2447c69d6818f30a43c73342"
+	suppliedScript = "480101002324992601"
+	suppliedDatum  = "ee155ace9c40292074cb6aff8c9ccdd273c81648ff1149ef36bcea6ebb8a3e25"
+)
+
+// The entries are the supplied-UTxO forms of Blockfrost's conformance
+// fixtures: a reference script, an inline datum, and a datum hash with assets.
+func TestHandleTransactionEvaluateUtxosPassesAdditionalUtxoSet(t *testing.T) {
+	t.Parallel()
+
+	node := evaluateTestNode()
+	body := `{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor) + `",
+"additionalUtxoSet":[
+ [{"txId":"` + suppliedTxID + `","index":0},
+  {"address":"addr_test1vqqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgasfzjt",
+   "value":{"coins":3000000},"script":{"plutus:v3":"` + suppliedScript + `"}}],
+ [{"txId":"` + suppliedTxID + `","index":1},
+  {"address":"addr_test1wql5z3vh409n6694ga6yh3fcpwhgnnj6n6rdnrsu72q776gkxjpdv",
+   "value":{"coins":3000000},"datum":"01"}],
+ [{"txId":"` + suppliedTxID + `","index":2},
+  {"address":"addr_test1wql5z3vh409n6694ga6yh3fcpwhgnnj6n6rdnrsu72q776gkxjpdv",
+   "value":{"coins":18446744073709551615,
+            "assets":{"` + suppliedPolicy + `.0102":7,"` + suppliedPolicy + `":1}},
+   "datumHash":"` + suppliedDatum + `"}]]}`
+	w := postEvaluate(
+		t,
+		node,
+		"/api/v0/utils/txs/evaluate/utxos",
+		"application/json",
+		body,
+	)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	utxos := node.transactionEvaluateUtxos
+	require.Len(t, utxos, 3)
+	for i, utxo := range utxos {
+		assert.Equal(t, suppliedTxID, utxo.Id.Id().String())
+		assert.Equal(t, uint32(i), utxo.Id.Index()) //nolint:gosec
+	}
+
+	scriptRef := utxos[0].Output.ScriptRef()
+	require.NotNil(t, scriptRef)
+	assert.Equal(
+		t,
+		suppliedPolicy,
+		scriptRef.Hash().String(),
+		"the reference script is the one the fixture's mint policy names",
+	)
+	assert.Equal(
+		t,
+		"addr_test1vqqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgasfzjt",
+		utxos[0].Output.Address().String(),
+	)
+
+	datum := utxos[1].Output.Datum()
+	require.NotNil(t, datum)
+	assert.Equal(t, []byte{0x01}, datum.Cbor())
+
+	hash := utxos[2].Output.DatumHash()
+	require.NotNil(t, hash)
+	assert.Equal(t, suppliedDatum, hash.String())
+	assert.Equal(
+		t,
+		uint64(18446744073709551615),
+		utxos[2].Output.Amount().Uint64(),
+	)
+	assets := utxos[2].Output.Assets()
+	require.NotNil(t, assets)
+	policy := lcommon.NewBlake2b224(mustDecodeHex(t, suppliedPolicy))
+	assert.Equal(t, int64(7), assets.Asset(policy, []byte{0x01, 0x02}).Int64())
+	assert.Equal(t, int64(1), assets.Asset(policy, nil).Int64())
+}
+
+func TestParseAdditionalUtxoSetRejectsMalformedEntries(t *testing.T) {
+	t.Parallel()
+
+	in := `{"txId":"` + suppliedTxID + `","index":0}`
+	addr := `"address":"addr_test1wql5z3vh409n6694ga6yh3fcpwhgnnj6n6rdnrsu72q776gkxjpdv"`
+	for name, entry := range map[string]string{
+		"not a pair":       `[` + in + `]`,
+		"short tx id":      `[{"txId":"ff","index":0},{` + addr + `,"value":{"coins":1}}]`,
+		"missing index":    `[{"txId":"` + suppliedTxID + `"},{` + addr + `,"value":{"coins":1}}]`,
+		"missing coins":    `[` + in + `,{` + addr + `,"value":{}}]`,
+		"negative coins":   `[` + in + `,{` + addr + `,"value":{"coins":-1}}]`,
+		"bad address":      `[` + in + `,{"address":"addr_test1","value":{"coins":1}}]`,
+		"both datum kinds": `[` + in + `,{` + addr + `,"value":{"coins":1},"datum":"01","datumHash":"` + suppliedDatum + `"}]`,
+		"short datum hash": `[` + in + `,{` + addr + `,"value":{"coins":1},"datumHash":"ee"}]`,
+		"native script":    `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"native":"00"}}]`,
+		"bad asset policy": `[` + in + `,{` + addr + `,"value":{"coins":1,"assets":{"aa":1}}}]`,
+		"negative asset":   `[` + in + `,{` + addr + `,"value":{"coins":1,"assets":{"` + suppliedPolicy + `":-1}}}]`,
+	} {
+		_, err := parseAdditionalUtxoSet(
+			[]json.RawMessage{json.RawMessage(entry)},
+		)
+		require.ErrorIs(t, err, errInvalidAdditionalUtxo, name)
+	}
+}
+
+// Ogmios decodes from the newest era down and names any transaction in the
+// shared Shelley-Allegra-Mary format "Mary"; the transaction is Blockfrost's
+// incompatible-era fixture.
+func TestTransactionEvaluatePreAlonzoIsIncompatibleEra(t *testing.T) {
+	t.Parallel()
+
+	txCbor := mustDecodeHex(t, strings.Join([]string{
+		"83a300818258200ac82ea5bc0967a17d4a60e2474b01df72440673429ff89b2802d3bd2a38ec3e0101828258",
+		"3900e2fbc47df26fcd065c074c451e792599ea8fc159f76163ca4c2b520b58adbef896164ee7456ccb4eaa96",
+		"5a87a602b0e3b2825d7b4ee789b01a000f4240825839003c77cd7f3c07b3b0ba72044848592d2e5687569ad2",
+		"5b93a926392f5e83892080b40900e146e1c68f12ef6811773bd8740196cd211f3211de1af9b0595d021a0002",
+		"c5bda10081825820da818bbf3a082945884681d062147ca7dc3111d87fab415268749124a3ed1d3158405",
+		"9ca300a7d38abf454482a57281acdbbaab740b868978131f36117a224e6ba2be5248da0205296d7a8211506",
+		"d6430a2873c201831e326e5db68ac9e1403e520ef6",
+	}, ""))
+	evaluator := &stubEvaluator{}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(t.Context(), txCbor, nil)
+
+	eraErr, ok := errors.AsType[*IncompatibleEraError](err)
+	require.True(t, ok, "got %v", err)
+	assert.Equal(t, "Mary", eraErr.Era)
+	assert.Zero(t, evaluator.calls)
+}
+
+func mustDecodeHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	require.NoError(t, err)
+	return b
+}

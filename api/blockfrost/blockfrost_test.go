@@ -1061,6 +1061,7 @@ type mockNode struct {
 	transactionEvaluation         TransactionEvaluationResponse
 	transactionEvaluationCtx      context.Context
 	transactionEvaluateCbor       []byte
+	transactionEvaluateUtxos      []lcommon.Utxo
 	transactionCBOR               []byte
 	transactionMetadata           []TransactionMetadataInfo
 	transactionMetadataCBOR       []TransactionMetadataCBORInfo
@@ -1351,9 +1352,11 @@ func (m *mockNode) TransactionSubmit(
 func (m *mockNode) TransactionEvaluate(
 	ctx context.Context,
 	txCbor []byte,
+	additional []lcommon.Utxo,
 ) (TransactionEvaluationResponse, error) {
 	m.transactionEvaluationCtx = ctx
 	m.transactionEvaluateCbor = txCbor
+	m.transactionEvaluateUtxos = additional
 	return m.transactionEvaluation, m.transactionEvaluationErr
 }
 

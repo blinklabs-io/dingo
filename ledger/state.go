@@ -16958,6 +16958,25 @@ func (ls *LedgerState) EvaluateTxContext(
 	ctx context.Context,
 	tx lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	return ls.EvaluateTxWithUtxosContext(ctx, tx, nil)
+}
+
+// EvaluateTxWithUtxosContext evaluates transaction scripts as
+// EvaluateTxContext does, resolving any input or reference input found in
+// additional from that set before the ledger's own UTxO set. A supplied entry
+// shadows a live UTxO with the same reference.
+func (ls *LedgerState) EvaluateTxWithUtxosContext(
+	ctx context.Context,
+	tx lcommon.Transaction,
+	additional []lcommon.Utxo,
+) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	var supplied map[utxoref.Key]lcommon.Utxo
+	if len(additional) > 0 {
+		supplied = make(map[utxoref.Key]lcommon.Utxo, len(additional))
+		for _, utxo := range additional {
+			supplied[utxoref.ForInput(utxo.Id)] = utxo
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
@@ -17008,6 +17027,9 @@ func (ls *LedgerState) EvaluateTxContext(
 				txn:            txn,
 				ls:             ls,
 				epochStartSlot: consensusState.currentEpoch.StartSlot,
+				// UtxoById consults the intra-block overlay before
+				// storage, which is the precedence supplied UTxOs need.
+				intraBlockUtxos: supplied,
 			}).pinCommitteeState(
 				consensusState.currentEpoch.EpochId,
 				pp,
