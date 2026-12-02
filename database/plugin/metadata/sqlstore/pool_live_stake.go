@@ -37,8 +37,8 @@ import (
 // updates it in the same transaction, so at every commit each pool's row
 // equals those sums over the committed rows.
 //
-// pool_expiring_stake holds the same sums but pending, per pool and CIP-0163
-// expiration epoch, over the rows whose account has that nonzero
+// pool_expiring_stake holds the same sums, without pending credits, per pool
+// and CIP-0163 expiration epoch, over the rows whose account has that nonzero
 // expiration_epoch. A stake capture gated at epoch E subtracts the rows with
 // an expiration below E. A writer that knows the account's expiration adds
 // the row's change under it (addShareChange); trackDRepPower, which brackets

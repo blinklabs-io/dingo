@@ -24,8 +24,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// With the CIP-0163 gate on, every capture after the first is incremental and
-// equals the gated read of every credential, through a random history of UTxO
+// With the CIP-0163 gate on, every capture after the first, except the one
+// after a rewrite of every expiration (the activation stamp and its reset) or
+// a rollback, is incremental and equals the gated read of every credential,
+// through a random history of UTxO
 // moves, delegation moves, reward credits, accounts created with an
 // expiration, witness renewals, gate epochs passing expirations, a rollback
 // across the captures, and the one-time activation stamp and its reset. The

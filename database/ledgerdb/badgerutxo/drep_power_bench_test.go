@@ -118,8 +118,11 @@ func BenchmarkDRepPowerBoundaryRead(b *testing.B) {
 			}))
 			_, err := s.ViewDRepPower(func(v *badgerutxo.DRepPowerView) error {
 				got, _, err := v.Power(0, drep, nil, gate)
+				if err != nil {
+					return err
+				}
 				require.Equal(b, want, got, "DRep %d", d)
-				return err
+				return nil
 			})
 			require.NoError(b, err)
 		}

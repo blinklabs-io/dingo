@@ -576,10 +576,6 @@ func (s *Store) RenewAccountExpirations(
 	if len(refs) == 0 {
 		return nil
 	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
 	expiration, err := checkedInt64(expirationEpoch)
 	if err != nil {
 		return err
@@ -587,39 +583,45 @@ func (s *Store) RenewAccountExpirations(
 	// The expiration keys an account's drep_expiring_power and
 	// pool_expiring_stake contributions, and it decides whether a gated
 	// stake capture counts the credential, so the capture reads it again.
-	return s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
-		dirty := stakeDirtyBatch{}
-		for _, ref := range refs {
-			dirty.add(ref)
-		}
-		if err := s.drepPower().flushStakeDirty(ctx, db, dirty); err != nil {
-			return err
-		}
-		chunkSize := (s.dialect.ParameterLimit() - 1) / 2
-		for start := 0; start < len(refs); start += chunkSize {
-			end := min(start+chunkSize, len(refs))
-			predicates := make([]string, 0, end-start)
-			args := make([]any, 0, 1+(end-start)*2)
-			args = append(args, expiration)
-			for _, ref := range refs[start:end] {
-				predicates = append(
-					predicates,
-					"(credential_tag = ? AND staking_key = ?)",
-				)
-				args = append(args, ref.Tag, ref.Key)
-			}
-			query := "UPDATE account SET expiration_epoch = ? WHERE " +
-				strings.Join(predicates, " OR ")
-			if _, err := db.ExecContext(
-				ctx,
-				s.dialect.Rebind(query),
-				args...,
-			); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	// The account rows and those aggregates change in one transaction.
+	return s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			return s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+				dirty := stakeDirtyBatch{}
+				for _, ref := range refs {
+					dirty.add(ref)
+				}
+				if err := s.drepPower().flushStakeDirty(ctx, db, dirty); err != nil {
+					return err
+				}
+				chunkSize := (s.dialect.ParameterLimit() - 1) / 2
+				for start := 0; start < len(refs); start += chunkSize {
+					end := min(start+chunkSize, len(refs))
+					predicates := make([]string, 0, end-start)
+					args := make([]any, 0, 1+(end-start)*2)
+					args = append(args, expiration)
+					for _, ref := range refs[start:end] {
+						predicates = append(
+							predicates,
+							"(credential_tag = ? AND staking_key = ?)",
+						)
+						args = append(args, ref.Tag, ref.Key)
+					}
+					query := "UPDATE account SET expiration_epoch = ? WHERE " +
+						strings.Join(predicates, " OR ")
+					if _, err := db.ExecContext(
+						ctx,
+						s.dialect.Rebind(query),
+						args...,
+					); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		},
+	)
 }
 
 func (s *Store) StampAllActiveAccountExpirations(

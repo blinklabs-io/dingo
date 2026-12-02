@@ -255,3 +255,58 @@ func testGatedPoolCaptureScenario(t *testing.T, store *Store, seed uint64) {
 	require.NoError(t, store.RebuildRewardLiveStake(certSlot, nil))
 	check("live stake rebuilt")
 }
+
+// A write inside a bracket can reach credentials the bracket does not name:
+// a read barrier flushes the queued stake of every credential. Each of them
+// is accounted for by a bracket of its own, so pool_expiring_stake and
+// drep_expiring_power still equal a rebuild.
+func TestNestedBracketAccountsForCredentialsOutsideTheOuterSet(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	pool := bytes.Repeat([]byte{0x71}, 28)
+	drep := []byte("drep-a-credential-28-bytes-aaaa")
+	refs := []models.StakeCredentialRef{
+		models.NewStakeCredentialRef(0, powerKey(1)),
+		models.NewStakeCredentialRef(0, powerKey(2)),
+	}
+	for n := 1; n <= 2; n++ {
+		slot := uint64(100 + n)
+		require.NoError(t, store.CreateAccount(nil, &models.Account{
+			StakingKey: powerKey(n), Pool: pool, Drep: drep, Active: true,
+			AddedSlot: slot, ExpirationEpoch: 4,
+		}))
+		_, err := store.writeDB.Exec(
+			store.dialect.Rebind(`INSERT INTO stake_registration (staking_key, credential_tag, added_slot) VALUES (?, 0, ?)`),
+			powerKey(n), slot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(
+			store.dialect.Rebind(`INSERT INTO stake_delegation (staking_key, credential_tag, pool_key_hash, added_slot) VALUES (?, 0, ?, ?)`),
+			powerKey(n), pool, slot)
+		require.NoError(t, err)
+		require.NoError(t, store.withWriteTransaction(nil,
+			func(db queryer, ctx context.Context) error {
+				return store.refreshRewardLiveStakeAggregateDelta(
+					ctx, db, refs[n-1], slot+10, int64(1000*n),
+				)
+			}))
+	}
+	require.NoError(t, store.withWriteTransaction(nil,
+		func(db queryer, ctx context.Context) error {
+			return store.trackDRepPower(ctx, db, refs[:1],
+				func(ctx context.Context) error {
+					return store.trackDRepPower(ctx, db, refs,
+						func(ctx context.Context) error {
+							return store.refreshRewardLiveStakeAggregateDelta(
+								ctx, db, refs[1], 200, 500,
+							)
+						})
+				})
+		}))
+	got := poolExpiringRows(t, store, "nested bracket")
+	require.NoError(t, store.withWriteTransaction(nil,
+		func(db queryer, ctx context.Context) error {
+			return migrations.RebuildPoolExpiringStake(ctx, db, store.dialect.Rebind)
+		}))
+	require.Equal(t, poolExpiringRows(t, store, "rebuilt"), got)
+	expiringTablesMatchRebuild(t, store, "nested bracket")
+}

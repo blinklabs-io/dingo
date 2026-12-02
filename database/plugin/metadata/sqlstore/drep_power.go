@@ -156,6 +156,8 @@ func expirationOf(expiration sql.NullInt64) int64 {
 	return 0
 }
 
+// trackedDRepPowerKey holds, as a set of MapKeys, the credentials a
+// trackDRepPower bracket around the context already accounts for.
 type trackedDRepPowerKey struct{}
 
 type drepPowerBatchKey struct{}
@@ -373,22 +375,46 @@ func uniqueRefs(refs []models.StakeCredentialRef) []models.StakeCredentialRef {
 
 // trackDRepPower runs fn, which writes account or reward_live_stake rows of
 // refs only, and applies to drep_voting_power the difference between the
-// credentials' contributions before and after.
+// credentials' contributions before and after. Inside another bracket it
+// brackets only the refs the enclosing one does not name.
 func (s drepPowerOps) trackDRepPower(
 	ctx context.Context,
 	db queryer,
 	refs []models.StakeCredentialRef,
 	fn func(context.Context) error,
 ) error {
-	if len(refs) == 0 || !untrackedDRepPower(ctx) {
+	if len(refs) == 0 {
 		return fn(ctx)
 	}
 	refs = uniqueRefs(refs)
+	// An enclosing bracket accounts only for its own credentials. A write
+	// that reaches others, such as a read barrier flushing the queued stake
+	// of every credential, brackets those itself.
+	covered, _ := ctx.Value(trackedDRepPowerKey{}).(map[string]struct{})
+	if covered != nil {
+		uncovered := refs[:0:0]
+		for _, ref := range refs {
+			if _, ok := covered[ref.MapKey()]; !ok {
+				uncovered = append(uncovered, ref)
+			}
+		}
+		if len(uncovered) == 0 {
+			return fn(ctx)
+		}
+		refs = uncovered
+	}
+	tracked := make(map[string]struct{}, len(covered)+len(refs))
+	for key := range covered {
+		tracked[key] = struct{}{}
+	}
+	for _, ref := range refs {
+		tracked[ref.MapKey()] = struct{}{}
+	}
 	before, beforeSplits, err := s.readAccountPowers(ctx, db, refs)
 	if err != nil {
 		return err
 	}
-	if err := fn(context.WithValue(ctx, trackedDRepPowerKey{}, true)); err != nil {
+	if err := fn(context.WithValue(ctx, trackedDRepPowerKey{}, tracked)); err != nil {
 		return err
 	}
 	after, afterSplits, err := s.readAccountPowers(ctx, db, refs)

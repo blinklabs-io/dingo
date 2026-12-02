@@ -77,6 +77,23 @@ func testSetGatedStakeCapture(t *testing.T, deferred bool, seed uint64) {
 	ref := func(name string) models.StakeCredentialRef {
 		return models.NewStakeCredentialRef(0, h.keys[name])
 	}
+	// resync takes the expiration and pool the store holds back into the
+	// model, after a write the model did not make: the activation stamp, a
+	// rollback and the boundary's staged changes. Later whole-account writes
+	// start from the model, so a stale one would undo them.
+	resync := func() {
+		t.Helper()
+		for _, name := range names {
+			stored, err := h.ls.ledgerDB().GetAccountByCredential(
+				ctx, 0, h.keys[name], true, nil,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, stored, name)
+			a := accounts[name]
+			a.ExpirationEpoch, a.Pool = stored.ExpirationEpoch, stored.Pool
+			accounts[name] = a
+		}
+	}
 
 	// capture runs the boundary; a deferred one reads the mark after the
 	// boundary commits exactly when its capture has no base.
@@ -129,11 +146,13 @@ func testSetGatedStakeCapture(t *testing.T, deferred bool, seed uint64) {
 		switch epoch {
 		case 4:
 			expiryRollbackActivate(t, h.ls, h.db, base+50, epoch)
+			resync()
 		case 7:
 			// Undo this epoch's later steps; the first stays as the block
 			// rolled back to.
 			runRollbackRecompute(t, h.ls, h.db, base)
 			fullReads++
+			resync()
 		}
 		// The boundary transaction stages, ahead of the SNAP read, a renewal
 		// of an expired account, an expiration that has passed, and a move of
@@ -165,5 +184,6 @@ func testSetGatedStakeCapture(t *testing.T, deferred bool, seed uint64) {
 		require.Equal(t, fullReads, uint64(h.spy.full),
 			"epoch %d: only the first capture and the one after a rollback read every credential",
 			epoch)
+		resync()
 	}
 }

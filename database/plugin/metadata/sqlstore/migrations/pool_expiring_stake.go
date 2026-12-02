@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strconv"
 )
 
 // SplitQueryer is what RebuildPoolExpiringStake runs on.
@@ -92,15 +91,15 @@ WHERE a.expiration_epoch > 0
 	for rows.Next() {
 		var pool []byte
 		var exp int64
-		var utxo, reward sql.NullString
+		var utxo, reward any
 		if err := rows.Scan(&pool, &exp, &utxo, &reward); err != nil {
 			return nil, nil, fmt.Errorf("read pool expiring stake: %w", err)
 		}
-		u, err := decimalAmount(utxo)
+		u, err := poolLiveStakeAmount(utxo)
 		if err != nil {
 			return nil, nil, err
 		}
-		r, err := decimalAmount(reward)
+		r, err := poolLiveStakeAmount(reward)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -109,10 +108,14 @@ WHERE a.expiration_epoch > 0
 		if !seen {
 			order = append(order, key)
 		}
-		s.utxo += u
-		s.reward += r
+		if s.utxo, err = addInt64(s.utxo, u); err != nil {
+			return nil, nil, err
+		}
+		if s.reward, err = addInt64(s.reward, r); err != nil {
+			return nil, nil, err
+		}
 		s.delegators++
-		if u+r > 0 {
+		if u > 0 || r > 0 {
 			s.funded++
 		}
 		sums[key] = s
@@ -121,17 +124,6 @@ WHERE a.expiration_epoch > 0
 		return nil, nil, err
 	}
 	return sums, order, rows.Close()
-}
-
-func decimalAmount(value sql.NullString) (int64, error) {
-	if !value.Valid || value.String == "" {
-		return 0, nil
-	}
-	v, err := strconv.ParseUint(value.String, 10, 63)
-	if err != nil {
-		return 0, fmt.Errorf("parse pool expiring stake amount %q: %w", value.String, err)
-	}
-	return int64(v), nil
 }
 
 func poolExpiringStakeBackfill(ctx context.Context, batch Batch) (BatchResult, error) {

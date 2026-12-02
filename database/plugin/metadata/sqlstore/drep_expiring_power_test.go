@@ -102,8 +102,8 @@ func dropZeroValues[K comparable](m map[K]uint64) map[K]uint64 {
 // nothing for a read and are ignored.
 func expiringTablesMatchRebuild(t *testing.T, store *Store, step string) {
 	t.Helper()
-	read := func() (map[string]int64, map[string]int64) {
-		power := map[string]int64{}
+	read := func() (map[string]string, map[string]int64) {
+		power := map[string]string{}
 		rows, err := store.writeDB.Query(`SELECT drep_type, drep, expiration_epoch, power, missing FROM drep_expiring_power`)
 		require.NoError(t, err, step)
 		for rows.Next() {
@@ -111,7 +111,7 @@ func expiringTablesMatchRebuild(t *testing.T, store *Store, step string) {
 			var drep []byte
 			require.NoError(t, rows.Scan(&typ, &drep, &exp, &p, &m), step)
 			if p != 0 || m != 0 {
-				power[fmt.Sprintf("%d/%x/%d", typ, drep, exp)] = p<<20 | m
+				power[fmt.Sprintf("%d/%x/%d", typ, drep, exp)] = fmt.Sprintf("%d/%d", p, m)
 			}
 		}
 		require.NoError(t, rows.Close(), step)
@@ -231,14 +231,44 @@ func testGatedDRepVotingPowerScenario(t *testing.T, store *Store, seed uint64) {
 				require.Equal(t, dropZeroValues(wantType), dropZeroValues(gotType),
 					name+" pending by type")
 			}
-			// The public reads, which add the pending credits.
-			_, err := store.GetDRepVotingPowerBatch(credRefs, gate, nil)
+			// The public reads add the pending credits to the base power.
+			gotBatch, err := store.GetDRepVotingPowerBatch(credRefs, gate, nil)
 			require.NoError(t, err, name)
-			_, err = store.GetDRepVotingPowerByType(
+			gotByType, err := store.GetDRepVotingPowerByType(
 				[]uint64{models.DrepTypeAlwaysAbstain, models.DrepTypeAlwaysNoConfidence},
 				gate, nil,
 			)
 			require.NoError(t, err, name)
+			wantBatch := map[string]uint64{}
+			wantByType := map[uint64]uint64{}
+			for _, tc := range []struct {
+				col    string
+				values []any
+			}{{"drep", credValues}, {"drep_type", typeValues}} {
+				base, incomplete := gatedDRepPowerScan(t, store, tc.col, tc.values, gate)
+				cred, byType := gatedPendingDRepCreditScan(t, store, gate, tc.col, tc.values)
+				if tc.col == "drep" {
+					for _, ref := range credRefs {
+						if _, ok := incomplete[string(ref.Key)]; ok {
+							continue
+						}
+						wantBatch[ref.MapKey()] = base.byCredential[ref.MapKey()] + cred[ref.MapKey()]
+					}
+					continue
+				}
+				for _, typ := range []uint64{
+					models.DrepTypeAlwaysAbstain, models.DrepTypeAlwaysNoConfidence,
+				} {
+					if _, ok := incomplete[strconv.FormatUint(typ, 10)]; ok {
+						continue
+					}
+					wantByType[typ] = base.byType[typ] + byType[typ]
+				}
+			}
+			require.Equal(t, dropZeroValues(wantBatch), dropZeroValues(gotBatch),
+				name+" public batch read")
+			require.Equal(t, dropZeroValues(wantByType), dropZeroValues(gotByType),
+				name+" public by-type read")
 		}
 	}
 	certSlot := uint64(100)

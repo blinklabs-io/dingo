@@ -39,7 +39,8 @@ type everyCredential struct{ ledgerdb.LedgerDB }
 // persist, over a store of credentials of which a fixed number, and 1%, change
 // each epoch. The incremental capture's cost follows the changes; the full
 // read's follows the credentials. With the CIP-0163 gate on ("gated") the
-// i-th account expires at epoch i%40, so each epoch's gate passes some.
+// i-th account first expires at epoch i%40, and each epoch renews the cohort
+// that expires, so the gate passes most accounts however long the run is.
 func BenchmarkBoundaryCapture(b *testing.B) {
 	for _, credentials := range []int{10_000, 100_000} {
 		for _, gated := range []bool{false, true} {
@@ -140,6 +141,18 @@ func benchmarkBoundaryCapture(b *testing.B, credentials int, full, gated bool) {
 						TxId: txID(i, slot), StakingKey: key(i), Amount: 1_000_000,
 						AddedSlot: slot,
 					}))
+				}
+				if gated {
+					// The accounts of one cohort expire each epoch and renew,
+					// so the gate keeps passing most accounts however long
+					// the run is.
+					var renewed []models.StakeCredentialRef
+					for i := int(nextEpoch % 40); i < credentials; i += 40 {
+						renewed = append(renewed, models.NewStakeCredentialRef(0, key(i)))
+					}
+					require.NoError(b, db.RenewAccountExpirations(
+						ctx, renewed, nextEpoch+40, txn,
+					))
 				}
 				require.NoError(b, txn.Commit())
 				b.StartTimer()
