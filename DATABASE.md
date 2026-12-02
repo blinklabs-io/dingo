@@ -4204,7 +4204,9 @@ corrected for the batches the capture's transaction has staged, the credentials
 with a `&` row at or above the cutoff of the stake capture record (`+`), the
 credentials touched by staged batches, those with unfolded reward credits and
 the owners the last stored set flags. The capture then reads the stake input of
-those credentials, adds the delegators of pools whose activity changed and the
+those credentials, adds the delegators of each pool that entered or left the
+active set, or is active with stake and no input row in the base epoch's stored
+set (a registration repaired without the pool leaving the mark snapshot), and the
 pointer stake, and `SaveRewardStakeInputDelta` stores the stake set as the
 change from the base epoch's: each candidate's open span, found through the `*`
 row, is closed and reopened when its input changed, opened when new and closed
