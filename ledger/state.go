@@ -3011,6 +3011,13 @@ func (ls *LedgerState) MarkReachedTipForTesting() {
 	ls.reachedTip.Store(true)
 }
 
+// ActiveEras returns the eras this ledger can enter, in order. It includes
+// Dijkstra only when the ledger was configured with EnableDijkstra. The slice
+// is a copy; eraList can return the package-level era tables themselves.
+func (ls *LedgerState) ActiveEras() []eras.EraDesc {
+	return slices.Clone(ls.eraList())
+}
+
 func (ls *LedgerState) eraList() []eras.EraDesc {
 	if len(ls.activeEras) > 0 {
 		return ls.activeEras
