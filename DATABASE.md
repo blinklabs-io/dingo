@@ -10434,7 +10434,10 @@ Deletion-slot restoration remains independent.
 ### `GetAccountSumsByCredential`
 
 Backs the Blockfrost account `withdrawals_sum`, `reserves_sum`, and
-`treasury_sum` fields. All three totals are reconstructed from rollback-aware
+`treasury_sum` fields. The account route also reports `rewards_sum` as
+`withdrawals_sum` plus `withdrawable_amount`: a reward balance changes only by
+credits and withdrawals, and an account cannot deregister while it holds a
+balance, so every credit is either withdrawn or still held. All three totals are reconstructed from rollback-aware
 persisted rows rather than stored as running counters:
 
 Each total is one engine-side aggregate over the decimal text column, so no row
