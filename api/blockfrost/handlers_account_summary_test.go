@@ -150,6 +150,58 @@ func TestNodeAdapterAccountBalanceIncludesRewards(t *testing.T) {
 	require.Equal(t, "10000000", got.ControlledAmount)
 }
 
+// TestNodeAdapterAccountRewardsSumIsLifetimeTotal requires rewards_sum to be
+// every reward credited to the account, withdrawn or not: the withdrawals
+// already taken plus the balance still withdrawable.
+func TestNodeAdapterAccountRewardsSumIsLifetimeTotal(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		key         byte
+		withdrawals []uint64
+		want        string
+		wantSum     string
+	}{
+		{
+			"withdrawn", 0x94, []uint64{1_500_000, 2_500_000},
+			"11000000", "4000000",
+		},
+		{"never withdrawn", 0x95, nil, "7000000", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			stakingKey := bytes.Repeat([]byte{tc.key}, 28)
+			require.NoError(t, db.CreateAccount(
+				context.Background(), nil, &models.Account{
+					StakingKey: stakingKey,
+					Reward:     types.Uint64(7_000_000),
+				},
+			))
+			for i, amount := range tc.withdrawals {
+				_, err := raw.Exec(`
+INSERT INTO account_reward_delta (
+    staking_key, credential_tag, tx_hash, amount, added_slot, withdrawal
+) VALUES (?, 0, ?, ?, 10, TRUE)`,
+					stakingKey, bytes.Repeat([]byte{byte(i + 1)}, 32),
+					strconv.FormatUint(amount, 10),
+				)
+				require.NoError(t, err)
+			}
+
+			got, err := adapter.Account(
+				context.Background(),
+				newRewardHistoryStakeAddress(t, stakingKey),
+			)
+			require.NoError(t, err)
+			require.Equal(t, "7000000", got.WithdrawableAmount)
+			require.Equal(t, tc.wantSum, got.WithdrawalsSum)
+			require.Equal(t, tc.want, got.RewardsSum,
+				"rewards_sum must equal withdrawals_sum + withdrawable_amount")
+		})
+	}
+}
+
 // TestAddPoolRewardBalancesAddsDelegatedRewards requires Blockfrost live
 // stake to add each pool's delegated reward balances to its UTxO stake and
 // to leave a pool with none unchanged.

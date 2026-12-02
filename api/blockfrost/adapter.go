@@ -2523,17 +2523,23 @@ func (a *NodeAdapter) Account(
 	if err != nil {
 		return AccountInfo{}, fmt.Errorf("account controlled amount: %w", err)
 	}
-	reward := strconv.FormatUint(rewardBalance, 10)
+	// The reward balance moves only by credits and withdrawals, and the
+	// ledger refuses to deregister an account holding a balance, so every
+	// credit ever made is either withdrawn or still held.
+	rewardsSum, err := addCoin(sums.WithdrawalsSum, rewardBalance)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)
+	}
 	return AccountInfo{
 		StakeAddress:       stakeAddress,
 		Active:             delegating,
 		ActiveEpoch:        activeEpoch,
 		ControlledAmount:   strconv.FormatUint(controlledAmount, 10),
-		RewardsSum:         reward,
+		RewardsSum:         strconv.FormatUint(rewardsSum, 10),
 		WithdrawalsSum:     strconv.FormatUint(sums.WithdrawalsSum, 10),
 		ReservesSum:        signedSumText(sums.ReservesSum),
 		TreasurySum:        signedSumText(sums.TreasurySum),
-		WithdrawableAmount: reward,
+		WithdrawableAmount: strconv.FormatUint(rewardBalance, 10),
 		PoolID:             poolID,
 		DrepID:             accountDrepID(account.Drep, account.DrepType),
 		Registered:         account.Active,
