@@ -47,12 +47,14 @@ func appliedBlockHashSQL(alias string) string {
 // absent, as the value to bind to applied_transaction.block_id. A transaction
 // with no block hash binds NULL. A non-nil known holds the ids resolved
 // earlier in the same SQL transaction and receives this one: a block missing
-// from it is almost always new, so it is inserted before it is read.
+// from it is almost always new, so it is inserted first, and on a dialect whose
+// driver reports the inserted id (insertID) the insert is the only statement.
 func resolveBlockID(
 	queryRow func(string, ...any) *sql.Row,
 	exec func(string, ...any) (sql.Result, error),
 	hash any,
 	known map[string]int64,
+	insertID bool,
 ) (any, error) {
 	value, ok := hash.([]byte)
 	if !ok || len(value) == 0 {
@@ -74,10 +76,19 @@ func resolveBlockID(
 		err = sql.ErrNoRows
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err = exec(blockIdentityInsertSQL, value); err != nil {
+		var result sql.Result
+		if result, err = exec(blockIdentityInsertSQL, value); err != nil {
 			return nil, fmt.Errorf("insert block identity: %w", err)
 		}
-		err = queryRow(blockIdentityIDSQL, value).Scan(&id)
+		err = sql.ErrNoRows
+		if known != nil && insertID {
+			// A conflict, the block applied again, inserts nothing and
+			// reports no id.
+			id, err = insertedRowID(result)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			err = queryRow(blockIdentityIDSQL, value).Scan(&id)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve block identity: %w", err)

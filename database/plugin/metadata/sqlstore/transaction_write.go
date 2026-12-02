@@ -527,7 +527,9 @@ func insertTransactionRows(
 	if err != nil {
 		return 0, false, err
 	}
-	blockID, err := resolveBlockID(ops.queryRow, ops.exec, args[1], ops.blockIDs)
+	blockID, err := resolveBlockID(
+		ops.queryRow, ops.exec, args[1], ops.blockIDs, dialect != "postgres",
+	)
 	if err != nil {
 		return 0, false, err
 	}

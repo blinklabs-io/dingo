@@ -53,12 +53,29 @@ func TestBatchResolvesEachBlockIdentityOnce(t *testing.T) {
 	require.NoError(t, store.FlushBatch(acc, txn))
 	statements := histogramSampleCount(t, reg, "select", "GetBlockIdentityID") +
 		histogramSampleCount(t, reg, "insert", "InsertBlockIdentity")
-	require.LessOrEqual(t, statements, uint64(2),
+	require.LessOrEqual(t, statements, uint64(1),
 		"one block's identity must be resolved once per batch")
 	require.NoError(t, txn.Commit())
 	got, err := store.GetTransactionsByBlockHash(block.Hash, nil)
 	require.NoError(t, err)
 	require.Len(t, got, 4)
+
+	// A later batch applying more of the block's transactions finds the
+	// stored identity row through the conflicting insert.
+	txn = store.Transaction(context.Background())
+	acc = store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
+	for seed := byte(5); seed <= 6; seed++ {
+		tx, _ := witnessTx(t, seed, 1)
+		require.NoError(t, store.SetTransactionBatchedHistorical(
+			tx, block, uint32(seed), nil, true, true, acc, txn, 0,
+		))
+	}
+	require.NoError(t, store.FlushBatch(acc, txn))
+	require.NoError(t, txn.Commit())
+	got, err = store.GetTransactionsByBlockHash(block.Hash, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 6)
 }
 
 // seedLiveOutput stores output 0 of a transaction hashed seed, live, paid
