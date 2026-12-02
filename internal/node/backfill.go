@@ -140,10 +140,7 @@ type Backfill struct {
 	// decodeWorkers overrides the number of goroutines IndexBlocks decodes
 	// blocks on. Zero sizes it from GOMAXPROCS; tests set it to observe the
 	// workers independently of the host.
-	decodeWorkers int
-	// decodeBytes overrides defaultDecodeBytes as the block bytes a batch
-	// holds decoded ahead of the writer; tests set it to observe the bound.
-	decodeBytes    int
+	decodeWorkers  int
 	computeOffsets func(
 		uint64,
 		[]byte,

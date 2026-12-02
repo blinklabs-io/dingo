@@ -180,8 +180,9 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 	bf := NewBackfill(db, nil, slog.Default())
 	bf.SetDelegatorInactivityEnabled(false)
 	bf.decodeWorkers = workers
+	budget := 0
 	for _, b := range blocks[:window] {
-		bf.decodeBytes += len(b.Cbor)
+		budget += len(b.Cbor)
 	}
 	release := make(chan struct{})
 	// A failed assertion must not leave block 0's worker blocked.
@@ -203,7 +204,13 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- indexDecodeTestBlocks(t.Context(), db, bf, blocks)
+		errCh <- db.Transaction(context.Background(), true).Do(
+			func(txn *database.Txn) error {
+				batch := bf.decodeBlocks(t.Context(), blocks, budget)
+				defer batch.Close()
+				return bf.IndexBlocks(t.Context(), txn, batch, blocks)
+			},
+		)
 	}()
 	require.Eventually(
 		t, func() bool { return calls.Load() >= int64(window) },

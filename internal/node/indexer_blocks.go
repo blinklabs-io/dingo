@@ -54,7 +54,7 @@ func (b *Backfill) Prepare(
 	ctx context.Context,
 	blocks []models.Block,
 ) indexer.PreparedBlocks {
-	return b.decodeBlocks(ctx, blocks)
+	return b.decodeBlocks(ctx, blocks, defaultDecodeBytes)
 }
 
 // IndexBlocks writes the history rows of consecutive canonical blocks inside
@@ -207,16 +207,13 @@ type blockDecoder struct {
 func (b *Backfill) decodeBlocks(
 	ctx context.Context,
 	blocks []models.Block,
+	budget int,
 ) *blockDecoder {
 	workers := b.decodeWorkers
 	if workers <= 0 {
 		workers = max(runtime.GOMAXPROCS(0)/2, 1)
 	}
 	workers = min(workers, 8, len(blocks))
-	budget := b.decodeBytes
-	if budget <= 0 {
-		budget = defaultDecodeBytes
-	}
 	d := &blockDecoder{
 		blocks: blocks,
 		out:    make([]decodedBlock, len(blocks)),
