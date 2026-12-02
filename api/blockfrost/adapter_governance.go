@@ -380,7 +380,9 @@ func (a *NodeAdapter) GovernanceProposal(
 		EnactedEpoch:           proposal.EnactedEpoch,
 		DroppedEpoch:           proposal.DroppedEpoch,
 		ExpiredEpoch:           proposal.ExpiredEpoch,
-		Expiration:             proposal.ExpiresEpoch,
+		// db-sync, which Blockfrost reads, records the ledger's
+		// gasExpiresAfter plus one.
+		Expiration: proposal.ExpiresEpoch + 1,
 	}, nil
 }
 

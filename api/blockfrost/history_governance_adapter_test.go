@@ -127,7 +127,8 @@ func TestNodeAdapterGovernanceProposalsAndDetail(t *testing.T) {
 	returnAddress, err := lcommon.NewAddressFromBytes(rewardAccount(t, 0x77))
 	require.NoError(t, err)
 	assert.Equal(t, returnAddress.String(), detail.ReturnAddress)
-	assert.Equal(t, uint64(7), detail.Expiration)
+	assert.Equal(t, uint64(8), detail.Expiration,
+		"Blockfrost reports one past the ledger's last ratifiable epoch 7")
 	require.NotNil(t, detail.RatifiedEpoch)
 	assert.Equal(t, uint64(2), *detail.RatifiedEpoch)
 	assert.Equal(t, uint64(3), *detail.EnactedEpoch)
