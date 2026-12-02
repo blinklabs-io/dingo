@@ -78,13 +78,15 @@ VALUES ('alonzo_pparams_unit', 'word-v1', 0, 0)`)
 		return nil, fmt.Errorf("unsupported metadata dialect %q", dialect)
 	}
 	name := "datum-index-profile-v1"
-	registry := []Migration{{
-		Version:          1,
-		Name:             name,
-		BackfillRevision: "none",
-		SQL:              map[string]SQL{dialect: sql},
-	}}
-	return append(registry, datumOccurrenceMigration(dialect)), nil
+	return []Migration{
+		{
+			Version:          1,
+			Name:             name,
+			BackfillRevision: "none",
+			SQL:              map[string]SQL{dialect: sql},
+		},
+		datumOccurrenceMigration(dialect),
+	}, nil
 }
 
 func datumOccurrenceMigration(dialect string) Migration {
