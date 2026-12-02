@@ -210,9 +210,8 @@ type StakeRewardPrecomputeRound struct {
 	BoundarySlot uint64
 	Generation   uint64
 
-	// fence is rewardPrecomputeFence at resolve time; a boundary bumps it
-	// before applying rewards, which stops background chunks from writing
-	// outputs the boundary is completing in its own transaction.
+	// Fence is the boundary version sampled before the attempt's first read.
+	// Boundary entry and exit invalidate background chunks from older views.
 	Fence            uint64
 	InputFingerprint string
 
@@ -253,16 +252,18 @@ func (e *Engine) ResolveStakeRewardPrecomputeRound(
 ) (*StakeRewardPrecomputeRound, bool, error) {
 	var round *StakeRewardPrecomputeRound
 	var ok bool
+	version := e.host.RewardInputGuards().version()
 	readTxn := e.ledgerDB().Begin(context.Background(), false)
 	err := e.ledgerDB().Run(readTxn, func(txn ledgerdb.Txn) error {
 		var err error
-		round, ok, err = e.ResolveStakeRewardPrecomputeRoundInTxn(
+		round, ok, err = e.resolveStakeRewardPrecomputeRound(
 			context.Background(),
 			txn,
 			newEpoch,
 			capturedSlot,
 			boundarySlot,
 			true,
+			version,
 		)
 		return err
 	})
@@ -283,6 +284,21 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 	boundarySlot uint64,
 	deferRetry bool,
 ) (*StakeRewardPrecomputeRound, bool, error) {
+	return e.resolveStakeRewardPrecomputeRound(
+		ctx, txn, newEpoch, capturedSlot, boundarySlot, deferRetry,
+		e.host.RewardInputGuards().version(),
+	)
+}
+
+func (e *Engine) resolveStakeRewardPrecomputeRound(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	newEpoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	deferRetry bool,
+	version RewardInputVersion,
+) (*StakeRewardPrecomputeRound, bool, error) {
 	epochs, ok := StakeRewardEpochsForApplication(newEpoch)
 	if !ok || epochs.Bootstrap {
 		return nil, false, nil
@@ -291,9 +307,6 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 	if err != nil || credited {
 		return nil, false, err
 	}
-	guards := e.host.RewardInputGuards()
-	generation := guards.generation()
-	fence := guards.fence()
 	if err := e.EnsureRewardStakeInputsReady(txn, epochs.Snapshot); err != nil {
 		if errors.Is(err, ErrRewardStakeInputsNotReady) {
 			return nil, false, nil
@@ -422,7 +435,7 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 			e.host.DeferStakeRewardPrecompute(
 				newEpoch,
 				prefilterSlot,
-				generation,
+				version.Generation,
 			)
 		}
 		return nil, false, nil
@@ -490,8 +503,8 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 		Epochs:         epochs,
 		CapturedSlot:   capturedSlot,
 		BoundarySlot:   boundarySlot,
-		Generation:     generation,
-		Fence:          fence,
+		Generation:     version.Generation,
+		Fence:          version.Fence,
 		Pots:           pots,
 		RewardSnapshot: rewardSnapshot,
 		PoolInputs:     poolInputs,

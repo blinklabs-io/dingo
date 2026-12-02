@@ -2459,7 +2459,10 @@ name. The reward round's block counts and epoch fees, and the capture's
 cannot serve them. The boundary
 transaction writes it; the transaction that writes the decision's ratified and
 expired marks -- the background ratification job's, or the next boundary's --
-deletes it. A rollback below `boundary_slot` removes it through the set's
+deletes it. A background job can decide while the boundary is running. Its
+writer waits for the boundary to release the write phase, then checks that
+the same pending record is still present before applying the decision.
+A rollback below `boundary_slot` removes it through the set's
 journal. Start-up with the record present rewinds below the boundary through
 a rollback intent, because the state the decision must be taken on no longer
 exists; a rewind beyond the intent's block limit fails start-up.
@@ -2484,6 +2487,12 @@ rows at several. A chunk saves its pool outputs and their account outputs in
 one transaction at one captured slot. A finished cursor whose output
 fingerprint matches the stored pool outputs is the precompute's completion
 record.
+
+Background reward precompute captures the rollback generation and boundary
+fence before reading the epoch or opening a calculation snapshot. Every
+chunk and single-pass writer checks those values before opening its write
+transaction. A change to either value invalidates the attempt; while a
+boundary owns the write phase, precompute leaves the write to the boundary.
 
 **Credited reward rounds.** Table `reward_credit_round` holds one
 `{snapshot_epoch, boundary_slot}` (`models.RewardCreditRound`) row for each
