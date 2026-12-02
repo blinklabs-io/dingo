@@ -609,6 +609,8 @@ func ioRecordedBlockForger(
 		}
 		if forged {
 			forgers = append(forgers, node.Name)
+			// The pinned IO normalizer assigns the self-adoption event a
+			// unit chain delta. Other adoption witnesses do not establish it.
 			known = known || adopted
 		}
 	}
