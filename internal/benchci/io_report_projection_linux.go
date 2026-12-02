@@ -1074,15 +1074,15 @@ func ioProjectionNodeValues(
 	word := func(value uint64) []*big.Rat {
 		return []*big.Rat{new(big.Rat).SetUint64(value)}
 	}
-	words := func(values []uint64) ([]*big.Rat, string) {
+	words := func(values []uint64) []*big.Rat {
 		if len(values) == 0 {
-			return nil, ""
+			return nil
 		}
 		result := make([]*big.Rat, 0, len(values))
 		for _, value := range values {
 			result = append(result, new(big.Rat).SetUint64(value))
 		}
-		return result, ""
+		return result
 	}
 	switch spec.sourceKind {
 	case ioProjectionHostSlots:
@@ -1175,17 +1175,13 @@ func ioProjectionNodeValues(
 		}
 		return values, "", nil
 	case ioProjectionHighCPUAll:
-		values, reason := words(highCPU.SpanSlotCounts)
-		return values, reason, nil
+		return words(highCPU.SpanSlotCounts), "", nil
 	case ioProjectionHighCPUEpoch:
-		values, reason := words(highCPU.EpochTransitionSlotCounts)
-		return values, reason, nil
+		return words(highCPU.EpochTransitionSlotCounts), "", nil
 	case ioProjectionHighCPUOther:
-		values, reason := words(highCPU.OtherSlotCounts)
-		return values, reason, nil
+		return words(highCPU.OtherSlotCounts), "", nil
 	case ioProjectionHighCPUSnapshot:
-		values, reason := words(highCPU.ExtendedSnapshotSlotCounts)
-		return values, reason, nil
+		return words(highCPU.ExtendedSnapshotSlotCounts), "", nil
 	case ioProjectionUnsupported:
 		return nil, "pinned locli population has no Dingo mapping", nil
 	default:
