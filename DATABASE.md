@@ -6836,7 +6836,7 @@ and the index. Migration `utxo-spend-rows` removes the column and the index
 again.
 
 Migration `indexer-cbor-offset-columns` (identifier derived from its name, after
-`pool-live-stake`, declared in `migration-manifests/`) adds the nullable
+`drep-pending-credit`, declared in `migration-manifests/`) adds the nullable
 `cbor_offset` column to `utxo` and `applied_transaction` on all three engines.
 A resumable backfill copies the entries of `utxo_offset` (through the producer's
 `transaction.hash` and `tx_id`) and of `transaction_offset` (through
