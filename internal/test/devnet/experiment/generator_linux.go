@@ -48,23 +48,86 @@ type GeneratorPlan struct {
 }
 
 // ValueWorkloadEvidence binds the resolved value workload to the exact
-// generator script that expresses it. Funding and refill wallets describe the
-// script's realized flow; they do not claim a separate ledger query surface.
+// generator script that expresses it. Funding, benchmark and destination
+// wallets describe the script's realized flow; they do not claim a separate
+// ledger query surface.
 type ValueWorkloadEvidence struct {
-	TransactionsPerSecond float64 `json:"transactions_per_second"`
-	TransactionCount      uint64  `json:"transaction_count"`
-	InputsPerTx           uint64  `json:"inputs_per_tx"`
-	OutputsPerTx          uint64  `json:"outputs_per_tx"`
-	FeeLovelace           uint64  `json:"fee_lovelace"`
-	AddTxSize             uint64  `json:"add_tx_size"`
-	TTL                   uint64  `json:"ttl"`
-	InitCooldownSeconds   float64 `json:"init_cooldown_seconds"`
-	InitialFundingOutputs uint64  `json:"initial_funding_outputs"`
-	FundingInput          string  `json:"funding_input"`
-	FundingLovelace       string  `json:"funding_lovelace"`
-	FundingWallet         string  `json:"funding_wallet"`
-	RefillWallet          string  `json:"refill_wallet"`
-	GeneratorScriptSHA256 string  `json:"generator_script_sha256"`
+	TransactionsPerSecond  float64 `json:"transactions_per_second"`
+	TransactionCount       uint64  `json:"transaction_count"`
+	InputsPerTx            uint64  `json:"inputs_per_tx"`
+	OutputsPerTx           uint64  `json:"outputs_per_tx"`
+	FeeLovelace            uint64  `json:"fee_lovelace"`
+	MinimumUTxOLovelace    uint64  `json:"minimum_utxo_lovelace"`
+	AddTxSize              uint64  `json:"add_tx_size"`
+	TTL                    uint64  `json:"ttl"`
+	InitCooldownSeconds    float64 `json:"init_cooldown_seconds"`
+	RequiredFundingOutputs uint64  `json:"required_funding_outputs"`
+	InitialFundingOutputs  uint64  `json:"initial_funding_outputs"`
+	FundingInput           string  `json:"funding_input"`
+	FundingLovelace        string  `json:"funding_lovelace"`
+	FundingWallet          string  `json:"funding_wallet"`
+	BenchmarkWallet        string  `json:"benchmark_wallet"`
+	DestinationWallet      string  `json:"destination_wallet"`
+	GeneratorScriptSHA256  string  `json:"generator_script_sha256"`
+}
+
+// ValueWorkloadSplitStep describes one level of the reference compiler's
+// bounded pre-splitting phase. The first step has one transaction and an exact
+// output value; later steps split each selected input into 30 outputs.
+type ValueWorkloadSplitStep struct {
+	Transactions   uint64
+	OutputsPerTx   uint64
+	OutputLovelace uint64
+}
+
+// CompileValueWorkloadSplits reproduces the reference compiler's recursive
+// 30-output splitting plan for an independent input population.
+func CompileValueWorkloadSplits(
+	required, minimumOutput, fee uint64,
+) ([]ValueWorkloadSplitStep, uint64, error) {
+	if required == 0 || minimumOutput == 0 {
+		return nil, 0, errors.New(
+			"value workload requires positive funding and minimum output populations",
+		)
+	}
+	value := minimumOutput
+	remaining := required
+	fullSplits := make([]uint64, 0)
+	for remaining >= 30 {
+		transactions := remaining / 30
+		if remaining%30 != 0 {
+			transactions++
+		}
+		fullSplits = append(fullSplits, transactions)
+		if value > (^uint64(0)-fee)/30 {
+			return nil, 0, errors.New(
+				"value workload split value overflows",
+			)
+		}
+		value = value*30 + fee
+		remaining = transactions
+	}
+	steps := []ValueWorkloadSplitStep{{
+		Transactions:   1,
+		OutputsPerTx:   remaining,
+		OutputLovelace: value,
+	}}
+	for index := len(fullSplits) - 1; index >= 0; index-- {
+		steps = append(steps, ValueWorkloadSplitStep{
+			Transactions: fullSplits[index],
+			OutputsPerTx: 30,
+		})
+	}
+	actual := required
+	if required >= 30 {
+		if fullSplits[0] > ^uint64(0)/30 {
+			return nil, 0, errors.New(
+				"value workload funding population overflows",
+			)
+		}
+		actual = fullSplits[0] * 30
+	}
+	return steps, actual, nil
 }
 
 // ReferenceGenerator uses ordinary reference binaries with their existing
@@ -169,51 +232,77 @@ func VerifyValueWorkloadScript(
 		w.TransactionsPerSecond <= 0 ||
 		w.InputsPerTx == 0 || w.InputsPerTx > math.MaxInt ||
 		w.OutputsPerTx == 0 || w.OutputsPerTx > math.MaxInt ||
+		w.MinimumUTxOLovelace == 0 ||
 		w.AddTxSize > math.MaxInt ||
 		math.IsNaN(w.InitCooldownSeconds) ||
 		math.IsInf(w.InitCooldownSeconds, 0) ||
 		w.InitCooldownSeconds < 0 ||
-		w.InitialFundingOutputs == 0 ||
+		w.RequiredFundingOutputs == 0 || w.InitialFundingOutputs == 0 ||
 		w.FundingInput == "" || w.FundingLovelace == "" ||
-		w.FundingWallet == "" || w.RefillWallet == "" ||
+		w.FundingWallet == "" || w.BenchmarkWallet == "" ||
+		w.DestinationWallet == "" ||
 		len(w.GeneratorScriptSHA256) != 64 {
 		return errors.New("incomplete value workload evidence")
 	}
-	requiredFunding := w.InputsPerTx
-	if w.OutputsPerTx < w.InputsPerTx && w.TransactionCount > 1 {
-		deficit := w.InputsPerTx - w.OutputsPerTx
-		additionalTransactions := w.TransactionCount - 1
-		if additionalTransactions > (^uint64(0)-requiredFunding)/deficit {
-			return errors.New("value workload funding population overflows")
-		}
-		requiredFunding += additionalTransactions * deficit
+	if w.FundingWallet == w.BenchmarkWallet ||
+		w.FundingWallet == w.DestinationWallet ||
+		w.BenchmarkWallet == w.DestinationWallet {
+		return errors.New("value workload wallets must be distinct")
 	}
-	if w.InitialFundingOutputs != requiredFunding {
+	if w.TransactionCount > ^uint64(0)/w.InputsPerTx ||
+		w.RequiredFundingOutputs != w.TransactionCount*w.InputsPerTx {
 		return errors.New("value workload funding population mismatch")
+	}
+	splitSteps, actualFunding, err := CompileValueWorkloadSplits(
+		w.RequiredFundingOutputs,
+		w.MinimumUTxOLovelace,
+		w.FeeLovelace,
+	)
+	if err != nil {
+		return err
+	}
+	if w.InitialFundingOutputs != actualFunding {
+		return errors.New("value workload initial funding population mismatch")
+	}
+	funding, err := strconv.ParseUint(w.FundingLovelace, 10, 64)
+	if err != nil {
+		return errors.New("invalid value workload funding amount")
+	}
+	seed := splitSteps[0]
+	if seed.OutputLovelace > (^uint64(0)-w.FeeLovelace)/seed.OutputsPerTx ||
+		seed.OutputLovelace*seed.OutputsPerTx+w.FeeLovelace > funding {
+		return errors.New(
+			"value workload funding amount cannot cover its split plan",
+		)
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 	if digest != w.GeneratorScriptSHA256 {
 		return errors.New("value workload generator script digest mismatch")
 	}
 	var commands []map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &commands); err != nil {
+	if err = json.Unmarshal(raw, &commands); err != nil {
 		return err
 	}
-	initIndex, addIndex, submitIndex := -1, -1, -1
-	fundingSubmitIndex := -1
-	delayIndex := -1
-	delays := 0
+	initialized := make(map[string]int)
+	addIndex, submitIndex := -1, -1
+	fundingSubmits := make([]struct {
+		index     int
+		arguments []json.RawMessage
+	}, 0, len(splitSteps))
+	delayIndices := make([]int, 0, len(splitSteps))
 	for index, command := range commands {
 		if len(command) != 1 {
 			return errors.New("generator command must contain exactly one action")
 		}
 		if value, ok := command["InitWallet"]; ok {
 			var wallet string
-			if initIndex >= 0 || json.Unmarshal(value, &wallet) != nil ||
-				wallet != w.FundingWallet {
-				return errors.New("value workload funding wallet mismatch")
+			if json.Unmarshal(value, &wallet) != nil || wallet == "" {
+				return errors.New("invalid value workload wallet")
 			}
-			initIndex = index
+			if _, exists := initialized[wallet]; exists {
+				return errors.New("value workload initializes a wallet twice")
+			}
+			initialized[wallet] = index
 		}
 		if value, ok := command["AddFund"]; ok {
 			if addIndex >= 0 {
@@ -246,8 +335,7 @@ func VerifyValueWorkloadScript(
 			if delay != w.InitCooldownSeconds {
 				return errors.New("value workload startup delay mismatch")
 			}
-			delays++
-			delayIndex = index
+			delayIndices = append(delayIndices, index)
 		}
 		if value, ok := command["Submit"]; ok {
 			var arguments []json.RawMessage
@@ -256,11 +344,10 @@ func VerifyValueWorkloadScript(
 			}
 			var mode map[string]json.RawMessage
 			if string(arguments[1]) == `"LocalSocket"` {
-				if fundingSubmitIndex >= 0 ||
-					verifyValueWorkloadFundingSubmit(arguments, w) != nil {
-					return errors.New("value workload funding split mismatch")
-				}
-				fundingSubmitIndex = index
+				fundingSubmits = append(fundingSubmits, struct {
+					index     int
+					arguments []json.RawMessage
+				}{index: index, arguments: arguments})
 				continue
 			}
 			if json.Unmarshal(arguments[1], &mode) != nil || mode["Benchmark"] == nil {
@@ -275,30 +362,63 @@ func VerifyValueWorkloadScript(
 			submitIndex = index
 		}
 	}
-	if initIndex < 0 || addIndex <= initIndex || submitIndex <= addIndex {
+	fundingInitIndex, ok := initialized[w.FundingWallet]
+	if !ok || addIndex <= fundingInitIndex || submitIndex <= addIndex {
 		return errors.New("value workload funding and submission order mismatch")
 	}
-	if w.InitialFundingOutputs == 1 {
-		if fundingSubmitIndex >= 0 {
-			return errors.New("value workload contains an undeclared funding split")
+	if len(fundingSubmits) != len(splitSteps) {
+		return errors.New("value workload funding split count mismatch")
+	}
+	currentWallet := w.FundingWallet
+	for index, submit := range fundingSubmits {
+		if submit.index <= addIndex || submit.index >= submitIndex {
+			return errors.New("value workload funding split order mismatch")
 		}
-	} else if fundingSubmitIndex <= addIndex || fundingSubmitIndex >= submitIndex {
-		return errors.New("value workload funding split order mismatch")
+		destination, splitErr := verifyValueWorkloadFundingSubmit(
+			submit.arguments,
+			currentWallet,
+			splitSteps[index],
+			w,
+		)
+		if splitErr != nil {
+			return splitErr
+		}
+		walletInitIndex, exists := initialized[destination]
+		if !exists || walletInitIndex >= submit.index {
+			return errors.New("value workload split destination is not initialized")
+		}
+		currentWallet = destination
+	}
+	if currentWallet != w.BenchmarkWallet {
+		return errors.New("value workload split chain misses benchmark wallet")
+	}
+	destinationInitIndex, ok := initialized[w.DestinationWallet]
+	if !ok || destinationInitIndex >= submitIndex {
+		return errors.New("value workload destination wallet is not initialized")
 	}
 	if w.InitCooldownSeconds == 0 {
-		if delays != 0 {
+		if len(delayIndices) != 0 {
 			return errors.New("value workload contains an undeclared startup delay")
 		}
-	} else if delays != 1 || delayIndex <= addIndex || delayIndex >= submitIndex {
-		return errors.New("value workload startup delay is not between funding and submission")
+	} else {
+		if len(delayIndices) != len(fundingSubmits) {
+			return errors.New("value workload splitting cooldown count mismatch")
+		}
+		for index := range delayIndices {
+			if delayIndices[index] != fundingSubmits[index].index+1 {
+				return errors.New("value workload splitting cooldown order mismatch")
+			}
+		}
 	}
 	return nil
 }
 
 func verifyValueWorkloadFundingSubmit(
 	arguments []json.RawMessage,
+	source string,
+	step ValueWorkloadSplitStep,
 	w ValueWorkloadEvidence,
-) error {
+) (string, error) {
 	var parameters struct {
 		Fee       *uint64 `json:"txParamFee"`
 		AddTxSize *uint64 `json:"txParamAddTxSize"`
@@ -308,30 +428,87 @@ func verifyValueWorkloadFundingSubmit(
 		parameters.Fee == nil || parameters.AddTxSize == nil ||
 		parameters.TTL == nil || *parameters.Fee != w.FeeLovelace ||
 		*parameters.AddTxSize != w.AddTxSize || *parameters.TTL != w.TTL {
-		return errors.New("value workload funding transaction parameters mismatch")
+		return "", errors.New("value workload funding transaction parameters mismatch")
+	}
+	var generator map[string]json.RawMessage
+	if err := json.Unmarshal(arguments[3], &generator); err != nil {
+		return "", err
+	}
+	if step.OutputLovelace != 0 {
+		return verifyValueWorkloadSeedSplit(generator, source, step)
+	}
+	return verifyValueWorkloadFullSplit(generator, source, step)
+}
+
+func verifyValueWorkloadSeedSplit(
+	generator map[string]json.RawMessage,
+	source string,
+	step ValueWorkloadSplitStep,
+) (string, error) {
+	var arguments []json.RawMessage
+	if err := json.Unmarshal(generator["Split"], &arguments); err != nil ||
+		len(arguments) != 4 {
+		return "", errors.New("invalid value workload seed Split generator")
+	}
+	var wallet string
+	var pay, change map[string][]string
+	var values []uint64
+	if json.Unmarshal(arguments[0], &wallet) != nil || wallet != source ||
+		json.Unmarshal(arguments[1], &pay) != nil ||
+		json.Unmarshal(arguments[2], &change) != nil ||
+		json.Unmarshal(arguments[3], &values) != nil ||
+		len(pay["PayToAddr"]) != 2 || pay["PayToAddr"][0] != "faucet" ||
+		len(change["PayToAddr"]) != 2 ||
+		change["PayToAddr"][0] != "faucet" ||
+		change["PayToAddr"][1] != source ||
+		uint64(len(values)) != step.OutputsPerTx {
+		return "", errors.New("value workload seed Split flow mismatch")
+	}
+	for _, value := range values {
+		if value != step.OutputLovelace {
+			return "", errors.New("value workload seed Split value mismatch")
+		}
+	}
+	return pay["PayToAddr"][1], nil
+}
+
+func verifyValueWorkloadFullSplit(
+	generator map[string]json.RawMessage,
+	source string,
+	step ValueWorkloadSplitStep,
+) (string, error) {
+	var take []json.RawMessage
+	if err := json.Unmarshal(generator["Take"], &take); err != nil ||
+		len(take) != 2 {
+		return "", errors.New("invalid value workload funding Take generator")
+	}
+	var transactions uint64
+	var cycle map[string]json.RawMessage
+	if json.Unmarshal(take[0], &transactions) != nil ||
+		transactions != step.Transactions ||
+		json.Unmarshal(take[1], &cycle) != nil {
+		return "", errors.New("value workload funding Take count mismatch")
 	}
 	var split map[string]json.RawMessage
-	if err := json.Unmarshal(arguments[3], &split); err != nil {
-		return err
+	if err := json.Unmarshal(cycle["Cycle"], &split); err != nil {
+		return "", err
 	}
-	var splitArguments []json.RawMessage
-	if err := json.Unmarshal(split["SplitN"], &splitArguments); err != nil ||
-		len(splitArguments) != 3 {
-		return errors.New("invalid value workload funding SplitN generator")
+	var arguments []json.RawMessage
+	if err := json.Unmarshal(split["SplitN"], &arguments); err != nil ||
+		len(arguments) != 3 {
+		return "", errors.New("invalid value workload funding SplitN generator")
 	}
 	var wallet string
 	var pay map[string][]string
 	var outputs uint64
-	if json.Unmarshal(splitArguments[0], &wallet) != nil ||
-		json.Unmarshal(splitArguments[1], &pay) != nil ||
-		json.Unmarshal(splitArguments[2], &outputs) != nil ||
-		wallet != w.FundingWallet || len(pay["PayToAddr"]) != 2 ||
-		pay["PayToAddr"][0] != "faucet" ||
-		pay["PayToAddr"][1] != w.FundingWallet ||
-		outputs != w.InitialFundingOutputs {
-		return errors.New("value workload funding SplitN flow mismatch")
+	if json.Unmarshal(arguments[0], &wallet) != nil || wallet != source ||
+		json.Unmarshal(arguments[1], &pay) != nil ||
+		json.Unmarshal(arguments[2], &outputs) != nil ||
+		len(pay["PayToAddr"]) != 2 || pay["PayToAddr"][0] != "faucet" ||
+		outputs != step.OutputsPerTx {
+		return "", errors.New("value workload funding SplitN flow mismatch")
 	}
-	return nil
+	return pay["PayToAddr"][1], nil
 }
 
 func verifyValueWorkloadSubmit(
@@ -399,9 +576,9 @@ func verifyValueWorkloadSubmit(
 		json.Unmarshal(ntoMArguments[1], &pay) != nil ||
 		json.Unmarshal(ntoMArguments[2], &inputs) != nil ||
 		json.Unmarshal(ntoMArguments[3], &outputs) != nil ||
-		source != w.FundingWallet ||
+		source != w.BenchmarkWallet ||
 		len(pay["PayToAddr"]) != 2 || pay["PayToAddr"][0] != "faucet" ||
-		pay["PayToAddr"][1] != w.RefillWallet ||
+		pay["PayToAddr"][1] != w.DestinationWallet ||
 		inputs != w.InputsPerTx || outputs != w.OutputsPerTx ||
 		string(ntoMArguments[5]) != "null" {
 		return errors.New("value workload NtoM flow mismatch")

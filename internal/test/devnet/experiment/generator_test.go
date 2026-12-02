@@ -87,22 +87,25 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 	t.Parallel()
 	raw := []byte(
-		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"SplitN":["funds",{"PayToAddr":["faucet","funds"]},2]}]},{"Delay":1.25},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["funds",{"PayToAddr":["faucet","funds"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[1,1,1,1,1,1,1,1,1,1,1,1,1,1]]}]},{"Delay":1.25},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
 	)
 	want := ValueWorkloadEvidence{
-		TransactionsPerSecond: 2.5,
-		TransactionCount:      7,
-		InputsPerTx:           2,
-		OutputsPerTx:          3,
-		FeeLovelace:           9,
-		AddTxSize:             64,
-		TTL:                   88,
-		InitCooldownSeconds:   1.25,
-		InitialFundingOutputs: 2,
-		FundingInput:          "abc#0",
-		FundingLovelace:       "123",
-		FundingWallet:         "funds",
-		RefillWallet:          "funds",
+		TransactionsPerSecond:  2.5,
+		TransactionCount:       7,
+		InputsPerTx:            2,
+		OutputsPerTx:           3,
+		FeeLovelace:            9,
+		MinimumUTxOLovelace:    1,
+		AddTxSize:              64,
+		TTL:                    88,
+		InitCooldownSeconds:    1.25,
+		RequiredFundingOutputs: 14,
+		InitialFundingOutputs:  14,
+		FundingInput:           "abc#0",
+		FundingLovelace:        "123",
+		FundingWallet:          "funds",
+		BenchmarkWallet:        "benchmark-inputs",
+		DestinationWallet:      "done",
 	}
 	verify := func(t *testing.T, script []byte, evidence ValueWorkloadEvidence) error {
 		t.Helper()
@@ -125,19 +128,98 @@ func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 		"delay":         strings.Replace(string(raw), `"Delay":1.25`, `"Delay":1.5`, 1),
 		"funding input": strings.Replace(string(raw), `"abc#0"`, `"def#0"`, 1),
 		"funding value": strings.Replace(string(raw), `,123,"faucet"`, `,124,"faucet"`, 1),
-		"refill":        strings.Replace(string(raw), `["faucet","funds"]`, `["faucet","done"]`, 1),
+		"destination":   strings.Replace(string(raw), `["faucet","done"]`, `["faucet","other"]`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			require.Error(t, verify(t, []byte(mutation), want))
 		})
 	}
+	underfunded := []byte(strings.Replace(string(raw), `,123,"faucet"`, `,22,"faucet"`, 1))
+	underfundedEvidence := want
+	underfundedEvidence.FundingLovelace = "22"
+	require.ErrorContains(
+		t,
+		verify(t, underfunded, underfundedEvidence),
+		"cannot cover",
+	)
 	withoutOptionalActions := []byte(
-		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"SplitN":["funds",{"PayToAddr":["faucet","funds"]},2]}]},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["funds",{"PayToAddr":["faucet","funds"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[1,1,1,1,1,1,1,1,1,1,1,1,1,1]]}]},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
 	)
 	want.AddTxSize = 0
 	want.InitCooldownSeconds = 0
 	require.NoError(t, verify(t, withoutOptionalActions, want))
+}
+
+func TestCompileValueWorkloadSplitsMatchesReferenceCompiler(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name     string
+		required uint64
+		want     []ValueWorkloadSplitStep
+		actual   uint64
+	}{
+		{
+			name:     "single",
+			required: 1,
+			want: []ValueWorkloadSplitStep{{
+				Transactions: 1, OutputsPerTx: 1, OutputLovelace: 10,
+			}},
+			actual: 1,
+		},
+		{
+			name:     "below bound",
+			required: 29,
+			want: []ValueWorkloadSplitStep{{
+				Transactions: 1, OutputsPerTx: 29, OutputLovelace: 10,
+			}},
+			actual: 29,
+		},
+		{
+			name:     "at bound",
+			required: 30,
+			want: []ValueWorkloadSplitStep{
+				{Transactions: 1, OutputsPerTx: 1, OutputLovelace: 302},
+				{Transactions: 1, OutputsPerTx: 30},
+			},
+			actual: 30,
+		},
+		{
+			name:     "above bound",
+			required: 31,
+			want: []ValueWorkloadSplitStep{
+				{Transactions: 1, OutputsPerTx: 2, OutputLovelace: 302},
+				{Transactions: 2, OutputsPerTx: 30},
+			},
+			actual: 60,
+		},
+		{
+			name:     "multiple levels",
+			required: 901,
+			want: []ValueWorkloadSplitStep{
+				{Transactions: 1, OutputsPerTx: 2, OutputLovelace: 9062},
+				{Transactions: 2, OutputsPerTx: 30},
+				{Transactions: 31, OutputsPerTx: 30},
+			},
+			actual: 930,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got, actual, err := CompileValueWorkloadSplits(
+				test.required,
+				10,
+				2,
+			)
+			require.NoError(t, err)
+			require.Equal(t, test.want, got)
+			require.Equal(t, test.actual, actual)
+		})
+	}
+	_, _, err := CompileValueWorkloadSplits(0, 10, 2)
+	require.Error(t, err)
+	_, _, err = CompileValueWorkloadSplits(30, ^uint64(0), 2)
+	require.ErrorContains(t, err, "overflows")
 }
 
 func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {
