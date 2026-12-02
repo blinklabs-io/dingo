@@ -62,6 +62,15 @@ func (s *Store) redeemerScriptHashes(
 			}
 			continue
 		}
+		if key.Tag == lcommon.RedeemerTagGuarding {
+			// BuildScriptPurpose takes no guards set, so a guarding redeemer
+			// resolves here: its index points into the body's guards in
+			// serialized order, as the ledger's script-purpose walk assigns it.
+			if hash := guardingScriptHash(transaction, key.Index); hash != zero {
+				ret[key] = hash
+			}
+			continue
+		}
 		// None of these purposes reads a resolved input, and the script hash
 		// of a purpose does not depend on the protocol version, which only
 		// shapes the script context built from it.
@@ -87,6 +96,26 @@ func (s *Store) redeemerScriptHashes(
 		}
 	}
 	return ret, nil
+}
+
+// guardingScriptHash returns the script of the guard a guarding redeemer
+// points at, or the zero hash when the index is past the guards or names a
+// key-hash credential.
+func guardingScriptHash(
+	transaction lcommon.Transaction,
+	index uint32,
+) lcommon.ScriptHash {
+	guarded, ok := transaction.(interface {
+		GuardingCredentials() []lcommon.Credential
+	})
+	if !ok {
+		return lcommon.ScriptHash{}
+	}
+	guards := guarded.GuardingCredentials()
+	if uint64(index) >= uint64(len(guards)) {
+		return lcommon.ScriptHash{}
+	}
+	return gscript.ScriptPurposeGuarding{Guard: guards[index]}.ScriptHash()
 }
 
 // spendScriptHash returns the script locking the input a spend redeemer

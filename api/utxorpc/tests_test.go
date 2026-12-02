@@ -1182,7 +1182,9 @@ func TestConnect_FetchBlock(t *testing.T) {
 	require.NotEmpty(t, out.Msg.GetBlock()[0].GetNativeBytes())
 	blk, err := h.LS.GetBlock(tip.Point)
 	require.NoError(t, err)
-	require.Equal(t, blk.Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blk, out.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 }
 
 func TestConnect_DumpHistory(t *testing.T) {
@@ -1213,9 +1215,9 @@ func TestConnect_DumpHistory(t *testing.T) {
 	require.Len(t, out.Msg.GetBlock(), 3)
 	// start_token is exclusive in the server implementation, so the first page
 	// begins at the block after the token.
-	require.Equal(t, blocks[1].Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
-	require.Equal(t, blocks[2].Cbor, out.Msg.GetBlock()[1].GetNativeBytes())
-	require.Equal(t, blocks[3].Cbor, out.Msg.GetBlock()[2].GetNativeBytes())
+	for i, b := range out.Msg.GetBlock() {
+		requireNativeBlockEnvelope(t, blocks[i+1], b.GetNativeBytes())
+	}
 	require.NotNil(
 		t,
 		out.Msg.GetNextToken(),
@@ -1233,7 +1235,9 @@ func TestConnect_DumpHistory(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, out2.Msg.GetBlock())
-	require.Equal(t, blocks[4].Cbor, out2.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blocks[4], out2.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 }
 
 func TestConnect_DumpHistory_OmittedMaxItemsUsesDefaultPage(t *testing.T) {
@@ -1302,7 +1306,9 @@ func TestConnect_DumpHistory_ByteBudgetReturnsContinuationToken(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 1)
-	require.Equal(t, blocks[1].Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blocks[1], out.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 	require.Equal(t, blocks[1].Hash, out.Msg.GetNextToken().GetHash())
 }
 
@@ -1884,7 +1890,9 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
 		require.NotNil(t, apply.Apply)
 		require.NotEmpty(t, apply.Apply.GetNativeBytes())
-		require.Equal(t, blocks[6+i].Cbor, apply.Apply.GetNativeBytes())
+		requireNativeBlockEnvelope(
+			t, blocks[6+i], apply.Apply.GetNativeBytes(),
+		)
 		require.NotNil(t, stream.Msg().GetTip())
 	}
 

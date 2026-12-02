@@ -20,6 +20,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
 )
@@ -108,11 +109,27 @@ func (u *Utxorpc) blockRefFromTip(tip ochainsync.Tip) (blockRef, error) {
 }
 
 // anyChainBlockFromModel decodes a stored block via gouroboros ledger.Block and
-// ledger.Block.Utxorpc, then attaches raw CBOR as NativeBytes. The conversion
-// leaves the block timestamp unset, so the caller supplies it (pointTimestamp).
+// ledger.Block.Utxorpc, and attaches its native bytes (see nativeBlockBytes).
+// The conversion leaves the block timestamp unset, so the caller supplies it
+// (pointTimestamp).
 func anyChainBlockFromModel(
 	version wireVersion,
 	block models.Block,
+	timestamp uint64,
+) (*sync.AnyChainBlock, error) {
+	native, err := nativeBlockBytes(block.Type, block.Cbor)
+	if err != nil {
+		return nil, err
+	}
+	return anyChainBlock(version, block, native, timestamp)
+}
+
+// anyChainBlock is anyChainBlockFromModel for a caller that already built the
+// block's native bytes, to charge them against a response budget first.
+func anyChainBlock(
+	version wireVersion,
+	block models.Block,
+	native []byte,
 	timestamp uint64,
 ) (*sync.AnyChainBlock, error) {
 	ret, err := block.Decode()
@@ -128,8 +145,28 @@ func anyChainBlockFromModel(
 	}
 	var acb sync.AnyChainBlock
 	acb.Chain = &sync.AnyChainBlock_Cardano{Cardano: tmpBlock}
-	acb.NativeBytes = block.Cbor
+	acb.NativeBytes = native
 	return &acb, nil
+}
+
+// nativeBlockBytes is a block's AnyChainBlock.native_bytes: the hard-fork
+// combinator envelope [era tag, block] that cardano-node and Dolos return,
+// with the stored block bytes embedded verbatim, never re-encoded.
+//
+// The era tag is the stored block type. gouroboros numbers block types as the
+// Cardano envelope tags them (Byron epoch boundary 0, Byron main 1, Shelley 2,
+// through Conway 7), the same tags block-fetch wraps blocks in. Byron has no
+// separate era wrapper: the envelope encodes a Byron block as [0, ebb] or
+// [1, main], which is this form with the Byron block type as the tag.
+func nativeBlockBytes(blockType uint, raw []byte) ([]byte, error) {
+	tag, err := cbor.Encode(uint64(blockType))
+	if err != nil {
+		return nil, fmt.Errorf("encode era tag: %w", err)
+	}
+	out := make([]byte, 0, 1+len(tag)+len(raw))
+	out = append(out, 0x82) // definite-length array of two items
+	out = append(out, tag...)
+	return append(out, raw...), nil
 }
 
 // syncBlockRefFromModel builds sync.BlockRef for DumpHistory next_token cursors.

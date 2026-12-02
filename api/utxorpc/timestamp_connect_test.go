@@ -200,7 +200,7 @@ func TestConnect_DumpHistory_ReportsTimestamps(t *testing.T) {
 	require.Len(t, out.Msg.GetBlock(), 3)
 	for i, got := range out.Msg.GetBlock() {
 		want := blocks[i+1]
-		require.Equal(t, want.Cbor, got.GetNativeBytes())
+		requireNativeBlockEnvelope(t, want, got.GetNativeBytes())
 		require.Equal(
 			t,
 			previewSlotMillis(t, want.Slot),
@@ -242,7 +242,7 @@ func TestConnect_FollowTip_ApplyReportsBlockTimestamp(t *testing.T) {
 		)
 		apply := stream.Msg().GetApply()
 		require.NotNil(t, apply, "expected Apply, got %T", stream.Msg().Action)
-		require.Equal(t, want.Cbor, apply.GetNativeBytes())
+		requireNativeBlockEnvelope(t, want, apply.GetNativeBytes())
 		require.Equal(
 			t,
 			previewSlotMillis(t, want.Slot),
