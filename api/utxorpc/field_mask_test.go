@@ -187,7 +187,7 @@ func TestFieldMaskFetchBlockNativeBytes(t *testing.T) {
 			require.Len(t, resp.Msg.GetBlock(), 2)
 			for i, block := range resp.Msg.GetBlock() {
 				require.True(t, proto.Equal(
-					&betasync.AnyChainBlock{NativeBytes: env.blocks[i].Cbor},
+					&betasync.AnyChainBlock{NativeBytes: maskTestNativeBytes(t, env.blocks[i])},
 					block,
 				), "block %d: %v", i, block)
 			}
@@ -208,7 +208,7 @@ func TestFieldMaskFetchBlockNativeBytes(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, resp.Msg.GetBlock(), 1)
 			require.True(t, proto.Equal(
-				&alphasync.AnyChainBlock{NativeBytes: env.blocks[1].Cbor},
+				&alphasync.AnyChainBlock{NativeBytes: maskTestNativeBytes(t, env.blocks[1])},
 				resp.Msg.GetBlock()[0],
 			), "%v", resp.Msg.GetBlock()[0])
 		})
@@ -371,7 +371,7 @@ func TestFieldMaskDumpHistoryKeepsNextToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Msg.GetBlock(), 1)
 	require.True(t, proto.Equal(
-		&betasync.AnyChainBlock{NativeBytes: env.blocks[0].Cbor},
+		&betasync.AnyChainBlock{NativeBytes: maskTestNativeBytes(t, env.blocks[0])},
 		resp.Msg.GetBlock()[0],
 	), "%v", resp.Msg.GetBlock()[0])
 	require.Equal(t, env.blocks[0].Hash, resp.Msg.GetNextToken().GetHash())
@@ -422,7 +422,7 @@ func TestFieldMaskFollowTipKeepsStreamControl(t *testing.T) {
 
 	require.True(t, stream.Receive(), "stream error: %v", stream.Err())
 	require.True(t, proto.Equal(
-		&betasync.AnyChainBlock{NativeBytes: env.blocks[1].Cbor},
+		&betasync.AnyChainBlock{NativeBytes: maskTestNativeBytes(t, env.blocks[1])},
 		stream.Msg().GetApply(),
 	), "%v", stream.Msg())
 	require.Equal(t, env.blocks[1].Hash, stream.Msg().GetTip().GetHash())
@@ -562,4 +562,12 @@ func TestFieldMaskBetaPathsMatchAlphaFieldNumbers(t *testing.T) {
 		require.NotEqual(t, alpha.FullName(), beta.FullName())
 		walk(alpha, beta, map[protoreflect.FullName]bool{})
 	}
+}
+
+// maskTestNativeBytes is the native_bytes a block response carries for b.
+func maskTestNativeBytes(t *testing.T, b models.Block) []byte {
+	t.Helper()
+	native, err := nativeBlockBytes(b.Type, b.Cbor)
+	require.NoError(t, err)
+	return native
 }
