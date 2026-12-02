@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
 
 	"github.com/blinklabs-io/dingo/database/types"
 )
@@ -137,9 +138,7 @@ func (s *Store) ResolveBatchIdentities(
 			if batched.blockIDs == nil {
 				batched.blockIDs = make(map[string]int64, len(blockIDs))
 			}
-			for hash, id := range blockIDs {
-				batched.blockIDs[hash] = id
-			}
+			maps.Copy(batched.blockIDs, blockIDs)
 			return nil
 		},
 	)

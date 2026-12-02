@@ -170,8 +170,8 @@ func (t *iterationTB) TempDir() string {
 
 // close runs the iteration's cleanups, last registered first.
 func (t *iterationTB) close() {
-	for i := len(t.cleanups) - 1; i >= 0; i-- {
-		t.cleanups[i]()
+	for _, cleanup := range slices.Backward(t.cleanups) {
+		cleanup()
 	}
 	t.cleanups = nil
 }
