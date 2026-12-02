@@ -1971,3 +1971,20 @@ func TestNodeAdapterAddressUTXOsFarPastEnd(t *testing.T) {
 		require.Equal(t, -1, total)
 	}
 }
+
+// The Blockfrost OpenAPI enum for redeemer purpose is
+// spend, mint, cert, reward, vote, propose; it is the tag name, not the
+// Conway script-purpose constructor name.
+func TestRedeemerPurposeMatchesOpenAPIEnum(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[lcommon.RedeemerTag]string{
+		lcommon.RedeemerTagSpend:     "spend",
+		lcommon.RedeemerTagMint:      "mint",
+		lcommon.RedeemerTagCert:      "cert",
+		lcommon.RedeemerTagReward:    "reward",
+		lcommon.RedeemerTagVoting:    "vote",
+		lcommon.RedeemerTagProposing: "propose",
+	} {
+		require.Equal(t, want, redeemerPurpose(tag), "tag %d", tag)
+	}
+}
