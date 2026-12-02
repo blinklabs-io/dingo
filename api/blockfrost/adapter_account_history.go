@@ -22,11 +22,12 @@ import (
 	"math/big"
 	"strconv"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 )
 
-// knownAccount parses a stake address and loads its account, reporting
-// models.ErrAccountNotFound when the node has none.
+// knownAccount parses a stake address and loads its account as
+// accountByCredential does.
 func (a *NodeAdapter) knownAccount(
 	ctx context.Context,
 	stakeAddress string,
@@ -35,16 +36,50 @@ func (a *NodeAdapter) knownAccount(
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	account, err := a.db().GetAccountByCredential(
-		ctx, tag, key, true, nil,
-	)
+	account, err := a.accountByCredential(ctx, tag, key, nil)
 	if err != nil {
 		return 0, nil, nil, err
 	}
-	if account == nil {
-		return 0, nil, nil, models.ErrAccountNotFound
-	}
 	return tag, key, account, nil
+}
+
+// accountByCredential loads the account of a stake credential. Blockfrost
+// serves an account for every stake address on chain, and one first appears
+// when an output pays an address carrying it, so a credential that was never
+// registered still names an account once it has. For such a credential the
+// account is nil. models.ErrAccountNotFound reports a credential seen nowhere.
+func (a *NodeAdapter) accountByCredential(
+	ctx context.Context,
+	tag uint8,
+	key []byte,
+	txn *database.Txn,
+) (*models.Account, error) {
+	account, err := a.db().GetAccountByCredential(ctx, tag, key, true, txn)
+	if err == nil {
+		return account, nil
+	}
+	if !errors.Is(err, models.ErrAccountNotFound) {
+		return nil, err
+	}
+	if txn == nil {
+		txn = a.db().Transaction(ctx, false)
+		defer txn.Release()
+	}
+	// Spent outputs count too: the stake address stays on chain after the
+	// funds leave it.
+	//nolint:contextcheck // UtxosWithHistory takes its context from txn
+	outputs, err := a.db().UtxosWithHistory(&models.UtxoHistoryQuery{
+		AddressPatterns: []models.UtxoAddressPattern{{DelegationPart: key}},
+		Status:          models.UtxoHistoryStatusAll,
+		Limit:           1,
+	}, txn)
+	if err != nil {
+		return nil, fmt.Errorf("find outputs of stake credential: %w", err)
+	}
+	if len(outputs) == 0 {
+		return nil, models.ErrAccountNotFound
+	}
+	return nil, nil
 }
 
 // assetQuantityUnit renders a native asset as its Blockfrost unit: the policy id
@@ -101,6 +136,10 @@ func (a *NodeAdapter) AccountStakeHistory(
 	tag, key, account, err := a.knownAccount(ctx, stakeAddress)
 	if err != nil {
 		return nil, 0, err
+	}
+	if account == nil {
+		// A credential never registered holds no delegated stake.
+		return []AccountStakeHistoryInfo{}, 0, nil
 	}
 	current, err := a.currentEpochNumber()
 	if err != nil {

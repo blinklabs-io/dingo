@@ -2447,11 +2447,10 @@ func (a *NodeAdapter) Account(
 	var sums models.AccountSums
 	if err := readTxn.Do(func(txn *database.Txn) error {
 		var err error
-		account, err = db.GetAccountByCredential(
+		account, err = a.accountByCredential(
 			ctx,
 			credentialTag,
 			stakeKey,
-			true,
 			txn,
 		)
 		if err != nil {
@@ -2480,7 +2479,10 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, err
 	}
 	if account == nil {
-		return AccountInfo{}, models.ErrAccountNotFound
+		// A stake address seen on chain but never registered: Blockfrost
+		// reports its UTxO stake with no registration, delegation or
+		// rewards.
+		account = &models.Account{}
 	}
 	// Per Blockfrost OpenAPI (>=0.1.85), `active` is the delegation
 	// state (the account is registered and currently delegated to a
@@ -2605,14 +2607,12 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	total, err := a.db().
@@ -2682,14 +2682,12 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2776,14 +2774,12 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2889,11 +2885,10 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := db.GetAccountByCredential(
+	if _, err := a.accountByCredential(
 		ctx,
 		credentialTag,
 		stakeKey,
-		true,
 		txn,
 	); err != nil {
 		return nil, 0, err
