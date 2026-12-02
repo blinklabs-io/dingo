@@ -1070,9 +1070,10 @@ type LedgerStateConfig struct {
 	// admission remains independent: an unavailable or invalid endorser block
 	// receives no vote but does not invalidate its ranking block.
 	ValidateLeiosAnnouncement func(context.Context, ledger.BlockHeader) error
-	// ValidateAvailableLeiosAnnouncement checks an announcement without waiting
-	// for its closure or a pending verdict when the next block has no Leios
-	// certificate. If nil, ValidateLeiosAnnouncement handles both cases.
+	// ValidateAvailableLeiosAnnouncement reads an existing verdict when the
+	// next block has no Leios certificate. Eligible closures that still need
+	// validation run in the background. If nil, ValidateLeiosAnnouncement
+	// handles both cases.
 	ValidateAvailableLeiosAnnouncement func(
 		context.Context,
 		ledger.BlockHeader,

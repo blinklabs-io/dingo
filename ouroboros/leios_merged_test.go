@@ -2587,6 +2587,149 @@ func TestValidateAvailableLeiosEndorserBlockForHeaderDoesNotWait(t *testing.T) {
 	require.Zero(t, validationLedger.txValidated)
 }
 
+func TestValidateAvailableLeiosEndorserBlockForHeaderDefersVerdict(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		cachedStatus  uint8
+		validationErr error
+	}{
+		{name: "unknown", cachedStatus: leiosEBValidationUnknown},
+		{
+			name:          "valid for another basis",
+			cachedStatus:  leiosEBValidationValid,
+			validationErr: ledger.ErrInvalidLeiosEndorserBlockTransactions,
+		},
+		{
+			name:         "invalid for another basis",
+			cachedStatus: leiosEBValidationInvalid,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key, data := testLeiosValidationEntry(t, 77, 0)
+			header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(
+				data.announcementHeaderRaw,
+			)
+			require.NoError(t, err)
+			basis := ledger.LeiosEndorserBlockBasisHash(header)
+			// The apply callback has the selected header even when the
+			// lookup has no peer announcement bound to its cached bytes.
+			data.announcementHeaderRaw = nil
+			data.insertedAt = time.Now()
+			data.semanticValidationStatus = tc.cachedStatus
+			otherBasis := lcommon.Blake2b256Hash([]byte("other basis"))
+			data.semanticValidationParent = otherBasis.Bytes()
+
+			validated := make(chan lcommon.Blake2b256, 1)
+			validationLedger := &fakeLeiosAnnouncementLedger{
+				txValidationFunc: func(
+					_ context.Context, header gledger.BlockHeader,
+				) error {
+					validated <- header.Hash()
+					return tc.validationErr
+				},
+			}
+			o := newOuroboros(OuroborosConfig{
+				EnableLeios:             true,
+				LeiosAnnouncementLedger: validationLedger,
+				LeiosTxFetchTailBudget:  time.Minute,
+			})
+			defer func() { require.NoError(t, o.Close()) }()
+			o.leiosEndorserBlocks[key] = data
+
+			err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+				t.Context(), header, basis,
+			)
+			require.ErrorContains(t, err, "validation not yet available")
+			require.Equal(t, header.Hash(), testutil.RequireReceive(
+				t, validated, time.Second, "background validation of selected header",
+			))
+			o.leiosValidationWG.Wait()
+
+			err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+				t.Context(), header, basis,
+			)
+			if tc.validationErr != nil {
+				require.ErrorIs(t, err, tc.validationErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, validationLedger.txValidated)
+		})
+	}
+}
+
+func TestValidateAvailableLeiosEndorserBlockForHeaderKeepsSelectedBasis(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	key, data := testLeiosValidationEntry(t, 77, 0)
+	data.insertedAt = time.Now()
+	oldHeaderRaw := data.announcementHeaderRaw
+	var headerItems, headerBody []cbor.RawMessage
+	_, err := cbor.Decode(oldHeaderRaw, &headerItems)
+	require.NoError(t, err)
+	_, err = cbor.Decode(headerItems[0], &headerBody)
+	require.NoError(t, err)
+	headerBody[2] = mustCbor(t, lcommon.Blake2b256Hash([]byte("selected parent")))
+	headerItems[0] = mustCbor(t, headerBody)
+	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(
+		mustCbor(t, headerItems),
+	)
+	require.NoError(t, err)
+	basis := ledger.LeiosEndorserBlockBasisHash(header)
+
+	release := make(chan struct{})
+	releaseWorkers := sync.OnceFunc(func() { close(release) })
+	selectedValidated := make(chan lcommon.Blake2b256, 1)
+	validationLedger := &concurrentLeiosValidationLedger{
+		validate: func(headerToCheck gledger.BlockHeader) error {
+			if headerToCheck.Hash() == header.Hash() {
+				selectedValidated <- headerToCheck.Hash()
+				return nil
+			}
+			<-release
+			return nil
+		},
+	}
+	o := newOuroboros(OuroborosConfig{
+		EnableLeios:             true,
+		LeiosAnnouncementLedger: validationLedger,
+		LeiosTxFetchTailBudget:  time.Minute,
+	})
+	defer func() { require.NoError(t, o.Close()) }()
+	defer releaseWorkers()
+	otherKey, other := testLeiosValidationEntry(t, 78, 1)
+	o.leiosEndorserBlocks[key] = data
+	o.leiosEndorserBlocks[otherKey] = other
+	o.scheduleLeiosEndorserBlockValidation(data.point, data)
+	o.scheduleLeiosEndorserBlockValidation(other.point, other)
+	require.Len(t, o.leiosValidationSlots, cap(o.leiosValidationSlots))
+
+	err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+		t.Context(), header, basis,
+	)
+	require.ErrorContains(t, err, "validation not yet available")
+	require.Empty(t, selectedValidated, "both workers are still busy")
+	releaseWorkers()
+	o.leiosValidationWG.Wait()
+	require.Equal(t, header.Hash(), testutil.RequireReceive(
+		t, selectedValidated, time.Second, "deferred selected-basis validation",
+	))
+	require.NoError(t, o.ValidateAvailableLeiosEndorserBlockForHeader(
+		t.Context(), header, basis,
+	))
+	o.leiosMu.RLock()
+	current := o.leiosEndorserBlocks[key]
+	o.leiosMu.RUnlock()
+	require.Equal(t, oldHeaderRaw, current.announcementHeaderRaw)
+}
+
 func TestValidateLeiosEndorserBlockBindingRejectsNilHeader(t *testing.T) {
 	t.Parallel()
 
