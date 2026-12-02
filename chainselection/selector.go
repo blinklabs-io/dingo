@@ -3951,10 +3951,9 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 // peers name the identical advertised tip and neither one's retained delivered
 // history contradicts the other, and withdrawn as soon as a contradiction is
 // visible. It is never positive confirmation that the two peers hold the same
-// chain: observedHistoryConflictsAt is one-sided by construction, so when the
-// other peer's frontier slot falls outside the retained k+1 history window
-// there is nothing to check and the allowance stands on the advertisement
-// alone.
+// chain: the conflict checks are one-sided by construction, so when the two
+// retained k+1 history windows share no slot there is nothing to check and the
+// allowance stands on the advertisement alone.
 //
 // Agreement on the advertised tip is the primary signal, and it is exactly the
 // canonical-public-root case that flapped: both roots named block 4625199 at
@@ -3962,9 +3961,11 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 //
 // The advertised tip is untrusted on its own, so it is checked against the
 // delivered evidence that is available: if either peer's retained delivered
-// history holds a different block at the other's frontier slot, they
-// demonstrably served conflicting chains and the copied advertisement buys
-// nothing. The predicate never grants the allowance over a contradiction it can
+// history holds a different block at the other's frontier slot, or the two
+// histories hold different blocks at any slot both retain, they demonstrably
+// served conflicting chains and the copied advertisement buys nothing. A peer
+// that advertises the honest tip while serving a sparser fork is caught by the
+// second check even when neither frontier slot appears in the other history. The predicate never grants the allowance over a contradiction it can
 // see, and never invents one it cannot.
 //
 // The allowance is deliberately narrow, which is what bounds a peer that copies
@@ -3986,7 +3987,8 @@ func sameCanonicalChain(a, b *PeerChainTip) bool {
 		return false
 	}
 	if a.observedHistoryConflictsAt(b.SelectionTip().Point) ||
-		b.observedHistoryConflictsAt(a.SelectionTip().Point) {
+		b.observedHistoryConflictsAt(a.SelectionTip().Point) ||
+		observedHistoriesConflict(a, b) {
 		return false
 	}
 	return true

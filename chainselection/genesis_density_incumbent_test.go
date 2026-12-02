@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 
 	"github.com/stretchr/testify/require"
 )
@@ -127,4 +128,62 @@ func TestGenesisSameCanonicalChainLeadKeepsIncumbent(t *testing.T) {
 	require.NotNil(t, cs.GetBestPeer())
 	require.Equal(t, incumbent, *cs.GetBestPeer(),
 		"a same-chain delivery lead is not a denser fork")
+}
+
+// TestGenesisDenserForkWithCopiedTipReplacesIncumbent covers two peers that
+// advertise the same tip while their delivered histories conflict at a slot
+// neither frontier occupies. The conflict withdraws the same-chain allowance,
+// so the denser challenger wins on density.
+func TestGenesisDenserForkWithCopiedTipReplacesIncumbent(t *testing.T) {
+	t.Parallel()
+
+	cs := NewChainSelector(ChainSelectorConfig{
+		GenesisMode:   true,
+		SecurityParam: 20,
+	})
+	incumbent := newTestConnectionId(1)
+	challenger := newTestConnectionId(2)
+	advertised := tip(100, 102, "advertised-tip")
+
+	cs.SetLocalTip(tip(50, 50, "b50"))
+	deliver := func(conn ouroboros.ConnectionId, observed ...ochainsync.Tip) {
+		for _, o := range observed {
+			require.True(t, cs.updatePeerTipObserved(conn, advertised, o, nil))
+		}
+	}
+	deliver(incumbent, tip(99, 99, "inc-99"), tip(100, 102, "inc-100"))
+	deliver(challenger, tip(98, 98, "ch-98"), tip(99, 99, "ch-99"))
+	require.Equal(t, incumbent, *cs.GetBestPeer())
+	deliver(challenger, tip(100, 101, "ch-100"))
+
+	require.NotNil(t, cs.GetBestPeer())
+	require.Equal(t, challenger, *cs.GetBestPeer(),
+		"a delivered conflict at a shared slot must withdraw the same-chain allowance")
+}
+
+func TestObservedHistoriesConflict(t *testing.T) {
+	t.Parallel()
+
+	history := func(points ...ochainsync.Tip) *PeerChainTip {
+		p := &PeerChainTip{}
+		for _, point := range points {
+			p.recordObservedTipHistory(point, 21)
+		}
+		return p
+	}
+	incumbent := history(tip(99, 99, "inc-99"), tip(100, 102, "inc-100"))
+
+	require.True(t, observedHistoriesConflict(
+		incumbent,
+		history(tip(98, 98, "ch-98"), tip(99, 99, "ch-99"), tip(100, 101, "ch-100")),
+	), "different blocks at shared slot 99 are a conflict")
+	require.False(t, observedHistoriesConflict(
+		incumbent,
+		history(tip(98, 98, "a"), tip(99, 99, "inc-99"), tip(100, 101, "b")),
+	), "agreement at every shared slot is not a conflict")
+	require.False(t, observedHistoriesConflict(
+		incumbent,
+		history(tip(97, 97, "a"), tip(98, 98, "b"), tip(101, 101, "c")),
+	), "histories with no shared slot hold no evidence")
+	require.False(t, observedHistoriesConflict(incumbent, nil))
 }

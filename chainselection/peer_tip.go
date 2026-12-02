@@ -642,6 +642,36 @@ func (p *PeerChainTip) observedHistoryConflictsAt(point ocommon.Point) bool {
 	return false
 }
 
+// observedHistoriesConflict reports whether a and b's recorded delivered header
+// histories hold different blocks at any slot both retain. Like
+// observedHistoryConflictsAt it is one-sided: only a true result is evidence.
+// Each history is strictly ascending by slot (recordObservedTipHistory drops
+// every entry at or above a new slot), so one merge walk covers the overlap.
+func observedHistoriesConflict(a, b *PeerChainTip) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	i, j := 0, 0
+	for i < len(a.observedTipHistory) && j < len(b.observedTipHistory) {
+		pointA := a.observedTipHistory[i].Point
+		pointB := b.observedTipHistory[j].Point
+		switch {
+		case pointA.Slot < pointB.Slot:
+			i++
+		case pointA.Slot > pointB.Slot:
+			j++
+		default:
+			if len(pointA.Hash) > 0 && len(pointB.Hash) > 0 &&
+				!bytes.Equal(pointA.Hash, pointB.Hash) {
+				return true
+			}
+			i++
+			j++
+		}
+	}
+	return false
+}
+
 // observedHistoryContains reports whether this peer's recorded delivered
 // header history contains exactly point. Unlike observedHistoryConflictsAt, a
 // false result is not evidence of divergence: it also covers a point outside
