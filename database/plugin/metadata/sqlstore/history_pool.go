@@ -18,6 +18,7 @@ package sqlstore
 import (
 	"database/sql"
 	"fmt"
+	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -114,11 +115,13 @@ WHERE s.pool_key_hash = ? AND s.snapshot_type = 'mark' AND s.epoch < ?`
 				); err != nil {
 					return nil, 0, err
 				}
-				poolMargin, ratErr := parseNullableRat(margin)
-				if ratErr != nil {
-					return nil, 0, fmt.Errorf("pool history margin: %w", ratErr)
+				poolMargin, ok := new(big.Rat).SetString(margin.String)
+				if !ok {
+					return nil, 0, fmt.Errorf(
+						"pool history margin: decode rational %q", margin.String,
+					)
 				}
-				row.PoolMargin = poolMargin.Rat
+				row.PoolMargin = poolMargin
 			}
 		}
 		ret = append(ret, row)
