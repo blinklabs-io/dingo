@@ -37,6 +37,8 @@ func TestParseStakeDistribution(t *testing.T) {
 		"invalid party":    `{"../x": 1}`,
 		"total overflows":  `{"pool1a": 18446744073709551615, "pool1b": 1}`,
 		"trailing content": `{"pool1a": 1} {}`,
+		"repeated party":   `{"pool1a": 1, "pool1a": 2}`,
+		"unclosed object":  `{"pool1a": 1`,
 	} {
 		_, err := ParseStakeDistribution(strings.NewReader(input))
 		require.Error(t, err, name)

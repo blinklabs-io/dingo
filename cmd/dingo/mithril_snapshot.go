@@ -301,7 +301,11 @@ func readMithrilStakeDistribution(path string) (map[string]uint64, error) {
 		return nil, fmt.Errorf("opening stake distribution: %w", err)
 	}
 	defer f.Close()
-	return mithril.ParseStakeDistribution(f)
+	stakes, err := mithril.ParseStakeDistribution(f)
+	if err != nil {
+		return nil, fmt.Errorf("reading stake distribution %q: %w", path, err)
+	}
+	return stakes, nil
 }
 
 // serveMithril serves srv on ln until ctx is done, then shuts it down. The

@@ -24,11 +24,38 @@ import (
 
 // ParseStakeDistribution reads an aggregator stake distribution: a JSON
 // object mapping each signer's party ID (its pool ID) to its stake in
-// lovelace. Every stake must be positive and the total must fit in a uint64.
+// lovelace. Every stake must be positive, no party may appear twice, and the
+// total must fit in a uint64.
 func ParseStakeDistribution(r io.Reader) (map[string]uint64, error) {
-	var dist map[string]uint64
 	dec := json.NewDecoder(r)
-	if err := dec.Decode(&dist); err != nil {
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New(
+			"decoding stake distribution: not a JSON object",
+		)
+	}
+	dist := make(map[string]uint64)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("decoding stake distribution: %w", err)
+		}
+		party, _ := tok.(string)
+		var stake uint64
+		if err := dec.Decode(&stake); err != nil {
+			return nil, fmt.Errorf(
+				"decoding stake of party %q: %w", party, err,
+			)
+		}
+		// encoding/json keeps the last of repeated keys, which would let a
+		// typo in the trusted file silently change a pool's stake.
+		if _, ok := dist[party]; ok {
+			return nil, fmt.Errorf(
+				"stake distribution repeats party %q", party,
+			)
+		}
+		dist[party] = stake
+	}
+	if _, err := dec.Token(); err != nil {
 		return nil, fmt.Errorf("decoding stake distribution: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {

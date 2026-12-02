@@ -76,8 +76,8 @@ type AggregatorConfig struct {
 	Store ArtifactStore
 	// StakeOf returns a party's stake in the epoch's trusted stake
 	// distribution, and false for a party outside it. A signer's stake comes
-	// from here, never from its registration request, so a caller cannot set
-	// the quorum certificates are checked against.
+	// from here, never from its registration request, so a caller cannot
+	// choose the stake that certificates are checked against.
 	StakeOf func(partyID string) (uint64, bool)
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
 	OperatorToken string
