@@ -5639,9 +5639,11 @@ rows and writes them before it returns. Indexer replay queues its `block_nonce`
 rows the same way (`SetBlockNonceBatched`); `FlushBatch` writes them first, in
 queue order, with the `SetBlockNonce` upsert semantics, so ids follow
 application order. SQLite uses the multi-row `UpsertBlockNonceBatch`; other
-dialects write one row per statement. UTxO spends and certificate rows stay
-per statement: a later transaction in the same window reads them for
-double-spend detection, live-stake deltas, and certificate state.
+dialects write one row per statement. Certificate rows stay per statement, and
+so do UTxO spends outside a historical replay batch (which queues them in the
+`replayQueue` described with the spend write): a later transaction in the same
+window reads them for double-spend detection, live-stake deltas, and
+certificate state.
 
 File-backed SQLite backfill reads and decodes one block ahead of the ordered
 writer. Before that block enters the write path, its distinct consumed UTxO
@@ -6666,8 +6668,8 @@ a copy of the spend on the holdings: every writer of a spend writes one
 | `DeleteUtxosAfterSlot`, genesis removal, prune | The `utxo` delete cascades to the row and to the holdings |
 
 Core storage mode writes no holdings; its spend rows are the same. The holdings
-of an output created and spent inside one batch overlay are never written, as
-before. `TestAssetHoldingSpendStateFollowsSpendRows` checks the holdings after
+of an output created and spent inside one batch overlay are never written.
+`TestAssetHoldingSpendStateFollowsSpendRows` checks the holdings after
 each writer. A spend costs one insert at the end of `utxo_spend`; the holdings
 of the spent output are not touched.
 
