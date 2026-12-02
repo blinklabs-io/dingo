@@ -22,6 +22,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -105,6 +106,35 @@ func TestHoldNetworkIngestDropsQueuedEvents(t *testing.T) {
 		"neither a held block nor a held rollback may move the chain",
 	)
 	assert.Len(t, f.requests, 1, "a held node must issue no blockfetch")
+}
+
+func TestRecoverAfterLocalRollbackSkipsReplayWhileNetworkIngestHeld(t *testing.T) {
+	t.Parallel()
+	f := newBlockfetchRollbackFixture(t)
+	header := holdHeaderEvent(f, holdNextBlock(f)).Data.(ChainsyncEvent)
+	header.HeaderCryptoVerificationGeneration = f.ls.
+		CurrentHeaderCryptoVerificationGeneration()
+	f.ls.recordPeerHeaderHistory(header)
+	release := f.ls.HoldNetworkIngest()
+	defer release()
+
+	// A rollback notification can already be in flight when the hold starts.
+	connIds := []ouroboros.ConnectionId{f.connId}
+	result := f.ls.RecoverAfterLocalRollback(
+		t.Context(), connIds, f.currentTip.Point,
+	)
+	assert.Zero(t, f.ls.chain.HeaderCount())
+	assert.Empty(t, f.requests)
+	assert.False(t, result.Recovered)
+	assert.True(t, result.SkipConnectionClose)
+
+	release()
+	result = f.ls.RecoverAfterLocalRollback(
+		t.Context(), connIds, f.currentTip.Point,
+	)
+	require.True(t, result.Recovered, "the retained header history can be replayed")
+	assert.Equal(t, 1, f.ls.chain.HeaderCount())
+	assert.Len(t, f.requests, 1)
 }
 
 // Holds nest: ingest resumes when the last release runs, a release is safe to
