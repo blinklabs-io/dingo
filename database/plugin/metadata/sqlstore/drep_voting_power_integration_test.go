@@ -51,3 +51,13 @@ func TestPostgresGatedPoolCaptureMatchesTheScan(t *testing.T) {
 func TestMySQLGatedPoolCaptureMatchesTheScan(t *testing.T) {
 	testGatedPoolCaptureScenario(t, newAssetIntegrationStore(t, "mysql"), 3)
 }
+
+func TestPostgresDeleteRewardOutputsForEpochClearsExpiringPendingCredit(t *testing.T) {
+	t.Parallel()
+	testDeleteRewardOutputsForEpochExpiring(t, newAssetIntegrationStore(t, "postgres"))
+}
+
+func TestMySQLDeleteRewardOutputsForEpochClearsExpiringPendingCredit(t *testing.T) {
+	t.Parallel()
+	testDeleteRewardOutputsForEpochExpiring(t, newAssetIntegrationStore(t, "mysql"))
+}

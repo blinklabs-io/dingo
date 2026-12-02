@@ -545,3 +545,44 @@ GROUP BY a.drep, a.drep_type`
 	}
 	return byCredential, byType, nil
 }
+
+// TestDeleteRewardOutputsForEpochClearsExpiringPendingCredit requires a
+// clear-and-recompute of an epoch's reward outputs to leave the epoch's
+// drep_expiring_pending_credit rows equal to its drep_pending_credit split, so
+// a gated read of the credited round subtracts the expired part once.
+func TestDeleteRewardOutputsForEpochClearsExpiringPendingCredit(t *testing.T) {
+	t.Parallel()
+	testDeleteRewardOutputsForEpochExpiring(t, newMigratedSQLiteStore(t))
+}
+
+func testDeleteRewardOutputsForEpochExpiring(t *testing.T, store *Store) {
+	t.Helper()
+	drep := []byte("drep-a-credential-28-bytes-aaaa")
+	for n, acct := range map[int]models.Account{
+		1: {StakingKey: powerKey(1), Drep: drep, Active: true, AddedSlot: 11},
+		2: {StakingKey: powerKey(2), Drep: drep, Active: true, AddedSlot: 12, ExpirationEpoch: 3},
+	} {
+		require.NoError(t, store.CreateAccount(nil, &acct))
+		require.NoError(t, store.withWriteTransaction(nil,
+			func(db queryer, ctx context.Context) error {
+				return store.refreshRewardLiveStakeAggregateDelta(ctx, db,
+					models.NewStakeCredentialRef(0, powerKey(n)), 20, 0)
+			}))
+	}
+	outputs := []*models.RewardAccountOutput{
+		pendingOutput(1, 5, 50, true, 500),
+		pendingOutput(2, 5, 300, true, 500),
+	}
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+	require.NoError(t, store.DeleteRewardOutputsForEpoch(5, nil))
+	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
+	require.NoError(t, store.AddAppliedRewardCreditRound(
+		models.RewardCreditRound{SnapshotEpoch: 5, BoundarySlot: 500}, nil,
+	))
+	ref := models.NewStakeCredentialRef(0, drep)
+	got, err := store.GetDRepVotingPowerBatch([]models.StakeCredentialRef{ref}, 6, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(50), got[ref.MapKey()], "account 2 expired before epoch 6")
+	// Compared last: the comparison rebuilds the tables it reads.
+	expiringTablesMatchRebuild(t, store, "epoch 5 recomputed")
+}
