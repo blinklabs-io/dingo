@@ -32,6 +32,19 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   verifier cannot be a generator target.
 - Optional `transaction_fee_lovelace`: the exact fee passed to the generator;
   omission preserves 2000000 lovelace, while explicit zero stays zero.
+- Optional positive `inputs_per_tx` and `outputs_per_tx`: the exact `NtoM`
+  input and output counts. Omission preserves one input and one output. The
+  preparer uses the upstream `SplitN` operation to create the exact initial
+  input population required by the finite refill cycle. It rejects populations
+  above the upstream compiler's 30-output single-split bound instead of
+  claiming an unimplemented multi-step splitting phase.
+- Optional `add_tx_size`: the exact additional metadata payload in bytes.
+  Omission or zero preserves the existing generator with no metadata payload.
+- Optional `transaction_ttl`: the exact generator TTL. Omission preserves
+  1000000; explicit zero stays zero.
+- Optional non-negative finite `init_cooldown_seconds`: a generator `Delay`
+  between importing the generated faucet UTxO and starting the benchmark
+  submission. Omission or zero preserves no delay action.
 - Optional `expected_outcomes`: complete per-measured-node partitions of the
   distinct workload IDs into confirmed, rejected and outstanding, with
   confirmed-valid no greater than confirmed. Omission requires every ID to be
@@ -88,13 +101,20 @@ The common-point NtC comparison verifies the resulting pool stake distribution,
 but that query surface does not expose a total stake-credential cardinality.
 Consequently, the exact delegator count is certified from generated bootstrap
 materialization and is not mislabeled as a measured live-tip count.
-The actual Haskell transaction generator spends and replenishes its funded
-wallet using the upstream `Take`/`Cycle`/`NtoM` script operations, submitting the
-declared count and rate through NtN to the selected target. The trial requires
+The actual Haskell transaction generator imports the generated faucet UTxO and
+spends and replenishes that same funded wallet using the upstream
+`Take`/`Cycle`/`NtoM` script operations, submitting the declared count and rate
+through NtN to the selected target. `experiment.json` retains the resolved
+count, rate, input/output counts, fee, padding, TTL, cooldown, concrete funding
+input and value, initial funding-output count, funding/refill wallets and
+generator-script digest. The
+preparer and runner both decode the checksummed script and reject a mismatch.
+This live adapter does not claim the reference high-level compiler's separate
+pre-splitting wallets because it does not run that compiler. The trial requires
 chain growth and the declared exact outcome partition at every measured node,
-then compares protocol parameters, stake distribution and the whole UTxO
-set at an explicit common point. A requested epoch trial additionally requires
-every node to advance the declared epoch count at pinned query points.
+then compares protocol parameters, stake distribution and the whole UTxO set at
+an explicit common point. A requested epoch trial additionally requires every
+node to advance the declared epoch count at pinned query points.
 
 On Linux, run:
 

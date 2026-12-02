@@ -47,9 +47,16 @@ type liveBenchmarkBinary struct {
 	SHA256 string `json:"sha256"`
 }
 
+const liveGeneratorMaximumSplitOutputs = uint64(30)
+
 type liveDevnetBenchmark struct {
 	DingoNativeObservation  *bool                                `json:"dingo_native_observation,omitempty"`
 	TransactionFeeLovelace  *uint64                              `json:"transaction_fee_lovelace,omitempty"`
+	InputsPerTx             *uint64                              `json:"inputs_per_tx,omitempty"`
+	OutputsPerTx            *uint64                              `json:"outputs_per_tx,omitempty"`
+	AddTxSize               *uint64                              `json:"add_tx_size,omitempty"`
+	TransactionTTL          *uint64                              `json:"transaction_ttl,omitempty"`
+	InitCooldownSeconds     *float64                             `json:"init_cooldown_seconds,omitempty"`
 	ExpectedOutcomes        map[string]devnet.OutcomeExpectation `json:"expected_outcomes,omitempty"`
 	ActiveSlotsCoefficient  *float64                             `json:"active_slots_coefficient,omitempty"`
 	ReferenceSnapshots      *liveReferenceSnapshotPolicy         `json:"reference_snapshots,omitempty"`
@@ -325,7 +332,7 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
-	fee, expectedOutcomes, err := p.valueWorkloadParameters(
+	valueWorkload, expectedOutcomes, err := p.valueWorkloadParameters(
 		nodes.eligibleNames(),
 	)
 	if err != nil {
@@ -591,58 +598,18 @@ func prepareLiveDevnet(
 		return trial, errors.New("generated benchmark faucet is not funded")
 	}
 	var lovelace json.Number = json.Number(amount)
-	script := []any{
-		map[string]any{"SetNetworkId": map[string]uint32{"Testnet": 42}},
-		map[string]any{
-			"SetSocketPath": filepath.Join(
-				artifact,
-				target.Name+".socket",
-			),
-		},
-		map[string]any{
-			"StartProtocol": []any{
-				filepath.Join(cardanoDir, target.Implementation+"-config.json"),
-				nil,
-			},
-		},
-		map[string]any{
-			"SetProtocolParameters": map[string]any{"QueryLocalNode": []any{}},
-		},
-		map[string]any{
-			"ReadSigningKey": []any{
-				"faucet",
-				filepath.Join(cardanoDir, "utxo-keys", "utxo1", "utxo.skey"),
-			},
-		},
-		map[string]any{"InitWallet": "funds"},
-		map[string]any{
-			"AddFund": []any{"Conway", "funds", input, lovelace, "faucet"},
-		},
-		map[string]any{
-			"Submit": []any{
-				"Conway",
-				map[string]any{
-					"Benchmark": []any{
-						[]map[string]any{
-							{
-								"addr": "127.0.0.1",
-								"port": target.Port,
-							},
-						},
-						p.TransactionsPerSecond,
-						p.TransactionCount,
-					},
-				},
-				map[string]any{
-					"txParamFee":       fee,
-					"txParamAddTxSize": 0,
-					"txParamTTL":       1000000,
-				},
-				liveValueGenerator(p.TransactionCount),
-			},
-		},
-		map[string]any{"WaitBenchmark": []any{}},
-	}
+	valueWorkload.FundingInput = input
+	valueWorkload.FundingLovelace = amount
+	valueWorkload.FundingWallet = "funds"
+	valueWorkload.RefillWallet = "funds"
+	script := liveGeneratorScript(
+		target,
+		artifact,
+		cardanoDir,
+		input,
+		lovelace,
+		valueWorkload,
+	)
 	scriptPath := filepath.Join(p.Directory, "generator.json")
 	if err = writeJSON(scriptPath, script); err != nil {
 		return trial, err
@@ -662,6 +629,17 @@ func prepareLiveDevnet(
 		inputs[path] = digest
 		return nil
 	}); err != nil {
+		return trial, err
+	}
+	valueWorkload.GeneratorScriptSHA256 = inputs[scriptPath]
+	scriptRaw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return trial, err
+	}
+	if err = experiment.VerifyValueWorkloadScript(
+		scriptRaw,
+		valueWorkload,
+	); err != nil {
 		return trial, err
 	}
 	process := func(name string, binary liveBenchmarkBinary, args []string, state string) experiment.ProcessSpec {
@@ -712,6 +690,7 @@ func prepareLiveDevnet(
 			Endpoint:       "127.0.0.1:" + strconv.Itoa(target.Port),
 			DeclaredOffers: p.TransactionCount,
 			MinimumPulls:   p.TransactionCount,
+			ValueWorkload:  &valueWorkload,
 		},
 	}
 	for _, node := range nodes {
@@ -798,12 +777,151 @@ func prepareLiveDevnet(
 	return trial, nil
 }
 
+func liveGeneratorScript(
+	target liveBenchmarkNode,
+	artifact string,
+	cardanoDir string,
+	input string,
+	lovelace json.Number,
+	workload experiment.ValueWorkloadEvidence,
+) []any {
+	script := []any{
+		map[string]any{"SetNetworkId": map[string]uint32{"Testnet": 42}},
+		map[string]any{
+			"SetSocketPath": filepath.Join(
+				artifact,
+				target.Name+".socket",
+			),
+		},
+		map[string]any{
+			"StartProtocol": []any{
+				filepath.Join(cardanoDir, target.Implementation+"-config.json"),
+				nil,
+			},
+		},
+		map[string]any{
+			"SetProtocolParameters": map[string]any{"QueryLocalNode": []any{}},
+		},
+		map[string]any{
+			"ReadSigningKey": []any{
+				"faucet",
+				filepath.Join(cardanoDir, "utxo-keys", "utxo1", "utxo.skey"),
+			},
+		},
+		map[string]any{"InitWallet": "funds"},
+		map[string]any{
+			"AddFund": []any{"Conway", "funds", input, lovelace, "faucet"},
+		},
+	}
+	if workload.InitialFundingOutputs > 1 {
+		script = append(script, map[string]any{
+			"Submit": []any{
+				"Conway",
+				"LocalSocket",
+				map[string]any{
+					"txParamFee":       workload.FeeLovelace,
+					"txParamAddTxSize": workload.AddTxSize,
+					"txParamTTL":       workload.TTL,
+				},
+				map[string]any{"SplitN": []any{
+					"funds",
+					map[string]any{"PayToAddr": []string{"faucet", "funds"}},
+					workload.InitialFundingOutputs,
+				}},
+			},
+		})
+	}
+	if workload.InitCooldownSeconds > 0 {
+		script = append(script, map[string]any{
+			"Delay": workload.InitCooldownSeconds,
+		})
+	}
+	script = append(script,
+		map[string]any{
+			"Submit": []any{
+				"Conway",
+				map[string]any{
+					"Benchmark": []any{
+						[]map[string]any{
+							{
+								"addr": "127.0.0.1",
+								"port": target.Port,
+							},
+						},
+						workload.TransactionsPerSecond,
+						workload.TransactionCount,
+					},
+				},
+				map[string]any{
+					"txParamFee":       workload.FeeLovelace,
+					"txParamAddTxSize": workload.AddTxSize,
+					"txParamTTL":       workload.TTL,
+				},
+				liveValueGenerator(workload),
+			},
+		},
+		map[string]any{"WaitBenchmark": []any{}},
+	)
+	return script
+}
+
 func (p liveDevnetBenchmark) valueWorkloadParameters(
 	names []string,
-) (uint64, map[string]devnet.OutcomeExpectation, error) {
-	fee := uint64(2000000)
+) (experiment.ValueWorkloadEvidence, map[string]devnet.OutcomeExpectation, error) {
+	workload := experiment.ValueWorkloadEvidence{
+		TransactionsPerSecond: p.TransactionsPerSecond,
+		TransactionCount:      p.TransactionCount,
+		InputsPerTx:           1,
+		OutputsPerTx:          1,
+		FeeLovelace:           2000000,
+		TTL:                   1000000,
+	}
 	if p.TransactionFeeLovelace != nil {
-		fee = *p.TransactionFeeLovelace
+		workload.FeeLovelace = *p.TransactionFeeLovelace
+	}
+	if p.InputsPerTx != nil {
+		workload.InputsPerTx = *p.InputsPerTx
+	}
+	if p.OutputsPerTx != nil {
+		workload.OutputsPerTx = *p.OutputsPerTx
+	}
+	if p.AddTxSize != nil {
+		workload.AddTxSize = *p.AddTxSize
+	}
+	if p.TransactionTTL != nil {
+		workload.TTL = *p.TransactionTTL
+	}
+	if p.InitCooldownSeconds != nil {
+		workload.InitCooldownSeconds = *p.InitCooldownSeconds
+	}
+	if workload.InputsPerTx == 0 || workload.InputsPerTx > math.MaxInt ||
+		workload.OutputsPerTx == 0 || workload.OutputsPerTx > math.MaxInt ||
+		workload.AddTxSize > math.MaxInt ||
+		math.IsNaN(workload.InitCooldownSeconds) ||
+		math.IsInf(workload.InitCooldownSeconds, 0) ||
+		workload.InitCooldownSeconds < 0 {
+		return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+			"live workload requires positive bounded input/output counts, bounded padding and a non-negative finite startup delay",
+		)
+	}
+	workload.InitialFundingOutputs = workload.InputsPerTx
+	if workload.OutputsPerTx < workload.InputsPerTx &&
+		workload.TransactionCount > 1 {
+		deficit := workload.InputsPerTx - workload.OutputsPerTx
+		additionalTransactions := workload.TransactionCount - 1
+		if workload.InitialFundingOutputs > liveGeneratorMaximumSplitOutputs ||
+			additionalTransactions >
+				(liveGeneratorMaximumSplitOutputs-workload.InitialFundingOutputs)/deficit {
+			return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+				"live workload exceeds the upstream generator's single SplitN funding capacity",
+			)
+		}
+		workload.InitialFundingOutputs += additionalTransactions * deficit
+	}
+	if workload.InitialFundingOutputs > liveGeneratorMaximumSplitOutputs {
+		return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+			"live workload exceeds the upstream generator's single SplitN funding capacity",
+		)
 	}
 	outcomes := p.ExpectedOutcomes
 	if outcomes == nil {
@@ -816,33 +934,33 @@ func (p liveDevnetBenchmark) valueWorkloadParameters(
 		}
 	}
 	if len(outcomes) != len(names) {
-		return 0, nil, errors.New(
+		return experiment.ValueWorkloadEvidence{}, nil, errors.New(
 			"live workload requires outcomes for every measured node",
 		)
 	}
 	for _, name := range names {
 		outcome, ok := outcomes[name]
 		if !ok || outcome.ConfirmedValid > outcome.Confirmed {
-			return 0, nil, errors.New(
+			return experiment.ValueWorkloadEvidence{}, nil, errors.New(
 				"live workload has missing or inconsistent node outcomes",
 			)
 		}
 		remaining := p.TransactionCount
 		for _, count := range []uint64{outcome.Confirmed, outcome.Rejected, outcome.Outstanding} {
 			if count > remaining {
-				return 0, nil, errors.New(
+				return experiment.ValueWorkloadEvidence{}, nil, errors.New(
 					"live workload outcomes exceed its distinct transaction cohort",
 				)
 			}
 			remaining -= count
 		}
 		if remaining != 0 {
-			return 0, nil, errors.New(
+			return experiment.ValueWorkloadEvidence{}, nil, errors.New(
 				"live workload outcomes do not partition its transaction cohort",
 			)
 		}
 	}
-	return fee, outcomes, nil
+	return workload, outcomes, nil
 }
 
 func configureLiveActions(
@@ -908,12 +1026,18 @@ func livePeerTopology(ports ...int) map[string]any {
 	}
 }
 
-func liveValueGenerator(count uint64) map[string]any {
-	return map[string]any{"Take": []any{count, map[string]any{
+func liveValueGenerator(
+	workload experiment.ValueWorkloadEvidence,
+) map[string]any {
+	var padding any
+	if workload.AddTxSize > 0 {
+		padding = workload.AddTxSize
+	}
+	return map[string]any{"Take": []any{workload.TransactionCount, map[string]any{
 		"Cycle": map[string]any{"NtoM": []any{
 			"funds",
 			map[string]any{"PayToAddr": []string{"faucet", "funds"}},
-			1, 1, nil, nil,
+			workload.InputsPerTx, workload.OutputsPerTx, padding, nil,
 		}},
 	}}}
 }

@@ -17,6 +17,7 @@
 package experiment
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -81,6 +82,62 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 		),
 		"no verified",
 	)
+}
+
+func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
+	t.Parallel()
+	raw := []byte(
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"SplitN":["funds",{"PayToAddr":["faucet","funds"]},2]}]},{"Delay":1.25},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["funds",{"PayToAddr":["faucet","funds"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
+	)
+	want := ValueWorkloadEvidence{
+		TransactionsPerSecond: 2.5,
+		TransactionCount:      7,
+		InputsPerTx:           2,
+		OutputsPerTx:          3,
+		FeeLovelace:           9,
+		AddTxSize:             64,
+		TTL:                   88,
+		InitCooldownSeconds:   1.25,
+		InitialFundingOutputs: 2,
+		FundingInput:          "abc#0",
+		FundingLovelace:       "123",
+		FundingWallet:         "funds",
+		RefillWallet:          "funds",
+	}
+	verify := func(t *testing.T, script []byte, evidence ValueWorkloadEvidence) error {
+		t.Helper()
+		evidence.GeneratorScriptSHA256 = fmt.Sprintf(
+			"%x",
+			sha256.Sum256(script),
+		)
+		return VerifyValueWorkloadScript(script, evidence)
+	}
+	require.NoError(t, verify(t, raw, want))
+	for name, mutation := range map[string]string{
+		"rate":          strings.Replace(string(raw), "2.5,7", "3.5,7", 1),
+		"count":         strings.Replace(string(raw), "2.5,7", "2.5,8", 1),
+		"fee":           strings.Replace(string(raw), `"txParamFee":9`, `"txParamFee":10`, 1),
+		"padding":       strings.Replace(string(raw), `"txParamAddTxSize":64`, `"txParamAddTxSize":65`, 1),
+		"ttl":           strings.Replace(string(raw), `"txParamTTL":88`, `"txParamTTL":89`, 1),
+		"inputs":        strings.Replace(string(raw), `},2,3,64,null`, `},1,3,64,null`, 1),
+		"outputs":       strings.Replace(string(raw), `},2,3,64,null`, `},2,4,64,null`, 1),
+		"metadata":      strings.Replace(string(raw), `},2,3,64,null`, `},2,3,63,null`, 1),
+		"delay":         strings.Replace(string(raw), `"Delay":1.25`, `"Delay":1.5`, 1),
+		"funding input": strings.Replace(string(raw), `"abc#0"`, `"def#0"`, 1),
+		"funding value": strings.Replace(string(raw), `,123,"faucet"`, `,124,"faucet"`, 1),
+		"refill":        strings.Replace(string(raw), `["faucet","funds"]`, `["faucet","done"]`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Error(t, verify(t, []byte(mutation), want))
+		})
+	}
+	withoutOptionalActions := []byte(
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"SplitN":["funds",{"PayToAddr":["faucet","funds"]},2]}]},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["funds",{"PayToAddr":["faucet","funds"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
+	)
+	want.AddTxSize = 0
+	want.InitCooldownSeconds = 0
+	require.NoError(t, verify(t, withoutOptionalActions, want))
 }
 
 func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {

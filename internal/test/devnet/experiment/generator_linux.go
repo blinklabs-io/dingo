@@ -20,10 +20,12 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -36,12 +38,33 @@ import (
 // config and every referenced artifact are supplied as checksummed inputs.
 // DeclaredOffers is distinct announced IDs, not the configured nominal TPS.
 type GeneratorPlan struct {
-	Process             ProcessSpec `json:"process"`
-	Target              string      `json:"target"`
-	Endpoint            string      `json:"endpoint"`
-	DeclaredOffers      uint64      `json:"declared_offers"`
-	MinimumPulls        uint64      `json:"minimum_pulls"`
-	ExpectedUnavailable uint64      `json:"expected_unavailable"`
+	Process             ProcessSpec            `json:"process"`
+	Target              string                 `json:"target"`
+	Endpoint            string                 `json:"endpoint"`
+	DeclaredOffers      uint64                 `json:"declared_offers"`
+	MinimumPulls        uint64                 `json:"minimum_pulls"`
+	ExpectedUnavailable uint64                 `json:"expected_unavailable"`
+	ValueWorkload       *ValueWorkloadEvidence `json:"value_workload,omitempty"`
+}
+
+// ValueWorkloadEvidence binds the resolved value workload to the exact
+// generator script that expresses it. Funding and refill wallets describe the
+// script's realized flow; they do not claim a separate ledger query surface.
+type ValueWorkloadEvidence struct {
+	TransactionsPerSecond float64 `json:"transactions_per_second"`
+	TransactionCount      uint64  `json:"transaction_count"`
+	InputsPerTx           uint64  `json:"inputs_per_tx"`
+	OutputsPerTx          uint64  `json:"outputs_per_tx"`
+	FeeLovelace           uint64  `json:"fee_lovelace"`
+	AddTxSize             uint64  `json:"add_tx_size"`
+	TTL                   uint64  `json:"ttl"`
+	InitCooldownSeconds   float64 `json:"init_cooldown_seconds"`
+	InitialFundingOutputs uint64  `json:"initial_funding_outputs"`
+	FundingInput          string  `json:"funding_input"`
+	FundingLovelace       string  `json:"funding_lovelace"`
+	FundingWallet         string  `json:"funding_wallet"`
+	RefillWallet          string  `json:"refill_wallet"`
+	GeneratorScriptSHA256 string  `json:"generator_script_sha256"`
 }
 
 // ReferenceGenerator uses ordinary reference binaries with their existing
@@ -83,6 +106,17 @@ func StartGenerator(
 	if err = verifyGeneratorScriptTarget(raw, p.Endpoint); err != nil {
 		return nil, err
 	}
+	if p.ValueWorkload != nil {
+		if err = VerifyValueWorkloadScript(raw, *p.ValueWorkload); err != nil {
+			return nil, err
+		}
+		if p.Process.InputFiles[input] !=
+			p.ValueWorkload.GeneratorScriptSHA256 {
+			return nil, errors.New(
+				"value workload script digest differs from its process input",
+			)
+		}
+	}
 	for _, arg := range p.Process.Arguments {
 		if arg == "--cardano-tracer" || arg == "-t" ||
 			strings.HasPrefix(arg, "--cardano-tracer=") {
@@ -121,6 +155,269 @@ func StartGenerator(
 	}
 	g.Process = proc
 	return g, nil
+}
+
+// VerifyValueWorkloadScript checks that the generated script expresses every
+// effective value-workload field retained in experiment evidence.
+func VerifyValueWorkloadScript(
+	raw []byte,
+	w ValueWorkloadEvidence,
+) error {
+	if w.TransactionCount == 0 ||
+		math.IsNaN(w.TransactionsPerSecond) ||
+		math.IsInf(w.TransactionsPerSecond, 0) ||
+		w.TransactionsPerSecond <= 0 ||
+		w.InputsPerTx == 0 || w.InputsPerTx > math.MaxInt ||
+		w.OutputsPerTx == 0 || w.OutputsPerTx > math.MaxInt ||
+		w.AddTxSize > math.MaxInt ||
+		math.IsNaN(w.InitCooldownSeconds) ||
+		math.IsInf(w.InitCooldownSeconds, 0) ||
+		w.InitCooldownSeconds < 0 ||
+		w.InitialFundingOutputs == 0 ||
+		w.FundingInput == "" || w.FundingLovelace == "" ||
+		w.FundingWallet == "" || w.RefillWallet == "" ||
+		len(w.GeneratorScriptSHA256) != 64 {
+		return errors.New("incomplete value workload evidence")
+	}
+	requiredFunding := w.InputsPerTx
+	if w.OutputsPerTx < w.InputsPerTx && w.TransactionCount > 1 {
+		deficit := w.InputsPerTx - w.OutputsPerTx
+		additionalTransactions := w.TransactionCount - 1
+		if additionalTransactions > (^uint64(0)-requiredFunding)/deficit {
+			return errors.New("value workload funding population overflows")
+		}
+		requiredFunding += additionalTransactions * deficit
+	}
+	if w.InitialFundingOutputs != requiredFunding {
+		return errors.New("value workload funding population mismatch")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if digest != w.GeneratorScriptSHA256 {
+		return errors.New("value workload generator script digest mismatch")
+	}
+	var commands []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &commands); err != nil {
+		return err
+	}
+	initIndex, addIndex, submitIndex := -1, -1, -1
+	fundingSubmitIndex := -1
+	delayIndex := -1
+	delays := 0
+	for index, command := range commands {
+		if len(command) != 1 {
+			return errors.New("generator command must contain exactly one action")
+		}
+		if value, ok := command["InitWallet"]; ok {
+			var wallet string
+			if initIndex >= 0 || json.Unmarshal(value, &wallet) != nil ||
+				wallet != w.FundingWallet {
+				return errors.New("value workload funding wallet mismatch")
+			}
+			initIndex = index
+		}
+		if value, ok := command["AddFund"]; ok {
+			if addIndex >= 0 {
+				return errors.New("value workload has multiple funding actions")
+			}
+			var arguments []json.RawMessage
+			if json.Unmarshal(value, &arguments) != nil || len(arguments) != 5 {
+				return errors.New("invalid value workload AddFund action")
+			}
+			var era, wallet, input, key string
+			var lovelace json.Number
+			if json.Unmarshal(arguments[0], &era) != nil ||
+				json.Unmarshal(arguments[1], &wallet) != nil ||
+				json.Unmarshal(arguments[2], &input) != nil ||
+				json.Unmarshal(arguments[3], &lovelace) != nil ||
+				json.Unmarshal(arguments[4], &key) != nil ||
+				era != "Conway" || wallet != w.FundingWallet ||
+				input != w.FundingInput || lovelace.String() != w.FundingLovelace ||
+				key != "faucet" {
+				return errors.New("value workload funding action mismatch")
+			}
+			addIndex = index
+		}
+		if value, ok := command["Delay"]; ok {
+			var delay float64
+			if json.Unmarshal(value, &delay) != nil ||
+				math.IsNaN(delay) || math.IsInf(delay, 0) || delay < 0 {
+				return errors.New("invalid value workload startup delay")
+			}
+			if delay != w.InitCooldownSeconds {
+				return errors.New("value workload startup delay mismatch")
+			}
+			delays++
+			delayIndex = index
+		}
+		if value, ok := command["Submit"]; ok {
+			var arguments []json.RawMessage
+			if json.Unmarshal(value, &arguments) != nil || len(arguments) != 4 {
+				return errors.New("invalid value workload Submit action")
+			}
+			var mode map[string]json.RawMessage
+			if string(arguments[1]) == `"LocalSocket"` {
+				if fundingSubmitIndex >= 0 ||
+					verifyValueWorkloadFundingSubmit(arguments, w) != nil {
+					return errors.New("value workload funding split mismatch")
+				}
+				fundingSubmitIndex = index
+				continue
+			}
+			if json.Unmarshal(arguments[1], &mode) != nil || mode["Benchmark"] == nil {
+				continue
+			}
+			if submitIndex >= 0 {
+				return errors.New("value workload has multiple Benchmark submissions")
+			}
+			if err := verifyValueWorkloadSubmit(arguments, w); err != nil {
+				return err
+			}
+			submitIndex = index
+		}
+	}
+	if initIndex < 0 || addIndex <= initIndex || submitIndex <= addIndex {
+		return errors.New("value workload funding and submission order mismatch")
+	}
+	if w.InitialFundingOutputs == 1 {
+		if fundingSubmitIndex >= 0 {
+			return errors.New("value workload contains an undeclared funding split")
+		}
+	} else if fundingSubmitIndex <= addIndex || fundingSubmitIndex >= submitIndex {
+		return errors.New("value workload funding split order mismatch")
+	}
+	if w.InitCooldownSeconds == 0 {
+		if delays != 0 {
+			return errors.New("value workload contains an undeclared startup delay")
+		}
+	} else if delays != 1 || delayIndex <= addIndex || delayIndex >= submitIndex {
+		return errors.New("value workload startup delay is not between funding and submission")
+	}
+	return nil
+}
+
+func verifyValueWorkloadFundingSubmit(
+	arguments []json.RawMessage,
+	w ValueWorkloadEvidence,
+) error {
+	var parameters struct {
+		Fee       *uint64 `json:"txParamFee"`
+		AddTxSize *uint64 `json:"txParamAddTxSize"`
+		TTL       *uint64 `json:"txParamTTL"`
+	}
+	if err := json.Unmarshal(arguments[2], &parameters); err != nil ||
+		parameters.Fee == nil || parameters.AddTxSize == nil ||
+		parameters.TTL == nil || *parameters.Fee != w.FeeLovelace ||
+		*parameters.AddTxSize != w.AddTxSize || *parameters.TTL != w.TTL {
+		return errors.New("value workload funding transaction parameters mismatch")
+	}
+	var split map[string]json.RawMessage
+	if err := json.Unmarshal(arguments[3], &split); err != nil {
+		return err
+	}
+	var splitArguments []json.RawMessage
+	if err := json.Unmarshal(split["SplitN"], &splitArguments); err != nil ||
+		len(splitArguments) != 3 {
+		return errors.New("invalid value workload funding SplitN generator")
+	}
+	var wallet string
+	var pay map[string][]string
+	var outputs uint64
+	if json.Unmarshal(splitArguments[0], &wallet) != nil ||
+		json.Unmarshal(splitArguments[1], &pay) != nil ||
+		json.Unmarshal(splitArguments[2], &outputs) != nil ||
+		wallet != w.FundingWallet || len(pay["PayToAddr"]) != 2 ||
+		pay["PayToAddr"][0] != "faucet" ||
+		pay["PayToAddr"][1] != w.FundingWallet ||
+		outputs != w.InitialFundingOutputs {
+		return errors.New("value workload funding SplitN flow mismatch")
+	}
+	return nil
+}
+
+func verifyValueWorkloadSubmit(
+	arguments []json.RawMessage,
+	w ValueWorkloadEvidence,
+) error {
+	var mode map[string]json.RawMessage
+	if err := json.Unmarshal(arguments[1], &mode); err != nil {
+		return err
+	}
+	var benchmark []json.RawMessage
+	if err := json.Unmarshal(mode["Benchmark"], &benchmark); err != nil ||
+		len(benchmark) != 3 {
+		return errors.New("invalid value workload Benchmark action")
+	}
+	var rate float64
+	var count uint64
+	if json.Unmarshal(benchmark[1], &rate) != nil ||
+		json.Unmarshal(benchmark[2], &count) != nil ||
+		rate != w.TransactionsPerSecond || count != w.TransactionCount {
+		return errors.New("value workload rate or transaction count mismatch")
+	}
+	var parameters struct {
+		Fee       *uint64 `json:"txParamFee"`
+		AddTxSize *uint64 `json:"txParamAddTxSize"`
+		TTL       *uint64 `json:"txParamTTL"`
+	}
+	if err := json.Unmarshal(arguments[2], &parameters); err != nil ||
+		parameters.Fee == nil || parameters.AddTxSize == nil ||
+		parameters.TTL == nil || *parameters.Fee != w.FeeLovelace ||
+		*parameters.AddTxSize != w.AddTxSize || *parameters.TTL != w.TTL {
+		return errors.New("value workload transaction parameters mismatch")
+	}
+	var take map[string]json.RawMessage
+	if err := json.Unmarshal(arguments[3], &take); err != nil {
+		return err
+	}
+	var takeArguments []json.RawMessage
+	if err := json.Unmarshal(take["Take"], &takeArguments); err != nil ||
+		len(takeArguments) != 2 {
+		return errors.New("invalid value workload Take generator")
+	}
+	var takeCount uint64
+	if json.Unmarshal(takeArguments[0], &takeCount) != nil ||
+		takeCount != w.TransactionCount {
+		return errors.New("value workload Take count mismatch")
+	}
+	var cycle map[string]json.RawMessage
+	if err := json.Unmarshal(takeArguments[1], &cycle); err != nil {
+		return err
+	}
+	var ntoM map[string]json.RawMessage
+	if err := json.Unmarshal(cycle["Cycle"], &ntoM); err != nil {
+		return err
+	}
+	var ntoMArguments []json.RawMessage
+	if err := json.Unmarshal(ntoM["NtoM"], &ntoMArguments); err != nil ||
+		len(ntoMArguments) != 6 {
+		return errors.New("invalid value workload NtoM generator")
+	}
+	var source string
+	var pay map[string][]string
+	var inputs, outputs uint64
+	if json.Unmarshal(ntoMArguments[0], &source) != nil ||
+		json.Unmarshal(ntoMArguments[1], &pay) != nil ||
+		json.Unmarshal(ntoMArguments[2], &inputs) != nil ||
+		json.Unmarshal(ntoMArguments[3], &outputs) != nil ||
+		source != w.FundingWallet ||
+		len(pay["PayToAddr"]) != 2 || pay["PayToAddr"][0] != "faucet" ||
+		pay["PayToAddr"][1] != w.RefillWallet ||
+		inputs != w.InputsPerTx || outputs != w.OutputsPerTx ||
+		string(ntoMArguments[5]) != "null" {
+		return errors.New("value workload NtoM flow mismatch")
+	}
+	if w.AddTxSize == 0 {
+		if string(ntoMArguments[4]) != "null" {
+			return errors.New("value workload unexpectedly enables metadata padding")
+		}
+		return nil
+	}
+	var padding uint64
+	if json.Unmarshal(ntoMArguments[4], &padding) != nil ||
+		padding != w.AddTxSize {
+		return errors.New("value workload metadata padding mismatch")
+	}
+	return nil
 }
 
 func verifyGeneratorScriptTarget(raw []byte, endpoint string) error {

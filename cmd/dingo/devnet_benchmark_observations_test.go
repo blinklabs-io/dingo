@@ -17,12 +17,16 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet"
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
@@ -123,24 +127,44 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 	t *testing.T,
 ) {
 	t.Parallel()
-	p := liveDevnetBenchmark{TransactionCount: 3}
+	p := liveDevnetBenchmark{
+		TransactionCount:      3,
+		TransactionsPerSecond: 2.5,
+	}
 	names := []string{"dingo", "reference"}
-	fee, outcomes, err := p.valueWorkloadParameters(names)
+	workload, outcomes, err := p.valueWorkloadParameters(names)
 	require.NoError(t, err)
-	require.EqualValues(t, 2000000, fee)
+	require.EqualValues(t, 2000000, workload.FeeLovelace)
+	require.EqualValues(t, 1, workload.InputsPerTx)
+	require.EqualValues(t, 1, workload.OutputsPerTx)
+	require.Zero(t, workload.AddTxSize)
+	require.EqualValues(t, 1000000, workload.TTL)
+	require.Zero(t, workload.InitCooldownSeconds)
+	require.EqualValues(t, 1, workload.InitialFundingOutputs)
 	require.Equal(
 		t,
 		devnet.OutcomeExpectation{Confirmed: 3, ConfirmedValid: 3},
 		outcomes["dingo"],
 	)
 	p.TransactionFeeLovelace = new(uint64(0))
+	p.InputsPerTx = new(uint64(2))
+	p.OutputsPerTx = new(uint64(3))
+	p.AddTxSize = new(uint64(64))
+	p.TransactionTTL = new(uint64(88))
+	p.InitCooldownSeconds = new(float64(1.25))
 	p.ExpectedOutcomes = map[string]devnet.OutcomeExpectation{
 		"dingo":     {Outstanding: 3},
 		"reference": {Rejected: 3},
 	}
-	fee, outcomes, err = p.valueWorkloadParameters(names)
+	workload, outcomes, err = p.valueWorkloadParameters(names)
 	require.NoError(t, err)
-	require.Zero(t, fee)
+	require.Zero(t, workload.FeeLovelace)
+	require.EqualValues(t, 2, workload.InputsPerTx)
+	require.EqualValues(t, 3, workload.OutputsPerTx)
+	require.EqualValues(t, 64, workload.AddTxSize)
+	require.EqualValues(t, 88, workload.TTL)
+	require.Equal(t, 1.25, workload.InitCooldownSeconds)
+	require.EqualValues(t, 2, workload.InitialFundingOutputs)
 	require.EqualValues(t, 3, outcomes["reference"].Rejected)
 	require.EqualValues(t, 3, outcomes["dingo"].Outstanding)
 	for _, bad := range []map[string]devnet.OutcomeExpectation{
@@ -155,6 +179,90 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 		_, _, err = p.valueWorkloadParameters(names)
 		require.Error(t, err)
 	}
+	p.ExpectedOutcomes = map[string]devnet.OutcomeExpectation{
+		"dingo":     {Outstanding: 3},
+		"reference": {Rejected: 3},
+	}
+	for _, change := range []func(*liveDevnetBenchmark){
+		func(plan *liveDevnetBenchmark) { plan.InputsPerTx = new(uint64(0)) },
+		func(plan *liveDevnetBenchmark) { plan.OutputsPerTx = new(uint64(0)) },
+		func(plan *liveDevnetBenchmark) {
+			plan.InputsPerTx = new(uint64(math.MaxInt64 + 1))
+		},
+		func(plan *liveDevnetBenchmark) {
+			plan.AddTxSize = new(uint64(math.MaxInt64 + 1))
+		},
+		func(plan *liveDevnetBenchmark) {
+			plan.InitCooldownSeconds = new(float64(-1))
+		},
+		func(plan *liveDevnetBenchmark) {
+			plan.InitCooldownSeconds = new(float64(math.Inf(1)))
+		},
+	} {
+		invalid := p
+		change(&invalid)
+		_, _, err = invalid.valueWorkloadParameters(names)
+		require.Error(t, err)
+	}
+	depleting := p
+	depleting.OutputsPerTx = new(uint64(1))
+	workload, _, err = depleting.valueWorkloadParameters(names)
+	require.NoError(t, err)
+	require.EqualValues(
+		t,
+		4,
+		workload.InitialFundingOutputs,
+		"two inputs, one replacement output and three transactions require four initial funds",
+	)
+	tooLarge := depleting
+	tooLarge.TransactionCount = 31
+	tooLarge.ExpectedOutcomes = map[string]devnet.OutcomeExpectation{
+		"dingo":     {Outstanding: 31},
+		"reference": {Rejected: 31},
+	}
+	_, _, err = tooLarge.valueWorkloadParameters(names)
+	require.ErrorContains(t, err, "single SplitN funding capacity")
+}
+
+func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
+	t.Parallel()
+	workload := experiment.ValueWorkloadEvidence{
+		TransactionsPerSecond: 2.5,
+		TransactionCount:      7,
+		InputsPerTx:           2,
+		OutputsPerTx:          3,
+		FeeLovelace:           9,
+		AddTxSize:             64,
+		TTL:                   88,
+		InitCooldownSeconds:   1.25,
+		InitialFundingOutputs: 2,
+		FundingInput:          "abc#0",
+		FundingLovelace:       "123",
+		FundingWallet:         "funds",
+		RefillWallet:          "funds",
+	}
+	script := liveGeneratorScript(
+		liveBenchmarkNode{
+			Name:           "dingo",
+			Implementation: "dingo",
+			Port:           5101,
+		},
+		"/trial/run",
+		"/trial/cardano",
+		workload.FundingInput,
+		json.Number(workload.FundingLovelace),
+		workload,
+	)
+	raw, err := json.Marshal(script)
+	require.NoError(t, err)
+	workload.GeneratorScriptSHA256 = fmt.Sprintf(
+		"%x",
+		sha256.Sum256(raw),
+	)
+	require.NoError(
+		t,
+		experiment.VerifyValueWorkloadScript(raw, workload),
+	)
 }
 
 func TestLiveProducerConfigurationUsesIndependentPools(t *testing.T) {
