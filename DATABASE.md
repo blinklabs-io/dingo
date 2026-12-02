@@ -528,7 +528,10 @@ is also refused, except for a single pool's block list
 anchor until a completed backfill has left rows at or below it, or lies before
 the epoch of the earliest non-checkpoint row
 (`GetEarliestNonCheckpointBlockSlot`), so a database pruned before this rule
-applied answers "not retained" rather than a short list. Pool history adds a
+applied answers "not retained" rather than a short list. The epoch summary
+(`/epochs/{number}`, `/next`, `/previous`) takes its block count and block
+times from `block_nonce` too and answers "not retained" by the same rule;
+`/epochs/latest` does not, so it keeps answering while a backfill runs. Pool history adds a
 bootstrap snapshot's imported block counts for epochs at or below the Mithril
 anchor, as the pool detail endpoint does. Account address totals sum lovelace
 without a width bound. Epoch stakes, pool history and delegators, and account
