@@ -490,13 +490,13 @@ func ingestSameBatchProducerConsumer(
 // == nil from a prior partial run) and the producer is re-ingested into the
 // same batch (so it is also "in-flight"), the consumer must still backfill the
 // spender link. The in-flight short-circuit must run after the existing-row
-// repair: the flush's batchSpendUtxos only updates rows where deleted_slot = 0
+// repair: the flush's batched spend only spends outputs with no spend row
 // and could not fix this row later.
 //
 // Two passes make the simulation faithful: the first pass ingests normally
-// (creating the consumer transaction row that spent_at_tx_id references), then
-// spent_at_tx_id is cleared to mimic the partial-write state, and the second
-// pass must repair it.
+// (creating the consumer transaction row that the spend row references), then
+// the spend row's spender is cleared to mimic the partial-write state, and the
+// second pass must repair it.
 func TestSetTransactionBatched_InFlightDoesNotSkipExistingRowRepair(
 	t *testing.T,
 ) {
@@ -513,8 +513,9 @@ func TestSetTransactionBatched_InFlightDoesNotSkipExistingRowRepair(
 	// but loses its spender hash.
 	raw := rawSQLiteMetadataFixture(t, db)
 	_, err := raw.Exec(`
-UPDATE utxo SET spent_at_tx_id = NULL
-WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
+UPDATE utxo_spend SET spender_tx_id = NULL
+WHERE utxo_id = (SELECT id FROM utxo
+  WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?)`,
 		candidate.input.Id().Bytes(),
 		candidate.input.Index(),
 	)

@@ -298,10 +298,11 @@ UNION ALL
 SELECT 'utxo ' || hex(t.hash) || '#' || u.output_idx ||
   ' amount=' || COALESCE(u.amount, '') ||
   ' added=' || COALESCE(u.added_slot, '') ||
-  ' deleted=' || COALESCE(u.deleted_slot, '') ||
+  ' deleted=' || COALESCE(sp.slot, 0) ||
   ' spent_by=' || COALESCE(hex(st.hash), '')
 FROM utxo u JOIN "transaction" t ON t.id = u.tx_id
-LEFT JOIN "transaction" st ON st.id = u.spent_at_tx_id
+LEFT JOIN utxo_spend sp ON sp.utxo_id = u.id
+LEFT JOIN "transaction" st ON st.id = sp.spender_tx_id
 UNION ALL
 SELECT 'context ' || hex(t.hash) || ' slot=' || c.slot
 FROM leios_transaction_context c JOIN "transaction" t ON t.id = c.transaction_id

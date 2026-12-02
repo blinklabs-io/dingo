@@ -42,14 +42,14 @@ type watchTxHistoryEntry struct {
 }
 
 // watchTxContainingBlock is the block an Apply or Undo transaction carries:
-// the block's native bytes (see nativeBlockBytes) plus a parsed header. The
-// body is left out because native_bytes already holds it and every matching
-// transaction in the block repeats this message, so a parsed body would grow a
-// block's responses with the square of its matching transactions and convert
-// every transaction, matched or not. The header has the same fields in v1alpha
-// and v1beta.
+// the block's native bytes (see nativeBlockBytes), a parsed header and the
+// block's ms timestamp (see pointTimestamp). The body is left out because
+// native_bytes already holds it and every matching transaction in the block
+// repeats this message, so a parsed body would grow a block's responses with
+// the square of its matching transactions and convert every transaction,
+// matched or not. The header has the same fields in v1alpha and v1beta.
 func watchTxContainingBlock(
-	blockSlot, blockHeight uint64,
+	blockSlot, blockHeight, timestamp uint64,
 	blockType uint,
 	blockHash, rawBlock []byte,
 ) (*watch.AnyChainBlock, error) {
@@ -66,6 +66,7 @@ func watchTxContainingBlock(
 					Hash:   append([]byte(nil), blockHash...),
 					Height: blockHeight,
 				},
+				Timestamp: timestamp,
 			},
 		},
 	}, nil
@@ -74,7 +75,9 @@ func watchTxContainingBlock(
 // watchTxBuildForwardMessagesForTransactions converts the transactions of one
 // block that shouldSendTx accepts. Every returned transaction shares one
 // containing-block message built from blockSlot, blockHeight, blockType,
-// blockHash and the block's stored bytes, rawBlock.
+// blockHash and the block's stored bytes, rawBlock. Its timestamp comes from
+// timestamp, which is called only when a transaction is accepted; an error
+// from it fails the build rather than leaving the timestamp 0.
 func watchTxBuildForwardMessagesForTransactions(
 	version wireVersion,
 	txs []ledger.Transaction,
@@ -82,6 +85,7 @@ func watchTxBuildForwardMessagesForTransactions(
 	blockType uint,
 	blockHash, rawBlock []byte,
 	shouldSendTx func(ledger.Transaction) bool,
+	timestamp func(slot uint64, hash []byte) (uint64, error),
 ) (appliedTxs []*watch.AnyChainTx, out []*watch.WatchTxResponse, err error) {
 	applies := make([]*watch.WatchTxResponse, 0, len(txs))
 	applied := make([]*watch.AnyChainTx, 0, len(txs))
@@ -97,8 +101,17 @@ func watchTxBuildForwardMessagesForTransactions(
 			return nil, nil, fmt.Errorf("convert transaction: %w", err)
 		}
 		if block == nil {
+			var blockTime uint64
+			blockTime, err = timestamp(blockSlot, blockHash)
+			if err != nil {
+				return nil, nil, fmt.Errorf(
+					"containing block timestamp: %w",
+					err,
+				)
+			}
 			block, err = watchTxContainingBlock(
-				blockSlot, blockHeight, blockType, blockHash, rawBlock,
+				blockSlot, blockHeight, blockTime, blockType, blockHash,
+				rawBlock,
 			)
 			if err != nil {
 				return nil, nil, fmt.Errorf("containing block: %w", err)
@@ -245,7 +258,7 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 		appliedTxs, _, err := watchTxBuildForwardMessagesForTransactions(
 			s.version,
 			transactions, block.Slot, block.Number, block.Type, block.Hash,
-			block.Cbor, shouldSendTx,
+			block.Cbor, shouldSendTx, s.utxorpc.pointTimestamp,
 		)
 		if err != nil {
 			return nil, err
@@ -488,6 +501,7 @@ func (s *watchServiceServer) WatchTx(
 				s.version,
 				transactions, next.Block.Slot, next.Block.Number,
 				next.Block.Type, next.Block.Hash, next.Block.Cbor, shouldSend,
+				s.utxorpc.pointTimestamp,
 			)
 			if err != nil {
 				s.utxorpc.config.Logger.Error(

@@ -483,3 +483,36 @@ func (bi *BlockIndexer) extractOutputOffsets(
 
 	return nil
 }
+
+var _ types.CborOffsetSource = (*BlockIngestionResult)(nil)
+
+// UtxoCborOffset returns the encoded entry of an output of the block, or nil.
+func (r *BlockIngestionResult) UtxoCborOffset(
+	txID []byte,
+	outputIdx uint32,
+) []byte {
+	var ref UtxoRef
+	if copy(ref.TxId[:], txID) != len(ref.TxId) || len(txID) != len(ref.TxId) {
+		return nil
+	}
+	ref.OutputIdx = outputIdx
+	offset, ok := r.UtxoOffsets[ref]
+	if !ok {
+		return nil
+	}
+	return EncodeUtxoOffset(&offset)
+}
+
+// TransactionCborOffset returns the encoded entry of a transaction of the
+// block, or nil.
+func (r *BlockIngestionResult) TransactionCborOffset(hash []byte) []byte {
+	var key [32]byte
+	if copy(key[:], hash) != len(key) || len(hash) != len(key) {
+		return nil
+	}
+	offset, ok := r.TxOffsets[key]
+	if !ok {
+		return nil
+	}
+	return EncodeTxOffset(&offset)
+}

@@ -15,8 +15,11 @@
 package mempool
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +29,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -162,6 +166,85 @@ func TestRevalidationCommitRejectsSupersededLedgerGeneration(t *testing.T) {
 	validator.publishOnCheck.Store(true)
 	require.NoError(t, pool.rebuildOverlay(context.Background()))
 	require.Empty(t, pool.Transactions())
+}
+
+func TestRevalidationLogsOnlyCommittedDrops(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	validator := &generationCommitRaceValidator{}
+	pool, err := NewMempool(MempoolConfig{
+		Logger:          slog.New(slog.NewJSONHandler(&logs, nil)),
+		PromRegistry:    prometheus.NewRegistry(),
+		Validator:       validator,
+		MempoolCapacity: 1024 * 1024,
+	})
+	require.NoError(t, err)
+	require.NoError(t, pool.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, pool.Stop(context.Background())) })
+	require.NoError(t, pool.AddTransaction(
+		t.Context(), uint(conway.EraIdConway), getTestTxBytes(t),
+	))
+	hash := pool.Transactions()[0].Hash
+
+	validator.mu.Lock()
+	validator.generation = 1
+	validator.mu.Unlock()
+	validator.publishOnCheck.Store(true)
+	pool.rebuildMutex.Lock()
+	_, err = pool.rebuildOverlayAttempt(t.Context(), nil)
+	pool.rebuildMutex.Unlock()
+	require.ErrorIs(t, err, errValidationSnapshotChanged)
+	require.Len(t, pool.Transactions(), 1)
+	const drop = "transaction failed re-validation and was dropped from the mempool"
+	require.NotContains(t, logs.String(), drop)
+
+	require.NoError(t, pool.rebuildOverlay(t.Context()))
+	require.Empty(t, pool.Transactions())
+	require.Equal(t, 1, strings.Count(logs.String(), drop))
+	require.Contains(t, logs.String(), hash)
+	require.Contains(t, logs.String(), errGenerationCommitTestInvalid.Error())
+}
+
+// A transaction that no longer decodes is dropped like any other rejected one:
+// an attempt whose commit is superseded keeps it and logs nothing.
+func TestRevalidationLogsDecodeDropOnlyAfterCommit(t *testing.T) {
+	t.Parallel()
+	var logs bytes.Buffer
+	validator := &generationCommitRaceValidator{}
+	pool, err := NewMempool(MempoolConfig{
+		Logger:          slog.New(slog.NewJSONHandler(&logs, nil)),
+		PromRegistry:    prometheus.NewRegistry(),
+		Validator:       validator,
+		MempoolCapacity: 1024 * 1024,
+	})
+	require.NoError(t, err)
+	require.NoError(t, pool.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, pool.Stop(context.Background())) })
+	require.NoError(t, pool.AddTransaction(
+		t.Context(), uint(conway.EraIdConway), getTestTxBytes(t),
+	))
+	pool.Lock()
+	hash := pool.transactions[0].Hash
+	pool.transactions[0].Cbor = []byte{0xff}
+	pool.Unlock()
+
+	validator.mu.Lock()
+	validator.generation = 1
+	validator.mu.Unlock()
+	validator.publishOnCheck.Store(true)
+	pool.rebuildMutex.Lock()
+	_, err = pool.rebuildOverlayAttempt(t.Context(), nil)
+	pool.rebuildMutex.Unlock()
+	require.ErrorIs(t, err, errValidationSnapshotChanged)
+	require.Len(t, pool.Transactions(), 1)
+	require.NotContains(t, logs.String(), "re-validation")
+
+	require.NoError(t, pool.rebuildOverlay(t.Context()))
+	require.Empty(t, pool.Transactions())
+	const drop = "transaction failed re-validation and was dropped from the mempool"
+	require.Equal(t, 1, strings.Count(logs.String(), drop))
+	require.Contains(t, logs.String(), hash)
+	require.Contains(t, logs.String(), "decode transaction")
 }
 
 // alwaysMovingValidator models a ledger that publishes again before every

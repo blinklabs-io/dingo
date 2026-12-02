@@ -216,7 +216,7 @@ func TestConnect_WatchTx_EvictedHistoryRollbackRebuildsFromBlocks(
 	_, err := h.LS.BlockByHash(context.Background(), blocks[txIdx].Hash)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 
-	requireWatchTxUndos(t, stream, undoCount)
+	requireWatchTxUndosFromBlock(t, stream, undoCount, blocks[txIdx])
 }
 
 // A masked stream masks the Undo messages a rollback rebuilds from stored
@@ -369,7 +369,9 @@ func TestConnect_WatchTx_RollbackReleasesHistoryBudget(t *testing.T) {
 // entry is charged for that block's bytes once, not once per transaction.
 func TestWatchTxEntrySize_ChargesSharedBlockOnce(t *testing.T) {
 	t.Parallel()
-	block, err := watchTxContainingBlock(7, 3, 7, []byte{7}, make([]byte, 1000))
+	block, err := watchTxContainingBlock(
+		7, 3, 1, 7, []byte{7}, make([]byte, 1000),
+	)
 	require.NoError(t, err)
 	txs := make([]*watch.AnyChainTx, 0, 2)
 	var want int64

@@ -26,8 +26,12 @@ import (
 )
 
 // barrierQueryer is the handle dbFromTxn returns for a transaction with an
-// active batch UTxO overlay. Before any statement that names utxo,
-// utxo_pointer or reward_live_stake it writes the overlay's pending rows and
+// active batch UTxO overlay or a replay batch (replayQueue), whose queued
+// spends it writes before any statement that names utxo_spend or
+// reward_live_stake, and whose queued outputs before any statement that
+// names utxo or a table keyed by an output's row id.
+// With an overlay, before any statement that names a table
+// readsOverlayTables lists it writes the overlay's pending rows and
 // the ended blocks' stake deltas, so every reader -- known or not -- sees
 // the tables as the per-row path would have them. The check sits on the
 // handle rather than in the readers because a reader that skipped it would
@@ -39,6 +43,27 @@ type barrierQueryer struct {
 }
 
 func (q barrierQueryer) barrier(ctx context.Context, query string) error {
+	if q.accumulator.overlay == nil {
+		if q.accumulator.replay.appliedDirty() &&
+			readsAppliedTransactions(query) {
+			if err := q.store.writeQueuedApplied(
+				ctx, q.queryer, q.accumulator,
+			); err != nil {
+				return err
+			}
+		}
+		if q.accumulator.replay.outputsDirty() && namesOutputTables(query) {
+			if err := q.store.writeReplayOutputs(
+				ctx, q.queryer, q.accumulator,
+			); err != nil {
+				return err
+			}
+		}
+		if q.accumulator.replay.dirty() && readsSpendState(query) {
+			return q.store.writeReplaySpends(ctx, q.queryer, q.accumulator)
+		}
+		return nil
+	}
 	if o := q.accumulator.overlay; o != nil && !o.flushing &&
 		(readsOverlayTables(query) || containsIdentifier(query, "utxo_address") || readsAssetTables(query) ||
 			(containsIdentifier(query, "account") && !deletesAccountRows(query))) {
@@ -152,13 +177,45 @@ func overlayReadBarrierAll(ctx context.Context, db queryer) error {
 	return overlayReadBarrier(ctx, db, "SELECT 1 FROM reward_live_stake")
 }
 
-// readsOverlayTables reports whether query names utxo, utxo_pointer,
-// reward_live_stake, drep_voting_power or pool_live_stake as a whole
-// identifier, so utxo_address and utxo_id do not match. drep_voting_power and
-// pool_live_stake are derived from reward_live_stake, so they are stale
-// until the overlay has been written.
+// readsSpendState reports whether query names a table queued batch spends
+// change: utxo_spend, or reward_live_stake, whose readers net the queued
+// stake deltas against the utxo table.
+func readsSpendState(query string) bool {
+	return containsIdentifier(query, "utxo_spend") ||
+		containsIdentifier(query, "reward_live_stake")
+}
+
+// namesOutputTables reports whether query names utxo or a table keyed by an
+// output's row id: utxo_spend, utxo_address and the other utxo_ tables, and
+// asset_holding.
+func namesOutputTables(query string) bool {
+	return containsIdentifier(query, "utxo") ||
+		containsIdentifierPrefix(query, "utxo_") ||
+		containsIdentifier(query, "asset_holding")
+}
+
+// outputWritePattern matches an insert or update of utxo, after any leading
+// comment lines.
+var outputWritePattern = regexp.MustCompile(
+	"(?im)^\\s*(INSERT\\s+INTO|UPDATE)\\s+[\"`]?utxo[\"`]?\\s",
+)
+
+// readsAppliedTransactions reports whether query reads applied_transaction
+// rows a replay batch may hold queued. An insert or update of utxo reads
+// only its producer's position, which replayQueue covers.
+func readsAppliedTransactions(query string) bool {
+	return containsIdentifier(query, "applied_transaction") &&
+		!outputWritePattern.MatchString(query)
+}
+
+// readsOverlayTables reports whether query names utxo, utxo_spend,
+// utxo_pointer, reward_live_stake, drep_voting_power or pool_live_stake as a
+// whole identifier, so utxo_address and utxo_id do not match.
+// drep_voting_power and pool_live_stake are derived from reward_live_stake,
+// so they are stale until the overlay has been written.
 func readsOverlayTables(query string) bool {
 	return containsIdentifier(query, "utxo") ||
+		containsIdentifier(query, "utxo_spend") ||
 		containsIdentifier(query, "utxo_pointer") ||
 		containsIdentifier(query, "reward_live_stake") ||
 		containsIdentifier(query, "drep_voting_power") ||
@@ -175,6 +232,22 @@ func containsIdentifier(query, name string) bool {
 		end := start + len(name)
 		if (start == 0 || !isIdentifierByte(query[start-1])) &&
 			(end == len(query) || !isIdentifierByte(query[end])) {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+// containsIdentifierPrefix reports whether an identifier in query starts
+// with prefix.
+func containsIdentifierPrefix(query, prefix string) bool {
+	for offset := 0; ; {
+		i := strings.Index(query[offset:], prefix)
+		if i < 0 {
+			return false
+		}
+		start := offset + i
+		if start == 0 || !isIdentifierByte(query[start-1]) {
 			return true
 		}
 		offset = start + 1

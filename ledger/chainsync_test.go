@@ -17235,6 +17235,7 @@ func TestCheckComparedTipSlotBattleRestrictedWindow(t *testing.T) {
 		remoteBlock  uint64
 		comparison   praos.ChainComparisonResult
 		incomingView praos.PraosTiebreakerView
+		localView    praos.PraosTiebreakerView
 		trackedHash  []byte
 		// remoteOurs marks the incoming tip as forged by another of this
 		// node's pools.
@@ -17258,6 +17259,35 @@ func TestCheckComparedTipSlotBattleRestrictedWindow(t *testing.T) {
 			incomingView: restricted,
 			trackedHash:  localHash,
 			wantBattles:  1,
+		},
+		{
+			name:         "local Conway and incoming Babbage at boundary",
+			remoteSlot:   localSlot - 5,
+			remoteBlock:  localBlockNumber,
+			comparison:   praos.ChainBBetter,
+			incomingView: unrestricted,
+			localView:    restricted,
+			trackedHash:  localHash,
+			wantBattles:  1,
+		},
+		{
+			name:         "local Babbage and incoming Conway at boundary",
+			remoteSlot:   localSlot + 5,
+			remoteBlock:  localBlockNumber,
+			comparison:   praos.ChainABetter,
+			incomingView: restricted,
+			localView:    unrestricted,
+			trackedHash:  localHash,
+			wantBattles:  1,
+		},
+		{
+			name:         "local Conway and incoming Babbage outside window",
+			remoteSlot:   localSlot - 6,
+			remoteBlock:  localBlockNumber,
+			comparison:   praos.ChainBBetter,
+			incomingView: unrestricted,
+			localView:    restricted,
+			trackedHash:  localHash,
 		},
 		{
 			name:         "above boundary",
@@ -17333,7 +17363,7 @@ func TestCheckComparedTipSlotBattleRestrictedWindow(t *testing.T) {
 				},
 				tc.comparison,
 				tc.incomingView,
-				praos.PraosTiebreakerView{},
+				tc.localView,
 			)
 
 			if got := recorder.n.Load(); got != tc.wantBattles {

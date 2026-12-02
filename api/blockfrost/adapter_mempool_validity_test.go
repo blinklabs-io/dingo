@@ -131,7 +131,7 @@ func TestNodeAdapterMempoolTransactionFailingPhaseTwo(t *testing.T) {
 	for _, redeemer := range got.Redeemers {
 		purposes = append(purposes, redeemer.Purpose)
 	}
-	require.Equal(t, []string{"spend", "mint", "voting"}, purposes)
+	require.Equal(t, []string{"spend", "mint", "vote"}, purposes)
 }
 
 func TestNodeAdapterMempoolAddressTransactionsRejectsCredential(t *testing.T) {

@@ -310,7 +310,7 @@ func (d *Database) rollbackAfterSlot(
 		// Restore spent UTxOs. Use the same floored slot as the delete calls
 		// above so gap-block transactions and the UTxOs they consumed stay
 		// in sync: preserving a tx at slot S while restoring its consumed
-		// UTxO at deleted_slot=S would leave the tx pointing at a live UTxO
+		// UTxO whose spend is at slot S would leave the tx pointing at a live UTxO
 		// it claims to have spent.
 		if err := d.UtxosUnspend(ctx, deleteSlot, txn); err != nil {
 			return ochainsync.Tip{}, nil, fmt.Errorf(
