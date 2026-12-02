@@ -748,12 +748,16 @@ func TestNodeAdapterAddressUsesCompleteExactIndex(t *testing.T) {
 	addr, _, _ := testKeyAddress(t, 0xd4, 0)
 	sibling, _, _ := testKeyAddress(t, 0xd4, 0xd5)
 	seedSummaryOutputs(t, adapter, raw, db, sibling, 5, nil)
+	indexedWithoutBlob := fill32(0xd6)
 	seedAddressOutput(
-		t, raw, db, addr, fill32(0xd6), 100, 2_000_000, nil, nil,
+		t, raw, db, addr, indexedWithoutBlob, 100, 2_000_000, nil, nil,
 	)
 	seedAddressOutput(
 		t, raw, db, addr, fill32(0xd7), 101, 3_000_000, nil, nil,
 	)
+	require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
+		return db.Blob().DeleteUtxo(txn.Blob(), indexedWithoutBlob, 0)
+	}))
 	adapter.summaryLimits = addressSummaryLimits{batch: 1, maxUtxos: 2}
 
 	got, err := adapter.Address(t.Context(), addr.String())
