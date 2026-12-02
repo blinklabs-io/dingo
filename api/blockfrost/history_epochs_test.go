@@ -631,6 +631,23 @@ func TestNodeAdapterEpochSummaryRefusesUnretainedHistory(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, info.BlockCount)
 	})
+
+	// The latest epoch keeps answering while the backfill below an anchor in
+	// the current epoch is still running.
+	t.Run("latest epoch above anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "172840", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 2)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.CurrentEpoch(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), info.Epoch)
+		assert.Equal(t, 1, info.BlockCount)
+	})
 }
 
 // A Mithril-bootstrapped node applies no block at or below its anchor, so the
