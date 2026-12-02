@@ -388,7 +388,8 @@ type MetadataBatchAccumulator interface {
 }
 
 // PreparedTransactionRows is the row content a metadata store derived from
-// one transaction alone, ahead of the write transaction that applies it.
+// one transaction and its block's CBOR offsets, without reading stored state,
+// ahead of the write transaction that applies it.
 // EstimatedSizeBytes approximates the memory it holds.
 type PreparedTransactionRows interface {
 	EstimatedSizeBytes() int64
