@@ -41,7 +41,14 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		"derived":{
 			"delegators_effective":1000000,
 			"utxo_stuffed":4000000,
-			"genesis_future_offset":100.25
+			"genesis_future_offset":100.25,
+			"generator_duration":60,
+			"shutdown_time":60
+		},
+		"generator":{"epochs":3,"init_cooldown":5},
+		"node":{
+			"shutdown_on_slot_synced":60,
+			"shutdown_on_block_synced":null
 		}
 	}`), 0o600))
 	digest, err := FileSHA256(path)
@@ -55,6 +62,8 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		}
 	}
 	delay := int64(0)
+	shutdownSlot := uint64(60)
+	shutdownTime := int64(60_000_000_000)
 	return IOProfileResolution{
 		SourceRevision:     IOProfileSourceRevision,
 		Name:               "fast",
@@ -70,6 +79,13 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			StakeDelegators:        1_000_000,
 			DReps:                  1_000,
 			FutureOffsetNS:         100_250_000_000,
+		},
+		Lifecycle: IOProfileLifecycle{
+			GeneratorEpochs:      3,
+			GeneratorDurationNS:  60_000_000_000,
+			InitCooldownNS:       5_000_000_000,
+			ShutdownOnSlotSynced: &shutdownSlot,
+			ShutdownTimeNS:       &shutdownTime,
 		},
 		Inputs: inputs,
 		ArtifactRevisions: map[string]string{
@@ -164,6 +180,13 @@ func TestIOProfileResolutionMatchesMeasuredPopulationAndDuration(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "duration differs")
+	profile.MeasurementNS++
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "resolved generator duration")
+	profile, declared = ioProfileFixture(t)
 	require.ErrorContains(t, profile.Validate(
 		profile.MeasurementNS,
 		[]string{"node-0", "node-1"},
@@ -176,6 +199,41 @@ func TestIOProfileResolutionMatchesMeasuredPopulationAndDuration(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "unknown or unpinned")
+}
+
+func TestIOProfileResolutionPinsResolvedLifecycle(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	changes := map[string]func(*IOProfileLifecycle){
+		"generator epochs":   func(l *IOProfileLifecycle) { l.GeneratorEpochs++ },
+		"generator duration": func(l *IOProfileLifecycle) { l.GeneratorDurationNS++ },
+		"initial cooldown":   func(l *IOProfileLifecycle) { l.InitCooldownNS++ },
+		"shutdown slot": func(l *IOProfileLifecycle) {
+			value := uint64(61)
+			l.ShutdownOnSlotSynced = &value
+		},
+		"shutdown block": func(l *IOProfileLifecycle) {
+			value := uint64(1)
+			l.ShutdownOnBlockSynced = &value
+		},
+		"shutdown time": func(l *IOProfileLifecycle) {
+			value := int64(60_000_000_001)
+			l.ShutdownTimeNS = &value
+		},
+	}
+	for name, change := range changes {
+		name, change := name, change
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			candidate := profile
+			change(&candidate.Lifecycle)
+			require.ErrorContains(t, candidate.Validate(
+				candidate.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "lifecycle differs")
+		})
+	}
 }
 
 func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
@@ -212,7 +270,7 @@ func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
 	}
 }
 
-func TestIOProfileResolutionRejectsMalformedResolvedGeometry(t *testing.T) {
+func TestIOProfileResolutionRejectsMalformedResolvedProfile(t *testing.T) {
 	t.Parallel()
 	for name, mutate := range map[string]func(map[string]any){
 		"name mismatch": func(profile map[string]any) {
@@ -226,6 +284,12 @@ func TestIOProfileResolutionRejectsMalformedResolvedGeometry(t *testing.T) {
 		},
 		"inexact nanoseconds": func(profile map[string]any) {
 			profile["genesis"].(map[string]any)["slot_duration"] = 0.0000000001
+		},
+		"fractional generator epochs": func(profile map[string]any) {
+			profile["generator"].(map[string]any)["epochs"] = 2.5
+		},
+		"negative cooldown": func(profile map[string]any) {
+			profile["generator"].(map[string]any)["init_cooldown"] = -1
 		},
 	} {
 		name, mutate := name, mutate

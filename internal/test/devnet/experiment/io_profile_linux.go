@@ -78,6 +78,17 @@ type IOProfileGenesis struct {
 	FutureOffsetNS         int64  `json:"future_offset_ns"`
 }
 
+// IOProfileLifecycle retains the resolved generator and node termination
+// contract. Nil shutdown fields remain distinct from zero-valued targets.
+type IOProfileLifecycle struct {
+	GeneratorEpochs       uint64  `json:"generator_epochs"`
+	GeneratorDurationNS   int64   `json:"generator_duration_ns"`
+	InitCooldownNS        int64   `json:"init_cooldown_ns"`
+	ShutdownOnSlotSynced  *uint64 `json:"shutdown_on_slot_synced"`
+	ShutdownOnBlockSynced *uint64 `json:"shutdown_on_block_synced"`
+	ShutdownTimeNS        *int64  `json:"shutdown_time_ns"`
+}
+
 // IOProfileResolution binds a measured trial to one resolved profile from the
 // pinned reference registry. It does not infer applicability from profile
 // names or replace artifacts with preparer defaults.
@@ -88,6 +99,7 @@ type IOProfileResolution struct {
 	PopulationIdentity string                           `json:"population_identity"`
 	MeasurementNS      int64                            `json:"measurement_ns"`
 	Genesis            IOProfileGenesis                 `json:"genesis"`
+	Lifecycle          IOProfileLifecycle               `json:"lifecycle"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
 	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
@@ -134,7 +146,7 @@ func (p IOProfileResolution) Validate(
 			return err
 		}
 	}
-	if err := p.Genesis.validateResolved(p.Name, p.Inputs["resolved-profile"]); err != nil {
+	if err := p.validateResolved(p.Inputs["resolved-profile"]); err != nil {
 		return err
 	}
 	wanted := make(map[string]bool, len(eligibleNodes))
@@ -166,15 +178,24 @@ type ioResolvedProfile struct {
 		UTxO              json.Number `json:"utxo"`
 		DReps             json.Number `json:"dreps"`
 	} `json:"genesis"`
+	Generator struct {
+		Epochs       json.Number `json:"epochs"`
+		InitCooldown json.Number `json:"init_cooldown"`
+	} `json:"generator"`
+	Node struct {
+		ShutdownOnSlotSynced  *json.Number `json:"shutdown_on_slot_synced"`
+		ShutdownOnBlockSynced *json.Number `json:"shutdown_on_block_synced"`
+	} `json:"node"`
 	Derived struct {
-		StakeDelegators json.Number `json:"delegators_effective"`
-		UTxOStuffed     json.Number `json:"utxo_stuffed"`
-		FutureOffset    json.Number `json:"genesis_future_offset"`
+		StakeDelegators   json.Number  `json:"delegators_effective"`
+		UTxOStuffed       json.Number  `json:"utxo_stuffed"`
+		FutureOffset      json.Number  `json:"genesis_future_offset"`
+		GeneratorDuration json.Number  `json:"generator_duration"`
+		ShutdownTime      *json.Number `json:"shutdown_time"`
 	} `json:"derived"`
 }
 
-func (g IOProfileGenesis) validateResolved(
-	name string,
+func (p IOProfileResolution) validateResolved(
 	input IOProfileInput,
 ) error {
 	if input.Disposition != "artifact" {
@@ -198,15 +219,25 @@ func (g IOProfileGenesis) validateResolved(
 	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return errors.New("resolved IO profile has trailing data")
 	}
-	if resolved.Name != name {
+	if resolved.Name != p.Name {
 		return errors.New("resolved IO profile name differs from its declared identity")
 	}
-	want, err := resolved.genesisGeometry()
+	wantGenesis, err := resolved.genesisGeometry()
 	if err != nil {
 		return err
 	}
-	if g != want {
+	if p.Genesis != wantGenesis {
 		return errors.New("declared IO genesis geometry differs from the resolved profile")
+	}
+	wantLifecycle, err := resolved.lifecycle()
+	if err != nil {
+		return err
+	}
+	if !p.Lifecycle.equal(wantLifecycle) {
+		return errors.New("declared IO lifecycle differs from the resolved profile")
+	}
+	if p.MeasurementNS != wantLifecycle.GeneratorDurationNS {
+		return errors.New("IO measurement duration differs from the resolved generator duration")
 	}
 	return nil
 }
@@ -263,6 +294,85 @@ func ioSecondsNS(value json.Number) (int64, error) {
 		return 0, errors.New("duration is not an exact int64 nanosecond value")
 	}
 	return nanoseconds.Num().Int64(), nil
+}
+
+func (p ioResolvedProfile) lifecycle() (IOProfileLifecycle, error) {
+	var result IOProfileLifecycle
+	var err error
+	if result.GeneratorEpochs, err = ioUint64("generator epochs", p.Generator.Epochs); err != nil {
+		return result, err
+	}
+	if result.GeneratorDurationNS, err = ioSecondsNS(p.Derived.GeneratorDuration); err != nil {
+		return result, fmt.Errorf("resolved IO generator duration: %w", err)
+	}
+	if result.InitCooldownNS, err = ioSecondsNS(p.Generator.InitCooldown); err != nil {
+		return result, fmt.Errorf("resolved IO generator cooldown: %w", err)
+	}
+	if result.ShutdownOnSlotSynced, err = ioOptionalUint64(
+		"shutdown slot",
+		p.Node.ShutdownOnSlotSynced,
+	); err != nil {
+		return result, err
+	}
+	if result.ShutdownOnBlockSynced, err = ioOptionalUint64(
+		"shutdown block",
+		p.Node.ShutdownOnBlockSynced,
+	); err != nil {
+		return result, err
+	}
+	if p.Derived.ShutdownTime != nil {
+		value, parseErr := ioSecondsNS(*p.Derived.ShutdownTime)
+		if parseErr != nil {
+			return result, fmt.Errorf("resolved IO shutdown time: %w", parseErr)
+		}
+		result.ShutdownTimeNS = &value
+	}
+	if result.GeneratorEpochs == 0 || result.GeneratorDurationNS <= 0 ||
+		result.InitCooldownNS < 0 {
+		return result, errors.New("resolved IO lifecycle is incomplete")
+	}
+	return result, nil
+}
+
+func ioUint64(name string, value json.Number) (uint64, error) {
+	result, err := strconv.ParseUint(string(value), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("resolved IO %s is not an unsigned integer", name)
+	}
+	return result, nil
+}
+
+func ioOptionalUint64(
+	name string,
+	value *json.Number,
+) (*uint64, error) {
+	if value == nil {
+		return nil, nil
+	}
+	result, err := ioUint64(name, *value)
+	if err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (l IOProfileLifecycle) equal(other IOProfileLifecycle) bool {
+	return l.GeneratorEpochs == other.GeneratorEpochs &&
+		l.GeneratorDurationNS == other.GeneratorDurationNS &&
+		l.InitCooldownNS == other.InitCooldownNS &&
+		optionalUint64Equal(l.ShutdownOnSlotSynced, other.ShutdownOnSlotSynced) &&
+		optionalUint64Equal(l.ShutdownOnBlockSynced, other.ShutdownOnBlockSynced) &&
+		optionalInt64Equal(l.ShutdownTimeNS, other.ShutdownTimeNS)
+}
+
+func optionalUint64Equal(left, right *uint64) bool {
+	return left == nil && right == nil ||
+		left != nil && right != nil && *left == *right
+}
+
+func optionalInt64Equal(left, right *int64) bool {
+	return left == nil && right == nil ||
+		left != nil && right != nil && *left == *right
 }
 
 func (i IOProfileInput) validate(
