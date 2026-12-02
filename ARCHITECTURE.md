@@ -311,7 +311,10 @@ Node composition aggregates the enabled declarations and refuses startup before
 opening storage when the selected mode does not include a consumer's tier,
 naming each incompatible consumer. UTxO RPC, MCP and Bark run in core mode.
 The built-in UTxO RPC plugin always declares `tx_history_backfill` and declares
-`datum_index` only when its `datumIndex` option is enabled. On a core node the
+`datum_index` only when its `datumIndex` option is enabled. Transaction history
+is not opt-in because a core node would otherwise refuse `ReadTx` for
+transactions older than its anchor, and client APIs work by default; the cost is
+one background scan of retained history, not work per query. On a core node the
 optional datum feature opens an IndexerDB profile whose writer populates datum
 rows only, while transaction-history fill writes the
 LedgerDB transaction index from retained canonical blocks. Both workers
