@@ -236,6 +236,86 @@ func ioCadenceMempool(
 	}
 }
 
+func ioCadenceSnapshot(
+	sequence uint64,
+	seconds string,
+) (ReferenceObservation, ReferenceSnapshot) {
+	observation := ReferenceObservation{
+		Source: "reference", Generation: 1, Sequence: sequence,
+		Namespace: "ChainDB.LedgerEvent.Snapshot.TookSnapshot",
+	}
+	return observation, ReferenceSnapshot{
+		Observation: observation,
+		Completed:   seconds != "",
+		Seconds:     json.RawMessage(seconds),
+	}
+}
+
+func TestIOSlotCadenceAttributesCompletedSnapshotsToTimelineHead(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	resource := ioCadenceResource(1, base.Add(time.Second), 0)
+	startObservation, start := ioCadenceSnapshot(2, "")
+	firstObservation, first := ioCadenceSnapshot(3, "0.25")
+	leadership := ReferenceObservation{
+		Source: "reference", Generation: 1, Sequence: 4,
+		Namespace: "Forge.Loop.StartLeadershipCheck",
+		Fields:    map[string]json.RawMessage{"slot": json.RawMessage("3")},
+	}
+	secondObservation, second := ioCadenceSnapshot(5, "0.5")
+	thirdObservation, third := ioCadenceSnapshot(6, "0.75")
+	excludedResource := ioCadenceResource(7, base.Add(4*time.Second), 0)
+	excludedObservation, excluded := ioCadenceSnapshot(8, "0.9")
+	node := NodeResources{
+		Name: "reference", Implementation: "reference",
+		Reference: []ReferenceObservation{
+			resource,
+			startObservation,
+			firstObservation,
+			leadership,
+			secondObservation,
+			thirdObservation,
+			excludedResource,
+			excludedObservation,
+		},
+		ReferenceRuntime: []ReferenceRuntimeDiagnostics{
+			{Observation: resource},
+		},
+		ReferenceSnapshots: []ReferenceSnapshot{
+			start,
+			first,
+			second,
+			third,
+			excluded,
+		},
+	}
+
+	result, err := ReduceIOSlotCadence(
+		node,
+		ioCadenceAccepted(1, 3),
+		ioProjectionSchedule(base),
+		nil,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, "reference_closed_files", result.SnapshotSource)
+	require.Empty(t, result.SnapshotUnavailable)
+	require.EqualValues(t, 1, result.Slots[0].Snapshot.Count)
+	require.EqualValues(t, 3, result.Slots[0].Snapshot.SourceSequence)
+	require.JSONEq(
+		t,
+		"0.25",
+		string(result.Slots[0].Snapshot.DurationSeconds),
+	)
+	require.EqualValues(t, 2, result.Slots[1].Snapshot.Count)
+	require.EqualValues(t, 6, result.Slots[1].Snapshot.SourceSequence)
+	require.JSONEq(
+		t,
+		"0.75",
+		string(result.Slots[1].Snapshot.DurationSeconds),
+	)
+}
+
 func TestIOSlotCadenceCarriesPinnedResourceAndMempoolState(t *testing.T) {
 	t.Parallel()
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

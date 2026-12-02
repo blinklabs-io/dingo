@@ -17,6 +17,7 @@
 package benchci
 
 import (
+	"encoding/json"
 	"math/big"
 	"slices"
 	"strings"
@@ -97,12 +98,19 @@ func ioProjectionTestNode(
 			},
 		})
 	}
+	if len(slots) > 0 {
+		slots[0].Snapshot = &IOSlotSnapshotCompletion{
+			Count: 1, SourceSequence: 1,
+			DurationSeconds: json.RawMessage(`0.5`),
+		}
+	}
 	rejected := collected / 4
 	return IOReportProjectionNode{
 		Name: name,
 		SlotCadence: &IOSlotCadenceAnalysis{
 			SourceRevision: experiment.IOProfileSourceRevision,
 			Slots:          slots,
+			SnapshotSource: "reference_closed_files",
 			ResourceCDFs: []IOResourceCDF{
 				ioProjectionTestResourceCDF("rRSS", "MiB", rss...),
 			},
@@ -223,7 +231,7 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
 	require.NoError(t, err)
 	require.Len(t, projected.Fields, len(reference.Metrics))
-	require.Len(t, projected.Report.Metrics, 14)
+	require.Len(t, projected.Report.Metrics, 16)
 	require.Equal(
 		t,
 		experiment.IOProfileSourceRevision,
@@ -275,6 +283,22 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	require.EqualValues(t, 4, spanLengths.Size)
 	require.Equal(t, "3", *spanLengths.Average.CDF.Average.Number)
 	require.Equal(t, [2]string{"2", "4"}, spanLengths.Range)
+	snapshotCounts := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfSnapTaken",
+	)
+	require.EqualValues(t, 2, snapshotCounts.Size)
+	require.Equal(t, "1", *snapshotCounts.Average.CDF.Average.Number)
+	require.Equal(t, [2]string{"1", "1"}, snapshotCounts.Range)
+	snapshotDurations := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfSnapDuration",
+	)
+	require.EqualValues(t, 2, snapshotDurations.Size)
+	require.Equal(t, "1/2", *snapshotDurations.Average.CDF.Average.Number)
+	require.Equal(t, [2]string{"1/2", "1/2"}, snapshotDurations.Range)
 
 	starts := ioProjectionFieldForTest(t, projected, "/cdfStarts")
 	require.False(t, starts.Available)
@@ -294,6 +318,50 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	)
 	require.True(t, comparison.Compatible)
 	require.Empty(t, comparison.Differences)
+}
+
+func TestProjectIOClusterAnalysisReportRetainsZeroSnapshotCountsAndDropsEmptyDurations(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	populated := ioProjectionTestNode(
+		"populated",
+		[]uint64{1},
+		[]string{"1"},
+		4,
+	)
+	empty := ioProjectionTestNode("empty", []uint64{1}, []string{"1"}, 4)
+	empty.SlotCadence.Slots[0].Snapshot = nil
+
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{populated, empty},
+	)
+	require.NoError(t, err)
+	counts := ioProjectionMetricForTest(t, projected.Report, "/cdfSnapTaken")
+	require.EqualValues(t, 2, counts.Size)
+	require.Equal(t, [2]string{"0", "1"}, counts.Range)
+	durations := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfSnapDuration",
+	)
+	require.EqualValues(t, 1, durations.Size)
+	require.Equal(t, [2]string{"1/2", "1/2"}, durations.Range)
+
+	emptyOnly, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{empty},
+	)
+	require.NoError(t, err)
+	field := ioProjectionFieldForTest(
+		t,
+		emptyOnly,
+		"/cdfSnapDuration",
+	)
+	require.False(t, field.Available)
+	require.Contains(t, field.Unavailable, "snapshot-duration population")
 }
 
 func TestProjectIOClusterAnalysisReportRetainsUnavailableHighCPUSpans(

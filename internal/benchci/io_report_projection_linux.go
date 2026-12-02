@@ -89,6 +89,8 @@ const (
 	ioProjectionCPUPerTransaction
 	ioProjectionResource
 	ioProjectionResourceCPU
+	ioProjectionSnapshotDuration
+	ioProjectionSnapshotCount
 	ioProjectionHighCPUAll
 	ioProjectionHighCPUEpoch
 	ioProjectionHighCPUOther
@@ -262,10 +264,10 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 			"/cdfSnapDuration",
 			"reference snapshot completion duration",
 			"seconds",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
+		ioProjectionSnapshotDuration,
 		"",
 	},
 	{
@@ -273,10 +275,10 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 			"/cdfSnapTaken",
 			"completed reference snapshots per node",
 			"count",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionSnapshotCount,
 		"",
 	},
 	{
@@ -1028,7 +1030,9 @@ func ioProjectionNodeValues(
 		spec.sourceKind == ioProjectionDensity ||
 		spec.sourceKind == ioProjectionMempool ||
 		spec.sourceKind == ioProjectionResource ||
-		spec.sourceKind == ioProjectionResourceCPU
+		spec.sourceKind == ioProjectionResourceCPU ||
+		spec.sourceKind == ioProjectionSnapshotDuration ||
+		spec.sourceKind == ioProjectionSnapshotCount
 	if needsCadence && cadence == nil {
 		return nil, "IO slot-cadence analysis was not recorded", nil
 	}
@@ -1174,6 +1178,48 @@ func ioProjectionNodeValues(
 			values = append(values, value)
 		}
 		return values, "", nil
+	case ioProjectionSnapshotDuration, ioProjectionSnapshotCount:
+		if cadence.SnapshotUnavailable != "" {
+			return nil, cadence.SnapshotUnavailable, nil
+		}
+		if cadence.SnapshotSource != "reference_closed_files" {
+			return nil, "", errors.New(
+				"IO snapshot cadence has an unsupported source",
+			)
+		}
+		count := uint64(0)
+		values := make([]*big.Rat, 0)
+		for _, slot := range cadence.Slots {
+			if slot.Snapshot == nil {
+				continue
+			}
+			if slot.Snapshot.Count == 0 ||
+				slot.Snapshot.SourceSequence == 0 ||
+				len(slot.Snapshot.DurationSeconds) == 0 {
+				return nil, "", errors.New(
+					"IO snapshot cadence has an invalid completion",
+				)
+			}
+			if math.MaxUint64-count < slot.Snapshot.Count {
+				return nil, "", errors.New(
+					"IO snapshot completion count overflows uint64",
+				)
+			}
+			count += slot.Snapshot.Count
+			_, duration, err := parseIOReportNumber(
+				slot.Snapshot.DurationSeconds,
+			)
+			if err != nil || duration.Sign() < 0 {
+				return nil, "", errors.New(
+					"IO snapshot cadence has an invalid duration",
+				)
+			}
+			values = append(values, duration)
+		}
+		if spec.sourceKind == ioProjectionSnapshotCount {
+			return word(count), "", nil
+		}
+		return values, "", nil
 	case ioProjectionHighCPUAll:
 		return words(highCPU.SpanSlotCounts), "", nil
 	case ioProjectionHighCPUEpoch:
@@ -1217,8 +1263,9 @@ func ioProjectionMetric(
 			), nil
 		}
 		if len(values) == 0 &&
-			spec.sourceKind >= ioProjectionHighCPUAll &&
-			spec.sourceKind <= ioProjectionHighCPUSnapshot {
+			(spec.sourceKind == ioProjectionSnapshotDuration ||
+				spec.sourceKind >= ioProjectionHighCPUAll &&
+					spec.sourceKind <= ioProjectionHighCPUSnapshot) {
 			continue
 		}
 		cdf, err := ioProjectionCDF(values, spec.kind, centiles)
@@ -1228,6 +1275,9 @@ func ioProjectionMetric(
 		inputs = append(inputs, cdf)
 	}
 	if len(inputs) == 0 {
+		if spec.sourceKind == ioProjectionSnapshotDuration {
+			return IOReportCDF{}, "no measured node has an IO snapshot-duration population", nil
+		}
 		return IOReportCDF{}, "no measured node has an IO high-CPU span population", nil
 	}
 	combined, err := ioProjectionCombineCDFs(inputs, spec.kind, reference)

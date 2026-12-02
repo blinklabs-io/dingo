@@ -39,30 +39,43 @@ type IOSlotLedgerDensity struct {
 	End                   SnapshotPoint `json:"end"`
 }
 
+// IOSlotSnapshotCompletion retains locli's per-slot snapshot summary. Count
+// includes every completed write attributed to the slot; DurationSeconds and
+// SourceSequence identify the final completion because SlotStats.slSnapshot is
+// overwritten when several completions occur in one slot.
+type IOSlotSnapshotCompletion struct {
+	Count           uint64          `json:"count,string"`
+	SourceSequence  uint64          `json:"source_sequence,string"`
+	DurationSeconds json.RawMessage `json:"duration_seconds"`
+}
+
 // IOSlotCadenceSlot is one accepted IO slot. ResourceCPU follows locli's
 // carried per-slot resource cadence. MempoolTransactions follows only the
 // reference AddedTx/RemoveTxs population; the external atomic sampler remains
 // a separate result. Density requires a same-publication selected fragment.
 type IOSlotCadenceSlot struct {
-	ID                       string               `json:"id"`
-	Slot                     uint64               `json:"slot,string"`
-	ResourceCPU              *IOSampledCPUShare   `json:"resource_cpu"`
-	ResourceUnavailable      string               `json:"resource_unavailable"`
-	ResourceValues           []IOResourceValue    `json:"resource_values"`
-	MempoolTransactions      *uint64              `json:"mempool_transactions"`
-	MempoolSourceSequence    *uint64              `json:"mempool_source_sequence"`
-	MempoolUnavailable       string               `json:"mempool_unavailable"`
-	SelectedFragmentDensity  *IOSlotLedgerDensity `json:"selected_fragment_density"`
-	LedgerDensityUnavailable string               `json:"ledger_density_unavailable"`
+	ID                       string                    `json:"id"`
+	Slot                     uint64                    `json:"slot,string"`
+	ResourceCPU              *IOSampledCPUShare        `json:"resource_cpu"`
+	ResourceUnavailable      string                    `json:"resource_unavailable"`
+	ResourceValues           []IOResourceValue         `json:"resource_values"`
+	MempoolTransactions      *uint64                   `json:"mempool_transactions"`
+	MempoolSourceSequence    *uint64                   `json:"mempool_source_sequence"`
+	MempoolUnavailable       string                    `json:"mempool_unavailable"`
+	SelectedFragmentDensity  *IOSlotLedgerDensity      `json:"selected_fragment_density"`
+	LedgerDensityUnavailable string                    `json:"ledger_density_unavailable"`
+	Snapshot                 *IOSlotSnapshotCompletion `json:"snapshot"`
 }
 
 // IOSlotCadenceAnalysis projects only IO-compatible cadence onto the integrated
 // accepted slot population. Native process, runtime, mempool and ledger
 // distributions retain their existing names and populations.
 type IOSlotCadenceAnalysis struct {
-	SourceRevision string              `json:"source_revision"`
-	Slots          []IOSlotCadenceSlot `json:"slots"`
-	ResourceCDFs   []IOResourceCDF     `json:"resource_cdfs"`
+	SourceRevision      string              `json:"source_revision"`
+	Slots               []IOSlotCadenceSlot `json:"slots"`
+	ResourceCDFs        []IOResourceCDF     `json:"resource_cdfs"`
+	SnapshotSource      string              `json:"snapshot_source"`
+	SnapshotUnavailable string              `json:"snapshot_unavailable"`
 }
 
 type ioSlotCPUEvent struct {
@@ -80,6 +93,12 @@ type ioSlotDensityEvent struct {
 	slot        uint64
 	density     *IOSlotLedgerDensity
 	unavailable string
+}
+
+type ioSlotSnapshotEvent struct {
+	slot     uint64
+	sequence uint64
+	duration json.RawMessage
 }
 
 func cloneIOSampledCPUShare(value *IOSampledCPUShare) *IOSampledCPUShare {
@@ -172,7 +191,9 @@ func ioReferenceCPUEventsQualified(
 func referenceMempoolCount(o ReferenceObservation) (uint64, error) {
 	if o.Namespace != "Mempool.AddedTx" &&
 		o.Namespace != "Mempool.RemoveTxs" {
-		return 0, errors.New("reference observation is not a mempool size update")
+		return 0, errors.New(
+			"reference observation is not a mempool size update",
+		)
 	}
 	var size struct {
 		NumTxs uint64 `json:"numTxs"`
@@ -237,6 +258,92 @@ func ioReferenceMempoolEvents(
 			}
 			result = append(result, ioSlotMempoolEvent{
 				slot: currentSlot, sequence: o.Sequence, count: count,
+			})
+		}
+	}
+	return result, nil
+}
+
+func ioReferenceSnapshotEvents(
+	node NodeResources,
+	schedule SlotClockSchedule,
+) ([]ioSlotSnapshotEvent, error) {
+	snapshots := make(
+		map[uint64]ReferenceSnapshot,
+		len(node.ReferenceSnapshots),
+	)
+	for _, snapshot := range node.ReferenceSnapshots {
+		o := snapshot.Observation
+		if o.Source != node.Name || o.Generation == 0 || o.Sequence == 0 {
+			return nil, errors.New(
+				"IO snapshot cadence crosses source identity",
+			)
+		}
+		if _, exists := snapshots[o.Sequence]; exists {
+			return nil, errors.New(
+				"IO snapshot cadence has duplicate source sequence",
+			)
+		}
+		snapshots[o.Sequence] = snapshot
+	}
+	rows := slices.Clone(node.Reference)
+	slices.SortFunc(rows, func(a, b ReferenceObservation) int {
+		return cmp.Compare(a.Sequence, b.Sequence)
+	})
+	currentSlot := uint64(0)
+	hasCurrentSlot := false
+	var generation uint64
+	var previousSequence uint64
+	var result []ioSlotSnapshotEvent
+	for _, o := range rows {
+		if o.Source != node.Name || o.Generation == 0 || o.Sequence == 0 ||
+			o.Sequence <= previousSequence {
+			return nil, errors.New("IO snapshot cadence crosses source order")
+		}
+		if generation != 0 && generation != o.Generation {
+			return nil, errors.New(
+				"IO snapshot cadence crosses daemon generations",
+			)
+		}
+		generation = o.Generation
+		previousSequence = o.Sequence
+		switch o.Namespace {
+		case "Resources":
+			slot, err := ioSlotAt(schedule, o.UTC)
+			if err != nil {
+				return nil, err
+			}
+			if slot >= currentSlot {
+				currentSlot = slot
+				hasCurrentSlot = true
+			}
+		case "Forge.Loop.StartLeadershipCheck":
+			var slot uint64
+			if err := json.Unmarshal(o.Fields["slot"], &slot); err != nil {
+				return nil, err
+			}
+			if slot >= currentSlot {
+				currentSlot = slot
+				hasCurrentSlot = true
+			}
+		case "ChainDB.LedgerEvent.Snapshot.TookSnapshot":
+			snapshot, ok := snapshots[o.Sequence]
+			if !ok {
+				return nil, errors.New(
+					"IO snapshot cadence lacks reduced source observation",
+				)
+			}
+			if snapshot.Completed && len(snapshot.Seconds) == 0 {
+				return nil, errors.New(
+					"IO snapshot cadence has a completed write without duration",
+				)
+			}
+			if !snapshot.Completed || !hasCurrentSlot {
+				continue
+			}
+			result = append(result, ioSlotSnapshotEvent{
+				slot: currentSlot, sequence: o.Sequence,
+				duration: slices.Clone(snapshot.Seconds),
 			})
 		}
 	}
@@ -321,6 +428,7 @@ func ReduceIOSlotCadence(
 	var resourceEvents []ioSlotResourceEvent
 	var mempoolEvents []ioSlotMempoolEvent
 	var densityEvents []ioSlotDensityEvent
+	var snapshotEvents []ioSlotSnapshotEvent
 	switch node.Implementation {
 	case "reference":
 		resourceEvents, err = ioReferenceResourceEvents(
@@ -341,11 +449,17 @@ func ReduceIOSlotCadence(
 		if err != nil {
 			return nil, err
 		}
+		snapshotEvents, err = ioReferenceSnapshotEvents(node, schedule)
+		if err != nil {
+			return nil, err
+		}
+		result.SnapshotSource = "reference_closed_files"
 	case "dingo":
 		densityEvents, err = ioNativeDensityEvents(node, schedule)
 		if err != nil {
 			return nil, err
 		}
+		result.SnapshotUnavailable = "Dingo durable snapshot completions retain native semantics"
 	default:
 		return nil, errors.New("IO slot cadence has an unknown implementation")
 	}
@@ -354,7 +468,7 @@ func ReduceIOSlotCadence(
 	var resources *ioSlotResourceEvent
 	var mempool *ioSlotMempoolEvent
 	var density *ioSlotDensityEvent
-	cpuIndex, resourceIndex, mempoolIndex, densityIndex := 0, 0, 0, 0
+	cpuIndex, resourceIndex, mempoolIndex, densityIndex, snapshotIndex := 0, 0, 0, 0, 0
 	for i := range result.Slots {
 		slot := &result.Slots[i]
 		for cpuIndex < len(cpuEvents) && cpuEvents[cpuIndex].slot <= slot.Slot {
@@ -378,6 +492,21 @@ func ReduceIOSlotCadence(
 			event := densityEvents[densityIndex]
 			density = &event
 			densityIndex++
+		}
+		for snapshotIndex < len(snapshotEvents) &&
+			snapshotEvents[snapshotIndex].slot < slot.Slot {
+			snapshotIndex++
+		}
+		for snapshotIndex < len(snapshotEvents) &&
+			snapshotEvents[snapshotIndex].slot == slot.Slot {
+			event := snapshotEvents[snapshotIndex]
+			if slot.Snapshot == nil {
+				slot.Snapshot = &IOSlotSnapshotCompletion{}
+			}
+			slot.Snapshot.Count++
+			slot.Snapshot.SourceSequence = event.sequence
+			slot.Snapshot.DurationSeconds = slices.Clone(event.duration)
+			snapshotIndex++
 		}
 		if node.Implementation == "reference" {
 			slot.ResourceValues = ioResourceValuesAtSlot(resources, slot.Slot)
