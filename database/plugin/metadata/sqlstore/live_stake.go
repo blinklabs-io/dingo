@@ -678,7 +678,8 @@ func rewardLiveStakeRowValues(
 const sumCredentialUtxoStakeQuery = `-- name: SumCredentialUtxoStake :one
 SELECT SUM(CAST(amount AS BIGINT))
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`
+WHERE credential_tag = ? AND staking_key = ?
+  AND ` + liveUtxo
 
 func (s *Store) sumCredentialUtxoStake(
 	ctx context.Context,
@@ -781,7 +782,7 @@ SELECT live.credential_tag, live.staking_key
 FROM (
     SELECT DISTINCT credential_tag, staking_key
     FROM utxo
-    WHERE deleted_slot = 0
+    WHERE `+liveUtxo+`
       AND staking_key IS NOT NULL
       AND LENGTH(staking_key) > 0
 ) live
@@ -856,7 +857,7 @@ WHERE NOT EXISTS (
 )
 AND NOT EXISTS (
     SELECT 1 FROM utxo
-    WHERE utxo.deleted_slot = 0
+    WHERE ` + liveUtxo + `
       AND utxo.staking_key IS NOT NULL
       AND LENGTH(utxo.staking_key) > 0
       AND utxo.credential_tag = reward_live_stake.credential_tag
@@ -897,7 +898,7 @@ func (r stakeKeyRange) predicate(tagColumn, keyColumn string) (string, []any) {
 	return strings.Join(clauses, " AND "), args
 }
 
-const liveUtxoStakeKeyFilter = `deleted_slot = 0
+const liveUtxoStakeKeyFilter = liveUtxo + `
       AND staking_key IS NOT NULL
       AND LENGTH(staking_key) > 0`
 
@@ -1956,7 +1957,7 @@ func (s *Store) RewardLiveStakeNeedsBackfill(
 	utxoStakes := make(map[credentialKey]uint64)
 	utxoRows, err := db.QueryContext(
 		ctx,
-		`SELECT credential_tag, staking_key, amount FROM utxo WHERE deleted_slot = 0 AND staking_key IS NOT NULL AND LENGTH(staking_key) > 0`,
+		`SELECT credential_tag, staking_key, amount FROM utxo WHERE `+liveUtxo+` AND staking_key IS NOT NULL AND LENGTH(staking_key) > 0`,
 	)
 	if err != nil {
 		return false, fmt.Errorf("load reward live stake UTxOs: %w", err)
@@ -2001,7 +2002,7 @@ SELECT canonical.credential_tag, canonical.staking_key,
 FROM (
   SELECT credential_tag, staking_key FROM account WHERE LENGTH(staking_key) > 0
   UNION SELECT credential_tag, staking_key FROM utxo
-    WHERE deleted_slot = 0 AND staking_key IS NOT NULL AND LENGTH(staking_key) > 0
+    WHERE `+liveUtxo+` AND staking_key IS NOT NULL AND LENGTH(staking_key) > 0
 ) canonical
 LEFT JOIN account ON account.credential_tag = canonical.credential_tag
  AND account.staking_key = canonical.staking_key
@@ -2084,7 +2085,7 @@ LEFT JOIN reward_live_stake ON reward_live_stake.credential_tag = canonical.cred
 		return false, err
 	}
 	var orphan bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM reward_live_stake r WHERE NOT EXISTS (SELECT 1 FROM account a WHERE a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key) AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.credential_tag = r.credential_tag AND u.staking_key = r.staking_key AND u.deleted_slot = 0))`).Scan(&orphan); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM reward_live_stake r WHERE NOT EXISTS (SELECT 1 FROM account a WHERE a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key) AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.credential_tag = r.credential_tag AND u.staking_key = r.staking_key AND `+liveUtxoOf("u.id")+`))`).Scan(&orphan); err != nil {
 		return false, err
 	}
 	return orphan, nil

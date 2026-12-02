@@ -30,12 +30,36 @@ var ErrIndexerBlocksReadOnly = errors.New(
 	"database: the IndexerDB reads the ledger's block store and cannot write it",
 )
 
+// indexerOffsetStore is the metadata store of an IndexerDB as its blob store
+// reads and writes the CBOR entry kept in the row of each output and
+// transaction.
+type indexerOffsetStore interface {
+	// GetUtxoCborOffset reports false when the output has no row or no entry.
+	GetUtxoCborOffset(
+		txn types.Txn, txId []byte, outputIdx uint32,
+	) ([]byte, bool, error)
+	// SetUtxoCborOffset writes the entry of an existing row and clears it
+	// when data is nil.
+	SetUtxoCborOffset(
+		txn types.Txn, txId []byte, outputIdx uint32, data []byte,
+	) error
+	// GetTransactionCborOffset reports false when the transaction is not
+	// applied or has no entry.
+	GetTransactionCborOffset(txn types.Txn, txHash []byte) ([]byte, bool, error)
+	// SetTransactionCborOffset writes the entry of an applied transaction
+	// and clears it when data is nil.
+	SetTransactionCborOffset(txn types.Txn, txHash []byte, data []byte) error
+}
+
 // indexerBlobStore is the blob store of an IndexerDB. Block reads pass
 // through to the ledger's block store, which it opens only read-only. UTxO
-// and transaction CBOR entries live in the IndexerDB's own metadata store.
+// and transaction CBOR entries are columns of the rows the IndexerDB's own
+// metadata store writes for them: a replay writes an entry with its row, and
+// only an entry that changes after the row, such as one rewritten as raw CBOR
+// when its block expires, is written through here.
 type indexerBlobStore struct {
 	blocks  blob.BlobStore
-	offsets metadata.IndexerOffsetStore
+	offsets indexerOffsetStore
 }
 
 // indexerBlobTxn pairs a read transaction on the ledger's block store with
@@ -65,13 +89,44 @@ func NewIndexerBlobStore(
 	if blocks == nil || isNilStore(blocks) {
 		return nil, errors.New("the IndexerDB needs the ledger's block store")
 	}
-	offsets, ok := store.(metadata.IndexerOffsetStore)
+	offsets, ok := store.(indexerOffsetStore)
 	if !ok {
 		return nil, errors.New(
 			"the IndexerDB metadata store cannot keep CBOR offsets",
 		)
 	}
 	return &indexerBlobStore{blocks: blocks, offsets: offsets}, nil
+}
+
+// entriesRideWithRows reports that store is an IndexerDB's blob store, whose
+// replay writes each output's and transaction's CBOR entry in the statement
+// that writes its row instead of through the blob store.
+func entriesRideWithRows(store blob.BlobStore) bool {
+	_, ok := store.(*indexerBlobStore)
+	return ok
+}
+
+// bindCborOffsets hands the CBOR entries of a block's outputs and
+// transactions to the metadata transaction or batch accumulator that writes
+// their rows. Only an IndexerDB's rows carry entries. A write with no entries
+// clears the binding, so it cannot store the entries of an earlier block.
+func bindCborOffsets(
+	store blob.BlobStore,
+	writer any,
+	offsets *BlockIngestionResult,
+) {
+	if !entriesRideWithRows(store) {
+		return
+	}
+	setter, ok := writer.(types.CborOffsetSetter)
+	if !ok {
+		return
+	}
+	if offsets == nil {
+		setter.SetCborOffsets(nil)
+		return
+	}
+	setter.SetCborOffsets(offsets)
 }
 
 // bindIndexerMetadata gives an IndexerDB blob handle the metadata transaction
@@ -232,7 +287,7 @@ func (s *indexerBlobStore) SetUtxo(
 	if err != nil {
 		return err
 	}
-	return s.offsets.SetUtxoOffset(t.meta, txId, outputIdx, cbor)
+	return s.offsets.SetUtxoCborOffset(t.meta, txId, outputIdx, cbor)
 }
 
 func (s *indexerBlobStore) GetUtxo(
@@ -244,7 +299,7 @@ func (s *indexerBlobStore) GetUtxo(
 	if err != nil {
 		return nil, err
 	}
-	data, ok, err := s.offsets.GetUtxoOffset(t.meta, txId, outputIdx)
+	data, ok, err := s.offsets.GetUtxoCborOffset(t.meta, txId, outputIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +318,7 @@ func (s *indexerBlobStore) DeleteUtxo(
 	if err != nil {
 		return err
 	}
-	return s.offsets.DeleteUtxoOffset(t.meta, txId, outputIdx)
+	return s.offsets.SetUtxoCborOffset(t.meta, txId, outputIdx, nil)
 }
 
 func (s *indexerBlobStore) SetTx(
@@ -275,7 +330,7 @@ func (s *indexerBlobStore) SetTx(
 	if err != nil {
 		return err
 	}
-	return s.offsets.SetTransactionOffset(t.meta, txHash, offsetData)
+	return s.offsets.SetTransactionCborOffset(t.meta, txHash, offsetData)
 }
 
 func (s *indexerBlobStore) GetTx(txn types.Txn, txHash []byte) ([]byte, error) {
@@ -283,7 +338,7 @@ func (s *indexerBlobStore) GetTx(txn types.Txn, txHash []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, ok, err := s.offsets.GetTransactionOffset(t.meta, txHash)
+	data, ok, err := s.offsets.GetTransactionCborOffset(t.meta, txHash)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +353,7 @@ func (s *indexerBlobStore) DeleteTx(txn types.Txn, txHash []byte) error {
 	if err != nil {
 		return err
 	}
-	return s.offsets.DeleteTransactionOffset(t.meta, txHash)
+	return s.offsets.SetTransactionCborOffset(t.meta, txHash, nil)
 }
 
 // DiskSize is zero: the block store's bytes are the ledger's, and the CBOR

@@ -125,6 +125,8 @@ const (
 	drepVotingPowerSchemaRelease                        = "drep-voting-power"
 	drepPendingTotalsSchemaRelease                      = "drep-pending-credit"
 	poolLiveStakeFundedSchemaRelease                    = "pool-live-stake-funded"
+	indexerCborOffsetColumnsSchemaRelease               = "indexer-cbor-offset-columns"
+	utxoSpendRowsSchemaRelease                          = "utxo-spend-rows"
 	drepExpiringPowerSchemaRelease                      = "drep-expiring-power"
 	poolExpiringStakeSchemaRelease                      = "pool-expiring-stake"
 )
@@ -681,6 +683,16 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.Backfill = poolLiveStakeFundedBackfill
 			migration.BatchSize = poolLiveStakeBatchPools
 		}
+		if version.Name == indexerCborOffsetColumnsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = indexerCborOffsetBackfill(dialect)
+			migration.BatchSize = indexerCborOffsetBatchSize
+		}
+		if version.Name == utxoSpendRowsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoSpendRowsBackfill(dialect)
+		}
+		migration.BatchSize = utxoSpendRowsBatchSize
 		if version.Name == drepExpiringPowerSchemaRelease {
 			migration.BackfillRevision = "1"
 			migration.Backfill = drepExpiringPowerBackfill(dialect)

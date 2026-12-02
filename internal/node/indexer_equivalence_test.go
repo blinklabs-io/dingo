@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/plugin"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,7 +80,7 @@ func equivalenceLoadConfig() *config.Config {
 // metadata store over a read-only view of live's blob store, so the writer
 // finds the stored parent of the block it resumes from.
 func newEquivalenceIndexer(
-	t *testing.T,
+	t testing.TB,
 	live *database.Database,
 ) (*database.Database, *sql.DB) {
 	t.Helper()
@@ -89,9 +90,21 @@ func newEquivalenceIndexer(
 // newGuardedEquivalenceIndexer is newEquivalenceIndexer with every statement
 // of the IndexerDB's metadata store vetted by guard.
 func newGuardedEquivalenceIndexer(
-	t *testing.T,
+	t testing.TB,
 	live *database.Database,
 	guard metadata.StatementGuard,
+) (*database.Database, *sql.DB) {
+	t.Helper()
+	return newMeteredEquivalenceIndexer(t, live, guard, nil)
+}
+
+// newMeteredEquivalenceIndexer is newGuardedEquivalenceIndexer with the
+// store's statement counter registered on reg.
+func newMeteredEquivalenceIndexer(
+	t testing.TB,
+	live *database.Database,
+	guard metadata.StatementGuard,
+	reg prometheus.Registerer,
 ) (*database.Database, *sql.DB) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -113,6 +126,7 @@ func newGuardedEquivalenceIndexer(
 		internalplugins.StorageDependencies{
 			DataDir: dataDir, StorageMode: "api", Logger: logger,
 			StatementGuard: guard,
+			PromRegistry:   reg,
 		},
 	)
 	require.NoError(t, err)
@@ -151,7 +165,7 @@ func dumpTables(t *testing.T, raw *sql.DB) map[string][]string {
 
 // dumpNamedTables is dumpTables over the named tables.
 func dumpNamedTables(
-	t *testing.T,
+	t testing.TB,
 	raw *sql.DB,
 	names []string,
 ) map[string][]string {

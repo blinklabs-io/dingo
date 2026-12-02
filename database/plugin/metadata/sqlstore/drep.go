@@ -1490,7 +1490,7 @@ account_power AS (
                           FROM utxo fallback_utxo
                           WHERE fallback_utxo.credential_tag = account_power_source.credential_tag
                             AND fallback_utxo.staking_key = account_power_source.staking_key
-                            AND fallback_utxo.deleted_slot = 0)
+                            AND ` + liveUtxoOf("fallback_utxo.id") + `)
                END
                + COALESCE(CAST(account_power_source.reward AS ` + cast + `), 0)
                + ` + pending + `) amount

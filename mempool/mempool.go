@@ -386,14 +386,16 @@ type revalidationCandidate struct {
 	txByHash     map[string]*MempoolTransaction
 	sizeBytes    int64
 	cborBytes    int64
-	invalid      map[string]*MempoolTransaction
+	// Each entry holds why the transaction was rejected; the drop is logged only
+	// once the commit that removes it succeeds.
+	invalid map[string]error
 }
 
 func newRevalidationCandidate() *revalidationCandidate {
 	return &revalidationCandidate{
 		overlay:  newUtxoOverlay(),
 		txByHash: make(map[string]*MempoolTransaction),
-		invalid:  make(map[string]*MempoolTransaction),
+		invalid:  make(map[string]error),
 	}
 }
 
@@ -417,9 +419,10 @@ func newSettledRevalidationCandidate(
 func (c *revalidationCandidate) reject(
 	at appliedTx,
 	tx *MempoolTransaction,
+	validationErr error,
 ) {
 	if tx != nil {
-		c.invalid[at.hash] = tx
+		c.invalid[at.hash] = validationErr
 	}
 }
 
@@ -2128,6 +2131,14 @@ func (m *Mempool) rebuildOverlayAttempt(
 					m.recordMutationLocked(mempoolMutation{removed: removed})
 				}
 				m.mutationMutex.Unlock()
+				for _, hash := range invalidHashes {
+					m.logger.Warn(
+						"transaction failed re-validation and was dropped from the mempool",
+						"component", "mempool",
+						"tx_hash", hash,
+						"error", candidate.invalid[hash],
+					)
+				}
 				return nil
 			}
 			m.mutationMutex.Unlock()
@@ -2243,7 +2254,7 @@ func (m *Mempool) revalidateAppliedTx(
 	if tx == nil {
 		// There is no transaction body to record in candidate.invalid, but its
 		// created outputs must still invalidate every dependent transaction.
-		candidate.reject(at, nil)
+		candidate.reject(at, nil, nil)
 		m.logger.Warn(
 			"overlay applied transaction is missing from transaction index during re-validation",
 			"component",
@@ -2257,13 +2268,7 @@ func (m *Mempool) revalidateAppliedTx(
 	}
 	tmpTx, err := safedecode.Transaction(at.txType, tx.Cbor)
 	if err != nil {
-		candidate.reject(at, tx)
-		m.logger.Error(
-			"transaction failed decode during re-validation",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
 		return
 	}
 	if err := validate(
@@ -2272,13 +2277,7 @@ func (m *Mempool) revalidateAppliedTx(
 		candidate.overlay.created,
 		candidate.overlay.accounts,
 	); err != nil {
-		candidate.reject(at, tx)
-		m.logger.Warn(
-			"transaction failed re-validation and was dropped from the mempool",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, err)
 		return
 	}
 	candidate.add(at, tx, tmpTx)

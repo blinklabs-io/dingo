@@ -2117,8 +2117,12 @@ func transactionPoolMetadataResponse(
 		return nil
 	}
 	return &TransactionPoolMetadataResponse{
-		Hash: metadata.Hash,
-		URL:  metadata.URL,
+		Hash:        metadata.Hash,
+		URL:         metadata.URL,
+		Ticker:      metadata.Ticker,
+		Name:        metadata.Name,
+		Description: metadata.Description,
+		Homepage:    metadata.Homepage,
 	}
 }
 
@@ -2202,21 +2206,21 @@ func protocolParamsResponse(
 		ProtocolMajorVer:      info.ProtocolMajorVer,
 		ProtocolMinorVer:      info.ProtocolMinorVer,
 		MinPoolCost:           info.MinPoolCost,
-		CoinsPerUtxoSize:      &info.CoinsPerUtxoSize,
+		CoinsPerUtxoSize:      info.CoinsPerUtxoSize,
 		CoinsPerUtxoWord:      info.CoinsPerUtxoSize,
-		PriceMem:              &info.PriceMem,
-		PriceStep:             &info.PriceStep,
-		MaxTxExMem:            &info.MaxTxExMem,
-		MaxTxExSteps:          &info.MaxTxExSteps,
-		MaxBlockExMem:         &info.MaxBlockExMem,
-		MaxBlockExSteps:       &info.MaxBlockExSteps,
-		MaxValSize:            &info.MaxValSize,
-		CollateralPercent:     &info.CollateralPercent,
-		MaxCollateralInputs:   &info.MaxCollateralInputs,
-		MinUtxo:               "0",
-		Nonce:                 "",
-		DecentralisationParam: 0,
-		ExtraEntropy:          nil,
+		PriceMem:              info.PriceMem,
+		PriceStep:             info.PriceStep,
+		MaxTxExMem:            info.MaxTxExMem,
+		MaxTxExSteps:          info.MaxTxExSteps,
+		MaxBlockExMem:         info.MaxBlockExMem,
+		MaxBlockExSteps:       info.MaxBlockExSteps,
+		MaxValSize:            info.MaxValSize,
+		CollateralPercent:     info.CollateralPercent,
+		MaxCollateralInputs:   info.MaxCollateralInputs,
+		MinUtxo:               info.MinUtxo,
+		Nonce:                 info.Nonce,
+		DecentralisationParam: info.DecentralisationParam,
+		ExtraEntropy:          info.ExtraEntropy,
 		// Conway-era governance and reference-script parameters. nil for
 		// pre-Conway eras, where they serialize as JSON null.
 		PvtMotionNoConfidence:    info.PvtMotionNoConfidence,

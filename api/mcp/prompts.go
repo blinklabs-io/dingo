@@ -135,7 +135,7 @@ func RegisterPrompts(
 				"2. Analyze the evaluation result:\n"+
 				"   - If evaluation succeeds: Record the CPU steps, memory units, and total estimated execution fee. Verify that each redeemer's consumption is within the network's max execution budget per transaction.\n"+
 				"   - If evaluation fails: Inspect the exact error message. If the failure indicates a missing datum, determine the missing hash and check 'resolve_datum_or_script'. Note that CIP-32 inline datums are stored directly on the input UTxO.\n"+
-				"3. For each input referenced in the transaction, verify that the UTxO is currently unspent by querying 'get_utxos' or, on a node with an IndexerDB, checking 'deleted_slot = 0' via 'sqlite_query'.\n"+
+				"3. For each input referenced in the transaction, verify that the UTxO is currently unspent by querying 'get_utxos' or, on a node with an IndexerDB, checking that 'utxo_spend' has no row for the output via 'sqlite_query'.\n"+
 				"4. Check if the transaction contains required collateral inputs adequate for the calculated execution fee.\n"+
 				"5. Synthesize a structured report detailing:\n"+
 				"   - Plutus redeemer execution units (CPU steps & Memory) and budget utilization\n"+

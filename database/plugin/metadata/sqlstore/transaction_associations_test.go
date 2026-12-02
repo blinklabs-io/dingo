@@ -206,14 +206,12 @@ func collateralProductionFlow(t *testing.T, store *Store, db *sql.DB) {
 	// Both transactions are valid, so the collateral they name is recorded but
 	// never consumed: only a phase-2 script failure spends collateral, and that
 	// is the ledger's decision rather than the indexer's.
-	var spentBy sql.NullInt64
-	var deletedSlot sql.NullInt64
+	var spends int
 	require.NoError(t, db.QueryRow(store.dialect.Rebind(
-		"SELECT spent_at_tx_id, deleted_slot FROM utxo WHERE tx_id = (SELECT id FROM "+
-			store.dialect.QuoteIdentifier("transaction")+" WHERE hash = ?)",
-	), input.Id().Bytes()).Scan(&spentBy, &deletedSlot))
-	require.False(t, spentBy.Valid)
-	require.Zero(t, deletedSlot.Int64)
+		"SELECT COUNT(*) FROM utxo_spend WHERE utxo_id IN (SELECT id FROM utxo WHERE tx_id = (SELECT id FROM "+
+			store.dialect.QuoteIdentifier("transaction")+" WHERE hash = ?))",
+	), input.Id().Bytes()).Scan(&spends))
+	require.Zero(t, spends)
 
 	require.NoError(t, store.DeleteTransactionsAfterSlot(10, nil))
 	var associationCount int
@@ -335,9 +333,12 @@ func TestCollateralInputsPreserveManyToManyOwnership(t *testing.T) {
 	_, err := store.writeDB.Exec(`CREATE TABLE utxo (
 id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id INTEGER NOT NULL,
 output_idx INTEGER NOT NULL, collateral_return_for_tx_id INTEGER,
-spent_at_tx_id INTEGER, payment_key BLOB, staking_key BLOB,
+payment_key BLOB, staking_key BLOB,
 credential_tag INTEGER, datum_hash BLOB, amount TEXT, payment_script BOOLEAN,
-added_slot INTEGER, deleted_slot INTEGER)`)
+added_slot INTEGER)`)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(`CREATE TABLE utxo_spend (
+utxo_id INTEGER PRIMARY KEY, spender_tx_id INTEGER, slot INTEGER NOT NULL)`)
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`CREATE TABLE "transaction" (
 id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB)`)

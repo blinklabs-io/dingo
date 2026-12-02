@@ -1220,7 +1220,43 @@ WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
 		).Scan(&present)
 		return errors.Is(queryErr, sql.ErrNoRows)
 	}
+	if table, name, ok := parseMySQLDropForeignKeyStatement(statement); ok {
+		var present sql.NullString
+		queryErr := conn.QueryRowContext(
+			ctx,
+			`SELECT constraint_name FROM information_schema.table_constraints
+WHERE table_schema = DATABASE() AND table_name = ? AND constraint_name = ?
+  AND constraint_type = 'FOREIGN KEY'`,
+			table,
+			name,
+		).Scan(&present)
+		return errors.Is(queryErr, sql.ErrNoRows)
+	}
 	return false
+}
+
+// parseMySQLDropForeignKeyStatement extracts the table and constraint named
+// by an "ALTER TABLE <table> DROP FOREIGN KEY <name>" statement.
+func parseMySQLDropForeignKeyStatement(
+	statement string,
+) (string, string, bool) {
+	fields := strings.Fields(
+		strings.TrimSuffix(strings.TrimSpace(statement), ";"),
+	)
+	if len(fields) != 7 ||
+		!strings.EqualFold(fields[0], "ALTER") ||
+		!strings.EqualFold(fields[1], "TABLE") ||
+		!strings.EqualFold(fields[3], "DROP") ||
+		!strings.EqualFold(fields[4], "FOREIGN") ||
+		!strings.EqualFold(fields[5], "KEY") {
+		return "", "", false
+	}
+	table := strings.Trim(fields[2], "`\"")
+	name := strings.Trim(fields[6], "`\"")
+	if table == "" || name == "" {
+		return "", "", false
+	}
+	return table, name, true
 }
 
 func boundedCursor(cursor string) string {
