@@ -1748,7 +1748,7 @@ func TestHandleAssetInvalidIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid asset identifier.", resp.Message)
+	assert.Equal(t, "Invalid or malformed asset format.", resp.Message)
 }
 
 func TestHandleAssetNotFound(t *testing.T) {
@@ -1778,7 +1778,7 @@ func TestHandleAssetNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested asset could not be found.", resp.Message)
+	assert.Equal(t, "The requested component has not been found.", resp.Message)
 }
 
 func TestHandleAssetAddresses(t *testing.T) {
@@ -1850,7 +1850,7 @@ func TestHandleAssetAddressesInvalidIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid asset identifier.", resp.Message)
+	assert.Equal(t, "Invalid or malformed asset format.", resp.Message)
 }
 
 func TestHandleAssetAddressesNotFound(t *testing.T) {
@@ -1878,7 +1878,7 @@ func TestHandleAssetAddressesNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested asset could not be found.", resp.Message)
+	assert.Equal(t, "The requested component has not been found.", resp.Message)
 }
 
 func TestHandleAssetAddressesNoHolders(t *testing.T) {
@@ -2356,7 +2356,7 @@ func TestHandleDRepInvalidIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid DRep identifier.", resp.Message)
+	assert.Equal(t, "Invalid or malformed drep id.", resp.Message)
 }
 
 func TestHandleDRepNotFound(t *testing.T) {
@@ -2386,7 +2386,7 @@ func TestHandleDRepNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested DRep could not be found.", resp.Message)
+	assert.Equal(t, "The requested component has not been found.", resp.Message)
 }
 
 func TestHandleLatestBlockError(t *testing.T) {
@@ -2443,11 +2443,7 @@ func TestHandlePoolsExtendedInvalidPagination(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(
-		t,
-		"Invalid pagination parameters.",
-		resp.Message,
-	)
+	assert.Equal(t, "querystring/count must be integer", resp.Message)
 }
 
 func TestHandlePoolsExtendedError(t *testing.T) {
@@ -2674,9 +2670,24 @@ func TestHandleTransactionSubmitErrors(t *testing.T) {
 			wantMessage: "transaction body is empty",
 		},
 		{
-			name:        "invalid cbor",
+			name:        "not a cbor list",
 			contentType: "application/cbor",
-			body:        "not-cbor",
+			body:        "invalid CBOR",
+			nodeErr:     ErrInvalidTransaction,
+			wantStatus:  http.StatusBadRequest,
+			wantError:   "Bad Request",
+			wantMessage: `{"contents":{"contents":[` + strings.Repeat(
+				`"DecoderErrorDeserialiseFailure \"Shelley Tx\" `+
+					`(DeserialiseFailure 0 \"expected list len or indef\")",`,
+				5,
+			) + `"DecoderErrorDeserialiseFailure \"Shelley Tx\" ` +
+				`(DeserialiseFailure 0 \"expected list len or indef\")"` +
+				`],"tag":"TxCmdTxReadError"},"tag":"TxSubmitFail"}`,
+		},
+		{
+			name:        "malformed cbor list",
+			contentType: "application/cbor",
+			body:        "\x84\x00",
 			nodeErr:     ErrInvalidTransaction,
 			wantStatus:  http.StatusBadRequest,
 			wantError:   "Bad Request",
@@ -2827,7 +2838,7 @@ func TestHandleTransactionSubEndpointNotFound(t *testing.T) {
 			assert.Equal(t, "Not Found", resp.Error)
 			assert.Equal(
 				t,
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 				resp.Message,
 			)
 		})
@@ -2856,7 +2867,11 @@ func TestHandleEpochParamsInvalidEpoch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid epoch number.", resp.Message)
+	assert.Equal(
+		t,
+		"Missing, out of range or malformed epoch_number.",
+		resp.Message,
+	)
 }
 
 func TestHandleEpochParamsNotFound(t *testing.T) {
@@ -2924,7 +2939,7 @@ func TestHandleAccountInvalidStakeAddress(t *testing.T) {
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
-	assert.Equal(t, "Invalid stake address.", resp.Message)
+	assert.Equal(t, "Invalid or malformed stake address format.", resp.Message)
 }
 
 func TestHandleAccountNotFound(t *testing.T) {
@@ -3345,7 +3360,7 @@ func TestHandleAddressUTXOsInvalidPagination(t *testing.T) {
 	var resp ErrorResponse
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
-	assert.Equal(t, "Invalid pagination parameters.", resp.Message)
+	assert.Equal(t, "querystring/count must be integer", resp.Message)
 }
 
 func TestHandleAddressUTXOsInvalidAddress(t *testing.T) {
@@ -3462,7 +3477,7 @@ func TestHandleMetadataTransactionsInvalidPagination(t *testing.T) {
 	var resp ErrorResponse
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
-	assert.Equal(t, "Invalid pagination parameters.", resp.Message)
+	assert.Equal(t, "querystring/count must be integer", resp.Message)
 }
 
 func TestHandleMetadataTransactionsInvalidLabel(t *testing.T) {
@@ -3482,7 +3497,7 @@ func TestHandleMetadataTransactionsInvalidLabel(t *testing.T) {
 	var resp ErrorResponse
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
-	assert.Equal(t, "Invalid metadata label.", resp.Message)
+	assert.Equal(t, "Missing, out of range or malformed label.", resp.Message)
 }
 
 func TestHandleAddressTransactionsRange(t *testing.T) {
@@ -3528,6 +3543,11 @@ func TestHandleAddressTransactionsRangeRejectsBadBounds(t *testing.T) {
 			w := httptest.NewRecorder()
 			b.handleAddressTransactions(w, req)
 			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Equal(
+				t,
+				"Invalid (malformed or out of range) from/to parameter(s).",
+				errorMessage(t, w.Body.String()),
+			)
 		})
 	}
 }

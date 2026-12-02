@@ -43,7 +43,7 @@ func (b *Blockfrost) writeHistoryError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid stake address.",
+			"Invalid or malformed stake address format.",
 		)
 	case errors.Is(err, ErrHistoryNotRetained):
 		writeError(
@@ -57,7 +57,7 @@ func (b *Blockfrost) writeHistoryError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"The account holds too many outputs or assets to summarize.",
+			"Account is too large to compute totals for.",
 		)
 	case errors.Is(err, context.Canceled):
 		// The client is gone, so there is nobody to answer.
