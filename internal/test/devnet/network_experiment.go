@@ -134,9 +134,16 @@ func (p NetworkExperiment) Validate() error {
 		if err := p.Termination.Validate(); err != nil {
 			return err
 		}
-		if len(p.Actions) != 0 || p.Peer != nil {
+		for _, action := range p.Actions {
+			if action.Kind != "snapshot" || action.EverySlots == 0 {
+				return errors.New(
+					"selected-chain termination cannot be combined with fixed-offset actions; only chain-slot snapshot schedules are allowed",
+				)
+			}
+		}
+		if p.Peer != nil {
 			return errors.New(
-				"selected-chain termination cannot be combined with fixed-offset actions or an external peer",
+				"selected-chain termination cannot be combined with an external peer",
 			)
 		}
 		if p.IOProfile == nil {
@@ -496,6 +503,7 @@ func RunNetworkExperiment(
 	nativeSources := make(map[string]*experiment.NativeCapture)
 	processes := make(map[string]*experiment.Process)
 	var actionsDone <-chan error
+	var cancelActions context.CancelFunc
 	var observers *ChainObservers
 	var selectedObservers *ChainObservers
 	var bodies *BodyCollector
@@ -551,6 +559,7 @@ func RunNetworkExperiment(
 			failRun(resultErr)
 		}
 		if actionsDone != nil {
+			cancelActions()
 			resultErr = errors.Join(resultErr, <-actionsDone)
 		}
 		cancelSampling()
@@ -775,9 +784,13 @@ func RunNetworkExperiment(
 		}),
 	)
 	var selectedEndpoints []NodeEndpoint
+	needsSelectedChain := p.Termination != nil
+	for _, action := range p.Actions {
+		needsSelectedChain = needsSelectedChain || action.EverySlots != 0
+	}
 	for _, node := range p.Nodes {
 		if !node.Eligible ||
-			(p.Termination == nil && !node.Endpoint.IsReference) {
+			(!needsSelectedChain && !node.Endpoint.IsReference) {
 			continue
 		}
 		ep := node.Endpoint
@@ -927,6 +940,11 @@ func RunNetworkExperiment(
 	}
 	start := time.Now().Add(250 * time.Millisecond)
 	if p.Termination != nil {
+		if selectedObservers == nil {
+			return errors.New(
+				"selected-chain termination lacks an observer group",
+			)
+		}
 		if terminationSatisfied(
 			*p.Termination,
 			selectedObservers.Group().Snapshots(),
@@ -952,8 +970,8 @@ func RunNetworkExperiment(
 	if err = j.MeasureBoundary("start", start, time.Duration(p.MeasurementNS)); err != nil {
 		return err
 	}
+	end := start.Add(time.Duration(p.MeasurementNS))
 	if p.Generator != nil {
-		end := start.Add(time.Duration(p.MeasurementNS))
 		offers, cancel := context.WithDeadline(ctx, end)
 		generator, err = experiment.StartGenerator(
 			offers,
@@ -980,6 +998,13 @@ func RunNetworkExperiment(
 	if len(p.Actions) > 0 {
 		done := make(chan error, 1)
 		actionsDone = done
+		var actionsCtx context.Context
+		actionsCtx, cancelActions = context.WithDeadline(ctx, end)
+		defer cancelActions()
+		var selectedGroup *ChainGroup
+		if selectedObservers != nil {
+			selectedGroup = selectedObservers.Group()
+		}
 		runner := &networkActions{
 			sampling:  disruptions,
 			plan:      p,
@@ -988,22 +1013,27 @@ func RunNetworkExperiment(
 			native:    nativeSources,
 			bodies:    bodies,
 			peerDone:  peerResult,
+			selected:  selectedGroup,
 		}
 		go func() {
 			defer close(done)
-			err := runner.run(ctx, start)
+			err := runner.run(actionsCtx, start)
 			if err != nil {
 				failRun(err)
 			}
 			done <- err
 		}()
 	}
-	end := start.Add(time.Duration(p.MeasurementNS))
 	if p.Termination == nil {
 		if err = waitExperimentTime(ctx, end); err != nil {
 			return err
 		}
 	} else {
+		if selectedObservers == nil {
+			return errors.New(
+				"selected-chain termination lacks an observer group",
+			)
+		}
 		terminationCtx, cancel := context.WithDeadline(ctx, end)
 		var snapshots []ChainSnapshot
 		snapshots, err = awaitExperimentTermination(
@@ -1029,6 +1059,9 @@ func RunNetworkExperiment(
 			return err
 		}
 	}
+	if cancelActions != nil {
+		cancelActions()
+	}
 	if b, ok := tb.(*testing.B); ok {
 		b.StopTimer()
 	}
@@ -1043,6 +1076,9 @@ func RunNetworkExperiment(
 	if generatorResult != nil {
 		if err = <-generatorResult; err != nil {
 			return err
+		}
+		if generator == nil {
+			return errors.New("generator result lacks its owned process")
 		}
 		if p.Termination != nil && !generator.Process.CompletedBefore(end) {
 			return errors.New(

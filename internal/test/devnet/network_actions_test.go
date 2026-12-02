@@ -168,10 +168,170 @@ func TestActionPlanRejectsUnownedDisruptionsAndIncompleteSchedules(
 	require.ErrorContains(t, plan.validateActions(), "earlier verified")
 }
 
+func TestIOProfileSnapshotActionsUseResolvedChainSlotSchedule(t *testing.T) {
+	t.Parallel()
+	firstSlot := uint64(5)
+	plan := NetworkExperiment{
+		ArtifactDirectory: "/trial",
+		MeasurementNS:     int64(20 * time.Second),
+		Nodes: []ExperimentNode{{
+			Process: experiment.ProcessSpec{
+				Name: "node", StateDirectory: "/trial/state",
+			},
+			Mode: "managed", Eligible: true, RequireNative: true,
+			Endpoint: NodeEndpoint{IsDingo: true},
+		}},
+		IOProfile: &experiment.IOProfileResolution{
+			Genesis: experiment.IOProfileGenesis{SlotDurationNS: int64(time.Second)},
+			NodeSettings: map[string]experiment.IOProfileNodeSettings{
+				"node": {
+					SnapshotPolicy:        experiment.IOProfileSnapshotsScheduled,
+					SnapshotIntervalSlots: 10,
+					SnapshotOffsetSlots:   5,
+					SnapshotRetention:     2,
+				},
+			},
+		},
+	}
+	action := NetworkAction{
+		ID: "profile-snapshot", Node: "node", Kind: "snapshot",
+		AtSlot: &firstSlot, EverySlots: 10, TimeoutNS: int64(time.Second),
+		BarkURL: "http://127.0.0.1:3333", SnapshotDirectory: "/trial/snapshots",
+	}
+	plan.Actions = []NetworkAction{action}
+	require.NoError(t, plan.validateActions())
+
+	differentSlot := uint64(6)
+	plan.Actions[0].AtSlot = &differentSlot
+	require.ErrorContains(t, plan.validateActions(), "resolved IO chain-slot policy")
+	plan.Actions[0] = action
+	plan.Actions[0].AtSlot = nil
+	plan.Actions[0].EverySlots = 0
+	plan.Actions[0].AtNS = int64(5 * time.Second)
+	plan.Actions[0].MaximumLatenessNS = int64(time.Second)
+	require.ErrorContains(t, plan.validateActions(), "resolved IO chain-slot policy")
+}
+
+func TestChainSlotSnapshotsCannotOverlapFixedLifecycleActions(t *testing.T) {
+	t.Parallel()
+	firstSlot := uint64(5)
+	plan := NetworkExperiment{
+		ArtifactDirectory: "/trial", MeasurementNS: int64(time.Minute),
+		Nodes: []ExperimentNode{{
+			Process: experiment.ProcessSpec{
+				Name: "node", StateDirectory: "/trial/state",
+			},
+			Mode: "managed", Eligible: true, RequireNative: true,
+			Endpoint: NodeEndpoint{IsDingo: true},
+		}},
+		IOProfile: &experiment.IOProfileResolution{NodeSettings: map[string]experiment.IOProfileNodeSettings{
+			"node": {
+				SnapshotPolicy:        experiment.IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots: 10, SnapshotOffsetSlots: 5,
+				SnapshotRetention: 2,
+			},
+		}},
+		Actions: []NetworkAction{
+			{
+				ID: "profile-snapshot", Node: "node", Kind: "snapshot",
+				AtSlot: &firstSlot, EverySlots: 10,
+				TimeoutNS:         int64(10 * time.Second),
+				BarkURL:           "http://127.0.0.1:3333",
+				SnapshotDirectory: "/trial/snapshots",
+			},
+			{
+				ID: "restart", Node: "node", Kind: "restart",
+				AtNS:              int64(20 * time.Second),
+				TimeoutNS:         int64(10 * time.Second),
+				MaximumLatenessNS: int64(time.Second),
+				BarkURL:           "http://127.0.0.1:3333",
+			},
+		},
+	}
+	require.ErrorContains(t, plan.validateActions(), "cannot overlap")
+}
+
+func TestSnapshotSlotWaitRequiresConnectedSelectedChainEvidence(t *testing.T) {
+	t.Parallel()
+	evidence := ChainSnapshot{
+		Node: "dingo", Connected: true, Tip: ChainTip{SlotNumber: 5},
+	}
+	require.True(t, snapshotSlotReached(5, evidence))
+	evidence.Connected = false
+	require.False(t, snapshotSlotReached(5, evidence))
+	evidence.Connected = true
+	evidence.Tip.SlotNumber = 4
+	require.False(t, snapshotSlotReached(5, evidence))
+
+	group := NewChainGroup("dingo")
+	group.Chain("dingo").Connected()
+	group.Chain("dingo").RollForward(hdr(5, 2, 'd'), tipOf(hdr(5, 2, 'd')))
+	runner := networkActions{selected: group}
+	_, err := runner.awaitSnapshotSlot(t.Context(), "dingo", 5)
+	require.ErrorContains(t, err, "reached before its action was armed")
+}
+
+func TestSnapshotScheduleEndFailsWhenItsSlotIsAlreadyDue(t *testing.T) {
+	t.Parallel()
+	firstSlot := uint64(5)
+	template := NetworkAction{
+		ID: "snapshot", Node: "dingo", Kind: "snapshot",
+		AtSlot: &firstSlot, EverySlots: 10,
+	}
+	group := NewChainGroup("dingo")
+	group.Chain("dingo").Connected()
+	group.Chain("dingo").RollForward(hdr(4, 1, 'd'), tipOf(hdr(4, 1, 'd')))
+	runner := networkActions{selected: group}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, runner.runSlotSchedule(ctx, template))
+
+	group.Chain("dingo").RollForward(hdr(5, 2, 'e'), tipOf(hdr(5, 2, 'e')))
+	group.Chain("dingo").Disconnected(errors.New("measurement ended"))
+	err := runner.runSlotSchedule(ctx, template)
+	require.ErrorContains(t, err, "reached before its action was armed")
+}
+
 type actionOperationServer struct {
 	dbconnect.UnimplementedDatabaseServiceHandler
 	calls    atomic.Int32
 	terminal db.OperationStatus
+}
+
+type snapshotRetentionServer struct {
+	dbconnect.UnimplementedDatabaseServiceHandler
+	deleted []string
+}
+
+func (s *snapshotRetentionServer) DeleteSnapshot(
+	_ context.Context,
+	req *connect.Request[db.DeleteSnapshotRequest],
+) (*connect.Response[db.DeleteSnapshotResponse], error) {
+	s.deleted = append(s.deleted, req.Msg.GetSnapshotId())
+	return connect.NewResponse(&db.DeleteSnapshotResponse{
+		DeletedAt: timestamppb.Now(),
+	}), nil
+}
+
+func TestScheduledSnapshotRetentionMatchesReferencePolicy(t *testing.T) {
+	serverState := &snapshotRetentionServer{}
+	path, handler := dbconnect.NewDatabaseServiceHandler(serverState)
+	mux := http.NewServeMux()
+	mux.Handle(path, handler)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	runner := networkActions{
+		journal:  experiment.NewJournal(io.Discard),
+		retained: make(map[string][]string),
+	}
+	client := dbconnect.NewDatabaseServiceClient(server.Client(), server.URL)
+	for _, id := range []string{"first", "second", "third"} {
+		require.NoError(t, runner.applySnapshotRetention(
+			t.Context(), "dingo", client, id, 2,
+		))
+	}
+	require.Equal(t, []string{"first"}, serverState.deleted)
+	require.Equal(t, []string{"second", "third"}, runner.retained["dingo"])
 }
 
 func (s *actionOperationServer) GetSnapshotStatus(

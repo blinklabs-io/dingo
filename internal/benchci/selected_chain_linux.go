@@ -35,6 +35,7 @@ import (
 type SelectedChainEvent struct {
 	JournalSequence uint64                         `json:"journal_sequence"`
 	SourceSequence  uint64                         `json:"source_sequence"`
+	ElapsedNS       int64                          `json:"elapsed_ns"`
 	Session         uint64                         `json:"session"`
 	Kind            string                         `json:"kind"`
 	UTC             time.Time                      `json:"utc"`
@@ -83,6 +84,7 @@ func (r *selectedChainReducer) observe(row experiment.Record) error {
 	event := SelectedChainEvent{
 		JournalSequence: row.Sequence,
 		SourceSequence:  row.SourceSequence,
+		ElapsedNS:       row.ElapsedNS,
 		Session:         row.Session,
 		Kind:            row.Kind,
 		UTC:             row.Occurrence,

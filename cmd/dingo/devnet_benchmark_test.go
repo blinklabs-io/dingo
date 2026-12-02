@@ -146,11 +146,23 @@ func (n liveBenchmarkNodes) countImplementation(implementation string) int {
 }
 
 func (n liveBenchmarkNodes) peerPorts(name string) []int {
+	current, ok := n.find(name)
+	if !ok {
+		return nil
+	}
+
 	ports := make([]int, 0, len(n)-1)
 	for _, node := range n {
-		if node.Name != name {
-			ports = append(ports, node.Port)
+		if node.Name == name {
+			continue
 		}
+		if current.Eligible && !node.Eligible {
+			continue
+		}
+		if !current.Eligible && (!node.Eligible || node.Role != "producer") {
+			continue
+		}
+		ports = append(ports, node.Port)
 	}
 	return ports
 }
@@ -216,6 +228,46 @@ func resolveLiveBenchmarkNodes(
 		})
 	}
 	return nodes, nil
+}
+
+func validateLiveIOProfileTopology(
+	profile *experiment.IOProfileResolution,
+	nodes liveBenchmarkNodes,
+	producer liveProducerProfile,
+) error {
+	if profile == nil {
+		return nil
+	}
+	topology := profile.Topology
+	if err := topology.Validate(); err != nil {
+		return err
+	}
+	if len(topology.Locations) != 1 || topology.Locations[0] != "loopback" ||
+		topology.Kind != "uni-circle" || topology.Hosts != 1 ||
+		topology.BFTHosts != 0 || topology.PoolHosts != 1 ||
+		topology.SingularHosts != 1 || topology.DenseHosts != 0 ||
+		topology.DensePoolDensity != 1 || topology.Pools != 1 ||
+		topology.SingularPools != 1 || topology.DensePools != 0 ||
+		topology.WithProxy || topology.WithExplorer ||
+		topology.WithChainDBServer {
+		return errors.New(
+			"live preparer cannot reproduce the resolved IO profile topology",
+		)
+	}
+	measured := make(liveBenchmarkNodes, 0, len(nodes))
+	for _, node := range nodes {
+		if node.Eligible {
+			measured = append(measured, node)
+		}
+	}
+	if len(measured) != 1 || measured[0].Role != "producer" ||
+		measured[0].Pool == "" || producer.Pools != 1 ||
+		len(nodes.peerPorts(measured[0].Name)) != 0 {
+		return errors.New(
+			"live measured cluster differs from the resolved IO profile topology",
+		)
+	}
+	return nil
 }
 
 func liveRole(pool string) string {
@@ -337,6 +389,9 @@ func prepareLiveDevnet(
 	}
 	nodes, err := resolveLiveBenchmarkNodes(p.MeasuredCluster, producer)
 	if err != nil {
+		return trial, err
+	}
+	if err = validateLiveIOProfileTopology(p.IOProfile, nodes, producer); err != nil {
 		return trial, err
 	}
 	target, err := nodes.generatorTarget(p.GeneratorTarget)
@@ -534,10 +589,13 @@ func prepareLiveDevnet(
 			}
 			config["metricsBindAddr"], config["metricsPort"] = host, number
 		}
-		if node.Name == "dingo" {
-			if err = configureLiveActions(p.Actions, artifact, config); err != nil {
-				return trial, err
-			}
+		if err = configureLiveActions(
+			p.Actions,
+			node.Name,
+			artifact,
+			config,
+		); err != nil {
+			return trial, err
 		}
 		if node.Pool != "" {
 			config["blockProducer"] = true
@@ -1036,18 +1094,22 @@ func (p liveDevnetBenchmark) valueWorkloadParameters(
 
 func configureLiveActions(
 	actions []devnet.NetworkAction,
+	node string,
 	artifact string,
 	config map[string]any,
 ) error {
 	var endpoint string
 	for _, action := range actions {
+		if action.Node != node {
+			continue
+		}
 		u, err := url.Parse(action.BarkURL)
 		if err != nil {
 			return err
 		}
 		ip := net.ParseIP(u.Hostname())
 		port, portErr := strconv.ParseUint(u.Port(), 10, 16)
-		if action.Node != "dingo" || u.Scheme != "http" || u.User != nil ||
+		if u.Scheme != "http" || u.User != nil ||
 			ip == nil || !ip.IsLoopback() || portErr != nil || port == 0 ||
 			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
 			(endpoint != "" && endpoint != u.Host) {
@@ -1392,6 +1454,34 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		return p, err
 	}
 	p.Termination = termination
+	if len(profile.NodeSettings) != 0 {
+		snapshotPolicy, err := profile.SnapshotPolicy()
+		if err != nil {
+			return p, err
+		}
+		switch snapshotPolicy.Mode {
+		case experiment.IOProfileSnapshotsScheduled:
+			resolved := liveReferenceSnapshotPolicy{
+				IntervalSlots: snapshotPolicy.IntervalSlots,
+				OffsetSlots:   snapshotPolicy.OffsetSlots,
+				Keep:          snapshotPolicy.Retention,
+			}
+			if p.ReferenceSnapshots != nil && *p.ReferenceSnapshots != resolved {
+				return p, errors.New(
+					"live reference snapshot policy differs from the IO profile",
+				)
+			}
+			p.ReferenceSnapshots = &resolved
+		case experiment.IOProfileSnapshotsDisabled:
+			if p.ReferenceSnapshots != nil {
+				return p, errors.New(
+					"disabled IO snapshot policy cannot configure reference writes",
+				)
+			}
+		default:
+			return p, errors.New("unsupported IO snapshot policy")
+		}
+	}
 	coefficient, ok := new(big.Rat).SetString(
 		profile.Genesis.ActiveSlotsCoefficient,
 	)

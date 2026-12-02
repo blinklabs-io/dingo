@@ -94,7 +94,7 @@ func TestLiveActionsConfigureOwnedLocalRuntimeAPIs(t *testing.T) {
 		},
 	}
 	config := map[string]any{}
-	require.NoError(t, configureLiveActions(actions, "/trial/run", config))
+	require.NoError(t, configureLiveActions(actions, "dingo", "/trial/run", config))
 	require.Equal(t, "127.0.0.1", config["barkHost"])
 	require.Equal(t, uint64(5199), config["barkPort"])
 	require.Equal(t, true, config["barkLifecycleEnabled"])
@@ -111,14 +111,13 @@ func TestLiveActionsConfigureOwnedLocalRuntimeAPIs(t *testing.T) {
 		func(a []devnet.NetworkAction) { a[0].BarkURL = "http://u@127.0.0.1:5199" },
 		func(a []devnet.NetworkAction) { a[0].SnapshotDirectory = "/outside" },
 		func(a []devnet.NetworkAction) { a[1].BarkURL = "http://127.0.0.1:5198" },
-		func(a []devnet.NetworkAction) { a[0].Node = "reference" },
 		func(a []devnet.NetworkAction) { a[0].Kind = "unknown" },
 	} {
 		copy := append([]devnet.NetworkAction(nil), actions...)
 		change(copy)
 		require.Error(
 			t,
-			configureLiveActions(copy, "/trial/run", map[string]any{}),
+			configureLiveActions(copy, "dingo", "/trial/run", map[string]any{}),
 		)
 	}
 }
@@ -644,6 +643,60 @@ func TestLiveMeasuredClusterDeclaresExactTopologyAndEligibility(t *testing.T) {
 	for _, name := range []string{"reference-verifier", "missing"} {
 		_, err := dingoNodes.generatorTarget(name)
 		require.Error(t, err)
+	}
+}
+
+func TestLiveVerifierStaysOutsideMeasuredPeerTopology(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		cluster  *liveMeasuredCluster
+		producer liveProducerProfile
+		want     map[string][]int
+	}{
+		{
+			name:     "solo dingo",
+			cluster:  &liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
+			producer: liveProducerProfile{Pools: 1, DingoPool: "pool1"},
+			want: map[string][]int{
+				"dingo":              {},
+				"reference-verifier": {5101},
+			},
+		},
+		{
+			name:     "homogeneous dingo",
+			cluster:  &liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
+			producer: liveProducerProfile{Pools: 1, DingoPool: "pool1"},
+			want: map[string][]int{
+				"dingo":              {5102},
+				"dingo-2":            {5101},
+				"reference-verifier": {5101},
+			},
+		},
+		{
+			name: "homogeneous reference",
+			cluster: &liveMeasuredCluster{
+				Implementation: "reference",
+				Nodes:          2,
+			},
+			producer: liveProducerProfile{Pools: 1, ReferencePool: "pool1"},
+			want: map[string][]int{
+				"reference":   {5102},
+				"reference-2": {5101},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			nodes, err := resolveLiveBenchmarkNodes(test.cluster, test.producer)
+			require.NoError(t, err)
+			for name, want := range test.want {
+				require.Equal(t, want, nodes.peerPorts(name), name)
+			}
+		})
 	}
 }
 

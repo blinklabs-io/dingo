@@ -24,10 +24,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"time"
 )
 
 const IOProfileSourceRevision = "a50e4069858cdd53c5dee0d56e3c443943c0390d"
@@ -62,6 +65,80 @@ type IOProfileNodeSettings struct {
 	RuntimeOptions                 []string `json:"runtime_options"`
 	TracingMode                    string   `json:"tracing_mode"`
 	SnapshotPolicy                 string   `json:"snapshot_policy"`
+	SnapshotIntervalSlots          uint64   `json:"snapshot_interval_slots,omitempty"`
+	SnapshotOffsetSlots            uint64   `json:"snapshot_offset_slots,omitempty"`
+	SnapshotRetention              uint64   `json:"snapshot_retention,omitempty"`
+}
+
+const (
+	IOProfileSnapshotsDisabled  = "disabled"
+	IOProfileSnapshotsScheduled = "scheduled"
+
+	ioDefaultSnapshotIntervalSeconds = uint64(4230)
+	ioDefaultSnapshotOffsetSlots     = uint64(1000)
+	ioDefaultSnapshotRetention       = uint64(2)
+)
+
+// IOProfileSnapshotPolicy is the effective chain-slot schedule shared by all
+// measured nodes. The pinned workbench converts its interval in seconds to
+// slots and starts the schedule at OffsetSlots.
+type IOProfileSnapshotPolicy struct {
+	Mode          string `json:"mode"`
+	IntervalSlots uint64 `json:"interval_slots,omitempty"`
+	OffsetSlots   uint64 `json:"offset_slots,omitempty"`
+	Retention     uint64 `json:"retention,omitempty"`
+}
+
+func (p IOProfileSnapshotPolicy) Validate() error {
+	switch p.Mode {
+	case IOProfileSnapshotsDisabled:
+		if p.IntervalSlots != 0 || p.OffsetSlots != 0 || p.Retention != 0 {
+			return errors.New("disabled IO snapshot policy has a schedule")
+		}
+	case IOProfileSnapshotsScheduled:
+		if p.IntervalSlots == 0 || p.Retention == 0 {
+			return errors.New(
+				"scheduled IO snapshot policy lacks an interval or retention",
+			)
+		}
+	default:
+		return errors.New("unknown IO snapshot policy")
+	}
+	return nil
+}
+
+// SnapshotPolicy resolves the single effective snapshot policy declared for
+// every measured node. A mixed policy cannot establish a matched comparison.
+func (p IOProfileResolution) SnapshotPolicy() (IOProfileSnapshotPolicy, error) {
+	var result IOProfileSnapshotPolicy
+	first := true
+	for name, settings := range p.NodeSettings {
+		policy := settings.snapshotPolicy()
+		if err := policy.Validate(); err != nil {
+			return result, fmt.Errorf("IO profile settings for %s: %w", name, err)
+		}
+		if first {
+			result = policy
+			first = false
+			continue
+		}
+		if result != policy {
+			return result, errors.New("measured nodes disagree on IO snapshot policy")
+		}
+	}
+	if first {
+		return result, errors.New("IO profile lacks measured-node snapshot policy")
+	}
+	return result, nil
+}
+
+func (s IOProfileNodeSettings) snapshotPolicy() IOProfileSnapshotPolicy {
+	return IOProfileSnapshotPolicy{
+		Mode:          s.SnapshotPolicy,
+		IntervalSlots: s.SnapshotIntervalSlots,
+		OffsetSlots:   s.SnapshotOffsetSlots,
+		Retention:     s.SnapshotRetention,
+	}
 }
 
 // IOProfileGenesis retains the effective genesis geometry and state-population
@@ -103,6 +180,86 @@ type IOProfilePlutus struct {
 	FeeLovelace           uint64          `json:"fee_lovelace"`
 }
 
+// IOProfileTopology retains the resolved workbench composition that determines
+// the measured node, pool and network shape. Locations preserve registry order.
+type IOProfileTopology struct {
+	Locations         []string `json:"locations"`
+	Kind              string   `json:"kind"`
+	Hosts             uint64   `json:"hosts"`
+	BFTHosts          uint64   `json:"bft_hosts"`
+	PoolHosts         uint64   `json:"pool_hosts"`
+	SingularHosts     uint64   `json:"singular_hosts"`
+	DenseHosts        uint64   `json:"dense_hosts"`
+	DensePoolDensity  uint64   `json:"dense_pool_density"`
+	Pools             uint64   `json:"pools"`
+	SingularPools     uint64   `json:"singular_pools"`
+	DensePools        uint64   `json:"dense_pools"`
+	WithProxy         bool     `json:"with_proxy"`
+	WithExplorer      bool     `json:"with_explorer"`
+	WithChainDBServer bool     `json:"with_chaindb_server"`
+}
+
+// Validate rejects composition values that cannot describe the pinned node
+// specification rules.
+func (t IOProfileTopology) Validate() error {
+	if len(t.Locations) == 0 {
+		return errors.New("IO profile topology lacks locations")
+	}
+	if slices.Contains(t.Locations, "") {
+		return errors.New("IO profile topology contains an empty location")
+	}
+	switch t.Kind {
+	case "line", "uni-circle", "torus", "torus-dense":
+	default:
+		return errors.New("IO profile topology has an unknown network shape")
+	}
+	extraHosts := uint64(0)
+	if t.WithProxy {
+		extraHosts++
+	}
+	if t.WithChainDBServer {
+		extraHosts++
+	}
+	if t.Hosts == 0 || t.DensePoolDensity == 0 ||
+		t.Hosts > math.MaxUint64-extraHosts ||
+		t.BFTHosts > math.MaxUint64-t.PoolHosts ||
+		t.Hosts != t.BFTHosts+t.PoolHosts ||
+		t.SingularHosts > math.MaxUint64-t.DenseHosts ||
+		t.PoolHosts != t.SingularHosts+t.DenseHosts ||
+		t.SingularPools > math.MaxUint64-t.DensePools ||
+		t.Pools != t.SingularPools+t.DensePools ||
+		t.SingularPools != t.SingularHosts ||
+		t.DenseHosts > math.MaxUint64/t.DensePoolDensity ||
+		t.DensePools != t.DenseHosts*t.DensePoolDensity {
+		return errors.New("IO profile topology has inconsistent host or pool counts")
+	}
+	return nil
+}
+
+func (t IOProfileTopology) equal(other IOProfileTopology) bool {
+	return slices.Equal(t.Locations, other.Locations) &&
+		t.Kind == other.Kind && t.Hosts == other.Hosts &&
+		t.BFTHosts == other.BFTHosts && t.PoolHosts == other.PoolHosts &&
+		t.SingularHosts == other.SingularHosts &&
+		t.DenseHosts == other.DenseHosts &&
+		t.DensePoolDensity == other.DensePoolDensity &&
+		t.Pools == other.Pools && t.SingularPools == other.SingularPools &&
+		t.DensePools == other.DensePools && t.WithProxy == other.WithProxy &&
+		t.WithExplorer == other.WithExplorer &&
+		t.WithChainDBServer == other.WithChainDBServer
+}
+
+func (t IOProfileTopology) measuredNodes() uint64 {
+	result := t.Hosts
+	if t.WithProxy {
+		result++
+	}
+	if t.WithChainDBServer {
+		result++
+	}
+	return result
+}
+
 // IOProfileResolution binds a measured trial to one resolved profile from the
 // pinned reference registry. It does not infer applicability from profile
 // names or replace artifacts with preparer defaults.
@@ -113,6 +270,7 @@ type IOProfileResolution struct {
 	PopulationIdentity string                           `json:"population_identity"`
 	MeasurementNS      int64                            `json:"measurement_ns"`
 	Genesis            IOProfileGenesis                 `json:"genesis"`
+	Topology           IOProfileTopology                `json:"topology"`
 	Lifecycle          IOProfileLifecycle               `json:"lifecycle"`
 	Plutus             *IOProfilePlutus                 `json:"plutus,omitempty"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
@@ -182,8 +340,16 @@ func (p IOProfileResolution) Validate(
 	if err := p.validateResolved(p.Inputs["resolved-profile"]); err != nil {
 		return err
 	}
+	if uint64(len(eligibleNodes)) != p.Topology.measuredNodes() {
+		return errors.New(
+			"measured node count differs from the resolved IO profile topology",
+		)
+	}
 	wanted := make(map[string]bool, len(eligibleNodes))
 	for _, name := range eligibleNodes {
+		if wanted[name] {
+			return fmt.Errorf("IO profile repeats measured node %s", name)
+		}
 		wanted[name] = true
 		settings, ok := p.NodeSettings[name]
 		if !ok {
@@ -208,7 +374,23 @@ func (p IOProfileResolution) Validate(
 }
 
 type ioResolvedProfile struct {
-	Name    string `json:"name"`
+	Name        string `json:"name"`
+	Composition struct {
+		Locations         []string    `json:"locations"`
+		BFTHosts          json.Number `json:"n_bft_hosts"`
+		SingularHosts     json.Number `json:"n_singular_hosts"`
+		DenseHosts        json.Number `json:"n_dense_hosts"`
+		DensePoolDensity  json.Number `json:"dense_pool_density"`
+		WithProxy         bool        `json:"with_proxy"`
+		WithExplorer      bool        `json:"with_explorer"`
+		Kind              string      `json:"topology"`
+		WithChainDBServer *bool       `json:"with_chaindb_server"`
+		Hosts             json.Number `json:"n_hosts"`
+		Pools             json.Number `json:"n_pools"`
+		SingularPools     json.Number `json:"n_singular_pools"`
+		DensePools        json.Number `json:"n_dense_pools"`
+		PoolHosts         json.Number `json:"n_pool_hosts"`
+	} `json:"composition"`
 	Genesis struct {
 		SlotDuration      json.Number `json:"slot_duration"`
 		EpochLength       json.Number `json:"epoch_length"`
@@ -234,6 +416,8 @@ type ioResolvedProfile struct {
 	Node struct {
 		ShutdownOnSlotSynced  *json.Number `json:"shutdown_on_slot_synced"`
 		ShutdownOnBlockSynced *json.Number `json:"shutdown_on_block_synced"`
+		SnapshotInterval      *json.Number `json:"snapshot_interval_override"`
+		SnapshotOffset        *json.Number `json:"slot_offset_override"`
 	} `json:"node"`
 	Derived struct {
 		StakeDelegators   json.Number  `json:"delegators_effective"`
@@ -282,6 +466,15 @@ func (p IOProfileResolution) validateResolved(
 			"declared IO genesis geometry differs from the resolved profile",
 		)
 	}
+	wantTopology, err := resolved.topology()
+	if err != nil {
+		return err
+	}
+	if !p.Topology.equal(wantTopology) {
+		return errors.New(
+			"declared IO topology differs from the resolved profile",
+		)
+	}
 	wantLifecycle, err := resolved.lifecycle()
 	if err != nil {
 		return err
@@ -290,6 +483,18 @@ func (p IOProfileResolution) validateResolved(
 		return errors.New(
 			"declared IO lifecycle differs from the resolved profile",
 		)
+	}
+	wantSnapshots, err := resolved.snapshotPolicy(p.Genesis.SlotDurationNS)
+	if err != nil {
+		return err
+	}
+	for name, settings := range p.NodeSettings {
+		if settings.snapshotPolicy() != wantSnapshots {
+			return fmt.Errorf(
+				"IO profile settings for %s differ from the resolved snapshot policy",
+				name,
+			)
+		}
 	}
 	wantPlutus, err := resolved.plutusWorkload()
 	if err != nil {
@@ -306,6 +511,92 @@ func (p IOProfileResolution) validateResolved(
 		)
 	}
 	return nil
+}
+
+func (p ioResolvedProfile) topology() (IOProfileTopology, error) {
+	composition := p.Composition
+	result := IOProfileTopology{
+		Locations:    slices.Clone(composition.Locations),
+		Kind:         composition.Kind,
+		WithProxy:    composition.WithProxy,
+		WithExplorer: composition.WithExplorer,
+		WithChainDBServer: composition.WithChainDBServer != nil &&
+			*composition.WithChainDBServer,
+	}
+	values := []struct {
+		name   string
+		raw    json.Number
+		target *uint64
+	}{
+		{"topology hosts", composition.Hosts, &result.Hosts},
+		{"topology BFT hosts", composition.BFTHosts, &result.BFTHosts},
+		{"topology pool hosts", composition.PoolHosts, &result.PoolHosts},
+		{"topology singular hosts", composition.SingularHosts, &result.SingularHosts},
+		{"topology dense hosts", composition.DenseHosts, &result.DenseHosts},
+		{"topology dense pool density", composition.DensePoolDensity, &result.DensePoolDensity},
+		{"topology pools", composition.Pools, &result.Pools},
+		{"topology singular pools", composition.SingularPools, &result.SingularPools},
+		{"topology dense pools", composition.DensePools, &result.DensePools},
+	}
+	for _, value := range values {
+		parsed, err := ioUint64(value.name, value.raw)
+		if err != nil {
+			return result, err
+		}
+		*value.target = parsed
+	}
+	if err := result.Validate(); err != nil {
+		return result, fmt.Errorf("resolved %w", err)
+	}
+	return result, nil
+}
+
+func (p ioResolvedProfile) snapshotPolicy(
+	slotDurationNS int64,
+) (IOProfileSnapshotPolicy, error) {
+	if slotDurationNS <= 0 {
+		return IOProfileSnapshotPolicy{}, errors.New(
+			"resolved IO snapshot policy has an invalid slot duration",
+		)
+	}
+	intervalSeconds := ioDefaultSnapshotIntervalSeconds
+	if p.Node.SnapshotInterval != nil {
+		value, err := ioUint64("snapshot interval", *p.Node.SnapshotInterval)
+		if err != nil {
+			return IOProfileSnapshotPolicy{}, err
+		}
+		intervalSeconds = value
+	}
+	offset := ioDefaultSnapshotOffsetSlots
+	if p.Node.SnapshotOffset != nil {
+		value, err := ioUint64("snapshot offset", *p.Node.SnapshotOffset)
+		if err != nil {
+			return IOProfileSnapshotPolicy{}, err
+		}
+		offset = value
+	}
+	if intervalSeconds == 0 {
+		return IOProfileSnapshotPolicy{Mode: IOProfileSnapshotsDisabled}, nil
+	}
+	// The pinned workbench rounds intervalSeconds / slotDurationSeconds to
+	// the nearest slot by adding one half before flooring.
+	numerator := new(big.Int).SetUint64(intervalSeconds)
+	numerator.Mul(numerator, big.NewInt(int64(time.Second)))
+	numerator.Mul(numerator, big.NewInt(2))
+	numerator.Add(numerator, big.NewInt(slotDurationNS))
+	denominator := new(big.Int).Mul(big.NewInt(slotDurationNS), big.NewInt(2))
+	interval := new(big.Int).Quo(numerator, denominator)
+	if !interval.IsUint64() || interval.Sign() <= 0 {
+		return IOProfileSnapshotPolicy{}, errors.New(
+			"resolved IO snapshot interval cannot be represented in slots",
+		)
+	}
+	return IOProfileSnapshotPolicy{
+		Mode:          IOProfileSnapshotsScheduled,
+		IntervalSlots: interval.Uint64(),
+		OffsetSlots:   offset,
+		Retention:     ioDefaultSnapshotRetention,
+	}, nil
 }
 
 func (p ioResolvedProfile) plutusWorkload() (*IOProfilePlutus, error) {
@@ -578,8 +869,8 @@ func (s IOProfileNodeSettings) validate() error {
 	if s.TransactionSubmissionStartupNS == nil ||
 		*s.TransactionSubmissionStartupNS < 0 ||
 		s.StorageBackend == "" || s.RuntimeOptions == nil ||
-		s.TracingMode == "" || s.SnapshotPolicy == "" {
+		s.TracingMode == "" {
 		return errors.New("incomplete effective node settings")
 	}
-	return nil
+	return s.snapshotPolicy().Validate()
 }

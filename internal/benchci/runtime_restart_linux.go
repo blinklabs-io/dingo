@@ -27,16 +27,18 @@ import (
 )
 
 type runtimeAction struct {
-	ID                string `json:"id"`
-	Node              string `json:"node"`
-	Kind              string `json:"kind"`
-	AtNS              int64  `json:"at_ns"`
-	TimeoutNS         int64  `json:"timeout_ns"`
-	MaximumLatenessNS int64  `json:"maximum_lateness_ns"`
-	BarkURL           string `json:"bark_url"`
-	MinimumMempool    uint32 `json:"minimum_mempool"`
-	SnapshotDirectory string `json:"snapshot_directory,omitempty"`
-	SnapshotFrom      string `json:"snapshot_from,omitempty"`
+	ID                string  `json:"id"`
+	Node              string  `json:"node"`
+	Kind              string  `json:"kind"`
+	AtNS              int64   `json:"at_ns"`
+	AtSlot            *uint64 `json:"at_slot,omitempty"`
+	EverySlots        uint64  `json:"every_slots,omitempty"`
+	TimeoutNS         int64   `json:"timeout_ns"`
+	MaximumLatenessNS int64   `json:"maximum_lateness_ns"`
+	BarkURL           string  `json:"bark_url"`
+	MinimumMempool    uint32  `json:"minimum_mempool"`
+	SnapshotDirectory string  `json:"snapshot_directory,omitempty"`
+	SnapshotFrom      string  `json:"snapshot_from,omitempty"`
 }
 
 // GoRuntimeRestart bounds a verified planned re-exec of the same kernel process.

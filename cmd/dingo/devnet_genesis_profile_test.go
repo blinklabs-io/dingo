@@ -183,6 +183,112 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	)
 }
 
+func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
+	t.Parallel()
+	solo := experiment.IOProfileTopology{
+		Locations:        []string{"loopback"},
+		Kind:             "uni-circle",
+		Hosts:            1,
+		PoolHosts:        1,
+		SingularHosts:    1,
+		DensePoolDensity: 1,
+		Pools:            1,
+		SingularPools:    1,
+	}
+	for _, implementation := range []string{"dingo", "reference"} {
+		producer, err := liveProducerConfiguration(implementation)
+		require.NoError(t, err)
+		nodes, err := resolveLiveBenchmarkNodes(
+			&liveMeasuredCluster{Implementation: implementation, Nodes: 1},
+			producer,
+		)
+		require.NoError(t, err)
+		require.NoError(t, validateLiveIOProfileTopology(
+			&experiment.IOProfileResolution{Topology: solo},
+			nodes,
+			producer,
+		))
+	}
+
+	tests := []struct {
+		name     string
+		topology experiment.IOProfileTopology
+		cluster  liveMeasuredCluster
+	}{
+		{
+			name: "distributed pools",
+			topology: experiment.IOProfileTopology{
+				Locations:        []string{"loopback"},
+				Kind:             "uni-circle",
+				Hosts:            2,
+				PoolHosts:        2,
+				SingularHosts:    2,
+				DensePoolDensity: 1,
+				Pools:            2,
+				SingularPools:    2,
+			},
+			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
+		},
+		{
+			name: "dense pools",
+			topology: experiment.IOProfileTopology{
+				Locations:        []string{"loopback"},
+				Kind:             "uni-circle",
+				Hosts:            1,
+				PoolHosts:        1,
+				DenseHosts:       1,
+				DensePoolDensity: 10,
+				Pools:            10,
+				DensePools:       10,
+			},
+			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
+		},
+		{
+			name: "remote region",
+			topology: func() experiment.IOProfileTopology {
+				result := solo
+				result.Locations = []string{"eu-central-1"}
+				return result
+			}(),
+			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
+		},
+		{
+			name: "different network shape",
+			topology: func() experiment.IOProfileTopology {
+				result := solo
+				result.Kind = "torus"
+				return result
+			}(),
+			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
+		},
+	}
+	producer, err := liveProducerConfiguration("dingo")
+	require.NoError(t, err)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			nodes, err := resolveLiveBenchmarkNodes(&test.cluster, producer)
+			require.NoError(t, err)
+			err = validateLiveIOProfileTopology(
+				&experiment.IOProfileResolution{Topology: test.topology},
+				nodes,
+				producer,
+			)
+			require.ErrorContains(t, err, "cannot reproduce")
+		})
+	}
+	nodes, err := resolveLiveBenchmarkNodes(
+		&liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
+		producer,
+	)
+	require.NoError(t, err)
+	require.ErrorContains(t, validateLiveIOProfileTopology(
+		&experiment.IOProfileResolution{Topology: solo},
+		nodes,
+		producer,
+	), "measured cluster differs")
+}
+
 func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
@@ -210,6 +316,37 @@ func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 		_, err := plan.applyIOProfile()
 		require.Error(t, err)
 	}
+}
+
+func TestLiveIOProfileBindsReferenceSnapshotSchedule(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: int64(time.Second), EpochLength: 600,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			StakeDelegators: 1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs: 1, GeneratorDurationNS: int64(time.Minute),
+		},
+		NodeSettings: map[string]experiment.IOProfileNodeSettings{
+			"dingo": {
+				SnapshotPolicy:        experiment.IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots: 4230,
+				SnapshotOffsetSlots:   1000,
+				SnapshotRetention:     2,
+			},
+		},
+	}
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.Equal(t, &liveReferenceSnapshotPolicy{
+		IntervalSlots: 4230, OffsetSlots: 1000, Keep: 2,
+	}, plan.ReferenceSnapshots)
+
+	plan.ReferenceSnapshots.IntervalSlots++
+	_, err = plan.applyIOProfile()
+	require.ErrorContains(t, err, "differs from the IO profile")
 }
 
 func TestLiveIOProfileResolvesSelectedChainTermination(t *testing.T) {

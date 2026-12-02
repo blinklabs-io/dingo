@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -29,7 +30,22 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "resolved-profile.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{
-		"name":"fast",
+		"name":"fast-solo",
+		"composition":{
+			"locations":["loopback"],
+			"n_bft_hosts":0,
+			"n_singular_hosts":1,
+			"n_dense_hosts":0,
+			"dense_pool_density":1,
+			"with_proxy":false,
+			"with_explorer":false,
+			"topology":"uni-circle",
+			"n_hosts":1,
+			"n_pools":1,
+			"n_singular_pools":1,
+			"n_dense_pools":0,
+			"n_pool_hosts":1
+		},
 		"genesis":{
 			"slot_duration":1,
 			"epoch_length":600,
@@ -66,7 +82,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	shutdownTime := int64(60_000_000_000)
 	return IOProfileResolution{
 		SourceRevision:     IOProfileSourceRevision,
-		Name:               "fast",
+		Name:               "fast-solo",
 		Family:             "profilesEmpty",
 		PopulationIdentity: IOProfilePopulationDefined,
 		MeasurementNS:      60_000_000_000,
@@ -79,6 +95,16 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			StakeDelegators:        1_000_000,
 			DReps:                  1_000,
 			FutureOffsetNS:         100_250_000_000,
+		},
+		Topology: IOProfileTopology{
+			Locations:        []string{"loopback"},
+			Kind:             "uni-circle",
+			Hosts:            1,
+			PoolHosts:        1,
+			SingularHosts:    1,
+			DensePoolDensity: 1,
+			Pools:            1,
+			SingularPools:    1,
 		},
 		Lifecycle: IOProfileLifecycle{
 			GeneratorEpochs:      3,
@@ -97,10 +123,58 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 				StorageBackend:                 "immutable-db",
 				RuntimeOptions:                 []string{},
 				TracingMode:                    "structured",
-				SnapshotPolicy:                 "disabled",
+				SnapshotPolicy:                 IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots:          4230,
+				SnapshotOffsetSlots:            1000,
+				SnapshotRetention:              2,
 			},
 		},
 	}, map[string]string{path: digest}
+}
+
+func TestIOProfileResolutionPinsResolvedTopology(t *testing.T) {
+	profile, declared := ioProfileFixture(t)
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	changes := map[string]func(*IOProfileTopology){
+		"location": func(topology *IOProfileTopology) {
+			topology.Locations[0] = "eu-central-1"
+		},
+		"shape": func(topology *IOProfileTopology) {
+			topology.Kind = "torus"
+		},
+		"host count": func(topology *IOProfileTopology) {
+			topology.Hosts++
+		},
+		"pool host count": func(topology *IOProfileTopology) {
+			topology.PoolHosts++
+		},
+		"pool count": func(topology *IOProfileTopology) {
+			topology.Pools++
+		},
+		"proxy": func(topology *IOProfileTopology) {
+			topology.WithProxy = true
+		},
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			changed := profile
+			changed.Topology.Locations = append(
+				[]string(nil),
+				profile.Topology.Locations...,
+			)
+			change(&changed.Topology)
+			require.ErrorContains(t, changed.Validate(
+				changed.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "topology differs from the resolved profile")
+		})
+	}
 }
 
 func TestIOProfileResolutionRequiresCompletePinnedInputsAndSettings(
@@ -112,7 +186,11 @@ func TestIOProfileResolutionRequiresCompletePinnedInputsAndSettings(
 		[]string{"node-0"},
 		declared,
 	))
-
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0", "node-1"},
+		declared,
+	), "measured node count differs")
 	delete(profile.Inputs, "filters")
 	require.ErrorContains(t, profile.Validate(
 		profile.MeasurementNS,
@@ -177,6 +255,50 @@ func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(
 	), "must be an artifact")
 }
 
+func TestIOProfileResolutionBindsWorkBenchSnapshotSchedule(t *testing.T) {
+	profile, declared := ioProfileFixture(t)
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	settings := profile.NodeSettings["node-0"]
+	settings.SnapshotIntervalSlots++
+	profile.NodeSettings["node-0"] = settings
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "resolved snapshot policy")
+}
+
+func TestResolvedSnapshotPolicyRoundsWorkbenchSecondsToSlots(t *testing.T) {
+	t.Parallel()
+	interval := json.Number("2")
+	offset := json.Number("0")
+	resolved := ioResolvedProfile{}
+	resolved.Node.SnapshotInterval = &interval
+	resolved.Node.SnapshotOffset = &offset
+	policy, err := resolved.snapshotPolicy(750_000_000)
+	require.NoError(t, err)
+	require.Equal(t, IOProfileSnapshotPolicy{
+		Mode: IOProfileSnapshotsScheduled, IntervalSlots: 3, Retention: 2,
+	}, policy)
+}
+
+func TestResolvedSnapshotPolicyPreservesDisabledInterval(t *testing.T) {
+	t.Parallel()
+	interval := json.Number("0")
+	resolved := ioResolvedProfile{}
+	resolved.Node.SnapshotInterval = &interval
+	policy, err := resolved.snapshotPolicy(int64(time.Second))
+	require.NoError(t, err)
+	require.Equal(t, IOProfileSnapshotPolicy{
+		Mode: IOProfileSnapshotsDisabled,
+	}, policy)
+}
+
 func TestIOProfileResolutionMatchesMeasuredPopulationAndDuration(t *testing.T) {
 	profile, declared := ioProfileFixture(t)
 	require.ErrorContains(t, profile.Validate(
@@ -195,7 +317,14 @@ func TestIOProfileResolutionMatchesMeasuredPopulationAndDuration(t *testing.T) {
 		profile.MeasurementNS,
 		[]string{"node-0", "node-1"},
 		declared,
-	), "lacks effective settings for node-1")
+	), "measured node count differs")
+	delete(profile.NodeSettings, "node-0")
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "lacks effective settings for node-0")
+	profile, declared = ioProfileFixture(t)
 
 	profile.SourceRevision = "main"
 	require.ErrorContains(t, profile.Validate(
@@ -346,6 +475,18 @@ func TestIOProfileResolutionRejectsMalformedResolvedProfile(t *testing.T) {
 		},
 		"negative cooldown": func(profile map[string]any) {
 			profile["generator"].(map[string]any)["init_cooldown"] = -1
+		},
+		"negative topology hosts": func(profile map[string]any) {
+			profile["composition"].(map[string]any)["n_hosts"] = -1
+		},
+		"inconsistent topology pools": func(profile map[string]any) {
+			profile["composition"].(map[string]any)["n_pools"] = 2
+		},
+		"unknown topology shape": func(profile map[string]any) {
+			profile["composition"].(map[string]any)["topology"] = "mesh"
+		},
+		"empty topology location": func(profile map[string]any) {
+			profile["composition"].(map[string]any)["locations"] = []any{""}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

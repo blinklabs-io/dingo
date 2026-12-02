@@ -112,6 +112,7 @@ type ResourceRecording struct {
 	ClusterPublicationDistributions    []ClusterPublicationDistribution `json:"cluster_publication_distributions"`
 	ClusterPublications                []ClusterPublicationPropagation  `json:"cluster_publications"`
 	IOChainFilters                     *IOChainFilterAnalysis           `json:"io_chain_filters,omitempty"`
+	IOSnapshotSchedule                 *IOSnapshotScheduleEvidence      `json:"io_snapshot_schedule,omitempty"`
 	Plan                               json.RawMessage                  `json:"plan"`
 	Window                             MeasurementWindow                `json:"window"`
 	UTCWindow                          UTCWindow                        `json:"utc_window"`
@@ -210,8 +211,12 @@ func validateResourceTermination(
 	if err := plan.Termination.Validate(); err != nil {
 		return err
 	}
-	if plan.IOProfile == nil || len(plan.Actions) != 0 ||
-		plan.Peer != nil || observed == nil ||
+	compatibleActions := true
+	for _, action := range plan.Actions {
+		compatibleActions = compatibleActions && action.Kind == "snapshot" &&
+			action.AtSlot != nil && action.EverySlots > 0
+	}
+	if plan.IOProfile == nil || !compatibleActions || plan.Peer != nil || observed == nil ||
 		windowNS > plan.MeasurementNS {
 		return errors.New(
 			"selected-chain termination lacks a bounded compatible measurement window",
@@ -363,6 +368,8 @@ type resourceNodeCapture struct {
 	goRuntimeSamples  []experiment.GoRuntimeSample
 	runtimeActions    []runtimeAction
 	runtimeActionRows []experiment.Record
+	referenceRows     map[uint64]experiment.Record
+	snapshotRows      []experiment.Record
 }
 
 type resourceAnchor struct {
@@ -521,7 +528,8 @@ func readResourceRecording(
 							Eligible:       n.Eligible,
 							Implementation: implementation,
 						},
-						finalized: make(map[string]bool),
+						finalized:     make(map[string]bool),
+						referenceRows: make(map[uint64]experiment.Record),
 					}
 					for _, action := range plan.Actions {
 						if action.Node == n.Process.Name {
@@ -695,6 +703,15 @@ func readResourceRecording(
 					(node.plan.GoRuntimeSampling != nil || node.plan.MempoolSampling != nil) {
 					node.runtimeActionRows = append(node.runtimeActionRows, row)
 				}
+			case "snapshot.verified":
+				node := nodes[row.Source]
+				if node == nil || row.Session != 0 ||
+					!node.plan.Endpoint.IsDingo {
+					return errors.New(
+						"snapshot verification lacks its declared Dingo",
+					)
+				}
+				node.snapshotRows = append(node.snapshotRows, row)
 			case "go_runtime.sampler.start",
 				"go_runtime.sample",
 				"go_runtime.sampler.final":
@@ -760,6 +777,12 @@ func readResourceRecording(
 						return err
 					}
 					if observation != nil {
+						if _, exists := node.referenceRows[observation.Sequence]; exists {
+							return errors.New(
+								"reference observation has duplicate source sequence",
+							)
+						}
+						node.referenceRows[observation.Sequence] = row
 						node.result.Reference = append(
 							node.result.Reference,
 							*observation,
@@ -1471,6 +1494,16 @@ func readResourceRecording(
 		return nil, fmt.Errorf("IO chain-filter analysis: %w", err)
 	}
 	result.IOChainFilters = ioFilters
+	snapshotSchedule, err := reduceIOSnapshotSchedule(
+		plan,
+		resolvedIOProfile,
+		&result,
+		nodes,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("IO snapshot schedule: %w", err)
+	}
+	result.IOSnapshotSchedule = snapshotSchedule
 	if err := populateIOTransactionProjections(&result); err != nil {
 		return nil, fmt.Errorf("IO transaction projection: %w", err)
 	}

@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -48,27 +49,44 @@ import (
 // MinimumMempool is checked through the actual daemon's NtC snapshot, never
 // inferred from generator throughput. A zero explicitly allows an idle action.
 type NetworkAction struct {
-	ID                string `json:"id"`
-	Node              string `json:"node"`
-	Kind              string `json:"kind"`
-	AtNS              int64  `json:"at_ns"`
-	TimeoutNS         int64  `json:"timeout_ns"`
-	MaximumLatenessNS int64  `json:"maximum_lateness_ns"`
-	BarkURL           string `json:"bark_url"`
-	MinimumMempool    uint32 `json:"minimum_mempool"`
-	SnapshotDirectory string `json:"snapshot_directory,omitempty"`
-	SnapshotFrom      string `json:"snapshot_from,omitempty"`
+	ID                string  `json:"id"`
+	Node              string  `json:"node"`
+	Kind              string  `json:"kind"`
+	AtNS              int64   `json:"at_ns"`
+	AtSlot            *uint64 `json:"at_slot,omitempty"`
+	EverySlots        uint64  `json:"every_slots,omitempty"`
+	TimeoutNS         int64   `json:"timeout_ns"`
+	MaximumLatenessNS int64   `json:"maximum_lateness_ns"`
+	BarkURL           string  `json:"bark_url"`
+	MinimumMempool    uint32  `json:"minimum_mempool"`
+	SnapshotDirectory string  `json:"snapshot_directory,omitempty"`
+	SnapshotFrom      string  `json:"snapshot_from,omitempty"`
 }
 
 func (p NetworkExperiment) validateActions() error {
 	seen := make(map[string]NetworkAction)
 	var previous int64 = -1
+	hasFixed, hasSlotSchedule := false, false
 	for _, a := range p.Actions {
-		if a.ID == "" || strings.ContainsAny(a.ID, "/\\\x00") || a.AtNS < 0 ||
-			a.AtNS <= previous ||
-			a.TimeoutNS <= 0 ||
-			a.MaximumLatenessNS <= 0 ||
-			a.AtNS >= p.MeasurementNS ||
+		slotSchedule := a.AtSlot != nil || a.EverySlots != 0
+		hasSlotSchedule = hasSlotSchedule || slotSchedule
+		hasFixed = hasFixed || !slotSchedule
+		if a.ID == "" || strings.ContainsAny(a.ID, "/\\\x00") ||
+			a.TimeoutNS <= 0 {
+			return errors.New(
+				"incomplete, unordered or out-of-window lifecycle action",
+			)
+		}
+		if slotSchedule {
+			if a.Kind != "snapshot" || a.AtSlot == nil || a.EverySlots == 0 ||
+				a.AtNS != 0 || a.MaximumLatenessNS != 0 ||
+				a.TimeoutNS > p.MeasurementNS || p.IOProfile == nil {
+				return errors.New(
+					"chain-slot scheduling requires a periodic snapshot action",
+				)
+			}
+		} else if a.AtNS < 0 || a.AtNS <= previous ||
+			a.MaximumLatenessNS <= 0 || a.AtNS >= p.MeasurementNS ||
 			a.TimeoutNS > p.MeasurementNS-a.AtNS {
 			return errors.New(
 				"incomplete, unordered or out-of-window lifecycle action",
@@ -139,7 +157,7 @@ func (p NetworkExperiment) validateActions() error {
 		case "restore":
 			source, ok := seen[a.SnapshotFrom]
 			if !ok || source.Kind != "snapshot" || source.Node != a.Node ||
-				source.BarkURL != a.BarkURL ||
+				source.BarkURL != a.BarkURL || source.EverySlots != 0 ||
 				a.SnapshotDirectory != "" {
 				return errors.New(
 					"restore requires an earlier verified snapshot of the same managed node",
@@ -159,7 +177,55 @@ func (p NetworkExperiment) validateActions() error {
 			)
 		}
 		seen[a.ID] = a
-		previous = a.AtNS
+		if !slotSchedule {
+			previous = a.AtNS
+		}
+	}
+	if hasFixed && hasSlotSchedule {
+		return errors.New(
+			"fixed lifecycle actions cannot overlap chain-slot snapshot schedules",
+		)
+	}
+	return p.validateProfileSnapshotActions()
+}
+
+func (p NetworkExperiment) validateProfileSnapshotActions() error {
+	if p.IOProfile == nil {
+		return nil
+	}
+	policy, err := p.IOProfile.SnapshotPolicy()
+	if err != nil {
+		return err
+	}
+	requireSchedule := policy.Mode == experiment.IOProfileSnapshotsScheduled
+	for _, node := range p.Nodes {
+		if !node.Eligible || !node.Endpoint.IsDingo {
+			continue
+		}
+		matched := 0
+		for _, action := range p.Actions {
+			if action.Node != node.Process.Name || action.Kind != "snapshot" {
+				continue
+			}
+			if policy.Mode != experiment.IOProfileSnapshotsScheduled ||
+				action.AtSlot == nil || *action.AtSlot != policy.OffsetSlots ||
+				action.EverySlots != policy.IntervalSlots {
+				return errors.New(
+					"dingo snapshot action differs from the resolved IO chain-slot policy",
+				)
+			}
+			matched++
+		}
+		if requireSchedule && matched != 1 {
+			return errors.New(
+				"dingo node lacks its resolved IO chain-slot snapshot schedule",
+			)
+		}
+		if !requireSchedule && matched != 0 {
+			return errors.New(
+				"IO snapshot schedule cannot fire inside the measured slot window",
+			)
+		}
 	}
 	return nil
 }
@@ -177,28 +243,130 @@ type networkActions struct {
 	native    map[string]*experiment.NativeCapture
 	bodies    *BodyCollector
 	snapshots map[string]actionSnapshot
+	retained  map[string][]string
 	peerDone  <-chan error
+	selected  *ChainGroup
+	mu        sync.Mutex
 }
 
 func (r *networkActions) run(ctx context.Context, start time.Time) error {
 	r.snapshots = make(map[string]actionSnapshot)
-	for _, a := range r.plan.Actions {
-		scheduled := start.Add(time.Duration(a.AtNS))
-		if err := waitExperimentTime(ctx, scheduled); err != nil {
+	r.retained = make(map[string][]string)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	results := make(chan error, len(r.plan.Actions))
+	schedules := 0
+	fixed := make([]NetworkAction, 0, len(r.plan.Actions))
+	for _, action := range r.plan.Actions {
+		if action.EverySlots == 0 {
+			fixed = append(fixed, action)
+			continue
+		}
+		schedules++
+		go func() {
+			err := r.runSlotSchedule(ctx, action)
+			if err != nil {
+				cancel(err)
+			}
+			results <- err
+		}()
+	}
+	var fixedErr error
+	for _, a := range fixed {
+		if fixedErr = r.runFixedAction(ctx, start, a); fixedErr != nil {
+			cancel(fixedErr)
+			break
+		}
+	}
+	for range schedules {
+		fixedErr = errors.Join(fixedErr, <-results)
+	}
+	return fixedErr
+}
+
+func (r *networkActions) runFixedAction(
+	ctx context.Context,
+	start time.Time,
+	a NetworkAction,
+) error {
+	scheduled := start.Add(time.Duration(a.AtNS))
+	if err := waitExperimentTime(ctx, scheduled); err != nil {
+		return err
+	}
+	began := time.Now()
+	if err := r.journal.Append(a.Node, 0, "action.start", began, map[string]any{"action": a, "scheduled": scheduled.UTC(), "lateness_ns": began.Sub(scheduled).Nanoseconds()}); err != nil {
+		return err
+	}
+	deadline := began.Add(time.Duration(a.TimeoutNS))
+	if end := start.Add(time.Duration(r.plan.MeasurementNS)); end.Before(
+		deadline,
+	) {
+		deadline = end
+	}
+	actionCtx, cancel := context.WithDeadline(ctx, deadline)
+	err := r.execute(actionCtx, a, began.Sub(scheduled), nil)
+	cancel()
+	ended := time.Now()
+	text := ""
+	if err != nil {
+		text = err.Error()
+	}
+	writeErr := r.journal.Append(
+		a.Node,
+		0,
+		"action.end",
+		ended,
+		map[string]any{
+			"id":          a.ID,
+			"duration_ns": ended.Sub(began).Nanoseconds(),
+			"complete":    err == nil,
+			"error":       text,
+		},
+	)
+	return errors.Join(err, writeErr)
+}
+
+func (r *networkActions) runSlotSchedule(
+	ctx context.Context,
+	template NetworkAction,
+) error {
+	if r.selected == nil {
+		return errors.New("chain-slot snapshot schedule lacks selected-chain observers")
+	}
+	for slot := *template.AtSlot; ; {
+		evidence, err := r.awaitSnapshotSlot(ctx, template.Node, slot)
+		if err != nil {
+			if ctx.Err() != nil {
+				chain := r.selected.Chain(template.Node)
+				if chain != nil && chain.Snapshot().Tip.SlotNumber < slot {
+					err = nil
+				}
+			}
 			return err
 		}
+		action := template
+		action.ID = fmt.Sprintf("%s-slot-%d", template.ID, slot)
+		action.AtSlot = &slot
 		began := time.Now()
-		if err := r.journal.Append(a.Node, 0, "action.start", began, map[string]any{"action": a, "scheduled": scheduled.UTC(), "lateness_ns": began.Sub(scheduled).Nanoseconds()}); err != nil {
+		if err = r.journal.Append(
+			action.Node,
+			0,
+			"action.start",
+			began,
+			map[string]any{
+				"action":                  action,
+				"scheduled_chain_slot":    slot,
+				"selected_chain_evidence": evidence,
+				"selected_chain_cluster":  r.selected.Snapshots(),
+			},
+		); err != nil {
 			return err
 		}
-		deadline := began.Add(time.Duration(a.TimeoutNS))
-		if end := start.Add(time.Duration(r.plan.MeasurementNS)); end.Before(
-			deadline,
-		) {
-			deadline = end
-		}
-		actionCtx, cancel := context.WithDeadline(ctx, deadline)
-		err := r.execute(actionCtx, a, began.Sub(scheduled))
+		actionCtx, cancel := context.WithTimeout(
+			ctx,
+			time.Duration(action.TimeoutNS),
+		)
+		err = r.execute(actionCtx, action, 0, &evidence)
 		cancel()
 		ended := time.Now()
 		text := ""
@@ -206,22 +374,59 @@ func (r *networkActions) run(ctx context.Context, start time.Time) error {
 			text = err.Error()
 		}
 		writeErr := r.journal.Append(
-			a.Node,
+			action.Node,
 			0,
 			"action.end",
 			ended,
 			map[string]any{
-				"id":          a.ID,
-				"duration_ns": ended.Sub(began).Nanoseconds(),
-				"complete":    err == nil,
-				"error":       text,
+				"id":                   action.ID,
+				"scheduled_chain_slot": slot,
+				"duration_ns":          ended.Sub(began).Nanoseconds(),
+				"complete":             err == nil,
+				"error":                text,
 			},
 		)
 		if err = errors.Join(err, writeErr); err != nil {
 			return err
 		}
+		if ^uint64(0)-slot < template.EverySlots {
+			return errors.New("chain-slot snapshot schedule overflows")
+		}
+		slot += template.EverySlots
 	}
-	return nil
+}
+
+func (r *networkActions) awaitSnapshotSlot(
+	ctx context.Context,
+	node string,
+	slot uint64,
+) (ChainSnapshot, error) {
+	chain := r.selected.Chain(node)
+	if chain == nil {
+		return ChainSnapshot{}, errors.New(
+			"snapshot chain slot lacks its node observer",
+		)
+	}
+	if snapshot := chain.Snapshot(); snapshot.Tip.SlotNumber >= slot {
+		return ChainSnapshot{}, errors.New(
+			"snapshot chain slot was reached before its action was armed",
+		)
+	}
+	var evidence ChainSnapshot
+	err := chain.Await(ctx, "snapshot chain slot", func(
+		snapshot ChainSnapshot,
+	) bool {
+		if !snapshotSlotReached(slot, snapshot) {
+			return false
+		}
+		evidence = snapshot
+		return true
+	})
+	return evidence, err
+}
+
+func snapshotSlotReached(slot uint64, snapshot ChainSnapshot) bool {
+	return snapshot.Connected && snapshot.Tip.SlotNumber >= slot
 }
 
 func (r *networkActions) record(
@@ -239,8 +444,10 @@ func (r *networkActions) execute(
 	ctx context.Context,
 	a NetworkAction,
 	late time.Duration,
+	slotEvidence *ChainSnapshot,
 ) error {
-	if late < 0 || late > time.Duration(a.MaximumLatenessNS) {
+	if a.AtSlot == nil &&
+		(late < 0 || late > time.Duration(a.MaximumLatenessNS)) {
 		return errors.New(
 			"lifecycle action missed its declared scheduling bound",
 		)
@@ -344,13 +551,42 @@ func (r *networkActions) execute(
 		if len(manifest.TipHash) != 32 || manifest.TipBlockNumber == 0 {
 			return errors.New("snapshot has no complete ledger point")
 		}
-		if err = r.journal.Append(a.Node, 0, "snapshot.verified", time.Now(), map[string]any{"id": a.ID, "manifest": manifest, "manifest_sha256": digest}); err != nil {
+		var triggerChainSlot *uint64
+		if slotEvidence != nil {
+			slot := slotEvidence.Tip.SlotNumber
+			triggerChainSlot = &slot
+		}
+		if err = r.journal.Append(a.Node, 0, "snapshot.verified", time.Now(), map[string]any{
+			"id": a.ID, "manifest": manifest, "manifest_sha256": digest,
+			"scheduled_chain_slot": a.AtSlot,
+			"trigger_chain_slot":   triggerChainSlot,
+			"completion_boundary":  "dingo_durable_manifest_verified",
+		}); err != nil {
 			return err
 		}
+		r.mu.Lock()
 		r.snapshots[a.ID] = actionSnapshot{id: id, manifest: manifest}
+		r.mu.Unlock()
+		if a.AtSlot != nil {
+			policy, policyErr := r.plan.IOProfile.SnapshotPolicy()
+			if policyErr != nil {
+				return policyErr
+			}
+			if err = r.applySnapshotRetention(
+				ctx,
+				a.Node,
+				database,
+				id,
+				policy.Retention,
+			); err != nil {
+				return err
+			}
+		}
 		return r.comparePoint(ctx, node, manifest)
 	case "restore":
+		r.mu.Lock()
 		snapshot, ok := r.snapshots[a.SnapshotFrom]
+		r.mu.Unlock()
 		if !ok {
 			return errors.New("snapshot was not verified")
 		}
@@ -457,6 +693,36 @@ func (r *networkActions) execute(
 		}
 	}
 	return errors.New("unsupported lifecycle action")
+}
+
+func (r *networkActions) applySnapshotRetention(
+	ctx context.Context,
+	node string,
+	database dbconnect.DatabaseServiceClient,
+	id string,
+	keep uint64,
+) error {
+	if keep == 0 {
+		return errors.New("scheduled snapshot retention is zero")
+	}
+	r.mu.Lock()
+	retained := append(r.retained[node], id)
+	r.retained[node] = retained
+	if uint64(len(retained)) <= keep {
+		r.mu.Unlock()
+		return nil
+	}
+	remove := retained[0]
+	r.retained[node] = retained[1:]
+	r.mu.Unlock()
+	response, err := database.DeleteSnapshot(
+		ctx,
+		connect.NewRequest(&db.DeleteSnapshotRequest{SnapshotId: remove}),
+	)
+	if err != nil {
+		return err
+	}
+	return r.record(node, "snapshot.retention.deleted", response.Msg)
 }
 
 func (r *networkActions) awaitOperation(

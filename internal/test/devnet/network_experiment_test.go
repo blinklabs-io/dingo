@@ -336,7 +336,10 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 				StorageBackend:                 "immutable-db",
 				RuntimeOptions:                 []string{},
 				TracingMode:                    "structured",
-				SnapshotPolicy:                 "disabled",
+				SnapshotPolicy:                 experiment.IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots:          4230,
+				SnapshotOffsetSlots:            1000,
+				SnapshotRetention:              2,
 			},
 		},
 	}
@@ -345,6 +348,15 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		ReferenceReport:       path,
 		ReferenceReportSHA256: digest,
 	}
+	plan.Nodes[0].RequireNative = true
+	firstSnapshotSlot := uint64(1000)
+	plan.Actions = []NetworkAction{{
+		ID: "profile-snapshots", Node: "dingo", Kind: "snapshot",
+		AtSlot: &firstSnapshotSlot, EverySlots: 4230,
+		TimeoutNS:         int64(10 * time.Second),
+		BarkURL:           "http://127.0.0.1:5199",
+		SnapshotDirectory: "/trial/snapshots",
+	}}
 
 	require.NoError(t, plan.Validate())
 }

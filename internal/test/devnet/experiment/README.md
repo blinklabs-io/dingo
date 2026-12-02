@@ -23,8 +23,10 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   producer and later nodes are relays, so `producer` must select that same sole
   implementation. Dingo clusters also run a `reference-verifier` relay for
   independent ledger checks; it is deliberately ineligible for measurements
-  and has no expected workload outcome. Omission preserves the mixed Dingo and
-  reference topology selected by `producer`.
+  and has no expected workload outcome. The verifier follows the measured
+  producer, but measured nodes do not list the verifier as a peer, keeping it
+  outside the measured propagation topology. Omission preserves the mixed
+  Dingo and reference topology selected by `producer`.
 - Positive `workers`: the Dingo `GOMAXPROCS` and reference RTS capability count.
 - `generator_target`: the exact measured node name (`dingo`, `dingo-2`, ... or
   `reference`, `reference-2`, ...); positive `transaction_count` and
@@ -83,25 +85,29 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
 
 An optional `io_profile` binds the trial to one named profile from the pinned
 reference registry. It records the registry revision, registered family,
-resolved duration and artifact revisions. Every resolved profile, genesis,
-protocol-parameter, topology, dataset, generator, filter, snapshot-policy and
-node-configuration input is either a checksummed process input or has an
-explicit non-applicability reason. Effective transaction-submission startup,
-storage backend, runtime options, tracing mode and snapshot policy are declared
-for every eligible measured node. A profile identity with missing inputs,
-changed bytes, settings for an unmeasured node or a duration different from the
-measurement window is rejected before process launch.
+resolved duration, exact node/pool composition and artifact revisions. Every
+resolved profile, genesis, protocol-parameter, topology, dataset, generator,
+filter, snapshot-policy and node-configuration input is either a checksummed
+process input or has an explicit non-applicability reason. Effective
+transaction-submission startup, storage backend, runtime options, tracing mode
+and snapshot policy are declared for every eligible measured node. A profile
+identity with missing inputs, changed bytes, settings for an unmeasured node or
+a duration different from the measurement window is rejected before process
+launch.
 
 The catalog retains the registry's distinct constructor families, including
 `profilesDense`, `profilesDish`, `profilesScalingLocal` and
 `profilesScalingCloud`. Applicability and `IOProfileResolution` input-contract
 coverage are pinned separately per profile. Represented inputs mean only that
-the resolution can faithfully bind the required inputs. They do not claim that
-the mixed two-node preparer or generic runner matches the profile topology or
-can execute it end to end. `profilesChainsync`, `profilesIdle`, `profilesCloud`
-and `profilesScalingCloud`, including latency, voting and cgroup scenarios,
-remain in scope. Their missing scenario, server, workload or deployment
-contracts stop resolution. Profiles selecting GHC runtime options or
+the resolution can faithfully bind the required inputs. The live preparer
+executes a profile only when its measured cluster exactly matches the resolved
+single loopback pool composition. Distributed, dense, proxy, explorer, remote
+region and non-circle topology shapes fail before artifact preparation; they
+are not reinterpreted as a one-producer cluster with relays.
+`profilesChainsync`, `profilesIdle`, `profilesCloud` and
+`profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
+in scope. Their missing scenario, server, workload or deployment contracts stop
+resolution. Profiles selecting GHC runtime options or
 cardano-node LSMT UTxO storage do not apply to Dingo. In particular,
 `utxoscale-solo-12M16G-nomadperfssd` is separately not applicable because its
 pinned definition adds the GHC RTS and heap limits; it is not part of the
@@ -180,8 +186,9 @@ One or more eligible nodes define the measured cluster. They may be a solo node
 or a homogeneous Dingo or reference-node cluster. A reference daemon remains
 required for ledger correctness checks. For an all-Dingo measured cluster,
 declare that verifier ineligible: it remains available to correctness queries
-but is excluded from the measured header/body observers and their propagation
-denominators.
+and follows the measured producer, while measured nodes do not list it as a
+peer. It is excluded from the measured header/body observers and their
+propagation denominators.
 
 `workload` explicitly selects `idle`, `reference` or `corpus`. Reference work
 uses the real generator executable and records its actual announced IDs, pulls,
@@ -254,11 +261,28 @@ processes; retained-process iteration does not claim cold compilation or I/O.
 
 ## Lifecycle and snapshot measurements
 
-`actions` schedule the existing Bark APIs during measurement. Each declares
-`id`, `node`, `kind`, `at_ns`, `timeout_ns`, `maximum_lateness_ns`, `bark_url`
-and `minimum_mempool`. A positive minimum requires an actual NtC mempool snapshot
-with that many queued transactions before the operation. Action scheduling,
-actual invocation, asynchronous progress and completion are retained.
+`actions` schedule the existing Bark APIs during measurement. Fixed actions
+declare `id`, `node`, `kind`, `at_ns`, `timeout_ns`,
+`maximum_lateness_ns`, `bark_url` and `minimum_mempool`. A positive minimum
+requires an actual NtC mempool snapshot with that many queued transactions
+before the operation. Action scheduling, actual invocation, asynchronous
+progress and completion are retained.
+
+A resolved IO snapshot policy uses a periodic snapshot action instead of a
+wall-clock offset. It declares the policy's `at_slot` and `every_slots`, leaves
+`maximum_lateness_ns` zero, and is armed before its first slot. The target
+node's connected selected chain must reach the scheduled slot before the Bark
+request is sent. A target already reached before arming is an error; it is not
+replayed late. The reference configuration receives the same interval and
+offset. The action remains required when its first slot lies beyond the
+measurement; ending before that slot performs no write. Dingo completion is
+the completed operation plus verified durable
+manifest; reference completion remains the distinct closed-file event. The
+reducer pairs those different completion boundaries at every due profile slot
+and rejects a trial when either side is missing or cannot be assigned to the
+same slot. Dingo also deletes scheduled snapshots beyond the profile's
+two-snapshot retention so both implementations exercise the resolved storage
+policy.
 The node must expose the requested existing Bark services: configure
 `databaseLifecycle.snapshotDir` for snapshots and restores, and
 `barkLifecycleEnabled: true` for remote restart.
@@ -490,7 +514,57 @@ their original fractional seconds and enclosing nanosecond bounds. Their
 boundary covers writing and closing the state, table and metadata files;
 Dingo's durable local completion remains a separately named boundary. Actual
 major-GC live observations are split into during, outside, boundary or
-unqualified snapshot-write observations without extending those windows.
+unqualified snapshot-write observations without extending those windows. The
+separate IO report projection follows pinned `locli`: an accepted slot whose
+sampled `rGcsMajor` delta is positive contributes that slot's sampled `rLive`,
+and its snapshot window extends through five seconds after the final completion
+attributed to an accepted slot. Only the already-qualified snapshot start and
+completion bounds enter the half-open overlap test; touching endpoints do not
+overlap. Missing clock qualification, counter fields or an ambiguous window
+boundary make that projection unavailable. These sampled values do not replace
+eventlog `HEAP_LIVE`, and Go heap and GC diagnostics do not supply the
+GHC-specific IO report fields.
+
+The IO slot projection also counts each winning leadership verdict retained by
+the source forge reducer in its accepted slot. Reference `NodeIsLeader` events
+and native attempts with a completed positive leader check have the same
+per-slot count semantics; repeated attempts remain repeated verdicts and slots
+without a win retain zero. Missing or mixed forge populations make
+`cdfLeads` unavailable. Reference sequential fields replay the complete ordered
+observation timeline before applying the accepted-slot projection. Each slot
+retains the final start, block-context, ledger-state, ledger-view and leadership
+decision timestamps, matching locli's overwrite-before-deltification behavior;
+missing boundary pairs are omitted from that field's population. Leadership
+duration uses the final ledger view when present and otherwise falls back to the
+final start. Reversed UTC boundaries make the affected projection unavailable.
+`cdfStarts` counts every leadership-loop entry assigned to each accepted slot,
+including repeated entries and zero-count slots. Reference starts come from
+`StartLeadershipCheck`; native starts come from forge attempts that acquired a
+slot, while attempts that fail before slot acquisition cannot be assigned to a
+slot. `cdfStarted` is reference-only: it subtracts the exact scheduled slot
+boundary from the final `StartLeadershipCheck` timestamp, preserving a negative
+lateness when the logged start precedes that boundary. Dingo's broader attempt
+entry precedes slot acquisition and native forge gates, so it is not relabeled
+as the reference lateness boundary.
+The same replay carries `aLastBlockSlot` through unfiltered slots and resets the
+block gap only when a `BlockContext` changes the block number. Dingo records
+separately named native spans and precomputation but not those locli slot-state
+boundaries, so Dingo-only and mixed-runtime reports keep all five reference
+fields explicitly unavailable rather than relabeling native diagnostics.
+
+Reference `CentiMut` and `CentiGC` Resources counters are cumulative
+centisecond ticks. Their IO projection subtracts consecutive observations,
+divides by the qualified positive elapsed interval, rounds the resulting core
+percentage upward as locli does, and carries that tick share through accepted
+gap slots. `mpResourceCDFs/CentiMut` and `mpResourceCDFs/CentiGC` use those
+accepted-slot populations. The corresponding per-transaction fields use the
+mean accepted-slot share, the full analysed slot duration, and the collected
+transaction total from the identical filtered slots. Missing counter endpoints,
+uncertain elapsed bounds, changed generations, mismatched slot populations, or
+a zero collected denominator leave the affected projection unavailable. These
+GHC counters have no Go-runtime substitute: a report containing a Dingo node
+keeps all four GHC-specific fields explicitly unavailable rather than deriving
+them from Go GC or heap diagnostics.
 
 The Linux collector also brackets `CLOCK_REALTIME` reads with
 `CLOCK_MONOTONIC` reads before daemon startup, at every collector sample and

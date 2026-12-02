@@ -335,6 +335,14 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 	resolvedPath := filepath.Join(t.TempDir(), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
 		"name": entry.Name,
+		"composition": map[string]any{
+			"locations": []string{"loopback"}, "n_bft_hosts": 0,
+			"n_singular_hosts": 1, "n_dense_hosts": 0,
+			"dense_pool_density": 1, "with_proxy": false,
+			"with_explorer": false, "topology": "uni-circle",
+			"n_hosts": 1, "n_pools": 1, "n_singular_pools": 1,
+			"n_dense_pools": 0, "n_pool_hosts": 1,
+		},
 		"genesis": map[string]any{
 			"slot_duration": 1, "epoch_length": 600,
 			"active_slots_coeff": 0.05, "parameter_k": 3,
@@ -343,6 +351,7 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		"generator": map[string]any{"epochs": 1, "init_cooldown": 0},
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
+			"snapshot_interval_override": 0,
 		},
 		"derived": map[string]any{
 			"delegators_effective": 1, "utxo_stuffed": 0,
@@ -380,6 +389,16 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
 			StakeDelegators: 1,
 		},
+		Topology: experiment.IOProfileTopology{
+			Locations:        []string{"loopback"},
+			Kind:             "uni-circle",
+			Hosts:            1,
+			PoolHosts:        1,
+			SingularHosts:    1,
+			DensePoolDensity: 1,
+			Pools:            1,
+			SingularPools:    1,
+		},
 		Lifecycle: experiment.IOProfileLifecycle{
 			GeneratorEpochs: 1, GeneratorDurationNS: 3_000_000_000,
 		},
@@ -391,7 +410,7 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 				StorageBackend:                 "fixture",
 				RuntimeOptions:                 []string{},
 				TracingMode:                    "fixture",
-				SnapshotPolicy:                 "fixture",
+				SnapshotPolicy:                 experiment.IOProfileSnapshotsDisabled,
 			},
 		},
 	}
