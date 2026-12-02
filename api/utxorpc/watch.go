@@ -41,6 +41,7 @@ type watchTxHistoryEntry struct {
 }
 
 func watchTxBuildForwardMessagesForTransactions(
+	version wireVersion,
 	txs []ledger.Transaction,
 	blockSlot, blockHeight uint64,
 	blockHash []byte,
@@ -54,11 +55,10 @@ func watchTxBuildForwardMessagesForTransactions(
 		if !shouldSendTx(tx) {
 			continue
 		}
-		tmpTx, err := tx.Utxorpc()
+		tmpTx, err := version.cardanoTx(tx)
 		if err != nil {
 			return nil, nil, fmt.Errorf("convert transaction: %w", err)
 		}
-		canonicalizeTxAssets(tmpTx)
 		var act watch.AnyChainTx
 		act.Chain = &watch.AnyChainTx_Cardano{Cardano: tmpTx}
 		applied = append(applied, &act)
@@ -197,6 +197,7 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
 		appliedTxs, _, err := watchTxBuildForwardMessagesForTransactions(
+			s.version,
 			transactions, block.Slot, block.Number, block.Hash, shouldSendTx,
 		)
 		if err != nil {
@@ -218,6 +219,8 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 type watchServiceServer struct {
 	watchconnect.UnimplementedWatchServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // WatchTx
@@ -427,6 +430,7 @@ func (s *watchServiceServer) WatchTx(
 				return s.utxorpc.historyExpiredError(err)
 			}
 			appliedTxs, forwardMsgs, err := watchTxBuildForwardMessagesForTransactions(
+				s.version,
 				transactions, next.Block.Slot, next.Block.Number, next.Block.Hash, shouldSend,
 			)
 			if err != nil {

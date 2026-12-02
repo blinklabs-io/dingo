@@ -66,7 +66,9 @@ func TestDijkstraPoolRegistrationRejectsAnotherPoolsBlsKey(t *testing.T) {
 		owner:           owner,
 	}
 
-	err := validateDijkstraPoolBlsKeyUniqueness(tx, state)
+	err := validateDijkstraPoolBlsKeyUniqueness(
+		[]lcommon.TransactionBody{tx}, state,
+	)
 	require.ErrorContains(t, err, "BLS key is already registered")
 }
 
@@ -90,7 +92,9 @@ func TestDijkstraPoolRegistrationAllowsPoolsOwnBlsKey(t *testing.T) {
 		owner:           pool,
 	}
 
-	require.NoError(t, validateDijkstraPoolBlsKeyUniqueness(tx, state))
+	require.NoError(t, validateDijkstraPoolBlsKeyUniqueness(
+		[]lcommon.TransactionBody{tx}, state,
+	))
 }
 
 func TestDijkstraPoolRegistrationRejectsDuplicateBlsKeyInTransaction(
@@ -117,7 +121,9 @@ func TestDijkstraPoolRegistrationRejectsDuplicateBlsKeyInTransaction(
 	}}
 	state := dijkstraBlsKeyState{mockLedgerState: newMockLedgerState()}
 
-	err := validateDijkstraPoolBlsKeyUniqueness(tx, state)
+	err := validateDijkstraPoolBlsKeyUniqueness(
+		[]lcommon.TransactionBody{tx}, state,
+	)
 	require.ErrorContains(t, err, "BLS key is already registered")
 }
 
@@ -142,6 +148,8 @@ func TestDijkstraBlsKeyUniquenessSeesThroughScopedState(t *testing.T) {
 		owner:           lcommon.PoolKeyHash{0x41},
 	})
 
-	err := validateDijkstraPoolBlsKeyUniqueness(tx, state)
+	err := validateDijkstraPoolBlsKeyUniqueness(
+		[]lcommon.TransactionBody{tx}, state,
+	)
 	require.ErrorContains(t, err, "BLS key is already registered")
 }
