@@ -437,7 +437,7 @@ func TestBetaWatchTxApplyCarriesContainingBlock(t *testing.T) {
 	block := apply.GetBlock()
 	require.NotNil(t, block, "transaction carries no containing block")
 	require.NotEmpty(t, stored.Cbor)
-	require.Equal(t, stored.Cbor, block.GetNativeBytes())
+	requireNativeBlockEnvelope(t, stored, block.GetNativeBytes())
 	header := block.GetCardano().GetHeader()
 	require.NotNil(t, header, "containing block has no header")
 	require.Equal(t, stored.Slot, header.GetSlot())

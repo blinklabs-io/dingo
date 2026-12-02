@@ -299,7 +299,8 @@ func TestConnect_WatchTx_RollbackReleasesHistoryBudget(t *testing.T) {
 // entry is charged for that block's bytes once, not once per transaction.
 func TestWatchTxEntrySize_ChargesSharedBlockOnce(t *testing.T) {
 	t.Parallel()
-	block := watchTxContainingBlock(7, 3, []byte{7}, make([]byte, 1000))
+	block, err := watchTxContainingBlock(7, 3, 7, []byte{7}, make([]byte, 1000))
+	require.NoError(t, err)
 	txs := make([]*watch.AnyChainTx, 0, 2)
 	var want int64
 	for i := range 2 {

@@ -171,8 +171,8 @@ func requireFixtureWatchTxAppliedCount(t *testing.T, block models.Block) int {
 	require.NoError(t, err)
 	applied, _, err := watchTxBuildForwardMessagesForTransactions(
 		wireV1Alpha,
-		decoded.Transactions(), block.Slot, block.Number, block.Hash,
-		block.Cbor,
+		decoded.Transactions(), block.Slot, block.Number, block.Type,
+		block.Hash, block.Cbor,
 		func(gledger.Transaction) bool { return true },
 	)
 	require.NoError(t, err)
@@ -198,8 +198,8 @@ func requireWatchTxUndos(
 	}
 }
 
-// requireWatchTxContainingBlock asserts that got identifies want: its stored
-// bytes verbatim and a parsed header, without a parsed body.
+// requireWatchTxContainingBlock asserts that got identifies want: its native
+// bytes and a parsed header, without a parsed body.
 func requireWatchTxContainingBlock(
 	t *testing.T,
 	got *watch.AnyChainBlock,
@@ -208,7 +208,7 @@ func requireWatchTxContainingBlock(
 	t.Helper()
 	require.NotNil(t, got, "transaction carries no containing block")
 	require.NotEmpty(t, want.Cbor)
-	require.Equal(t, want.Cbor, got.GetNativeBytes())
+	requireNativeBlockEnvelope(t, want, got.GetNativeBytes())
 	header := got.GetCardano().GetHeader()
 	require.NotNil(t, header, "containing block has no header")
 	require.Equal(t, want.Slot, header.GetSlot())
@@ -446,6 +446,7 @@ func TestWatchTxBuildMessages_IdleOnEmptyBlock(t *testing.T) {
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
+		uint(blk.Type()),
 		blk.Hash().Bytes(),
 		nil,
 		func(ledger.Transaction) bool { return true },
@@ -476,6 +477,7 @@ func TestWatchTxBuildMessages_IdleWhenNoPredicateMatch(t *testing.T) {
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
+		uint(blk.Type()),
 		metaHash,
 		nil,
 		func(ledger.Transaction) bool { return false },
@@ -504,6 +506,7 @@ func TestWatchTxBuildMessages_ApplyWhenMatching(t *testing.T) {
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
+		uint(blk.Type()),
 		blk.Hash().Bytes(),
 		nil,
 		func(ledger.Transaction) bool { return true },
@@ -752,6 +755,7 @@ func TestWatchTxBuildMessages_SkipsConversionWhenPredicateRejects(
 				txs,
 				blk.SlotNumber(),
 				blk.BlockNumber(),
+				uint(blk.Type()),
 				blk.Hash().Bytes(),
 				nil,
 				func(ledger.Transaction) bool { return send },
