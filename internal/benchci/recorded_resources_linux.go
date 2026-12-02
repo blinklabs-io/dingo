@@ -41,6 +41,7 @@ type RecordedResourceSample struct {
 // NodeResources keeps node eligibility separate from collector identity.
 type NodeResources struct {
 	IOTransactionProjection     *IOTransactionProjection              `json:"io_transaction_projection"`
+	IOProjectionUnavailable     string                                `json:"io_transaction_projection_unavailable"`
 	ResourceDistributions       *ResourceDistributionResult           `json:"resource_distributions"`
 	FirstReceptions             []FirstReception                      `json:"first_receptions"`
 	FirstReceptionDistributions []FirstReceptionDistribution          `json:"first_reception_distributions"`
@@ -1346,6 +1347,9 @@ func readResourceRecording(
 		return nil, fmt.Errorf("IO chain-filter analysis: %w", err)
 	}
 	result.IOChainFilters = ioFilters
+	if err := populateIOTransactionProjections(&result); err != nil {
+		return nil, fmt.Errorf("IO transaction projection: %w", err)
+	}
 
 	return &result, nil
 }

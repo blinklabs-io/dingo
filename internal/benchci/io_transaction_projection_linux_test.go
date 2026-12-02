@@ -249,6 +249,146 @@ func TestReferenceIOTransactionProjectionUsesCollectedAndSampledCPUSources(
 	require.Equal(t, "375", *result.SampledCPUPerCollected.MillisecondsLower)
 }
 
+func TestPopulateIOTransactionProjectionUsesAttestedReferenceEvidence(
+	t *testing.T,
+) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows := referenceBufferedAdmissionRows(t)
+	for i := range rows {
+		if i < 2 {
+			rows[i].UTC = base.Add(
+				time.Second + time.Duration(i)*100*time.Millisecond,
+			)
+		} else {
+			rows[i].UTC = base.Add(
+				2*time.Second + time.Duration(i-2)*100*time.Millisecond,
+			)
+		}
+	}
+	reference, err := ReduceReferenceAdmissionsV1(rows)
+	require.NoError(t, err)
+	runtime := make([]ReferenceRuntimeDiagnostics, 4)
+	for i := range runtime {
+		counter := uint64(i * 50)
+		runtime[i].Observation = ReferenceObservation{
+			Source: "reference", Generation: 1, Sequence: uint64(i + 10),
+			UTC: base.Add(
+				500*time.Millisecond + time.Duration(i)*time.Second,
+			),
+			Fields: map[string]json.RawMessage{
+				"CentiCpu": json.RawMessage(fmtUint(counter)),
+			},
+		}
+	}
+	filtered := IOSlotFilterResult{}
+	for slot := uint64(1); slot <= 3; slot++ {
+		filtered.Accepted = append(filtered.Accepted, IOSlotFilterDecision{
+			Row: IOSlotFilterRow{
+				ID: "slot-" + fmtUint(slot), Slot: slot,
+			},
+			Accepted: true,
+		})
+	}
+	model, window := ioProjectionHostClock(t, base)
+	recording := ResourceRecording{
+		IOChainFilters: &IOChainFilterAnalysis{Slots: filtered},
+		HostClock:      &model,
+		HostWindow:     &window,
+		Nodes: []NodeResources{
+			{
+				Name: "reference", Eligible: true,
+				Implementation: "reference",
+				Identity: experiment.ProcessIdentity{
+					BootID:        model.BootID,
+					TimeNamespace: model.TimeNamespace,
+				},
+				ReferenceAdmissions: reference,
+				ReferenceRuntime:    runtime,
+				SlotClocks: []RecordedSlotClock{
+					{
+						Source: "reference", Generation: 1,
+						Schedule: ioProjectionSchedule(base),
+					},
+				},
+			},
+			{
+				Name: "dingo", Eligible: true,
+				Implementation: "dingo",
+			},
+		},
+	}
+	require.NoError(t, populateIOTransactionProjections(&recording))
+	projection := recording.Nodes[0].IOTransactionProjection
+	require.NotNil(t, projection)
+	require.Empty(t, recording.Nodes[0].IOProjectionUnavailable)
+	require.EqualValues(t, 4, projection.Collected)
+	require.EqualValues(t, 2, projection.Accepted)
+	require.Nil(t, recording.Nodes[1].IOTransactionProjection)
+}
+
+func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
+	t.Parallel()
+	entry := experiment.IOProfileCatalog()[0]
+	startup := int64(0)
+	inputs := map[string]experiment.IOProfileInput{}
+	for _, name := range []string{
+		"resolved-profile", "genesis", "protocol-parameters", "topology",
+		"dataset", "generator", "filters", "snapshot-policy",
+		"node-configuration",
+	} {
+		inputs[name] = experiment.IOProfileInput{
+			Disposition: "not-applicable",
+			Reason:      "fixture has no " + name + " input",
+		}
+	}
+	profile := experiment.IOProfileResolution{
+		SourceRevision:     experiment.IOProfileSourceRevision,
+		Name:               entry.Name,
+		Family:             entry.Family,
+		PopulationIdentity: entry.PopulationIdentity,
+		MeasurementNS:      3_000_000_000,
+		Inputs:             inputs,
+		ArtifactRevisions:  map[string]string{"registry": "fixture"},
+		NodeSettings: map[string]experiment.IOProfileNodeSettings{
+			"node": {
+				TransactionSubmissionStartupNS: &startup,
+				StorageBackend:                 "fixture",
+				RuntimeOptions:                 []string{},
+				TracingMode:                    "fixture",
+				SnapshotPolicy:                 "fixture",
+			},
+		},
+	}
+	directory := resourceRecordingFixture(
+		t,
+		false,
+		func(rows []experiment.Record) []experiment.Record {
+			for i := range rows {
+				if rows[i].Kind != "trial.preparation" {
+					continue
+				}
+				var plan resourcePlan
+				require.NoError(t, json.Unmarshal(rows[i].Data, &plan))
+				plan.IOProfile = &profile
+				raw, err := json.Marshal(plan)
+				require.NoError(t, err)
+				rows[i].Data = raw
+			}
+			return rows
+		},
+	)
+	recording, err := ReadResourceRecording(directory)
+	require.NoError(t, err)
+	require.Len(t, recording.Nodes, 1)
+	require.Nil(t, recording.Nodes[0].IOTransactionProjection)
+	require.Contains(
+		t,
+		recording.Nodes[0].IOProjectionUnavailable,
+		"IO chain filters are unavailable",
+	)
+}
+
 func TestReferenceIOTransactionProjectionTreatsFirstResourceSampleAsBaseline(
 	t *testing.T,
 ) {

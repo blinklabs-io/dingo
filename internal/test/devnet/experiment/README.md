@@ -494,6 +494,9 @@ over the full analysed slot duration. A missing baseline, sample, timing bound
 or transaction denominator leaves that projection unavailable; it never
 contributes zero. These IO-named projections do not replace actual admission
 verdict populations or the cumulative whole-window CPU-per-processed result.
+When source evidence cannot construct the projection,
+`io_transaction_projection_unavailable` retains the reason instead of a
+numeric substitute.
 After managed daemons stop and their streams seal, the controller replays these
 same V1 verdicts into per-node transaction outcomes. Verdict identities retain
 the source generation, native thread, original frame offset and member ordinal.

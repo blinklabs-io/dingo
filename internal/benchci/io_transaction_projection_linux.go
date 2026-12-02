@@ -20,8 +20,10 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"slices"
 	"time"
 
@@ -300,7 +302,10 @@ func ioSlotAt(
 		}
 		return era.BeginSlot + offset.Uint64(), nil
 	}
-	return 0, errors.New("IO observation lies outside slot-clock coverage")
+	return 0, fmt.Errorf(
+		"IO observation lies %w",
+		errSlotClockCoverage,
+	)
 }
 
 func ioSlotLength(schedule SlotClockSchedule, slot uint64) (uint64, error) {
@@ -314,7 +319,145 @@ func ioSlotLength(schedule SlotClockSchedule, slot uint64) (uint64, error) {
 		}
 		return era.SlotLengthMS * 1_000_000, nil
 	}
-	return 0, errors.New("IO slot lies outside slot-clock coverage")
+	return 0, fmt.Errorf("IO slot lies %w", errSlotClockCoverage)
+}
+
+func ioProjectionSourceGeneration(
+	node NodeResources,
+) (uint64, error) {
+	var generation uint64
+	observe := func(source string, value uint64) error {
+		if source != node.Name || value == 0 {
+			return errors.New(
+				"reference IO projection crosses node identity or lacks a generation",
+			)
+		}
+		if generation != 0 && generation != value {
+			return errors.New(
+				"reference IO projection crosses daemon generations",
+			)
+		}
+		generation = value
+		return nil
+	}
+	if node.ReferenceAdmissions != nil {
+		for _, session := range node.ReferenceAdmissions.Sessions {
+			if err := observe(session.Source, session.Generation); err != nil {
+				return 0, err
+			}
+		}
+	}
+	for _, runtime := range node.ReferenceRuntime {
+		if err := observe(
+			runtime.Observation.Source,
+			runtime.Observation.Generation,
+		); err != nil {
+			return 0, err
+		}
+	}
+	for _, clock := range node.SlotClocks {
+		if err := observe(clock.Source, clock.Generation); err != nil {
+			return 0, err
+		}
+	}
+	return generation, nil
+}
+
+func populateIOTransactionProjections(recording *ResourceRecording) error {
+	if recording.IOChainFilters == nil {
+		return nil
+	}
+	for i := range recording.Nodes {
+		node := &recording.Nodes[i]
+		if !node.Eligible || node.Implementation != "reference" {
+			continue
+		}
+		node.IOTransactionProjection = nil
+		node.IOProjectionUnavailable = ""
+		unavailable := func(reason string) {
+			node.IOProjectionUnavailable = reason
+		}
+		if recording.IOChainFilters.Unavailable != "" {
+			unavailable(
+				"IO chain filters are unavailable: " +
+					recording.IOChainFilters.Unavailable,
+			)
+			continue
+		}
+		if node.ReferenceAdmissions == nil {
+			unavailable("reference admission evidence was not recorded")
+			continue
+		}
+		if recording.HostClock == nil || recording.HostWindow == nil {
+			reason := recording.HostClockUnavailable
+			if reason == "" {
+				reason = "paired host clock coverage was not recorded"
+			}
+			unavailable(reason)
+			continue
+		}
+		if node.Identity.BootID != recording.HostClock.BootID ||
+			node.Identity.TimeNamespace != recording.HostClock.TimeNamespace ||
+			recording.HostWindow.BootID != recording.HostClock.BootID ||
+			recording.HostWindow.TimeNamespace != recording.HostClock.TimeNamespace {
+			unavailable(
+				"reference node and host clock do not share an attested clock domain",
+			)
+			continue
+		}
+		if len(node.SlotClocks) == 0 {
+			reason := node.SlotClockUnavailable
+			if reason == "" {
+				reason = "reference slot-clock evidence was not recorded"
+			}
+			unavailable(reason)
+			continue
+		}
+		generation, err := ioProjectionSourceGeneration(*node)
+		if err != nil {
+			return fmt.Errorf("node %s: %w", node.Name, err)
+		}
+		if generation == 0 {
+			unavailable("reference IO evidence has no source generation")
+			continue
+		}
+		var projection *IOTransactionProjection
+		for _, clock := range node.SlotClocks {
+			if clock.Generation != generation {
+				continue
+			}
+			candidate, err := ReduceReferenceIOTransactionProjection(
+				node.ReferenceAdmissions,
+				node.ReferenceRuntime,
+				clock.Schedule,
+				recording.IOChainFilters.Slots,
+				*recording.HostClock,
+				*recording.HostWindow,
+			)
+			if errors.Is(err, errSlotClockCoverage) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("node %s: %w", node.Name, err)
+			}
+			if projection != nil && !reflect.DeepEqual(projection, candidate) {
+				return fmt.Errorf(
+					"node %s has contradictory acquired IO slot clocks",
+					node.Name,
+				)
+			}
+			projection = candidate
+		}
+		if projection == nil {
+			unavailable(
+				"no attested slot clock covers the filtered IO slots, " +
+					"admission observations and resource observations",
+			)
+			continue
+		}
+		node.IOTransactionProjection = projection
+	}
+	return nil
 }
 
 func referenceCPUCounter(observation ReferenceObservation) (uint64, error) {
