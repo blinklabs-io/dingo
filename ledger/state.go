@@ -1505,6 +1505,7 @@ type consensusSnapshot struct {
 // that tip. Published snapshots are immutable.
 type tipSnapshot struct {
 	generation           uint64
+	nonceReadyGeneration uint64
 	currentTip           ochainsync.Tip
 	currentTipBlockNonce []byte
 }
@@ -2426,6 +2427,7 @@ type LedgerState struct {
 	syncUpstreamTipSlot  atomic.Uint64 // latest admitted peer header slot
 	syncUpstreamState    atomic.Pointer[upstreamSyncState]
 	nextNonceReadyEpoch  atomic.Uint64 // last ready epoch emitted for next-epoch nonce stability
+	nonceReadyGeneration uint64        // guarded by the ledger lock
 
 	// Rate-limiting for non-active rollback drop messages
 	dropRollbackLastLog time.Time // last time we logged a drop rollback
@@ -2789,6 +2791,7 @@ func (ls *LedgerState) publishSnapshotsWithDiagnosticsLocked(
 	ls.consensus.Store(next)
 	ls.tip.Store(&tipSnapshot{
 		generation:           generation,
+		nonceReadyGeneration: ls.nonceReadyGeneration,
 		currentTip:           cloneTip(ls.currentTip),
 		currentTipBlockNonce: cloneSnapshotBytes(ls.currentTipBlockNonce),
 	})
@@ -4152,7 +4155,7 @@ func (ls *LedgerState) handleSlotTicks(ctx context.Context) {
 			tick,
 			currentEpoch,
 			currentEra,
-			tipSlot,
+			tipState,
 		)
 
 		if !tick.IsEpochStart {
@@ -4235,7 +4238,7 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	tick SlotTick,
 	currentEpoch models.Epoch,
 	currentEra eras.EraDesc,
-	tipSlot uint64,
+	tip *tipSnapshot,
 ) {
 	if ls.config.EventBus == nil || currentEra.Id == 0 {
 		return
@@ -4246,7 +4249,7 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	}
 
 	cutoffSlot, ready := ls.nextEpochNonceReadyCutoffSlot(currentEpoch)
-	if !ready || tick.Slot < cutoffSlot || tipSlot < cutoffSlot {
+	if !ready || tick.Slot < cutoffSlot || tip.currentTip.Point.Slot < cutoffSlot {
 		return
 	}
 
@@ -4257,7 +4260,17 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	if len(ls.EpochNonce(ctx, readyEpoch)) == 0 {
 		return
 	}
+	// Pair the gate update with the rollback's reset and snapshot publication.
+	// An old tick can finish computing after the new tip has been published.
+	ls.Lock()
+	if tip.nonceReadyGeneration != ls.nonceReadyGeneration ||
+		currentEpoch.EpochId != ls.currentEpoch.EpochId ||
+		ls.nextNonceReadyEpoch.Load() == readyEpoch {
+		ls.Unlock()
+		return
+	}
 	ls.nextNonceReadyEpoch.Store(readyEpoch)
+	ls.Unlock()
 
 	readyEvent := event.EpochNonceReadyEvent{
 		CurrentEpoch: currentEpoch.EpochId,
@@ -4277,7 +4290,9 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	)
 }
 
+// resetNextEpochNonceReady requires the ledger lock through snapshot publication.
 func (ls *LedgerState) resetNextEpochNonceReady() {
+	ls.nonceReadyGeneration++
 	ls.nextNonceReadyEpoch.Store(0)
 }
 
