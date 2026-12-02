@@ -1185,6 +1185,27 @@ func ioProjectionMetric(
 	return combined, "", err
 }
 
+func validateIOClusterReference(reference IOAnalysisReport) error {
+	seen := make(map[string]bool, len(reference.Metrics))
+	for _, metric := range reference.Metrics {
+		if metric.Path == "" || seen[metric.Path] {
+			return errors.New(
+				"reference IO report has an empty or duplicate metric path",
+			)
+		}
+		seen[metric.Path] = true
+	}
+	for _, spec := range ioClusterReportSpecs {
+		if !seen[spec.Path] {
+			return fmt.Errorf(
+				"reference IO report is missing required metric %s",
+				spec.Path,
+			)
+		}
+	}
+	return nil
+}
+
 // ProjectIOClusterAnalysisReport maps existing IO-compatible node evidence into
 // the exact metric and nested-CDF shape of a decoded locli reference report.
 // Reference values are never read as projected values; only path and centile
@@ -1204,6 +1225,9 @@ func ProjectIOClusterAnalysisReport(
 			"reference IO report has an unsupported source revision",
 		)
 	}
+	if err := validateIOClusterReference(reference); err != nil {
+		return result, err
+	}
 	if len(nodes) == 0 {
 		return result, errors.New("IO report projection has no measured nodes")
 	}
@@ -1218,14 +1242,7 @@ func ProjectIOClusterAnalysisReport(
 			)
 		}
 	}
-	seen := make(map[string]bool, len(reference.Metrics))
 	for _, metric := range reference.Metrics {
-		if metric.Path == "" || seen[metric.Path] {
-			return result, errors.New(
-				"reference IO report has an empty or duplicate metric path",
-			)
-		}
-		seen[metric.Path] = true
 		spec, known := ioProjectionSpecByPath(metric.Path)
 		field := IOReportProjectionField{Path: metric.Path}
 		if !known {

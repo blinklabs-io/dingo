@@ -32,7 +32,7 @@ func ioProjectionTestString(value string) *string {
 
 func ioProjectionTestReference(
 	t *testing.T,
-	paths ...string,
+	extraPaths ...string,
 ) IOAnalysisReport {
 	t.Helper()
 	template, err := DecodeIOAnalysisReport(
@@ -43,7 +43,18 @@ func ioProjectionTestReference(
 	report := IOAnalysisReport{
 		SourceRevision: experiment.IOProfileSourceRevision,
 	}
-	for _, path := range paths {
+	seen := make(map[string]bool)
+	for _, field := range IOClusterReportManifest() {
+		report.Metrics = append(report.Metrics, IOReportMetric{
+			Path: field.Path,
+			CDF:  template.Metrics[0].CDF,
+		})
+		seen[field.Path] = true
+	}
+	for _, path := range extraPaths {
+		if seen[path] {
+			continue
+		}
 		report.Metrics = append(report.Metrics, IOReportMetric{
 			Path: path,
 			CDF:  template.Metrics[0].CDF,
@@ -194,17 +205,7 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	t.Parallel()
 	reference := ioProjectionTestReference(
 		t,
-		"/cdfCpuPerTx",
-		"/cdfDensity",
-		"/cdfHostSlots",
-		"/cdfMempoolTxs",
-		"/cdfStarts",
-		"/cdfTxsAccepted",
-		"/cdfTxsProcessed",
-		"/cdfTxsRejectRatio",
-		"/cdfTxsRejected",
-		"/mpResourceCDFs/CentiCpu",
-		"/mpResourceCDFs/RSS",
+		"/unexpectedMetric",
 	)
 	nodes := []IOReportProjectionNode{
 		ioProjectionTestNode(
@@ -219,7 +220,7 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
 	require.NoError(t, err)
 	require.Len(t, projected.Fields, len(reference.Metrics))
-	require.Len(t, projected.Report.Metrics, len(reference.Metrics)-1)
+	require.Len(t, projected.Report.Metrics, 10)
 	require.Equal(
 		t,
 		experiment.IOProfileSourceRevision,
@@ -259,15 +260,18 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	starts := ioProjectionFieldForTest(t, projected, "/cdfStarts")
 	require.False(t, starts.Available)
 	require.Contains(t, starts.Unavailable, "not represented")
+	unexpected := ioProjectionFieldForTest(t, projected, "/unexpectedMetric")
+	require.False(t, unexpected.Available)
+	require.Contains(t, unexpected.Unavailable, "outside the pinned")
 
 	projectedAgain, err := ProjectIOClusterAnalysisReport(
-		projected.Report,
+		reference,
 		nodes,
 	)
 	require.NoError(t, err)
-	comparison := CompareProjectedIOAnalysisReport(
+	comparison := CompareIOAnalysisReports(
 		projected.Report,
-		projectedAgain,
+		projectedAgain.Report,
 	)
 	require.True(t, comparison.Compatible)
 	require.Empty(t, comparison.Differences)
@@ -307,7 +311,7 @@ func TestProjectIOClusterAnalysisReportRetainsUnavailableNodeFields(
 	t *testing.T,
 ) {
 	t.Parallel()
-	reference := ioProjectionTestReference(t, "/mpResourceCDFs/RSS")
+	reference := ioProjectionTestReference(t)
 	node := ioProjectionTestNode("dingo", []uint64{1}, nil, 4)
 	node.SlotCadence.ResourceCDFs[0].Samples = []ResourceDistributionSample{{
 		Item: "rRSS/0", Membership: "inside",
@@ -319,14 +323,66 @@ func TestProjectIOClusterAnalysisReportRetainsUnavailableNodeFields(
 		[]IOReportProjectionNode{node},
 	)
 	require.NoError(t, err)
-	require.Empty(t, projected.Report.Metrics)
 	field := ioProjectionFieldForTest(t, projected, "/mpResourceCDFs/RSS")
 	require.False(t, field.Available)
 	require.Contains(t, field.Unavailable, "native counter-interval cadence")
 
 	comparison := CompareProjectedIOAnalysisReport(reference, projected)
 	require.False(t, comparison.Compatible)
-	require.Equal(t, field.Unavailable, comparison.Differences[0].Projected)
+	require.Equal(
+		t,
+		field.Unavailable,
+		ioProjectionDifferenceForTest(
+			t,
+			comparison,
+			"/mpResourceCDFs/RSS",
+		).Projected,
+	)
+}
+
+func ioProjectionDifferenceForTest(
+	t *testing.T,
+	comparison IOReportComparison,
+	path string,
+) IOReportDifference {
+	t.Helper()
+	for _, difference := range comparison.Differences {
+		if difference.Path == path {
+			return difference
+		}
+	}
+	require.FailNow(t, "missing projection difference", path)
+	return IOReportDifference{}
+}
+
+func TestProjectIOClusterAnalysisReportRejectsMissingRequiredPath(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	reference.Metrics = slices.DeleteFunc(
+		reference.Metrics,
+		func(metric IOReportMetric) bool {
+			return metric.Path == "/cdfHostSlots"
+		},
+	)
+
+	_, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{
+			ioProjectionTestNode(
+				"dingo",
+				[]uint64{1},
+				[]string{"1"},
+				4,
+			),
+		},
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"reference IO report is missing required metric /cdfHostSlots",
+	)
 }
 
 func TestIOProjectionCDFMatchesPinnedScalarShape(t *testing.T) {
