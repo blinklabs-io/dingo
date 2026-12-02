@@ -237,3 +237,46 @@ func TestTxIndexEntriesForBlockSkipsInvalidDijkstraChildren(t *testing.T) {
 	require.False(t, entries[0].Valid)
 	require.Equal(t, plain.Hash().Bytes(), entries[1].Hash)
 }
+
+// guardsSet decodes a Dijkstra guards set holding a script credential and
+// then a key-hash credential, in that serialized order.
+func guardsSet(t *testing.T, script, key byte) *dijkstra.DijkstraGuards {
+	t.Helper()
+	raw := []byte{0xd9, 0x01, 0x02, 0x82, 0x82, 0x01, 0x58, 0x1c}
+	raw = append(raw, bytes.Repeat([]byte{script}, common.AddressHashSize)...)
+	raw = append(raw, 0x82, 0x00, 0x58, 0x1c)
+	raw = append(raw, bytes.Repeat([]byte{key}, common.AddressHashSize)...)
+	var guards dijkstra.DijkstraGuards
+	_, err := cbor.Decode(raw, &guards)
+	require.NoError(t, err)
+	return &guards
+}
+
+// The script index reads a guarding redeemer's guards from the level it is
+// handed, so each level of a batch must expose its own body's guards.
+func TestTransactionLevelsExposeGuardingCredentials(t *testing.T) {
+	t.Parallel()
+	tx := subGovTx(
+		t,
+		true,
+		&dijkstra.DijkstraTransactionBody{TxGuards: guardsSet(t, 0xb1, 0xb2)},
+		dijkstra.DijkstraSubTransactionBody{TxGuards: guardsSet(t, 0xc1, 0xc2)},
+	)
+	levels := TransactionLevels(tx)
+	require.Len(t, levels, 2)
+	for idx, want := range []byte{0xc1, 0xb1} {
+		guarded, ok := levels[idx].(interface {
+			GuardingCredentials() []common.Credential
+		})
+		require.True(t, ok, "level %d does not expose GuardingCredentials", idx)
+		guards := guarded.GuardingCredentials()
+		require.Len(t, guards, 2, "level %d", idx)
+		require.EqualValues(t, common.CredentialTypeScriptHash, guards[0].CredType)
+		require.Equal(
+			t,
+			bytes.Repeat([]byte{want}, common.AddressHashSize),
+			guards[0].Credential.Bytes(),
+			"level %d", idx,
+		)
+	}
+}

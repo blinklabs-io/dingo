@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -192,6 +193,52 @@ func TestDerivedFactsEqualTheLedgers(t *testing.T) {
 	requireGoldenFacts(t, raw)
 }
 
+// missingProbe records how many manifest indexes were missing at each
+// IndexBlocks call.
+type missingProbe struct {
+	*Backfill
+	idx     *database.Database
+	missing []int
+}
+
+func (p *missingProbe) IndexBlocks(
+	ctx context.Context,
+	txn *database.Txn,
+	blocks []models.Block,
+) error {
+	names, err := p.idx.Metadata().(metadata.MissingDeferredIndexLister).
+		MissingDeferredIndexes()
+	if err != nil {
+		return err
+	}
+	p.missing = append(p.missing, len(names))
+	return p.Backfill.IndexBlocks(ctx, txn, blocks)
+}
+
+// Replaying the chain with the deferred indexes dropped derives the same facts
+// as the ledger computed, the early batches run without the manifest, and the
+// rebuild restores it before the replay ends.
+func TestDerivedFactsEqualTheLedgersWithDeferredIndexes(t *testing.T) {
+	t.Parallel()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	idx, raw := newEquivalenceIndexer(t, consensus)
+	store, bf, d := deriveParts(t, idx)
+	probe := &missingProbe{Backfill: bf, idx: idx}
+	w := deriveWriterOver(
+		store, indexer.NewDatabaseSource(consensus), probe, bf, d, 700,
+	).WithDeferredIndexes(4000, 3000)
+	require.NoError(t, w.CatchUp(context.Background()))
+
+	require.NotEmpty(t, probe.missing)
+	require.NotZero(t, probe.missing[0], "the first batch runs with the manifest dropped")
+	require.Zero(t, probe.missing[len(probe.missing)-1], "the last batch runs indexed")
+	names, err := idx.Metadata().(metadata.MissingDeferredIndexLister).
+		MissingDeferredIndexes()
+	require.NoError(t, err)
+	require.Empty(t, names)
+	requireGoldenFacts(t, raw)
+}
+
 // pointAt is the last canonical block at or below the given fraction of the
 // chain's last slot.
 func pointAt(
@@ -324,4 +371,68 @@ func TestDerivedFactsFollowARollback(t *testing.T) {
 	require.NoError(t, w.CatchUp(ctx))
 	require.Equal(t, full, factDump(t, raw))
 	requireGoldenFacts(t, raw)
+}
+
+// messageRecorder keeps every record it is given.
+type messageRecorder struct {
+	mu   *sync.Mutex
+	msgs *[]string
+}
+
+func (messageRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h messageRecorder) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	*h.msgs = append(*h.msgs, r.Message)
+	return nil
+}
+
+func (h messageRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h messageRecorder) WithGroup(string) slog.Handler      { return h }
+
+// Every boundary the replay crosses takes its stake distribution from the live
+// aggregate at the SNAP point. Reconstructing it from the whole history at each
+// boundary makes catching up quadratic in the chain's length.
+func TestDerivedBoundaryStakeIsNotReconstructedFromHistory(t *testing.T) {
+	t.Parallel()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	idx, _ := newEquivalenceIndexer(t, consensus)
+	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview",
+		cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	var (
+		mu   sync.Mutex
+		msgs []string
+	)
+	logger := slog.New(messageRecorder{mu: &mu, msgs: &msgs})
+	store, err := indexerdb.NewStore(idx, idx, 10)
+	require.NoError(t, err)
+	bf := NewBackfill(idx, nodeCfg, logger)
+	d, err := indexer.NewDeriver(idx, indexer.DeriveConfig{
+		Logger: logger, NodeConfig: nodeCfg,
+	})
+	require.NoError(t, err)
+	w := deriveWriterOver(
+		store, indexer.NewDatabaseSource(consensus), bf, bf, d, 700,
+	)
+	require.NoError(t, w.CatchUp(context.Background()))
+
+	mu.Lock()
+	defer mu.Unlock()
+	var computed, reconstructed int
+	for _, m := range msgs {
+		switch m {
+		case "computed snap-point stake distribution":
+			computed++
+		case "no snap-point stake distribution for boundary; reading at persist time":
+			reconstructed++
+		}
+	}
+	require.NotZero(t, computed)
+	// Only the genesis epoch, which no block has been indexed under, is
+	// seeded from history.
+	require.LessOrEqual(t, reconstructed, 1)
 }

@@ -50,13 +50,15 @@ func effectiveDumpHistoryMaxItems(requested, defaultItems uint32) uint32 {
 // Collection also stops once the serialized blocks reach maxBytes. A block that
 // would cross the budget is left out, so the page never exceeds it, except that
 // a first block larger than maxBytes is still returned: the continuation token
-// must advance.
+// must advance. timestamp supplies each block's ms timestamp.
 func collectDumpHistoryPage(
+	version wireVersion,
 	ctx context.Context,
 	iter dumpHistoryIterator,
 	maxItems uint32,
 	defaultItems uint32,
 	maxBytes int,
+	timestamp func(slot uint64, hash []byte) (uint64, error),
 ) (out []*sync.AnyChainBlock, lastModel *models.Block, hasMore bool, err error) {
 	maxItems = effectiveDumpHistoryMaxItems(maxItems, defaultItems)
 	if maxItems == 0 {
@@ -80,7 +82,11 @@ func collectDumpHistoryPage(
 		if next.Rollback {
 			continue
 		}
-		acb, err := anyChainBlockFromModel(next.Block)
+		ts, err := timestamp(next.Block.Slot, next.Block.Hash)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		acb, err := anyChainBlockFromModel(version, next.Block, ts)
 		if err != nil {
 			return nil, nil, false, err
 		}

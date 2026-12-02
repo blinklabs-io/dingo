@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"log/slog"
 	"maps"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chainsync"
@@ -173,6 +175,44 @@ func TestEffectiveRunMode(t *testing.T) {
 			cmd := findCmd(t, root, tt.path...)
 			got := effectiveRunMode(cmd, &config.Config{RunMode: tt.runMode})
 			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestValidateChainsCommandAllowsOnlyServingNode(t *testing.T) {
+	// LoadConfig publishes process-global configuration.
+	previous := config.GetConfig()
+	t.Cleanup(func() { config.PublishConfig(previous) })
+
+	configFile := filepath.Join(t.TempDir(), "dingo.yaml")
+	require.NoError(t, os.WriteFile(
+		configFile,
+		[]byte("chains:\n  cardano-a: {}\n"),
+		0o600,
+	))
+	cfg, err := config.LoadConfig(configFile)
+	require.NoError(t, err)
+
+	root := newTestRootCmd()
+	for _, tt := range []struct {
+		name    string
+		path    []string
+		wantErr bool
+	}{
+		{name: "bare node"},
+		{name: "serve", path: []string{"serve"}},
+		{name: "load", path: []string{"load"}, wantErr: true},
+		{name: "sync", path: []string{"sync"}, wantErr: true},
+		{name: "mithril", path: []string{"mithril"}, wantErr: true},
+		{name: "database", path: []string{"database"}, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateChainsCommand(findCmd(t, root, tt.path...), cfg)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "operates on one node")
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

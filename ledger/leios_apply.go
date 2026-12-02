@@ -520,7 +520,8 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 				epochStartSlot:        snapshot.currentEpochStartSlot,
 				preverifiedSignatures: signatures[tx.LeiosHash()],
 			}).pinCommitteeState(snapshot.currentEpoch, pp).
-				pinSyntheticV2CostModel(synthetic)
+				pinSyntheticV2CostModel(synthetic).
+				sharePoolHistory()
 			err = validationEra.ValidateTxFunc(
 				tx,
 				referenceSlot,
@@ -1477,7 +1478,11 @@ func (ls *LedgerState) validateDijkstraLeiosCertificate(
 		)
 	}
 	if ls.config.EndorserBlockValidation != nil {
-		switch ls.config.EndorserBlockValidation(ebHash.Bytes(), ebSlot) {
+		switch ls.config.EndorserBlockValidation(
+			ebHash.Bytes(),
+			ebSlot,
+			block.PrevHash().Bytes(),
+		) {
 		case EndorserBlockValidationPending:
 			return errEndorserBlockValidationPending
 		case EndorserBlockValidationInvalid:

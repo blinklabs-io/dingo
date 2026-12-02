@@ -37,6 +37,7 @@ type ProtocolLedger interface {
 		context.Context,
 		ledger.QueryPoint,
 	) (*ledger.QueryView, error)
+	ActiveSlotCoeff() float64
 	AdvanceLeiosPins(context.Context) error
 	AwaitAppliedSlot(context.Context, uint64) error
 	AwaitChainsyncHeaderAdmission(
@@ -97,4 +98,19 @@ func (o *Ouroboros) ledgerTip() ochainsync.Tip {
 
 func (o *Ouroboros) ledgerSecurityParam() int {
 	return o.chainLedger.SecurityParam()
+}
+
+// ledgerSlotLength returns the length of the slot after the ledger tip, or
+// zero when the ledger cannot convert it.
+func (o *Ouroboros) ledgerSlotLength() time.Duration {
+	slot := o.ledgerTip().Point.Slot
+	start, err := o.ledgerState.SlotToTime(slot)
+	if err != nil {
+		return 0
+	}
+	end, err := o.ledgerState.SlotToTime(slot + 1)
+	if err != nil {
+		return 0
+	}
+	return end.Sub(start)
 }

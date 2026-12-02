@@ -105,6 +105,12 @@ SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
 			txHash,
 		)
 		require.NoError(t, err)
+		// A spend made in SQL must update the holdings' copy of
+		// deleted_slot, as the store's writers do.
+		_, err = raw.Exec(
+			`UPDATE asset_holding SET deleted_slot = (SELECT u.deleted_slot FROM utxo u WHERE u.id = asset_holding.utxo_id)`,
+		)
+		require.NoError(t, err)
 	}
 	return tx
 }
@@ -450,6 +456,42 @@ func TestNodeAdapterAddressUTXOsRejectForeignNetwork(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidAddress)
 }
 
+// Transaction history matches the exact address, so a foreign-network address
+// is rejected rather than listing nothing.
+func TestNodeAdapterAddressTransactionsRejectForeignNetwork(t *testing.T) {
+	t.Parallel()
+	adapter, _, _ := newDBBackedAdapter(t)
+	payment := bytes.Repeat([]byte{0x86}, lcommon.AddressHashSize)
+	params := TransactionRangeParams{
+		Pagination: PaginationParams{
+			Count: 10, Page: 1, Order: PaginationOrderAsc,
+		},
+	}
+	testnet, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		payment,
+		nil,
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		context.Background(), testnet.String(), params,
+	)
+	require.NoError(t, err)
+
+	mainnet, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkMainnet,
+		payment,
+		nil,
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		context.Background(), mainnet.String(), params,
+	)
+	require.ErrorIs(t, err, ErrInvalidAddress)
+}
+
 func seedSummaryOutputs(
 	t *testing.T,
 	adapter *NodeAdapter,
@@ -631,6 +673,7 @@ VALUES (?, ?, ?, 0, ?, 0, '1000000', 0, ?)`)
 		require.NoError(t, err)
 	}
 	require.NoError(t, stmt.Close())
+	testutil.StampUtxoCreatedPositions(t, tx)
 	require.NoError(t, tx.Commit())
 	for start := 0; start < count; start += 1000 {
 		chunk := ids[start:min(start+1000, count)]

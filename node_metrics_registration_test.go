@@ -15,6 +15,7 @@
 package dingo
 
 import (
+	"slices"
 	"sort"
 	"testing"
 
@@ -61,6 +62,72 @@ func TestNewReusesCompatibleRegisteredMetrics(t *testing.T) {
 	require.Equal(t, before, gatheredFamilyNames(t, registry))
 }
 
+func TestNewSeparatesMetricsByChainName(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	baseOptions := metricsRegistrationOptions(registry)
+	firstOptions := append(
+		slices.Clone(baseOptions),
+		WithChainInstanceName("mainnet-a"),
+	)
+	secondOptions := append(
+		slices.Clone(baseOptions),
+		WithChainInstanceName("mainnet-b"),
+	)
+
+	first, err := New(NewConfig(firstOptions...))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, first.Stop()) })
+	second, err := New(NewConfig(secondOptions...))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, second.Stop()) })
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	var chainNames []string
+	for _, family := range families {
+		if family.GetName() != "dingo_build_info" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "chain" {
+					chainNames = append(chainNames, label.GetValue())
+				}
+			}
+		}
+	}
+	sort.Strings(chainNames)
+	require.Equal(t, []string{"mainnet-a", "mainnet-b"}, chainNames)
+}
+
+func TestNewUsesCardanoChainNameByDefault(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	n, err := New(NewConfig(metricsRegistrationOptions(registry)...))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, n.Stop()) })
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	var chainNames []string
+	for _, family := range families {
+		if family.GetName() != "dingo_build_info" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "chain" {
+					chainNames = append(chainNames, label.GetValue())
+				}
+			}
+		}
+	}
+	require.Equal(t, []string{"cardano"}, chainNames)
+}
+
 func TestNewMetricsRegistrationFailureRollsBack(t *testing.T) {
 	t.Parallel()
 
@@ -77,7 +144,7 @@ func TestNewMetricsRegistrationFailureRollsBack(t *testing.T) {
 			t.Parallel()
 
 			registry := prometheus.NewRegistry()
-			// The node registers this name with a "network" label, so a
+			// The node registers this name with "chain" and "network" labels, so a
 			// different label set makes the registration fail without being
 			// an AlreadyRegisteredError.
 			blocker := prometheus.NewGauge(prometheus.GaugeOpts{

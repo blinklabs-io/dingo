@@ -196,7 +196,6 @@ func (n *Node) buildIndexerWriter(
 		PledgeLeverageEnabled:      n.config.pledgeLeverageEnabled,
 		PledgeLeverage:             n.config.pledgeLeverage,
 		FullPotRewardsEnabled:      n.config.fullPotRewardsEnabled,
-		WarmGenesisStake:           n.config.leiosRuntimeEnabled(),
 		Fatal:                      n.cancelForFatal,
 		Moved:                      n.releaseRolledBackBlocks,
 	})

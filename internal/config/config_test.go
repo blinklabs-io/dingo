@@ -31,7 +31,6 @@ import (
 )
 
 func resetGlobalConfig() {
-	midnightYAMLFields = nil
 	globalConfig = &Config{
 		Plugins:                          defaultPluginsConfig(),
 		BindAddr:                         "0.0.0.0",
@@ -324,6 +323,7 @@ mithril:
 			CleanupAfterLoad:       false,
 			VerifyCertificates:     false,
 		},
+		midnightYAMLFields: collectMidnightYAMLFields([]byte(yamlContent)),
 	}
 
 	actual, err := LoadConfig(tmpFile)

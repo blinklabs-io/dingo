@@ -565,6 +565,9 @@ func TestClient_SignFailuresAreThrottled(t *testing.T) {
 		SocketPath: sockPath,
 		Mode:       ModeSign,
 		KESVKey:    vkey,
+		// The dial shares this deadline; the default 500ms times out on a
+		// loaded runner, and nothing here depends on the bound.
+		SignTimeout: 5 * time.Second,
 	})
 	require.NoError(t, err)
 	defer c.Close()

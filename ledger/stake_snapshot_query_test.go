@@ -16,8 +16,10 @@ package ledger
 
 import (
 	"encoding/hex"
+	"fmt"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -405,4 +407,83 @@ func TestQueryStakeSnapshotAllPoolsPV11OmitsZeroStake(t *testing.T) {
 		),
 		"all-zero pool is omitted",
 	)
+}
+
+func TestQueryStakeSnapshotsEpochZeroGenesisWarming(t *testing.T) {
+	t.Parallel()
+	for _, early := range []bool{false, true} {
+		for epoch := range uint64(3) {
+			for _, query := range []string{ssQueryOnePoolHex, ssQueryAllPoolsHex} {
+				t.Run(
+					fmt.Sprintf(
+						"early=%t/epoch=%d/query=%s",
+						early,
+						epoch,
+						query[len(query)-2:],
+					),
+					func(t *testing.T) {
+						t.Parallel()
+						db := fxOpenDB(t)
+						for snapshotEpoch := range uint64(3) {
+							stake := (2*snapshotEpoch + 1) * oneTrillion
+							require.NoError(
+								t,
+								seedDB(
+									t,
+									db,
+								).SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{markSnapshot(t, snapshotEpoch, ssPool1Hex, stake)}, nil),
+							)
+							require.NoError(
+								t,
+								seedDB(
+									t,
+									db,
+								).SaveEpochSummary(epochSummary(snapshotEpoch, stake), nil),
+							)
+						}
+						ls := &LedgerState{db: db}
+						fxAttachLedgerDB(t, ls)
+						if early {
+							zero := uint64(0)
+							ls.config.CardanoNodeConfig = &cardano.CardanoNodeConfig{
+								TestShelleyHardForkAtEpoch: &zero,
+							}
+						}
+						ls.consensus.Store(
+							&consensusSnapshot{
+								currentEpoch: models.Epoch{EpochId: epoch},
+							},
+						)
+						inner := serialisedInner(t, ls, query)
+						var got olocalstatequery.StakeSnapshotsResult
+						_, err := cbor.Decode(inner, &got)
+						require.NoError(t, err)
+						mark := (2*epoch + 1) * oneTrillion
+						var set, goStake uint64
+						if epoch > 0 {
+							set = (2*epoch - 1) * oneTrillion
+						} else if early {
+							set = oneTrillion
+						}
+						if epoch >= 2 || early {
+							goStake = oneTrillion
+						}
+						require.Len(t, got.PoolSnapshots, 1)
+						pool := got.PoolSnapshots[ledger.NewBlake2b224(mustHex(t, ssPool1Hex))]
+						require.NotNil(t, pool)
+						require.EqualValues(t, mark, pool.StakeMark)
+						require.EqualValues(t, set, pool.StakeSet)
+						require.EqualValues(t, goStake, pool.StakeGo)
+						require.Equal(t, mark, got.TotalStakeMark)
+						require.Equal(t, max(uint64(1), set), got.TotalStakeSet)
+						require.Equal(
+							t,
+							max(uint64(1), goStake),
+							got.TotalStakeGo,
+						)
+					},
+				)
+			}
+		}
+	}
 }

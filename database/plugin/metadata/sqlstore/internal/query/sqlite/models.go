@@ -52,9 +52,10 @@ type AppliedTransaction struct {
 }
 
 type AssetHolding struct {
-	UtxoID  int64
-	AssetID int64
-	Amount  sql.NullString
+	UtxoID      int64
+	AssetID     int64
+	Amount      sql.NullString
+	DeletedSlot sql.NullInt64
 }
 
 type AssetIdentity struct {
@@ -586,6 +587,8 @@ type Utxo struct {
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
 	DeletedSlot             sql.NullInt64
+	CreatedSlot             sql.NullInt64
+	CreatedBlockIndex       sql.NullInt64
 }
 
 type UtxoAddress struct {

@@ -61,6 +61,19 @@ func (t transactionBodyLevel) Witnesses() common.TransactionWitnessSet {
 	}
 	return t.Transaction.Witnesses()
 }
+
+// GuardingCredentials forwards the level body's Dijkstra guards. The
+// embedded interface does not expose them, and a guarding redeemer indexes
+// into its own level's guards.
+func (t transactionBodyLevel) GuardingCredentials() []common.Credential {
+	if guarded, ok := t.body.(interface {
+		GuardingCredentials() []common.Credential
+	}); ok {
+		return guarded.GuardingCredentials()
+	}
+	return nil
+}
+
 func (t transactionBodyLevel) Fee() *big.Int { return t.body.Fee() }
 func (t transactionBodyLevel) Inputs() []common.TransactionInput {
 	return t.body.Inputs()

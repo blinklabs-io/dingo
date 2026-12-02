@@ -1415,18 +1415,6 @@ type GovernanceStore interface {
 		termStartSlot uint64,
 		txn Txn,
 	) (bool, error)
-	// RecordDRepActivityEpoch sets a DRep's last activity epoch without
-	// touching its expiry. Historical replay below a Mithril anchor uses it:
-	// the snapshot's DRepState expiry already reflects the dormant-epoch rules
-	// replay does not run, so recomputing expiry from a historical vote or
-	// certificate would replace a correct value with a stale one.
-	RecordDRepActivityEpoch(
-		ctx context.Context,
-		credentialTag uint8,
-		drepCredential []byte,
-		activityEpoch uint64,
-		txn Txn,
-	) error
 	// ResetDormantDRepEpochs resets the dormant-epoch count as of slot.
 	ResetDormantDRepEpochs(ctx context.Context, slot uint64, txn Txn) error
 	// ResolvePoolRewardAccountAutoVotes classifies each PoolStakeSnapshot

@@ -524,6 +524,32 @@ func blockNumberContiguous(eraId uint8, blockNumber, parentNumber uint64) bool {
 	return false
 }
 
+// headerBlockNumberFollows reports whether a header's block number follows its
+// parent's. With the parent's kind known it applies the rule full block
+// validation enforces: a Byron epoch-boundary block takes the number of a
+// regular parent, and every other block, including a boundary block after a
+// boundary block, takes parent+1. Without it, it falls back to
+// blockNumberContiguous.
+func headerBlockNumberFollows(
+	eraId uint8,
+	boundary bool,
+	blockNumber, parentNumber uint64,
+	parent SlotParent,
+	parentFound bool,
+) bool {
+	if !parentFound {
+		return blockNumberContiguous(eraId, blockNumber, parentNumber)
+	}
+	// parent.Known is deliberately not consulted: Boundary comes from the
+	// stored block type, and a Byron boundary block's type always has a known
+	// era, so a parent of unknown era is never a boundary block. Falling back
+	// for it would readmit a boundary header numbered parent+1.
+	if boundary && !parent.Boundary {
+		return blockNumber == parentNumber
+	}
+	return blockNumber == parentNumber+1
+}
+
 // firstBlockNumber is the block number of the first block of a Cardano chain,
 // and the only value accepted for the first block of a chain that has been
 // emptied back to origin. Ouroboros numbers the first block after genesis 0 --
@@ -776,28 +802,10 @@ func (c *Chain) addBlockHeader(
 				hex.EncodeToString(headerTip.Point.Hash),
 			)
 		}
-		// Bind the header's self-reported block number to the parent's. The
-		// header chains onto the tip (prev hash matched above), so its block
-		// number must be contiguous: exactly parent+1 for Shelley-era and
-		// later. Byron epoch-boundary blocks reuse the parent's number, so in
-		// the Byron era both parent and parent+1 are accepted. Rejecting a
-		// non-contiguous number stops a forged (inflated) block number from
-		// entering the chain and winning chain selection's longest-chain rule.
-		if !blockNumberContiguous(
-			header.Era().Id,
-			queued.blockNumber,
-			headerTip.BlockNumber,
-		) {
-			return NewBlockNumberNotContiguousError(
-				headerHash.String(),
-				queued.blockNumber,
-				headerTip.BlockNumber,
-			)
-		}
 		// The prev-hash check above makes the header tip this header's
-		// parent. A Byron epoch-boundary header passes the block-number rule
-		// with its parent's number and carries no signature, so this is the
-		// only check that keeps one from extending a post-Byron block.
+		// parent. A Byron epoch-boundary header carries no signature, so the
+		// era-order check below is the only one that keeps one from extending
+		// a post-Byron block.
 		parent, found, err := c.parentLinkLocked(ctx, queued.prevHash)
 		if err != nil {
 			return fmt.Errorf(
@@ -810,6 +818,24 @@ func (c *Chain) addBlockHeader(
 			if err := CheckEraOrder(header.Era().Id, parent.EraId); err != nil {
 				return fmt.Errorf("header %s: %w", headerHash.String(), err)
 			}
+		}
+		// Bind the header's self-reported block number to the parent's, so a
+		// forged (inflated) number cannot enter header ranking and win chain
+		// selection's longest-chain rule, nor steer peer choice and fetching
+		// toward a header whose block later fails to apply.
+		if !headerBlockNumberFollows(
+			header.Era().Id,
+			IsByronBoundaryHeader(header),
+			queued.blockNumber,
+			headerTip.BlockNumber,
+			parent,
+			found,
+		) {
+			return NewBlockNumberNotContiguousError(
+				headerHash.String(),
+				queued.blockNumber,
+				headerTip.BlockNumber,
+			)
 		}
 		if !found {
 			parent = SlotParent{Slot: headerTip.Point.Slot}

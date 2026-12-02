@@ -16,12 +16,15 @@ package utxorpc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,6 +44,8 @@ import (
 type submitServiceServer struct {
 	submitconnect.UnimplementedSubmitServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 func waitForTxConfirmedTransaction(
@@ -350,9 +355,21 @@ func (s *submitServiceServer) EvalTx(
 		return nil, err
 	}
 	// Populate response
-	redeemerData := redeemerPlutusDataByKey(tx)
-	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerExUnits))
-	for key, val := range redeemerExUnits {
+	redeemerData := redeemerDataByKey(tx)
+	// cardano-node lists redeemers in (purpose, index) order; ranging over
+	// the map alone would order them differently on every call.
+	redeemerKeys := slices.SortedFunc(
+		maps.Keys(redeemerExUnits),
+		func(a, b lcommon.RedeemerKey) int {
+			return cmp.Or(
+				cmp.Compare(a.Tag, b.Tag),
+				cmp.Compare(a.Index, b.Index),
+			)
+		},
+	)
+	tmpRedeemers := make([]*cardano.Redeemer, 0, len(redeemerKeys))
+	for _, key := range redeemerKeys {
+		val := redeemerExUnits[key]
 		purpose := cardano.RedeemerPurpose(key.Tag + 1)
 		if _, ok := cardano.RedeemerPurpose_name[int32(purpose)]; !ok {
 			continue
@@ -366,16 +383,19 @@ func (s *submitServiceServer) EvalTx(
 				Memory: uint64(val.Memory), // nolint:gosec
 			},
 		}
-		if pd, ok := redeemerData[key]; ok {
-			payload, payloadErr := plutusDataToCardano(pd)
-			if payloadErr != nil {
-				s.utxorpc.config.Logger.Warn(
-					"Could not map redeemer Plutus data",
-					"error",
-					payloadErr,
-				)
-			} else {
-				r.Payload = payload
+		if datum, ok := redeemerData[key]; ok {
+			r.OriginalCbor = datum.Cbor()
+			if datum.Data != nil {
+				payload, payloadErr := plutusDataToCardano(datum.Data)
+				if payloadErr != nil {
+					s.utxorpc.config.Logger.Warn(
+						"Could not map redeemer Plutus data",
+						"error",
+						payloadErr,
+					)
+				} else {
+					r.Payload = payload
+				}
 			}
 		}
 		tmpRedeemers = append(tmpRedeemers, r)
@@ -452,15 +472,77 @@ func (s *submitServiceServer) ReadMempool(
 	)
 	mempoolItems := make([]*submit.TxInMempool, 0, len(txs))
 	for _, tx := range txs {
-		record := &submit.TxInMempool{
-			NativeBytes: tx.Cbor,
-			Stage:       submit.Stage_STAGE_MEMPOOL,
-		}
-		mempoolItems = append(mempoolItems, record)
+		mempoolItems = append(
+			mempoolItems,
+			s.mempoolTxRecord(tx.Hash, tx.Type, tx.Cbor, nil),
+		)
 	}
 	resp.Items = mempoolItems
 
 	return connect.NewResponse(resp), nil
+}
+
+// mempoolTxRecord builds the TxInMempool for a pooled transaction, decoding
+// txCbor with the era the pool recorded unless the caller already holds the
+// decoded tx. The pool admitted these bytes, so decoding normally succeeds;
+// if decoding or conversion fails the item is still reported, referenced by
+// the pool's hash and without a parsed form, so a snapshot never silently
+// omits a pooled transaction.
+func (s *submitServiceServer) mempoolTxRecord(
+	hash string,
+	txType uint,
+	txCbor []byte,
+	tx gledger.Transaction,
+) *submit.TxInMempool {
+	record := &submit.TxInMempool{
+		NativeBytes: txCbor,
+		Stage:       submit.Stage_STAGE_MEMPOOL,
+	}
+	if ref, err := hex.DecodeString(hash); err == nil &&
+		len(ref) == len(lcommon.Blake2b256{}) {
+		record.Ref = ref
+	}
+	if tx == nil {
+		decoded, err := safedecode.Transaction(txType, txCbor)
+		if err != nil || decoded == nil {
+			s.utxorpc.config.Logger.Warn(
+				"failed to decode mempool transaction",
+				"hash", hash,
+				"error", err,
+			)
+			return record
+		}
+		tx = decoded
+	}
+	record.Ref = tx.Hash().Bytes()
+	parsed, err := convertMempoolTx(s.version, tx)
+	if err != nil {
+		s.utxorpc.config.Logger.Warn(
+			"failed to convert mempool transaction",
+			"hash", hash,
+			"error", err,
+		)
+		return record
+	}
+	record.ParsedState = &submit.TxInMempool_Cardano{Cardano: parsed}
+	return record
+}
+
+// convertMempoolTx converts a pooled transaction, reporting a panic inside the
+// conversion as an error. The transaction stays in the pool, so a panic left
+// to unwind would fail every ReadMempool until it leaves; as an error, the
+// item falls back to its reference and native bytes like a decode failure.
+func convertMempoolTx(
+	version wireVersion,
+	tx gledger.Transaction,
+) (ret *cardano.Tx, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			ret = nil
+			err = fmt.Errorf("convert transaction: panic: %v", recovered)
+		}
+	}()
+	return version.cardanoTx(tx)
 }
 
 // WatchMempool subscribes to mempool add-transaction events and streams
@@ -472,6 +554,14 @@ func (s *submitServiceServer) WatchMempool(
 	req *connect.Request[submit.WatchMempoolRequest],
 	stream *connect.ServerStream[submit.WatchMempoolResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&submit.TxInMempool{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -549,11 +639,10 @@ func (s *submitServiceServer) WatchMempool(
 			if !shouldSend {
 				return
 			}
+			record := s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx)
+			mask.apply(record)
 			if err := queue.offer(&submit.WatchMempoolResponse{
-				Tx: &submit.TxInMempool{
-					NativeBytes: txRawBytes,
-					Stage:       submit.Stage_STAGE_MEMPOOL,
-				},
+				Tx: record,
 			}); err != nil {
 				select {
 				case errCh <- err:

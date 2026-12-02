@@ -256,6 +256,12 @@ func (stubQueryDatabase) Ready(indexerdb.Kind) (bool, error) {
 // ledger instead of the query database.
 type panicLedger struct{ UtxorpcLedgerState }
 
+// SlotToTime is genesis arithmetic rather than a ledger data read, so the
+// chain points a query reports may still take their timestamps from it.
+func (panicLedger) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
+}
+
 func newQuerySrv(db QueryDatabase) *queryServiceServer {
 	return &queryServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
 		Logger:        discardLogger(),
@@ -697,8 +703,38 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Len(t, rd.Msg.GetValues(), 1)
+	// A field mask selects fields of each datum, and keeps the ledger tip.
+	masked, err := cli.ReadData(ctx, connect.NewRequest(
+		&query.ReadDataRequest{
+			Keys:      [][]byte{hash.Bytes()},
+			FieldMask: maskOf("key"),
+		},
+	))
+	require.NoError(t, err)
+	require.Len(t, masked.Msg.GetValues(), 1)
+	require.Equal(t, hash.Bytes(), masked.Msg.GetValues()[0].GetKey())
+	require.Empty(t, masked.Msg.GetValues()[0].GetNativeBytes())
+	require.Nil(t, masked.Msg.GetValues()[0].GetCardano())
+	require.NotNil(t, masked.Msg.GetLedgerTip())
 	_, err = cli.ReadData(ctx, connect.NewRequest(
 		&query.ReadDataRequest{Keys: [][]byte{bytes.Repeat([]byte{0x77}, 32)}},
 	))
 	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+
+	// The output carries the inline datum itself, not only its hash.
+	datumRead, err := cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{
+			{Hash: txid(0x20), Index: 0},
+		}},
+	))
+	require.NoError(t, err)
+	require.Len(t, datumRead.Msg.GetItems(), 1)
+	gotDatum := datumRead.Msg.GetItems()[0].GetCardano().GetDatum()
+	require.Equal(t, hash.Bytes(), gotDatum.GetHash())
+	require.Equal(
+		t, int64(4242), gotDatum.GetPayload().GetBigInt().GetInt(),
+	)
+	rawDatum, err := data.Encode(datum)
+	require.NoError(t, err)
+	require.Equal(t, rawDatum, gotDatum.GetOriginalCbor())
 }

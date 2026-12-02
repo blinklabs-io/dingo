@@ -181,6 +181,8 @@ type NodeAdapter struct {
 	summaryLimits addressSummaryLimits
 	// activePools caches the ordered active pool list per tip point.
 	activePools activePoolCache
+	// liveStakeTotal caches the network-wide live stake per tip point.
+	liveStakeTotal tipCache[uint64]
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
@@ -917,11 +919,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 		circulating = total - treasury - locked
 	}
 
-	activeStakeEpoch := uint64(0)
-	currentEpoch := a.ledgerState.CurrentEpoch()
-	if currentEpoch >= 2 {
-		activeStakeEpoch = currentEpoch - 2
-	}
+	activeStakeEpoch := activeStakeLabel(a.ledgerState.CurrentEpoch())
 	activeStake, err := meta.GetTotalActiveStake(
 		activeStakeEpoch,
 		"mark",
@@ -935,7 +933,7 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 		)
 	}
 
-	liveStake, err := a.liveStake(txn.Metadata())
+	liveStake, err := a.liveStake(ctx, txn)
 	if err != nil {
 		return NetworkInfo{}, err
 	}
@@ -1231,13 +1229,9 @@ func (a *NodeAdapter) AssetAddresses(
 	assetName []byte,
 	params PaginationParams,
 ) ([]AssetHolderInfo, int, error) {
-	policyIDBytes, err := hex.DecodeString(policyID)
+	policy, err := decodePolicyID(policyID)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"decode asset policy ID %q: %w",
-			policyID,
-			err,
-		)
+		return nil, 0, err
 	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
@@ -1247,7 +1241,7 @@ func (a *NodeAdapter) AssetAddresses(
 		return nil, 0, ErrInvalidPaginationParameters
 	}
 	rows, total, err := db.AssetHolders(ctx, models.AssetHolderQuery{
-		PolicyID:   policyIDBytes,
+		PolicyID:   policy[:],
 		AssetName:  assetName,
 		Descending: params.Order == PaginationOrderDesc,
 		Limit:      params.Count,
@@ -1262,12 +1256,19 @@ func (a *NodeAdapter) AssetAddresses(
 		)
 	}
 	if total == 0 {
-		return nil, 0, fmt.Errorf(
-			"asset %s%x: %w",
-			policyID,
-			assetName,
-			ErrAssetNotFound,
-		)
+		known, err := a.assetKnown(policy, assetName, txn.Metadata())
+		if err != nil {
+			return nil, 0, err
+		}
+		if !known {
+			return nil, 0, fmt.Errorf(
+				"asset %s%x: %w",
+				policyID,
+				assetName,
+				ErrAssetNotFound,
+			)
+		}
+		return []AssetHolderInfo{}, 0, nil
 	}
 	holders := make([]AssetHolderInfo, len(rows))
 	for i := range rows {
@@ -1871,24 +1872,44 @@ func (a *NodeAdapter) drepAnchorMetadata(
 	return ret
 }
 
-// liveStake returns the delegated stake across every active pool for the
-// network-wide live-stake total, summed by the database. txn scopes the read
-// to the caller's transaction (nil for no transaction, matching every other
-// call in this file that takes a *types.Txn-shaped parameter): passing the
-// caller's txn
-// keeps this read in the same snapshot as the caller's other reads, rather
-// than potentially straddling a block boundary against them.
-func (a *NodeAdapter) liveStake(txn dbtypes.Txn) (uint64, error) {
-	total, err := a.db().Metadata().
-		GetActivePoolStakeTotal(txn)
+// liveStake returns the delegated stake across every active pool, the
+// network-wide live-stake total, read within txn so it stays in the same
+// snapshot as the caller's other reads.
+//
+// The database ranks every pool registration and retirement certificate to
+// find the active pools, then sums their pool_live_stake rows. The total is
+// cached under the tip stored in the snapshot it was read from (see
+// tipCacheKey): requests at one tip share one computation, and a block
+// applied or rolled back moves the tip and so recomputes it. The tip is read
+// from txn rather than from the ledger, whose tip can leave and return to the
+// same point while txn's snapshot is read.
+func (a *NodeAdapter) liveStake(
+	ctx context.Context,
+	txn *database.Txn,
+) (uint64, error) {
+	db := a.db()
+	tip, err := db.GetTip(txn)
 	if err != nil {
-		return 0, fmt.Errorf("get active pool stake total: %w", err)
+		return 0, fmt.Errorf("get tip: %w", err)
 	}
-	rewards, err := a.db().Metadata().GetActivePoolRewardBalanceTotal(txn)
-	if err != nil {
-		return 0, fmt.Errorf("get active pool reward balance total: %w", err)
-	}
-	return addCoin(total, rewards)
+	return a.liveStakeTotal.get(
+		ctx,
+		tipCacheKey{slot: tip.Point.Slot, hash: string(tip.Point.Hash)},
+		func() (uint64, error) {
+			total, err := db.Metadata().GetActivePoolStakeTotal(txn.Metadata())
+			if err != nil {
+				return 0, fmt.Errorf("get active pool stake total: %w", err)
+			}
+			rewards, err := db.Metadata().
+				GetActivePoolRewardBalanceTotal(txn.Metadata())
+			if err != nil {
+				return 0, fmt.Errorf(
+					"get active pool reward balance total: %w", err,
+				)
+			}
+			return addCoin(total, rewards)
+		},
+	)
 }
 
 // addPoolRewardBalances adds each pool's delegated reward balances to its
@@ -2238,11 +2259,7 @@ func (a *NodeAdapter) PoolsExtended(
 	}
 
 	activeStakeByPool := make(map[string]uint64, len(poolKeyHashes))
-	currentEpoch := a.ledgerState.CurrentEpoch()
-	activeStakeEpoch := uint64(0)
-	if currentEpoch >= 2 {
-		activeStakeEpoch = currentEpoch - 2
-	}
+	activeStakeEpoch := activeStakeLabel(a.ledgerState.CurrentEpoch())
 	snapshots, err := db.Metadata().GetPoolStakeSnapshotsForPools(
 		activeStakeEpoch,
 		"mark",
@@ -3598,14 +3615,14 @@ type assetFilter struct {
 	assetName []byte
 }
 
-func (a *NodeAdapter) addressUTXOs(ctx context.Context,
+// parseUTxOAddress parses the address of a UTxO listing. Errors wrap
+// ErrInvalidAddress.
+func (a *NodeAdapter) parseUTxOAddress(
 	address string,
-	params PaginationParams,
-	filter *assetFilter,
-) ([]AddressUTXOInfo, int, error) {
+) (lcommon.Address, error) {
 	addr, err := lcommon.NewAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
+		return lcommon.Address{}, fmt.Errorf(
 			"parse address %q: %w: %w",
 			address,
 			ErrInvalidAddress,
@@ -3615,11 +3632,29 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	// The match is on the exact address, so a foreign-network address would
 	// list nothing rather than being rejected as Blockfrost does.
 	if addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
+		return lcommon.Address{}, fmt.Errorf(
 			"address %q network mismatch: %w",
 			address,
 			ErrInvalidAddress,
 		)
+	}
+	return addr, nil
+}
+
+// ValidateUTxOAddress reports whether the UTxO listings accept address.
+func (a *NodeAdapter) ValidateUTxOAddress(address string) error {
+	_, err := a.parseUTxOAddress(address)
+	return err
+}
+
+func (a *NodeAdapter) addressUTXOs(ctx context.Context,
+	address string,
+	params PaginationParams,
+	filter *assetFilter,
+) ([]AddressUTXOInfo, int, error) {
+	addr, err := a.parseUTxOAddress(address)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	pattern, err := models.ExactUtxoAddressPattern(addr)
@@ -3891,6 +3926,15 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
+	// The match is on the exact address, so a foreign-network address would
+	// list nothing rather than being rejected as Blockfrost does.
+	if addr.NetworkId() != uint(a.networkID()) {
+		return nil, 0, fmt.Errorf(
+			"address %q network mismatch: %w",
+			address,
+			ErrInvalidAddress,
+		)
+	}
 
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
 		ctx, params.From, true,
@@ -4113,7 +4157,9 @@ func (a *NodeAdapter) Transaction(
 	ctx context.Context,
 	hash []byte,
 ) (TransactionInfo, error) {
-	tx, block, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, block, decodedTx, earlierInBlock, err := a.decodedTransactionInBlock(
+		ctx, hash,
+	)
 	if err != nil {
 		return TransactionInfo{}, err
 	}
@@ -4156,7 +4202,14 @@ func (a *NodeAdapter) Transaction(
 	if tx.CollateralReturn != nil && !tx.Valid {
 		utxoCount++
 	}
-	deposit, err := a.transactionDeposit(ctx, decodedTx, block.Type, tx.Slot)
+	// Transaction types share era IDs; block types are one higher.
+	deposit, err := a.transactionDeposit(
+		ctx,
+		decodedTx,
+		uint(decodedTx.Type()), //nolint:gosec // era IDs are small
+		tx.Slot,
+		earlierInBlock,
+	)
 	if err != nil {
 		return TransactionInfo{}, fmt.Errorf(
 			"calculate deposit for transaction %x: %w",
@@ -4199,6 +4252,10 @@ func (a *NodeAdapter) Transaction(
 // works while the sentinel is the outermost prefix.
 type TransactionRejectedError struct {
 	Cause error
+	// AllInputsSpent marks a Conway rejection in which none of the
+	// transaction's spending inputs exist, the case cardano-node reports as a
+	// mempool failure ahead of every ledger rule.
+	AllInputsSpent bool
 }
 
 func (e *TransactionRejectedError) Error() string {
@@ -4295,7 +4352,10 @@ func (a *NodeAdapter) TransactionSubmit(
 				err,
 			)
 		}
-		return "", &TransactionRejectedError{Cause: err}
+		return "", &TransactionRejectedError{
+			Cause:          err,
+			AllInputsSpent: allSpendInputsMissing(tx, err),
+		}
 	}
 	return tx.Hash().String(), nil
 }
@@ -4371,7 +4431,7 @@ func (a *NodeAdapter) TransactionCBOR(
 	ctx context.Context,
 	hash []byte,
 ) ([]byte, error) {
-	_, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	_, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4434,7 +4494,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 	ctx context.Context,
 	hash []byte,
 ) (TransactionUTXOsInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return TransactionUTXOsInfo{}, err
 	}
@@ -4469,6 +4529,12 @@ func (a *NodeAdapter) TransactionUTXOs(
 				decodedOutput,
 			)
 		}
+		// Blockfrost reports no consumer for a collateral output, even one a
+		// later transaction spent.
+		var consumedByTx *string
+		if !isCollateralReturn {
+			consumedByTx = optionalHexString(output.SpentAtTxHash)
+		}
 		outputs = append(outputs, TransactionOutputInfo{
 			Address:             address,
 			Amount:              addressAmountsFromUtxo(output),
@@ -4476,6 +4542,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 			DataHash:            optionalHexString(output.DatumHash),
 			InlineDatum:         inlineDatum,
 			ReferenceScriptHash: referenceScriptHash,
+			ConsumedByTx:        consumedByTx,
 			Collateral:          isCollateralReturn,
 		})
 	}
@@ -4619,7 +4686,7 @@ func (a *NodeAdapter) TransactionDelegations(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionDelegationInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4695,7 +4762,7 @@ func (a *NodeAdapter) TransactionStakeAddresses(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionStakeAddressInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4767,7 +4834,7 @@ func (a *NodeAdapter) TransactionWithdrawals(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionWithdrawalInfo, error) {
-	_, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	_, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4791,7 +4858,7 @@ func (a *NodeAdapter) TransactionMIRs(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionMIRInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4862,7 +4929,7 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionPoolUpdateInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4956,7 +5023,7 @@ func (a *NodeAdapter) TransactionPoolRetires(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionPoolRetireInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -4991,7 +5058,7 @@ func (a *NodeAdapter) TransactionRedeemers(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionRedeemerInfo, error) {
-	tx, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	tx, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -5083,7 +5150,7 @@ func (a *NodeAdapter) TransactionRequiredSigners(
 	ctx context.Context,
 	hash []byte,
 ) ([]TransactionRequiredSignerInfo, error) {
-	_, _, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
+	_, decodedTx, err := a.decodedTransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -5130,36 +5197,58 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 	return ret, nil
 }
 
-func findTransactionInSlice(
+// transactionIndexInSlice returns the position of the transaction with hash
+// in txs, trying the stored block index first, or -1 when it is absent.
+func transactionIndexInSlice(
 	txs []lcommon.Transaction,
 	hash []byte,
 	index uint32,
-) lcommon.Transaction {
+) int {
 	if int(index) < len(txs) && bytes.Equal(txs[index].Hash().Bytes(), hash) {
-		return txs[index]
+		return int(index)
 	}
-	for _, tx := range txs {
+	for i, tx := range txs {
 		if bytes.Equal(tx.Hash().Bytes(), hash) {
-			return tx
+			return i
 		}
 	}
-	return nil
+	return -1
 }
 
 func (a *NodeAdapter) decodedTransactionByHash(
 	ctx context.Context,
 	hash []byte,
-) (*models.Transaction, models.Block, lcommon.Transaction, error) {
+) (*models.Transaction, lcommon.Transaction, error) {
+	tx, _, decodedTx, _, err := a.decodedTransactionInBlock(ctx, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tx, decodedTx, nil
+}
+
+// decodedTransactionInBlock returns the stored transaction with hash, its
+// block, the decoded transaction and the decoded transactions before it in
+// the block.
+func (a *NodeAdapter) decodedTransactionInBlock(
+	ctx context.Context,
+	hash []byte,
+) (
+	*models.Transaction,
+	models.Block,
+	lcommon.Transaction,
+	[]lcommon.Transaction,
+	error,
+) {
 	tx, err := a.db().GetTransactionByHash(ctx, hash, nil)
 	if err != nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"get transaction by hash %x: %w",
 			hash,
 			err,
 		)
 	}
 	if tx == nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"transaction %x: %w",
 			hash,
 			ErrTransactionNotFound,
@@ -5168,14 +5257,14 @@ func (a *NodeAdapter) decodedTransactionByHash(
 	block, err := a.ledgerState.BlockByHash(ctx, tx.BlockHash)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
-			return nil, models.Block{}, nil, fmt.Errorf(
+			return nil, models.Block{}, nil, nil, fmt.Errorf(
 				"transaction %x block %x: %w",
 				hash,
 				tx.BlockHash,
 				ErrTransactionNotFound,
 			)
 		}
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"get block for transaction %x: %w",
 			hash,
 			err,
@@ -5183,23 +5272,23 @@ func (a *NodeAdapter) decodedTransactionByHash(
 	}
 	decodedTransactions, err := a.ledgerState.BlockTransactions(ctx, block)
 	if err != nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"get transactions for block %x for transaction %x: %w",
 			tx.BlockHash,
 			hash,
 			err,
 		)
 	}
-	decodedTx := findTransactionInSlice(decodedTransactions, hash, tx.BlockIndex)
-	if decodedTx == nil {
-		return nil, models.Block{}, nil, fmt.Errorf(
+	index := transactionIndexInSlice(decodedTransactions, hash, tx.BlockIndex)
+	if index < 0 || index >= len(decodedTransactions) {
+		return nil, models.Block{}, nil, nil, fmt.Errorf(
 			"transaction %x not found in block %x: %w",
 			hash,
 			tx.BlockHash,
 			ErrTransactionNotFound,
 		)
 	}
-	return tx, block, decodedTx, nil
+	return tx, block, decodedTransactions[index], decodedTransactions[:index], nil
 }
 
 type transactionCertificate struct {
@@ -5357,6 +5446,21 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 			Tag:   lcommon.RedeemerTag(redeemer.Tag),
 			Index: redeemer.Index,
 		}
+		if key.Tag == lcommon.RedeemerTagGuarding {
+			scriptHash, err := guardingRedeemerScriptHash(decodedTx, key.Index)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"resolve guarding redeemer for transaction %x index=%d: %w",
+					hash,
+					redeemer.Index,
+					err,
+				)
+			}
+			ret[key] = transactionRedeemerMetadata{
+				ScriptHash: hex.EncodeToString(scriptHash.Bytes()),
+			}
+			continue
+		}
 		purpose, err := gscript.BuildScriptPurpose(
 			key,
 			resolvedInputs,
@@ -5407,6 +5511,37 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 		ret[key] = metadata
 	}
 	return ret, nil
+}
+
+// guardingRedeemerScriptHash resolves a guarding redeemer, which
+// gscript.BuildScriptPurpose cannot: it takes no guards set. The index is a
+// position in the body's guards (key 14) in serialized order, and only a
+// script credential there names a script.
+func guardingRedeemerScriptHash(
+	tx lcommon.Transaction,
+	index uint32,
+) (lcommon.ScriptHash, error) {
+	var guards []lcommon.Credential
+	if guarded, ok := tx.(interface {
+		GuardingCredentials() []lcommon.Credential
+	}); ok {
+		guards = guarded.GuardingCredentials()
+	}
+	if uint64(index) >= uint64(len(guards)) {
+		return lcommon.ScriptHash{}, fmt.Errorf(
+			"guard index %d out of range of %d guards",
+			index,
+			len(guards),
+		)
+	}
+	guard := guards[index]
+	if guard.CredType != lcommon.CredentialTypeScriptHash {
+		return lcommon.ScriptHash{}, fmt.Errorf(
+			"guard index %d is not a script credential",
+			index,
+		)
+	}
+	return lcommon.ScriptHash(guard.Credential), nil
 }
 
 func (a *NodeAdapter) transactionInputInfoFromUtxo(
@@ -5560,7 +5695,7 @@ func redeemerPurpose(tag lcommon.RedeemerTag) string {
 	case lcommon.RedeemerTagProposing:
 		return "proposing"
 	case lcommon.RedeemerTagGuarding:
-		return "guarding"
+		return "guard"
 	default:
 		return ""
 	}
@@ -5750,23 +5885,57 @@ func aggregateTransactionOutputAmount(
 func (a *NodeAdapter) transactionDeposit(
 	ctx context.Context,
 	tx lcommon.Transaction,
-	blockEraID uint,
+	eraID uint,
 	slot uint64,
+	earlierInBlock []lcommon.Transaction,
 ) (uint64, error) {
-	return a.transactionDepositFrom(a.db(), ctx, tx, blockEraID, slot)
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	return a.transactionDepositFrom(db, ctx, tx, eraID, slot, &poolStateBefore{
+		ctx:          ctx,
+		db:           db,
+		txn:          txn,
+		slot:         slot,
+		storedBefore: slot,
+		preceding:    bodiesAppliedBefore(earlierInBlock, tx),
+	})
 }
 
-// transactionDepositFrom prices the deposits of tx with the protocol
-// parameters stored in db.
+// bodiesAppliedBefore returns the transaction bodies the ledger applies
+// before tx's own body: every level of the earlier transactions, then tx's
+// Dijkstra sub-transactions, each in ledger apply order.
+func bodiesAppliedBefore(
+	earlier []lcommon.Transaction,
+	tx lcommon.Transaction,
+) []lcommon.Transaction {
+	var ret []lcommon.Transaction
+	for _, e := range earlier {
+		ret = append(ret, ledger.TransactionLevelsForApply(e)...)
+	}
+	levels := ledger.TransactionLevelsForApply(tx)
+	return append(ret, levels[:len(levels)-1]...)
+}
+
+// transactionDepositFrom prices the deposits of tx under the rules of era
+// eraID, an era ID rather than a block type, with the protocol parameters
+// stored in db. pools is the pool registration state tx is validated against.
 func (a *NodeAdapter) transactionDepositFrom(
 	db *database.Database,
 	ctx context.Context,
 	tx lcommon.Transaction,
-	blockEraID uint,
+	eraID uint,
 	slot uint64,
+	pools *poolStateBefore,
 ) (uint64, error) {
-	blockEra := eras.GetEraById(blockEraID)
-	if blockEra == nil || blockEra.CertDepositFunc == nil {
+	era := eras.GetEraById(eraID)
+	if era == nil || era.CertDepositFunc == nil {
+		return 0, nil
+	}
+	// A transaction that fails phase-2 validation applies only its
+	// collateral: the ledger stages none of its certificates and charges no
+	// deposit.
+	if !tx.IsValid() {
 		return 0, nil
 	}
 	pparams, err := a.protocolParamsForSlotFrom(db, ctx, slot)
@@ -5774,17 +5943,148 @@ func (a *NodeAdapter) transactionDepositFrom(
 		return 0, err
 	}
 	var total uint64
+	// The ledger charges a pool registration's deposit at most once per pool
+	// in a transaction, and only when the pool is not registered before it;
+	// re-registering a registered pool updates its parameters for free.
+	seenPools := make(map[lcommon.PoolKeyHash]struct{})
 	for _, cert := range tx.Certificates() {
-		deposit, err := blockEra.CertDepositFunc(cert, pparams)
+		deposit, err := era.CertDepositFunc(cert, pparams)
 		if err != nil {
 			if errors.Is(err, eras.ErrIncompatibleProtocolParams) {
 				return 0, nil
 			}
 			return 0, err
 		}
+		if reg, ok := cert.(*lcommon.PoolRegistrationCertificate); ok &&
+			deposit > 0 {
+			if _, seen := seenPools[reg.Operator]; seen {
+				continue
+			}
+			seenPools[reg.Operator] = struct{}{}
+			due, err := lcommon.PoolRegistrationDepositDue(
+				pools, pools.slot, reg.Operator,
+			)
+			if err != nil {
+				return 0, fmt.Errorf(
+					"pool %x registration deposit: %w",
+					reg.Operator.Bytes(),
+					err,
+				)
+			}
+			if !due {
+				continue
+			}
+		}
 		total += deposit
 	}
 	return total, nil
+}
+
+// poolStateBefore is the pool registration state immediately before a
+// transaction body, for lcommon.PoolRegistrationDepositDue. That rule reads
+// only PoolCurrentState and EpochForSlot; the embedded LedgerState is nil and
+// any other query panics.
+//
+// The stored pool rows already include the transaction's own certificates
+// and those of the transactions after it in its block, so only rows before
+// storedBefore are read, and the certificates of the bodies applied before
+// it in the block are replayed on top of them in apply order.
+type poolStateBefore struct {
+	lcommon.LedgerState
+	ctx context.Context
+	db  *database.Database
+	// txn is the read every stored-state query shares, so they see one
+	// snapshot. A database serving pools from a PoolSource reads its
+	// committed state without it.
+	txn *database.Txn
+	// slot is the slot the transaction is validated at.
+	slot uint64
+	// storedBefore bounds the stored rows that precede the transaction.
+	storedBefore uint64
+	// preceding holds the bodies applied before the transaction's own body
+	// that are not among the stored rows before storedBefore.
+	preceding []lcommon.Transaction
+}
+
+// PoolCurrentState reports the pool's latest registration and the epoch of
+// its pending retirement, as ledger.PoolLatestEvents resolves them, from the
+// state before the transaction. PoolRegistered reads only whether the
+// registration is present, so a placeholder certificate stands in for it.
+func (s *poolStateBefore) PoolCurrentState(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, *uint64, error) {
+	history := &models.Pool{}
+	// GetPools loads every registration and retirement. GetPool loads only
+	// the newest of each, which hides the earlier rows once a row after
+	// storedBefore is dropped.
+	pools, err := s.db.GetPools(s.ctx, []lcommon.PoolKeyHash{pkh}, s.txn)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, pool := range pools {
+		for _, reg := range pool.Registration {
+			if reg.AddedSlot < s.storedBefore {
+				history.Registration = append(history.Registration, reg)
+			}
+		}
+		for _, ret := range pool.Retirement {
+			if ret.AddedSlot < s.storedBefore {
+				history.Retirement = append(history.Retirement, ret)
+			}
+		}
+	}
+	// Replayed rows sit at storedBefore, after every stored row kept above,
+	// and their certificate IDs order them within it.
+	var position uint
+	for _, body := range s.preceding {
+		if !body.IsValid() {
+			continue
+		}
+		for _, cert := range body.Certificates() {
+			position++
+			switch c := cert.(type) {
+			case *lcommon.PoolRegistrationCertificate:
+				if c.Operator == pkh {
+					history.Registration = append(
+						history.Registration,
+						models.PoolRegistration{
+							AddedSlot:     s.storedBefore,
+							CertificateID: position,
+						},
+					)
+				}
+			case *lcommon.PoolRetirementCertificate:
+				if c.PoolKeyHash == pkh {
+					history.Retirement = append(
+						history.Retirement,
+						models.PoolRetirement{
+							AddedSlot:     s.storedBefore,
+							CertificateID: position,
+							Epoch:         c.Epoch,
+						},
+					)
+				}
+			}
+		}
+	}
+	latest, retirementEpoch := ledger.PoolLatestEvents(history)
+	if latest == nil {
+		return nil, nil, nil
+	}
+	return &lcommon.PoolRegistrationCertificate{Operator: pkh},
+		retirementEpoch, nil
+}
+
+// EpochForSlot returns the stored epoch holding slot.
+func (s *poolStateBefore) EpochForSlot(slot uint64) (uint64, error) {
+	epoch, err := s.db.GetEpochBySlot(slot, s.txn)
+	if err != nil {
+		return 0, err
+	}
+	if epoch == nil {
+		return 0, fmt.Errorf("no epoch holds slot %d", slot)
+	}
+	return epoch.EpochId, nil
 }
 
 func (a *NodeAdapter) protocolParamsForSlot(

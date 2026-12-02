@@ -181,8 +181,10 @@ func pendingUtxoStakeDelta(
 // scan. It returns the running live-UTxO total refreshRewardLiveStakeAggregateDelta
 // trusts instead of recomputing it with sumCredentialUtxoStake's full scan,
 // and the stored pool, which decides how applyRewardLiveStakeAggregate writes.
+// The stored reward and registration complete the row's share of its pool's
+// pool_live_stake row, which the write replaces.
 const rewardLiveStakeUtxoStakeQuery = `-- name: GetRewardLiveStakeUtxoStake :one
-SELECT utxo_stake, pool_key_hash FROM reward_live_stake
+SELECT utxo_stake, pool_key_hash, reward_stake, registered FROM reward_live_stake
 WHERE credential_tag = ? AND staking_key = ?`
 
 // liveStakePrior is a credential's stored reward_live_stake row as the next
@@ -197,6 +199,8 @@ type liveStakePrior struct {
 	hasTotal bool
 	utxo     uint64
 	pool     []byte
+	// share is the row's contribution to pool_live_stake as stored.
+	share liveStakeShare
 }
 
 func (s *Store) priorLiveStake(
@@ -205,12 +209,14 @@ func (s *Store) priorLiveStake(
 	ref models.StakeCredentialRef,
 ) (liveStakePrior, error) {
 	var (
-		raw  sql.NullString
-		pool []byte
+		raw        sql.NullString
+		pool       []byte
+		reward     sql.NullString
+		registered sql.NullBool
 	)
 	err := s.queryRowCached(
 		ctx, db, rewardLiveStakeUtxoStakeQuery, ref.Tag, ref.Key,
-	).Scan(&raw, &pool)
+	).Scan(&raw, &pool, &reward, &registered)
 	if errors.Is(err, sql.ErrNoRows) {
 		return liveStakePrior{}, nil
 	}
@@ -218,14 +224,27 @@ func (s *Store) priorLiveStake(
 		return liveStakePrior{}, err
 	}
 	prior := liveStakePrior{exists: true, pool: pool}
-	if !raw.Valid || raw.String == "" {
-		return prior, nil
+	var storedReward uint64
+	if reward.Valid && reward.String != "" {
+		storedReward, err = parseUint64(
+			"reward live stake reward", reward.String,
+		)
+		if err != nil {
+			return liveStakePrior{}, err
+		}
 	}
-	prior.utxo, err = parseUint64("reward live stake UTxO total", raw.String)
-	if err != nil {
-		return liveStakePrior{}, err
+	if raw.Valid && raw.String != "" {
+		prior.utxo, err = parseUint64(
+			"reward live stake UTxO total", raw.String,
+		)
+		if err != nil {
+			return liveStakePrior{}, err
+		}
+		prior.hasTotal = true
 	}
-	prior.hasTotal = true
+	prior.share = newLiveStakeShare(
+		registered.Bool, pool, prior.utxo, storedReward,
+	)
 	return prior, nil
 }
 
@@ -387,6 +406,26 @@ func (s *Store) applyRewardLiveStakeAggregateWithPrior(
 	if err != nil {
 		return err
 	}
+	if prior == nil {
+		read, err := s.priorLiveStake(ctx, db, ref)
+		if err != nil {
+			return fmt.Errorf("read reward live stake row: %w", err)
+		}
+		prior = &read
+	}
+	var next liveStakeShare
+	if keep {
+		next = newLiveStakeShare(row.registered, row.pool, row.utxo, row.reward)
+	}
+	var deltas poolLiveStakeDeltas
+	if err := s.addShareChange(
+		ctx, db, ref, prior.share, next, &deltas,
+	); err != nil {
+		return err
+	}
+	if err := s.applyPoolLiveStakeDeltas(ctx, db, &deltas); err != nil {
+		return err
+	}
 	if !keep {
 		_, err := db.ExecContext(ctx, `-- name: DeleteRewardLiveStake :exec
 DELETE FROM reward_live_stake
@@ -395,13 +434,6 @@ WHERE credential_tag = ? AND staking_key = ?`,
 			ref.Key,
 		)
 		return err
-	}
-	if prior == nil {
-		read, err := s.priorLiveStake(ctx, db, ref)
-		if err != nil {
-			return fmt.Errorf("read reward live stake row: %w", err)
-		}
-		prior = &read
 	}
 	upsert := rewardLiveStakeUpsertQuery
 	if prior.exists && samePool(prior.pool, row.pool) {
@@ -1007,6 +1039,11 @@ func (s *Store) rebuildRewardLiveStake(
 					return err
 				}
 			}
+			// The clear above removed rows; each key range below then moves
+			// its pools' sums from the rows it replaces to the rows it writes.
+			if err := s.rebuildPoolLiveStake(ctx, db); err != nil {
+				return err
+			}
 			total, err := countRewardLiveStakeKeys(ctx, db)
 			if err != nil {
 				return err
@@ -1123,7 +1160,9 @@ func (s *Store) rebuildRewardLiveStakeInBatches(
 		if err := s.refreshRewardLiveStakePlannerStats(ctx, db); err != nil {
 			return err
 		}
-		return nil
+		// Each batch below commits its key range's rows and their pools'
+		// sums together, so the sums start from the rows left here.
+		return s.rebuildPoolLiveStake(ctx, db)
 	}); err != nil {
 		return err
 	}
@@ -1315,7 +1354,24 @@ func (s *Store) rebuildRewardLiveStakeRange(
 	if err != nil {
 		return 0, err
 	}
+	// The upsert replaces the range's rows, so their pools' sums move from
+	// the rows before it to the rows after it.
+	where, whereArgs := keys.predicate("r.credential_tag", "r.staking_key")
+	before, err := s.poolLiveStakeShares(ctx, db, where, whereArgs)
+	if err != nil {
+		return 0, err
+	}
 	if err := upserter.upsert(ctx, values, slotValue); err != nil {
+		return 0, err
+	}
+	after, err := s.poolLiveStakeShares(ctx, db, where, whereArgs)
+	if err != nil {
+		return 0, err
+	}
+	if err := after.subtract(before); err != nil {
+		return 0, err
+	}
+	if err := s.applyPoolLiveStakeDeltas(ctx, db, after); err != nil {
 		return 0, err
 	}
 	return len(values), nil
@@ -1647,6 +1703,110 @@ func (u *rewardLiveStakeUpserter) Close() error {
 		return nil
 	}
 	return u.full.Close()
+}
+
+// rewardLiveStakeDriftQuery selects the credentials whose reward_live_stake
+// row disagrees with its account in a way pool_live_stake sees: an active
+// account with no row, a row with no UTxO stake, or a row whose registration
+// or pool differs from the account's; and a registered row whose account is
+// inactive or gone. Older account writers changed account rows without
+// refreshing reward_live_stake, and pool_live_stake sums whatever
+// reward_live_stake holds. A row of another calculation version is not
+// drift here: its pool share is the same, and a version bump rewrites every
+// row, which is RebuildRewardLiveStake's batched job rather than one
+// refresh per credential at startup. The two placeholders take each join's
+// SQLite index guard.
+const rewardLiveStakeDriftQuery = `
+SELECT a.credential_tag, a.staking_key
+FROM account a
+LEFT JOIN reward_live_stake r%s
+  ON r.credential_tag = a.credential_tag
+ AND r.staking_key = a.staking_key
+WHERE a.active = TRUE AND LENGTH(a.staking_key) > 0
+  AND (r.id IS NULL
+    OR r.utxo_stake IS NULL OR r.utxo_stake = ''
+    OR r.registered = FALSE
+    OR (COALESCE(LENGTH(r.pool_key_hash), 0) = 0) <>
+       (COALESCE(LENGTH(a.pool), 0) = 0)
+    OR r.pool_key_hash <> a.pool)
+UNION
+SELECT r.credential_tag, r.staking_key
+FROM reward_live_stake r
+LEFT JOIN account a%s
+  ON a.credential_tag = r.credential_tag
+ AND a.staking_key = r.staking_key
+WHERE r.registered = TRUE AND (a.active IS NULL OR a.active = FALSE)
+ORDER BY 1, 2`
+
+// rewardLiveStakeDriftSQL is rewardLiveStakeDriftQuery for the store's
+// dialect. On SQLite each join probes its credential index: with stale or
+// tiny planner statistics SQLite otherwise picks a full scan of the inner
+// table per outer row.
+func (s *Store) rewardLiveStakeDriftSQL() string {
+	liveIndex, accountIndex := "", ""
+	if s.dialect.Name() == "sqlite" {
+		liveIndex = " INDEXED BY idx_reward_live_stake_cred"
+		accountIndex = " INDEXED BY idx_account_credential"
+	}
+	return fmt.Sprintf(rewardLiveStakeDriftQuery, liveIndex, accountIndex)
+}
+
+// HealRewardLiveStake refreshes, from the utxo table and its account, the
+// reward_live_stake row of every credential rewardLiveStakeDriftQuery
+// selects, stamping it with slot, and returns how many it refreshed. Each
+// refresh moves the credential's pool_live_stake share as a block write
+// would, so the per-pool rows and the network totals read from them follow.
+// A store whose rows agree with their accounts pays only the drift query.
+func (s *Store) HealRewardLiveStake(
+	slot uint64,
+	txn types.Txn,
+) (int, error) {
+	var healed int
+	err := s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			rows, err := db.QueryContext(
+				ctx,
+				s.dialect.Rebind(s.rewardLiveStakeDriftSQL()),
+			)
+			if err != nil {
+				return fmt.Errorf("find drifted reward live stake: %w", err)
+			}
+			var refs []models.StakeCredentialRef
+			for rows.Next() {
+				var (
+					tag uint8
+					key []byte
+				)
+				if err := rows.Scan(&tag, &key); err != nil {
+					rows.Close()
+					return fmt.Errorf(
+						"scan drifted reward live stake: %w", err,
+					)
+				}
+				refs = append(refs, models.NewStakeCredentialRef(tag, key))
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return fmt.Errorf("find drifted reward live stake: %w", err)
+			}
+			for _, ref := range refs {
+				if err := s.refreshRewardLiveStakeAggregate(
+					ctx, db, ref, slot,
+				); err != nil {
+					return fmt.Errorf(
+						"heal reward live stake of %d:%x: %w",
+						ref.Tag, ref.Key, err,
+					)
+				}
+			}
+			healed = len(refs)
+			return nil
+		},
+	)
+	return healed, err
 }
 
 func (s *Store) RewardLiveStakeNeedsBackfill(

@@ -65,7 +65,8 @@ const (
 	// after a fresh intersection delivers them again on every reconnect, and
 	// while the ledger lags each applied block would recycle it again without
 	// being able to change the verdict. The withheld header stays parked and
-	// the next applied block after the cooldown retries it.
+	// the next applied block after the cooldown retries it. It is the upper
+	// bound; see deferredRecoveryCooldownFor.
 	chainsyncDeferredRecoveryRepeatCooldown = 30 * time.Second
 
 	chainsyncIntersectPointCount = 100
@@ -705,7 +706,7 @@ func (o *Ouroboros) retryDeferredHeadersAfterLedgerAdvance(evt event.Event) {
 
 // claimDeferredRecoveryRecycle reports whether a deferred-header recovery
 // may re-intersect a connection at now, and records it when so. It admits one
-// per chainsyncDeferredRecoveryRepeatCooldown for each remote address, so a
+// per deferredRecoveryCooldown for each remote address, so a
 // peer that reconnects into the same deferral is not recycled again at once.
 // A connection with no remote address is never limited.
 func (o *Ouroboros) claimDeferredRecoveryRecycle(
@@ -716,22 +717,46 @@ func (o *Ouroboros) claimDeferredRecoveryRecycle(
 		return true
 	}
 	key := connId.RemoteAddr.String()
+	cooldown := o.deferredRecoveryCooldown
+	if cooldown <= 0 {
+		cooldown = chainsyncDeferredRecoveryRepeatCooldown
+	}
 	o.deferredRecoveryRecycleMu.Lock()
 	defer o.deferredRecoveryRecycleMu.Unlock()
 	if at, ok := o.deferredRecoveryRecycleAt[key]; ok &&
-		now.Sub(at) < chainsyncDeferredRecoveryRepeatCooldown {
+		now.Sub(at) < cooldown {
 		return false
 	}
 	if o.deferredRecoveryRecycleAt == nil {
 		o.deferredRecoveryRecycleAt = make(map[string]time.Time)
 	}
 	for addr, at := range o.deferredRecoveryRecycleAt {
-		if now.Sub(at) >= chainsyncDeferredRecoveryRepeatCooldown {
+		if now.Sub(at) >= cooldown {
 			delete(o.deferredRecoveryRecycleAt, addr)
 		}
 	}
 	o.deferredRecoveryRecycleAt[key] = now
 	return true
+}
+
+// deferredRecoveryCooldownFor returns the recovery window for a network with
+// security parameter k, active slot coefficient f and the given slot length.
+// A recovery is what re-fetches the withheld ancestor of a peer's fork that
+// overtook ours, and the peer's fork keeps growing while it waits. A window
+// longer than the time the network takes to produce k blocks lets that fork
+// pass k first, after which it can never be adopted, so the window is held to
+// a quarter of that time and never above
+// chainsyncDeferredRecoveryRepeatCooldown.
+func deferredRecoveryCooldownFor(
+	k int,
+	f float64,
+	slotLength time.Duration,
+) time.Duration {
+	if k <= 0 || f <= 0 || slotLength <= 0 {
+		return chainsyncDeferredRecoveryRepeatCooldown
+	}
+	kBlocks := time.Duration(float64(k) / f * float64(slotLength))
+	return min(chainsyncDeferredRecoveryRepeatCooldown, kBlocks/4)
 }
 
 // releaseDeferredRecoveryRecycle returns the window taken by
@@ -1541,7 +1566,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 			"connection_id", ctx.ConnectionId.String(),
 			"cursor_slot", clientState.Cursor.Slot,
 		)
-		sendSpan := startChainsyncSend(ctx, clientState.Cursor, nil, tip, false)
+		sendSpan := startChainsyncSend(
+			o.tracingContext(), ctx, clientState.Cursor, nil, tip, false,
+		)
 		err := ctx.Server.RollBackward(
 			clientState.Cursor,
 			tip,
@@ -1575,7 +1602,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 		tip = o.refreshTip(next)
 		var sendSpan trace.Span
 		if next.Rollback {
-			sendSpan = startChainsyncSend(ctx, next.Point, nil, tip, false)
+			sendSpan = startChainsyncSend(
+				o.tracingContext(), ctx, next.Point, nil, tip, false,
+			)
 			err = ctx.Server.RollBackward(
 				next.Point,
 				tip,
@@ -1588,7 +1617,9 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 				// last point once the endorser closure is available.
 				return blockErr
 			}
-			sendSpan = startChainsyncSend(ctx, next.Point, &next.Block, tip, false)
+			sendSpan = startChainsyncSend(
+				o.tracingContext(), ctx, next.Point, &next.Block, tip, false,
+			)
 			err = ctx.Server.RollForward(
 				next.Block.Type,
 				blockCbor,
@@ -1756,6 +1787,11 @@ func (o *Ouroboros) chainsyncServerAppliedParent(
 	appliedTip ocommon.Point,
 	next ocommon.Point,
 ) (bool, error) {
+	// Origin has no stored block or parent. A slot-zero block can already
+	// be in the iterator while the ledger still publishes origin.
+	if appliedTip.Slot == 0 && len(appliedTip.Hash) == 0 {
+		return false, nil
+	}
 	prevHash, err := o.chainsyncServerPrevHash(appliedTip)
 	if err != nil {
 		return false, err
@@ -1880,7 +1916,9 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
-		sendSpan := startChainsyncSend(ctx, next.Point, nil, tip, true)
+		sendSpan := startChainsyncSend(
+			o.tracingContext(), ctx, next.Point, nil, tip, true,
+		)
 		err := ctx.Server.RollBackward(
 			next.Point,
 			tip,
@@ -1910,7 +1948,9 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 		)
 		return
 	}
-	sendSpan := startChainsyncSend(ctx, next.Point, &next.Block, tip, true)
+	sendSpan := startChainsyncSend(
+		o.tracingContext(), ctx, next.Point, &next.Block, tip, true,
+	)
 	err := ctx.Server.RollForward(
 		next.Block.Type,
 		blockCbor,
@@ -2361,7 +2401,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 	switch v := blockData.(type) {
 	case gledger.BlockHeader:
 		if tracing.Complete() {
-			tracing.ObserveHeader(context.Background(), "block.header.decoded", v, time.Now(),
+			tracing.ObserveHeader(o.tracingContext(), "block.header.decoded", v, time.Now(),
 				attribute.String("peer.connection_id", ctx.ConnectionId.String()),
 				tracing.Unsigned("protocol.session", tracing.ProtocolSession(ctx.Context())),
 			)
@@ -2432,7 +2472,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		}
 		defer o.csjObserveHeaderSent(ctx.ConnectionId)()
 		_, span := tracing.StartHeader(
-			context.Background(),
+			o.tracingContext(),
 			tracing.StageHeaderReceived,
 			"block.header_received",
 			v,
@@ -4833,7 +4873,7 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 	decodeOutcome := o.recordHeaderDecodeCacheOutcome
 	if tracing.Complete() {
 		_, decodeSpan = tracing.StartAt(
-			context.Background(),
+			o.tracingContext(),
 			"block.header.decode",
 			arrivalTime,
 			attribute.String("peer.connection_id", ctx.ConnectionId.String()),

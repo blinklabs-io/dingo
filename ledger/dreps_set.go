@@ -17,7 +17,6 @@ package ledger
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -464,24 +463,6 @@ func (s stagingLedgerDB) UpdateDRepActivity(
 	s.ls.stageDrep(txn, slot, next) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 	return nil
 }
-
-// RecordDRepActivityEpoch refuses. It records a DRep's activity epoch while
-// keeping the expiry a Mithril snapshot recorded, for replay below the
-// snapshot's anchor, which only the IndexerDB writer runs; the ledger applies
-// activity with UpdateDRepActivity, which journals the expiry at its slot.
-func (s stagingLedgerDB) RecordDRepActivityEpoch(
-	ctx context.Context,
-	credentialTag uint8,
-	drepCredential []byte,
-	activityEpoch uint64,
-	txn ledgerdb.Txn,
-) error {
-	return errDRepActivityEpochReplayOnly
-}
-
-var errDRepActivityEpochReplayOnly = errors.New(
-	"DRep activity epochs below a Mithril anchor are recorded by the IndexerDB writer",
-)
 
 func (s stagingLedgerDB) InsertDrepIfAbsent(
 	ctx context.Context,

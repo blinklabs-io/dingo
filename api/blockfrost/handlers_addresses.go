@@ -130,11 +130,20 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 	if !ok {
 		return
 	}
+	address := r.PathValue("address")
+	// Blockfrost checks the address before the asset, so a request with both
+	// malformed reports the address.
+	if err := b.node.ValidateUTxOAddress(address); err != nil {
+		writeBadRequest(
+			w,
+			"Invalid address for this network or malformed address format.",
+		)
+		return
+	}
 	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
 	if !ok {
 		return
 	}
-	address := r.PathValue("address")
 	utxos, total, err := b.node.AddressAssetUTXOs(
 		r.Context(), address, policyID, assetName, params,
 	)
@@ -160,7 +169,7 @@ func parseAssetOrWriteError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid asset identifier.",
+			"Invalid or malformed asset format.",
 		)
 		return "", nil, false
 	}

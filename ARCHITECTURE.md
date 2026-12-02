@@ -152,12 +152,19 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+A test network that explicitly starts Shelley at epoch zero seeds its initial
+Set/Go snapshots from genesis staking. This applies independently of the runtime
+mode; version-triggered networks retain an empty bootstrap Go snapshot. The
+stake-snapshot query reads the stored genesis Mark for these seeded positions
+until normal snapshot rotation replaces them.
+
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than
-classified as an invalid peer header. State changes can invalidate a cached
-verdict, so retained candidates must be checked against the relevant ledger
-generation before they are relied on again.
+classified as an invalid peer header. A change to any of those inputs
+invalidates a cached verdict, so retained candidates must be checked against
+the current verification context before they are relied on again; a tip that
+only moves, including by rollback, leaves the context and its verdicts intact.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
@@ -281,6 +288,12 @@ expiry govern stored payload availability independently of ledger validity;
 pruning payloads must preserve live outputs, rollback requirements and the
 trust boundary from which the node can recover.
 
+While the IndexerDB is far behind the ledger, as on a replay from genesis, its
+writer drops the deferred secondary indexes the replay does not read and
+rebuilds them once the lag is small. A durable marker spans the cycle so a
+restart resumes it, and the API stays unready until the rebuild finishes. The
+indexes the epoch engine and the row writer read during replay stay resident.
+
 The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
 metadata and similar columns hold offsets that readers resolve through the
 block stores. Block retention therefore follows the indexer. No block expires
@@ -396,10 +409,26 @@ construction and voting rules belong with [the Leios implementation](ledger/leio
 
 ## Composition and resource lifecycle
 
-Node composition owns one in-process `plugin.Host`. Providers register
-explicitly on that instance. Factories retain typed configuration and service
-contracts; registry type erasure stays at the host boundary. Domain packages
-neither self-register during initialization nor share a global registry.
+A Dingo process runs one or more named node compositions. A flat configuration
+runs one instance named `cardano`; a `chains:` mapping runs the named instances
+in stable name order. Each instance owns its storage, chain listeners,
+lifecycle, plugin host and EventBus. A failure or clean exit in one instance
+stops the other instances in reverse startup order so the process has one
+supervised lifetime. Mutable paths and overlapping listener addresses are
+rejected before startup.
+
+An EventBus is the event namespace for one chain instance. Identical event
+type names on two instances do not share subscribers or delivery queues.
+Prometheus collectors use both `chain` (the instance name) and `network`
+labels; this keeps two instances on the same Cardano network distinct. One
+instance owns the process metrics endpoint, profiling endpoint and OTLP export
+for the shared process registry.
+
+Each named chain composition owns one in-process `plugin.Host`. Providers
+register explicitly on that instance. Factories retain typed configuration and
+service contracts; registry type erasure stays at the host boundary. Domain
+packages neither self-register during initialization nor share a global
+registry.
 
 A capability names a versioned contract. Configuration selects a provider for
 that contract; the host rejects undeclared or incompatible selections.
@@ -447,11 +476,12 @@ stored by an interrupted batch remain replayable from the durable point.
 Network discovery and rollback have their own coordination; pausing one loop
 is not proof that the rest of the node has stopped.
 
-The SDK is a separate module for plugin and chain-role contracts. It cannot
-import the node module or its internal packages, and Cardano-specific types
-are isolated under `sdk/cardano`. Ouroboros and chain management read the
-ledger through the SDK ledger role, and chain selection compares neutral SDK points and tips
-through the SDK consensus role. The root composition layer adapts Cardano's
+The plugin SDK is a separate module for plugin and chain-role contracts; it is
+not an API client SDK. It cannot import the node module or its internal
+packages, and Cardano-specific types are isolated under `sdk/cardano`.
+Ouroboros and chain management read the ledger through the SDK ledger role,
+and chain selection compares neutral SDK points and tips through the SDK
+consensus role. The root composition layer adapts Cardano's
 ledger and observed Praos select views without exposing those concrete
 dependencies to the execution path in either package. A compatibility-only
 alias preserves the original exported `ChainSelectorConfig.Consensus` provider
@@ -529,6 +559,8 @@ Live spans use a bounded nonblocking exporter and can be lost under pressure.
 Retained transport records are replayed in bounded batches on shutdown, sharing
 the live source and counters while keeping exporter backpressure off producers.
 Export calls are serialized because an exporter need not support concurrency.
+The exporter retains per-source monotonic offsets for native span and event
+times before serialization, with explicit availability for wall-only inputs.
 Full string identities are preserved; count-limit truncation is detected. Source
 sequences, final counts and transport recorder loss counters make that loss
 detectable; shutdown returns an error for an incomplete recording. Consumers
@@ -548,7 +580,15 @@ benchmark controller.
 
 `internal/test/devnet/experiment` owns the durable evidence journal, raw stream
 framing, native completeness checks, external workload adapters and transaction
-ancestry accounting. Header observers and separate body-fetch clients retain
+ancestry accounting. After managed reference streams seal, the controller uses
+the analysis reducer to bind full native verdict membership to per-node outcomes.
+This replay occurs outside measurement and preserves an unspecified refusal
+reason as such. Reference nodes additionally have an independent NtC
+selected-chain follower that preserves original full-block CBOR, observed
+rollback history and the final canonical path. Its initial caught-up barrier
+precedes measurement. External receipt bounds selection from above without
+claiming to expose internal transitions coalesced by the follower protocol.
+Header observers and separate body-fetch clients retain
 full history independently of the scenario helper's bounded memory. They are
 collector roles rather than eligible cluster nodes. Declared disruptions first
 quiesce active body requests, then keep queued work until the managed node is

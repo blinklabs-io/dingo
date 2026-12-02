@@ -42,6 +42,12 @@ func (f *fakeDumpHistoryIter) Next(
 	return r, nil
 }
 
+// noBlockTimestamp stands in for the slot-time conversion where a test reads
+// only the page shape.
+func noBlockTimestamp(uint64, []byte) (uint64, error) {
+	return 0, nil
+}
+
 func loadTestChainBlocks(t *testing.T, n int) []models.Block {
 	t.Helper()
 	blocks, err := testfixtures.GenerateConwayChainWithTransactions(n)
@@ -91,18 +97,22 @@ func TestCollectDumpHistoryPage_FullPageHasNextToken(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		2,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 2)
 	require.NotNil(t, last)
 	require.True(t, hasMore)
 	require.Equal(t, blocks[1].Slot, last.Slot)
-	ref := syncBlockRefFromModel(*last)
+	u := NewUtxorpc(UtxorpcConfig{LedgerState: &followTipTimestampLedger{}})
+	ref, err := u.syncBlockRefFromModel(*last)
+	require.NoError(t, err)
 	require.Equal(t, blocks[1].Slot, ref.GetSlot())
 	require.Equal(t, blocks[1].Hash, ref.GetHash())
 	require.Equal(t, blocks[1].Number, ref.GetHeight())
@@ -122,11 +132,13 @@ func TestCollectDumpHistoryPage_PartialPageNoNextToken(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		10,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 2)
@@ -153,11 +165,13 @@ func TestCollectDumpHistoryPage_MaxAllowedZeroReturnsEmpty(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		0,
 		0,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Empty(t, out)
@@ -176,11 +190,13 @@ func TestCollectDumpHistoryPage_OmittedMaxItemsUsesMaxAllowed(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		0,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 1)
@@ -207,11 +223,13 @@ func TestCollectDumpHistoryPage_SkipsRollback(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, _, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		2,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 2)
@@ -225,7 +243,9 @@ func TestSyncBlockRefFromModel_CopiesHash(t *testing.T) {
 		Hash:   []byte{1, 2, 3},
 		Number: 9,
 	}
-	ref := syncBlockRefFromModel(b)
+	u := NewUtxorpc(UtxorpcConfig{LedgerState: &followTipTimestampLedger{}})
+	ref, err := u.syncBlockRefFromModel(b)
+	require.NoError(t, err)
 	b.Hash[0] = 0xff
 	require.NotEmpty(t, ref.GetHash())
 	require.Equal(t, byte(1), ref.GetHash()[0])

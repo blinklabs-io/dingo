@@ -152,6 +152,18 @@ func TestNativeMalformedReplyCreatesNoAdmissionGroup(t *testing.T) {
 	addTxSubmissionTestFixtures(t, h.mB, txsubmissionTestFixtures(t)[0])
 	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
 	h.requireSessionEnds(t)
+	// The session ends when its connection closes, which can precede the
+	// reply procedure's span ending on the protocol goroutine.
+	testutil.WaitForCondition(t, func() bool {
+		for _, span := range recorder.Ended() {
+			a := admissionAttrs(span)
+			if span.Name() == "tx.reply" &&
+				a["tx.reply.outcome"].AsString() == "transport" {
+				return true
+			}
+		}
+		return false
+	}, testutil.AsyncWait, "failed reply procedure terminal observation")
 	var failedReply bool
 	for _, span := range recorder.Ended() {
 		a := admissionAttrs(span)

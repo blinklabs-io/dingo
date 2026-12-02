@@ -404,8 +404,12 @@ type Ouroboros struct {
 	// claimDeferredRecoveryRecycle.
 	deferredRecoveryRecycleMu sync.Mutex
 	deferredRecoveryRecycleAt map[string]time.Time
-	deferredHeaderRecoveryMu  sync.Mutex
-	deferredHeaderRecovery    map[ouroboros.ConnectionId]deferredHeaderRecoveryState
+	// deferredRecoveryCooldown is the per-address window
+	// claimDeferredRecoveryRecycle enforces; zero means
+	// chainsyncDeferredRecoveryRepeatCooldown.
+	deferredRecoveryCooldown time.Duration
+	deferredHeaderRecoveryMu sync.Mutex
+	deferredHeaderRecovery   map[ouroboros.ConnectionId]deferredHeaderRecoveryState
 	// chainsyncServerPrevHashFunc replaces the primary-chain lookup of a
 	// block's previous hash in the node-to-client ChainSync waiter. Tests set
 	// it to inject a lookup failure.
@@ -625,6 +629,10 @@ func (o *Ouroboros) nodeToNodeNetworkMagic() uint32 {
 // interchangeable — see the dependency block at the bottom of the struct and
 // the field-ownership table on Wire.
 type OuroborosConfig struct {
+	// TracingContext carries the owning node's chain attribution into protocol
+	// callbacks, whose library callback contexts intentionally retain only
+	// protocol ownership.
+	TracingContext context.Context
 	// RequestWriteRecorder observes BlockFetch request transport writes.
 	// Nil preserves the protocol library's allocation-free disabled path.
 	RequestWriteRecorder *muxer.WriteRecorder
@@ -904,6 +912,13 @@ type OuroborosConfig struct {
 	PeerGov        *peergov.PeerGovernor
 }
 
+func (o *Ouroboros) tracingContext() context.Context {
+	if o.config.TracingContext != nil {
+		return o.config.TracingContext
+	}
+	return context.Background()
+}
+
 type blockfetchMetrics struct {
 	servedBlockCount   prometheus.Counter
 	blockDelay         prometheus.Gauge
@@ -1134,6 +1149,11 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		if k := o.ledgerSecurityParam(); k > 0 {
 			o.chainsyncHeaderHistoryLimit = k + 1
 		}
+		o.deferredRecoveryCooldown = deferredRecoveryCooldownFor(
+			o.ledgerSecurityParam(),
+			o.ledgerState.ActiveSlotCoeff(),
+			o.ledgerSlotLength(),
+		)
 		o.chainSelectionShouldVerifyHeaderCrypto = o.ledgerState.ShouldVerifyChainSelectionHeaderCrypto
 		o.chainSelectionVerifyHeaderCrypto = o.ledgerState.ValidatePeerChainSelectionHeaderCryptoWithGeneration
 		o.chainsyncLocalChainTips = func() ([]byte, []byte) {

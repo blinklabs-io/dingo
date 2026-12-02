@@ -979,6 +979,17 @@ WHERE pool_key_hash = ?`,
 					err,
 				)
 			}
+			// No reward_live_stake row delegates to the pool any more, so its
+			// pool_live_stake sums are all zero.
+			if _, err := db.ExecContext(ctx,
+				`DELETE FROM pool_live_stake WHERE pool_key_hash = ?`,
+				poolKeyHash,
+			); err != nil {
+				return fmt.Errorf(
+					"clear pool live stake of retired pool: %w",
+					err,
+				)
+			}
 			return nil
 		},
 	)
@@ -1012,15 +1023,8 @@ func (s *Store) RestoreImportedAccountStates(
 			const baseline = `FROM account_import_baseline b
 WHERE b.credential_tag = account.credential_tag
   AND b.staking_key = account.staking_key`
-			result, err := db.ExecContext(ctx, s.dialect.Rebind(`
-UPDATE account SET
-    pool = (SELECT b.pool `+baseline+`),
-    drep = (SELECT b.drep `+baseline+`),
-    drep_type = (SELECT b.drep_type `+baseline+`),
-    active = (SELECT b.active `+baseline+`),
-    added_slot = (SELECT b.added_slot `+baseline+`)
-WHERE EXISTS (
-    SELECT 1 `+baseline+`
+			changed := `EXISTS (
+    SELECT 1 ` + baseline + `
       AND b.added_slot >= ?
       AND ((account.pool IS NULL) <> (b.pool IS NULL)
         OR account.pool <> b.pool
@@ -1028,7 +1032,19 @@ WHERE EXISTS (
         OR account.drep <> b.drep
         OR account.drep_type <> b.drep_type
         OR account.active <> b.active)
-)`), slot)
+)`
+			refs, err := s.accountRefsWhere(ctx, db, changed, slot)
+			if err != nil {
+				return fmt.Errorf("restore imported account states: %w", err)
+			}
+			result, err := db.ExecContext(ctx, s.dialect.Rebind(`
+UPDATE account SET
+    pool = (SELECT b.pool `+baseline+`),
+    drep = (SELECT b.drep `+baseline+`),
+    drep_type = (SELECT b.drep_type `+baseline+`),
+    active = (SELECT b.active `+baseline+`),
+    added_slot = (SELECT b.added_slot `+baseline+`)
+WHERE `+changed), slot)
 			if err != nil {
 				return fmt.Errorf("restore imported account states: %w", err)
 			}
@@ -1037,7 +1053,9 @@ WHERE EXISTS (
 				return fmt.Errorf("restore imported account states: %w", err)
 			}
 			restored = int(affected)
-			return nil
+			return s.refreshAccountLiveStakeRows(
+				ctx, db, refs, minBaselineSlot,
+			)
 		},
 	)
 	return restored, err
@@ -1074,6 +1092,12 @@ func (s *Store) DeactivateAccounts(
 					args = append(args, ref.Tag, ref.Key)
 				}
 				predicate := strings.Join(predicates, " OR ")
+				deactivated, err := s.accountRefsWhere(
+					ctx, db, "active = TRUE AND ("+predicate+")", args...,
+				)
+				if err != nil {
+					return fmt.Errorf("DeactivateAccounts: %w", err)
+				}
 				if _, err := db.ExecContext(
 					ctx,
 					s.dialect.Rebind(`
@@ -1103,10 +1127,63 @@ ON CONFLICT (credential_tag, staking_key) DO UPDATE SET
 				)...); err != nil {
 					return fmt.Errorf("DeactivateAccounts: %w", err)
 				}
+				if err := s.refreshAccountLiveStakeRows(
+					ctx, db, deactivated, atSlot,
+				); err != nil {
+					return fmt.Errorf("DeactivateAccounts: %w", err)
+				}
 			}
 			return nil
 		},
 	)
+}
+
+// accountRefsWhere returns the credentials of the account rows matching
+// where, a predicate over account.
+func (s *Store) accountRefsWhere(
+	ctx context.Context,
+	db queryer,
+	where string,
+	args ...any,
+) ([]models.StakeCredentialRef, error) {
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+SELECT credential_tag, staking_key FROM account WHERE `+where), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []models.StakeCredentialRef
+	for rows.Next() {
+		var (
+			tag uint8
+			key []byte
+		)
+		if err := rows.Scan(&tag, &key); err != nil {
+			return nil, err
+		}
+		refs = append(refs, models.NewStakeCredentialRef(tag, key))
+	}
+	return refs, rows.Err()
+}
+
+// refreshAccountLiveStakeRows refreshes the reward_live_stake rows, and with
+// them the pool_live_stake rows, of credentials whose registration or
+// delegation a bulk account write changed. The stored running UTxO total is
+// kept: the account write moved no UTxO.
+func (s *Store) refreshAccountLiveStakeRows(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) error {
+	for _, ref := range refs {
+		if err := s.refreshRewardLiveStakeAggregateDelta(
+			ctx, db, ref, slot, 0,
+		); err != nil {
+			return fmt.Errorf("refresh reward live stake: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetAccountSumsByCredential(

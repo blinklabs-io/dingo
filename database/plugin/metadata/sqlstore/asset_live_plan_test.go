@@ -108,9 +108,9 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 		t.Run(fmt.Sprintf("analyze=%t", analyze), func(t *testing.T) {
 			t.Parallel()
 			store, policy, name := newAssetPlanStore(t, analyze)
-			holders := assetHolderGroups("sqlite")
+			holders := assetHolderGroups()
 			batch, batchArgs := assetQuantitiesQuery(
-				"sqlite", "dingo_uint64_sum(h.amount)",
+				"dingo_uint64_sum(h.amount)",
 				[]models.MintedAsset{
 					{PolicyId: policy, Name: name},
 					{PolicyId: policy, Name: append([]byte{}, 'x')},
@@ -123,11 +123,11 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 				args  []any
 			}{
 				{"asset quantity", assetQuantityQuery(
-					"sqlite", "dingo_uint64_sum(h.amount)",
+					"dingo_uint64_sum(h.amount)",
 				), []any{policy, name}},
 				{"asset quantities", batch, batchArgs},
 				{"asset holder address check",
-					assetHolderAddressCheckQuery("sqlite"),
+					assetHolderAddressCheckQuery(),
 					[]any{policy, name}},
 				{"asset holders count",
 					`SELECT COUNT(*) FROM (SELECT 1` + holders +
@@ -138,10 +138,10 @@ func TestAssetReadsDoNotDriveFromLiveUtxoIndex(t *testing.T) {
 						` ORDER BY quantity DESC, ua.address DESC` +
 						` LIMIT ? OFFSET ?`,
 					[]any{policy, name, 10, 0}},
-				{"live utxos by asset", liveUtxosByAssetQuery("sqlite"),
+				{"live utxos by asset", liveUtxosByAssetQuery(),
 					[]any{policy, name}},
 				{"live utxos by asset policy",
-					liveUtxosByAssetPolicyQuery("sqlite"),
+					liveUtxosByAssetPolicyQuery(),
 					[]any{policy}},
 			}
 			for _, read := range reads {

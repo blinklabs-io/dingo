@@ -68,7 +68,7 @@ func (a *NodeAdapter) PoolsList(ctx context.Context,
 	}
 	poolKeyHashes, err := a.activePools.get(
 		ctx,
-		activePoolCacheKey{slot: tip.Point.Slot, hash: string(tip.Point.Hash)},
+		tipCacheKey{slot: tip.Point.Slot, hash: string(tip.Point.Hash)},
 		func() ([][]byte, error) {
 			return db.GetActivePoolKeyHashesOrdered(ctx, txn)
 		},

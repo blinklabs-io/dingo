@@ -17,10 +17,9 @@ package drepquery
 const sqliteUtxoStakingLiveAmountIndex = "idx_utxo_staking_deleted_amount"
 
 type dialectSQL struct {
-	castType         string
-	active           string
-	credentialParams string
-	utxoJoin         string
+	castType string
+	active   string
+	utxoJoin string
 }
 
 func sqlDialect(name string) dialectSQL {
@@ -29,97 +28,35 @@ func sqlDialect(name string) dialectSQL {
 		return dialectSQL{
 			"BIGINT",
 			"true",
-			"$1 AND ax.drep_type = $2",
 			"JOIN utxo",
 		}
 	case "mysql":
 		return dialectSQL{
 			"UNSIGNED",
 			"1",
-			"? AND ax.drep_type = ?",
 			"JOIN utxo",
 		}
 	default:
 		return dialectSQL{
 			"INTEGER",
 			"1",
-			"? AND ax.drep_type = ?",
 			"JOIN utxo INDEXED BY " + sqliteUtxoStakingLiveAmountIndex,
 		}
 	}
 }
 
-// expiryClauses returns the paired CIP-0163 predicates. The positional form is
-// used only by PostgreSQL's single-credential query, which deliberately reuses
-// $3 in both query scopes.
-func expiryClauses(expiryEpoch uint64, positional bool) (string, string) {
+// expiryClauses returns the paired CIP-0163 predicates for the inner (ax)
+// and outer (a) account scopes.
+func expiryClauses(expiryEpoch uint64) (string, string) {
 	if expiryEpoch == 0 {
 		return "", ""
 	}
-	placeholder := "?"
-	if positional {
-		placeholder = "$3"
-	}
-	return " AND (ax.expiration_epoch = 0 OR ax.expiration_epoch >= " + placeholder + ")",
-		" AND (a.expiration_epoch = 0 OR a.expiration_epoch >= " + placeholder + ")"
-}
-
-// VotingPowerSQL builds the single-credential voting-power query and its bind
-// arguments in textual order.
-func VotingPowerSQL(
-	dialectName string,
-	credentialTag uint8,
-	drepCredential []byte,
-	expiryEpoch uint64,
-) (string, []any) {
-	dialect := sqlDialect(dialectName)
-	positional := dialectName == "postgres"
-	innerExpiry, outerExpiry := expiryClauses(expiryEpoch, positional)
-	// The unary plus on drep_type keeps SQLite off
-	// idx_account_drep_type_active_staking_key; see the account index notes
-	// in DATABASE.md.
-	outerParams := "? AND +a.drep_type = ?"
-	args := []any{drepCredential, credentialTag}
-	if positional {
-		outerParams = "$1 AND +a.drep_type = $2"
-		if expiryEpoch > 0 {
-			args = append(args, expiryEpoch)
-		}
-	} else {
-		if expiryEpoch > 0 {
-			args = append(args, expiryEpoch)
-		}
-		args = append(args, drepCredential, credentialTag)
-		if expiryEpoch > 0 {
-			args = append(args, expiryEpoch)
-		}
-	}
-	return `
-		SELECT COALESCE(SUM(
-				   COALESCE(u.utxo_sum, 0)
-				   + COALESCE(CAST(a.reward AS ` + dialect.castType + `), 0)
-			   ), 0)
-		FROM account a
-		LEFT JOIN (
-			SELECT credential_tag, staking_key,
-				   COALESCE(SUM(CAST(amount AS ` + dialect.castType + `)), 0) AS utxo_sum
-			FROM utxo
-			WHERE deleted_slot = 0
-			  AND EXISTS (
-				  SELECT 1 FROM account ax
-				  WHERE ax.credential_tag = utxo.credential_tag
-				    AND ax.staking_key = utxo.staking_key
-				    AND ax.drep = ` + dialect.credentialParams + ` AND ax.active = ` + dialect.active + innerExpiry + `
-			  )
-			GROUP BY credential_tag, staking_key
-		) u ON u.credential_tag = a.credential_tag
-			AND u.staking_key = a.staking_key
-		WHERE a.drep = ` + outerParams + ` AND a.active = ` + dialect.active + outerExpiry + `
-	`, args
+	return " AND (ax.expiration_epoch = 0 OR ax.expiration_epoch >= ?)",
+		" AND (a.expiration_epoch = 0 OR a.expiration_epoch >= ?)"
 }
 
 func collectionExpiry(expiryEpoch uint64) (string, string) {
-	inner, outer := expiryClauses(expiryEpoch, false)
+	inner, outer := expiryClauses(expiryEpoch)
 	if inner != "" {
 		inner = inner[1:] + " "
 		outer = outer[1:] + " "

@@ -460,6 +460,8 @@ CREATE TABLE utxo (
     payment_script BOOLEAN,
     added_slot INTEGER,
     deleted_slot INTEGER,
+    created_slot INTEGER,
+    created_block_index INTEGER,
     UNIQUE (tx_id, output_idx)
 );
 
@@ -474,12 +476,13 @@ CREATE TABLE asset_holding (
     utxo_id INTEGER NOT NULL,
     asset_id INTEGER NOT NULL,
     amount TEXT,
+    deleted_slot INTEGER DEFAULT 0,
     PRIMARY KEY (utxo_id, asset_id),
     FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE,
     FOREIGN KEY (asset_id) REFERENCES asset_identity(id)
 ) WITHOUT ROWID;
 
-CREATE INDEX idx_asset_holding_asset_id ON asset_holding(asset_id);
+CREATE INDEX idx_asset_holding_asset_deleted ON asset_holding(asset_id, deleted_slot, utxo_id);
 
 CREATE TABLE utxo_address (
     utxo_id INTEGER PRIMARY KEY,

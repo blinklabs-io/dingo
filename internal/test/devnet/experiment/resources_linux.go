@@ -52,7 +52,8 @@ func ReadClockQuality() ClockQuality {
 	return q
 }
 
-// ResourceSample measures the actual daemon generation, not the Go controller.
+// ResourceSample measures one actual process generation. Node and collector
+// samples retain separate identities and populations.
 // CPUSeconds and I/O are cumulative counters; RSSBytes and OSThreads are gauges.
 type ResourceSample struct {
 	Identity       ProcessIdentity `json:"identity"`
@@ -71,6 +72,7 @@ type ResourceSample struct {
 	ReadChars      uint64          `json:"read_chars"`
 	WriteChars     uint64          `json:"write_chars"`
 	Clock          ClockQuality    `json:"clock"`
+	HostClock      *HostClockPair  `json:"host_clock"`
 	Error          string          `json:"error,omitempty"`
 }
 
@@ -82,12 +84,14 @@ func ReadResources(
 	previous *ResourceSample,
 ) (ResourceSample, error) {
 	begin := time.Now()
+	hostClock := ReadHostClockPair()
 	s := ResourceSample{
 		Identity:  p.Identity,
 		Scheduled: scheduled.UTC(),
 		At:        begin.UTC(),
 		ElapsedNS: begin.Sub(start).Nanoseconds(),
 		Clock:     ReadClockQuality(),
+		HostClock: &hostClock,
 	}
 	read := func() error {
 		if err := p.Alive(); err != nil {
@@ -130,6 +134,12 @@ func ReadResources(
 		return p.Alive()
 	}
 	err := read()
+	if hostClock.Error != "" {
+		err = errors.Join(
+			err,
+			fmt.Errorf("paired host clock: %s", hostClock.Error),
+		)
+	}
 	s.ReadNS = time.Since(begin).Nanoseconds()
 	if begin.Sub(scheduled) < 0 ||
 		begin.Sub(scheduled) > 100*time.Millisecond ||
@@ -172,39 +182,54 @@ func resourceIntervalError(previous, current ResourceSample) error {
 
 // SampleResources takes an initial baseline, then samples on a fixed one-second
 // grid. It never stretches the interval to hide collector interference. A
-// requested shutdown stops successfully; all failed samples remain in raw data.
+// requested shutdown completes the next grid read before the owner stops the
+// process. All failed samples remain in raw data.
 func SampleResources(
 	ctx context.Context,
 	p *Process,
 	j *Journal,
 	requireUTC bool,
 	maxUncertainty time.Duration,
-) error {
+) (resultErr error) {
 	start := time.Now()
 	if err := j.Append(p.Spec.Name, p.Spec.Generation, "resource.sampler.start", start, map[string]any{"controller_elapsed_ns": start.Sub(j.start).Nanoseconds(), "period_ns": int64(time.Second), "tolerance_ns": int64(100 * time.Millisecond)}); err != nil {
 		return err
 	}
+	var samples uint64
+	defer func() {
+		stopped := time.Now()
+		resultErr = errors.Join(
+			resultErr,
+			j.Append(
+				p.Spec.Name,
+				p.Spec.Generation,
+				"resource.sampler.final",
+				stopped,
+				map[string]any{
+					"samples": samples, "controller_elapsed_ns": stopped.Sub(j.start).Nanoseconds(),
+					"complete": resultErr == nil, "error": errorText(resultErr),
+				},
+			),
+		)
+	}()
 	var previous *ResourceSample
 	for n := int64(0); ; n++ {
 		scheduled := start.Add(time.Duration(n) * time.Second)
+		closing := false
 		if wait := time.Until(scheduled); wait > 0 {
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
-				return nil
+				closing = true
+				<-timer.C
 			case <-timer.C:
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
+		closing = closing || ctx.Err() != nil
 		s, err := ReadResources(p, scheduled, start, previous)
 		previous = &s
 		if requireUTC &&
-			(!s.Clock.Synchronized || s.Clock.UncertaintyNS < 0 || maxUncertainty <= 0 || s.Clock.UncertaintyNS > int64(maxUncertainty)) {
+			(!s.Clock.Synchronized || s.Clock.UncertaintyNS <= 0 || maxUncertainty <= 0 || s.Clock.UncertaintyNS > int64(maxUncertainty)) {
 			err = errors.Join(
 				err,
 				fmt.Errorf("unqualified UTC clock: %+v", s.Clock),
@@ -214,8 +239,12 @@ func SampleResources(
 		if writeErr := j.Append(p.Spec.Name, p.Spec.Generation, "resource.sample", time.Time{}, s); writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
+		samples++
 		if err != nil {
 			return err
+		}
+		if closing {
+			return nil
 		}
 	}
 }

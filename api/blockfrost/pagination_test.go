@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -225,4 +226,28 @@ func TestSetPaginationHeadersZeroTotals(t *testing.T) {
 		"0",
 		recorder.Header().Get("X-Pagination-Page-Total"),
 	)
+}
+
+// strictPaginationMessages maps each invalid pagination query to the message
+// hosted Blockfrost answers it with.
+var strictPaginationMessages = map[string]string{
+	"count=0":        "querystring/count must be >= 1",
+	"count=-1":       "querystring/count must be >= 1",
+	"count=101":      "querystring/count must be <= 100",
+	"count=abc":      "querystring/count must be integer",
+	"page=0":         "querystring/page must be >= 1",
+	"page=-1":        "querystring/page must be >= 1",
+	"page=21474837":  "querystring/page must be <= 21474836",
+	"page=abc":       "querystring/page must be integer",
+	"order=sideways": "querystring/order must be equal to one of the allowed values",
+}
+
+// errorMessage decodes an error response body and returns its message. The
+// JSON encoder escapes < and > in messages such as "querystring/count must be
+// <= 100", so a raw substring match on the body does not find them.
+func errorMessage(t *testing.T, body string) string {
+	t.Helper()
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &resp))
+	return resp.Message
 }

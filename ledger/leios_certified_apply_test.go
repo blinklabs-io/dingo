@@ -671,6 +671,7 @@ func TestLeiosCertifiedClosureRejectsInvalidCachedVerdict(t *testing.T) {
 	f.ls.config.EndorserBlockValidation = func(
 		[]byte,
 		uint64,
+		[]byte,
 	) EndorserBlockValidationStatus {
 		return EndorserBlockValidationInvalid
 	}
@@ -688,6 +689,7 @@ func TestLeiosCertifiedClosureWaitsForPendingCachedVerdict(t *testing.T) {
 	f.ls.config.EndorserBlockValidation = func(
 		[]byte,
 		uint64,
+		[]byte,
 	) EndorserBlockValidationStatus {
 		return EndorserBlockValidationPending
 	}
@@ -1338,4 +1340,22 @@ func TestLeiosRejectedRankingBlockLeavesOnlyVolatileContent(t *testing.T) {
 			require.False(t, pinned)
 		})
 	}
+}
+
+func TestLeiosCertifiedClosureQueriesVerdictForAnnouncingParent(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixture(t)
+	var gotBasis []byte
+	f.ls.config.EndorserBlockValidation = func(
+		_ []byte,
+		_ uint64,
+		basis []byte,
+	) EndorserBlockValidationStatus {
+		gotBasis = append([]byte(nil), basis...)
+		return EndorserBlockValidationInvalid
+	}
+	parent := f.announce()
+	certifier, offsets, envParent := f.certifyingChild(parent)
+	_ = f.process(certifier, offsets, envParent)
+	require.Equal(t, certifier.PrevHash().Bytes(), gotBasis)
 }

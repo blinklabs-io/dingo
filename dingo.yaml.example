@@ -11,6 +11,38 @@
 # key paths are never embedded in the binary; set them with shelleyVrfKey,
 # shelleyKesKey and shelleyOperationalCertificate.
 
+# Run more than one named chain instance in this process. Root settings are a
+# template inherited by every entry; each entry overlays only the settings it
+# changes. Without chains, this ordinary configuration describes one Cardano
+# node named "cardano". Instance names use lowercase letters, digits, hyphens
+# and underscores. Every active instance needs distinct storage/socket paths
+# and non-overlapping node and plugin listener ports. Logging, metrics and
+# debugging are process settings and belong only at the root.
+#
+# chains:
+#   preview-a:
+#     network: preview
+#     databasePath: ".dingo-preview-a"
+#     socketPath: "dingo-preview-a.socket"
+#     relayPort: 3001
+#     healthPort: 12799
+#     plugins:
+#       api:
+#         utxorpc:
+#           config:
+#             port: 9090
+#   mainnet-a:
+#     network: mainnet
+#     databasePath: ".dingo-mainnet-a"
+#     socketPath: "dingo-mainnet-a.socket"
+#     relayPort: 3011
+#     healthPort: 12809
+#     plugins:
+#       api:
+#         utxorpc:
+#           config:
+#             port: 9091
+
 # Public bind address for the Dingo server
 # CLI: --bind-addr
 # bindAddr: "0.0.0.0"

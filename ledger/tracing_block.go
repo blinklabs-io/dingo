@@ -56,7 +56,7 @@ func (ls *LedgerState) tracePublishedView(
 		previousGeneration = previous.generation
 	}
 	_, span := tracing.StartBlock(
-		context.Background(),
+		ls.lifecycleContext(),
 		tracing.StageCommit,
 		"ledger.view.published",
 		ls.currentTip.Point.Hash,

@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/indexer"
@@ -82,6 +83,17 @@ func newEquivalenceIndexer(
 	live *database.Database,
 ) (*database.Database, *sql.DB) {
 	t.Helper()
+	return newGuardedEquivalenceIndexer(t, live, nil)
+}
+
+// newGuardedEquivalenceIndexer is newEquivalenceIndexer with every statement
+// of the IndexerDB's metadata store vetted by guard.
+func newGuardedEquivalenceIndexer(
+	t *testing.T,
+	live *database.Database,
+	guard metadata.StatementGuard,
+) (*database.Database, *sql.DB) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dataDir := t.TempDir()
 	host, err := internalplugins.NewHost()
@@ -100,6 +112,7 @@ func newEquivalenceIndexer(
 		},
 		internalplugins.StorageDependencies{
 			DataDir: dataDir, StorageMode: "api", Logger: logger,
+			StatementGuard: guard,
 		},
 	)
 	require.NoError(t, err)

@@ -19,12 +19,15 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch/watchconnect"
+	"google.golang.org/protobuf/proto"
 )
 
 // sizedHistoryEntry returns an entry whose retained size is about n bytes.
@@ -216,6 +219,74 @@ func TestConnect_WatchTx_EvictedHistoryRollbackRebuildsFromBlocks(
 	requireWatchTxUndos(t, stream, undoCount)
 }
 
+// A masked stream masks the Undo messages a rollback rebuilds from stored
+// blocks as it masks Apply messages: the rebuilt transactions are whole.
+func TestConnect_WatchTx_FieldMaskAppliesToRebuiltUndos(t *testing.T) {
+	t.Parallel()
+
+	scan := loadTestChainBlocksWithPeriodicTransactions(t, 80)
+	txIdx := -1
+	for idx := 2; idx < len(scan); idx++ {
+		block, err := gledger.NewBlockFromCbor(
+			scan[idx].Type,
+			scan[idx].Cbor,
+		)
+		require.NoError(t, err)
+		if len(block.Transactions()) > 0 {
+			txIdx = idx
+			break
+		}
+	}
+	require.GreaterOrEqual(t, txIdx, 2, "fixture has no transaction block")
+	blocks := scan[:txIdx+1]
+	undoCount := requireFixtureWatchTxAppliedCount(t, blocks[txIdx])
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{blocks: blocks})
+	// No transaction-bearing entry is retained, so the rollback is rebuilt
+	// from stored blocks.
+	h.U.config.MaxWatchHistoryBytes = 1
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	intersect := blocks[txIdx-1]
+	stream, err := watchconnect.NewWatchServiceClient(
+		h.Client, h.Server.URL, connect.WithGRPC(),
+	).WatchTx(ctx, connect.NewRequest(&watch.WatchTxRequest{
+		Intersect: []*watch.BlockRef{{
+			Slot:   intersect.Slot,
+			Hash:   append([]byte(nil), intersect.Hash...),
+			Height: intersect.Number,
+		}},
+		FieldMask: maskOf("cardano.hash"),
+	}))
+	require.NoError(t, err)
+	requireHashOnly := func(tx *watch.AnyChainTx) {
+		t.Helper()
+		require.NotEmpty(t, tx.GetCardano().GetHash())
+		require.Empty(t, tx.GetCardano().GetInputs())
+		require.Empty(t, tx.GetCardano().GetOutputs())
+	}
+	for range undoCount {
+		require.True(t, stream.Receive(), "stream ended: %v", stream.Err())
+		apply := stream.Msg().GetApply()
+		require.NotNil(t, apply, "expected Apply, got %T", stream.Msg().Action)
+		requireHashOnly(apply)
+	}
+
+	require.NoError(
+		t,
+		h.LS.Chain().Rollback(context.Background(), ocommon.NewPoint(
+			intersect.Slot,
+			intersect.Hash,
+		)),
+	)
+	for range undoCount {
+		require.True(t, stream.Receive(), "stream ended: %v", stream.Err())
+		undo := stream.Msg().GetUndo()
+		require.NotNil(t, undo, "expected Undo, got %T", stream.Msg().Action)
+		requireHashOnly(undo)
+	}
+}
+
 // If a rolled-back block cannot be found at all, the stream must fail rather
 // than end the rebuild early and leave the client on the abandoned chain.
 func TestConnect_WatchTx_UnavailableRolledBackBlockFailsStream(t *testing.T) {
@@ -292,4 +363,23 @@ func TestConnect_WatchTx_RollbackReleasesHistoryBudget(t *testing.T) {
 	)
 	requireWatchTxUndos(t, stream, undoCount)
 	require.Zero(t, h.U.watchHistory.usedBytes())
+}
+
+// The transactions of a block share one containing-block message, so an
+// entry is charged for that block's bytes once, not once per transaction.
+func TestWatchTxEntrySize_ChargesSharedBlockOnce(t *testing.T) {
+	t.Parallel()
+	block, err := watchTxContainingBlock(7, 3, 7, []byte{7}, make([]byte, 1000))
+	require.NoError(t, err)
+	txs := make([]*watch.AnyChainTx, 0, 2)
+	var want int64
+	for i := range 2 {
+		chain := &watch.AnyChainTx_Cardano{
+			Cardano: &cardano.Tx{Hash: []byte{byte(i)}},
+		}
+		want += int64(proto.Size(&watch.AnyChainTx{Chain: chain}))
+		txs = append(txs, &watch.AnyChainTx{Chain: chain, Block: block})
+	}
+	want += int64(proto.Size(block))
+	require.Equal(t, want, watchTxEntrySize(txs))
 }
