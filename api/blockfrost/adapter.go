@@ -2525,7 +2525,9 @@ func (a *NodeAdapter) Account(
 	}
 	// The reward balance moves only by credits and withdrawals, and the
 	// ledger refuses to deregister an account holding a balance, so every
-	// credit ever made is either withdrawn or still held.
+	// credit ever made is either withdrawn or still held. MIR credits are
+	// included: Blockfrost's rewards_sum counts instant rewards too, even
+	// though reserves_sum and treasury_sum also report them.
 	rewardsSum, err := addCoin(sums.WithdrawalsSum, rewardBalance)
 	if err != nil {
 		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)

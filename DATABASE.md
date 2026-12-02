@@ -10434,10 +10434,7 @@ Deletion-slot restoration remains independent.
 ### `GetAccountSumsByCredential`
 
 Backs the Blockfrost account `withdrawals_sum`, `reserves_sum`, and
-`treasury_sum` fields. The account route also reports `rewards_sum` as
-`withdrawals_sum` plus `withdrawable_amount`: a reward balance changes only by
-credits and withdrawals, and an account cannot deregister while it holds a
-balance, so every credit is either withdrawn or still held. All three totals are reconstructed from rollback-aware
+`treasury_sum` fields. All three totals are reconstructed from rollback-aware
 persisted rows rather than stored as running counters:
 
 Each total is one engine-side aggregate over the decimal text column, so no row
@@ -10471,6 +10468,13 @@ A withdrawal is `coin`, so `withdrawals_sum` must total a value in the
 `uint64` range and any other total is an error. A MIR reward is `delta_coin`,
 so `reserves_sum` and `treasury_sum` are accumulated as signed unbounded values
 and are rendered with their sign.
+
+The account route reports `rewards_sum` as `withdrawals_sum` plus
+`withdrawable_amount`. A reward balance changes only by credits and
+withdrawals, and an account cannot deregister while it holds a balance, so
+every credit is either withdrawn or still held. MIR credits land in the same
+balance and are counted, as Blockfrost's `rewards_sum` counts instant rewards
+alongside reporting them again in `reserves_sum` and `treasury_sum`.
 
 ### `GetStakeRegistrationsByCredential`
 
