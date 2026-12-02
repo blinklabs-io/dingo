@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -29,35 +30,44 @@ import (
 // GeneratorSummary is the reference tx-generator's completed NtN benchmark.
 // Sent counts prepared body replies, not ledger acceptance or confirmation.
 type GeneratorSummary struct {
-	Sent        uint64   `json:"ssTxSent"`
-	Unavailable uint64   `json:"ssTxUnavailable"`
-	Elapsed     float64  `json:"ssElapsed"`
-	Failures    []string `json:"ssFailures"`
+	Sent          uint64    `json:"ssTxSent"`
+	Unavailable   uint64    `json:"ssTxUnavailable"`
+	Elapsed       float64   `json:"ssElapsed"`
+	ThreadwiseTPS []float64 `json:"ssThreadwiseTps"`
+	Failures      []string  `json:"ssFailures"`
 }
 
-// UnmarshalJSON requires every authoritative count; an omitted zero-valued
-// unavailable/failure field is not evidence of a successful source.
+// UnmarshalJSON requires every authoritative count and per-session rate; an
+// omitted zero-valued unavailable/failure field is not evidence of success.
 func (s *GeneratorSummary) UnmarshalJSON(raw []byte) error {
 	var fields struct {
-		Sent        *uint64   `json:"ssTxSent"`
-		Unavailable *uint64   `json:"ssTxUnavailable"`
-		Elapsed     *float64  `json:"ssElapsed"`
-		Failures    *[]string `json:"ssFailures"`
+		Sent          *uint64    `json:"ssTxSent"`
+		Unavailable   *uint64    `json:"ssTxUnavailable"`
+		Elapsed       *float64   `json:"ssElapsed"`
+		ThreadwiseTPS *[]float64 `json:"ssThreadwiseTps"`
+		Failures      *[]string  `json:"ssFailures"`
 	}
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
 	if fields.Sent == nil || fields.Unavailable == nil ||
-		fields.Elapsed == nil ||
+		fields.Elapsed == nil || fields.ThreadwiseTPS == nil ||
+		*fields.ThreadwiseTPS == nil ||
 		fields.Failures == nil ||
 		*fields.Failures == nil {
 		return errors.New("reference summary is missing authoritative counters")
 	}
+	for _, rate := range *fields.ThreadwiseTPS {
+		if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
+			return errors.New("reference summary has invalid thread rate")
+		}
+	}
 	*s = GeneratorSummary{
-		Sent:        *fields.Sent,
-		Unavailable: *fields.Unavailable,
-		Elapsed:     *fields.Elapsed,
-		Failures:    *fields.Failures,
+		Sent:          *fields.Sent,
+		Unavailable:   *fields.Unavailable,
+		Elapsed:       *fields.Elapsed,
+		ThreadwiseTPS: slices.Clone(*fields.ThreadwiseTPS),
+		Failures:      slices.Clone(*fields.Failures),
 	}
 	return nil
 }
@@ -91,6 +101,7 @@ type GeneratorCapture struct {
 	outstanding     map[string][]string
 	expectedMissing map[string][]string
 	summary         *GeneratorSummary
+	sessionThreads  map[string]bool
 	err             error
 }
 
@@ -159,6 +170,7 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 		c.pullIDs = make(map[string]uint64)
 		c.outstanding = make(map[string][]string)
 		c.expectedMissing = make(map[string][]string)
+		c.sessionThreads = make(map[string]bool)
 	}
 	if kind == "TraceBenchTxSubError" ||
 		kind == "TraceBenchForwardingInterrupted" {
@@ -179,10 +191,12 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 			)
 		}
 		summary := *e.Summary
+		summary.ThreadwiseTPS = slices.Clone(e.Summary.ThreadwiseTPS)
 		summary.Failures = slices.Clone(e.Summary.Failures)
 		c.summary = &summary
 		return e, nil
 	}
+	c.sessionThreads[e.Thread] = true
 	if row.Data.IDs == nil {
 		return nil, errors.New(
 			"reference generator detailed trace is missing full txIds",
@@ -257,18 +271,27 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 // Verify requires actual announcements, body pulls, a successful summary and
 // matching prepared/unavailable populations. A zero process exit alone is
 // insufficient evidence of successful setup or a real workload.
-func (c *GeneratorCapture) Verify(offers, minPulls, unavailable uint64) error {
+func (c *GeneratorCapture) Verify(
+	offers, minPulls, unavailable, sessions uint64,
+) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err != nil {
 		return c.err
 	}
-	if offers == 0 || minPulls == 0 || uint64(len(c.offers)) != offers ||
+	if offers == 0 || minPulls == 0 || sessions == 0 ||
+		uint64(len(c.offers)) != offers ||
 		c.pulls < minPulls ||
 		c.prepared == 0 ||
 		c.summary == nil {
 		return errors.New(
 			"reference generator did not deliver the declared offer/pull population and summary",
+		)
+	}
+	if uint64(len(c.sessionThreads)) != sessions ||
+		uint64(len(c.summary.ThreadwiseTPS)) != sessions {
+		return errors.New(
+			"reference generator session population differs from its script destinations",
 		)
 	}
 	for id := range c.pullIDs {

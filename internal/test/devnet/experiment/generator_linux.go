@@ -134,9 +134,10 @@ func CompileValueWorkloadSplits(
 // ReferenceGenerator uses ordinary reference binaries with their existing
 // detailed stdout traces. It does not introduce a deployment/build dependency.
 type ReferenceGenerator struct {
-	Process *Process
-	plan    GeneratorPlan
-	capture GeneratorCapture
+	Process  *Process
+	plan     GeneratorPlan
+	sessions uint64
+	capture  GeneratorCapture
 }
 
 // StartGenerator starts the real NtN generator after network readiness. A
@@ -167,7 +168,8 @@ func StartGenerator(
 	if err != nil {
 		return nil, err
 	}
-	if err = verifyGeneratorScriptTarget(raw, p.Endpoint); err != nil {
+	sessions, err := verifyGeneratorScriptTarget(raw, p.Endpoint)
+	if err != nil {
 		return nil, err
 	}
 	if p.ValueWorkload != nil {
@@ -189,7 +191,7 @@ func StartGenerator(
 			)
 		}
 	}
-	g := &ReferenceGenerator{plan: p}
+	g := &ReferenceGenerator{plan: p, sessions: sessions}
 	proc, err := StartCommand(
 		ctx,
 		p.Process,
@@ -598,15 +600,18 @@ func verifyValueWorkloadSubmit(
 	return nil
 }
 
-func verifyGeneratorScriptTarget(raw []byte, endpoint string) error {
+// verifyGeneratorScriptTarget accepts multiple submission sessions only when
+// they share one endpoint. Detailed events identify the session thread but do
+// not carry the endpoint needed to assign threads across multiple nodes.
+func verifyGeneratorScriptTarget(raw []byte, endpoint string) (uint64, error) {
 	if _, _, err := net.SplitHostPort(endpoint); err != nil {
-		return err
+		return 0, err
 	}
 	var commands []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &commands); err != nil {
-		return err
+		return 0, err
 	}
-	benchmarks := 0
+	var targets []string
 	for _, command := range commands {
 		submit, ok := command["Submit"]
 		if !ok {
@@ -615,48 +620,69 @@ func verifyGeneratorScriptTarget(raw []byte, endpoint string) error {
 		var arguments []json.RawMessage
 		if err := json.Unmarshal(submit, &arguments); err != nil ||
 			len(arguments) != 4 {
-			return errors.New("invalid generator Submit action")
+			return 0, errors.New("invalid generator Submit action")
 		}
 		var destination map[string]json.RawMessage
 		if err := json.Unmarshal(arguments[1], &destination); err != nil {
-			return err
+			return 0, err
 		}
 		benchmark, ok := destination["Benchmark"]
 		if !ok {
 			continue
 		}
+		if targets != nil {
+			return 0, errors.New(
+				"generator script has multiple Benchmark submissions",
+			)
+		}
 		var parameters []json.RawMessage
 		if err := json.Unmarshal(benchmark, &parameters); err != nil ||
 			len(parameters) != 3 {
-			return errors.New("invalid generator Benchmark destination")
+			return 0, errors.New("invalid generator Benchmark destination")
 		}
-		var targets []struct {
+		var declared []struct {
 			Address string `json:"addr"`
 			Port    uint16 `json:"port"`
 		}
-		if err := json.Unmarshal(parameters[0], &targets); err != nil ||
-			len(targets) == 0 {
-			return errors.New("generator Benchmark lacks target endpoints")
+		if err := json.Unmarshal(parameters[0], &declared); err != nil ||
+			len(declared) == 0 {
+			return 0, errors.New(
+				"generator Benchmark lacks target endpoints",
+			)
 		}
-		for _, target := range targets {
-			if target.Port == 0 ||
-				net.JoinHostPort(
-					target.Address,
-					strconv.FormatUint(uint64(target.Port), 10),
-				) != endpoint {
-				return errors.New(
-					"generator script destination differs from its declared target",
+		targets = make([]string, 0, len(declared))
+		for _, target := range declared {
+			if target.Address == "" || target.Port == 0 {
+				return 0, errors.New(
+					"invalid generator Benchmark target endpoint",
 				)
 			}
+			targets = append(targets, net.JoinHostPort(
+				target.Address,
+				strconv.FormatUint(uint64(target.Port), 10),
+			))
 		}
-		benchmarks++
 	}
-	if benchmarks == 0 {
-		return errors.New(
+	if targets == nil {
+		return 0, errors.New(
 			"generator script has no verified Benchmark submission",
 		)
 	}
-	return nil
+	unique := make(map[string]struct{}, len(targets))
+	for _, target := range targets {
+		unique[target] = struct{}{}
+	}
+	if len(unique) != 1 {
+		return 0, errors.New(
+			"generator detailed events cannot bind submission threads to multiple destinations",
+		)
+	}
+	if targets[0] != endpoint {
+		return 0, errors.New(
+			"generator script destination differs from its declared target",
+		)
+	}
+	return uint64(len(targets)), nil
 }
 
 // Finish checks the source barrier after all submission workers, complete pipe
@@ -713,5 +739,6 @@ func (g *ReferenceGenerator) Finish(
 		g.plan.DeclaredOffers,
 		g.plan.MinimumPulls,
 		g.plan.ExpectedUnavailable,
+		g.sessions,
 	)
 }

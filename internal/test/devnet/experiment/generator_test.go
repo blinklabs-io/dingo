@@ -57,31 +57,55 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 	raw := []byte(
 		`[{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"WaitBenchmark":[]}]`,
 	)
-	require.NoError(t, verifyGeneratorScriptTarget(raw, "127.0.0.1:5101"))
-	require.ErrorContains(
-		t,
-		verifyGeneratorScriptTarget(raw, "127.0.0.1:5102"),
-		"destination",
+	sessions, err := verifyGeneratorScriptTarget(raw, "127.0.0.1:5101")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, sessions)
+	missingAddress := strings.Replace(
+		string(raw),
+		`"addr":"127.0.0.1"`,
+		`"addr":""`,
+		1,
 	)
+	_, err = verifyGeneratorScriptTarget(
+		[]byte(missingAddress),
+		"127.0.0.1:5101",
+	)
+	require.ErrorContains(t, err, "invalid")
+	_, err = verifyGeneratorScriptTarget(raw, "127.0.0.1:5102")
+	require.ErrorContains(t, err, "destination")
 	multiple := strings.Replace(
 		string(raw),
 		`"port":5101}`,
 		`"port":5101},{"addr":"127.0.0.1","port":5102}`,
 		1,
 	)
-	require.ErrorContains(
-		t,
-		verifyGeneratorScriptTarget([]byte(multiple), "127.0.0.1:5101"),
-		"destination",
+	_, err = verifyGeneratorScriptTarget(
+		[]byte(multiple),
+		"127.0.0.1:5101",
 	)
-	require.ErrorContains(
-		t,
-		verifyGeneratorScriptTarget(
-			[]byte(`[{"WaitBenchmark":[]}]`),
-			"127.0.0.1:5101",
-		),
-		"no verified",
+	require.ErrorContains(t, err, "multiple destinations")
+	duplicate := strings.Replace(
+		string(raw),
+		`"port":5101}`,
+		`"port":5101},{"addr":"127.0.0.1","port":5101}`,
+		1,
 	)
+	sessions, err = verifyGeneratorScriptTarget(
+		[]byte(duplicate),
+		"127.0.0.1:5101",
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, sessions)
+	_, err = verifyGeneratorScriptTarget(
+		[]byte(`[{"WaitBenchmark":[]}]`),
+		"127.0.0.1:5101",
+	)
+	require.ErrorContains(t, err, "no verified")
+	twice := []byte(
+		`[{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"WaitBenchmark":[]}]`,
+	)
+	_, err = verifyGeneratorScriptTarget(twice, "127.0.0.1:5101")
+	require.ErrorContains(t, err, "multiple Benchmark submissions")
 }
 
 func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
@@ -261,17 +285,23 @@ func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {
 		"ssTxSent":        3,
 		"ssTxUnavailable": 1,
 		"ssElapsed":       2.1,
+		"ssThreadwiseTps": []float64{1.0, 0.5},
 		"ssFailures":      []string{},
 	}
 	e, err := capture.Observe(
 		generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, summary),
 	)
 	require.NoError(t, err)
-	require.NoError(t, capture.Verify(4, 4, 1))
+	require.NoError(t, capture.Verify(4, 4, 1, 2))
+	require.ErrorContains(
+		t,
+		capture.Verify(4, 4, 1, 1),
+		"session population",
+	)
 	e.Summary.Sent = 9999
 	require.NoError(
 		t,
-		capture.Verify(4, 4, 1),
+		capture.Verify(4, 4, 1, 2),
 		"consumer-owned events cannot mutate authoritative source accounting",
 	)
 	_, err = capture.Observe(
@@ -286,6 +316,52 @@ func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {
 	require.ErrorContains(t, err, "after its summary")
 }
 
+func TestReferenceGeneratorAcceptsOneDeclaredSession(t *testing.T) {
+	t.Parallel()
+	id := fmt.Sprintf("%064x", 1)
+	var capture GeneratorCapture
+	for _, record := range [][]byte{
+		generatorTrace(
+			t,
+			"SubmissionClientReplyTxIds",
+			"worker",
+			[]string{id},
+			nil,
+		),
+		generatorTrace(
+			t,
+			"SubmissionClientUnAcked",
+			"worker",
+			[]string{id},
+			nil,
+		),
+		generatorTrace(
+			t,
+			"TraceBenchTxSubServReq",
+			"worker",
+			[]string{id},
+			nil,
+		),
+		generatorTrace(
+			t,
+			"TraceBenchTxSubSummary",
+			"control",
+			nil,
+			map[string]any{
+				"ssTxSent":        1,
+				"ssTxUnavailable": 0,
+				"ssElapsed":       1,
+				"ssThreadwiseTps": []float64{1},
+				"ssFailures":      []string{},
+			},
+		),
+	} {
+		_, err := capture.Observe(record)
+		require.NoError(t, err)
+	}
+	require.NoError(t, capture.Verify(1, 1, 0, 1))
+}
+
 func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 	t.Parallel()
 	id := fmt.Sprintf("%064x", 1)
@@ -298,9 +374,11 @@ func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 		"normal_detail_omits_ids":    {generatorTrace(t, "SubmissionClientReplyTxIds", "worker", nil, nil)},
 		"body_pull_without_snapshot": {generatorTrace(t, "TraceBenchTxSubServReq", "worker", []string{id}, nil)},
 		"truncated_hash":             {generatorTrace(t, "SubmissionClientReplyTxIds", "worker", []string{"1234"}, nil)},
-		"failed_workers":             {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": 1, "ssFailures": []string{"worker failed"}})},
-		"omitted_zero_counter":       {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssElapsed": 1, "ssFailures": []string{}})},
-		"negative_interval":          {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": -1, "ssFailures": []string{}})},
+		"failed_workers":             {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": 1, "ssThreadwiseTps": []float64{1}, "ssFailures": []string{"worker failed"}})},
+		"omitted_zero_counter":       {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssElapsed": 1, "ssThreadwiseTps": []float64{1}, "ssFailures": []string{}})},
+		"missing_session_rates":      {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": 1, "ssFailures": []string{}})},
+		"negative_session_rate":      {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": 1, "ssThreadwiseTps": []float64{-1}, "ssFailures": []string{}})},
+		"negative_interval":          {generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": -1, "ssThreadwiseTps": []float64{1}, "ssFailures": []string{}})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var c GeneratorCapture
@@ -312,13 +390,13 @@ func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 				}
 			}
 			require.Error(t, err)
-			require.Error(t, c.Verify(1, 1, 0))
+			require.Error(t, c.Verify(1, 1, 0, 1))
 		})
 	}
 	var empty GeneratorCapture
 	require.Error(
 		t,
-		empty.Verify(1, 1, 0),
+		empty.Verify(1, 1, 0, 1),
 		"a clean exit with no real workload cannot establish successful setup",
 	)
 	var legacy GeneratorCapture
@@ -328,7 +406,7 @@ func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(
 		t,
-		legacy.Verify(1, 1, 0),
+		legacy.Verify(1, 1, 0, 1),
 		"unused legacy stages cannot replace active announcements",
 	)
 	var unrelated GeneratorCapture

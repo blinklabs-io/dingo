@@ -159,8 +159,13 @@ denominators.
 `workload` explicitly selects `idle`, `reference` or `corpus`. Reference work
 uses the real generator executable and records its actual announced IDs, pulls,
 worker summaries and exit. Its `endpoint` must match the declared target node
-and every Benchmark submission destination in the checksummed generator script;
-pulls require announcements on the same submission session. Corpus work uses a
+and the unique Benchmark submission destination in the checksummed generator
+script. The script may open multiple sessions to that node; the runner requires
+the observed thread and summary populations to match that exact session count.
+The upstream detailed events do not identify each session's remote endpoint, so
+a script naming multiple unique destinations is rejected instead of attributing
+their offers or pulls to the wrong node. Pulls require announcements on the same
+submission session. Corpus work uses a
 separately built `ouroboros-mock` executable and a checksummed manifest. The runner does not link that executable's
 evaluator or corpus implementation into Dingo. Declare the actual terminal full
 header as `required_point` on each eligible corpus node, including parent, slot
