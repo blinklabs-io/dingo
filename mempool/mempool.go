@@ -386,7 +386,8 @@ type revalidationCandidate struct {
 	txByHash     map[string]*MempoolTransaction
 	sizeBytes    int64
 	cborBytes    int64
-	// A nil error records a drop whose decoding failure was already logged.
+	// Each entry holds why the transaction was rejected; the drop is logged only
+	// once the commit that removes it succeeds.
 	invalid map[string]error
 }
 
@@ -2131,14 +2132,12 @@ func (m *Mempool) rebuildOverlayAttempt(
 				}
 				m.mutationMutex.Unlock()
 				for _, hash := range invalidHashes {
-					if validationErr := candidate.invalid[hash]; validationErr != nil {
-						m.logger.Warn(
-							"transaction failed re-validation and was dropped from the mempool",
-							"component", "mempool",
-							"tx_hash", hash,
-							"error", validationErr,
-						)
-					}
+					m.logger.Warn(
+						"transaction failed re-validation and was dropped from the mempool",
+						"component", "mempool",
+						"tx_hash", hash,
+						"error", candidate.invalid[hash],
+					)
 				}
 				return nil
 			}
@@ -2269,13 +2268,7 @@ func (m *Mempool) revalidateAppliedTx(
 	}
 	tmpTx, err := safedecode.Transaction(at.txType, tx.Cbor)
 	if err != nil {
-		candidate.reject(at, tx, nil)
-		m.logger.Error(
-			"transaction failed decode during re-validation",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
 		return
 	}
 	if err := validate(
