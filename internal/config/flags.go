@@ -1378,7 +1378,7 @@ var flagSpecs = []flagSpec{
 		"Mithril.Server.Aggregator.StakeDistributionFile",
 		"mithril-aggregator-stake-distribution-file",
 		"",
-		"JSON file mapping each Mithril signer's pool ID to its stake",
+		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
 	),
 	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",

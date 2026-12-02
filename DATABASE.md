@@ -2864,7 +2864,7 @@ artifact hash; certificates are keyed by certificate hash under
 | `<hash>/digests.tar.zst` | zstd tar holding `digests.json`, the SHA-256 of every immutable file |
 | `<hash>/ancillary.tar.zst` | zstd tar of the newest `ledger/` state files and `ancillary_manifest.json`, the Ed25519-signed digest map |
 | `certificates/<hash>.json` | Mithril certificate JSON served by `/certificate/<hash>` |
-| `aggregator.json` | aggregator epoch, protocol parameters, closed signer set (BLS key, proof of possession, stake) and the genesis and latest certificate hashes; signer stake comes from the configured stake distribution, and a restart refuses a set whose stake that distribution does not grant |
+| `aggregator.json` | aggregator epoch, protocol parameters, closed signer set (BLS key, proof of possession, stake) and the genesis and latest certificate hashes; signer stake and BLS key come from the configured stake distribution, and a restart refuses a set whose stake or keys that distribution does not grant |
 
 Local stores write each object to a uniquely named `.partial-*` file and
 rename it, so a reader never sees a partial object and concurrent writers of

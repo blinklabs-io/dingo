@@ -15,6 +15,8 @@
 package mithril
 
 import (
+	"bytes"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -23,22 +25,39 @@ import (
 
 func TestParseStakeDistribution(t *testing.T) {
 	t.Parallel()
-	dist, err := ParseStakeDistribution(
-		strings.NewReader(`{"pool1a": 100, "pool1b": 250}`),
-	)
+	vkA := bytes.Repeat([]byte{0xa}, stmVerificationKeyBytes)
+	vkB := bytes.Repeat([]byte{0xb}, stmVerificationKeyBytes)
+	entry := func(stake string, vk []byte) string {
+		return `{"stake": ` + stake + `, "verification_key": "` +
+			hex.EncodeToString(vk) + `"}`
+	}
+	dist, err := ParseStakeDistribution(strings.NewReader(
+		`{"pool1a": ` + entry("100", vkA) + `, "pool1b": ` +
+			entry("250", vkB) + `}`,
+	))
 	require.NoError(t, err)
-	require.Equal(t, map[string]uint64{"pool1a": 100, "pool1b": 250}, dist)
+	require.Equal(t, map[string]TrustedSigner{
+		"pool1a": {Stake: 100, VerificationKey: vkA},
+		"pool1b": {Stake: 250, VerificationKey: vkB},
+	}, dist)
 
 	for name, input := range map[string]string{
-		"empty":            `{}`,
-		"not an object":    `[1, 2]`,
-		"zero stake":       `{"pool1a": 0}`,
-		"negative stake":   `{"pool1a": -1}`,
-		"invalid party":    `{"../x": 1}`,
-		"total overflows":  `{"pool1a": 18446744073709551615, "pool1b": 1}`,
-		"trailing content": `{"pool1a": 1} {}`,
-		"repeated party":   `{"pool1a": 1, "pool1a": 2}`,
-		"unclosed object":  `{"pool1a": 1`,
+		"empty":         `{}`,
+		"not an object": `[1, 2]`,
+		"bare stake":    `{"pool1a": 100}`,
+		"zero stake":    `{"pool1a": ` + entry("0", vkA) + `}`,
+		"missing stake": `{"pool1a": {"verification_key": "` +
+			hex.EncodeToString(vkA) + `"}}`,
+		"negative stake":   `{"pool1a": ` + entry("-1", vkA) + `}`,
+		"missing key":      `{"pool1a": {"stake": 1}}`,
+		"short key":        `{"pool1a": ` + entry("1", vkA[1:]) + `}`,
+		"key not hex":      `{"pool1a": {"stake": 1, "verification_key": "zz"}}`,
+		"unknown field":    `{"pool1a": {"stake": 1, "verification_key": "` + hex.EncodeToString(vkA) + `", "x": 1}}`,
+		"invalid party":    `{"../x": ` + entry("1", vkA) + `}`,
+		"total overflows":  `{"pool1a": ` + entry("18446744073709551615", vkA) + `, "pool1b": ` + entry("1", vkB) + `}`,
+		"trailing content": `{"pool1a": ` + entry("1", vkA) + `} {}`,
+		"repeated party":   `{"pool1a": ` + entry("1", vkA) + `, "pool1a": ` + entry("2", vkA) + `}`,
+		"unclosed object":  `{"pool1a": ` + entry("1", vkA),
 	} {
 		_, err := ParseStakeDistribution(strings.NewReader(input))
 		require.Error(t, err, name)

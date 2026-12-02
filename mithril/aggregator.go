@@ -74,11 +74,12 @@ type AggregatorConfig struct {
 	GenesisSigningKey ed25519.PrivateKey
 	// Store holds the snapshots to certify and receives the certificates.
 	Store ArtifactStore
-	// StakeOf returns a party's stake in the epoch's trusted stake
+	// SignerOf returns a party's entry in the epoch's trusted stake
 	// distribution, and false for a party outside it. A signer's stake comes
 	// from here, never from its registration request, so a caller cannot
-	// choose the stake that certificates are checked against.
-	StakeOf func(partyID string) (uint64, bool)
+	// choose the stake that certificates are checked against; and a party
+	// can register only the verification key its entry pins.
+	SignerOf func(partyID string) (TrustedSigner, bool)
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
 	OperatorToken string
 }
@@ -149,7 +150,7 @@ func NewAggregator(
 	switch {
 	case cfg.Store == nil:
 		return nil, errors.New("aggregator requires an artifact store")
-	case cfg.StakeOf == nil:
+	case cfg.SignerOf == nil:
 		return nil, errors.New("aggregator requires a stake distribution")
 	case !networkNamePattern.MatchString(cfg.Network):
 		return nil, fmt.Errorf("invalid network name %q", cfg.Network)
@@ -201,13 +202,21 @@ func NewAggregator(
 			)
 		}
 		// A signer set closed under a different distribution, or before
-		// stake came from one, would keep certifying with stake the
-		// distribution does not grant.
-		if stake, ok := cfg.StakeOf(p.PartyID); !ok || stake != p.Stake {
+		// stake and keys came from one, would keep certifying with stake or
+		// keys the distribution does not grant.
+		signer, ok := cfg.SignerOf(p.PartyID)
+		if !ok || signer.Stake != p.Stake {
 			return nil, fmt.Errorf(
 				"closed registration gives party %q stake %d, which the "+
 					"stake distribution does not",
 				p.PartyID, p.Stake,
+			)
+		}
+		if !bytes.Equal(signer.VerificationKey, vk) {
+			return nil, fmt.Errorf(
+				"closed registration binds party %q to a verification key "+
+					"the stake distribution does not",
+				p.PartyID,
 			)
 		}
 		regs = append(regs, stmRegistration{
@@ -368,7 +377,7 @@ type registerSignerRequest struct {
 	// by its 96-byte proof of possession.
 	VerificationKey string `json:"verification_key"`
 	// Stake is accepted for compatibility with existing signers and ignored:
-	// the stake comes from AggregatorConfig.StakeOf.
+	// the stake comes from AggregatorConfig.SignerOf.
 	Stake uint64 `json:"stake"`
 }
 
@@ -428,7 +437,8 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 	if !partyIDPattern.MatchString(req.PartyID) {
 		return badRequest("invalid party_id")
 	}
-	stake, ok := a.cfg.StakeOf(req.PartyID)
+	signer, ok := a.cfg.SignerOf(req.PartyID)
+	stake := signer.Stake
 	if !ok || stake == 0 {
 		return badRequest(
 			"party %q has no stake in the epoch's stake distribution",
@@ -449,6 +459,13 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 		)
 	}
 	vk, pop := raw[:stmVerificationKeyBytes], raw[stmVerificationKeyBytes:]
+	if !bytes.Equal(vk, signer.VerificationKey) {
+		return badRequest(
+			"verification key is not the one the stake distribution binds "+
+				"to party %q",
+			req.PartyID,
+		)
+	}
 	if err := verifySTMProofOfPossession(vk, pop); err != nil {
 		return badRequest("invalid verification key: %v", err)
 	}

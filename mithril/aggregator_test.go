@@ -51,24 +51,25 @@ type aggregatorFixture struct {
 	network    string
 	created    int
 
-	// stakes is the trusted stake distribution the aggregator reads;
+	// signers is the trusted stake distribution the aggregator reads;
 	// register adds each signer to it before registering.
-	stakesMu sync.Mutex
-	stakes   map[string]uint64
+	signersMu sync.Mutex
+	signers   map[string]TrustedSigner
 }
 
-// setStake records party's stake in the fixture's trusted distribution.
-func (f *aggregatorFixture) setStake(party string, stake uint64) {
-	f.stakesMu.Lock()
-	defer f.stakesMu.Unlock()
-	f.stakes[party] = stake
+// setSigner records party's stake and pinned verification key in the
+// fixture's trusted distribution.
+func (f *aggregatorFixture) setSigner(party string, stake uint64, vk []byte) {
+	f.signersMu.Lock()
+	defer f.signersMu.Unlock()
+	f.signers[party] = TrustedSigner{Stake: stake, VerificationKey: vk}
 }
 
-func (f *aggregatorFixture) stakeOf(party string) (uint64, bool) {
-	f.stakesMu.Lock()
-	defer f.stakesMu.Unlock()
-	stake, ok := f.stakes[party]
-	return stake, ok
+func (f *aggregatorFixture) signerOf(party string) (TrustedSigner, bool) {
+	f.signersMu.Lock()
+	defer f.signersMu.Unlock()
+	signer, ok := f.signers[party]
+	return signer, ok
 }
 
 func newAggregatorFixture(
@@ -90,7 +91,7 @@ func newAggregatorFixture(
 		params:     params,
 		epoch:      10,
 		network:    "preprod",
-		stakes:     make(map[string]uint64),
+		signers:    make(map[string]TrustedSigner),
 	}
 	f.start()
 	return f
@@ -105,7 +106,7 @@ func (f *aggregatorFixture) start() {
 		Parameters:        f.params,
 		GenesisSigningKey: f.genesisKey,
 		Store:             f.store,
-		StakeOf:           f.stakeOf,
+		SignerOf:          f.signerOf,
 	})
 	require.NoError(f.t, err)
 	f.aggregator = agg
@@ -160,7 +161,7 @@ func (f *aggregatorFixture) closeRegistrations() (int, string) {
 
 func (f *aggregatorFixture) register(s *testSTMSigner) (int, string) {
 	reg := s.registration()
-	f.setStake(reg.PartyID, reg.Stake)
+	f.setSigner(reg.PartyID, reg.Stake, reg.VerificationKey)
 	return f.post("/register-signer", registerSignerRequest{
 		Epoch:   f.epoch,
 		PartyID: reg.PartyID,
@@ -427,9 +428,19 @@ func TestAggregatorRegistrationValidation(t *testing.T) {
 			VerificationKey: forgedKey,
 			Stake:           1,
 		},
+		// b holds this key and proves possession of it, but the
+		// distribution binds p to a's key.
+		"key the distribution does not bind to the party": {
+			Epoch:   f.epoch,
+			PartyID: "p",
+			VerificationKey: hex.EncodeToString(append(
+				bytes.Clone(b.verificationKey()), b.proofOfPossession()...,
+			)),
+			Stake: 1,
+		},
 	}
-	f.setStake("p", ^uint64(0))
-	f.setStake("q", 1)
+	f.setSigner("p", ^uint64(0), good.VerificationKey)
+	f.setSigner("q", 1, b.verificationKey())
 	for name, req := range cases {
 		code, body := f.post("/register-signer", req)
 		require.Equal(t, http.StatusBadRequest, code, "%s: %s", name, body)
@@ -486,7 +497,7 @@ func TestAggregatorTakesStakeFromDistribution(t *testing.T) {
 	f.newSnapshot(2)
 	s := newTestSTMSigner(1, 100)
 	reg := s.registration()
-	f.setStake(reg.PartyID, 100)
+	f.setSigner(reg.PartyID, 100, reg.VerificationKey)
 	code, body := f.post("/register-signer", registerSignerRequest{
 		Epoch:   f.epoch,
 		PartyID: reg.PartyID,
@@ -517,16 +528,43 @@ func TestNewAggregatorRejectsSignerSetOutsideDistribution(t *testing.T) {
 	code, body = f.closeRegistrations()
 	require.Equal(t, http.StatusNoContent, code, body)
 
-	f.setStake(s.registration().PartyID, 200)
+	reg := s.registration()
+	f.setSigner(reg.PartyID, 200, reg.VerificationKey)
 	_, err := NewAggregator(context.Background(), AggregatorConfig{
 		Network:           f.network,
 		Epoch:             f.epoch,
 		Parameters:        f.params,
 		GenesisSigningKey: f.genesisKey,
 		Store:             f.store,
-		StakeOf:           f.stakeOf,
+		SignerOf:          f.signerOf,
 	})
 	require.ErrorContains(t, err, "stake distribution")
+}
+
+// TestNewAggregatorRejectsSignerKeyOutsideDistribution restarts over a closed
+// signer set whose verification key the distribution no longer binds to its
+// party, as one closed before keys were pinned would be.
+func TestNewAggregatorRejectsSignerKeyOutsideDistribution(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.newSnapshot(2)
+	s := newTestSTMSigner(1, 100)
+	code, body := f.register(s)
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+
+	reg := s.registration()
+	f.setSigner(reg.PartyID, reg.Stake, newTestSTMSigner(2, 100).verificationKey())
+	_, err := NewAggregator(context.Background(), AggregatorConfig{
+		Network:           f.network,
+		Epoch:             f.epoch,
+		Parameters:        f.params,
+		GenesisSigningKey: f.genesisKey,
+		Store:             f.store,
+		SignerOf:          f.signerOf,
+	})
+	require.ErrorContains(t, err, "verification key")
 }
 
 func TestAggregatorOperatorCanUpdateRegistration(t *testing.T) {
@@ -820,7 +858,7 @@ func TestNewAggregatorRejectsChangedParametersAfterClose(t *testing.T) {
 		Parameters:        ProtocolParameters{K: 1, M: 2, PhiF: 1},
 		GenesisSigningKey: f.genesisKey,
 		Store:             f.store,
-		StakeOf:           f.stakeOf,
+		SignerOf:          f.signerOf,
 	})
 	require.ErrorContains(t, err, "parameters")
 }
@@ -836,7 +874,9 @@ func TestNewAggregatorValidatesConfig(t *testing.T) {
 			Parameters:        lotteryParams,
 			GenesisSigningKey: priv,
 			Store:             store,
-			StakeOf:           func(string) (uint64, bool) { return 0, false },
+			SignerOf: func(string) (TrustedSigner, bool) {
+				return TrustedSigner{}, false
+			},
 		}
 	}
 	_, err := NewAggregator(context.Background(), newBase())
@@ -854,7 +894,7 @@ func TestNewAggregatorValidatesConfig(t *testing.T) {
 		"bad phi":  func(c *AggregatorConfig) { c.Parameters.PhiF = 1.5 },
 		"no store": func(c *AggregatorConfig) { c.Store = nil },
 		"no stake distribution": func(c *AggregatorConfig) {
-			c.StakeOf = nil
+			c.SignerOf = nil
 		},
 	} {
 		cfg := newBase()

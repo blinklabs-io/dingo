@@ -272,7 +272,7 @@ func newMithrilAggregator(
 	if err != nil {
 		return nil, err
 	}
-	stakes, err := readMithrilStakeDistribution(agg.StakeDistributionFile)
+	signers, err := readMithrilStakeDistribution(agg.StakeDistributionFile)
 	if err != nil {
 		return nil, err
 	}
@@ -288,24 +288,26 @@ func newMithrilAggregator(
 		},
 		GenesisSigningKey: key,
 		Store:             store,
-		StakeOf: func(partyID string) (uint64, bool) {
-			stake, ok := stakes[partyID]
-			return stake, ok
+		SignerOf: func(partyID string) (mithril.TrustedSigner, bool) {
+			signer, ok := signers[partyID]
+			return signer, ok
 		},
 	})
 }
 
-func readMithrilStakeDistribution(path string) (map[string]uint64, error) {
+func readMithrilStakeDistribution(
+	path string,
+) (map[string]mithril.TrustedSigner, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening stake distribution: %w", err)
 	}
 	defer f.Close()
-	stakes, err := mithril.ParseStakeDistribution(f)
+	signers, err := mithril.ParseStakeDistribution(f)
 	if err != nil {
 		return nil, fmt.Errorf("reading stake distribution %q: %w", path, err)
 	}
-	return stakes, nil
+	return signers, nil
 }
 
 // serveMithril serves srv on ln until ctx is done, then shuts it down. The
