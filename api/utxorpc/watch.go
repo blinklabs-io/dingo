@@ -276,6 +276,14 @@ func (s *watchServiceServer) WatchTx(
 	req *connect.Request[watch.WatchTxRequest],
 	stream *connect.ServerStream[watch.WatchTxResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&watch.AnyChainTx{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -497,6 +505,10 @@ func (s *watchServiceServer) WatchTx(
 			cursorHash = append([]byte(nil), next.Block.Hash...)
 		}
 		for _, resp := range msgs {
+			// An undo can carry the transaction its apply already masked;
+			// masking is idempotent.
+			mask.apply(resp.GetApply())
+			mask.apply(resp.GetUndo())
 			if err := stream.Send(resp); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
