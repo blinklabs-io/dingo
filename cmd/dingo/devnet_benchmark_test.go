@@ -59,6 +59,7 @@ type liveDevnetBenchmark struct {
 	TransactionCount        uint64                               `json:"transaction_count"`
 	TransactionsPerSecond   float64                              `json:"transactions_per_second"`
 	StuffedUTxO             uint64                               `json:"stuffed_utxo"`
+	StakeDelegators         *uint64                              `json:"stake_delegators,omitempty"`
 	Producer                string                               `json:"producer"`
 	Directory               string                               `json:"directory"`
 	Dingo                   liveBenchmarkBinary                  `json:"dingo"`
@@ -312,6 +313,10 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
+	stakeDelegators, err := p.resolvedStakeDelegators(producer)
+	if err != nil {
+		return trial, err
+	}
 	nodes, err := resolveLiveBenchmarkNodes(p.MeasuredCluster, producer)
 	if err != nil {
 		return trial, err
@@ -397,7 +402,12 @@ func prepareLiveDevnet(
 		ctx,
 		time.Duration(p.ReadinessNS),
 	)
-	generationErr := generateReferenceDevnet(generationCtx, p, start)
+	generationErr := generateReferenceDevnet(
+		generationCtx,
+		p,
+		start,
+		stakeDelegators,
+	)
 	cancelGeneration()
 	if err := generationErr; err != nil {
 		return trial, err
@@ -549,6 +559,13 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
+	if err = verifyLiveGenesisPopulations(
+		genesis,
+		producer.Pools,
+		stakeDelegators,
+	); err != nil {
+		return trial, err
+	}
 	utxos, err := genesis.GenesisUtxos()
 	if err != nil {
 		return trial, err
@@ -687,6 +704,7 @@ func prepareLiveDevnet(
 		MinimumEpochTransitions:   p.MinimumEpochTransitions,
 		Actions:                   p.Actions,
 		MinimumInitialUTxOEntries: uint64(len(utxos)),
+		GeneratedStakeDelegators:  stakeDelegators,
 		Workload:                  "reference",
 		Generator: &experiment.GeneratorPlan{
 			Process:        generator,
@@ -904,6 +922,7 @@ func generateReferenceDevnet(
 	ctx context.Context,
 	p liveDevnetBenchmark,
 	start time.Time,
+	stakeDelegators uint64,
 ) (resultErr error) {
 	producer, err := liveProducerConfiguration(p.Producer)
 	if err != nil {
@@ -974,7 +993,18 @@ func generateReferenceDevnet(
 		}()
 		return child.Wait(commandCtx)
 	}
-	if err = command("network-genesis", []string{"latest", "genesis", "create-testnet-data", "--spec-shelley", specPath, "--genesis-keys", "1", "--pools", strconv.Itoa(producer.Pools), "--stake-delegators", strconv.Itoa(producer.Pools), "--stuffed-utxo", strconv.FormatUint(p.StuffedUTxO, 10), "--utxo-keys", "1", "--total-supply", "45000000000000000", "--delegated-supply", "22500000000000000", "--testnet-magic", "42", "--start-time", start.Format(time.RFC3339), "--out-dir", filepath.Join(p.Directory, "cardano")}, map[string]string{specPath: digest}); err != nil {
+	args := referenceGenesisArguments(
+		p,
+		producer,
+		start,
+		specPath,
+		stakeDelegators,
+	)
+	if err = command(
+		"network-genesis",
+		args,
+		map[string]string{specPath: digest},
+	); err != nil {
 		return err
 	}
 	key := filepath.Join(
@@ -1002,6 +1032,85 @@ func generateReferenceDevnet(
 		},
 		map[string]string{key: keyDigest},
 	)
+}
+
+func (p liveDevnetBenchmark) resolvedStakeDelegators(
+	producer liveProducerProfile,
+) (uint64, error) {
+	if producer.Pools <= 0 {
+		return 0, errors.New("stake delegators require a positive pool count")
+	}
+	if p.StakeDelegators == nil {
+		return uint64(producer.Pools), nil
+	}
+	if *p.StakeDelegators == 0 || *p.StakeDelegators > math.MaxInt64 {
+		return 0, errors.New(
+			"stake_delegators must be positive and fit the reference CLI integer input",
+		)
+	}
+	return *p.StakeDelegators, nil
+}
+
+func referenceGenesisArguments(
+	p liveDevnetBenchmark,
+	producer liveProducerProfile,
+	start time.Time,
+	specPath string,
+	stakeDelegators uint64,
+) []string {
+	return []string{
+		"latest", "genesis", "create-testnet-data",
+		"--spec-shelley", specPath,
+		"--genesis-keys", "1",
+		"--pools", strconv.Itoa(producer.Pools),
+		"--stake-delegators", strconv.FormatUint(stakeDelegators, 10),
+		"--stuffed-utxo", strconv.FormatUint(p.StuffedUTxO, 10),
+		"--utxo-keys", "1",
+		"--total-supply", "45000000000000000",
+		"--delegated-supply", "22500000000000000",
+		"--testnet-magic", "42",
+		"--start-time", start.Format(time.RFC3339),
+		"--out-dir", filepath.Join(p.Directory, "cardano"),
+	}
+}
+
+func verifyLiveGenesisPopulations(
+	genesis shelley.ShelleyGenesis,
+	wantPools int,
+	wantStakeDelegators uint64,
+) error {
+	pools, delegated, err := genesis.InitialPools()
+	if err != nil {
+		return fmt.Errorf("materializing generated genesis stake: %w", err)
+	}
+	if len(pools) != wantPools {
+		return fmt.Errorf(
+			"generated genesis materialized %d pools, want %d",
+			len(pools),
+			wantPools,
+		)
+	}
+	var gotStakeDelegators uint64
+	for pool, credentials := range delegated {
+		if _, ok := pools[pool]; !ok {
+			return fmt.Errorf(
+				"generated genesis delegates stake to unknown pool %s",
+				pool,
+			)
+		}
+		if uint64(len(credentials)) > math.MaxUint64-gotStakeDelegators {
+			return errors.New("generated genesis stake population overflows")
+		}
+		gotStakeDelegators += uint64(len(credentials))
+	}
+	if gotStakeDelegators != wantStakeDelegators {
+		return fmt.Errorf(
+			"generated genesis materialized %d stake delegators, want %d",
+			gotStakeDelegators,
+			wantStakeDelegators,
+		)
+	}
+	return nil
 }
 
 func liveShelleyGenesisSpecification(coefficient *float64) ([]byte, error) {

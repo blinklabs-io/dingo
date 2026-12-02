@@ -17,9 +17,14 @@
 package main
 
 import (
+	"math"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
 )
 
@@ -139,7 +144,8 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 	require.EqualValues(t, 3, outcomes["reference"].Rejected)
 	require.EqualValues(t, 3, outcomes["dingo"].Outstanding)
 	for _, bad := range []map[string]devnet.OutcomeExpectation{
-		{}, {"dingo": {Outstanding: 3}},
+		{},
+		{"dingo": {Outstanding: 3}},
 		{"dingo": {Outstanding: 3}, "other": {Rejected: 3}},
 		{"dingo": {Outstanding: 3}, "reference": {Rejected: 2}},
 		{"dingo": {Outstanding: 3}, "reference": {Confirmed: 1, ConfirmedValid: 2, Rejected: 2}},
@@ -169,6 +175,88 @@ func TestLiveProducerConfigurationUsesIndependentPools(t *testing.T) {
 	}
 }
 
+func TestLiveStakeDelegatorsResolveIndependentlyFromPools(t *testing.T) {
+	t.Parallel()
+	producer := liveProducerProfile{Pools: 2}
+	p := liveDevnetBenchmark{
+		Directory:   "/trial",
+		StuffedUTxO: 11,
+	}
+	count, err := p.resolvedStakeDelegators(producer)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, count)
+
+	p.StakeDelegators = new(uint64(7))
+	count, err = p.resolvedStakeDelegators(producer)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, count)
+	args := referenceGenesisArguments(
+		p,
+		producer,
+		time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		"/trial/shelley-spec.json",
+		count,
+	)
+	flagValue := func(name string) string {
+		t.Helper()
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == name {
+				return args[i+1]
+			}
+		}
+		require.FailNow(t, "missing reference genesis argument", name)
+		return ""
+	}
+	require.Equal(t, "2", flagValue("--pools"))
+	require.Equal(t, "7", flagValue("--stake-delegators"))
+	require.Equal(t, "11", flagValue("--stuffed-utxo"))
+
+	for _, value := range []uint64{0, math.MaxInt64 + 1} {
+		p.StakeDelegators = &value
+		_, err = p.resolvedStakeDelegators(producer)
+		require.Error(t, err)
+	}
+	_, err = p.resolvedStakeDelegators(liveProducerProfile{})
+	require.Error(t, err)
+}
+
+func TestLiveGenesisPopulationVerificationUsesMaterializedStake(t *testing.T) {
+	t.Parallel()
+	poolA, poolB := strings.Repeat("a", 56), strings.Repeat("b", 56)
+	genesis := shelley.ShelleyGenesis{
+		NetworkId: "Testnet",
+		Staking: shelley.GenesisStaking{
+			Pools: map[string]common.PoolRegistrationCertificate{
+				poolA: {},
+				poolB: {},
+			},
+			Stake: map[string]string{
+				strings.Repeat("1", 56): poolA,
+				strings.Repeat("2", 56): poolA,
+				strings.Repeat("3", 56): poolB,
+			},
+		},
+	}
+	require.NoError(t, verifyLiveGenesisPopulations(genesis, 2, 3))
+	require.ErrorContains(
+		t,
+		verifyLiveGenesisPopulations(genesis, 1, 3),
+		"materialized 2 pools",
+	)
+	require.ErrorContains(
+		t,
+		verifyLiveGenesisPopulations(genesis, 2, 2),
+		"materialized 3 stake delegators",
+	)
+
+	genesis.Staking.Stake[strings.Repeat("3", 56)] = strings.Repeat("c", 56)
+	require.ErrorContains(
+		t,
+		verifyLiveGenesisPopulations(genesis, 2, 3),
+		"unknown pool",
+	)
+}
+
 func TestLiveDingoObservationBaselineRequiresIndependentConfirmedOutcomes(
 	t *testing.T,
 ) {
@@ -189,7 +277,8 @@ func TestLiveDingoObservationBaselineRequiresIndependentConfirmedOutcomes(
 	require.NoError(t, err)
 	require.False(t, enabled)
 	for _, bad := range []map[string]devnet.OutcomeExpectation{
-		{}, {"dingo": {Confirmed: 3, ConfirmedValid: 3}},
+		{},
+		{"dingo": {Confirmed: 3, ConfirmedValid: 3}},
 		{"dingo": {Confirmed: 2, ConfirmedValid: 2, Rejected: 1}, "reference": {Confirmed: 3, ConfirmedValid: 3}},
 		{"dingo": {Confirmed: 3, ConfirmedValid: 3}, "reference": {Confirmed: 2, ConfirmedValid: 2, Outstanding: 1}},
 		{"dingo": {Confirmed: 3, ConfirmedValid: 2}, "reference": {Confirmed: 3, ConfirmedValid: 3}},

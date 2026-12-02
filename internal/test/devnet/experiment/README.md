@@ -55,6 +55,12 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   Zero produces the small network; larger values create real additional ledger
   state. Both nodes must expose the generated cardinality at the same point
   before measurement. Cardinality is recorded rather than inferred from a label.
+- Optional positive `stake_delegators`: the exact generated stake-delegator
+  credential population, independent of the producer pool count. Omission
+  preserves one generated delegator per pool. The preparer parses the generated
+  Shelley genesis, materializes its initial pools and delegations through the
+  node's bootstrap representation, and rejects a pool or delegator cardinality
+  mismatch before launch. The verified count is retained in `experiment.json`.
 - `minimum_epoch_transitions`: zero for an ordinary trial, a positive count
   for an epoch trial. Size the window for the unchanged Shelley timing input.
 - `require_utc` and `clock_uncertainty_ns`: qualification for UTC comparisons.
@@ -78,6 +84,10 @@ bidirectionally so any measured node can pull transactions from the others,
 including when the generator submits through a relay. The two-producer profile
 uses separate pool credentials and the reference CLI's actual genesis stake
 layout; it does not duplicate one pool's identity across daemons.
+The common-point NtC comparison verifies the resulting pool stake distribution,
+but that query surface does not expose a total stake-credential cardinality.
+Consequently, the exact delegator count is certified from generated bootstrap
+materialization and is not mislabeled as a measured live-tip count.
 The actual Haskell transaction generator spends and replenishes its funded
 wallet using the upstream `Take`/`Cycle`/`NtoM` script operations, submitting the
 declared count and rate through NtN to the selected target. The trial requires

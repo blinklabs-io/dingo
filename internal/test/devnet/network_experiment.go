@@ -74,6 +74,7 @@ type NetworkExperiment struct {
 	Workload                  string                          `json:"workload"`
 	Generator                 *experiment.GeneratorPlan       `json:"generator,omitempty"`
 	MinimumInitialUTxOEntries uint64                          `json:"minimum_initial_utxo_entries"`
+	GeneratedStakeDelegators  uint64                          `json:"generated_stake_delegators,omitempty"`
 	MinimumNewBlocks          uint64                          `json:"minimum_new_blocks"`
 	MinimumEpochTransitions   uint64                          `json:"minimum_epoch_transitions,omitempty"`
 	Actions                   []NetworkAction                 `json:"actions,omitempty"`
