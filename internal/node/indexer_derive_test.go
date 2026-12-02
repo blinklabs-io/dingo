@@ -90,7 +90,7 @@ func renderFacts(t *testing.T, dump map[string][]string) string {
 // deriveParts are the store, block indexer and deriver of a node's writer over
 // idx, with no ledger beside it.
 func deriveParts(
-	t *testing.T,
+	t testing.TB,
 	idx *database.Database,
 ) (*indexerdb.Store, *Backfill, *indexer.Deriver) {
 	t.Helper()
@@ -100,7 +100,7 @@ func deriveParts(
 // deriveInactivityParts is deriveParts with CIP-0163 delegator inactivity on
 // and the given window in epochs, or off for a zero window.
 func deriveInactivityParts(
-	t *testing.T,
+	t testing.TB,
 	idx *database.Database,
 	window uint64,
 ) (*indexerdb.Store, *Backfill, *indexer.Deriver) {
@@ -142,7 +142,7 @@ func deriveWriterOver(
 }
 
 func deriveWriter(
-	t *testing.T,
+	t testing.TB,
 	consensus, idx *database.Database,
 ) (*indexer.Writer, *indexerdb.Store) {
 	t.Helper()
@@ -242,7 +242,7 @@ func TestDerivedFactsEqualTheLedgersWithDeferredIndexes(t *testing.T) {
 // pointAt is the last canonical block at or below the given fraction of the
 // chain's last slot.
 func pointAt(
-	t *testing.T,
+	t testing.TB,
 	src indexer.ChainSource,
 	last uint64,
 	num, den uint64,
