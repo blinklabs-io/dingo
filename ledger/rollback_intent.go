@@ -593,9 +593,14 @@ func (ls *LedgerState) recoverRollbackIntentLocked(
 	if err := ls.emitRollbackTransactionEvents(ctx, blocks); err != nil {
 		return err
 	}
-	if err := ls.rollbackWithBlocksAndIntentOptions(
-		ctx, point, blocks, false, true, false, false, pubs,
-	); err != nil {
+	if pubs == nil {
+		err = ls.rollbackWithBlocks(ctx, point, blocks, false)
+	} else {
+		err = ls.rollbackWithBlocksAndIntentOptions(
+			ctx, point, blocks, false, true, false, false, pubs,
+		)
+	}
+	if err != nil {
 		return fmt.Errorf("recover rollback intent: %w", err)
 	}
 	return nil
