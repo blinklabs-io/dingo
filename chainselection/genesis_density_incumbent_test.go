@@ -23,17 +23,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// feedEqualHeightDenserChallenger leaves incumbent with two observed blocks
-// and challenger with three, both at height 100. Their Praos comparison is
-// equal because no equal-length tiebreak is armed.
+// feedEqualHeightDenserChallenger forks incumbent and challenger after a
+// common block at slot 10. Incumbent reaches height 100 with one block in the
+// 60-slot Genesis window after the fork, and challenger reaches height 99 with
+// two. The final challenger block, delivered by each test, brings it to height
+// 100 with three. Their Praos comparison is then equal because no equal-length
+// tiebreak is armed.
 func feedEqualHeightDenserChallenger(
 	cs *ChainSelector,
 	incumbent, challenger ouroboros.ConnectionId,
 ) {
-	cs.UpdatePeerTip(incumbent, tip(99, 99, "inc-99"), nil)
-	cs.UpdatePeerTip(incumbent, tip(100, 100, "inc-100"), nil)
-	cs.UpdatePeerTip(challenger, tip(98, 98, "ch-98"), nil)
-	cs.UpdatePeerTip(challenger, tip(99, 99, "ch-99"), nil)
+	cs.UpdatePeerTip(incumbent, tip(97, 10, "common-97"), nil)
+	cs.UpdatePeerTip(incumbent, tip(98, 20, "inc-98"), nil)
+	cs.UpdatePeerTip(incumbent, tip(99, 71, "inc-99"), nil)
+	cs.UpdatePeerTip(incumbent, tip(100, 72, "inc-100"), nil)
+	cs.UpdatePeerTip(challenger, tip(97, 10, "common-97"), nil)
+	cs.UpdatePeerTip(challenger, tip(98, 30, "ch-98"), nil)
+	cs.UpdatePeerTip(challenger, tip(99, 40, "ch-99"), nil)
 }
 
 func TestGenesisDenserEqualHeightChallengerReplacesIncumbent(t *testing.T) {
@@ -48,7 +54,7 @@ func TestGenesisDenserEqualHeightChallengerReplacesIncumbent(t *testing.T) {
 
 	feedEqualHeightDenserChallenger(cs, incumbent, challenger)
 	require.Equal(t, incumbent, *cs.GetBestPeer())
-	cs.UpdatePeerTip(challenger, tip(100, 100, "ch-100"), nil)
+	cs.UpdatePeerTip(challenger, tip(100, 50, "ch-100"), nil)
 
 	require.NotNil(t, cs.GetBestPeer())
 	require.Equal(t, challenger, *cs.GetBestPeer(),
@@ -68,7 +74,7 @@ func TestGenesisDenserChallengerReleasesCatchUpPin(t *testing.T) {
 	cs.SetLocalTip(tip(50, 50, "b50"))
 	feedEqualHeightDenserChallenger(cs, incumbent, challenger)
 	require.Equal(t, incumbent, *cs.GetBestPeer())
-	cs.UpdatePeerTip(challenger, tip(100, 100, "ch-100"), nil)
+	cs.UpdatePeerTip(challenger, tip(100, 50, "ch-100"), nil)
 
 	require.NotNil(t, cs.GetBestPeer())
 	require.Equal(
@@ -88,7 +94,7 @@ func TestPraosEqualHeightDenserChallengerKeepsIncumbent(t *testing.T) {
 
 	cs.SetLocalTip(tip(50, 50, "b50"))
 	feedEqualHeightDenserChallenger(cs, incumbent, challenger)
-	cs.UpdatePeerTip(challenger, tip(100, 100, "ch-100"), nil)
+	cs.UpdatePeerTip(challenger, tip(100, 50, "ch-100"), nil)
 
 	require.NotNil(t, cs.GetBestPeer())
 	require.Equal(t, incumbent, *cs.GetBestPeer(),
@@ -131,9 +137,9 @@ func TestGenesisSameCanonicalChainLeadKeepsIncumbent(t *testing.T) {
 }
 
 // TestGenesisDenserForkWithCopiedTipReplacesIncumbent covers two peers that
-// advertise the same tip while their delivered histories conflict at a slot
-// neither frontier occupies. The conflict withdraws the same-chain allowance,
-// so the denser challenger wins on density.
+// advertise the same tip while their delivered histories fork. The shared
+// advertisement does not make them one chain, so the denser challenger wins on
+// density.
 func TestGenesisDenserForkWithCopiedTipReplacesIncumbent(t *testing.T) {
 	t.Parallel()
 
@@ -143,7 +149,7 @@ func TestGenesisDenserForkWithCopiedTipReplacesIncumbent(t *testing.T) {
 	})
 	incumbent := newTestConnectionId(1)
 	challenger := newTestConnectionId(2)
-	advertised := tip(100, 102, "advertised-tip")
+	advertised := tip(100, 80, "advertised-tip")
 
 	cs.SetLocalTip(tip(50, 50, "b50"))
 	deliver := func(conn ouroboros.ConnectionId, observed ...ochainsync.Tip) {
@@ -151,14 +157,23 @@ func TestGenesisDenserForkWithCopiedTipReplacesIncumbent(t *testing.T) {
 			require.True(t, cs.updatePeerTipObserved(conn, advertised, o, nil))
 		}
 	}
-	deliver(incumbent, tip(99, 99, "inc-99"), tip(100, 102, "inc-100"))
-	deliver(challenger, tip(98, 98, "ch-98"), tip(99, 99, "ch-99"))
+	deliver(incumbent,
+		tip(97, 10, "common-97"),
+		tip(98, 20, "inc-98"),
+		tip(99, 71, "inc-99"),
+		tip(100, 72, "inc-100"),
+	)
+	deliver(challenger,
+		tip(97, 10, "common-97"),
+		tip(98, 20, "ch-98"),
+		tip(99, 40, "ch-99"),
+	)
 	require.Equal(t, incumbent, *cs.GetBestPeer())
-	deliver(challenger, tip(100, 101, "ch-100"))
+	deliver(challenger, tip(100, 50, "ch-100"))
 
 	require.NotNil(t, cs.GetBestPeer())
 	require.Equal(t, challenger, *cs.GetBestPeer(),
-		"a delivered conflict at a shared slot must withdraw the same-chain allowance")
+		"a copied advertisement must not hide a denser fork")
 }
 
 func TestObservedHistoriesConflict(t *testing.T) {
@@ -186,4 +201,43 @@ func TestObservedHistoriesConflict(t *testing.T) {
 		history(tip(97, 97, "a"), tip(98, 98, "b"), tip(101, 101, "c")),
 	), "histories with no shared slot hold no evidence")
 	require.False(t, observedHistoriesConflict(incumbent, nil))
+}
+
+// TestGenesisTrailingSameChainPeerKeepsIncumbent covers a peer that trails the
+// incumbent on the same chain by more than k blocks and advertises its own,
+// different tip. The chain is denser in the trailing peer's own window than in
+// the incumbent's, but from the fork point between the two retained histories
+// the trailing peer has no blocks at all, so it is not a denser fork.
+func TestGenesisTrailingSameChainPeerKeepsIncumbent(t *testing.T) {
+	t.Parallel()
+
+	cs := NewChainSelector(ChainSelectorConfig{
+		GenesisMode:   true,
+		SecurityParam: 20,
+	})
+	incumbent := newTestConnectionId(1)
+	challenger := newTestConnectionId(2)
+	// Blocks 1-10 are 15 slots apart and blocks 11-40 are 25 apart, so the
+	// 60-slot Genesis window holds four blocks ending at block 10 and three
+	// ending at block 40.
+	block := func(n uint64) ochainsync.Tip {
+		slot := 15 * n
+		if n > 10 {
+			slot = 150 + 25*(n-10)
+		}
+		return tip(n, slot, "blk-"+itoa(n))
+	}
+
+	cs.SetLocalTip(block(5))
+	for n := uint64(1); n <= 40; n++ {
+		cs.UpdatePeerTip(incumbent, block(n), nil)
+	}
+	require.Equal(t, incumbent, *cs.GetBestPeer())
+	for n := uint64(1); n <= 10; n++ {
+		cs.UpdatePeerTip(challenger, block(n), nil)
+	}
+
+	require.NotNil(t, cs.GetBestPeer())
+	require.Equal(t, incumbent, *cs.GetBestPeer(),
+		"a trailing peer on the same chain is not a denser fork")
 }

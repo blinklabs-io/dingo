@@ -672,21 +672,31 @@ func observedHistoriesConflict(a, b *PeerChainTip) bool {
 	return false
 }
 
-// observedHistoryContains reports whether this peer's recorded delivered
-// header history contains exactly point. Unlike observedHistoryConflictsAt, a
-// false result is not evidence of divergence: it also covers a point outside
-// the retained window.
-func (p *PeerChainTip) observedHistoryContains(point ocommon.Point) bool {
-	if p == nil || len(point.Hash) == 0 {
-		return false
+// observedBlocksAfter counts the delivered headers this peer's retained
+// history holds in the slot range (fork.Slot, endSlot]. It requires fork
+// itself in the history: the history keeps the latest k+1 delivered tips, so
+// every header after a retained point is retained too and the count is exact.
+// ok is false when fork is not retained.
+func (p *PeerChainTip) observedBlocksAfter(
+	fork ocommon.Point,
+	endSlot uint64,
+) (count uint64, ok bool) {
+	if p == nil {
+		return 0, false
 	}
-	for _, historyTip := range p.observedTipHistory {
-		if historyTip.Point.Slot == point.Slot &&
-			bytes.Equal(historyTip.Point.Hash, point.Hash) {
-			return true
+	for i, historyTip := range p.observedTipHistory {
+		if !pointsEqual(historyTip.Point, fork) {
+			continue
 		}
+		for _, later := range p.observedTipHistory[i+1:] {
+			if later.Point.Slot > endSlot {
+				break
+			}
+			count++
+		}
+		return count, true
 	}
-	return false
+	return 0, false
 }
 
 func (p *PeerChainTip) observedDensity(window uint64) uint64 {

@@ -4065,15 +4065,19 @@ func (cs *ChainSelector) comparePeerTips(
 	)
 }
 
-// genesisDensityWinLocked reports whether, in Genesis mode, challenger has
-// strictly more observed blocks than incumbent in the Genesis window. That is
-// a different chain winning on density, so neither the equal-length Praos
-// check nor the head micro-fork pin applies to it. A pair that is the same
-// chain is excluded, because the density gap then measures how many headers
-// each peer has served: either one's delivered history contains the other's
-// tip, or the two hold the sameCanonicalChain allowance. The allowance covers
-// a delivery lead beyond the k+1 retained history, which containment alone
-// reads as a fork.
+// genesisDensityWinLocked reports whether, in Genesis mode, challenger is a
+// different chain with strictly more observed blocks than incumbent in the
+// Genesis window that starts at their fork point. That is a different chain
+// winning on density, so neither the equal-length Praos check nor the head
+// micro-fork pin applies to it.
+//
+// Both densities are counted over the same slot range. Each peer's own latest
+// window is no common ground: a peer trailing on the same chain can be denser
+// in its own, earlier window than the incumbent is in its later one. The fork
+// point is the highest point the two retained delivered histories share, and
+// each count is taken from that history. When there is no shared point, or it
+// is either peer's tip, one chain may extend the other, so there is no fork to
+// compare and no density win.
 func (cs *ChainSelector) genesisDensityWinLocked(
 	incumbentTip *PeerChainTip,
 	challengerTip *PeerChainTip,
@@ -4081,16 +4085,19 @@ func (cs *ChainSelector) genesisDensityWinLocked(
 	if cs.mode != SelectionModeGenesis {
 		return false
 	}
-	window := cs.genesisWindowSlotsLocked()
-	return challengerTip.observedDensity(window) >
-		incumbentTip.observedDensity(window) &&
-		!challengerTip.observedHistoryContains(
-			incumbentTip.SelectionTip().Point,
-		) &&
-		!incumbentTip.observedHistoryContains(
-			challengerTip.SelectionTip().Point,
-		) &&
-		!sameCanonicalChain(incumbentTip, challengerTip)
+	fork := fragmentIntersection(incumbentTip, challengerTip)
+	if fork == nil ||
+		pointsEqual(*fork, incumbentTip.SelectionTip().Point) ||
+		pointsEqual(*fork, challengerTip.SelectionTip().Point) {
+		return false
+	}
+	endSlot := safeAddUint64(fork.Slot, cs.genesisWindowSlotsLocked())
+	incumbentDensity, ok := incumbentTip.observedBlocksAfter(*fork, endSlot)
+	if !ok {
+		return false
+	}
+	challengerDensity, ok := challengerTip.observedBlocksAfter(*fork, endSlot)
+	return ok && challengerDensity > incumbentDensity
 }
 
 func (cs *ChainSelector) comparePeerTipsPraos(
@@ -4526,8 +4533,9 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 //     (progress-aware escape — cannot pin to a dead peer forever).
 //   - the challenger is genuinely ahead of the incumbent by more than
 //     catchUpPinHeadMargin blocks (a real longer chain, not a head micro-fork).
-//   - in Genesis mode the challenger is denser than the incumbent in the
-//     Genesis window (a different chain, not a head micro-fork).
+//   - in Genesis mode the challenger is a fork denser than the incumbent in
+//     the Genesis window after their fork point (a different chain, not a
+//     head micro-fork).
 //
 // The last three releases are DISCRETIONARY and are rate-limited by
 // SwitchBackCooldown, both per abandoned connection and globally across every
