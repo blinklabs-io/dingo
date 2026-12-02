@@ -158,8 +158,8 @@ func NewState(genesisParams *eras.ByronProtocolParameters) State {
 		adoptedParams: genesisParams.Clone(),
 		initialized:   true,
 	}
-	if genesisParams != nil {
-		ret.largestAdoptedBlockSize = genesisParams.MaxBlockSize
+	if ret.adoptedParams != nil {
+		ret.largestAdoptedBlockSize = ret.adoptedParams.MaxBlockSize
 	}
 	return ret
 }

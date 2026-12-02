@@ -386,6 +386,16 @@ func TestMaxBlockSizeBound(t *testing.T) {
 	assert.Nil(t, fromTrustedStart.MaxBlockSizeBound())
 }
 
+// TestNewStateOwnsGenesisBlockSize pins that the bound does not follow a
+// later change to the caller's genesis parameters.
+func TestNewStateOwnsGenesisBlockSize(t *testing.T) {
+	t.Parallel()
+	params := testGenesisParams()
+	state := NewState(params)
+	params.MaxBlockSize.SetInt64(1)
+	assert.Equal(t, int64(2_000_000), state.MaxBlockSizeBound().Int64())
+}
+
 func TestShelleyTransitionEpoch(t *testing.T) {
 	t.Parallel()
 	delegates := newDelegates(t, 7)

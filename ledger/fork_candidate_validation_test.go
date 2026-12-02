@@ -254,9 +254,17 @@ func TestForkCandidateKeepsInFlightCandidateWhenExtended(t *testing.T) {
 	assert.Equal(t, 2, requests)
 }
 
+// zeroBodyHeader declares an empty body, which no valid block has.
+type zeroBodyHeader struct {
+	common.BlockHeader
+}
+
+func (zeroBodyHeader) BlockBodySize() uint64 { return 0 }
+
 // TestForkCandidateDeclaresBodySizes pins that the bodies a fork candidate
 // fetches can be bounded before they are decoded: the body size each header
-// on its path declares is known by that header's hash.
+// on its path declares is known by that header's hash, a declared zero
+// included.
 func TestForkCandidateDeclaresBodySizes(t *testing.T) {
 	t.Parallel()
 
@@ -291,15 +299,20 @@ func TestForkCandidateDeclaresBodySizes(t *testing.T) {
 		fixture.ls.chainsyncBlockfetchMutex.Unlock()
 	})
 
+	events[2].BlockHeader = zeroBodyHeader{events[2].BlockHeader}
+
 	require.NoError(t, fixture.ls.startForkCandidateValidation(
 		fixture.connId, fixture.ancestorTip.Point, fixture.currentTip, events,
 	))
-	for _, block := range blocks {
+	for _, block := range blocks[:2] {
 		require.NotZero(t, block.BlockBodySize())
 		size, ok := fixture.ls.DeclaredBodySize(block.Hash().Bytes())
 		require.True(t, ok, "slot %d", block.SlotNumber())
 		assert.Equal(t, block.BlockBodySize(), size)
 	}
+	size, ok := fixture.ls.DeclaredBodySize(blocks[2].Hash().Bytes())
+	require.True(t, ok)
+	assert.Zero(t, size)
 }
 
 // TestForkCandidateInstallFailureRequestsResync fails the install after the

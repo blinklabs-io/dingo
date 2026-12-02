@@ -2347,8 +2347,9 @@ func (c *Chain) QueuedHeaderBlockNumber(point ocommon.Point) (uint64, bool) {
 }
 
 // QueuedHeaderBodySize returns the body size declared by the header queued on
-// this chain under hash. It reports false for a header not queued here, a
-// Byron header, which declares none, and a header declaring zero.
+// this chain under hash. It reports false for a header not queued here and a
+// Byron header, which declares none. A declared zero is reported: no valid
+// body is empty, so it refuses every block under that header.
 func (c *Chain) QueuedHeaderBodySize(hash []byte) (uint64, bool) {
 	if c == nil {
 		return 0, false
@@ -2362,8 +2363,7 @@ func (c *Chain) QueuedHeaderBodySize(hash []byte) (uint64, bool) {
 		if queued.header.Era().Id == byron.EraIdByron {
 			return 0, false
 		}
-		size := queued.header.BlockBodySize()
-		return size, size != 0
+		return queued.header.BlockBodySize(), true
 	}
 	return 0, false
 }

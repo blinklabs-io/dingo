@@ -851,9 +851,7 @@ func (ls *LedgerState) recordForkCandidateBodySizes(path []ChainsyncEvent) {
 		if header == nil || header.Era().Id == ledgerbyron.EraIdByron {
 			continue
 		}
-		if size := header.BlockBodySize(); size != 0 {
-			sizes[string(event.Point.Hash)] = size
-		}
+		sizes[string(event.Point.Hash)] = header.BlockBodySize()
 	}
 	ls.forkCandidateBodySizes.Store(&sizes)
 }
@@ -862,8 +860,7 @@ func (ls *LedgerState) recordForkCandidateBodySizes(path []ChainsyncEvent) {
 // this ledger fetches: one queued on the primary chain, or one on the fork
 // candidate whose bodies are being fetched. The header hash commits to that
 // size, so a block under hash with a body of any other size is invalid. It
-// reports false for any other hash, a Byron header, which declares none, and
-// a header declaring zero.
+// reports false for any other hash and a Byron header, which declares none.
 func (ls *LedgerState) DeclaredBodySize(hash []byte) (uint64, bool) {
 	if size, ok := ls.chain.QueuedHeaderBodySize(hash); ok {
 		return size, true

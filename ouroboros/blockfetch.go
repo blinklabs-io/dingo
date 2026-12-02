@@ -341,7 +341,7 @@ func blockWithinDeclaredSize(
 	}
 	if uint64(len(raw)) > limit {
 		return fmt.Errorf(
-			"block of %d bytes exceeds the %d its header allows",
+			"block of %d bytes exceeds the %d byte limit its header allows",
 			len(raw),
 			limit,
 		)

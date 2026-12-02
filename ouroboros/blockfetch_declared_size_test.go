@@ -27,8 +27,8 @@ import (
 )
 
 // TestBlockWithinDeclaredSizeOnRealBlocks holds the block-fetch decoder's
-// pre-decode bound to real blocks of every post-Byron era in the test chain:
-// each decodes at the body size its own header declares, so the bound never
+// pre-decode bound to 20 real blocks of each post-Byron era in the test
+// chain, Alonzo and Babbage: each decodes at the body size its own header declares, so the bound never
 // refuses a valid block, and is refused before decoding once the header
 // declares one byte less.
 func TestBlockWithinDeclaredSizeOnRealBlocks(t *testing.T) {
@@ -76,9 +76,20 @@ func TestBlockWithinDeclaredSizeOnRealBlocks(t *testing.T) {
 			"block type %d at slot %d", raw.Type, block.SlotNumber(),
 		)
 		checked[raw.Type]++
+		if checked[gledger.BlockTypeAlonzo] >= 20 &&
+			checked[gledger.BlockTypeBabbage] >= 20 {
+			break
+		}
 	}
-	require.NotEmpty(t, checked, "the test chain holds no post-Byron block")
-	t.Logf("checked blocks per type: %v", checked)
+	for _, blockType := range []uint{
+		gledger.BlockTypeAlonzo,
+		gledger.BlockTypeBabbage,
+	} {
+		require.Equal(
+			t, 20, checked[blockType],
+			"blocks checked of type %d", blockType,
+		)
+	}
 }
 
 // TestFetchedByronBlockWithinLimit holds the pre-decode bound on Byron blocks,

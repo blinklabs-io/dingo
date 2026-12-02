@@ -2746,17 +2746,7 @@ func (m *Mempool) rejectOversizedTx(txType uint, txBytes []byte) error {
 		return nil
 	}
 	maxSize, known := provider.MaxTxSize(txType)
-	if !known {
-		return nil
-	}
-	size := rawTxSize(txType, txBytes)
-	if size <= maxSize {
-		return nil
-	}
-	return fmt.Errorf(
-		"validate transaction: %w",
-		shelley.MaxTxSizeUtxoError{TxSize: size, MaxTxSize: maxSize},
-	)
+	return oversizedTxError(txType, maxSize, known, txBytes)
 }
 
 // CheckSubmittedTxSize refuses submitted transaction bytes whose ledger size
@@ -2771,6 +2761,17 @@ func (m *Mempool) CheckSubmittedTxSize(txBytes []byte) error {
 		return nil
 	}
 	txType, maxSize, known := provider.CurrentTxSizeLimit()
+	return oversizedTxError(txType, maxSize, known, txBytes)
+}
+
+// oversizedTxError returns the ledger's MaxTxSize error when txBytes, measured
+// as a transaction of txType, exceed a known maxSize.
+func oversizedTxError(
+	txType uint,
+	maxSize uint,
+	known bool,
+	txBytes []byte,
+) error {
 	if !known {
 		return nil
 	}

@@ -15506,13 +15506,32 @@ func (ls *LedgerState) ByronBlockSizeLimit(boundary bool) (uint64, bool) {
 	initialized := ls.byronPBFT.initialized
 	ls.RUnlock()
 	if !initialized || !state.update.Initialized() {
-		return 0, false
+		return ls.byronGenesisBlockSizeLimitAtOrigin()
 	}
 	bound := state.update.MaxBlockSizeBound()
 	if bound == nil || !bound.IsUint64() {
 		return 0, false
 	}
 	return bound.Uint64(), true
+}
+
+// byronGenesisBlockSizeLimitAtOrigin returns the genesis maxBlockSize while
+// the ledger has applied no block, before the update state is built. From the
+// origin every block within the forecast horizon is governed by it: an
+// adoption needs a candidate 4k slots before its epoch, and no block has made
+// one. After a restart the update state is rebuilt from the chain, so until
+// then no limit is known.
+func (ls *LedgerState) byronGenesisBlockSizeLimitAtOrigin() (uint64, bool) {
+	if tip := ls.loadTipSnapshot(); tip == nil ||
+		len(tip.currentTip.Point.Hash) != 0 {
+		return 0, false
+	}
+	params, err := ls.byronGenesisProtocolParameters()
+	if err != nil || params == nil || params.MaxBlockSize == nil ||
+		!params.MaxBlockSize.IsUint64() {
+		return 0, false
+	}
+	return params.MaxBlockSize.Uint64(), true
 }
 
 // UtxoByRef returns a single UTxO by reference
