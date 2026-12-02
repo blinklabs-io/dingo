@@ -26,26 +26,104 @@ import (
 	"github.com/blinklabs-io/dingo/internal/nodeparity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
-func queryPinnedEpoch(
+type pinnedLedgerContext struct {
+	Epoch uint64
+	Era   uint64
+}
+
+func queryPinnedLedgerContext(
 	conn *ouroboros.Connection,
 	point *pcommon.Point,
-) (uint64, error) {
+) (pinnedLedgerContext, error) {
+	var result pinnedLedgerContext
+	if point == nil {
+		return result, errors.New(
+			"ledger context requires an explicit acquired point",
+		)
+	}
 	client := conn.LocalStateQuery().Client
 	if err := client.Acquire(point); err != nil {
-		return 0, err
+		return result, err
 	}
-	epoch, err := client.GetEpochNo()
-	err = errors.Join(err, client.Release())
-	if err != nil {
-		return 0, err
+	epoch, epochErr := client.GetEpochNo()
+	var era int
+	var eraErr error
+	if epochErr == nil {
+		era, eraErr = client.GetCurrentEra()
 	}
-	if epoch < 0 {
-		return 0, errors.New("negative acquired epoch number")
+	if err := errors.Join(epochErr, eraErr, client.Release()); err != nil {
+		return result, err
 	}
-	return uint64(epoch), nil
+	if epoch < 0 || era < 0 {
+		return result, errors.New("negative acquired epoch or era number")
+	}
+	return pinnedLedgerContext{Epoch: uint64(epoch), Era: uint64(era)}, nil
+}
+
+type pinnedClockContext struct {
+	Context pinnedLedgerContext
+	Clock   experiment.LedgerClockWire
+}
+
+func queryPinnedClockContext(
+	conn *ouroboros.Connection,
+	point *pcommon.Point,
+) (pinnedClockContext, error) {
+	var result pinnedClockContext
+	if point == nil {
+		return result, errors.New(
+			"ledger clock requires an explicit acquired point",
+		)
+	}
+	client := conn.LocalStateQuery().Client
+	if err := client.Acquire(point); err != nil {
+		return result, err
+	}
+	read := func() error {
+		epoch, err := client.GetEpochNo()
+		if err != nil {
+			return err
+		}
+		era, err := client.GetCurrentEra()
+		if err != nil {
+			return err
+		}
+		if epoch < 0 || era < 0 {
+			return errors.New("negative acquired clock epoch or era")
+		}
+		start, err := client.GetSystemStart()
+		if err != nil {
+			return err
+		}
+		history, err := client.GetEraHistory()
+		if err != nil {
+			return err
+		}
+		if start == nil || len(history) == 0 {
+			return errors.New("missing acquired ledger clock replies")
+		}
+		result.Clock.SystemStartCBOR, err = cbor.Encode(start)
+		if err != nil {
+			return err
+		}
+		result.Clock.EraHistoryCBOR, err = cbor.Encode(history)
+		if err != nil {
+			return err
+		}
+		result.Context = pinnedLedgerContext{
+			Epoch: uint64(epoch),
+			Era:   uint64(era),
+		}
+		return nil
+	}
+	if err := errors.Join(read(), client.Release()); err != nil {
+		return pinnedClockContext{}, err
+	}
+	return result, nil
 }
 
 func recordEpochBaseline(
@@ -88,17 +166,22 @@ func recordEpochPoint(
 				case <-ticker.C:
 				}
 			}
-			epoch, err := queryPinnedEpoch(conn, &point)
+			clockContext, err := queryPinnedClockContext(conn, &point)
 			if err != nil {
 				return err
 			}
-			epochs[n.Process.Name] = epoch
+			epochs[n.Process.Name] = clockContext.Context.Epoch
 			return j.Append(
 				n.Process.Name,
 				n.Process.Generation,
 				kind,
 				time.Now(),
-				map[string]any{"point": point, "epoch": epoch},
+				map[string]any{
+					"point":      point,
+					"epoch":      clockContext.Context.Epoch,
+					"era":        clockContext.Context.Era,
+					"slot_clock": clockContext.Clock,
+				},
 			)
 		}
 		err = errors.Join(acquire(), conn.Close(context.WithoutCancel(ctx)))

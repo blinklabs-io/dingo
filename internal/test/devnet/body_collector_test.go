@@ -56,7 +56,7 @@ func TestBodyCollectorFetchesActualProtocolBodiesIntoDurableArtifacts(
 
 	directory := t.TempDir()
 	j, file, err := experiment.OpenJournal(
-		filepath.Join(directory, "events.jsonl"),
+		filepath.Join(directory, "execution.jsonl"),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = file.Close() })
@@ -119,8 +119,23 @@ func TestBodyCollectorFetchesActualProtocolBodiesIntoDurableArtifacts(
 	observers.Stop()
 	require.NoError(t, observers.Err())
 	require.NoError(t, collector.Finish(ctx))
-	require.NoError(t, j.Finish(nil))
-	require.NoError(t, file.Sync())
+	require.NoError(t, experiment.FinishRecording(j, file, directory, nil, nil))
+	replayed := 0
+	require.NoError(
+		t,
+		experiment.ReadCompletedBodies(
+			directory,
+			func(_ experiment.Record, e experiment.BodyEvidence) error {
+				require.Less(t, replayed, len(selected))
+				require.Equal(t, selected[replayed].Cbor(), e.CBOR)
+				require.Equal(t, "measured-node", e.Body.Source)
+				require.Len(t, e.Body.Transactions, 1)
+				replayed++
+				return nil
+			},
+		),
+	)
+	require.Equal(t, len(selected), replayed)
 	raw, err := os.Open(filepath.Join(directory, "node.bodies.cbor.gz"))
 	require.NoError(t, err)
 	defer raw.Close() //nolint:errcheck

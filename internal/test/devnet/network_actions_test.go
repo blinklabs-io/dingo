@@ -76,6 +76,11 @@ func TestWorkloadEndpointsMustIdentifyTheirDeclaredNode(t *testing.T) {
 		})
 	}
 	require.NoError(t, p.Validate())
+	attached := p
+	attached.Nodes = append([]ExperimentNode(nil), p.Nodes...)
+	attached.Nodes[1].Mode = "attach"
+	attached.Nodes[1].ReferenceTxConfiguration = &experiment.ReferenceTxConfiguration{}
+	require.ErrorContains(t, attached.Validate(), "sealed managed source")
 	p.Generator.Endpoint = "127.0.0.1:5102"
 	require.ErrorContains(t, p.Validate(), "generator endpoint")
 	p.Generator = nil

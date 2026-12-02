@@ -294,7 +294,10 @@ func (c *ConnectionManager) startListener(
 			}
 
 			if l.UseNtC {
-				releaseNtCSlot := c.reserveNtCSlot(conn.RemoteAddr(), l.TrustedLocal)
+				releaseNtCSlot := c.reserveNtCSlot(
+					conn.RemoteAddr(),
+					l.TrustedLocal,
+				)
 				if releaseNtCSlot == nil {
 					closeConnAndLog(
 						c.config.Logger,
@@ -466,7 +469,11 @@ func (c *ConnectionManager) setupAcceptedConnection(
 	}
 	conn = deadlineConn
 
-	connOpts := append(defaultConnOpts, ouroboros.WithConnection(conn))
+	// Protocol callbacks must not run until their connection has an owner.
+	connOpts := append(defaultConnOpts,
+		ouroboros.WithConnection(conn),
+		ouroboros.WithDelayMuxerStart(true),
+	)
 	oConn, err := ouroboros.NewConnection(connOpts...)
 	if err != nil {
 		msg := "listener: inbound connection failed"
@@ -492,7 +499,11 @@ func (c *ConnectionManager) setupAcceptedConnection(
 			"error",
 			err,
 		)
-		closeConnAndLog(c.config.Logger, OuroborosCloser{Conn: oConn}, "listener: close failed")
+		closeConnAndLog(
+			c.config.Logger,
+			OuroborosCloser{Conn: oConn},
+			"listener: close failed",
+		)
 		if ipKey != "" {
 			c.releaseIPSlot(ipKey)
 		}
@@ -515,7 +526,11 @@ func (c *ConnectionManager) setupAcceptedConnection(
 				err,
 			)
 			c.unregisterTrustedNtCActivity(oConn.Id(), oConn)
-			closeConnAndLog(c.config.Logger, OuroborosCloser{Conn: oConn}, "listener: close failed")
+			closeConnAndLog(
+				c.config.Logger,
+				OuroborosCloser{Conn: oConn},
+				"listener: close failed",
+			)
 			c.forgetClosedTrustedNtCActivity(oConn.Id(), oConn)
 			if ipKey != "" {
 				c.releaseIPSlot(ipKey)
@@ -559,6 +574,8 @@ func (c *ConnectionManager) setupAcceptedConnection(
 			return
 		}
 	}
+
+	oConn.Muxer().Start()
 
 	if c.config.EventBus != nil {
 		c.config.EventBus.Publish(

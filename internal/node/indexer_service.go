@@ -116,7 +116,6 @@ func newIndexerWriter(
 		FullPotRewardsEnabled:      deps.FullPotRewardsEnabled,
 		DelegatorInactivityEnabled: deps.DelegatorInactivityEnabled,
 		DelegatorInactivity:        deps.DelegatorInactivity,
-		WarmGenesisStake:           deps.WarmGenesisStake,
 	})
 	if err != nil {
 		return nil, nil, err

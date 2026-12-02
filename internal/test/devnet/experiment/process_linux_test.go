@@ -213,6 +213,8 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		p.VerifyEndpoint(ctx, filepath.Join(s.StateDirectory, "node.socket")),
 	)
 	require.Error(t, p.VerifyEndpoint(ctx, "127.0.0.1:1"))
+	_, err = p.FinalizedStreamArtifact("stdout")
+	require.ErrorContains(t, err, "not finalized")
 	attached, err := AttachProcess(s, p.Identity.PID, j)
 	require.NoError(t, err)
 	require.Error(
@@ -262,6 +264,7 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		timer.Stop()
 		t.Fatal(ctx.Err())
 	}
+	shutdownNS := time.Since(j.start).Nanoseconds()
 	cancelSampling()
 	require.NoError(t, <-result)
 	require.NoError(t, p.Stop(ctx))
@@ -269,13 +272,41 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 	require.NoError(t, j.Finish(nil))
 	var samples int
 	var sealed int
+	var resourceFinal int
+	var samplerAnchor, lastReadStart int64
 	require.NoError(t, ReadJournal(&raw, func(r Record) error {
+		if r.Kind == "resource.sampler.start" {
+			var anchor struct {
+				ControllerNS int64 `json:"controller_elapsed_ns"`
+			}
+			require.NoError(t, json.Unmarshal(r.Data, &anchor))
+			samplerAnchor = anchor.ControllerNS
+		}
 		if r.Kind == "resource.sample" {
+			var sample ResourceSample
+			require.NoError(t, json.Unmarshal(r.Data, &sample))
+			lastReadStart = samplerAnchor + sample.CounterStartNS
 			samples++
+		}
+		if r.Kind == "resource.sampler.final" {
+			var final struct {
+				Samples  int    `json:"samples"`
+				Complete bool   `json:"complete"`
+				Error    string `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(r.Data, &final))
+			require.Equal(t, samples, final.Samples)
+			require.True(t, final.Complete)
+			require.Empty(t, final.Error)
+			resourceFinal++
 		}
 		if r.Kind == "stream.final" {
 			var artifact RawArtifact
 			require.NoError(t, json.Unmarshal(r.Data, &artifact))
+			stream := strings.TrimPrefix(r.Source, p.Spec.Name+".")
+			owned, err := p.FinalizedStreamArtifact(stream)
+			require.NoError(t, err)
+			require.Equal(t, artifact, owned)
 			require.True(t, artifact.Complete)
 			require.Equal(t, "gzip", artifact.Compression)
 			path := filepath.Join(p.directory, artifact.Artifact)
@@ -297,6 +328,13 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		}
 		return nil
 	}))
+	require.GreaterOrEqual(
+		t,
+		lastReadStart,
+		shutdownNS,
+		"resource sampling must close the measurement window before daemon shutdown",
+	)
+	require.Equal(t, 1, resourceFinal)
 	require.GreaterOrEqual(t, samples, 3)
 	require.Equal(
 		t,

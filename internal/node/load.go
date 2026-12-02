@@ -687,6 +687,7 @@ func LoadWithDB(
 				cfg.NetworkMagic,
 			),
 			ValidateHistorical: cfg.ValidateHistorical,
+			EnableDijkstra:     true,
 			// CIP-0163 full-pot reward distribution is consensus-affecting and
 			// deterministically changes the reward state written during replay,
 			// so load must honor the same operator flag as serve mode; otherwise

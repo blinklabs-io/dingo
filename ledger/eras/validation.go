@@ -541,7 +541,16 @@ func validateParameterChangeExcludesProtocolVersion(
 	_ lcommon.LedgerState,
 	_ lcommon.ProtocolParameters,
 ) error {
-	for i, proposal := range tx.ProposalProcedures() {
+	return validateProposalsExcludeProtocolVersion(tx.ProposalProcedures())
+}
+
+// validateProposalsExcludeProtocolVersion checks one transaction level's
+// proposals, so a Dijkstra sub-transaction is held to the rule
+// validateParameterChangeExcludesProtocolVersion describes.
+func validateProposalsExcludeProtocolVersion(
+	proposals []lcommon.ProposalProcedure,
+) error {
+	for i, proposal := range proposals {
 		var setsProtocolVersion bool
 		switch action := proposal.GovAction().(type) {
 		case *conway.ConwayParameterChangeGovAction:

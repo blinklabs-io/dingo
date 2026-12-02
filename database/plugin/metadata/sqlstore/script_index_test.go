@@ -420,6 +420,69 @@ func TestSetTransactionIndexesRedeemerScriptsUsesSortedInputs(t *testing.T) {
 	require.Equal(t, uint32(0), refs[0].Index)
 }
 
+// guardedTx adds a Dijkstra guards set to a mock transaction.
+type guardedTx struct {
+	lcommon.Transaction
+	guards []lcommon.Credential
+}
+
+func (t guardedTx) GuardingCredentials() []lcommon.Credential {
+	return t.guards
+}
+
+// A guarding redeemer's index points into the body's guards in serialized
+// order, and the row names the script of the guard at that position. A
+// key-hash guard and an index past the guards have no row.
+func TestSetTransactionIndexesGuardingRedeemerScripts(t *testing.T) {
+	t.Parallel()
+	store := newAPIModeSQLiteStore(t, nil)
+
+	scriptGuard := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x7c}, 28))
+	keyGuard := bytes.Repeat([]byte{0x7d}, 28)
+
+	txn := store.Transaction(context.Background())
+	t.Cleanup(func() { _ = txn.Rollback() })
+
+	bindTestPayloads(t, store, txn)
+
+	inner, point := redeemerTx(t, redeemerTxOptions{
+		seed: 0x63,
+		redeemers: map[lcommon.RedeemerKey]lcommon.RedeemerValue{
+			{Tag: lcommon.RedeemerTagGuarding, Index: 0}: redeemerValue(10),
+			{Tag: lcommon.RedeemerTagGuarding, Index: 1}: redeemerValue(11),
+			{Tag: lcommon.RedeemerTagGuarding, Index: 2}: redeemerValue(12),
+		},
+	})
+	// The script guard is listed first although a sorted set would put the
+	// key-hash credential first.
+	tx := guardedTx{
+		Transaction: inner,
+		guards: []lcommon.Credential{
+			{
+				CredType:   lcommon.CredentialTypeScriptHash,
+				Credential: scriptGuard,
+			},
+			{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.NewBlake2b224(keyGuard),
+			},
+		},
+	}
+	require.NoError(t, store.SetTransaction(tx, point, 0, nil, true, txn, 0))
+
+	refs, err := store.GetScriptRedeemers(scriptGuard, 0, 0, false, txn)
+	require.NoError(t, err)
+	require.Len(t, refs, 1)
+	require.Equal(t, uint8(lcommon.RedeemerTagGuarding), refs[0].Tag)
+	require.Equal(t, uint32(0), refs[0].Index)
+
+	var rows int
+	require.NoError(t, rawDB(t, store, txn).QueryRowContext(
+		context.Background(), `SELECT COUNT(*) FROM redeemer_script`,
+	).Scan(&rows))
+	require.Equal(t, 1, rows)
+}
+
 func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 	t.Parallel()
 	store, db := newManagementTestStoreWithRawDB(t)

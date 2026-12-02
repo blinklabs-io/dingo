@@ -1478,7 +1478,11 @@ func (ls *LedgerState) validateDijkstraLeiosCertificate(
 		)
 	}
 	if ls.config.EndorserBlockValidation != nil {
-		switch ls.config.EndorserBlockValidation(ebHash.Bytes(), ebSlot) {
+		switch ls.config.EndorserBlockValidation(
+			ebHash.Bytes(),
+			ebSlot,
+			block.PrevHash().Bytes(),
+		) {
 		case EndorserBlockValidationPending:
 			return errEndorserBlockValidationPending
 		case EndorserBlockValidationInvalid:

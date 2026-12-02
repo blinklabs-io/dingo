@@ -44,6 +44,7 @@ import (
 // bytes in that uncompressed stream, after its eight-byte big-endian length.
 type FetchedBody struct {
 	Source          string                       `json:"source"`
+	BlockType       int                          `json:"block_type"`
 	Archive         *experiment.BlockArtifact    `json:"archive,omitempty"`
 	Node            string                       `json:"node"`
 	FetchSession    uint64                       `json:"fetch_session"`
@@ -527,6 +528,7 @@ func (c *BodyCollector) run(ctx context.Context, s *bodySource) {
 			count++
 			body := FetchedBody{
 				Source:          source,
+				BlockType:       block.Type(),
 				Archive:         archive,
 				Node:            e.Node,
 				FetchSession:    connectionGeneration,

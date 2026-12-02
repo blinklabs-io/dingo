@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -34,6 +35,7 @@ const finalizationSpan = "observation.finalize"
 // with successful exports. It retains the SDK's nonblocking batch processor;
 // saturation invalidates the recording instead of stalling node operations.
 type Completion struct {
+	origin    time.Time
 	source    string
 	batch     sdktrace.SpanProcessor
 	exporter  *completionExporter
@@ -53,7 +55,7 @@ func NewCompletion(
 	exporter sdktrace.SpanExporter,
 	opts ...sdktrace.BatchSpanProcessorOption,
 ) *Completion {
-	c := &Completion{source: rand.Text()}
+	c := &Completion{source: rand.Text(), origin: time.Now()}
 	c.exporter = &completionExporter{
 		exporter: exporter, completion: c, gate: make(chan struct{}, 1),
 	}
@@ -262,7 +264,11 @@ func (e completionExporter) ExportSpans(
 		e.completion.failures.Add(1)
 		return ctx.Err()
 	}
-	if err := e.exporter.ExportSpans(ctx, spans); err != nil {
+	clocked := make([]sdktrace.ReadOnlySpan, len(spans))
+	for i, span := range spans {
+		clocked[i] = clockSpan{ReadOnlySpan: span, origin: e.completion.origin}
+	}
+	if err := e.exporter.ExportSpans(ctx, clocked); err != nil {
 		e.completion.failures.Add(1)
 		return err
 	}

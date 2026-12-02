@@ -44,6 +44,8 @@ import (
 type submitServiceServer struct {
 	submitconnect.UnimplementedSubmitServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 func waitForTxConfirmedTransaction(
@@ -513,7 +515,7 @@ func (s *submitServiceServer) mempoolTxRecord(
 		tx = decoded
 	}
 	record.Ref = tx.Hash().Bytes()
-	parsed, err := convertMempoolTx(tx)
+	parsed, err := convertMempoolTx(s.version, tx)
 	if err != nil {
 		s.utxorpc.config.Logger.Warn(
 			"failed to convert mempool transaction",
@@ -522,7 +524,6 @@ func (s *submitServiceServer) mempoolTxRecord(
 		)
 		return record
 	}
-	canonicalizeTxAssets(parsed)
 	record.ParsedState = &submit.TxInMempool_Cardano{Cardano: parsed}
 	return record
 }
@@ -531,14 +532,17 @@ func (s *submitServiceServer) mempoolTxRecord(
 // conversion as an error. The transaction stays in the pool, so a panic left
 // to unwind would fail every ReadMempool until it leaves; as an error, the
 // item falls back to its reference and native bytes like a decode failure.
-func convertMempoolTx(tx gledger.Transaction) (ret *cardano.Tx, err error) {
+func convertMempoolTx(
+	version wireVersion,
+	tx gledger.Transaction,
+) (ret *cardano.Tx, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			ret = nil
 			err = fmt.Errorf("convert transaction: panic: %v", recovered)
 		}
 	}()
-	return tx.Utxorpc()
+	return version.cardanoTx(tx)
 }
 
 // WatchMempool subscribes to mempool add-transaction events and streams
@@ -550,6 +554,14 @@ func (s *submitServiceServer) WatchMempool(
 	req *connect.Request[submit.WatchMempoolRequest],
 	stream *connect.ServerStream[submit.WatchMempoolResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&submit.TxInMempool{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -627,8 +639,10 @@ func (s *submitServiceServer) WatchMempool(
 			if !shouldSend {
 				return
 			}
+			record := s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx)
+			mask.apply(record)
 			if err := queue.offer(&submit.WatchMempoolResponse{
-				Tx: s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx),
+				Tx: record,
 			}); err != nil {
 				select {
 				case errCh <- err:
