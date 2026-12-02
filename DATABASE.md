@@ -6485,7 +6485,7 @@ its own transaction:
 | The Leios closure overlay's `writeStakeRowStates` | The same move, from each credential's stored row to the row it writes. |
 | `ClearDelegationsToRetiredPool` | Deletes the reaped pool's row; no row delegates to it any more. |
 | `HealRewardLiveStake` (IndexerDB startup) | Refreshes each credential whose row disagrees with its account, moving its share as the per-credential refresh does. |
-| `RebuildRewardLiveStake` | Recomputes every row after its clear or orphan deletion, then rebuilds the per-pool sums from the rows. |
+| `RebuildRewardLiveStake` | Clears every row and rebuilds the per-pool sums from the cleared table, then recomputes the rows in key ranges, each moving its pools' sums from the rows it replaces to the rows it writes. |
 | `AddAppliedRewardCreditRound` | Crediting a round not yet credited adds the pending credits of that round's outputs, per pool, read through the `epoch`-leading unique index; the cost follows that round's outputs, every one of which becomes pending. Re-crediting a credited round changes nothing. |
 | `SetPendingRewardCreditRounds` | Recomputes every `pending_reward`: it replaces the whole credited set. No production path calls it. |
 | `DeleteRewardStateAfterSlot` | Recomputes every `pending_reward` when the rollback drops a credited round or an output of one; the check probes `reward_credit_round.boundary_slot` and `idx_reward_account_output_captured_slot`, so a rollback that changes no pending credit visits only the rows it deletes. |
