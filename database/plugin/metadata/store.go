@@ -2598,12 +2598,6 @@ type MetadataStore interface {
 	// canonical account and live UTxO metadata.
 	RebuildRewardLiveStake(uint64, types.Txn) error
 
-	// RewardLiveStakeNeedsBackfill reports whether the reward_live_stake
-	// aggregate needs a RebuildRewardLiveStake pass. It compares calculation
-	// versions, credentials, stake values, registration, and delegation state
-	// with canonical account and live-UTxO metadata.
-	RewardLiveStakeNeedsBackfill(types.Txn) (bool, error)
-
 	// HealRewardLiveStake refreshes the reward_live_stake rows that disagree
 	// with their accounts (missing, without UTxO stake, or registered to
 	// another pool or to an inactive account), moving their pool_live_stake shares, stamps
