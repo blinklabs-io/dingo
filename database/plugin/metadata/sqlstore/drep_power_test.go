@@ -68,12 +68,12 @@ func testDRepVotingPowerScenario(t *testing.T, store *Store) {
 			registration = "stake_deregistration"
 		}
 		_, err := store.writeDB.Exec(
-			`INSERT INTO `+registration+` (staking_key, credential_tag, added_slot) VALUES (?, 0, ?)`,
+			store.dialect.Rebind(`INSERT INTO `+registration+` (staking_key, credential_tag, added_slot) VALUES (?, 0, ?)`),
 			powerKey(n), slot)
 		require.NoError(t, err)
 		if active {
 			_, err = store.writeDB.Exec(
-				`INSERT INTO vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, ?, ?)`,
+				store.dialect.Rebind(`INSERT INTO vote_delegation (staking_key, credential_tag, drep, drep_type, added_slot) VALUES (?, 0, ?, ?, ?)`),
 				powerKey(n), drep, drepType, slot)
 			require.NoError(t, err)
 		}
@@ -208,7 +208,7 @@ func TestDRepVotingPowerReadsMaintainedTotals(t *testing.T) {
 
 	// A delegator without a live stake row makes its DRep incomplete: the
 	// UTxO-scanning fallback answers (no utxo rows here, so reward only).
-	_, err = store.writeDB.Exec(`DELETE FROM reward_live_stake WHERE staking_key = ?`, powerKey(1))
+	_, err = store.writeDB.Exec(store.dialect.Rebind(`DELETE FROM reward_live_stake WHERE staking_key = ?`), powerKey(1))
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`UPDATE drep_voting_power SET missing = 1 WHERE drep_type = 0`)
 	require.NoError(t, err)
@@ -275,12 +275,12 @@ func TestRewardCreditSetKeepsDRepVotingPower(t *testing.T) {
 			drep, drepType = nil, int(models.DrepTypeAlwaysAbstain)
 		}
 		_, err := store.writeDB.Exec(
-			`UPDATE account SET drep = ?, drep_type = ? WHERE staking_key = ?`,
+			store.dialect.Rebind(`UPDATE account SET drep = ?, drep_type = ? WHERE staking_key = ?`),
 			drep, drepType, key)
 		require.NoError(t, err)
 		if i%5 == 0 {
 			_, err = store.writeDB.Exec(
-				`UPDATE reward_live_stake SET calculation_version = 0 WHERE staking_key = ?`, key)
+				store.dialect.Rebind(`UPDATE reward_live_stake SET calculation_version = 0 WHERE staking_key = ?`), key)
 			require.NoError(t, err)
 		}
 	}
