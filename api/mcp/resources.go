@@ -69,7 +69,8 @@ applied_transaction holds the rows of transactions applied to the chain and
 has no size or deposit column. Transaction hash and block hash are different
 identities. utxo.tx_id is the row id of the producing transaction, the
 collateral return included, and utxo_spend.spender_tx_id the row id of the
-spender; both refer to "transaction".id. To relate outputs to a transaction,
+spender when it is recorded; both refer to "transaction".id. A spend recorded
+without a known spender has a NULL spender_tx_id. To relate outputs to a transaction,
 filter on utxo.tx_id; the unique (tx_id, output_idx) index leads with it.
 
 ### Unspent outputs

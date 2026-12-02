@@ -6652,9 +6652,10 @@ Migration `utxo-spend-rows` (identifier derived from its name, after
 output out of `utxo` into `utxo_spend`. The expand phase creates `utxo_spend`
 and, on SQLite, `utxo_rebuild`, the shape `utxo` takes without the spend
 columns. A resumable backfill reads `utxo` in `id` ranges of 50,000 rows and
-commits each range with its cursor (the last `utxo.id`): it inserts a
-`utxo_spend` row (`id`, `spent_at_tx_id`, `deleted_slot`) for every output with
-`deleted_slot > 0`, in id order, so an output spent without a recorded spender
+commits each range with its cursor (the last `utxo.id`): for every output
+with `deleted_slot > 0` it inserts a `utxo_spend` row whose `utxo_id`,
+`spender_tx_id` and `slot` are the output's `id`, `spent_at_tx_id` and
+`deleted_slot`, in id order, so an output spent without a recorded spender
 keeps a NULL spender, and on SQLite it copies the same range into
 `utxo_rebuild`. SQLite cannot drop `spent_at_tx_id`, which a foreign key names,
 so a final batch checks the row counts, carries the `AUTOINCREMENT` high-water

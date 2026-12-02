@@ -459,6 +459,9 @@ CREATE TABLE utxo_spend (
     FOREIGN KEY (spender_tx_id) REFERENCES "transaction"(id)
 );
 
+CREATE INDEX idx_utxo_spend_spender_tx_id ON utxo_spend(spender_tx_id);
+CREATE INDEX idx_utxo_spend_slot ON utxo_spend(slot);
+
 CREATE TABLE asset_identity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     policy_id BLOB NOT NULL,
