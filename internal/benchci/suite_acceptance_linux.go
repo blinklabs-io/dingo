@@ -683,6 +683,12 @@ func readSuiteTrial(
 				trial.Families[21]++
 			}
 		}
+		if err := suiteIOProjectionEvidence(
+			&trial,
+			node.IOTransactionProjection,
+		); err != nil {
+			return trial, err
+		}
 
 		for _, v := range node.LedgerViews {
 			if v.RollbackGeneration > 0 {
@@ -909,6 +915,30 @@ func readSuiteTrial(
 	slices.Sort(trial.Catalogue)
 	slices.Sort(trial.ProcessLifetimes)
 	return trial, nil
+}
+
+func suiteIOProjectionEvidence(
+	trial *SuiteTrialEvidence,
+	projection *IOTransactionProjection,
+) error {
+	if projection == nil {
+		return nil
+	}
+	if projection.SourceRevision != experiment.IOProfileSourceRevision ||
+		projection.AnalysedSlots == 0 ||
+		uint64(len(projection.Slots)) != projection.AnalysedSlots {
+		return errors.New("invalid IO transaction projection evidence")
+	}
+	trial.Distributions["io_collected_transaction_projection"]++
+	if projection.Rejected != nil && projection.RejectionRatio != nil {
+		trial.Distributions["io_rejected_transaction_projection"]++
+	}
+	cpu := projection.SampledCPUPerCollected
+	if cpu.MillisecondsLower != nil && cpu.MillisecondsUpper != nil &&
+		cpu.Unavailable == "" {
+		trial.Distributions["io_sampled_cpu_per_collected_projection"]++
+	}
+	return nil
 }
 
 func suiteEnvironment(values []string, root string) []string {

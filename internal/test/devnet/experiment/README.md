@@ -475,6 +475,15 @@ data. It does not count that residual as a validation rejection or silently
 apply V1 ordering to V2. Missing pairs remain incomplete, and a zero actual
 submission population has no rejection ratio. These are source-lifetime facts;
 qualified window joins and complete catalogue acceptance remain separate.
+Recorded node resources may additionally carry an
+`io_transaction_projection` for the accepted IO slot-filter population. Its
+collected, accepted and projected-rejection totals follow the pinned locli
+`MachPerf` equations and retain their exact denominator. Its sampled CPU per
+collected transaction uses the mean of qualified per-slot `CentiCpu` shares
+over the full analysed slot duration. A missing baseline, sample, timing bound
+or transaction denominator leaves that projection unavailable; it never
+contributes zero. These IO-named projections do not replace actual admission
+verdict populations or the cumulative whole-window CPU-per-processed result.
 After managed daemons stop and their streams seal, the controller replays these
 same V1 verdicts into per-node transaction outcomes. Verdict identities retain
 the source generation, native thread, original frame offset and member ordinal.

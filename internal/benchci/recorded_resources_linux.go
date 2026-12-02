@@ -39,6 +39,7 @@ type RecordedResourceSample struct {
 
 // NodeResources keeps node eligibility separate from collector identity.
 type NodeResources struct {
+	IOTransactionProjection     *IOTransactionProjection              `json:"io_transaction_projection"`
 	ResourceDistributions       *ResourceDistributionResult           `json:"resource_distributions"`
 	FirstReceptions             []FirstReception                      `json:"first_receptions"`
 	FirstReceptionDistributions []FirstReceptionDistribution          `json:"first_reception_distributions"`

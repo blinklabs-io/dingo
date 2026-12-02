@@ -1,0 +1,368 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package benchci
+
+import (
+	"encoding/json"
+	"math"
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	"github.com/stretchr/testify/require"
+)
+
+func ioCPUFixture(sequence uint64, value string) *IOSampledCPUShare {
+	return &IOSampledCPUShare{
+		Source: "reference", Generation: 1, Sequence: sequence,
+		LowerCores: &value, UpperCores: &value,
+	}
+}
+
+func TestIOTransactionProjectionMatchesPinnedMachPerfEquations(t *testing.T) {
+	t.Parallel()
+	slots := []IOTransactionProjectionSlot{
+		{
+			ID:               "slot-1",
+			Slot:             1,
+			Collected:        10,
+			Accepted:         7,
+			AcceptedComplete: true,
+			CPU:              ioCPUFixture(2, "1/2"),
+		},
+		{
+			ID:               "slot-2",
+			Slot:             2,
+			Collected:        5,
+			Accepted:         5,
+			AcceptedComplete: true,
+			CPU:              ioCPUFixture(3, "1/2"),
+		},
+		{
+			ID:               "slot-3",
+			Slot:             3,
+			AcceptedComplete: true,
+			CPU:              ioCPUFixture(4, "1/2"),
+		},
+	}
+	result, err := SummarizeIOTransactionProjection(slots, uint64(time.Second))
+	require.NoError(t, err)
+	require.Equal(t, experiment.IOProfileSourceRevision, result.SourceRevision)
+	require.EqualValues(t, 15, result.Collected)
+	require.EqualValues(t, 12, result.Accepted)
+	require.EqualValues(t, 3, *result.Rejected)
+	require.Equal(
+		t,
+		IOProjectionRatio{Numerator: 3, Denominator: 15, Value: "1/5"},
+		*result.RejectionRatio,
+	)
+	require.EqualValues(t, 3, result.SampledCPUPerCollected.SampleDenominator)
+	require.Equal(t, "1/2", *result.SampledCPUPerCollected.MeanCoresLower)
+	require.Equal(t, "3/2", *result.SampledCPUPerCollected.CPUSecondsLower)
+	require.Equal(t, "100", *result.SampledCPUPerCollected.MillisecondsLower)
+	require.Equal(
+		t,
+		result.SampledCPUPerCollected.MillisecondsLower,
+		result.SampledCPUPerCollected.MillisecondsUpper,
+	)
+}
+
+func TestIOTransactionProjectionKeepsMissingAndZeroDenominatorsUnavailable(
+	t *testing.T,
+) {
+	t.Parallel()
+	missing := []IOTransactionProjectionSlot{
+		{
+			ID:               "slot-1",
+			Slot:             1,
+			Collected:        1,
+			AcceptedComplete: true,
+			CPU:              ioCPUFixture(2, "1/2"),
+		},
+		{
+			ID:               "slot-2",
+			Slot:             2,
+			AcceptedComplete: true,
+			CPUUnavailable:   "resource observation missing",
+		},
+	}
+	result, err := SummarizeIOTransactionProjection(
+		missing,
+		uint64(time.Second),
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, result.SampledCPUPerCollected.MissingSamples)
+	require.Nil(t, result.SampledCPUPerCollected.MillisecondsLower)
+	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "missing")
+
+	zero := []IOTransactionProjectionSlot{{
+		ID: "slot-1", Slot: 1, AcceptedComplete: true, CPU: ioCPUFixture(2, "1/2"),
+	}}
+	result, err = SummarizeIOTransactionProjection(zero, uint64(time.Second))
+	require.NoError(t, err)
+	require.NotNil(t, result.Rejected)
+	require.Zero(t, *result.Rejected)
+	require.Nil(t, result.RejectionRatio)
+	require.Contains(t, result.RejectionUnavailable, "zero")
+	require.Nil(t, result.SampledCPUPerCollected.MillisecondsLower)
+	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "zero")
+}
+
+func TestIOTransactionProjectionClampsRejectedAndRetainsTimingBounds(
+	t *testing.T,
+) {
+	t.Parallel()
+	lower, upper := "2/5", "3/5"
+	result, err := SummarizeIOTransactionProjection(
+		[]IOTransactionProjectionSlot{{
+			ID: "slot-1", Slot: 1, Collected: 3, Accepted: 5,
+			AcceptedComplete: true,
+			CPU: &IOSampledCPUShare{
+				Source: "reference", Generation: 1, Sequence: 2,
+				LowerCores: &lower, UpperCores: &upper,
+			},
+		}},
+		uint64(time.Second),
+	)
+	require.NoError(t, err)
+	require.Zero(t, *result.Rejected)
+	require.Equal(t, "0", result.RejectionRatio.Value)
+	require.Equal(t, "400/3", *result.SampledCPUPerCollected.MillisecondsLower)
+	require.Equal(t, "200", *result.SampledCPUPerCollected.MillisecondsUpper)
+
+	result, err = SummarizeIOTransactionProjection(
+		[]IOTransactionProjectionSlot{{
+			ID: "slot-1", Slot: 1, Collected: 3, Accepted: 1,
+			AcceptedComplete: false, CPU: ioCPUFixture(2, "1/2"),
+		}},
+		uint64(time.Second),
+	)
+	require.NoError(t, err)
+	require.Nil(t, result.Rejected)
+	require.Contains(t, result.RejectionUnavailable, "incomplete")
+}
+
+func ioProjectionSchedule(base time.Time) SlotClockSchedule {
+	return SlotClockSchedule{
+		SystemStartPicoseconds: new(big.Int).Mul(
+			big.NewInt(base.UnixNano()),
+			big.NewInt(1000),
+		).String(),
+		Eras: []EraSlotClock{{
+			Index: 0, BeginSlot: 0, BeginEpoch: 0, BeginPicoseconds: "0",
+			EpochLength: 100, SlotLengthMS: 1000,
+		}},
+	}
+}
+
+func ioProjectionHostClock(
+	t *testing.T,
+	base time.Time,
+) (HostClockModel, HostWindow) {
+	t.Helper()
+	model, err := ReduceHostClockPairs(
+		"boot",
+		"time:[1]",
+		[]experiment.HostClockPair{
+			{
+				BeforeNS: int64(time.Second),
+				AfterNS:  int64(time.Second),
+				WallUTC:  base.Add(-time.Second),
+			},
+			{
+				BeforeNS: int64(10 * time.Second),
+				AfterNS:  int64(10 * time.Second),
+				WallUTC:  base.Add(8 * time.Second),
+			},
+		},
+	)
+	require.NoError(t, err)
+	window, err := model.Window(base, base.Add(4*time.Second))
+	require.NoError(t, err)
+	return *model, window
+}
+
+func TestReferenceIOTransactionProjectionUsesCollectedAndSampledCPUSources(
+	t *testing.T,
+) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows := referenceBufferedAdmissionRows(t)
+	for i := range rows {
+		if i < 2 {
+			rows[i].UTC = base.Add(
+				time.Second + time.Duration(i)*100*time.Millisecond,
+			)
+		} else {
+			rows[i].UTC = base.Add(2*time.Second + time.Duration(i-2)*100*time.Millisecond)
+		}
+	}
+	reference, err := ReduceReferenceAdmissionsV1(rows)
+	require.NoError(t, err)
+	runtime := make([]ReferenceRuntimeDiagnostics, 4)
+	for i := range runtime {
+		counter := uint64(i * 50)
+		runtime[i].Observation = ReferenceObservation{
+			Source: "reference", Generation: 1, Sequence: uint64(i + 10),
+			UTC: base.Add(500*time.Millisecond + time.Duration(i)*time.Second),
+			Fields: map[string]json.RawMessage{
+				"CentiCpu": json.RawMessage(fmtUint(counter)),
+			},
+		}
+	}
+	filtered := IOSlotFilterResult{}
+	for slot := uint64(1); slot <= 3; slot++ {
+		filtered.Accepted = append(filtered.Accepted, IOSlotFilterDecision{
+			Row:      IOSlotFilterRow{ID: "slot-" + fmtUint(slot), Slot: slot},
+			Accepted: true,
+		})
+	}
+	model, window := ioProjectionHostClock(t, base)
+	result, err := ReduceReferenceIOTransactionProjection(
+		reference,
+		runtime,
+		ioProjectionSchedule(base),
+		filtered,
+		model,
+		window,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 4, result.Collected)
+	require.EqualValues(t, 2, result.Accepted)
+	require.EqualValues(t, 2, *result.Rejected)
+	require.Equal(t, "1/2", result.RejectionRatio.Value)
+	require.Equal(t, "375", *result.SampledCPUPerCollected.MillisecondsLower)
+}
+
+func TestReferenceIOTransactionProjectionTreatsFirstResourceSampleAsBaseline(
+	t *testing.T,
+) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	rows := referenceBufferedAdmissionRows(t)
+	for i := range rows {
+		rows[i].UTC = base.Add(time.Second)
+	}
+	reference, err := ReduceReferenceAdmissionsV1(rows)
+	require.NoError(t, err)
+	runtime := []ReferenceRuntimeDiagnostics{{Observation: ReferenceObservation{
+		Source: "reference", Generation: 1, Sequence: 1,
+		UTC: base.Add(time.Second),
+		Fields: map[string]json.RawMessage{
+			"CentiCpu": json.RawMessage("50000"),
+		},
+	}}}
+	model, window := ioProjectionHostClock(t, base)
+	result, err := ReduceReferenceIOTransactionProjection(
+		reference,
+		runtime,
+		ioProjectionSchedule(base),
+		IOSlotFilterResult{Accepted: []IOSlotFilterDecision{{
+			Row: IOSlotFilterRow{ID: "slot-1", Slot: 1}, Accepted: true,
+		}}},
+		model,
+		window,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, result.SampledCPUPerCollected.MissingSamples)
+	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "missing")
+	require.Nil(t, result.SampledCPUPerCollected.MillisecondsLower)
+}
+
+func fmtUint(value uint64) string {
+	return new(big.Int).SetUint64(value).String()
+}
+
+func TestIOTransactionProjectionRejectsOverflowAndReversedBounds(t *testing.T) {
+	t.Parallel()
+	_, err := SummarizeIOTransactionProjection(
+		[]IOTransactionProjectionSlot{
+			{
+				ID:               "a",
+				Collected:        math.MaxUint64,
+				AcceptedComplete: true,
+				CPUUnavailable:   "missing",
+			},
+			{
+				ID:               "b",
+				Collected:        1,
+				AcceptedComplete: true,
+				CPUUnavailable:   "missing",
+			},
+		},
+		1,
+	)
+	require.ErrorContains(t, err, "overflows")
+	lower, upper := "2", "1"
+	_, err = SummarizeIOTransactionProjection(
+		[]IOTransactionProjectionSlot{{
+			ID: "a", Collected: 1, AcceptedComplete: true,
+			CPU: &IOSampledCPUShare{
+				Source: "reference", Generation: 1, Sequence: 1,
+				LowerCores: &lower, UpperCores: &upper,
+			},
+		}},
+		1,
+	)
+	require.ErrorContains(t, err, "reversed")
+}
+
+func TestSuiteIOProjectionEvidenceDoesNotReplaceTruthfulMetricFamilies(
+	t *testing.T,
+) {
+	t.Parallel()
+	projection, err := SummarizeIOTransactionProjection(
+		[]IOTransactionProjectionSlot{{
+			ID: "slot-1", Slot: 1, Collected: 2, Accepted: 1,
+			AcceptedComplete: true, CPU: ioCPUFixture(2, "1/2"),
+		}},
+		uint64(time.Second),
+	)
+	require.NoError(t, err)
+	trial := SuiteTrialEvidence{
+		Distributions: map[string]uint64{},
+		Families:      map[int]uint64{},
+	}
+	require.NoError(t, suiteIOProjectionEvidence(&trial, projection))
+	require.EqualValues(
+		t,
+		1,
+		trial.Distributions["io_collected_transaction_projection"],
+	)
+	require.EqualValues(
+		t,
+		1,
+		trial.Distributions["io_rejected_transaction_projection"],
+	)
+	require.EqualValues(
+		t,
+		1,
+		trial.Distributions["io_sampled_cpu_per_collected_projection"],
+	)
+	require.Zero(t, trial.Families[19])
+	require.Zero(t, trial.Families[20])
+	require.Zero(t, trial.Families[21])
+	recorded, err := json.Marshal(NodeResources{
+		Name:                    "reference",
+		IOTransactionProjection: projection,
+	})
+	require.NoError(t, err)
+	var decoded NodeResources
+	require.NoError(t, json.Unmarshal(recorded, &decoded))
+	require.Equal(t, projection, decoded.IOTransactionProjection)
+}
