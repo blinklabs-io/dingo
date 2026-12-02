@@ -962,8 +962,9 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 
 // NetworkEras returns hard-fork era summaries.
 func (a *NodeAdapter) NetworkEras() ([]NetworkEraInfo, error) {
-	ret := make([]NetworkEraInfo, 0, len(eras.Eras))
-	for _, era := range eras.Eras {
+	activeEras := a.ledgerState.ActiveEras()
+	ret := make([]NetworkEraInfo, 0, len(activeEras))
+	for _, era := range activeEras {
 		epochs, err := a.db().Metadata().
 			GetEpochsByEra(era.Id, nil)
 		if err != nil {

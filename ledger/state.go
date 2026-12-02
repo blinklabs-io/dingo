@@ -2994,6 +2994,12 @@ func (ls *LedgerState) MarkReachedTipForTesting() {
 	ls.reachedTip.Store(true)
 }
 
+// ActiveEras returns the eras this ledger can enter, in order. It includes
+// Dijkstra only when the ledger was configured with EnableDijkstra.
+func (ls *LedgerState) ActiveEras() []eras.EraDesc {
+	return ls.eraList()
+}
+
 func (ls *LedgerState) eraList() []eras.EraDesc {
 	if len(ls.activeEras) > 0 {
 		return ls.activeEras
