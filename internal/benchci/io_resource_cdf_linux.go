@@ -41,7 +41,7 @@ type IOResourceValue struct {
 }
 
 // IOResourceCDF reproduces locli's standard-centile CDF population for one
-// non-CPU Resources field. Samples retain missing fields in the denominator.
+// Resources field. Samples retain missing fields in the denominator.
 type IOResourceCDF struct {
 	Field    string                       `json:"field"`
 	Unit     string                       `json:"unit"`
@@ -65,9 +65,13 @@ type ioResourceSpec struct {
 	divisor uint64
 }
 
-// This is the non-CPU subset of Cardano.Unlog.Resources.mkResAccums at the
-// pinned source revision. CentiCpu, CentiMut and CentiGC remain CPU metrics.
-var ioNonCPUResourceSpecs = []ioResourceSpec{
+// This is the IO report subset of Cardano.Unlog.Resources.mkResAccums at the
+// pinned source revision. CentiCpu is projected separately through the
+// qualified CPU-share join; the GHC-specific mutator and GC tick shares retain
+// their original reference Resources population here.
+var ioResourceSpecs = []ioResourceSpec{
+	{"rCentiGC", "CentiGC", "percent", ioResourceTickShareKind, 1},
+	{"rCentiMut", "CentiMut", "percent", ioResourceTickShareKind, 1},
 	{"rGcsMajor", "GcsMajor", "collections", ioResourceDelta, 1},
 	{"rGcsMinor", "GcsMinor", "collections", ioResourceDelta, 1},
 	{"rRSS", "RSS", "MiB", ioResourceGauge, 1_048_576},
@@ -242,7 +246,7 @@ func ioReferenceResourceEvents(
 			return nil, err
 		}
 		event := ioSlotResourceEvent{slot: slot}
-		for _, spec := range ioNonCPUResourceSpecs {
+		for _, spec := range ioResourceSpecs {
 			value, err := ioReferenceResourceValue(
 				spec, previous, o, model, window,
 			)
@@ -259,11 +263,24 @@ func ioReferenceResourceEvents(
 }
 
 func unavailableIOResourceValues(reason string) []IOResourceValue {
-	result := make([]IOResourceValue, 0, len(ioNonCPUResourceSpecs))
-	for _, spec := range ioNonCPUResourceSpecs {
+	result := make([]IOResourceValue, 0, len(ioResourceSpecs))
+	for _, spec := range ioResourceSpecs {
 		result = append(result, IOResourceValue{
 			Field: spec.field, Unit: spec.unit, Unavailable: reason,
 		})
+	}
+	return result
+}
+
+func unavailableIODingoResourceValues() []IOResourceValue {
+	result := unavailableIOResourceValues(
+		"Dingo process resources retain native counter-interval cadence",
+	)
+	for i := range result {
+		if result[i].Field == "rCentiGC" ||
+			result[i].Field == "rCentiMut" {
+			result[i].Unavailable = "pinned locli GHC CPU tick shares are unavailable for the Go runtime; Go runtime diagnostics remain separate"
+		}
 	}
 	return result
 }
@@ -282,7 +299,7 @@ func ioResourceValuesAtSlot(
 	if event.slot == slot {
 		return result
 	}
-	for i, spec := range ioNonCPUResourceSpecs {
+	for i, spec := range ioResourceSpecs {
 		result[i].Gap = true
 		if spec.kind == ioResourceDelta && result[i].Unavailable == "" {
 			result[i].Lower, result[i].Upper = scalarUint(0), scalarUint(0)
@@ -294,11 +311,11 @@ func ioResourceValuesAtSlot(
 func buildIOResourceCDFs(
 	slots []IOSlotCadenceSlot,
 ) ([]IOResourceCDF, error) {
-	result := make([]IOResourceCDF, 0, len(ioNonCPUResourceSpecs))
-	for specIndex, spec := range ioNonCPUResourceSpecs {
+	result := make([]IOResourceCDF, 0, len(ioResourceSpecs))
+	for specIndex, spec := range ioResourceSpecs {
 		cdf := IOResourceCDF{Field: spec.field, Unit: spec.unit}
 		for _, slot := range slots {
-			if len(slot.ResourceValues) != len(ioNonCPUResourceSpecs) ||
+			if len(slot.ResourceValues) != len(ioResourceSpecs) ||
 				slot.ResourceValues[specIndex].Field != spec.field {
 				return nil, errors.New(
 					"IO resource slot has an invalid field set",

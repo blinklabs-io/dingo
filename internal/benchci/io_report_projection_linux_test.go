@@ -205,6 +205,7 @@ func TestIOClusterReportManifestPinsEveryClusterPerfCDFPath(t *testing.T) {
 		require.NotEmpty(t, field.Path)
 		require.NotEmpty(t, field.Source)
 		require.NotEmpty(t, field.Unit)
+		require.True(t, field.Supported, field.Path)
 		require.False(t, seen[field.Path])
 		seen[field.Path] = true
 	}
@@ -302,7 +303,7 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 
 	starts := ioProjectionFieldForTest(t, projected, "/cdfStarts")
 	require.False(t, starts.Available)
-	require.Contains(t, starts.Unavailable, "not represented")
+	require.Contains(t, starts.Unavailable, "not recorded")
 	unexpected := ioProjectionFieldForTest(t, projected, "/unexpectedMetric")
 	require.False(t, unexpected.Available)
 	require.Contains(t, unexpected.Unavailable, "outside the pinned")
@@ -318,6 +319,233 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	)
 	require.True(t, comparison.Compatible)
 	require.Empty(t, comparison.Differences)
+}
+
+func TestProjectIOClusterAnalysisReportMapsLeadershipWins(t *testing.T) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	node := ioProjectionTestNode(
+		"dingo",
+		[]uint64{1, 1, 1},
+		[]string{"1", "1", "1"},
+		4,
+	)
+	node.SlotCadence.LeadershipSource = "native_forge_decisions"
+	node.SlotCadence.LeadershipStartsSource = "native_forge_attempts"
+	node.SlotCadence.Slots[0].LeadershipWins = 2
+	node.SlotCadence.Slots[2].LeadershipWins = 1
+	node.SlotCadence.Slots[0].LeadershipStarts = 2
+	node.SlotCadence.Slots[2].LeadershipStarts = 1
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{node},
+	)
+	require.NoError(t, err)
+	field := ioProjectionFieldForTest(t, projected, "/cdfLeads")
+	require.True(t, field.Available)
+	require.Equal(t, "count", field.Unit)
+	cdf := ioProjectionMetricForTest(t, projected.Report, "/cdfLeads")
+	require.EqualValues(t, 3, cdf.Size)
+	require.Equal(t, "1", *cdf.Average.CDF.Average.Number)
+	require.Equal(t, "1", cdf.Median)
+	require.Equal(t, [2]string{"0", "2"}, cdf.Range)
+	startsField := ioProjectionFieldForTest(t, projected, "/cdfStarts")
+	require.True(t, startsField.Available)
+	require.Equal(t, "count", startsField.Unit)
+	startsCDF := ioProjectionMetricForTest(
+		t, projected.Report, "/cdfStarts",
+	)
+	require.EqualValues(t, 3, startsCDF.Size)
+	require.Equal(t, "1", *startsCDF.Average.CDF.Average.Number)
+	require.Equal(t, "1", startsCDF.Median)
+	require.Equal(t, [2]string{"0", "2"}, startsCDF.Range)
+}
+
+func ioProjectionGHCNode(name string) IOReportProjectionNode {
+	node := ioProjectionTestNode(
+		name,
+		[]uint64{1, 1},
+		[]string{"1", "1"},
+		4,
+	)
+	node.SlotCadence.ResourceCDFs = append(
+		node.SlotCadence.ResourceCDFs,
+		ioProjectionTestResourceCDF("rCentiGC", "percent", "0", "10"),
+		ioProjectionTestResourceCDF("rCentiMut", "percent", "50", "100"),
+	)
+	node.Transactions.AnalysedSlots = 2
+	node.Transactions.SlotLengthNS = 1_000_000_000
+	node.Transactions.SampledCPUPerCollected.AnalysedNanoseconds = 2_000_000_000
+	for _, slot := range node.SlotCadence.Slots {
+		node.Transactions.Slots = append(
+			node.Transactions.Slots,
+			IOTransactionProjectionSlot{
+				ID: slot.ID, Slot: slot.Slot, Collected: 2,
+			},
+		)
+	}
+	return node
+}
+
+func TestProjectIOClusterAnalysisReportMapsReferenceGHCTickShares(t *testing.T) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{ioProjectionGHCNode("reference")},
+	)
+	require.NoError(t, err)
+	for _, path := range []string{
+		"/cdfGcPerTx",
+		"/cdfMutPerTx",
+		"/mpResourceCDFs/CentiGC",
+		"/mpResourceCDFs/CentiMut",
+	} {
+		require.True(t, ioProjectionFieldForTest(t, projected, path).Available)
+	}
+	gc := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/mpResourceCDFs/CentiGC",
+	)
+	require.EqualValues(t, 2, gc.Size)
+	require.Equal(t, [2]string{"0", "10"}, gc.Range)
+	mut := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/mpResourceCDFs/CentiMut",
+	)
+	require.Equal(t, [2]string{"50", "100"}, mut.Range)
+	gcPerTx := ioProjectionMetricForTest(t, projected.Report, "/cdfGcPerTx")
+	require.Equal(t, "25", *gcPerTx.Average.CDF.Average.Number)
+	mutPerTx := ioProjectionMetricForTest(t, projected.Report, "/cdfMutPerTx")
+	require.Equal(t, "375", *mutPerTx.Average.CDF.Average.Number)
+}
+
+func TestProjectIOClusterAnalysisReportKeepsGHCRuntimeDistinct(t *testing.T) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	referenceNode := ioProjectionGHCNode("reference")
+	dingo := ioProjectionTestNode(
+		"dingo", []uint64{1}, []string{"1"}, 4,
+	)
+	dingo.Transactions = nil
+	for _, field := range []string{"rCentiGC", "rCentiMut"} {
+		dingo.SlotCadence.ResourceCDFs = append(
+			dingo.SlotCadence.ResourceCDFs,
+			IOResourceCDF{
+				Field: field, Unit: "percent",
+				Samples: []ResourceDistributionSample{{
+					Membership:  "inside",
+					Unavailable: "Dingo Go runtime diagnostics retain native semantics",
+				}},
+			},
+		)
+	}
+	for _, nodes := range [][]IOReportProjectionNode{
+		{dingo},
+		{referenceNode, dingo},
+	} {
+		projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
+		require.NoError(t, err)
+		for _, path := range []string{
+			"/cdfGcPerTx",
+			"/cdfMutPerTx",
+			"/mpResourceCDFs/CentiGC",
+			"/mpResourceCDFs/CentiMut",
+		} {
+			field := ioProjectionFieldForTest(t, projected, path)
+			require.False(t, field.Available)
+			require.Contains(t, field.Unavailable, "Go runtime")
+		}
+	}
+}
+
+func TestProjectIOClusterAnalysisReportRejectsUnqualifiedGHCProjection(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	missing := ioProjectionGHCNode("missing")
+	missing.SlotCadence.ResourceCDFs = slices.DeleteFunc(
+		missing.SlotCadence.ResourceCDFs,
+		func(cdf IOResourceCDF) bool { return cdf.Field == "rCentiGC" },
+	)
+	ambiguous := ioProjectionGHCNode("ambiguous")
+	for i := range ambiguous.SlotCadence.ResourceCDFs {
+		cdf := &ambiguous.SlotCadence.ResourceCDFs[i]
+		if cdf.Field == "rCentiGC" {
+			cdf.Samples[0].Upper = new("1")
+		}
+	}
+	zero := ioProjectionGHCNode("zero")
+	zero.Transactions.Collected = 0
+	for i := range zero.Transactions.Slots {
+		zero.Transactions.Slots[i].Collected = 0
+	}
+	for _, tc := range []struct {
+		node IOReportProjectionNode
+		want string
+	}{
+		{missing, "not recorded"},
+		{ambiguous, "do not identify one"},
+		{zero, "zero IO collected"},
+	} {
+		projected, err := ProjectIOClusterAnalysisReport(
+			reference,
+			[]IOReportProjectionNode{tc.node},
+		)
+		require.NoError(t, err)
+		field := ioProjectionFieldForTest(t, projected, "/cdfGcPerTx")
+		require.False(t, field.Available)
+		require.Contains(t, field.Unavailable, tc.want)
+	}
+
+	mismatched := ioProjectionGHCNode("mismatched")
+	mismatched.Transactions.Slots[1].Slot++
+	_, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{mismatched},
+	)
+	require.ErrorContains(t, err, "ambiguous accepted-slot correspondence")
+
+	denominator := ioProjectionGHCNode("denominator")
+	denominator.Transactions.Slots[1].Collected--
+	_, err = ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{denominator},
+	)
+	require.ErrorContains(t, err, "denominator differs")
+}
+
+func TestProjectIOClusterAnalysisReportRejectsUnprovenLeadershipPopulation(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	missing := ioProjectionTestNode(
+		"missing", []uint64{1}, []string{"1"}, 4,
+	)
+	ambiguous := ioProjectionTestNode(
+		"ambiguous", []uint64{1}, []string{"1"}, 4,
+	)
+	ambiguous.SlotCadence.LeadershipSource = "native_forge_decisions"
+	ambiguous.SlotCadence.LeadershipUnavailable = "forge population is ambiguous"
+	empty := ioProjectionTestNode(
+		"empty", []uint64{1}, []string{"1"}, 4,
+	)
+	empty.SlotCadence.LeadershipSource = "native_forge_decisions"
+	empty.SlotCadence.Slots = nil
+	for _, node := range []IOReportProjectionNode{missing, ambiguous, empty} {
+		projected, err := ProjectIOClusterAnalysisReport(
+			reference,
+			[]IOReportProjectionNode{node},
+		)
+		require.NoError(t, err)
+		field := ioProjectionFieldForTest(t, projected, "/cdfLeads")
+		require.False(t, field.Available)
+		require.NotEmpty(t, field.Unavailable)
+	}
 }
 
 func TestProjectIOClusterAnalysisReportRetainsZeroSnapshotCountsAndDropsEmptyDurations(
@@ -362,6 +590,171 @@ func TestProjectIOClusterAnalysisReportRetainsZeroSnapshotCountsAndDropsEmptyDur
 	)
 	require.False(t, field.Available)
 	require.Contains(t, field.Unavailable, "snapshot-duration population")
+}
+
+func ioProjectionMajorGCResourceValue(
+	field, unit, value string,
+) IOResourceValue {
+	return IOResourceValue{
+		Field: field, Unit: unit,
+		Lower: new(value), Upper: new(value),
+	}
+}
+
+func TestProjectIOClusterAnalysisReportSelectsSampledMajorGCLive(t *testing.T) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	node := IOReportProjectionNode{
+		Name: "reference",
+		SlotCadence: &IOSlotCadenceAnalysis{
+			SourceRevision: experiment.IOProfileSourceRevision,
+			SnapshotSource: "reference_closed_files",
+			Slots: []IOSlotCadenceSlot{
+				{
+					ID: "slot-1", Slot: 1,
+					IOSnapshotRelation: "outside",
+					ResourceValues: []IOResourceValue{
+						ioProjectionMajorGCResourceValue(
+							"rGcsMajor", "collections", "0",
+						),
+						{
+							Field: "rLive", Unit: "MiB",
+							Unavailable: "latest Live gauge absent",
+						},
+					},
+				},
+				{
+					ID: "slot-2", Slot: 2,
+					IOSnapshotRelation:    "during",
+					IOSnapshotCompletions: []uint64{9},
+					ResourceValues: []IOResourceValue{
+						ioProjectionMajorGCResourceValue(
+							"rGcsMajor", "collections", "1",
+						),
+						ioProjectionMajorGCResourceValue(
+							"rLive", "MiB", "3",
+						),
+					},
+				},
+				{
+					ID: "slot-8", Slot: 8,
+					IOSnapshotRelation: "outside",
+					ResourceValues: []IOResourceValue{
+						ioProjectionMajorGCResourceValue(
+							"rGcsMajor", "collections", "2",
+						),
+						ioProjectionMajorGCResourceValue(
+							"rLive", "MiB", "4",
+						),
+					},
+				},
+			},
+		},
+	}
+
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{node},
+	)
+	require.NoError(t, err)
+	during := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfLiveMajGcDuring",
+	)
+	require.EqualValues(t, 1, during.Size)
+	require.Equal(t, [2]string{"3", "3"}, during.Range)
+	outside := ioProjectionMetricForTest(
+		t,
+		projected.Report,
+		"/cdfLiveMajGcOutside",
+	)
+	require.EqualValues(t, 1, outside.Size)
+	require.Equal(t, [2]string{"4", "4"}, outside.Range)
+}
+
+func TestProjectIOClusterAnalysisReportKeepsMajorGCLiveUnavailable(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	node := IOReportProjectionNode{
+		Name: "dingo",
+		SlotCadence: &IOSlotCadenceAnalysis{
+			SourceRevision:      experiment.IOProfileSourceRevision,
+			SnapshotUnavailable: "Dingo snapshot boundary is distinct",
+			Slots: []IOSlotCadenceSlot{{
+				ID: "slot-1", Slot: 1,
+			}},
+			MajorGCLiveUnavailable: "pinned locli sampled GHC Live after major GC is unavailable for the Go runtime; Go runtime diagnostics remain separate",
+		},
+	}
+
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{node},
+	)
+	require.NoError(t, err)
+	for _, path := range []string{
+		"/cdfLiveMajGcDuring",
+		"/cdfLiveMajGcOutside",
+	} {
+		field := ioProjectionFieldForTest(t, projected, path)
+		require.False(t, field.Available)
+		require.Contains(t, field.Unavailable, "Go runtime")
+		require.Contains(t, field.Unavailable, "remain separate")
+	}
+}
+
+func TestIOProjectionMajorGCLiveRejectsUnknownSamplePopulation(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		slot IOSlotCadenceSlot
+		want string
+	}{
+		{
+			name: "missing major GC delta",
+			slot: IOSlotCadenceSlot{
+				ID: "slot-1", Slot: 1, IOSnapshotRelation: "outside",
+				ResourceValues: []IOResourceValue{{
+					Field: "rGcsMajor", Unit: "collections",
+					Unavailable: "optional reference counter absent",
+				}},
+			},
+			want: "optional reference counter absent",
+		},
+		{
+			name: "ambiguous extended window",
+			slot: IOSlotCadenceSlot{
+				ID: "slot-2", Slot: 2,
+				IOSnapshotRelation:    "boundary",
+				IOSnapshotCompletions: []uint64{9},
+				ResourceValues: []IOResourceValue{
+					ioProjectionMajorGCResourceValue(
+						"rGcsMajor", "collections", "1",
+					),
+					ioProjectionMajorGCResourceValue(
+						"rLive", "MiB", "3",
+					),
+				},
+			},
+			want: "ambiguous extended snapshot-window boundary",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			_, reason, err := ioProjectionMajorGCLiveValues(
+				&IOSlotCadenceAnalysis{
+					SourceRevision: experiment.IOProfileSourceRevision,
+					Slots:          []IOSlotCadenceSlot{test.slot},
+				},
+				true,
+			)
+			require.NoError(t, err)
+			require.Contains(t, reason, test.want)
+		})
+	}
 }
 
 func TestProjectIOClusterAnalysisReportRetainsUnavailableHighCPUSpans(

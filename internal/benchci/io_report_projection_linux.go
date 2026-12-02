@@ -73,6 +73,7 @@ type ioReportProjectionKind uint8
 const (
 	ioReportProjectionWord ioReportProjectionKind = iota
 	ioReportProjectionDouble
+	ioReportProjectionSignedDouble
 )
 
 type ioReportProjectionSource uint8
@@ -87,10 +88,16 @@ const (
 	ioProjectionTransactionsRejected
 	ioProjectionTransactionsRejectRatio
 	ioProjectionCPUPerTransaction
+	ioProjectionGHCPerTransaction
 	ioProjectionResource
 	ioProjectionResourceCPU
 	ioProjectionSnapshotDuration
 	ioProjectionSnapshotCount
+	ioProjectionLeadershipWins
+	ioProjectionLeadershipStarts
+	ioProjectionReferenceSlot
+	ioProjectionMajorGCLiveDuring
+	ioProjectionMajorGCLiveOutside
 	ioProjectionHighCPUAll
 	ioProjectionHighCPUEpoch
 	ioProjectionHighCPUOther
@@ -108,24 +115,24 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 	{
 		IOReportProjectionSpec{
 			"/cdfBlkCtx",
-			"slot block-context latency",
+			"reference final StartLeadershipCheck-to-BlockContext slot interval",
 			"seconds",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionReferenceSlot,
+		"block_context",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfBlockGap",
-			"accepted-slot block gap",
+			"reference carried last-block gap per accepted slot",
 			"slots",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionReferenceSlot,
+		"block_gap",
 	},
 	{
 		IOReportProjectionSpec{
@@ -152,13 +159,13 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 	{
 		IOReportProjectionSpec{
 			"/cdfGcPerTx",
-			"RTS GC CPU milliseconds per collected transaction",
+			"reference GHC GC CPU milliseconds per collected transaction",
 			"ms/transaction",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionGHCPerTransaction,
+		"rCentiGC",
 	},
 	{
 		IOReportProjectionSpec{
@@ -174,67 +181,67 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 	{
 		IOReportProjectionSpec{
 			"/cdfLeading",
-			"leadership-decision latency",
+			"reference final ledger-view-to-leadership-decision slot interval",
 			"seconds",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionReferenceSlot,
+		"leading",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfLeads",
-			"leadership wins per accepted slot",
+			"winning forge decisions per accepted IO slot",
 			"count",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionLeadershipWins,
 		"",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfLgrState",
-			"ledger-state latency",
+			"reference final BlockContext-to-LedgerState slot interval",
 			"seconds",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionReferenceSlot,
+		"ledger_state",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfLgrView",
-			"ledger-view latency",
+			"reference final LedgerState-to-LedgerView slot interval",
 			"seconds",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionReferenceSlot,
+		"ledger_view",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfLiveMajGcDuring",
-			"live MiB after major GC during snapshot windows",
+			"sampled reference Live MiB in major-GC slots during extended snapshot windows",
 			"MiB",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionMajorGCLiveDuring,
 		"",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfLiveMajGcOutside",
-			"live MiB after major GC outside snapshot windows",
+			"sampled reference Live MiB in major-GC slots outside extended snapshot windows",
 			"MiB",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionMajorGCLiveOutside,
 		"",
 	},
 	{
@@ -251,13 +258,13 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 	{
 		IOReportProjectionSpec{
 			"/cdfMutPerTx",
-			"RTS mutator CPU milliseconds per collected transaction",
+			"reference GHC mutator CPU milliseconds per collected transaction",
 			"ms/transaction",
-			false,
+			true,
 		},
 		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionGHCPerTransaction,
+		"rCentiMut",
 	},
 	{
 		IOReportProjectionSpec{
@@ -328,23 +335,23 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 	{
 		IOReportProjectionSpec{
 			"/cdfStarted",
-			"slot-start lateness",
+			"reference final leadership-loop start lateness from the scheduled slot boundary",
 			"seconds",
-			false,
+			true,
 		},
-		ioReportProjectionDouble,
-		ioProjectionUnsupported,
-		"",
+		ioReportProjectionSignedDouble,
+		ioProjectionReferenceSlot,
+		"started",
 	},
 	{
 		IOReportProjectionSpec{
 			"/cdfStarts",
 			"leadership-loop starts per accepted slot",
 			"count",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
+		ioProjectionLeadershipStarts,
 		"",
 	},
 	{
@@ -427,24 +434,24 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 	{
 		IOReportProjectionSpec{
 			"/mpResourceCDFs/CentiGC",
-			"accepted-slot rCentiGC accumulator",
+			"accepted-slot reference rCentiGC tick-share accumulator",
 			"percent",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionResource,
+		"rCentiGC",
 	},
 	{
 		IOReportProjectionSpec{
 			"/mpResourceCDFs/CentiMut",
-			"accepted-slot rCentiMut accumulator",
+			"accepted-slot reference rCentiMut tick-share accumulator",
 			"percent",
-			false,
+			true,
 		},
 		ioReportProjectionWord,
-		ioProjectionUnsupported,
-		"",
+		ioProjectionResource,
+		"rCentiMut",
 	},
 	{
 		IOReportProjectionSpec{
@@ -583,8 +590,16 @@ func ioProjectionSpecByPath(path string) (ioReportProjectionSpec, bool) {
 }
 
 func ioProjectionRational(text string) (*big.Rat, error) {
+	value, err := ioProjectionSignedRational(text)
+	if err != nil || value.Sign() < 0 {
+		return nil, errors.New("IO report projection has an invalid rational")
+	}
+	return value, nil
+}
+
+func ioProjectionSignedRational(text string) (*big.Rat, error) {
 	value, ok := new(big.Rat).SetString(text)
-	if !ok || value.Sign() < 0 || value.RatString() != text {
+	if !ok || value.RatString() != text {
 		return nil, errors.New("IO report projection has an invalid rational")
 	}
 	return value, nil
@@ -601,11 +616,29 @@ func ioProjectionFloat(value float64) (string, error) {
 	return normalized, err
 }
 
+func ioProjectionFloatForKind(
+	value float64,
+	kind ioReportProjectionKind,
+) (string, error) {
+	if kind != ioReportProjectionSignedDouble || value >= 0 {
+		return ioProjectionFloat(value)
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return "", errors.New(
+			"IO report projection has a nonfinite value",
+		)
+	}
+	encoded := strconv.FormatFloat(value, 'g', -1, 64)
+	normalized, _, err := parseIOReportNumber(json.RawMessage(encoded))
+	return normalized, err
+}
+
 func ioProjectionRenderedValue(
 	value *big.Rat,
 	kind ioReportProjectionKind,
 ) (string, error) {
-	if value == nil || value.Sign() < 0 {
+	if value == nil || value.Sign() < 0 &&
+		kind != ioReportProjectionSignedDouble {
 		return "", errors.New(
 			"IO report projection has a missing or negative value",
 		)
@@ -617,7 +650,7 @@ func ioProjectionRenderedValue(
 		return value.RatString(), nil
 	}
 	float, _ := value.Float64()
-	return ioProjectionFloat(float)
+	return ioProjectionFloatForKind(float, kind)
 }
 
 func ioProjectionKBNSum(
@@ -721,7 +754,7 @@ func ioProjectionCDF(
 	if err != nil {
 		return IOReportCDF{}, err
 	}
-	average, err := ioProjectionFloat(mean)
+	average, err := ioProjectionFloatForKind(mean, kind)
 	if err != nil {
 		return IOReportCDF{}, err
 	}
@@ -808,7 +841,13 @@ func ioProjectionEquicentiles(population int) ([]string, error) {
 	return result, nil
 }
 
-func ioProjectionCDFValue(value string) (*big.Rat, error) {
+func ioProjectionCDFValue(
+	value string,
+	kind ioReportProjectionKind,
+) (*big.Rat, error) {
+	if kind == ioReportProjectionSignedDouble {
+		return ioProjectionSignedRational(value)
+	}
 	return ioProjectionRational(value)
 }
 
@@ -863,23 +902,26 @@ func ioProjectionCombineCDFs(
 		}
 		size += input.Size
 		allSingletons = allSingletons && input.Size == 1
-		average, err := ioProjectionCDFValue(*input.Average.Number)
+		average, err := ioProjectionCDFValue(*input.Average.Number, kind)
 		if err != nil {
 			return IOReportCDF{}, err
 		}
-		median, err := ioProjectionCDFValue(input.Median)
+		median, err := ioProjectionCDFValue(input.Median, kind)
 		if err != nil {
 			return IOReportCDF{}, err
 		}
-		minimum, err := ioProjectionCDFValue(input.Range[0])
+		minimum, err := ioProjectionCDFValue(input.Range[0], kind)
 		if err != nil {
 			return IOReportCDF{}, err
 		}
-		maximum, err := ioProjectionCDFValue(input.Range[1])
+		maximum, err := ioProjectionCDFValue(input.Range[1], kind)
 		if err != nil {
 			return IOReportCDF{}, err
 		}
-		stddev, err := ioProjectionCDFValue(input.Stddev)
+		stddev, err := ioProjectionCDFValue(
+			input.Stddev,
+			ioReportProjectionDouble,
+		)
 		if err != nil {
 			return IOReportCDF{}, err
 		}
@@ -891,11 +933,11 @@ func ioProjectionCombineCDFs(
 		minimums = append(minimums, minimum)
 		maximums = append(maximums, maximum)
 	}
-	averageCDF, err := ioProjectionCDF(
-		averages,
-		ioReportProjectionDouble,
-		averageCentiles,
-	)
+	averageKind := ioReportProjectionDouble
+	if kind == ioReportProjectionSignedDouble {
+		averageKind = ioReportProjectionSignedDouble
+	}
+	averageCDF, err := ioProjectionCDF(averages, averageKind, averageCentiles)
 	if err != nil {
 		return IOReportCDF{}, err
 	}
@@ -946,6 +988,7 @@ func ioProjectionCombineCDFs(
 			}
 			value, err := ioProjectionCDFValue(
 				*input.Samples[sampleIndex].Value.Number,
+				kind,
 			)
 			if err != nil {
 				return IOReportCDF{}, err
@@ -1020,6 +1063,290 @@ func ioProjectionResourceValues(
 	return nil, "required accepted-slot resource CDF was not recorded", nil
 }
 
+func ioProjectionSlotResourcePoint(
+	slot IOSlotCadenceSlot,
+	field, unit string,
+) (*big.Rat, string, error) {
+	var selected *IOResourceValue
+	for i := range slot.ResourceValues {
+		value := &slot.ResourceValues[i]
+		if value.Field != field {
+			continue
+		}
+		if selected != nil {
+			return nil, "", fmt.Errorf(
+				"accepted slot %d repeats resource field %s",
+				slot.Slot,
+				field,
+			)
+		}
+		selected = value
+	}
+	if selected == nil {
+		return nil, fmt.Sprintf(
+			"accepted slot %d lacks sampled %s",
+			slot.Slot,
+			field,
+		), nil
+	}
+	if selected.Unit != unit {
+		return nil, "", fmt.Errorf(
+			"accepted slot %d resource %s unit %q does not match %q",
+			slot.Slot,
+			field,
+			selected.Unit,
+			unit,
+		)
+	}
+	value, reason, err := ioProjectionPointValue(
+		selected.Lower,
+		selected.Upper,
+		selected.Unavailable,
+	)
+	if reason != "" {
+		reason = fmt.Sprintf(
+			"accepted slot %d sampled %s is unavailable: %s",
+			slot.Slot,
+			field,
+			reason,
+		)
+	}
+	if err == nil && reason == "" &&
+		(!value.IsInt() || !value.Num().IsUint64()) {
+		return nil, "", fmt.Errorf(
+			"accepted slot %d sampled %s is not a uint64",
+			slot.Slot,
+			field,
+		)
+	}
+	return value, reason, err
+}
+
+func ioProjectionMajorGCLiveValues(
+	cadence *IOSlotCadenceAnalysis,
+	during bool,
+) ([]*big.Rat, string, error) {
+	if cadence.MajorGCLiveUnavailable != "" {
+		return nil, cadence.MajorGCLiveUnavailable, nil
+	}
+	values := make([]*big.Rat, 0)
+	for _, slot := range cadence.Slots {
+		majorGCs, reason, err := ioProjectionSlotResourcePoint(
+			slot,
+			"rGcsMajor",
+			"collections",
+		)
+		if err != nil || reason != "" {
+			return nil, reason, err
+		}
+		if majorGCs.Sign() == 0 {
+			continue
+		}
+		live, reason, err := ioProjectionSlotResourcePoint(
+			slot,
+			"rLive",
+			"MiB",
+		)
+		if err != nil || reason != "" {
+			return nil, reason, err
+		}
+		switch slot.IOSnapshotRelation {
+		case "during":
+			if len(slot.IOSnapshotCompletions) == 0 {
+				return nil, "", errors.New(
+					"IO snapshot relation lacks its completion",
+				)
+			}
+			if during {
+				values = append(values, live)
+			}
+		case "outside":
+			if len(slot.IOSnapshotCompletions) != 0 {
+				return nil, "", errors.New(
+					"outside IO snapshot relation carries a completion",
+				)
+			}
+			if !during {
+				values = append(values, live)
+			}
+		case "boundary":
+			return nil, fmt.Sprintf(
+				"accepted slot %d has an ambiguous extended snapshot-window boundary",
+				slot.Slot,
+			), nil
+		default:
+			return nil, fmt.Sprintf(
+				"accepted slot %d lacks an extended snapshot-window classification",
+				slot.Slot,
+			), nil
+		}
+	}
+	return values, "", nil
+}
+
+func ioProjectionGHCPerTransactionValues(
+	cadence *IOSlotCadenceAnalysis,
+	transactions *IOTransactionProjection,
+	spec ioReportProjectionSpec,
+) ([]*big.Rat, string, error) {
+	shareSpec := spec
+	shareSpec.Unit = "percent"
+	shares, reason, err := ioProjectionResourceValues(cadence, shareSpec)
+	if err != nil || reason != "" {
+		return nil, reason, err
+	}
+	if transactions == nil {
+		return nil,
+			"reference IO transaction projection was not recorded; Go runtime diagnostics remain separate",
+			nil
+	}
+	if transactions.SourceRevision != experiment.IOProfileSourceRevision {
+		return nil, "", errors.New(
+			"IO transaction projection has an unsupported source revision",
+		)
+	}
+	if transactions.AnalysedSlots != uint64(len(cadence.Slots)) ||
+		len(transactions.Slots) != len(cadence.Slots) ||
+		len(shares) != len(cadence.Slots) {
+		return nil, "", errors.New(
+			"GHC per-transaction projection has mismatched accepted-slot populations",
+		)
+	}
+	for i, slot := range cadence.Slots {
+		transactionSlot := transactions.Slots[i]
+		if transactionSlot.ID != slot.ID || transactionSlot.Slot != slot.Slot {
+			return nil, "", errors.New(
+				"GHC per-transaction projection has ambiguous accepted-slot correspondence",
+			)
+		}
+	}
+	if transactions.SlotLengthNS == 0 {
+		return nil, "", errors.New(
+			"GHC per-transaction projection lacks a slot length",
+		)
+	}
+	if transactions.AnalysedSlots >
+		math.MaxUint64/transactions.SlotLengthNS ||
+		transactions.SampledCPUPerCollected.AnalysedNanoseconds !=
+			transactions.AnalysedSlots*transactions.SlotLengthNS {
+		return nil, "", errors.New(
+			"GHC per-transaction projection has an inconsistent analysed duration",
+		)
+	}
+	collected := uint64(0)
+	for _, slot := range transactions.Slots {
+		if slot.Collected > math.MaxUint64-collected {
+			return nil, "", errors.New(
+				"GHC per-transaction collected population overflows uint64",
+			)
+		}
+		collected += slot.Collected
+	}
+	if collected != transactions.Collected {
+		return nil, "", errors.New(
+			"GHC per-transaction denominator differs from its accepted-slot population",
+		)
+	}
+	if transactions.Collected == 0 {
+		return nil, "zero IO collected transaction denominator", nil
+	}
+	sum := new(big.Rat)
+	for _, share := range shares {
+		sum.Add(sum, share)
+	}
+	// locli computes meanShare / 100 * (slot count * slot length) *
+	// 1000 / collected. Cancelling the identical slot-count factors keeps
+	// the exact rational arithmetic while preserving that equation.
+	result := new(big.Rat).Mul(
+		sum,
+		new(big.Rat).SetFrac(
+			new(big.Int).SetUint64(transactions.SlotLengthNS),
+			big.NewInt(100_000_000),
+		),
+	)
+	result.Quo(
+		result,
+		new(big.Rat).SetUint64(transactions.Collected),
+	)
+	return []*big.Rat{result}, "", nil
+}
+
+func ioProjectionReferenceSlotValues(
+	cadence *IOSlotCadenceAnalysis,
+	spec ioReportProjectionSpec,
+) ([]*big.Rat, string, error) {
+	if cadence.ReferenceSlotUnavailable != "" {
+		return nil, cadence.ReferenceSlotUnavailable, nil
+	}
+	if cadence.ReferenceSlotSource != "reference_slot_stats_timeline" {
+		return nil, "reference slot-stat timeline was not recorded", nil
+	}
+	values := make([]*big.Rat, 0, len(cadence.Slots))
+	for _, slot := range cadence.Slots {
+		stats := slot.ReferenceSlotStats
+		if stats == nil {
+			return nil, fmt.Sprintf(
+				"accepted slot %d lacks replayed reference slot stats",
+				slot.Slot,
+			), nil
+		}
+		var value *string
+		var unavailable string
+		switch spec.resourceField {
+		case "started":
+			value, unavailable = stats.StartedSeconds,
+				stats.StartedUnavailable
+		case "block_context":
+			value, unavailable = stats.BlockContextSeconds,
+				stats.BlockContextUnavailable
+		case "ledger_state":
+			value, unavailable = stats.LedgerStateSeconds,
+				stats.LedgerStateUnavailable
+		case "ledger_view":
+			value, unavailable = stats.LedgerViewSeconds,
+				stats.LedgerViewUnavailable
+		case "leading":
+			value, unavailable = stats.LeadingSeconds,
+				stats.LeadingUnavailable
+		case "block_gap":
+			if stats.BlockGap == nil {
+				return nil, fmt.Sprintf(
+					"accepted slot %d lacks carried reference block-gap state",
+					slot.Slot,
+				), nil
+			}
+			values = append(
+				values,
+				new(big.Rat).SetUint64(*stats.BlockGap),
+			)
+			continue
+		default:
+			return nil, "", errors.New(
+				"unknown reference slot-stat projection field",
+			)
+		}
+		if unavailable != "" {
+			return nil, fmt.Sprintf(
+				"accepted slot %d: %s",
+				slot.Slot,
+				unavailable,
+			), nil
+		}
+		if value == nil {
+			continue
+		}
+		parsed, err := ioProjectionCDFValue(*value, spec.kind)
+		if err != nil {
+			return nil, "", err
+		}
+		values = append(values, parsed)
+	}
+	if len(values) == 0 {
+		return nil, "reference slot-stat phase population is empty", nil
+	}
+	return values, "", nil
+}
+
 func ioProjectionNodeValues(
 	node IOReportProjectionNode,
 	spec ioReportProjectionSpec,
@@ -1031,8 +1358,14 @@ func ioProjectionNodeValues(
 		spec.sourceKind == ioProjectionMempool ||
 		spec.sourceKind == ioProjectionResource ||
 		spec.sourceKind == ioProjectionResourceCPU ||
+		spec.sourceKind == ioProjectionGHCPerTransaction ||
 		spec.sourceKind == ioProjectionSnapshotDuration ||
-		spec.sourceKind == ioProjectionSnapshotCount
+		spec.sourceKind == ioProjectionSnapshotCount ||
+		spec.sourceKind == ioProjectionLeadershipWins ||
+		spec.sourceKind == ioProjectionLeadershipStarts ||
+		spec.sourceKind == ioProjectionReferenceSlot ||
+		spec.sourceKind == ioProjectionMajorGCLiveDuring ||
+		spec.sourceKind == ioProjectionMajorGCLiveOutside
 	if needsCadence && cadence == nil {
 		return nil, "IO slot-cadence analysis was not recorded", nil
 	}
@@ -1154,6 +1487,12 @@ func ioProjectionNodeValues(
 			return nil, reason, err
 		}
 		return []*big.Rat{returnValue}, "", nil
+	case ioProjectionGHCPerTransaction:
+		return ioProjectionGHCPerTransactionValues(
+			cadence,
+			transactions,
+			spec,
+		)
 	case ioProjectionResource:
 		return ioProjectionResourceValues(cadence, spec)
 	case ioProjectionResourceCPU:
@@ -1220,6 +1559,46 @@ func ioProjectionNodeValues(
 			return word(count), "", nil
 		}
 		return values, "", nil
+	case ioProjectionLeadershipWins:
+		if cadence.LeadershipUnavailable != "" {
+			return nil, cadence.LeadershipUnavailable, nil
+		}
+		if cadence.LeadershipSource != "reference_forge_decisions" &&
+			cadence.LeadershipSource != "native_forge_decisions" {
+			return nil, "accepted-slot leadership source was not recorded", nil
+		}
+		values := make([]*big.Rat, 0, len(cadence.Slots))
+		for _, slot := range cadence.Slots {
+			values = append(
+				values,
+				new(big.Rat).SetUint64(slot.LeadershipWins),
+			)
+		}
+		return values, "", nil
+	case ioProjectionLeadershipStarts:
+		if cadence.LeadershipStartsUnavailable != "" {
+			return nil, cadence.LeadershipStartsUnavailable, nil
+		}
+		if cadence.LeadershipStartsSource != "reference_forge_attempts" &&
+			cadence.LeadershipStartsSource != "native_forge_attempts" {
+			return nil,
+				"accepted-slot leadership-loop start source was not recorded",
+				nil
+		}
+		values := make([]*big.Rat, 0, len(cadence.Slots))
+		for _, slot := range cadence.Slots {
+			values = append(
+				values,
+				new(big.Rat).SetUint64(slot.LeadershipStarts),
+			)
+		}
+		return values, "", nil
+	case ioProjectionReferenceSlot:
+		return ioProjectionReferenceSlotValues(cadence, spec)
+	case ioProjectionMajorGCLiveDuring:
+		return ioProjectionMajorGCLiveValues(cadence, true)
+	case ioProjectionMajorGCLiveOutside:
+		return ioProjectionMajorGCLiveValues(cadence, false)
 	case ioProjectionHighCPUAll:
 		return words(highCPU.SpanSlotCounts), "", nil
 	case ioProjectionHighCPUEpoch:
@@ -1264,6 +1643,8 @@ func ioProjectionMetric(
 		}
 		if len(values) == 0 &&
 			(spec.sourceKind == ioProjectionSnapshotDuration ||
+				spec.sourceKind == ioProjectionMajorGCLiveDuring ||
+				spec.sourceKind == ioProjectionMajorGCLiveOutside ||
 				spec.sourceKind >= ioProjectionHighCPUAll &&
 					spec.sourceKind <= ioProjectionHighCPUSnapshot) {
 			continue
@@ -1277,6 +1658,10 @@ func ioProjectionMetric(
 	if len(inputs) == 0 {
 		if spec.sourceKind == ioProjectionSnapshotDuration {
 			return IOReportCDF{}, "no measured node has an IO snapshot-duration population", nil
+		}
+		if spec.sourceKind == ioProjectionMajorGCLiveDuring ||
+			spec.sourceKind == ioProjectionMajorGCLiveOutside {
+			return IOReportCDF{}, "no measured node has the selected sampled major-GC Live population", nil
 		}
 		return IOReportCDF{}, "no measured node has an IO high-CPU span population", nil
 	}

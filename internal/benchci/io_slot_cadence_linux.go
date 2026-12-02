@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 )
@@ -65,17 +67,29 @@ type IOSlotCadenceSlot struct {
 	SelectedFragmentDensity  *IOSlotLedgerDensity      `json:"selected_fragment_density"`
 	LedgerDensityUnavailable string                    `json:"ledger_density_unavailable"`
 	Snapshot                 *IOSlotSnapshotCompletion `json:"snapshot"`
+	IOSnapshotRelation       string                    `json:"io_snapshot_relation"`
+	IOSnapshotCompletions    []uint64                  `json:"io_snapshot_completions"`
+	LeadershipWins           uint64                    `json:"leadership_wins"`
+	LeadershipStarts         uint64                    `json:"leadership_starts"`
+	ReferenceSlotStats       *IOReferenceSlotStats     `json:"reference_slot_stats"`
 }
 
 // IOSlotCadenceAnalysis projects only IO-compatible cadence onto the integrated
 // accepted slot population. Native process, runtime, mempool and ledger
 // distributions retain their existing names and populations.
 type IOSlotCadenceAnalysis struct {
-	SourceRevision      string              `json:"source_revision"`
-	Slots               []IOSlotCadenceSlot `json:"slots"`
-	ResourceCDFs        []IOResourceCDF     `json:"resource_cdfs"`
-	SnapshotSource      string              `json:"snapshot_source"`
-	SnapshotUnavailable string              `json:"snapshot_unavailable"`
+	SourceRevision              string              `json:"source_revision"`
+	Slots                       []IOSlotCadenceSlot `json:"slots"`
+	ResourceCDFs                []IOResourceCDF     `json:"resource_cdfs"`
+	SnapshotSource              string              `json:"snapshot_source"`
+	SnapshotUnavailable         string              `json:"snapshot_unavailable"`
+	MajorGCLiveUnavailable      string              `json:"major_gc_live_unavailable"`
+	LeadershipSource            string              `json:"leadership_source"`
+	LeadershipUnavailable       string              `json:"leadership_unavailable"`
+	LeadershipStartsSource      string              `json:"leadership_starts_source"`
+	LeadershipStartsUnavailable string              `json:"leadership_starts_unavailable"`
+	ReferenceSlotSource         string              `json:"reference_slot_source"`
+	ReferenceSlotUnavailable    string              `json:"reference_slot_unavailable"`
 }
 
 type ioSlotCPUEvent struct {
@@ -136,6 +150,248 @@ func ioAcceptedCadenceSlots(
 		})
 	}
 	return result, nil
+}
+
+func ioSlotLeadershipWins(
+	node NodeResources,
+	slots []IOSlotCadenceSlot,
+) (string, string, error) {
+	accepted := make(map[uint64]*IOSlotCadenceSlot, len(slots))
+	for i := range slots {
+		slot := &slots[i]
+		if _, exists := accepted[slot.Slot]; exists {
+			return "", "", errors.New(
+				"IO leadership population repeats an accepted slot",
+			)
+		}
+		accepted[slot.Slot] = slot
+	}
+	if node.Forge != nil && node.ReferenceForge != nil {
+		return "", "", errors.New(
+			"IO leadership population mixes native and reference evidence",
+		)
+	}
+	add := func(slot uint64) error {
+		acceptedSlot := accepted[slot]
+		if acceptedSlot == nil {
+			return nil
+		}
+		if acceptedSlot.LeadershipWins == math.MaxUint64 {
+			return errors.New("IO leadership win count overflows uint64")
+		}
+		acceptedSlot.LeadershipWins++
+		return nil
+	}
+	switch node.Implementation {
+	case "reference":
+		if node.ReferenceForge == nil {
+			return "", "reference forge decisions were not recorded", nil
+		}
+		for _, attempt := range node.ReferenceForge.Attempts {
+			if attempt.Source != node.Name || attempt.Generation == 0 ||
+				attempt.Thread == "" || attempt.Ordinal == 0 {
+				return "", "", errors.New(
+					"IO leadership population crosses reference source identity",
+				)
+			}
+			for _, observation := range attempt.Observations {
+				if observation.Source != attempt.Source ||
+					observation.Generation != attempt.Generation {
+					return "", "", errors.New(
+						"IO leadership verdict crosses reference source lifetime",
+					)
+				}
+				if observation.Namespace == "Forge.Loop.NodeIsLeader" {
+					if err := add(attempt.Slot); err != nil {
+						return "", "", err
+					}
+				}
+			}
+		}
+		return "reference_forge_decisions", "", nil
+	case "dingo":
+		if node.Forge == nil {
+			return "", "native forge decisions were not recorded", nil
+		}
+		for _, attempt := range node.Forge.Attempts {
+			if attempt.Observation.Source != node.Name ||
+				attempt.Observation.Sequence == 0 {
+				return "", "", errors.New(
+					"IO leadership population crosses native source identity",
+				)
+			}
+			if !attempt.Leader {
+				continue
+			}
+			if !attempt.LeaderChecked || attempt.Slot == nil {
+				return "", "", errors.New(
+					"IO native leadership win lacks its checked slot",
+				)
+			}
+			if err := add(*attempt.Slot); err != nil {
+				return "", "", err
+			}
+		}
+		return "native_forge_decisions", "", nil
+	default:
+		return "", "", errors.New(
+			"IO leadership population has an unknown implementation",
+		)
+	}
+}
+
+func ioSlotLeadershipStarts(
+	node NodeResources,
+	slots []IOSlotCadenceSlot,
+) (string, string, error) {
+	accepted := make(map[uint64]*IOSlotCadenceSlot, len(slots))
+	for i := range slots {
+		slot := &slots[i]
+		if _, exists := accepted[slot.Slot]; exists {
+			return "", "", errors.New(
+				"IO leadership-start population repeats an accepted slot",
+			)
+		}
+		accepted[slot.Slot] = slot
+	}
+	if node.Forge != nil && node.ReferenceForge != nil {
+		return "", "", errors.New(
+			"IO leadership-start population mixes native and reference evidence",
+		)
+	}
+	add := func(slot uint64) error {
+		acceptedSlot := accepted[slot]
+		if acceptedSlot == nil {
+			return nil
+		}
+		if acceptedSlot.LeadershipStarts == math.MaxUint64 {
+			return errors.New("IO leadership-start count overflows uint64")
+		}
+		acceptedSlot.LeadershipStarts++
+		return nil
+	}
+	switch node.Implementation {
+	case "reference":
+		if node.ReferenceForge == nil {
+			return "", "reference leadership-loop starts were not recorded", nil
+		}
+		if len(node.Reference) == 0 {
+			return "", "complete raw reference leadership-loop starts were not recorded", nil
+		}
+		type startIdentity struct {
+			source     string
+			generation uint64
+			thread     string
+			sequence   uint64
+			slot       uint64
+		}
+		rawStarts := make(map[startIdentity]bool)
+		for _, observation := range node.Reference {
+			if observation.Namespace != "Forge.Loop.StartLeadershipCheck" {
+				continue
+			}
+			slot, err := ioReferenceObservationSlot(observation)
+			identity := startIdentity{
+				observation.Source,
+				observation.Generation,
+				observation.Thread,
+				observation.Sequence,
+				slot,
+			}
+			if err != nil || identity.source != node.Name ||
+				identity.generation == 0 || identity.thread == "" ||
+				identity.sequence == 0 {
+				return "", "", errors.New(
+					"raw reference leadership-loop starts cross source identity",
+				)
+			}
+			if rawStarts[identity] {
+				return "", "", errors.New(
+					"IO leadership-start population does not reconcile the complete raw reference starts",
+				)
+			}
+			rawStarts[identity] = true
+		}
+		identities := make(map[string]bool, len(node.ReferenceForge.Attempts))
+		lastSequence := make(map[uint64]uint64)
+		for _, attempt := range node.ReferenceForge.Attempts {
+			first := ReferenceObservation{}
+			if len(attempt.Observations) != 0 {
+				first = attempt.Observations[0]
+			}
+			observedSlot, slotErr := ioReferenceObservationSlot(first)
+			identity := fmt.Sprintf(
+				"%s/%d/%s/%d",
+				attempt.Source,
+				attempt.Generation,
+				attempt.Thread,
+				attempt.Ordinal,
+			)
+			rawIdentity := startIdentity{
+				first.Source,
+				first.Generation,
+				first.Thread,
+				first.Sequence,
+				observedSlot,
+			}
+			if attempt.Source != node.Name || attempt.Generation == 0 ||
+				attempt.Thread == "" || attempt.Ordinal == 0 ||
+				len(attempt.Observations) == 0 ||
+				first.Namespace != "Forge.Loop.StartLeadershipCheck" ||
+				first.Source != attempt.Source ||
+				first.Generation != attempt.Generation ||
+				first.Thread != attempt.Thread || first.Sequence == 0 ||
+				first.Sequence <= lastSequence[attempt.Generation] || slotErr != nil ||
+				observedSlot != attempt.Slot || identities[identity] ||
+				!rawStarts[rawIdentity] {
+				return "", "", errors.New(
+					"IO leadership-start population does not reconcile the complete raw reference starts",
+				)
+			}
+			identities[identity] = true
+			lastSequence[attempt.Generation] = first.Sequence
+			delete(rawStarts, rawIdentity)
+			if err := add(attempt.Slot); err != nil {
+				return "", "", err
+			}
+		}
+		if len(rawStarts) != 0 {
+			return "", "", errors.New(
+				"IO leadership-start population does not reconcile the complete raw reference starts",
+			)
+		}
+		return "reference_forge_attempts", "", nil
+	case "dingo":
+		if node.Forge == nil {
+			return "", "native forge attempt entries were not recorded", nil
+		}
+		identities := make(map[string]bool, len(node.Forge.Attempts))
+		var previousSequence uint64
+		for _, attempt := range node.Forge.Attempts {
+			if attempt.Observation.Source != node.Name ||
+				attempt.Observation.Sequence == 0 ||
+				attempt.Observation.Sequence <= previousSequence ||
+				attempt.Observation.Name != "block.forge.attempt" ||
+				attempt.ID == "" || identities[attempt.ID] {
+				return "", "", errors.New(
+					"IO leadership-start population crosses native source identity",
+				)
+			}
+			identities[attempt.ID] = true
+			previousSequence = attempt.Observation.Sequence
+			if attempt.Slot == nil {
+				continue
+			}
+			if err := add(*attempt.Slot); err != nil {
+				return "", "", err
+			}
+		}
+		return "native_forge_attempts", "", nil
+	default:
+		return "", "", errors.New(
+			"IO leadership-start population has an unknown implementation",
+		)
+	}
 }
 
 func ioReferenceCPUEventsQualified(
@@ -404,6 +660,129 @@ func ioNativeDensityEvents(
 	return result, nil
 }
 
+type ioSnapshotAnalysisWindow struct {
+	sequence      uint64
+	startEarliest time.Time
+	startLatest   time.Time
+	endEarliest   time.Time
+	endLatest     time.Time
+}
+
+var errIOSnapshotAnalysisUnqualified = errors.New(
+	"IO snapshot analysis lacks qualified UTC window bounds",
+)
+
+func ioSnapshotAnalysisWindows(
+	slots []IOSlotCadenceSlot,
+	snapshots []ReferenceSnapshot,
+) ([]ioSnapshotAnalysisWindow, error) {
+	bySequence := make(map[uint64]ReferenceSnapshot, len(snapshots))
+	for _, snapshot := range snapshots {
+		sequence := snapshot.Observation.Sequence
+		if sequence == 0 {
+			return nil, errors.New(
+				"IO snapshot analysis lacks a source sequence",
+			)
+		}
+		if _, exists := bySequence[sequence]; exists {
+			return nil, errors.New(
+				"IO snapshot analysis has duplicate source sequences",
+			)
+		}
+		bySequence[sequence] = snapshot
+	}
+	result := make([]ioSnapshotAnalysisWindow, 0)
+	for _, slot := range slots {
+		if slot.Snapshot == nil {
+			continue
+		}
+		snapshot, ok := bySequence[slot.Snapshot.SourceSequence]
+		if !ok || !snapshot.Completed ||
+			snapshot.DurationLowerNS < 0 ||
+			snapshot.DurationUpperNS < snapshot.DurationLowerNS {
+			return nil, errors.New(
+				"IO snapshot analysis lacks its final completed write",
+			)
+		}
+		if snapshot.Start == nil || snapshot.End == nil {
+			return nil, fmt.Errorf(
+				"%w for completion %d",
+				errIOSnapshotAnalysisUnqualified,
+				snapshot.Observation.Sequence,
+			)
+		}
+		if snapshot.Start.Earliest.IsZero() ||
+			snapshot.Start.Latest.Before(snapshot.Start.Earliest) ||
+			snapshot.End.Earliest.IsZero() ||
+			snapshot.End.Latest.Before(snapshot.End.Earliest) {
+			return nil, errors.New(
+				"IO snapshot analysis has invalid qualified UTC bounds",
+			)
+		}
+		result = append(result, ioSnapshotAnalysisWindow{
+			sequence:      snapshot.Observation.Sequence,
+			startEarliest: snapshot.Start.Earliest,
+			startLatest:   snapshot.Start.Latest,
+			endEarliest: snapshot.End.Earliest.Add(
+				ioSnapshotAnalysisExtension,
+			),
+			endLatest: snapshot.End.Latest.Add(
+				ioSnapshotAnalysisExtension,
+			),
+		})
+	}
+	return result, nil
+}
+
+func classifyIOSnapshotSlots(
+	slots []IOSlotCadenceSlot,
+	snapshots []ReferenceSnapshot,
+	schedule SlotClockSchedule,
+) error {
+	windows, err := ioSnapshotAnalysisWindows(slots, snapshots)
+	if err != nil {
+		return err
+	}
+	for i := range slots {
+		slot := &slots[i]
+		start, err := schedule.SlotStart(slot.Slot)
+		if err != nil {
+			return err
+		}
+		length, err := ioSlotLength(schedule, slot.Slot)
+		if err != nil {
+			return err
+		}
+		if length > math.MaxInt64 {
+			return errors.New(
+				"IO snapshot analysis slot length exceeds duration range",
+			)
+		}
+		endEarliest := start.Earliest.Add(time.Duration(length))
+		endLatest := start.Latest.Add(time.Duration(length))
+		slot.IOSnapshotRelation = "outside"
+		for _, window := range windows {
+			possible := endLatest.After(window.startEarliest) &&
+				start.Earliest.Before(window.endLatest)
+			if !possible {
+				continue
+			}
+			slot.IOSnapshotCompletions = append(
+				slot.IOSnapshotCompletions,
+				window.sequence,
+			)
+			definite := endEarliest.After(window.startLatest) &&
+				start.Latest.Before(window.endEarliest)
+			if definite {
+				slot.IOSnapshotRelation = "during"
+			} else if slot.IOSnapshotRelation != "during" {
+				slot.IOSnapshotRelation = "boundary"
+			}
+		}
+	}
+	return nil
+}
+
 func ReduceIOSlotCadence(
 	node NodeResources,
 	filtered IOSlotFilterResult,
@@ -419,6 +798,14 @@ func ReduceIOSlotCadence(
 		SourceRevision: experiment.IOProfileSourceRevision,
 		Slots:          slots,
 	}
+	result.LeadershipSource, result.LeadershipUnavailable, err = ioSlotLeadershipWins(node, result.Slots)
+	if err != nil {
+		return nil, err
+	}
+	result.LeadershipStartsSource, result.LeadershipStartsUnavailable, err = ioSlotLeadershipStarts(node, result.Slots)
+	if err != nil {
+		return nil, err
+	}
 	for _, slot := range slots {
 		if _, err := ioSlotLength(schedule, slot.Slot); err != nil {
 			return nil, err
@@ -431,6 +818,10 @@ func ReduceIOSlotCadence(
 	var snapshotEvents []ioSlotSnapshotEvent
 	switch node.Implementation {
 	case "reference":
+		result.ReferenceSlotSource, result.ReferenceSlotUnavailable, err = ioReferenceSlotStats(node, result.Slots, schedule)
+		if err != nil {
+			return nil, err
+		}
 		resourceEvents, err = ioReferenceResourceEvents(
 			node, schedule, model, window,
 		)
@@ -455,11 +846,13 @@ func ReduceIOSlotCadence(
 		}
 		result.SnapshotSource = "reference_closed_files"
 	case "dingo":
+		result.ReferenceSlotUnavailable = "pinned locli leadership-loop slot-start and sequential slot boundaries plus carried block-gap state are unavailable for Dingo; the broader native attempt entry, native forge spans, and precomputation remain separate"
 		densityEvents, err = ioNativeDensityEvents(node, schedule)
 		if err != nil {
 			return nil, err
 		}
 		result.SnapshotUnavailable = "Dingo durable snapshot completions retain native semantics"
+		result.MajorGCLiveUnavailable = "pinned locli sampled GHC Live after major GC is unavailable for the Go runtime; Go runtime diagnostics remain separate"
 	default:
 		return nil, errors.New("IO slot cadence has an unknown implementation")
 	}
@@ -527,9 +920,7 @@ func ReduceIOSlotCadence(
 			}
 			slot.LedgerDensityUnavailable = "reference LedgerMetrics omits selected-fragment window endpoints"
 		} else {
-			slot.ResourceValues = unavailableIOResourceValues(
-				"Dingo process resources retain native counter-interval cadence",
-			)
+			slot.ResourceValues = unavailableIODingoResourceValues()
 			slot.ResourceUnavailable = "Dingo process resources retain native counter-interval cadence"
 			slot.MempoolUnavailable = "Dingo mempool observations retain atomic acquisition cadence"
 			if density == nil {
@@ -539,6 +930,22 @@ func ReduceIOSlotCadence(
 			} else {
 				copy := *density.density
 				slot.SelectedFragmentDensity = &copy
+			}
+		}
+	}
+	if node.Implementation == "reference" {
+		err := classifyIOSnapshotSlots(
+			result.Slots,
+			node.ReferenceSnapshots,
+			schedule,
+		)
+		if err != nil {
+			if !errors.Is(err, errIOSnapshotAnalysisUnqualified) {
+				return nil, err
+			}
+			result.MajorGCLiveUnavailable = err.Error()
+			for i := range result.Slots {
+				result.Slots[i].IOSnapshotRelation = "unqualified"
 			}
 		}
 	}
