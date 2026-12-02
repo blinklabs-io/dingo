@@ -428,6 +428,30 @@ func TestAggregatorRegistrationValidation(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, code)
 }
 
+func TestAggregatorRefusesOversizedRequestBodies(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, ProtocolParameters{K: 40, M: 40, PhiF: 0.5})
+	code, body := f.post("/register-signer", registerSignerRequest{
+		Epoch:           f.epoch,
+		PartyID:         "pool1",
+		VerificationKey: strings.Repeat("00", registerSignerBodyLimit),
+		Stake:           1,
+	})
+	require.Equal(t, http.StatusRequestEntityTooLarge, code, body)
+	code, body = f.post("/register-signatures", registerSignatureRequest{
+		PartyID:       "pool1",
+		SignedMessage: strings.Repeat("0", 64),
+		// A signature carrying every index of the configured lottery, plus
+		// the JSON framing allowance, fits; this is twice that, yet far below
+		// what the largest possible lottery would need.
+		Signature: strings.Repeat(
+			"00",
+			int(stmSingleSignatureFixedBytes+8*f.params.M)+jsonFramingBytes,
+		),
+	})
+	require.Equal(t, http.StatusRequestEntityTooLarge, code, body)
+}
+
 func TestAggregatorOperatorCanUpdateRegistration(t *testing.T) {
 	t.Parallel()
 	f := newAggregatorFixture(t, lotteryParams)
