@@ -279,6 +279,7 @@ ORDER BY name`)
 	require.Equal(t, []string{
 		"backfill_checkpoint",
 		"datum",
+		"datum_occurrence",
 		"node_settings",
 		"node_settings_gate",
 		"schema_migrations",
