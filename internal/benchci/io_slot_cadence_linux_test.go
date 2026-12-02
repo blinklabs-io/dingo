@@ -53,6 +53,172 @@ func ioCadenceResource(
 	}
 }
 
+func ioCadenceCompleteResource(
+	sequence uint64,
+	at time.Time,
+	values map[string]uint64,
+) ReferenceObservation {
+	fields := make(map[string]json.RawMessage, len(values)+1)
+	fields["CentiCpu"] = json.RawMessage("0")
+	for name, value := range values {
+		fields[name] = json.RawMessage(fmtUint(value))
+	}
+	return ReferenceObservation{
+		Source: "reference", Generation: 1, Sequence: sequence,
+		Namespace: "Resources", UTC: at, Fields: fields,
+	}
+}
+
+func ioResourceValue(
+	t *testing.T,
+	slot IOSlotCadenceSlot,
+	field string,
+) IOResourceValue {
+	t.Helper()
+	for _, value := range slot.ResourceValues {
+		if value.Field == field {
+			return value
+		}
+	}
+	require.FailNow(t, "missing IO resource value", field)
+	return IOResourceValue{}
+}
+
+func ioResourceCDF(
+	t *testing.T,
+	result *IOSlotCadenceAnalysis,
+	field string,
+) IOResourceCDF {
+	t.Helper()
+	for _, cdf := range result.ResourceCDFs {
+		if cdf.Field == field {
+			return cdf
+		}
+	}
+	require.FailNow(t, "missing IO resource CDF", field)
+	return IOResourceCDF{}
+}
+
+func TestIOSlotCadenceMatchesPinnedNonCPUResourceAccumulators(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first := ioCadenceCompleteResource(
+		1,
+		base.Add(time.Second),
+		map[string]uint64{
+			"GcsMajor": 4, "GcsMinor": 7,
+			"RSS": 5 * 1_048_576, "Heap": 6 * 1_048_576,
+			"Live": 2 * 1_048_576, "Alloc": 10 * 1_048_576,
+			"CentiBlkIO": 100,
+			"NetRd":      1024, "NetWr": 2048,
+			"FsRd": 3072, "FsWr": 4096, "Threads": 4,
+		},
+	)
+	second := ioCadenceCompleteResource(
+		2,
+		base.Add(2*time.Second),
+		map[string]uint64{
+			"GcsMajor": 6, "GcsMinor": 10,
+			"RSS": 7 * 1_048_576, "Heap": 8 * 1_048_576,
+			"Live": 3 * 1_048_576, "Alloc": 13 * 1_048_576,
+			"CentiBlkIO": 125,
+			"NetRd":      3072,
+			// NetWr is intentionally absent: absence must not become zero.
+			"FsRd": 5120, "FsWr": 7168, "Threads": 5,
+		},
+	)
+	model, window := ioProjectionHostClock(t, base)
+	result, err := ReduceIOSlotCadence(
+		NodeResources{
+			Name: "reference", Implementation: "reference",
+			ReferenceRuntime: []ReferenceRuntimeDiagnostics{
+				{Observation: first}, {Observation: second},
+			},
+		},
+		ioCadenceAccepted(1, 2, 3),
+		ioProjectionSchedule(base),
+		&model,
+		&window,
+	)
+	require.NoError(t, err)
+	require.Len(t, result.ResourceCDFs, 12)
+
+	require.Equal(t, "0", *ioResourceValue(t, result.Slots[0], "rAlloc").Lower)
+	require.Equal(t, "3", *ioResourceValue(t, result.Slots[1], "rAlloc").Lower)
+	gapAlloc := ioResourceValue(t, result.Slots[2], "rAlloc")
+	require.True(t, gapAlloc.Gap)
+	require.Equal(t, "0", *gapAlloc.Lower)
+	require.Equal(t, "7", *ioResourceValue(t, result.Slots[2], "rRSS").Lower)
+	require.Equal(
+		t,
+		"5",
+		*ioResourceValue(t, result.Slots[2], "rThreads").Lower,
+	)
+	require.Equal(
+		t,
+		"25",
+		*ioResourceValue(t, result.Slots[1], "rCentiBlkIO").Lower,
+	)
+	require.Equal(
+		t,
+		"25",
+		*ioResourceValue(t, result.Slots[2], "rCentiBlkIO").Lower,
+	)
+	require.Equal(
+		t,
+		"2",
+		*ioResourceValue(t, result.Slots[1], "rGcsMajor").Lower,
+	)
+	require.Equal(
+		t,
+		"0",
+		*ioResourceValue(t, result.Slots[2], "rGcsMajor").Lower,
+	)
+
+	allocation := ioResourceCDF(t, result, "rAlloc")
+	require.Len(t, allocation.Samples, 3)
+	require.Len(t, allocation.Centiles, len(ioStandardCentiles()))
+	require.EqualValues(t, 3, allocation.Centiles[0].MinimumPopulation)
+	require.Equal(t, "0", *allocation.Centiles[0].Lower)
+	require.Equal(
+		t,
+		"3",
+		*allocation.Centiles[len(allocation.Centiles)-1].Upper,
+	)
+
+	missing := ioResourceCDF(t, result, "rNetWr")
+	require.Nil(t, missing.Samples[1].Lower)
+	require.Contains(t, missing.Samples[1].Unavailable, "absent")
+	require.True(t, missing.Samples[2].Context["gap"] == "true")
+	require.Len(t, missing.Centiles[0].Unbounded, 2)
+}
+
+func TestIOSlotCadenceRejectsDecreasingNonCPUResourceCounter(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first := ioCadenceCompleteResource(
+		1, base.Add(time.Second),
+		map[string]uint64{"Alloc": 2, "RSS": 1, "Threads": 1},
+	)
+	second := ioCadenceCompleteResource(
+		2, base.Add(2*time.Second),
+		map[string]uint64{"Alloc": 1, "RSS": 1, "Threads": 1},
+	)
+	_, err := ReduceIOSlotCadence(
+		NodeResources{
+			Name: "reference", Implementation: "reference",
+			ReferenceRuntime: []ReferenceRuntimeDiagnostics{
+				{Observation: first}, {Observation: second},
+			},
+		},
+		ioCadenceAccepted(1, 2),
+		ioProjectionSchedule(base),
+		nil,
+		nil,
+	)
+	require.ErrorContains(t, err, "cumulative counter decreased")
+}
+
 func ioCadenceMempool(
 	sequence uint64,
 	namespace string,
@@ -202,6 +368,12 @@ func TestIOSlotCadenceRetainsSamePublicationDensityWindow(t *testing.T) {
 		result.Slots[0].ResourceUnavailable,
 		"native counter-interval",
 	)
+	require.Len(t, result.Slots[0].ResourceValues, 12)
+	for _, value := range result.Slots[0].ResourceValues {
+		require.Nil(t, value.Lower)
+		require.Contains(t, value.Unavailable, "native counter-interval")
+	}
+	require.Len(t, result.ResourceCDFs, 12)
 	require.Contains(
 		t,
 		result.Slots[0].MempoolUnavailable,

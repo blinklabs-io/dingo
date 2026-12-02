@@ -48,6 +48,7 @@ type IOSlotCadenceSlot struct {
 	Slot                     uint64               `json:"slot,string"`
 	ResourceCPU              *IOSampledCPUShare   `json:"resource_cpu"`
 	ResourceUnavailable      string               `json:"resource_unavailable"`
+	ResourceValues           []IOResourceValue    `json:"resource_values"`
 	MempoolTransactions      *uint64              `json:"mempool_transactions"`
 	MempoolSourceSequence    *uint64              `json:"mempool_source_sequence"`
 	MempoolUnavailable       string               `json:"mempool_unavailable"`
@@ -61,6 +62,7 @@ type IOSlotCadenceSlot struct {
 type IOSlotCadenceAnalysis struct {
 	SourceRevision string              `json:"source_revision"`
 	Slots          []IOSlotCadenceSlot `json:"slots"`
+	ResourceCDFs   []IOResourceCDF     `json:"resource_cdfs"`
 }
 
 type ioSlotCPUEvent struct {
@@ -316,10 +318,17 @@ func ReduceIOSlotCadence(
 		}
 	}
 	var cpuEvents []ioSlotCPUEvent
+	var resourceEvents []ioSlotResourceEvent
 	var mempoolEvents []ioSlotMempoolEvent
 	var densityEvents []ioSlotDensityEvent
 	switch node.Implementation {
 	case "reference":
+		resourceEvents, err = ioReferenceResourceEvents(
+			node, schedule, model, window,
+		)
+		if err != nil {
+			return nil, err
+		}
 		if model != nil && window != nil {
 			cpuEvents, err = ioReferenceCPUEventsQualified(
 				node, schedule, *model, *window,
@@ -342,14 +351,21 @@ func ReduceIOSlotCadence(
 	}
 
 	var cpu *IOSampledCPUShare
+	var resources *ioSlotResourceEvent
 	var mempool *ioSlotMempoolEvent
 	var density *ioSlotDensityEvent
-	cpuIndex, mempoolIndex, densityIndex := 0, 0, 0
+	cpuIndex, resourceIndex, mempoolIndex, densityIndex := 0, 0, 0, 0
 	for i := range result.Slots {
 		slot := &result.Slots[i]
 		for cpuIndex < len(cpuEvents) && cpuEvents[cpuIndex].slot <= slot.Slot {
 			cpu = cpuEvents[cpuIndex].sample
 			cpuIndex++
+		}
+		for resourceIndex < len(resourceEvents) &&
+			resourceEvents[resourceIndex].slot <= slot.Slot {
+			event := resourceEvents[resourceIndex]
+			resources = &event
+			resourceIndex++
 		}
 		for mempoolIndex < len(mempoolEvents) &&
 			mempoolEvents[mempoolIndex].slot <= slot.Slot {
@@ -364,6 +380,7 @@ func ReduceIOSlotCadence(
 			densityIndex++
 		}
 		if node.Implementation == "reference" {
+			slot.ResourceValues = ioResourceValuesAtSlot(resources, slot.Slot)
 			if model == nil || window == nil {
 				slot.ResourceUnavailable = "qualified paired-host clock coverage was not recorded"
 			} else if cpu == nil {
@@ -381,6 +398,9 @@ func ReduceIOSlotCadence(
 			}
 			slot.LedgerDensityUnavailable = "reference LedgerMetrics omits selected-fragment window endpoints"
 		} else {
+			slot.ResourceValues = unavailableIOResourceValues(
+				"Dingo process resources retain native counter-interval cadence",
+			)
 			slot.ResourceUnavailable = "Dingo process resources retain native counter-interval cadence"
 			slot.MempoolUnavailable = "Dingo mempool observations retain atomic acquisition cadence"
 			if density == nil {
@@ -392,6 +412,10 @@ func ReduceIOSlotCadence(
 				slot.SelectedFragmentDensity = &copy
 			}
 		}
+	}
+	result.ResourceCDFs, err = buildIOResourceCDFs(result.Slots)
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }
