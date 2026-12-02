@@ -97,6 +97,10 @@ type transactionBatchAccumulator struct {
 	// offsets names the CBOR entries of the transaction being applied; see
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
+	// blockIDs holds the block identity ids resolved in the current SQL
+	// transaction. They share transactionInsert's lifetime: resetStatement,
+	// which every rollback goes through, drops both.
+	blockIDs map[string]int64
 }
 
 type poolOpCertSequenceKey struct {
@@ -455,6 +459,9 @@ type transactionRowOps struct {
 	// written. API storage mode sets it; a staged UTxO overlay does not,
 	// because it writes its outputs' address rows after the application row.
 	refreshAddressOrder bool
+	// blockIDs, when non-nil, remembers the block identities resolved in
+	// the current SQL transaction; see resolveBlockID.
+	blockIDs map[string]int64
 	// skipCreatedPositionRestamp is set under a staged UTxO overlay, which
 	// is admitted only when none of its transactions' outputs is stored, so
 	// there is no stored output to restamp, and which forbids writes to utxo
@@ -514,7 +521,7 @@ func insertTransactionRows(
 	if err != nil {
 		return 0, false, err
 	}
-	blockID, err := resolveBlockID(ops.queryRow, ops.exec, args[1])
+	blockID, err := resolveBlockID(ops.queryRow, ops.exec, args[1], ops.blockIDs)
 	if err != nil {
 		return 0, false, err
 	}
@@ -620,6 +627,7 @@ func (a *transactionBatchAccumulator) insertTransaction(
 			return 0, false, err
 		}
 		a.transactionInsert = stmt
+		a.blockIDs = make(map[string]int64)
 	}
 	dialect := "postgres"
 	switch {
@@ -631,6 +639,7 @@ func (a *transactionBatchAccumulator) insertTransaction(
 	id, isNew, err := insertTransactionRows(dialect, transactionRowOps{
 		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
 		skipCreatedPositionRestamp: a.overlay != nil,
+		blockIDs:                   a.blockIDs,
 		insertIdentity: func(hash any) (sql.Result, error) {
 			a.countInsert()
 			return a.transactionInsert.ExecContext(ctx, hash)
@@ -669,6 +678,7 @@ func (a *transactionBatchAccumulator) resetStatement() {
 		_ = a.transactionInsert.Close()
 		a.transactionInsert = nil
 	}
+	a.blockIDs = nil
 }
 
 // historicalCertificateDeltas is the stake refresh the certificates of a
