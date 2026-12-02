@@ -2117,8 +2117,12 @@ func transactionPoolMetadataResponse(
 		return nil
 	}
 	return &TransactionPoolMetadataResponse{
-		Hash: metadata.Hash,
-		URL:  metadata.URL,
+		Hash:        metadata.Hash,
+		URL:         metadata.URL,
+		Ticker:      metadata.Ticker,
+		Name:        metadata.Name,
+		Description: metadata.Description,
+		Homepage:    metadata.Homepage,
 	}
 }
 
