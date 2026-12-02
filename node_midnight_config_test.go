@@ -15,6 +15,7 @@
 package dingo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/plugin"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -58,6 +60,47 @@ func TestMidnightIndexerEnablement(t *testing.T) {
 	}, MidnightConfig{
 		ServerEnabled: true, Port: 50051,
 	}))
+}
+
+func TestMidnightIndexerConfigChecksCommittedLineage(t *testing.T) {
+	t.Parallel()
+	db := newMidnightConfigDatabase(t, 0)
+	n := &Node{db: db, ctx: t.Context()}
+	resolve := n.midnightIndexerConfig().ResolveCommittedBlock
+	first := models.Block{
+		ID: 1, Slot: 10, Number: 1,
+		Hash: bytes.Repeat([]byte{1}, 32), Cbor: []byte{0x80},
+	}
+	second := models.Block{
+		ID: 2, Slot: 20, Number: 2, PrevHash: first.Hash,
+		Hash: bytes.Repeat([]byte{2}, 32), Cbor: []byte{0x80},
+	}
+	check := func(block models.Block, want bool) {
+		t.Helper()
+		block.Cbor = nil
+		got, err := resolve(block)
+		require.NoError(t, err)
+		require.Equal(t, want, got != nil)
+		if got != nil {
+			require.Equal(t, block.Hash, got.Hash)
+			require.Equal(t, []byte{0x80}, got.Cbor)
+		}
+	}
+	require.NoError(t, db.BlockCreate(first, nil))
+	require.NoError(t, db.BlockCreate(second, nil))
+	check(first, false)
+
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point:       ocommon.NewPoint(second.Slot, second.Hash),
+		BlockNumber: second.Number,
+	}, nil))
+	check(first, true)
+	check(second, true)
+
+	// A point on an abandoned lineage can retain the same slot and index.
+	abandoned := first
+	abandoned.Hash = bytes.Repeat([]byte{3}, 32)
+	check(abandoned, false)
 }
 
 func newMidnightConfigDatabase(t *testing.T, slot uint64) *database.Database {

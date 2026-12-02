@@ -15,7 +15,9 @@
 package dingo
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -24,6 +26,7 @@ import (
 	midnightindexer "github.com/blinklabs-io/dingo/midnight/indexer"
 	"github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // midnightIndexerActive is shared by initial startup and live reconstruction.
@@ -125,6 +128,28 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			}
 			return &block, nil
 		},
+		ResolveCommittedBlock: func(block models.Block) (*models.Block, error) {
+			committed, err := midnightBlockCommitted(n.db, block)
+			if err != nil || !committed {
+				return nil, err
+			}
+			if len(block.Cbor) != 0 {
+				return &block, nil
+			}
+			point := ocommon.NewPoint(block.Slot, block.Hash)
+			full, err := database.BlockByPoint(n.ctx, n.db, point)
+			if errors.Is(err, models.ErrBlockNotFound) {
+				// A rollback may have removed the body after the snapshot.
+				committed, checkErr := midnightBlockCommitted(n.db, block)
+				if checkErr != nil || !committed {
+					return nil, checkErr
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &full, nil
+		},
 		FatalErrorFunc: func(err error) {
 			n.config.logger.Error(
 				"fatal midnight indexer error, initiating shutdown",
@@ -133,4 +158,49 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			n.cancelForFatal(err)
 		},
 	}
+}
+
+func midnightBlockCommitted(
+	db *database.Database,
+	block models.Block,
+) (bool, error) {
+	// Read the durable tip and both canonical identities from one snapshot.
+	// A tip from the old lineage cannot vouch for a replacement at a reused
+	// slot or index.
+	txn := db.BlobTxn(false)
+	defer txn.Rollback() //nolint:errcheck
+	tip, err := db.GetTip(txn)
+	if err != nil {
+		return false, err
+	}
+	if block.ID == 0 || len(tip.Point.Hash) == 0 ||
+		block.Slot > tip.Point.Slot {
+		return false, nil
+	}
+	if block.Slot == tip.Point.Slot && bytes.Equal(block.Hash, tip.Point.Hash) {
+		return true, nil
+	}
+	tipID, err := database.BlockIDByPointMetadataTxn(txn, tip.Point)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if block.ID >= tipID {
+		return false, nil
+	}
+	point, err := db.BlockPointByIndex(tipID, txn)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	if err != nil || point.Slot != tip.Point.Slot ||
+		!bytes.Equal(point.Hash, tip.Point.Hash) {
+		return false, err
+	}
+	point, err = db.BlockPointByIndex(block.ID, txn)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	return point.Slot == block.Slot && bytes.Equal(point.Hash, block.Hash), err
 }

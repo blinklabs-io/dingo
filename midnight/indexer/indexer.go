@@ -111,6 +111,10 @@ type Config struct {
 	// LedgerTipBlock returns the applied tip block, or nil when the ledger is
 	// at origin. It is required to validate a complete registration rebuild.
 	LedgerTipBlock func() (*models.Block, error)
+	// ResolveCommittedBlock returns a full block only when its exact point
+	// belongs to the applied ledger chain. Inputs queued for later may omit
+	// CBOR. When nil, the caller supplies committed blocks with their bodies.
+	ResolveCommittedBlock func(models.Block) (*models.Block, error)
 	// BlockTransactions returns every transaction a stored block represents.
 	// A Leios certifying ranking block carries no transactions of its own; the
 	// ledger applies the endorser block its parent announced, so decoding the
@@ -125,10 +129,8 @@ type Config struct {
 	// transactions live in its closure's endorser block. Nil, or a nil
 	// locator, means the block's own CBOR.
 	BlockPayloads func(context.Context, models.Block) (types.PayloadLocator, error)
-	// closureRetryInterval is how often a block deferred for an unavailable
-	// certified closure is retried when no later event retries it. Zero uses
-	// defaultClosureRetryInterval.
-	closureRetryInterval time.Duration
+	// retryInterval backs up event-driven retries of deferred blocks.
+	retryInterval time.Duration
 	// FatalErrorFunc is called when the indexer encounters an error that
 	// cannot be recovered without risking a checkpoint gap. Node wiring
 	// should cancel the node context so the process exits cleanly.
@@ -266,14 +268,14 @@ type Indexer struct {
 	// checkpointSlot is the slot of the last block fully processed by
 	// backfill or by a live event handler. Persisted via BackfillCheckpoint.
 	checkpointSlot uint64
-	// Event bus subscription identifier returned by Start.
-	subID event.EventSubscriberId
+	subID          event.EventSubscriberId
+	tipSubID       event.EventSubscriberId
 
 	// eventMu serializes live block-event handling with the deferred-block
 	// retry, so events are indexed in the order the ledger published them.
 	eventMu sync.Mutex
-	// deferred holds events, oldest first, behind a block whose certified
-	// endorser-block closure is not available yet. Guarded by eventMu.
+	// deferred holds events, oldest first, behind a block awaiting ledger
+	// commit or a certified endorser-block closure. Guarded by eventMu.
 	deferred []ledger.BlockEvent
 	// deferring is set while deferred is non-empty and logged once per
 	// stall. Guarded by eventMu.
@@ -561,7 +563,7 @@ func (idx *Indexer) loadTrackedUTxOs() error {
 	return nil
 }
 
-// Subscribe registers the EventBus handlers for live block and epoch events.
+// Subscribe registers handlers for chain updates and durable ledger progress.
 // It must be called before LedgerState.Start so that no event is missed.
 // If Backfill is called before Subscribe, no ledger block producer should be
 // running yet.
@@ -571,6 +573,12 @@ func (idx *Indexer) Subscribe() {
 		event.EventQueueSize,
 		idx.handleBlockEvent,
 	)
+	if idx.config.ResolveCommittedBlock != nil {
+		idx.tipSubID = idx.config.EventBus.SubscribeFunc(
+			ledger.TipEventType,
+			func(event.Event) { idx.drainDeferredWithLock() },
+		)
+	}
 }
 
 // Backfill replays all stored blocks from the last checkpoint through the
@@ -1080,8 +1088,15 @@ func (idx *Indexer) backfill() error {
 	return idx.config.BlockIterator(
 		idx.checkpointSlot,
 		endSlot,
-		func(block models.Block) error {
-			txs, err := idx.blockTransactions(block)
+		func(stored models.Block) error {
+			block, err := idx.committedBlock(stored)
+			if err != nil {
+				return fmt.Errorf("check ledger commit: %w", err)
+			}
+			if block == nil {
+				return nil
+			}
+			txs, err := idx.blockTransactions(*block)
 			if err != nil {
 				return fmt.Errorf(
 					"midnight indexer: backfill: decode block slot=%d block=%d: %w",
@@ -1094,7 +1109,7 @@ func (idx *Indexer) backfill() error {
 			if err != nil {
 				return err
 			}
-			if err := idx.processBlock(block, txs, timestampMs); err != nil {
+			if err := idx.processBlock(*block, txs, timestampMs); err != nil {
 				return fmt.Errorf(
 					"midnight indexer: backfill: process block slot=%d block=%d: %w",
 					block.Slot,
@@ -1149,6 +1164,11 @@ func (idx *Indexer) Stop(ctx context.Context) error {
 	err := idx.config.EventBus.UnsubscribeAndWaitContext(
 		ctx, ledger.BlockEventType, idx.subID,
 	)
+	if idx.tipSubID != 0 {
+		err = errors.Join(err, idx.config.EventBus.UnsubscribeAndWaitContext(
+			ctx, ledger.TipEventType, idx.tipSubID,
+		))
+	}
 	// A retry already running on the timer's goroutine can still be writing to
 	// storage; wait it out. It stops after its current event because stopped
 	// is set.
@@ -1196,14 +1216,13 @@ func (idx *Indexer) fatal(err error) {
 	}
 }
 
-// defaultClosureRetryInterval is how often a deferred block is retried when no
+// defaultRetryInterval is how often a deferred block is retried when no
 // later event retries it first.
-const defaultClosureRetryInterval = 2 * time.Second
+const defaultRetryInterval = 2 * time.Second
 
 // handleBlockEvent is the SubscribeFunc callback. Every event joins an ordered
-// queue that is drained head first, so a block whose certified closure is not
-// available yet holds back the events behind it instead of stopping the node;
-// see indexApply.
+// queue drained head first. A block awaiting ledger commit or its certified
+// closure holds back the events behind it.
 func (idx *Indexer) handleBlockEvent(evt event.Event) {
 	blockEvt, ok := evt.Data.(ledger.BlockEvent)
 	if !ok {
@@ -1215,12 +1234,15 @@ func (idx *Indexer) handleBlockEvent(evt event.Event) {
 		return
 	}
 	// A block undone before it was ever indexed leaves nothing to undo, and
-	// waiting for the closure of a block that left the chain would stall the
-	// queue for good.
+	// waiting for a block that left the chain would stall the queue for good.
 	if blockEvt.Action == ledger.BlockActionUndo &&
 		idx.dropDeferredApply(blockEvt.Block.Hash) {
 		idx.drainDeferred()
 		return
+	}
+	if len(idx.deferred) != 0 && blockEvt.Action == ledger.BlockActionApply &&
+		idx.config.ResolveCommittedBlock != nil {
+		blockEvt.Block.Cbor = nil
 	}
 	idx.deferred = append(idx.deferred, blockEvt)
 	idx.drainDeferred()
@@ -1252,8 +1274,8 @@ func (idx *Indexer) dropDeferredApply(hash []byte) bool {
 	return false
 }
 
-// drainDeferred indexes queued events oldest first and stops at a block whose
-// closure is unavailable, scheduling a retry. The caller holds eventMu.
+// drainDeferred indexes queued events oldest first and schedules a retry when
+// the head is blocked. The caller holds eventMu.
 func (idx *Indexer) drainDeferred() {
 	for len(idx.deferred) > 0 {
 		if idx.stopped.Load() || idx.hasFailed() {
@@ -1261,6 +1283,11 @@ func (idx *Indexer) drainDeferred() {
 		}
 		queued := idx.deferred[0]
 		if !idx.indexEvent(queued) {
+			// Startup can announce the entire stored suffix before ledger
+			// replay starts. Keep its points without retaining block bodies.
+			if idx.config.ResolveCommittedBlock != nil {
+				idx.deferred[0].Block.Cbor = nil
+			}
 			idx.scheduleRetry()
 			return
 		}
@@ -1283,9 +1310,9 @@ func (idx *Indexer) scheduleRetry() {
 	if idx.retry != nil || idx.stopped.Load() {
 		return
 	}
-	interval := idx.config.closureRetryInterval
+	interval := idx.config.retryInterval
 	if interval <= 0 {
-		interval = defaultClosureRetryInterval
+		interval = defaultRetryInterval
 	}
 	idx.retry = time.AfterFunc(interval, idx.retryDeferred)
 }
@@ -1294,17 +1321,17 @@ func (idx *Indexer) retryDeferred() {
 	idx.retryMu.Lock()
 	idx.retry = nil
 	idx.retryMu.Unlock()
+	idx.drainDeferredWithLock()
+}
+
+func (idx *Indexer) drainDeferredWithLock() {
 	idx.eventMu.Lock()
 	defer idx.eventMu.Unlock()
-	if idx.stopped.Load() {
-		return
-	}
 	idx.drainDeferred()
 }
 
-// indexEvent indexes one event. It returns false only for an Apply whose
-// certified closure is unavailable, which stays queued; every other outcome,
-// including a fatal error, consumes the event.
+// indexEvent returns false to keep an Apply queued while it awaits commit
+// or its certified closure.
 func (idx *Indexer) indexEvent(blockEvt ledger.BlockEvent) bool {
 	switch blockEvt.Action {
 	case ledger.BlockActionUndo:
@@ -1317,15 +1344,28 @@ func (idx *Indexer) indexEvent(blockEvt ledger.BlockEvent) bool {
 	return true
 }
 
-// indexApply indexes a block applied to the chain. The ledger publishes an
-// Apply before it applies the block, and a certifying Dijkstra block's
-// transactions live in an endorser-block closure it persists only at apply, so
-// the closure can be missing here -- notably for blocks stored before a
-// restart and replayed at startup, before the endorser-block data provider is
-// wired. That is a wait, not a failure: it reports false and the block is
-// retried. Any other error is fatal.
-func (idx *Indexer) indexApply(block models.Block) bool {
-	txs, err := idx.blockTransactions(block)
+func (idx *Indexer) committedBlock(block models.Block) (*models.Block, error) {
+	if idx.config.ResolveCommittedBlock == nil {
+		return &block, nil
+	}
+	return idx.config.ResolveCommittedBlock(block)
+}
+
+// indexApply waits for the ledger commit and any certified endorser-block
+// closure before writing queryable rows.
+func (idx *Indexer) indexApply(admitted models.Block) bool {
+	block, err := idx.committedBlock(admitted)
+	if err != nil {
+		idx.fatal(fmt.Errorf(
+			"midnight indexer: check ledger commit slot=%d block=%d: %w",
+			admitted.Slot, admitted.Number, err,
+		))
+		return true
+	}
+	if block == nil {
+		return false
+	}
+	txs, err := idx.blockTransactions(*block)
 	if err != nil {
 		if errors.Is(err, ledger.ErrCertifiedClosureUnavailable) {
 			if !idx.deferring {
@@ -1355,7 +1395,7 @@ func (idx *Indexer) indexApply(block models.Block) bool {
 	// so that the epoch-snapshot write it can trigger is covered by the
 	// same block-scoped write transaction as every other row this block
 	// produces, instead of committing separately beforehand.
-	if err := idx.processBlock(block, txs, timestampMs); err != nil {
+	if err := idx.processBlock(*block, txs, timestampMs); err != nil {
 		idx.fatal(fmt.Errorf(
 			"midnight indexer: process block slot=%d block=%d: %w",
 			block.Slot, block.Number, err,

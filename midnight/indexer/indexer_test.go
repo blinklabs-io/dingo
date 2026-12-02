@@ -15,6 +15,7 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -33,7 +34,10 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
+	dingoLedger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -140,7 +144,7 @@ func setupTestStore(t *testing.T) *testStore {
 func setupIndexer(t *testing.T, store *testStore) *Indexer {
 	t.Helper()
 	idx, err := New(Config{
-		Metadata:                store,
+		Metadata: store,
 		SlotTimer: timestampFunc(func(slot uint64) (time.Time, error) {
 			return time.UnixMilli(int64(slot)), nil
 		}),
@@ -462,6 +466,71 @@ func TestCNightCreate_HappyPath(t *testing.T) {
 	_, ok := idx.cNightUTxOs[utxoKey{TxHash: txHash, Index: 0}]
 	idx.mu.RUnlock()
 	assert.True(t, ok, "cNIGHT UTxO must be tracked in-memory after create")
+}
+
+func TestCNightIndexWaitsForLedgerCommit(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	idx := setupIndexer(t, store)
+	// Wake the indexer with a ledger tip event, independently of the timer.
+	idx.config.retryInterval = time.Hour
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	idx.config.EventBus = bus
+	t.Cleanup(func() { require.NoError(t, idx.Stop(context.Background())) })
+	rejected := testBlock(1, 100, 0xaa)
+	replacement := testBlock(1, 100, 0xbb)
+	var committedHash []byte
+	idx.config.ResolveCommittedBlock = func(block models.Block) (*models.Block, error) {
+		if !bytes.Equal(block.Hash, committedHash) {
+			return nil, nil
+		}
+		return &block, nil
+	}
+	makeTx := func(block models.Block) lcommon.Transaction {
+		return buildTx(
+			t,
+			hex.EncodeToString(block.Hash),
+			[]lcommon.TransactionInput{buildInput(t, pad32("c0"), 0)},
+			[]lcommon.TransactionOutput{
+				buildCNightOutput(t, testPolicyID, testAssetNameHex, 500),
+			},
+		)
+	}
+	txs := map[byte]lcommon.Transaction{
+		rejected.Hash[0]:    makeTx(rejected),
+		replacement.Hash[0]: makeTx(replacement),
+	}
+	idx.config.BlockTransactions = func(
+		_ context.Context,
+		block models.Block,
+	) ([]lcommon.Transaction, error) {
+		return []lcommon.Transaction{txs[block.Hash[0]]}, nil
+	}
+	idx.Subscribe()
+	send := func(action dingoLedger.BlockAction, block models.Block) {
+		idx.handleBlockEvent(event.Event{Data: dingoLedger.BlockEvent{
+			Action: action, Block: block,
+		}})
+	}
+
+	send(dingoLedger.BlockActionApply, rejected)
+	require.Empty(t, allAssetCreates(t, store))
+	send(dingoLedger.BlockActionUndo, rejected)
+	send(dingoLedger.BlockActionApply, replacement)
+	require.Empty(t, allAssetCreates(t, store))
+
+	committedHash = replacement.Hash
+	require.NoError(t, bus.PublishBlocking(
+		dingoLedger.TipEventType,
+		event.NewEvent(dingoLedger.TipEventType, dingoLedger.TipEvent{}),
+	))
+	dingotestutil.WaitForCondition(t, func() bool {
+		return len(allAssetCreates(t, store)) > 0
+	}, 5*time.Second, "the committed block did not reach the asset index")
+	creates := allAssetCreates(t, store)
+	require.Len(t, creates, 1)
+	require.Equal(t, replacement.Hash, creates[0].TxHash)
 }
 
 // TestCheckedCnightQuantity_Boundary verifies checkedCnightQuantity accepts
