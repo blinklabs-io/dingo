@@ -80,7 +80,6 @@ type Querier interface {
 	DeleteRewardSnapshotsAfterSlot(ctx context.Context, arg DeleteRewardSnapshotsAfterSlotParams) error
 	DeleteRewardStakeInputsAfterSlot(ctx context.Context, arg DeleteRewardStakeInputsAfterSlotParams) error
 	DeleteRewardStakeInputsBeforeEpoch(ctx context.Context, epoch int64) error
-	DeleteRewardStakeInputsForEpoch(ctx context.Context, epoch int64) error
 	DeleteSyncState(ctx context.Context, syncKey string) error
 	DeleteTransactionMetadataLabelsAfterSlot(ctx context.Context, slot sql.NullInt64) error
 	FindMidnightAriadneRollbacksByBlock(ctx context.Context, blockNumber int64) ([]MidnightAriadneRollback, error)
@@ -134,6 +133,7 @@ type Querier interface {
 	GetImportedEpochBlockTotal(ctx context.Context, epoch int64) (int64, error)
 	GetImportedPoolBlockCounts(ctx context.Context, epoch int64) ([]GetImportedPoolBlockCountsRow, error)
 	GetLastBlockNonceInRange(ctx context.Context, arg GetLastBlockNonceInRangeParams) ([]byte, error)
+	GetLatestEpoch(ctx context.Context) (GetLatestEpochRow, error)
 	GetLatestEpochSummary(ctx context.Context) (EpochSummary, error)
 	GetLatestMidnightAriadneParams(ctx context.Context) (MidnightAriadneParam, error)
 	GetLatestMidnightGovernanceDatum(ctx context.Context, arg GetLatestMidnightGovernanceDatumParams) (MidnightGovernanceDatum, error)

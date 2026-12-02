@@ -983,15 +983,6 @@ func (q *Queries) DeleteRewardStakeInputsBeforeEpoch(ctx context.Context, epoch 
 	return err
 }
 
-const deleteRewardStakeInputsForEpoch = `-- name: DeleteRewardStakeInputsForEpoch :exec
-DELETE FROM reward_stake_input WHERE epoch = ?
-`
-
-func (q *Queries) DeleteRewardStakeInputsForEpoch(ctx context.Context, epoch int64) error {
-	_, err := q.db.ExecContext(ctx, deleteRewardStakeInputsForEpoch, epoch)
-	return err
-}
-
 const deleteSyncState = `-- name: DeleteSyncState :exec
 DELETE FROM sync_state
 WHERE sync_key = ?
@@ -2157,6 +2148,46 @@ func (q *Queries) GetLastBlockNonceInRange(ctx context.Context, arg GetLastBlock
 	var nonce []byte
 	err := row.Scan(&nonce)
 	return nonce, err
+}
+
+const getLatestEpoch = `-- name: GetLatestEpoch :one
+SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
+       last_epoch_block_nonce, era_id, slot_length, length_in_slots
+FROM epoch
+WHERE epoch_id IS NOT NULL
+ORDER BY epoch_id DESC
+LIMIT 1
+`
+
+type GetLatestEpochRow struct {
+	ID                  int64
+	EpochID             sql.NullInt64
+	StartSlot           sql.NullInt64
+	Nonce               []byte
+	EvolvingNonce       []byte
+	CandidateNonce      []byte
+	LastEpochBlockNonce []byte
+	EraID               sql.NullInt64
+	SlotLength          sql.NullInt64
+	LengthInSlots       sql.NullInt64
+}
+
+func (q *Queries) GetLatestEpoch(ctx context.Context) (GetLatestEpochRow, error) {
+	row := q.db.QueryRowContext(ctx, getLatestEpoch)
+	var i GetLatestEpochRow
+	err := row.Scan(
+		&i.ID,
+		&i.EpochID,
+		&i.StartSlot,
+		&i.Nonce,
+		&i.EvolvingNonce,
+		&i.CandidateNonce,
+		&i.LastEpochBlockNonce,
+		&i.EraID,
+		&i.SlotLength,
+		&i.LengthInSlots,
+	)
+	return i, err
 }
 
 const getLatestEpochSummary = `-- name: GetLatestEpochSummary :one

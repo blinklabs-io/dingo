@@ -38,7 +38,7 @@ import (
 
 // setupTestDB creates a database.Database backed by temporary Badger and
 // SQLite stores. Cleanup is registered with the test.
-func setupTestDB(t *testing.T) *database.Database {
+func setupTestDB(t testing.TB) *database.Database {
 	t.Helper()
 	tmpDir := t.TempDir()
 

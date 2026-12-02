@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -374,6 +375,34 @@ func (s *Store) Epochs() ([]EpochRow, error) {
 			out = append(out, e)
 			return nil
 		})
+	})
+	return out, err
+}
+
+// LatestEpoch returns the epoch row with the greatest epoch number, nil when
+// the store holds none.
+func (s *Store) LatestEpoch() (*EpochRow, error) {
+	var out *EpochRow
+	err := s.view(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{EpochTag}
+		opts.Reverse = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		it.Seek(epochKey(math.MaxUint64))
+		if !it.Valid() {
+			return nil
+		}
+		v, err := it.Item().ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		e, err := decodeEpoch(it.Item().Key(), v)
+		if err != nil {
+			return err
+		}
+		out = &e
+		return nil
 	})
 	return out, err
 }

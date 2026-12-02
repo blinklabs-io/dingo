@@ -2521,38 +2521,45 @@ func (s *Store) applyTransactionWithdrawals(
 		// unless the caller replays the credits too. A debited replay may reach
 		// an account deregistered since, which keeps its balance row; the
 		// lookup above returns early for a missing account otherwise.
-		if debit {
-			rewardAfter := previous - amount.Uint64()
-			if _, err := s.execCached(ctx, db, updateAccountRewardSQL,
-				strconv.FormatUint(rewardAfter, 10),
-				accountID,
-			); err != nil {
-				return err
-			}
-		}
-		if _, err := s.execCached(ctx, db, insertWithdrawalRewardDeltaSQL,
-			stakeKey.Bytes(),
-			tag,
-			txHash,
-			strconv.FormatUint(amount.Uint64(), 10),
-			strconv.FormatUint(previous, 10),
-			slot,
-		); err != nil {
+		withdrawalRef := models.NewStakeCredentialRef(tag, stakeKey.Bytes())
+		if err := s.trackDRepPower(ctx, db, []models.StakeCredentialRef{withdrawalRef},
+			func(ctx context.Context) error {
+				if debit {
+					rewardAfter := previous - amount.Uint64()
+					if _, err := s.execCached(ctx, db, updateAccountRewardSQL,
+						strconv.FormatUint(rewardAfter, 10),
+						accountID,
+					); err != nil {
+						return err
+					}
+				}
+				if _, err := s.execCached(ctx, db, insertWithdrawalRewardDeltaSQL,
+					stakeKey.Bytes(),
+					tag,
+					txHash,
+					strconv.FormatUint(amount.Uint64(), 10),
+					strconv.FormatUint(previous, 10),
+					slot,
+				); err != nil {
+					return err
+				}
+				if debit {
+					ref := withdrawalRef
+					pending, err := pendingUtxoStakeDelta(
+						ctx, db, txn, batchedAccumulator, ref,
+					)
+					if err != nil {
+						return err
+					}
+					if err := s.refreshRewardLiveStakeAggregateNetOfPending(
+						ctx, db, ref, slot, pending,
+					); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
 			return err
-		}
-		if debit {
-			ref := models.NewStakeCredentialRef(tag, stakeKey.Bytes())
-			pending, err := pendingUtxoStakeDelta(
-				ctx, db, txn, batchedAccumulator, ref,
-			)
-			if err != nil {
-				return err
-			}
-			if err := s.refreshRewardLiveStakeAggregateNetOfPending(
-				ctx, db, ref, slot, pending,
-			); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

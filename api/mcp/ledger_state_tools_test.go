@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -135,6 +136,46 @@ func TestAccountToolReadsTheLedgerState(t *testing.T) {
 	}
 	text = callTool(t, c.session(t, nil), "get_account", missing, true)
 	require.Contains(t, text, "not found")
+}
+
+// A credited reward round leaves its credits unfolded, so get_account reports
+// the stored reward with them added, as the node's other readers do.
+func TestAccountToolAddsUnfoldedRewardCredits(t *testing.T) {
+	t.Parallel()
+	c := newCoreLedger(t)
+	key := bytes.Repeat([]byte{0xab}, 28)
+	require.NoError(t, c.set.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		Accounts: []ledger.AccountChange{{
+			Slot: 40,
+			Account: models.Account{
+				StakingKey: key, Reward: 1000, AddedSlot: 40,
+				CreatedSlot: 30, Active: true,
+			},
+		}},
+	}))
+	ldb := c.ls.LedgerDB()
+	txn := ldb.Begin(t.Context(), true)
+	require.NoError(t, ldb.Run(txn, func(txn ledgerdb.Txn) error {
+		if err := ldb.SaveRewardAccountOutputs(
+			[]*models.RewardAccountOutput{{
+				StakingKey: key, PoolKeyHash: bytes.Repeat([]byte{8}, 28),
+				RewardType: "member", Epoch: 7, Amount: 234,
+				Spendable: true, BoundarySlot: 90,
+			}}, txn,
+		); err != nil {
+			return err
+		}
+		return ldb.AddAppliedRewardCreditRound(
+			models.RewardCreditRound{SnapshotEpoch: 7, BoundarySlot: 90}, txn,
+		)
+	}))
+
+	text := callTool(t, c.session(t, nil), "get_account", map[string]any{
+		"stake_address_or_credential": hex.EncodeToString(key),
+		"credential_type":             "key",
+	}, false)
+	require.Contains(t, text, "| 1234 |")
+	require.NotContains(t, text, "| 1000 |")
 }
 
 // get_pool_performance reads the epochs the ledger keeps on a node without an

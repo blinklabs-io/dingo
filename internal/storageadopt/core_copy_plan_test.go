@@ -54,8 +54,10 @@ func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
 	// is copied in one transaction; a new one is a deliberate addition.
 	require.Equal(t, []string{
 		"account_drep_clear", "account_import_baseline",
-		"account_inactivity_activation", "imported_pool_block_count",
-		"pool_current_event", "reward_seed_failure",
+		"account_inactivity_activation", "drep_pending_credit",
+		"drep_voting_power",
+		"imported_pool_block_count",
+		"pool_current_event", "reward_seed_failure", "reward_stake_dirty",
 		"utxo_collateral_edge", "utxo_reference_edge",
 	}, plan.CopiedWhole)
 }

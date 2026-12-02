@@ -137,10 +137,20 @@ WHERE ` + predicate
 	); err != nil {
 		return fmt.Errorf("record DRep delegator account clears: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `-- name: ClearAccountDrepDelegationsForDrep :exec
+	power := drepPowerFor(db)
+	affected, err := power.accountRefsWhere(ctx, db, predicate, drepTag, drepCredential)
+	if err != nil {
+		return err
+	}
+	if err := power.trackDRepPower(ctx, db, affected, func(ctx context.Context) error {
+		if _, err := db.ExecContext(ctx, `-- name: ClearAccountDrepDelegationsForDrep :exec
 UPDATE account SET drep = NULL, drep_type = 0, added_slot = ?
 WHERE `+predicate, removedSlot, drepTag, drepCredential); err != nil {
-		return fmt.Errorf("clear DRep delegator accounts: %w", err)
+			return fmt.Errorf("clear DRep delegator accounts: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `-- name: RemoveAllDrepDelegatorsForDrep :exec
 UPDATE drep_delegator SET removed_slot = ?

@@ -7762,14 +7762,12 @@ func wireDeferredBoundarySnapshot(ls *LedgerState, mgr *snapshot.Manager) {
 // wireDeferredRewardStakeInputs.
 func epochBoundaryBenchWireDeferred(ls *LedgerState, mgr *snapshot.Manager) {
 	ls.SetEpochBoundaryDeferredStakeInputsHook(
-		func(
-			txn ledgerdb.Txn,
-		) (uint64, uint64, []*models.RewardStakeInput, bool) {
+		func(txn ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 			deferred, ok := mgr.TakeDeferredRewardStakeInputs(txn)
 			if !ok {
-				return 0, 0, nil, false
+				return nil, false
 			}
-			return deferred.Epoch, deferred.BoundarySlot, deferred.Inputs, true
+			return deferred.Write, true
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)

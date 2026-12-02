@@ -24,8 +24,8 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/indexer"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,6 +96,8 @@ func (s *stageOnIndex) IndexBlocks(
 	return s.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
+// rewardsOf totals the accounts' reward balances: the stored balance with the
+// credits of the rounds that are not folded, which is what a reader sees.
 func rewardsOf(
 	t *testing.T,
 	idx *database.Database,
@@ -109,8 +111,11 @@ func rewardsOf(
 			context.Background(), 0, creditKey(i), true, txn,
 		)
 		require.NoError(t, err)
-		total += uint64(account.Reward)
-		if account.Reward == types.Uint64(creditAmount) {
+		pending, err := ledger.PendingRewardCreditIn(idx, txn, 0, creditKey(i))
+		require.NoError(t, err)
+		balance := uint64(account.Reward) + pending
+		total += balance
+		if balance == uint64(creditAmount) {
 			credited++
 		}
 	}
@@ -127,8 +132,10 @@ func unfoldedSpendable(t *testing.T, raw *sql.DB) int {
 	return n
 }
 
-// A boundary credits the rounds pending when it is crossed, in chunks, and a
-// rollback past the round removes the credits again.
+// A boundary registers the rounds pending when it is crossed without writing
+// their credits to the accounts: every credit, past the first claim's chunk, is
+// in its account's balance as an unfolded credit. A rollback past the round
+// removes the credits again.
 func TestDerivedBoundaryCreditsAndRollbackRevertsThem(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -156,7 +163,8 @@ func TestDerivedBoundaryCreditsAndRollbackRevertsThem(t *testing.T) {
 	require.Equal(t, creditAccounts, credited,
 		"every staged credit, past the first claim's chunk, reaches its account")
 	require.Equal(t, uint64(creditAccounts*creditAmount), total)
-	require.Zero(t, unfoldedSpendable(t, raw))
+	require.Equal(t, creditAccounts, unfoldedSpendable(t, raw),
+		"the boundary leaves the credits to whoever reads or withdraws them")
 
 	// Roll back past the round's boundary: its credits leave the accounts.
 	rolledTo := pointAt(t, src, tip.Point.Slot, 3, 10)
@@ -170,9 +178,9 @@ func TestDerivedBoundaryCreditsAndRollbackRevertsThem(t *testing.T) {
 }
 
 // A database whose boundary an earlier build derived holds a round no one
-// folded. The writer credits it when it starts a batch, before a withdrawal in
-// the batch is checked, with no boundary needed.
-func TestWriterCreditsRoundsAnEarlierBuildLeftPending(t *testing.T) {
+// folded. Its credits are in the balances readers see with no boundary
+// needed, and stay unfolded until a withdrawal or compaction writes them.
+func TestWriterKeepsRoundsAnEarlierBuildLeftPendingInBalances(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	consensus := chainStoreTemplate.openEquivalence(t)
@@ -197,7 +205,7 @@ func TestWriterCreditsRoundsAnEarlierBuildLeftPending(t *testing.T) {
 	))
 	require.Equal(t, 3, unfoldedSpendable(t, raw))
 	_, credited := rewardsOf(t, idx, 3)
-	require.Zero(t, credited)
+	require.Equal(t, 3, credited, "the round's credits count before any fold")
 
 	// A writer built from the database alone, as after a restart.
 	store, bf, d = deriveParts(t, idx)
@@ -206,7 +214,7 @@ func TestWriterCreditsRoundsAnEarlierBuildLeftPending(t *testing.T) {
 	).CatchUp(ctx))
 	_, credited = rewardsOf(t, idx, 3)
 	require.Equal(t, 3, credited)
-	require.Zero(t, unfoldedSpendable(t, raw))
+	require.Equal(t, 3, unfoldedSpendable(t, raw))
 }
 
 // The block_nonce rows the tip once came from exist only while the indexer
@@ -228,7 +236,7 @@ func TestDerivedRewardsDoNotNeedBlockNonces(t *testing.T) {
 	var nonces int
 	require.NoError(t, raw.QueryRow(`SELECT COUNT(*) FROM block_nonce`).Scan(&nonces))
 	require.Zero(t, nonces, "the run must have computed no nonces")
-	got := factDump(t, raw)
+	got := factDump(t, idx, raw)
 	want := readGolden(t)
 	for _, table := range []string{
 		"reward_credit_round", "reward_account_output", "reward_pool_output",

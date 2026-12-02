@@ -315,6 +315,24 @@ func (src liveStakeSource) drepPowerOf(
 	drep []byte,
 	expiryEpoch uint64,
 ) (power uint64, delegators int, err error) {
+	if expiryEpoch == 0 {
+		res, ok, err := src.maintainedPowers([]drepQuery{{typ, drep}})
+		if err != nil {
+			return 0, 0, err
+		}
+		if ok && len(res) == 1 {
+			return res[0].power, res[0].delegators, nil
+		}
+	}
+	return src.drepPowerSum(typ, drep, expiryEpoch)
+}
+
+// drepPowerSum is drepPowerOf summed from the accounts.
+func (src liveStakeSource) drepPowerSum(
+	typ uint64,
+	drep []byte,
+	expiryEpoch uint64,
+) (power uint64, delegators int, err error) {
 	refs, err := src.ls.accountsByDrepCandidates(src.ar, src.txn, typ, drep)
 	if err != nil {
 		return 0, 0, err
@@ -339,6 +357,235 @@ func (src liveStakeSource) drepPowerOf(
 		delegators++
 	}
 	return power, delegators, nil
+}
+
+// DRepPowerReader serves the voting power the set maintains per DRep as its
+// applied state holds it.
+type DRepPowerReader interface {
+	DRepPower(typ uint64, drep []byte) (power, count uint64, ok bool, err error)
+	// ViewDRepPower runs fn over the maintained power as one read sees it.
+	// ok is false, and fn is not called, when the set keeps none.
+	ViewDRepPower(fn func(DRepPowerView) error) (ok bool, err error)
+}
+
+// EpochAmount is the lovelace of unfolded reward outputs of an epoch.
+type EpochAmount struct{ Epoch, Amount uint64 }
+
+// DRepContribution is what the set's rows say an account adds to its DRep.
+type DRepContribution struct {
+	Type uint64
+	DRep []byte
+	// Stake is the account's UTxO stake and reward balance.
+	Stake uint64
+	// Outputs are its unfolded reward outputs, credited or not.
+	Outputs []EpochAmount
+}
+
+// DRepPowerView reads the maintained DRep power from one read.
+type DRepPowerView interface {
+	// Rounds returns the epochs with a credited round.
+	Rounds() ([]uint64, error)
+	// Power returns a DRep's power and delegator count, counting the
+	// unfolded outputs of the credited rounds and of extra.
+	Power(typ uint64, drep []byte, extra []uint64) (power, count uint64, err error)
+	// Contribution returns what an account adds to its DRep; ok is false when
+	// it adds to none.
+	Contribution(tag uint8, key []byte) (DRepContribution, bool, error)
+}
+
+type drepQuery struct {
+	typ  uint64
+	drep []byte
+}
+
+type drepResult struct {
+	power      uint64
+	delegators int
+}
+
+type drepKey struct {
+	typ  uint64
+	drep string
+}
+
+// powerOverlay is what the batches a transaction sees change in the set's
+// maintained power: the epochs only they credit, and per DRep the change of
+// power and delegator count.
+type powerOverlay struct {
+	extra []uint64
+	power map[drepKey]int64
+	count map[drepKey]int64
+}
+
+// stagedPowerInputs returns what the batches txn sees staged on the inputs of
+// DRep power: the credentials whose account, stake or reward outputs changed
+// and the epochs whose round they credit. usable is false for a change the
+// overlay cannot express: a rollback or an epoch wipe of reward outputs.
+func (ls *LedgerState) stagedPowerInputs(
+	txn ledgerdb.Txn,
+) (creds map[string]models.StakeCredentialRef, rounds []uint64, usable bool) {
+	creds = make(map[string]models.StakeCredentialRef)
+	add := func(tag uint8, key []byte) {
+		ref := models.NewStakeCredentialRef(tag, key)
+		creds[ref.MapKey()] = ref
+	}
+	for _, b := range ls.stagedBatchesSeenBy(txn) {
+		ls.utxoSetMu.Lock()
+		rolled := b.rollbackTo != nil
+		for k := range b.stake {
+			if tag, key, ok := ParseCredentialStakeKey([]byte(k)); ok {
+				add(tag, key)
+			}
+		}
+		ls.utxoSetMu.Unlock()
+		if rolled {
+			return nil, nil, false
+		}
+	}
+	for _, o := range ls.stagedEpochStateOps(txn) {
+		if o.rollbackTo != nil {
+			return nil, nil, false
+		}
+		for _, c := range o.accounts {
+			add(c.Account.CredentialTag, c.Account.StakingKey)
+		}
+		for _, c := range o.rewardOutputs {
+			if c.Kind == RewardOutputWipe {
+				return nil, nil, false
+			}
+			add(c.Output.CredentialTag, c.Output.StakingKey)
+		}
+		for _, c := range o.rewardRounds {
+			rounds = append(rounds, c.Round.SnapshotEpoch)
+		}
+	}
+	return creds, rounds, true
+}
+
+// overlay computes the staged change to the set's power as view holds it. ok
+// is false when the change cannot be expressed.
+func (src liveStakeSource) overlay(view DRepPowerView) (*powerOverlay, bool, error) {
+	src.ls.utxoSetApplyMu.RLock()
+	creds, rounds, usable := src.ls.stagedPowerInputs(src.txn)
+	src.ls.utxoSetApplyMu.RUnlock()
+	if !usable {
+		return nil, false, nil
+	}
+	applied, err := view.Rounds()
+	if err != nil {
+		return nil, false, err
+	}
+	credited := make(map[uint64]struct{}, len(applied)+len(rounds))
+	for _, e := range applied {
+		credited[e] = struct{}{}
+	}
+	ov := &powerOverlay{
+		power: make(map[drepKey]int64), count: make(map[drepKey]int64),
+	}
+	for _, e := range rounds {
+		if _, ok := credited[e]; !ok {
+			credited[e] = struct{}{}
+			ov.extra = append(ov.extra, e)
+		}
+	}
+	move := func(typ uint64, drep []byte, total uint64, sign int64) error {
+		if total > math.MaxInt64 {
+			return fmt.Errorf("DRep %d/%x power overflow", typ, drep)
+		}
+		k := drepKey{typ, string(drep)}
+		ov.power[k] += sign * int64(total)
+		ov.count[k] += sign
+		return nil
+	}
+	for _, ref := range creds {
+		old, had, err := view.Contribution(ref.Tag, ref.Key)
+		if err != nil {
+			return nil, false, err
+		}
+		if had {
+			total := old.Stake
+			for _, o := range old.Outputs {
+				if _, ok := credited[o.Epoch]; ok {
+					total += o.Amount
+				}
+			}
+			if err := move(old.Type, old.DRep, total, -1); err != nil {
+				return nil, false, err
+			}
+		}
+		a, err := src.ls.accountView(src.ar, src.txn, ref.Tag, ref.Key)
+		if err != nil {
+			return nil, false, err
+		}
+		if a == nil || !a.Active || (len(a.Drep) == 0 && a.DrepType < 2) {
+			continue
+		}
+		_, total, err := src.stake(a)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := move(a.DrepType, a.Drep, total, 1); err != nil {
+			return nil, false, err
+		}
+	}
+	return ov, true, nil
+}
+
+// maintainedPowers answers the queries from the totals the set maintains,
+// corrected for the changes the batches txn sees staged. ok is false when the
+// set keeps no totals, the gate is on, or the staged changes cannot be
+// expressed; the caller must then sum the delegators.
+func (src liveStakeSource) maintainedPowers(
+	queries []drepQuery,
+) (out []drepResult, ok bool, err error) {
+	if src.rr == nil {
+		return nil, false, nil
+	}
+	r, isReader := src.ls.readSet(src.txn).(DRepPowerReader)
+	if !isReader {
+		return nil, false, nil
+	}
+	// A batch applying between the staged reads and the set's view would be
+	// counted twice or not at all, so the read repeats when one begins.
+	for range 4 {
+		src.ls.utxoSetApplyMu.RLock()
+		applies := src.ls.utxoSetApplies.Load()
+		src.ls.utxoSetApplyMu.RUnlock()
+		out = make([]drepResult, 0, len(queries))
+		usable := true
+		kept, err := r.ViewDRepPower(func(v DRepPowerView) error {
+			ov, ok, err := src.overlay(v)
+			if err != nil || !ok {
+				usable = ok
+				return err
+			}
+			for _, q := range queries {
+				power, count, err := v.Power(q.typ, q.drep, ov.extra)
+				if err != nil {
+					return err
+				}
+				k := drepKey{q.typ, string(q.drep)}
+				p := int64(power) + ov.power[k] //nolint:gosec // lovelace fits int64
+				c := int64(count) + ov.count[k] //nolint:gosec // a delegator count
+				if p < 0 || c < 0 {
+					usable = false
+					return nil
+				}
+				out = append(out, drepResult{uint64(p), int(c)})
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		if !kept || !usable {
+			return nil, false, nil
+		}
+		if src.ls.utxoSetApplies.Load() == applies {
+			return out, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 func (src liveStakeSource) drepPower(
@@ -436,8 +683,26 @@ func (s stagingLedgerDB) GetDRepVotingPowerBatch(
 		return nil, err
 	}
 	out := make(map[string]uint64, len(drepCredentials))
+	if expiryEpoch == 0 && len(drepCredentials) > 0 {
+		queries := make([]drepQuery, len(drepCredentials))
+		for i, ref := range drepCredentials {
+			queries[i] = drepQuery{uint64(ref.Tag), ref.Key}
+		}
+		res, ok, err := src.maintainedPowers(queries)
+		if err != nil {
+			return nil, err
+		}
+		if ok && len(res) == len(queries) {
+			for i, ref := range drepCredentials {
+				if res[i].delegators > 0 {
+					out[ref.MapKey()] = res[i].power
+				}
+			}
+			return out, nil
+		}
+	}
 	for _, ref := range drepCredentials {
-		power, count, err := src.drepPowerOf(uint64(ref.Tag), ref.Key, expiryEpoch)
+		power, count, err := src.drepPowerSum(uint64(ref.Tag), ref.Key, expiryEpoch)
 		if err != nil {
 			return nil, err
 		}
@@ -459,8 +724,26 @@ func (s stagingLedgerDB) GetDRepVotingPowerByType(
 		return nil, err
 	}
 	out := make(map[uint64]uint64, len(drepTypes))
+	if expiryEpoch == 0 && len(drepTypes) > 0 {
+		queries := make([]drepQuery, len(drepTypes))
+		for i, t := range drepTypes {
+			queries[i] = drepQuery{t, nil}
+		}
+		res, ok, err := src.maintainedPowers(queries)
+		if err != nil {
+			return nil, err
+		}
+		if ok && len(res) == len(queries) {
+			for i, t := range drepTypes {
+				if res[i].delegators > 0 {
+					out[t] = res[i].power
+				}
+			}
+			return out, nil
+		}
+	}
 	for _, drepType := range drepTypes {
-		power, count, err := src.drepPowerOf(drepType, nil, expiryEpoch)
+		power, count, err := src.drepPowerSum(drepType, nil, expiryEpoch)
 		if err != nil {
 			return nil, err
 		}

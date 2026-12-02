@@ -2268,7 +2268,7 @@ func TestEmitNextEpochNonceReadyRequiresLedgerTipAtCutoff(t *testing.T) {
 		SlotTick{Slot: 1095, Epoch: 10},
 		ls.currentEpoch,
 		ls.currentEra,
-		1085,
+		ls.loadTipSnapshot(),
 	)
 
 	select {
@@ -2289,14 +2289,17 @@ func TestResetNextEpochNonceReadyAllowsReEmit(t *testing.T) {
 	_, evtCh := eventBus.Subscribe(event.EpochNonceReadyEventType)
 	ls := newNonceReadyTestLedgerState(t, eventBus, 1095)
 	ls.nextNonceReadyEpoch.Store(11)
+	ls.Lock()
 	ls.resetNextEpochNonceReady()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
 
 	ls.emitNextEpochNonceReady(context.Background(),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		SlotTick{Slot: 1095, Epoch: 10},
 		ls.currentEpoch,
 		ls.currentEra,
-		1095,
+		ls.loadTipSnapshot(),
 	)
 
 	select {
@@ -2308,6 +2311,45 @@ func TestResetNextEpochNonceReadyAllowsReEmit(t *testing.T) {
 	case <-time.After(testutil.AsyncWait):
 		t.Fatal("expected nonce-ready event after rollback reset")
 	}
+}
+
+func TestStaleTickDoesNotSuppressNonceReadyAfterRollback(t *testing.T) {
+	t.Parallel()
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(bus.Stop)
+	_, events := bus.Subscribe(event.EpochNonceReadyEventType)
+	ls := newNonceReadyTestLedgerState(t, bus, 1095)
+	oldEpoch, oldTip := ls.loadStateSnapshots()
+	tick := SlotTick{Slot: 1095, Epoch: 10}
+
+	ls.Lock()
+	ls.currentTip.Point.Slot = 1085
+	ls.resetNextEpochNonceReady()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+	ls.emitNextEpochNonceReady(
+		t.Context(), ls.config.Logger, tick, oldEpoch.currentEpoch,
+		oldEpoch.currentEra, oldTip,
+	)
+	require.Zero(t, ls.nextNonceReadyEpoch.Load())
+	require.Empty(t, events)
+
+	ls.Lock()
+	ls.currentTip.Point.Slot = 1095
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+	replayedEpoch, replayedTip := ls.loadStateSnapshots()
+	for range 2 {
+		ls.emitNextEpochNonceReady(
+			t.Context(), ls.config.Logger, tick, replayedEpoch.currentEpoch,
+			replayedEpoch.currentEra, replayedTip,
+		)
+	}
+	got := testutil.RequireReceive(t, events, testutil.AsyncWait, "nonce ready")
+	ready, ok := got.Data.(event.EpochNonceReadyEvent)
+	require.True(t, ok)
+	require.Equal(t, uint64(11), ready.ReadyEpoch)
+	require.Empty(t, events)
 }
 
 func TestNextEpochNonceReadyCutoffSlotShortEpoch(t *testing.T) {
@@ -8042,9 +8084,9 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 	)
 	var captured, discarded []uint64
 	f.ls.SetDeferredEpochBoundarySnapshotHooks(
-		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) (bool, error) {
 			captured = append(captured, evt.NewEpoch)
-			return nil
+			return true, nil
 		},
 		func(epoch uint64) { discarded = append(discarded, epoch) },
 		func(

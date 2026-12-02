@@ -32,11 +32,11 @@ func (ls *LedgerState) takeDeferredRewardStakeInputs(
 	if hook == nil {
 		return nil
 	}
-	_, _, inputs, ok := hook(txn)
+	write, ok := hook(txn)
 	if !ok {
 		return nil
 	}
-	return ls.ledgerDB().SaveRewardStakeInputs(inputs, txn)
+	return write(txn)
 }
 
 // RewardStakeInputsPendingState returns the pending record in the encoding

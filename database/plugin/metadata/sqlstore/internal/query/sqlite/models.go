@@ -521,6 +521,25 @@ type RewardStakeInput struct {
 	BoundarySlot  int64
 }
 
+type RewardStakeInputEpoch struct {
+	Epoch        int64
+	CapturedSlot int64
+	BoundarySlot int64
+	RowCount     int64
+}
+
+type RewardStakeInputSpan struct {
+	ID            int64
+	PoolKeyHash   []byte
+	StakingKey    []byte
+	CredentialTag int64
+	FirstEpoch    int64
+	LastEpoch     int64
+	Stake         string
+	Owner         bool
+	Registered    bool
+}
+
 type Script struct {
 	Hash        []byte
 	Content     []byte

@@ -30,8 +30,8 @@ import (
 // spends it writes before any statement that names utxo_spend or
 // reward_live_stake, and whose queued outputs before any statement that
 // names utxo or a table keyed by an output's row id.
-// With an overlay, before any statement that names utxo,
-// utxo_pointer or reward_live_stake it writes the overlay's pending rows and
+// With an overlay, before any statement that names a table
+// readsOverlayTables lists it writes the overlay's pending rows and
 // the ended blocks' stake deltas, so every reader -- known or not -- sees
 // the tables as the per-row path would have them. The check sits on the
 // handle rather than in the readers because a reader that skipped it would
@@ -209,13 +209,17 @@ func readsAppliedTransactions(query string) bool {
 }
 
 // readsOverlayTables reports whether query names utxo, utxo_spend,
-// utxo_pointer or reward_live_stake as a whole identifier, so utxo_address
-// and utxo_id do not match.
+// utxo_pointer, reward_live_stake, drep_voting_power or pool_live_stake as a
+// whole identifier, so utxo_address and utxo_id do not match.
+// drep_voting_power and pool_live_stake are derived from reward_live_stake,
+// so they are stale until the overlay has been written.
 func readsOverlayTables(query string) bool {
 	return containsIdentifier(query, "utxo") ||
 		containsIdentifier(query, "utxo_spend") ||
 		containsIdentifier(query, "utxo_pointer") ||
-		containsIdentifier(query, "reward_live_stake")
+		containsIdentifier(query, "reward_live_stake") ||
+		containsIdentifier(query, "drep_voting_power") ||
+		containsIdentifier(query, "pool_live_stake")
 }
 
 func containsIdentifier(query, name string) bool {

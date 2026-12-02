@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,7 +71,11 @@ func TestHandleAddressLegacyTransactionsEmptyAndErrors(t *testing.T) {
 
 	w = serve(t, &mockNode{}, "/api/v0/addresses/addr1/txs?count=0")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+	require.Equal(
+		t,
+		"querystring/count must be >= 1",
+		errorMessage(t, w.Body.String()),
+	)
 
 	w = serve(t, &mockNode{addressTransactionsErr: ErrInvalidAddress},
 		"/api/v0/addresses/bad/txs")
@@ -146,21 +152,44 @@ func TestHandleAddressAssetUTXOsRejectsBadInput(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, message string
 	}{
-		{"short asset", "/api/v0/addresses/a/utxos/abcd", "Invalid asset identifier."},
-		{"non hex asset", "/api/v0/addresses/a/utxos/" + strings.Repeat("zz", 28), "Invalid asset identifier."},
-		{"lovelace", "/api/v0/addresses/a/utxos/lovelace", "Invalid asset identifier."},
-		{"bad count", "/api/v0/addresses/a/utxos/" + testAsset + "?count=0", "Invalid pagination parameters."},
+		{"short asset", "/api/v0/addresses/a/utxos/abcd", "Invalid or malformed asset format."},
+		{"non hex asset", "/api/v0/addresses/a/utxos/" + strings.Repeat("zz", 28), "Invalid or malformed asset format."},
+		{"lovelace", "/api/v0/addresses/a/utxos/lovelace", "Invalid or malformed asset format."},
+		{"bad count", "/api/v0/addresses/a/utxos/" + testAsset + "?count=0", "querystring/count must be >= 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			w := serve(t, &mockNode{}, tc.path)
 			require.Equal(t, http.StatusBadRequest, w.Code)
-			require.Contains(t, w.Body.String(), tc.message)
+			require.Equal(t, tc.message, errorMessage(t, w.Body.String()))
 		})
 	}
+	// Blockfrost checks the address before the asset, so a well-formed
+	// address the node rejects, here one for another network, is reported
+	// ahead of a malformed asset.
+	foreign, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkMainnet,
+		bytes.Repeat([]byte{0x86}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
 	node := &mockNode{}
+	node.utxoAddressErr = ErrInvalidAddress
+	w := serve(t, node, "/api/v0/addresses/"+foreign.String()+"/utxos/abcd")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(
+		t,
+		"Invalid address for this network or malformed address format.",
+		errorMessage(t, w.Body.String()),
+	)
+	node.mu.Lock()
+	require.Empty(t, node.lastAssetPolicy)
+	node.mu.Unlock()
+
+	node = &mockNode{}
 	node.addressErr = ErrInvalidAddress
-	w := serve(t, node, "/api/v0/addresses/a/utxos/"+testAsset)
+	w = serve(t, node, "/api/v0/addresses/a/utxos/"+testAsset)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.Contains(t, w.Body.String(), "Invalid address")
 }
@@ -270,7 +299,12 @@ func TestHandleAddressSummaryTooLarge(t *testing.T) {
 		node.addressErr = ErrAddressSummaryTooLarge
 		w := serve(t, node, path)
 		require.Equal(t, http.StatusBadRequest, w.Code, path)
-		require.Contains(t, w.Body.String(), "too many outputs or assets")
+		require.Equal(
+			t,
+			"Address is too large to compute totals for.",
+			errorMessage(t, w.Body.String()),
+			path,
+		)
 	}
 }
 
@@ -317,7 +351,7 @@ func TestHandleAggregateRoutesAnswer400WhenOverBudget(t *testing.T) {
 			node.accountAssets.err = ErrAddressSummaryTooLarge
 			w := serve(t, node, path)
 			require.Equal(t, http.StatusBadRequest, w.Code)
-			require.Contains(t, w.Body.String(), "too many")
+			require.Contains(t, w.Body.String(), "is too large to compute totals for.")
 		})
 	}
 }

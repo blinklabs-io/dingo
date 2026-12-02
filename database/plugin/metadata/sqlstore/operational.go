@@ -500,6 +500,39 @@ func (s *Store) GetEpochs(txn types.Txn) ([]models.Epoch, error) {
 	return ret, nil
 }
 
+// GetLatestEpoch returns the epoch with the greatest epoch ID, or nil when no
+// epoch is stored. It is the last element GetEpochs returns, without reading
+// the rest.
+func (s *Store) GetLatestEpoch(txn types.Txn) (*models.Epoch, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, fmt.Errorf("get latest epoch: %w", err)
+	}
+	row, err := s.operationalQueries(db).GetLatestEpoch(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get latest epoch: %w", err)
+	}
+	epoch, err := epochFromValues(
+		row.ID,
+		row.EpochID,
+		row.StartSlot,
+		row.Nonce,
+		row.EvolvingNonce,
+		row.CandidateNonce,
+		row.LastEpochBlockNonce,
+		row.EraID,
+		row.SlotLength,
+		row.LengthInSlots,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get latest epoch: %w", err)
+	}
+	return epoch, nil
+}
+
 func (s *Store) GetEpochBySlot(
 	slot uint64,
 	txn types.Txn,
