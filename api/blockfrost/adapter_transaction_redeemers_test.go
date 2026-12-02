@@ -130,7 +130,7 @@ func TestNodeAdapterTransactionRedeemersSpendDatumHashIsRedeemerDataHash(
 	require.NoError(t, err)
 	hash := indexDepositTestBlock(t, adapter, db, raw, block, conway.EraIdConway)
 	_, err = raw.Exec(
-		`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 100 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 100 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
 		hash, spentTxHash.Bytes(),
 	)
 	require.NoError(t, err)
