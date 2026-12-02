@@ -40,11 +40,12 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	}
 	delay := int64(0)
 	return IOProfileResolution{
-		SourceRevision: IOProfileSourceRevision,
-		Name:           "fast",
-		Family:         "empty",
-		MeasurementNS:  60_000_000_000,
-		Inputs:         inputs,
+		SourceRevision:     IOProfileSourceRevision,
+		Name:               "fast",
+		Family:             "empty",
+		PopulationIdentity: IOProfilePopulationDefined,
+		MeasurementNS:      60_000_000_000,
+		Inputs:             inputs,
 		ArtifactRevisions: map[string]string{
 			"cardano-node": IOProfileSourceRevision,
 		},

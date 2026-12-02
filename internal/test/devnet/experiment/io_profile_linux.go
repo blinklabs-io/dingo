@@ -24,19 +24,6 @@ import (
 
 const IOProfileSourceRevision = "a50e4069858cdd53c5dee0d56e3c443943c0390d"
 
-var ioProfileFamilies = map[string]bool{
-	"empty":        true,
-	"miniature":    true,
-	"forge-stress": true,
-	"plutuscall":   true,
-	"k3":           true,
-	"model":        true,
-	"scenario":     true,
-	"legacy":       true,
-	"scaling":      true,
-	"cloud":        true,
-}
-
 var ioProfileRequiredInputs = []string{
 	"resolved-profile",
 	"genesis",
@@ -73,13 +60,14 @@ type IOProfileNodeSettings struct {
 // pinned reference registry. It does not infer applicability from profile
 // names or replace artifacts with preparer defaults.
 type IOProfileResolution struct {
-	SourceRevision    string                           `json:"source_revision"`
-	Name              string                           `json:"name"`
-	Family            string                           `json:"family"`
-	MeasurementNS     int64                            `json:"measurement_ns"`
-	Inputs            map[string]IOProfileInput        `json:"inputs"`
-	ArtifactRevisions map[string]string                `json:"artifact_revisions"`
-	NodeSettings      map[string]IOProfileNodeSettings `json:"node_settings"`
+	SourceRevision     string                           `json:"source_revision"`
+	Name               string                           `json:"name"`
+	Family             string                           `json:"family"`
+	PopulationIdentity string                           `json:"population_identity"`
+	MeasurementNS      int64                            `json:"measurement_ns"`
+	Inputs             map[string]IOProfileInput        `json:"inputs"`
+	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
+	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
 }
 
 // Validate checks that a profile identity is complete, matches the measured
@@ -89,8 +77,10 @@ func (p IOProfileResolution) Validate(
 	eligibleNodes []string,
 	declaredInputs map[string]string,
 ) error {
-	if p.SourceRevision != IOProfileSourceRevision || p.Name == "" ||
-		!ioProfileFamilies[p.Family] {
+	entry, ok := ioProfileCatalogByName[p.Name]
+	if p.SourceRevision != IOProfileSourceRevision || !ok ||
+		p.Family != entry.Family ||
+		p.PopulationIdentity != entry.PopulationIdentity {
 		return errors.New("unknown or unpinned IO profile identity")
 	}
 	if p.MeasurementNS <= 0 || p.MeasurementNS != measurementNS {
