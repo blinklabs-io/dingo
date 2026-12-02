@@ -311,6 +311,10 @@ func (p NetworkExperiment) Validate() error {
 	if p.IOAnalysis != nil && p.IOProfile == nil {
 		return errors.New("IO analysis requires a resolved IO profile")
 	}
+	if p.Generator != nil && p.Generator.PlutusWorkload != nil &&
+		p.IOProfile == nil {
+		return errors.New("IO Plutus workload requires a resolved IO profile")
+	}
 	if p.IOProfile != nil || p.IOAnalysis != nil {
 		eligibleNames := make([]string, 0, eligible)
 		declaredInputs := map[string]string{}
@@ -352,6 +356,14 @@ func (p NetworkExperiment) Validate() error {
 			); err != nil {
 				return err
 			}
+			if p.Generator != nil && p.Generator.PlutusWorkload != nil {
+				if err := validateIOPlutusWorkload(
+					*p.IOProfile,
+					*p.Generator,
+				); err != nil {
+					return err
+				}
+			}
 		}
 		if p.IOAnalysis != nil {
 			if err := p.IOAnalysis.Validate(declaredInputs); err != nil {
@@ -387,6 +399,44 @@ func (p NetworkExperiment) Validate() error {
 		}
 	}
 	return p.validateActions()
+}
+
+func validateIOPlutusWorkload(
+	profile experiment.IOProfileResolution,
+	generator experiment.GeneratorPlan,
+) error {
+	evidence := generator.PlutusWorkload
+	if evidence == nil {
+		return nil
+	}
+	if profile.Plutus == nil ||
+		evidence.SourceRevision != profile.SourceRevision ||
+		evidence.ProfileName != profile.Name {
+		return errors.New(
+			"generator Plutus workload differs from its resolved IO profile",
+		)
+	}
+	if profile.Plutus.InputsPerTx != 1 {
+		return fmt.Errorf(
+			"IO Plutus budget projection requires one script input per transaction, got %d",
+			profile.Plutus.InputsPerTx,
+		)
+	}
+	if len(generator.Process.Arguments) < 2 {
+		return errors.New(
+			"IO Plutus workload lacks its generator script argument",
+		)
+	}
+	path := generator.Process.Arguments[1]
+	input := profile.Inputs["generator"]
+	if input.Disposition != "artifact" || input.Path != path ||
+		input.SHA256 != evidence.GeneratorScriptSHA256 ||
+		generator.Process.InputFiles[path] != evidence.GeneratorScriptSHA256 {
+		return errors.New(
+			"IO Plutus workload is not bound to the resolved generator artifact",
+		)
+	}
+	return nil
 }
 
 // RunNetworkExperiment executes real daemons through readiness, a fixed window

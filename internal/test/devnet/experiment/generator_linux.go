@@ -39,13 +39,33 @@ import (
 // config and every referenced artifact are supplied as checksummed inputs.
 // DeclaredOffers is distinct announced IDs, not the configured nominal TPS.
 type GeneratorPlan struct {
-	Process             ProcessSpec            `json:"process"`
-	Target              string                 `json:"target"`
-	Endpoint            string                 `json:"endpoint"`
-	DeclaredOffers      uint64                 `json:"declared_offers"`
-	MinimumPulls        uint64                 `json:"minimum_pulls"`
-	ExpectedUnavailable uint64                 `json:"expected_unavailable"`
-	ValueWorkload       *ValueWorkloadEvidence `json:"value_workload,omitempty"`
+	Process             ProcessSpec             `json:"process"`
+	Target              string                  `json:"target"`
+	Endpoint            string                  `json:"endpoint"`
+	DeclaredOffers      uint64                  `json:"declared_offers"`
+	MinimumPulls        uint64                  `json:"minimum_pulls"`
+	ExpectedUnavailable uint64                  `json:"expected_unavailable"`
+	ValueWorkload       *ValueWorkloadEvidence  `json:"value_workload,omitempty"`
+	PlutusWorkload      *PlutusWorkloadEvidence `json:"plutus_workload,omitempty"`
+}
+
+// PlutusWorkloadEvidence binds the selected pinned IO profile and exact
+// generator script to the calibrated budget summary emitted by that process.
+type PlutusWorkloadEvidence struct {
+	SourceRevision        string              `json:"source_revision"`
+	ProfileName           string              `json:"profile_name"`
+	GeneratorScriptSHA256 string              `json:"generator_script_sha256"`
+	Budget                PlutusBudgetSummary `json:"budget"`
+}
+
+func (p PlutusWorkloadEvidence) validate() error {
+	if p.SourceRevision != IOProfileSourceRevision || p.ProfileName == "" ||
+		p.GeneratorScriptSHA256 == "" {
+		return errors.New(
+			"Plutus workload lacks a pinned profile and generator",
+		)
+	}
+	return p.Budget.validate()
 }
 
 // ValueWorkloadEvidence binds the resolved value workload to the exact
@@ -183,6 +203,17 @@ func StartGenerator(
 			)
 		}
 	}
+	if p.PlutusWorkload != nil {
+		if err = p.PlutusWorkload.validate(); err != nil {
+			return nil, err
+		}
+		if p.Process.InputFiles[input] !=
+			p.PlutusWorkload.GeneratorScriptSHA256 {
+			return nil, errors.New(
+				"Plutus workload script digest differs from its process input",
+			)
+		}
+	}
 	for _, arg := range p.Process.Arguments {
 		if arg == "--cardano-tracer" || arg == "-t" ||
 			strings.HasPrefix(arg, "--cardano-tracer=") {
@@ -295,7 +326,9 @@ func VerifyValueWorkloadScript(
 	delayIndices := make([]int, 0, len(splitSteps))
 	for index, command := range commands {
 		if len(command) != 1 {
-			return errors.New("generator command must contain exactly one action")
+			return errors.New(
+				"generator command must contain exactly one action",
+			)
 		}
 		if value, ok := command["InitWallet"]; ok {
 			var wallet string
@@ -353,11 +386,14 @@ func VerifyValueWorkloadScript(
 				}{index: index, arguments: arguments})
 				continue
 			}
-			if json.Unmarshal(arguments[1], &mode) != nil || mode["Benchmark"] == nil {
+			if json.Unmarshal(arguments[1], &mode) != nil ||
+				mode["Benchmark"] == nil {
 				continue
 			}
 			if submitIndex >= 0 {
-				return errors.New("value workload has multiple Benchmark submissions")
+				return errors.New(
+					"value workload has multiple Benchmark submissions",
+				)
 			}
 			if err := verifyValueWorkloadSubmit(arguments, w); err != nil {
 				return err
@@ -367,7 +403,9 @@ func VerifyValueWorkloadScript(
 	}
 	fundingInitIndex, ok := initialized[w.FundingWallet]
 	if !ok || addIndex <= fundingInitIndex || submitIndex <= addIndex {
-		return errors.New("value workload funding and submission order mismatch")
+		return errors.New(
+			"value workload funding and submission order mismatch",
+		)
 	}
 	if len(fundingSubmits) != len(splitSteps) {
 		return errors.New("value workload funding split count mismatch")
@@ -388,7 +426,9 @@ func VerifyValueWorkloadScript(
 		}
 		walletInitIndex, exists := initialized[destination]
 		if !exists || walletInitIndex >= submit.index {
-			return errors.New("value workload split destination is not initialized")
+			return errors.New(
+				"value workload split destination is not initialized",
+			)
 		}
 		currentWallet = destination
 	}
@@ -397,11 +437,15 @@ func VerifyValueWorkloadScript(
 	}
 	destinationInitIndex, ok := initialized[w.DestinationWallet]
 	if !ok || destinationInitIndex >= submitIndex {
-		return errors.New("value workload destination wallet is not initialized")
+		return errors.New(
+			"value workload destination wallet is not initialized",
+		)
 	}
 	if w.InitCooldownSeconds == 0 {
 		if len(delayIndices) != 0 {
-			return errors.New("value workload contains an undeclared startup delay")
+			return errors.New(
+				"value workload contains an undeclared startup delay",
+			)
 		}
 	} else {
 		if len(delayIndices) != len(fundingSubmits) {
@@ -431,7 +475,9 @@ func verifyValueWorkloadFundingSubmit(
 		parameters.Fee == nil || parameters.AddTxSize == nil ||
 		parameters.TTL == nil || *parameters.Fee != w.FeeLovelace ||
 		*parameters.AddTxSize != w.AddTxSize || *parameters.TTL != w.TTL {
-		return "", errors.New("value workload funding transaction parameters mismatch")
+		return "", errors.New(
+			"value workload funding transaction parameters mismatch",
+		)
 	}
 	var generator map[string]json.RawMessage
 	if err := json.Unmarshal(arguments[3], &generator); err != nil {
@@ -588,7 +634,9 @@ func verifyValueWorkloadSubmit(
 	}
 	if w.AddTxSize == 0 {
 		if string(ntoMArguments[4]) != "null" {
-			return errors.New("value workload unexpectedly enables metadata padding")
+			return errors.New(
+				"value workload unexpectedly enables metadata padding",
+			)
 		}
 		return nil
 	}
@@ -735,10 +783,15 @@ func (g *ReferenceGenerator) Finish(
 			return readErr
 		}
 	}
-	return g.capture.Verify(
+	var expected *PlutusBudgetSummary
+	if g.plan.PlutusWorkload != nil {
+		expected = &g.plan.PlutusWorkload.Budget
+	}
+	return g.capture.VerifyPlutus(
 		g.plan.DeclaredOffers,
 		g.plan.MinimumPulls,
 		g.plan.ExpectedUnavailable,
 		g.sessions,
+		expected,
 	)
 }

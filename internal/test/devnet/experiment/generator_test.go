@@ -52,6 +52,62 @@ func generatorTrace(
 	return raw
 }
 
+func plutusBudgetFixture() map[string]any {
+	return map[string]any{
+		"budgetPerBlock": map[string]any{
+			"memory": 62_000_000,
+			"steps":  20_000_000_000,
+		},
+		"budgetPerTx": map[string]any{
+			"memory": 14_000_000,
+			"steps":  10_000_000_000,
+		},
+		"budgetPerTxInput": map[string]any{
+			"memory": 14_000_000,
+			"steps":  10_000_000_000,
+		},
+		"budgetStrategy": map[string]any{
+			"tag": "TargetTxExpenditure",
+		},
+		"budgetTarget": map[string]any{
+			"memory": 14_000_000,
+			"steps":  10_000_000_000,
+		},
+		"scriptId":            "fallback: Loop.plutus",
+		"scriptArgDatum":      map[string]any{"int": 0},
+		"scriptArgRedeemer":   map[string]any{"int": 1_003_777},
+		"loopCounter":         3_777,
+		"loopLimitingFactors": []string{"ExceededMemoryLimit"},
+		"budgetUsedPerTxInput": map[string]any{
+			"memory": 13_999_476,
+			"steps":  3_104_924_739,
+		},
+		"projectedBudgetUnusedPerBlock": map[string]any{
+			"memory": 6_002_096,
+			"steps":  7_580_301_044,
+		},
+		"projectedBudgetUnusedPerTx": map[string]any{
+			"memory": 524,
+			"steps":  6_895_075_261,
+		},
+		"projectedTxPerBlock":    4,
+		"projectedLoopsPerBlock": 15_108,
+		"projectedTxSize":        533,
+		"projectedTxFee":         1_214_868,
+		"messageStrategy":        "maxing out loops for tx budget was indicated",
+		"messageId":              "txbudget",
+	}
+}
+
+func decodedPlutusBudgetFixture(t *testing.T) PlutusBudgetSummary {
+	t.Helper()
+	raw, err := json.Marshal(plutusBudgetFixture())
+	require.NoError(t, err)
+	var result PlutusBudgetSummary
+	require.NoError(t, json.Unmarshal(raw, &result))
+	return result
+}
+
 func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 	t.Parallel()
 	raw := []byte(
@@ -159,7 +215,9 @@ func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 			require.Error(t, verify(t, []byte(mutation), want))
 		})
 	}
-	underfunded := []byte(strings.Replace(string(raw), `,123,"faucet"`, `,22,"faucet"`, 1))
+	underfunded := []byte(
+		strings.Replace(string(raw), `,123,"faucet"`, `,22,"faucet"`, 1),
+	)
 	underfundedEvidence := want
 	underfundedEvidence.FundingLovelace = "22"
 	require.ErrorContains(
@@ -362,6 +420,77 @@ func TestReferenceGeneratorAcceptsOneDeclaredSession(t *testing.T) {
 	require.NoError(t, capture.Verify(1, 1, 0, 1))
 }
 
+func TestReferenceGeneratorRequiresDeclaredPlutusCalibration(t *testing.T) {
+	t.Parallel()
+	id := fmt.Sprintf("%064x", 1)
+	var capture GeneratorCapture
+	event, err := capture.Observe(generatorTrace(
+		t,
+		"TraceBenchPlutusBudgetSummary",
+		"control",
+		nil,
+		plutusBudgetFixture(),
+	))
+	require.NoError(t, err)
+	require.Equal(t, "fallback: Loop.plutus", event.PlutusBudget.ScriptID)
+	for _, record := range [][]byte{
+		generatorTrace(t, "SubmissionClientReplyTxIds", "worker", []string{id}, nil),
+		generatorTrace(t, "SubmissionClientUnAcked", "worker", []string{id}, nil),
+		generatorTrace(t, "TraceBenchTxSubServReq", "worker", []string{id}, nil),
+		generatorTrace(t, "TraceBenchTxSubSummary", "control", nil, map[string]any{
+			"ssTxSent": 1, "ssTxUnavailable": 0, "ssElapsed": 1,
+			"ssThreadwiseTps": []float64{1}, "ssFailures": []string{},
+		}),
+	} {
+		_, err = capture.Observe(record)
+		require.NoError(t, err)
+	}
+	expected := decodedPlutusBudgetFixture(t)
+	require.NoError(t, capture.VerifyPlutus(1, 1, 0, 1, &expected))
+	different := expected.clone()
+	*different.ProjectedTxFee++
+	require.ErrorContains(
+		t,
+		capture.VerifyPlutus(1, 1, 0, 1, &different),
+		"differs from the declared calibration",
+	)
+
+	var duplicate GeneratorCapture
+	_, err = duplicate.Observe(generatorTrace(
+		t,
+		"TraceBenchPlutusBudgetSummary",
+		"control",
+		nil,
+		plutusBudgetFixture(),
+	))
+	require.NoError(t, err)
+	_, err = duplicate.Observe(generatorTrace(
+		t,
+		"TraceBenchPlutusBudgetSummary",
+		"control",
+		nil,
+		plutusBudgetFixture(),
+	))
+	require.ErrorContains(t, err, "duplicate Plutus budget")
+}
+
+func TestPlutusBudgetSummaryRejectsInvalidProjection(t *testing.T) {
+	t.Parallel()
+	invalid := plutusBudgetFixture()
+	invalid["projectedBudgetUnusedPerBlock"].(map[string]any)["memory"] = 6_002_095
+	_, err := (&GeneratorCapture{}).Observe(generatorTrace(
+		t, "TraceBenchPlutusBudgetSummary", "control", nil, invalid,
+	))
+	require.ErrorContains(t, err, "does not reconcile")
+
+	missing := plutusBudgetFixture()
+	delete(missing, "projectedTxFee")
+	_, err = (&GeneratorCapture{}).Observe(generatorTrace(
+		t, "TraceBenchPlutusBudgetSummary", "control", nil, missing,
+	))
+	require.ErrorContains(t, err, "schema differs")
+}
+
 func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 	t.Parallel()
 	id := fmt.Sprintf("%064x", 1)
@@ -409,16 +538,4 @@ func TestReferenceGeneratorMissingOrContradictoryEvidenceFails(t *testing.T) {
 		legacy.Verify(1, 1, 0, 1),
 		"unused legacy stages cannot replace active announcements",
 	)
-	var unrelated GeneratorCapture
-	e, err := unrelated.Observe(
-		generatorTrace(
-			t,
-			"TraceBenchPlutusBudgetSummary",
-			"worker",
-			nil,
-			map[string]any{"script": "different summary schema"},
-		),
-	)
-	require.NoError(t, err)
-	require.Nil(t, e)
 }

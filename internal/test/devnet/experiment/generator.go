@@ -17,15 +17,210 @@
 package experiment
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"sync"
 	"time"
 )
+
+// PlutusExecutionUnits is one memory/step budget from the reference
+// tx-generator's calibrated Plutus summary.
+type PlutusExecutionUnits struct {
+	Memory uint64 `json:"memory"`
+	Steps  uint64 `json:"steps"`
+}
+
+// PlutusBudgetSummary is the reference tx-generator's complete calibrated
+// projection for the selected script, redeemer and protocol parameters.
+type PlutusBudgetSummary struct {
+	BudgetPerBlock                PlutusExecutionUnits `json:"budgetPerBlock"`
+	BudgetPerTx                   PlutusExecutionUnits `json:"budgetPerTx"`
+	BudgetPerTxInput              PlutusExecutionUnits `json:"budgetPerTxInput"`
+	BudgetStrategy                json.RawMessage      `json:"budgetStrategy"`
+	BudgetTarget                  PlutusExecutionUnits `json:"budgetTarget"`
+	ScriptID                      string               `json:"scriptId"`
+	ScriptArgDatum                json.RawMessage      `json:"scriptArgDatum"`
+	ScriptArgRedeemer             json.RawMessage      `json:"scriptArgRedeemer"`
+	LoopCounter                   uint64               `json:"loopCounter"`
+	LoopLimitingFactors           []string             `json:"loopLimitingFactors"`
+	BudgetUsedPerTxInput          PlutusExecutionUnits `json:"budgetUsedPerTxInput"`
+	ProjectedBudgetUnusedPerBlock PlutusExecutionUnits `json:"projectedBudgetUnusedPerBlock"`
+	ProjectedBudgetUnusedPerTx    PlutusExecutionUnits `json:"projectedBudgetUnusedPerTx"`
+	ProjectedTxPerBlock           uint64               `json:"projectedTxPerBlock"`
+	ProjectedLoopsPerBlock        uint64               `json:"projectedLoopsPerBlock"`
+	ProjectedTxSize               *uint64              `json:"projectedTxSize"`
+	ProjectedTxFee                *uint64              `json:"projectedTxFee"`
+	MessageStrategy               *string              `json:"messageStrategy"`
+	MessageID                     string               `json:"messageId"`
+}
+
+// UnmarshalJSON rejects a partial or extended summary. The pinned upstream
+// schema is evidence: silently ignoring a changed field would break the
+// comparison contract.
+func (s *PlutusBudgetSummary) UnmarshalJSON(raw []byte) error {
+	required := []string{
+		"budgetPerBlock", "budgetPerTx", "budgetPerTxInput",
+		"budgetStrategy", "budgetTarget", "scriptId", "scriptArgDatum",
+		"scriptArgRedeemer", "loopCounter", "loopLimitingFactors",
+		"budgetUsedPerTxInput", "projectedBudgetUnusedPerBlock",
+		"projectedBudgetUnusedPerTx", "projectedTxPerBlock",
+		"projectedLoopsPerBlock", "projectedTxSize", "projectedTxFee",
+		"messageStrategy", "messageId",
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if len(fields) != len(required) {
+		return errors.New(
+			"reference Plutus budget summary schema differs from the pinned source",
+		)
+	}
+	for _, name := range required {
+		if _, ok := fields[name]; !ok {
+			return errors.New(
+				"reference Plutus budget summary is missing a pinned field",
+			)
+		}
+	}
+	type plain PlutusBudgetSummary
+	var decoded plain
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	var err error
+	decoded.BudgetStrategy, err = normalizeJSON(decoded.BudgetStrategy)
+	if err != nil {
+		return fmt.Errorf("reference Plutus budget strategy: %w", err)
+	}
+	decoded.ScriptArgDatum, err = normalizeJSON(decoded.ScriptArgDatum)
+	if err != nil {
+		return fmt.Errorf("reference Plutus datum: %w", err)
+	}
+	decoded.ScriptArgRedeemer, err = normalizeJSON(decoded.ScriptArgRedeemer)
+	if err != nil {
+		return fmt.Errorf("reference Plutus redeemer: %w", err)
+	}
+	*s = PlutusBudgetSummary(decoded)
+	return s.validate()
+}
+
+func normalizeJSON(raw json.RawMessage) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("JSON value has trailing data")
+	}
+	if value == nil {
+		return nil, errors.New("JSON value is null")
+	}
+	return json.Marshal(value)
+}
+
+func (s PlutusBudgetSummary) validate() error {
+	positive := []PlutusExecutionUnits{
+		s.BudgetPerBlock, s.BudgetPerTx, s.BudgetPerTxInput,
+		s.BudgetTarget, s.BudgetUsedPerTxInput,
+	}
+	for _, units := range positive {
+		if units.Memory == 0 || units.Steps == 0 {
+			return errors.New(
+				"reference Plutus budget summary has a zero execution budget",
+			)
+		}
+	}
+	if s.ScriptID == "" || s.MessageID == "" ||
+		len(s.BudgetStrategy) == 0 || len(s.ScriptArgDatum) == 0 ||
+		len(s.ScriptArgRedeemer) == 0 || len(s.LoopLimitingFactors) == 0 ||
+		s.ProjectedTxPerBlock == 0 || s.ProjectedLoopsPerBlock == 0 ||
+		s.ProjectedTxSize == nil || *s.ProjectedTxSize == 0 ||
+		s.ProjectedTxFee == nil || *s.ProjectedTxFee == 0 {
+		return errors.New("reference Plutus budget summary is incomplete")
+	}
+	for _, factor := range s.LoopLimitingFactors {
+		if factor == "" {
+			return errors.New(
+				"reference Plutus budget summary has an empty limiting factor",
+			)
+		}
+	}
+	if !plutusBudgetRemainder(
+		s.BudgetPerTxInput,
+		s.BudgetUsedPerTxInput,
+		s.ProjectedBudgetUnusedPerTx,
+		1,
+	) || !plutusBudgetRemainder(
+		s.BudgetPerBlock,
+		s.BudgetUsedPerTxInput,
+		s.ProjectedBudgetUnusedPerBlock,
+		s.ProjectedTxPerBlock,
+	) {
+		return errors.New(
+			"reference Plutus budget projection does not reconcile",
+		)
+	}
+	return nil
+}
+
+func plutusBudgetRemainder(
+	total, used, unused PlutusExecutionUnits,
+	multiplier uint64,
+) bool {
+	return plutusBudgetDimension(
+		total.Memory,
+		used.Memory,
+		unused.Memory,
+		multiplier,
+	) &&
+		plutusBudgetDimension(total.Steps, used.Steps, unused.Steps, multiplier)
+}
+
+func plutusBudgetDimension(total, used, unused, multiplier uint64) bool {
+	if unused > total || multiplier == 0 || used > (total-unused)/multiplier {
+		return false
+	}
+	return used*multiplier+unused == total
+}
+
+func (s PlutusBudgetSummary) clone() PlutusBudgetSummary {
+	s.BudgetStrategy = slices.Clone(s.BudgetStrategy)
+	s.ScriptArgDatum = slices.Clone(s.ScriptArgDatum)
+	s.ScriptArgRedeemer = slices.Clone(s.ScriptArgRedeemer)
+	s.LoopLimitingFactors = slices.Clone(s.LoopLimitingFactors)
+	if s.ProjectedTxSize != nil {
+		value := *s.ProjectedTxSize
+		s.ProjectedTxSize = &value
+	}
+	if s.ProjectedTxFee != nil {
+		value := *s.ProjectedTxFee
+		s.ProjectedTxFee = &value
+	}
+	if s.MessageStrategy != nil {
+		value := *s.MessageStrategy
+		s.MessageStrategy = &value
+	}
+	return s
+}
+
+func (s PlutusBudgetSummary) equal(other PlutusBudgetSummary) bool {
+	left, err := json.Marshal(s)
+	if err != nil {
+		return false
+	}
+	right, err := json.Marshal(other)
+	return err == nil && bytes.Equal(left, right)
+}
 
 // GeneratorSummary is the reference tx-generator's completed NtN benchmark.
 // Sent counts prepared body replies, not ledger acceptance or confirmation.
@@ -77,14 +272,15 @@ func (s *GeneratorSummary) UnmarshalJSON(raw []byte) error {
 // independent open-loop generation rate. Prepared records are reconstructed
 // from that thread's actual outstanding set and requested identities.
 type GeneratorEvent struct {
-	At       time.Time
-	Thread   string
-	Kind     string
-	IDs      []string
-	Prepared []string
-	Summary  *GeneratorSummary
-	Artifact string
-	Frame    Frame
+	At           time.Time
+	Thread       string
+	Kind         string
+	IDs          []string
+	Prepared     []string
+	Summary      *GeneratorSummary
+	PlutusBudget *PlutusBudgetSummary
+	Artifact     string
+	Frame        Frame
 }
 
 // GeneratorCapture reconciles detailed reference generator records. Defined
@@ -101,6 +297,7 @@ type GeneratorCapture struct {
 	outstanding     map[string][]string
 	expectedMissing map[string][]string
 	summary         *GeneratorSummary
+	plutusBudget    *PlutusBudgetSummary
 	sessionThreads  map[string]bool
 	err             error
 }
@@ -143,6 +340,7 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 		"TraceBenchTxSubServReq",
 		"TraceBenchTxSubServUnav",
 		"TraceBenchTxSubSummary",
+		"TraceBenchPlutusBudgetSummary",
 		"TraceBenchTxSubError",
 		"TraceBenchForwardingInterrupted":
 	default:
@@ -194,6 +392,24 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 		summary.ThreadwiseTPS = slices.Clone(e.Summary.ThreadwiseTPS)
 		summary.Failures = slices.Clone(e.Summary.Failures)
 		c.summary = &summary
+		return e, nil
+	}
+	if kind == "TraceBenchPlutusBudgetSummary" {
+		if c.plutusBudget != nil {
+			return nil, errors.New(
+				"reference generator emitted duplicate Plutus budget summaries",
+			)
+		}
+		if err := json.Unmarshal(row.Data.Summary, &e.PlutusBudget); err != nil {
+			return nil, err
+		}
+		if e.PlutusBudget == nil {
+			return nil, errors.New(
+				"reference generator emitted an empty Plutus budget summary",
+			)
+		}
+		summary := e.PlutusBudget.clone()
+		c.plutusBudget = &summary
 		return e, nil
 	}
 	c.sessionThreads[e.Thread] = true
@@ -274,6 +490,15 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 func (c *GeneratorCapture) Verify(
 	offers, minPulls, unavailable, sessions uint64,
 ) error {
+	return c.VerifyPlutus(offers, minPulls, unavailable, sessions, nil)
+}
+
+// VerifyPlutus additionally requires the actual calibrated budget summary to
+// match the profile-bound expectation when a Plutus workload is declared.
+func (c *GeneratorCapture) VerifyPlutus(
+	offers, minPulls, unavailable, sessions uint64,
+	expected *PlutusBudgetSummary,
+) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err != nil {
@@ -312,6 +537,12 @@ func (c *GeneratorCapture) Verify(
 		c.missing != unavailable {
 		return errors.New(
 			"reference generator source populations do not reconcile",
+		)
+	}
+	if expected != nil && (c.plutusBudget == nil ||
+		!c.plutusBudget.equal(*expected)) {
+		return errors.New(
+			"reference generator Plutus budget differs from the declared calibration",
 		)
 	}
 	return nil

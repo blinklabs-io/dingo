@@ -183,6 +183,17 @@ post-state is also compared with the reference, independently of the earlier
 point used for finality. Peer duration is the explicit offer window and may end
 before the measurement window. Early failure still invalidates the recording.
 
+A reference generator may additionally declare `plutus_workload`. Its pinned
+source revision and profile name must match the resolved `io_profile`, and its
+script must be the profile's exact checksummed generator artifact. The runner
+requires the real generator's complete `TraceBenchPlutusBudgetSummary` to match
+the declared calibration, including script and redeemer, block/transaction
+execution budgets, fitted per-input use, limiting factors, projected block
+population, transaction size and fee. The budget remainders must reconcile
+exactly. That source does not identify collateral inputs or refill events, so it
+does not certify those populations; they require separate signed-transaction
+evidence.
+
 Every eligible node has `expected_outcomes`: exact `confirmed`,
 `confirmed_valid`, `rejected` and `outstanding` distinct transaction counts.
 All nodes reconcile the global offered cohort. A relay's confirmation does not

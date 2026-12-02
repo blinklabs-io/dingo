@@ -105,6 +105,81 @@ func TestNetworkExperimentRequiresResolvedProfileForIOAnalysis(t *testing.T) {
 	)
 }
 
+func TestNetworkExperimentRequiresResolvedProfileForIOPlutusWorkload(
+	t *testing.T,
+) {
+	t.Parallel()
+	plan := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("reference", 5102, false, false),
+	)
+	plan.Workload = "reference"
+	plan.MinimumNewBlocks = 1
+	plan.Generator = &experiment.GeneratorPlan{
+		Target: "dingo", Endpoint: "127.0.0.1:5101",
+		PlutusWorkload: &experiment.PlutusWorkloadEvidence{},
+	}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"Plutus workload requires a resolved IO profile",
+	)
+}
+
+func TestIOPlutusWorkloadBindsResolvedGeneratorArtifact(t *testing.T) {
+	t.Parallel()
+	const digest = "generator-digest"
+	profile := experiment.IOProfileResolution{
+		SourceRevision: experiment.IOProfileSourceRevision,
+		Name:           "plutuscall-loop",
+		Plutus: &experiment.IOProfilePlutus{
+			Script:      "Loop",
+			InputsPerTx: 1,
+		},
+		Inputs: map[string]experiment.IOProfileInput{
+			"generator": {
+				Disposition: "artifact", Path: "/trial/generator.json",
+				SHA256: digest,
+			},
+		},
+	}
+	generator := experiment.GeneratorPlan{
+		Process: experiment.ProcessSpec{
+			Arguments:  []string{"json", "/trial/generator.json"},
+			InputFiles: map[string]string{"/trial/generator.json": digest},
+		},
+		PlutusWorkload: &experiment.PlutusWorkloadEvidence{
+			SourceRevision:        experiment.IOProfileSourceRevision,
+			ProfileName:           "plutuscall-loop",
+			GeneratorScriptSHA256: digest,
+		},
+	}
+	require.NoError(t, validateIOPlutusWorkload(profile, generator))
+
+	generator.PlutusWorkload.ProfileName = "plutuscall-secp-ecdsa"
+	require.ErrorContains(
+		t,
+		validateIOPlutusWorkload(profile, generator),
+		"differs from its resolved IO profile",
+	)
+	generator.PlutusWorkload.ProfileName = profile.Name
+	profile.Plutus.InputsPerTx = 2
+	require.ErrorContains(
+		t,
+		validateIOPlutusWorkload(profile, generator),
+		"requires one script input per transaction",
+	)
+	profile.Plutus.InputsPerTx = 1
+	profile.Inputs["generator"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: "/trial/other.json", SHA256: digest,
+	}
+	require.ErrorContains(
+		t,
+		validateIOPlutusWorkload(profile, generator),
+		"not bound to the resolved generator artifact",
+	)
+}
+
 func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "locli-report.json")

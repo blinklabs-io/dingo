@@ -89,6 +89,20 @@ type IOProfileLifecycle struct {
 	ShutdownTimeNS        *int64  `json:"shutdown_time_ns"`
 }
 
+// IOProfilePlutus retains the resolved live-generator inputs for a selected
+// calibrated Plutus workload. The rate is a canonical rational and the
+// redeemer is canonical JSON so spelling cannot hide a different workload.
+type IOProfilePlutus struct {
+	Type                  string          `json:"type"`
+	Script                string          `json:"script"`
+	Redeemer              json.RawMessage `json:"redeemer"`
+	TransactionsPerSecond string          `json:"transactions_per_second"`
+	TransactionCount      uint64          `json:"transaction_count"`
+	InputsPerTx           uint64          `json:"inputs_per_tx"`
+	OutputsPerTx          uint64          `json:"outputs_per_tx"`
+	FeeLovelace           uint64          `json:"fee_lovelace"`
+}
+
 // IOProfileResolution binds a measured trial to one resolved profile from the
 // pinned reference registry. It does not infer applicability from profile
 // names or replace artifacts with preparer defaults.
@@ -100,6 +114,7 @@ type IOProfileResolution struct {
 	MeasurementNS      int64                            `json:"measurement_ns"`
 	Genesis            IOProfileGenesis                 `json:"genesis"`
 	Lifecycle          IOProfileLifecycle               `json:"lifecycle"`
+	Plutus             *IOProfilePlutus                 `json:"plutus,omitempty"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
 	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
@@ -119,14 +134,18 @@ func (p IOProfileResolution) Validate(
 		return errors.New("unknown or unpinned IO profile identity")
 	}
 	if p.MeasurementNS <= 0 || p.MeasurementNS != measurementNS {
-		return errors.New("IO profile duration differs from the measured window")
+		return errors.New(
+			"IO profile duration differs from the measured window",
+		)
 	}
 	if len(p.ArtifactRevisions) == 0 {
 		return errors.New("IO profile lacks artifact revisions")
 	}
 	for name, revision := range p.ArtifactRevisions {
 		if name == "" || revision == "" {
-			return errors.New("IO profile contains an incomplete artifact revision")
+			return errors.New(
+				"IO profile contains an incomplete artifact revision",
+			)
 		}
 	}
 	for _, name := range ioProfileRequiredInputs {
@@ -154,7 +173,10 @@ func (p IOProfileResolution) Validate(
 		wanted[name] = true
 		settings, ok := p.NodeSettings[name]
 		if !ok {
-			return fmt.Errorf("IO profile lacks effective settings for %s", name)
+			return fmt.Errorf(
+				"IO profile lacks effective settings for %s",
+				name,
+			)
 		}
 		if err := settings.validate(); err != nil {
 			return fmt.Errorf("IO profile settings for %s: %w", name, err)
@@ -162,7 +184,10 @@ func (p IOProfileResolution) Validate(
 	}
 	for name := range p.NodeSettings {
 		if !wanted[name] {
-			return fmt.Errorf("IO profile settings name unmeasured node %s", name)
+			return fmt.Errorf(
+				"IO profile settings name unmeasured node %s",
+				name,
+			)
 		}
 	}
 	return nil
@@ -179,8 +204,18 @@ type ioResolvedProfile struct {
 		DReps             json.Number `json:"dreps"`
 	} `json:"genesis"`
 	Generator struct {
-		Epochs       json.Number `json:"epochs"`
-		InitCooldown json.Number `json:"init_cooldown"`
+		Epochs       json.Number  `json:"epochs"`
+		InitCooldown json.Number  `json:"init_cooldown"`
+		TPS          json.Number  `json:"tps"`
+		InputsPerTx  json.Number  `json:"inputs_per_tx"`
+		OutputsPerTx json.Number  `json:"outputs_per_tx"`
+		TxFee        json.Number  `json:"tx_fee"`
+		TxCount      *json.Number `json:"tx_count"`
+		Plutus       struct {
+			Type     *string         `json:"type"`
+			Script   *string         `json:"script"`
+			Redeemer json.RawMessage `json:"redeemer"`
+		} `json:"plutus"`
 	} `json:"generator"`
 	Node struct {
 		ShutdownOnSlotSynced  *json.Number `json:"shutdown_on_slot_synced"`
@@ -220,26 +255,114 @@ func (p IOProfileResolution) validateResolved(
 		return errors.New("resolved IO profile has trailing data")
 	}
 	if resolved.Name != p.Name {
-		return errors.New("resolved IO profile name differs from its declared identity")
+		return errors.New(
+			"resolved IO profile name differs from its declared identity",
+		)
 	}
 	wantGenesis, err := resolved.genesisGeometry()
 	if err != nil {
 		return err
 	}
 	if p.Genesis != wantGenesis {
-		return errors.New("declared IO genesis geometry differs from the resolved profile")
+		return errors.New(
+			"declared IO genesis geometry differs from the resolved profile",
+		)
 	}
 	wantLifecycle, err := resolved.lifecycle()
 	if err != nil {
 		return err
 	}
 	if !p.Lifecycle.equal(wantLifecycle) {
-		return errors.New("declared IO lifecycle differs from the resolved profile")
+		return errors.New(
+			"declared IO lifecycle differs from the resolved profile",
+		)
+	}
+	wantPlutus, err := resolved.plutusWorkload()
+	if err != nil {
+		return err
+	}
+	if !p.Plutus.equal(wantPlutus) {
+		return errors.New(
+			"declared IO Plutus workload differs from the resolved profile",
+		)
 	}
 	if p.MeasurementNS != wantLifecycle.GeneratorDurationNS {
-		return errors.New("IO measurement duration differs from the resolved generator duration")
+		return errors.New(
+			"IO measurement duration differs from the resolved generator duration",
+		)
 	}
 	return nil
+}
+
+func (p ioResolvedProfile) plutusWorkload() (*IOProfilePlutus, error) {
+	plutus := p.Generator.Plutus
+	if plutus.Type == nil && plutus.Script == nil {
+		if len(plutus.Redeemer) != 0 && string(plutus.Redeemer) != "null" {
+			return nil, errors.New("resolved IO Plutus workload is incomplete")
+		}
+		return nil, nil
+	}
+	if plutus.Type == nil || *plutus.Type == "" || plutus.Script == nil ||
+		*plutus.Script == "" || len(plutus.Redeemer) == 0 ||
+		string(plutus.Redeemer) == "null" || p.Generator.TxCount == nil {
+		return nil, errors.New("resolved IO Plutus workload is incomplete")
+	}
+	rate, ok := new(big.Rat).SetString(string(p.Generator.TPS))
+	if !ok || rate.Sign() <= 0 {
+		return nil, errors.New("resolved IO Plutus rate is invalid")
+	}
+	redeemer, err := normalizeJSON(plutus.Redeemer)
+	if err != nil {
+		return nil, fmt.Errorf("resolved IO Plutus redeemer: %w", err)
+	}
+	result := &IOProfilePlutus{
+		Type:                  *plutus.Type,
+		Script:                *plutus.Script,
+		Redeemer:              redeemer,
+		TransactionsPerSecond: rate.RatString(),
+	}
+	values := []struct {
+		name string
+		raw  json.Number
+		out  *uint64
+	}{
+		{"transaction count", *p.Generator.TxCount, &result.TransactionCount},
+		{
+			"inputs per transaction",
+			p.Generator.InputsPerTx,
+			&result.InputsPerTx,
+		},
+		{
+			"outputs per transaction",
+			p.Generator.OutputsPerTx,
+			&result.OutputsPerTx,
+		},
+		{"transaction fee", p.Generator.TxFee, &result.FeeLovelace},
+	}
+	for _, value := range values {
+		if *value.out, err = ioUint64(value.name, value.raw); err != nil {
+			return nil, err
+		}
+		if *value.out == 0 {
+			return nil, errors.New(
+				"resolved IO Plutus workload has a zero generator value",
+			)
+		}
+	}
+	return result, nil
+}
+
+func (p *IOProfilePlutus) equal(other *IOProfilePlutus) bool {
+	if p == nil || other == nil {
+		return p == nil && other == nil
+	}
+	return p.Type == other.Type && p.Script == other.Script &&
+		bytes.Equal(p.Redeemer, other.Redeemer) &&
+		p.TransactionsPerSecond == other.TransactionsPerSecond &&
+		p.TransactionCount == other.TransactionCount &&
+		p.InputsPerTx == other.InputsPerTx &&
+		p.OutputsPerTx == other.OutputsPerTx &&
+		p.FeeLovelace == other.FeeLovelace
 }
 
 func (p ioResolvedProfile) genesisGeometry() (IOProfileGenesis, error) {
@@ -257,24 +380,39 @@ func (p ioResolvedProfile) genesisGeometry() (IOProfileGenesis, error) {
 		out  *uint64
 	}{
 		{"epoch length", p.Genesis.EpochLength, &result.EpochLength},
-		{"security parameter", p.Genesis.SecurityParameter, &result.SecurityParameter},
+		{
+			"security parameter",
+			p.Genesis.SecurityParameter,
+			&result.SecurityParameter,
+		},
 		{"UTxO population", p.Genesis.UTxO, &result.UTxO},
-		{"stake-delegator population", p.Derived.StakeDelegators, &result.StakeDelegators},
+		{
+			"stake-delegator population",
+			p.Derived.StakeDelegators,
+			&result.StakeDelegators,
+		},
 		{"DRep population", p.Genesis.DReps, &result.DReps},
 	}
 	for _, value := range values {
 		*value.out, err = strconv.ParseUint(string(value.raw), 10, 64)
 		if err != nil {
-			return result, fmt.Errorf("resolved IO %s is not an unsigned integer", value.name)
+			return result, fmt.Errorf(
+				"resolved IO %s is not an unsigned integer",
+				value.name,
+			)
 		}
 	}
 	stuffed, err := strconv.ParseUint(string(p.Derived.UTxOStuffed), 10, 64)
 	if err != nil || stuffed != result.UTxO {
 		return result, errors.New("resolved IO UTxO populations disagree")
 	}
-	coefficient, ok := new(big.Rat).SetString(string(p.Genesis.ActiveSlotsCoeff))
+	coefficient, ok := new(
+		big.Rat,
+	).SetString(string(p.Genesis.ActiveSlotsCoeff))
 	if !ok || coefficient.Sign() <= 0 || coefficient.Cmp(big.NewRat(1, 1)) > 0 {
-		return result, errors.New("resolved IO active-slots coefficient is invalid")
+		return result, errors.New(
+			"resolved IO active-slots coefficient is invalid",
+		)
 	}
 	result.ActiveSlotsCoefficient = coefficient.RatString()
 	if result.SlotDurationNS <= 0 || result.EpochLength == 0 ||
@@ -360,8 +498,14 @@ func (l IOProfileLifecycle) equal(other IOProfileLifecycle) bool {
 	return l.GeneratorEpochs == other.GeneratorEpochs &&
 		l.GeneratorDurationNS == other.GeneratorDurationNS &&
 		l.InitCooldownNS == other.InitCooldownNS &&
-		optionalUint64Equal(l.ShutdownOnSlotSynced, other.ShutdownOnSlotSynced) &&
-		optionalUint64Equal(l.ShutdownOnBlockSynced, other.ShutdownOnBlockSynced) &&
+		optionalUint64Equal(
+			l.ShutdownOnSlotSynced,
+			other.ShutdownOnSlotSynced,
+		) &&
+		optionalUint64Equal(
+			l.ShutdownOnBlockSynced,
+			other.ShutdownOnBlockSynced,
+		) &&
 		optionalInt64Equal(l.ShutdownTimeNS, other.ShutdownTimeNS)
 }
 
@@ -382,10 +526,16 @@ func (i IOProfileInput) validate(
 	switch i.Disposition {
 	case "artifact":
 		if !filepath.IsAbs(i.Path) || i.SHA256 == "" || i.Reason != "" {
-			return fmt.Errorf("IO profile input %s lacks an absolute artifact identity", name)
+			return fmt.Errorf(
+				"IO profile input %s lacks an absolute artifact identity",
+				name,
+			)
 		}
 		if declaredInputs[i.Path] != i.SHA256 {
-			return fmt.Errorf("IO profile input %s is not a declared process input", name)
+			return fmt.Errorf(
+				"IO profile input %s is not a declared process input",
+				name,
+			)
 		}
 		digest, err := FileSHA256(i.Path)
 		if err != nil {
@@ -396,10 +546,16 @@ func (i IOProfileInput) validate(
 		}
 	case "not-applicable":
 		if i.Path != "" || i.SHA256 != "" || i.Reason == "" {
-			return fmt.Errorf("IO profile input %s lacks an explicit non-applicability reason", name)
+			return fmt.Errorf(
+				"IO profile input %s lacks an explicit non-applicability reason",
+				name,
+			)
 		}
 	default:
-		return fmt.Errorf("IO profile input %s has an unknown disposition", name)
+		return fmt.Errorf(
+			"IO profile input %s has an unknown disposition",
+			name,
+		)
 	}
 	return nil
 }

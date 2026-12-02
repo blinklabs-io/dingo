@@ -103,7 +103,9 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	}, map[string]string{path: digest}
 }
 
-func TestIOProfileResolutionRequiresCompletePinnedInputsAndSettings(t *testing.T) {
+func TestIOProfileResolutionRequiresCompletePinnedInputsAndSettings(
+	t *testing.T,
+) {
 	profile, declared := ioProfileFixture(t)
 	require.NoError(t, profile.Validate(
 		profile.MeasurementNS,
@@ -140,7 +142,9 @@ func TestIOProfileResolutionRejectsUnattestedOrChangedArtifacts(t *testing.T) {
 	), "digest mismatch")
 }
 
-func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(t *testing.T) {
+func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(
+	t *testing.T,
+) {
 	profile, declared := ioProfileFixture(t)
 	profile.Inputs["generator"] = IOProfileInput{
 		Disposition: "not-applicable",
@@ -234,6 +238,60 @@ func TestIOProfileResolutionPinsResolvedLifecycle(t *testing.T) {
 			), "lifecycle differs")
 		})
 	}
+}
+
+func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	path := profile.Inputs["resolved-profile"].Path
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var document map[string]any
+	require.NoError(t, json.Unmarshal(raw, &document))
+	document["name"] = "plutuscall-loop"
+	generator := document["generator"].(map[string]any)
+	generator["tps"] = 0.40
+	generator["inputs_per_tx"] = 1
+	generator["outputs_per_tx"] = 1
+	generator["tx_fee"] = 1_415_000
+	generator["tx_count"] = 24
+	generator["plutus"] = map[string]any{
+		"type": "LimitSaturationLoop", "script": "Loop",
+		"redeemer": map[string]any{"int": 1_000_000},
+	}
+	raw, err = json.Marshal(document)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	digest, err := FileSHA256(path)
+	require.NoError(t, err)
+	declared[path] = digest
+	for name, input := range profile.Inputs {
+		input.SHA256 = digest
+		profile.Inputs[name] = input
+	}
+	profile.Name = "plutuscall-loop"
+	profile.Family = "plutuscall"
+	profile.Plutus = &IOProfilePlutus{
+		Type: "LimitSaturationLoop", Script: "Loop",
+		Redeemer:              json.RawMessage(`{"int":1000000}`),
+		TransactionsPerSecond: "2/5", TransactionCount: 24,
+		InputsPerTx: 1, OutputsPerTx: 1, FeeLovelace: 1_415_000,
+	}
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	candidate := profile
+	changed := *profile.Plutus
+	changed.Script = "different"
+	candidate.Plutus = &changed
+	require.ErrorContains(t, candidate.Validate(
+		candidate.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "Plutus workload differs")
 }
 
 func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
