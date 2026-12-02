@@ -33,6 +33,8 @@ import (
 type syncServiceServer struct {
 	syncconnect.UnimplementedSyncServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // blockRefHashError rejects a block reference whose hash is not a block
@@ -127,15 +129,16 @@ func (s *syncServiceServer) FetchBlock(
 			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
-		if !budget.fits(len(block.Cbor)) {
+		charge := s.version.storedBytesCharge(len(block.Cbor))
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(block.Cbor))
+		budget.add(charge)
 		timestamp, err := s.utxorpc.pointTimestamp(block.Slot, block.Hash)
 		if err != nil {
 			return nil, err
 		}
-		acb, err := anyChainBlockFromModel(block, timestamp)
+		acb, err := anyChainBlockFromModel(s.version, block, timestamp)
 		if err != nil {
 			return nil, err
 		}
@@ -219,6 +222,7 @@ func (s *syncServiceServer) DumpHistory(
 	defer chainIter.Cancel()
 
 	blocks, lastModel, hasMore, err := collectDumpHistoryPage(
+		s.version,
 		ctx,
 		chainIter,
 		maxItems,
@@ -488,11 +492,10 @@ func (s *syncServiceServer) followTipResponse(
 			)
 			return nil, err
 		}
-		tmpBlock, err := block.Utxorpc()
+		tmpBlock, err := s.version.cardanoBlock(block)
 		if err != nil {
 			return nil, fmt.Errorf("convert block: %w", err)
 		}
-		canonicalizeBlockAssets(tmpBlock)
 		timestamp, err := s.utxorpc.pointTimestamp(
 			next.Point.Slot,
 			next.Point.Hash,

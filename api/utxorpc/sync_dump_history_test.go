@@ -97,6 +97,7 @@ func TestCollectDumpHistoryPage_FullPageHasNextToken(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		2,
@@ -131,6 +132,7 @@ func TestCollectDumpHistoryPage_PartialPageNoNextToken(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		10,
@@ -163,6 +165,7 @@ func TestCollectDumpHistoryPage_MaxAllowedZeroReturnsEmpty(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		0,
@@ -187,6 +190,7 @@ func TestCollectDumpHistoryPage_OmittedMaxItemsUsesMaxAllowed(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, last, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		0,
@@ -219,6 +223,7 @@ func TestCollectDumpHistoryPage_SkipsRollback(t *testing.T) {
 	}
 	ctx := context.Background()
 	out, _, hasMore, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		2,

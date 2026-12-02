@@ -1170,12 +1170,6 @@ type LedgerStateConfig struct {
 	// CIP0203Enabled includes the build version in dev-mode forged headers.
 	CIP0203Enabled bool
 	EnableDijkstra bool
-	// WarmGenesisStake makes the first reward rounds of a network that
-	// declares Shelley at epoch 0 pay from genesis staking, as the Leios
-	// prototype networks do. A standard cardano-node leaves those rounds
-	// empty, so only prototype networks set it; knowing the Dijkstra era is
-	// not a reason to.
-	WarmGenesisStake bool
 	// LeiosStorage enables the Leios endorser-block store's lifecycle: the
 	// migration of legacy records out of the shared blob store at start. Only
 	// the leios run mode sets it.
@@ -1315,10 +1309,13 @@ const (
 )
 
 // EndorserBlockValidationFunc reports the cached semantic verdict for an
-// endorser block identified by hash and slot.
+// endorser block identified by hash and slot, as validated against basis, the
+// hash of the ranking block that announced it. A verdict recorded against a
+// different basis is reported as Unknown.
 type EndorserBlockValidationFunc func(
 	ebHash []byte,
 	ebSlot uint64,
+	basis []byte,
 ) EndorserBlockValidationStatus
 
 // EndorserBlockFetcherFunc actively fetches the endorser block identified by
@@ -3338,8 +3335,8 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 	// live database restore/truncate never cancels. blockPipeline is nil
 	// under ManualBlockProcessing (see NewLedgerState), so this is a plain
 	// nil check rather than also re-checking that mode here.
+	tracing.SetNearTipFor(ctx, ls.reachedTip.Load())
 	if !ls.reachedTip.Load() {
-		tracing.SetNearTip(false)
 		ls.beginCatchupTrace(ctx)
 	}
 	if ls.blockPipeline != nil {
@@ -10189,7 +10186,7 @@ func (ls *LedgerState) processBlocksFromSource(
 				if wantEnableValidation {
 					ls.validationEnabled = true
 					ls.reachedTip.Store(true)
-					tracing.SetNearTip(true)
+					tracing.SetNearTipFor(ctx, true)
 					ls.endCatchupTrace()
 				}
 				ls.updateTipMetrics(tipDensity)

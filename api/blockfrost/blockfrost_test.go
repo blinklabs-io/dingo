@@ -1897,14 +1897,8 @@ func TestHandleAssetAddressesNoHolders(t *testing.T) {
 	w := httptest.NewRecorder()
 	b.handleAssetAddresses(w, req)
 
-	assert.Equal(t, http.StatusNotFound, w.Code)
-
-	var resp ErrorResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested asset could not be found.", resp.Message)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, "[]", w.Body.String())
 }
 
 func TestHandlePoolsRetiringInvalidPagination(t *testing.T) {

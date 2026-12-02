@@ -49,6 +49,12 @@ var validNetworkName = regexp.MustCompile(
 	`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`,
 )
 
+var validChainInstanceName = regexp.MustCompile(
+	`^[a-z0-9][a-z0-9_-]*$`,
+)
+
+const defaultChainInstanceName = "cardano"
+
 // ValidateNetworkName checks that a network name contains only
 // permitted characters and returns an error if it does not.
 func ValidateNetworkName(network string) error {
@@ -277,8 +283,6 @@ type tempConfig struct {
 	Config *Config `yaml:"config,omitempty"`
 }
 
-var midnightYAMLFields map[string]struct{}
-
 func collectMidnightYAMLFields(buf []byte) map[string]struct{} {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(buf, &doc); err != nil {
@@ -288,16 +292,28 @@ func collectMidnightYAMLFields(buf []byte) map[string]struct{} {
 		return nil
 	}
 	root := doc.Content[0]
-	midnight := mappingValue(root, "midnight")
-	if configNode := mappingValue(root, "config"); configNode != nil {
-		midnight = mappingValue(configNode, "midnight")
+	if configNode := mergedMappingValue(root, "config"); configNode != nil {
+		root = configNode
 	}
-	if midnight == nil || midnight.Kind != yaml.MappingNode {
+	return collectMidnightYAMLFieldsFromNode(root)
+}
+
+func collectMidnightYAMLFieldsFromNode(node *yaml.Node) map[string]struct{} {
+	midnight := mergedMappingValue(node, "midnight")
+	if midnight == nil {
 		return nil
 	}
-	fields := map[string]struct{}{}
-	for i := 0; i+1 < len(midnight.Content); i += 2 {
-		fields[midnight.Content[i].Value] = struct{}{}
+	midnight = resolvePluginsAlias(midnight)
+	if midnight.Kind != yaml.MappingNode {
+		return nil
+	}
+	pairs, err := pluginMappingEntries(midnight, make(map[*yaml.Node]bool))
+	if err != nil {
+		return nil
+	}
+	fields := make(map[string]struct{}, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		fields[pairs[i].Value] = struct{}{}
 	}
 	return fields
 }
@@ -314,8 +330,239 @@ func mappingValue(node *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-func midnightYAMLFieldSet(field string) bool {
-	_, ok := midnightYAMLFields[field]
+// mergedMappingValue finds key in a YAML mapping after applying merge keys.
+// An explicit key wins over every merged mapping, and earlier entries in a
+// merge sequence win over later entries, matching yaml.v3 decoding.
+func mergedMappingValue(node *yaml.Node, key string) *yaml.Node {
+	return mergedMappingValueAt(node, key, make(map[*yaml.Node]bool))
+}
+
+func mergedMappingValueAt(
+	node *yaml.Node,
+	key string,
+	visiting map[*yaml.Node]bool,
+) *yaml.Node {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node == nil || node.Kind != yaml.MappingNode || visiting[node] {
+		return nil
+	}
+	visiting[node] = true
+	defer delete(visiting, node)
+
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if !isMergeKey(node.Content[i]) && node.Content[i].Value == key {
+			return node.Content[i+1]
+		}
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if !isMergeKey(node.Content[i]) {
+			continue
+		}
+		value := node.Content[i+1]
+		if value.Kind == yaml.AliasNode {
+			value = value.Alias
+		}
+		if value == nil {
+			continue
+		}
+		if value.Kind == yaml.SequenceNode {
+			for _, source := range value.Content {
+				if found := mergedMappingValueAt(
+					source,
+					key,
+					visiting,
+				); found != nil {
+					return found
+				}
+			}
+			continue
+		}
+		if found := mergedMappingValueAt(value, key, visiting); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// NamedChainConfig is one effective named chain configuration. Config is a
+// defensive copy: callers may modify it without changing the loaded process
+// configuration or another named chain.
+type NamedChainConfig struct {
+	Name   string
+	Config *Config
+}
+
+func removeMappingValue(node *yaml.Node, key string) (*yaml.Node, bool, error) {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil, false, nil
+	}
+	var value *yaml.Node
+	match := -1
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value != key {
+			continue
+		}
+		if match >= 0 {
+			return nil, false, fmt.Errorf("duplicate %s mapping", key)
+		}
+		match = i
+		value = node.Content[i+1]
+	}
+	if match < 0 {
+		return nil, false, nil
+	}
+	node.Content = append(node.Content[:match], node.Content[match+2:]...)
+	return value, true, nil
+}
+
+// splitNamedChains removes chains from the effective YAML mapping and returns
+// a document that the existing strict Config decoder can consume. The
+// chain nodes stay attached to the parsed document so their aliases remain
+// available while each overlay is decoded.
+func splitNamedChains(buf []byte) ([]byte, *yaml.Node, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(buf, &doc); err != nil {
+		return nil, nil, err
+	}
+	if len(doc.Content) == 0 {
+		return buf, nil, nil
+	}
+	root := doc.Content[0]
+	effective := root
+	if configNode := mappingValue(root, "config"); configNode != nil {
+		effective = configNode
+	}
+	chains, present, err := removeMappingValue(effective, "chains")
+	if err != nil {
+		return nil, nil, err
+	}
+	if !present {
+		return buf, nil, nil
+	}
+	if chains == nil || chains.Kind != yaml.MappingNode {
+		return nil, nil, errors.New("chains must be a mapping")
+	}
+	if len(chains.Content) == 0 {
+		return nil, nil, errors.New("chains must contain at least one chain")
+	}
+	base, err := yaml.Marshal(&doc)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode config without chains: %w", err)
+	}
+	return base, chains, nil
+}
+
+// cloneResolvedYAMLNode returns a self-contained copy of node with aliases
+// replaced by copies of their targets. A named chain may reuse an anchor from
+// the root template; resolving it before strict decoding preserves that
+// existing YAML behavior when the chain mapping is decoded independently.
+func cloneResolvedYAMLNode(
+	node *yaml.Node,
+	resolving map[*yaml.Node]bool,
+) (*yaml.Node, error) {
+	if node == nil {
+		return nil, errors.New("nil YAML node")
+	}
+	if node.Kind == yaml.AliasNode {
+		if node.Alias == nil {
+			return nil, errors.New("YAML alias has no target")
+		}
+		if resolving[node.Alias] {
+			return nil, errors.New("recursive YAML alias")
+		}
+		resolving[node.Alias] = true
+		clone, err := cloneResolvedYAMLNode(node.Alias, resolving)
+		delete(resolving, node.Alias)
+		return clone, err
+	}
+	clone := *node
+	clone.Anchor = ""
+	clone.Alias = nil
+	clone.Content = make([]*yaml.Node, len(node.Content))
+	for i, child := range node.Content {
+		resolved, err := cloneResolvedYAMLNode(child, resolving)
+		if err != nil {
+			return nil, err
+		}
+		clone.Content[i] = resolved
+	}
+	return &clone, nil
+}
+
+func decodeNamedChains(base *Config, node *yaml.Node) (map[string]*Config, error) {
+	if node == nil {
+		return nil, nil
+	}
+	chains := make(map[string]*Config, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		nameNode, configNode := node.Content[i], node.Content[i+1]
+		if nameNode.Kind != yaml.ScalarNode || nameNode.ShortTag() != "!!str" {
+			return nil, fmt.Errorf(
+				"chains entry at line %d must have a string name",
+				nameNode.Line,
+			)
+		}
+		name := nameNode.Value
+		if !validChainInstanceName.MatchString(name) {
+			return nil, fmt.Errorf(
+				"invalid chain name %q: must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens, and underscores",
+				name,
+			)
+		}
+		if _, exists := chains[name]; exists {
+			return nil, fmt.Errorf("duplicate chain name %q", name)
+		}
+		if configNode.Kind != yaml.MappingNode {
+			return nil, fmt.Errorf("chains.%s must be a mapping", name)
+		}
+		resolved, err := cloneResolvedYAMLNode(
+			configNode,
+			make(map[*yaml.Node]bool),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("chains.%s: %w", name, err)
+		}
+		if raw, err := yaml.Marshal(resolved); err != nil {
+			return nil, fmt.Errorf("chains.%s: encode config: %w", name, err)
+		} else if err := checkSecretFileYAML(raw); err != nil {
+			return nil, fmt.Errorf("chains.%s: %w", name, err)
+		} else {
+			child := cloneConfig(base)
+			if child == nil {
+				return nil, errors.New("nil root configuration")
+			}
+			child.namedChains = nil
+			inheritedDMQ := child.DMQ
+			applySecretFileYAMLOverlay(child, resolved)
+			child.midnightYAMLFields = maps.Clone(base.midnightYAMLFields)
+			if child.midnightYAMLFields == nil {
+				child.midnightYAMLFields = make(map[string]struct{})
+			}
+			maps.Copy(
+				child.midnightYAMLFields,
+				collectMidnightYAMLFieldsFromNode(resolved),
+			)
+			decoder := yaml.NewDecoder(bytes.NewReader(raw))
+			decoder.KnownFields(true)
+			if err := decoder.Decode(child); err != nil && !errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("chains.%s: %w", name, err)
+			}
+			if dmqNode := mergedMappingValue(resolved, "dmq"); dmqNode != nil {
+				child.DMQ = mergeDMQOverlay(inheritedDMQ, child.DMQ, dmqNode)
+			}
+			chains[name] = child
+		}
+	}
+	return chains, nil
+}
+
+func (c *Config) midnightYAMLFieldSet(field string) bool {
+	_, ok := c.midnightYAMLFields[field]
 	return ok
 }
 
@@ -809,13 +1056,42 @@ func (c DMQConfig) NetworkMagicExplicit() bool { return c.networkMagicSet }
 
 // UnmarshalYAML records whether the network magic was explicitly supplied.
 func (c *DMQConfig) UnmarshalYAML(node *yaml.Node) error {
+	if err := checkPluginFields(node, reflect.TypeFor[DMQConfig]()); err != nil {
+		return err
+	}
 	type plain DMQConfig
 	*c = DefaultDMQConfig()
 	if err := node.Decode((*plain)(c)); err != nil {
 		return err
 	}
-	c.networkMagicSet = mappingValue(node, "networkMagic") != nil
+	c.networkMagicSet = mergedMappingValue(node, "networkMagic") != nil
 	return nil
+}
+
+func mergeDMQOverlay(base, decoded DMQConfig, node *yaml.Node) DMQConfig {
+	result := base
+	typ := reflect.TypeFor[DMQConfig]()
+	destination := reflect.ValueOf(&result).Elem()
+	source := reflect.ValueOf(decoded)
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		if field.PkgPath != "" {
+			continue
+		}
+		name, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		value := mergedMappingValue(node, name)
+		if value == nil || value.ShortTag() == "!!null" {
+			continue
+		}
+		destination.Field(i).Set(source.Field(i))
+	}
+	networkMagic := mergedMappingValue(node, "networkMagic")
+	result.networkMagicSet = base.networkMagicSet ||
+		(networkMagic != nil && networkMagic.ShortTag() != "!!null")
+	return result
 }
 
 // DefaultDMQConfig returns the default DMQ settings.
@@ -1373,6 +1649,80 @@ type Config struct {
 	// YAML, environment or flag can set it: only a capacity nobody set may
 	// follow whether the committee can reach its quorum.
 	mempoolCapacityDefaulted bool
+
+	// namedChains contains explicit chains from YAML after each entry has been
+	// overlaid on the root configuration. When this is nil, ChainConfigs exposes
+	// the ordinary single Cardano node under the name "cardano".
+	namedChains map[string]*Config
+
+	// midnightYAMLFields records fields explicitly configured for this
+	// effective chain. Network-keyed defaults must not overwrite or clear them.
+	midnightYAMLFields map[string]struct{}
+}
+
+// ChainConfigs returns the effective named chain configurations in stable
+// name order. An ordinary configuration returns its single Cardano node under
+// the name "cardano". Every returned Config is deeply cloned.
+func (c *Config) ChainConfigs() []NamedChainConfig {
+	if c == nil {
+		return nil
+	}
+	if len(c.namedChains) == 0 {
+		clone := cloneConfig(c)
+		clone.namedChains = nil
+		return []NamedChainConfig{{
+			Name:   defaultChainInstanceName,
+			Config: clone,
+		}}
+	}
+	names := slices.Sorted(maps.Keys(c.namedChains))
+	ret := make([]NamedChainConfig, 0, len(names))
+	for _, name := range names {
+		chainCfg := c.namedChains[name]
+		if chainCfg == nil {
+			continue
+		}
+		clone := cloneConfig(chainCfg)
+		clone.namedChains = nil
+		ret = append(ret, NamedChainConfig{Name: name, Config: clone})
+	}
+	return ret
+}
+
+// HasNamedChains reports whether the loaded YAML explicitly configured a
+// chains mapping. A one-entry mapping is still explicit and must not use
+// process-global state derived from the root template.
+func (c *Config) HasNamedChains() bool {
+	return c != nil && c.namedChains != nil
+}
+
+// UpdateChainConfigs applies update to the effective chain configurations in
+// stable name order. An ordinary configuration updates c itself as the
+// "cardano" node. Named configurations are updated in place so later
+// ChainConfigs calls observe persisted settings, defaults, and other post-load
+// resolution.
+func (c *Config) UpdateChainConfigs(
+	update func(name string, cfg *Config) error,
+) error {
+	if c == nil {
+		return errors.New("nil config")
+	}
+	if update == nil {
+		return errors.New("nil chain config update")
+	}
+	if len(c.namedChains) == 0 {
+		return update(defaultChainInstanceName, c)
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.namedChains)) {
+		chainCfg := c.namedChains[name]
+		if chainCfg == nil {
+			return fmt.Errorf("chain %q has no configuration", name)
+		}
+		if err := update(name, chainCfg); err != nil {
+			return fmt.Errorf("chain %q: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // PluginsConfig is the canonical configuration tree for compiled-in plugin
@@ -1432,7 +1782,7 @@ func (p *PluginsConfig) UnmarshalYAML(node *yaml.Node) error {
 		); err != nil {
 			return fmt.Errorf("plugins selection %s: %w", name, err)
 		}
-		var selection hostplugin.Selection
+		selection := clonePluginSelection(p.Extra[name])
 		if err := selectionNode.Decode(&selection); err != nil {
 			return fmt.Errorf("plugins selection %s: %w", name, err)
 		}
@@ -1816,6 +2166,9 @@ var midnightNetworkDefaults = map[string]MidnightConfig{
 }
 
 func applyMidnightNetworkDefaults(cfg *Config) {
+	if cfg == nil {
+		return
+	}
 	defaults, ok := midnightNetworkDefaults[cfg.Network]
 	if !ok {
 		return
@@ -1853,47 +2206,50 @@ func applyMidnightNetworkDefaults(cfg *Config) {
 }
 
 func clearMidnightNetworkDefaults(cfg *Config, network string) {
+	if cfg == nil {
+		return
+	}
 	defaults, ok := midnightNetworkDefaults[network]
 	if !ok {
 		return
 	}
-	if !midnightYAMLFieldSet("cnightPolicyId") &&
+	if !cfg.midnightYAMLFieldSet("cnightPolicyId") &&
 		cfg.Midnight.CNightPolicyID == defaults.CNightPolicyID {
 		cfg.Midnight.CNightPolicyID = ""
 	}
-	if !midnightYAMLFieldSet("cnightAssetName") &&
+	if !cfg.midnightYAMLFieldSet("cnightAssetName") &&
 		cfg.Midnight.CNightAssetName == defaults.CNightAssetName {
 		cfg.Midnight.CNightAssetName = ""
 	}
-	if !midnightYAMLFieldSet("mappingValidatorAddress") &&
+	if !cfg.midnightYAMLFieldSet("mappingValidatorAddress") &&
 		cfg.Midnight.MappingValidatorAddress == defaults.MappingValidatorAddress {
 		cfg.Midnight.MappingValidatorAddress = ""
 	}
-	if !midnightYAMLFieldSet("authTokenAssetName") &&
+	if !cfg.midnightYAMLFieldSet("authTokenAssetName") &&
 		cfg.Midnight.AuthTokenAssetName == defaults.AuthTokenAssetName {
 		cfg.Midnight.AuthTokenAssetName = ""
 	}
-	if !midnightYAMLFieldSet("committeeCandidateAddress") &&
+	if !cfg.midnightYAMLFieldSet("committeeCandidateAddress") &&
 		cfg.Midnight.CommitteeCandidateAddress == defaults.CommitteeCandidateAddress {
 		cfg.Midnight.CommitteeCandidateAddress = ""
 	}
-	if !midnightYAMLFieldSet("technicalCommitteeAddress") &&
+	if !cfg.midnightYAMLFieldSet("technicalCommitteeAddress") &&
 		cfg.Midnight.TechnicalCommitteeAddress == defaults.TechnicalCommitteeAddress {
 		cfg.Midnight.TechnicalCommitteeAddress = ""
 	}
-	if !midnightYAMLFieldSet("technicalCommitteePolicyId") &&
+	if !cfg.midnightYAMLFieldSet("technicalCommitteePolicyId") &&
 		cfg.Midnight.TechnicalCommitteePolicyID == defaults.TechnicalCommitteePolicyID {
 		cfg.Midnight.TechnicalCommitteePolicyID = ""
 	}
-	if !midnightYAMLFieldSet("councilAddress") &&
+	if !cfg.midnightYAMLFieldSet("councilAddress") &&
 		cfg.Midnight.CouncilAddress == defaults.CouncilAddress {
 		cfg.Midnight.CouncilAddress = ""
 	}
-	if !midnightYAMLFieldSet("councilPolicyId") &&
+	if !cfg.midnightYAMLFieldSet("councilPolicyId") &&
 		cfg.Midnight.CouncilPolicyID == defaults.CouncilPolicyID {
 		cfg.Midnight.CouncilPolicyID = ""
 	}
-	if !midnightYAMLFieldSet("permissionedCandidatePolicy") &&
+	if !cfg.midnightYAMLFieldSet("permissionedCandidatePolicy") &&
 		cfg.Midnight.PermissionedCandidatePolicy == defaults.PermissionedCandidatePolicy {
 		cfg.Midnight.PermissionedCandidatePolicy = ""
 	}
@@ -1907,7 +2263,7 @@ func clearMidnightNetworkDefaults(cfg *Config, network string) {
 // persisted gate) the same re-derivation, so the previous network's
 // constants do not linger under the new network. Explicitly configured
 // values are preserved: clearMidnightNetworkDefaults skips any field the
-// config file set (midnightYAMLFieldSet), and applyMidnightNetworkDefaults
+// config file set (Config.midnightYAMLFieldSet), and applyMidnightNetworkDefaults
 // only fills fields that are still empty.
 func ReapplyMidnightNetworkDefaults(cfg *Config, previousNetwork string) {
 	if cfg.Network != previousNetwork {
@@ -2364,6 +2720,16 @@ func cloneConfig(cfg *Config) *Config {
 		[]BlockProducerPool(nil),
 		cfg.BlockProducerPools...,
 	)
+	for i := range clone.BlockProducerPools {
+		clone.BlockProducerPools[i].ShelleyKESAgentAddresses = append(
+			[]string(nil),
+			cfg.BlockProducerPools[i].ShelleyKESAgentAddresses...,
+		)
+	}
+	clone.ShelleyKESAgentAddresses = append(
+		[]string(nil),
+		cfg.ShelleyKESAgentAddresses...,
+	)
 	clone.TracingAlwaysSamplePools = append(
 		[]string(nil),
 		cfg.TracingAlwaysSamplePools...,
@@ -2409,6 +2775,18 @@ func cloneConfig(cfg *Config) *Config {
 		clone.provenance = make(Provenance, len(cfg.provenance))
 		maps.Copy(clone.provenance, cfg.provenance)
 	}
+	if cfg.namedChains != nil {
+		clone.namedChains = make(map[string]*Config, len(cfg.namedChains))
+		for name, chainCfg := range cfg.namedChains {
+			if chainCfg == nil {
+				continue
+			}
+			chainClone := cloneConfig(chainCfg)
+			chainClone.namedChains = nil
+			clone.namedChains[name] = chainClone
+		}
+	}
+	clone.midnightYAMLFields = maps.Clone(cfg.midnightYAMLFields)
 	return &clone
 }
 
@@ -2439,7 +2817,10 @@ func LoadConfig(configFile string) (*Config, error) {
 	configMu.Lock()
 	defer configMu.Unlock()
 	cfg := cloneConfig(globalConfig)
-	midnightYAMLFields = nil
+	// Each load derives named chains from the selected file. Do not retain an
+	// earlier load's explicit collection when the new file has no chains mapping
+	// or no file is present.
+	cfg.namedChains = nil
 	configFile = resolveConfigFile(configFile)
 	if value := os.Getenv("DINGO_LEIOS_VOTER_PUBLIC_KEYS"); value != "" {
 		return nil, errors.New(
@@ -2452,13 +2833,21 @@ func LoadConfig(configFile string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("error reading config file: %w", err)
 		}
-		midnightYAMLFields = collectMidnightYAMLFields(buf)
+		cfg.midnightYAMLFields = collectMidnightYAMLFields(buf)
 		if err := checkSecretFileYAML(buf); err != nil {
 			return nil, fmt.Errorf("config file %s: %w", configFile, err)
 		}
+		baseBuf, chainsNode, err := splitNamedChains(buf)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"error parsing config file %s: %w",
+				configFile,
+				err,
+			)
+		}
 
 		var root map[string]yaml.Node
-		if err := yaml.Unmarshal(buf, &root); err != nil {
+		if err := yaml.Unmarshal(baseBuf, &root); err != nil {
 			return nil, fmt.Errorf(
 				"error parsing config file %s: %w",
 				configFile,
@@ -2467,7 +2856,7 @@ func LoadConfig(configFile string) (*Config, error) {
 		}
 		if _, wrapped := root["config"]; wrapped {
 			tempCfg := tempConfig{Config: cfg}
-			decoder := yaml.NewDecoder(bytes.NewReader(buf))
+			decoder := yaml.NewDecoder(bytes.NewReader(baseBuf))
 			decoder.KnownFields(true)
 			if err := decoder.Decode(&tempCfg); err != nil &&
 				!errors.Is(err, io.EOF) {
@@ -2484,7 +2873,7 @@ func LoadConfig(configFile string) (*Config, error) {
 				)
 			}
 		} else {
-			decoder := yaml.NewDecoder(bytes.NewReader(buf))
+			decoder := yaml.NewDecoder(bytes.NewReader(baseBuf))
 			decoder.KnownFields(true)
 			if err := decoder.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 				return nil, fmt.Errorf(
@@ -2494,27 +2883,82 @@ func LoadConfig(configFile string) (*Config, error) {
 				)
 			}
 		}
+		cfg.namedChains, err = decodeNamedChains(cfg, chainsNode)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"error parsing config file %s: %w",
+				configFile,
+				err,
+			)
+		}
 	}
-	// Process environment variables
-	err := envconfig.Process("cardano", cfg)
-	if err != nil {
-		return nil, fmt.Errorf("error processing environment: %+w", err)
+	pluginEnviron := os.Environ()
+	if err := applyConfigEnvironment(cfg, pluginEnviron); err != nil {
+		return nil, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.namedChains)) {
+		chainCfg := cfg.namedChains[name]
+		if chainCfg == nil {
+			return nil, fmt.Errorf("chains.%s has no configuration", name)
+		}
+		if err := applyConfigEnvironment(
+			chainCfg,
+			pluginEnviron,
+		); err != nil {
+			return nil, fmt.Errorf("chains.%s: %w", name, err)
+		}
+	}
+
+	// LoadConfig only parses and merges configuration sources; it makes
+	// no semantic judgments about the merged values. CLI flags are a
+	// higher-precedence source merged afterwards by ApplyFlags, so any
+	// defaulting or validation here would act on values a flag may
+	// still override — defaults derived from the final configuration
+	// are applied by ApplyDefaults, and semantic checks run in
+	// Validate, both called after ApplyFlags.
+	//
+	// The Midnight network defaults applied here are the exception:
+	// they let a config loaded without CLI flags resolve its per-network
+	// values, and ApplyFlags compensates for a network change by
+	// clearing the previous network's defaults and reapplying.
+	applyMidnightNetworkDefaults(cfg)
+	for _, chainCfg := range cfg.namedChains {
+		applyMidnightNetworkDefaults(chainCfg)
+	}
+
+	// NOTE: Do not set a default CardanoConfig here. The network flag
+	// can be overridden after LoadConfig returns (see main.go
+	// PersistentPreRunE). Each consumer resolves the cardano config
+	// path using cfg.Network at call time instead. Topology is likewise
+	// not resolved here: it derives from Network and Topology, both of
+	// which a CLI flag may still change, so cmd/dingo loads it once
+	// after the merged configuration has been defaulted and validated.
+
+	globalConfig = cloneConfig(cfg)
+	return cfg, nil
+}
+
+func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
+	if err := envconfig.Process("cardano", cfg); err != nil {
+		return fmt.Errorf("error processing environment: %+w", err)
 	}
 	if _, present := os.LookupEnv("DINGO_DMQ_NETWORK_MAGIC"); present {
 		cfg.DMQ.networkMagicSet = true
 	}
 	if err := applyTokenRegistryHeaderSecretsEnvironment(cfg); err != nil {
-		return nil, err
+		return err
 	}
-	pluginEnviron := os.Environ()
 	if err := applySecretFileEnvironment(cfg); err != nil {
-		return nil, err
+		return err
 	}
 	if err := applyAPIPortCompatibilityEnvironment(
 		cfg,
 		pluginEnviron,
 	); err != nil {
-		return nil, fmt.Errorf(
+		return fmt.Errorf(
 			"process API port compatibility environment: %w",
 			err,
 		)
@@ -2534,8 +2978,12 @@ func LoadConfig(configFile string) (*Config, error) {
 		{hostplugin.CapabilityAPIMcp, &cfg.Plugins.API.Mcp},
 	}
 	for _, item := range pluginSelections {
-		if err := hostplugin.ApplyEnvironment(item.capability, item.selection, pluginEnviron); err != nil {
-			return nil, fmt.Errorf("process plugin environment: %w", err)
+		if err := hostplugin.ApplyEnvironment(
+			item.capability,
+			item.selection,
+			pluginEnviron,
+		); err != nil {
+			return fmt.Errorf("process plugin environment: %w", err)
 		}
 	}
 	// The environment names no capability version, so a selection present in
@@ -2543,36 +2991,16 @@ func LoadConfig(configFile string) (*Config, error) {
 	// shapes the variable prefix.
 	for name, selection := range cfg.Plugins.Extra {
 		capability := hostplugin.Capability(name + "/v0")
-		if err := hostplugin.ApplyEnvironment(capability, &selection, pluginEnviron); err != nil {
-			return nil, fmt.Errorf("process plugin environment: %w", err)
+		if err := hostplugin.ApplyEnvironment(
+			capability,
+			&selection,
+			pluginEnviron,
+		); err != nil {
+			return fmt.Errorf("process plugin environment: %w", err)
 		}
 		cfg.Plugins.Extra[name] = selection
 	}
-
-	// LoadConfig only parses and merges configuration sources; it makes
-	// no semantic judgments about the merged values. CLI flags are a
-	// higher-precedence source merged afterwards by ApplyFlags, so any
-	// defaulting or validation here would act on values a flag may
-	// still override — defaults derived from the final configuration
-	// are applied by ApplyDefaults, and semantic checks run in
-	// Validate, both called after ApplyFlags.
-	//
-	// The Midnight network defaults applied here are the exception:
-	// they let a config loaded without CLI flags resolve its per-network
-	// values, and ApplyFlags compensates for a network change by
-	// clearing the previous network's defaults and reapplying.
-	applyMidnightNetworkDefaults(cfg)
-
-	// NOTE: Do not set a default CardanoConfig here. The network flag
-	// can be overridden after LoadConfig returns (see main.go
-	// PersistentPreRunE). Each consumer resolves the cardano config
-	// path using cfg.Network at call time instead. Topology is likewise
-	// not resolved here: it derives from Network and Topology, both of
-	// which a CLI flag may still change, so cmd/dingo loads it once
-	// after the merged configuration has been defaulted and validated.
-
-	globalConfig = cloneConfig(cfg)
-	return cfg, nil
+	return nil
 }
 
 // applyAPIPortCompatibilityEnvironment maps the API port environment names
@@ -2763,6 +3191,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.TracingComplete {
 		c.TracingSampleRatio = 1
+	}
+	for _, chainCfg := range c.namedChains {
+		chainCfg.ApplyDefaults()
 	}
 }
 

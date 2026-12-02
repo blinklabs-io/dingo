@@ -2696,68 +2696,10 @@ func (s *Store) GetStakeByPools(
 	return s.getStakeByPoolsDirect(poolKeyHashes, txn)
 }
 
-// GetActivePoolStakeTotal returns the total delegated stake across every
-// active pool. The live aggregate is summed in one database-side statement;
-// when it is incomplete the total is rebuilt from the per-pool path, which
-// falls back to the UTxO table exactly as GetStakeByPools does.
+// GetActivePoolStakeTotal returns the total delegated UTxO stake across
+// every active pool, summed over their pool_live_stake rows.
 func (s *Store) GetActivePoolStakeTotal(txn types.Txn) (uint64, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return 0, err
-	}
-	slot, ok, err := activePoolTipSlot(ctx, db)
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, nil
-	}
-	epochID, err := activePoolEpochAtSlots(ctx, db, slot, slot)
-	if err != nil {
-		return 0, err
-	}
-	var delegators, withStake int64
-	var raw any
-	err = db.QueryRowContext(ctx,
-		activePoolKeyHashesAtSlotCTE+`
-SELECT COUNT(*), COUNT(NULLIF(reward_live_stake.utxo_stake, '')), `+
-			s.wideSumExpr("NULLIF(reward_live_stake.utxo_stake, '')")+`
-FROM account
-LEFT JOIN reward_live_stake
-  ON reward_live_stake.credential_tag = account.credential_tag
- AND reward_live_stake.staking_key = account.staking_key
- AND reward_live_stake.calculation_version = ?
-WHERE account.active = TRUE AND account.pool IN (
-SELECT p.pool_key_hash `+activePoolKeyHashesAtSlotFromSQL+`)`,
-		slot, slot, models.RewardStakeCalculationVersion, epochID,
-	).Scan(&delegators, &withStake, &raw)
-	if err == nil && delegators == withStake {
-		total, err := poolStakeSumUint64(raw, nil)
-		if err != nil {
-			return 0, err
-		}
-		return total, nil
-	}
-	if err != nil &&
-		!strings.Contains(strings.ToLower(err.Error()), "no such table") {
-		return 0, err
-	}
-	poolKeyHashes, err := s.GetActivePoolKeyHashes(txn)
-	if err != nil {
-		return 0, err
-	}
-	stakes, _, err := s.GetStakeByPools(poolKeyHashes, txn)
-	if err != nil {
-		return 0, err
-	}
-	var total uint64
-	for _, stake := range stakes {
-		if ^uint64(0)-total < stake {
-			return 0, errors.New("active pool stake total overflow")
-		}
-		total += stake
-	}
-	return total, nil
+	return s.poolLiveStakeTotals(txn, "pls.utxo_stake")
 }
 
 func (s *Store) GetRewardBalanceByPools(
@@ -2846,50 +2788,15 @@ func addPoolRewardSums(
 	return rows.Err()
 }
 
+// GetActivePoolRewardBalanceTotal returns the reward balances and pending
+// reward credits of the active pools' delegators, summed over their
+// pool_live_stake rows.
 func (s *Store) GetActivePoolRewardBalanceTotal(
 	txn types.Txn,
 ) (uint64, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return 0, err
-	}
-	slot, ok, err := activePoolTipSlot(ctx, db)
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, nil
-	}
-	epochID, err := activePoolEpochAtSlots(ctx, db, slot, slot)
-	if err != nil {
-		return 0, err
-	}
-	var total uint64
-	for _, sum := range []struct{ column, join string }{
-		{"account.reward", ""},
-		{"rao.amount", pendingRewardCreditJoinSQL},
-	} {
-		var raw any
-		if err := db.QueryRowContext(ctx,
-			activePoolKeyHashesAtSlotCTE+`
-SELECT `+s.wideSumExpr(sum.column)+`
-FROM account `+sum.join+`
-WHERE account.active = TRUE AND account.pool IN (
-SELECT p.pool_key_hash `+activePoolKeyHashesAtSlotFromSQL+`)`,
-			slot, slot, epochID,
-		).Scan(&raw); err != nil {
-			return 0, fmt.Errorf("sum active pool reward balances: %w", err)
-		}
-		part, err := poolStakeSumUint64(raw, nil)
-		if err != nil {
-			return 0, err
-		}
-		if ^uint64(0)-total < part {
-			return 0, errors.New("active pool reward balance total overflow")
-		}
-		total += part
-	}
-	return total, nil
+	return s.poolLiveStakeTotals(
+		txn, "pls.reward_stake", "pls.pending_reward",
+	)
 }
 
 // poolStakeSumUint64 decodes a database-side SUM of coin amounts. A total

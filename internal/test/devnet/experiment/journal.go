@@ -198,7 +198,7 @@ func (j *Journal) Err() error { j.mu.Lock(); defer j.mu.Unlock(); return j.err }
 // Any partial effects of visit must be discarded if this function fails.
 // Filesystem trial acceptance additionally requires ReadCompletedTrial.
 func ReadJournal(in io.Reader, visit func(Record) error) error {
-	reader := bufio.NewReader(in)
+	reader := bufio.NewReaderSize(in, 64*1024)
 	digest := sha256.New()
 	var count uint64
 	var elapsed int64

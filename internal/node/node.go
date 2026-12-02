@@ -149,12 +149,14 @@ func logRepeatedShutdownSignals(
 // that it is still waiting for shutdown to finish past the request deadline.
 const requestedShutdownProgressInterval = 10 * time.Second
 
+var errChainRestartRequested = errors.New("process restart requested")
+
 // runRequestedShutdown performs a stop or restart accepted over the remote
 // lifecycle service. The request deadline marks the graceful shutdown as
 // overrun and reports it, but does not abandon it: shutdown's own deadline
 // already bounds everything except storage closes, which run to completion,
 // and exiting or re-executing before they finish would leave the store with an
-// unfinished close for the next process. A restart re-executes the process
+// unfinished close for the next process. The supplied restart action runs
 // once shutdown has returned.
 func runRequestedShutdown(
 	logger *slog.Logger,
@@ -799,7 +801,8 @@ func Run(
 			"timeout", req.Timeout,
 		)
 		return runRequestedShutdown(
-			logger, *req, err, shutdown, dingo.ReExec,
+			logger, *req, err, shutdown,
+			func() error { return errChainRestartRequested },
 			requestedShutdownProgressInterval,
 		)
 	}

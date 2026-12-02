@@ -1830,22 +1830,6 @@ func (a Adapter) IsCommitteeMemberResigned(
 	)
 }
 
-func (a Adapter) RecordDRepActivityEpoch(
-	ctx context.Context,
-	credentialTag uint8,
-	drepCredential []byte,
-	activityEpoch uint64,
-	txn ledgerdb.Txn,
-) error {
-	return a.db.RecordDRepActivityEpoch(
-		ctx,
-		credentialTag,
-		drepCredential,
-		activityEpoch,
-		dbTxn(txn),
-	)
-}
-
 func (a Adapter) ResetDormantDRepEpochs(
 	ctx context.Context,
 	slot uint64,

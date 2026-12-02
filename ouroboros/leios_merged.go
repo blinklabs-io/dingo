@@ -2580,45 +2580,50 @@ func validateLeiosTxBitmap(count int, bitmaps map[uint16]uint64) error {
 // ok is false when that exact (slot, hash) occurrence
 // is not cached, its transactions are incomplete, or its slot binding is not
 // yet verified -- the ledger keys the endorser blob it persists on this
-// slot, so an unverified peer claim must not reach it. It
+// slot, so an unverified peer claim must not reach it. The semantic verdict
+// does not withhold the closure: it holds only for the announcing block it was
+// computed against (see EndorserBlockValidation), and a fork that certifies
+// the same occurrence under another announcing block must still be able to
+// apply it, which validates every transaction in that fork's own state. It
 // satisfies ledger.EndorserBlockProviderFunc.
 func (o *Ouroboros) EndorserBlockTxsByHash(
 	ebHash []byte,
 	ebSlot uint64,
 ) ([]cbor.RawMessage, bool) {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok || !data.completeTxCache() || !data.slotVerified ||
-		data.semanticValidationStatus == leiosEBValidationPending ||
-		data.semanticValidationStatus == leiosEBValidationInvalid {
+	if !ok || !data.completeTxCache() || !data.slotVerified {
 		return nil, false
 	}
 	return cloneRawMessages(data.txsRaw), true
 }
 
 // EndorserBlockDataByHash returns the verified manifest and complete
-// transaction bodies for one cached endorser-block occurrence. It satisfies
+// transaction bodies for one cached endorser-block occurrence. Like
+// EndorserBlockTxsByHash, it ignores the semantic verdict. It satisfies
 // ledger.EndorserBlockDataProviderFunc for read paths that race persistence.
 func (o *Ouroboros) EndorserBlockDataByHash(
 	ebHash []byte,
 	ebSlot uint64,
 ) ([]byte, []cbor.RawMessage, bool) {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok || !data.completeTxCache() || !data.slotVerified ||
-		data.semanticValidationStatus == leiosEBValidationPending ||
-		data.semanticValidationStatus == leiosEBValidationInvalid {
+	if !ok || !data.completeTxCache() || !data.slotVerified {
 		return nil, nil, false
 	}
 	return bytes.Clone(data.blockRaw), cloneRawMessages(data.txsRaw), true
 }
 
 // EndorserBlockValidation reports the cached semantic verdict for an endorser
-// block occurrence.
+// block occurrence as validated against basis, the hash of the ranking block
+// that announced it. The occurrence is content-addressed and shared across
+// forks, but its verdict depends on the announcing block's ledger state, so a
+// verdict recorded against a different basis is reported as Unknown.
 func (o *Ouroboros) EndorserBlockValidation(
 	ebHash []byte,
 	ebSlot uint64,
+	basis []byte,
 ) ledger.EndorserBlockValidationStatus {
 	data, ok := o.lookupLeiosEndorserBlock(ebSlot, ebHash)
-	if !ok {
+	if !ok || !slices.Equal(data.semanticValidationParent, basis) {
 		return ledger.EndorserBlockValidationUnknown
 	}
 	switch data.semanticValidationStatus {

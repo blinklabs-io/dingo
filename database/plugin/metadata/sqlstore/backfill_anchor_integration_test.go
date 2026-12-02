@@ -177,31 +177,4 @@ func testBackfillAnchorState(
 	restored, err = store.RestoreImportedAccountStates(anchor, nil)
 	require.NoError(t, err)
 	assert.Zero(t, restored)
-
-	drepCred := key(0x30)
-	require.NoError(t, store.ImportDrep(
-		&models.Drep{
-			Credential:  drepCred,
-			AddedSlot:   anchor,
-			ExpiryEpoch: 533,
-			Active:      true,
-		},
-		&models.RegistrationDrep{
-			DrepCredential: drepCred,
-			AddedSlot:      anchor,
-			DepositAmount:  500_000_000,
-		},
-		nil,
-	))
-	require.NoError(t, store.RecordDRepActivityEpoch(0, drepCred, 510, nil))
-	drep, err := store.GetDrepByCredential(0, drepCred, true, nil)
-	require.NoError(t, err)
-	require.NotNil(t, drep)
-	assert.Equal(t, uint64(533), drep.ExpiryEpoch)
-	assert.Equal(t, uint64(510), drep.LastActivityEpoch)
-	require.ErrorIs(
-		t,
-		store.RecordDRepActivityEpoch(0, key(0x31), 510, nil),
-		models.ErrDrepActivityNotUpdated,
-	)
 }

@@ -5987,17 +5987,6 @@ consistent import fail. Protocol version 9 retains its historical reverse-
 membership semantics. Completed backfills are not rerun by this finalization
 change.
 
-DRep votes and registration or update certificates replayed below the anchor
-record each DRep's `last_activity_epoch`, which the snapshot does not carry,
-and leave the imported `expiry_epoch` unchanged. The snapshot's expiry already
-reflects the dormant epochs and proposal-driven bumps that replay never sees.
-
-A governance proposal replayed below the anchor keeps the imported row when the
-snapshot holds it. Any other replayed proposal was settled before the anchor
-(enacted, expired, or dropped, with its deposit refunded or its action paid),
-so it is stored as expired and dropped at its own epoch and slot and no later
-boundary selects it for ratification, expiry, or refund.
-
 Backfill resolves each epoch's protocol parameters when replay reaches it,
 after the proposals of the epoch before have been stored, and follows the live
 rollover: the classic updates agreed for the boundary are enacted under the era
@@ -6069,7 +6058,7 @@ updates preserve the previous activity and expiry epochs.
 
 | Table | Columns | Keys / indexes | Relationships and notes |
 |---|---|---|---|
-| `drep` | `id`, `credential_tag`, `credential`, `anchor_url`, `anchor_hash`, `added_slot`, `last_activity_epoch`, `expiry_epoch`, `active` | PK `id`; unique `(credential_tag, credential)`; indexes `added_slot`, `last_activity_epoch`, `expiry_epoch`, `active` | Current DRep state. `credential_tag`: 0 key-hash, 1 script-hash. The composite unique key distinguishes same-hash key and script DReps. The `active` index supports reconcile scans for live DReps. Activity updates set `last_activity_epoch` and `expiry_epoch` from the containing epoch and active protocol parameters; expiry changes and dormant-boundary extensions are rollbackable. PV9 registration uses accumulated dormant epochs. Mithril imports carry snapshot expiry and dormancy state but do not provide last-activity epochs; imported rows therefore retain `last_activity_epoch = 0`. Historical replay at or below the Mithril anchor records activity without recomputing expiry: the imported expiry already includes dormant epochs and proposal-driven bumps, and the dormancy counter is not advanced by replay. `expiry_epoch = 0` means unset and is exempt from expiry by both `drepActiveAtEpoch` (`ledger/governance/epoch.go`) and the expiry sweep, whose predicate is `expiry_epoch > 0 AND expiry_epoch <= ?`; a Mithril import therefore carries `expiry_epoch` from the snapshot `DRepState` (`ledgerstate.importDReps`), since leaving it unset would hold every imported DRep in `countActiveDReps` and inflate the ratification quorum denominator. `last_activity_epoch` is not carried by the import and imported rows are written `active = 1`. `drep_expiry_history` journals activity/expiry values by effective slot; `drep_dormancy_state/history` tracks consecutive no-proposal epochs for PV9 registration, and proposal resets happen before certificates. `drep_delegator` tracks rollbackable stake-credential membership for each DRep, including snapshot-imported reverse sets.
+| `drep` | `id`, `credential_tag`, `credential`, `anchor_url`, `anchor_hash`, `added_slot`, `last_activity_epoch`, `expiry_epoch`, `active` | PK `id`; unique `(credential_tag, credential)`; indexes `added_slot`, `last_activity_epoch`, `expiry_epoch`, `active` | Current DRep state. `credential_tag`: 0 key-hash, 1 script-hash. The composite unique key distinguishes same-hash key and script DReps. The `active` index supports reconcile scans for live DReps. Activity updates set `last_activity_epoch` and `expiry_epoch` from the containing epoch and active protocol parameters; expiry changes and dormant-boundary extensions are rollbackable. PV9 registration uses accumulated dormant epochs. Mithril imports carry snapshot expiry and dormancy state but do not provide last-activity epochs; imported rows therefore retain `last_activity_epoch = 0`. `expiry_epoch = 0` means unset and is exempt from expiry by both `drepActiveAtEpoch` (`ledger/governance/epoch.go`) and the expiry sweep, whose predicate is `expiry_epoch > 0 AND expiry_epoch <= ?`; a Mithril import therefore carries `expiry_epoch` from the snapshot `DRepState` (`ledgerstate.importDReps`), since leaving it unset would hold every imported DRep in `countActiveDReps` and inflate the ratification quorum denominator. `last_activity_epoch` is not carried by the import and imported rows are written `active = 1`. `drep_expiry_history` journals activity/expiry values by effective slot; `drep_dormancy_state/history` tracks consecutive no-proposal epochs for PV9 registration, and proposal resets happen before certificates. `drep_delegator` tracks rollbackable stake-credential membership for each DRep, including snapshot-imported reverse sets.
 | `drep_expiry_history` | `id`, `credential_tag`, `credential`, `added_slot`, `last_activity_epoch`, `expiry_epoch` | PK `id`; unique `(credential_tag, credential, added_slot)`; index `added_slot` | Canonical per-slot journal for activity and expiry values. Rollback and point-in-time DRep reads restore the latest surviving row. Migration v37 seeds the current value at the latest known DRep event. |
 | `drep_expiry_epoch_event` | `added_slot` | PK `added_slot` | Idempotence marker for each dormant DRep expiry extension at an empty-proposal epoch boundary. |
 | `drep_dormancy_state` | `id`, `dormant_epochs` | PK `id` (singleton row id 1) | Consecutive epoch count with no governance proposals, used for PV9 registration expiry. |
@@ -6078,7 +6067,7 @@ updates preserve the previous activity and expiry epochs.
 | `registration_drep` | `id`, `credential_tag`, `drep_credential`, `anchor_url`, `anchor_hash`, `certificate_id`, `added_slot`, `deposit_amount` | PK `id`; unique `(credential_tag, drep_credential, added_slot)`; index `certificate_id` | DRep registration certificate. `credential_tag` mirrors `drep.credential_tag` for the registered DRep. |
 | `deregistration_drep` | `id`, `credential_tag`, `drep_credential`, `certificate_id`, `added_slot`, `deposit_amount` | PK `id`; indexes `(credential_tag, drep_credential)`, `certificate_id`, `added_slot` | DRep deregistration certificate. |
 | `update_drep` | `id`, `credential_tag`, `credential`, `anchor_url`, `anchor_hash`, `certificate_id`, `added_slot` | PK `id`; indexes `(credential_tag, credential)`, `certificate_id`, `added_slot` | DRep update certificate. |
-| `governance_proposal` | `id`, `tx_hash`, `action_index`, `action_type`, `proposed_epoch`, `expires_epoch`, `parent_tx_hash`, `parent_action_idx`, `enacted_epoch`, `enacted_slot`, `ratified_epoch`, `ratified_slot`, `policy_hash`, `anchor_url`, `anchor_hash`, `deposit`, `return_address`, `gov_action_cbor`, `expired_epoch`, `expired_slot`, `added_slot`, `deleted_slot` | PK `id`; unique `(tx_hash, action_index)`; composite `(parent_tx_hash, parent_action_idx)` (`idx_gov_proposal_parent`); indexes action type, epochs, lifecycle slots, `added_slot`, `deleted_slot` | Governance action lifecycle. The ledger writes a row only for a proposal that passes the era's proposal rule: its persistence re-applies that rule to a ParameterChange, so values rejected by the active era and protocol-version rule leave no row on replay or gap-block processing, even where transaction validation is skipped. The IndexerDB's backfill applies no proposal rule: it indexes only blocks the chain accepted and stores every proposal they hold, refusing only a value its columns cannot represent. Ledger-state snapshot import writes the snapshot's proposal rows without running the rule. During a catch-up reconcile, a proposal still present in the local Conway proposal set but absent from the newer snapshot is soft-deleted at the snapshot tip so ratification, parent checks, and deposit refunds cannot consume stale state. Votes join by `governance_vote.proposal_id`. `gov_action_cbor` stores the era-specific GovAction CBOR used for enactment and transaction validation; replay may rewrite ratified parameter-change actions at an era boundary, such as Conway to Dijkstra, so old databases should be rebuilt from chain data when this encoding changes. `expires_epoch` is inclusive; validation derives its final slot from the proposal epoch's start and epoch length. The ledger view exposes rows without `enacted_epoch` or a `governance_proposal_drop` row as members of the Conway proposals set -- an expired action stays a member, and may still be named as a parent or refused a vote by its expiry epoch, until the boundary that drops it -- while the latest enacted rows for the four CIP-1694 purposes are exposed separately as purpose roots. Same-boundary epoch replay reads proposals whose `enacted_epoch/enacted_slot` or `expired_epoch/expired_slot` already match the boundary to restore treasury/reward side effects after stake reward pot reset. `expired_epoch`/`expired_slot` mark a proposal ineligible; they do not by themselves refund its deposit -- see `governance_proposal_drop`. Historical replay at or below a Mithril anchor stores a proposal the snapshot did not import as expired and dropped at its own epoch and slot, so later boundaries do not select it again for ratification, expiry, or refund. |
+| `governance_proposal` | `id`, `tx_hash`, `action_index`, `action_type`, `proposed_epoch`, `expires_epoch`, `parent_tx_hash`, `parent_action_idx`, `enacted_epoch`, `enacted_slot`, `ratified_epoch`, `ratified_slot`, `policy_hash`, `anchor_url`, `anchor_hash`, `deposit`, `return_address`, `gov_action_cbor`, `expired_epoch`, `expired_slot`, `added_slot`, `deleted_slot` | PK `id`; unique `(tx_hash, action_index)`; composite `(parent_tx_hash, parent_action_idx)` (`idx_gov_proposal_parent`); indexes action type, epochs, lifecycle slots, `added_slot`, `deleted_slot` | Governance action lifecycle. The ledger writes a row only for a proposal that passes the era's proposal rule: its persistence re-applies that rule to a ParameterChange, so values rejected by the active era and protocol-version rule leave no row on the ledger's replay or gap-block processing, even where transaction validation is skipped. The IndexerDB replays from genesis with the ledger's expiry and drop boundaries; it does not re-apply the proposal rule to blocks the chain accepted, so it stores every proposal the chain holds. Ledger-state snapshot import writes the snapshot's proposal rows without running the rule. During a catch-up reconcile, a proposal still present in the local Conway proposal set but absent from the newer snapshot is soft-deleted at the snapshot tip so ratification, parent checks, and deposit refunds cannot consume stale state. Votes join by `governance_vote.proposal_id`. `gov_action_cbor` stores the era-specific GovAction CBOR used for enactment and transaction validation; replay may rewrite ratified parameter-change actions at an era boundary, such as Conway to Dijkstra, so old databases should be rebuilt from chain data when this encoding changes. `expires_epoch` is inclusive; validation derives its final slot from the proposal epoch's start and epoch length. The ledger view exposes rows without `enacted_epoch` or a `governance_proposal_drop` row as members of the Conway proposals set -- an expired action stays a member, and may still be named as a parent or refused a vote by its expiry epoch, until the boundary that drops it -- while the latest enacted rows for the four CIP-1694 purposes are exposed separately as purpose roots. Same-boundary epoch replay reads proposals whose `enacted_epoch/enacted_slot` or `expired_epoch/expired_slot` already match the boundary to restore treasury/reward side effects after stake reward pot reset. `expired_epoch`/`expired_slot` mark a proposal ineligible; they do not by themselves refund its deposit -- see `governance_proposal_drop`. |
 | `governance_proposal_order` | `proposal_id`, `tx_index` | PK `proposal_id` | Companion table recording a proposal's position in Conway submission order within its `added_slot`: the transaction's index in its block, or for a proposal imported from a ledger-state snapshot, its position in the snapshot's proposal sequence (all proposals of one epoch share that epoch's anchor slot). RATIFY and ENACT reads order equal-slot proposals by it, then by `action_index`. A companion table for the same reason as `governance_proposal_drop`. FK `proposal_id` references `governance_proposal.id` with cascade deletion, and `DeleteGovernanceProposalsAfterSlot` also deletes the rows of the proposals it removes explicitly. `SetGovernanceProposal` writes the row only when the caller supplies a position, so rewriting a loaded proposal without one keeps the stored position. The v33 migration backfills rows from each proposal's stored `transaction.block_index`; a proposal without a stored transaction (one imported before v33) has no row and keeps the pre-v33 `tx_hash` order until it leaves the proposal set, or until the database is rebuilt from a fresh import. |
 | `governance_proposal_drop` | `proposal_id`, `dropped_epoch`, `dropped_slot` | PK `proposal_id`; indexes `dropped_epoch`, `dropped_slot` | Companion table recording when an expired proposal's deposit was actually returned and the proposal reached final consideration. cardano-ledger does not refund an expired action's deposit in the same epoch it is marked expired -- that happens one full epoch later, the same one-epoch delay ratification has before enactment. A separate table rather than columns on `governance_proposal` avoids widening a table v16 (`governance-proposal-optional-anchor`) already rebuilds via rename-and-recreate with an unqualified `SELECT *`, which cannot tolerate columns added after it. FK `proposal_id` references `governance_proposal.id` with cascade deletion. A row's absence means the proposal, if expired, is still awaiting its drop. The v17 backfill stamps every proposal an upgraded database had already expired, because the pre-v17 tick refunded at expiry; without it the new drop step would return each of those deposits a second time at the first boundary after the upgrade. |
 | `governance_proposal_ratification_history` | `id`, `proposal_id`, `transition_slot`, `ratified_epoch`, `ratified_slot` | PK `id`; indexes `transition_slot`, `(proposal_id, transition_slot, id)` | Rollback journal for proposal ratification lifecycle. A paired epoch/slot records ratification; NULL marker values record an explicit return to pending. FK `proposal_id` references `governance_proposal.id` with cascade deletion. Rollback deletes transitions above the target and restores the latest remaining state, with `id` breaking ties between transitions at the same slot. |
@@ -6186,7 +6175,8 @@ process the same pointer unless the claim expires before a result is recorded.
 |---|---|---|---|
 | `pool_stake_snapshot` | `id`, `epoch`, `snapshot_type`, `pool_key_hash`, `total_stake`, `stake_denominator`, `delegator_count`, `captured_slot`, `vrf_key_hash`, `leios_key_public`, `leios_key_possession_proof`, `leios_key_registration_epoch`, `calculation_version`, `reward_account_auto_vote`, `reward_account_auto_vote_resolved` | PK `id`; unique `(epoch, snapshot_type, pool_key_hash)` | Per-pool stake snapshots. Authoritative `"mark"` rows aggregate the transactionally maintained `reward_live_stake` rows at the exact rollover SNAP point; a capture with no usable SNAP-point read reconstructs them at `captured_slot` from historical delegation, UTxO liveness, and reward deltas instead. Migration `v55` adds nullable `vrf_key_hash`; imported active rows preserve `IndividualPoolStake.individualPoolStakeVrf`, and imported Mark/Set/Go rows preserve the VRF key in their pool parameters, so header validation uses the key frozen with the electing stake rather than the current registration after a rotation. Existing rows remain NULL and use registration history. Migration `v5` adds nullable `leios_key_public` and `leios_key_possession_proof`: SNAP copies the registration effective during the ended epoch so a later key rotation cannot change that committee; legacy rows remain NULL/keyless rather than being backfilled from current pool state. Migration `v26` adds nullable `leios_key_registration_epoch`; SNAP records the effective registration epoch when retained epoch history can establish it. If the selected effective registration is known but its age predates available epoch history, or is a Mithril-imported registration without its source slot, the snapshot retains its key bytes with a NULL registration epoch. `ledger.LedgerView.GetLeiosKeys` does not expose unknown-age keys for voting or certificate validation because the protocol TTL cannot be verified without that epoch. Mithril import preserves key bytes carried by Mark/Set/Go pool parameters and the `"actv"` `NewEpochState.pool-distr` entry even when age is unavailable; this is distinct from an absent key, but does not make the key eligible. Values remain unverified in storage; `ledger/leios` verifies the proof before using an age-eligible key. `calculation_version` identifies the stake-accounting algorithm for Mark/Set/Go rows; zero denotes pre-provenance data. Mithril-imported `"actv"` rows store the stake fraction as `total_stake / stake_denominator` for the imported epoch. A rollback deletes every snapshot row of an epoch above the newest surviving `epoch` row. Mark snapshot refreshes atomically replace all rows for the same `(epoch, snapshot_type)` before inserting the freshly captured set, so disappeared pools cannot remain in the snapshot. `GetPoolStakeSnapshotsForPools` reads a named subset for one `(epoch, snapshot_type)` via `pool_key_hash IN (...)` on the unique key, chunked over the dialect's parameter limit (999 on SQLite, 65535 on PostgreSQL/MySQL) so a long filter costs a bounded number of statements rather than one per pool; the callers include the Leios epoch-key provider, Blockfrost `/pools/extended`, and the pool filters of the node-to-client `GetPoolDistr2` query and UTxO RPC `v1beta QueryService.ReadState`. `GetPoolStakeSnapshotsByEpochBounded` adds an ordered SQL `LIMIT` for unfiltered callers that must reject oversized snapshots before loading every row. A named pool with no row is absent from the result rather than returned at zero stake. Logical joins to `epoch.epoch_id` and `pool.pool_key_hash`. |
 | `epoch_summary` | `id`, `epoch`, `total_active_stake`, `total_pool_count`, `total_delegators`, `epoch_nonce`, `boundary_slot`, `snapshot_ready` | PK `id`; unique `epoch` | Aggregate epoch snapshot state, written by the same transaction that captures the Mark snapshot. Retained for the life of the database (see the retention note below), so it is the durable record of every epoch boundary the node captured and a missing row means the boundary was never captured. A rollback deletes the rows of every epoch above the newest surviving `epoch` row (here and in `pool_stake_snapshot`), so an epoch the selected chain no longer reached has no summary or snapshot; re-crossing a boundary upserts the row, replacing the stake/pool/delegator totals, nonce, and boundary slot; `snapshot_ready` is sticky (`snapshot_ready OR excluded.snapshot_ready`) so a later partial write cannot clear it. `GetTotalActiveStake` reads `total_active_stake` from here for `"mark"` queries whenever `snapshot_ready` is set, which keeps historical epoch totals answerable after the per-pool rows are pruned. |
-| `reward_live_stake` | `id`, `credential_tag`, `staking_key`, `pool_key_hash`, `utxo_stake`, `reward_stake`, `total_stake`, `registered`, `pool_delegation_slot`, `pool_delegation_block_index`, `pool_delegation_cert_index`, `updated_slot`, `calculation_version` | PK `id`; unique `(credential_tag, staking_key)`; index `(pool_key_hash, credential_tag, staking_key)` | Live per-stake-credential aggregate maintained transactionally with UTxO, account, delegation, and reward-balance writes. `calculation_version` is set on every rebuild and incremental update. Authoritative epoch-boundary capture reads all registered, delegated rows through `GetLiveStakeInputsForPools`: zero-stake rows contribute to Mark delegator counts, while positive rows also become `reward_stake_input`. The pool/credential index supports this ordered boundary scan without retaining the legacy index on `total_stake`. `RebuildRewardLiveStake` rewrites the table in contiguous `(credential_tag, staking_key)` key-range batches inside the caller's single transaction. The SQLStore Mithril bootstrap finalizer `RebuildRewardLiveStakeFromRunningTotals` uses separate metadata transactions for validation/cleanup and each key-range batch when no caller transaction is supplied; a caller-supplied transaction retains its boundary. Both rebuilds read stake-assignment history only for keys whose account is active with a pool, so their cost is linear in the live key count and independent of the history left by deregistered keys; each logs progress with an ETA. `RewardLiveStakeNeedsBackfill` compares calculation version, keys, values, registration, and delegation state with canonical metadata, scanning every live `utxo` row twice; the ledger's database keeps no such table, so node startup runs it on none. The `(credential_tag, staking_key)` uniqueness protects the invariant that each stake credential contributes to exactly one reward aggregate and pool input. `pool_key_hash` mirrors `account.pool`, but only when `refreshRewardLiveStakeAggregate` runs for the credential, which a POOLREAP does not trigger — so `ClearDelegationsToRetiredPool` nulls it here alongside the account row, resetting `pool_delegation_slot`/`pool_delegation_block_index`/`pool_delegation_cert_index` to zero and stamping `updated_slot` with the boundary slot. Since `GetLiveStakeInputsForPools` selects on this column, leaving it behind would keep the reaped pool's delegators in the stake distribution the boundary capture reads. `updated_slot` is written on every refresh and read by nothing, so migration 59 dropped its index. A refresh that leaves `pool_key_hash` unchanged omits it from the upsert's conflict branch (`rewardLiveStakeUpsertKeepPoolQuery`, and `BatchOverlayUpdateRewardLiveStakeKeepPool` on the batch overlay path) so the pool index is not rewritten. |
+| `reward_live_stake` | `id`, `credential_tag`, `staking_key`, `pool_key_hash`, `utxo_stake`, `reward_stake`, `total_stake`, `registered`, `pool_delegation_slot`, `pool_delegation_block_index`, `pool_delegation_cert_index`, `updated_slot`, `calculation_version` | PK `id`; unique `(credential_tag, staking_key)`; index `(pool_key_hash, credential_tag, staking_key)` | Live per-stake-credential aggregate maintained transactionally with UTxO, account, delegation, and reward-balance writes. `calculation_version` is set on every rebuild and incremental update. Authoritative epoch-boundary capture reads all registered, delegated rows through `GetLiveStakeInputsForPools`: zero-stake rows contribute to Mark delegator counts, while positive rows also become `reward_stake_input`. The pool/credential index supports this ordered boundary scan without retaining the legacy index on `total_stake`. `RebuildRewardLiveStake` rewrites the table in contiguous `(credential_tag, staking_key)` key-range batches inside the caller's single transaction. The SQLStore Mithril bootstrap finalizer `RebuildRewardLiveStakeFromRunningTotals` uses separate metadata transactions for validation/cleanup and each key-range batch when no caller transaction is supplied; a caller-supplied transaction retains its boundary. Both rebuilds read stake-assignment history only for keys whose account is active with a pool, so their cost is linear in the live key count and independent of the history left by deregistered keys; each logs progress with an ETA. `RewardLiveStakeNeedsBackfill` compares calculation version, keys, values, registration, and delegation state with canonical metadata, scanning every live `utxo` row twice; the ledger's database keeps no such table, so node startup runs it on none. `HealRewardLiveStake` is the IndexerDB's startup check instead (see "Per-pool live stake"): it compares rows with their accounts only, without the UTxO scan, and refreshes the rows that disagree. The `(credential_tag, staking_key)` uniqueness protects the invariant that each stake credential contributes to exactly one reward aggregate and pool input. `pool_key_hash` mirrors `account.pool`, but only when `refreshRewardLiveStakeAggregate` runs for the credential, which a POOLREAP does not trigger — so `ClearDelegationsToRetiredPool` nulls it here alongside the account row, resetting `pool_delegation_slot`/`pool_delegation_block_index`/`pool_delegation_cert_index` to zero and stamping `updated_slot` with the boundary slot. Since `GetLiveStakeInputsForPools` selects on this column, leaving it behind would keep the reaped pool's delegators in the stake distribution the boundary capture reads. `updated_slot` is written on every refresh and read by nothing, so migration 59 dropped its index. A refresh that leaves `pool_key_hash` unchanged omits it from the upsert's conflict branch (`rewardLiveStakeUpsertKeepPoolQuery`, and `BatchOverlayUpdateRewardLiveStakeKeepPool` on the batch overlay path) so the pool index is not rewritten. |
+| `pool_live_stake` | `pool_key_hash`, `utxo_stake`, `reward_stake`, `pending_reward`, `delegators` | PK `pool_key_hash` (SQLite `WITHOUT ROWID`; MySQL `VARBINARY(255)`); the amounts and count are `BIGINT` | Per-pool sums over the `reward_live_stake` rows that delegate to the pool (`registered` and a non-empty `pool_key_hash`): their `utxo_stake`, their `reward_stake`, the pending reward credits of their credentials (spendable, unguarded, unfolded `reward_account_output` rows of a credited `reward_credit_round`), and their count. An empty amount counts as zero. Written in the transaction of every write that changes those inputs (see "Per-pool live stake" below), so a committed row always equals the sums over the committed rows; a pool whose delegators all left keeps a row of zeros until a POOLREAP deletes it. Read by `GetActivePoolStakeTotal`, `GetActivePoolRewardBalanceTotal` and `GetPoolLiveStakes`. IndexerDB (API) data: the ledger never reads it. Logical join to `pool.pool_key_hash`. Migration `pool-live-stake`. |
 | `reward_ada_pots` | `id`, `epoch`, `treasury`, `reserves`, `fees`, `rewards`, `captured_slot`, `imported_epoch_fees` | PK `id`; unique `epoch`; index `captured_slot` | Reward ADA pots captured at an epoch boundary, except epoch 0's, which is seeded from the slot-0 genesis baseline because epoch 0 has no rollover. Reward application reads the row for its pots epoch and skips the epoch when it is absent. `imported_epoch_fees` (nullable, migration `v24`) stores fees accumulated in a Mithril anchor's epoch up to and including the anchor block (`UTxOState.utxosFees` minus `SnapShots.ssFee`). For an imported row whose anchor lies within its epoch, `epochengine.RewardEpochFees` adds this value to locally stored fees after the anchor; it leaves the full-epoch local sum unchanged for live rows. Migrations `v24` and `v25` mark legacy Mithril databases for repair when the anchor has no imported fee basis, including databases whose older import path left no anchor reward-pot row. Before serving, Dingo automatically reconciles core- and API-mode databases in place from the latest certified Mithril v2 state after verifying chain ancestry; this does not clear the database. Repair imports roll back slot-scoped metadata after the selected ledger state. When the artifact trails the local tip, repair retains only the canonical block tail after that state for normal replay and removes other volatile blocks above that state. API mode also rebuilds historical metadata through the certified ledger anchor. If the selected state predates the recorded stable ledger point, startup waits and retries every five minutes with the database intact; cancelling startup leaves the repair marker pending. Retained for the life of the database (see the retention note below). |
 | `reward_snapshot` | `id`, `epoch`, `snapshot_type`, `total_active_stake`, `total_pool_count`, `total_delegators`, `captured_slot`, `boundary_slot`, `epoch_nonce`, `protocol_version`, `authoritative`, `calculation_version`, `excluded_active_stake` | PK `id`; unique `(epoch, snapshot_type)`; indexes `captured_slot`, `boundary_slot` | Reward snapshot metadata recorded by the epoch rotation path. `authoritative` is `true` for a snapshot captured inside the ledger epoch-rollover write transaction (`CaptureEpochBoundarySnapshot`), which is the only capture of an epoch boundary: a capture that fails fails the rollover, and nothing captures that boundary afterwards. The rows `CaptureGenesisSnapshot` seeds at startup are `true` as well. It is `false` for a provisional row reconstructed from a Mithril-imported snapshot, which the capture of the same `(epoch, snapshot_type)` overwrites. `protocol_version` is the protocol major version the snapshot's new epoch runs at, taken from the post-enactment protocol parameters, so it matches the `EpochTransitionEvent` published for the same boundary; a boundary that crosses two eras in one block captures the snapshot after both hard-fork transitions so the recorded major is the final era's, not the source era's. Seeded and Mithril-imported rows leave it zero. `total_active_stake` is the reward calculation's sigma_a denominator: every registered, non-expired credential holding a delegation at the snapshot slot, counted independently of the stake-pool set, matching cardano-ledger's `ssTotalActiveStake`. It therefore covers both a credential whose pool was excluded from `reward_pool_input` for missing or malformed registration data and one whose pool has left the active pool set entirely (retired or de-registered), which earns nothing but still counts in the denominator. Enumerating it from the active pool set instead understated it by the second group, uniformly under-crediting every reward on the node. `total_pool_count` and `total_delegators` describe the `reward_pool_input` rows actually written. `excluded_active_stake` (nullable) is the exact portion of `total_active_stake` contributed by pools with no `reward_pool_input` row, of either kind; when set, reward calculation requires the `reward_pool_input` rows' delegated stake to sum to precisely `total_active_stake` minus this value, and a `NULL` row (captured before this column existed) falls back to the older, weaker check that the rows sum to no more than `total_active_stake`. `calculation_version` ties authoritative Mark metadata to the stake algorithm that produced its pool rows; version 2 carries that full denominator, while a version 1 row understates it for any epoch that excluded a pool. Retained for the life of the database. Guard claim/release require the same non-nil metadata transaction. |
 | `reward_seed_failure` | `epoch`, `snapshot_type`, `failure_reason`, `captured_slot` | PK `(epoch, snapshot_type)` | Durable provenance for an imported reward basis that failed reconciliation or lacked historical protocol parameters. Ledgerstate writes or replaces it in the import transaction, the reward boundary includes the reason when the corresponding `reward_snapshot` is absent, and successful seeding clears it. Rollback removes markers above the rollback slot. |
@@ -6315,7 +6305,8 @@ one:
    authoritative scan, and `RebuildRewardLiveStake` corrects the whole table on
    any mismatch. It is exercised directly by
    `TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal`. The ledger's
-   database keeps no such table, so node startup runs neither.
+   database keeps no such table, so node startup runs neither; the IndexerDB
+   runs the narrower `HealRewardLiveStake` (see "Per-pool live stake").
 
 The invariant every incremental caller must hold is narrower than "knows the
 amount": **a delta states the change this write actually made to the `utxo`
@@ -6361,6 +6352,76 @@ back to the authoritative scan to establish a baseline rather than trusting a
 delta against an unknown prior value; this is cheap specifically because such
 a credential has, by construction, few live UTxOs at that point.
 
+#### Per-pool live stake
+
+`pool_live_stake` lets the network live stake read one row per active pool
+instead of every delegator. Its invariant: at every commit, each pool's row
+equals the sums over the committed `reward_live_stake` rows delegating to it
+and their credentials' pending credits. It follows `reward_live_stake`, not
+`account`, so it equals the account scans `GetStakeByPools` and
+`GetRewardBalanceByPools` while `reward_live_stake` mirrors its accounts, which
+the refresh on every account write maintains. Every writer updates the row in
+its own transaction:
+
+| Writer | Change |
+|---|---|
+| `applyRewardLiveStakeAggregateWithPrior` (every per-credential refresh: block application, deltas, rewards, withdrawals, folds into `account.reward`, account restore and rollback sweeps, genesis) | Reads the stored row's share (pool, `utxo_stake`, `reward_stake`, registration) with its running total, then adds the difference to the new share. A credential that leaves or joins a pool moves its count and its pending credits, summed for that credential, with it. |
+| `RestoreImportedAccountStates`, `DeactivateAccounts` | Read the credentials their bulk account update changes (a restored registration or delegation, a deactivated active account), then refresh each one's row as above, keeping its stored running UTxO total. |
+| The Leios closure overlay's `writeStakeRowStates` | The same move, from each credential's stored row to the row it writes. |
+| `ClearDelegationsToRetiredPool` | Deletes the reaped pool's row; no row delegates to it any more. |
+| `HealRewardLiveStake` (IndexerDB startup) | Refreshes each credential whose row disagrees with its account, moving its share as the per-credential refresh does. |
+| `RebuildRewardLiveStake`, `RebuildRewardLiveStakeFromRunningTotals` and the batched finalizer | Recompute every row after their clear or orphan deletion, then each key range subtracts the sums of the rows it replaces and adds those of the rows it writes, in the range's transaction, so an interrupted batched rebuild commits consistent rows. |
+| `AddAppliedRewardCreditRound` | Crediting a round not yet credited adds the pending credits of that round's outputs, per pool, read through the `epoch`-leading unique index; the cost follows that round's outputs, every one of which becomes pending. Re-crediting a credited round changes nothing. |
+| `SetPendingRewardCreditRounds` | Recomputes every `pending_reward`: it replaces the whole credited set. No production path calls it. |
+| `DeleteRewardStateAfterSlot` | Recomputes every `pending_reward` when the rollback drops a credited round or an output of one; the check probes `reward_credit_round.boundary_slot` and `idx_reward_account_output_captured_slot`, so a rollback that changes no pending credit visits only the rows it deletes. |
+| `SaveRewardAccountOutputs`, `DeleteRewardOutputsForEpoch` | Recompute every `pending_reward` when the outputs belong to a credited round; outputs saved before their round is credited change nothing. |
+| `FoldRewardAccountOutputs`, `FoldPendingRewardAccountOutputs`, `ClaimPendingRewardCreditsForCredential`, `ClaimUnfoldedRewardCredits` | Subtract the credits they fold from the pool each credential's row delegates to. On PostgreSQL and MySQL each reads the pending outputs it folds with `FOR UPDATE` before marking them, so a concurrent fold or claim of the same outputs waits, re-reads them as folded and subtracts nothing. |
+
+A block's writes therefore add one upsert of a small row per touched delegated
+credential whose stake or reward changed (`AddPoolLiveStake`, a prepared hot
+statement), plus a pending-credit lookup when a credential changes pool. The amounts are signed `BIGINT`: every lovelace amount
+fits, and a stored amount past `int64` fails the write rather than wrapping.
+`TestPoolLiveStakeMatchesAccountScan` drives every writer above except the two
+import-baseline writers, which `TestPoolLiveStakeFollowsImportedAccountWriters`
+covers, and compares each row and both network totals with the account scans
+after every step;
+`TestPoolLiveStakeRangeRebuildMovesShares` checks each committed range of the
+batched rebuild, and `TestLeiosRetainedStakeMatchesPerTransactionState` the
+overlay against the per-transaction path. The table is not a deferred index
+and the far-behind catch-up drops nothing it uses.
+
+Migration `pool-live-stake` (identifier derived from its name, after
+`asset-holding-deleted-slot`, declared in `migration-manifests/`, with native
+PostgreSQL and MySQL SQL) creates `pool_live_stake` and fills it with a batched
+backfill: each batch takes the next pools in key order that a registered
+`reward_live_stake` row delegates to (cursor: hex of the last pool key hash,
+200 pools per batch), sums their rows and their credentials' pending credits in
+Go, and replaces each pool's row, so a repeated batch is idempotent. A batch's
+cost follows its pools' delegators. `TestPoolLiveStakeBackfillSumsExistingRows`
+pins the backfill. The backfill sums `reward_live_stake` as it stands, so the
+table keeps its invariant, but on a database written before every account
+writer refreshed its credential's row, that row can disagree with its account:
+missing for an active account, or still registered to a pool after
+`DeactivateAccounts` or `RestoreImportedAccountStates` changed the account.
+Building the IndexerDB writer therefore runs `HealRewardLiveStake` once, before
+the writer or an API reads the store. One query selects the active accounts
+whose row is missing, has no UTxO stake, is unregistered or names another pool,
+and the registered rows whose account is inactive or gone; each selected
+credential then gets the per-credential refresh (its UTxO stake summed from
+`utxo`, its share moved between pools), in one transaction stamped with the
+metadata tip slot. A store with no drift pays only that query: a range of
+`idx_account_active_pool_staking_key` over the active accounts and a full scan
+of `reward_live_stake` (no index covers `registered`), each with one probe of
+the other table's credential index, which SQLite is held to with `INDEXED BY`
+since stale planner statistics otherwise choose a full inner scan per row. A
+row of another calculation version is not drift: its pool share is unchanged,
+and a version bump rewrites every row, which needs the batched
+`RebuildRewardLiveStake`, not a per-credential refresh at startup. No startup
+path runs that rebuild on a version change today, so a bump must ship its own. Filtering the backfill on `account.active` instead would break
+the invariant: the next refresh of such a credential subtracts the share its
+stored row holds. `TestIndexerServiceHealsMissingLiveStakeRow` and
+`TestIndexerServiceHealsDeactivatedLiveStakeRow` cover both directions.
+
 #### Stake bookkeeping index set
 
 SQLite rewrites every index over a column named in an `UPDATE` or an
@@ -6384,7 +6445,7 @@ naming columns they do not change.
 | `idx_account_drep` | dropped | Prefix of `idx_account_drep_active_staking_key`. |
 | `idx_account_drep_active_staking_key`, `idx_account_drep_type_active_staking_key`, `idx_account_active_pool_staking_key` | kept | DRep power, delegator and pool-delegator readers. Written only when drep, drep type, active or pool change. |
 
-Account lookups by one DRep credential (`GetDRepDelegators`, `GetDRepDelegatorsAtSlot`, `GetDRepVotingPower`, and the protocol-version-10 delegator clear in `removeAllDrepDelegators`) match `drep_type` as `+drep_type = ?`. When the sampled planner statistics hold no account with the requested DRep type, as after an `ANALYZE` taken before any script-hash DRep delegation, SQLite rates `idx_account_drep_type_active_staking_key` as selective as `idx_account_drep_active_staking_key` and can choose it, although it matches every account delegated to a DRep of that type. The unary plus keeps `drep_type` out of index selection; PostgreSQL and MySQL accept it on an integer column, and dialect translation leaves it unchanged.
+Account lookups by one DRep credential (`GetDRepDelegators`, `GetDRepDelegatorsAtSlot`, and the protocol-version-10 delegator clear in `removeAllDrepDelegators`) match `drep_type` as `+drep_type = ?`. When the sampled planner statistics hold no account with the requested DRep type, as after an `ANALYZE` taken before any script-hash DRep delegation, SQLite rates `idx_account_drep_type_active_staking_key` as selective as `idx_account_drep_active_staking_key` and can choose it, although it matches every account delegated to a DRep of that type. The unary plus keeps `drep_type` out of index selection; PostgreSQL and MySQL accept it on an integer column, and dialect translation leaves it unchanged.
 
 `updateCertificateAccount` reads the stored `active`, `pool`, `drep` and
 `drep_type` and names only the changed ones in the conflict branch of the
@@ -6581,7 +6642,12 @@ After historical metadata backfill, API startup rebuilds reward stake from
 running UTxO totals initialized by the Mithril snapshot and kept current during
 replay. `SetTransactionBatchedHistorical` applies net deltas for outputs it
 actually inserts and inputs it actually spends; a first touch without an
-existing running-total row establishes its total from the live UTxOs. This is
+existing running-total row establishes its total from the live UTxOs. A replay
+that also debits withdrawals (the indexer's block replay, which derives account
+state itself and has no finalizer before the epoch boundaries it crosses) also
+refreshes the row of every credential a registration, delegation or
+deregistration certificate touches, so `pool_key_hash` and `registered` are
+current when a boundary reads the aggregate. This is
 required because replay writes UTxO rows before the finalizer reuses those
 totals. The finalizer rejects a live UTxO stake key without a populated total
 rather than treating the missing row as zero.
@@ -9562,12 +9628,23 @@ correctness.
 
 ### `GetActivePoolStakeTotal`
 
-The network-wide live stake of every active pool, as one aggregate row: the
-same statement as `GetStakeByPools` without the `GROUP BY`, restricted to the
-active pool set `GetActivePoolKeyHashes` resolves (the tip slot and the
-registration/retirement CTE). Completeness and the fallback are the same as for
-`GetStakeByPools`, evaluated across the whole active set. It runs on the
-caller's transaction; a read transaction's context cancels the statement.
+The network-wide live stake of every active pool, as one aggregate row: the sum
+of `pool_live_stake.utxo_stake` over the active pool set
+`GetActivePoolKeyHashes` resolves (the tip slot and the registration/retirement
+CTE), one primary-key probe per active pool. It visits no account,
+`reward_live_stake` or `reward_account_output` row
+(`TestActivePoolTotalsReadNoAccounts` pins the plan), so its cost follows the
+pool registrations rather than the delegators. Unlike `GetStakeByPools` it has
+no fallback to the UTxO scan when a delegator's `reward_live_stake` row is
+missing; the IndexerDB's startup `HealRewardLiveStake` restores such rows
+instead. The same statement counts the
+active pools' rows with a negative column and fails if there is one, since a
+negative sum means a writer lost an update. Each column is summed with the wide
+sum (`NUMERIC`, `DECIMAL(65,0)`, the SQLite arbitrary-precision aggregate), so a
+total outside `uint64` is an error on every engine rather than SQLite's integer
+`SUM` overflow (`TestGetActivePoolStakeTotalRejectsTotalPastUint64`).
+It runs on the caller's transaction; a read transaction's context cancels the
+statement.
 
 ### `GetRewardBalanceByPools` and `GetActivePoolRewardBalanceTotal`
 
@@ -9577,17 +9654,31 @@ the delegators' unwithdrawn rewards, so it adds these reads.
 `GetRewardBalanceByPools` sums the reward balance of the active accounts
 delegated to each requested pool (`GROUP BY pool`, chunked like
 `GetStakeByPools`); a pool with no balance is absent from the result.
-`GetActivePoolRewardBalanceTotal` sums it across the active pool set, with the
-same tip slot and registration/retirement CTE as `GetActivePoolStakeTotal`.
+`GetActivePoolRewardBalanceTotal` sums it across the active pool set from
+`pool_live_stake.reward_stake` and `pending_reward`, each wide-summed and added
+in Go, in the statement `GetActivePoolStakeTotal` uses.
 An account's reward balance is `account.reward` plus its pending credits: the
 spendable, unguarded, unfolded `reward_account_output` rows of an applied
 `reward_credit_round`, the rows `GetPendingRewardAccountOutputsForCredential`
 returns. Folding marks a row folded in the write that adds it to
-`account.reward`, so each credit is counted once. Each read runs one wide-sum
-query over `account.reward` and one over the joined pending rows, and adds
-the two in Go, since the columns may differ in type across engines. Pool detail and `/pools/extended`
-`live_stake`, and the network live stake that `/network` and pool
-`live_size` use, are the UTxO read plus the reward read. The account route's
+`account.reward`, so each credit is counted once. `GetRewardBalanceByPools` runs
+one wide-sum query over `account.reward` and one over the joined pending rows,
+and adds the two in Go, since the columns may differ in type across engines.
+`/pools/extended` `live_stake` is `GetStakeByPools` plus
+`GetRewardBalanceByPools`. `GetPoolLiveStakes` returns the same sum and the
+delegator count for each requested pool from its `pool_live_stake` row (zero
+for a pool with no row), and pool detail `live_stake`, `live_delegators` and
+`live_size` read it. The network live stake that `/network` and pool
+`live_size` use is `GetActivePoolStakeTotal` plus
+`GetActivePoolRewardBalanceTotal`. The Blockfrost
+adapter keeps that network total in memory under the IndexerDB tip (slot and
+hash) stored in the read transaction it was summed in, so requests at one tip
+share one computation. The IndexerDB writer moves its tip in the transaction
+that changes these rows, so an applied or rolled-back block changes the key
+and the next request sums the total again. Historical backfill (replay,
+anchor restore, live-stake rebuild) and catch-up import reconciliation change
+these rows without moving the tip, so a total cached while they run can lag
+them until the next block. The account route's
 `controlled_amount` likewise adds the account's reward balance and pending
 reward credits, the value it reports as `withdrawable_amount`, to
 `GetControlledAmountByCredential`, so a pool's live stake equals the sum of
@@ -10052,6 +10143,7 @@ backs the retiring map of `GetPoolState` at an acquired point.
 
 ### `GetDRepVotingPower`, `GetDRepVotingPowerBatch`, `GetDRepVotingPowerByType`
 
+`GetDRepVotingPower` answers its one DRep through `GetDRepVotingPowerBatch`.
 `GetDRepVotingPowerBatch` and `GetDRepVotingPowerByType` first total each
 DRep's power from its delegators' `reward_live_stake.utxo_stake` running total
 plus `account.reward`, one indexed lookup per delegator
@@ -10069,8 +10161,10 @@ All three DRep voting-power queries take an `expiryEpoch uint64` argument that
 drives the same CIP-0163 reward-account inactivity exclusion as
 `GetStakeByPoolsAtSlot` (see above), applied to the DRep governance
 denominator instead of the leader-election/reward/SPO one. `expiryEpoch == 0`
-disables the gate and the generated SQL and bind args are byte-identical to
-the pre-CIP query. A nonzero value adds
+disables the gate; the SQL and bind args `GetDRepVotingPowerBatch` and
+`GetDRepVotingPowerByType` then generate are byte-identical to the pre-CIP
+queries. `GetDRepVotingPower` emits the batch form's queries for its one
+credential, not a separate single-DRep query. A nonzero value adds
 `AND (<alias>.expiration_epoch = 0 OR <alias>.expiration_epoch >= expiryEpoch)`
 to both the inner subquery's `WHERE ... active = 1/true` (aliased `ax`) and
 the outer query's `WHERE ... active = 1/true` (aliased `a`), keeping an
@@ -10081,9 +10175,9 @@ due. `ledger/governance.LoadDRepVotingState` computes `expiryEpoch` as
 `GetDRepVotingPowerByType` (the `AlwaysAbstain`/`AlwaysNoConfidence`
 predefined options); `ledger.LedgerState.processEpochRollover` threads the
 gate flag in from config through `governance.ProcessEpoch`'s `EpochInput`.
-`GetDRepVotingPower` (the single-DRep, non-batch form used by point-in-time
-API/ledger-view queries, not the epoch-boundary tally) accepts the same
-parameter but its callers always pass `0`.
+`GetDRepVotingPower`, the one-DRep entry point used by point-in-time
+API/ledger-view queries rather than the epoch-boundary tally, accepts the same
+parameter and passes it to the batch query, but its callers always pass `0`.
 
 None of the three queries add an active governance proposal's own deposit to
 its return account's delegated DRep voting power (CIP-1694 counts an active
@@ -10120,15 +10214,14 @@ scanned every live `utxo` row and ran a correlated `EXISTS` subquery against
 `account` per row — on a node with millions of live UTxOs and a small
 delegated-account set, that shape cost 620-650ms per call against 16-35ms for
 the account-first join, with byte-identical results, and ran at every epoch
-boundary via `LoadDRepVotingState`. `GetDRepVotingPower` (the single-credential
-form) still uses that correlated `EXISTS` form; its only callers are
-`LedgerView.GetDRepVotingPower` and the Blockfrost adapter's single-DRep
-lookup, neither on the per-epoch tally path.
+boundary via `LoadDRepVotingState`. The single-credential
+`GetDRepVotingPower` does not use that form either: it reads through the batch
+form, so the Blockfrost DRep detail costs a walk of the DRep's delegators, not
+of the IndexerDB's whole staked `utxo` index, which keeps every spent row.
 
 The expiry clause's bind position is always textually ahead of the
-pre-existing predicate it shares a `WHERE` with (the `IN (...)` chunk for the
-batch/by-type variants, or the `drep = ?`/`drep_type = ?` equality for the
-single-DRep variant), so callers append args in
+pre-existing predicate it shares a `WHERE` with (the `IN (...)` chunk), so
+callers append args in
 "inner expiry, inner predicate, outer expiry, outer predicate" order,
 omitting both expiry args when the gate is off:
 

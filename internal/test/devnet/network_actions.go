@@ -170,6 +170,7 @@ type actionSnapshot struct {
 }
 
 type networkActions struct {
+	sampling  *experiment.SamplingDisruptions
 	plan      NetworkExperiment
 	journal   *experiment.Journal
 	processes map[string]*experiment.Process
@@ -357,6 +358,11 @@ func (r *networkActions) execute(
 		if err != nil {
 			return err
 		}
+		endSampling, err := r.sampling.Begin(a.Node, a.ID)
+		if err != nil {
+			return err
+		}
+		defer endSampling()
 		response, err := database.Restore(
 			ctx,
 			connect.NewRequest(&db.RestoreRequest{SnapshotId: snapshot.id}),
@@ -378,7 +384,11 @@ func (r *networkActions) execute(
 		}
 		return r.bodies.EndDisruption(a.Node, generation)
 	case "restart":
-		old := r.native[a.Node].SourceIDs()
+		capture := r.native[a.Node]
+		if capture == nil {
+			return errors.New("restart lacks a native source capture")
+		}
+		old := capture.SourceIDs()
 		if len(old) == 0 {
 			return errors.New("restart lacks a native source lifetime")
 		}
@@ -386,6 +396,11 @@ func (r *networkActions) execute(
 		if err != nil {
 			return err
 		}
+		endSampling, err := r.sampling.Begin(a.Node, a.ID)
+		if err != nil {
+			return err
+		}
+		defer endSampling()
 		service := lcconnect.NewLifecycleServiceClient(client, a.BarkURL)
 		response, err := service.Restart(
 			ctx,
@@ -402,7 +417,7 @@ func (r *networkActions) execute(
 			return err
 		}
 		for {
-			fresh := r.native[a.Node].SourceIDs()
+			fresh := capture.SourceIDs()
 			changed := false
 			for _, id := range fresh {
 				if !slices.Contains(old, id) {

@@ -660,6 +660,42 @@ func hasCapNetBindService() bool {
 	return false
 }
 
+type apiListenerHosts struct {
+	mcp        string
+	blockfrost string
+	utxorpc    string
+}
+
+func effectiveAPIListenerHosts(c *Config) apiListenerHosts {
+	hosts := apiListenerHosts{
+		mcp:        "127.0.0.1",
+		blockfrost: c.BindAddr,
+		utxorpc:    "127.0.0.1",
+	}
+	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
+		hosts.mcp = host
+		if host == "" {
+			hosts.mcp = c.BindAddr
+		}
+	}
+	if c.Plugins.API.Blockfrost.Provider == "builtin" {
+		hosts.blockfrost = "127.0.0.1"
+		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
+			hosts.blockfrost = host
+			if host == "" {
+				hosts.blockfrost = c.BindAddr
+			}
+		}
+	}
+	if host, ok := c.Plugins.API.Utxorpc.Config["host"].(string); ok {
+		hosts.utxorpc = host
+		if host == "" {
+			hosts.utxorpc = c.BindAddr
+		}
+	}
+	return hosts
+}
+
 // validate is the deterministic core of Validate. minBindable is the
 // lowest port the process may bind (0 for a privileged process, 1024
 // for a typical unprivileged one); it is a parameter so tests do not
@@ -825,23 +861,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	blockfrostPort := APIPluginPort(c.Plugins.API.Blockfrost)
 	kupoPort := APIPluginPort(c.Plugins.API.Kupo)
 	meshPort := APIPluginPort(c.Plugins.API.Mesh)
-	blockfrostHost := c.BindAddr
-	if c.Plugins.API.Blockfrost.Provider == "builtin" {
-		blockfrostHost = "127.0.0.1"
-		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
-			blockfrostHost = host
-			if host == "" {
-				blockfrostHost = c.BindAddr
-			}
-		}
-	}
-	mcpHost := "127.0.0.1"
-	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
-		mcpHost = host
-		if host == "" {
-			mcpHost = c.BindAddr
-		}
-	}
+	apiHosts := effectiveAPIListenerHosts(c)
 	// Each entry's host is the bind address the listener actually uses
 	// at runtime: bindAddr for public listeners, privateBindAddr for the
 	// private listener, debugBindAddr for pprof, metricsBindAddr for
@@ -875,21 +895,21 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		{"barkPort", c.BarkHost, c.BarkPort, serving, false},
 		{
 			"plugins.api.mcp.config.port",
-			mcpHost,
+			apiHosts.mcp,
 			APIPluginPort(c.Plugins.API.Mcp),
 			serving,
 			false,
 		},
 		{
 			"plugins.api.utxorpc.config.port",
-			c.BindAddr,
+			apiHosts.utxorpc,
 			utxorpcPort,
 			serving,
 			false,
 		},
 		{
 			"plugins.api.blockfrost.config.port",
-			blockfrostHost,
+			apiHosts.blockfrost,
 			blockfrostPort,
 			apiListeners,
 			false,

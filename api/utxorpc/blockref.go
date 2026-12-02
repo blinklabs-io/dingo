@@ -111,6 +111,7 @@ func (u *Utxorpc) blockRefFromTip(tip ochainsync.Tip) (blockRef, error) {
 // ledger.Block.Utxorpc, then attaches raw CBOR as NativeBytes. The conversion
 // leaves the block timestamp unset, so the caller supplies it (pointTimestamp).
 func anyChainBlockFromModel(
+	version wireVersion,
 	block models.Block,
 	timestamp uint64,
 ) (*sync.AnyChainBlock, error) {
@@ -118,11 +119,10 @@ func anyChainBlockFromModel(
 	if err != nil {
 		return nil, err
 	}
-	tmpBlock, err := ret.Utxorpc()
+	tmpBlock, err := version.cardanoBlock(ret)
 	if err != nil {
 		return nil, fmt.Errorf("convert block: %w", err)
 	}
-	canonicalizeBlockAssets(tmpBlock)
 	if tmpBlock != nil {
 		tmpBlock.Timestamp = timestamp
 	}

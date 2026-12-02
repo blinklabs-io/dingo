@@ -66,24 +66,33 @@ func verifyCorpusCheckpoints(
 			break
 		}
 	}
-	query := func(n ExperimentNode, point pcommon.Point) (*nodeparity.Snapshot, error) {
+	type pinnedCheckpoint struct {
+		Snapshot *nodeparity.Snapshot
+		Context  pinnedLedgerContext
+	}
+	query := func(n ExperimentNode, point pcommon.Point) (pinnedCheckpoint, error) {
 		conn, err := nodeparity.Dial(ctx, n.NtC, p.NetworkMagic)
 		if err != nil {
-			return nil, err
+			return pinnedCheckpoint{}, err
 		}
 		snapshot, queryErr := nodeparity.QuerySnapshot(conn, &point)
-		err = errors.Join(queryErr, conn.Close(context.WithoutCancel(ctx)))
+		ledgerContext, contextErr := queryPinnedLedgerContext(conn, &point)
+		err = errors.Join(
+			queryErr,
+			contextErr,
+			conn.Close(context.WithoutCancel(ctx)),
+		)
 		if err != nil {
-			return nil, err
+			return pinnedCheckpoint{}, err
 		}
 		raw, err := recordLedgerSnapshot(snapshot)
 		if err != nil {
-			return nil, err
+			return pinnedCheckpoint{}, err
 		}
-		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.corpus_checkpoint", time.Now(), map[string]any{"point": point, "snapshot": raw}); err != nil {
-			return nil, err
+		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.corpus_checkpoint", time.Now(), map[string]any{"point": point, "snapshot": raw, "epoch": ledgerContext.Epoch, "era": ledgerContext.Era}); err != nil {
+			return pinnedCheckpoint{}, err
 		}
-		return snapshot, nil
+		return pinnedCheckpoint{Snapshot: snapshot, Context: ledgerContext}, nil
 	}
 	for _, n := range p.Nodes {
 		if !n.Eligible || n.RequiredPoint == nil {
@@ -105,7 +114,13 @@ func verifyCorpusCheckpoints(
 		if err != nil {
 			return err
 		}
-		if diff := nodeparity.DiffSnapshots(got, oracle); !diff.Empty() {
+		if got.Context != oracle.Context {
+			return fmt.Errorf(
+				"%s corpus epoch or era differs from reference at the explicit point",
+				n.Process.Name,
+			)
+		}
+		if diff := nodeparity.DiffSnapshots(got.Snapshot, oracle.Snapshot); !diff.Empty() {
 			return fmt.Errorf(
 				"%s corpus post-state differs from reference: %v",
 				n.Process.Name,
@@ -125,6 +140,8 @@ func verifyInitialState(
 	point := pcommon.NewPoint(header.Slot, header.Hash)
 	var oracle *nodeparity.Snapshot
 	snapshots := make(map[string]*nodeparity.Snapshot)
+	contexts := make(map[string]pinnedLedgerContext)
+	var oracleContext pinnedLedgerContext
 	for _, n := range p.Nodes {
 		if !n.Eligible && !n.Endpoint.IsReference {
 			continue
@@ -135,18 +152,25 @@ func verifyInitialState(
 		}
 		_, _, waitErr := awaitAppliedMinimum(ctx, conn, header.BlockNumber)
 		var snapshot *nodeparity.Snapshot
+		var ledgerContext pinnedLedgerContext
 		if waitErr == nil {
 			snapshot, err = nodeparity.QuerySnapshot(conn, &point)
+			if err == nil {
+				ledgerContext, err = queryPinnedLedgerContext(conn, &point)
+			}
 		}
 		err = errors.Join(waitErr, err, conn.Close(context.WithoutCancel(ctx)))
 		if err != nil {
 			return err
 		}
+		if snapshot == nil {
+			return errors.New("initial state query returned no ledger snapshot")
+		}
 		raw, err := recordLedgerSnapshot(snapshot)
 		if err != nil {
 			return err
 		}
-		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.initial_state", time.Now(), map[string]any{"point": point, "entries": len(snapshot.UTxOEntries), "minimum_entries": p.MinimumInitialUTxOEntries, "snapshot": raw}); err != nil {
+		if err = j.Append(n.Process.Name, n.Process.Generation, "ledger.initial_state", time.Now(), map[string]any{"point": point, "entries": len(snapshot.UTxOEntries), "minimum_entries": p.MinimumInitialUTxOEntries, "snapshot": raw, "epoch": ledgerContext.Epoch, "era": ledgerContext.Era}); err != nil {
 			return err
 		}
 		if uint64(len(snapshot.UTxOEntries)) < p.MinimumInitialUTxOEntries {
@@ -156,14 +180,25 @@ func verifyInitialState(
 			)
 		}
 		snapshots[n.Process.Name] = snapshot
+		contexts[n.Process.Name] = ledgerContext
 		if n.Endpoint.IsReference {
 			oracle = snapshot
+			oracleContext = ledgerContext
 		}
 	}
 	if oracle == nil {
 		return errors.New("initial state lacks independent reference")
 	}
 	for name, snapshot := range snapshots {
+		if snapshot == nil {
+			return errors.New("initial comparison lacks a node ledger snapshot")
+		}
+		if contexts[name] != oracleContext {
+			return fmt.Errorf(
+				"%s initial epoch or era differs from reference at the explicit point",
+				name,
+			)
+		}
 		if diff := nodeparity.DiffSnapshots(snapshot, oracle); !diff.Empty() {
 			return fmt.Errorf(
 				"%s initial ledger differs from reference: %v",

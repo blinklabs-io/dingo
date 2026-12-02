@@ -15,9 +15,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -1440,7 +1443,36 @@ func RegisterFlags(cmd *cobra.Command) {
 // ApplyFlags writes explicitly set flags back to cfg. Flags the user did
 // not pass are ignored so YAML and env-var values survive.
 func ApplyFlags(cmd *cobra.Command, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
 	flags := cmd.Root().PersistentFlags()
+	if err := applyChangedFlags(flags, cfg); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.namedChains)) {
+		chainCfg := cfg.namedChains[name]
+		if chainCfg == nil {
+			return fmt.Errorf("chains.%s has no configuration", name)
+		}
+		if err := applyChangedFlags(flags, chainCfg); err != nil {
+			return fmt.Errorf("chains.%s: %w", name, err)
+		}
+	}
+	configMu.Lock()
+	globalConfig = cloneConfig(cfg)
+	configMu.Unlock()
+	// Topology is not resolved here: Network and Topology are final at
+	// this point, but the merged configuration has not been validated
+	// yet, so cmd/dingo loads topology once after ApplyDefaults and
+	// Validate.
+	return nil
+}
+
+func applyChangedFlags(flags *pflag.FlagSet, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
 	previousNetwork := cfg.Network
 	for _, spec := range flagSpecs {
 		if !flags.Changed(spec.name) {
@@ -1463,13 +1495,6 @@ func ApplyFlags(cmd *cobra.Command, cfg *Config) error {
 		clearMidnightNetworkDefaults(cfg, previousNetwork)
 	}
 	applyMidnightNetworkDefaults(cfg)
-	configMu.Lock()
-	globalConfig = cloneConfig(cfg)
-	configMu.Unlock()
-	// Topology is not resolved here: Network and Topology are final at
-	// this point, but the merged configuration has not been validated
-	// yet, so cmd/dingo loads topology once after ApplyDefaults and
-	// Validate.
 	return nil
 }
 

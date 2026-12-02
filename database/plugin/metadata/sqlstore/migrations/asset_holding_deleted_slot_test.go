@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
@@ -32,11 +33,15 @@ func TestAssetHoldingDeletedSlotBackfillCopiesSpendState(t *testing.T) {
 	t.Parallel()
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
-	last := registry[len(registry)-1]
-	require.Equal(t, "asset-holding-deleted-slot", last.Name)
+	// Later migrations follow this one; run the registry only through it.
+	index := slices.IndexFunc(registry, func(m migrations.Migration) bool {
+		return m.Name == "asset-holding-deleted-slot"
+	})
+	require.GreaterOrEqual(t, index, 0)
+	registry = registry[:index+1]
 
 	path := filepath.Join(t.TempDir(), "metadata.sqlite")
-	migrations.SeedMigratedPrefix(t, path, len(registry)-1)
+	migrations.SeedMigratedPrefix(t, path, index)
 	db, err := sql.Open("sqlite", "file:"+path+"?"+testDBPragmas)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -61,7 +66,7 @@ VALUES (10, 1, '1'), (10, 2, '2'), (11, 1, '3'), (11, 2, '4'),
 
 	// Two holdings per batch, so the ranges split one output's holdings
 	// from the next and the run needs several batches.
-	registry[len(registry)-1].BatchSize = 2
+	registry[index].BatchSize = 2
 	runner := migrations.Runner{
 		DB:       db,
 		Dialect:  "sqlite",

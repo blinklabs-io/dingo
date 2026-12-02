@@ -270,6 +270,26 @@ type Config struct {
 	// Compatibility mirrors used by the composition layer. cfg remains the
 	// canonical loaded configuration; these are refreshed by syncCompatFields.
 	dataDir string
+	// chainInstanceName is this node instance's name. It is distinct
+	// from the plugin SDK chain implementation ID: multiple named instances
+	// may all run the built-in Cardano implementation.
+	chainInstanceName string
+	// metricExportDisabled lets a multi-node process appoint one node as the
+	// OTLP exporter for the shared registry. Every node still registers its
+	// labelled metrics in that registry.
+	metricExportDisabled bool
+	// metricExportNetworkDisabled omits a single network identity from a
+	// process metric export that contains series for multiple networks.
+	metricExportNetworkDisabled bool
+	// processTracingOwner controls the process-global OpenTelemetry provider
+	// and block-tracing state. A multi-node process appoints one owner.
+	processTracingOwner bool
+	// processTracing coordinates one provider with every named node's native
+	// transport recorders. It is nil for an independently-run Node.
+	processTracing *ProcessTracing
+	// tracingResourceNetworkDisabled omits one network identity when the
+	// process tracer receives spans from nodes on multiple networks.
+	tracingResourceNetworkDisabled bool
 	// malformedPluginSelections are capabilities WithPluginSelection could
 	// not store. The option cannot return an error, so New reports them.
 	malformedPluginSelections []hostplugin.Capability
@@ -394,8 +414,8 @@ func (n *Node) configPopulateNetworkMagic() error {
 	return nil
 }
 
-// configWrapPromRegistry wraps the prometheus registry with a "network" label
-// so that all metrics registered through it carry the network name automatically.
+// configWrapPromRegistry wraps the prometheus registry with chain-instance and
+// network labels so metrics from distinct instances never collapse together.
 func (n *Node) configWrapPromRegistry() {
 	if n.config.promRegistry == nil {
 		return
@@ -416,8 +436,15 @@ func (n *Node) configWrapPromRegistry() {
 	if networkName == "" {
 		return
 	}
+	chainName := n.config.chainInstanceName
+	if chainName == "" {
+		chainName = "cardano"
+	}
 	n.config.promRegistry = prometheus.WrapRegistererWith(
-		prometheus.Labels{"network": networkName},
+		prometheus.Labels{
+			"chain":   chainName,
+			"network": networkName,
+		},
 		n.config.promRegistry,
 	)
 }
@@ -985,8 +1012,10 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 		},
 		// Default logger will throw away logs
 		// We do this so we don't have to add guards around every log operation
-		logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		tracingSampleRatio: 1,
+		logger:              slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		chainInstanceName:   "cardano",
+		processTracingOwner: true,
+		tracingSampleRatio:  1,
 	}
 	// Apply options
 	for _, opt := range opts {
@@ -1423,6 +1452,8 @@ func NewConfigFromInternal(
 	c := Config{
 		cfg:                   cfg,
 		logger:                logger,
+		chainInstanceName:     "cardano",
+		processTracingOwner:   true,
 		cardanoNodeConfig:     cardanoCfg,
 		topologyConfig:        topoCfg,
 		promRegistry:          promRegistry,
@@ -1504,6 +1535,65 @@ func WithIntersectTip(intersectTip bool) ConfigOptionFunc {
 func WithLogger(logger *slog.Logger) ConfigOptionFunc {
 	return func(c *Config) {
 		c.logger = logger
+	}
+}
+
+// WithChainInstanceName sets this node instance's name.
+// The name identifies logs, metrics, and host lifecycle state; it does not
+// change the plugin SDK chain implementation ID.
+func WithChainInstanceName(name string) ConfigOptionFunc {
+	return func(c *Config) {
+		if name != "" {
+			c.chainInstanceName = name
+		}
+	}
+}
+
+// WithMetricExportEnabled controls whether this node creates the process's
+// OTLP metric exporter. A multi-node process enables it on exactly one
+// instance because every instance shares the same Prometheus gatherer.
+func WithMetricExportEnabled(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.metricExportDisabled = !enabled
+	}
+}
+
+// WithMetricExportNetworkAttributes controls whether process metric exports
+// identify one Cardano network in their OpenTelemetry resource. Multi-node
+// exports disable these attributes because each series already carries its
+// own network label.
+func WithMetricExportNetworkAttributes(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.metricExportNetworkDisabled = !enabled
+	}
+}
+
+// WithProcessTracingOwner controls whether this node installs and removes the
+// process-global OpenTelemetry provider and block-tracing configuration.
+func WithProcessTracingOwner(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.processTracingOwner = enabled
+	}
+}
+
+// WithProcessTracing coordinates tracing across every node in one process.
+// The owner installs the process provider; all nodes contribute their native
+// transport observations to its finalization.
+func WithProcessTracing(
+	process *ProcessTracing,
+	owner bool,
+) ConfigOptionFunc {
+	return func(c *Config) {
+		c.processTracing = process
+		c.processTracingOwner = owner
+	}
+}
+
+// WithTracingResourceNetworkAttributes controls whether the process tracer's
+// OpenTelemetry resource identifies one Cardano network.
+func WithTracingResourceNetworkAttributes(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.tracingResourceNetworkDisabled = !enabled
 	}
 }
 
@@ -2798,7 +2888,6 @@ type IndexerWriterDeps struct {
 	PledgeLeverage        uint
 	FullPotRewardsEnabled bool
 	DelegatorInactivity   uint64
-	WarmGenesisStake      bool
 	// Fatal stops the node when the writer stops on an error no retry can
 	// clear. Nil leaves the writer stopped.
 	Fatal func(error)

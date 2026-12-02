@@ -52,6 +52,7 @@ func effectiveDumpHistoryMaxItems(requested, defaultItems uint32) uint32 {
 // a first block larger than maxBytes is still returned: the continuation token
 // must advance. timestamp supplies each block's ms timestamp.
 func collectDumpHistoryPage(
+	version wireVersion,
 	ctx context.Context,
 	iter dumpHistoryIterator,
 	maxItems uint32,
@@ -85,7 +86,7 @@ func collectDumpHistoryPage(
 		if err != nil {
 			return nil, nil, false, err
 		}
-		acb, err := anyChainBlockFromModel(next.Block, ts)
+		acb, err := anyChainBlockFromModel(version, next.Block, ts)
 		if err != nil {
 			return nil, nil, false, err
 		}
