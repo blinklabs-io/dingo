@@ -9305,14 +9305,13 @@ them sees the sentinel as `ErrAddressSummaryTooLarge`.
 ### `GetUtxoBalanceByAddress`
 
 Reads live-UTxO balances for an address (used by the Blockfrost
-`/addresses/{address}` summary for a bare payment credential; a full address
-needs the exact-address CBOR comparison, so its summary instead reads keyset
-pages of coarse credential candidates through
-`Database.UtxosByAddressWithOrdering`, keeps outputs whose decoded address
-matches, folds them into big-integer sums, and reads
-every candidate; an in-process limit fails with `ErrAddressSummaryTooLarge`).
-Amounts are stored as text, so the store sums them in Go rather than
-with SQL `SUM`, checking for `uint64` overflow.
+`/addresses/{address}` summary for a bare payment credential). A full address
+summary reads live outputs in keyset pages from the rendered-address index
+once its backfill is complete. While the index is incomplete, the summary
+reads coarse credential candidates and compares decoded addresses. Both paths
+fold the matched outputs into big-integer sums and count the rows they read
+against the configured budget. The bare-credential aggregate sums text amounts
+in Go with `uint64` overflow checks.
 
 `models.AddressBalanceLimits` bounds the read: `MaxUtxos` adds a `LIMIT` of one
 row past the limit to the lovelace scan, and `MaxAssets` stops the asset scan
@@ -9686,7 +9685,10 @@ predicate and is rejected for exact-address patterns, since the coarse
 predicate over-counts them. Blockfrost's `AccountUTXOs` adapter
 (`api/blockfrost/adapter_account_activity.go`) uses `Offset`, `Descending`,
 and this count for a stake credential's UTxOs, since a credential-only
-pattern never needs exact-address filtering.
+pattern never needs exact-address filtering. SQLite leaves the liveness check
+as a row filter for a single stake-key pattern, letting both the count and
+page seek by stake key even when planner statistics underestimate the number
+of live outputs.
 
 `UtxoWithOrderingQuery.FilterByAsset` combined with `MatchAllAddresses` has no
 address to narrow the live set, so both queries resolve the asset through

@@ -1824,6 +1824,72 @@ func TestGetUtxosByAddressDetectsOverflowAcrossOverlappingChunks(t *testing.T) {
 	require.Len(t, got, distinctCount+1)
 }
 
+func TestStakeCredentialUTxOPageUsesSelectiveLookup(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	const (
+		rowCount    = 20_000
+		credentials = 257
+		credential  = 97
+		settledSlot = 100_000
+	)
+	seedRollbackUtxos(t, store, rowCount, credentials, settledSlot, 0)
+	key := make([]byte, 28)
+	key[2] = credential
+	query := &models.UtxoWithOrderingQuery{
+		AddressPatterns: []models.UtxoAddressPattern{{DelegationPart: key}},
+		Limit:           2,
+		Offset:          1,
+		SkipAssets:      true,
+	}
+	var eligible []uint64
+	for i := credential; i < rowCount; i += credentials {
+		if i%2 != 0 {
+			eligible = append(eligible, uint64(settledSlot-rowCount+i))
+		}
+	}
+	for _, stats := range []string{"absent", "current", "stale"} {
+		t.Run(stats, func(t *testing.T) {
+			switch stats {
+			case "current":
+				analyzeStore(t, store)
+			case "stale":
+				// ANALYZE while most outputs are spent. A subsequent
+				// rollback makes them live again, before the next ANALYZE.
+				_, err := store.writeDB.Exec(
+					"UPDATE utxo SET deleted_slot = ? + id "+
+						"WHERE deleted_slot = 0 AND id > 10", settledSlot,
+				)
+				require.NoError(t, err)
+				analyzeStore(t, store)
+				_, err = store.writeDB.Exec(
+					"UPDATE utxo SET deleted_slot = 0 WHERE deleted_slot > ?",
+					settledSlot,
+				)
+				require.NoError(t, err)
+			}
+			mark := len(recorder.snapshot())
+			total, err := store.CountUtxosByAddressWithOrdering(query, nil)
+			require.NoError(t, err)
+			require.Equal(t, len(eligible), total)
+			page, err := store.GetUtxosByAddressWithOrdering(query, nil)
+			require.NoError(t, err)
+			require.Len(t, page, 2)
+			require.Equal(t, eligible[1], page[0].TxSlot)
+			require.Equal(t, eligible[2], page[1].TxSlot)
+			recorded := recorder.snapshot()[mark:]
+			require.Len(t, recorded, 2)
+			countPlan := queryPlan(t, store.writeDB, recorded[0], key)
+			pagePlan := queryPlan(
+				t, store.writeDB, recorded[1], key, query.Limit, query.Offset,
+			)
+			t.Logf("count plan: %s\npage plan: %s", countPlan, pagePlan)
+			require.Contains(t, countPlan, "staking_key=?")
+			require.Contains(t, pagePlan, "staking_key=?")
+		})
+	}
+}
+
 // TestGetUtxosByAddressWithOrderingSkipAssets proves SkipAssets omits a
 // row's native assets from the result without affecting which rows are
 // returned. Callers that only need row identity or ordering (an

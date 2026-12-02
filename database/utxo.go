@@ -1453,10 +1453,10 @@ func (d *Database) UtxoBalanceByAddressAtSlot(
 	)
 }
 
-// exactAddressIndexComplete reports whether every utxo row has its
+// ExactAddressIndexComplete reports whether every utxo row has its
 // utxo_address row: the store keeps that API-only index, and the startup
 // backfill of rows written before it existed has finished.
-func (d *Database) exactAddressIndexComplete(txn *Txn) (bool, error) {
+func (d *Database) ExactAddressIndexComplete(txn *Txn) (bool, error) {
 	if d.StorageMode() != types.StorageModeAPI {
 		return false, nil
 	}

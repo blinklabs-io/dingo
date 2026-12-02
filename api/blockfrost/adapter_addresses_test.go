@@ -90,13 +90,15 @@ func seedAddressOutput(
 	insertAdapterTransaction(t, raw, tx)
 	storePointerOutputCbor(t, db, txHash, 0, addr, amount)
 	// An API-mode writer stores the rendered address with the output.
-	_, err := raw.Exec(
-		`INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = 0`,
-		[]byte(addr.String()),
+	var utxoID uint
+	err := raw.QueryRow(
+		"SELECT id FROM utxo WHERE tx_id = ? AND output_idx = 0",
 		tx.ID,
-	)
+	).Scan(&utxoID)
 	require.NoError(t, err)
+	require.NoError(t, db.Metadata().SetUtxoAddress(
+		utxoID, []byte(addr.String()), nil,
+	))
 	if spentBy != nil {
 		_, err := raw.Exec(
 			`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = ? WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
@@ -634,6 +636,15 @@ func TestNodeAdapterAddressExtendedCapsEnrichment(t *testing.T) {
 	require.Len(t, got.Amount, 4)
 }
 
+// markAddressIndexIncomplete leaves the fixture reading legacy outputs
+// whose rendered address has not been backfilled.
+func markAddressIndexIncomplete(t *testing.T, db *database.Database) {
+	t.Helper()
+	require.NoError(t, db.SetSyncState(
+		"dingo:utxo-addresses:backfilled", "false", nil,
+	))
+}
+
 // seedSiblingOutputs stores count live outputs at sibling, each with its
 // output CBOR, at slots 1..count.
 func seedSiblingOutputs(
@@ -644,6 +655,7 @@ func seedSiblingOutputs(
 	count int,
 ) {
 	t.Helper()
+	markAddressIndexIncomplete(t, db)
 	siblingCbor, err := cbor.Encode(&shelley.ShelleyTransactionOutput{
 		OutputAddress: sibling,
 		OutputAmount:  1_000_000,
@@ -734,6 +746,31 @@ func TestNodeAdapterAddressBudgetCountsSiblingCandidates(t *testing.T) {
 	info, err := adapter.Address(context.Background(), addr.String())
 	require.NoError(t, err)
 	require.Equal(t, "2000000", info.Amount[0].Quantity)
+}
+
+func TestNodeAdapterAddressUsesCompleteExactIndex(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, _ := testKeyAddress(t, 0xd4, 0)
+	sibling, _, _ := testKeyAddress(t, 0xd4, 0xd5)
+	seedSummaryOutputs(t, adapter, raw, db, sibling, 5, nil)
+	seedAddressOutput(
+		t, raw, db, addr, fill32(0xd6), 100, 2_000_000, nil, nil,
+	)
+	seedAddressOutput(
+		t, raw, db, addr, fill32(0xd7), 101, 3_000_000, nil, nil,
+	)
+	adapter.summaryLimits = addressSummaryLimits{batch: 1, maxUtxos: 2}
+
+	got, err := adapter.Address(t.Context(), addr.String())
+	require.NoError(t, err)
+	require.Equal(t, []AddressAmountInfo{
+		{Unit: "lovelace", Quantity: "5000000"},
+	}, got.Amount)
+
+	adapter.summaryLimits = addressSummaryLimits{batch: 1, maxUtxos: 1}
+	_, err = adapter.Address(t.Context(), addr.String())
+	require.ErrorIs(t, err, ErrAddressSummaryTooLarge)
 }
 
 // A bare payment credential aggregates in SQL, and its distinct asset count

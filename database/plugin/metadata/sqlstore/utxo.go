@@ -2319,8 +2319,8 @@ const (
 // be offered the low-selectivity liveness index on utxo, which stale or
 // missing statistics can make look cheaper than the selective lookup beside
 // it and turn into a full live-row scan. That holds for an exact payment
-// lookup and for an asset filter with no address to narrow the UTxO set, where
-// the holdings drive and utxo is reached by primary key.
+// lookup, a single stake-key lookup, and an asset filter whose holdings
+// drive the query through the UTxO primary key.
 func utxoOrderingDisqualifiesLivenessIndex(
 	dialect string,
 	query *models.UtxoWithOrderingQuery,
@@ -2331,13 +2331,15 @@ func utxoOrderingDisqualifiesLivenessIndex(
 	if query.MatchAllAddresses && query.FilterByAsset {
 		return true
 	}
-	if len(query.AddressPatterns) != 1 ||
-		len(query.AddressPatterns[0].ExactAddress) == 0 {
+	if len(query.AddressPatterns) != 1 {
 		return false
 	}
-	addr, err := lcommon.NewAddressFromBytes(
-		query.AddressPatterns[0].ExactAddress,
-	)
+	pattern := query.AddressPatterns[0]
+	if len(pattern.ExactAddress) == 0 {
+		return !query.MatchAllAddresses && len(pattern.PaymentPart) == 0 &&
+			len(pattern.DelegationPart) != 0
+	}
+	addr, err := lcommon.NewAddressFromBytes(pattern.ExactAddress)
 	return err == nil && addr.PaymentKeyHash() != lcommon.NewBlake2b224(nil)
 }
 

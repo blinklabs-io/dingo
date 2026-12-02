@@ -3183,6 +3183,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	utxo := models.Utxo{
 		TxId:          fill32(0x31),
+		Address:       []byte(addr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    stakeScriptHash,
 		CredentialTag: 1,
@@ -3217,6 +3218,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	)
 	require.NoError(t, err)
 	mainnetUtxo := utxo
+	mainnetUtxo.Address = []byte(mainnetAddr.String())
 	insertAdapterUtxo(t, mainnetStore, &mainnetUtxo)
 	storePointerOutputCbor(t, mainnetDB, mainnetUtxo.TxId, 0, mainnetAddr, 1_000_000)
 
@@ -3242,6 +3244,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	keyUtxo := models.Utxo{
 		TxId:          fill32(0x32),
+		Address:       []byte(keyAddr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    keyStakeHash,
 		CredentialTag: 0,
