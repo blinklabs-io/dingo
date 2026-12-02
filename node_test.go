@@ -69,6 +69,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/kes"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
@@ -3329,6 +3330,15 @@ func TestLedgerStateConfigCallbacksTolerateMissingOuroboros(t *testing.T) {
 		assert.ErrorIs(t, err, ledger.ErrEndorserBlockFetchNoPeer)
 	})
 
+	t.Run("cached endorser block check returns an error", func(t *testing.T) {
+		t.Parallel()
+		cfg := newConfig(t)
+		require.ErrorIs(
+			t, cfg.ValidateAvailableLeiosAnnouncement(t.Context(), nil),
+			errOuroborosNotStarted,
+		)
+	})
+
 	t.Run("blockfetch range request returns an error", func(t *testing.T) {
 		t.Parallel()
 		cfg := newConfig(t)
@@ -3368,6 +3378,11 @@ func TestLedgerStateConfigCallbacksDelegateOnceOuroborosExists(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errOuroborosNotStarted)
+	require.NoError(
+		t, cfg.ValidateAvailableLeiosAnnouncement(
+			t.Context(), &dijkstra.DijkstraBlockHeader{},
+		),
+	)
 }
 
 func TestLedgerStateConfigValidatesMusashiBlocks(t *testing.T) {

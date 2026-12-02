@@ -1180,6 +1180,26 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 	header lcommon.BlockHeader,
 	basis []byte,
 ) error {
+	return o.validateLeiosEndorserBlockForHeader(ctx, header, basis, true)
+}
+
+// ValidateAvailableLeiosEndorserBlockForHeader checks a cached closure while
+// its announcement is still the applied tip. It returns immediately when the
+// body is missing or background validation is pending.
+func (o *Ouroboros) ValidateAvailableLeiosEndorserBlockForHeader(
+	ctx context.Context,
+	header lcommon.BlockHeader,
+	basis []byte,
+) error {
+	return o.validateLeiosEndorserBlockForHeader(ctx, header, basis, false)
+}
+
+func (o *Ouroboros) validateLeiosEndorserBlockForHeader(
+	ctx context.Context,
+	header lcommon.BlockHeader,
+	basis []byte,
+	waitForClosure bool,
+) error {
 	if header == nil {
 		return errors.New("nil Leios announcing header")
 	}
@@ -1245,6 +1265,9 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 	waitCtx := ctx
 	cancel := func() {}
 	timeout := o.config.LeiosTxFetchTailBudget
+	if !waitForClosure {
+		timeout = 0
+	}
 	if timeout > 0 {
 		waitCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
@@ -1255,6 +1278,9 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 		complete := o.leiosClosureCompleteLocked(key)
 		o.leiosMu.RUnlock()
 		if !complete {
+			if !waitForClosure {
+				return errors.New("leios endorser closure not yet available")
+			}
 			return errors.New(
 				"leios endorser closure unavailable with tail retry disabled",
 			)
@@ -1311,6 +1337,9 @@ func (o *Ouroboros) ValidateLeiosEndorserBlockForHeader(
 			sameParent:
 			done := current.semanticValidationDone
 			o.leiosMu.Unlock()
+			if !waitForClosure {
+				return errors.New("leios endorser validation is pending")
+			}
 			select {
 			case <-done:
 				continue

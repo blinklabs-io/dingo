@@ -465,10 +465,13 @@ func leiosBatchAnnouncer(blocks []ledger.Block) ledger.BlockHeader {
 // validateLeiosAnnouncementBeforeApply validates the endorser block
 // announced by the block that ended the previous apply chunk, while that
 // block is still the published ledger tip and before the next chunk applies.
+// A successor without a certificate can proceed while the announcement's
+// body or background validation is still pending.
 // A tip that moved elsewhere, by rollback or recovery, leaves nothing to
 // validate.
 func (ls *LedgerState) validateLeiosAnnouncementBeforeApply(
 	ctx context.Context,
+	successor ledger.Block,
 	inLiveValidationRegion bool,
 ) error {
 	if !inLiveValidationRegion || ls.config.ValidateLeiosAnnouncement == nil {
@@ -487,6 +490,11 @@ func (ls *LedgerState) validateLeiosAnnouncementBeforeApply(
 	if !atTip {
 		return nil
 	}
+	validate := ls.config.ValidateLeiosAnnouncement
+	available := ls.config.ValidateAvailableLeiosAnnouncement
+	if available != nil && !leiosBlockInfoFrom(successor).certifies {
+		validate = available
+	}
 	ctx, span := tracing.StartHeader(
 		ctx,
 		tracing.StageApply,
@@ -496,7 +504,7 @@ func (ls *LedgerState) validateLeiosAnnouncementBeforeApply(
 	if span.IsRecording() {
 		span.SetAttributes(tracing.Uint64("block.slot", header.SlotNumber()))
 	}
-	err := ls.config.ValidateLeiosAnnouncement(ctx, header)
+	err := validate(ctx, header)
 	tracing.End(span, err)
 	return err
 }
@@ -527,6 +535,7 @@ func (ls *LedgerState) waitForLeiosBeforeApply(
 	}
 	if err := ls.validateLeiosAnnouncementBeforeApply(
 		ctx,
+		precheck[0],
 		validateAnnouncement,
 	); err != nil {
 		ls.config.Logger.Debug(
@@ -633,6 +642,7 @@ func (ls *LedgerState) capturePreparedBlockApplySnapshot(
 			) {
 			if err := ls.validateLeiosAnnouncementBeforeApply(
 				ctx,
+				precheck[0],
 				true,
 			); err != nil {
 				ls.config.Logger.Debug(
@@ -1060,6 +1070,13 @@ type LedgerStateConfig struct {
 	// admission remains independent: an unavailable or invalid endorser block
 	// receives no vote but does not invalidate its ranking block.
 	ValidateLeiosAnnouncement func(context.Context, ledger.BlockHeader) error
+	// ValidateAvailableLeiosAnnouncement checks an announcement without waiting
+	// for its closure or a pending verdict when the next block has no Leios
+	// certificate. If nil, ValidateLeiosAnnouncement handles both cases.
+	ValidateAvailableLeiosAnnouncement func(
+		context.Context,
+		ledger.BlockHeader,
+	) error
 	// LeiosAnnouncementAtTip is called, without blocking, when an apply chunk
 	// commits with a live announcing ranking block as the ledger tip. That
 	// is the state its endorser block validates against, so a voter acts on

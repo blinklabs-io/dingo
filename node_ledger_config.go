@@ -198,6 +198,20 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 				ledger.LeiosEndorserBlockBasisHash(header),
 			)
 		},
+		ValidateAvailableLeiosAnnouncement: func(
+			ctx context.Context,
+			header lcommon.BlockHeader,
+		) error {
+			o := n.ouroboros()
+			if o == nil {
+				return errOuroborosNotStarted
+			}
+			return o.ValidateAvailableLeiosEndorserBlockForHeader(
+				ctx,
+				header,
+				ledger.LeiosEndorserBlockBasisHash(header),
+			)
+		},
 		LeiosAnnouncementAtTip: func(lcommon.BlockHeader) {
 			if o := n.ouroboros(); o != nil {
 				o.RetryLeiosEndorserBlockValidations()
