@@ -17,8 +17,11 @@
 package benchci
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"math/big"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -782,7 +785,7 @@ func TestProjectIOClusterAnalysisReportRetainsUnavailableHighCPUSpans(
 	}
 }
 
-func TestProjectIOClusterAnalysisReportDropsEmptyHighCPUNodeCDFs(
+func TestProjectIOClusterAnalysisReportAppliesHighCPUNonEmptyRule(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -811,6 +814,16 @@ func TestProjectIOClusterAnalysisReportDropsEmptyHighCPUNodeCDFs(
 	)
 	require.EqualValues(t, 2, spanLengths.Size)
 	require.Equal(t, [2]string{"2", "4"}, spanLengths.Range)
+	require.EqualValues(t, 1, spanLengths.Average.CDF.Size)
+	for _, path := range []string{
+		"/cdfSpanLensCpu",
+		"/cdfSpanLensCpuEpoch",
+		"/cdfSpanLensCpuOther",
+		"/cdfSpanLensCpuSnap",
+	} {
+		cdf := ioProjectionMetricForTest(t, projected.Report, path)
+		require.EqualValues(t, 1, cdf.Average.CDF.Size, path)
+	}
 
 	emptyOnly, err := ProjectIOClusterAnalysisReport(
 		reference,
@@ -822,8 +835,83 @@ func TestProjectIOClusterAnalysisReportDropsEmptyHighCPUNodeCDFs(
 		emptyOnly,
 		"/cdfSpanLensCpu",
 	)
-	require.False(t, field.Available)
-	require.Contains(t, field.Unavailable, "no measured node")
+	require.True(t, field.Available)
+	require.Empty(t, field.Unavailable)
+	emptyCDF := ioProjectionMetricForTest(
+		t,
+		emptyOnly.Report,
+		"/cdfSpanLensCpu",
+	)
+	require.Zero(t, emptyCDF.Size)
+	require.Equal(t, "0", emptyCDF.Median)
+	require.Equal(t, [2]string{"0", "0"}, emptyCDF.Range)
+	require.EqualValues(t, 1, emptyCDF.Average.CDF.Size)
+	for _, path := range []string{
+		"/cdfSpanLensCpu",
+		"/cdfSpanLensCpuEpoch",
+		"/cdfSpanLensCpuOther",
+		"/cdfSpanLensCpuSnap",
+	} {
+		cdf := ioProjectionMetricForTest(t, emptyOnly.Report, path)
+		require.Zero(t, cdf.Size, path)
+		require.EqualValues(t, 1, cdf.Average.CDF.Size, path)
+	}
+}
+
+func TestEmptyHighCPUProjectionMatchesPinnedLocliFixture(t *testing.T) {
+	t.Parallel()
+	// The exact cdfSpanLensCpu boundary uses pinned locli's nonEmptyCDFs
+	// result: one empty sentinel when every host population is empty. The
+	// digest protects the fixture independently from Dingo's projection.
+	require.Equal(
+		t,
+		"a50e4069858cdd53c5dee0d56e3c443943c0390d",
+		experiment.IOProfileSourceRevision,
+	)
+	raw, err := os.ReadFile(
+		"testdata/locli-clusterperf-empty-high-cpu.json",
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		"46438464014f8696ccde4dc20194c59ad0d2f620f6ea8579ae7f220b3f332c5e",
+		fmt.Sprintf("%x", sha256.Sum256(raw)),
+	)
+	reference, err := DecodeIOAnalysisReport(raw)
+	require.NoError(t, err)
+	require.Len(t, reference.Metrics, 1)
+	require.Equal(t, "/cdfSpanLensCpu", reference.Metrics[0].Path)
+
+	spec, ok := ioProjectionSpecByPath("/cdfSpanLensCpu")
+	require.True(t, ok)
+	nodes := make([]IOReportProjectionNode, 6)
+	for index := range nodes {
+		nodes[index] = IOReportProjectionNode{
+			Name: fmt.Sprintf("node-%d", index),
+			HighCPU: &IOHighCPUSpanAnalysis{
+				SourceRevision:    experiment.IOProfileSourceRevision,
+				ThresholdCentiCPU: ioHighCPUThresholdCentiCPU,
+			},
+		}
+	}
+	projectedCDF, unavailable, err := ioProjectionMetric(
+		spec,
+		reference.Metrics[0].CDF,
+		nodes,
+	)
+	require.NoError(t, err)
+	require.Empty(t, unavailable)
+	comparison := CompareIOAnalysisReports(
+		reference,
+		IOAnalysisReport{
+			SourceRevision: experiment.IOProfileSourceRevision,
+			Metrics: []IOReportMetric{{
+				Path: "/cdfSpanLensCpu",
+				CDF:  projectedCDF,
+			}},
+		},
+	)
+	require.Truef(t, comparison.Compatible, "%+v", comparison.Differences)
 }
 
 func ioProjectionMetricForTest(

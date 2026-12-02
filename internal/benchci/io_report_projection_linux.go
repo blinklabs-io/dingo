@@ -735,10 +735,42 @@ func ioProjectionCDF(
 	kind ioReportProjectionKind,
 	centiles []string,
 ) (IOReportCDF, error) {
-	if len(values) == 0 || len(centiles) == 0 {
+	if len(centiles) == 0 {
 		return IOReportCDF{}, errors.New(
-			"IO report CDF lacks values or centiles",
+			"IO report CDF lacks centiles",
 		)
+	}
+	if len(values) == 0 {
+		zero, err := ioProjectionRenderedValue(
+			new(big.Rat),
+			kind,
+		)
+		if err != nil {
+			return IOReportCDF{}, err
+		}
+		result := IOReportCDF{
+			Average: IOReportValue{Number: &zero},
+			Median:  zero,
+			Stddev:  "0",
+			Range:   [2]string{zero, zero},
+		}
+		previous := new(big.Rat).SetInt64(-1)
+		for _, centile := range centiles {
+			fraction, err := ioProjectionRational(centile)
+			if err != nil || fraction.Cmp(previous) <= 0 ||
+				fraction.Cmp(big.NewRat(1, 1)) > 0 {
+				return IOReportCDF{}, errors.New(
+					"IO report projection centiles are not strictly ordered",
+				)
+			}
+			value := zero
+			result.Samples = append(result.Samples, IOReportSample{
+				Centile: centile,
+				Value:   IOReportValue{Number: &value},
+			})
+			previous = fraction
+		}
+		return result, nil
 	}
 	ordered := make([]*big.Rat, len(values))
 	for i, value := range values {
@@ -1644,9 +1676,7 @@ func ioProjectionMetric(
 		if len(values) == 0 &&
 			(spec.sourceKind == ioProjectionSnapshotDuration ||
 				spec.sourceKind == ioProjectionMajorGCLiveDuring ||
-				spec.sourceKind == ioProjectionMajorGCLiveOutside ||
-				spec.sourceKind >= ioProjectionHighCPUAll &&
-					spec.sourceKind <= ioProjectionHighCPUSnapshot) {
+				spec.sourceKind == ioProjectionMajorGCLiveOutside) {
 			continue
 		}
 		cdf, err := ioProjectionCDF(values, spec.kind, centiles)
@@ -1654,6 +1684,21 @@ func ioProjectionMetric(
 			return IOReportCDF{}, "", fmt.Errorf("node %s: %w", node.Name, err)
 		}
 		inputs = append(inputs, cdf)
+	}
+	// Pinned locli's nonEmptyCDFs excludes empty hosts when any host has
+	// samples, but retains one empty sentinel when the whole population is
+	// empty so cdf2OfCDFs can preserve the metric's sampled shape.
+	if spec.sourceKind >= ioProjectionHighCPUAll &&
+		spec.sourceKind <= ioProjectionHighCPUSnapshot {
+		nonEmpty := slices.DeleteFunc(
+			slices.Clone(inputs),
+			func(input IOReportCDF) bool { return input.Size == 0 },
+		)
+		if len(nonEmpty) == 0 && len(inputs) > 0 {
+			inputs = inputs[:1]
+		} else {
+			inputs = nonEmpty
+		}
 	}
 	if len(inputs) == 0 {
 		if spec.sourceKind == ioProjectionSnapshotDuration {
