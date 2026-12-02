@@ -83,6 +83,62 @@ func resourceNativeStream(t *testing.T, extra ...func(trace.Tracer)) []byte {
 	return raw.Bytes()
 }
 
+func TestValidateResourceTerminationBindsObservedSelectedChains(t *testing.T) {
+	t.Parallel()
+	target := uint64(8)
+	plan := resourcePlan{
+		MeasurementNS: int64(time.Minute),
+		IOProfile:     &experiment.IOProfileResolution{},
+		Termination: &experiment.ChainTermination{
+			BlockSynced: &target,
+		},
+		Nodes: []resourceNodePlan{
+			{Process: experiment.ProcessSpec{Name: "dingo"}, Eligible: true},
+			{Process: experiment.ProcessSpec{Name: "reference"}, Eligible: true},
+		},
+	}
+	observed := &resourceTermination{
+		Target: *plan.Termination,
+		Snapshots: []struct {
+			Node      string `json:"node"`
+			Connected bool   `json:"connected"`
+			Tip       struct {
+				Slot  uint64 `json:"slot"`
+				Block uint64 `json:"block"`
+			} `json:"tip"`
+		}{
+			{Node: "dingo", Connected: true},
+			{Node: "reference", Connected: true},
+		},
+	}
+	for index := range observed.Snapshots {
+		observed.Snapshots[index].Tip.Block = target
+	}
+	require.NoError(
+		t,
+		validateResourceTermination(plan, observed, int64(30*time.Second)),
+	)
+
+	require.ErrorContains(
+		t,
+		validateResourceTermination(plan, nil, int64(30*time.Second)),
+		"lacks a bounded compatible measurement window",
+	)
+	observed.Snapshots[1].Tip.Block--
+	require.ErrorContains(
+		t,
+		validateResourceTermination(plan, observed, int64(30*time.Second)),
+		"target was not reached",
+	)
+	plan.Termination = nil
+	require.NoError(t, validateResourceTermination(plan, nil, plan.MeasurementNS))
+	require.ErrorContains(
+		t,
+		validateResourceTermination(plan, nil, int64(30*time.Second)),
+		"fixed resource trial",
+	)
+}
+
 func resourceRecordingFixture(
 	t *testing.T,
 	native bool,

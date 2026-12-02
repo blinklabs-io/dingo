@@ -211,3 +211,74 @@ func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestLiveIOProfileResolvesSelectedChainTermination(t *testing.T) {
+	t.Parallel()
+	base := func() *experiment.IOProfileResolution {
+		return &experiment.IOProfileResolution{
+			Genesis: experiment.IOProfileGenesis{
+				SlotDurationNS:         int64(time.Second),
+				EpochLength:            600,
+				ActiveSlotsCoefficient: "1/20",
+				SecurityParameter:      3,
+				StakeDelegators:        1,
+			},
+			Lifecycle: experiment.IOProfileLifecycle{
+				GeneratorEpochs:     1,
+				GeneratorDurationNS: int64(time.Minute),
+			},
+		}
+	}
+
+	slot := uint64(90)
+	shutdown := int64(90 * time.Second)
+	profile := base()
+	profile.Lifecycle.ShutdownOnSlotSynced = &slot
+	profile.Lifecycle.ShutdownTimeNS = &shutdown
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.NotNil(t, plan.Termination)
+	require.Equal(t, slot, *plan.Termination.SlotSynced)
+	require.Nil(t, plan.Termination.BlockSynced)
+
+	block := uint64(8)
+	profile = base()
+	profile.Lifecycle.ShutdownOnBlockSynced = &block
+	plan, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.Equal(t, block, *plan.Termination.BlockSynced)
+	require.Nil(t, plan.Termination.SlotSynced)
+}
+
+func TestLiveIOProfileRejectsContradictoryTermination(t *testing.T) {
+	t.Parallel()
+	slot := uint64(90)
+	block := uint64(8)
+	shutdown := int64(91 * time.Second)
+	profile := &experiment.IOProfileResolution{
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS:         int64(time.Second),
+			EpochLength:            600,
+			ActiveSlotsCoefficient: "1/20",
+			SecurityParameter:      3,
+			StakeDelegators:        1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs:       1,
+			GeneratorDurationNS:   int64(time.Minute),
+			ShutdownOnSlotSynced:  &slot,
+			ShutdownOnBlockSynced: &block,
+			ShutdownTimeNS:        &shutdown,
+		},
+	}
+	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "multiple node shutdown targets")
+
+	profile.Lifecycle.ShutdownOnBlockSynced = nil
+	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "contradicts its selected-chain target")
+
+	profile.Lifecycle.ShutdownOnSlotSynced = nil
+	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "lacks a selected-chain target")
+}

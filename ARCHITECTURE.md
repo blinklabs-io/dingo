@@ -576,8 +576,12 @@ the analysis reducer to bind full native verdict membership to per-node outcomes
 This replay occurs outside measurement and preserves an unspecified refusal
 reason as such. Reference nodes additionally have an independent NtC
 selected-chain follower that preserves original full-block CBOR, observed
-rollback history and the final canonical path. Its initial caught-up barrier
-precedes measurement. External receipt bounds selection from above without
+rollback history and the final canonical path. A resolved IO profile slot or
+block termination target expands that follower role to every eligible node and
+ends measurement only after every connected selected chain reaches the target.
+The declared duration remains the maximum, and profiles without a target retain
+their fixed window. The initial caught-up barrier precedes measurement.
+External receipt bounds selection from above without
 claiming to expose internal transitions coalesced by the follower protocol.
 Header observers and separate body-fetch clients retain
 full history independently of the scenario helper's bounded memory. They are

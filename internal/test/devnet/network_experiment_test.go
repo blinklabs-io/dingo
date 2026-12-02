@@ -19,6 +19,7 @@ package devnet
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -75,6 +76,85 @@ func TestNetworkExperimentAcceptsDeclaredMeasuredTopologies(t *testing.T) {
 			)
 		})
 	}
+}
+
+func TestNetworkExperimentValidatesSelectedChainTermination(t *testing.T) {
+	t.Parallel()
+	target := uint64(12)
+	plan := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("reference", 5102, false, true),
+	)
+	plan.Termination = &experiment.ChainTermination{BlockSynced: &target}
+	require.ErrorContains(t, plan.Validate(), "requires a resolved IO profile")
+
+	plan.Actions = []NetworkAction{{Kind: "restart", Node: "dingo"}}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"cannot be combined with fixed-offset actions",
+	)
+	plan.Actions = nil
+	zero := uint64(0)
+	plan.Termination = &experiment.ChainTermination{SlotSynced: &zero}
+	require.ErrorContains(t, plan.Validate(), "target must be positive")
+	plan.Termination = &experiment.ChainTermination{
+		SlotSynced:  &target,
+		BlockSynced: &target,
+	}
+	require.ErrorContains(t, plan.Validate(), "exactly one")
+}
+
+func TestAwaitExperimentTerminationRequiresEveryConnectedSelectedChain(
+	t *testing.T,
+) {
+	t.Parallel()
+	target := uint64(8)
+	group := NewChainGroup("dingo", "reference")
+	for _, name := range []string{"dingo", "reference"} {
+		group.Chain(name).Connected()
+	}
+	dingo := hdr(90, target, 'd')
+	group.Chain("dingo").RollForward(dingo, tipOf(dingo))
+	require.False(
+		t,
+		terminationSatisfied(
+			experiment.ChainTermination{BlockSynced: &target},
+			group.Snapshots(),
+		),
+		"one node reaching the target cannot end the measurement",
+	)
+	reference := hdr(90, target+1, 'r')
+	group.Chain("reference").RollForward(reference, tipOf(reference))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	snapshots, err := awaitExperimentTermination(
+		ctx,
+		group,
+		experiment.ChainTermination{BlockSynced: &target},
+	)
+	require.NoError(t, err)
+	require.Len(t, snapshots, 2)
+
+	slot := uint64(90)
+	require.True(
+		t,
+		terminationSatisfied(
+			experiment.ChainTermination{SlotSynced: &slot},
+			snapshots,
+		),
+		"slot equality satisfies the upstream selected-chain condition",
+	)
+	group.Chain("reference").Disconnected(errors.New("lost session"))
+	require.False(
+		t,
+		terminationSatisfied(
+			experiment.ChainTermination{SlotSynced: &slot},
+			group.Snapshots(),
+		),
+		"a disconnected selected-chain observer cannot end the measurement",
+	)
 }
 
 func TestNetworkExperimentRejectsNoMeasuredNodes(t *testing.T) {

@@ -85,6 +85,7 @@ type liveDevnetBenchmark struct {
 	IOProfile               *experiment.IOProfileResolution      `json:"io_profile,omitempty"`
 	IOAnalysis              *experiment.IOAnalysisPlan           `json:"io_analysis,omitempty"`
 	MeasuredCluster         *liveMeasuredCluster                 `json:"measured_cluster,omitempty"`
+	Termination             *experiment.ChainTermination         `json:"-"`
 }
 
 type liveMeasuredCluster struct {
@@ -298,7 +299,7 @@ func (p liveDevnetBenchmark) dingoNativeObservation(
 	if enabled {
 		return true, nil
 	}
-	if len(p.Actions) != 0 {
+	if len(p.Actions) != 0 || p.Termination != nil {
 		return false, errors.New(
 			"native-observation baseline requires an uninterrupted workload",
 		)
@@ -695,6 +696,7 @@ func prepareLiveDevnet(
 		MinimumNewBlocks:          1,
 		MinimumEpochTransitions:   p.MinimumEpochTransitions,
 		Actions:                   p.Actions,
+		Termination:               p.Termination,
 		MinimumInitialUTxOEntries: uint64(len(utxos)),
 		GeneratedStakeDelegators:  stakeDelegators,
 		Workload:                  "reference",
@@ -1385,19 +1387,11 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 			"IO profile geometry or lifecycle cannot be executed by the live preparer",
 		)
 	}
-	if profile.Lifecycle.ShutdownOnSlotSynced != nil ||
-		profile.Lifecycle.ShutdownOnBlockSynced != nil {
-		return p, errors.New(
-			"IO profile node shutdown targets are not supported by the live preparer",
-		)
+	termination, err := profile.ChainTermination()
+	if err != nil {
+		return p, err
 	}
-	if profile.Lifecycle.ShutdownTimeNS != nil &&
-		*profile.Lifecycle.ShutdownTimeNS !=
-			profile.Lifecycle.GeneratorDurationNS {
-		return p, errors.New(
-			"IO profile shutdown time differs from the live measurement window",
-		)
-	}
+	p.Termination = termination
 	coefficient, ok := new(big.Rat).SetString(
 		profile.Genesis.ActiveSlotsCoefficient,
 	)

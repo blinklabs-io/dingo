@@ -179,6 +179,84 @@ type resourcePlan struct {
 	Generator          *experiment.GeneratorPlan       `json:"generator"`
 	Peer               *experiment.PeerPlan            `json:"peer"`
 	IOProfile          *experiment.IOProfileResolution `json:"io_profile"`
+	Termination        *experiment.ChainTermination    `json:"termination"`
+}
+
+type resourceTermination struct {
+	Target    experiment.ChainTermination `json:"target"`
+	Snapshots []struct {
+		Node      string `json:"node"`
+		Connected bool   `json:"connected"`
+		Tip       struct {
+			Slot  uint64 `json:"slot"`
+			Block uint64 `json:"block"`
+		} `json:"tip"`
+	} `json:"snapshots"`
+}
+
+func validateResourceTermination(
+	plan resourcePlan,
+	observed *resourceTermination,
+	windowNS int64,
+) error {
+	if plan.Termination == nil {
+		if observed != nil || windowNS != plan.MeasurementNS {
+			return errors.New(
+				"fixed resource trial has an inconsistent measurement window",
+			)
+		}
+		return nil
+	}
+	if err := plan.Termination.Validate(); err != nil {
+		return err
+	}
+	if plan.IOProfile == nil || len(plan.Actions) != 0 ||
+		plan.Peer != nil || observed == nil ||
+		windowNS > plan.MeasurementNS {
+		return errors.New(
+			"selected-chain termination lacks a bounded compatible measurement window",
+		)
+	}
+	if !reflect.DeepEqual(observed.Target, *plan.Termination) {
+		return errors.New(
+			"observed selected-chain termination differs from its declaration",
+		)
+	}
+	eligible := make(map[string]bool)
+	for _, node := range plan.Nodes {
+		if node.Eligible {
+			eligible[node.Process.Name] = true
+		}
+	}
+	if len(observed.Snapshots) != len(eligible) {
+		return errors.New(
+			"selected-chain termination omits an eligible node",
+		)
+	}
+	for _, snapshot := range observed.Snapshots {
+		if !eligible[snapshot.Node] || !snapshot.Connected {
+			return errors.New(
+				"selected-chain termination has an invalid node snapshot",
+			)
+		}
+		eligible[snapshot.Node] = false
+		if plan.Termination.SlotSynced != nil &&
+			snapshot.Tip.Slot < *plan.Termination.SlotSynced ||
+			plan.Termination.BlockSynced != nil &&
+				snapshot.Tip.Block < *plan.Termination.BlockSynced {
+			return errors.New(
+				"selected-chain termination target was not reached by every eligible node",
+			)
+		}
+	}
+	for _, unseen := range eligible {
+		if unseen {
+			return errors.New(
+				"selected-chain termination omits an eligible node",
+			)
+		}
+	}
+	return nil
 }
 
 func relocatedIOProfile(
@@ -311,6 +389,7 @@ func readResourceRecording(
 	var result ResourceRecording
 	var plan resourcePlan
 	var start, end *experiment.MeasurementBoundary
+	var termination *resourceTermination
 	var startSequence uint64
 	var collector *resourceNodeCapture
 	var hostStart, hostFinal *experiment.HostClockPair
@@ -360,7 +439,8 @@ func readResourceRecording(
 				}
 				expected := 0
 				for _, node := range nodes {
-					if node.plan.Eligible && node.plan.Endpoint.IsReference {
+					if node.plan.Eligible &&
+						(plan.Termination != nil || node.plan.Endpoint.IsReference) {
 						expected++
 					}
 				}
@@ -373,8 +453,9 @@ func readResourceRecording(
 					node := nodes[ep.Name]
 					if node == nil || node.selected != nil ||
 						!node.plan.Eligible ||
-						!node.plan.Endpoint.IsReference ||
-						!ep.IsReference ||
+						(plan.Termination == nil &&
+							!node.plan.Endpoint.IsReference) ||
+						ep.IsReference != node.plan.Endpoint.IsReference ||
 						ep.Address != node.plan.NtC {
 						return errors.New(
 							"selected-chain role differs from its declared reference NtC endpoint",
@@ -382,6 +463,20 @@ func readResourceRecording(
 					}
 					node.selected = &selectedChainReducer{}
 				}
+				return nil
+			case "trial.measurement.termination":
+				if result.Plan == nil || row.Source != "controller" ||
+					row.Session != 0 || start == nil || end != nil ||
+					termination != nil {
+					return errors.New(
+						"invalid or reordered selected-chain termination",
+					)
+				}
+				var observed resourceTermination
+				if err := json.Unmarshal(row.Data, &observed); err != nil {
+					return err
+				}
+				termination = &observed
 				return nil
 			case "trial.preparation":
 				if result.Plan != nil || row.Source != "controller" ||
@@ -759,11 +854,18 @@ func readResourceRecording(
 	if err != nil {
 		return nil, err
 	}
-	if start == nil || end == nil || end.ScheduledNS <= start.ScheduledNS ||
-		end.ScheduledNS-start.ScheduledNS != plan.MeasurementNS {
+	if start == nil || end == nil || end.ScheduledNS <= start.ScheduledNS {
 		return nil, errors.New(
 			"missing or inconsistent native measurement window",
 		)
+	}
+	windowNS := end.ScheduledNS - start.ScheduledNS
+	if err := validateResourceTermination(
+		plan,
+		termination,
+		windowNS,
+	); err != nil {
+		return nil, err
 	}
 	result.Window = MeasurementWindow{
 		StartNS: start.ScheduledNS,
@@ -878,7 +980,7 @@ func readResourceRecording(
 		}
 		result.Collector = &collector.result
 	}
-	if end.Scheduled.Sub(start.Scheduled) != time.Duration(plan.MeasurementNS) {
+	if end.Scheduled.Sub(start.Scheduled) != time.Duration(windowNS) {
 		return nil, errors.New(
 			"UTC window contradicts its monotonic duration declaration",
 		)
@@ -1347,6 +1449,17 @@ func readResourceRecording(
 			relocatedInputs,
 		); err != nil {
 			return nil, fmt.Errorf("IO profile declaration: %w", err)
+		}
+		profileTermination, err := resolved.ChainTermination()
+		if err != nil {
+			return nil, fmt.Errorf("IO profile declaration: %w", err)
+		}
+		if (profileTermination == nil) != (plan.Termination == nil) ||
+			profileTermination != nil &&
+				!profileTermination.Equal(*plan.Termination) {
+			return nil, errors.New(
+				"resource termination differs from its resolved IO profile",
+			)
 		}
 	}
 	ioFilters, err := reduceIOChainFilterAnalysis(

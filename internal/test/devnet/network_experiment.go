@@ -78,6 +78,7 @@ type NetworkExperiment struct {
 	MinimumNewBlocks          uint64                          `json:"minimum_new_blocks"`
 	MinimumEpochTransitions   uint64                          `json:"minimum_epoch_transitions,omitempty"`
 	Actions                   []NetworkAction                 `json:"actions,omitempty"`
+	Termination               *experiment.ChainTermination    `json:"termination,omitempty"`
 	Plutus                    []PlutusCheck                   `json:"plutus,omitempty"`
 	BodyArchive               []experiment.BlockArtifact      `json:"body_archive,omitempty"`
 	IOProfile                 *experiment.IOProfileResolution `json:"io_profile,omitempty"`
@@ -128,6 +129,21 @@ func (p NetworkExperiment) Validate() error {
 		return errors.New(
 			"host cache treatment must be declared uncontrolled; the runner does not evict or certify host page caches",
 		)
+	}
+	if p.Termination != nil {
+		if err := p.Termination.Validate(); err != nil {
+			return err
+		}
+		if len(p.Actions) != 0 || p.Peer != nil {
+			return errors.New(
+				"selected-chain termination cannot be combined with fixed-offset actions or an external peer",
+			)
+		}
+		if p.IOProfile == nil {
+			return errors.New(
+				"selected-chain termination requires a resolved IO profile",
+			)
+		}
 	}
 	names := make(map[string]bool)
 	addresses := make(map[string]bool)
@@ -355,6 +371,17 @@ func (p NetworkExperiment) Validate() error {
 				declaredInputs,
 			); err != nil {
 				return err
+			}
+			profileTermination, err := p.IOProfile.ChainTermination()
+			if err != nil {
+				return err
+			}
+			if (profileTermination == nil) != (p.Termination == nil) ||
+				profileTermination != nil &&
+					!profileTermination.Equal(*p.Termination) {
+				return errors.New(
+					"selected-chain termination differs from the resolved IO profile",
+				)
 			}
 			if p.Generator != nil && p.Generator.PlutusWorkload != nil {
 				if err := validateIOPlutusWorkload(
@@ -749,7 +776,8 @@ func RunNetworkExperiment(
 	)
 	var selectedEndpoints []NodeEndpoint
 	for _, node := range p.Nodes {
-		if !node.Eligible || !node.Endpoint.IsReference {
+		if !node.Eligible ||
+			(p.Termination == nil && !node.Endpoint.IsReference) {
 			continue
 		}
 		ep := node.Endpoint
@@ -898,6 +926,17 @@ func RunNetworkExperiment(
 		}
 	}
 	start := time.Now().Add(250 * time.Millisecond)
+	if p.Termination != nil {
+		if terminationSatisfied(
+			*p.Termination,
+			selectedObservers.Group().Snapshots(),
+		) {
+			return errors.New(
+				"selected-chain termination target was reached before measurement",
+			)
+		}
+		start = time.Now()
+	}
 	if peer != nil {
 		if err = peer.Start(start); err != nil {
 			return err
@@ -959,13 +998,41 @@ func RunNetworkExperiment(
 			done <- err
 		}()
 	}
-	if err = waitExperimentTime(ctx, start.Add(time.Duration(p.MeasurementNS))); err != nil {
-		return err
+	end := start.Add(time.Duration(p.MeasurementNS))
+	if p.Termination == nil {
+		if err = waitExperimentTime(ctx, end); err != nil {
+			return err
+		}
+	} else {
+		terminationCtx, cancel := context.WithDeadline(ctx, end)
+		var snapshots []ChainSnapshot
+		snapshots, err = awaitExperimentTermination(
+			terminationCtx,
+			selectedObservers.Group(),
+			*p.Termination,
+		)
+		cancel()
+		if err != nil {
+			return err
+		}
+		end = time.Now()
+		if err = j.Append(
+			"controller",
+			0,
+			"trial.measurement.termination",
+			end,
+			map[string]any{
+				"target":    p.Termination,
+				"snapshots": snapshots,
+			},
+		); err != nil {
+			return err
+		}
 	}
 	if b, ok := tb.(*testing.B); ok {
 		b.StopTimer()
 	}
-	if err = j.MeasureBoundary("end", start.Add(time.Duration(p.MeasurementNS)), time.Duration(p.MeasurementNS)); err != nil {
+	if err = j.MeasureBoundary("end", end, time.Duration(p.MeasurementNS)); err != nil {
 		return err
 	}
 	if actionsDone != nil {
@@ -976,6 +1043,11 @@ func RunNetworkExperiment(
 	if generatorResult != nil {
 		if err = <-generatorResult; err != nil {
 			return err
+		}
+		if p.Termination != nil && !generator.Process.CompletedBefore(end) {
+			return errors.New(
+				"reference generator did not finish before selected-chain termination",
+			)
 		}
 	}
 	if err = j.Append("controller", 0, "trial.workers.complete", time.Now(), nil); err != nil {
@@ -1241,6 +1313,43 @@ func RunNetworkExperiment(
 		return err
 	}
 	return nil
+}
+
+func awaitExperimentTermination(
+	ctx context.Context,
+	group *ChainGroup,
+	target experiment.ChainTermination,
+) ([]ChainSnapshot, error) {
+	var observed []ChainSnapshot
+	err := group.Await(ctx, "selected-chain termination", func(
+		snapshots []ChainSnapshot,
+	) bool {
+		if !terminationSatisfied(target, snapshots) {
+			return false
+		}
+		observed = snapshots
+		return true
+	})
+	return observed, err
+}
+
+func terminationSatisfied(
+	target experiment.ChainTermination,
+	snapshots []ChainSnapshot,
+) bool {
+	if len(snapshots) == 0 {
+		return false
+	}
+	for _, snapshot := range snapshots {
+		if !snapshot.Connected ||
+			(target.SlotSynced != nil &&
+				snapshot.Tip.SlotNumber < *target.SlotSynced) ||
+			(target.BlockSynced != nil &&
+				snapshot.Tip.BlockNumber < *target.BlockSynced) {
+			return false
+		}
+	}
+	return true
 }
 
 func stableExperimentHeader(

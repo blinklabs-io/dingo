@@ -520,6 +520,16 @@ loopback Bark endpoint for the owned Dingo node, and snapshot payloads live in
 the trial's `run/snapshots` directory. The preparer configures the existing
 Bark and database lifecycle settings; no node runtime API is added.
 
+Resolved IO profiles may end a managed live measurement at an absolute
+`shutdown_on_slot_synced` or `shutdown_on_block_synced` target. The controller
+uses persistent node-to-client selected-chain observers for every eligible
+node and ends the window only after all of them are connected and have reached
+the target. The declared generator duration remains the hard maximum. Profiles
+without a selected-chain target retain their exact fixed measurement window;
+targeted profiles fail closed when the target is already reached at readiness,
+when their slot-derived shutdown time is inconsistent, or when combined with
+fixed-offset actions or an external peer.
+
 Both fixed-trial benchmark entrypoints write `resources.json` only after durable
 recording verification. When the plan declares an `io_analysis` reference
 report alongside its resolved `io_profile`, they also write `io-analysis.json`.
