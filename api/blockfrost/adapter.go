@@ -542,17 +542,15 @@ func (a *NodeAdapter) blockInfoFromBlock(
 	}
 
 	return BlockInfo{
-		Hash:      hex.EncodeToString(block.Hash),
-		Slot:      block.Slot,
-		Height:    block.Number,
-		Epoch:     epoch.EpochId,
-		EpochSlot: block.Slot - epoch.StartSlot,
-		Time:      slotTime.Unix(),
-		Size:      blockSize(block, decodedBlock),
-		TxCount:   transactionCount,
-		SlotLeader: blockIssuer(
-			decodedBlock.IssuerVkey(),
-		),
+		Hash:       hex.EncodeToString(block.Hash),
+		Slot:       block.Slot,
+		Height:     block.Number,
+		Epoch:      epoch.EpochId,
+		EpochSlot:  block.Slot - epoch.StartSlot,
+		Time:       slotTime.Unix(),
+		Size:       blockSize(block, decodedBlock),
+		TxCount:    transactionCount,
+		SlotLeader: a.blockSlotLeader(block, decodedBlock),
 		PreviousBlock: blockHashString(
 			block.PrevHash,
 		),
@@ -2975,6 +2973,68 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	return ret, total, nil
 }
 
+// blockSlotLeader names the issuer of a block as db-sync records it: a block
+// issued by a Shelley genesis delegate rather than a pool is named
+// "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
+// hash.
+func (a *NodeAdapter) blockSlotLeader(
+	block models.Block,
+	decoded gledger.Block,
+) string {
+	issuer := decoded.IssuerVkey()
+	switch block.Type {
+	case gledger.BlockTypeByronEbb, gledger.BlockTypeByronMain:
+		return blockIssuer(issuer)
+	}
+	var delegates []lcommon.Blake2b224
+	if a.ledgerState != nil {
+		// Without the genesis configuration every issuer is named as a
+		// pool, as before the delegates could be told apart.
+		delegates, _ = a.ledgerState.GenesisDelegateKeyHashes(block.Slot)
+	}
+	return slotLeaderName(issuer, delegates)
+}
+
+func slotLeaderName(
+	issuer lcommon.IssuerVkey,
+	genesisDelegates []lcommon.Blake2b224,
+) string {
+	hash := issuer.Hash()
+	for _, delegate := range genesisDelegates {
+		if delegate == hash {
+			return "ShelleyGenesis-" + hash.String()[:16]
+		}
+	}
+	return blockIssuer(issuer)
+}
+
+// transactionSize is the size the ledger charges fees by, which db-sync and
+// so Blockfrost report: the serialised transaction without its phase-2
+// validity flag (toCBORForSizeComputation in the Alonzo ledger). A
+// four-element transaction carries the flag as one CBOR simple value, and
+// dropping it leaves the array header the same length.
+func transactionSize(txCbor []byte) int {
+	if n, _, indefinite := cbor.ArrayInfo(txCbor); n == 4 && !indefinite {
+		return len(txCbor) - 1
+	}
+	return len(txCbor)
+}
+
+// transactionUtxoCount counts the inputs and outputs db-sync records for a
+// transaction, which Blockfrost reports as utxo_count. Reference inputs are
+// never among them. A phase-2 invalid transaction consumes its collateral and
+// produces only its collateral return.
+func transactionUtxoCount(tx *models.Transaction) int {
+	if !tx.Valid {
+		count := len(tx.Collateral)
+		if tx.CollateralReturn != nil {
+			count++
+		}
+		return count
+	}
+	return len(tx.Inputs) + len(tx.Outputs)
+}
+
 func blockIssuer(issuer lcommon.IssuerVkey) string {
 	if bytes.Equal(issuer[:], make([]byte, len(issuer))) {
 		return ""
@@ -4220,7 +4280,7 @@ func (a *NodeAdapter) Transaction(
 		return TransactionInfo{}, err
 	}
 
-	size := len(decodedTx.Cbor())
+	size := transactionSize(decodedTx.Cbor())
 	withdrawalCount := len(decodedTx.Withdrawals())
 	assetMintBurnCount := 0
 	if mint := decodedTx.AssetMint(); mint != nil {
@@ -4246,13 +4306,7 @@ func (a *NodeAdapter) Transaction(
 		outputs = []models.Utxo{*tx.CollateralReturn}
 	}
 	outputAmount := aggregateTransactionOutputAmount(outputs)
-	utxoCount := len(tx.Inputs) +
-		len(tx.Collateral) +
-		len(tx.ReferenceInputs) +
-		len(tx.Outputs)
-	if tx.CollateralReturn != nil && !tx.Valid {
-		utxoCount++
-	}
+	utxoCount := transactionUtxoCount(tx)
 	// Transaction types share era IDs; block types are one higher.
 	deposit, err := a.transactionDeposit(
 		ctx,

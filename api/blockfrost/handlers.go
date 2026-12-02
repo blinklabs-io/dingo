@@ -2163,8 +2163,13 @@ func assetNameASCII(
 }
 
 func blockResponse(info BlockInfo) BlockResponse {
-	output := info.Output
-	fees := info.Fees
+	// Blockfrost sums output and fees over the block's transactions, and a
+	// sum over none is null rather than zero.
+	var output, fees *string
+	if info.TxCount > 0 {
+		output = &info.Output
+		fees = &info.Fees
+	}
 	return BlockResponse{
 		Hash:          info.Hash,
 		Slot:          info.Slot,
@@ -2177,8 +2182,8 @@ func blockResponse(info BlockInfo) BlockResponse {
 		SlotLeader:    info.SlotLeader,
 		PreviousBlock: info.PreviousBlock,
 		Confirmations: info.Confirmations,
-		Output:        &output,
-		Fees:          &fees,
+		Output:        output,
+		Fees:          fees,
 		BlockVRF:      info.BlockVRF,
 		OPCert:        info.OPCert,
 		OPCertCounter: info.OPCertCounter,
