@@ -124,8 +124,8 @@ func seedAPIStore(
 	require.NoError(t, err)
 	for _, statement := range []string{
 		`INSERT INTO "transaction" (hash) VALUES (?)`,
-		`INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, amount)
-SELECT id, 3, 1, 0, '1' FROM "transaction" WHERE hash = ?`,
+		`INSERT INTO utxo (tx_id, output_idx, added_slot, amount)
+SELECT id, 3, 1, '1' FROM "transaction" WHERE hash = ?`,
 		`INSERT INTO utxo_address (utxo_id, address, tx_id, output_idx, slot, block_index)
 SELECT u.id, x'0a0b', u.tx_id, 3, 1, 0 FROM utxo AS u
 JOIN "transaction" AS t ON t.id = u.tx_id WHERE t.hash = ?`,
