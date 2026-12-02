@@ -254,9 +254,10 @@ user-visible change for anyone reading the metadata database with SQL:
   `tx_id` (primary key, foreign key to `transaction.id` `ON DELETE CASCADE`),
   `block_id` (the `block_identity.id` of the block, `NULL` for a transaction
   with no block), `metadata`, `slot`, `type`, `fee`, `collateral_fee`, `ttl`,
-  `block_index` and `valid`, with `idx_applied_transaction_slot` and
-  `idx_applied_transaction_block_id` on (`block_id`, `block_index`). A row
-  exists exactly when the transaction was applied. Readers that mean an
+  `block_index`, `valid` and `cbor_offset` (IndexerDB only), with
+  `idx_applied_transaction_slot` and `idx_applied_transaction_block_id` on
+  (`block_id`, `block_index`). A row exists exactly when the transaction was
+  applied. Readers that mean an
   applied transaction (the transaction, block, address-history,
   certificate-position and fee readers) join it, so an identity-only row never
   surfaces as a transaction.
@@ -265,8 +266,8 @@ user-visible change for anyone reading the metadata database with SQL:
   instead of once per transaction row and index entry. Rows are never deleted.
 - `utxo` is `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`,
   `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`,
-  `payment_script`, `added_slot`, `created_slot` and `created_block_index`.
-  `tx_id` is `NOT NULL` and is the row id of the producing transaction for
+  `payment_script`, `added_slot`, `created_slot`, `created_block_index` and
+  `cbor_offset` (IndexerDB only). `tx_id` is `NOT NULL` and is the row id of the producing transaction for
   every output, a collateral return included; `collateral_return_for_tx_id`
   (equal to `tx_id`) marks the return, so a reader that means regular outputs
   adds `collateral_return_for_tx_id IS NULL`. Both columns are foreign keys to
