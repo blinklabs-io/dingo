@@ -17,6 +17,7 @@
 package experiment
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,7 +28,22 @@ import (
 func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "resolved-profile.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"name":"fast"}`), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(`{
+		"name":"fast",
+		"genesis":{
+			"slot_duration":1,
+			"epoch_length":600,
+			"active_slots_coeff":0.050,
+			"parameter_k":3,
+			"utxo":4000000,
+			"dreps":1000
+		},
+		"derived":{
+			"delegators_effective":1000000,
+			"utxo_stuffed":4000000,
+			"genesis_future_offset":100.25
+		}
+	}`), 0o600))
 	digest, err := FileSHA256(path)
 	require.NoError(t, err)
 	inputs := make(map[string]IOProfileInput, len(ioProfileRequiredInputs))
@@ -45,7 +61,17 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		Family:             "empty",
 		PopulationIdentity: IOProfilePopulationDefined,
 		MeasurementNS:      60_000_000_000,
-		Inputs:             inputs,
+		Genesis: IOProfileGenesis{
+			SlotDurationNS:         1_000_000_000,
+			EpochLength:            600,
+			ActiveSlotsCoefficient: "1/20",
+			SecurityParameter:      3,
+			UTxO:                   4_000_000,
+			StakeDelegators:        1_000_000,
+			DReps:                  1_000,
+			FutureOffsetNS:         100_250_000_000,
+		},
+		Inputs: inputs,
 		ArtifactRevisions: map[string]string{
 			"cardano-node": IOProfileSourceRevision,
 		},
@@ -118,6 +144,17 @@ func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(t *testin
 		[]string{"node-0"},
 		declared,
 	), "incomplete effective node settings")
+
+	profile, declared = ioProfileFixture(t)
+	profile.Inputs["resolved-profile"] = IOProfileInput{
+		Disposition: "not-applicable",
+		Reason:      "missing resolved profile",
+	}
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "must be an artifact")
 }
 
 func TestIOProfileResolutionMatchesMeasuredPopulationAndDuration(t *testing.T) {
@@ -139,4 +176,85 @@ func TestIOProfileResolutionMatchesMeasuredPopulationAndDuration(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "unknown or unpinned")
+}
+
+func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	changes := map[string]func(*IOProfileGenesis){
+		"slot duration":          func(g *IOProfileGenesis) { g.SlotDurationNS++ },
+		"epoch length":           func(g *IOProfileGenesis) { g.EpochLength++ },
+		"active slots":           func(g *IOProfileGenesis) { g.ActiveSlotsCoefficient = "1/10" },
+		"security parameter":     func(g *IOProfileGenesis) { g.SecurityParameter++ },
+		"UTxO population":        func(g *IOProfileGenesis) { g.UTxO++ },
+		"delegator population":   func(g *IOProfileGenesis) { g.StakeDelegators++ },
+		"DRep population":        func(g *IOProfileGenesis) { g.DReps++ },
+		"future-start allowance": func(g *IOProfileGenesis) { g.FutureOffsetNS++ },
+	}
+	for name, change := range changes {
+		name, change := name, change
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			candidate := profile
+			change(&candidate.Genesis)
+			require.ErrorContains(t, candidate.Validate(
+				candidate.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "genesis geometry differs")
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsMalformedResolvedGeometry(t *testing.T) {
+	t.Parallel()
+	for name, mutate := range map[string]func(map[string]any){
+		"name mismatch": func(profile map[string]any) {
+			profile["name"] = "ci-test"
+		},
+		"fractional epoch": func(profile map[string]any) {
+			profile["genesis"].(map[string]any)["epoch_length"] = 1.5
+		},
+		"UTxO disagreement": func(profile map[string]any) {
+			profile["derived"].(map[string]any)["utxo_stuffed"] = 3_999_999
+		},
+		"inexact nanoseconds": func(profile map[string]any) {
+			profile["genesis"].(map[string]any)["slot_duration"] = 0.0000000001
+		},
+	} {
+		name, mutate := name, mutate
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			path := profile.Inputs["resolved-profile"].Path
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			mutate(document)
+			raw, err = json.Marshal(document)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, raw, 0o600))
+			digest, err := FileSHA256(path)
+			require.NoError(t, err)
+			declared[path] = digest
+			for key, input := range profile.Inputs {
+				if input.Path == path {
+					input.SHA256 = digest
+					profile.Inputs[key] = input
+				}
+			}
+			require.Error(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			))
+		})
+	}
 }

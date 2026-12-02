@@ -17,9 +17,17 @@
 package experiment
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"os"
 	"path/filepath"
+	"strconv"
 )
 
 const IOProfileSourceRevision = "a50e4069858cdd53c5dee0d56e3c443943c0390d"
@@ -56,6 +64,20 @@ type IOProfileNodeSettings struct {
 	SnapshotPolicy                 string   `json:"snapshot_policy"`
 }
 
+// IOProfileGenesis retains the effective genesis geometry and state-population
+// contract from the resolved profile. ActiveSlotsCoefficient is a canonical
+// rational so decimal spelling changes cannot disguise a different value.
+type IOProfileGenesis struct {
+	SlotDurationNS         int64  `json:"slot_duration_ns"`
+	EpochLength            uint64 `json:"epoch_length"`
+	ActiveSlotsCoefficient string `json:"active_slots_coefficient"`
+	SecurityParameter      uint64 `json:"security_parameter"`
+	UTxO                   uint64 `json:"utxo"`
+	StakeDelegators        uint64 `json:"stake_delegators"`
+	DReps                  uint64 `json:"dreps"`
+	FutureOffsetNS         int64  `json:"future_offset_ns"`
+}
+
 // IOProfileResolution binds a measured trial to one resolved profile from the
 // pinned reference registry. It does not infer applicability from profile
 // names or replace artifacts with preparer defaults.
@@ -65,6 +87,7 @@ type IOProfileResolution struct {
 	Family             string                           `json:"family"`
 	PopulationIdentity string                           `json:"population_identity"`
 	MeasurementNS      int64                            `json:"measurement_ns"`
+	Genesis            IOProfileGenesis                 `json:"genesis"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
 	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
@@ -111,6 +134,9 @@ func (p IOProfileResolution) Validate(
 			return err
 		}
 	}
+	if err := p.Genesis.validateResolved(p.Name, p.Inputs["resolved-profile"]); err != nil {
+		return err
+	}
 	wanted := make(map[string]bool, len(eligibleNodes))
 	for _, name := range eligibleNodes {
 		wanted[name] = true
@@ -128,6 +154,115 @@ func (p IOProfileResolution) Validate(
 		}
 	}
 	return nil
+}
+
+type ioResolvedProfile struct {
+	Name    string `json:"name"`
+	Genesis struct {
+		SlotDuration      json.Number `json:"slot_duration"`
+		EpochLength       json.Number `json:"epoch_length"`
+		ActiveSlotsCoeff  json.Number `json:"active_slots_coeff"`
+		SecurityParameter json.Number `json:"parameter_k"`
+		UTxO              json.Number `json:"utxo"`
+		DReps             json.Number `json:"dreps"`
+	} `json:"genesis"`
+	Derived struct {
+		StakeDelegators json.Number `json:"delegators_effective"`
+		UTxOStuffed     json.Number `json:"utxo_stuffed"`
+		FutureOffset    json.Number `json:"genesis_future_offset"`
+	} `json:"derived"`
+}
+
+func (g IOProfileGenesis) validateResolved(
+	name string,
+	input IOProfileInput,
+) error {
+	if input.Disposition != "artifact" {
+		return errors.New("resolved IO profile must be an artifact")
+	}
+	data, err := os.ReadFile(input.Path)
+	if err != nil {
+		return fmt.Errorf("reading resolved IO profile: %w", err)
+	}
+	digest := sha256.Sum256(data)
+	if hex.EncodeToString(digest[:]) != input.SHA256 {
+		return errors.New("resolved IO profile changed after input validation")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var resolved ioResolvedProfile
+	if err = decoder.Decode(&resolved); err != nil {
+		return fmt.Errorf("decoding resolved IO profile: %w", err)
+	}
+	var trailing any
+	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("resolved IO profile has trailing data")
+	}
+	if resolved.Name != name {
+		return errors.New("resolved IO profile name differs from its declared identity")
+	}
+	want, err := resolved.genesisGeometry()
+	if err != nil {
+		return err
+	}
+	if g != want {
+		return errors.New("declared IO genesis geometry differs from the resolved profile")
+	}
+	return nil
+}
+
+func (p ioResolvedProfile) genesisGeometry() (IOProfileGenesis, error) {
+	var result IOProfileGenesis
+	var err error
+	if result.SlotDurationNS, err = ioSecondsNS(p.Genesis.SlotDuration); err != nil {
+		return result, fmt.Errorf("resolved IO slot duration: %w", err)
+	}
+	if result.FutureOffsetNS, err = ioSecondsNS(p.Derived.FutureOffset); err != nil {
+		return result, fmt.Errorf("resolved IO future offset: %w", err)
+	}
+	values := []struct {
+		name string
+		raw  json.Number
+		out  *uint64
+	}{
+		{"epoch length", p.Genesis.EpochLength, &result.EpochLength},
+		{"security parameter", p.Genesis.SecurityParameter, &result.SecurityParameter},
+		{"UTxO population", p.Genesis.UTxO, &result.UTxO},
+		{"stake-delegator population", p.Derived.StakeDelegators, &result.StakeDelegators},
+		{"DRep population", p.Genesis.DReps, &result.DReps},
+	}
+	for _, value := range values {
+		*value.out, err = strconv.ParseUint(string(value.raw), 10, 64)
+		if err != nil {
+			return result, fmt.Errorf("resolved IO %s is not an unsigned integer", value.name)
+		}
+	}
+	stuffed, err := strconv.ParseUint(string(p.Derived.UTxOStuffed), 10, 64)
+	if err != nil || stuffed != result.UTxO {
+		return result, errors.New("resolved IO UTxO populations disagree")
+	}
+	coefficient, ok := new(big.Rat).SetString(string(p.Genesis.ActiveSlotsCoeff))
+	if !ok || coefficient.Sign() <= 0 || coefficient.Cmp(big.NewRat(1, 1)) > 0 {
+		return result, errors.New("resolved IO active-slots coefficient is invalid")
+	}
+	result.ActiveSlotsCoefficient = coefficient.RatString()
+	if result.SlotDurationNS <= 0 || result.EpochLength == 0 ||
+		result.SecurityParameter == 0 || result.FutureOffsetNS < 0 {
+		return result, errors.New("resolved IO genesis geometry is incomplete")
+	}
+	return result, nil
+}
+
+func ioSecondsNS(value json.Number) (int64, error) {
+	seconds, ok := new(big.Rat).SetString(string(value))
+	if !ok {
+		return 0, errors.New("duration is not numeric")
+	}
+	nanoseconds := new(big.Rat).Mul(seconds, big.NewRat(1_000_000_000, 1))
+	if !nanoseconds.IsInt() || !nanoseconds.Num().IsInt64() {
+		return 0, errors.New("duration is not an exact int64 nanosecond value")
+	}
+	return nanoseconds.Num().Int64(), nil
 }
 
 func (i IOProfileInput) validate(
