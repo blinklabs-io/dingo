@@ -311,6 +311,72 @@ func TestAccountZeroStakeCredential(t *testing.T) {
 	}
 }
 
+// With no ledger state, get_account reads the account row from the SQLite
+// database and adds the credits of the credited rounds that are not folded.
+func TestAccountAddsUnfoldedRewardCreditsFromSQLite(t *testing.T) {
+	t.Parallel()
+	db := newSchemaDB(t)
+	key := bytes.Repeat([]byte{0x77}, 28)
+	for _, stmt := range []string{
+		"CREATE TABLE reward_credit_round (snapshot_epoch INTEGER PRIMARY KEY, boundary_slot INTEGER NOT NULL)",
+		"INSERT INTO reward_credit_round(snapshot_epoch, boundary_slot) VALUES (5, 100)",
+	} {
+		_, err := db.Exec(stmt)
+		require.NoError(t, err)
+	}
+	_, err := db.Exec(
+		"INSERT INTO account(staking_key, credential_tag, reward) VALUES (?, 0, '1000')",
+		key,
+	)
+	require.NoError(t, err)
+	for i, folded := range []bool{false, false, true} {
+		_, err = db.Exec(
+			`INSERT INTO reward_account_output(staking_key, pool_key_hash, reward_type, epoch, credential_tag, amount, spendable, guarded, captured_slot, boundary_slot, folded)
+VALUES (?, ?, ?, 5, 0, '100', TRUE, FALSE, 1, 100, ?)`,
+			key, bytes.Repeat([]byte{byte(i + 1)}, 28), "member", folded,
+		)
+		require.NoError(t, err)
+	}
+	text := callTool(t, newToolSession(t, db, 100), "get_account", map[string]any{
+		"stake_address_or_credential": hex.EncodeToString(key),
+		"credential_type":             "key",
+	}, false)
+	require.Contains(t, text, "| 1200 |")
+}
+
+// Pending credits are decimal uint64 amounts: two credits whose sum exceeds
+// the signed 64-bit range still add up.
+func TestAccountSumsPendingCreditsBeyondInt64(t *testing.T) {
+	t.Parallel()
+	db := newSchemaDB(t)
+	key := bytes.Repeat([]byte{0x78}, 28)
+	for _, stmt := range []string{
+		"CREATE TABLE reward_credit_round (snapshot_epoch INTEGER PRIMARY KEY, boundary_slot INTEGER NOT NULL)",
+		"INSERT INTO reward_credit_round(snapshot_epoch, boundary_slot) VALUES (5, 100)",
+	} {
+		_, err := db.Exec(stmt)
+		require.NoError(t, err)
+	}
+	_, err := db.Exec(
+		"INSERT INTO account(staking_key, credential_tag, reward) VALUES (?, 0, '7')",
+		key,
+	)
+	require.NoError(t, err)
+	for i := range 2 {
+		_, err = db.Exec(
+			`INSERT INTO reward_account_output(staking_key, pool_key_hash, reward_type, epoch, credential_tag, amount, spendable, guarded, captured_slot, boundary_slot, folded)
+VALUES (?, ?, ?, 5, 0, '5000000000000000000', TRUE, FALSE, 1, 100, FALSE)`,
+			key, bytes.Repeat([]byte{byte(i + 1)}, 28), "member",
+		)
+		require.NoError(t, err)
+	}
+	text := callTool(t, newToolSession(t, db, 100), "get_account", map[string]any{
+		"stake_address_or_credential": hex.EncodeToString(key),
+		"credential_type":             "key",
+	}, false)
+	require.Contains(t, text, "| 10000000000000000007 |")
+}
+
 func TestPoolPerformanceLovelaceAmounts(t *testing.T) {
 	t.Parallel()
 	db := newSchemaDB(t)

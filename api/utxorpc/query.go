@@ -45,6 +45,8 @@ import (
 type queryServiceServer struct {
 	queryconnect.UnimplementedQueryServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // ErrByronProtocolParams reports that the ledger holds no current protocol
@@ -154,6 +156,7 @@ func parseSearchUtxosStartToken(
 }
 
 func searchUtxoModelToAnyData(
+	version wireVersion,
 	utxo *models.UtxoWithOrdering,
 ) (*query.AnyUtxoData, error) {
 	var aud query.AnyUtxoData
@@ -164,11 +167,10 @@ func searchUtxoModelToAnyData(
 	if ret == nil {
 		return nil, errors.New("decode returned empty utxo")
 	}
-	tmpUtxo, err := ret.Utxorpc()
+	tmpUtxo, err := version.cardanoOutput(ret)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert UTxO: %w", err)
 	}
-	canonicalizeOutputAssets(tmpUtxo)
 	audc := query.AnyUtxoData_Cardano{
 		Cardano: tmpUtxo,
 	}
@@ -247,6 +249,14 @@ func (s *queryServiceServer) ReadParams(
 	ctx context.Context,
 	req *connect.Request[query.ReadParamsRequest],
 ) (*connect.Response[query.ReadParamsResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadParamsResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadParams request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -271,7 +281,10 @@ func (s *queryServiceServer) ReadParams(
 	}
 
 	// Get chain point (slot, hash, and height)
-	br := blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response parameters
 	tmpPparams, err := protoParams.Utxorpc()
@@ -282,13 +295,15 @@ func (s *queryServiceServer) ReadParams(
 		Cardano: tmpPparams,
 	}
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 	resp.Values = &query.AnyChainParams{
 		Params: acpc,
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -297,6 +312,14 @@ func (s *queryServiceServer) ReadEraSummary(
 	ctx context.Context,
 	req *connect.Request[query.ReadEraSummaryRequest],
 ) (*connect.Response[query.ReadEraSummaryResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadEraSummaryResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadEraSummary request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -406,6 +429,7 @@ func (s *queryServiceServer) ReadEraSummary(
 			},
 		},
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -421,6 +445,14 @@ func (s *queryServiceServer) ReadUtxos(
 	ctx context.Context,
 	req *connect.Request[query.ReadUtxosRequest],
 ) (*connect.Response[query.ReadUtxosResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyUtxoData{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	keys := req.Msg.GetKeys() // []*TxoRef
 
 	// Enforce request size limit
@@ -460,7 +492,7 @@ func (s *queryServiceServer) ReadUtxos(
 	utxos, err := s.utxorpc.queryDB().UtxosByRefsBounded(
 		ctx,
 		refs,
-		budget.limit,
+		s.version.storedBytesLimit(budget.limit),
 	)
 	if err != nil {
 		if errors.Is(err, database.ErrUtxoBytesExceeded) {
@@ -482,10 +514,11 @@ func (s *queryServiceServer) ReadUtxos(
 		if !ok {
 			return nil, database.ErrUtxoNotFound
 		}
-		if !budget.fits(len(utxo.Cbor)) {
+		charge := s.version.storedBytesCharge(len(utxo.Cbor))
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(utxo.Cbor))
+		budget.add(charge)
 		var aud query.AnyUtxoData
 		ret, err := utxo.Decode()
 		if err != nil {
@@ -494,11 +527,10 @@ func (s *queryServiceServer) ReadUtxos(
 		if ret == nil {
 			return nil, errors.New("decode returned empty utxo")
 		}
-		tmpUtxo, err := ret.Utxorpc()
+		tmpUtxo, err := s.version.cardanoOutput(ret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert UTxO: %w", err)
 		}
-		canonicalizeOutputAssets(tmpUtxo)
 		audc := query.AnyUtxoData_Cardano{
 			Cardano: tmpUtxo,
 		}
@@ -528,15 +560,20 @@ func (s *queryServiceServer) ReadUtxos(
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response utxos
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 
+	applyEach(mask, resp.GetItems())
 	return connect.NewResponse(resp), nil
 }
 
@@ -546,11 +583,15 @@ func (s *queryServiceServer) searchUtxosLedgerTip() (*query.ChainPoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 	return &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}, nil
 }
 
@@ -559,6 +600,14 @@ func (s *queryServiceServer) SearchUtxos(
 	ctx context.Context,
 	req *connect.Request[query.SearchUtxosRequest],
 ) (*connect.Response[query.SearchUtxosResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyUtxoData{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	predicate := req.Msg.GetPredicate()   // *UtxoPredicate
 	startToken := req.Msg.GetStartToken() // string
 	maxItems := req.Msg.GetMaxItems()     // int32
@@ -662,7 +711,7 @@ func (s *queryServiceServer) SearchUtxos(
 		ctx,
 		utxoQ,
 		int(maxAllowed)+1,
-		s.utxorpc.responseByteLimit(),
+		s.version.storedBytesLimit(s.utxorpc.responseByteLimit()),
 	)
 	if err != nil {
 		return nil, err
@@ -672,7 +721,7 @@ func (s *queryServiceServer) SearchUtxos(
 	utxos, cursor := trimSearchUtxoPage(page, pageCap)
 	items := make([]*query.AnyUtxoData, 0, len(utxos))
 	for i := range utxos {
-		aud, err := searchUtxoModelToAnyData(&utxos[i])
+		aud, err := searchUtxoModelToAnyData(s.version, &utxos[i])
 		if err != nil {
 			return nil, err
 		}
@@ -693,6 +742,7 @@ func (s *queryServiceServer) SearchUtxos(
 	if err != nil {
 		return nil, err
 	}
+	applyEach(mask, resp.GetItems())
 	return connect.NewResponse(resp), nil
 }
 
@@ -716,6 +766,14 @@ func (s *queryServiceServer) ReadData(
 	ctx context.Context,
 	req *connect.Request[query.ReadDataRequest],
 ) (*connect.Response[query.ReadDataResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyChainDatum{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	keys := req.Msg.GetKeys() // [][]byte
 
 	// Enforce request size limit
@@ -823,15 +881,20 @@ func (s *queryServiceServer) ReadData(
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response utxos
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 
+	applyEach(mask, resp.GetValues())
 	return connect.NewResponse(resp), nil
 }
 
@@ -840,6 +903,14 @@ func (s *queryServiceServer) ReadTx(
 	ctx context.Context,
 	req *connect.Request[query.ReadTxRequest],
 ) (*connect.Response[query.ReadTxResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadTxResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	hash := req.Msg.GetHash()
 
 	if len(hash) != 32 {
@@ -920,22 +991,25 @@ func (s *queryServiceServer) ReadTx(
 		)
 	}
 
-	tmpTx, err := tx.Utxorpc()
+	tmpTx, err := s.version.cardanoTx(tx)
 	if err != nil {
 		return nil, fmt.Errorf("convert transaction: %w", err)
 	}
-	canonicalizeTxAssets(tmpTx)
 
-	brForTx := blockRefFromModel(block)
+	brForTx, err := s.utxorpc.blockRefFromModel(block)
+	if err != nil {
+		return nil, err
+	}
 	anyTx := &query.AnyChainTx{
 		NativeBytes: tx.Cbor(),
 		Chain: &query.AnyChainTx_Cardano{
 			Cardano: tmpTx,
 		},
 		BlockRef: &query.ChainPoint{
-			Slot:   brForTx.Slot,
-			Hash:   brForTx.Hash,
-			Height: brForTx.Height,
+			Slot:      brForTx.Slot,
+			Hash:      brForTx.Hash,
+			Height:    brForTx.Height,
+			Timestamp: brForTx.Timestamp,
 		},
 	}
 
@@ -944,18 +1018,23 @@ func (s *queryServiceServer) ReadTx(
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response utxos
 	resp := &query.ReadTxResponse{
 		Tx: anyTx,
 		LedgerTip: &query.ChainPoint{
-			Slot:   br.Slot,
-			Hash:   br.Hash,
-			Height: br.Height,
+			Slot:      br.Slot,
+			Hash:      br.Hash,
+			Height:    br.Height,
+			Timestamp: br.Timestamp,
 		},
 	}
 
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -964,6 +1043,14 @@ func (s *queryServiceServer) ReadGenesis(
 	ctx context.Context,
 	req *connect.Request[query.ReadGenesisRequest],
 ) (*connect.Response[query.ReadGenesisResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadGenesisResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadGenesis request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -996,6 +1083,7 @@ func (s *queryServiceServer) ReadGenesis(
 		resp.Genesis = hashBytes
 	}
 
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 

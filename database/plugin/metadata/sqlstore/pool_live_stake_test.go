@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"strings"
 	"testing"
@@ -34,7 +35,8 @@ func requirePoolLiveStakeMatchesRows(t testing.TB, store *Store) {
 	want, err := store.poolLiveStakeShares(ctx, store.writeDB, "1 = 1", nil)
 	require.NoError(t, err)
 	rows, err := store.writeDB.QueryContext(ctx, `
-SELECT pool_key_hash, utxo_stake, reward_stake, pending_reward, delegators
+SELECT pool_key_hash, utxo_stake, reward_stake, pending_reward, delegators,
+       funded
 FROM pool_live_stake`)
 	require.NoError(t, err)
 	got := make(map[string]poolLiveStakeChange)
@@ -42,7 +44,7 @@ FROM pool_live_stake`)
 		var pool []byte
 		var c poolLiveStakeChange
 		require.NoError(t, rows.Scan(
-			&pool, &c.utxo, &c.reward, &c.pending, &c.delegators,
+			&pool, &c.utxo, &c.reward, &c.pending, &c.delegators, &c.funded,
 		))
 		if !c.zero() {
 			got[string(pool)] = c
@@ -57,6 +59,48 @@ FROM pool_live_stake`)
 		}
 	}
 	require.Equal(t, expected, got, "pool_live_stake rows")
+	requirePoolFundedMatchesRows(t, store, got)
+}
+
+// requirePoolFundedMatchesRows counts, straight from the reward_live_stake
+// rows, the registered delegators of each pool with a positive utxo_stake or
+// a positive reward_stake and compares them with the stored funded column.
+func requirePoolFundedMatchesRows(
+	t testing.TB,
+	store *Store,
+	stored map[string]poolLiveStakeChange,
+) {
+	t.Helper()
+	rows, err := store.writeDB.Query(`
+SELECT pool_key_hash, utxo_stake, reward_stake FROM reward_live_stake
+WHERE registered = TRUE AND pool_key_hash IS NOT NULL
+  AND LENGTH(pool_key_hash) > 0`)
+	require.NoError(t, err)
+	defer rows.Close()
+	positive := func(raw sql.NullString) bool {
+		if !raw.Valid || raw.String == "" {
+			return false
+		}
+		value, err := parseUint64("funded component", raw.String)
+		require.NoError(t, err)
+		return value > 0
+	}
+	want := make(map[string]int64)
+	for rows.Next() {
+		var pool []byte
+		var utxo, reward sql.NullString
+		require.NoError(t, rows.Scan(&pool, &utxo, &reward))
+		if positive(utxo) || positive(reward) {
+			want[string(pool)]++
+		}
+	}
+	require.NoError(t, rows.Err())
+	for pool, c := range stored {
+		require.Equal(t, want[pool], c.funded, "funded of pool %x", []byte(pool))
+	}
+	for pool, funded := range want {
+		require.Equal(t, funded, stored[pool].funded, "funded of pool %x", []byte(pool))
+	}
 }
 
 // requirePoolLiveStakeMatchesScan checks the maintained per-pool rows and the

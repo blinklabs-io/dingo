@@ -1170,12 +1170,6 @@ type LedgerStateConfig struct {
 	// CIP0203Enabled includes the build version in dev-mode forged headers.
 	CIP0203Enabled bool
 	EnableDijkstra bool
-	// WarmGenesisStake makes the first reward rounds of a network that
-	// declares Shelley at epoch 0 pay from genesis staking, as the Leios
-	// prototype networks do. A standard cardano-node leaves those rounds
-	// empty, so only prototype networks set it; knowing the Dijkstra era is
-	// not a reason to.
-	WarmGenesisStake bool
 	// LeiosStorage enables the Leios endorser-block store's lifecycle: the
 	// migration of legacy records out of the shared blob store at start. Only
 	// the leios run mode sets it.
@@ -1315,10 +1309,13 @@ const (
 )
 
 // EndorserBlockValidationFunc reports the cached semantic verdict for an
-// endorser block identified by hash and slot.
+// endorser block identified by hash and slot, as validated against basis, the
+// hash of the ranking block that announced it. A verdict recorded against a
+// different basis is reported as Unknown.
 type EndorserBlockValidationFunc func(
 	ebHash []byte,
 	ebSlot uint64,
+	basis []byte,
 ) EndorserBlockValidationStatus
 
 // EndorserBlockFetcherFunc actively fetches the endorser block identified by
@@ -1508,6 +1505,7 @@ type consensusSnapshot struct {
 // that tip. Published snapshots are immutable.
 type tipSnapshot struct {
 	generation           uint64
+	nonceReadyGeneration uint64
 	currentTip           ochainsync.Tip
 	currentTipBlockNonce []byte
 }
@@ -2429,6 +2427,7 @@ type LedgerState struct {
 	syncUpstreamTipSlot  atomic.Uint64 // latest admitted peer header slot
 	syncUpstreamState    atomic.Pointer[upstreamSyncState]
 	nextNonceReadyEpoch  atomic.Uint64 // last ready epoch emitted for next-epoch nonce stability
+	nonceReadyGeneration uint64        // guarded by the ledger lock
 
 	// Rate-limiting for non-active rollback drop messages
 	dropRollbackLastLog time.Time // last time we logged a drop rollback
@@ -2792,6 +2791,7 @@ func (ls *LedgerState) publishSnapshotsWithDiagnosticsLocked(
 	ls.consensus.Store(next)
 	ls.tip.Store(&tipSnapshot{
 		generation:           generation,
+		nonceReadyGeneration: ls.nonceReadyGeneration,
 		currentTip:           cloneTip(ls.currentTip),
 		currentTipBlockNonce: cloneSnapshotBytes(ls.currentTipBlockNonce),
 	})
@@ -4155,7 +4155,7 @@ func (ls *LedgerState) handleSlotTicks(ctx context.Context) {
 			tick,
 			currentEpoch,
 			currentEra,
-			tipSlot,
+			tipState,
 		)
 
 		if !tick.IsEpochStart {
@@ -4238,7 +4238,7 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	tick SlotTick,
 	currentEpoch models.Epoch,
 	currentEra eras.EraDesc,
-	tipSlot uint64,
+	tip *tipSnapshot,
 ) {
 	if ls.config.EventBus == nil || currentEra.Id == 0 {
 		return
@@ -4249,7 +4249,7 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	}
 
 	cutoffSlot, ready := ls.nextEpochNonceReadyCutoffSlot(currentEpoch)
-	if !ready || tick.Slot < cutoffSlot || tipSlot < cutoffSlot {
+	if !ready || tick.Slot < cutoffSlot || tip.currentTip.Point.Slot < cutoffSlot {
 		return
 	}
 
@@ -4260,7 +4260,17 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	if len(ls.EpochNonce(ctx, readyEpoch)) == 0 {
 		return
 	}
+	// Pair the gate update with the rollback's reset and snapshot publication.
+	// An old tick can finish computing after the new tip has been published.
+	ls.Lock()
+	if tip.nonceReadyGeneration != ls.nonceReadyGeneration ||
+		currentEpoch.EpochId != ls.currentEpoch.EpochId ||
+		ls.nextNonceReadyEpoch.Load() == readyEpoch {
+		ls.Unlock()
+		return
+	}
 	ls.nextNonceReadyEpoch.Store(readyEpoch)
+	ls.Unlock()
 
 	readyEvent := event.EpochNonceReadyEvent{
 		CurrentEpoch: currentEpoch.EpochId,
@@ -4280,7 +4290,9 @@ func (ls *LedgerState) emitNextEpochNonceReady(
 	)
 }
 
+// resetNextEpochNonceReady requires the ledger lock through snapshot publication.
 func (ls *LedgerState) resetNextEpochNonceReady() {
+	ls.nonceReadyGeneration++
 	ls.nextNonceReadyEpoch.Store(0)
 }
 
@@ -4353,17 +4365,16 @@ func (ls *LedgerState) epochBoundarySnapshotStakeHook() func(ledgerdb.Txn, event
 // hands over the reward_stake_input rows the authoritative capture staged
 // instead of writing.
 type epochBoundaryDeferredStakeInputsHookHolder struct {
-	fn func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool)
+	fn func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool)
 }
 
 // SetEpochBoundaryDeferredStakeInputsHook installs (or clears, with a nil fn)
-// the hook that returns the epoch, boundary slot and reward_stake_input rows
-// the authoritative epoch-boundary capture staged in a transaction instead of
-// writing them. The ledger writes them in the background once that
-// transaction commits. Install it together with a capture configured to
+// the hook that returns the writer of the reward_stake_input rows the
+// authoritative epoch-boundary capture staged in a transaction instead of
+// writing them. The ledger runs it in the transaction that commits the mark. Install it together with a capture configured to
 // defer those rows (snapshot.Manager.SetDeferRewardStakeInputs).
 func (ls *LedgerState) SetEpochBoundaryDeferredStakeInputsHook(
-	fn func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool),
+	fn func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool),
 ) {
 	if fn == nil {
 		ls.deferredStakeInputsHook.Store(nil)
@@ -4376,7 +4387,7 @@ func (ls *LedgerState) SetEpochBoundaryDeferredStakeInputsHook(
 
 func (ls *LedgerState) epochBoundaryDeferredStakeInputsHook() func(
 	ledgerdb.Txn,
-) (uint64, uint64, []*models.RewardStakeInput, bool) {
+) (func(ledgerdb.Txn) error, bool) {
 	if h := ls.deferredStakeInputsHook.Load(); h != nil {
 		return h.fn
 	}
@@ -4386,7 +4397,7 @@ func (ls *LedgerState) epochBoundaryDeferredStakeInputsHook() func(
 // discardDeferredRewardStakeInputs drops rows a failed capture staged in txn.
 func (ls *LedgerState) discardDeferredRewardStakeInputs(txn ledgerdb.Txn) {
 	if hook := ls.epochBoundaryDeferredStakeInputsHook(); hook != nil {
-		_, _, _, _ = hook(txn)
+		_, _ = hook(txn)
 	}
 }
 

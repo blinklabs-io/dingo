@@ -29,23 +29,35 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+type nativeAttribute struct {
+	Key   string `json:"Key"`
+	Value struct {
+		Value json.RawMessage `json:"Value"`
+	} `json:"Value"`
+}
+
 type nativeSpan struct {
-	Name        string          `json:"Name"`
-	SpanContext json.RawMessage `json:"SpanContext"`
-	StartTime   time.Time       `json:"StartTime"`
-	EndTime     time.Time       `json:"EndTime"`
-	Attributes  []struct {
-		Key   string `json:"Key"`
-		Value struct {
-			Value json.RawMessage `json:"Value"`
-		} `json:"Value"`
-	} `json:"Attributes"`
+	Name        string            `json:"Name"`
+	SpanContext json.RawMessage   `json:"SpanContext"`
+	Parent      json.RawMessage   `json:"Parent"`
+	Status      json.RawMessage   `json:"Status"`
+	StartTime   time.Time         `json:"StartTime"`
+	EndTime     time.Time         `json:"EndTime"`
+	Attributes  []nativeAttribute `json:"Attributes"`
+	Events      []struct {
+		Name       string            `json:"Name"`
+		Time       time.Time         `json:"Time"`
+		Attributes []nativeAttribute `json:"Attributes"`
+	} `json:"Events"`
 }
 
 type nativeSource struct {
-	sequences map[uint64]struct{}
-	names     map[string]uint64
-	final     map[string]map[string]json.RawMessage
+	clockKnown    bool
+	clockRecorded bool
+	clockOrigin   time.Time
+	sequences     map[uint64]struct{}
+	names         map[string]uint64
+	final         map[string]map[string]json.RawMessage
 }
 
 // NativeCapture validates native source completeness independently of metric
@@ -111,18 +123,29 @@ func decodeNativeSpan(
 	if _, err := trace.SpanIDFromHex(identity.SpanID); err != nil {
 		return nil, nil, errors.New("native span lacks a valid span identity")
 	}
-	if span.Name == "" || span.StartTime.IsZero() ||
-		span.EndTime.Before(span.StartTime) {
+	if span.Name == "" || span.StartTime.IsZero() || span.EndTime.IsZero() {
 		return nil, nil, errors.New(
 			"native span has an invalid name or negative/missing interval",
 		)
 	}
-	attrs := make(map[string]json.RawMessage, len(span.Attributes))
-	for _, a := range span.Attributes {
-		if _, exists := attrs[a.Key]; exists {
-			return nil, nil, errors.New("duplicate native attribute")
-		}
-		attrs[a.Key] = a.Value.Value
+	attrs, err := nativeAttributes(span.Attributes)
+	if err != nil {
+		return nil, nil, err
+	}
+	clock, err := readNativeClock(attrs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !clock.Monotonic && span.EndTime.Before(span.StartTime) {
+		return nil, nil, errors.New(
+			"native span has a negative wall interval without monotonic evidence",
+		)
+	}
+	if _, err := nativeEvents(&span, clock); err != nil {
+		return nil, nil, err
+	}
+	if _, err := readNativeStatus(span.Status); err != nil {
+		return nil, nil, err
 	}
 	var source string
 	if err := json.Unmarshal(attrs["observation.source"], &source); err != nil ||
@@ -162,6 +185,22 @@ func (c *NativeCapture) observe(raw []byte) error {
 			final:     make(map[string]map[string]json.RawMessage),
 		}
 		c.sources[source] = s
+	}
+	clock, err := readNativeClock(attrs)
+	if err != nil {
+		return err
+	}
+	if s.clockKnown && s.clockRecorded != clock.Recorded {
+		return errors.New("native source clock contract changed")
+	}
+	if clock.Recorded && s.clockKnown &&
+		!s.clockOrigin.Equal(*clock.OriginUTC) {
+		return errors.New("native source clock origin changed")
+	}
+	s.clockKnown = true
+	s.clockRecorded = clock.Recorded
+	if clock.Recorded {
+		s.clockOrigin = *clock.OriginUTC
 	}
 	if _, exists := s.sequences[seq]; exists {
 		return errors.New("duplicate native source sequence")

@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	watch "github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch/watchconnect"
 )
@@ -40,27 +41,72 @@ type watchTxHistoryEntry struct {
 	size int64
 }
 
+// watchTxContainingBlock is the block an Apply or Undo transaction carries:
+// the block's native bytes (see nativeBlockBytes) plus a parsed header. The
+// body is left out because native_bytes already holds it and every matching
+// transaction in the block repeats this message, so a parsed body would grow a
+// block's responses with the square of its matching transactions and convert
+// every transaction, matched or not. The header has the same fields in v1alpha
+// and v1beta.
+func watchTxContainingBlock(
+	blockSlot, blockHeight uint64,
+	blockType uint,
+	blockHash, rawBlock []byte,
+) (*watch.AnyChainBlock, error) {
+	nativeBytes, err := nativeBlockBytes(blockType, rawBlock)
+	if err != nil {
+		return nil, err
+	}
+	return &watch.AnyChainBlock{
+		NativeBytes: nativeBytes,
+		Chain: &watch.AnyChainBlock_Cardano{
+			Cardano: &cardano.Block{
+				Header: &cardano.BlockHeader{
+					Slot:   blockSlot,
+					Hash:   append([]byte(nil), blockHash...),
+					Height: blockHeight,
+				},
+			},
+		},
+	}, nil
+}
+
+// watchTxBuildForwardMessagesForTransactions converts the transactions of one
+// block that shouldSendTx accepts. Every returned transaction shares one
+// containing-block message built from blockSlot, blockHeight, blockType,
+// blockHash and the block's stored bytes, rawBlock.
 func watchTxBuildForwardMessagesForTransactions(
+	version wireVersion,
 	txs []ledger.Transaction,
 	blockSlot, blockHeight uint64,
-	blockHash []byte,
+	blockType uint,
+	blockHash, rawBlock []byte,
 	shouldSendTx func(ledger.Transaction) bool,
 ) (appliedTxs []*watch.AnyChainTx, out []*watch.WatchTxResponse, err error) {
 	applies := make([]*watch.WatchTxResponse, 0, len(txs))
 	applied := make([]*watch.AnyChainTx, 0, len(txs))
+	var block *watch.AnyChainBlock
 	for _, tx := range txs {
 		// Evaluate the predicate first: converting a transaction is the
 		// expensive step, and rejected transactions must not pay for it.
 		if !shouldSendTx(tx) {
 			continue
 		}
-		tmpTx, err := tx.Utxorpc()
+		tmpTx, err := version.cardanoTx(tx)
 		if err != nil {
 			return nil, nil, fmt.Errorf("convert transaction: %w", err)
 		}
-		canonicalizeTxAssets(tmpTx)
+		if block == nil {
+			block, err = watchTxContainingBlock(
+				blockSlot, blockHeight, blockType, blockHash, rawBlock,
+			)
+			if err != nil {
+				return nil, nil, fmt.Errorf("containing block: %w", err)
+			}
+		}
 		var act watch.AnyChainTx
 		act.Chain = &watch.AnyChainTx_Cardano{Cardano: tmpTx}
+		act.Block = block
 		applied = append(applied, &act)
 		applies = append(applies, &watch.WatchTxResponse{
 			Action: &watch.WatchTxResponse_Apply{Apply: &act},
@@ -197,7 +243,9 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
 		appliedTxs, _, err := watchTxBuildForwardMessagesForTransactions(
-			transactions, block.Slot, block.Number, block.Hash, shouldSendTx,
+			s.version,
+			transactions, block.Slot, block.Number, block.Type, block.Hash,
+			block.Cbor, shouldSendTx,
 		)
 		if err != nil {
 			return nil, err
@@ -218,6 +266,8 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 type watchServiceServer struct {
 	watchconnect.UnimplementedWatchServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // WatchTx
@@ -226,6 +276,14 @@ func (s *watchServiceServer) WatchTx(
 	req *connect.Request[watch.WatchTxRequest],
 	stream *connect.ServerStream[watch.WatchTxResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&watch.AnyChainTx{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -427,7 +485,9 @@ func (s *watchServiceServer) WatchTx(
 				return s.utxorpc.historyExpiredError(err)
 			}
 			appliedTxs, forwardMsgs, err := watchTxBuildForwardMessagesForTransactions(
-				transactions, next.Block.Slot, next.Block.Number, next.Block.Hash, shouldSend,
+				s.version,
+				transactions, next.Block.Slot, next.Block.Number,
+				next.Block.Type, next.Block.Hash, next.Block.Cbor, shouldSend,
 			)
 			if err != nil {
 				s.utxorpc.config.Logger.Error(
@@ -445,6 +505,10 @@ func (s *watchServiceServer) WatchTx(
 			cursorHash = append([]byte(nil), next.Block.Hash...)
 		}
 		for _, resp := range msgs {
+			// An undo can carry the transaction its apply already masked;
+			// masking is idempotent.
+			mask.apply(resp.GetApply())
+			mask.apply(resp.GetUndo())
 			if err := stream.Send(resp); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()

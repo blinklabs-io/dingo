@@ -37,6 +37,22 @@ const (
 	aggregatorStateKey      = "aggregator.json"
 	certificateVersion      = "0.1.0"
 	stmVerificationKeyBytes = 96
+
+	// stmSingleSignatureFixedBytes is the part of an encoded single signature
+	// that does not grow with its lottery indices: the index count, the
+	// 48-byte BLS signature and the signer index.
+	stmSingleSignatureFixedBytes = 8 + 48 + 8
+
+	// jsonFramingBytes bounds a request body's JSON framing around its hex
+	// fields: the remaining fields, which are themselves bounded, plus
+	// generous room for whitespace.
+	jsonFramingBytes = 64 << 10
+
+	// registerSignerBodyLimit is the largest body a protocol-valid signer
+	// registration can need. A body beyond it cannot hold a valid key, so it
+	// is refused before it is buffered. Signature registration has the
+	// equivalent bound in Aggregator.signatureBodyLimit.
+	registerSignerBodyLimit = 2*2*stmVerificationKeyBytes + jsonFramingBytes
 )
 
 var (
@@ -242,6 +258,13 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 
+func tooLarge(limit int64) *apiError {
+	return &apiError{
+		http.StatusRequestEntityTooLarge,
+		fmt.Sprintf("request body exceeds %d bytes", limit),
+	}
+}
+
 func badRequest(format string, args ...any) *apiError {
 	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, args...)}
 }
@@ -258,17 +281,30 @@ func writeAPIError(w http.ResponseWriter, err error) {
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }
 
-func decodeJSONBody(r *http.Request, v any) error {
-	dec := json.NewDecoder(r.Body)
+// decodeJSONBody decodes the request body into v, refusing a body longer
+// than limit before the decoder buffers it.
+func decodeJSONBody(
+	w http.ResponseWriter,
+	r *http.Request,
+	v any,
+	limit int64,
+) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	bodyErr := func(err error) error {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return tooLarge(limit)
+		}
 		return badRequest("invalid request body: %v", err)
+	}
+	if err := dec.Decode(v); err != nil {
+		return bodyErr(err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		if err == nil {
 			return badRequest("invalid request body: multiple JSON values")
 		}
-		return badRequest("invalid request body: %v", err)
+		return bodyErr(err)
 	}
 	return nil
 }
@@ -322,7 +358,7 @@ func (a *Aggregator) handleRegisterSigner(
 	r *http.Request,
 ) {
 	var req registerSignerRequest
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(w, r, &req, registerSignerBodyLimit); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -376,8 +412,14 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 	if req.Stake == 0 {
 		return badRequest("stake must be positive")
 	}
+	if len(req.VerificationKey) != 2*2*stmVerificationKeyBytes {
+		return badRequest(
+			"verification_key must be %d hex-encoded bytes",
+			2*stmVerificationKeyBytes,
+		)
+	}
 	raw, err := hex.DecodeString(req.VerificationKey)
-	if err != nil || len(raw) != 2*stmVerificationKeyBytes {
+	if err != nil {
 		return badRequest(
 			"verification_key must be %d hex-encoded bytes",
 			2*stmVerificationKeyBytes,
@@ -689,6 +731,21 @@ type registerSignatureRequest struct {
 	Signature string `json:"signature"`
 }
 
+// maxSignatureIndexes is the most lottery indices one signature can carry
+// under this aggregator's parameters.
+func (a *Aggregator) maxSignatureIndexes() uint64 {
+	return min(a.cfg.Parameters.M, uint64(stmMaxLotteryIndices))
+}
+
+// signatureBodyLimit is the largest body a protocol-valid signature
+// registration can need under this aggregator's parameters: a signature
+// carrying every lottery index, hex-encoded, plus JSON framing.
+func (a *Aggregator) signatureBodyLimit() int64 {
+	maxBytes := stmSingleSignatureFixedBytes + 8*a.maxSignatureIndexes()
+	// #nosec G115 -- maxSignatureIndexes is at most stmMaxLotteryIndices.
+	return int64(2*maxBytes) + jsonFramingBytes
+}
+
 func (a *Aggregator) handleRegisterSignatures(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -729,14 +786,15 @@ func (a *Aggregator) registerSignature(
 	}
 	a.mu.Unlock()
 
+	maxIndexes := a.maxSignatureIndexes()
+	if uint64(len(req.Signature)) > 2*(stmSingleSignatureFixedBytes+8*maxIndexes) {
+		return badRequest("malformed signature")
+	}
 	raw, err := hex.DecodeString(req.Signature)
 	if err != nil {
 		return badRequest("signature is not hex")
 	}
-	sig, err := parseSTMSingleSignatureBytes(
-		raw,
-		min(a.cfg.Parameters.M, uint64(stmMaxLotteryIndices)),
-	)
+	sig, err := parseSTMSingleSignatureBytes(raw, maxIndexes)
 	if err != nil || len(encodeSTMSingleSignature(*sig)) != len(raw) {
 		return badRequest("malformed signature")
 	}

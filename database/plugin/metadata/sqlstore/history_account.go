@@ -48,13 +48,25 @@ func (s *Store) GetAccountStakeHistory(
 	if err != nil {
 		return nil, 0, err
 	}
-	const where = ` FROM reward_stake_input
+	// An epoch is held as full rows or as a delta set, never both, so the two
+	// branches never name one epoch twice.
+	const history = ` FROM (
+SELECT epoch, pool_key_hash, stake FROM reward_stake_input
 WHERE credential_tag = ? AND staking_key = ? AND registered = TRUE
-  AND epoch < ?`
-	args := []any{credentialTag, stakingKey, through}
+  AND epoch < ?
+UNION ALL
+SELECT m.epoch, s.pool_key_hash, s.stake FROM reward_stake_input_span s
+JOIN reward_stake_input_epoch m
+  ON m.epoch >= s.first_epoch AND m.epoch <= s.last_epoch
+WHERE s.credential_tag = ? AND s.staking_key = ? AND s.registered = TRUE
+  AND m.epoch < ?
+) h`
+	args := []any{
+		credentialTag, stakingKey, through, credentialTag, stakingKey, through,
+	}
 	var total int
 	if err := db.QueryRowContext(
-		ctx, "SELECT COUNT(*)"+where, args...,
+		ctx, "SELECT COUNT(*)"+history, args...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count account stake history: %w", err)
 	}
@@ -62,7 +74,7 @@ WHERE credential_tag = ? AND staking_key = ? AND registered = TRUE
 		return ret, 0, nil
 	}
 	query, queryArgs := addLimitOffset(
-		"SELECT epoch, pool_key_hash, stake"+where+
+		"SELECT epoch, pool_key_hash, stake"+history+
 			" ORDER BY epoch "+orderDirectionFromString(order),
 		args, limit, offset,
 	)
@@ -99,7 +111,11 @@ func (s *Store) GetEarliestRewardStakeInputEpoch(
 	}
 	var earliest sql.NullInt64
 	if err := db.QueryRowContext(
-		ctx, `SELECT MIN(epoch) FROM reward_stake_input`,
+		ctx, `SELECT MIN(epoch) FROM (
+SELECT MIN(epoch) AS epoch FROM reward_stake_input
+UNION ALL
+SELECT MIN(epoch) FROM reward_stake_input_epoch WHERE row_count > 0
+) e`,
 	).Scan(&earliest); err != nil {
 		return 0, false, fmt.Errorf(
 			"get earliest reward stake input epoch: %w",

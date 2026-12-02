@@ -47,6 +47,7 @@ type OfferIdentity struct {
 
 // AdmissionFact is an authoritative terminal native submission disposition.
 // Empty Hash is retained separately when decoding never established a tx ID.
+// The rejected outcome preserves a refusal whose reason is not exposed by the source.
 type AdmissionFact struct {
 	Source     string `json:"source"`
 	Submission uint64 `json:"submission"`
@@ -276,6 +277,7 @@ func (a *TransactionAccounting) Admission(node string, v AdmissionFact) error {
 		"duplicate",
 		"already_applied",
 		"invalid",
+		"rejected",
 		"capacity",
 		"transient",
 		"infrastructure",
@@ -381,7 +383,7 @@ func (a *TransactionAccounting) Outcomes(
 			switch v.Outcome {
 			case "admitted", "duplicate", "already_applied":
 				accepted = true
-			case "invalid", "capacity":
+			case "invalid", "capacity", "rejected":
 				rejected = true
 			}
 		}

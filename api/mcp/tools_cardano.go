@@ -956,6 +956,22 @@ func registerCardanoTools(
 				rowStr = append(rowStr, fmt.Sprintf("%v", val))
 			}
 		}
+		if whereCol == "staking_key" {
+			// The row is read; a connection pool of one needs it released.
+			_ = qRows.Close()
+			if err := addPendingRewardToRow(
+				qCtx, db, cols, vals, rowStr,
+			); err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{
+						&mcp.TextContent{
+							Text: "Stake account reward error: " + err.Error(),
+						},
+					},
+				}, nil, nil
+			}
+		}
 
 		table := FormatMarkdownTable(cols, [][]string{rowStr})
 		markdown := fmt.Sprintf("### Stake Account: `%s`\n\n%s", cred, table)

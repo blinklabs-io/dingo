@@ -68,6 +68,8 @@ FROM account a`, []any{models.RewardStakeCalculationVersion}},
 		_, err := store.writeDB.Exec(stmt.query, stmt.args...)
 		require.NoError(t, err, stmt.query)
 	}
+	// The rows above bypass the writers that keep drep_voting_power.
+	require.NoError(t, rebuildDRepVotingPower(store))
 }
 
 // drepVotingPowerOracle sums, straight from the account and utxo rows, the
@@ -153,6 +155,7 @@ DELETE FROM reward_live_stake WHERE id = (
    AND a.staking_key = rls.staking_key
   WHERE a.drep = ? AND a.drep_type = 0 AND a.active LIMIT 1)`, target)
 	require.NoError(t, err)
+	require.NoError(t, rebuildDRepVotingPower(store))
 	t.Run("incomplete live stake", func(t *testing.T) {
 		check(t, 0, 0)
 		check(t, 0, 6)

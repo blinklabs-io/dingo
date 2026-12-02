@@ -632,6 +632,14 @@ over TCP instead. There is no host socket bind mount and no
 
 ### LocalStateQuery in conformance mode
 
+`run-tests.sh` in conformance mode selects the digest-pinned Cardano node
+11.2.0 oracle and its matching genesis-schema defaults. Its epoch-zero Shelley bootstrap
+seeds the initial Set and Go stake snapshots, including their query views.
+The upstream image supplies this version because the Blink Labs image does
+not currently publish 11.2.0. Explicit `DEVNET_CARDANO_NODE_IMAGE` and
+`DEVNET_NODE_DIJKSTRA_GENESIS` selections remain available for versioned
+compatibility checks; a selected oracle must use its matching genesis schema.
+
 Conformance mode exposes NtC for both producers, so ledger state (not just
 chain tip/growth) can be compared against the reference implementation
 (`TestLedgerStateConsensus`, blinklabs-io/dingo#1900):

@@ -51,9 +51,6 @@ type Config struct {
 	// and DelegatorInactivity is its window in epochs.
 	DelegatorInactivityEnabled bool
 	DelegatorInactivity        uint64
-	// WarmGenesisStake lets the first reward rounds of a network see the
-	// genesis stake.
-	WarmGenesisStake bool
 	// RewardUpdateStabilityWindow, when non-nil, replaces the RUPD
 	// stabilisation window derived from the Shelley genesis.
 	RewardUpdateStabilityWindow *uint64

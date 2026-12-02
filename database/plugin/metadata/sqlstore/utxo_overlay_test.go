@@ -144,6 +144,7 @@ func TestReadsOverlayTables(t *testing.T) {
 		`UPDATE "utxo" SET deleted_slot = 1`:                       true,
 		"SELECT * FROM utxo_pointer":                               true,
 		"SELECT utxo_stake FROM reward_live_stake":                 true,
+		"SELECT utxo_stake FROM pool_live_stake":                   true,
 		"SELECT * FROM utxo_address WHERE utxo_id = ?":             false,
 		"SELECT value FROM sync_state WHERE sync_key = ?":          false,
 		"SELECT 'consumed_utxo_prune_floor'":                       false,

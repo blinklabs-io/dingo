@@ -29,9 +29,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
-	"github.com/blinklabs-io/dingo/internal/utxoset"
-
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainselection"
 	dchainsync "github.com/blinklabs-io/dingo/chainsync"
@@ -41,7 +38,9 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/peergov"
@@ -5204,6 +5203,31 @@ func TestChainsyncServerRequestNextIteratorCancelDoesNotCloseConnection(
 	)
 }
 
+func TestChainsyncServerSlotZeroWaitsForApplicationAtOrigin(t *testing.T) {
+	t.Parallel()
+	f := newChainsyncServerFixtureServing(t, csmock.ModeNtC, OuroborosConfig{}, true)
+	f.drainInitialRollback(t, csmock.OriginPoint())
+	block, point := f.appendBlock(t, 0, 1, 0x01)
+	require.NoError(t, f.h.RequestNext())
+	require.True(t, f.observe(t).IsAwaitReply())
+	select {
+	case <-f.closedCh:
+		t.Fatal("slot-zero block closed the connection while the ledger was at origin")
+	case message, open := <-f.h.Observed():
+		if !open {
+			t.Fatal("slot-zero block closed the protocol connection while the ledger was at origin")
+		}
+		t.Fatalf("unapplied slot-zero block was served: %v", message)
+	case <-time.After(100 * time.Millisecond):
+	}
+	f.setTip(block, point)
+	message := f.observe(t)
+	require.True(t, message.IsRollForward(), "first block must be served after application")
+	served, ok := message.Tip()
+	require.True(t, ok)
+	require.Equal(t, point, served.Point)
+}
+
 // TestChainsyncServerLocalClientNotServedAheadOfLedger verifies a
 // node-to-client server holds back a block the chain has but the ledger has
 // not applied, on both the synchronous and the post-AwaitReply path, and
@@ -5706,7 +5730,12 @@ func TestChainsyncServerRequestNextNilBlockAfterAwaitReplyUnparksClient(
 	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	f.parkInAwaitReply(t)
 
-	f.o.chainsyncServerServeAwaited(f.callbackContext(), connmanager.OuroborosCloser{Conn: f.conn}, nil, nil)
+	f.o.chainsyncServerServeAwaited(
+		f.callbackContext(),
+		connmanager.OuroborosCloser{Conn: f.conn},
+		nil,
+		nil,
+	)
 
 	f.requireClientUnparked(
 		t,
@@ -5802,7 +5831,9 @@ func TestChainsyncServerAwaitedWaiterClosesOnConnectionTeardown(
 	f, logBuf := newChainsyncServerFixtureLogging(t)
 	clientState := f.registerClientAtOrigin(t)
 
-	conn := newStubChainsyncServerConnection(func() error { return f.conn.Close(context.Background()) })
+	conn := newStubChainsyncServerConnection(
+		func() error { return f.conn.Close(context.Background()) },
+	)
 	conn.closeErr = errors.New("peer reset")
 	done := make(chan struct{})
 	go func() {

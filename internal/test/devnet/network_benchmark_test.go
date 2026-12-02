@@ -21,6 +21,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/blinklabs-io/dingo/internal/benchci"
 )
 
 func BenchmarkControlledNetwork(b *testing.B) {
@@ -42,6 +44,9 @@ func BenchmarkControlledNetwork(b *testing.B) {
 		b.Fatal(err)
 	}
 	if err = RunNetworkExperiment(b, b.Context(), p); err != nil {
+		b.Fatal(err)
+	}
+	if err = benchci.WriteResourceRecording(p.ArtifactDirectory); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportMetric(float64(p.MeasurementNS), "declared-window-ns/op")

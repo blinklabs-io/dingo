@@ -1493,6 +1493,10 @@ type EpochStore interface {
 	// GetEpochs retrieves all epochs.
 	GetEpochs(types.Txn) ([]models.Epoch, error)
 
+	// GetLatestEpoch retrieves the epoch with the greatest ID without reading
+	// the others. Returns nil if no epoch is stored.
+	GetLatestEpoch(types.Txn) (*models.Epoch, error)
+
 	// GetEpochBySlot retrieves the epoch containing the given slot.
 	// Returns nil if no matching epoch exists.
 	GetEpochBySlot(uint64, types.Txn) (*models.Epoch, error)
@@ -3706,4 +3710,67 @@ type RewardSeedFailureSlotReader interface {
 		snapshotType string,
 		txn types.Txn,
 	) (string, uint64, error)
+}
+
+// RewardStakeInputSetStore is an optional capability of a metadata store: it
+// stores the stake inputs of an epoch as the change from the preceding epoch.
+type RewardStakeInputSetStore interface {
+	// SaveRewardStakeInputSet replaces the complete stake input set of epoch
+	// with inputs. Readers return exactly the rows SaveRewardStakeInputs
+	// would have stored.
+	SaveRewardStakeInputSet(
+		epoch uint64,
+		inputs []*models.RewardStakeInput,
+		txn types.Txn,
+	) error
+}
+
+// RewardStakeCaptureStore is an optional capability of a metadata store: it
+// keeps the per-pool live stake and the credentials changed since the last
+// epoch-boundary capture, so the capture reads the changes rather than every
+// credential.
+type RewardStakeCaptureStore interface {
+	// BeginRewardStakeCapture starts the capture of epoch and empties the
+	// dirty set. It returns nil when the capture must read every credential.
+	BeginRewardStakeCapture(
+		epoch uint64,
+		txn types.Txn,
+	) (*models.RewardStakeCaptureBase, error)
+	// GetLiveStakeInputsForCredentials returns the live stake input of each
+	// of refs that is registered and delegated.
+	GetLiveStakeInputsForCredentials(
+		refs []models.StakeCredentialRef,
+		txn types.Txn,
+	) ([]*models.RewardStakeInput, error)
+	// GetLivePoolDelegators returns the registered credentials whose live row
+	// names one of pools.
+	GetLivePoolDelegators(
+		pools [][]byte,
+		txn types.Txn,
+	) ([]models.StakeCredentialRef, error)
+	// GetOpenRewardStakeInputs returns the stored stake inputs of refs in the
+	// latest stored set.
+	GetOpenRewardStakeInputs(
+		refs []models.StakeCredentialRef,
+		txn types.Txn,
+	) ([]*models.RewardStakeInput, error)
+	// SaveRewardStakeInputDelta stores the stake input set of epoch as the
+	// latest stored set changed at candidates.
+	SaveRewardStakeInputDelta(
+		epoch uint64,
+		capturedSlot uint64,
+		boundarySlot uint64,
+		inputs []*models.RewardStakeInput,
+		candidates []models.StakeCredentialRef,
+		excludedPools [][]byte,
+		txn types.Txn,
+	) error
+	// FinalizeRewardStakeCapture marks the stored set of epoch as the base of
+	// the next capture when valid.
+	FinalizeRewardStakeCapture(
+		epoch uint64,
+		valid bool,
+		sticky []models.StakeCredentialRef,
+		txn types.Txn,
+	) error
 }

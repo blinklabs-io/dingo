@@ -43,6 +43,18 @@ type metadataOnlyTransaction struct {
 	lcommon.Transaction
 }
 
+// GuardingCredentials forwards the wrapped transaction's Dijkstra guards,
+// which the embedded interface does not expose, so guarding redeemers are
+// still attributed to their scripts.
+func (tx metadataOnlyTransaction) GuardingCredentials() []lcommon.Credential {
+	if guarded, ok := tx.Transaction.(interface {
+		GuardingCredentials() []lcommon.Credential
+	}); ok {
+		return guarded.GuardingCredentials()
+	}
+	return nil
+}
+
 func (tx metadataOnlyTransaction) Inputs() []lcommon.TransactionInput {
 	return nil
 }

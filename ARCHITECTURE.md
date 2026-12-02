@@ -152,6 +152,12 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+A test network that explicitly starts Shelley at epoch zero seeds its initial
+Set/Go snapshots from genesis staking. This applies independently of the runtime
+mode; version-triggered networks retain an empty bootstrap Go snapshot. The
+stake-snapshot query reads the stored genesis Mark for these seeded positions
+until normal snapshot rotation replaces them.
+
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than
@@ -544,6 +550,8 @@ Live spans use a bounded nonblocking exporter and can be lost under pressure.
 Retained transport records are replayed in bounded batches on shutdown, sharing
 the live source and counters while keeping exporter backpressure off producers.
 Export calls are serialized because an exporter need not support concurrency.
+The exporter retains per-source monotonic offsets for native span and event
+times before serialization, with explicit availability for wall-only inputs.
 Full string identities are preserved; count-limit truncation is detected. Source
 sequences, final counts and transport recorder loss counters make that loss
 detectable; shutdown returns an error for an incomplete recording. Consumers
@@ -563,7 +571,15 @@ benchmark controller.
 
 `internal/test/devnet/experiment` owns the durable evidence journal, raw stream
 framing, native completeness checks, external workload adapters and transaction
-ancestry accounting. Header observers and separate body-fetch clients retain
+ancestry accounting. After managed reference streams seal, the controller uses
+the analysis reducer to bind full native verdict membership to per-node outcomes.
+This replay occurs outside measurement and preserves an unspecified refusal
+reason as such. Reference nodes additionally have an independent NtC
+selected-chain follower that preserves original full-block CBOR, observed
+rollback history and the final canonical path. Its initial caught-up barrier
+precedes measurement. External receipt bounds selection from above without
+claiming to expose internal transitions coalesced by the follower protocol.
+Header observers and separate body-fetch clients retain
 full history independently of the scenario helper's bounded memory. They are
 collector roles rather than eligible cluster nodes. Declared disruptions first
 quiesce active body requests, then keep queued work until the managed node is

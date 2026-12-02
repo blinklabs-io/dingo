@@ -79,3 +79,72 @@ func TestPoolAbsentFromPopulatedSnapshotReadsTheSet(t *testing.T) {
 		"the set's ready summary shows a populated snapshot")
 
 }
+
+// latestEpochSet answers the newest epoch row and fails a listing of every
+// row.
+type latestEpochSet struct {
+	*memSummarySet
+	t      *testing.T
+	latest *models.Epoch
+}
+
+func (s *latestEpochSet) Epochs() ([]models.Epoch, error) {
+	s.t.Error("the newest epoch was read by listing every epoch")
+	return nil, nil
+}
+
+func (s *latestEpochSet) LatestEpoch() (*models.Epoch, error) {
+	return s.latest, nil
+}
+
+// The newest epoch is read from the set's newest row, not by listing every
+// epoch row.
+func TestGetLatestEpochReadsOnlyTheNewestRow(t *testing.T) {
+	t.Parallel()
+	ls, _ := newDiskTestLedger(t)
+	set := &latestEpochSet{
+		memSummarySet: &memSummarySet{
+			memNonceSet: &memNonceSet{nonces: map[string]models.BlockNonce{}},
+		},
+		t:      t,
+		latest: &models.Epoch{EpochId: 7, StartSlot: 700},
+	}
+	ls.config.UtxoSet = set
+	ldb := stagingLedgerDB{ls: ls}
+
+	got, err := ldb.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, uint64(7), got.EpochId)
+
+	set.latest = nil
+	got, err = ldb.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	require.Nil(t, got, "a set with no epoch rows has no newest epoch")
+}
+
+// An epoch row staged in the transaction replaces the set's row with the same
+// epoch, as a mid-epoch era switch rewrites the current epoch.
+func TestGetLatestEpochPrefersAStagedRewrite(t *testing.T) {
+	t.Parallel()
+	ls, db := newDiskTestLedger(t)
+	set := &latestEpochSet{
+		memSummarySet: &memSummarySet{
+			memNonceSet: &memNonceSet{nonces: map[string]models.BlockNonce{}},
+		},
+		t:      t,
+		latest: &models.Epoch{EpochId: 7, StartSlot: 700, EraId: 5},
+	}
+	ls.config.UtxoSet = set
+	ldb := stagingLedgerDB{ls: ls}
+	txn := db.Transaction(t.Context(), true)
+	defer txn.Release()
+	require.NoError(t, ldb.SetEpoch(
+		700, 7, nil, nil, nil, nil, 6, 1000, 86400, txn,
+	))
+	got, err := ldb.GetLatestEpoch(txn)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, uint64(7), got.EpochId)
+	require.Equal(t, uint(6), got.EraId, "the staged rewrite wins")
+}

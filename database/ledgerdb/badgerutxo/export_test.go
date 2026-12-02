@@ -408,3 +408,183 @@ func StopIndexBuildAfterForTest(n int, err error) Option {
 func TopSeeksForTest() uint64 {
 	return topSeeks.Load()
 }
+
+// RawSetAccountForTest writes an account row outside the store's write
+// transaction, as a writer that skips the DRep power rows would.
+func (s *Store) RawSetAccountForTest(r AccountRow) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return setAccount(txn, r.Tag, r.Key, &r)
+	})
+}
+
+// auditPoolStake fails when the maintained rows differ from a recompute.
+func (s *Store) auditPoolStake(txn *badger.Txn) error {
+	want, err := s.recomputePoolStake(txn, nil)
+	if err != nil {
+		return err
+	}
+	got := poolStakeState{}
+	err = eachPrefix(txn, []byte{PoolStakeTag}, func(k, v []byte) error {
+		if len(k) < 2 || int(k[1]) != len(k)-2 {
+			return errors.New("badgerutxo: malformed pool stake key")
+		}
+		stake, delegators, funded, err := decodePoolStake(v)
+		got[string(k[2:])] = poolDelta{ //nolint:gosec // lovelace and counts fit int64
+			int64(stake), int64(delegators), int64(funded), //nolint:gosec // lovelace and counts fit int64
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(got) != len(want) {
+		return fmt.Errorf(
+			"badgerutxo: %d pool stake rows kept, %d recomputed",
+			len(got), len(want),
+		)
+	}
+	for pool, w := range want {
+		if g, ok := got[pool]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: pool %x holds %+v, recomputed %+v", pool, g, w,
+			)
+		}
+	}
+	return nil
+}
+
+// AuditPoolStake fails when the maintained pool stake rows differ from a
+// recompute from the account and stake sum rows. It reads every account, so
+// only tests and checks call it. It reports nothing while the rows are not
+// kept.
+func (s *Store) AuditPoolStake() error {
+	return s.view(func(txn *badger.Txn) error {
+		if _, err := txn.Get(poolStakeKey); err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			return err
+		}
+		return s.auditPoolStake(txn)
+	})
+}
+
+// PoolStakeKept reports whether the store keeps pool stake rows that agree
+// with their inputs.
+func (s *Store) PoolStakeKept() (bool, error) {
+	return s.hasMarker(poolStakeKey)
+}
+
+// auditPower fails when the maintained rows differ from a recompute.
+func (s *Store) auditPower(txn *badger.Txn) error {
+	want, err := s.recomputePower(txn, nil)
+	if err != nil {
+		return err
+	}
+	gotContribs := make(map[string]contribution)
+	err = eachPrefix(txn, []byte{DRepContribTag}, func(k, v []byte) error {
+		c, err := decodeContribution(v)
+		gotContribs[string(k[1:])] = c
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotContribs) != len(want.contribs) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep contributions kept, %d recomputed",
+			len(gotContribs), len(want.contribs),
+		)
+	}
+	for k, w := range want.contribs {
+		if g, ok := gotContribs[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep contribution of %x is %+v, recomputed %+v",
+				k, g, w,
+			)
+		}
+	}
+	gotTotals := make(map[drepRef]powerDelta)
+	err = eachPrefix(txn, []byte{DRepPowerTag}, func(k, v []byte) error {
+		d, err := decodeDRepRef(k[1], k[2:])
+		if err != nil {
+			return err
+		}
+		power, count, err := decodePower(v)
+		gotTotals[d] = powerDelta{int64(power), int64(count)} //nolint:gosec // lovelace and counts fit int64
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotTotals) != len(want.totals) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep totals kept, %d recomputed",
+			len(gotTotals), len(want.totals),
+		)
+	}
+	for d, w := range want.totals {
+		if g, ok := gotTotals[d]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x holds %+v, recomputed %+v",
+				d.typ, d.drep, g, w,
+			)
+		}
+	}
+	gotPending := make(map[pendingKey]uint64)
+	err = eachPrefix(txn, []byte{DRepPendingTag}, func(k, v []byte) error {
+		if len(k) < 11 || len(v) != 8 {
+			return errors.New("badgerutxo: malformed DRep pending row")
+		}
+		d, err := decodeDRepRef(k[9], k[10:])
+		gotPending[pendingKey{binary.BigEndian.Uint64(k[1:]), d}] = binary.BigEndian.Uint64(v)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotPending) != len(want.pending) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep pending rows kept, %d recomputed",
+			len(gotPending), len(want.pending),
+		)
+	}
+	for k, w := range want.pending {
+		if g, ok := gotPending[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending of epoch %d holds %d, recomputed %d",
+				k.drep.typ, k.drep.drep, k.epoch, g, w,
+			)
+		}
+	}
+	return nil
+}
+
+// AuditDRepPower fails when the maintained DRep power rows differ from a
+// recompute from the account, sum and reward output rows. It reads every
+// account, so only tests and checks call it. It reports nothing while the
+// rows are not kept.
+func (s *Store) AuditDRepPower() error {
+	return s.view(func(txn *badger.Txn) error {
+		if _, err := txn.Get(drepPowerKey); err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			return err
+		}
+		return s.auditPower(txn)
+	})
+}
+
+// DRepPowerKept reports whether the store keeps DRep power rows that agree
+// with their inputs.
+func (s *Store) DRepPowerKept() (bool, error) {
+	return s.hasMarker(drepPowerKey)
+}
+
+func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
+	if len(rest) < 1 || int(rest[0]) != len(rest)-1 {
+		return drepRef{}, errors.New("badgerutxo: malformed DRep power key")
+	}
+	return drepRef{typ: typ, drep: string(rest[1:])}, nil
+}

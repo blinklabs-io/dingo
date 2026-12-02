@@ -203,6 +203,12 @@ func seedPartialSQLRewardStakeInputs(
 		"DELETE FROM reward_stake_input WHERE staking_key = ?", delegatorKey,
 	)
 	require.NoError(t, err)
+	// The capture holds its set as spans; the partial set drops the same row.
+	_, err = raw.Exec(
+		"DELETE FROM reward_stake_input_span WHERE staking_key = ?",
+		delegatorKey,
+	)
+	require.NoError(t, err)
 	require.NoError(t, raw.Close())
 	require.NoError(t, db.Metadata().SetSyncState(
 		epochengine.RewardStakeInputsPendingKey,
@@ -334,4 +340,23 @@ func (ls *LedgerState) rewardStakeInputsIncompleteCommitted(
 		}
 	}
 	return false, nil
+}
+
+// A real epoch-boundary capture is stored as spans, not full rows, and never
+// takes the full-row fallback: its rows share one slot pair.
+func TestBoundaryCaptureStoresStakeInputsAsSpans(t *testing.T) {
+	t.Parallel()
+	var spans, full int
+	fxReleasedLedgerDB(t, t.TempDir(), func(released *database.Database) {
+		seedPartialSQLRewardStakeInputs(t, released)
+		raw, err := dbtest.RawSQLiteMetadata(t, released)
+		require.NoError(t, err)
+		require.NoError(t, raw.QueryRow(
+			"SELECT COUNT(*) FROM reward_stake_input_span").Scan(&spans))
+		require.NoError(t, raw.QueryRow(
+			"SELECT COUNT(*) FROM reward_stake_input").Scan(&full))
+		require.NoError(t, raw.Close())
+	})
+	require.Equal(t, 1, spans, "the capture's second row was deleted by the seed")
+	require.Zero(t, full)
 }

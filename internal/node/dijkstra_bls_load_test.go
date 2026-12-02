@@ -53,6 +53,7 @@ func TestLoadWithDBSelectsDijkstraBlsProofDomain(t *testing.T) {
 			)
 			require.ErrorIs(t, err, stop)
 			require.Equal(t, tc.want, captured.DijkstraBlsProofDomain)
+			require.True(t, captured.EnableDijkstra, "load must know the same implemented eras as serve")
 		})
 	}
 }

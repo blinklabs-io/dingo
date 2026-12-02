@@ -68,32 +68,19 @@ SELECT EXISTS (
 				return fmt.Errorf("dormant DRep expiry exceeds storage range at slot %d", slot)
 			}
 
-			type expiryRow struct {
-				tag        uint8
-				credential []byte
-				activity   uint64
-				expiry     uint64
-			}
-			rows, err := db.QueryContext(ctx, `
-SELECT credential_tag, credential, last_activity_epoch, expiry_epoch
-FROM drep WHERE active = TRUE AND expiry_epoch > 0`)
-			if err != nil {
-				return fmt.Errorf("read dormant DRep expiries: %w", err)
-			}
-			defer rows.Close()
-			var items []expiryRow
-			for rows.Next() {
-				var item expiryRow
-				if err := rows.Scan(&item.tag, &item.credential, &item.activity, &item.expiry); err != nil {
-					return err
-				}
-				items = append(items, item)
-			}
-			if err := rows.Close(); err != nil {
-				return err
-			}
-			if err := rows.Err(); err != nil {
-				return err
+			// History first, from the pre-update rows, so one statement per
+			// table covers every DRep. The upsert matches recordDrepExpiry
+			// for a DRep already written at this slot.
+			if _, err := db.ExecContext(ctx, `
+INSERT INTO drep_expiry_history (
+    credential_tag, credential, added_slot, last_activity_epoch, expiry_epoch
+)
+SELECT credential_tag, credential, ?, last_activity_epoch, expiry_epoch + 1
+FROM drep WHERE active = TRUE AND expiry_epoch > 0
+ON CONFLICT (credential_tag, credential, added_slot) DO UPDATE SET
+    last_activity_epoch = excluded.last_activity_epoch,
+    expiry_epoch = excluded.expiry_epoch`, slotValue); err != nil {
+				return fmt.Errorf("record dormant DRep expiries: %w", err)
 			}
 			result, err := db.ExecContext(ctx, `
 UPDATE drep
@@ -107,11 +94,6 @@ WHERE active = TRUE AND expiry_epoch > 0`)
 				return err
 			}
 			affected = int(rowsAffected)
-			for _, item := range items {
-				if err := recordDrepExpiry(ctx, db, item.tag, item.credential, slot, item.activity, item.expiry+1); err != nil {
-					return fmt.Errorf("record dormant DRep expiry: %w", err)
-				}
-			}
 
 			return nil
 		},

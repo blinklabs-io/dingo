@@ -368,18 +368,18 @@ func (c *boundaryHookCalls) install(ls *LedgerState, deferred bool) {
 		},
 	)
 	ls.SetEpochBoundaryDeferredStakeInputsHook(
-		func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool) {
+		func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 			c.stakeInputs++
-			return 0, 0, nil, false
+			return nil, false
 		},
 	)
 	if !deferred {
 		return
 	}
 	ls.SetDeferredEpochBoundarySnapshotHooks(
-		func(ledgerdb.Txn, event.EpochTransitionEvent) error {
+		func(ledgerdb.Txn, event.EpochTransitionEvent) (bool, error) {
 			c.capture++
-			return nil
+			return true, nil
 		},
 		func(uint64) { c.discard++ },
 		func(ledgerdb.Txn, event.EpochTransitionEvent) (

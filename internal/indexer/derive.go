@@ -56,7 +56,6 @@ type DeriveConfig struct {
 	FullPotRewardsEnabled      bool
 	DelegatorInactivityEnabled bool
 	DelegatorInactivity        uint64
-	WarmGenesisStake           bool
 }
 
 // Deriver derives the ledger facts of the IndexerDB. It is the second host
@@ -89,6 +88,9 @@ type Deriver struct {
 	// indexed is the newest block indexed in the batch, nil before the batch
 	// indexes one.
 	indexed *ochainsync.Tip
+	// precompute is the reward round being computed ahead of the boundary
+	// that applies it.
+	precompute rewardPrecompute
 }
 
 // NewDeriver builds the deriver over the IndexerDB.
@@ -113,7 +115,6 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 		FullPotRewardsEnabled:      cfg.FullPotRewardsEnabled,
 		DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
 		DelegatorInactivity:        cfg.DelegatorInactivity,
-		WarmGenesisStake:           cfg.WarmGenesisStake,
 		FatalErrorFunc:             func(error) {},
 		HaltError:                  errDeriveHalt,
 	}, deriveHost{d: d})
@@ -147,14 +148,11 @@ func (db indexedTipDB) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
 }
 
 // BeginBatch prepares the deriver for the blocks of one writer transaction. It
-// writes every reward credit still pending to its account, which a database
-// whose boundaries an earlier build derived holds: that build left the
-// round's credits unfolded, and a withdrawal is checked against the stored
-// balance, so none of the blocks may be indexed before they are on the
-// accounts.
+// folds one bounded chunk of the credited rounds old enough to leave unfolded,
+// so the unfolded credits the readers add stay the newest rounds' alone.
 func (d *Deriver) BeginBatch(ctx context.Context, txn *database.Txn) error {
 	d.indexed = nil
-	return d.creditRewardRounds(ctx, txn)
+	return d.compactRewardCredits(ctx, txn)
 }
 
 // Indexed records the newest block the writer indexed in the batch.
@@ -165,80 +163,24 @@ func (d *Deriver) Indexed(block models.Block) {
 	}
 }
 
-// rewardCreditChunk bounds the credits one claim reads.
-const rewardCreditChunk = 1_000
-
-// creditRewardRounds writes every pending reward credit to its account. The
-// epoch engine registers a round's credits as pending and leaves the folding
-// to the ledger, which folds a credential's credits before a withdrawal reads
-// its balance and compacts the rest in the background. The IndexerDB has
-// neither, and the block indexer checks a withdrawal against the stored
-// balance, so the boundary writes them at once.
-func (d *Deriver) creditRewardRounds(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-) error {
-	// Completed rounds stay listed, so the common case is settled by one
-	// existence check instead of a claim per retained round.
-	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
-	if err != nil {
-		return fmt.Errorf("check pending reward credits: %w", err)
-	}
-	if !pending {
-		return nil
-	}
-	rounds, err := d.ldb.GetPendingRewardCreditRounds(txn)
-	if err != nil {
-		return fmt.Errorf("read pending reward credit rounds: %w", err)
-	}
-	for _, round := range rounds {
-		for {
-			outputs, err := d.ldb.ClaimUnfoldedRewardCredits(
-				round.SnapshotEpoch, rewardCreditChunk, txn,
-			)
-			if err != nil {
-				return fmt.Errorf("claim reward credits: %w", err)
-			}
-			if len(outputs) == 0 {
-				break
-			}
-			credits, err := epochengine.RewardCreditsForOutputs(round, outputs)
-			if err != nil {
-				return err
-			}
-			if err := d.ldb.AddAccountRewardsByCredential(
-				ctx, credits, txn,
-			); err != nil {
-				return fmt.Errorf(
-					"credit reward round %d: %w", round.SnapshotEpoch, err,
-				)
-			}
-		}
-	}
-	return nil
-}
-
 var errDeriveHalt = errors.New("indexer: epoch boundary cannot be derived")
 
 // Reset drops the epoch the deriver holds, so the next batch reads it again.
 // The writer calls it whenever a transaction fails or rows are rolled back.
 func (d *Deriver) Reset() {
 	d.cur, d.loaded, d.indexed = nil, false, nil
+	d.precompute = rewardPrecompute{}
 }
 
 func (d *Deriver) load(txn *database.Txn) error {
 	if d.loaded {
 		return nil
 	}
-	epochs, err := d.ldb.GetEpochs(txn)
+	last, err := d.ldb.GetLatestEpoch(txn)
 	if err != nil {
-		return fmt.Errorf("read epochs: %w", err)
+		return fmt.Errorf("read latest epoch: %w", err)
 	}
-	d.cur = nil
-	if len(epochs) > 0 {
-		last := epochs[len(epochs)-1]
-		d.cur = &last
-	}
+	d.cur = last
 	d.loaded = true
 	return nil
 }
@@ -577,11 +519,6 @@ func (d *Deriver) successorEpoch(
 		if err := eng.ApplyStakeRewards(ctx, txn, newEpoch, boundary, false); err != nil {
 			return fmt.Errorf("apply stake rewards: %w", err)
 		}
-	}
-	// Credited whether or not this boundary applied an update: a round left
-	// pending by an earlier boundary is on no account either.
-	if err := d.creditRewardRounds(ctx, txn); err != nil {
-		return err
 	}
 	if err := eng.ApplyMIRCerts(
 		ctx, txn, prev.StartSlot, boundary, prev.EraId,

@@ -1058,14 +1058,9 @@ type genesisFakeServer struct {
 	// point Acquired at this slot close the chainsync session's connection
 	// from the server side, once, before answering.
 	//
-	// The query runs inside the client's roll-forward callback. gouroboros'
-	// chainsync client sends RequestNext in batches of PipelineLimit and
-	// sends no more until it has handled every reply, so during the callback
-	// for the last reply of a batch it has nothing outstanding and is idle.
-	// gouroboros reads a peer close in that state as graceful: it closes
-	// ErrorChan without sending an error. A Dingo killed while node-parity
-	// is busy in a callback leaves exactly that. Closing at any other block
-	// leaves requests outstanding, and the close arrives as an error.
+	// The query runs inside the client's roll-forward callback. The peer
+	// close can either close ErrorChan silently or deliver a protocol
+	// shutdown error while the client's protocols are tearing down.
 	closeChainSyncAtSlot *uint64
 	// hangEpochNoAtSlot, when set, makes the ShelleyEpochNoQuery for a point
 	// Acquired at this slot go unanswered, once, until hangRelease is
@@ -2474,13 +2469,18 @@ func TestRunFromGenesis_ReconnectsWhenSessionEndsDuringEpochLookup(t *testing.T)
 	sessions := server.sessions
 	server.mu.Unlock()
 	assert.GreaterOrEqual(t, sessions, 2)
+	resume := fmt.Sprintf(
+		"chainsync session ended, resuming from slot %d (retrying",
+		closeAt,
+	)
 	assert.True(
 		t,
 		slices.ContainsFunc(logs, func(line string) bool {
-			return strings.Contains(line, "chainsync session ended") &&
-				strings.Contains(line, errDingoClosedConnection.Error())
+			return strings.Contains(line, resume) &&
+				(strings.Contains(line, errDingoClosedConnection.Error()) ||
+					strings.Contains(line, protocol.ErrProtocolShuttingDown.Error()))
 		}),
-		"logs: %v", logs,
+		"expected a peer-close retry from slot %d; logs: %v", closeAt, logs,
 	)
 }
 

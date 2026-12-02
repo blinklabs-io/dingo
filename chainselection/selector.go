@@ -3951,10 +3951,9 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 // peers name the identical advertised tip and neither one's retained delivered
 // history contradicts the other, and withdrawn as soon as a contradiction is
 // visible. It is never positive confirmation that the two peers hold the same
-// chain: observedHistoryConflictsAt is one-sided by construction, so when the
-// other peer's frontier slot falls outside the retained k+1 history window
-// there is nothing to check and the allowance stands on the advertisement
-// alone.
+// chain: the conflict checks are one-sided by construction, so when the two
+// retained k+1 history windows share no slot there is nothing to check and the
+// allowance stands on the advertisement alone.
 //
 // Agreement on the advertised tip is the primary signal, and it is exactly the
 // canonical-public-root case that flapped: both roots named block 4625199 at
@@ -3962,9 +3961,11 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 //
 // The advertised tip is untrusted on its own, so it is checked against the
 // delivered evidence that is available: if either peer's retained delivered
-// history holds a different block at the other's frontier slot, they
-// demonstrably served conflicting chains and the copied advertisement buys
-// nothing. The predicate never grants the allowance over a contradiction it can
+// history holds a different block at the other's frontier slot, or the two
+// histories hold different blocks at any slot both retain, they demonstrably
+// served conflicting chains and the copied advertisement buys nothing. A peer
+// that advertises the honest tip while serving a sparser fork is caught by the
+// second check even when neither frontier slot appears in the other history. The predicate never grants the allowance over a contradiction it can
 // see, and never invents one it cannot.
 //
 // The allowance is deliberately narrow, which is what bounds a peer that copies
@@ -3986,7 +3987,8 @@ func sameCanonicalChain(a, b *PeerChainTip) bool {
 		return false
 	}
 	if a.observedHistoryConflictsAt(b.SelectionTip().Point) ||
-		b.observedHistoryConflictsAt(a.SelectionTip().Point) {
+		b.observedHistoryConflictsAt(a.SelectionTip().Point) ||
+		observedHistoriesConflict(a, b) {
 		return false
 	}
 	return true
@@ -4061,6 +4063,41 @@ func (cs *ChainSelector) comparePeerTips(
 		connIdB,
 		peerTipB,
 	)
+}
+
+// genesisDensityWinLocked reports whether, in Genesis mode, challenger is a
+// different chain with strictly more observed blocks than incumbent in the
+// Genesis window that starts at their fork point. That is a different chain
+// winning on density, so neither the equal-length Praos check nor the head
+// micro-fork pin applies to it.
+//
+// Both densities are counted over the same slot range. Each peer's own latest
+// window is no common ground: a peer trailing on the same chain can be denser
+// in its own, earlier window than the incumbent is in its later one. The fork
+// point is the highest point the two retained delivered histories share, and
+// each count is taken from that history. When there is no shared point, or it
+// is either peer's tip, one chain may extend the other, so there is no fork to
+// compare and no density win.
+func (cs *ChainSelector) genesisDensityWinLocked(
+	incumbentTip *PeerChainTip,
+	challengerTip *PeerChainTip,
+) bool {
+	if cs.mode != SelectionModeGenesis {
+		return false
+	}
+	fork := fragmentIntersection(incumbentTip, challengerTip)
+	if fork == nil ||
+		pointsEqual(*fork, incumbentTip.SelectionTip().Point) ||
+		pointsEqual(*fork, challengerTip.SelectionTip().Point) {
+		return false
+	}
+	endSlot := safeAddUint64(fork.Slot, cs.genesisWindowSlotsLocked())
+	incumbentDensity, ok := incumbentTip.observedBlocksAfter(*fork, endSlot)
+	if !ok {
+		return false
+	}
+	challengerDensity, ok := challengerTip.observedBlocksAfter(*fork, endSlot)
+	return ok && challengerDensity > incumbentDensity
 }
 
 func (cs *ChainSelector) comparePeerTipsPraos(
@@ -4496,8 +4533,11 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 //     (progress-aware escape — cannot pin to a dead peer forever).
 //   - the challenger is genuinely ahead of the incumbent by more than
 //     catchUpPinHeadMargin blocks (a real longer chain, not a head micro-fork).
+//   - in Genesis mode the challenger is a fork denser than the incumbent in
+//     the Genesis window after their fork point (a different chain, not a
+//     head micro-fork).
 //
-// The last two releases are DISCRETIONARY and are rate-limited by
+// The last three releases are DISCRETIONARY and are rate-limited by
 // SwitchBackCooldown, both per abandoned connection and globally across every
 // discretionary hand-off; the releases above them are mandatory and ungated.
 //
@@ -4581,7 +4621,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 	if cs.localTipStalledLocked() || cs.longerChainEscapeLocked(
 		incumbentTip,
 		challengerTip,
-	) {
+	) || cs.genesisDensityWinLocked(incumbentTip, challengerTip) {
 		if cs.switchBackDebouncedLocked(challengerConn) {
 			cs.config.Logger.Debug(
 				"debouncing switch back to recently abandoned connection",
@@ -4726,7 +4766,8 @@ func (cs *ChainSelector) evaluateBestPeerLocked() (
 			if !ok {
 				return false, nil, nil, corroborationEvent
 			}
-			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual {
+			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual &&
+				!cs.genesisDensityWinLocked(previousPeerTip, newPeerTip) {
 				// When two peers have delivered the same observed frontier,
 				// or the reference implementation's equal-length Praos
 				// tiebreaker is not armed, keep following the incumbent.

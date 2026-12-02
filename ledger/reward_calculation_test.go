@@ -7762,14 +7762,12 @@ func wireDeferredBoundarySnapshot(ls *LedgerState, mgr *snapshot.Manager) {
 // wireDeferredRewardStakeInputs.
 func epochBoundaryBenchWireDeferred(ls *LedgerState, mgr *snapshot.Manager) {
 	ls.SetEpochBoundaryDeferredStakeInputsHook(
-		func(
-			txn ledgerdb.Txn,
-		) (uint64, uint64, []*models.RewardStakeInput, bool) {
+		func(txn ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 			deferred, ok := mgr.TakeDeferredRewardStakeInputs(txn)
 			if !ok {
-				return 0, 0, nil, false
+				return nil, false
 			}
-			return deferred.Epoch, deferred.BoundarySlot, deferred.Inputs, true
+			return deferred.Write, true
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)
@@ -9445,19 +9443,22 @@ func TestBootstrapStakeRewardsRejectStalePrecompute(t *testing.T) {
 	require.Nil(t, app)
 }
 
-// newPrototypeGenesisRewardLedger seeds the reference devnet inputs: Shelley
+// newGenesisRewardLedger seeds the reference devnet inputs: Shelley
 // at epoch 0 over Conway parameters, two pools with genesis staking and one
-// block's worth of fees. warm selects genesis stake warming.
-func newPrototypeGenesisRewardLedger(
+// block's worth of fees. early selects an explicit Shelley-at-zero bootstrap.
+func newGenesisRewardLedger(
 	t *testing.T,
-	warm bool,
+	early bool,
 ) (*LedgerState, *database.Database) {
 	t.Helper()
 	ls, db := newRewardCalculationTestLedger(t)
 	ls.config.EnableDijkstra = true
-	ls.config.WarmGenesisStake = warm
-	zero := uint64(0)
-	ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = &zero
+	if early {
+		zero := uint64(0)
+		ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = &zero
+	} else {
+		ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = nil
+	}
 	ls.currentEra = eras.ConwayEraDesc
 	require.NoError(t, completeTestShelleyGenesis(ls.config.CardanoNodeConfig).
 		LoadShelleyGenesisFromReader(strings.NewReader(`{
@@ -9528,14 +9529,12 @@ func newPrototypeGenesisRewardLedger(
 	return ls, db
 }
 
-// TestStakeRewardsGenesisWarmingNeedsPrototypeNetwork pins that knowing the
-// Dijkstra era does not warm genesis staking: the same inputs that pay
-// genesis stake on a prototype network leave the bootstrap rounds empty, as a
-// standard cardano-node does.
-func TestStakeRewardsGenesisWarmingNeedsPrototypeNetwork(t *testing.T) {
+// A version-triggered network retains the empty genesis Go snapshot even
+// when reward inputs have already been persisted.
+func TestStakeRewardsVersionTriggeredGenesisKeepsBootstrapEmpty(t *testing.T) {
 	t.Parallel()
 
-	ls, db := newPrototypeGenesisRewardLedger(t, false)
+	ls, db := newGenesisRewardLedger(t, false)
 	require.True(t, ls.config.EnableDijkstra)
 
 	ended, err := seedDB(t, db).GetEpoch(0, nil)
@@ -9565,9 +9564,9 @@ func TestStakeRewardsGenesisWarmingNeedsPrototypeNetwork(t *testing.T) {
 // With d=0 this gives eta=0; the same 180 blocks enter the next update,
 // giving eta=180/(500*0.4)=0.9. Fees collected in epoch 0 enter that update
 // too. These are the reference devnet inputs and pots.
-func TestApplyStakeRewardsPrototypeGenesisPerformance(t *testing.T) {
+func TestApplyStakeRewardsEpochZeroGenesisPerformance(t *testing.T) {
 	t.Parallel()
-	ls, db := newPrototypeGenesisRewardLedger(t, true)
+	ls, db := newGenesisRewardLedger(t, true)
 
 	for _, tc := range []struct {
 		epoch    uint64

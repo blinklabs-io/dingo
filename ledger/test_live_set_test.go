@@ -52,6 +52,11 @@ var OpenLiveSetAtForTest func(
 // LiveSetOfForTest returns the set OpenLiveSetForTest already opened for db.
 var LiveSetOfForTest func(db *database.Database) (UtxoSetWriter, bool)
 
+// DRepSumForbiddenForTest is installed by the external tests. It returns a
+// set, and the views of it a transaction pins, that fail a DRep power read
+// summed from the delegators instead of answered from the maintained totals.
+var DRepSumForbiddenForTest func(UtxoSetWriter) UtxoSetWriter
+
 // seedLedgerOf returns a ledger over db's LedgerDB set to seed state
 // through, opening the set first if no fixture has yet.
 func seedLedgerOf(t testing.TB, db *database.Database) *LedgerState {

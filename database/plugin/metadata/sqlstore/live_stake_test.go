@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -74,9 +75,11 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	var pool []byte
 	var active sql.NullBool
 	var addedSlot sql.NullInt64
+	var drep []byte
+	var drepType sql.NullInt64
 	accountErr := db.QueryRowContext(ctx, rewardLiveStakeAccountQuery,
 		ref.Tag, ref.Key,
-	).Scan(&reward, &pool, &active, &addedSlot)
+	).Scan(&reward, &pool, &active, &addedSlot, &drep, &drepType)
 	if accountErr != nil && !isNoRows(accountErr) {
 		return fmt.Errorf("query reward live stake account: %w", accountErr)
 	}
@@ -97,7 +100,29 @@ func oneShotRefreshRewardLiveStakeAggregate(
 		}
 	}
 	total := utxoStake + rewardStake
+	// The pool maintenance every writer of the row applies.
+	prior, err := s.priorLiveStakeOnce(ctx, db, ref)
+	if err != nil {
+		return err
+	}
+	if accountErr == nil && untrackedDRepPower(ctx) {
+		if err := s.applyLiveStakeDRepPower(ctx, db, ref, liveStakeAccount{
+			exists: true, reward: reward, pool: pool, active: active,
+			addedSlot: addedSlot, drep: drep, drepType: drepType,
+		}, &prior, utxoStake, true); err != nil {
+			return err
+		}
+	}
+	var shares poolLiveStakeDeltas
 	if isNoRows(accountErr) && total == 0 {
+		if err := s.addShareChange(
+			ctx, db, ref, prior.share, liveStakeShare{}, &shares,
+		); err != nil {
+			return err
+		}
+		if err := s.applyPoolLiveStakeDeltas(ctx, db, &shares); err != nil {
+			return err
+		}
 		_, err := db.ExecContext(ctx,
 			`DELETE FROM reward_live_stake WHERE credential_tag = ? AND staking_key = ?`,
 			ref.Tag, ref.Key,
@@ -106,6 +131,15 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	}
 	if !registered {
 		pool = nil
+	}
+	if err := s.addShareChange(
+		ctx, db, ref, prior.share,
+		newLiveStakeShare(registered, pool, utxoStake, rewardStake), &shares,
+	); err != nil {
+		return err
+	}
+	if err := s.applyPoolLiveStakeDeltas(ctx, db, &shares); err != nil {
+		return err
 	}
 	delegationSlot := int64(0)
 	if registered && len(pool) > 0 {
@@ -161,6 +195,29 @@ FROM reward_live_stake WHERE credential_tag = ? AND staking_key = ?`,
 	return u, r, t, registered
 }
 
+// readDRepVotingPowerRows returns the drep_voting_power rows of store.
+func readDRepVotingPowerRows(
+	tb testing.TB,
+	store *Store,
+) map[drepPowerKey]drepPowerDelta {
+	tb.Helper()
+	rows, err := store.writeDB.Query(
+		`SELECT drep_type, drep, power, missing FROM drep_voting_power`)
+	require.NoError(tb, err)
+	defer rows.Close()
+	out := map[drepPowerKey]drepPowerDelta{}
+	for rows.Next() {
+		var key drepPowerKey
+		var drep []byte
+		var delta drepPowerDelta
+		require.NoError(tb, rows.Scan(&key.typ, &drep, &delta.power, &delta.missing))
+		key.drep = string(drep)
+		out[key] = delta
+	}
+	require.NoError(tb, rows.Err())
+	return out
+}
+
 // requireNoRewardLiveStakeRow asserts no reward_live_stake row exists for
 // ref, the expected outcome of refreshRewardLiveStakeAggregate's early
 // DELETE-and-return path (never registered, zero total).
@@ -196,6 +253,7 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 		seedAccount   bool
 		reward        uint64
 		utxoAmounts   []uint64
+		drep          []byte
 		wantUtxoStake uint64
 		wantReward    uint64
 	}{
@@ -219,6 +277,15 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 			wantUtxoStake: 5_000_007,
 			wantReward:    2_500_000,
 		},
+		{
+			name:          "account delegated to a drep",
+			seedAccount:   true,
+			reward:        10,
+			utxoAmounts:   []uint64{5_000_000},
+			drep:          bytes.Repeat([]byte{0xD1}, 28),
+			wantUtxoStake: 5_000_000,
+			wantReward:    10,
+		},
 	}
 
 	for i, tc := range cases {
@@ -231,6 +298,18 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 			for _, store := range []*Store{cachedStore, oneShotStore} {
 				if tc.seedAccount {
 					seedRewardLiveStakeAccount(t, store, ref, pool, tc.reward)
+				}
+				if tc.drep != nil {
+					_, err := store.writeDB.Exec(
+						`UPDATE account SET drep = ?, drep_type = 0
+WHERE credential_tag = ? AND staking_key = ?`,
+						tc.drep, int64(ref.Tag), ref.Key,
+					)
+					require.NoError(t, err)
+					// The seed bypasses the writers, so start from the table
+					// the definition gives.
+					require.NoError(t, store.drepPower().rebuildDRepPower(
+						context.Background(), store.writeDB))
 				}
 				if len(tc.utxoAmounts) > 0 {
 					seedCredentialUtxos(t, store, i, ref, tc.utxoAmounts, nil)
@@ -269,6 +348,15 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 			require.Equal(t, oneShotTotal, cachedTotal)
 			require.Equal(t, oneShotRegistered, cachedRegistered)
 			require.Equal(t, tc.seedAccount, cachedRegistered)
+
+			cachedPower := readDRepVotingPowerRows(t, cachedStore)
+			require.Equal(t, readDRepVotingPowerRows(t, oneShotStore), cachedPower)
+			if tc.drep != nil {
+				require.NoError(t, cachedStore.CheckDRepVotingPower(context.Background()))
+				require.Equal(t, map[drepPowerKey]drepPowerDelta{
+					{typ: 0, drep: string(tc.drep)}: {power: int64(tc.wantUtxoStake + tc.wantReward)}, //nolint:gosec // small test value
+				}, cachedPower)
+			}
 		})
 	}
 }
