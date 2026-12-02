@@ -235,10 +235,10 @@ WHERE t.id IN (
     JOIN utxo AS u ON u.id = h.utxo_id
     WHERE i.policy_id = ? AND i.name = ?
     UNION
-    SELECT u.spent_at_tx_id FROM asset_identity AS i
+    SELECT s.spender_tx_id FROM asset_identity AS i
     JOIN asset_holding AS h ON h.asset_id = i.id
-    JOIN utxo AS u ON u.id = h.utxo_id
-    WHERE i.policy_id = ? AND i.name = ? AND u.spent_at_tx_id IS NOT NULL
+    JOIN utxo_spend AS s ON s.utxo_id = h.utxo_id
+    WHERE i.policy_id = ? AND i.name = ? AND s.spender_tx_id IS NOT NULL
 )
 UNION
 SELECT t.hash, ` + appliedBlockHashSQL("a") + `, a.slot, a.block_index, t.id

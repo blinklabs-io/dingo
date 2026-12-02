@@ -51,6 +51,7 @@ func newIndexProbe(store *indexerdb.Store) *indexProbe {
 func (p *indexProbe) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	names, err := missingIndexes(p.store)
@@ -60,7 +61,7 @@ func (p *indexProbe) IndexBlocks(
 	p.mu.Lock()
 	p.missing[blocks[0].Number] = len(names)
 	p.mu.Unlock()
-	return p.syncRowIndexer.IndexBlocks(ctx, txn, blocks)
+	return p.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 func missingIndexes(store *indexerdb.Store) ([]string, error) {
@@ -200,6 +201,7 @@ type retainedProbe struct {
 func (p *retainedProbe) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	var n int
@@ -213,7 +215,7 @@ func (p *retainedProbe) IndexBlocks(
 		p.present = map[uint64]bool{}
 	}
 	p.present[blocks[0].Number] = n == 1
-	return p.indexProbe.IndexBlocks(ctx, txn, blocks)
+	return p.indexProbe.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 // A restart after the replay caught up but before the rebuild finished

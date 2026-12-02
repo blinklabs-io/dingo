@@ -339,16 +339,6 @@ func TestOpenIndexerDatabaseRebuildReadsClosureThroughConsensusLeiosStore(
 	require.NoError(t, err)
 	var ebHashArr [32]byte
 	copy(ebHashArr[:], ebHash)
-	blobTxn := indexer.BlobTxn(true)
-	require.NoError(t, blobTxn.Do(func(txn *database.Txn) error {
-		return indexer.Blob().SetTx(
-			txn.Blob(), txHash, database.EncodeTxOffset(&database.CborOffset{
-				BlockSlot:  ebSlot,
-				BlockHash:  ebHashArr,
-				ByteLength: uint32(len(body)), //nolint:gosec // small test body
-			}),
-		)
-	}))
 	require.NoError(t, indexer.Close())
 
 	// Leave the legacy rebuild pending for the next open.
@@ -363,6 +353,15 @@ INSERT INTO "transaction" (hash, block_hash, slot, type, block_index, valid)
 VALUES (?, ?, ?, 0, 0, TRUE)`, txHash, rbHash, int64(rbSlot))
 	require.NoError(t, err)
 	id, err := result.LastInsertId()
+	require.NoError(t, err)
+	// The transaction's entry is a column of its row.
+	_, err = raw.ExecContext(t.Context(), `
+UPDATE applied_transaction SET cbor_offset = ? WHERE tx_id = ?`,
+		database.EncodeTxOffset(&database.CborOffset{
+			BlockSlot:  ebSlot,
+			BlockHash:  ebHashArr,
+			ByteLength: uint32(len(body)), //nolint:gosec // small test body
+		}), id)
 	require.NoError(t, err)
 	_, err = raw.ExecContext(t.Context(), `
 INSERT INTO address_transaction_rebuild_source (transaction_id) VALUES (?)`, id)

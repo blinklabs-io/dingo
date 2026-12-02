@@ -62,7 +62,6 @@ func hotStatementsFor(u *utxoSQL) []string {
 		u.repairConflicted,
 		u.hydrate,
 		u.clearStaleSpend,
-		u.syncHoldingsByRef,
 		u.amountByOutput,
 		u.idByOutput,
 		u.idByRef,
@@ -79,7 +78,6 @@ func hotStatementsFor(u *utxoSQL) []string {
 		appliedTransactionUpdateSQL,
 		committeeHotAuthorizationDeleteIDQuery,
 		u.getSpendState,
-		u.getSpendStateHash,
 		poolOpCertSequenceInsertSQL,
 		poolOpCertSequenceBySlotSQL,
 		poolUpdateLatestOpCertSequenceSQL,
@@ -115,7 +113,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 	}
 	queries = append(queries, upsertAccountChangedSQLs[:]...)
 	for _, size := range sqliteInListSizes {
-		queries = append(queries, u.stakeConsumedDeltaQuery(size))
+		queries = append(queries, u.spendLookupQuery(size))
 	}
 	for _, table := range transactionWitnessTables {
 		queries = append(queries, TransactionWitnessCleanupSQL(table))
@@ -132,25 +130,15 @@ func hotStatementsFor(u *utxoSQL) []string {
 			queries = append(queries, u.edgeInsertQuery(table, size))
 		}
 	}
-	for n := 1; n <= utxoSpendBatchSize; n++ {
-		queries = append(queries,
-			consumeUtxosByIDQuery(n),
-			syncAssetHoldingsByIDQuery(n),
-		)
+	for n := 1; n <= utxoInsertBatchSize; n++ {
+		queries = append(queries, u.spendInsert(n))
 	}
 	if !u.sqlite {
-		return append(queries, consumeUtxoSQL)
+		return queries
 	}
-	queries = append(queries, u.insertResult, u.insertResultIgnore,
-		consumeUtxoSQLiteReturningSQL)
+	queries = append(queries, u.insertResult, u.insertResultIgnore)
 	for rowCount := 2; rowCount <= utxoInsertBatchSize; rowCount++ {
 		queries = append(queries, insertUtxoBatchQuery(rowCount))
-	}
-	for rowCount := 2; rowCount <= utxoSpendBatchSize; rowCount++ {
-		queries = append(queries,
-			consumeUtxosBatchQuery(rowCount, false),
-			consumeUtxosBatchQuery(rowCount, true),
-		)
 	}
 	return queries
 }
@@ -179,7 +167,6 @@ var hotStatementSet = func() map[string]struct{} {
 func cacheableForDialect(dialect, query string) bool {
 	if dialect != "sqlite" && (isSQLiteBatchQuery(query) ||
 		query == transactionIdentityInsertSQL ||
-		query == consumeUtxoSQLiteReturningSQL ||
 		query == sqliteUtxoSQL.insertResult ||
 		query == sqliteUtxoSQL.insertResultIgnore) {
 		return false
@@ -188,8 +175,7 @@ func cacheableForDialect(dialect, query string) bool {
 }
 
 func isSQLiteBatchQuery(query string) bool {
-	return strings.HasPrefix(query, "-- name: InsertUtxoBatch ") ||
-		strings.HasPrefix(query, "-- name: ConsumeUtxosBatch")
+	return strings.HasPrefix(query, "-- name: InsertUtxoBatch ")
 }
 
 // prepareHotStatements prepares every entry in hotStatements once against

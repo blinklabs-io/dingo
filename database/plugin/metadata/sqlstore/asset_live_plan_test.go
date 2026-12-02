@@ -55,10 +55,14 @@ WITH RECURSIVE n(i) AS (
 )
 INSERT INTO utxo
     (id, tx_id, output_idx, credential_tag, staking_key,
-     added_slot, deleted_slot, amount)
-SELECT i, i, 0, 0, randomblob(28), 1,
-       CASE WHEN i %% 5 = 0 THEN i ELSE 0 END, '1'
+     added_slot, amount)
+SELECT i, i, 0, 0, randomblob(28), 1, '1'
 FROM n`, assetPlanUtxos))
+	exec(fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 5 UNION ALL SELECT i + 5 FROM n WHERE i + 5 <= %d
+)
+INSERT INTO utxo_spend (utxo_id, slot) SELECT i, i FROM n`, assetPlanUtxos))
 	exec(fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
@@ -96,8 +100,7 @@ SELECT i, (i * 13) %% %d + 1, '3' FROM n WHERE (i * 13) %% %d <> (i * 7) %% %d`,
 	return store, policy, name
 }
 
-// An asset read reached the live UTxO set through
-// idx_utxo_deleted_payment_script (deleted_slot = 0) and probed the holdings
+// An asset read could reach the live UTxO set first and probe the holdings
 // once per live output, whatever few outputs held the asset. With the
 // statistics a running node keeps, and with none, every asset read must
 // resolve the asset's holdings first and reach utxo by primary key.

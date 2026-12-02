@@ -114,6 +114,7 @@ func scanBackfillPrefetchRows(rows *sql.Rows) error {
 			credential  int64
 			stakingKey  []byte
 			amount      sql.NullString
+			spendID     sql.NullInt64
 			deletedSlot sql.NullInt64
 			spentAt     sql.NullInt64
 		)
@@ -124,6 +125,7 @@ func scanBackfillPrefetchRows(rows *sql.Rows) error {
 			&credential,
 			&stakingKey,
 			&amount,
+			&spendID,
 			&deletedSlot,
 			&spentAt,
 		); err != nil {

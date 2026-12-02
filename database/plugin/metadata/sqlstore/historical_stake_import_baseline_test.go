@@ -78,8 +78,8 @@ func TestEpochBoundaryStakeKeepsGenesisDelegationAcrossPoolReap(
 	))
 	txID := fixtureIdentityRow(t, store, 0, bytes.Repeat([]byte{0xd6}, 32))
 	_, err := store.writeDB.ExecContext(t.Context(), `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, 0, 10, 0, ?)`,
+INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES (?, 0, ?, 0, 10, ?)`,
 		txID, credential.Credential.Bytes(), fmt.Sprint(importBaselineStake))
 	require.NoError(t, err)
 	writeDepositHeldCert(t, store, 1_200, 0, depositHeldRetirement(pool, 2), 0)

@@ -128,14 +128,14 @@ func (s *Store) EnableLeiosClosureUtxoOverlay(
 	if len(existing) != 0 {
 		return false, nil
 	}
-	existingOutputs, err := s.utxosByExactRefs(txn, outputs)
+	existingOutputs, err := s.utxosByExactRefs(txn, outputs, "")
 	if err != nil {
 		return false, err
 	}
 	if len(existingOutputs) != 0 {
 		return false, nil
 	}
-	inputs, err := s.utxosByExactRefs(txn, external)
+	inputs, err := s.GetUtxosByRefs(external, txn)
 	if err != nil {
 		return false, err
 	}
@@ -395,7 +395,11 @@ func (o *utxoOverlay) retainedUtxo(key overlayKey) (*models.Utxo, bool) {
 		if state == nil {
 			return nil, false
 		}
-		model.DeletedSlot = state.deletedSlot
+		deletedSlot, err := checkedUint64(state.deletedSlot.Int64)
+		if err != nil {
+			return nil, false
+		}
+		model.DeletedSlot = deletedSlot
 		model.SpentAtTxHash = state.spentBy
 		model.SpentAtTxID = nil
 		if state.spentByID.Valid {

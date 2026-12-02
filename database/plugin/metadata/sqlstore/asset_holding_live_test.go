@@ -52,9 +52,10 @@ func newChurnedAssetStore(t *testing.T, analyze bool) *Store {
 	store := withAPIStorage(newMigratedSQLiteStore(t))
 	seedStakeRefLookupUtxos(t, store, churnedAssetOutputs, 256)
 	for _, statement := range []string{
-		fmt.Sprintf(`UPDATE utxo SET deleted_slot = CASE
-    WHEN id %% %d = 0 THEN 0 ELSE %d + id END`,
-			churnedAssetLiveEvery, churnedAssetOutputs),
+		`DELETE FROM utxo_spend`,
+		fmt.Sprintf(`INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, %d + id FROM utxo WHERE id %% %d <> 0`,
+			churnedAssetOutputs, churnedAssetLiveEvery),
 		`INSERT INTO utxo_address (utxo_id, address)
 SELECT id, CAST(printf('addr%d', id % 3) AS BLOB) FROM utxo`,
 		`INSERT INTO asset_identity (id, policy_id, name)
@@ -68,15 +69,13 @@ VALUES (1, x'` + hex.EncodeToString(churnedAssetPolicy) + `', x'` +
 INSERT INTO asset_identity (id, policy_id, name)
 SELECT i, CAST(printf('p%027d', i % 40) AS BLOB), CAST(printf('a%05d', i) AS BLOB)
 FROM n`,
-		`INSERT INTO asset_holding (utxo_id, asset_id, amount, deleted_slot)
-SELECT id, 3 + id % 1990, '1', deleted_slot FROM utxo`,
-		`INSERT INTO asset_holding (utxo_id, asset_id, amount, deleted_slot)
-SELECT id, 1, CASE WHEN deleted_slot = 0 THEN '5' ELSE 'spent' END,
-       deleted_slot
+		`INSERT INTO asset_holding (utxo_id, asset_id, amount)
+SELECT id, 3 + id % 1990, '1' FROM utxo`,
+		`INSERT INTO asset_holding (utxo_id, asset_id, amount)
+SELECT id, 1, CASE WHEN ` + liveUtxo + ` THEN '5' ELSE 'spent' END
 FROM utxo
 UNION ALL
-SELECT id, 2, CASE WHEN deleted_slot = 0 THEN '7' ELSE 'spent' END,
-       deleted_slot
+SELECT id, 2, CASE WHEN ` + liveUtxo + ` THEN '7' ELSE 'spent' END
 FROM utxo WHERE id % 3 = 0`,
 	} {
 		_, err := store.writeDB.Exec(statement)
@@ -102,9 +101,9 @@ func churnedLiveIDs(name []byte) []int64 {
 
 // An output keeps its holdings when it is spent, so an asset that moves
 // often has far more holdings than live holders. Every live asset read must
-// seek the asset's live holdings in idx_asset_holding_asset_deleted, with or
-// without planner statistics, rather than read every holding the asset ever
-// had and discard the spent ones by their utxo row.
+// seek the asset's holdings in idx_asset_holding_asset_id, with or without
+// planner statistics, and discard the spent ones by their spend row rather
+// than by reading their utxo row.
 func TestLiveAssetReadsSeekLiveHoldings(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
@@ -129,14 +128,16 @@ func TestLiveAssetReadsSeekLiveHoldings(t *testing.T) {
 						Slot: 1, TxId: utxoIDAt(1).Hash,
 					},
 				}
-				hint := utxoOrderingDisqualifiesLivenessIndex("sqlite", query)
-				from, predicate, args, err := utxoOrderingClauses(query, hint)
+				crossJoin := utxoOrderingCrossJoin("sqlite", query)
+				from, predicate, args, err := utxoOrderingClauses(
+					query, crossJoin,
+				)
 				require.NoError(t, err)
 				page, pageArgs := utxoOrderingStatement(
 					query, from, predicate, args, int64(1),
 				)
 				count, countArgs, err := countUtxosOrderingStatement(
-					query, hint,
+					query, crossJoin,
 				)
 				require.NoError(t, err)
 				reads = append(
@@ -185,8 +186,8 @@ func TestLiveAssetReadsSeekLiveHoldings(t *testing.T) {
 				assert.Contains(
 					t,
 					plan,
-					"idx_asset_holding_asset_deleted (asset_id=? AND deleted_slot=?)",
-					"%s does not seek the live holdings:\n%s",
+					"idx_asset_holding_asset_id (asset_id=?)",
+					"%s does not seek the asset's holdings:\n%s",
 					r.label,
 					plan,
 				)
@@ -354,22 +355,35 @@ func TestLiveAssetReadsAnswerLiveHolders(t *testing.T) {
 	check(t, live)
 }
 
-// requireHoldingsMirrorUtxo fails when any holding's deleted_slot differs
-// from its output's, and returns the number of holdings of spent outputs and
-// the number of holdings.
-func requireHoldingsMirrorUtxo(t *testing.T, store *Store) (int, int) {
+// holdingSpendCounts returns the number of holdings whose output has a spend
+// row and the number of holdings of outputs that exist.
+func holdingSpendCounts(t *testing.T, store *Store) (int, int) {
 	t.Helper()
-	var mismatched, spent, total int
+	var spent, total int
 	require.NoError(t, store.writeDB.QueryRow(`
 SELECT
-    COALESCE(SUM(CASE WHEN h.deleted_slot IS NOT u.deleted_slot THEN 1 END), 0),
-    COALESCE(SUM(CASE WHEN h.deleted_slot <> 0 THEN 1 END), 0),
+    COALESCE(SUM(CASE WHEN NOT `+liveUtxoOf("h.utxo_id")+` THEN 1 END), 0),
     COUNT(*)
 FROM asset_holding h JOIN utxo u ON u.id = h.utxo_id`,
-	).Scan(&mismatched, &spent, &total))
-	require.Zero(t, mismatched,
-		"holdings whose deleted_slot differs from their output's")
+	).Scan(&spent, &total))
 	return spent, total
+}
+
+func liveHoldingAddress(
+	t *testing.T,
+	seed byte,
+) (lcommon.Address, models.StakeCredentialRef) {
+	t.Helper()
+	payment := bytes.Repeat([]byte{seed}, 28)
+	staking := bytes.Repeat([]byte{seed + 0x80}, 28)
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyKey,
+		lcommon.AddressNetworkTestnet,
+		payment,
+		staking,
+	)
+	require.NoError(t, err)
+	return addr, models.NewStakeCredentialRef(0, staking)
 }
 
 var liveHoldingPolicy = bytes.Repeat([]byte{0xcd}, 28)
@@ -385,7 +399,7 @@ func liveHoldingTx(
 	inputs ...models.UtxoId,
 ) lcommon.Transaction {
 	t.Helper()
-	addr, _ := spendCacheAddress(t, seed)
+	addr, _ := liveHoldingAddress(t, seed)
 	outs := make([]lcommon.TransactionOutput, 0, outputs)
 	for i := range outputs {
 		out, err := mockledger.NewTransactionOutputBuilder().
@@ -433,13 +447,13 @@ func liveHoldingRef(seed byte, idx uint32) models.UtxoId {
 	return models.UtxoId{Hash: liveHoldingTxID(seed), Idx: idx}
 }
 
-// Every write that changes an output's deleted_slot -- a spend by row id, by
-// reference, one input or a batch, the batched and the bulk-load overlay
-// writers, a direct spend, a rollback of a transaction or of every spend
-// after a slot, an import of spent and re-imported outputs, and a rollback
-// deleting outputs -- leaves each holding's deleted_slot equal to its
-// output's.
-func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
+// Every write that changes an output's spend -- a spend by reference, one
+// input or a batch, the batched and the bulk-load overlay writers, a direct
+// spend, a rollback of a transaction or of every spend after a slot, an import
+// of spent and re-imported outputs, and a rollback deleting outputs -- is seen
+// by the holdings of the output: they are spent exactly while its spend row
+// exists, and gone with the output.
+func TestAssetHoldingSpendStateFollowsSpendRows(t *testing.T) {
 	t.Parallel()
 	setTx := func(t *testing.T, store *Store, tx lcommon.Transaction, slot uint64) {
 		t.Helper()
@@ -448,17 +462,14 @@ func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
 			0, nil, false, nil, 0,
 		))
 	}
-	for _, cached := range []bool{true, false} {
-		t.Run(fmt.Sprintf("per-row/cached=%t", cached), func(t *testing.T) {
+	{
+		t.Run("per-row", func(t *testing.T) {
 			t.Parallel()
 			store := withAPIStorage(newMigratedSQLiteStore(t))
 			setTx(t, store, liveHoldingTx(t, 0x10, 6), 10)
-			spent, total := requireHoldingsMirrorUtxo(t, store)
+			spent, total := holdingSpendCounts(t, store)
 			require.Equal(t, 12, total)
 			require.Zero(t, spent)
-			if !cached {
-				store.forgetSpendCache()
-			}
 			// One input, then a batch of two.
 			setTx(
 				t,
@@ -468,15 +479,15 @@ func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
 			)
 			setTx(t, store, liveHoldingTx(t, 0x21, 1,
 				liveHoldingRef(0x10, 1), liveHoldingRef(0x10, 2)), 21)
-			spent, _ = requireHoldingsMirrorUtxo(t, store)
+			spent, _ = holdingSpendCounts(t, store)
 			require.Equal(t, 6, spent)
 
 			require.NoError(t, store.DeleteTransactionsAfterSlot(20, nil))
-			spent, _ = requireHoldingsMirrorUtxo(t, store)
+			spent, _ = holdingSpendCounts(t, store)
 			require.Equal(t, 2, spent)
 
 			require.NoError(t, store.SetUtxosNotDeletedAfterSlot(15, nil))
-			spent, _ = requireHoldingsMirrorUtxo(t, store)
+			spent, _ = holdingSpendCounts(t, store)
 			require.Zero(t, spent)
 
 			require.NoError(t, store.SetUtxoDeletedAtSlot(
@@ -488,11 +499,11 @@ func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
 				[]types.UtxoKey{{TxId: liveHoldingTxID(0x10), OutputIdx: 4}},
 				31,
 			))
-			spent, _ = requireHoldingsMirrorUtxo(t, store)
+			spent, _ = holdingSpendCounts(t, store)
 			require.Equal(t, 4, spent)
 
 			require.NoError(t, store.DeleteUtxosAfterSlot(5, nil))
-			_, total = requireHoldingsMirrorUtxo(t, store)
+			_, total = holdingSpendCounts(t, store)
 			require.Zero(t, total)
 		})
 	}
@@ -521,11 +532,13 @@ func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
 				liveHoldingRef(0x10, 1), liveHoldingRef(0x10, 2),
 				liveHoldingRef(0x20, 1)),
 		}, []uint64{20, 21})
-		spent, total := requireHoldingsMirrorUtxo(t, store)
+		spent, total := holdingSpendCounts(t, store)
 		require.NotZero(t, spent)
 		require.NotZero(t, total)
 		require.NoError(t, store.SetUtxosNotDeletedAfterSlot(20, nil))
-		requireHoldingsMirrorUtxo(t, store)
+		// Only the slot-20 spend of 0x10#0 and its two holdings remain.
+		spent, _ = holdingSpendCounts(t, store)
+		require.Equal(t, 2, spent)
 	}
 	t.Run("batched", func(t *testing.T) {
 		t.Parallel()
@@ -557,7 +570,7 @@ func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
 	t.Run("import", func(t *testing.T) {
 		t.Parallel()
 		store := withAPIStorage(newMigratedSQLiteStore(t))
-		addr, _ := spendCacheAddress(t, 0x30)
+		addr, _ := liveHoldingAddress(t, 0x30)
 		model := func(idx uint32, deletedSlot uint64) models.Utxo {
 			return models.Utxo{
 				TxId:        liveHoldingTxID(0x30),
@@ -576,14 +589,14 @@ func TestAssetHoldingSpendStateFollowsUtxo(t *testing.T) {
 		require.NoError(t, store.ImportUtxos(
 			[]models.Utxo{model(0, 0), model(1, 40), model(2, 41)}, nil,
 		))
-		spent, total := requireHoldingsMirrorUtxo(t, store)
+		spent, total := holdingSpendCounts(t, store)
 		require.Equal(t, 2, spent)
 		require.Equal(t, 3, total)
 		// A snapshot declaring the output live clears the stale spend.
 		require.NoError(t, store.ImportUtxos(
 			[]models.Utxo{model(1, 0)}, nil,
 		))
-		spent, _ = requireHoldingsMirrorUtxo(t, store)
+		spent, _ = holdingSpendCounts(t, store)
 		require.Equal(t, 1, spent)
 	})
 }

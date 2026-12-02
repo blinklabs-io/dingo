@@ -110,8 +110,9 @@ func markUtxosTestSpent(
 ) {
 	t.Helper()
 	result, err := raw.Exec(
-		`UPDATE utxo SET deleted_slot = 200, spent_at_tx_id =
-		 (SELECT id FROM "transaction" WHERE hash = ?) WHERE `+where,
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+		 SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 200
+		 FROM utxo WHERE `+where,
 		append([]any{spender}, args...)...,
 	)
 	require.NoError(t, err)

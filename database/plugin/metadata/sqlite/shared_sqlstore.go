@@ -880,7 +880,7 @@ func openSQLStoreWithDialectProfile(
 		GenesisStakingEmpty: dependencies.GenesisStakingEmpty,
 		SQLitePath:          databasePath,
 		// modernc prepares eagerly; runtime probing remains on the active Tx.
-		SQLiteOverlayInsertRows: 2047,
+		SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
 		LazyHotStatements:       LazyHotStatements,
 		WriteDB:                 writeDB,
 		ReadDB:                  readDB,

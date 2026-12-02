@@ -100,7 +100,7 @@ func TestGetUtxoUsesPreparedLiveAndIncludingSpentStatements(t *testing.T) {
 
 	_, err = store.writeDB.ExecContext(
 		t.Context(),
-		"UPDATE utxo SET deleted_slot = 43 WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
+		"INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 43 FROM utxo WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
 		txID,
 		3,
 	)
@@ -562,22 +562,21 @@ func TestCacheableForDialect(t *testing.T) {
 	}
 }
 
-func TestCacheableConsumeUtxosForDialect(t *testing.T) {
+func TestCacheableSpendStatementsForDialect(t *testing.T) {
 	t.Parallel()
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			t.Parallel()
-			require.True(t, cacheableForDialect(dialect, consumeUtxoSQL))
-			for rowCount := 2; rowCount <= utxoSpendBatchSize; rowCount++ {
-				for _, returnStake := range []bool{false, true} {
-					require.Equal(t, dialect == "sqlite",
-						cacheableForDialect(dialect,
-							consumeUtxosBatchQuery(rowCount, returnStake)),
-						"batch size %d, return stake %t", rowCount, returnStake)
-				}
+			for rowCount := 1; rowCount <= utxoInsertBatchSize; rowCount++ {
+				require.True(t, cacheableForDialect(
+					dialect, utxoSpendInsertQuery(rowCount),
+				), "spend insert of %d rows", rowCount)
 			}
-			require.Equal(t, dialect == "sqlite",
-				cacheableForDialect(dialect, consumeUtxoSQLiteReturningSQL))
+			for _, size := range sqliteInListSizes {
+				require.True(t, cacheableForDialect(
+					dialect, utxoSpendLookupQuery(size, dialect == "sqlite"),
+				), "spend lookup of %d hashes", size)
+			}
 		})
 	}
 }
@@ -629,15 +628,14 @@ func TestPrepareHotStatementsSkipsReturningIDQueryOnMySQL(t *testing.T) {
 	)
 
 	for _, query := range []string{
-		consumeUtxoSQLiteReturningSQL,
-		consumeUtxosBatchQuery(2, false),
-		consumeUtxosBatchQuery(2, true),
+		insertUtxoBatchQuery(2),
+		sqliteUtxoSQL.insertResult,
 	} {
 		_, cached := mysqlStore.lookupCachedStmt(query)
 		require.False(
 			t,
 			cached,
-			"SQLite consume query must be uncached on MySQL",
+			"SQLite-only utxo insert query must be uncached on MySQL",
 		)
 	}
 

@@ -74,7 +74,7 @@ func TestUtxoOrderingAssetOnlyFilterDrivesFromAsset(t *testing.T) {
 		AssetPolicyID:     []byte{0xaa},
 	}
 	statement, args, err := countUtxosOrderingStatement(
-		query, utxoOrderingDisqualifiesLivenessIndex("sqlite", query),
+		query, utxoOrderingCrossJoin("sqlite", query),
 	)
 	require.NoError(t, err)
 	plan := queryPlan(t, store.writeDB, statement, args...)
@@ -139,7 +139,8 @@ func testUtxoOrderingAssetFilter(t *testing.T, store *Store) {
 	require.NoError(t, store.AddUtxos(utxos, nil))
 	_, err := store.writeDB.Exec(
 		store.dialect.Rebind(
-			"UPDATE utxo SET deleted_slot = 9 WHERE tx_id = (SELECT id FROM "+
+			"INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 9 FROM utxo "+
+				"WHERE tx_id = (SELECT id FROM "+
 				store.dialect.QuoteIdentifier("transaction")+" WHERE hash = ?)",
 		),
 		mustDecodeHex(t, txHash(3)),

@@ -275,7 +275,11 @@ are specified in [DATABASE.md](DATABASE.md). They are not duplicated here.
 The indexer follows committed ledger progress and commits its rows and its
 own tip together. A notification wakes it; the durable ledger tip and block
 history determine what to index. Startup and catch-up therefore do not depend
-on receiving every historical wake notification.
+on receiving every historical wake notification. While a batch commits, the
+indexer reads and prepares the next one (decoding and work that needs no
+transaction), so its write transaction mostly executes statements. Only one
+batch is prepared ahead, and it is discarded unless the batch it follows
+commits.
 
 Rollback brings the indexer's view back to the surviving lineage. Historical
 API reads use the IndexerDB, while consensus reads continue to use the

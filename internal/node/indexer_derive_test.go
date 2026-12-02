@@ -143,7 +143,7 @@ func renderFacts(t *testing.T, dump map[string][]string) string {
 // deriveParts are the store, block indexer and deriver of a node's writer over
 // idx, with no ledger beside it.
 func deriveParts(
-	t *testing.T,
+	t testing.TB,
 	idx *database.Database,
 ) (*indexerdb.Store, *Backfill, *indexer.Deriver) {
 	t.Helper()
@@ -153,7 +153,7 @@ func deriveParts(
 // deriveInactivityParts is deriveParts with CIP-0163 delegator inactivity on
 // and the given window in epochs, or off for a zero window.
 func deriveInactivityParts(
-	t *testing.T,
+	t testing.TB,
 	idx *database.Database,
 	window uint64,
 ) (*indexerdb.Store, *Backfill, *indexer.Deriver) {
@@ -195,7 +195,7 @@ func deriveWriterOver(
 }
 
 func deriveWriter(
-	t *testing.T,
+	t testing.TB,
 	consensus, idx *database.Database,
 ) (*indexer.Writer, *indexerdb.Store) {
 	t.Helper()
@@ -257,6 +257,7 @@ type missingProbe struct {
 func (p *missingProbe) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	names, err := p.idx.Metadata().(metadata.MissingDeferredIndexLister).
@@ -265,7 +266,7 @@ func (p *missingProbe) IndexBlocks(
 		return err
 	}
 	p.missing = append(p.missing, len(names))
-	return p.Backfill.IndexBlocks(ctx, txn, blocks)
+	return p.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 // Replaying the chain with the deferred indexes dropped derives the same facts
@@ -295,7 +296,7 @@ func TestDerivedFactsEqualTheLedgersWithDeferredIndexes(t *testing.T) {
 // pointAt is the last canonical block at or below the given fraction of the
 // chain's last slot.
 func pointAt(
-	t *testing.T,
+	t testing.TB,
 	src indexer.ChainSource,
 	last uint64,
 	num, den uint64,
@@ -356,9 +357,10 @@ type failAfterIndex struct {
 func (f *failAfterIndex) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
-	if err := f.Backfill.IndexBlocks(ctx, txn, blocks); err != nil {
+	if err := f.Backfill.IndexBlocks(ctx, txn, batch, blocks); err != nil {
 		return err
 	}
 	f.calls++

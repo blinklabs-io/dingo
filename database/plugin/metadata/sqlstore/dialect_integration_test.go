@@ -589,12 +589,12 @@ INSERT INTO redeemer (
 
 	// Restoring a retained index is dialect DDL of its own, so simulate the
 	// state a binary whose manifest still deferred one leaves on disk.
-	// idx_utxo_staking_deleted_amount is the composite case: it is not a
+	// idx_utxo_staking_amount is the composite case: it is not a
 	// foreign-key child index, so every dialect can drop it, and it includes
 	// columns MySQL can only key with an explicit prefix length.
 	var retained deferred.Index
 	for _, index := range deferred.Retained {
-		if index.Name == "idx_utxo_staking_deleted_amount" {
+		if index.Name == "idx_utxo_staking_amount" {
 			retained = index
 		}
 	}

@@ -53,7 +53,7 @@ type Config struct {
 	ScratchDir string
 	// SQLiteOverlayInsertRows opts an eager-preparing SQLite provider into
 	// wider overlay INSERTs after transaction-local limit and trigger checks.
-	// Zero retains the dialect's parameter bound; the maximum is 2047 rows.
+	// Zero retains the dialect's parameter bound; the maximum is MaxSQLiteOverlayInsertRows.
 	SQLiteOverlayInsertRows int
 	// LazyHotStatements defers preparing the hot-statement cache from Start
 	// to the first use on the write pool or in each transaction. It is off by
@@ -165,10 +165,6 @@ type Config struct {
 // Store owns the shared database/sql pools. Provider packages own DSN and
 // driver selection; metadata behavior belongs here.
 type Store struct {
-	// spendMu guards spends, the outputs this store inserted that a later
-	// spend can address by row id (see spendCache).
-	spendMu                 sync.Mutex
-	spends                  spendCache
 	sqlitePath              string
 	scratchDir              string
 	sqliteOverlayInsertRows int
@@ -350,9 +346,10 @@ func New(config Config) (*Store, error) {
 		return nil, errors.New("sqlstore: dialect is required")
 	}
 	if config.SQLiteOverlayInsertRows < 0 ||
-		config.SQLiteOverlayInsertRows > maxSQLiteOverlayInsertRows {
-		return nil, errors.New(
-			"sqlstore: SQLite overlay insert rows must be between 0 and 2047",
+		config.SQLiteOverlayInsertRows > MaxSQLiteOverlayInsertRows {
+		return nil, fmt.Errorf(
+			"sqlstore: SQLite overlay insert rows must be between 0 and %d",
+			MaxSQLiteOverlayInsertRows,
 		)
 	}
 	if config.SQLiteOverlayInsertRows > 0 && config.Dialect.Name() != "sqlite" {
@@ -469,10 +466,8 @@ func (s *Store) RestoreFrom(ctx context.Context, srcPath string) error {
 	// Like Reset, a restore replaces the on-disk/remote schema and data out
 	// from under any statement prepared before it ran; invalidate the cache
 	// regardless of outcome so a later call always re-prepares against
-	// whatever RestoreFrom actually left behind. The restored rows carry
-	// their own ids, so no remembered spend id still names its output.
+	// whatever RestoreFrom actually left behind.
 	s.closePreparedStatements()
-	s.forgetSpendCache()
 	return err
 }
 
@@ -509,8 +504,6 @@ func (s *Store) Reset(ctx context.Context) error {
 	// whether reset succeeded or failed partway, rather than assume a
 	// partial failure left every cached statement's table intact.
 	s.closePreparedStatements()
-	// The recreated tables restart their id sequences.
-	s.forgetSpendCache()
 	return err
 }
 
@@ -1076,7 +1069,7 @@ func (s *Store) dbFromTxn(
 	}
 	db := s.instrumentedQueryer(sqlTransaction.tx)
 	if acc := sqlTransaction.overlayAccumulator; acc != nil &&
-		acc.overlay != nil {
+		(acc.overlay != nil || acc.replay != nil) {
 		db = barrierQueryer{queryer: db, store: s, accumulator: acc}
 	}
 	ctx := sqlTransaction.ctx
@@ -1305,15 +1298,16 @@ type sqlTxn struct {
 	batchBefore     map[*transactionBatchAccumulator]transactionBatchCheckpoint
 	batchSavepoints map[string]map[*transactionBatchAccumulator]transactionBatchCheckpoint
 	savepointOrder  []string
-	// overlayAccumulator holds the accumulator whose batch UTxO overlay is
-	// active on this transaction; dbFromTxn then hands out a barrierQueryer.
+	// overlayAccumulator holds the accumulator whose batch UTxO overlay or
+	// queued spends are active on this transaction; dbFromTxn then hands out
+	// a barrierQueryer.
 	overlayAccumulator *transactionBatchAccumulator
-	// spends holds the spend-cache entries of outputs this transaction
-	// inserted; Commit publishes them once the commit succeeds.
-	spends map[string]spendCacheEntry
 	// locator names payloads by their position in the block being written;
 	// see SetPayloadLocator.
 	locator types.PayloadLocator
+	// offsets names the CBOR entries the rows are written with; see
+	// SetCborOffsets.
+	offsets types.CborOffsetSource
 }
 
 func (t *sqlTxn) Commit() error {
@@ -1333,10 +1327,7 @@ func (t *sqlTxn) Commit() error {
 	err := t.commitTx()
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
-	} else if t.owner != nil {
-		t.owner.publishSpendEntries(t.spends)
 	}
-	t.spends = nil
 	for accumulator := range t.batchBefore {
 		accumulator.resetStatement()
 	}
@@ -1367,7 +1358,6 @@ func (t *sqlTxn) Rollback() error {
 	t.finished = true
 	defer t.releaseConnection()
 	t.restoreBatches(t.batchBefore)
-	t.spends = nil
 	t.batchBefore = nil
 	t.batchSavepoints = nil
 	t.overlayAccumulator = nil
@@ -1438,8 +1428,6 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
-		// Ids inserted after the savepoint are freed for reuse.
-		t.spends = nil
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {

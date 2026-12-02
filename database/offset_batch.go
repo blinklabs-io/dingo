@@ -61,6 +61,11 @@ func (d *Database) PersistTransactionOffsets(
 	if offsets == nil {
 		return errors.New("persist transaction offsets: offsets must be computed")
 	}
+	if entriesRideWithRows(store) {
+		// An IndexerDB's rows carry the entries, and the rows are written by
+		// the apply that follows.
+		return nil
+	}
 	writer := newBlockInventoryIndexWriter(store, txn.Blob())
 	defer writer.abort()
 	var staged [][]byte
