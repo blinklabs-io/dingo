@@ -61,6 +61,14 @@ func (s *syncServiceServer) FetchBlock(
 	ctx context.Context,
 	req *connect.Request[sync.FetchBlockRequest],
 ) (*connect.Response[sync.FetchBlockResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	ref := req.Msg.GetRef() // []*BlockRef
 
 	resp := &sync.FetchBlockResponse{}
@@ -141,6 +149,7 @@ func (s *syncServiceServer) FetchBlock(
 		resp.Block = append(resp.Block, acb)
 	}
 
+	applyEach(mask, resp.GetBlock())
 	return connect.NewResponse(resp), nil
 }
 
@@ -149,6 +158,14 @@ func (s *syncServiceServer) DumpHistory(
 	ctx context.Context,
 	req *connect.Request[sync.DumpHistoryRequest],
 ) (*connect.Response[sync.DumpHistoryResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	startToken := req.Msg.GetStartToken() // *BlockRef
 	maxItems := req.Msg.GetMaxItems()     // uint32; 0 = omitted in protobuf
 
@@ -234,6 +251,7 @@ func (s *syncServiceServer) DumpHistory(
 		resp.NextToken = syncBlockRefFromModel(*lastModel)
 	}
 
+	applyEach(mask, resp.GetBlock())
 	return connect.NewResponse(resp), nil
 }
 
@@ -243,6 +261,14 @@ func (s *syncServiceServer) FollowTip(
 	req *connect.Request[sync.FollowTipRequest],
 	stream *connect.ServerStream[sync.FollowTipResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -401,6 +427,8 @@ func (s *syncServiceServer) FollowTip(
 			if err != nil {
 				return s.utxorpc.historyExpiredError(err)
 			}
+			mask.apply(resp.GetApply())
+			mask.apply(resp.GetUndo())
 
 			err = stream.Send(resp)
 			if err != nil {
