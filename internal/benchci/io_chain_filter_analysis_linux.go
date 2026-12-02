@@ -1,0 +1,637 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package benchci
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+)
+
+// IOBlockObserverPopulation retains the timing-observer denominator for one
+// block separately from the block-filter decision.
+type IOBlockObserverPopulation struct {
+	Block      string               `json:"block"`
+	Population IOObserverPopulation `json:"population"`
+}
+
+// IOChainFilterAnalysis binds the byte-exact declared filter input to the
+// recorded slot, block and observer populations produced from one trial.
+type IOChainFilterAnalysis struct {
+	SourceRevision          string                      `json:"source_revision"`
+	Profile                 string                      `json:"profile"`
+	Applicability           string                      `json:"applicability"`
+	Unavailable             string                      `json:"unavailable,omitempty"`
+	FilterInput             experiment.IOProfileInput   `json:"filter_input"`
+	GenesisInput            experiment.IOProfileInput   `json:"genesis_input"`
+	ProtocolParametersInput experiment.IOProfileInput   `json:"protocol_parameters_input"`
+	Filters                 []IOChainFilter             `json:"filters"`
+	Slots                   IOSlotFilterResult          `json:"slots"`
+	Blocks                  IOBlockFilterResult         `json:"blocks"`
+	Observers               []IOBlockObserverPopulation `json:"observers"`
+}
+
+type ioProfileGeometry struct {
+	EpochLength            uint64
+	SecurityParam          uint64
+	ActiveSlotsCoefficient float64
+	MaxBlockBodySize       uint64
+}
+
+type ioTaggedFilter struct {
+	Tag      string          `json:"tag"`
+	Contents json.RawMessage `json:"contents"`
+}
+
+func readIOProfileArtifact(
+	name string,
+	input experiment.IOProfileInput,
+) ([]byte, error) {
+	if input.Disposition != "artifact" || input.Path == "" ||
+		input.SHA256 == "" || input.Reason != "" {
+		return nil, fmt.Errorf(
+			"IO profile %s input is not a complete artifact",
+			name,
+		)
+	}
+	raw, err := os.ReadFile(input.Path)
+	if err != nil {
+		return nil, fmt.Errorf("IO profile %s input: %w", name, err)
+	}
+	digest, err := experiment.FileSHA256(input.Path)
+	if err != nil {
+		return nil, fmt.Errorf("IO profile %s input: %w", name, err)
+	}
+	if digest != input.SHA256 {
+		return nil, fmt.Errorf("IO profile %s input digest mismatch", name)
+	}
+	return raw, nil
+}
+
+func decodeIOChainFilters(raw []byte) ([]IOChainFilter, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var encoded []json.RawMessage
+	if err := decoder.Decode(&encoded); err != nil {
+		return nil, fmt.Errorf("decode IO chain filters: %w", err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New(
+				"decode IO chain filters: trailing JSON value",
+			)
+		}
+		return nil, fmt.Errorf("decode IO chain filters: %w", err)
+	}
+	filters := make([]IOChainFilter, 0, len(encoded))
+	for index, item := range encoded {
+		filter, err := decodeIOChainFilter(item)
+		if err != nil {
+			return nil, fmt.Errorf("decode IO chain filter %d: %w", index, err)
+		}
+		filters = append(filters, filter)
+	}
+	return filters, nil
+}
+
+func decodeIOChainFilter(raw json.RawMessage) (IOChainFilter, error) {
+	outer, err := decodeIOTaggedFilter(raw)
+	if err != nil {
+		return IOChainFilter{}, err
+	}
+	inner, err := decodeIOTaggedFilter(outer.Contents)
+	if err != nil {
+		return IOChainFilter{}, err
+	}
+	var filter IOChainFilter
+	switch outer.Tag {
+	case "CSlot":
+		switch inner.Tag {
+		case "SlotGEq":
+			filter.Kind = IOFilterSlotGEq
+		case "SlotLEq":
+			filter.Kind = IOFilterSlotLEq
+		case "EpochGEq":
+			filter.Kind = IOFilterEpochGEq
+		case "EpochLEq":
+			filter.Kind = IOFilterEpochLEq
+		case "EpochSafeIntGEq":
+			filter.Kind = IOFilterEpochSafeIntGEq
+		case "EpochSafeIntLEq":
+			filter.Kind = IOFilterEpochSafeIntLEq
+		case "EpSlotGEq":
+			filter.Kind = IOFilterEpochSlotGEq
+		case "EpSlotLEq":
+			filter.Kind = IOFilterEpochSlotLEq
+		case "SlotHasLeaders":
+			filter.Kind = IOFilterSlotHasLeaders
+			return filter, requireIOTrueContents(inner)
+		default:
+			return filter, fmt.Errorf("unknown CSlot constructor %q", inner.Tag)
+		}
+		filter.Value, err = decodeIOUint64(inner.Contents)
+	case "CBlock":
+		switch inner.Tag {
+		case "BUnitaryChainDelta":
+			filter.Kind = IOFilterUnitaryChain
+			return filter, requireIOTrueContents(inner)
+		case "BFullnessGEq":
+			filter.Kind = IOFilterByteFullnessGEq
+			filter.Fraction, err = decodeIOFloat64(inner.Contents)
+		case "BFullnessLEq":
+			filter.Kind = IOFilterByteFullnessLEq
+			filter.Fraction, err = decodeIOFloat64(inner.Contents)
+		case "BSizeGEq":
+			filter.Kind = IOFilterBlockSizeGEq
+			filter.Value, err = decodeIOUint64(inner.Contents)
+		case "BSizeLEq":
+			filter.Kind = IOFilterBlockSizeLEq
+			filter.Value, err = decodeIOUint64(inner.Contents)
+		case "BMinimumAdoptions":
+			filter.Kind = IOFilterMinimumAdoptions
+			filter.Value, err = decodeIOUint64(inner.Contents)
+		case "BNonNegatives":
+			filter.Kind = IOFilterNonNegatives
+			return filter, requireIOTrueContents(inner)
+		default:
+			return filter, fmt.Errorf(
+				"unknown CBlock constructor %q",
+				inner.Tag,
+			)
+		}
+	default:
+		return filter, fmt.Errorf(
+			"unknown chain-filter constructor %q",
+			outer.Tag,
+		)
+	}
+	return filter, err
+}
+
+func decodeIOTaggedFilter(raw json.RawMessage) (ioTaggedFilter, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return ioTaggedFilter{}, err
+	}
+	if len(fields) != 2 || len(fields["tag"]) == 0 ||
+		len(fields["contents"]) == 0 {
+		return ioTaggedFilter{}, errors.New(
+			"chain-filter value must contain only tag and contents",
+		)
+	}
+	var tagged ioTaggedFilter
+	if err := json.Unmarshal(raw, &tagged); err != nil {
+		return ioTaggedFilter{}, err
+	}
+	if tagged.Tag == "" {
+		return ioTaggedFilter{}, errors.New("chain-filter tag is empty")
+	}
+	return tagged, nil
+}
+
+func requireIOTrueContents(tagged ioTaggedFilter) error {
+	var value bool
+	if err := json.Unmarshal(tagged.Contents, &value); err != nil || !value {
+		return fmt.Errorf("%s contents must be true", tagged.Tag)
+	}
+	return nil
+}
+
+func decodeIOUint64(raw json.RawMessage) (uint64, error) {
+	var number json.Number
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&number); err != nil {
+		return 0, err
+	}
+	value, err := strconv.ParseUint(string(number), 10, 64)
+	if err != nil {
+		return 0, errors.New(
+			"chain-filter threshold is not an unsigned integer",
+		)
+	}
+	return value, nil
+}
+
+func decodeIOFloat64(raw json.RawMessage) (float64, error) {
+	var number json.Number
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&number); err != nil {
+		return 0, err
+	}
+	value, err := strconv.ParseFloat(string(number), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, errors.New("chain-filter fraction is not finite")
+	}
+	return value, nil
+}
+
+func readIOProfileGeometry(
+	profile experiment.IOProfileResolution,
+) (ioProfileGeometry, error) {
+	input := profile.Inputs["genesis"]
+	raw, err := readIOProfileArtifact("genesis", input)
+	if err != nil {
+		return ioProfileGeometry{}, err
+	}
+	var genesis struct {
+		EpochLength      *uint64  `json:"epochLength"`
+		SecurityParam    *uint64  `json:"securityParam"`
+		ActiveSlotsCoeff *float64 `json:"activeSlotsCoeff"`
+		ProtocolParams   *struct {
+			MaxBlockBodySize *uint64 `json:"maxBlockBodySize"`
+		} `json:"protocolParams"`
+	}
+	if err := json.Unmarshal(raw, &genesis); err != nil {
+		return ioProfileGeometry{}, err
+	}
+	if genesis.EpochLength == nil || *genesis.EpochLength == 0 ||
+		genesis.SecurityParam == nil || *genesis.SecurityParam == 0 ||
+		genesis.ActiveSlotsCoeff == nil ||
+		*genesis.ActiveSlotsCoeff <= 0 || *genesis.ActiveSlotsCoeff > 1 ||
+		math.IsNaN(*genesis.ActiveSlotsCoeff) ||
+		math.IsInf(*genesis.ActiveSlotsCoeff, 0) ||
+		genesis.ProtocolParams == nil ||
+		genesis.ProtocolParams.MaxBlockBodySize == nil ||
+		*genesis.ProtocolParams.MaxBlockBodySize == 0 {
+		return ioProfileGeometry{}, errors.New(
+			"IO profile genesis lacks pinned epoch, security, active-slot or byte-limit geometry",
+		)
+	}
+	if _, err := readIOProfileArtifact(
+		"protocol-parameters",
+		profile.Inputs["protocol-parameters"],
+	); err != nil {
+		return ioProfileGeometry{}, err
+	}
+	return ioProfileGeometry{
+		EpochLength:            *genesis.EpochLength,
+		SecurityParam:          *genesis.SecurityParam,
+		ActiveSlotsCoefficient: *genesis.ActiveSlotsCoeff,
+		MaxBlockBodySize:       *genesis.ProtocolParams.MaxBlockBodySize,
+	}, nil
+}
+
+func reduceIOChainFilterAnalysis(
+	declaredProfile *experiment.IOProfileResolution,
+	resolvedProfile *experiment.IOProfileResolution,
+	recording *ResourceRecording,
+) (*IOChainFilterAnalysis, error) {
+	if declaredProfile == nil {
+		return nil, nil
+	}
+	if resolvedProfile == nil {
+		return nil, errors.New("IO profile lacks resolved input paths")
+	}
+	filterInput, present := declaredProfile.Inputs["filters"]
+	if !present {
+		return nil, errors.New("IO profile lacks its declared filter input")
+	}
+	result := &IOChainFilterAnalysis{
+		SourceRevision:          declaredProfile.SourceRevision,
+		Profile:                 declaredProfile.Name,
+		Applicability:           filterInput.Disposition,
+		FilterInput:             filterInput,
+		GenesisInput:            declaredProfile.Inputs["genesis"],
+		ProtocolParametersInput: declaredProfile.Inputs["protocol-parameters"],
+	}
+	if filterInput.Disposition == "not-applicable" {
+		if filterInput.Reason == "" || filterInput.Path != "" ||
+			filterInput.SHA256 != "" {
+			return nil, errors.New(
+				"IO profile filter non-applicability lacks an explicit reason",
+			)
+		}
+		result.Unavailable = filterInput.Reason
+		return result, nil
+	}
+	filterBytes, err := readIOProfileArtifact(
+		"filters",
+		resolvedProfile.Inputs["filters"],
+	)
+	if err != nil {
+		return nil, err
+	}
+	result.Filters, err = decodeIOChainFilters(filterBytes)
+	if err != nil {
+		return nil, err
+	}
+	geometry, err := readIOProfileGeometry(*resolvedProfile)
+	if err != nil {
+		return nil, err
+	}
+	slotRows, err := ioRecordedSlotRows(recording.Nodes, geometry)
+	if err != nil {
+		return nil, err
+	}
+	slotFilters := slices.DeleteFunc(
+		slices.Clone(result.Filters),
+		func(filter IOChainFilter) bool {
+			return !ioSlotFilterKind(filter.Kind)
+		},
+	)
+	result.Slots, err = ApplyIOSlotFilters(slotRows, slotFilters)
+	if err != nil {
+		return nil, err
+	}
+	blockRows, err := ioRecordedBlockRows(recording, geometry)
+	if err != nil {
+		return nil, err
+	}
+	result.Blocks, err = ApplyIOBlockFilters(blockRows, result.Filters)
+	if err != nil {
+		return nil, err
+	}
+	for _, decision := range append(
+		slices.Clone(result.Blocks.Accepted),
+		result.Blocks.Excluded...,
+	) {
+		result.Observers = append(
+			result.Observers,
+			IOBlockObserverPopulation{
+				Block:      decision.Row.ID,
+				Population: ClassifyIOBlockObservers(decision.Row.Observers),
+			},
+		)
+	}
+	slices.SortFunc(result.Observers, func(a, b IOBlockObserverPopulation) int {
+		return strings.Compare(a.Block, b.Block)
+	})
+	return result, nil
+}
+
+func ioSlotFilterKind(kind IOChainFilterKind) bool {
+	switch kind {
+	case IOFilterSlotGEq, IOFilterSlotLEq, IOFilterEpochGEq,
+		IOFilterEpochLEq, IOFilterEpochSafeIntGEq,
+		IOFilterEpochSafeIntLEq, IOFilterEpochSlotGEq,
+		IOFilterEpochSlotLEq, IOFilterSlotHasLeaders:
+		return true
+	case IOFilterUnitaryChain, IOFilterByteFullnessGEq,
+		IOFilterByteFullnessLEq, IOFilterBlockSizeGEq,
+		IOFilterBlockSizeLEq, IOFilterMinimumAdoptions,
+		IOFilterNonNegatives:
+		return false
+	default:
+		return false
+	}
+}
+
+func ioRecordedSlotRows(
+	nodes []NodeResources,
+	geometry ioProfileGeometry,
+) ([]IOSlotFilterRow, error) {
+	leaders := map[uint64]bool{}
+	for _, node := range nodes {
+		if !node.Eligible {
+			continue
+		}
+		if node.Forge != nil {
+			for _, attempt := range node.Forge.Attempts {
+				if attempt.Slot != nil {
+					leaders[*attempt.Slot] = leaders[*attempt.Slot] ||
+						attempt.Leader
+				}
+			}
+		}
+		if node.ReferenceForge != nil {
+			for _, attempt := range node.ReferenceForge.Attempts {
+				leader := attempt.Candidate != nil
+				for _, observation := range attempt.Observations {
+					leader = leader ||
+						observation.Namespace == "Forge.Loop.NodeIsLeader"
+				}
+				leaders[attempt.Slot] = leaders[attempt.Slot] || leader
+			}
+		}
+	}
+	slots := make([]uint64, 0, len(leaders))
+	for slot := range leaders {
+		slots = append(slots, slot)
+	}
+	slices.Sort(slots)
+	rows := make([]IOSlotFilterRow, 0, len(slots))
+	for _, slot := range slots {
+		row, err := ioRecordedSlotRow(
+			strconv.FormatUint(slot, 10),
+			nodes,
+			slot,
+			geometry,
+			leaders[slot],
+		)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func ioRecordedSlotRow(
+	id string,
+	nodes []NodeResources,
+	slot uint64,
+	geometry ioProfileGeometry,
+	hasLeaders bool,
+) (IOSlotFilterRow, error) {
+	var found *IOSlotFilterRow
+	for _, node := range nodes {
+		if !node.Eligible {
+			continue
+		}
+		for _, clock := range node.SlotClocks {
+			if len(clock.Schedule.Eras) == 0 ||
+				clock.Schedule.Eras[0].EpochLength != geometry.EpochLength {
+				continue
+			}
+			row, err := NewIOSlotFilterRow(
+				id,
+				clock.Schedule,
+				slot,
+				geometry.SecurityParam,
+				geometry.ActiveSlotsCoefficient,
+				hasLeaders,
+			)
+			if err != nil {
+				if errors.Is(err, errSlotClockCoverage) {
+					continue
+				}
+				return IOSlotFilterRow{}, err
+			}
+			if found != nil && *found != row {
+				return IOSlotFilterRow{}, errors.New(
+					"IO profile nodes disagree on slot-filter coordinates",
+				)
+			}
+			copy := row
+			found = &copy
+		}
+	}
+	if found == nil {
+		return IOSlotFilterRow{}, fmt.Errorf(
+			"IO slot %d lacks recorded clock coverage matching declared genesis geometry",
+			slot,
+		)
+	}
+	return *found, nil
+}
+
+func ioRecordedBlockRows(
+	recording *ResourceRecording,
+	geometry ioProfileGeometry,
+) ([]IOBlockFilterRow, error) {
+	eligible := make([]string, 0, len(recording.Nodes))
+	for _, node := range recording.Nodes {
+		if node.Eligible {
+			eligible = append(eligible, node.Name)
+		}
+	}
+	slices.Sort(eligible)
+	rows := make([]IOBlockFilterRow, 0, len(recording.ClusterPublications))
+	for _, publication := range recording.ClusterPublications {
+		if publication.Header == nil {
+			continue
+		}
+		forger, forgeDeltaKnown, err := ioRecordedBlockForger(
+			recording.Nodes,
+			publication.Hash,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if forger == "" {
+			continue
+		}
+		slot, err := ioRecordedSlotRow(
+			publication.Hash,
+			recording.Nodes,
+			publication.Header.Slot,
+			geometry,
+			true,
+		)
+		if err != nil {
+			return nil, err
+		}
+		row := IOBlockFilterRow{
+			IOSlotFilterRow:      slot,
+			BodySize:             publication.Header.BodySize,
+			MaxBlockBodySize:     geometry.MaxBlockBodySize,
+			ForgeChainDeltaKnown: forgeDeltaKnown,
+		}
+		if forgeDeltaKnown {
+			row.ForgeChainDelta = 1
+		}
+		for _, observer := range eligible {
+			if observer == forger {
+				continue
+			}
+			entry := IOBlockObserver{
+				ID:      observer,
+				Adopted: ioRecordedAdopted(publication, observer),
+			}
+			if !entry.Adopted {
+				entry.CriticalErrors = []string{
+					"no recorded applied-publication witness",
+				}
+			}
+			row.Observers = append(row.Observers, entry)
+		}
+		rows = append(rows, row)
+	}
+	slices.SortFunc(rows, func(a, b IOBlockFilterRow) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return rows, nil
+}
+
+func ioRecordedBlockForger(
+	nodes []NodeResources,
+	hash string,
+) (string, bool, error) {
+	forgers := []string{}
+	known := false
+	for _, node := range nodes {
+		forged := false
+		adopted := false
+		if node.Forge != nil {
+			for _, attempt := range node.Forge.Attempts {
+				for _, candidate := range attempt.Candidates {
+					if candidate.Hash == hash {
+						forged = true
+						adopted = adopted || candidate.SelfAdopted != nil
+					}
+				}
+			}
+		}
+		if node.ReferenceForge != nil {
+			for _, attempt := range node.ReferenceForge.Attempts {
+				if attempt.Candidate != nil &&
+					attempt.Candidate.Hash == hash {
+					forged = true
+					adopted = adopted || attempt.Candidate.Adopted != nil
+				}
+			}
+		}
+		if node.NativeBlocks != nil {
+			for _, block := range node.NativeBlocks.Blocks {
+				forged = forged || block.Hash == hash &&
+					len(block.SignedSequences) > 0
+			}
+		}
+		for _, block := range node.ReferenceBlocks {
+			forged = forged || block.Hash == hash &&
+				len(block.ForgeSequences) > 0
+		}
+		if forged {
+			forgers = append(forgers, node.Name)
+			known = known || adopted
+		}
+	}
+	if len(forgers) > 1 {
+		return "", false, fmt.Errorf(
+			"IO block %s has multiple recorded forgers",
+			hash,
+		)
+	}
+	if len(forgers) == 0 {
+		return "", false, nil
+	}
+	return forgers[0], known, nil
+}
+
+func ioRecordedAdopted(
+	publication ClusterPublicationPropagation,
+	node string,
+) bool {
+	for _, evidence := range publication.Evidence {
+		if evidence.Node == node {
+			return true
+		}
+	}
+	return false
+}

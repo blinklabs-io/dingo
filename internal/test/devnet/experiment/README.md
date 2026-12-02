@@ -214,6 +214,16 @@ retaining the entire run in memory. Reducer effects remain provisional until
 the reader succeeds. Native source finalizers and body artifacts require their
 own checks before benchmark results can be accepted.
 
+For a resolved IO profile, `resources.json` binds the declared filter artifact
+and its digest to the recorded slot and block populations. The reader accepts
+the pinned `CSlot`/`CBlock` tagged JSON schema, retains accepted and excluded
+rows with each predicate decision, and keeps the eligible observer denominator
+separate from the block-filter population. Missing clock geometry, an
+unavailable chain-delta field, an unsupported predicate mapping or an empty
+required population rejects the recording. A profile with no filters must
+declare that input not applicable with a reason; no implicit empty filter set
+is supplied.
+
 Header followers and separate body fetchers are declared collector clients and
 do not enter the eligible node denominator. Their traffic is real interference.
 Reference nodes also have an independent NtC selected-chain follower. Before

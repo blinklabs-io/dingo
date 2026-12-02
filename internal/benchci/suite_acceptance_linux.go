@@ -318,7 +318,7 @@ func readSuiteTrial(
 	inputRoot string,
 ) (SuiteTrialEvidence, error) {
 	var trial SuiteTrialEvidence
-	recording, err := ReadResourceRecording(directory)
+	recording, err := readResourceRecording(directory, inputRoot)
 	if err != nil {
 		return trial, err
 	}

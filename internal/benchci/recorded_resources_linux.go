@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -105,6 +106,7 @@ type ResourceRecording struct {
 	ClusterFirstReceptions             []ClusterFirstReception          `json:"cluster_first_receptions"`
 	ClusterPublicationDistributions    []ClusterPublicationDistribution `json:"cluster_publication_distributions"`
 	ClusterPublications                []ClusterPublicationPropagation  `json:"cluster_publications"`
+	IOChainFilters                     *IOChainFilterAnalysis           `json:"io_chain_filters,omitempty"`
 	Plan                               json.RawMessage                  `json:"plan"`
 	Window                             MeasurementWindow                `json:"window"`
 	UTCWindow                          UTCWindow                        `json:"utc_window"`
@@ -154,14 +156,101 @@ type resourceNodePlan struct {
 }
 
 type resourcePlan struct {
-	Actions            []runtimeAction    `json:"actions"`
-	ArtifactDirectory  string             `json:"artifact_directory"`
-	Version            int                `json:"version"`
-	ID                 string             `json:"id"`
-	MeasurementNS      int64              `json:"measurement_ns"`
-	RequireUTC         bool               `json:"require_utc"`
-	ClockUncertaintyNS int64              `json:"clock_uncertainty_ns"`
-	Nodes              []resourceNodePlan `json:"nodes"`
+	Actions            []runtimeAction                 `json:"actions"`
+	ArtifactDirectory  string                          `json:"artifact_directory"`
+	Version            int                             `json:"version"`
+	ID                 string                          `json:"id"`
+	MeasurementNS      int64                           `json:"measurement_ns"`
+	RequireUTC         bool                            `json:"require_utc"`
+	ClockUncertaintyNS int64                           `json:"clock_uncertainty_ns"`
+	Nodes              []resourceNodePlan              `json:"nodes"`
+	Generator          *experiment.GeneratorPlan       `json:"generator"`
+	Peer               *experiment.PeerPlan            `json:"peer"`
+	IOProfile          *experiment.IOProfileResolution `json:"io_profile"`
+}
+
+func relocatedIOProfile(
+	profile experiment.IOProfileResolution,
+	declaredInputs map[string]string,
+	plan resourcePlan,
+	inputRoot string,
+) (experiment.IOProfileResolution, map[string]string, error) {
+	if inputRoot == "" {
+		return profile, declaredInputs, nil
+	}
+	inputRoot, err := filepath.Abs(inputRoot)
+	if err != nil {
+		return profile, nil, err
+	}
+	processes := make([]*experiment.ProcessSpec, 0, len(plan.Nodes)+2)
+	for index := range plan.Nodes {
+		processes = append(processes, &plan.Nodes[index].Process)
+	}
+	if plan.Generator != nil {
+		processes = append(processes, &plan.Generator.Process)
+	}
+	if plan.Peer != nil {
+		processes = append(processes, &plan.Peer.Process)
+	}
+	originalRoot := ""
+	for _, process := range processes {
+		if !filepath.IsAbs(process.Directory) {
+			return profile, nil, errors.New(
+				"IO profile process lacks an absolute input directory",
+			)
+		}
+		if originalRoot == "" {
+			originalRoot = filepath.Clean(process.Directory)
+		} else if originalRoot != filepath.Clean(process.Directory) {
+			return profile, nil, errors.New(
+				"IO profile processes have different input directory roots",
+			)
+		}
+	}
+	if originalRoot == "" {
+		return profile, nil, errors.New("IO profile has no process input root")
+	}
+	relocate := func(path string) (string, error) {
+		relative, err := filepath.Rel(originalRoot, path)
+		if err != nil || !filepath.IsAbs(path) || relative == "." ||
+			relative == ".." || strings.HasPrefix(relative, "../") {
+			return "", errors.New(
+				"IO profile input escapes declared directory",
+			)
+		}
+		return filepath.Join(inputRoot, relative), nil
+	}
+	relocated := make(map[string]string, len(declaredInputs))
+	for path, digest := range declaredInputs {
+		resolved, err := relocate(path)
+		if err != nil {
+			return profile, nil, err
+		}
+		if previous := relocated[resolved]; previous != "" &&
+			previous != digest {
+			return profile, nil, errors.New(
+				"relocated IO profile inputs have conflicting digests",
+			)
+		}
+		relocated[resolved] = digest
+	}
+	profile.Inputs = maps.Clone(profile.Inputs)
+	for name, input := range profile.Inputs {
+		if input.Disposition != "artifact" {
+			continue
+		}
+		resolved, err := relocate(input.Path)
+		if err != nil {
+			return profile, nil, fmt.Errorf(
+				"IO profile input %s: %w",
+				name,
+				err,
+			)
+		}
+		input.Path = resolved
+		profile.Inputs[name] = input
+	}
+	return profile, relocated, nil
 }
 
 type resourceNodeCapture struct {
@@ -198,6 +287,15 @@ type resourceAnchor struct {
 // no result on failure. Missing native window offsets cannot be replaced with
 // wall timestamps or collection times.
 func ReadResourceRecording(directory string) (*ResourceRecording, error) {
+	return readResourceRecording(directory, "")
+}
+
+// readResourceRecording resolves declared process inputs through inputRoot when
+// a suite is replayed from its relocated, byte-attested input directory.
+func readResourceRecording(
+	directory string,
+	inputRoot string,
+) (*ResourceRecording, error) {
 	var result ResourceRecording
 	var plan resourcePlan
 	var start, end *experiment.MeasurementBoundary
@@ -1185,6 +1283,69 @@ func ReadResourceRecording(directory string) (*ResourceRecording, error) {
 		return nil, err
 	}
 	result.ClusterPublicationDistributions = clusterDistributions
+	var resolvedIOProfile *experiment.IOProfileResolution
+	if plan.IOProfile != nil {
+		eligible := []string{}
+		declaredInputs := map[string]string{}
+		for _, node := range plan.Nodes {
+			if node.Eligible {
+				eligible = append(eligible, node.Process.Name)
+			}
+			for path, digest := range node.Process.InputFiles {
+				if previous := declaredInputs[path]; previous != "" &&
+					previous != digest {
+					return nil, errors.New(
+						"resource plan disagrees on an IO profile input digest",
+					)
+				}
+				declaredInputs[path] = digest
+			}
+		}
+		processes := []*experiment.ProcessSpec{}
+		if plan.Generator != nil {
+			processes = append(processes, &plan.Generator.Process)
+		}
+		if plan.Peer != nil {
+			processes = append(processes, &plan.Peer.Process)
+		}
+		for _, process := range processes {
+			for path, digest := range process.InputFiles {
+				if previous := declaredInputs[path]; previous != "" &&
+					previous != digest {
+					return nil, errors.New(
+						"resource plan disagrees on an IO profile input digest",
+					)
+				}
+				declaredInputs[path] = digest
+			}
+		}
+		resolved, relocatedInputs, err := relocatedIOProfile(
+			*plan.IOProfile,
+			declaredInputs,
+			plan,
+			inputRoot,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("IO profile declaration: %w", err)
+		}
+		resolvedIOProfile = &resolved
+		if err := resolved.Validate(
+			plan.MeasurementNS,
+			eligible,
+			relocatedInputs,
+		); err != nil {
+			return nil, fmt.Errorf("IO profile declaration: %w", err)
+		}
+	}
+	ioFilters, err := reduceIOChainFilterAnalysis(
+		plan.IOProfile,
+		resolvedIOProfile,
+		&result,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("IO chain-filter analysis: %w", err)
+	}
+	result.IOChainFilters = ioFilters
 
 	return &result, nil
 }

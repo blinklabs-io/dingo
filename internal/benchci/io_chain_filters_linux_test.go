@@ -97,16 +97,18 @@ func TestIOBlockFiltersUseStrictByteFullness(t *testing.T) {
 
 	rows := []IOBlockFilterRow{
 		{
-			IOSlotFilterRow:  IOSlotFilterRow{ID: "equal", Slot: 1},
-			BodySize:         80,
-			MaxBlockBodySize: 100,
-			ForgeChainDelta:  1,
+			IOSlotFilterRow:      IOSlotFilterRow{ID: "equal", Slot: 1},
+			BodySize:             80,
+			MaxBlockBodySize:     100,
+			ForgeChainDeltaKnown: true,
+			ForgeChainDelta:      1,
 		},
 		{
-			IOSlotFilterRow:  IOSlotFilterRow{ID: "above", Slot: 2},
-			BodySize:         81,
-			MaxBlockBodySize: 100,
-			ForgeChainDelta:  1,
+			IOSlotFilterRow:      IOSlotFilterRow{ID: "above", Slot: 2},
+			BodySize:             81,
+			MaxBlockBodySize:     100,
+			ForgeChainDeltaKnown: true,
+			ForgeChainDelta:      1,
 		},
 	}
 	result, err := ApplyIOBlockFilters(
@@ -136,16 +138,22 @@ func TestIOBlockFiltersKeepForgeAndObserverDenominatorsDistinct(t *testing.T) {
 	t.Parallel()
 
 	observers := []IOBlockObserver{
-		{ID: "valid", Adopted: true, ChainDelta: 1},
-		{ID: "non-unitary", Adopted: true, ChainDelta: 2},
-		{ID: "not-adopted", ChainDelta: 1},
+		{ID: "valid", Adopted: true, ChainDeltaKnown: true, ChainDelta: 1},
+		{
+			ID:              "non-unitary",
+			Adopted:         true,
+			ChainDeltaKnown: true,
+			ChainDelta:      2,
+		},
+		{ID: "not-adopted", ChainDeltaKnown: true, ChainDelta: 1},
 	}
 	row := IOBlockFilterRow{
-		IOSlotFilterRow:  IOSlotFilterRow{ID: "block", Slot: 1},
-		BodySize:         1,
-		MaxBlockBodySize: 1,
-		ForgeChainDelta:  1,
-		Observers:        observers,
+		IOSlotFilterRow:      IOSlotFilterRow{ID: "block", Slot: 1},
+		BodySize:             1,
+		MaxBlockBodySize:     1,
+		ForgeChainDeltaKnown: true,
+		ForgeChainDelta:      1,
+		Observers:            observers,
 	}
 	result, err := ApplyIOBlockFilters(
 		[]IOBlockFilterRow{row},

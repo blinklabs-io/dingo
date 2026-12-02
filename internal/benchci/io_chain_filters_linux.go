@@ -42,6 +42,7 @@ const (
 	IOFilterBlockSizeGEq     IOChainFilterKind = "block_size_gte"
 	IOFilterBlockSizeLEq     IOChainFilterKind = "block_size_lte"
 	IOFilterMinimumAdoptions IOChainFilterKind = "minimum_adoptions"
+	IOFilterNonNegatives     IOChainFilterKind = "nonnegative_timings"
 )
 
 // IOChainFilter carries the threshold for one predicate. Fraction is used only
@@ -67,20 +68,22 @@ type IOSlotFilterRow struct {
 // identity. Adopted participates in the minimum-adoption predicate even when
 // the observer is ineligible for timing distributions.
 type IOBlockObserver struct {
-	ID             string   `json:"id"`
-	Adopted        bool     `json:"adopted"`
-	ChainDelta     int64    `json:"chain_delta"`
-	CriticalErrors []string `json:"critical_errors,omitempty"`
+	ID              string   `json:"id"`
+	Adopted         bool     `json:"adopted"`
+	ChainDeltaKnown bool     `json:"chain_delta_known"`
+	ChainDelta      int64    `json:"chain_delta"`
+	CriticalErrors  []string `json:"critical_errors,omitempty"`
 }
 
 // IOBlockFilterRow is one block-dependent analysis subject. BodySize and
 // MaxBlockBodySize are bytes; ExUnit fullness is deliberately not represented.
 type IOBlockFilterRow struct {
 	IOSlotFilterRow
-	BodySize         uint64            `json:"body_size,string"`
-	MaxBlockBodySize uint64            `json:"max_block_body_size,string"`
-	ForgeChainDelta  int64             `json:"forge_chain_delta"`
-	Observers        []IOBlockObserver `json:"observers"`
+	BodySize             uint64            `json:"body_size,string"`
+	MaxBlockBodySize     uint64            `json:"max_block_body_size,string"`
+	ForgeChainDeltaKnown bool              `json:"forge_chain_delta_known"`
+	ForgeChainDelta      int64             `json:"forge_chain_delta"`
+	Observers            []IOBlockObserver `json:"observers"`
 }
 
 // IOFilterDecision retains every predicate result, including the reason for a
@@ -245,7 +248,8 @@ func validateIOFilters(filters []IOChainFilter, block bool) error {
 			IOFilterByteFullnessLEq,
 			IOFilterBlockSizeGEq,
 			IOFilterBlockSizeLEq,
-			IOFilterMinimumAdoptions:
+			IOFilterMinimumAdoptions,
+			IOFilterNonNegatives:
 			valid = block
 		default:
 			return fmt.Errorf("unknown IO chain filter %q", filter.Kind)
@@ -339,7 +343,8 @@ func ioSlotDecision(
 		IOFilterByteFullnessLEq,
 		IOFilterBlockSizeGEq,
 		IOFilterBlockSizeLEq,
-		IOFilterMinimumAdoptions:
+		IOFilterMinimumAdoptions,
+		IOFilterNonNegatives:
 	}
 	if decision.Accepted {
 		decision.Reason = ""
@@ -354,11 +359,16 @@ func ioBlockDecision(
 	decision := ioSlotDecision(row.IOSlotFilterRow, filter, true)
 	switch filter.Kind {
 	case IOFilterUnitaryChain:
-		decision.Accepted = row.ForgeChainDelta == 1
-		decision.Reason = fmt.Sprintf(
-			"forge_chain_delta=%d, want 1",
-			row.ForgeChainDelta,
-		)
+		decision.Accepted = row.ForgeChainDeltaKnown &&
+			row.ForgeChainDelta == 1
+		if row.ForgeChainDeltaKnown {
+			decision.Reason = fmt.Sprintf(
+				"forge_chain_delta=%d, want 1",
+				row.ForgeChainDelta,
+			)
+		} else {
+			decision.Reason = "forge chain delta is unavailable"
+		}
 	case IOFilterByteFullnessGEq, IOFilterByteFullnessLEq:
 		if row.MaxBlockBodySize == 0 {
 			return decision, errors.New(
@@ -431,6 +441,10 @@ func ioBlockDecision(
 			"adopted_observers=%d is less than %d",
 			adopted,
 			filter.Value,
+		)
+	case IOFilterNonNegatives:
+		return decision, errors.New(
+			"IO non-negative timing filter lacks an exact recorded field mapping",
 		)
 	case IOFilterSlotGEq,
 		IOFilterSlotLEq,
@@ -540,7 +554,13 @@ func ClassifyIOBlockObservers(
 				"critical observation errors are present",
 			)
 		}
-		if observer.ChainDelta != 1 {
+		if !observer.ChainDeltaKnown {
+			decision.Accepted = false
+			decision.Reasons = append(
+				decision.Reasons,
+				"observer chain delta is unavailable",
+			)
+		} else if observer.ChainDelta != 1 {
 			decision.Accepted = false
 			decision.Reasons = append(
 				decision.Reasons,
