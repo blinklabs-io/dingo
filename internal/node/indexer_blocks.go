@@ -105,9 +105,23 @@ func (b *Backfill) IndexBlocks(
 	if tracker, ok := acc.(interface{ EnableSizeTracking() }); ok {
 		tracker.EnableSizeTracking()
 	}
+	// The writer may index a batch in several calls, each with its own
+	// accumulator, so identities are resolved for this call's blocks only.
+	end := dec.next + len(blocks)
 	for _, blk := range blocks {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if dec.next >= dec.resolved {
+			txHashes, blockHashes, err := dec.identitiesAhead(ctx, end)
+			if err != nil {
+				return err
+			}
+			if err := b.db.ResolveBatchIdentities(
+				acc, txn, txHashes, blockHashes,
+			); err != nil {
+				return fmt.Errorf("resolving batch identities: %w", err)
+			}
 		}
 		decoded, err := dec.take(ctx, blk)
 		if err != nil {
@@ -183,8 +197,10 @@ const defaultDecodeBytes = 32 << 20
 type blockDecoder struct {
 	blocks []models.Block
 	out    []decodedBlock
-	// next is the block IndexBlocks takes next.
-	next int
+	// next is the block IndexBlocks takes next, and resolved the first
+	// block whose identities identitiesAhead has not returned.
+	next     int
+	resolved int
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -286,6 +302,53 @@ func (d *blockDecoder) take(
 	d.mu.Unlock()
 	d.cond.Broadcast()
 	return out, nil
+}
+
+// identitiesAhead waits for the next block, then returns the hashes of the
+// transactions, and of the blocks holding them, from it through the last
+// block before end decoded without a gap, so the writer resolves their
+// identity rows together. A block that failed to decode ends the run; take
+// reports it.
+func (d *blockDecoder) identitiesAhead(
+	ctx context.Context,
+	end int,
+) (txHashes, blockHashes [][]byte, err error) {
+	end = min(end, len(d.blocks))
+	if d.next >= end {
+		return nil, nil, nil
+	}
+	select {
+	case <-d.out[d.next].ready:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	i := d.next
+	for ; i < end; i++ {
+		if i > d.next {
+			select {
+			case <-d.out[i].ready:
+			default:
+				d.resolved = i
+				return txHashes, blockHashes, nil
+			}
+		}
+		out := &d.out[i]
+		if out.err != nil {
+			i++
+			break
+		}
+		if len(out.txs) == 0 {
+			continue
+		}
+		blockHashes = append(blockHashes, d.blocks[i].Hash)
+		for _, tx := range out.txs {
+			for _, level := range dledger.TransactionLevelsForApply(tx) {
+				txHashes = append(txHashes, level.Hash().Bytes())
+			}
+		}
+	}
+	d.resolved = i
+	return txHashes, blockHashes, nil
 }
 
 // Close ends the workers early and waits for them.

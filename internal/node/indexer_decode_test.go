@@ -229,3 +229,36 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 		"the writer recomputed offsets the workers had computed",
 	)
 }
+
+// The identities resolved ahead of a block belong to the call indexing it,
+// whose accumulator keeps them: a call resolves its own blocks and none of
+// the next call's, which resolves them again.
+func TestIdentitiesAheadStopAtTheCallsBlocks(t *testing.T) {
+	t.Parallel()
+	blocks := decodeTestBlocks(t, 4)
+	bf := NewBackfill(nil, nil, slog.Default())
+	dec, ok := bf.Prepare(t.Context(), blocks).(*blockDecoder)
+	require.True(t, ok)
+	defer dec.Close()
+	hashesOf := func(blocks []models.Block) [][]byte {
+		var hashes [][]byte
+		for _, b := range blocks {
+			hashes = append(hashes, b.Hash)
+		}
+		return hashes
+	}
+	for _, call := range [][]models.Block{blocks[:2], blocks[2:]} {
+		end := dec.next + len(call)
+		var got [][]byte
+		for _, blk := range call {
+			if dec.next >= dec.resolved {
+				_, resolved, err := dec.identitiesAhead(t.Context(), end)
+				require.NoError(t, err)
+				got = append(got, resolved...)
+			}
+			_, err := dec.take(t.Context(), blk)
+			require.NoError(t, err)
+		}
+		require.Equal(t, hashesOf(call), got)
+	}
+}

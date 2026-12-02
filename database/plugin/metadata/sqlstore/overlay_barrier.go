@@ -42,6 +42,14 @@ type barrierQueryer struct {
 
 func (q barrierQueryer) barrier(ctx context.Context, query string) error {
 	if q.accumulator.overlay == nil {
+		if q.accumulator.replay.appliedDirty() &&
+			readsAppliedTransactions(query) {
+			if err := q.store.writeQueuedApplied(
+				ctx, q.queryer, q.accumulator,
+			); err != nil {
+				return err
+			}
+		}
 		if q.accumulator.replay.dirty() && readsSpendState(query) {
 			return q.store.writeReplaySpends(ctx, q.queryer, q.accumulator)
 		}
@@ -166,6 +174,20 @@ func overlayReadBarrierAll(ctx context.Context, db queryer) error {
 func readsSpendState(query string) bool {
 	return containsIdentifier(query, "utxo_spend") ||
 		containsIdentifier(query, "reward_live_stake")
+}
+
+// outputWritePattern matches an insert or update of utxo, after any leading
+// comment lines.
+var outputWritePattern = regexp.MustCompile(
+	"(?im)^\\s*(INSERT\\s+INTO|UPDATE)\\s+[\"`]?utxo[\"`]?\\s",
+)
+
+// readsAppliedTransactions reports whether query reads applied_transaction
+// rows a replay batch may hold queued. An insert or update of utxo reads
+// only its producer's position, which replayQueue covers.
+func readsAppliedTransactions(query string) bool {
+	return containsIdentifier(query, "applied_transaction") &&
+		!outputWritePattern.MatchString(query)
 }
 
 // readsOverlayTables reports whether query names utxo, utxo_spend,

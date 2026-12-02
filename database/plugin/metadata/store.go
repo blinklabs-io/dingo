@@ -3669,6 +3669,21 @@ type BackfillInputPrefetcher interface {
 	PrefetchBackfillInputs(context.Context, []models.UtxoId) error
 }
 
+// BatchIdentityResolver optionally resolves, ahead of a batch's
+// transactions, the identity rows of the transactions and blocks it will
+// apply, so the batch writes them with a few multi-row statements instead of
+// one per row. The resolution lasts until the accumulator's SQL transaction
+// ends or rolls back; a transaction or block it did not cover is resolved as
+// it is applied.
+type BatchIdentityResolver interface {
+	ResolveBatchIdentities(
+		accumulator types.MetadataBatchAccumulator,
+		txn types.Txn,
+		transactionHashes [][]byte,
+		blockHashes [][]byte,
+	) error
+}
+
 // LeiosClosureUtxoOverlay optionally batches plain certified-closure UTxO
 // writes in API mode while retaining spent rows and their address history.
 // Eligibility is established without mutations in the caller's transaction;

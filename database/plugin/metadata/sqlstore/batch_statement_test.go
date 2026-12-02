@@ -367,3 +367,197 @@ func TestBatchWritesScriptsTogether(t *testing.T) {
 		require.Equal(t, script.RawScriptBytes(), got.Content)
 	}
 }
+
+// outputPosition returns the creation position of output idx of hash and
+// the slot and block index of its producer's application row.
+func outputPosition(
+	t *testing.T,
+	store *Store,
+	hash []byte,
+	idx int,
+) (createdSlot, createdIndex, appliedSlot, appliedIndex int64) {
+	t.Helper()
+	require.NoError(t, store.writeDB.QueryRow(`
+SELECT u.created_slot, u.created_block_index, a.slot, a.block_index
+FROM utxo u JOIN applied_transaction a ON a.tx_id = u.tx_id
+WHERE u.tx_id = (SELECT id FROM "transaction" WHERE hash = ?)
+  AND u.output_idx = ?`, hash, idx).Scan(
+		&createdSlot, &createdIndex, &appliedSlot, &appliedIndex,
+	))
+	return createdSlot, createdIndex, appliedSlot, appliedIndex
+}
+
+// replayBlockTxs builds n transactions of one block, each producing one
+// output and spending an output that is not stored.
+func replayBlockTxs(
+	t *testing.T,
+	first byte,
+	n int,
+) ([]lcommon.Transaction, ocommon.Point) {
+	t.Helper()
+	txs := make([]lcommon.Transaction, 0, n)
+	for i := range n {
+		tx, _ := spenderOf(
+			t, first+byte(i), bytes.Repeat([]byte{0xEE}, 32), uint32(i),
+		)
+		txs = append(txs, tx)
+	}
+	return txs, ocommon.Point{Slot: 500, Hash: bytes.Repeat([]byte{first}, 32)}
+}
+
+// TestReplayBatchWritesApplicationRowsTogether pins that a replay batch
+// queues its transactions' application rows and writes them at FlushBatch
+// with one statement, and that every output still takes its producer's
+// slot and block index as its creation position.
+func TestReplayBatchWritesApplicationRowsTogether(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	store := newAPIModeSQLiteStore(t, reg)
+	txn := store.Transaction(context.Background())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
+	defer acc.Reset()
+
+	txs, block := replayBlockTxs(t, 0x71, 4)
+	for i, tx := range txs {
+		require.NoError(t, store.SetTransactionBatchedHistorical(
+			tx, block, uint32(i+1), nil, true, true, acc, txn, 0,
+		))
+	}
+	// A read inside the batch sees the queued rows.
+	inBatch, err := store.GetTransactionsByBlockHash(block.Hash, txn)
+	require.NoError(t, err)
+	require.Len(t, inBatch, len(txs))
+	require.NoError(t, store.FlushBatch(acc, txn))
+	require.Zero(t,
+		histogramSampleCount(t, reg, "insert", "InsertAppliedTransaction"),
+		"a replay batch must not write an application row per transaction")
+	require.Equal(t, uint64(1),
+		histogramSampleCount(t, reg, "insert", appliedTransactionShape.name),
+		"a replay batch must write its application rows together")
+	require.NoError(t, txn.Commit())
+
+	got, err := store.GetTransactionsByBlockHash(block.Hash, nil)
+	require.NoError(t, err)
+	require.Len(t, got, len(txs))
+	for i, tx := range txs {
+		createdSlot, createdIndex, appliedSlot, appliedIndex := outputPosition(
+			t, store, tx.Hash().Bytes(), 0,
+		)
+		require.Equal(t, int64(block.Slot), appliedSlot)
+		require.Equal(t, int64(i+1), appliedIndex)
+		require.Equal(t, appliedSlot, createdSlot, "transaction %d", i)
+		require.Equal(t, appliedIndex, createdIndex, "transaction %d", i)
+	}
+}
+
+// TestReplayBatchResolvesIdentitiesAhead pins that a replay batch whose
+// transaction and block identities were resolved together writes no
+// identity row per transaction, across a flush inside its SQL transaction.
+func TestReplayBatchResolvesIdentitiesAhead(t *testing.T) {
+	t.Parallel()
+	inserts := func(resolve bool) float64 {
+		reg := prometheus.NewRegistry()
+		store := newAPIModeSQLiteStore(t, reg)
+		txn := store.Transaction(context.Background())
+		t.Cleanup(func() { _ = txn.Rollback() })
+		acc := store.NewBatchAccumulator()
+		bindTestPayloads(t, store, acc)
+		defer acc.Reset()
+		txs, block := replayBlockTxs(t, 0x81, 4)
+		if resolve {
+			hashes := make([][]byte, 0, len(txs))
+			for _, tx := range txs {
+				hashes = append(hashes, tx.Hash().Bytes())
+			}
+			require.NoError(t, store.ResolveBatchIdentities(
+				acc, txn, hashes, [][]byte{block.Hash},
+			))
+		}
+		var applied float64
+		for i, tx := range txs {
+			before := counterValue(t, reg, "insert")
+			require.NoError(t, store.SetTransactionBatchedHistorical(
+				tx, block, uint32(i), nil, true, true, acc, txn, 0,
+			))
+			applied += counterValue(t, reg, "insert") - before
+			if i == 1 {
+				// A batch whose row buffer fills flushes inside its SQL
+				// transaction and goes on.
+				require.NoError(t, store.FlushBatch(acc, txn))
+			}
+		}
+		require.NoError(t, store.FlushBatch(acc, txn))
+		require.NoError(t, txn.Commit())
+		got, err := store.GetTransactionsByBlockHash(block.Hash, nil)
+		require.NoError(t, err)
+		require.Len(t, got, len(txs))
+		return applied
+	}
+	resolved, unresolved := inserts(true), inserts(false)
+	require.LessOrEqual(t, resolved, unresolved-5,
+		"resolved identities must leave the four transaction identity "+
+			"inserts and the block identity insert out of the batch")
+}
+
+// TestReplayBatchRestampsAStoredTransaction pins that a replay batch applying
+// a transaction whose rows an earlier write stored at another position keeps
+// the per-row result: the application row takes the new position and keeps
+// its content, and its stored outputs are restamped to it, including one the
+// replay does not write.
+func TestReplayBatchRestampsAStoredTransaction(t *testing.T) {
+	t.Parallel()
+	store := newAPIModeSQLiteStore(t, nil)
+	txs, block := replayBlockTxs(t, 0x91, 1)
+	tx := txs[0]
+	stale := ocommon.Point{Slot: 400, Hash: bytes.Repeat([]byte{0x92}, 32)}
+	require.NoError(t, store.SetTransaction(tx, stale, 7, nil, false, nil, 0))
+	_, err := store.writeDB.Exec(`
+INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, amount,
+    payment_key, payment_script, created_slot, created_block_index)
+VALUES (?, 1, 0, 400, '1000000', ?, FALSE, 400, 7)`,
+		testutilTransactionID(t, store, tx.Hash().Bytes()),
+		bytes.Repeat([]byte{0x93}, 28),
+	)
+	require.NoError(t, err)
+
+	for _, resolve := range []bool{true, false} {
+		// Output 0 is written by the replay itself; output 1 only the
+		// restamp of a stored transaction reaches.
+		_, err := store.writeDB.Exec(
+			`DELETE FROM utxo WHERE tx_id = ? AND output_idx = 0`,
+			testutilTransactionID(t, store, tx.Hash().Bytes()),
+		)
+		require.NoError(t, err)
+		txn := store.Transaction(context.Background())
+		acc := store.NewBatchAccumulator()
+		bindTestPayloads(t, store, acc)
+		if resolve {
+			require.NoError(t, store.ResolveBatchIdentities(
+				acc, txn, [][]byte{tx.Hash().Bytes()}, [][]byte{block.Hash},
+			))
+		}
+		require.NoError(t, store.SetTransactionBatchedHistorical(
+			tx, block, 3, nil, true, true, acc, txn, 0,
+		))
+		require.NoError(t, store.FlushBatch(acc, txn))
+		require.NoError(t, txn.Commit())
+		for idx := range 2 {
+			createdSlot, createdIndex, appliedSlot, appliedIndex := outputPosition(
+				t, store, tx.Hash().Bytes(), idx,
+			)
+			require.Equal(t, int64(block.Slot), appliedSlot)
+			require.Equal(t, int64(3), appliedIndex)
+			require.Equal(t, appliedSlot, createdSlot,
+				"resolved=%v output %d", resolve, idx)
+			require.Equal(t, appliedIndex, createdIndex,
+				"resolved=%v output %d", resolve, idx)
+		}
+		got, err := store.GetTransactionsByBlockHash(block.Hash, nil)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		// Moving it back exercises the stored row again.
+		require.NoError(t, store.SetTransaction(tx, stale, 7, nil, false, nil, 0))
+	}
+}

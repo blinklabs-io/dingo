@@ -3462,11 +3462,36 @@ type utxoInsertParams struct {
 	Amount                  sql.NullString
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
-	CborOffset              []byte
+	// BlockIndex is the producer's position in its block when the writer
+	// knows it, else 0.
+	BlockIndex int64
+	CborOffset []byte
 }
 
 // args returns the values in insertUtxoQuery's placeholder order.
 func (p utxoInsertParams) args() []any {
+	return []any{
+		p.TxID,
+		p.OutputIdx,
+		p.CollateralReturnForTxID,
+		p.PaymentKey,
+		p.StakingKey,
+		p.CredentialTag,
+		p.DatumHash,
+		p.Amount,
+		p.PaymentScript,
+		p.AddedSlot,
+		p.TxID,
+		p.AddedSlot,
+		p.TxID,
+		p.BlockIndex,
+		p.CborOffset,
+	}
+}
+
+// overlayArgs returns the values in overlayUtxoInsertValues' placeholder
+// order.
+func (p utxoInsertParams) overlayArgs() []any {
 	return []any{
 		p.TxID,
 		p.OutputIdx,
@@ -3494,6 +3519,10 @@ func createUtxoParams(
 	addedSlot, err := checkedInt64(utxo.AddedSlot)
 	if err != nil {
 		return utxoInsertParams{}, err
+	}
+	var blockIndex int64
+	if utxo.BlockIndex != nil {
+		blockIndex = int64(*utxo.BlockIndex)
 	}
 	var producer uint
 	switch {
@@ -3530,6 +3559,7 @@ func createUtxoParams(
 			Bool:  utxo.PaymentScript,
 			Valid: true,
 		},
+		BlockIndex: blockIndex,
 		CborOffset: utxo.CborOffset,
 	}, nil
 }

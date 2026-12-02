@@ -38,6 +38,12 @@ import (
 //     against the utxo table counts every spend exactly once.
 //   - Nothing reads utxo_spend or reward_live_stake while spends are
 //     queued: the read barrier (barrierQueryer) writes them first.
+//   - Nothing reads applied_transaction while application rows are queued,
+//     except an insert or update of utxo, which writes an output of the
+//     transaction being applied: it binds that transaction's position as
+//     the fallback for the queued row. A stored output names a stored
+//     identity row, and the outputs of every transaction whose identity row
+//     was stored are restamped when its application row is written.
 type replayQueue struct {
 	// outputs holds the outputs the batch inserted, by reference.
 	outputs map[overlayKey]batchOutput
@@ -53,8 +59,17 @@ type replayQueue struct {
 	// stagedAddresses are the address rows of the transaction being written,
 	// which commit queues.
 	stagedAddresses *pendingAddresses
-	writing         bool
-	err             error
+	// applied holds the queued application rows, in application order, and
+	// appliedAt indexes them by transaction row id. appliedIDs holds every
+	// transaction the batch applied, written or not.
+	applied    [][]any
+	appliedAt  map[int64]int
+	appliedIDs map[int64]struct{}
+	// restamp holds the transactions whose stored outputs take their
+	// creation position from the application row once it is written.
+	restamp map[int64]struct{}
+	writing bool
+	err     error
 }
 
 // batchOutput is an output the batch inserted, with what its spend removes
@@ -90,10 +105,157 @@ type pendingSpend struct {
 
 func newReplayQueue() *replayQueue {
 	return &replayQueue{
-		outputs:   make(map[overlayKey]batchOutput),
-		spenders:  make(map[overlayKey]int64),
-		addressAt: make(map[int64]int),
+		outputs:    make(map[overlayKey]batchOutput),
+		spenders:   make(map[overlayKey]int64),
+		addressAt:  make(map[int64]int),
+		appliedAt:  make(map[int64]int),
+		appliedIDs: make(map[int64]struct{}),
+		restamp:    make(map[int64]struct{}),
 	}
+}
+
+// Columns of a queued application row.
+const (
+	appliedBlockIDCol       = 1
+	appliedSlotCol          = 3
+	appliedCollateralFeeCol = 6
+	appliedBlockIndexCol    = 8
+	appliedCborOffsetCol    = 10
+)
+
+// appliedTransactionShape writes the queued application rows. A transaction
+// already applied keeps its content and takes the new position, collateral
+// fee and, when the row carries one, entry, as the per-row update does.
+var appliedTransactionShape = rowShape{
+	name:  "UpsertAppliedTransactionBatch",
+	table: "applied_transaction",
+	columns: []string{
+		"tx_id", "block_id", "metadata", "slot", "type", "fee",
+		"collateral_fee", "ttl", "block_index", "valid", "cbor_offset",
+	},
+	suffix: `ON CONFLICT (tx_id) DO UPDATE SET
+    block_id = excluded.block_id,
+    block_index = excluded.block_index,
+    slot = excluded.slot,
+    collateral_fee = excluded.collateral_fee,
+    cbor_offset = COALESCE(excluded.cbor_offset, applied_transaction.cbor_offset)`,
+}
+
+// restampUtxoCreatedPositionsHead restamps the creation position of the
+// outputs of a list of transactions from their application rows.
+const restampUtxoCreatedPositionsHead = `-- name: RestampUtxoCreatedPositions :exec
+UPDATE utxo
+SET created_slot = (
+        SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id
+    ),
+    created_block_index = (
+        SELECT a.block_index FROM applied_transaction AS a
+        WHERE a.tx_id = utxo.tx_id
+    )
+WHERE tx_id IN (`
+
+func (b *replayQueue) appliedInBatch(id int64) bool {
+	if b == nil {
+		return false
+	}
+	_, ok := b.appliedIDs[id]
+	return ok
+}
+
+func (b *replayQueue) appliedDirty() bool {
+	return b != nil && (len(b.applied) > 0 || len(b.restamp) > 0)
+}
+
+// queueApplied queues the application row of the transaction identity names
+// and reports whether the row is new. A transaction the batch applied
+// before keeps the content its first application wrote and takes this
+// one's position, as does one whose row was stored.
+func (b *replayQueue) queueApplied(identity batchIdentity, row []any) bool {
+	id := identity.id
+	_, again := b.appliedIDs[id]
+	b.appliedIDs[id] = struct{}{}
+	if again || identity.stored {
+		// insertTransactionRows restamps the outputs of every transaction
+		// whose identity row it did not insert.
+		b.restamp[id] = struct{}{}
+	}
+	if at, ok := b.appliedAt[id]; ok {
+		merged := slices.Clone(b.applied[at])
+		for _, col := range []int{
+			appliedBlockIDCol, appliedSlotCol, appliedCollateralFeeCol,
+			appliedBlockIndexCol,
+		} {
+			merged[col] = row[col]
+		}
+		if offset, _ := row[appliedCborOffsetCol].([]byte); offset != nil {
+			merged[appliedCborOffsetCol] = row[appliedCborOffsetCol]
+		}
+		b.applied[at] = merged
+		return false
+	}
+	b.appliedAt[id] = len(b.applied)
+	b.applied = append(b.applied, row)
+	return !again && !identity.applied
+}
+
+// writeQueuedApplied writes accumulator's queued application rows and then
+// restamps the outputs that take their position from them.
+func (s *Store) writeQueuedApplied(
+	ctx context.Context,
+	db queryer,
+	accumulator *transactionBatchAccumulator,
+) error {
+	b := accumulator.replay
+	if !b.appliedDirty() {
+		return nil
+	}
+	if b.err != nil {
+		return b.err
+	}
+	// Taken off the queue first: the statements below name
+	// applied_transaction, which would otherwise call back here.
+	rows := b.applied
+	restamp := slices.Sorted(maps.Keys(b.restamp))
+	b.applied = nil
+	clear(b.appliedAt)
+	clear(b.restamp)
+	err := func() error {
+		var batch rowBatch
+		for _, row := range rows {
+			batch.add(appliedTransactionShape, row...)
+		}
+		if err := batch.flush(
+			ctx, db, s, s.dialect.ParameterLimit(),
+		); err != nil {
+			return err
+		}
+		limit := sqliteInListSizes[len(sqliteInListSizes)-1]
+		for start := 0; start < len(restamp); start += limit {
+			chunk := restamp[start:min(start+limit, len(restamp))]
+			size := sizeFor(sqliteInListSizes[:], len(chunk))
+			args := make([]any, 0, size)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			for len(args) < size {
+				args = append(args, nil)
+			}
+			if err := s.execBatch(
+				ctx, db,
+				restampUtxoCreatedPositionsHead+bindPlaceholders(size)+")",
+				args...,
+			); err != nil {
+				return fmt.Errorf(
+					"restamp UTxO creation position: %w", err,
+				)
+			}
+		}
+		return nil
+	}()
+	if err != nil {
+		b.err = err
+	}
+	return err
 }
 
 func (b *replayQueue) dirty() bool {
@@ -353,11 +515,15 @@ func (b *replayQueue) clone() *replayQueue {
 		return nil
 	}
 	return &replayQueue{
-		outputs:   maps.Clone(b.outputs),
-		spenders:  maps.Clone(b.spenders),
-		pending:   slices.Clone(b.pending),
-		addresses: slices.Clone(b.addresses),
-		addressAt: maps.Clone(b.addressAt),
-		err:       b.err,
+		outputs:    maps.Clone(b.outputs),
+		spenders:   maps.Clone(b.spenders),
+		pending:    slices.Clone(b.pending),
+		addresses:  slices.Clone(b.addresses),
+		addressAt:  maps.Clone(b.addressAt),
+		applied:    slices.Clone(b.applied),
+		appliedAt:  maps.Clone(b.appliedAt),
+		appliedIDs: maps.Clone(b.appliedIDs),
+		restamp:    maps.Clone(b.restamp),
+		err:        b.err,
 	}
 }

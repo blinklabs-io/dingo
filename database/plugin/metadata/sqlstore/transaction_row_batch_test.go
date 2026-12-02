@@ -140,12 +140,17 @@ func TestBatchedWitnessRowsAreFlushedAsOneMultiRowInsert(t *testing.T) {
 		"witness rows must wait in the accumulator until FlushBatch",
 	)
 
-	insertsBefore := counterValue(t, reg, "insert")
+	// FlushBatch also writes the batch's queued application rows, so the
+	// witness insert is counted by name.
+	insertsBefore := histogramSampleCount(
+		t, reg, "insert", vkeyWitnessShape.name,
+	)
 	require.NoError(t, store.FlushBatch(acc, txn))
 	require.Equal(
 		t,
-		float64(1),
-		counterValue(t, reg, "insert")-insertsBefore,
+		uint64(1),
+		histogramSampleCount(t, reg, "insert", vkeyWitnessShape.name)-
+			insertsBefore,
 		"FlushBatch must write all queued witness rows with one INSERT",
 	)
 	require.Equal(t, 6, keyWitnessCount(t, store, txn))

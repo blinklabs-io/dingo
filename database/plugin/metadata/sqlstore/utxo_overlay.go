@@ -582,7 +582,7 @@ func (s *Store) insertOverlayUtxos(
 	if err != nil {
 		return err
 	}
-	row := "(?, " + utxoInsertValues + ")"
+	row := "(?, " + overlayUtxoInsertValues + ")"
 	for start := 0; start < len(outputs); start += perStatement {
 		end := min(start+perStatement, len(outputs))
 		args := make([]any, 0, (end-start)*overlayUtxoInsertColumns)
@@ -592,7 +592,7 @@ func (s *Store) insertOverlayUtxos(
 				return err
 			}
 			args = append(args, out.id)
-			args = append(args, params.args()...)
+			args = append(args, params.overlayArgs()...)
 			o.utxoWritten = max(o.utxoWritten, out.id)
 		}
 		query := `-- name: BatchOverlayInsertUtxos :exec

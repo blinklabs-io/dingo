@@ -70,6 +70,36 @@ func (d *Database) FlushBatch(
 	return d.transactionStore().FlushBatch(acc, metadataTxn)
 }
 
+// ResolveBatchIdentities resolves the identity rows of the transactions and
+// blocks a batch is about to apply, when the metadata provider can do so
+// ahead of them. Providers without the capability resolve each row as it is
+// applied.
+func (d *Database) ResolveBatchIdentities(
+	acc BatchAccumulator,
+	txn *Txn,
+	transactionHashes [][]byte,
+	blockHashes [][]byte,
+) error {
+	if acc == nil || txn == nil ||
+		(len(transactionHashes) == 0 && len(blockHashes) == 0) {
+		return nil
+	}
+	if err := d.requireStore("ResolveBatchIdentities"); err != nil {
+		return err
+	}
+	resolver, ok := d.transactionStore().(metadata.BatchIdentityResolver)
+	if !ok {
+		return nil
+	}
+	metadataTxn := txn.Metadata()
+	if metadataTxn == nil {
+		return types.ErrNilTxn
+	}
+	return resolver.ResolveBatchIdentities(
+		acc, metadataTxn, transactionHashes, blockHashes,
+	)
+}
+
 // EnableLeiosClosureUtxoOverlay enables retained UTxO staging when the
 // provider supports the complete closure. Unsupported providers or closures
 // continue through the ordinary ordered API writer.

@@ -266,8 +266,25 @@ WHERE utxo_id = (SELECT id FROM utxo WHERE `
 	// creation position is read from the producer's application row when it
 	// has one, so every insert path stores the position the history read
 	// orders by: an output applied with its producer takes the producer's
-	// slot and block index, an imported one added_slot and 0.
+	// slot and block index, an imported one added_slot and 0. The bound
+	// fallbacks are the position the writer applies the producer at, which
+	// a replay batch's queued application row holds until it is written.
 	utxoInsertValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+    COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = ?), ?
+    ),
+    COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a WHERE a.tx_id = ?),
+        ?
+    ),
+    ?`
+
+	// overlayUtxoInsertValues is utxoInsertValues without the bound block
+	// index fallback. A batch UTxO overlay writes its outputs after their
+	// producers' application rows, so the position always comes from the
+	// row, and one parameter fewer per output fits more outputs in a
+	// statement.
+	overlayUtxoInsertValues = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
     COALESCE(
         (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = ?), ?
     ),

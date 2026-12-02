@@ -101,9 +101,12 @@ type transactionBatchAccumulator struct {
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
 	// blockIDs holds the block identity ids resolved in the current SQL
-	// transaction. They share transactionInsert's lifetime: resetStatement,
-	// which every rollback goes through, drops both.
+	// transaction, and txIDs the transaction identities
+	// ResolveBatchIdentities resolved in it. They share transactionInsert's
+	// lifetime: resetStatement, which every rollback goes through, drops
+	// them all.
 	blockIDs map[string]int64
+	txIDs    map[string]batchIdentity
 }
 
 type poolOpCertSequenceKey struct {
@@ -249,6 +252,9 @@ INSERT INTO applied_transaction (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (tx_id) DO NOTHING`
 
+const appliedTransactionExistsSQL = `-- name: GetAppliedTransactionExists :one
+SELECT 1 FROM applied_transaction WHERE tx_id = ?`
+
 const appliedTransactionUpdateSQL = `-- name: UpdateAppliedTransactionOnConflict :exec
 UPDATE applied_transaction
 SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?,
@@ -272,7 +278,7 @@ func utxoIdentityKey(txID []byte, outputIdx uint32) string {
 }
 
 const (
-	// 32 UTxOs use 448 bind parameters, below SQLite's conservative limit.
+	// 32 UTxOs use 480 bind parameters, below SQLite's conservative limit.
 	utxoInsertBatchSize = 32
 	utxoSpendBatchSize  = 8
 )
@@ -303,7 +309,7 @@ func (s *Store) insertUtxoModelsChecked(
 	for start := 0; start < len(utxos); start += utxoInsertBatchSize {
 		end := min(start+utxoInsertBatchSize, len(utxos))
 		chunk := utxos[start:end]
-		args := make([]any, 0, len(chunk)*14)
+		args := make([]any, 0, len(chunk)*15)
 		for _, utxo := range chunk {
 			params, err := createUtxoParams(utxo)
 			if err != nil {
@@ -615,6 +621,36 @@ func (a *transactionBatchAccumulator) insertTransaction(
 	db queryer,
 	args ...any,
 ) (uint, bool, error) {
+	dialect, ops, err := a.transactionRowOps(ctx, db)
+	if err != nil {
+		return 0, false, err
+	}
+	id, isNew, err := insertTransactionRows(dialect, ops, args)
+	return uint(id), isNew, err
+}
+
+// queueTransaction is insertTransaction for a replay batch, which queues the
+// application row on replay instead of writing it.
+func (a *transactionBatchAccumulator) queueTransaction(
+	ctx context.Context,
+	db queryer,
+	replay *replayQueue,
+	args ...any,
+) (uint, bool, error) {
+	dialect, ops, err := a.transactionRowOps(ctx, db)
+	if err != nil {
+		return 0, false, err
+	}
+	id, isNew, err := a.queueTransactionRows(dialect, ops, replay, args)
+	return uint(id), isNew, err //nolint:gosec // row ids are positive
+}
+
+// transactionRowOps returns the accumulator's dialect and the runners of its
+// transaction row statements on db.
+func (a *transactionBatchAccumulator) transactionRowOps(
+	ctx context.Context,
+	db queryer,
+) (string, transactionRowOps, error) {
 	if a.transactionInsert == nil {
 		// unwrapDialectQueryer, not a bare type assertion: whenever
 		// Config.PromRegistry is set, Store.instrumentedQueryer wraps every
@@ -632,10 +668,12 @@ func (a *transactionBatchAccumulator) insertTransaction(
 		}
 		stmt, err := db.PrepareContext(ctx, query)
 		if err != nil {
-			return 0, false, err
+			return "", transactionRowOps{}, err
 		}
 		a.transactionInsert = stmt
-		a.blockIDs = make(map[string]int64)
+		if a.blockIDs == nil {
+			a.blockIDs = make(map[string]int64)
+		}
 	}
 	dialect := "postgres"
 	switch {
@@ -644,7 +682,7 @@ func (a *transactionBatchAccumulator) insertTransaction(
 	case a.mysql:
 		dialect = "mysql"
 	}
-	id, isNew, err := insertTransactionRows(dialect, transactionRowOps{
+	ops := transactionRowOps{
 		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
 		skipCreatedPositionRestamp: a.overlay != nil,
 		blockIDs:                   a.blockIDs,
@@ -668,8 +706,61 @@ func (a *transactionBatchAccumulator) insertTransaction(
 			}
 			return db.QueryRowContext(ctx, query, args...)
 		},
-	}, args)
-	return uint(id), isNew, err
+	}
+	return dialect, ops, nil
+}
+
+// queueTransactionRows resolves a transaction's identity and block identity
+// rows, from the ids ResolveBatchIdentities left when it has them, and
+// queues the application row on replay. It returns the identity row id and
+// whether the application row is new, with the meaning insertTransactionRows
+// gives it.
+func (a *transactionBatchAccumulator) queueTransactionRows(
+	dialect string,
+	ops transactionRowOps,
+	replay *replayQueue,
+	args []any,
+) (int64, bool, error) {
+	if len(args) != 11 {
+		return 0, false, fmt.Errorf(
+			"insert transaction: got %d arguments, want 11",
+			len(args),
+		)
+	}
+	hash, _ := args[0].([]byte)
+	identity, ok := a.txIDs[string(hash)]
+	// A resolved identity describes the row before the transaction is
+	// applied; a later application resolves it again.
+	delete(a.txIDs, string(hash))
+	if !ok {
+		id, inserted, err := insertIdentityRow(dialect, ops, args[0])
+		if err != nil {
+			return 0, false, err
+		}
+		identity = batchIdentity{id: id, stored: !inserted}
+		if identity.stored && !replay.appliedInBatch(id) {
+			var one int
+			err := ops.queryRow(appliedTransactionExistsSQL, id).Scan(&one)
+			switch {
+			case err == nil:
+				identity.applied = true
+			case !errors.Is(err, sql.ErrNoRows):
+				return 0, false, fmt.Errorf(
+					"read applied transaction: %w", err,
+				)
+			}
+		}
+	}
+	blockID, err := resolveBlockID(
+		ops.queryRow, ops.exec, args[1], ops.blockIDs, dialect != "postgres",
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	created := replay.queueApplied(
+		identity, append([]any{identity.id, blockID}, args[2:]...),
+	)
+	return identity.id, created, nil
 }
 
 // countInsert counts the identity insert, which runs on a prepared
@@ -687,6 +778,7 @@ func (a *transactionBatchAccumulator) resetStatement() {
 		a.transactionInsert = nil
 	}
 	a.blockIDs = nil
+	a.txIDs = nil
 }
 
 // historicalCertificateDeltas is the stake refresh the certificates of a
@@ -801,6 +893,9 @@ func (s *Store) FlushBatch(
 				if batched.overlay != nil {
 					return s.flushOverlay(ctx, db, batched)
 				}
+				if err := s.writeQueuedApplied(ctx, db, batched); err != nil {
+					return err
+				}
 				// The spends' stake deltas join the queue below.
 				if err := s.flushReplayQueue(ctx, db, batched); err != nil {
 					return err
@@ -819,7 +914,14 @@ func (s *Store) FlushBatch(
 	if transaction != nil && (batched.overlay != nil || batched.replay != nil) {
 		transaction.setOverlayAccumulator(nil)
 	}
+	// The resolved identity ids stay valid for the rest of the SQL
+	// transaction, which may flush more than once; its end or rollback
+	// drops them.
+	blockIDs, txIDs := batched.blockIDs, batched.txIDs
 	accumulator.Reset()
+	if transaction != nil {
+		batched.blockIDs, batched.txIDs = blockIDs, txIDs
+	}
 	return nil
 }
 
@@ -1245,7 +1347,15 @@ func (s *Store) setTransactionWithAccumulator(
 			phase.next(ctx, "dingo.sqlstore.tx.identity")
 			if batched := batchedAccumulator; batched != nil {
 				var id uint
-				id, transactionIsNew, err = batched.insertTransaction(ctx, db,
+				insert := batched.insertTransaction
+				if replay != nil {
+					insert = func(
+						ctx context.Context, db queryer, args ...any,
+					) (uint, bool, error) {
+						return batched.queueTransaction(ctx, db, replay, args...)
+					}
+				}
+				id, transactionIsNew, err = insert(ctx, db,
 					hash,
 					point.Hash,
 					metadataValue,

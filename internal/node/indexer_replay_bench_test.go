@@ -160,3 +160,34 @@ func BenchmarkIndexerReplay(b *testing.B) {
 	b.ReportMetric(float64(blocks)*float64(b.N)/b.Elapsed().Seconds(), "blocks/s")
 	b.ReportMetric(statements/float64(batches), "stmts/batch")
 }
+
+// TestIndexerReplayResolvesIdentitiesAhead pins that a replay resolves every
+// transaction's identity row before applying it, including a batch the
+// writer indexes in several calls across epoch boundaries, and writes the
+// application rows together.
+func TestIndexerReplayResolvesIdentitiesAhead(t *testing.T) {
+	t.Parallel()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	reg := prometheus.NewRegistry()
+	idx, _ := newMeteredEquivalenceIndexer(t, consensus, nil, reg)
+	w, _ := deriveWriter(t, consensus, idx)
+	require.NoError(t, w.CatchUp(context.Background()))
+	byQuery := statementsByQuery(t, reg)
+	require.Positive(t, byQuery["insert InsertTransactionIdentities indexer"],
+		"the replay must resolve identities ahead")
+	require.Positive(t,
+		byQuery["insert UpsertAppliedTransactionBatch indexer"],
+		"the replay must write its application rows together")
+	// A stored identity the replay did not resolve for the call applying
+	// it is read back.
+	require.Zero(t, byQuery["select GetTransactionIdentityID indexer"])
+	// The genesis transaction is written once, outside a batch; every
+	// other row comes from the batched statements above.
+	for _, query := range []string{
+		"insert InsertTransactionIdentity indexer",
+		"insert InsertAppliedTransaction indexer",
+		"insert InsertBlockIdentity indexer",
+	} {
+		require.LessOrEqual(t, byQuery[query], uint64(1), query)
+	}
+}
