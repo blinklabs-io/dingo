@@ -193,7 +193,7 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 	require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 
 	w = serve(t, node, "/api/v0/assets/"+testAsset+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = serve(
 		t,

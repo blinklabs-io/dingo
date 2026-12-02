@@ -428,17 +428,10 @@ func (a *NodeAdapter) resolveBlock(
 		return a.withinDataTip(id, block)
 	}
 
-	height, err := strconv.ParseUint(id, 10, 64)
-	if err != nil {
+	height, ok := parseBlockfrostUint(id)
+	if !ok {
 		return models.Block{}, fmt.Errorf(
 			"parse block height %q: %w",
-			id,
-			ErrInvalidBlockID,
-		)
-	}
-	if height > math.MaxUint64-database.BlockInitialIndex {
-		return models.Block{}, fmt.Errorf(
-			"block height %q exceeds supported range: %w",
 			id,
 			ErrInvalidBlockID,
 		)
