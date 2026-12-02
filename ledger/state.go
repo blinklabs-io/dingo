@@ -487,7 +487,18 @@ func (ls *LedgerState) validateLeiosAnnouncementBeforeApply(
 	if !atTip {
 		return nil
 	}
-	return ls.config.ValidateLeiosAnnouncement(ctx, header)
+	ctx, span := tracing.StartHeader(
+		ctx,
+		tracing.StageApply,
+		"block.apply.leios.validate_announcement",
+		header,
+	)
+	if span.IsRecording() {
+		span.SetAttributes(tracing.Uint64("block.slot", header.SlotNumber()))
+	}
+	err := ls.config.ValidateLeiosAnnouncement(ctx, header)
+	tracing.End(span, err)
+	return err
 }
 
 // notifyLeiosAnnouncementAtTip tells the node that the live announcing block

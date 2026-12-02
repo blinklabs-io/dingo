@@ -47,6 +47,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -13745,7 +13746,10 @@ func TestLeiosHistoricalAnnouncerIsNotValidatedNextChunk(t *testing.T) {
 	require.Zero(t, validated)
 }
 
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
 func TestLeiosApplySnapshotIsReadAfterAnnouncementWait(t *testing.T) {
+	spans := testutil.RecordSpans(t)
+	testutil.ConfigureBlockTracing(t, tracing.Config{SampleRatio: 1})
 	header := announcingHeader(
 		100,
 		"waiting-header",
@@ -13790,6 +13794,24 @@ func TestLeiosApplySnapshotIsReadAfterAnnouncementWait(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, newTip, snapshot.tip,
 		"the canonical apply snapshot must observe state published during the wait")
+	validation := spansNamed(
+		spans.Ended(),
+		"block.apply.leios.validate_announcement",
+	)
+	require.Len(
+		t,
+		validation,
+		1,
+		"the synchronous announcement check must be timed",
+	)
+	require.Equal(
+		t,
+		tracing.BlockTraceID(header.Hash().Bytes()),
+		validation[0].SpanContext().TraceID(),
+	)
+	require.Equal(
+		t, int64(100), spanAttributes(validation[0])["block.slot"].AsInt64(),
+	)
 }
 
 // Non-checkpoint block nonces older than the nonce window are pruned in every
