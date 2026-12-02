@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"slices"
 	"strconv"
@@ -271,6 +272,10 @@ func newMithrilAggregator(
 	if err != nil {
 		return nil, err
 	}
+	stakes, err := readMithrilStakeDistribution(agg.StakeDistributionFile)
+	if err != nil {
+		return nil, err
+	}
 	network := cfg.Network
 	if network == "" {
 		network = "preview"
@@ -283,7 +288,20 @@ func newMithrilAggregator(
 		},
 		GenesisSigningKey: key,
 		Store:             store,
+		StakeOf: func(partyID string) (uint64, bool) {
+			stake, ok := stakes[partyID]
+			return stake, ok
+		},
 	})
+}
+
+func readMithrilStakeDistribution(path string) (map[string]uint64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening stake distribution: %w", err)
+	}
+	defer f.Close()
+	return mithril.ParseStakeDistribution(f)
 }
 
 // serveMithril serves srv on ln until ctx is done, then shuts it down. The

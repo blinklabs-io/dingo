@@ -74,6 +74,11 @@ type AggregatorConfig struct {
 	GenesisSigningKey ed25519.PrivateKey
 	// Store holds the snapshots to certify and receives the certificates.
 	Store ArtifactStore
+	// StakeOf returns a party's stake in the epoch's trusted stake
+	// distribution, and false for a party outside it. A signer's stake comes
+	// from here, never from its registration request, so a caller cannot set
+	// the quorum certificates are checked against.
+	StakeOf func(partyID string) (uint64, bool)
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
 	OperatorToken string
 }
@@ -144,6 +149,8 @@ func NewAggregator(
 	switch {
 	case cfg.Store == nil:
 		return nil, errors.New("aggregator requires an artifact store")
+	case cfg.StakeOf == nil:
+		return nil, errors.New("aggregator requires a stake distribution")
 	case !networkNamePattern.MatchString(cfg.Network):
 		return nil, fmt.Errorf("invalid network name %q", cfg.Network)
 	case cfg.Epoch == 0:
@@ -191,6 +198,16 @@ func NewAggregator(
 		if err != nil {
 			return nil, fmt.Errorf(
 				"decoding stored proof of possession: %w", err,
+			)
+		}
+		// A signer set closed under a different distribution, or before
+		// stake came from one, would keep certifying with stake the
+		// distribution does not grant.
+		if stake, ok := cfg.StakeOf(p.PartyID); !ok || stake != p.Stake {
+			return nil, fmt.Errorf(
+				"closed registration gives party %q stake %d, which the "+
+					"stake distribution does not",
+				p.PartyID, p.Stake,
 			)
 		}
 		regs = append(regs, stmRegistration{
@@ -350,7 +367,9 @@ type registerSignerRequest struct {
 	// VerificationKey is the hex of the 96-byte BLS verification key followed
 	// by its 96-byte proof of possession.
 	VerificationKey string `json:"verification_key"`
-	Stake           uint64 `json:"stake"`
+	// Stake is accepted for compatibility with existing signers and ignored:
+	// the stake comes from AggregatorConfig.StakeOf.
+	Stake uint64 `json:"stake"`
 }
 
 func (a *Aggregator) handleRegisterSigner(
@@ -409,8 +428,12 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 	if !partyIDPattern.MatchString(req.PartyID) {
 		return badRequest("invalid party_id")
 	}
-	if req.Stake == 0 {
-		return badRequest("stake must be positive")
+	stake, ok := a.cfg.StakeOf(req.PartyID)
+	if !ok || stake == 0 {
+		return badRequest(
+			"party %q has no stake in the epoch's stake distribution",
+			req.PartyID,
+		)
 	}
 	if len(req.VerificationKey) != 2*2*stmVerificationKeyBytes {
 		return badRequest(
@@ -446,14 +469,14 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 			others += r.Stake
 		}
 	}
-	if others > math.MaxUint64-req.Stake {
+	if others > math.MaxUint64-stake {
 		return badRequest("total stake overflows")
 	}
 	a.regs[req.PartyID] = stmRegistration{
 		PartyID:           req.PartyID,
 		VerificationKey:   vk,
 		ProofOfPossession: pop,
-		Stake:             req.Stake,
+		Stake:             stake,
 	}
 	return nil
 }

@@ -2390,6 +2390,10 @@ type MithrilAggregatorConfig struct {
 	// GenesisSigningKeyFile holds the Ed25519 genesis signing key, in the
 	// Mithril JSON-hex key format, that signs the genesis certificate.
 	GenesisSigningKeyFile string `yaml:"genesisSigningKeyFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_GENESIS_SIGNING_KEY_FILE"`
+	// StakeDistributionFile holds the epoch's trusted stake distribution, a
+	// JSON object mapping each signer's pool ID to its stake in lovelace.
+	// Signer stake comes from this file, not from registration requests.
+	StakeDistributionFile string `yaml:"stakeDistributionFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_STAKE_DISTRIBUTION_FILE"`
 	// OperatorTokenFile is a legacy configuration input with no effect.
 	// Dingo APIs do not authenticate or authorize callers.
 	OperatorTokenFile string `yaml:"operatorTokenFile"     envconfig:"DINGO_MITHRIL_AGGREGATOR_OPERATOR_TOKEN_FILE"`
