@@ -140,7 +140,7 @@ func (b *replayQueue) commit(
 	staged []pendingSpend,
 ) {
 	for i := range produced {
-		if !inserted[i] {
+		if i >= len(inserted) || !inserted[i] {
 			// An output stored before the batch may carry a spend the
 			// batch cannot see; the stored row stays authoritative.
 			continue
