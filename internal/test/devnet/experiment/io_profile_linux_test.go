@@ -67,7 +67,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	return IOProfileResolution{
 		SourceRevision:     IOProfileSourceRevision,
 		Name:               "fast",
-		Family:             "empty",
+		Family:             "profilesEmpty",
 		PopulationIdentity: IOProfilePopulationDefined,
 		MeasurementNS:      60_000_000_000,
 		Genesis: IOProfileGenesis{
@@ -269,7 +269,7 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 		profile.Inputs[name] = input
 	}
 	profile.Name = "plutuscall-loop"
-	profile.Family = "plutuscall"
+	profile.Family = "profilesPlutuscall"
 	profile.Plutus = &IOProfilePlutus{
 		Type: "LimitSaturationLoop", Script: "Loop",
 		Redeemer:              json.RawMessage(`{"int":1000000}`),

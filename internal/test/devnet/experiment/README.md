@@ -92,6 +92,24 @@ for every eligible measured node. A profile identity with missing inputs,
 changed bytes, settings for an unmeasured node or a duration different from the
 measurement window is rejected before process launch.
 
+The catalog retains the registry's distinct constructor families, including
+`profilesDense`, `profilesDish`, `profilesScalingLocal` and
+`profilesScalingCloud`. Applicability and `IOProfileResolution` input-contract
+coverage are pinned separately per profile. Represented inputs mean only that
+the resolution can faithfully bind the required inputs. They do not claim that
+the mixed two-node preparer or generic runner matches the profile topology or
+can execute it end to end. `profilesChainsync`, `profilesIdle`, `profilesCloud`
+and `profilesScalingCloud`, including latency, voting and cgroup scenarios,
+remain in scope. Their missing scenario, server, workload or deployment
+contracts stop resolution. Profiles selecting GHC runtime options or
+cardano-node LSMT UTxO storage do not apply to Dingo. In particular,
+`utxoscale-solo-12M16G-nomadperfssd` is separately not applicable because its
+pinned definition adds the GHC RTS and heap limits; it is not part of the
+generic cloud-contract exclusion. `profilesTracerOnly` does not apply because
+it has no measured node process. Every profile remains individually named in
+the inventory; an unsupported shape is never treated as an equivalent local
+profile.
+
 The managed live preparer uses the resolved profile as its execution input. It
 applies the exact slot duration, epoch length, active-slot coefficient and
 security parameter to the generated Shelley specification; supplies the

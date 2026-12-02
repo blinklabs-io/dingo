@@ -315,7 +315,7 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	plan.IOProfile = &experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               "fast",
-		Family:             "empty",
+		Family:             "profilesEmpty",
 		PopulationIdentity: experiment.IOProfilePopulationDefined,
 		MeasurementNS:      plan.MeasurementNS,
 		Genesis: experiment.IOProfileGenesis{

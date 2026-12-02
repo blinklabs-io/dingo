@@ -136,7 +136,7 @@ func TestSuiteBehaviorProfilePreservesActualWorkloadAndUnknownConfiguration(t *t
 					p["io_profile"] = map[string]any{
 						"source_revision": "a50e4069858cdd53c5dee0d56e3c443943c0390d",
 						"name":            "fast",
-						"family":          "empty",
+						"family":          "profilesEmpty",
 					}
 				}
 				plan, err = json.Marshal(p)

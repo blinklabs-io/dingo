@@ -36,16 +36,39 @@ const (
 
 	IOProfileApplicabilityInScope       = "in-scope"
 	IOProfileApplicabilityNotApplicable = "not-applicable"
+
+	IOProfileResolutionInputsRepresented = "inputs-represented"
+	IOProfileResolutionMissingContract   = "missing-contract"
+	IOProfileResolutionNotApplicable     = "not-applicable"
 )
+
+// IOProfileApplicability records whether a pinned profile belongs in the
+// Dingo controlled-network benchmark's scope. Resolution support is recorded
+// separately so an unimplemented registry shape remains required work.
+type IOProfileApplicability struct {
+	Disposition string `json:"disposition"`
+	Reason      string `json:"reason"`
+}
+
+// IOProfileResolutionInputContract records whether IOProfileResolution can
+// faithfully bind an applicable profile's required resolved inputs. It does
+// not establish that the current preparer topology or generic runner can
+// execute the profile.
+type IOProfileResolutionInputContract struct {
+	State  string `json:"state"`
+	Reason string `json:"reason"`
+}
 
 // IOProfileCatalogEntry is one statically registered profile at
 // IOProfileSourceRevision. Source names the defining module under
 // bench/cardano-profile/src/Cardano/Benchmarking/Profile.
 type IOProfileCatalogEntry struct {
-	Name               string `json:"name"`
-	Family             string `json:"family"`
-	PopulationIdentity string `json:"population_identity"`
-	Source             string `json:"source"`
+	Name                    string                           `json:"name"`
+	Family                  string                           `json:"family"`
+	PopulationIdentity      string                           `json:"population_identity"`
+	Source                  string                           `json:"source"`
+	Applicability           IOProfileApplicability           `json:"applicability"`
+	ResolutionInputContract IOProfileResolutionInputContract `json:"resolution_input_contract"`
 }
 
 const (
@@ -64,9 +87,65 @@ const (
 	cloudProfileSource       = "Builtin/Cloud.hs"
 )
 
+var (
+	requiredProfileApplicability = IOProfileApplicability{
+		Disposition: IOProfileApplicabilityInScope,
+		Reason:      "required IO benchmark profile",
+	}
+	rtsProfileApplicability = IOProfileApplicability{
+		Disposition: IOProfileApplicabilityNotApplicable,
+		Reason:      "GHC runtime options do not apply to Dingo",
+	}
+	lsmtProfileApplicability = IOProfileApplicability{
+		Disposition: IOProfileApplicabilityNotApplicable,
+		Reason:      "cardano-node LSMT UTxO storage does not apply to Dingo",
+	}
+	tracerOnlyProfileApplicability = IOProfileApplicability{
+		Disposition: IOProfileApplicabilityNotApplicable,
+		Reason:      "tracer-only scenario has no measured node process",
+	}
+	representedProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionInputsRepresented,
+		Reason: "required resolved inputs are represented",
+	}
+	chainsyncProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionMissingContract,
+		Reason: "chainsync scenario and ChainDB server inputs are not represented",
+	}
+	idleProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionMissingContract,
+		Reason: "idle scenario selection is not represented",
+	}
+	cloudProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionMissingContract,
+		Reason: "Nomad and AWS deployment inputs are not represented",
+	}
+	latencyProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionMissingContract,
+		Reason: "distributed latency workload inputs are not represented",
+	}
+	votingProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionMissingContract,
+		Reason: "distributed voting workload inputs are not represented",
+	}
+	cgroupProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionMissingContract,
+		Reason: "cgroup memory workload inputs are not represented",
+	}
+	notApplicableProfileResolution = IOProfileResolutionInputContract{
+		State:  IOProfileResolutionNotApplicable,
+		Reason: "profile does not apply to Dingo resolution",
+	}
+)
+
 var ioProfileCatalog = catalogEntries(
 	// profilesEmpty
-	profileNames("empty", IOProfilePopulationDefined, emptyProfileSource,
+	profileNames(
+		"profilesEmpty",
+		IOProfilePopulationDefined,
+		emptyProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"fast-solo",
 		"fast",
 		"fast-notracer",
@@ -86,9 +165,13 @@ var ioProfileCatalog = catalogEntries(
 		"epoch-transition",
 	),
 	// profilesMiniature
-	profileNames("miniature", IOProfilePopulationDefined, miniatureProfileSource,
+	profileNames(
+		"profilesMiniature",
+		IOProfilePopulationDefined,
+		miniatureProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"ci-bench",
-		"ci-bench-lsmt",
 		"ci-bench-notracer",
 		"ci-bench-drep",
 		"ci-bench-plutus",
@@ -108,8 +191,21 @@ var ioProfileCatalog = catalogEntries(
 		"6-dense-1h-timeseries",
 		"6-dense-4h",
 	),
+	profileNames(
+		"profilesMiniature",
+		IOProfilePopulationDefined,
+		miniatureProfileSource,
+		lsmtProfileApplicability,
+		notApplicableProfileResolution,
+		"ci-bench-lsmt",
+	),
 	// profilesForgeStress using datasetCurrent.
-	profileNames("forge-stress", IOProfilePopulationLaterCurrent, forgeStressProfileSource,
+	profileNames(
+		"profilesForgeStress",
+		IOProfilePopulationLaterCurrent,
+		forgeStressProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"forge-stress-solo-xs",
 		"forge-stress-solo",
 		"forge-stress-plutus-solo",
@@ -120,7 +216,12 @@ var ioProfileCatalog = catalogEntries(
 		"forge-stress-large",
 	),
 	// profilesForgeStress using the supplied datasetOct2021 baseline.
-	profileNames("forge-stress", IOProfilePopulationSuppliedBaseline, forgeStressProfileSource,
+	profileNames(
+		"profilesForgeStress",
+		IOProfilePopulationSuppliedBaseline,
+		forgeStressProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"forge-stress-pre-solo-xs",
 		"forge-stress-pre-solo",
 		"forge-stress-pre-solo-xl",
@@ -132,20 +233,32 @@ var ioProfileCatalog = catalogEntries(
 		"fschain-6912k-replay",
 		"fschain-8io",
 		"forge-stress-pre",
+		"forge-stress-pre-notracer",
+		"forge-stress-pre-plutus",
+		"forge-stress-pre-large",
+	),
+	profileNames(
+		"profilesForgeStress",
+		IOProfilePopulationSuppliedBaseline,
+		forgeStressProfileSource,
+		rtsProfileApplicability,
+		notApplicableProfileResolution,
 		"forge-stress-pre-rtsA4m",
 		"forge-stress-pre-rtsA64m",
 		"forge-stress-pre-rtsN3",
 		"forge-stress-pre-rtsA4mN3",
 		"forge-stress-pre-rtsA64mN3",
 		"forge-stress-pre-rtsxn",
-		"forge-stress-pre-notracer",
-		"forge-stress-pre-plutus",
-		"forge-stress-pre-large",
 		"forge-stress-pre-large-rtsN3",
 		"forge-stress-pre-large-rtsN4",
 	),
 	// profilesPlutuscall
-	profileNames("plutuscall", IOProfilePopulationDefined, plutuscallProfileSource,
+	profileNames(
+		"profilesPlutuscall",
+		IOProfilePopulationDefined,
+		plutuscallProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"plutuscall-loop",
 		"plutuscall-loop-memx2",
 		"plutuscall-secp-ecdsa",
@@ -161,39 +274,79 @@ var ioProfileCatalog = catalogEntries(
 		"plutuscall-voltv11-expmod",
 	),
 	// profilesK3
-	profileNames("k3", IOProfilePopulationLaterCurrent, k3ProfileSource,
+	profileNames(
+		"profilesK3",
+		IOProfilePopulationLaterCurrent,
+		k3ProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"k3-3ep-5kTx-10000kU-1300kD-64kbs-fixed-loaded",
 		"k3-3ep-9kTx-10000kU-1300kD-64kbs-5tps-fixed-loaded",
 		"k3-3ep-18kTx-10000kU-1300kD-64kbs-10tps-fixed-loaded",
 	),
 	// profilesModel using datasetCurrent.
-	profileNames("model", IOProfilePopulationLaterCurrent, modelProfileSource,
+	profileNames(
+		"profilesModel",
+		IOProfilePopulationLaterCurrent,
+		modelProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"model-secp-ecdsa-stepx2",
 		"model-secp-ecdsa",
 		"model-value",
 	),
-	profileNames("model", IOProfilePopulationDefined, modelProfileSource,
+	profileNames(
+		"profilesModel",
+		IOProfilePopulationDefined,
+		modelProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"model-value-test",
 	),
 	// profilesChainsync, profilesIdle, and profilesTracerOnly.
-	profileNames("scenario", IOProfilePopulationDefined, chainsyncProfileSource,
+	profileNames(
+		"profilesChainsync",
+		IOProfilePopulationDefined,
+		chainsyncProfileSource,
+		requiredProfileApplicability,
+		chainsyncProfileResolution,
 		"chainsync-early-byron",
 		"chainsync-early-byron-notracer",
 		"chainsync-early-alonzo",
 		"chainsync-early-alonzo-notracer",
 	),
-	profileNames("scenario", IOProfilePopulationDefined, idleProfileSource,
+	profileNames(
+		"profilesIdle",
+		IOProfilePopulationDefined,
+		idleProfileSource,
+		requiredProfileApplicability,
+		idleProfileResolution,
 		"devops",
 		"idle",
 	),
-	profileNames("scenario", IOProfilePopulationDefined, tracerOnlyProfileSource,
+	profileNames(
+		"profilesTracerOnly",
+		IOProfilePopulationDefined,
+		tracerOnlyProfileSource,
+		tracerOnlyProfileApplicability,
+		notApplicableProfileResolution,
 		"tracer-only",
 	),
 	// profilesDense and profilesDish.
-	profileNames("legacy", IOProfilePopulationDefined, denseProfileSource,
+	profileNames(
+		"profilesDense",
+		IOProfilePopulationDefined,
+		denseProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"ci-test-dense10",
 	),
-	profileNames("legacy", IOProfilePopulationDefined, dishProfileSource,
+	profileNames(
+		"profilesDish",
+		IOProfilePopulationDefined,
+		dishProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"dish",
 		"dish-10M",
 		"dish-plutus",
@@ -201,26 +354,62 @@ var ioProfileCatalog = catalogEntries(
 	),
 	// profilesScalingLocal and profilesScalingCloud. The last profile uses the
 	// supplied baseline; the other profiles have distinct explicit populations.
-	profileNames("scaling", IOProfilePopulationDefined, scalingProfileSource,
+	profileNames(
+		"profilesScalingLocal",
+		IOProfilePopulationDefined,
+		scalingProfileSource,
+		requiredProfileApplicability,
+		representedProfileResolution,
 		"faststartup-24M",
-		"utxoscale-solo-12M16G-nomadperfssd",
+	),
+	profileNames(
+		"profilesScalingCloud",
+		IOProfilePopulationDefined,
+		scalingProfileSource,
+		requiredProfileApplicability,
+		cloudProfileResolution,
 		"utxoscale-solo-12M64G-nomadperfssd",
 		"utxoscale-solo-24M64G-nomadperfssd",
 		"fast-nomadperfssd",
+	),
+	profileNames(
+		"profilesScalingCloud",
+		IOProfilePopulationDefined,
+		scalingProfileSource,
+		rtsProfileApplicability,
+		notApplicableProfileResolution,
+		// The pinned definition distinguishes this profile with both
+		// rtsHeapLimit 16384 and heapLimit 16384.
+		"utxoscale-solo-12M16G-nomadperfssd",
+	),
+	profileNames(
+		"profilesScalingCloud",
+		IOProfilePopulationDefined,
+		scalingProfileSource,
+		requiredProfileApplicability,
+		latencyProfileResolution,
 		"latency-nomadperfssd",
 	),
-	profileNames("scaling", IOProfilePopulationSuppliedBaseline, scalingProfileSource,
+	profileNames(
+		"profilesScalingCloud",
+		IOProfilePopulationSuppliedBaseline,
+		scalingProfileSource,
+		requiredProfileApplicability,
+		cloudProfileResolution,
 		"value-nomadperfssd",
 	),
 	// profilesCloud release and voting profiles use datasetOct2021.
-	profileNames("cloud", IOProfilePopulationSuppliedBaseline, cloudProfileSource,
+	profileNames(
+		"profilesCloud",
+		IOProfilePopulationSuppliedBaseline,
+		cloudProfileSource,
+		requiredProfileApplicability,
+		cloudProfileResolution,
 		"value-nomadperf",
 		"value-drep1k-nomadperf",
 		"value-drep10k-nomadperf",
 		"value-drep100k-nomadperf",
 		"value-volt-nomadperf",
-		"value-volt-lsmt-nomadperf",
-		"value-volt-cgmem-nomadperf",
 		"plutus-nomadperf",
 		"plutus-drep1k-nomadperf",
 		"plutus-drep10k-nomadperf",
@@ -233,7 +422,6 @@ var ioProfileCatalog = catalogEntries(
 		"plutusv3-voltv11-nomadperf",
 		"plutus-volt-memx15-nomadperf",
 		"plutus-volt-memx2-nomadperf",
-		"plutus-volt-lsmt-nomadperf",
 		"plutusv3-blst-nomadperf",
 		"plutusv3-blst-stepx15-nomadperf",
 		"plutusv3-blst-stepx2-nomadperf",
@@ -241,6 +429,30 @@ var ioProfileCatalog = catalogEntries(
 		"plutusv3-ripemd-stepx15-nomadperf",
 		"plutusv3-ripemd-stepx2-nomadperf",
 		"plutusv3-expmod-nomadperf",
+	),
+	profileNames(
+		"profilesCloud",
+		IOProfilePopulationSuppliedBaseline,
+		cloudProfileSource,
+		lsmtProfileApplicability,
+		notApplicableProfileResolution,
+		"value-volt-lsmt-nomadperf",
+		"plutus-volt-lsmt-nomadperf",
+	),
+	profileNames(
+		"profilesCloud",
+		IOProfilePopulationSuppliedBaseline,
+		cloudProfileSource,
+		requiredProfileApplicability,
+		cgroupProfileResolution,
+		"value-volt-cgmem-nomadperf",
+	),
+	profileNames(
+		"profilesCloud",
+		IOProfilePopulationSuppliedBaseline,
+		cloudProfileSource,
+		requiredProfileApplicability,
+		votingProfileResolution,
 		"value-voting-utxo-volt-nomadperf",
 		"value-voting-volt-nomadperf",
 		"value-voting-double-volt-nomadperf",
@@ -248,12 +460,24 @@ var ioProfileCatalog = catalogEntries(
 		"plutus-voting-volt-nomadperf",
 		"plutus-voting-double-volt-nomadperf",
 	),
-	profileNames("cloud", IOProfilePopulationDefined, cloudProfileSource,
-		"latency-nomadperf",
+	profileNames(
+		"profilesCloud",
+		IOProfilePopulationDefined,
+		cloudProfileSource,
+		requiredProfileApplicability,
+		cloudProfileResolution,
 		"fast-nomadperf",
 		"ci-test-nomadperf",
 		"default-nomadperf",
 		"ci-bench-nomadperf",
+	),
+	profileNames(
+		"profilesCloud",
+		IOProfilePopulationDefined,
+		cloudProfileSource,
+		requiredProfileApplicability,
+		latencyProfileResolution,
+		"latency-nomadperf",
 	),
 )
 
@@ -268,14 +492,6 @@ var ioProfileCatalogByName = func() map[string]IOProfileCatalogEntry {
 // IOProfileCatalog returns a copy of the exact pinned static profile catalog.
 func IOProfileCatalog() []IOProfileCatalogEntry {
 	return slices.Clone(ioProfileCatalog)
-}
-
-// IOProfileApplicability records an explicit scope decision. Reason is always
-// required so forwarding-only and implementation-specific semantics survive
-// even when the profile is declared in scope.
-type IOProfileApplicability struct {
-	Disposition string `json:"disposition"`
-	Reason      string `json:"reason"`
 }
 
 // IOProfileInventory binds one applicability decision to every catalog member.
@@ -295,18 +511,54 @@ func (i IOProfileInventory) Validate() error {
 	for _, entry := range ioProfileCatalog {
 		decision, ok := i.Profiles[entry.Name]
 		if !ok {
-			return fmt.Errorf("IO profile inventory lacks applicability for %s", entry.Name)
+			return fmt.Errorf(
+				"IO profile inventory lacks applicability for %s",
+				entry.Name,
+			)
 		}
 		if err := decision.validate(); err != nil {
-			return fmt.Errorf("IO profile inventory applicability for %s: %w", entry.Name, err)
+			return fmt.Errorf(
+				"IO profile inventory applicability for %s: %w",
+				entry.Name,
+				err,
+			)
+		}
+		if decision != entry.Applicability {
+			return fmt.Errorf(
+				"IO profile inventory applicability for %s differs from pinned catalog decision",
+				entry.Name,
+			)
+		}
+		if err := entry.ResolutionInputContract.validate(entry.Applicability); err != nil {
+			return fmt.Errorf(
+				"IO profile catalog resolution input contract for %s: %w",
+				entry.Name,
+				err,
+			)
 		}
 	}
 	for name := range i.Profiles {
 		if _, ok := ioProfileCatalogByName[name]; !ok {
-			return fmt.Errorf("IO profile inventory contains unknown profile %s", name)
+			return fmt.Errorf(
+				"IO profile inventory contains unknown profile %s",
+				name,
+			)
 		}
 	}
 	return nil
+}
+
+// PinnedIOProfileInventory returns the controlled-network benchmark's exact
+// applicability decision for every profile in the pinned registry.
+func PinnedIOProfileInventory() IOProfileInventory {
+	profiles := make(map[string]IOProfileApplicability, len(ioProfileCatalog))
+	for _, entry := range ioProfileCatalog {
+		profiles[entry.Name] = entry.Applicability
+	}
+	return IOProfileInventory{
+		SourceRevision: IOProfileSourceRevision,
+		Profiles:       profiles,
+	}
 }
 
 func (a IOProfileApplicability) validate() error {
@@ -317,6 +569,29 @@ func (a IOProfileApplicability) validate() error {
 	}
 	if strings.TrimSpace(a.Reason) == "" {
 		return errors.New("missing reason")
+	}
+	return nil
+}
+
+func (s IOProfileResolutionInputContract) validate(
+	applicability IOProfileApplicability,
+) error {
+	switch s.State {
+	case IOProfileResolutionInputsRepresented, IOProfileResolutionMissingContract:
+		if applicability.Disposition != IOProfileApplicabilityInScope {
+			return errors.New("resolution input contract requires an in-scope profile")
+		}
+	case IOProfileResolutionNotApplicable:
+		if applicability.Disposition != IOProfileApplicabilityNotApplicable {
+			return errors.New(
+				"in-scope profile lacks a resolution input-contract state",
+			)
+		}
+	default:
+		return errors.New("unknown resolution input-contract state")
+	}
+	if strings.TrimSpace(s.Reason) == "" {
+		return errors.New("missing resolution input-contract reason")
 	}
 	return nil
 }
@@ -333,15 +608,18 @@ func profileNames(
 	family string,
 	populationIdentity string,
 	source string,
-	names ...string,
+	applicability IOProfileApplicability,
+	resolution IOProfileResolutionInputContract, names ...string,
 ) []IOProfileCatalogEntry {
 	ret := make([]IOProfileCatalogEntry, 0, len(names))
 	for _, name := range names {
 		ret = append(ret, IOProfileCatalogEntry{
-			Name:               name,
-			Family:             family,
-			PopulationIdentity: populationIdentity,
-			Source:             source,
+			Name:                    name,
+			Family:                  family,
+			PopulationIdentity:      populationIdentity,
+			Source:                  source,
+			Applicability:           applicability,
+			ResolutionInputContract: resolution,
 		})
 	}
 	return ret

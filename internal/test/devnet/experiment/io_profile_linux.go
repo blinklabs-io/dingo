@@ -133,6 +133,20 @@ func (p IOProfileResolution) Validate(
 		p.PopulationIdentity != entry.PopulationIdentity {
 		return errors.New("unknown or unpinned IO profile identity")
 	}
+	if entry.Applicability.Disposition != IOProfileApplicabilityInScope {
+		return fmt.Errorf(
+			"IO profile %s is not applicable: %s",
+			p.Name,
+			entry.Applicability.Reason,
+		)
+	}
+	if entry.ResolutionInputContract.State != IOProfileResolutionInputsRepresented {
+		return fmt.Errorf(
+			"IO profile %s lacks a resolution input contract: %s",
+			p.Name,
+			entry.ResolutionInputContract.Reason,
+		)
+	}
 	if p.MeasurementNS <= 0 || p.MeasurementNS != measurementNS {
 		return errors.New(
 			"IO profile duration differs from the measured window",

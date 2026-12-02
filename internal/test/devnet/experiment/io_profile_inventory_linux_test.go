@@ -24,24 +24,101 @@ import (
 
 func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 	wantFamilies := map[string]int{
-		"empty":        17,
-		"miniature":    20,
-		"forge-stress": 30,
-		"plutuscall":   13,
-		"k3":           3,
-		"model":        4,
-		"scenario":     7,
-		"legacy":       5,
-		"scaling":      7,
-		"cloud":        38,
+		"profilesEmpty":        17,
+		"profilesMiniature":    20,
+		"profilesForgeStress":  30,
+		"profilesPlutuscall":   13,
+		"profilesK3":           3,
+		"profilesModel":        4,
+		"profilesChainsync":    4,
+		"profilesIdle":         2,
+		"profilesTracerOnly":   1,
+		"profilesDense":        1,
+		"profilesDish":         4,
+		"profilesScalingLocal": 1,
+		"profilesScalingCloud": 6,
+		"profilesCloud":        38,
+	}
+	wantApplicability := map[string]map[string]int{
+		"profilesEmpty": {IOProfileApplicabilityInScope: 17},
+		"profilesMiniature": {
+			IOProfileApplicabilityInScope:       19,
+			IOProfileApplicabilityNotApplicable: 1,
+		},
+		"profilesForgeStress": {
+			IOProfileApplicabilityInScope:       22,
+			IOProfileApplicabilityNotApplicable: 8,
+		},
+		"profilesPlutuscall":   {IOProfileApplicabilityInScope: 13},
+		"profilesK3":           {IOProfileApplicabilityInScope: 3},
+		"profilesModel":        {IOProfileApplicabilityInScope: 4},
+		"profilesChainsync":    {IOProfileApplicabilityInScope: 4},
+		"profilesIdle":         {IOProfileApplicabilityInScope: 2},
+		"profilesTracerOnly":   {IOProfileApplicabilityNotApplicable: 1},
+		"profilesDense":        {IOProfileApplicabilityInScope: 1},
+		"profilesDish":         {IOProfileApplicabilityInScope: 4},
+		"profilesScalingLocal": {IOProfileApplicabilityInScope: 1},
+		"profilesScalingCloud": {
+			IOProfileApplicabilityInScope:       5,
+			IOProfileApplicabilityNotApplicable: 1,
+		},
+		"profilesCloud": {
+			IOProfileApplicabilityInScope:       36,
+			IOProfileApplicabilityNotApplicable: 2,
+		},
+	}
+	wantResolution := map[string]map[string]int{
+		"profilesEmpty": {IOProfileResolutionInputsRepresented: 17},
+		"profilesMiniature": {
+			IOProfileResolutionInputsRepresented: 19,
+			IOProfileResolutionNotApplicable:     1,
+		},
+		"profilesForgeStress": {
+			IOProfileResolutionInputsRepresented: 22,
+			IOProfileResolutionNotApplicable:     8,
+		},
+		"profilesPlutuscall":   {IOProfileResolutionInputsRepresented: 13},
+		"profilesK3":           {IOProfileResolutionInputsRepresented: 3},
+		"profilesModel":        {IOProfileResolutionInputsRepresented: 4},
+		"profilesChainsync":    {IOProfileResolutionMissingContract: 4},
+		"profilesIdle":         {IOProfileResolutionMissingContract: 2},
+		"profilesTracerOnly":   {IOProfileResolutionNotApplicable: 1},
+		"profilesDense":        {IOProfileResolutionInputsRepresented: 1},
+		"profilesDish":         {IOProfileResolutionInputsRepresented: 4},
+		"profilesScalingLocal": {IOProfileResolutionInputsRepresented: 1},
+		"profilesScalingCloud": {
+			IOProfileResolutionMissingContract: 5,
+			IOProfileResolutionNotApplicable:   1,
+		},
+		"profilesCloud": {
+			IOProfileResolutionMissingContract: 36,
+			IOProfileResolutionNotApplicable:   2,
+		},
 	}
 	gotFamilies := make(map[string]int, len(wantFamilies))
+	gotApplicability := make(map[string]map[string]int, len(wantFamilies))
+	gotResolution := make(map[string]map[string]int, len(wantFamilies))
 	gotNames := make(map[string]bool, 144)
 	for _, entry := range IOProfileCatalog() {
-		require.False(t, gotNames[entry.Name], "duplicate profile %s", entry.Name)
+		require.False(
+			t,
+			gotNames[entry.Name],
+			"duplicate profile %s",
+			entry.Name,
+		)
 		gotNames[entry.Name] = true
 		gotFamilies[entry.Family]++
+		if gotApplicability[entry.Family] == nil {
+			gotApplicability[entry.Family] = make(map[string]int)
+		}
+		gotApplicability[entry.Family][entry.Applicability.Disposition]++
+		if gotResolution[entry.Family] == nil {
+			gotResolution[entry.Family] = make(map[string]int)
+		}
+		gotResolution[entry.Family][entry.ResolutionInputContract.State]++
 		require.NotEmpty(t, entry.Source)
+		require.NoError(t, entry.Applicability.validate())
+		require.NoError(t, entry.ResolutionInputContract.validate(entry.Applicability))
 		require.Contains(t, []string{
 			IOProfilePopulationDefined,
 			IOProfilePopulationSuppliedBaseline,
@@ -50,12 +127,18 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 	}
 	require.Len(t, gotNames, 144)
 	require.Equal(t, wantFamilies, gotFamilies)
+	require.Equal(t, wantApplicability, gotApplicability)
+	require.Equal(t, wantResolution, gotResolution)
 }
 
 func TestIOProfileCatalogKeepsSuppliedBaselineDistinct(t *testing.T) {
 	supplied := ioProfileCatalogByName["forge-stress-pre"]
 	later := ioProfileCatalogByName["forge-stress"]
-	require.Equal(t, IOProfilePopulationSuppliedBaseline, supplied.PopulationIdentity)
+	require.Equal(
+		t,
+		IOProfilePopulationSuppliedBaseline,
+		supplied.PopulationIdentity,
+	)
 	require.Equal(t, IOProfilePopulationLaterCurrent, later.PopulationIdentity)
 	require.NotEqual(t, supplied.PopulationIdentity, later.PopulationIdentity)
 	require.Equal(t,
@@ -64,33 +147,153 @@ func TestIOProfileCatalogKeepsSuppliedBaselineDistinct(t *testing.T) {
 	)
 }
 
-func TestIOProfileInventoryRequiresEveryReasonedApplicabilityDecision(t *testing.T) {
-	inventory := completeIOProfileInventory()
-	inventory.Profiles["tracer-only"] = IOProfileApplicability{
-		Disposition: IOProfileApplicabilityNotApplicable,
-		Reason:      "forwarding-only profile has no measured node workload",
-	}
-	inventory.Profiles["forge-stress-pre-rtsA4m"] = IOProfileApplicability{
-		Disposition: IOProfileApplicabilityNotApplicable,
-		Reason:      "GHC runtime tuning is implementation-specific",
-	}
+func TestIOProfileInventoryRequiresEveryReasonedApplicabilityDecision(
+	t *testing.T,
+) {
+	inventory := PinnedIOProfileInventory()
 	require.NoError(t, inventory.Validate())
+	require.Equal(t,
+		tracerOnlyProfileApplicability,
+		inventory.Profiles["tracer-only"],
+	)
+	require.Equal(t,
+		rtsProfileApplicability,
+		inventory.Profiles["forge-stress-pre-rtsA4m"],
+	)
+	require.Equal(t,
+		requiredProfileApplicability,
+		inventory.Profiles["value-nomadperf"],
+	)
 
 	delete(inventory.Profiles, "tracer-only")
-	require.ErrorContains(t, inventory.Validate(), "lacks applicability for tracer-only")
+	require.ErrorContains(
+		t,
+		inventory.Validate(),
+		"lacks applicability for tracer-only",
+	)
 
-	inventory = completeIOProfileInventory()
+	inventory = PinnedIOProfileInventory()
 	inventory.Profiles["trace-bench"] = IOProfileApplicability{
 		Disposition: IOProfileApplicabilityInScope,
 	}
-	require.ErrorContains(t, inventory.Validate(), "trace-bench: missing reason")
+	require.ErrorContains(
+		t,
+		inventory.Validate(),
+		"trace-bench: missing reason",
+	)
 
-	inventory = completeIOProfileInventory()
+	inventory = PinnedIOProfileInventory()
 	inventory.Profiles["invented-profile"] = IOProfileApplicability{
 		Disposition: IOProfileApplicabilityNotApplicable,
 		Reason:      "not registered",
 	}
-	require.ErrorContains(t, inventory.Validate(), "unknown profile invented-profile")
+	require.ErrorContains(
+		t,
+		inventory.Validate(),
+		"unknown profile invented-profile",
+	)
+}
+
+func TestIOProfileInventoryRejectsDecisionDrift(t *testing.T) {
+	inventory := PinnedIOProfileInventory()
+	decision := inventory.Profiles["trace-bench"]
+	decision.Reason = "different non-empty reason"
+	inventory.Profiles["trace-bench"] = decision
+	require.ErrorContains(
+		t,
+		inventory.Validate(),
+		"trace-bench differs from pinned catalog decision",
+	)
+}
+
+func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name        string
+		profile     string
+		family      string
+		population  string
+		disposition string
+		resolution  string
+		reason      string
+	}{
+		{
+			name: "chainsync scenario", profile: "chainsync-early-byron",
+			family: "profilesChainsync", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "chainsync scenario and ChainDB server inputs",
+		},
+		{
+			name: "idle scenario", profile: "idle",
+			family: "profilesIdle", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "idle scenario selection",
+		},
+		{
+			name: "tracer-only scenario", profile: "tracer-only",
+			family: "profilesTracerOnly", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityNotApplicable, resolution: IOProfileResolutionNotApplicable,
+			reason: "no measured node process",
+		},
+		{
+			name: "GHC runtime options", profile: "forge-stress-pre-rtsA4m",
+			family: "profilesForgeStress", population: IOProfilePopulationSuppliedBaseline,
+			disposition: IOProfileApplicabilityNotApplicable, resolution: IOProfileResolutionNotApplicable,
+			reason: "GHC runtime options do not apply",
+		},
+		{
+			name: "cardano-node LSMT", profile: "ci-bench-lsmt",
+			family: "profilesMiniature", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityNotApplicable, resolution: IOProfileResolutionNotApplicable,
+			reason: "LSMT UTxO storage does not apply",
+		},
+		{
+			name: "cloud deployment", profile: "value-nomadperf",
+			family: "profilesCloud", population: IOProfilePopulationSuppliedBaseline,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "Nomad and AWS deployment inputs",
+		},
+		{
+			name: "scaling cloud deployment", profile: "value-nomadperfssd",
+			family: "profilesScalingCloud", population: IOProfilePopulationSuppliedBaseline,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "Nomad and AWS deployment inputs",
+		},
+		{
+			name: "latency scenario", profile: "latency-nomadperf",
+			family: "profilesCloud", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "distributed latency workload inputs",
+		},
+		{
+			name: "voting scenario", profile: "value-voting-volt-nomadperf",
+			family: "profilesCloud", population: IOProfilePopulationSuppliedBaseline,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "distributed voting workload inputs",
+		},
+		{
+			name: "cgroup scenario", profile: "value-volt-cgmem-nomadperf",
+			family: "profilesCloud", population: IOProfilePopulationSuppliedBaseline,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "cgroup memory workload inputs",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			entry := ioProfileCatalogByName[test.profile]
+			require.Equal(t, test.disposition, entry.Applicability.Disposition)
+			require.Equal(t, test.resolution, entry.ResolutionInputContract.State)
+			profile, declared := ioProfileFixture(t)
+			profile.Name = test.profile
+			profile.Family = test.family
+			profile.PopulationIdentity = test.population
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), test.reason)
+		})
+	}
 }
 
 func TestIOProfileResolutionRequiresCatalogIdentity(t *testing.T) {
@@ -122,18 +325,4 @@ func TestIOProfileResolutionRequiresCatalogIdentity(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "unknown or unpinned")
-}
-
-func completeIOProfileInventory() IOProfileInventory {
-	profiles := make(map[string]IOProfileApplicability, len(ioProfileCatalog))
-	for _, entry := range ioProfileCatalog {
-		profiles[entry.Name] = IOProfileApplicability{
-			Disposition: IOProfileApplicabilityInScope,
-			Reason:      "matched execution required",
-		}
-	}
-	return IOProfileInventory{
-		SourceRevision: IOProfileSourceRevision,
-		Profiles:       profiles,
-	}
 }
