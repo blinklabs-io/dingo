@@ -64,6 +64,84 @@ func TestRollbackIntentRoundTripsUndoBlocks(t *testing.T) {
 	require.False(t, pending)
 }
 
+func TestRollbackIntentRecoveryBeforeRewindLocks(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		rewind func(context.Context, *LedgerState, ocommon.Point) error
+	}{
+		{
+			name: "peer rollback",
+			rewind: func(
+				ctx context.Context, ls *LedgerState, point ocommon.Point,
+			) error {
+				return ls.rollbackChainAndStateDeferred(ctx, point, nil)
+			},
+		},
+		{
+			name: "at-tip recovery",
+			rewind: func(
+				_ context.Context, ls *LedgerState, point ocommon.Point,
+			) error {
+				_, err := ls.rollbackPrimaryChainWithinSecurityParam(point)
+				return err
+			},
+		},
+		{
+			name: "windowed recovery",
+			rewind: func(
+				_ context.Context, ls *LedgerState, point ocommon.Point,
+			) error {
+				_, err := ls.rollbackPrimaryChainInSecurityParamWindows(point)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newChainsyncRollbackFixture(t)
+			ls := f.ls
+			ctx := t.Context()
+			block, err := database.BlockByPoint(ctx, ls.db, f.currentTip.Point)
+			require.NoError(t, err)
+			require.NoError(t, persistRollbackIntent(
+				ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
+			))
+			next := testRawBlock(
+				"rollback-intent-test-next", f.currentTip.Point.Slot+1,
+				f.currentTip.BlockNumber+1, f.currentTip.Point.Hash,
+			)
+			require.NoError(
+				t, ls.chain.AddRawBlocks(ctx, []chain.RawBlock{next}),
+			)
+
+			// Probe the locks at the prior intent's ledger mutation without
+			// also re-entering the chain mutation barrier in the fixture.
+			ls.config.ChainManager = nil
+			stop := errors.New("stop after checking rollback intent locks")
+			var fetchUnlocked, chainBarrierUnlocked bool
+			ls.rollbackTruncateAfterSlotFunc = func(
+				_ ocommon.Point, _ uint64, _ ledgerdb.Txn,
+			) (ochainsync.Tip, []byte, error) {
+				fetchUnlocked = ls.chainsyncBlockfetchMutex.TryLock()
+				if fetchUnlocked {
+					ls.chainsyncBlockfetchMutex.Unlock()
+				}
+				chainBarrierUnlocked =
+					!ls.chain.RawBlockMutationBarrierExcludesAddsForTesting()
+				return ochainsync.Tip{}, nil, stop
+			}
+			require.ErrorIs(t, tc.rewind(ctx, ls, f.currentTip.Point), stop)
+			require.True(
+				t, fetchUnlocked && chainBarrierUnlocked,
+				"intent recovery: fetch lock free=%t, chain barrier free=%t",
+				fetchUnlocked, chainBarrierUnlocked,
+			)
+		})
+	}
+}
+
 func TestValidateAndEmitRollbackUndoRefusesBeforePersistingIntent(
 	t *testing.T,
 ) {

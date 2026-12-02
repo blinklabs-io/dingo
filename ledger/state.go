@@ -4688,6 +4688,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntent(
 		publishResync,
 		retainIntent,
 		false,
+		nil,
 	)
 }
 
@@ -4744,6 +4745,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	publishResync bool,
 	retainIntent bool,
 	emitUndo bool,
+	pubs *pendingPublishes,
 ) (retErr error) {
 	// Rolling back to the point we already sit at is a no-op. Skip
 	// it entirely so we don't publish a "local ledger rollback"
@@ -5372,7 +5374,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 		)
 	}
 	if publishResync && !sameTip {
-		ls.publishLocalLedgerRollback(point)
+		pubs.addAfterUnlock(func() { ls.publishLocalLedgerRollback(point) })
 	}
 	if !sameTip {
 		rolledBackTo := ocommon.Point{
@@ -5567,8 +5569,8 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepth(ctx context.Context,
 
 // rollbackChainAndStateDeferredIf is rollbackChainAndStateDeferred with a
 // preflight run under the chain's mutation barrier immediately before the undo
-// emit and truncation, so no concurrent chain change can land between them. A
-// preflight error leaves the chain and the ledger untouched.
+// emit and truncation, so no concurrent chain change can land between them.
+// Any previous intent is settled before the requested rollback's preflight.
 func (ls *LedgerState) rollbackChainAndStateDeferredIf(
 	ctx context.Context,
 	point ocommon.Point,
@@ -5699,6 +5701,9 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 		ctx,
 		"chainsync rollback",
 	)
+	if err := ls.settlePriorRollbackIntent(ctx, pubs); err != nil {
+		return 0, err
+	}
 	// A database commit becomes visible before its AfterCommit callbacks run.
 	// Exclude that window so readBlocksAboveSlot can never publish an Undo for the
 	// new state before the matching Apply reaches the ordered lane.
@@ -5762,7 +5767,9 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	// dropped and no chain.update is produced at all). drainChain is
 	// idempotent per chain.
 	pubs.drainChain(ls.chain)
-	if err := ls.rollbackWithBlocks(ctx, point, nil, false); err != nil {
+	if err := ls.rollbackWithBlocksAndIntentOptions(
+		ctx, point, nil, false, true, false, false, pubs,
+	); err != nil {
 		// ls.rollback can fail with the ledger already sitting on the
 		// rollback point: the no-op branch it takes when the tip
 		// already matches returns enforceDurableTipFloor's error
