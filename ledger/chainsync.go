@@ -1559,6 +1559,7 @@ func (ls *LedgerState) handleConnectionClosedEvent(evt event.Event) {
 		sameConnectionId(ls.forkCandidate.connection, e.ConnectionId) {
 		ls.discardForkCandidateLocked()
 	}
+	ls.discardForkCandidateWorkersLocked(&e.ConnectionId)
 	if sameConnectionId(ls.selectedBlockfetchConnId, e.ConnectionId) {
 		ls.setSelectedBlockfetchConnId(ouroboros.ConnectionId{})
 	}
@@ -4198,6 +4199,7 @@ func (ls *LedgerState) resetChainsyncResyncState(
 	ls.bufferedHeaderMutex.Unlock()
 	ls.clearQueuedHeaders()
 	ls.discardForkCandidateLocked()
+	ls.discardForkCandidateWorkersLocked(nil)
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
@@ -4659,8 +4661,8 @@ func (ls *LedgerState) recoverPeerHeaderHistoryFromPointLocked(
 // rollback, then replays any peer-local header history that still fits the new
 // tip. This keeps rollback recovery local to the node instead of re-entering
 // FindIntersect on live ChainSync sessions. The result reports whether peer
-// history was replayed and whether connection closure should be skipped because
-// the primary chain tip is already past the completed rollback point.
+// history was replayed and whether to keep connections open because ingest is
+// held or the primary chain tip has moved past the completed rollback point.
 func (ls *LedgerState) RecoverAfterLocalRollback(
 	ctx context.Context,
 	connIds []ouroboros.ConnectionId,
@@ -4676,6 +4678,11 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	ls.chainsyncMutex.Lock()
 	defer ls.chainsyncMutex.Unlock()
 
+	// The hold sets its flag before taking chainsyncMutex to discard the
+	// pipeline. The resync subscriber may already have passed its own check.
+	if ls.NetworkIngestHeld() {
+		return LocalRollbackRecoveryResult{SkipConnectionClose: true}
+	}
 	if ls.chain == nil {
 		return LocalRollbackRecoveryResult{}
 	}
@@ -4718,6 +4725,9 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	}
 
 	for _, connId := range preferredConnIds {
+		if ls.connectionIngestHeld(connId) {
+			continue
+		}
 		headerCount, err := ls.recoverPeerHeaderHistoryFromPointLocked(
 			ctx,
 			connId,
@@ -4754,6 +4764,7 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 				// otherwise the pipeline stalls until restart.
 				if ls.config.GetActiveConnectionFunc != nil {
 					if activeConnId := ls.config.GetActiveConnectionFunc(); activeConnId != nil &&
+						!ls.connectionIngestHeld(*activeConnId) &&
 						!sameConnectionId(*activeConnId, connId) {
 						ls.config.Logger.Info(
 							"local rollback recovery connection unavailable, retrying with active best peer",

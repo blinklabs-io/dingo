@@ -1940,6 +1940,11 @@ type LedgerState struct {
 	// unique block in the current batch, including the near-tip shadow.
 	blockfetchProgressContributors []ouroboros.ConnectionId
 
+	// forkCandidateWorkers tracks completed fetches until validation finishes,
+	// so a disconnect or pipeline reset can invalidate them. Guarded by
+	// chainsyncBlockfetchMutex.
+	forkCandidateWorkers map[*forkCandidate]struct{}
+
 	// batchFirstBlockAt and batchLastBlockAt bracket the arrival of the
 	// current batch's blocks, and batchStreamBytes counts the bytes of every
 	// block after the first. Together they give the batch's delivery rate
