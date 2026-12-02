@@ -504,6 +504,23 @@ func (ls *LedgerState) settlePriorRollbackIntent(
 	return nil
 }
 
+// settleIntentReleasingRewindLocks settles a prior intent from inside a rewind
+// that holds the fetch lock and transactionEventMutex. A committed step can
+// leave its intent pending while the chain grows past the next step's target,
+// which the intent preflight refuses. Settling takes those locks itself, so
+// they are released around it and reacquired in their usual order.
+func (ls *LedgerState) settleIntentReleasingRewindLocks(
+	pubs *pendingPublishes,
+) error {
+	ls.transactionEventMutex.Unlock()
+	ls.chainsyncBlockfetchMutex.Unlock()
+	defer func() {
+		ls.chainsyncBlockfetchMutex.Lock()
+		ls.transactionEventMutex.Lock()
+	}()
+	return ls.settlePriorRollbackIntent(ls.lifecycleContext(), pubs)
+}
+
 func (ls *LedgerState) recoverRollbackIntentLocked(
 	ctx context.Context,
 	pubs *pendingPublishes,

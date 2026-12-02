@@ -1153,6 +1153,7 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 		haveLastStep       bool
 		lastStepSlot       uint64
 		overKRetries       int
+		conflictRetries    int
 		nonConvergingSteps int
 	)
 	for {
@@ -1223,6 +1224,16 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 		}
 		emitted, err := ls.validateAndEmitRollbackUndoEmitted(ls.lifecycleContext(), next)
 		if err != nil {
+			if errors.Is(err, errRollbackIntentConflict) &&
+				conflictRetries < maxWindowedRewindRetries {
+				conflictRetries++
+				if settleErr := ls.settleIntentReleasingRewindLocks(
+					&pending,
+				); settleErr != nil {
+					return committed, stepErr(settleErr)
+				}
+				continue
+			}
 			if errors.Is(err, chain.ErrRollbackExceedsSecurityParam) &&
 				overKRetries < maxWindowedRewindRetries {
 				overKRetries++
@@ -1244,6 +1255,7 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 			return committed, nil
 		}
 		overKRetries = 0
+		conflictRetries = 0
 		// Each committed step must land below the previous one. It will not
 		// when the chain grew by at least the window the step just covered,
 		// and a descent that never gains on its target would otherwise

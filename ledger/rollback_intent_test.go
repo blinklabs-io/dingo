@@ -142,6 +142,40 @@ func TestRollbackIntentRecoveryBeforeRewindLocks(t *testing.T) {
 	}
 }
 
+// A windowed step that leaves its intent pending while the chain has grown past
+// the next target must settle that intent and read the tip again, not fail the
+// descent with an intent conflict.
+func TestWindowedRewindSettlesIntentLeftByEarlierStep(t *testing.T) {
+	t.Parallel()
+	f := newChainsyncRollbackFixture(t)
+	ls := f.ls
+	ctx := t.Context()
+	block, err := database.BlockByPoint(ctx, ls.db, f.currentTip.Point)
+	require.NoError(t, err)
+	next := testRawBlock(
+		"windowed-intent-next", f.currentTip.Point.Slot+1,
+		f.currentTip.BlockNumber+1, f.currentTip.Point.Hash,
+	)
+	require.NoError(t, ls.chain.AddRawBlocks(ctx, []chain.RawBlock{next}))
+	ls.config.ChainManager = nil
+	var steps int
+	ls.beforeWindowedRewindStep = func() {
+		steps++
+		if steps > 1 {
+			return
+		}
+		require.NoError(t, persistRollbackIntent(
+			ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
+		))
+	}
+
+	_, err = ls.rollbackPrimaryChainInSecurityParamWindows(f.currentTip.Point)
+	require.NotErrorIs(t, err, errRollbackIntentConflict)
+	_, _, pending, loadErr := pendingRollbackIntent(ls.db)
+	require.NoError(t, loadErr)
+	require.False(t, pending, "the intent left by the earlier step was settled")
+}
+
 func TestValidateAndEmitRollbackUndoRefusesBeforePersistingIntent(
 	t *testing.T,
 ) {
