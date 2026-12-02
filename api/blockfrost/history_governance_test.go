@@ -108,25 +108,37 @@ func TestHandleGovernanceProposalParametersAreNullWhenUnset(t *testing.T) {
 func TestHandleGovernanceProposalErrors(t *testing.T) {
 	t.Parallel()
 	txHash := hexOf(fill32(1))
+	const (
+		badRef   = "Invalid transaction hash or certificate index."
+		badIndex = "params/cert_index must be integer"
+		badID    = "Invalid or malformed gov action id."
+	)
 	for _, tc := range []struct {
-		name   string
-		target string
-		status int
+		name    string
+		target  string
+		status  int
+		message string
 	}{
-		{"bad hash", "/api/v0/governance/proposals/zz/0", http.StatusBadRequest},
-		{"short hash", "/api/v0/governance/proposals/abcd/0", http.StatusBadRequest},
-		{"bad index", "/api/v0/governance/proposals/" + txHash + "/x", http.StatusBadRequest},
-		{"negative index", "/api/v0/governance/proposals/" + txHash + "/-1", http.StatusBadRequest},
-		{"bad id", "/api/v0/governance/proposals/not-an-id", http.StatusBadRequest},
-		{"bad id part", "/api/v0/governance/proposals/not-an-id/votes", http.StatusBadRequest},
-		{"bad tx part", "/api/v0/governance/proposals/zz/0/votes", http.StatusBadRequest},
-		{"unknown part", "/api/v0/governance/proposals/" + txHash + "/0/other", http.StatusNotFound},
-		{"extra segments", "/api/v0/governance/proposals/" + txHash + "/0/votes/x", http.StatusNotFound},
+		{"bad hash", "/api/v0/governance/proposals/zz/0", http.StatusBadRequest, badRef},
+		{"short hash", "/api/v0/governance/proposals/abcd/0", http.StatusBadRequest, badRef},
+		{"bad index", "/api/v0/governance/proposals/" + txHash + "/x", http.StatusBadRequest, badIndex},
+		{"bad index part", "/api/v0/governance/proposals/" + txHash + "/x/parameters", http.StatusBadRequest, badIndex},
+		// The index is checked before the hash, as Blockfrost's schema does.
+		{"bad hash and index", "/api/v0/governance/proposals/zz/x", http.StatusBadRequest, badIndex},
+		{"negative index", "/api/v0/governance/proposals/" + txHash + "/-1", http.StatusBadRequest, badRef},
+		{"bad id", "/api/v0/governance/proposals/not-an-id", http.StatusBadRequest, badID},
+		{"bad id part", "/api/v0/governance/proposals/not-an-id/votes", http.StatusBadRequest, badID},
+		{"bad tx part", "/api/v0/governance/proposals/zz/0/votes", http.StatusBadRequest, badRef},
+		{"unknown part", "/api/v0/governance/proposals/" + txHash + "/0/other", http.StatusNotFound, ""},
+		{"extra segments", "/api/v0/governance/proposals/" + txHash + "/0/votes/x", http.StatusNotFound, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			recorder := get(t, &mockNode{}, tc.target)
 			assert.Equal(t, tc.status, recorder.Code)
+			if tc.message != "" {
+				assert.Equal(t, tc.message, errorMessage(t, recorder.Body.String()))
+			}
 		})
 	}
 

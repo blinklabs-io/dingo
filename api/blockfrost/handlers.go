@@ -178,11 +178,9 @@ func (b *Blockfrost) handleBlock(
 	)
 	if err != nil {
 		if errors.Is(err, ErrInvalidBlockID) {
-			writeError(
+			writeBadRequest(
 				w,
-				http.StatusBadRequest,
-				"Bad Request",
-				"Invalid block hash or number.",
+				invalidBlockIDMessage(r.PathValue("hash_or_number")),
 			)
 			return
 		}
@@ -191,7 +189,7 @@ func (b *Blockfrost) handleBlock(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested block could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -340,7 +338,7 @@ func (b *Blockfrost) handleEpochParams(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid epoch number.",
+			"Missing, out of range or malformed epoch_number.",
 		)
 		return
 	}
@@ -375,7 +373,7 @@ func (b *Blockfrost) handleEpochParams(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested epoch could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -540,7 +538,7 @@ func (b *Blockfrost) handleAsset(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid asset identifier.",
+			"Invalid or malformed asset format.",
 		)
 		return
 	}
@@ -555,7 +553,7 @@ func (b *Blockfrost) handleAsset(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested asset could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -607,7 +605,7 @@ func (b *Blockfrost) handleAssetAddresses(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid asset identifier.",
+			"Invalid or malformed asset format.",
 		)
 		return
 	}
@@ -632,7 +630,7 @@ func (b *Blockfrost) handleAssetAddresses(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested asset could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -838,7 +836,7 @@ func (b *Blockfrost) handleDRep(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid DRep identifier.",
+			"Invalid or malformed drep id.",
 		)
 		return
 	}
@@ -863,7 +861,7 @@ func (b *Blockfrost) handleDRep(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested DRep could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1205,7 +1203,7 @@ func (b *Blockfrost) handleTransaction(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1419,7 +1417,7 @@ func (b *Blockfrost) handleTransactionCBOR(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1460,7 +1458,7 @@ func (b *Blockfrost) handleTransactionMetadata(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1503,7 +1501,7 @@ func (b *Blockfrost) handleTransactionMetadataCBOR(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1551,7 +1549,7 @@ func (b *Blockfrost) handleTransactionUTXOs(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1866,7 +1864,7 @@ func (b *Blockfrost) writeTransactionEndpointError(
 			w,
 			http.StatusNotFound,
 			"Not Found",
-			"The requested transaction could not be found.",
+			"The requested component has not been found.",
 		)
 		return
 	}
@@ -1906,12 +1904,7 @@ func parsePaginationOrWriteError(
 ) (PaginationParams, bool) {
 	params, errMsg := ParsePaginationStrict(r)
 	if errMsg != "" {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid pagination parameters.",
-		)
+		writeError(w, http.StatusBadRequest, "Bad Request", errMsg)
 		return PaginationParams{}, false
 	}
 	return params, true
@@ -1927,7 +1920,7 @@ func parseMetadataLabelOrWriteError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid metadata label.",
+			"Missing, out of range or malformed label.",
 		)
 		return 0, false
 	}
@@ -2089,7 +2082,7 @@ func writeNodeQueryError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"The address holds too many outputs or assets to summarize.",
+			"Address is too large to compute totals for.",
 		)
 		return
 	}
@@ -2369,7 +2362,7 @@ func (b *Blockfrost) writeAccountError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid stake address.",
+			"Invalid or malformed stake address format.",
 		)
 	case errors.Is(err, models.ErrAccountNotFound):
 		writeError(
