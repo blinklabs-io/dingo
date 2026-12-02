@@ -10689,13 +10689,10 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		return
 	}
 
-	config := incomingView.TiebreakerConfig
-	if config.Flavor == praos.PraosTiebreakerUnknown {
-		config = localView.TiebreakerConfig
-	}
-	if config.Flavor != praos.PraosTiebreakerRestricted ||
-		slotDistance(incomingTip.Point.Slot, localTip.Point.Slot) >
-			config.MaxSlotDistance {
+	if praos.ActiveVRFTiebreakerFlavor(
+		incomingTip.Point.Slot, localTip.Point.Slot,
+		incomingView.TiebreakerConfig, localView.TiebreakerConfig,
+	) != praos.PraosTiebreakerRestricted {
 		return
 	}
 
@@ -10717,13 +10714,6 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		incomingTip.Point.Slot,
 		incomingTip.Point.Hash,
 	)
-}
-
-func slotDistance(a, b uint64) uint64 {
-	if a >= b {
-		return a - b
-	}
-	return b - a
 }
 
 func (ls *LedgerState) recordSlotBattle(
