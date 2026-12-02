@@ -150,7 +150,11 @@ func (s *syncServiceServer) FetchBlock(
 			return nil, budget.exceeded()
 		}
 		budget.add(charge)
-		acb, err := anyChainBlock(s.version, block, native)
+		timestamp, err := s.utxorpc.pointTimestamp(block.Slot, block.Hash)
+		if err != nil {
+			return nil, err
+		}
+		acb, err := anyChainBlock(s.version, block, native, timestamp)
 		if err != nil {
 			return nil, err
 		}
@@ -249,6 +253,7 @@ func (s *syncServiceServer) DumpHistory(
 		maxItems,
 		defaultItems,
 		s.utxorpc.config.MaxHistoryBytes,
+		s.utxorpc.pointTimestamp,
 	)
 	if err != nil {
 		return nil, s.utxorpc.historyExpiredError(err)
@@ -256,7 +261,10 @@ func (s *syncServiceServer) DumpHistory(
 	resp.Block = blocks
 
 	if hasMore && lastModel != nil {
-		resp.NextToken = syncBlockRefFromModel(*lastModel)
+		resp.NextToken, err = s.utxorpc.syncBlockRefFromModel(*lastModel)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	applyEach(mask, resp.GetBlock())
@@ -456,11 +464,8 @@ func (s *syncServiceServer) FollowTip(
 // followTipResponse builds the FollowTipResponse for one chain iterator
 // result, reporting tip as the chain tip after the action.
 //
-// Timestamp is a plain proto3 uint64, the same as height (see blockRefFromTip
-// in blockref.go): a zero beside a non-origin slot asserts the block was
-// produced at the Unix epoch, which a client cannot tell apart from "unknown
-// because SlotToTime failed". So a SlotToTime failure is propagated as an
-// error rather than silently reported as Timestamp 0.
+// A SlotToTime failure is propagated as an error rather than reported as
+// Timestamp 0; see pointTimestamp.
 func (s *syncServiceServer) followTipResponse(
 	next *chain.ChainIteratorResult,
 	tip ochainsync.Tip,
@@ -470,7 +475,6 @@ func (s *syncServiceServer) followTipResponse(
 	if next.Rollback {
 		// Chain rolled back - emit Reset action
 		var height uint64
-		var timestamp uint64
 		// Handle rollback-to-origin (genesis) separately
 		// Origin point has slot=0 and empty hash, no block to fetch
 		if next.Point.Slot > 0 || len(next.Point.Hash) > 0 {
@@ -488,19 +492,18 @@ func (s *syncServiceServer) followTipResponse(
 				return nil, err
 			}
 			height = number
-			// Convert slot to timestamp (milliseconds)
-			slotTime, err := s.utxorpc.config.LedgerState.SlotToTime(
-				next.Point.Slot,
+		}
+		timestamp, err := s.utxorpc.pointTimestamp(
+			next.Point.Slot,
+			next.Point.Hash,
+		)
+		if err != nil {
+			s.utxorpc.config.Logger.Error(
+				"failed to convert rollback slot to time",
+				"error", err,
+				"slot", next.Point.Slot,
 			)
-			if err != nil {
-				s.utxorpc.config.Logger.Error(
-					"failed to convert rollback slot to time",
-					"error", err,
-					"slot", next.Point.Slot,
-				)
-				return nil, err
-			}
-			timestamp = uint64(slotTime.UnixMilli())
+			return nil, err
 		}
 		resp = &sync.FollowTipResponse{
 			Action: &sync.FollowTipResponse_Reset_{
@@ -529,6 +532,21 @@ func (s *syncServiceServer) followTipResponse(
 		if err != nil {
 			return nil, fmt.Errorf("convert block: %w", err)
 		}
+		timestamp, err := s.utxorpc.pointTimestamp(
+			next.Point.Slot,
+			next.Point.Hash,
+		)
+		if err != nil {
+			s.utxorpc.config.Logger.Error(
+				"failed to convert block slot to time",
+				"error", err,
+				"slot", next.Point.Slot,
+			)
+			return nil, err
+		}
+		if tmpBlock != nil {
+			tmpBlock.Timestamp = timestamp
+		}
 		native, err := nativeBlockBytes(next.Block.Type, next.Block.Cbor)
 		if err != nil {
 			return nil, err
@@ -546,9 +564,7 @@ func (s *syncServiceServer) followTipResponse(
 		}
 	}
 
-	tipTime, err := s.utxorpc.config.LedgerState.SlotToTime(
-		tip.Point.Slot,
-	)
+	tipRef, err := s.utxorpc.blockRefFromTip(tip)
 	if err != nil {
 		s.utxorpc.config.Logger.Error(
 			"failed to convert tip slot to time",
@@ -558,10 +574,10 @@ func (s *syncServiceServer) followTipResponse(
 		return nil, err
 	}
 	resp.Tip = &sync.BlockRef{
-		Slot:      tip.Point.Slot,
-		Hash:      tip.Point.Hash,
-		Height:    tip.BlockNumber,
-		Timestamp: uint64(tipTime.UnixMilli()),
+		Slot:      tipRef.Slot,
+		Hash:      tipRef.Hash,
+		Height:    tipRef.Height,
+		Timestamp: tipRef.Timestamp,
 	}
 
 	return resp, nil
@@ -575,12 +591,16 @@ func (s *syncServiceServer) ReadTip(
 	s.utxorpc.config.Logger.Info("Got a ReadTip request")
 	resp := &sync.ReadTipResponse{}
 
-	br := blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	if err != nil {
+		return nil, err
+	}
 
 	resp.Tip = &sync.BlockRef{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 
 	return connect.NewResponse(resp), nil

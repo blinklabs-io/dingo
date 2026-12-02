@@ -544,10 +544,12 @@ func TestAlphaResponsesUnchangedByBetaSupport(t *testing.T) {
 	ledgerBlock, err := gledger.NewBlockFromCbor(env.blocks[1].Type, env.blocks[1].Cbor)
 	require.NoError(t, err)
 	// The response before v1beta support: gouroboros' conversion with the
-	// canonical asset order, built without the wire-version builders.
+	// canonical asset order and the block's slot time, built without the
+	// wire-version builders.
 	want, err := ledgerBlock.Utxorpc()
 	require.NoError(t, err)
 	canonicalizeBlockAssets(want)
+	want.Timestamp = previewSlotMillis(t, env.blocks[1].Slot)
 	require.True(t, proto.Equal(want, resp.Msg.GetBlock()[0].GetCardano()))
 
 	tx := resp.Msg.GetBlock()[0].GetCardano().GetBody().GetTx()[0]
