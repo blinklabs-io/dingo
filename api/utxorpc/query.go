@@ -249,6 +249,14 @@ func (s *queryServiceServer) ReadParams(
 	ctx context.Context,
 	req *connect.Request[query.ReadParamsRequest],
 ) (*connect.Response[query.ReadParamsResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadParamsResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadParams request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -291,6 +299,7 @@ func (s *queryServiceServer) ReadParams(
 	resp.Values = &query.AnyChainParams{
 		Params: acpc,
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -299,6 +308,14 @@ func (s *queryServiceServer) ReadEraSummary(
 	ctx context.Context,
 	req *connect.Request[query.ReadEraSummaryRequest],
 ) (*connect.Response[query.ReadEraSummaryResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadEraSummaryResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadEraSummary request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -408,6 +425,7 @@ func (s *queryServiceServer) ReadEraSummary(
 			},
 		},
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -423,6 +441,14 @@ func (s *queryServiceServer) ReadUtxos(
 	ctx context.Context,
 	req *connect.Request[query.ReadUtxosRequest],
 ) (*connect.Response[query.ReadUtxosResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyUtxoData{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	keys := req.Msg.GetKeys() // []*TxoRef
 
 	// Enforce request size limit
@@ -539,6 +565,7 @@ func (s *queryServiceServer) ReadUtxos(
 		Height: br.Height,
 	}
 
+	applyEach(mask, resp.GetItems())
 	return connect.NewResponse(resp), nil
 }
 
@@ -561,6 +588,14 @@ func (s *queryServiceServer) SearchUtxos(
 	ctx context.Context,
 	req *connect.Request[query.SearchUtxosRequest],
 ) (*connect.Response[query.SearchUtxosResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyUtxoData{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	predicate := req.Msg.GetPredicate()   // *UtxoPredicate
 	startToken := req.Msg.GetStartToken() // string
 	maxItems := req.Msg.GetMaxItems()     // int32
@@ -695,6 +730,7 @@ func (s *queryServiceServer) SearchUtxos(
 	if err != nil {
 		return nil, err
 	}
+	applyEach(mask, resp.GetItems())
 	return connect.NewResponse(resp), nil
 }
 
@@ -718,6 +754,14 @@ func (s *queryServiceServer) ReadData(
 	ctx context.Context,
 	req *connect.Request[query.ReadDataRequest],
 ) (*connect.Response[query.ReadDataResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyChainDatum{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	keys := req.Msg.GetKeys() // [][]byte
 
 	// Enforce request size limit
@@ -834,6 +878,7 @@ func (s *queryServiceServer) ReadData(
 		Height: br.Height,
 	}
 
+	applyEach(mask, resp.GetValues())
 	return connect.NewResponse(resp), nil
 }
 
@@ -842,6 +887,14 @@ func (s *queryServiceServer) ReadTx(
 	ctx context.Context,
 	req *connect.Request[query.ReadTxRequest],
 ) (*connect.Response[query.ReadTxResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadTxResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	hash := req.Msg.GetHash()
 
 	if len(hash) != 32 {
@@ -957,6 +1010,7 @@ func (s *queryServiceServer) ReadTx(
 		},
 	}
 
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -965,6 +1019,14 @@ func (s *queryServiceServer) ReadGenesis(
 	ctx context.Context,
 	req *connect.Request[query.ReadGenesisRequest],
 ) (*connect.Response[query.ReadGenesisResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadGenesisResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadGenesis request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -997,6 +1059,7 @@ func (s *queryServiceServer) ReadGenesis(
 		resp.Genesis = hashBytes
 	}
 
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 

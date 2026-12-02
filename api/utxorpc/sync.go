@@ -61,6 +61,14 @@ func (s *syncServiceServer) FetchBlock(
 	ctx context.Context,
 	req *connect.Request[sync.FetchBlockRequest],
 ) (*connect.Response[sync.FetchBlockResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	ref := req.Msg.GetRef() // []*BlockRef
 
 	resp := &sync.FetchBlockResponse{}
@@ -129,18 +137,27 @@ func (s *syncServiceServer) FetchBlock(
 			}
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
-		charge := s.version.storedBytesCharge(len(block.Cbor))
+		native, err := nativeBlockBytes(block.Type, block.Cbor)
+		if err != nil {
+			return nil, err
+		}
+		// v1beta repeats the stored block's output bytes as original_cbor,
+		// which the envelope header is not part of, so only the stored bytes
+		// are charged per version and the header once.
+		charge := s.version.storedBytesCharge(len(block.Cbor)) +
+			len(native) - len(block.Cbor)
 		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
 		budget.add(charge)
-		acb, err := anyChainBlockFromModel(s.version, block)
+		acb, err := anyChainBlock(s.version, block, native)
 		if err != nil {
 			return nil, err
 		}
 		resp.Block = append(resp.Block, acb)
 	}
 
+	applyEach(mask, resp.GetBlock())
 	return connect.NewResponse(resp), nil
 }
 
@@ -149,6 +166,14 @@ func (s *syncServiceServer) DumpHistory(
 	ctx context.Context,
 	req *connect.Request[sync.DumpHistoryRequest],
 ) (*connect.Response[sync.DumpHistoryResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	startToken := req.Msg.GetStartToken() // *BlockRef
 	maxItems := req.Msg.GetMaxItems()     // uint32; 0 = omitted in protobuf
 
@@ -234,6 +259,7 @@ func (s *syncServiceServer) DumpHistory(
 		resp.NextToken = syncBlockRefFromModel(*lastModel)
 	}
 
+	applyEach(mask, resp.GetBlock())
 	return connect.NewResponse(resp), nil
 }
 
@@ -243,6 +269,14 @@ func (s *syncServiceServer) FollowTip(
 	req *connect.Request[sync.FollowTipRequest],
 	stream *connect.ServerStream[sync.FollowTipResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&sync.AnyChainBlock{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -401,6 +435,8 @@ func (s *syncServiceServer) FollowTip(
 			if err != nil {
 				return s.utxorpc.historyExpiredError(err)
 			}
+			mask.apply(resp.GetApply())
+			mask.apply(resp.GetUndo())
 
 			err = stream.Send(resp)
 			if err != nil {
@@ -493,12 +529,16 @@ func (s *syncServiceServer) followTipResponse(
 		if err != nil {
 			return nil, fmt.Errorf("convert block: %w", err)
 		}
+		native, err := nativeBlockBytes(next.Block.Type, next.Block.Cbor)
+		if err != nil {
+			return nil, err
+		}
 		var acb sync.AnyChainBlock
 		acbc := sync.AnyChainBlock_Cardano{
 			Cardano: tmpBlock,
 		}
 		acb.Chain = &acbc
-		acb.NativeBytes = next.Block.Cbor
+		acb.NativeBytes = native
 		resp = &sync.FollowTipResponse{
 			Action: &sync.FollowTipResponse_Apply{
 				Apply: &acb,

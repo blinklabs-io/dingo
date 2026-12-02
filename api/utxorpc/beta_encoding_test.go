@@ -572,8 +572,9 @@ func TestBetaResponseLimitChargesOriginalCbor(t *testing.T) {
 	t.Run("FetchBlock", func(t *testing.T) {
 		t.Parallel()
 		env := newBetaTestEnv(t)
+		// Two bytes per block for the [era, block] envelope.
 		env.h.U.config.MaxResponseBytes = int64(
-			len(env.blocks[0].Cbor) + len(env.blocks[1].Cbor),
+			len(env.blocks[0].Cbor) + len(env.blocks[1].Cbor) + 4,
 		)
 		alpha, err := syncconnect.NewSyncServiceClient(
 			env.h.Client, env.url, connect.WithGRPC(),

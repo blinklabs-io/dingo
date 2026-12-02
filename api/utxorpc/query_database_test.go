@@ -482,6 +482,19 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Len(t, rd.Msg.GetValues(), 1)
+	// A field mask selects fields of each datum, and keeps the ledger tip.
+	masked, err := cli.ReadData(ctx, connect.NewRequest(
+		&query.ReadDataRequest{
+			Keys:      [][]byte{hash.Bytes()},
+			FieldMask: maskOf("key"),
+		},
+	))
+	require.NoError(t, err)
+	require.Len(t, masked.Msg.GetValues(), 1)
+	require.Equal(t, hash.Bytes(), masked.Msg.GetValues()[0].GetKey())
+	require.Empty(t, masked.Msg.GetValues()[0].GetNativeBytes())
+	require.Nil(t, masked.Msg.GetValues()[0].GetCardano())
+	require.NotNil(t, masked.Msg.GetLedgerTip())
 	_, err = cli.ReadData(ctx, connect.NewRequest(
 		&query.ReadDataRequest{Keys: [][]byte{bytes.Repeat([]byte{0x77}, 32)}},
 	))
