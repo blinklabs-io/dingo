@@ -10758,6 +10758,13 @@ A withdrawal is `coin`, so `withdrawals_sum` must total a value in the
 so `reserves_sum` and `treasury_sum` are accumulated as signed unbounded values
 and are rendered with their sign.
 
+The account route reports `rewards_sum` as `withdrawals_sum` plus
+`withdrawable_amount`. A reward balance changes only by credits and
+withdrawals, and an account cannot deregister while it holds a balance, so
+every credit is either withdrawn or still held. MIR credits land in the same
+balance and are counted, as Blockfrost's `rewards_sum` counts instant rewards
+alongside reporting them again in `reserves_sum` and `treasury_sum`.
+
 ### `GetStakeRegistrationsByCredential`
 
 Stake registration certificate reconstruction uses the full stake credential
