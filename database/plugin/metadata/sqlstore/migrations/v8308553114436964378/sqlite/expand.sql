@@ -6,7 +6,7 @@
 CREATE TABLE IF NOT EXISTS `utxo_spend` (
     `utxo_id` integer PRIMARY KEY,
     `spender_tx_id` integer,
-    `slot` integer NOT NULL,
+    `slot` integer,
     CONSTRAINT `fk_utxo_spend_utxo` FOREIGN KEY (`utxo_id`)
         REFERENCES `utxo`(`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_utxo_spend_spender` FOREIGN KEY (`spender_tx_id`)

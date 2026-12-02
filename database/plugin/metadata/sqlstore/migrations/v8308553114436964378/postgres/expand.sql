@@ -4,7 +4,7 @@
 CREATE TABLE IF NOT EXISTS "utxo_spend" (
     "utxo_id" BIGINT PRIMARY KEY,
     "spender_tx_id" BIGINT,
-    "slot" BIGINT NOT NULL,
+    "slot" BIGINT,
     CONSTRAINT "fk_utxo_spend_utxo" FOREIGN KEY ("utxo_id")
         REFERENCES "utxo"("id") ON DELETE CASCADE,
     CONSTRAINT "fk_utxo_spend_spender" FOREIGN KEY ("spender_tx_id")

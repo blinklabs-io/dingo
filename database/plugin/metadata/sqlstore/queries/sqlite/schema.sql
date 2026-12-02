@@ -454,7 +454,7 @@ CREATE TABLE utxo (
 CREATE TABLE utxo_spend (
     utxo_id INTEGER PRIMARY KEY,
     spender_tx_id INTEGER,
-    slot INTEGER NOT NULL,
+    slot INTEGER,
     FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE,
     FOREIGN KEY (spender_tx_id) REFERENCES "transaction"(id)
 );

@@ -303,7 +303,7 @@ func (s *Store) SetUtxoDeletedAtSlot(
 				}}); err != nil {
 					return err
 				}
-			case !target.spenderTxID.Valid && target.slot == slotValue:
+			case !target.spenderTxID.Valid && target.slot.Valid && target.slot.Int64 == slotValue:
 				// An earlier write spent the output at this slot without
 				// naming the spender.
 				if _, err := db.ExecContext(ctx, s.dialect.Rebind(
@@ -1293,13 +1293,13 @@ func queryUtxoStakeRefs(
 			for rows.Next() {
 				var txID []byte
 				var outputIdx sql.NullInt64
-				var deletedSlot sql.NullInt64
+				var spendID sql.NullInt64
 				var tag int64
 				var key []byte
 				if err := rows.Scan(
 					&txID,
 					&outputIdx,
-					&deletedSlot,
+					&spendID,
 					&tag,
 					&key,
 				); err != nil {
@@ -1308,8 +1308,7 @@ func queryUtxoStakeRefs(
 				if len(key) == 0 || !outputIdx.Valid {
 					continue
 				}
-				// slot is NOT NULL, so a non-NULL slot is a spend row.
-				if liveOnly && deletedSlot.Valid {
+				if liveOnly && spendID.Valid {
 					continue
 				}
 				outs, ok := wanted[string(txID)]
@@ -1470,14 +1469,14 @@ func queryUtxoDeletionRows(
 				var rowID int64
 				var txID []byte
 				var outputIdx sql.NullInt64
-				var deletedSlot sql.NullInt64
+				var spendID sql.NullInt64
 				var credentialTag int64
 				var stakingKey []byte
 				if err := rows.Scan(
 					&rowID,
 					&txID,
 					&outputIdx,
-					&deletedSlot,
+					&spendID,
 					&credentialTag,
 					&stakingKey,
 				); err != nil {
@@ -1487,8 +1486,7 @@ func queryUtxoDeletionRows(
 					outputIdx.Int64 > math.MaxUint32 {
 					continue
 				}
-				// slot is NOT NULL, so a non-NULL slot is a spend row.
-				if deletedSlot.Valid {
+				if spendID.Valid {
 					continue
 				}
 				outputs, ok := wanted[string(txID)]
@@ -1660,13 +1658,13 @@ func scanUtxoRow(row *sql.Row) (utxoRow, error) {
 // 999-parameter configuration and its 500-term compound-select limit.
 const utxoRefsMaxPerQuery = 200
 
-// utxosByExactRefs returns the utxo rows, spent or live, for exactly the
-// distinct (tx_id, output_idx) references in refs. A reference with no row is
-// absent; the spend slot is left for the caller to filter in Go, so a
-// predicate on it cannot steer the planner off the output index.
+// utxosByExactRefs looks up the distinct (tx_id, output_idx) references
+// and applies any additional predicate to the matched rows.
 func (s *Store) utxosByExactRefs(
 	txn types.Txn,
 	refs []models.UtxoId,
+	filter string,
+	filterArgs ...any,
 ) ([]models.Utxo, error) {
 	refs = dedupeUtxoIDs(refs)
 	ret := []models.Utxo{}
@@ -1674,6 +1672,10 @@ func (s *Store) utxosByExactRefs(
 		end := min(start+utxoRefsMaxPerQuery, len(refs))
 		batch := refs[start:end]
 		predicate, args := s.utxoSQL().exactRefs(batch)
+		if filter != "" {
+			predicate += " AND " + filter
+			args = append(args, filterArgs...)
+		}
 		utxos, err := s.queryUtxosWithAssets(txn, predicate, args, "")
 		if err != nil {
 			return nil, err
@@ -1691,18 +1693,7 @@ func (s *Store) GetUtxosByRefs(
 	refs []models.UtxoId,
 	txn types.Txn,
 ) ([]models.Utxo, error) {
-	utxos, err := s.utxosByExactRefs(txn, refs)
-	if err != nil {
-		return nil, err
-	}
-	ret := make([]models.Utxo, 0, len(utxos))
-	for _, u := range utxos {
-		if u.DeletedSlot != 0 {
-			continue
-		}
-		ret = append(ret, u)
-	}
-	return ret, nil
+	return s.utxosByExactRefs(txn, refs, liveJoined)
 }
 
 // GetUtxosByRefsAsOf retrieves the UTxOs matching refs as they stood at
@@ -1716,27 +1707,15 @@ func (s *Store) GetUtxosByRefsAsOf(
 	atSlot uint64,
 	txn types.Txn,
 ) ([]models.Utxo, error) {
-	// Slots are stored as signed SQLite INTEGERs. atSlot is compared in Go
-	// below rather than bound to SQL, so reject an out-of-domain value here
-	// instead of silently matching every live row against it.
-	if _, err := checkedInt64(atSlot); err != nil {
-		return nil, err
-	}
-	utxos, err := s.utxosByExactRefs(txn, refs)
+	slot, err := checkedInt64(atSlot)
 	if err != nil {
 		return nil, err
 	}
-	ret := make([]models.Utxo, 0, len(utxos))
-	for _, u := range utxos {
-		if u.AddedSlot > atSlot {
-			continue
-		}
-		if u.DeletedSlot != 0 && u.DeletedSlot <= atSlot {
-			continue
-		}
-		ret = append(ret, u)
-	}
-	return ret, nil
+	// The exact-ref projection treats a missing legacy creation slot as zero.
+	return s.utxosByExactRefs(
+		txn, refs, "COALESCE(utxo.added_slot, 0) <= ? AND "+liveAtSlotJoined,
+		slot, slot,
+	)
 }
 
 // dedupeUtxoIDs returns ids with duplicate (Hash, Idx) pairs removed,
@@ -2385,7 +2364,7 @@ func (s *Store) GetUtxosWithHistory(
 	case models.UtxoHistoryStatusUnspent:
 		predicate += " AND " + liveJoined
 	case models.UtxoHistoryStatusSpent:
-		predicate += " AND s.utxo_id IS NOT NULL"
+		predicate += " AND s.slot IS NOT NULL"
 	}
 	if query.FilterByAsset {
 		if len(query.AssetPolicyID) == 0 {

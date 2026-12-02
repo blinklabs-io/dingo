@@ -392,9 +392,9 @@ func historicalRewardsBatch(
 // liveAtSlotClosure is liveAtSlot with each spend's effective slot: the slot
 // of the Leios transaction context its spender belongs to, else the slot it
 // was recorded at. It takes the same one argument.
-const liveAtSlotClosure = utxoLiveHead + "utxo.id AND COALESCE(" +
+const liveAtSlotClosure = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR COALESCE(" +
 	"(SELECT lc.slot FROM leios_transaction_context lc " +
-	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?)"
+	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?))"
 
 const historicalRewardEffectiveSlot = "COALESCE(lc.slot, d.added_slot)"
 

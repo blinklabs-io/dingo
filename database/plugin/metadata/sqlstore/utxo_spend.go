@@ -123,7 +123,7 @@ func (s *Store) spendUtxos(
 				(!target.spenderTxID.Valid ||
 					target.spenderTxID.Int64 != spenderTxID) {
 				return nil, nil, fmt.Errorf(
-					"%w: %x:%d (already spent by tx_id=%v at slot=%d, this_tx_id=%d)",
+					"%w: %x:%d (already unavailable: spender_tx_id=%v, slot=%v, this_tx_id=%d)",
 					types.ErrUtxoConflict,
 					ref.Hash,
 					ref.Idx,
@@ -161,7 +161,7 @@ type utxoSpendTarget struct {
 	amount        sql.NullString
 	spent         bool
 	spenderTxID   sql.NullInt64
-	slot          int64
+	slot          sql.NullInt64
 	paymentKey    []byte
 	paymentScript sql.NullBool
 }
@@ -189,12 +189,12 @@ func (s *Store) lookupUtxoSpendTargets(
 					txID      []byte
 					outputIdx sql.NullInt64
 					target    utxoSpendTarget
-					slot      sql.NullInt64
+					spendID   sql.NullInt64
 				)
 				if err := rows.Scan(
 					&txID, &outputIdx, &target.id, &target.credentialTag,
 					&target.stakingKey, &target.amount,
-					&target.spenderTxID, &slot,
+					&target.spenderTxID, &spendID, &target.slot,
 					&target.paymentKey, &target.paymentScript,
 				); err != nil {
 					return err
@@ -207,8 +207,7 @@ func (s *Store) lookupUtxoSpendTargets(
 				if _, ok := wanted[string(txID)][index]; !ok {
 					continue
 				}
-				target.spent = slot.Valid
-				target.slot = slot.Int64
+				target.spent = spendID.Valid
 				targets[utxoIdentityKey(txID, index)] = target
 			}
 			return rows.Err()

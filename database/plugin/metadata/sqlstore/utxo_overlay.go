@@ -84,10 +84,10 @@ type overlayInput struct {
 	tag        int64
 	stakingKey []byte
 	amount     sql.NullString
-	// spent reports a spend row, which a spend at slot 0 with no recorded
-	// spender also has; deletedSlot is that row's slot.
+	// spent reports a spend row. Its slot can be zero or, for a migrated
+	// output of unknown availability, NULL.
 	spent       bool
-	deletedSlot uint64
+	deletedSlot sql.NullInt64
 	// spentBy is the consuming hash, set only by this batch's own spends;
 	// spentByID is the consuming transaction's row id, from the row or the
 	// batch.
@@ -203,7 +203,7 @@ func overlayPrefetchQuery(keys int) string {
 	values := strings.TrimSuffix(strings.Repeat("(?, ?), ", keys), ", ")
 	return `-- name: BatchOverlayPrefetchInputs :many
 SELECT u.id, t.hash, u.output_idx, u.credential_tag,
-       u.staking_key, u.amount, s.slot, s.spender_tx_id
+       u.staking_key, u.amount, s.utxo_id, s.slot, s.spender_tx_id
 FROM (VALUES ` + values + `) AS k
 CROSS JOIN "transaction" AS t ON t.hash = k.column1
 CROSS JOIN utxo AS u ON u.tx_id = t.id AND u.output_idx = k.column2
@@ -254,23 +254,18 @@ func scanOverlayInputs(rows *sql.Rows, overlay *utxoOverlay) error {
 	defer rows.Close()
 	for rows.Next() {
 		var (
-			in          overlayInput
-			txID        []byte
-			outputIdx   int64
-			deletedSlot sql.NullInt64
+			in        overlayInput
+			txID      []byte
+			outputIdx int64
+			spendID   sql.NullInt64
 		)
 		if err := rows.Scan(
 			&in.id, &txID, &outputIdx, &in.tag, &in.stakingKey,
-			&in.amount, &deletedSlot, &in.spentByID,
+			&in.amount, &spendID, &in.deletedSlot, &in.spentByID,
 		); err != nil {
 			return err
 		}
-		// slot is NOT NULL, so a non-NULL slot is the presence of the
-		// spend row the LEFT JOIN found.
-		if deletedSlot.Valid {
-			in.spent = true
-			in.deletedSlot = uint64(deletedSlot.Int64)
-		}
+		in.spent = spendID.Valid
 		key := newOverlayKey(txID, uint32(outputIdx))
 		delete(overlay.absent, key)
 		overlay.inputs[key] = &in
@@ -380,6 +375,10 @@ func (o *utxoOverlay) consume(
 	hash []byte,
 	txID int64,
 ) (spent, skipped []stakeCredentialDelta, err error) {
+	slotValue, err := checkedInt64(slot)
+	if err != nil {
+		return nil, nil, err
+	}
 	o.mutations++
 	for _, input := range inputs {
 		key := newOverlayKey(input.Hash, input.Idx)
@@ -393,7 +392,8 @@ func (o *utxoOverlay) consume(
 					continue
 				}
 				return nil, nil, overlayConflict(
-					input, out.spentByID, out.spentSlot, txID,
+					input, out.spentByID,
+					sql.NullInt64{Int64: int64(out.spentSlot), Valid: true}, txID,
 				)
 			}
 			out.spentBy = append([]byte(nil), hash...)
@@ -443,7 +443,7 @@ func (o *utxoOverlay) consume(
 			)
 		}
 		in.spent = true
-		in.deletedSlot = slot
+		in.deletedSlot = sql.NullInt64{Int64: slotValue, Valid: true}
 		in.spentBy = append([]byte(nil), hash...)
 		in.spentByID = sql.NullInt64{Int64: txID, Valid: true}
 		o.stats.PrebatchSpent++
@@ -479,11 +479,11 @@ func appendStakeTouch(
 func overlayConflict(
 	input models.UtxoId,
 	spentBy int64,
-	deletedSlot uint64,
+	deletedSlot sql.NullInt64,
 	txID int64,
 ) error {
 	return fmt.Errorf(
-		"%w: %x:%d (already spent by tx_id=%d at slot=%d, this_tx_id=%d)",
+		"%w: %x:%d (already unavailable: spender_tx_id=%d, slot=%v, this_tx_id=%d)",
 		types.ErrUtxoConflict,
 		input.Hash,
 		input.Idx,

@@ -82,10 +82,19 @@ VALUES (10, 1, '1'), (11, 1, '2'), (12, 1, '3'), (15, 1, '4')`,
 	}
 	require.NoError(t, runner.Run(ctx))
 
+	var liveIDs string
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT group_concat(id, ',') FROM (
+    SELECT u.id FROM utxo u
+    WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
+    ORDER BY u.id
+)`).Scan(&liveIDs))
+	require.Equal(t, "11,13", liveIDs, "legacy unknown outputs stay out of live queries")
+
 	type spend struct {
 		utxoID  int64
 		spender sql.NullInt64
-		slot    int64
+		slot    sql.NullInt64
 	}
 	rows, err := db.QueryContext(ctx,
 		`SELECT utxo_id, spender_tx_id, slot FROM utxo_spend ORDER BY utxo_id`)
@@ -100,8 +109,11 @@ VALUES (10, 1, '1'), (11, 1, '2'), (12, 1, '3'), (15, 1, '4')`,
 	require.NoError(t, rows.Err())
 	two := sql.NullInt64{Int64: 2, Valid: true}
 	require.Equal(t, []spend{
-		{10, two, 40}, {12, two, 41}, {14, two, 42},
-		{16, sql.NullInt64{}, 43},
+		{10, two, sql.NullInt64{Int64: 40, Valid: true}},
+		{12, two, sql.NullInt64{Int64: 41, Valid: true}},
+		{14, two, sql.NullInt64{Int64: 42, Valid: true}},
+		{15, sql.NullInt64{}, sql.NullInt64{}},
+		{16, sql.NullInt64{}, sql.NullInt64{Int64: 43, Valid: true}},
 	}, got)
 
 	var columns, indexes string

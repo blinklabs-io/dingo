@@ -38,7 +38,8 @@ import (
 // A spend is a row of utxo_spend keyed by the spent output, not a column of
 // the output. An output with no spend row is live. Every statement that reads
 // spend state composes these fragments, so the meaning of "live" and "spent"
-// is stated once.
+// is stated once. A migrated row with a NULL slot preserves legacy unknown
+// availability and is excluded from live and as-of reads.
 const (
 	utxoLiveHead = "NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = "
 
@@ -50,8 +51,8 @@ const (
 	// readable beside the output; s.utxo_id IS NULL selects the live ones.
 	utxoSpendJoin = " LEFT JOIN utxo_spend s ON s.utxo_id = utxo.id"
 
-	// utxoSpentJoin is the inner join of the spent outputs.
-	utxoSpentJoin = " JOIN utxo_spend s ON s.utxo_id = utxo.id"
+	// utxoSpentJoin is the inner join of outputs with a recorded spend slot.
+	utxoSpentJoin = " JOIN utxo_spend s ON s.utxo_id = utxo.id AND s.slot IS NOT NULL"
 )
 
 // Statements that already join utxo_spend as s (utxoSpendJoin) test liveness
@@ -62,9 +63,8 @@ const (
 )
 
 // liveAtSlot tests that an output of the table utxo was not yet spent as of a
-// slot: no spend row at or before the slot, which takes one bound argument. A
-// spend after the slot, or none, is live.
-const liveAtSlot = utxoLiveHead + "utxo.id AND s.slot <= ?)"
+// slot. An unknown deletion slot cannot establish that the output was live.
+const liveAtSlot = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR s.slot <= ?))"
 
 // liveUtxoOf is liveUtxo over the output id column idColumn, for a statement
 // that aliases the output table or reads the id from a child row such as
@@ -139,7 +139,7 @@ func newUtxoSQL(sqlite bool) *utxoSQL {
 		spendScriptHash:   spendScriptHashHead + refEq,
 		countByRef:        countUtxoByRefHead + refEq,
 		hydrate:           hydrateUtxoHead + refEq,
-		clearStaleSpend:   clearStaleUtxoSpendHead + refEq + ")",
+		clearStaleSpend:   clearStaleUtxoSpendHead + refEq + ") AND slot IS NOT NULL",
 		insertIgnore:      insertUtxoIgnoreConflictStatement,
 		historyTxFilter:   " AND utxo.tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?)",
 	}
@@ -432,17 +432,17 @@ func joinN(n int, sep, item string) string {
 func utxoSpendLookupQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoSpendLookup :many\n" +
 		"SELECT t.hash, u.output_idx, u.id, u.credential_tag, u.staking_key, " +
-		"u.amount, s.spender_tx_id, s.slot, u.payment_key, u.payment_script" +
+		"u.amount, s.spender_tx_id, s.utxo_id, s.slot, u.payment_key, u.payment_script" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
 // utxoStakeRefsByTxIDQuery is the lookup of the stake credentials of every
 // output of the transactions named by n hashes. It carries no liveness
 // predicate, which would let the planner drive the lookup from the spend
-// table; the caller filters in Go on the spend slot, NULL for a live output.
+// table; the caller checks for a spend row in Go.
 func utxoStakeRefsByTxIDQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoStakeRefsByTxIDs :many\n" +
-		"SELECT t.hash, u.output_idx, s.slot, u.credential_tag, " +
+		"SELECT t.hash, u.output_idx, s.utxo_id, u.credential_tag, " +
 		"u.staking_key" + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
@@ -455,7 +455,7 @@ func utxoDeletionRowsQuery(n int, lockRows, sqlite bool) string {
 		name = "LockUtxoRowsByTxIDs"
 	}
 	query := "-- name: " + name + " :many\n" +
-		"SELECT u.id, t.hash, u.output_idx, s.slot, " +
+		"SELECT u.id, t.hash, u.output_idx, s.utxo_id, " +
 		"u.credential_tag, u.staking_key" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 	if lockRows {

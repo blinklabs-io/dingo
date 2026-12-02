@@ -37,9 +37,10 @@ const utxoSpendRowsColumns = "id, tx_id, output_idx, " +
 	"created_block_index, cbor_offset"
 
 // utxoSpendRowsBackfill moves the spent state of utxo into utxo_spend, in
-// utxo id ranges. A row with a deleted_slot is spent: its spend row takes the
-// slot and the spender, which an output spent without a recorded spender
-// leaves NULL. The cursor is the last utxo id covered.
+// utxo id ranges. The spend row for a positive deleted_slot keeps the slot
+// and any recorded spender. A NULL deleted_slot keeps an unavailable row with
+// no spend slot, while a zero deleted_slot has no spend row. The cursor is the
+// last utxo id covered.
 //
 // SQLite cannot drop spent_at_tx_id, which a foreign key names, so each range
 // is also copied into utxo_rebuild, and a final batch replaces utxo with it.
@@ -75,7 +76,7 @@ SELECT MAX(id) FROM (
 		result, err := batch.Tx.ExecContext(ctx, batch.Rebind(`
 INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
 SELECT id, spent_at_tx_id, deleted_slot FROM utxo
-WHERE id > ? AND id <= ? AND deleted_slot > 0
+WHERE id > ? AND id <= ? AND (deleted_slot > 0 OR deleted_slot IS NULL)
 ORDER BY id`), lastID, upper.Int64)
 		if err != nil {
 			return BatchResult{}, fmt.Errorf("copy utxo spend rows: %w", err)

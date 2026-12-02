@@ -201,7 +201,7 @@ func accountAssetRows(
 ) error {
 	query := `SELECT i.policy_id AS policy_id, i.name AS name,
 a.amount AS amount,
-CASE WHEN s.utxo_id IS NULL THEN 0 ELSE 1 END AS spent
+CASE WHEN s.slot IS NULL THEN 0 ELSE 1 END AS spent
 FROM utxo u
 JOIN asset_holding a ON a.utxo_id = u.id
 JOIN asset_identity i ON i.id = a.asset_id

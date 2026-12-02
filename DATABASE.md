@@ -298,7 +298,9 @@ user-visible change for anyone reading the metadata database with SQL:
   `transaction(id)` with no `ON DELETE` action, indexed by
   `idx_utxo_spend_spender_tx_id`; it is NULL for an output marked spent without
   a known spender. `slot` is the spend's slot, indexed by `idx_utxo_spend_slot`,
-  which rollback reads as a range. The columns are written once and the rows
+  which rollback reads as a range. A migrated output with an unknown deletion
+  slot keeps a row with a NULL slot and stays out of live and historical
+  liveness reads. The columns are written once and the rows
   are deleted only by a rollback, a prune of the output, or a live re-import of
   the output.
 - `utxo_reference_edge` and `utxo_collateral_edge` are `(utxo_id, tx_id)`, both
@@ -6670,10 +6672,11 @@ output out of `utxo` into `utxo_spend`. The expand phase creates `utxo_spend`
 and, on SQLite, `utxo_rebuild`, the shape `utxo` takes without the spend
 columns. A resumable backfill reads `utxo` in `id` ranges of 50,000 rows and
 commits each range with its cursor (the last `utxo.id`): for every output
-with `deleted_slot > 0` it inserts a `utxo_spend` row whose `utxo_id`,
+with `deleted_slot > 0` or a NULL deletion slot it inserts a `utxo_spend` row whose `utxo_id`,
 `spender_tx_id` and `slot` are the output's `id`, `spent_at_tx_id` and
-`deleted_slot`, in id order, so an output spent without a recorded spender
-keeps a NULL spender, and on SQLite it copies the same range into
+`deleted_slot`, in id order. An output without a recorded spender keeps a
+NULL spender. An output of unknown availability keeps a NULL slot. On
+SQLite the backfill copies the same range into
 `utxo_rebuild`. SQLite cannot drop `spent_at_tx_id`, which a foreign key names,
 so a final batch checks the row counts, carries the `AUTOINCREMENT` high-water
 mark over and replaces `utxo` with `utxo_rebuild` (`DROP TABLE`, then
@@ -8878,7 +8881,7 @@ block produces; a failed batch falls back to per-input `GetUtxo` reads. Refs
 with no matching live UTxO are simply absent from the result; callers must not
 treat a partial result as an error. It de-duplicates the requested references
 and resolves exactly those (tx hash, output index) pairs in batches of up to
-200, then keeps the live rows in Go. Each pair is its own equality lookup, so
+200, then keeps the rows without a spend row. Each pair is its own equality lookup, so
 SQLite stays on `idx_utxo_tx_id_output_idx` for every reference and reads neither the
 other outputs of the same transactions nor their assets; combining a large
 OR-chain of exact pairs can otherwise make the planner abandon the output index.
@@ -8886,11 +8889,12 @@ OR-chain of exact pairs can otherwise make the planner abandon the output index.
 ```sql
 SELECT u.*
 FROM utxo u
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.id IN (
   SELECT id FROM utxo WHERE tx_id = decode($1, 'hex') AND output_idx = $2
   UNION ALL
   SELECT id FROM utxo WHERE tx_id = decode($3, 'hex') AND output_idx = $4
-);
+) AND s.utxo_id IS NULL;
 -- then the assets of the returned rows only
 ```
 
@@ -8902,7 +8906,7 @@ must not hold one read transaction throughout:
 ```sql
 SELECT id, tx_id, output_idx FROM utxo
 WHERE id > ? AND added_slot <= ?
-  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND s.slot <= ?)
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND (s.slot IS NULL OR s.slot <= ?))
 ORDER BY id LIMIT ?
 ```
 
@@ -8925,20 +8929,20 @@ node, and it only corrects rows to what the slot's state already was.
 `GetUtxosByRefs`'s point-pinned sibling, used by the point-pinned
 `GetUTxOByTxIn` n2c query (`ledger.LedgerState.queryShelleyUtxoByTxIn`) when the
 LocalStateQuery session has an acquired point. It uses the same exact-reference
-lookup as `GetUtxosByRefs`, then filters in Go to the as-of-slot bounds: a row
-matches when it was created at-or-before the pinned slot and is either still
-live or was spent strictly after it — `added_slot` and the spend row's `slot`
-already carry exactly that per-row history, so this is a real historical reconstruction rather
-than an approximation:
+lookup as `GetUtxosByRefs` and applies the as-of-slot bounds in SQL. It returns
+outputs created at or before the pinned slot that have no spend row or have a
+recorded spend after that slot. Legacy unknown deletion slots stay excluded.
 
 ```sql
 SELECT u.*
 FROM utxo u
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.id IN (
   SELECT id FROM utxo WHERE tx_id = decode($1, 'hex') AND output_idx = $2
   UNION ALL
   SELECT id FROM utxo WHERE tx_id = decode($3, 'hex') AND output_idx = $4
-);
+) AND COALESCE(u.added_slot, 0) <= $5
+  AND (s.utxo_id IS NULL OR s.slot > $5);
 ```
 
 Spent rows are never deleted by age, so a ref this query does not return was
@@ -8959,7 +8963,7 @@ key of `utxo_spend` refuses a second spend of one output:
 
 ```sql
 -- lookup, per batch of up to 400 distinct transaction hashes
-SELECT u.id, t.hash, u.output_idx, s.slot, u.credential_tag, u.staking_key
+SELECT u.id, t.hash, u.output_idx, s.utxo_id, u.credential_tag, u.staking_key
 FROM "transaction" t
 JOIN utxo u ON u.tx_id = t.id
 LEFT JOIN utxo_spend s ON s.utxo_id = u.id
@@ -9243,8 +9247,7 @@ address bytes, because the pointer payload is not represented in the
 `utxo` table.
 
 Historical Mesh balance uses the exact rendered address stored in
-`utxo_address`, together with `added_slot <= requested_slot` and no spend row
-at or before the requested slot, and aggregates ADA and
+`utxo_address` with the creation and spend slot bounds, and aggregates ADA and
 assets in metadata storage. This avoids materializing a potentially large
 historical UTxO set in the API process.
 
@@ -9298,8 +9301,8 @@ dialect allows once the `LIMIT ?` placeholder is appended.
 `GetUtxosByAddressAsOf` is the point-pinned form, used by `GetUTxOByAddress`
 when the LocalStateQuery session has an acquired point. It shares
 `GetUtxosByAddress`'s chunking and `maxResults` bound but replaces
-the live test with `GetUtxosByRefsAsOf`'s as-of predicate,
-`added_slot <= ?` and no spend row with `slot <= ?`. Its two slot
+the live test with as-of bounds. It keeps rows created by that slot if they
+have no spend row or have a recorded spend after the slot. Its two slot
 parameters are reserved in every chunk's parameter budget alongside the
 `LIMIT` placeholder. The existing `payment_key` and `staking_key` indexes serve
 it; no index is added.

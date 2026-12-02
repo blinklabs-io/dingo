@@ -2312,37 +2312,65 @@ func TestUtxosByExactRefsLoadsOnlyRequestedOutputs(t *testing.T) {
 	store := newMigratedSQLiteStore(t)
 	txID := bytes.Repeat([]byte{0xAB}, 32)
 	otherTx := bytes.Repeat([]byte{0xCD}, 32)
-	insert := func(tx []byte, idx int) {
+	insert := func(tx []byte, idx int, addedSlot any) {
 		_, err := store.writeDB.Exec(
 			"INSERT INTO utxo (tx_id, output_idx, added_slot, "+
 				"amount) VALUES (?, ?, ?, ?)",
-			testutil.TransactionID(t, store.writeDB, tx), idx, 1, "1",
+			testutil.TransactionID(t, store.writeDB, tx), idx, addedSlot, "1",
 		)
 		require.NoError(t, err)
 	}
 	for idx := range 5 {
-		insert(txID, idx)
+		insert(txID, idx, 1)
 	}
-	insert(otherTx, 0)
-	insert(otherTx, 1)
+	insert(otherTx, 0, 1)
+	// The exact-ref reader has always treated an absent creation slot as zero.
+	insert(otherTx, 1, nil)
+	_, err := store.writeDB.Exec(`
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, CASE output_idx WHEN 3 THEN 2 ELSE NULL END
+FROM utxo WHERE tx_id = ? AND output_idx IN (1, 3)`,
+		testutil.TransactionID(t, store.writeDB, txID),
+	)
+	require.NoError(t, err)
 
 	// A cross pair of (tx, idx) combinations: both tx_ids and both indexes
 	// also appear in unrequested rows.
 	refs := []models.UtxoId{
 		{Hash: txID, Idx: 3},
 		{Hash: otherTx, Idx: 1},
+		{Hash: txID, Idx: 1},  // migrated unknown spend slot
 		{Hash: txID, Idx: 3},  // repeated
 		{Hash: txID, Idx: 99}, // no such output
 	}
-	got, err := store.utxosByExactRefs(nil, refs)
+	got, err := store.utxosByExactRefs(nil, refs, "")
 	require.NoError(t, err)
-	require.Len(t, got, 2)
-	found := map[string]bool{}
-	for _, u := range got {
-		found[utxoRefKeyForTest(u.TxId, u.OutputIdx)] = true
+	keys := func(rows []models.Utxo) []string {
+		ret := make([]string, 0, len(rows))
+		for _, u := range rows {
+			ret = append(ret, utxoRefKeyForTest(u.TxId, u.OutputIdx))
+		}
+		return ret
 	}
-	require.True(t, found[utxoRefKeyForTest(txID, 3)])
-	require.True(t, found[utxoRefKeyForTest(otherTx, 1)])
+	liveRef, spentRef := utxoRefKeyForTest(otherTx, 1), utxoRefKeyForTest(txID, 3)
+	require.ElementsMatch(t, []string{
+		liveRef, spentRef, utxoRefKeyForTest(txID, 1),
+	}, keys(got))
+	live, err := store.GetUtxosByRefs(refs, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{liveRef}, keys(live), "unknown outputs stay unavailable")
+	asOf, err := store.GetUtxosByRefsAsOf(refs, 1, nil)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{liveRef, spentRef}, keys(asOf),
+		"the known later spend qualifies and the unknown spend stays unavailable")
+	spent, err := store.GetUtxosWithHistory(&models.UtxoHistoryQuery{
+		MatchAllAddresses: true,
+		Status:            models.UtxoHistoryStatusSpent,
+		TransactionID:     txID,
+	}, nil)
+	require.NoError(t, err)
+	require.Len(t, spent, 1, "unknown spend slots do not appear in spent-only history")
+	require.EqualValues(t, 3, spent[0].OutputIdx)
 }
 
 func utxoRefKeyForTest(hash []byte, idx uint32) string {
@@ -2360,7 +2388,7 @@ func TestUtxosByExactRefsSpansQueryBatches(t *testing.T) {
 	for i := range refs {
 		refs[i] = utxoIDAt(i)
 	}
-	got, err := store.utxosByExactRefs(nil, refs)
+	got, err := store.utxosByExactRefs(nil, refs, "")
 	require.NoError(t, err)
 	require.Len(t, got, n)
 }

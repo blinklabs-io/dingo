@@ -597,5 +597,5 @@ type UtxoAddress struct {
 type UtxoSpend struct {
 	UtxoID      int64
 	SpenderTxID sql.NullInt64
-	Slot        int64
+	Slot        sql.NullInt64
 }

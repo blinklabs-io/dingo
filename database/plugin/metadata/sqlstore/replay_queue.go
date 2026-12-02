@@ -628,7 +628,7 @@ func (s *Store) writeQueuedSpends(
 					continue
 				}
 				return fmt.Errorf(
-					"%w: %x:%d (already spent by tx_id=%v at slot=%d, this_tx_id=%d)",
+					"%w: %x:%d (already unavailable: spender_tx_id=%v, slot=%v, this_tx_id=%d)",
 					types.ErrUtxoConflict,
 					spend.ref.Hash,
 					spend.ref.Idx,
