@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -84,4 +85,81 @@ SELECT ?, id, 1700, 476468, 0, ? FROM "transaction" WHERE hash = ?`,
 	require.Equal(t, want, got[0].RedeemerDataHash)
 	require.Equal(t, want, got[0].DatumHash,
 		"datum_hash is the redeemer data hash, never null")
+}
+
+// A spend redeemer whose spent output carries its own datum hash still
+// reports the redeemer data hash as datum_hash, as Blockfrost does: the
+// spent output's datum is a different value and must not leak into it.
+func TestNodeAdapterTransactionRedeemersSpendDatumHashIsRedeemerDataHash(
+	t *testing.T,
+) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	adapter.slotTime = testSlotTime
+	scriptAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeScriptNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0xc2}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	// depositTestConwayTx spends output 0 of this transaction.
+	spentTxHash := lcommon.Blake2b256{0x02}
+	seedAddressOutput(
+		t, raw, db, scriptAddr, spentTxHash.Bytes(), 50, 2_000_000, nil, nil,
+	)
+	outputDatumHash := bytes.Repeat([]byte{0xd7}, 32)
+	spentOutput, err := cbor.Encode(map[uint]any{
+		0: scriptAddr,
+		1: uint64(2_000_000),
+		2: []any{0, outputDatumHash},
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
+		return db.Blob().SetUtxo(txn.Blob(), spentTxHash.Bytes(), 0, spentOutput)
+	}))
+
+	tx := depositTestConwayTx(1, nil)
+	block, err := mockfixtures.NewBlockBuilder(
+		gledger.GetEraById(uint8(conway.EraIdConway)),
+	).
+		WithBlockNumber(1).
+		WithSlot(100).
+		WithTransactions(tx).
+		Build()
+	require.NoError(t, err)
+	hash := indexDepositTestBlock(t, adapter, db, raw, block, conway.EraIdConway)
+	_, err = raw.Exec(
+		`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 100 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+		hash, spentTxHash.Bytes(),
+	)
+	require.NoError(t, err)
+	pparams := mockledger.NewMockConwayProtocolParams()
+	ppCbor, err := cbor.Encode(&pparams)
+	require.NoError(t, err)
+	require.NoError(t, db.SetPParams(
+		ppCbor, block.SlotNumber(), 1, conway.EraIdConway, nil,
+	))
+	redeemerData := []byte{0x18, 0x2b}
+	_, err = raw.Exec(`
+INSERT INTO redeemer (
+    data, transaction_id, ex_units_memory, ex_units_cpu, "index", tag
+)
+SELECT ?, id, 1700, 476468, 0, ? FROM "transaction" WHERE hash = ?`,
+		redeemerData, uint8(lcommon.RedeemerTagSpend), hash,
+	)
+	require.NoError(t, err)
+
+	got, err := adapter.TransactionRedeemers(context.Background(), hash)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "spend", got[0].Purpose)
+	require.Equal(t,
+		hex.EncodeToString(bytes.Repeat([]byte{0xc2}, lcommon.AddressHashSize)),
+		got[0].ScriptHash, "the spent output was resolved")
+	dataHash := lcommon.Blake2b256Hash(redeemerData)
+	want := hex.EncodeToString(dataHash.Bytes())
+	require.Equal(t, want, got[0].RedeemerDataHash)
+	require.Equal(t, want, got[0].DatumHash,
+		"datum_hash is the redeemer data hash, not the spent output's")
 }
