@@ -1056,3 +1056,26 @@ func TestRecoverRollbackIntentDiscardsAnUnreadableRecord(t *testing.T) {
 	require.Equal(t, f.tip, durable)
 	require.Zero(t, rolledBackBlockBodies(t, f.db))
 }
+
+// Recovering a pending intent rewinds the primary chain, so it must advance the
+// rollback generation first: a blockfetch batch requested against the
+// pre-recovery tip would otherwise still count as current.
+func TestRecoverRollbackIntentAdvancesRollbackGeneration(t *testing.T) {
+	t.Parallel()
+	f := newChainsyncRollbackFixture(t)
+	ls := f.ls
+	ctx := t.Context()
+	block, err := database.BlockByPoint(ctx, ls.db, f.currentTip.Point)
+	require.NoError(t, err)
+	require.NoError(t, persistRollbackIntent(
+		ls.db, f.ancestorTip.Point, []models.Block{block}, nil,
+	))
+	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
+	require.True(t, ls.blockfetchBatchStillCurrent())
+
+	require.NoError(t, ls.recoverRollbackIntent(ctx))
+	require.False(
+		t, ls.blockfetchBatchStillCurrent(),
+		"a batch requested before the recovery rewind must be stale",
+	)
+}

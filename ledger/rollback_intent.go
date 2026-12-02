@@ -593,6 +593,14 @@ func (ls *LedgerState) recoverRollbackIntentLocked(
 		// The serving paths may still hold chainsyncMutex. Enqueue the
 		// recovered primary-chain rewind on its sequencer and drain it
 		// with their other chain updates after the outer lock is released.
+		//
+		// Bump the rollback generation before the chain changes, as the
+		// peer rollback path does, so a blockfetch batch requested against
+		// the pre-recovery tip is discarded rather than offered to the
+		// rewound chain and counted as non-extending rejections. The bump
+		// is atomic and is not undone on failure: the rewind may already
+		// have changed the chain, and discarding one batch is harmless.
+		ls.chainRollbackGeneration.Add(1)
 		var err error
 		if pubs == nil {
 			err = ls.config.ChainManager.RewindPrimaryChainToPoint(ctx, point)
