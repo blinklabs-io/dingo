@@ -777,10 +777,10 @@ sequence and full block hash when known. Window membership selects the actual
 destination observation; sends before adoption and signed reverse ordering stay
 visible. Unknown pairs remain unbounded samples and uncertain window members
 remain optional in IO CDF centile bounds. For a population of size `N` and
-fraction `p`, the selected zero-based index is `min(floor(N*p), N-1)`, matching
-the IO analysis. Raw per-item timings remain attached, including retries and
-failed transport phases. These relative timings do not replace
-slot-start-to-first-notice or slot-start-to-first-fetch metrics.
+locli binary64 fraction `p`, the selected zero-based index is
+`min(floor(N*p), N-1)`, matching the IO analysis. Raw per-item timings remain
+attached, including retries and failed transport phases. These relative timings
+do not replace slot-start-to-first-notice or slot-start-to-first-fetch metrics.
 
 During an explicitly managed restart or restore, a refused or absent owned
 endpoint remains a recorded read attempt with its original error, sequence and

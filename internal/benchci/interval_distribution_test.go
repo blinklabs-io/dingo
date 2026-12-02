@@ -191,4 +191,32 @@ func TestWindowIntervalQuantileUsesIOCentileIndex(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 20, *got.LowerNS)
 	require.EqualValues(t, 20, *got.UpperNS)
+
+	samples := make([]WindowIntervalSample, 90)
+	for i := range samples {
+		lower, upper := int64(i), int64(i)
+		samples[i] = WindowIntervalSample{
+			Item: fmt.Sprintf("sample-%d", i), Membership: "inside",
+			LowerNS: &lower, UpperNS: &upper,
+		}
+	}
+	got, err = BoundWindowIntervalQuantile(samples, 7, 10)
+	require.NoError(t, err)
+	require.EqualValues(t, 62, *got.LowerNS)
+	require.EqualValues(t, 62, *got.UpperNS)
+
+	ten, twenty := int64(10), int64(20)
+	got, err = BoundWindowIntervalQuantile(
+		[]WindowIntervalSample{
+			{Item: "a", Membership: "inside", LowerNS: &ten, UpperNS: &ten},
+			{Item: "b", Membership: "inside", LowerNS: &ten, UpperNS: &ten},
+			{Item: "c", Membership: "inside", LowerNS: &twenty, UpperNS: &twenty},
+			{Item: "d", Membership: "inside", LowerNS: &twenty, UpperNS: &twenty},
+		},
+		1,
+		2,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, *got.LowerNS)
+	require.EqualValues(t, 20, *got.UpperNS)
 }

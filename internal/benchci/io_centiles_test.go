@@ -73,6 +73,8 @@ func TestIOCentileRankUsesZeroBasedIndexWithoutOverflow(t *testing.T) {
 	require.EqualValues(t, 1, ioCentileRank(2, 0, 1))
 	require.EqualValues(t, 2, ioCentileRank(2, 1, 2))
 	require.EqualValues(t, 2, ioCentileRank(2, 1, 1))
+	// locli's binary64 0.7 times 90 lies just below 63.
+	require.EqualValues(t, 63, ioCentileRank(90, 7, 10))
 	require.Equal(t, uint64(math.MaxUint64), ioCentileRank(
 		math.MaxUint64,
 		math.MaxUint64-1,

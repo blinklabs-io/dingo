@@ -16,7 +16,7 @@
 
 package benchci
 
-import "math/bits"
+import "math"
 
 type centileFraction struct {
 	Numerator   uint64
@@ -72,11 +72,21 @@ func ioAdoptionCentiles() [8]centileFraction {
 	}
 }
 
-// ioCentileRank converts locli's zero-based min(floor(N*p), N-1) index to the
-// one-based rank used by the bounded reducers. Callers validate a nonempty
-// population and 0 <= numerator <= denominator before calling it.
+// ioCentileRank converts locli's binary64 zero-based
+// min(floor(N*p), N-1) index to the one-based rank used by the bounded
+// reducers. Callers validate a nonempty population and
+// 0 <= numerator <= denominator before calling it.
 func ioCentileRank(population, numerator, denominator uint64) uint64 {
-	hi, lo := bits.Mul64(population, numerator)
-	index, _ := bits.Div64(hi, lo, denominator)
-	return min(index, population-1) + 1
+	if numerator == 0 {
+		return 1
+	}
+	if numerator == denominator {
+		return population
+	}
+	centile := float64(numerator) / float64(denominator)
+	index := math.Floor(float64(population) * centile)
+	if index >= float64(population-1) {
+		return population
+	}
+	return uint64(index) + 1
 }
