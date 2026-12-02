@@ -119,7 +119,8 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 ) {
 	t.Parallel()
 	p := liveDevnetBenchmark{TransactionCount: 3}
-	fee, outcomes, err := p.valueWorkloadParameters()
+	names := []string{"dingo", "reference"}
+	fee, outcomes, err := p.valueWorkloadParameters(names)
 	require.NoError(t, err)
 	require.EqualValues(t, 2000000, fee)
 	require.Equal(
@@ -132,7 +133,7 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 		"dingo":     {Outstanding: 3},
 		"reference": {Rejected: 3},
 	}
-	fee, outcomes, err = p.valueWorkloadParameters()
+	fee, outcomes, err = p.valueWorkloadParameters(names)
 	require.NoError(t, err)
 	require.Zero(t, fee)
 	require.EqualValues(t, 3, outcomes["reference"].Rejected)
@@ -145,7 +146,7 @@ func TestLiveValueWorkloadPreservesExplicitFeeAndExactPerNodeOutcomes(
 		{"dingo": {Outstanding: 3}, "reference": {Rejected: ^uint64(0), Outstanding: 4}},
 	} {
 		p.ExpectedOutcomes = bad
-		_, _, err = p.valueWorkloadParameters()
+		_, _, err = p.valueWorkloadParameters(names)
 		require.Error(t, err)
 	}
 }
@@ -173,17 +174,18 @@ func TestLiveDingoObservationBaselineRequiresIndependentConfirmedOutcomes(
 ) {
 	t.Parallel()
 	p := liveDevnetBenchmark{TransactionCount: 3}
-	_, outcomes, err := p.valueWorkloadParameters()
+	names := []string{"dingo", "reference"}
+	_, outcomes, err := p.valueWorkloadParameters(names)
 	require.NoError(t, err)
-	enabled, err := p.dingoNativeObservation(outcomes)
+	enabled, err := p.dingoNativeObservation(outcomes, names)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	p.DingoNativeObservation = new(bool(true))
-	enabled, err = p.dingoNativeObservation(outcomes)
+	enabled, err = p.dingoNativeObservation(outcomes, names)
 	require.NoError(t, err)
 	require.True(t, enabled)
 	p.DingoNativeObservation = new(bool(false))
-	enabled, err = p.dingoNativeObservation(outcomes)
+	enabled, err = p.dingoNativeObservation(outcomes, names)
 	require.NoError(t, err)
 	require.False(t, enabled)
 	for _, bad := range []map[string]devnet.OutcomeExpectation{
@@ -192,31 +194,240 @@ func TestLiveDingoObservationBaselineRequiresIndependentConfirmedOutcomes(
 		{"dingo": {Confirmed: 3, ConfirmedValid: 3}, "reference": {Confirmed: 2, ConfirmedValid: 2, Outstanding: 1}},
 		{"dingo": {Confirmed: 3, ConfirmedValid: 2}, "reference": {Confirmed: 3, ConfirmedValid: 3}},
 	} {
-		_, err = p.dingoNativeObservation(bad)
+		_, err = p.dingoNativeObservation(bad, names)
 		require.Error(t, err)
 	}
 	p.Actions = []devnet.NetworkAction{
 		{ID: "restart", Kind: "restart", Node: "dingo"},
 	}
-	_, err = p.dingoNativeObservation(outcomes)
+	_, err = p.dingoNativeObservation(outcomes, names)
 	require.Error(t, err)
 }
 
 func TestLivePeerTopologyAllowsTransactionPullInBothDirections(t *testing.T) {
 	t.Parallel()
-	for _, port := range []int{5101, 5102} {
-		topology := livePeerTopology(port)
+	for _, ports := range [][]int{{5101}, {5101, 5102, 5103}} {
+		topology := livePeerTopology(ports...)
 		require.Equal(t, -1, topology["useLedgerAfterSlot"])
 		require.Empty(t, topology["publicRoots"])
 		roots := topology["localRoots"].([]map[string]any)
 		require.Len(t, roots, 1)
-		require.Equal(t, 1, roots[0]["valency"])
+		require.Equal(t, len(ports), roots[0]["valency"])
 		require.Equal(t, true, roots[0]["trustable"])
 		require.Equal(t, false, roots[0]["advertise"])
-		require.Equal(
-			t,
-			[]map[string]any{{"address": "127.0.0.1", "port": port}},
-			roots[0]["accessPoints"],
-		)
+		accessPoints := make([]map[string]any, 0, len(ports))
+		for _, port := range ports {
+			accessPoints = append(accessPoints, map[string]any{
+				"address": "127.0.0.1", "port": port,
+			})
+		}
+		require.Equal(t, accessPoints, roots[0]["accessPoints"])
 	}
+}
+
+func TestLiveMeasuredClusterDeclaresExactTopologyAndEligibility(t *testing.T) {
+	t.Parallel()
+	dingoProducer, err := liveProducerConfiguration("dingo")
+	require.NoError(t, err)
+	referenceProducer, err := liveProducerConfiguration("reference")
+	require.NoError(t, err)
+	bothProducers, err := liveProducerConfiguration("both")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		cluster  *liveMeasuredCluster
+		producer liveProducerProfile
+		want     liveBenchmarkNodes
+	}{
+		{
+			name:     "default Dingo producer",
+			producer: dingoProducer,
+			want: liveBenchmarkNodes{
+				{
+					Name:           "dingo",
+					Implementation: "dingo",
+					Role:           "producer",
+					Pool:           "pool1",
+					Port:           5101,
+					Eligible:       true,
+				},
+				{
+					Name:           "reference",
+					Implementation: "reference",
+					Role:           "relay",
+					Port:           5102,
+					Eligible:       true,
+				},
+			},
+		},
+		{
+			name:     "default reference producer",
+			producer: referenceProducer,
+			want: liveBenchmarkNodes{
+				{
+					Name:           "dingo",
+					Implementation: "dingo",
+					Role:           "relay",
+					Port:           5101,
+					Eligible:       true,
+				},
+				{
+					Name:           "reference",
+					Implementation: "reference",
+					Role:           "producer",
+					Pool:           "pool1",
+					Port:           5102,
+					Eligible:       true,
+				},
+			},
+		},
+		{
+			name:     "default mixed",
+			producer: bothProducers,
+			want: liveBenchmarkNodes{
+				{
+					Name:           "dingo",
+					Implementation: "dingo",
+					Role:           "producer",
+					Pool:           "pool1",
+					Port:           5101,
+					Eligible:       true,
+				},
+				{
+					Name:           "reference",
+					Implementation: "reference",
+					Role:           "producer",
+					Pool:           "pool2",
+					Port:           5102,
+					Eligible:       true,
+				},
+			},
+		},
+		{
+			name:     "solo dingo with independent verifier",
+			cluster:  &liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
+			producer: dingoProducer,
+			want: liveBenchmarkNodes{
+				{
+					Name:           "dingo",
+					Implementation: "dingo",
+					Role:           "producer",
+					Pool:           "pool1",
+					Port:           5101,
+					Eligible:       true,
+				},
+				{
+					Name:           "reference-verifier",
+					Implementation: "reference",
+					Role:           "relay",
+					Port:           5102,
+				},
+			},
+		},
+		{
+			name:     "homogeneous dingo with independent verifier",
+			cluster:  &liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
+			producer: dingoProducer,
+			want: liveBenchmarkNodes{
+				{
+					Name:           "dingo",
+					Implementation: "dingo",
+					Role:           "producer",
+					Pool:           "pool1",
+					Port:           5101,
+					Eligible:       true,
+				},
+				{
+					Name:           "dingo-2",
+					Implementation: "dingo",
+					Role:           "relay",
+					Port:           5102,
+					Eligible:       true,
+				},
+				{
+					Name:           "reference-verifier",
+					Implementation: "reference",
+					Role:           "relay",
+					Port:           5103,
+				},
+			},
+		},
+		{
+			name: "homogeneous reference",
+			cluster: &liveMeasuredCluster{
+				Implementation: "reference",
+				Nodes:          2,
+			},
+			producer: referenceProducer,
+			want: liveBenchmarkNodes{
+				{
+					Name:           "reference",
+					Implementation: "reference",
+					Role:           "producer",
+					Pool:           "pool1",
+					Port:           5101,
+					Eligible:       true,
+				},
+				{
+					Name:           "reference-2",
+					Implementation: "reference",
+					Role:           "relay",
+					Port:           5102,
+					Eligible:       true,
+				},
+			},
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := resolveLiveBenchmarkNodes(test.cluster, test.producer)
+			require.NoError(t, err)
+			require.Equal(t, test.want, got)
+		})
+	}
+
+	for _, bad := range []struct {
+		cluster  liveMeasuredCluster
+		producer liveProducerProfile
+	}{
+		{cluster: liveMeasuredCluster{Implementation: "dingo"}, producer: dingoProducer},
+		{cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 70000}, producer: dingoProducer},
+		{cluster: liveMeasuredCluster{Implementation: "unknown", Nodes: 1}, producer: dingoProducer},
+		{cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1}, producer: referenceProducer},
+		{cluster: liveMeasuredCluster{Implementation: "reference", Nodes: 1}, producer: bothProducers},
+	} {
+		_, err := resolveLiveBenchmarkNodes(&bad.cluster, bad.producer)
+		require.Error(t, err)
+	}
+
+	dingoNodes, err := resolveLiveBenchmarkNodes(
+		&liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
+		dingoProducer,
+	)
+	require.NoError(t, err)
+	for _, name := range []string{"dingo", "dingo-2"} {
+		target, err := dingoNodes.generatorTarget(name)
+		require.NoError(t, err)
+		require.Equal(t, name, target.Name)
+	}
+	for _, name := range []string{"reference-verifier", "missing"} {
+		_, err := dingoNodes.generatorTarget(name)
+		require.Error(t, err)
+	}
+}
+
+func TestLiveWorkloadOutcomesCoverOnlyMeasuredNodes(t *testing.T) {
+	t.Parallel()
+	p := liveDevnetBenchmark{TransactionCount: 4}
+	names := []string{"dingo", "dingo-2"}
+	_, outcomes, err := p.valueWorkloadParameters(names)
+	require.NoError(t, err)
+	require.Equal(t, map[string]devnet.OutcomeExpectation{
+		"dingo":   {Confirmed: 4, ConfirmedValid: 4},
+		"dingo-2": {Confirmed: 4, ConfirmedValid: 4},
+	}, outcomes)
+	require.NotContains(t, outcomes, "reference-verifier")
 }

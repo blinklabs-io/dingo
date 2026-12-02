@@ -74,6 +74,144 @@ type liveDevnetBenchmark struct {
 	ClockUncertaintyNS      int64                                `json:"clock_uncertainty_ns"`
 	MempoolSampling         *experiment.MempoolSampling          `json:"mempool_sampling,omitempty"`
 	GoRuntimeSampling       *experiment.GoRuntimeSampling        `json:"go_runtime_sampling,omitempty"`
+	MeasuredCluster         *liveMeasuredCluster                 `json:"measured_cluster,omitempty"`
+}
+
+type liveMeasuredCluster struct {
+	Implementation string `json:"implementation"`
+	Nodes          int    `json:"nodes"`
+}
+
+type liveBenchmarkNode struct {
+	Name           string
+	Implementation string
+	Role           string
+	Pool           string
+	Port           int
+	Eligible       bool
+}
+
+type liveBenchmarkNodes []liveBenchmarkNode
+
+func (n liveBenchmarkNodes) find(name string) (liveBenchmarkNode, bool) {
+	for _, node := range n {
+		if node.Name == name {
+			return node, true
+		}
+	}
+	return liveBenchmarkNode{}, false
+}
+
+func (n liveBenchmarkNodes) generatorTarget(
+	name string,
+) (liveBenchmarkNode, error) {
+	target, ok := n.find(name)
+	if !ok || !target.Eligible {
+		return liveBenchmarkNode{}, errors.New(
+			"generator target must be a measured node",
+		)
+	}
+	return target, nil
+}
+
+func (n liveBenchmarkNodes) eligibleNames() []string {
+	names := make([]string, 0, len(n))
+	for _, node := range n {
+		if node.Eligible {
+			names = append(names, node.Name)
+		}
+	}
+	return names
+}
+
+func (n liveBenchmarkNodes) countImplementation(implementation string) int {
+	count := 0
+	for _, node := range n {
+		if node.Implementation == implementation {
+			count++
+		}
+	}
+	return count
+}
+
+func (n liveBenchmarkNodes) peerPorts(name string) []int {
+	ports := make([]int, 0, len(n)-1)
+	for _, node := range n {
+		if node.Name != name {
+			ports = append(ports, node.Port)
+		}
+	}
+	return ports
+}
+
+func resolveLiveBenchmarkNodes(
+	cluster *liveMeasuredCluster,
+	producer liveProducerProfile,
+) (liveBenchmarkNodes, error) {
+	if cluster == nil {
+		return []liveBenchmarkNode{
+			{
+				Name: "dingo", Implementation: "dingo", Role: liveRole(producer.DingoPool),
+				Pool: producer.DingoPool, Port: 5101, Eligible: true,
+			},
+			{
+				Name: "reference", Implementation: "reference", Role: liveRole(producer.ReferencePool),
+				Pool: producer.ReferencePool, Port: 5102, Eligible: true,
+			},
+		}, nil
+	}
+	if cluster.Nodes <= 0 ||
+		(cluster.Implementation != "dingo" && cluster.Implementation != "reference") {
+		return nil, errors.New(
+			"measured cluster requires a positive Dingo or reference node count",
+		)
+	}
+	maximumNodes := math.MaxUint16 - 5100
+	if cluster.Implementation == "dingo" {
+		maximumNodes--
+	}
+	if cluster.Nodes > maximumNodes {
+		return nil, errors.New("measured cluster exhausts available node ports")
+	}
+	pool := producer.DingoPool
+	if cluster.Implementation == "reference" {
+		pool = producer.ReferencePool
+	}
+	if pool == "" || producer.Pools != 1 {
+		return nil, errors.New(
+			"homogeneous measured cluster requires its implementation as the sole producer",
+		)
+	}
+	nodes := make(liveBenchmarkNodes, 0, cluster.Nodes+1)
+	for i := range cluster.Nodes {
+		name := cluster.Implementation
+		if i > 0 {
+			name += "-" + strconv.Itoa(i+1)
+		}
+		nodePool := ""
+		if i == 0 {
+			nodePool = pool
+		}
+		nodes = append(nodes, liveBenchmarkNode{
+			Name: name, Implementation: cluster.Implementation,
+			Role: liveRole(nodePool), Pool: nodePool,
+			Port: 5101 + i, Eligible: true,
+		})
+	}
+	if cluster.Implementation == "dingo" {
+		nodes = append(nodes, liveBenchmarkNode{
+			Name: "reference-verifier", Implementation: "reference",
+			Role: "relay", Port: 5101 + cluster.Nodes,
+		})
+	}
+	return nodes, nil
+}
+
+func liveRole(pool string) string {
+	if pool != "" {
+		return "producer"
+	}
+	return "relay"
 }
 
 type liveReferenceSnapshotPolicy struct {
@@ -97,10 +235,10 @@ func (p liveReferenceSnapshotPolicy) configuration() (map[string]any, error) {
 	}, nil
 }
 
-// BenchmarkLiveDevnet runs the existing local-devnet network configuration with
-// an explicitly selected producer, an independent implementation as relay and
-// the actual Haskell generator. The reference CLI creates a new network from the declared
-// Shelley timing specification; generated network files stay immutable.
+// BenchmarkLiveDevnet runs a declared mixed or homogeneous local-devnet network
+// with an explicitly selected producer and the actual Haskell generator. The
+// reference CLI creates a new network from the declared Shelley timing
+// specification; generated network files stay immutable.
 func BenchmarkLiveDevnet(b *testing.B) {
 	b.StopTimer()
 	path := os.Getenv("DEVNET_LIVE_BENCHMARK_PLAN")
@@ -141,6 +279,7 @@ func BenchmarkLiveDevnet(b *testing.B) {
 
 func (p liveDevnetBenchmark) dingoNativeObservation(
 	outcomes map[string]devnet.OutcomeExpectation,
+	names []string,
 ) (bool, error) {
 	enabled := p.DingoNativeObservation == nil || *p.DingoNativeObservation
 	if enabled {
@@ -151,13 +290,13 @@ func (p liveDevnetBenchmark) dingoNativeObservation(
 			"native-observation baseline requires an uninterrupted workload",
 		)
 	}
-	for _, name := range []string{"dingo", "reference"} {
+	for _, name := range names {
 		outcome, ok := outcomes[name]
 		if !ok || outcome.Confirmed != p.TransactionCount ||
 			outcome.ConfirmedValid != p.TransactionCount || outcome.Rejected != 0 ||
 			outcome.Outstanding != 0 {
 			return false, errors.New(
-				"native-observation baseline requires every transaction confirmed valid at both nodes",
+				"native-observation baseline requires every transaction confirmed valid at every measured node",
 			)
 		}
 	}
@@ -169,11 +308,28 @@ func prepareLiveDevnet(
 	p liveDevnetBenchmark,
 ) (devnet.NetworkExperiment, error) {
 	var trial devnet.NetworkExperiment
-	fee, expectedOutcomes, err := p.valueWorkloadParameters()
+	producer, err := liveProducerConfiguration(p.Producer)
 	if err != nil {
 		return trial, err
 	}
-	nativeObservation, err := p.dingoNativeObservation(expectedOutcomes)
+	nodes, err := resolveLiveBenchmarkNodes(p.MeasuredCluster, producer)
+	if err != nil {
+		return trial, err
+	}
+	target, err := nodes.generatorTarget(p.GeneratorTarget)
+	if err != nil {
+		return trial, err
+	}
+	fee, expectedOutcomes, err := p.valueWorkloadParameters(
+		nodes.eligibleNames(),
+	)
+	if err != nil {
+		return trial, err
+	}
+	nativeObservation, err := p.dingoNativeObservation(
+		expectedOutcomes,
+		nodes.eligibleNames(),
+	)
 	if err != nil {
 		return trial, err
 	}
@@ -185,18 +341,13 @@ func prepareLiveDevnet(
 			return trial, err
 		}
 	}
-	producer, err := liveProducerConfiguration(p.Producer)
-	if err != nil {
-		return trial, err
-	}
 	if p.Workers <= 0 || p.TransactionCount == 0 ||
 		p.TransactionCount > math.MaxInt64 ||
 		math.IsNaN(
 			p.TransactionsPerSecond,
 		) ||
 		math.IsInf(p.TransactionsPerSecond, 0) ||
-		p.TransactionsPerSecond <= 0 ||
-		(p.GeneratorTarget != "dingo" && p.GeneratorTarget != "reference") {
+		p.TransactionsPerSecond <= 0 {
 		return trial, errors.New(
 			"live trial requires explicit matched workers, workload count, positive rate and target",
 		)
@@ -210,6 +361,11 @@ func prepareLiveDevnet(
 		if err := p.GoRuntimeSampling.Validate(); err != nil {
 			return trial, err
 		}
+		if nodes.countImplementation("dingo") != 1 {
+			return trial, errors.New(
+				"Go runtime sampling requires exactly one Dingo node",
+			)
+		}
 	}
 	if !filepath.IsAbs(p.Directory) || p.MeasurementNS <= 0 ||
 		p.ReadinessNS <= 0 ||
@@ -217,7 +373,11 @@ func prepareLiveDevnet(
 		p.StabilityBlocks == 0 {
 		return trial, errors.New("incomplete live trial")
 	}
-	for _, binary := range []liveBenchmarkBinary{p.Dingo, p.Reference, p.Generator, p.CLI} {
+	binaries := []liveBenchmarkBinary{p.Reference, p.Generator, p.CLI}
+	if nodes.countImplementation("dingo") != 0 {
+		binaries = append(binaries, p.Dingo)
+	}
+	for _, binary := range binaries {
 		if !filepath.IsAbs(binary.Path) || len(binary.SHA256) != 64 {
 			return trial, errors.New("incomplete live executable identity")
 		}
@@ -247,10 +407,6 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
-	var base map[string]any
-	if err = json.Unmarshal(configRaw, &base); err != nil {
-		return trial, err
-	}
 	writeJSON := func(path string, v any) error {
 		raw, err := json.MarshalIndent(v, "", "  ")
 		if err != nil {
@@ -258,13 +414,20 @@ func prepareLiveDevnet(
 		}
 		return os.WriteFile(path, append(raw, '\n'), 0o600)
 	}
-	for _, node := range []string{"dingo", "reference"} {
+	for _, implementation := range []string{"dingo", "reference"} {
+		if nodes.countImplementation(implementation) == 0 {
+			continue
+		}
+		var base map[string]any
+		if err = json.Unmarshal(configRaw, &base); err != nil {
+			return trial, err
+		}
 		mode := "PraosMode"
-		if node == "dingo" && p.Producer == "reference" {
+		if implementation == "dingo" && p.Producer == "reference" {
 			mode = "GenesisMode"
 		}
 		base["ConsensusMode"] = mode
-		if node == "reference" {
+		if implementation == "reference" {
 			base["TxSubmissionInitDelay"] = 0
 			base["TxSubmissionLogicVersion"] = "TxSubmissionLogicV1"
 		}
@@ -287,90 +450,98 @@ func prepareLiveDevnet(
 			traceOptions[namespace] = map[string]any{"severity": "Debug"}
 		}
 		base["LedgerDB"] = map[string]any{"Backend": "V2InMemory"}
-		if node == "reference" && referenceSnapshots != nil {
+		if implementation == "reference" && referenceSnapshots != nil {
 			base["LedgerDB"].(map[string]any)["Snapshots"] = referenceSnapshots
 		}
-		if err = writeJSON(filepath.Join(cardanoDir, node+"-config.json"), base); err != nil {
+		configPath := filepath.Join(cardanoDir, implementation+"-config.json")
+		if err = writeJSON(configPath, base); err != nil {
 			return trial, err
 		}
-		if _, err = cardano.NewCardanoNodeConfigFromFile(filepath.Join(cardanoDir, node+"-config.json")); err != nil {
+		if _, err = cardano.NewCardanoNodeConfigFromFile(configPath); err != nil {
 			return trial, fmt.Errorf(
 				"validating generated %s genesis: %w",
-				node,
+				implementation,
 				err,
 			)
 		}
 	}
-	dingoTopology := livePeerTopology(5102)
-	referenceTopology := livePeerTopology(5101)
-	if err = writeJSON(filepath.Join(p.Directory, "dingo-topology.json"), dingoTopology); err != nil {
-		return trial, err
-	}
-	if err = writeJSON(filepath.Join(p.Directory, "reference-topology.json"), referenceTopology); err != nil {
-		return trial, err
+	for _, node := range nodes {
+		if err = writeJSON(
+			filepath.Join(p.Directory, node.Name+"-topology.json"),
+			livePeerTopology(nodes.peerPorts(node.Name)...),
+		); err != nil {
+			return trial, err
+		}
 	}
 	artifact := filepath.Join(p.Directory, "run")
-	config := map[string]any{
-		"runMode":            "serve",
-		"network":            "devnet",
-		"networkMagic":       42,
-		"bindAddr":           "127.0.0.1",
-		"relayPort":          5101,
-		"privatePort":        0,
-		"socketPath":         filepath.Join(artifact, "dingo.socket"),
-		"databasePath":       filepath.Join(artifact, "dingo-state"),
-		"cardanoConfig":      filepath.Join(cardanoDir, "dingo-config.json"),
-		"topology":           filepath.Join(p.Directory, "dingo-topology.json"),
-		"blockProducer":      false,
-		"validateHistorical": true,
-		"tracing":            nativeObservation,
-		"tracingComplete":    nativeObservation,
-		"tracingStdout":      nativeObservation,
-		"metricsPort":        0,
-		"healthPort":         0,
-		"barkPort":           0,
-	}
-	if p.GoRuntimeSampling != nil {
-		host, port, err := net.SplitHostPort(p.GoRuntimeSampling.Address)
-		if err != nil {
+	for _, node := range nodes {
+		if node.Implementation != "dingo" {
+			continue
+		}
+		config := map[string]any{
+			"runMode": "serve", "network": "devnet", "networkMagic": 42,
+			"bindAddr": "127.0.0.1", "relayPort": node.Port, "privatePort": 0,
+			"socketPath":    filepath.Join(artifact, node.Name+".socket"),
+			"databasePath":  filepath.Join(artifact, node.Name+"-state"),
+			"cardanoConfig": filepath.Join(cardanoDir, "dingo-config.json"),
+			"topology": filepath.Join(
+				p.Directory,
+				node.Name+"-topology.json",
+			),
+			"blockProducer": false, "validateHistorical": true,
+			"tracing": nativeObservation, "tracingComplete": nativeObservation,
+			"tracingStdout": nativeObservation,
+			"metricsPort":   0, "healthPort": 0, "barkPort": 0,
+		}
+		if p.GoRuntimeSampling != nil {
+			host, port, splitErr := net.SplitHostPort(
+				p.GoRuntimeSampling.Address,
+			)
+			if splitErr != nil {
+				return trial, splitErr
+			}
+			number, parseErr := strconv.ParseUint(port, 10, 16)
+			if parseErr != nil {
+				return trial, parseErr
+			}
+			config["metricsBindAddr"], config["metricsPort"] = host, number
+		}
+		if node.Name == "dingo" {
+			if err = configureLiveActions(p.Actions, artifact, config); err != nil {
+				return trial, err
+			}
+		}
+		if node.Pool != "" {
+			config["blockProducer"] = true
+			config["shelleyVrfKey"] = filepath.Join(
+				cardanoDir,
+				"pools-keys",
+				node.Pool,
+				"vrf.skey",
+			)
+			config["shelleyKesKey"] = filepath.Join(
+				cardanoDir,
+				"pools-keys",
+				node.Pool,
+				"kes.skey",
+			)
+			config["shelleyOperationalCertificate"] = filepath.Join(
+				cardanoDir,
+				"pools-keys",
+				node.Pool,
+				"opcert.cert",
+			)
+		}
+		configBytes, marshalErr := yaml.Marshal(config)
+		if marshalErr != nil {
+			return trial, marshalErr
+		}
+		if err = os.WriteFile(filepath.Join(p.Directory, node.Name+".yaml"), configBytes, 0o600); err != nil {
 			return trial, err
 		}
-		number, err := strconv.ParseUint(port, 10, 16)
-		if err != nil {
-			return trial, err
-		}
-		config["metricsBindAddr"], config["metricsPort"] = host, number
 	}
-	if err = configureLiveActions(p.Actions, artifact, config); err != nil {
-		return trial, err
-	}
-	if producer.DingoPool != "" {
-		config["blockProducer"] = true
-		config["shelleyVrfKey"] = filepath.Join(
-			cardanoDir,
-			"pools-keys",
-			producer.DingoPool,
-			"vrf.skey",
-		)
-		config["shelleyKesKey"] = filepath.Join(
-			cardanoDir,
-			"pools-keys",
-			producer.DingoPool,
-			"kes.skey",
-		)
-		config["shelleyOperationalCertificate"] = filepath.Join(
-			cardanoDir,
-			"pools-keys",
-			producer.DingoPool,
-			"opcert.cert",
-		)
-	}
-	configBytes, err := yaml.Marshal(config)
-	if err != nil {
-		return trial, err
-	}
-	if err = os.WriteFile(filepath.Join(p.Directory, "dingo.yaml"), configBytes, 0o600); err != nil {
-		return trial, err
+	if len(p.Actions) != 0 && nodes.countImplementation("dingo") == 0 {
+		return trial, errors.New("live lifecycle actions require a Dingo node")
 	}
 	genesis, err := shelley.NewShelleyGenesisFromFile(
 		filepath.Join(cardanoDir, "shelley-genesis.json"),
@@ -408,12 +579,12 @@ func prepareLiveDevnet(
 		map[string]any{
 			"SetSocketPath": filepath.Join(
 				artifact,
-				p.GeneratorTarget+".socket",
+				target.Name+".socket",
 			),
 		},
 		map[string]any{
 			"StartProtocol": []any{
-				filepath.Join(cardanoDir, p.GeneratorTarget+"-config.json"),
+				filepath.Join(cardanoDir, target.Implementation+"-config.json"),
 				nil,
 			},
 		},
@@ -438,7 +609,7 @@ func prepareLiveDevnet(
 						[]map[string]any{
 							{
 								"addr": "127.0.0.1",
-								"port": liveTargetPort(p.GeneratorTarget),
+								"port": target.Port,
 							},
 						},
 						p.TransactionsPerSecond,
@@ -493,78 +664,12 @@ func prepareLiveDevnet(
 			InputFiles:     inputs,
 		}
 	}
-	dingo := process(
-		"dingo",
-		p.Dingo,
-		[]string{"--config", filepath.Join(p.Directory, "dingo.yaml")},
-		filepath.Join(artifact, "dingo-state"),
-	)
-	reference := process(
-		"reference",
-		p.Reference,
-		[]string{
-			"run",
-			"--config",
-			filepath.Join(cardanoDir, "reference-config.json"),
-			"--topology",
-			filepath.Join(p.Directory, "reference-topology.json"),
-			"--database-path",
-			filepath.Join(artifact, "reference-state"),
-			"--socket-path",
-			filepath.Join(artifact, "reference.socket"),
-			"--host-addr",
-			"127.0.0.1",
-			"--port",
-			"5102",
-			"+RTS",
-			"-N" + strconv.Itoa(p.Workers),
-			"-T",
-			"-lg",
-			"-ol" + filepath.Join(artifact, "reference.rts.eventlog"),
-			"-RTS",
-		},
-		filepath.Join(artifact, "reference-state"),
-	)
-	reference.Environment = append(reference.Environment, "GHCRTS=")
-	if producer.ReferencePool != "" {
-		reference.Arguments = append(
-			reference.Arguments,
-			"--shelley-kes-key",
-			filepath.Join(
-				cardanoDir,
-				"pools-keys",
-				producer.ReferencePool,
-				"kes.skey",
-			),
-			"--shelley-vrf-key",
-			filepath.Join(
-				cardanoDir,
-				"pools-keys",
-				producer.ReferencePool,
-				"vrf.skey",
-			),
-			"--shelley-operational-certificate",
-			filepath.Join(
-				cardanoDir,
-				"pools-keys",
-				producer.ReferencePool,
-				"opcert.cert",
-			),
-		)
-	}
 	generator := process(
 		"tx-generator",
 		p.Generator,
 		[]string{"json", scriptPath},
 		cardanoDir,
 	)
-	dingoRole, referenceRole := "relay", "relay"
-	if producer.DingoPool != "" {
-		dingoRole = "producer"
-	}
-	if producer.ReferencePool != "" {
-		referenceRole = "producer"
-	}
 	trial = devnet.NetworkExperiment{
 		Version:                   1,
 		ID:                        "live-devnet",
@@ -584,65 +689,87 @@ func prepareLiveDevnet(
 		MinimumInitialUTxOEntries: uint64(len(utxos)),
 		Workload:                  "reference",
 		Generator: &experiment.GeneratorPlan{
-			Process: generator,
-			Target:  p.GeneratorTarget,
-			Endpoint: "127.0.0.1:" + strconv.Itoa(
-				liveTargetPort(p.GeneratorTarget),
-			),
+			Process:        generator,
+			Target:         target.Name,
+			Endpoint:       "127.0.0.1:" + strconv.Itoa(target.Port),
 			DeclaredOffers: p.TransactionCount,
 			MinimumPulls:   p.TransactionCount,
 		},
-		Nodes: []devnet.ExperimentNode{
-			{
-				Process: dingo,
-				Mode:    "managed",
-				Endpoint: devnet.NodeEndpoint{
-					Name:    "dingo",
-					Address: "127.0.0.1:5101",
-					Role:    dingoRole,
-					IsDingo: true,
-				},
-				NtC:           filepath.Join(artifact, "dingo.socket"),
-				Eligible:      true,
-				RequireNative: nativeObservation,
-				StatePolicy:   "fresh",
-			},
-			{
-				Process: reference,
-				Mode:    "managed",
-				Endpoint: devnet.NodeEndpoint{
-					Name:        "reference",
-					Address:     "127.0.0.1:5102",
-					Role:        referenceRole,
-					IsReference: true,
-				},
-				NtC:         filepath.Join(artifact, "reference.socket"),
-				Eligible:    true,
-				StatePolicy: "fresh",
-			},
-		},
 	}
-	for i := range trial.Nodes {
-		if trial.Nodes[i].Endpoint.IsReference {
+	for _, node := range nodes {
+		state := filepath.Join(artifact, node.Name+"-state")
+		var nodeProcess experiment.ProcessSpec
+		if node.Implementation == "dingo" {
+			nodeProcess = process(
+				node.Name,
+				p.Dingo,
+				[]string{
+					"--config",
+					filepath.Join(p.Directory, node.Name+".yaml"),
+				},
+				state,
+			)
+		} else {
+			eventLog := filepath.Join(artifact, node.Name+".rts.eventlog")
+			args := []string{
+				"run", "--config", filepath.Join(cardanoDir, "reference-config.json"),
+				"--topology", filepath.Join(p.Directory, node.Name+"-topology.json"),
+				"--database-path", state,
+				"--socket-path", filepath.Join(artifact, node.Name+".socket"),
+				"--host-addr", "127.0.0.1", "--port", strconv.Itoa(node.Port),
+				"+RTS", "-N" + strconv.Itoa(p.Workers), "-T", "-lg", "-ol" + eventLog, "-RTS",
+			}
+			if node.Pool != "" {
+				args = append(args,
+					"--shelley-kes-key", filepath.Join(cardanoDir, "pools-keys", node.Pool, "kes.skey"),
+					"--shelley-vrf-key", filepath.Join(cardanoDir, "pools-keys", node.Pool, "vrf.skey"),
+					"--shelley-operational-certificate", filepath.Join(cardanoDir, "pools-keys", node.Pool, "opcert.cert"),
+				)
+			}
+			nodeProcess = process(node.Name, p.Reference, args, state)
+			nodeProcess.Environment = append(nodeProcess.Environment, "GHCRTS=")
+		}
+		experimentNode := devnet.ExperimentNode{
+			Process: nodeProcess,
+			Mode:    "managed",
+			Endpoint: devnet.NodeEndpoint{
+				Name: node.Name, Address: "127.0.0.1:" + strconv.Itoa(node.Port),
+				Role: node.Role, IsDingo: node.Implementation == "dingo",
+				IsReference: node.Implementation == "reference",
+			},
+			NtC: filepath.Join(
+				artifact,
+				node.Name+".socket",
+			), Eligible: node.Eligible,
+			RequireNative: node.Eligible && node.Implementation == "dingo" &&
+				nativeObservation,
+			StatePolicy: "fresh",
+		}
+		if node.Eligible {
+			experimentNode.MempoolSampling = p.MempoolSampling
+		}
+		if node.Implementation == "reference" {
 			path := filepath.Join(cardanoDir, "reference-config.json")
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				return trial, err
 			}
-			trial.Nodes[i].ReferenceEventLog = &experiment.ReferenceEventLog{
-				Path: filepath.Join(artifact, "reference.rts.eventlog"),
+			experimentNode.ReferenceEventLog = &experiment.ReferenceEventLog{
+				Path: filepath.Join(artifact, node.Name+".rts.eventlog"),
 			}
-			trial.Nodes[i].ReferenceTxConfiguration = &experiment.ReferenceTxConfiguration{
+			experimentNode.ReferenceTxConfiguration = &experiment.ReferenceTxConfiguration{
 				Path: path,
 				JSON: raw,
 			}
 		}
-		trial.Nodes[i].MempoolSampling = p.MempoolSampling
-		if trial.Nodes[i].Endpoint.IsDingo {
-			trial.Nodes[i].GoRuntimeSampling = p.GoRuntimeSampling
+		if node.Implementation == "dingo" {
+			experimentNode.GoRuntimeSampling = p.GoRuntimeSampling
 		}
-		outcome := expectedOutcomes[trial.Nodes[i].Process.Name]
-		trial.Nodes[i].Outcomes = &outcome
+		if node.Eligible {
+			outcome := expectedOutcomes[node.Name]
+			experimentNode.Outcomes = &outcome
+		}
+		trial.Nodes = append(trial.Nodes, experimentNode)
 	}
 	if err = trial.Validate(); err != nil {
 		return trial, err
@@ -653,30 +780,29 @@ func prepareLiveDevnet(
 	return trial, nil
 }
 
-func (p liveDevnetBenchmark) valueWorkloadParameters() (uint64, map[string]devnet.OutcomeExpectation, error) {
+func (p liveDevnetBenchmark) valueWorkloadParameters(
+	names []string,
+) (uint64, map[string]devnet.OutcomeExpectation, error) {
 	fee := uint64(2000000)
 	if p.TransactionFeeLovelace != nil {
 		fee = *p.TransactionFeeLovelace
 	}
 	outcomes := p.ExpectedOutcomes
 	if outcomes == nil {
-		outcomes = map[string]devnet.OutcomeExpectation{
-			"dingo": {
+		outcomes = make(map[string]devnet.OutcomeExpectation, len(names))
+		for _, name := range names {
+			outcomes[name] = devnet.OutcomeExpectation{
 				Confirmed:      p.TransactionCount,
 				ConfirmedValid: p.TransactionCount,
-			},
-			"reference": {
-				Confirmed:      p.TransactionCount,
-				ConfirmedValid: p.TransactionCount,
-			},
+			}
 		}
 	}
-	if len(outcomes) != 2 {
+	if len(outcomes) != len(names) {
 		return 0, nil, errors.New(
-			"live workload requires outcomes for both declared nodes",
+			"live workload requires outcomes for every measured node",
 		)
 	}
-	for _, name := range []string{"dingo", "reference"} {
+	for _, name := range names {
 		outcome, ok := outcomes[name]
 		if !ok || outcome.ConfirmedValid > outcome.Confirmed {
 			return 0, nil, errors.New(
@@ -745,26 +871,23 @@ func configureLiveActions(
 	return nil
 }
 
-func livePeerTopology(port int) map[string]any {
+func livePeerTopology(ports ...int) map[string]any {
+	accessPoints := make([]map[string]any, 0, len(ports))
+	for _, port := range ports {
+		accessPoints = append(accessPoints, map[string]any{
+			"address": "127.0.0.1", "port": port,
+		})
+	}
 	return map[string]any{
 		"localRoots": []map[string]any{{
-			"accessPoints": []map[string]any{
-				{"address": "127.0.0.1", "port": port},
-			},
-			"advertise": false,
-			"trustable": true,
-			"valency":   1,
+			"accessPoints": accessPoints,
+			"advertise":    false,
+			"trustable":    true,
+			"valency":      len(ports),
 		}},
 		"publicRoots":        []any{},
 		"useLedgerAfterSlot": -1,
 	}
-}
-
-func liveTargetPort(target string) int {
-	if target == "dingo" {
-		return 5101
-	}
-	return 5102
 }
 
 func liveValueGenerator(count uint64) map[string]any {

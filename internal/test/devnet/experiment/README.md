@@ -17,25 +17,36 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
 - `producer`: `dingo`, `reference` or `both`. The `both` profile generates
   two distinct pools and delegators, assigns one pool's credentials to each
   implementation and connects the producers bidirectionally.
+- Optional `measured_cluster`: an object with `implementation` (`dingo` or
+  `reference`) and a positive `nodes` count. It declares a solo or homogeneous
+  measured cluster. The first node is the selected implementation's sole block
+  producer and later nodes are relays, so `producer` must select that same sole
+  implementation. Dingo clusters also run a `reference-verifier` relay for
+  independent ledger checks; it is deliberately ineligible for measurements
+  and has no expected workload outcome. Omission preserves the mixed Dingo and
+  reference topology selected by `producer`.
 - Positive `workers`: the Dingo `GOMAXPROCS` and reference RTS capability count.
-- `generator_target`: `dingo` or `reference`; positive `transaction_count` and
-  `transactions_per_second` declare the actual NtN workload.
+- `generator_target`: the exact measured node name (`dingo`, `dingo-2`, ... or
+  `reference`, `reference-2`, ...); positive `transaction_count` and
+  `transactions_per_second` declare the actual NtN workload. An independent
+  verifier cannot be a generator target.
 - Optional `transaction_fee_lovelace`: the exact fee passed to the generator;
   omission preserves 2000000 lovelace, while explicit zero stays zero.
-- Optional `expected_outcomes`: complete `dingo` and `reference` partitions of
-  the distinct workload IDs into confirmed, rejected and outstanding, with
+- Optional `expected_outcomes`: complete per-measured-node partitions of the
+  distinct workload IDs into confirmed, rejected and outstanding, with
   confirmed-valid no greater than confirmed. Omission requires every ID to be
-  confirmed valid at both nodes. A rejection workload declares per-node results
-  explicitly; a relay that never receives the invalid transaction remains
-  outstanding rather than acquiring an invented refusal.
+  confirmed valid at every measured node. A rejection workload declares
+  per-node results explicitly; a relay that never receives the invalid
+  transaction remains outstanding rather than acquiring an invented refusal.
 - Optional `dingo_native_observation`: omission or true enables complete Dingo
   native tracing. False disables the existing Dingo tracing/export switches and
   its native-capture requirement for matched observation-cost trials. Independent
   NtC canonical-chain and whole-ledger checks remain required. This control
   accepts only uninterrupted workloads with every transaction confirmed valid
-  at both nodes, because native refusals and lifecycle lifetimes cannot be
-  checked with that source disabled. Reference tracing, resource sampling and
-  any declared runtime/mempool samplers remain identical across the pair.
+  at every measured node, because native refusals and lifecycle lifetimes
+  cannot be checked with that source disabled. Reference tracing and resource
+  sampling stay enabled, while an ineligible verifier receives no declared
+  measurement samplers.
 - `directory`: a new absolute directory owned by this trial.
 - `dingo`, `reference`, `generator`, `cli`: objects with absolute executable
   `path` and its hexadecimal `sha256`.
@@ -60,16 +71,18 @@ changed bytes, settings for an unmeasured node or a duration different from the
 measurement window is rejected before process launch.
 
 The reference CLI generates a new network from the embedded Shelley timing
-specification. Generated genesis files remain immutable. Single-producer profiles assign the generated pool credentials to the selected
-implementation and leave the other as a relay. Every profile connects both
-nodes bidirectionally so either node can pull transactions from the other,
-including when the generator submits through the relay. The two-producer profile uses
-separate pool credentials and the reference CLI's actual genesis stake layout;
-it does not duplicate one pool's identity across daemons.
+specification. Generated genesis files remain immutable. Single-producer
+profiles assign the generated pool credentials to the selected implementation
+and leave every other node as a relay. Every profile connects all nodes
+bidirectionally so any measured node can pull transactions from the others,
+including when the generator submits through a relay. The two-producer profile
+uses separate pool credentials and the reference CLI's actual genesis stake
+layout; it does not duplicate one pool's identity across daemons.
 The actual Haskell transaction generator spends and replenishes its funded
 wallet using the upstream `Take`/`Cycle`/`NtoM` script operations, submitting the
 declared count and rate through NtN to the selected target. The trial requires
-chain growth and the declared exact outcome partition at both nodes, then compares protocol parameters, stake distribution and the whole UTxO
+chain growth and the declared exact outcome partition at every measured node,
+then compares protocol parameters, stake distribution and the whole UTxO
 set at an explicit common point. A requested epoch trial additionally requires
 every node to advance the declared epoch count at pinned query points.
 
@@ -367,7 +380,10 @@ its daemon ownership and retains the original Prometheus exposition and read
 bracket. It rejects redirects, non-200 replies and responses exceeding the
 declared budget. It introduces no node runtime instrumentation. The live-devnet
 plan accepts both sampling declarations and configures the existing Go metrics
-endpoint when requested; mempool sampling applies to both implementations.
+endpoint when requested. A single sampler address can identify exactly one
+Dingo process, so a homogeneous multi-Dingo plan must omit this declaration
+until per-node sampler addresses are supported. Mempool sampling applies to
+every measured node of either implementation, never an ineligible verifier.
 
 The recorded analysis retains Go heap allocation/in-use/system gauges at scrape
 time, cumulative allocations, GC count/duration and last-GC time under separate
