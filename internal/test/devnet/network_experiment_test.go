@@ -19,6 +19,8 @@ package devnet
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -84,6 +86,74 @@ func TestNetworkExperimentRejectsNoMeasuredNodes(t *testing.T) {
 		plan.Validate(),
 		"at least one explicitly eligible node",
 	)
+}
+
+func TestNetworkExperimentRequiresResolvedProfileForIOAnalysis(t *testing.T) {
+	t.Parallel()
+	plan := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("reference", 5102, false, false),
+	)
+	plan.IOAnalysis = &experiment.IOAnalysisPlan{
+		SourceRevision: experiment.IOProfileSourceRevision,
+	}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"IO analysis requires a resolved IO profile",
+	)
+}
+
+func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "locli-report.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"cdfMetric":{}}`), 0o600))
+	digest, err := experiment.FileSHA256(path)
+	require.NoError(t, err)
+	plan := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("reference", 5102, false, false),
+	)
+	plan.Nodes[0].Process.InputFiles = map[string]string{path: digest}
+	profileInputs := map[string]experiment.IOProfileInput{}
+	for _, name := range []string{
+		"resolved-profile", "genesis", "protocol-parameters", "topology",
+		"dataset", "generator", "filters", "snapshot-policy",
+		"node-configuration",
+	} {
+		profileInputs[name] = experiment.IOProfileInput{
+			Disposition: "not-applicable",
+			Reason:      "not used by this validation fixture",
+		}
+	}
+	delay := int64(0)
+	plan.IOProfile = &experiment.IOProfileResolution{
+		SourceRevision:     experiment.IOProfileSourceRevision,
+		Name:               "fast",
+		Family:             "empty",
+		PopulationIdentity: experiment.IOProfilePopulationDefined,
+		MeasurementNS:      plan.MeasurementNS,
+		Inputs:             profileInputs,
+		ArtifactRevisions: map[string]string{
+			"cardano-node": experiment.IOProfileSourceRevision,
+		},
+		NodeSettings: map[string]experiment.IOProfileNodeSettings{
+			"dingo": {
+				TransactionSubmissionStartupNS: &delay,
+				StorageBackend:                 "immutable-db",
+				RuntimeOptions:                 []string{},
+				TracingMode:                    "structured",
+				SnapshotPolicy:                 "disabled",
+			},
+		},
+	}
+	plan.IOAnalysis = &experiment.IOAnalysisPlan{
+		SourceRevision:        experiment.IOProfileSourceRevision,
+		ReferenceReport:       path,
+		ReferenceReportSHA256: digest,
+	}
+
+	require.NoError(t, plan.Validate())
 }
 
 func TestMeasuredExperimentEndpointsExcludeCorrectnessVerifier(t *testing.T) {

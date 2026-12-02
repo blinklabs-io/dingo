@@ -496,7 +496,15 @@ the trial's `run/snapshots` directory. The preparer configures the existing
 Bark and database lifecycle settings; no node runtime API is added.
 
 Both fixed-trial benchmark entrypoints write `resources.json` only after durable
-recording verification. It includes daemon resource intervals, native forge,
+recording verification. When the plan declares an `io_analysis` reference
+report alongside its resolved `io_profile`, they also write `io-analysis.json`.
+The report must be an absolute, SHA-256-attested process input from the pinned
+IO source revision. The additional artifact records that input's basename and
+digest, the normalized reference report, the Dingo projection, every explicit
+unavailable metric and the differential comparison. It does not replace or
+relabel either input format as the other.
+
+`resources.json` includes daemon resource intervals, native forge,
 admission and local snapshot facts, reference observations, common mempool
 snapshots and runtime diagnostics. Missing configured sampler finalizers, lost
 samples, substituted generations and counter resets invalidate this component

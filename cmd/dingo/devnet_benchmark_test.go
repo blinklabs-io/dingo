@@ -81,6 +81,8 @@ type liveDevnetBenchmark struct {
 	ClockUncertaintyNS      int64                                `json:"clock_uncertainty_ns"`
 	MempoolSampling         *experiment.MempoolSampling          `json:"mempool_sampling,omitempty"`
 	GoRuntimeSampling       *experiment.GoRuntimeSampling        `json:"go_runtime_sampling,omitempty"`
+	IOProfile               *experiment.IOProfileResolution      `json:"io_profile,omitempty"`
+	IOAnalysis              *experiment.IOAnalysisPlan           `json:"io_analysis,omitempty"`
 	MeasuredCluster         *liveMeasuredCluster                 `json:"measured_cluster,omitempty"`
 }
 
@@ -279,7 +281,10 @@ func BenchmarkLiveDevnet(b *testing.B) {
 	if err = devnet.RunNetworkExperiment(b, b.Context(), network); err != nil {
 		b.Fatal(err)
 	}
-	if err = benchci.WriteResourceRecording(network.ArtifactDirectory); err != nil {
+	if err = benchci.WriteTrialArtifacts(
+		network.ArtifactDirectory,
+		network.IOAnalysis,
+	); err != nil {
 		b.Fatal(err)
 	}
 }
@@ -687,6 +692,8 @@ func prepareLiveDevnet(
 		MinimumInitialUTxOEntries: uint64(len(utxos)),
 		GeneratedStakeDelegators:  stakeDelegators,
 		Workload:                  "reference",
+		IOProfile:                 p.IOProfile,
+		IOAnalysis:                p.IOAnalysis,
 		Generator: &experiment.GeneratorPlan{
 			Process:        generator,
 			Target:         target.Name,

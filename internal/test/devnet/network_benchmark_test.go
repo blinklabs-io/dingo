@@ -46,7 +46,10 @@ func BenchmarkControlledNetwork(b *testing.B) {
 	if err = RunNetworkExperiment(b, b.Context(), p); err != nil {
 		b.Fatal(err)
 	}
-	if err = benchci.WriteResourceRecording(p.ArtifactDirectory); err != nil {
+	if err = benchci.WriteTrialArtifacts(
+		p.ArtifactDirectory,
+		p.IOAnalysis,
+	); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportMetric(float64(p.MeasurementNS), "declared-window-ns/op")

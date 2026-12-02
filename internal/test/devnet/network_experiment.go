@@ -81,6 +81,7 @@ type NetworkExperiment struct {
 	Plutus                    []PlutusCheck                   `json:"plutus,omitempty"`
 	BodyArchive               []experiment.BlockArtifact      `json:"body_archive,omitempty"`
 	IOProfile                 *experiment.IOProfileResolution `json:"io_profile,omitempty"`
+	IOAnalysis                *experiment.IOAnalysisPlan      `json:"io_analysis,omitempty"`
 }
 
 // LoadNetworkExperiment rejects unknown configuration rather than silently
@@ -307,13 +308,19 @@ func (p NetworkExperiment) Validate() error {
 			"network ledger checks require an independent reference daemon",
 		)
 	}
-	if p.IOProfile != nil {
+	if p.IOAnalysis != nil && p.IOProfile == nil {
+		return errors.New("IO analysis requires a resolved IO profile")
+	}
+	if p.IOProfile != nil || p.IOAnalysis != nil {
 		eligibleNames := make([]string, 0, eligible)
 		declaredInputs := map[string]string{}
 		addInputs := func(inputs map[string]string) error {
 			for path, digest := range inputs {
-				if prior := declaredInputs[path]; prior != "" && prior != digest {
-					return errors.New("processes disagree on a shared profile input")
+				if prior := declaredInputs[path]; prior != "" &&
+					prior != digest {
+					return errors.New(
+						"processes disagree on a shared profile input",
+					)
 				}
 				declaredInputs[path] = digest
 			}
@@ -337,12 +344,19 @@ func (p NetworkExperiment) Validate() error {
 				return err
 			}
 		}
-		if err := p.IOProfile.Validate(
-			p.MeasurementNS,
-			eligibleNames,
-			declaredInputs,
-		); err != nil {
-			return err
+		if p.IOProfile != nil {
+			if err := p.IOProfile.Validate(
+				p.MeasurementNS,
+				eligibleNames,
+				declaredInputs,
+			); err != nil {
+				return err
+			}
+		}
+		if p.IOAnalysis != nil {
+			if err := p.IOAnalysis.Validate(declaredInputs); err != nil {
+				return err
+			}
 		}
 	}
 	checks := make(map[string]bool)

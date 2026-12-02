@@ -130,6 +130,13 @@ func WriteResourceRecording(directory string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	return writeResourceRecording(directory, result)
+}
+
+func writeResourceRecording(
+	directory string,
+	result *ResourceRecording,
+) (resultErr error) {
 	file, err := os.OpenFile(
 		filepath.Join(directory, "resources.json"),
 		os.O_WRONLY|os.O_CREATE|os.O_EXCL,
