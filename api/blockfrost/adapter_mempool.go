@@ -441,5 +441,5 @@ func (a *NodeAdapter) MempoolAddressTransactions(
 // transaction's redeemers are listed in.
 var redeemerPurposeOrder = map[string]int{
 	"spend": 0, "mint": 1, "cert": 2, "reward": 3,
-	"voting": 4, "proposing": 5, "guarding": 6,
+	"vote": 4, "propose": 5, "guarding": 6,
 }

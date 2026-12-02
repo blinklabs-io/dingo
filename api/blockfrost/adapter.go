@@ -5604,9 +5604,9 @@ func redeemerPurpose(tag lcommon.RedeemerTag) string {
 	case lcommon.RedeemerTagReward:
 		return "reward"
 	case lcommon.RedeemerTagVoting:
-		return "voting"
+		return "vote"
 	case lcommon.RedeemerTagProposing:
-		return "proposing"
+		return "propose"
 	case lcommon.RedeemerTagGuarding:
 		return "guarding"
 	default:
