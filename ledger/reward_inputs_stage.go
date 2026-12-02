@@ -92,6 +92,32 @@ func (s stagingLedgerDB) SaveRewardStakeInputs(
 	return nil
 }
 
+// SaveRewardStakeInputSet stages the whole stake set of epoch, which the set
+// may keep as the change from the epoch before.
+func (s stagingLedgerDB) SaveRewardStakeInputSet(
+	epoch uint64,
+	inputs []*models.RewardStakeInput,
+	txn ledgerdb.Txn,
+) error {
+	if len(inputs) > 0 && !slices.ContainsFunc(
+		inputs,
+		func(in *models.RewardStakeInput) bool { return in.Epoch != epoch },
+	) {
+		s.stageRewardInput(
+			txn,
+			RewardInputChange{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+				Kind:     RewardInputStakes,
+				Epoch:    epoch,
+				Stakes:   inputs,
+				Complete: true,
+			},
+		)
+		return nil
+	}
+	s.stageStakeInputs(txn, inputs)
+	return nil
+}
+
 func (s stagingLedgerDB) stageStakeInputs(
 	txn ledgerdb.Txn,
 	inputs []*models.RewardStakeInput,

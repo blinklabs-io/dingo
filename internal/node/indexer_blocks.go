@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -345,7 +346,20 @@ func (b *Backfill) indexBlock(
 // refreshEpochs re-reads the epoch list, which grows as the ledger crosses
 // boundaries, keeping the resolved protocol parameters. It reads through txn:
 // the epoch rows of a batch are copied inside it and not yet committed.
+//
+// The list is read in full only when the newest stored epoch differs from the
+// newest one held. Rows are only appended at the end or deleted from it by a
+// rollback, so a newest row equal in every column means the list is unchanged.
 func (b *Backfill) refreshEpochs(txn *database.Txn) error {
+	if n := len(b.epochs); n > 0 && b.pparamsCache != nil {
+		latest, err := b.db.GetLatestEpoch(txn)
+		if err != nil {
+			return fmt.Errorf("loading latest epoch: %w", err)
+		}
+		if latest != nil && reflect.DeepEqual(*latest, b.epochs[n-1]) {
+			return nil
+		}
+	}
 	epochs, err := b.db.GetEpochs(txn)
 	if err != nil {
 		return fmt.Errorf("loading epochs: %w", err)

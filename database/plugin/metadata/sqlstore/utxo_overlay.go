@@ -831,15 +831,17 @@ func (s *Store) flushQueuedStakeDeltas(
 	db queryer,
 	accumulator *transactionBatchAccumulator,
 ) error {
-	for _, key := range accumulator.stakeDeltaOrder {
-		pending := accumulator.stakeDeltas[key]
-		if err := s.refreshRewardLiveStakeAggregateDelta(
-			ctx, db, pending.ref, pending.slot, pending.delta,
-		); err != nil {
-			return err
+	return s.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+		for _, key := range accumulator.stakeDeltaOrder {
+			pending := accumulator.stakeDeltas[key]
+			if err := s.refreshRewardLiveStakeAggregateDelta(
+				ctx, db, pending.ref, pending.slot, pending.delta,
+			); err != nil {
+				return err
+			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // BatchUtxoOverlayError returns the error the accumulator's batch UTxO
@@ -1029,7 +1031,16 @@ func (s *Store) replayStakeSegments(
 			st.slot = pending.slot
 		}
 	}
-	written, err := s.writeStakeRowStates(ctx, db, ordered)
+	stakeRefs := make([]models.StakeCredentialRef, 0, len(ordered))
+	for _, st := range ordered {
+		stakeRefs = append(stakeRefs, st.ref)
+	}
+	var written int64
+	err = drepPowerFor(db).trackDRepPower(ctx, db, stakeRefs, func(ctx context.Context) error {
+		var err error
+		written, err = s.writeStakeRowStates(ctx, db, ordered)
+		return err
+	})
 	if err != nil {
 		return err
 	}

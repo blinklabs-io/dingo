@@ -267,6 +267,25 @@ CREATE TABLE reward_stake_input (
     UNIQUE (epoch, pool_key_hash, credential_tag, staking_key)
 );
 
+CREATE TABLE reward_stake_input_span (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_key_hash BLOB NOT NULL,
+    staking_key BLOB NOT NULL,
+    credential_tag INTEGER NOT NULL DEFAULT 0,
+    first_epoch INTEGER NOT NULL,
+    last_epoch INTEGER NOT NULL,
+    stake TEXT NOT NULL,
+    owner BOOLEAN NOT NULL DEFAULT FALSE,
+    registered BOOLEAN NOT NULL
+);
+
+CREATE TABLE reward_stake_input_epoch (
+    epoch INTEGER PRIMARY KEY,
+    captured_slot INTEGER NOT NULL,
+    boundary_slot INTEGER NOT NULL,
+    row_count INTEGER NOT NULL
+);
+
 CREATE TABLE reward_pool_output (
     apparent_performance TEXT,
     pool_key_hash BLOB NOT NULL,
@@ -650,3 +669,10 @@ CREATE INDEX IF NOT EXISTS `idx_drep_delegator_rollback`
     ON `drep_delegator`(`added_slot`,`removed_slot`);
 CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_cred_epoch`
     ON `reward_stake_input`(`credential_tag`,`staking_key`,`epoch`);
+
+CREATE UNIQUE INDEX IF NOT EXISTS `idx_reward_stake_input_span_cred_first`
+    ON `reward_stake_input_span`(`credential_tag`,`staking_key`,`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_first`
+    ON `reward_stake_input_span`(`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_last_first`
+    ON `reward_stake_input_span`(`last_epoch`,`first_epoch`);

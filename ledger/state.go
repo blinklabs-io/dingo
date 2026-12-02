@@ -4365,17 +4365,16 @@ func (ls *LedgerState) epochBoundarySnapshotStakeHook() func(ledgerdb.Txn, event
 // hands over the reward_stake_input rows the authoritative capture staged
 // instead of writing.
 type epochBoundaryDeferredStakeInputsHookHolder struct {
-	fn func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool)
+	fn func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool)
 }
 
 // SetEpochBoundaryDeferredStakeInputsHook installs (or clears, with a nil fn)
-// the hook that returns the epoch, boundary slot and reward_stake_input rows
-// the authoritative epoch-boundary capture staged in a transaction instead of
-// writing them. The ledger writes them in the background once that
-// transaction commits. Install it together with a capture configured to
+// the hook that returns the writer of the reward_stake_input rows the
+// authoritative epoch-boundary capture staged in a transaction instead of
+// writing them. The ledger runs it in the transaction that commits the mark. Install it together with a capture configured to
 // defer those rows (snapshot.Manager.SetDeferRewardStakeInputs).
 func (ls *LedgerState) SetEpochBoundaryDeferredStakeInputsHook(
-	fn func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool),
+	fn func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool),
 ) {
 	if fn == nil {
 		ls.deferredStakeInputsHook.Store(nil)
@@ -4388,7 +4387,7 @@ func (ls *LedgerState) SetEpochBoundaryDeferredStakeInputsHook(
 
 func (ls *LedgerState) epochBoundaryDeferredStakeInputsHook() func(
 	ledgerdb.Txn,
-) (uint64, uint64, []*models.RewardStakeInput, bool) {
+) (func(ledgerdb.Txn) error, bool) {
 	if h := ls.deferredStakeInputsHook.Load(); h != nil {
 		return h.fn
 	}
@@ -4398,7 +4397,7 @@ func (ls *LedgerState) epochBoundaryDeferredStakeInputsHook() func(
 // discardDeferredRewardStakeInputs drops rows a failed capture staged in txn.
 func (ls *LedgerState) discardDeferredRewardStakeInputs(txn ledgerdb.Txn) {
 	if hook := ls.epochBoundaryDeferredStakeInputsHook(); hook != nil {
-		_, _, _, _ = hook(txn)
+		_, _ = hook(txn)
 	}
 }
 

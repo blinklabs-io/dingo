@@ -251,6 +251,15 @@ func setAccount(txn *badger.Txn, tag uint8, key []byte, r *AccountRow) error {
 			}
 		}
 	}
+	if pt := powerOf(txn); pt != nil {
+		var previous *AccountRow
+		if had {
+			previous = &old
+		}
+		if err := pt.account(txn, tag, key, previous, r); err != nil {
+			return err
+		}
+	}
 	if r == nil {
 		if !had {
 			return nil
@@ -379,10 +388,20 @@ func (s *Store) Accounts(fn func(AccountRow) error) error {
 // LoadAccounts replaces the store's accounts with the ones feed supplies and
 // marks them loaded, for a store from before it kept them.
 func (s *Store) LoadAccounts(feed func(put func(AccountRow) error) error) error {
-	if err := s.dropPrefix(
-		[]byte{AccountTag}, []byte{AccountPoolTag}, []byte{AccountDRepTag},
-		[]byte{RewardRecordTag},
-	); err != nil {
+	prefixes := [][]byte{
+		{AccountTag}, {AccountPoolTag}, {AccountDRepTag}, {RewardRecordTag},
+	}
+	// A refused load must leave the power rows alone.
+	if err := s.checkLoadAllowed(prefixes...); err != nil {
+		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
+	}
+	if err := s.invalidateDRepPower(); err != nil {
+		return fmt.Errorf("badgerutxo: drop DRep power: %w", err)
+	}
+	if err := s.InvalidatePoolStake(); err != nil {
+		return fmt.Errorf("badgerutxo: drop pool stake: %w", err)
+	}
+	if err := s.dropPrefix(prefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
 	}
 	if err := s.dropAccountJournal(); err != nil {

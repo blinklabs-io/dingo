@@ -96,6 +96,14 @@ SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
 FROM epoch
 ORDER BY epoch_id;
 
+-- name: GetLatestEpoch :one
+SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
+       last_epoch_block_nonce, era_id, slot_length, length_in_slots
+FROM epoch
+WHERE epoch_id IS NOT NULL
+ORDER BY epoch_id DESC
+LIMIT 1;
+
 -- name: GetEpochBySlot :one
 SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
        last_epoch_block_nonce, era_id, slot_length, length_in_slots
@@ -613,9 +621,6 @@ ORDER BY pool_key_hash ASC, credential_tag ASC, staking_key ASC;
 
 -- name: DeleteRewardPoolInputsForEpoch :exec
 DELETE FROM reward_pool_input WHERE epoch = ?;
-
--- name: DeleteRewardStakeInputsForEpoch :exec
-DELETE FROM reward_stake_input WHERE epoch = ?;
 
 -- name: SaveRewardPoolOutput :one
 INSERT INTO reward_pool_output (

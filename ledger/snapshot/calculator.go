@@ -64,6 +64,38 @@ type StakeDistribution struct {
 	// to a check that compares the pool rows against it, because both sides
 	// are short by the same amount.
 	TotalActiveStake uint64
+
+	// Incremental is set when StakeInputs lists only the credentials the
+	// capture re-read, not every credential; see IncrementalStakeInputs.
+	Incremental *IncrementalStakeInputs
+	// liveSnapPoint marks a distribution read from the live rows at the SNAP
+	// point, the only read whose stored inputs can serve as the base of the
+	// next incremental capture.
+	liveSnapPoint bool
+	// pointerRefs lists the credentials whose stake included pointer stake,
+	// which changes with no write to their live rows.
+	pointerRefs []models.StakeCredentialRef
+	// fullReason says why a snap-point read covered every credential.
+	fullReason string
+}
+
+// IncrementalStakeInputs describes a distribution whose PoolStakes,
+// DelegatorCount and totals cover every credential but whose StakeInputs hold
+// only the stake inputs of Candidates: the credentials whose input may differ
+// from the one stored for BaseEpoch. Every other credential keeps the stored
+// input.
+type IncrementalStakeInputs struct {
+	BaseEpoch  uint64
+	Candidates []models.StakeCredentialRef
+	// Owners lists the credentials of the pool owners, whose stored inputs
+	// the owner flag can change without a write to their live rows. It is
+	// set while the reward inputs are built.
+	Owners []models.StakeCredentialRef
+	// RewardStakes and RewardDelegators are the reward-input view of each
+	// pool: its stake and the number of its credentials holding a positive
+	// stake, for the pools that have any.
+	RewardStakes     map[lcommon.PoolKeyHash]uint64
+	RewardDelegators map[lcommon.PoolKeyHash]uint64
 }
 
 // stakeFetchPools returns the pool set a snapshot's stake must be fetched for:

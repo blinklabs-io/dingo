@@ -379,6 +379,66 @@ func (s stagingLedgerDB) GetEpochs(txn ledgerdb.Txn) ([]models.Epoch, error) {
 	return s.epochsWhere(txn, nil)
 }
 
+// latestEpochReader is the optional EpochStateReader read of the newest epoch
+// row alone.
+type latestEpochReader interface {
+	LatestEpoch() (*models.Epoch, error)
+}
+
+func (s stagingLedgerDB) GetLatestEpoch(txn ledgerdb.Txn) (*models.Epoch, error) {
+	if e, ok, err := s.latestEpochFromSet(txn); ok || err != nil {
+		return e, err
+	}
+	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
+		var best *models.Epoch
+		for _, e := range view {
+			if best == nil || e.EpochId > best.EpochId {
+				c := e
+				best = &c
+			}
+		}
+		return best
+	})
+}
+
+// latestEpochFromSet reads the newest epoch without listing every row: the
+// set's newest row, or a staged epoch when one is newer. ok is false when the
+// set cannot answer that way or a staged rollback may have removed the newest
+// row, and the caller reads the whole view.
+func (s stagingLedgerDB) latestEpochFromSet(
+	txn ledgerdb.Txn,
+) (*models.Epoch, bool, error) {
+	r, mode := s.ls.epochStateReader(txn)
+	if !mode || r == nil {
+		return nil, false, nil
+	}
+	lr, ok := r.(latestEpochReader)
+	if !ok {
+		return nil, false, nil
+	}
+	s.ls.utxoSetApplyMu.RLock()
+	defer s.ls.utxoSetApplyMu.RUnlock()
+	ops := s.ls.stagedEpochStateOps(txn)
+	for _, o := range ops {
+		if o.rollbackTo != nil {
+			return nil, false, nil
+		}
+	}
+	best, err := lr.LatestEpoch()
+	if err != nil {
+		return nil, true, err
+	}
+	for _, o := range ops {
+		for _, e := range o.epochs {
+			if best == nil || e.EpochId >= best.EpochId {
+				c := e
+				best = &c
+			}
+		}
+	}
+	return best, true, nil
+}
+
 func (s stagingLedgerDB) GetEpochsByEra(
 	eraId uint,
 	txn ledgerdb.Txn,

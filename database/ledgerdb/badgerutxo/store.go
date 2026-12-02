@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
 	"sync"
@@ -124,6 +125,11 @@ type Store struct {
 	memTableSize int64
 	// blockCacheSize replaces Badger's block cache size when positive.
 	blockCacheSize int64
+	// stakeCodec names the credential of a stake sum; see
+	// WithStakeKeyCodec.
+	stakeCodec StakeKeyCodec
+	// log receives the progress of long rebuilds; nil discards it.
+	log *slog.Logger
 }
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
@@ -184,6 +190,34 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if err := s.migrateLayout(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: migrate %s: %w", dir, err)
+	}
+	// A store that cannot maintain the DRep power rows must not leave rows
+	// that a later writer would let go stale. A partial bootstrap holds none.
+	if partial, err := s.BootstrapIncomplete(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if partial {
+		return s, nil
+	}
+	if !s.powerEnabled() {
+		if err := s.invalidateDRepPower(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+		if err := s.InvalidatePoolStake(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+	} else if err := s.EnsureDRepPower(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if err := s.EnsurePoolStake(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	}
+	if err := s.EnsureSpanIndex(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	return s, nil
 }
@@ -536,6 +570,9 @@ type LedgerBatch struct {
 	// RewardBlocks are changes to the reward block rows, in order, after
 	// Rows.
 	RewardBlocks []RewardBlockOp
+	// StakeCapture are changes to the stake capture record, applied in order
+	// once the rest of the batch has committed.
+	StakeCapture []StakeCaptureOp
 }
 
 // ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces are
@@ -565,8 +602,12 @@ func (s *Store) ApplyLedgerBatch(
 	changes := batch.Changes
 	var res ApplyResult
 	var pending bool
+	var startSeq uint64
 	if err := s.view(func(txn *badger.Txn) error {
 		var err error
+		if startSeq, err = readJournalSeq(txn); err != nil {
+			return err
+		}
 		_, pending, err = readPendingRollback(txn)
 		return err
 	}); err != nil {
@@ -622,6 +663,13 @@ func (s *Store) ApplyLedgerBatch(
 		return ApplyResult{}, fmt.Errorf(
 			"badgerutxo: apply %d changes at slot %d: %w",
 			len(changes), slot, err,
+		)
+	}
+	if err := s.applyStakeCapture(
+		batch.StakeCapture, startSeq, batch.DeleteNoncesAfter != nil,
+	); err != nil {
+		return ApplyResult{}, fmt.Errorf(
+			"badgerutxo: apply stake capture: %w", err,
 		)
 	}
 	return res, nil
