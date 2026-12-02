@@ -122,6 +122,9 @@ const (
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
 	assetHoldingDeletedSlotSchemaRelease                = "asset-holding-deleted-slot"
+	drepVotingPowerSchemaRelease                        = "drep-voting-power"
+	drepPendingTotalsSchemaRelease                      = "drep-pending-credit"
+	poolLiveStakeFundedSchemaRelease                    = "pool-live-stake-funded"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -662,6 +665,19 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = assetHoldingDeletedSlotBackfill
 			migration.BatchSize = assetHoldingDeletedSlotBatchSize
+		}
+		if version.Name == drepVotingPowerSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepVotingPowerBackfill(dialect)
+		}
+		if version.Name == drepPendingTotalsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepPendingCreditBackfill(dialect)
+		}
+		if version.Name == poolLiveStakeFundedSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolLiveStakeFundedBackfill
+			migration.BatchSize = poolLiveStakeBatchPools
 		}
 		ret = append(ret, migration)
 	}

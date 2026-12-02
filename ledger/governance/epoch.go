@@ -133,6 +133,12 @@ type EpochInput struct {
 	// preBumpDRepExpiry holds DRep expiries from before the boundary's
 	// dormancy bump; ProcessEpoch sets it for RATIFY.
 	preBumpDRepExpiry map[string]uint64
+	// preBumpActiveDRepCount is the number of DReps eligible to vote in
+	// NewEpoch under preBumpDRepExpiry, counted from the same load. It is
+	// set only when RATIFY runs in the boundary transaction; a deferred
+	// Decide recounts from its own snapshot.
+	preBumpActiveDRepCount    int
+	hasPreBumpActiveDRepCount bool
 	// PendingTreasuryDonations is PrevEpoch's treasury donation total, which
 	// the caller moves into the treasury after ProcessEpoch returns. The
 	// RATIFY pass counts it, because Conway's EPOCH rule adds donations to
@@ -484,7 +490,9 @@ func ProcessEpoch(
 	// bump (Epoch.lagda.md passes the pre-bump state to RATIFIES; the bump
 	// only reaches the output state). Capture them here: a deferred Decide
 	// runs against a snapshot that already holds the bump.
-	preBumpExpiry, err := snapshotDRepExpiries(ctx, in.DB, in.Txn)
+	preBumpExpiry, preBumpActive, err := snapshotDRepExpiries(
+		ctx, in.DB, in.Txn, in.NewEpoch,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot drep expiries: %w", err)
 	}
@@ -519,15 +527,22 @@ func ProcessEpoch(
 	ratificationTreasury += in.PendingTreasuryDonations
 
 	plan := &RatificationPlan{
-		in:                *in,
-		out:               *out,
-		conwayPParams:     conwayPParams,
-		treasuryRemaining: ratificationTreasury,
+		in:                      *in,
+		out:                     *out,
+		conwayPParams:           conwayPParams,
+		treasuryRemaining:       ratificationTreasury,
+		boundaryTxn:             in.Txn,
+		boundaryActiveDRepCount: preBumpActive,
 	}
 	plan.in.Txn = nil
 	plan.in.preBumpDRepExpiry = preBumpExpiry
-	if in.DeferRatification &&
-		(in.CurrentBoundarySPOState != nil || in.BoundarySPOStateDeferred) {
+	deferring := in.DeferRatification &&
+		(in.CurrentBoundarySPOState != nil || in.BoundarySPOStateDeferred)
+	if !deferring {
+		plan.in.preBumpActiveDRepCount = preBumpActive
+		plan.in.hasPreBumpActiveDRepCount = true
+	}
+	if deferring {
 		out.Ratification = plan
 		return out, nil
 	}
@@ -562,6 +577,12 @@ type RatificationPlan struct {
 	// writes, such as the epoch's donations, so a RATIFY seed derived from
 	// the pots belongs here, not in Decide.
 	treasuryRemaining uint64
+	// boundaryTxn is the boundary transaction, and boundaryActiveDRepCount the
+	// voter count counted in it under the pre-bump expiries. A Decide in that
+	// transaction reuses the count; one in any other transaction reads its own
+	// snapshot, which may hold DReps registered after the boundary.
+	boundaryTxn             ledgerdb.Txn
+	boundaryActiveDRepCount int
 }
 
 // Epoch returns the epoch whose opening boundary the plan ratifies at.
@@ -588,6 +609,10 @@ func (p *RatificationPlan) Decide(
 		return nil, errors.New("ratification plan has no boundary SPO state")
 	}
 	in.Txn = txn
+	if txn != nil && txn == p.boundaryTxn {
+		in.preBumpActiveDRepCount = p.boundaryActiveDRepCount
+		in.hasPreBumpActiveDRepCount = true
+	}
 	out := p.out
 	return decideRatification(
 		ctx,
@@ -672,14 +697,9 @@ func decideRatification(
 		DelegatorInactivityOn: in.DelegatorInactivityOn,
 	}
 
-	// Active set changes as we ratify; snapshot once.
-	activeDRepCount, err := countActiveDRepsWithExpiries(
-		ctx,
-		in.DB,
-		in.Txn,
-		in.NewEpoch,
-		in.preBumpDRepExpiry,
-	)
+	// Active set changes as we ratify; snapshot once. The boundary counted
+	// it from the same DRep load that captured the pre-bump expiries.
+	activeDRepCount, err := in.activeDRepCountForRatify(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("count active dreps: %w", err)
 	}
@@ -1585,16 +1605,17 @@ func predictedBoundaryStakeEpochFor(currentEpoch uint64) uint64 {
 	return currentEpoch
 }
 
-// countActiveDReps returns the number of credential-backed DReps
-// eligible to vote in currentEpoch. AlwaysAbstain / AlwaysNoConfidence
-// virtual DReps are not counted.
-func countActiveDReps(
+// activeDRepCountForRatify returns the boundary's precomputed voter count
+// when one was captured, and otherwise counts under the pre-bump expiries.
+func (in *EpochInput) activeDRepCountForRatify(
 	ctx context.Context,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-	currentEpoch uint64,
 ) (int, error) {
-	return countActiveDRepsWithExpiries(ctx, db, txn, currentEpoch, nil)
+	if in.hasPreBumpActiveDRepCount {
+		return in.preBumpActiveDRepCount, nil
+	}
+	return countActiveDRepsWithExpiries(
+		ctx, in.DB, in.Txn, in.NewEpoch, in.preBumpDRepExpiry,
+	)
 }
 
 // countActiveDRepsWithExpiries is countActiveDReps with stored DRep expiries
@@ -1613,6 +1634,28 @@ func countActiveDRepsWithExpiries(
 	active := 0
 	for _, drep := range dreps {
 		if drepActiveAtEpoch(drep, currentEpoch, expiryOverride) {
+			active++
+		}
+	}
+	return active, nil
+}
+
+// countActiveDReps returns the number of credential-backed DReps
+// eligible to vote in currentEpoch. AlwaysAbstain / AlwaysNoConfidence
+// virtual DReps are not counted.
+func countActiveDReps(
+	ctx context.Context,
+	db ledgerdb.LedgerDB,
+	txn ledgerdb.Txn,
+	currentEpoch uint64,
+) (int, error) {
+	dreps, err := db.GetActiveDreps(ctx, txn)
+	if err != nil {
+		return 0, err
+	}
+	active := 0
+	for _, drep := range dreps {
+		if drepActiveAtEpoch(drep, currentEpoch, nil) {
 			active++
 		}
 	}
@@ -1643,23 +1686,30 @@ func drepExpiryKey(drep *models.Drep) string {
 	}.MapKey()
 }
 
-// snapshotDRepExpiries returns every registered DRep's stored expiry epoch.
+// snapshotDRepExpiries returns every registered DRep's stored expiry epoch
+// and how many of them may vote in currentEpoch, from one DRep load.
 func snapshotDRepExpiries(
 	ctx context.Context,
 	db ledgerdb.LedgerDB,
 	txn ledgerdb.Txn,
-) (map[string]uint64, error) {
+	currentEpoch uint64,
+) (map[string]uint64, int, error) {
 	dreps, err := db.GetActiveDreps(ctx, txn)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	expiries := make(map[string]uint64, len(dreps))
+	active := 0
 	for _, drep := range dreps {
-		if drep != nil {
-			expiries[drepExpiryKey(drep)] = drep.ExpiryEpoch
+		if drep == nil {
+			continue
+		}
+		expiries[drepExpiryKey(drep)] = drep.ExpiryEpoch
+		if drepActiveAtEpoch(drep, currentEpoch, nil) {
+			active++
 		}
 	}
-	return expiries, nil
+	return expiries, active, nil
 }
 
 func committeeNoConfidenceState(

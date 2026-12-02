@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/require"
@@ -495,4 +496,75 @@ func TestTransactionRedeemerMetadataUsesSortedInputs(t *testing.T) {
 	key := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 0}
 	require.Contains(t, metadata, key)
 	require.Equal(t, hex.EncodeToString(scriptHash), metadata[key].ScriptHash)
+}
+
+// A guarding redeemer (tag 6) indexes the body's guards set (key 14) in
+// serialized order and names the script of the credential at that position.
+// A key-hash guard and an index past the set have no script to name.
+func TestTransactionRedeemerMetadataResolvesGuardingRedeemer(t *testing.T) {
+	t.Parallel()
+	adapter, _, _ := newDBBackedAdapter(t)
+	keyGuard := bytes.Repeat([]byte{0xa1}, lcommon.AddressHashSize)
+	scriptGuard := bytes.Repeat([]byte{0xa2}, lcommon.AddressHashSize)
+	policy := bytes.Repeat([]byte{0xa3}, lcommon.AddressHashSize)
+
+	// #6.258([[1, scriptGuard], [0, keyGuard]]): the script guard is
+	// serialized first although a sorted set would put the key-hash
+	// credential first, so the indices only hold in serialized order.
+	guardsCbor := []byte{0xd9, 0x01, 0x02, 0x82, 0x82, 0x01, 0x58, 0x1c}
+	guardsCbor = append(guardsCbor, scriptGuard...)
+	guardsCbor = append(guardsCbor, 0x82, 0x00, 0x58, 0x1c)
+	guardsCbor = append(guardsCbor, keyGuard...)
+	var guards dijkstra.DijkstraGuards
+	_, err := cbor.Decode(guardsCbor, &guards)
+	require.NoError(t, err)
+
+	mint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
+		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
+			lcommon.NewBlake2b224(policy): {
+				cbor.NewByteString([]byte("G")): big.NewInt(1),
+			},
+		},
+	)
+	decoded := &dijkstra.DijkstraTransaction{
+		Body: dijkstra.DijkstraTransactionBody{
+			TxMint:   &mint,
+			TxGuards: &guards,
+		},
+	}
+	hash := fill32(0xa4)
+	metadataFor := func(redeemers ...models.Redeemer) (
+		map[lcommon.RedeemerKey]transactionRedeemerMetadata,
+		error,
+	) {
+		return adapter.transactionRedeemerMetadata(
+			hash,
+			&models.Transaction{Redeemers: redeemers},
+			decoded,
+			lcommon.ProtocolVersionDijkstra,
+		)
+	}
+
+	metadata, err := metadataFor(
+		models.Redeemer{Tag: uint8(lcommon.RedeemerTagMint), Index: 0},
+		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 0},
+	)
+	require.NoError(t, err)
+	guardKey := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagGuarding, Index: 0}
+	mintKey := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint, Index: 0}
+	require.Contains(t, metadata, guardKey)
+	require.Equal(t, hex.EncodeToString(scriptGuard), metadata[guardKey].ScriptHash)
+	require.Nil(t, metadata[guardKey].DatumHash)
+	require.Contains(t, metadata, mintKey)
+	require.Equal(t, hex.EncodeToString(policy), metadata[mintKey].ScriptHash)
+	require.Equal(t, "guard", redeemerPurpose(lcommon.RedeemerTagGuarding))
+
+	_, err = metadataFor(
+		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 1},
+	)
+	require.ErrorContains(t, err, "not a script credential")
+	_, err = metadataFor(
+		models.Redeemer{Tag: uint8(lcommon.RedeemerTagGuarding), Index: 2},
+	)
+	require.ErrorContains(t, err, "guard index 2 out of range")
 }

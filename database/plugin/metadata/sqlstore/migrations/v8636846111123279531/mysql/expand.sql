@@ -1,0 +1,1 @@
+CREATE TABLE IF NOT EXISTS `drep_pending_credit` (`epoch` BIGINT NOT NULL,`drep_type` BIGINT NOT NULL,`drep` VARBINARY(255) NOT NULL,`amount` BIGINT NOT NULL DEFAULT 0,PRIMARY KEY (`epoch`,`drep_type`,`drep`));

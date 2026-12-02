@@ -24,12 +24,18 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/mempool"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -583,4 +589,75 @@ func TestTransactionSubmitInputResolutionFailureIsNotARejection(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLedgerUnavailable)
 	assert.NotErrorIs(t, err, ErrTransactionRejected)
 	assert.ErrorIs(t, err, mempool.ErrInputResolution)
+}
+
+// eraTaggedErr stands in for the mempool's validation error, which names the
+// era the transaction was validated in.
+type eraTaggedErr struct {
+	era uint
+	err error
+}
+
+func (e eraTaggedErr) Error() string       { return e.err.Error() }
+func (e eraTaggedErr) Unwrap() error       { return e.err }
+func (e eraTaggedErr) SubmissionEra() uint { return e.era }
+
+// cardano-node rejects a Conway transaction none of whose spending inputs
+// exist in its mempool rule, ahead of the ledger rules, so only that case
+// takes the mempool's message.
+func TestHandleTransactionSubmitAllInputsSpent(t *testing.T) {
+	t.Parallel()
+	tx, err := safedecode.Transaction(conway.EraIdConway, submitTestTxCbor(t))
+	require.NoError(t, err)
+	const mempoolMessage = `{"contents":{"contents":{"contents":{` +
+		`"era":"ShelleyBasedEraConway","error":["ConwayMempoolFailure ` +
+		`\"All inputs are spent. Transaction has probably already been ` +
+		`included\""],"kind":"ShelleyTxValidationError"},` +
+		`"tag":"TxValidationErrorInCardanoMode"},` +
+		`"tag":"TxCmdTxSubmitValidationError"},"tag":"TxSubmitFail"}`
+	for _, tc := range []struct {
+		name      string
+		era       uint
+		badInputs []lcommon.TransactionInput
+		spent     bool
+	}{
+		{"all spending inputs", conway.EraIdConway, tx.Inputs(), true},
+		{"collateral only", conway.EraIdConway, tx.Collateral(), false},
+		{"before conway", babbage.EraIdBabbage, tx.Inputs(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			submitErr := fmt.Errorf("validate transaction: %w", eraTaggedErr{
+				era: tc.era,
+				err: errors.Join(fmt.Errorf(
+					"conway utxo validation rule 0: %w",
+					shelley.BadInputsUtxoError{Inputs: tc.badInputs},
+				)),
+			})
+			b := newTestBlockfrost(&NodeAdapter{
+				submitter: &stubSubmitter{err: submitErr},
+			})
+			req := httptest.NewRequest(
+				http.MethodPost,
+				"/api/v0/tx/submit",
+				bytes.NewReader(submitTestTxCbor(t)),
+			)
+			req.Header.Set("Content-Type", "application/cbor")
+			w := httptest.NewRecorder()
+			b.handleTransactionSubmit(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var resp ErrorResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			if tc.spent {
+				assert.Equal(t, mempoolMessage, resp.Message)
+			} else {
+				assert.True(
+					t,
+					strings.HasPrefix(resp.Message, "Transaction rejected: "),
+					resp.Message,
+				)
+			}
+		})
+	}
 }

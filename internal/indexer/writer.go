@@ -852,7 +852,7 @@ func (w *Writer) deriveAndIndex(
 	blocks []models.Block,
 ) error {
 	if err := w.derive.BeginBatch(ctx, txn); err != nil {
-		return fmt.Errorf("credit pending rewards: %w", err)
+		return fmt.Errorf("compact reward credits: %w", err)
 	}
 	rest := blocks
 	for len(rest) > 0 {
@@ -861,10 +861,19 @@ func (w *Writer) deriveAndIndex(
 			return err
 		}
 		if n > 0 {
+			if err := w.derive.FoldWithdrawals(ctx, txn, rest[:n]); err != nil {
+				return fmt.Errorf("credit withdrawn rewards: %w", err)
+			}
 			if err := w.indexBlocks(ctx, txn, rest[:n]); err != nil {
 				return err
 			}
 			w.derive.Indexed(rest[n-1])
+			// The reward update window is judged by the newest indexed block,
+			// so a segment that first passes the window before its epoch's
+			// boundary still computes a chunk ahead of it.
+			if err := w.derive.PrecomputeRewards(ctx, txn); err != nil {
+				return fmt.Errorf("precompute rewards: %w", err)
+			}
 			rest = rest[n:]
 			continue
 		}

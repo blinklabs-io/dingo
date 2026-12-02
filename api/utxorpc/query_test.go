@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/big"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -56,6 +57,10 @@ type byronLedgerStub struct {
 	// there is no useful ledger tip to report alongside an absent parameter
 	// set, and the lookup is not free.
 	tipCalls int
+}
+
+func (s *byronLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
 }
 
 func (s *byronLedgerStub) GetCurrentPParams() lcommon.ProtocolParameters {

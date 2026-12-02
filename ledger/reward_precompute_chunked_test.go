@@ -67,7 +67,7 @@ func chunkedFixtureCredential(domain byte, index uint64) []byte {
 // exists so the chunked precompute can be exercised across more than one
 // chunk with a small rewardPrecomputeChunkPoolsOverride.
 func seedMultiPoolRewardPrecomputeFixture(
-	t *testing.T,
+	t testing.TB,
 	poolCount, delegatorsPerPool int,
 	protocolMajor uint,
 ) (*LedgerState, *database.Database) {
@@ -197,7 +197,7 @@ func TestApplyStakeRewardsValidationOnlyDoesNotStopNode(t *testing.T) {
 // seedMultiPoolRewardInputs writes seedMultiPoolRewardPrecomputeFixture's
 // reward round into db, on any metadata backend.
 func seedMultiPoolRewardInputs(
-	t *testing.T,
+	t testing.TB,
 	db *database.Database,
 	poolCount, delegatorsPerPool int,
 	protocolMajor uint,

@@ -819,6 +819,25 @@ func (a Adapter) SaveRewardStakeInputs(
 	return a.db.Metadata().SaveRewardStakeInputs(inputs, metaTxn(txn))
 }
 
+func (a Adapter) SaveRewardStakeInputSet(
+	epoch uint64,
+	inputs []*models.RewardStakeInput,
+	txn ledgerdb.Txn,
+) error {
+	if err := a.requireMetadata(nodesettings.FamilyRewardInputs); err != nil {
+		return err
+	}
+	// SaveRewardStakeInputs only adds rows, so a store without the set
+	// capability cannot replace an epoch's set.
+	store, ok := a.db.Metadata().(metadata.RewardStakeInputSetStore)
+	if !ok {
+		return errors.New(
+			"dbadapter: metadata store cannot replace a reward stake input set",
+		)
+	}
+	return store.SaveRewardStakeInputSet(epoch, inputs, metaTxn(txn))
+}
+
 func (a Adapter) TakeRewardEligibilityRecheck(
 	txn ledgerdb.Txn,
 ) ([]models.StakeCredentialRef, error) {
@@ -2066,6 +2085,10 @@ func (a Adapter) GetEpochs(txn ledgerdb.Txn) ([]models.Epoch, error) {
 	return a.db.GetEpochs(dbTxn(txn))
 }
 
+func (a Adapter) GetLatestEpoch(txn ledgerdb.Txn) (*models.Epoch, error) {
+	return a.db.GetLatestEpoch(dbTxn(txn))
+}
+
 func (a Adapter) GetEpochsByEra(
 	eraId uint,
 	txn ledgerdb.Txn,
@@ -2840,3 +2863,93 @@ func factFlag(v any) bool {
 	}
 	return factUint(v) != 0
 }
+
+// metadataCapture returns the metadata store's stake capture, or false when
+// it keeps none.
+func (a Adapter) metadataCapture() (metadata.RewardStakeCaptureStore, bool) {
+	if err := a.requireMetadata(nodesettings.FamilyAccounts); err != nil {
+		return nil, false
+	}
+	store, ok := a.db.Metadata().(metadata.RewardStakeCaptureStore)
+	return store, ok
+}
+
+var errNoStakeCapture = errors.New("metadata store keeps no stake capture")
+
+func (a Adapter) BeginRewardStakeCapture(
+	epoch uint64,
+	txn ledgerdb.Txn,
+) (*models.RewardStakeCaptureBase, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, nil
+	}
+	return store.BeginRewardStakeCapture(epoch, metaTxn(txn))
+}
+
+func (a Adapter) GetLiveStakeInputsForCredentials(
+	refs []models.StakeCredentialRef,
+	txn ledgerdb.Txn,
+) ([]*models.RewardStakeInput, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, errNoStakeCapture
+	}
+	return store.GetLiveStakeInputsForCredentials(refs, metaTxn(txn))
+}
+
+func (a Adapter) GetLivePoolDelegators(
+	pools [][]byte,
+	txn ledgerdb.Txn,
+) ([]models.StakeCredentialRef, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, errNoStakeCapture
+	}
+	return store.GetLivePoolDelegators(pools, metaTxn(txn))
+}
+
+func (a Adapter) GetOpenRewardStakeInputs(
+	refs []models.StakeCredentialRef,
+	txn ledgerdb.Txn,
+) ([]*models.RewardStakeInput, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, errNoStakeCapture
+	}
+	return store.GetOpenRewardStakeInputs(refs, metaTxn(txn))
+}
+
+func (a Adapter) SaveRewardStakeInputDelta(
+	epoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	inputs []*models.RewardStakeInput,
+	candidates []models.StakeCredentialRef,
+	excludedPools [][]byte,
+	txn ledgerdb.Txn,
+) error {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return errNoStakeCapture
+	}
+	return store.SaveRewardStakeInputDelta(
+		epoch, capturedSlot, boundarySlot, inputs, candidates,
+		excludedPools, metaTxn(txn),
+	)
+}
+
+func (a Adapter) FinalizeRewardStakeCapture(
+	epoch uint64,
+	valid bool,
+	sticky []models.StakeCredentialRef,
+	txn ledgerdb.Txn,
+) error {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil
+	}
+	return store.FinalizeRewardStakeCapture(epoch, valid, sticky, metaTxn(txn))
+}
+
+var _ ledgerdb.RewardStakeCapture = Adapter{}

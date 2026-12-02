@@ -892,8 +892,12 @@ func newUtxorpcConnectHarness(
 		Logger:                slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		CardanoNodeConfig:     nodeCfg,
 		ManualBlockProcessing: true,
+		// Nonzero sizes keep NewLedgerState from replacing the config with
+		// the defaults, which would drop Disabled and start workers.
 		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
-			Disabled: true,
+			WorkerPoolSize: 1,
+			TaskQueueSize:  1,
+			Disabled:       true,
 		},
 	})
 	require.NoError(t, err)
@@ -1178,7 +1182,9 @@ func TestConnect_FetchBlock(t *testing.T) {
 	require.NotEmpty(t, out.Msg.GetBlock()[0].GetNativeBytes())
 	blk, err := h.LS.GetBlock(tip.Point)
 	require.NoError(t, err)
-	require.Equal(t, blk.Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blk, out.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 }
 
 func TestConnect_DumpHistory(t *testing.T) {
@@ -1209,9 +1215,9 @@ func TestConnect_DumpHistory(t *testing.T) {
 	require.Len(t, out.Msg.GetBlock(), 3)
 	// start_token is exclusive in the server implementation, so the first page
 	// begins at the block after the token.
-	require.Equal(t, blocks[1].Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
-	require.Equal(t, blocks[2].Cbor, out.Msg.GetBlock()[1].GetNativeBytes())
-	require.Equal(t, blocks[3].Cbor, out.Msg.GetBlock()[2].GetNativeBytes())
+	for i, b := range out.Msg.GetBlock() {
+		requireNativeBlockEnvelope(t, blocks[i+1], b.GetNativeBytes())
+	}
 	require.NotNil(
 		t,
 		out.Msg.GetNextToken(),
@@ -1229,7 +1235,9 @@ func TestConnect_DumpHistory(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, out2.Msg.GetBlock())
-	require.Equal(t, blocks[4].Cbor, out2.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blocks[4], out2.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 }
 
 func TestConnect_DumpHistory_OmittedMaxItemsUsesDefaultPage(t *testing.T) {
@@ -1298,7 +1306,9 @@ func TestConnect_DumpHistory_ByteBudgetReturnsContinuationToken(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 1)
-	require.Equal(t, blocks[1].Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blocks[1], out.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 	require.Equal(t, blocks[1].Hash, out.Msg.GetNextToken().GetHash())
 }
 
@@ -1880,7 +1890,9 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
 		require.NotNil(t, apply.Apply)
 		require.NotEmpty(t, apply.Apply.GetNativeBytes())
-		require.Equal(t, blocks[6+i].Cbor, apply.Apply.GetNativeBytes())
+		requireNativeBlockEnvelope(
+			t, blocks[6+i], apply.Apply.GetNativeBytes(),
+		)
 		require.NotNil(t, stream.Msg().GetTip())
 	}
 
@@ -2347,6 +2359,11 @@ func TestConnect_Beta_ReadState_StakePoolDistribution(t *testing.T) {
 	require.Equal(t, tip.Point.Slot, out.Msg.GetLedgerTip().GetSlot())
 	require.Equal(t, tip.Point.Hash, out.Msg.GetLedgerTip().GetHash())
 	require.Equal(t, tip.BlockNumber, out.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		out.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 // TestConnect_Beta_ReadState_PoolFilter covers the bounded request form over
@@ -2497,6 +2514,10 @@ type tipHeightLedgerStub struct {
 	// blockLookups counts reads of the stored block. The tip carries its own
 	// height, so building a chain point must not need one at all.
 	blockLookups int
+}
+
+func (s *tipHeightLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
 }
 
 func (s *tipHeightLedgerStub) Tip() ochainsync.Tip {

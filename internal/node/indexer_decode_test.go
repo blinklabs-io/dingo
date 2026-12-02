@@ -206,3 +206,53 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 		"the writer recomputed offsets the workers had computed",
 	)
 }
+
+// refreshEpochs keeps its list while the newest stored epoch is unchanged,
+// appends the epochs a boundary adds, and drops the ones a rollback deletes.
+func TestRefreshEpochsFollowsAppendAndRollback(t *testing.T) {
+	t.Parallel()
+	db := newIndexerTestDB(t)
+	bf := NewBackfill(db, nil, slog.Default())
+	seed := func(epoch, start uint64) {
+		require.NoError(t, db.SetEpoch(
+			start, epoch, nil, nil, nil, nil, 6, 1, 100, nil,
+		))
+	}
+	refresh := func() {
+		require.NoError(t, db.Transaction(context.Background(), true).Do(
+			func(txn *database.Txn) error { return bf.refreshEpochs(txn) },
+		))
+	}
+	ids := func() []uint64 {
+		out := make([]uint64, len(bf.epochs))
+		for i, e := range bf.epochs {
+			out[i] = e.EpochId
+		}
+		return out
+	}
+
+	seed(0, 0)
+	seed(1, 100)
+	refresh()
+	require.Equal(t, []uint64{0, 1}, ids())
+
+	// Unchanged newest epoch: the held slice is kept, not re-read.
+	held := bf.epochs
+	refresh()
+	require.Equal(t, []uint64{0, 1}, ids())
+	require.Same(t, &held[0], &bf.epochs[0])
+
+	seed(2, 200)
+	refresh()
+	require.Equal(t, []uint64{0, 1, 2}, ids())
+
+	require.NoError(t, db.DeleteEpochsAfterSlot(100, nil))
+	refresh()
+	require.Equal(t, []uint64{0, 1}, ids())
+
+	// The deleted epoch is rewritten with different content under a new row.
+	seed(2, 250)
+	refresh()
+	require.Equal(t, []uint64{0, 1, 2}, ids())
+	require.Equal(t, uint64(250), bf.epochs[2].StartSlot)
+}

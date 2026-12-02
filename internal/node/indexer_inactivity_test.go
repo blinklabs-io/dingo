@@ -87,7 +87,7 @@ func TestDerivedInactivityEqualsTheLedgers(t *testing.T) {
 
 	// A window that expires no account within the chain leaves every other
 	// fact as it is without the gate.
-	golden, got := readGolden(t), factDump(t, raw)
+	golden, got := readGolden(t), factDump(t, idx, raw)
 	for _, n := range factTableNames() {
 		if n == "account" {
 			continue

@@ -59,7 +59,7 @@ func TestHandleAccountHistoryErrors(t *testing.T) {
 			status int
 			text   string
 		}{
-			{ErrInvalidStakeAddress, http.StatusBadRequest, "Invalid stake address"},
+			{ErrInvalidStakeAddress, http.StatusBadRequest, "Invalid or malformed stake address format."},
 			{models.ErrAccountNotFound, http.StatusNotFound, "has not been found"},
 			{ErrHistoryNotRetained, http.StatusNotFound, "not retained by this node"},
 			{errors.New("boom"), http.StatusInternalServerError, "failed to retrieve"},

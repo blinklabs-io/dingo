@@ -742,7 +742,9 @@ func (a *NodeAdapter) CurrentEpoch(
 			err,
 		)
 	}
-	return a.epochInfoFor(ctx, tipEpoch, tip.Point.Slot)
+	// The latest epoch keeps answering while a bootstrap's backfill is still
+	// filling in the blocks below the anchor.
+	return a.epochInfoFor(ctx, tipEpoch, tip.Point.Slot, false)
 }
 
 // CurrentProtocolParams returns the current protocol
@@ -3615,14 +3617,14 @@ type assetFilter struct {
 	assetName []byte
 }
 
-func (a *NodeAdapter) addressUTXOs(ctx context.Context,
+// parseUTxOAddress parses the address of a UTxO listing. Errors wrap
+// ErrInvalidAddress.
+func (a *NodeAdapter) parseUTxOAddress(
 	address string,
-	params PaginationParams,
-	filter *assetFilter,
-) ([]AddressUTXOInfo, int, error) {
+) (lcommon.Address, error) {
 	addr, err := lcommon.NewAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
+		return lcommon.Address{}, fmt.Errorf(
 			"parse address %q: %w: %w",
 			address,
 			ErrInvalidAddress,
@@ -3632,11 +3634,29 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	// The match is on the exact address, so a foreign-network address would
 	// list nothing rather than being rejected as Blockfrost does.
 	if addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
+		return lcommon.Address{}, fmt.Errorf(
 			"address %q network mismatch: %w",
 			address,
 			ErrInvalidAddress,
 		)
+	}
+	return addr, nil
+}
+
+// ValidateUTxOAddress reports whether the UTxO listings accept address.
+func (a *NodeAdapter) ValidateUTxOAddress(address string) error {
+	_, err := a.parseUTxOAddress(address)
+	return err
+}
+
+func (a *NodeAdapter) addressUTXOs(ctx context.Context,
+	address string,
+	params PaginationParams,
+	filter *assetFilter,
+) ([]AddressUTXOInfo, int, error) {
+	addr, err := a.parseUTxOAddress(address)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	pattern, err := models.ExactUtxoAddressPattern(addr)
@@ -3906,6 +3926,15 @@ func (a *NodeAdapter) AddressTransactions(
 			address,
 			ErrInvalidAddress,
 			err,
+		)
+	}
+	// The match is on the exact address, so a foreign-network address would
+	// list nothing rather than being rejected as Blockfrost does.
+	if addr.NetworkId() != uint(a.networkID()) {
+		return nil, 0, fmt.Errorf(
+			"address %q network mismatch: %w",
+			address,
+			ErrInvalidAddress,
 		)
 	}
 
@@ -4225,6 +4254,10 @@ func (a *NodeAdapter) Transaction(
 // works while the sentinel is the outermost prefix.
 type TransactionRejectedError struct {
 	Cause error
+	// AllInputsSpent marks a Conway rejection in which none of the
+	// transaction's spending inputs exist, the case cardano-node reports as a
+	// mempool failure ahead of every ledger rule.
+	AllInputsSpent bool
 }
 
 func (e *TransactionRejectedError) Error() string {
@@ -4321,7 +4354,10 @@ func (a *NodeAdapter) TransactionSubmit(
 				err,
 			)
 		}
-		return "", &TransactionRejectedError{Cause: err}
+		return "", &TransactionRejectedError{
+			Cause:          err,
+			AllInputsSpent: allSpendInputsMissing(tx, err),
+		}
 	}
 	return tx.Hash().String(), nil
 }
@@ -4495,6 +4531,12 @@ func (a *NodeAdapter) TransactionUTXOs(
 				decodedOutput,
 			)
 		}
+		// Blockfrost reports no consumer for a collateral output, even one a
+		// later transaction spent.
+		var consumedByTx *string
+		if !isCollateralReturn {
+			consumedByTx = optionalHexString(output.SpentAtTxHash)
+		}
 		outputs = append(outputs, TransactionOutputInfo{
 			Address:             address,
 			Amount:              addressAmountsFromUtxo(output),
@@ -4502,6 +4544,7 @@ func (a *NodeAdapter) TransactionUTXOs(
 			DataHash:            optionalHexString(output.DatumHash),
 			InlineDatum:         inlineDatum,
 			ReferenceScriptHash: referenceScriptHash,
+			ConsumedByTx:        consumedByTx,
 			Collateral:          isCollateralReturn,
 		})
 	}
@@ -5405,6 +5448,21 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 			Tag:   lcommon.RedeemerTag(redeemer.Tag),
 			Index: redeemer.Index,
 		}
+		if key.Tag == lcommon.RedeemerTagGuarding {
+			scriptHash, err := guardingRedeemerScriptHash(decodedTx, key.Index)
+			if err != nil {
+				return nil, fmt.Errorf(
+					"resolve guarding redeemer for transaction %x index=%d: %w",
+					hash,
+					redeemer.Index,
+					err,
+				)
+			}
+			ret[key] = transactionRedeemerMetadata{
+				ScriptHash: hex.EncodeToString(scriptHash.Bytes()),
+			}
+			continue
+		}
 		purpose, err := gscript.BuildScriptPurpose(
 			key,
 			resolvedInputs,
@@ -5455,6 +5513,37 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 		ret[key] = metadata
 	}
 	return ret, nil
+}
+
+// guardingRedeemerScriptHash resolves a guarding redeemer, which
+// gscript.BuildScriptPurpose cannot: it takes no guards set. The index is a
+// position in the body's guards (key 14) in serialized order, and only a
+// script credential there names a script.
+func guardingRedeemerScriptHash(
+	tx lcommon.Transaction,
+	index uint32,
+) (lcommon.ScriptHash, error) {
+	var guards []lcommon.Credential
+	if guarded, ok := tx.(interface {
+		GuardingCredentials() []lcommon.Credential
+	}); ok {
+		guards = guarded.GuardingCredentials()
+	}
+	if uint64(index) >= uint64(len(guards)) {
+		return lcommon.ScriptHash{}, fmt.Errorf(
+			"guard index %d out of range of %d guards",
+			index,
+			len(guards),
+		)
+	}
+	guard := guards[index]
+	if guard.CredType != lcommon.CredentialTypeScriptHash {
+		return lcommon.ScriptHash{}, fmt.Errorf(
+			"guard index %d is not a script credential",
+			index,
+		)
+	}
+	return lcommon.ScriptHash(guard.Credential), nil
 }
 
 func (a *NodeAdapter) transactionInputInfoFromUtxo(
@@ -5608,7 +5697,7 @@ func redeemerPurpose(tag lcommon.RedeemerTag) string {
 	case lcommon.RedeemerTagProposing:
 		return "proposing"
 	case lcommon.RedeemerTagGuarding:
-		return "guarding"
+		return "guard"
 	default:
 		return ""
 	}

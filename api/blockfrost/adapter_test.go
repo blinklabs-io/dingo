@@ -1585,7 +1585,7 @@ func TestAddressTransactionsApplyResolvedBoundsToCountAndPage(t *testing.T) {
 	payment := bytes.Repeat([]byte{0x31}, lcommon.AddressHashSize)
 	addr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
-		lcommon.AddressNetworkTestnet,
+		lcommon.AddressNetworkMainnet,
 		payment,
 		nil,
 	)
