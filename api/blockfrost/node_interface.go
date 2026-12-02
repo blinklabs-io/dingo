@@ -563,9 +563,12 @@ type PoolHistoryInfo struct {
 	// ActiveSize is the pool's share of the network's active stake.
 	ActiveSize      float64
 	DelegatorsCount uint64
-	// Rewards is the lovelace distributed to the pool's delegators.
+	// Rewards is the lovelace the pool's leader and members earned, before
+	// it is split between them.
 	Rewards string
-	// Fees is the lovelace the pool operator earned.
+	// Fees is the operator's cut of Rewards: the fixed cost plus the margin
+	// of the remainder, never more than Rewards. When Rewards does not exceed
+	// the fixed cost, Fees equals Rewards.
 	Fees string
 }
 
