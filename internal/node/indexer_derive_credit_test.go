@@ -84,6 +84,7 @@ type stageOnIndex struct {
 func (s *stageOnIndex) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	if !s.done {
@@ -92,7 +93,7 @@ func (s *stageOnIndex) IndexBlocks(
 			return err
 		}
 	}
-	return s.Backfill.IndexBlocks(ctx, txn, blocks)
+	return s.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 func rewardsOf(

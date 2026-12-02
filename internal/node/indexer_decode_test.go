@@ -50,6 +50,19 @@ func decodeTestBlocks(t *testing.T, n int) []models.Block {
 	return blocks
 }
 
+// indexPrepared prepares blocks and indexes them as one batch, as the writer
+// does.
+func indexPrepared(
+	ctx context.Context,
+	bf *Backfill,
+	txn *database.Txn,
+	blocks []models.Block,
+) error {
+	batch := bf.Prepare(ctx, blocks)
+	defer batch.Close()
+	return bf.IndexBlocks(ctx, txn, batch, blocks)
+}
+
 func indexDecodeTestBlocks(
 	ctx context.Context,
 	db *database.Database,
@@ -58,7 +71,7 @@ func indexDecodeTestBlocks(
 ) error {
 	return db.Transaction(context.Background(), true).Do(
 		func(txn *database.Txn) error {
-			return bf.IndexBlocks(ctx, txn, blocks)
+			return indexPrepared(ctx, bf, txn, blocks)
 		},
 	)
 }
@@ -155,18 +168,21 @@ func TestIndexBlocksCancellationStopsDecodeWorkers(t *testing.T) {
 	require.Equal(t, atReturn, calls.Load(), "worker ran after return")
 }
 
-// The decode workers stay within decodeWindow blocks of the writer, so a
-// batch never holds more than that many decoded blocks the writer has not
-// reached. Holding block 0's offsets holds the writer at block 0.
+// The decode workers stay within the decode budget of block bytes the writer
+// has not taken, so a batch never holds more decoded blocks than fit in it.
+// Holding block 0's offsets holds the writer at block 0.
 func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 	t.Parallel()
 	const workers = 2
-	window := decodeWindow(workers)
+	const window = 4
 	blocks := decodeTestBlocks(t, 3*window)
 	db := newIndexerTestDB(t)
 	bf := NewBackfill(db, nil, slog.Default())
 	bf.SetDelegatorInactivityEnabled(false)
 	bf.decodeWorkers = workers
+	for _, b := range blocks[:window] {
+		bf.decodeBytes += len(b.Cbor)
+	}
 	release := make(chan struct{})
 	// A failed assertion must not leave block 0's worker blocked.
 	unblock := sync.OnceFunc(func() { close(release) })
@@ -197,7 +213,7 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 	require.Never(
 		t, func() bool { return calls.Load() > int64(window) },
 		300*time.Millisecond, 5*time.Millisecond,
-		"workers decoded past the window while the writer was held",
+		"workers decoded past the budget while the writer was held",
 	)
 	unblock()
 	require.NoError(t, <-errCh)

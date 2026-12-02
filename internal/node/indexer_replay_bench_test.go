@@ -46,11 +46,12 @@ type batchProbe struct {
 func (p *batchProbe) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	p.batches++
 	p.blocks += len(blocks)
-	return p.Backfill.IndexBlocks(ctx, txn, blocks)
+	return p.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 // sqlStatements sums the store's statement counter over every class.

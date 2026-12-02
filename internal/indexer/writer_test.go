@@ -160,8 +160,20 @@ type syncRowIndexer struct {
 
 const rowPrefix = "test_idx_"
 
+// unprepared is the batch of an indexer with nothing to prepare.
+type unprepared struct{}
+
+func (unprepared) Close() {}
+
+func (s *syncRowIndexer) Prepare(
+	context.Context, []models.Block,
+) PreparedBlocks {
+	return unprepared{}
+}
+
 func (s *syncRowIndexer) IndexBlocks(
-	_ context.Context, txn *database.Txn, blocks []models.Block,
+	_ context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -579,13 +591,14 @@ type sizeLimitedIndexer struct {
 }
 
 func (s *sizeLimitedIndexer) IndexBlocks(
-	ctx context.Context, txn *database.Txn, blocks []models.Block,
+	ctx context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
 ) error {
 	s.calls.Add(1)
 	if len(blocks) > s.limit {
 		return fmt.Errorf("set utxo offset: %v", badger.ErrTxnTooBig)
 	}
-	return s.syncRowIndexer.IndexBlocks(ctx, txn, blocks)
+	return s.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 func TestCatchUpShrinksBatchWhenBlobWritesAreTooBig(t *testing.T) {
@@ -633,12 +646,13 @@ type denseBelowIndexer struct {
 }
 
 func (d *denseBelowIndexer) IndexBlocks(
-	ctx context.Context, txn *database.Txn, blocks []models.Block,
+	ctx context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
 ) error {
 	if blocks[0].Number < d.dense && len(blocks) > d.limit {
 		return fmt.Errorf("set utxo offset: %w", badger.ErrTxnTooBig)
 	}
-	return d.syncRowIndexer.IndexBlocks(ctx, txn, blocks)
+	return d.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 func TestCatchUpGrowsBatchBackAfterTheDenseRegion(t *testing.T) {
@@ -650,8 +664,12 @@ func TestCatchUpGrowsBatchBackAfterTheDenseRegion(t *testing.T) {
 	require.NoError(t, w.CatchUp(t.Context()))
 	requireMatchesChain(t, store, chain.fakeChain)
 	// Blocks 0..7 fail at 8 and commit at 4; the limit climbs back to 8 after
-	// each commit, so the batches past the dense region are full again.
-	require.Equal(t, []int{8, 4, 8, 4, 8, 8, 8, 8}, chain.limits)
+	// each commit, so the batches past the dense region are full again. Each
+	// batch but the last also reads the next one ahead with the limit its
+	// commit leaves: 0..7 at 8 (ahead 8..15, dropped), 0..3 at 4 (ahead
+	// 4..11), 4..11 fails (ahead 12..19, dropped), 4..7 at 4 (ahead 8..15),
+	// then 16..23, 24..31 and 32..39 ahead.
+	require.Equal(t, []int{8, 8, 4, 8, 8, 4, 8, 8, 8, 8}, chain.limits)
 }
 
 // withContent gives every block of the chain a CBOR body of size bytes.
@@ -764,4 +782,53 @@ func TestWriterRefusesABlockHistoryThatDoesNotStartAtGenesis(t *testing.T) {
 	require.ErrorIs(t,
 		testutil.RequireReceive(t, fatal, time.Second, "the stop is reported"),
 		ErrChainNotFromGenesis)
+}
+
+// overlapProbe holds the write of the batch starting at block hold until the
+// batch starting at block next is being prepared, and records whether it had
+// to give up waiting.
+type overlapProbe struct {
+	syncRowIndexer
+	hold, next uint64
+	prepared   chan struct{}
+	gaveUp     atomic.Bool
+}
+
+func (p *overlapProbe) Prepare(
+	ctx context.Context, blocks []models.Block,
+) PreparedBlocks {
+	if blocks[0].Number == p.next {
+		close(p.prepared)
+	}
+	return p.syncRowIndexer.Prepare(ctx, blocks)
+}
+
+func (p *overlapProbe) IndexBlocks(
+	ctx context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
+) error {
+	if blocks[0].Number == p.hold {
+		select {
+		case <-p.prepared:
+		case <-time.After(10 * time.Second):
+			p.gaveUp.Store(true)
+		}
+	}
+	return p.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
+}
+
+// The next batch is read and prepared while the current one is written, so
+// building a batch overlaps the previous batch's statements.
+func TestCatchUpPreparesNextBatchWhileWriting(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(9, "a")
+	idx := &overlapProbe{hold: 3, next: 6, prepared: make(chan struct{})}
+	w := NewWriter(store, chain, idx, nil, 3)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.False(
+		t, idx.gaveUp.Load(),
+		"the batch at block 6 was not prepared while the batch at block 3 was written",
+	)
+	requireMatchesChain(t, store, chain)
 }

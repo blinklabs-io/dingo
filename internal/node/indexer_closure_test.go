@@ -117,7 +117,7 @@ func TestIndexBlocksAppliesCertifiedClosureLikeLiveApply(t *testing.T) {
 			}
 			require.NoError(t, idx.Transaction(context.Background(), true).Do(
 				func(txn *database.Txn) error {
-					return bf.IndexBlocks(context.Background(), txn, blocks)
+					return indexPrepared(context.Background(), bf, txn, blocks)
 				}))
 			require.Equal(
 				t,
@@ -168,7 +168,7 @@ func TestClosureTransactionsToApplySkipsStoredTransactions(t *testing.T) {
 			keep, err := bf.closureTransactionsToApply(ctx, txn, scenario.Txs)
 			require.NoError(t, err)
 			require.Equal(t, []int{0, 1}, keep)
-			if err := bf.IndexBlocks(ctx, txn, []models.Block{
+			if err := indexPrepared(ctx, bf, txn, []models.Block{
 				leiosclosurefixture.Model(scenario.Announcing),
 				leiosclosurefixture.Model(scenario.Certifying),
 			}); err != nil {
@@ -204,7 +204,7 @@ func TestIndexBlocksFailsWhenClosureIsUnavailable(t *testing.T) {
 	bf.SetClosureSource(dledger.NewDatabaseClosureSource(empty))
 	err = idx.Transaction(context.Background(), true).
 		Do(func(txn *database.Txn) error {
-			return bf.IndexBlocks(context.Background(), txn, []models.Block{
+			return indexPrepared(context.Background(), bf, txn, []models.Block{
 				leiosclosurefixture.Model(scenario.Announcing),
 				leiosclosurefixture.Model(scenario.Certifying),
 			})
@@ -229,7 +229,7 @@ func TestRollbackRemovesCertifiedClosure(t *testing.T) {
 			ctx := context.Background()
 			require.NoError(t, idx.Transaction(ctx, true).Do(
 				func(txn *database.Txn) error {
-					return bf.IndexBlocks(ctx, txn, []models.Block{
+					return indexPrepared(ctx, bf, txn, []models.Block{
 						leiosclosurefixture.Model(scenario.Announcing),
 						leiosclosurefixture.Model(scenario.Certifying),
 					})
@@ -293,7 +293,7 @@ func TestIndexBlocksOffsetsFollowStandaloneClosureBacking(t *testing.T) {
 	bf.SetClosureSource(dledger.NewDatabaseClosureSource(core))
 	require.NoError(t, idx.Transaction(ctx, true).Do(
 		func(txn *database.Txn) error {
-			return bf.IndexBlocks(ctx, txn, []models.Block{
+			return indexPrepared(ctx, bf, txn, []models.Block{
 				leiosclosurefixture.Model(scenario.Announcing),
 				leiosclosurefixture.Model(scenario.Certifying),
 			})

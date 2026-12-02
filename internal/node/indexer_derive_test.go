@@ -204,6 +204,7 @@ type missingProbe struct {
 func (p *missingProbe) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	names, err := p.idx.Metadata().(metadata.MissingDeferredIndexLister).
@@ -212,7 +213,7 @@ func (p *missingProbe) IndexBlocks(
 		return err
 	}
 	p.missing = append(p.missing, len(names))
-	return p.Backfill.IndexBlocks(ctx, txn, blocks)
+	return p.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 // Replaying the chain with the deferred indexes dropped derives the same facts
@@ -303,9 +304,10 @@ type failAfterIndex struct {
 func (f *failAfterIndex) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
-	if err := f.Backfill.IndexBlocks(ctx, txn, blocks); err != nil {
+	if err := f.Backfill.IndexBlocks(ctx, txn, batch, blocks); err != nil {
 		return err
 	}
 	f.calls++

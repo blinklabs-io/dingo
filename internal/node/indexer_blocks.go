@@ -15,12 +15,12 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"runtime"
 	"sync"
-	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -47,20 +47,36 @@ func (b *Backfill) AbortIndexing() {
 	b.indexPrimed = false
 }
 
+// Prepare starts decoding blocks and computing their transaction offsets on
+// several goroutines and returns at once. Both depend only on the block
+// bytes, so the writer prepares the next batch while the current one commits.
+func (b *Backfill) Prepare(
+	ctx context.Context,
+	blocks []models.Block,
+) indexer.PreparedBlocks {
+	return b.decodeBlocks(ctx, blocks)
+}
+
 // IndexBlocks writes the history rows of consecutive canonical blocks inside
 // txn, the per-block work of Run without its checkpointing, so the indexer
-// writer can commit rows and tip together. The first block of a call must
-// follow the previous call's last block, or follow the writer's tip after a
-// rollback; the running nonce and epoch state are rebuilt from the stored
-// parent in the second case.
+// writer can commit rows and tip together. blocks is the next run of the
+// blocks batch was prepared from. The first block of a call must follow the
+// previous call's last block, or follow the writer's tip after a rollback;
+// the running nonce and epoch state are rebuilt from the stored parent in the
+// second case.
 func (b *Backfill) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) (retErr error) {
 	b.indexedTxs = 0
 	if len(blocks) == 0 {
 		return nil
+	}
+	dec, ok := batch.(*blockDecoder)
+	if !ok {
+		return fmt.Errorf("indexing blocks: batch of type %T", batch)
 	}
 	defer func() {
 		// The writer rolls txn back on error, taking the rows with it; the
@@ -89,20 +105,16 @@ func (b *Backfill) IndexBlocks(
 	if tracker, ok := acc.(interface{ EnableSizeTracking() }); ok {
 		tracker.EnableSizeTracking()
 	}
-	dec := b.decodeBlocks(ctx, blocks)
-	defer dec.stop()
-	for i, blk := range blocks {
+	for _, blk := range blocks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		select {
-		case <-dec.out[i].ready:
-		case <-ctx.Done():
-			return ctx.Err()
+		decoded, err := dec.take(ctx, blk)
+		if err != nil {
+			return err
 		}
 		b.batchTxnEstimatedBytes += int64(len(blk.Cbor))
-		err := b.indexBlock(ctx, txn, acc, blk, &dec.out[i])
-		dec.release(i)
+		err = b.indexBlock(ctx, txn, acc, blk, &decoded)
 		if err != nil {
 			return fmt.Errorf("indexing block at slot %d: %w", blk.Slot, err)
 		}
@@ -130,24 +142,36 @@ type decodedBlock struct {
 	ready      chan struct{}
 }
 
+// defaultDecodeBytes bounds the block bytes a batch holds decoded ahead of
+// the writer. The writer holds at most two batches, the one it writes and
+// the one it prepares, so twice this bounds the decoded blocks in memory.
+const defaultDecodeBytes = 32 << 20
+
 // blockDecoder decodes a batch's blocks ahead of the writer.
 type blockDecoder struct {
-	out []decodedBlock
-	// slots holds one token per block claimed by a worker and not yet
-	// released by the writer, bounding the decoded blocks held at once.
-	slots chan struct{}
-	quit  chan struct{}
-	wg    sync.WaitGroup
+	blocks []models.Block
+	out    []decodedBlock
+	// next is the block IndexBlocks takes next.
+	next int
+
+	mu   sync.Mutex
+	cond *sync.Cond
+	// claimed is the number of blocks the workers have taken, in order;
+	// held is the bytes of the claimed blocks the writer has not taken.
+	claimed int
+	held    int
+	budget  int
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 // decodeBlocks decodes a batch's blocks and computes their transaction
-// offsets on several goroutines, in block order, and returns at once. Both
-// depend only on the block bytes, so they need not run on the write
-// goroutine. The writer waits on each block's ready channel as it reaches
-// it, and errors stay with their block, so failures are reported where the
-// serial loop would have met them. The workers stay within decodeWindow
-// blocks of the writer, which calls release for each block it is done with.
-// The caller must call stop once the writer is done.
+// offsets on several goroutines, in block order, and returns at once. The
+// writer waits on each block's ready channel as it reaches it, and errors
+// stay with their block, so failures are reported where the serial loop
+// would have met them. The workers hold at most the decode budget of block
+// bytes the writer has not taken, and always the block it waits on. The
+// caller must call Close once the writer is done.
 func (b *Backfill) decodeBlocks(
 	ctx context.Context,
 	blocks []models.Block,
@@ -157,33 +181,28 @@ func (b *Backfill) decodeBlocks(
 		workers = max(runtime.GOMAXPROCS(0)/2, 1)
 	}
 	workers = min(workers, 8, len(blocks))
-	d := &blockDecoder{
-		out:   make([]decodedBlock, len(blocks)),
-		slots: make(chan struct{}, decodeWindow(workers)),
-		quit:  make(chan struct{}),
+	budget := b.decodeBytes
+	if budget <= 0 {
+		budget = defaultDecodeBytes
 	}
+	d := &blockDecoder{
+		blocks: blocks,
+		out:    make([]decodedBlock, len(blocks)),
+		budget: budget,
+	}
+	d.cond = sync.NewCond(&d.mu)
 	for i := range d.out {
 		d.out[i].ready = make(chan struct{})
 	}
-	var next atomic.Int64
 	for range workers {
 		d.wg.Go(func() {
 			for {
-				// Taking the token before claiming the index keeps the
-				// claimed blocks a contiguous run from the writer's
-				// position, so the block the writer waits on always holds a
-				// token and the window cannot deadlock.
-				select {
-				case d.slots <- struct{}{}:
-				case <-d.quit:
-					return
-				}
-				i := int(next.Add(1) - 1)
-				if i >= len(blocks) {
+				i, ok := d.claim()
+				if !ok {
 					return
 				}
 				out := &d.out[i]
-				if !d.stopped() && ctx.Err() == nil {
+				if ctx.Err() == nil {
 					blk := blocks[i]
 					out.parsed, out.err = models.DecodeBlockCbor(
 						blk.Type, blk.Cbor,
@@ -202,32 +221,61 @@ func (b *Backfill) decodeBlocks(
 	return d
 }
 
-func (d *blockDecoder) stopped() bool {
-	select {
-	case <-d.quit:
-		return true
-	default:
-		return false
+// claim takes the next block for a worker once the budget has room for it.
+// Blocks are claimed in order, so the block the writer waits on is claimed
+// whenever the writer has taken every block before it: a block that alone
+// exceeds the budget is claimed once nothing else is held.
+func (d *blockDecoder) claim() (int, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for {
+		if d.closed || d.claimed == len(d.blocks) {
+			return 0, false
+		}
+		size := len(d.blocks[d.claimed].Cbor)
+		if d.held == 0 || d.held+size <= d.budget {
+			d.held += size
+			d.claimed++
+			return d.claimed - 1, true
+		}
+		d.cond.Wait()
 	}
 }
 
-// release drops the writer's reference to block i, which it has received
-// from ready, and lets the workers claim one more block.
-func (d *blockDecoder) release(i int) {
+// take waits for the next block of the batch, which must be blk, and hands
+// it to the writer, freeing its share of the budget.
+func (d *blockDecoder) take(
+	ctx context.Context,
+	blk models.Block,
+) (decodedBlock, error) {
+	i := d.next
+	if i >= len(d.blocks) || !bytes.Equal(d.blocks[i].Hash, blk.Hash) {
+		return decodedBlock{}, fmt.Errorf(
+			"indexing block at slot %d: not the next prepared block", blk.Slot,
+		)
+	}
+	select {
+	case <-d.out[i].ready:
+	case <-ctx.Done():
+		return decodedBlock{}, ctx.Err()
+	}
+	d.next++
+	out := d.out[i]
 	d.out[i] = decodedBlock{}
-	<-d.slots
+	d.mu.Lock()
+	d.held -= len(blk.Cbor)
+	d.mu.Unlock()
+	d.cond.Broadcast()
+	return out, nil
 }
 
-// stop ends the workers early and waits for them.
-func (d *blockDecoder) stop() {
-	close(d.quit)
+// Close ends the workers early and waits for them.
+func (d *blockDecoder) Close() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.cond.Broadcast()
 	d.wg.Wait()
-}
-
-// decodeWindow is how many blocks the decode workers may hold decoded or in
-// flight ahead of the writer.
-func decodeWindow(workers int) int {
-	return 2 * workers
 }
 
 func (b *Backfill) indexBlock(
