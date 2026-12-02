@@ -477,6 +477,14 @@ combines qualified native and reference measurements. Results retain source
 stage identities, capture provenance, measurement populations and uncertainty.
 Comparison with stock IO workbench reports additionally requires a matching
 profile, analysis population and metric mapping.
+`benchci.DecodeIOAnalysisReport` consumes the pinned locli analysis JSON CDF
+shape, including nested cross-host CDFs. It rejects duplicate keys, partial CDF
+objects, invalid centile order and trailing values, and normalizes every JSON
+number to an exact rational. `CompareIOAnalysisReports` compares complete JSON
+pointer metric sets; a missing or extra Dingo projection is an incompatibility,
+not an implicit zero or a reduced comparison population. This adapter does not
+make `resources.json` a stock locli report: a Dingo projection must still map
+each supported native population and unit into the corresponding locli field.
 
 Per-node `first_receptions` retain the earliest peer notice and completed body
 decode for each block. Locally forged blocks are explicitly excluded from peer
