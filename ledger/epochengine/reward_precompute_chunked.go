@@ -270,6 +270,9 @@ func (e *Engine) ResolveStakeRewardPrecomputeRound(
 	if err != nil || !ok {
 		return nil, false, err
 	}
+	if round == nil {
+		return nil, false, errors.New("missing stake reward precompute round")
+	}
 	return round, true, nil
 }
 
