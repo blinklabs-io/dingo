@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
+	"google.golang.org/protobuf/proto"
 )
 
 // sizedHistoryEntry returns an entry whose retained size is about n bytes.
@@ -292,4 +293,22 @@ func TestConnect_WatchTx_RollbackReleasesHistoryBudget(t *testing.T) {
 	)
 	requireWatchTxUndos(t, stream, undoCount)
 	require.Zero(t, h.U.watchHistory.usedBytes())
+}
+
+// The transactions of a block share one containing-block message, so an
+// entry is charged for that block's bytes once, not once per transaction.
+func TestWatchTxEntrySize_ChargesSharedBlockOnce(t *testing.T) {
+	t.Parallel()
+	block := watchTxContainingBlock(7, 3, []byte{7}, make([]byte, 1000))
+	txs := make([]*watch.AnyChainTx, 0, 2)
+	var want int64
+	for i := range 2 {
+		chain := &watch.AnyChainTx_Cardano{
+			Cardano: &cardano.Tx{Hash: []byte{byte(i)}},
+		}
+		want += int64(proto.Size(&watch.AnyChainTx{Chain: chain}))
+		txs = append(txs, &watch.AnyChainTx{Chain: chain, Block: block})
+	}
+	want += int64(proto.Size(block))
+	require.Equal(t, want, watchTxEntrySize(txs))
 }

@@ -405,6 +405,46 @@ func TestBetaWatchTxEncodesBetaFields(t *testing.T) {
 	t.Fatalf("stream ended before the rich transaction: %v", stream.Err())
 }
 
+// A v1beta WatchTx Apply carries its containing block as a v1beta block.
+func TestBetaWatchTxApplyCarriesContainingBlock(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	ctx := betaCtx(t)
+	stored, err := env.h.LS.BlockByHash(ctx, env.blocks[1].Hash)
+	require.NoError(t, err)
+	cli := betawatchconnect.NewWatchServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	stream, err := cli.WatchTx(
+		ctx,
+		connect.NewRequest(&betawatch.WatchTxRequest{
+			Intersect: []*betawatch.BlockRef{{
+				Slot:   env.blocks[0].Slot,
+				Hash:   env.blocks[0].Hash,
+				Height: env.blocks[0].Number,
+			}},
+		}),
+	)
+	require.NoError(t, err)
+	require.True(t, stream.Receive(), "WatchTx stream ended: %v", stream.Err())
+	apply := stream.Msg().GetApply()
+	require.NotNil(t, apply, "expected Apply, got %T", stream.Msg().Action)
+	require.Equal(
+		t,
+		env.richTx.Hash().Bytes(),
+		apply.GetCardano().GetHash(),
+	)
+	block := apply.GetBlock()
+	require.NotNil(t, block, "transaction carries no containing block")
+	require.NotEmpty(t, stored.Cbor)
+	require.Equal(t, stored.Cbor, block.GetNativeBytes())
+	header := block.GetCardano().GetHeader()
+	require.NotNil(t, header, "containing block has no header")
+	require.Equal(t, stored.Slot, header.GetSlot())
+	require.Equal(t, stored.Hash, header.GetHash())
+	require.Equal(t, stored.Number, header.GetHeight())
+}
+
 // A v1beta submit service builds mempool items with the v1beta-only fields,
 // as the sync, query and watch services build blocks and transactions.
 func TestBetaMempoolItemEncodesBetaFields(t *testing.T) {

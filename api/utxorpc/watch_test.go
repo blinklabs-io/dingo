@@ -172,6 +172,7 @@ func requireFixtureWatchTxAppliedCount(t *testing.T, block models.Block) int {
 	applied, _, err := watchTxBuildForwardMessagesForTransactions(
 		wireV1Alpha,
 		decoded.Transactions(), block.Slot, block.Number, block.Hash,
+		block.Cbor,
 		func(gledger.Transaction) bool { return true },
 	)
 	require.NoError(t, err)
@@ -195,6 +196,87 @@ func requireWatchTxUndos(
 		_, ok := stream.Msg().Action.(*watch.WatchTxResponse_Undo)
 		require.True(t, ok, "expected Undo, got %T", stream.Msg().Action)
 	}
+}
+
+// requireWatchTxContainingBlock asserts that got identifies want: its stored
+// bytes verbatim and a parsed header, without a parsed body.
+func requireWatchTxContainingBlock(
+	t *testing.T,
+	got *watch.AnyChainBlock,
+	want models.Block,
+) {
+	t.Helper()
+	require.NotNil(t, got, "transaction carries no containing block")
+	require.NotEmpty(t, want.Cbor)
+	require.Equal(t, want.Cbor, got.GetNativeBytes())
+	header := got.GetCardano().GetHeader()
+	require.NotNil(t, header, "containing block has no header")
+	require.Equal(t, want.Slot, header.GetSlot())
+	require.Equal(t, want.Hash, header.GetHash())
+	require.Equal(t, want.Number, header.GetHeight())
+	require.Nil(t, got.GetCardano().GetBody())
+}
+
+func requireWatchTxUndosFromBlock(
+	t *testing.T,
+	stream *connect.ServerStreamForClient[watch.WatchTxResponse],
+	count int,
+	want models.Block,
+) {
+	t.Helper()
+	for range count {
+		require.True(
+			t,
+			stream.Receive(),
+			"WatchTx stream ended: %v",
+			stream.Err(),
+		)
+		undo := stream.Msg().GetUndo()
+		require.NotNil(t, undo, "expected Undo, got %T", stream.Msg().Action)
+		requireWatchTxContainingBlock(t, undo.GetBlock(), want)
+	}
+}
+
+// An Apply carries the block that confirmed the transaction, and the Undo
+// that a rollback replays from the stream's retained history carries the
+// same block.
+func TestConnect_WatchTx_ApplyAndUndoCarryContainingBlock(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	ctx := betaCtx(t)
+	stored, err := env.h.LS.BlockByHash(ctx, env.blocks[1].Hash)
+	require.NoError(t, err)
+	require.Equal(t, env.blocks[1].Cbor, stored.Cbor)
+
+	cli := watchconnect.NewWatchServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	stream, err := cli.WatchTx(
+		ctx,
+		connect.NewRequest(&watch.WatchTxRequest{
+			Intersect: []*watch.BlockRef{{
+				Slot:   env.blocks[0].Slot,
+				Hash:   env.blocks[0].Hash,
+				Height: env.blocks[0].Number,
+			}},
+		}),
+	)
+	require.NoError(t, err)
+	require.True(t, stream.Receive(), "WatchTx stream ended: %v", stream.Err())
+	apply := stream.Msg().GetApply()
+	require.NotNil(t, apply, "expected Apply, got %T", stream.Msg().Action)
+	require.Equal(
+		t,
+		env.richTx.Hash().Bytes(),
+		apply.GetCardano().GetHash(),
+	)
+	requireWatchTxContainingBlock(t, apply.GetBlock(), stored)
+
+	require.NoError(t, env.h.LS.Chain().Rollback(ctx, ocommon.NewPoint(
+		env.blocks[0].Slot,
+		env.blocks[0].Hash,
+	)))
+	requireWatchTxUndosFromBlock(t, stream, 1, stored)
 }
 
 func TestConnect_WatchTx_SequentialDeepRollbacksRetainCursor(t *testing.T) {
@@ -245,7 +327,10 @@ func TestConnect_WatchTx_SequentialDeepRollbacksRetainCursor(t *testing.T) {
 			blocks[start-2].Hash,
 		)),
 	)
-	requireWatchTxUndos(t, stream, undoCount)
+	// These undos are rebuilt from persisted blocks, not retained history.
+	requireWatchTxUndosFromBlock(
+		t, stream, undoCount, persistedWithTxPayload(blocks[start-1]),
+	)
 
 	require.NoError(
 		t,
@@ -263,7 +348,9 @@ func TestConnect_WatchTx_SequentialDeepRollbacksRetainCursor(t *testing.T) {
 		t,
 		h.LS.Chain().AddBlock(context.Background(), readded, nil),
 	)
-	requireWatchTxUndos(t, stream, undoCount)
+	requireWatchTxUndosFromBlock(
+		t, stream, undoCount, persistedWithTxPayload(blocks[start-2]),
+	)
 	requireWatchTxIdle(t, stream)
 }
 
@@ -360,6 +447,7 @@ func TestWatchTxBuildMessages_IdleOnEmptyBlock(t *testing.T) {
 		blk.SlotNumber(),
 		blk.BlockNumber(),
 		blk.Hash().Bytes(),
+		nil,
 		func(ledger.Transaction) bool { return true },
 	)
 	require.NoError(t, err)
@@ -389,6 +477,7 @@ func TestWatchTxBuildMessages_IdleWhenNoPredicateMatch(t *testing.T) {
 		blk.SlotNumber(),
 		blk.BlockNumber(),
 		metaHash,
+		nil,
 		func(ledger.Transaction) bool { return false },
 	)
 	require.NoError(t, err)
@@ -416,6 +505,7 @@ func TestWatchTxBuildMessages_ApplyWhenMatching(t *testing.T) {
 		blk.SlotNumber(),
 		blk.BlockNumber(),
 		blk.Hash().Bytes(),
+		nil,
 		func(ledger.Transaction) bool { return true },
 	)
 	require.NoError(t, err)
@@ -663,6 +753,7 @@ func TestWatchTxBuildMessages_SkipsConversionWhenPredicateRejects(
 				blk.SlotNumber(),
 				blk.BlockNumber(),
 				blk.Hash().Bytes(),
+				nil,
 				func(ledger.Transaction) bool { return send },
 			)
 			require.NoError(t, err)
