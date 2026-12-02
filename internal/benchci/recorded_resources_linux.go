@@ -40,6 +40,8 @@ type RecordedResourceSample struct {
 
 // NodeResources keeps node eligibility separate from collector identity.
 type NodeResources struct {
+	IOHighCPUSpans              *IOHighCPUSpanAnalysis                `json:"io_high_cpu_spans"`
+	IOHighCPUUnavailable        string                                `json:"io_high_cpu_spans_unavailable"`
 	IOTransactionProjection     *IOTransactionProjection              `json:"io_transaction_projection"`
 	IOProjectionUnavailable     string                                `json:"io_transaction_projection_unavailable"`
 	ResourceDistributions       *ResourceDistributionResult           `json:"resource_distributions"`
@@ -1349,6 +1351,9 @@ func readResourceRecording(
 	result.IOChainFilters = ioFilters
 	if err := populateIOTransactionProjections(&result); err != nil {
 		return nil, fmt.Errorf("IO transaction projection: %w", err)
+	}
+	if err := populateIOHighCPUSpans(&result); err != nil {
+		return nil, fmt.Errorf("IO high-CPU spans: %w", err)
 	}
 
 	return &result, nil
