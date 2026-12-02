@@ -257,7 +257,6 @@ func TestDecodeIOAnalysisReportRejectsInvalidContracts(t *testing.T) {
           "cdfRange":[1,2],"cdfSamples":[[0,2],[0.5,1],[1,2]]}}`,
 	}
 	for name, raw := range tests {
-		name, raw := name, raw
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			_, err := DecodeIOAnalysisReport([]byte(raw))

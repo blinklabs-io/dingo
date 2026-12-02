@@ -26,10 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func ioProjectionTestString(value string) *string {
-	return &value
-}
-
 func ioProjectionTestReference(
 	t *testing.T,
 	extraPaths ...string,
@@ -72,8 +68,8 @@ func ioProjectionTestResourceCDF(
 		result.Samples = append(result.Samples, ResourceDistributionSample{
 			Item:       field + "/" + big.NewInt(int64(index)).String(),
 			Membership: "inside",
-			Lower:      ioProjectionTestString(value),
-			Upper:      ioProjectionTestString(value),
+			Lower:      new(value),
+			Upper:      new(value),
 		})
 	}
 	return result
@@ -87,7 +83,6 @@ func ioProjectionTestNode(
 ) IOReportProjectionNode {
 	slots := make([]IOSlotCadenceSlot, 0, len(mempool))
 	for index, count := range mempool {
-		count := count
 		cpu := "1/2"
 		slots = append(slots, IOSlotCadenceSlot{
 			ID:   name + "/" + big.NewInt(int64(index)).String(),
@@ -123,8 +118,8 @@ func ioProjectionTestNode(
 				Value:       "1/4",
 			},
 			SampledCPUPerCollected: IOSampledCPUPerCollected{
-				MillisecondsLower: ioProjectionTestString("3/2"),
-				MillisecondsUpper: ioProjectionTestString("3/2"),
+				MillisecondsLower: new("3/2"),
+				MillisecondsUpper: new("3/2"),
 			},
 		},
 	}
