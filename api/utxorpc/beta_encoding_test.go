@@ -405,6 +405,46 @@ func TestBetaWatchTxEncodesBetaFields(t *testing.T) {
 	t.Fatalf("stream ended before the rich transaction: %v", stream.Err())
 }
 
+// A v1beta WatchTx Apply carries its containing block as a v1beta block.
+func TestBetaWatchTxApplyCarriesContainingBlock(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	ctx := betaCtx(t)
+	stored, err := env.h.LS.BlockByHash(ctx, env.blocks[1].Hash)
+	require.NoError(t, err)
+	cli := betawatchconnect.NewWatchServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	stream, err := cli.WatchTx(
+		ctx,
+		connect.NewRequest(&betawatch.WatchTxRequest{
+			Intersect: []*betawatch.BlockRef{{
+				Slot:   env.blocks[0].Slot,
+				Hash:   env.blocks[0].Hash,
+				Height: env.blocks[0].Number,
+			}},
+		}),
+	)
+	require.NoError(t, err)
+	require.True(t, stream.Receive(), "WatchTx stream ended: %v", stream.Err())
+	apply := stream.Msg().GetApply()
+	require.NotNil(t, apply, "expected Apply, got %T", stream.Msg().Action)
+	require.Equal(
+		t,
+		env.richTx.Hash().Bytes(),
+		apply.GetCardano().GetHash(),
+	)
+	block := apply.GetBlock()
+	require.NotNil(t, block, "transaction carries no containing block")
+	require.NotEmpty(t, stored.Cbor)
+	requireNativeBlockEnvelope(t, stored, block.GetNativeBytes())
+	header := block.GetCardano().GetHeader()
+	require.NotNil(t, header, "containing block has no header")
+	require.Equal(t, stored.Slot, header.GetSlot())
+	require.Equal(t, stored.Hash, header.GetHash())
+	require.Equal(t, stored.Number, header.GetHeight())
+}
+
 // A v1beta submit service builds mempool items with the v1beta-only fields,
 // as the sync, query and watch services build blocks and transactions.
 func TestBetaMempoolItemEncodesBetaFields(t *testing.T) {
@@ -544,10 +584,12 @@ func TestAlphaResponsesUnchangedByBetaSupport(t *testing.T) {
 	ledgerBlock, err := gledger.NewBlockFromCbor(env.blocks[1].Type, env.blocks[1].Cbor)
 	require.NoError(t, err)
 	// The response before v1beta support: gouroboros' conversion with the
-	// canonical asset order, built without the wire-version builders.
+	// canonical asset order and the block's slot time, built without the
+	// wire-version builders.
 	want, err := ledgerBlock.Utxorpc()
 	require.NoError(t, err)
 	canonicalizeBlockAssets(want)
+	want.Timestamp = previewSlotMillis(t, env.blocks[1].Slot)
 	require.True(t, proto.Equal(want, resp.Msg.GetBlock()[0].GetCardano()))
 
 	tx := resp.Msg.GetBlock()[0].GetCardano().GetBody().GetTx()[0]

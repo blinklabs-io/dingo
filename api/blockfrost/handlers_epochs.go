@@ -30,7 +30,7 @@ func epochNumberOrWriteError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid epoch number.",
+			"Missing, out of range or malformed epoch_number.",
 		)
 		return 0, false
 	}

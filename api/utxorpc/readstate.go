@@ -223,7 +223,10 @@ func (s *betaQueryServiceServer) readStakePoolDistribution(
 		pools = append(pools, item)
 	}
 
-	tip := s.utxorpc.betaChainPoint(dist.Tip)
+	tip, err := s.utxorpc.betaChainPoint(dist.Tip)
+	if err != nil {
+		return nil, err
+	}
 	resp := &betaquery.ReadStateResponse{
 		Result: &betaquery.AnyChainStateData{
 			Result: &betaquery.AnyChainStateData_Cardano{
@@ -342,13 +345,17 @@ func poolKeyHashFilter(
 // unknown, and a client cannot tell the two apart.
 func (u *Utxorpc) betaChainPoint(
 	tip ochainsync.Tip,
-) *betaquery.ChainPoint {
-	br := blockRefFromTip(tip)
-	return &betaquery.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+) (*betaquery.ChainPoint, error) {
+	br, err := u.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
 	}
+	return &betaquery.ChainPoint{
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
+	}, nil
 }
 
 // stakeFractionToBetaRational encodes a stake fraction as a protobuf
