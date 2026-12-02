@@ -816,6 +816,7 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.nonces = nil
 	a.overlay = nil
 	a.replay = nil
+	a.offsets = nil
 }
 
 // Len reports pending metadata rows for the API backfill batch bound.

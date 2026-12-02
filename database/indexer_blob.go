@@ -108,18 +108,25 @@ func entriesRideWithRows(store blob.BlobStore) bool {
 
 // bindCborOffsets hands the CBOR entries of a block's outputs and
 // transactions to the metadata transaction or batch accumulator that writes
-// their rows. Only an IndexerDB's rows carry entries.
+// their rows. Only an IndexerDB's rows carry entries. A write with no entries
+// clears the binding, so it cannot store the entries of an earlier block.
 func bindCborOffsets(
 	store blob.BlobStore,
 	writer any,
 	offsets *BlockIngestionResult,
 ) {
-	if !entriesRideWithRows(store) || offsets == nil {
+	if !entriesRideWithRows(store) {
 		return
 	}
-	if setter, ok := writer.(types.CborOffsetSetter); ok {
-		setter.SetCborOffsets(offsets)
+	setter, ok := writer.(types.CborOffsetSetter)
+	if !ok {
+		return
 	}
+	if offsets == nil {
+		setter.SetCborOffsets(nil)
+		return
+	}
+	setter.SetCborOffsets(offsets)
 }
 
 // bindIndexerMetadata gives an IndexerDB blob handle the metadata transaction
