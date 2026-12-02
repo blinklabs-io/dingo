@@ -84,7 +84,7 @@ type Config struct {
 	// BlockIterator iterates stored blocks in [startSlot, endSlot).
 	// When non-nil, Start() runs a backfill pass before subscribing to live
 	// events, processing any blocks whose slot is >= the last checkpoint slot.
-	// Node.go provides this via database.ForEachBlockInRangeDB.
+	// Node wiring supplies canonical blocks through the applied startup point.
 	BlockIterator func(startSlot, endSlot uint64, fn func(models.Block) error) error
 	// CanonicalBlockIterator iterates the primary-chain index over
 	// [startIndex, endIndex), skipping sparse imported IDs.
@@ -115,6 +115,9 @@ type Config struct {
 	// belongs to the applied ledger chain. Inputs queued for later may omit
 	// CBOR. When nil, the caller supplies committed blocks with their bodies.
 	ResolveCommittedBlock func(models.Block) (*models.Block, error)
+	// RetainDeferredBlockBodies keeps queued payloads when history expiry
+	// can remove their bodies from storage before indexing catches up.
+	RetainDeferredBlockBodies bool
 	// BlockTransactions returns every transaction a stored block represents.
 	// A Leios certifying ranking block carries no transactions of its own; the
 	// ledger applies the endorser block its parent announced, so decoding the
@@ -1088,15 +1091,8 @@ func (idx *Indexer) backfill() error {
 	return idx.config.BlockIterator(
 		idx.checkpointSlot,
 		endSlot,
-		func(stored models.Block) error {
-			block, err := idx.committedBlock(stored)
-			if err != nil {
-				return fmt.Errorf("check ledger commit: %w", err)
-			}
-			if block == nil {
-				return nil
-			}
-			txs, err := idx.blockTransactions(*block)
+		func(block models.Block) error {
+			txs, err := idx.blockTransactions(block)
 			if err != nil {
 				return fmt.Errorf(
 					"midnight indexer: backfill: decode block slot=%d block=%d: %w",
@@ -1109,7 +1105,7 @@ func (idx *Indexer) backfill() error {
 			if err != nil {
 				return err
 			}
-			if err := idx.processBlock(*block, txs, timestampMs); err != nil {
+			if err := idx.processBlock(block, txs, timestampMs); err != nil {
 				return fmt.Errorf(
 					"midnight indexer: backfill: process block slot=%d block=%d: %w",
 					block.Slot,
@@ -1233,19 +1229,27 @@ func (idx *Indexer) handleBlockEvent(evt event.Event) {
 	if idx.stopped.Load() || idx.hasFailed() {
 		return
 	}
-	// A block undone before it was ever indexed leaves nothing to undo, and
-	// waiting for a block that left the chain would stall the queue for good.
-	if blockEvt.Action == ledger.BlockActionUndo &&
-		idx.dropDeferredApply(blockEvt.Block.Hash) {
-		idx.drainDeferred()
-		return
+	if blockEvt.Action == ledger.BlockActionUndo {
+		if idx.dropDeferredApply(blockEvt.Block.Hash) &&
+			(idx.config.BlockIterator == nil ||
+				blockEvt.Block.Slot > idx.checkpointSlot) {
+			// A deferred block at or below the persisted checkpoint can
+			// already have rows from an earlier process.
+			idx.drainDeferred()
+			return
+		}
 	}
 	if len(idx.deferred) != 0 && blockEvt.Action == ledger.BlockActionApply &&
-		idx.config.ResolveCommittedBlock != nil {
+		idx.canReloadDeferredBody() {
 		blockEvt.Block.Cbor = nil
 	}
 	idx.deferred = append(idx.deferred, blockEvt)
 	idx.drainDeferred()
+}
+
+func (idx *Indexer) canReloadDeferredBody() bool {
+	return idx.config.ResolveCommittedBlock != nil &&
+		!idx.config.RetainDeferredBlockBodies
 }
 
 func (idx *Indexer) logger() *slog.Logger {
@@ -1285,7 +1289,7 @@ func (idx *Indexer) drainDeferred() {
 		if !idx.indexEvent(queued) {
 			// Startup can announce the entire stored suffix before ledger
 			// replay starts. Keep its points without retaining block bodies.
-			if idx.config.ResolveCommittedBlock != nil {
+			if idx.canReloadDeferredBody() {
 				idx.deferred[0].Block.Cbor = nil
 			}
 			idx.scheduleRetry()

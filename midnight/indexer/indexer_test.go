@@ -533,6 +533,47 @@ func TestCNightIndexWaitsForLedgerCommit(t *testing.T) {
 	require.Equal(t, replacement.Hash, creates[0].TxHash)
 }
 
+func TestCNightUndoRemovesRowsFromBeforeCommitGating(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	legacy := setupIndexer(t, store)
+	block := testBlock(1, 100, 0xaa)
+	tx := buildTx(
+		t, pad32("aa"),
+		[]lcommon.TransactionInput{buildInput(t, pad32("c0"), 0)},
+		[]lcommon.TransactionOutput{
+			buildCNightOutput(t, testPolicyID, testAssetNameHex, 500),
+		},
+	)
+	require.NoError(t, legacy.processBlock(block, []lcommon.Transaction{tx}, 100))
+	require.NoError(t, legacy.updateCheckpoint(block.Slot))
+
+	cfg := legacy.config
+	cfg.EventBus = event.NewEventBus(nil, nil)
+	t.Cleanup(cfg.EventBus.Close)
+	cfg.retryInterval = time.Hour
+	cfg.BlockIterator = func(uint64, uint64, func(models.Block) error) error {
+		return nil
+	}
+	cfg.ResolveCommittedBlock = func(models.Block) (*models.Block, error) {
+		return nil, nil
+	}
+	cfg.BlockTransactions = func(context.Context, models.Block) ([]lcommon.Transaction, error) {
+		return []lcommon.Transaction{tx}, nil
+	}
+	idx, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, idx.Stop(context.Background())) })
+	for _, action := range []dingoLedger.BlockAction{
+		dingoLedger.BlockActionApply, dingoLedger.BlockActionUndo,
+	} {
+		idx.handleBlockEvent(event.Event{Data: dingoLedger.BlockEvent{
+			Action: action, Block: block,
+		}})
+	}
+	require.Empty(t, allAssetCreates(t, store))
+}
+
 // TestCheckedCnightQuantity_Boundary verifies checkedCnightQuantity accepts
 // every value up to math.MaxInt64 (the shared mock's Asset.Amount field is
 // itself a uint64, so this is exercised directly rather than through

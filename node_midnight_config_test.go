@@ -101,6 +101,13 @@ func TestMidnightIndexerConfigChecksCommittedLineage(t *testing.T) {
 	abandoned := first
 	abandoned.Hash = bytes.Repeat([]byte{3}, 32)
 	check(abandoned, false)
+
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point:       ocommon.NewPoint(first.Slot, first.Hash),
+		BlockNumber: first.Number,
+	}, nil))
+	check(first, true)
+	check(second, false)
 }
 
 func newMidnightConfigDatabase(t *testing.T, slot uint64) *database.Database {

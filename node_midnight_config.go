@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -81,19 +82,11 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			return n.ledgerState.CertifiedClosurePayloads(ctx, block)
 		},
 		BlockIterator: func(startSlot, endSlot uint64, fn func(models.Block) error) error {
-			return database.ForEachBlockInRangeDB(
-				n.ctx,
-				n.db,
-				startSlot,
-				endSlot,
-				func(block models.Block) error {
-					// ID zero identifies synthetic storage blobs, not chain blocks.
-					if block.ID == 0 {
-						return nil
-					}
-					return fn(block)
-				},
-			)
+			point, err := n.ledgerState.StartupAppliedPrimaryPoint(n.ctx)
+			if err != nil {
+				return err
+			}
+			return midnightBackfillBlocks(n.ctx, n.db, point, startSlot, endSlot, fn)
 		},
 		CanonicalBlockIterator: func(startIndex, endIndex uint64, fn func(models.Block) error) error {
 			return database.ForEachCanonicalBlockByIndexRangeDB(
@@ -115,14 +108,14 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			return tip.Point.Slot, nil
 		},
 		LedgerTipBlock: func() (*models.Block, error) {
-			tip, err := n.db.GetTip(nil)
+			point, err := n.ledgerState.StartupAppliedPrimaryPoint(n.ctx)
 			if err != nil {
 				return nil, err
 			}
-			if len(tip.Point.Hash) == 0 {
+			if len(point.Hash) == 0 {
 				return nil, nil
 			}
-			block, err := database.BlockByPoint(n.ctx, n.db, tip.Point)
+			block, err := database.BlockByPoint(n.ctx, n.db, point)
 			if err != nil {
 				return nil, err
 			}
@@ -150,6 +143,7 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			}
 			return &full, nil
 		},
+		RetainDeferredBlockBodies: n.config.historyExpiry.Enabled,
 		FatalErrorFunc: func(err error) {
 			n.config.logger.Error(
 				"fatal midnight indexer error, initiating shutdown",
@@ -158,6 +152,54 @@ func (n *Node) midnightIndexerConfig() midnightindexer.Config {
 			n.cancelForFatal(err)
 		},
 	}
+}
+
+func midnightBackfillBlocks(
+	ctx context.Context,
+	db *database.Database,
+	applied ocommon.Point,
+	startSlot, endSlot uint64,
+	fn func(models.Block) error,
+) error {
+	if len(applied.Hash) == 0 || startSlot >= endSlot ||
+		startSlot > applied.Slot {
+		return nil
+	}
+	txn := db.BlobTxn(false)
+	defer txn.Rollback() //nolint:errcheck
+	lastID, err := database.BlockIDByPointMetadataTxn(txn, applied)
+	if err != nil {
+		return err
+	}
+	if lastID == math.MaxUint64 {
+		return errors.New("applied block index cannot be represented as an exclusive range end")
+	}
+	firstID := database.BlockInitialIndex
+	if startSlot > 0 {
+		prior, err := database.BlockPointAtOrBeforeSlotBoundedTxn(
+			txn, startSlot-1, lastID,
+		)
+		if err != nil && !errors.Is(err, models.ErrBlockNotFound) {
+			return err
+		}
+		if err == nil {
+			priorID, err := database.BlockIDByPointMetadataTxn(txn, prior)
+			if err != nil {
+				return err
+			}
+			firstID = priorID + 1
+		}
+	}
+	// Startup runs before block processing and the history pruner. Iterate
+	// by primary index so fork blobs sharing a slot are never indexed.
+	return database.ForEachCanonicalBlockByIndexRangeDB(
+		ctx, db, firstID, lastID+1, func(block models.Block) error {
+			if block.Slot >= endSlot {
+				return nil
+			}
+			return fn(block)
+		},
+	)
 }
 
 func midnightBlockCommitted(
