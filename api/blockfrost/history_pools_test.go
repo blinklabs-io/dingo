@@ -270,6 +270,31 @@ func TestNodeAdapterPoolHistoryRewardsIncludeLeaderReward(t *testing.T) {
 	assert.Equal(t, "300", history[1].Fees, "fees never exceed rewards")
 }
 
+// Fees cannot be derived from a calculated reward without the cost and margin
+// it used, so a reward output with no reward input is unretained history, not
+// a zero fee.
+func TestNodeAdapterPoolHistoryRewardsWithoutPoolParameters(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	_, err := fx.raw.Exec(
+		`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (0, 'mark', ?, '700', 1, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
+	_, err = fx.raw.Exec(
+		`INSERT INTO reward_pool_output (pool_key_hash, epoch, optimal_reward, total_reward, leader_reward, member_reward_total, owner_stake, undistributed, unspendable, captured_slot, boundary_slot) VALUES (?, 0, '0', '50', '10', '40', '0', '0', '0', 0, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
+
+	_, _, err = fx.adapter.PoolHistory(
+		context.Background(), poolID,
+		PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	)
+	assert.ErrorIs(t, err, ErrHistoryNotRetained)
+}
+
 // The current-epoch active stake that /network, /pools/extended and
 // /pools/{id} report must be the distribution /epochs/{current} and the
 // current row of /pools/{id}/history report, not the previous epoch's.
