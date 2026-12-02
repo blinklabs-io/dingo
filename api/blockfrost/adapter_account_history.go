@@ -31,7 +31,7 @@ func (a *NodeAdapter) knownAccount(
 	ctx context.Context,
 	stakeAddress string,
 ) (uint8, []byte, *models.Account, error) {
-	_, tag, key, err := parseStakeAddress(stakeAddress)
+	_, tag, key, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return 0, nil, nil, err
 	}

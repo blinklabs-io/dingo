@@ -17,11 +17,11 @@ package blockfrost
 import (
 	"context"
 	"encoding/hex"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
@@ -51,15 +51,29 @@ func govActionRefFromParts(txHash, index string) (GovActionRef, string) {
 	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, ""
 }
 
-// govActionRefFromID parses a CIP-129 governance action identifier.
+// govActionRefFromID parses a CIP-129 governance action identifier as
+// Blockfrost's validateGovActionId does: the bytes after the 32-byte
+// transaction hash are the certificate index, big-endian, so the minimal
+// encoding of index 0 omits them.
 func govActionRefFromID(id string) (GovActionRef, bool) {
-	var parsed lcommon.GovActionId
-	if err := parsed.UnmarshalText([]byte(id)); err != nil {
+	hrp, data, err := bech32.DecodeNoLimit(id)
+	if err != nil || hrp != "gov_action" {
 		return GovActionRef{}, false
 	}
+	payload, err := bech32.ConvertBits(data, 5, 8, false)
+	if err != nil || len(payload) < 32 {
+		return GovActionRef{}, false
+	}
+	var index uint64
+	for _, b := range payload[32:] {
+		index = index<<8 | uint64(b)
+		if index > math.MaxUint32 {
+			return GovActionRef{}, false
+		}
+	}
 	return GovActionRef{
-		TxHash: append([]byte(nil), parsed.TransactionId[:]...),
-		Index:  parsed.GovActionIdx,
+		TxHash: append([]byte(nil), payload[:32]...),
+		Index:  uint32(index),
 	}, true
 }
 

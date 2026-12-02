@@ -1995,7 +1995,7 @@ func parseDRepIdentifier(
 		return DRepCredential{}, fmt.Errorf("decode DRep bech32: %w", err)
 	}
 	hrp = strings.ToLower(hrp)
-	if hrp != "drep" {
+	if hrp != "drep" && hrp != "drep_script" {
 		return DRepCredential{}, fmt.Errorf("invalid DRep prefix %q", hrp)
 	}
 	// Bech32 stores payload data as 5-bit groups. Convert it back to
@@ -2007,6 +2007,17 @@ func parseDRepIdentifier(
 
 	switch len(payload) {
 	case drepCredentialHashLen:
+		// A bare hash says what it hashes only through the prefix: CIP-105
+		// "drep_script" names a script, while legacy "drep" was used for
+		// both kinds.
+		if hrp == "drep_script" {
+			return DRepCredential{
+				ID:                 id,
+				Hash:               payload,
+				HasScript:          true,
+				CredentialTagKnown: true,
+			}, nil
+		}
 		return DRepCredential{
 			ID:        id,
 			Hash:      payload,
