@@ -123,6 +123,30 @@ LIMIT 1`,
 	return models.PointerStakeCountedInEra(uint(eraID.Int64)), nil
 }
 
+// queueUtxoPointer queues the pointer row persistUtxoPointer writes.
+func queueUtxoPointer(
+	rows *rowBatch,
+	utxoID int64,
+	pointer *models.UtxoPointer,
+) {
+	if pointer == nil {
+		return
+	}
+	slot, err := checkedInt64(pointer.Slot)
+	if err != nil {
+		return
+	}
+	txIndex, err := checkedInt64(pointer.TxIndex)
+	if err != nil {
+		return
+	}
+	certIndex, err := checkedInt64(pointer.CertIndex)
+	if err != nil {
+		return
+	}
+	rows.add(utxoPointerShape, utxoID, slot, txIndex, certIndex)
+}
+
 // persistUtxoPointer records the certificate position a pointer address names.
 //
 // The position is a property of the address, so re-applying the same output

@@ -154,6 +154,22 @@ statement on the batch's transaction that names `utxo_spend` or
 batch see them. A rollback to a savepoint or of the transaction restores the
 queue with the rest of the accumulator.
 
+On SQLite the queue also holds the outputs of every transaction the batch
+applies for the first time and whose identity row it inserted: such a
+transaction has no stored output, so none of its outputs can conflict. Each
+output takes its row id when the transaction is applied, continuing the
+`utxo` sequence (read once whenever nothing is queued) in the order the
+per-transaction inserts would take them, and its address, asset, pointer and
+reference-script rows name that id. The queued rows are written with
+multi-row inserts of 62 outputs, followed by their pointer and
+reference-script rows, at `FlushBatch`, before the queued spends are written,
+before a restamp, and before any statement on the batch's transaction that
+names `utxo`, a `utxo_` table or `asset_holding` (`barrierQueryer`). That
+barrier also keeps any other `utxo` insert -- a transaction applied again or
+whose identity row was stored, which inserts its outputs as before -- from
+taking a reserved id. API backfill, whose detail rows may be written before
+a transaction ends, and PostgreSQL and MySQL insert outputs per transaction.
+
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
 indexes by shape alone. `Store.OptimizePlannerStatsContext` runs a

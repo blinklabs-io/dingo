@@ -38,6 +38,13 @@ import (
 //     against the utxo table counts every spend exactly once.
 //   - Nothing reads utxo_spend or reward_live_stake while spends are
 //     queued: the read barrier (barrierQueryer) writes them first.
+//   - The outputs of a transaction applied for the first time, whose
+//     identity row the batch inserted, have no stored row to conflict with.
+//     On SQLite they take row ids continuing the utxo sequence, in the order
+//     the per-row inserts would take them, and are written together. While
+//     outputs are queued, every statement that names utxo or a table keyed
+//     by an output's row id writes them first (barrierQueryer), so no other
+//     insert takes a reserved id and every reader sees them.
 //   - Nothing reads applied_transaction while application rows are queued,
 //     except an insert or update of utxo, which writes an output of the
 //     transaction being applied: it binds that transaction's position as
@@ -68,8 +75,143 @@ type replayQueue struct {
 	// restamp holds the transactions whose stored outputs take their
 	// creation position from the application row once it is written.
 	restamp map[int64]struct{}
-	writing bool
-	err     error
+	// queuedOutputs are the outputs the batch has reserved ids for and not
+	// written; stagedOutputs are those of the transaction being written,
+	// which commit queues. stagedFresh reports that the transaction being
+	// written may stage its outputs.
+	queuedOutputs  replayOutputs
+	stagedOutputs  replayOutputs
+	stagedFresh    bool
+	writingOutputs bool
+	writing        bool
+	err            error
+}
+
+// replayOutputs are utxo rows, each its reserved id followed by the
+// utxoInsertValues arguments, and their pointer and reference-script rows.
+type replayOutputs struct {
+	rows      [][]any
+	relations rowBatch
+}
+
+// replayUtxoInsertColumns is the bind parameter count of a queued output.
+const replayUtxoInsertColumns = 16
+
+var (
+	utxoPointerShape = rowShape{
+		name:  "UpsertUtxoPointerBatch",
+		table: "utxo_pointer",
+		columns: []string{
+			"utxo_id", "ptr_slot", "ptr_tx_index", "ptr_cert_index",
+		},
+		suffix: `ON CONFLICT (utxo_id) DO UPDATE SET
+    ptr_slot = excluded.ptr_slot,
+    ptr_tx_index = excluded.ptr_tx_index,
+    ptr_cert_index = excluded.ptr_cert_index`,
+	}
+	utxoReferenceScriptShape = rowShape{
+		name:    "UpsertUtxoReferenceScriptBatch",
+		table:   "utxo_reference_script",
+		columns: []string{"utxo_id", "script_hash"},
+		suffix: "ON CONFLICT (utxo_id) DO UPDATE SET " +
+			"script_hash = excluded.script_hash",
+	}
+)
+
+// utxoSequenceSQL reads the last utxo row id SQLite has handed out: the
+// AUTOINCREMENT sequence, or the highest id while the sequence has no row.
+const utxoSequenceSQL = `-- name: GetUtxoSequence :one
+SELECT MAX(
+    COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'utxo'), 0),
+    COALESCE((SELECT MAX(id) FROM utxo), 0)
+)`
+
+// stageReplayOutputs reserves row ids for the outputs of a transaction the
+// batch may stage them for and stages their rows. It queues their address
+// and asset rows on rows, as the per-row insert does, and reports every
+// output as inserted.
+func (s *Store) stageReplayOutputs(
+	ctx context.Context,
+	db queryer,
+	b *replayQueue,
+	utxos []*models.Utxo,
+	rows *rowBatch,
+) ([]bool, error) {
+	var last int64
+	if queued := b.queuedOutputs.rows; len(queued) > 0 {
+		last, _ = queued[len(queued)-1][0].(int64)
+	} else if err := s.queryRowCached(ctx, db, utxoSequenceSQL).
+		Scan(&last); err != nil {
+		// With nothing queued, no reserved id is unwritten, so the
+		// sequence is the next insert's.
+		return nil, fmt.Errorf("read utxo id sequence: %w", err)
+	}
+	staged := replayOutputs{rows: make([][]any, 0, len(utxos))}
+	inserted := make([]bool, len(utxos))
+	for i, utxo := range utxos {
+		params, err := createUtxoParams(utxo)
+		if err != nil {
+			return nil, err
+		}
+		last++
+		staged.rows = append(
+			staged.rows, append([]any{last}, params.args()...),
+		)
+		id := uint(last) //nolint:gosec // row ids are positive
+		if err := s.queueUtxoRelations(
+			ctx, db, utxo, id, rows, &staged.relations,
+		); err != nil {
+			return nil, err
+		}
+		inserted[i] = true
+	}
+	b.stagedOutputs = staged
+	return inserted, nil
+}
+
+// writeReplayOutputs writes accumulator's queued outputs, then their pointer
+// and reference-script rows.
+func (s *Store) writeReplayOutputs(
+	ctx context.Context,
+	db queryer,
+	accumulator *transactionBatchAccumulator,
+) error {
+	b := accumulator.replay
+	if b == nil || b.writingOutputs || len(b.queuedOutputs.rows) == 0 {
+		return nil
+	}
+	if b.err != nil {
+		return b.err
+	}
+	b.writingOutputs = true
+	defer func() { b.writingOutputs = false }()
+	queued := b.queuedOutputs
+	err := func() error {
+		perStatement := max(
+			1, s.dialect.ParameterLimit()/replayUtxoInsertColumns,
+		)
+		for start := 0; start < len(queued.rows); start += perStatement {
+			end := min(start+perStatement, len(queued.rows))
+			chunk := queued.rows[start:end]
+			args := make([]any, 0, len(chunk)*replayUtxoInsertColumns)
+			for _, row := range chunk {
+				args = append(args, row...)
+			}
+			query := "-- name: InsertReplayUtxoBatch :exec\n" +
+				"INSERT INTO utxo (id," + utxoInsertColumns + "\n) VALUES " +
+				joinN(len(chunk), ", ", "(?, "+utxoInsertValues+")")
+			if err := s.execBatch(ctx, db, query, args...); err != nil {
+				return fmt.Errorf("insert replay outputs: %w", err)
+			}
+		}
+		return queued.relations.flush(ctx, db, s, s.dialect.ParameterLimit())
+	}()
+	if err != nil {
+		b.err = err
+		return err
+	}
+	b.queuedOutputs = replayOutputs{}
+	return nil
 }
 
 // batchOutput is an output the batch inserted, with what its spend removes
@@ -174,6 +316,7 @@ func (b *replayQueue) queueApplied(identity batchIdentity, row []any) bool {
 	id := identity.id
 	_, again := b.appliedIDs[id]
 	b.appliedIDs[id] = struct{}{}
+	b.stagedFresh = !again && !identity.stored
 	if again || identity.stored {
 		// insertTransactionRows restamps the outputs of every transaction
 		// whose identity row it did not insert.
@@ -229,6 +372,12 @@ func (s *Store) writeQueuedApplied(
 		); err != nil {
 			return err
 		}
+		if len(restamp) > 0 {
+			// The restamp updates outputs, which must be stored.
+			if err := s.writeReplayOutputs(ctx, db, accumulator); err != nil {
+				return err
+			}
+		}
 		limit := sqliteInListSizes[len(sqliteInListSizes)-1]
 		for start := 0; start < len(restamp); start += limit {
 			chunk := restamp[start:min(start+limit, len(restamp))]
@@ -256,6 +405,10 @@ func (s *Store) writeQueuedApplied(
 		b.err = err
 	}
 	return err
+}
+
+func (b *replayQueue) outputsDirty() bool {
+	return b != nil && len(b.queuedOutputs.rows) > 0
 }
 
 func (b *replayQueue) dirty() bool {
@@ -301,6 +454,11 @@ func (b *replayQueue) commit(
 	inserted []bool,
 	staged []pendingSpend,
 ) {
+	if outputs := b.stagedOutputs; len(outputs.rows) > 0 {
+		b.stagedOutputs = replayOutputs{}
+		b.queuedOutputs.rows = append(b.queuedOutputs.rows, outputs.rows...)
+		b.queuedOutputs.relations.merge(&outputs.relations)
+	}
 	for i := range produced {
 		if i >= len(inserted) || !inserted[i] {
 			// An output stored before the batch may carry a spend the
@@ -382,6 +540,10 @@ func (s *Store) writeReplay(
 		}
 	}
 	err := func() error {
+		// A queued spend may name a queued output's row id.
+		if err := s.writeReplayOutputs(ctx, db, accumulator); err != nil {
+			return err
+		}
 		stored, err := s.lookupUtxoSpendTargets(ctx, db, refs)
 		if err != nil {
 			return err
@@ -524,6 +686,10 @@ func (b *replayQueue) clone() *replayQueue {
 		appliedAt:  maps.Clone(b.appliedAt),
 		appliedIDs: maps.Clone(b.appliedIDs),
 		restamp:    maps.Clone(b.restamp),
-		err:        b.err,
+		queuedOutputs: replayOutputs{
+			rows:      slices.Clone(b.queuedOutputs.rows),
+			relations: b.queuedOutputs.relations.clone(),
+		},
+		err: b.err,
 	}
 }

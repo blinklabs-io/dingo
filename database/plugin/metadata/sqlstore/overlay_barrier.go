@@ -26,8 +26,10 @@ import (
 )
 
 // barrierQueryer is the handle dbFromTxn returns for a transaction with an
-// active batch UTxO overlay or queued batch spends (replayQueue), which it
-// writes before any statement that names utxo_spend or reward_live_stake.
+// active batch UTxO overlay or a replay batch (replayQueue), whose queued
+// spends it writes before any statement that names utxo_spend or
+// reward_live_stake, and whose queued outputs before any statement that
+// names utxo or a table keyed by an output's row id.
 // With an overlay, before any statement that names utxo,
 // utxo_pointer or reward_live_stake it writes the overlay's pending rows and
 // the ended blocks' stake deltas, so every reader -- known or not -- sees
@@ -45,6 +47,13 @@ func (q barrierQueryer) barrier(ctx context.Context, query string) error {
 		if q.accumulator.replay.appliedDirty() &&
 			readsAppliedTransactions(query) {
 			if err := q.store.writeQueuedApplied(
+				ctx, q.queryer, q.accumulator,
+			); err != nil {
+				return err
+			}
+		}
+		if q.accumulator.replay.outputsDirty() && namesOutputTables(query) {
+			if err := q.store.writeReplayOutputs(
 				ctx, q.queryer, q.accumulator,
 			); err != nil {
 				return err
@@ -176,6 +185,15 @@ func readsSpendState(query string) bool {
 		containsIdentifier(query, "reward_live_stake")
 }
 
+// namesOutputTables reports whether query names utxo or a table keyed by an
+// output's row id: utxo_spend, utxo_address and the other utxo_ tables, and
+// asset_holding.
+func namesOutputTables(query string) bool {
+	return containsIdentifier(query, "utxo") ||
+		containsIdentifierPrefix(query, "utxo_") ||
+		containsIdentifier(query, "asset_holding")
+}
+
 // outputWritePattern matches an insert or update of utxo, after any leading
 // comment lines.
 var outputWritePattern = regexp.MustCompile(
@@ -210,6 +228,22 @@ func containsIdentifier(query, name string) bool {
 		end := start + len(name)
 		if (start == 0 || !isIdentifierByte(query[start-1])) &&
 			(end == len(query) || !isIdentifierByte(query[end])) {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+// containsIdentifierPrefix reports whether an identifier in query starts
+// with prefix.
+func containsIdentifierPrefix(query, prefix string) bool {
+	for offset := 0; ; {
+		i := strings.Index(query[offset:], prefix)
+		if i < 0 {
+			return false
+		}
+		start := offset + i
+		if start == 0 || !isIdentifierByte(query[start-1]) {
 			return true
 		}
 		offset = start + 1

@@ -894,6 +894,9 @@ func (s *Store) FlushBatch(
 				if batched.overlay != nil {
 					return s.flushOverlay(ctx, db, batched)
 				}
+				if err := s.writeReplayOutputs(ctx, db, batched); err != nil {
+					return err
+				}
 				if err := s.writeQueuedApplied(ctx, db, batched); err != nil {
 					return err
 				}
@@ -1302,6 +1305,8 @@ func (s *Store) setTransactionWithAccumulator(
 		}
 		replay = batchedAccumulator.replay
 		replay.stagedAddresses = nil
+		replay.stagedFresh = false
+		replay.stagedOutputs = replayOutputs{}
 		if transaction, ok := txn.(*sqlTxn); ok {
 			// Its handles now carry the read barrier.
 			transaction.setOverlayAccumulator(batchedAccumulator)
@@ -1527,9 +1532,23 @@ func (s *Store) setTransactionWithAccumulator(
 			if batchedAccumulator != nil {
 				deferredRows = &staged
 			}
-			producedInserted, err := s.insertUtxoModelsChecked(
-				ctx, db, producedModelPtrs, true, deferredRows,
-			)
+			var producedInserted []bool
+			// Outputs of a transaction applied for the first time, whose
+			// identity row the batch inserted, cannot conflict, so the
+			// batch writes them together; see replayQueue. Rows staged under
+			// a backfill size limit may be written before the transaction
+			// ends, ahead of outputs held for the batch.
+			if replay != nil && replay.stagedFresh &&
+				s.dialect.Name() == "sqlite" &&
+				batchedAccumulator.backfillBatchLimits == nil {
+				producedInserted, err = s.stageReplayOutputs(
+					ctx, db, replay, producedModelPtrs, deferredRows,
+				)
+			} else {
+				producedInserted, err = s.insertUtxoModelsChecked(
+					ctx, db, producedModelPtrs, true, deferredRows,
+				)
+			}
 			if err != nil {
 				return fmt.Errorf("create transaction outputs: %w", err)
 			}
@@ -2234,6 +2253,20 @@ func (s *Store) persistUtxoRelationsWithDeferredAssets(
 	id uint,
 	rows *rowBatch,
 ) error {
+	return s.queueUtxoRelations(ctx, db, utxo, id, rows, nil)
+}
+
+// queueUtxoRelations queues the address and asset rows of a new output on
+// rows. Its pointer and reference-script rows are queued on relations when
+// that is set, and written now otherwise.
+func (s *Store) queueUtxoRelations(
+	ctx context.Context,
+	db queryer,
+	utxo *models.Utxo,
+	id uint,
+	rows *rowBatch,
+	relations *rowBatch,
+) error {
 	utxo.ID = id
 	if s.storageMode == types.StorageModeAPI {
 		address, err := utxoAddress(utxo)
@@ -2242,13 +2275,25 @@ func (s *Store) persistUtxoRelationsWithDeferredAssets(
 		}
 		queueUtxoAddress(rows, int64(id), address, utxo)
 	}
-	if err := persistUtxoPointer(ctx, db, int64(id), utxo.Pointer); err != nil {
-		return err
-	}
-	if err := s.persistUtxoReferenceScript(
-		ctx, db, id, utxo.ReferenceScriptHash,
-	); err != nil {
-		return err
+	if relations != nil {
+		queueUtxoPointer(relations, int64(id), utxo.Pointer)
+		if s.storageMode == types.StorageModeAPI &&
+			len(utxo.ReferenceScriptHash) != 0 {
+			relations.add(
+				utxoReferenceScriptShape, int64(id), utxo.ReferenceScriptHash,
+			)
+		}
+	} else {
+		if err := persistUtxoPointer(
+			ctx, db, int64(id), utxo.Pointer,
+		); err != nil {
+			return err
+		}
+		if err := s.persistUtxoReferenceScript(
+			ctx, db, id, utxo.ReferenceScriptHash,
+		); err != nil {
+			return err
+		}
 	}
 	for i := range utxo.Assets {
 		if !s.storesUtxoAssets() {
