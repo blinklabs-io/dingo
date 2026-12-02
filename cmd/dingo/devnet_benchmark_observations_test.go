@@ -450,6 +450,18 @@ func TestLivePeerTopologyAllowsTransactionPullInBothDirections(t *testing.T) {
 		}
 		require.Equal(t, accessPoints, roots[0]["accessPoints"])
 	}
+	projected := liveIOPeerTopology(5102, 5103)
+	roots := projected["localRoots"].([]map[string]any)
+	require.Equal(t, []map[string]any{
+		{
+			"accessPoints": []map[string]any{{"address": "127.0.0.1", "port": 5102}},
+			"advertise":    false, "trustable": true, "valency": 1,
+		},
+		{
+			"accessPoints": []map[string]any{{"address": "127.0.0.1", "port": 5103}},
+			"advertise":    false, "trustable": true, "valency": 1,
+		},
+	}, roots)
 }
 
 func TestLiveMeasuredClusterDeclaresExactTopologyAndEligibility(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -123,7 +124,7 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	}
 	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
 	require.NoError(t, err)
-	require.EqualValues(t, 60_000_000_000, plan.MeasurementNS)
+	require.Equal(t, int64(60_000_000_000), plan.MeasurementNS)
 	require.EqualValues(t, 400, plan.StuffedUTxO)
 	require.EqualValues(t, 300, *plan.StakeDelegators)
 	require.Equal(t, 0.05, *plan.ActiveSlotsCoefficient)
@@ -185,108 +186,166 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 
 func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 	t.Parallel()
-	solo := experiment.IOProfileTopology{
+	topology := experiment.IOProfileTopology{
 		Locations:        []string{"loopback"},
 		Kind:             "uni-circle",
-		Hosts:            1,
-		PoolHosts:        1,
-		SingularHosts:    1,
+		Hosts:            3,
+		PoolHosts:        3,
+		SingularHosts:    3,
 		DensePoolDensity: 1,
-		Pools:            1,
-		SingularPools:    1,
+		Pools:            3,
+		SingularPools:    3,
 	}
+	artifact := liveIOProfileTopology{CoreNodes: []liveIOProfileTopologyNode{
+		liveIOProfileArtifactNode(0, []string{"node-1"}),
+		liveIOProfileArtifactNode(1, []string{"node-2"}),
+		liveIOProfileArtifactNode(2, []string{"node-0"}),
+	}}
+	profile := liveIOProfileFixture(t, topology, artifact)
+	profileNodes, err := loadLiveIOProfileTopology(profile)
+	require.NoError(t, err)
+	require.Equal(t, []liveIOProfileNode{
+		{Name: "node-0", Producers: []string{"node-1"}, Pools: []string{"pool1"}},
+		{Name: "node-1", Producers: []string{"node-2"}, Pools: []string{"pool2"}},
+		{Name: "node-2", Producers: []string{"node-0"}, Pools: []string{"pool3"}},
+	}, profileNodes, "profile hosts must retain distinct pool credentials")
+
 	for _, implementation := range []string{"dingo", "reference"} {
-		producer, err := liveProducerConfiguration(implementation)
-		require.NoError(t, err)
-		nodes, err := resolveLiveBenchmarkNodes(
-			&liveMeasuredCluster{Implementation: implementation, Nodes: 1},
+		producer, configErr := liveProducerConfiguration(implementation)
+		require.NoError(t, configErr)
+		producer.Pools = 3
+		nodes, resolveErr := resolveLiveIOProfileNodes(
+			&liveMeasuredCluster{Implementation: implementation, Nodes: 3},
 			producer,
+			profileNodes,
 		)
-		require.NoError(t, err)
+		require.NoError(t, resolveErr)
 		require.NoError(t, validateLiveIOProfileTopology(
-			&experiment.IOProfileResolution{Topology: solo},
+			profile,
 			nodes,
 			producer,
+			profileNodes,
 		))
+		require.Equal(t, []int{5102}, nodes.peerPorts(implementation),
+			"artifact producer edge must select node-1")
+		require.Equal(t, []int{5103}, nodes.peerPorts(implementation+"-2"),
+			"artifact producer edge must select node-2")
+		require.Equal(t, []int{5101}, nodes.peerPorts(implementation+"-3"),
+			"artifact producer edge must select node-0")
 	}
 
-	tests := []struct {
-		name     string
-		topology experiment.IOProfileTopology
-		cluster  liveMeasuredCluster
-	}{
-		{
-			name: "distributed pools",
-			topology: experiment.IOProfileTopology{
-				Locations:        []string{"loopback"},
-				Kind:             "uni-circle",
-				Hosts:            2,
-				PoolHosts:        2,
-				SingularHosts:    2,
-				DensePoolDensity: 1,
-				Pools:            2,
-				SingularPools:    2,
-			},
-			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
-		},
-		{
-			name: "dense pools",
-			topology: experiment.IOProfileTopology{
-				Locations:        []string{"loopback"},
-				Kind:             "uni-circle",
-				Hosts:            1,
-				PoolHosts:        1,
-				DenseHosts:       1,
-				DensePoolDensity: 10,
-				Pools:            10,
-				DensePools:       10,
-			},
-			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
-		},
-		{
-			name: "remote region",
-			topology: func() experiment.IOProfileTopology {
-				result := solo
-				result.Locations = []string{"eu-central-1"}
-				return result
-			}(),
-			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
-		},
-		{
-			name: "different network shape",
-			topology: func() experiment.IOProfileTopology {
-				result := solo
-				result.Kind = "torus"
-				return result
-			}(),
-			cluster: liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
-		},
+	denseTopology := experiment.IOProfileTopology{
+		Locations: []string{"loopback"}, Kind: "uni-circle", Hosts: 1,
+		PoolHosts: 1, DenseHosts: 1, DensePoolDensity: 10,
+		Pools: 10, DensePools: 10,
 	}
-	producer, err := liveProducerConfiguration("dingo")
+	denseProfile := liveIOProfileFixture(t, denseTopology, liveIOProfileTopology{
+		CoreNodes: []liveIOProfileTopologyNode{
+			liveIOProfileArtifactNode(0, []string{}, 10),
+		},
+	})
+	denseNodes, err := loadLiveIOProfileTopology(denseProfile)
 	require.NoError(t, err)
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			nodes, err := resolveLiveBenchmarkNodes(&test.cluster, producer)
-			require.NoError(t, err)
-			err = validateLiveIOProfileTopology(
-				&experiment.IOProfileResolution{Topology: test.topology},
-				nodes,
-				producer,
-			)
-			require.ErrorContains(t, err, "cannot reproduce")
-		})
+	require.Equal(t, []string{
+		"pool1", "pool2", "pool3", "pool4", "pool5",
+		"pool6", "pool7", "pool8", "pool9", "pool10",
+	}, denseNodes[0].Pools)
+	denseProducer, err := liveProducerConfiguration("dingo")
+	require.NoError(t, err)
+	denseProducer.Pools = 10
+	_, err = resolveLiveIOProfileNodes(
+		&liveMeasuredCluster{Implementation: "dingo", Nodes: 1},
+		denseProducer,
+		denseNodes,
+	)
+	require.ErrorContains(t, err, "requires 10 pool credential sets")
+
+	badGraph := artifact
+	badGraph.CoreNodes = append([]liveIOProfileTopologyNode(nil), artifact.CoreNodes...)
+	badGraph.CoreNodes[0].Producers = []string{"node-2"}
+	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(t, topology, badGraph))
+	require.ErrorContains(t, err, "declared network shape")
+	badPools := artifact
+	badPools.CoreNodes = append([]liveIOProfileTopologyNode(nil), artifact.CoreNodes...)
+	badPoolCount := 99
+	badPools.CoreNodes[0].Pools = &badPoolCount
+	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(t, topology, badPools))
+	require.ErrorContains(t, err, "unexpected pool marker")
+
+	hugePoolCount := uint64(1) << 63
+	hugeTopology := experiment.IOProfileTopology{
+		Locations: []string{"loopback"}, Kind: "uni-circle", Hosts: 1,
+		PoolHosts: 1, DenseHosts: 1, DensePoolDensity: hugePoolCount,
+		Pools: hugePoolCount, DensePools: hugePoolCount,
 	}
-	nodes, err := resolveLiveBenchmarkNodes(
-		&liveMeasuredCluster{Implementation: "dingo", Nodes: 2},
-		producer,
+	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(
+		t,
+		hugeTopology,
+		liveIOProfileTopology{CoreNodes: []liveIOProfileTopologyNode{
+			liveIOProfileArtifactNode(0, []string{}),
+		}},
+	))
+	require.ErrorContains(t, err, "pool population exceeds native limits")
+
+	lineTopology := topology
+	lineTopology.Kind = "line"
+	lineTopology.Hosts = 2
+	lineTopology.PoolHosts = 2
+	lineTopology.SingularHosts = 2
+	lineTopology.Pools = 2
+	lineTopology.SingularPools = 2
+	lineArtifact := liveIOProfileTopology{CoreNodes: []liveIOProfileTopologyNode{
+		liveIOProfileArtifactNode(0, []string{}),
+		liveIOProfileArtifactNode(1, []string{}),
+	}}
+	lineNodes, err := loadLiveIOProfileTopology(
+		liveIOProfileFixture(t, lineTopology, lineArtifact),
 	)
 	require.NoError(t, err)
-	require.ErrorContains(t, validateLiveIOProfileTopology(
-		&experiment.IOProfileResolution{Topology: solo},
-		nodes,
-		producer,
-	), "measured cluster differs")
+	require.Empty(t, lineNodes[0].Producers)
+	require.Empty(t, lineNodes[1].Producers)
+
+	profile.Inputs["topology"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: profile.Inputs["topology"].Path,
+		SHA256: "deadbeef",
+	}
+	_, err = loadLiveIOProfileTopology(profile)
+	require.ErrorContains(t, err, "digest mismatch")
+}
+
+func liveIOProfileArtifactNode(
+	id int,
+	producers []string,
+	pools ...int,
+) liveIOProfileTopologyNode {
+	pool, stakePool := 1, true
+	if len(pools) != 0 {
+		pool = pools[0]
+	}
+	return liveIOProfileTopologyNode{
+		Name: "node-" + strconv.Itoa(id), NodeID: id, Region: "loopback",
+		Producers: producers, Org: "IOHK", Pools: &pool, StakePool: &stakePool,
+	}
+}
+
+func liveIOProfileFixture(
+	t *testing.T,
+	topology experiment.IOProfileTopology,
+	artifact liveIOProfileTopology,
+) *experiment.IOProfileResolution {
+	t.Helper()
+	data, err := json.Marshal(artifact)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "topology.json")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	digest, err := experiment.FileSHA256(path)
+	require.NoError(t, err)
+	return &experiment.IOProfileResolution{
+		Topology: topology,
+		Inputs: map[string]experiment.IOProfileInput{"topology": {
+			Disposition: "artifact", Path: path, SHA256: digest,
+		}},
+	}
 }
 
 func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {

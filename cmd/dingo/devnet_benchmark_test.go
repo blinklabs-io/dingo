@@ -19,6 +19,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -30,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -95,11 +98,13 @@ type liveMeasuredCluster struct {
 
 type liveBenchmarkNode struct {
 	Name           string
+	ProfileName    string
 	Implementation string
 	Role           string
 	Pool           string
 	Port           int
 	Eligible       bool
+	ProfilePeers   []int
 }
 
 type liveBenchmarkNodes []liveBenchmarkNode
@@ -150,6 +155,9 @@ func (n liveBenchmarkNodes) peerPorts(name string) []int {
 	if !ok {
 		return nil
 	}
+	if current.ProfileName != "" {
+		return current.ProfilePeers
+	}
 
 	ports := make([]int, 0, len(n)-1)
 	for _, node := range n {
@@ -165,6 +173,230 @@ func (n liveBenchmarkNodes) peerPorts(name string) []int {
 		ports = append(ports, node.Port)
 	}
 	return ports
+}
+
+type liveIOProfileTopology struct {
+	CoreNodes  []liveIOProfileTopologyNode `json:"coreNodes"`
+	RelayNodes []liveIOProfileTopologyNode `json:"relayNodes"`
+}
+
+type liveIOProfileTopologyNode struct {
+	Name      string   `json:"name"`
+	NodeID    int      `json:"nodeId"`
+	Region    string   `json:"region"`
+	Producers []string `json:"producers"`
+	Org       string   `json:"org"`
+	Pools     *int     `json:"pools"`
+	StakePool *bool    `json:"stakePool"`
+}
+
+type liveIOProfileNode struct {
+	Name      string
+	Producers []string
+	Pools     []string
+}
+
+func loadLiveIOProfileTopology(
+	profile *experiment.IOProfileResolution,
+) ([]liveIOProfileNode, error) {
+	if profile == nil {
+		return nil, nil
+	}
+	if err := profile.Topology.Validate(); err != nil {
+		return nil, err
+	}
+	input, ok := profile.Inputs["topology"]
+	if !ok || input.Disposition != "artifact" ||
+		!filepath.IsAbs(input.Path) || input.SHA256 == "" {
+		return nil, errors.New("IO profile lacks a checksummed topology artifact")
+	}
+	data, err := os.ReadFile(input.Path)
+	if err != nil {
+		return nil, fmt.Errorf("reading IO topology artifact: %w", err)
+	}
+	digest := sha256.Sum256(data)
+	if hex.EncodeToString(digest[:]) != input.SHA256 {
+		return nil, errors.New("IO topology artifact digest mismatch")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var artifact liveIOProfileTopology
+	if err = decoder.Decode(&artifact); err != nil {
+		return nil, fmt.Errorf("decoding IO topology artifact: %w", err)
+	}
+	var trailing any
+	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("IO topology artifact has trailing data")
+	}
+	return validateLiveIOProfileArtifact(profile.Topology, artifact)
+}
+
+func validateLiveIOProfileArtifact(
+	topology experiment.IOProfileTopology,
+	artifact liveIOProfileTopology,
+) ([]liveIOProfileNode, error) {
+	if topology.WithProxy || topology.WithExplorer || topology.WithChainDBServer ||
+		len(artifact.RelayNodes) != 0 {
+		return nil, errors.New(
+			"live preparer cannot reproduce IO proxy, explorer, or chain-DB hosts",
+		)
+	}
+	if len(topology.Locations) != 1 || topology.Locations[0] != "loopback" ||
+		(topology.Kind != "line" && topology.Kind != "uni-circle") {
+		return nil, errors.New(
+			"live preparer cannot reproduce the resolved IO profile placement",
+		)
+	}
+	if topology.Hosts > math.MaxInt || uint64(len(artifact.CoreNodes)) != topology.Hosts {
+		return nil, errors.New("IO topology artifact has a different core population")
+	}
+	if topology.Pools > math.MaxInt {
+		return nil, errors.New("IO topology pool population exceeds native limits")
+	}
+	result := make([]liveIOProfileNode, len(artifact.CoreNodes))
+	nextPool := uint64(1)
+	for i, node := range artifact.CoreNodes {
+		name := "node-" + strconv.Itoa(i)
+		if node.Name != name || node.NodeID != i || node.Region != "loopback" ||
+			node.Org != "IOHK" {
+			return nil, errors.New("IO topology artifact has an unexpected core identity")
+		}
+		poolHost := uint64(i) >= topology.BFTHosts
+		poolCount := uint64(0)
+		if poolHost {
+			poolIndex := uint64(i) - topology.BFTHosts
+			poolCount = 1
+			if poolIndex >= topology.SingularHosts {
+				poolCount = topology.DensePoolDensity
+			}
+		}
+		if poolCount > math.MaxInt {
+			return nil, errors.New("IO topology host pool population exceeds native limits")
+		}
+		if node.StakePool == nil || *node.StakePool != poolHost ||
+			(poolHost && (node.Pools == nil || *node.Pools <= 0 ||
+				strconv.Itoa(*node.Pools) != strconv.FormatUint(poolCount, 10))) ||
+			(!poolHost && node.Pools != nil) {
+			return nil, errors.New("IO topology artifact has an unexpected pool marker")
+		}
+		wantProducers := liveIOProfileProducers(topology.Kind, i, len(artifact.CoreNodes))
+		if !slices.Equal(node.Producers, wantProducers) {
+			return nil, errors.New("IO topology artifact differs from its declared network shape")
+		}
+		pools := make([]string, poolCount)
+		for j := range pools {
+			pools[j] = "pool" + strconv.FormatUint(nextPool, 10)
+			nextPool++
+		}
+		result[i] = liveIOProfileNode{
+			Name: node.Name, Producers: slices.Clone(node.Producers), Pools: pools,
+		}
+	}
+	if nextPool-1 != topology.Pools {
+		return nil, errors.New("IO topology projection has a different pool population")
+	}
+	return result, nil
+}
+
+func liveIOProfileProducers(kind string, index, count int) []string {
+	if count <= 1 {
+		return []string{}
+	}
+	if kind == "uni-circle" {
+		return []string{"node-" + strconv.Itoa((index+1)%count)}
+	}
+	if count == 2 {
+		return []string{}
+	}
+	if index == 0 {
+		return []string{"node-1"}
+	}
+	if index == count-1 {
+		return []string{"node-" + strconv.Itoa(count-2)}
+	}
+	return []string{
+		"node-" + strconv.Itoa(index+1),
+		"node-" + strconv.Itoa(index-1),
+	}
+}
+
+func resolveLiveIOProfileNodes(
+	cluster *liveMeasuredCluster,
+	producer liveProducerProfile,
+	profileNodes []liveIOProfileNode,
+) (liveBenchmarkNodes, error) {
+	if cluster == nil || cluster.Nodes != len(profileNodes) ||
+		(cluster.Implementation != "dingo" && cluster.Implementation != "reference") {
+		return nil, errors.New(
+			"measured cluster differs from the resolved IO profile topology",
+		)
+	}
+	if len(profileNodes) == 0 || producer.Pools <= 0 {
+		return nil, errors.New("IO profile lacks an executable producer population")
+	}
+	if cluster.Implementation == "dingo" &&
+		(producer.DingoPool == "" || producer.ReferencePool != "") ||
+		cluster.Implementation == "reference" &&
+			(producer.ReferencePool == "" || producer.DingoPool != "") {
+		return nil, errors.New(
+			"IO profile requires a homogeneous measured producer implementation",
+		)
+	}
+	maximumNodes := math.MaxUint16 - 5100
+	if cluster.Implementation == "dingo" {
+		maximumNodes--
+	}
+	if cluster.Nodes > maximumNodes {
+		return nil, errors.New("measured cluster exhausts available node ports")
+	}
+	nodes := make(liveBenchmarkNodes, 0, cluster.Nodes+1)
+	profileIndex := make(map[string]int, len(profileNodes))
+	poolCount := 0
+	for _, profileNode := range profileNodes {
+		poolCount += len(profileNode.Pools)
+	}
+	if poolCount != producer.Pools {
+		return nil, errors.New(
+			"IO profile credential population differs from generated genesis",
+		)
+	}
+	for i, profileNode := range profileNodes {
+		profileIndex[profileNode.Name] = i
+		if len(profileNode.Pools) != 1 {
+			return nil, fmt.Errorf(
+				"IO profile node %s requires %d pool credential sets; native node launchers accept exactly one",
+				profileNode.Name,
+				len(profileNode.Pools),
+			)
+		}
+		name := cluster.Implementation
+		if i > 0 {
+			name += "-" + strconv.Itoa(i+1)
+		}
+		nodes = append(nodes, liveBenchmarkNode{
+			Name: name, ProfileName: profileNode.Name,
+			Implementation: cluster.Implementation, Role: "producer",
+			Pool: profileNode.Pools[0], Port: 5101 + i, Eligible: true,
+		})
+	}
+	for i, profileNode := range profileNodes {
+		peers := make([]int, len(profileNode.Producers))
+		for j, peer := range profileNode.Producers {
+			peerIndex, ok := profileIndex[peer]
+			if !ok {
+				return nil, errors.New("IO topology artifact names an unknown producer")
+			}
+			peers[j] = 5101 + peerIndex
+		}
+		nodes[i].ProfilePeers = peers
+	}
+	if cluster.Implementation == "dingo" {
+		nodes = append(nodes, liveBenchmarkNode{
+			Name: "reference-verifier", Implementation: "reference",
+			Role: "relay", Port: 5101 + cluster.Nodes,
+		})
+	}
+	return nodes, nil
 }
 
 func resolveLiveBenchmarkNodes(
@@ -234,25 +466,10 @@ func validateLiveIOProfileTopology(
 	profile *experiment.IOProfileResolution,
 	nodes liveBenchmarkNodes,
 	producer liveProducerProfile,
+	profileNodes []liveIOProfileNode,
 ) error {
 	if profile == nil {
 		return nil
-	}
-	topology := profile.Topology
-	if err := topology.Validate(); err != nil {
-		return err
-	}
-	if len(topology.Locations) != 1 || topology.Locations[0] != "loopback" ||
-		topology.Kind != "uni-circle" || topology.Hosts != 1 ||
-		topology.BFTHosts != 0 || topology.PoolHosts != 1 ||
-		topology.SingularHosts != 1 || topology.DenseHosts != 0 ||
-		topology.DensePoolDensity != 1 || topology.Pools != 1 ||
-		topology.SingularPools != 1 || topology.DensePools != 0 ||
-		topology.WithProxy || topology.WithExplorer ||
-		topology.WithChainDBServer {
-		return errors.New(
-			"live preparer cannot reproduce the resolved IO profile topology",
-		)
 	}
 	measured := make(liveBenchmarkNodes, 0, len(nodes))
 	for _, node := range nodes {
@@ -260,12 +477,30 @@ func validateLiveIOProfileTopology(
 			measured = append(measured, node)
 		}
 	}
-	if len(measured) != 1 || measured[0].Role != "producer" ||
-		measured[0].Pool == "" || producer.Pools != 1 ||
-		len(nodes.peerPorts(measured[0].Name)) != 0 {
+	if len(measured) != len(profileNodes) ||
+		strconv.FormatInt(int64(producer.Pools), 10) !=
+			strconv.FormatUint(profile.Topology.Pools, 10) {
 		return errors.New(
 			"live measured cluster differs from the resolved IO profile topology",
 		)
+	}
+	ports := make(map[string]int, len(measured))
+	for _, node := range measured {
+		ports[node.ProfileName] = node.Port
+	}
+	for i, node := range measured {
+		profileNode := profileNodes[i]
+		wantPeers := make([]int, len(profileNode.Producers))
+		for j, peer := range profileNode.Producers {
+			wantPeers[j] = ports[peer]
+		}
+		if node.ProfileName != profileNode.Name || node.Role != "producer" ||
+			len(profileNode.Pools) != 1 || node.Pool != profileNode.Pools[0] ||
+			!slices.Equal(node.ProfilePeers, wantPeers) {
+			return errors.New(
+				"live measured cluster differs from the resolved IO profile topology",
+			)
+		}
 	}
 	return nil
 }
@@ -383,15 +618,45 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
+	profileNodes, err := loadLiveIOProfileTopology(p.IOProfile)
+	if err != nil {
+		return trial, err
+	}
+	if p.IOProfile != nil {
+		if p.MeasuredCluster == nil ||
+			p.Producer != p.MeasuredCluster.Implementation {
+			return trial, errors.New(
+				"IO profile requires a homogeneous measured producer implementation",
+			)
+		}
+		if p.IOProfile.Topology.Pools > math.MaxInt {
+			return trial, errors.New("IO profile pool population exceeds native limits")
+		}
+		producer.Pools = int(p.IOProfile.Topology.Pools)
+	}
 	stakeDelegators, err := p.resolvedStakeDelegators(producer)
 	if err != nil {
 		return trial, err
 	}
-	nodes, err := resolveLiveBenchmarkNodes(p.MeasuredCluster, producer)
+	var nodes liveBenchmarkNodes
+	if p.IOProfile == nil {
+		nodes, err = resolveLiveBenchmarkNodes(p.MeasuredCluster, producer)
+	} else {
+		nodes, err = resolveLiveIOProfileNodes(
+			p.MeasuredCluster,
+			producer,
+			profileNodes,
+		)
+	}
 	if err != nil {
 		return trial, err
 	}
-	if err = validateLiveIOProfileTopology(p.IOProfile, nodes, producer); err != nil {
+	if err = validateLiveIOProfileTopology(
+		p.IOProfile,
+		nodes,
+		producer,
+		profileNodes,
+	); err != nil {
 		return trial, err
 	}
 	target, err := nodes.generatorTarget(p.GeneratorTarget)
@@ -478,6 +743,7 @@ func prepareLiveDevnet(
 	generationErr := generateReferenceDevnet(
 		generationCtx,
 		p,
+		producer,
 		start,
 		stakeDelegators,
 	)
@@ -549,9 +815,13 @@ func prepareLiveDevnet(
 		}
 	}
 	for _, node := range nodes {
+		topology := livePeerTopology(nodes.peerPorts(node.Name)...)
+		if node.ProfileName != "" {
+			topology = liveIOPeerTopology(nodes.peerPorts(node.Name)...)
+		}
 		if err = writeJSON(
 			filepath.Join(p.Directory, node.Name+"-topology.json"),
-			livePeerTopology(nodes.peerPorts(node.Name)...),
+			topology,
 		); err != nil {
 			return trial, err
 		}
@@ -1159,6 +1429,25 @@ func livePeerTopology(ports ...int) map[string]any {
 	}
 }
 
+func liveIOPeerTopology(ports ...int) map[string]any {
+	roots := make([]map[string]any, 0, len(ports))
+	for _, port := range ports {
+		roots = append(roots, map[string]any{
+			"accessPoints": []map[string]any{{
+				"address": "127.0.0.1", "port": port,
+			}},
+			"advertise": false,
+			"trustable": true,
+			"valency":   1,
+		})
+	}
+	return map[string]any{
+		"localRoots":         roots,
+		"publicRoots":        []any{},
+		"useLedgerAfterSlot": -1,
+	}
+}
+
 func liveValueGenerator(
 	workload experiment.ValueWorkloadEvidence,
 ) map[string]any {
@@ -1180,13 +1469,10 @@ func liveValueGenerator(
 func generateReferenceDevnet(
 	ctx context.Context,
 	p liveDevnetBenchmark,
+	producer liveProducerProfile,
 	start time.Time,
 	stakeDelegators uint64,
 ) (resultErr error) {
-	producer, err := liveProducerConfiguration(p.Producer)
-	if err != nil {
-		return err
-	}
 	specification, err := liveShelleyGenesisSpecification(
 		p.ActiveSlotsCoefficient,
 		p.IOProfile,

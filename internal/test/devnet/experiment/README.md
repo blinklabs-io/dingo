@@ -100,10 +100,16 @@ The catalog retains the registry's distinct constructor families, including
 `profilesScalingCloud`. Applicability and `IOProfileResolution` input-contract
 coverage are pinned separately per profile. Represented inputs mean only that
 the resolution can faithfully bind the required inputs. The live preparer
-executes a profile only when its measured cluster exactly matches the resolved
-single loopback pool composition. Distributed, dense, proxy, explorer, remote
-region and non-circle topology shapes fail before artifact preparation; they
-are not reinterpreted as a one-producer cluster with relays.
+executes homogeneous loopback line and unidirectional-circle profiles when
+every measured host owns exactly one pool. It verifies the checksummed topology
+artifact's ordered node identities and links, assigns each host a distinct
+generated pool credential set and projects each artifact producer as its own
+P2P local-root group. The independent reference verifier remains outside that
+measured graph. Dense hosts retain every resolved pool identity, but fail before
+launch because the native Dingo and cardano-node process interfaces each accept
+only one KES/VRF/operational-certificate set. BFT, proxy, explorer, chain-DB,
+remote-region and torus shapes likewise fail closed rather than being
+reinterpreted as producers and relays.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
 `profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
 in scope. Their missing scenario, server, workload or deployment contracts stop
@@ -126,13 +132,13 @@ Profiles with slot- or block-triggered node shutdown are rejected because the
 live controller does not yet implement those reference-node exit conditions.
 
 The reference CLI generates a new network from the embedded Shelley timing
-specification. Generated genesis files remain immutable. Single-producer
-profiles assign the generated pool credentials to the selected implementation
-and leave every other node as a relay. Every profile connects all nodes
-bidirectionally so any measured node can pull transactions from the others,
-including when the generator submits through a relay. The two-producer profile
-uses separate pool credentials and the reference CLI's actual genesis stake
-layout; it does not duplicate one pool's identity across daemons.
+specification. Generated genesis files remain immutable. Resolved IO profiles
+create the declared pool population and assign consecutive, distinct pool
+credentials to their singular producer hosts. Their measured connections come
+from the checksummed upstream topology artifact. Non-profile live trials retain
+the preparer's bidirectional peer graph. The mixed two-producer trial uses
+separate pool credentials and the reference CLI's actual genesis stake layout;
+it does not duplicate one pool's identity across daemons.
 The common-point NtC comparison verifies the resulting pool stake distribution,
 but that query surface does not expose a total stake-credential cardinality.
 Consequently, the exact delegator count is certified from generated bootstrap
