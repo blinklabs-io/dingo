@@ -29,6 +29,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,9 +113,9 @@ func CompileValueWorkloadSplits(
 		OutputsPerTx:   remaining,
 		OutputLovelace: value,
 	}}
-	for index := len(fullSplits) - 1; index >= 0; index-- {
+	for _, transactions := range slices.Backward(fullSplits) {
 		steps = append(steps, ValueWorkloadSplitStep{
-			Transactions: fullSplits[index],
+			Transactions: transactions,
 			OutputsPerTx: 30,
 		})
 	}
