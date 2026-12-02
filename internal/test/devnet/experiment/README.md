@@ -92,6 +92,15 @@ for every eligible measured node. A profile identity with missing inputs,
 changed bytes, settings for an unmeasured node or a duration different from the
 measurement window is rejected before process launch.
 
+The managed live preparer uses the resolved profile as its execution input. It
+applies the exact slot duration, epoch length, active-slot coefficient and
+security parameter to the generated Shelley specification; supplies the
+resolved stuffed UTxO, stake-delegator and DRep populations to the reference
+genesis command; and uses the resolved future offset, generator duration and
+initial cooldown. Duplicate live-plan values must agree with the profile.
+Profiles with slot- or block-triggered node shutdown are rejected because the
+live controller does not yet implement those reference-node exit conditions.
+
 The reference CLI generates a new network from the embedded Shelley timing
 specification. Generated genesis files remain immutable. Single-producer
 profiles assign the generated pool credentials to the selected implementation

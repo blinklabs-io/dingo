@@ -23,20 +23,26 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/stretchr/testify/require"
 )
 
-func TestLiveGenesisCoefficientPreservesOriginalAndOnlyChangesDeclaredField(t *testing.T) {
+func TestLiveGenesisCoefficientPreservesOriginalAndOnlyChangesDeclaredField(
+	t *testing.T,
+) {
 	t.Parallel()
-	original, err := cardano.EmbeddedConfigFS.ReadFile("devnet/shelley-genesis.json")
+	original, err := cardano.EmbeddedConfigFS.ReadFile(
+		"devnet/shelley-genesis.json",
+	)
 	require.NoError(t, err)
-	unchanged, err := liveShelleyGenesisSpecification(nil)
+	unchanged, err := liveShelleyGenesisSpecification(nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, original, unchanged)
 	coefficient := 0.8
-	changed, err := liveShelleyGenesisSpecification(&coefficient)
+	changed, err := liveShelleyGenesisSpecification(&coefficient, nil)
 	require.NoError(t, err)
 	var before, after map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(original, &before))
@@ -52,7 +58,9 @@ func TestLiveGenesisCoefficientPreservesOriginalAndOnlyChangesDeclaredField(t *t
 		require.NoError(t, json.Compact(&actual, after[key]))
 		require.Equal(t, expected.Bytes(), actual.Bytes(), key)
 	}
-	again, err := cardano.EmbeddedConfigFS.ReadFile("devnet/shelley-genesis.json")
+	again, err := cardano.EmbeddedConfigFS.ReadFile(
+		"devnet/shelley-genesis.json",
+	)
 	require.NoError(t, err)
 	require.Equal(t, original, again)
 }
@@ -60,24 +68,27 @@ func TestLiveGenesisCoefficientPreservesOriginalAndOnlyChangesDeclaredField(t *t
 func TestLiveGenesisCoefficientRejectsInvalidElectionProbability(t *testing.T) {
 	t.Parallel()
 	for _, value := range []float64{0, -0.2, 1.01, math.NaN(), math.Inf(1), math.Inf(-1)} {
-		_, err := liveShelleyGenesisSpecification(&value)
+		_, err := liveShelleyGenesisSpecification(&value, nil)
 		require.Error(t, err)
 	}
 	coefficient := 1.0
-	_, err := liveShelleyGenesisSpecification(&coefficient)
+	_, err := liveShelleyGenesisSpecification(&coefficient, nil)
 	require.NoError(t, err)
 }
 
 func TestLiveGenesisCoefficientUsesTheNodeEpochSafetyValidation(t *testing.T) {
 	t.Parallel()
 	for _, coefficient := range []float64{0.2, 0.8} {
-		raw, err := liveShelleyGenesisSpecification(&coefficient)
+		raw, err := liveShelleyGenesisSpecification(&coefficient, nil)
 		require.NoError(t, err)
 		directory := t.TempDir()
 		genesis := filepath.Join(directory, "shelley.json")
 		require.NoError(t, os.WriteFile(genesis, raw, 0o600))
 		config, err := json.Marshal(
-			map[string]string{"Protocol": "Cardano", "ShelleyGenesisFile": genesis},
+			map[string]string{
+				"Protocol":           "Cardano",
+				"ShelleyGenesisFile": genesis,
+			},
 		)
 		require.NoError(t, err)
 		path := filepath.Join(directory, "config.json")
@@ -88,5 +99,115 @@ func TestLiveGenesisCoefficientUsesTheNodeEpochSafetyValidation(t *testing.T) {
 		} else {
 			require.NoError(t, err)
 		}
+	}
+}
+
+func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS:         250_000_000,
+			EpochLength:            1200,
+			ActiveSlotsCoefficient: "1/20",
+			SecurityParameter:      7,
+			UTxO:                   400,
+			StakeDelegators:        300,
+			DReps:                  200,
+			FutureOffsetNS:         100_250_000_000,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs:     3,
+			GeneratorDurationNS: 60_000_000_000,
+			InitCooldownNS:      1_250_000_000,
+		},
+	}
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.EqualValues(t, 60_000_000_000, plan.MeasurementNS)
+	require.EqualValues(t, 400, plan.StuffedUTxO)
+	require.EqualValues(t, 300, *plan.StakeDelegators)
+	require.Equal(t, 0.05, *plan.ActiveSlotsCoefficient)
+	require.Equal(t, 1.25, *plan.InitCooldownSeconds)
+	require.Equal(
+		t,
+		time.Date(2026, 1, 2, 3, 5, 45, 250_000_000, time.UTC),
+		plan.genesisStart(time.Date(2026, 1, 2, 3, 4, 5, 999, time.UTC)),
+	)
+	raw, err := liveShelleyGenesisSpecification(
+		plan.ActiveSlotsCoefficient,
+		profile,
+	)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	require.JSONEq(t, `0.25`, string(fields["slotLength"]))
+	require.JSONEq(t, `1200`, string(fields["epochLength"]))
+	require.JSONEq(t, `0.05`, string(fields["activeSlotsCoeff"]))
+	require.JSONEq(t, `7`, string(fields["securityParam"]))
+	directory := t.TempDir()
+	genesis := filepath.Join(directory, "shelley.json")
+	require.NoError(t, os.WriteFile(genesis, raw, 0o600))
+	config, err := json.Marshal(map[string]string{
+		"Protocol":           "Cardano",
+		"ShelleyGenesisFile": genesis,
+	})
+	require.NoError(t, err)
+	configPath := filepath.Join(directory, "config.json")
+	require.NoError(t, os.WriteFile(configPath, config, 0o600))
+	_, err = cardano.NewCardanoNodeConfigFromFile(configPath)
+	require.NoError(t, err)
+	args := referenceGenesisArguments(
+		plan,
+		liveProducerProfile{Pools: 1},
+		plan.genesisStart(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
+		"/trial/shelley-spec.json",
+		*plan.StakeDelegators,
+	)
+	flagValue := func(name string) string {
+		t.Helper()
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == name {
+				return args[i+1]
+			}
+		}
+		require.FailNow(t, "missing reference genesis argument", name)
+		return ""
+	}
+	require.Equal(t, "300", flagValue("--transient-stake-delegators"))
+	require.Equal(t, "400", flagValue("--stuffed-utxo"))
+	require.Equal(t, "200", flagValue("--transient-drep-keys"))
+	require.Equal(
+		t,
+		"2026-01-02T03:05:45.25Z",
+		flagValue("--start-time"),
+	)
+}
+
+func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS:         int64(time.Second),
+			EpochLength:            600,
+			ActiveSlotsCoefficient: "1/20",
+			SecurityParameter:      3,
+			StakeDelegators:        1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs:     1,
+			GeneratorDurationNS: int64(time.Minute),
+		},
+	}
+	for _, change := range []func(*liveDevnetBenchmark){
+		func(p *liveDevnetBenchmark) { p.MeasurementNS = int64(2 * time.Minute) },
+		func(p *liveDevnetBenchmark) { p.StuffedUTxO = 1 },
+		func(p *liveDevnetBenchmark) { p.StakeDelegators = new(uint64(2)) },
+		func(p *liveDevnetBenchmark) { p.ActiveSlotsCoefficient = new(float64(0.1)) },
+		func(p *liveDevnetBenchmark) { p.InitCooldownSeconds = new(float64(1)) },
+	} {
+		plan := liveDevnetBenchmark{IOProfile: profile}
+		change(&plan)
+		_, err := plan.applyIOProfile()
+		require.Error(t, err)
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -320,6 +321,11 @@ func prepareLiveDevnet(
 	p liveDevnetBenchmark,
 ) (devnet.NetworkExperiment, error) {
 	var trial devnet.NetworkExperiment
+	var err error
+	p, err = p.applyIOProfile()
+	if err != nil {
+		return trial, err
+	}
 	producer, err := liveProducerConfiguration(p.Producer)
 	if err != nil {
 		return trial, err
@@ -408,7 +414,7 @@ func prepareLiveDevnet(
 	if err := os.Mkdir(p.Directory, 0o700); err != nil {
 		return trial, err
 	}
-	start := time.Now().UTC().Add(devnetGenesisLeadTime).Truncate(time.Second)
+	start := p.genesisStart(time.Now())
 	generationCtx, cancelGeneration := context.WithTimeout(
 		ctx,
 		time.Duration(p.ReadinessNS),
@@ -1119,6 +1125,7 @@ func generateReferenceDevnet(
 	}
 	specification, err := liveShelleyGenesisSpecification(
 		p.ActiveSlotsCoefficient,
+		p.IOProfile,
 	)
 	if err != nil {
 		return err
@@ -1247,20 +1254,32 @@ func referenceGenesisArguments(
 	specPath string,
 	stakeDelegators uint64,
 ) []string {
-	return []string{
+	stakeDelegatorsFlag := "--stake-delegators"
+	if p.IOProfile != nil {
+		stakeDelegatorsFlag = "--transient-stake-delegators"
+	}
+	args := []string{
 		"latest", "genesis", "create-testnet-data",
 		"--spec-shelley", specPath,
 		"--genesis-keys", "1",
 		"--pools", strconv.Itoa(producer.Pools),
-		"--stake-delegators", strconv.FormatUint(stakeDelegators, 10),
+		stakeDelegatorsFlag, strconv.FormatUint(stakeDelegators, 10),
 		"--stuffed-utxo", strconv.FormatUint(p.StuffedUTxO, 10),
 		"--utxo-keys", "1",
 		"--total-supply", "45000000000000000",
 		"--delegated-supply", "22500000000000000",
 		"--testnet-magic", "42",
-		"--start-time", start.Format(time.RFC3339),
+		"--start-time", start.Format(time.RFC3339Nano),
 		"--out-dir", filepath.Join(p.Directory, "cardano"),
 	}
+	if p.IOProfile != nil {
+		args = append(
+			args,
+			"--transient-drep-keys",
+			strconv.FormatUint(p.IOProfile.Genesis.DReps, 10),
+		)
+	}
+	return args
 }
 
 func verifyLiveGenesisPopulations(
@@ -1302,18 +1321,21 @@ func verifyLiveGenesisPopulations(
 	return nil
 }
 
-func liveShelleyGenesisSpecification(coefficient *float64) ([]byte, error) {
+func liveShelleyGenesisSpecification(
+	coefficient *float64,
+	profile *experiment.IOProfileResolution,
+) ([]byte, error) {
 	specification, err := cardano.EmbeddedConfigFS.ReadFile(
 		"devnet/shelley-genesis.json",
 	)
 	if err != nil {
 		return nil, err
 	}
-	if coefficient == nil {
+	if coefficient == nil && profile == nil {
 		return specification, nil
 	}
-	if math.IsNaN(*coefficient) || math.IsInf(*coefficient, 0) ||
-		*coefficient <= 0 ||
+	if coefficient == nil || math.IsNaN(*coefficient) ||
+		math.IsInf(*coefficient, 0) || *coefficient <= 0 ||
 		*coefficient > 1 {
 		return nil, errors.New(
 			"active slot coefficient must be finite and within (0,1]",
@@ -1329,7 +1351,152 @@ func liveShelleyGenesisSpecification(coefficient *float64) ([]byte, error) {
 		return nil, err
 	}
 	fields["activeSlotsCoeff"] = raw
+	if profile != nil {
+		geometry := profile.Genesis
+		fields["slotLength"] = json.RawMessage(
+			formatExactSeconds(geometry.SlotDurationNS),
+		)
+		fields["epochLength"] = json.RawMessage(
+			strconv.FormatUint(geometry.EpochLength, 10),
+		)
+		fields["securityParam"] = json.RawMessage(
+			strconv.FormatUint(geometry.SecurityParameter, 10),
+		)
+	}
 	return json.MarshalIndent(fields, "", "  ")
+}
+
+func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
+	if p.IOProfile == nil {
+		return p, nil
+	}
+	profile := p.IOProfile
+	if profile.Genesis.SlotDurationNS <= 0 ||
+		profile.Genesis.EpochLength == 0 ||
+		profile.Genesis.SecurityParameter == 0 ||
+		profile.Genesis.FutureOffsetNS < 0 ||
+		profile.Genesis.StakeDelegators == 0 ||
+		profile.Genesis.StakeDelegators > math.MaxInt64 ||
+		profile.Genesis.DReps > math.MaxInt64 ||
+		profile.Lifecycle.GeneratorEpochs == 0 ||
+		profile.Lifecycle.GeneratorDurationNS <= 0 ||
+		profile.Lifecycle.InitCooldownNS < 0 {
+		return p, errors.New(
+			"IO profile geometry or lifecycle cannot be executed by the live preparer",
+		)
+	}
+	if profile.Lifecycle.ShutdownOnSlotSynced != nil ||
+		profile.Lifecycle.ShutdownOnBlockSynced != nil {
+		return p, errors.New(
+			"IO profile node shutdown targets are not supported by the live preparer",
+		)
+	}
+	if profile.Lifecycle.ShutdownTimeNS != nil &&
+		*profile.Lifecycle.ShutdownTimeNS !=
+			profile.Lifecycle.GeneratorDurationNS {
+		return p, errors.New(
+			"IO profile shutdown time differs from the live measurement window",
+		)
+	}
+	coefficient, ok := new(big.Rat).SetString(
+		profile.Genesis.ActiveSlotsCoefficient,
+	)
+	if !ok || coefficient.Sign() <= 0 ||
+		coefficient.Cmp(big.NewRat(1, 1)) > 0 {
+		return p, errors.New(
+			"IO profile has an invalid active slot coefficient",
+		)
+	}
+	coefficientValue, _ := coefficient.Float64()
+	coefficientText := strconv.FormatFloat(
+		coefficientValue,
+		'g',
+		-1,
+		64,
+	)
+	converted, ok := new(big.Rat).SetString(coefficientText)
+	if !ok || converted.Cmp(coefficient) != 0 {
+		return p, errors.New(
+			"IO profile active slot coefficient cannot be represented by the live preparer",
+		)
+	}
+	if p.ActiveSlotsCoefficient != nil {
+		declared, valid := new(big.Rat).SetString(strconv.FormatFloat(
+			*p.ActiveSlotsCoefficient,
+			'g',
+			-1,
+			64,
+		))
+		if !valid || declared.Cmp(coefficient) != 0 {
+			return p, errors.New(
+				"live active slot coefficient differs from the IO profile",
+			)
+		}
+	}
+	p.ActiveSlotsCoefficient = &coefficientValue
+	if p.MeasurementNS != 0 &&
+		p.MeasurementNS != profile.Lifecycle.GeneratorDurationNS {
+		return p, errors.New(
+			"live measurement duration differs from the IO profile",
+		)
+	}
+	p.MeasurementNS = profile.Lifecycle.GeneratorDurationNS
+	if p.StuffedUTxO != 0 && p.StuffedUTxO != profile.Genesis.UTxO {
+		return p, errors.New("live UTxO population differs from the IO profile")
+	}
+	p.StuffedUTxO = profile.Genesis.UTxO
+	if p.StakeDelegators != nil &&
+		*p.StakeDelegators != profile.Genesis.StakeDelegators {
+		return p, errors.New(
+			"live stake-delegator population differs from the IO profile",
+		)
+	}
+	p.StakeDelegators = &profile.Genesis.StakeDelegators
+	cooldown := float64(profile.Lifecycle.InitCooldownNS) / float64(time.Second)
+	if math.IsNaN(cooldown) || math.IsInf(cooldown, 0) ||
+		int64(math.Round(cooldown*float64(time.Second))) !=
+			profile.Lifecycle.InitCooldownNS {
+		return p, errors.New(
+			"IO profile cooldown cannot be represented by the live generator",
+		)
+	}
+	if p.InitCooldownSeconds != nil {
+		if math.IsNaN(*p.InitCooldownSeconds) ||
+			math.IsInf(*p.InitCooldownSeconds, 0) ||
+			*p.InitCooldownSeconds < 0 {
+			return p, errors.New("live generator cooldown is invalid")
+		}
+		declaredNS := int64(math.Round(
+			*p.InitCooldownSeconds * float64(time.Second),
+		))
+		if declaredNS != profile.Lifecycle.InitCooldownNS {
+			return p, errors.New(
+				"live generator cooldown differs from the IO profile",
+			)
+		}
+	}
+	p.InitCooldownSeconds = &cooldown
+	return p, nil
+}
+
+func (p liveDevnetBenchmark) genesisStart(now time.Time) time.Time {
+	offset := devnetGenesisLeadTime
+	if p.IOProfile != nil {
+		offset = time.Duration(p.IOProfile.Genesis.FutureOffsetNS)
+	}
+	return now.UTC().Truncate(time.Second).Add(offset)
+}
+
+func formatExactSeconds(nanoseconds int64) string {
+	whole := nanoseconds / int64(time.Second)
+	fraction := nanoseconds % int64(time.Second)
+	if fraction == 0 {
+		return strconv.FormatInt(whole, 10)
+	}
+	return strings.TrimRight(
+		fmt.Sprintf("%d.%09d", whole, fraction),
+		"0",
+	)
 }
 
 type liveProducerProfile struct {
