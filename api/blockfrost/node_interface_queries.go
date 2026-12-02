@@ -316,7 +316,7 @@ type ScriptRedeemerInfo struct {
 	TxIndex          int
 	Purpose          string
 	RedeemerDataHash string
-	DatumHash        *string
+	DatumHash        string
 	UnitMem          string
 	UnitSteps        string
 	Fee              string
