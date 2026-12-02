@@ -104,6 +104,9 @@ func (s *Store) applyTransactionAPIDetails(
 	transactionIsNew bool,
 	locate locateFunc,
 	queue *replayQueue,
+	// contentQueued reports that the rows queueTransactionContent queues
+	// were queued from rows prepared ahead.
+	contentQueued bool,
 ) error {
 	if s.storageMode != types.StorageModeAPI {
 		return nil
@@ -149,17 +152,19 @@ func (s *Store) applyTransactionAPIDetails(
 	if err != nil {
 		return err
 	}
-	if err := s.storeTransactionWitnesses(
-		ctx,
-		db,
-		rows,
-		transactionID,
-		transaction,
-		slot,
-		transactionIsNew,
-		locate,
-	); err != nil {
-		return err
+	if !transactionIsNew {
+		if err := s.deleteTransactionWitnesses(
+			ctx, db, transactionID,
+		); err != nil {
+			return err
+		}
+	}
+	if !contentQueued {
+		if err := queueTransactionWitnessRows(
+			rows, transactionID, transaction, slot, locate,
+		); err != nil {
+			return err
+		}
 	}
 	if err := s.storeRedeemerScripts(
 		ctx,
@@ -173,6 +178,9 @@ func (s *Store) applyTransactionAPIDetails(
 	); err != nil {
 		return err
 	}
+	if contentQueued {
+		return nil
+	}
 	if err := storeTransactionIndexedScripts(
 		rows,
 		transaction,
@@ -181,10 +189,7 @@ func (s *Store) applyTransactionAPIDetails(
 	); err != nil {
 		return err
 	}
-	if err := storeTransactionDatumIndex(rows, transaction, slot, locate); err != nil {
-		return err
-	}
-	return nil
+	return storeTransactionDatumIndex(rows, transaction, slot, locate)
 }
 
 // Edge tables hold one row per (output, transaction) pair for the outputs a
@@ -516,7 +521,7 @@ func (s *Store) stageTransactionAddresses(
 }
 
 // transactionWitnessTables are the per-transaction detail tables
-// storeTransactionWitnesses rewrites wholesale on replay. Fresh transaction
+// deleteTransactionWitnesses clears when a transaction is applied again. Fresh transaction
 // IDs have no rows to clear.
 var transactionWitnessTables = []string{
 	"key_witness",
@@ -526,13 +531,13 @@ var transactionWitnessTables = []string{
 }
 
 // TransactionWitnessTables lists the tables TransactionWitnessCleanupSQL is
-// issued against, in the order storeTransactionWitnesses clears them.
+// issued against, in the order deleteTransactionWitnesses clears them.
 func TransactionWitnessTables() []string {
 	return slices.Clone(transactionWitnessTables)
 }
 
 // TransactionWitnessCleanupSQL is the idempotency delete
-// storeTransactionWitnesses runs against one witness table when an API-mode
+// deleteTransactionWitnesses runs against one witness table when an API-mode
 // transaction is replayed.
 //
 // Exported so a test can pin its query plan against the statement the store
@@ -543,25 +548,32 @@ func TransactionWitnessCleanupSQL(table string) string {
 		"DELETE FROM " + table + " WHERE transaction_id = ?"
 }
 
-func (s *Store) storeTransactionWitnesses(
+// deleteTransactionWitnesses deletes the witness rows of an earlier
+// application of the transaction transactionID names.
+func (s *Store) deleteTransactionWitnesses(
 	ctx context.Context,
 	db queryer,
+	transactionID int64,
+) error {
+	for _, table := range transactionWitnessTables {
+		if _, err := s.execCached(
+			ctx, db, TransactionWitnessCleanupSQL(table), transactionID,
+		); err != nil {
+			return fmt.Errorf("delete existing %s rows: %w", table, err)
+		}
+	}
+	return nil
+}
+
+// queueTransactionWitnessRows queues transaction's witness rows and the
+// content rows of its witness scripts.
+func queueTransactionWitnessRows(
 	rows *rowBatch,
 	transactionID int64,
 	transaction lcommon.Transaction,
 	slot uint64,
-	transactionIsNew bool,
 	locate locateFunc,
 ) error {
-	if !transactionIsNew {
-		for _, table := range transactionWitnessTables {
-			if _, err := s.execCached(
-				ctx, db, TransactionWitnessCleanupSQL(table), transactionID,
-			); err != nil {
-				return fmt.Errorf("delete existing %s rows: %w", table, err)
-			}
-		}
-	}
 	witnesses := transaction.Witnesses()
 	// Key/bootstrap witnesses and redeemers keep their existing top-level
 	// transaction semantics. Nested witness sets extend only the script and

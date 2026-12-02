@@ -248,6 +248,63 @@ type BatchedTxIngestOpts struct {
 	// balance was built from; a replay over an imported balance leaves it
 	// false.
 	DebitWithdrawals bool
+
+	// Prepared holds the rows PrepareTransaction derived for the transaction
+	// from the same offsets. Nil derives them in the write.
+	Prepared *PreparedTransaction
+}
+
+// PreparedTransaction is the row content the metadata store derived from one
+// transaction alone, before the write transaction that applies it, so the
+// derivation need not run on the goroutine that holds the write transaction.
+type PreparedTransaction struct {
+	offsets *BlockIngestionResult
+	rows    types.PreparedTransactionRows
+}
+
+// EstimatedSizeBytes approximates the memory the prepared rows hold.
+func (p *PreparedTransaction) EstimatedSizeBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.rows.EstimatedSizeBytes()
+}
+
+type transactionRowPreparer interface {
+	PrepareTransactionRows(
+		lcommon.Transaction,
+		uint64,
+		uint32,
+		types.PayloadLocator,
+		types.CborOffsetSource,
+	) types.PreparedTransactionRows
+}
+
+// PrepareTransaction derives the rows of tx, applied at slot as the block's
+// index'th transaction body, that depend on its content and its block's
+// offsets alone. It is safe to call concurrently with a write transaction.
+// It returns nil when the metadata store derives nothing ahead, or when the
+// rows the write stores carry no CBOR entries, which only an IndexerDB's do.
+func (d *Database) PrepareTransaction(
+	tx lcommon.Transaction,
+	slot uint64,
+	index uint32,
+	offsets *BlockIngestionResult,
+) *PreparedTransaction {
+	if offsets == nil || !entriesRideWithRows(d.Blob()) {
+		return nil
+	}
+	preparer, ok := d.transactionStore().(transactionRowPreparer)
+	if !ok {
+		return nil
+	}
+	rows := preparer.PrepareTransactionRows(
+		tx, slot, index, offsets.Payloads, offsets,
+	)
+	if rows == nil {
+		return nil
+	}
+	return &PreparedTransaction{offsets: offsets, rows: rows}
 }
 
 type withdrawalDebitSetter interface {
@@ -468,6 +525,16 @@ func (d *Database) SetTransactionBatchedWithOpts(
 	}
 	bindCborOffsets(blob, metadataTxn, offsets)
 	bindCborOffsets(blob, acc, offsets)
+	if setter, ok := acc.(types.PreparedRowsSetter); ok {
+		// Prepared rows hold the locator and entries of the offsets they
+		// were prepared from, which are the ones just bound only when the
+		// offsets match and the entries ride with the rows.
+		var rows types.PreparedTransactionRows
+		if p := opts.Prepared; p != nil && p.offsets == offsets && inRow {
+			rows = p.rows
+		}
+		setter.SetPreparedRows(rows)
+	}
 	var metadataErr error
 	if closureBatch {
 		if err := d.requireStore("SetTransactionBatchedWithOpts"); err != nil {

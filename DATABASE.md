@@ -372,6 +372,22 @@ the insert binds the position it applies the producer at as the fallback
 (`utxoInsertValues`), so the output of a queued producer takes the same
 position.
 
+The IndexerDB writer derives the rows that depend on a transaction's content
+alone on its decode workers, while the previous batch commits
+(`Database.PrepareTransaction`, `prepared_rows.go`): the output rows, the
+located metadata column, and the metadata label, mint and burn, witness,
+script and datum rows, the last naming no transaction row. Applying the
+transaction takes them instead of deriving them again and names the row id it
+resolved; spends, stake deltas, certificates, edges and every row that reads
+stored state are still derived by the write. The rows are used only by the
+transaction, position and block offsets they were prepared for, and only on
+the replay-batch path whose detail rows reach the accumulator whole, so every
+shape's rows are queued in the order the write would queue them and the rows
+are identical. A transaction prepared for nothing, or whose derivation failed,
+is derived by the write, which reports the error. Prepared rows count toward
+the writer's decode budget from when they are built until the writer takes
+their block.
+
 `"transaction".id` is `AUTOINCREMENT` on SQLite (an identity sequence on
 PostgreSQL and MySQL) and that is load-bearing: `utxo.tx_id`,
 `utxo_spend.spender_tx_id` and the edge tables name a transaction by id, so a

@@ -168,13 +168,17 @@ func TestIndexBlocksCancellationStopsDecodeWorkers(t *testing.T) {
 	require.Equal(t, atReturn, calls.Load(), "worker ran after return")
 }
 
-// The decode workers stay within the decode budget of block bytes the writer
-// has not taken, so a batch never holds more decoded blocks than fit in it.
-// Holding block 0's offsets holds the writer at block 0.
+// The decode workers stay within the decode budget of block bytes, and of
+// the rows prepared from them, the writer has not taken, so a batch never
+// holds more decoded blocks than fit in it. Holding block 0's offsets holds
+// the writer at block 0 before its rows are prepared, so the budget is the
+// window's block bytes and the rows of every block of it but the first. The
+// window is wide enough for those rows to cover the next block, which the
+// workers would claim if the rows held no budget.
 func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 	t.Parallel()
 	const workers = 2
-	const window = 4
+	const window = 8
 	blocks := decodeTestBlocks(t, 3*window)
 	db := newIndexerTestDB(t)
 	bf := NewBackfill(db, nil, slog.Default())
@@ -184,6 +188,19 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 	for _, b := range blocks[:window] {
 		budget += len(b.Cbor)
 	}
+	sizing := bf.decodeBlocks(t.Context(), blocks[:window], budget<<10)
+	prepared := 0
+	for i, b := range blocks[:window] {
+		decoded, err := sizing.take(t.Context(), b)
+		require.NoError(t, err)
+		if i > 0 {
+			prepared += decoded.preparedBytes
+		}
+	}
+	sizing.Close()
+	require.GreaterOrEqual(t, prepared, len(blocks[window].Cbor),
+		"the window's prepared rows must cover the next block's bytes")
+	budget += prepared
 	release := make(chan struct{})
 	// A failed assertion must not leave block 0's worker blocked.
 	unblock := sync.OnceFunc(func() { close(release) })
@@ -311,4 +328,35 @@ func TestRefreshEpochsFollowsAppendAndRollback(t *testing.T) {
 	refresh()
 	require.Equal(t, []uint64{0, 1, 2}, ids())
 	require.Equal(t, uint64(250), bf.epochs[2].StartSlot)
+}
+
+// The decode workers prepare the rows of every transaction body a block
+// applies, in order, so the writer does not derive them while it holds the
+// write transaction.
+func TestPrepareBuildsTransactionRowsAhead(t *testing.T) {
+	t.Parallel()
+	blocks := decodeTestBlocks(t, 4)
+	db := newIndexerTestDB(t)
+	bf := NewBackfill(db, nil, slog.Default())
+	dec, ok := bf.Prepare(t.Context(), blocks).(*blockDecoder)
+	require.True(t, ok)
+	defer dec.Close()
+	for i, blk := range blocks {
+		decoded, err := dec.take(t.Context(), blk)
+		require.NoError(t, err)
+		require.NoError(t, decoded.err)
+		stored, err := storedTransactions(decoded.txs)
+		require.NoError(t, err)
+		var bodies int
+		for _, st := range stored {
+			bodies += len(st.levels)
+		}
+		require.NotZero(t, bodies)
+		require.Len(t, decoded.prepared, bodies,
+			"block %d: one prepared entry per body", i)
+		for j, p := range decoded.prepared {
+			require.NotNil(t, p, "block %d body %d was not prepared", i, j)
+			require.Positive(t, p.EstimatedSizeBytes())
+		}
+	}
 }
