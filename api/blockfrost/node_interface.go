@@ -567,7 +567,8 @@ type PoolHistoryInfo struct {
 	// it is split between them.
 	Rewards string
 	// Fees is the operator's cut of Rewards: the fixed cost plus the margin
-	// of the remainder.
+	// of the remainder, never more than Rewards. When Rewards does not exceed
+	// the fixed cost, Fees equals Rewards.
 	Fees string
 }
 

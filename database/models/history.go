@@ -35,7 +35,9 @@ type EpochStakeRow struct {
 // parameters are unset.
 type PoolHistoryRow struct {
 	// PoolMargin and PoolCost are the pool parameters the reward calculation
-	// used. PoolMargin is nil when the calculation's input row is missing.
+	// used. PoolMargin is nil when the calculation's input row is missing or
+	// holds no margin; PoolCost is then zero and does not mean a zero-cost
+	// pool.
 	PoolMargin       *big.Rat
 	Epoch            uint64
 	Stake            uint64
