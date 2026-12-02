@@ -62,7 +62,7 @@ func (p PlutusWorkloadEvidence) validate() error {
 	if p.SourceRevision != IOProfileSourceRevision || p.ProfileName == "" ||
 		p.GeneratorScriptSHA256 == "" {
 		return errors.New(
-			"Plutus workload lacks a pinned profile and generator",
+			"plutus workload lacks a pinned profile and generator",
 		)
 	}
 	return p.Budget.validate()
@@ -210,7 +210,7 @@ func StartGenerator(
 		if p.Process.InputFiles[input] !=
 			p.PlutusWorkload.GeneratorScriptSHA256 {
 			return nil, errors.New(
-				"Plutus workload script digest differs from its process input",
+				"plutus workload script digest differs from its process input",
 			)
 		}
 	}
