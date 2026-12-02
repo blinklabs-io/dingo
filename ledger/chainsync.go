@@ -1559,6 +1559,7 @@ func (ls *LedgerState) handleConnectionClosedEvent(evt event.Event) {
 		sameConnectionId(ls.forkCandidate.connection, e.ConnectionId) {
 		ls.discardForkCandidateLocked()
 	}
+	ls.discardForkCandidateWorkersLocked(&e.ConnectionId)
 	if sameConnectionId(ls.selectedBlockfetchConnId, e.ConnectionId) {
 		ls.setSelectedBlockfetchConnId(ouroboros.ConnectionId{})
 	}
@@ -4198,6 +4199,7 @@ func (ls *LedgerState) resetChainsyncResyncState(
 	ls.bufferedHeaderMutex.Unlock()
 	ls.clearQueuedHeaders()
 	ls.discardForkCandidateLocked()
+	ls.discardForkCandidateWorkersLocked(nil)
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
@@ -4659,8 +4661,8 @@ func (ls *LedgerState) recoverPeerHeaderHistoryFromPointLocked(
 // rollback, then replays any peer-local header history that still fits the new
 // tip. This keeps rollback recovery local to the node instead of re-entering
 // FindIntersect on live ChainSync sessions. The result reports whether peer
-// history was replayed and whether connection closure should be skipped because
-// the primary chain tip is already past the completed rollback point.
+// history was replayed and whether to keep connections open because ingest is
+// held or the primary chain tip has moved past the completed rollback point.
 func (ls *LedgerState) RecoverAfterLocalRollback(
 	ctx context.Context,
 	connIds []ouroboros.ConnectionId,
@@ -4676,6 +4678,11 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	ls.chainsyncMutex.Lock()
 	defer ls.chainsyncMutex.Unlock()
 
+	// The hold sets its flag before taking chainsyncMutex to discard the
+	// pipeline. The resync subscriber may already have passed its own check.
+	if ls.NetworkIngestHeld() {
+		return LocalRollbackRecoveryResult{SkipConnectionClose: true}
+	}
 	if ls.chain == nil {
 		return LocalRollbackRecoveryResult{}
 	}
@@ -4718,6 +4725,9 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	}
 
 	for _, connId := range preferredConnIds {
+		if ls.connectionIngestHeld(connId) {
+			continue
+		}
 		headerCount, err := ls.recoverPeerHeaderHistoryFromPointLocked(
 			ctx,
 			connId,
@@ -4754,6 +4764,7 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 				// otherwise the pipeline stalls until restart.
 				if ls.config.GetActiveConnectionFunc != nil {
 					if activeConnId := ls.config.GetActiveConnectionFunc(); activeConnId != nil &&
+						!ls.connectionIngestHeld(*activeConnId) &&
 						!sameConnectionId(*activeConnId, connId) {
 						ls.config.Logger.Info(
 							"local rollback recovery connection unavailable, retrying with active best peer",
@@ -9896,9 +9907,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	// The snapshot row is written at the end of the
 	// rollover where the new epoch record and the post-enactment protocol
 	// version exist.
-	// A Conway boundary with the deferred-snapshot hooks leaves mark[new
-	// epoch] to its background job, which repeats the live SNAP-point read on
-	// the committed boundary and corrects it for what followed SNAP; without
+	// A Conway boundary with the deferred-snapshot hooks and no usable
+	// previous capture leaves mark[new epoch] to its background job, which
+	// repeats the live SNAP-point read on the committed boundary and corrects
+	// it for what followed SNAP. With a usable capture the boundary reads the
+	// changed credentials at SNAP and captures the mark itself. Without
 	// the live read's hook the boundary keeps its own capture. HARDFORK and era transitions rewrite state the
 	// reconstruction reads, and CIP-0163 activation restamps expiries after
 	// SNAP, so those boundaries capture it here.
@@ -9917,9 +9930,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if snapDeferred {
 		if err := timePhase(
 			currentEpoch.EpochId+1, "snap_capture", func() error {
-				return ls.captureDeferredBoundarySnapshot(
+				var err error
+				snapDeferred, err = ls.captureDeferredBoundarySnapshot(
 					txn, currentEpoch.EpochId, epochStartSlot,
 				)
+				return err
 			},
 		); err != nil {
 			return nil, fmt.Errorf("capture SNAP-point pool retirements: %w", err)
@@ -10685,13 +10700,10 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		return
 	}
 
-	config := incomingView.TiebreakerConfig
-	if config.Flavor == praos.PraosTiebreakerUnknown {
-		config = localView.TiebreakerConfig
-	}
-	if config.Flavor != praos.PraosTiebreakerRestricted ||
-		slotDistance(incomingTip.Point.Slot, localTip.Point.Slot) >
-			config.MaxSlotDistance {
+	if praos.ActiveVRFTiebreakerFlavor(
+		incomingTip.Point.Slot, localTip.Point.Slot,
+		incomingView.TiebreakerConfig, localView.TiebreakerConfig,
+	) != praos.PraosTiebreakerRestricted {
 		return
 	}
 
@@ -10713,13 +10725,6 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		incomingTip.Point.Slot,
 		incomingTip.Point.Hash,
 	)
-}
-
-func slotDistance(a, b uint64) uint64 {
-	if a >= b {
-		return a - b
-	}
-	return b - a
 }
 
 func (ls *LedgerState) recordSlotBattle(

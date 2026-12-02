@@ -145,6 +145,7 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
+	registry = registryBeforeUtxoSpendRows(t, registry)
 	run := func() {
 		runner := migrations.Runner{
 			DB:       db,

@@ -14,7 +14,11 @@
 
 package drepquery
 
-const sqliteUtxoStakingLiveAmountIndex = "idx_utxo_staking_deleted_amount"
+const sqliteUtxoStakingLiveAmountIndex = "idx_utxo_staking_amount"
+
+// liveUtxo keeps the outputs with no row in utxo_spend, as sqlstore's liveUtxo
+// does; this package cannot import sqlstore.
+const liveUtxo = "NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)"
 
 type dialectSQL struct {
 	castType string
@@ -96,7 +100,7 @@ func VotingPowerBatchSQL(dialectName string, expiryEpoch uint64) string {
 			` + dialect.utxoJoin + `
 			         ON utxo.credential_tag = ax.credential_tag
 			         AND utxo.staking_key = ax.staking_key
-			         AND utxo.deleted_slot = 0
+			         AND ` + liveUtxo + `
 		WHERE ax.active = ` + dialect.active + ` ` + innerExpiry + `AND ax.drep IN ?
 		GROUP BY ax.drep_type, ax.credential_tag, ax.staking_key
 	) u ON u.credential_tag = a.credential_tag
@@ -133,7 +137,7 @@ func VotingPowerByTypeSQL(dialectName string, expiryEpoch uint64) string {
 			` + dialect.utxoJoin + `
 				     ON utxo.credential_tag = ax.credential_tag
 				     AND utxo.staking_key = ax.staking_key
-				     AND utxo.deleted_slot = 0
+				     AND ` + liveUtxo + `
 			WHERE ax.active = ` + dialect.active + ` ` + innerExpiry + `AND ax.drep_type IN ?
 			GROUP BY ax.credential_tag, ax.staking_key
 		) u ON u.credential_tag = a.credential_tag

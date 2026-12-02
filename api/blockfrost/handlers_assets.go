@@ -65,7 +65,7 @@ func (b *Blockfrost) writeAssetQueryError(
 			w,
 			http.StatusNotFound,
 			"Not Found",
-			"The requested asset could not be found.",
+			"The requested component has not been found.",
 		)
 		return
 	}
@@ -121,7 +121,7 @@ func (b *Blockfrost) handleAssetsByPolicy(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid policy ID.",
+			"Invalid or malformed policy format.",
 		)
 		return
 	}

@@ -232,7 +232,7 @@ func (d *Database) lowerHistoryExpiryCursor(slot uint64, txn *Txn) error {
 // a transaction's objects one request at a time and apply the marker last,
 // so a concurrent reader or snapshot never sees it ahead of the rewrites.
 //
-// In core storage mode only live (deleted_slot = 0) UTxOs at the slot are
+// In core storage mode only live (unspent) UTxOs at the slot are
 // considered, because spent UTxOs are hard-deleted by the periodic
 // stability-window cleanup and need no historical resolution. In API
 // storage mode the cleanup is skipped and spent UTxO rows are retained
@@ -393,7 +393,7 @@ func (d *Database) materializeUtxo(
 	utxoData, err := blobStore.GetUtxo(blobTxn, ref.Hash, ref.Idx)
 	if err != nil {
 		// Raced with a consume that already deleted the blob entry. The
-		// metadata row may also be in flight to deleted_slot != 0; either
+		// metadata row may also be in flight to being spent; either
 		// way, nothing to materialize.
 		if errors.Is(err, types.ErrBlobKeyNotFound) {
 			return 0, nil

@@ -17,7 +17,10 @@ package blockfrost
 import (
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
+	"unicode"
 )
 
 // orderedPage returns the page of items selected by params. A descending page
@@ -53,28 +56,56 @@ func parseUintPathOrWriteError(
 	return value, true
 }
 
+// jsNumericLiteral matches the strings JavaScript's Number accepts after
+// trimming (StringNumericLiteral in ECMA-262): an optionally signed decimal or
+// Infinity, or an unsigned hex, octal or binary integer.
+var jsNumericLiteral = regexp.MustCompile(
+	`^(?:[+-]?(?:Infinity|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)` +
+		`|0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+)$`,
+)
+
+// isJSNumber reports what blockfrost-utils isNumber does: false for the empty
+// string, otherwise whether JavaScript's Number(value) is not NaN. Number
+// trims JavaScript whitespace and reads a blank string as 0.
+func isJSNumber(value string) bool {
+	if value == "" {
+		return false
+	}
+	trimmed := strings.TrimFunc(value, func(r rune) bool {
+		return r == '\uFEFF' || (unicode.IsSpace(r) && r != '\u0085')
+	})
+	return trimmed == "" || jsNumericLiteral.MatchString(trimmed)
+}
+
+// invalidBlockIDMessage returns Blockfrost's 400 message for a malformed
+// block identifier: input Blockfrost's isNumber accepts is judged as a block
+// number, anything else, including an empty segment, as a block hash.
+func invalidBlockIDMessage(id string) string {
+	if isJSNumber(id) {
+		return "Missing, out of range or malformed block number."
+	}
+	return "Missing or malformed block hash."
+}
+
 // writeBlockQueryError maps the block lookup errors shared by the block
-// navigation and block content handlers.
+// navigation and block content handlers. id is the requested block
+// identifier, which selects the malformed-identifier message.
 func (b *Blockfrost) writeBlockQueryError(
 	w http.ResponseWriter,
 	err error,
+	id string,
 	what string,
 	attrs ...any,
 ) {
 	switch {
 	case errors.Is(err, ErrInvalidBlockID):
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid block hash or number.",
-		)
+		writeBadRequest(w, invalidBlockIDMessage(id))
 	case errors.Is(err, ErrBlockNotFound):
 		writeError(
 			w,
 			http.StatusNotFound,
 			"Not Found",
-			"The requested block could not be found.",
+			"The requested component has not been found.",
 		)
 	default:
 		b.logger.Error(
@@ -139,7 +170,7 @@ func (b *Blockfrost) handleBlockNeighbors(
 		infos, total, err = b.node.BlockPrevious(r.Context(), id, params)
 	}
 	if err != nil {
-		b.writeBlockQueryError(w, err, "neighboring blocks", "block", id)
+		b.writeBlockQueryError(w, err, id, "neighboring blocks", "block", id)
 		return
 	}
 	resp := make([]BlockResponse, 0, len(infos))
@@ -161,13 +192,13 @@ func (b *Blockfrost) handleBlockBySlot(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid slot number.",
+			"Missing, out of range or malformed slot_number.",
 		)
 		return
 	}
 	info, err := b.node.BlockBySlot(r.Context(), slot)
 	if err != nil {
-		b.writeBlockQueryError(w, err, "block by slot", "slot", slot)
+		b.writeBlockQueryError(w, err, "", "block by slot", "slot", slot)
 		return
 	}
 	writeJSON(w, http.StatusOK, blockResponse(info))
@@ -180,13 +211,16 @@ func (b *Blockfrost) handleBlockByEpochSlot(
 	r *http.Request,
 ) {
 	epoch, ok := parseUintPathOrWriteError(
-		w, r, "epoch_number", "Invalid epoch number.",
+		w,
+		r,
+		"epoch_number",
+		"Missing, out of range or malformed epoch_number.",
 	)
 	if !ok {
 		return
 	}
 	slot, ok := parseUintPathOrWriteError(
-		w, r, "slot_number", "Invalid slot number.",
+		w, r, "slot_number", "Missing, out of range or malformed slot_number.",
 	)
 	if !ok {
 		return
@@ -194,7 +228,7 @@ func (b *Blockfrost) handleBlockByEpochSlot(
 	info, err := b.node.BlockByEpochSlot(r.Context(), epoch, slot)
 	if err != nil {
 		b.writeBlockQueryError(
-			w, err, "block by epoch slot", "epoch", epoch, "slot", slot,
+			w, err, "", "block by epoch slot", "epoch", epoch, "slot", slot,
 		)
 		return
 	}
@@ -213,7 +247,7 @@ func (b *Blockfrost) handleBlockTransactions(
 	id := r.PathValue("hash_or_number")
 	hashes, err := b.node.BlockTransactionHashes(r.Context(), id)
 	if err != nil {
-		b.writeBlockQueryError(w, err, "block transactions", "block", id)
+		b.writeBlockQueryError(w, err, id, "block transactions", "block", id)
 		return
 	}
 	SetPaginationHeaders(w, len(hashes), params)
@@ -233,7 +267,9 @@ func (b *Blockfrost) handleBlockTransactionsCBOR(
 	id := r.PathValue("hash_or_number")
 	rows, err := b.node.BlockTransactionCBOR(r.Context(), id)
 	if err != nil {
-		b.writeBlockQueryError(w, err, "block transaction CBOR", "block", id)
+		b.writeBlockQueryError(
+			w, err, id, "block transaction CBOR", "block", id,
+		)
 		return
 	}
 	b.writeTransactionCBORPage(w, rows, params)
@@ -298,7 +334,7 @@ func (b *Blockfrost) handleBlockAddresses(
 	id := r.PathValue("hash_or_number")
 	rows, err := b.node.BlockAddresses(r.Context(), id)
 	if err != nil {
-		b.writeBlockQueryError(w, err, "block addresses", "block", id)
+		b.writeBlockQueryError(w, err, id, "block addresses", "block", id)
 		return
 	}
 	SetPaginationHeaders(w, len(rows), params)

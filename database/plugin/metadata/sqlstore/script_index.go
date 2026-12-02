@@ -163,7 +163,7 @@ func (s *Store) CountScriptRedeemers(
 	return count, nil
 }
 
-const referenceScriptUtxoPredicate = `utxo.deleted_slot = 0 AND utxo.id IN (
+const referenceScriptUtxoPredicate = liveUtxo + ` AND utxo.id IN (
     SELECT utxo_id FROM utxo_reference_script WHERE script_hash = ?)`
 
 // GetScriptReferenceUtxos implements metadata.MetadataStore.

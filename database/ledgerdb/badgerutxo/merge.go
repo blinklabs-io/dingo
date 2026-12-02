@@ -49,7 +49,7 @@ var loadedMarkers = [][]byte{
 	rewardInputsKey, rewardDerivedKey, closureUtxoKey, delegationsKey,
 	txIndexKey,
 	importedBlocksKey, rewardRecordsKey,
-	inactivityKey, ratifyPendingKey,
+	inactivityKey, ratifyPendingKey, drepPowerKey, poolStakeKey, spanIndexKey,
 }
 
 // utxoMarkers describe the live outputs and the journal over them.
@@ -69,10 +69,23 @@ var (
 	bootstrapMarkers = concatKeys(
 		utxoMarkers, loadedMarkers, valueMarkers,
 	)
-	catchUpMarkers = utxoMarkers
+	// A catch-up replaces the stake sums the DRep power rows are derived
+	// from, so they go with them.
+	catchUpMarkers = concatKeys(
+		utxoMarkers, [][]byte{drepPowerKey, poolStakeKey},
+	)
 
 	catchUpPrefixes = [][]byte{
-		{UTxOTag}, {JournalTag}, {AggTag}, addressIndexPrefix,
+		{UTxOTag},
+		{JournalTag},
+		{AggTag},
+		addressIndexPrefix,
+		{DRepPowerTag},
+		{DRepContribTag},
+		{DRepPendingTag},
+		{PoolStakeTag},
+		{StakeDirtyTag},
+		{StakeCaptureTag},
 	}
 	// bootstrapPrefixes drops every family a full bootstrap replaces.
 	bootstrapPrefixes = [][]byte{
@@ -122,6 +135,9 @@ var (
 		{TxIndexTag},
 		{DelegationTag},
 		{RewardStakeInputTag},
+		{RewardStakeSpanTag},
+		{RewardStakeEpochTag},
+		{RewardStakeClosedTag},
 		{RewardPoolInputTag},
 		{RewardSnapshotTag},
 		{RewardPotsTag},
@@ -132,6 +148,13 @@ var (
 		{GovernanceBoundaryTag},
 		{InactivityTag},
 		{RatifyPendingTag},
+		{DRepPowerTag},
+		{DRepContribTag},
+		{DRepPendingTag},
+		{PoolStakeTag},
+		{StakeDirtyTag},
+		{StakeCaptureTag},
+		{OpenSpanTag},
 	}
 )
 

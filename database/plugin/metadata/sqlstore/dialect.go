@@ -243,9 +243,6 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 }
 
 var mysqlForeignKeyIndexes = map[string]map[string]bool{
-	"utxo": {
-		"idx_utxo_spent_at_tx_id": true,
-	},
 	"redeemer":        {"idx_redeemer_transaction_id": true},
 	"key_witness":     {"idx_key_witness_transaction_id": true},
 	"witness_scripts": {"idx_witness_scripts_transaction_id": true},

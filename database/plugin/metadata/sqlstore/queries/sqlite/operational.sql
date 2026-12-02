@@ -49,34 +49,6 @@ ON CONFLICT (sync_key) DO UPDATE SET value = excluded.value;
 DELETE FROM sync_state
 WHERE sync_key = ?;
 
--- name: GetUtxoOffset :one
-SELECT data
-FROM utxo_offset
-WHERE tx_id = ? AND output_idx = ?;
-
--- name: SetUtxoOffset :exec
-INSERT INTO utxo_offset (tx_id, output_idx, data)
-VALUES (?, ?, ?)
-ON CONFLICT (tx_id, output_idx) DO UPDATE SET data = excluded.data;
-
--- name: DeleteUtxoOffset :exec
-DELETE FROM utxo_offset
-WHERE tx_id = ? AND output_idx = ?;
-
--- name: GetTransactionOffset :one
-SELECT data
-FROM transaction_offset
-WHERE hash = ?;
-
--- name: SetTransactionOffset :exec
-INSERT INTO transaction_offset (hash, data)
-VALUES (?, ?)
-ON CONFLICT (hash) DO UPDATE SET data = excluded.data;
-
--- name: DeleteTransactionOffset :exec
-DELETE FROM transaction_offset
-WHERE hash = ?;
-
 -- name: GetEpoch :one
 SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
        last_epoch_block_nonce, era_id, slot_length, length_in_slots
@@ -95,6 +67,14 @@ SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
        last_epoch_block_nonce, era_id, slot_length, length_in_slots
 FROM epoch
 ORDER BY epoch_id;
+
+-- name: GetLatestEpoch :one
+SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
+       last_epoch_block_nonce, era_id, slot_length, length_in_slots
+FROM epoch
+WHERE epoch_id IS NOT NULL
+ORDER BY epoch_id DESC
+LIMIT 1;
 
 -- name: GetEpochBySlot :one
 SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
@@ -614,9 +594,6 @@ ORDER BY pool_key_hash ASC, credential_tag ASC, staking_key ASC;
 -- name: DeleteRewardPoolInputsForEpoch :exec
 DELETE FROM reward_pool_input WHERE epoch = ?;
 
--- name: DeleteRewardStakeInputsForEpoch :exec
-DELETE FROM reward_stake_input WHERE epoch = ?;
-
 -- name: SaveRewardPoolOutput :one
 INSERT INTO reward_pool_output (
     apparent_performance, pool_key_hash, epoch, optimal_reward,
@@ -980,7 +957,8 @@ WHERE source_type = ? AND url = ? AND hash = ?;
 SELECT t.hash AS tx_hash, u.output_idx
 FROM utxo AS u
 JOIN "transaction" AS t ON t.id = u.tx_id
-WHERE u.deleted_slot = 0 AND u.added_slot = ?
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
+  AND u.added_slot = ?
 ORDER BY u.id;
 
 -- name: GetUtxoRefsBySlot :many
@@ -993,12 +971,14 @@ ORDER BY u.id;
 -- name: GetControlledAmountByCredential :many
 SELECT amount
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0;
+WHERE credential_tag = ? AND staking_key = ?
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 
 -- name: GetScriptLockedSupply :many
 SELECT amount
 FROM utxo
-WHERE payment_script = TRUE AND deleted_slot = 0;
+WHERE payment_script = TRUE
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 
 -- AssetHeld reports whether any retained holding, live or spent and not yet
 -- pruned, exists for the asset. An identity with no holding does not count.

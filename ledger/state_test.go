@@ -2268,7 +2268,7 @@ func TestEmitNextEpochNonceReadyRequiresLedgerTipAtCutoff(t *testing.T) {
 		SlotTick{Slot: 1095, Epoch: 10},
 		ls.currentEpoch,
 		ls.currentEra,
-		1085,
+		ls.loadTipSnapshot(),
 	)
 
 	select {
@@ -2289,14 +2289,17 @@ func TestResetNextEpochNonceReadyAllowsReEmit(t *testing.T) {
 	_, evtCh := eventBus.Subscribe(event.EpochNonceReadyEventType)
 	ls := newNonceReadyTestLedgerState(t, eventBus, 1095)
 	ls.nextNonceReadyEpoch.Store(11)
+	ls.Lock()
 	ls.resetNextEpochNonceReady()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
 
 	ls.emitNextEpochNonceReady(context.Background(),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		SlotTick{Slot: 1095, Epoch: 10},
 		ls.currentEpoch,
 		ls.currentEra,
-		1095,
+		ls.loadTipSnapshot(),
 	)
 
 	select {
@@ -2308,6 +2311,45 @@ func TestResetNextEpochNonceReadyAllowsReEmit(t *testing.T) {
 	case <-time.After(testutil.AsyncWait):
 		t.Fatal("expected nonce-ready event after rollback reset")
 	}
+}
+
+func TestStaleTickDoesNotSuppressNonceReadyAfterRollback(t *testing.T) {
+	t.Parallel()
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(bus.Stop)
+	_, events := bus.Subscribe(event.EpochNonceReadyEventType)
+	ls := newNonceReadyTestLedgerState(t, bus, 1095)
+	oldEpoch, oldTip := ls.loadStateSnapshots()
+	tick := SlotTick{Slot: 1095, Epoch: 10}
+
+	ls.Lock()
+	ls.currentTip.Point.Slot = 1085
+	ls.resetNextEpochNonceReady()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+	ls.emitNextEpochNonceReady(
+		t.Context(), ls.config.Logger, tick, oldEpoch.currentEpoch,
+		oldEpoch.currentEra, oldTip,
+	)
+	require.Zero(t, ls.nextNonceReadyEpoch.Load())
+	require.Empty(t, events)
+
+	ls.Lock()
+	ls.currentTip.Point.Slot = 1095
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+	replayedEpoch, replayedTip := ls.loadStateSnapshots()
+	for range 2 {
+		ls.emitNextEpochNonceReady(
+			t.Context(), ls.config.Logger, tick, replayedEpoch.currentEpoch,
+			replayedEpoch.currentEra, replayedTip,
+		)
+	}
+	got := testutil.RequireReceive(t, events, testutil.AsyncWait, "nonce ready")
+	ready, ok := got.Data.(event.EpochNonceReadyEvent)
+	require.True(t, ok)
+	require.Equal(t, uint64(11), ready.ReadyEpoch)
+	require.Empty(t, events)
 }
 
 func TestNextEpochNonceReadyCutoffSlotShortEpoch(t *testing.T) {
@@ -8042,9 +8084,9 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 	)
 	var captured, discarded []uint64
 	f.ls.SetDeferredEpochBoundarySnapshotHooks(
-		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) (bool, error) {
 			captured = append(captured, evt.NewEpoch)
-			return nil
+			return true, nil
 		},
 		func(epoch uint64) { discarded = append(discarded, epoch) },
 		func(
@@ -11680,7 +11722,7 @@ func (f *sameSlotCompetitorFixture) inputInLiveSet(t *testing.T) bool {
 //
 // A rollback target that shares the applied tip's slot but carries a different
 // hash used to fall through to database.TruncateAfterSlot's slot-only UTxO
-// predicates (added_slot > slot, deleted_slot > slot). Nothing at the contested
+// predicates (added_slot > slot, spend slot > slot). Nothing at the contested
 // slot matched, so the UTxOs the abandoned block consumed stayed soft-deleted
 // with no row left to restore them, while the tip was reported as repaired.
 //
@@ -11693,7 +11735,7 @@ func (f *sameSlotCompetitorFixture) inputInLiveSet(t *testing.T) bool {
 //
 // This drives LedgerState.rollback, the entry point every recovery path uses,
 // and asserts live-set membership through the database.UtxoByRef lookup that
-// LedgerView.UtxoById delegates to, rather than querying deleted_slot directly.
+// LedgerView.UtxoById delegates to, rather than querying the spend rows directly.
 func TestRollbackSameSlotCompetitorRestoresConsumedUtxo(t *testing.T) {
 	t.Parallel()
 

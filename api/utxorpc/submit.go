@@ -554,6 +554,14 @@ func (s *submitServiceServer) WatchMempool(
 	req *connect.Request[submit.WatchMempoolRequest],
 	stream *connect.ServerStream[submit.WatchMempoolResponse],
 ) error {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&submit.TxInMempool{},
+		s.version,
+	)
+	if err != nil {
+		return err
+	}
 	release, err := s.utxorpc.admitStream(req.Peer())
 	if err != nil {
 		return err
@@ -631,8 +639,10 @@ func (s *submitServiceServer) WatchMempool(
 			if !shouldSend {
 				return
 			}
+			record := s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx)
+			mask.apply(record)
 			if err := queue.offer(&submit.WatchMempoolResponse{
-				Tx: s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx),
+				Tx: record,
 			}); err != nil {
 				select {
 				case errCh <- err:

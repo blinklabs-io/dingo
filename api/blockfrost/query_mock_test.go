@@ -46,6 +46,7 @@ type queryMock struct {
 	addressAssetUTXO []AddressUTXOInfo
 	addressTotalN    int
 	addressErr       error
+	utxoAddressErr   error
 	lastAddress      string
 	lastAssetPolicy  string
 	lastAssetName    []byte
@@ -179,6 +180,10 @@ func (m *queryMock) AddressTotal(
 	defer m.mu.Unlock()
 	m.lastAddress = address
 	return m.addressTotal, m.addressErr
+}
+
+func (m *queryMock) ValidateUTxOAddress(string) error {
+	return m.utxoAddressErr
 }
 
 func (m *queryMock) AddressAssetUTXOs(

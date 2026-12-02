@@ -36,6 +36,31 @@
 // output encoding, never a re-encoding. Because a v1beta response carries
 // stored bytes twice, MaxResponseBytes charges them twice for v1beta.
 //
+// # Field masks
+//
+// A request's field_mask prunes the response with standard FieldMask
+// semantics; an empty mask returns the full response. Paths use proto field
+// names, and the JSON (lowerCamel) spelling is accepted as well. Only a
+// path's last element may be a repeated field. A path that names no field is
+// InvalidArgument rather than ignored. Each method applies the mask to the
+// data it returns, never to the cursors and stream position a client needs
+// to continue:
+//
+//   - ReadParams, ReadGenesis, ReadEraSummary, ReadTx and ReadState: the
+//     whole response.
+//   - FetchBlock and DumpHistory: each block (AnyChainBlock), so
+//     "native_bytes" returns only the stored block bytes; DumpHistory's
+//     next_token is never masked.
+//   - ReadUtxos and SearchUtxos: each AnyUtxoData; ReadData: each
+//     AnyChainDatum. ledger_tip and SearchUtxos' next_token are never masked.
+//   - FollowTip: the block of each apply or undo; WatchTx: the transaction of
+//     each apply or undo; WatchMempool: each TxInMempool. Reset, idle and tip
+//     are never masked.
+//
+// v1beta paths resolve against the v1beta messages, so a v1beta-only field
+// such as TxOutput.original_cbor can be selected there; v1alpha rejects it.
+// Response limits are charged before the mask is applied.
+//
 // # Predicate evaluation
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are

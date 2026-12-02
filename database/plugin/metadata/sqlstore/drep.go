@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -766,11 +767,18 @@ func (s *Store) GetDRepVotingPowerBatch(
 	if err != nil {
 		return nil, err
 	}
-	allHashes := make([][]byte, len(credentials))
+	// A hash listed twice would be totalled once per occurrence by the
+	// chunked reads, which add each chunk's totals together.
+	allHashes := make([][]byte, 0, len(credentials))
 	requested := make(map[string]struct{}, len(credentials))
+	seenHashes := make(map[string]struct{}, len(credentials))
 	for i := range credentials {
-		allHashes[i] = credentials[i].Key
 		requested[credentials[i].MapKey()] = struct{}{}
+		if _, ok := seenHashes[string(credentials[i].Key)]; ok {
+			continue
+		}
+		seenHashes[string(credentials[i].Key)] = struct{}{}
+		allHashes = append(allHashes, credentials[i].Key)
 	}
 	values := make([]any, len(allHashes))
 	for i := range allHashes {
@@ -843,7 +851,7 @@ func (s *Store) GetDRepVotingPowerBatch(
 			return nil, err
 		}
 	}
-	byCredential, _, err := s.pendingDRepCredits(
+	byCredential, _, err := s.pendingDRepCreditsFor(
 		ctx, db, expiryEpoch, "drep", values,
 	)
 	if err != nil {
@@ -869,6 +877,9 @@ func (s *Store) GetDRepVotingPowerByType(
 	if err := models.ValidatePredefinedDrepTypes(drepTypes); err != nil {
 		return nil, err
 	}
+	// A type listed twice would be totalled once per occurrence by the
+	// chunked reads, which add each chunk's totals together.
+	drepTypes = slices.Compact(slices.Sorted(slices.Values(drepTypes)))
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
@@ -936,7 +947,7 @@ func (s *Store) addPendingDRepTypeCredits(
 	for i := range drepTypes {
 		values[i] = drepTypes[i]
 	}
-	_, byType, err := s.pendingDRepCredits(
+	_, byType, err := s.pendingDRepCreditsFor(
 		ctx, db, expiryEpoch, "drep_type", values,
 	)
 	if err != nil {
@@ -968,6 +979,9 @@ func (s *Store) drepVotingPowerFromLiveStake(
 	values []any,
 	expiryEpoch uint64,
 ) (*drepLiveStakeTotals, map[string]struct{}, error) {
+	if expiryEpoch == 0 {
+		return s.drepVotingPowerFromMaintained(ctx, db, filterCol, values)
+	}
 	totals := &drepLiveStakeTotals{
 		byCredential: make(map[string]uint64),
 		byType:       make(map[uint64]uint64),
@@ -1022,6 +1036,78 @@ GROUP BY a.drep, a.drep_type`), args...)
 				).MapKey()] += uint64(stake) //nolint:gosec
 			}
 			totals.byType[uint64(drepType)] += uint64(stake) //nolint:gosec
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return totals, incomplete, nil
+}
+
+// drepVotingPowerFromMaintained answers drepVotingPowerFromLiveStake for the
+// ungated case (no delegator inactivity cutoff) from drep_voting_power, which
+// every writer of account and reward_live_stake keeps equal to that query's
+// sums (see drep_power.go).
+// Each DRep costs one primary-key lookup however many delegators it has. The
+// incomplete contract is unchanged: a DRep with any delegator lacking a
+// current reward_live_stake row is reported, and its power is not.
+func (s *Store) drepVotingPowerFromMaintained(
+	ctx context.Context,
+	db queryer,
+	filterCol string,
+	values []any,
+) (*drepLiveStakeTotals, map[string]struct{}, error) {
+	totals := &drepLiveStakeTotals{
+		byCredential: make(map[string]uint64),
+		byType:       make(map[uint64]uint64),
+	}
+	incomplete := make(map[string]struct{})
+	chunkSize := max(1, s.dialect.ParameterLimit())
+	for start := 0; start < len(values); start += chunkSize {
+		end := min(start+chunkSize, len(values))
+		where := "drep_type IN (" + bindPlaceholders(end-start) + ")"
+		if filterCol == "drep" {
+			where = "drep_type IN (0, 1) AND drep IN (" +
+				bindPlaceholders(end-start) + ")"
+		}
+		rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+			"SELECT drep_type, drep, power, missing FROM drep_voting_power WHERE "+
+				where,
+		), values[start:end]...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("get maintained drep voting power: %w", err)
+		}
+		for rows.Next() {
+			var drep []byte
+			var drepType, power, missing int64
+			if err := rows.Scan(&drepType, &drep, &power, &missing); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			if power < 0 || missing < 0 {
+				rows.Close()
+				return nil, nil, fmt.Errorf(
+					"invalid maintained drep voting power type %d: power %d missing %d",
+					drepType, power, missing,
+				)
+			}
+			if missing > 0 {
+				if filterCol == "drep_type" {
+					incomplete[strconv.FormatInt(drepType, 10)] = struct{}{}
+				} else {
+					incomplete[string(drep)] = struct{}{}
+				}
+				continue
+			}
+			if drepType <= 1 {
+				totals.byCredential[models.NewStakeCredentialRef(
+					uint8(drepType), drep, //nolint:gosec
+				).MapKey()] += uint64(power) //nolint:gosec
+			}
+			totals.byType[uint64(drepType)] += uint64(power) //nolint:gosec
 		}
 		if err := rows.Close(); err != nil {
 			return nil, nil, err
@@ -1445,7 +1531,7 @@ account_power AS (
                           FROM utxo fallback_utxo
                           WHERE fallback_utxo.credential_tag = account_power_source.credential_tag
                             AND fallback_utxo.staking_key = account_power_source.staking_key
-                            AND fallback_utxo.deleted_slot = 0)
+                            AND ` + liveUtxoOf("fallback_utxo.id") + `)
                END
                + COALESCE(CAST(account_power_source.reward AS ` + cast + `), 0)
                + ` + pending + `) amount
@@ -1780,18 +1866,29 @@ WHERE ` + predicate
 	if _, err := db.ExecContext(ctx, insertClear, slot); err != nil {
 		return 0, fmt.Errorf("record dangling DRep delegation clears: %w", err)
 	}
-	result, err := db.ExecContext(ctx, `
+	power := s.drepPower()
+	dangling, err := power.accountRefsWhere(ctx, db, predicate)
+	if err != nil {
+		return 0, err
+	}
+	var cleared int
+	if err := power.trackDRepPower(ctx, db, dangling, func(ctx context.Context) error {
+		result, err := db.ExecContext(ctx, `
 UPDATE account
 SET drep = NULL, drep_type = 0, added_slot = ?
 WHERE `+predicate, slot)
-	if err != nil {
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		cleared = int(affected)
+		return nil
+	}); err != nil {
 		return 0, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	cleared := int(affected)
 	if _, err := db.ExecContext(ctx, `
 UPDATE drep_delegator SET removed_slot = ?
 WHERE removed_slot IS NULL

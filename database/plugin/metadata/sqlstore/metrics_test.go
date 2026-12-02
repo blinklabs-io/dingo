@@ -54,7 +54,7 @@ func TestClassifySQLStatementName(t *testing.T) {
 		},
 		{
 			name:     "sqlc update, lowercase keyword",
-			query:    "-- name: TouchThing :exec\nupdate utxo set deleted_slot = ? where id = ?",
+			query:    "-- name: TouchThing :exec\nupdate utxo set amount = ? where id = ?",
 			wantOp:   "update",
 			wantName: "TouchThing",
 		},
@@ -286,7 +286,7 @@ func TestBatchInsertTransactionIsCounted(t *testing.T) {
 	_, _, err = acc.insertTransaction(
 		dbCtx,
 		db,
-		[]byte{0x20}, []byte{0x21}, nil, 1, 0, "0", "0", "0", 0, true,
+		[]byte{0x20}, []byte{0x21}, nil, 1, 0, "0", "0", "0", 0, true, nil,
 	)
 	require.NoError(t, err)
 	require.Equal(

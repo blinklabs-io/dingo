@@ -54,10 +54,10 @@ func TestQuoteIdentifier(t *testing.T) {
 // same way it already does for "AS INTEGER".
 func TestTranslateMySQLUpsertRewritesBigintCast(t *testing.T) {
 	t.Parallel()
-	query := `SELECT SUM(CAST(amount AS BIGINT)) FROM utxo WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`
+	query := `SELECT SUM(CAST(amount AS BIGINT)) FROM utxo WHERE credential_tag = ? AND staking_key = ? AND amount > 0`
 	require.Equal(
 		t,
-		`SELECT SUM(CAST(amount AS SIGNED)) FROM utxo WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`,
+		`SELECT SUM(CAST(amount AS SIGNED)) FROM utxo WHERE credential_tag = ? AND staking_key = ? AND amount > 0`,
 		translateMySQLUpsert(query),
 	)
 }
@@ -113,16 +113,16 @@ func TestMySQLDeferredIndexDDLUsesPrefixes(t *testing.T) {
 	)
 	require.Equal(
 		t,
-		"CREATE INDEX `idx_utxo_deleted_payment_script` ON `utxo` (`deleted_slot`, `payment_script`, `amount`(255))",
+		"CREATE INDEX `idx_utxo_payment_script_amount` ON `utxo` (`payment_script`, `amount`(255))",
 		dialect.CreateIndexSQL(
-			"idx_utxo_deleted_payment_script",
+			"idx_utxo_payment_script_amount",
 			"utxo",
-			[]string{"deleted_slot", "payment_script", "amount"},
+			[]string{"payment_script", "amount"},
 		),
 	)
 	require.Equal(t,
-		"DROP INDEX `idx_utxo_deleted_payment_script` ON `utxo`",
-		dialect.DropIndexSQL("idx_utxo_deleted_payment_script", "utxo"),
+		"DROP INDEX `idx_utxo_payment_script_amount` ON `utxo`",
+		dialect.DropIndexSQL("idx_utxo_payment_script_amount", "utxo"),
 	)
 	require.Equal(
 		t,
@@ -160,7 +160,7 @@ func TestMySQLDeferredIndexDDLUsesPrefixes(t *testing.T) {
 			[]string{"pool_key_hash", "sequence"},
 		),
 	)
-	require.False(t, dialect.CanDropIndex("idx_utxo_spent_at_tx_id", "utxo"))
+	require.False(t, dialect.CanDropIndex("idx_redeemer_transaction_id", "redeemer"))
 	require.True(t, dialect.CanDropIndex("idx_utxo_payment_key", "utxo"))
 }
 

@@ -256,7 +256,13 @@ func wipeRewardEpochLimited(
 				if err != nil {
 					return err
 				}
-				if err := txn.Delete(RewardOutputRowKey(k)); err != nil {
+				pk := RewardOutputRowKey(k)
+				if pt := powerOf(txn); pt != nil {
+					if err := pt.rewardOutput(txn, pk, 0, false); err != nil {
+						return err
+					}
+				}
+				if err := txn.Delete(pk); err != nil {
 					return err
 				}
 				if err := txn.Delete(idx); err != nil {
@@ -298,10 +304,20 @@ func (s *Store) RewardEpochs() ([]uint64, error) {
 // supplies, each as a primary key and value, and marks them loaded, for a
 // store from before it kept them.
 func (s *Store) LoadRewardOutputs(feed func(put func(k, v []byte) error) error) error {
-	if err := s.dropPrefix(
-		[]byte{RewardOutputTag}, []byte{RewardEpochTag},
-		[]byte{RewardRoundTag}, []byte{RewardPostSnapTag},
-	); err != nil {
+	prefixes := [][]byte{
+		{RewardOutputTag},
+		{RewardEpochTag},
+		{RewardRoundTag},
+		{RewardPostSnapTag},
+	}
+	// A refused load must leave the power rows alone.
+	if err := s.checkLoadAllowed(prefixes...); err != nil {
+		return fmt.Errorf("badgerutxo: drop reward rows: %w", err)
+	}
+	if err := s.invalidateDRepPower(); err != nil {
+		return fmt.Errorf("badgerutxo: drop DRep power: %w", err)
+	}
+	if err := s.dropPrefix(prefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop reward rows: %w", err)
 	}
 	wb := s.newLoadSink()

@@ -2961,7 +2961,7 @@ GROUP BY pool`,
 JOIN utxo
   ON utxo.credential_tag = account.credential_tag
  AND utxo.staking_key = account.staking_key
-WHERE account.active = TRUE AND utxo.deleted_slot = 0
+WHERE account.active = TRUE AND `+liveUtxo+`
   AND account.pool IN (`+bindPlaceholders(len(chunk))+`)`,
 			args...,
 		)
@@ -3573,19 +3573,13 @@ ORDER BY relay.id`,
 	return ret, rows.Err()
 }
 
-func (s *Store) GetPoolsRetiringAtEpoch(
-	epoch uint64,
-	boundarySlot uint64,
-	txn types.Txn,
-) ([]models.PoolRetirementRefund, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"GetPoolsRetiringAtEpoch: resolve db: %w",
-			err,
-		)
-	}
-	rows, err := db.QueryContext(ctx, `
+// poolsRetiringAtEpochSQL ranks registrations and retirements only for the
+// pools that have a retirement targeting the epoch (idx_pool_retirement_epoch).
+// A pool whose latest retirement lands on the epoch always has such a row, and
+// the ranking still sees all of that pool's history, so a later retirement or
+// re-registration supersedes exactly as before. Placeholders: epoch, boundary
+// slot, epoch, boundary slot, epoch.
+const poolsRetiringAtEpochSQL = `
 WITH latest_reg AS (
     SELECT pr.pool_id, COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = t.tx_id), pr.added_slot) AS added_slot, pr.added_slot AS ownership_slot, pr.reward_account,
            pr.reward_account_credential_tag,
@@ -3602,7 +3596,8 @@ WITH latest_reg AS (
     FROM pool_registration pr
     LEFT JOIN certs c ON c.id = pr.certificate_id
     LEFT JOIN applied_transaction t ON t.tx_id = c.transaction_id
-    WHERE COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = pr.certificate_id), pr.added_slot) < ?
+    WHERE pr.pool_id IN (SELECT cp.pool_id FROM pool_retirement cp WHERE cp.epoch = ?)
+      AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = pr.certificate_id), pr.added_slot) < ?
 ),
 latest_ret AS (
     SELECT rt.pool_id, COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = t.tx_id), rt.added_slot) AS added_slot, rt.added_slot AS ownership_slot, rt.epoch,
@@ -3619,7 +3614,8 @@ latest_ret AS (
     FROM pool_retirement rt
     LEFT JOIN certs c ON c.id = rt.certificate_id
     LEFT JOIN applied_transaction t ON t.tx_id = c.transaction_id
-    WHERE COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = rt.certificate_id), rt.added_slot) < ?
+    WHERE rt.pool_id IN (SELECT cp.pool_id FROM pool_retirement cp WHERE cp.epoch = ?)
+      AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN certs lc_cert ON lc_cert.transaction_id = lc.transaction_id WHERE lc_cert.id = rt.certificate_id), rt.added_slot) < ?
 )
 SELECT p.pool_key_hash, reg.reward_account,
        reg.reward_account_credential_tag, reg.deposit_held
@@ -3635,8 +3631,26 @@ WHERE ret.epoch = ?
       OR (ret.added_slot = reg.added_slot AND ret.ownership_slot = reg.ownership_slot AND ret.synthetic_ret = 0
           AND ret.block_index = reg.block_index
           AND ret.cert_index < reg.cert_index)
-  )`,
+  )`
+
+func (s *Store) GetPoolsRetiringAtEpoch(
+	epoch uint64,
+	boundarySlot uint64,
+	txn types.Txn,
+) ([]models.PoolRetirementRefund, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"GetPoolsRetiringAtEpoch: resolve db: %w",
+			err,
+		)
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		poolsRetiringAtEpochSQL,
+		epoch,
 		boundarySlot,
+		epoch,
 		boundarySlot,
 		epoch,
 	)

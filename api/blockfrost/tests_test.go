@@ -195,7 +195,7 @@ func TestHandleAccountUTXOsInvalidStakeAddress(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	var resp ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
-	assert.Equal(t, "Invalid stake address.", resp.Message)
+	assert.Equal(t, "Invalid or malformed stake address format.", resp.Message)
 }
 
 func TestHandleAccountUTXOsNotFound(t *testing.T) {
@@ -985,11 +985,7 @@ func TestListRoutesRejectOutOfRangePagination(t *testing.T) {
 	}
 	for _, route := range routes {
 		t.Run(route, func(t *testing.T) {
-			for _, query := range []string{
-				"count=0", "count=-1", "count=101", "count=abc",
-				"page=0", "page=-1", "page=21474837", "page=abc",
-				"order=sideways",
-			} {
+			for query, message := range strictPaginationMessages {
 				t.Run(query, func(t *testing.T) {
 					node := &listPaginationNode{mockNode: &mockNode{}}
 					b := newTestBlockfrost(node)
@@ -1006,7 +1002,8 @@ func TestListRoutesRejectOutOfRangePagination(t *testing.T) {
 					require.Equal(t, http.StatusBadRequest, recorder.Code)
 					require.JSONEq(
 						t,
-						`{"status_code":400,"error":"Bad Request","message":"Invalid pagination parameters."}`,
+						`{"status_code":400,"error":"Bad Request","message":"`+
+							message+`"}`,
 						recorder.Body.String(),
 					)
 				})
