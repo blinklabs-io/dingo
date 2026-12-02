@@ -63,6 +63,15 @@ func TestNodeAdapterAssetListings(t *testing.T) {
 	p1 := bytes.Repeat([]byte{0xb1}, lcommon.AddressHashSize)
 	p2 := bytes.Repeat([]byte{0xb2}, lcommon.AddressHashSize)
 	addr, _, _ := testKeyAddress(t, 0xb3, 0)
+	ctx := context.Background()
+
+	// With nothing minted, the unfiltered listing is an empty page.
+	items, total, err := adapter.Assets(
+		ctx, PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, items)
 
 	seedMintBurn(t, raw, fill32(0x01), p1, "A", 1, "12")
 	seedMintBurn(t, raw, fill32(0x02), p1, "B", 2, "5")
@@ -91,8 +100,7 @@ func TestNodeAdapterAssetListings(t *testing.T) {
 		fill32(0x99),
 	)
 
-	ctx := context.Background()
-	items, total, err := adapter.Assets(
+	items, total, err = adapter.Assets(
 		ctx, PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.NoError(t, err)
@@ -128,13 +136,20 @@ func TestNodeAdapterAssetListings(t *testing.T) {
 	require.Len(t, items, 2)
 	require.Equal(t, "12", items[0].Quantity)
 
+	// A page past the end of a policy that has minted is empty, not missing.
 	items, total, err = adapter.AssetsByPolicy(
+		ctx, hex.EncodeToString(p1),
+		PaginationParams{Count: 10, Page: 2, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Empty(t, items)
+
+	_, _, err = adapter.AssetsByPolicy(
 		ctx, hex.EncodeToString(bytes.Repeat([]byte{0xee}, 28)),
 		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, items)
+	require.ErrorIs(t, err, ErrAssetNotFound)
 
 	// Past the last page and beyond the representable offset are empty pages
 	// that still report the total.

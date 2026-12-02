@@ -84,6 +84,11 @@ func (a *NodeAdapter) listAssets(
 	if err != nil {
 		return nil, 0, fmt.Errorf("count assets: %w", err)
 	}
+	// A policy is known only through its mint events, so a policy with none
+	// does not exist; an empty unfiltered listing is still a valid page.
+	if policyID != nil && total == 0 {
+		return nil, 0, fmt.Errorf("policy %x: %w", policyID, ErrAssetNotFound)
+	}
 	offset, ok := paginationOffset(params)
 	if !ok || offset >= total {
 		return []AssetListItemInfo{}, total, nil
@@ -130,7 +135,8 @@ func (a *NodeAdapter) Assets(
 	return a.listAssets(ctx, nil, params)
 }
 
-// AssetsByPolicy returns the assets minted under one policy.
+// AssetsByPolicy returns the assets minted under one policy. A policy with no
+// recorded mint or burn yields ErrAssetNotFound.
 func (a *NodeAdapter) AssetsByPolicy(
 	ctx context.Context,
 	policyID string,
