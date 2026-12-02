@@ -439,10 +439,10 @@ func utxoSpendLookupQuery(n int, sqlite bool) string {
 // utxoStakeRefsByTxIDQuery is the lookup of the stake credentials of every
 // output of the transactions named by n hashes. It carries no liveness
 // predicate, which would let the planner drive the lookup from the spend
-// table; the caller filters on the slot, 0 for a live output, in Go.
+// table; the caller filters in Go on the spend slot, NULL for a live output.
 func utxoStakeRefsByTxIDQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoStakeRefsByTxIDs :many\n" +
-		"SELECT t.hash, u.output_idx, COALESCE(s.slot, 0), u.credential_tag, " +
+		"SELECT t.hash, u.output_idx, s.slot, u.credential_tag, " +
 		"u.staking_key" + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
@@ -455,7 +455,7 @@ func utxoDeletionRowsQuery(n int, lockRows, sqlite bool) string {
 		name = "LockUtxoRowsByTxIDs"
 	}
 	query := "-- name: " + name + " :many\n" +
-		"SELECT u.id, t.hash, u.output_idx, COALESCE(s.slot, 0), " +
+		"SELECT u.id, t.hash, u.output_idx, s.slot, " +
 		"u.credential_tag, u.staking_key" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 	if lockRows {

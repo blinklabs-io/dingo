@@ -33,7 +33,9 @@ type utxoSpendRow struct {
 }
 
 // insertUtxoSpends appends spend rows. The primary key is the output's id, so
-// an output cannot be spent twice.
+// an output cannot be spent twice: a second spend is a types.ErrUtxoConflict.
+// The callers' lookups find no spend row before inserting, but a concurrent
+// transaction can insert one after the lookup, and only the key sees it.
 func (s *Store) insertUtxoSpends(
 	ctx context.Context,
 	db queryer,
@@ -49,6 +51,11 @@ func (s *Store) insertUtxoSpends(
 		if _, err := s.execCached(
 			ctx, db, u.spendInsert(len(chunk)), args...,
 		); err != nil {
+			if isUniqueViolation(err) {
+				return fmt.Errorf(
+					"%w: insert UTxO spends: %w", types.ErrUtxoConflict, err,
+				)
+			}
 			return fmt.Errorf("insert UTxO spends: %w", err)
 		}
 	}

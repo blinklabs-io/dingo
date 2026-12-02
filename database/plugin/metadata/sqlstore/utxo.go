@@ -1308,7 +1308,8 @@ func queryUtxoStakeRefs(
 				if len(key) == 0 || !outputIdx.Valid {
 					continue
 				}
-				if liveOnly && deletedSlot.Int64 != 0 {
+				// slot is NOT NULL, so a non-NULL slot is a spend row.
+				if liveOnly && deletedSlot.Valid {
 					continue
 				}
 				outs, ok := wanted[string(txID)]
@@ -1486,8 +1487,8 @@ func queryUtxoDeletionRows(
 					outputIdx.Int64 > math.MaxUint32 {
 					continue
 				}
-				// COALESCE reports slot 0 for an output with no spend row.
-				if !deletedSlot.Valid || deletedSlot.Int64 != 0 {
+				// slot is NOT NULL, so a non-NULL slot is a spend row.
+				if deletedSlot.Valid {
 					continue
 				}
 				outputs, ok := wanted[string(txID)]
@@ -1505,11 +1506,9 @@ func queryUtxoDeletionRows(
 							stakeRefs = append(stakeRefs, ref)
 						}
 					}
-					if deletedSlot.Valid && deletedSlot.Int64 == 0 {
-						if _, ok := seenRows[rowID]; !ok {
-							seenRows[rowID] = struct{}{}
-							rowIDs = append(rowIDs, rowID)
-						}
+					if _, ok := seenRows[rowID]; !ok {
+						seenRows[rowID] = struct{}{}
+						rowIDs = append(rowIDs, rowID)
 					}
 				}
 			}

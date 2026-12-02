@@ -80,10 +80,13 @@ type overlayOutput struct {
 // overlayInput is a pre-batch row a transaction in the batch consumes, as
 // the prefetch read it and as the batch has since changed it.
 type overlayInput struct {
-	id          int64
-	tag         int64
-	stakingKey  []byte
-	amount      sql.NullString
+	id         int64
+	tag        int64
+	stakingKey []byte
+	amount     sql.NullString
+	// spent reports a spend row, which a spend at slot 0 with no recorded
+	// spender also has; deletedSlot is that row's slot.
+	spent       bool
 	deletedSlot uint64
 	// spentBy is the consuming hash, set only by this batch's own spends;
 	// spentByID is the consuming transaction's row id, from the row or the
@@ -93,7 +96,7 @@ type overlayInput struct {
 }
 
 func (in *overlayInput) live() bool {
-	return in.deletedSlot == 0 && !in.spentByID.Valid
+	return !in.spent
 }
 
 type overlayMark struct {
@@ -262,7 +265,10 @@ func scanOverlayInputs(rows *sql.Rows, overlay *utxoOverlay) error {
 		); err != nil {
 			return err
 		}
+		// slot is NOT NULL, so a non-NULL slot is the presence of the
+		// spend row the LEFT JOIN found.
 		if deletedSlot.Valid {
+			in.spent = true
 			in.deletedSlot = uint64(deletedSlot.Int64)
 		}
 		key := newOverlayKey(txID, uint32(outputIdx))
@@ -436,6 +442,7 @@ func (o *utxoOverlay) consume(
 				input, in.spentByID.Int64, in.deletedSlot, txID,
 			)
 		}
+		in.spent = true
 		in.deletedSlot = slot
 		in.spentBy = append([]byte(nil), hash...)
 		in.spentByID = sql.NullInt64{Int64: txID, Valid: true}
