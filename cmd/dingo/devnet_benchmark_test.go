@@ -42,6 +42,8 @@ import (
 	"github.com/blinklabs-io/dingo/internal/benchci"
 	"github.com/blinklabs-io/dingo/internal/test/devnet"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"gopkg.in/yaml.v3"
 )
@@ -905,21 +907,30 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
-	if err = verifyLiveGenesisPopulations(
-		genesis,
-		producer.Pools,
-		stakeDelegators,
-	); err != nil {
+	conwayGenesis, err := conway.NewConwayGenesisFromFile(
+		filepath.Join(cardanoDir, "conway-genesis.json"),
+	)
+	if err != nil {
 		return trial, err
 	}
 	utxos, err := genesis.GenesisUtxos()
 	if err != nil {
 		return trial, err
 	}
-	if p.StuffedUTxO == ^uint64(0) || uint64(len(utxos)) < p.StuffedUTxO+1 {
-		return trial, errors.New(
-			"reference genesis did not produce the declared initial state",
-		)
+	wantDReps := uint64(0)
+	if p.IOProfile != nil {
+		wantDReps = p.IOProfile.Genesis.DReps
+	}
+	if err = verifyLiveGenesisPopulations(
+		genesis,
+		conwayGenesis,
+		uint64(len(utxos)),
+		producer.Pools,
+		stakeDelegators,
+		p.StuffedUTxO,
+		wantDReps,
+	); err != nil {
+		return trial, err
 	}
 	address, err := os.ReadFile(filepath.Join(p.Directory, "faucet.addr"))
 	if err != nil {
@@ -1634,9 +1645,25 @@ func referenceGenesisArguments(
 
 func verifyLiveGenesisPopulations(
 	genesis shelley.ShelleyGenesis,
+	conwayGenesis conway.ConwayGenesis,
+	gotUTxOs uint64,
 	wantPools int,
 	wantStakeDelegators uint64,
+	wantStuffedUTxOs uint64,
+	wantDReps uint64,
 ) error {
+	if wantStuffedUTxOs > math.MaxUint64-wantStakeDelegators ||
+		wantStuffedUTxOs+wantStakeDelegators == math.MaxUint64 {
+		return errors.New("declared genesis UTxO population overflows")
+	}
+	wantUTxOs := wantStuffedUTxOs + wantStakeDelegators + 1
+	if gotUTxOs != wantUTxOs {
+		return fmt.Errorf(
+			"generated genesis materialized %d UTxOs, want %d",
+			gotUTxOs,
+			wantUTxOs,
+		)
+	}
 	pools, delegated, err := genesis.InitialPools()
 	if err != nil {
 		return fmt.Errorf("materializing generated genesis stake: %w", err)
@@ -1667,6 +1694,84 @@ func verifyLiveGenesisPopulations(
 			gotStakeDelegators,
 			wantStakeDelegators,
 		)
+	}
+	if uint64(len(conwayGenesis.InitialDReps)) != wantDReps {
+		return fmt.Errorf(
+			"generated genesis materialized %d DReps, want %d",
+			len(conwayGenesis.InitialDReps),
+			wantDReps,
+		)
+	}
+	wantVoteDelegations := uint64(0)
+	if wantDReps != 0 {
+		wantVoteDelegations = wantStakeDelegators
+	}
+	if uint64(len(conwayGenesis.Delegs)) != wantVoteDelegations {
+		return fmt.Errorf(
+			"generated genesis materialized %d DRep delegations, want %d",
+			len(conwayGenesis.Delegs),
+			wantVoteDelegations,
+		)
+	}
+	dreps := make(map[string]struct{}, len(conwayGenesis.InitialDReps))
+	for credential := range conwayGenesis.InitialDReps {
+		if credential == nil ||
+			credential.CredType != common.CredentialTypeAddrKeyHash {
+			return errors.New(
+				"generated genesis contains a non-key DRep credential",
+			)
+		}
+		key := hex.EncodeToString(credential.Credential[:])
+		if _, exists := dreps[key]; exists {
+			return errors.New(
+				"generated genesis contains a duplicate DRep credential",
+			)
+		}
+		dreps[key] = struct{}{}
+	}
+	delegators := make(map[string]struct{}, len(conwayGenesis.Delegs))
+	for credential, delegatee := range conwayGenesis.Delegs {
+		if credential == nil ||
+			credential.CredType != common.CredentialTypeAddrKeyHash {
+			return errors.New(
+				"generated genesis contains a non-key DRep delegator",
+			)
+		}
+		delegator := hex.EncodeToString(credential.Credential[:])
+		if _, ok := genesis.Staking.Stake[delegator]; !ok {
+			return fmt.Errorf(
+				"generated genesis gives unknown stake credential %s a DRep delegation",
+				delegator,
+			)
+		}
+		if _, exists := delegators[delegator]; exists {
+			return errors.New(
+				"generated genesis contains a duplicate DRep delegator",
+			)
+		}
+		delegators[delegator] = struct{}{}
+		if delegatee.Type != conway.ConwayGenesisDelegateeTypeVote ||
+			delegatee.DRep.Type != common.DrepTypeAddrKeyHash {
+			return errors.New(
+				"generated genesis contains a non-key or non-vote DRep delegation",
+			)
+		}
+		if _, ok := dreps[hex.EncodeToString(delegatee.DRep.Credential)]; !ok {
+			return fmt.Errorf(
+				"generated genesis delegates stake credential %s to an unknown DRep",
+				delegator,
+			)
+		}
+	}
+	if wantDReps != 0 {
+		for credential := range genesis.Staking.Stake {
+			if _, ok := delegators[credential]; !ok {
+				return fmt.Errorf(
+					"generated stake credential %s lacks a DRep delegation",
+					credential,
+				)
+			}
+		}
 	}
 	return nil
 }

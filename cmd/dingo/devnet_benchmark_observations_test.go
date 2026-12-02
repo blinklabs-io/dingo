@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/devnet"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
 )
@@ -358,6 +360,9 @@ func TestLiveStakeDelegatorsResolveIndependentlyFromPools(t *testing.T) {
 func TestLiveGenesisPopulationVerificationUsesMaterializedStake(t *testing.T) {
 	t.Parallel()
 	poolA, poolB := strings.Repeat("a", 56), strings.Repeat("b", 56)
+	stakeA := strings.Repeat("1", 56)
+	stakeB := strings.Repeat("2", 56)
+	stakeC := strings.Repeat("3", 56)
 	genesis := shelley.ShelleyGenesis{
 		NetworkId: "Testnet",
 		Staking: shelley.GenesisStaking{
@@ -366,30 +371,145 @@ func TestLiveGenesisPopulationVerificationUsesMaterializedStake(t *testing.T) {
 				poolB: {},
 			},
 			Stake: map[string]string{
-				strings.Repeat("1", 56): poolA,
-				strings.Repeat("2", 56): poolA,
-				strings.Repeat("3", 56): poolB,
+				stakeA: poolA,
+				stakeB: poolA,
+				stakeC: poolB,
 			},
 		},
 	}
-	require.NoError(t, verifyLiveGenesisPopulations(genesis, 2, 3))
+	drepA := testCredential(t, strings.Repeat("d", 56))
+	drepB := testCredential(t, strings.Repeat("e", 56))
+	conwayGenesis := conway.ConwayGenesis{
+		InitialDReps: conway.ConwayGenesisInitialDReps{
+			drepA: {},
+			drepB: {},
+		},
+		Delegs: conway.ConwayGenesisDelegs{
+			testCredential(t, stakeA): testVoteDelegation(drepA),
+			testCredential(t, stakeB): testVoteDelegation(drepB),
+			testCredential(t, stakeC): testVoteDelegation(drepA),
+		},
+	}
+	require.NoError(
+		t,
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 3, 1, 2),
+	)
 	require.ErrorContains(
 		t,
-		verifyLiveGenesisPopulations(genesis, 1, 3),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 1, 3, 1, 2),
 		"materialized 2 pools",
 	)
 	require.ErrorContains(
 		t,
-		verifyLiveGenesisPopulations(genesis, 2, 2),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 2, 2, 2),
 		"materialized 3 stake delegators",
 	)
 
-	genesis.Staking.Stake[strings.Repeat("3", 56)] = strings.Repeat("c", 56)
+	genesis.Staking.Stake[stakeC] = strings.Repeat("c", 56)
 	require.ErrorContains(
 		t,
-		verifyLiveGenesisPopulations(genesis, 2, 3),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 3, 1, 2),
 		"unknown pool",
 	)
+}
+
+func TestLiveGenesisPopulationVerificationFailsClosed(t *testing.T) {
+	t.Parallel()
+	pool := strings.Repeat("a", 56)
+	stake := strings.Repeat("1", 56)
+	drep := testCredential(t, strings.Repeat("d", 56))
+	genesis := shelley.ShelleyGenesis{
+		NetworkId: "Testnet",
+		Staking: shelley.GenesisStaking{
+			Pools: map[string]common.PoolRegistrationCertificate{pool: {}},
+			Stake: map[string]string{stake: pool},
+		},
+	}
+	valid := conway.ConwayGenesis{
+		InitialDReps: conway.ConwayGenesisInitialDReps{drep: {}},
+		Delegs: conway.ConwayGenesisDelegs{
+			testCredential(t, stake): testVoteDelegation(drep),
+		},
+	}
+	requireGenesisPopulationError(
+		t,
+		verifyLiveGenesisPopulations(genesis, valid, 2, 1, 1, 1, 1),
+		"materialized 2 UTxOs, want 3",
+	)
+	requireGenesisPopulationError(
+		t,
+		verifyLiveGenesisPopulations(genesis, valid, 3, 1, 1, 1, 2),
+		"materialized 1 DReps, want 2",
+	)
+
+	missing := valid
+	missing.Delegs = conway.ConwayGenesisDelegs{}
+	requireGenesisPopulationError(
+		t,
+		verifyLiveGenesisPopulations(genesis, missing, 3, 1, 1, 1, 1),
+		"materialized 0 DRep delegations, want 1",
+	)
+
+	unknownStake := valid
+	unknownStake.Delegs = conway.ConwayGenesisDelegs{
+		testCredential(t, strings.Repeat("2", 56)): testVoteDelegation(drep),
+	}
+	requireGenesisPopulationError(
+		t,
+		verifyLiveGenesisPopulations(genesis, unknownStake, 3, 1, 1, 1, 1),
+		"unknown stake credential",
+	)
+
+	unknownDRep := valid
+	unknownDRep.Delegs = conway.ConwayGenesisDelegs{
+		testCredential(t, stake): testVoteDelegation(
+			testCredential(t, strings.Repeat("e", 56)),
+		),
+	}
+	requireGenesisPopulationError(
+		t,
+		verifyLiveGenesisPopulations(genesis, unknownDRep, 3, 1, 1, 1, 1),
+		"unknown DRep",
+	)
+
+	noDReps := conway.ConwayGenesis{}
+	require.NoError(
+		t,
+		verifyLiveGenesisPopulations(genesis, noDReps, 3, 1, 1, 1, 0),
+	)
+}
+
+func requireGenesisPopulationError(t *testing.T, err error, contains string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), contains) {
+		t.Fatalf(
+			"expected genesis population error containing %q, got %v",
+			contains,
+			err,
+		)
+	}
+}
+
+func testCredential(t *testing.T, hash string) *common.Credential {
+	t.Helper()
+	var credential common.Credential
+	require.NoError(
+		t,
+		json.Unmarshal([]byte(`"keyHash-`+hash+`"`), &credential),
+	)
+	return &credential
+}
+
+func testVoteDelegation(
+	drep *common.Credential,
+) conway.ConwayGenesisDelegatee {
+	return conway.ConwayGenesisDelegatee{
+		Type: conway.ConwayGenesisDelegateeTypeVote,
+		DRep: common.Drep{
+			Type:       common.DrepTypeAddrKeyHash,
+			Credential: slices.Clone(drep.Credential[:]),
+		},
+	}
 }
 
 func TestLiveDingoObservationBaselineRequiresIndependentConfirmedOutcomes(

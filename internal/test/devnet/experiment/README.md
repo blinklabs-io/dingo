@@ -142,7 +142,12 @@ it does not duplicate one pool's identity across daemons.
 The common-point NtC comparison verifies the resulting pool stake distribution,
 but that query surface does not expose a total stake-credential cardinality.
 Consequently, the exact delegator count is certified from generated bootstrap
-materialization and is not mislabeled as a measured live-tip count.
+materialization and is not mislabeled as a measured live-tip count. Before
+launch, the preparer also requires the generated genesis to contain exactly the
+declared stuffed UTxOs plus one entry per stake delegator and the single faucet;
+exactly the declared initial DReps; and, when DReps are present, one vote-only
+delegation from every generated stake credential to a generated key DRep.
+Missing, extra or cross-population credentials stop the trial.
 The actual Haskell transaction generator imports the generated faucet UTxO,
 prepares an independent input population and spends it into a separate
 destination wallet using the upstream `Take`/`Cycle`/`NtoM` script operations,
