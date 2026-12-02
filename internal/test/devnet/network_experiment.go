@@ -259,9 +259,9 @@ func (p NetworkExperiment) Validate() error {
 			)
 		}
 	}
-	if eligible < 2 {
+	if eligible == 0 {
 		return errors.New(
-			"network agreement requires at least two explicitly eligible nodes",
+			"network measurement requires at least one explicitly eligible node",
 		)
 	}
 	switch p.Workload {
@@ -648,12 +648,7 @@ func RunNetworkExperiment(
 			ch <- err
 		}()
 	}
-	var endpoints []NodeEndpoint
-	for _, n := range p.Nodes {
-		if n.Eligible {
-			endpoints = append(endpoints, n.Endpoint)
-		}
-	}
+	endpoints := measuredExperimentEndpoints(p.Nodes)
 	if err = j.Append("header-collector", 0, "collector.roles", time.Now(), map[string]any{"kind": "header-only", "endpoints": endpoints, "eligible_nodes": false}); err != nil {
 		return err
 	}
@@ -721,8 +716,12 @@ func RunNetworkExperiment(
 		return err
 	}
 	ready, cancelReady := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
-	initial, progressErr := observers.Group().
-		AwaitAgreementAbove(ready, "initial real chain progress", 0)
+	initial, progressErr := awaitExperimentHeaderAbove(
+		ready,
+		observers.Group(),
+		"initial real chain progress",
+		0,
+	)
 	err = progressErr
 	cancelReady()
 	if err != nil {
@@ -1183,7 +1182,7 @@ func stableExperimentHeader(
 	snaps []ChainSnapshot,
 	minSlot, depth uint64,
 ) (ObservedHeader, bool) {
-	if len(snaps) < 2 {
+	if len(snaps) == 0 {
 		return ObservedHeader{}, false
 	}
 	for _, h := range slices.Backward(snaps[0].Headers) {
@@ -1205,6 +1204,40 @@ func stableExperimentHeader(
 		}
 	}
 	return ObservedHeader{}, false
+}
+
+func measuredExperimentEndpoints(nodes []ExperimentNode) []NodeEndpoint {
+	endpoints := make([]NodeEndpoint, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Eligible {
+			endpoints = append(endpoints, n.Endpoint)
+		}
+	}
+	return endpoints
+}
+
+func awaitExperimentHeaderAbove(
+	ctx context.Context,
+	group *ChainGroup,
+	desc string,
+	minSlot uint64,
+) (ObservedHeader, error) {
+	// Multiple measured nodes must prove agreement after chain progress. A solo
+	// measured node can prove only its own connected progress.
+	if len(group.Chains()) > 1 {
+		return group.AwaitAgreementAbove(ctx, desc, minSlot)
+	}
+	var observed ObservedHeader
+	err := group.Await(ctx, desc, func(snaps []ChainSnapshot) bool {
+		if len(snaps) != 1 || !snaps[0].Connected ||
+			snaps[0].Tip.SlotNumber <= minSlot {
+			return false
+		}
+		var ok bool
+		observed, ok = AgreedHeaderAbove(snaps, minSlot)
+		return ok
+	})
+	return observed, err
 }
 
 func prepareFreshExperimentState(path string) error {

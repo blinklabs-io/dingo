@@ -103,6 +103,13 @@ Attachments must match the declared live image, PID generation, network namespac
 state and socket owner; they are left running. Lifecycle actions require managed
 Dingo nodes and reject attachments.
 
+One or more eligible nodes define the measured cluster. They may be a solo node
+or a homogeneous Dingo or reference-node cluster. A reference daemon remains
+required for ledger correctness checks. For an all-Dingo measured cluster,
+declare that verifier ineligible: it remains available to correctness queries
+but is excluded from the measured header/body observers and their propagation
+denominators.
+
 `workload` explicitly selects `idle`, `reference` or `corpus`. Reference work
 uses the real generator executable and records its actual announced IDs, pulls,
 worker summaries and exit. Its `endpoint` must match the declared target node
