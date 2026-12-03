@@ -52,15 +52,14 @@ func decimalPointer[T ~uint | ~uint64 | ~int64](v *T) *string {
 }
 
 // proposalParameters renders a protocol parameter update. Parameters the
-// update leaves unset are null. Parameters Blockfrost lists that Conway has
-// no counterpart for (decentralisation, extra entropy, minimum UTxO value,
-// coins per UTxO word) stay null.
+// update leaves unset are null, as are decentralisation and extra entropy,
+// which Conway has no counterpart for. min_utxo and coins_per_utxo_word
+// mirror coinsPerUTxOByte, the one UTxO cost a Conway update carries, as
+// db-sync records them, and the epoch is null because db-sync records none
+// for a governance proposal's parameters.
 func proposalParameters(
 	update *conway.ConwayProtocolParameterUpdate,
 ) (ProposalParametersResponse, error) {
-	// db-sync records no epoch for a governance proposal's parameters, and
-	// it fills min_utxo and coins_per_utxo_word from coinsPerUTxOByte, the
-	// one UTxO cost a Conway update carries.
 	coinsPerUtxoByte := decimalPointer(update.AdaPerUtxoByte)
 	ret := ProposalParametersResponse{
 		MinUtxo:                coinsPerUtxoByte,
