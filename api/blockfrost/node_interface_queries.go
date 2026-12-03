@@ -127,7 +127,7 @@ type AssetQueryNode interface {
 
 	// AssetsByPolicy returns the paginated assets minted under a policy,
 	// along with the total before pagination. It returns ErrAssetNotFound
-	// for a policy that has never minted.
+	// for a policy with no mint or burn event and no retained holding.
 	AssetsByPolicy(
 		ctx context.Context,
 		policyID string,

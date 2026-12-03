@@ -659,6 +659,16 @@ func TestNodeAdapterAssetDetailReadsHoldings(t *testing.T) {
 
 	_, err = adapter.Asset(context.Background(), policyHex, []byte("never"))
 	require.ErrorIs(t, err, ErrAssetNotFound)
+
+	// The policy has holdings but no recorded mint, so it exists: its
+	// listing is empty rather than a 404 while its assets are served above.
+	items, total, err := adapter.AssetsByPolicy(
+		context.Background(), policyHex,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, items)
 }
 
 // TestNodeAdapterAssetIdentityWithoutHoldingsIs404 removes every holding of an
