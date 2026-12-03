@@ -59,6 +59,13 @@ func (q barrierQueryer) barrier(ctx context.Context, query string) error {
 				return err
 			}
 		}
+		if q.accumulator.replay.edgesDirty() && namesEdgeTables(query) {
+			if err := q.store.writeQueuedEdges(
+				ctx, q.queryer, q.accumulator,
+			); err != nil {
+				return err
+			}
+		}
 		if q.accumulator.replay.dirty() && readsSpendState(query) {
 			return q.store.writeReplaySpends(ctx, q.queryer, q.accumulator)
 		}
@@ -192,6 +199,13 @@ func namesOutputTables(query string) bool {
 	return containsIdentifier(query, "utxo") ||
 		containsIdentifierPrefix(query, "utxo_") ||
 		containsIdentifier(query, "asset_holding")
+}
+
+// namesEdgeTables reports whether query names a collateral or reference
+// edge table, whose rows a replay batch may hold queued.
+func namesEdgeTables(query string) bool {
+	return containsIdentifier(query, utxoCollateralEdgeTable) ||
+		containsIdentifier(query, utxoReferenceEdgeTable)
 }
 
 // outputWritePattern matches an insert or update of utxo, after any leading

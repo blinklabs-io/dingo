@@ -146,7 +146,16 @@ conflict with a stored spend is reported. The same queue holds each
 transaction's `address_transaction` rows: the addresses of an input, collateral
 or reference input the batch inserted come from memory, and those of a stored
 one from the same lookup (`spendLookup` also returns the payment credential), so
-the batch reads no input address per transaction. A spend's stake delta joins the
+the batch reads no input address per transaction. The queue also holds each
+transaction's `utxo_collateral_edge` and `utxo_reference_edge` rows, in input
+order and naming each output once per set: the id of an output the batch
+inserted comes from memory and that of a stored one from the same lookup, and
+an output with no stored row has no edge. The flush that queues the batch's
+address rows writes the edges on their own first, by multi-row
+`INSERT ... ON CONFLICT (utxo_id, tx_id) DO NOTHING`, so a
+transaction the batch applies twice keeps one edge per output. While edges are
+queued, every statement on the batch's transaction that names an edge table
+writes them first (`barrierQueryer`). A spend's stake delta joins the
 accumulator's queued deltas only when its row is written, so a reader that nets
 those deltas against `utxo` counts it once. While spends are queued, every
 statement on the batch's transaction that names `utxo_spend` or
@@ -330,6 +339,15 @@ Test stores can defer hot-statement preparation until first use. A statement
 first used inside a transaction is prepared on that transaction's connection
 and reused until commit or rollback, which closes it and releases its cache
 entry. It never requests another connection from the write pool.
+
+A multi-row statement whose text depends on its row count runs on the write
+transaction's own prepared statements, one per text, which die with the
+transaction. The writes a replay batch issues many times per transaction take
+their row counts from a bounded set, so a later write reuses the statement
+instead of parsing a new text: the queued outputs are written in statements
+of the largest count the parameter limit allows and then of descending powers
+of two, and the account reads that keep the DRep power aggregates current pad
+their credential list with NULL to the next power of two.
 
 Applying a transaction inserts its identity row, `INSERT INTO "transaction"
 (hash) ... ON CONFLICT (hash) DO NOTHING` (the existing id is read back on a
