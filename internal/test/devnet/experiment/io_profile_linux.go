@@ -31,6 +31,8 @@ import (
 	"slices"
 	"strconv"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 )
 
 const IOProfileSourceRevision = "a50e4069858cdd53c5dee0d56e3c443943c0390d"
@@ -967,23 +969,25 @@ const (
 
 	// IOProfileChainSyncExecutionBlocker names the inputs that still prevent
 	// the pinned reference scenario from becoming an executable Dingo trial.
-	// The resolved coordinates below describe cardano-node Workbench state;
-	// they are not a portable state artifact or a Dingo database format.
-	IOProfileChainSyncExecutionBlocker = "immutable file manifests, full starting and terminal points, prepared-state lifecycle, and Dingo import binding are not represented"
+	// A certified identity does not mean its prefix has been materialized or
+	// imported into a Dingo database.
+	IOProfileChainSyncExecutionBlocker = "certified-prefix preparation lifecycle and runner import binding are not represented"
 )
 
 // IOProfileChainSyncRole retains one semantic role's cardano-node Workbench
 // ChainDB coordinates. LedgerSnapshotSlot is a reference-node startup restore
 // point, not a ChainSync intersection or a Dingo ledger-state artifact.
 type IOProfileChainSyncRole struct {
-	Role               string `json:"role"`
-	MainnetChunk       uint64 `json:"mainnet_chunk"`
-	LedgerSnapshotSlot uint64 `json:"ledger_snapshot_slot"`
+	Role               string                 `json:"role"`
+	MainnetChunk       uint64                 `json:"mainnet_chunk"`
+	LedgerSnapshotSlot uint64                 `json:"ledger_snapshot_slot"`
+	CertifiedPrefix    mithrilidentity.Prefix `json:"certified_prefix"`
 }
 
 // IOProfileChainSyncReference retains the resolved reference scenario shape.
-// It deliberately carries no byte manifest, full point, native state format or
-// execution claim; those inputs remain a missing resolution contract.
+// Its certified prefixes identify the exact authenticated immutable manifests
+// and full boundary points. They do not claim that state has been prepared or
+// imported into a Dingo database.
 type IOProfileChainSyncReference struct {
 	Preset               string                 `json:"preset"`
 	ChainDBServer        IOProfileChainSyncRole `json:"chaindb_server"`
@@ -992,6 +996,28 @@ type IOProfileChainSyncReference struct {
 }
 
 func (r IOProfileChainSyncReference) validate() error {
+	if err := r.validateWorkbenchCoordinates(); err != nil {
+		return err
+	}
+	if r.ChainDBServer.CertifiedPrefix.LastImmutable !=
+		r.ChainDBServer.MainnetChunk ||
+		r.Explorer.CertifiedPrefix.LastImmutable != r.Explorer.MainnetChunk ||
+		r.ChainDBServer.CertifiedPrefix.Artifact !=
+			r.Explorer.CertifiedPrefix.Artifact ||
+		r.ChainDBServer.CertifiedPrefix.MerkleRoot !=
+			r.Explorer.CertifiedPrefix.MerkleRoot {
+		return errors.New("IO ChainSync reference shape is inconsistent")
+	}
+	if err := r.ChainDBServer.CertifiedPrefix.Validate(); err != nil {
+		return fmt.Errorf("IO ChainSync server certified prefix: %w", err)
+	}
+	if err := r.Explorer.CertifiedPrefix.Validate(); err != nil {
+		return fmt.Errorf("IO ChainSync explorer certified prefix: %w", err)
+	}
+	return nil
+}
+
+func (r IOProfileChainSyncReference) validateWorkbenchCoordinates() error {
 	if r.Preset != "mainnet" ||
 		r.ChainDBServer.Role != IOProfileChainSyncRoleChainDBServer ||
 		r.Explorer.Role != IOProfileChainSyncRoleExplorer ||
@@ -1008,6 +1034,77 @@ func (r IOProfileChainSyncReference) equal(
 	other *IOProfileChainSyncReference,
 ) bool {
 	return other != nil && r == *other
+}
+
+func (r IOProfileChainSyncReference) equalWorkbenchCoordinates(
+	other *IOProfileChainSyncReference,
+) bool {
+	return other != nil && r.Preset == other.Preset &&
+		r.ChainDBServer.Role == other.ChainDBServer.Role &&
+		r.ChainDBServer.MainnetChunk == other.ChainDBServer.MainnetChunk &&
+		r.ChainDBServer.LedgerSnapshotSlot ==
+			other.ChainDBServer.LedgerSnapshotSlot &&
+		r.Explorer.Role == other.Explorer.Role &&
+		r.Explorer.MainnetChunk == other.Explorer.MainnetChunk &&
+		r.Explorer.LedgerSnapshotSlot == other.Explorer.LedgerSnapshotSlot &&
+		r.ShutdownOnSlotSynced == other.ShutdownOnSlotSynced
+}
+
+// UnmarshalJSON requires every semantic role field and rejects extensions.
+// Pointers retain presence for the valid zero-valued explorer coordinates.
+func (r *IOProfileChainSyncRole) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role               *string                 `json:"role"`
+		MainnetChunk       *uint64                 `json:"mainnet_chunk"`
+		LedgerSnapshotSlot *uint64                 `json:"ledger_snapshot_slot"`
+		CertifiedPrefix    *mithrilidentity.Prefix `json:"certified_prefix"`
+	}
+	if err := decodeStrictResolvedObject(
+		data,
+		&raw,
+		"IO ChainSync role",
+	); err != nil {
+		return err
+	}
+	if raw.Role == nil || raw.MainnetChunk == nil ||
+		raw.LedgerSnapshotSlot == nil || raw.CertifiedPrefix == nil {
+		return errors.New("IO ChainSync role is incomplete")
+	}
+	*r = IOProfileChainSyncRole{
+		Role:               *raw.Role,
+		MainnetChunk:       *raw.MainnetChunk,
+		LedgerSnapshotSlot: *raw.LedgerSnapshotSlot,
+		CertifiedPrefix:    *raw.CertifiedPrefix,
+	}
+	return nil
+}
+
+// UnmarshalJSON requires the complete reference shape and rejects extensions.
+func (r *IOProfileChainSyncReference) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Preset               *string                 `json:"preset"`
+		ChainDBServer        *IOProfileChainSyncRole `json:"chaindb_server"`
+		Explorer             *IOProfileChainSyncRole `json:"explorer"`
+		ShutdownOnSlotSynced *uint64                 `json:"shutdown_on_slot_synced"`
+	}
+	if err := decodeStrictResolvedObject(
+		data,
+		&raw,
+		"IO ChainSync reference",
+	); err != nil {
+		return err
+	}
+	if raw.Preset == nil || raw.ChainDBServer == nil || raw.Explorer == nil ||
+		raw.ShutdownOnSlotSynced == nil {
+		return errors.New("IO ChainSync reference is incomplete")
+	}
+	*r = IOProfileChainSyncReference{
+		Preset:               *raw.Preset,
+		ChainDBServer:        *raw.ChainDBServer,
+		Explorer:             *raw.Explorer,
+		ShutdownOnSlotSynced: *raw.ShutdownOnSlotSynced,
+	}
+	return r.validate()
 }
 
 // Validate rejects composition values that cannot describe the pinned node
@@ -1817,7 +1914,7 @@ func (p IOProfileResolution) validateChainSyncReference(
 	if err := expected.validate(); err != nil {
 		return fmt.Errorf("pinned %w", err)
 	}
-	if !expected.equal(&want) {
+	if !expected.equalWorkbenchCoordinates(&want) {
 		return errors.New(
 			"resolved IO ChainSync reference differs from the pinned profile",
 		)
@@ -1830,13 +1927,13 @@ func (p IOProfileResolution) validateChainSyncReference(
 	if err := p.ChainSync.validate(); err != nil {
 		return fmt.Errorf("declared %w", err)
 	}
-	if !p.ChainSync.equal(&want) {
+	if !p.ChainSync.equal(expected) {
 		return errors.New(
 			"declared IO ChainSync reference differs from the resolved profile",
 		)
 	}
 	if p.Lifecycle.ShutdownOnSlotSynced == nil ||
-		*p.Lifecycle.ShutdownOnSlotSynced != want.ShutdownOnSlotSynced ||
+		*p.Lifecycle.ShutdownOnSlotSynced != expected.ShutdownOnSlotSynced ||
 		p.Lifecycle.ShutdownOnBlockSynced != nil {
 		return errors.New(
 			"declared IO lifecycle differs from the ChainSync shutdown slot",
@@ -1908,7 +2005,7 @@ func (p ioResolvedProfile) chainSyncReference() (
 		}
 		*value.target = parsed
 	}
-	if err := result.validate(); err != nil {
+	if err := result.validateWorkbenchCoordinates(); err != nil {
 		return result, fmt.Errorf("resolved %w", err)
 	}
 	return result, nil

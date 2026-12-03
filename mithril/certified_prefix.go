@@ -22,6 +22,7 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -35,6 +36,37 @@ type CertifiedImmutablePrefix struct {
 	LastImmutable uint64
 	Tip           ocommon.Point
 	Digests       map[string]string
+}
+
+// CertifiedImmutablePoint is the dependency-free, JSON-stable full point used
+// by CertifiedImmutablePrefixIdentity.
+type CertifiedImmutablePoint = mithrilidentity.Point
+
+// CertifiedImmutablePrefixIdentity is the dependency-free persisted contract
+// produced by CertifiedImmutablePrefix.Identity.
+type CertifiedImmutablePrefixIdentity = mithrilidentity.Prefix
+
+// Identity returns the stable identity of the resolved certified prefix.
+func (p *CertifiedImmutablePrefix) Identity() CertifiedImmutablePrefixIdentity {
+	if p == nil {
+		return CertifiedImmutablePrefixIdentity{}
+	}
+	return CertifiedImmutablePrefixIdentity{
+		Artifact: mithrilidentity.Artifact{
+			Backend:         p.Artifact.Backend,
+			Network:         p.Artifact.Network,
+			Digest:          p.Artifact.Digest,
+			Epoch:           p.Artifact.Beacon.Epoch,
+			LastImmutable:   p.Artifact.Beacon.ImmutableFileNumber,
+			CertificateHash: p.Artifact.CertificateHash,
+		},
+		MerkleRoot:    p.MerkleRoot,
+		LastImmutable: p.LastImmutable,
+		Tip: CertifiedImmutablePoint{
+			Slot: p.Tip.Slot,
+			Hash: hex.EncodeToString(p.Tip.Hash),
+		},
+	}
 }
 
 // ResolveCertifiedImmutablePrefix authenticates cfg.PinnedDigest and returns

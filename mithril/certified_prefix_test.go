@@ -73,6 +73,19 @@ func TestResolveCertifiedImmutablePrefixPinsArtifactAndBoundary(t *testing.T) {
 		prefix.Tip.Hash)
 	assert.Contains(t, fixture.requestedPaths(),
 		"/artifact/cardano-database/"+pinned)
+	identity := prefix.Identity()
+	assert.Equal(t, prefix.Artifact.Backend, identity.Artifact.Backend)
+	assert.Equal(t, prefix.Artifact.Network, identity.Artifact.Network)
+	assert.Equal(t, prefix.Artifact.Digest, identity.Artifact.Digest)
+	assert.Equal(t, prefix.Artifact.Beacon.Epoch, identity.Artifact.Epoch)
+	assert.Equal(t, prefix.Artifact.Beacon.ImmutableFileNumber,
+		identity.Artifact.LastImmutable)
+	assert.Equal(t, prefix.Artifact.CertificateHash,
+		identity.Artifact.CertificateHash)
+	assert.Equal(t, prefix.MerkleRoot, identity.MerkleRoot)
+	assert.Equal(t, prefix.LastImmutable, identity.LastImmutable)
+	assert.Equal(t, prefix.Tip.Slot, identity.Tip.Slot)
+	assert.Equal(t, fmt.Sprintf("%x", prefix.Tip.Hash), identity.Tip.Hash)
 }
 
 func TestResolveCertifiedImmutablePrefixRequiresPin(t *testing.T) {

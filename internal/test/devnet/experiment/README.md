@@ -149,11 +149,18 @@ execution. The nine latency, voting and cgroup profiles have represented
 workload contracts, but the live preparer rejects them before launch until it
 owns the required managed workload processes. The four chainsync profiles bind
 their exact mainnet ChainDB server and explorer chunk/snapshot coordinates and
-slot shutdown target. These are reference Workbench coordinates, not portable
-state artifacts or Dingo database formats. Immutable-file manifests, full
-starting and terminal points, a prepared-state lifecycle and the Dingo import
-binding remain absent, so the runner rejects chainsync execution before generic
-node-role, workload or fresh-state validation. Profiles selecting
+slot shutdown target. Each semantic role also pins the same official Mithril
+artifact hash, certificate and verified digest-list root, plus its exact closed
+immutable-prefix upper chunk and digest-verified full terminal point. The
+Workbench ledger snapshot slots remain reference-node restore coordinates; they
+are not substituted for Dingo's full selected points. In particular, the Byron
+explorer's chunk-zero prefix terminates at a non-origin full point even though
+its Workbench ledger snapshot slot is zero. These identities can be produced by
+`mithril.ResolveCertifiedImmutablePrefix`, but the profile contract does not
+claim that a prefix has been downloaded, prepared or imported. The
+certified-prefix preparation lifecycle and runner import binding remain absent,
+so the runner rejects chainsync execution before generic node-role, workload or
+fresh-state validation. Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
 Dingo. The tracing backend must be `trace-dispatcher`. A forwarding-enabled

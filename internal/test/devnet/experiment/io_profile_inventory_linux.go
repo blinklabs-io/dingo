@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 )
 
 const (
@@ -118,7 +120,7 @@ var (
 	}
 	chainsyncProfileResolution = IOProfileResolutionInputContract{
 		State: IOProfileResolutionMissingContract,
-		Reason: "reference ChainSync coordinates are represented; " +
+		Reason: "reference ChainSync coordinates and certified immutable-prefix identities are represented; " +
 			IOProfileChainSyncExecutionBlocker,
 	}
 	idleProfileResolution = IOProfileResolutionInputContract{
@@ -169,13 +171,60 @@ func chainSyncReference(
 			Role:               IOProfileChainSyncRoleChainDBServer,
 			MainnetChunk:       serverChunk,
 			LedgerSnapshotSlot: serverSnapshot,
+			CertifiedPrefix:    chainSyncCertifiedPrefix(serverChunk),
 		},
 		Explorer: IOProfileChainSyncRole{
 			Role:               IOProfileChainSyncRoleExplorer,
 			MainnetChunk:       explorerChunk,
 			LedgerSnapshotSlot: explorerSnapshot,
+			CertifiedPrefix:    chainSyncCertifiedPrefix(explorerChunk),
 		},
 		ShutdownOnSlotSynced: serverSnapshot,
+	}
+}
+
+var chainSyncCertifiedArtifact = mithrilidentity.Artifact{
+	Backend:         mithrilidentity.BackendV2,
+	Network:         "mainnet",
+	Digest:          "789ab6b326f81513a40e521b2f0b853b4003b2b65b18424217345ea95b571205",
+	Epoch:           671,
+	LastImmutable:   9_476,
+	CertificateHash: "b730a5fe5e8419db523f95e91abda83f09b7539fcdeb9cd50527c20e8917e370",
+}
+
+func chainSyncCertifiedPrefix(
+	lastImmutable uint64,
+) mithrilidentity.Prefix {
+	points := map[uint64]mithrilidentity.Point{
+		0: {
+			Slot: 21_599,
+			Hash: "3bd04916b6bc2ad849d519cfae4ffe3b1a1660c098dbcd3e884073dd54bc8911",
+		},
+		10: {
+			Slot: 237_599,
+			Hash: "2a5fd14ba10583ba912ec75e03f24179d187ab7f37dcf769558952c954af2b22",
+		},
+		1_799: {
+			Slot: 38_879_990,
+			Hash: "50a8ddda37f14e1aff56a6276224b30d1299f4cc7b5a4878fed8a907c3983f40",
+		},
+		1_800: {
+			Slot: 38_901_589,
+			Hash: "2a972ef4ed1fb04df21cca2a28f77a7698d154d16cccacc95cacc6b2dd5ea589",
+		},
+	}
+	point, ok := points[lastImmutable]
+	if !ok {
+		panic(fmt.Sprintf(
+			"missing certified ChainSync boundary for chunk %d",
+			lastImmutable,
+		))
+	}
+	return mithrilidentity.Prefix{
+		Artifact:      chainSyncCertifiedArtifact,
+		MerkleRoot:    "6b28c0efb6b704ef23719197d566da202a64a48609cfb5728f2f3fa568a8f28d",
+		LastImmutable: lastImmutable,
+		Tip:           point,
 	}
 }
 

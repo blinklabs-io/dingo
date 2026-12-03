@@ -297,7 +297,7 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			name: "chainsync scenario", profile: "chainsync-early-byron",
 			family: "profilesChainsync", population: IOProfilePopulationDefined,
 			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "immutable file manifests, full starting and terminal points, prepared-state lifecycle, and Dingo import binding",
+			reason: "certified-prefix preparation lifecycle and runner import binding",
 		},
 		{
 			name: "tracer-only scenario", profile: "tracer-only",
@@ -395,6 +395,87 @@ func TestIOProfileCatalogPinsChainSyncReferenceCoordinates(t *testing.T) {
 			entry.ResolutionInputContract.State,
 			name,
 		)
+		require.Equal(
+			t,
+			reference.ChainDBServer.MainnetChunk,
+			reference.ChainDBServer.CertifiedPrefix.LastImmutable,
+			name,
+		)
+		require.Equal(
+			t,
+			reference.Explorer.MainnetChunk,
+			reference.Explorer.CertifiedPrefix.LastImmutable,
+			name,
+		)
+		require.NotZero(t, reference.Explorer.CertifiedPrefix.Tip.Slot, name)
+	}
+}
+
+func TestIOProfileCatalogPinsCertifiedChainSyncBoundaries(t *testing.T) {
+	t.Parallel()
+	type boundary struct {
+		chunk uint64
+		slot  uint64
+		hash  string
+	}
+	tests := map[string]struct {
+		server   boundary
+		explorer boundary
+	}{
+		"chainsync-early-byron": {
+			server: boundary{
+				chunk: 10,
+				slot:  237_599,
+				hash:  "2a5fd14ba10583ba912ec75e03f24179d187ab7f37dcf769558952c954af2b22",
+			},
+			explorer: boundary{
+				chunk: 0,
+				slot:  21_599,
+				hash:  "3bd04916b6bc2ad849d519cfae4ffe3b1a1660c098dbcd3e884073dd54bc8911",
+			},
+		},
+		"chainsync-early-alonzo": {
+			server: boundary{
+				chunk: 1_800,
+				slot:  38_901_589,
+				hash:  "2a972ef4ed1fb04df21cca2a28f77a7698d154d16cccacc95cacc6b2dd5ea589",
+			},
+			explorer: boundary{
+				chunk: 1_799,
+				slot:  38_879_990,
+				hash:  "50a8ddda37f14e1aff56a6276224b30d1299f4cc7b5a4878fed8a907c3983f40",
+			},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			reference := ioProfileChainSyncReferences[name]
+			for _, role := range []struct {
+				got  IOProfileChainSyncRole
+				want boundary
+			}{
+				{got: reference.ChainDBServer, want: test.server},
+				{got: reference.Explorer, want: test.explorer},
+			} {
+				require.Equal(t, role.want.chunk, role.got.CertifiedPrefix.LastImmutable)
+				require.Equal(t, role.want.slot, role.got.CertifiedPrefix.Tip.Slot)
+				require.Equal(t, role.want.hash, role.got.CertifiedPrefix.Tip.Hash)
+				require.Equal(t, "mainnet", role.got.CertifiedPrefix.Artifact.Network)
+				require.Equal(t,
+					"789ab6b326f81513a40e521b2f0b853b4003b2b65b18424217345ea95b571205",
+					role.got.CertifiedPrefix.Artifact.Digest,
+				)
+				require.Equal(t,
+					"b730a5fe5e8419db523f95e91abda83f09b7539fcdeb9cd50527c20e8917e370",
+					role.got.CertifiedPrefix.Artifact.CertificateHash,
+				)
+				require.Equal(t,
+					"6b28c0efb6b704ef23719197d566da202a64a48609cfb5728f2f3fa568a8f28d",
+					role.got.CertifiedPrefix.MerkleRoot,
+				)
+			}
+		})
 	}
 }
 

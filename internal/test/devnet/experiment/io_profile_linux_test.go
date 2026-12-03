@@ -261,7 +261,7 @@ func TestIOProfileResolutionPinsChainSyncReferenceShapes(t *testing.T) {
 			require.ErrorContains(
 				t,
 				err,
-				"lacks a resolution input contract: reference ChainSync coordinates are represented",
+				"lacks a resolution input contract: reference ChainSync coordinates and certified immutable-prefix identities are represented",
 			)
 		})
 	}
@@ -365,7 +365,7 @@ func TestIOProfileResolutionAllowsUnmodeledTopLevelProfileFields(t *testing.T) {
 	require.ErrorContains(
 		t,
 		profile.Validate(0, nil, declared),
-		"lacks a resolution input contract: reference ChainSync coordinates are represented",
+		"lacks a resolution input contract: reference ChainSync coordinates and certified immutable-prefix identities are represented",
 	)
 }
 
@@ -381,6 +381,148 @@ func TestIOProfileResolutionRejectsNonSemanticChainSyncRoles(t *testing.T) {
 		profile.Validate(0, nil, declared),
 		"declared IO ChainSync reference shape is inconsistent",
 	)
+}
+
+func TestIOProfileResolutionRejectsCertifiedChainSyncStateDriftBeforeBlocker(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := map[string]func(*IOProfileChainSyncReference){
+		"artifact backend": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Artifact.Backend = "v1"
+		},
+		"artifact network": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Artifact.Network = "preview"
+		},
+		"artifact hash": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Artifact.Digest = strings.Repeat("1", 64)
+		},
+		"artifact epoch": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Artifact.Epoch++
+		},
+		"artifact immutable file": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Artifact.LastImmutable++
+		},
+		"certificate hash": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Artifact.CertificateHash = strings.Repeat("2", 64)
+		},
+		"digest-list root": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.MerkleRoot = strings.Repeat("3", 64)
+		},
+		"prefix upper chunk": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.LastImmutable++
+		},
+		"boundary slot": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Tip.Slot++
+		},
+		"boundary hash": func(reference *IOProfileChainSyncReference) {
+			reference.ChainDBServer.CertifiedPrefix.Tip.Hash = strings.Repeat("4", 64)
+		},
+		"explorer boundary": func(reference *IOProfileChainSyncReference) {
+			reference.Explorer.CertifiedPrefix.Tip.Slot++
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioChainSyncProfileFixture(
+				t,
+				"chainsync-early-byron",
+			)
+			// Re-checksum the authoritative Workbench input so the failure is
+			// solely the declared certified-state drift.
+			rewriteIOProfileFixture(t, &profile, declared, func(map[string]any) {})
+			mutate(profile.ChainSync)
+			err := profile.Validate(0, nil, declared)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "lacks a resolution input contract")
+		})
+	}
+}
+
+func TestIOProfileChainSyncReferenceJSONRequiresCertifiedState(t *testing.T) {
+	t.Parallel()
+	reference := ioProfileChainSyncReferences["chainsync-early-byron"]
+	raw, err := json.Marshal(reference)
+	require.NoError(t, err)
+
+	tests := map[string]func(map[string]any){
+		"missing certified prefix": func(document map[string]any) {
+			delete(document["explorer"].(map[string]any), "certified_prefix")
+		},
+		"missing artifact": func(document map[string]any) {
+			delete(certifiedPrefixJSON(document), "artifact")
+		},
+		"missing backend": func(document map[string]any) {
+			delete(certifiedArtifactJSON(document), "backend")
+		},
+		"missing network": func(document map[string]any) {
+			delete(certifiedArtifactJSON(document), "network")
+		},
+		"missing artifact hash": func(document map[string]any) {
+			delete(certifiedArtifactJSON(document), "digest")
+		},
+		"missing artifact epoch": func(document map[string]any) {
+			delete(certifiedArtifactJSON(document), "epoch")
+		},
+		"missing artifact upper bound": func(document map[string]any) {
+			delete(certifiedArtifactJSON(document), "last_immutable")
+		},
+		"missing certificate": func(document map[string]any) {
+			delete(certifiedArtifactJSON(document), "certificate_hash")
+		},
+		"missing digest-list root": func(document map[string]any) {
+			delete(certifiedPrefixJSON(document), "merkle_root")
+		},
+		"missing prefix upper chunk": func(document map[string]any) {
+			delete(certifiedPrefixJSON(document), "last_immutable")
+		},
+		"missing boundary": func(document map[string]any) {
+			delete(certifiedPrefixJSON(document), "tip")
+		},
+		"missing boundary slot": func(document map[string]any) {
+			delete(certifiedTipJSON(document), "slot")
+		},
+		"missing boundary hash": func(document map[string]any) {
+			delete(certifiedTipJSON(document), "hash")
+		},
+		"unknown role field": func(document map[string]any) {
+			document["explorer"].(map[string]any)["origin"] = true
+		},
+		"unknown prefix field": func(document map[string]any) {
+			certifiedPrefixJSON(document)["prepared"] = true
+		},
+		"unknown artifact field": func(document map[string]any) {
+			certifiedArtifactJSON(document)["location"] = "invented"
+		},
+		"unknown boundary field": func(document map[string]any) {
+			certifiedTipJSON(document)["block"] = float64(1)
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			mutate(document)
+			mutated, err := json.Marshal(document)
+			require.NoError(t, err)
+			var decoded IOProfileChainSyncReference
+			require.Error(t, json.Unmarshal(mutated, &decoded))
+		})
+	}
+}
+
+func certifiedPrefixJSON(document map[string]any) map[string]any {
+	return document["explorer"].(map[string]any)["certified_prefix"].(map[string]any)
+}
+
+func certifiedArtifactJSON(document map[string]any) map[string]any {
+	return certifiedPrefixJSON(document)["artifact"].(map[string]any)
+}
+
+func certifiedTipJSON(document map[string]any) map[string]any {
+	return certifiedPrefixJSON(document)["tip"].(map[string]any)
 }
 
 func TestIOProfileResolutionRejectsUndeclaredResolvedWorkload(t *testing.T) {
