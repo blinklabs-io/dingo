@@ -54,10 +54,8 @@ func TestPendingCreditsByEpochSeekTheUnfoldedEpochs(t *testing.T) {
 func TestUnfoldedCreditEpochsSeekThePendingRoundIndex(t *testing.T) {
 	t.Parallel()
 	store := newManagementTestStore(t)
-	plan := queryPlan(t, store.readDB, store.dialect.Rebind(
-		`SELECT MIN(epoch) FROM reward_account_output
-WHERE spendable = TRUE AND guarded = FALSE AND folded = FALSE AND epoch > ?`,
-	), int64(-1))
+	plan := queryPlan(t, store.readDB,
+		store.dialect.Rebind(unfoldedEpochProbeSQL), int64(-1))
 	require.Contains(t, plan, "idx_reward_account_output_pending_round", plan)
 	require.Contains(t, plan, "epoch>?", plan)
 }
