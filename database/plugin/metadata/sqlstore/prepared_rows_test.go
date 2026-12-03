@@ -120,3 +120,13 @@ func TestUtxoModelSizeBytesTracksRetainedRow(t *testing.T) {
 		32 + 57 + 28 + 2*28 + 4 + 8
 	require.GreaterOrEqual(t, utxoModelSizeBytes(&row), retained)
 }
+
+func TestUtxoModelSizeBytesChargesAliasedCborAtLength(t *testing.T) {
+	t.Parallel()
+	// Cbor views the decoded block buffer, so its capacity runs to the end
+	// of a buffer the block budget already counts.
+	block := make([]byte, 1<<20)
+	row := models.Utxo{Cbor: block[:64:len(block)]}
+	bare := utxoModelSizeBytes(&models.Utxo{})
+	require.Equal(t, bare+64, utxoModelSizeBytes(&row))
+}
