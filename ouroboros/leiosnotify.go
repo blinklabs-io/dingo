@@ -184,6 +184,12 @@ var errLeiosAnnouncementValidationBudget = errors.New(
 	"leios announcement validation budget exhausted",
 )
 
+// errLeiosAnnouncementInFlight reports that another copy of the same header is
+// still being validated or recorded. It is not a fault of the announcement.
+var errLeiosAnnouncementInFlight = errors.New(
+	"leios announcement is already being validated",
+)
+
 var errLeiosAnnouncementLocalState = errors.New(
 	"local leios announcement state unavailable",
 )
@@ -296,19 +302,24 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 	headerRaw []byte,
 ) (bool, func(), error) {
 	o.leiosAnnouncementsMu.Lock()
+	_, inFlight := o.leiosAnnouncementInFlight[key]
 	if previous, exists := o.leiosAnnouncements[key]; exists {
 		o.leiosAnnouncementsMu.Unlock()
 		if previous.ebHash == ebHash && previous.ebSize == ebSize &&
 			bytes.Equal(previous.headerRaw, headerRaw) {
+			if inFlight {
+				// Recorded, but its arrival is not reported yet.
+				return true, nil, errLeiosAnnouncementInFlight
+			}
 			return true, nil, nil
 		}
 		return false, nil, errors.New(
 			"announcement is inconsistent with a previously observed ranking block",
 		)
 	}
-	if _, exists := o.leiosAnnouncementInFlight[key]; exists {
+	if inFlight {
 		o.leiosAnnouncementsMu.Unlock()
-		return true, nil, nil
+		return true, nil, errLeiosAnnouncementInFlight
 	}
 	if len(
 		o.leiosAnnouncementInFlight,
@@ -3032,9 +3043,13 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	deferVerification bool,
 	done <-chan any,
 ) error {
-	return o.acceptLeiosAnnouncementAt(
+	err := o.acceptLeiosAnnouncementAt(
 		raw, source, deferVerification, done, time.Now(),
 	)
+	if errors.Is(err, errLeiosAnnouncementInFlight) {
+		return nil
+	}
+	return err
 }
 
 // acceptLeiosAnnouncementAt is acceptLeiosAnnouncementInternal with the time
@@ -3117,7 +3132,8 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		headerRaw,
 	)
 	if err != nil {
-		if errors.Is(err, errLeiosAnnouncementValidationBudget) {
+		if alreadyKnown ||
+			errors.Is(err, errLeiosAnnouncementValidationBudget) {
 			announced()
 		}
 		return err
@@ -3388,6 +3404,12 @@ func (o *Ouroboros) retryDeferredLeiosAnnouncements() {
 			announcement.done,
 			announcement.receivedAt,
 		)
+		if errors.Is(err, errLeiosAnnouncementInFlight) {
+			// Another copy of this header is being validated. It reports the
+			// earliest deferred stamp when it verifies, and this entry must
+			// be retried if it does not.
+			continue
+		}
 		if err == nil || !ledger.IsHeaderVerificationDeferred(err) {
 			o.leiosDeferredMu.Lock()
 			if current, ok := o.leiosDeferredAnnouncements[key]; ok &&

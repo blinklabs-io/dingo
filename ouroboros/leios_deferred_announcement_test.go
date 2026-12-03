@@ -22,6 +22,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -275,4 +276,98 @@ func TestLeiosAnnouncementDirectVerificationKeepsEarlierDeferredReception(
 	arrivals := votes.arrivalsSnapshot()
 	require.Len(t, arrivals, 1)
 	require.True(t, arrivals[0].arrivedAt.Equal(first))
+}
+
+// hookedLeiosAnnouncementLedger runs a hook while a header is being validated.
+type hookedLeiosAnnouncementLedger struct {
+	*fakeLeiosAnnouncementLedger
+	onValidate func()
+}
+
+func (h *hookedLeiosAnnouncementLedger) ValidateLeiosAnnouncementHeader(
+	header gledger.BlockHeader,
+) (ledger.LeiosAnnouncementOCINStaleness, error) {
+	if hook := h.onValidate; hook != nil {
+		h.onValidate = nil
+		hook()
+	}
+	return h.fakeLeiosAnnouncementLedger.ValidateLeiosAnnouncementHeader(header)
+}
+
+// TestDeferredLeiosAnnouncementRetryKeepsEntryWhileCopyValidates covers a
+// retry that runs while another copy of the same header is being validated:
+// the deferred entry and its earlier stamp must survive the retry, so the copy
+// that verifies reports that stamp, and a copy that does not verify leaves the
+// entry to be retried.
+func TestDeferredLeiosAnnouncementRetryKeepsEntryWhileCopyValidates(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, verifies := range []bool{true, false} {
+		t.Run(fmt.Sprintf("verifies=%t", verifies), func(t *testing.T) {
+			t.Parallel()
+			o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+			votes := &fakeLeiosVoteHandler{}
+			require.NoError(t, o.SetLeiosVotes(votes))
+			raw := headerFor(1)
+			first := time.Now().Add(-time.Hour)
+			require.Error(
+				t,
+				o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first),
+			)
+
+			if verifies {
+				announcementLedger.err = nil
+			}
+			o.leiosAnnouncementLedger = &hookedLeiosAnnouncementLedger{
+				fakeLeiosAnnouncementLedger: announcementLedger,
+				onValidate:                  o.retryDeferredLeiosAnnouncements,
+			}
+			err := o.acceptLeiosAnnouncement(raw, "peer-b")
+			require.Equal(t, 1, deferredLeiosAnnouncementsFrom(o, "peer-a"))
+			if verifies {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.Empty(t, votes.arrivalsSnapshot())
+				announcementLedger.err = nil
+			}
+
+			o.retryDeferredLeiosAnnouncements()
+			require.Zero(t, deferredLeiosAnnouncementsFrom(o, "peer-a"))
+			arrivals := votes.arrivalsSnapshot()
+			require.Len(t, arrivals, 1)
+			require.True(t, arrivals[0].arrivedAt.Equal(first))
+		})
+	}
+}
+
+// TestDeferredLeiosAnnouncementRetryKeepsEntryUntilArrivalReported covers the
+// window in which a verified copy is recorded but its arrival is not reported.
+func TestDeferredLeiosAnnouncementRetryKeepsEntryUntilArrivalReported(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+	raw := headerFor(1)
+	require.Error(t, o.acceptLeiosAnnouncement(raw, "peer-a"))
+	announcementLedger.err = nil
+	require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-b"))
+
+	header, err := decodeLeiosAnnouncementHeader(raw)
+	require.NoError(t, err)
+	key := string(header.Hash().Bytes())
+	o.leiosAnnouncementsMu.Lock()
+	o.leiosAnnouncementInFlight[key] = struct{}{}
+	o.leiosAnnouncementsMu.Unlock()
+	o.retryDeferredLeiosAnnouncements()
+	require.Equal(t, 1, deferredLeiosAnnouncementsFrom(o, "peer-a"))
+
+	o.leiosAnnouncementsMu.Lock()
+	delete(o.leiosAnnouncementInFlight, key)
+	o.leiosAnnouncementsMu.Unlock()
+	o.retryDeferredLeiosAnnouncements()
+	require.Zero(t, deferredLeiosAnnouncementsFrom(o, "peer-a"))
 }
