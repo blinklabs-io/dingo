@@ -907,6 +907,476 @@ func TestReduceIOChainFiltersUsesRelocatedAttestedInputs(t *testing.T) {
 	require.Equal(t, profile.Inputs["filters"], result.FilterInput)
 }
 
+func TestAttachIOChainFilterAnalysisFiltersRecordedDistributions(t *testing.T) {
+	t.Parallel()
+
+	recording, analysis, generations, acceptedHash, rejectedHash :=
+		ioFilteredDistributionFixture(t)
+	var unfilteredFirst []FirstReceptionDistribution
+	raw, err := json.Marshal(recording.ClusterFirstReceptionDistributions)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &unfilteredFirst))
+	var unfilteredPublications []ClusterPublicationDistribution
+	raw, err = json.Marshal(recording.ClusterPublicationDistributions)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &unfilteredPublications))
+	require.NoError(t, attachIOChainFilterAnalysis(
+		&recording,
+		analysis,
+		generations,
+	))
+	require.Same(t, analysis, recording.IOChainFilters)
+	require.Equal(
+		t,
+		unfilteredFirst,
+		recording.ClusterFirstReceptionDistributions,
+	)
+	require.Equal(
+		t,
+		unfilteredPublications,
+		recording.ClusterPublicationDistributions,
+	)
+
+	require.Len(
+		t,
+		analysis.FilteredClusterFirstReceptionDistributions,
+		2,
+	)
+	for _, distribution := range analysis.
+		FilteredClusterFirstReceptionDistributions {
+		require.Equal(t, "fastest_observer_per_block", distribution.Aggregation)
+		require.Len(t, distribution.Samples, 1)
+		sample := distribution.Samples[0]
+		require.Equal(t, acceptedHash, sample.Item)
+		require.NotEqual(t, rejectedHash, sample.Item)
+		switch distribution.Kind {
+		case "first_peer_notice":
+			require.Nil(t, sample.LowerNS)
+			require.EqualValues(t, 120, *sample.UpperNS)
+			require.NotEmpty(t, sample.Unavailable)
+		case "first_decoded_fetch":
+			require.EqualValues(t, 200, *sample.LowerNS)
+			require.EqualValues(t, 220, *sample.UpperNS)
+			require.Empty(t, sample.Unavailable)
+		default:
+			t.Fatalf("unexpected first-reception kind %q", distribution.Kind)
+		}
+	}
+
+	require.Len(
+		t,
+		analysis.FilteredClusterPublicationDistributions,
+		len(ioAdoptionCentiles()),
+	)
+	for _, distribution := range analysis.
+		FilteredClusterPublicationDistributions {
+		require.Len(t, distribution.Samples, 1)
+		sample := distribution.Samples[0]
+		require.Equal(t, acceptedHash, sample.Value.Item)
+		require.Equal(t, []string{"fast", "forger", "slow"}, sample.Population)
+		require.Len(t, sample.Members, 3)
+		require.Equal(t, "fast", sample.Members[0].Node)
+		require.Equal(t, "unknown", sample.Members[0].State)
+		require.Equal(t, "forger", sample.Members[1].Node)
+		require.Equal(t, "left_censored", sample.Members[1].State)
+		require.Equal(t, "slow", sample.Members[2].Node)
+		require.Equal(t, "left_censored", sample.Members[2].State)
+	}
+	raw, err = json.Marshal(analysis)
+	require.NoError(t, err)
+	var decoded IOChainFilterAnalysis
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, *analysis, decoded)
+}
+
+func TestAttachIOChainFilterAnalysisAllowsNoAcceptedObservers(t *testing.T) {
+	t.Parallel()
+
+	recording, analysis, generations, acceptedHash, _ :=
+		ioFilteredDistributionFixture(t)
+	analysis.Observers[0].Population.Excluded = append(
+		analysis.Observers[0].Population.Excluded,
+		IOObserverDecision{
+			Observer: IOBlockObserver{ID: "slow"},
+			Accepted: false,
+			Reasons:  []string{"observer timing is unavailable"},
+		},
+	)
+	analysis.Observers[0].Population.Accepted = nil
+	require.NoError(t, attachIOChainFilterAnalysis(
+		&recording,
+		analysis,
+		generations,
+	))
+	require.Empty(
+		t,
+		analysis.FilteredClusterFirstReceptionDistributions,
+	)
+	require.Len(
+		t,
+		analysis.FilteredClusterPublicationDistributions,
+		len(ioAdoptionCentiles()),
+	)
+	for _, distribution := range analysis.
+		FilteredClusterPublicationDistributions {
+		require.Len(t, distribution.Samples, 1)
+		require.Equal(t, acceptedHash, distribution.Samples[0].Value.Item)
+	}
+}
+
+func TestAttachIOChainFilterAnalysisRejectsInconsistentJoins(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(
+		*ResourceRecording,
+		*IOChainFilterAnalysis,
+		map[string]uint64,
+		string,
+	){
+		"missing observer population": func(
+			_ *ResourceRecording,
+			analysis *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			_ string,
+		) {
+			analysis.Observers = analysis.Observers[1:]
+		},
+		"duplicate accepted block": func(
+			_ *ResourceRecording,
+			analysis *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			_ string,
+		) {
+			analysis.Blocks.Accepted = append(
+				analysis.Blocks.Accepted,
+				analysis.Blocks.Accepted[0],
+			)
+		},
+		"missing accepted observer node": func(
+			_ *ResourceRecording,
+			analysis *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			_ string,
+		) {
+			analysis.Observers[0].Population.Accepted[0].Observer.ID = "missing"
+		},
+		"missing accepted observer generation": func(
+			_ *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			generations map[string]uint64,
+			_ string,
+		) {
+			delete(generations, "slow")
+		},
+		"missing accepted observer timing kind": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			acceptedHash string,
+		) {
+			rows := recording.Nodes[0].FirstReceptions[:0]
+			for _, row := range recording.Nodes[0].FirstReceptions {
+				if row.Hash == acceptedHash &&
+					row.Kind == "first_decoded_fetch" {
+					continue
+				}
+				rows = append(rows, row)
+			}
+			recording.Nodes[0].FirstReceptions = rows
+		},
+		"duplicate accepted observer timing kind": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			acceptedHash string,
+		) {
+			for _, row := range recording.Nodes[0].FirstReceptions {
+				if row.Hash == acceptedHash &&
+					row.Kind == "first_peer_notice" {
+					recording.Nodes[0].FirstReceptions = append(
+						recording.Nodes[0].FirstReceptions,
+						row,
+					)
+					return
+				}
+			}
+		},
+		"inconsistent accepted observer identity": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			acceptedHash string,
+		) {
+			for index := range recording.Nodes[0].FirstReceptions {
+				row := &recording.Nodes[0].FirstReceptions[index]
+				if row.Hash == acceptedHash &&
+					row.Kind == "first_peer_notice" {
+					row.Generation = 2
+					return
+				}
+			}
+		},
+		"accepted observer marked local": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			acceptedHash string,
+		) {
+			for index := range recording.Nodes[0].FirstReceptions {
+				row := &recording.Nodes[0].FirstReceptions[index]
+				if row.Hash == acceptedHash {
+					row.ExpectedPeerReception = false
+				}
+			}
+		},
+		"duplicate observer node": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			_ string,
+		) {
+			recording.Nodes = append(recording.Nodes, recording.Nodes[0])
+		},
+		"missing accepted publication": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			_ string,
+		) {
+			recording.ClusterPublications = recording.ClusterPublications[1:]
+		},
+		"duplicate accepted publication": func(
+			recording *ResourceRecording,
+			_ *IOChainFilterAnalysis,
+			_ map[string]uint64,
+			_ string,
+		) {
+			recording.ClusterPublications = append(
+				recording.ClusterPublications,
+				recording.ClusterPublications[0],
+			)
+		},
+	}
+	for name, change := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording, analysis, generations, acceptedHash, _ :=
+				ioFilteredDistributionFixture(t)
+			change(&recording, analysis, generations, acceptedHash)
+			require.Error(t, attachIOChainFilterAnalysis(
+				&recording,
+				analysis,
+				generations,
+			))
+		})
+	}
+}
+
+func ioFilteredDistributionFixture(
+	t *testing.T,
+) (
+	ResourceRecording,
+	*IOChainFilterAnalysis,
+	map[string]uint64,
+	string,
+	string,
+) {
+	t.Helper()
+	acceptedHash := strings.Repeat("a", 64)
+	rejectedHash := strings.Repeat("b", 64)
+	bound := func(value int64) *int64 {
+		return &value
+	}
+	reception := func(
+		node, hash, kind, boundary string,
+		lower, upper *int64,
+		unavailable string,
+	) FirstReception {
+		return FirstReception{
+			Node: node, Generation: 1, Hash: hash,
+			Kind: kind, Boundary: boundary,
+			ExpectedPeerReception: true,
+			SlotOccurrence: &UTCMembership{
+				Location: "inside",
+			},
+			LowerNS: lower, UpperNS: upper,
+			Unavailable: unavailable,
+		}
+	}
+	slow := NodeResources{
+		Name: "slow", Eligible: true,
+		FirstReceptions: []FirstReception{
+			reception(
+				"slow",
+				acceptedHash,
+				"first_peer_notice",
+				"native_header_callback",
+				nil,
+				bound(120),
+				"notice lower bound is unavailable",
+			),
+			reception(
+				"slow",
+				acceptedHash,
+				"first_decoded_fetch",
+				"native_consumer_decode",
+				bound(200),
+				bound(220),
+				"",
+			),
+			reception(
+				"slow",
+				rejectedHash,
+				"first_peer_notice",
+				"native_header_callback",
+				bound(300),
+				bound(320),
+				"",
+			),
+			reception(
+				"slow",
+				rejectedHash,
+				"first_decoded_fetch",
+				"native_consumer_decode",
+				bound(400),
+				bound(420),
+				"",
+			),
+		},
+	}
+	fast := NodeResources{
+		Name: "fast", Eligible: true,
+		FirstReceptions: []FirstReception{
+			reception(
+				"fast",
+				acceptedHash,
+				"first_peer_notice",
+				"native_header_callback",
+				bound(10),
+				bound(20),
+				"",
+			),
+			reception(
+				"fast",
+				acceptedHash,
+				"first_decoded_fetch",
+				"native_consumer_decode",
+				bound(30),
+				bound(40),
+				"",
+			),
+		},
+	}
+	publication := func(hash string, upper int64) ClusterPublicationPropagation {
+		forgerUpper := upper
+		slowUpper := upper + 10
+		population := []string{"forger", "slow", "fast"}
+		members := []PropagationInterval{
+			{
+				Node: "forger", State: "left_censored",
+				UpperNS: &forgerUpper, Reason: "forger adoption witness",
+			},
+			{
+				Node: "slow", State: "left_censored",
+				UpperNS: &slowUpper, Reason: "observer adoption witness",
+			},
+			{
+				Node: "fast", State: "unknown",
+				Reason: "no clock-qualified adoption witness",
+			},
+		}
+		row := ClusterPublicationPropagation{
+			Hash:           hash,
+			SlotOccurrence: &UTCMembership{Location: "inside"},
+			CanonicalNodes: []string{"forger", "slow"},
+			CanonicalUnknownNodes: []string{
+				"fast",
+			},
+		}
+		for _, fraction := range ioAdoptionCentiles() {
+			quantile, err := BoundPropagationFraction(
+				population,
+				members,
+				fraction.Numerator,
+				fraction.Denominator,
+			)
+			require.NoError(t, err)
+			row.Quantiles = append(row.Quantiles, quantile)
+		}
+		return row
+	}
+	recording := ResourceRecording{
+		Nodes: []NodeResources{slow, fast},
+		ClusterPublications: []ClusterPublicationPropagation{
+			publication(acceptedHash, 50),
+			publication(rejectedHash, 500),
+		},
+		ClusterFirstReceptionDistributions: []FirstReceptionDistribution{{
+			Aggregation: "unfiltered_first_reception",
+		}},
+		ClusterPublicationDistributions: []ClusterPublicationDistribution{{
+			Numerator: 99,
+		}},
+	}
+	blockDecision := func(hash string, accepted bool) IOBlockFilterDecision {
+		return IOBlockFilterDecision{
+			Row: IOBlockFilterRow{
+				IOSlotFilterRow: IOSlotFilterRow{ID: hash},
+			},
+			Accepted: accepted,
+		}
+	}
+	observerDecision := func(
+		id string,
+		accepted bool,
+	) IOObserverDecision {
+		decision := IOObserverDecision{
+			Observer: IOBlockObserver{ID: id},
+			Accepted: accepted,
+		}
+		if !accepted {
+			decision.Reasons = []string{"observer_chain_delta=2, want 1"}
+		}
+		return decision
+	}
+	analysis := &IOChainFilterAnalysis{
+		Applicability: "artifact",
+		Blocks: IOBlockFilterResult{
+			Accepted: []IOBlockFilterDecision{
+				blockDecision(acceptedHash, true),
+			},
+			Excluded: []IOBlockFilterDecision{
+				blockDecision(rejectedHash, false),
+			},
+		},
+		Observers: []IOBlockObserverPopulation{
+			{
+				Block: acceptedHash,
+				Population: IOObserverPopulation{
+					Accepted: []IOObserverDecision{
+						observerDecision("slow", true),
+					},
+					Excluded: []IOObserverDecision{
+						observerDecision("fast", false),
+					},
+				},
+			},
+			{
+				Block: rejectedHash,
+				Population: IOObserverPopulation{
+					Accepted: []IOObserverDecision{
+						observerDecision("slow", true),
+					},
+				},
+			},
+		},
+	}
+	return recording, analysis, map[string]uint64{
+		"slow": 1,
+		"fast": 1,
+	}, acceptedHash, rejectedHash
+}
+
 func ioChainFilterProfile(
 	t *testing.T,
 	filters string,
@@ -985,9 +1455,12 @@ func ioChainFilterRecording() ResourceRecording {
 				}}},
 				NativeDiffusion: &NativeDiffusionAnalysis{
 					Fetches: []NativeFetchLifecycle{{
-						BodySequence:    3,
-						Source:          "observer",
-						Point:           &ReferencePoint{Hash: "block", Slot: 20},
+						BodySequence: 3,
+						Source:       "observer",
+						Point: &ReferencePoint{
+							Hash: "block",
+							Slot: 20,
+						},
 						RequestSequence: ioUint64(2),
 						NoticeSequences: []uint64{1},
 					}},
@@ -1007,7 +1480,10 @@ func ioChainFilterRecording() ResourceRecording {
 								Source:   "observer",
 								Sequence: 4,
 							},
-							NewTip:             SnapshotPoint{Hash: "block", Slot: 20},
+							NewTip: SnapshotPoint{
+								Hash: "block",
+								Slot: 20,
+							},
 							SnapshotGeneration: 1,
 						},
 					}},

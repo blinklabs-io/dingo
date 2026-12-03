@@ -1510,7 +1510,13 @@ func readResourceRecording(
 	if err != nil {
 		return nil, fmt.Errorf("IO chain-filter analysis: %w", err)
 	}
-	result.IOChainFilters = ioFilters
+	if err := attachIOChainFilterAnalysis(
+		&result,
+		ioFilters,
+		publicationGenerations,
+	); err != nil {
+		return nil, fmt.Errorf("IO filtered distributions: %w", err)
+	}
 	snapshotSchedule, err := reduceIOSnapshotSchedule(
 		plan,
 		resolvedIOProfile,

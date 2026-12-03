@@ -39,19 +39,22 @@ type IOBlockObserverPopulation struct {
 }
 
 // IOChainFilterAnalysis binds the byte-exact declared filter input to the
-// recorded slot, block and observer populations produced from one trial.
+// recorded slot, block and observer populations and their filtered cluster
+// distributions produced from one trial.
 type IOChainFilterAnalysis struct {
-	SourceRevision          string                      `json:"source_revision"`
-	Profile                 string                      `json:"profile"`
-	Applicability           string                      `json:"applicability"`
-	Unavailable             string                      `json:"unavailable,omitempty"`
-	FilterInput             experiment.IOProfileInput   `json:"filter_input"`
-	GenesisInput            experiment.IOProfileInput   `json:"genesis_input"`
-	ProtocolParametersInput experiment.IOProfileInput   `json:"protocol_parameters_input"`
-	Filters                 []IOChainFilter             `json:"filters"`
-	Slots                   IOSlotFilterResult          `json:"slots"`
-	Blocks                  IOBlockFilterResult         `json:"blocks"`
-	Observers               []IOBlockObserverPopulation `json:"observers"`
+	SourceRevision                             string                           `json:"source_revision"`
+	Profile                                    string                           `json:"profile"`
+	Applicability                              string                           `json:"applicability"`
+	Unavailable                                string                           `json:"unavailable,omitempty"`
+	FilterInput                                experiment.IOProfileInput        `json:"filter_input"`
+	GenesisInput                               experiment.IOProfileInput        `json:"genesis_input"`
+	ProtocolParametersInput                    experiment.IOProfileInput        `json:"protocol_parameters_input"`
+	Filters                                    []IOChainFilter                  `json:"filters"`
+	Slots                                      IOSlotFilterResult               `json:"slots"`
+	Blocks                                     IOBlockFilterResult              `json:"blocks"`
+	Observers                                  []IOBlockObserverPopulation      `json:"observers"`
+	FilteredClusterFirstReceptionDistributions []FirstReceptionDistribution     `json:"filtered_cluster_first_reception_distributions"`
+	FilteredClusterPublicationDistributions    []ClusterPublicationDistribution `json:"filtered_cluster_publication_distributions"`
 }
 
 type ioProfileGeometry struct {
@@ -383,6 +386,270 @@ func reduceIOChainFilterAnalysis(
 		return strings.Compare(a.Block, b.Block)
 	})
 	return result, nil
+}
+
+func attachIOChainFilterAnalysis(
+	recording *ResourceRecording,
+	analysis *IOChainFilterAnalysis,
+	generations map[string]uint64,
+) error {
+	if recording == nil {
+		return errors.New("IO chain-filter distributions lack a recording")
+	}
+	if analysis == nil || analysis.Unavailable != "" {
+		recording.IOChainFilters = analysis
+		return nil
+	}
+	firstReceptions, publications, err := reduceIOFilteredDistributions(
+		recording,
+		analysis,
+		generations,
+	)
+	if err != nil {
+		return err
+	}
+	analysis.FilteredClusterFirstReceptionDistributions = firstReceptions
+	analysis.FilteredClusterPublicationDistributions = publications
+	recording.IOChainFilters = analysis
+	return nil
+}
+
+func reduceIOFilteredDistributions(
+	recording *ResourceRecording,
+	analysis *IOChainFilterAnalysis,
+	generations map[string]uint64,
+) ([]FirstReceptionDistribution, []ClusterPublicationDistribution, error) {
+	acceptedBlocks := make([]string, 0, len(analysis.Blocks.Accepted))
+	blockAcceptance := map[string]bool{}
+	addBlock := func(decision IOBlockFilterDecision, accepted bool) error {
+		hash := decision.Row.ID
+		_, duplicate := blockAcceptance[hash]
+		if hash == "" || duplicate {
+			return errors.New(
+				"IO filtered distributions have a missing or duplicate block",
+			)
+		}
+		if decision.Accepted != accepted {
+			return fmt.Errorf(
+				"IO filtered block %s contradicts its partition",
+				hash,
+			)
+		}
+		blockAcceptance[hash] = accepted
+		if accepted {
+			acceptedBlocks = append(acceptedBlocks, hash)
+		}
+		return nil
+	}
+	for _, decision := range analysis.Blocks.Accepted {
+		if err := addBlock(decision, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, decision := range analysis.Blocks.Excluded {
+		if err := addBlock(decision, false); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(acceptedBlocks) == 0 {
+		return nil, nil, ErrIOEmptyBlockPopulation
+	}
+	slices.Sort(acceptedBlocks)
+
+	observerPopulations := map[string]IOObserverPopulation{}
+	for _, block := range analysis.Observers {
+		_, known := blockAcceptance[block.Block]
+		if block.Block == "" || !known {
+			return nil, nil, errors.New(
+				"IO observer population does not match a filtered block",
+			)
+		}
+		if _, duplicate := observerPopulations[block.Block]; duplicate {
+			return nil, nil, fmt.Errorf(
+				"IO filtered block %s repeats its observer population",
+				block.Block,
+			)
+		}
+		seenObservers := map[string]bool{}
+		validateObservers := func(
+			decisions []IOObserverDecision,
+			wantAccepted bool,
+		) error {
+			for _, decision := range decisions {
+				id := decision.Observer.ID
+				if id == "" || seenObservers[id] {
+					return fmt.Errorf(
+						"IO filtered block %s has a missing or duplicate observer",
+						block.Block,
+					)
+				}
+				if decision.Accepted != wantAccepted {
+					return fmt.Errorf(
+						"IO filtered block %s observer %s contradicts its partition",
+						block.Block,
+						id,
+					)
+				}
+				seenObservers[id] = true
+			}
+			return nil
+		}
+		if err := validateObservers(block.Population.Accepted, true); err != nil {
+			return nil, nil, err
+		}
+		if err := validateObservers(block.Population.Excluded, false); err != nil {
+			return nil, nil, err
+		}
+		observerPopulations[block.Block] = block.Population
+	}
+	for hash := range blockAcceptance {
+		if _, ok := observerPopulations[hash]; !ok {
+			return nil, nil, fmt.Errorf(
+				"IO filtered block %s lacks its observer population",
+				hash,
+			)
+		}
+	}
+
+	nodes := map[string]*NodeResources{}
+	for index := range recording.Nodes {
+		node := &recording.Nodes[index]
+		if node.Name == "" || nodes[node.Name] != nil {
+			return nil, nil, errors.New(
+				"IO filtered distributions have a missing or duplicate node",
+			)
+		}
+		nodes[node.Name] = node
+	}
+	var filteredReceptions []ClusterFirstReception
+	for _, hash := range acceptedBlocks {
+		population := observerPopulations[hash]
+		if len(population.Accepted) == 0 {
+			continue
+		}
+		blockNodes := make([]NodeResources, 0, len(population.Accepted))
+		blockGenerations := make(map[string]uint64, len(population.Accepted))
+		for _, decision := range population.Accepted {
+			id := decision.Observer.ID
+			node := nodes[id]
+			if node == nil || !node.Eligible {
+				return nil, nil, fmt.Errorf(
+					"IO filtered block %s observer %s lacks an eligible node",
+					hash,
+					id,
+				)
+			}
+			generation := generations[id]
+			if generation == 0 {
+				return nil, nil, fmt.Errorf(
+					"IO filtered block %s observer %s lacks its generation",
+					hash,
+					id,
+				)
+			}
+			rows := make([]FirstReception, 0, 2)
+			seenKinds := map[string]bool{}
+			for _, row := range node.FirstReceptions {
+				if row.Hash != hash || row.Kind != "first_peer_notice" &&
+					row.Kind != "first_decoded_fetch" {
+					continue
+				}
+				if row.Node != id || row.Generation != generation ||
+					!row.ExpectedPeerReception {
+					return nil, nil, fmt.Errorf(
+						"IO filtered block %s observer %s has inconsistent reception identity",
+						hash,
+						id,
+					)
+				}
+				if seenKinds[row.Kind] {
+					return nil, nil, fmt.Errorf(
+						"IO filtered block %s observer %s repeats %s",
+						hash,
+						id,
+						row.Kind,
+					)
+				}
+				seenKinds[row.Kind] = true
+				rows = append(rows, row)
+			}
+			for _, kind := range []string{
+				"first_peer_notice",
+				"first_decoded_fetch",
+			} {
+				if !seenKinds[kind] {
+					return nil, nil, fmt.Errorf(
+						"IO filtered block %s observer %s lacks %s",
+						hash,
+						id,
+						kind,
+					)
+				}
+			}
+			blockNodes = append(blockNodes, NodeResources{
+				Name:            id,
+				Eligible:        true,
+				FirstReceptions: rows,
+			})
+			blockGenerations[id] = generation
+		}
+		rows, err := ReduceClusterFirstReceptions(
+			blockNodes,
+			blockGenerations,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(rows) != 2 {
+			return nil, nil, fmt.Errorf(
+				"IO filtered block %s did not produce both reception kinds",
+				hash,
+			)
+		}
+		filteredReceptions = append(filteredReceptions, rows...)
+	}
+	firstDistributions, err := ReduceClusterFirstReceptionDistributions(
+		filteredReceptions,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	publicationsByHash := map[string]ClusterPublicationPropagation{}
+	for _, publication := range recording.ClusterPublications {
+		if !blockAcceptance[publication.Hash] {
+			continue
+		}
+		if _, duplicate := publicationsByHash[publication.Hash]; duplicate {
+			return nil, nil, fmt.Errorf(
+				"IO filtered block %s repeats its cluster publication",
+				publication.Hash,
+			)
+		}
+		publicationsByHash[publication.Hash] = publication
+	}
+	filteredPublications := make(
+		[]ClusterPublicationPropagation,
+		0,
+		len(acceptedBlocks),
+	)
+	for _, hash := range acceptedBlocks {
+		publication, ok := publicationsByHash[hash]
+		if !ok {
+			return nil, nil, fmt.Errorf(
+				"IO filtered block %s lacks its cluster publication",
+				hash,
+			)
+		}
+		filteredPublications = append(filteredPublications, publication)
+	}
+	publicationDistributions, err := ReduceClusterPublicationDistributions(
+		filteredPublications,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	return firstDistributions, publicationDistributions, nil
 }
 
 func ioSlotFilterKind(kind IOChainFilterKind) bool {
