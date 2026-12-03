@@ -545,6 +545,7 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		"tracer": map[string]any{
 			"ekg": false, "withresources": false, "timeseries": false,
 		},
+		"workloads": []any{},
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 			"utxo_lsmt": false, "ssd_directory": nil,
@@ -610,7 +611,8 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 			InputsPerTx:           2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
 			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
-		Tracer: &experiment.IOProfileTracer{},
+		Tracer:    &experiment.IOProfileTracer{},
+		Workloads: []experiment.IOProfileWorkload{},
 		ReferenceNode: experiment.IOProfileReferenceNode{
 			TracingBackend:   "trace-dispatcher",
 			RTSFlagsOverride: []string{},

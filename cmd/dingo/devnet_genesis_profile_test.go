@@ -134,6 +134,29 @@ func TestLiveIOProfileRejectsTraceForwardingWithoutManagedProcess(t *testing.T) 
 	}
 }
 
+func TestLiveIOProfileRejectsAuxiliaryWorkloadWithoutManagedProcess(
+	t *testing.T,
+) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		ReferenceNode: liveIOProfileReferenceNode(),
+		Workloads: []experiment.IOProfileWorkload{{
+			Name:       "latency",
+			Parameters: json.RawMessage(`{}`),
+			Entrypoints: experiment.IOProfileWorkloadEntrypoints{
+				Producers: "latency",
+			},
+		}},
+	}
+	require.False(t, profile.ReferenceNode.TraceForwarding)
+	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.EqualError(
+		t,
+		err,
+		"IO profile auxiliary workloads require a managed workload process",
+	)
+}
+
 func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{

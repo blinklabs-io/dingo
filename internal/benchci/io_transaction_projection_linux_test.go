@@ -412,6 +412,7 @@ func ioProfileResourceRecordingFixture(
 		"tracer": map[string]any{
 			"ekg": false, "withresources": false, "timeseries": false,
 		},
+		"workloads": []any{},
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 			"snapshot_interval_override": 0,
@@ -498,7 +499,8 @@ func ioProfileResourceRecordingFixture(
 			InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
 			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
-		Tracer: &experiment.IOProfileTracer{},
+		Tracer:    &experiment.IOProfileTracer{},
+		Workloads: []experiment.IOProfileWorkload{},
 		ReferenceNode: experiment.IOProfileReferenceNode{
 			TracingBackend:   "trace-dispatcher",
 			RTSFlagsOverride: []string{},

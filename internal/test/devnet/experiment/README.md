@@ -114,7 +114,12 @@ resolved-profile artifact; `EnableP2P` must be true. The separate tracer
 service contract retains the resolved `ekg`, `withresources` and `timeseries`
 booleans exactly. All three fields are required, but recording them does not
 declare a managed tracer process or make forwarding-enabled profiles
-executable. A profile identity with
+executable. The ordered standalone workload contract likewise retains each
+workload name, normalized parameter object, nullable pre-generator entrypoint,
+producer entrypoint and the `before_nodes` and `wait_pools` lifecycle toggles.
+This binding records the resolved contract; it does not provide the managed
+workload process or runtime implementation needed to execute it. A profile
+identity with
 missing inputs, changed bytes, settings for an unmeasured node or a duration
 different from the measurement window is rejected before process launch.
 
@@ -140,8 +145,10 @@ trace-forwarding requirement still lacks a managed live process, so resolution
 does not claim execution support. The 32 deployment-only applicable cloud
 profiles have represented pinned deployment inputs, but remote-region, torus
 and explorer execution remain unsupported and resolution does not claim live
-execution. Missing chain-server and workload contracts stop resolution for the
-remaining chainsync, latency, voting and cgroup profiles. Profiles selecting
+execution. The nine latency, voting and cgroup profiles have represented
+workload contracts, but the live preparer rejects them before launch until it
+owns the required managed workload processes. Missing chain-server contracts
+still stop resolution for the remaining chainsync profiles. Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
 Dingo. The tracing backend must be `trace-dispatcher`. A forwarding-enabled

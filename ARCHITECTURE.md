@@ -580,8 +580,13 @@ rollback history and the final canonical path. A resolved IO profile slot
 termination target expands that follower role to every eligible node and ends
 measurement only after every connected selected chain reaches the target. The
 resolved profile also binds every standalone tracer-service toggle without
-claiming that the benchmark owns or can launch that service. The declared
-generator duration remains the offer duration, and profiles without a target
+claiming that the benchmark owns or can launch that service. It also binds
+every ordered standalone workload descriptor, including its
+normalized parameters, nullable pre-generator entrypoint, producer entrypoint
+and node/pool lifecycle toggles. These descriptors do not grant process or
+runtime ownership; the live preparer fails before launch when any are present.
+The declared generator duration remains the offer duration, and profiles
+without a target
 retain their fixed window. For ordinary post-boundary generator startup, a positive declared margin
 beyond the full generator duration is necessary but does not establish
 executability: readiness, workload preparation and cooldown may consume it.

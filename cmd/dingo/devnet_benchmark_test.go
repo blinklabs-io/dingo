@@ -1993,6 +1993,11 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		return p, nil
 	}
 	profile := p.IOProfile
+	if len(profile.Workloads) != 0 {
+		return p, errors.New(
+			"IO profile auxiliary workloads require a managed workload process",
+		)
+	}
 	if err := profile.ReferenceNode.ValidateDingoComparison(); err != nil {
 		return p, err
 	}

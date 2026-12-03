@@ -88,13 +88,11 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 		"profilesDish":         {IOProfileResolutionInputsRepresented: 4},
 		"profilesScalingLocal": {IOProfileResolutionInputsRepresented: 1},
 		"profilesScalingCloud": {
-			IOProfileResolutionInputsRepresented: 4,
-			IOProfileResolutionMissingContract:   1,
+			IOProfileResolutionInputsRepresented: 5,
 			IOProfileResolutionNotApplicable:     1,
 		},
 		"profilesCloud": {
-			IOProfileResolutionInputsRepresented: 28,
-			IOProfileResolutionMissingContract:   8,
+			IOProfileResolutionInputsRepresented: 36,
 			IOProfileResolutionNotApplicable:     2,
 		},
 	}
@@ -152,6 +150,8 @@ func TestIOProfileCatalogRepresentsOnlyPinnedCloudDeployments(t *testing.T) {
 		"default-nomadperf",
 		"fast-nomadperf",
 		"fast-nomadperfssd",
+		"latency-nomadperf",
+		"latency-nomadperfssd",
 		"plutus-drep100k-nomadperf",
 		"plutus-drep10k-nomadperf",
 		"plutus-drep1k-nomadperf",
@@ -161,6 +161,9 @@ func TestIOProfileCatalogRepresentsOnlyPinnedCloudDeployments(t *testing.T) {
 		"plutus-volt-memx15-nomadperf",
 		"plutus-volt-memx2-nomadperf",
 		"plutus-volt-nomadperf",
+		"plutus-voting-double-volt-nomadperf",
+		"plutus-voting-utxo-volt-nomadperf",
+		"plutus-voting-volt-nomadperf",
 		"plutus24-nomadperf",
 		"plutusv3-blst-nomadperf",
 		"plutusv3-blst-stepx15-nomadperf",
@@ -178,7 +181,11 @@ func TestIOProfileCatalogRepresentsOnlyPinnedCloudDeployments(t *testing.T) {
 		"value-drep1k-nomadperf",
 		"value-nomadperf",
 		"value-nomadperfssd",
+		"value-volt-cgmem-nomadperf",
 		"value-volt-nomadperf",
+		"value-voting-double-volt-nomadperf",
+		"value-voting-utxo-volt-nomadperf",
+		"value-voting-volt-nomadperf",
 	}
 	got := make([]string, 0, len(want))
 	for _, entry := range IOProfileCatalog() {
@@ -323,20 +330,17 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 		{
 			name: "latency scenario", profile: "latency-nomadperf",
 			family: "profilesCloud", population: IOProfilePopulationDefined,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "distributed latency workload inputs",
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 		{
 			name: "voting scenario", profile: "value-voting-volt-nomadperf",
 			family: "profilesCloud", population: IOProfilePopulationSuppliedBaseline,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "distributed voting workload inputs",
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 		{
 			name: "cgroup scenario", profile: "value-volt-cgmem-nomadperf",
 			family: "profilesCloud", population: IOProfilePopulationSuppliedBaseline,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "cgroup memory workload inputs",
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

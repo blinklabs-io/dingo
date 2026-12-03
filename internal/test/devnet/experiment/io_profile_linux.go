@@ -162,6 +162,221 @@ func (s IOProfileTracer) equal(other IOProfileTracer) bool {
 		s.Timeseries == other.Timeseries
 }
 
+// IOProfileWorkloadEntrypoints retains the entrypoints selected for one
+// standalone workbench workload. PreGenerator preserves the distinction
+// between an explicit null and a named entrypoint.
+type IOProfileWorkloadEntrypoints struct {
+	PreGenerator *string `json:"pre_generator"`
+	Producers    string  `json:"producers"`
+	decoded      bool
+	present      uint8
+}
+
+const (
+	ioProfileWorkloadPreGenerator uint8 = 1 << iota
+	ioProfileWorkloadProducers
+	ioProfileWorkloadEntrypointsAll = 1<<iota - 1
+)
+
+// UnmarshalJSON retains presence for the nullable pre-generator entrypoint.
+func (e *IOProfileWorkloadEntrypoints) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("IO workload entrypoints must not be null")
+	}
+	type value IOProfileWorkloadEntrypoints
+	var decoded value
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("IO workload entrypoints have trailing data")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var present uint8
+	if _, ok := fields["pre_generator"]; ok {
+		present |= ioProfileWorkloadPreGenerator
+	}
+	if raw, ok := fields["producers"]; ok {
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return errors.New(
+				"IO workload producers entrypoint must not be null",
+			)
+		}
+		present |= ioProfileWorkloadProducers
+	}
+	*e = IOProfileWorkloadEntrypoints(decoded)
+	e.decoded = true
+	e.present = present
+	return nil
+}
+
+func (e IOProfileWorkloadEntrypoints) validate() error {
+	if e.decoded && e.present != ioProfileWorkloadEntrypointsAll {
+		if e.present&ioProfileWorkloadPreGenerator == 0 {
+			return errors.New("IO workload entrypoints lack pre_generator")
+		}
+		return errors.New("IO workload entrypoints lack producers")
+	}
+	if e.Producers == "" {
+		return errors.New("IO workload producers entrypoint is empty")
+	}
+	if e.PreGenerator != nil && *e.PreGenerator == "" {
+		return errors.New("IO workload pre-generator entrypoint is empty")
+	}
+	return nil
+}
+
+func (e IOProfileWorkloadEntrypoints) equal(
+	other IOProfileWorkloadEntrypoints,
+) bool {
+	return optionalStringEqual(e.PreGenerator, other.PreGenerator) &&
+		e.Producers == other.Producers
+}
+
+// IOProfileWorkload retains one ordered standalone workbench workload
+// descriptor. Parameters is normalized JSON and must contain an object.
+type IOProfileWorkload struct {
+	Name        string                       `json:"name"`
+	Parameters  json.RawMessage              `json:"parameters"`
+	Entrypoints IOProfileWorkloadEntrypoints `json:"entrypoints"`
+	BeforeNodes bool                         `json:"before_nodes"`
+	WaitPools   bool                         `json:"wait_pools"`
+	decoded     bool
+	present     uint8
+}
+
+const (
+	ioProfileWorkloadName uint8 = 1 << iota
+	ioProfileWorkloadParameters
+	ioProfileWorkloadEntrypoints
+	ioProfileWorkloadBeforeNodes
+	ioProfileWorkloadWaitPools
+	ioProfileWorkloadAllFields = 1<<iota - 1
+)
+
+var ioProfileWorkloadFields = []struct {
+	name string
+	mask uint8
+}{
+	{"name", ioProfileWorkloadName},
+	{"parameters", ioProfileWorkloadParameters},
+	{"entrypoints", ioProfileWorkloadEntrypoints},
+	{"before_nodes", ioProfileWorkloadBeforeNodes},
+	{"wait_pools", ioProfileWorkloadWaitPools},
+}
+
+// UnmarshalJSON retains presence for false and null-valued workload fields.
+func (w *IOProfileWorkload) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("IO workload must not be null")
+	}
+	type value IOProfileWorkload
+	var decoded value
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("IO workload has trailing data")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var present uint8
+	for _, field := range ioProfileWorkloadFields {
+		raw, ok := fields[field.name]
+		if !ok {
+			continue
+		}
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) &&
+			field.name != "entrypoints" {
+			return fmt.Errorf("IO workload %s must not be null", field.name)
+		}
+		present |= field.mask
+	}
+	*w = IOProfileWorkload(decoded)
+	w.decoded = true
+	w.present = present
+	return nil
+}
+
+func (w *IOProfileWorkload) normalizeAndValidate() error {
+	if w.decoded && w.present != ioProfileWorkloadAllFields {
+		for _, field := range ioProfileWorkloadFields {
+			if w.present&field.mask == 0 {
+				return fmt.Errorf("IO workload lacks %s", field.name)
+			}
+		}
+	}
+	if !validIOWorkloadName(w.Name) {
+		return fmt.Errorf("invalid IO workload name %q", w.Name)
+	}
+	if err := w.Entrypoints.validate(); err != nil {
+		return err
+	}
+	normalized, err := normalizeJSON(w.Parameters)
+	if err != nil {
+		return fmt.Errorf("IO workload parameters: %w", err)
+	}
+	var object map[string]json.RawMessage
+	if err = json.Unmarshal(normalized, &object); err != nil || object == nil {
+		return errors.New("IO workload parameters must be an object")
+	}
+	w.Parameters = normalized
+	return nil
+}
+
+func (w *IOProfileWorkload) equal(other *IOProfileWorkload) bool {
+	return w.Name == other.Name &&
+		bytes.Equal(w.Parameters, other.Parameters) &&
+		w.Entrypoints.equal(other.Entrypoints) &&
+		w.BeforeNodes == other.BeforeNodes &&
+		w.WaitPools == other.WaitPools
+}
+
+func validIOWorkloadName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		character := name[i]
+		if character >= 'a' && character <= 'z' ||
+			character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9' && i > 0 ||
+			i > 0 && (character == '_' || character == '-') {
+			continue
+		}
+		return false
+	}
+	return name != ""
+}
+
+func validateIOProfileWorkloads(workloads []IOProfileWorkload) error {
+	if workloads == nil {
+		return errors.New("IO profile lacks workloads")
+	}
+	names := make(map[string]bool, len(workloads))
+	for index := range workloads {
+		if err := workloads[index].normalizeAndValidate(); err != nil {
+			return fmt.Errorf("IO workload %d: %w", index, err)
+		}
+		if names[workloads[index].Name] {
+			return fmt.Errorf(
+				"duplicate IO workload name %q",
+				workloads[index].Name,
+			)
+		}
+		names[workloads[index].Name] = true
+	}
+	return nil
+}
+
 // IOProfileReferenceNode retains the reference node settings selected by the
 // resolved profile. These values describe the reference process rather than a
 // shared implementation-neutral storage, runtime, or tracing configuration.
@@ -827,6 +1042,7 @@ type IOProfileResolution struct {
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
 	Tracer             *IOProfileTracer                 `json:"tracer"`
+	Workloads          []IOProfileWorkload              `json:"workloads"`
 	ReferenceNode      IOProfileReferenceNode           `json:"reference_node"`
 	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
 }
@@ -981,9 +1197,10 @@ func (p IOProfileResolution) ValidateProcessSettings(
 }
 
 type ioResolvedProfile struct {
-	Name     string               `json:"name"`
-	Scenario string               `json:"scenario"`
-	Cluster  ioNullableDeployment `json:"cluster"`
+	Name      string               `json:"name"`
+	Scenario  string               `json:"scenario"`
+	Cluster   ioNullableDeployment `json:"cluster"`
+	Workloads []IOProfileWorkload  `json:"workloads"`
 
 	Composition struct {
 		Locations         []string    `json:"locations"`
@@ -1248,6 +1465,24 @@ func (p IOProfileResolution) validateResolved(
 		return errors.New(
 			"declared IO deployment differs from the resolved profile",
 		)
+	}
+	if err = validateIOProfileWorkloads(resolved.Workloads); err != nil {
+		return fmt.Errorf("resolved %w", err)
+	}
+	if err = validateIOProfileWorkloads(p.Workloads); err != nil {
+		return fmt.Errorf("declared %w", err)
+	}
+	if len(p.Workloads) != len(resolved.Workloads) {
+		return errors.New(
+			"declared IO workloads differ from the resolved profile",
+		)
+	}
+	for index := range p.Workloads {
+		if !p.Workloads[index].equal(&resolved.Workloads[index]) {
+			return errors.New(
+				"declared IO workloads differ from the resolved profile",
+			)
+		}
 	}
 	wantTracer, err := resolved.tracer()
 	if err != nil {

@@ -77,6 +77,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			"withresources":false,
 			"timeseries":false
 		},
+		"workloads":[],
 		"node":{
 			"utxo_lsmt":false,
 			"ssd_directory":null,
@@ -146,7 +147,8 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		ArtifactRevisions: map[string]string{
 			"cardano-node": IOProfileSourceRevision,
 		},
-		Tracer: &IOProfileTracer{},
+		Tracer:    &IOProfileTracer{},
+		Workloads: []IOProfileWorkload{},
 		ReferenceNode: IOProfileReferenceNode{
 			TraceForwarding:  true,
 			TracingBackend:   "trace-dispatcher",
@@ -165,6 +167,253 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			},
 		},
 	}, map[string]string{path: digest}
+}
+
+func TestIOProfileResolutionRejectsUndeclaredResolvedWorkload(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
+		document["workloads"] = []any{map[string]any{
+			"name":       "latency",
+			"parameters": map[string]any{},
+			"entrypoints": map[string]any{
+				"pre_generator": nil,
+				"producers":     "latency",
+			},
+			"before_nodes": false,
+			"wait_pools":   false,
+		}}
+	})
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "declared IO workloads differ from the resolved profile")
+}
+
+func pinnedIOWorkload(
+	name string,
+	parameters map[string]any,
+	preGenerator any,
+	producers string,
+	beforeNodes bool,
+	waitPools bool,
+) map[string]any {
+	return map[string]any{
+		"name":       name,
+		"parameters": parameters,
+		"entrypoints": map[string]any{
+			"pre_generator": preGenerator,
+			"producers":     producers,
+		},
+		"before_nodes": beforeNodes,
+		"wait_pools":   waitPools,
+	}
+}
+
+func declaredIOWorkloads(
+	t *testing.T,
+	descriptors ...map[string]any,
+) []IOProfileWorkload {
+	t.Helper()
+	raw, err := json.Marshal(descriptors)
+	require.NoError(t, err)
+	var workloads []IOProfileWorkload
+	require.NoError(t, json.Unmarshal(raw, &workloads))
+	return workloads
+}
+
+func applyIOWorkloadFixture(
+	t *testing.T,
+	profile *IOProfileResolution,
+	declared map[string]string,
+	descriptors ...map[string]any,
+) {
+	t.Helper()
+	profile.Workloads = declaredIOWorkloads(t, descriptors...)
+	rewriteIOProfileFixture(t, profile, declared, func(document map[string]any) {
+		values := make([]any, len(descriptors))
+		for index := range descriptors {
+			values[index] = descriptors[index]
+		}
+		document["workloads"] = values
+	})
+}
+
+func TestIOProfileResolutionPinsDistinctWorkloadDescriptors(t *testing.T) {
+	t.Parallel()
+	workflowGenerator := "workflow_generator"
+	tests := map[string]map[string]any{
+		"latency": pinnedIOWorkload(
+			"latency", map[string]any{}, nil, "latency", false, false,
+		),
+		"voting split only": pinnedIOWorkload(
+			"voting", map[string]any{
+				"outs_per_split_transaction": 193,
+				"submit_vote":                false,
+			}, workflowGenerator, "workflow_producer", false, true,
+		),
+		"voting one vote": pinnedIOWorkload(
+			"voting", map[string]any{
+				"outs_per_split_transaction": 193,
+				"submit_vote":                true,
+				"votes_per_tx":               1,
+			}, workflowGenerator, "workflow_producer", false, true,
+		),
+		"voting two votes": pinnedIOWorkload(
+			"voting", map[string]any{
+				"outs_per_split_transaction": 193,
+				"submit_vote":                true,
+				"votes_per_tx":               2,
+			}, workflowGenerator, "workflow_producer", false, true,
+		),
+		"cgroup memory": pinnedIOWorkload(
+			"cgroup_memory", map[string]any{}, nil, "cgroup_memory", true, true,
+		),
+	}
+	for name, descriptor := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			applyIOWorkloadFixture(t, &profile, declared, descriptor)
+			require.NoError(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			))
+		})
+	}
+}
+
+func TestIOProfileResolutionRequiresCompleteWorkloadContract(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"missing workloads", func(document map[string]any) { delete(document, "workloads") }},
+		{"null workloads", func(document map[string]any) { document["workloads"] = nil }},
+		{"null workload", func(document map[string]any) { document["workloads"] = []any{nil} }},
+		{"missing name", func(document map[string]any) { delete(document["workloads"].([]any)[0].(map[string]any), "name") }},
+		{"null name", func(document map[string]any) { document["workloads"].([]any)[0].(map[string]any)["name"] = nil }},
+		{"missing parameters", func(document map[string]any) { delete(document["workloads"].([]any)[0].(map[string]any), "parameters") }},
+		{"null parameters", func(document map[string]any) { document["workloads"].([]any)[0].(map[string]any)["parameters"] = nil }},
+		{"non-object parameters", func(document map[string]any) {
+			document["workloads"].([]any)[0].(map[string]any)["parameters"] = []any{}
+		}},
+		{"missing entrypoints", func(document map[string]any) {
+			delete(document["workloads"].([]any)[0].(map[string]any), "entrypoints")
+		}},
+		{"null entrypoints", func(document map[string]any) { document["workloads"].([]any)[0].(map[string]any)["entrypoints"] = nil }},
+		{"missing pre-generator", func(document map[string]any) {
+			delete(document["workloads"].([]any)[0].(map[string]any)["entrypoints"].(map[string]any), "pre_generator")
+		}},
+		{"missing producers", func(document map[string]any) {
+			delete(document["workloads"].([]any)[0].(map[string]any)["entrypoints"].(map[string]any), "producers")
+		}},
+		{"null producers", func(document map[string]any) {
+			document["workloads"].([]any)[0].(map[string]any)["entrypoints"].(map[string]any)["producers"] = nil
+		}},
+		{"missing before nodes", func(document map[string]any) {
+			delete(document["workloads"].([]any)[0].(map[string]any), "before_nodes")
+		}},
+		{"null before nodes", func(document map[string]any) { document["workloads"].([]any)[0].(map[string]any)["before_nodes"] = nil }},
+		{"missing wait pools", func(document map[string]any) { delete(document["workloads"].([]any)[0].(map[string]any), "wait_pools") }},
+		{"null wait pools", func(document map[string]any) { document["workloads"].([]any)[0].(map[string]any)["wait_pools"] = nil }},
+		{"unknown workload field", func(document map[string]any) { document["workloads"].([]any)[0].(map[string]any)["other"] = false }},
+		{"unknown entrypoint field", func(document map[string]any) {
+			document["workloads"].([]any)[0].(map[string]any)["entrypoints"].(map[string]any)["other"] = false
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			latency := pinnedIOWorkload(
+				"latency", map[string]any{}, nil, "latency", false, false,
+			)
+			profile, declared := ioProfileFixture(t)
+			profile.Workloads = declaredIOWorkloads(t, latency)
+			rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
+				document["workloads"] = []any{latency}
+				test.mutate(document)
+			})
+			require.Error(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			))
+		})
+	}
+
+	profile, declared := ioProfileFixture(t)
+	profile.Workloads = nil
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "declared IO profile lacks workloads")
+}
+
+func TestIOProfileResolutionRejectsInvalidDuplicateOrReorderedWorkloads(
+	t *testing.T,
+) {
+	t.Parallel()
+	latency := pinnedIOWorkload(
+		"latency", map[string]any{}, nil, "latency", false, false,
+	)
+	cgroup := pinnedIOWorkload(
+		"cgroup_memory", map[string]any{}, nil, "cgroup_memory", true, true,
+	)
+
+	profile, declared := ioProfileFixture(t)
+	invalid := pinnedIOWorkload(
+		"../latency", map[string]any{}, nil, "latency", false, false,
+	)
+	applyIOWorkloadFixture(t, &profile, declared, invalid)
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS, []string{"node-0"}, declared,
+	), "invalid IO workload name")
+
+	profile, declared = ioProfileFixture(t)
+	applyIOWorkloadFixture(t, &profile, declared, latency, latency)
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS, []string{"node-0"}, declared,
+	), "duplicate IO workload name")
+
+	profile, declared = ioProfileFixture(t)
+	applyIOWorkloadFixture(t, &profile, declared, latency, cgroup)
+	profile.Workloads[0], profile.Workloads[1] =
+		profile.Workloads[1], profile.Workloads[0]
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS, []string{"node-0"}, declared,
+	), "declared IO workloads differ from the resolved profile")
+}
+
+func TestIOProfileResolutionRejectsWorkloadDeclarationDrift(t *testing.T) {
+	t.Parallel()
+	latency := pinnedIOWorkload(
+		"latency", map[string]any{}, nil, "latency", false, false,
+	)
+	preGenerator := "generator"
+	for name, mutate := range map[string]func(*IOProfileWorkload){
+		"name":          func(workload *IOProfileWorkload) { workload.Name = "other" },
+		"parameters":    func(workload *IOProfileWorkload) { workload.Parameters = json.RawMessage(`{"changed":true}`) },
+		"pre-generator": func(workload *IOProfileWorkload) { workload.Entrypoints.PreGenerator = &preGenerator },
+		"producers":     func(workload *IOProfileWorkload) { workload.Entrypoints.Producers = "other" },
+		"before nodes":  func(workload *IOProfileWorkload) { workload.BeforeNodes = true },
+		"wait pools":    func(workload *IOProfileWorkload) { workload.WaitPools = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			applyIOWorkloadFixture(t, &profile, declared, latency)
+			mutate(&profile.Workloads[0])
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "declared IO workloads differ from the resolved profile")
+		})
+	}
 }
 
 func TestIOProfileResolutionRequiresCompleteResolvedTracerSettings(

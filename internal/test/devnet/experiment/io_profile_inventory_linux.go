@@ -124,16 +124,19 @@ var (
 		Reason: "required resolved inputs are represented",
 	}
 	latencyProfileResolution = IOProfileResolutionInputContract{
-		State:  IOProfileResolutionMissingContract,
-		Reason: "distributed latency workload inputs are not represented",
+		State:              IOProfileResolutionInputsRepresented,
+		Reason:             "required resolved inputs are represented",
+		RequiresDeployment: true,
 	}
 	votingProfileResolution = IOProfileResolutionInputContract{
-		State:  IOProfileResolutionMissingContract,
-		Reason: "distributed voting workload inputs are not represented",
+		State:              IOProfileResolutionInputsRepresented,
+		Reason:             "required resolved inputs are represented",
+		RequiresDeployment: true,
 	}
 	cgroupProfileResolution = IOProfileResolutionInputContract{
-		State:  IOProfileResolutionMissingContract,
-		Reason: "cgroup memory workload inputs are not represented",
+		State:              IOProfileResolutionInputsRepresented,
+		Reason:             "required resolved inputs are represented",
+		RequiresDeployment: true,
 	}
 	notApplicableProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionNotApplicable,
