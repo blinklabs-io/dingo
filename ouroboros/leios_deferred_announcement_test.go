@@ -215,3 +215,64 @@ func TestDeferredLeiosAnnouncementsConnectionLifetime(t *testing.T) {
 	o.retryDeferredLeiosAnnouncements()
 	require.Zero(t, deferredLeiosAnnouncementsFrom(o, source))
 }
+
+// TestDeferredLeiosAnnouncementRetryReportsFirstReception covers a header
+// received while the epoch cache was unavailable: its verification is
+// deferred and retried later, and the vote manager must be told the time the
+// header first arrived, not the retry time, so a header received within L_hdr
+// is not declined as late. Nothing is reported before verification succeeds,
+// a second arrival while deferred keeps the first time, and a later copy that
+// verifies directly does not override an earlier deferred reception.
+func TestDeferredLeiosAnnouncementRetryReportsFirstReception(t *testing.T) {
+	t.Parallel()
+
+	o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+	votes := &fakeLeiosVoteHandler{}
+	require.NoError(t, o.SetLeiosVotes(votes))
+	raw := headerFor(1)
+
+	first := time.Now().Add(-time.Hour)
+	require.Error(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first))
+	// The same header offered again while deferred keeps the first stamp.
+	require.Error(t, o.acceptLeiosAnnouncementAt(
+		raw, "peer-a", true, nil, first.Add(30*time.Minute),
+	))
+	require.Empty(t, votes.arrivalsSnapshot(), "unverified header must not report")
+
+	// A still-deferring retry reports nothing.
+	o.retryDeferredLeiosAnnouncements()
+	require.Empty(t, votes.arrivalsSnapshot())
+
+	announcementLedger.err = nil
+	o.retryDeferredLeiosAnnouncements()
+	arrivals := votes.arrivalsSnapshot()
+	require.Len(t, arrivals, 1)
+	require.True(
+		t,
+		arrivals[0].arrivedAt.Equal(first),
+		"retry reported %s, want first reception %s",
+		arrivals[0].arrivedAt, first,
+	)
+}
+
+// TestLeiosAnnouncementDirectVerificationKeepsEarlierDeferredReception shows
+// that a copy of a header that verifies on arrival reports the earlier time at
+// which another peer's still-deferred copy reached the node.
+func TestLeiosAnnouncementDirectVerificationKeepsEarlierDeferredReception(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	o, announcementLedger, headerFor := newDeferringLeiosOuroboros(t)
+	votes := &fakeLeiosVoteHandler{}
+	require.NoError(t, o.SetLeiosVotes(votes))
+	raw := headerFor(1)
+
+	first := time.Now().Add(-time.Hour)
+	require.Error(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first))
+	announcementLedger.err = nil
+	require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-b"))
+	arrivals := votes.arrivalsSnapshot()
+	require.Len(t, arrivals, 1)
+	require.True(t, arrivals[0].arrivedAt.Equal(first))
+}
