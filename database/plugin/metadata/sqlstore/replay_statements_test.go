@@ -266,7 +266,7 @@ func TestDRepPowerReadsReuseTransactionStatements(t *testing.T) {
 			for i := range n {
 				refs = append(refs, models.NewStakeCredentialRef(0, powerKey(i)))
 			}
-			_, err := store.drepPower().readAccountPowers(ctx, db, refs)
+			_, _, err := store.drepPower().readAccountPowers(ctx, db, refs)
 			require.NoError(t, err)
 		}
 	}
