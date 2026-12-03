@@ -1539,7 +1539,6 @@ func (s *Store) setTransactionWithAccumulator(
 			// a backfill size limit may be written before the transaction
 			// ends, ahead of outputs held for the batch.
 			if replay != nil && replay.stagedFresh &&
-				s.dialect.Name() == "sqlite" &&
 				batchedAccumulator.backfillBatchLimits == nil {
 				producedInserted, err = s.stageReplayOutputs(
 					ctx, db, replay, producedModelPtrs, deferredRows,

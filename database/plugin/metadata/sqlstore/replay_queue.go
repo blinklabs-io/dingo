@@ -19,7 +19,9 @@ import (
 	"database/sql"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -40,11 +42,14 @@ import (
 //     queued: the read barrier (barrierQueryer) writes them first.
 //   - The outputs of a transaction applied for the first time, whose
 //     identity row the batch inserted, have no stored row to conflict with.
-//     On SQLite they take row ids continuing the utxo sequence, in the order
-//     the per-row inserts would take them, and are written together. While
-//     outputs are queued, every statement that names utxo or a table keyed
-//     by an output's row id writes them first (barrierQueryer), so no other
-//     insert takes a reserved id and every reader sees them.
+//     They take row ids above every id the utxo sequence has handed out, in
+//     the order the per-row inserts would take them, and are written
+//     together. While outputs are queued, every statement that names utxo or
+//     a table keyed by an output's row id writes them first
+//     (barrierQueryer), so no other insert of the batch's transaction takes
+//     an id below a queued one and every reader sees them. Reserved ids are
+//     discarded whenever nothing is queued, because an insert since may
+//     have taken a higher one.
 //   - Nothing reads applied_transaction while application rows are queued,
 //     except an insert or update of utxo, which writes an output of the
 //     transaction being applied: it binds that transaction's position as
@@ -79,9 +84,12 @@ type replayQueue struct {
 	// written; stagedOutputs are those of the transaction being written,
 	// which commit queues. stagedFresh reports that the transaction being
 	// written may stage its outputs.
-	queuedOutputs  replayOutputs
-	stagedOutputs  replayOutputs
-	stagedFresh    bool
+	queuedOutputs replayOutputs
+	stagedOutputs replayOutputs
+	stagedFresh   bool
+	// outputIDs are PostgreSQL utxo ids drawn from the sequence and not
+	// yet assigned, ascending.
+	outputIDs      []int64
 	writingOutputs bool
 	writing        bool
 	err            error
@@ -126,6 +134,137 @@ SELECT MAX(
     COALESCE((SELECT MAX(id) FROM utxo), 0)
 )`
 
+// reserveUtxoIDsSQL draws utxo ids from the PostgreSQL sequence. The table
+// name is bound rather than written: a statement naming utxo would make the
+// read barrier write the queued outputs first, which this one does not
+// need.
+const reserveUtxoIDsSQL = `-- name: ReserveUtxoIDs :many
+SELECT nextval(pg_get_serial_sequence(?, 'id')) FROM generate_series(1, ?)`
+
+// replayOutputIDBlock is the fewest ids one PostgreSQL reservation draws, so
+// a batch draws ids once per block of outputs. Ids left unassigned when
+// nothing is queued are never used.
+const replayOutputIDBlock = 1024
+
+// mysqlAutoIncrementPattern reads the AUTO_INCREMENT table option, the
+// next id InnoDB hands out, from SHOW CREATE TABLE. information_schema
+// reports a cached copy, and the table has no option before its first id.
+var mysqlAutoIncrementPattern = regexp.MustCompile(
+	`\bAUTO_INCREMENT=([0-9]+)`,
+)
+
+// reserveReplayOutputIDs returns n utxo row ids, ascending and above every
+// id an insert has taken, for outputs b stages. SQLite and MySQL continue
+// the sequence past the last queued id, reading it whenever nothing is
+// queued; an explicit id there advances the sequence for later inserts.
+// PostgreSQL draws the ids from its sequence, which later inserts then
+// skip.
+func (s *Store) reserveReplayOutputIDs(
+	ctx context.Context,
+	db queryer,
+	b *replayQueue,
+	n int,
+) ([]int64, error) {
+	queued := b.queuedOutputs.rows
+	if len(queued) == 0 {
+		b.outputIDs = nil
+	}
+	if s.dialect.Name() == "postgres" {
+		ids := make([]int64, 0, n)
+		for len(ids) < n {
+			pool := b.outputIDs
+			if len(pool) == 0 {
+				var err error
+				pool, err = s.drawUtxoIDs(
+					ctx, db, max(n-len(ids), replayOutputIDBlock),
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+			take := min(n-len(ids), len(pool))
+			ids = append(ids, pool[:take]...)
+			b.outputIDs = pool[take:]
+		}
+		return ids, nil
+	}
+	var last int64
+	if len(queued) > 0 {
+		last, _ = queued[len(queued)-1][0].(int64)
+	} else {
+		// With nothing queued, no reserved id is unwritten, so the
+		// sequence is the next insert's.
+		var err error
+		if last, err = s.lastUtxoID(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	ids := make([]int64, n)
+	for i := range ids {
+		last++
+		ids[i] = last
+	}
+	return ids, nil
+}
+
+// lastUtxoID reads the last utxo row id SQLite or MySQL has handed out.
+func (s *Store) lastUtxoID(ctx context.Context, db queryer) (int64, error) {
+	if s.dialect.Name() != "mysql" {
+		var last int64
+		if err := s.queryRowCached(ctx, db, utxoSequenceSQL).
+			Scan(&last); err != nil {
+			return 0, fmt.Errorf("read utxo id sequence: %w", err)
+		}
+		return last, nil
+	}
+	var table, definition string
+	if err := db.QueryRowContext(
+		ctx, "-- name: GetUtxoAutoIncrement :one\nSHOW CREATE TABLE utxo",
+	).Scan(&table, &definition); err != nil {
+		return 0, fmt.Errorf("read utxo id sequence: %w", err)
+	}
+	match := mysqlAutoIncrementPattern.FindStringSubmatch(definition)
+	if match == nil {
+		return 0, nil
+	}
+	next, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("read utxo id sequence: %w", err)
+	}
+	return next - 1, nil
+}
+
+// drawUtxoIDs draws n ids from the PostgreSQL utxo sequence, ascending.
+func (s *Store) drawUtxoIDs(
+	ctx context.Context,
+	db queryer,
+	n int,
+) ([]int64, error) {
+	rows, err := s.queryRowsCached(ctx, db, reserveUtxoIDsSQL, "utxo", n)
+	if err != nil {
+		return nil, fmt.Errorf("reserve utxo ids: %w", err)
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, n)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("reserve utxo ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("reserve utxo ids: %w", err)
+	}
+	if len(ids) != n {
+		return nil, fmt.Errorf(
+			"reserve utxo ids: drew %d of %d", len(ids), n,
+		)
+	}
+	slices.Sort(ids)
+	return ids, nil
+}
+
 // stageReplayOutputs reserves row ids for the outputs of a transaction the
 // batch may stage them for and stages their rows. It queues their address
 // and asset rows on rows, as the per-row insert does, and reports every
@@ -137,14 +276,9 @@ func (s *Store) stageReplayOutputs(
 	utxos []*models.Utxo,
 	rows *rowBatch,
 ) ([]bool, error) {
-	var last int64
-	if queued := b.queuedOutputs.rows; len(queued) > 0 {
-		last, _ = queued[len(queued)-1][0].(int64)
-	} else if err := s.queryRowCached(ctx, db, utxoSequenceSQL).
-		Scan(&last); err != nil {
-		// With nothing queued, no reserved id is unwritten, so the
-		// sequence is the next insert's.
-		return nil, fmt.Errorf("read utxo id sequence: %w", err)
+	ids, err := s.reserveReplayOutputIDs(ctx, db, b, len(utxos))
+	if err != nil {
+		return nil, err
 	}
 	staged := replayOutputs{rows: make([][]any, 0, len(utxos))}
 	inserted := make([]bool, len(utxos))
@@ -153,11 +287,10 @@ func (s *Store) stageReplayOutputs(
 		if err != nil {
 			return nil, err
 		}
-		last++
 		staged.rows = append(
-			staged.rows, append([]any{last}, params.args()...),
+			staged.rows, append([]any{ids[i]}, params.args()...),
 		)
-		id := uint(last) //nolint:gosec // row ids are positive
+		id := uint(ids[i]) //nolint:gosec // row ids are positive
 		if err := s.queueUtxoRelations(
 			ctx, db, utxo, id, rows, &staged.relations,
 		); err != nil {
@@ -690,6 +823,7 @@ func (b *replayQueue) clone() *replayQueue {
 			rows:      slices.Clone(b.queuedOutputs.rows),
 			relations: b.queuedOutputs.relations.clone(),
 		},
-		err: b.err,
+		outputIDs: slices.Clone(b.outputIDs),
+		err:       b.err,
 	}
 }

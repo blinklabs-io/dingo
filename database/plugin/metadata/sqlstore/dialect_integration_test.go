@@ -35,6 +35,7 @@ import (
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -305,6 +306,19 @@ func newIntegrationSQLStore(
 	driver, dsn, dialectName, lockNamespace string,
 ) *Store {
 	t.Helper()
+	return newIntegrationSQLStoreWithRegistry(
+		t, driver, dsn, dialectName, lockNamespace, nil,
+	)
+}
+
+// newIntegrationSQLStoreWithRegistry is newIntegrationSQLStore recording
+// statement metrics on reg when it is not nil.
+func newIntegrationSQLStoreWithRegistry(
+	t *testing.T,
+	driver, dsn, dialectName, lockNamespace string,
+	reg *prometheus.Registry,
+) *Store {
+	t.Helper()
 	db, err := OpenDB(driver, dsn, dialectName, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -322,13 +336,17 @@ func newIntegrationSQLStore(
 		locker = integrationMigrationLocker("mysql", lockNamespace)
 	}
 	require.NoError(t, err)
-	store, err := New(Config{
+	cfg := Config{
 		WriteDB:         db,
 		Dialect:         dialect,
 		StorageMode:     types.StorageModeAPI,
 		Migrations:      registry,
 		MigrationLocker: locker,
-	})
+	}
+	if reg != nil {
+		cfg.PromRegistry = reg
+	}
+	store, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	require.NoError(t, store.Start(context.Background()))

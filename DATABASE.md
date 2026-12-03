@@ -154,21 +154,30 @@ statement on the batch's transaction that names `utxo_spend` or
 batch see them. A rollback to a savepoint or of the transaction restores the
 queue with the rest of the accumulator.
 
-On SQLite the queue also holds the outputs of every transaction the batch
-applies for the first time and whose identity row it inserted: such a
-transaction has no stored output, so none of its outputs can conflict. Each
-output takes its row id when the transaction is applied, continuing the
-`utxo` sequence (read once whenever nothing is queued) in the order the
-per-transaction inserts would take them, and its address, asset, pointer and
-reference-script rows name that id. The queued rows are written with
-multi-row inserts of 62 outputs, followed by their pointer and
-reference-script rows, at `FlushBatch`, before the queued spends are written,
-before a restamp, and before any statement on the batch's transaction that
-names `utxo`, a `utxo_` table or `asset_holding` (`barrierQueryer`). That
-barrier also keeps any other `utxo` insert -- a transaction applied again or
-whose identity row was stored, which inserts its outputs as before -- from
-taking a reserved id. API backfill, whose detail rows may be written before
-a transaction ends, and PostgreSQL and MySQL insert outputs per transaction.
+The queue also holds the outputs of every transaction the batch applies for
+the first time and whose identity row it inserted: such a transaction has no
+stored output, so none of its outputs can conflict. Each output takes its row
+id when the transaction is applied, above every id the `utxo` sequence has
+handed out and in the order the per-transaction inserts would take them, and
+its address, asset, pointer and reference-script rows name that id
+(`reserveReplayOutputIDs`). SQLite continues its `AUTOINCREMENT` sequence and
+MySQL its InnoDB `AUTO_INCREMENT` counter, read (from `SHOW CREATE TABLE`,
+since `information_schema` reports a cached value) once whenever nothing is
+queued; an explicit id advances the counter for later inserts. These ids are
+safe because the IndexerDB writer is the only writer of `utxo` while a batch
+is open: it applies one batch at a time under its run lock, which rollback
+takes too. PostgreSQL draws the ids from the column's sequence in blocks of
+at least 1024 (`nextval` over `generate_series`), so they are unique whatever
+else inserts; the ids of a block left unassigned when nothing is queued are
+skipped. The queued rows are written with multi-row inserts, followed by
+their pointer and reference-script rows, at `FlushBatch`, before the queued
+spends are written, before a restamp, and before any statement on the
+batch's transaction that names `utxo`, a `utxo_` table or `asset_holding`
+(`barrierQueryer`). That barrier also keeps any other `utxo` insert -- a
+transaction applied again or whose identity row was stored, which inserts its
+outputs as before -- from taking an id below a queued one. API backfill,
+whose detail rows may be written before a transaction ends, inserts outputs
+per transaction.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
