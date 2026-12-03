@@ -702,6 +702,12 @@ func TestNodeAdapterAssetIdentityWithoutHoldingsIs404(t *testing.T) {
 		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.ErrorIs(t, err, ErrAssetNotFound)
+	// An identity row alone does not make the policy known either.
+	_, _, err = adapter.AssetsByPolicy(
+		context.Background(), policyHex,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.ErrorIs(t, err, ErrAssetNotFound)
 }
 
 // TestNodeAdapterAssetAddressesBurnedAssetIsEmpty requires an asset whose

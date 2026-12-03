@@ -146,7 +146,8 @@ func (a *NodeAdapter) Assets(
 }
 
 // AssetsByPolicy returns the assets minted under one policy. A policy with no
-// recorded mint or burn yields ErrAssetNotFound.
+// recorded mint or burn and no retained holding yields ErrAssetNotFound; one
+// that is only held lists as an empty page.
 func (a *NodeAdapter) AssetsByPolicy(
 	ctx context.Context,
 	policyID string,
