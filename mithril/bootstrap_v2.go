@@ -1029,13 +1029,11 @@ func fetchVerifiedDigests(
 		return nil, fmt.Errorf("fetching digest list: %w", lastErr)
 	}
 
-	digests := make(map[string]string, len(entries))
-	for _, entry := range entries {
-		num, ok := immutableFileNumberFromName(entry.ImmutableFileName)
-		if !ok || num > artifact.Beacon.ImmutableFileNumber {
-			continue
-		}
-		digests[entry.ImmutableFileName] = entry.Digest
+	digests, err := digestMapForArtifact(
+		entries, artifact.Beacon.ImmutableFileNumber,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("validating digest list: %w", err)
 	}
 	cfg.Logger.Info(
 		"digest list verified against certified merkle root",
@@ -1044,6 +1042,37 @@ func fetchVerifiedDigests(
 		"artifact", "immutable_digest_list",
 		"digests", len(digests),
 	)
+	return digests, nil
+}
+
+// digestMapForArtifact converts the already root-verified digest list into the
+// lookup used by immutable readers. A map assignment must not silently erase a
+// duplicate certified name, and a certified but malformed digest must not be
+// handed to a later verifier as if it named SHA-256 bytes.
+func digestMapForArtifact(
+	entries []CardanoDatabaseDigestEntry,
+	maxImmutable uint64,
+) (map[string]string, error) {
+	digests := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		num, ok := immutableFileNumberFromName(entry.ImmutableFileName)
+		if !ok || num > maxImmutable {
+			continue
+		}
+		if _, duplicate := digests[entry.ImmutableFileName]; duplicate {
+			return nil, fmt.Errorf(
+				"duplicate immutable file %q in digest list",
+				entry.ImmutableFileName,
+			)
+		}
+		if err := validateSHA256Digest(entry.Digest); err != nil {
+			return nil, fmt.Errorf(
+				"invalid SHA-256 digest for %s: %w",
+				entry.ImmutableFileName, err,
+			)
+		}
+		digests[entry.ImmutableFileName] = entry.Digest
+	}
 	return digests, nil
 }
 

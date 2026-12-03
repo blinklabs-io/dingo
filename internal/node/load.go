@@ -540,9 +540,47 @@ func LoadWithDB(
 	immutableDir string,
 	db *database.Database,
 ) error {
-	remoteImmutable, err := classifyRemoteImmutableSource(immutableDir)
-	if err != nil {
-		return err
+	return loadWithDB(ctx, cfg, logger, immutableDir, db, nil)
+}
+
+// LoadWithImmutableDB loads blocks from an already-open ImmutableDB into the
+// chain. It is the replay equivalent of WithImmutableDB for LoadBlobsWithDB:
+// callers that verified a directory through an open handle can carry that same
+// database into replay without resolving its pathname again.
+//
+// The caller keeps ownership and must keep immutableDB usable for the duration
+// of the call. A nil database is an error rather than a fallback to a pathname.
+func LoadWithImmutableDB(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	immutableDB *immutable.ImmutableDb,
+	db *database.Database,
+) error {
+	if immutableDB == nil {
+		return errors.New(
+			"LoadWithImmutableDB was given no ImmutableDB; refusing to fall " +
+				"back to opening a directory by pathname",
+		)
+	}
+	return loadWithDB(ctx, cfg, logger, "", db, immutableDB)
+}
+
+func loadWithDB(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	immutableDir string,
+	db *database.Database,
+	suppliedImmutable *immutable.ImmutableDb,
+) error {
+	remoteImmutable := false
+	var err error
+	if suppliedImmutable == nil {
+		remoteImmutable, err = classifyRemoteImmutableSource(immutableDir)
+		if err != nil {
+			return err
+		}
 	}
 	if remoteImmutable && cfg.DatabasePath == "" {
 		return errors.New(
@@ -842,7 +880,11 @@ func LoadWithDB(
 				"chain_tip_slot", c.Tip().Point.Slot,
 			)
 		}
-		if remoteImmutable {
+		if suppliedImmutable != nil {
+			blocksCopied, immutableTipSlot, err = copyBlocksFromImmutable(
+				replayCtx, logger, suppliedImmutable, c, replayBatches,
+			)
+		} else if remoteImmutable {
 			blocksCopied, immutableTipSlot, err = copyBlocksRemote(
 				replayCtx, logger, immutableDir,
 				filepath.Join(cfg.DatabasePath, remoteImmutableCacheDir),
@@ -1223,6 +1265,19 @@ func copyBlocksDirect(
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB: %w", err)
 	}
+	return copyBlocksFromImmutable(ctx, logger, immDB, c, replayBatches)
+}
+
+// copyBlocksFromImmutable reads immutable blocks once, persists them to the
+// chain, and streams the decoded batches to the trusted ledger replay path.
+// The caller owns immDB and keeps it usable until this function returns.
+func copyBlocksFromImmutable(
+	ctx context.Context,
+	logger *slog.Logger,
+	immDB *immutable.ImmutableDb,
+	c *chain.Chain,
+	replayBatches chan<- []gledger.Block,
+) (int, uint64, error) {
 	immutableTip, err := immDB.GetTip()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB tip: %w", err)

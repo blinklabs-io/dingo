@@ -17,6 +17,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -1645,6 +1647,60 @@ func TestLoadBlobsWithDBRefusesNilImmutableDB(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "refusing to fall back")
+}
+
+func TestLoadWithImmutableDBReadsSuppliedVerifiedDatabase(t *testing.T) {
+	// Not t.Parallel: load starts the shared ledger replay machinery.
+	immutableDir := copyImmutableChunkPrefix(t, 1)
+	digests := map[string]string{}
+	for _, ext := range []string{"chunk", "primary", "secondary"} {
+		name := "00000." + ext
+		data, err := os.ReadFile(filepath.Join(immutableDir, name))
+		require.NoError(t, err)
+		digest := sha256.Sum256(data)
+		digests[name] = hex.EncodeToString(digest[:])
+	}
+	root, err := os.OpenRoot(immutableDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	imm, err := immutable.NewFromRootVerified(root, digests, "")
+	require.NoError(t, err)
+	wantTip, err := imm.GetTip()
+	require.NoError(t, err)
+	require.NotNil(t, wantTip)
+
+	moved := immutableDir + "-verified"
+	if err := os.Rename(immutableDir, moved); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot move a directory with an open handle: %s", err)
+		}
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.Mkdir(immutableDir, 0o750))
+
+	db := newTestDB(t)
+	err = LoadWithImmutableDB(
+		t.Context(),
+		&config.Config{Network: "preview"},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		imm,
+		db,
+	)
+	require.NoError(t, err)
+	gotTip, err := db.GetTip(nil)
+	require.NoError(t, err)
+	assert.Equal(t, wantTip.Slot, gotTip.Point.Slot)
+	assert.Equal(t, wantTip.Hash, gotTip.Point.Hash)
+}
+
+func TestLoadWithImmutableDBRefusesNil(t *testing.T) {
+	t.Parallel()
+
+	err := LoadWithImmutableDB(
+		t.Context(), &config.Config{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)), nil, newTestDB(t),
+	)
+	require.ErrorContains(t, err, "refusing to fall back")
 }
 
 // requireChunkTrio copies one immutable file's chunk/primary/secondary trio out
