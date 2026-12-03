@@ -230,7 +230,7 @@ func TestBackfillInProgressGaugeSetDuringScan(t *testing.T) {
 	store := setupTestStore(t)
 	var during float64
 	idx, err := New(Config{
-		Metadata:      store,
+		Metadata: store,
 		SlotTimer: timestampFunc(func(slot uint64) (time.Time, error) {
 			return time.UnixMilli(int64(slot)), nil
 		}),
