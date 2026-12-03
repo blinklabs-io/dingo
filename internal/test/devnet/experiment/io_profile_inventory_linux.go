@@ -114,8 +114,8 @@ var (
 		Reason: "chainsync scenario and ChainDB server inputs are not represented",
 	}
 	idleProfileResolution = IOProfileResolutionInputContract{
-		State:  IOProfileResolutionMissingContract,
-		Reason: "idle scenario selection is not represented",
+		State:  IOProfileResolutionInputsRepresented,
+		Reason: "required resolved inputs are represented",
 	}
 	cloudProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionMissingContract,

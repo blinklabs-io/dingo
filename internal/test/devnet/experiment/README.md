@@ -126,8 +126,11 @@ remote-region and torus shapes likewise fail closed rather than being
 reinterpreted as producers and relays.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
 `profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
-in scope. Their missing scenario, server, workload or deployment contracts stop
-resolution. Profiles selecting GHC runtime options, a GHC heap limit,
+in scope. Idle profile inputs have a represented resolution contract, but their
+trace-forwarding requirement still lacks a managed live process, so resolution
+does not claim execution support. Missing chain-server, workload or deployment
+contracts stop resolution for the other listed profiles. Profiles selecting GHC
+runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
 Dingo. The tracing backend must be `trace-dispatcher`. A forwarding-enabled
 profile cannot start until the live preparer owns a managed forwarding process.

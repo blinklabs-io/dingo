@@ -18,6 +18,7 @@ package experiment
 
 import (
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,6 +208,155 @@ func nonGeneratorIOScenarioFixture(
 	contract, err := resolved.scenarioContract()
 	require.NoError(t, err)
 	return profile, resolved, contract
+}
+
+type idleIOProfileCase struct {
+	name                   string
+	slotDurationNS         int64
+	epochLength            uint64
+	activeSlotsCoefficient string
+	securityParameter      uint64
+	futureOffsetNS         int64
+	measurementNS          int64
+	snapshotIntervalSlots  uint64
+}
+
+func idleIOProfileFixture(
+	t *testing.T,
+	test idleIOProfileCase,
+) (IOProfileResolution, map[string]string, []string) {
+	t.Helper()
+	profile, declared := ioProfileFixture(t)
+	profile.Name = test.name
+	profile.Family = "profilesIdle"
+	profile.Scenario = "idle"
+	profile.MeasurementNS = test.measurementNS
+	profile.Genesis = IOProfileGenesis{
+		SlotDurationNS:         test.slotDurationNS,
+		EpochLength:            test.epochLength,
+		ActiveSlotsCoefficient: test.activeSlotsCoefficient,
+		SecurityParameter:      test.securityParameter,
+		StakeDelegators:        6,
+		FutureOffsetNS:         test.futureOffsetNS,
+	}
+	profile.Topology.Hosts = 6
+	profile.Topology.PoolHosts = 6
+	profile.Topology.SingularHosts = 6
+	profile.Topology.Pools = 6
+	profile.Topology.SingularPools = 6
+	profile.Lifecycle = IOProfileLifecycle{}
+	profile.Generator = IOProfileGenerator{}
+	profile.Plutus = nil
+	profile.Inputs["generator"] = IOProfileInput{
+		Disposition: "not-applicable",
+		Reason:      "idle scenario has no transaction generator",
+	}
+	settings := profile.NodeSettings["node-0"]
+	settings.SnapshotIntervalSlots = test.snapshotIntervalSlots
+	eligible := []string{"node-0", "node-1", "node-2", "node-3", "node-4", "node-5"}
+	profile.NodeSettings = make(map[string]IOProfileNodeSettings, len(eligible))
+	for _, name := range eligible {
+		profile.NodeSettings[name] = settings
+	}
+	rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
+		document["name"] = test.name
+		document["scenario"] = "idle"
+		composition := document["composition"].(map[string]any)
+		for _, field := range []string{
+			"n_hosts", "n_pools", "n_pool_hosts", "n_singular_hosts",
+			"n_singular_pools",
+		} {
+			composition[field] = 6
+		}
+		genesis := document["genesis"].(map[string]any)
+		genesis["slot_duration"] = float64(test.slotDurationNS) / float64(time.Second)
+		genesis["epoch_length"] = test.epochLength
+		coefficient, ok := new(big.Rat).SetString(test.activeSlotsCoefficient)
+		require.True(t, ok)
+		coefficientValue, _ := coefficient.Float64()
+		genesis["active_slots_coeff"] = coefficientValue
+		genesis["parameter_k"] = test.securityParameter
+		genesis["utxo"] = 0
+		genesis["dreps"] = 0
+		generator := document["generator"].(map[string]any)
+		generator["epochs"] = 3
+		generator["init_cooldown"] = 5
+		generator["tps"] = 12
+		generator["inputs_per_tx"] = 2
+		generator["outputs_per_tx"] = 2
+		generator["tx_fee"] = 1_000_000
+		generator["tx_count"] = test.measurementNS / int64(time.Second) * 12
+		generator["add_tx_size"] = 100
+		generator["plutus"] = map[string]any{"script": nil, "type": nil}
+		derived := document["derived"].(map[string]any)
+		derived["delegators_effective"] = 6
+		derived["utxo_stuffed"] = 0
+		derived["genesis_future_offset"] = test.futureOffsetNS / int64(time.Second)
+		derived["generator_duration"] = test.measurementNS / int64(time.Second)
+		derived["shutdown_time"] = nil
+		node := document["node"].(map[string]any)
+		node["shutdown_on_slot_synced"] = nil
+		node["shutdown_on_block_synced"] = nil
+	})
+	return profile, declared, eligible
+}
+
+func TestIOProfileResolutionValidatesIdleContract(t *testing.T) {
+	t.Parallel()
+	// Values are the consumed fields from the pinned all-profiles.json records.
+	idleProfiles := []idleIOProfileCase{
+		{
+			name: "devops", slotDurationNS: 200_000_000,
+			epochLength: 1000, activeSlotsCoefficient: "1/10",
+			securityParameter: 10, futureOffsetNS: 50_000_000_000,
+			measurementNS: 600_000_000_000, snapshotIntervalSlots: 21150,
+		},
+		{
+			name: "idle", slotDurationNS: int64(time.Second),
+			epochLength: 600, activeSlotsCoefficient: "1/20",
+			securityParameter: 3, futureOffsetNS: 40_000_000_000,
+			measurementNS: 1_800_000_000_000, snapshotIntervalSlots: 4230,
+		},
+	}
+
+	for _, test := range idleProfiles {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared, eligible := idleIOProfileFixture(t, test)
+			require.NoError(t, profile.Validate(
+				profile.MeasurementNS,
+				eligible,
+				declared,
+			))
+		})
+	}
+
+	t.Run("generator artifact", func(t *testing.T) {
+		t.Parallel()
+		profile, declared, eligible := idleIOProfileFixture(t, idleProfiles[1])
+		input := profile.Inputs["resolved-profile"]
+		profile.Inputs["generator"] = input
+		require.ErrorContains(t, profile.Validate(
+			profile.MeasurementNS,
+			eligible,
+			declared,
+		), "idle IO profile requires generator input to be not applicable")
+	})
+
+	t.Run("termination", func(t *testing.T) {
+		t.Parallel()
+		profile, declared, eligible := idleIOProfileFixture(t, idleProfiles[1])
+		target := uint64(60)
+		profile.Lifecycle.ShutdownOnSlotSynced = &target
+		rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
+			document["node"].(map[string]any)["shutdown_on_slot_synced"] = 60
+		})
+		require.ErrorContains(t, profile.Validate(
+			profile.MeasurementNS,
+			eligible,
+			declared,
+		), "idle IO profile must not declare node shutdown")
+	})
 }
 
 func TestIOProfileResolutionRequiresResolvedP2P(t *testing.T) {

@@ -81,7 +81,7 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 		"profilesK3":           {IOProfileResolutionInputsRepresented: 3},
 		"profilesModel":        {IOProfileResolutionInputsRepresented: 4},
 		"profilesChainsync":    {IOProfileResolutionMissingContract: 4},
-		"profilesIdle":         {IOProfileResolutionMissingContract: 2},
+		"profilesIdle":         {IOProfileResolutionInputsRepresented: 2},
 		"profilesTracerOnly":   {IOProfileResolutionNotApplicable: 1},
 		"profilesDense":        {IOProfileResolutionInputsRepresented: 1},
 		"profilesDish":         {IOProfileResolutionInputsRepresented: 4},
@@ -233,12 +233,6 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			family: "profilesChainsync", population: IOProfilePopulationDefined,
 			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
 			reason: "chainsync scenario and ChainDB server inputs",
-		},
-		{
-			name: "idle scenario", profile: "idle",
-			family: "profilesIdle", population: IOProfilePopulationDefined,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "idle scenario selection",
 		},
 		{
 			name: "tracer-only scenario", profile: "tracer-only",
