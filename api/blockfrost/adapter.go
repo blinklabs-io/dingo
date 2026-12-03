@@ -144,7 +144,11 @@ type TransactionSubmitter interface {
 // evaluation endpoints depend only on this call, so how an evaluation failure
 // is classified can be exercised without a live ledger.
 type transactionEvaluator interface {
-	EvaluateTxContext(ctx context.Context, tx lcommon.Transaction) (
+	EvaluateTxWithUtxosContext(
+		ctx context.Context,
+		tx lcommon.Transaction,
+		additional []lcommon.Utxo,
+	) (
 		uint64,
 		lcommon.ExUnits,
 		map[lcommon.RedeemerKey]lcommon.ExUnits,
@@ -4816,11 +4820,23 @@ func (a *NodeAdapter) TransactionSubmit(
 	return tx.Hash().String(), nil
 }
 
+// IncompatibleEraError reports a transaction from an era before Alonzo, which
+// has no scripts to evaluate. Era is the name Ogmios reports for it.
+type IncompatibleEraError struct {
+	Era string
+}
+
+func (e *IncompatibleEraError) Error() string {
+	return "cannot evaluate a " + e.Era + " era transaction"
+}
+
 // TransactionEvaluate evaluates script execution units for raw transaction
-// CBOR without submitting the transaction.
+// CBOR without submitting the transaction, resolving inputs from additional
+// before the ledger's UTxO set.
 func (a *NodeAdapter) TransactionEvaluate(
 	ctx context.Context,
 	txCbor []byte,
+	additional []lcommon.Utxo,
 ) (TransactionEvaluationResponse, error) {
 	txType, err := safedecode.TransactionType(txCbor)
 	if err != nil {
@@ -4838,10 +4854,17 @@ func (a *NodeAdapter) TransactionEvaluate(
 			err,
 		)
 	}
+	if err := preAlonzoEvaluationError(txType); err != nil {
+		return nil, err
+	}
 	if a.evaluator == nil {
 		return nil, ErrLedgerUnavailable
 	}
-	_, _, redeemerExUnits, err := a.evaluator.EvaluateTxContext(ctx, tx)
+	_, _, redeemerExUnits, err := a.evaluator.EvaluateTxWithUtxosContext(
+		ctx,
+		tx,
+		additional,
+	)
 	if err != nil {
 		if errors.Is(err, ledger.ErrEvaluationBusy) {
 			return nil, fmt.Errorf("%w: %w", ErrEvaluationOverloaded, err)
@@ -6693,4 +6716,22 @@ func bigIntString(v *big.Int) string {
 		return "0"
 	}
 	return v.String()
+}
+
+// preAlonzoEvaluationError is the refusal for a transaction from an era
+// without scripts to evaluate, or nil from Alonzo on.
+func preAlonzoEvaluationError(txType uint) error {
+	switch txType {
+	case gledger.TxTypeByron:
+		return fmt.Errorf(
+			"%w: Byron transactions carry no scripts",
+			ErrInvalidTransaction,
+		)
+	case gledger.TxTypeShelley, gledger.TxTypeAllegra, gledger.TxTypeMary:
+		// Ogmios decodes from the newest era down, and Mary's format
+		// accepts every Shelley and Allegra transaction, so it names
+		// all three Mary.
+		return &IncompatibleEraError{Era: "Mary"}
+	}
+	return nil
 }
