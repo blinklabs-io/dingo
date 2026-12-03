@@ -9389,14 +9389,13 @@ them sees the sentinel as `ErrAddressSummaryTooLarge`.
 ### `GetUtxoBalanceByAddress`
 
 Reads live-UTxO balances for an address (used by the Blockfrost
-`/addresses/{address}` summary for a bare payment credential; a full address
-needs the exact-address CBOR comparison, so its summary instead reads keyset
-pages of coarse credential candidates through
-`Database.UtxosByAddressWithOrdering`, keeps outputs whose decoded address
-matches, folds them into big-integer sums, and reads
-every candidate; an in-process limit fails with `ErrAddressSummaryTooLarge`).
-Amounts are stored as text, so the store sums them in Go rather than
-with SQL `SUM`, checking for `uint64` overflow.
+`/addresses/{address}` summary for a bare payment credential). A full address
+summary reads live outputs in keyset pages from the rendered-address index
+once its backfill is complete. While the index is incomplete, the summary
+reads coarse credential candidates and compares decoded addresses. Both paths
+fold the matched outputs into big-integer sums and count the rows they read
+against the configured budget. The bare-credential aggregate sums text amounts
+in Go with `uint64` overflow checks.
 
 `models.AddressBalanceLimits` bounds the read: `MaxUtxos` adds a `LIMIT` of one
 row past the limit to the lovelace scan, and `MaxAssets` stops the asset scan
