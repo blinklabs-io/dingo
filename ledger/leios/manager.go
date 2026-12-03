@@ -490,7 +490,12 @@ type validatedAnnouncementRecord struct {
 // until the chain arms the announcement it carries. See
 // ObserveAnnouncementArrival.
 type announcementArrivalRecord struct {
-	slot      uint64
+	slot uint64
+	// streamSeq is the highest header-stream sequence this manager had seen
+	// when the stamp was recorded. Rollbacks and invalidations are delivered
+	// independently of the header stream, so a stamp is swept by an event of
+	// sequence N only if it was recorded before the stream reached N.
+	streamSeq uint64
 	ebHash    lcommon.Blake2b256
 	arrivedAt time.Time
 	seenAt    time.Time
@@ -3822,13 +3827,15 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 	for _, rbHash := range evt.RbHashes {
 		named[rbHash] = struct{}{}
 		delete(m.validatedAnnouncements, rbHash)
-		delete(m.announcementArrivals, rbHash)
 	}
 	// An unconsumed arrival stamp belongs to a header the chain never
 	// armed; one the invalidation names, or above its point, is gone with
-	// it, so a re-admission is timed from its own admission.
+	// it, so a re-admission is timed from its own admission. A stamp
+	// recorded at or after this sequence is a later arrival and stays.
 	for rbHash, stamp := range m.announcementArrivals {
-		if stamp.slot > evt.Point.Slot {
+		_, byHash := named[rbHash]
+		if (evt.Seq == 0 || stamp.streamSeq < evt.Seq) &&
+			(byHash || stamp.slot > evt.Point.Slot) {
 			delete(m.announcementArrivals, rbHash)
 		}
 	}
@@ -4149,7 +4156,8 @@ func (m *VoteManager) ObserveAnnouncementArrival(
 		return
 	}
 	m.announcementArrivals[rbHash] = announcementArrivalRecord{
-		slot: slot, ebHash: ebHash, arrivedAt: arrivedAt, seenAt: now,
+		slot: slot, streamSeq: m.lastHeaderStreamSeq,
+		ebHash: ebHash, arrivedAt: arrivedAt, seenAt: now,
 	}
 }
 
@@ -4429,9 +4437,12 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 	}
 	// Unconsumed arrival stamps above the rollback point belong to headers
 	// the chain never armed (an armed one consumed its stamp), so they go
-	// with the rolled-back range.
+	// with the rolled-back range. The rollback can arrive after the matching
+	// header invalidation and after a replacement header's stamp, so a
+	// sequenced rollback keeps stamps recorded at or after its sequence.
 	for rbHash, stamp := range m.announcementArrivals {
-		if stamp.slot > evt.Point.Slot {
+		if stamp.slot > evt.Point.Slot &&
+			(evt.Seq == 0 || stamp.streamSeq < evt.Seq) {
 			delete(m.announcementArrivals, rbHash)
 		}
 	}

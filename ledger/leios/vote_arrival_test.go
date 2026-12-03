@@ -243,6 +243,41 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 		})
 	}
 
+	// Rollbacks reach the manager independently of the ordered header
+	// stream, so one can arrive after the matching invalidation and after a
+	// replacement header's stamp. That stamp is a later arrival and stays;
+	// a stamp recorded before the invalidation still goes.
+	t.Run("a late rollback keeps a replacement's stamp", func(t *testing.T) {
+		fixture, _, now := newCIP164TimingFixture(t, base, 603)
+		oldRb := lcommon.NewBlake2b256([]byte("late-rollback-old-rb"))
+		newRb := lcommon.NewBlake2b256([]byte("late-rollback-new-rb"))
+		newEb := lcommon.NewBlake2b256([]byte("late-rollback-new-eb"))
+
+		*now = onTime
+		fixture.mgr.ObserveAnnouncementArrival(
+			600, oldRb, lcommon.NewBlake2b256([]byte("late-rollback-old-eb")), onTime,
+		)
+		fixture.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+			Point:  ocommon.Point{Slot: 599},
+			Reason: chain.HeaderInvalidationRollback,
+			Seq:    2,
+		})
+		fixture.mgr.ObserveAnnouncementArrival(600, newRb, newEb, onTime)
+		fixture.mgr.handleRollback(chain.ChainRollbackEvent{
+			Point: ocommon.Point{Slot: 599},
+			Seq:   2,
+		})
+		fixture.mgr.mu.Lock()
+		assert.Len(t, fixture.mgr.announcementArrivals, 1)
+		_, kept := fixture.mgr.announcementArrivals[newRb]
+		fixture.mgr.mu.Unlock()
+		assert.True(t, kept, "the replacement's stamp was swept")
+
+		*now = late
+		armFromChainHeader(fixture, newRb, newEb, 3, late)
+		assert.Empty(t, announcementReadiness(t, fixture, newRb))
+	})
+
 	// localVoteReadiness runs from a copy of the announcement taken before
 	// the lock is released; an earlier arrival stamped in between must be
 	// the one the L_hdr check uses, and a rolled-back record must not gain it.
