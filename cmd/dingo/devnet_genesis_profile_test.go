@@ -436,14 +436,6 @@ func TestLiveIOProfileRejectsUnsupportedValueGeneratorWorkloads(t *testing.T) {
 	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
 	require.ErrorContains(t, err, "workload cannot be executed")
 
-	profile = base()
-	profile.Topology = experiment.IOProfileTopology{
-		Locations: []string{"loopback"}, Kind: "uni-circle",
-		Hosts: 2, PoolHosts: 2, SingularHosts: 2,
-		DensePoolDensity: 1, Pools: 2, SingularPools: 2,
-	}
-	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
-	require.ErrorContains(t, err, "multiple producer targets")
 }
 
 func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {

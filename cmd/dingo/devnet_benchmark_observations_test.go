@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -257,12 +258,16 @@ func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 		BenchmarkWallet:        "benchmark-inputs",
 		DestinationWallet:      "done",
 	}
+	target := liveBenchmarkNode{
+		Name:           "dingo",
+		Implementation: "dingo",
+		Role:           "producer",
+		Port:           5101,
+		Eligible:       true,
+	}
 	script, err := liveGeneratorScript(
-		liveBenchmarkNode{
-			Name:           "dingo",
-			Implementation: "dingo",
-			Port:           5101,
-		},
+		target,
+		[]liveBenchmarkNode{target},
 		"/trial/run",
 		"/trial/cardano",
 		workload.FundingInput,
@@ -280,11 +285,8 @@ func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 		experiment.VerifyValueWorkloadScript(raw, workload),
 	)
 	_, err = liveGeneratorScript(
-		liveBenchmarkNode{
-			Name:           "dingo",
-			Implementation: "dingo",
-			Port:           5101,
-		},
+		target,
+		[]liveBenchmarkNode{target},
 		"/trial/run",
 		"/trial/cardano",
 		workload.FundingInput,
@@ -292,6 +294,81 @@ func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 		workload,
 	)
 	require.ErrorContains(t, err, "cannot cover")
+}
+
+func TestLiveIOGeneratorBindsEveryProducerInWorkbenchOrder(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{Topology: experiment.IOProfileTopology{
+		Hosts: 3,
+	}}
+	target := liveBenchmarkNode{
+		Name: "dingo", ProfileName: "node-0", Implementation: "dingo",
+		Role: "producer", Port: 5101, Eligible: true,
+	}
+	nodes := liveBenchmarkNodes{
+		target,
+		{Name: "dingo-3", ProfileName: "node-2", Implementation: "dingo", Role: "producer", Port: 5103, Eligible: true},
+		{Name: "reference-verifier", Implementation: "reference", Role: "relay", Port: 5104},
+		{Name: "dingo-2", ProfileName: "node-1", Implementation: "dingo", Role: "producer", Port: 5102, Eligible: true},
+	}
+	destinations, err := nodes.generatorDestinations(profile, target)
+	require.NoError(t, err)
+	require.Len(t, destinations, 3)
+	require.Equal(
+		t,
+		[]string{"dingo", "dingo-2", "dingo-3"},
+		[]string{destinations[0].Name, destinations[1].Name, destinations[2].Name},
+	)
+	orderingNodes := liveBenchmarkNodes{target}
+	for i := 10; i > 0; i-- {
+		orderingNodes = append(orderingNodes, liveBenchmarkNode{
+			Name: "dingo-" + strconv.Itoa(i+1), ProfileName: "node-" + strconv.Itoa(i),
+			Implementation: "dingo", Role: "producer", Port: 5101 + i, Eligible: true,
+		})
+	}
+	ordered, err := orderingNodes.generatorDestinations(
+		&experiment.IOProfileResolution{Topology: experiment.IOProfileTopology{Hosts: 11}},
+		target,
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]string{"node-0", "node-1", "node-10", "node-2"},
+		[]string{ordered[0].ProfileName, ordered[1].ProfileName, ordered[2].ProfileName, ordered[3].ProfileName},
+		"Nix attribute order is lexical rather than numeric",
+	)
+
+	workload := experiment.ValueWorkloadEvidence{
+		TransactionsPerSecond: 2.5, TransactionCount: 7,
+		InputsPerTx: 1, OutputsPerTx: 1, FeeLovelace: 1,
+		MinimumUTxOLovelace: 1, TTL: 1, RequiredFundingOutputs: 7,
+		InitialFundingOutputs: 7, FundingWallet: "funds",
+		BenchmarkWallet: "benchmark-inputs", DestinationWallet: "done",
+	}
+	script, err := liveGeneratorScript(
+		target, destinations, "/trial/run", "/trial/cardano", "abc#0",
+		json.Number("100"), workload,
+	)
+	require.NoError(t, err)
+	raw, err := json.Marshal(script)
+	require.NoError(t, err)
+	require.Contains(
+		t,
+		string(raw),
+		`"Benchmark":[[{"addr":"127.0.0.1","port":5101},{"addr":"127.0.0.1","port":5102},{"addr":"127.0.0.1","port":5103}],2.5,7]`,
+		"one Benchmark action retains one total rate/count while listing every producer",
+	)
+
+	duplicate := append(liveBenchmarkNodes(nil), nodes...)
+	duplicate[3].Port = duplicate[0].Port
+	_, err = duplicate.generatorDestinations(profile, target)
+	require.ErrorContains(t, err, "duplicate")
+	missing := *profile
+	missing.Topology.Hosts++
+	_, err = nodes.generatorDestinations(&missing, target)
+	require.ErrorContains(t, err, "cover every producer")
+	_, err = nodes.generatorDestinations(profile, nodes[1])
+	require.ErrorContains(t, err, "node-0 producer")
 }
 
 func TestLiveProducerConfigurationUsesIndependentPools(t *testing.T) {

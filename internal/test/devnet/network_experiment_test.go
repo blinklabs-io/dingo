@@ -195,14 +195,78 @@ func TestNetworkExperimentRequiresResolvedProfileForIOPlutusWorkload(
 	)
 	plan.Workload = "reference"
 	plan.MinimumNewBlocks = 1
+	plan.Nodes[0].Endpoint.Role = "producer"
 	plan.Generator = &experiment.GeneratorPlan{
 		Target: "dingo", Endpoint: "127.0.0.1:5101",
+		Destinations: []experiment.GeneratorDestination{{
+			Target: "dingo", Endpoint: "127.0.0.1:5101",
+		}},
 		PlutusWorkload: &experiment.PlutusWorkloadEvidence{},
 	}
 	require.ErrorContains(
 		t,
 		plan.Validate(),
 		"Plutus workload requires a resolved IO profile",
+	)
+}
+
+func TestIOGeneratorDestinationsCoverEveryMeasuredProducer(t *testing.T) {
+	t.Parallel()
+	plan := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("dingo-2", 5102, true, true),
+		topologyExperimentNode("verifier", 5103, false, false),
+	)
+	plan.Nodes[0].Endpoint.Role = "producer"
+	plan.Nodes[1].Endpoint.Role = "producer"
+	plan.Nodes[0].ProfileName = "node-0"
+	plan.Nodes[1].ProfileName = "node-1"
+	plan.Workload = "reference"
+	plan.MinimumNewBlocks = 1
+	plan.Generator = &experiment.GeneratorPlan{
+		Target: "dingo", Endpoint: "127.0.0.1:5101",
+		Destinations: []experiment.GeneratorDestination{{
+			Target: "dingo", Endpoint: "127.0.0.1:5101", ProfileName: "node-0",
+		}},
+	}
+	plan.IOProfile = &experiment.IOProfileResolution{Topology: experiment.IOProfileTopology{
+		Hosts: 2,
+	}}
+	plan.Generator.Destinations = nil
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"requires explicit generator destinations",
+	)
+	plan.Generator.Destinations = []experiment.GeneratorDestination{{
+		Target: "dingo", Endpoint: "127.0.0.1:5101", ProfileName: "node-0",
+	}}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"producer population",
+	)
+	plan.Generator.Destinations = []experiment.GeneratorDestination{
+		{Target: "dingo-2", Endpoint: "127.0.0.1:5102", ProfileName: "node-0"},
+		{Target: "dingo", Endpoint: "127.0.0.1:5101", ProfileName: "node-1"},
+	}
+	plan.Generator.Target = "dingo-2"
+	plan.Generator.Endpoint = "127.0.0.1:5102"
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"exact eligible node",
+		"lexical labels cannot disguise reversed runtime destinations",
+	)
+	plan.Generator.Destinations = []experiment.GeneratorDestination{
+		{Target: "dingo-2", Endpoint: "127.0.0.1:5102", ProfileName: "node-1"},
+		{Target: "dingo", Endpoint: "127.0.0.1:5101", ProfileName: "node-0"},
+	}
+	require.ErrorContains(
+		t,
+		plan.Validate(),
+		"pinned Workbench profile order",
+		"a reversed declaration remains invalid even when its endpoints match",
 	)
 }
 

@@ -132,6 +132,50 @@ func (n liveBenchmarkNodes) generatorTarget(
 	return target, nil
 }
 
+func (n liveBenchmarkNodes) generatorDestinations(
+	profile *experiment.IOProfileResolution,
+	target liveBenchmarkNode,
+) ([]liveBenchmarkNode, error) {
+	if profile == nil {
+		return []liveBenchmarkNode{target}, nil
+	}
+	if target.ProfileName != "node-0" || target.Role != "producer" {
+		return nil, errors.New(
+			"IO profile generator target must be its node-0 producer",
+		)
+	}
+	destinations := make([]liveBenchmarkNode, 0, profile.Topology.Hosts)
+	names := make(map[string]bool)
+	profiles := make(map[string]bool)
+	ports := make(map[int]bool)
+	for _, node := range n {
+		if node.ProfileName == "" {
+			continue
+		}
+		if !node.Eligible || node.Role != "producer" || node.Port <= 0 ||
+			names[node.Name] || profiles[node.ProfileName] || ports[node.Port] {
+			return nil, errors.New(
+				"IO profile generator destinations are missing, duplicate, or ambiguous",
+			)
+		}
+		names[node.Name] = true
+		profiles[node.ProfileName] = true
+		ports[node.Port] = true
+		destinations = append(destinations, node)
+	}
+	if uint64(len(destinations)) != profile.Topology.Hosts {
+		return nil, errors.New(
+			"IO profile generator destinations do not cover every producer",
+		)
+	}
+	// Workbench constructs targetNodes as a Nix attribute set. Its values are
+	// emitted in attribute-name order, so retain that exact deterministic order.
+	slices.SortFunc(destinations, func(a, b liveBenchmarkNode) int {
+		return strings.Compare(a.ProfileName, b.ProfileName)
+	})
+	return destinations, nil
+}
+
 func (n liveBenchmarkNodes) eligibleNames() []string {
 	names := make([]string, 0, len(n))
 	for _, node := range n {
@@ -665,6 +709,10 @@ func prepareLiveDevnet(
 	if err != nil {
 		return trial, err
 	}
+	destinations, err := nodes.generatorDestinations(p.IOProfile, target)
+	if err != nil {
+		return trial, err
+	}
 	valueWorkload, expectedOutcomes, err := p.valueWorkloadParameters(
 		nodes.eligibleNames(),
 	)
@@ -955,6 +1003,7 @@ func prepareLiveDevnet(
 	valueWorkload.DestinationWallet = "done"
 	script, err := liveGeneratorScript(
 		target,
+		destinations,
 		artifact,
 		cardanoDir,
 		input,
@@ -1042,9 +1091,20 @@ func prepareLiveDevnet(
 		IOProfile:                 p.IOProfile,
 		IOAnalysis:                p.IOAnalysis,
 		Generator: &experiment.GeneratorPlan{
-			Process:        generator,
-			Target:         target.Name,
-			Endpoint:       "127.0.0.1:" + strconv.Itoa(target.Port),
+			Process:  generator,
+			Target:   target.Name,
+			Endpoint: "127.0.0.1:" + strconv.Itoa(target.Port),
+			Destinations: func() []experiment.GeneratorDestination {
+				result := make([]experiment.GeneratorDestination, len(destinations))
+				for i, destination := range destinations {
+					result[i] = experiment.GeneratorDestination{
+						Target:      destination.Name,
+						Endpoint:    "127.0.0.1:" + strconv.Itoa(destination.Port),
+						ProfileName: destination.ProfileName,
+					}
+				}
+				return result
+			}(),
 			DeclaredOffers: p.TransactionCount,
 			MinimumPulls:   p.TransactionCount,
 			ValueWorkload:  &valueWorkload,
@@ -1084,8 +1144,9 @@ func prepareLiveDevnet(
 			nodeProcess.Environment = append(nodeProcess.Environment, "GHCRTS=")
 		}
 		experimentNode := devnet.ExperimentNode{
-			Process: nodeProcess,
-			Mode:    "managed",
+			Process:     nodeProcess,
+			ProfileName: node.ProfileName,
+			Mode:        "managed",
 			Endpoint: devnet.NodeEndpoint{
 				Name: node.Name, Address: "127.0.0.1:" + strconv.Itoa(node.Port),
 				Role: node.Role, IsDingo: node.Implementation == "dingo",
@@ -1136,12 +1197,32 @@ func prepareLiveDevnet(
 
 func liveGeneratorScript(
 	target liveBenchmarkNode,
+	destinations []liveBenchmarkNode,
 	artifact string,
 	cardanoDir string,
 	input string,
 	lovelace json.Number,
 	workload experiment.ValueWorkloadEvidence,
 ) ([]any, error) {
+	if len(destinations) == 0 {
+		return nil, errors.New("live generator lacks producer destinations")
+	}
+	benchmarkDestinations := make([]map[string]any, len(destinations))
+	names := make(map[string]bool, len(destinations))
+	ports := make(map[int]bool, len(destinations))
+	for i, destination := range destinations {
+		if destination.Name == "" || !destination.Eligible ||
+			destination.Port <= 0 || names[destination.Name] || ports[destination.Port] {
+			return nil, errors.New(
+				"live generator destinations are missing, duplicate, or ambiguous",
+			)
+		}
+		names[destination.Name] = true
+		ports[destination.Port] = true
+		benchmarkDestinations[i] = map[string]any{
+			"addr": "127.0.0.1", "port": destination.Port,
+		}
+	}
 	minimumInput, err := experiment.ValueWorkloadMinimumInput(
 		workload.InputsPerTx,
 		workload.OutputsPerTx,
@@ -1258,12 +1339,7 @@ func liveGeneratorScript(
 				"Conway",
 				map[string]any{
 					"Benchmark": []any{
-						[]map[string]any{
-							{
-								"addr": "127.0.0.1",
-								"port": target.Port,
-							},
-						},
+						benchmarkDestinations,
 						workload.TransactionsPerSecond,
 						workload.TransactionCount,
 					},
@@ -1849,11 +1925,6 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 	if profile.Plutus != nil {
 		return p, errors.New(
 			"IO Plutus profile is unsupported by the live value generator",
-		)
-	}
-	if profile.Topology.Hosts > 1 {
-		return p, errors.New(
-			"IO profile has multiple producer targets; the live value generator requires exactly one",
 		)
 	}
 	generator := profile.Generator

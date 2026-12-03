@@ -75,8 +75,33 @@ func TestWorkloadEndpointsMustIdentifyTheirDeclaredNode(t *testing.T) {
 			},
 		})
 	}
-	require.NoError(t, p.Validate())
-	p.IOProfile = &experiment.IOProfileResolution{SourceRevision: "main"}
+	p.Nodes[0].Endpoint.Role = "producer"
+	require.NoError(
+		t,
+		p.Validate(),
+		"non-IO plans retain the target/endpoint singleton contract",
+	)
+	p.Generator.Destinations = []experiment.GeneratorDestination{{
+		Target: "dingo", Endpoint: "127.0.0.1:5101",
+	}}
+	p.Generator.Destinations = append(
+		p.Generator.Destinations,
+		p.Generator.Destinations[0],
+	)
+	require.ErrorContains(t, p.Validate(), "duplicate")
+	p.Generator.Destinations = p.Generator.Destinations[:1]
+	p.Generator.Destinations[0] = experiment.GeneratorDestination{
+		Target: "reference", Endpoint: "127.0.0.1:5102",
+	}
+	require.ErrorContains(t, p.Validate(), "not one of its exact destinations")
+	p.Generator.Destinations[0] = experiment.GeneratorDestination{
+		Target: "dingo", Endpoint: "127.0.0.1:5101", ProfileName: "node-0",
+	}
+	p.Nodes[0].ProfileName = "node-0"
+	p.IOProfile = &experiment.IOProfileResolution{
+		SourceRevision: "main",
+		Topology:       experiment.IOProfileTopology{Hosts: 1},
+	}
 	require.ErrorContains(t, p.Validate(), "unknown or unpinned IO profile")
 	p.IOProfile = nil
 	attached := p

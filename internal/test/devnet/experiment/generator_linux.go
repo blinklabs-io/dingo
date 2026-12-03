@@ -42,11 +42,20 @@ type GeneratorPlan struct {
 	Process             ProcessSpec             `json:"process"`
 	Target              string                  `json:"target"`
 	Endpoint            string                  `json:"endpoint"`
+	Destinations        []GeneratorDestination  `json:"destinations"`
 	DeclaredOffers      uint64                  `json:"declared_offers"`
 	MinimumPulls        uint64                  `json:"minimum_pulls"`
 	ExpectedUnavailable uint64                  `json:"expected_unavailable"`
 	ValueWorkload       *ValueWorkloadEvidence  `json:"value_workload,omitempty"`
 	PlutusWorkload      *PlutusWorkloadEvidence `json:"plutus_workload,omitempty"`
+}
+
+// GeneratorDestination binds one measured-node identity and optional pinned
+// profile identity to an exact NtN endpoint in the Benchmark action.
+type GeneratorDestination struct {
+	Target      string `json:"target"`
+	Endpoint    string `json:"endpoint"`
+	ProfileName string `json:"profile_name,omitempty"`
 }
 
 // PlutusWorkloadEvidence binds the selected pinned IO profile and exact
@@ -212,7 +221,19 @@ func StartGenerator(
 	if err != nil {
 		return nil, err
 	}
-	sessions, err := verifyGeneratorScriptTarget(raw, p.Endpoint)
+	primaryDestination := false
+	for _, destination := range p.Destinations {
+		if destination.Target == p.Target && destination.Endpoint == p.Endpoint {
+			primaryDestination = true
+			break
+		}
+	}
+	if !primaryDestination {
+		return nil, errors.New(
+			"reference generator target is not one of its exact destinations",
+		)
+	}
+	sessions, err := verifyGeneratorScriptTargets(raw, p.Destinations)
 	if err != nil {
 		return nil, err
 	}
@@ -681,12 +702,45 @@ func verifyValueWorkloadSubmit(
 	return nil
 }
 
-// verifyGeneratorScriptTarget accepts multiple submission sessions only when
-// they share one endpoint. Detailed events identify the session thread but do
-// not carry the endpoint needed to assign threads across multiple nodes.
-func verifyGeneratorScriptTarget(raw []byte, endpoint string) (uint64, error) {
-	if _, _, err := net.SplitHostPort(endpoint); err != nil {
-		return 0, err
+func verifyGeneratorScriptTargets(
+	raw []byte,
+	destinations []GeneratorDestination,
+) (uint64, error) {
+	if len(destinations) == 0 {
+		return 0, errors.New("generator lacks declared destinations")
+	}
+	expected := make([]string, len(destinations))
+	uniqueTargets := make(map[string]struct{}, len(destinations))
+	uniqueEndpoints := make(map[string]struct{}, len(destinations))
+	profileNames := make([]string, len(destinations))
+	hasProfileNames := false
+	for i, destination := range destinations {
+		if destination.Target == "" {
+			return 0, errors.New("generator has an unnamed destination")
+		}
+		if _, _, err := net.SplitHostPort(destination.Endpoint); err != nil {
+			return 0, err
+		}
+		if _, ok := uniqueTargets[destination.Target]; ok {
+			return 0, errors.New("generator has duplicate destination targets")
+		}
+		if _, ok := uniqueEndpoints[destination.Endpoint]; ok {
+			return 0, errors.New("generator has duplicate destination endpoints")
+		}
+		uniqueTargets[destination.Target] = struct{}{}
+		uniqueEndpoints[destination.Endpoint] = struct{}{}
+		expected[i] = destination.Endpoint
+		profileNames[i] = destination.ProfileName
+		hasProfileNames = hasProfileNames || destination.ProfileName != ""
+	}
+	if hasProfileNames {
+		for i, name := range profileNames {
+			if name == "" || i > 0 && strings.Compare(profileNames[i-1], name) >= 0 {
+				return 0, errors.New(
+					"generator destinations differ from pinned Workbench profile order",
+				)
+			}
+		}
 	}
 	var commands []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &commands); err != nil {
@@ -751,16 +805,14 @@ func verifyGeneratorScriptTarget(raw []byte, endpoint string) (uint64, error) {
 	}
 	unique := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
+		if _, ok := unique[target]; ok {
+			return 0, errors.New("generator Benchmark has duplicate target endpoints")
+		}
 		unique[target] = struct{}{}
 	}
-	if len(unique) != 1 {
+	if !slices.Equal(targets, expected) {
 		return 0, errors.New(
-			"generator detailed events cannot bind submission threads to multiple destinations",
-		)
-	}
-	if targets[0] != endpoint {
-		return 0, errors.New(
-			"generator script destination differs from its declared target",
+			"generator script destinations differ from their declared targets",
 		)
 	}
 	return uint64(len(targets)), nil

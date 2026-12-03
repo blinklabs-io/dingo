@@ -110,10 +110,13 @@ func decodedPlutusBudgetFixture(t *testing.T) PlutusBudgetSummary {
 
 func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 	t.Parallel()
+	destinations := []GeneratorDestination{{
+		Target: "node-0", Endpoint: "127.0.0.1:5101",
+	}}
 	raw := []byte(
 		`[{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"WaitBenchmark":[]}]`,
 	)
-	sessions, err := verifyGeneratorScriptTarget(raw, "127.0.0.1:5101")
+	sessions, err := verifyGeneratorScriptTargets(raw, destinations)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, sessions)
 	missingAddress := strings.Replace(
@@ -122,12 +125,14 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 		`"addr":""`,
 		1,
 	)
-	_, err = verifyGeneratorScriptTarget(
+	_, err = verifyGeneratorScriptTargets(
 		[]byte(missingAddress),
-		"127.0.0.1:5101",
+		destinations,
 	)
 	require.ErrorContains(t, err, "invalid")
-	_, err = verifyGeneratorScriptTarget(raw, "127.0.0.1:5102")
+	_, err = verifyGeneratorScriptTargets(raw, []GeneratorDestination{{
+		Target: "node-1", Endpoint: "127.0.0.1:5102",
+	}})
 	require.ErrorContains(t, err, "destination")
 	multiple := strings.Replace(
 		string(raw),
@@ -135,32 +140,55 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 		`"port":5101},{"addr":"127.0.0.1","port":5102}`,
 		1,
 	)
-	_, err = verifyGeneratorScriptTarget(
+	multipleDestinations := []GeneratorDestination{
+		{Target: "node-0", Endpoint: "127.0.0.1:5101"},
+		{Target: "node-1", Endpoint: "127.0.0.1:5102"},
+	}
+	sessions, err = verifyGeneratorScriptTargets(
 		[]byte(multiple),
-		"127.0.0.1:5101",
+		multipleDestinations,
 	)
-	require.ErrorContains(t, err, "multiple destinations")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, sessions)
+	reversed := strings.Replace(
+		multiple,
+		`{"addr":"127.0.0.1","port":5101},{"addr":"127.0.0.1","port":5102}`,
+		`{"addr":"127.0.0.1","port":5102},{"addr":"127.0.0.1","port":5101}`,
+		1,
+	)
+	_, err = verifyGeneratorScriptTargets(
+		[]byte(reversed),
+		[]GeneratorDestination{
+			{Target: "node-1", Endpoint: "127.0.0.1:5102", ProfileName: "node-1"},
+			{Target: "node-0", Endpoint: "127.0.0.1:5101", ProfileName: "node-0"},
+		},
+	)
+	require.ErrorContains(t, err, "pinned Workbench profile order")
+	_, err = verifyGeneratorScriptTargets(
+		[]byte(multiple),
+		[]GeneratorDestination{multipleDestinations[1], multipleDestinations[0]},
+	)
+	require.ErrorContains(t, err, "destinations differ")
 	duplicate := strings.Replace(
 		string(raw),
 		`"port":5101}`,
 		`"port":5101},{"addr":"127.0.0.1","port":5101}`,
 		1,
 	)
-	sessions, err = verifyGeneratorScriptTarget(
+	sessions, err = verifyGeneratorScriptTargets(
 		[]byte(duplicate),
-		"127.0.0.1:5101",
+		destinations,
 	)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, sessions)
-	_, err = verifyGeneratorScriptTarget(
+	require.ErrorContains(t, err, "duplicate")
+	_, err = verifyGeneratorScriptTargets(
 		[]byte(`[{"WaitBenchmark":[]}]`),
-		"127.0.0.1:5101",
+		destinations,
 	)
 	require.ErrorContains(t, err, "no verified")
 	twice := []byte(
 		`[{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],1,1]}, {}, {}]},{"WaitBenchmark":[]}]`,
 	)
-	_, err = verifyGeneratorScriptTarget(twice, "127.0.0.1:5101")
+	_, err = verifyGeneratorScriptTargets(twice, destinations)
 	require.ErrorContains(t, err, "multiple Benchmark submissions")
 }
 

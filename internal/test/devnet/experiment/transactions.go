@@ -78,8 +78,9 @@ type BodyTransaction struct {
 // CohortOffer identifies the actual ingress announcement for a workload ID.
 // Other nodes may adopt that ID after relay propagation without a direct offer.
 type CohortOffer struct {
-	Target string        `json:"target"`
-	Offer  OfferIdentity `json:"offer"`
+	Target     string        `json:"target,omitempty"`
+	Candidates []string      `json:"candidates,omitempty"`
+	Offer      OfferIdentity `json:"offer"`
 }
 
 type TransactionOutcome struct {
@@ -251,6 +252,35 @@ func (a *TransactionAccounting) Offer(node string, offer OfferIdentity) error {
 	return nil
 }
 
+// CandidateOffer retains a generator announcement whose detailed trace names
+// its submission thread but not that thread's destination. The exact candidate
+// set is the independently verified Benchmark destination list; no node gets a
+// fabricated direct offer or pull.
+func (a *TransactionAccounting) CandidateOffer(
+	targets []string,
+	offer OfferIdentity,
+) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(targets) < 2 || offer.Source == "" || offer.RecordID == "" ||
+		offer.At.IsZero() || !fullHash(offer.Hash) {
+		return errors.New("candidate offer lacks an authoritative identity")
+	}
+	seen := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		if target == "" || seen[target] {
+			return errors.New("candidate offer has missing or duplicate targets")
+		}
+		seen[target] = true
+	}
+	a.node(targets[0])
+	a.cohort[offer.Hash] = append(a.cohort[offer.Hash], CohortOffer{
+		Candidates: slices.Clone(targets),
+		Offer:      offer,
+	})
+	return nil
+}
+
 // Pull records an actual body request, independently of body return/admission.
 func (a *TransactionAccounting) Pull(node, hash string) error {
 	a.mu.Lock()
@@ -373,6 +403,7 @@ func (a *TransactionAccounting) Outcomes(
 			}
 		}
 		for i, entry := range row.Cohort {
+			row.Cohort[i].Candidates = slices.Clone(entry.Candidates)
 			if entry.Offer.Era != nil {
 				era := *entry.Offer.Era
 				row.Cohort[i].Offer.Era = &era

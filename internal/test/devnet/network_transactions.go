@@ -206,13 +206,27 @@ func (t *trialTransactions) peer(
 
 func (t *trialTransactions) generator(e experiment.GeneratorEvent) error {
 	p := t.plan.Generator
+	targets := make([]string, len(p.Destinations))
+	for i, destination := range p.Destinations {
+		targets[i] = destination.Target
+	}
 	for i, hash := range e.IDs {
 		switch e.Kind {
 		case "SubmissionClientReplyTxIds":
-			if err := t.state.Offer(p.Target, experiment.OfferIdentity{Source: fmt.Sprintf("%s/%d/%s", p.Process.Name, p.Process.Generation, e.Thread), RecordID: fmt.Sprintf("frame:%d", e.Frame.Offset), Index: uint64(i), Hash: hash, At: e.At}); err != nil {
+			offer := experiment.OfferIdentity{Source: fmt.Sprintf("%s/%d/%s", p.Process.Name, p.Process.Generation, e.Thread), RecordID: fmt.Sprintf("frame:%d", e.Frame.Offset), Index: uint64(i), Hash: hash, At: e.At}
+			if len(targets) > 1 {
+				if err := t.state.CandidateOffer(targets, offer); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := t.state.Offer(p.Target, offer); err != nil {
 				return err
 			}
 		case "TraceBenchTxSubServReq":
+			if len(targets) > 1 {
+				continue
+			}
 			if err := t.state.Pull(p.Target, hash); err != nil {
 				return err
 			}

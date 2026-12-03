@@ -39,6 +39,7 @@ import (
 // ExperimentNode declares eligibility independently of the collector clients.
 type ExperimentNode struct {
 	Process                  experiment.ProcessSpec               `json:"process"`
+	ProfileName              string                               `json:"profile_name,omitempty"`
 	Mode                     string                               `json:"mode"`
 	PID                      int                                  `json:"pid,omitempty"`
 	Endpoint                 NodeEndpoint                         `json:"endpoint"`
@@ -313,12 +314,82 @@ func (p NetworkExperiment) Validate() error {
 				"reference workload requires a declared target and generator",
 			)
 		}
+		destinations := p.Generator.Destinations
+		if len(destinations) == 0 {
+			if p.IOProfile != nil {
+				return errors.New(
+					"IO reference workload requires explicit generator destinations",
+				)
+			}
+			destinations = []experiment.GeneratorDestination{{
+				Target: p.Generator.Target, Endpoint: p.Generator.Endpoint,
+			}}
+		}
 		for _, n := range p.Nodes {
 			if n.Process.Name == p.Generator.Target &&
 				p.Generator.Endpoint != n.Endpoint.Address {
 				return errors.New(
 					"generator endpoint differs from its declared node",
 				)
+			}
+		}
+		destinationTargets := make(map[string]bool, len(destinations))
+		destinationEndpoints := make(map[string]bool, len(destinations))
+		primaryDestination := false
+		for _, destination := range destinations {
+			if destinationTargets[destination.Target] ||
+				destinationEndpoints[destination.Endpoint] {
+				return errors.New("generator has duplicate or ambiguous destinations")
+			}
+			destinationTargets[destination.Target] = true
+			destinationEndpoints[destination.Endpoint] = true
+			if destination.Target == p.Generator.Target &&
+				destination.Endpoint == p.Generator.Endpoint {
+				primaryDestination = true
+			}
+			matched := false
+			for _, n := range p.Nodes {
+				if n.Process.Name == destination.Target &&
+					n.Endpoint.Address == destination.Endpoint &&
+					n.Eligible &&
+					(p.IOProfile == nil || n.Endpoint.Role == "producer" &&
+						n.ProfileName == destination.ProfileName) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return errors.New("generator destination is not an exact eligible node")
+			}
+		}
+		if !primaryDestination {
+			return errors.New("generator target is not one of its exact destinations")
+		}
+		if p.IOProfile != nil {
+			if uint64(len(destinations)) != p.IOProfile.Topology.Hosts {
+				return errors.New(
+					"IO generator destinations differ from the profile producer population",
+				)
+			}
+			expectedProfileNames := make([]string, len(destinations))
+			for i := range expectedProfileNames {
+				expectedProfileNames[i] = fmt.Sprintf("node-%d", i)
+			}
+			slices.Sort(expectedProfileNames)
+			for i, destination := range destinations {
+				if destination.ProfileName != expectedProfileNames[i] {
+					return errors.New(
+						"IO generator destinations differ from pinned Workbench profile order",
+					)
+				}
+			}
+			for _, n := range p.Nodes {
+				if n.Eligible && n.Endpoint.Role == "producer" &&
+					!destinationTargets[n.Process.Name] {
+					return errors.New(
+						"IO generator destinations do not cover every measured producer",
+					)
+				}
 			}
 		}
 	default:
@@ -972,10 +1043,17 @@ func RunNetworkExperiment(
 	}
 	end := start.Add(time.Duration(p.MeasurementNS))
 	if p.Generator != nil {
+		generatorPlan := *p.Generator
+		// Validate has already rejected this omission for IO profiles.
+		if len(generatorPlan.Destinations) == 0 {
+			generatorPlan.Destinations = []experiment.GeneratorDestination{{
+				Target: generatorPlan.Target, Endpoint: generatorPlan.Endpoint,
+			}}
+		}
 		offers, cancel := context.WithDeadline(ctx, end)
 		generator, err = experiment.StartGenerator(
 			offers,
-			*p.Generator,
+			generatorPlan,
 			p.ArtifactDirectory,
 			j,
 			transactions.generator,

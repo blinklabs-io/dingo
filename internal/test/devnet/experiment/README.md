@@ -28,10 +28,13 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   outside the measured propagation topology. Omission preserves the mixed
   Dingo and reference topology selected by `producer`.
 - Positive `workers`: the Dingo `GOMAXPROCS` and reference RTS capability count.
-- `generator_target`: the exact measured node name (`dingo`, `dingo-2`, ... or
-  `reference`, `reference-2`, ...); positive `transaction_count` and
+- `generator_target`: the exact measured node used for local protocol queries
+  and funding submission (`dingo`, `dingo-2`, ... or `reference`,
+  `reference-2`, ...); positive `transaction_count` and
   `transactions_per_second` declare the actual NtN workload. An independent
-  verifier cannot be a generator target.
+  verifier cannot be a generator target. For a resolved IO profile this must
+  be its `node-0` producer; benchmark submission targets every producer in the
+  pinned Workbench target order and excludes verifier processes.
 - Optional `transaction_fee_lovelace`: the exact fee passed to the generator;
   omission preserves 2000000 lovelace, while explicit zero stays zero.
 - Positive `minimum_utxo_lovelace`: the compiler input used to value every
@@ -135,10 +138,15 @@ input/output counts, fee and padding together with the pinned service's minimum
 UTxO and generator TTL. Duplicate live-plan values must agree with the profile.
 Profiles that select a Plutus workload are rejected because the live value
 generator does not compile their script, redeemer, collateral and execution
-budget path. Profiles with multiple producer targets are also rejected because
-the live value generator accepts one endpoint, while the pinned workbench sends
-the workload to every producer.
-Profiles with slot- or block-triggered node shutdown are rejected because the
+budget path.
+The live value generator reproduces Workbench's complete producer destination
+list. The pinned generator shares one rate throttle and transaction stream
+across those destinations, so the resolved TPS and transaction count remain
+cluster totals rather than being multiplied per producer. Its detailed events
+identify a session thread but not that thread's endpoint, so multi-producer
+outcomes retain the exact destination candidate set without inventing direct
+per-node offers or pulls. Profiles with slot-
+or block-triggered node shutdown are rejected because the
 live controller does not yet implement those reference-node exit conditions.
 
 The reference CLI generates a new network from the embedded Shelley timing
@@ -161,7 +169,9 @@ Missing, extra or cross-population credentials stop the trial.
 The actual Haskell transaction generator imports the generated faucet UTxO,
 prepares an independent input population and spends it into a separate
 destination wallet using the upstream `Take`/`Cycle`/`NtoM` script operations,
-submitting the declared count and rate through NtN to the selected target.
+submitting the declared cluster-total count and rate through NtN to the ordered
+producer destinations. The primary target remains the node used for local
+protocol queries and funding submission.
 `experiment.json` retains the resolved
 count, rate, input/output counts, fee, minimum UTxO value, padding, TTL,
 cooldown, concrete funding input and value, required and generated funding
@@ -213,13 +223,16 @@ propagation denominators.
 
 `workload` explicitly selects `idle`, `reference` or `corpus`. Reference work
 uses the real generator executable and records its actual announced IDs, pulls,
-worker summaries and exit. Its `endpoint` must match the declared target node
-and the unique Benchmark submission destination in the checksummed generator
-script. The script may open multiple sessions to that node; the runner requires
-the observed thread and summary populations to match that exact session count.
-The upstream detailed events do not identify each session's remote endpoint, so
-a script naming multiple unique destinations is rejected instead of attributing
-their offers or pulls to the wrong node. Pulls require announcements on the same
+worker summaries and exit. Its primary `target` and `endpoint` identify the
+measured node used for local protocol queries and funding submission. Non-IO
+plans that omit `destinations` retain that endpoint as their sole Benchmark
+destination. IO plans explicitly bind the complete producer list by target,
+endpoint and profile identity in pinned Workbench order; the checksummed script
+must contain the same ordered endpoint list. The runner requires the observed
+thread and summary populations to match that destination count. Upstream
+detailed events identify a session thread but not its remote endpoint, so a
+multi-producer announcement retains the exact producer candidate set without
+inventing per-node offers or pulls. Pulls require announcements on the same
 submission session. Corpus work uses a
 separately built `ouroboros-mock` executable and a checksummed manifest. The runner does not link that executable's
 evaluator or corpus implementation into Dingo. Declare the actual terminal full

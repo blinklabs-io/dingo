@@ -263,6 +263,47 @@ func TestOfferedCohortTracksRelayAdoptionWithoutInventingDirectTraffic(
 	)
 }
 
+func TestCandidateOfferPreservesExactTargetsWithoutInventingNodeIngress(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	offer := OfferIdentity{
+		Source: "generator/1/worker", RecordID: "frame:1", Hash: hash(100),
+		At: time.Now(),
+	}
+	var accounting TransactionAccounting
+	require.NoError(
+		t,
+		accounting.CandidateOffer([]string{"node-0", "node-1"}, offer),
+	)
+	for i := 1; i <= 2; i++ {
+		header := HeaderFact{
+			Hash: hash(i), Parent: hash(i - 1), Slot: uint64(i), Number: uint64(i),
+		}
+		require.NoError(t, accounting.Header("observer", header))
+		var body []BodyTransaction
+		if i == 1 {
+			body = []BodyTransaction{{Hash: hash(100), DeclaredValid: true}}
+		}
+		require.NoError(t, accounting.Body("observer", header.Hash, body))
+	}
+	rows, err := accounting.Outcomes("observer", hash(1), hash(2), 1)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]CohortOffer{{Candidates: []string{"node-0", "node-1"}, Offer: offer}},
+		rows[0].Cohort,
+	)
+	require.Empty(t, rows[0].Offers)
+	require.Zero(t, rows[0].Pulls)
+	require.ErrorContains(
+		t,
+		accounting.CandidateOffer([]string{"node-0", "node-0"}, offer),
+		"duplicate",
+	)
+}
+
 func TestCorpusTargetCannotPassAtAnEarlierOrOrphanedPoint(t *testing.T) {
 	t.Parallel()
 	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
