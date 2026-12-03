@@ -964,3 +964,41 @@ func TestOptimizePlannerStatsCatchUpRescalesStaleRowCounts(t *testing.T) {
 		require.NotContains(t, plan, "SCAN", "%s: %s", name, plan)
 	}
 }
+
+// A catch-up pass commits the rescaled counts before it reloads them. When the
+// reload fails the counts already match the tables, so the next pass must
+// still load them rather than find nothing to change.
+func TestOptimizePlannerStatsCatchUpRetriesAFailedReload(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertTransactions(t, store.writeDB, 3)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertTransactions(t, store.writeDB, 50_000)
+	require.Contains(t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"fixture must show the stale-statistics scan")
+
+	// The state a pass leaves when its reload fails after the commit.
+	sizes, err := store.sqliteTableSizes(ctx)
+	require.NoError(t, err)
+	conn, err := store.writeDB.Conn(ctx)
+	require.NoError(t, err)
+	changed, _, err := sqliteRescaleStat1(ctx, conn, sizes)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, conn.Close())
+	store.plannerStatsMu.Lock()
+	store.plannerStatsReloadDue = true
+	store.plannerStatsMu.Unlock()
+	require.Contains(t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"the writer's connection must not have loaded the committed counts")
+
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.False(t, result.Skipped)
+	require.True(t, result.Changed)
+	plan := identityLookupPlan(t, store.writeDB)
+	require.Contains(t, plan, "idx_transaction_hash", plan)
+	require.NotContains(t, plan, "SCAN", plan)
+}

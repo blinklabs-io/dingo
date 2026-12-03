@@ -289,6 +289,10 @@ type Store struct {
 	// pass, full or catch-up, recorded statistics for it. Guarded by
 	// plannerStatsMu.
 	plannerStatsScaledSizes map[string]int64
+	// plannerStatsReloadDue is set once a catch-up pass has committed
+	// rescaled statistics and cleared once every connection has loaded them.
+	// Guarded by plannerStatsMu.
+	plannerStatsReloadDue bool
 
 	closeOnce sync.Once
 	closeDone chan struct{}

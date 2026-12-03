@@ -379,7 +379,7 @@ func (s *Store) rescalePlannerStats(
 	sizes map[string]int64,
 ) (types.PlannerStatsResult, error) {
 	result := types.PlannerStatsResult{Supported: true}
-	if s.plannerStatsScaledSizes != nil &&
+	if !s.plannerStatsReloadDue && s.plannerStatsScaledSizes != nil &&
 		!plannerStatsGrown(s.plannerStatsScaledSizes, sizes) {
 		result.Skipped = true
 		s.plannerStats.observe(trigger, "skipped", time.Since(started))
@@ -390,6 +390,13 @@ func (s *Store) rescalePlannerStats(
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
 	changed, rows, err := sqliteRescaleStat1(ctx, conn, sizes)
+	// The rescale commits before the reload, so a failed reload leaves
+	// sqlite_stat1 already matching sizes: the next pass would find nothing
+	// to change and never load it. The reload stays due until it succeeds.
+	if err == nil && changed {
+		s.plannerStatsReloadDue = true
+	}
+	changed = s.plannerStatsReloadDue
 	if err == nil && changed {
 		err = reloadStatistics(ctx, conn)
 	}
@@ -407,6 +414,7 @@ func (s *Store) rescalePlannerStats(
 			return s.plannerStatsFailed(trigger, started, result, err)
 		}
 		s.reprepareHotStatements(ctx)
+		s.plannerStatsReloadDue = false
 	}
 	result.Duration = time.Since(started)
 	outcome := "unchanged"
