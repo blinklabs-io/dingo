@@ -80,6 +80,23 @@ func TestNetworkExperimentAcceptsDeclaredMeasuredTopologies(t *testing.T) {
 	}
 }
 
+func TestNetworkExperimentRejectsChainSyncBeforeGenericNodeErrors(t *testing.T) {
+	t.Parallel()
+	plan := topologyExperiment(
+		topologyExperimentNode("fetcher", 5101, true, true),
+		topologyExperimentNode("server", 5102, false, false),
+	)
+	plan.IOProfile = &experiment.IOProfileResolution{Scenario: "chainsync"}
+	plan.Nodes[0].Endpoint.Role = "fetcher"
+	plan.Nodes[0].StatePolicy = "prepared"
+	require.EqualError(
+		t,
+		plan.Validate(),
+		"IO ChainSync execution is unavailable: "+
+			experiment.IOProfileChainSyncExecutionBlocker,
+	)
+}
+
 func TestNetworkExperimentValidatesSelectedChainTermination(t *testing.T) {
 	t.Parallel()
 	target := uint64(12)

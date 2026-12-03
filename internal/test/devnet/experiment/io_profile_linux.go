@@ -961,9 +961,62 @@ type IOProfileTopology struct {
 	WithChainDBServer bool     `json:"with_chaindb_server"`
 }
 
+const (
+	IOProfileChainSyncRoleChainDBServer = "chaindb_server"
+	IOProfileChainSyncRoleExplorer      = "explorer"
+
+	// IOProfileChainSyncExecutionBlocker names the inputs that still prevent
+	// the pinned reference scenario from becoming an executable Dingo trial.
+	// The resolved coordinates below describe cardano-node Workbench state;
+	// they are not a portable state artifact or a Dingo database format.
+	IOProfileChainSyncExecutionBlocker = "immutable file manifests, full starting and terminal points, prepared-state lifecycle, and Dingo import binding are not represented"
+)
+
+// IOProfileChainSyncRole retains one semantic role's cardano-node Workbench
+// ChainDB coordinates. LedgerSnapshotSlot is a reference-node startup restore
+// point, not a ChainSync intersection or a Dingo ledger-state artifact.
+type IOProfileChainSyncRole struct {
+	Role               string `json:"role"`
+	MainnetChunk       uint64 `json:"mainnet_chunk"`
+	LedgerSnapshotSlot uint64 `json:"ledger_snapshot_slot"`
+}
+
+// IOProfileChainSyncReference retains the resolved reference scenario shape.
+// It deliberately carries no byte manifest, full point, native state format or
+// execution claim; those inputs remain a missing resolution contract.
+type IOProfileChainSyncReference struct {
+	Preset               string                 `json:"preset"`
+	ChainDBServer        IOProfileChainSyncRole `json:"chaindb_server"`
+	Explorer             IOProfileChainSyncRole `json:"explorer"`
+	ShutdownOnSlotSynced uint64                 `json:"shutdown_on_slot_synced"`
+}
+
+func (r IOProfileChainSyncReference) validate() error {
+	if r.Preset != "mainnet" ||
+		r.ChainDBServer.Role != IOProfileChainSyncRoleChainDBServer ||
+		r.Explorer.Role != IOProfileChainSyncRoleExplorer ||
+		r.ShutdownOnSlotSynced == 0 ||
+		r.ChainDBServer.LedgerSnapshotSlot != r.ShutdownOnSlotSynced ||
+		r.Explorer.MainnetChunk > r.ChainDBServer.MainnetChunk ||
+		r.Explorer.LedgerSnapshotSlot > r.ChainDBServer.LedgerSnapshotSlot {
+		return errors.New("IO ChainSync reference shape is inconsistent")
+	}
+	return nil
+}
+
+func (r IOProfileChainSyncReference) equal(
+	other *IOProfileChainSyncReference,
+) bool {
+	return other != nil && r == *other
+}
+
 // Validate rejects composition values that cannot describe the pinned node
 // specification rules.
 func (t IOProfileTopology) Validate() error {
+	return t.validateForScenario("fixed-loaded")
+}
+
+func (t IOProfileTopology) validateForScenario(scenario string) error {
 	if len(t.Locations) == 0 {
 		return errors.New("IO profile topology lacks locations")
 	}
@@ -974,6 +1027,19 @@ func (t IOProfileTopology) Validate() error {
 	case "line", "uni-circle", "torus", "torus-dense":
 	default:
 		return errors.New("IO profile topology has an unknown network shape")
+	}
+	if scenario == "chainsync" {
+		if !slices.Equal(t.Locations, []string{"loopback"}) ||
+			t.Kind != "uni-circle" || t.Hosts != 0 || t.BFTHosts != 0 ||
+			t.PoolHosts != 0 || t.SingularHosts != 0 || t.DenseHosts != 0 ||
+			t.DensePoolDensity != 1 || t.Pools != 0 || t.SingularPools != 0 ||
+			t.DensePools != 0 || t.WithProxy || !t.WithExplorer ||
+			!t.WithChainDBServer {
+			return errors.New(
+				"IO ChainSync topology must be the exact loopback server/explorer shape",
+			)
+		}
+		return nil
 	}
 	extraHosts := uint64(0)
 	if t.WithProxy {
@@ -1035,6 +1101,7 @@ type IOProfileResolution struct {
 	MeasurementNS      int64                            `json:"measurement_ns"`
 	Genesis            IOProfileGenesis                 `json:"genesis"`
 	Topology           IOProfileTopology                `json:"topology"`
+	ChainSync          *IOProfileChainSyncReference     `json:"chainsync,omitempty"`
 	Lifecycle          IOProfileLifecycle               `json:"lifecycle"`
 	Generator          IOProfileGenerator               `json:"generator"`
 	Plutus             *IOProfilePlutus                 `json:"plutus,omitempty"`
@@ -1068,6 +1135,20 @@ func (p IOProfileResolution) Validate(
 		)
 	}
 	if entry.ResolutionInputContract.State != IOProfileResolutionInputsRepresented {
+		if entry.ResolutionInputContract.State == IOProfileResolutionMissingContract {
+			input, exists := p.Inputs["resolved-profile"]
+			if !exists {
+				return errors.New(
+					"missing-contract IO profile lacks its resolved profile artifact",
+				)
+			}
+			if err := input.validate("resolved-profile", declaredInputs); err != nil {
+				return err
+			}
+			if err := p.validateMissingResolutionReference(input, entry); err != nil {
+				return err
+			}
+		}
 		return fmt.Errorf(
 			"IO profile %s lacks a resolution input contract: %s",
 			p.Name,
@@ -1108,8 +1189,7 @@ func (p IOProfileResolution) Validate(
 	}
 	if err := p.validateResolved(
 		p.Inputs["resolved-profile"],
-		entry.Scenario,
-		entry.ResolutionInputContract.RequiresDeployment,
+		entry,
 	); err != nil {
 		return err
 	}
@@ -1196,29 +1276,95 @@ func (p IOProfileResolution) ValidateProcessSettings(
 	return nil
 }
 
+type ioResolvedChainDBCoordinates struct {
+	ChainDBServer *json.Number `json:"chaindb_server"`
+	Explorer      *json.Number `json:"explorer"`
+}
+
+func (c *ioResolvedChainDBCoordinates) UnmarshalJSON(data []byte) error {
+	type plain ioResolvedChainDBCoordinates
+	return decodeStrictResolvedObject(
+		data,
+		(*plain)(c),
+		"resolved IO ChainDB coordinates",
+	)
+}
+
+type ioResolvedChainDB struct {
+	MainnetChunks  ioResolvedChainDBCoordinates `json:"mainnet_chunks"`
+	LedgerSnapshot ioResolvedChainDBCoordinates `json:"ledger_snapshot"`
+}
+
+func (c *ioResolvedChainDB) UnmarshalJSON(data []byte) error {
+	type plain ioResolvedChainDB
+	return decodeStrictResolvedObject(
+		data,
+		(*plain)(c),
+		"resolved IO ChainDB settings",
+	)
+}
+
+type ioResolvedComposition struct {
+	Locations         []string    `json:"locations"`
+	BFTHosts          json.Number `json:"n_bft_hosts"`
+	SingularHosts     json.Number `json:"n_singular_hosts"`
+	DenseHosts        json.Number `json:"n_dense_hosts"`
+	DensePoolDensity  json.Number `json:"dense_pool_density"`
+	WithProxy         *bool       `json:"with_proxy"`
+	WithExplorer      bool        `json:"with_explorer"`
+	Kind              string      `json:"topology"`
+	WithChainDBServer *bool       `json:"with_chaindb_server"`
+	Hosts             json.Number `json:"n_hosts"`
+	Pools             json.Number `json:"n_pools"`
+	SingularPools     json.Number `json:"n_singular_pools"`
+	DensePools        json.Number `json:"n_dense_pools"`
+	PoolHosts         json.Number `json:"n_pool_hosts"`
+}
+
+func (c *ioResolvedComposition) UnmarshalJSON(data []byte) error {
+	type plain ioResolvedComposition
+	return decodeStrictResolvedObject(
+		data,
+		(*plain)(c),
+		"resolved IO composition",
+	)
+}
+
+type ioResolvedNode struct {
+	UTxOLSMT              *bool            `json:"utxo_lsmt"`
+	SSDDirectory          ioNullableString `json:"ssd_directory"`
+	TraceForwarding       *bool            `json:"tracer"`
+	TracingBackend        *string          `json:"tracing_backend"`
+	RTSFlagsOverride      *[]string        `json:"rts_flags_override"`
+	HeapLimit             ioNullableNumber `json:"heap_limit"`
+	ShutdownOnSlotSynced  *json.Number     `json:"shutdown_on_slot_synced"`
+	ShutdownOnBlockSynced ioNullableNumber `json:"shutdown_on_block_synced"`
+	SnapshotInterval      *json.Number     `json:"snapshot_interval_override"`
+	SnapshotOffset        *json.Number     `json:"slot_offset_override"`
+	Verbatim              struct {
+		EnableP2P *bool `json:"EnableP2P"`
+	} `json:"verbatim"`
+}
+
+func (n *ioResolvedNode) UnmarshalJSON(data []byte) error {
+	type plain ioResolvedNode
+	return decodeStrictResolvedObject(
+		data,
+		(*plain)(n),
+		"resolved IO node settings",
+	)
+}
+
 type ioResolvedProfile struct {
 	Name      string               `json:"name"`
 	Scenario  string               `json:"scenario"`
+	Preset    string               `json:"preset"`
 	Cluster   ioNullableDeployment `json:"cluster"`
 	Workloads []IOProfileWorkload  `json:"workloads"`
+	ChainDB   ioResolvedChainDB    `json:"chaindb"`
 
-	Composition struct {
-		Locations         []string    `json:"locations"`
-		BFTHosts          json.Number `json:"n_bft_hosts"`
-		SingularHosts     json.Number `json:"n_singular_hosts"`
-		DenseHosts        json.Number `json:"n_dense_hosts"`
-		DensePoolDensity  json.Number `json:"dense_pool_density"`
-		WithProxy         bool        `json:"with_proxy"`
-		WithExplorer      bool        `json:"with_explorer"`
-		Kind              string      `json:"topology"`
-		WithChainDBServer *bool       `json:"with_chaindb_server"`
-		Hosts             json.Number `json:"n_hosts"`
-		Pools             json.Number `json:"n_pools"`
-		SingularPools     json.Number `json:"n_singular_pools"`
-		DensePools        json.Number `json:"n_dense_pools"`
-		PoolHosts         json.Number `json:"n_pool_hosts"`
-	} `json:"composition"`
-	Genesis struct {
+	Composition ioResolvedComposition `json:"composition"`
+	Genesis     struct {
 		SlotDuration      json.Number `json:"slot_duration"`
 		EpochLength       json.Number `json:"epoch_length"`
 		ActiveSlotsCoeff  json.Number `json:"active_slots_coeff"`
@@ -1241,22 +1387,8 @@ type ioResolvedProfile struct {
 			Redeemer json.RawMessage `json:"redeemer"`
 		} `json:"plutus"`
 	} `json:"generator"`
-	Tracer *ioResolvedTracer `json:"tracer"`
-	Node   struct {
-		UTxOLSMT              *bool            `json:"utxo_lsmt"`
-		SSDDirectory          ioNullableString `json:"ssd_directory"`
-		TraceForwarding       *bool            `json:"tracer"`
-		TracingBackend        *string          `json:"tracing_backend"`
-		RTSFlagsOverride      *[]string        `json:"rts_flags_override"`
-		HeapLimit             ioNullableNumber `json:"heap_limit"`
-		ShutdownOnSlotSynced  *json.Number     `json:"shutdown_on_slot_synced"`
-		ShutdownOnBlockSynced *json.Number     `json:"shutdown_on_block_synced"`
-		SnapshotInterval      *json.Number     `json:"snapshot_interval_override"`
-		SnapshotOffset        *json.Number     `json:"slot_offset_override"`
-		Verbatim              struct {
-			EnableP2P *bool `json:"EnableP2P"`
-		} `json:"verbatim"`
-	} `json:"node"`
+	Tracer  *ioResolvedTracer `json:"tracer"`
+	Node    ioResolvedNode    `json:"node"`
 	Derived struct {
 		StakeDelegators   json.Number  `json:"delegators_effective"`
 		UTxOStuffed       json.Number  `json:"utxo_stuffed"`
@@ -1274,17 +1406,24 @@ type ioResolvedTracer struct {
 
 func (t *ioResolvedTracer) UnmarshalJSON(data []byte) error {
 	type plain ioResolvedTracer
-	var decoded plain
+	return decodeStrictResolvedObject(
+		data,
+		(*plain)(t),
+		"resolved IO tracer settings",
+	)
+}
+
+func decodeStrictResolvedObject(data []byte, target any, name string) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&decoded); err != nil {
+	if err := decoder.Decode(target); err != nil {
 		return err
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return errors.New("resolved IO tracer settings have trailing data")
+		return fmt.Errorf("%s have trailing data", name)
 	}
-	*t = ioResolvedTracer(decoded)
 	return nil
 }
 
@@ -1360,32 +1499,69 @@ type ioProfileScenarioContract struct {
 	requiresSyncTarget bool
 }
 
-func (p IOProfileResolution) validateResolved(
-	input IOProfileInput,
-	expectedScenario string,
-	requiresDeployment bool,
-) error {
+func loadIOResolvedProfile(input IOProfileInput) (ioResolvedProfile, error) {
+	var resolved ioResolvedProfile
 	if input.Disposition != "artifact" {
-		return errors.New("resolved IO profile must be an artifact")
+		return resolved, errors.New("resolved IO profile must be an artifact")
 	}
 	data, err := os.ReadFile(input.Path)
 	if err != nil {
-		return fmt.Errorf("reading resolved IO profile: %w", err)
+		return resolved, fmt.Errorf("reading resolved IO profile: %w", err)
 	}
 	digest := sha256.Sum256(data)
 	if hex.EncodeToString(digest[:]) != input.SHA256 {
-		return errors.New("resolved IO profile changed after input validation")
+		return resolved, errors.New(
+			"resolved IO profile changed after input validation",
+		)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
-	var resolved ioResolvedProfile
 	if err = decoder.Decode(&resolved); err != nil {
-		return fmt.Errorf("decoding resolved IO profile: %w", err)
+		return resolved, fmt.Errorf("decoding resolved IO profile: %w", err)
 	}
 	var trailing any
 	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return errors.New("resolved IO profile has trailing data")
+		return resolved, errors.New("resolved IO profile has trailing data")
 	}
+	return resolved, nil
+}
+
+func (p IOProfileResolution) validateMissingResolutionReference(
+	input IOProfileInput,
+	entry IOProfileCatalogEntry,
+) error {
+	resolved, err := loadIOResolvedProfile(input)
+	if err != nil {
+		return err
+	}
+	if resolved.Name != p.Name || resolved.Scenario != entry.Scenario ||
+		p.Scenario != entry.Scenario {
+		return errors.New(
+			"missing-contract IO profile identity differs from the pinned catalog",
+		)
+	}
+	wantTopology, err := resolved.topology()
+	if err != nil {
+		return err
+	}
+	if !p.Topology.equal(wantTopology) {
+		return errors.New(
+			"declared IO topology differs from the resolved profile",
+		)
+	}
+	return p.validateChainSyncReference(resolved, entry.ChainSyncReference)
+}
+
+func (p IOProfileResolution) validateResolved(
+	input IOProfileInput,
+	entry IOProfileCatalogEntry,
+) error {
+	resolved, err := loadIOResolvedProfile(input)
+	if err != nil {
+		return err
+	}
+	expectedScenario := entry.Scenario
+	requiresDeployment := entry.ResolutionInputContract.RequiresDeployment
 	if resolved.Name != p.Name {
 		return errors.New(
 			"resolved IO profile name differs from its declared identity",
@@ -1409,6 +1585,12 @@ func (p IOProfileResolution) validateResolved(
 		return errors.New(
 			"resolved IO scenario differs from the profile catalog",
 		)
+	}
+	if err = p.validateChainSyncReference(
+		resolved,
+		entry.ChainSyncReference,
+	); err != nil {
+		return err
 	}
 	contract, err := resolved.scenarioContract()
 	if err != nil {
@@ -1611,6 +1793,127 @@ func (p IOProfileResolution) validateScenarioResolution(
 	return nil
 }
 
+func (p IOProfileResolution) validateChainSyncReference(
+	resolved ioResolvedProfile,
+	expected *IOProfileChainSyncReference,
+) error {
+	if resolved.Scenario != "chainsync" {
+		if p.ChainSync != nil || expected != nil {
+			return errors.New(
+				"non-ChainSync IO profile contains ChainSync reference state",
+			)
+		}
+		return nil
+	}
+	if expected == nil {
+		return errors.New(
+			"pinned ChainSync IO profile lacks a reference shape",
+		)
+	}
+	want, err := resolved.chainSyncReference()
+	if err != nil {
+		return err
+	}
+	if err := expected.validate(); err != nil {
+		return fmt.Errorf("pinned %w", err)
+	}
+	if !expected.equal(&want) {
+		return errors.New(
+			"resolved IO ChainSync reference differs from the pinned profile",
+		)
+	}
+	if p.ChainSync == nil {
+		return errors.New(
+			"declared IO profile lacks its ChainSync reference shape",
+		)
+	}
+	if err := p.ChainSync.validate(); err != nil {
+		return fmt.Errorf("declared %w", err)
+	}
+	if !p.ChainSync.equal(&want) {
+		return errors.New(
+			"declared IO ChainSync reference differs from the resolved profile",
+		)
+	}
+	if p.Lifecycle.ShutdownOnSlotSynced == nil ||
+		*p.Lifecycle.ShutdownOnSlotSynced != want.ShutdownOnSlotSynced ||
+		p.Lifecycle.ShutdownOnBlockSynced != nil {
+		return errors.New(
+			"declared IO lifecycle differs from the ChainSync shutdown slot",
+		)
+	}
+	return nil
+}
+
+func (p ioResolvedProfile) chainSyncReference() (
+	IOProfileChainSyncReference,
+	error,
+) {
+	var result IOProfileChainSyncReference
+	if p.Preset == "" || p.ChainDB.MainnetChunks.ChainDBServer == nil ||
+		p.ChainDB.MainnetChunks.Explorer == nil ||
+		p.ChainDB.LedgerSnapshot.ChainDBServer == nil ||
+		p.ChainDB.LedgerSnapshot.Explorer == nil ||
+		p.Node.ShutdownOnSlotSynced == nil ||
+		!p.Node.ShutdownOnBlockSynced.present ||
+		p.Node.ShutdownOnBlockSynced.value != nil {
+		return result, errors.New(
+			"resolved IO ChainSync profile lacks complete reference coordinates",
+		)
+	}
+	result = IOProfileChainSyncReference{
+		Preset: p.Preset,
+		ChainDBServer: IOProfileChainSyncRole{
+			Role: IOProfileChainSyncRoleChainDBServer,
+		},
+		Explorer: IOProfileChainSyncRole{
+			Role: IOProfileChainSyncRoleExplorer,
+		},
+	}
+	values := []struct {
+		name   string
+		raw    *json.Number
+		target *uint64
+	}{
+		{
+			"ChainDB server mainnet chunk",
+			p.ChainDB.MainnetChunks.ChainDBServer,
+			&result.ChainDBServer.MainnetChunk,
+		},
+		{
+			"ChainDB server ledger snapshot slot",
+			p.ChainDB.LedgerSnapshot.ChainDBServer,
+			&result.ChainDBServer.LedgerSnapshotSlot,
+		},
+		{
+			"ChainDB explorer mainnet chunk",
+			p.ChainDB.MainnetChunks.Explorer,
+			&result.Explorer.MainnetChunk,
+		},
+		{
+			"ChainDB explorer ledger snapshot slot",
+			p.ChainDB.LedgerSnapshot.Explorer,
+			&result.Explorer.LedgerSnapshotSlot,
+		},
+		{
+			"ChainSync shutdown slot",
+			p.Node.ShutdownOnSlotSynced,
+			&result.ShutdownOnSlotSynced,
+		},
+	}
+	for _, value := range values {
+		parsed, err := ioUint64(value.name, *value.raw)
+		if err != nil {
+			return result, err
+		}
+		*value.target = parsed
+	}
+	if err := result.validate(); err != nil {
+		return result, fmt.Errorf("resolved %w", err)
+	}
+	return result, nil
+}
+
 func (p ioResolvedProfile) tracer() (IOProfileTracer, error) {
 	if p.Tracer == nil || p.Tracer.EKG == nil ||
 		p.Tracer.WithResources == nil || p.Tracer.Timeseries == nil {
@@ -1719,10 +2022,16 @@ func optionalStringEqual(left, right *string) bool {
 
 func (p ioResolvedProfile) topology() (IOProfileTopology, error) {
 	composition := p.Composition
+	if p.Scenario == "chainsync" && composition.WithProxy == nil {
+		return IOProfileTopology{}, errors.New(
+			"resolved IO ChainSync topology lacks explicit proxy selection",
+		)
+	}
+	withProxy := composition.WithProxy != nil && *composition.WithProxy
 	result := IOProfileTopology{
 		Locations:    slices.Clone(composition.Locations),
 		Kind:         composition.Kind,
-		WithProxy:    composition.WithProxy,
+		WithProxy:    withProxy,
 		WithExplorer: composition.WithExplorer,
 		WithChainDBServer: composition.WithChainDBServer != nil &&
 			*composition.WithChainDBServer,
@@ -1749,7 +2058,7 @@ func (p ioResolvedProfile) topology() (IOProfileTopology, error) {
 		}
 		*value.target = parsed
 	}
-	if err := result.Validate(); err != nil {
+	if err := result.validateForScenario(p.Scenario); err != nil {
 		return result, fmt.Errorf("resolved %w", err)
 	}
 	return result, nil
@@ -2209,7 +2518,7 @@ func (p ioResolvedProfile) nodeTermination() (IOProfileLifecycle, error) {
 	}
 	if result.ShutdownOnBlockSynced, err = ioOptionalUint64(
 		"shutdown block",
-		p.Node.ShutdownOnBlockSynced,
+		p.Node.ShutdownOnBlockSynced.value,
 	); err != nil {
 		return result, err
 	}

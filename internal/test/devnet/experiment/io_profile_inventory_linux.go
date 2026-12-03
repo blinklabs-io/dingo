@@ -71,6 +71,7 @@ type IOProfileCatalogEntry struct {
 	Source                  string                           `json:"source"`
 	Applicability           IOProfileApplicability           `json:"applicability"`
 	ResolutionInputContract IOProfileResolutionInputContract `json:"resolution_input_contract"`
+	ChainSyncReference      *IOProfileChainSyncReference     `json:"chainsync_reference,omitempty"`
 }
 
 const (
@@ -116,8 +117,9 @@ var (
 		RequiresDeployment: true,
 	}
 	chainsyncProfileResolution = IOProfileResolutionInputContract{
-		State:  IOProfileResolutionMissingContract,
-		Reason: "chainsync scenario and ChainDB server inputs are not represented",
+		State: IOProfileResolutionMissingContract,
+		Reason: "reference ChainSync coordinates are represented; " +
+			IOProfileChainSyncExecutionBlocker,
 	}
 	idleProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionInputsRepresented,
@@ -143,6 +145,39 @@ var (
 		Reason: "profile does not apply to Dingo resolution",
 	}
 )
+
+var ioProfileChainSyncReferences = map[string]IOProfileChainSyncReference{
+	"chainsync-early-byron":          chainSyncReference(10, 237_599, 0, 0),
+	"chainsync-early-byron-notracer": chainSyncReference(10, 237_599, 0, 0),
+	"chainsync-early-alonzo": chainSyncReference(
+		1_800, 38_901_589, 1_799, 37_173_650,
+	),
+	"chainsync-early-alonzo-notracer": chainSyncReference(
+		1_800, 38_901_589, 1_799, 37_173_650,
+	),
+}
+
+func chainSyncReference(
+	serverChunk uint64,
+	serverSnapshot uint64,
+	explorerChunk uint64,
+	explorerSnapshot uint64,
+) IOProfileChainSyncReference {
+	return IOProfileChainSyncReference{
+		Preset: "mainnet",
+		ChainDBServer: IOProfileChainSyncRole{
+			Role:               IOProfileChainSyncRoleChainDBServer,
+			MainnetChunk:       serverChunk,
+			LedgerSnapshotSlot: serverSnapshot,
+		},
+		Explorer: IOProfileChainSyncRole{
+			Role:               IOProfileChainSyncRoleExplorer,
+			MainnetChunk:       explorerChunk,
+			LedgerSnapshotSlot: explorerSnapshot,
+		},
+		ShutdownOnSlotSynced: serverSnapshot,
+	}
+}
 
 var ioProfileCatalog = catalogEntries(
 	// profilesEmpty
@@ -310,7 +345,7 @@ var ioProfileCatalog = catalogEntries(
 		"model-value-test",
 	),
 	// profilesChainsync, profilesIdle, and profilesTracerOnly.
-	profileNamesForScenario(
+	chainSyncProfileNames(
 		"chainsync",
 		"profilesChainsync",
 		IOProfilePopulationDefined,
@@ -500,7 +535,14 @@ var ioProfileCatalogByName = func() map[string]IOProfileCatalogEntry {
 
 // IOProfileCatalog returns a copy of the exact pinned static profile catalog.
 func IOProfileCatalog() []IOProfileCatalogEntry {
-	return slices.Clone(ioProfileCatalog)
+	ret := slices.Clone(ioProfileCatalog)
+	for index := range ret {
+		if ret[index].ChainSyncReference != nil {
+			reference := *ret[index].ChainSyncReference
+			ret[index].ChainSyncReference = &reference
+		}
+	}
+	return ret
 }
 
 // IOProfileInventory binds one applicability decision to every catalog member.
@@ -550,6 +592,27 @@ func (i IOProfileInventory) Validate() error {
 				"IO profile catalog resolution input contract for %s: %w",
 				entry.Name,
 				err,
+			)
+		}
+		if entry.Scenario == "chainsync" {
+			reference, ok := ioProfileChainSyncReferences[entry.Name]
+			if !ok || !reference.equal(entry.ChainSyncReference) {
+				return fmt.Errorf(
+					"IO profile catalog ChainSync reference for %s differs from the pinned shape",
+					entry.Name,
+				)
+			}
+			if err := reference.validate(); err != nil {
+				return fmt.Errorf(
+					"IO profile catalog ChainSync reference for %s: %w",
+					entry.Name,
+					err,
+				)
+			}
+		} else if entry.ChainSyncReference != nil {
+			return fmt.Errorf(
+				"IO profile catalog non-ChainSync profile %s has ChainSync reference state",
+				entry.Name,
 			)
 		}
 	}
@@ -663,6 +726,34 @@ func profileNamesForScenario(
 			Applicability:           applicability,
 			ResolutionInputContract: resolution,
 		})
+	}
+	return ret
+}
+
+func chainSyncProfileNames(
+	scenario string,
+	family string,
+	populationIdentity string,
+	source string,
+	applicability IOProfileApplicability,
+	resolution IOProfileResolutionInputContract,
+	names ...string,
+) []IOProfileCatalogEntry {
+	ret := profileNamesForScenario(
+		scenario,
+		family,
+		populationIdentity,
+		source,
+		applicability,
+		resolution,
+		names...,
+	)
+	for index := range ret {
+		reference, ok := ioProfileChainSyncReferences[ret[index].Name]
+		if !ok {
+			panic("missing pinned ChainSync reference shape for " + ret[index].Name)
+		}
+		ret[index].ChainSyncReference = &reference
 	}
 	return ret
 }

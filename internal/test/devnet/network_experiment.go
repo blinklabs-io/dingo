@@ -140,6 +140,12 @@ func (p NetworkExperiment) Validate() error {
 			"host cache treatment must be declared uncontrolled; the runner does not evict or certify host page caches",
 		)
 	}
+	if p.IOProfile != nil && p.IOProfile.Scenario == "chainsync" {
+		return fmt.Errorf(
+			"IO ChainSync execution is unavailable: %s",
+			experiment.IOProfileChainSyncExecutionBlocker,
+		)
+	}
 	if p.Termination != nil {
 		if err := p.Termination.Validate(); err != nil {
 			return err

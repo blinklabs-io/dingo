@@ -297,7 +297,7 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			name: "chainsync scenario", profile: "chainsync-early-byron",
 			family: "profilesChainsync", population: IOProfilePopulationDefined,
 			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "chainsync scenario and ChainDB server inputs",
+			reason: "immutable file manifests, full starting and terminal points, prepared-state lifecycle, and Dingo import binding",
 		},
 		{
 			name: "tracer-only scenario", profile: "tracer-only",
@@ -351,6 +351,15 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			if test.resolution == IOProfileResolutionInputsRepresented {
 				return
 			}
+			if test.resolution == IOProfileResolutionMissingContract {
+				profile, declared := ioChainSyncProfileFixture(t, test.profile)
+				require.ErrorContains(t, profile.Validate(
+					0,
+					nil,
+					declared,
+				), test.reason)
+				return
+			}
 			profile, declared := ioProfileFixture(t)
 			profile.Name = test.profile
 			profile.Family = test.family
@@ -361,6 +370,31 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 				declared,
 			), test.reason)
 		})
+	}
+}
+
+func TestIOProfileCatalogPinsChainSyncReferenceCoordinates(t *testing.T) {
+	t.Parallel()
+	want := map[string]IOProfileChainSyncReference{
+		"chainsync-early-byron":          chainSyncReference(10, 237_599, 0, 0),
+		"chainsync-early-byron-notracer": chainSyncReference(10, 237_599, 0, 0),
+		"chainsync-early-alonzo": chainSyncReference(
+			1_800, 38_901_589, 1_799, 37_173_650,
+		),
+		"chainsync-early-alonzo-notracer": chainSyncReference(
+			1_800, 38_901_589, 1_799, 37_173_650,
+		),
+	}
+	for name, reference := range want {
+		entry := ioProfileCatalogByName[name]
+		require.True(t, reference.equal(entry.ChainSyncReference), name)
+		require.Equal(t, "chainsync", entry.Scenario, name)
+		require.Equal(
+			t,
+			IOProfileResolutionMissingContract,
+			entry.ResolutionInputContract.State,
+			name,
+		)
 	}
 }
 

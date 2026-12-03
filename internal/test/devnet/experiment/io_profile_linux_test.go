@@ -169,6 +169,220 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	}, map[string]string{path: digest}
 }
 
+func ioChainSyncProfileFixture(
+	t *testing.T,
+	name string,
+) (IOProfileResolution, map[string]string) {
+	t.Helper()
+	entry := ioProfileCatalogByName[name]
+	require.NotNil(t, entry.ChainSyncReference)
+	reference := *entry.ChainSyncReference
+	path := filepath.Join(t.TempDir(), "resolved-chainsync-profile.json")
+	document := map[string]any{
+		"name":     name,
+		"scenario": "chainsync",
+		"preset":   reference.Preset,
+		"composition": map[string]any{
+			"locations":           []any{"loopback"},
+			"n_bft_hosts":         0,
+			"n_singular_hosts":    0,
+			"n_dense_hosts":       0,
+			"dense_pool_density":  1,
+			"with_proxy":          false,
+			"with_explorer":       true,
+			"with_chaindb_server": true,
+			"topology":            "uni-circle",
+			"n_hosts":             0,
+			"n_pools":             0,
+			"n_singular_pools":    0,
+			"n_dense_pools":       0,
+			"n_pool_hosts":        0,
+		},
+		"chaindb": map[string]any{
+			"mainnet_chunks": map[string]any{
+				"chaindb_server": reference.ChainDBServer.MainnetChunk,
+				"explorer":       reference.Explorer.MainnetChunk,
+			},
+			"ledger_snapshot": map[string]any{
+				"chaindb_server": reference.ChainDBServer.LedgerSnapshotSlot,
+				"explorer":       reference.Explorer.LedgerSnapshotSlot,
+			},
+		},
+		"node": map[string]any{
+			"shutdown_on_slot_synced":  reference.ShutdownOnSlotSynced,
+			"shutdown_on_block_synced": nil,
+		},
+	}
+	raw, err := json.Marshal(document)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	digest, err := FileSHA256(path)
+	require.NoError(t, err)
+	shutdown := reference.ShutdownOnSlotSynced
+	return IOProfileResolution{
+		SourceRevision:     IOProfileSourceRevision,
+		Name:               name,
+		Family:             "profilesChainsync",
+		Scenario:           "chainsync",
+		PopulationIdentity: IOProfilePopulationDefined,
+		Topology: IOProfileTopology{
+			Locations:         []string{"loopback"},
+			Kind:              "uni-circle",
+			DensePoolDensity:  1,
+			WithExplorer:      true,
+			WithChainDBServer: true,
+		},
+		ChainSync: &reference,
+		Lifecycle: IOProfileLifecycle{
+			ShutdownOnSlotSynced: &shutdown,
+		},
+		Inputs: map[string]IOProfileInput{
+			"resolved-profile": {
+				Disposition: "artifact",
+				Path:        path,
+				SHA256:      digest,
+			},
+		},
+	}, map[string]string{path: digest}
+}
+
+func TestIOProfileResolutionPinsChainSyncReferenceShapes(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"chainsync-early-byron",
+		"chainsync-early-byron-notracer",
+		"chainsync-early-alonzo",
+		"chainsync-early-alonzo-notracer",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioChainSyncProfileFixture(t, name)
+			err := profile.Validate(0, nil, declared)
+			require.ErrorContains(
+				t,
+				err,
+				"lacks a resolution input contract: reference ChainSync coordinates are represented",
+			)
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsChainSyncReferenceDriftBeforeBlocker(
+	t *testing.T,
+) {
+	t.Parallel()
+	for name, mutate := range map[string]func(map[string]any){
+		"missing preset": func(document map[string]any) {
+			delete(document, "preset")
+		},
+		"preset": func(document map[string]any) {
+			document["preset"] = "preview"
+		},
+		"missing server chunk": func(document map[string]any) {
+			delete(document["chaindb"].(map[string]any)["mainnet_chunks"].(map[string]any), "chaindb_server")
+		},
+		"null server chunk": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["mainnet_chunks"].(map[string]any)["chaindb_server"] = nil
+		},
+		"server chunk": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["mainnet_chunks"].(map[string]any)["chaindb_server"] = float64(11)
+		},
+		"server snapshot": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["ledger_snapshot"].(map[string]any)["chaindb_server"] = float64(237_600)
+		},
+		"explorer chunk": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["mainnet_chunks"].(map[string]any)["explorer"] = float64(1)
+		},
+		"explorer snapshot": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["ledger_snapshot"].(map[string]any)["explorer"] = float64(1)
+		},
+		"shutdown slot": func(document map[string]any) {
+			document["node"].(map[string]any)["shutdown_on_slot_synced"] =
+				float64(237_600)
+		},
+		"missing block shutdown": func(document map[string]any) {
+			delete(document["node"].(map[string]any), "shutdown_on_block_synced")
+		},
+		"non-null block shutdown": func(document map[string]any) {
+			document["node"].(map[string]any)["shutdown_on_block_synced"] =
+				float64(1)
+		},
+		"ordinary host": func(document map[string]any) {
+			document["composition"].(map[string]any)["n_hosts"] = float64(1)
+		},
+		"missing explorer": func(document map[string]any) {
+			document["composition"].(map[string]any)["with_explorer"] = false
+		},
+		"proxy": func(document map[string]any) {
+			document["composition"].(map[string]any)["with_proxy"] = true
+		},
+		"missing proxy selection": func(document map[string]any) {
+			delete(document["composition"].(map[string]any), "with_proxy")
+		},
+		"null proxy selection": func(document map[string]any) {
+			document["composition"].(map[string]any)["with_proxy"] = nil
+		},
+		"remote location": func(document map[string]any) {
+			document["composition"].(map[string]any)["locations"] =
+				[]any{"eu-central-1"}
+		},
+		"unknown ChainDB field": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["digest"] = "invented"
+		},
+		"unknown ChainDB coordinate field": func(document map[string]any) {
+			document["chaindb"].(map[string]any)["mainnet_chunks"].(map[string]any)["point"] = "invented"
+		},
+		"unknown composition field": func(document map[string]any) {
+			document["composition"].(map[string]any)["relay_hosts"] = float64(1)
+		},
+		"unknown node field": func(document map[string]any) {
+			document["node"].(map[string]any)["state_digest"] = "invented"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioChainSyncProfileFixture(
+				t,
+				"chainsync-early-byron",
+			)
+			rewriteIOProfileFixture(t, &profile, declared, mutate)
+			err := profile.Validate(0, nil, declared)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "lacks a resolution input contract")
+		})
+	}
+}
+
+func TestIOProfileResolutionAllowsUnmodeledTopLevelProfileFields(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioChainSyncProfileFixture(
+		t,
+		"chainsync-early-byron",
+	)
+	rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
+		document["future_top_level_field"] = map[string]any{"retained": true}
+	})
+	require.ErrorContains(
+		t,
+		profile.Validate(0, nil, declared),
+		"lacks a resolution input contract: reference ChainSync coordinates are represented",
+	)
+}
+
+func TestIOProfileResolutionRejectsNonSemanticChainSyncRoles(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioChainSyncProfileFixture(
+		t,
+		"chainsync-early-byron",
+	)
+	profile.ChainSync.ChainDBServer.Role = "node-0"
+	require.ErrorContains(
+		t,
+		profile.Validate(0, nil, declared),
+		"declared IO ChainSync reference shape is inconsistent",
+	)
+}
+
 func TestIOProfileResolutionRejectsUndeclaredResolvedWorkload(t *testing.T) {
 	t.Parallel()
 	profile, declared := ioProfileFixture(t)
@@ -1875,7 +2089,10 @@ func TestIOProfileResolutionRejectsIdleTermination(t *testing.T) {
 		},
 		"block target": func(resolved *ioResolvedProfile) {
 			value := json.Number("1")
-			resolved.Node.ShutdownOnBlockSynced = &value
+			resolved.Node.ShutdownOnBlockSynced = ioNullableNumber{
+				present: true,
+				value:   &value,
+			}
 		},
 		"shutdown time": func(resolved *ioResolvedProfile) {
 			value := json.Number("42")
@@ -1932,7 +2149,10 @@ func TestIOProfileResolutionRequiresOnePositiveChainsyncTarget(t *testing.T) {
 					}
 					if test.block != "" {
 						value := json.Number(test.block)
-						resolved.Node.ShutdownOnBlockSynced = &value
+						resolved.Node.ShutdownOnBlockSynced = ioNullableNumber{
+							present: true,
+							value:   &value,
+						}
 					}
 				},
 			)
