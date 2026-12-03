@@ -9837,8 +9837,15 @@ If a ledger map uses a container-valued key, distinct ledger map keys cannot be
 represented uniquely as JSON object keys, the JSON representation exceeds the
 metadata JSON nesting bound, or JSON encoding fails,
 the label remains indexed and `json_value` is NULL; this does not reject an
-otherwise valid transaction. The label-transaction JSON endpoint emits
-`json_metadata: null`, while CBOR endpoints continue to serve the raw value.
+otherwise valid transaction.
+
+The Blockfrost metadata endpoints do not read `json_value`. They render each
+label from its CBOR in db-sync's no-schema form: byte strings and byte-string
+keys as `0x` and their hex, integers as JSON numbers of any size, and a list
+or map used as a key as its JSON text. A value they cannot render (keys that
+collide once rendered, or a container nested past the bound) is served as
+`json_metadata: null`. The CBOR endpoints serve each label as the
+single-entry map from the label to its value, as db-sync stores it.
 
 ### `GetAccount`
 
