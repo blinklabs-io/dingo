@@ -1539,7 +1539,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	// the credential-type prefix byte in hex, legacy inputs the bare
 	// 28-byte hash.
 	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
+	if credential.CIP129 {
 		hexID = hex.EncodeToString(
 			append(
 				[]byte{cip129DRepHeader(hasScript)},
@@ -2432,7 +2432,7 @@ func (a *NodeAdapter) Account(
 	ctx context.Context,
 	stakeAddress string,
 ) (AccountInfo, error) {
-	_, credentialTag, stakeKey, err := a.parseStakeAddress(
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(
 		stakeAddress,
 	)
 	if err != nil {
@@ -2538,7 +2538,7 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)
 	}
 	return AccountInfo{
-		StakeAddress:       stakeAddress,
+		StakeAddress:       stakeAddr.String(),
 		Active:             delegating,
 		ActiveEpoch:        activeEpoch,
 		ControlledAmount:   strconv.FormatUint(controlledAmount, 10),

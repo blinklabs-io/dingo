@@ -115,7 +115,7 @@ func (a *NodeAdapter) DRepMetadata(
 		)
 	}
 	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
+	if credential.CIP129 {
 		hexID = hex.EncodeToString(
 			append([]byte{cip129DRepHeader(tag == 1)}, credential.Hash...),
 		)

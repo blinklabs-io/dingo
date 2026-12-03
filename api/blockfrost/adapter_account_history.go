@@ -252,6 +252,10 @@ func (a *NodeAdapter) AccountAddressTotal(
 	if err != nil {
 		return AccountAddressTotalInfo{}, err
 	}
+	stakeAddr, _, _, err := a.parseStakeAddress(stakeAddress)
+	if err != nil {
+		return AccountAddressTotalInfo{}, err
+	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
@@ -277,7 +281,7 @@ func (a *NodeAdapter) AccountAddressTotal(
 		)
 	}
 	return AccountAddressTotalInfo{
-		StakeAddress: stakeAddress,
+		StakeAddress: stakeAddr.String(),
 		ReceivedSum:  amounts(totals.ReceivedLovelace, totals.ReceivedAssets),
 		SentSum:      amounts(totals.SentLovelace, totals.SentAssets),
 		TxCount:      totals.TxCount,

@@ -2011,8 +2011,14 @@ func parseDRepIdentifier(
 		// "drep_script" names a script, while legacy "drep" was used for
 		// both kinds.
 		if hrp == "drep_script" {
+			// Blockfrost answers a drep_script identifier with the legacy
+			// drep form of the same hash.
+			legacyID, err := bech32EncodeData("drep", payload)
+			if err != nil {
+				return DRepCredential{}, fmt.Errorf("encode DRep id: %w", err)
+			}
 			return DRepCredential{
-				ID:                 id,
+				ID:                 legacyID,
 				Hash:               payload,
 				HasScript:          true,
 				CredentialTagKnown: true,
@@ -2024,6 +2030,12 @@ func parseDRepIdentifier(
 			HasScript: false,
 		}, nil
 	case drepCIP129PayloadLen:
+		if hrp == "drep_script" {
+			return DRepCredential{}, fmt.Errorf(
+				"invalid drep_script credential length %d",
+				len(payload),
+			)
+		}
 		hasScript, err := parseCIP129DRepScriptFlag(payload[0])
 		if err != nil {
 			return DRepCredential{}, err
@@ -2033,6 +2045,7 @@ func parseDRepIdentifier(
 			Hash:               payload[1:],
 			HasScript:          hasScript,
 			CredentialTagKnown: true,
+			CIP129:             true,
 		}, nil
 	default:
 		return DRepCredential{}, fmt.Errorf(
