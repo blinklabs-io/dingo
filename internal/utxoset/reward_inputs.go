@@ -718,6 +718,7 @@ func (b *rewardInputRows) stakeCapture(c ledger.RewardInputChange) {
 	if c.Capture.Begin {
 		op.Kind = badgerutxo.StakeCaptureBegin
 		op.BaseEpoch, op.HasBase = c.Capture.BaseEpoch, c.Capture.HasBase
+		op.ExpiryEpoch = c.Capture.ExpiryEpoch
 	} else {
 		op.Kind = badgerutxo.StakeCaptureFinish
 		op.Valid = c.Capture.Valid

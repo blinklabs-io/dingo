@@ -948,11 +948,15 @@ func (s *Store) DeleteRewardOutputsForEpoch(
 				return err
 			}
 			// Every output of the epoch is gone, and its pending credits with
-			// them.
-			if _, err := db.ExecContext(ctx, s.dialect.Rebind(
-				"DELETE FROM drep_pending_credit WHERE epoch = ?"), sqlEpoch,
-			); err != nil && !missingTable(err) {
-				return err
+			// them, split included.
+			for _, table := range []string{
+				"drep_pending_credit", "drep_expiring_pending_credit",
+			} {
+				if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+					"DELETE FROM "+table+" WHERE epoch = ?"), sqlEpoch,
+				); err != nil && !missingTable(err) {
+					return err
+				}
 			}
 			if credited {
 				return s.rebuildPoolPendingReward(ctx, db)

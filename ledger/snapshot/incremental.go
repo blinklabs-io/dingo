@@ -67,17 +67,14 @@ func (c *Calculator) calculateSnapPointStakeDistributionInTxn(
 		}
 		return dist, err
 	}
-	base, err := capture.BeginRewardStakeCapture(epoch, txn)
+	base, err := capture.BeginRewardStakeCapture(epoch, expiryEpoch, txn)
 	if err != nil {
 		return nil, fmt.Errorf("begin stake capture: %w", err)
 	}
 	reason := "no usable previous capture"
-	if expiryEpoch > 0 {
-		base, reason = nil, "the delegator inactivity gate is on"
-	}
 	if base != nil {
 		dist, why := c.incrementalSnapPointInTxn(
-			ctx, txn, capture, base, epoch, slot, boundarySlot,
+			ctx, txn, capture, base, epoch, slot, boundarySlot, expiryEpoch,
 		)
 		if dist != nil {
 			return dist, nil
@@ -96,8 +93,9 @@ func (c *Calculator) calculateSnapPointStakeDistributionInTxn(
 }
 
 // incrementalSnapPointInTxn is the incremental read of a capture that began
-// from base. It returns nil, and why the capture must read every credential,
-// when the read is unavailable.
+// from base, under the CIP-0163 gate expiryEpoch (zero for off). It returns
+// nil, and why the capture must read every credential, when the read is
+// unavailable.
 func (c *Calculator) incrementalSnapPointInTxn(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -106,9 +104,10 @@ func (c *Calculator) incrementalSnapPointInTxn(
 	epoch uint64,
 	slot uint64,
 	boundarySlot uint64,
+	expiryEpoch uint64,
 ) (*StakeDistribution, string) {
 	dist, err := c.incrementalLiveStakeDistributionInTxn(
-		ctx, txn, capture, base, slot, boundarySlot,
+		ctx, txn, capture, base, slot, boundarySlot, expiryEpoch,
 	)
 	if err == nil {
 		dist.liveSnapPoint = true
@@ -132,6 +131,7 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 	base *models.RewardStakeCaptureBase,
 	slot uint64,
 	boundarySlot uint64,
+	expiryEpoch uint64,
 ) (*StakeDistribution, error) {
 	active, err := c.getActivePoolsAtBoundary(ctx, c.db, txn, slot, boundarySlot)
 	if err != nil {
@@ -196,7 +196,7 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 		return nil, err
 	}
 	pointerInputs, err := c.db.GetPointerStakeInputsForPools(
-		fetch, slot, boundarySlot, 0, txn,
+		fetch, slot, boundarySlot, expiryEpoch, txn,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get pointer stake inputs: %w", err)
@@ -228,7 +228,9 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 		add(ref)
 	}
 
-	rows, err := capture.GetLiveStakeInputsForCredentials(candidates, txn)
+	rows, err := capture.GetLiveStakeInputsForCredentials(
+		candidates, expiryEpoch, txn,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("get live stake inputs: %w", err)
 	}
@@ -501,16 +503,13 @@ func finalizeStakeCapture(
 func (m *Manager) finishStakeCapture(
 	txn ledgerdb.Txn,
 	evt event.EpochTransitionEvent,
-	expiryEpoch uint64,
 	dist *StakeDistribution,
 	deferStakeInputs bool,
 ) error {
 	if dist == nil || !dist.liveSnapPoint {
 		return nil
 	}
-	base := &stakeCaptureBase{
-		valid: expiryEpoch == 0, sticky: dist.pointerRefs,
-	}
+	base := &stakeCaptureBase{valid: true, sticky: dist.pointerRefs}
 	if deferStakeInputs {
 		m.mu.Lock()
 		if m.deferredStakeInputs != nil && m.deferredStakeInputs.txn == txn {

@@ -392,7 +392,7 @@ func TestDRepPowerViewCountsAnEpochOnce(t *testing.T) {
 		var got uint64
 		ok, err := s.ViewDRepPower(func(v *badgerutxo.DRepPowerView) error {
 			var err error
-			got, _, err = v.Power(0, []byte{0x0b}, extra)
+			got, _, err = v.Power(0, []byte{0x0b}, extra, 0)
 			return err
 		})
 		require.NoError(t, err)

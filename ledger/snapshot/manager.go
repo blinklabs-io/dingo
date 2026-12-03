@@ -850,7 +850,7 @@ func (m *Manager) CaptureEpochBoundarySnapshot(
 		return fmt.Errorf("save mark snapshot: %w", err)
 	}
 	if err := m.finishStakeCapture(
-		txn, evt, expiryEpoch, distribution, deferStakeInputs,
+		txn, evt, distribution, deferStakeInputs,
 	); err != nil {
 		if m.metrics != nil {
 			m.metrics.captureFailureTotal.Inc()
@@ -941,14 +941,16 @@ func (m *Manager) DeferEpochBoundaryCapture(
 	// the boundary commits; the changes the boundary makes after SNAP belong
 	// to the next capture, and the ones before it are read by this one.
 	if capture, ok := m.db.(ledgerdb.RewardStakeCapture); ok {
-		base, err := capture.BeginRewardStakeCapture(evt.NewEpoch, txn)
+		base, err := capture.BeginRewardStakeCapture(
+			evt.NewEpoch, expiryEpoch, txn,
+		)
 		if err != nil {
 			return false, fmt.Errorf("begin stake capture: %w", err)
 		}
-		if base != nil && expiryEpoch == 0 {
+		if base != nil {
 			dist, reason := NewCalculator(m.db, m.logger).incrementalSnapPointInTxn(
 				context.Background(), txn, capture, base,
-				evt.NewEpoch, evt.SnapshotSlot, evt.BoundarySlot,
+				evt.NewEpoch, evt.SnapshotSlot, evt.BoundarySlot, expiryEpoch,
 			)
 			if dist == nil {
 				m.logger.Info(
@@ -1156,8 +1158,7 @@ func (d *DeferredEpochBoundarySnapshot) Write(txn ledgerdb.Txn) error {
 		return fmt.Errorf("save mark snapshot: %w", err)
 	}
 	return d.m.finishStakeCapture(
-		txn, d.prepared.evt, d.m.expiryEpoch(d.prepared.epoch),
-		d.prepared.distribution, deferStakeInputs,
+		txn, d.prepared.evt, d.prepared.distribution, deferStakeInputs,
 	)
 }
 

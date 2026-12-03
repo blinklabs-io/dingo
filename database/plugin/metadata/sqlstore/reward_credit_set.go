@@ -40,6 +40,8 @@ type rewardCreditAccountUpdate struct {
 	credited uint64
 	drep     drepPowerKey
 	counts   bool
+	// exp is the account's expiration_epoch.
+	exp int64
 }
 
 // applyRewardCreditUpdates writes the new balances of a credit batch and
@@ -171,7 +173,7 @@ func (s *Store) refreshRewardLiveStakeAfterCredits(
 		if err := s.addShareChange(
 			ctx, db, u.ref, prior.share,
 			newLiveStakeShare(row.registered, row.pool, row.utxo, row.reward),
-			&shares,
+			u.exp, &shares,
 		); err != nil {
 			return err
 		}
