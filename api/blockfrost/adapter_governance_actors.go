@@ -184,7 +184,9 @@ func (a *NodeAdapter) DRepUpdates(
 			CertIndex: int(row.CertIndex),
 			Action:    row.Action,
 		}
-		if row.Deposit != nil {
+		// Blockfrost reports the deposit a registration pays; the refund a
+		// deregistration returns is not reported.
+		if row.Deposit != nil && row.Action == "registered" {
 			deposit := strconv.FormatUint(*row.Deposit, 10)
 			info.Deposit = &deposit
 		}

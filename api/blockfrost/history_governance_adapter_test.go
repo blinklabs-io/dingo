@@ -615,7 +615,9 @@ func TestNodeAdapterDRepUpdatesDelegatorsAndMetadata(t *testing.T) {
 	want := []DRepUpdateInfo{
 		{TxHash: hexOf(fill32(0xe1)), CertIndex: 0xe1, Action: "registered", Deposit: &deposit},
 		{TxHash: hexOf(fill32(0xe2)), CertIndex: 0xe2, Action: "updated"},
-		{TxHash: hexOf(fill32(0xe3)), CertIndex: 0xe3, Action: "deregistered", Deposit: &deposit},
+		// Blockfrost reports no deposit for a deregistration, though it
+		// refunds one.
+		{TxHash: hexOf(fill32(0xe3)), CertIndex: 0xe3, Action: "deregistered"},
 	}
 	rows, total, err := fx.adapter.DRepUpdates(ctx, credential, asc)
 	require.NoError(t, err)
