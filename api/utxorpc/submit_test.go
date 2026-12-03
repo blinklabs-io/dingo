@@ -1464,21 +1464,26 @@ func testCertPoolRegistration(
 	copy(op[:], certPatternHash28(0x20))
 	var vrf common.VrfKeyHash
 	copy(vrf[:], certPatternHash32(0x21))
-	var reward common.AddrKeyHash
-	copy(reward[:], certPatternHash28(0x22))
-	return &common.PoolRegistrationCertificate{
-		CertType:      uint(common.CertificateTypePoolRegistration),
-		Operator:      op,
-		VrfKeyHash:    vrf,
-		Pledge:        0,
-		Cost:          0,
-		Margin:        cbor.Rat{Rat: big.NewRat(0, 1)},
-		RewardAccount: reward,
+	cert := &common.PoolRegistrationCertificate{
+		CertType:   uint(common.CertificateTypePoolRegistration),
+		Operator:   op,
+		VrfKeyHash: vrf,
+		Pledge:     0,
+		Cost:       0,
+		Margin:     cbor.Rat{Rat: big.NewRat(0, 1)},
 		PoolMetadata: &common.PoolMetadata{
 			Url:  "",
 			Hash: common.PoolMetadataHash{},
 		},
 	}
+	require.NoError(t, cert.SetRewardAccountCredential(
+		common.Credential{
+			CredType:   common.CredentialTypeAddrKeyHash,
+			Credential: common.CredentialHash(certPatternHash28(0x22)),
+		},
+		common.AddressNetworkTestnet,
+	))
+	return cert
 }
 
 func TestMatchesTxPattern_HasCertificateEmptyStakeDelegationTypeOnly(
@@ -1715,6 +1720,35 @@ func TestMatchesTxPattern_HasCertificateAnyStakeCredential(t *testing.T) {
 		},
 	}
 	require.Equal(t, predMatch, u.matchesTxPattern(tx, p))
+}
+
+func TestMatchesTxPattern_HasCertificateAnyStakeCredentialPoolRewardAccount(
+	t *testing.T,
+) {
+	t.Parallel()
+	u := txPatternTestUtxorpc(t)
+	tx := &txPatternTestTx{
+		certs: []common.Certificate{testCertPoolRegistration(t)},
+	}
+	pattern := func(h []byte) *cardano.TxPattern {
+		return &cardano.TxPattern{
+			HasCertificate: &cardano.CertificatePattern{
+				CertificateType: &cardano.CertificatePattern_AnyStakeCredential{
+					AnyStakeCredential: h,
+				},
+			},
+		}
+	}
+	require.Equal(
+		t,
+		predMatch,
+		u.matchesTxPattern(tx, pattern(certPatternHash28(0x22))),
+	)
+	require.Equal(
+		t,
+		predNoMatch,
+		u.matchesTxPattern(tx, pattern(certPatternHash28(0x23))),
+	)
 }
 
 func TestMatchesTxPattern_HasCertificateAnyStakeCredential_IgnoresGenesisDelegation(
