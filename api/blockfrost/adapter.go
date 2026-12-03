@@ -4909,17 +4909,58 @@ func (a *NodeAdapter) TransactionWithdrawals(
 		return nil, err
 	}
 
-	ret := make([]TransactionWithdrawalInfo, 0, len(decodedTx.Withdrawals()))
-	for address, amount := range decodedTx.Withdrawals() {
+	return transactionWithdrawals(decodedTx.Withdrawals()), nil
+}
+
+func transactionWithdrawals(
+	withdrawals map[*lcommon.Address]*big.Int,
+) []TransactionWithdrawalInfo {
+	accounts := make([]*lcommon.Address, 0, len(withdrawals))
+	for address := range withdrawals {
+		if address != nil {
+			accounts = append(accounts, address)
+		}
+	}
+	// A CBOR map's wire order is lost on decode. db-sync inserts withdrawals
+	// in the ledger's map order, which Blockfrost lists; bech32 text order
+	// differs from it.
+	slices.SortFunc(accounts, compareRewardAccounts)
+	ret := make([]TransactionWithdrawalInfo, 0, len(accounts))
+	for _, address := range accounts {
+		amount := "0"
+		if v := withdrawals[address]; v != nil {
+			amount = v.String()
+		}
 		ret = append(ret, TransactionWithdrawalInfo{
 			Address: address.String(),
-			Amount:  amount.String(),
+			Amount:  amount,
 		})
 	}
-	slices.SortFunc(ret, func(a, b TransactionWithdrawalInfo) int {
-		return cmp.Compare(a.Address, b.Address)
-	})
-	return ret, nil
+	return ret
+}
+
+// compareRewardAccounts orders reward accounts as the ledger's Ord instance
+// does: network, then credential kind (a script before a key hash), then the
+// credential hash.
+func compareRewardAccounts(x, y *lcommon.Address) int {
+	if c := cmp.Compare(x.NetworkId(), y.NetworkId()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(
+		rewardCredentialRank(x),
+		rewardCredentialRank(y),
+	); c != 0 {
+		return c
+	}
+	xHash, yHash := x.StakeKeyHash(), y.StakeKeyHash()
+	return bytes.Compare(xHash[:], yHash[:])
+}
+
+func rewardCredentialRank(addr *lcommon.Address) int {
+	if addr.Type() == lcommon.AddressTypeNoneScript {
+		return 0
+	}
+	return 1
 }
 
 // TransactionMIRs returns MIR certificate reward targets in the requested
