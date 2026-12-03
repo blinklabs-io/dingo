@@ -348,7 +348,11 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 			"active_slots_coeff": 0.05, "parameter_k": 3,
 			"utxo": 0, "dreps": 0,
 		},
-		"generator": map[string]any{"epochs": 1, "init_cooldown": 0},
+		"generator": map[string]any{
+			"epochs": 1, "init_cooldown": 0, "tps": 15,
+			"tx_count": 45, "inputs_per_tx": 2, "outputs_per_tx": 2,
+			"tx_fee": 1_000_000, "add_tx_size": 100,
+		},
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 			"snapshot_interval_override": 0,
@@ -401,6 +405,11 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		},
 		Lifecycle: experiment.IOProfileLifecycle{
 			GeneratorEpochs: 1, GeneratorDurationNS: 3_000_000_000,
+		},
+		Generator: experiment.IOProfileGenerator{
+			TransactionsPerSecond: "15", TransactionCount: 45,
+			InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
+			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
 		Inputs:            inputs,
 		ArtifactRevisions: map[string]string{"registry": "fixture"},

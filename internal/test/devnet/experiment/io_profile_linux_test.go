@@ -61,7 +61,11 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			"generator_duration":60,
 			"shutdown_time":60
 		},
-		"generator":{"epochs":3,"init_cooldown":5},
+		"generator":{
+			"epochs":3,"init_cooldown":5,"tps":15,
+			"inputs_per_tx":2,"outputs_per_tx":2,
+			"tx_fee":1000000,"tx_count":900,"add_tx_size":100
+		},
 		"node":{
 			"shutdown_on_slot_synced":60,
 			"shutdown_on_block_synced":null
@@ -112,6 +116,11 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			InitCooldownNS:       5_000_000_000,
 			ShutdownOnSlotSynced: &shutdownSlot,
 			ShutdownTimeNS:       &shutdownTime,
+		},
+		Generator: IOProfileGenerator{
+			TransactionsPerSecond: "15", TransactionCount: 900,
+			InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
+			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
 		Inputs: inputs,
 		ArtifactRevisions: map[string]string{
@@ -399,6 +408,11 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 	}
 	profile.Name = "plutuscall-loop"
 	profile.Family = "profilesPlutuscall"
+	profile.Generator = IOProfileGenerator{
+		TransactionsPerSecond: "2/5", TransactionCount: 24,
+		InputsPerTx: 1, OutputsPerTx: 1, FeeLovelace: 1_415_000,
+		MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
+	}
 	profile.Plutus = &IOProfilePlutus{
 		Type: "LimitSaturationLoop", Script: "Loop",
 		Redeemer:              json.RawMessage(`{"int":1000000}`),
@@ -420,6 +434,39 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "Plutus workload differs")
+}
+
+func TestIOProfileResolutionPinsResolvedGeneratorWorkload(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	changes := map[string]func(*IOProfileGenerator){
+		"rate":         func(g *IOProfileGenerator) { g.TransactionsPerSecond = "12" },
+		"count":        func(g *IOProfileGenerator) { g.TransactionCount++ },
+		"inputs":       func(g *IOProfileGenerator) { g.InputsPerTx++ },
+		"outputs":      func(g *IOProfileGenerator) { g.OutputsPerTx++ },
+		"fee":          func(g *IOProfileGenerator) { g.FeeLovelace++ },
+		"minimum UTxO": func(g *IOProfileGenerator) { g.MinimumUTxOLovelace++ },
+		"padding":      func(g *IOProfileGenerator) { g.AddTxSize++ },
+		"TTL":          func(g *IOProfileGenerator) { g.TTL++ },
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			candidate := profile
+			change(&candidate.Generator)
+			require.ErrorContains(t, candidate.Validate(
+				candidate.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "generator workload differs")
+		})
+	}
 }
 
 func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
@@ -475,6 +522,18 @@ func TestIOProfileResolutionRejectsMalformedResolvedProfile(t *testing.T) {
 		},
 		"negative cooldown": func(profile map[string]any) {
 			profile["generator"].(map[string]any)["init_cooldown"] = -1
+		},
+		"missing transaction count": func(profile map[string]any) {
+			delete(profile["generator"].(map[string]any), "tx_count")
+		},
+		"zero generator rate": func(profile map[string]any) {
+			profile["generator"].(map[string]any)["tps"] = 0
+		},
+		"zero generator inputs": func(profile map[string]any) {
+			profile["generator"].(map[string]any)["inputs_per_tx"] = 0
+		},
+		"negative generator padding": func(profile map[string]any) {
+			profile["generator"].(map[string]any)["add_tx_size"] = -1
 		},
 		"negative topology hosts": func(profile map[string]any) {
 			profile["composition"].(map[string]any)["n_hosts"] = -1

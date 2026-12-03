@@ -77,6 +77,8 @@ const (
 	ioDefaultSnapshotIntervalSeconds = uint64(4230)
 	ioDefaultSnapshotOffsetSlots     = uint64(1000)
 	ioDefaultSnapshotRetention       = uint64(2)
+	ioDefaultGeneratorMinimumUTxO    = uint64(10_000_000)
+	ioDefaultGeneratorTTL            = uint64(1_000_000)
 )
 
 // IOProfileSnapshotPolicy is the effective chain-slot schedule shared by all
@@ -164,6 +166,21 @@ type IOProfileLifecycle struct {
 	ShutdownOnSlotSynced  *uint64 `json:"shutdown_on_slot_synced"`
 	ShutdownOnBlockSynced *uint64 `json:"shutdown_on_block_synced"`
 	ShutdownTimeNS        *int64  `json:"shutdown_time_ns"`
+}
+
+// IOProfileGenerator retains the effective ordinary value-generator workload.
+// The rate is a canonical rational so decimal spelling changes cannot disguise
+// a different offered load. MinimumUTxOLovelace and TTL are the defaults wired
+// into the pinned service and generator after the resolved profile is applied.
+type IOProfileGenerator struct {
+	TransactionsPerSecond string `json:"transactions_per_second"`
+	TransactionCount      uint64 `json:"transaction_count"`
+	InputsPerTx           uint64 `json:"inputs_per_tx"`
+	OutputsPerTx          uint64 `json:"outputs_per_tx"`
+	FeeLovelace           uint64 `json:"fee_lovelace"`
+	MinimumUTxOLovelace   uint64 `json:"minimum_utxo_lovelace"`
+	AddTxSize             uint64 `json:"add_tx_size"`
+	TTL                   uint64 `json:"ttl"`
 }
 
 // IOProfilePlutus retains the resolved live-generator inputs for a selected
@@ -272,6 +289,7 @@ type IOProfileResolution struct {
 	Genesis            IOProfileGenesis                 `json:"genesis"`
 	Topology           IOProfileTopology                `json:"topology"`
 	Lifecycle          IOProfileLifecycle               `json:"lifecycle"`
+	Generator          IOProfileGenerator               `json:"generator"`
 	Plutus             *IOProfilePlutus                 `json:"plutus,omitempty"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
@@ -407,6 +425,7 @@ type ioResolvedProfile struct {
 		OutputsPerTx json.Number  `json:"outputs_per_tx"`
 		TxFee        json.Number  `json:"tx_fee"`
 		TxCount      *json.Number `json:"tx_count"`
+		AddTxSize    json.Number  `json:"add_tx_size"`
 		Plutus       struct {
 			Type     *string         `json:"type"`
 			Script   *string         `json:"script"`
@@ -484,6 +503,15 @@ func (p IOProfileResolution) validateResolved(
 			"declared IO lifecycle differs from the resolved profile",
 		)
 	}
+	wantGenerator, err := resolved.generatorWorkload()
+	if err != nil {
+		return err
+	}
+	if p.Generator != wantGenerator {
+		return errors.New(
+			"declared IO generator workload differs from the resolved profile",
+		)
+	}
 	wantSnapshots, err := resolved.snapshotPolicy(p.Genesis.SlotDurationNS)
 	if err != nil {
 		return err
@@ -496,7 +524,7 @@ func (p IOProfileResolution) validateResolved(
 			)
 		}
 	}
-	wantPlutus, err := resolved.plutusWorkload()
+	wantPlutus, err := resolved.plutusWorkload(wantGenerator)
 	if err != nil {
 		return err
 	}
@@ -599,7 +627,46 @@ func (p ioResolvedProfile) snapshotPolicy(
 	}, nil
 }
 
-func (p ioResolvedProfile) plutusWorkload() (*IOProfilePlutus, error) {
+func (p ioResolvedProfile) generatorWorkload() (IOProfileGenerator, error) {
+	var result IOProfileGenerator
+	if p.Generator.TxCount == nil {
+		return result, errors.New("resolved IO generator transaction count is missing")
+	}
+	rate, ok := new(big.Rat).SetString(string(p.Generator.TPS))
+	if !ok || rate.Sign() <= 0 {
+		return result, errors.New("resolved IO generator rate is invalid")
+	}
+	result.TransactionsPerSecond = rate.RatString()
+	result.MinimumUTxOLovelace = ioDefaultGeneratorMinimumUTxO
+	result.TTL = ioDefaultGeneratorTTL
+	values := []struct {
+		name string
+		raw  json.Number
+		out  *uint64
+	}{
+		{"transaction count", *p.Generator.TxCount, &result.TransactionCount},
+		{"inputs per transaction", p.Generator.InputsPerTx, &result.InputsPerTx},
+		{"outputs per transaction", p.Generator.OutputsPerTx, &result.OutputsPerTx},
+		{"transaction fee", p.Generator.TxFee, &result.FeeLovelace},
+		{"transaction padding", p.Generator.AddTxSize, &result.AddTxSize},
+	}
+	for _, value := range values {
+		parsed, err := ioUint64(value.name, value.raw)
+		if err != nil {
+			return result, err
+		}
+		*value.out = parsed
+	}
+	if result.TransactionCount == 0 || result.InputsPerTx == 0 ||
+		result.OutputsPerTx == 0 || result.FeeLovelace == 0 {
+		return result, errors.New("resolved IO generator workload is incomplete")
+	}
+	return result, nil
+}
+
+func (p ioResolvedProfile) plutusWorkload(
+	generator IOProfileGenerator,
+) (*IOProfilePlutus, error) {
 	plutus := p.Generator.Plutus
 	if plutus.Type == nil && plutus.Script == nil {
 		if len(plutus.Redeemer) != 0 && string(plutus.Redeemer) != "null" {
@@ -609,12 +676,8 @@ func (p ioResolvedProfile) plutusWorkload() (*IOProfilePlutus, error) {
 	}
 	if plutus.Type == nil || *plutus.Type == "" || plutus.Script == nil ||
 		*plutus.Script == "" || len(plutus.Redeemer) == 0 ||
-		string(plutus.Redeemer) == "null" || p.Generator.TxCount == nil {
+		string(plutus.Redeemer) == "null" {
 		return nil, errors.New("resolved IO Plutus workload is incomplete")
-	}
-	rate, ok := new(big.Rat).SetString(string(p.Generator.TPS))
-	if !ok || rate.Sign() <= 0 {
-		return nil, errors.New("resolved IO Plutus rate is invalid")
 	}
 	redeemer, err := normalizeJSON(plutus.Redeemer)
 	if err != nil {
@@ -624,35 +687,11 @@ func (p ioResolvedProfile) plutusWorkload() (*IOProfilePlutus, error) {
 		Type:                  *plutus.Type,
 		Script:                *plutus.Script,
 		Redeemer:              redeemer,
-		TransactionsPerSecond: rate.RatString(),
-	}
-	values := []struct {
-		name string
-		raw  json.Number
-		out  *uint64
-	}{
-		{"transaction count", *p.Generator.TxCount, &result.TransactionCount},
-		{
-			"inputs per transaction",
-			p.Generator.InputsPerTx,
-			&result.InputsPerTx,
-		},
-		{
-			"outputs per transaction",
-			p.Generator.OutputsPerTx,
-			&result.OutputsPerTx,
-		},
-		{"transaction fee", p.Generator.TxFee, &result.FeeLovelace},
-	}
-	for _, value := range values {
-		if *value.out, err = ioUint64(value.name, value.raw); err != nil {
-			return nil, err
-		}
-		if *value.out == 0 {
-			return nil, errors.New(
-				"resolved IO Plutus workload has a zero generator value",
-			)
-		}
+		TransactionsPerSecond: generator.TransactionsPerSecond,
+		TransactionCount:      generator.TransactionCount,
+		InputsPerTx:           generator.InputsPerTx,
+		OutputsPerTx:          generator.OutputsPerTx,
+		FeeLovelace:           generator.FeeLovelace,
 	}
 	return result, nil
 }

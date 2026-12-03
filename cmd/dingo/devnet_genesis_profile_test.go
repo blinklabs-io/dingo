@@ -103,9 +103,18 @@ func TestLiveGenesisCoefficientUsesTheNodeEpochSafetyValidation(t *testing.T) {
 	}
 }
 
+func liveIOProfileGenerator() experiment.IOProfileGenerator {
+	return experiment.IOProfileGenerator{
+		TransactionsPerSecond: "15", TransactionCount: 900,
+		InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
+		MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
+	}
+}
+
 func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
+		Generator: liveIOProfileGenerator(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS:         250_000_000,
 			EpochLength:            1200,
@@ -341,16 +350,106 @@ func liveIOProfileFixture(
 	digest, err := experiment.FileSHA256(path)
 	require.NoError(t, err)
 	return &experiment.IOProfileResolution{
-		Topology: topology,
+		Generator: liveIOProfileGenerator(),
+		Topology:  topology,
 		Inputs: map[string]experiment.IOProfileInput{"topology": {
 			Disposition: "artifact", Path: path, SHA256: digest,
 		}},
 	}
 }
 
+func TestLiveIOProfileDrivesValueGeneratorInputs(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		Generator: liveIOProfileGenerator(),
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: int64(time.Second), EpochLength: 600,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			StakeDelegators: 1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs: 1, GeneratorDurationNS: int64(time.Minute),
+		},
+	}
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.Equal(t, 15.0, plan.TransactionsPerSecond)
+	require.EqualValues(t, 900, plan.TransactionCount)
+	require.EqualValues(t, 1_000_000, *plan.TransactionFeeLovelace)
+	require.EqualValues(t, 10_000_000, plan.MinimumUTxOLovelace)
+	require.EqualValues(t, 2, *plan.InputsPerTx)
+	require.EqualValues(t, 2, *plan.OutputsPerTx)
+	require.EqualValues(t, 100, *plan.AddTxSize)
+	require.EqualValues(t, 1_000_000, *plan.TransactionTTL)
+
+	conflicts := map[string]func(*liveDevnetBenchmark){
+		"rate":  func(p *liveDevnetBenchmark) { p.TransactionsPerSecond = 12 },
+		"count": func(p *liveDevnetBenchmark) { p.TransactionCount = 1 },
+		"fee": func(p *liveDevnetBenchmark) {
+			p.TransactionFeeLovelace = new(uint64(2))
+		},
+		"minimum UTxO": func(p *liveDevnetBenchmark) { p.MinimumUTxOLovelace = 2 },
+		"inputs":       func(p *liveDevnetBenchmark) { p.InputsPerTx = new(uint64(1)) },
+		"outputs":      func(p *liveDevnetBenchmark) { p.OutputsPerTx = new(uint64(1)) },
+		"padding":      func(p *liveDevnetBenchmark) { p.AddTxSize = new(uint64(1)) },
+		"TTL":          func(p *liveDevnetBenchmark) { p.TransactionTTL = new(uint64(1)) },
+	}
+	for name, conflict := range conflicts {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			candidate := liveDevnetBenchmark{IOProfile: profile}
+			conflict(&candidate)
+			_, err := candidate.applyIOProfile()
+			require.ErrorContains(t, err, "differs from the IO profile")
+		})
+	}
+}
+
+func TestLiveIOProfileRejectsUnsupportedValueGeneratorWorkloads(t *testing.T) {
+	t.Parallel()
+	base := func() *experiment.IOProfileResolution {
+		return &experiment.IOProfileResolution{
+			Generator: liveIOProfileGenerator(),
+			Genesis: experiment.IOProfileGenesis{
+				SlotDurationNS: int64(time.Second), EpochLength: 600,
+				ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+				StakeDelegators: 1,
+			},
+			Lifecycle: experiment.IOProfileLifecycle{
+				GeneratorEpochs: 1, GeneratorDurationNS: int64(time.Minute),
+			},
+		}
+	}
+
+	profile := base()
+	profile.Plutus = &experiment.IOProfilePlutus{Type: "LimitSaturationLoop"}
+	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "Plutus profile is unsupported")
+
+	profile = base()
+	profile.Generator.TransactionsPerSecond = "1/3"
+	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "rate cannot be represented")
+
+	profile = base()
+	profile.Generator.MinimumUTxOLovelace = 0
+	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "workload cannot be executed")
+
+	profile = base()
+	profile.Topology = experiment.IOProfileTopology{
+		Locations: []string{"loopback"}, Kind: "uni-circle",
+		Hosts: 2, PoolHosts: 2, SingularHosts: 2,
+		DensePoolDensity: 1, Pools: 2, SingularPools: 2,
+	}
+	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.ErrorContains(t, err, "multiple producer targets")
+}
+
 func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
+		Generator: liveIOProfileGenerator(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS:         int64(time.Second),
 			EpochLength:            600,
@@ -380,6 +479,7 @@ func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 func TestLiveIOProfileBindsReferenceSnapshotSchedule(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
+		Generator: liveIOProfileGenerator(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: int64(time.Second), EpochLength: 600,
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
@@ -412,6 +512,7 @@ func TestLiveIOProfileResolvesSelectedChainTermination(t *testing.T) {
 	t.Parallel()
 	base := func() *experiment.IOProfileResolution {
 		return &experiment.IOProfileResolution{
+			Generator: liveIOProfileGenerator(),
 			Genesis: experiment.IOProfileGenesis{
 				SlotDurationNS:         int64(time.Second),
 				EpochLength:            600,
@@ -452,6 +553,7 @@ func TestLiveIOProfileRejectsContradictoryTermination(t *testing.T) {
 	block := uint64(8)
 	shutdown := int64(91 * time.Second)
 	profile := &experiment.IOProfileResolution{
+		Generator: liveIOProfileGenerator(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS:         int64(time.Second),
 			EpochLength:            600,

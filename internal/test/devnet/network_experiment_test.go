@@ -274,12 +274,25 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	resolvedPath := filepath.Join(filepath.Dir(path), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
 		"name": "fast",
+		"composition": map[string]any{
+			"locations": []string{"loopback"}, "topology": "uni-circle",
+			"n_hosts": 1, "n_bft_hosts": 0, "n_pool_hosts": 1,
+			"n_singular_hosts": 1, "n_dense_hosts": 0,
+			"dense_pool_density": 1, "n_pools": 1,
+			"n_singular_pools": 1, "n_dense_pools": 0,
+			"with_proxy": false, "with_explorer": false,
+		},
 		"genesis": map[string]any{
 			"slot_duration": 1, "epoch_length": 600,
 			"active_slots_coeff": 0.05, "parameter_k": 3,
 			"utxo": 0, "dreps": 0,
 		},
-		"generator": map[string]any{"epochs": 1, "init_cooldown": 0},
+		"generator": map[string]any{
+			"epochs": 1, "init_cooldown": 0, "tps": 15,
+			"tx_count":      plan.MeasurementNS / int64(time.Second) * 15,
+			"inputs_per_tx": 2, "outputs_per_tx": 2,
+			"tx_fee": 1_000_000, "add_tx_size": 100,
+		},
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 		},
@@ -325,6 +338,19 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		},
 		Lifecycle: experiment.IOProfileLifecycle{
 			GeneratorEpochs: 1, GeneratorDurationNS: plan.MeasurementNS,
+		},
+		Topology: experiment.IOProfileTopology{
+			Locations: []string{"loopback"}, Kind: "uni-circle",
+			Hosts: 1, PoolHosts: 1, SingularHosts: 1,
+			DensePoolDensity: 1, Pools: 1, SingularPools: 1,
+		},
+		Generator: experiment.IOProfileGenerator{
+			TransactionsPerSecond: "15",
+			TransactionCount: uint64(
+				plan.MeasurementNS / int64(time.Second) * 15,
+			),
+			InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
+			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
 		Inputs: profileInputs,
 		ArtifactRevisions: map[string]string{

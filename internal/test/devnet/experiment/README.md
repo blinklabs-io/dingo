@@ -35,7 +35,10 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
 - Optional `transaction_fee_lovelace`: the exact fee passed to the generator;
   omission preserves 2000000 lovelace, while explicit zero stays zero.
 - Positive `minimum_utxo_lovelace`: the compiler input used to value every
-  independent benchmark input produced by the preparation phase.
+  independent benchmark output produced by the preparation phase. The ordinary
+  value compiler derives each benchmark input as
+  `(minimum_utxo_lovelace * outputs_per_tx + transaction_fee_lovelace) /
+  inputs_per_tx + 1`, matching the pinned generator's integer arithmetic.
 - Optional positive `inputs_per_tx` and `outputs_per_tx`: the exact `NtoM`
   input and output counts. Omission preserves one input and one output. The
   preparer reproduces the upstream compiler's recursive splitting phase. It
@@ -127,7 +130,14 @@ applies the exact slot duration, epoch length, active-slot coefficient and
 security parameter to the generated Shelley specification; supplies the
 resolved stuffed UTxO, stake-delegator and DRep populations to the reference
 genesis command; and uses the resolved future offset, generator duration and
-initial cooldown. Duplicate live-plan values must agree with the profile.
+initial cooldown. It also binds the resolved transaction count, offered rate,
+input/output counts, fee and padding together with the pinned service's minimum
+UTxO and generator TTL. Duplicate live-plan values must agree with the profile.
+Profiles that select a Plutus workload are rejected because the live value
+generator does not compile their script, redeemer, collateral and execution
+budget path. Profiles with multiple producer targets are also rejected because
+the live value generator accepts one endpoint, while the pinned workbench sends
+the workload to every producer.
 Profiles with slot- or block-triggered node shutdown are rejected because the
 live controller does not yet implement those reference-node exit conditions.
 

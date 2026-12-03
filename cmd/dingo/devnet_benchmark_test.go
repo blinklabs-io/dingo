@@ -1142,9 +1142,18 @@ func liveGeneratorScript(
 	lovelace json.Number,
 	workload experiment.ValueWorkloadEvidence,
 ) ([]any, error) {
+	minimumInput, err := experiment.ValueWorkloadMinimumInput(
+		workload.InputsPerTx,
+		workload.OutputsPerTx,
+		workload.MinimumUTxOLovelace,
+		workload.FeeLovelace,
+	)
+	if err != nil {
+		return nil, err
+	}
 	splitSteps, _, err := experiment.CompileValueWorkloadSplits(
 		workload.RequiredFundingOutputs,
-		workload.MinimumUTxOLovelace,
+		minimumInput,
 		workload.FeeLovelace,
 	)
 	if err != nil {
@@ -1322,9 +1331,20 @@ func (p liveDevnetBenchmark) valueWorkloadParameters(
 	}
 	workload.RequiredFundingOutputs = workload.TransactionCount *
 		workload.InputsPerTx
+	minimumInput, err := experiment.ValueWorkloadMinimumInput(
+		workload.InputsPerTx,
+		workload.OutputsPerTx,
+		workload.MinimumUTxOLovelace,
+		workload.FeeLovelace,
+	)
+	if err != nil {
+		return experiment.ValueWorkloadEvidence{}, nil, errors.New(
+			"live workload minimum input: " + err.Error(),
+		)
+	}
 	_, actualFunding, err := experiment.CompileValueWorkloadSplits(
 		workload.RequiredFundingOutputs,
-		workload.MinimumUTxOLovelace,
+		minimumInput,
 		workload.FeeLovelace,
 	)
 	if err != nil {
@@ -1826,6 +1846,96 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		return p, nil
 	}
 	profile := p.IOProfile
+	if profile.Plutus != nil {
+		return p, errors.New(
+			"IO Plutus profile is unsupported by the live value generator",
+		)
+	}
+	if profile.Topology.Hosts > 1 {
+		return p, errors.New(
+			"IO profile has multiple producer targets; the live value generator requires exactly one",
+		)
+	}
+	generator := profile.Generator
+	if generator.TransactionCount == 0 || generator.TransactionCount > math.MaxInt ||
+		generator.InputsPerTx == 0 || generator.InputsPerTx > math.MaxInt ||
+		generator.OutputsPerTx == 0 || generator.OutputsPerTx > math.MaxInt ||
+		generator.FeeLovelace == 0 || generator.MinimumUTxOLovelace == 0 ||
+		generator.AddTxSize > math.MaxInt || generator.TTL == 0 {
+		return p, errors.New(
+			"IO profile generator workload cannot be executed by the live value generator",
+		)
+	}
+	rate, ok := new(big.Rat).SetString(generator.TransactionsPerSecond)
+	if !ok || rate.Sign() <= 0 {
+		return p, errors.New("IO profile generator rate is invalid")
+	}
+	rateValue, _ := rate.Float64()
+	rateText := strconv.FormatFloat(rateValue, 'g', -1, 64)
+	rateRoundTrip, ok := new(big.Rat).SetString(rateText)
+	if !ok || rateRoundTrip.Cmp(rate) != 0 {
+		return p, errors.New(
+			"IO profile generator rate cannot be represented by the live value generator",
+		)
+	}
+	if p.TransactionsPerSecond != 0 {
+		declared, valid := new(big.Rat).SetString(strconv.FormatFloat(
+			p.TransactionsPerSecond,
+			'g',
+			-1,
+			64,
+		))
+		if !valid || declared.Cmp(rate) != 0 {
+			return p, errors.New(
+				"live generator rate differs from the IO profile",
+			)
+		}
+	}
+	if p.TransactionCount != 0 && p.TransactionCount != generator.TransactionCount {
+		return p, errors.New(
+			"live generator transaction count differs from the IO profile",
+		)
+	}
+	if p.TransactionFeeLovelace != nil &&
+		*p.TransactionFeeLovelace != generator.FeeLovelace {
+		return p, errors.New(
+			"live generator transaction fee differs from the IO profile",
+		)
+	}
+	if p.MinimumUTxOLovelace != 0 &&
+		p.MinimumUTxOLovelace != generator.MinimumUTxOLovelace {
+		return p, errors.New(
+			"live generator minimum UTxO differs from the IO profile",
+		)
+	}
+	if p.InputsPerTx != nil && *p.InputsPerTx != generator.InputsPerTx {
+		return p, errors.New(
+			"live generator input count differs from the IO profile",
+		)
+	}
+	if p.OutputsPerTx != nil && *p.OutputsPerTx != generator.OutputsPerTx {
+		return p, errors.New(
+			"live generator output count differs from the IO profile",
+		)
+	}
+	if p.AddTxSize != nil && *p.AddTxSize != generator.AddTxSize {
+		return p, errors.New(
+			"live generator transaction padding differs from the IO profile",
+		)
+	}
+	if p.TransactionTTL != nil && *p.TransactionTTL != generator.TTL {
+		return p, errors.New(
+			"live generator transaction TTL differs from the IO profile",
+		)
+	}
+	p.TransactionsPerSecond = rateValue
+	p.TransactionCount = generator.TransactionCount
+	p.TransactionFeeLovelace = &generator.FeeLovelace
+	p.MinimumUTxOLovelace = generator.MinimumUTxOLovelace
+	p.InputsPerTx = &generator.InputsPerTx
+	p.OutputsPerTx = &generator.OutputsPerTx
+	p.AddTxSize = &generator.AddTxSize
+	p.TransactionTTL = &generator.TTL
 	if profile.Genesis.SlotDurationNS <= 0 ||
 		profile.Genesis.EpochLength == 0 ||
 		profile.Genesis.SecurityParameter == 0 ||

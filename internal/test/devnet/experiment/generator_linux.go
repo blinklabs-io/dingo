@@ -101,17 +101,41 @@ type ValueWorkloadSplitStep struct {
 	OutputLovelace uint64
 }
 
-// CompileValueWorkloadSplits reproduces the reference compiler's recursive
-// 30-output splitting plan for an independent input population.
-func CompileValueWorkloadSplits(
-	required, minimumOutput, fee uint64,
-) ([]ValueWorkloadSplitStep, uint64, error) {
-	if required == 0 || minimumOutput == 0 {
-		return nil, 0, errors.New(
-			"value workload requires positive funding and minimum output populations",
+// ValueWorkloadMinimumInput reproduces the reference compiler's value-workload
+// funding requirement for each benchmark input. Each transaction must fund all
+// outputs and its fee; integer division rounds down before the compiler adds
+// one lovelace.
+func ValueWorkloadMinimumInput(
+	inputs, outputs, minimumOutput, fee uint64,
+) (uint64, error) {
+	if inputs == 0 || outputs == 0 || minimumOutput == 0 {
+		return 0, errors.New(
+			"value workload requires positive input, output and minimum UTxO values",
 		)
 	}
-	value := minimumOutput
+	if outputs > (^uint64(0)-fee)/minimumOutput {
+		return 0, errors.New("value workload minimum input overflows")
+	}
+	total := minimumOutput*outputs + fee
+	minimumInput := total/inputs + 1
+	if minimumInput == 0 {
+		return 0, errors.New("value workload minimum input overflows")
+	}
+	return minimumInput, nil
+}
+
+// CompileValueWorkloadSplits reproduces the reference compiler's recursive
+// 30-output splitting plan for an independent input population. minimumInput
+// is the result of ValueWorkloadMinimumInput for an ordinary value workload.
+func CompileValueWorkloadSplits(
+	required, minimumInput, fee uint64,
+) ([]ValueWorkloadSplitStep, uint64, error) {
+	if required == 0 || minimumInput == 0 {
+		return nil, 0, errors.New(
+			"value workload requires positive funding and minimum input values",
+		)
+	}
+	value := minimumInput
 	remaining := required
 	fullSplits := make([]uint64, 0)
 	for remaining >= 30 {
@@ -287,9 +311,18 @@ func VerifyValueWorkloadScript(
 		w.RequiredFundingOutputs != w.TransactionCount*w.InputsPerTx {
 		return errors.New("value workload funding population mismatch")
 	}
+	minimumInput, err := ValueWorkloadMinimumInput(
+		w.InputsPerTx,
+		w.OutputsPerTx,
+		w.MinimumUTxOLovelace,
+		w.FeeLovelace,
+	)
+	if err != nil {
+		return err
+	}
 	splitSteps, actualFunding, err := CompileValueWorkloadSplits(
 		w.RequiredFundingOutputs,
-		w.MinimumUTxOLovelace,
+		minimumInput,
 		w.FeeLovelace,
 	)
 	if err != nil {

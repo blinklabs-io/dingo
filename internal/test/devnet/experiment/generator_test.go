@@ -167,7 +167,7 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 	t.Parallel()
 	raw := []byte(
-		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[1,1,1,1,1,1,1,1,1,1,1,1,1,1]]}]},{"Delay":1.25},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[7,7,7,7,7,7,7,7,7,7,7,7,7,7]]}]},{"Delay":1.25},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
 	)
 	want := ValueWorkloadEvidence{
 		TransactionsPerSecond:  2.5,
@@ -226,7 +226,7 @@ func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 		"cannot cover",
 	)
 	withoutOptionalActions := []byte(
-		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[1,1,1,1,1,1,1,1,1,1,1,1,1,1]]}]},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[7,7,7,7,7,7,7,7,7,7,7,7,7,7]]}]},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
 	)
 	want.AddTxSize = 0
 	want.InitCooldownSeconds = 0
@@ -301,6 +301,22 @@ func TestCompileValueWorkloadSplitsMatchesReferenceCompiler(t *testing.T) {
 	_, _, err := CompileValueWorkloadSplits(0, 10, 2)
 	require.Error(t, err)
 	_, _, err = CompileValueWorkloadSplits(30, ^uint64(0), 2)
+	require.ErrorContains(t, err, "overflows")
+}
+
+func TestValueWorkloadMinimumInputMatchesReferenceCompiler(t *testing.T) {
+	t.Parallel()
+	got, err := ValueWorkloadMinimumInput(2, 3, 1, 9)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, got)
+
+	got, err = ValueWorkloadMinimumInput(2, 2, 10_000_000, 1_000_000)
+	require.NoError(t, err)
+	require.EqualValues(t, 10_500_001, got)
+
+	_, err = ValueWorkloadMinimumInput(0, 1, 1, 1)
+	require.ErrorContains(t, err, "positive")
+	_, err = ValueWorkloadMinimumInput(1, 2, ^uint64(0), 1)
 	require.ErrorContains(t, err, "overflows")
 }
 

@@ -252,7 +252,7 @@ func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 		RequiredFundingOutputs: 62,
 		InitialFundingOutputs:  90,
 		FundingInput:           "abc#0",
-		FundingLovelace:        "100000000",
+		FundingLovelace:        "200000000",
 		FundingWallet:          "funds",
 		BenchmarkWallet:        "benchmark-inputs",
 		DestinationWallet:      "done",
@@ -288,7 +288,7 @@ func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 		"/trial/run",
 		"/trial/cardano",
 		workload.FundingInput,
-		json.Number("90000035"),
+		json.Number("135000485"),
 		workload,
 	)
 	require.ErrorContains(t, err, "cannot cover")
