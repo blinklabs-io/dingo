@@ -1917,29 +1917,6 @@ func (a *NodeAdapter) liveStake(
 	)
 }
 
-// addPoolRewardBalances adds each pool's delegated reward balances to its
-// UTxO stake. GetStakeByPools sums UTxO stake only, and its ledger callers
-// rely on that, so Blockfrost live stake adds the balances here.
-func addPoolRewardBalances(
-	db *database.Database,
-	poolKeyHashes [][]byte,
-	stakes map[string]uint64,
-	txn dbtypes.Txn,
-) error {
-	balances, err := db.Metadata().GetRewardBalanceByPools(poolKeyHashes, txn)
-	if err != nil {
-		return fmt.Errorf("get delegated reward balances: %w", err)
-	}
-	for pool, balance := range balances {
-		total, err := addCoin(stakes[pool], balance)
-		if err != nil {
-			return fmt.Errorf("live stake for pool %x: %w", pool, err)
-		}
-		stakes[pool] = total
-	}
-	return nil
-}
-
 func addCoin(a, b uint64) (uint64, error) {
 	if b > math.MaxUint64-a {
 		return 0, errors.New("coin amount overflows uint64")
@@ -2247,7 +2224,12 @@ func (a *NodeAdapter) PoolsExtended(
 		poolHashes = append(poolHashes, lcommon.PoolKeyHash(poolHash))
 	}
 
-	liveStakeByPool, _, err := db.Metadata().GetStakeByPools(
+	// The maintained pool_live_stake rows already hold each pool's UTxO
+	// stake plus its delegators' reward balances, as pool detail reads
+	// them. Summing reward balances per pool here instead joins every
+	// pending reward credit of the credited rounds, which takes tens of
+	// seconds on a synced network.
+	liveStakeByPool, _, err := db.Metadata().GetPoolLiveStakes(
 		poolKeyHashes,
 		txn.Metadata(),
 	)
@@ -2256,11 +2238,6 @@ func (a *NodeAdapter) PoolsExtended(
 			"get live stake by pools: %w",
 			err,
 		)
-	}
-	if err := addPoolRewardBalances(
-		db, poolKeyHashes, liveStakeByPool, txn.Metadata(),
-	); err != nil {
-		return nil, 0, err
 	}
 
 	activeStakeByPool := make(map[string]uint64, len(poolKeyHashes))
