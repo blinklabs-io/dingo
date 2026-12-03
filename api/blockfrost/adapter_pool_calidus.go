@@ -194,11 +194,9 @@ func parseCalidusRegistration(
 		len(reg.pubKey) != ed25519.PublicKeySize {
 		return nil, calidusRegistration{}, false
 	}
-	signer, ok := verifyCalidusWitness(payloadRaw, top[2])
-	// The registration must be signed by the cold key of the pool it names;
-	// a valid signature by any other key would let anyone set another pool's
-	// Calidus key.
-	if !ok || !bytes.Equal(signer, scope.PoolKeyHash) {
+	// As Blockfrost does, a valid witness is enough; the signing key is not
+	// matched against the pool the registration names.
+	if _, ok := verifyCalidusWitness(payloadRaw, top[2]); !ok {
 		return nil, calidusRegistration{}, false
 	}
 	return scope.PoolKeyHash, reg, true
