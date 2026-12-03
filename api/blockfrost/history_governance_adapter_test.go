@@ -299,6 +299,14 @@ func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
 		failed.Error.Message,
 	)
 
+	// Blockfrost answers 404 when the fetched document does not match the
+	// anchor's hash (the suite's "404 hash mismatch" fixture).
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
+		proposal.AnchorURL, models.OffchainMetadataStatusFailed,
+		models.OffchainFetchErrHashMismatch, nil)
+	_, err = fx.adapter.GovernanceProposalMetadata(ctx, ref)
+	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "a hash mismatch is not found")
+
 	content := []byte(`{"title":"x"}`)
 	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
 		proposal.AnchorURL, models.OffchainMetadataStatusFetched, "", content)

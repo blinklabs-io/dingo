@@ -506,8 +506,10 @@ func (a *NodeAdapter) GovernanceProposalMetadata(
 		Hash:      hex.EncodeToString(proposal.AnchorHash),
 	}
 	// A fetch that failed is reported, as Blockfrost does, with null content
-	// and the error object; only a document never fetched is not found.
-	if doc != nil && doc.Status == models.OffchainMetadataStatusFailed {
+	// and the error object. A document whose hash does not match the anchor
+	// is not found, as is one never fetched.
+	if doc != nil && doc.Status == models.OffchainMetadataStatusFailed &&
+		doc.LastError != models.OffchainFetchErrHashMismatch {
 		ret.Error = offchainFetchError(
 			"Voting Anchor", proposal.AnchorURL, proposal.AnchorHash, doc,
 		)
