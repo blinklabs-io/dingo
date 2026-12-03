@@ -54,6 +54,13 @@ func snapshotScheduleSettings() experiment.IOProfileNodeSettings {
 	}
 }
 
+func snapshotScheduleReferencePoint(slot uint64) *ReferencePoint {
+	return &ReferencePoint{
+		Slot: slot,
+		Hash: strings.Repeat("02", 32),
+	}
+}
+
 func scheduledDingoSnapshotRow(
 	t *testing.T,
 	actionID string,
@@ -136,8 +143,11 @@ func TestIOSnapshotScheduleAllowsHomogeneousReferenceRecording(t *testing.T) {
 		SelectedChain: snapshotScheduleSelected(6),
 		Reference:     []ReferenceObservation{start, completed},
 		ReferenceSnapshots: []ReferenceSnapshot{
-			{Observation: start},
-			{Observation: completed, Completed: true, Seconds: json.RawMessage("0.25")},
+			{Observation: start, Point: snapshotScheduleReferencePoint(4)},
+			{
+				Observation: completed, Point: snapshotScheduleReferencePoint(4),
+				Completed: true, Seconds: json.RawMessage("0.25"),
+			},
 		},
 		SlotClocks: []RecordedSlotClock{{Schedule: ioProjectionSchedule(base)}},
 	}
@@ -167,6 +177,7 @@ func TestIOSnapshotScheduleAllowsHomogeneousReferenceRecording(t *testing.T) {
 	require.Equal(t, "reference_snapshot_files_closed", evidence.Slots[0].Reference[0].Boundary)
 	require.EqualValues(t, 5, evidence.Slots[0].Reference[0].ScheduledSlot)
 	require.EqualValues(t, 6, evidence.Slots[0].Reference[0].TriggerSlot)
+	require.EqualValues(t, 4, evidence.Slots[0].Reference[0].TipSlot)
 }
 
 func TestIOSnapshotScheduleUsesEachNodesOwnFinalTip(t *testing.T) {
@@ -234,8 +245,11 @@ func TestIOSnapshotScheduleRetainsIndependentTriggerSlots(t *testing.T) {
 		SelectedChain: snapshotScheduleSelected(6),
 		Reference:     []ReferenceObservation{start, completed},
 		ReferenceSnapshots: []ReferenceSnapshot{
-			{Observation: start},
-			{Observation: completed, Completed: true, Seconds: json.RawMessage("0.25")},
+			{Observation: start, Point: snapshotScheduleReferencePoint(4)},
+			{
+				Observation: completed, Point: snapshotScheduleReferencePoint(4),
+				Completed: true, Seconds: json.RawMessage("0.25"),
+			},
 		},
 		SlotClocks: []RecordedSlotClock{{Schedule: ioProjectionSchedule(base)}},
 	}
@@ -325,4 +339,58 @@ func TestReferenceSnapshotScheduleRejectsStartOutsideTargetInterval(t *testing.T
 	}
 	_, err := pairReferenceSnapshots(boundaries, []uint64{5}, 10)
 	require.ErrorContains(t, err, "resolved chain slot")
+}
+
+func TestReferenceSnapshotScheduleRejectsInvalidNativePoints(t *testing.T) {
+	t.Parallel()
+	point := *snapshotScheduleReferencePoint(4)
+	other := point
+	other.Hash = strings.Repeat("03", 32)
+	tests := map[string]struct {
+		startPoint      *ReferencePoint
+		completionPoint *ReferencePoint
+		want            string
+	}{
+		"missing start point": {
+			completionPoint: &point,
+			want:            "lacks its native point",
+		},
+		"missing completion point": {
+			startPoint: &point,
+			want:       "lacks its native point",
+		},
+		"different points": {
+			startPoint: &point, completionPoint: &other,
+			want: "native points differ",
+		},
+		"point at schedule": {
+			startPoint:      snapshotScheduleReferencePoint(5),
+			completionPoint: snapshotScheduleReferencePoint(5),
+			want:            "does not precede its resolved chain slot",
+		},
+		"point after schedule": {
+			startPoint:      snapshotScheduleReferencePoint(6),
+			completionPoint: snapshotScheduleReferencePoint(6),
+			want:            "does not precede its resolved chain slot",
+		},
+		"genesis point": {
+			startPoint:      &ReferencePoint{Genesis: true},
+			completionPoint: &ReferencePoint{Genesis: true},
+			want:            "uses a genesis point",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			boundaries := []referenceSnapshotBoundary{
+				{slot: 6, point: test.startPoint},
+				{slot: 6, point: test.completionPoint, completed: true},
+			}
+			_, err := pairReferenceSnapshots(boundaries, []uint64{5}, 10)
+			if err == nil {
+				t.Fatal("accepted invalid reference snapshot native point evidence")
+			}
+			require.ErrorContains(t, err, test.want)
+		})
+	}
 }

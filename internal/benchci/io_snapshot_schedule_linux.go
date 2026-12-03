@@ -61,6 +61,7 @@ type IOSnapshotScheduleEvidence struct {
 
 type referenceSnapshotBoundary struct {
 	slot      uint64
+	point     *ReferencePoint
 	completed bool
 	boundary  IOSnapshotBoundary
 }
@@ -259,14 +260,16 @@ func referenceSnapshotBoundaries(
 				SourceSequence:  observation.Sequence,
 				JournalSequence: row.Sequence, JournalElapsedNS: row.ElapsedNS,
 			}
+			var point *ReferencePoint
 			if snapshot.Point != nil {
-				boundary.TipSlot = snapshot.Point.Slot
+				value := *snapshot.Point
+				point = &value
 			}
 			if snapshot.Completed {
 				boundary.Boundary = "reference_snapshot_files_closed"
 			}
 			result = append(result, referenceSnapshotBoundary{
-				slot: slot, completed: snapshot.Completed,
+				slot: slot, point: point, completed: snapshot.Completed,
 				boundary: boundary,
 			})
 		}
@@ -301,9 +304,30 @@ func pairReferenceSnapshots(
 				"reference snapshot completion cannot be bound to the resolved chain slot",
 			)
 		}
+		if start.point == nil || boundary.point == nil {
+			return nil, errors.New(
+				"reference snapshot boundary lacks its native point",
+			)
+		}
+		if start.point.Genesis || boundary.point.Genesis {
+			return nil, errors.New(
+				"reference scheduled snapshot uses a genesis point",
+			)
+		}
+		if *start.point != *boundary.point {
+			return nil, errors.New(
+				"reference snapshot boundary native points differ",
+			)
+		}
+		if boundary.point.Slot >= expected[len(completed)] {
+			return nil, errors.New(
+				"reference snapshot native point does not precede its resolved chain slot",
+			)
+		}
 		completion := boundary.boundary
 		completion.ScheduledSlot = expected[len(completed)]
 		completion.TriggerSlot = start.slot
+		completion.TipSlot = boundary.point.Slot
 		completed = append(completed, completion)
 		start = nil
 	}
