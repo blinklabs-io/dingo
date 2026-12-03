@@ -622,13 +622,14 @@ type TransactionPoolUpdateResponse struct {
 
 // TransactionPoolMetadataResponse represents a pool registration
 // certificate's metadata anchor and the off-chain fields fetched for it.
+// Every field is null for a certificate without a metadata anchor.
 type TransactionPoolMetadataResponse struct {
 	Ticker      *string `json:"ticker"`
 	Name        *string `json:"name"`
 	Description *string `json:"description"`
 	Homepage    *string `json:"homepage"`
-	Hash        string  `json:"hash"`
-	URL         string  `json:"url"`
+	Hash        *string `json:"hash"`
+	URL         *string `json:"url"`
 }
 
 // TransactionPoolRelayResponse represents one relay in a pool registration cert.

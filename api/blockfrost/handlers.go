@@ -2113,12 +2113,14 @@ func convertAddressAmounts(
 func transactionPoolMetadataResponse(
 	metadata *TransactionPoolMetadataInfo,
 ) *TransactionPoolMetadataResponse {
+	// Blockfrost left-joins the anchor, so a certificate without one still
+	// carries the metadata object, with every field null, never null itself.
 	if metadata == nil {
-		return nil
+		return &TransactionPoolMetadataResponse{}
 	}
 	return &TransactionPoolMetadataResponse{
-		Hash:        metadata.Hash,
-		URL:         metadata.URL,
+		Hash:        &metadata.Hash,
+		URL:         &metadata.URL,
 		Ticker:      metadata.Ticker,
 		Name:        metadata.Name,
 		Description: metadata.Description,
