@@ -25,8 +25,6 @@ const (
 	datumHashHexLen  = 64
 )
 
-// decodeHashOrWriteError decodes a path value that must be a hex hash of the
-// given length, answering 400 with message otherwise.
 // decodeHashOrWriteError decodes a script or datum hash path value. Blockfrost
 // does not validate these: a value that is not a hash names nothing, so it is
 // not found rather than malformed.

@@ -41,8 +41,10 @@ func TestHandleNumbersAboveBlockfrostRange(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, w.Code, path)
 		require.Equal(t, message, errorMessage(t, w.Body.String()), path)
 	}
+	// The largest in-range epoch passes validation and reaches the node,
+	// which the mock answers.
 	w := serve(t, &mockNode{}, "/api/v0/epochs/2147483647")
-	require.NotEqual(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, http.StatusOK, w.Code)
 }
 
 func TestNodeAdapterBlockNumberAboveBlockfrostRange(t *testing.T) {
