@@ -44,9 +44,16 @@ import (
 
 // drepPowerOps carries the dialect the maintenance statements need, so
 // functions that hold a queryer but no Store can maintain the table too.
-type drepPowerOps struct{ dialect Dialect }
+// store, when set, runs the credential reads on the write transaction's
+// prepared statements.
+type drepPowerOps struct {
+	dialect Dialect
+	store   *Store
+}
 
-func (s *Store) drepPower() drepPowerOps { return drepPowerOps{s.dialect} }
+func (s *Store) drepPower() drepPowerOps {
+	return drepPowerOps{dialect: s.dialect, store: s}
+}
 
 func (s *Store) trackDRepPower(
 	ctx context.Context,
@@ -70,12 +77,12 @@ func drepPowerFor(db queryer) drepPowerOps {
 	if wrapped, ok := unwrapDialectQueryer(db); ok {
 		switch wrapped.dialect {
 		case "postgres":
-			return drepPowerOps{PostgresDialect()}
+			return drepPowerOps{dialect: PostgresDialect()}
 		case "mysql":
-			return drepPowerOps{MySQLDialect()}
+			return drepPowerOps{dialect: MySQLDialect()}
 		}
 	}
-	return drepPowerOps{SQLiteDialect()}
+	return drepPowerOps{dialect: SQLiteDialect()}
 }
 
 // drepPowerKey is the row an account contributes to: a drep_voting_power
@@ -245,13 +252,17 @@ func (s drepPowerOps) readAccountPowers(
 ) (map[string]accountPower, map[string]poolSplit, error) {
 	out := make(map[string]accountPower, len(refs))
 	splits := make(map[string]poolSplit)
-	chunk := max(1, min(500, s.dialect.ParameterLimit()-2))
-	for _, part := range chunkByTag(refs, chunk) {
+	for _, part := range chunkByTag(refs, s.credentialChunk()) {
 		if err := s.readAccountPowerChunk(ctx, db, part, out, splits); err != nil {
 			return nil, nil, err
 		}
 	}
 	return out, splits, nil
+}
+
+// credentialChunk is the most credentials one read names.
+func (s drepPowerOps) credentialChunk() int {
+	return max(1, min(500, s.dialect.ParameterLimit()-2))
 }
 
 // readAccountPowerChunk adds the contributions of refs, which share one
@@ -263,10 +274,10 @@ func (s drepPowerOps) readAccountPowerChunk(
 	out map[string]accountPower,
 	splits map[string]poolSplit,
 ) error {
-	predicate, args := credentialRefsPredicate(
-		"a.credential_tag", "a.staking_key", refs,
+	predicate, args := paddedCredentialRefsPredicate(
+		"a.credential_tag", "a.staking_key", refs, s.credentialChunk(),
 	)
-	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(`
 SELECT a.credential_tag, a.staking_key, a.drep, a.drep_type, a.active,
        a.reward, r.utxo_stake, r.id, a.expiration_epoch,
        r.calculation_version, r.pool_key_hash, r.registered, r.reward_stake

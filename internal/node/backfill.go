@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/indexer"
 	dledger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
@@ -221,7 +222,8 @@ type Backfill struct {
 	// debitWithdrawals makes the replayed withdrawals of IndexBlocks debit
 	// account reward balances; the history backfill leaves it false and keeps
 	// the imported balances.
-	debitWithdrawals bool
+	debitWithdrawals      bool
+	foldWithdrawalCredits indexer.WithdrawalCreditFolder
 	// indexedTxs counts the transaction bodies applied since IndexBlocks
 	// last reset it.
 	indexedTxs   uint64
@@ -1692,6 +1694,15 @@ func (b *Backfill) processBlockTxsBatched(
 				ctx, level, point, txn,
 			); err != nil {
 				return err
+			}
+			if err := b.prepareWithdrawalDebit(ctx, txn, level); err != nil {
+				return fmt.Errorf(
+					"preparing withdrawal debit at slot %d tx %d body %d: %w",
+					point.Slot,
+					txIndex,
+					levelIndex,
+					err,
+				)
 			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx,

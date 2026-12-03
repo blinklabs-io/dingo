@@ -141,20 +141,20 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 	for _, pool := range active {
 		activeSet[pool] = struct{}{}
 	}
-	previous, err := c.db.GetPoolStakeSnapshotsByEpoch(base.BaseEpoch, "mark", txn)
+	previous, err := c.db.GetRewardPoolInputs(base.BaseEpoch, txn)
 	if err != nil {
-		return nil, fmt.Errorf("get previous pool snapshots: %w", err)
+		return nil, fmt.Errorf("get previous reward pool inputs: %w", err)
 	}
 	if len(previous) == 0 {
 		return nil, fmt.Errorf(
-			"%w: no pool snapshots of the base epoch", errIncrementalUnavailable,
+			"%w: no reward pool inputs of the base epoch", errIncrementalUnavailable,
 		)
 	}
 	previousSet := make(map[lcommon.PoolKeyHash]struct{}, len(previous))
-	for _, snapshot := range previous {
-		hash, err := lcommon.NewBlake2b224Checked(snapshot.PoolKeyHash)
+	for _, input := range previous {
+		hash, err := lcommon.NewBlake2b224Checked(input.PoolKeyHash)
 		if err != nil {
-			return nil, fmt.Errorf("previous pool snapshot key: %w", err)
+			return nil, fmt.Errorf("previous reward pool input key: %w", err)
 		}
 		previousSet[lcommon.PoolKeyHash(hash)] = struct{}{}
 	}
@@ -174,17 +174,19 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 		delegated = append(delegated, pool.PoolKeyHash)
 	}
 
-	// A credential delegated to a pool whose activity changed has a stake
-	// input that appeared or went with no write to its live row.
-	var flipped [][]byte
-	for pool := range aggregates {
-		_, now := activeSet[pool]
-		_, before := previousSet[pool]
-		if now != before {
-			flipped = append(flipped, append([]byte(nil), pool[:]...))
+	// Delegators can re-enter the reward inputs when an active pool's
+	// registration is repaired, even though the pool never left the mark
+	// snapshot and none of its delegators changed. Get pointer inputs below
+	// even when a pool has no stake in the live aggregates.
+	var changedPools [][]byte
+	for pool, aggregate := range aggregates {
+		_, active := activeSet[pool]
+		_, hadInputs := previousSet[pool]
+		if (active && !hadInputs && aggregate.stake > 0) || (!active && hadInputs) {
+			changedPools = append(changedPools, append([]byte(nil), pool[:]...))
 		}
 	}
-	flippedRefs, err := capture.GetLivePoolDelegators(flipped, txn)
+	changedPoolRefs, err := capture.GetLivePoolDelegators(changedPools, txn)
 	if err != nil {
 		return nil, fmt.Errorf("get delegators of changed pools: %w", err)
 	}
@@ -213,7 +215,7 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 	for _, ref := range base.Dirty {
 		add(ref)
 	}
-	for _, ref := range flippedRefs {
+	for _, ref := range changedPoolRefs {
 		add(ref)
 	}
 	pointerRefs := make([]models.StakeCredentialRef, 0, len(pointerInputs))

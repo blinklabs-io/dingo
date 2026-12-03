@@ -77,8 +77,10 @@ func (s drepPowerOps) readPendingByEpoch(
 	refs []models.StakeCredentialRef,
 	out map[string]accountPower,
 ) error {
-	predicate, args := credentialRefsPredicate("credential_tag", "staking_key", refs)
-	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+	predicate, args := paddedCredentialRefsPredicate(
+		"credential_tag", "staking_key", refs, s.credentialChunk(),
+	)
+	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(
 		`SELECT credential_tag, staking_key, epoch,
        SUM(CAST(amount AS `+s.castType()+`))
 FROM reward_account_output

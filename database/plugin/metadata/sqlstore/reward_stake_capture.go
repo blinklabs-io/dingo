@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -547,6 +548,27 @@ func credentialRefsPredicate(
 	}
 	return "(" + tagColumn + " = ? AND " + keyColumn + " IN (" +
 		bindPlaceholders(len(refs)) + "))", args
+}
+
+// paddedCredentialRefsPredicate is credentialRefsPredicate with the key
+// list padded with NULL, which matches no key, to the next power of two, at
+// most limit, so one statement text serves every count up to its size.
+func paddedCredentialRefsPredicate(
+	tagColumn, keyColumn string,
+	refs []models.StakeCredentialRef,
+	limit int,
+) (string, []any) {
+	size := min(1<<bits.Len(uint(len(refs)-1)), max(limit, len(refs)))
+	args := make([]any, 0, size+1)
+	args = append(args, int64(refs[0].Tag))
+	for _, ref := range refs {
+		args = append(args, ref.Key)
+	}
+	for len(args) <= size {
+		args = append(args, nil)
+	}
+	return "(" + tagColumn + " = ? AND " + keyColumn + " IN (" +
+		bindPlaceholders(size) + "))", args
 }
 
 // chunkByTag splits refs into runs of at most size that share a credential

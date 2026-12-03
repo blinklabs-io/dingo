@@ -649,14 +649,14 @@ type TransactionPoolRetireResponse struct {
 
 // TransactionRedeemerResponse represents one Plutus redeemer.
 type TransactionRedeemerResponse struct {
-	DatumHash        *string `json:"datum_hash"`
-	TxIndex          int     `json:"tx_index"`
-	Purpose          string  `json:"purpose"`
-	ScriptHash       string  `json:"script_hash"`
-	RedeemerDataHash string  `json:"redeemer_data_hash"`
-	UnitMem          string  `json:"unit_mem"`
-	UnitSteps        string  `json:"unit_steps"`
-	Fee              string  `json:"fee"`
+	DatumHash        string `json:"datum_hash"`
+	TxIndex          int    `json:"tx_index"`
+	Purpose          string `json:"purpose"`
+	ScriptHash       string `json:"script_hash"`
+	RedeemerDataHash string `json:"redeemer_data_hash"`
+	UnitMem          string `json:"unit_mem"`
+	UnitSteps        string `json:"unit_steps"`
+	Fee              string `json:"fee"`
 }
 
 // TransactionRequiredSignerResponse represents one required signing key hash.

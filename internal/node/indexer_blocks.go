@@ -38,9 +38,26 @@ var (
 	_ indexer.WithdrawalDebiter = (*Backfill)(nil)
 )
 
-// DebitWithdrawals sets whether the withdrawals IndexBlocks replays debit
-// account reward balances.
-func (b *Backfill) DebitWithdrawals(on bool) { b.debitWithdrawals = on }
+// DebitWithdrawals enables debits against indexed reward balances and folds
+// deferred credits first when the writer supplies a folder.
+func (b *Backfill) DebitWithdrawals(fold indexer.WithdrawalCreditFolder) {
+	b.debitWithdrawals = true
+	b.foldWithdrawalCredits = fold
+}
+
+func (b *Backfill) prepareWithdrawalDebit(
+	ctx context.Context,
+	txn *database.Txn,
+	tx lcommon.Transaction,
+) error {
+	if b.foldWithdrawalCredits == nil {
+		return nil
+	}
+	if err := b.foldWithdrawalCredits(ctx, txn, tx); err != nil {
+		return fmt.Errorf("credit withdrawn rewards: %w", err)
+	}
+	return nil
+}
 
 // AbortIndexing drops the running nonce and epoch state, so the next
 // IndexBlocks call rebuilds it from the stored parent.

@@ -146,7 +146,16 @@ conflict with a stored spend is reported. The same queue holds each
 transaction's `address_transaction` rows: the addresses of an input, collateral
 or reference input the batch inserted come from memory, and those of a stored
 one from the same lookup (`spendLookup` also returns the payment credential), so
-the batch reads no input address per transaction. A spend's stake delta joins the
+the batch reads no input address per transaction. The queue also holds each
+transaction's `utxo_collateral_edge` and `utxo_reference_edge` rows, in input
+order and naming each output once per set: the id of an output the batch
+inserted comes from memory and that of a stored one from the same lookup, and
+an output with no stored row has no edge. The flush that queues the batch's
+address rows writes the edges on their own first, by multi-row
+`INSERT ... ON CONFLICT (utxo_id, tx_id) DO NOTHING`, so a
+transaction the batch applies twice keeps one edge per output. While edges are
+queued, every statement on the batch's transaction that names an edge table
+writes them first (`barrierQueryer`). A spend's stake delta joins the
 accumulator's queued deltas only when its row is written, so a reader that nets
 those deltas against `utxo` counts it once. While spends are queued, every
 statement on the batch's transaction that names `utxo_spend` or
@@ -330,6 +339,15 @@ Test stores can defer hot-statement preparation until first use. A statement
 first used inside a transaction is prepared on that transaction's connection
 and reused until commit or rollback, which closes it and releases its cache
 entry. It never requests another connection from the write pool.
+
+A multi-row statement whose text depends on its row count runs on the write
+transaction's own prepared statements, one per text, which die with the
+transaction. The writes a replay batch issues many times per transaction take
+their row counts from a bounded set, so a later write reuses the statement
+instead of parsing a new text: the queued outputs are written in statements
+of the largest count the parameter limit allows and then of descending powers
+of two, and the account reads that keep the DRep power aggregates current pad
+their credential list with NULL to the next power of two.
 
 Applying a transaction inserts its identity row, `INSERT INTO "transaction"
 (hash) ... ON CONFLICT (hash) DO NOTHING` (the existing id is read back on a
@@ -4208,7 +4226,9 @@ corrected for the batches the capture's transaction has staged, the credentials
 with a `&` row at or above the cutoff of the stake capture record (`+`), the
 credentials touched by staged batches, those with unfolded reward credits and
 the owners the last stored set flags. The capture then reads the stake input of
-those credentials, adds the delegators of pools whose activity changed and the
+those credentials, adds the delegators of each pool that entered or left the
+active set, or is active with stake and no input row in the base epoch's stored
+set (a registration repaired without the pool leaving the mark snapshot), and the
 pointer stake, and `SaveRewardStakeInputDelta` stores the stake set as the
 change from the base epoch's: each candidate's open span, found through the `*`
 row, is closed and reopened when its input changed, opened when new and closed
@@ -5090,15 +5110,15 @@ the per-pool precompute does not take (the first Shelley round, a replayed
 round, a round before Allegra) is computed at the boundary.
 
 The credits stay unfolded, as in the ledger: every reader of an account's
-reward adds the credits of the credited rounds that are not folded. The block
-indexer checks a withdrawal against the stored balance, so before each run of
-blocks the deriver writes the unfolded credits of every credential a block of
-the run withdraws from to its account (`FoldWithdrawals`), with the journal rows
-a boundary credit writes. At the start of each batch it also folds one chunk
-(5000 credits) of the oldest credited round older than the newest two
-(`compactRewardCredits`), which bounds the unfolded set the readers add. A
-rollback clears the folded flags and removes the journal rows of the rounds it
-passes.
+reward adds the credits of the credited rounds that are not folded. Before a
+valid transaction body debits a reward account, the deriver folds that
+account's credits into its balance with the journal rows a boundary credit
+writes. This follows replay order in ranking blocks and certified Leios
+closures, including Dijkstra children. At the start of each batch it also
+folds one chunk (5000 credits) of the oldest credited round older than the
+newest two (`compactRewardCredits`), which bounds the unfolded set the readers
+add. A rollback clears the folded flags and removes the journal rows of the
+rounds it passes.
 
 `pparam_update`, certificates, transactions and UTxOs are derived by block
 replay and not copied. An empty IndexerDB on a chain that starts at genesis is
@@ -6419,7 +6439,7 @@ process the same pointer unless the claim expires before a result is recorded.
 | `reward_stake_input_span` | `id`, `pool_key_hash`, `staking_key`, `credential_tag`, `first_epoch`, `last_epoch`, `stake`, `owner`, `registered` | PK `id`; unique `idx_reward_stake_input_span_cred_first` `(credential_tag, staking_key, first_epoch)`; indexes `idx_reward_stake_input_span_first` `(first_epoch)`, `idx_reward_stake_input_span_last_first` `(last_epoch, first_epoch)` | One credential's stake input values for the epochs `first_epoch` through `last_epoch`; `last_epoch` is the largest signed 64-bit integer while the values are current. The set of a delta epoch `e` is the spans with `first_epoch <= e <= last_epoch`. A capture compares its distribution with the current spans, closes those whose values changed or whose credential left (`last_epoch` becomes the previous epoch) and inserts a span from the capture epoch for each changed or new credential. Rollback to a slot, and removal of the newest delta epoch, delete the spans starting at or after the first undone epoch and reopen the spans closed by those captures. Pruning below an epoch deletes the marks below it and the spans whose `last_epoch` is below it; a span still current is kept whatever epoch it started in. |
 | `reward_stake_input_epoch` | `epoch`, `captured_slot`, `boundary_slot`, `row_count` | PK `epoch` | Marks an epoch whose stake inputs are a delta set, with the slot pair every credential of the capture shares and the number of credentials. An epoch with no mark is read from `reward_stake_input`. A capture that carries mixed slots, a repeated credential or no credential, or that lands below a later delta epoch, is written as full rows. Migration `reward-stake-input-delta` creates both tables; epochs already in `reward_stake_input` need no conversion. |
 | `reward_stake_dirty` | `credential_tag`, `staking_key` | PK `(credential_tag, staking_key)` | The credentials whose `reward_live_stake` row changed pool, registration or stake since the last epoch-boundary capture began. Every writer of such a row records the credential where it moves the credential's `pool_live_stake` share (`addShareChange`, through the same `drep_voting_power` batch), and `ClearDelegationsToRetiredPool` records every credential of the pool. `BeginRewardStakeCapture` reads and empties it at the SNAP point, so a change after that read, a POOLREAP clear or a post-SNAP credit, belongs to the next capture. `FinalizeRewardStakeCapture` re-adds the credentials whose stake input was formed from pointer stake or unfolded reward credits, which change with no row write. Created by migration `reward-stake-capture`. |
-| `reward_stake_capture_base` | `id`, `epoch`, `valid`, `base_epoch`, `expiry_epoch` | PK `id` (one row) | The capture that began last: its epoch, whether its stored stake inputs are complete (`valid`, set by `FinalizeRewardStakeCapture` for a capture of the live SNAP-point read), the earlier epoch its dirty set is measured against (`base_epoch`, -1 when it read every credential) and the CIP-0163 gate epoch it read under (`expiry_epoch`, 0 for off; added by migration `pool-expiring-stake`). A gated capture takes the pool totals less the `pool_expiring_stake` rows below its gate, leaves expired accounts out of the unfolded credits and of `GetLiveStakeInputsForCredentials`, and reads again the accounts whose `expiration_epoch` lies between the base's gate and its own (`idx_account_expiration_epoch`). `RenewAccountExpirations` marks its credentials in `reward_stake_dirty`; the activation stamp and its reset set `valid` false. The next capture reads only the changes when `valid` holds, `epoch` is the stored delta epoch just below it and no delta epoch at or above it exists; otherwise, and after a rebuild of `reward_live_stake` or any full write of a stake input set (both set `valid` false), it reads every credential and logs the reason. The incremental capture writes through `SaveRewardStakeInputDelta`: only the dirty, pointer, unfolded-credit and pool-owner credentials, and the delegators of a pool whose activity changed, are compared with their open spans. A serving node stages the capture's inputs, with the delta's candidates and excluded pools, and writes them in the boundary transaction after the rest of the rollover (`DeferredRewardStakeInputs.Write`): through the same delta or set writer, then `FinalizeRewardStakeCapture`, so a deferred capture is the base of the next one like any other. A boundary with no usable previous capture leaves the read to the background snapshot job, which writes the inputs in its own transaction (`DeferredEpochBoundarySnapshot.Write`) and then calls `FinalizeRewardStakeCapture`. |
+| `reward_stake_capture_base` | `id`, `epoch`, `valid`, `base_epoch`, `expiry_epoch` | PK `id` (one row) | The capture that began last: its epoch, whether its stored stake inputs are complete (`valid`, set by `FinalizeRewardStakeCapture` for a capture of the live SNAP-point read), the earlier epoch its dirty set is measured against (`base_epoch`, -1 when it read every credential) and the CIP-0163 gate epoch it read under (`expiry_epoch`, 0 for off; added by migration `pool-expiring-stake`). A gated capture takes the pool totals less the `pool_expiring_stake` rows below its gate, leaves expired accounts out of the unfolded credits and of `GetLiveStakeInputsForCredentials`, and reads again the accounts whose `expiration_epoch` lies between the base's gate and its own (`idx_account_expiration_epoch`). `RenewAccountExpirations` marks its credentials in `reward_stake_dirty`; the activation stamp and its reset set `valid` false. The next capture reads only the changes when `valid` holds, `epoch` is the stored delta epoch just below it and no delta epoch at or above it exists; otherwise, and after a rebuild of `reward_live_stake` or any full write of a stake input set (both set `valid` false), it reads every credential and logs the reason. The incremental capture writes through `SaveRewardStakeInputDelta`: only the dirty, pointer, unfolded-credit and pool-owner credentials, and the delegators of a pool whose reward participation changed, are compared with their open spans. This includes a pool that remains active but returns to the reward inputs after its registration is repaired. A serving node stages the capture's inputs, with the delta's candidates and excluded pools, and writes them in the boundary transaction after the rest of the rollover (`DeferredRewardStakeInputs.Write`): through the same delta or set writer, then `FinalizeRewardStakeCapture`, so a deferred capture is the base of the next one like any other. A boundary with no usable previous capture leaves the read to the background snapshot job, which writes the inputs in its own transaction (`DeferredEpochBoundarySnapshot.Write`) and then calls `FinalizeRewardStakeCapture`. |
 | `reward_pool_output` | `id`, `epoch`, `pool_key_hash`, `apparent_performance`, `optimal_reward`, `total_reward`, `leader_reward`, `member_reward_total`, `owner_stake`, `undistributed`, `unspendable`, `captured_slot`, `boundary_slot` | PK `id`; unique `(epoch, pool_key_hash)`; indexes `captured_slot`, `boundary_slot` | Persisted per-pool reward-calculation results. Replacing a provisional reward snapshot invalidates rows for the same epoch. The IndexerDB retains it for the life of the database, so it is the durable per-pool reward result for any closed epoch there; the ledger prunes it to the reward window with `reward_account_output` through the ledger's staging path, which also prunes the live set's derived reward rows; a SQL store's `DeleteRewardStateBeforeEpoch` deletes only `reward_stake_input` (with its `reward_stake_input_span` and `reward_stake_input_epoch` delta rows) and `reward_account_output` (see the retention note below). |
 | `reward_account_output` | `id`, `epoch`, `credential_tag`, `staking_key`, `pool_key_hash`, `reward_type`, `amount`, `spendable`, `guarded`, `captured_slot`, `boundary_slot`, `folded` | PK `id`; unique `idx_reward_account_output_epoch_pool_cred_type` `(epoch, pool_key_hash, credential_tag, staking_key, reward_type)`; credential index `idx_reward_account_output_credential_epoch` `(credential_tag, staking_key, epoch, pool_key_hash, reward_type)`; pending index `(spendable, guarded, folded, epoch)`; index `captured_slot` (migration 57 replaced the epoch-leading unique, the two credential indexes with `spendable`/`guarded` in the key, the credential covering index of migration 54 and the `boundary_slot` index) | Persisted per-account reward-calculation results, invalidated together with pool outputs when snapshot inputs are replaced. `spendable = false` records deregistration; `guarded = true` records a CIP-0163 expiry guard. `folded = true` records that a credited round's row has been written to `account.reward` (see "Credited reward rounds"). Credential reads (reward history, count, pending credits, folds, claims) filter `spendable`, `guarded` and `folded` as boolean expressions on rows found through the credential index; written as equalities they match the pending index's flag prefix, which SQLite prefers and which walks every unfolded row. The flags are in no credential-keyed index key, so a fold or a flag change moves no entry of an index spanning the table's whole history, and the unique index is pool-ordered so the pool-at-a-time precompute appends to it. |
 | `reward_credit_round` | `snapshot_epoch`, `boundary_slot` | PK `snapshot_epoch`; index `boundary_slot` | One row for a reward round applied at an epoch boundary while its per-account credits remain in `reward_account_output`. Bounded relational membership lets balance readers include all pending rounds without generating a growing SQL parameter list. Rollback removes rows by `boundary_slot`; migration 31 imports the previous `sync_state` JSON list. `Database.DeleteRewardStateAfterSlot` removes rows the same way (unfolding any already-folded `reward_account_output` row for the removed round first). |
@@ -9410,14 +9430,13 @@ them sees the sentinel as `ErrAddressSummaryTooLarge`.
 ### `GetUtxoBalanceByAddress`
 
 Reads live-UTxO balances for an address (used by the Blockfrost
-`/addresses/{address}` summary for a bare payment credential; a full address
-needs the exact-address CBOR comparison, so its summary instead reads keyset
-pages of coarse credential candidates through
-`Database.UtxosByAddressWithOrdering`, keeps outputs whose decoded address
-matches, folds them into big-integer sums, and reads
-every candidate; an in-process limit fails with `ErrAddressSummaryTooLarge`).
-Amounts are stored as text, so the store sums them in Go rather than
-with SQL `SUM`, checking for `uint64` overflow.
+`/addresses/{address}` summary for a bare payment credential). A full address
+summary reads live outputs in keyset pages from the rendered-address index
+once its backfill is complete. While the index is incomplete, the summary
+reads coarse credential candidates and compares decoded addresses. Both paths
+fold the matched outputs into big-integer sums and count the rows they read
+against the configured budget. The bare-credential aggregate sums text amounts
+in Go with `uint64` overflow checks.
 
 `models.AddressBalanceLimits` bounds the read: `MaxUtxos` adds a `LIMIT` of one
 row past the limit to the lovelace scan, and `MaxAssets` stops the asset scan
@@ -10780,6 +10799,13 @@ A withdrawal is `coin`, so `withdrawals_sum` must total a value in the
 `uint64` range and any other total is an error. A MIR reward is `delta_coin`,
 so `reserves_sum` and `treasury_sum` are accumulated as signed unbounded values
 and are rendered with their sign.
+
+The account route reports `rewards_sum` as `withdrawals_sum` plus
+`withdrawable_amount`. A reward balance changes only by credits and
+withdrawals, and an account cannot deregister while it holds a balance, so
+every credit is either withdrawn or still held. MIR credits land in the same
+balance and are counted, as Blockfrost's `rewards_sum` counts instant rewards
+alongside reporting them again in `reserves_sum` and `treasury_sum`.
 
 ### `GetStakeRegistrationsByCredential`
 

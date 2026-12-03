@@ -1251,6 +1251,7 @@ func TestNodeAdapterAddressPointerIncludesSnapshotUtxos(t *testing.T) {
 	t.Parallel()
 
 	adapter, store, db := newDBBackedAdapter(t)
+	markAddressIndexIncomplete(t, db)
 
 	paymentHash := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
 	wantAddr := testPointerAddress(t, paymentHash, 0x01)
@@ -1337,7 +1338,8 @@ func TestNodeAdapterAddressPointerIncludesSnapshotUtxos(t *testing.T) {
 func TestNodeAdapterAddressPointerRejectsMissingCandidateCbor(t *testing.T) {
 	t.Parallel()
 
-	adapter, store, _ := newDBBackedAdapter(t)
+	adapter, store, db := newDBBackedAdapter(t)
+	markAddressIndexIncomplete(t, db)
 
 	paymentHash := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
 	addr := testPointerAddress(t, paymentHash, 0x01)

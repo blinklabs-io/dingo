@@ -168,6 +168,9 @@ func (b *Backfill) indexClosure(
 			); err != nil {
 				return err
 			}
+			if err := b.prepareWithdrawalDebit(ctx, txn, level); err != nil {
+				return err
+			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx, level, point, storageIndex,
 				updateEpoch, paramUpdates,
