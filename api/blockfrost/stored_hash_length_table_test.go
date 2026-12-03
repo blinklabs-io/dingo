@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -385,5 +386,43 @@ func TestBlockfrostRejectsMalformedStoredHashes(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 			require.ErrorContains(t, err, "invalid blake2b-224 hash")
 		})
+	}
+}
+
+// A node with no epoch yet lists no pools rather than failing the request.
+func TestNodeAdapterPoolsExtendedEmptyBeforeFirstEpoch(t *testing.T) {
+	t.Parallel()
+	adapter, _, _ := newDBBackedAdapter(t)
+	pools, total, err := adapter.PoolsExtended(
+		context.Background(), PaginationParams{Count: 10, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Empty(t, pools)
+	require.Zero(t, total)
+}
+
+// The CIP-0008 hashed flag is a boolean (or 0/1) in the unprotected header;
+// anything else makes the witness malformed rather than unhashed.
+func TestCose1HashedFlag(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		header        any
+		hashed, valid bool
+	}{
+		"absent":          {map[string]any{}, false, true},
+		"true":            {map[string]any{"hashed": true}, true, true},
+		"false":           {map[string]any{"hashed": false}, false, true},
+		"one":             {map[string]any{"hashed": uint64(1)}, true, true},
+		"two":             {map[string]any{"hashed": uint64(2)}, false, false},
+		"text":            {map[string]any{"hashed": "yes"}, false, false},
+		"not a map, text": {"hashed", false, false},
+	} {
+		raw, err := cbor.Encode(tc.header)
+		require.NoError(t, err, name)
+		hashed, valid := cose1Hashed(raw)
+		require.Equal(t, tc.valid, valid, name)
+		if valid {
+			require.Equal(t, tc.hashed, hashed, name)
+		}
 	}
 }

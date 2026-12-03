@@ -16,10 +16,12 @@ package blockfrost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -100,6 +102,10 @@ func (a *NodeAdapter) activePoolKeyHashPage(
 			return db.GetActivePoolKeyHashesOrdered(ctx, txn)
 		},
 	)
+	if errors.Is(err, dbtypes.ErrNoEpochData) {
+		// A node with no epoch yet has no active pools.
+		return [][]byte{}, 0, nil
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get active pool key hashes ordered: %w",

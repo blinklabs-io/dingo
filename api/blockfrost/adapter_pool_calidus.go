@@ -249,9 +249,21 @@ func verifyCalidusWitness(payloadRaw, witnessesRaw []byte) ([]byte, bool) {
 		return nil, false
 	}
 	signed := lcommon.Blake2b256Hash(payloadRaw).Bytes()
-	var hashed uint64
-	if _, err := cbor.Decode(sign1[1], &hashed); err == nil && hashed == 1 {
+	hashed, ok := cose1Hashed(sign1[1])
+	if !ok {
+		return nil, false
+	}
+	if hashed {
 		signed = lcommon.Blake2b224Hash(signed).Bytes()
+	}
+	// A payload carried in the COSE_Sign1 must be the one the registration
+	// derives; a detached (null) payload is the derived one.
+	var carried []byte
+	if _, err := cbor.Decode(sign1[2], &carried); err != nil {
+		return nil, false
+	}
+	if carried != nil && !bytes.Equal(carried, signed) {
+		return nil, false
 	}
 	message, err := cbor.Encode([]any{
 		"Signature1", protected, []byte{}, signed,
@@ -263,4 +275,36 @@ func verifyCalidusWitness(payloadRaw, witnessesRaw []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return keyHash, true
+}
+
+// cose1Hashed reads the CIP-0008 "hashed" flag from a COSE_Sign1 unprotected
+// header: absent means false, and a value other than a boolean, 0 or 1 is
+// malformed.
+func cose1Hashed(raw []byte) (bool, bool) {
+	var header any
+	if _, err := cbor.Decode(raw, &header); err != nil {
+		return false, false
+	}
+	value := header
+	if m, isMap := header.(map[any]any); isMap {
+		v, present := m["hashed"]
+		if !present {
+			return false, true
+		}
+		value = v
+	}
+	switch v := value.(type) {
+	case nil:
+		return false, true
+	case bool:
+		return v, true
+	case uint64:
+		switch v {
+		case 0:
+			return false, true
+		case 1:
+			return true, true
+		}
+	}
+	return false, false
 }
