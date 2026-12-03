@@ -69,6 +69,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/kes"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
@@ -3329,6 +3330,15 @@ func TestLedgerStateConfigCallbacksTolerateMissingOuroboros(t *testing.T) {
 		assert.ErrorIs(t, err, ledger.ErrEndorserBlockFetchNoPeer)
 	})
 
+	t.Run("cached endorser block check returns an error", func(t *testing.T) {
+		t.Parallel()
+		cfg := newConfig(t)
+		require.ErrorIs(
+			t, cfg.ValidateAvailableLeiosAnnouncement(t.Context(), nil),
+			errOuroborosNotStarted,
+		)
+	})
+
 	t.Run("blockfetch range request returns an error", func(t *testing.T) {
 		t.Parallel()
 		cfg := newConfig(t)
@@ -3368,6 +3378,50 @@ func TestLedgerStateConfigCallbacksDelegateOnceOuroborosExists(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errOuroborosNotStarted)
+}
+
+func TestLedgerStateConfigCachedLeiosAnnouncementDelegates(t *testing.T) {
+	t.Parallel()
+
+	rawHex, err := os.ReadFile(
+		"ouroboros/testdata/musashi_type8_dijkstra_header.hex",
+	)
+	require.NoError(t, err)
+	raw, err := hex.DecodeString(strings.TrimSpace(string(rawHex)))
+	require.NoError(t, err)
+	header, err := dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+	endorserHash := lcommon.Blake2b256Hash([]byte("endorser block"))
+	announcement, err := cbor.Encode([]any{endorserHash.Bytes(), uint64(1234)})
+	require.NoError(t, err)
+	header.LeiosHeaderExtension[1] = announcement
+	header.SetCbor(nil)
+	raw, err = header.MarshalCBOR()
+	require.NoError(t, err)
+	header, err = dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+	gotHash, _, announced := header.LeiosAnnouncement()
+	require.True(t, announced)
+	require.Equal(t, endorserHash, gotHash)
+
+	n, _ := newLiveLifecycleTestNode(t, 1)
+	networking := n.ouroborosConfig
+	networking.EnableLeios = true
+	networking.LeiosAnnouncementLedger = n.ledgerState
+	o, err := ouroborosPkg.NewOuroboros(networking)
+	require.NoError(t, err)
+	previous := n.ouroborosRef.Swap(o)
+	t.Cleanup(func() {
+		n.ouroborosRef.Store(previous)
+		require.NoError(t, o.Close())
+	})
+
+	cfg := n.ledgerStateConfig()
+	require.ErrorIs(
+		t,
+		cfg.ValidateAvailableLeiosAnnouncement(t.Context(), header),
+		ledger.ErrLeiosValidationParentUnavailable,
+	)
 }
 
 func TestLedgerStateConfigValidatesMusashiBlocks(t *testing.T) {

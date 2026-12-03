@@ -1747,7 +1747,7 @@ func (d *Database) CountTransactionsByAddress(
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
 	}
-	indexed, err := d.exactAddressIndexComplete(txn)
+	indexed, err := d.ExactAddressIndexComplete(txn)
 	if err != nil {
 		return 0, err
 	}

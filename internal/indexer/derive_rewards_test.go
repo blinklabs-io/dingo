@@ -93,8 +93,8 @@ func rewardBalance(
 	return uint64(account.Reward), pending
 }
 
-// A credential a block withdraws from has its unfolded credits written to its
-// account before the block is indexed; every other credential keeps them
+// A credential a transaction withdraws from has its unfolded credits written
+// to its account before the debit. Every other credential keeps them
 // pending, and its balance, with them, is unchanged.
 func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	t.Parallel()
@@ -135,9 +135,7 @@ func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Transaction(t.Context(), true).Do(
 		func(txn *database.Txn) error {
-			return d.foldWithdrawalsOf(
-				t.Context(), txn, []lcommon.Transaction{tx},
-			)
+			return d.FoldWithdrawalCredits(t.Context(), txn, tx)
 		},
 	))
 

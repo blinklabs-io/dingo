@@ -1293,6 +1293,7 @@ func (s *Store) setTransactionWithAccumulator(
 		}
 		replay = batchedAccumulator.replay
 		replay.stagedAddresses = nil
+		replay.stagedEdges = nil
 		replay.stagedFresh = false
 		replay.stagedOutputs = replayOutputs{}
 		if transaction, ok := txn.(*sqlTxn); ok {

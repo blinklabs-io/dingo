@@ -3372,45 +3372,51 @@ func exactAddressCandidates(
 	return pattern, ok
 }
 
-// exactAddressBalance aggregates the live outputs whose complete address is
-// addr. Exact address identity lives only in output CBOR, so the scan reads
-// coarse credential candidates in keyset batches, keeps those whose decoded
-// address matches, and folds them into big-integer sums rather than holding
-// every row. The candidate keyset is walked here, not inside the database's
-// exact-match page fill, because that fill gives up after a fixed number of
-// non-matching candidates per call: an enterprise address shares its coarse
-// match with every base address of the same payment credential. The read
-// budget counts every candidate decoded, matching or not.
+// exactAddressBalance sums matching live outputs in keyset batches. The
+// rendered-address index can provide an exact match once backfill completes.
+// Before that, coarse credential candidates still need CBOR comparison.
 func (a *NodeAdapter) exactAddressBalance(
 	ctx context.Context,
 	addr lcommon.Address,
 	txn *database.Txn,
 ) (*unitSums, int, error) {
-	exact, err := models.ExactUtxoAddressPattern(addr)
+	db := a.db()
+	indexed, err := db.ExactAddressIndexComplete(txn)
 	if err != nil {
 		return nil, 0, err
 	}
-	exactPatterns := []models.UtxoAddressPattern{exact}
-	coarse, ok := exactAddressCandidates(addr)
-	if !ok {
-		// Without a credential column to narrow by, only the database's
-		// exact-match scan can select the address.
-		coarse = exact
-	}
 	limits := a.summaryLimits.withDefaults()
+	query := &models.UtxoWithOrderingQuery{Limit: limits.batch}
+	var exactPatterns []models.UtxoAddressPattern
+	if indexed {
+		query.IndexedExactAddress = []byte(addr.String())
+	} else {
+		exact, err := models.ExactUtxoAddressPattern(addr)
+		if err != nil {
+			return nil, 0, err
+		}
+		exactPatterns = []models.UtxoAddressPattern{exact}
+		coarse, ok := exactAddressCandidates(addr)
+		if !ok {
+			coarse = exact
+		}
+		query.AddressPatterns = []models.UtxoAddressPattern{coarse}
+	}
 	sums := newUnitSums()
 	count := 0
 	candidates := 0
-	query := &models.UtxoWithOrderingQuery{
-		AddressPatterns: []models.UtxoAddressPattern{coarse},
-		Limit:           limits.batch,
-	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		batch, err := a.db().
-			UtxosByAddressWithOrdering(ctx, query, txn)
+		var batch []models.UtxoWithOrdering
+		if indexed {
+			batch, err = db.Metadata().GetUtxosByAddressWithOrdering(
+				query, txn.Metadata(),
+			)
+		} else {
+			batch, err = db.UtxosByAddressWithOrdering(ctx, query, txn)
+		}
 		if err != nil {
 			return nil, 0, fmt.Errorf("get exact address UTxOs: %w", err)
 		}
@@ -3423,24 +3429,26 @@ func (a *NodeAdapter) exactAddressBalance(
 					ErrAddressSummaryTooLarge,
 				)
 			}
-			output, err := batch[i].Decode()
-			if err != nil {
-				return nil, 0, fmt.Errorf(
-					"decode UTxO %x#%d for exact address match: %w",
-					batch[i].TxId,
-					batch[i].OutputIdx,
-					err,
+			if !indexed {
+				output, err := batch[i].Decode()
+				if err != nil {
+					return nil, 0, fmt.Errorf(
+						"decode UTxO %x#%d for exact address match: %w",
+						batch[i].TxId,
+						batch[i].OutputIdx,
+						err,
+					)
+				}
+				match, err := models.MatchesUtxoAddressPatterns(
+					output.Address(),
+					exactPatterns,
 				)
-			}
-			match, err := models.MatchesUtxoAddressPatterns(
-				output.Address(),
-				exactPatterns,
-			)
-			if err != nil {
-				return nil, 0, err
-			}
-			if !match {
-				continue
+				if err != nil {
+					return nil, 0, err
+				}
+				if !match {
+					continue
+				}
 			}
 			count++
 			sums.add(batch[i].Utxo)
@@ -5215,14 +5223,17 @@ func (a *NodeAdapter) TransactionRedeemers(
 			redeemer.ExUnitsMemory,
 			redeemer.ExUnitsCPU,
 		)
+		dataHashHex := hex.EncodeToString(dataHash.Bytes())
 		ret = append(ret, TransactionRedeemerInfo{
-			DatumHash: redeemerMetadata.DatumHash,
+			// Blockfrost's deprecated datum_hash is the redeemer data hash
+			// for every purpose, not the spent output's datum hash.
+			DatumHash: dataHashHex,
 			TxIndex:   int(redeemer.Index),
 			Purpose: redeemerPurpose(
 				lcommon.RedeemerTag(redeemer.Tag),
 			),
 			ScriptHash:       redeemerMetadata.ScriptHash,
-			RedeemerDataHash: hex.EncodeToString(dataHash.Bytes()),
+			RedeemerDataHash: dataHashHex,
 			UnitMem:          strconv.FormatUint(redeemer.ExUnitsMemory, 10),
 			UnitSteps:        strconv.FormatUint(redeemer.ExUnitsCPU, 10),
 			Fee:              strconv.FormatUint(fee, 10),
@@ -5384,7 +5395,6 @@ type transactionCertificate struct {
 }
 
 type transactionRedeemerMetadata struct {
-	DatumHash  *string
 	ScriptHash string
 }
 
@@ -5582,20 +5592,9 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 				redeemer.Index,
 			)
 		}
-		metadata := transactionRedeemerMetadata{
+		ret[key] = transactionRedeemerMetadata{
 			ScriptHash: hex.EncodeToString(purpose.ScriptHash().Bytes()),
 		}
-		if spending, ok := purpose.(gscript.ScriptPurposeSpending); ok {
-			if datum := spending.Input.Output.Datum(); datum != nil {
-				hash := datum.Hash()
-				hashStr := hex.EncodeToString(hash.Bytes())
-				metadata.DatumHash = &hashStr
-			} else if datumHash := spending.Input.Output.DatumHash(); datumHash != nil {
-				hashStr := hex.EncodeToString(datumHash.Bytes())
-				metadata.DatumHash = &hashStr
-			}
-		}
-		ret[key] = metadata
 	}
 	return ret, nil
 }

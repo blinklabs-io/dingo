@@ -97,15 +97,14 @@ type LedgerDelta struct {
 	// LedgerDeltaBatch.apply keeps such a batch on the per-transaction path.
 	validated          bool
 	closureContextSlot *uint64
-	// consensus replaces the live consensus snapshot for a delta applied to
-	// a fork candidate, whose epoch cache and protocol parameters differ
-	// from the selected chain's once it crosses a boundary.
+	// consensus holds the private snapshot for a delta staged by rollback-only
+	// validation. Its epoch cache and parameters can advance across a boundary.
 	consensus        *consensusSnapshot
 	stageApplyEvents func([]TransactionEvent)
 }
 
-// consensusFor is the consensus snapshot the delta's rules read: the
-// candidate's when one is set, the live one otherwise.
+// consensusFor returns the delta's registered validation snapshot or the
+// published consensus snapshot.
 func (d *LedgerDelta) consensusFor(ls *LedgerState) *consensusSnapshot {
 	if d.consensus != nil {
 		return d.consensus

@@ -175,6 +175,9 @@ type Ouroboros struct {
 	// no free validation slot. Guarded by leiosValidationMu; a finishing
 	// attempt schedules them.
 	leiosValidationDeferred map[string]struct{}
+	// leiosValidationDeferredHeader holds the exact header for the selected
+	// applied tip's request. Guarded by leiosValidationMu.
+	leiosValidationDeferredHeader []byte
 	// leiosValidationRetryGen counts retry requests. A validation attempt
 	// records it when scheduled; a request arriving while the attempt runs
 	// skips that block, so the attempt re-runs the retry when it finishes
