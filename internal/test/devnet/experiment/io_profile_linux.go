@@ -173,6 +173,317 @@ func (s IOProfileReferenceNode) validatePresence() error {
 	return nil
 }
 
+// IOProfileDeploymentHostVolume is one ordered Nomad host-volume mount from
+// the pinned cluster contract.
+type IOProfileDeploymentHostVolume struct {
+	Destination string `json:"destination"`
+	ReadOnly    bool   `json:"read_only"`
+	Source      string `json:"source"`
+}
+
+// IOProfileDeploymentHostVolumes retains the nullable per-role Nomad mount
+// lists. A nil slice is an explicit JSON null; an empty non-nil slice is an
+// empty list.
+type IOProfileDeploymentHostVolumes struct {
+	Explorer []IOProfileDeploymentHostVolume `json:"explorer"`
+	Producer []IOProfileDeploymentHostVolume `json:"producer"`
+}
+
+// IOProfileDeploymentRoleResources is one Nomad role's resource contract.
+type IOProfileDeploymentRoleResources struct {
+	Cores     uint64 `json:"cores"`
+	Memory    uint64 `json:"memory"`
+	MemoryMax uint64 `json:"memory_max"`
+}
+
+// IOProfileDeploymentRoleValues retains the explorer and producer values for
+// a deployment setting.
+type IOProfileDeploymentRoleValues struct {
+	Explorer *uint64 `json:"explorer"`
+	Producer *uint64 `json:"producer"`
+}
+
+// IOProfileDeploymentInstanceTypes retains the AWS instance type for each
+// cluster role.
+type IOProfileDeploymentInstanceTypes struct {
+	Explorer string `json:"explorer"`
+	Producer string `json:"producer"`
+}
+
+// IOProfileDeploymentAWS retains the pinned AWS cluster settings.
+type IOProfileDeploymentAWS struct {
+	InstanceType     IOProfileDeploymentInstanceTypes `json:"instance_type"`
+	UsePublicRouting bool                             `json:"use_public_routing"`
+}
+
+// IOProfileDeploymentResources retains the Nomad resources for both roles.
+type IOProfileDeploymentResources struct {
+	Explorer IOProfileDeploymentRoleResources `json:"explorer"`
+	Producer IOProfileDeploymentRoleResources `json:"producer"`
+}
+
+// IOProfileDeploymentNomad retains the pinned Nomad cluster settings.
+type IOProfileDeploymentNomad struct {
+	Class        string                          `json:"class"`
+	FetchLogsSSH bool                            `json:"fetch_logs_ssh"`
+	HostVolumes  *IOProfileDeploymentHostVolumes `json:"host_volumes"`
+	Namespace    string                          `json:"namespace"`
+	Resources    IOProfileDeploymentResources    `json:"resources"`
+}
+
+// IOProfileDeployment retains the complete deployment contract selected by a
+// resolved profile. The minimun_storage spelling is part of the pinned source
+// artifact and is retained exactly.
+type IOProfileDeployment struct {
+	AWS            IOProfileDeploymentAWS         `json:"aws"`
+	KeepRunning    bool                           `json:"keep_running"`
+	MinimumStorage *IOProfileDeploymentRoleValues `json:"minimun_storage"`
+	Nomad          IOProfileDeploymentNomad       `json:"nomad"`
+}
+
+func requireIOJSONFields(
+	data []byte,
+	object string,
+	fields map[string]bool,
+) (map[string]json.RawMessage, error) {
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(data, &values); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", object, err)
+	}
+	if values == nil {
+		return nil, fmt.Errorf("%s must be an object", object)
+	}
+	for name, nullable := range fields {
+		raw, ok := values[name]
+		if !ok {
+			return nil, fmt.Errorf("%s lacks %s", object, name)
+		}
+		if !nullable && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return nil, fmt.Errorf("%s %s must not be null", object, name)
+		}
+	}
+	return values, nil
+}
+
+// UnmarshalJSON rejects omitted deployment inputs before they can be confused
+// with the nullable values carried by the pinned profile artifact.
+func (d *IOProfileDeployment) UnmarshalJSON(data []byte) error {
+	type value IOProfileDeployment
+	var decoded value
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("IO profile deployment has trailing data")
+	}
+	cluster, err := requireIOJSONFields(
+		data,
+		"IO profile deployment",
+		map[string]bool{
+			"aws": false, "keep_running": false, "minimun_storage": true,
+			"nomad": false,
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if storage := cluster["minimun_storage"]; !bytes.Equal(
+		bytes.TrimSpace(storage),
+		[]byte("null"),
+	) {
+		if _, err = requireIOJSONFields(
+			storage,
+			"IO profile minimum storage",
+			map[string]bool{"explorer": true, "producer": true},
+		); err != nil {
+			return err
+		}
+	}
+	aws, err := requireIOJSONFields(
+		cluster["aws"],
+		"IO profile AWS deployment",
+		map[string]bool{"instance_type": false, "use_public_routing": false},
+	)
+	if err != nil {
+		return err
+	}
+	if _, err = requireIOJSONFields(
+		aws["instance_type"],
+		"IO profile AWS instance types",
+		map[string]bool{"explorer": false, "producer": false},
+	); err != nil {
+		return err
+	}
+	nomad, err := requireIOJSONFields(
+		cluster["nomad"],
+		"IO profile Nomad deployment",
+		map[string]bool{
+			"class": false, "fetch_logs_ssh": false, "host_volumes": true,
+			"namespace": false, "resources": false,
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if volumes := nomad["host_volumes"]; !bytes.Equal(
+		bytes.TrimSpace(volumes),
+		[]byte("null"),
+	) {
+		var roles map[string]json.RawMessage
+		if roles, err = requireIOJSONFields(
+			volumes,
+			"IO profile Nomad host volumes",
+			map[string]bool{"explorer": true, "producer": true},
+		); err != nil {
+			return err
+		}
+		for _, role := range []string{"explorer", "producer"} {
+			raw := bytes.TrimSpace(roles[role])
+			if bytes.Equal(raw, []byte("null")) {
+				continue
+			}
+			var mounts []json.RawMessage
+			if err = json.Unmarshal(raw, &mounts); err != nil || mounts == nil {
+				return fmt.Errorf(
+					"IO profile Nomad %s host volumes must be an array",
+					role,
+				)
+			}
+			for index, mount := range mounts {
+				if _, err = requireIOJSONFields(
+					mount,
+					fmt.Sprintf(
+						"IO profile Nomad %s host volume %d",
+						role,
+						index,
+					),
+					map[string]bool{
+						"destination": false,
+						"read_only":   false,
+						"source":      false,
+					},
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	resources, err := requireIOJSONFields(
+		nomad["resources"],
+		"IO profile Nomad resources",
+		map[string]bool{"explorer": false, "producer": false},
+	)
+	if err != nil {
+		return err
+	}
+	for _, role := range []string{"explorer", "producer"} {
+		if _, err = requireIOJSONFields(
+			resources[role],
+			"IO profile Nomad "+role+" resources",
+			map[string]bool{"cores": false, "memory": false, "memory_max": false},
+		); err != nil {
+			return err
+		}
+	}
+	*d = IOProfileDeployment(decoded)
+	return nil
+}
+
+func (d IOProfileDeployment) validate() error {
+	if d.AWS.InstanceType.Explorer == "" || d.AWS.InstanceType.Producer == "" {
+		return errors.New("IO profile deployment lacks an AWS instance type")
+	}
+	if d.Nomad.Class == "" || d.Nomad.Namespace == "" {
+		return errors.New(
+			"IO profile deployment lacks a Nomad class or namespace",
+		)
+	}
+	if d.MinimumStorage != nil {
+		for _, value := range []*uint64{
+			d.MinimumStorage.Explorer,
+			d.MinimumStorage.Producer,
+		} {
+			if value != nil && *value == 0 {
+				return errors.New(
+					"IO profile deployment has zero minimum storage",
+				)
+			}
+		}
+	}
+	for _, resources := range []IOProfileDeploymentRoleResources{
+		d.Nomad.Resources.Explorer,
+		d.Nomad.Resources.Producer,
+	} {
+		if resources.Cores == 0 || resources.Memory == 0 ||
+			resources.MemoryMax < resources.Memory {
+			return errors.New(
+				"IO profile deployment has invalid Nomad resources",
+			)
+		}
+	}
+	if d.Nomad.HostVolumes != nil {
+		for _, volumes := range [][]IOProfileDeploymentHostVolume{
+			d.Nomad.HostVolumes.Explorer,
+			d.Nomad.HostVolumes.Producer,
+		} {
+			for _, volume := range volumes {
+				if volume.Destination == "" || volume.Source == "" {
+					return errors.New(
+						"IO profile deployment has an incomplete Nomad host volume",
+					)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (d IOProfileDeployment) equal(other IOProfileDeployment) bool {
+	return d.KeepRunning == other.KeepRunning &&
+		d.AWS == other.AWS &&
+		optionalDeploymentRoleValuesEqual(
+			d.MinimumStorage,
+			other.MinimumStorage,
+		) &&
+		d.Nomad.Class == other.Nomad.Class &&
+		d.Nomad.FetchLogsSSH == other.Nomad.FetchLogsSSH &&
+		d.Nomad.Namespace == other.Nomad.Namespace &&
+		d.Nomad.Resources == other.Nomad.Resources &&
+		optionalDeploymentHostVolumesEqual(
+			d.Nomad.HostVolumes,
+			other.Nomad.HostVolumes,
+		)
+}
+
+func optionalDeploymentRoleValuesEqual(
+	left, right *IOProfileDeploymentRoleValues,
+) bool {
+	return left == nil && right == nil ||
+		left != nil && right != nil &&
+			optionalUint64Equal(left.Explorer, right.Explorer) &&
+			optionalUint64Equal(left.Producer, right.Producer)
+}
+
+func optionalDeploymentHostVolumesEqual(
+	left, right *IOProfileDeploymentHostVolumes,
+) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return (left.Explorer == nil) == (right.Explorer == nil) &&
+		(left.Producer == nil) == (right.Producer == nil) &&
+		slices.Equal(left.Explorer, right.Explorer) &&
+		slices.Equal(left.Producer, right.Producer)
+}
+
+func optionalDeploymentEqual(left, right *IOProfileDeployment) bool {
+	return left == nil && right == nil ||
+		left != nil && right != nil && left.equal(*right)
+}
+
 // ValidateDingoComparison rejects reference-only settings that cannot describe
 // a matched Dingo execution.
 func (s IOProfileReferenceNode) ValidateDingoComparison() error {
@@ -430,6 +741,7 @@ type IOProfileResolution struct {
 	Lifecycle          IOProfileLifecycle               `json:"lifecycle"`
 	Generator          IOProfileGenerator               `json:"generator"`
 	Plutus             *IOProfilePlutus                 `json:"plutus,omitempty"`
+	Cluster            *IOProfileDeployment             `json:"cluster"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
 	ReferenceNode      IOProfileReferenceNode           `json:"reference_node"`
@@ -498,6 +810,7 @@ func (p IOProfileResolution) Validate(
 	if err := p.validateResolved(
 		p.Inputs["resolved-profile"],
 		entry.Scenario,
+		entry.ResolutionInputContract.RequiresDeployment,
 	); err != nil {
 		return err
 	}
@@ -585,8 +898,9 @@ func (p IOProfileResolution) ValidateProcessSettings(
 }
 
 type ioResolvedProfile struct {
-	Name     string `json:"name"`
-	Scenario string `json:"scenario"`
+	Name     string               `json:"name"`
+	Scenario string               `json:"scenario"`
+	Cluster  ioNullableDeployment `json:"cluster"`
 
 	Composition struct {
 		Locations         []string    `json:"locations"`
@@ -656,6 +970,26 @@ type ioNullableString struct {
 	value   *string
 }
 
+type ioNullableDeployment struct {
+	present bool
+	value   *IOProfileDeployment
+}
+
+func (v *ioNullableDeployment) UnmarshalJSON(data []byte) error {
+	v.present = true
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("null")) {
+		v.value = nil
+		return nil
+	}
+	var value IOProfileDeployment
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	v.value = &value
+	return nil
+}
+
 func (v *ioNullableString) UnmarshalJSON(data []byte) error {
 	v.present = true
 	data = bytes.TrimSpace(data)
@@ -706,6 +1040,7 @@ type ioProfileScenarioContract struct {
 func (p IOProfileResolution) validateResolved(
 	input IOProfileInput,
 	expectedScenario string,
+	requiresDeployment bool,
 ) error {
 	if input.Disposition != "artifact" {
 		return errors.New("resolved IO profile must be an artifact")
@@ -765,6 +1100,47 @@ func (p IOProfileResolution) validateResolved(
 	if p.EnableP2P != *resolved.Node.Verbatim.EnableP2P {
 		return errors.New(
 			"declared IO EnableP2P differs from the resolved profile",
+		)
+	}
+	if !resolved.Cluster.present {
+		return errors.New("resolved IO profile cluster is missing")
+	}
+	if requiresDeployment {
+		if p.Cluster == nil {
+			return errors.New(
+				"IO profile requires a declared deployment",
+			)
+		}
+		if resolved.Cluster.value == nil {
+			return errors.New(
+				"resolved IO profile requires a deployment",
+			)
+		}
+	} else {
+		if p.Cluster != nil {
+			return errors.New(
+				"IO profile deployment does not apply to this catalog profile",
+			)
+		}
+		if resolved.Cluster.value != nil {
+			return errors.New(
+				"resolved IO deployment does not apply to this catalog profile",
+			)
+		}
+	}
+	if resolved.Cluster.value != nil {
+		if err = resolved.Cluster.value.validate(); err != nil {
+			return err
+		}
+	}
+	if p.Cluster != nil {
+		if err = p.Cluster.validate(); err != nil {
+			return err
+		}
+	}
+	if !optionalDeploymentEqual(p.Cluster, resolved.Cluster.value) {
+		return errors.New(
+			"declared IO deployment differs from the resolved profile",
 		)
 	}
 	wantReferenceNode, err := resolved.referenceNode()

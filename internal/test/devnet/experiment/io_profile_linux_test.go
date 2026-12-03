@@ -21,6 +21,8 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +36,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	require.NoError(t, os.WriteFile(path, []byte(`{
 		"name":"fast-solo",
 		"scenario":"fixed-loaded",
+		"cluster":null,
 		"composition":{
 			"locations":["loopback"],
 			"n_bft_hosts":0,
@@ -357,6 +360,516 @@ func TestIOProfileResolutionValidatesIdleContract(t *testing.T) {
 			declared,
 		), "idle IO profile must not declare node shutdown")
 	})
+}
+
+func cloudIOProfileFixture(
+	t *testing.T,
+	ssd bool,
+) (IOProfileResolution, map[string]string, []string) {
+	t.Helper()
+	profile, declared := ioProfileFixture(t)
+	profile.Name = "fast-nomadperf"
+	profile.Family = "profilesCloud"
+	if ssd {
+		profile.Name = "fast-nomadperfssd"
+		profile.Family = "profilesScalingCloud"
+	}
+	profile.MeasurementNS = 600 * int64(time.Second)
+	profile.Genesis = IOProfileGenesis{
+		SlotDurationNS:         int64(time.Second),
+		EpochLength:            600,
+		ActiveSlotsCoefficient: "1/20",
+		SecurityParameter:      3,
+		StakeDelegators:        52,
+		FutureOffsetNS:         40 * int64(time.Second),
+	}
+	profile.Topology = IOProfileTopology{
+		Locations: []string{
+			"eu-central-1",
+			"us-east-1",
+			"ap-southeast-2",
+		},
+		Kind:             "torus-dense",
+		Hosts:            52,
+		PoolHosts:        52,
+		SingularHosts:    52,
+		DensePoolDensity: 1,
+		Pools:            52,
+		SingularPools:    52,
+		WithExplorer:     true,
+	}
+	shutdownBlock := uint64(1)
+	profile.Lifecycle = IOProfileLifecycle{
+		GeneratorEpochs:       3,
+		GeneratorDurationNS:   600 * int64(time.Second),
+		InitCooldownNS:        5 * int64(time.Second),
+		ShutdownOnBlockSynced: &shutdownBlock,
+	}
+	profile.Generator.TransactionCount = 9000
+	profile.Cluster = pinnedIOProfileDeployment(ssd)
+	settings := profile.NodeSettings["node-0"]
+	eligible := make([]string, 52)
+	profile.NodeSettings = make(map[string]IOProfileNodeSettings, len(eligible))
+	for i := range eligible {
+		name := "node-" + strconv.Itoa(i)
+		eligible[i] = name
+		profile.NodeSettings[name] = settings
+	}
+	rewriteIOProfileFixture(
+		t,
+		&profile,
+		declared,
+		func(document map[string]any) {
+			document["name"] = profile.Name
+			document["cluster"] = deploymentJSONFixture(ssd)
+			composition := document["composition"].(map[string]any)
+			composition["locations"] = []any{
+				"eu-central-1", "us-east-1", "ap-southeast-2",
+			}
+			composition["topology"] = "torus-dense"
+			composition["with_explorer"] = true
+			for _, field := range []string{
+				"n_hosts", "n_pools", "n_pool_hosts", "n_singular_hosts",
+				"n_singular_pools",
+			} {
+				composition[field] = 52
+			}
+			genesis := document["genesis"].(map[string]any)
+			genesis["utxo"] = 0
+			genesis["dreps"] = 0
+			derived := document["derived"].(map[string]any)
+			derived["delegators_effective"] = 52
+			derived["utxo_stuffed"] = 0
+			derived["genesis_future_offset"] = 40
+			derived["generator_duration"] = 600
+			derived["shutdown_time"] = nil
+			generator := document["generator"].(map[string]any)
+			generator["tx_count"] = 9000
+			generator["plutus"] = map[string]any{"script": nil, "type": nil}
+			node := document["node"].(map[string]any)
+			node["shutdown_on_slot_synced"] = nil
+			node["shutdown_on_block_synced"] = 1
+			node["snapshot_interval_override"] = nil
+			node["slot_offset_override"] = nil
+		},
+	)
+	return profile, declared, eligible
+}
+
+func pinnedIOProfileDeployment(ssd bool) *IOProfileDeployment {
+	if !ssd {
+		explorerStorage := uint64(14_155_776)
+		producerStorage := uint64(12_582_912)
+		return &IOProfileDeployment{
+			AWS: IOProfileDeploymentAWS{
+				InstanceType: IOProfileDeploymentInstanceTypes{
+					Explorer: "m5.4xlarge", Producer: "c5d.2xlarge",
+				},
+				UsePublicRouting: true,
+			},
+			KeepRunning: true,
+			MinimumStorage: &IOProfileDeploymentRoleValues{
+				Explorer: &explorerStorage, Producer: &producerStorage,
+			},
+			Nomad: IOProfileDeploymentNomad{
+				Class: "perf", FetchLogsSSH: true, Namespace: "perf",
+				Resources: IOProfileDeploymentResources{
+					Explorer: IOProfileDeploymentRoleResources{
+						Cores: 16, Memory: 32_000, MemoryMax: 64_000,
+					},
+					Producer: IOProfileDeploymentRoleResources{
+						Cores: 8, Memory: 15_400, MemoryMax: 16_000,
+					},
+				},
+			},
+		}
+	}
+	volumes := []IOProfileDeploymentHostVolume{
+		{Destination: "/ssd1", Source: "ssd1"},
+		{Destination: "/ssd2", Source: "ssd2"},
+	}
+	return &IOProfileDeployment{
+		AWS: IOProfileDeploymentAWS{
+			InstanceType: IOProfileDeploymentInstanceTypes{
+				Explorer: "r5d.4xlarge", Producer: "r5d.4xlarge",
+			},
+			UsePublicRouting: true,
+		},
+		KeepRunning: true,
+		Nomad: IOProfileDeploymentNomad{
+			Class: "perf-ssd", FetchLogsSSH: true, Namespace: "perf-ssd",
+			HostVolumes: &IOProfileDeploymentHostVolumes{
+				Explorer: slices.Clone(
+					volumes,
+				), Producer: slices.Clone(volumes),
+			},
+			Resources: IOProfileDeploymentResources{
+				Explorer: IOProfileDeploymentRoleResources{
+					Cores: 16, Memory: 120_000, MemoryMax: 124_000,
+				},
+				Producer: IOProfileDeploymentRoleResources{
+					Cores: 16, Memory: 120_000, MemoryMax: 124_000,
+				},
+			},
+		},
+	}
+}
+
+func deploymentJSONFixture(ssd bool) map[string]any {
+	if !ssd {
+		return map[string]any{
+			"aws": map[string]any{
+				"instance_type": map[string]any{
+					"explorer": "m5.4xlarge", "producer": "c5d.2xlarge",
+				},
+				"use_public_routing": true,
+			},
+			"keep_running": true,
+			"minimun_storage": map[string]any{
+				"explorer": 14_155_776, "producer": 12_582_912,
+			},
+			"nomad": map[string]any{
+				"class": "perf", "fetch_logs_ssh": true,
+				"host_volumes": nil, "namespace": "perf",
+				"resources": map[string]any{
+					"explorer": map[string]any{
+						"cores": 16, "memory": 32_000, "memory_max": 64_000,
+					},
+					"producer": map[string]any{
+						"cores": 8, "memory": 15_400, "memory_max": 16_000,
+					},
+				},
+			},
+		}
+	}
+	volumes := []any{
+		map[string]any{
+			"destination": "/ssd1", "read_only": false, "source": "ssd1",
+		},
+		map[string]any{
+			"destination": "/ssd2", "read_only": false, "source": "ssd2",
+		},
+	}
+	return map[string]any{
+		"aws": map[string]any{
+			"instance_type": map[string]any{
+				"explorer": "r5d.4xlarge", "producer": "r5d.4xlarge",
+			},
+			"use_public_routing": true,
+		},
+		"keep_running":    true,
+		"minimun_storage": nil,
+		"nomad": map[string]any{
+			"class": "perf-ssd", "fetch_logs_ssh": true,
+			"host_volumes": map[string]any{
+				"explorer": volumes, "producer": volumes,
+			},
+			"namespace": "perf-ssd",
+			"resources": map[string]any{
+				"explorer": map[string]any{
+					"cores": 16, "memory": 120_000, "memory_max": 124_000,
+				},
+				"producer": map[string]any{
+					"cores": 16, "memory": 120_000, "memory_max": 124_000,
+				},
+			},
+		},
+	}
+}
+
+func TestIOProfileResolutionValidatesCloudDeploymentContract(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		ssd  bool
+	}{{name: "perf"}, {name: "perf-ssd", ssd: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared, eligible := cloudIOProfileFixture(t, test.ssd)
+			require.NoError(t, profile.Validate(
+				profile.MeasurementNS,
+				eligible,
+				declared,
+			))
+		})
+	}
+}
+
+func TestIOProfileResolutionRequiresResolvedDeploymentField(t *testing.T) {
+	t.Parallel()
+	profile, declared, eligible := cloudIOProfileFixture(t, false)
+	rewriteIOProfileFixture(
+		t,
+		&profile,
+		declared,
+		func(document map[string]any) {
+			delete(document, "cluster")
+		},
+	)
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		eligible,
+		declared,
+	), "resolved IO profile cluster is missing")
+}
+
+func TestIOProfileResolutionEnforcesDeploymentApplicability(t *testing.T) {
+	t.Parallel()
+	t.Run("cloud declaration is required", func(t *testing.T) {
+		t.Parallel()
+		profile, declared, eligible := cloudIOProfileFixture(t, false)
+		profile.Cluster = nil
+		require.ErrorContains(t, profile.Validate(
+			profile.MeasurementNS,
+			eligible,
+			declared,
+		), "requires a declared deployment")
+	})
+	t.Run("cloud artifact deployment is required", func(t *testing.T) {
+		t.Parallel()
+		profile, declared, eligible := cloudIOProfileFixture(t, false)
+		rewriteIOProfileFixture(
+			t,
+			&profile,
+			declared,
+			func(document map[string]any) {
+				document["cluster"] = nil
+			},
+		)
+		require.ErrorContains(t, profile.Validate(
+			profile.MeasurementNS,
+			eligible,
+			declared,
+		), "resolved IO profile requires a deployment")
+	})
+	t.Run("local matching deployment is rejected", func(t *testing.T) {
+		t.Parallel()
+		profile, declared := ioProfileFixture(t)
+		profile.Cluster = pinnedIOProfileDeployment(false)
+		rewriteIOProfileFixture(
+			t,
+			&profile,
+			declared,
+			func(document map[string]any) {
+				document["cluster"] = deploymentJSONFixture(false)
+			},
+		)
+		require.ErrorContains(t, profile.Validate(
+			profile.MeasurementNS,
+			[]string{"node-0"},
+			declared,
+		), "deployment does not apply to this catalog profile")
+	})
+	t.Run("local artifact deployment is rejected", func(t *testing.T) {
+		t.Parallel()
+		profile, declared := ioProfileFixture(t)
+		rewriteIOProfileFixture(
+			t,
+			&profile,
+			declared,
+			func(document map[string]any) {
+				document["cluster"] = deploymentJSONFixture(false)
+			},
+		)
+		require.ErrorContains(t, profile.Validate(
+			profile.MeasurementNS,
+			[]string{"node-0"},
+			declared,
+		), "resolved IO deployment does not apply to this catalog profile")
+	})
+}
+
+func TestIOProfileResolutionRejectsDeploymentDrift(t *testing.T) {
+	t.Parallel()
+	tests := map[string]func(*IOProfileDeployment){
+		"keep running": func(cluster *IOProfileDeployment) {
+			cluster.KeepRunning = false
+		},
+		"minimum storage": func(cluster *IOProfileDeployment) {
+			cluster.MinimumStorage = nil
+		},
+		"explorer minimum storage": func(cluster *IOProfileDeployment) {
+			value := *cluster.MinimumStorage.Explorer + 1
+			cluster.MinimumStorage.Explorer = &value
+		},
+		"producer minimum storage": func(cluster *IOProfileDeployment) {
+			value := *cluster.MinimumStorage.Producer + 1
+			cluster.MinimumStorage.Producer = &value
+		},
+		"explorer instance type": func(cluster *IOProfileDeployment) {
+			cluster.AWS.InstanceType.Explorer = "other"
+		},
+		"producer instance type": func(cluster *IOProfileDeployment) {
+			cluster.AWS.InstanceType.Producer = "other"
+		},
+		"public routing": func(cluster *IOProfileDeployment) {
+			cluster.AWS.UsePublicRouting = false
+		},
+		"Nomad class": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Class = "other"
+		},
+		"Nomad namespace": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Namespace = "other"
+		},
+		"SSH logs": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.FetchLogsSSH = false
+		},
+		"explorer cores": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Resources.Explorer.Cores++
+		},
+		"explorer memory": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Resources.Explorer.Memory++
+		},
+		"explorer maximum memory": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Resources.Explorer.MemoryMax++
+		},
+		"producer cores": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Resources.Producer.Cores++
+		},
+		"producer memory": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Resources.Producer.Memory++
+		},
+		"producer maximum memory": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.Resources.Producer.MemoryMax++
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared, eligible := cloudIOProfileFixture(t, false)
+			mutate(profile.Cluster)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				eligible,
+				declared,
+			), "declared IO deployment differs")
+		})
+	}
+
+	volumeTests := map[string]func(*IOProfileDeployment){
+		"host volumes": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes = nil
+		},
+		"explorer destination": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes.Explorer[0].Destination = "/other"
+		},
+		"explorer read-only": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes.Explorer[0].ReadOnly = true
+		},
+		"explorer source": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes.Explorer[0].Source = "other"
+		},
+		"producer destination": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes.Producer[0].Destination = "/other"
+		},
+		"producer read-only": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes.Producer[0].ReadOnly = true
+		},
+		"producer source": func(cluster *IOProfileDeployment) {
+			cluster.Nomad.HostVolumes.Producer[0].Source = "other"
+		},
+		"volume order": func(cluster *IOProfileDeployment) {
+			volumes := cluster.Nomad.HostVolumes.Explorer
+			volumes[0], volumes[1] = volumes[1], volumes[0]
+		},
+	}
+	for name, mutate := range volumeTests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared, eligible := cloudIOProfileFixture(t, true)
+			mutate(profile.Cluster)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				eligible,
+				declared,
+			), "declared IO deployment differs")
+		})
+	}
+}
+
+func TestIOProfileDeploymentRequiresEveryNestedField(t *testing.T) {
+	t.Parallel()
+	paths := [][]string{
+		{"aws"}, {"keep_running"}, {"minimun_storage"}, {"nomad"},
+		{"aws", "instance_type"}, {"aws", "use_public_routing"},
+		{"aws", "instance_type", "explorer"},
+		{"aws", "instance_type", "producer"},
+		{"minimun_storage", "explorer"},
+		{"minimun_storage", "producer"},
+		{"nomad", "class"}, {"nomad", "fetch_logs_ssh"},
+		{"nomad", "host_volumes"}, {"nomad", "namespace"},
+		{"nomad", "resources"},
+		{"nomad", "host_volumes", "explorer"},
+		{"nomad", "host_volumes", "producer"},
+		{"nomad", "resources", "explorer"},
+		{"nomad", "resources", "producer"},
+		{"nomad", "resources", "explorer", "cores"},
+		{"nomad", "resources", "explorer", "memory"},
+		{"nomad", "resources", "explorer", "memory_max"},
+		{"nomad", "resources", "producer", "cores"},
+		{"nomad", "resources", "producer", "memory"},
+		{"nomad", "resources", "producer", "memory_max"},
+	}
+	for _, path := range paths {
+		t.Run(strings.Join(path, "/"), func(t *testing.T) {
+			t.Parallel()
+			document := deploymentJSONFixture(true)
+			if path[0] == "minimun_storage" {
+				document = deploymentJSONFixture(false)
+			}
+			parent := document
+			for _, name := range path[:len(path)-1] {
+				parent = parent[name].(map[string]any)
+			}
+			delete(parent, path[len(path)-1])
+			raw, err := json.Marshal(document)
+			require.NoError(t, err)
+			var deployment IOProfileDeployment
+			require.Error(t, json.Unmarshal(raw, &deployment))
+		})
+	}
+	for _, role := range []string{"explorer", "producer"} {
+		for _, field := range []string{"destination", "read_only", "source"} {
+			role, field := role, field
+			t.Run("nomad/host_volumes/"+role+"/"+field, func(t *testing.T) {
+				t.Parallel()
+				document := deploymentJSONFixture(true)
+				nomad := document["nomad"].(map[string]any)
+				hostVolumes := nomad["host_volumes"].(map[string]any)
+				volumes := hostVolumes[role].([]any)
+				delete(volumes[0].(map[string]any), field)
+				raw, err := json.Marshal(document)
+				require.NoError(t, err)
+				var deployment IOProfileDeployment
+				require.Error(t, json.Unmarshal(raw, &deployment))
+			})
+		}
+	}
+}
+
+func TestIOProfileDeploymentPreservesNullableRoleValues(t *testing.T) {
+	t.Parallel()
+	storageDocument := deploymentJSONFixture(false)
+	storage := storageDocument["minimun_storage"].(map[string]any)
+	storage["explorer"] = nil
+	raw, err := json.Marshal(storageDocument)
+	require.NoError(t, err)
+	var deployment IOProfileDeployment
+	require.NoError(t, json.Unmarshal(raw, &deployment))
+	require.Nil(t, deployment.MinimumStorage.Explorer)
+	require.NotNil(t, deployment.MinimumStorage.Producer)
+
+	volumeDocument := deploymentJSONFixture(true)
+	nomad := volumeDocument["nomad"].(map[string]any)
+	volumes := nomad["host_volumes"].(map[string]any)
+	volumes["explorer"] = nil
+	volumes["producer"] = []any{}
+	raw, err = json.Marshal(volumeDocument)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &deployment))
+	require.Nil(t, deployment.Nomad.HostVolumes.Explorer)
+	require.NotNil(t, deployment.Nomad.HostVolumes.Producer)
+	require.Empty(t, deployment.Nomad.HostVolumes.Producer)
 }
 
 func TestIOProfileResolutionRequiresResolvedP2P(t *testing.T) {

@@ -94,7 +94,12 @@ reference registry. It records the registry revision, registered family,
 resolved duration, exact node/pool composition and artifact revisions. Every
 resolved profile, genesis, protocol-parameter, topology, dataset, generator,
 filter, snapshot-policy and node-configuration input is either a checksummed
-process input or has an explicit non-applicability reason. Per-process
+process input or has an explicit non-applicability reason. Cloud profiles also
+retain the checksummed resolved deployment selection: keep-running behavior,
+nullable per-role minimum storage, AWS instance types and public routing,
+Nomad class, namespace and SSH log selection, ordered nullable per-role host
+volumes and per-role core, memory and maximum-memory limits. Omitted deployment
+fields are rejected rather than interpreted as explicit nulls. Per-process
 transaction-submission startup, storage providers, runtime options, tracing
 and snapshot policy remain implementation-specific declarations. For an
 eligible reference process, the declared transaction-submission startup must
@@ -128,9 +133,12 @@ reinterpreted as producers and relays.
 `profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
 in scope. Idle profile inputs have a represented resolution contract, but their
 trace-forwarding requirement still lacks a managed live process, so resolution
-does not claim execution support. Missing chain-server, workload or deployment
-contracts stop resolution for the other listed profiles. Profiles selecting GHC
-runtime options, a GHC heap limit,
+does not claim execution support. The 32 deployment-only applicable cloud
+profiles have represented pinned deployment inputs, but remote-region, torus
+and explorer execution remain unsupported and resolution does not claim live
+execution. Missing chain-server and workload contracts stop resolution for the
+remaining chainsync, latency, voting and cgroup profiles. Profiles selecting
+GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
 Dingo. The tracing backend must be `trace-dispatcher`. A forwarding-enabled
 profile cannot start until the live preparer owns a managed forwarding process.

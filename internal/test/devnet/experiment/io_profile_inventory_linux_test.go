@@ -17,6 +17,7 @@
 package experiment
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -87,12 +88,14 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 		"profilesDish":         {IOProfileResolutionInputsRepresented: 4},
 		"profilesScalingLocal": {IOProfileResolutionInputsRepresented: 1},
 		"profilesScalingCloud": {
-			IOProfileResolutionMissingContract: 5,
-			IOProfileResolutionNotApplicable:   1,
+			IOProfileResolutionInputsRepresented: 4,
+			IOProfileResolutionMissingContract:   1,
+			IOProfileResolutionNotApplicable:     1,
 		},
 		"profilesCloud": {
-			IOProfileResolutionMissingContract: 36,
-			IOProfileResolutionNotApplicable:   2,
+			IOProfileResolutionInputsRepresented: 28,
+			IOProfileResolutionMissingContract:   8,
+			IOProfileResolutionNotApplicable:     2,
 		},
 	}
 	wantScenarios := map[string]string{
@@ -140,6 +143,61 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 	require.Equal(t, wantFamilies, gotFamilies)
 	require.Equal(t, wantApplicability, gotApplicability)
 	require.Equal(t, wantResolution, gotResolution)
+}
+
+func TestIOProfileCatalogRepresentsOnlyPinnedCloudDeployments(t *testing.T) {
+	want := []string{
+		"ci-bench-nomadperf",
+		"ci-test-nomadperf",
+		"default-nomadperf",
+		"fast-nomadperf",
+		"fast-nomadperfssd",
+		"plutus-drep100k-nomadperf",
+		"plutus-drep10k-nomadperf",
+		"plutus-drep1k-nomadperf",
+		"plutus-nomadperf",
+		"plutus-secp-ecdsa-nomadperf",
+		"plutus-secp-schnorr-nomadperf",
+		"plutus-volt-memx15-nomadperf",
+		"plutus-volt-memx2-nomadperf",
+		"plutus-volt-nomadperf",
+		"plutus24-nomadperf",
+		"plutusv3-blst-nomadperf",
+		"plutusv3-blst-stepx15-nomadperf",
+		"plutusv3-blst-stepx2-nomadperf",
+		"plutusv3-expmod-nomadperf",
+		"plutusv3-ripemd-nomadperf",
+		"plutusv3-ripemd-stepx15-nomadperf",
+		"plutusv3-ripemd-stepx2-nomadperf",
+		"plutusv3-volt-nomadperf",
+		"plutusv3-voltv11-nomadperf",
+		"utxoscale-solo-12M64G-nomadperfssd",
+		"utxoscale-solo-24M64G-nomadperfssd",
+		"value-drep100k-nomadperf",
+		"value-drep10k-nomadperf",
+		"value-drep1k-nomadperf",
+		"value-nomadperf",
+		"value-nomadperfssd",
+		"value-volt-nomadperf",
+	}
+	got := make([]string, 0, len(want))
+	for _, entry := range IOProfileCatalog() {
+		if entry.ResolutionInputContract.RequiresDeployment {
+			require.Equal(
+				t,
+				IOProfileResolutionInputsRepresented,
+				entry.ResolutionInputContract.State,
+			)
+			require.Equal(
+				t,
+				IOProfileApplicabilityInScope,
+				entry.Applicability.Disposition,
+			)
+			got = append(got, entry.Name)
+		}
+	}
+	slices.Sort(got)
+	require.Equal(t, want, got)
 }
 
 func TestIOProfileCatalogKeepsSuppliedBaselineDistinct(t *testing.T) {
@@ -255,14 +313,12 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 		{
 			name: "cloud deployment", profile: "value-nomadperf",
 			family: "profilesCloud", population: IOProfilePopulationSuppliedBaseline,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "Nomad and AWS deployment inputs",
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 		{
 			name: "scaling cloud deployment", profile: "value-nomadperfssd",
 			family: "profilesScalingCloud", population: IOProfilePopulationSuppliedBaseline,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "Nomad and AWS deployment inputs",
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 		{
 			name: "latency scenario", profile: "latency-nomadperf",
@@ -288,6 +344,9 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			entry := ioProfileCatalogByName[test.profile]
 			require.Equal(t, test.disposition, entry.Applicability.Disposition)
 			require.Equal(t, test.resolution, entry.ResolutionInputContract.State)
+			if test.resolution == IOProfileResolutionInputsRepresented {
+				return
+			}
 			profile, declared := ioProfileFixture(t)
 			profile.Name = test.profile
 			profile.Family = test.family

@@ -55,8 +55,9 @@ type IOProfileApplicability struct {
 // not establish that the current preparer topology or generic runner can
 // execute the profile.
 type IOProfileResolutionInputContract struct {
-	State  string `json:"state"`
-	Reason string `json:"reason"`
+	State              string `json:"state"`
+	Reason             string `json:"reason"`
+	RequiresDeployment bool   `json:"requires_deployment"`
 }
 
 // IOProfileCatalogEntry is one statically registered profile at
@@ -109,6 +110,11 @@ var (
 		State:  IOProfileResolutionInputsRepresented,
 		Reason: "required resolved inputs are represented",
 	}
+	cloudProfileResolution = IOProfileResolutionInputContract{
+		State:              IOProfileResolutionInputsRepresented,
+		Reason:             "required resolved inputs are represented",
+		RequiresDeployment: true,
+	}
 	chainsyncProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionMissingContract,
 		Reason: "chainsync scenario and ChainDB server inputs are not represented",
@@ -116,10 +122,6 @@ var (
 	idleProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionInputsRepresented,
 		Reason: "required resolved inputs are represented",
-	}
-	cloudProfileResolution = IOProfileResolutionInputContract{
-		State:  IOProfileResolutionMissingContract,
-		Reason: "Nomad and AWS deployment inputs are not represented",
 	}
 	latencyProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionMissingContract,
@@ -587,6 +589,12 @@ func (a IOProfileApplicability) validate() error {
 func (s IOProfileResolutionInputContract) validate(
 	applicability IOProfileApplicability,
 ) error {
+	if s.RequiresDeployment &&
+		s.State != IOProfileResolutionInputsRepresented {
+		return errors.New(
+			"deployment requirement lacks represented resolution inputs",
+		)
+	}
 	switch s.State {
 	case IOProfileResolutionInputsRepresented, IOProfileResolutionMissingContract:
 		if applicability.Disposition != IOProfileApplicabilityInScope {

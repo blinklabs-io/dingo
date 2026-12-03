@@ -402,6 +402,7 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	resolvedPath := filepath.Join(filepath.Dir(path), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
 		"name": "fast", "scenario": "fixed-loaded",
+		"cluster": nil,
 		"composition": map[string]any{
 			"locations": []string{"loopback"}, "topology": "uni-circle",
 			"n_hosts": 1, "n_bft_hosts": 0, "n_pool_hosts": 1,

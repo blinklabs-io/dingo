@@ -390,6 +390,7 @@ func ioProfileResourceRecordingFixture(
 	resolvedPath := filepath.Join(t.TempDir(), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
 		"name": entry.Name, "scenario": "fixed-loaded",
+		"cluster": nil,
 		"composition": map[string]any{
 			"locations": []string{"loopback"}, "n_bft_hosts": 0,
 			"n_singular_hosts": 1, "n_dense_hosts": 0,
