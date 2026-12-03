@@ -461,3 +461,84 @@ func TestSupersededSinceReadsResidenceFromTheItem(t *testing.T) {
 		})
 	}
 }
+
+// replaceRange overwrites bodies [from, to) with markers in one commit.
+func replaceRange(t *testing.T, store *BlobStoreBadger, from, to int) {
+	t.Helper()
+	txn := store.NewTransaction(true)
+	for i := from; i < to; i++ {
+		require.NoError(t, store.Set(txn, reclaimKey(i), []byte("marker")))
+	}
+	require.NoError(t, txn.Commit())
+}
+
+// TestReclaimSpaceCountsBacklogAcrossCalls covers repeated small promotions:
+// each replaces a tenth of the bottom-level bodies, under the share that
+// justifies a rewrite, but the bodies they leave behind add up to more. The
+// reclaim that crosses the share must rewrite the bottom level and free all
+// of them, and the ones below it must not.
+func TestReclaimSpaceCountsBacklogAcrossCalls(t *testing.T) {
+	t.Parallel()
+	store := newReclaimStore(t)
+	bottomBodies(t, store)
+	before := bottomTables(t, store)
+	require.Greater(t, len(before), 1, "setup must leave several bottom tables")
+	const step = reclaimBodies / 10
+
+	for n := 1; n <= 2; n++ {
+		replaceRange(t, store, (n-1)*step, n*step)
+		require.NoError(t, store.ReclaimSpace())
+		require.Equal(
+			t, before, bottomTables(t, store),
+			"reclaim %d rewrote the bottom level for %d%% superseded", n, n*10,
+		)
+		require.NotZero(t, staleBytes(t, store))
+	}
+
+	replaceRange(t, store, 2*step, 3*step)
+	require.NoError(t, store.ReclaimSpace())
+	require.Zero(
+		t, staleBytes(t, store),
+		"backlog of 30 percent still on disk after the reclaim that crossed the share",
+	)
+}
+
+// TestReclaimSpaceCountsBacklogAcrossReopen is the same accumulation when the
+// store is closed and opened again between the promotions, which loses
+// anything kept only in memory.
+func TestReclaimSpaceCountsBacklogAcrossReopen(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	open := func() *BlobStoreBadger {
+		store, err := New(
+			WithDataDir(dir),
+			WithGc(false),
+			WithValueLogFileSize(1<<24),
+			WithMemTableSize(32<<20),
+		)
+		require.NoError(t, err)
+		return store
+	}
+	const step = reclaimBodies / 10
+
+	store := open()
+	bottomBodies(t, store)
+	before := bottomTables(t, store)
+	require.Greater(t, len(before), 1, "setup must leave several bottom tables")
+	for n := 1; n <= 2; n++ {
+		replaceRange(t, store, (n-1)*step, n*step)
+		require.NoError(t, store.ReclaimSpace())
+	}
+	require.Equal(t, before, bottomTables(t, store))
+	require.NoError(t, store.Close())
+
+	store = open()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.NotZero(t, staleBytes(t, store), "setup must keep the backlog")
+	replaceRange(t, store, 2*step, 3*step)
+	require.NoError(t, store.ReclaimSpace())
+	require.Zero(
+		t, staleBytes(t, store),
+		"backlog of 30 percent still on disk after the reclaim that crossed the share",
+	)
+}

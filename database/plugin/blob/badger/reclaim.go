@@ -57,14 +57,26 @@ var _ interface{ ReclaimSpace() error } = (*BlobStoreBadger)(nil)
 // upper level spans most of the key space, so each Flatten step rewrites
 // most of the bottom level and then swaps its tables under the level's write
 // lock, which every read of the store waits on. It therefore runs only when
-// the superseded versions written since the last reclaim, as left after the
-// flush, are at least 1/flattenShare of the tree: a whole-history promotion,
-// not the few blocks promoted at the tip.
+// the superseded versions still on disk are at least 1/flattenShare of the
+// tree: a whole-history promotion, not the few blocks promoted at the tip.
+//
+// The superseded versions a flush leaves in the bottom level are not
+// recorded anywhere badger exposes: TableInfo.StaleDataSize is set only by a
+// compaction that meets a discard marker or an expired key (badger
+// levels.go, AddStaleKey), so a body replaced by a later write in another
+// table counts for nothing. The backlog is therefore measured by reading the
+// versions, and carried between calls: a window that stays under the share is
+// added to the total of the windows before it, so repeated small promotions
+// still reach it. A store with no baseline, as after opening, is measured
+// from its first version. The baseline advances only past a measurement that
+// is kept or a Flatten that succeeded, so a failed Flatten is retried.
 func (d *BlobStoreBadger) ReclaimSpace() error {
 	db := d.DB()
 	if db == nil || d.dataDir == "" {
 		return nil
 	}
+	d.reclaimMu.Lock()
+	defer d.reclaimMu.Unlock()
 	sentinel := []byte(reclaimSentinelPrefix)
 	d.commitGate.Lock()
 	err := db.Update(func(txn *badger.Txn) error {
@@ -82,11 +94,23 @@ func (d *BlobStoreBadger) ReclaimSpace() error {
 	if err != nil {
 		return fmt.Errorf("measure superseded versions: %w", err)
 	}
-	if superseded > 0 && superseded*flattenShare >= lsm {
+	backlog := d.reclaimCarried + superseded
+	if since > 0 && backlog > 0 && backlog*flattenShare >= lsm {
+		// The carried part is an estimate that badger's own compactions
+		// may have lowered since, so confirm it before a rewrite.
+		superseded, lsm, readTs, err = supersededSince(db, 0)
+		if err != nil {
+			return fmt.Errorf("measure superseded versions: %w", err)
+		}
+		backlog = superseded
+	}
+	if backlog > 0 && backlog*flattenShare >= lsm {
 		if err := db.Flatten(1); err != nil {
 			return fmt.Errorf("compact: %w", err)
 		}
+		backlog = 0
 	}
+	d.reclaimCarried = backlog
 	d.reclaimSince.Store(readTs)
 	return nil
 }

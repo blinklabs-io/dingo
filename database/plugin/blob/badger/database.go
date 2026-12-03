@@ -357,10 +357,14 @@ type BlobStoreBadger struct {
 	gcInterval           time.Duration
 	gcDiscardRatio       float64
 	deferOpen            bool // when true, Badger is opened in Start() not New()
-	// reclaimSince is the read timestamp of the last ReclaimSpace, or the
-	// store's highest version when it opened: ReclaimSpace weighs only the
-	// versions written after it.
+	// reclaimSince is the read timestamp of the last ReclaimSpace that
+	// measured or flattened the store, or 0 before one has: ReclaimSpace
+	// measures only the versions written after it, and adds reclaimCarried,
+	// the superseded bytes measured before it and not yet freed.
 	reclaimSince atomic.Uint64
+	// reclaimMu serialises ReclaimSpace and guards reclaimCarried.
+	reclaimMu      sync.Mutex
+	reclaimCarried int64
 }
 
 // DetectsWriteConflicts reports that Badger rejects a transaction when a key
@@ -497,7 +501,6 @@ func (db *BlobStoreBadger) open() error {
 		}
 	}
 	db.db = blobDb
-	db.reclaimSince.Store(blobDb.MaxVersion())
 	if err := db.init(); err != nil {
 		return err
 	}
