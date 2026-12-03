@@ -7248,7 +7248,7 @@ func TestVoteManagerCertificateRequiresCurrentQuorumParameters(t *testing.T) {
 			}
 		},
 	)
-	_, err := fixture.mgr.CommitteeForEpoch(5)
+	err := fixture.mgr.ValidateDijkstraCertificate(5, nil, nil, nil)
 	require.ErrorContains(t, err, "parameters unavailable for epoch 5")
 	require.NotErrorIs(t, err, ErrInvalidCertificate)
 }
