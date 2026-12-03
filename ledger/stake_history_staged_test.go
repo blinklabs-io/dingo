@@ -18,7 +18,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -180,29 +179,28 @@ func stagedEventsOf(staged []stagedStakeBatch) [][]StakeEvent {
 	return out
 }
 
-// stakeHistoryApplyProbe is a reader whose committed read tries to apply the
-// staged batch, as the apply goroutine does, and records whether the apply
-// finished while the read was in progress.
+// stakeHistoryApplyProbe is a reader whose committed read records whether the
+// apply lock was free, then starts applying the staged batch, as the apply
+// goroutine does.
 type stakeHistoryApplyProbe struct {
 	stagedStakeHistoryReader
-	ls      *LedgerState
-	batch   *utxoSetBatch
-	done    chan struct{}
-	applied bool
+	ls       *LedgerState
+	batch    *utxoSetBatch
+	done     chan struct{}
+	lockFree bool
 }
 
 func (p *stakeHistoryApplyProbe) StakeHistory(
 	ref models.StakeCredentialRef,
 ) ([]StakeEvent, error) {
+	if p.ls.utxoSetApplyMu.TryLock() {
+		p.lockFree = true
+		p.ls.utxoSetApplyMu.Unlock()
+	}
 	go func() {
 		p.ls.applyAndForgetUtxoSet(p.batch)
 		close(p.done)
 	}()
-	select {
-	case <-p.done:
-		p.applied = true
-	case <-time.After(200 * time.Millisecond):
-	}
 	return p.stagedStakeHistoryReader.StakeHistory(ref)
 }
 
@@ -227,8 +225,8 @@ func TestStakeHistoryViewHoldsApplyAcrossSampleAndRead(t *testing.T) {
 	events, err := ls.stakeHistoryView(probe, nil, ref)
 	require.NoError(t, err)
 	require.False(
-		t, probe.applied,
-		"the set applied a batch between the staged sample and the committed read",
+		t, probe.lockFree,
+		"the set could apply a batch between the staged sample and the committed read",
 	)
 	require.Equal(t, []StakeEvent{{Slot: 30, Registered: true}}, events)
 	<-probe.done
