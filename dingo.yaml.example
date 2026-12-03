@@ -97,6 +97,16 @@
         # VACUUM, which pauses SQLite writers for the whole rewrite; later
         # runs release free pages in short steps.
         # vacuumIntervalSeconds: 86400
+        # Page cache and memory map sizes in MiB; zero or unset selects the
+        # default. The write connection's cache defaults to 256 in API
+        # storage mode and 128 otherwise. Each read connection has its own
+        # cache (default 32), so the read total scales with the pool size.
+        # The memory map is shared by every connection through the OS page
+        # cache and defaults to 1024 in API storage mode and 256 otherwise.
+        # A SQLite IndexerDB inherits these settings and runs in API mode.
+        # writeCacheSizeMb: 256
+        # readCacheSizeMb: 32
+        # mmapSizeMb: 1024
     # immutable:
       # provider: "chunkfile"
       # config:

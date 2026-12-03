@@ -24,9 +24,10 @@ import (
 )
 
 // BenchmarkDRepVotingPowerAtBoundary reads 50 DReps' voting power as the
-// epoch boundary does. "maintained" is the boundary read; "recompute" is the
-// delegator-summing query it replaced, reached with a nonzero expiry epoch
-// that excludes no account here. The maintained read must not grow with the
+// epoch boundary does, with the CIP-0163 gate off ("ungated") and at epoch 5
+// ("gated"), where the i-th delegator expires at epoch i/50%10 and those expiring
+// at 1 to 4 are left out. "recompute" is the delegator-summing query the
+// maintained reads replaced. The maintained reads must not grow with the
 // delegator count. Reproduce with:
 //
 //	go test ./database/plugin/metadata/sqlstore -run '^$' \
@@ -40,8 +41,8 @@ func BenchmarkDRepVotingPowerAtBoundary(b *testing.B) {
 			require.NoError(b, err)
 			accountStmt, err := tx.Prepare(`
 INSERT INTO account (staking_key, credential_tag, drep, drep_type, added_slot,
-    created_slot, reward, active)
-VALUES (?, 0, ?, 0, 1, 1, '3', TRUE)`)
+    created_slot, reward, active, expiration_epoch)
+VALUES (?, 0, ?, 0, 1, 1, '3', TRUE, ?)`)
 			require.NoError(b, err)
 			liveStmt, err := tx.Prepare(`
 INSERT INTO reward_live_stake (credential_tag, staking_key, utxo_stake,
@@ -56,7 +57,7 @@ VALUES (0, ?, '1000', '0', '1000', TRUE, 1, ?)`)
 			}
 			for i := range delegators {
 				key := []byte(fmt.Sprintf("stake-%08d-key-28-bytes-padding", i))
-				_, err := accountStmt.Exec(key, refs[i%dreps].Key)
+				_, err := accountStmt.Exec(key, refs[i%dreps].Key, i/dreps%10)
 				require.NoError(b, err)
 				_, err = liveStmt.Exec(key, models.RewardStakeCalculationVersion)
 				require.NoError(b, err)
@@ -64,17 +65,25 @@ VALUES (0, ?, '1000', '0', '1000', TRUE, 1, ?)`)
 			require.NoError(b, tx.Commit())
 			require.NoError(b, rebuildDRepVotingPower(store))
 
-			recomputed, err := store.GetDRepVotingPowerBatch(refs, 1, nil)
-			require.NoError(b, err)
-			maintained, err := store.GetDRepVotingPowerBatch(refs, 0, nil)
-			require.NoError(b, err)
-			require.Equal(b, recomputed, maintained)
-			require.NotEmpty(b, maintained)
+			values := make([]any, len(refs))
+			for i, ref := range refs {
+				values[i] = ref.Key
+			}
+			for _, expiry := range []uint64{0, 5} {
+				recomputed, incomplete := gatedDRepPowerScan(
+					b, store, "drep", values, expiry,
+				)
+				require.Empty(b, incomplete)
+				maintained, err := store.GetDRepVotingPowerBatch(refs, expiry, nil)
+				require.NoError(b, err)
+				require.Equal(b, recomputed.byCredential, maintained)
+				require.NotEmpty(b, maintained)
+			}
 
 			for _, variant := range []struct {
 				name   string
 				expiry uint64
-			}{{"maintained", 0}, {"recompute", 1}} {
+			}{{"ungated", 0}, {"gated", 5}} {
 				b.Run(variant.name, func(b *testing.B) {
 					for b.Loop() {
 						_, err := store.GetDRepVotingPowerBatch(
@@ -84,6 +93,11 @@ VALUES (0, ?, '1000', '0', '1000', TRUE, 1, ?)`)
 					}
 				})
 			}
+			b.Run("recompute-gated", func(b *testing.B) {
+				for b.Loop() {
+					gatedDRepPowerScan(b, store, "drep", values, 5)
+				}
+			})
 		})
 	}
 }

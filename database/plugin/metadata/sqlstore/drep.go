@@ -968,10 +968,18 @@ type drepLiveStakeTotals struct {
 
 // drepVotingPowerFromLiveStake totals DRep voting power from each delegator's
 // reward_live_stake UTxO total and its account reward, the same sum the
-// UTxO-scanning query computes, with one indexed lookup per delegator instead
-// of a scan of its UTxOs. A DRep with a delegator that has no current
-// reward_live_stake row is returned in incomplete, keyed by the filterCol
-// value, and its power must come from the UTxO-scanning query instead.
+// UTxO-scanning query computes, over the delegators the CIP-0163 gate
+// expiryEpoch (zero for off) leaves counted. A DRep with a counted delegator
+// that has no current reward_live_stake row is returned in incomplete, keyed
+// by the filterCol value, and its power must come from the UTxO-scanning
+// query instead.
+//
+// It reads drep_voting_power, which every writer of account and
+// reward_live_stake keeps equal to those sums over all active delegators (see
+// drep_power.go), less the drep_expiring_power rows of the delegators expired
+// at expiryEpoch: those whose expiration_epoch is nonzero and below it. Each
+// DRep costs one primary-key lookup and a range of its expired epochs however
+// many delegators it has.
 func (s *Store) drepVotingPowerFromLiveStake(
 	ctx context.Context,
 	db queryer,
@@ -979,142 +987,93 @@ func (s *Store) drepVotingPowerFromLiveStake(
 	values []any,
 	expiryEpoch uint64,
 ) (*drepLiveStakeTotals, map[string]struct{}, error) {
-	if expiryEpoch == 0 {
-		return s.drepVotingPowerFromMaintained(ctx, db, filterCol, values)
+	type row struct {
+		drep           []byte
+		power, missing int64
+	}
+	rows := make(map[drepPowerKey]*row)
+	read := func(table, extra string, extraArgs []any, sign int64) error {
+		chunkSize := max(1, s.dialect.ParameterLimit()-len(extraArgs))
+		for start := 0; start < len(values); start += chunkSize {
+			end := min(start+chunkSize, len(values))
+			where := "drep_type IN (" + bindPlaceholders(end-start) + ")"
+			if filterCol == "drep" {
+				where = "drep_type IN (0, 1) AND drep IN (" +
+					bindPlaceholders(end-start) + ")"
+			}
+			args := append(append([]any{}, values[start:end]...), extraArgs...)
+			result, err := db.QueryContext(ctx, s.dialect.Rebind(
+				"SELECT drep_type, drep, SUM(power), SUM(missing) FROM "+table+
+					" WHERE "+where+extra+" GROUP BY drep_type, drep",
+			), args...)
+			if err != nil {
+				return fmt.Errorf("get maintained drep voting power: %w", err)
+			}
+			for result.Next() {
+				var drep []byte
+				var drepType, power, missing int64
+				if err := result.Scan(&drepType, &drep, &power, &missing); err != nil {
+					result.Close()
+					return err
+				}
+				key := drepPowerKey{typ: drepType, drep: string(drep)}
+				r := rows[key]
+				if r == nil {
+					r = &row{drep: drep}
+					rows[key] = r
+				}
+				r.power += sign * power
+				r.missing += sign * missing
+			}
+			if err := result.Close(); err != nil {
+				return err
+			}
+			if err := result.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := read("drep_voting_power", "", nil, 1); err != nil {
+		return nil, nil, err
+	}
+	if expiryEpoch > 1 {
+		expiry, err := checkedInt64(expiryEpoch)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := read(
+			"drep_expiring_power", " AND expiration_epoch < ?", []any{expiry}, -1,
+		); err != nil {
+			return nil, nil, err
+		}
 	}
 	totals := &drepLiveStakeTotals{
 		byCredential: make(map[string]uint64),
 		byType:       make(map[uint64]uint64),
 	}
 	incomplete := make(map[string]struct{})
-	cast := s.pendingCreditCastType()
-	chunkSize := max(1, s.dialect.ParameterLimit()-2)
-	for start := 0; start < len(values); start += chunkSize {
-		end := min(start+chunkSize, len(values))
-		args := make([]any, 0, end-start+2)
-		args = append(args, models.RewardStakeCalculationVersion)
-		args = append(args, values[start:end]...)
-		expiry := ""
-		if expiryEpoch > 0 {
-			expiry = " AND (a.expiration_epoch = 0 OR a.expiration_epoch >= ?)"
-			args = append(args, expiryEpoch)
+	for key, r := range rows {
+		if r.power < 0 || r.missing < 0 {
+			return nil, nil, fmt.Errorf(
+				"invalid maintained drep voting power type %d: power %d missing %d",
+				key.typ, r.power, r.missing,
+			)
 		}
-		rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT a.drep, a.drep_type,
-       COALESCE(SUM(COALESCE(CAST(rls.utxo_stake AS `+cast+`), 0)
-           + COALESCE(CAST(a.reward AS `+cast+`), 0)), 0),
-       SUM(CASE WHEN rls.id IS NULL THEN 1 ELSE 0 END)
-FROM account a
-LEFT JOIN reward_live_stake rls
-  ON rls.credential_tag = a.credential_tag
- AND rls.staking_key = a.staking_key
- AND rls.calculation_version = ?
-WHERE a.`+filterCol+` IN (`+bindPlaceholders(end-start)+`)
-  AND a.active = TRUE`+expiry+`
-GROUP BY a.drep, a.drep_type`), args...)
-		if err != nil {
-			return nil, nil, fmt.Errorf("get drep voting power: %w", err)
-		}
-		for rows.Next() {
-			var drep []byte
-			var drepType, stake, missing int64
-			if err := rows.Scan(&drep, &drepType, &stake, &missing); err != nil {
-				rows.Close()
-				return nil, nil, err
+		if r.missing > 0 {
+			if filterCol == "drep_type" {
+				incomplete[strconv.FormatInt(key.typ, 10)] = struct{}{}
+			} else {
+				incomplete[key.drep] = struct{}{}
 			}
-			if missing > 0 {
-				if filterCol == "drep_type" {
-					incomplete[strconv.FormatInt(drepType, 10)] = struct{}{}
-				} else {
-					incomplete[string(drep)] = struct{}{}
-				}
-				continue
-			}
-			if drepType <= 1 {
-				totals.byCredential[models.NewStakeCredentialRef(
-					uint8(drepType), drep, //nolint:gosec
-				).MapKey()] += uint64(stake) //nolint:gosec
-			}
-			totals.byType[uint64(drepType)] += uint64(stake) //nolint:gosec
+			continue
 		}
-		if err := rows.Close(); err != nil {
-			return nil, nil, err
+		if key.typ <= 1 {
+			totals.byCredential[models.NewStakeCredentialRef(
+				uint8(key.typ), r.drep, //nolint:gosec
+			).MapKey()] += uint64(r.power) //nolint:gosec
 		}
-		if err := rows.Err(); err != nil {
-			return nil, nil, err
-		}
-	}
-	return totals, incomplete, nil
-}
-
-// drepVotingPowerFromMaintained answers drepVotingPowerFromLiveStake for the
-// ungated case (no delegator inactivity cutoff) from drep_voting_power, which
-// every writer of account and reward_live_stake keeps equal to that query's
-// sums (see drep_power.go).
-// Each DRep costs one primary-key lookup however many delegators it has. The
-// incomplete contract is unchanged: a DRep with any delegator lacking a
-// current reward_live_stake row is reported, and its power is not.
-func (s *Store) drepVotingPowerFromMaintained(
-	ctx context.Context,
-	db queryer,
-	filterCol string,
-	values []any,
-) (*drepLiveStakeTotals, map[string]struct{}, error) {
-	totals := &drepLiveStakeTotals{
-		byCredential: make(map[string]uint64),
-		byType:       make(map[uint64]uint64),
-	}
-	incomplete := make(map[string]struct{})
-	chunkSize := max(1, s.dialect.ParameterLimit())
-	for start := 0; start < len(values); start += chunkSize {
-		end := min(start+chunkSize, len(values))
-		where := "drep_type IN (" + bindPlaceholders(end-start) + ")"
-		if filterCol == "drep" {
-			where = "drep_type IN (0, 1) AND drep IN (" +
-				bindPlaceholders(end-start) + ")"
-		}
-		rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-			"SELECT drep_type, drep, power, missing FROM drep_voting_power WHERE "+
-				where,
-		), values[start:end]...)
-		if err != nil {
-			return nil, nil, fmt.Errorf("get maintained drep voting power: %w", err)
-		}
-		for rows.Next() {
-			var drep []byte
-			var drepType, power, missing int64
-			if err := rows.Scan(&drepType, &drep, &power, &missing); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			if power < 0 || missing < 0 {
-				rows.Close()
-				return nil, nil, fmt.Errorf(
-					"invalid maintained drep voting power type %d: power %d missing %d",
-					drepType, power, missing,
-				)
-			}
-			if missing > 0 {
-				if filterCol == "drep_type" {
-					incomplete[strconv.FormatInt(drepType, 10)] = struct{}{}
-				} else {
-					incomplete[string(drep)] = struct{}{}
-				}
-				continue
-			}
-			if drepType <= 1 {
-				totals.byCredential[models.NewStakeCredentialRef(
-					uint8(drepType), drep, //nolint:gosec
-				).MapKey()] += uint64(power) //nolint:gosec
-			}
-			totals.byType[uint64(drepType)] += uint64(power) //nolint:gosec
-		}
-		if err := rows.Close(); err != nil {
-			return nil, nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return nil, nil, err
-		}
+		totals.byType[uint64(key.typ)] += uint64(r.power) //nolint:gosec
 	}
 	return totals, incomplete, nil
 }
@@ -1799,41 +1758,6 @@ func (s *Store) ClearDanglingDRepDelegations(
 		return err
 	})
 	return cleared, err
-}
-
-func (s *Store) ReconcileImportedDRepDelegations(
-	atSlot uint64,
-	txn types.Txn,
-) error {
-	slot, err := checkedInt64(atSlot)
-	if err != nil {
-		return err
-	}
-	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
-		var dangling int
-		err := db.QueryRowContext(ctx, s.dialect.Rebind(`
--- name: CountImportedDanglingDRepTargetsAtAnchor :one
-SELECT COUNT(*) FROM account a
-JOIN account_import_baseline b
-  ON b.credential_tag = a.credential_tag AND b.staking_key = a.staking_key
-WHERE b.added_slot = ?
-  AND a.drep IS NOT NULL AND a.drep_type IN (0, 1)
-  AND NOT EXISTS (
-      SELECT 1 FROM drep d
-      WHERE d.credential_tag = a.drep_type AND d.credential = a.drep
-        AND d.active = TRUE
-  )`), slot).Scan(&dangling)
-		if err != nil {
-			return fmt.Errorf("validate imported DRep targets: %w", err)
-		}
-		if dangling != 0 {
-			return fmt.Errorf(
-				"snapshot anchor contains %d dangling DRep delegations", dangling,
-			)
-		}
-		_, err = s.clearDanglingDRepDelegations(ctx, db, slot)
-		return err
-	})
 }
 
 func (s *Store) clearDanglingDRepDelegations(

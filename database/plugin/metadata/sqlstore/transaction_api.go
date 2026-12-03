@@ -111,23 +111,30 @@ func (s *Store) applyTransactionAPIDetails(
 	if s.storageMode != types.StorageModeAPI {
 		return nil
 	}
-	if err := s.markTransactionUtxoReferences(
-		ctx,
-		db,
-		transaction.Collateral(),
-		utxoCollateralEdgeTable,
-		transactionID,
-	); err != nil {
-		return fmt.Errorf("mark collateral inputs: %w", err)
-	}
-	if err := s.markTransactionUtxoReferences(
-		ctx,
-		db,
-		transaction.ReferenceInputs(),
-		utxoReferenceEdgeTable,
-		transactionID,
-	); err != nil {
-		return fmt.Errorf("mark reference inputs: %w", err)
+	if queue != nil {
+		queue.stageEdges(
+			transactionID, transaction.Collateral(),
+			transaction.ReferenceInputs(),
+		)
+	} else {
+		if err := s.markTransactionUtxoReferences(
+			ctx,
+			db,
+			transaction.Collateral(),
+			utxoCollateralEdgeTable,
+			transactionID,
+		); err != nil {
+			return fmt.Errorf("mark collateral inputs: %w", err)
+		}
+		if err := s.markTransactionUtxoReferences(
+			ctx,
+			db,
+			transaction.ReferenceInputs(),
+			utxoReferenceEdgeTable,
+			transactionID,
+		); err != nil {
+			return fmt.Errorf("mark reference inputs: %w", err)
+		}
 	}
 	var err error
 	if queue != nil {

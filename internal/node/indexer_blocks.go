@@ -38,9 +38,26 @@ var (
 	_ indexer.WithdrawalDebiter = (*Backfill)(nil)
 )
 
-// DebitWithdrawals sets whether the withdrawals IndexBlocks replays debit
-// account reward balances.
-func (b *Backfill) DebitWithdrawals(on bool) { b.debitWithdrawals = on }
+// DebitWithdrawals enables debits against indexed reward balances and folds
+// deferred credits first when the writer supplies a folder.
+func (b *Backfill) DebitWithdrawals(fold indexer.WithdrawalCreditFolder) {
+	b.debitWithdrawals = true
+	b.foldWithdrawalCredits = fold
+}
+
+func (b *Backfill) prepareWithdrawalDebit(
+	ctx context.Context,
+	txn *database.Txn,
+	tx lcommon.Transaction,
+) error {
+	if b.foldWithdrawalCredits == nil {
+		return nil
+	}
+	if err := b.foldWithdrawalCredits(ctx, txn, tx); err != nil {
+		return fmt.Errorf("credit withdrawn rewards: %w", err)
+	}
+	return nil
+}
 
 // AbortIndexing drops the running nonce and epoch state, so the next
 // IndexBlocks call rebuilds it from the stored parent.
@@ -60,8 +77,7 @@ func (b *Backfill) Prepare(
 }
 
 // IndexBlocks writes the history rows of consecutive canonical blocks inside
-// txn, the per-block work of Run without its checkpointing, so the indexer
-// writer can commit rows and tip together. blocks is the next run of the
+// txn, so the indexer writer can commit rows and tip together. blocks is the next run of the
 // blocks batch was prepared from. The first block of a call must follow the
 // previous call's last block, or follow the writer's tip after a rollback;
 // the running nonce and epoch state are rebuilt from the stored parent in the
@@ -497,7 +513,7 @@ func (b *Backfill) indexBlock(
 	// the writer adopted rows from an interrupted backfill.
 	return b.processPreparedBlockTxs(
 		ctx, decoded.txs, decoded.prepared, point, epochId, txEraId, pp,
-		decoded.offsets, acc, txn, nil,
+		decoded.offsets, acc, txn,
 		b.indexBatches > 0,
 	)
 }

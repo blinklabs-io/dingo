@@ -11252,7 +11252,7 @@ func TestRollbackTransactionFailureRestoresRewardPrecompute(t *testing.T) {
 	retry := &stakeRewardPrecomputeRetry{
 		epochEvent: event.EpochTransitionEvent{NewEpoch: 4},
 		cutoffSlot: 300,
-		generation: ls.rewardInputGeneration.Load(),
+		version:    ls.rewardInputVersion(),
 	}
 	ls.rewardPrecomputeRetry = retry
 	transactionErr := errors.New("injected rollback transaction failure")
@@ -11278,7 +11278,7 @@ func TestRollbackTransactionFailureRestoresRewardPrecompute(t *testing.T) {
 	require.Equal(t, retry.epochEvent.NewEpoch,
 		ls.rewardPrecomputeRetry.epochEvent.NewEpoch)
 	require.Equal(t, ls.rewardInputGeneration.Load(),
-		ls.rewardPrecomputeRetry.generation,
+		ls.rewardPrecomputeRetry.version.Generation,
 		"the restored retry must use the new stable generation")
 }
 

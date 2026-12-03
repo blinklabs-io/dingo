@@ -185,6 +185,11 @@ the correct era-specific boundary, in the reference rule order. An
 unavailable reward basis or inconsistent boundary state stops application;
 API history and a current-state approximation cannot replace it.
 
+Epoch rollover checks its applied predecessor before committing and publishes
+the resulting ledger snapshot under the same rollback lock. The boundary
+reserves the write phase through publication so background reward
+precompute and ratification cannot commit alongside it.
+
 Stake snapshots retain the distinction between the distribution being
 captured, the distribution used for leadership and the distribution used for
 delayed rewards. Their epoch labels describe capture boundaries, so a reader

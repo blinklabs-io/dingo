@@ -145,15 +145,20 @@ func (d *Deriver) compactRewardCredits(
 	return nil
 }
 
-// FoldWithdrawals writes the unfolded reward credits of every credential the
-// blocks withdraw from to its account, before the blocks are indexed. The
-// block indexer checks a withdrawal against the stored balance, and credits
-// of a round that is not folded are not on the account.
-func (d *Deriver) FoldWithdrawals(
+// FoldWithdrawalCredits writes a valid transaction body's unfolded reward
+// credits before its withdrawals read the stored balances.
+func (d *Deriver) FoldWithdrawalCredits(
 	ctx context.Context,
 	txn *database.Txn,
-	blocks []models.Block,
+	tx lcommon.Transaction,
 ) error {
+	if !tx.IsValid() {
+		return nil
+	}
+	withdrawals := tx.Withdrawals()
+	if len(withdrawals) == 0 {
+		return nil
+	}
 	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
 	if err != nil {
 		return fmt.Errorf("check pending reward credits: %w", err)
@@ -161,52 +166,33 @@ func (d *Deriver) FoldWithdrawals(
 	if !pending {
 		return nil
 	}
-	var txs []lcommon.Transaction
-	for _, block := range blocks {
-		decoded, err := block.Decode()
-		if err != nil {
-			return fmt.Errorf("decode block at slot %d: %w", block.Slot, err)
-		}
-		txs = append(txs, decoded.Transactions()...)
-	}
-	return d.foldWithdrawalsOf(ctx, txn, txs)
-}
-
-// foldWithdrawalsOf folds the credits of the credentials txs withdraw from.
-func (d *Deriver) foldWithdrawalsOf(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-	txs []lcommon.Transaction,
-) error {
 	seen := map[string]struct{}{}
-	for _, tx := range txs {
-		for address := range tx.Withdrawals() {
-			if address == nil {
-				continue
-			}
-			tag, ok := models.StakeCredentialTagFromAddress(*address)
-			if !ok {
-				continue
-			}
-			ref := models.NewStakeCredentialRef(
-				tag, address.StakeKeyHash().Bytes(),
-			)
-			if _, dup := seen[ref.MapKey()]; dup {
-				continue
-			}
-			seen[ref.MapKey()] = struct{}{}
-			outputs, err := d.ldb.ClaimPendingRewardCreditsForCredential(
-				ref.Tag, ref.Key, txn,
-			)
-			if err != nil {
-				return fmt.Errorf("claim reward credits before withdrawal: %w", err)
-			}
-			if len(outputs) == 0 {
-				continue
-			}
-			if err := d.writeClaimedCredits(ctx, txn, outputs); err != nil {
-				return err
-			}
+	for address := range withdrawals {
+		if address == nil {
+			continue
+		}
+		tag, ok := models.StakeCredentialTagFromAddress(*address)
+		if !ok {
+			continue
+		}
+		ref := models.NewStakeCredentialRef(
+			tag, address.StakeKeyHash().Bytes(),
+		)
+		if _, dup := seen[ref.MapKey()]; dup {
+			continue
+		}
+		seen[ref.MapKey()] = struct{}{}
+		outputs, err := d.ldb.ClaimPendingRewardCreditsForCredential(
+			ref.Tag, ref.Key, txn,
+		)
+		if err != nil {
+			return fmt.Errorf("claim reward credits before withdrawal: %w", err)
+		}
+		if len(outputs) == 0 {
+			continue
+		}
+		if err := d.writeClaimedCredits(ctx, txn, outputs); err != nil {
+			return err
 		}
 	}
 	return nil

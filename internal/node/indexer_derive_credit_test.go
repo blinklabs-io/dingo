@@ -225,7 +225,7 @@ func TestDerivedRewardsDoNotNeedBlockNonces(t *testing.T) {
 	consensus := chainStoreTemplate.openEquivalence(t)
 	idx, raw := newEquivalenceIndexer(t, consensus)
 	store, bf, d := deriveParts(t, idx)
-	bf.DisableNonceComputation()
+	bf.computeNonces = false
 	// One batch holds every block: the stored tip is that of no batch yet,
 	// so only the blocks indexed in the batch can be the tip at a boundary.
 	w := deriveWriterOver(
