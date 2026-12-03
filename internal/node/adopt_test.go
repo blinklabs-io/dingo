@@ -37,6 +37,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,6 +109,89 @@ func adopt(
 		mutate(&cfg)
 	}
 	return AdoptImmutableChunks(ctx, slog.New(slog.DiscardHandler), db, cfg)
+}
+
+// adoptBlobObserver observes immutable tip writes and completed blob
+// syncs. The tip fixtures adopt consecutive nonempty chunks from zero, each
+// with one tip write.
+type adoptBlobObserver struct {
+	blob.BlobStore
+	chunk          uint64
+	beforeTipWrite func(chunk uint64) error
+	afterSync      func() error
+}
+
+func (s *adoptBlobObserver) Unwrap() blob.BlobStore { return s.BlobStore }
+
+func (s *adoptBlobObserver) Set(txn datatypes.Txn, key, value []byte) error {
+	if s.beforeTipWrite != nil && string(key) == database.ImmutableStateKey {
+		chunk := s.chunk
+		s.chunk++
+		if err := s.beforeTipWrite(chunk); err != nil {
+			return err
+		}
+	}
+	return s.BlobStore.Set(txn, key, value)
+}
+
+func (s *adoptBlobObserver) Sync() error {
+	if err := s.BlobStore.Sync(); err != nil {
+		return err
+	}
+	if s.afterSync != nil {
+		return s.afterSync()
+	}
+	return nil
+}
+
+func installAdoptBlobObserver(
+	db *database.Database,
+	observer *adoptBlobObserver,
+) func() {
+	observer.BlobStore = db.Blob()
+	prev, _ := db.SetBlobStore(observer)
+	return func() { db.SetBlobStore(prev) }
+}
+
+func observeAdoptTipWrites(
+	db *database.Database,
+	observe func(chunk uint64) error,
+) func() {
+	return installAdoptBlobObserver(db, &adoptBlobObserver{beforeTipWrite: observe})
+}
+
+// interruptAdoptMove withholds the second chunk's last file. The preceding
+// files are moved by the real import and the withheld file is available when
+// the caller retries.
+func interruptAdoptMove(
+	t *testing.T,
+	ctx context.Context,
+	db *database.Database,
+	dir string,
+	digests map[string]string,
+	configure func(*AdoptChunksConfig),
+) {
+	t.Helper()
+	const missing = "00001.secondary"
+	src := filepath.Join(dir, missing)
+	held := src + ".held"
+	require.NoError(t, os.Rename(src, held))
+	_, err := adopt(t, ctx, db, dir, digests, configure)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "certified chunk file "+missing+" is missing")
+	require.NoError(t, os.Rename(held, src))
+}
+
+// substituteTransferredChunk changes a byte in the last block's body, after
+// the header the import decodes. The certified digest must catch the change.
+func substituteTransferredChunk(t *testing.T, db *database.Database) {
+	t.Helper()
+	path := filepath.Join(db.ImmutableDir(), "00001.chunk")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Greater(t, len(data), 40)
+	data[len(data)-40] ^= 0xFF
+	require.NoError(t, os.WriteFile(path, data, 0o600))
 }
 
 func rawBody(
@@ -348,20 +432,12 @@ func TestAdoptImmutableChunksResumesAfterKilledMove(t *testing.T) {
 	blocks := fixtureBlocks(t, dir)
 	db := newAdoptDB(t, datatypes.StorageModeAPI)
 
-	killed := errors.New("killed mid-move")
 	var bound uint64
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
+	interruptAdoptMove(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
 		cfg.OnChunkCommitted = func(n uint64) error { bound = n; return nil }
-		cfg.MoveFile = func(src, dst string) error {
-			if filepath.Base(dst) == "00001.secondary" {
-				return killed
-			}
-			return moveChunkFile(src, dst)
-		}
 	})
-	require.ErrorIs(t, err, killed)
-	// A group moves every chunk in before committing any of them, so the
-	// kill lands before chunk 0 commits.
+	// The move fails before chunk 0 commits because the whole group moves
+	// before any of its blocks commit.
 	require.Zero(t, bound, "no chunk was committed")
 	st, ok := db.ImmutableState()
 	require.True(t, ok)
@@ -372,7 +448,7 @@ func TestAdoptImmutableChunksResumesAfterKilledMove(t *testing.T) {
 		_, err := os.Stat(filepath.Join(db.ImmutableDir(), name))
 		require.NoError(t, err, name)
 	}
-	_, err = os.Stat(filepath.Join(db.ImmutableDir(), "00001.secondary"))
+	_, err := os.Stat(filepath.Join(db.ImmutableDir(), "00001.secondary"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 	_, err = os.Stat(filepath.Join(dir, "00001.secondary"))
 	require.NoError(t, err)
@@ -515,24 +591,9 @@ func TestAdoptImmutableChunksRefusesSubstitutedFileAfterMove(t *testing.T) {
 	chunk0 := blocksBelow(blocks, 4320)
 	db := newAdoptDB(t, datatypes.StorageModeAPI)
 
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-		cfg.MoveFile = func(src, dst string) error {
-			if err := moveChunkFile(src, dst); err != nil {
-				return err
-			}
-			if filepath.Base(dst) != "00001.chunk" {
-				return nil
-			}
-			// A byte inside the last block's body, past the header the
-			// import decodes, so only the digest notices.
-			data, err := os.ReadFile(dst)
-			if err != nil {
-				return err
-			}
-			data[len(data)-40] ^= 0xFF
-			return os.WriteFile(dst, data, 0o600)
-		}
-	})
+	interruptAdoptMove(t, ctx, db, dir, digests, nil)
+	substituteTransferredChunk(t, db)
+	_, err := adopt(t, ctx, db, dir, digests, nil)
 	require.ErrorIs(t, err, immutable.ErrDigestMismatch)
 	requireTipAt(t, db, chunk0[len(chunk0)-1], len(chunk0))
 	for _, ext := range []string{".chunk", ".primary", ".secondary"} {
@@ -646,32 +707,27 @@ func TestAdoptImmutableChunksPlacesChunkBeforeCommit(t *testing.T) {
 	db := newAdoptDB(t, datatypes.StorageModeAPI)
 
 	killed := errors.New("killed before commit")
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-		cfg.BeforeCommit = func(chunk uint64) error {
-			for _, ext := range []string{".chunk", ".primary", ".secondary"} {
-				name := immutable.ChunkName(chunk) + ext
-				data, err := os.ReadFile(filepath.Join(db.ImmutableDir(), name))
-				require.NoError(t, err, name)
+	stop := observeAdoptTipWrites(db, func(chunk uint64) error {
+		for _, ext := range chunkFileExts {
+			name := immutable.ChunkName(chunk) + ext
+			data, err := os.ReadFile(filepath.Join(db.ImmutableDir(), name))
+			if assert.NoError(t, err, name) {
 				sum := sha256.Sum256(data)
-				require.Equal(
-					t,
-					digests[name],
-					hex.EncodeToString(sum[:]),
-					name,
-				)
+				assert.Equal(t, digests[name], hex.EncodeToString(sum[:]), name)
 			}
-			recent, err := database.BlocksRecent(ctx, db, 1)
-			require.NoError(t, err)
-			if len(recent) > 0 {
-				require.Less(t, recent[0].Slot, chunk*4320,
-					"no block of chunk %d may be committed yet", chunk)
-			}
-			if chunk == 1 {
-				return killed
-			}
-			return nil
 		}
+		recent, err := database.BlocksRecent(ctx, db, 1)
+		if assert.NoError(t, err) && len(recent) > 0 {
+			assert.Less(t, recent[0].Slot, chunk*4320,
+				"no block of chunk %d may be committed yet", chunk)
+		}
+		if chunk == 1 {
+			return killed
+		}
+		return nil
 	})
+	_, err := adopt(t, ctx, db, dir, digests, nil)
+	stop()
 	require.ErrorIs(t, err, killed)
 	requireTipAt(t, db, chunk0[len(chunk0)-1], len(chunk0))
 	_, err = os.Stat(filepath.Join(dir, "00001.chunk"))
@@ -710,14 +766,14 @@ func TestAdoptImmutableChunksSurvivesReconcileBeforeTipRecorded(t *testing.T) {
 			db := newAdoptDB(t, datatypes.StorageModeAPI)
 
 			killed := errors.New("killed before commit")
-			_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-				cfg.BeforeCommit = func(chunk uint64) error {
-					if chunk == stopChunk {
-						return killed
-					}
-					return nil
+			stop := observeAdoptTipWrites(db, func(chunk uint64) error {
+				if chunk == stopChunk {
+					return killed
 				}
+				return nil
 			})
+			_, err := adopt(t, ctx, db, dir, digests, nil)
+			stop()
 			require.ErrorIs(t, err, killed)
 
 			sums := map[string][sha256.Size]byte{}
@@ -999,18 +1055,19 @@ func TestAdoptImmutableChunksMidGroupFailureReturnsLaterChunks(t *testing.T) {
 
 	killed := errors.New("killed before commit")
 	var committed []uint64
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-		cfg.BeforeCommit = func(chunk uint64) error {
-			if chunk == 1 {
-				return killed
-			}
-			return nil
+	stop := observeAdoptTipWrites(db, func(chunk uint64) error {
+		if chunk == 1 {
+			return killed
 		}
+		return nil
+	})
+	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
 		cfg.OnChunkCommitted = func(firstUnadopted uint64) error {
 			committed = append(committed, firstUnadopted)
 			return nil
 		}
 	})
+	stop()
 	require.ErrorIs(t, err, killed)
 	require.Equal(t, []uint64{1}, committed, "chunk 0 was finished")
 	for _, ext := range chunkFileExts {
@@ -1043,32 +1100,32 @@ func TestAdoptImmutableChunksSpansGroups(t *testing.T) {
 	killed := errors.New("killed in the second group")
 	records := map[uint64]uint64{}
 	var committed []uint64
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-		cfg.BeforeCommit = func(chunk uint64) error {
-			rec, pending, err := db.ImmutableAdoptPending()
-			require.NoError(t, err)
-			require.True(t, pending, "chunk %d is under a record", chunk)
-			records[chunk] = rec
-			if chunk == 2 {
-				for _, ext := range chunkFileExts {
-					_, err := os.Stat(filepath.Join(dir, "00001"+ext))
-					require.ErrorIs(t, err, os.ErrNotExist,
-						"the first group finished before the second")
-					_, err = os.Stat(
-						filepath.Join(db.ImmutableDir(), "00003"+ext),
-					)
-					require.NoError(t, err,
-						"chunk 3 moved in with its group")
-				}
-				return killed
+	stop := observeAdoptTipWrites(db, func(chunk uint64) error {
+		rec, pending, err := db.ImmutableAdoptPending()
+		assert.NoError(t, err)
+		assert.True(t, pending, "chunk %d is under a record", chunk)
+		records[chunk] = rec
+		if chunk == 2 {
+			for _, ext := range chunkFileExts {
+				_, err := os.Stat(filepath.Join(dir, "00001"+ext))
+				assert.ErrorIs(t, err, os.ErrNotExist,
+					"the first group finished before the second")
+				_, err = os.Stat(
+					filepath.Join(db.ImmutableDir(), "00003"+ext),
+				)
+				assert.NoError(t, err, "chunk 3 moved in with its group")
 			}
-			return nil
+			return killed
 		}
+		return nil
+	})
+	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
 		cfg.OnChunkCommitted = func(firstUnadopted uint64) error {
 			committed = append(committed, firstUnadopted)
 			return nil
 		}
 	})
+	stop()
 	require.ErrorIs(t, err, killed)
 	require.Equal(t, map[uint64]uint64{0: 0, 1: 0, 2: 2}, records)
 	require.Equal(t, []uint64{2}, committed,
@@ -1094,29 +1151,31 @@ func TestAdoptImmutableChunksSpansGroups(t *testing.T) {
 	requireOffsetsMatch(t, baseline, db, blocks)
 }
 
-// recordBlobSyncs swaps the blob-sync seam for one that notes, at each sync,
-// whether the adopt record is still on disk.
+// recordBlobSyncs notes whether the adopt record is still on disk when a
+// real blob-store sync finishes.
 func recordBlobSyncs(t *testing.T, db *database.Database) *[]string {
 	t.Helper()
-	prior := syncAdoptedBlobs
-	t.Cleanup(func() { syncAdoptedBlobs = prior })
 	var events []string
-	syncAdoptedBlobs = func(d *database.Database) error {
-		_, pending, err := db.ImmutableAdoptPending()
-		require.NoError(t, err)
-		events = append(events, fmt.Sprintf("sync pending=%t", pending))
-		return prior(d)
-	}
+	stop := installAdoptBlobObserver(db, &adoptBlobObserver{
+		afterSync: func() error {
+			_, pending, err := db.ImmutableAdoptPending()
+			if err != nil {
+				return err
+			}
+			events = append(events, fmt.Sprintf("sync pending=%t", pending))
+			return nil
+		},
+	})
+	t.Cleanup(stop)
 	return &events
 }
 
-// Not t.Parallel: swaps the package-level syncAdoptedBlobs seam.
-//
 // The recorded tip that covers a group's files is a blob-store write, durable
 // only once the blob store syncs. The adopt record must outlive that sync, or a
 // crash between them leaves moved files past a lost tip with nothing to stop
 // reconciliation cutting them.
 func TestAdoptImmutableChunksKeepsRecordUntilBlobSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir, digests := adoptSource(t, 2)
 	db := newAdoptDB(t, datatypes.StorageModeAPI)
@@ -1139,12 +1198,11 @@ func TestAdoptImmutableChunksKeepsRecordUntilBlobSync(t *testing.T) {
 		"the record is cleared after the group's blob sync")
 }
 
-// Not t.Parallel: swaps the package-level syncAdoptedBlobs seam.
-//
 // A chunk that stops after its tip was recorded, with no earlier chunk of its
 // group to finish, clears the adopt record only after a blob sync makes that
 // tip durable.
 func TestAdoptImmutableChunksStopAfterTipSyncsBeforeClear(t *testing.T) {
+	t.Parallel()
 	dir, digests := adoptSource(t, 2)
 	db := newAdoptDB(t, datatypes.StorageModeAPI)
 	events := recordBlobSyncs(t, db)

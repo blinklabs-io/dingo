@@ -561,11 +561,6 @@ func headerValidationPointKey(point ocommon.Point) string {
 	return fmt.Sprintf("%d:%s", point.Slot, hex.EncodeToString(point.Hash))
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) markDeferredHeaderValidation(point ocommon.Point) {
-	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
-}
-
 // boundDeferredHeaderValidation keeps the deferred-header set, and its
 // persisted markers, within maxDeferredHeaderMarkers. The applied-tip eviction
 // cannot do this: when the header chain runs far ahead of a stalled applied
@@ -805,7 +800,7 @@ func (ls *LedgerState) evictStaleDeferredHeadersLocked(
 // It re-checks each key under deferredHeaderValidationMu and skips any that is
 // present in the in-memory set again: between eviction (which happens for a key
 // whose slot is below the rollback horizon) and this cleanup, that same point
-// can be re-deferred and re-persisted -- markDeferredHeaderValidation and
+// can be re-deferred and re-persisted -- markDeferredHeaderValidationFrom and
 // persistDeferredHeaderValidation run together on the chainsync path. Deleting
 // the marker for a currently-live entry would drop the durable pin for an
 // active deferred header, so on the next restart repopulate would miss it and
@@ -860,16 +855,6 @@ func (ls *LedgerState) deletePersistedDeferredMarkers(mapKeys []string) error {
 	return cleanupErr
 }
 
-// afterDeferredMarkerDeleteHook is a test seam. It is nil in production (a
-// single nil-check, zero cost) and, when set, runs inside
-// deleteDeferredMarkerUnlessReadmitted immediately AFTER the delete returns
-// and BEFORE the membership re-test. It lets a test inject a re-admission
-// (markDeferredHeaderValidation) that lands DURING the delete window rather than
-// before the call, so the TOCTOU restore path is actually exercised: an
-// implementation that tested membership before deleting and skipped the delete
-// would not restore the marker and must fail such a test.
-var afterDeferredMarkerDeleteHook func()
-
 // deferredMarkerRestoreMaxAttempts bounds the retry on re-persisting the marker
 // for a point re-admitted during its delete. A handful of attempts rides out a
 // transient sqlite-busy without spinning; exhausting them is treated as a lost
@@ -910,9 +895,6 @@ func (ls *LedgerState) deleteDeferredMarkerUnlessReadmitted(k string) error {
 			"component", "ledger",
 		)
 		return nil
-	}
-	if hook := afterDeferredMarkerDeleteHook; hook != nil {
-		hook()
 	}
 	ls.deferredHeaderValidationMu.Lock()
 	_, readmitted := ls.deferredHeaderValidation[k]
@@ -1819,9 +1801,6 @@ func (ls *LedgerState) AwaitChainsyncHeaderCapacity(
 			return nil
 		}
 		resumeAt := max(pauseAt-BlockfetchBatchSize, 0)
-		if hook := ls.chainsyncCapacityWaitHook; hook != nil {
-			hook()
-		}
 		if err := ls.chain.WaitForHeaderCountBelowOrSignal(ctx, resumeAt+1, changed); err != nil {
 			return err
 		}
@@ -2967,9 +2946,6 @@ func (ls *LedgerState) blockByHash(
 	ctx context.Context,
 	hash []byte,
 ) (models.Block, error) {
-	if ls.lookupBlockByHash != nil {
-		return ls.lookupBlockByHash(hash)
-	}
 	return database.BlockByHash(ctx, ls.db, hash)
 }
 
@@ -6189,7 +6165,7 @@ func (ls *LedgerState) forkAnchorLookups(
 			return ls.chain.HoldsPoint(ctx, point)
 		},
 		blockByHash: func(hash []byte) (ocommon.Point, bool) {
-			if ls.db == nil && ls.lookupBlockByHash == nil {
+			if ls.db == nil {
 				return ocommon.Point{}, false
 			}
 			block, err := ls.blockByHash(ctx, hash)
@@ -9929,7 +9905,6 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		ls.deferredBoundarySnapshotHook.Load() != nil &&
 		ls.epochBoundarySnapshotStakeHook() != nil &&
 		ls.epochBoundarySnapshotHook() != nil &&
-		!ls.ratifyAtBoundary &&
 		currentEra.Id == eras.ConwayEraDesc.Id &&
 		!ls.config.DelegatorInactivityEnabled
 	if validationOnly {
@@ -10151,8 +10126,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 					// A validation rollover decides at once: the background
 					// job that would decide a deferred plan outlives the
 					// transaction the candidate validates in.
-					if ls.ratifyAtBoundary || hardForkHere ||
-						replay != nil || validationOnly {
+					if hardForkHere || replay != nil || validationOnly {
 						if currentBoundarySPOState == nil {
 							state, err := ls.currentBoundarySPOStakeState(
 								txn, currentEpoch, epochStartSlot,

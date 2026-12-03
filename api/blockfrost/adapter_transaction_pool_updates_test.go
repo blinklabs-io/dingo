@@ -81,9 +81,7 @@ func TestNodeAdapterTransactionPoolUpdatesOffchainMetadata(t *testing.T) {
 		}
 	}
 
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
-	seedEpochs(t, adapter, raw, 0, 1)
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 	tx := depositTestConwayTx(1, []lcommon.CertificateWrapper{
 		registration(0x0a, certHash),
 		registration(0x0b, unfetchedHash),

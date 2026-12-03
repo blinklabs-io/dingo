@@ -51,22 +51,20 @@ type BlockIngestionResult struct {
 	// This stores only the transaction body offset for backward compatibility.
 	TxOffsets map[[32]byte]CborOffset
 
-	// TxParts maps transaction hash to all 4 component offsets within the block.
-	// This enables byte-perfect reconstruction of complete standalone transaction
-	// CBOR from the source block by extracting and reassembling:
-	// body, witness, is_valid, and metadata (optional).
+	// TxParts optionally holds the components used to reconstruct standalone
+	// transaction CBOR.
 	TxParts map[[32]byte]TxCborParts
 
 	// UtxoOffsets maps UTxO reference to its CborOffset within the block
 	UtxoOffsets map[UtxoRef]CborOffset
 
-	// DatumOffsets maps datum hash to its CborOffset within the block
+	// DatumOffsets optionally maps datum hashes to block offsets.
 	DatumOffsets map[[32]byte]CborOffset
 
-	// RedeemerOffsets maps redeemer key to its CborOffset within the block
+	// RedeemerOffsets optionally maps redeemer keys to block offsets.
 	RedeemerOffsets map[common.RedeemerKey]CborOffset
 
-	// ScriptOffsets maps script hash to its CborOffset within the block
+	// ScriptOffsets optionally maps script hashes to block offsets.
 	ScriptOffsets map[[32]byte]CborOffset
 
 	// Payloads names payload bytes (datums, scripts, metadata, protocol
@@ -84,9 +82,7 @@ type BlockIndexer struct {
 	// constructor has no error return, and every offset the indexer emits is
 	// stamped with blockHash, so a wrong-length hash is reported from
 	// ComputeOffsets rather than silently zero-padded into every record.
-	blockHashErr          error
-	includeTxParts        bool
-	includeWitnessOffsets bool
+	blockHashErr error
 }
 
 // blockHashSize is the width of a Cardano block hash (Blake2b-256).
@@ -109,23 +105,8 @@ func NewBlockIndexer(slot uint64, hash []byte) *BlockIndexer {
 	return bi
 }
 
-// WithExtendedOffsets enables additional transaction-part and witness offset
-// extraction. When not called, ComputeOffsets returns a BlockIngestionResult
-// where TxParts, DatumOffsets, RedeemerOffsets, and ScriptOffsets are nil.
-// Callers must check for nil before accessing these fields.
-func (bi *BlockIndexer) WithExtendedOffsets() *BlockIndexer {
-	bi.includeTxParts = true
-	bi.includeWitnessOffsets = true
-	return bi
-}
-
-// ComputeOffsets extracts byte offsets for all transactions, UTxOs, datums,
-// redeemers, and scripts within the block CBOR.
-//
-// TxOffsets and UtxoOffsets are always populated. TxParts is only populated
-// when WithExtendedOffsets was called (nil otherwise). DatumOffsets,
-// RedeemerOffsets, and ScriptOffsets are likewise nil by default and only
-// allocated when WithExtendedOffsets was called.
+// ComputeOffsets extracts transaction body and UTxO output offsets from
+// the block CBOR, along with a locator for indexed payloads.
 func (bi *BlockIndexer) ComputeOffsets(
 	blockCbor []byte,
 	block ledger.Block,
@@ -147,16 +128,6 @@ func (bi *BlockIndexer) ComputeOffsets(
 		TxOffsets:   make(map[[32]byte]CborOffset),
 		UtxoOffsets: make(map[UtxoRef]CborOffset),
 		Payloads:    payloads,
-	}
-	// TxParts, DatumOffsets, RedeemerOffsets, and ScriptOffsets remain nil
-	// unless extended offsets are requested.
-	if bi.includeTxParts {
-		result.TxParts = make(map[[32]byte]TxCborParts)
-	}
-	if bi.includeWitnessOffsets {
-		result.DatumOffsets = make(map[[32]byte]CborOffset)
-		result.RedeemerOffsets = make(map[common.RedeemerKey]CborOffset)
-		result.ScriptOffsets = make(map[[32]byte]CborOffset)
 	}
 
 	// Avoid running the era-agnostic offset extractor on blocks that the
@@ -197,27 +168,6 @@ func (bi *BlockIndexer) ComputeOffsets(
 			ByteLength: txLoc.Body.Length,
 		}
 
-		// Store all 4 transaction components for complete CBOR reconstruction.
-		//
-		// Cardano blocks store transaction components in separate arrays:
-		//   [header, [bodies...], [witnesses...], {aux_data_map}, [invalid_txs]]
-		//
-		// TxParts stores offsets for each component so they can be extracted
-		// from the block and reassembled into a complete standalone transaction
-		// CBOR: [body, witness, is_valid, aux_data]
-		if bi.includeTxParts {
-			result.TxParts[txHashArray] = TxCborParts{
-				BlockSlot:      bi.blockSlot,
-				BlockHash:      bi.blockHash,
-				BodyOffset:     txLoc.Body.Offset,
-				BodyLength:     txLoc.Body.Length,
-				WitnessOffset:  txLoc.Witness.Offset,
-				WitnessLength:  txLoc.Witness.Length,
-				MetadataOffset: txLoc.Metadata.Offset,
-				MetadataLength: txLoc.Metadata.Length,
-				IsValid:        tx.IsValid(),
-			}
-		}
 		if err := bi.indexSubTransactionOffsets(txLoc, tx, result); err != nil {
 			return nil, fmt.Errorf(
 				"index sub-transactions for tx %s: %w",
@@ -233,42 +183,6 @@ func (bi *BlockIndexer) ComputeOffsets(
 				txHash.String(),
 				err,
 			)
-		}
-
-		// Store datum offsets from witness set
-		if bi.includeWitnessOffsets {
-			for datumHash, loc := range txLoc.Datums {
-				var hashArray [32]byte
-				copy(hashArray[:], datumHash[:])
-				result.DatumOffsets[hashArray] = CborOffset{
-					BlockSlot:  bi.blockSlot,
-					BlockHash:  bi.blockHash,
-					ByteOffset: loc.Offset,
-					ByteLength: loc.Length,
-				}
-			}
-
-			// Store redeemer offsets from witness set
-			for redeemerKey, loc := range txLoc.Redeemers {
-				result.RedeemerOffsets[redeemerKey] = CborOffset{
-					BlockSlot:  bi.blockSlot,
-					BlockHash:  bi.blockHash,
-					ByteOffset: loc.Offset,
-					ByteLength: loc.Length,
-				}
-			}
-
-			// Store script offsets from witness set
-			for scriptHash, loc := range txLoc.Scripts {
-				var hashArray [32]byte
-				copy(hashArray[:], scriptHash[:])
-				result.ScriptOffsets[hashArray] = CborOffset{
-					BlockSlot:  bi.blockSlot,
-					BlockHash:  bi.blockHash,
-					ByteOffset: loc.Offset,
-					ByteLength: loc.Length,
-				}
-			}
 		}
 	}
 
@@ -301,37 +215,6 @@ func (bi *BlockIndexer) indexSubTransactionOffsets(
 			BlockHash:  bi.blockHash,
 			ByteOffset: loc.Body.Offset,
 			ByteLength: loc.Body.Length,
-		}
-		if !bi.includeWitnessOffsets {
-			continue
-		}
-		for datumHash, datumLoc := range loc.Datums {
-			var datumHashArray [32]byte
-			copy(datumHashArray[:], datumHash[:])
-			result.DatumOffsets[datumHashArray] = CborOffset{
-				BlockSlot:  bi.blockSlot,
-				BlockHash:  bi.blockHash,
-				ByteOffset: datumLoc.Offset,
-				ByteLength: datumLoc.Length,
-			}
-		}
-		for redeemerKey, redeemerLoc := range loc.Redeemers {
-			result.RedeemerOffsets[redeemerKey] = CborOffset{
-				BlockSlot:  bi.blockSlot,
-				BlockHash:  bi.blockHash,
-				ByteOffset: redeemerLoc.Offset,
-				ByteLength: redeemerLoc.Length,
-			}
-		}
-		for scriptHash, scriptLoc := range loc.Scripts {
-			var scriptHashArray [32]byte
-			copy(scriptHashArray[:], scriptHash[:])
-			result.ScriptOffsets[scriptHashArray] = CborOffset{
-				BlockSlot:  bi.blockSlot,
-				BlockHash:  bi.blockHash,
-				ByteOffset: scriptLoc.Offset,
-				ByteLength: scriptLoc.Length,
-			}
 		}
 	}
 	return nil

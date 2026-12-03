@@ -292,12 +292,11 @@ func ValidateTxConway(
 			return nil
 		}
 	}
-	phase2Err := validateConwayPhase2(
+	phase2Err := validateTxPlutusConwayWithContext(
 		tx,
 		ls,
 		tmpPparams,
 		plutusCtx,
-		false,
 	)
 	if phase2Err == nil && resultKeyOK {
 		resultCache.add(resultKey)
@@ -575,61 +574,12 @@ func newConwayPlutusValidationContext(
 	return ret, nil
 }
 
-func ValidateTxPlutusConway(
-	tx lcommon.Transaction,
-	_ uint64,
-	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
-) error {
-	if pp == nil {
-		return ErrIncompatibleProtocolParams
-	}
-	return validateTxPlutusConway(tx, ls, pp, true)
-}
-
-func validateTxPlutusConway(
-	tx lcommon.Transaction,
-	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
-	validateRequiredRedeemers bool,
-) error {
-	plutusCtx, err := newConwayPlutusValidationContext(tx, ls)
-	if err != nil {
-		return err
-	}
-	phase2Err := validateTxPlutusConwayWithContext(
-		tx,
-		ls,
-		pp,
-		plutusCtx,
-		validateRequiredRedeemers,
-	)
-	return validatePlutusOutcome(tx, phase2Err)
-}
-
-// validateConwayPhase2 is a test seam: production always resolves to
-// validateTxPlutusConwayWithContext. Tests substitute a counting wrapper to
-// prove the phase-2 result cache skips repeated evaluations.
-var validateConwayPhase2 = validateTxPlutusConwayWithContext
-
 func validateTxPlutusConwayWithContext(
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
 	pp *conway.ConwayProtocolParameters,
 	plutusCtx conwayPlutusValidationContext,
-	validateRequiredRedeemers bool,
 ) error {
-	if validateRequiredRedeemers {
-		if err := validateConwayRequiredPlutusRedeemers(
-			tx,
-			plutusCtx.scriptInputs,
-			plutusCtx.inputs,
-			plutusCtx.assetMint,
-			plutusCtx.redeemers,
-		); err != nil {
-			return err
-		}
-	}
 	if plutusCtx.redeemers == nil {
 		return nil
 	}

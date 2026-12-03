@@ -262,7 +262,7 @@ func newChildProdFixture(
 
 func (f *childProdFixture) admit(t *testing.T) error {
 	t.Helper()
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       f.ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),

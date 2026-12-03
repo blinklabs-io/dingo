@@ -49,7 +49,7 @@ func (o *Ouroboros) observeChainsyncPeerTip(
 	disposition, err := observe()
 	if err != nil || disposition != chainselection.PeerTipUpdateDeferred ||
 		update.HeaderCryptoVerificationGeneration == 0 ||
-		o.chainSelectionVerifyHeaderCrypto == nil {
+		o.ledgerState == nil {
 		return disposition, err
 	}
 	admissionCtx, cancelAdmission := chainsyncAdmissionContext(cb)

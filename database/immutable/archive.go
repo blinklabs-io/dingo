@@ -352,7 +352,7 @@ func openChunkFileReader(
 // packChunk replaces chunk num's plain files in dir with its archive. The
 // archive is written under a temporary name and renamed into place before the
 // plain files are removed, so a crash leaves one complete form or the other.
-func packChunk(dir string, num uint64, sync func(*os.File) error) error {
+func packChunk(dir string, num uint64) error {
 	for _, ext := range archiveFileExtensions {
 		st, err := os.Stat(filepath.Join(dir, ChunkName(num)+ext))
 		if err != nil {
@@ -371,11 +371,7 @@ func packChunk(dir string, num uint64, sync func(*os.File) error) error {
 	werr := WriteChunkArchive(f, dir, num)
 	var serr error
 	if werr == nil {
-		if sync != nil {
-			serr = sync(f)
-		} else {
-			serr = f.Sync()
-		}
+		serr = f.Sync()
 	}
 	cerr := f.Close()
 	if err := errors.Join(werr, serr, cerr); err != nil {
@@ -411,7 +407,7 @@ func ArchiveCompletedChunk(dir string, num uint64) error {
 	if err != nil || archived {
 		return err
 	}
-	return packChunk(dir, num, nil)
+	return packChunk(dir, num)
 }
 
 // unpackChunk replaces chunk num's archive in dir with its plain files, so the

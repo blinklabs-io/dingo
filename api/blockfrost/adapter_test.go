@@ -841,23 +841,17 @@ func newAdapterFixture(
 	nodeConfig ...*cardano.CardanoNodeConfig,
 ) *adapterFixture {
 	t.Helper()
-	return newAdapterFixtureWithLedgerConfig(
-		t,
-		opts,
-		func(cfg *ledger.LedgerStateConfig) {
-			if len(nodeConfig) > 0 {
-				cfg.CardanoNodeConfig = nodeConfig[0]
-			}
-		},
-	)
+	var cfg ledger.LedgerStateConfig
+	if len(nodeConfig) > 0 {
+		cfg.CardanoNodeConfig = nodeConfig[0]
+	}
+	return newAdapterFixtureWithLedgerConfig(t, opts, cfg)
 }
 
-// newAdapterFixtureWithLedgerConfig is newAdapterFixture with configure
-// applied to the LedgerStateConfig before the ledger is opened.
 func newAdapterFixtureWithLedgerConfig(
 	t *testing.T,
 	opts dbtest.IndexerOptions,
-	configure func(*ledger.LedgerStateConfig),
+	lsConfig ledger.LedgerStateConfig,
 ) *adapterFixture {
 	t.Helper()
 	consensus, err := dbtest.NewDatabase(t, &database.Config{
@@ -871,13 +865,10 @@ func newAdapterFixtureWithLedgerConfig(
 	require.NoError(t, err)
 
 	utxoSet := livesettest.OpenLedgerDB(t, consensus)
-	lsConfig := ledger.LedgerStateConfig{
-		Database:     consensus,
-		UtxoSet:      utxoSet,
-		ChainManager: cm,
-		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
-	}
-	configure(&lsConfig)
+	lsConfig.Database = consensus
+	lsConfig.UtxoSet = utxoSet
+	lsConfig.ChainManager = cm
+	lsConfig.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	ls, err := ledger.NewLedgerState(lsConfig)
 	require.NoError(t, err)
 
@@ -961,7 +952,8 @@ func setIndexedThrough(t *testing.T, adapter *NodeAdapter, block gledger.Block) 
 // caught up with the ledger.
 func setChainTip(t *testing.T, adapter *NodeAdapter, tip ochainsync.Tip) {
 	t.Helper()
-	adapter.ledgerState.SetTipForTesting(tip)
+	require.NoError(t, adapter.ledgerState.Database().SetTip(tip, nil))
+	require.NoError(t, adapter.ledgerState.PrepareEpochCacheForStartup(t.Context()))
 	setIndexerTip(t, adapter, tip)
 }
 

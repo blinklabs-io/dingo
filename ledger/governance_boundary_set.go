@@ -33,19 +33,9 @@ type GovernanceBoundaryReader interface {
 	) (*models.GovernanceBoundarySnapshot, bool, error)
 }
 
-// governanceBoundarySeam stores boundary snapshots in place of the live UTxO
-// set's rows for a test ledger.
-type governanceBoundarySeam interface {
-	GovernanceBoundaryReader
-	save(*models.GovernanceBoundarySnapshot)
-}
-
 // governanceBoundaryReader returns the set's boundary snapshots, or nil when
 // the ledger's set does not serve them or has stopped following the ledger.
 func (ls *LedgerState) governanceBoundaryReader() GovernanceBoundaryReader {
-	if ls.boundarySnapshotSeam != nil {
-		return ls.boundarySnapshotSeam
-	}
 	if ls.utxoSetFailed.Load() {
 		return nil
 	}
@@ -64,10 +54,6 @@ func (ls *LedgerState) saveGovernanceBoundarySnapshot(
 	txn ledgerdb.Txn,
 ) error {
 	if snapshot == nil {
-		return nil
-	}
-	if ls.boundarySnapshotSeam != nil {
-		ls.boundarySnapshotSeam.save(snapshot)
 		return nil
 	}
 	ls.stageLedgerChanges(txn, LedgerChanges{

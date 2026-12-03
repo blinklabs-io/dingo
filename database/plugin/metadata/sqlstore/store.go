@@ -183,26 +183,10 @@ type Store struct {
 	// which applies the default, rather than directly.
 	committeeAuthRetentionSlots uint64
 
-	// rewardLiveStakeBatchSize overrides rewardLiveStakeRebuildBatch when
-	// non-zero. Only tests set it, to drive the rebuild across many batch
-	// boundaries without a production-sized fixture.
-	rewardLiveStakeBatchSize int
-
-	// rewardStateDeleteBatchSize fixes the prune batch at that many rows
-	// when non-zero, in place of the adaptive sizing;
-	// rewardStatePruneInitialRows replaces the 5000-row starting batch size
-	// when non-zero; rewardStatePruneNow replaces time.Now for the hold
-	// measurement; rewardStateDeleteBatchDone runs after each committed
-	// batch. Only tests set them, to drive the prune across batch
-	// boundaries, to stop it between two of them, and to feed the sizing a
-	// scripted clock. rewardStatePruneRows carries each table's learned
-	// batch size from one prune to the next, under rewardStatePruneMu.
-	rewardStateDeleteBatchSize  int
-	rewardStatePruneInitialRows int
-	rewardStatePruneNow         func() time.Time
-	rewardStateDeleteBatchDone  func(rewardStatePruneBatch) error
-	rewardStatePruneMu          sync.Mutex
-	rewardStatePruneRows        map[string]int
+	// rewardStatePruneRows carries each table's learned size across
+	// prunes, under rewardStatePruneMu.
+	rewardStatePruneMu   sync.Mutex
+	rewardStatePruneRows map[string]int
 
 	// committeeAuthImmutableSlot caches the live rollback-safe immutable slot
 	// (tip depth securityParam blocks back), pushed in by
@@ -225,15 +209,6 @@ type Store struct {
 	// history.
 	committeeAuthImmutableSlotMu sync.RWMutex
 	committeeAuthImmutableSlot   committeeAuthImmutableSlotState
-	// Test hook runs after a prune has selected its horizon. Production leaves
-	// it nil.
-	committeeAuthPruneLocked func()
-	// Test hook runs after GetLiveStakeInputsForPools has totalled pending
-	// reward credits and before its pool reads. Production leaves it nil.
-	liveStakePendingTotalsRead func()
-	// Test hook runs after a pool_current_state read has looked up the
-	// stored rows and before its next statement. Production leaves it nil.
-	poolCurrentStatesRead func()
 
 	migrations          []migrations.Migration
 	genesisStakingEmpty bool
@@ -261,10 +236,6 @@ type Store struct {
 	vacuumCancel     context.CancelFunc
 	vacuumDone       chan struct{}
 	vacuumState      atomic.Uint32
-
-	// tickDelay returns how long a periodic job waits before its next run.
-	// New sets it to jitteredInterval; tests replace it before Start.
-	tickDelay func(time.Duration) time.Duration
 
 	// checkpoint/checkpointEvery back an independent ticker from
 	// maintenance/maintenanceEvery -- see Config.Checkpoint's doc comment for
@@ -400,7 +371,6 @@ func New(config Config) (*Store, error) {
 		migrationLocker:             config.MigrationLocker,
 		genesisStakingEmpty:         config.GenesisStakingEmpty,
 		diskSize:                    config.DiskSize,
-		tickDelay:                   jitteredInterval,
 		maintenance:                 config.Maintenance,
 		maintenanceEvery:            config.MaintenanceInterval,
 		vacuum:                      config.Vacuum,
@@ -821,7 +791,7 @@ func (s *Store) waitForTick(
 	job string,
 	every time.Duration,
 ) bool {
-	delay := s.tickDelay(every)
+	delay := jitteredInterval(every)
 	for postponed := 1; ; postponed++ {
 		timer := time.NewTimer(delay)
 		select {
@@ -840,7 +810,7 @@ func (s *Store) waitForTick(
 				"postponements", postponed,
 			)
 		}
-		delay = s.tickDelay(min(every, time.Minute))
+		delay = jitteredInterval(min(every, time.Minute))
 	}
 }
 

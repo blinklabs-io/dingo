@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -69,6 +70,16 @@ func newTestStack(
 	cfg StackConfig,
 ) (*Stack, *prometheus.Registry) {
 	t.Helper()
+	s, reg := newUnstartedTestStack(t, cfg)
+	require.NoError(t, s.Start(t.Context()))
+	return s, reg
+}
+
+func newUnstartedTestStack(
+	t *testing.T,
+	cfg StackConfig,
+) (*Stack, *prometheus.Registry) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "dmq")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
@@ -87,7 +98,6 @@ func newTestStack(
 	}
 	s, err := NewStack(cfg)
 	require.NoError(t, err)
-	require.NoError(t, s.Start(t.Context()))
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(
 			context.Background(),
@@ -822,95 +832,68 @@ func (r *refusalCounter) Handle(_ context.Context, rec slog.Record) error {
 func (r *refusalCounter) WithAttrs([]slog.Attr) slog.Handler { return r }
 func (r *refusalCounter) WithGroup(string) slog.Handler      { return r }
 
-type manualFeedTimer struct {
-	wait    time.Duration
-	wake    chan time.Time
-	stopped chan struct{}
-	once    sync.Once
-}
-
-func (t *manualFeedTimer) timer() feedTimer {
-	return feedTimer{
-		wake: t.wake,
-		stop: func() { t.once.Do(func() { close(t.stopped) }) },
-	}
-}
-
 // A connection that never requests notifications, such as a submit-only
 // client, fills its notification queue. Its feeder must back off rather than
 // re-offer the held message at a fixed short interval for the life of the
 // connection.
 func TestStackBacksOffFullNotificationQueue(t *testing.T) {
 	t.Parallel()
-	refusals := &refusalCounter{}
-	s, _ := newTestStack(t, StackConfig{Logger: slog.New(refusals)})
-	timers := make(
-		chan *manualFeedTimer,
-		2*localmessagenotification.NewConfig().MaxQueueSize,
-	)
-	s.feedTimer = func(wait time.Duration) feedTimer {
-		timer := &manualFeedTimer{
-			wait:    wait,
-			wake:    make(chan time.Time, 1),
-			stopped: make(chan struct{}),
+	synctest.Test(t, func(t *testing.T) {
+		refusals := &refusalCounter{}
+		s, err := NewStack(StackConfig{
+			SocketPath:             filepath.Join(t.TempDir(), "dmq.sock"),
+			Authenticator:          ocommon.NewNoOpAuthenticator(nil),
+			Logger:                 slog.New(refusals),
+			MinPoolMessageInterval: -1,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, s.Stop(context.Background())) })
+		notifyConfig := s.notificationConfig()
+		server := localmessagenotification.NewServer(
+			protocol.ProtocolOptions{Logger: s.logger}, &notifyConfig,
+		)
+		t.Cleanup(func() { require.NoError(t, server.Stop(context.Background())) })
+		for i := range notifyConfig.MaxQueueSize + 1 {
+			msg := newTestMessage(fmt.Appendf(nil, "fill-%d", i), soonExpiry())
+			require.Nil(t, s.submit(&msg))
 		}
-		timers <- timer
-		return timer.timer()
-	}
-	submit := submitter(t, s)
-	// One more than the notification server's default queue size.
-	for i := range localmessagenotification.NewConfig().MaxQueueSize + 1 {
-		require.Nil(t, submit(newTestMessage(
-			fmt.Appendf(nil, "fill-%d", i),
-			soonExpiry(),
-		)))
-	}
-	require.Eventually(t, func() bool {
-		return refusals.n.Load() > 0
-	}, 10*time.Second, 10*time.Millisecond)
-	nextActiveTimer := func() *manualFeedTimer {
-		t.Helper()
-		for {
-			select {
-			case timer := <-timers:
-				select {
-				case <-timer.stopped:
-					continue
-				default:
-					return timer
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("feeder did not create its retry timer")
-				return nil
-			}
-		}
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s.wg.Go(func() { s.feed(ctx, "full-queue", server) })
+		synctest.Wait()
+		require.EqualValues(t, 1, refusals.n.Load())
 
-	for i, want := range []time.Duration{
-		feedRetryInterval,
-		2 * feedRetryInterval,
-		4 * feedRetryInterval,
-	} {
-		timer := nextActiveTimer()
-		require.Equal(t, want, timer.wait)
-		before := refusals.n.Load()
-		timer.wake <- time.Now()
-		require.Eventually(t, func() bool {
-			return refusals.n.Load() > before
-		}, 5*time.Second, time.Millisecond, "retry %d did not run", i+1)
-	}
+		for _, wait := range []time.Duration{
+			feedRetryInterval, 2 * feedRetryInterval, 4 * feedRetryInterval,
+		} {
+			before := refusals.n.Load()
+			time.Sleep(wait - time.Nanosecond)
+			synctest.Wait()
+			require.Equal(t, before, refusals.n.Load(), "retried before %s", wait)
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			require.Equal(t, before+1, refusals.n.Load(), "missing retry at %s", wait)
+		}
+		cancel()
+		synctest.Wait()
+	})
 }
 
-func TestStackAdmissionUsesPoolClock(t *testing.T) {
+func TestStackAndPoolRejectAtTheSameExpiry(t *testing.T) {
 	t.Parallel()
-	now := time.Now().Add(-time.Minute)
-	s, _ := newTestStack(t, StackConfig{Now: func() time.Time { return now }})
-	msg := newTestMessage(
-		[]byte("clock"),
-		uint32(now.Add(30*time.Second).Unix()),
-	)
-	require.False(t, msg.IsValid())
-	require.Nil(t, s.admit(&msg))
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newUnstartedTestStack(t, StackConfig{})
+		// #nosec G115 -- virtual test timestamp
+		expiry := uint32(time.Now().Add(30 * time.Second).Unix())
+		live := newTestMessage([]byte("live"), expiry)
+		late := newTestMessage([]byte("late"), expiry)
+		require.Nil(t, s.admit(&live))
+		time.Sleep(30 * time.Second)
+		require.IsType(t, ocommon.ExpiredReason{}, s.admit(&late))
+		added, err := s.Mempool().Add(late)
+		require.False(t, added)
+		require.ErrorIs(t, err, ErrExpired)
+	})
 }
 
 // A message whose body breaks CIP-0137's sizes is one dmq-node refuses to

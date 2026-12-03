@@ -170,33 +170,8 @@ func (b *Blockfrost) mutationHandler(next http.HandlerFunc) http.Handler {
 	})
 }
 
-// routeMux records every pattern registered on it so tests can check that each
-// one is classified for readiness.
-type routeMux struct {
-	*http.ServeMux
-	patterns []string
-}
-
-func (m *routeMux) HandleFunc(
-	pattern string,
-	handler func(http.ResponseWriter, *http.Request),
-) {
-	m.patterns = append(m.patterns, pattern)
-	m.ServeMux.HandleFunc(pattern, handler)
-}
-
-func (m *routeMux) Handle(pattern string, handler http.Handler) {
-	m.patterns = append(m.patterns, pattern)
-	m.ServeMux.Handle(pattern, handler)
-}
-
-// RoutePatterns returns every method-and-path pattern the API registers.
-func RoutePatterns() []string {
-	return New(BlockfrostConfig{}, nil, nil).buildMux().patterns
-}
-
-func (b *Blockfrost) buildMux() *routeMux {
-	mux := &routeMux{ServeMux: http.NewServeMux()}
+func (b *Blockfrost) buildMux() *http.ServeMux {
+	mux := http.NewServeMux()
 	// "GET /{$}" matches only the literal root path. Without
 	// "{$}" the pattern would act as a subtree match and
 	// silently catch every unimplemented route.

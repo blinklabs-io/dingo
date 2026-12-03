@@ -241,9 +241,9 @@ func newExpiryRunNode(
 			ListenNetwork: "tcp",
 			ListenAddress: "127.0.0.1:0",
 		}),
-		WithUtxorpcPort(0),
-		WithBlockfrostPort(0),
-		WithMeshPort(0),
+		withBuiltinAPIPort(hostplugin.CapabilityAPIUtxorpc, 0),
+		withBuiltinAPIPort(hostplugin.CapabilityAPIBlockfrost, 0),
+		withBuiltinAPIPort(hostplugin.CapabilityAPIMesh, 0),
 		WithMidnightConfig(MidnightConfig{Port: 0}),
 		WithShutdownTimeout(5 * time.Second),
 	}
@@ -338,17 +338,30 @@ func TestNodeImmutableCeilingUsesLedgerAppliedTip(t *testing.T) {
 	k := uint64(ls.SecurityParam())
 	require.Positive(t, k)
 	require.Less(t, k, uint64(appliedID), "the applied tip must be past k")
-	ls.SetTipForTesting(ochainsync.Tip{
-		Point:       ocommon.NewPoint(appliedID*10, hashes[appliedID]),
-		BlockNumber: appliedID,
-	})
-
 	n := &Node{db: db, ledgerState: ls, chainManager: cm}
-	ceiling, ok, err := n.immutableCeiling(t.Context())
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, appliedID-k, ceiling,
-		"k behind the ledger's applied tip, not behind the chain's")
+	for _, tc := range []struct {
+		name    string
+		applied uint64
+		ceiling uint64
+		found   bool
+	}{
+		{"ledger behind primary chain", appliedID, appliedID - k, true},
+		{"first immutable block", k + 1, 1, true},
+		{"applied depth equals k", k, 0, false},
+		{"applied depth less than k", k - 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, db.SetTip(ochainsync.Tip{
+				Point:       ocommon.NewPoint(tc.applied*10, hashes[tc.applied]),
+				BlockNumber: tc.applied,
+			}, nil))
+			require.NoError(t, ls.PrepareEpochCacheForStartup(t.Context()))
+			ceiling, found, err := n.immutableCeiling(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tc.found, found)
+			require.Equal(t, tc.ceiling, ceiling)
+		})
+	}
 }
 
 func newSpaceCheckNode(t *testing.T, blobBytes int, free uint64) *Node {

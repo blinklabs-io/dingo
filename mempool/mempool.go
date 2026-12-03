@@ -984,10 +984,6 @@ func (e *MempoolFullError) Error() string {
 	)
 }
 
-func NewMempool(config MempoolConfig) (*Mempool, error) {
-	return newMempool(config, ImplementationFIFO)
-}
-
 func newMempool(
 	config MempoolConfig,
 	implementation Implementation,

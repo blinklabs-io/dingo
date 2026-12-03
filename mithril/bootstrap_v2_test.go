@@ -1926,7 +1926,7 @@ func (t *swapDirOnDownloadCompleteTransport) RoundTrip(
 }
 
 // TestFetchImmutableArchiveSurvivesArchiveDirSwapAfterDownload verifies that
-// DownloadSnapshot's directory hardening protects
+// downloadSnapshot's directory hardening protects
 // the download itself, but fetchImmutableArchive used to reopen the
 // downloaded archive by joining archiveDir -- a bare path -- with the
 // filename for extraction, and again to remove it afterward. Swapping
@@ -1935,7 +1935,7 @@ func (t *swapDirOnDownloadCompleteTransport) RoundTrip(
 // extracting whatever sat there, and deleting a same-named file outside
 // archiveDir entirely.
 //
-// Anchoring extraction and removal to the *os.Root DownloadSnapshot's
+// Anchoring extraction and removal to the *os.Root downloadSnapshot's
 // directory verification already opened, instead of re-resolving archiveDir
 // by name, closes that window: both operations resolve through the handle
 // opened before the swap, so the swap cannot redirect them.
@@ -2204,7 +2204,7 @@ func TestRemoveImmutableTrioStaysInsideRoot(t *testing.T) {
 // directory itself being a symlink.
 //
 // Extraction refuses a symlinked destination, but the v2 download creates and
-// opens the immutable directory before ExtractArchive is ever called, so
+// opens the immutable directory before the archive is extracted, so
 // nothing had checked the extraction directory by that point — the accumulation
 // root was created through the symlink first, and only the later extraction
 // noticed.

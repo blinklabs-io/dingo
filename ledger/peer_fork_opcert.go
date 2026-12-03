@@ -145,9 +145,6 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 		}
 	}
 
-	if ls.peerForkOpCertCheckedHook != nil {
-		ls.peerForkOpCertCheckedHook()
-	}
 	return ls.commitPeerForkOpCertCounters(
 		ctx,
 		key,

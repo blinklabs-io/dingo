@@ -37,10 +37,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// runPgDump invokes pg_dump, indirected through a variable so a test can
-// inject a failure at this exact point deterministically, mirroring
-// sqlite's runVacuumInto seam.
-var runPgDump = func(ctx context.Context, env []string, dstPath string, scope []string) error {
+// runPgDump writes a custom-format dump to the staging path.
+func runPgDump(ctx context.Context, env []string, dstPath string, scope []string) error {
 	args := append([]string{
 		"--format=custom",
 		"--no-password",
@@ -75,9 +73,8 @@ func pgRestoreArgs(database, srcPath string) []string {
 	}
 }
 
-// runPgRestore invokes pg_restore against an already-empty target database,
-// indirected the same way runPgDump is.
-var runPgRestore = func(ctx context.Context, env []string, database, srcPath string) error {
+// runPgRestore invokes pg_restore against an already-empty target database.
+func runPgRestore(ctx context.Context, env []string, database, srcPath string) error {
 	cmd := exec.CommandContext( //nolint:gosec // G204: database/srcPath come from validated provider config and our own staging path, not user input
 		ctx,
 		"pg_restore",
@@ -92,15 +89,14 @@ var runPgRestore = func(ctx context.Context, env []string, database, srcPath str
 	return nil
 }
 
-// runPgRestoreList invokes "pg_restore --list" against srcPath, indirected
-// the same way runPgDump/runPgRestore are. Unlike a real restore, --list
+// runPgRestoreList invokes "pg_restore --list" against srcPath. The --list mode
 // only parses the archive's table of contents and prints it -- it never
 // connects to any database or applies anything -- so this is a cheap,
 // genuine structural check that srcPath is an intact, uncorrupted pg_dump
 // custom-format archive, safe to run before restoreMetadataStore's
 // Resettable.Reset destroys the live target's real tables. See
 // metadata.BackupValidator's doc comment for why that ordering matters.
-var runPgRestoreList = func(ctx context.Context, srcPath string) error {
+func runPgRestoreList(ctx context.Context, srcPath string) error {
 	cmd := exec.CommandContext( //nolint:gosec // G204: srcPath is our own staging/snapshot path, not user input
 		ctx,
 		"pg_restore",

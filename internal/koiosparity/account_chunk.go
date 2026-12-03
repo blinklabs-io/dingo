@@ -47,7 +47,7 @@ const koiosAccountRequestEnvelopeOverhead = 64
 // slices of a sorted input, so the address order within a chunk is stable
 // across calls for the same universe/bounds), so the same underlying set of
 // addresses always hashes to the same value regardless of when or how many
-// times it's computed — the property FetchAccountRewardsForEpoch's resumable
+// times it's computed — the property fetchAccountRewardsForEpoch's resumable
 // checkpointing (koios_account_checked/koios_account_fetch_staged_rows) and
 // selective chunk invalidation depend on.
 func hashAddressChunk(addrs []string) string {
@@ -61,7 +61,7 @@ func hashAddressChunk(addrs []string) string {
 // encoded request/response size", on top of the
 // count-only chunkAddresses/koiosAccountChunkSize.
 //
-// addrs must already be sorted (FetchAccountRewardsForEpoch sorts the
+// addrs must already be sorted (fetchAccountRewardsForEpoch sorts the
 // address universe before calling this) so that, for a fixed input universe
 // and fixed maxCount/maxBytes, this always produces the same chunk
 // boundaries — required for content-addressed chunk hashing (sha256 of a

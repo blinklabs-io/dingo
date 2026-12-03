@@ -76,12 +76,8 @@ func TestLoadDRepVotingStateMatchesLazyTally(t *testing.T) {
 		),
 	)
 
-	state, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		0,
-		false,
+	state, err := loadDRepVotingStateWithExpiries(
+		t.Context(), dbadapter.New(db), nil, 0, 0, false, nil,
 	)
 	require.NoError(t, err)
 	precomputedTally := &ProposalTally{
@@ -114,12 +110,8 @@ func TestPrecomputedDRepStateReusedAcrossProposals(t *testing.T) {
 		t, store, stakeCred, nil, models.DrepTypeAlwaysNoConfidence, 30, 3,
 	)
 
-	state, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		0,
-		false,
+	state, err := loadDRepVotingStateWithExpiries(
+		t.Context(), dbadapter.New(db), nil, 0, 0, false, nil,
 	)
 	require.NoError(t, err)
 

@@ -122,20 +122,18 @@ type Node struct {
 	chainMempool           sdkchain.Mempool
 	// chainManagerMu guards chainManager against the lifecycle teardown
 	// and rebuild that run while the chain selector's callbacks read it.
-	chainManagerMu       sync.RWMutex
-	chainManager         *chain.ChainManager
-	db                   *database.Database
-	indexerDB            *database.Database
-	indexerStore         *indexerdb.Store
-	releasingBlocks      atomic.Bool
-	indexerWriter        IndexerWriter
-	indexerWakeSub       event.EventSubscriberId
-	afterIndexerRollback func() error             // test hook; see Truncate
-	afterTruncate        func(*database.Database) // test hook; see Truncate
-	ledgerState          *ledger.LedgerState
-	snapshotMgr          *snapshot.Manager
-	utxoSet              *utxoset.Set
-	utxoSetTempDir       string
+	chainManagerMu  sync.RWMutex
+	chainManager    *chain.ChainManager
+	db              *database.Database
+	indexerDB       *database.Database
+	indexerStore    *indexerdb.Store
+	releasingBlocks atomic.Bool
+	indexerWriter   IndexerWriter
+	indexerWakeSub  event.EventSubscriberId
+	ledgerState     *ledger.LedgerState
+	snapshotMgr     *snapshot.Manager
+	utxoSet         *utxoset.Set
+	utxoSetTempDir  string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -342,10 +340,6 @@ type Node struct {
 	peerDisconnectOrder      []string
 	peerDisconnectWake       chan struct{}
 	peerDisconnectWorkerDone chan struct{}
-	// closePeerConnOverride, when set, replaces looking a disconnected peer's
-	// connection up and closing it, so a test can stand in a connection whose
-	// Close waits for one of its callbacks.
-	closePeerConnOverride func(ouroboros.ConnectionId, string)
 
 	// snapshotMu serializes Snapshot calls against each other and against
 	// a concurrent Restore/Truncate (which closes n.db out from under an
@@ -1702,7 +1696,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("failed to construct ouroboros: %w", err)
 	}
 	closeOuroboros := func() error {
-		closeErr := closeOuroborosInstance(ouro)
+		closeErr := ouro.Close()
 		if errors.Is(closeErr, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
 			leiosPersistenceDrainConfirmed = false
 		}

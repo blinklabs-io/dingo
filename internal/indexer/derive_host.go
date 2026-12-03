@@ -367,12 +367,6 @@ func (deriveHost) RewardInputGuards() epochengine.RewardInputGuards {
 
 func (deriveHost) DeferStakeRewardPrecompute(uint64, uint64, uint64) {}
 
-func (deriveHost) PrecomputeChunkPools() int { return 0 }
-
-func (deriveHost) RewardPrecomputeChunkDone(int, int) {}
-
-func (deriveHost) RewardPrecomputeBeforeSave() {}
-
 // blockBefore returns the last block below slot in the IndexerDB's view of the
 // chain.
 func (d *Deriver) blockBefore(

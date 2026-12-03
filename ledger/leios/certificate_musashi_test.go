@@ -121,7 +121,8 @@ func newMusashiEpoch8VoteManager(
 			committeeSize: 900,
 			tau:           big.NewRat(3, 4),
 		},
-		KeyProvider: &fakeLeiosKeyProvider{keys: keys},
+		KeyProvider:  &fakeLeiosKeyProvider{keys: keys},
+		SlotProvider: &fakeSlotProvider{slot: 8 * testSlotsPerEpoch},
 	})
 	require.NoError(t, err)
 	require.NoError(t, mgr.Start(context.Background()))

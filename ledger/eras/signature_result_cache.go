@@ -73,11 +73,6 @@ func signatureResultCacheFor(ls lcommon.LedgerState) *SignatureResultCache {
 	return provider.SignatureResultCache()
 }
 
-// preverifySignaturesFunc is a test seam: production always resolves to
-// lcommon.PreverifySignatures. Tests substitute a counting wrapper to prove
-// the cache verifies each transaction once.
-var preverifySignaturesFunc = lcommon.PreverifySignatures
-
 // Verify returns the outcome of verifying tx's vkey and bootstrap witness
 // signatures, verifying them only when the cache has no outcome for tx. It
 // returns nil for a Byron transaction, whose witnesses gouroboros always
@@ -93,7 +88,7 @@ func (c *SignatureResultCache) Verify(
 		return nil
 	}
 	if c == nil {
-		return preverifySignaturesFunc(tx)
+		return lcommon.PreverifySignatures(tx)
 	}
 	key := tx.Hash()
 	c.mu.Lock()
@@ -109,7 +104,7 @@ func (c *SignatureResultCache) Verify(
 	}
 	// Verify outside the lock: concurrent callers for one transaction may
 	// both verify it, and both store the same outcome.
-	result = preverifySignaturesFunc(tx)
+	result = lcommon.PreverifySignatures(tx)
 	c.mu.Lock()
 	c.addLocked(key, result)
 	c.mu.Unlock()

@@ -125,8 +125,7 @@ func markUtxosTestSpent(
 // names none.
 func TestNodeAdapterTransactionUTXOsConsumedByTx(t *testing.T) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	tx := &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{
 			TxInputs: conway.NewConwayTransactionInputSet(
@@ -164,8 +163,7 @@ func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
 	t *testing.T,
 ) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	collateralReturn := utxosTestOutput(3_000_000)
 	tx := &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{

@@ -29,6 +29,8 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -999,14 +1001,37 @@ func TestContinuationAuditRecordRejectsOffChainRacedBody(t *testing.T) {
 const continuationAuditMembershipFailedMsg = "disarming cross-fork " +
 	"continuation audit: primary chain membership check failed"
 
-// failContinuationAuditMembership makes every membership read the audit makes
-// from now on fail with the returned error.
-func failContinuationAuditMembership(ls *LedgerState) error {
-	injected := errors.New("injected membership read failure")
-	ls.continuationAuditContainsPoint = func(ocommon.Point) (bool, error) {
-		return false, injected
+type unreadableAuditBlockStore struct {
+	blob.BlobStore
+	point ocommon.Point
+	err   error
+}
+
+func (s unreadableAuditBlockStore) GetBlock(
+	txn dbtypes.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, dbtypes.BlockMetadata, error) {
+	if slot == s.point.Slot && bytes.Equal(hash, s.point.Hash) {
+		return nil, dbtypes.BlockMetadata{}, s.err
 	}
-	return injected
+	return s.BlobStore.GetBlock(txn, slot, hash)
+}
+
+func failContinuationAuditMembership(t *testing.T, ls *LedgerState, point ocommon.Point) error {
+	t.Helper()
+	store := unreadableAuditBlockStore{
+		BlobStore: ls.db.Blob(),
+		point:     point,
+		err:       errors.New("injected block read failure"),
+	}
+	_, drain := ls.db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := ls.db.SetBlobStore(store.BlobStore)
+		drain()
+	})
+	return store.err
 }
 
 // auditMembershipFailureSpend audits a body at slot 40, above every fork point
@@ -1086,7 +1111,7 @@ func TestContinuationAuditRearmDisarmsOnFailedForkPointRead(t *testing.T) {
 	_, ok := prior.recordProducers([][]byte{producerTxId}, 30)
 	require.True(t, ok)
 
-	injected := failContinuationAuditMembership(ls)
+	injected := failContinuationAuditMembership(t, ls, fixture.ancestorTip.Point)
 	// Slot 35 is above the producer at 30, so a read that succeeded would
 	// carry it forward.
 	ls.armContinuationAudit(context.Background(),
@@ -1133,11 +1158,12 @@ func TestContinuationAuditLateBodyDisarmsOnFailedMembershipRead(t *testing.T) {
 			),
 		},
 	}
-	injected := failContinuationAuditMembership(ls)
+	latePoint := ocommon.NewPoint(lateBody.slot, lateBody.hash.Bytes())
+	injected := failContinuationAuditMembership(t, ls, latePoint)
 	ls.auditContinuationBlock(BlockfetchEvent{
 		ConnectionId: fixture.connId,
 		Block:        lateBody,
-		Point:        ocommon.NewPoint(lateBody.slot, lateBody.hash.Bytes()),
+		Point:        latePoint,
 	}, true)
 	auditMembershipFailureSpend(t, fixture, producerTxId)
 
@@ -1160,7 +1186,7 @@ func TestContinuationAuditRacedBodyDisarmsOnFailedMembershipRead(t *testing.T) {
 	require.NotSame(t, stale, ls.continuationAudit.Load())
 
 	producerTxId := testHashBytes("membership-failure-raced-producer")
-	injected := failContinuationAuditMembership(ls)
+	injected := failContinuationAuditMembership(t, ls, fixture.currentTip.Point)
 	require.False(
 		t,
 		ls.commitContinuationAuditBody(

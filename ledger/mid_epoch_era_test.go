@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
@@ -226,6 +228,22 @@ func TestMidEpochEraSwitchRollsBack(t *testing.T) {
 	})
 }
 
+type midEpochWriteObserver struct {
+	ledgerdb.LedgerDB
+	afterCommit func()
+}
+
+func (db midEpochWriteObserver) SetMidEpochEraSwitch(
+	switchRecord database.MidEpochEraSwitch,
+	txn ledgerdb.Txn,
+) error {
+	if err := db.LedgerDB.SetMidEpochEraSwitch(switchRecord, txn); err != nil {
+		return err
+	}
+	txn.AfterCommit(db.afterCommit)
+	return nil
+}
+
 func TestMidEpochEraSwitchReservesRewardWritesThroughCommit(t *testing.T) {
 	t.Parallel()
 	past := uint64(midEpochEraDeadline)
@@ -235,6 +253,7 @@ func TestMidEpochEraSwitchReservesRewardWritesThroughCommit(t *testing.T) {
 		boundaryEraFollower{slot: past + 2},
 	))
 	require.NoError(t, processMidEpochEraBlocks(t, ls, blocks[:2]))
+	ls.protocolVersionEvalWG.Wait()
 
 	fenceBefore := ls.rewardPrecomputeFence.Load()
 	cancelled, cancel := context.WithCancel(t.Context())
@@ -247,10 +266,13 @@ func TestMidEpochEraSwitchReservesRewardWritesThroughCommit(t *testing.T) {
 	require.Equal(t, eras.BabbageEraDesc.Id, ls.currentEra.Id)
 
 	var reserved chan struct{}
-	ls.afterLedgerWriteCommit = func() {
-		ls.rewardPrecomputeWriteMu.Lock()
-		reserved = ls.rewardPrecomputeBoundaryDone
-		ls.rewardPrecomputeWriteMu.Unlock()
+	ls.ldb = midEpochWriteObserver{
+		LedgerDB: ls.ledgerDB(),
+		afterCommit: func() {
+			ls.rewardPrecomputeWriteMu.Lock()
+			reserved = ls.rewardPrecomputeBoundaryDone
+			ls.rewardPrecomputeWriteMu.Unlock()
+		},
 	}
 	require.NoError(t, ls.applyMidEpochEraSwitch(
 		t.Context(), blocks[2], eras.ConwayEraDesc.Id,

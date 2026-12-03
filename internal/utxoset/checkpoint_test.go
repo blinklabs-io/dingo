@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/dgraph-io/badger/v4/y"
 	"github.com/stretchr/testify/require"
 )
 
@@ -599,16 +601,34 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// withLargeBadgerDataEstimate reports a size many times larger than the test
+// volume's free space through the per-directory metric Badger DB.Size reads.
+func withLargeBadgerDataEstimate(t *testing.T, dir string, run func()) {
+	t.Helper()
+	const size = 1 << 60
+	free, err := utxoset.AvailableDiskBytes(dir)
+	require.NoError(t, err)
+	require.Less(t, free, uint64(size))
+	reportedSize, ok := y.LSMSizeGet(true, dir).(*expvar.Int)
+	require.True(t, ok, "Badger published this directory's LSM size")
+	previous := reportedSize.Value()
+	reportedSize.Set(size)
+	defer reportedSize.Set(previous)
+	run()
+}
+
 // TestWriteCheckpointSkipsWhenTheDiskIsFull requires a checkpoint to be refused,
 // writing nothing, when the free space cannot hold the copy, and written once
 // it can.
 func TestWriteCheckpointSkipsWhenTheDiskIsFull(t *testing.T) {
 	t.Parallel()
-	set := openCheckpointSet(t, utxoset.Config{})
+	dir := t.TempDir()
+	set := openCheckpointSet(t, utxoset.Config{Dir: dir})
 	applyRange(t, set, 1, 4)
-	set.SetAvailableDiskForTest(func(string) (uint64, error) { return 0, nil })
-	_, err := set.WriteCheckpoint(t.Context())
-	require.ErrorIs(t, err, utxoset.ErrCheckpointNoSpace)
+	withLargeBadgerDataEstimate(t, dir, func() {
+		_, err := set.WriteCheckpoint(t.Context())
+		require.ErrorIs(t, err, utxoset.ErrCheckpointNoSpace)
+	})
 	cps, err := set.Checkpoints()
 	require.NoError(t, err)
 	require.Empty(t, cps)
@@ -616,7 +636,6 @@ func TestWriteCheckpointSkipsWhenTheDiskIsFull(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, got, "a skipped checkpoint leaves no temporary file")
 
-	set.SetAvailableDiskForTest(func(string) (uint64, error) { return 1 << 40, nil })
 	_, err = set.WriteCheckpoint(t.Context())
 	require.NoError(t, err)
 }

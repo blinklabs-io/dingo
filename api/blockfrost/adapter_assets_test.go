@@ -23,9 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -226,17 +228,27 @@ func TestNodeAdapterAssetHistory(t *testing.T) {
 	require.ErrorIs(t, err, ErrAssetNotFound)
 }
 
-// testSlotTime maps slot n to n seconds after the Unix epoch.
-func testSlotTime(slot uint64) (time.Time, error) {
-	return time.Unix(int64(slot), 0), nil // #nosec G115 -- test slots are small
-}
-
+// newSlotTimeDBBackedAdapter uses a one-second slot clock starting at Unix time zero.
 func newSlotTimeDBBackedAdapter(
 	t *testing.T,
 ) (*NodeAdapter, *sql.DB, *database.Database) {
 	t.Helper()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	return newSlotTimeDBBackedAdapterWithIndexer(t, dbtest.IndexerOptions{})
+}
+
+func newSlotTimeDBBackedAdapterWithIndexer(
+	t *testing.T,
+	opts dbtest.IndexerOptions,
+) (*NodeAdapter, *sql.DB, *database.Database) {
+	t.Helper()
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	cfg.ShelleyGenesis().SystemStart = time.Unix(0, 0).UTC()
+	adapter, raw, db := newDBBackedAdapterWithIndexer(t, opts, cfg)
+	seedEpochs(t, adapter, raw, 0, 1)
 	return adapter, raw, db
 }
 

@@ -24,7 +24,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
@@ -302,9 +301,8 @@ func TestNodeAdapterCurrentActiveStakeMatchesCurrentEpoch(t *testing.T) {
 	t.Parallel()
 	fx := newEpochFixture(t)
 	ctx := context.Background()
-	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
-		&conway.ConwayProtocolParameters{NOpt: 500},
-	)
+	tip := fx.adapter.ledgerState.Tip()
+	startConwayLedgerAtTip(t, fx.adapter, tip.Point.Slot, tip.BlockNumber)
 	poolID := fx.addPool(t, fx.poolA, nil)
 	for _, snapshot := range []struct {
 		label uint64

@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -99,117 +101,93 @@ func newReleasedInternalSnapshotSource(
 	return snapshotSource{db: db, payload: MetadataBackupFileName}
 }
 
+type snapshotBackupFunc func(context.Context, io.Writer) error
+
+func (f snapshotBackupFunc) Backup(ctx context.Context, dst io.Writer) error {
+	return f(ctx, dst)
+}
+
+type snapshotBlobBackuper struct {
+	blob.BlobStore
+	backup snapshotBackupFunc
+}
+
+func (s snapshotBlobBackuper) Backup(ctx context.Context, dst io.Writer) error {
+	return s.backup(ctx, dst)
+}
+
 func TestSnapshotDurabilityBeforeManifest(t *testing.T) {
-	// Snapshot only reads the database, so every injected failure shares
-	// one source of each kind.
 	sources := map[string]snapshotSource{
 		"ledger":   newLedgerInternalSnapshotSource(t),
 		"released": newReleasedInternalSnapshotSource(t, t.TempDir(), ""),
 	}
-	for _, kind := range []string{"ledger", "released"} {
-		src := sources[kind]
-		db := src.db
-		for _, failAt := range []string{"", BlobBackupFileName, src.payload, "directory", "parent"} {
-			t.Run(kind+"/failure_"+failAt, func(t *testing.T) {
-				base := snapshotTestParent(t)
-				dir := filepath.Join(base, "snapshot")
-				originalFileSync, originalDirSync := syncSnapshotFile, syncDir
-				t.Cleanup(
-					func() { syncSnapshotFile, syncDir = originalFileSync, originalDirSync },
-				)
-				injected := errors.New("snapshot durability failure")
-				var calls []string
-				check := func(stage string) error {
-					calls = append(calls, stage)
-					_, err := ReadManifest(dir)
-					require.ErrorIs(
-						t,
-						err,
-						os.ErrNotExist,
-						"manifest published before backup durability",
-					)
-					// Persistence no longer needs the snapshot's commit pause.
-					ctx, cancel := context.WithTimeout(
-						context.Background(),
-						5*time.Second,
-					)
-					defer cancel()
-					resume, err := db.PauseCommitsContext(ctx)
-					require.NoError(
-						t,
-						err,
-						"durability work retained the commit barrier",
-					)
-					resume()
-					if stage == failAt {
-						return injected
-					}
-					return nil
-				}
-				syncSnapshotFile = func(file *os.File) error {
-					info, err := file.Stat()
-					require.NoError(t, err)
-					require.Positive(
-						t,
-						info.Size(),
-						"sync must follow completed backup",
-					)
-					if err := check(filepath.Base(file.Name())); err != nil {
-						return err
-					}
-					return originalFileSync(file)
-				}
-				syncDir = func(path string) error {
-					stage := "directory"
-					if path == base {
-						stage = "parent"
-					}
-					if err := check(stage); err != nil {
-						return err
-					}
-					return originalDirSync(path)
-				}
-				_, err := src.snapshot(context.Background(), dir)
-				if failAt == "" {
-					require.NoError(t, err)
-					require.Equal(
-						t,
-						[]string{
-							BlobBackupFileName,
-							src.payload,
-							"directory",
-							"parent",
-						},
-						calls,
-					)
-					entries, err := ListSnapshots(base)
-					require.NoError(t, err)
-					require.Len(t, entries, 1)
-					syncSnapshotFile, syncDir = originalFileSync, originalDirSync
-					_, err = Restore(
-						context.Background(),
-						newRestoreInternalTestHost(t),
-						nil,
-						dir,
-						filepath.Join(t.TempDir(), "restored"),
-						RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
-					)
-					require.NoError(t, err)
-					return
-				}
-				require.ErrorIs(
-					t,
-					err,
-					injected,
-					"snapshot accepted an unsynchronized backup",
-				)
-				require.NoDirExists(t, dir)
-				entries, err := ListSnapshots(base)
-				require.NoError(t, err)
-				require.Empty(t, entries)
-			})
-		}
+	for kind, src := range sources {
+		t.Run(kind, func(t *testing.T) {
+			base := snapshotTestParent(t)
+			dir := filepath.Join(base, "snapshot")
+			_, err := src.snapshot(t.Context(), dir)
+			require.NoError(t, err)
+			entries, err := ListSnapshotsContext(t.Context(), base)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			_, err = RestoreValidated(
+				t.Context(), newRestoreInternalTestHost(t), nil, dir,
+				filepath.Join(t.TempDir(), "restored"), nil,
+				RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
+			)
+			require.NoError(t, err)
+		})
+		t.Run(kind+"/blob sync failure", func(t *testing.T) {
+			store := src.db.Blob()
+			src.db.SetBlobStore(closingSnapshotBackup{BlobStore: store})
+			t.Cleanup(func() { src.db.SetBlobStore(store) })
+			requireSnapshotSyncFailure(t, src, BlobBackupFileName)
+		})
 	}
+
+	t.Run("ledger/UTxO sync failure", func(t *testing.T) {
+		src := sources["ledger"]
+		backup := snapshotUtxoSet(src.opts)
+		src.opts = append(src.opts, WithUtxoSetBackup(snapshotBackupFunc(
+			func(ctx context.Context, dst io.Writer) error {
+				return errors.Join(backup.Backup(ctx, dst), dst.(*os.File).Close())
+			},
+		)))
+		requireSnapshotSyncFailure(t, src, UtxoSetBackupFileName)
+	})
+
+	for _, name := range []string{MetadataBackupFileName, LeiosBackupFileName} {
+		t.Run(name+" sync failure", func(t *testing.T) {
+			file, err := os.Create(filepath.Join(t.TempDir(), name))
+			require.NoError(t, err)
+			_, err = file.WriteString("completed backup")
+			require.NoError(t, err)
+			require.NoError(t, file.Close())
+			err = syncSnapshotBackup(file)
+			require.ErrorIs(t, err, os.ErrClosed)
+			require.ErrorContains(t, err, "sync ")
+			require.ErrorContains(t, err, name)
+		})
+	}
+}
+
+func requireSnapshotSyncFailure(t *testing.T, src snapshotSource, payload string) {
+	t.Helper()
+	base := snapshotTestParent(t)
+	dir := filepath.Join(base, "snapshot")
+	_, err := src.snapshot(t.Context(), dir)
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.ErrorContains(t, err, "sync ")
+	require.ErrorContains(t, err, payload)
+	require.NoDirExists(t, dir)
+	entries, err := ListSnapshotsContext(t.Context(), base)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
+	defer cancel()
+	resume, err := src.db.PauseCommitsContext(ctx)
+	require.NoError(t, err)
+	resume()
 }
 
 // metadataTemplateSentinelTable is a marker table
@@ -285,23 +263,42 @@ func TestSnapshotInterruptedBeforeManifest(t *testing.T) {
 		} else {
 			src = newLedgerInternalSnapshotSource(t)
 		}
-		syncSnapshotFile = func(file *os.File) error {
-			if filepath.Base(file.Name()) == stage {
-				os.Exit(23)
-			}
-			return file.Sync()
+		dir := os.Getenv("DINGO_SNAPSHOT_INTERRUPT_DIR")
+		switch stage {
+		case BlobBackupFileName:
+			store := src.db.Blob()
+			src.db.SetBlobStore(snapshotBlobBackuper{
+				BlobStore: store,
+				backup: func(ctx context.Context, dst io.Writer) error {
+					if err := store.(blob.Backuper).Backup(ctx, dst); err != nil {
+						return err
+					}
+					os.Exit(23)
+					return nil
+				},
+			})
+		case UtxoSetBackupFileName:
+			backup := snapshotUtxoSet(src.opts)
+			src.opts = append(src.opts, WithUtxoSetBackup(snapshotBackupFunc(
+				func(ctx context.Context, dst io.Writer) error {
+					if err := backup.Backup(ctx, dst); err != nil {
+						return err
+					}
+					os.Exit(23)
+					return nil
+				},
+			)))
+		default:
+			// Later option consumers run after the backup files are in
+			// place. Exit with the full payload present but unpublished.
+			src.opts = append(src.opts, func(*manifestConfig) {
+				if _, err := os.Stat(filepath.Join(dir, src.payload)); err == nil &&
+					manifestMissing(dir) {
+					os.Exit(23)
+				}
+			})
 		}
-		originalDirSync := syncDir
-		syncDir = func(path string) error {
-			if (stage == "directory" && path == os.Getenv("DINGO_SNAPSHOT_INTERRUPT_DIR")) ||
-				(stage == "parent" && path == filepath.Dir(os.Getenv("DINGO_SNAPSHOT_INTERRUPT_DIR"))) {
-				os.Exit(23)
-			}
-			return originalDirSync(path)
-		}
-		_, err := src.snapshot(
-			context.Background(), os.Getenv("DINGO_SNAPSHOT_INTERRUPT_DIR"),
-		)
+		_, err := src.snapshot(t.Context(), dir)
 		require.NoError(t, err)
 		t.Fatal("snapshot did not reach interruption boundary")
 	}
@@ -316,7 +313,7 @@ func TestSnapshotInterruptedBeforeManifest(t *testing.T) {
 
 	for _, stage := range []string{
 		BlobBackupFileName, UtxoSetBackupFileName, MetadataBackupFileName,
-		"directory", "parent",
+		"before manifest",
 	} {
 		t.Run(stage, func(t *testing.T) {
 			base := snapshotTestParent(t)
@@ -347,7 +344,7 @@ func TestSnapshotInterruptedBeforeManifest(t *testing.T) {
 			require.ErrorAs(t, err, &exitErr, "%s", output)
 			require.Equal(t, 23, exitErr.ExitCode(), "%s", output)
 			require.DirExists(t, dir)
-			entries, err := ListSnapshots(base)
+			entries, err := ListSnapshotsContext(t.Context(), base)
 			require.NoError(t, err)
 			require.Empty(
 				t,
@@ -355,12 +352,13 @@ func TestSnapshotInterruptedBeforeManifest(t *testing.T) {
 				"interrupted snapshot appeared in catalog",
 			)
 			target := filepath.Join(t.TempDir(), "restore")
-			_, err = Restore(
+			_, err = RestoreValidated(
 				context.Background(),
 				newRestoreInternalTestHost(t),
 				nil,
 				dir,
 				target,
+				nil,
 				RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 			)
 			require.ErrorIs(t, err, os.ErrNotExist)
@@ -372,7 +370,7 @@ func TestSnapshotInterruptedBeforeManifest(t *testing.T) {
 func TestSnapshotRepairsCatalogAfterDurableManifestWrite(t *testing.T) {
 	src := newLedgerInternalSnapshotSource(t)
 	base := snapshotTestParent(t)
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	require.NoError(t, os.WriteFile(
 		snapshotCatalogPath(base), []byte("not a sqlite database"), 0o600,
 	))
@@ -392,61 +390,27 @@ func TestSnapshotRepairsCatalogAfterDurableManifestWrite(t *testing.T) {
 	require.Equal(t, "complete", entries[0].Entry.ID)
 }
 
+func manifestMissing(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, ManifestFileName))
+	return errors.Is(err, os.ErrNotExist)
+}
+
 func TestSnapshotDurableAncestors(t *testing.T) {
+	base := snapshotTestParent(t)
+	outer := filepath.Join(base, "outer")
+	parent := filepath.Join(outer, "inner")
+	dir := filepath.Join(parent, "snapshot")
+	require.Equal(t, []string{dir, parent, outer, base},
+		snapshotDurabilityPaths(dir, []string{parent, outer}))
+
 	db := newRestoreInternalTestDB(t)
-	for _, failAt := range []string{"", "outer", "base"} {
-		t.Run("failure_"+failAt, func(t *testing.T) {
-			base := snapshotTestParent(t)
-			outer := filepath.Join(base, "outer")
-			parent := filepath.Join(outer, "inner")
-			dir := filepath.Join(parent, "snapshot")
-			original := syncDir
-			t.Cleanup(func() { syncDir = original })
-			injected := errors.New("ancestor sync failed")
-			var calls []string
-			syncDir = func(path string) error {
-				calls = append(calls, path)
-				_, err := ReadManifest(dir)
-				require.ErrorIs(
-					t,
-					err,
-					os.ErrNotExist,
-					"manifest precedes ancestor durability",
-				)
-				if (failAt == "outer" && path == outer) ||
-					(failAt == "base" && path == base) {
-					return injected
-				}
-				return original(path)
-			}
-			_, err := Snapshot(
-				context.Background(),
-				db,
-				dir,
-				TriggerManual,
-				"test",
-				"badger",
-				"sqlite",
-			)
-			if failAt != "" {
-				require.ErrorIs(
-					t,
-					err,
-					injected,
-					"snapshot succeeded without durable ancestors",
-				)
-				require.NoDirExists(t, dir)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(
-				t,
-				[]string{dir, parent, outer, base},
-				calls,
-				"new ancestor entries were not all synchronized",
-			)
-			_, err = ReadManifest(dir)
-			require.NoError(t, err)
-		})
-	}
+	_, err := Snapshot(t.Context(), db, dir, TriggerManual, "test", "badger", "sqlite")
+	require.NoError(t, err)
+	_, err = ReadManifest(dir)
+	require.NoError(t, err)
+
+	missing := filepath.Join(base, "missing")
+	err = syncSnapshotDirectories(dir, []string{filepath.Join(missing, "child")})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, missing)
 }

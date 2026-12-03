@@ -775,7 +775,7 @@ func depositReturnAddress(t *testing.T, stakeCred []byte) []byte {
 
 // TestPredefinedDRepAmountIncludesActiveProposalDeposit proves the
 // Blockfrost single-DRep endpoint reports the same CIP-1694
-// deposit-inclusive voting power ledger/governance.LoadDRepVotingState uses
+// deposit-inclusive voting power ledger/governance uses
 // for real ratification, not the plain
 // GetDRepVotingPowerByType figure alone, for the AlwaysNoConfidence
 // predefined DRep.
@@ -1016,6 +1016,7 @@ func TestListRoutesRejectOutOfRangePagination(t *testing.T) {
 				{"defaults", "", PaginationParams{Count: 100, Page: 1, Order: "asc"}},
 				{"minimum", "count=1&page=1&order=asc", PaginationParams{Count: 1, Page: 1, Order: "asc"}},
 				{"maximum", "count=100&page=21474836&order=desc", PaginationParams{Count: 100, Page: 21474836, Order: "desc"}},
+				{"uppercase order", "count=25&page=3&order=DESC", PaginationParams{Count: 25, Page: 3, Order: "desc"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					node := &listPaginationNode{mockNode: &mockNode{}}

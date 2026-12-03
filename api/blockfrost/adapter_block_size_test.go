@@ -131,11 +131,6 @@ func TestBlockInfoSizeMatchesDbSync(t *testing.T) {
 				),
 				BlockNumber: block.BlockNumber(),
 			})
-			require.NoError(
-				t,
-				adapter.ledgerState.PrepareEpochCacheForStartup(t.Context()),
-			)
-
 			info, err := adapter.BlockByHashOrNumber(t.Context(), block.Hash().String())
 			require.NoError(t, err)
 			require.Equal(t, want, info.Size)

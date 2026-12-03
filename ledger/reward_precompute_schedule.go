@@ -400,9 +400,6 @@ func (ls *LedgerState) precomputeStakeRewardsSinglePass(
 		if err != nil || !guardOK {
 			return err
 		}
-		if ls.rewardPrecomputeBeforeSaveHook != nil {
-			ls.rewardPrecomputeBeforeSaveHook()
-		}
 		return ls.engine().SaveStakeRewardPrecompute(
 			ldb,
 			txn,

@@ -59,9 +59,9 @@ func newSlotBattleHarness(t *testing.T) *slotBattleHarness {
 	bus := newTestEventBus(t, nil)
 	f.ls.config.EventBus = bus
 	forged := f.newSibling(t, 0x01)
-	f.ls.config.ForgedBlockChecker = &mockForgedBlockChecker{
+	f.ls.SetForgedBlockChecker(&mockForgedBlockChecker{
 		forgedSlots: map[uint64][]byte{siblingSlot: forged.Hash().Bytes()},
-	}
+	})
 	recs := &countingSlotBattleRecorder{}
 	f.ls.SetSlotBattleRecorder(recs)
 	_, evtCh := bus.Subscribe(forging.SlotBattleEventType)

@@ -19,26 +19,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/leiosdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/blockpromote"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/forging"
 	midnightindexer "github.com/blinklabs-io/dingo/midnight/indexer"
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/plugin"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -103,59 +108,35 @@ func TestShutdownReportsMidnightDrainFailure(t *testing.T) {
 // of wait in quiesceForLiveLifecycleOp but not on this, the normal
 // process-shutdown path.
 //
-// None of the real phase-1 components can be made to block from outside the
-// package (their WaitGroups and done channels are unexported in other
-// packages), so this swaps componentStopsForShutdownPhase1 -- the same seam
-// componentStopsForQuiesce uses, and for the same reason -- to inject a stop
-// that blocks until released, and drives the change through the real
-// Node.Stop() entry point.
-// Not t.Parallel: swaps the package-level componentStopsForShutdownPhase1
-// seam.
+// The chain-selected-to-none worker can outlive the shutdown deadline.
 func TestNodeStopEscalatesWhenPhase1ComponentNeverReturns(t *testing.T) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		workerDone := make(chan struct{})
+		defer close(workerDone)
+		n := &Node{
+			config:                      NewConfig(WithShutdownTimeout(20 * time.Millisecond)),
+			chainSelectedNoneWorkerDone: workerDone,
+		}
+		n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+		creds := &forging.PoolCredentials{}
+		n.blockProducerCreds.Store(creds)
 
-	var credentialsClosed atomic.Bool
-	previous := componentStopsForShutdownPhase1
-	t.Cleanup(func() { componentStopsForShutdownPhase1 = previous })
-	componentStopsForShutdownPhase1 = func(*Node) []namedStop {
-		return []namedStop{{
-			name: "wedged component",
-			stop: func() error {
-				<-release
-				return nil
-			},
-		}, {name: "block producer credentials", stop: func() error { credentialsClosed.Store(true); return nil }}}
-	}
-
-	n := &Node{}
-	n.config = NewConfig(WithShutdownTimeout(20 * time.Millisecond))
-	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	// Bounded here too: a shutdown that called the stop directly would block
-	// on the wedged component forever, and a hung test reports far worse than
-	// a failing one.
-	done := make(chan error, 1)
-	go func() { done <- n.Stop() }()
-
-	var err error
-	select {
-	case err = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal(
-			"Node.Stop did not return; its phase 1 component stops " +
-				"are not bounded",
+		done := make(chan error, 1)
+		go func() { done <- n.Stop() }()
+		err := testutil.RequireReceive(
+			t, done, time.Second, "Node.Stop did not return",
 		)
-	}
-	require.False(
-		t,
-		credentialsClosed.Load(),
-		"unconfirmed consumers must retain their credentials",
-	)
-	require.Error(t, err)
-	assert.ErrorIs(t, err, errStorageDrainUnconfirmed,
-		"an unfinished phase 1 stop must be reported, not silently dropped")
-	assert.ErrorContains(t, err, "wedged component")
+		// Join ready shutdown work before checking the credentials. A stop
+		// launched after the deadline could still run after Node.Stop returns.
+		synctest.Wait()
+		require.ErrorIs(t, err, errStorageDrainUnconfirmed)
+		require.ErrorContains(t, err, "chain-selected-to-none worker")
+		require.Same(
+			t, creds, n.blockProducerCreds.Load(),
+			"unconfirmed consumers must retain their credentials",
+		)
+	})
 }
 
 // TestNodeStopSkipsDatabaseCloseWhenPhase1DrainUnconfirmed proves the second
@@ -163,29 +144,18 @@ func TestNodeStopEscalatesWhenPhase1ComponentNeverReturns(t *testing.T) {
 // database close, matching the existing ledgerState-close-failure case
 // (node_shutdown.go's ledgerStateDrainConfirmed), since a component that
 // never confirmed stopping may still be using n.db.
-// Not t.Parallel: swaps the package-level componentStopsForShutdownPhase1
-// seam.
 func TestNodeStopSkipsDatabaseCloseWhenPhase1DrainUnconfirmed(t *testing.T) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-
-	previous := componentStopsForShutdownPhase1
-	t.Cleanup(func() { componentStopsForShutdownPhase1 = previous })
-	componentStopsForShutdownPhase1 = func(*Node) []namedStop {
-		return []namedStop{{
-			name: "wedged component",
-			stop: func() error {
-				<-release
-				return nil
-			},
-		}}
-	}
-
+	t.Parallel()
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
 	require.NoError(t, err)
 
-	n := &Node{db: db}
-	n.config = NewConfig(WithShutdownTimeout(20 * time.Millisecond))
+	workerDone := make(chan struct{})
+	defer close(workerDone)
+	n := &Node{
+		db:                          db,
+		config:                      NewConfig(WithShutdownTimeout(20 * time.Millisecond)),
+		chainSelectedNoneWorkerDone: workerDone,
+	}
 	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	done := make(chan error, 1)
@@ -201,25 +171,85 @@ func TestNodeStopSkipsDatabaseCloseWhenPhase1DrainUnconfirmed(t *testing.T) {
 		)
 	}
 	require.Error(t, stopErr)
+	require.ErrorIs(t, stopErr, errStorageDrainUnconfirmed)
+	require.ErrorContains(t, stopErr, "chain-selected-to-none worker")
 	// node_shutdown.go's phase 3 emits this message from a branch that is
 	// mutually exclusive with calling n.db.Close: its presence is direct
 	// proof the close branch did not run.
 	assert.ErrorContains(t, stopErr, "database close skipped")
+	_, readErr := db.GetTip(nil)
+	require.NoError(t, readErr, "storage must remain available to the worker")
 }
 
-// Not t.Parallel: swaps the package-level closeOuroborosInstance seam.
+type blockedLeiosVolatileStore struct {
+	leiosdb.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedLeiosVolatileStore) PutVolatile(ref leiosdb.Ref, content leiosdb.Content) error {
+	close(s.entered)
+	<-s.release
+	return s.Store.PutVolatile(ref, content)
+}
+
+// holdLeiosBroadcast parks a real endorser block write after Ouroboros has
+// registered it with the persistence drain.
+func holdLeiosBroadcast(t *testing.T, n *Node) func() {
+	t.Helper()
+	manifest := lcommon.LeiosEndorserBlock{
+		TransactionReferences: []lcommon.LeiosTransactionReference{{
+			TransactionHash: lcommon.Blake2b256Hash([]byte{1}),
+			TransactionSize: 1,
+		}},
+	}
+	raw, err := manifest.MarshalCBOR()
+	require.NoError(t, err)
+	store, err := leiosdb.Open(leiosdb.Options{})
+	require.NoError(t, err)
+	blocked := &blockedLeiosVolatileStore{
+		Store: store, entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	n.db.SetLeiosDB(blocked)
+
+	release := sync.OnceFunc(func() { close(blocked.release) })
+	finished := make(chan struct{})
+	var writeErr error
+	t.Cleanup(func() {
+		release()
+		testutil.RequireReceive(t, finished, 5*time.Second, "Leios write did not finish")
+		require.NoError(t, store.Close())
+	})
+	go func() {
+		defer close(finished)
+		hash := lcommon.Blake2b256Hash(raw)
+		writeErr = n.ouroboros().BroadcastEndorserBlock(1, hash.Bytes(), raw, nil)
+	}()
+	select {
+	case <-blocked.entered:
+	case <-finished:
+		t.Fatalf("Leios write returned before reaching the store: %v", writeErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Leios write did not reach the store")
+	}
+	return func() {
+		release()
+		testutil.RequireReceive(t, finished, 5*time.Second, "Leios write did not finish")
+		require.NoError(t, writeErr)
+	}
+}
+
 func TestNodeStopSkipsStorageCloseWhenLeiosPersistenceDrainUnconfirmed(
 	t *testing.T,
 ) {
+	t.Parallel()
 	n, _ := newLiveLifecycleTestNode(t, 1)
-	previous := closeOuroborosInstance
-	closeOuroborosInstance = func(*ouroborosPkg.Ouroboros) error {
-		return ouroborosPkg.ErrLeiosPersistDrainUnconfirmed
-	}
-	t.Cleanup(func() { closeOuroborosInstance = previous })
+	n.config.cfg.ShutdownTimeout = "30s"
+	finishBroadcast := holdLeiosBroadcast(t, n)
 
 	stopErr := n.Stop()
 	require.ErrorIs(t, stopErr, errStorageDrainUnconfirmed)
+	require.ErrorIs(t, stopErr, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed)
 	require.ErrorContains(
 		t, stopErr,
 		"database close skipped: storage-user drain unconfirmed",
@@ -229,30 +259,35 @@ func TestNodeStopSkipsStorageCloseWhenLeiosPersistenceDrainUnconfirmed(
 		t, err,
 		"database must remain usable after an unconfirmed Leios worker drain",
 	)
+	finishBroadcast()
 	require.NoError(t, n.ouroboros().Close())
 }
 
-// Not t.Parallel: swaps the package-level closeOuroborosInstance seam.
-//
-// Ouroboros.Close releases acquired LocalStateQuery snapshots, and nothing
-// stops an NtC client from acquiring a new one while connections are still
-// open. Shutdown must therefore close Ouroboros exactly once, after phase 2
-// has drained connections and before phase 3 closes the database.
-func TestNodeStopClosesOuroborosOnceAfterConnectionsDrain(t *testing.T) {
+// Closing Ouroboros releases its protocol resources, including LocalStateQuery
+// pins. The connection drain must precede that release because until then a
+// client can acquire a new pin.
+func TestNodeStopReleasesOuroborosAfterConnectionsDrain(t *testing.T) {
+	t.Parallel()
 	n, _ := newLiveLifecycleTestNode(t, 1)
 	order := &shutdownOrderLogHandler{}
 	n.config.logger = slog.New(order)
-	previous := closeOuroborosInstance
-	closeOuroborosInstance = func(ouro *ouroborosPkg.Ouroboros) error {
-		order.add("ouroboros close")
-		return previous(ouro)
+	require.NoError(t, n.ouroboros().Close())
+	registerer := &shutdownOrderRegisterer{
+		Registerer: prometheus.NewRegistry(),
+		order:      order,
 	}
-	t.Cleanup(func() { closeOuroborosInstance = previous })
+	cfg := n.ouroborosConfig
+	cfg.PromRegistry = registerer
+	ouro, err := ouroborosPkg.NewOuroboros(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ouro.Close()) })
+	require.NotNil(t, registerer.first, "Ouroboros must have a collector to release")
+	n.ouroborosRef.Store(ouro)
 
 	require.NoError(t, n.Stop())
 
-	closes := order.indexes("ouroboros close")
-	require.Len(t, closes, 1, "shutdown must close Ouroboros exactly once")
+	closes := order.indexes("ouroboros collector released")
+	require.Len(t, closes, 1, "shutdown must release the Ouroboros collector once")
 	phase2 := order.indexes("shutdown phase 2 complete")
 	phase3 := order.indexes("shutdown phase 3: flushing state")
 	require.Len(t, phase2, 1)
@@ -261,6 +296,30 @@ func TestNodeStopClosesOuroborosOnceAfterConnectionsDrain(t *testing.T) {
 		"Ouroboros must close after connections drain")
 	assert.Less(t, closes[0], phase3[0],
 		"Ouroboros must close before the database closes")
+}
+
+type shutdownOrderRegisterer struct {
+	prometheus.Registerer
+	order *shutdownOrderLogHandler
+	first prometheus.Collector
+}
+
+func (r *shutdownOrderRegisterer) Register(c prometheus.Collector) error {
+	if err := r.Registerer.Register(c); err != nil {
+		return err
+	}
+	if r.first == nil {
+		r.first = c
+	}
+	return nil
+}
+
+func (r *shutdownOrderRegisterer) Unregister(c prometheus.Collector) bool {
+	removed := r.Registerer.Unregister(c)
+	if c == r.first && removed {
+		r.order.add("ouroboros collector released")
+	}
+	return removed
 }
 
 // shutdownOrderLogHandler records log messages, plus markers a test adds, in
@@ -361,9 +420,8 @@ func (h shutdownTestResourceLogHandler) WithGroup(string) slog.Handler {
 // close log for "ledgerState" (synchronous, see
 // shutdownTestResourceLogHandler), and the ledger state's own Close log, which
 // a Close started in the background emits shortly after Node.Stop returns.
-// Not t.Parallel: swaps the package-level componentStopsForShutdownPhase1
-// seam.
 func TestNodeStopSkipsLedgerStateCloseWhenPhase1DrainUnconfirmed(t *testing.T) {
+	t.Parallel()
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 	chainManager, err := chain.NewManager(context.Background(), db, nil)
@@ -383,24 +441,15 @@ func TestNodeStopSkipsLedgerStateCloseWhenPhase1DrainUnconfirmed(t *testing.T) {
 	// registered: the fixed shutdown deliberately leaves both open.
 	t.Cleanup(func() { _ = ledgerState.Close() })
 
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-
-	previous := componentStopsForShutdownPhase1
-	t.Cleanup(func() { componentStopsForShutdownPhase1 = previous })
-	componentStopsForShutdownPhase1 = func(*Node) []namedStop {
-		return []namedStop{{
-			name: "wedged component",
-			stop: func() error {
-				<-release
-				return nil
-			},
-		}}
-	}
-
+	workerDone := make(chan struct{})
+	defer close(workerDone)
 	var ledgerCloseLogs atomic.Int32
-	n := &Node{db: db, ledgerState: ledgerState}
-	n.config = NewConfig(WithShutdownTimeout(20 * time.Millisecond))
+	n := &Node{
+		db:                       db,
+		ledgerState:              ledgerState,
+		config:                   NewConfig(WithShutdownTimeout(20 * time.Millisecond)),
+		peerDisconnectWorkerDone: workerDone,
+	}
 	n.config.logger = slog.New(shutdownTestResourceLogHandler{
 		resource: "ledgerState",
 		count:    &ledgerCloseLogs,
@@ -419,6 +468,7 @@ func TestNodeStopSkipsLedgerStateCloseWhenPhase1DrainUnconfirmed(t *testing.T) {
 		)
 	}
 	require.ErrorIs(t, stopErr, errStorageDrainUnconfirmed)
+	require.ErrorContains(t, stopErr, "peer disconnect worker")
 	assert.ErrorContains(t, stopErr, "ledger state close skipped")
 	assert.Zero(t, ledgerCloseLogs.Load(),
 		"shutdown began closing ledger state although a phase 1 component "+
@@ -443,9 +493,8 @@ func TestNodeStopSkipsLedgerStateCloseWhenPhase1DrainUnconfirmed(t *testing.T) {
 // Deterministic without a wait: the shutdown context has not expired, so
 // closeWithShutdownTimeout returns only after LedgerState.Close has, and Close
 // emits its header-replay log before returning.
-// Not t.Parallel: swaps the package-level componentStopsForShutdownPhase1
-// seam.
 func TestNodeStopClosesLedgerStateWhenPhase1DrainConfirmed(t *testing.T) {
+	t.Parallel()
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 	chainManager, err := chain.NewManager(context.Background(), db, nil)
@@ -462,20 +511,16 @@ func TestNodeStopClosesLedgerStateWhenPhase1DrainConfirmed(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	previous := componentStopsForShutdownPhase1
-	t.Cleanup(func() { componentStopsForShutdownPhase1 = previous })
-	componentStopsForShutdownPhase1 = func(*Node) []namedStop {
-		return []namedStop{{
-			name: "stopped component",
-			stop: func() error { return nil },
-		}}
-	}
-
 	var ledgerCloseLogs atomic.Int32
 	// n.db is left unset: dbtest's cleanup owns the database close, and this
 	// test is about the ledger state close alone.
-	n := &Node{ledgerState: ledgerState}
-	n.config = NewConfig(WithShutdownTimeout(5 * time.Second))
+	workerDone := make(chan struct{})
+	close(workerDone)
+	n := &Node{
+		ledgerState:              ledgerState,
+		config:                   NewConfig(WithShutdownTimeout(5 * time.Second)),
+		peerDisconnectWorkerDone: workerDone,
+	}
 	n.config.logger = slog.New(shutdownTestResourceLogHandler{
 		resource: "ledgerState",
 		count:    &ledgerCloseLogs,
@@ -497,53 +542,32 @@ func TestNodeStopClosesLedgerStateWhenPhase1DrainConfirmed(t *testing.T) {
 // Node.Stop for at least N timeouts; by then the shutdown context every
 // later phase uses has long expired, so the extra wait cannot buy a
 // confirmed ledger-state or database close.
-// Not t.Parallel: swaps the package-level componentStopsForShutdownPhase1
-// seam.
 func TestNodeStopBoundsPhase1StopsByOneShutdownDeadline(t *testing.T) {
-	const (
-		shutdownTimeout = 100 * time.Millisecond
-		wedgedStops     = 20
-	)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-
-	previous := componentStopsForShutdownPhase1
-	t.Cleanup(func() { componentStopsForShutdownPhase1 = previous })
-	componentStopsForShutdownPhase1 = func(*Node) []namedStop {
-		stops := make([]namedStop, wedgedStops)
-		for i := range stops {
-			stops[i] = namedStop{
-				name: fmt.Sprintf("wedged component %d", i),
-				stop: func() error {
-					<-release
-					return nil
-				},
-			}
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const shutdownTimeout = 100 * time.Millisecond
+		selectedDone, disconnectDone := make(chan struct{}), make(chan struct{})
+		defer close(selectedDone)
+		defer close(disconnectDone)
+		n := &Node{
+			config:                      NewConfig(WithShutdownTimeout(shutdownTimeout)),
+			chainSelectedNoneWorkerDone: selectedDone,
+			peerDisconnectWorkerDone:    disconnectDone,
 		}
-		return stops
-	}
+		n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	n := &Node{}
-	n.config = NewConfig(WithShutdownTimeout(shutdownTimeout))
-	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	start := time.Now()
-	done := make(chan error, 1)
-	go func() { done <- n.Stop() }()
-
-	var err error
-	select {
-	case err = <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Node.Stop did not return")
-	}
-	elapsed := time.Since(start)
-
-	require.ErrorIs(t, err, errStorageDrainUnconfirmed)
-	// A fresh budget per stop takes at least wedgedStops*shutdownTimeout
-	// (2s); one shared deadline returns shortly after shutdownTimeout.
-	assert.Less(t, elapsed, wedgedStops/2*shutdownTimeout,
-		"phase 1 stops must share the one shutdown deadline")
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- n.Stop() }()
+		err := testutil.RequireReceive(
+			t, done, time.Second, "Node.Stop did not return",
+		)
+		require.ErrorIs(t, err, errStorageDrainUnconfirmed)
+		require.ErrorContains(t, err, "chain-selected-to-none worker")
+		require.ErrorContains(t, err, "peer disconnect worker")
+		assert.Equal(t, shutdownTimeout, time.Since(start),
+			"phase 1 stops must share the one shutdown deadline")
+	})
 }
 
 // TestNodeStopBoundsEventBusCloseAndSkipsDatabaseClose proves a SubscribeFunc

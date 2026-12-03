@@ -533,26 +533,14 @@ func TestQuiesceComponentStopsSkipsAbsentComponents(t *testing.T) {
 // errStorageDrainUnconfirmed to force a supervised restart instead of
 // reopening storage, so a quiesce that swallowed or never reached it would let
 // them resume on a database a live goroutine may still be using.
-// Not t.Parallel: swaps the package-level componentStopsForQuiesce seam.
 func TestQuiesceEscalatesAStopThatNeverReturns(t *testing.T) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-
-	previous := componentStopsForQuiesce
-	t.Cleanup(func() { componentStopsForQuiesce = previous })
-	componentStopsForQuiesce = func(*Node) []namedStop {
-		return []namedStop{{
-			name: "wedged component",
-			stop: func() error {
-				<-release
-				return nil
-			},
-		}}
-	}
-
-	n := &Node{}
-	n.config.cfg = &internalconfig.Config{ShutdownTimeout: "20ms"}
+	t.Parallel()
+	n := &Node{config: NewConfig(WithShutdownTimeout(20 * time.Millisecond))}
 	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	n.dmqStake.setLedgerState(&ledger.LedgerState{})
+	// Hold the read lock used by in-flight stake lookups.
+	n.dmqStake.mu.RLock()
+	defer n.dmqStake.mu.RUnlock()
 
 	// Bounded here too: a quiesce that called the stop directly would block on
 	// the wedged component forever, and a hung test reports far worse than a
@@ -569,7 +557,7 @@ func TestQuiesceEscalatesAStopThatNeverReturns(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errStorageDrainUnconfirmed,
 		"Restore/Truncate branch on this to force a supervised restart")
-	assert.ErrorContains(t, err, "wedged component")
+	assert.ErrorContains(t, err, "dmq stake lookups")
 }
 
 // TestQuiesceReportsAStopFailureWithoutEscalating is the negative case. A
@@ -577,21 +565,17 @@ func TestQuiesceEscalatesAStopThatNeverReturns(t *testing.T) {
 // on the untouched data directory; only an unfinished wait means a goroutine
 // might still be using the database.
 func TestQuiesceReportsAStopFailureWithoutEscalating(t *testing.T) {
-	previous := componentStopsForQuiesce
-	t.Cleanup(func() { componentStopsForQuiesce = previous })
+	t.Parallel()
 	sentinel := errors.New("stop reported a failure")
-	componentStopsForQuiesce = func(*Node) []namedStop {
-		return []namedStop{{
-			name: "failing component",
-			stop: func() error { return sentinel },
-		}}
+	writer := &fakeIndexerWriter{stopErr: sentinel}
+	n := &Node{
+		config:        NewConfig(WithShutdownTimeout(time.Minute)),
+		indexerWriter: writer,
 	}
-
-	n := &Node{}
-	n.config.cfg = &internalconfig.Config{ShutdownTimeout: "1m"}
 	n.config.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	err := n.quiesceForLiveLifecycleOp(context.Background())
+	require.True(t, writer.stopped.Load())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, sentinel)
 	assert.NotErrorIs(t, err, errStorageDrainUnconfirmed)

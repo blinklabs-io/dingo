@@ -25,8 +25,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -1242,21 +1244,19 @@ func markSelectorPeerStale(
 	if threshold == 0 {
 		threshold = defaultStaleTipThreshold
 	}
-	peerTip.LastUpdated = peerTip.now().Add(-(threshold + time.Millisecond))
+	peerTip.LastUpdated = time.Now().Add(-(threshold + time.Millisecond))
 }
 
-// advancePastStale moves clk just past threshold and requires connId to be
-// stale by it. The peer's staleness reads clk, so the result does not depend
-// on how much wall-clock time the test has taken.
+// advancePastStale moves virtual time just past threshold and requires
+// connId to be stale.
 func advancePastStale(
 	t *testing.T,
 	cs *ChainSelector,
-	clk *fakeClock,
 	connId ouroboros.ConnectionId,
 	threshold time.Duration,
 ) {
 	t.Helper()
-	clk.Advance(threshold + time.Millisecond)
+	time.Sleep(threshold + time.Millisecond)
 	peerTip := cs.GetPeerTip(connId)
 	require.NotNil(t, peerTip)
 	require.True(
@@ -1744,29 +1744,29 @@ func TestChainSelectorSwitchesAwayWhenIncumbentBecomesIneligible(t *testing.T) {
 func TestChainSelectorDoesNotRestoreStaleIncumbent(t *testing.T) {
 	t.Parallel()
 
-	incumbentConn := newTestConnectionId(1)
-	challengerConn := newTestConnectionId(2)
-	cs := NewChainSelector(ChainSelectorConfig{
-		StaleTipThreshold: 20 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		incumbentConn := newTestConnectionId(1)
+		challengerConn := newTestConnectionId(2)
+		cs := NewChainSelector(ChainSelectorConfig{
+			StaleTipThreshold: 20 * time.Millisecond,
+		})
+
+		equalTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 120, Hash: []byte("equal-tip")},
+			BlockNumber: 60,
+		}
+		cs.UpdatePeerTip(incumbentConn, equalTip, nil)
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, incumbentConn, *cs.GetBestPeer())
+
+		advancePastStale(t, cs, incumbentConn, 20*time.Millisecond)
+
+		cs.UpdatePeerTip(challengerConn, equalTip, nil)
+		switched := cs.EvaluateAndSwitch()
+		assert.True(t, switched)
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, challengerConn, *cs.GetBestPeer())
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	equalTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 120, Hash: []byte("equal-tip")},
-		BlockNumber: 60,
-	}
-	cs.UpdatePeerTip(incumbentConn, equalTip, nil)
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, incumbentConn, *cs.GetBestPeer())
-
-	advancePastStale(t, cs, clk, incumbentConn, 20*time.Millisecond)
-
-	cs.UpdatePeerTip(challengerConn, equalTip, nil)
-	switched := cs.EvaluateAndSwitch()
-	assert.True(t, switched)
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, challengerConn, *cs.GetBestPeer())
 }
 
 func TestChainSelectorSelectBestChainPrefersHigherPriorityPeerAtEqualTip(
@@ -2014,288 +2014,289 @@ func TestChainSelectorKeepsIncumbentWhenPraosTiebreakerNotArmed(t *testing.T) {
 func TestChainSelectorStalePeerFiltering(t *testing.T) {
 	t.Parallel()
 
-	cs := NewChainSelector(ChainSelectorConfig{
-		StaleTipThreshold: 100 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			StaleTipThreshold: 100 * time.Millisecond,
+		})
+
+		connId1 := newTestConnectionId(1)
+		connId2 := newTestConnectionId(2)
+
+		tip1 := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("tip1")},
+			BlockNumber: 60,
+		}
+		tip2 := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("tip2")},
+			BlockNumber: 50,
+		}
+
+		cs.UpdatePeerTip(connId1, tip1, nil)
+
+		advancePastStale(t, cs, connId1, 100*time.Millisecond)
+
+		cs.UpdatePeerTip(connId2, tip2, nil)
+
+		bestPeer := cs.SelectBestChain()
+		require.NotNil(t, bestPeer)
+		assert.Equal(t, connId2, *bestPeer)
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	connId1 := newTestConnectionId(1)
-	connId2 := newTestConnectionId(2)
-
-	tip1 := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("tip1")},
-		BlockNumber: 60,
-	}
-	tip2 := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("tip2")},
-		BlockNumber: 50,
-	}
-
-	cs.UpdatePeerTip(connId1, tip1, nil)
-
-	advancePastStale(t, cs, clk, connId1, 100*time.Millisecond)
-
-	cs.UpdatePeerTip(connId2, tip2, nil)
-
-	bestPeer := cs.SelectBestChain()
-	require.NotNil(t, bestPeer)
-	assert.Equal(t, connId2, *bestPeer)
 }
 
 func TestChainSelectorKeepsPeerSelectableDuringKeepAliveTimeout(t *testing.T) {
 	t.Parallel()
 
-	connId := newTestConnectionId(1)
-	connected := true
-	cs := NewChainSelector(ChainSelectorConfig{
-		ConnectionLive: func(ouroboros.ConnectionId) bool {
-			return connected
-		},
+	synctest.Test(t, func(t *testing.T) {
+		connId := newTestConnectionId(1)
+		connected := true
+		cs := NewChainSelector(ChainSelectorConfig{
+			ConnectionLive: func(ouroboros.ConnectionId) bool {
+				return connected
+			},
+		})
+
+		localTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("local")},
+			BlockNumber: 100,
+		}
+		peerTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 101, Hash: []byte("peer")},
+			BlockNumber: 101,
+		}
+		cs.SetLocalTip(localTip)
+		require.True(t, cs.UpdatePeerTip(connId, peerTip, nil))
+		cs.EvaluateAndSwitch()
+		require.Equal(t, &connId, cs.GetBestPeer())
+
+		// A delayed pong can still arrive before the protocol drops the connection.
+		period := time.Duration(okeepalive.DefaultKeepAlivePeriod) * time.Second
+		time.Sleep(period + okeepalive.ServerTimeout - time.Second)
+		cs.EvaluateAndSwitch()
+
+		require.True(t, connected)
+		require.Equal(t, &connId, cs.GetBestPeer())
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	localTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("local")},
-		BlockNumber: 100,
-	}
-	peerTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 101, Hash: []byte("peer")},
-		BlockNumber: 101,
-	}
-	cs.SetLocalTip(localTip)
-	require.True(t, cs.UpdatePeerTip(connId, peerTip, nil))
-	cs.EvaluateAndSwitch()
-	require.Equal(t, &connId, cs.GetBestPeer())
-
-	// A delayed pong can still arrive before the protocol drops the connection.
-	period := time.Duration(okeepalive.DefaultKeepAlivePeriod) * time.Second
-	clk.Advance(period + okeepalive.ServerTimeout - time.Second)
-	cs.EvaluateAndSwitch()
-
-	require.True(t, connected)
-	require.Equal(t, &connId, cs.GetBestPeer())
 }
 
 func TestChainSelectorStalePeerCleanupEmitsChainSwitchEvent(t *testing.T) {
 	t.Parallel()
 
-	eventBus := event.NewEventBus(nil, nil)
-	cs := NewChainSelector(ChainSelectorConfig{
-		EventBus:          eventBus,
-		StaleTipThreshold: 50 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		eventBus := event.NewEventBus(nil, nil)
+		t.Cleanup(eventBus.Close)
+		cs := NewChainSelector(ChainSelectorConfig{
+			EventBus:          eventBus,
+			StaleTipThreshold: 50 * time.Millisecond,
+		})
+
+		connId1 := newTestConnectionId(1)
+		connId2 := newTestConnectionId(2)
+
+		tip1 := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("tip1")},
+			BlockNumber: 60, // Best peer
+		}
+		tip2 := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("tip2")},
+			BlockNumber: 50,
+		}
+
+		// Subscribe to ChainSwitchEvent before adding peers
+		_, evtCh := eventBus.Subscribe(ChainSwitchEventType)
+
+		cs.UpdatePeerTip(connId1, tip1, nil)
+		cs.UpdatePeerTip(connId2, tip2, nil)
+		cs.EvaluateAndSwitch()
+
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, connId1, *cs.GetBestPeer())
+
+		// Drain the events from the initial selection
+		drainChainSwitchesUntilBest(t, evtCh, connId1)
+
+		// cleanupStalePeers removes peers stale by 2x StaleTipThreshold.
+		advancePastStale(t, cs, connId1, 100*time.Millisecond)
+
+		// Keep peer2 fresh
+		cs.UpdatePeerTip(connId2, tip2, nil)
+
+		// Trigger cleanup - this should emit ChainSwitchEvent when best peer is
+		// removed
+		setSelectorConnectionEligible(cs, connId1, false)
+		setSelectorConnectionPriority(cs, connId1, 10)
+		cs.cleanupStalePeers()
+
+		// Verify the new best peer is selected
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, connId2, *cs.GetBestPeer())
+
+		// Verify ChainSwitchEvent was emitted
+		evt := testutil.RequireReceive(
+			t,
+			evtCh,
+			5*time.Second,
+			"expected ChainSwitchEvent was not emitted",
+		)
+		switchEvt, ok := evt.Data.(ChainSwitchEvent)
+		require.True(t, ok, "expected ChainSwitchEvent")
+		assert.Equal(t, connId1, switchEvt.PreviousConnectionId)
+		assert.Equal(t, connId2, switchEvt.NewConnectionId)
+		assert.Equal(t, tip2.BlockNumber, switchEvt.NewTip.BlockNumber)
+		cs.mutex.RLock()
+		defer cs.mutex.RUnlock()
+		_, eligibleFound := cs.eligible[connId1]
+		_, priorityFound := cs.priority[connId1]
+		assert.False(t, eligibleFound)
+		assert.False(t, priorityFound)
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	connId1 := newTestConnectionId(1)
-	connId2 := newTestConnectionId(2)
-
-	tip1 := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("tip1")},
-		BlockNumber: 60, // Best peer
-	}
-	tip2 := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("tip2")},
-		BlockNumber: 50,
-	}
-
-	// Subscribe to ChainSwitchEvent before adding peers
-	_, evtCh := eventBus.Subscribe(ChainSwitchEventType)
-
-	cs.UpdatePeerTip(connId1, tip1, nil)
-	cs.UpdatePeerTip(connId2, tip2, nil)
-	cs.EvaluateAndSwitch()
-
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, connId1, *cs.GetBestPeer())
-
-	// Drain the events from the initial selection
-	drainChainSwitchesUntilBest(t, evtCh, connId1)
-
-	// cleanupStalePeers removes peers stale by 2x StaleTipThreshold.
-	advancePastStale(t, cs, clk, connId1, 100*time.Millisecond)
-
-	// Keep peer2 fresh
-	cs.UpdatePeerTip(connId2, tip2, nil)
-
-	// Trigger cleanup - this should emit ChainSwitchEvent when best peer is
-	// removed
-	setSelectorConnectionEligible(cs, connId1, false)
-	setSelectorConnectionPriority(cs, connId1, 10)
-	cs.cleanupStalePeers()
-
-	// Verify the new best peer is selected
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, connId2, *cs.GetBestPeer())
-
-	// Verify ChainSwitchEvent was emitted
-	evt := testutil.RequireReceive(
-		t,
-		evtCh,
-		5*time.Second,
-		"expected ChainSwitchEvent was not emitted",
-	)
-	switchEvt, ok := evt.Data.(ChainSwitchEvent)
-	require.True(t, ok, "expected ChainSwitchEvent")
-	assert.Equal(t, connId1, switchEvt.PreviousConnectionId)
-	assert.Equal(t, connId2, switchEvt.NewConnectionId)
-	assert.Equal(t, tip2.BlockNumber, switchEvt.NewTip.BlockNumber)
-	cs.mutex.RLock()
-	defer cs.mutex.RUnlock()
-	_, eligibleFound := cs.eligible[connId1]
-	_, priorityFound := cs.priority[connId1]
-	assert.False(t, eligibleFound)
-	assert.False(t, priorityFound)
 }
 
 func TestChainSelectorTouchPeerActivityRevivesStaleBestPeer(t *testing.T) {
 	t.Parallel()
 
-	cs := NewChainSelector(ChainSelectorConfig{
-		StaleTipThreshold: 50 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			StaleTipThreshold: 50 * time.Millisecond,
+		})
+
+		bestConn := newTestConnectionId(1)
+		freshConn := newTestConnectionId(2)
+		bestTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("best")},
+			BlockNumber: 60,
+		}
+		freshTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("fresh")},
+			BlockNumber: 50,
+		}
+
+		cs.UpdatePeerTip(bestConn, bestTip, nil)
+		cs.UpdatePeerTip(freshConn, freshTip, nil)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, bestConn, *cs.GetBestPeer())
+
+		advancePastStale(t, cs, bestConn, 50*time.Millisecond)
+
+		cs.UpdatePeerTip(freshConn, freshTip, nil)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, freshConn, *cs.GetBestPeer())
+
+		cs.TouchPeerActivity(bestConn)
+
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, bestConn, *cs.GetBestPeer())
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	bestConn := newTestConnectionId(1)
-	freshConn := newTestConnectionId(2)
-	bestTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("best")},
-		BlockNumber: 60,
-	}
-	freshTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("fresh")},
-		BlockNumber: 50,
-	}
-
-	cs.UpdatePeerTip(bestConn, bestTip, nil)
-	cs.UpdatePeerTip(freshConn, freshTip, nil)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, bestConn, *cs.GetBestPeer())
-
-	advancePastStale(t, cs, clk, bestConn, 50*time.Millisecond)
-
-	cs.UpdatePeerTip(freshConn, freshTip, nil)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, freshConn, *cs.GetBestPeer())
-
-	cs.TouchPeerActivity(bestConn)
-
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, bestConn, *cs.GetBestPeer())
 }
 
 func TestChainSelectorTouchPeerActivitySwitchesToLongerChain(t *testing.T) {
 	t.Parallel()
 
-	cs := NewChainSelector(ChainSelectorConfig{
-		StaleTipThreshold: 50 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			StaleTipThreshold: 50 * time.Millisecond,
+		})
+
+		revivedConn := newTestConnectionId(1)
+		incumbentConn := newTestConnectionId(2)
+		revivedTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("revived")},
+			BlockNumber: 51,
+		}
+		incumbentTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("incumbent")},
+			BlockNumber: 50,
+		}
+
+		cs.UpdatePeerTip(revivedConn, revivedTip, nil)
+		cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, revivedConn, *cs.GetBestPeer())
+
+		advancePastStale(t, cs, revivedConn, 50*time.Millisecond)
+
+		cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, incumbentConn, *cs.GetBestPeer())
+
+		cs.TouchPeerActivity(revivedConn)
+
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(
+			t,
+			revivedConn,
+			*cs.GetBestPeer(),
+			"a revived one-block-longer peer must win under reference implementation chain selection",
+		)
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	revivedConn := newTestConnectionId(1)
-	incumbentConn := newTestConnectionId(2)
-	revivedTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("revived")},
-		BlockNumber: 51,
-	}
-	incumbentTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("incumbent")},
-		BlockNumber: 50,
-	}
-
-	cs.UpdatePeerTip(revivedConn, revivedTip, nil)
-	cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, revivedConn, *cs.GetBestPeer())
-
-	advancePastStale(t, cs, clk, revivedConn, 50*time.Millisecond)
-
-	cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, incumbentConn, *cs.GetBestPeer())
-
-	cs.TouchPeerActivity(revivedConn)
-
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(
-		t,
-		revivedConn,
-		*cs.GetBestPeer(),
-		"a revived one-block-longer peer must win under reference implementation chain selection",
-	)
 }
 
 func TestChainSelectorTouchPeerActivityEmitsChainSwitchEvent(t *testing.T) {
 	t.Parallel()
-	eventBus := event.NewEventBus(nil, nil)
-	defer eventBus.Stop()
 
-	cs := NewChainSelector(ChainSelectorConfig{
-		EventBus:          eventBus,
-		StaleTipThreshold: 50 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		eventBus := event.NewEventBus(nil, nil)
+		defer eventBus.Close()
+
+		cs := NewChainSelector(ChainSelectorConfig{
+			EventBus:          eventBus,
+			StaleTipThreshold: 50 * time.Millisecond,
+		})
+
+		revivedConn := newTestConnectionId(1)
+		incumbentConn := newTestConnectionId(2)
+		revivedTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("revived")},
+			BlockNumber: 60,
+		}
+		incumbentTip := ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 100, Hash: []byte("incumbent")},
+			BlockNumber: 50,
+		}
+
+		_, evtCh := eventBus.Subscribe(ChainSwitchEventType)
+
+		cs.UpdatePeerTip(revivedConn, revivedTip, nil)
+		cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, revivedConn, *cs.GetBestPeer())
+
+		drainChainSwitchesUntilBest(t, evtCh, revivedConn)
+
+		advancePastStale(t, cs, revivedConn, 50*time.Millisecond)
+
+		cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
+		cs.EvaluateAndSwitch()
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, incumbentConn, *cs.GetBestPeer())
+
+		drainChainSwitchesUntilBest(t, evtCh, incumbentConn)
+
+		cs.TouchPeerActivity(revivedConn)
+
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, revivedConn, *cs.GetBestPeer())
+
+		activityEvt := testutil.RequireReceive(
+			t,
+			evtCh,
+			5*time.Second,
+			"activity-driven switch should emit event",
+		)
+		switchEvt, ok := activityEvt.Data.(ChainSwitchEvent)
+		require.True(t, ok, "expected ChainSwitchEvent")
+
+		assert.Equal(t, incumbentConn, switchEvt.PreviousConnectionId)
+		assert.Equal(t, revivedConn, switchEvt.NewConnectionId)
+		assert.Equal(t, revivedTip, switchEvt.NewTip)
+		assert.Equal(t, incumbentTip, switchEvt.PreviousTip)
+		assert.Equal(t, ChainABetter, switchEvt.ComparisonResult)
+		assert.Equal(t, int64(10), switchEvt.BlockDifference)
 	})
-
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-
-	revivedConn := newTestConnectionId(1)
-	incumbentConn := newTestConnectionId(2)
-	revivedTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("revived")},
-		BlockNumber: 60,
-	}
-	incumbentTip := ochainsync.Tip{
-		Point:       ocommon.Point{Slot: 100, Hash: []byte("incumbent")},
-		BlockNumber: 50,
-	}
-
-	_, evtCh := eventBus.Subscribe(ChainSwitchEventType)
-
-	cs.UpdatePeerTip(revivedConn, revivedTip, nil)
-	cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, revivedConn, *cs.GetBestPeer())
-
-	drainChainSwitchesUntilBest(t, evtCh, revivedConn)
-
-	advancePastStale(t, cs, clk, revivedConn, 50*time.Millisecond)
-
-	cs.UpdatePeerTip(incumbentConn, incumbentTip, nil)
-	cs.EvaluateAndSwitch()
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, incumbentConn, *cs.GetBestPeer())
-
-	drainChainSwitchesUntilBest(t, evtCh, incumbentConn)
-
-	cs.TouchPeerActivity(revivedConn)
-
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, revivedConn, *cs.GetBestPeer())
-
-	activityEvt := testutil.RequireReceive(
-		t,
-		evtCh,
-		5*time.Second,
-		"activity-driven switch should emit event",
-	)
-	switchEvt, ok := activityEvt.Data.(ChainSwitchEvent)
-	require.True(t, ok, "expected ChainSwitchEvent")
-
-	assert.Equal(t, incumbentConn, switchEvt.PreviousConnectionId)
-	assert.Equal(t, revivedConn, switchEvt.NewConnectionId)
-	assert.Equal(t, revivedTip, switchEvt.NewTip)
-	assert.Equal(t, incumbentTip, switchEvt.PreviousTip)
-	assert.Equal(t, ChainABetter, switchEvt.ComparisonResult)
-	assert.Equal(t, int64(10), switchEvt.BlockDifference)
 }
 
 func TestChainSelectorVRFTiebreaker(t *testing.T) {
@@ -2328,7 +2329,7 @@ func TestChainSelectorVRFTiebreaker(t *testing.T) {
 		connId1,
 		tip1,
 		vrfHigher,
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 	// Add peer with lower VRF second
 	updatePeerTipWithPraosView(
@@ -2337,7 +2338,7 @@ func TestChainSelectorVRFTiebreaker(t *testing.T) {
 		connId2,
 		tip2,
 		vrfLower,
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 
 	// The peer with lower VRF should win
@@ -2368,7 +2369,7 @@ func TestChainSelectorUpdatePeerTipPreservesEqualTipIncumbentOnVRF(
 		connId1,
 		tip,
 		vrfHigher,
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 	require.NotNil(t, cs.GetBestPeer())
 	assert.Equal(t, connId1, *cs.GetBestPeer())
@@ -2379,7 +2380,7 @@ func TestChainSelectorUpdatePeerTipPreservesEqualTipIncumbentOnVRF(
 		connId2,
 		tip,
 		vrfLower,
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 	require.NotNil(t, cs.GetBestPeer())
 	assert.Equal(
@@ -2485,7 +2486,7 @@ func TestChainSelectorPraosVRFOverridesSlot(t *testing.T) {
 		connId1,
 		tip1,
 		vrfLower,
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 	updatePeerTipWithPraosView(
 		t,
@@ -2493,7 +2494,7 @@ func TestChainSelectorPraosVRFOverridesSlot(t *testing.T) {
 		connId2,
 		tip2,
 		vrfHigher,
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 
 	// Praos VRF takes precedence at equal block number.
@@ -2525,7 +2526,7 @@ func TestChainSelectorUpdatesBestPeerWhenLaterSlotWinsVRF(t *testing.T) {
 		connId1,
 		incumbentTip,
 		make64ByteVRFFirstByte(0xBD),
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 	require.NotNil(t, cs.GetBestPeer())
 	assert.Equal(t, connId1, *cs.GetBestPeer())
@@ -2536,7 +2537,7 @@ func TestChainSelectorUpdatesBestPeerWhenLaterSlotWinsVRF(t *testing.T) {
 		connId2,
 		challengerTip,
 		make64ByteVRFFirstByte(0x6E),
-		PraosTiebreakerConfigConway(),
+		praos.PraosTiebreakerConfigConway(),
 	)
 
 	bestPeer := cs.GetBestPeer()
@@ -3816,12 +3817,12 @@ func TestOmittedObservedFrontierIsNotPromotedToAdvertisedTip(t *testing.T) {
 		farAdvertised,
 		ochainsync.Tip{},
 		farVRF,
-		NewPraosTiebreakerViewFull(
+		praos.NewPraosTiebreakerViewFull(
 			ochainsync.Tip{},
 			[]byte("issuer-far"),
 			1,
 			farVRF,
-			PraosTiebreakerConfigBeforeConway(),
+			praos.PraosTiebreakerConfigBeforeConway(),
 		),
 	))
 
@@ -3845,12 +3846,12 @@ func TestOmittedObservedFrontierIsNotPromotedToAdvertisedTip(t *testing.T) {
 		honestTip,
 		honestTip,
 		honestVRF,
-		NewPraosTiebreakerViewFull(
+		praos.NewPraosTiebreakerViewFull(
 			honestTip,
 			[]byte("issuer-honest"),
 			1,
 			honestVRF,
-			PraosTiebreakerConfigBeforeConway(),
+			praos.PraosTiebreakerConfigBeforeConway(),
 		),
 	))
 
@@ -4238,7 +4239,7 @@ func TestChainSelectorByronEBBBeatsRegularIncumbentAtEqualBlockNumber(
 
 	mainHeader := &byron.ByronMainBlockHeader{}
 	mainHeader.ConsensusData.Difficulty.Value = blockNumber
-	mainView, ok := GetPraosTiebreakerView(mainHeader)
+	mainView, ok := praos.GetPraosTiebreakerView(mainHeader)
 	require.False(t, ok, "Byron header has no Praos select view")
 
 	accepted := cs.updatePeerTipObservedPraosView(
@@ -4261,7 +4262,7 @@ func TestChainSelectorByronEBBBeatsRegularIncumbentAtEqualBlockNumber(
 
 	ebbHeader := &byron.ByronEpochBoundaryBlockHeader{}
 	ebbHeader.ConsensusData.Difficulty.Value = blockNumber
-	ebbView, ok := GetPraosTiebreakerView(ebbHeader)
+	ebbView, ok := praos.GetPraosTiebreakerView(ebbHeader)
 	require.False(t, ok, "Byron header has no Praos select view")
 
 	accepted = cs.updatePeerTipObservedPraosView(
@@ -4718,56 +4719,56 @@ func TestSameChainExemptionDoesNotRescueImplausiblyBehindPeer(t *testing.T) {
 func TestSameChainPinStillReleasesOnLocalTipStall(t *testing.T) {
 	t.Parallel()
 
-	cs := NewChainSelector(ChainSelectorConfig{
-		SecurityParam: previewSecurityParam,
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			SecurityParam: previewSecurityParam,
+		})
+
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
+		advertised := canonicalAdvertisedTip()
+
+		cs.SetLocalTip(deliveredFrontier(27900))
+		require.True(t, cs.updatePeerTipObserved(
+			incumbent,
+			advertised,
+			deliveredFrontier(27900),
+			nil,
+		))
+		require.True(t, cs.updatePeerTipObserved(
+			challenger,
+			advertised,
+			deliveredFrontier(27900),
+			nil,
+		))
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+
+		require.True(t, cs.updatePeerTipObserved(
+			challenger,
+			advertised,
+			deliveredFrontier(28332),
+			nil,
+		))
+		require.Equal(
+			t,
+			incumbent,
+			*cs.GetBestPeer(),
+			"same-chain frontier lead alone must not release the pin",
+		)
+
+		// The applied local tip has not moved; past the stall timeout the pin
+		// must release so the node can leave a non-progressing incumbent.
+		time.Sleep(catchUpPinStallTimeout)
+		require.True(t, cs.EvaluateAndSwitch())
+		best := cs.GetBestPeer()
+		require.NotNil(t, best)
+		assert.Equal(
+			t,
+			challenger,
+			*best,
+			"the progress-aware stall escape must still release the same-chain pin",
+		)
 	})
-	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clock)
-
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
-	advertised := canonicalAdvertisedTip()
-
-	cs.SetLocalTip(deliveredFrontier(27900))
-	require.True(t, cs.updatePeerTipObserved(
-		incumbent,
-		advertised,
-		deliveredFrontier(27900),
-		nil,
-	))
-	require.True(t, cs.updatePeerTipObserved(
-		challenger,
-		advertised,
-		deliveredFrontier(27900),
-		nil,
-	))
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-
-	require.True(t, cs.updatePeerTipObserved(
-		challenger,
-		advertised,
-		deliveredFrontier(28332),
-		nil,
-	))
-	require.Equal(
-		t,
-		incumbent,
-		*cs.GetBestPeer(),
-		"same-chain frontier lead alone must not release the pin",
-	)
-
-	// The applied local tip has not moved; past the stall timeout the pin
-	// must release so the node can leave a non-progressing incumbent.
-	clock.Advance(catchUpPinStallTimeout)
-	require.True(t, cs.EvaluateAndSwitch())
-	best := cs.GetBestPeer()
-	require.NotNil(t, best)
-	assert.Equal(
-		t,
-		challenger,
-		*best,
-		"the progress-aware stall escape must still release the same-chain pin",
-	)
 }
 
 // TestDivergentLeaderDoesNotSuppressPeersAgreeingWithAnotherLeader asserts the
@@ -4947,7 +4948,7 @@ func newStalledSelectionFixture(
 	// fixture itself cannot park on its own blocked consumer.
 	//
 	// SubscriberBackpressureBlock models a downstream that stays blocked:
-	// under the default Detach the wait ends at event.channelDeliveryTimeout
+	// under the default Detach the wait ends at the channel's delivery timeout
 	// and the subscriber is dropped, which is what the 92b2e3e6 build in the
 	// issue did not do at all and is a different failure (permanent silent
 	// loss) rather than the stall under test here.
@@ -5114,94 +5115,94 @@ func peerBlockNumber(
 func TestSwitchBackCooldownBoundsOscillationFrequency(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	peerA := newTestConnectionId(1)
-	peerB := newTestConnectionId(2)
+		peerA := newTestConnectionId(1)
+		peerB := newTestConnectionId(2)
 
-	cs.SetLocalTip(tip(5000, 5000, "local"))
+		cs.SetLocalTip(tip(5000, 5000, "local"))
 
-	// A becomes the incumbent (first ever selection: never debounced).
-	require.True(t, cs.updatePeerTipObserved(
-		peerA,
-		tip(5001, 5001, "a-0"),
-		tip(5001, 5001, "a-0"),
-		nil,
-	))
-	require.NotNil(t, cs.GetBestPeer())
-	require.Equal(t, peerA, *cs.GetBestPeer())
-
-	// B leapfrogs A by more than the margin. A was never abandoned before, so
-	// this first hand-off proceeds normally -- the fix must not block a
-	// genuinely new challenger.
-	require.True(t, cs.updatePeerTipObserved(
-		peerB,
-		tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
-		tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
-		nil,
-	))
-	require.NotNil(t, cs.GetBestPeer())
-	require.Equal(t, peerB, *cs.GetBestPeer(),
-		"a genuinely longer challenger must be adopted")
-
-	// Now reproduce the storm: whichever peer is NOT currently active
-	// leapfrogs the active one by margin+1 every iteration -- a genuine
-	// crossing each time -- with no wall-clock time passing between updates
-	// (the pathological case: bursty near-instantaneous header delivery).
-	// Every attempted hand-off tries to switch back to the peer the active
-	// connection most recently left.
-	switches := 0
-	for i := range 20 {
-		active := *cs.GetBestPeer()
-		challenger := peerA
-		if active == peerA {
-			challenger = peerB
-		}
-		next := peerBlockNumber(t, cs, active) + catchUpPinHeadMargin + 1
-		slot := 10_000 + uint64(i)
-		hash := fmt.Sprintf("burst-%d", i)
+		// A becomes the incumbent (first ever selection: never debounced).
 		require.True(t, cs.updatePeerTipObserved(
-			challenger,
-			tip(next, slot, hash),
-			tip(next, slot, hash),
+			peerA,
+			tip(5001, 5001, "a-0"),
+			tip(5001, 5001, "a-0"),
 			nil,
 		))
-		if *cs.GetBestPeer() == challenger {
-			switches++
-		}
-	}
-	assert.Equal(
-		t,
-		0,
-		switches,
-		"switch-back debounce must suppress every immediate reversal in the burst",
-	)
-	assert.Equal(
-		t,
-		peerB,
-		*cs.GetBestPeer(),
-		"active connection must not flap during the burst",
-	)
+		require.NotNil(t, cs.GetBestPeer())
+		require.Equal(t, peerA, *cs.GetBestPeer())
 
-	// The cooldown is a rate limit, not a permanent pin: once it elapses, a
-	// persistent lead is still adopted.
-	clk.Advance(defaultSwitchBackCooldown)
-	final := peerBlockNumber(t, cs, peerB) + catchUpPinHeadMargin + 1
-	require.True(t, cs.updatePeerTipObserved(
-		peerA,
-		tip(final, 20_000, "a-final"),
-		tip(final, 20_000, "a-final"),
-		nil,
-	))
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(
-		t,
-		peerA,
-		*cs.GetBestPeer(),
-		"a persistent lead must still win once the cooldown has elapsed",
-	)
+		// B leapfrogs A by more than the margin. A was never abandoned before, so
+		// this first hand-off proceeds normally -- the fix must not block a
+		// genuinely new challenger.
+		require.True(t, cs.updatePeerTipObserved(
+			peerB,
+			tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
+			tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
+			nil,
+		))
+		require.NotNil(t, cs.GetBestPeer())
+		require.Equal(t, peerB, *cs.GetBestPeer(),
+			"a genuinely longer challenger must be adopted")
+
+		// Now reproduce the storm: whichever peer is NOT currently active
+		// leapfrogs the active one by margin+1 every iteration -- a genuine
+		// crossing each time -- with no wall-clock time passing between updates
+		// (the pathological case: bursty near-instantaneous header delivery).
+		// Every attempted hand-off tries to switch back to the peer the active
+		// connection most recently left.
+		switches := 0
+		for i := range 20 {
+			active := *cs.GetBestPeer()
+			challenger := peerA
+			if active == peerA {
+				challenger = peerB
+			}
+			next := peerBlockNumber(t, cs, active) + catchUpPinHeadMargin + 1
+			slot := 10_000 + uint64(i)
+			hash := fmt.Sprintf("burst-%d", i)
+			require.True(t, cs.updatePeerTipObserved(
+				challenger,
+				tip(next, slot, hash),
+				tip(next, slot, hash),
+				nil,
+			))
+			if *cs.GetBestPeer() == challenger {
+				switches++
+			}
+		}
+		assert.Equal(
+			t,
+			0,
+			switches,
+			"switch-back debounce must suppress every immediate reversal in the burst",
+		)
+		assert.Equal(
+			t,
+			peerB,
+			*cs.GetBestPeer(),
+			"active connection must not flap during the burst",
+		)
+
+		// The cooldown is a rate limit, not a permanent pin: once it elapses, a
+		// persistent lead is still adopted.
+		time.Sleep(defaultSwitchBackCooldown)
+		final := peerBlockNumber(t, cs, peerB) + catchUpPinHeadMargin + 1
+		require.True(t, cs.updatePeerTipObserved(
+			peerA,
+			tip(final, 20_000, "a-final"),
+			tip(final, 20_000, "a-final"),
+			nil,
+		))
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(
+			t,
+			peerA,
+			*cs.GetBestPeer(),
+			"a persistent lead must still win once the cooldown has elapsed",
+		)
+	})
 }
 
 // TestSwitchBackCooldownBoundsStallEscapeOscillation reproduces a second,
@@ -5222,120 +5223,120 @@ func TestSwitchBackCooldownBoundsOscillationFrequency(t *testing.T) {
 func TestSwitchBackCooldownBoundsStallEscapeOscillation(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	peerA := newTestConnectionId(1)
-	peerB := newTestConnectionId(2)
-	peerC := newTestConnectionId(3)
+		peerA := newTestConnectionId(1)
+		peerB := newTestConnectionId(2)
+		peerC := newTestConnectionId(3)
 
-	cs.SetLocalTip(tip(5000, 5000, "local"))
-	require.True(t, cs.updatePeerTipObserved(
-		peerA,
-		tip(5001, 5001, "a-0"),
-		tip(5001, 5001, "a-0"),
-		nil,
-	))
-	require.Equal(t, peerA, *cs.GetBestPeer())
-
-	// The applied local tip never advances again: past the stall timeout,
-	// localTipStalledLocked is true on every following evaluation for the
-	// rest of the test.
-	clk.Advance(catchUpPinStallTimeout + time.Second)
-
-	// B edges A by a single block -- well within catchUpPinHeadMargin, so
-	// only the (now-engaged) stall escape can release the pin here; the
-	// longer-chain escape does not apply at this margin. This first switch
-	// must still happen promptly: a genuinely new candidate is never
-	// debounced, so the stall escape's liveness guarantee is unaffected.
-	require.True(t, cs.updatePeerTipObserved(
-		peerB,
-		tip(5002, 5002, "b-0"),
-		tip(5002, 5002, "b-0"),
-		nil,
-	))
-	require.Equal(t, peerB, *cs.GetBestPeer(),
-		"the stall escape must still release the pin for a new candidate")
-
-	// Reproduce the storm: A and B keep leapfrogging by a single block, well
-	// within the margin, driven entirely by the unconditional stall escape.
-	switches := 0
-	for i := range 20 {
-		active := *cs.GetBestPeer()
-		challenger := peerA
-		if active == peerA {
-			challenger = peerB
-		}
-		next := peerBlockNumber(t, cs, active) + 1
-		slot := 10_000 + uint64(i)
-		hash := fmt.Sprintf("stall-burst-%d", i)
+		cs.SetLocalTip(tip(5000, 5000, "local"))
 		require.True(t, cs.updatePeerTipObserved(
-			challenger,
-			tip(next, slot, hash),
-			tip(next, slot, hash),
+			peerA,
+			tip(5001, 5001, "a-0"),
+			tip(5001, 5001, "a-0"),
 			nil,
 		))
-		if *cs.GetBestPeer() == challenger {
-			switches++
+		require.Equal(t, peerA, *cs.GetBestPeer())
+
+		// The applied local tip never advances again: past the stall timeout,
+		// localTipStalledLocked is true on every following evaluation for the
+		// rest of the test.
+		time.Sleep(catchUpPinStallTimeout + time.Second)
+
+		// B edges A by a single block -- well within catchUpPinHeadMargin, so
+		// only the (now-engaged) stall escape can release the pin here; the
+		// longer-chain escape does not apply at this margin. This first switch
+		// must still happen promptly: a genuinely new candidate is never
+		// debounced, so the stall escape's liveness guarantee is unaffected.
+		require.True(t, cs.updatePeerTipObserved(
+			peerB,
+			tip(5002, 5002, "b-0"),
+			tip(5002, 5002, "b-0"),
+			nil,
+		))
+		require.Equal(t, peerB, *cs.GetBestPeer(),
+			"the stall escape must still release the pin for a new candidate")
+
+		// Reproduce the storm: A and B keep leapfrogging by a single block, well
+		// within the margin, driven entirely by the unconditional stall escape.
+		switches := 0
+		for i := range 20 {
+			active := *cs.GetBestPeer()
+			challenger := peerA
+			if active == peerA {
+				challenger = peerB
+			}
+			next := peerBlockNumber(t, cs, active) + 1
+			slot := 10_000 + uint64(i)
+			hash := fmt.Sprintf("stall-burst-%d", i)
+			require.True(t, cs.updatePeerTipObserved(
+				challenger,
+				tip(next, slot, hash),
+				tip(next, slot, hash),
+				nil,
+			))
+			if *cs.GetBestPeer() == challenger {
+				switches++
+			}
 		}
-	}
-	assert.Equal(
-		t,
-		0,
-		switches,
-		"switch-back debounce must suppress every immediate reversal driven by the stall escape",
-	)
+		assert.Equal(
+			t,
+			0,
+			switches,
+			"switch-back debounce must suppress every immediate reversal driven by the stall escape",
+		)
 
-	// A genuinely new peer (never recently active) is still subject to the
-	// GLOBAL discretionary rate limit (switchBackRateLimitedLocked): the
-	// burst loop above never advanced the clock, so the last discretionary
-	// hand-off (the very first A->B switch) is still inside its cooldown
-	// window, and C's arrival must not be exempted from it merely because C
-	// itself was never the specific connection just abandoned. Exempting
-	// "never seen as active" outright is exactly the gap that let a small
-	// rotating set of real peers evade the per-connection debounce forever
-	// (see TestSwitchBackRateLimitBoundsThreeWayRotation). Unambiguously
-	// ahead of BOTH A and B (not merely tied with whichever one the burst
-	// loop last bumped), so selectBestChainLocked's upstream pick cannot land
-	// back on A or B by a map-iteration-order tiebreak among equal-height
-	// peers.
-	next := max(
-		peerBlockNumber(t, cs, peerA),
-		peerBlockNumber(t, cs, peerB),
-	) + 50
-	require.True(t, cs.updatePeerTipObserved(
-		peerC,
-		tip(next, 99_999, "c-0"),
-		tip(next, 99_999, "c-0"),
-		nil,
-	))
-	assert.Equal(t, peerB, *cs.GetBestPeer(),
-		"a new candidate arriving inside the global cooldown window must still be rate-limited")
+		// A genuinely new peer (never recently active) is still subject to the
+		// GLOBAL discretionary rate limit (switchBackRateLimitedLocked): the
+		// burst loop above never advanced the clock, so the last discretionary
+		// hand-off (the very first A->B switch) is still inside its cooldown
+		// window, and C's arrival must not be exempted from it merely because C
+		// itself was never the specific connection just abandoned. Exempting
+		// "never seen as active" outright is exactly the gap that let a small
+		// rotating set of real peers evade the per-connection debounce forever
+		// (see TestSwitchBackRateLimitBoundsThreeWayRotation). Unambiguously
+		// ahead of BOTH A and B (not merely tied with whichever one the burst
+		// loop last bumped), so selectBestChainLocked's upstream pick cannot land
+		// back on A or B by a map-iteration-order tiebreak among equal-height
+		// peers.
+		next := max(
+			peerBlockNumber(t, cs, peerA),
+			peerBlockNumber(t, cs, peerB),
+		) + 50
+		require.True(t, cs.updatePeerTipObserved(
+			peerC,
+			tip(next, 99_999, "c-0"),
+			tip(next, 99_999, "c-0"),
+			nil,
+		))
+		assert.Equal(t, peerB, *cs.GetBestPeer(),
+			"a new candidate arriving inside the global cooldown window must still be rate-limited")
 
-	// Once the global cooldown elapses, the new candidate is adopted.
-	clk.Advance(defaultSwitchBackCooldown)
-	require.True(t, cs.updatePeerTipObserved(
-		peerC,
-		tip(next+1, 100_000, "c-1"),
-		tip(next+1, 100_000, "c-1"),
-		nil,
-	))
-	assert.Equal(t, peerC, *cs.GetBestPeer(),
-		"a genuinely new candidate must still be adopted once the global cooldown elapses")
+		// Once the global cooldown elapses, the new candidate is adopted.
+		time.Sleep(defaultSwitchBackCooldown)
+		require.True(t, cs.updatePeerTipObserved(
+			peerC,
+			tip(next+1, 100_000, "c-1"),
+			tip(next+1, 100_000, "c-1"),
+			nil,
+		))
+		assert.Equal(t, peerC, *cs.GetBestPeer(),
+			"a genuinely new candidate must still be adopted once the global cooldown elapses")
 
-	// The cooldown is a rate limit, not a permanent freeze: once it elapses
-	// again, a connection abandoned earlier is reclaimable too.
-	clk.Advance(defaultSwitchBackCooldown)
-	next = peerBlockNumber(t, cs, peerC) + 1
-	require.True(t, cs.updatePeerTipObserved(
-		peerA,
-		tip(next, 999_999, "a-final"),
-		tip(next, 999_999, "a-final"),
-		nil,
-	))
-	assert.Equal(t, peerA, *cs.GetBestPeer(),
-		"a previously abandoned connection must be reclaimable once the cooldown elapses")
+		// The cooldown is a rate limit, not a permanent freeze: once it elapses
+		// again, a connection abandoned earlier is reclaimable too.
+		time.Sleep(defaultSwitchBackCooldown)
+		next = peerBlockNumber(t, cs, peerC) + 1
+		require.True(t, cs.updatePeerTipObserved(
+			peerA,
+			tip(next, 999_999, "a-final"),
+			tip(next, 999_999, "a-final"),
+			nil,
+		))
+		assert.Equal(t, peerA, *cs.GetBestPeer(),
+			"a previously abandoned connection must be reclaimable once the cooldown elapses")
+	})
 }
 
 // TestSwitchBackCooldownDoesNotBlockGenuinelyNewChallenger asserts that the
@@ -5352,60 +5353,60 @@ func TestSwitchBackCooldownBoundsStallEscapeOscillation(t *testing.T) {
 func TestSwitchBackCooldownDoesNotBlockGenuinelyNewChallenger(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	peerA := newTestConnectionId(1)
-	peerB := newTestConnectionId(2)
-	peerC := newTestConnectionId(3)
+		peerA := newTestConnectionId(1)
+		peerB := newTestConnectionId(2)
+		peerC := newTestConnectionId(3)
 
-	cs.SetLocalTip(tip(5000, 5000, "local"))
-	require.True(t, cs.updatePeerTipObserved(
-		peerA,
-		tip(5001, 5001, "a-0"),
-		tip(5001, 5001, "a-0"),
-		nil,
-	))
-	require.Equal(t, peerA, *cs.GetBestPeer())
+		cs.SetLocalTip(tip(5000, 5000, "local"))
+		require.True(t, cs.updatePeerTipObserved(
+			peerA,
+			tip(5001, 5001, "a-0"),
+			tip(5001, 5001, "a-0"),
+			nil,
+		))
+		require.Equal(t, peerA, *cs.GetBestPeer())
 
-	// B takes over (A is now within its cooldown window).
-	require.True(t, cs.updatePeerTipObserved(
-		peerB,
-		tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
-		tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
-		nil,
-	))
-	require.Equal(t, peerB, *cs.GetBestPeer())
+		// B takes over (A is now within its cooldown window).
+		require.True(t, cs.updatePeerTipObserved(
+			peerB,
+			tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
+			tip(5001+catchUpPinHeadMargin+1, 5010, "b-0"),
+			nil,
+		))
+		require.Equal(t, peerB, *cs.GetBestPeer())
 
-	// C, a peer that has never been active, genuinely outruns B by more than
-	// the margin. The per-connection debounce alone would not block it (C has
-	// no recentlyLeft entry), but the global discretionary rate limit still
-	// applies: the A->B switch just above was itself a discretionary release,
-	// and no time has passed since, so C's arrival mid-cooldown must still be
-	// rate-limited.
-	require.True(t, cs.updatePeerTipObserved(
-		peerC,
-		tip(5001+2*(catchUpPinHeadMargin+1), 5020, "c-0"),
-		tip(5001+2*(catchUpPinHeadMargin+1), 5020, "c-0"),
-		nil,
-	))
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, peerB, *cs.GetBestPeer(),
-		"a new candidate arriving inside the global cooldown window must still be rate-limited")
+		// C, a peer that has never been active, genuinely outruns B by more than
+		// the margin. The per-connection debounce alone would not block it (C has
+		// no recentlyLeft entry), but the global discretionary rate limit still
+		// applies: the A->B switch just above was itself a discretionary release,
+		// and no time has passed since, so C's arrival mid-cooldown must still be
+		// rate-limited.
+		require.True(t, cs.updatePeerTipObserved(
+			peerC,
+			tip(5001+2*(catchUpPinHeadMargin+1), 5020, "c-0"),
+			tip(5001+2*(catchUpPinHeadMargin+1), 5020, "c-0"),
+			nil,
+		))
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, peerB, *cs.GetBestPeer(),
+			"a new candidate arriving inside the global cooldown window must still be rate-limited")
 
-	// Once the global cooldown elapses, C is adopted -- the rate limit delays
-	// a genuinely new candidate, it does not exempt or permanently block it.
-	clk.Advance(defaultSwitchBackCooldown)
-	require.True(t, cs.updatePeerTipObserved(
-		peerC,
-		tip(5001+2*(catchUpPinHeadMargin+1)+1, 5021, "c-1"),
-		tip(5001+2*(catchUpPinHeadMargin+1)+1, 5021, "c-1"),
-		nil,
-	))
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, peerC, *cs.GetBestPeer(),
-		"a genuinely new candidate must still be adopted once the global cooldown elapses")
+		// Once the global cooldown elapses, C is adopted -- the rate limit delays
+		// a genuinely new candidate, it does not exempt or permanently block it.
+		time.Sleep(defaultSwitchBackCooldown)
+		require.True(t, cs.updatePeerTipObserved(
+			peerC,
+			tip(5001+2*(catchUpPinHeadMargin+1)+1, 5021, "c-1"),
+			tip(5001+2*(catchUpPinHeadMargin+1)+1, 5021, "c-1"),
+			nil,
+		))
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, peerC, *cs.GetBestPeer(),
+			"a genuinely new candidate must still be adopted once the global cooldown elapses")
+	})
 }
 
 // TestSwitchBackRateLimitBoundsThreeWayRotation reproduces the live incident
@@ -5437,117 +5438,98 @@ func TestSwitchBackCooldownDoesNotBlockGenuinelyNewChallenger(t *testing.T) {
 func TestSwitchBackRateLimitBoundsThreeWayRotation(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	peers := []ouroboros.ConnectionId{
-		newTestConnectionId(1),
-		newTestConnectionId(2),
-		newTestConnectionId(3),
-	}
+		peers := []ouroboros.ConnectionId{
+			newTestConnectionId(1),
+			newTestConnectionId(2),
+			newTestConnectionId(3),
+		}
 
-	cs.SetLocalTip(tip(5000, 5000, "local"))
-	require.True(t, cs.updatePeerTipObserved(
-		peers[0],
-		tip(5001, 5001, "p0-0"),
-		tip(5001, 5001, "p0-0"),
-		nil,
-	))
-	require.Equal(t, peers[0], *cs.GetBestPeer())
-
-	// Hop spacing is chosen so a specific peer's OWN recurrence interval (two
-	// hops later, in a strict 3-way rotation) exceeds switchBackCooldown --
-	// clearing the per-connection debounce on every single hop -- while
-	// consecutive hops themselves remain well inside the cooldown, exactly
-	// the "bursty relative to a single pair, spaced-out relative to any one
-	// peer" cadence real network jitter produces.
-	hopSpacing := defaultSwitchBackCooldown/2 + 100*time.Millisecond
-	require.Less(
-		t,
-		defaultSwitchBackCooldown,
-		2*hopSpacing,
-		"test setup: a peer's own recurrence interval must clear its per-connection cooldown",
-	)
-
-	const rounds = 30
-	switches := 0
-	var lastSwitchAt time.Time
-	activeIdx := 0
-	block := uint64(5001)
-	for i := range rounds {
-		clk.Advance(hopSpacing)
-		challengerIdx := (activeIdx + 1) % len(peers)
-		block += catchUpPinHeadMargin + 1
-		slot := 10_000 + uint64(i)
-		hash := fmt.Sprintf("rotation-%d", i)
+		cs.SetLocalTip(tip(5000, 5000, "local"))
 		require.True(t, cs.updatePeerTipObserved(
-			peers[challengerIdx],
-			tip(block, slot, hash),
-			tip(block, slot, hash),
+			peers[0],
+			tip(5001, 5001, "p0-0"),
+			tip(5001, 5001, "p0-0"),
 			nil,
 		))
-		if *cs.GetBestPeer() == peers[challengerIdx] {
-			if !lastSwitchAt.IsZero() {
-				assert.GreaterOrEqual(
-					t,
-					clk.now.Sub(lastSwitchAt),
-					defaultSwitchBackCooldown,
-					"two discretionary switches happened less than a cooldown apart at round %d",
-					i,
-				)
+		require.Equal(t, peers[0], *cs.GetBestPeer())
+
+		// Hop spacing is chosen so a specific peer's OWN recurrence interval (two
+		// hops later, in a strict 3-way rotation) exceeds switchBackCooldown --
+		// clearing the per-connection debounce on every single hop -- while
+		// consecutive hops themselves remain well inside the cooldown, exactly
+		// the "bursty relative to a single pair, spaced-out relative to any one
+		// peer" cadence real network jitter produces.
+		hopSpacing := defaultSwitchBackCooldown/2 + 100*time.Millisecond
+		require.Less(
+			t,
+			defaultSwitchBackCooldown,
+			2*hopSpacing,
+			"test setup: a peer's own recurrence interval must clear its per-connection cooldown",
+		)
+
+		const rounds = 30
+		switches := 0
+		var lastSwitchAt time.Time
+		activeIdx := 0
+		block := uint64(5001)
+		for i := range rounds {
+			time.Sleep(hopSpacing)
+			challengerIdx := (activeIdx + 1) % len(peers)
+			block += catchUpPinHeadMargin + 1
+			slot := 10_000 + uint64(i)
+			hash := fmt.Sprintf("rotation-%d", i)
+			require.True(t, cs.updatePeerTipObserved(
+				peers[challengerIdx],
+				tip(block, slot, hash),
+				tip(block, slot, hash),
+				nil,
+			))
+			if *cs.GetBestPeer() == peers[challengerIdx] {
+				if !lastSwitchAt.IsZero() {
+					assert.GreaterOrEqual(
+						t,
+						time.Now().Sub(lastSwitchAt),
+						defaultSwitchBackCooldown,
+						"two discretionary switches happened less than a cooldown apart at round %d",
+						i,
+					)
+				}
+				lastSwitchAt = time.Now()
+				switches++
+				activeIdx = challengerIdx
 			}
-			lastSwitchAt = clk.now
-			switches++
-			activeIdx = challengerIdx
 		}
-	}
 
-	// Without the global rate limit, every one of the 30 hops succeeds (each
-	// challenger clears the per-connection debounce by construction), so the
-	// active connection would never hold still. With it, successive switches
-	// are at least a cooldown apart, so over `rounds*hopSpacing` of simulated
-	// time the count is bounded well below the hop count.
-	maxExpectedSwitches := int(
-		time.Duration(rounds)*hopSpacing/defaultSwitchBackCooldown,
-	) + 1
-	assert.Less(
-		t,
-		switches,
-		rounds,
-		"the global rate limit must reject at least some hops in the rotation",
-	)
-	assert.LessOrEqual(
-		t,
-		switches,
-		maxExpectedSwitches,
-		"switch count must stay within the global cooldown's rate bound",
-	)
-	assert.Greater(
-		t,
-		switches,
-		0,
-		"the rate limit must still allow forward progress, not freeze selection entirely",
-	)
-}
-
-// fakeClock is a deterministic, mutable clock for exercising the progress-aware
-// stall escape without sleeping.
-type fakeClock struct {
-	now time.Time
-}
-
-func (c *fakeClock) Now() time.Time { return c.now }
-
-func (c *fakeClock) Advance(d time.Duration) { c.now = c.now.Add(d) }
-
-// installFakeClock swaps the selector's nowFn for a deterministic clock and
-// seeds the initial time. Must be called before any SetLocalTip that should
-// record progress at a known instant.
-func installFakeClock(cs *ChainSelector, c *fakeClock) {
-	cs.mutex.Lock()
-	cs.nowFn = c.Now
-	cs.mutex.Unlock()
+		// Without the global rate limit, every one of the 30 hops succeeds (each
+		// challenger clears the per-connection debounce by construction), so the
+		// active connection would never hold still. With it, successive switches
+		// are at least a cooldown apart, so over `rounds*hopSpacing` of simulated
+		// time the count is bounded well below the hop count.
+		maxExpectedSwitches := int(
+			time.Duration(rounds)*hopSpacing/defaultSwitchBackCooldown,
+		) + 1
+		assert.Less(
+			t,
+			switches,
+			rounds,
+			"the global rate limit must reject at least some hops in the rotation",
+		)
+		assert.LessOrEqual(
+			t,
+			switches,
+			maxExpectedSwitches,
+			"switch count must stay within the global cooldown's rate bound",
+		)
+		assert.Greater(
+			t,
+			switches,
+			0,
+			"the rate limit must still allow forward progress, not freeze selection entirely",
+		)
+	})
 }
 
 // tip is a small helper to build a chainsync tip.
@@ -5730,48 +5712,48 @@ func TestPinAtMarginBoundary(t *testing.T) {
 func TestPinProgressStallEscape(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
 
-	// Record forward progress at t0. The challenger runs one block ahead of
-	// the incumbent (a head micro-fork within catchUpPinHeadMargin), so it is
-	// the canonically Praos-better chain (higher block number). Only the
-	// anti-flap pin keeps the incumbent active; once the pin releases the
-	// taller challenger is selected.
-	cs.SetLocalTip(tip(5000, 5000, "local"))
-	cs.UpdatePeerTip(incumbent, tip(5001, 5001, "inc-5001"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
+		// Record forward progress at t0. The challenger runs one block ahead of
+		// the incumbent (a head micro-fork within catchUpPinHeadMargin), so it is
+		// the canonically Praos-better chain (higher block number). Only the
+		// anti-flap pin keeps the incumbent active; once the pin releases the
+		// taller challenger is selected.
+		cs.SetLocalTip(tip(5000, 5000, "local"))
+		cs.UpdatePeerTip(incumbent, tip(5001, 5001, "inc-5001"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
 
-	// Challenger one block ahead (head micro-fork): pinned (no progress yet,
-	// but not yet stalled).
-	cs.UpdatePeerTip(challenger, tip(5002, 5002, "chal-5002"), nil)
-	assert.Equal(t, incumbent, *cs.GetBestPeer())
+		// Challenger one block ahead (head micro-fork): pinned (no progress yet,
+		// but not yet stalled).
+		cs.UpdatePeerTip(challenger, tip(5002, 5002, "chal-5002"), nil)
+		assert.Equal(t, incumbent, *cs.GetBestPeer())
 
-	// Repeated same-or-lower local tip updates must NOT reset the stall clock.
-	cs.SetLocalTip(tip(5000, 5000, "local-again"))
-	cs.mutex.RLock()
-	progressAt := cs.localTipProgressAt
-	cs.mutex.RUnlock()
-	assert.Equal(t, clk.now, progressAt,
-		"same-tip SetLocalTip must not reset the stall clock")
+		// Repeated same-or-lower local tip updates must NOT reset the stall clock.
+		cs.SetLocalTip(tip(5000, 5000, "local-again"))
+		cs.mutex.RLock()
+		progressAt := cs.localTipProgressAt
+		cs.mutex.RUnlock()
+		assert.Equal(t, time.Now(), progressAt,
+			"same-tip SetLocalTip must not reset the stall clock")
 
-	// Just under the timeout: still pinned.
-	clk.Advance(catchUpPinStallTimeout - time.Second)
-	cs.UpdatePeerTip(challenger, tip(5002, 5003, "chal-5002b"), nil)
-	assert.Equal(t, incumbent, *cs.GetBestPeer(),
-		"must stay pinned before the stall timeout elapses")
+		// Just under the timeout: still pinned.
+		time.Sleep(catchUpPinStallTimeout - time.Second)
+		cs.UpdatePeerTip(challenger, tip(5002, 5003, "chal-5002b"), nil)
+		assert.Equal(t, incumbent, *cs.GetBestPeer(),
+			"must stay pinned before the stall timeout elapses")
 
-	// Past the timeout: the applied tip has stalled, the pin releases and the
-	// taller challenger is selected.
-	clk.Advance(2 * time.Second)
-	cs.UpdatePeerTip(challenger, tip(5003, 5004, "chal-5003"), nil)
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, challenger, *cs.GetBestPeer(),
-		"stall escape must release the pin after the timeout")
+		// Past the timeout: the applied tip has stalled, the pin releases and the
+		// taller challenger is selected.
+		time.Sleep(2 * time.Second)
+		cs.UpdatePeerTip(challenger, tip(5003, 5004, "chal-5003"), nil)
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, challenger, *cs.GetBestPeer(),
+			"stall escape must release the pin after the timeout")
+	})
 }
 
 // TestPinStallClockResetsOnForwardProgress asserts that forward progress
@@ -5780,31 +5762,31 @@ func TestPinProgressStallEscape(t *testing.T) {
 func TestPinStallClockResetsOnForwardProgress(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
 
-	cs.SetLocalTip(tip(5000, 5000, "local"))
-	cs.UpdatePeerTip(incumbent, tip(5001, 5001, "inc"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-	// Challenger one block ahead (head micro-fork) so the pin is what holds
-	// the incumbent (selectBestChain prefers the taller challenger).
-	cs.UpdatePeerTip(challenger, tip(5002, 5002, "chal"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
+		cs.SetLocalTip(tip(5000, 5000, "local"))
+		cs.UpdatePeerTip(incumbent, tip(5001, 5001, "inc"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+		// Challenger one block ahead (head micro-fork) so the pin is what holds
+		// the incumbent (selectBestChain prefers the taller challenger).
+		cs.UpdatePeerTip(challenger, tip(5002, 5002, "chal"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
 
-	// Advance almost to the timeout, then apply a new block (forward progress).
-	clk.Advance(catchUpPinStallTimeout - time.Second)
-	cs.SetLocalTip(tip(5001, 5005, "local-advance"))
+		// Advance almost to the timeout, then apply a new block (forward progress).
+		time.Sleep(catchUpPinStallTimeout - time.Second)
+		cs.SetLocalTip(tip(5001, 5005, "local-advance"))
 
-	// Advance another near-timeout window. Because progress re-armed the
-	// clock, the incumbent is still pinned.
-	clk.Advance(catchUpPinStallTimeout - time.Second)
-	cs.UpdatePeerTip(challenger, tip(5002, 5006, "chal-b"), nil)
-	assert.Equal(t, incumbent, *cs.GetBestPeer(),
-		"forward progress must re-arm the stall clock and keep the pin")
+		// Advance another near-timeout window. Because progress re-armed the
+		// clock, the incumbent is still pinned.
+		time.Sleep(catchUpPinStallTimeout - time.Second)
+		cs.UpdatePeerTip(challenger, tip(5002, 5006, "chal-b"), nil)
+		assert.Equal(t, incumbent, *cs.GetBestPeer(),
+			"forward progress must re-arm the stall clock and keep the pin")
+	})
 }
 
 // TestPinStallClockResetsOnPostRollbackProgress asserts that progress tracking
@@ -5814,39 +5796,40 @@ func TestPinStallClockResetsOnForwardProgress(t *testing.T) {
 func TestPinStallClockResetsOnPostRollbackProgress(t *testing.T) {
 	t.Parallel()
 
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	cs := NewChainSelector(ChainSelectorConfig{})
-	installFakeClock(cs, clk)
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{})
 
-	incumbent := newTestConnectionId(1)
-	challenger := newTestConnectionId(2)
+		incumbent := newTestConnectionId(1)
+		challenger := newTestConnectionId(2)
 
-	cs.SetLocalTip(tip(1000, 1000, "local"))
-	cs.UpdatePeerTip(incumbent, tip(1001, 1001, "inc"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
-	cs.UpdatePeerTip(challenger, tip(1002, 1002, "chal"), nil)
-	require.Equal(t, incumbent, *cs.GetBestPeer())
+		initialProgressAt := time.Now()
+		cs.SetLocalTip(tip(1000, 1000, "local"))
+		cs.UpdatePeerTip(incumbent, tip(1001, 1001, "inc"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
+		cs.UpdatePeerTip(challenger, tip(1002, 1002, "chal"), nil)
+		require.Equal(t, incumbent, *cs.GetBestPeer())
 
-	clk.Advance(catchUpPinStallTimeout - time.Second)
-	cs.SetLocalTip(tip(990, 1003, "local-rollback"))
-	cs.mutex.RLock()
-	rollbackProgressAt := cs.localTipProgressAt
-	cs.mutex.RUnlock()
-	assert.Equal(t, time.Unix(1_700_000_000, 0), rollbackProgressAt,
-		"rollback must not reset the stall clock")
+		time.Sleep(catchUpPinStallTimeout - time.Second)
+		cs.SetLocalTip(tip(990, 1003, "local-rollback"))
+		cs.mutex.RLock()
+		rollbackProgressAt := cs.localTipProgressAt
+		cs.mutex.RUnlock()
+		assert.Equal(t, initialProgressAt, rollbackProgressAt,
+			"rollback must not reset the stall clock")
 
-	cs.SetLocalTip(tip(991, 1004, "local-reapply"))
-	cs.mutex.RLock()
-	reapplyProgressAt := cs.localTipProgressAt
-	cs.mutex.RUnlock()
-	assert.Equal(t, clk.now, reapplyProgressAt,
-		"post-rollback forward progress must reset the stall clock")
+		cs.SetLocalTip(tip(991, 1004, "local-reapply"))
+		cs.mutex.RLock()
+		reapplyProgressAt := cs.localTipProgressAt
+		cs.mutex.RUnlock()
+		assert.Equal(t, time.Now(), reapplyProgressAt,
+			"post-rollback forward progress must reset the stall clock")
 
-	clk.Advance(2 * time.Second)
-	cs.UpdatePeerTip(challenger, tip(1002, 1005, "chal-b"), nil)
-	require.NotNil(t, cs.GetBestPeer())
-	assert.Equal(t, incumbent, *cs.GetBestPeer(),
-		"post-rollback forward progress must keep the pin while moving again")
+		time.Sleep(2 * time.Second)
+		cs.UpdatePeerTip(challenger, tip(1002, 1005, "chal-b"), nil)
+		require.NotNil(t, cs.GetBestPeer())
+		assert.Equal(t, incumbent, *cs.GetBestPeer(),
+			"post-rollback forward progress must keep the pin while moving again")
+	})
 }
 
 // TestPinReleasesWhenIncumbentNoLongerSelectable asserts that an ineligible
@@ -6220,86 +6203,74 @@ func TestLoneFarFrontierRunRestartsAfterBrokenReconnect(t *testing.T) {
 func TestLoneFarFrontierRunExpiresAfterDisconnect(t *testing.T) {
 	t.Parallel()
 
-	c := loneFarChain{localBlock: 1_000, k: 8}
-	identities := map[int]string{10_002: "relay-a", 10_003: "relay-a"}
-	peerIdentity := func(conn ouroboros.ConnectionId) string {
-		remote, ok := conn.RemoteAddr.(*net.TCPAddr)
-		if !ok {
-			return ""
+	synctest.Test(t, func(t *testing.T) {
+		c := loneFarChain{localBlock: 1_000, k: 8}
+		identities := map[int]string{10_002: "relay-a", 10_003: "relay-a"}
+		peerIdentity := func(conn ouroboros.ConnectionId) string {
+			remote, ok := conn.RemoteAddr.(*net.TCPAddr)
+			if !ok {
+				return ""
+			}
+			return identities[remote.Port]
 		}
-		return identities[remote.Port]
-	}
-	cs := c.newGenesisSelector(t, peerIdentity, time.Second)
-	now := time.Now()
-	cs.nowFn = func() time.Time { return now }
-	cs.mutex.Lock()
-	for _, peerTip := range cs.peerTips {
-		peerTip.nowFn = cs.nowFn
-		peerTip.LastUpdated = now
-	}
-	cs.mutex.Unlock()
-	first := c.first()
-	firstConn := newTestConnectionId(2)
-	for i := range 4 {
-		require.Equal(
-			t, PeerTipUpdatePending,
-			c.prepareGenesis(cs, firstConn, uint64(i+1), first+uint64(i)),
-		)
-	}
-	cs.RemovePeer(firstConn)
-	now = now.Add(3 * time.Second)
+		cs := c.newGenesisSelector(t, peerIdentity, time.Second)
+		first := c.first()
+		firstConn := newTestConnectionId(2)
+		for i := range 4 {
+			require.Equal(
+				t, PeerTipUpdatePending,
+				c.prepareGenesis(cs, firstConn, uint64(i+1), first+uint64(i)),
+			)
+		}
+		cs.RemovePeer(firstConn)
+		time.Sleep(3 * time.Second)
 
-	secondConn := newTestConnectionId(3)
-	for i := uint64(4); i < 9; i++ {
-		require.Equal(
-			t, PeerTipUpdatePending,
-			c.prepareGenesis(cs, secondConn, i-3, first+i),
-			"an expired identity run must not authorize the frontier")
-	}
+		secondConn := newTestConnectionId(3)
+		for i := uint64(4); i < 9; i++ {
+			require.Equal(
+				t, PeerTipUpdatePending,
+				c.prepareGenesis(cs, secondConn, i-3, first+i),
+				"an expired identity run must not authorize the frontier")
+		}
+	})
 }
 
 func TestRepeatedFarFrontierHeaderDoesNotExtendReconnectWindow(t *testing.T) {
 	t.Parallel()
 
-	c := loneFarChain{localBlock: 1_000, k: 8}
-	identities := map[int]string{10_002: "relay-a", 10_003: "relay-a"}
-	peerIdentity := func(conn ouroboros.ConnectionId) string {
-		remote, ok := conn.RemoteAddr.(*net.TCPAddr)
-		if !ok {
-			return ""
+	synctest.Test(t, func(t *testing.T) {
+		c := loneFarChain{localBlock: 1_000, k: 8}
+		identities := map[int]string{10_002: "relay-a", 10_003: "relay-a"}
+		peerIdentity := func(conn ouroboros.ConnectionId) string {
+			remote, ok := conn.RemoteAddr.(*net.TCPAddr)
+			if !ok {
+				return ""
+			}
+			return identities[remote.Port]
 		}
-		return identities[remote.Port]
-	}
-	cs := c.newGenesisSelector(t, peerIdentity, time.Second)
-	now := time.Unix(1_700_000_000, 0)
-	cs.nowFn = func() time.Time { return now }
-	cs.mutex.Lock()
-	for _, peerTip := range cs.peerTips {
-		peerTip.nowFn = cs.nowFn
-		peerTip.LastUpdated = now
-	}
-	cs.mutex.Unlock()
-	first := c.first()
-	firstConn := newTestConnectionId(2)
-	for i := range 4 {
-		require.Equal(
-			t, PeerTipUpdatePending,
-			c.prepareGenesis(cs, firstConn, uint64(i+1), first+uint64(i)),
-		)
-	}
-	now = now.Add(time.Second)
-	require.Equal(t, PeerTipUpdatePending,
-		c.prepareGenesis(cs, firstConn, 5, first+3))
-	cs.RemovePeer(firstConn)
-	now = now.Add(1100 * time.Millisecond)
+		cs := c.newGenesisSelector(t, peerIdentity, time.Second)
+		first := c.first()
+		firstConn := newTestConnectionId(2)
+		for i := range 4 {
+			require.Equal(
+				t, PeerTipUpdatePending,
+				c.prepareGenesis(cs, firstConn, uint64(i+1), first+uint64(i)),
+			)
+		}
+		time.Sleep(time.Second)
+		require.Equal(t, PeerTipUpdatePending,
+			c.prepareGenesis(cs, firstConn, 5, first+3))
+		cs.RemovePeer(firstConn)
+		time.Sleep(1100 * time.Millisecond)
 
-	secondConn := newTestConnectionId(3)
-	for i := uint64(4); i < 9; i++ {
-		require.Equal(
-			t, PeerTipUpdatePending,
-			c.prepareGenesis(cs, secondConn, i-3, first+i),
-			"repeating the old point must not extend the expired run")
-	}
+		secondConn := newTestConnectionId(3)
+		for i := uint64(4); i < 9; i++ {
+			require.Equal(
+				t, PeerTipUpdatePending,
+				c.prepareGenesis(cs, secondConn, i-3, first+i),
+				"repeating the old point must not extend the expired run")
+		}
+	})
 }
 
 func TestStagedLoneFarFrontierIsCommittedAfterKConnectedHeaders(t *testing.T) {
@@ -7187,47 +7158,48 @@ func TestChainSelectorRemoveBestPeerReportsRollbackPoint(t *testing.T) {
 
 func TestChainSelectorStaleBestPeerReportsRollbackPoint(t *testing.T) {
 	t.Parallel()
-	eventBus := event.NewEventBus(nil, nil)
-	t.Cleanup(eventBus.Stop)
-	cs := NewChainSelector(ChainSelectorConfig{
-		EventBus:          eventBus,
-		SecurityParam:     10,
-		StaleTipThreshold: 50 * time.Millisecond,
+
+	synctest.Test(t, func(t *testing.T) {
+		eventBus := event.NewEventBus(nil, nil)
+		t.Cleanup(eventBus.Close)
+		cs := NewChainSelector(ChainSelectorConfig{
+			EventBus:          eventBus,
+			SecurityParam:     10,
+			StaleTipThreshold: 50 * time.Millisecond,
+		})
+		_, evtCh := eventBus.Subscribe(ChainSwitchEventType)
+
+		connA := newTestConnectionId(1)
+		connB := newTestConnectionId(2)
+		for _, tip := range []ochainsync.Tip{
+			forkTipAt(1, "c1"), forkTipAt(2, "c2"), forkTipAt(3, "a3"),
+			forkTipAt(4, "a4"),
+		} {
+			cs.UpdatePeerTip(connA, tip, nil)
+		}
+		bTips := []ochainsync.Tip{
+			forkTipAt(1, "c1"), forkTipAt(2, "c2"), forkTipAt(3, "b3"),
+		}
+		for _, tip := range bTips {
+			cs.UpdatePeerTip(connB, tip, nil)
+		}
+		cs.EvaluateAndSwitch()
+		drainChainSwitchesUntilBest(t, evtCh, connA)
+
+		advancePastStale(t, cs, connA, 100*time.Millisecond)
+		cs.UpdatePeerTip(connB, bTips[len(bTips)-1], nil)
+		cs.cleanupStalePeers()
+
+		evt := testutil.RequireReceive(
+			t, evtCh, 5*time.Second, "stale cleanup switch event",
+		)
+		switchEvt, ok := evt.Data.(ChainSwitchEvent)
+		require.True(t, ok, "expected ChainSwitchEvent")
+		require.Equal(t, connB, switchEvt.NewConnectionId)
+		require.NotNil(t, switchEvt.RollbackPoint, "rollback point missing")
+		assert.Equal(t, uint64(2), switchEvt.RollbackPoint.Slot)
+		assert.Equal(t, []byte("c2"), switchEvt.RollbackPoint.Hash)
 	})
-	clk := &fakeClock{now: time.Unix(1_700_000_000, 0)}
-	installFakeClock(cs, clk)
-	_, evtCh := eventBus.Subscribe(ChainSwitchEventType)
-
-	connA := newTestConnectionId(1)
-	connB := newTestConnectionId(2)
-	for _, tip := range []ochainsync.Tip{
-		forkTipAt(1, "c1"), forkTipAt(2, "c2"), forkTipAt(3, "a3"),
-		forkTipAt(4, "a4"),
-	} {
-		cs.UpdatePeerTip(connA, tip, nil)
-	}
-	bTips := []ochainsync.Tip{
-		forkTipAt(1, "c1"), forkTipAt(2, "c2"), forkTipAt(3, "b3"),
-	}
-	for _, tip := range bTips {
-		cs.UpdatePeerTip(connB, tip, nil)
-	}
-	cs.EvaluateAndSwitch()
-	drainChainSwitchesUntilBest(t, evtCh, connA)
-
-	advancePastStale(t, cs, clk, connA, 100*time.Millisecond)
-	cs.UpdatePeerTip(connB, bTips[len(bTips)-1], nil)
-	cs.cleanupStalePeers()
-
-	evt := testutil.RequireReceive(
-		t, evtCh, 5*time.Second, "stale cleanup switch event",
-	)
-	switchEvt, ok := evt.Data.(ChainSwitchEvent)
-	require.True(t, ok, "expected ChainSwitchEvent")
-	require.Equal(t, connB, switchEvt.NewConnectionId)
-	require.NotNil(t, switchEvt.RollbackPoint, "rollback point missing")
-	assert.Equal(t, uint64(2), switchEvt.RollbackPoint.Slot)
-	assert.Equal(t, []byte("c2"), switchEvt.RollbackPoint.Hash)
 }
 
 func TestUpdatePeerTipReportsObservedFrontierRejection(t *testing.T) {

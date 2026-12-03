@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -530,12 +529,6 @@ var transactionWitnessTables = []string{
 	"witness_scripts",
 	"redeemer",
 	"plutus_data",
-}
-
-// TransactionWitnessTables lists the tables TransactionWitnessCleanupSQL is
-// issued against, in the order storeTransactionWitnesses clears them.
-func TransactionWitnessTables() []string {
-	return slices.Clone(transactionWitnessTables)
 }
 
 // TransactionWitnessCleanupSQL is the idempotency delete
