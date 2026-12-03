@@ -285,6 +285,7 @@ type IOProfileResolution struct {
 	Name               string                           `json:"name"`
 	Family             string                           `json:"family"`
 	Scenario           string                           `json:"scenario"`
+	EnableP2P          bool                             `json:"enable_p2p"`
 	PopulationIdentity string                           `json:"population_identity"`
 	MeasurementNS      int64                            `json:"measurement_ns"`
 	Genesis            IOProfileGenesis                 `json:"genesis"`
@@ -440,6 +441,9 @@ type ioResolvedProfile struct {
 		ShutdownOnBlockSynced *json.Number `json:"shutdown_on_block_synced"`
 		SnapshotInterval      *json.Number `json:"snapshot_interval_override"`
 		SnapshotOffset        *json.Number `json:"slot_offset_override"`
+		Verbatim              struct {
+			EnableP2P *bool `json:"EnableP2P"`
+		} `json:"verbatim"`
 	} `json:"node"`
 	Derived struct {
 		StakeDelegators   json.Number  `json:"delegators_effective"`
@@ -488,6 +492,17 @@ func (p IOProfileResolution) validateResolved(
 	if resolved.Scenario != p.Scenario {
 		return errors.New(
 			"declared IO scenario differs from the resolved profile",
+		)
+	}
+	if resolved.Node.Verbatim.EnableP2P == nil {
+		return errors.New("resolved IO profile EnableP2P is missing")
+	}
+	if !*resolved.Node.Verbatim.EnableP2P {
+		return errors.New("resolved IO profile EnableP2P must be true")
+	}
+	if p.EnableP2P != *resolved.Node.Verbatim.EnableP2P {
+		return errors.New(
+			"declared IO EnableP2P differs from the resolved profile",
 		)
 	}
 	wantGenesis, err := resolved.genesisGeometry()

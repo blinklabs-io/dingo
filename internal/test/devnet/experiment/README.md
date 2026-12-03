@@ -96,7 +96,9 @@ resolved profile, genesis, protocol-parameter, topology, dataset, generator,
 filter, snapshot-policy and node-configuration input is either a checksummed
 process input or has an explicit non-applicability reason. Effective
 transaction-submission startup, storage backend, runtime options, tracing mode
-and snapshot policy are declared for every eligible measured node. A profile
+and snapshot policy are declared for every eligible measured node. The pinned
+profile's `node.verbatim.EnableP2P` must be present and true, and its declared
+value is bound to the checksummed resolved-profile artifact. A profile
 identity with missing inputs, changed bytes, settings for an unmeasured node or
 a duration different from the measurement window is rejected before process
 launch.
@@ -136,6 +138,9 @@ genesis command; and uses the resolved future offset, generator duration and
 initial cooldown. It also binds the resolved transaction count, offered rate,
 input/output counts, fee and padding together with the pinned service's minimum
 UTxO and generator TTL. Duplicate live-plan values must agree with the profile.
+Both generated Dingo and reference node configurations use the bound
+`EnableP2P` value and verify that field before their bytes become process
+inputs.
 Profiles that select a Plutus workload are rejected because the live value
 generator does not compile their script, redeemer, collateral and execution
 budget path.

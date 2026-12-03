@@ -69,7 +69,8 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		},
 		"node":{
 			"shutdown_on_slot_synced":60,
-			"shutdown_on_block_synced":null
+			"shutdown_on_block_synced":null,
+			"verbatim":{"EnableP2P":true}
 		}
 	}`), 0o600))
 	digest, err := FileSHA256(path)
@@ -90,6 +91,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		Name:               "fast-solo",
 		Family:             "profilesEmpty",
 		Scenario:           "fixed-loaded",
+		EnableP2P:          true,
 		PopulationIdentity: IOProfilePopulationDefined,
 		MeasurementNS:      60_000_000_000,
 		Genesis: IOProfileGenesis{
@@ -141,6 +143,74 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			},
 		},
 	}, map[string]string{path: digest}
+}
+
+func TestIOProfileResolutionRequiresResolvedP2P(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		mutate    func(map[string]any)
+		wantError string
+	}{
+		"missing": {
+			mutate: func(document map[string]any) {
+				delete(document["node"].(map[string]any), "verbatim")
+			},
+			wantError: "resolved IO profile EnableP2P is missing",
+		},
+		"false": {
+			mutate: func(document map[string]any) {
+				document["node"].(map[string]any)["verbatim"] = map[string]any{
+					"EnableP2P": false,
+				}
+			},
+			wantError: "resolved IO profile EnableP2P must be true",
+		},
+		"malformed": {
+			mutate: func(document map[string]any) {
+				document["node"].(map[string]any)["verbatim"] = map[string]any{
+					"EnableP2P": "true",
+				}
+			},
+			wantError: "decoding resolved IO profile",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			path := profile.Inputs["resolved-profile"].Path
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			test.mutate(document)
+			raw, err = json.Marshal(document)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, raw, 0o600))
+			digest, err := FileSHA256(path)
+			require.NoError(t, err)
+			declared[path] = digest
+			for key, input := range profile.Inputs {
+				if input.Path == path {
+					input.SHA256 = digest
+					profile.Inputs[key] = input
+				}
+			}
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), test.wantError)
+		})
+	}
+
+	profile, declared := ioProfileFixture(t)
+	profile.EnableP2P = false
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "declared IO EnableP2P differs from the resolved profile")
 }
 
 func TestIOProfileResolutionPinsResolvedScenario(t *testing.T) {

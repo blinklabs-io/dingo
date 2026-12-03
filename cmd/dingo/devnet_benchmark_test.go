@@ -45,6 +45,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -813,44 +814,23 @@ func prepareLiveDevnet(
 		}
 		return os.WriteFile(path, append(raw, '\n'), 0o600)
 	}
+	enableP2P := true
+	if p.IOProfile != nil {
+		enableP2P = p.IOProfile.EnableP2P
+	}
 	for _, implementation := range []string{"dingo", "reference"} {
 		if nodes.countImplementation(implementation) == 0 {
 			continue
 		}
-		var base map[string]any
-		if err = json.Unmarshal(configRaw, &base); err != nil {
-			return trial, err
-		}
-		mode := "PraosMode"
-		if implementation == "dingo" && p.Producer == "reference" {
-			mode = "GenesisMode"
-		}
-		base["ConsensusMode"] = mode
-		if implementation == "reference" {
-			base["TxSubmissionInitDelay"] = 0
-			base["TxSubmissionLogicVersion"] = "TxSubmissionLogicV1"
-		}
-		base["EnableP2P"] = true
-		base["PeerSharing"] = false
-		base["UseTraceDispatcher"] = true
-		base["TraceOptions"] = map[string]any{
-			"": map[string]any{
-				"backends": []string{"Stdout MachineFormat"},
-				"detail":   "DDetailed",
-				"severity": "Info",
-			},
-		}
-		traceOptions := base["TraceOptions"].(map[string]any)
-		for _, namespace := range []string{
-			"Forge.Loop.BlockContext", "Forge.Loop.LedgerState", "Forge.Loop.LedgerView",
-			"Forge.Loop.ForgeTickedLedgerState", "Forge.Loop.ForgingMempoolSnapshot",
-			"TxSubmission.TxInbound", "ChainSync.ServerHeader.Update",
-		} {
-			traceOptions[namespace] = map[string]any{"severity": "Debug"}
-		}
-		base["LedgerDB"] = map[string]any{"Backend": "V2InMemory"}
-		if implementation == "reference" && referenceSnapshots != nil {
-			base["LedgerDB"].(map[string]any)["Snapshots"] = referenceSnapshots
+		base, configErr := liveNodeConfiguration(
+			configRaw,
+			implementation,
+			p.Producer,
+			referenceSnapshots,
+			enableP2P,
+		)
+		if configErr != nil {
+			return trial, configErr
 		}
 		configPath := filepath.Join(cardanoDir, implementation+"-config.json")
 		if err = writeJSON(configPath, base); err != nil {
@@ -1193,6 +1173,82 @@ func prepareLiveDevnet(
 		return trial, err
 	}
 	return trial, nil
+}
+
+func liveNodeConfiguration(
+	configRaw []byte,
+	implementation string,
+	producer string,
+	referenceSnapshots map[string]any,
+	enableP2P bool,
+) (map[string]any, error) {
+	var result map[string]any
+	if err := json.Unmarshal(configRaw, &result); err != nil {
+		return nil, err
+	}
+	mode := "PraosMode"
+	if implementation == "dingo" && producer == "reference" {
+		mode = "GenesisMode"
+	}
+	result["ConsensusMode"] = mode
+	if implementation == "reference" {
+		result["TxSubmissionInitDelay"] = 0
+		result["TxSubmissionLogicVersion"] = "TxSubmissionLogicV1"
+	}
+	result["EnableP2P"] = enableP2P
+	result["PeerSharing"] = false
+	result["UseTraceDispatcher"] = true
+	result["TraceOptions"] = map[string]any{
+		"": map[string]any{
+			"backends": []string{"Stdout MachineFormat"},
+			"detail":   "DDetailed",
+			"severity": "Info",
+		},
+	}
+	traceOptions := result["TraceOptions"].(map[string]any)
+	for _, namespace := range []string{
+		"Forge.Loop.BlockContext", "Forge.Loop.LedgerState", "Forge.Loop.LedgerView",
+		"Forge.Loop.ForgeTickedLedgerState", "Forge.Loop.ForgingMempoolSnapshot",
+		"TxSubmission.TxInbound", "ChainSync.ServerHeader.Update",
+	} {
+		traceOptions[namespace] = map[string]any{"severity": "Debug"}
+	}
+	result["LedgerDB"] = map[string]any{"Backend": "V2InMemory"}
+	if implementation == "reference" && referenceSnapshots != nil {
+		result["LedgerDB"].(map[string]any)["Snapshots"] = referenceSnapshots
+	}
+	configured, ok := result["EnableP2P"].(bool)
+	if !ok || configured != enableP2P {
+		return nil, errors.New(
+			"generated node configuration differs on EnableP2P",
+		)
+	}
+	return result, nil
+}
+
+func TestLiveNodeConfigurationsBindEnableP2P(t *testing.T) {
+	t.Parallel()
+	configRaw, err := cardano.EmbeddedConfigFS.ReadFile("devnet/config.json")
+	require.NoError(t, err)
+	for _, implementation := range []string{"dingo", "reference"} {
+		for _, enableP2P := range []bool{true, false} {
+			t.Run(
+				fmt.Sprintf("%s/%t", implementation, enableP2P),
+				func(t *testing.T) {
+					t.Parallel()
+					config, configErr := liveNodeConfiguration(
+						configRaw,
+						implementation,
+						"dingo",
+						nil,
+						enableP2P,
+					)
+					require.NoError(t, configErr)
+					require.Equal(t, enableP2P, config["EnableP2P"])
+				},
+			)
+		}
+	}
 }
 
 func liveGeneratorScript(
