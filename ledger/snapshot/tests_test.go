@@ -1646,8 +1646,8 @@ func TestDijkstraBoundarySnapshotIncludesEnactmentCredits(t *testing.T) {
 }
 
 // TestValidationBoundarySPOStakeRowsLeavesNoManagerState pins that the
-// validation read returns the rows CurrentBoundarySPOStakeRows would, and
-// leaves the pending boundary and the configuration lock untouched, which a
+// validation read reconstructs the distribution from its transaction, and
+// neither stashes a pending boundary nor locks the configuration, which a
 // rolled-back fork validation must not disturb.
 func TestValidationBoundarySPOStakeRowsLeavesNoManagerState(t *testing.T) {
 	t.Parallel()
@@ -1687,4 +1687,74 @@ func TestValidationBoundarySPOStakeRowsLeavesNoManagerState(t *testing.T) {
 		"the validation read must not stash a pending boundary")
 	require.False(t, mgr.configurationLocked,
 		"the validation read must not lock the configuration")
+}
+
+// TestValidationBoundarySPOStakeRowsIgnoresPendingBoundary pins that the
+// validation read neither reads nor replaces a pending boundary stashed for
+// the same boundary and transaction: it returns the stake reconstructed from
+// the transaction rather than the stash, and leaves the stash as it was for
+// the rollover that persists it.
+func TestValidationBoundarySPOStakeRowsIgnoresPendingBoundary(t *testing.T) {
+	t.Parallel()
+
+	db := setupTestDB(t)
+	seedEpochs(t, db, []models.Epoch{
+		{EpochId: 0, StartSlot: 0, LengthInSlots: 432000},
+	})
+	poolHash := []byte("gbvalpending_pool_1234567890")
+	seedPoolAndDelegations(t, db, poolHash, []markerDelegation{
+		{
+			stakingKey:  bytes.Repeat([]byte{0xf3}, 28),
+			utxoAmounts: []types.Uint64{75_000_000},
+		},
+	}, 500)
+
+	mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
+	evt := event.EpochTransitionEvent{
+		PreviousEpoch:   0,
+		NewEpoch:        1,
+		BoundarySlot:    432000,
+		EpochNonce:      []byte{0x01, 0x02},
+		ProtocolVersion: 8,
+		SnapshotSlot:    431999,
+	}
+
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(
+		t,
+		mgr.ComputeEpochBoundarySnapshot(context.Background(), txn, evt),
+	)
+	// A sentinel stake distinct from the seeded one exposes a read of the
+	// stash in place of the reconstruction.
+	const sentinelStake = uint64(999_000_111)
+	mgr.mu.Lock()
+	pending := mgr.pendingBoundary
+	require.NotNil(t, pending, "stash must exist after Compute")
+	for k := range pending.distribution.PoolStakes {
+		pending.distribution.PoolStakes[k] = sentinelStake
+	}
+	pending.distribution.TotalStake = sentinelStake
+	stashed := pending.distribution
+	mgr.mu.Unlock()
+
+	rows, err := mgr.ValidationBoundarySPOStakeRows(
+		context.Background(), txn, evt, eras.ShelleyEraDesc.Id,
+	)
+	require.NoError(t, err)
+	require.NoError(t, txn.Commit())
+
+	require.Len(t, rows, 1)
+	require.Equal(t, uint64(75_000_000), uint64(rows[0].TotalStake),
+		"the validation read must reconstruct, not read the stash")
+	mgr.mu.RLock()
+	defer mgr.mu.RUnlock()
+	require.Same(t, pending, mgr.pendingBoundary,
+		"the validation read must not replace the pending boundary")
+	require.Same(t, stashed, mgr.pendingBoundary.distribution,
+		"the validation read must not replace the stashed distribution")
+	require.False(t, mgr.pendingBoundary.incomingEraApplied,
+		"the validation read must not mark the stash as reconstructed")
+	for _, stake := range mgr.pendingBoundary.distribution.PoolStakes {
+		require.Equal(t, sentinelStake, stake)
+	}
 }

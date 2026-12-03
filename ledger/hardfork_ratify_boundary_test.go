@@ -403,8 +403,9 @@ func TestHardForkInitiation_NeverRatifiesWithoutCurrentBoundaryHook(
 }
 
 // validationRolloverRatifiedEpoch runs a validation-only rollover over the
-// live-stake fixture with ctx, and returns the fixture proposal's ratified
-// epoch as the rollover's transaction saw it before rolling back.
+// live-stake fixture with ctx, checks it staged no governance boundary
+// snapshot, and returns the fixture proposal's ratified epoch as the
+// rollover's transaction saw it before rolling back.
 func validationRolloverRatifiedEpoch(
 	t *testing.T,
 	ctx context.Context,
@@ -440,6 +441,14 @@ func validationRolloverRatifiedEpoch(
 			require.NoError(t, err)
 			require.NotNil(t, inTxn)
 			ratified = inTxn.RatifiedEpoch
+			f.ls.utxoSetMu.Lock()
+			staged := f.ls.utxoSetBatches[dbadapter.Txn(txn)]
+			f.ls.utxoSetMu.Unlock()
+			require.NotNil(t, staged,
+				"the rollover must stage its writes on the transaction")
+			assert.Empty(t, staged.governanceBoundaries,
+				"a validation rollover must not stage a governance "+
+					"boundary snapshot")
 			return errRollback
 		},
 	)
