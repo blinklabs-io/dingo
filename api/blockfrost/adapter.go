@@ -4616,19 +4616,32 @@ func (a *NodeAdapter) TransactionUTXOs(
 			Collateral:          isCollateralReturn,
 		})
 	}
+	// db-sync records a collateral return of a valid transaction too, and
+	// Blockfrost lists it after the regular outputs. The ledger never makes
+	// it spendable, so no output row holds it; read it from the body.
+	if !isCollateralReturn {
+		if output := decodedTx.CollateralReturn(); output != nil {
+			info, err := collateralReturnOutputInfo(
+				output,
+				uint32(len(decodedOutputs)), // #nosec G115 -- bounded by the transaction size
+			)
+			if err != nil {
+				return TransactionUTXOsInfo{}, fmt.Errorf(
+					"collateral return of %x: %w",
+					hash,
+					err,
+				)
+			}
+			outputs = append(outputs, info)
+		}
+	}
 
-	txInputs := slices.Clone(tx.Inputs)
-	slices.SortFunc(txInputs, compareUtxoRefs)
-	txCollateral := slices.Clone(tx.Collateral)
-	slices.SortFunc(txCollateral, compareUtxoRefs)
-	txReferenceInputs := slices.Clone(tx.ReferenceInputs)
-	slices.SortFunc(txReferenceInputs, compareUtxoRefs)
-
-	inputCbor, err := a.transactionInputCbor(
-		txInputs,
-		txCollateral,
-		txReferenceInputs,
-	)
+	ordered := transactionUTXOInputs(tx)
+	inputUtxos := make([]models.Utxo, 0, len(ordered))
+	for _, item := range ordered {
+		inputUtxos = append(inputUtxos, item.utxo)
+	}
+	inputCbor, err := a.transactionInputCbor(inputUtxos)
 	if err != nil {
 		return TransactionUTXOsInfo{}, fmt.Errorf(
 			"resolve transaction input CBOR for %x: %w",
@@ -4637,47 +4650,9 @@ func (a *NodeAdapter) TransactionUTXOs(
 		)
 	}
 
-	inputs := make(
-		[]TransactionInputInfo,
-		0,
-		len(txInputs)+len(txCollateral)+len(txReferenceInputs),
-	)
-	for _, input := range txInputs {
-		ref, err := utxoRef(input)
-		if err != nil {
-			return TransactionUTXOsInfo{}, err
-		}
-		input.Cbor = inputCbor[ref]
-		info, err := a.transactionInputInfoFromUtxo(input, false, nil)
-		if err != nil {
-			return TransactionUTXOsInfo{}, fmt.Errorf(
-				"resolve input address for %x:%d: %w",
-				input.TxId,
-				input.OutputIdx,
-				err,
-			)
-		}
-		inputs = append(inputs, info)
-	}
-	for _, input := range txCollateral {
-		ref, err := utxoRef(input)
-		if err != nil {
-			return TransactionUTXOsInfo{}, err
-		}
-		input.Cbor = inputCbor[ref]
-		info, err := a.transactionInputInfoFromUtxo(input, true, nil)
-		if err != nil {
-			return TransactionUTXOsInfo{}, fmt.Errorf(
-				"resolve collateral address for %x:%d: %w",
-				input.TxId,
-				input.OutputIdx,
-				err,
-			)
-		}
-		inputs = append(inputs, info)
-	}
-	referenceInput := true
-	for _, input := range txReferenceInputs {
+	inputs := make([]TransactionInputInfo, 0, len(ordered))
+	for _, item := range ordered {
+		input := item.utxo
 		ref, err := utxoRef(input)
 		if err != nil {
 			return TransactionUTXOsInfo{}, err
@@ -4685,12 +4660,12 @@ func (a *NodeAdapter) TransactionUTXOs(
 		input.Cbor = inputCbor[ref]
 		info, err := a.transactionInputInfoFromUtxo(
 			input,
-			false,
-			&referenceInput,
+			item.collateral,
+			item.reference,
 		)
 		if err != nil {
 			return TransactionUTXOsInfo{}, fmt.Errorf(
-				"resolve reference input address for %x:%d: %w",
+				"resolve input address for %x:%d: %w",
 				input.TxId,
 				input.OutputIdx,
 				err,
@@ -4704,6 +4679,73 @@ func (a *NodeAdapter) TransactionUTXOs(
 		Inputs:  inputs,
 		Outputs: outputs,
 	}, nil
+}
+
+// collateralReturnOutputInfo describes a collateral return output decoded
+// from a transaction body, at the index after the last regular output.
+func collateralReturnOutputInfo(
+	output lcommon.TransactionOutput,
+	index uint32,
+) (TransactionOutputInfo, error) {
+	utxo, err := outputAsUtxo(output)
+	if err != nil {
+		return TransactionOutputInfo{}, err
+	}
+	var dataHash *string
+	if dh := output.DatumHash(); dh != nil {
+		v := hex.EncodeToString(dh[:])
+		dataHash = &v
+	}
+	inlineDatum, referenceScriptHash := utxoDatumAndScriptRef(output)
+	return TransactionOutputInfo{
+		Address:             output.Address().String(),
+		Amount:              addressAmountsFromUtxo(utxo),
+		OutputIndex:         index,
+		DataHash:            dataHash,
+		InlineDatum:         inlineDatum,
+		ReferenceScriptHash: referenceScriptHash,
+		Collateral:          true,
+	}, nil
+}
+
+// transactionUTXOInput is one entry of a transaction's input listing.
+type transactionUTXOInput struct {
+	utxo       models.Utxo
+	collateral bool
+	reference  bool
+}
+
+// transactionUTXOInputs lists a transaction's inputs as Blockfrost does:
+// reference inputs, then spent inputs, then collateral inputs, each group in
+// ledger input order (transaction hash, then index). An output that is both
+// spent and pledged as collateral appears once in each group.
+func transactionUTXOInputs(tx *models.Transaction) []transactionUTXOInput {
+	groups := []struct {
+		utxos      []models.Utxo
+		collateral bool
+		reference  bool
+	}{
+		{utxos: tx.ReferenceInputs, reference: true},
+		{utxos: tx.Inputs},
+		{utxos: tx.Collateral, collateral: true},
+	}
+	ret := make(
+		[]transactionUTXOInput,
+		0,
+		len(tx.ReferenceInputs)+len(tx.Inputs)+len(tx.Collateral),
+	)
+	for _, group := range groups {
+		sorted := slices.Clone(group.utxos)
+		slices.SortFunc(sorted, compareUtxoRefs)
+		for _, utxo := range sorted {
+			ret = append(ret, transactionUTXOInput{
+				utxo:       utxo,
+				collateral: group.collateral,
+				reference:  group.reference,
+			})
+		}
+	}
+	return ret
 }
 
 func (a *NodeAdapter) transactionInputCbor(
@@ -5693,7 +5735,7 @@ func guardingRedeemerScriptHash(
 func (a *NodeAdapter) transactionInputInfoFromUtxo(
 	utxo models.Utxo,
 	collateral bool,
-	reference *bool,
+	reference bool,
 ) (TransactionInputInfo, error) {
 	addr, err := a.addressFromUtxo(utxo)
 	if err != nil {
@@ -5718,7 +5760,9 @@ func (a *NodeAdapter) transactionInputInfoFromUtxo(
 		Collateral:          collateral,
 		InlineDatum:         inlineDatum,
 		ReferenceScriptHash: referenceScriptHash,
-		Reference:           reference,
+		// db-sync answers false, not null, for an input that is not a
+		// reference input.
+		Reference: &reference,
 	}, nil
 }
 
