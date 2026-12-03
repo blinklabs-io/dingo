@@ -472,8 +472,10 @@ func (a *NodeAdapter) GovernanceProposalWithdrawals(
 }
 
 // GovernanceProposalMetadata returns the off-chain document behind a
-// proposal's anchor. It reports models.ErrGovernanceProposalNotFound when
-// the document has not been fetched.
+// proposal's anchor. A fetch that failed for any reason other than a hash
+// mismatch returns a nil error with Error set and no content, so callers
+// check Error. It reports models.ErrGovernanceProposalNotFound when the
+// document is pending, was never fetched, or did not match the anchor hash.
 func (a *NodeAdapter) GovernanceProposalMetadata(
 	ctx context.Context,
 	ref GovActionRef,
