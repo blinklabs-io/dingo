@@ -43,6 +43,7 @@ func TestGovernanceDescriptionIsLedgerJSON(t *testing.T) {
 	}
 	const policy = "fa24fb305126805cf2164c161d852a0e7330cf988f1fe558cf7d4a64"
 	nOpt := uint(600)
+	utxoCost := uint64(3000)
 	account, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeNoneKey, 0, nil,
 		mustHex("4e641f833be7026d9948ff6ab61791123166a1c84f58fd472a6b33a5"),
@@ -118,6 +119,53 @@ func TestGovernanceDescriptionIsLedgerJSON(t *testing.T) {
 			},
 			want: `{"tag":"HardForkInitiation","contents":[{"txId":"049ae5d612b2fa825655809133b023d60c7f8cac683c278cf95de1622e4592f3","govActionIx":0},{"major":11,"minor":0}]}`,
 		},
+		"treasury withdrawals in ledger order": {
+			action: &lcommon.TreasuryWithdrawalGovAction{
+				Withdrawals: map[*lcommon.Address]uint64{
+					stakeAccount(t, "stake_test1urmrzdcvepug9067zj4hy56v4un9t59z559f4z3cyzak7js3z5t2t"): 3000,
+					stakeAccount(t, "stake_test1upugeuz3jdy0a7hncusutadavzcetdzylgxcldz39hp9n0s0xy0n5"): 2000,
+					stakeAccount(t, "stake_test1uzapf83wydusjln97rqr7fen6vgrz5087yqdxm0akqdqkgstjz8g4"): 1000,
+				},
+			},
+			want: `{"tag":"TreasuryWithdrawals","contents":[[` +
+				`[{"network":"Testnet","credential":{"keyHash":"788cf0519348fefaf3c721c5f5bd60b195b444fa0d8fb4512dc259be"}},2000],` +
+				`[{"network":"Testnet","credential":{"keyHash":"ba149e2e2379097e65f0c03f2733d3103151e7f100d36dfdb01a0b22"}},1000],` +
+				`[{"network":"Testnet","credential":{"keyHash":"f631370cc87882bf5e14ab72534caf2655d0a2a50a9a8a3820bb6f4a"}},3000]` +
+				`],null]}`,
+		},
+		"new constitution without a script": {
+			action: &lcommon.NewConstitutionGovAction{
+				Constitution: struct {
+					cbor.StructAsArray
+					Anchor     lcommon.GovAnchor
+					ScriptHash []byte
+				}{
+					Anchor: lcommon.GovAnchor{
+						Url:      "https://example.com/constitution.txt",
+						DataHash: anchorHash,
+					},
+				},
+			},
+			want: `{"tag":"NewConstitution","contents":[null,{"anchor":{"url":"https://example.com/constitution.txt","dataHash":"10cab0c13daf5dee5ed91e5166c5c0f9c02aba55054c77767868f18d1465a6fd"}}]}`,
+		},
+		"parameter change of the UTxO cost": {
+			action: &conway.ConwayParameterChangeGovAction{
+				ParamUpdate: conway.ConwayProtocolParameterUpdate{AdaPerUtxoByte: &utxoCost},
+			},
+			want: `{"tag":"ParameterChange","contents":[null,{"utxoCostPerByte":3000},null]}`,
+		},
+		"quorum past 19 decimal places": {
+			action: &lcommon.UpdateCommitteeGovAction{
+				Credentials: []lcommon.Credential{},
+				CredEpochs:  map[*lcommon.Credential]uint64{},
+				Quorum:      cbor.Rat{Rat: big.NewRat(1, 1048576)},
+			},
+			want: `{"tag":"UpdateCommittee","contents":[null,[],{},{"numerator":1,"denominator":1048576}]}`,
+		},
+		"info action": {
+			action: &lcommon.InfoGovAction{},
+			want:   `{"tag":"InfoAction"}`,
+		},
 		"no confidence": {
 			action: &lcommon.NoConfidenceGovAction{},
 			want:   `{"tag":"NoConfidence","contents":null}`,
@@ -129,4 +177,11 @@ func TestGovernanceDescriptionIsLedgerJSON(t *testing.T) {
 		require.NoError(t, err, name)
 		require.JSONEq(t, tc.want, string(got), name)
 	}
+}
+
+func stakeAccount(t *testing.T, bech32 string) *lcommon.Address {
+	t.Helper()
+	addr, err := lcommon.NewAddress(bech32)
+	require.NoError(t, err)
+	return &addr
 }

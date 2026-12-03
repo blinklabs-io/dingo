@@ -243,13 +243,10 @@ func (a *NodeAdapter) governanceDescription(
 		tagged.Tag = "NewConstitution"
 		tagged.Contents = []any{
 			ledgerActionID(act.ActionId),
-			map[string]any{
-				"anchor": map[string]string{
-					"url":      act.Constitution.Anchor.Url,
-					"dataHash": hex.EncodeToString(act.Constitution.Anchor.DataHash[:]),
-				},
-				"script": optionalHex(act.Constitution.ScriptHash),
-			},
+			ledgerConstitution(
+				act.Constitution.Anchor,
+				act.Constitution.ScriptHash,
+			),
 		}
 	case *lcommon.InfoGovAction:
 		tagged.Tag = "InfoAction"

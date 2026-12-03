@@ -68,8 +68,9 @@ func ledgerRewardAccount(addr *lcommon.Address) map[string]any {
 }
 
 // ledgerRational is a unit interval as the ledger renders it: a JSON number
-// when the value has a finite decimal expansion, as 0.66 does, and its
-// numerator and denominator otherwise, as for 7/19.
+// when the value has a finite decimal expansion of at most 19 places, as
+// 0.66 does, and its numerator and denominator otherwise, as for 7/19 or
+// 1/1048576 (BoundedRatio's ToJSON, limited to maxDecimalsWord64).
 func ledgerRational(r *big.Rat) any {
 	if r == nil {
 		return nil
@@ -84,14 +85,19 @@ func ledgerRational(r *big.Rat) any {
 			places[factor]++
 		}
 	}
-	if !rest.IsInt64() || rest.Int64() != 1 {
+	decimals := max(places[2], places[5])
+	if !rest.IsInt64() || rest.Int64() != 1 || decimals > maxLedgerDecimals {
 		return map[string]any{
 			"numerator":   r.Num(),
 			"denominator": r.Denom(),
 		}
 	}
-	return json.Number(r.FloatString(max(places[2], places[5])))
+	return json.Number(r.FloatString(decimals))
 }
+
+// maxLedgerDecimals is the most decimal places the ledger renders a ratio
+// with before falling back to its numerator and denominator.
+const maxLedgerDecimals = 19
 
 func ledgerRat(r *cbor.Rat) any {
 	if r == nil {
@@ -136,7 +142,7 @@ func ledgerParameterUpdate(u *conway.ConwayProtocolParameterUpdate) map[string]a
 		ret["protocolVersion"] = map[string]uint{"major": v.Major, "minor": v.Minor}
 	}
 	setUint64("minPoolCost", u.MinPoolCost)
-	setUint64("coinsPerUTxOByte", u.AdaPerUtxoByte)
+	setUint64("utxoCostPerByte", u.AdaPerUtxoByte)
 	if u.CostModels != nil {
 		models := make(map[string][]int64, len(u.CostModels))
 		for language, costs := range u.CostModels {
@@ -189,5 +195,20 @@ func ledgerParameterUpdate(u *conway.ConwayProtocolParameterUpdate) map[string]a
 	setUint64("dRepDeposit", u.DRepDeposit)
 	setUint64("dRepActivity", u.DRepInactivityPeriod)
 	setRat("minFeeRefScriptCostPerByte", u.MinFeeRefScriptCostPerByte)
+	return ret
+}
+
+// ledgerConstitution renders a constitution as the ledger does: the script
+// key is present only when the constitution names a guardrail script.
+func ledgerConstitution(anchor lcommon.GovAnchor, script []byte) map[string]any {
+	ret := map[string]any{
+		"anchor": map[string]string{
+			"url":      anchor.Url,
+			"dataHash": hex.EncodeToString(anchor.DataHash[:]),
+		},
+	}
+	if len(script) > 0 {
+		ret["script"] = hex.EncodeToString(script)
+	}
 	return ret
 }
