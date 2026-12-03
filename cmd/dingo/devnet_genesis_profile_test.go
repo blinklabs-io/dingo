@@ -559,36 +559,52 @@ func TestLiveIOProfileAcceptsSlotTermination(t *testing.T) {
 	require.NotNil(t, plan.Termination)
 	require.Equal(t, slot, *plan.Termination.SlotSynced)
 	require.Nil(t, plan.Termination.BlockSynced)
+	require.False(t, plan.PrelaunchGenerator)
 }
 
-func TestLiveIOProfileRejectsSlotTerminationWithoutCompletionMargin(
+func TestLiveIOProfilePrelaunchesEqualSlotTermination(
 	t *testing.T,
 ) {
 	t.Parallel()
 	slot := uint64(60)
 	shutdown := int64(time.Minute)
-	profile := &experiment.IOProfileResolution{
-		Generator:     liveIOProfileGenerator(),
-		ReferenceNode: liveIOProfileReferenceNode(),
-		Genesis: experiment.IOProfileGenesis{
-			SlotDurationNS:         int64(time.Second),
-			EpochLength:            600,
-			ActiveSlotsCoefficient: "1/20",
-			SecurityParameter:      3,
-			StakeDelegators:        1,
-		},
-		Lifecycle: experiment.IOProfileLifecycle{
-			GeneratorEpochs:      1,
-			GeneratorDurationNS:  int64(time.Minute),
-			ShutdownOnSlotSynced: &slot,
-			ShutdownTimeNS:       &shutdown,
-		},
+	makeProfile := func(name string, offset time.Duration) *experiment.IOProfileResolution {
+		return &experiment.IOProfileResolution{
+			Name:          name,
+			Generator:     liveIOProfileGenerator(),
+			ReferenceNode: liveIOProfileReferenceNode(),
+			Genesis: experiment.IOProfileGenesis{
+				SlotDurationNS:         int64(time.Second),
+				EpochLength:            600,
+				ActiveSlotsCoefficient: "1/20",
+				SecurityParameter:      3,
+				StakeDelegators:        1,
+				FutureOffsetNS:         int64(offset),
+			},
+			Lifecycle: experiment.IOProfileLifecycle{
+				GeneratorEpochs:      1,
+				GeneratorDurationNS:  int64(time.Minute),
+				ShutdownOnSlotSynced: &slot,
+				ShutdownTimeNS:       &shutdown,
+			},
+		}
 	}
+	for name, offset := range map[string]time.Duration{
+		"forge-stress-notracer":     226 * time.Second,
+		"forge-stress-pre-notracer": 100 * time.Second,
+	} {
+		profile := makeProfile(name, offset)
+		plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+		require.NoError(t, err)
+		require.True(t, plan.PrelaunchGenerator)
+	}
+	profile := makeProfile("zero-offset", 0)
+	profile.Genesis.FutureOffsetNS = 0
 	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
 	require.EqualError(
 		t,
 		err,
-		"IO profile slot shutdown lacks a positive declared generator completion margin",
+		"IO profile equal slot shutdown requires a positive generator prelaunch interval",
 	)
 }
 

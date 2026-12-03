@@ -119,6 +119,7 @@ func SampleGoRuntime(
 	p *Process,
 	plan GoRuntimeSampling,
 	j *Journal,
+	started chan<- time.Time,
 	disruptions ...*SamplingDisruptions,
 ) (resultErr error) {
 	availability, optionErr := samplingDisruption(disruptions)
@@ -137,6 +138,9 @@ func SampleGoRuntime(
 	start := time.Now()
 	if err := j.Append(p.Spec.Name, p.Spec.Generation, "go_runtime.sampler.start", start, map[string]any{"plan": plan, "controller_elapsed_ns": start.Sub(j.start).Nanoseconds()}); err != nil {
 		return err
+	}
+	if started != nil {
+		started <- start
 	}
 	var count uint64
 	defer func() {

@@ -284,6 +284,45 @@ func TestLiveGeneratorScriptPreservesResolvedValueWorkload(t *testing.T) {
 		t,
 		experiment.VerifyValueWorkloadScript(raw, workload),
 	)
+	var markerIndex, finalDelayIndex, benchmarkIndex = -1, -1, -1
+	for index, command := range script {
+		action := command.(map[string]any)
+		if action["LogMsg"] == experiment.ValueWorkloadSetupCompleteMessage {
+			require.Equal(t, -1, markerIndex)
+			markerIndex = index
+		}
+		if _, ok := action["Delay"]; ok {
+			finalDelayIndex = index
+		}
+		if submit, ok := action["Submit"].([]any); ok {
+			mode, isMap := submit[1].(map[string]any)
+			if _, ok = mode["Benchmark"]; isMap && ok {
+				benchmarkIndex = index
+			}
+		}
+	}
+	require.Equal(t, finalDelayIndex+1, markerIndex)
+	require.Less(t, markerIndex, benchmarkIndex)
+	withoutMarker := slices.Clone(script)
+	withoutMarker = append(
+		withoutMarker[:markerIndex],
+		withoutMarker[markerIndex+1:]...,
+	)
+	withoutMarkerRaw, err := json.Marshal(withoutMarker)
+	require.NoError(t, err)
+	withoutMarkerWorkload := workload
+	withoutMarkerWorkload.GeneratorScriptSHA256 = fmt.Sprintf(
+		"%x",
+		sha256.Sum256(withoutMarkerRaw),
+	)
+	require.ErrorContains(
+		t,
+		experiment.VerifyValueWorkloadScript(
+			withoutMarkerRaw,
+			withoutMarkerWorkload,
+		),
+		"setup-complete marker",
+	)
 	_, err = liveGeneratorScript(
 		target,
 		[]liveBenchmarkNode{target},

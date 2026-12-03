@@ -107,6 +107,132 @@ func TestNetworkExperimentValidatesSelectedChainTermination(t *testing.T) {
 	require.ErrorContains(t, plan.Validate(), "exactly one")
 }
 
+func TestGeneratorPrelaunchTimingMatchesWorkbench(t *testing.T) {
+	t.Parallel()
+	start := time.Now().UTC().Round(0).Add(time.Minute)
+	shutdown := int64(90 * time.Second)
+	slot := uint64(90)
+	plan := NetworkExperiment{
+		MeasurementNS: int64(time.Minute),
+		Termination:   &experiment.ChainTermination{SlotSynced: &slot},
+		IOProfile: &experiment.IOProfileResolution{
+			Lifecycle: experiment.IOProfileLifecycle{
+				ShutdownTimeNS: &shutdown,
+			},
+		},
+	}
+	require.Equal(
+		t,
+		start.Add(130*time.Second),
+		selectedTerminationDeadline(start, plan),
+		"selected-chain shutdown uses the pinned 40-second Workbench watchdog tolerance",
+	)
+	plan.Termination = nil
+	require.Equal(
+		t,
+		start.Add(time.Minute),
+		selectedTerminationDeadline(start, plan),
+		"fixed measurement windows do not inherit selected-chain tolerance",
+	)
+
+	reanchored := reanchorExperimentTime(start)
+	require.True(t, reanchored.Equal(start))
+	require.NotEqual(t, reanchored, reanchored.Round(0))
+}
+
+func TestGeneratorPrelaunchRejectsUnsupportedContracts(t *testing.T) {
+	t.Parallel()
+	slot := uint64(60)
+	shutdown := int64(time.Minute)
+	base := topologyExperiment(
+		topologyExperimentNode("dingo", 5101, true, true),
+		topologyExperimentNode("reference", 5102, false, false),
+	)
+	base.Workload = "reference"
+	base.Generator = &experiment.GeneratorPlan{
+		ValueWorkload: &experiment.ValueWorkloadEvidence{},
+	}
+	base.GeneratorPrelaunch = &GeneratorPrelaunch{
+		SystemStart: time.Now().Add(time.Minute),
+	}
+	genesisPath := "/trial/shelley-genesis.json"
+	genesisDigest := fmt.Sprintf("%064x", 1)
+	for index := range base.Nodes {
+		base.Nodes[index].Process.InputFiles = map[string]string{
+			genesisPath: genesisDigest,
+		}
+	}
+	base.GeneratedGenesisBaseline = &GeneratedGenesisBaseline{
+		Path: genesisPath, SHA256: genesisDigest, UTxOEntries: 1,
+	}
+	base.MinimumInitialUTxOEntries = 1
+	base.Termination = &experiment.ChainTermination{SlotSynced: &slot}
+	base.IOProfile = &experiment.IOProfileResolution{
+		Genesis: experiment.IOProfileGenesis{
+			FutureOffsetNS: int64(time.Minute),
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorDurationNS: int64(time.Minute),
+			ShutdownTimeNS:      &shutdown,
+		},
+	}
+	require.NoError(t, validateGeneratorPrelaunch(base))
+	require.NoError(t, validateGeneratorPrelaunch(NetworkExperiment{}))
+	for name, change := range map[string]func(*NetworkExperiment){
+		"zero system start": func(p *NetworkExperiment) {
+			p.GeneratorPrelaunch.SystemStart = time.Time{}
+		},
+		"idle":              func(p *NetworkExperiment) { p.Workload = "idle" },
+		"missing generator": func(p *NetworkExperiment) { p.Generator = nil },
+		"missing value workload": func(p *NetworkExperiment) {
+			p.Generator.ValueWorkload = nil
+		},
+		"plutus generator": func(p *NetworkExperiment) {
+			p.Generator.PlutusWorkload = &experiment.PlutusWorkloadEvidence{}
+		},
+		"plutus check":        func(p *NetworkExperiment) { p.Plutus = []PlutusCheck{{}} },
+		"missing profile":     func(p *NetworkExperiment) { p.IOProfile = nil },
+		"missing termination": func(p *NetworkExperiment) { p.Termination = nil },
+		"missing baseline": func(p *NetworkExperiment) {
+			p.GeneratedGenesisBaseline = nil
+		},
+		"epoch query baseline": func(p *NetworkExperiment) {
+			p.MinimumEpochTransitions = 1
+		},
+		"block termination": func(p *NetworkExperiment) {
+			p.Termination = &experiment.ChainTermination{BlockSynced: &slot}
+		},
+		"zero future offset": func(p *NetworkExperiment) {
+			p.IOProfile.Genesis.FutureOffsetNS = 0
+		},
+		"missing shutdown": func(p *NetworkExperiment) {
+			p.IOProfile.Lifecycle.ShutdownTimeNS = nil
+		},
+		"unequal shutdown": func(p *NetworkExperiment) {
+			value := int64(90 * time.Second)
+			p.IOProfile.Lifecycle.ShutdownTimeNS = &value
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := base
+			generator := *base.Generator
+			profile := *base.IOProfile
+			prelaunch := *base.GeneratorPrelaunch
+			baseline := *base.GeneratedGenesisBaseline
+			plan.Generator = &generator
+			plan.IOProfile = &profile
+			plan.GeneratorPrelaunch = &prelaunch
+			plan.GeneratedGenesisBaseline = &baseline
+			change(&plan)
+			require.ErrorContains(
+				t,
+				validateGeneratorPrelaunch(plan),
+				"generator prelaunch requires",
+			)
+		})
+	}
+}
+
 func TestAwaitExperimentTerminationRequiresEveryConnectedSelectedChain(
 	t *testing.T,
 ) {
@@ -320,8 +446,7 @@ func TestIOPlutusWorkloadBindsResolvedGeneratorArtifact(t *testing.T) {
 	}
 	require.NoError(t, validateIOPlutusWorkload(profile, generator))
 
-	generator.PlutusWorkload.Budget.ScriptID =
-		"fallback: EcdsaSecp256k1Loop.plutus"
+	generator.PlutusWorkload.Budget.ScriptID = "fallback: EcdsaSecp256k1Loop.plutus"
 	require.ErrorContains(
 		t,
 		validateIOPlutusWorkload(profile, generator),

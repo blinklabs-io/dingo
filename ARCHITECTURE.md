@@ -581,12 +581,30 @@ termination target expands that follower role to every eligible node and ends
 measurement only after every connected selected chain reaches the target. The
 resolved profile also binds every standalone tracer-service toggle without
 claiming that the benchmark owns or can launch that service. The declared
-duration remains the maximum, and profiles without a target retain
-their fixed window. A positive declared margin beyond the full generator
-duration is necessary because the initial caught-up barrier precedes measurement
-and generator startup. The margin alone does not establish executability:
-readiness, workload preparation and cooldown may consume it. The managed profile
-contract rejects block termination before preparation.
+generator duration remains the offer duration, and profiles without a target
+retain their fixed window. For ordinary post-boundary generator startup, a positive declared margin
+beyond the full generator duration is necessary but does not establish
+executability: readiness, workload preparation and cooldown may consume it.
+When a slot target equals the full generator duration, the controller preserves
+Workbench's single-process lifecycle: after NtN and NtC sockets are reachable,
+it starts funding and wallet splitting before `systemStart`. Before launch, the
+controller follows every managed daemon's attested command, native configuration
+and Cardano configuration through its selected `ShelleyGenesisFile`, then
+re-hashes and materializes that exact generated input. It binds the genesis
+`systemStart` to every managed node's local-state-query result and acknowledges
+every configured runtime sampler. This immutable genesis attestation replaces
+the live initial-ledger query, which cannot remain uncontaminated after setup
+starts. A verifier-pinned generator log record after the final split cooldown
+must be emitted and received before `systemStart`; the controller records the
+measurement boundary at that exact instant before waiting for slot or block
+progress. One UTC-to-monotonic conversion supplies that boundary, the generator
+deadline, the window end and the selected-chain watchdog. The watchdog retains
+Workbench's pinned 40-second tolerance. The same process then offers the complete
+benchmark population and must finish before the actual selected-chain
+termination. Setup admissions remain recorded as unattributed node activity and
+do not enter the benchmark offer cohort. The managed profile contract rejects
+block termination, epoch-query baselines, system-start mismatches and an elapsed
+or zero-length prelaunch interval.
 External receipt bounds selection from above without
 claiming to expose internal transitions coalesced by the follower protocol.
 Header observers and separate body-fetch clients retain

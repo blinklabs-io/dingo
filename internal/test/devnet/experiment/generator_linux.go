@@ -35,6 +35,10 @@ import (
 	"time"
 )
 
+// ValueWorkloadSetupCompleteMessage is the verifier-pinned boundary emitted
+// after the final local-socket split cooldown and before Benchmark starts.
+const ValueWorkloadSetupCompleteMessage = "IO value workload setup complete"
+
 // GeneratorPlan selects an existing finite reference tx-generator script. Its
 // config and every referenced artifact are supplied as checksummed inputs.
 // DeclaredOffers is distinct announced IDs, not the configured nominal TPS.
@@ -191,6 +195,8 @@ type ReferenceGenerator struct {
 	plan     GeneratorPlan
 	sessions uint64
 	capture  GeneratorCapture
+	setup    chan GeneratorEvent
+	done     chan struct{}
 }
 
 // StartGenerator starts the real NtN generator after network readiness. A
@@ -267,7 +273,11 @@ func StartGenerator(
 			)
 		}
 	}
-	g := &ReferenceGenerator{plan: p, sessions: sessions}
+	g := &ReferenceGenerator{
+		plan: p, sessions: sessions,
+		setup: make(chan GeneratorEvent, 1),
+		done:  make(chan struct{}),
+	}
 	proc, err := StartCommand(
 		ctx,
 		p.Process,
@@ -283,8 +293,12 @@ func StartGenerator(
 			}
 			e.Artifact = record.Artifact
 			e.Frame = record.Frame
+			e.ObservedAt = time.Now()
 			if err = j.Append(p.Process.Name+".generator."+e.Thread, p.Process.Generation, e.Kind, e.At, map[string]any{"artifact": record.Artifact, "frame": record.Frame, "prepared_items": len(e.Prepared)}); err != nil {
 				return err
+			}
+			if e.Kind == "TraceBenchTxSubDebug" {
+				g.setup <- *e
 			}
 			if observe != nil {
 				return observe(*e)
@@ -297,6 +311,38 @@ func StartGenerator(
 	}
 	g.Process = proc
 	return g, nil
+}
+
+// WaitSetup requires the exact setup-complete source event and its controller
+// receipt to precede the declared system-start boundary.
+func (g *ReferenceGenerator) WaitSetup(
+	ctx context.Context,
+	systemStart time.Time,
+) (GeneratorEvent, error) {
+	check := func(event GeneratorEvent) (GeneratorEvent, error) {
+		if !event.At.Before(systemStart) ||
+			!event.ObservedAt.Before(systemStart) {
+			return GeneratorEvent{}, errors.New(
+				"reference generator setup completed at or after system start",
+			)
+		}
+		return event, nil
+	}
+	select {
+	case event := <-g.setup:
+		return check(event)
+	case <-g.done:
+		select {
+		case event := <-g.setup:
+			return check(event)
+		default:
+			return GeneratorEvent{}, errors.New(
+				"reference generator exited without a setup-complete marker",
+			)
+		}
+	case <-ctx.Done():
+		return GeneratorEvent{}, ctx.Err()
+	}
 }
 
 // VerifyValueWorkloadScript checks that the generated script expresses every
@@ -373,6 +419,7 @@ func VerifyValueWorkloadScript(
 	}
 	initialized := make(map[string]int)
 	addIndex, submitIndex := -1, -1
+	setupIndex := -1
 	fundingSubmits := make([]struct {
 		index     int
 		arguments []json.RawMessage
@@ -426,6 +473,16 @@ func VerifyValueWorkloadScript(
 				return errors.New("value workload startup delay mismatch")
 			}
 			delayIndices = append(delayIndices, index)
+		}
+		if value, ok := command["LogMsg"]; ok {
+			var message string
+			if json.Unmarshal(value, &message) != nil ||
+				message != ValueWorkloadSetupCompleteMessage || setupIndex >= 0 {
+				return errors.New(
+					"value workload has an invalid or duplicate setup-complete marker",
+				)
+			}
+			setupIndex = index
 		}
 		if value, ok := command["Submit"]; ok {
 			var arguments []json.RawMessage
@@ -495,10 +552,21 @@ func VerifyValueWorkloadScript(
 			"value workload destination wallet is not initialized",
 		)
 	}
+	if setupIndex < 0 || setupIndex >= destinationInitIndex ||
+		setupIndex >= submitIndex {
+		return errors.New(
+			"value workload setup-complete marker is missing or out of order",
+		)
+	}
 	if w.InitCooldownSeconds == 0 {
 		if len(delayIndices) != 0 {
 			return errors.New(
 				"value workload contains an undeclared startup delay",
+			)
+		}
+		if setupIndex != fundingSubmits[len(fundingSubmits)-1].index+1 {
+			return errors.New(
+				"value workload setup-complete marker does not follow its final split",
 			)
 		}
 	} else {
@@ -509,6 +577,11 @@ func VerifyValueWorkloadScript(
 			if delayIndices[index] != fundingSubmits[index].index+1 {
 				return errors.New("value workload splitting cooldown order mismatch")
 			}
+		}
+		if setupIndex != delayIndices[len(delayIndices)-1]+1 {
+			return errors.New(
+				"value workload setup-complete marker does not follow its final cooldown",
+			)
 		}
 	}
 	return nil
@@ -826,6 +899,7 @@ func (g *ReferenceGenerator) Finish(
 	ctx context.Context,
 	windowEnd time.Time,
 ) error {
+	defer close(g.done)
 	if err := g.Process.Wait(ctx); err != nil {
 		return err
 	}

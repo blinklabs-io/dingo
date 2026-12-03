@@ -117,6 +117,7 @@ func SampleMempool(
 	magic uint32,
 	plan MempoolSampling,
 	j *Journal,
+	started chan<- time.Time,
 	disruptions ...*SamplingDisruptions,
 ) (resultErr error) {
 	availability, optionErr := samplingDisruption(disruptions)
@@ -131,6 +132,9 @@ func SampleMempool(
 		"endpoint": endpoint, "plan": plan, "controller_elapsed_ns": start.Sub(j.start).Nanoseconds(),
 	}); err != nil {
 		return err
+	}
+	if started != nil {
+		started <- start
 	}
 	var count uint64
 	defer func() {

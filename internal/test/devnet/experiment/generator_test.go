@@ -17,11 +17,13 @@
 package experiment
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -48,6 +50,20 @@ func generatorTrace(
 			"data":   data,
 		},
 	)
+	require.NoError(t, err)
+	return raw
+}
+
+func generatorDebugTrace(t *testing.T, message string) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"at":     "2026-09-22T21:53:41.515994309Z",
+		"thread": "control",
+		"data": map[string]any{
+			"kind": "TraceBenchTxSubDebug",
+			"msg":  message,
+		},
+	})
 	require.NoError(t, err)
 	return raw
 }
@@ -195,7 +211,7 @@ func TestGeneratorScriptBindsEveryActualNtNDestination(t *testing.T) {
 func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 	t.Parallel()
 	raw := []byte(
-		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[7,7,7,7,7,7,7,7,7,7,7,7,7,7]]}]},{"Delay":1.25},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[7,7,7,7,7,7,7,7,7,7,7,7,7,7]]}]},{"Delay":1.25},{"LogMsg":"IO value workload setup complete"},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":64,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,64,null]}}]}]},{"WaitBenchmark":[]}]`,
 	)
 	want := ValueWorkloadEvidence{
 		TransactionsPerSecond:  2.5,
@@ -225,15 +241,39 @@ func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 	}
 	require.NoError(t, verify(t, raw, want))
 	for name, mutation := range map[string]string{
-		"rate":          strings.Replace(string(raw), "2.5,7", "3.5,7", 1),
-		"count":         strings.Replace(string(raw), "2.5,7", "2.5,8", 1),
-		"fee":           strings.Replace(string(raw), `"txParamFee":9`, `"txParamFee":10`, 1),
-		"padding":       strings.Replace(string(raw), `"txParamAddTxSize":64`, `"txParamAddTxSize":65`, 1),
-		"ttl":           strings.Replace(string(raw), `"txParamTTL":88`, `"txParamTTL":89`, 1),
-		"inputs":        strings.Replace(string(raw), `},2,3,64,null`, `},1,3,64,null`, 1),
-		"outputs":       strings.Replace(string(raw), `},2,3,64,null`, `},2,4,64,null`, 1),
-		"metadata":      strings.Replace(string(raw), `},2,3,64,null`, `},2,3,63,null`, 1),
-		"delay":         strings.Replace(string(raw), `"Delay":1.25`, `"Delay":1.5`, 1),
+		"rate":     strings.Replace(string(raw), "2.5,7", "3.5,7", 1),
+		"count":    strings.Replace(string(raw), "2.5,7", "2.5,8", 1),
+		"fee":      strings.Replace(string(raw), `"txParamFee":9`, `"txParamFee":10`, 1),
+		"padding":  strings.Replace(string(raw), `"txParamAddTxSize":64`, `"txParamAddTxSize":65`, 1),
+		"ttl":      strings.Replace(string(raw), `"txParamTTL":88`, `"txParamTTL":89`, 1),
+		"inputs":   strings.Replace(string(raw), `},2,3,64,null`, `},1,3,64,null`, 1),
+		"outputs":  strings.Replace(string(raw), `},2,3,64,null`, `},2,4,64,null`, 1),
+		"metadata": strings.Replace(string(raw), `},2,3,64,null`, `},2,3,63,null`, 1),
+		"delay":    strings.Replace(string(raw), `"Delay":1.25`, `"Delay":1.5`, 1),
+		"marker":   strings.Replace(string(raw), ValueWorkloadSetupCompleteMessage, "other", 1),
+		"duplicate marker": strings.Replace(
+			string(raw),
+			`{"LogMsg":"IO value workload setup complete"}`,
+			`{"LogMsg":"IO value workload setup complete"},{"LogMsg":"IO value workload setup complete"}`,
+			1,
+		),
+		"early marker": strings.Replace(
+			string(raw),
+			`{"Delay":1.25},{"LogMsg":"IO value workload setup complete"}`,
+			`{"LogMsg":"IO value workload setup complete"},{"Delay":1.25}`,
+			1,
+		),
+		"late marker": strings.Replace(
+			strings.Replace(
+				string(raw),
+				`,{"LogMsg":"IO value workload setup complete"}`,
+				``,
+				1,
+			),
+			`},{"WaitBenchmark":[]}`,
+			`},{"LogMsg":"IO value workload setup complete"},{"WaitBenchmark":[]}`,
+			1,
+		),
 		"funding input": strings.Replace(string(raw), `"abc#0"`, `"def#0"`, 1),
 		"funding value": strings.Replace(string(raw), `,123,"faucet"`, `,124,"faucet"`, 1),
 		"destination":   strings.Replace(string(raw), `["faucet","done"]`, `["faucet","other"]`, 1),
@@ -254,7 +294,7 @@ func TestValueWorkloadEvidenceBindsResolvedGeneratorScript(t *testing.T) {
 		"cannot cover",
 	)
 	withoutOptionalActions := []byte(
-		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[7,7,7,7,7,7,7,7,7,7,7,7,7,7]]}]},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
+		`[{"InitWallet":"funds"},{"AddFund":["Conway","funds","abc#0",123,"faucet"]},{"InitWallet":"benchmark-inputs"},{"Submit":["Conway","LocalSocket",{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Split":["funds",{"PayToAddr":["faucet","benchmark-inputs"]},{"PayToAddr":["faucet","funds"]},[7,7,7,7,7,7,7,7,7,7,7,7,7,7]]}]},{"LogMsg":"IO value workload setup complete"},{"InitWallet":"done"},{"Submit":["Conway",{"Benchmark":[[{"addr":"127.0.0.1","port":5101}],2.5,7]},{"txParamFee":9,"txParamAddTxSize":0,"txParamTTL":88},{"Take":[7,{"Cycle":{"NtoM":["benchmark-inputs",{"PayToAddr":["faucet","done"]},2,3,null,null]}}]}]},{"WaitBenchmark":[]}]`,
 	)
 	want.AddTxSize = 0
 	want.InitCooldownSeconds = 0
@@ -416,6 +456,90 @@ func TestReferenceGeneratorReconcilesActiveHooksAcrossThreads(t *testing.T) {
 		),
 	)
 	require.ErrorContains(t, err, "after its summary")
+}
+
+func TestReferenceGeneratorCapturesOnlyUniqueSetupBoundary(t *testing.T) {
+	t.Parallel()
+	var capture GeneratorCapture
+	event, err := capture.Observe(generatorDebugTrace(t, "ordinary debug"))
+	require.NoError(t, err)
+	require.Nil(t, event)
+	event, err = capture.Observe(generatorDebugTrace(
+		t,
+		ValueWorkloadSetupCompleteMessage,
+	))
+	require.NoError(t, err)
+	require.Equal(t, "TraceBenchTxSubDebug", event.Kind)
+	require.Empty(t, event.IDs)
+	_, err = capture.Observe(generatorDebugTrace(
+		t,
+		ValueWorkloadSetupCompleteMessage,
+	))
+	require.ErrorContains(t, err, "duplicate setup-complete")
+
+	id := fmt.Sprintf("%064x", 1)
+	var late GeneratorCapture
+	_, err = late.Observe(generatorTrace(
+		t,
+		"SubmissionClientReplyTxIds",
+		"worker",
+		[]string{id},
+		nil,
+	))
+	require.NoError(t, err)
+	_, err = late.Observe(generatorDebugTrace(
+		t,
+		ValueWorkloadSetupCompleteMessage,
+	))
+	require.ErrorContains(t, err, "after benchmark offers")
+}
+
+func TestReferenceGeneratorSetupBoundaryMustPrecedeSystemStart(t *testing.T) {
+	t.Parallel()
+	start := time.Now().Add(time.Second)
+	g := &ReferenceGenerator{
+		setup: make(chan GeneratorEvent, 1),
+		done:  make(chan struct{}),
+	}
+	g.setup <- GeneratorEvent{
+		At: start.Add(-time.Second), ObservedAt: start.Add(-time.Nanosecond),
+	}
+	_, err := g.WaitSetup(context.Background(), start)
+	require.NoError(t, err)
+
+	late := &ReferenceGenerator{
+		setup: make(chan GeneratorEvent, 1),
+		done:  make(chan struct{}),
+	}
+	late.setup <- GeneratorEvent{At: start, ObservedAt: start.Add(-time.Second)}
+	_, err = late.WaitSetup(context.Background(), start)
+	require.ErrorContains(t, err, "at or after system start")
+	lateReceipt := &ReferenceGenerator{
+		setup: make(chan GeneratorEvent, 1),
+		done:  make(chan struct{}),
+	}
+	lateReceipt.setup <- GeneratorEvent{
+		At: start.Add(-time.Second), ObservedAt: start,
+	}
+	_, err = lateReceipt.WaitSetup(context.Background(), start)
+	require.ErrorContains(t, err, "at or after system start")
+
+	missing := &ReferenceGenerator{
+		setup: make(chan GeneratorEvent, 1),
+		done:  make(chan struct{}),
+	}
+	close(missing.done)
+	_, err = missing.WaitSetup(context.Background(), start)
+	require.ErrorContains(t, err, "without a setup-complete marker")
+
+	waiting := &ReferenceGenerator{
+		setup: make(chan GeneratorEvent, 1),
+		done:  make(chan struct{}),
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = waiting.WaitSetup(canceled, start)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestReferenceGeneratorAcceptsOneDeclaredSession(t *testing.T) {

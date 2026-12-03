@@ -92,6 +92,7 @@ type liveDevnetBenchmark struct {
 	IOAnalysis              *experiment.IOAnalysisPlan           `json:"io_analysis,omitempty"`
 	MeasuredCluster         *liveMeasuredCluster                 `json:"measured_cluster,omitempty"`
 	Termination             *experiment.ChainTermination         `json:"-"`
+	PrelaunchGenerator      bool                                 `json:"-"`
 }
 
 type liveMeasuredCluster struct {
@@ -1090,6 +1091,17 @@ func prepareLiveDevnet(
 			ValueWorkload:  &valueWorkload,
 		},
 	}
+	if p.PrelaunchGenerator {
+		trial.GeneratorPrelaunch = &devnet.GeneratorPrelaunch{
+			SystemStart: start,
+		}
+		genesisPath := filepath.Join(cardanoDir, "shelley-genesis.json")
+		trial.GeneratedGenesisBaseline = &devnet.GeneratedGenesisBaseline{
+			Path:        genesisPath,
+			SHA256:      inputs[genesisPath],
+			UTxOEntries: uint64(len(utxos)),
+		}
+	}
 	for _, node := range nodes {
 		state := filepath.Join(artifact, node.Name+"-state")
 		var nodeProcess experiment.ProcessSpec
@@ -1386,6 +1398,9 @@ func liveGeneratorScript(
 		}
 		source = destination
 	}
+	script = append(script, map[string]any{
+		"LogMsg": experiment.ValueWorkloadSetupCompleteMessage,
+	})
 	script = append(script, map[string]any{
 		"InitWallet": workload.DestinationWallet,
 	})
@@ -2096,10 +2111,13 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 	}
 	if termination != nil && termination.SlotSynced != nil &&
 		profile.Lifecycle.ShutdownTimeNS != nil &&
-		*profile.Lifecycle.ShutdownTimeNS <= profile.Lifecycle.GeneratorDurationNS {
-		return p, errors.New(
-			"IO profile slot shutdown lacks a positive declared generator completion margin",
-		)
+		*profile.Lifecycle.ShutdownTimeNS == profile.Lifecycle.GeneratorDurationNS {
+		if profile.Genesis.FutureOffsetNS <= 0 {
+			return p, errors.New(
+				"IO profile equal slot shutdown requires a positive generator prelaunch interval",
+			)
+		}
+		p.PrelaunchGenerator = true
 	}
 	p.Termination = termination
 	if len(profile.NodeSettings) != 0 {

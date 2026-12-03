@@ -177,7 +177,25 @@ cluster totals rather than being multiplied per producer. Its detailed events
 identify a session thread but not that thread's endpoint, so multi-producer
 outcomes retain the exact destination candidate set without inventing direct
 per-node offers or pulls. Profiles with slot-triggered node shutdown execute
-only when their selected-chain target and derived shutdown time agree. Profiles
+only when their selected-chain target and derived shutdown time agree. When the
+shutdown time equals the full generator duration, the runner starts the one
+generator process after verified node sockets but before the generated
+`systemStart`. Before generator launch, the runner follows every managed
+daemon's attested command and effective configuration chain through
+`ShelleyGenesisFile`, rejects ambiguous or different selections, and materializes
+the selected generated genesis's declared UTxO population. It requires both its
+configured `systemStart` and every node's local-state-query result to equal the
+prelaunch boundary. That generated-genesis
+attestation is the initial baseline; the runner does not issue a live initial
+ledger query after setup can change the measured state. Every configured mempool
+and Go runtime sampler acknowledges startup before the boundary. The value script
+emits one exact setup-complete record after its final splitting cooldown and
+before `Benchmark`; both its source timestamp and controller receipt must precede
+`systemStart`. The measurement boundary is recorded at that exact instant before
+the runner waits for the first real block. Its single monotonic instant also
+drives the generator deadline, window end and selected-chain watchdog. The
+process is not restarted, and its normal offer, pull, summary and outcome
+reconciliation remains required. Profiles
 with block-triggered node shutdown are rejected because the fixed-offer
 generator and full-population outcome contract are not interruption-aware.
 
@@ -682,13 +700,21 @@ Resolved IO profiles may end a managed live measurement at an absolute
 `shutdown_on_slot_synced` target. The controller uses persistent node-to-client
 selected-chain observers for every eligible node and ends the window only after
 all of them are connected and have reached the target. The declared generator
-duration remains the hard maximum. Profiles without a selected-chain target
-retain their exact fixed measurement window; targeted profiles fail closed when
-the target is already reached at readiness, when their slot-derived shutdown
-time is inconsistent, or when the shutdown time leaves no positive margin beyond
-the full generator duration. That margin is required because initial real chain
-progress precedes measurement and generator startup. Targeted profiles also fail
-closed when combined with fixed-offset actions or an external peer. A
+duration remains the benchmark offer duration. Profiles without a selected-chain
+target retain their exact fixed measurement window. Selected-chain termination
+uses the pinned Workbench watchdog tolerance of 40 seconds after the resolved
+shutdown time; readiness, drain and ordinary fixed windows do not inherit that
+tolerance. Equal-duration value workloads use the generator prelaunch contract
+above and fail closed when `systemStart` has elapsed, the future offset is not
+positive, a managed daemon selects another genesis, generated genesis or live
+node system-start evidence disagrees, a
+configured sampler is not active, the setup marker is missing, duplicated or
+late, or the process does not finish cleanly before actual selected-chain
+termination. Prelaunch also rejects an epoch-query baseline because it cannot be
+captured before setup without crossing `systemStart`. Targeted profiles also fail
+closed when the target is already reached at readiness, their slot-derived
+shutdown time is inconsistent, or they are combined with fixed-offset actions or
+an external peer. A
 `shutdown_on_block_synced` target is rejected before preparation because the
 fixed-offer generator and full-population outcome contract are not
 interruption-aware.

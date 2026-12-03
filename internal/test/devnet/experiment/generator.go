@@ -271,6 +271,7 @@ func (s *GeneratorSummary) UnmarshalJSON(raw []byte) error {
 // from that thread's actual outstanding set and requested identities.
 type GeneratorEvent struct {
 	At           time.Time
+	ObservedAt   time.Time
 	Thread       string
 	Kind         string
 	IDs          []string
@@ -297,6 +298,7 @@ type GeneratorCapture struct {
 	summary         *GeneratorSummary
 	plutusBudget    *PlutusBudgetSummary
 	sessionThreads  map[string]bool
+	setupComplete   *GeneratorEvent
 	err             error
 }
 
@@ -331,6 +333,30 @@ func (c *GeneratorCapture) observe(raw []byte) (*GeneratorEvent, error) {
 		return nil, err
 	}
 	kind := row.Data.Kind
+	if kind == "TraceBenchTxSubDebug" {
+		if row.Data.Message != ValueWorkloadSetupCompleteMessage {
+			return nil, nil
+		}
+		if row.At.IsZero() || row.Thread == "" {
+			return nil, errors.New(
+				"reference generator setup marker lacks source occurrence or thread identity",
+			)
+		}
+		if c.setupComplete != nil {
+			return nil, errors.New(
+				"reference generator emitted duplicate setup-complete markers",
+			)
+		}
+		if len(c.offers) != 0 {
+			return nil, errors.New(
+				"reference generator emitted its setup-complete marker after benchmark offers",
+			)
+		}
+		e := &GeneratorEvent{At: row.At, Thread: row.Thread, Kind: kind}
+		copy := *e
+		c.setupComplete = &copy
+		return e, nil
+	}
 	switch kind {
 	case "SubmissionClientReplyTxIds",
 		"SubmissionClientUnAcked",

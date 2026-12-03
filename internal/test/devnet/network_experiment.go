@@ -55,6 +55,13 @@ type ExperimentNode struct {
 	ReferenceEventLog        *experiment.ReferenceEventLog        `json:"reference_eventlog,omitempty"`
 }
 
+// GeneratorPrelaunch binds the one reference-generator process to the pinned
+// Workbench lifecycle: local setup begins after socket readiness and must be
+// observed complete before system start.
+type GeneratorPrelaunch struct {
+	SystemStart time.Time `json:"system_start"`
+}
+
 // NetworkExperiment declares one fixed trial. Independent repetitions use new
 // artifact directories and restored state, never Go benchmark calibration.
 type NetworkExperiment struct {
@@ -74,6 +81,8 @@ type NetworkExperiment struct {
 	Peer                      *experiment.PeerPlan            `json:"peer,omitempty"`
 	Workload                  string                          `json:"workload"`
 	Generator                 *experiment.GeneratorPlan       `json:"generator,omitempty"`
+	GeneratorPrelaunch        *GeneratorPrelaunch             `json:"generator_prelaunch,omitempty"`
+	GeneratedGenesisBaseline  *GeneratedGenesisBaseline       `json:"generated_genesis_baseline,omitempty"`
 	MinimumInitialUTxOEntries uint64                          `json:"minimum_initial_utxo_entries"`
 	GeneratedStakeDelegators  uint64                          `json:"generated_stake_delegators,omitempty"`
 	MinimumNewBlocks          uint64                          `json:"minimum_new_blocks"`
@@ -152,6 +161,9 @@ func (p NetworkExperiment) Validate() error {
 				"selected-chain termination requires a resolved IO profile",
 			)
 		}
+	}
+	if err := validateGeneratorPrelaunch(p); err != nil {
+		return err
 	}
 	names := make(map[string]bool)
 	addresses := make(map[string]bool)
@@ -509,6 +521,34 @@ func (p NetworkExperiment) Validate() error {
 	return p.validateActions()
 }
 
+func validateGeneratorPrelaunch(p NetworkExperiment) error {
+	if p.GeneratorPrelaunch == nil {
+		return nil
+	}
+	prelaunch := p.GeneratorPrelaunch
+	if prelaunch.SystemStart.IsZero() || p.Workload != "reference" ||
+		p.Generator == nil || p.Generator.ValueWorkload == nil ||
+		p.Generator.PlutusWorkload != nil || len(p.Plutus) != 0 ||
+		p.IOProfile == nil || p.Termination == nil ||
+		p.Termination.SlotSynced == nil ||
+		p.Termination.BlockSynced != nil ||
+		p.IOProfile.Genesis.FutureOffsetNS <= 0 ||
+		p.MinimumEpochTransitions != 0 ||
+		p.IOProfile.Lifecycle.ShutdownTimeNS == nil ||
+		*p.IOProfile.Lifecycle.ShutdownTimeNS !=
+			p.IOProfile.Lifecycle.GeneratorDurationNS {
+		return errors.New(
+			"generator prelaunch requires an equal-duration IO value workload with slot termination and a positive future offset",
+		)
+	}
+	if p.GeneratedGenesisBaseline == nil {
+		return errors.New(
+			"generator prelaunch requires an attested generated-genesis baseline",
+		)
+	}
+	return p.GeneratedGenesisBaseline.validate(p)
+}
+
 func validateIOProfileProcessSettings(
 	profile *experiment.IOProfileResolution,
 	nodes []ExperimentNode,
@@ -606,6 +646,11 @@ func RunNetworkExperiment(
 	var generator *experiment.ReferenceGenerator
 	var generatorResult <-chan error
 	var samplerResults []<-chan error
+	var samplerStarts []<-chan time.Time
+	var prelaunchTiming *prelaunchMeasurement
+	runtimeSamplersStarted := false
+	measurementStarted := false
+	trialReady := false
 	eventlogsCaptured := false
 	clockFinalized := false
 	finishHostClock := func() error {
@@ -915,6 +960,213 @@ func RunNetworkExperiment(
 	if err = h.waitForAllNodesReady(ctx, time.Duration(p.ReadinessNS)); err != nil {
 		return err
 	}
+	selectedReady := false
+	if p.GeneratorPrelaunch != nil {
+		if selectedObservers == nil {
+			return errors.New(
+				"generator prelaunch lacks a selected-chain observer",
+			)
+		}
+		ready, cancel := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
+		err = selectedObservers.AwaitSelectedReady(ready)
+		cancel()
+		if err != nil {
+			return err
+		}
+		selectedReady = true
+	}
+	verifyNodeEndpoints := func() error {
+		for i, node := range nodes {
+			if endpointErr := node.VerifyState(); endpointErr != nil {
+				return fmt.Errorf(
+					"%s state identity: %w", node.Spec.Name, endpointErr,
+				)
+			}
+			if endpointErr := node.VerifyEndpoint(
+				ctx,
+				p.Nodes[i].Endpoint.Address,
+			); endpointErr != nil {
+				return fmt.Errorf(
+					"%s NtN endpoint identity: %w", node.Spec.Name, endpointErr,
+				)
+			}
+			if endpointErr := node.VerifyEndpoint(
+				ctx,
+				p.Nodes[i].NtC,
+			); endpointErr != nil {
+				return fmt.Errorf(
+					"%s NtC endpoint identity: %w", node.Spec.Name, endpointErr,
+				)
+			}
+		}
+		return nil
+	}
+	disruptions := &experiment.SamplingDisruptions{}
+	startRuntimeSamplers := func() {
+		if runtimeSamplersStarted {
+			return
+		}
+		runtimeSamplersStarted = true
+		for i, node := range nodes {
+			if plan := p.Nodes[i].MempoolSampling; plan != nil {
+				ch := make(chan error, 1)
+				started := make(chan time.Time, 1)
+				samplerResults = append(samplerResults, ch)
+				samplerStarts = append(samplerStarts, started)
+				go func() {
+					defer close(ch)
+					err := experiment.SampleMempool(
+						sampling,
+						node,
+						p.Nodes[i].NtC,
+						p.NetworkMagic,
+						*plan,
+						j,
+						started,
+						disruptions,
+					)
+					if err != nil {
+						failRun(err)
+					}
+					ch <- err
+				}()
+			}
+		}
+		for i, node := range nodes {
+			if plan := p.Nodes[i].GoRuntimeSampling; plan != nil {
+				ch := make(chan error, 1)
+				started := make(chan time.Time, 1)
+				samplerResults = append(samplerResults, ch)
+				samplerStarts = append(samplerStarts, started)
+				go func() {
+					defer close(ch)
+					err := experiment.SampleGoRuntime(
+						sampling,
+						node,
+						*plan,
+						j,
+						started,
+						disruptions,
+					)
+					if err != nil {
+						failRun(err)
+					}
+					ch <- err
+				}()
+			}
+		}
+	}
+	endpointsVerified := false
+	if p.GeneratorPrelaunch != nil {
+		if err = verifyNodeEndpoints(); err != nil {
+			return err
+		}
+		endpointsVerified = true
+		configuredStart, baselineAt, baselineErr := verifyGeneratedGenesisBaseline(
+			p,
+			j,
+		)
+		if baselineErr != nil {
+			return baselineErr
+		}
+		startCtx, cancelStart := context.WithTimeout(
+			ctx,
+			time.Duration(p.ReadinessNS),
+		)
+		systemStartAt, startErr := verifyManagedPrelaunchSystemStarts(
+			startCtx,
+			p,
+			configuredStart,
+			nodes,
+			j,
+		)
+		cancelStart()
+		if startErr != nil {
+			return startErr
+		}
+		timing := beginPrelaunchMeasurement(p)
+		prelaunchTiming = &timing
+		start := timing.Start
+		if !time.Now().Before(start) {
+			return errors.New(
+				"generator prelaunch system start has already elapsed",
+			)
+		}
+		startRuntimeSamplers()
+		samplersAt, samplerErr := awaitSamplerStarts(ctx, samplerStarts, start)
+		if samplerErr != nil {
+			return samplerErr
+		}
+		generatorPlan := *p.Generator
+		prelaunchEnd := timing.terminationDeadline(p)
+		offers, cancel := context.WithDeadline(ctx, prelaunchEnd)
+		generator, err = experiment.StartGenerator(
+			offers,
+			generatorPlan,
+			p.ArtifactDirectory,
+			j,
+			transactions.generator,
+		)
+		if err != nil {
+			cancel()
+			return err
+		}
+		done := make(chan error, 1)
+		generatorResult = done
+		go func() {
+			defer cancel()
+			finishErr := generator.Finish(offers, prelaunchEnd)
+			if finishErr != nil {
+				failRun(finishErr)
+			}
+			done <- finishErr
+		}()
+		setupCtx, cancelSetup := context.WithDeadline(ctx, start)
+		setup, setupErr := generator.WaitSetup(setupCtx, start)
+		cancelSetup()
+		if setupErr != nil {
+			return setupErr
+		}
+		readiness := prelaunchReadiness{
+			GenesisBaseline: baselineAt,
+			SystemStart:     systemStartAt,
+			SamplerCount:    len(samplerStarts),
+			Samplers:        samplersAt,
+			SetupSource:     setup.At,
+			SetupObserved:   setup.ObservedAt,
+		}
+		if selectedObservers == nil {
+			return errors.New(
+				"generator prelaunch lacks a selected-chain observer group",
+			)
+		}
+		if terminationSatisfied(
+			*p.Termination,
+			selectedObservers.Group().Snapshots(),
+		) {
+			return errors.New(
+				"selected-chain termination target was reached before measurement",
+			)
+		}
+		if err = j.Append(
+			"controller",
+			0,
+			"trial.ready",
+			time.Now(),
+			observers.Group().Snapshots(),
+		); err != nil {
+			return err
+		}
+		trialReady = true
+		if err = timing.record(ctx, j, p, readiness); err != nil {
+			return err
+		}
+		if b, ok := tb.(*testing.B); ok {
+			b.StartTimer()
+			defer b.StopTimer()
+		}
+		measurementStarted = true
+	}
 	ready, cancelReady := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
 	initial, progressErr := awaitExperimentHeaderAbove(
 		ready,
@@ -927,7 +1179,7 @@ func RunNetworkExperiment(
 	if err != nil {
 		return err
 	}
-	if p.MinimumInitialUTxOEntries > 0 {
+	if requiresLiveInitialState(p) {
 		stateCtx, cancel := context.WithTimeout(
 			ctx,
 			time.Duration(p.ReadinessNS),
@@ -950,67 +1202,13 @@ func RunNetworkExperiment(
 			return err
 		}
 	}
-	disruptions := &experiment.SamplingDisruptions{}
-	for i, node := range nodes {
-		if err = node.VerifyState(); err != nil {
-			return fmt.Errorf("%s state identity: %w", node.Spec.Name, err)
-		}
-		if err = node.VerifyEndpoint(ctx, p.Nodes[i].Endpoint.Address); err != nil {
-			return fmt.Errorf(
-				"%s NtN endpoint identity: %w",
-				node.Spec.Name,
-				err,
-			)
-		}
-		if err = node.VerifyEndpoint(ctx, p.Nodes[i].NtC); err != nil {
-			return fmt.Errorf(
-				"%s NtC endpoint identity: %w",
-				node.Spec.Name,
-				err,
-			)
-		}
-		if plan := p.Nodes[i].MempoolSampling; plan != nil {
-			ch := make(chan error, 1)
-			samplerResults = append(samplerResults, ch)
-			go func() {
-				defer close(ch)
-				err := experiment.SampleMempool(
-					sampling,
-					node,
-					p.Nodes[i].NtC,
-					p.NetworkMagic,
-					*plan,
-					j,
-					disruptions,
-				)
-				if err != nil {
-					failRun(err)
-				}
-				ch <- err
-			}()
+	if !endpointsVerified {
+		if err = verifyNodeEndpoints(); err != nil {
+			return err
 		}
 	}
-	for i, node := range nodes {
-		if plan := p.Nodes[i].GoRuntimeSampling; plan != nil {
-			ch := make(chan error, 1)
-			samplerResults = append(samplerResults, ch)
-			go func() {
-				defer close(ch)
-				err := experiment.SampleGoRuntime(
-					sampling,
-					node,
-					*plan,
-					j,
-					disruptions,
-				)
-				if err != nil {
-					failRun(err)
-				}
-				ch <- err
-			}()
-		}
-	}
-	if selectedObservers != nil {
+	startRuntimeSamplers()
+	if selectedObservers != nil && !selectedReady {
 		ready, cancel := context.WithTimeout(ctx, time.Duration(p.ReadinessNS))
 		err = selectedObservers.AwaitSelectedReady(ready)
 		cancel()
@@ -1018,8 +1216,10 @@ func RunNetworkExperiment(
 			return err
 		}
 	}
-	if err = j.Append("controller", 0, "trial.ready", time.Now(), observers.Group().Snapshots()); err != nil {
-		return err
+	if !trialReady {
+		if err = j.Append("controller", 0, "trial.ready", time.Now(), observers.Group().Snapshots()); err != nil {
+			return err
+		}
 	}
 	for _, check := range p.Plutus {
 		checkCtx, cancel := context.WithTimeout(
@@ -1033,7 +1233,10 @@ func RunNetworkExperiment(
 		}
 	}
 	start := time.Now().Add(250 * time.Millisecond)
-	if p.Termination != nil {
+	if prelaunchTiming != nil {
+		start = prelaunchTiming.Start
+	}
+	if p.Termination != nil && !measurementStarted {
 		if selectedObservers == nil {
 			return errors.New(
 				"selected-chain termination lacks an observer group",
@@ -1047,25 +1250,36 @@ func RunNetworkExperiment(
 				"selected-chain termination target was reached before measurement",
 			)
 		}
-		start = time.Now()
+		if p.GeneratorPrelaunch == nil {
+			start = time.Now()
+		}
 	}
 	if peer != nil {
 		if err = peer.Start(start); err != nil {
 			return err
 		}
 	}
-	if err = waitExperimentTime(ctx, start); err != nil {
-		return err
-	}
-	if b, ok := tb.(*testing.B); ok {
-		b.StartTimer()
-		defer b.StopTimer()
-	}
-	if err = j.MeasureBoundary("start", start, time.Duration(p.MeasurementNS)); err != nil {
-		return err
+	if !measurementStarted {
+		if err = waitExperimentTime(ctx, start); err != nil {
+			return err
+		}
+		if b, ok := tb.(*testing.B); ok {
+			b.StartTimer()
+			defer b.StopTimer()
+		}
+		if err = j.MeasureBoundary(
+			"start",
+			start,
+			time.Duration(p.MeasurementNS),
+		); err != nil {
+			return err
+		}
 	}
 	end := start.Add(time.Duration(p.MeasurementNS))
-	if p.Generator != nil {
+	if prelaunchTiming != nil {
+		end = prelaunchTiming.end(p)
+	}
+	if p.Generator != nil && generator == nil {
 		generatorPlan := *p.Generator
 		// Validate has already rejected this omission for IO profiles.
 		if len(generatorPlan.Destinations) == 0 {
@@ -1135,7 +1349,11 @@ func RunNetworkExperiment(
 				"selected-chain termination lacks an observer group",
 			)
 		}
-		terminationCtx, cancel := context.WithDeadline(ctx, end)
+		terminationDeadline := selectedTerminationDeadline(start, p)
+		if prelaunchTiming != nil {
+			terminationDeadline = prelaunchTiming.terminationDeadline(p)
+		}
+		terminationCtx, cancel := context.WithDeadline(ctx, terminationDeadline)
 		var snapshots []ChainSnapshot
 		snapshots, err = awaitExperimentTermination(
 			terminationCtx,
@@ -1570,4 +1788,28 @@ func waitExperimentTime(ctx context.Context, at time.Time) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// Workbench's selected-chain watchdog adds this fixed tolerance after the
+// resolved shutdown time (workbench scenario.sh, pinned by the IO profile).
+const workbenchTerminationTolerance = 40 * time.Second
+
+func selectedTerminationDeadline(
+	start time.Time,
+	p NetworkExperiment,
+) time.Time {
+	duration := time.Duration(p.MeasurementNS)
+	if p.Termination != nil && p.IOProfile != nil &&
+		p.IOProfile.Lifecycle.ShutdownTimeNS != nil {
+		duration = time.Duration(*p.IOProfile.Lifecycle.ShutdownTimeNS)
+	}
+	if p.Termination != nil {
+		duration += workbenchTerminationTolerance
+	}
+	return start.Add(duration)
+}
+
+func reanchorExperimentTime(at time.Time) time.Time {
+	now := time.Now()
+	return now.Add(at.Sub(now))
 }
