@@ -8906,3 +8906,57 @@ func TestLedgerStateEvaluateTxRejectsSuppliedUtxoOverlap(t *testing.T) {
 	require.Len(t, overlapErr.Inputs, 1)
 	assert.Equal(t, inputs[0].String(), overlapErr.Inputs[0].String())
 }
+
+// spendingInputsTx narrows a transaction's spent inputs, so the inputs its
+// collateral and reference inputs name are reached only through those lists.
+type spendingInputsTx struct {
+	lcommon.Transaction
+	inputs []lcommon.TransactionInput
+}
+
+func (t spendingInputsTx) Inputs() []lcommon.TransactionInput { return t.inputs }
+
+// Collateral and reference inputs are refused on overlap as spent inputs
+// are, as Ogmios's inputsInAnyEra covers all three. In the fixture the
+// collateral is the second spent input, so the spent inputs are narrowed to
+// the first and each kind is named only through its own list.
+func TestSuppliedUtxoOverlapNamesCollateralAndReferenceInputs(t *testing.T) {
+	t.Parallel()
+	fx := loadUtxoMemoPreprodFixture(t)
+	collateral := fx.tx.Collateral()
+	references := fx.tx.ReferenceInputs()
+	require.Len(t, collateral, 1)
+	require.Len(t, references, 1)
+	tx := spendingInputsTx{
+		Transaction: fx.tx,
+		inputs:      fx.tx.Inputs()[:1],
+	}
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(1_000_000).
+		Build()
+	require.NoError(t, err)
+	supplied := map[utxoref.Key]lcommon.Utxo{}
+	for _, input := range []lcommon.TransactionInput{collateral[0], references[0]} {
+		supplied[utxoref.ForInput(input)] = lcommon.Utxo{Id: input, Output: output}
+	}
+
+	ls := fx.dingoLS
+	err = ls.ledgerDB().Run(
+		ls.ledgerDB().Begin(t.Context(), false),
+		func(txn ledgerdb.Txn) error {
+			return suppliedUtxoOverlap(t.Context(), ls, txn, tx, supplied)
+		},
+	)
+	overlapErr, ok := errors.AsType[*AdditionalUtxoOverlapError](err)
+	require.True(t, ok, "got %v", err)
+	named := []string{}
+	for _, input := range overlapErr.Inputs {
+		named = append(named, input.String())
+	}
+	assert.ElementsMatch(
+		t,
+		[]string{collateral[0].String(), references[0].String()},
+		named,
+	)
+}
