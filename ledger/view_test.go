@@ -8873,3 +8873,36 @@ func TestGenesisKeyDelegationThroughEraValidation(t *testing.T) {
 	require.False(t, errors.As(err, &duplicateDelegate), "%v", err)
 	require.False(t, errors.As(err, &duplicateVRF), "%v", err)
 }
+
+// A supplied UTxO for an input the ledger also holds is refused, as Ogmios
+// refuses an additionalUtxoSet that overlaps the UTxOs it fetches, rather
+// than letting the supplied entry shadow the stored one.
+func TestLedgerStateEvaluateTxRejectsSuppliedUtxoOverlap(t *testing.T) {
+	t.Parallel()
+	fx := loadUtxoMemoPreprodFixture(t)
+	inputs := fx.tx.Inputs()
+	require.NotEmpty(t, inputs)
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(1_000_000).
+		Build()
+	require.NoError(t, err)
+	notStored, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0xee}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+
+	_, _, _, err = fx.dingoLS.EvaluateTxWithUtxosContext(
+		t.Context(),
+		fx.tx,
+		[]lcommon.Utxo{
+			{Id: inputs[0], Output: output},
+			{Id: notStored, Output: output},
+		},
+	)
+	overlapErr, ok := errors.AsType[*AdditionalUtxoOverlapError](err)
+	require.True(t, ok, "got %v", err)
+	require.Len(t, overlapErr.Inputs, 1)
+	assert.Equal(t, inputs[0].String(), overlapErr.Inputs[0].String())
+}

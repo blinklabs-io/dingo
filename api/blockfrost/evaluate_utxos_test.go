@@ -126,7 +126,6 @@ func TestParseAdditionalUtxoSetRejectsMalformedEntries(t *testing.T) {
 		"two languages":    `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v1":"00","plutus:v2":"00"}}]`,
 		"empty script":     `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v2":""}}]`,
 		"non-hex script":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v2":"zz"}}]`,
-		"duplicate asset":  `[` + in + `,{` + addr + `,"value":{"coins":1,"assets":{"` + suppliedPolicy + `":1,"` + suppliedPolicy + `.":2}}}]`,
 		"short key hash":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"native":{"all":["aa"]}}}]`,
 		"unknown clause":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"native":{"some":[]}}}]`,
 	} {
@@ -225,4 +224,22 @@ func TestParseAdditionalUtxoBase16Address(t *testing.T) {
 	addrBytes, err := utxos[0].Output.Address().Bytes()
 	require.NoError(t, err)
 	assert.Equal(t, addrHex, hex.EncodeToString(addrBytes))
+}
+
+// "P" and "P." name the same asset, and Ogmios sums a repeated asset's
+// quantities.
+func TestParseAdditionalUtxoSumsRepeatedAsset(t *testing.T) {
+	t.Parallel()
+	entry := `[{"txId":"` + suppliedTxID + `","index":0},` +
+		`{"address":"addr_test1wql5z3vh409n6694ga6yh3fcpwhgnnj6n6rdnrsu72q776gkxjpdv",` +
+		`"value":{"coins":1,"assets":{"` + suppliedPolicy + `":1,"` +
+		suppliedPolicy + `.":2}}}]`
+	utxos, err := parseAdditionalUtxoSet([]json.RawMessage{json.RawMessage(entry)})
+	require.NoError(t, err)
+	policy := lcommon.NewBlake2b224(mustDecodeHex(t, suppliedPolicy))
+	assert.Equal(
+		t,
+		int64(3),
+		utxos[0].Output.Assets().Asset(policy, nil).Int64(),
+	)
 }

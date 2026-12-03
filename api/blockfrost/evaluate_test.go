@@ -30,6 +30,7 @@ import (
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -208,6 +209,49 @@ func TestHandleTransactionEvaluateIncompatibleEra(t *testing.T) {
 		t,
 		map[string]any{
 			"EvaluationFailure": map[string]any{"IncompatibleEra": "Mary"},
+		},
+		got["result"],
+	)
+}
+
+// An additionalUtxoSet entry the ledger also holds is reported as Ogmios
+// reports it, naming the overlapping inputs.
+func TestHandleTransactionEvaluateAdditionalUtxoOverlap(t *testing.T) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		2,
+	)
+	require.NoError(t, err)
+	node := &mockNode{
+		transactionEvaluationErr: fmt.Errorf(
+			"%w: %w",
+			ErrTransactionEvaluation,
+			&ledger.AdditionalUtxoOverlapError{
+				Inputs: []lcommon.TransactionInput{input},
+			},
+		),
+	}
+	w := postEvaluate(
+		t,
+		node,
+		"/api/v0/utils/txs/evaluate",
+		"application/cbor",
+		hex.EncodeToString(rawEvaluateTxCbor),
+	)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+	assert.Equal(
+		t,
+		map[string]any{
+			"EvaluationFailure": map[string]any{
+				"AdditionalUtxoOverlap": []any{
+					map[string]any{"txId": suppliedTxID, "index": float64(2)},
+				},
+			},
 		},
 		got["result"],
 	)

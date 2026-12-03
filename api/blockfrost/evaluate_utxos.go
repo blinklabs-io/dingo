@@ -331,11 +331,11 @@ func (v ogmiosValue) toOutputValue() (mary.MaryTransactionOutputValue, error) {
 				map[cbor.ByteString]lcommon.MultiAssetTypeOutput,
 			)
 		}
-		// "P" and "P." name the same asset; taking either would depend on
-		// map order, so a duplicate is refused.
+		// "P" and "P." name the same asset, and Ogmios sums the
+		// quantities of a repeated asset.
 		assetName := cbor.NewByteString(name)
-		if _, dup := assets[policyID][assetName]; dup {
-			return result, fmt.Errorf("asset %q: named twice", unit)
+		if prior, ok := assets[policyID][assetName]; ok {
+			amount = new(big.Int).Add(prior, amount)
 		}
 		assets[policyID][assetName] = amount
 	}

@@ -70,7 +70,7 @@ type TransactionEvaluationResult struct {
 // transactionEvaluationFailure is the result of an evaluation Ogmios refuses
 // for a reason other than a script failure.
 type transactionEvaluationFailure struct {
-	EvaluationFailure map[string]string `json:"EvaluationFailure"`
+	EvaluationFailure map[string]any `json:"EvaluationFailure"`
 }
 
 // ogmiosReflection is the reflection object attached to each response,
@@ -294,8 +294,30 @@ func (b *Blockfrost) evaluateTransaction(
 				w,
 				http.StatusOK,
 				newTransactionEvaluationEnvelope(transactionEvaluationFailure{
-					EvaluationFailure: map[string]string{
+					EvaluationFailure: map[string]any{
 						"IncompatibleEra": eraErr.Era,
+					},
+				}),
+			)
+			return
+		}
+		if overlapErr, ok := errors.AsType[*ledger.AdditionalUtxoOverlapError](
+			err,
+		); ok {
+			inputs := make([]ogmiosTxIn, 0, len(overlapErr.Inputs))
+			for _, input := range overlapErr.Inputs {
+				index := input.Index()
+				inputs = append(inputs, ogmiosTxIn{
+					TxID:  input.Id().String(),
+					Index: &index,
+				})
+			}
+			writeJSON(
+				w,
+				http.StatusOK,
+				newTransactionEvaluationEnvelope(transactionEvaluationFailure{
+					EvaluationFailure: map[string]any{
+						"AdditionalUtxoOverlap": inputs,
 					},
 				}),
 			)
