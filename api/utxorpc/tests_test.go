@@ -1567,7 +1567,15 @@ func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Empty(t, read.Msg.GetItems())
-	require.NotNil(t, read.Msg.GetLedgerTip())
+	tip := h.LS.Tip()
+	require.Equal(t, tip.Point.Slot, read.Msg.GetLedgerTip().GetSlot())
+	require.Equal(t, tip.Point.Hash, read.Msg.GetLedgerTip().GetHash())
+	require.Equal(t, tip.BlockNumber, read.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		read.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 func TestConnect_ReadTx(t *testing.T) {
