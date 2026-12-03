@@ -72,6 +72,11 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			"inputs_per_tx":2,"outputs_per_tx":2,
 			"tx_fee":1000000,"tx_count":900,"add_tx_size":100
 		},
+		"tracer":{
+			"ekg":false,
+			"withresources":false,
+			"timeseries":false
+		},
 		"node":{
 			"utxo_lsmt":false,
 			"ssd_directory":null,
@@ -141,6 +146,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		ArtifactRevisions: map[string]string{
 			"cardano-node": IOProfileSourceRevision,
 		},
+		Tracer: &IOProfileTracer{},
 		ReferenceNode: IOProfileReferenceNode{
 			TraceForwarding:  true,
 			TracingBackend:   "trace-dispatcher",
@@ -159,6 +165,122 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			},
 		},
 	}, map[string]string{path: digest}
+}
+
+func TestIOProfileResolutionRequiresCompleteResolvedTracerSettings(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, field := range []string{"", "ekg", "withresources", "timeseries"} {
+		name := field
+		if name == "" {
+			name = "tracer"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					if field == "" {
+						delete(document, "tracer")
+						return
+					}
+					delete(document["tracer"].(map[string]any), field)
+				},
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "resolved IO profile lacks complete tracer settings")
+		})
+	}
+}
+
+func TestIOProfileResolutionPinsResolvedTracerSettings(t *testing.T) {
+	t.Parallel()
+	tests := map[string]func(*IOProfileTracer){
+		"ekg":           func(tracer *IOProfileTracer) { tracer.EKG = true },
+		"withresources": func(tracer *IOProfileTracer) { tracer.WithResources = true },
+		"timeseries":    func(tracer *IOProfileTracer) { tracer.Timeseries = true },
+	}
+	for field, mutate := range tests {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					document["tracer"].(map[string]any)[field] = true
+				},
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "declared IO tracer settings differ from the resolved profile")
+
+			mutate(profile.Tracer)
+			require.NoError(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			))
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsIncompleteDeclaredOrExtendedResolvedTracer(
+	t *testing.T,
+) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	profile.Tracer = nil
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "declared IO profile lacks tracer settings")
+	for _, field := range []string{"ekg", "withresources", "timeseries"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			raw, err := json.Marshal(profile)
+			require.NoError(t, err)
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			delete(document["tracer"].(map[string]any), field)
+			raw, err = json.Marshal(document)
+			require.NoError(t, err)
+			var decoded IOProfileResolution
+			require.NoError(t, json.Unmarshal(raw, &decoded))
+			require.ErrorContains(t, decoded.Validate(
+				decoded.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "declared IO tracer lacks "+field)
+		})
+	}
+
+	profile, declared = ioProfileFixture(t)
+	rewriteIOProfileFixture(
+		t,
+		&profile,
+		declared,
+		func(document map[string]any) {
+			document["tracer"].(map[string]any)["other"] = false
+		},
+	)
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "unknown field \"other\"")
 }
 
 func rewriteIOProfileFixture(

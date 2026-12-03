@@ -213,6 +213,9 @@ func ioRecordingProfile(
 			"tx_count": 45, "inputs_per_tx": 2, "outputs_per_tx": 2,
 			"tx_fee": 1_000_000, "add_tx_size": 100,
 		},
+		"tracer": map[string]any{
+			"ekg": false, "withresources": false, "timeseries": false,
+		},
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 			"snapshot_interval_override": 0,
@@ -282,6 +285,7 @@ func ioRecordingProfile(
 			InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
 			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
+		Tracer: &experiment.IOProfileTracer{},
 		ReferenceNode: experiment.IOProfileReferenceNode{
 			TracingBackend: "trace-dispatcher", RTSFlagsOverride: []string{},
 		},

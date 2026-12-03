@@ -110,7 +110,11 @@ selection, SSD placement,
 trace forwarding and backend, GHC RTS overrides and heap limit without
 relabeling them as shared Dingo settings. These fields and
 `node.verbatim.EnableP2P` must be present and are bound to the checksummed
-resolved-profile artifact; `EnableP2P` must be true. A profile identity with
+resolved-profile artifact; `EnableP2P` must be true. The separate tracer
+service contract retains the resolved `ekg`, `withresources` and `timeseries`
+booleans exactly. All three fields are required, but recording them does not
+declare a managed tracer process or make forwarding-enabled profiles
+executable. A profile identity with
 missing inputs, changed bytes, settings for an unmeasured node or a duration
 different from the measurement window is rejected before process launch.
 

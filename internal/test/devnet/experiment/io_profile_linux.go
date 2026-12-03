@@ -80,6 +80,88 @@ type IOProfileProcessBinding struct {
 	ReferenceTxConfiguration *ReferenceTxConfiguration
 }
 
+// IOProfileTracer retains the standalone tracer-service settings selected by
+// the resolved profile. It describes the reference workbench service and does
+// not declare that the live Dingo preparer can start that service.
+type IOProfileTracer struct {
+	EKG           bool `json:"ekg"`
+	WithResources bool `json:"withresources"`
+	Timeseries    bool `json:"timeseries"`
+	decoded       bool
+	present       uint8
+}
+
+const (
+	ioProfileTracerEKG uint8 = 1 << iota
+	ioProfileTracerWithResources
+	ioProfileTracerTimeseries
+	ioProfileTracerAllFields = 1<<iota - 1
+)
+
+var ioProfileTracerFields = []struct {
+	name string
+	mask uint8
+}{
+	{"ekg", ioProfileTracerEKG},
+	{"withresources", ioProfileTracerWithResources},
+	{"timeseries", ioProfileTracerTimeseries},
+}
+
+// UnmarshalJSON retains required-field presence for false-valued toggles.
+func (s *IOProfileTracer) UnmarshalJSON(data []byte) error {
+	type value IOProfileTracer
+	var decoded value
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("declared IO tracer settings have trailing data")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var present uint8
+	for _, field := range ioProfileTracerFields {
+		raw, ok := fields[field.name]
+		if !ok {
+			continue
+		}
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return fmt.Errorf(
+				"declared IO tracer %s must not be null",
+				field.name,
+			)
+		}
+		present |= field.mask
+	}
+	*s = IOProfileTracer(decoded)
+	s.decoded = true
+	s.present = present
+	return nil
+}
+
+func (s IOProfileTracer) validatePresence() error {
+	if !s.decoded || s.present == ioProfileTracerAllFields {
+		return nil
+	}
+	for _, field := range ioProfileTracerFields {
+		if s.present&field.mask == 0 {
+			return fmt.Errorf("declared IO tracer lacks %s", field.name)
+		}
+	}
+	return nil
+}
+
+func (s IOProfileTracer) equal(other IOProfileTracer) bool {
+	return s.EKG == other.EKG &&
+		s.WithResources == other.WithResources &&
+		s.Timeseries == other.Timeseries
+}
+
 // IOProfileReferenceNode retains the reference node settings selected by the
 // resolved profile. These values describe the reference process rather than a
 // shared implementation-neutral storage, runtime, or tracing configuration.
@@ -744,6 +826,7 @@ type IOProfileResolution struct {
 	Cluster            *IOProfileDeployment             `json:"cluster"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
+	Tracer             *IOProfileTracer                 `json:"tracer"`
 	ReferenceNode      IOProfileReferenceNode           `json:"reference_node"`
 	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
 }
@@ -941,7 +1024,8 @@ type ioResolvedProfile struct {
 			Redeemer json.RawMessage `json:"redeemer"`
 		} `json:"plutus"`
 	} `json:"generator"`
-	Node struct {
+	Tracer *ioResolvedTracer `json:"tracer"`
+	Node   struct {
 		UTxOLSMT              *bool            `json:"utxo_lsmt"`
 		SSDDirectory          ioNullableString `json:"ssd_directory"`
 		TraceForwarding       *bool            `json:"tracer"`
@@ -963,6 +1047,28 @@ type ioResolvedProfile struct {
 		GeneratorDuration json.Number  `json:"generator_duration"`
 		ShutdownTime      *json.Number `json:"shutdown_time"`
 	} `json:"derived"`
+}
+
+type ioResolvedTracer struct {
+	EKG           *bool `json:"ekg"`
+	WithResources *bool `json:"withresources"`
+	Timeseries    *bool `json:"timeseries"`
+}
+
+func (t *ioResolvedTracer) UnmarshalJSON(data []byte) error {
+	type plain ioResolvedTracer
+	var decoded plain
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("resolved IO tracer settings have trailing data")
+	}
+	*t = ioResolvedTracer(decoded)
+	return nil
 }
 
 type ioNullableString struct {
@@ -1143,6 +1249,21 @@ func (p IOProfileResolution) validateResolved(
 			"declared IO deployment differs from the resolved profile",
 		)
 	}
+	wantTracer, err := resolved.tracer()
+	if err != nil {
+		return err
+	}
+	if p.Tracer == nil {
+		return errors.New("declared IO profile lacks tracer settings")
+	}
+	if err = p.Tracer.validatePresence(); err != nil {
+		return err
+	}
+	if !p.Tracer.equal(wantTracer) {
+		return errors.New(
+			"declared IO tracer settings differ from the resolved profile",
+		)
+	}
 	wantReferenceNode, err := resolved.referenceNode()
 	if err != nil {
 		return err
@@ -1253,6 +1374,20 @@ func (p IOProfileResolution) validateScenarioResolution(
 		)
 	}
 	return nil
+}
+
+func (p ioResolvedProfile) tracer() (IOProfileTracer, error) {
+	if p.Tracer == nil || p.Tracer.EKG == nil ||
+		p.Tracer.WithResources == nil || p.Tracer.Timeseries == nil {
+		return IOProfileTracer{}, errors.New(
+			"resolved IO profile lacks complete tracer settings",
+		)
+	}
+	return IOProfileTracer{
+		EKG:           *p.Tracer.EKG,
+		WithResources: *p.Tracer.WithResources,
+		Timeseries:    *p.Tracer.Timeseries,
+	}, nil
 }
 
 func (p ioResolvedProfile) scenarioContract() (

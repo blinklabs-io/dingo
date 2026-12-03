@@ -579,7 +579,9 @@ selected-chain follower that preserves original full-block CBOR, observed
 rollback history and the final canonical path. A resolved IO profile slot
 termination target expands that follower role to every eligible node and ends
 measurement only after every connected selected chain reaches the target. The
-declared duration remains the maximum, and profiles without a target retain
+resolved profile also binds every standalone tracer-service toggle without
+claiming that the benchmark owns or can launch that service. The declared
+duration remains the maximum, and profiles without a target retain
 their fixed window. A positive declared margin beyond the full generator
 duration is necessary because the initial caught-up barrier precedes measurement
 and generator startup. The margin alone does not establish executability:
