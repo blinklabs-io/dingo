@@ -120,9 +120,9 @@ func ceilRat(value *big.Rat) *big.Int {
 }
 
 // SummarizeIOTransactionProjection applies the pinned MachPerf equations to an
-// already filtered slot population. A missing CPU sample invalidates the CPU
-// projection rather than contributing zero or silently shrinking its sample
-// denominator.
+// already filtered slot population. CPU share is averaged over the qualified
+// resource samples and projected across the complete analysed slot duration;
+// the distinct sample and slot denominators remain explicit.
 func SummarizeIOTransactionProjection(
 	slots []IOTransactionProjectionSlot,
 	slotLengthNS uint64,
@@ -218,12 +218,8 @@ func SummarizeIOTransactionProjection(
 	switch {
 	case result.Collected == 0:
 		cpu.Unavailable = "zero IO collected population"
-	case cpu.MissingSamples > 0:
-		cpu.Unavailable = "analysed slots contain missing or unqualified CPU samples"
-	case cpu.SampleDenominator != result.AnalysedSlots:
-		return nil, errors.New(
-			"IO CPU sample denominator does not match analysed slots",
-		)
+	case cpu.SampleDenominator == 0:
+		cpu.Unavailable = "analysed slots contain no qualified CPU samples"
 	default:
 		denominator := new(big.Rat).SetUint64(cpu.SampleDenominator)
 		meanLower := new(big.Rat).Quo(shareLower, denominator)

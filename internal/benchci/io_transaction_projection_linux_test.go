@@ -84,7 +84,45 @@ func TestIOTransactionProjectionMatchesPinnedMachPerfEquations(t *testing.T) {
 	)
 }
 
-func TestIOTransactionProjectionKeepsMissingAndZeroDenominatorsUnavailable(
+func TestIOTransactionProjectionMatchesPinnedMissingResourceSamples(
+	t *testing.T,
+) {
+	t.Parallel()
+	slots := make([]IOTransactionProjectionSlot, 15)
+	for i := range slots {
+		slot := uint64(i)
+		slots[i] = IOTransactionProjectionSlot{
+			ID: "slot-" + fmtUint(slot), Slot: slot,
+			AcceptedComplete: true,
+		}
+		if i != 3 && i != 11 {
+			slots[i].CPU = ioCPUFixture(slot+1, "1/2")
+		}
+	}
+	slots[2].Collected = 10
+	slots[2].Accepted = 7
+	slots[6].Collected = 5
+	slots[6].Accepted = 5
+
+	result, err := SummarizeIOTransactionProjection(
+		slots,
+		uint64(time.Second),
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(13), result.SampledCPUPerCollected.SampleDenominator)
+	require.Equal(t, uint64(2), result.SampledCPUPerCollected.MissingSamples)
+	require.Equal(
+		t,
+		uint64(15_000_000_000),
+		result.SampledCPUPerCollected.AnalysedNanoseconds,
+	)
+	require.Equal(t, "1/2", *result.SampledCPUPerCollected.MeanCoresLower)
+	require.Equal(t, "15/2", *result.SampledCPUPerCollected.CPUSecondsLower)
+	require.Equal(t, "500", *result.SampledCPUPerCollected.MillisecondsLower)
+	require.Empty(t, result.SampledCPUPerCollected.Unavailable)
+}
+
+func TestIOTransactionProjectionUsesQualifiedSamplesAndKeepsZeroUnavailable(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -108,9 +146,21 @@ func TestIOTransactionProjectionKeepsMissingAndZeroDenominatorsUnavailable(
 		uint64(time.Second),
 	)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, result.SampledCPUPerCollected.MissingSamples)
+	require.Equal(t, uint64(1), result.SampledCPUPerCollected.MissingSamples)
+	require.Equal(t, uint64(1), result.SampledCPUPerCollected.SampleDenominator)
+	require.Equal(t, "1000", *result.SampledCPUPerCollected.MillisecondsLower)
+	require.Empty(t, result.SampledCPUPerCollected.Unavailable)
+
+	noSamples := []IOTransactionProjectionSlot{{
+		ID: "slot-1", Slot: 1, Collected: 1, AcceptedComplete: true,
+	}}
+	result, err = SummarizeIOTransactionProjection(
+		noSamples,
+		uint64(time.Second),
+	)
+	require.NoError(t, err)
 	require.Nil(t, result.SampledCPUPerCollected.MillisecondsLower)
-	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "missing")
+	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "qualified")
 
 	zero := []IOTransactionProjectionSlot{{
 		ID: "slot-1", Slot: 1, AcceptedComplete: true, CPU: ioCPUFixture(2, "1/2"),
@@ -504,7 +554,7 @@ func TestReferenceIOTransactionProjectionTreatsFirstResourceSampleAsBaseline(
 	)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, result.SampledCPUPerCollected.MissingSamples)
-	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "missing")
+	require.Contains(t, result.SampledCPUPerCollected.Unavailable, "qualified")
 	require.Nil(t, result.SampledCPUPerCollected.MillisecondsLower)
 }
 

@@ -713,9 +713,12 @@ Recorded node resources may additionally carry an
 collected, accepted and projected-rejection totals follow the pinned locli
 `MachPerf` equations and retain their exact denominator. Its sampled CPU per
 collected transaction uses the mean of qualified per-slot `CentiCpu` shares
-over the full analysed slot duration. A missing baseline, sample, timing bound
-or transaction denominator leaves that projection unavailable; it never
-contributes zero. These IO-named projections do not replace actual admission
+over the full analysed slot duration. Missing samples remain counted and do
+not contribute zero; as in pinned `locli`, the qualified-sample mean is applied
+to the complete analysed duration. Slots without a baseline-to-sample interval
+or timing bound remain missing. The projection is unavailable when no qualified
+CPU sample exists or the collected-transaction population is zero. These
+IO-named projections do not replace actual admission
 verdict populations or the cumulative whole-window CPU-per-processed result.
 When source evidence cannot construct the projection,
 `io_transaction_projection_unavailable` retains the reason instead of a
