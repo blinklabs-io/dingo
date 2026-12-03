@@ -57,6 +57,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
@@ -3187,6 +3188,7 @@ func fillAlonzoPParamsInfo(
 	info.CollateralPercent = &collateralPercent
 	maxCollInputs := uintToInt(maxCollateralInputs)
 	info.MaxCollateralInputs = &maxCollInputs
+	info.CostModels = costModelsNamed(costModels)
 	info.CostModelsRaw = costModelsRaw(costModels)
 }
 
@@ -3280,6 +3282,49 @@ func costModelsRaw(models map[uint][]int64) *any {
 	}
 	var result any = out
 	return &result
+}
+
+// costModelsNamed renders cost models keyed by Plutus version name, each a
+// map from parameter name to value, matching the Blockfrost cost_models
+// field. The ledger stores a model as a bare list whose order is the Plutus
+// ParamName enumeration of that language, so the names come from the same
+// tables the evaluator uses. A value past the end of a table, which only a
+// newer protocol could add, is keyed by its list index so it is not lost. It
+// returns nil when the era carries no cost models.
+func costModelsNamed(models map[uint][]int64) *any {
+	if len(models) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]int64, len(models))
+	for version, model := range models {
+		names := costModelParamNames(version)
+		named := make(map[string]int64, len(model))
+		for i, value := range model {
+			if i < len(names) {
+				named[names[i]] = value
+			} else {
+				named[strconv.Itoa(i)] = value
+			}
+		}
+		out[plutusVersionName(version)] = named
+	}
+	var result any = out
+	return &result
+}
+
+func costModelParamNames(version uint) []string {
+	switch version {
+	case 0:
+		return lang.CostModelParamNamesV1
+	case 1:
+		return lang.CostModelParamNamesV2
+	case 2:
+		return lang.CostModelParamNamesV3
+	case 3:
+		return lang.CostModelParamNamesV4
+	default:
+		return nil
+	}
 }
 
 func plutusVersionName(version uint) string {

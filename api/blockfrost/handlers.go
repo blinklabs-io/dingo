@@ -2208,6 +2208,7 @@ func protocolParamsResponse(
 		MinPoolCost:           info.MinPoolCost,
 		CoinsPerUtxoSize:      info.CoinsPerUtxoSize,
 		CoinsPerUtxoWord:      info.CoinsPerUtxoSize,
+		CostModels:            info.CostModels,
 		PriceMem:              info.PriceMem,
 		PriceStep:             info.PriceStep,
 		MaxTxExMem:            info.MaxTxExMem,
