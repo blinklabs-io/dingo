@@ -450,6 +450,9 @@ func (p NetworkExperiment) Validate() error {
 			); err != nil {
 				return err
 			}
+			if err := validateIOProfileProcessSettings(p.IOProfile, p.Nodes); err != nil {
+				return err
+			}
 			profileTermination, err := p.IOProfile.ChainTermination()
 			if err != nil {
 				return err
@@ -504,6 +507,23 @@ func (p NetworkExperiment) Validate() error {
 		}
 	}
 	return p.validateActions()
+}
+
+func validateIOProfileProcessSettings(
+	profile *experiment.IOProfileResolution,
+	nodes []ExperimentNode,
+) error {
+	bindings := make([]experiment.IOProfileProcessBinding, 0, len(nodes))
+	for _, node := range nodes {
+		bindings = append(bindings, experiment.IOProfileProcessBinding{
+			Process:                  node.Process,
+			Eligible:                 node.Eligible,
+			IsDingo:                  node.Endpoint.IsDingo,
+			IsReference:              node.Endpoint.IsReference,
+			ReferenceTxConfiguration: node.ReferenceTxConfiguration,
+		})
+	}
+	return profile.ValidateProcessSettings(bindings)
 }
 
 func validateIOPlutusWorkload(

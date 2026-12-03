@@ -752,6 +752,16 @@ func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(
 
 	profile, declared = ioProfileFixture(t)
 	settings := profile.NodeSettings["node-0"]
+	settings.TransactionSubmissionStartupNS = nil
+	profile.NodeSettings["node-0"] = settings
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	profile, declared = ioProfileFixture(t)
+	settings = profile.NodeSettings["node-0"]
 	settings.RuntimeOptions = nil
 	profile.NodeSettings["node-0"] = settings
 	require.ErrorContains(t, profile.Validate(

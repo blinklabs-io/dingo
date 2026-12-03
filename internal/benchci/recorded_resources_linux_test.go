@@ -39,6 +39,14 @@ import (
 )
 
 func resourceNativeStream(t *testing.T, extra ...func(trace.Tracer)) []byte {
+	return resourceNativeStreamFixture(t, true, extra...)
+}
+
+func resourceNativeStreamFixture(
+	t *testing.T,
+	includeSnapshot bool,
+	extra ...func(trace.Tracer),
+) []byte {
 	t.Helper()
 	var raw bytes.Buffer
 	exporter, err := stdouttrace.New(
@@ -62,20 +70,22 @@ func resourceNativeStream(t *testing.T, extra ...func(trace.Tracer)) []byte {
 			))
 		span.End()
 	}
-	start := time.Now()
-	_, snapshot := provider.Tracer(tracing.Name).
-		Start(t.Context(), "snapshot.local", trace.WithTimestamp(start), trace.WithAttributes(
-			attribute.String("snapshot.trigger", "manual"),
-			attribute.String("snapshot.outcome", "completed"),
-			attribute.Bool("snapshot.finalized", true),
-			attribute.Bool("snapshot.tip_known", true),
-			attribute.Int64("snapshot.duration_ns", 5_000_000),
-			attribute.String("snapshot.tip_slot", "42"),
-			attribute.String("snapshot.tip_block_number", "7"),
-			attribute.String("snapshot.tip_hash", strings.Repeat("b", 64)),
-		),
-		)
-	snapshot.End(trace.WithTimestamp(start.Add(5 * time.Millisecond)))
+	if includeSnapshot {
+		start := time.Now()
+		_, snapshot := provider.Tracer(tracing.Name).
+			Start(t.Context(), "snapshot.local", trace.WithTimestamp(start), trace.WithAttributes(
+				attribute.String("snapshot.trigger", "manual"),
+				attribute.String("snapshot.outcome", "completed"),
+				attribute.Bool("snapshot.finalized", true),
+				attribute.Bool("snapshot.tip_known", true),
+				attribute.Int64("snapshot.duration_ns", 5_000_000),
+				attribute.String("snapshot.tip_slot", "42"),
+				attribute.String("snapshot.tip_block_number", "7"),
+				attribute.String("snapshot.tip_hash", strings.Repeat("b", 64)),
+			),
+			)
+		snapshot.End(trace.WithTimestamp(start.Add(5 * time.Millisecond)))
+	}
 	for _, observe := range extra {
 		observe(provider.Tracer(tracing.Name))
 	}

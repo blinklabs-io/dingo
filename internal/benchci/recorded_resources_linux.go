@@ -1473,6 +1473,23 @@ func readResourceRecording(
 		); err != nil {
 			return nil, fmt.Errorf("IO profile declaration: %w", err)
 		}
+		bindings := make(
+			[]experiment.IOProfileProcessBinding,
+			0,
+			len(plan.Nodes),
+		)
+		for _, node := range plan.Nodes {
+			bindings = append(bindings, experiment.IOProfileProcessBinding{
+				Process:                  node.Process,
+				Eligible:                 node.Eligible,
+				IsDingo:                  node.Endpoint.IsDingo,
+				IsReference:              node.Endpoint.IsReference,
+				ReferenceTxConfiguration: node.ReferenceTxConfiguration,
+			})
+		}
+		if err := resolved.ValidateProcessSettings(bindings); err != nil {
+			return nil, fmt.Errorf("IO profile process settings: %w", err)
+		}
 		profileTermination, err := resolved.ChainTermination()
 		if err != nil {
 			return nil, fmt.Errorf("IO profile declaration: %w", err)

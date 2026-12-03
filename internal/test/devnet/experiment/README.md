@@ -96,8 +96,12 @@ resolved profile, genesis, protocol-parameter, topology, dataset, generator,
 filter, snapshot-policy and node-configuration input is either a checksummed
 process input or has an explicit non-applicability reason. Per-process
 transaction-submission startup, storage providers, runtime options, tracing
-and snapshot policy remain implementation-specific declarations. The resolved
-reference-node contract separately retains LSMT selection, SSD placement,
+and snapshot policy remain implementation-specific declarations. For an
+eligible reference process, the declared transaction-submission startup must
+be zero and the selected, checksummed node configuration must contain numeric
+`TxSubmissionInitDelay: 0`. The Dingo declaration is null because that setting
+does not apply. The resolved reference-node contract separately retains LSMT
+selection, SSD placement,
 trace forwarding and backend, GHC RTS overrides and heap limit without
 relabeling them as shared Dingo settings. These fields and
 `node.verbatim.EnableP2P` must be present and are bound to the checksummed

@@ -380,8 +380,12 @@ func TestPopulateIOTransactionProjectionUsesAttestedReferenceEvidence(
 	require.Nil(t, recording.Nodes[1].IOTransactionProjection)
 }
 
-func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
-	t.Parallel()
+func ioProfileResourceRecordingFixture(
+	t *testing.T,
+	native bool,
+	mutate func(*resourcePlan),
+) string {
+	t.Helper()
 	entry := experiment.IOProfileCatalog()[0]
 	resolvedPath := filepath.Join(t.TempDir(), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
@@ -430,7 +434,18 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 	))
 	generatorDigest, err := experiment.FileSHA256(generatorPath)
 	require.NoError(t, err)
-	startup := int64(0)
+	referencePath := filepath.Join(filepath.Dir(resolvedPath), "reference.json")
+	referenceRaw := []byte(
+		`{"TxSubmissionInitDelay":0,"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Info","backends":["Stdout MachineFormat"]},"TxSubmission.TxInbound":{"severity":"Debug"}}}`,
+	)
+	require.NoError(t, os.WriteFile(referencePath, referenceRaw, 0o600))
+	referenceDigest, err := experiment.FileSHA256(referencePath)
+	require.NoError(t, err)
+	var startup *int64
+	if !native {
+		zero := int64(0)
+		startup = &zero
+	}
 	inputs := map[string]experiment.IOProfileInput{}
 	for _, name := range []string{
 		"resolved-profile", "genesis", "protocol-parameters", "topology",
@@ -487,7 +502,7 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		ArtifactRevisions: map[string]string{"registry": "fixture"},
 		NodeSettings: map[string]experiment.IOProfileNodeSettings{
 			"node": {
-				TransactionSubmissionStartupNS: &startup,
+				TransactionSubmissionStartupNS: startup,
 				StorageBackend:                 "fixture",
 				RuntimeOptions:                 []string{},
 				TracingMode:                    "fixture",
@@ -495,9 +510,17 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 			},
 		},
 	}
+	var declaredProcess experiment.ProcessSpec
+	var streamOverride [][]byte
+	if native {
+		streamOverride = append(
+			streamOverride,
+			resourceNativeStreamFixture(t, false),
+		)
+	}
 	directory := resourceRecordingFixture(
 		t,
-		false,
+		native,
 		func(rows []experiment.Record) []experiment.Record {
 			for i := range rows {
 				switch rows[i].Kind {
@@ -524,6 +547,22 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 					plan.Nodes[0].Process.InputFiles = map[string]string{
 						resolvedPath: resolvedDigest,
 					}
+					if !native {
+						plan.Nodes[0].Process.Arguments = []string{
+							"run", "--config", referencePath,
+						}
+						plan.Nodes[0].Process.InputFiles[referencePath] =
+							referenceDigest
+						plan.Nodes[0].ReferenceTxConfiguration =
+							&experiment.ReferenceTxConfiguration{
+								Path: referencePath,
+								JSON: referenceRaw,
+							}
+					}
+					if mutate != nil {
+						mutate(&plan)
+					}
+					declaredProcess = plan.Nodes[0].Process
 					raw, err := json.Marshal(plan)
 					require.NoError(t, err)
 					rows[i].Data = raw
@@ -533,17 +572,36 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 						Spec     experiment.ProcessSpec     `json:"spec"`
 					}
 					require.NoError(t, json.Unmarshal(rows[i].Data, &started))
-					started.Spec.InputFiles = map[string]string{
-						resolvedPath: resolvedDigest,
-					}
+					started.Spec = declaredProcess
+					started.Identity.Arguments = append(
+						[]string{declaredProcess.Executable},
+						declaredProcess.Arguments...,
+					)
 					raw, err := json.Marshal(started)
+					require.NoError(t, err)
+					rows[i].Data = raw
+				case "resource.sample":
+					var sample experiment.ResourceSample
+					require.NoError(t, json.Unmarshal(rows[i].Data, &sample))
+					sample.Identity.Arguments = append(
+						[]string{declaredProcess.Executable},
+						declaredProcess.Arguments...,
+					)
+					raw, err := json.Marshal(sample)
 					require.NoError(t, err)
 					rows[i].Data = raw
 				}
 			}
 			return rows
 		},
+		streamOverride...,
 	)
+	return directory
+}
+
+func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
+	t.Parallel()
+	directory := ioProfileResourceRecordingFixture(t, false, nil)
 	recording, err := ReadResourceRecording(directory)
 	require.NoError(t, err)
 	require.Len(t, recording.Nodes, 1)
@@ -559,6 +617,83 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		recording.Nodes[0].IOSlotCadenceUnavailable,
 		"IO chain filters are unavailable",
 	)
+}
+
+func TestReadResourceRecordingBindsIOProfileStartupToProcess(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		native  bool
+		mutate  func(*resourcePlan)
+		wantErr string
+	}{
+		{name: "Dingo declaration not applicable", native: true},
+		{name: "reference declaration zero", native: false},
+		{
+			name:   "Dingo zero declaration",
+			native: true,
+			mutate: func(plan *resourcePlan) {
+				value := int64(0)
+				settings := plan.IOProfile.NodeSettings["node"]
+				settings.TransactionSubmissionStartupNS = &value
+				plan.IOProfile.NodeSettings["node"] = settings
+			},
+			wantErr: "does not apply",
+		},
+		{
+			name:   "Dingo nonzero declaration",
+			native: true,
+			mutate: func(plan *resourcePlan) {
+				value := int64(1)
+				settings := plan.IOProfile.NodeSettings["node"]
+				settings.TransactionSubmissionStartupNS = &value
+				plan.IOProfile.NodeSettings["node"] = settings
+			},
+			wantErr: "does not apply",
+		},
+		{
+			name: "reference declaration missing",
+			mutate: func(plan *resourcePlan) {
+				settings := plan.IOProfile.NodeSettings["node"]
+				settings.TransactionSubmissionStartupNS = nil
+				plan.IOProfile.NodeSettings["node"] = settings
+			},
+			wantErr: "requires zero transaction-submission startup delay",
+		},
+		{
+			name: "reference declaration nonzero",
+			mutate: func(plan *resourcePlan) {
+				value := int64(1)
+				settings := plan.IOProfile.NodeSettings["node"]
+				settings.TransactionSubmissionStartupNS = &value
+				plan.IOProfile.NodeSettings["node"] = settings
+			},
+			wantErr: "requires zero transaction-submission startup delay",
+		},
+		{
+			name: "reference configuration missing",
+			mutate: func(plan *resourcePlan) {
+				plan.Nodes[0].ReferenceTxConfiguration = nil
+			},
+			wantErr: "lacks its selected transaction configuration",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			directory := ioProfileResourceRecordingFixture(
+				t,
+				test.native,
+				test.mutate,
+			)
+			_, err := ReadResourceRecording(directory)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, test.wantErr)
+		})
+	}
 }
 
 func TestReferenceIOTransactionProjectionTreatsFirstResourceSampleAsBaseline(

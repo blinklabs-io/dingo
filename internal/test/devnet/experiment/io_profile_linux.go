@@ -70,6 +70,16 @@ type IOProfileNodeSettings struct {
 	SnapshotRetention              uint64   `json:"snapshot_retention,omitempty"`
 }
 
+// IOProfileProcessBinding joins one declared node implementation and selected
+// reference configuration to its effective profile settings.
+type IOProfileProcessBinding struct {
+	Process                  ProcessSpec
+	Eligible                 bool
+	IsDingo                  bool
+	IsReference              bool
+	ReferenceTxConfiguration *ReferenceTxConfiguration
+}
+
 // IOProfileReferenceNode retains the reference node settings selected by the
 // resolved profile. These values describe the reference process rather than a
 // shared implementation-neutral storage, runtime, or tracing configuration.
@@ -518,6 +528,56 @@ func (p IOProfileResolution) Validate(
 			return fmt.Errorf(
 				"IO profile settings name unmeasured node %s",
 				name,
+			)
+		}
+	}
+	return nil
+}
+
+// ValidateProcessSettings requires implementation-specific profile settings
+// to match every eligible process and its selected configuration.
+func (p IOProfileResolution) ValidateProcessSettings(
+	bindings []IOProfileProcessBinding,
+) error {
+	for _, binding := range bindings {
+		if !binding.Eligible {
+			continue
+		}
+		if binding.Process.Name == "" ||
+			binding.IsDingo == binding.IsReference {
+			return errors.New(
+				"eligible IO profile process has an ambiguous implementation",
+			)
+		}
+		settings, ok := p.NodeSettings[binding.Process.Name]
+		if !ok {
+			return fmt.Errorf(
+				"eligible node %s lacks effective IO profile settings",
+				binding.Process.Name,
+			)
+		}
+		if binding.IsReference {
+			if binding.ReferenceTxConfiguration == nil {
+				return errors.New(
+					"eligible reference node lacks its selected transaction configuration",
+				)
+			}
+			if err := binding.ReferenceTxConfiguration.Validate(
+				binding.Process,
+			); err != nil {
+				return err
+			}
+			if settings.TransactionSubmissionStartupNS == nil ||
+				*settings.TransactionSubmissionStartupNS != 0 {
+				return errors.New(
+					"eligible reference node requires zero transaction-submission startup delay",
+				)
+			}
+			continue
+		}
+		if settings.TransactionSubmissionStartupNS != nil {
+			return errors.New(
+				"dingo transaction-submission startup delay does not apply",
 			)
 		}
 	}
@@ -1506,8 +1566,8 @@ func (i IOProfileInput) validate(
 }
 
 func (s IOProfileNodeSettings) validate() error {
-	if s.TransactionSubmissionStartupNS == nil ||
-		*s.TransactionSubmissionStartupNS < 0 ||
+	if (s.TransactionSubmissionStartupNS != nil &&
+		*s.TransactionSubmissionStartupNS < 0) ||
 		s.StorageBackend == "" || s.RuntimeOptions == nil ||
 		s.TracingMode == "" {
 		return errors.New("incomplete effective node settings")

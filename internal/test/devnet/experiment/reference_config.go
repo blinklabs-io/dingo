@@ -17,6 +17,7 @@
 package experiment
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -58,12 +59,20 @@ func (c ReferenceTxConfiguration) Validate(process ProcessSpec) error {
 		return errors.New("reference admission configuration is not selected by the daemon")
 	}
 	var config struct {
-		Logic      string                                `json:"TxSubmissionLogicVersion"`
-		Dispatcher bool                                  `json:"UseTraceDispatcher"`
-		Options    map[string]map[string]json.RawMessage `json:"TraceOptions"`
+		SubmissionInitDelay json.RawMessage                       `json:"TxSubmissionInitDelay"`
+		Logic               string                                `json:"TxSubmissionLogicVersion"`
+		Dispatcher          bool                                  `json:"UseTraceDispatcher"`
+		Options             map[string]map[string]json.RawMessage `json:"TraceOptions"`
 	}
 	if err := json.Unmarshal(c.JSON, &config); err != nil {
 		return err
+	}
+	var submissionInitDelay int64
+	if len(config.SubmissionInitDelay) == 0 ||
+		bytes.Equal(bytes.TrimSpace(config.SubmissionInitDelay), []byte("null")) ||
+		json.Unmarshal(config.SubmissionInitDelay, &submissionInitDelay) != nil ||
+		submissionInitDelay != 0 {
+		return errors.New("reference TxSubmissionInitDelay must be numeric zero")
 	}
 	if config.Logic != "TxSubmissionLogicV1" || !config.Dispatcher {
 		return errors.New("reference admission requires explicit V1 logic and trace dispatcher")

@@ -18,6 +18,8 @@ package devnet
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -361,7 +363,42 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		topologyExperimentNode("dingo", 5101, true, true),
 		topologyExperimentNode("reference", 5102, false, false),
 	)
+	plan.Workload = "reference"
+	plan.MinimumNewBlocks = 1
+	plan.Nodes[0].Endpoint.Role = "producer"
+	plan.Nodes[0].ProfileName = "node-0"
 	require.Zero(t, plan.MeasurementNS%int64(time.Second))
+	transactionCount := uint64(
+		plan.MeasurementNS / int64(time.Second) * 15,
+	)
+	generatorArtifact := map[string]any{
+		"epochs": 1, "init_cooldown": 0, "tps": 15,
+		"tx_count": transactionCount, "inputs_per_tx": 2,
+		"outputs_per_tx": 2, "tx_fee": 1_000_000,
+		"add_tx_size": 100,
+	}
+	generatorPath := filepath.Join(filepath.Dir(path), "generator.json")
+	generatorRaw, err := json.Marshal(generatorArtifact)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(generatorPath, generatorRaw, 0o600))
+	generatorDigest, err := experiment.FileSHA256(generatorPath)
+	require.NoError(t, err)
+	plan.Generator = &experiment.GeneratorPlan{
+		Process: experiment.ProcessSpec{
+			Name:      "generator",
+			Arguments: []string{"json", generatorPath},
+			InputFiles: map[string]string{
+				generatorPath: generatorDigest,
+			},
+		},
+		Target:   "dingo",
+		Endpoint: "127.0.0.1:5101",
+		Destinations: []experiment.GeneratorDestination{{
+			Target: "dingo", Endpoint: "127.0.0.1:5101",
+			ProfileName: "node-0",
+		}},
+		DeclaredOffers: transactionCount,
+	}
 	resolvedPath := filepath.Join(filepath.Dir(path), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
 		"name": "fast", "scenario": "fixed-loaded",
@@ -378,17 +415,13 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 			"active_slots_coeff": 0.05, "parameter_k": 3,
 			"utxo": 0, "dreps": 0,
 		},
-		"generator": map[string]any{
-			"epochs": 1, "init_cooldown": 0, "tps": 15,
-			"tx_count":      plan.MeasurementNS / int64(time.Second) * 15,
-			"inputs_per_tx": 2, "outputs_per_tx": 2,
-			"tx_fee": 1_000_000, "add_tx_size": 100,
-		},
+		"generator": generatorArtifact,
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 			"utxo_lsmt": false, "ssd_directory": nil,
 			"tracer": false, "tracing_backend": "trace-dispatcher",
 			"rts_flags_override": []string{}, "heap_limit": nil,
+			"verbatim": map[string]any{"EnableP2P": true},
 		},
 		"derived": map[string]any{
 			"delegators_effective": 1, "utxo_stuffed": 0,
@@ -418,12 +451,15 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	profileInputs["resolved-profile"] = experiment.IOProfileInput{
 		Disposition: "artifact", Path: resolvedPath, SHA256: resolvedDigest,
 	}
-	delay := int64(0)
+	profileInputs["generator"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: generatorPath, SHA256: generatorDigest,
+	}
 	plan.IOProfile = &experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               "fast",
 		Family:             "profilesEmpty",
 		Scenario:           "fixed-loaded",
+		EnableP2P:          true,
 		PopulationIdentity: experiment.IOProfilePopulationDefined,
 		MeasurementNS:      plan.MeasurementNS,
 		Genesis: experiment.IOProfileGenesis{
@@ -441,10 +477,8 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		},
 		Generator: experiment.IOProfileGenerator{
 			TransactionsPerSecond: "15",
-			TransactionCount: uint64(
-				plan.MeasurementNS / int64(time.Second) * 15,
-			),
-			InputsPerTx: 2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
+			TransactionCount:      transactionCount,
+			InputsPerTx:           2, OutputsPerTx: 2, FeeLovelace: 1_000_000,
 			MinimumUTxOLovelace: 10_000_000, AddTxSize: 100, TTL: 1_000_000,
 		},
 		ReferenceNode: experiment.IOProfileReferenceNode{
@@ -457,14 +491,13 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		},
 		NodeSettings: map[string]experiment.IOProfileNodeSettings{
 			"dingo": {
-				TransactionSubmissionStartupNS: &delay,
-				StorageBackend:                 "immutable-db",
-				RuntimeOptions:                 []string{},
-				TracingMode:                    "structured",
-				SnapshotPolicy:                 experiment.IOProfileSnapshotsScheduled,
-				SnapshotIntervalSlots:          4230,
-				SnapshotOffsetSlots:            1000,
-				SnapshotRetention:              2,
+				StorageBackend:        "immutable-db",
+				RuntimeOptions:        []string{},
+				TracingMode:           "structured",
+				SnapshotPolicy:        experiment.IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots: 4230,
+				SnapshotOffsetSlots:   1000,
+				SnapshotRetention:     2,
 			},
 		},
 	}
@@ -484,6 +517,122 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	}}
 
 	require.NoError(t, plan.Validate())
+}
+
+func TestIOProfileSubmissionStartupBindsEligibleProcess(t *testing.T) {
+	t.Parallel()
+	zero := int64(0)
+	one := int64(1)
+	configuration := []byte(
+		`{"TxSubmissionInitDelay":0,"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Info","backends":["Stdout MachineFormat"]},"TxSubmission.TxInbound":{"severity":"Debug"}}}`,
+	)
+	configurationPath := "/network/reference.json"
+	configurationHash := sha256.Sum256(configuration)
+	newReference := func() ExperimentNode {
+		node := topologyExperimentNode("reference", 5101, false, true)
+		node.Process.Arguments = []string{
+			"run", "--config", configurationPath,
+		}
+		node.Process.InputFiles = map[string]string{
+			configurationPath: hex.EncodeToString(configurationHash[:]),
+		}
+		node.ReferenceTxConfiguration = &experiment.ReferenceTxConfiguration{
+			Path: configurationPath,
+			JSON: configuration,
+		}
+		return node
+	}
+	newDingo := func() ExperimentNode {
+		return topologyExperimentNode("dingo", 5101, true, true)
+	}
+
+	tests := []struct {
+		name    string
+		node    func() ExperimentNode
+		startup *int64
+		mutate  func(*ExperimentNode)
+		wantErr string
+	}{
+		{name: "reference zero", node: newReference, startup: &zero},
+		{
+			name: "reference declaration missing", node: newReference,
+			wantErr: "requires zero transaction-submission startup delay",
+		},
+		{
+			name: "reference declaration mismatch", node: newReference,
+			startup: &one,
+			wantErr: "requires zero transaction-submission startup delay",
+		},
+		{
+			name: "reference configuration missing", node: newReference,
+			startup: &zero,
+			mutate: func(node *ExperimentNode) {
+				node.ReferenceTxConfiguration = nil
+			},
+			wantErr: "lacks its selected transaction configuration",
+		},
+		{
+			name: "reference selects alternate configuration", node: newReference,
+			startup: &zero,
+			mutate: func(node *ExperimentNode) {
+				node.Process.Arguments = []string{
+					"run", "--config", "/network/other.json",
+				}
+			},
+			wantErr: "ambiguous configuration arguments",
+		},
+		{name: "Dingo not applicable", node: newDingo},
+		{
+			name: "Dingo zero declaration", node: newDingo, startup: &zero,
+			wantErr: "does not apply",
+		},
+		{
+			name: "Dingo nonzero declaration", node: newDingo, startup: &one,
+			wantErr: "does not apply",
+		},
+		{
+			name: "ambiguous implementation", node: newDingo,
+			mutate: func(node *ExperimentNode) {
+				node.Endpoint.IsReference = true
+			},
+			wantErr: "ambiguous implementation",
+		},
+		{
+			name: "missing implementation", node: newDingo,
+			mutate: func(node *ExperimentNode) {
+				node.Endpoint.IsDingo = false
+			},
+			wantErr: "ambiguous implementation",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			node := test.node()
+			if test.mutate != nil {
+				test.mutate(&node)
+			}
+			profile := &experiment.IOProfileResolution{
+				Lifecycle: experiment.IOProfileLifecycle{
+					InitCooldownNS: int64(5 * time.Second),
+				},
+				NodeSettings: map[string]experiment.IOProfileNodeSettings{
+					node.Process.Name: {
+						TransactionSubmissionStartupNS: test.startup,
+					},
+				},
+			}
+			err := validateIOProfileProcessSettings(
+				profile,
+				[]ExperimentNode{node},
+			)
+			if test.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, test.wantErr)
+		})
+	}
 }
 
 func TestMeasuredExperimentEndpointsExcludeCorrectnessVerifier(t *testing.T) {

@@ -19,12 +19,13 @@ package experiment
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-const referenceAdmissionConfig = `{"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Info","backends":["Stdout MachineFormat"]},"TxSubmission.TxInbound":{"severity":"Debug"}}}`
+const referenceAdmissionConfig = `{"TxSubmissionInitDelay":0,"TxSubmissionLogicVersion":"TxSubmissionLogicV1","UseTraceDispatcher":true,"TraceOptions":{"":{"detail":"DDetailed","severity":"Info","backends":["Stdout MachineFormat"]},"TxSubmission.TxInbound":{"severity":"Debug"}}}`
 
 func TestReferenceAdmissionConfigurationBindsActualCommandAndTracePolicy(t *testing.T) {
 	t.Parallel()
@@ -73,6 +74,52 @@ func TestReferenceAdmissionConfigurationRejectsDifferentLogicAndFilteredVerdicts
 				InputFiles: map[string]string{config.Path: hex.EncodeToString(hash[:])},
 			}
 			require.Error(t, config.Validate(process))
+		})
+	}
+}
+
+func TestReferenceAdmissionConfigurationRequiresZeroSubmissionInitDelay(
+	t *testing.T,
+) {
+	t.Parallel()
+	for name, value := range map[string]string{
+		"missing":    "",
+		"null":       `null`,
+		"string":     `"0"`,
+		"fractional": `0.5`,
+		"negative":   `-1`,
+		"positive":   `1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var fields map[string]json.RawMessage
+			require.NoError(
+				t,
+				json.Unmarshal([]byte(referenceAdmissionConfig), &fields),
+			)
+			if value == "" {
+				delete(fields, "TxSubmissionInitDelay")
+			} else {
+				fields["TxSubmissionInitDelay"] = json.RawMessage(value)
+			}
+			raw, err := json.Marshal(fields)
+			require.NoError(t, err)
+			config := ReferenceTxConfiguration{
+				Path: "/network/reference.json",
+				JSON: raw,
+			}
+			hash := sha256.Sum256(raw)
+			process := ProcessSpec{
+				Arguments: []string{"run", "--config", config.Path},
+				InputFiles: map[string]string{
+					config.Path: hex.EncodeToString(hash[:]),
+				},
+			}
+			require.ErrorContains(
+				t,
+				config.Validate(process),
+				"TxSubmissionInitDelay",
+			)
 		})
 	}
 }
