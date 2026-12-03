@@ -529,7 +529,7 @@ func TestLiveIOProfileBindsReferenceSnapshotSchedule(t *testing.T) {
 	require.ErrorContains(t, err, "differs from the IO profile")
 }
 
-func TestLiveIOProfileResolvesSelectedChainTermination(t *testing.T) {
+func TestLiveIOProfileAcceptsSlotTermination(t *testing.T) {
 	t.Parallel()
 	base := func() *experiment.IOProfileResolution {
 		return &experiment.IOProfileResolution{
@@ -559,14 +559,33 @@ func TestLiveIOProfileResolvesSelectedChainTermination(t *testing.T) {
 	require.NotNil(t, plan.Termination)
 	require.Equal(t, slot, *plan.Termination.SlotSynced)
 	require.Nil(t, plan.Termination.BlockSynced)
+}
 
+func TestLiveIOProfileRejectsBlockTermination(t *testing.T) {
+	t.Parallel()
 	block := uint64(8)
-	profile = base()
-	profile.Lifecycle.ShutdownOnBlockSynced = &block
-	plan, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
-	require.NoError(t, err)
-	require.Equal(t, block, *plan.Termination.BlockSynced)
-	require.Nil(t, plan.Termination.SlotSynced)
+	profile := &experiment.IOProfileResolution{
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS:         int64(time.Second),
+			EpochLength:            600,
+			ActiveSlotsCoefficient: "1/20",
+			SecurityParameter:      3,
+			StakeDelegators:        1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs:       1,
+			GeneratorDurationNS:   int64(time.Minute),
+			ShutdownOnBlockSynced: &block,
+		},
+	}
+	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.EqualError(
+		t,
+		err,
+		"IO profile block shutdown requires an interruption-aware generator and outcome contract",
+	)
 }
 
 func TestLiveIOProfileRejectsContradictoryTermination(t *testing.T) {

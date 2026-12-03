@@ -2089,6 +2089,11 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 	if err != nil {
 		return p, err
 	}
+	if termination != nil && termination.BlockSynced != nil {
+		return p, errors.New(
+			"IO profile block shutdown requires an interruption-aware generator and outcome contract",
+		)
+	}
 	p.Termination = termination
 	if len(profile.NodeSettings) != 0 {
 		snapshotPolicy, err := profile.SnapshotPolicy()

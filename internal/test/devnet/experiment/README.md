@@ -172,9 +172,10 @@ across those destinations, so the resolved TPS and transaction count remain
 cluster totals rather than being multiplied per producer. Its detailed events
 identify a session thread but not that thread's endpoint, so multi-producer
 outcomes retain the exact destination candidate set without inventing direct
-per-node offers or pulls. Profiles with slot-
-or block-triggered node shutdown are rejected because the
-live controller does not yet implement those reference-node exit conditions.
+per-node offers or pulls. Profiles with slot-triggered node shutdown execute
+only when their selected-chain target and derived shutdown time agree. Profiles
+with block-triggered node shutdown are rejected because the fixed-offer
+generator and full-population outcome contract are not interruption-aware.
 
 The reference CLI generates a new network from the embedded Shelley timing
 specification. Generated genesis files remain immutable. Resolved IO profiles
@@ -674,14 +675,16 @@ the trial's `run/snapshots` directory. The preparer configures the existing
 Bark and database lifecycle settings; no node runtime API is added.
 
 Resolved IO profiles may end a managed live measurement at an absolute
-`shutdown_on_slot_synced` or `shutdown_on_block_synced` target. The controller
-uses persistent node-to-client selected-chain observers for every eligible
-node and ends the window only after all of them are connected and have reached
-the target. The declared generator duration remains the hard maximum. Profiles
-without a selected-chain target retain their exact fixed measurement window;
-targeted profiles fail closed when the target is already reached at readiness,
-when their slot-derived shutdown time is inconsistent, or when combined with
-fixed-offset actions or an external peer.
+`shutdown_on_slot_synced` target. The controller uses persistent node-to-client
+selected-chain observers for every eligible node and ends the window only after
+all of them are connected and have reached the target. The declared generator
+duration remains the hard maximum. Profiles without a selected-chain target
+retain their exact fixed measurement window; targeted profiles fail closed when
+the target is already reached at readiness, when their slot-derived shutdown
+time is inconsistent, or when combined with fixed-offset actions or an external
+peer. A `shutdown_on_block_synced` target is rejected before preparation because
+the fixed-offer generator and full-population outcome contract are not
+interruption-aware.
 
 The catalog-pinned scenario and the checksummed resolved scenario must match
 before the scenario determines which lifecycle fields apply.
