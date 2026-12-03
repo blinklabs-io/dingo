@@ -482,6 +482,17 @@ func (a *NodeAdapter) blockInfoFromBlock(
 	ctx context.Context,
 	block models.Block,
 ) (BlockInfo, error) {
+	return a.blockInfoWithDelegates(ctx, block, nil)
+}
+
+// blockInfoWithDelegates builds a block's info, naming its slot leader from
+// delegates, the genesis delegate keys by slot, when it holds the block's
+// slot.
+func (a *NodeAdapter) blockInfoWithDelegates(
+	ctx context.Context,
+	block models.Block,
+	delegates map[uint64][]lcommon.Blake2b224,
+) (BlockInfo, error) {
 	decodedBlock, err := block.Decode()
 	if err != nil {
 		return BlockInfo{}, fmt.Errorf(
@@ -541,18 +552,20 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		)
 	}
 
+	slotLeader, err := a.blockSlotLeader(block, decodedBlock, delegates)
+	if err != nil {
+		return BlockInfo{}, err
+	}
 	return BlockInfo{
-		Hash:      hex.EncodeToString(block.Hash),
-		Slot:      block.Slot,
-		Height:    block.Number,
-		Epoch:     epoch.EpochId,
-		EpochSlot: block.Slot - epoch.StartSlot,
-		Time:      slotTime.Unix(),
-		Size:      blockSize(block, decodedBlock),
-		TxCount:   transactionCount,
-		SlotLeader: blockIssuer(
-			decodedBlock.IssuerVkey(),
-		),
+		Hash:       hex.EncodeToString(block.Hash),
+		Slot:       block.Slot,
+		Height:     block.Number,
+		Epoch:      epoch.EpochId,
+		EpochSlot:  block.Slot - epoch.StartSlot,
+		Time:       slotTime.Unix(),
+		Size:       blockSize(block, decodedBlock),
+		TxCount:    transactionCount,
+		SlotLeader: slotLeader,
 		PreviousBlock: blockHashString(
 			block.PrevHash,
 		),
@@ -3026,6 +3039,95 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	return ret, total, nil
 }
 
+// blockSlotLeader names the issuer of a block as db-sync records it: a block
+// issued by a Shelley genesis delegate rather than a pool is named
+// "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
+// hash. Only the eras with a decentralisation parameter, Shelley through
+// Alonzo, let genesis delegates issue blocks; Babbage removed it, so later
+// blocks skip the delegate lookup.
+func (a *NodeAdapter) blockSlotLeader(
+	block models.Block,
+	decoded gledger.Block,
+	delegates map[uint64][]lcommon.Blake2b224,
+) (string, error) {
+	issuer := decoded.IssuerVkey()
+	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
+		return blockIssuer(issuer), nil
+	}
+	active, ok := delegates[block.Slot]
+	if !ok {
+		bySlot, err := a.genesisDelegates([]uint64{block.Slot})
+		if err != nil {
+			return "", err
+		}
+		active = bySlot[block.Slot]
+	}
+	return slotLeaderName(issuer, active), nil
+}
+
+// genesisDelegateEra reports whether blocks of the type can be issued by a
+// genesis delegate: only the eras with a decentralisation parameter.
+func genesisDelegateEra(blockType uint) bool {
+	switch blockType {
+	case gledger.BlockTypeShelley, gledger.BlockTypeAllegra,
+		gledger.BlockTypeMary, gledger.BlockTypeAlonzo:
+		return true
+	}
+	return false
+}
+
+// genesisDelegates resolves the genesis delegate keys active at each slot.
+func (a *NodeAdapter) genesisDelegates(
+	slots []uint64,
+) (map[uint64][]lcommon.Blake2b224, error) {
+	if a.ledgerState == nil || len(slots) == 0 {
+		return nil, nil
+	}
+	delegates, err := a.ledgerState.GenesisDelegateKeyHashesForSlots(slots)
+	if err != nil {
+		return nil, fmt.Errorf("get genesis delegates: %w", err)
+	}
+	return delegates, nil
+}
+
+func slotLeaderName(
+	issuer lcommon.IssuerVkey,
+	genesisDelegates []lcommon.Blake2b224,
+) string {
+	hash := issuer.Hash()
+	if slices.Contains(genesisDelegates, hash) {
+		return "ShelleyGenesis-" + hash.String()[:16]
+	}
+	return blockIssuer(issuer)
+}
+
+// transactionSize is the size the ledger charges fees by, which db-sync and
+// so Blockfrost report: the serialised transaction without its phase-2
+// validity flag (toCBORForSizeComputation in the Alonzo ledger). A
+// four-element transaction carries the flag as one CBOR simple value, and
+// dropping it leaves the array header the same length.
+func transactionSize(txCbor []byte) int {
+	if n, _, indefinite := cbor.ArrayInfo(txCbor); n == 4 && !indefinite {
+		return len(txCbor) - 1
+	}
+	return len(txCbor)
+}
+
+// transactionUtxoCount counts the inputs and outputs db-sync records for a
+// transaction, which Blockfrost reports as utxo_count. Reference inputs are
+// never among them. A phase-2 invalid transaction consumes its collateral and
+// produces only its collateral return.
+func transactionUtxoCount(tx *models.Transaction) int {
+	if !tx.Valid {
+		count := len(tx.Collateral)
+		if tx.CollateralReturn != nil {
+			count++
+		}
+		return count
+	}
+	return len(tx.Inputs) + len(tx.Outputs)
+}
+
 func blockIssuer(issuer lcommon.IssuerVkey) string {
 	if bytes.Equal(issuer[:], make([]byte, len(issuer))) {
 		return ""
@@ -4271,7 +4373,7 @@ func (a *NodeAdapter) Transaction(
 		return TransactionInfo{}, err
 	}
 
-	size := len(decodedTx.Cbor())
+	size := transactionSize(decodedTx.Cbor())
 	withdrawalCount := len(decodedTx.Withdrawals())
 	assetMintBurnCount := 0
 	if mint := decodedTx.AssetMint(); mint != nil {
@@ -4297,13 +4399,7 @@ func (a *NodeAdapter) Transaction(
 		outputs = []models.Utxo{*tx.CollateralReturn}
 	}
 	outputAmount := aggregateTransactionOutputAmount(outputs)
-	utxoCount := len(tx.Inputs) +
-		len(tx.Collateral) +
-		len(tx.ReferenceInputs) +
-		len(tx.Outputs)
-	if tx.CollateralReturn != nil && !tx.Valid {
-		utxoCount++
-	}
+	utxoCount := transactionUtxoCount(tx)
 	// Transaction types share era IDs; block types are one higher.
 	deposit, err := a.transactionDeposit(
 		ctx,
