@@ -691,8 +691,8 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		if version.Name == utxoSpendRowsSchemaRelease {
 			migration.BackfillRevision = "1"
 			migration.Backfill = utxoSpendRowsBackfill(dialect)
+			migration.BatchSize = utxoSpendRowsBatchSize
 		}
-		migration.BatchSize = utxoSpendRowsBatchSize
 		if version.Name == drepExpiringPowerSchemaRelease {
 			migration.BackfillRevision = "1"
 			migration.Backfill = drepExpiringPowerBackfill(dialect)
