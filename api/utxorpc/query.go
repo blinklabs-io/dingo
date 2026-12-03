@@ -508,11 +508,12 @@ func (s *queryServiceServer) ReadUtxos(
 		utxoByRef[utxoRefKey(utxos[i].TxId, utxos[i].OutputIdx)] = &utxos[i]
 	}
 
-	// Get UTxOs from ledger
+	// A spent or unknown output is left out of the response rather than
+	// failing the request, as cardano-node and Dolos do.
 	for _, txo := range keys {
 		utxo, ok := utxoByRef[utxoRefKey(txo.GetHash(), txo.GetIndex())]
 		if !ok {
-			return nil, database.ErrUtxoNotFound
+			continue
 		}
 		charge := s.version.storedBytesCharge(len(utxo.Cbor))
 		if !budget.fits(charge) {
