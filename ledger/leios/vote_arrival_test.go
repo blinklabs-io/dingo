@@ -193,90 +193,84 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 		)
 	})
 
-	// An unconsumed stamp belongs to a header the chain never armed. When
-	// that header is invalidated (named, or above the invalidation point) or
-	// rolled back, a later re-admission is timed from its own admission and
-	// must not reuse the old LeiosNotify arrival.
-	for _, tc := range []struct {
-		name string
-		drop func(f *managerFixture, rbHash lcommon.Blake2b256)
-	}{
-		{"invalidation by hash", func(f *managerFixture, rb lcommon.Blake2b256) {
-			f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
-				Point:    ocommon.Point{Slot: 700},
-				RbHashes: []lcommon.Blake2b256{rb},
-				Reason:   chain.HeaderInvalidationRollback,
-				Seq:      2,
-			})
-		}},
-		{"invalidation above the point", func(f *managerFixture, _ lcommon.Blake2b256) {
-			f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
-				Point:  ocommon.Point{Slot: 599},
-				Reason: chain.HeaderInvalidationRollback,
-				Seq:    2,
-			})
-		}},
-		{"rollback", func(f *managerFixture, _ lcommon.Blake2b256) {
-			f.mgr.handleRollback(chain.ChainRollbackEvent{
-				Point: ocommon.Point{Slot: 599},
-			})
-		}},
-	} {
-		t.Run("an unconsumed stamp is dropped by "+tc.name, func(t *testing.T) {
-			fixture, _, now := newCIP164TimingFixture(t, base, 603)
-			rbHash := lcommon.NewBlake2b256([]byte("unconsumed-rb-" + tc.name))
-			ebHash := lcommon.NewBlake2b256([]byte("unconsumed-eb-" + tc.name))
-
-			*now = onTime
-			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
-			tc.drop(fixture, rbHash)
-			fixture.mgr.mu.Lock()
-			assert.Empty(t, fixture.mgr.announcementArrivals)
-			fixture.mgr.mu.Unlock()
-
-			*now = late
-			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
-			assert.Equal(
-				t, voteNotEmittedLateHeader,
-				announcementReadiness(t, fixture, rbHash),
-			)
-		})
-	}
-
-	// Rollbacks reach the manager independently of the ordered header
-	// stream, so one can arrive after the matching invalidation and after a
-	// replacement header's stamp. That stamp is a later arrival and stays;
-	// a stamp recorded before the invalidation still goes.
-	t.Run("a late rollback keeps a replacement's stamp", func(t *testing.T) {
+	// A header the invalidation names was discarded, so a re-admission is
+	// timed from its own admission and must not reuse an old arrival.
+	t.Run("an invalidation drops a named header's stamp", func(t *testing.T) {
 		fixture, _, now := newCIP164TimingFixture(t, base, 603)
-		oldRb := lcommon.NewBlake2b256([]byte("late-rollback-old-rb"))
-		newRb := lcommon.NewBlake2b256([]byte("late-rollback-new-rb"))
-		newEb := lcommon.NewBlake2b256([]byte("late-rollback-new-eb"))
+		rbHash := lcommon.NewBlake2b256([]byte("named-rb"))
+		ebHash := lcommon.NewBlake2b256([]byte("named-eb"))
 
 		*now = onTime
-		fixture.mgr.ObserveAnnouncementArrival(
-			600, oldRb, lcommon.NewBlake2b256([]byte("late-rollback-old-eb")), onTime,
-		)
+		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
 		fixture.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+			Point:    ocommon.Point{Slot: 700},
+			RbHashes: []lcommon.Blake2b256{rbHash},
+			Reason:   chain.HeaderInvalidationLocalBlock,
+			Seq:      2,
+		})
+		*now = late
+		armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+		assert.Equal(
+			t, voteNotEmittedLateHeader,
+			announcementReadiness(t, fixture, rbHash),
+		)
+	})
+
+	// A replacement header's arrival can be stamped before the manager
+	// handles the invalidation, or the rollback, of the header it replaces.
+	// Admission consumes a stamp, so one still held is for a header the chain
+	// has not admitted and neither event is about it.
+	invalidate := func(f *managerFixture) {
+		f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
 			Point:  ocommon.Point{Slot: 599},
 			Reason: chain.HeaderInvalidationRollback,
 			Seq:    2,
 		})
-		fixture.mgr.ObserveAnnouncementArrival(600, newRb, newEb, onTime)
-		fixture.mgr.handleRollback(chain.ChainRollbackEvent{
+	}
+	rollback := func(f *managerFixture) {
+		f.mgr.handleRollback(chain.ChainRollbackEvent{
 			Point: ocommon.Point{Slot: 599},
 			Seq:   2,
 		})
-		fixture.mgr.mu.Lock()
-		assert.Len(t, fixture.mgr.announcementArrivals, 1)
-		_, kept := fixture.mgr.announcementArrivals[newRb]
-		fixture.mgr.mu.Unlock()
-		assert.True(t, kept, "the replacement's stamp was swept")
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []func(*managerFixture)
+	}{
+		{"an invalidation", nil, []func(*managerFixture){invalidate}},
+		{"a rollback", nil, []func(*managerFixture){rollback}},
+		{
+			"a late rollback", []func(*managerFixture){invalidate},
+			[]func(*managerFixture){rollback},
+		},
+	} {
+		t.Run("a replacement's stamp survives "+tc.name, func(t *testing.T) {
+			fixture, _, now := newCIP164TimingFixture(t, base, 603)
+			oldRb := lcommon.NewBlake2b256([]byte("replaced-rb"))
+			oldEb := lcommon.NewBlake2b256([]byte("replaced-eb"))
+			newRb := lcommon.NewBlake2b256([]byte("replacement-rb"))
+			newEb := lcommon.NewBlake2b256([]byte("replacement-eb"))
 
-		*now = late
-		armFromChainHeader(fixture, newRb, newEb, 3, late)
-		assert.Empty(t, announcementReadiness(t, fixture, newRb))
-	})
+			*now = onTime
+			fixture.mgr.handleChainHeaderAnnouncement(
+				chain.ChainHeaderAnnouncementEvent{
+					Slot: 600, RbHash: oldRb, EbHash: oldEb,
+					Issuer: lcommon.PoolKeyHash{0x02}, Seq: 1,
+					ArrivedAt: onTime,
+				},
+			)
+			for _, event := range tc.before {
+				event(fixture)
+			}
+			fixture.mgr.ObserveAnnouncementArrival(600, newRb, newEb, onTime)
+			for _, event := range tc.after {
+				event(fixture)
+			}
+			*now = late
+			armFromChainHeader(fixture, newRb, newEb, 3, late)
+			assert.Empty(t, announcementReadiness(t, fixture, newRb))
+		})
+	}
 
 	// localVoteReadiness runs from a copy of the announcement taken before
 	// the lock is released; an earlier arrival stamped in between must be
