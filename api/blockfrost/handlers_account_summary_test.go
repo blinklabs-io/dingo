@@ -355,8 +355,10 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pools, 1)
 	require.Equal(t, strconv.Itoa(want), pools[0].LiveStake)
-	// Every figure comes from the maintained pool_live_stake rows; the
-	// per-pool reward balance join is too slow to serve a request.
+	// Pool detail and PoolsExtended read each pool's live stake from the
+	// maintained pool_live_stake rows; the per-pool reward balance join is
+	// too slow to serve a request. Network's aggregate totals are not
+	// counted here.
 	require.Zero(t, counted.rewardBalanceReads.Load())
 	require.Zero(t, counted.stakeByPoolsReads.Load())
 }
