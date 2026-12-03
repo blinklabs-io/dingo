@@ -381,6 +381,11 @@ management and diffusion. A forged-but-unapplied block is a separate pipeline
 stage; comparisons against the applied tip must not treat that difference
 alone as evidence of a competing producer or stale state.
 
+A selected rival at the leader slot can be contested before the ledger applies
+it when its direct predecessor is the applied tip. The forger builds a sibling
+on that shared parent, and the consensus provider decides which block wins
+before the chain changes.
+
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve
 shared KES state. A remote KES agent moves signing authority behind an

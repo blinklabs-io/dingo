@@ -1939,7 +1939,7 @@ func TestBlockfetchRefusedPromotionKeepsQueuedRequestReserved(
 
 	// A rollback after request 2 was pre-queued makes it stale, so promotion
 	// refuses it once request 1 completes having applied a block.
-	ls.blockfetchRollbackGeneration.Add(1)
+	ls.chainRollbackGeneration.Add(1)
 
 	ls.chainsyncBlockfetchMutex.Lock()
 	ls.batchBlocksApplied = 1

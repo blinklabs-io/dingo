@@ -508,13 +508,10 @@ func (ls *LedgerState) installForkCandidate(
 			return nil, err
 		}
 	}
-	supersededRollback := ls.blockfetchBatchRollbackGeneration
 	supersededChain := ls.blockfetchBatchChainGeneration
 	defer func() {
-		ls.blockfetchBatchRollbackGeneration = supersededRollback
 		ls.blockfetchBatchChainGeneration = supersededChain
 	}()
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
 	ls.pendingBlockfetchEvents = append(
 		ls.pendingBlockfetchEvents,

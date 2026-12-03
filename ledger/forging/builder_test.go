@@ -149,40 +149,46 @@ func TestBuildBlockOnContextForgesAnAlternativeToTheTip(t *testing.T) {
 		Point:       ocommon.Point{Slot: contestedSlot, Hash: rivalHash},
 		BlockNumber: rivalBlockNumbr,
 	}
-	builder := newBlockContextTestBuilder(t, rival)
 	parent := ocommon.Point{Slot: parentSlot, Hash: parentHash}
-	configureAlternativeTipRelation(builder, rival, parent)
-
-	block, blockCbor, err := builder.BuildBlockOnContext(context.Background(),
-		contestedSlot,
-		0,
-		LeiosBlockData{},
-		BlockContext{
-			Parent:      parent,
-			BlockNumber: rivalBlockNumbr,
-			Rival:       rival,
+	for _, tc := range []struct {
+		name string
+		tip  ochainsync.Tip
+	}{
+		{
+			name: "the parent is applied",
+			tip: ochainsync.Tip{
+				Point: parent, BlockNumber: rivalBlockNumbr - 1,
+			},
 		},
-	)
-	require.NoError(t, err)
-	require.NotNil(t, block)
-	assert.NotEmpty(t, blockCbor)
+		{"the rival is applied", rival},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := newBlockContextTestBuilder(t, rival)
+			configureAlternativeTipRelation(builder, rival, parent)
+			builder.txValidator.(*alternativeAppliedTipValidator).tip = tc.tip
 
-	assert.Equal(t, contestedSlot, block.SlotNumber())
-	// Same block number as the rival, not the rival's plus one: the
-	// alternative competes with it, it does not extend it.
-	assert.Equal(t, rivalBlockNumbr, block.BlockNumber())
-	assert.Equal(
-		t,
-		parentHash,
-		block.PrevHash().Bytes(),
-		"alternative must name the rival's predecessor as parent",
-	)
-	assert.NotEqual(
-		t,
-		rivalHash,
-		block.PrevHash().Bytes(),
-		"alternative must not name the rival itself as parent",
-	)
+			block, blockCbor, err := builder.BuildBlockOnContext(
+				t.Context(),
+				contestedSlot,
+				0,
+				LeiosBlockData{},
+				BlockContext{
+					Parent:      parent,
+					BlockNumber: rivalBlockNumbr,
+					Rival:       rival,
+				},
+			)
+			require.NoError(t, err)
+			require.NotNil(t, block)
+			assert.NotEmpty(t, blockCbor)
+
+			assert.Equal(t, contestedSlot, block.SlotNumber())
+			assert.Equal(t, rivalBlockNumbr, block.BlockNumber())
+			assert.Equal(t, parentHash, block.PrevHash().Bytes())
+			assert.NotEqual(t, rivalHash, block.PrevHash().Bytes())
+			assert.Empty(t, block.Transactions())
+		})
+	}
 }
 
 func TestBuildBlockOnContextRejectsNonPredecessorParent(t *testing.T) {
