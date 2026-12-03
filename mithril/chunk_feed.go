@@ -81,6 +81,10 @@ type ChunkFeedConfig struct {
 	// keep makes the feed Bootstrap's whole-artifact downloader rather than a
 	// streaming source; see feedKeep.
 	keep *feedKeep
+	// lastImmutable restricts an internal kept feed to an authenticated closed
+	// prefix. Public feeds and bootstraps leave it nil and retain their existing
+	// whole-artifact target.
+	lastImmutable *uint64
 }
 
 // feedKeep configures a feed that downloads into a caller's stable directory
@@ -310,7 +314,7 @@ func newVerifiedChunkFeed(
 	client *Client,
 	artifact *CardanoDatabaseSnapshot,
 	digests map[string]string,
-) (*ChunkFeed, error) {
+) (retFeed *ChunkFeed, retErr error) {
 	var err error
 	if cfg.keep != nil {
 		if digests == nil {
@@ -331,12 +335,22 @@ func newVerifiedChunkFeed(
 		)
 	}
 
+	last := artifact.Beacon.ImmutableFileNumber
+	if cfg.lastImmutable != nil {
+		if *cfg.lastImmutable > last {
+			return nil, fmt.Errorf(
+				"immutable prefix boundary %05d exceeds certified target %05d",
+				*cfg.lastImmutable, last,
+			)
+		}
+		last = *cfg.lastImmutable
+	}
 	f := &ChunkFeed{
 		cfg:       bcfg,
 		logger:    bcfg.Logger,
 		artifact:  artifact,
 		first:     cfg.StartImmutable,
-		last:      artifact.Beacon.ImmutableFileNumber,
+		last:      last,
 		raw:       cfg.RawBlocks,
 		keep:      cfg.keep,
 		nextStart: cfg.StartImmutable,
@@ -350,6 +364,15 @@ func newVerifiedChunkFeed(
 		},
 	}
 	f.cond = sync.NewCond(&f.mu)
+	// Until this constructor returns the feed successfully, every handle,
+	// transport and directory attached to it remains constructor-owned. Install
+	// cleanup before either kept or streaming setup can acquire those resources.
+	defer func() {
+		if retErr != nil {
+			retFeed = nil
+			retErr = errors.Join(retErr, f.removeFiles())
+		}
+	}()
 	if cfg.WindowChunks > 0 {
 		f.window = uint64(cfg.WindowChunks)
 	}
@@ -397,13 +420,6 @@ func newVerifiedChunkFeed(
 		}
 		f.tempDir = downloadDir
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = f.removeFiles()
-		}
-	}()
-
 	f.digests = digests
 	if f.digests == nil {
 		f.digests, err = fetchVerifiedDigests(
@@ -436,7 +452,6 @@ func newVerifiedChunkFeed(
 	if err != nil {
 		return nil, fmt.Errorf("opening certified ImmutableDB: %w", err)
 	}
-	ok = true
 	f.start(ctx, cfg)
 	return f, nil
 }
