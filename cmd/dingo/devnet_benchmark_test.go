@@ -2094,6 +2094,13 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 			"IO profile block shutdown requires an interruption-aware generator and outcome contract",
 		)
 	}
+	if termination != nil && termination.SlotSynced != nil &&
+		profile.Lifecycle.ShutdownTimeNS != nil &&
+		*profile.Lifecycle.ShutdownTimeNS <= profile.Lifecycle.GeneratorDurationNS {
+		return p, errors.New(
+			"IO profile slot shutdown lacks a positive declared generator completion margin",
+		)
+	}
 	p.Termination = termination
 	if len(profile.NodeSettings) != 0 {
 		snapshotPolicy, err := profile.SnapshotPolicy()

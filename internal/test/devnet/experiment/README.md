@@ -681,9 +681,12 @@ all of them are connected and have reached the target. The declared generator
 duration remains the hard maximum. Profiles without a selected-chain target
 retain their exact fixed measurement window; targeted profiles fail closed when
 the target is already reached at readiness, when their slot-derived shutdown
-time is inconsistent, or when combined with fixed-offset actions or an external
-peer. A `shutdown_on_block_synced` target is rejected before preparation because
-the fixed-offer generator and full-population outcome contract are not
+time is inconsistent, or when the shutdown time leaves no positive margin beyond
+the full generator duration. That margin is required because initial real chain
+progress precedes measurement and generator startup. Targeted profiles also fail
+closed when combined with fixed-offset actions or an external peer. A
+`shutdown_on_block_synced` target is rejected before preparation because the
+fixed-offer generator and full-population outcome contract are not
 interruption-aware.
 
 The catalog-pinned scenario and the checksummed resolved scenario must match

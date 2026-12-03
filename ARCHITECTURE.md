@@ -580,9 +580,11 @@ rollback history and the final canonical path. A resolved IO profile slot
 termination target expands that follower role to every eligible node and ends
 measurement only after every connected selected chain reaches the target. The
 declared duration remains the maximum, and profiles without a target retain
-their fixed window. The managed profile contract supports only slot-target
-execution; block termination is rejected before preparation. The initial
-caught-up barrier precedes measurement.
+their fixed window. A positive declared margin beyond the full generator
+duration is necessary because the initial caught-up barrier precedes measurement
+and generator startup. The margin alone does not establish executability:
+readiness, workload preparation and cooldown may consume it. The managed profile
+contract rejects block termination before preparation.
 External receipt bounds selection from above without
 claiming to expose internal transitions coalesced by the follower protocol.
 Header observers and separate body-fetch clients retain

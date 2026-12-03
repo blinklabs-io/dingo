@@ -561,6 +561,37 @@ func TestLiveIOProfileAcceptsSlotTermination(t *testing.T) {
 	require.Nil(t, plan.Termination.BlockSynced)
 }
 
+func TestLiveIOProfileRejectsSlotTerminationWithoutCompletionMargin(
+	t *testing.T,
+) {
+	t.Parallel()
+	slot := uint64(60)
+	shutdown := int64(time.Minute)
+	profile := &experiment.IOProfileResolution{
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS:         int64(time.Second),
+			EpochLength:            600,
+			ActiveSlotsCoefficient: "1/20",
+			SecurityParameter:      3,
+			StakeDelegators:        1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs:      1,
+			GeneratorDurationNS:  int64(time.Minute),
+			ShutdownOnSlotSynced: &slot,
+			ShutdownTimeNS:       &shutdown,
+		},
+	}
+	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.EqualError(
+		t,
+		err,
+		"IO profile slot shutdown lacks a positive declared generator completion margin",
+	)
+}
+
 func TestLiveIOProfileRejectsBlockTermination(t *testing.T) {
 	t.Parallel()
 	block := uint64(8)
