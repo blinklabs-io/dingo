@@ -195,7 +195,23 @@ it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
 in its row count, leaving a steadily growing table with stale statistics. The
 pass holds one write connection throughout, because `analysis_limit` is per
-connection. Only an API node's IndexerDB, which holds the API history, has a
+connection.
+
+The IndexerDB catches up from genesis behind a ledger already at its tip, so
+its tables grow by orders of magnitude with no epoch rollover to refresh their
+statistics. After each writer pass that moves the IndexerDB's tip, at most once
+a minute (`plannerstats.CatchUpRequestInterval`), the node requests a
+catch-up pass. It is gated on growth like an epoch pass, measured from the last
+pass of either kind, and it runs no `ANALYZE`: a full pass reads every index,
+because STAT4 counts each one exactly whatever `analysis_limit` says. For each
+table that grew past its statistics it multiplies the `sqlite_stat1` entry
+counts by the table's highest rowid over its largest recorded entry count, so
+a partial index keeps its share, deletes the table's `sqlite_stat4` samples,
+which were counted at the old size, and reloads the statistics on the write
+connection and the read pool. Statistics taken when `transaction` held a few
+rows otherwise turn the writer's hash lookups (`GetTransactionIdentitiesByHash`,
+`GetUtxoSpendLookup`) into full scans of `transaction`. A catch-up pass does
+not reset the growth an epoch pass is gated on. Only an API node's IndexerDB, which holds the API history, has a
 manager: the node starts its listeners first and runs the startup pass on the
 manager worker, so planner maintenance does not delay API availability. Epoch
 passes follow because statistics recorded at startup can understate tables that block application then
@@ -455,7 +471,7 @@ offered an index over it.
 `dingo_database_sql_planner_stats_runs_total{trigger,result}`,
 `dingo_database_sql_planner_stats_duration_seconds{trigger}` and
 `dingo_database_sql_planner_stats_errors_total` report runs (`trigger` is
-`startup` or `epoch`; `result` is `changed`, `unchanged`, `skipped`
+`startup`, `epoch` or `catchup`; `result` is `changed`, `unchanged`, `skipped`
 or `error`). `plannerStatsRefreshEnabled` (environment
 `DINGO_PLANNER_STATS_REFRESH_ENABLED`, default true) disables the whole
 mechanism and exists only as an escape hatch.

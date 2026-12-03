@@ -285,6 +285,10 @@ type Store struct {
 	// planner-statistics pass completed, nil before any has. Protected by
 	// plannerStatsMu.
 	plannerStatsSizes map[string]int64
+	// plannerStatsScaledSizes is each table's highest rowid when the last
+	// pass, full or catch-up, recorded statistics for it. Guarded by
+	// plannerStatsMu.
+	plannerStatsScaledSizes map[string]int64
 
 	closeOnce sync.Once
 	closeDone chan struct{}

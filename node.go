@@ -155,9 +155,11 @@ type Node struct {
 	durableCloseProgress time.Duration
 	// finishLedgerReimport completes a re-import whose live set swap
 	// finished, recording its Mithril anchor and clearing its marks.
-	finishLedgerReimport    func(ctx context.Context, point ocommon.Point) error
-	dbLifecycleMgr          *dblifecycle.Manager
-	indexerPlannerStatsMgr  *plannerstats.Manager
+	finishLedgerReimport func(ctx context.Context, point ocommon.Point) error
+	dbLifecycleMgr       *dblifecycle.Manager
+	// indexerPlannerStatsMgr is read by the IndexerDB writer's progress hook
+	// while startup sets it.
+	indexerPlannerStatsMgr  atomic.Pointer[plannerstats.Manager]
 	leiosVoteManager        *leios.VoteManager
 	leiosPipelineManager    *leios.PipelineManager
 	leiosAdaptiveEb         *leios.AdaptiveEbController
@@ -2205,9 +2207,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 		started = append(started, func() {
-			if n.indexerPlannerStatsMgr != nil {
-				_ = n.indexerPlannerStatsMgr.Stop()
-			}
+			_ = n.indexerPlannerStatsMgr.Load().Stop()
 		})
 	}
 

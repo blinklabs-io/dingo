@@ -430,6 +430,10 @@ func TestOptimizePlannerStatsMetrics(t *testing.T) {
 		"result=unchanged,trigger=epoch,":   0,
 		"result=skipped,trigger=epoch,":     1,
 		"result=error,trigger=epoch,":       0,
+		"result=changed,trigger=catchup,":   0,
+		"result=unchanged,trigger=catchup,": 0,
+		"result=skipped,trigger=catchup,":   0,
+		"result=error,trigger=catchup,":     0,
 	}, got)
 }
 
@@ -570,7 +574,7 @@ func TestPlannerStatsRunSeriesExistBeforeAnyRun(t *testing.T) {
 			series = len(family.GetMetric())
 		}
 	}
-	require.Equal(t, 8, series, "2 triggers x 4 results")
+	require.Equal(t, 12, series, "3 triggers x 4 results")
 }
 
 // BenchmarkPlannerStatsResume compares the full ANALYZE a resumed backfill
@@ -853,4 +857,110 @@ func TestOptimizePlannerStatsEpochPassCountsGrowthFromAShrunkTable(
 	require.False(t, optimize(PlannerStatsTriggerEpoch).Skipped,
 		"growth of a quarter from the lowered size must run the epoch pass")
 	require.Equal(t, int64(2), passes.Load())
+}
+
+// A catch-up pass is gated on growth like an epoch pass: the IndexerDB writer
+// requests one every minute while it catches up, and most of those must cost
+// only the rowid reads. It never runs ANALYZE.
+func TestOptimizePlannerStatsCatchUpPassWaitsForGrowth(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	var passes atomic.Int64
+	store.dialect = countingOptimizeDialect(&passes)
+	ctx := t.Context()
+	optimize := func(trigger string) types.PlannerStatsResult {
+		result, err := store.OptimizePlannerStatsContext(ctx, trigger)
+		require.NoError(t, err)
+		return result
+	}
+	insertGrowthRows(t, store.writeDB, "planner_growth_big", 8000)
+	require.False(t, optimize(PlannerStatsTriggerStartup).Skipped)
+	require.Equal(t, int64(1), passes.Load())
+
+	require.True(t, optimize(PlannerStatsTriggerCatchUp).Skipped,
+		"no growth since the startup pass must skip the catch-up pass")
+
+	insertGrowthRows(t, store.writeDB, "planner_growth_big", 2000)
+	grown := optimize(PlannerStatsTriggerCatchUp)
+	require.False(t, grown.Skipped,
+		"a table grown by a quarter must run the catch-up pass")
+	require.True(t, grown.Changed)
+	require.True(t, optimize(PlannerStatsTriggerCatchUp).Skipped,
+		"the threshold is measured from the latest catch-up pass")
+	require.Equal(t, int64(1), passes.Load(), "a catch-up pass ran ANALYZE")
+
+	require.False(t, optimize(PlannerStatsTriggerEpoch).Skipped,
+		"a catch-up pass must not hold back the next epoch pass")
+	require.Equal(t, int64(2), passes.Load())
+}
+
+// identityLookupPlan returns the plan of the transaction identity lookup the
+// IndexerDB writer runs for every batch.
+func identityLookupPlan(tb testing.TB, db *sql.DB) string {
+	tb.Helper()
+	size := sqliteInListSizes[len(sqliteInListSizes)-1]
+	args := make([]any, size)
+	for i := range args {
+		args[i] = []byte{byte(i)}
+	}
+	rows, err := db.Query(
+		"EXPLAIN QUERY PLAN "+transactionIdentityTable.lookupQuery(size),
+		args...,
+	)
+	require.NoError(tb, err)
+	defer func() { require.NoError(tb, rows.Close()) }()
+	var lines []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(tb, rows.Scan(&id, &parent, &notUsed, &detail))
+		lines = append(lines, detail)
+	}
+	require.NoError(tb, rows.Err())
+	return strings.Join(lines, "\n")
+}
+
+func insertTransactions(tb testing.TB, db *sql.DB, n int) {
+	tb.Helper()
+	_, err := db.Exec(
+		`WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < ?)
+INSERT INTO "transaction" (hash) SELECT randomblob(32) FROM s`,
+		n,
+	)
+	require.NoError(tb, err)
+}
+
+// Statistics taken while the transaction table held a few rows make SQLite
+// scan it for a hash lookup once it holds many. A catch-up pass must bring the
+// lookup back to the hash index on the writer's and the readers' connections
+// without a full ANALYZE.
+func TestOptimizePlannerStatsCatchUpRescalesStaleRowCounts(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertTransactions(t, store.writeDB, 3)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertTransactions(t, store.writeDB, 50_000)
+	require.Contains(
+		t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"fixture must show the stale-statistics scan",
+	)
+
+	var passes atomic.Int64
+	analyze := store.dialect
+	store.dialect = countingOptimizeDialect(&passes)
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	store.dialect = analyze
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.Zero(t, passes.Load(), "a catch-up pass must not run ANALYZE")
+
+	for name, db := range map[string]*sql.DB{
+		"write": store.writeDB, "read": store.readDB,
+	} {
+		plan := identityLookupPlan(t, db)
+		require.Contains(t, plan, "idx_transaction_hash", "%s: %s", name, plan)
+		require.NotContains(t, plan, "SCAN", "%s: %s", name, plan)
+	}
 }
