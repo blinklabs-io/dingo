@@ -202,8 +202,9 @@ its tables grow by orders of magnitude with no epoch rollover to refresh their
 statistics. After each writer pass that moves the IndexerDB's tip, at most once
 a minute (`plannerstats.CatchUpRequestInterval`), the node requests a
 catch-up pass. It is gated on growth like an epoch pass, measured from the last
-pass of either kind, and it runs no `ANALYZE`: a full pass reads every index,
-because STAT4 counts each one exactly whatever `analysis_limit` says. For each
+pass of either kind, and it runs no `ANALYZE`: a full pass holds the write
+connection, and on a catch-up IndexerDB of a few gigabytes each took minutes,
+long enough to stall the writer for most of the catch-up. For each
 table that grew past its statistics it multiplies the `sqlite_stat1` entry
 counts by the table's highest rowid over its largest recorded entry count, so
 a partial index keeps its share, deletes the table's `sqlite_stat4` samples,

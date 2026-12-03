@@ -362,9 +362,9 @@ func (s *Store) plannerStatsFailed(
 }
 
 // rescalePlannerStats is the catch-up pass. A catch-up grows the IndexerDB's
-// tables by orders of magnitude between epoch passes, and a full pass would
-// read every index each time: with STAT4 compiled in, analysis_limit does not
-// bound it. The plans that fail on stale statistics fail on the row counts
+// tables by orders of magnitude between epoch passes, and a full pass, which
+// holds the only write connection, took minutes each time on a catch-up
+// IndexerDB of a few gigabytes. The plans that fail on stale statistics fail on the row counts
 // (a scan of a table the statistics hold at a few rows), so this pass
 // multiplies each grown table's sqlite_stat1 entry counts by the table's
 // growth and drops its sqlite_stat4 samples, which are counted at the old

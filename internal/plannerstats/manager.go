@@ -16,9 +16,11 @@
 // runs. A fresh SQLite metadata database has no sqlite_stat1, so the planner
 // picks indexes by shape alone and can scan most of a large table for a query
 // that should seek; this package runs the backend's incremental statistics
-// maintenance during startup and after each epoch rollover. There is no timer
-// between rollovers: a pass re-analyzes every table and holds the only write
-// connection, so it runs only when an event says the data has moved on.
+// maintenance during startup and after each epoch rollover, and a cheaper
+// catch-up pass when the IndexerDB writer reports progress (RequestCatchUp).
+// There is no timer between rollovers: a full pass re-analyzes every table and
+// holds the only write connection, so it runs only when an event says the data
+// has moved on.
 package plannerstats
 
 import (
@@ -60,8 +62,12 @@ type Manager struct {
 	pending chan struct{}
 	// catchUp is the same one-slot signal for catch-up passes.
 	catchUp chan struct{}
-	// lastCatchUp is the time of the last catch-up request queued, in Unix
-	// nanoseconds.
+	// created anchors the catch-up throttle to the monotonic clock, which a
+	// wall-clock step cannot move.
+	created time.Time
+	// lastCatchUp is the time of the last catch-up request queued, as
+	// nanoseconds since created plus CatchUpRequestInterval, so that its zero
+	// value lets the first request through.
 	lastCatchUp atomic.Int64
 
 	mu             sync.Mutex
@@ -85,6 +91,7 @@ func NewManager(
 		logger:   logger,
 		pending:  make(chan struct{}, 1),
 		catchUp:  make(chan struct{}, 1),
+		created:  time.Now(),
 	}
 }
 
@@ -182,7 +189,7 @@ func (m *Manager) RequestCatchUp() {
 	if m == nil {
 		return
 	}
-	now := time.Now().UnixNano()
+	now := int64(time.Since(m.created)) + int64(CatchUpRequestInterval)
 	last := m.lastCatchUp.Load()
 	if now-last < int64(CatchUpRequestInterval) ||
 		!m.lastCatchUp.CompareAndSwap(last, now) {
