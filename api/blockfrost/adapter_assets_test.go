@@ -51,6 +51,15 @@ VALUES (?, ?, ?, ?, ?, ?, 0)`,
 		txHash, policy, []byte(name), []byte("fp"), slot, quantity,
 	)
 	require.NoError(t, err)
+	// The asset listing reads minted_asset, which the row writer maintains.
+	_, err = raw.Exec(`
+INSERT INTO minted_asset (policy_id, name, first_slot, first_tx_index)
+VALUES (?, ?, ?, 0)
+ON CONFLICT (policy_id, name) DO UPDATE SET
+    first_slot = MIN(minted_asset.first_slot, excluded.first_slot)`,
+		policy, []byte(name), slot,
+	)
+	require.NoError(t, err)
 }
 
 func assetUnit(policy []byte, name string) string {

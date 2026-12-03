@@ -44,6 +44,24 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		txHash, policy, []byte(name), []byte("fp"), slot, quantity, txIndex,
 	)
 	require.NoError(t, err)
+	foldMintedAsset(t, db, policy, []byte(name), slot, txIndex)
+}
+
+// foldMintedAsset records an event written straight into asset_mint_burn in
+// minted_asset, which the listing reads, the way the row writer does.
+func foldMintedAsset(
+	t *testing.T,
+	db *sql.DB,
+	policy, name []byte,
+	slot uint64,
+	txIndex uint32,
+) {
+	t.Helper()
+	_, err := db.Exec(`
+INSERT INTO minted_asset (policy_id, name, first_slot, first_tx_index)
+VALUES (?, ?, ?, ?) `+mintedAssetUpsertSuffix,
+		policy, name, slot, txIndex)
+	require.NoError(t, err)
 }
 
 func TestListMintedAssetsOrdersByFirstEvent(t *testing.T) {

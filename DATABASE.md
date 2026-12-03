@@ -4733,7 +4733,7 @@ between any two leaves a node that starts and continues:
       cursor and is copied in one transaction, read and written 500 rows at
       a time. The copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
-      `asset_holding`, `asset_identity`, `redeemer_script`,
+      `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_script`,
       `transaction_metadata_label`) and
       any table whose foreign keys reference one of those. Core mode writes no asset holdings, so the
       namespace holds none, as the store of a node that ran in core mode from
@@ -5837,6 +5837,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)` | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
 | `asset_holding` | `utxo_id`, `asset_id`, `amount` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_id` (`asset_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; a holding is live while its output has no `utxo_spend` row, which a live read tests by the holding's `utxo_id` without reading `utxo`. `idx_asset_holding_asset_id` serves live holders, quantities and UTxO lookups by asset and full-history reads; it is a critical deferred index. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
 | `asset_mint_burn` | `id`, `tx_hash`, `policy_id`, `name`, `fingerprint`, `slot`, `quantity`, `tx_index` | PK `id`; unique `(tx_hash, policy_id, name)` (`idx_asset_mint_burn_unique`); composite `(policy_id, name, slot)` (`idx_asset_mint_burn_lookup`); indexes `fingerprint`, `slot` | API-mode-only mint/burn history: one row per `(transaction, asset)` for every tx that mints or burns the asset. Populated from `tx.AssetMint()` during indexing; `quantity` is a signed decimal string (negative for burns). Unlike `asset_holding` (holdings of retained outputs), this preserves full history so Blockfrost `/assets/{asset}` can derive `initial_mint_tx_hash` (earliest event by `(slot, tx_index, id)`) and `mint_or_burn_count` (row count). The unique key makes re-applying a transaction after a rollback idempotent. The lookup and slot indexes are deferred during bulk import and restored before API or rollback traffic; the fingerprint index is rebuilt by background maintenance. Rows with `slot > rollback_slot` are deleted alongside `transaction` on rollback. |
+| `minted_asset` | `policy_id`, `name`, `first_slot`, `first_tx_index` | PK `(policy_id, name)` (`WITHOUT ROWID` on SQLite); indexes `idx_minted_asset_first` (`first_slot`, `first_tx_index`, `policy_id`, `name`) and `idx_minted_asset_policy_first` (`policy_id`, `first_slot`, `first_tx_index`, `name`) | API-mode summary of `asset_mint_burn`: one row per distinct minted asset with the position of its first event, read by the Blockfrost asset listings and their counts. All four columns are `NOT NULL`; the empty asset name is a zero-length value. Maintained by the row writer alongside `asset_mint_burn` and by rollback (`first_slot > rollback_slot` rows are deleted); backfilled by the `minted-asset-summary` migration. |
 | `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `payment_key`, `transaction_id`, `slot`; composite `(credential_tag, staking_key, slot, tx_index, payment_key)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The composite index supports credential-scoped pagination and its leading columns cover simple credential lookups. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
 | `transaction_metadata_label` | `id`, `transaction_id`, `label`, `slot`, `cbor_value`, `json_value` | PK `id`; unique `(transaction_id, label)`; indexes `label`, `slot`, `idx_transaction_metadata_label_label_slot` `(label, slot, transaction_id)` (schema version 58) | API-mode per-label metadata index. Join to `transaction.id`. `GetTransactionsByMetadataLabel` drives from the label rows through the `(label, slot, transaction_id)` index and joins `transaction` and `applied_transaction`, so a page reads its first rows in slot order and sorts only ties within a slot (by `block_index`, `id`) instead of every transaction carrying the label. `cbor_value` is the `DOFF` offset of the label's value CBOR in the transaction's block; no query reads it. A label row's `slot` equals its transaction's `slot`. The label, slot and label-slot indexes are deferred during bulk import and restored before API or rollback traffic; the unique key remains for idempotent inserts. |
 | `key_witness` | `id`, `transaction_id`, `type`, `vkey`, `signature`, `public_key`, `chain_code`, `attributes` | PK `id`; indexes `transaction_id`, `type` | API-mode vkey/bootstrap witnesses. Join to `transaction.id`. The type index is deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
@@ -9648,19 +9649,35 @@ the API; core-mode nodes do not maintain this API-only index. See the
 historical Mesh balance notes above for its separate bounded row scan.
 
 The asset listing endpoints read the mint/burn history rather than live
-holdings. `ListMintedAssets` lists distinct assets oldest first by their first
-recorded event: a derived table takes `MIN(slot)` per `(policy_id, name)` from
-`idx_asset_mint_burn_lookup` alone, a correlated `MIN(tx_index)` lookup on the
-same index resolves assets first seen in one slot, and `policy_id`, `name`
-break the remaining ties, which are assets first minted by one transaction. A
-policy filter adds `WHERE policy_id = ?` to the derived table. Row ids are not
-used, because rows written before canonical ordering hold one transaction's
-assets in arbitrary order, and the pair is not folded into one integer
-(`slot * 2^32 + tx_index`), which overflows `BIGINT` past slot 2^31.
-`CountMintedAssets` counts the same groups. The aggregate visits every event
-row of the requested policy (or of the table), plus one index lookup and row
-read per asset, per request, which is the price of Blockfrost's chronological
-asset order. The quantity of each listed asset is its live holdings, as in
+holdings, through the `minted_asset` summary: one row per distinct
+`(policy_id, name)` holding the position of its first recorded event,
+`first_slot` and `first_tx_index` (the smallest index among events in the
+first slot). `ListMintedAssets` lists assets oldest first by that position,
+then `policy_id`, `name`, which breaks the remaining ties (assets first minted
+by one transaction). The pair is compared column by column and never folded
+into one integer (`slot * 2^32 + tx_index`), which overflows `BIGINT` past
+slot 2^31. `idx_minted_asset_first` (`first_slot`, `first_tx_index`,
+`policy_id`, `name`) is that order and `idx_minted_asset_policy_first`
+(`policy_id`, `first_slot`, `first_tx_index`, `name`) is the order within one
+policy, so a page, ascending or descending, reads `offset + limit` entries of
+one covering index with no grouping and no temporary sort. `CountMintedAssets`
+is `COUNT(*)` over the summary (or one policy's index range): linear in the
+distinct assets counted, over narrow index entries, and it never reads
+`asset_mint_burn`.
+
+The row writer maintains the summary where it writes `asset_mint_burn` rows:
+each flushed statement is followed by an upsert that keeps the earlier of the
+stored and incoming `(first_slot, first_tx_index)`, so replayed or
+out-of-order events cannot move an asset later, and an empty asset name is
+stored as an empty value rather than NULL. The gap-block path writes no mint
+rows and so no summary rows. A rollback deletes the summary rows with
+`first_slot > rollback_slot`: an asset's first event is its earliest, so it
+survives unless every event of the asset is after the slot. The
+`minted-asset-summary` migration backfills the table from `asset_mint_burn` in
+batches of 500 policies (cursor: last policy covered), skipping events with no
+slot and counting a missing `tx_index` as 0. On MySQL the key columns are
+`VARBINARY(255)` so the indexes cover the full ordering.
+The quantity of each listed asset is its live holdings, as in
 `/assets/{asset}`.
 `GetAssetMintBurnHistory` orders one asset's rows by `(slot, tx_index, id)`; a
 negative `quantity` is a burn. `GetAssetTransactions` lists the transactions
