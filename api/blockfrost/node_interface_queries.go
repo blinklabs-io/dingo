@@ -107,7 +107,7 @@ type AddressQueryNode interface {
 	// AddressAssetUTXOs returns the paginated current UTxOs of an address
 	// that hold the given asset, along with the total number of matching
 	// results before pagination. A policyID of "lovelace" selects the UTxOs
-	// holding no native asset. An address no transaction touched wraps
+	// holding no native asset. An address untouched by any transaction wraps
 	// ErrAddressNotFound, and an asset never minted ErrAssetNotFound.
 	AddressAssetUTXOs(
 		ctx context.Context,

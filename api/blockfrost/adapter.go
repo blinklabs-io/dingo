@@ -3904,6 +3904,15 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 				}
 			}
 		}
+		if isPaymentCred && holder == address {
+			// The store keeps every output's address, so an output without
+			// one is a storage fault, not a row to name by the credential.
+			return nil, 0, fmt.Errorf(
+				"address UTxO %s#%d has no stored holder address",
+				txKey,
+				utxo.OutputIdx,
+			)
+		}
 		ret = append(ret, AddressUTXOInfo{
 			Address:             holder,
 			TxHash:              txKey,
