@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"unsafe"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/stretchr/testify/require"
 )
@@ -98,4 +100,23 @@ WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)
 	).Scan(&foreign))
 	require.Zero(t, foreign,
 		"the batch wrote detail rows prepared for another transaction")
+}
+
+func TestUtxoModelSizeBytesTracksRetainedRow(t *testing.T) {
+	t.Parallel()
+	row := models.Utxo{
+		TxId:       make([]byte, 32),
+		Address:    make([]byte, 57),
+		PaymentKey: make([]byte, 28),
+		Assets: []models.Asset{
+			{PolicyId: make([]byte, 28), Name: make([]byte, 4)},
+			{PolicyId: make([]byte, 28), Name: make([]byte, 8)},
+		},
+	}
+	// A row holds its struct, each asset's struct and every byte slice
+	// they reference, so the estimate cannot fall below their sum.
+	retained := int64(unsafe.Sizeof(models.Utxo{})) +
+		2*int64(unsafe.Sizeof(models.Asset{})) +
+		32 + 57 + 28 + 2*28 + 4 + 8
+	require.GreaterOrEqual(t, utxoModelSizeBytes(&row), retained)
 }

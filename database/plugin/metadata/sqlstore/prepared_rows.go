@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"bytes"
 	"fmt"
+	"unsafe"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
@@ -259,14 +260,22 @@ func nameProducedUtxoModels(
 	}
 }
 
-// utxoModelSizeBytes approximates the memory an output row holds.
+// utxoModelSizeBytes approximates the memory a prepared output row retains:
+// the models.Utxo and models.Asset values held in the produced slice, the
+// byte slices they reference and the collateral return marker kept per
+// output. The generic row charge does not apply, as no row slice is built
+// until the write.
 func utxoModelSizeBytes(u *models.Utxo) int64 {
-	size := int64(rowBatchRowOverheadBytes) +
-		int64(len(u.TxId)+len(u.PaymentKey)+len(u.StakingKey)+
-			len(u.CborOffset)+len(u.Address)+len(u.DatumHash))
-	for i := range u.Assets {
-		size += rowBatchValueOverheadBytes +
-			int64(len(u.Assets[i].PolicyId)+len(u.Assets[i].Name))
+	size := int64(unsafe.Sizeof(models.Utxo{})) +
+		int64(unsafe.Sizeof(true)) +
+		int64(cap(u.TxId)+cap(u.PaymentKey)+cap(u.StakingKey)+
+			cap(u.CborOffset)+cap(u.Address)+cap(u.DatumHash)+
+			cap(u.Cbor)+cap(u.Datum)+cap(u.DatumOffset)+cap(u.ScriptRef)+
+			cap(u.ReferenceScriptHash))
+	assetSize := int64(unsafe.Sizeof(models.Asset{}))
+	for i := range u.Assets[:cap(u.Assets)] {
+		size += assetSize +
+			int64(cap(u.Assets[i].PolicyId)+cap(u.Assets[i].Name))
 	}
 	return size
 }
