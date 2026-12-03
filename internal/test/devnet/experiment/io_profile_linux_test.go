@@ -31,6 +31,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	path := filepath.Join(t.TempDir(), "resolved-profile.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{
 		"name":"fast-solo",
+		"scenario":"fixed-loaded",
 		"composition":{
 			"locations":["loopback"],
 			"n_bft_hosts":0,
@@ -88,6 +89,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		SourceRevision:     IOProfileSourceRevision,
 		Name:               "fast-solo",
 		Family:             "profilesEmpty",
+		Scenario:           "fixed-loaded",
 		PopulationIdentity: IOProfilePopulationDefined,
 		MeasurementNS:      60_000_000_000,
 		Genesis: IOProfileGenesis{
@@ -139,6 +141,79 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			},
 		},
 	}, map[string]string{path: digest}
+}
+
+func TestIOProfileResolutionPinsResolvedScenario(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name             string
+		declaredScenario string
+		resolvedScenario string
+		omitResolved     bool
+		wantError        string
+	}{
+		{
+			name:             "resolved scenario differs",
+			declaredScenario: "fixed-loaded",
+			resolvedScenario: "idle",
+			wantError:        "declared IO scenario differs from the resolved profile",
+		},
+		{
+			name:             "declared scenario missing",
+			resolvedScenario: "fixed-loaded",
+			wantError:        "declared IO profile scenario is missing",
+		},
+		{
+			name:             "declared scenario unknown",
+			declaredScenario: "loading",
+			resolvedScenario: "fixed-loaded",
+			wantError:        "declared IO profile scenario \"loading\" is unknown",
+		},
+		{
+			name:             "resolved scenario missing",
+			declaredScenario: "fixed-loaded",
+			omitResolved:     true,
+			wantError:        "resolved IO profile scenario is missing",
+		},
+		{
+			name:             "resolved scenario unknown",
+			declaredScenario: "fixed-loaded",
+			resolvedScenario: "loading",
+			wantError:        "resolved IO profile scenario \"loading\" is unknown",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			profile.Scenario = test.declaredScenario
+			path := profile.Inputs["resolved-profile"].Path
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			if test.omitResolved {
+				delete(document, "scenario")
+			} else {
+				document["scenario"] = test.resolvedScenario
+			}
+			raw, err = json.Marshal(document)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, raw, 0o600))
+			digest, err := FileSHA256(path)
+			require.NoError(t, err)
+			declared[path] = digest
+			for name, input := range profile.Inputs {
+				input.SHA256 = digest
+				profile.Inputs[name] = input
+			}
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), test.wantError)
+		})
+	}
 }
 
 func TestIOProfileResolutionPinsResolvedTopology(t *testing.T) {

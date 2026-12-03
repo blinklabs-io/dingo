@@ -284,6 +284,7 @@ type IOProfileResolution struct {
 	SourceRevision     string                           `json:"source_revision"`
 	Name               string                           `json:"name"`
 	Family             string                           `json:"family"`
+	Scenario           string                           `json:"scenario"`
 	PopulationIdentity string                           `json:"population_identity"`
 	MeasurementNS      int64                            `json:"measurement_ns"`
 	Genesis            IOProfileGenesis                 `json:"genesis"`
@@ -392,7 +393,9 @@ func (p IOProfileResolution) Validate(
 }
 
 type ioResolvedProfile struct {
-	Name        string `json:"name"`
+	Name     string `json:"name"`
+	Scenario string `json:"scenario"`
+
 	Composition struct {
 		Locations         []string    `json:"locations"`
 		BFTHosts          json.Number `json:"n_bft_hosts"`
@@ -476,6 +479,17 @@ func (p IOProfileResolution) validateResolved(
 			"resolved IO profile name differs from its declared identity",
 		)
 	}
+	if err = validateIOProfileScenario("declared", p.Scenario); err != nil {
+		return err
+	}
+	if err = validateIOProfileScenario("resolved", resolved.Scenario); err != nil {
+		return err
+	}
+	if resolved.Scenario != p.Scenario {
+		return errors.New(
+			"declared IO scenario differs from the resolved profile",
+		)
+	}
 	wantGenesis, err := resolved.genesisGeometry()
 	if err != nil {
 		return err
@@ -539,6 +553,18 @@ func (p IOProfileResolution) validateResolved(
 		)
 	}
 	return nil
+}
+
+func validateIOProfileScenario(kind, scenario string) error {
+	if scenario == "" {
+		return fmt.Errorf("%s IO profile scenario is missing", kind)
+	}
+	switch scenario {
+	case "fixed-loaded", "chainsync", "idle", "tracer-only":
+		return nil
+	default:
+		return fmt.Errorf("%s IO profile scenario %q is unknown", kind, scenario)
+	}
 }
 
 func (p ioResolvedProfile) topology() (IOProfileTopology, error) {

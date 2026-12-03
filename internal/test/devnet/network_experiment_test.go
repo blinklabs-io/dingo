@@ -364,7 +364,7 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	require.Zero(t, plan.MeasurementNS%int64(time.Second))
 	resolvedPath := filepath.Join(filepath.Dir(path), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
-		"name": "fast",
+		"name": "fast", "scenario": "fixed-loaded",
 		"composition": map[string]any{
 			"locations": []string{"loopback"}, "topology": "uni-circle",
 			"n_hosts": 1, "n_bft_hosts": 0, "n_pool_hosts": 1,
@@ -420,6 +420,7 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               "fast",
 		Family:             "profilesEmpty",
+		Scenario:           "fixed-loaded",
 		PopulationIdentity: experiment.IOProfilePopulationDefined,
 		MeasurementNS:      plan.MeasurementNS,
 		Genesis: experiment.IOProfileGenesis{

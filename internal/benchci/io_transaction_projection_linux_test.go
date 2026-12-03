@@ -384,7 +384,7 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 	entry := experiment.IOProfileCatalog()[0]
 	resolvedPath := filepath.Join(t.TempDir(), "resolved-profile.json")
 	resolvedRaw, err := json.Marshal(map[string]any{
-		"name": entry.Name,
+		"name": entry.Name, "scenario": "fixed-loaded",
 		"composition": map[string]any{
 			"locations": []string{"loopback"}, "n_bft_hosts": 0,
 			"n_singular_hosts": 1, "n_dense_hosts": 0,
@@ -436,6 +436,7 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               entry.Name,
 		Family:             entry.Family,
+		Scenario:           "fixed-loaded",
 		PopulationIdentity: entry.PopulationIdentity,
 		MeasurementNS:      3_000_000_000,
 		Genesis: experiment.IOProfileGenesis{
