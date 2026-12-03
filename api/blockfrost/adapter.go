@@ -2509,6 +2509,14 @@ func (a *NodeAdapter) Account(
 	// registration or deregistration certificate, whether or not the
 	// account is registered now.
 	var activeEpoch *int64
+	if len(lastRegistration) == 0 && account.Active {
+		// An account registered by genesis or carried in from an import has
+		// no certificate history, so its row's slot is the best known
+		// registration point.
+		lastRegistration = []models.AccountRegistrationHistoryRow{
+			{AddedSlot: account.AddedSlot},
+		}
+	}
 	if len(lastRegistration) > 0 {
 		slot := lastRegistration[0].AddedSlot
 		epoch, err := a.ledgerState.SlotToEpoch(slot)

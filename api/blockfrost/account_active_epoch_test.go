@@ -87,6 +87,10 @@ func TestNodeAdapterAccountActiveEpochIsLatestRegistration(t *testing.T) {
 			active: true,
 			want:   new(int64(2)),
 		},
+		"active with no certificate history": {
+			active: true,
+			want:   new(int64(4)),
+		},
 		"never registered": {},
 	} {
 		t.Run(name, func(t *testing.T) {
