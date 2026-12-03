@@ -1527,6 +1527,13 @@
       # Ed25519 genesis signing key file (Mithril JSON-hex format)
       # CLI: --mithril-aggregator-genesis-signing-key-file
       # genesisSigningKeyFile: ""
+      # Trusted stake distribution for the epoch: a JSON object mapping each
+      # signer's pool ID to {"stake": <lovelace>, "verification_key": "<hex>"},
+      # the hex being the signer's 96-byte BLS verification key. Signer stake
+      # is taken from this file, and a party not in it, or registering any
+      # other key, cannot register. Required when the aggregator is enabled.
+      # CLI: --mithril-aggregator-stake-distribution-file
+      # stakeDistributionFile: ""
 
 
 # ---
