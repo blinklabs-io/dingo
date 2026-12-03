@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -119,6 +120,12 @@ func TestParseAdditionalUtxoSetRejectsMalformedEntries(t *testing.T) {
 		"native script":    `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"native":"00"}}]`,
 		"bad asset policy": `[` + in + `,{` + addr + `,"value":{"coins":1,"assets":{"aa":1}}}]`,
 		"negative asset":   `[` + in + `,{` + addr + `,"value":{"coins":1,"assets":{"` + suppliedPolicy + `":-1}}}]`,
+		"negative index":   `[{"txId":"` + suppliedTxID + `","index":-1},{` + addr + `,"value":{"coins":1}}]`,
+		"empty datum":      `[` + in + `,{` + addr + `,"value":{"coins":1},"datum":""}]`,
+		"plutus v4 script": `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v4":"00"}}]`,
+		"two languages":    `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v1":"00","plutus:v2":"00"}}]`,
+		"empty script":     `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v2":""}}]`,
+		"non-hex script":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v2":"zz"}}]`,
 	} {
 		_, err := parseAdditionalUtxoSet(
 			[]json.RawMessage{json.RawMessage(entry)},
@@ -158,4 +165,27 @@ func mustDecodeHex(t *testing.T, s string) []byte {
 	b, err := hex.DecodeString(s)
 	require.NoError(t, err)
 	return b
+}
+
+// Every pre-Alonzo era is refused before evaluation: Byron as an invalid
+// transaction, Shelley through Mary as Ogmios's incompatible era "Mary".
+func TestPreAlonzoEvaluationError(t *testing.T) {
+	t.Parallel()
+	require.ErrorIs(
+		t, preAlonzoEvaluationError(gledger.TxTypeByron), ErrInvalidTransaction,
+	)
+	for _, txType := range []uint{
+		gledger.TxTypeShelley, gledger.TxTypeAllegra, gledger.TxTypeMary,
+	} {
+		eraErr, ok := errors.AsType[*IncompatibleEraError](
+			preAlonzoEvaluationError(txType),
+		)
+		require.True(t, ok, "tx type %d", txType)
+		assert.Equal(t, "Mary", eraErr.Era)
+	}
+	for _, txType := range []uint{
+		gledger.TxTypeAlonzo, gledger.TxTypeBabbage, gledger.TxTypeConway,
+	} {
+		require.NoError(t, preAlonzoEvaluationError(txType), "tx type %d", txType)
+	}
 }

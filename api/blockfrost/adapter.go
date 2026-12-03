@@ -4449,17 +4449,8 @@ func (a *NodeAdapter) TransactionEvaluate(
 			err,
 		)
 	}
-	switch txType {
-	case gledger.TxTypeByron:
-		return nil, fmt.Errorf(
-			"%w: Byron transactions carry no scripts",
-			ErrInvalidTransaction,
-		)
-	case gledger.TxTypeShelley, gledger.TxTypeAllegra, gledger.TxTypeMary:
-		// Ogmios decodes from the newest era down, and Mary's format
-		// accepts every Shelley and Allegra transaction, so it names
-		// all three Mary.
-		return nil, &IncompatibleEraError{Era: "Mary"}
+	if err := preAlonzoEvaluationError(txType); err != nil {
+		return nil, err
 	}
 	if a.evaluator == nil {
 		return nil, ErrLedgerUnavailable
@@ -6319,4 +6310,22 @@ func bigIntString(v *big.Int) string {
 		return "0"
 	}
 	return v.String()
+}
+
+// preAlonzoEvaluationError is the refusal for a transaction from an era
+// without scripts to evaluate, or nil from Alonzo on.
+func preAlonzoEvaluationError(txType uint) error {
+	switch txType {
+	case gledger.TxTypeByron:
+		return fmt.Errorf(
+			"%w: Byron transactions carry no scripts",
+			ErrInvalidTransaction,
+		)
+	case gledger.TxTypeShelley, gledger.TxTypeAllegra, gledger.TxTypeMary:
+		// Ogmios decodes from the newest era down, and Mary's format
+		// accepts every Shelley and Allegra transaction, so it names
+		// all three Mary.
+		return &IncompatibleEraError{Era: "Mary"}
+	}
+	return nil
 }

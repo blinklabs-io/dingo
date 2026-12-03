@@ -345,8 +345,9 @@ type BlockfrostNode interface {
 
 	// TransactionEvaluate evaluates script execution units for raw transaction
 	// CBOR without submitting the transaction. Inputs found in the
-	// additional UTxOs resolve to them before the ledger's UTxO set. A
-	// pre-Alonzo transaction returns an *IncompatibleEraError.
+	// additional UTxOs resolve to them before the ledger's UTxO set. Shelley
+	// through Mary transactions return an *IncompatibleEraError, and Byron
+	// transactions return ErrInvalidTransaction.
 	TransactionEvaluate(
 		ctx context.Context,
 		txCbor []byte,

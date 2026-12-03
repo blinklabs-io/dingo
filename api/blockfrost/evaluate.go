@@ -73,8 +73,8 @@ type transactionEvaluationFailure struct {
 	EvaluationFailure map[string]string `json:"EvaluationFailure"`
 }
 
-// ogmiosReflection echoes the request mirror Blockfrost sends Ogmios, a
-// fresh identifier per request, which clients match responses by.
+// ogmiosReflection is the reflection object attached to each response,
+// holding a new identifier per response.
 type ogmiosReflection struct {
 	ID string `json:"id"`
 }
