@@ -4752,6 +4752,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntent(
 		publishResync,
 		retainIntent,
 		false,
+		nil,
 	)
 }
 
@@ -4808,6 +4809,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	publishResync bool,
 	retainIntent bool,
 	emitUndo bool,
+	pubs *pendingPublishes,
 ) (retErr error) {
 	// Rolling back to the point we already sit at is a no-op. Skip
 	// it entirely so we don't publish a "local ledger rollback"
@@ -5436,7 +5438,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 		)
 	}
 	if publishResync && !sameTip {
-		ls.publishLocalLedgerRollback(point)
+		pubs.addAfterUnlock(func() { ls.publishLocalLedgerRollback(point) })
 	}
 	if !sameTip {
 		rolledBackTo := ocommon.Point{
@@ -5631,8 +5633,8 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepth(ctx context.Context,
 
 // rollbackChainAndStateDeferredIf is rollbackChainAndStateDeferred with a
 // preflight run under the chain's mutation barrier immediately before the undo
-// emit and truncation, so no concurrent chain change can land between them. A
-// preflight error leaves the chain and the ledger untouched.
+// emit and truncation, so no concurrent chain change can land between them.
+// Any previous intent is settled before the requested rollback's preflight.
 func (ls *LedgerState) rollbackChainAndStateDeferredIf(
 	ctx context.Context,
 	point ocommon.Point,
@@ -5671,41 +5673,50 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	// move between this check and ls.rollback's own
 	// -- the pre-existing Mithril check has the same window -- and ls.rollback
 	// remains the backstop that refuses before mutating the ledger.
-	resolved, resolveErr := ls.resolveRollbackTarget(
-		ctx,
-		point,
-		currentTip,
-	)
-	if resolveErr != nil {
-		return 0, resolveErr
-	}
-	if mithrilLedgerSlot > 0 && resolved.Slot < mithrilLedgerSlot {
-		return 0, ErrRollbackExceedsMithrilBoundary
-	}
-	belowJournal, floorErr := ls.rollbackBelowUtxoSetJournal(
-		resolved,
-	)
-	if floorErr != nil {
-		return 0, fmt.Errorf(
-			"check the live UTxO set journal: %w",
-			floorErr,
+	checkRollbackTarget := func(
+		currentTip ochainsync.Tip,
+		mithrilLedgerSlot uint64,
+	) error {
+		resolved, resolveErr := ls.resolveRollbackTarget(
+			ctx,
+			point,
+			currentTip,
 		)
-	}
-	if belowJournal {
-		// A target deeper than the security parameter is reported as that
-		// refusal, which no journal depth would lift.
-		if ls.chain != nil {
-			if err := ls.chain.ValidateRollback(ctx, point); errors.Is(
-				err, chain.ErrRollbackExceedsSecurityParam,
-			) {
-				return 0, err
-			}
+		if resolveErr != nil {
+			return resolveErr
 		}
-		return 0, fmt.Errorf(
-			"%w: target slot %d",
-			ErrRollbackBelowUtxoJournal,
-			resolved.Slot,
+		if mithrilLedgerSlot > 0 && resolved.Slot < mithrilLedgerSlot {
+			return ErrRollbackExceedsMithrilBoundary
+		}
+		belowJournal, floorErr := ls.rollbackBelowUtxoSetJournal(
+			resolved,
 		)
+		if floorErr != nil {
+			return fmt.Errorf(
+				"check the live UTxO set journal: %w",
+				floorErr,
+			)
+		}
+		if belowJournal {
+			// A target deeper than the security parameter is reported as that
+			// refusal, which no journal depth would lift.
+			if ls.chain != nil {
+				if err := ls.chain.ValidateRollback(ctx, point); errors.Is(
+					err, chain.ErrRollbackExceedsSecurityParam,
+				) {
+					return err
+				}
+			}
+			return fmt.Errorf(
+				"%w: target slot %d",
+				ErrRollbackBelowUtxoJournal,
+				resolved.Slot,
+			)
+		}
+		return nil
+	}
+	if err := checkRollbackTarget(currentTip, mithrilLedgerSlot); err != nil {
+		return 0, err
 	}
 	// The journal-floor and Mithril refusals above are reads taken before the
 	// destructive boundary opens, so a refused rollback never blocks a
@@ -5763,6 +5774,23 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 		ctx,
 		"chainsync rollback",
 	)
+	if err := ls.settlePriorRollbackIntent(ctx, pubs); err != nil {
+		return 0, err
+	}
+	// Settling a prior intent can rewind the chain and the ledger, which
+	// leaves the tip the checks above validated stale.
+	ls.RLock()
+	settledTip := ls.currentTip
+	settledMithrilSlot := ls.mithrilLedgerSlot
+	ls.RUnlock()
+	if settledTip.BlockNumber != currentTip.BlockNumber ||
+		!pointMatches(settledTip.Point, currentTip.Point) {
+		if err := checkRollbackTarget(
+			settledTip, settledMithrilSlot,
+		); err != nil {
+			return 0, err
+		}
+	}
 	// A database commit becomes visible before its AfterCommit callbacks run.
 	// Exclude that window so readBlocksAboveSlot can never publish an Undo for the
 	// new state before the matching Apply reaches the ordered lane.
@@ -5826,7 +5854,9 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	// dropped and no chain.update is produced at all). drainChain is
 	// idempotent per chain.
 	pubs.drainChain(ls.chain)
-	if err := ls.rollbackWithBlocks(ctx, point, nil, false); err != nil {
+	if err := ls.rollbackWithBlocksAndIntentOptions(
+		ctx, point, nil, false, true, false, false, pubs,
+	); err != nil {
 		// ls.rollback can fail with the ledger already sitting on the
 		// rollback point: the no-op branch it takes when the tip
 		// already matches returns enforceDurableTipFloor's error

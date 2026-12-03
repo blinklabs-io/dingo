@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // replayQueue queues the spends and the address_transaction rows of a
@@ -50,6 +51,11 @@ import (
 //     an id below a queued one and every reader sees them. Reserved ids are
 //     discarded whenever nothing is queued, because an insert since may
 //     have taken a higher one.
+//   - The collateral and reference edges of the batch's transactions are
+//     written with the queue, an output the batch created resolved in
+//     memory and any other by the same lookup. While edges are queued,
+//     every statement that names an edge table writes them first
+//     (barrierQueryer).
 //   - Nothing reads applied_transaction while application rows are queued,
 //     except an insert or update of utxo, which writes an output of the
 //     transaction being applied: it binds that transaction's position as
@@ -71,6 +77,11 @@ type replayQueue struct {
 	// stagedAddresses are the address rows of the transaction being written,
 	// which commit queues.
 	stagedAddresses *pendingAddresses
+	// edges holds the collateral and reference edges, in application order,
+	// until they are written; stagedEdges are those of the transaction being
+	// written, which commit queues.
+	edges       []pendingEdge
+	stagedEdges []pendingEdge
 	// applied holds the queued application rows, in application order, and
 	// appliedAt indexes them by transaction row id. appliedIDs holds every
 	// transaction the batch applied, written or not.
@@ -326,9 +337,12 @@ func (s *Store) writeReplayOutputs(
 		perStatement := max(
 			1, s.dialect.ParameterLimit()/replayUtxoInsertColumns,
 		)
-		for start := 0; start < len(queued.rows); start += perStatement {
-			end := min(start+perStatement, len(queued.rows))
-			chunk := queued.rows[start:end]
+		start := 0
+		for _, count := range statementRowCounts(
+			len(queued.rows), perStatement,
+		) {
+			chunk := queued.rows[start : start+count]
+			start += count
 			args := make([]any, 0, len(chunk)*replayUtxoInsertColumns)
 			for _, row := range chunk {
 				args = append(args, row...)
@@ -370,6 +384,142 @@ type pendingAddresses struct {
 	index         uint32
 	known         addressSet
 	unresolved    []models.UtxoId
+}
+
+// pendingEdge is a queued collateral or reference edge. utxoID is the output
+// the batch created, or 0 when the output is resolved when the queue is
+// written; row ids are positive.
+type pendingEdge struct {
+	shape         rowShape
+	ref           models.UtxoId
+	utxoID        int64
+	transactionID int64
+}
+
+var (
+	utxoCollateralEdgeShape = rowShape{
+		name:    "InsertUtxoCollateralEdgeBatch",
+		table:   utxoCollateralEdgeTable,
+		columns: []string{"utxo_id", "tx_id"},
+		suffix:  "ON CONFLICT (utxo_id, tx_id) DO NOTHING",
+	}
+	utxoReferenceEdgeShape = rowShape{
+		name:    "InsertUtxoReferenceEdgeBatch",
+		table:   utxoReferenceEdgeTable,
+		columns: []string{"utxo_id", "tx_id"},
+		suffix:  "ON CONFLICT (utxo_id, tx_id) DO NOTHING",
+	}
+)
+
+// stageEdges stages the collateral and reference edges of transaction
+// transactionID, in input order, each set naming an output once.
+func (b *replayQueue) stageEdges(
+	transactionID int64,
+	collateral, references []lcommon.TransactionInput,
+) {
+	b.stagedEdges = nil
+	for _, set := range []struct {
+		shape  rowShape
+		inputs []lcommon.TransactionInput
+	}{
+		{utxoCollateralEdgeShape, collateral},
+		{utxoReferenceEdgeShape, references},
+	} {
+		seen := make(map[overlayKey]struct{}, len(set.inputs))
+		for _, input := range set.inputs {
+			ref := models.UtxoId{Hash: input.Id().Bytes(), Idx: input.Index()}
+			key := newOverlayKey(ref.Hash, ref.Idx)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			edge := pendingEdge{
+				shape: set.shape, ref: ref, transactionID: transactionID,
+			}
+			if out, ok := b.outputs[key]; ok {
+				edge.utxoID = out.id
+			}
+			b.stagedEdges = append(b.stagedEdges, edge)
+		}
+	}
+}
+
+func (b *replayQueue) edgesDirty() bool {
+	return b != nil && len(b.edges) > 0
+}
+
+// unresolvedEdgeRefs returns the outputs queued edges name that the batch
+// did not create.
+func (b *replayQueue) unresolvedEdgeRefs() []models.UtxoId {
+	var refs []models.UtxoId
+	for _, edge := range b.edges {
+		if edge.utxoID == 0 {
+			refs = append(refs, edge.ref)
+		}
+	}
+	return refs
+}
+
+// writeReplayEdges writes the queued edges, resolving those of an output the
+// batch did not create from stored. An output with no stored row has no
+// edge, as the per-transaction insert finds none. The queue's outputs must
+// be written already.
+func (s *Store) writeReplayEdges(
+	ctx context.Context,
+	db queryer,
+	b *replayQueue,
+	stored map[string]utxoSpendTarget,
+) error {
+	// Taken off the queue first: the insert names an edge table, which
+	// would otherwise call back here.
+	edges := b.edges
+	b.edges = nil
+	var rows rowBatch
+	for _, edge := range edges {
+		id := edge.utxoID
+		if id == 0 {
+			target, ok := stored[utxoIdentityKey(edge.ref.Hash, edge.ref.Idx)]
+			if !ok {
+				continue
+			}
+			id = target.id
+		}
+		rows.add(edge.shape, id, edge.transactionID)
+	}
+	return rows.flush(ctx, db, s, s.dialect.ParameterLimit())
+}
+
+// writeQueuedEdges writes accumulator's queued edges on their own, for a
+// statement that names an edge table before the queue is written.
+func (s *Store) writeQueuedEdges(
+	ctx context.Context,
+	db queryer,
+	accumulator *transactionBatchAccumulator,
+) error {
+	b := accumulator.replay
+	if !b.edgesDirty() {
+		return nil
+	}
+	if b.err != nil {
+		return b.err
+	}
+	err := func() error {
+		// An edge may name a queued output's row id.
+		if err := s.writeReplayOutputs(ctx, db, accumulator); err != nil {
+			return err
+		}
+		stored, err := s.lookupUtxoSpendTargets(
+			ctx, db, b.unresolvedEdgeRefs(),
+		)
+		if err != nil {
+			return err
+		}
+		return s.writeReplayEdges(ctx, db, b, stored)
+	}()
+	if err != nil {
+		b.err = err
+	}
+	return err
 }
 
 // pendingSpend is a queued spend. output is nil when the spent output was
@@ -620,6 +770,8 @@ func (b *replayQueue) commit(
 			b.addresses = append(b.addresses, staged)
 		}
 	}
+	b.edges = append(b.edges, b.stagedEdges...)
+	b.stagedEdges = nil
 	for _, spend := range staged {
 		b.spenders[newOverlayKey(spend.ref.Hash, spend.ref.Idx)] = spend.spender
 	}
@@ -659,7 +811,8 @@ func (s *Store) writeReplay(
 	if b.err != nil {
 		return b.err
 	}
-	if len(b.pending) == 0 && (!final || len(b.addresses) == 0) {
+	if len(b.pending) == 0 &&
+		(!final || (len(b.addresses) == 0 && len(b.edges) == 0)) {
 		return nil
 	}
 	b.writing = true
@@ -674,6 +827,7 @@ func (s *Store) writeReplay(
 		for _, pending := range b.addresses {
 			refs = append(refs, pending.unresolved...)
 		}
+		refs = append(refs, b.unresolvedEdgeRefs()...)
 	}
 	err := func() error {
 		// A queued spend may name a queued output's row id.
@@ -689,6 +843,7 @@ func (s *Store) writeReplay(
 		}
 		if final {
 			queueReplayAddresses(&accumulator.rows, b.addresses, stored)
+			return s.writeReplayEdges(ctx, db, b, stored)
 		}
 		return nil
 	}()
@@ -818,6 +973,7 @@ func (b *replayQueue) clone() *replayQueue {
 		pending:    slices.Clone(b.pending),
 		addresses:  slices.Clone(b.addresses),
 		addressAt:  maps.Clone(b.addressAt),
+		edges:      slices.Clone(b.edges),
 		applied:    slices.Clone(b.applied),
 		appliedAt:  maps.Clone(b.appliedAt),
 		appliedIDs: maps.Clone(b.appliedIDs),
