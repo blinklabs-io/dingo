@@ -17,8 +17,10 @@ package blockfrost
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,11 +72,18 @@ func TestDbsyncMetadataJSON(t *testing.T) {
 	}{
 		"byte string":     {"542512a00e9653fe49a44a5886202e24d77eeb998f", `"0x2512a00e9653fe49a44a5886202e24d77eeb998f"`},
 		"byte string key": {"a1420102636f6e65", `{"0x0102":"one"}`},
-		"large integer":   {"1bffffffffffffffff", `18446744073709551615`},
-		"text":            {"6568656c6c6f", `"hello"`},
+		"scalar at the nesting limit": {
+			strings.Repeat("81", lcommon.MetadataJSONMaxNestingDepth) + "01",
+			strings.Repeat("[", lcommon.MetadataJSONMaxNestingDepth) + "1" +
+				strings.Repeat("]", lcommon.MetadataJSONMaxNestingDepth),
+		},
+		"large integer": {"1bffffffffffffffff", `18446744073709551615`},
+		"text":          {"6568656c6c6f", `"hello"`},
 	} {
 		got, err := dbsyncMetadataJSON(mustHex(tc.cbor))
 		require.NoError(t, err, name)
-		require.JSONEq(t, tc.want, string(got), name)
+		// JSONEq compares numbers as float64, which would hide a rounded
+		// integer, so the rendered text is compared exactly.
+		require.Equal(t, tc.want, string(got), name)
 	}
 }

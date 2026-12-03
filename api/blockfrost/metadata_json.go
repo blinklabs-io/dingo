@@ -44,8 +44,13 @@ func dbsyncMetadataJSON(raw []byte) (json.RawMessage, error) {
 }
 
 func dbsyncMetadatum(md lcommon.TransactionMetadatum, depth int) (any, error) {
+	// As labelcodec does, only a container at the limit is refused; a
+	// scalar there is valid metadata.
 	if depth >= lcommon.MetadataJSONMaxNestingDepth {
-		return nil, errMetadataTooDeep
+		switch md.(type) {
+		case lcommon.MetaList, lcommon.MetaMap:
+			return nil, errMetadataTooDeep
+		}
 	}
 	switch m := md.(type) {
 	case lcommon.MetaInt:
