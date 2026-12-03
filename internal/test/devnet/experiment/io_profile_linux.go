@@ -70,6 +70,132 @@ type IOProfileNodeSettings struct {
 	SnapshotRetention              uint64   `json:"snapshot_retention,omitempty"`
 }
 
+// IOProfileReferenceNode retains the reference node settings selected by the
+// resolved profile. These values describe the reference process rather than a
+// shared implementation-neutral storage, runtime, or tracing configuration.
+type IOProfileReferenceNode struct {
+	UTxOLSMT         bool     `json:"utxo_lsmt"`
+	SSDDirectory     *string  `json:"ssd_directory"`
+	TraceForwarding  bool     `json:"trace_forwarding"`
+	TracingBackend   string   `json:"tracing_backend"`
+	RTSFlagsOverride []string `json:"rts_flags_override"`
+	HeapLimit        *uint64  `json:"heap_limit"`
+	decoded          bool
+	present          uint8
+}
+
+const (
+	ioReferenceNodeUTxOLSMT uint8 = 1 << iota
+	ioReferenceNodeSSDDirectory
+	ioReferenceNodeTraceForwarding
+	ioReferenceNodeTracingBackend
+	ioReferenceNodeRTSFlagsOverride
+	ioReferenceNodeHeapLimit
+	ioReferenceNodeAllFields = 1<<iota - 1
+)
+
+var ioReferenceNodeFields = []struct {
+	name     string
+	mask     uint8
+	nullable bool
+}{
+	{"utxo_lsmt", ioReferenceNodeUTxOLSMT, false},
+	{"ssd_directory", ioReferenceNodeSSDDirectory, true},
+	{"trace_forwarding", ioReferenceNodeTraceForwarding, false},
+	{"tracing_backend", ioReferenceNodeTracingBackend, false},
+	{"rts_flags_override", ioReferenceNodeRTSFlagsOverride, false},
+	{"heap_limit", ioReferenceNodeHeapLimit, true},
+}
+
+// UnmarshalJSON retains field presence without changing the exported value
+// fields callers use to construct reference-node declarations in Go.
+func (s *IOProfileReferenceNode) UnmarshalJSON(data []byte) error {
+	type value IOProfileReferenceNode
+	var decoded value
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("IO reference node settings have trailing data")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var present uint8
+	for _, field := range ioReferenceNodeFields {
+		raw, ok := fields[field.name]
+		if !ok {
+			continue
+		}
+		if !field.nullable && bytes.Equal(
+			bytes.TrimSpace(raw),
+			[]byte("null"),
+		) {
+			return fmt.Errorf(
+				"declared IO reference node %s must not be null",
+				field.name,
+			)
+		}
+		present |= field.mask
+	}
+	*s = IOProfileReferenceNode(decoded)
+	s.decoded = true
+	s.present = present
+	return nil
+}
+
+func (s IOProfileReferenceNode) validatePresence() error {
+	if !s.decoded || s.present == ioReferenceNodeAllFields {
+		return nil
+	}
+	for _, field := range ioReferenceNodeFields {
+		if s.present&field.mask == 0 {
+			return fmt.Errorf(
+				"declared IO reference node lacks %s",
+				field.name,
+			)
+		}
+	}
+	return nil
+}
+
+// ValidateDingoComparison rejects reference-only settings that cannot describe
+// a matched Dingo execution.
+func (s IOProfileReferenceNode) ValidateDingoComparison() error {
+	if err := s.validatePresence(); err != nil {
+		return err
+	}
+	if s.UTxOLSMT {
+		return errors.New(
+			"cardano-node LSMT UTxO storage does not apply to Dingo",
+		)
+	}
+	if s.SSDDirectory != nil {
+		return errors.New(
+			"cardano-node SSD placement does not apply to Dingo",
+		)
+	}
+	if s.RTSFlagsOverride == nil {
+		return errors.New("resolved IO profile lacks GHC RTS options")
+	}
+	if len(s.RTSFlagsOverride) != 0 {
+		return errors.New("GHC RTS options do not apply to Dingo")
+	}
+	if s.HeapLimit != nil {
+		return errors.New("GHC heap limits do not apply to Dingo")
+	}
+	if s.TracingBackend != "trace-dispatcher" {
+		return errors.New(
+			"resolved IO profile requires the trace-dispatcher backend",
+		)
+	}
+	return nil
+}
+
 const (
 	IOProfileSnapshotsDisabled  = "disabled"
 	IOProfileSnapshotsScheduled = "scheduled"
@@ -296,6 +422,7 @@ type IOProfileResolution struct {
 	Plutus             *IOProfilePlutus                 `json:"plutus,omitempty"`
 	Inputs             map[string]IOProfileInput        `json:"inputs"`
 	ArtifactRevisions  map[string]string                `json:"artifact_revisions"`
+	ReferenceNode      IOProfileReferenceNode           `json:"reference_node"`
 	NodeSettings       map[string]IOProfileNodeSettings `json:"node_settings"`
 }
 
@@ -441,10 +568,16 @@ type ioResolvedProfile struct {
 		} `json:"plutus"`
 	} `json:"generator"`
 	Node struct {
-		ShutdownOnSlotSynced  *json.Number `json:"shutdown_on_slot_synced"`
-		ShutdownOnBlockSynced *json.Number `json:"shutdown_on_block_synced"`
-		SnapshotInterval      *json.Number `json:"snapshot_interval_override"`
-		SnapshotOffset        *json.Number `json:"slot_offset_override"`
+		UTxOLSMT              *bool            `json:"utxo_lsmt"`
+		SSDDirectory          ioNullableString `json:"ssd_directory"`
+		TraceForwarding       *bool            `json:"tracer"`
+		TracingBackend        *string          `json:"tracing_backend"`
+		RTSFlagsOverride      *[]string        `json:"rts_flags_override"`
+		HeapLimit             ioNullableNumber `json:"heap_limit"`
+		ShutdownOnSlotSynced  *json.Number     `json:"shutdown_on_slot_synced"`
+		ShutdownOnBlockSynced *json.Number     `json:"shutdown_on_block_synced"`
+		SnapshotInterval      *json.Number     `json:"snapshot_interval_override"`
+		SnapshotOffset        *json.Number     `json:"slot_offset_override"`
 		Verbatim              struct {
 			EnableP2P *bool `json:"EnableP2P"`
 		} `json:"verbatim"`
@@ -456,6 +589,52 @@ type ioResolvedProfile struct {
 		GeneratorDuration json.Number  `json:"generator_duration"`
 		ShutdownTime      *json.Number `json:"shutdown_time"`
 	} `json:"derived"`
+}
+
+type ioNullableString struct {
+	present bool
+	value   *string
+}
+
+func (v *ioNullableString) UnmarshalJSON(data []byte) error {
+	v.present = true
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("null")) {
+		v.value = nil
+		return nil
+	}
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	v.value = &value
+	return nil
+}
+
+type ioNullableNumber struct {
+	present bool
+	value   *json.Number
+}
+
+func (v *ioNullableNumber) UnmarshalJSON(data []byte) error {
+	v.present = true
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("null")) {
+		v.value = nil
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var raw any
+	if err := decoder.Decode(&raw); err != nil {
+		return err
+	}
+	value, ok := raw.(json.Number)
+	if !ok {
+		return errors.New("expected a JSON number or null")
+	}
+	v.value = &value
+	return nil
 }
 
 type ioProfileScenarioContract struct {
@@ -527,6 +706,21 @@ func (p IOProfileResolution) validateResolved(
 		return errors.New(
 			"declared IO EnableP2P differs from the resolved profile",
 		)
+	}
+	wantReferenceNode, err := resolved.referenceNode()
+	if err != nil {
+		return err
+	}
+	if err = p.ReferenceNode.validatePresence(); err != nil {
+		return err
+	}
+	if !p.ReferenceNode.equal(wantReferenceNode) {
+		return errors.New(
+			"declared IO reference node settings differ from the resolved profile",
+		)
+	}
+	if err = p.ReferenceNode.ValidateDingoComparison(); err != nil {
+		return err
 	}
 	wantGenesis, err := resolved.genesisGeometry()
 	if err != nil {
@@ -673,6 +867,48 @@ func validateIOProfileScenario(kind, scenario string) error {
 	default:
 		return fmt.Errorf("%s IO profile scenario %q is unknown", kind, scenario)
 	}
+}
+
+func (p ioResolvedProfile) referenceNode() (IOProfileReferenceNode, error) {
+	if p.Node.UTxOLSMT == nil || !p.Node.SSDDirectory.present ||
+		p.Node.TraceForwarding == nil || p.Node.TracingBackend == nil ||
+		p.Node.RTSFlagsOverride == nil || !p.Node.HeapLimit.present {
+		return IOProfileReferenceNode{}, errors.New(
+			"resolved IO profile lacks complete reference node settings",
+		)
+	}
+	result := IOProfileReferenceNode{
+		UTxOLSMT:         *p.Node.UTxOLSMT,
+		SSDDirectory:     p.Node.SSDDirectory.value,
+		TraceForwarding:  *p.Node.TraceForwarding,
+		TracingBackend:   *p.Node.TracingBackend,
+		RTSFlagsOverride: slices.Clone(*p.Node.RTSFlagsOverride),
+	}
+	if p.Node.HeapLimit.value != nil {
+		heapLimit, err := ioUint64(
+			"reference node heap limit",
+			*p.Node.HeapLimit.value,
+		)
+		if err != nil {
+			return IOProfileReferenceNode{}, err
+		}
+		result.HeapLimit = &heapLimit
+	}
+	return result, nil
+}
+
+func (s IOProfileReferenceNode) equal(other IOProfileReferenceNode) bool {
+	return s.UTxOLSMT == other.UTxOLSMT &&
+		optionalStringEqual(s.SSDDirectory, other.SSDDirectory) &&
+		s.TraceForwarding == other.TraceForwarding &&
+		s.TracingBackend == other.TracingBackend &&
+		slices.Equal(s.RTSFlagsOverride, other.RTSFlagsOverride) &&
+		optionalUint64Equal(s.HeapLimit, other.HeapLimit)
+}
+
+func optionalStringEqual(left, right *string) bool {
+	return left == nil && right == nil ||
+		left != nil && right != nil && *left == *right
 }
 
 func (p ioResolvedProfile) topology() (IOProfileTopology, error) {

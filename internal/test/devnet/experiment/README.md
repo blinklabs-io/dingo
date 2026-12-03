@@ -94,14 +94,16 @@ reference registry. It records the registry revision, registered family,
 resolved duration, exact node/pool composition and artifact revisions. Every
 resolved profile, genesis, protocol-parameter, topology, dataset, generator,
 filter, snapshot-policy and node-configuration input is either a checksummed
-process input or has an explicit non-applicability reason. Effective
-transaction-submission startup, storage backend, runtime options, tracing mode
-and snapshot policy are declared for every eligible measured node. The pinned
-profile's `node.verbatim.EnableP2P` must be present and true, and its declared
-value is bound to the checksummed resolved-profile artifact. A profile
-identity with missing inputs, changed bytes, settings for an unmeasured node or
-a duration different from the measurement window is rejected before process
-launch.
+process input or has an explicit non-applicability reason. Per-process
+transaction-submission startup, storage providers, runtime options, tracing
+and snapshot policy remain implementation-specific declarations. The resolved
+reference-node contract separately retains LSMT selection, SSD placement,
+trace forwarding and backend, GHC RTS overrides and heap limit without
+relabeling them as shared Dingo settings. These fields and
+`node.verbatim.EnableP2P` must be present and are bound to the checksummed
+resolved-profile artifact; `EnableP2P` must be true. A profile identity with
+missing inputs, changed bytes, settings for an unmeasured node or a duration
+different from the measurement window is rejected before process launch.
 
 The catalog retains the registry's distinct constructor families, including
 `profilesDense`, `profilesDish`, `profilesScalingLocal` and
@@ -121,8 +123,11 @@ reinterpreted as producers and relays.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
 `profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
 in scope. Their missing scenario, server, workload or deployment contracts stop
-resolution. Profiles selecting GHC runtime options or
-cardano-node LSMT UTxO storage do not apply to Dingo. In particular,
+resolution. Profiles selecting GHC runtime options, a GHC heap limit,
+cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
+Dingo. The tracing backend must be `trace-dispatcher`. A forwarding-enabled
+profile cannot start until the live preparer owns a managed forwarding process.
+In particular,
 `utxoscale-solo-12M16G-nomadperfssd` is separately not applicable because its
 pinned definition adds the GHC RTS and heap limits; it is not part of the
 generic cloud-contract exclusion. `profilesTracerOnly` does not apply because
@@ -135,9 +140,11 @@ applies the exact slot duration, epoch length, active-slot coefficient and
 security parameter to the generated Shelley specification; supplies the
 resolved stuffed UTxO, stake-delegator and DRep populations to the reference
 genesis command; and uses the resolved future offset, generator duration and
-initial cooldown. It also binds the resolved transaction count, offered rate,
-input/output counts, fee and padding together with the pinned service's minimum
-UTxO and generator TTL. Duplicate live-plan values must agree with the profile.
+initial cooldown. The generator cooldown controls generator start only; it is
+not a transaction-submission startup setting. The preparer also binds the
+resolved transaction count, offered rate, input/output counts, fee and padding
+together with the pinned service's minimum UTxO and generator TTL. Duplicate
+live-plan values must agree with the profile.
 Both generated Dingo and reference node configurations use the bound
 `EnableP2P` value and verify that field before their bytes become process
 inputs.

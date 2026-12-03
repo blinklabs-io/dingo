@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,10 +112,33 @@ func liveIOProfileGenerator() experiment.IOProfileGenerator {
 	}
 }
 
+func liveIOProfileReferenceNode() experiment.IOProfileReferenceNode {
+	return experiment.IOProfileReferenceNode{
+		TracingBackend:   "trace-dispatcher",
+		RTSFlagsOverride: []string{},
+	}
+}
+
+func TestLiveIOProfileRejectsTraceForwardingWithoutManagedProcess(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		ReferenceNode: liveIOProfileReferenceNode(),
+	}
+	profile.ReferenceNode.TraceForwarding = true
+	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	if err == nil || !strings.Contains(
+		err.Error(),
+		"trace forwarding requires a managed forwarding process",
+	) {
+		t.Fatalf("trace forwarding was not rejected: %v", err)
+	}
+}
+
 func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
-		Generator: liveIOProfileGenerator(),
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS:         250_000_000,
 			EpochLength:            1200,
@@ -350,8 +374,9 @@ func liveIOProfileFixture(
 	digest, err := experiment.FileSHA256(path)
 	require.NoError(t, err)
 	return &experiment.IOProfileResolution{
-		Generator: liveIOProfileGenerator(),
-		Topology:  topology,
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
+		Topology:      topology,
 		Inputs: map[string]experiment.IOProfileInput{"topology": {
 			Disposition: "artifact", Path: path, SHA256: digest,
 		}},
@@ -361,7 +386,8 @@ func liveIOProfileFixture(
 func TestLiveIOProfileDrivesValueGeneratorInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
-		Generator: liveIOProfileGenerator(),
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: int64(time.Second), EpochLength: 600,
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
@@ -409,7 +435,8 @@ func TestLiveIOProfileRejectsUnsupportedValueGeneratorWorkloads(t *testing.T) {
 	t.Parallel()
 	base := func() *experiment.IOProfileResolution {
 		return &experiment.IOProfileResolution{
-			Generator: liveIOProfileGenerator(),
+			Generator:     liveIOProfileGenerator(),
+			ReferenceNode: liveIOProfileReferenceNode(),
 			Genesis: experiment.IOProfileGenesis{
 				SlotDurationNS: int64(time.Second), EpochLength: 600,
 				ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
@@ -441,7 +468,8 @@ func TestLiveIOProfileRejectsUnsupportedValueGeneratorWorkloads(t *testing.T) {
 func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
-		Generator: liveIOProfileGenerator(),
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS:         int64(time.Second),
 			EpochLength:            600,
@@ -471,7 +499,8 @@ func TestLiveIOProfileRejectsConflictingExecutionInputs(t *testing.T) {
 func TestLiveIOProfileBindsReferenceSnapshotSchedule(t *testing.T) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
-		Generator: liveIOProfileGenerator(),
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: int64(time.Second), EpochLength: 600,
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
@@ -504,7 +533,8 @@ func TestLiveIOProfileResolvesSelectedChainTermination(t *testing.T) {
 	t.Parallel()
 	base := func() *experiment.IOProfileResolution {
 		return &experiment.IOProfileResolution{
-			Generator: liveIOProfileGenerator(),
+			Generator:     liveIOProfileGenerator(),
+			ReferenceNode: liveIOProfileReferenceNode(),
 			Genesis: experiment.IOProfileGenesis{
 				SlotDurationNS:         int64(time.Second),
 				EpochLength:            600,
@@ -545,7 +575,8 @@ func TestLiveIOProfileRejectsContradictoryTermination(t *testing.T) {
 	block := uint64(8)
 	shutdown := int64(91 * time.Second)
 	profile := &experiment.IOProfileResolution{
-		Generator: liveIOProfileGenerator(),
+		Generator:     liveIOProfileGenerator(),
+		ReferenceNode: liveIOProfileReferenceNode(),
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS:         int64(time.Second),
 			EpochLength:            600,

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,12 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			"tx_fee":1000000,"tx_count":900,"add_tx_size":100
 		},
 		"node":{
+			"utxo_lsmt":false,
+			"ssd_directory":null,
+			"tracer":true,
+			"tracing_backend":"trace-dispatcher",
+			"rts_flags_override":[],
+			"heap_limit":null,
 			"shutdown_on_slot_synced":60,
 			"shutdown_on_block_synced":null,
 			"verbatim":{"EnableP2P":true}
@@ -129,6 +136,11 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 		Inputs: inputs,
 		ArtifactRevisions: map[string]string{
 			"cardano-node": IOProfileSourceRevision,
+		},
+		ReferenceNode: IOProfileReferenceNode{
+			TraceForwarding:  true,
+			TracingBackend:   "trace-dispatcher",
+			RTSFlagsOverride: []string{},
 		},
 		NodeSettings: map[string]IOProfileNodeSettings{
 			"node-0": {
@@ -263,6 +275,280 @@ func TestIOProfileResolutionRequiresResolvedP2P(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "declared IO EnableP2P differs from the resolved profile")
+}
+
+func TestIOProfileResolutionRequiresCompleteReferenceNodeSettings(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		field     string
+		malformed any
+	}{
+		"UTxO LSMT":          {field: "utxo_lsmt", malformed: "false"},
+		"SSD directory":      {field: "ssd_directory", malformed: 1},
+		"trace forwarding":   {field: "tracer", malformed: "false"},
+		"tracing backend":    {field: "tracing_backend", malformed: true},
+		"RTS flags override": {field: "rts_flags_override", malformed: "none"},
+		"heap limit":         {field: "heap_limit", malformed: "1024"},
+	}
+	for name, test := range tests {
+		t.Run(name+" missing", func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					delete(document["node"].(map[string]any), test.field)
+				},
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "resolved IO profile lacks complete reference node settings")
+		})
+		t.Run(name+" malformed", func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					document["node"].(map[string]any)[test.field] =
+						test.malformed
+				},
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "decoding resolved IO profile")
+		})
+	}
+}
+
+func TestIOProfileResolutionRequiresCompleteDeclaredReferenceNodeSettings(
+	t *testing.T,
+) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	raw, err := json.Marshal(profile)
+	require.NoError(t, err)
+	var complete IOProfileResolution
+	require.NoError(t, json.Unmarshal(raw, &complete))
+	require.NoError(t, complete.Validate(
+		complete.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	))
+
+	fields := []string{
+		"utxo_lsmt",
+		"ssd_directory",
+		"trace_forwarding",
+		"tracing_backend",
+		"rts_flags_override",
+		"heap_limit",
+	}
+	for _, field := range fields {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			raw, err := json.Marshal(profile)
+			require.NoError(t, err)
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			delete(
+				document["reference_node"].(map[string]any),
+				field,
+			)
+			raw, err = json.Marshal(document)
+			require.NoError(t, err)
+			var decoded IOProfileResolution
+			require.NoError(t, json.Unmarshal(raw, &decoded))
+			err = decoded.Validate(
+				decoded.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			)
+			if err == nil || !strings.Contains(
+				err.Error(),
+				"declared IO reference node lacks "+field,
+			) {
+				t.Fatalf(
+					"omitted declared reference node field %s was not rejected: %v",
+					field,
+					err,
+				)
+			}
+		})
+	}
+}
+
+func TestIOProfileResolutionDeclaredReferenceNodeNullability(t *testing.T) {
+	t.Parallel()
+	tests := map[string]bool{
+		"utxo_lsmt":          false,
+		"ssd_directory":      true,
+		"trace_forwarding":   false,
+		"tracing_backend":    false,
+		"rts_flags_override": false,
+		"heap_limit":         true,
+	}
+	for field, nullable := range tests {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			raw, err := json.Marshal(profile)
+			require.NoError(t, err)
+			var document map[string]any
+			require.NoError(t, json.Unmarshal(raw, &document))
+			document["reference_node"].(map[string]any)[field] = nil
+			raw, err = json.Marshal(document)
+			require.NoError(t, err)
+			var decoded IOProfileResolution
+			err = json.Unmarshal(raw, &decoded)
+			if !nullable {
+				require.ErrorContains(
+					t,
+					err,
+					"declared IO reference node "+field+" must not be null",
+				)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, decoded.Validate(
+				decoded.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			))
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsReferenceNodeMismatch(t *testing.T) {
+	t.Parallel()
+	tests := map[string]func(*IOProfileReferenceNode){
+		"UTxO LSMT": func(node *IOProfileReferenceNode) {
+			node.UTxOLSMT = true
+		},
+		"SSD directory": func(node *IOProfileReferenceNode) {
+			value := "reference-ledger"
+			node.SSDDirectory = &value
+		},
+		"trace forwarding": func(node *IOProfileReferenceNode) {
+			node.TraceForwarding = false
+		},
+		"tracing backend": func(node *IOProfileReferenceNode) {
+			node.TracingBackend = "other"
+		},
+		"RTS flags override": func(node *IOProfileReferenceNode) {
+			node.RTSFlagsOverride = []string{"-N2"}
+		},
+		"heap limit": func(node *IOProfileReferenceNode) {
+			value := uint64(1024)
+			node.HeapLimit = &value
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			mutate(&profile.ReferenceNode)
+			err := profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			)
+			if err == nil || !strings.Contains(
+				err.Error(),
+				"declared IO reference node settings differ",
+			) {
+				t.Fatalf("reference node mismatch was not rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsUnsupportedReferenceNodeSettings(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := map[string]struct {
+		mutateDeclared func(*IOProfileReferenceNode)
+		mutateResolved func(map[string]any)
+		wantError      string
+	}{
+		"UTxO LSMT": {
+			mutateDeclared: func(node *IOProfileReferenceNode) {
+				node.UTxOLSMT = true
+			},
+			mutateResolved: func(node map[string]any) {
+				node["utxo_lsmt"] = true
+			},
+			wantError: "LSMT UTxO storage does not apply to Dingo",
+		},
+		"SSD directory": {
+			mutateDeclared: func(node *IOProfileReferenceNode) {
+				value := "reference-ledger"
+				node.SSDDirectory = &value
+			},
+			mutateResolved: func(node map[string]any) {
+				node["ssd_directory"] = "reference-ledger"
+			},
+			wantError: "SSD placement does not apply to Dingo",
+		},
+		"RTS flags override": {
+			mutateDeclared: func(node *IOProfileReferenceNode) {
+				node.RTSFlagsOverride = []string{"-N2"}
+			},
+			mutateResolved: func(node map[string]any) {
+				node["rts_flags_override"] = []string{"-N2"}
+			},
+			wantError: "GHC RTS options do not apply to Dingo",
+		},
+		"heap limit": {
+			mutateDeclared: func(node *IOProfileReferenceNode) {
+				value := uint64(1024)
+				node.HeapLimit = &value
+			},
+			mutateResolved: func(node map[string]any) {
+				node["heap_limit"] = 1024
+			},
+			wantError: "GHC heap limits do not apply to Dingo",
+		},
+		"tracing backend": {
+			mutateDeclared: func(node *IOProfileReferenceNode) {
+				node.TracingBackend = "other"
+			},
+			mutateResolved: func(node map[string]any) {
+				node["tracing_backend"] = "other"
+			},
+			wantError: "requires the trace-dispatcher backend",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			test.mutateDeclared(&profile.ReferenceNode)
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					test.mutateResolved(document["node"].(map[string]any))
+				},
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), test.wantError)
+		})
+	}
 }
 
 func TestIOProfileResolutionPinsResolvedScenario(t *testing.T) {

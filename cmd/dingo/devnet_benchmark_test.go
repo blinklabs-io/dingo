@@ -1978,6 +1978,14 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		return p, nil
 	}
 	profile := p.IOProfile
+	if err := profile.ReferenceNode.ValidateDingoComparison(); err != nil {
+		return p, err
+	}
+	if profile.ReferenceNode.TraceForwarding {
+		return p, errors.New(
+			"IO profile trace forwarding requires a managed forwarding process",
+		)
+	}
 	if profile.Plutus != nil {
 		return p, errors.New(
 			"IO Plutus profile is unsupported by the live value generator",
