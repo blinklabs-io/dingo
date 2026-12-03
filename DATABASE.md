@@ -8623,8 +8623,12 @@ written.
   the chain tip; older ones go with badger's leveled compaction. It runs
   `Flatten`, which rewrites the whole tree and holds each level's write lock
   (and so every read) while it swaps that level's tables, only when the
-  superseded versions written since the last reclaim are at least a quarter of
-  the tree, as after promoting a whole history.
+  superseded versions written since the last reclaim, or since the store
+  opened for the first reclaim after a restart, are at least a quarter of the
+  tree, as after promoting a whole history. A backlog already on disk at
+  startup does not count toward it. Only values kept in the tree count; those
+  above the value threshold live in the value log, which `Flatten` does not
+  rewrite.
   Commits are held back for the memtable flush, which badger otherwise fails
   with `ErrBlockedWrites`.
 - **Migration.** An existing database promotes from the oldest block, in

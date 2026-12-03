@@ -91,15 +91,18 @@ func (d *BlobStoreBadger) ReclaimSpace() error {
 	return nil
 }
 
-// supersededSince sums the bytes of the older versions of every key written
-// after since, and returns them with the uncompressed size of the LSM tree
-// and the read timestamp the sum was taken at. It stops early once the sum
-// reaches the share that makes a Flatten worthwhile.
+// supersededSince sums the bytes of the versions that a write after since
+// superseded, and returns them with the uncompressed size of the LSM tree and
+// the read timestamp the sum was taken at. Only values stored in the LSM tree
+// count, since Flatten rewrites tables and leaves the value log alone. It
+// stops early once the sum reaches the share that makes a Flatten worthwhile.
 func supersededSince(
 	db *badger.DB,
 	since uint64,
 ) (superseded, lsm int64, readTs uint64, err error) {
 	// Value sizes are uncompressed, so the tree is measured the same way.
+	// A value of at least the value threshold lives in the value log.
+	threshold := db.Opts().ValueThreshold
 	for _, ti := range db.Tables() {
 		lsm += int64(ti.UncompressedSize)
 	}
@@ -118,7 +121,7 @@ func supersededSince(
 				continue
 			}
 			key = item.KeyCopy(key[:0])
-			superseded += olderVersionBytes(txn, key)
+			superseded += olderVersionBytes(txn, key, since, threshold)
 			if superseded > 0 && superseded*flattenShare >= lsm {
 				return nil
 			}
@@ -128,9 +131,18 @@ func supersededSince(
 	return superseded, lsm, readTs, err
 }
 
-// olderVersionBytes sums the value sizes of every version of key but the
-// newest.
-func olderVersionBytes(txn *badger.Txn, key []byte) int64 {
+// olderVersionBytes sums the sizes of the LSM-resident values that a write
+// after since superseded: every version newer than since but the newest, and
+// the newest version at or before since, which the first later write
+// replaced. Older versions were superseded before since and belong to an
+// earlier window. A value of at least threshold bytes sits in the value log
+// and is skipped.
+func olderVersionBytes(
+	txn *badger.Txn,
+	key []byte,
+	since uint64,
+	threshold int64,
+) int64 {
 	opts := badger.DefaultIteratorOptions
 	opts.PrefetchValues = false
 	it := txn.NewKeyIterator(key, opts)
@@ -138,11 +150,17 @@ func olderVersionBytes(txn *badger.Txn, key []byte) int64 {
 	var total int64
 	newest := true
 	for it.Rewind(); it.Valid(); it.Next() {
+		item := it.Item()
 		if newest {
 			newest = false
 			continue
 		}
-		total += it.Item().ValueSize()
+		if size := item.ValueSize(); size < threshold {
+			total += size
+		}
+		if item.Version() <= since {
+			break
+		}
 	}
 	return total
 }

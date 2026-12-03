@@ -334,3 +334,72 @@ func TestReclaimSpaceCompactsBottomLevelBacklog(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("marker"), v)
 }
+
+// TestSupersededSinceCountsOnlyTreeValues covers values above the value
+// threshold: they live in the value log, which Flatten does not rewrite, so
+// replacing them must not count toward a Flatten.
+func TestSupersededSinceCountsOnlyTreeValues(t *testing.T) {
+	t.Parallel()
+	store, err := New(
+		WithDataDir(t.TempDir()),
+		WithGc(false),
+		WithValueLogFileSize(1<<24),
+		WithMemTableSize(32<<20),
+		WithValueThreshold(1024),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	body := make([]byte, reclaimBodySize)
+	for _, v := range [][]byte{body, []byte("marker")} {
+		txn := store.NewTransaction(true)
+		for i := range 50 {
+			require.NoError(t, store.Set(txn, reclaimKey(i), v))
+		}
+		require.NoError(t, txn.Commit())
+	}
+
+	superseded, _, _, err := supersededSince(store.DB(), 0)
+	require.NoError(t, err)
+	require.Zero(t, superseded, "value-log bytes counted toward a Flatten")
+}
+
+// TestSupersededSinceIgnoresEarlierWindows covers a key that already held
+// superseded versions before since: only the version a later write replaced
+// counts, not the backlog under it.
+func TestSupersededSinceIgnoresEarlierWindows(t *testing.T) {
+	t.Parallel()
+	store := newReclaimStore(t)
+	body := make([]byte, reclaimBodySize)
+	// Filler flushed into a table gives the LSM tree a size, so the sum
+	// does not stop at the first key.
+	for start := 0; start < reclaimBodies; start += 100 {
+		txn := store.NewTransaction(true)
+		for i := start; i < start+100; i++ {
+			require.NoError(t, store.Set(txn, []byte(fmt.Sprintf("fill%08d", i)), body))
+		}
+		require.NoError(t, txn.Commit())
+	}
+	flushMemtable(t, store)
+	const keys = 20
+	for range 2 {
+		txn := store.NewTransaction(true)
+		for i := range keys {
+			require.NoError(t, store.Set(txn, reclaimKey(i), body))
+		}
+		require.NoError(t, txn.Commit())
+	}
+	since := store.DB().MaxVersion()
+	txn := store.NewTransaction(true)
+	for i := range keys {
+		require.NoError(t, store.Set(txn, reclaimKey(i), []byte("marker")))
+	}
+	require.NoError(t, txn.Commit())
+
+	superseded, lsm, _, err := supersededSince(store.DB(), since)
+	require.NoError(t, err)
+	require.NotZero(t, lsm)
+	require.EqualValues(
+		t, keys*reclaimBodySize, superseded,
+		"only the version replaced after since is superseded in this window",
+	)
+}
