@@ -414,9 +414,8 @@ type PoolDetailResponse struct {
 	CalidusKey     *PoolCalidusKeyResponse `json:"calidus_key"`
 }
 
-// PoolCalidusKeyResponse represents a pool's latest valid CIP-0088 Calidus
-// key registration. dingo does not ingest Calidus key registrations from
-// any source, so this field is always null in responses.
+// PoolCalidusKeyResponse represents a pool's latest valid CIP-0151 Calidus
+// key registration.
 type PoolCalidusKeyResponse struct {
 	ID          string `json:"id"`
 	PubKey      string `json:"pub_key"`

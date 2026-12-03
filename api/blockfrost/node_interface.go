@@ -831,11 +831,9 @@ type PoolDetailInfo struct {
 	MarginCost     float64
 }
 
-// PoolCalidusKeyInfo holds a pool's latest valid CIP-0088 Calidus key
-// registration (Blockfrost's calidus_key object). dingo does not currently
-// ingest Calidus key registrations from any source, so every
-// BlockfrostNode implementation returns a nil *PoolCalidusKeyInfo here; the
-// type exists so PoolDetailInfo mirrors the OpenAPI schema exactly.
+// PoolCalidusKeyInfo holds a pool's latest valid CIP-0151 Calidus key
+// registration (Blockfrost's calidus_key object), read from CIP-0088
+// metadata under label 867.
 type PoolCalidusKeyInfo struct {
 	ID          string
 	PubKey      string

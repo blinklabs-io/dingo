@@ -183,6 +183,9 @@ type NodeAdapter struct {
 	activePools activePoolCache
 	// liveStakeTotal caches the network-wide live stake per tip point.
 	liveStakeTotal tipCache[uint64]
+	// calidusKeys caches each pool's selected Calidus key registration per
+	// tip point.
+	calidusKeys tipCache[map[string]calidusRegistration]
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
