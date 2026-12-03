@@ -465,10 +465,13 @@ func leiosBatchAnnouncer(blocks []ledger.Block) ledger.BlockHeader {
 // validateLeiosAnnouncementBeforeApply validates the endorser block
 // announced by the block that ended the previous apply chunk, while that
 // block is still the published ledger tip and before the next chunk applies.
+// A successor without a certificate can proceed while the announcement's
+// body or background validation is still pending.
 // A tip that moved elsewhere, by rollback or recovery, leaves nothing to
 // validate.
 func (ls *LedgerState) validateLeiosAnnouncementBeforeApply(
 	ctx context.Context,
+	successor ledger.Block,
 	inLiveValidationRegion bool,
 ) error {
 	if !inLiveValidationRegion || ls.config.ValidateLeiosAnnouncement == nil {
@@ -487,7 +490,23 @@ func (ls *LedgerState) validateLeiosAnnouncementBeforeApply(
 	if !atTip {
 		return nil
 	}
-	return ls.config.ValidateLeiosAnnouncement(ctx, header)
+	validate := ls.config.ValidateLeiosAnnouncement
+	available := ls.config.ValidateAvailableLeiosAnnouncement
+	if available != nil && !leiosBlockInfoFrom(successor).certifies {
+		validate = available
+	}
+	ctx, span := tracing.StartHeader(
+		ctx,
+		tracing.StageApply,
+		"block.apply.leios.validate_announcement",
+		header,
+	)
+	if span.IsRecording() {
+		span.SetAttributes(tracing.Uint64("block.slot", header.SlotNumber()))
+	}
+	err := validate(ctx, header)
+	tracing.End(span, err)
+	return err
 }
 
 // notifyLeiosAnnouncementAtTip tells the node that the live announcing block
@@ -516,6 +535,7 @@ func (ls *LedgerState) waitForLeiosBeforeApply(
 	}
 	if err := ls.validateLeiosAnnouncementBeforeApply(
 		ctx,
+		precheck[0],
 		validateAnnouncement,
 	); err != nil {
 		ls.config.Logger.Debug(
@@ -622,6 +642,7 @@ func (ls *LedgerState) capturePreparedBlockApplySnapshot(
 			) {
 			if err := ls.validateLeiosAnnouncementBeforeApply(
 				ctx,
+				precheck[0],
 				true,
 			); err != nil {
 				ls.config.Logger.Debug(
@@ -1049,6 +1070,14 @@ type LedgerStateConfig struct {
 	// admission remains independent: an unavailable or invalid endorser block
 	// receives no vote but does not invalidate its ranking block.
 	ValidateLeiosAnnouncement func(context.Context, ledger.BlockHeader) error
+	// ValidateAvailableLeiosAnnouncement reads an existing verdict when the
+	// next block has no Leios certificate. Eligible closures that still need
+	// validation run in the background. If nil, ValidateLeiosAnnouncement
+	// handles both cases.
+	ValidateAvailableLeiosAnnouncement func(
+		context.Context,
+		ledger.BlockHeader,
+	) error
 	// LeiosAnnouncementAtTip is called, without blocking, when an apply chunk
 	// commits with a live announcing ranking block as the ledger tip. That
 	// is the state its endorser block validates against, so a voter acts on
@@ -10752,7 +10781,7 @@ func (ls *LedgerState) ledgerProcessBlock(
 				block.BlockNumber(),
 			)
 			delta.Offsets = offsets
-			delta.consensus = ls.forkValidationConsensus(txn)
+			delta.consensus = ls.validationConsensus(txn)
 			delta.expandedIndexOffset = expandedIndexOffset
 			delta.strictConsumedInputs = strictConsumedInputs
 			if !shouldValidate && blockDonation > 0 {
@@ -11041,7 +11070,7 @@ func (ls *LedgerState) ledgerProcessBlock(
 				block.BlockNumber(),
 			)
 			delta.Offsets = offsets
-			delta.consensus = ls.forkValidationConsensus(txn)
+			delta.consensus = ls.validationConsensus(txn)
 		}
 		if err := delta.donate(blockDonation); err != nil {
 			delta.Release()
@@ -15651,6 +15680,7 @@ func validationReferenceSlot(
 }
 
 type txValidationSnapshot struct {
+	consensus      *consensusSnapshot
 	generation     uint64
 	tipPoint       ocommon.Point
 	tip            ochainsync.Tip
@@ -15783,6 +15813,7 @@ func (ls *LedgerState) txValidationSnapshot() txValidationSnapshot {
 		ls.metrics.slotClockFallbacks.Inc()
 	}
 	return txValidationSnapshot{
+		consensus:  consensusState,
 		generation: consensusState.generation,
 		tipPoint: ocommon.Point{
 			Slot: tipState.currentTip.Point.Slot,
@@ -16244,6 +16275,14 @@ func (ls *LedgerState) tickTxValidationSnapshot(
 	if rollover.RealV2CostModelObserved {
 		snapshot.syntheticV2CostModelInEffect = false
 	}
+	projected := *snapshot.consensus
+	projected.currentEpoch = snapshot.currentEpochInfo
+	projected.currentEra = snapshot.currentEra
+	projected.currentPParams = snapshot.currentPParams
+	projected.prevEraPParams = snapshot.prevEraPParams
+	projected.epochCache = rollover.NewEpochCache
+	projected.syntheticV2CostModelInEffect = snapshot.syntheticV2CostModelInEffect
+	snapshot.consensus = &projected
 	return nil
 }
 
@@ -16293,6 +16332,11 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 	// prior certificate and governance changes, but must never persist them.
 	rollbackValidationSession := errRollbackLedgerValidationSession
 	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+		if readWrite || needsTick {
+			//nolint:contextcheck // Validation uses txn and always rolls back.
+			ls.setValidationConsensus(txn, nil)
+		}
+		var projectedConsensus *consensusSnapshot
 		if needsTick {
 			// The snapshot was taken before this transaction was acquired,
 			// and the real rollover may have committed in between; ticking
@@ -16308,6 +16352,12 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 					snapshot.referenceSlot,
 					err,
 				)
+			}
+			projectedConsensus = snapshot.consensus
+			//nolint:contextcheck // Validation uses txn and always rolls back.
+			ls.setValidationConsensus(txn, projectedConsensus)
+			if err := ls.utxoSetValidationError(txn); err != nil {
+				return err
 			}
 		}
 		if validationBlock != nil &&
@@ -16433,6 +16483,7 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 			blockNumber uint64,
 		) error {
 			delta := NewLedgerDelta(point, eraID, blockNumber)
+			delta.consensus = projectedConsensus
 			delta.skipConsumedInputRecovery = leiosClosureSemantics
 			delta.addTransaction(tx, index)
 			defer delta.Release()
@@ -16455,11 +16506,14 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 				TxOffsets:   txOffsets,
 				UtxoOffsets: utxoOffsets,
 			}
-			return delta.applyWithoutRecordingDonations(
+			if err := delta.applyWithoutRecordingDonations(
 				ctx,
 				ls,
 				txn,
-			)
+			); err != nil {
+				return err
+			}
+			return ls.utxoSetValidationError(txn)
 		}
 		resolve := func(refs []models.UtxoId) ([]models.Utxo, error) {
 			return ls.utxosByRefsForValidation(refs, txn)
@@ -16499,9 +16553,13 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 		); err != nil {
 			return err
 		}
+		if err := ls.utxoSetValidationError(txn); err != nil {
+			return err
+		}
 		return rollbackValidationSession
 	})
-	if errors.Is(err, rollbackValidationSession) {
+	// A wrapped sentinel can carry a second error from the rollback itself.
+	if err == rollbackValidationSession { //nolint:errorlint // successful rollback returns this exact sentinel
 		return nil
 	}
 	return err

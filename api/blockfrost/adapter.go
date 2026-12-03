@@ -2528,17 +2528,25 @@ func (a *NodeAdapter) Account(
 	if err != nil {
 		return AccountInfo{}, fmt.Errorf("account controlled amount: %w", err)
 	}
-	reward := strconv.FormatUint(rewardBalance, 10)
+	// The reward balance moves only by credits and withdrawals, and the
+	// ledger refuses to deregister an account holding a balance, so every
+	// credit ever made is either withdrawn or still held. MIR credits are
+	// included: Blockfrost's rewards_sum counts instant rewards too, even
+	// though reserves_sum and treasury_sum also report them.
+	rewardsSum, err := addCoin(sums.WithdrawalsSum, rewardBalance)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)
+	}
 	return AccountInfo{
 		StakeAddress:       stakeAddress,
 		Active:             delegating,
 		ActiveEpoch:        activeEpoch,
 		ControlledAmount:   strconv.FormatUint(controlledAmount, 10),
-		RewardsSum:         reward,
+		RewardsSum:         strconv.FormatUint(rewardsSum, 10),
 		WithdrawalsSum:     strconv.FormatUint(sums.WithdrawalsSum, 10),
 		ReservesSum:        signedSumText(sums.ReservesSum),
 		TreasurySum:        signedSumText(sums.TreasurySum),
-		WithdrawableAmount: reward,
+		WithdrawableAmount: strconv.FormatUint(rewardBalance, 10),
 		PoolID:             poolID,
 		DrepID:             accountDrepID(account.Drep, account.DrepType),
 		Registered:         account.Active,
@@ -5207,14 +5215,17 @@ func (a *NodeAdapter) TransactionRedeemers(
 			redeemer.ExUnitsMemory,
 			redeemer.ExUnitsCPU,
 		)
+		dataHashHex := hex.EncodeToString(dataHash.Bytes())
 		ret = append(ret, TransactionRedeemerInfo{
-			DatumHash: redeemerMetadata.DatumHash,
+			// Blockfrost's deprecated datum_hash is the redeemer data hash
+			// for every purpose, not the spent output's datum hash.
+			DatumHash: dataHashHex,
 			TxIndex:   int(redeemer.Index),
 			Purpose: redeemerPurpose(
 				lcommon.RedeemerTag(redeemer.Tag),
 			),
 			ScriptHash:       redeemerMetadata.ScriptHash,
-			RedeemerDataHash: hex.EncodeToString(dataHash.Bytes()),
+			RedeemerDataHash: dataHashHex,
 			UnitMem:          strconv.FormatUint(redeemer.ExUnitsMemory, 10),
 			UnitSteps:        strconv.FormatUint(redeemer.ExUnitsCPU, 10),
 			Fee:              strconv.FormatUint(fee, 10),
@@ -5376,7 +5387,6 @@ type transactionCertificate struct {
 }
 
 type transactionRedeemerMetadata struct {
-	DatumHash  *string
 	ScriptHash string
 }
 
@@ -5574,20 +5584,9 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 				redeemer.Index,
 			)
 		}
-		metadata := transactionRedeemerMetadata{
+		ret[key] = transactionRedeemerMetadata{
 			ScriptHash: hex.EncodeToString(purpose.ScriptHash().Bytes()),
 		}
-		if spending, ok := purpose.(gscript.ScriptPurposeSpending); ok {
-			if datum := spending.Input.Output.Datum(); datum != nil {
-				hash := datum.Hash()
-				hashStr := hex.EncodeToString(hash.Bytes())
-				metadata.DatumHash = &hashStr
-			} else if datumHash := spending.Input.Output.DatumHash(); datumHash != nil {
-				hashStr := hex.EncodeToString(datumHash.Bytes())
-				metadata.DatumHash = &hashStr
-			}
-		}
-		ret[key] = metadata
 	}
 	return ret, nil
 }
