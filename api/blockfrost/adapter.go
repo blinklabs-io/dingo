@@ -4152,16 +4152,18 @@ func (a *NodeAdapter) MetadataTransactions(
 
 	ret := make([]MetadataTransactionJSONInfo, 0, len(txs))
 	for _, tx := range txs {
-		jsonValue, _, err := labelcodec.RawValues(tx.Metadata, label)
-		if err != nil && !errors.Is(err, labelcodec.ErrJSONUnavailable) {
+		rawValue, err := labelcodec.RawValue(tx.Metadata, label)
+		if err != nil {
 			return nil, 0, fmt.Errorf(
-				"extract json metadata label %d from tx %x: %w",
+				"extract metadata label %d from tx %x: %w",
 				label,
 				tx.Hash,
 				err,
 			)
 		}
-		if errors.Is(err, labelcodec.ErrJSONUnavailable) {
+		jsonValue, err := dbsyncMetadataJSON(rawValue)
+		if err != nil {
+			// A value JSON cannot carry is served as null, as before.
 			jsonValue = nil
 		}
 		ret = append(ret, MetadataTransactionJSONInfo{
@@ -4508,9 +4510,10 @@ func (a *NodeAdapter) TransactionMetadata(
 	}
 	ret := make([]TransactionMetadataInfo, 0, len(entries))
 	for _, entry := range entries {
-		var jsonMetadata json.RawMessage
-		if entry.JSONError == nil {
-			jsonMetadata = json.RawMessage(entry.JsonValue)
+		// A value JSON cannot carry is served as null.
+		jsonMetadata, err := dbsyncMetadataJSON(entry.CborValue)
+		if err != nil {
+			jsonMetadata = nil
 		}
 		ret = append(ret, TransactionMetadataInfo{
 			Label:        strconv.FormatUint(entry.Label, 10),
