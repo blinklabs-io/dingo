@@ -56,6 +56,32 @@ func TestParseCIP25Metadata(t *testing.T) {
 			wantName:     "Str Ver",
 		},
 		{
+			// Preview's HelloNFT mint writes its version as "2.0", which
+			// Blockfrost reads with JavaScript Number() as 2.
+			name:         "v2 decimal string version",
+			json:         `{"` + policyID + `":{"746f6b656e":{"name":"HelloNFT"}},"version":"2.0"}`,
+			wantStandard: onchainMetadataStandardCIP25v2,
+			wantOK:       true,
+			wantName:     "HelloNFT",
+		},
+		{
+			name:         "zero version is v1",
+			json:         `{"` + policyID + `":{"token":{"name":"Zero"}},"version":0}`,
+			wantStandard: onchainMetadataStandardCIP25v1,
+			wantOK:       true,
+			wantName:     "Zero",
+		},
+		{
+			name:   "unknown version has no metadata",
+			json:   `{"` + policyID + `":{"746f6b656e":{"name":"Three"}},"version":3}`,
+			wantOK: false,
+		},
+		{
+			name:   "non-numeric version has no metadata",
+			json:   `{"` + policyID + `":{"token":{"name":"Word"}},"version":"two"}`,
+			wantOK: false,
+		},
+		{
 			// v1 metadata must not match the hex form of the asset name: here
 			// the entry keyed by another asset's UTF-8 name equals our asset's
 			// hex name ("746f6b656e"). A hex lookup would return the wrong

@@ -17,6 +17,8 @@ package blockfrost
 import (
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -57,9 +59,14 @@ func parseCIP25Metadata(
 		return nil, "", false
 	}
 
-	standard := onchainMetadataStandardCIP25v1
-	if raw, ok := top["version"]; ok && isCIP25Version2(raw) {
+	var standard string
+	switch cip25Version(top["version"]) {
+	case 1:
+		standard = onchainMetadataStandardCIP25v1
+	case 2:
 		standard = onchainMetadataStandardCIP25v2
+	default:
+		return nil, "", false
 	}
 
 	policyRaw, ok := top[policyIDHex]
@@ -88,16 +95,40 @@ func parseCIP25Metadata(
 	return metadata, standard, true
 }
 
-// isCIP25Version2 reports whether a CIP-25 "version" value denotes version 2.
-// The value may be encoded as a JSON number (2) or a JSON string ("2").
-func isCIP25Version2(raw json.RawMessage) bool {
-	var num json.Number
-	if err := json.Unmarshal(raw, &num); err == nil {
-		return num.String() == "2"
+// cip25Version reads a CIP-25 "version" value as Blockfrost does, with
+// JavaScript Number() semantics: a missing or zero version is 1, and a
+// numeric string such as "2.0" is its number. A value that is not a number
+// yields 0, which is neither version.
+func cip25Version(raw json.RawMessage) float64 {
+	var value any
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+		return 1
 	}
-	var str string
-	if err := json.Unmarshal(raw, &str); err == nil {
-		return str == "2"
+	var version float64
+	switch v := value.(type) {
+	case nil:
+		return 1
+	case bool:
+		if v {
+			version = 1
+		}
+	case float64:
+		version = v
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return 1
+		}
+		parsed, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil {
+			return 0
+		}
+		version = parsed
+	default:
+		return 0
 	}
-	return false
+	if version == 0 {
+		return 1
+	}
+	return version
 }
