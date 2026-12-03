@@ -490,6 +490,7 @@ type validatedAnnouncementRecord struct {
 // until the chain arms the announcement it carries. See
 // ObserveAnnouncementArrival.
 type announcementArrivalRecord struct {
+	slot      uint64
 	ebHash    lcommon.Blake2b256
 	arrivedAt time.Time
 	seenAt    time.Time
@@ -3166,6 +3167,20 @@ func (m *VoteManager) localVoteReadiness(
 		return 0, time.Time{}, voteNotEmittedTimingUnavailable,
 			fmt.Errorf("resolve announcing slot onset: %w", err)
 	}
+	// The caller's copy of the announcement can predate an earlier
+	// authenticated arrival stamped since: take the stored arrival time as
+	// it is when the L_hdr decision is made. A record rolled back or
+	// replaced meanwhile keeps the copy's time and is declined as
+	// superseded below, so a stale record never gains an arrival time.
+	m.mu.Lock()
+	if current, ok := m.announcements[rbHash]; ok &&
+		current.slot == record.slot && current.ebHash == record.ebHash &&
+		!current.arrivedAt.IsZero() &&
+		(record.arrivedAt.IsZero() ||
+			current.arrivedAt.Before(record.arrivedAt)) {
+		record.arrivedAt = current.arrivedAt
+	}
+	m.mu.Unlock()
 	if record.arrivedAt.IsZero() {
 		return 0, time.Time{}, voteNotEmittedTimingUnavailable,
 			errors.New("announcing header arrival time is unavailable")
@@ -3807,6 +3822,15 @@ func (m *VoteManager) handleChainHeaderInvalidation(
 	for _, rbHash := range evt.RbHashes {
 		named[rbHash] = struct{}{}
 		delete(m.validatedAnnouncements, rbHash)
+		delete(m.announcementArrivals, rbHash)
+	}
+	// An unconsumed arrival stamp belongs to a header the chain never
+	// armed; one the invalidation names, or above its point, is gone with
+	// it, so a re-admission is timed from its own admission.
+	for rbHash, stamp := range m.announcementArrivals {
+		if stamp.slot > evt.Point.Slot {
+			delete(m.announcementArrivals, rbHash)
+		}
 	}
 	invalidated := make(map[lcommon.Blake2b256]struct{})
 	for rbHash, record := range m.announcements {
@@ -4125,7 +4149,7 @@ func (m *VoteManager) ObserveAnnouncementArrival(
 		return
 	}
 	m.announcementArrivals[rbHash] = announcementArrivalRecord{
-		ebHash: ebHash, arrivedAt: arrivedAt, seenAt: now,
+		slot: slot, ebHash: ebHash, arrivedAt: arrivedAt, seenAt: now,
 	}
 }
 
@@ -4402,6 +4426,14 @@ func (m *VoteManager) handleRollback(evt chain.ChainRollbackEvent) {
 		delete(m.validatedAnnouncements, rbHash)
 		delete(m.votedAnnouncements, rbHash)
 		m.removePendingAnnouncementLocked(rbHash)
+	}
+	// Unconsumed arrival stamps above the rollback point belong to headers
+	// the chain never armed (an armed one consumed its stamp), so they go
+	// with the rolled-back range.
+	for rbHash, stamp := range m.announcementArrivals {
+		if stamp.slot > evt.Point.Slot {
+			delete(m.announcementArrivals, rbHash)
+		}
 	}
 	for ebHash, record := range m.acquiredEbs {
 		if record.slot <= evt.Point.Slot {

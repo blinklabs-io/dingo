@@ -193,6 +193,90 @@ func TestVoteManagerTimesLHdrFromLeiosNotifyArrival(t *testing.T) {
 		)
 	})
 
+	// An unconsumed stamp belongs to a header the chain never armed. When
+	// that header is invalidated (named, or above the invalidation point) or
+	// rolled back, a later re-admission is timed from its own admission and
+	// must not reuse the old LeiosNotify arrival.
+	for _, tc := range []struct {
+		name string
+		drop func(f *managerFixture, rbHash lcommon.Blake2b256)
+	}{
+		{"invalidation by hash", func(f *managerFixture, rb lcommon.Blake2b256) {
+			f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+				Point:    ocommon.Point{Slot: 700},
+				RbHashes: []lcommon.Blake2b256{rb},
+				Reason:   chain.HeaderInvalidationRollback,
+				Seq:      2,
+			})
+		}},
+		{"invalidation above the point", func(f *managerFixture, _ lcommon.Blake2b256) {
+			f.mgr.handleChainHeaderInvalidation(chain.ChainHeaderInvalidationEvent{
+				Point:  ocommon.Point{Slot: 599},
+				Reason: chain.HeaderInvalidationRollback,
+				Seq:    2,
+			})
+		}},
+		{"rollback", func(f *managerFixture, _ lcommon.Blake2b256) {
+			f.mgr.handleRollback(chain.ChainRollbackEvent{
+				Point: ocommon.Point{Slot: 599},
+			})
+		}},
+	} {
+		t.Run("an unconsumed stamp is dropped by "+tc.name, func(t *testing.T) {
+			fixture, _, now := newCIP164TimingFixture(t, base, 603)
+			rbHash := lcommon.NewBlake2b256([]byte("unconsumed-rb-" + tc.name))
+			ebHash := lcommon.NewBlake2b256([]byte("unconsumed-eb-" + tc.name))
+
+			*now = onTime
+			fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+			tc.drop(fixture, rbHash)
+			fixture.mgr.mu.Lock()
+			assert.Empty(t, fixture.mgr.announcementArrivals)
+			fixture.mgr.mu.Unlock()
+
+			*now = late
+			armFromChainHeader(fixture, rbHash, ebHash, 3, late)
+			assert.Equal(
+				t, voteNotEmittedLateHeader,
+				announcementReadiness(t, fixture, rbHash),
+			)
+		})
+	}
+
+	// localVoteReadiness runs from a copy of the announcement taken before
+	// the lock is released; an earlier arrival stamped in between must be
+	// the one the L_hdr check uses, and a rolled-back record must not gain it.
+	t.Run("readiness reads the arrival current at decision time", func(t *testing.T) {
+		fixture, _, now := newCIP164TimingFixture(t, base, 603)
+		rbHash := lcommon.NewBlake2b256([]byte("stale-copy-rb"))
+		ebHash := lcommon.NewBlake2b256([]byte("stale-copy-eb"))
+
+		*now = late
+		armFromChainHeader(fixture, rbHash, ebHash, 1, late)
+		fixture.mgr.HandleValidatedEndorserBlock(600, rbHash, ebHash)
+		fixture.mgr.mu.Lock()
+		stale := fixture.mgr.announcements[rbHash]
+		fixture.mgr.mu.Unlock()
+		_, _, reason, err := fixture.mgr.localVoteReadiness(rbHash, stale)
+		require.NoError(t, err)
+		require.Equal(t, voteNotEmittedLateHeader, reason)
+
+		fixture.mgr.ObserveAnnouncementArrival(600, rbHash, ebHash, onTime)
+		_, _, reason, err = fixture.mgr.localVoteReadiness(rbHash, stale)
+		require.NoError(t, err)
+		assert.Empty(t, reason, "the stale copy must not decide L_hdr")
+
+		fixture.mgr.handleRollback(chain.ChainRollbackEvent{
+			Point: ocommon.Point{Slot: 599},
+		})
+		_, _, reason, err = fixture.mgr.localVoteReadiness(rbHash, stale)
+		require.NoError(t, err)
+		assert.Equal(
+			t, voteNotEmittedLateHeader, reason,
+			"a rolled-back record keeps its copy's arrival and is declined",
+		)
+	})
+
 	t.Run("stamps expire and are bounded", func(t *testing.T) {
 		fixture, _, now := newCIP164TimingFixture(t, base, 603)
 		*now = onTime
