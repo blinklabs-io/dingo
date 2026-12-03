@@ -130,7 +130,7 @@ output is live exactly while it has no `utxo_spend` row; `liveUtxo`,
 that test. The write is an append keyed by chain position, so replay inserts no
 spend by looking an output up in a secondary index of a changing column.
 
-A historical replay batch (the IndexerDB writer, API backfill) queues its spends
+A historical replay batch (the IndexerDB writer) queues its spends
 in the batch accumulator instead (`replayQueue`, `replay_queue.go`) and writes
 them at `FlushBatch` in chain order, so a batch costs one spend lookup per 400
 producing transactions and one insert per 32 spends rather than both per
@@ -161,8 +161,7 @@ before a restamp, and before any statement on the batch's transaction that
 names `utxo`, a `utxo_` table or `asset_holding` (`barrierQueryer`). That
 barrier also keeps any other `utxo` insert -- a transaction applied again or
 whose identity row was stored, which inserts its outputs as before -- from
-taking a reserved id. API backfill, whose detail rows may be written before
-a transaction ends, and PostgreSQL and MySQL insert outputs per transaction.
+taking a reserved id. PostgreSQL and MySQL insert outputs per transaction.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
