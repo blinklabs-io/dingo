@@ -74,6 +74,11 @@ const ioNestedCDFFixture = `{
   ]
 }`
 
+const (
+	ioStockProducerGitRevision = "c8d560df530ac522e748fafeb77721c288cd3651"
+	ioStockProducerVersion     = "3.0"
+)
+
 func TestDecodeIOAnalysisReportNormalizesCDFShapes(t *testing.T) {
 	t.Parallel()
 	raw := []byte(`{
@@ -107,6 +112,58 @@ func TestDecodeIOAnalysisReportNormalizesCDFShapes(t *testing.T) {
 	)
 }
 
+func TestDecodeIOStockAnalysisReportRetainsProducerVersion(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+      "mpVersion": {
+        "gitRev": "` + ioStockProducerGitRevision + `",
+        "version": "` + ioStockProducerVersion + `"
+      },
+      "cdfMetric": ` + ioScalarCDFFixture + `
+    }`)
+
+	report, err := DecodeIOStockAnalysisReport(raw)
+	require.NoError(t, err)
+	require.Equal(t, &IOReportProducerVersion{
+		GitRevision: ioStockProducerGitRevision,
+		Version:     ioStockProducerVersion,
+	}, report.ProducerVersion)
+	require.Len(t, report.Metrics, 1)
+}
+
+func TestDecodeIOStockAnalysisReportRejectsInvalidProducerVersion(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := map[string]string{
+		"missing mpVersion": `{"cdfMetric":` + ioScalarCDFFixture + `}`,
+		"null mpVersion": `{
+          "mpVersion":null,"cdfMetric":` + ioScalarCDFFixture + `}`,
+		"non-object mpVersion": `{
+          "mpVersion":"3.0","cdfMetric":` + ioScalarCDFFixture + `}`,
+		"missing gitRev": `{
+          "mpVersion":{"version":"3.0"},
+          "cdfMetric":` + ioScalarCDFFixture + `}`,
+		"non-string gitRev": `{
+          "mpVersion":{"gitRev":1,"version":"3.0"},
+          "cdfMetric":` + ioScalarCDFFixture + `}`,
+		"missing version": `{
+          "mpVersion":{"gitRev":"revision"},
+          "cdfMetric":` + ioScalarCDFFixture + `}`,
+		"non-string version": `{
+          "mpVersion":{"gitRev":"revision","version":3},
+          "cdfMetric":` + ioScalarCDFFixture + `}`,
+	}
+	for name, raw := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := DecodeIOStockAnalysisReport([]byte(raw))
+			require.Error(t, err)
+			require.ErrorContains(t, err, "mpVersion")
+		})
+	}
+}
+
 func ioReportNumberValue(value IOReportValue) string {
 	if value.Number == nil {
 		return ""
@@ -116,7 +173,12 @@ func ioReportNumberValue(value IOReportValue) string {
 
 func TestNormalizeIOAnalysisReportUsesExactNumbers(t *testing.T) {
 	t.Parallel()
-	reference := []byte(`{"cdfMetric":{
+	reference := []byte(`{
+	  "mpVersion": {
+	    "gitRev": "` + ioStockProducerGitRevision + `",
+	    "version": "` + ioStockProducerVersion + `"
+	  },
+	  "cdfMetric":{
       "cdfSize":1,"cdfAverage":1e-3,"cdfMedian":0.001,
       "cdfStddev":0,"cdfRange":[0.001,10e-4],
       "cdfSamples":[[0e0,0.001],[5e-1,1e-3],[1.0,0.001]]}}`)
@@ -135,6 +197,17 @@ func TestNormalizeIOAnalysisReportUsesExactNumbers(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, comparison.Compatible)
 	require.Empty(t, comparison.Differences)
+}
+
+func TestCompareIOAnalysisReportBytesRequiresStockReferenceVersion(
+	t *testing.T,
+) {
+	t.Parallel()
+	fragment := []byte(`{"cdfMetric":` + ioScalarCDFFixture + `}`)
+
+	_, err := CompareIOAnalysisReportBytes(fragment, fragment)
+	require.ErrorContains(t, err, "decode reference IO report")
+	require.ErrorContains(t, err, "mpVersion")
 }
 
 func TestCompareIOAnalysisReportsRetainsEveryDifference(t *testing.T) {
@@ -272,6 +345,7 @@ func TestNormalizedIOAnalysisReportJSONRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	var report IOAnalysisReport
 	require.NoError(t, json.Unmarshal(normalized, &report))
+	require.Nil(t, report.ProducerVersion)
 	require.Len(t, report.Metrics, 1)
 	require.Equal(t, "/cdfMetric", report.Metrics[0].Path)
 }

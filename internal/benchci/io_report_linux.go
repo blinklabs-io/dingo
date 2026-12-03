@@ -65,10 +65,19 @@ type IOReportMetric struct {
 	CDF  IOReportCDF `json:"cdf"`
 }
 
+// IOReportProducerVersion identifies the locli producer that emitted a stock
+// ClusterPerf report. It is distinct from SourceRevision, which pins the
+// report schema consumed by Dingo.
+type IOReportProducerVersion struct {
+	GitRevision string `json:"git_revision"`
+	Version     string `json:"version"`
+}
+
 // IOAnalysisReport is the normalized supported locli analysis interface.
 type IOAnalysisReport struct {
-	SourceRevision string           `json:"source_revision"`
-	Metrics        []IOReportMetric `json:"metrics"`
+	SourceRevision  string                   `json:"source_revision"`
+	ProducerVersion *IOReportProducerVersion `json:"producer_version,omitempty"`
+	Metrics         []IOReportMetric         `json:"metrics"`
 }
 
 // IOReportDifference identifies one exact incompatibility between the
@@ -460,9 +469,10 @@ func collectIOReportCDFs(
 	return nil
 }
 
-// DecodeIOAnalysisReport parses stock locli JSON analysis output at the pinned
-// source revision. It rejects duplicate keys, partial CDF objects, reordered or
-// duplicate centiles, non-finite substitutes and trailing JSON values.
+// DecodeIOAnalysisReport parses locli-compatible JSON analysis fragments at the
+// pinned source revision. It rejects duplicate keys, partial CDF objects,
+// reordered or duplicate centiles, non-finite substitutes and trailing JSON
+// values.
 func DecodeIOAnalysisReport(raw []byte) (IOAnalysisReport, error) {
 	result := IOAnalysisReport{
 		SourceRevision: experiment.IOProfileSourceRevision,
@@ -490,9 +500,81 @@ func DecodeIOAnalysisReport(raw []byte) (IOAnalysisReport, error) {
 	return result, nil
 }
 
+// DecodeIOStockAnalysisReport parses a stock locli ClusterPerf reference. In
+// addition to the CDF contract accepted by DecodeIOAnalysisReport, a stock
+// report must carry locli's required mpVersion producer metadata.
+func DecodeIOStockAnalysisReport(raw []byte) (IOAnalysisReport, error) {
+	result, err := DecodeIOAnalysisReport(raw)
+	if err != nil {
+		return result, err
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return result, fmt.Errorf(
+			"decode IO analysis report mpVersion: %w",
+			err,
+		)
+	}
+	mpVersion, ok := root["mpVersion"]
+	if !ok {
+		return result, errors.New("IO analysis report is missing mpVersion")
+	}
+	trimmed := bytes.TrimSpace(mpVersion)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return result, errors.New(
+			"IO analysis report mpVersion is not an object",
+		)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(mpVersion, &fields); err != nil {
+		return result, fmt.Errorf(
+			"decode IO analysis report mpVersion: %w",
+			err,
+		)
+	}
+	requiredString := func(name string) (string, error) {
+		rawValue, exists := fields[name]
+		if !exists {
+			return "", fmt.Errorf(
+				"IO analysis report mpVersion is missing %s",
+				name,
+			)
+		}
+		valueJSON := bytes.TrimSpace(rawValue)
+		if len(valueJSON) == 0 || valueJSON[0] != '"' {
+			return "", fmt.Errorf(
+				"IO analysis report mpVersion %s is not a string",
+				name,
+			)
+		}
+		var value string
+		if err := json.Unmarshal(rawValue, &value); err != nil {
+			return "", fmt.Errorf(
+				"decode IO analysis report mpVersion %s: %w",
+				name,
+				err,
+			)
+		}
+		return value, nil
+	}
+	gitRevision, err := requiredString("gitRev")
+	if err != nil {
+		return result, err
+	}
+	version, err := requiredString("version")
+	if err != nil {
+		return result, err
+	}
+	result.ProducerVersion = &IOReportProducerVersion{
+		GitRevision: gitRevision,
+		Version:     version,
+	}
+	return result, nil
+}
+
 // NormalizeIOAnalysisReport returns a deterministic exact-number projection of
-// a stock locli analysis report. It is an interchange form for verification,
-// not a replacement for locli's report schema.
+// a locli-compatible analysis fragment. It is an interchange form for
+// verification, not a replacement for locli's report schema.
 func NormalizeIOAnalysisReport(raw []byte) ([]byte, error) {
 	report, err := DecodeIOAnalysisReport(raw)
 	if err != nil {
@@ -723,7 +805,7 @@ func CompareIOAnalysisReports(
 func CompareIOAnalysisReportBytes(
 	referenceRaw, projectedRaw []byte,
 ) (IOReportComparison, error) {
-	reference, err := DecodeIOAnalysisReport(referenceRaw)
+	reference, err := DecodeIOStockAnalysisReport(referenceRaw)
 	if err != nil {
 		return IOReportComparison{}, fmt.Errorf(
 			"decode reference IO report: %w",

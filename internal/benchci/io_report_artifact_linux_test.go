@@ -55,6 +55,14 @@ func ioAnalysisReferenceFixture(t *testing.T) experiment.IOAnalysisPlan {
 	}
 	raw, err := EncodeIOClusterAnalysisReport(report)
 	require.NoError(t, err)
+	var stock map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &stock))
+	stock["mpVersion"] = json.RawMessage(`{
+      "gitRev":"` + ioStockProducerGitRevision + `",
+      "version":"` + ioStockProducerVersion + `"
+    }`)
+	raw, err = json.Marshal(stock)
+	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "locli-report.json")
 	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	digest, err := experiment.FileSHA256(path)
@@ -101,6 +109,10 @@ func TestWriteTrialArtifactsEmitsPinnedIODifferential(t *testing.T) {
 		artifact.ReferenceInput.Artifact,
 	)
 	require.Equal(t, plan.ReferenceReportSHA256, artifact.ReferenceInput.SHA256)
+	require.Equal(t, &IOReportProducerVersion{
+		GitRevision: ioStockProducerGitRevision,
+		Version:     ioStockProducerVersion,
+	}, artifact.Reference.ProducerVersion)
 	require.Len(t, artifact.Reference.Metrics, len(IOClusterReportManifest()))
 	require.Len(t, artifact.Projected.Fields, len(IOClusterReportManifest()))
 	require.NotEmpty(t, artifact.ProjectedReport)
@@ -138,6 +150,32 @@ func TestWriteTrialArtifactsRejectsChangedReferenceBeforePublishing(
 		"digest mismatch",
 	)
 	_, err := os.Stat(filepath.Join(directory, "resources.json"))
+	require.True(t, errors.Is(err, os.ErrNotExist))
+	_, err = os.Stat(filepath.Join(directory, ioAnalysisArtifactName))
+	require.True(t, errors.Is(err, os.ErrNotExist))
+}
+
+func TestWriteTrialArtifactsRejectsReferenceWithoutVersionBeforePublishing(
+	t *testing.T,
+) {
+	t.Parallel()
+	directory := resourceRecordingFixture(t, false, nil)
+	plan := ioAnalysisReferenceFixture(t)
+	raw, err := os.ReadFile(plan.ReferenceReport)
+	require.NoError(t, err)
+	var report map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &report))
+	delete(report, "mpVersion")
+	raw, err = json.Marshal(report)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(plan.ReferenceReport, raw, 0o600))
+	plan.ReferenceReportSHA256, err = experiment.FileSHA256(
+		plan.ReferenceReport,
+	)
+	require.NoError(t, err)
+
+	require.ErrorContains(t, WriteTrialArtifacts(directory, &plan), "mpVersion")
+	_, err = os.Stat(filepath.Join(directory, "resources.json"))
 	require.True(t, errors.Is(err, os.ErrNotExist))
 	_, err = os.Stat(filepath.Join(directory, ioAnalysisArtifactName))
 	require.True(t, errors.Is(err, os.ErrNotExist))

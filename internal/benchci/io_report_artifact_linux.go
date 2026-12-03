@@ -80,7 +80,7 @@ func buildIOAnalysisArtifact(
 	if err != nil {
 		return nil, err
 	}
-	reference, err := DecodeIOAnalysisReport(raw)
+	reference, err := DecodeIOStockAnalysisReport(raw)
 	if err != nil {
 		return nil, err
 	}
