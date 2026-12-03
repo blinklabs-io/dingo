@@ -1270,6 +1270,71 @@ func TestMatchesTxPattern_MovesAssetOnly(t *testing.T) {
 	require.Equal(t, predMatch, u.matchesTxPattern(tx, p))
 }
 
+func TestMatchesTxPattern_AssetPatternWithoutNameMatchesAnyName(
+	t *testing.T,
+) {
+	t.Parallel()
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	u := txPatternTestUtxorpc(t)
+	var policy, otherPolicy common.Blake2b224
+	copy(policy[:], []byte("policy123456789012345678901234"))
+	copy(otherPolicy[:], []byte("other1234567890123456789012345"))
+	ma := common.NewMultiAsset(
+		map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeOutput{
+			policy: {cbor.NewByteString([]byte{0x41, 0x42}): big.NewInt(1)},
+		},
+	)
+	holder := &txPatternTestOutput{addr: addrA, ma: &ma}
+	producing := &txPatternTestTx{
+		outs: []common.TransactionOutput{holder},
+	}
+	consuming := &txPatternTestTx{
+		consumed: []common.TransactionInput{
+			&txPatternTestInput{id: common.Blake2b256{0x01}, idx: 0},
+		},
+	}
+	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
+		return holder, nil
+	}
+	for _, tt := range []struct {
+		name    string
+		tx      gledger.Transaction
+		pattern func(*cardano.AssetPattern) *cardano.TxPattern
+	}{
+		{"produces", producing, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{Produces: &cardano.TxOutputPattern{Asset: ap}}
+		}},
+		{"consumes", consuming, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{Consumes: &cardano.TxOutputPattern{Asset: ap}}
+		}},
+		{"moves_asset", producing, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{MovesAsset: ap}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, predMatch, u.matchesTxPatternWithLookup(
+				tt.tx,
+				tt.pattern(&cardano.AssetPattern{PolicyId: policy[:]}),
+				lookup,
+			))
+			require.Equal(t, predNoMatch, u.matchesTxPatternWithLookup(
+				tt.tx,
+				tt.pattern(&cardano.AssetPattern{PolicyId: otherPolicy[:]}),
+				lookup,
+			))
+			require.Equal(t, predNoMatch, u.matchesTxPatternWithLookup(
+				tt.tx,
+				tt.pattern(&cardano.AssetPattern{
+					PolicyId:  policy[:],
+					AssetName: []byte("other"),
+				}),
+				lookup,
+			))
+		})
+	}
+}
+
 func TestMatchesTxPattern_HasAddressPaymentPartOnly(t *testing.T) {
 	t.Parallel()
 	addrA := txPatternMustAddr(t, txPatternAddrA)
