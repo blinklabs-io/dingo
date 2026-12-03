@@ -38,6 +38,7 @@ type IOAnalysisReference struct {
 // trial. Reference and projected reports use the same normalized metric shape.
 type IOAnalysisArtifact struct {
 	SourceRevision  string                    `json:"source_revision"`
+	ReportKind      IOReportKind              `json:"report_kind"`
 	ReferenceInput  IOAnalysisReference       `json:"reference_input"`
 	Reference       IOAnalysisReport          `json:"reference"`
 	Projected       IOProjectedAnalysisReport `json:"projected"`
@@ -96,16 +97,28 @@ func buildIOAnalysisArtifact(
 			HighCPU:      node.IOHighCPUSpans,
 		})
 	}
-	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
-	if err != nil {
-		return nil, err
+	var projected IOProjectedAnalysisReport
+	var projectedRaw []byte
+	switch reference.Kind {
+	case IOReportKindClusterPerformance:
+		projected, err = ProjectIOClusterAnalysisReport(reference, nodes)
+		if err == nil {
+			projectedRaw, err = EncodeIOClusterAnalysisReport(projected.Report)
+		}
+	case IOReportKindBlockPropagation:
+		projected, err = ProjectIOBlockPropAnalysisReport(reference)
+		if err == nil {
+			projectedRaw, err = EncodeIOBlockPropAnalysisReport(projected.Report)
+		}
+	default:
+		err = errors.New("IO analysis report has an unsupported report kind")
 	}
-	projectedRaw, err := EncodeIOClusterAnalysisReport(projected.Report)
 	if err != nil {
 		return nil, err
 	}
 	return &IOAnalysisArtifact{
 		SourceRevision: experiment.IOProfileSourceRevision,
+		ReportKind:     reference.Kind,
 		ReferenceInput: IOAnalysisReference{
 			Artifact: filepath.Base(analysis.ReferenceReport),
 			SHA256:   analysis.ReferenceReportSHA256,

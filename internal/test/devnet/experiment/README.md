@@ -703,6 +703,15 @@ member exports every available projected CDF at its pinned locli JSON path in
 the stock CDF object shape. Unavailable paths remain absent from that member
 and retain their reason in the projection field ledger; the artifact does not
 claim that a partial projection is a complete stock report.
+The artifact discriminates stock ClusterPerf (`mpVersion`) and BlockProp
+(`bpVersion`) reports and records that report kind. The BlockProp interface pins
+the complete stock CDF manifest, but currently emits an empty partial report
+and records every field as explicitly unavailable. Recorded `BodySize` values
+are body bytes rather than locli's whole-block estimate, and accepted filtered
+publications do not establish canonical-chain membership, so `cdfBlockSize` is
+not exported. Recorded notice, request, fetch and propagation observations are
+censored populations and are likewise not exported as stock BlockProp
+intervals.
 The stock `mpDomainCDFSlots` object carries scalar cross-node CDFs for the
 first accepted slot, last accepted slot and last-minus-first width of each
 host's already-filtered slot domain. The raw and filtered intervals are

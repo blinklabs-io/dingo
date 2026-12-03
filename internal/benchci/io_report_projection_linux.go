@@ -1865,6 +1865,7 @@ func ProjectIOClusterAnalysisReport(
 		SourceRevision: experiment.IOProfileSourceRevision,
 		Report: IOAnalysisReport{
 			SourceRevision: experiment.IOProfileSourceRevision,
+			Kind:           IOReportKindClusterPerformance,
 		},
 	}
 	if reference.SourceRevision != experiment.IOProfileSourceRevision {

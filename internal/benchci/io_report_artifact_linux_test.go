@@ -103,6 +103,7 @@ func TestWriteTrialArtifactsEmitsPinnedIODifferential(t *testing.T) {
 		experiment.IOProfileSourceRevision,
 		artifact.SourceRevision,
 	)
+	require.Equal(t, IOReportKindClusterPerformance, artifact.ReportKind)
 	require.Equal(
 		t,
 		filepath.Base(plan.ReferenceReport),

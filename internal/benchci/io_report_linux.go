@@ -65,9 +65,17 @@ type IOReportMetric struct {
 	CDF  IOReportCDF `json:"cdf"`
 }
 
+// IOReportKind identifies the stock locli report family.
+type IOReportKind string
+
+const (
+	IOReportKindClusterPerformance IOReportKind = "cluster_performance"
+	IOReportKindBlockPropagation   IOReportKind = "block_propagation"
+)
+
 // IOReportProducerVersion identifies the locli producer that emitted a stock
-// ClusterPerf report. It is distinct from SourceRevision, which pins the
-// report schema consumed by Dingo.
+// report. It is distinct from SourceRevision, which pins the report schema
+// consumed by Dingo.
 type IOReportProducerVersion struct {
 	GitRevision string `json:"git_revision"`
 	Version     string `json:"version"`
@@ -76,6 +84,7 @@ type IOReportProducerVersion struct {
 // IOAnalysisReport is the normalized supported locli analysis interface.
 type IOAnalysisReport struct {
 	SourceRevision  string                   `json:"source_revision"`
+	Kind            IOReportKind             `json:"kind,omitempty"`
 	ProducerVersion *IOReportProducerVersion `json:"producer_version,omitempty"`
 	Metrics         []IOReportMetric         `json:"metrics"`
 }
@@ -500,9 +509,84 @@ func DecodeIOAnalysisReport(raw []byte) (IOAnalysisReport, error) {
 	return result, nil
 }
 
-// DecodeIOStockAnalysisReport parses a stock locli ClusterPerf reference. In
-// addition to the CDF contract accepted by DecodeIOAnalysisReport, a stock
-// report must carry locli's required mpVersion producer metadata.
+func decodeIOReportProducerVersion(
+	raw json.RawMessage,
+	member string,
+	strict bool,
+) (*IOReportProducerVersion, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf(
+			"IO analysis report %s is not an object",
+			member,
+		)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, fmt.Errorf(
+			"decode IO analysis report %s: %w",
+			member,
+			err,
+		)
+	}
+	if strict && len(fields) != 2 {
+		return nil, fmt.Errorf(
+			"IO analysis report %s has unknown or missing fields",
+			member,
+		)
+	}
+	requiredString := func(name string) (string, error) {
+		rawValue, exists := fields[name]
+		if !exists {
+			return "", fmt.Errorf(
+				"IO analysis report %s is missing %s",
+				member,
+				name,
+			)
+		}
+		valueJSON := bytes.TrimSpace(rawValue)
+		if len(valueJSON) == 0 || valueJSON[0] != '"' {
+			return "", fmt.Errorf(
+				"IO analysis report %s %s is not a string",
+				member,
+				name,
+			)
+		}
+		var value string
+		if err := json.Unmarshal(rawValue, &value); err != nil {
+			return "", fmt.Errorf(
+				"decode IO analysis report %s %s: %w",
+				member,
+				name,
+				err,
+			)
+		}
+		if strict && value == "" {
+			return "", fmt.Errorf(
+				"IO analysis report %s %s is empty",
+				member,
+				name,
+			)
+		}
+		return value, nil
+	}
+	gitRevision, err := requiredString("gitRev")
+	if err != nil {
+		return nil, err
+	}
+	version, err := requiredString("version")
+	if err != nil {
+		return nil, err
+	}
+	return &IOReportProducerVersion{
+		GitRevision: gitRevision,
+		Version:     version,
+	}, nil
+}
+
+// DecodeIOStockAnalysisReport parses a stock locli ClusterPerf or BlockProp
+// reference. The report kind is selected by exactly one strict producer
+// metadata member: mpVersion or bpVersion.
 func DecodeIOStockAnalysisReport(raw []byte) (IOAnalysisReport, error) {
 	result, err := DecodeIOAnalysisReport(raw)
 	if err != nil {
@@ -515,59 +599,31 @@ func DecodeIOStockAnalysisReport(raw []byte) (IOAnalysisReport, error) {
 			err,
 		)
 	}
-	mpVersion, ok := root["mpVersion"]
-	if !ok {
-		return result, errors.New("IO analysis report is missing mpVersion")
-	}
-	trimmed := bytes.TrimSpace(mpVersion)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	mpVersion, hasMPVersion := root["mpVersion"]
+	bpVersion, hasBPVersion := root["bpVersion"]
+	if hasMPVersion == hasBPVersion {
 		return result, errors.New(
-			"IO analysis report mpVersion is not an object",
+			"IO analysis report must contain exactly one of mpVersion or bpVersion",
 		)
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(mpVersion, &fields); err != nil {
-		return result, fmt.Errorf(
-			"decode IO analysis report mpVersion: %w",
-			err,
-		)
+	member, version := "mpVersion", mpVersion
+	result.Kind = IOReportKindClusterPerformance
+	if hasBPVersion {
+		member, version = "bpVersion", bpVersion
+		result.Kind = IOReportKindBlockPropagation
 	}
-	requiredString := func(name string) (string, error) {
-		rawValue, exists := fields[name]
-		if !exists {
-			return "", fmt.Errorf(
-				"IO analysis report mpVersion is missing %s",
-				name,
-			)
-		}
-		valueJSON := bytes.TrimSpace(rawValue)
-		if len(valueJSON) == 0 || valueJSON[0] != '"' {
-			return "", fmt.Errorf(
-				"IO analysis report mpVersion %s is not a string",
-				name,
-			)
-		}
-		var value string
-		if err := json.Unmarshal(rawValue, &value); err != nil {
-			return "", fmt.Errorf(
-				"decode IO analysis report mpVersion %s: %w",
-				name,
-				err,
-			)
-		}
-		return value, nil
-	}
-	gitRevision, err := requiredString("gitRev")
+	result.ProducerVersion, err = decodeIOReportProducerVersion(
+		version,
+		member,
+		hasBPVersion,
+	)
 	if err != nil {
 		return result, err
 	}
-	version, err := requiredString("version")
-	if err != nil {
-		return result, err
-	}
-	result.ProducerVersion = &IOReportProducerVersion{
-		GitRevision: gitRevision,
-		Version:     version,
+	if result.Kind == IOReportKindBlockPropagation {
+		if err := validateIOBlockPropReference(result); err != nil {
+			return result, err
+		}
 	}
 	return result, nil
 }

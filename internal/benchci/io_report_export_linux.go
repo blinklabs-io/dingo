@@ -328,3 +328,25 @@ func EncodeIOClusterAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	}
 	return encoded, nil
 }
+
+// EncodeIOBlockPropAnalysisReport emits the safe empty partial BlockProp
+// projection. No currently recorded Dingo population exactly matches a pinned
+// stock BlockProp CDF; unavailable fields remain in the projection ledger.
+func EncodeIOBlockPropAnalysisReport(report IOAnalysisReport) ([]byte, error) {
+	if report.SourceRevision != experiment.IOProfileSourceRevision {
+		return nil, errors.New(
+			"IO report export has an unsupported source revision",
+		)
+	}
+	if report.Kind != IOReportKindBlockPropagation {
+		return nil, errors.New(
+			"IO BlockProp report export has an unsupported report kind",
+		)
+	}
+	if len(report.Metrics) != 0 {
+		return nil, errors.New(
+			"IO BlockProp report export has no supported projected metrics",
+		)
+	}
+	return json.Marshal(map[string]any{})
+}

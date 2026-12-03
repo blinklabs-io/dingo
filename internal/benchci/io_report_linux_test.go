@@ -124,11 +124,73 @@ func TestDecodeIOStockAnalysisReportRetainsProducerVersion(t *testing.T) {
 
 	report, err := DecodeIOStockAnalysisReport(raw)
 	require.NoError(t, err)
+	require.Equal(t, IOReportKindClusterPerformance, report.Kind)
 	require.Equal(t, &IOReportProducerVersion{
 		GitRevision: ioStockProducerGitRevision,
 		Version:     ioStockProducerVersion,
 	}, report.ProducerVersion)
 	require.Len(t, report.Metrics, 1)
+}
+
+func ioBlockPropReferenceFixture(t *testing.T) []byte {
+	t.Helper()
+	var cdf any
+	require.NoError(t, json.Unmarshal([]byte(ioScalarCDFFixture), &cdf))
+	root := map[string]any{
+		"bpVersion": map[string]string{
+			"gitRev":  ioStockProducerGitRevision,
+			"version": ioStockProducerVersion,
+		},
+		"bpPropagation": map[string]any{},
+	}
+	for _, path := range []string{
+		"cdfBlockSize",
+		"cdfBlocksChainedRatio",
+		"cdfBlocksFilteredRatio",
+		"cdfBlocksPerHost",
+		"cdfForgerAdoption",
+		"cdfForgerAnnounce",
+		"cdfForgerAnnounceCum",
+		"cdfForgerBlkCtx",
+		"cdfForgerForge",
+		"cdfForgerLead",
+		"cdfForgerLgrState",
+		"cdfForgerLgrView",
+		"cdfForgerMemSnap",
+		"cdfForgerSend",
+		"cdfForgerStart",
+		"cdfForgerTicked",
+		"cdfHeightBattle",
+		"cdfPeerAdoption",
+		"cdfPeerAnnounce",
+		"cdfPeerFetch",
+		"cdfPeerFetchFirst",
+		"cdfPeerNoticeFirst",
+		"cdfPeerRequest",
+		"cdfPeerSend",
+		"cdfSlotBattle",
+	} {
+		root[path] = cdf
+	}
+	propagation := root["bpPropagation"].(map[string]any)
+	for _, centile := range []string{
+		"cdf0.50", "cdf0.80", "cdf0.90", "cdf0.92",
+		"cdf0.94", "cdf0.96", "cdf0.98", "cdf1.00",
+	} {
+		propagation[centile] = cdf
+	}
+	raw, err := json.Marshal(root)
+	require.NoError(t, err)
+	return raw
+}
+
+func TestDecodeIOStockAnalysisReportAcceptsBlockProp(t *testing.T) {
+	t.Parallel()
+
+	report, err := DecodeIOStockAnalysisReport(ioBlockPropReferenceFixture(t))
+	require.NoError(t, err)
+	require.Equal(t, IOReportKindBlockPropagation, report.Kind)
+	require.Len(t, report.Metrics, 33)
 }
 
 func TestDecodeIOStockAnalysisReportRejectsInvalidProducerVersion(
