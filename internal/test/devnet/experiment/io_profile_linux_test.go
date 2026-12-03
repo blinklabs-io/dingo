@@ -436,6 +436,50 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 	), "Plutus workload differs")
 }
 
+func TestIOProfilePlutusBindsCalibratedBudget(t *testing.T) {
+	t.Parallel()
+	profile := IOProfilePlutus{
+		Type:     "LimitSaturationLoop",
+		Script:   "Loop",
+		Redeemer: json.RawMessage(`{"int":1000000}`),
+	}
+	budget := decodedPlutusBudgetFixture(t)
+	require.NoError(t, profile.ValidateBudget(budget))
+
+	changed := budget.clone()
+	changed.ScriptID = "fallback: EcdsaSecp256k1Loop.plutus"
+	require.ErrorContains(t, profile.ValidateBudget(changed), "script differs")
+
+	changed = budget.clone()
+	changed.ScriptArgRedeemer = json.RawMessage(`{"int":1003776}`)
+	require.ErrorContains(t, profile.ValidateBudget(changed), "redeemer differs")
+
+	changed = budget.clone()
+	changed.BudgetStrategy = json.RawMessage(
+		`{"contents":8,"tag":"TargetTxsPerBlock"}`,
+	)
+	require.ErrorContains(t, profile.ValidateBudget(changed), "strategy differs")
+}
+
+func TestCalibratedPlutusRedeemerUsesIndependentTraversals(t *testing.T) {
+	t.Parallel()
+	redeemer, err := calibratedPlutusRedeemer(json.RawMessage(`{
+		"constructor": 0,
+		"fields": [
+			{"int": 1000000},
+			{"list": [{"int": 871345174532}, {"int": 987654321}]}
+		]
+	}`), 3777)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"constructor": 0,
+		"fields": [
+			{"int": 1003777},
+			{"list": [{"int": 1000000}, {"int": 987654321}]}
+		]
+	}`, string(redeemer))
+}
+
 func TestIOProfileResolutionPinsResolvedGeneratorWorkload(t *testing.T) {
 	t.Parallel()
 	profile, declared := ioProfileFixture(t)

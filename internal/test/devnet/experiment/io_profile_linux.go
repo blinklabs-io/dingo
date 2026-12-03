@@ -709,6 +709,180 @@ func (p *IOProfilePlutus) equal(other *IOProfilePlutus) bool {
 		p.FeeLovelace == other.FeeLovelace
 }
 
+// ValidateBudget binds a calibrated generator summary to this profile's
+// selected script, fitting strategy and redeemer. The pinned generator makes
+// two independent first-changing-integer traversals: reset to one million,
+// then add the calibrated loop counter. When the first integer is already one
+// million, the reset can change a later integer before the second traversal
+// changes the first.
+func (p *IOProfilePlutus) ValidateBudget(summary PlutusBudgetSummary) error {
+	expectedScriptIDs := []string{
+		"builtin: " + p.Script,
+		"fallback: " + p.Script + ".plutus",
+	}
+	if !slices.Contains(expectedScriptIDs, summary.ScriptID) {
+		return errors.New(
+			"IO Plutus budget script differs from the resolved profile",
+		)
+	}
+	var targetPerBlock uint64
+	var messageID, message string
+	switch p.Type {
+	case "LimitSaturationLoop":
+		messageID = "txbudget"
+		message = "maxing out loops for tx budget was indicated"
+	case "LimitTxPerBlock_8":
+		targetPerBlock = 8
+		messageID = "txperblock_8"
+		message = "a fixed 8 txs per block was specified"
+	case "LimitTxPerBlock_4":
+		targetPerBlock = 4
+		messageID = "txperblock_4"
+		message = "a fixed 4 txs per block was specified"
+	default:
+		return errors.New("unsupported resolved IO Plutus calibration type")
+	}
+	strategy := map[string]any{"tag": "TargetTxExpenditure"}
+	target := summary.BudgetPerTx
+	if targetPerBlock != 0 {
+		strategy = map[string]any{
+			"tag": "TargetTxsPerBlock", "contents": targetPerBlock,
+		}
+		target = PlutusExecutionUnits{
+			Memory: min(
+				summary.BudgetPerBlock.Memory/targetPerBlock,
+				summary.BudgetPerTx.Memory,
+			),
+			Steps: min(
+				summary.BudgetPerBlock.Steps/targetPerBlock,
+				summary.BudgetPerTx.Steps,
+			),
+		}
+	}
+	wantStrategy, err := json.Marshal(strategy)
+	if err != nil {
+		return err
+	}
+	wantStrategy, err = normalizeJSON(wantStrategy)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(summary.BudgetStrategy, wantStrategy) ||
+		summary.MessageID != messageID || summary.MessageStrategy == nil ||
+		*summary.MessageStrategy != message || summary.BudgetTarget != target ||
+		summary.BudgetPerTxInput != summary.BudgetPerTx {
+		return errors.New(
+			"IO Plutus budget strategy differs from the resolved profile",
+		)
+	}
+	datum, err := normalizeJSON(summary.ScriptArgDatum)
+	if err != nil || !bytes.Equal(datum, json.RawMessage(`{"int":0}`)) {
+		return errors.New(
+			"IO Plutus budget datum differs from the pinned generator",
+		)
+	}
+	redeemer, err := calibratedPlutusRedeemer(p.Redeemer, summary.LoopCounter)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(redeemer, summary.ScriptArgRedeemer) {
+		return errors.New(
+			"IO Plutus budget redeemer differs from the resolved profile calibration",
+		)
+	}
+	return nil
+}
+
+func calibratedPlutusRedeemer(
+	raw json.RawMessage,
+	loopCounter uint64,
+) (json.RawMessage, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("resolved IO Plutus redeemer: %w", err)
+	}
+	value, _, err := modifyFirstPlutusInteger(value, func(*big.Int) *big.Int {
+		return big.NewInt(1_000_000)
+	})
+	if err != nil {
+		return nil, err
+	}
+	increment := new(big.Int).SetUint64(loopCounter)
+	value, changed, err := modifyFirstPlutusInteger(value, func(current *big.Int) *big.Int {
+		return new(big.Int).Add(current, increment)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return nil, errors.New(
+			"resolved IO Plutus redeemer has no positive calibration",
+		)
+	}
+	return json.Marshal(value)
+}
+
+func modifyFirstPlutusInteger(
+	value any,
+	update func(*big.Int) *big.Int,
+) (any, bool, error) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return value, false, nil
+	}
+	if raw, exists := object["int"]; exists {
+		number, ok := raw.(json.Number)
+		if !ok {
+			return nil, false, errors.New("IO Plutus redeemer integer is invalid")
+		}
+		current, ok := new(big.Int).SetString(number.String(), 10)
+		if !ok {
+			return nil, false, errors.New("IO Plutus redeemer integer is invalid")
+		}
+		next := update(current)
+		if next.Cmp(current) != 0 {
+			object["int"] = json.Number(next.String())
+			return object, true, nil
+		}
+		return object, false, nil
+	}
+	for _, field := range []string{"fields", "list"} {
+		if values, exists := object[field].([]any); exists {
+			for index := range values {
+				updated, changed, err := modifyFirstPlutusInteger(
+					values[index], update,
+				)
+				if err != nil {
+					return nil, false, err
+				}
+				values[index] = updated
+				if changed {
+					return object, true, nil
+				}
+			}
+		}
+	}
+	if entries, exists := object["map"].([]any); exists {
+		for _, rawEntry := range entries {
+			entry, ok := rawEntry.(map[string]any)
+			if !ok {
+				return nil, false, errors.New("IO Plutus redeemer map is invalid")
+			}
+			updated, changed, err := modifyFirstPlutusInteger(entry["v"], update)
+			if err != nil {
+				return nil, false, err
+			}
+			entry["v"] = updated
+			if changed {
+				return object, true, nil
+			}
+		}
+	}
+	return object, false, nil
+}
+
 func (p ioResolvedProfile) genesisGeometry() (IOProfileGenesis, error) {
 	var result IOProfileGenesis
 	var err error

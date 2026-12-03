@@ -273,11 +273,14 @@ func TestIOGeneratorDestinationsCoverEveryMeasuredProducer(t *testing.T) {
 func TestIOPlutusWorkloadBindsResolvedGeneratorArtifact(t *testing.T) {
 	t.Parallel()
 	const digest = "generator-digest"
+	messageStrategy := "maxing out loops for tx budget was indicated"
 	profile := experiment.IOProfileResolution{
 		SourceRevision: experiment.IOProfileSourceRevision,
 		Name:           "plutuscall-loop",
 		Plutus: &experiment.IOProfilePlutus{
+			Type:        "LimitSaturationLoop",
 			Script:      "Loop",
+			Redeemer:    json.RawMessage(`{"int":1000000}`),
 			InputsPerTx: 1,
 		},
 		Inputs: map[string]experiment.IOProfileInput{
@@ -296,9 +299,33 @@ func TestIOPlutusWorkloadBindsResolvedGeneratorArtifact(t *testing.T) {
 			SourceRevision:        experiment.IOProfileSourceRevision,
 			ProfileName:           "plutuscall-loop",
 			GeneratorScriptSHA256: digest,
+			Budget: experiment.PlutusBudgetSummary{
+				BudgetPerBlock:   experiment.PlutusExecutionUnits{Memory: 62, Steps: 200},
+				BudgetPerTx:      experiment.PlutusExecutionUnits{Memory: 14, Steps: 100},
+				BudgetPerTxInput: experiment.PlutusExecutionUnits{Memory: 14, Steps: 100},
+				BudgetStrategy:   json.RawMessage(`{"tag":"TargetTxExpenditure"}`),
+				BudgetTarget:     experiment.PlutusExecutionUnits{Memory: 14, Steps: 100},
+				ScriptID:         "fallback: Loop.plutus",
+				ScriptArgDatum:   json.RawMessage(`{"int":0}`),
+				ScriptArgRedeemer: json.RawMessage(
+					`{"int":1003777}`,
+				),
+				LoopCounter:     3777,
+				MessageID:       "txbudget",
+				MessageStrategy: &messageStrategy,
+			},
 		},
 	}
 	require.NoError(t, validateIOPlutusWorkload(profile, generator))
+
+	generator.PlutusWorkload.Budget.ScriptID =
+		"fallback: EcdsaSecp256k1Loop.plutus"
+	require.ErrorContains(
+		t,
+		validateIOPlutusWorkload(profile, generator),
+		"budget script differs",
+	)
+	generator.PlutusWorkload.Budget.ScriptID = "fallback: Loop.plutus"
 
 	generator.PlutusWorkload.ProfileName = "plutuscall-secp-ecdsa"
 	require.ErrorContains(

@@ -527,6 +527,9 @@ func validateIOPlutusWorkload(
 			profile.Plutus.InputsPerTx,
 		)
 	}
+	if err := profile.Plutus.ValidateBudget(evidence.Budget); err != nil {
+		return err
+	}
 	if len(generator.Process.Arguments) < 2 {
 		return errors.New(
 			"IO Plutus workload lacks its generator script argument",
