@@ -517,7 +517,7 @@ func ioRecordedBlockRows(
 		if publication.Header == nil {
 			continue
 		}
-		forger, forgeDeltaKnown, err := ioRecordedBlockForger(
+		forger, forgeDelta, forgeDeltaKnown, err := ioRecordedBlockForger(
 			recording.Nodes,
 			publication.Hash,
 		)
@@ -542,9 +542,7 @@ func ioRecordedBlockRows(
 			BodySize:             publication.Header.BodySize,
 			MaxBlockBodySize:     geometry.MaxBlockBodySize,
 			ForgeChainDeltaKnown: forgeDeltaKnown,
-		}
-		if forgeDeltaKnown {
-			row.ForgeChainDelta = 1
+			ForgeChainDelta:      forgeDelta,
 		}
 		for _, observer := range eligible {
 			if observer == forger {
@@ -572,28 +570,64 @@ func ioRecordedBlockRows(
 func ioRecordedBlockForger(
 	nodes []NodeResources,
 	hash string,
-) (string, bool, error) {
+) (string, int64, bool, error) {
 	forgers := []string{}
-	known := false
+	forgerChainDelta := int64(0)
+	forgerChainDeltaKnown := false
 	for _, node := range nodes {
 		forged := false
-		adopted := false
+		chainDelta := int64(0)
+		chainDeltaKnown := false
+		setChainDelta := func(delta int64) error {
+			if chainDeltaKnown && chainDelta != delta {
+				return fmt.Errorf(
+					"IO block %s has conflicting forger chain deltas",
+					hash,
+				)
+			}
+			chainDelta = delta
+			chainDeltaKnown = true
+			return nil
+		}
 		if node.Forge != nil {
 			for _, attempt := range node.Forge.Attempts {
 				for _, candidate := range attempt.Candidates {
 					if candidate.Hash == hash {
 						forged = true
-						adopted = adopted || candidate.SelfAdopted != nil
+						if candidate.SelfAdopted != nil {
+							if err := setChainDelta(1); err != nil {
+								return "", 0, false, err
+							}
+						}
 					}
 				}
 			}
 		}
+		referenceCandidates := 0
 		if node.ReferenceForge != nil {
 			for _, attempt := range node.ReferenceForge.Attempts {
 				if attempt.Candidate != nil &&
 					attempt.Candidate.Hash == hash {
 					forged = true
-					adopted = adopted || attempt.Candidate.Adopted != nil
+					referenceCandidates++
+					if referenceCandidates > 1 {
+						return "", 0, false, fmt.Errorf(
+							"IO block %s repeats its reference forge candidate",
+							hash,
+						)
+					}
+					delta, known, err := ioReferenceForgerChainDelta(
+						node,
+						attempt,
+					)
+					if err != nil {
+						return "", 0, false, err
+					}
+					if known {
+						if err := setChainDelta(delta); err != nil {
+							return "", 0, false, err
+						}
+					}
 				}
 			}
 		}
@@ -609,21 +643,143 @@ func ioRecordedBlockForger(
 		}
 		if forged {
 			forgers = append(forgers, node.Name)
-			// The pinned IO normalizer assigns the self-adoption event a
-			// unit chain delta. Other adoption witnesses do not establish it.
-			known = known || adopted
+			forgerChainDelta = chainDelta
+			forgerChainDeltaKnown = chainDeltaKnown
 		}
 	}
 	if len(forgers) > 1 {
-		return "", false, fmt.Errorf(
+		return "", 0, false, fmt.Errorf(
 			"IO block %s has multiple recorded forgers",
 			hash,
 		)
 	}
 	if len(forgers) == 0 {
-		return "", false, nil
+		return "", 0, false, nil
 	}
-	return forgers[0], known, nil
+	return forgers[0], forgerChainDelta, forgerChainDeltaKnown, nil
+}
+
+func ioReferenceForgerChainDelta(
+	node NodeResources,
+	attempt ReferenceForgeAttempt,
+) (int64, bool, error) {
+	candidate := attempt.Candidate
+	if candidate == nil {
+		return 0, false, nil
+	}
+	forge := candidate.Observation
+	if attempt.Source == "" || attempt.Source != node.Name ||
+		attempt.Generation == 0 || forge.Source != attempt.Source ||
+		forge.Generation != attempt.Generation || forge.Sequence == 0 ||
+		forge.Namespace != "Forge.Loop.ForgedBlock" {
+		return 0, false, errors.New(
+			"reference forge candidate lacks its source identity",
+		)
+	}
+	// locli retains the first adoption after the forge observation. A later
+	// self-adoption cannot replace an earlier chain-selection delta.
+	firstSequence := uint64(0)
+	firstDelta := int64(0)
+	seen := map[uint64]bool{}
+	add := func(observation ReferenceObservation, delta int64) error {
+		if observation.Source != attempt.Source ||
+			observation.Generation != attempt.Generation ||
+			observation.Sequence == 0 {
+			return errors.New(
+				"reference adoption lacks its forge source identity",
+			)
+		}
+		if observation.Sequence <= forge.Sequence {
+			return errors.New(
+				"reference adoption does not follow its forge observation",
+			)
+		}
+		if seen[observation.Sequence] {
+			return errors.New("reference adoption identity is repeated")
+		}
+		seen[observation.Sequence] = true
+		if firstSequence == 0 || observation.Sequence < firstSequence {
+			firstSequence = observation.Sequence
+			firstDelta = delta
+		}
+		return nil
+	}
+	if candidate.Adopted != nil {
+		if candidate.Adopted.Namespace != "Forge.Loop.AdoptedBlock" {
+			return 0, false, errors.New(
+				"reference self-adoption has an unexpected namespace",
+			)
+		}
+		if err := add(*candidate.Adopted, 1); err != nil {
+			return 0, false, err
+		}
+	}
+	for _, publication := range node.ReferencePublications {
+		if publication.Tip.Genesis || publication.Tip.Hash != candidate.Hash {
+			continue
+		}
+		observation := publication.Observation
+		if observation.Source == "" || observation.Generation == 0 ||
+			observation.Sequence == 0 {
+			return 0, false, errors.New(
+				"reference publication lacks its source identity",
+			)
+		}
+		if observation.Source != attempt.Source ||
+			observation.Generation != attempt.Generation {
+			continue
+		}
+		if observation.Sequence <= forge.Sequence {
+			return 0, false, errors.New(
+				"reference adoption does not follow its forge observation",
+			)
+		}
+		if seen[observation.Sequence] {
+			return 0, false, errors.New(
+				"reference adoption identity is repeated",
+			)
+		}
+		seen[observation.Sequence] = true
+		if observation.Namespace ==
+			"ChainDB.AddBlockEvent.SwitchedToAFork" {
+			continue
+		}
+		if publication.Fork || observation.Namespace !=
+			"ChainDB.AddBlockEvent.AddedToCurrentChain" {
+			return 0, false, errors.New(
+				"reference publication has an unexpected adoption namespace",
+			)
+		}
+		delta := int64(1)
+		if raw, present := observation.Fields["chainLengthDelta"]; present {
+			var err error
+			delta, err = decodeIOReferenceChainDelta(raw)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if firstSequence == 0 || observation.Sequence < firstSequence {
+			firstSequence = observation.Sequence
+			firstDelta = delta
+		}
+	}
+	if firstSequence == 0 {
+		return 0, false, nil
+	}
+	return firstDelta, true, nil
+}
+
+func decodeIOReferenceChainDelta(raw json.RawMessage) (int64, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 1, nil
+	}
+	var delta int64
+	if json.Unmarshal(raw, &delta) != nil {
+		return 0, errors.New(
+			"reference publication chainLengthDelta is not an integer",
+		)
+	}
+	return delta, nil
 }
 
 func ioRecordedAdopted(

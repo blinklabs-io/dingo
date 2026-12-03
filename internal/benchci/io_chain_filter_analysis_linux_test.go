@@ -17,8 +17,11 @@
 package benchci
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
@@ -97,6 +100,179 @@ func TestReduceIOChainFiltersBindsProfileInputToRecordedPopulations(
 		result.Observers[0].Population.Excluded[0].Reasons,
 		"observer chain delta is unavailable",
 	)
+}
+
+func TestIORecordedBlockRowsUseFirstReferenceAdoptionDelta(t *testing.T) {
+	t.Parallel()
+
+	recording := ioReferenceChainDeltaRecording(
+		15,
+		[]ReferencePublication{
+			ioReferenceChainPublication(12, 2, false),
+		},
+	)
+	rows, err := ioRecordedBlockRows(&recording, ioProfileGeometry{
+		EpochLength:            10,
+		SecurityParam:          2,
+		ActiveSlotsCoefficient: 0.5,
+		MaxBlockBodySize:       100,
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.EqualValues(t, 2, rows[0].ForgeChainDelta)
+	_, err = ApplyIOBlockFilters(
+		rows,
+		[]IOChainFilter{{Kind: IOFilterUnitaryChain}},
+	)
+	require.ErrorIs(t, err, ErrIOEmptyBlockPopulation)
+}
+
+func TestIORecordedBlockForgerUsesReferenceAdoptionChronology(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		selfAdoption uint64
+		publication  ReferencePublication
+		wantDelta    int64
+	}{
+		"self-adoption first": {
+			selfAdoption: 12,
+			publication:  ioReferenceChainPublication(15, 2, false),
+			wantDelta:    1,
+		},
+		"publication only": {
+			publication: ioReferenceChainPublication(12, 2, false),
+			wantDelta:   2,
+		},
+		"missing delta defaults to one": {
+			publication: func() ReferencePublication {
+				publication := ioReferenceChainPublication(12, 0, true)
+				publication.Members = make([]ReferenceSelectedHeader, 3)
+				return publication
+			}(),
+			wantDelta: 1,
+		},
+		"null delta defaults to one": {
+			publication: func() ReferencePublication {
+				publication := ioReferenceChainPublication(12, 0, false)
+				publication.Observation.Fields["chainLengthDelta"] =
+					json.RawMessage(`null`)
+				return publication
+			}(),
+			wantDelta: 1,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioReferenceChainDeltaRecording(
+				test.selfAdoption,
+				[]ReferencePublication{test.publication},
+			)
+			forger, delta, known, err := ioRecordedBlockForger(
+				recording.Nodes,
+				recording.ClusterPublications[0].Hash,
+			)
+			require.NoError(t, err)
+			require.Equal(t, "forger", forger)
+			require.True(t, known)
+			require.Equal(t, test.wantDelta, delta)
+		})
+	}
+}
+
+func TestIORecordedBlockForgerIgnoresUnrelatedReferencePublications(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	tests := map[string]func(*ReferencePublication){
+		"fork": func(publication *ReferencePublication) {
+			publication.Fork = true
+			publication.Observation.Namespace =
+				"ChainDB.AddBlockEvent.SwitchedToAFork"
+		},
+		"other source": func(publication *ReferencePublication) {
+			publication.Observation.Source = "other"
+		},
+		"other generation": func(publication *ReferencePublication) {
+			publication.Observation.Generation = 2
+		},
+		"other tip": func(publication *ReferencePublication) {
+			publication.Tip.Hash = strings.Repeat("cd", 32)
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			publication := ioReferenceChainPublication(12, 2, false)
+			mutate(&publication)
+			recording := ioReferenceChainDeltaRecording(
+				0,
+				[]ReferencePublication{publication},
+			)
+			forger, delta, known, err := ioRecordedBlockForger(
+				recording.Nodes,
+				hash,
+			)
+			require.NoError(t, err)
+			require.Equal(t, "forger", forger)
+			require.False(t, known)
+			require.Zero(t, delta)
+		})
+	}
+}
+
+func TestIORecordedBlockForgerRejectsInvalidReferenceAdoptions(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		selfAdoption uint64
+		publication  ReferencePublication
+		want         string
+	}{
+		"malformed delta": {
+			publication: func() ReferencePublication {
+				publication := ioReferenceChainPublication(12, 2, false)
+				publication.Observation.Fields["chainLengthDelta"] =
+					json.RawMessage(`1.5`)
+				return publication
+			}(),
+			want: "chainLengthDelta is not an integer",
+		},
+		"repeated identity": {
+			selfAdoption: 12,
+			publication:  ioReferenceChainPublication(12, 2, false),
+			want:         "identity is repeated",
+		},
+		"publication before forge": {
+			publication: ioReferenceChainPublication(9, 2, false),
+			want:        "does not follow its forge observation",
+		},
+		"malformed publication identity": {
+			publication: func() ReferencePublication {
+				publication := ioReferenceChainPublication(12, 2, false)
+				publication.Observation.Source = ""
+				return publication
+			}(),
+			want: "publication lacks its source identity",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioReferenceChainDeltaRecording(
+				test.selfAdoption,
+				[]ReferencePublication{test.publication},
+			)
+			_, _, _, err := ioRecordedBlockForger(
+				recording.Nodes,
+				recording.ClusterPublications[0].Hash,
+			)
+			require.ErrorContains(t, err, test.want)
+		})
+	}
 }
 
 func TestReduceIOChainFiltersRejectsEmptyRecordedPopulations(t *testing.T) {
@@ -279,5 +455,68 @@ func ioChainFilterRecording() ResourceRecording {
 				{Node: "observer"},
 			},
 		}},
+	}
+}
+
+func ioReferenceChainDeltaRecording(
+	selfAdoptionSequence uint64,
+	publications []ReferencePublication,
+) ResourceRecording {
+	recording := ioChainFilterRecording()
+	hash := strings.Repeat("ab", 32)
+	forger := &recording.Nodes[0]
+	forger.Forge = nil
+	forger.NativeBlocks = nil
+	forger.ReferenceForge = &ReferenceForgeAnalysis{
+		Attempts: []ReferenceForgeAttempt{{
+			Source:     forger.Name,
+			Generation: 1,
+			Slot:       20,
+			Candidate: &ReferenceForgeCandidate{
+				Hash: hash,
+				Observation: ReferenceObservation{
+					Source:     forger.Name,
+					Generation: 1,
+					Sequence:   10,
+					Namespace:  "Forge.Loop.ForgedBlock",
+				},
+			},
+		}},
+	}
+	if selfAdoptionSequence != 0 {
+		forger.ReferenceForge.Attempts[0].Candidate.Adopted =
+			&ReferenceObservation{
+				Source:     forger.Name,
+				Generation: 1,
+				Sequence:   selfAdoptionSequence,
+				Namespace:  "Forge.Loop.AdoptedBlock",
+			}
+	}
+	forger.ReferencePublications = publications
+	recording.ClusterPublications[0].Hash = hash
+	return recording
+}
+
+func ioReferenceChainPublication(
+	sequence uint64,
+	delta int64,
+	omitDelta bool,
+) ReferencePublication {
+	hash := strings.Repeat("ab", 32)
+	fields := map[string]json.RawMessage{}
+	if !omitDelta {
+		fields["chainLengthDelta"] = json.RawMessage(
+			[]byte(strconv.FormatInt(delta, 10)),
+		)
+	}
+	return ReferencePublication{
+		Observation: ReferenceObservation{
+			Source:     "forger",
+			Generation: 1,
+			Sequence:   sequence,
+			Namespace:  "ChainDB.AddBlockEvent.AddedToCurrentChain",
+			Fields:     fields,
+		},
+		Tip: ReferencePoint{Hash: hash, Slot: 20},
 	}
 }
