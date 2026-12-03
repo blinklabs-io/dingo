@@ -229,8 +229,13 @@ WHERE epoch = 2 AND folded`,
 	maintenanceRead := regexp.MustCompile(
 		`(?s)FROM reward_account_output\s+WHERE \(credential_tag = \? AND ` +
 			`staking_key IN \(\?(,\?)*\)\) AND spendable AND NOT guarded ` +
-			`AND NOT folded\s+GROUP BY credential_tag, staking_key, epoch`,
+			`AND NOT folded(\s+AND epoch IN \(\?(,\?)*\))?\s+` +
+			`GROUP BY credential_tag, staking_key, epoch`,
 	)
+	// The pending-credit read first finds the epochs holding an unfolded
+	// credit, one seek of the pending-round index per epoch.
+	epochProbe := regexp.MustCompile(`^SELECT MIN\(epoch\) FROM reward_account_output`)
+	epochSeek := regexp.MustCompile(`idx_reward_account_output_pending_round .*epoch>\?`)
 	var idStatements, rowStatements, maintenanceStatements int
 	for _, statement := range claimSQL {
 		if !strings.Contains(statement, "reward_account_output") ||
@@ -245,6 +250,10 @@ WHERE epoch = 2 AND folded`,
 		// credits of each DRep-delegating credential it folds by their
 		// credential index. The checks above already require neither to scan
 		// the table.
+		if epochProbe.MatchString(strings.TrimSpace(statement)) {
+			require.Regexp(t, epochSeek, plan, "statement: %s", statement)
+			continue
+		}
 		if strings.Contains(statement, "GROUP BY") {
 			require.Regexp(t, maintenanceRead, statement)
 			maintenanceStatements++

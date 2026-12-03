@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -69,23 +70,118 @@ func (s drepPowerOps) castType() string {
 	}
 }
 
+// maxUnfoldedCreditEpochs bounds the epoch list a pending-credit read binds.
+// Unfolded credits sit in the few rounds compaction keeps unfolded, so a
+// longer list means the compaction is behind; the read then names no epoch.
+const maxUnfoldedCreditEpochs = 64
+
+// unfoldedCreditEpochs is the distinct epochs that hold an unfolded credit,
+// or all when there are more than maxUnfoldedCreditEpochs of them.
+type unfoldedCreditEpochs struct {
+	list []any
+	all  bool
+}
+
+// none reports that no epoch holds an unfolded credit.
+func (e unfoldedCreditEpochs) none() bool { return !e.all && len(e.list) == 0 }
+
+// readUnfoldedCreditEpochs finds the distinct epochs holding an unfolded
+// credit by seeking idx_reward_account_output_pending_round for the next
+// epoch above the last, one seek per epoch. The equality form of the flags
+// makes them the index prefix; reading the range instead would visit every
+// unfolded credit.
+func (s drepPowerOps) readUnfoldedCreditEpochs(
+	ctx context.Context,
+	db queryer,
+) (unfoldedCreditEpochs, error) {
+	var out unfoldedCreditEpochs
+	query := s.dialect.Rebind(unfoldedEpochProbeSQL)
+	after := int64(-1)
+	for {
+		next, err := s.nextUnfoldedCreditEpoch(ctx, db, query, after)
+		if err != nil {
+			if missingTable(err) {
+				return out, nil
+			}
+			return out, fmt.Errorf("read unfolded credit epochs: %w", err)
+		}
+		if !next.Valid {
+			return out, nil
+		}
+		if len(out.list) == maxUnfoldedCreditEpochs {
+			return unfoldedCreditEpochs{all: true}, nil
+		}
+		out.list = append(out.list, next.Int64)
+		after = next.Int64
+	}
+}
+
+// unfoldedEpochProbeSQL is the next epoch above a bound that holds an
+// unfolded credit.
+const unfoldedEpochProbeSQL = `SELECT MIN(epoch) FROM reward_account_output
+WHERE spendable = TRUE AND guarded = FALSE AND folded = FALSE AND epoch > ?`
+
+// nextUnfoldedCreditEpoch runs unfoldedEpochProbeSQL through the
+// transaction's statement cache, which prepares it once however many epochs
+// are probed.
+func (s drepPowerOps) nextUnfoldedCreditEpoch(
+	ctx context.Context,
+	db queryer,
+	query string,
+	after int64,
+) (sql.NullInt64, error) {
+	var next sql.NullInt64
+	rows, err := s.store.queryBatch(ctx, db, query, after)
+	if err != nil {
+		return next, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		if err := rows.Scan(&next); err != nil {
+			return next, err
+		}
+	}
+	return next, rows.Err()
+}
+
+// pendingByEpochSQL sums the unfolded credits of the credentials predicate
+// names by round epoch. With epochs it also names each epoch that holds an
+// unfolded credit, so idx_reward_account_output_credential_epoch is searched
+// on (credential, epoch) instead of returning each credential's whole history
+// of folded credits to be fetched and discarded.
+func (s drepPowerOps) pendingByEpochSQL(predicate string, epochs int) string {
+	query := `SELECT credential_tag, staking_key, epoch,
+       SUM(CAST(amount AS ` + s.castType() + `))
+FROM reward_account_output
+WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate
+	if epochs > 0 {
+		query += ` AND epoch IN (` + bindPlaceholders(epochs) + `)`
+	}
+	return query + `
+GROUP BY credential_tag, staking_key, epoch`
+}
+
 // readPendingByEpoch adds the pending credits of refs, which share one
 // credential tag, by round epoch to the accounts of out that contribute.
 func (s drepPowerOps) readPendingByEpoch(
 	ctx context.Context,
 	db queryer,
 	refs []models.StakeCredentialRef,
+	epochs unfoldedCreditEpochs,
 	out map[string]accountPower,
 ) error {
+	if epochs.none() {
+		return nil
+	}
 	predicate, args := paddedCredentialRefsPredicate(
 		"credential_tag", "staking_key", refs, s.credentialChunk(),
 	)
-	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(
-		`SELECT credential_tag, staking_key, epoch,
-       SUM(CAST(amount AS `+s.castType()+`))
-FROM reward_account_output
-WHERE `+predicate+` AND `+credentialUnfoldedRewardCreditPredicate+`
-GROUP BY credential_tag, staking_key, epoch`), args...)
+	args = append(args, epochs.list...)
+	rows, err := s.store.queryBatch(
+		ctx, db,
+		s.dialect.Rebind(s.pendingByEpochSQL(predicate, len(epochs.list))),
+		args...,
+	)
 	if err != nil {
 		if missingTable(err) {
 			return nil
