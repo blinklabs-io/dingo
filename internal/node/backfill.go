@@ -758,28 +758,10 @@ func storedTransactions(
 	return ret, nil
 }
 
-// processBlockTxsBatched stores transactions into an existing database
-// transaction and flushes queued metadata rows as their batch fills.
-func (b *Backfill) processBlockTxsBatched(
-	ctx context.Context,
-	txs []lcommon.Transaction,
-	point ocommon.Point,
-	epochId uint64,
-	eraId uint,
-	pp lcommon.ProtocolParameters,
-	offsets *database.BlockIngestionResult,
-	acc database.BatchAccumulator,
-	txn *database.Txn,
-	skipInputRecovery bool,
-) error {
-	return b.processPreparedBlockTxs(
-		ctx, txs, nil, point, epochId, eraId, pp, offsets, acc, txn,
-		skipInputRecovery,
-	)
-}
-
-// processPreparedBlockTxs is processBlockTxsBatched with the rows prepared
-// for each body txs apply, in order; nil derives them in the write.
+// processPreparedBlockTxs stores transactions into an existing database
+// transaction and flushes queued metadata rows as their batch fills. The rows
+// prepared for each body txs apply, in order, are used when present; nil
+// derives them in the write.
 func (b *Backfill) processPreparedBlockTxs(
 	ctx context.Context,
 	txs []lcommon.Transaction,
