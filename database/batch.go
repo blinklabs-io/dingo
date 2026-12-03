@@ -19,7 +19,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -160,7 +159,7 @@ func (d *Database) PrepareLeiosClosureBatch(
 // BatchedTxIngestOpts toggles optional behaviors of SetTransactionBatched.
 //
 // Defaults preserve the original full-write behavior; setters opt callers
-// (currently API-mode Mithril backfill) into write-elision when the offsets
+// (currently the IndexerDB writer's block replay) into write-elision when the offsets
 // are known to already be present.
 type BatchedTxIngestOpts struct {
 	// ProtocolMajor is the protocol version in force for certificate
@@ -170,16 +169,6 @@ type BatchedTxIngestOpts struct {
 	// LedgerContextSlot is the unticked parent slot for a prototype closure.
 	// Point still identifies its certifying block for rollback.
 	LedgerContextSlot *uint64
-
-	// SkipProducedUtxoOffsetWrites elides blob.SetUtxo calls for produced
-	// outputs. Use when the produced-UTxO offset references for this block
-	// have already been written (e.g. by the Mithril immutable-copy phase
-	// reflected in the immutable_utxo_offsets_tip sync-state key). Offsets
-	// must still be computed and present in the BlockIngestionResult — the
-	// guarantee is verified, only the redundant blob write is dropped.
-	// TX offset writes, metadata writes, and consumed-input handling are
-	// unaffected.
-	SkipProducedUtxoOffsetWrites bool
 
 	// OffsetsPersisted elides both the transaction offset and the
 	// produced-UTxO offset blob writes. Use when the caller has written
@@ -216,11 +205,6 @@ type BatchedTxIngestOpts struct {
 	// effect only when StrictUtxoValidation is enabled on the Database.
 	StrictAppliedInputConservation bool
 
-	// Stats receives hot-path timings and row-ish counts for operator
-	// visibility during API-mode Mithril backfill. It is optional and is
-	// intentionally updated only at coarse stage boundaries.
-	Stats *types.BackfillHotPathStats
-
 	// SkipWithdrawalWitnessWrite elides the CIP-0163 account_withdrawal_witness
 	// insert for each reward withdrawal. That table is only ever read by the
 	// delegator-inactivity gate's rollback/renewal paths
@@ -252,10 +236,6 @@ type BatchedTxIngestOpts struct {
 
 type withdrawalDebitSetter interface {
 	SetDebitWithdrawals(bool)
-}
-
-type batchStatsSetter interface {
-	SetBackfillStats(*types.BackfillHotPathStats)
 }
 
 type transactionStoreHistoricalBackfill interface {
@@ -376,24 +356,11 @@ func (d *Database) SetTransactionBatchedWithOpts(
 	}
 
 	produced := tx.Produced()
-	if opts.Stats != nil {
-		// Record interval density so timings can be compared across eras.
-		opts.Stats.Txs++
-		opts.Stats.Utxos += uint64(len(produced))
-		opts.Stats.InputRefs += uint64(len(tx.Inputs()) +
-			len(tx.Collateral()) + len(tx.ReferenceInputs()))
-	}
-
-	blobStart := time.Now()
 	offsetData := EncodeTxOffset(&txOffset)
 	inRow := entriesRideWithRows(blob)
 	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
-		}
-		if opts.Stats != nil {
-			// Count tx offset writes separately from produced UTxO offset writes.
-			opts.Stats.BlobTxOffsetWrites++
 		}
 	}
 
@@ -413,12 +380,10 @@ func (d *Database) SetTransactionBatchedWithOpts(
 				point.Slot,
 			)
 		}
-		if opts.SkipProducedUtxoOffsetWrites || opts.OffsetsPersisted ||
-			d.liveUtxo || inRow {
+		if opts.OffsetsPersisted || d.liveUtxo || inRow {
 			// Offset is required to be computed (validated above) so a
 			// regression in the indexer is still caught, but the blob
-			// write itself is elided: the immutable-copy phase already
-			// persisted this exact reference.
+			// write itself is elided.
 			continue
 		}
 		offsetData := EncodeUtxoOffset(&offset)
@@ -430,34 +395,13 @@ func (d *Database) SetTransactionBatchedWithOpts(
 				err,
 			)
 		}
-		if opts.Stats != nil {
-			// Count produced UTxO offset writes that were not elided.
-			opts.Stats.BlobUtxoOffsetWrites++
-		}
 	}
-	if opts.Stats != nil {
-		if opts.SkipProducedUtxoOffsetWrites {
-			// Count saved blob writes from the Mithril immutable-copy phase.
-			opts.Stats.SkippedUtxoOffsets += uint64(len(produced))
-		}
-		// Time spent writing offset refs to the blob plugin.
-		opts.Stats.BlobOffsetWrites += time.Since(blobStart)
-	}
-
-	recoverStart := time.Now()
 	if err := d.ensureTransactionConsumedUtxos(tx, point, txn, acc, opts); err != nil {
 		return err
-	}
-	if opts.Stats != nil {
-		// Time consumed-input lookup/recovery before metadata batching.
-		opts.Stats.ConsumedInputRecovery += time.Since(recoverStart)
 	}
 	metadataTxn := txn.Metadata()
 	if metadataTxn == nil {
 		return types.ErrNilTxn
-	}
-	if setter, ok := acc.(batchStatsSetter); ok {
-		setter.SetBackfillStats(opts.Stats)
 	}
 	if setter, ok := acc.(withdrawalDebitSetter); ok {
 		setter.SetDebitWithdrawals(opts.DebitWithdrawals)
@@ -515,10 +459,6 @@ func (d *Database) SetTransactionBatchedWithOpts(
 			); err != nil {
 				return fmt.Errorf("set pparam update: %w", err)
 			}
-		}
-		if opts.Stats != nil {
-			// Count pparam updates written from valid update transactions.
-			opts.Stats.PParamUpdates += uint64(len(pparamUpdates))
 		}
 	}
 

@@ -85,7 +85,7 @@ func (s *DatabaseSource) BlocksAfter(
 		start = blk.ID + 1
 		previous = &ocommon.Point{Slot: blk.Slot, Hash: blk.Hash}
 	}
-	it, err := s.db.CanonicalBlocksFromIndex(ctx, start, previous, nil)
+	it, err := s.db.CanonicalBlocksFromIndex(ctx, start, previous)
 	if err != nil {
 		return nil, err
 	}

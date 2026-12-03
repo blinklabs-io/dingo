@@ -794,11 +794,11 @@ func Sync(
 		}
 	}
 
-	// The sync-in-progress marker and the API backfill checkpoint are NOT set
-	// here: setting them before bootstrap would leave an existing healthy
-	// database permanently marked incomplete (blocking `dingo serve`) if the
-	// bootstrap fails before anything is written. They are set by
-	// markSyncInProgress at the first actual write instead (the pipelined copy
+	// The sync-in-progress marker is NOT set here: setting it before
+	// bootstrap would leave an existing healthy database permanently marked
+	// incomplete (blocking `dingo serve`) if the bootstrap fails before
+	// anything is written. It is set by markSyncInProgress at the first
+	// actual write instead (the pipelined copy
 	// below, and again before the post-bootstrap import as a backstop).
 
 	// Pipelined copy consumer. Bootstrap invokes onChunkContiguous for each
@@ -1403,7 +1403,7 @@ func Sync(
 	// advance the offsets-complete marker, and the post-bootstrap copy only
 	// marks it when it copied at least one block (so it is skipped when the
 	// pipeline already copied the entire immutable DB). Record it explicitly
-	// for the full immutable tip so a later API backfill or resume does not
+	// for the full immutable tip so a later resume does not
 	// redo offset work the copy already performed. Idempotent.
 	if loadResult != nil && !skipImmutableUtxoOffsets {
 		if err := node.MarkImmutableUtxoOffsetsComplete(
