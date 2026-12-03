@@ -126,6 +126,9 @@ func TestParseAdditionalUtxoSetRejectsMalformedEntries(t *testing.T) {
 		"two languages":    `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v1":"00","plutus:v2":"00"}}]`,
 		"empty script":     `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v2":""}}]`,
 		"non-hex script":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"plutus:v2":"zz"}}]`,
+		"duplicate asset":  `[` + in + `,{` + addr + `,"value":{"coins":1,"assets":{"` + suppliedPolicy + `":1,"` + suppliedPolicy + `.":2}}}]`,
+		"short key hash":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"native":{"all":["aa"]}}}]`,
+		"unknown clause":   `[` + in + `,{` + addr + `,"value":{"coins":1},"script":{"native":{"some":[]}}}]`,
 	} {
 		_, err := parseAdditionalUtxoSet(
 			[]json.RawMessage{json.RawMessage(entry)},
@@ -188,4 +191,38 @@ func TestPreAlonzoEvaluationError(t *testing.T) {
 	} {
 		require.NoError(t, preAlonzoEvaluationError(txType), "tx type %d", txType)
 	}
+}
+
+// An Ogmios native script becomes the ledger's native script: every clause
+// kind maps to its CBOR tag, checked against hand-encoded bytes.
+func TestParseAdditionalUtxoNativeScript(t *testing.T) {
+	t.Parallel()
+	keyHash := strings.Repeat("ab", lcommon.Blake2b224Size)
+	entry := `[{"txId":"` + suppliedTxID + `","index":0},` +
+		`{"address":"addr_test1wql5z3vh409n6694ga6yh3fcpwhgnnj6n6rdnrsu72q776gkxjpdv",` +
+		`"value":{"coins":1},"script":{"native":{"2":["` + keyHash + `",` +
+		`{"startsAt":5},{"any":[{"expiresAt":9}]}]}}}]`
+	utxos, err := parseAdditionalUtxoSet([]json.RawMessage{json.RawMessage(entry)})
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+
+	// [3, 2, [[0, keyHash], [4, 5], [2, [[5, 9]]]]]
+	native := mustDecodeHex(t, "830302838200581c"+keyHash+"820405820281820509")
+	want := lcommon.Blake2b224Hash(append([]byte{0x00}, native...))
+	scriptRef := utxos[0].Output.ScriptRef()
+	require.NotNil(t, scriptRef)
+	assert.Equal(t, want.String(), scriptRef.Hash().String())
+}
+
+// Ogmios also accepts an output address in base16.
+func TestParseAdditionalUtxoBase16Address(t *testing.T) {
+	t.Parallel()
+	addrHex := "60" + strings.Repeat("00", lcommon.Blake2b224Size)
+	entry := `[{"txId":"` + suppliedTxID + `","index":0},` +
+		`{"address":"` + addrHex + `","value":{"coins":1}}]`
+	utxos, err := parseAdditionalUtxoSet([]json.RawMessage{json.RawMessage(entry)})
+	require.NoError(t, err)
+	addrBytes, err := utxos[0].Output.Address().Bytes()
+	require.NoError(t, err)
+	assert.Equal(t, addrHex, hex.EncodeToString(addrBytes))
 }

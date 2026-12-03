@@ -48,14 +48,15 @@ type ogmiosValue struct {
 }
 
 // ogmiosTxOut is the output half of an Ogmios v5 additionalUtxoSet entry.
-// Script maps one language key ("plutus:v1", "plutus:v2", "plutus:v3") to
-// the hex script, CBOR-wrapped as a transaction witness carries it.
+// Script maps one language key to the script: "plutus:v1", "plutus:v2" or
+// "plutus:v3" to the hex script, CBOR-wrapped as a transaction witness
+// carries it, or "native" to an Ogmios native script object.
 type ogmiosTxOut struct {
-	Address   string            `json:"address"`
-	Value     ogmiosValue       `json:"value"`
-	DatumHash *string           `json:"datumHash"`
-	Datum     *string           `json:"datum"`
-	Script    map[string]string `json:"script"`
+	Address   string                     `json:"address"`
+	Value     ogmiosValue                `json:"value"`
+	DatumHash *string                    `json:"datumHash"`
+	Datum     *string                    `json:"datum"`
+	Script    map[string]json.RawMessage `json:"script"`
 }
 
 var ogmiosScriptRefTypes = map[string]uint{
@@ -124,7 +125,7 @@ func parseAdditionalUtxo(entry json.RawMessage) (lcommon.Utxo, error) {
 // it back, so the result carries the CBOR the script context is built from,
 // exactly as an output read from the ledger does.
 func (o ogmiosTxOut) toTransactionOutput() (lcommon.TransactionOutput, error) {
-	addr, err := lcommon.NewAddress(o.Address)
+	addr, err := ogmiosAddress(o.Address)
 	if err != nil {
 		return nil, fmt.Errorf("address: %w", err)
 	}
@@ -171,14 +172,41 @@ func (o ogmiosTxOut) toTransactionOutput() (lcommon.TransactionOutput, error) {
 	return babbage.NewBabbageTransactionOutputFromCbor(outputCbor)
 }
 
-func ogmiosScriptRef(script map[string]string) ([]byte, error) {
+// ogmiosAddress parses an Ogmios output address, which may be bech32,
+// base58 (Byron) or base16.
+func ogmiosAddress(text string) (lcommon.Address, error) {
+	addr, err := lcommon.NewAddress(text)
+	if err == nil {
+		return addr, nil
+	}
+	raw, hexErr := hex.DecodeString(text)
+	if hexErr != nil || len(raw) == 0 {
+		return lcommon.Address{}, err
+	}
+	return lcommon.NewAddressFromBytes(raw)
+}
+
+func ogmiosScriptRef(script map[string]json.RawMessage) ([]byte, error) {
 	if len(script) != 1 {
 		return nil, errors.New("script must name exactly one language")
 	}
-	for language, scriptHex := range script {
+	for language, raw := range script {
+		if language == "native" {
+			native, err := ogmiosNativeScript(raw, 0)
+			if err != nil {
+				return nil, fmt.Errorf("native script: %w", err)
+			}
+			return cbor.Encode(
+				[]any{lcommon.ScriptRefTypeNativeScript, native},
+			)
+		}
 		refType, ok := ogmiosScriptRefTypes[language]
 		if !ok {
 			return nil, fmt.Errorf("unsupported script language %q", language)
+		}
+		var scriptHex string
+		if err := json.Unmarshal(raw, &scriptHex); err != nil {
+			return nil, errors.New("script must be hex")
 		}
 		body, err := hex.DecodeString(scriptHex)
 		if err != nil || len(body) == 0 {
@@ -187,6 +215,80 @@ func ogmiosScriptRef(script map[string]string) ([]byte, error) {
 		return cbor.Encode([]any{refType, body})
 	}
 	return nil, errors.New("script must name exactly one language")
+}
+
+// maxNativeScriptDepth bounds the nesting a supplied native script may use,
+// so a request cannot drive the recursion arbitrarily deep.
+const maxNativeScriptDepth = 64
+
+// ogmiosNativeScript converts an Ogmios v5 native script to its ledger CBOR
+// form: a key hash string is a signature, and an object holds exactly one
+// of "all", "any", a decimal m-of-n key, "startsAt" or "expiresAt".
+func ogmiosNativeScript(raw json.RawMessage, depth int) ([]any, error) {
+	if depth > maxNativeScriptDepth {
+		return nil, errors.New("nested too deeply")
+	}
+	var keyHashHex string
+	if err := json.Unmarshal(raw, &keyHashHex); err == nil {
+		keyHash, err := hex.DecodeString(keyHashHex)
+		if err != nil || len(keyHash) != lcommon.Blake2b224Size {
+			return nil, errors.New("signature must be a 28-byte hex key hash")
+		}
+		return []any{0, keyHash}, nil
+	}
+	var clause map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &clause); err != nil || len(clause) != 1 {
+		return nil, errors.New("clause must be a key hash or a one-key object")
+	}
+	for key, value := range clause {
+		switch key {
+		case "all", "any":
+			scripts, err := ogmiosNativeScripts(value, depth)
+			if err != nil {
+				return nil, err
+			}
+			if key == "all" {
+				return []any{1, scripts}, nil
+			}
+			return []any{2, scripts}, nil
+		case "startsAt", "expiresAt":
+			var slot uint64
+			if err := json.Unmarshal(value, &slot); err != nil {
+				return nil, fmt.Errorf("%s must be a slot", key)
+			}
+			if key == "startsAt" {
+				return []any{4, slot}, nil
+			}
+			return []any{5, slot}, nil
+		default:
+			required, err := strconv.ParseUint(key, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("unknown clause %q", key)
+			}
+			scripts, err := ogmiosNativeScripts(value, depth)
+			if err != nil {
+				return nil, err
+			}
+			return []any{3, required, scripts}, nil
+		}
+	}
+	return nil, errors.New("clause must be a key hash or a one-key object")
+}
+
+func ogmiosNativeScripts(raw json.RawMessage, depth int) ([]any, error) {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, errors.New("clause must hold a list of scripts")
+	}
+	scripts := make([]any, 0, len(items))
+	for _, item := range items {
+		script, err := ogmiosNativeScript(item, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		scripts = append(scripts, script)
+	}
+	return scripts, nil
 }
 
 func (v ogmiosValue) toOutputValue() (mary.MaryTransactionOutputValue, error) {
@@ -229,7 +331,13 @@ func (v ogmiosValue) toOutputValue() (mary.MaryTransactionOutputValue, error) {
 				map[cbor.ByteString]lcommon.MultiAssetTypeOutput,
 			)
 		}
-		assets[policyID][cbor.NewByteString(name)] = amount
+		// "P" and "P." name the same asset; taking either would depend on
+		// map order, so a duplicate is refused.
+		assetName := cbor.NewByteString(name)
+		if _, dup := assets[policyID][assetName]; dup {
+			return result, fmt.Errorf("asset %q: named twice", unit)
+		}
+		assets[policyID][assetName] = amount
 	}
 	multiAsset := lcommon.NewMultiAsset(assets)
 	result.Assets = &multiAsset
