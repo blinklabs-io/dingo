@@ -138,14 +138,26 @@ func TestIOBlockFiltersKeepForgeAndObserverDenominatorsDistinct(t *testing.T) {
 	t.Parallel()
 
 	observers := []IOBlockObserver{
-		{ID: "valid", Adopted: true, ChainDeltaKnown: true, ChainDelta: 1},
 		{
-			ID:              "non-unitary",
-			Adopted:         true,
-			ChainDeltaKnown: true,
-			ChainDelta:      2,
+			ID:                  "valid",
+			ObservationComplete: true,
+			Adopted:             true,
+			ChainDeltaKnown:     true,
+			ChainDelta:          1,
 		},
-		{ID: "not-adopted", ChainDeltaKnown: true, ChainDelta: 1},
+		{
+			ID:                  "non-unitary",
+			ObservationComplete: true,
+			Adopted:             true,
+			ChainDeltaKnown:     true,
+			ChainDelta:          2,
+		},
+		{
+			ID:                  "not-adopted",
+			ObservationComplete: true,
+			ChainDeltaKnown:     true,
+			ChainDelta:          1,
+		},
 	}
 	row := IOBlockFilterRow{
 		IOSlotFilterRow:      IOSlotFilterRow{ID: "block", Slot: 1},
@@ -167,13 +179,19 @@ func TestIOBlockFiltersKeepForgeAndObserverDenominatorsDistinct(t *testing.T) {
 	require.Len(t, result.Accepted, 1)
 
 	population := ClassifyIOBlockObservers(observers)
-	require.Len(t, population.Accepted, 2)
-	require.Len(t, population.Excluded, 1)
+	require.Len(t, population.Accepted, 1)
+	require.Len(t, population.Excluded, 2)
 	require.Equal(t, "non-unitary", population.Excluded[0].Observer.ID)
 	require.Equal(
 		t,
 		"observer_chain_delta=2, want 1",
 		population.Excluded[0].Reasons[0],
+	)
+	require.Equal(t, "not-adopted", population.Excluded[1].Observer.ID)
+	require.Contains(
+		t,
+		population.Excluded[1].Reasons,
+		"observer adoption is missing",
 	)
 
 	row.ForgeChainDelta = 2
@@ -187,6 +205,77 @@ func TestIOBlockFiltersKeepForgeAndObserverDenominatorsDistinct(t *testing.T) {
 		t,
 		"forge_chain_delta=2, want 1",
 		result.Excluded[0].Decisions[0].Reason,
+	)
+}
+
+func TestIOMinimumAdoptionsCountsOnlyCompleteAdoptedObservers(t *testing.T) {
+	t.Parallel()
+
+	row := IOBlockFilterRow{
+		IOSlotFilterRow: IOSlotFilterRow{ID: "block"},
+		Observers: []IOBlockObserver{
+			{
+				ID:                  "complete-adopted",
+				ObservationComplete: true,
+				Adopted:             true,
+				ChainDeltaKnown:     true,
+				ChainDelta:          1,
+			},
+			{
+				ID:              "incomplete-adopted",
+				Adopted:         true,
+				ChainDeltaKnown: true,
+				ChainDelta:      1,
+			},
+			{
+				ID:                  "complete-not-adopted",
+				ObservationComplete: true,
+				ChainDeltaKnown:     true,
+				ChainDelta:          1,
+				CriticalErrors: []string{
+					"missing recorded observer adoption",
+				},
+			},
+		},
+	}
+	result, err := ApplyIOBlockFilters(
+		[]IOBlockFilterRow{row},
+		[]IOChainFilter{{Kind: IOFilterMinimumAdoptions, Value: 2}},
+	)
+	require.ErrorIs(t, err, ErrIOEmptyBlockPopulation)
+	require.Equal(
+		t,
+		"adopted_observers=1 is less than 2",
+		result.Excluded[0].Decisions[0].Reason,
+	)
+
+	population := ClassifyIOBlockObservers(row.Observers)
+	require.Len(t, population.Accepted, 1)
+	require.Len(t, population.Excluded, 2)
+	require.Equal(
+		t,
+		"incomplete-adopted",
+		population.Excluded[0].Observer.ID,
+	)
+	require.Contains(
+		t,
+		population.Excluded[0].Reasons,
+		"observer notice/request/fetch is incomplete",
+	)
+	require.Equal(
+		t,
+		"complete-not-adopted",
+		population.Excluded[1].Observer.ID,
+	)
+	require.Contains(
+		t,
+		population.Excluded[1].Reasons,
+		"observer adoption is missing",
+	)
+	require.Contains(
+		t,
+		population.Excluded[1].Reasons,
+		"critical observation errors are present",
 	)
 }
 

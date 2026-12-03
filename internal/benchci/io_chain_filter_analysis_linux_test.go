@@ -94,6 +94,11 @@ func TestReduceIOChainFiltersBindsProfileInputToRecordedPopulations(
 		"observer",
 		result.Observers[0].Population.Excluded[0].Observer.ID,
 	)
+	require.True(
+		t,
+		result.Observers[0].Population.Excluded[0].Observer.
+			ObservationComplete,
+	)
 	require.True(t, result.Observers[0].Population.Excluded[0].Observer.Adopted)
 	require.Contains(
 		t,
@@ -125,6 +130,182 @@ func TestIORecordedBlockRowsUseFirstReferenceAdoptionDelta(t *testing.T) {
 		[]IOChainFilter{{Kind: IOFilterUnitaryChain}},
 	)
 	require.ErrorIs(t, err, ErrIOEmptyBlockPopulation)
+}
+
+func TestIORecordedBlockRowsRetainIncompleteAdoptedObserver(t *testing.T) {
+	t.Parallel()
+
+	recording := ioChainFilterRecording()
+	recording.Nodes[1].NativeDiffusion.Fetches[0].RequestSequence = nil
+	rows, err := ioRecordedBlockRows(&recording, ioProfileGeometry{
+		EpochLength:            10,
+		SecurityParam:          2,
+		ActiveSlotsCoefficient: 0.5,
+		MaxBlockBodySize:       100,
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Observers, 1)
+	require.False(t, rows[0].Observers[0].ObservationComplete)
+	require.True(t, rows[0].Observers[0].Adopted)
+
+	result, err := ApplyIOBlockFilters(
+		rows,
+		[]IOChainFilter{{Kind: IOFilterMinimumAdoptions, Value: 1}},
+	)
+	require.ErrorIs(t, err, ErrIOEmptyBlockPopulation)
+	require.Equal(
+		t,
+		"adopted_observers=0 is less than 1",
+		result.Excluded[0].Decisions[0].Reason,
+	)
+}
+
+func TestIORecordedObserverCountsFetchBeforeRequestWithTimingError(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	recording := ioChainFilterRecording()
+	fetch := &recording.Nodes[1].NativeDiffusion.Fetches[0]
+	fetch.NoticeSequences = []uint64{10}
+	fetch.BodySequence = 20
+	fetch.RequestSequence = ioUint64(30)
+	recording.Nodes[1].NativeBlocks.AppliedBatches[0].
+		Publication.Observation.Sequence = 40
+	rows, err := ioRecordedBlockRows(&recording, ioFilterGeometry())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Observers, 1)
+	observer := rows[0].Observers[0]
+	require.True(t, observer.ObservationComplete)
+	require.True(t, observer.Adopted)
+	require.Contains(
+		t,
+		observer.CriticalErrors,
+		"observer fetch precedes request",
+	)
+
+	filtered, err := ApplyIOBlockFilters(
+		rows,
+		[]IOChainFilter{{Kind: IOFilterMinimumAdoptions, Value: 1}},
+	)
+	require.NoError(t, err)
+	require.Len(t, filtered.Accepted, 1)
+	population := ClassifyIOBlockObservers(rows[0].Observers)
+	require.Empty(t, population.Accepted)
+	require.Len(t, population.Excluded, 1)
+	require.Contains(
+		t,
+		population.Excluded[0].Reasons,
+		"critical observation errors are present",
+	)
+}
+
+func TestIORecordedObserverCountsAdoptionBeforeFetchWithTimingError(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	recording := ioChainFilterRecording()
+	fetch := &recording.Nodes[1].NativeDiffusion.Fetches[0]
+	fetch.NoticeSequences = []uint64{10}
+	fetch.RequestSequence = ioUint64(20)
+	fetch.BodySequence = 40
+	recording.Nodes[1].NativeBlocks.AppliedBatches[0].
+		Publication.Observation.Sequence = 30
+	rows, err := ioRecordedBlockRows(&recording, ioFilterGeometry())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Observers, 1)
+	observer := rows[0].Observers[0]
+	require.True(t, observer.ObservationComplete)
+	require.True(t, observer.Adopted)
+	require.Contains(
+		t,
+		observer.CriticalErrors,
+		"observer adoption precedes fetch",
+	)
+
+	filtered, err := ApplyIOBlockFilters(
+		rows,
+		[]IOChainFilter{{Kind: IOFilterMinimumAdoptions, Value: 1}},
+	)
+	require.NoError(t, err)
+	require.Len(t, filtered.Accepted, 1)
+	population := ClassifyIOBlockObservers(rows[0].Observers)
+	require.Empty(t, population.Accepted)
+	require.Len(t, population.Excluded, 1)
+	require.Contains(
+		t,
+		population.Excluded[0].Reasons,
+		"critical observation errors are present",
+	)
+}
+
+func TestIORecordedObserverCannotRecoverFromRequestBeforeNotice(t *testing.T) {
+	t.Parallel()
+
+	recording := ioChainFilterRecording()
+	first := &recording.Nodes[1].NativeDiffusion.Fetches[0]
+	first.NoticeSequences = []uint64{10}
+	first.RequestSequence = ioUint64(5)
+	first.BodySequence = 30
+	second := *first
+	second.RequestSequence = ioUint64(20)
+	second.BodySequence = 31
+	recording.Nodes[1].NativeDiffusion.Fetches = append(
+		recording.Nodes[1].NativeDiffusion.Fetches,
+		second,
+	)
+	recording.Nodes[1].NativeBlocks.AppliedBatches[0].
+		Publication.Observation.Sequence = 40
+	rows, err := ioRecordedBlockRows(&recording, ioFilterGeometry())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Observers, 1)
+	observer := rows[0].Observers[0]
+	require.False(t, observer.ObservationComplete)
+	require.False(t, observer.Adopted)
+
+	_, err = ApplyIOBlockFilters(
+		rows,
+		[]IOChainFilter{{Kind: IOFilterMinimumAdoptions, Value: 1}},
+	)
+	require.ErrorIs(t, err, ErrIOEmptyBlockPopulation)
+}
+
+func TestIORecordedCompleteObserverRequiresAdoptionForTiming(t *testing.T) {
+	t.Parallel()
+
+	recording := ioChainFilterRecording()
+	recording.Nodes[1].NativeBlocks.AppliedBatches = nil
+	rows, err := ioRecordedBlockRows(&recording, ioFilterGeometry())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Observers, 1)
+	observer := rows[0].Observers[0]
+	require.True(t, observer.ObservationComplete)
+	require.False(t, observer.Adopted)
+	require.Contains(
+		t,
+		observer.CriticalErrors,
+		"missing recorded observer adoption",
+	)
+
+	_, err = ApplyIOBlockFilters(
+		rows,
+		[]IOChainFilter{{Kind: IOFilterMinimumAdoptions, Value: 1}},
+	)
+	require.ErrorIs(t, err, ErrIOEmptyBlockPopulation)
+	population := ClassifyIOBlockObservers(rows[0].Observers)
+	require.Empty(t, population.Accepted)
+	require.Len(t, population.Excluded, 1)
+	require.Contains(
+		t,
+		population.Excluded[0].Reasons,
+		"observer adoption is missing",
+	)
 }
 
 func TestIORecordedBlockForgerUsesReferenceAdoptionChronology(t *testing.T) {
@@ -222,6 +403,128 @@ func TestIORecordedBlockForgerIgnoresUnrelatedReferencePublications(
 			require.Zero(t, delta)
 		})
 	}
+}
+
+func TestIORecordedReferenceObserverRequiresCompletePhases(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	node := ioReferenceObserverNode(hash)
+	observation := ioRecordedReferenceObserver(node, hash)
+	require.True(t, observation.Complete)
+	require.True(t, observation.Adopted)
+
+	node.ReferenceFetchRequests[0].Head = strings.Repeat("cd", 32)
+	observation = ioRecordedReferenceObserver(node, hash)
+	require.False(t, observation.Complete)
+	require.True(t, observation.Adopted)
+
+	node = ioReferenceObserverNode(hash)
+	node.ReferencePublications = nil
+	observation = ioRecordedReferenceObserver(node, hash)
+	require.True(t, observation.Complete)
+	require.False(t, observation.Adopted)
+}
+
+func TestIORecordedReferenceObserverUsesOnlyExactTipAdoption(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	other := strings.Repeat("cd", 32)
+	tests := map[string]func(*ReferencePublication){
+		"selected suffix member": func(publication *ReferencePublication) {
+			publication.Tip.Hash = other
+			publication.Members = []ReferenceSelectedHeader{{
+				Point: ReferencePoint{Hash: hash, Slot: 20},
+			}}
+		},
+		"switched to a fork": func(publication *ReferencePublication) {
+			publication.Fork = true
+			publication.Observation.Namespace =
+				"ChainDB.AddBlockEvent.SwitchedToAFork"
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			node := ioReferenceObserverNode(hash)
+			mutate(&node.ReferencePublications[0])
+			observation := ioRecordedReferenceObserver(node, hash)
+			require.True(t, observation.Complete)
+			require.False(t, observation.Adopted)
+		})
+	}
+}
+
+func TestIORecordedObserverRejectsPreNoticePhases(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	reference := ioReferenceObserverNode(hash)
+	reference.ReferenceFetchRequests[0].Observation.Sequence = 5
+	laterRequest := reference.ReferenceFetchRequests[0]
+	laterRequest.Observation.Sequence = 20
+	reference.ReferenceFetchRequests = append(
+		reference.ReferenceFetchRequests,
+		laterRequest,
+	)
+	reference.ReferenceFetchTimings[0].Observation.Sequence = 30
+	reference.ReferencePublications[0].Observation.Sequence = 40
+	observation := ioRecordedReferenceObserver(reference, hash)
+	require.False(t, observation.Complete)
+	require.False(t, observation.Adopted)
+
+	native := ioNativeObserverNode(hash)
+	*native.NativeDiffusion.Fetches[0].RequestSequence = 5
+	native.NativeDiffusion.Fetches[0].BodySequence = 30
+	laterFetch := native.NativeDiffusion.Fetches[0]
+	laterFetch.RequestSequence = ioUint64(20)
+	laterFetch.BodySequence = 31
+	native.NativeDiffusion.Fetches = append(
+		native.NativeDiffusion.Fetches,
+		laterFetch,
+	)
+	native.NativeBlocks.AppliedBatches[0].Publication.Observation.Sequence = 40
+	observation = ioRecordedNativeObserver(native, hash)
+	require.False(t, observation.Complete)
+	require.False(t, observation.Adopted)
+}
+
+func TestIORecordedReferenceObserverAllowsFetchBeforeRequest(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	node := ioReferenceObserverNode(hash)
+	node.ReferenceFetchTimings[0].Observation.Sequence = 20
+	node.ReferenceFetchRequests[0].Observation.Sequence = 30
+	observation := ioRecordedReferenceObserver(node, hash)
+	require.True(t, observation.Complete)
+	require.True(t, observation.Adopted)
+	require.Contains(
+		t,
+		observation.CriticalErrors,
+		"observer fetch precedes request",
+	)
+}
+
+func TestIORecordedNativeObserverIgnoresNonTipBatchMember(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	node := ioNativeObserverNode(hash)
+	node.NativeBlocks.AppliedBatches[0].Publication.NewTip.Hash =
+		strings.Repeat("cd", 32)
+	node.NativeBlocks.AppliedBatches[0].Members = []NativeBlockStage{{
+		Observation: experiment.NativeObservation{
+			Name:       "block.applied",
+			Source:     node.Name,
+			Sequence:   35,
+			Attributes: map[string]json.RawMessage{"block.hash": json.RawMessage(`"` + hash + `"`)},
+		},
+	}}
+	observation := ioRecordedNativeObserver(node, hash)
+	require.True(t, observation.Complete)
+	require.False(t, observation.Adopted)
 }
 
 func TestIORecordedBlockForgerRejectsInvalidReferenceAdoptions(t *testing.T) {
@@ -413,8 +716,9 @@ func ioChainFilterRecording() ResourceRecording {
 	return ResourceRecording{
 		Nodes: []NodeResources{
 			{
-				Name:     "forger",
-				Eligible: true,
+				Name:           "forger",
+				Eligible:       true,
+				Implementation: "dingo",
 				SlotClocks: []RecordedSlotClock{{
 					Schedule: schedule,
 				}},
@@ -434,14 +738,38 @@ func ioChainFilterRecording() ResourceRecording {
 				},
 			},
 			{
-				Name:     "observer",
-				Eligible: true,
+				Name:           "observer",
+				Eligible:       true,
+				Implementation: "dingo",
 				SlotClocks: []RecordedSlotClock{{
 					Schedule: schedule,
 				}},
 				Forge: &NativeForgeAnalysis{Attempts: []NativeForgeAttempt{{
 					Slot: &slot,
 				}}},
+				NativeDiffusion: &NativeDiffusionAnalysis{
+					Fetches: []NativeFetchLifecycle{{
+						BodySequence:    3,
+						Source:          "observer",
+						Point:           &ReferencePoint{Hash: "block", Slot: 20},
+						RequestSequence: ioUint64(2),
+						NoticeSequences: []uint64{1},
+					}},
+				},
+				NativeBlocks: &NativeBlockAnalysis{
+					AppliedBatches: []NativeAppliedBatch{{
+						Source:     "observer",
+						Generation: 1,
+						Publication: &NativeLedgerView{
+							Observation: experiment.NativeObservation{
+								Source:   "observer",
+								Sequence: 4,
+							},
+							NewTip:             SnapshotPoint{Hash: "block", Slot: 20},
+							SnapshotGeneration: 1,
+						},
+					}},
+				},
 			},
 		},
 		ClusterPublications: []ClusterPublicationPropagation{{
@@ -456,6 +784,19 @@ func ioChainFilterRecording() ResourceRecording {
 			},
 		}},
 	}
+}
+
+func ioFilterGeometry() ioProfileGeometry {
+	return ioProfileGeometry{
+		EpochLength:            10,
+		SecurityParam:          2,
+		ActiveSlotsCoefficient: 0.5,
+		MaxBlockBodySize:       100,
+	}
+}
+
+func ioUint64(value uint64) *uint64 {
+	return new(value)
 }
 
 func ioReferenceChainDeltaRecording(
@@ -518,5 +859,78 @@ func ioReferenceChainPublication(
 			Fields:     fields,
 		},
 		Tip: ReferencePoint{Hash: hash, Slot: 20},
+	}
+}
+
+func ioReferenceObserverNode(hash string) NodeResources {
+	return NodeResources{
+		Name:           "observer",
+		Implementation: "reference",
+		ReferenceHeaderNotices: []ReferenceHeaderNotice{{
+			Observation: ReferenceObservation{
+				Source:     "observer",
+				Generation: 1,
+				Sequence:   10,
+				Namespace:  "ChainSync.Client.DownloadedHeader",
+			},
+			Point: ReferencePoint{Hash: hash, Slot: 20},
+		}},
+		ReferenceFetchRequests: []ReferenceFetchRequest{{
+			Observation: ReferenceObservation{
+				Source:     "observer",
+				Generation: 1,
+				Sequence:   20,
+				Namespace:  "BlockFetch.Client.SendFetchRequest",
+			},
+			Head: hash,
+		}},
+		ReferenceFetchTimings: []ReferenceFetchTiming{{
+			Observation: ReferenceObservation{
+				Source:     "observer",
+				Generation: 1,
+				Sequence:   30,
+				Namespace:  "BlockFetch.Client.CompletedBlockFetch",
+			},
+			Hash: hash,
+		}},
+		ReferencePublications: []ReferencePublication{{
+			Observation: ReferenceObservation{
+				Source:     "observer",
+				Generation: 1,
+				Sequence:   40,
+				Namespace:  "ChainDB.AddBlockEvent.AddedToCurrentChain",
+			},
+			Tip: ReferencePoint{Hash: hash, Slot: 20},
+		}},
+	}
+}
+
+func ioNativeObserverNode(hash string) NodeResources {
+	return NodeResources{
+		Name:           "observer",
+		Implementation: "dingo",
+		NativeDiffusion: &NativeDiffusionAnalysis{
+			Fetches: []NativeFetchLifecycle{{
+				BodySequence:    30,
+				Source:          "observer",
+				Point:           &ReferencePoint{Hash: hash, Slot: 20},
+				RequestSequence: ioUint64(20),
+				NoticeSequences: []uint64{10},
+			}},
+		},
+		NativeBlocks: &NativeBlockAnalysis{
+			AppliedBatches: []NativeAppliedBatch{{
+				Source:     "observer",
+				Generation: 1,
+				Publication: &NativeLedgerView{
+					Observation: experiment.NativeObservation{
+						Source:   "observer",
+						Sequence: 40,
+					},
+					NewTip:             SnapshotPoint{Hash: hash, Slot: 20},
+					SnapshotGeneration: 1,
+				},
+			}},
+		},
 	}
 }

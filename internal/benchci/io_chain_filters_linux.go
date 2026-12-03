@@ -64,15 +64,16 @@ type IOSlotFilterRow struct {
 	HasLeaders   bool   `json:"has_leaders"`
 }
 
-// IOBlockObserver is one observer record already joined to a full block
-// identity. Adopted participates in the minimum-adoption predicate even when
-// the observer is ineligible for timing distributions.
+// IOBlockObserver is one declared observer already joined to a full block
+// identity. ObservationComplete records the notice/request/fetch prerequisite
+// independently from an exact adoption event.
 type IOBlockObserver struct {
-	ID              string   `json:"id"`
-	Adopted         bool     `json:"adopted"`
-	ChainDeltaKnown bool     `json:"chain_delta_known"`
-	ChainDelta      int64    `json:"chain_delta"`
-	CriticalErrors  []string `json:"critical_errors,omitempty"`
+	ID                  string   `json:"id"`
+	ObservationComplete bool     `json:"observation_complete"`
+	Adopted             bool     `json:"adopted"`
+	ChainDeltaKnown     bool     `json:"chain_delta_known"`
+	ChainDelta          int64    `json:"chain_delta"`
+	CriticalErrors      []string `json:"critical_errors,omitempty"`
 }
 
 // IOBlockFilterRow is one block-dependent analysis subject. BodySize and
@@ -432,7 +433,7 @@ func ioBlockDecision(
 	case IOFilterMinimumAdoptions:
 		var adopted uint64
 		for _, observer := range row.Observers {
-			if observer.Adopted {
+			if observer.ObservationComplete && observer.Adopted {
 				adopted++
 			}
 		}
@@ -540,13 +541,28 @@ func ApplyIOBlockFilters(
 
 // ClassifyIOBlockObservers forms the observer timing population independently
 // of the block predicate population. It requires a unit chain delta and no
-// critical errors, while minimum-adoption filtering counts all adopted rows.
+// critical errors. Incomplete declared observers remain in the excluded
+// denominator and cannot enter this timing population.
 func ClassifyIOBlockObservers(
 	observers []IOBlockObserver,
 ) IOObserverPopulation {
 	var result IOObserverPopulation
 	for _, observer := range observers {
 		decision := IOObserverDecision{Observer: observer, Accepted: true}
+		if !observer.ObservationComplete {
+			decision.Accepted = false
+			decision.Reasons = append(
+				decision.Reasons,
+				"observer notice/request/fetch is incomplete",
+			)
+		}
+		if observer.ObservationComplete && !observer.Adopted {
+			decision.Accepted = false
+			decision.Reasons = append(
+				decision.Reasons,
+				"observer adoption is missing",
+			)
+		}
 		if len(observer.CriticalErrors) > 0 {
 			decision.Accepted = false
 			decision.Reasons = append(

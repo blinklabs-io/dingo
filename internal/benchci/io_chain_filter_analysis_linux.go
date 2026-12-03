@@ -548,14 +548,25 @@ func ioRecordedBlockRows(
 			if observer == forger {
 				continue
 			}
+			observation := ioRecordedObserver(
+				recording.Nodes,
+				observer,
+				publication.Hash,
+			)
 			entry := IOBlockObserver{
-				ID:      observer,
-				Adopted: ioRecordedAdopted(publication, observer),
+				ID:                  observer,
+				ObservationComplete: observation.Complete,
+				Adopted:             observation.Adopted,
+				CriticalErrors:      observation.CriticalErrors,
 			}
-			if !entry.Adopted {
-				entry.CriticalErrors = []string{
-					"no recorded applied-publication witness",
-				}
+			if !entry.ObservationComplete {
+				entry.CriticalErrors = append(entry.CriticalErrors,
+					"incomplete recorded notice/request/fetch observation",
+				)
+			} else if !entry.Adopted {
+				entry.CriticalErrors = append(entry.CriticalErrors,
+					"missing recorded observer adoption",
+				)
 			}
 			row.Observers = append(row.Observers, entry)
 		}
@@ -782,14 +793,256 @@ func decodeIOReferenceChainDelta(raw json.RawMessage) (int64, error) {
 	return delta, nil
 }
 
-func ioRecordedAdopted(
-	publication ClusterPublicationPropagation,
-	node string,
-) bool {
-	for _, evidence := range publication.Evidence {
-		if evidence.Node == node {
-			return true
+type ioObserverEventKind uint8
+
+const (
+	ioObserverRequest ioObserverEventKind = iota + 1
+	ioObserverFetch
+	ioObserverAdoption
+	// Sort notice after every other kind so two different phases with the same
+	// sequence cannot make that phase appear to follow the notice.
+	ioObserverNotice
+)
+
+type ioObserverEvent struct {
+	source     string
+	generation uint64
+	sequence   uint64
+	kind       ioObserverEventKind
+}
+
+type ioRecordedObserverResult struct {
+	Complete       bool
+	Adopted        bool
+	CriticalErrors []string
+}
+
+func ioRecordedObserver(
+	nodes []NodeResources,
+	name string,
+	hash string,
+) ioRecordedObserverResult {
+	for _, node := range nodes {
+		if node.Name != name {
+			continue
+		}
+		if node.Implementation == "reference" {
+			return ioRecordedReferenceObserver(node, hash)
+		}
+		return ioRecordedNativeObserver(node, hash)
+	}
+	return ioRecordedObserverResult{}
+}
+
+func ioRecordedReferenceObserver(
+	node NodeResources,
+	hash string,
+) ioRecordedObserverResult {
+	events := []ioObserverEvent{}
+	add := func(o ReferenceObservation, kind ioObserverEventKind) {
+		if o.Source == node.Name && o.Generation != 0 && o.Sequence != 0 {
+			events = append(events, ioObserverEvent{
+				source:     o.Source,
+				generation: o.Generation,
+				sequence:   o.Sequence,
+				kind:       kind,
+			})
 		}
 	}
-	return false
+	for _, notice := range node.ReferenceHeaderNotices {
+		o := notice.Observation
+		if notice.Point.Hash == hash && o.Source == node.Name &&
+			o.Generation != 0 && o.Sequence != 0 &&
+			o.Namespace == "ChainSync.Client.DownloadedHeader" {
+			add(o, ioObserverNotice)
+		}
+	}
+	for _, request := range node.ReferenceFetchRequests {
+		o := request.Observation
+		if request.Head == hash &&
+			o.Namespace == "BlockFetch.Client.SendFetchRequest" {
+			add(o, ioObserverRequest)
+		}
+	}
+	for _, fetch := range node.ReferenceFetchTimings {
+		o := fetch.Observation
+		if fetch.Hash == hash &&
+			o.Namespace == "BlockFetch.Client.CompletedBlockFetch" {
+			add(o, ioObserverFetch)
+		}
+	}
+	for _, receipt := range node.ReferenceFetchReceipts {
+		o := receipt.Observation
+		var fetched string
+		if raw, ok := o.Fields["block"]; !ok ||
+			json.Unmarshal(raw, &fetched) != nil {
+			continue
+		}
+		if fetched == hash &&
+			o.Namespace == "BlockFetch.Client.CompletedBlockFetch" {
+			add(o, ioObserverFetch)
+		}
+	}
+	for _, publication := range node.ReferencePublications {
+		o := publication.Observation
+		if !publication.Fork && publication.Tip.Hash == hash &&
+			o.Namespace == "ChainDB.AddBlockEvent.AddedToCurrentChain" {
+			add(o, ioObserverAdoption)
+		}
+	}
+	return replayIOObserverEvents(events)
+}
+
+func ioRecordedNativeObserver(
+	node NodeResources,
+	hash string,
+) ioRecordedObserverResult {
+	events := []ioObserverEvent{}
+	add := func(sequence uint64, kind ioObserverEventKind) {
+		if sequence != 0 {
+			events = append(events, ioObserverEvent{
+				source:   node.Name,
+				sequence: sequence,
+				kind:     kind,
+			})
+		}
+	}
+	if node.NativeDiffusion != nil {
+		for _, notice := range node.NativeDiffusion.Notices {
+			if notice.Hash == hash && notice.Observation.Source == node.Name &&
+				notice.Observation.Sequence != 0 {
+				add(notice.Observation.Sequence, ioObserverNotice)
+			}
+		}
+		for _, fetch := range node.NativeDiffusion.Fetches {
+			if fetch.Point == nil || fetch.Point.Hash != hash ||
+				fetch.Source != node.Name || fetch.BodySequence == 0 {
+				continue
+			}
+			for _, sequence := range fetch.NoticeSequences {
+				add(sequence, ioObserverNotice)
+			}
+			if fetch.RequestSequence != nil {
+				add(*fetch.RequestSequence, ioObserverRequest)
+			}
+			add(fetch.BodySequence, ioObserverFetch)
+		}
+	}
+	if node.NativeBlocks != nil {
+		for _, batch := range node.NativeBlocks.AppliedBatches {
+			publication := batch.Publication
+			if publication == nil || batch.Source != node.Name ||
+				batch.Generation == 0 ||
+				publication.Observation.Source != node.Name ||
+				publication.Observation.Sequence == 0 ||
+				publication.SnapshotGeneration != batch.Generation ||
+				publication.NewTip.Hash != hash {
+				continue
+			}
+			add(publication.Observation.Sequence, ioObserverAdoption)
+		}
+	}
+	return replayIOObserverEvents(events)
+}
+
+func replayIOObserverEvents(
+	events []ioObserverEvent,
+) ioRecordedObserverResult {
+	slices.SortFunc(events, func(a, b ioObserverEvent) int {
+		if a.source != b.source {
+			return strings.Compare(a.source, b.source)
+		}
+		if a.generation < b.generation {
+			return -1
+		}
+		if a.generation > b.generation {
+			return 1
+		}
+		if a.sequence < b.sequence {
+			return -1
+		}
+		if a.sequence > b.sequence {
+			return 1
+		}
+		return int(a.kind) - int(b.kind)
+	})
+	var result ioRecordedObserverResult
+	var completeAdopted, incompleteAdopted bool
+	for begin := 0; begin < len(events); {
+		end := begin + 1
+		for end < len(events) &&
+			events[end].source == events[begin].source &&
+			events[end].generation == events[begin].generation {
+			end++
+		}
+		generation := replayIOObserverGeneration(events[begin:end])
+		if generation.Complete {
+			result.Complete = true
+			result.CriticalErrors = append(
+				result.CriticalErrors,
+				generation.CriticalErrors...,
+			)
+			if generation.Adopted {
+				completeAdopted = true
+			}
+		} else if generation.Adopted {
+			incompleteAdopted = true
+		}
+		begin = end
+	}
+	result.Adopted = completeAdopted || !result.Complete && incompleteAdopted
+	return result
+}
+
+func replayIOObserverGeneration(
+	events []ioObserverEvent,
+) ioRecordedObserverResult {
+	var result ioRecordedObserverResult
+	var noticed bool
+	var requestSequence, fetchSequence, adoptionSequence uint64
+	var previous *ioObserverEvent
+	for i := range events {
+		event := events[i]
+		if previous != nil && *previous == event {
+			continue
+		}
+		previous = &events[i]
+		if !noticed {
+			if event.kind != ioObserverNotice {
+				return ioRecordedObserverResult{}
+			}
+			noticed = true
+			continue
+		}
+		switch event.kind {
+		case ioObserverNotice:
+		case ioObserverRequest:
+			if requestSequence == 0 {
+				requestSequence = event.sequence
+			}
+		case ioObserverFetch:
+			if fetchSequence == 0 {
+				fetchSequence = event.sequence
+			}
+		case ioObserverAdoption:
+			result.Adopted = true
+			if adoptionSequence == 0 {
+				adoptionSequence = event.sequence
+			}
+		}
+	}
+	result.Complete = requestSequence != 0 && fetchSequence != 0
+	if result.Complete && fetchSequence < requestSequence {
+		result.CriticalErrors = append(
+			result.CriticalErrors,
+			"observer fetch precedes request",
+		)
+	}
+	if result.Complete && result.Adopted && adoptionSequence < fetchSequence {
+		result.CriticalErrors = append(
+			result.CriticalErrors,
+			"observer adoption precedes fetch",
+		)
+	}
+	return result
 }
