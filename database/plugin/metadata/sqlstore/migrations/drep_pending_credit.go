@@ -86,5 +86,5 @@ JOIN account a
  AND a.staking_key = o.staking_key
 WHERE %so.spendable AND NOT o.guarded AND NOT o.folded AND %s
 GROUP BY o.epoch, a.drep_type, %s`,
-		d.key(), d.castType, where, d.eligible("a"), d.key())
+		d.key(), d.castType, where, d.eligible(), d.key())
 }

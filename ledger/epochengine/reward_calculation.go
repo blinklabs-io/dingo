@@ -767,7 +767,7 @@ func (e *Engine) CalculateStakeRewardApplication(
 	authoritative bool,
 ) (*StakeRewardApplication, bool, error) {
 	guards := e.host.RewardInputGuards()
-	rewardInputGeneration := guards.generation()
+	rewardInputGeneration := guards.version().Generation
 	epochs, ok := StakeRewardEpochsForApplication(newEpoch)
 	if !ok {
 		return nil, false, nil

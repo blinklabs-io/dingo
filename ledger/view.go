@@ -470,7 +470,7 @@ func (lv *LedgerView) mirRewardsAdditive() (bool, error) {
 		return lcommon.MirTransferAllowed(versioned.ProtocolMajorVersion()), nil
 	}
 	if lv.ls != nil {
-		if epoch, err := lv.ls.epochForSlot(lv.epochStartSlot); err == nil {
+		if epoch, err := lv.epochForSlot(lv.epochStartSlot); err == nil {
 			return epoch.EraId >= alonzo.EraIdAlonzo, nil
 		}
 	}
@@ -1105,6 +1105,28 @@ func poolRegistrationCertificate(
 	return &cert, nil
 }
 
+// consensusSnapshot is the consensus view this view's transaction validates
+// against: the one registered for a rollback-only validation transaction, so
+// a fork candidate that crosses an epoch boundary is never checked against
+// the incumbent chain's epoch cache, and the live one otherwise.
+func (lv *LedgerView) consensusSnapshot() *consensusSnapshot {
+	if snapshot := lv.ls.validationConsensus(lv.txn); snapshot != nil {
+		return snapshot
+	}
+	return lv.ls.loadConsensusSnapshot()
+}
+
+// epochForSlot resolves slot against the epoch cache of consensusSnapshot.
+func (lv *LedgerView) epochForSlot(slot uint64) (models.Epoch, error) {
+	snapshot := lv.consensusSnapshot()
+	if snapshot == nil {
+		return models.Epoch{}, errors.New(
+			"epoch cache snapshot not yet published",
+		)
+	}
+	return epochForSlotInCache(snapshot.epochCache, slot)
+}
+
 // EpochForSlot returns the epoch containing the given slot, satisfying
 // gouroboros' optional common.EpochState capability.
 //
@@ -1116,7 +1138,7 @@ func poolRegistrationCertificate(
 // the retirement-epoch bound on pool retirement certificates is
 // skipped for the same reason.
 func (lv *LedgerView) EpochForSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	epoch, err := lv.epochForSlot(slot)
 	if err != nil {
 		return 0, err
 	}
@@ -1213,7 +1235,7 @@ var _ lcommon.StabilityWindowState = (*LedgerView)(nil)
 // NextEpochFirstSlot returns the first slot of the epoch after the one that
 // contains slot, from the epoch cache, which holds Byron epochs too.
 func (lv *LedgerView) NextEpochFirstSlot(slot uint64) (uint64, error) {
-	epoch, err := lv.ls.epochForSlot(slot)
+	epoch, err := lv.epochForSlot(slot)
 	if err != nil {
 		return 0, fmt.Errorf("epoch for slot %d: %w", slot, err)
 	}
@@ -2042,7 +2064,7 @@ func (lv *LedgerView) committeeSnapshot() (
 	if lv.committeeStatePinned {
 		return lv.committeeEpoch, lv.committeePParams
 	}
-	state := lv.ls.loadConsensusSnapshot()
+	state := lv.consensusSnapshot()
 	return state.currentEpoch.EpochId, state.currentPParams
 }
 
@@ -2558,7 +2580,7 @@ func (lv *LedgerView) drepRegistrationDeposit(
 // that rule can read, and a future era gains it by implementing the accessor
 // rather than by being added to a list here.
 func (lv *LedgerView) currentDRepDeposit() (uint64, bool) {
-	snapshot := lv.ls.loadConsensusSnapshot()
+	snapshot := lv.consensusSnapshot()
 	if snapshot == nil || snapshot.currentPParams == nil ||
 		snapshot.currentEra.CertDepositFunc == nil {
 		return 0, false

@@ -347,8 +347,8 @@ JOIN utxo
 // certificate history at the slot being evaluated -- a registration or
 // de-registration anywhere can change which credential an existing pointer
 // output belongs to -- and reward_live_stake is an incrementally maintained
-// aggregate keyed on (credential_tag, staking_key) with its own consistency
-// verifier (RewardLiveStakeNeedsBackfill) that has no notion of "as of slot".
+// aggregate keyed on (credential_tag, staking_key) that has no notion of
+// "as of slot".
 // Rather than teach that aggregate to react to registration/de-registration/
 // era-translation events out of band, this recomputes the same
 // activeDelegationSQL/pointerResolutionSQL join the historical fallback

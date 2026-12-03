@@ -2117,16 +2117,22 @@ type RewardSeedFailureSlotReader interface {
 // the previous capture instead of from every credential. A LedgerDB that does
 // not implement it is captured by reading every credential.
 type RewardStakeCapture interface {
-	// BeginRewardStakeCapture starts the capture of epoch. It returns nil
-	// when the capture must read every credential.
+	// BeginRewardStakeCapture starts the capture of epoch under the CIP-0163
+	// gate expiryEpoch (zero for off). It returns nil when the capture must
+	// read every credential. A base's pool totals leave out the delegators
+	// the gate does, and its dirty credentials include those whose expiration
+	// lies between the base capture's gate and this one.
 	BeginRewardStakeCapture(
 		epoch uint64,
+		expiryEpoch uint64,
 		txn Txn,
 	) (*models.RewardStakeCaptureBase, error)
 	// GetLiveStakeInputsForCredentials returns the live stake input of each
-	// of refs that is registered and delegated.
+	// of refs that is registered and delegated and that the CIP-0163 gate
+	// expiryEpoch (zero for off) counts.
 	GetLiveStakeInputsForCredentials(
 		refs []models.StakeCredentialRef,
+		expiryEpoch uint64,
 		txn Txn,
 	) ([]*models.RewardStakeInput, error)
 	// GetLivePoolDelegators returns the registered credentials whose live row

@@ -39,11 +39,11 @@ import (
 
 var backfillBackendSeq atomic.Uint64
 
-// TestBackfillAnchorOnPostgresAndMySQL runs the backfill anchor tests against
+// TestIndexBlocksOnPostgresAndMySQL runs the indexer tests against
 // the two non-default metadata backends, each test in its own schema or
 // database, reading the same DINGO_POSTGRES_DSN / DINGO_MYSQL_DSN variables
 // as the sqlstore integration tests.
-func TestBackfillAnchorOnPostgresAndMySQL(t *testing.T) {
+func TestIndexBlocksOnPostgresAndMySQL(t *testing.T) {
 	backends := []struct {
 		name  string
 		newDB func(*testing.T) *database.Database
@@ -59,14 +59,8 @@ func TestBackfillAnchorOnPostgresAndMySQL(t *testing.T) {
 			"ReplaysRegistrationBeforeHistoricalWithdrawal",
 			testBackfillReplaysRegistrationBeforeHistoricalWithdrawal,
 		},
-		{"ResumeStopsAtRecordedMithrilAnchor", testRun_ResumeStopsAtRecordedMithrilAnchor},
-		{
-			"RestoresSnapshotAccountDelegationAtAnchor",
-			testRun_RestoresSnapshotAccountDelegationAtAnchor,
-		},
-		{"KeepsImportedProtocolParameters", testRun_KeepsImportedProtocolParameters},
-		{"EnactsPendingUpdateBeforeHardFork", testRunEnactsPendingUpdateBeforeHardFork},
-		{"RederivesPParamsBelowTheAnchor", testRunRederivesPParamsBelowTheAnchor},
+		{"KeepsStoredProtocolParameters", testIndexBlocksKeepsStoredProtocolParameters},
+		{"EnactsPendingUpdateBeforeHardFork", testIndexBlocksEnactsPendingUpdateBeforeHardFork},
 	}
 	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
