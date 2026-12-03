@@ -553,9 +553,7 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		SlotLeader: blockIssuer(
 			decodedBlock.IssuerVkey(),
 		),
-		PreviousBlock: blockHashString(
-			block.PrevHash,
-		),
+		PreviousBlock: a.previousBlockHash(block.PrevHash),
 		Confirmations: confirmations,
 		Output:        output,
 		Fees:          fees,
@@ -564,6 +562,27 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		OPCertCounter: opCertCounter,
 		NextBlock:     nextBlock,
 	}, nil
+}
+
+// previousBlockHash returns the previous_block of a block whose header names
+// prevHash. The chain's first block names no predecessor, but db-sync records
+// the genesis distribution as a pseudo-block keyed by the Byron genesis hash
+// and links the first block to it, so that hash stands in.
+func (a *NodeAdapter) previousBlockHash(prevHash []byte) string {
+	if hash := blockHashString(prevHash); hash != "" {
+		return hash
+	}
+	return a.byronGenesisHash()
+}
+
+// byronGenesisHash returns the configured Byron genesis hash, or "" when no
+// Byron genesis is loaded.
+func (a *NodeAdapter) byronGenesisHash() string {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesis() == nil {
+		return ""
+	}
+	return cfg.ByronGenesisHash
 }
 
 // blockOutputAndFees aggregates the total lovelace output and fees across all
