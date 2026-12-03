@@ -970,3 +970,50 @@ func TestNodeAdapterAddressTotalStopsOnCancelledContext(t *testing.T) {
 	_, err := adapter.AddressTotal(cancelled, addr.String())
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+// A bare payment credential filtered by an asset or by lovelace lists the
+// matching outputs of every address form carrying it, each under its own
+// address, and pages them.
+func TestNodeAdapterAddressAssetUTXOsByPaymentCredential(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	enterprise, payment, _ := testKeyAddress(t, 0x71, 0)
+	base, _, _ := testKeyAddress(t, 0x71, 0x72)
+	other, _, _ := testKeyAddress(t, 0x73, 0)
+	policy := bytes.Repeat([]byte{0x74}, lcommon.AddressHashSize)
+	token := []models.Asset{{PolicyId: policy, Name: []byte("t"), Amount: 5}}
+	seedAddressOutput(t, raw, db, enterprise, fill32(0x81), 1, 1_000_000, token, nil)
+	seedAddressOutput(t, raw, db, base, fill32(0x82), 2, 2_000_000, token, nil)
+	seedAddressOutput(t, raw, db, base, fill32(0x83), 3, 3_000_000, nil, nil)
+	seedAddressOutput(t, raw, db, other, fill32(0x84), 4, 4_000_000, token, nil)
+	cred := paymentCredBech32(t, payment)
+	ctx := context.Background()
+
+	first, total, err := adapter.AddressAssetUTXOs(
+		ctx, cred, hex.EncodeToString(policy), []byte("t"),
+		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total, "both forms hold the asset; the other credential does not count")
+	require.Len(t, first, 1)
+	second, _, err := adapter.AddressAssetUTXOs(
+		ctx, cred, hex.EncodeToString(policy), []byte("t"),
+		PaginationParams{Count: 1, Page: 2, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Len(t, second, 1)
+	require.ElementsMatch(t,
+		[]string{enterprise.String(), base.String()},
+		[]string{first[0].Address, second[0].Address},
+	)
+
+	lovelace, total, err := adapter.AddressAssetUTXOs(
+		ctx, cred, lovelaceUnit, nil,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, total, "only the base address's output holds no asset")
+	require.Len(t, lovelace, 1)
+	require.Equal(t, base.String(), lovelace[0].Address)
+	require.Equal(t, "3000000", lovelace[0].Amount[0].Quantity)
+}
