@@ -676,3 +676,73 @@ func TestNodeAdapterPoolHistoryRefusesUnreadySummary(t *testing.T) {
 	_, _, err = fx.adapter.PoolHistory(context.Background(), poolID, asc)
 	assert.ErrorIs(t, err, ErrHistoryNotRetained, "a missing summary is not a zero total")
 }
+
+// /pools/extended pages in pool_list order, the order of each pool's first
+// registration, not in pool key order. The two preview pools are the first
+// entries of Blockfrost's /pools/extended?count=5&page=3: 7e2af0cc registered
+// before 73af1b47, so it comes first although its key sorts after.
+func TestNodeAdapterPoolsExtendedFollowsPoolListOrder(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
+		&conway.ConwayProtocolParameters{NOpt: 500},
+	)
+	var ids []string
+	for i, keyHex := range []string{
+		"7e2af0cc428e5efb73327d0c9c41415db36b9215383c0c5652c40902",
+		"73af1b47ed1724d620dffa5df9cec625f3d4dbb807f899b023f7a740",
+	} {
+		poolKeyHash, err := hex.DecodeString(keyHex)
+		require.NoError(t, err)
+		pool := &models.Pool{
+			PoolKeyHash:   poolKeyHash,
+			VrfKeyHash:    bytes32of(32, 0x77),
+			RewardAccount: bytes32of(28, 0x66),
+		}
+		require.NoError(t, fx.adapter.db().Metadata().ImportPool(
+			pool,
+			&models.PoolRegistration{
+				PoolKeyHash:   poolKeyHash,
+				VrfKeyHash:    pool.VrfKeyHash,
+				RewardAccount: pool.RewardAccount,
+				AddedSlot:     uint64(10 + 10*i),
+			},
+			nil,
+		))
+		id, err := poolIDString(poolKeyHash)
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	require.Equal(
+		t,
+		"pool10c40pnzz3e00kuej05xfcs2ptkekhys48q7qc4jjcsysypj46qv",
+		ids[0],
+	)
+
+	extendedIDs := func(params PaginationParams) []string {
+		t.Helper()
+		pools, total, err := fx.adapter.PoolsExtended(ctx, params)
+		require.NoError(t, err)
+		require.Equal(t, len(ids), total)
+		ret := make([]string, 0, len(pools))
+		for _, pool := range pools {
+			ret = append(ret, pool.PoolID)
+		}
+		return ret
+	}
+	listed, _, err := fx.adapter.PoolsList(
+		ctx, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Equal(t, ids, listed)
+	require.Equal(t, ids, extendedIDs(PaginationParams{Count: 100, Page: 1}))
+	require.Equal(t, ids[1:], extendedIDs(PaginationParams{Count: 1, Page: 2}))
+	require.Equal(
+		t,
+		[]string{ids[1], ids[0]},
+		extendedIDs(PaginationParams{
+			Count: 100, Page: 1, Order: PaginationOrderDesc,
+		}),
+	)
+}

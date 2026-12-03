@@ -10260,6 +10260,10 @@ them while the IndexerDB is behind the ledger. `GetActivePoolKeyHashesPage`, `Ge
 `GetDrepsPage` apply their ordering and filters before returning rows and
 inherit cancellation from the request-backed read transaction. The pool pages
 count first and short-circuit offsets beyond the matching total.
+`GetActivePoolKeyHashesPage` orders by pool key, so neither `/pools` nor
+`/pools/extended` reads it: Blockfrost serves both in first-registration
+order, and both page in memory through the tip-cached
+`GetActivePoolKeyHashesOrdered` list.
 `GetDrepsPage` instead returns the matching total from the page statement
 (`COUNT(*) OVER ()`), so a non-empty page aggregates the delegation tables
 once; only an empty page past offset 0 issues a separate count. Every DRep
