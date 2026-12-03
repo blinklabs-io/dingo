@@ -17,6 +17,7 @@
 package benchci
 
 import (
+	"os"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
@@ -41,6 +42,46 @@ func TestEncodeIOClusterAnalysisReportRoundTripsLocliCDFs(t *testing.T) {
 	require.NoError(t, err)
 	comparison := CompareIOAnalysisReports(reference, roundTrip)
 	require.Truef(t, comparison.Compatible, "%+v", comparison.Differences)
+}
+
+func TestEncodeIOClusterAnalysisReportPreservesDomainIntervals(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("testdata/locli-clusterperf-domain-counts.json")
+	require.NoError(t, err)
+	reference, err := DecodeIOAnalysisReport(raw)
+	require.NoError(t, err)
+
+	encoded, err := EncodeIOClusterAnalysisReport(reference)
+	require.NoError(t, err)
+	require.JSONEq(t, string(raw), string(encoded))
+	require.Contains(t, string(encoded), `"ddRaw":[{`)
+	require.Contains(t, string(encoded), `"ddFiltered":[{`)
+
+	roundTrip, err := DecodeIOAnalysisReport(encoded)
+	require.NoError(t, err)
+	comparison := CompareIOAnalysisReports(reference, roundTrip)
+	require.Truef(t, comparison.Compatible, "%+v", comparison.Differences)
+}
+
+func TestEncodeIOClusterAnalysisReportRejectsIncompleteDomainInterval(
+	t *testing.T,
+) {
+	t.Parallel()
+	raw, err := os.ReadFile("testdata/locli-clusterperf-domain-counts.json")
+	require.NoError(t, err)
+	reference, err := DecodeIOAnalysisReport(raw)
+	require.NoError(t, err)
+
+	for _, metric := range reference.Metrics {
+		if metric.Path != "/mpDomainCDFSlots/ddRaw/0" {
+			continue
+		}
+		reference.Metrics = []IOReportMetric{metric}
+		_, err = EncodeIOClusterAnalysisReport(reference)
+		require.ErrorContains(t, err, "interval ddRaw is incomplete")
+		return
+	}
+	t.Fatal("raw slot-domain start fixture is missing")
 }
 
 func TestDecodeIOReportPointerEscapesObjectMembers(t *testing.T) {

@@ -40,14 +40,23 @@ func ioProjectionTestReference(
 	)
 	require.NoError(t, err)
 	require.Len(t, template.Metrics, 1)
+	scalarTemplate, err := DecodeIOAnalysisReport(
+		[]byte(`{"cdfMetric":` + ioScalarCDFFixture + `}`),
+	)
+	require.NoError(t, err)
+	require.Len(t, scalarTemplate.Metrics, 1)
 	report := IOAnalysisReport{
 		SourceRevision: experiment.IOProfileSourceRevision,
 	}
 	seen := make(map[string]bool)
 	for _, field := range IOClusterReportManifest() {
+		cdf := template.Metrics[0].CDF
+		if strings.HasPrefix(field.Path, "/mpDomainCDFSlots/") {
+			cdf = scalarTemplate.Metrics[0].CDF
+		}
 		report.Metrics = append(report.Metrics, IOReportMetric{
 			Path: field.Path,
-			CDF:  template.Metrics[0].CDF,
+			CDF:  cdf,
 		})
 		seen[field.Path] = true
 	}
@@ -174,6 +183,12 @@ func TestIOClusterReportManifestPinsEveryClusterPerfCDFPath(t *testing.T) {
 		"/cdfTxsProcessed",
 		"/cdfTxsRejectRatio",
 		"/cdfTxsRejected",
+		"/mpDomainCDFSlots/ddFiltered/0",
+		"/mpDomainCDFSlots/ddFiltered/1",
+		"/mpDomainCDFSlots/ddFilteredCount",
+		"/mpDomainCDFSlots/ddRaw/0",
+		"/mpDomainCDFSlots/ddRaw/1",
+		"/mpDomainCDFSlots/ddRawCount",
 		"/mpResourceCDFs/Alloc",
 		"/mpResourceCDFs/CentiBlkIO",
 		"/mpResourceCDFs/CentiCpu",
@@ -216,6 +231,186 @@ func TestIOClusterReportManifestPinsEveryClusterPerfCDFPath(t *testing.T) {
 	require.True(t, seen["/mpResourceCDFs/CentiMut"])
 }
 
+func TestPinnedDomainCDFsMatchAcceptedSlotEndpoints(t *testing.T) {
+	t.Parallel()
+	// This object is extracted from the pinned stock ClusterPerf fixture. Its
+	// six scalar CDFs are derived from six hosts whose accepted slot domains are
+	// all [0, 1842], with both counts equal to last minus first.
+	require.Equal(
+		t,
+		"a50e4069858cdd53c5dee0d56e3c443943c0390d",
+		experiment.IOProfileSourceRevision,
+	)
+	raw, err := os.ReadFile("testdata/locli-clusterperf-domain-counts.json")
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		"fba311bb2fd89d44d175b13b04c308f8d9c0b2a577a9694c59bee8108c688249",
+		fmt.Sprintf("%x", sha256.Sum256(raw)),
+	)
+	domain, err := DecodeIOAnalysisReport(raw)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		"/mpDomainCDFSlots/ddFiltered/0",
+		"/mpDomainCDFSlots/ddFiltered/1",
+		"/mpDomainCDFSlots/ddFilteredCount",
+		"/mpDomainCDFSlots/ddRaw/0",
+		"/mpDomainCDFSlots/ddRaw/1",
+		"/mpDomainCDFSlots/ddRawCount",
+	}, func() []string {
+		paths := make([]string, 0, len(domain.Metrics))
+		for _, metric := range domain.Metrics {
+			paths = append(paths, metric.Path)
+		}
+		return paths
+	}())
+
+	reference := ioProjectionTestReference(t)
+	for _, metric := range domain.Metrics {
+		for i := range reference.Metrics {
+			if reference.Metrics[i].Path == metric.Path {
+				reference.Metrics[i] = metric
+			}
+		}
+	}
+	nodes := make([]IOReportProjectionNode, 6)
+	for index := range nodes {
+		nodes[index] = ioProjectionTestNode(
+			fmt.Sprintf("node-%d", index),
+			[]uint64{0, 0},
+			[]string{"1", "1"},
+			4,
+		)
+		nodes[index].SlotCadence.Slots[0].Slot = 0
+		nodes[index].SlotCadence.Slots[1].Slot = 1842
+	}
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		nodes,
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		"1842",
+		ioProjectionMetricForTest(
+			t,
+			projected.Report,
+			"/mpDomainCDFSlots/ddRawCount",
+		).Median,
+		"slot-domain width must be last minus first, not accepted slot count",
+	)
+	projectedDomain := IOAnalysisReport{
+		SourceRevision: experiment.IOProfileSourceRevision,
+	}
+	for _, expected := range domain.Metrics {
+		path := expected.Path
+		field := ioProjectionFieldForTest(t, projected, path)
+		require.True(t, field.Available, path)
+		projectedDomain.Metrics = append(
+			projectedDomain.Metrics,
+			IOReportMetric{
+				Path: path,
+				CDF: ioProjectionMetricForTest(
+					t,
+					projected.Report,
+					path,
+				),
+			},
+		)
+	}
+	comparison := CompareIOAnalysisReports(domain, projectedDomain)
+	require.Truef(t, comparison.Compatible, "%+v", comparison.Differences)
+}
+
+func TestProjectIOClusterAnalysisReportRejectsInvalidSlotDomains(t *testing.T) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	maxInt64 := uint64(^uint64(0) >> 1)
+	tests := map[string]struct {
+		slots []uint64
+		want  string
+	}{
+		"duplicate":  {[]uint64{1, 1}, "not strictly increasing"},
+		"decreasing": {[]uint64{2, 1}, "not strictly increasing"},
+		"width overflow": {
+			[]uint64{0, maxInt64 + 1},
+			"overflows pinned locli Int",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			node := ioProjectionTestNode(
+				"dingo",
+				make([]uint64, len(test.slots)),
+				make([]string, len(test.slots)),
+				4,
+			)
+			for index, slot := range test.slots {
+				node.SlotCadence.Slots[index].Slot = slot
+			}
+			_, err := ProjectIOClusterAnalysisReport(
+				reference,
+				[]IOReportProjectionNode{node},
+			)
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+}
+
+func TestProjectIOClusterAnalysisReportHandlesSlotDomainBoundaries(t *testing.T) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	maxInt64 := uint64(^uint64(0) >> 1)
+	maxUint64 := ^uint64(0)
+	nodes := []IOReportProjectionNode{
+		ioProjectionTestNode(
+			"max-width",
+			[]uint64{0, 0},
+			[]string{"1", "1"},
+			4,
+		),
+		ioProjectionTestNode(
+			"max-slot",
+			[]uint64{0, 0},
+			[]string{"1", "1"},
+			4,
+		),
+	}
+	nodes[0].SlotCadence.Slots[0].Slot = 0
+	nodes[0].SlotCadence.Slots[1].Slot = maxInt64
+	nodes[1].SlotCadence.Slots[0].Slot = maxUint64 - 1
+	nodes[1].SlotCadence.Slots[1].Slot = maxUint64
+	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
+	require.NoError(t, err)
+	width := ioProjectionMetricForTest(
+		t, projected.Report, "/mpDomainCDFSlots/ddRawCount",
+	)
+	require.Equal(t, [2]string{"1", fmt.Sprint(maxInt64)}, width.Range)
+	last := ioProjectionMetricForTest(
+		t, projected.Report, "/mpDomainCDFSlots/ddFiltered/1",
+	)
+	require.Equal(t, fmt.Sprint(maxUint64), last.Range[1])
+}
+
+func TestProjectIOClusterAnalysisReportKeepsEmptySlotDomainUnavailable(
+	t *testing.T,
+) {
+	t.Parallel()
+	reference := ioProjectionTestReference(t)
+	node := ioProjectionTestNode("dingo", nil, nil, 4)
+	projected, err := ProjectIOClusterAnalysisReport(
+		reference,
+		[]IOReportProjectionNode{node},
+	)
+	require.NoError(t, err)
+	field := ioProjectionFieldForTest(
+		t, projected, "/mpDomainCDFSlots/ddRawCount",
+	)
+	require.False(t, field.Available)
+	require.Contains(t, field.Unavailable, "no accepted slots")
+}
+
 func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	t.Parallel()
 	reference := ioProjectionTestReference(
@@ -235,7 +430,7 @@ func TestProjectIOClusterAnalysisReportMapsVerifiedPopulations(t *testing.T) {
 	projected, err := ProjectIOClusterAnalysisReport(reference, nodes)
 	require.NoError(t, err)
 	require.Len(t, projected.Fields, len(reference.Metrics))
-	require.Len(t, projected.Report.Metrics, 16)
+	require.Len(t, projected.Report.Metrics, 22)
 	require.Equal(
 		t,
 		experiment.IOProfileSourceRevision,
@@ -996,30 +1191,38 @@ func TestProjectIOClusterAnalysisReportRejectsMissingRequiredPath(
 	t *testing.T,
 ) {
 	t.Parallel()
-	reference := ioProjectionTestReference(t)
-	reference.Metrics = slices.DeleteFunc(
-		reference.Metrics,
-		func(metric IOReportMetric) bool {
-			return metric.Path == "/cdfHostSlots"
-		},
-	)
+	for _, path := range []string{
+		"/cdfHostSlots",
+		"/mpDomainCDFSlots/ddRaw/0",
+	} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			reference := ioProjectionTestReference(t)
+			reference.Metrics = slices.DeleteFunc(
+				reference.Metrics,
+				func(metric IOReportMetric) bool {
+					return metric.Path == path
+				},
+			)
 
-	_, err := ProjectIOClusterAnalysisReport(
-		reference,
-		[]IOReportProjectionNode{
-			ioProjectionTestNode(
-				"dingo",
-				[]uint64{1},
-				[]string{"1"},
-				4,
-			),
-		},
-	)
-	require.ErrorContains(
-		t,
-		err,
-		"reference IO report is missing required metric /cdfHostSlots",
-	)
+			_, err := ProjectIOClusterAnalysisReport(
+				reference,
+				[]IOReportProjectionNode{
+					ioProjectionTestNode(
+						"dingo",
+						[]uint64{1},
+						[]string{"1"},
+						4,
+					),
+				},
+			)
+			require.ErrorContains(
+				t,
+				err,
+				"reference IO report is missing required metric "+path,
+			)
+		})
+	}
 }
 
 func TestIOProjectionCDFMatchesPinnedScalarShape(t *testing.T) {

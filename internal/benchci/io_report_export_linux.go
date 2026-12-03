@@ -182,30 +182,91 @@ func insertIOReportCDF(
 	if err != nil {
 		return fmt.Errorf("encode IO report metric %s: %w", path, err)
 	}
-	object := root
-	for _, member := range members[:len(members)-1] {
-		next, exists := object[member]
-		if !exists {
-			nested := make(map[string]any)
-			object[member] = nested
-			object = nested
-			continue
-		}
-		nested, ok := next.(map[string]any)
-		if !ok || isEncodedIOReportCDF(nested) {
+	var container any = root
+	for index, member := range members {
+		last := index == len(members)-1
+		switch value := container.(type) {
+		case map[string]any:
+			if last {
+				if _, exists := value[member]; exists {
+					return errors.New(
+						"IO report export has duplicate or conflicting metric paths",
+					)
+				}
+				value[member] = encoded
+				return nil
+			}
+			next, exists := value[member]
+			if !exists {
+				if ioReportArrayContainer(members[:index+1]) {
+					next = make([]any, 2)
+				} else {
+					next = make(map[string]any)
+				}
+				value[member] = next
+			}
+			if nested, ok := next.(map[string]any); ok &&
+				isEncodedIOReportCDF(nested) {
+				return errors.New(
+					"IO report export metric paths have a prefix conflict",
+				)
+			}
+			container = next
+		case []any:
+			position, err := strconv.Atoi(member)
+			if err != nil || position < 0 || position >= len(value) {
+				return errors.New(
+					"IO report export metric path has an invalid array index",
+				)
+			}
+			if value[position] != nil {
+				return errors.New(
+					"IO report export has duplicate or conflicting metric paths",
+				)
+			}
+			if !last {
+				return errors.New(
+					"IO report export metric paths have a prefix conflict",
+				)
+			}
+			value[position] = encoded
+			return nil
+		default:
 			return errors.New(
 				"IO report export metric paths have a prefix conflict",
 			)
 		}
-		object = nested
 	}
-	member := members[len(members)-1]
-	if _, exists := object[member]; exists {
-		return errors.New(
-			"IO report export has duplicate or conflicting metric paths",
-		)
+	return errors.New("IO report export metric path is empty")
+}
+
+func ioReportArrayContainer(members []string) bool {
+	return len(members) == 2 && members[0] == "mpDomainCDFSlots" &&
+		(members[1] == "ddRaw" || members[1] == "ddFiltered")
+}
+
+func validateIOReportDomainIntervals(root map[string]any) error {
+	domain, exists := root["mpDomainCDFSlots"]
+	if !exists {
+		return nil
 	}
-	object[member] = encoded
+	object, ok := domain.(map[string]any)
+	if !ok {
+		return errors.New("IO report slot-domain container is invalid")
+	}
+	for _, member := range []string{"ddRaw", "ddFiltered"} {
+		value, exists := object[member]
+		if !exists {
+			continue
+		}
+		interval, ok := value.([]any)
+		if !ok || len(interval) != 2 || interval[0] == nil || interval[1] == nil {
+			return fmt.Errorf(
+				"IO report slot-domain interval %s is incomplete",
+				member,
+			)
+		}
+	}
 	return nil
 }
 
@@ -226,10 +287,10 @@ func isEncodedIOReportCDF(value map[string]any) bool {
 }
 
 // EncodeIOClusterAnalysisReport emits the projected CDFs in locli's pinned
-// ClusterPerf object shape. The normalized report cannot preserve arbitrary
-// array containers, so this supported exporter accepts object JSON pointers
-// only. Metrics absent from report remain absent; callers retain their
-// unavailability reasons separately rather than fabricating values.
+// ClusterPerf object shape. The pinned slot-domain bounds retain their
+// two-element interval arrays; every other supported container is an object.
+// Metrics absent from report remain absent; callers retain their unavailability
+// reasons separately rather than fabricating values.
 func EncodeIOClusterAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	if report.SourceRevision != experiment.IOProfileSourceRevision {
 		return nil, errors.New(
@@ -247,6 +308,9 @@ func EncodeIOClusterAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 		if err := insertIOReportCDF(root, metric.Path, metric.CDF); err != nil {
 			return nil, err
 		}
+	}
+	if err := validateIOReportDomainIntervals(root); err != nil {
+		return nil, err
 	}
 	encoded, err := json.Marshal(root)
 	if err != nil || len(report.Metrics) == 0 {

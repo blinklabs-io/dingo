@@ -667,6 +667,12 @@ member exports every available projected CDF at its pinned locli JSON path in
 the stock CDF object shape. Unavailable paths remain absent from that member
 and retain their reason in the projection field ledger; the artifact does not
 claim that a partial projection is a complete stock report.
+The stock `mpDomainCDFSlots` object carries scalar cross-node CDFs for the
+first accepted slot, last accepted slot and last-minus-first width of each
+host's already-filtered slot domain. The raw and filtered intervals are
+identical at this stage, so the exporter emits both pinned two-element arrays
+from the ordered accepted slots. Empty, unordered or duplicate domains and
+widths that exceed locli's `Int` range fail closed.
 
 `resources.json` includes daemon resource intervals, native forge,
 admission and local snapshot facts, reference observations, common mempool

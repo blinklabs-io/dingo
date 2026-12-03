@@ -79,7 +79,9 @@ const (
 type ioReportProjectionSource uint8
 
 const (
-	ioProjectionUnsupported ioReportProjectionSource = iota
+	ioProjectionDomainStart ioReportProjectionSource = iota
+	ioProjectionDomainEnd
+	ioProjectionDomainWidth
 	ioProjectionHostSlots
 	ioProjectionDensity
 	ioProjectionMempool
@@ -396,6 +398,72 @@ var ioClusterReportSpecs = []ioReportProjectionSpec{
 		},
 		ioReportProjectionWord,
 		ioProjectionTransactionsRejected,
+		"",
+	},
+	{
+		IOReportProjectionSpec{
+			"/mpDomainCDFSlots/ddFiltered/0",
+			"accepted per-host slot-domain start",
+			"absolute slot",
+			true,
+		},
+		ioReportProjectionWord,
+		ioProjectionDomainStart,
+		"",
+	},
+	{
+		IOReportProjectionSpec{
+			"/mpDomainCDFSlots/ddFiltered/1",
+			"accepted per-host slot-domain end",
+			"absolute slot",
+			true,
+		},
+		ioReportProjectionWord,
+		ioProjectionDomainEnd,
+		"",
+	},
+	{
+		IOReportProjectionSpec{
+			"/mpDomainCDFSlots/ddFilteredCount",
+			"accepted per-host slot-domain last-minus-first width",
+			"slots",
+			true,
+		},
+		ioReportProjectionWord,
+		ioProjectionDomainWidth,
+		"",
+	},
+	{
+		IOReportProjectionSpec{
+			"/mpDomainCDFSlots/ddRaw/0",
+			"accepted per-host slot-domain start",
+			"absolute slot",
+			true,
+		},
+		ioReportProjectionWord,
+		ioProjectionDomainStart,
+		"",
+	},
+	{
+		IOReportProjectionSpec{
+			"/mpDomainCDFSlots/ddRaw/1",
+			"accepted per-host slot-domain end",
+			"absolute slot",
+			true,
+		},
+		ioReportProjectionWord,
+		ioProjectionDomainEnd,
+		"",
+	},
+	{
+		IOReportProjectionSpec{
+			"/mpDomainCDFSlots/ddRawCount",
+			"accepted per-host slot-domain last-minus-first width",
+			"slots",
+			true,
+		},
+		ioReportProjectionWord,
+		ioProjectionDomainWidth,
 		"",
 	},
 	{
@@ -1385,7 +1453,10 @@ func ioProjectionNodeValues(
 ) ([]*big.Rat, string, error) {
 	cadence := node.SlotCadence
 	transactions := node.Transactions
-	needsCadence := spec.sourceKind == ioProjectionHostSlots ||
+	needsCadence := spec.sourceKind == ioProjectionDomainStart ||
+		spec.sourceKind == ioProjectionDomainEnd ||
+		spec.sourceKind == ioProjectionDomainWidth ||
+		spec.sourceKind == ioProjectionHostSlots ||
 		spec.sourceKind == ioProjectionDensity ||
 		spec.sourceKind == ioProjectionMempool ||
 		spec.sourceKind == ioProjectionResource ||
@@ -1454,6 +1525,33 @@ func ioProjectionNodeValues(
 		return result
 	}
 	switch spec.sourceKind {
+	case ioProjectionDomainStart,
+		ioProjectionDomainEnd,
+		ioProjectionDomainWidth:
+		previous := cadence.Slots[0].Slot
+		for _, slot := range cadence.Slots[1:] {
+			if slot.Slot <= previous {
+				return nil, "", errors.New(
+					"IO slot-domain slots are not strictly increasing",
+				)
+			}
+			previous = slot.Slot
+		}
+		first := cadence.Slots[0].Slot
+		last := cadence.Slots[len(cadence.Slots)-1].Slot
+		if spec.sourceKind == ioProjectionDomainStart {
+			return word(first), "", nil
+		}
+		if spec.sourceKind == ioProjectionDomainEnd {
+			return word(last), "", nil
+		}
+		width := last - first
+		if width > math.MaxInt64 {
+			return nil, "", errors.New(
+				"IO slot-domain width overflows pinned locli Int",
+			)
+		}
+		return word(width), "", nil
 	case ioProjectionHostSlots:
 		return word(uint64(len(cadence.Slots))), "", nil
 	case ioProjectionDensity:
@@ -1639,8 +1737,6 @@ func ioProjectionNodeValues(
 		return words(highCPU.OtherSlotCounts), "", nil
 	case ioProjectionHighCPUSnapshot:
 		return words(highCPU.ExtendedSnapshotSlotCounts), "", nil
-	case ioProjectionUnsupported:
-		return nil, "pinned locli population has no Dingo mapping", nil
 	default:
 		return nil, "", errors.New("unknown IO report projection source")
 	}
@@ -1651,7 +1747,7 @@ func ioProjectionMetric(
 	reference IOReportCDF,
 	nodes []IOReportProjectionNode,
 ) (IOReportCDF, string, error) {
-	if !spec.Supported || spec.sourceKind == ioProjectionUnsupported {
+	if !spec.Supported {
 		return IOReportCDF{},
 			"pinned locli population is not represented by existing Dingo evidence",
 			nil
@@ -1660,7 +1756,15 @@ func ioProjectionMetric(
 	if err != nil {
 		return IOReportCDF{}, "", err
 	}
+	isDomain := spec.sourceKind >= ioProjectionDomainStart &&
+		spec.sourceKind <= ioProjectionDomainWidth
+	if isDomain && reference.Average.Number == nil {
+		return IOReportCDF{}, "", errors.New(
+			"pinned slot-domain reference metric is not a scalar CDF",
+		)
+	}
 	inputs := make([]IOReportCDF, 0, len(nodes))
+	domainValues := make([]*big.Rat, 0, len(nodes))
 	for _, node := range nodes {
 		values, reason, err := ioProjectionNodeValues(node, spec)
 		if err != nil {
@@ -1673,6 +1777,16 @@ func ioProjectionMetric(
 				reason,
 			), nil
 		}
+		if isDomain {
+			if len(values) != 1 {
+				return IOReportCDF{}, "", fmt.Errorf(
+					"node %s: IO slot-domain projection is not scalar",
+					node.Name,
+				)
+			}
+			domainValues = append(domainValues, values[0])
+			continue
+		}
 		if len(values) == 0 &&
 			(spec.sourceKind == ioProjectionSnapshotDuration ||
 				spec.sourceKind == ioProjectionMajorGCLiveDuring ||
@@ -1684,6 +1798,10 @@ func ioProjectionMetric(
 			return IOReportCDF{}, "", fmt.Errorf("node %s: %w", node.Name, err)
 		}
 		inputs = append(inputs, cdf)
+	}
+	if isDomain {
+		cdf, err := ioProjectionCDF(domainValues, spec.kind, centiles)
+		return cdf, "", err
 	}
 	// Pinned locli's nonEmptyCDFs excludes empty hosts when any host has
 	// samples, but retains one empty sentinel when the whole population is

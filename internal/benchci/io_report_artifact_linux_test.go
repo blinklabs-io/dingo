@@ -32,21 +32,28 @@ import (
 
 func ioAnalysisReferenceFixture(t *testing.T) experiment.IOAnalysisPlan {
 	t.Helper()
-	report := map[string]any{}
-	for _, field := range IOClusterReportManifest() {
-		parts := strings.Split(strings.TrimPrefix(field.Path, "/"), "/")
-		object := report
-		for _, part := range parts[:len(parts)-1] {
-			nested, ok := object[part].(map[string]any)
-			if !ok {
-				nested = map[string]any{}
-				object[part] = nested
-			}
-			object = nested
-		}
-		object[parts[len(parts)-1]] = json.RawMessage(ioNestedCDFFixture)
+	nested, err := DecodeIOAnalysisReport(
+		[]byte(`{"cdfMetric":` + ioNestedCDFFixture + `}`),
+	)
+	require.NoError(t, err)
+	scalar, err := DecodeIOAnalysisReport(
+		[]byte(`{"cdfMetric":` + ioScalarCDFFixture + `}`),
+	)
+	require.NoError(t, err)
+	report := IOAnalysisReport{
+		SourceRevision: experiment.IOProfileSourceRevision,
 	}
-	raw, err := json.Marshal(report)
+	for _, field := range IOClusterReportManifest() {
+		cdf := nested.Metrics[0].CDF
+		if strings.HasPrefix(field.Path, "/mpDomainCDFSlots/") {
+			cdf = scalar.Metrics[0].CDF
+		}
+		report.Metrics = append(report.Metrics, IOReportMetric{
+			Path: field.Path,
+			CDF:  cdf,
+		})
+	}
+	raw, err := EncodeIOClusterAnalysisReport(report)
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "locli-report.json")
 	require.NoError(t, os.WriteFile(path, raw, 0o600))
