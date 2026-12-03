@@ -2165,17 +2165,26 @@ func assetNameASCII(
 func blockResponse(info BlockInfo) BlockResponse {
 	output := info.Output
 	fees := info.Fees
+	var slot, epoch, epochSlot, height *uint64
+	if !info.IsGenesis {
+		slot, epoch, epochSlot, height = &info.Slot, &info.Epoch,
+			&info.EpochSlot, &info.Height
+	}
+	var previousBlock *string
+	if info.PreviousBlock != "" {
+		previousBlock = &info.PreviousBlock
+	}
 	return BlockResponse{
 		Hash:          info.Hash,
-		Slot:          info.Slot,
-		Epoch:         info.Epoch,
-		EpochSlot:     info.EpochSlot,
-		Height:        info.Height,
+		Slot:          slot,
+		Epoch:         epoch,
+		EpochSlot:     epochSlot,
+		Height:        height,
 		Time:          info.Time,
 		Size:          info.Size,
 		TxCount:       info.TxCount,
 		SlotLeader:    info.SlotLeader,
-		PreviousBlock: info.PreviousBlock,
+		PreviousBlock: previousBlock,
 		Confirmations: info.Confirmations,
 		Output:        &output,
 		Fees:          &fees,

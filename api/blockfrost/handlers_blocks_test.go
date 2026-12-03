@@ -77,7 +77,7 @@ func TestHandleBlockNextAndPrevious(t *testing.T) {
 			var got []BlockResponse
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 			require.Len(t, got, 1)
-			require.Equal(t, tc.height, got[0].Height)
+			require.Equal(t, &tc.height, got[0].Height)
 			require.Equal(t, "5", w.Header().Get("X-Pagination-Count-Total"))
 			require.Equal(t, "3", w.Header().Get("X-Pagination-Page-Total"))
 			node.mu.Lock()

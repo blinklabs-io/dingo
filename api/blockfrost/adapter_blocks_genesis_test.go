@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -105,4 +106,101 @@ func TestFirstBlockPreviousIsByronGenesis(t *testing.T) {
 	second, err := adapter.BlockByHashOrNumber(t.Context(), "1")
 	require.NoError(t, err)
 	require.Equal(t, chain[0].Hash().String(), second.PreviousBlock)
+}
+
+// Preview's genesis pseudo-block as Blockfrost lists it before block 0.
+func requirePreviewGenesisBlock(
+	t *testing.T,
+	info BlockInfo,
+	firstHash string,
+) {
+	t.Helper()
+	require.True(t, info.IsGenesis)
+	require.Equal(t, previewByronGenesisHash, info.Hash)
+	require.Equal(t, int64(1666656000), info.Time)
+	require.Equal(t, 8, info.TxCount)
+	require.Equal(t, "30000000000000000", info.Output)
+	require.Equal(t, "0", info.Fees)
+	require.Equal(t, "Genesis slot leader", info.SlotLeader)
+	require.Empty(t, info.PreviousBlock)
+	require.NotNil(t, info.NextBlock)
+	require.Equal(t, firstHash, *info.NextBlock)
+}
+
+func TestBlockPreviousListsGenesisPseudoBlock(t *testing.T) {
+	t.Parallel()
+	adapter, chain := seedChainFromOrigin(t, 3)
+	first := chain[0].Hash().String()
+	ctx := t.Context()
+
+	infos, total, err := adapter.BlockPrevious(
+		ctx, "1", PaginationParams{Count: 2, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Len(t, infos, 2)
+	requirePreviewGenesisBlock(t, infos[0], first)
+	require.Equal(t, first, infos[1].Hash)
+
+	infos, _, err = adapter.BlockPrevious(
+		ctx,
+		chain[1].Hash().String(),
+		PaginationParams{Count: 2, Page: 1, Order: PaginationOrderDesc},
+	)
+	require.NoError(t, err)
+	require.Len(t, infos, 2)
+	require.Equal(t, first, infos[0].Hash)
+	requirePreviewGenesisBlock(t, infos[1], first)
+
+	infos, total, err = adapter.BlockPrevious(
+		ctx, "0", PaginationParams{Count: 2, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, infos, 1)
+	requirePreviewGenesisBlock(t, infos[0], first)
+
+	// Two stored blocks precede height 2, so the genesis pseudo-block alone
+	// fills the third single-entry page and nothing lies past it.
+	infos, total, err = adapter.BlockPrevious(
+		ctx, "2", PaginationParams{Count: 1, Page: 3},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 3, total)
+	require.Len(t, infos, 1)
+	requirePreviewGenesisBlock(t, infos[0], first)
+	infos, _, err = adapter.BlockPrevious(
+		ctx, "2", PaginationParams{Count: 1, Page: 4},
+	)
+	require.NoError(t, err)
+	require.Empty(t, infos)
+}
+
+func TestGenesisBlockResponseNullsChainPosition(t *testing.T) {
+	t.Parallel()
+	next := "268ae601af8f9214804735910a3301881fbe0eec9936db7d1fb9fc39e93d1e37"
+	data, err := json.Marshal(blockResponse(BlockInfo{
+		Hash:       previewByronGenesisHash,
+		Time:       1666656000,
+		TxCount:    8,
+		SlotLeader: "Genesis slot leader",
+		Output:     "30000000000000000",
+		Fees:       "0",
+		NextBlock:  &next,
+		IsGenesis:  true,
+	}))
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(data, &got))
+	for _, field := range []string{
+		"height", "slot", "epoch", "epoch_slot", "previous_block",
+		"block_vrf", "op_cert", "op_cert_counter",
+	} {
+		require.Contains(t, got, field)
+		require.Nil(t, got[field], field)
+	}
+	require.Equal(t, previewByronGenesisHash, got["hash"])
+	require.Equal(t, next, got["next_block"])
+	require.Equal(t, "30000000000000000", got["output"])
+	require.Equal(t, "0", got["fees"])
 }

@@ -55,11 +55,11 @@ func TestCompatBlockResponse(t *testing.T) {
 
 	ours := BlockResponse{
 		Time:          1700000000,
-		Height:        67890,
+		Height:        new(uint64(67890)),
 		Hash:          "abc123",
-		Slot:          12345,
-		Epoch:         100,
-		EpochSlot:     345,
+		Slot:          new(uint64(12345)),
+		Epoch:         new(uint64(100)),
+		EpochSlot:     new(uint64(345)),
 		SlotLeader:    "pool1xyz",
 		Size:          1024,
 		TxCount:       5,
@@ -68,7 +68,7 @@ func TestCompatBlockResponse(t *testing.T) {
 		BlockVRF:      &blockVRF,
 		OPCert:        &opCert,
 		OPCertCounter: &opCertCounter,
-		PreviousBlock: "prev123",
+		PreviousBlock: new("prev123"),
 		NextBlock:     &nextBlock,
 		Confirmations: 10,
 	}

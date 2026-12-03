@@ -533,6 +533,10 @@ type BlockInfo struct {
 	// NextBlock is the hash of the block that builds on this one, or nil when
 	// this block is the chain tip.
 	NextBlock *string
+	// IsGenesis marks the pseudo-block db-sync records for the genesis
+	// distribution. It has no height, slot, epoch or predecessor, so those
+	// fields are reported as null.
+	IsGenesis bool
 }
 
 // EpochInfo holds epoch data needed by the API.

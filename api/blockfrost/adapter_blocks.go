@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"time"
 
@@ -234,7 +235,8 @@ func (a *NodeAdapter) BlockNext(
 	return infos, total, nil
 }
 
-// BlockPrevious returns the blocks that precede the identified block.
+// BlockPrevious returns the blocks that precede the identified block. Past
+// the chain's first block it lists the genesis pseudo-block, as db-sync does.
 func (a *NodeAdapter) BlockPrevious(
 	ctx context.Context,
 	id string,
@@ -248,7 +250,137 @@ func (a *NodeAdapter) BlockPrevious(
 	if err != nil {
 		return nil, 0, err
 	}
-	return infos, total, nil
+	genesis, ok, err := a.genesisBlockInfo()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok {
+		return infos, total, nil
+	}
+	if total < math.MaxInt {
+		total++
+	}
+	if len(blocks) >= params.Count {
+		return infos, total, nil
+	}
+	first, found, err := a.firstBlockBeforePage(ctx, id, params, blocks)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found {
+		return infos, total, nil
+	}
+	tip, err := a.dataTip()
+	if err != nil {
+		return nil, 0, err
+	}
+	next := hex.EncodeToString(first.Hash)
+	genesis.NextBlock = &next
+	genesis.Confirmations = tip.BlockNumber
+	// The genesis pseudo-block is the farthest entry, so it leads an
+	// ascending page and ends a descending one.
+	if params.Order == PaginationOrderDesc {
+		return append(infos, genesis), total, nil
+	}
+	return append([]BlockInfo{genesis}, infos...), total, nil
+}
+
+// firstBlockBeforePage reports whether the genesis pseudo-block belongs on a
+// page of the blocks preceding id that was not filled by stored blocks, and
+// returns the chain's first block, which the pseudo-block precedes. It
+// belongs there when the farthest stored entry at or before the page start is
+// the chain's first block.
+func (a *NodeAdapter) firstBlockBeforePage(
+	ctx context.Context,
+	id string,
+	params PaginationParams,
+	page []models.Block,
+) (models.Block, bool, error) {
+	var farthest models.Block
+	switch {
+	case len(page) > 0:
+		farthest = page[0]
+		for _, block := range page[1:] {
+			if block.ID < farthest.ID {
+				farthest = block
+			}
+		}
+	default:
+		offset, ok := paginationOffset(params)
+		if !ok {
+			return models.Block{}, false, nil
+		}
+		if offset == 0 {
+			origin, err := a.resolveBlock(ctx, id)
+			if err != nil {
+				return models.Block{}, false, err
+			}
+			farthest = origin
+			break
+		}
+		// The page is empty: the genesis pseudo-block starts it only when the
+		// entry just before the page is the chain's first block.
+		prior, _, err := a.neighborBlocks(
+			ctx, id, PaginationParams{Count: 1, Page: offset}, false,
+		)
+		if err != nil {
+			return models.Block{}, false, err
+		}
+		if len(prior) == 0 {
+			return models.Block{}, false, nil
+		}
+		farthest = prior[0]
+	}
+	return farthest, a.isChainFirstBlock(farthest), nil
+}
+
+// isChainFirstBlock reports whether block is the chain's first block: its
+// header names no predecessor, or names the Byron genesis, as a Byron chain's
+// first epoch boundary block does.
+func (a *NodeAdapter) isChainFirstBlock(block models.Block) bool {
+	prev := blockHashString(block.PrevHash)
+	return prev == "" || prev == a.byronGenesisHash()
+}
+
+// genesisSlotLeader is the slot_leader db-sync gives the genesis pseudo-block.
+const genesisSlotLeader = "Genesis slot leader"
+
+// genesisBlockInfo describes the pseudo-block db-sync records for the Byron
+// genesis distribution: one transaction per AVVM and non-AVVM balance, timed
+// at the system start. NextBlock and Confirmations are left to the caller.
+// False means no Byron genesis is configured.
+func (a *NodeAdapter) genesisBlockInfo() (BlockInfo, bool, error) {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesis() == nil || cfg.ByronGenesisHash == "" {
+		return BlockInfo{}, false, nil
+	}
+	genesis := cfg.ByronGenesis()
+	output := new(big.Int)
+	for _, balances := range []map[string]string{
+		genesis.AvvmDistr,
+		genesis.NonAvvmBalances,
+	} {
+		for address, balance := range balances {
+			amount, ok := new(big.Int).SetString(balance, 10)
+			if !ok {
+				return BlockInfo{}, false, fmt.Errorf(
+					"parse Byron genesis balance %q of %s",
+					balance,
+					address,
+				)
+			}
+			output.Add(output, amount)
+		}
+	}
+	return BlockInfo{
+		Hash:       cfg.ByronGenesisHash,
+		Time:       int64(genesis.StartTime),
+		TxCount:    len(genesis.AvvmDistr) + len(genesis.NonAvvmBalances),
+		SlotLeader: genesisSlotLeader,
+		Output:     output.String(),
+		Fees:       "0",
+		IsGenesis:  true,
+	}, true, nil
 }
 
 func (a *NodeAdapter) blockAtSlot(
