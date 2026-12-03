@@ -715,7 +715,20 @@ join to exactly one native forge estimate (`8 + header bytes + body bytes`) or
 reference `AdoptedBlock.blockSize`, and the declared size and fullness filters
 are reapplied to those whole-block estimates. Missing, duplicate, conflicting,
 custom-builder-only or overflowing size evidence leaves the field explicitly
-unavailable. It exports `cdfSlotBattle` and `cdfHeightBattle` from every signed
+unavailable. The per-host forge population counts every valid signed candidate,
+including the rewound tip and losing forks, while an eligible relay contributes
+zero. Every eligible Dingo producer must retain complete native diffusion and
+transport graphs, including the full request population. Duplicate forges of
+one hash on one host and request-only or completed-fetch collisions remove that
+hash from that host, as locli does, regardless of request order; a header notice
+removes it only when source-local order proves the notice preceded the forge.
+Incomparable source lifetimes or incomplete request identities fail closed.
+Rewound canonical hashes split each host's valid population into accepted,
+rejected and unchained blocks. The exporter derives
+`cdfBlocksPerHost`, `cdfBlocksFilteredRatio` and `cdfBlocksChainedRatio` from
+those exact populations, drops only zero-denominator ratios and preserves
+locli's separate binary64 numerator and denominator conversions. It exports
+`cdfSlotBattle` and `cdfHeightBattle` from every signed
 candidate recorded by each eligible producer. For each rewound canonical block,
 same-slot candidates are counted first; same-height candidates from other slots
 are counted separately, matching locli's slot-first partition. Repeated hashes

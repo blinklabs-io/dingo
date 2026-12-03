@@ -329,8 +329,9 @@ func EncodeIOClusterAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	return encoded, nil
 }
 
-// EncodeIOBlockPropAnalysisReport emits the exact projected block-size and
-// battle-count CDFs when available. Other unavailable fields remain absent.
+// EncodeIOBlockPropAnalysisReport emits the exact projected block-size,
+// per-host forge-statistic and battle-count CDFs when available. Other
+// unavailable fields remain absent.
 func EncodeIOBlockPropAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	if report.SourceRevision != experiment.IOProfileSourceRevision {
 		return nil, errors.New(
@@ -345,7 +346,9 @@ func EncodeIOBlockPropAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	root := make(map[string]any)
 	for _, metric := range report.Metrics {
 		switch metric.Path {
-		case "/cdfBlockSize", "/cdfHeightBattle", "/cdfSlotBattle":
+		case "/cdfBlockSize", "/cdfBlocksChainedRatio",
+			"/cdfBlocksFilteredRatio", "/cdfBlocksPerHost",
+			"/cdfHeightBattle", "/cdfSlotBattle":
 		default:
 			return nil, fmt.Errorf(
 				"IO BlockProp report export metric path %s is unsupported",

@@ -203,6 +203,37 @@ func ioBlockPropBattleRecordingForTest(t *testing.T) *ResourceRecording {
 	return recording
 }
 
+func ioBlockPropHostRecordingForTest(t *testing.T) *ResourceRecording {
+	t.Helper()
+	recording := ioBlockPropRecordingForTest(t)
+	producer := &recording.Nodes[0]
+	tip := producer.SelectedChain.FinalCanonical[2]
+	fork := ioBlockPropPointForTest(ioBlockPropHashD, 15)
+	producer.Forge.Attempts[0].Candidates = append(
+		producer.Forge.Attempts[0].Candidates,
+		ioBlockPropNativeCandidateForTest(tip, 30, 300),
+		ioBlockPropNativeCandidateForTest(fork, 40, 400),
+	)
+	for i := range producer.Forge.Attempts[0].Candidates {
+		candidate := &producer.Forge.Attempts[0].Candidates[i]
+		candidate.Observation.Source = producer.Name
+		candidate.Observation.Sequence = uint64(i + 10)
+	}
+	producer.NativeDiffusion = &NativeDiffusionAnalysis{}
+	producer.NativeTransport = &NativeTransportAnalysis{}
+	relay := *producer
+	relay.Name = "relay"
+	relay.Role = "relay"
+	relay.Forge = nil
+	recording.Nodes = append(recording.Nodes, relay)
+	ioBlockPropSetFiltersForTest(
+		t,
+		recording,
+		[]IOChainFilter{{Kind: IOFilterBlockSizeLEq, Value: 150}},
+	)
+	return recording
+}
+
 func ioBlockPropUseReferenceForgeForTest(
 	t *testing.T,
 	recording *ResourceRecording,
@@ -221,6 +252,8 @@ func ioBlockPropUseReferenceForgeForTest(
 	node.Implementation = "reference"
 	node.ReferenceForge = &ReferenceForgeAnalysis{Attempts: attempts}
 	node.Forge = nil
+	node.NativeDiffusion = nil
+	node.NativeTransport = nil
 }
 
 func ioBlockPropSetFiltersForTest(
@@ -286,6 +319,9 @@ func ioBlockPropReferenceForTest(t *testing.T, nested bool) IOAnalysisReport {
 		require.NoError(t, json.Unmarshal(raw, &root))
 		for _, path := range []string{
 			"cdfBlockSize",
+			"cdfBlocksChainedRatio",
+			"cdfBlocksFilteredRatio",
+			"cdfBlocksPerHost",
 			"cdfHeightBattle",
 			"cdfSlotBattle",
 		} {
@@ -313,7 +349,14 @@ func TestIOBlockPropReportManifestPinsCompleteCDFInterface(t *testing.T) {
 	}
 	require.Equal(
 		t,
-		[]string{"/cdfBlockSize", "/cdfHeightBattle", "/cdfSlotBattle"},
+		[]string{
+			"/cdfBlockSize",
+			"/cdfBlocksChainedRatio",
+			"/cdfBlocksFilteredRatio",
+			"/cdfBlocksPerHost",
+			"/cdfHeightBattle",
+			"/cdfSlotBattle",
+		},
 		supported,
 	)
 }
@@ -537,6 +580,459 @@ func TestProjectIOBlockPropAnalysisReportAllowsRelayWithoutForgeGraph(
 		t,
 		ioProjectionFieldForTest(t, projected, "/cdfSlotBattle").Available,
 	)
+}
+
+func TestProjectIOBlockPropAnalysisReportProjectsExactHostStatistics(
+	t *testing.T,
+) {
+	t.Parallel()
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false),
+		ioBlockPropHostRecordingForTest(t),
+	)
+	require.NoError(t, err)
+	require.Len(t, projected.Report.Metrics, 6)
+
+	tests := map[string]struct {
+		size   uint64
+		range_ [2]string
+	}{
+		"/cdfBlocksPerHost":       {size: 2, range_: [2]string{"0", "4"}},
+		"/cdfBlocksFilteredRatio": {size: 1, range_: [2]string{"1/2", "1/2"}},
+		"/cdfBlocksChainedRatio":  {size: 1, range_: [2]string{"1/2", "1/2"}},
+	}
+	for path, test := range tests {
+		field := ioProjectionFieldForTest(t, projected, path)
+		require.True(t, field.Available, path)
+		require.Empty(t, field.Unavailable, path)
+		metric := ioBlockPropMetricForTest(t, projected, path)
+		require.Equal(t, test.size, metric.CDF.Size, path)
+		require.Equal(t, test.range_, metric.CDF.Range, path)
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsNativeReferenceMatch(
+	t *testing.T,
+) {
+	t.Parallel()
+	native := ioBlockPropHostRecordingForTest(t)
+	referenceRecording := ioBlockPropHostRecordingForTest(t)
+	ioBlockPropUseReferenceForgeForTest(t, referenceRecording)
+	for i := range referenceRecording.Nodes[0].ReferenceForge.Attempts {
+		attempt := &referenceRecording.Nodes[0].ReferenceForge.Attempts[i]
+		attempt.Candidate.Observation.Sequence = uint64(i + 10)
+		size, err := json.Marshal(uint64((i + 1) * 110))
+		require.NoError(t, err)
+		attempt.Candidate.Adopted.Fields["blockSize"] = size
+	}
+
+	reference := ioBlockPropReferenceForTest(t, false)
+	nativeProjected, err := ProjectIOBlockPropAnalysisReport(reference, native)
+	require.NoError(t, err)
+	referenceProjected, err := ProjectIOBlockPropAnalysisReport(
+		reference,
+		referenceRecording,
+	)
+	require.NoError(t, err)
+	for _, path := range []string{
+		"/cdfBlocksPerHost",
+		"/cdfBlocksFilteredRatio",
+		"/cdfBlocksChainedRatio",
+	} {
+		require.Equal(
+			t,
+			ioBlockPropMetricForTest(t, nativeProjected, path).CDF,
+			ioBlockPropMetricForTest(t, referenceProjected, path).CDF,
+			path,
+		)
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsDuplicateForge(
+	t *testing.T,
+) {
+	t.Parallel()
+	recording := ioBlockPropHostRecordingForTest(t)
+	producer := &recording.Nodes[0]
+	duplicate := producer.Forge.Attempts[0].Candidates[3]
+	producer.Forge.Attempts[0].Candidates = append(
+		producer.Forge.Attempts[0].Candidates,
+		duplicate,
+	)
+
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false),
+		recording,
+	)
+	require.NoError(t, err)
+	field := ioProjectionFieldForTest(t, projected, "/cdfBlocksPerHost")
+	require.True(t, field.Available, field.Unavailable)
+	require.Equal(
+		t,
+		[2]string{"0", "3"},
+		ioBlockPropMetricForTest(
+			t,
+			projected,
+			"/cdfBlocksPerHost",
+		).CDF.Range,
+	)
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsCountsSameHashPerHost(
+	t *testing.T,
+) {
+	t.Parallel()
+	recording := ioBlockPropHostRecordingForTest(t)
+	producer := recording.Nodes[0]
+	producer.Name = "second-producer"
+	forge := *producer.Forge
+	forge.Attempts = slices.Clone(forge.Attempts)
+	forge.Attempts[0].Candidates = slices.Clone(
+		forge.Attempts[0].Candidates[3:],
+	)
+	producer.Forge = &forge
+	for i := range producer.Forge.Attempts[0].Candidates {
+		producer.Forge.Attempts[0].Candidates[i].Observation.Source = producer.Name
+	}
+	recording.Nodes = append(recording.Nodes, producer)
+
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false),
+		recording,
+	)
+	require.NoError(t, err)
+	field := ioProjectionFieldForTest(t, projected, "/cdfBlocksPerHost")
+	require.True(t, field.Available, field.Unavailable)
+	require.Equal(
+		t,
+		uint64(3),
+		ioBlockPropMetricForTest(
+			t,
+			projected,
+			"/cdfBlocksPerHost",
+		).CDF.Size,
+	)
+	require.Equal(
+		t,
+		uint64(1),
+		ioBlockPropMetricForTest(
+			t,
+			projected,
+			"/cdfBlocksFilteredRatio",
+		).CDF.Size,
+	)
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsRejectsAllCanonical(
+	t *testing.T,
+) {
+	t.Parallel()
+	recording := ioBlockPropHostRecordingForTest(t)
+	ioBlockPropSetFiltersForTest(
+		t,
+		recording,
+		[]IOChainFilter{{Kind: IOFilterBlockSizeLEq, Value: 1}},
+	)
+
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false),
+		recording,
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[2]string{"0", "0"},
+		ioBlockPropMetricForTest(
+			t,
+			projected,
+			"/cdfBlocksFilteredRatio",
+		).CDF.Range,
+	)
+	require.Equal(
+		t,
+		[2]string{"1/2", "1/2"},
+		ioBlockPropMetricForTest(
+			t,
+			projected,
+			"/cdfBlocksChainedRatio",
+		).CDF.Range,
+	)
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsIgnoresLaterNotice(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, implementation := range []string{"dingo", "reference"} {
+		t.Run(implementation, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropHostRecordingForTest(t)
+			producer := &recording.Nodes[0]
+			candidate := producer.Forge.Attempts[0].Candidates[0]
+			if implementation == "dingo" {
+				producer.NativeDiffusion = &NativeDiffusionAnalysis{
+					Notices: []NativeHeaderNotice{{
+						Hash: candidate.Hash,
+						Observation: experiment.NativeObservation{
+							Source: candidate.Observation.Source,
+							Sequence: candidate.Observation.Sequence +
+								1,
+						},
+					}},
+				}
+			} else {
+				ioBlockPropUseReferenceForgeForTest(t, recording)
+				for i := range producer.ReferenceForge.Attempts {
+					producer.ReferenceForge.Attempts[i].Candidate.Observation.Sequence = uint64(i + 10)
+				}
+				forged := producer.ReferenceForge.Attempts[0].Candidate.Observation
+				producer.ReferenceHeaderNotices = []ReferenceHeaderNotice{{
+					Point: ReferencePoint{
+						Hash: candidate.Hash,
+						Slot: candidate.Slot,
+					},
+					Observation: ReferenceObservation{
+						Source:     forged.Source,
+						Generation: forged.Generation,
+						Sequence:   forged.Sequence + 1,
+					},
+				}}
+			}
+
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false),
+				recording,
+			)
+			require.NoError(t, err)
+			require.Equal(
+				t,
+				[2]string{"0", "4"},
+				ioBlockPropMetricForTest(
+					t,
+					projected,
+					"/cdfBlocksPerHost",
+				).CDF.Range,
+			)
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsOmitsFetchCollision(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, implementation := range []string{"dingo", "reference"} {
+		t.Run(implementation, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropHostRecordingForTest(t)
+			producer := &recording.Nodes[0]
+			fork := producer.Forge.Attempts[0].Candidates[3]
+			if implementation == "dingo" {
+				point := ReferencePoint{Hash: fork.Hash, Slot: fork.Slot}
+				producer.NativeDiffusion = &NativeDiffusionAnalysis{
+					Fetches: []NativeFetchLifecycle{{Point: &point}},
+				}
+			} else {
+				ioBlockPropUseReferenceForgeForTest(t, recording)
+				for i := range producer.ReferenceForge.Attempts {
+					producer.ReferenceForge.Attempts[i].Candidate.Observation.Sequence = uint64(i + 10)
+				}
+				producer.ReferenceFetchRequests = []ReferenceFetchRequest{{
+					Head: fork.Hash,
+				}}
+			}
+
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false),
+				recording,
+			)
+			require.NoError(t, err)
+			field := ioProjectionFieldForTest(t, projected, "/cdfBlocksPerHost")
+			require.True(t, field.Available, field.Unavailable)
+			require.Equal(
+				t,
+				[2]string{"0", "3"},
+				ioBlockPropMetricForTest(
+					t,
+					projected,
+					"/cdfBlocksPerHost",
+				).CDF.Range,
+			)
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsOmitsRequestOnlyCollision(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, order := range []struct {
+		name     string
+		sequence func(uint64) uint64
+	}{
+		{name: "before forge", sequence: func(value uint64) uint64 { return value - 1 }},
+		{name: "after forge", sequence: func(value uint64) uint64 { return value + 1 }},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropHostRecordingForTest(t)
+			producer := &recording.Nodes[0]
+			fork := producer.Forge.Attempts[0].Candidates[3]
+			producer.NativeDiffusion = &NativeDiffusionAnalysis{}
+			producer.NativeTransport.Requests = []NativeRequestWrite{{
+				Observation: experiment.NativeObservation{
+					Source:   fork.Observation.Source,
+					Sequence: order.sequence(fork.Observation.Sequence),
+				},
+				End: ReferencePoint{Hash: fork.Hash, Slot: fork.Slot},
+			}}
+
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false),
+				recording,
+			)
+			require.NoError(t, err)
+			field := ioProjectionFieldForTest(t, projected, "/cdfBlocksPerHost")
+			require.True(t, field.Available, field.Unavailable)
+			require.Equal(
+				t,
+				[2]string{"0", "3"},
+				ioBlockPropMetricForTest(
+					t,
+					projected,
+					"/cdfBlocksPerHost",
+				).CDF.Range,
+			)
+		})
+	}
+}
+
+func TestIOBlockPropRatioPreservesLocliBinary64ConversionOrder(t *testing.T) {
+	t.Parallel()
+	require.Equal(
+		t,
+		"4503599627370495/4503599627370496",
+		ioBlockPropRatio(9007199254740993, 9007199254740994).RatString(),
+	)
+}
+
+func TestProjectIOBlockPropAnalysisReportHostStatisticsFailClosed(
+	t *testing.T,
+) {
+	t.Parallel()
+	tests := map[string]func(*ResourceRecording){
+		"canonical duplicate has no valid forger": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			duplicate := producer.Forge.Attempts[0].Candidates[0]
+			producer.Forge.Attempts[0].Candidates = append(
+				producer.Forge.Attempts[0].Candidates,
+				duplicate,
+			)
+		},
+		"header notice precedes local forge": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			candidate := producer.Forge.Attempts[0].Candidates[0]
+			producer.NativeDiffusion = &NativeDiffusionAnalysis{
+				Notices: []NativeHeaderNotice{{
+					Hash: candidate.Hash,
+					Observation: experiment.NativeObservation{
+						Source:   candidate.Observation.Source,
+						Sequence: candidate.Observation.Sequence - 1,
+					},
+				}},
+			}
+		},
+		"header notice has incomparable source": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			candidate := producer.Forge.Attempts[0].Candidates[0]
+			producer.NativeDiffusion = &NativeDiffusionAnalysis{
+				Notices: []NativeHeaderNotice{{
+					Hash: candidate.Hash,
+					Observation: experiment.NativeObservation{
+						Source:   "other-source",
+						Sequence: 1,
+					},
+				}},
+			}
+		},
+		"local forge is fetched": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			candidate := producer.Forge.Attempts[0].Candidates[0]
+			point := ReferencePoint{Hash: candidate.Hash, Slot: candidate.Slot}
+			producer.NativeDiffusion = &NativeDiffusionAnalysis{
+				Fetches: []NativeFetchLifecycle{{Point: &point}},
+			}
+		},
+		"reference header notice precedes local forge": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			ioBlockPropUseReferenceForgeForTest(t, recording)
+			for i := range producer.ReferenceForge.Attempts {
+				producer.ReferenceForge.Attempts[i].Candidate.Observation.Sequence = uint64(
+					i + 10,
+				)
+			}
+			candidate := producer.ReferenceForge.Attempts[0].Candidate
+			producer.ReferenceHeaderNotices = []ReferenceHeaderNotice{{
+				Point: ReferencePoint{
+					Hash: candidate.Hash,
+					Slot: producer.ReferenceForge.Attempts[0].Slot,
+				},
+				Observation: ReferenceObservation{
+					Source:     candidate.Observation.Source,
+					Generation: candidate.Observation.Generation,
+					Sequence:   candidate.Observation.Sequence - 1,
+				},
+			}}
+		},
+		"reference local forge is requested": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			ioBlockPropUseReferenceForgeForTest(t, recording)
+			for i := range producer.ReferenceForge.Attempts {
+				producer.ReferenceForge.Attempts[i].Candidate.Observation.Sequence = uint64(
+					i + 10,
+				)
+			}
+			producer.ReferenceFetchRequests = []ReferenceFetchRequest{{
+				Head: producer.ReferenceForge.Attempts[0].Candidate.Hash,
+			}}
+		},
+		"missing producer forge graph": func(recording *ResourceRecording) {
+			recording.Nodes[0].Forge = nil
+		},
+		"missing producer transport graph": func(recording *ResourceRecording) {
+			recording.Nodes[0].NativeTransport = nil
+		},
+		"missing producer diffusion graph": func(recording *ResourceRecording) {
+			recording.Nodes[0].NativeDiffusion = nil
+		},
+		"incomplete native request identity": func(recording *ResourceRecording) {
+			recording.Nodes[0].NativeTransport.Requests = []NativeRequestWrite{{}}
+		},
+		"unknown eligible role": func(recording *ResourceRecording) {
+			recording.Nodes[1].Role = "unknown"
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropHostRecordingForTest(t)
+			mutate(recording)
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false),
+				recording,
+			)
+			require.NoError(t, err)
+			for _, path := range []string{
+				"/cdfBlocksPerHost",
+				"/cdfBlocksFilteredRatio",
+				"/cdfBlocksChainedRatio",
+			} {
+				field := ioProjectionFieldForTest(t, projected, path)
+				require.False(t, field.Available, path)
+				require.NotEmpty(t, field.Unavailable, path)
+			}
+		})
+	}
 }
 
 func TestProjectIOBlockPropAnalysisReportExcludesForkAndFinalTip(t *testing.T) {
@@ -823,9 +1319,10 @@ func TestProjectIOBlockPropAnalysisReportPreservesReferenceCDFShape(t *testing.T
 			t.Parallel()
 			projected, err := ProjectIOBlockPropAnalysisReport(
 				ioBlockPropReferenceForTest(t, nested),
-				ioBlockPropRecordingForTest(t),
+				ioBlockPropHostRecordingForTest(t),
 			)
 			require.NoError(t, err)
+			require.Len(t, projected.Report.Metrics, 6)
 			for _, metric := range projected.Report.Metrics {
 				cdf := metric.CDF
 				if nested {
@@ -931,12 +1428,23 @@ func TestBuildIOAnalysisArtifactDiscriminatesBlockProp(t *testing.T) {
 		ReferenceReportSHA256: digest,
 	}
 
-	artifact, err := buildIOAnalysisArtifact(plan, ioBlockPropRecordingForTest(t))
+	artifact, err := buildIOAnalysisArtifact(plan, ioBlockPropHostRecordingForTest(t))
 	require.NoError(t, err)
 	require.Equal(t, IOReportKindBlockPropagation, artifact.ReportKind)
 	require.Equal(t, IOReportKindBlockPropagation, artifact.Reference.Kind)
-	require.Len(t, artifact.Projected.Report.Metrics, 3)
+	require.Len(t, artifact.Projected.Report.Metrics, 6)
 	require.Contains(t, string(artifact.ProjectedReport), `"cdfBlockSize"`)
+	require.Contains(
+		t,
+		string(artifact.ProjectedReport),
+		`"cdfBlocksChainedRatio"`,
+	)
+	require.Contains(
+		t,
+		string(artifact.ProjectedReport),
+		`"cdfBlocksFilteredRatio"`,
+	)
+	require.Contains(t, string(artifact.ProjectedReport), `"cdfBlocksPerHost"`)
 	require.Contains(t, string(artifact.ProjectedReport), `"cdfHeightBattle"`)
 	require.Contains(t, string(artifact.ProjectedReport), `"cdfSlotBattle"`)
 }

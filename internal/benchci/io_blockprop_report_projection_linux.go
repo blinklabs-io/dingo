@@ -31,7 +31,8 @@ import (
 
 // ioBlockPropReportSpecs pins the complete BlockProp CDF interface from
 // cardano-node-workbench revision a50e4069858cdd53c5dee0d56e3c443943c0390d.
-// Dingo records exact populations for block size and competing forged blocks.
+// Dingo records exact populations for block size, per-host forge statistics
+// and competing forged blocks.
 var ioBlockPropReportSpecs = []IOReportProjectionSpec{
 	{"/bpPropagation/cdf0.50", "BlockProp propagation population", "seconds", false},
 	{"/bpPropagation/cdf0.80", "BlockProp propagation population", "seconds", false},
@@ -42,9 +43,9 @@ var ioBlockPropReportSpecs = []IOReportProjectionSpec{
 	{"/bpPropagation/cdf0.98", "BlockProp propagation population", "seconds", false},
 	{"/bpPropagation/cdf1.00", "BlockProp propagation population", "seconds", false},
 	{"/cdfBlockSize", "BlockProp whole-block size estimate", "bytes", true},
-	{"/cdfBlocksChainedRatio", "BlockProp chained-block population", "ratio", false},
-	{"/cdfBlocksFilteredRatio", "BlockProp filtered-block population", "ratio", false},
-	{"/cdfBlocksPerHost", "BlockProp per-host block population", "blocks", false},
+	{"/cdfBlocksChainedRatio", "BlockProp chained-block population", "ratio", true},
+	{"/cdfBlocksFilteredRatio", "BlockProp filtered-block population", "ratio", true},
+	{"/cdfBlocksPerHost", "BlockProp per-host block population", "blocks", true},
 	{"/cdfForgerAdoption", "BlockProp forger adoption population", "seconds", false},
 	{"/cdfForgerAnnounce", "BlockProp forger announcement population", "seconds", false},
 	{
@@ -641,30 +642,435 @@ func ioBlockPropBattleValues(
 	return slotValues, heightValues, ""
 }
 
+type ioBlockPropHostForge struct {
+	ioBlockPropForgeIdentity
+	Source     string
+	Generation uint64
+	Sequence   uint64
+}
+
+type ioBlockPropHostForges struct {
+	Hashes map[string]ioBlockPropForgeIdentity
+}
+
+func ioBlockPropNativeForgeCollision(
+	node NodeResources,
+	hash string,
+	forge ioBlockPropHostForge,
+) (bool, string) {
+	var notices []NativeHeaderNotice
+	var fetches []NativeFetchLifecycle
+	if node.NativeDiffusion != nil {
+		notices = node.NativeDiffusion.Notices
+		fetches = node.NativeDiffusion.Fetches
+	}
+	for _, notice := range notices {
+		if notice.Hash == "" {
+			continue
+		}
+		if !referenceHash(notice.Hash) || notice.Observation.Source == "" ||
+			notice.Observation.Sequence == 0 {
+			return false, "native header notice identity is incomplete"
+		}
+		if notice.Hash != hash {
+			continue
+		}
+		if notice.Observation.Source != forge.Source {
+			return false, "native header and forge source order is incomparable"
+		}
+		switch {
+		case notice.Observation.Sequence < forge.Sequence:
+			return true, ""
+		case notice.Observation.Sequence == forge.Sequence:
+			return false, "native header and forge source order is duplicated"
+		}
+	}
+	for _, fetch := range fetches {
+		if fetch.Point == nil {
+			return false, "native fetch lacks its full block identity"
+		}
+		if !referenceHash(fetch.Point.Hash) {
+			return false, "native fetch has an invalid block identity"
+		}
+		if fetch.Point.Hash == hash {
+			return true, ""
+		}
+	}
+	for _, request := range node.NativeTransport.Requests {
+		if request.End.Hash == hash {
+			return true, ""
+		}
+	}
+	return false, ""
+}
+
+func ioBlockPropReferenceForgeCollision(
+	node NodeResources,
+	hash string,
+	forge ioBlockPropHostForge,
+) (bool, string) {
+	for _, notice := range node.ReferenceHeaderNotices {
+		o := notice.Observation
+		if !referenceHash(notice.Point.Hash) || o.Source == "" ||
+			o.Generation == 0 || o.Sequence == 0 {
+			return false, "reference header notice identity is incomplete"
+		}
+		if notice.Point.Hash != hash {
+			continue
+		}
+		if o.Source != forge.Source || o.Generation != forge.Generation {
+			return false, "reference header and forge source order is incomparable"
+		}
+		switch {
+		case o.Sequence < forge.Sequence:
+			return true, ""
+		case o.Sequence == forge.Sequence:
+			return false, "reference header and forge source order is duplicated"
+		}
+	}
+	for _, request := range node.ReferenceFetchRequests {
+		if !referenceHash(request.Head) {
+			return false, "reference fetch request lacks its full block identity"
+		}
+		if request.Head == hash {
+			return true, ""
+		}
+	}
+	for _, fetch := range node.ReferenceFetchTimings {
+		if !referenceHash(fetch.Hash) {
+			return false, "reference fetch lacks its full block identity"
+		}
+		if fetch.Hash == hash {
+			return true, ""
+		}
+	}
+	return false, ""
+}
+
+func ioBlockPropHostForgeSets(
+	nodes []NodeResources,
+) ([]ioBlockPropHostForges, map[string]ioBlockPropForgeIdentity, string) {
+	var hosts []ioBlockPropHostForges
+	global := make(map[string]ioBlockPropForgeIdentity)
+	for _, node := range nodes {
+		var occurrences []struct {
+			hash  string
+			forge ioBlockPropHostForge
+		}
+		if node.Forge != nil {
+			for _, attempt := range node.Forge.Attempts {
+				for _, candidate := range attempt.Candidates {
+					if candidate.Observation.Name != "block.forge.signed" ||
+						candidate.Observation.Source == "" ||
+						candidate.Observation.Sequence == 0 {
+						return nil, nil, "native forged candidate identity is incomplete"
+					}
+					occurrences = append(occurrences, struct {
+						hash  string
+						forge ioBlockPropHostForge
+					}{
+						hash: candidate.Hash,
+						forge: ioBlockPropHostForge{
+							ioBlockPropForgeIdentity: ioBlockPropForgeIdentity{
+								Slot:   candidate.Slot,
+								Height: candidate.BlockNumber,
+							},
+							Source:   candidate.Observation.Source,
+							Sequence: candidate.Observation.Sequence,
+						},
+					})
+				}
+			}
+		}
+		if node.ReferenceForge != nil {
+			for _, attempt := range node.ReferenceForge.Attempts {
+				candidate := attempt.Candidate
+				if candidate == nil {
+					continue
+				}
+				o := candidate.Observation
+				if o.Namespace != "Forge.Loop.ForgedBlock" ||
+					o.Source == "" || o.Source != attempt.Source ||
+					o.Generation == 0 || o.Generation != attempt.Generation ||
+					o.Thread == "" || o.Thread != attempt.Thread || o.Sequence == 0 {
+					return nil, nil, "reference forged candidate identity is incomplete"
+				}
+				occurrences = append(occurrences, struct {
+					hash  string
+					forge ioBlockPropHostForge
+				}{
+					hash: candidate.Hash,
+					forge: ioBlockPropHostForge{
+						ioBlockPropForgeIdentity: ioBlockPropForgeIdentity{
+							Slot:   attempt.Slot,
+							Height: candidate.Number,
+						},
+						Source:     o.Source,
+						Generation: o.Generation,
+						Sequence:   o.Sequence,
+					},
+				})
+			}
+		}
+		if node.Role != "producer" {
+			if len(occurrences) != 0 {
+				return nil, nil, "a non-producer node records forged candidates"
+			}
+			if !node.Eligible {
+				continue
+			}
+			if node.Role != "relay" {
+				return nil, nil, "an eligible node has an unknown role"
+			}
+			if node.Implementation != "dingo" &&
+				node.Implementation != "reference" {
+				return nil, nil, "an eligible relay has an unknown implementation"
+			}
+			hosts = append(hosts, ioBlockPropHostForges{
+				Hashes: make(map[string]ioBlockPropForgeIdentity),
+			})
+			continue
+		}
+		if !node.Eligible {
+			if len(occurrences) != 0 {
+				return nil, nil, "an ineligible producer records forged candidates"
+			}
+			continue
+		}
+		switch node.Implementation {
+		case "dingo":
+			if node.Forge == nil || node.ReferenceForge != nil {
+				return nil, nil, "an eligible producer lacks its native forge graph"
+			}
+			if node.NativeDiffusion == nil {
+				return nil, nil, "an eligible producer lacks its native diffusion graph"
+			}
+			if node.NativeTransport == nil {
+				return nil, nil, "an eligible producer lacks its native transport graph"
+			}
+			for _, request := range node.NativeTransport.Requests {
+				if !referenceHash(request.End.Hash) {
+					return nil, nil, "native request lacks its full end block identity"
+				}
+			}
+		case "reference":
+			if node.ReferenceForge == nil || node.Forge != nil {
+				return nil, nil, "an eligible producer lacks its reference forge graph"
+			}
+		default:
+			return nil, nil, "an eligible producer has an unknown implementation"
+		}
+		counts := make(map[string]uint64)
+		byHash := make(map[string]ioBlockPropHostForge)
+		for _, occurrence := range occurrences {
+			if !referenceHash(occurrence.hash) {
+				return nil, nil, "forged candidate has an invalid block hash"
+			}
+			if prior, ok := byHash[occurrence.hash]; ok &&
+				prior.ioBlockPropForgeIdentity != occurrence.forge.ioBlockPropForgeIdentity {
+				return nil, nil, "forged candidate hash has conflicting slot or height metadata"
+			}
+			byHash[occurrence.hash] = occurrence.forge
+			counts[occurrence.hash]++
+		}
+		hashes := make(map[string]ioBlockPropForgeIdentity)
+		for hash, forge := range byHash {
+			// locli replaces a repeated per-host forge with BPEDuplicateForge,
+			// so the hash contributes no valid forge for that host.
+			if counts[hash] != 1 {
+				continue
+			}
+			var collision bool
+			var unavailable string
+			if node.Implementation == "dingo" {
+				collision, unavailable = ioBlockPropNativeForgeCollision(
+					node,
+					hash,
+					forge,
+				)
+			} else {
+				collision, unavailable = ioBlockPropReferenceForgeCollision(node, hash, forge)
+			}
+			if unavailable != "" {
+				return nil, nil, unavailable
+			}
+			if collision {
+				continue
+			}
+			hashes[hash] = forge.ioBlockPropForgeIdentity
+			if prior, ok := global[hash]; ok &&
+				prior != forge.ioBlockPropForgeIdentity {
+				return nil, nil, "forged candidate hash has conflicting slot or height metadata"
+			}
+			global[hash] = forge.ioBlockPropForgeIdentity
+		}
+		if uint64(len(hashes)) > math.MaxInt64 {
+			return nil, nil, "per-host block count exceeds locli Int range"
+		}
+		hosts = append(hosts, ioBlockPropHostForges{Hashes: hashes})
+	}
+	return hosts, global, ""
+}
+
+func ioBlockPropCanonicalPartitions(
+	recording *ResourceRecording,
+) ([]ReferencePoint, map[string]struct{}, map[string]struct{}, string) {
+	path, unavailable := ioBlockPropCanonicalPath(recording)
+	if unavailable != "" {
+		return nil, nil, nil, unavailable
+	}
+	decisions, unavailable := ioBlockPropFilterDecisions(
+		recording.IOChainFilters,
+	)
+	if unavailable != "" {
+		return nil, nil, nil, unavailable
+	}
+	accepted := make(map[string]struct{})
+	rejected := make(map[string]struct{})
+	for _, point := range path {
+		decision, exists := decisions[point.Hash]
+		if !exists || decision.Row.Slot != point.Slot {
+			return nil, nil, nil, "canonical block lacks an exact chain-filter decision"
+		}
+		keep := true
+		row := decision.Row
+		var size *uint64
+		for i, filter := range recording.IOChainFilters.Filters {
+			switch filter.Kind {
+			case IOFilterByteFullnessGEq, IOFilterByteFullnessLEq,
+				IOFilterBlockSizeGEq, IOFilterBlockSizeLEq:
+				if size == nil {
+					value, reason := ioBlockPropForgeSize(
+						point,
+						recording.Nodes,
+					)
+					if reason != "" {
+						return nil, nil, nil, reason
+					}
+					size = &value
+					row.BodySize = value
+				}
+				wholeDecision, err := ioBlockDecision(row, filter)
+				if err != nil {
+					return nil, nil, nil, "whole-block filter could not be evaluated exactly"
+				}
+				keep = keep && wholeDecision.Accepted
+			case IOFilterSlotGEq, IOFilterSlotLEq, IOFilterEpochGEq,
+				IOFilterEpochLEq, IOFilterEpochSafeIntGEq,
+				IOFilterEpochSafeIntLEq, IOFilterEpochSlotGEq,
+				IOFilterEpochSlotLEq, IOFilterSlotHasLeaders,
+				IOFilterUnitaryChain, IOFilterMinimumAdoptions,
+				IOFilterNonNegatives:
+				keep = keep && decision.Decisions[i].Accepted
+			default:
+				return nil, nil, nil, "chain-filter evidence contains an unknown predicate"
+			}
+		}
+		if keep {
+			accepted[point.Hash] = struct{}{}
+		} else {
+			rejected[point.Hash] = struct{}{}
+		}
+	}
+	return path, accepted, rejected, ""
+}
+
+func ioBlockPropRatio(numerator, denominator uint64) *big.Rat {
+	return new(big.Rat).SetFloat64(
+		float64(numerator) / float64(denominator),
+	)
+}
+
+func ioBlockPropHostStatisticValues(
+	recording *ResourceRecording,
+) ([]*big.Rat, []*big.Rat, []*big.Rat, string) {
+	path, accepted, rejected, unavailable := ioBlockPropCanonicalPartitions(
+		recording,
+	)
+	if unavailable != "" {
+		return nil, nil, nil, unavailable
+	}
+	hosts, identities, unavailable := ioBlockPropHostForgeSets(recording.Nodes)
+	if unavailable != "" {
+		return nil, nil, nil, unavailable
+	}
+	for _, point := range path {
+		identity, exists := identities[point.Hash]
+		if !exists || identity.Slot != point.Slot {
+			return nil, nil, nil, "canonical block lacks an exact valid forged identity"
+		}
+	}
+	perHost := make([]*big.Rat, 0, len(hosts))
+	filteredRatios := make([]*big.Rat, 0, len(hosts))
+	chainedRatios := make([]*big.Rat, 0, len(hosts))
+	for _, host := range hosts {
+		total := uint64(len(host.Hashes))
+		var filtered, rejectedCount uint64
+		for hash := range host.Hashes {
+			if _, ok := accepted[hash]; ok {
+				filtered++
+			}
+			if _, ok := rejected[hash]; ok {
+				rejectedCount++
+			}
+		}
+		chained := filtered + rejectedCount
+		perHost = append(perHost, new(big.Rat).SetUint64(total))
+		if chained != 0 {
+			filteredRatios = append(
+				filteredRatios,
+				ioBlockPropRatio(filtered, chained),
+			)
+		}
+		if total != 0 {
+			chainedRatios = append(
+				chainedRatios,
+				ioBlockPropRatio(chained, total),
+			)
+		}
+	}
+	return perHost, filteredRatios, chainedRatios, ""
+}
+
 func ioBlockPropProjectedCDF(
 	reference IOAnalysisReport,
 	path string,
 	values []*big.Rat,
+) (IOReportCDF, error) {
+	return ioBlockPropProjectedCDFKind(
+		reference,
+		path,
+		values,
+		ioReportProjectionWord,
+	)
+}
+
+func ioBlockPropProjectedCDFKind(
+	reference IOAnalysisReport,
+	path string,
+	values []*big.Rat,
+	kind ioReportProjectionKind,
 ) (IOReportCDF, error) {
 	referenceMetric := ioBlockPropReferenceMetric(reference, path)
 	centiles, err := ioProjectionSampleCentiles(referenceMetric.CDF)
 	if err != nil {
 		return IOReportCDF{}, err
 	}
-	scalar, err := ioProjectionCDF(values, ioReportProjectionWord, centiles)
+	scalar, err := ioProjectionCDF(values, kind, centiles)
 	if err != nil {
 		return IOReportCDF{}, err
 	}
 	return ioProjectionCombineCDFs(
 		[]IOReportCDF{scalar},
-		ioReportProjectionWord,
+		kind,
 		referenceMetric.CDF,
 	)
 }
 
-// ProjectIOBlockPropAnalysisReport projects block sizes and forged-block battle
-// counts only from complete, exact populations. Other BlockProp populations
-// remain unavailable and are not relabeled.
+// ProjectIOBlockPropAnalysisReport projects block sizes, per-host forge
+// statistics and forged-block battle counts only from complete, exact
+// populations. Other BlockProp populations remain unavailable and are not
+// relabeled.
 func ProjectIOBlockPropAnalysisReport(
 	reference IOAnalysisReport,
 	recording *ResourceRecording,
@@ -716,6 +1122,35 @@ func ProjectIOBlockPropAnalysisReport(
 	} else {
 		unavailable["/cdfHeightBattle"] = battleUnavailable
 		unavailable["/cdfSlotBattle"] = battleUnavailable
+	}
+	perHost, filteredRatios, chainedRatios, hostUnavailable := ioBlockPropHostStatisticValues(
+		recording,
+	)
+	if hostUnavailable == "" {
+		for _, projection := range []struct {
+			path   string
+			values []*big.Rat
+			kind   ioReportProjectionKind
+		}{
+			{"/cdfBlocksPerHost", perHost, ioReportProjectionWord},
+			{"/cdfBlocksFilteredRatio", filteredRatios, ioReportProjectionDouble},
+			{"/cdfBlocksChainedRatio", chainedRatios, ioReportProjectionDouble},
+		} {
+			cdf, err := ioBlockPropProjectedCDFKind(
+				reference,
+				projection.path,
+				projection.values,
+				projection.kind,
+			)
+			if err != nil {
+				return result, err
+			}
+			available[projection.path] = cdf
+		}
+	} else {
+		unavailable["/cdfBlocksPerHost"] = hostUnavailable
+		unavailable["/cdfBlocksFilteredRatio"] = hostUnavailable
+		unavailable["/cdfBlocksChainedRatio"] = hostUnavailable
 	}
 	for _, spec := range ioBlockPropReportSpecs {
 		field := IOReportProjectionField{
