@@ -42,7 +42,8 @@ func poolExtendedMetadataKey(url string, hash []byte) string {
 // returns the anchor plus the schema's error object; otherwise every
 // off-chain field is populated. This logic is duplicated rather than
 // factored out of PoolMetadata because that function is owned by the pool
-// detail/metadata feature and is not modified here.
+// detail/metadata feature and is not modified here. transactionPoolMetadata
+// also uses it to fill a pool certificate's off-chain fields.
 func buildPoolExtendedMetadata(
 	metadataURL string,
 	metadataHash []byte,

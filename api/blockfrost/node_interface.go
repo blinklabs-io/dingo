@@ -563,9 +563,12 @@ type PoolHistoryInfo struct {
 	// ActiveSize is the pool's share of the network's active stake.
 	ActiveSize      float64
 	DelegatorsCount uint64
-	// Rewards is the lovelace distributed to the pool's delegators.
+	// Rewards is the lovelace the pool's leader and members earned, before
+	// it is split between them.
 	Rewards string
-	// Fees is the lovelace the pool operator earned.
+	// Fees is the operator's cut of Rewards: the fixed cost plus the margin
+	// of the remainder, never more than Rewards. When Rewards does not exceed
+	// the fixed cost, Fees equals Rewards.
 	Fees string
 }
 
@@ -610,32 +613,43 @@ type EpochPoolStakeInfo struct {
 // ProtocolParamsInfo holds protocol parameter data needed
 // by the API.
 type ProtocolParamsInfo struct {
-	Epoch               uint64
-	MinFeeA             int
-	MinFeeB             int
-	MaxBlockSize        int
-	MaxTxSize           int
-	MaxBlockHeaderSize  int
-	KeyDeposit          string
-	PoolDeposit         string
-	EMax                int
-	NOpt                int
-	A0                  float64
-	Rho                 float64
-	Tau                 float64
-	ProtocolMajorVer    int
-	ProtocolMinorVer    int
-	MinPoolCost         string
-	CoinsPerUtxoSize    string
-	PriceMem            float64
-	PriceStep           float64
-	MaxTxExMem          string
-	MaxTxExSteps        string
-	MaxBlockExMem       string
-	MaxBlockExSteps     string
-	MaxValSize          string
-	CollateralPercent   int
-	MaxCollateralInputs int
+	Epoch              uint64
+	MinFeeA            int
+	MinFeeB            int
+	MaxBlockSize       int
+	MaxTxSize          int
+	MaxBlockHeaderSize int
+	KeyDeposit         string
+	PoolDeposit        string
+	EMax               int
+	NOpt               int
+	A0                 float64
+	Rho                float64
+	Tau                float64
+	ProtocolMajorVer   int
+	ProtocolMinorVer   int
+	MinPoolCost        string
+	// MinUtxo is minUTxOValue through Mary and the coins-per-UTxO value from
+	// Alonzo on, matching Blockfrost's min_utxo.
+	MinUtxo               string
+	DecentralisationParam float64
+	// ExtraEntropy is the extraEntropy nonce as hex, nil when it is neutral
+	// or the era has no such parameter.
+	ExtraEntropy *string
+	// Nonce is the epoch nonce as hex, empty when the node holds none.
+	Nonce string
+	// Alonzo-era execution, size and collateral parameters. These are nil
+	// for pre-Alonzo eras where they do not exist.
+	CoinsPerUtxoSize    *string
+	PriceMem            *float64
+	PriceStep           *float64
+	MaxTxExMem          *string
+	MaxTxExSteps        *string
+	MaxBlockExMem       *string
+	MaxBlockExSteps     *string
+	MaxValSize          *string
+	CollateralPercent   *int
+	MaxCollateralInputs *int
 	// Conway-era governance and reference-script parameters. These are nil
 	// for pre-Conway eras where they do not apply.
 	PvtMotionNoConfidence      *float64
@@ -1032,10 +1046,17 @@ type TransactionPoolUpdateInfo struct {
 	VrfKey        string
 }
 
-// TransactionPoolMetadataInfo holds on-chain pool metadata pointer data.
+// TransactionPoolMetadataInfo holds a pool registration certificate's
+// metadata anchor plus the off-chain document fields fetched for that anchor's
+// URL and hash. The off-chain fields are nil when no valid document was
+// fetched for the anchor.
 type TransactionPoolMetadataInfo struct {
-	URL  string
-	Hash string
+	URL         string
+	Hash        string
+	Ticker      *string
+	Name        *string
+	Description *string
+	Homepage    *string
 }
 
 // TransactionPoolRelayInfo holds one pool relay from a pool registration cert.
@@ -1056,7 +1077,7 @@ type TransactionPoolRetireInfo struct {
 
 // TransactionRedeemerInfo holds one Plutus redeemer.
 type TransactionRedeemerInfo struct {
-	DatumHash        *string
+	DatumHash        string
 	TxIndex          int
 	Purpose          string
 	ScriptHash       string

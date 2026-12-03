@@ -114,25 +114,25 @@ type ProtocolParamsResponse struct {
 	Rho                float64 `json:"rho"`
 	Tau                float64 `json:"tau"`
 	//nolint:tagliatelle
-	DecentralisationParam float64         `json:"decentralisation_param"`
-	ExtraEntropy          *map[string]any `json:"extra_entropy"`
-	ProtocolMajorVer      int             `json:"protocol_major_ver"`
-	ProtocolMinorVer      int             `json:"protocol_minor_ver"`
-	MinUtxo               string          `json:"min_utxo"`
-	MinPoolCost           string          `json:"min_pool_cost"`
-	Nonce                 string          `json:"nonce"`
-	CoinsPerUtxoSize      *string         `json:"coins_per_utxo_size"`
-	CoinsPerUtxoWord      string          `json:"coins_per_utxo_word"`
-	CostModels            *any            `json:"cost_models"`
-	PriceMem              *float64        `json:"price_mem"`
-	PriceStep             *float64        `json:"price_step"`
-	MaxTxExMem            *string         `json:"max_tx_ex_mem"`
-	MaxTxExSteps          *string         `json:"max_tx_ex_steps"`
-	MaxBlockExMem         *string         `json:"max_block_ex_mem"`
-	MaxBlockExSteps       *string         `json:"max_block_ex_steps"`
-	MaxValSize            *string         `json:"max_val_size"`
-	CollateralPercent     *int            `json:"collateral_percent"`
-	MaxCollateralInputs   *int            `json:"max_collateral_inputs"`
+	DecentralisationParam float64  `json:"decentralisation_param"`
+	ExtraEntropy          *string  `json:"extra_entropy"`
+	ProtocolMajorVer      int      `json:"protocol_major_ver"`
+	ProtocolMinorVer      int      `json:"protocol_minor_ver"`
+	MinUtxo               string   `json:"min_utxo"`
+	MinPoolCost           string   `json:"min_pool_cost"`
+	Nonce                 string   `json:"nonce"`
+	CoinsPerUtxoSize      *string  `json:"coins_per_utxo_size"`
+	CoinsPerUtxoWord      *string  `json:"coins_per_utxo_word"`
+	CostModels            *any     `json:"cost_models"`
+	PriceMem              *float64 `json:"price_mem"`
+	PriceStep             *float64 `json:"price_step"`
+	MaxTxExMem            *string  `json:"max_tx_ex_mem"`
+	MaxTxExSteps          *string  `json:"max_tx_ex_steps"`
+	MaxBlockExMem         *string  `json:"max_block_ex_mem"`
+	MaxBlockExSteps       *string  `json:"max_block_ex_steps"`
+	MaxValSize            *string  `json:"max_val_size"`
+	CollateralPercent     *int     `json:"collateral_percent"`
+	MaxCollateralInputs   *int     `json:"max_collateral_inputs"`
 	// Conway-era governance and reference-script parameters. These are
 	// null for pre-Conway eras where they do not apply.
 	PvtMotionNoConfidence    *float64 `json:"pvt_motion_no_confidence"`
@@ -620,10 +620,15 @@ type TransactionPoolUpdateResponse struct {
 	VrfKey        string                           `json:"vrf_key"`
 }
 
-// TransactionPoolMetadataResponse represents pool metadata pointer data.
+// TransactionPoolMetadataResponse represents a pool registration
+// certificate's metadata anchor and the off-chain fields fetched for it.
 type TransactionPoolMetadataResponse struct {
-	Hash string `json:"hash"`
-	URL  string `json:"url"`
+	Ticker      *string `json:"ticker"`
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Homepage    *string `json:"homepage"`
+	Hash        string  `json:"hash"`
+	URL         string  `json:"url"`
 }
 
 // TransactionPoolRelayResponse represents one relay in a pool registration cert.
@@ -644,14 +649,14 @@ type TransactionPoolRetireResponse struct {
 
 // TransactionRedeemerResponse represents one Plutus redeemer.
 type TransactionRedeemerResponse struct {
-	DatumHash        *string `json:"datum_hash"`
-	TxIndex          int     `json:"tx_index"`
-	Purpose          string  `json:"purpose"`
-	ScriptHash       string  `json:"script_hash"`
-	RedeemerDataHash string  `json:"redeemer_data_hash"`
-	UnitMem          string  `json:"unit_mem"`
-	UnitSteps        string  `json:"unit_steps"`
-	Fee              string  `json:"fee"`
+	DatumHash        string `json:"datum_hash"`
+	TxIndex          int    `json:"tx_index"`
+	Purpose          string `json:"purpose"`
+	ScriptHash       string `json:"script_hash"`
+	RedeemerDataHash string `json:"redeemer_data_hash"`
+	UnitMem          string `json:"unit_mem"`
+	UnitSteps        string `json:"unit_steps"`
+	Fee              string `json:"fee"`
 }
 
 // TransactionRequiredSignerResponse represents one required signing key hash.

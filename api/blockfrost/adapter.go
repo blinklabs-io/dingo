@@ -756,23 +756,24 @@ func (a *NodeAdapter) CurrentEpoch(
 func (a *NodeAdapter) CurrentProtocolParams() (
 	ProtocolParamsInfo, error,
 ) {
-	pparams := a.ledgerState.GetCurrentPParamsForReporting()
+	// The IndexerDB's epoch row can lag the ledger across a rollover, so the
+	// epoch, its nonce and its parameters all come from one ledger snapshot.
+	epoch, nonce, pparams := a.ledgerState.
+		CurrentEpochNonceAndPParamsForReporting()
 	if pparams == nil {
 		// A Byron prefix has no protocol-parameter CBOR to report. Surface
 		// the sentinel so the handler can answer "not found" rather than
 		// reporting a node fault for an expected stage of a genesis sync.
 		return ProtocolParamsInfo{}, ErrProtocolParamsUnavailable
 	}
-	info, err := protocolParamsInfoFromNative(
-		pparams,
-		a.ledgerState.CurrentEpoch(),
-	)
+	info, err := protocolParamsInfoFromNative(pparams, epoch)
 	if err != nil {
 		return ProtocolParamsInfo{}, fmt.Errorf(
 			"convert current protocol parameters: %w",
 			err,
 		)
 	}
+	info.Nonce = hex.EncodeToString(nonce)
 	return info, nil
 }
 
@@ -877,6 +878,7 @@ func (a *NodeAdapter) EpochProtocolParams(
 			err,
 		)
 	}
+	info.Nonce = hex.EncodeToString(epochRow.Nonce)
 	return info, nil
 }
 
@@ -964,8 +966,9 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 
 // NetworkEras returns hard-fork era summaries.
 func (a *NodeAdapter) NetworkEras() ([]NetworkEraInfo, error) {
-	ret := make([]NetworkEraInfo, 0, len(eras.Eras))
-	for _, era := range eras.Eras {
+	activeEras := a.ledgerState.ActiveEras()
+	ret := make([]NetworkEraInfo, 0, len(activeEras))
+	for _, era := range activeEras {
 		epochs, err := a.db().Metadata().
 			GetEpochsByEra(era.Id, nil)
 		if err != nil {
@@ -2525,17 +2528,25 @@ func (a *NodeAdapter) Account(
 	if err != nil {
 		return AccountInfo{}, fmt.Errorf("account controlled amount: %w", err)
 	}
-	reward := strconv.FormatUint(rewardBalance, 10)
+	// The reward balance moves only by credits and withdrawals, and the
+	// ledger refuses to deregister an account holding a balance, so every
+	// credit ever made is either withdrawn or still held. MIR credits are
+	// included: Blockfrost's rewards_sum counts instant rewards too, even
+	// though reserves_sum and treasury_sum also report them.
+	rewardsSum, err := addCoin(sums.WithdrawalsSum, rewardBalance)
+	if err != nil {
+		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)
+	}
 	return AccountInfo{
 		StakeAddress:       stakeAddress,
 		Active:             delegating,
 		ActiveEpoch:        activeEpoch,
 		ControlledAmount:   strconv.FormatUint(controlledAmount, 10),
-		RewardsSum:         reward,
+		RewardsSum:         strconv.FormatUint(rewardsSum, 10),
 		WithdrawalsSum:     strconv.FormatUint(sums.WithdrawalsSum, 10),
 		ReservesSum:        signedSumText(sums.ReservesSum),
 		TreasurySum:        signedSumText(sums.TreasurySum),
-		WithdrawableAmount: reward,
+		WithdrawableAmount: strconv.FormatUint(rewardBalance, 10),
 		PoolID:             poolID,
 		DrepID:             accountDrepID(account.Drep, account.DrepType),
 		Registered:         account.Active,
@@ -3037,25 +3048,26 @@ func protocolParamsInfoFromNative(
 	epoch uint64,
 ) (ProtocolParamsInfo, error) {
 	info := ProtocolParamsInfo{
-		Epoch:            epoch,
-		KeyDeposit:       "0",
-		PoolDeposit:      "0",
-		MinPoolCost:      "0",
-		CoinsPerUtxoSize: "0",
-		MaxTxExMem:       "0",
-		MaxTxExSteps:     "0",
-		MaxBlockExMem:    "0",
-		MaxBlockExSteps:  "0",
-		MaxValSize:       "0",
+		Epoch:       epoch,
+		KeyDeposit:  "0",
+		PoolDeposit: "0",
+		MinPoolCost: "0",
+		MinUtxo:     "0",
 	}
 	switch pp := pparams.(type) {
 	case *shelley.ShelleyProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
+		fillTPraosPParamsInfo(&info, pp.Decentralization, pp.ExtraEntropy)
+		info.MinPoolCost = strconv.FormatUint(pp.MinPoolCost, 10)
+		info.MinUtxo = strconv.FormatUint(uint64(pp.MinUtxoValue), 10)
 	case *mary.MaryProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
+		fillTPraosPParamsInfo(&info, pp.Decentralization, pp.ExtraEntropy)
 		info.MinPoolCost = strconv.FormatUint(pp.MinPoolCost, 10)
+		info.MinUtxo = strconv.FormatUint(uint64(pp.MinUtxoValue), 10)
 	case *alonzo.AlonzoProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
+		fillTPraosPParamsInfo(&info, pp.Decentralization, pp.ExtraEntropy)
 		fillAlonzoPParamsInfo(&info, pp.MinPoolCost, pp.AdaPerUtxoByte, pp.ExecutionCosts, pp.MaxTxExUnits, pp.MaxBlockExUnits, pp.MaxValueSize, pp.CollateralPercentage, pp.MaxCollateralInputs, pp.CostModels)
 	case *babbage.BabbageProtocolParameters:
 		fillBasePParamsInfo(&info, pp.MinFeeA, pp.MinFeeB, pp.MaxBlockBodySize, pp.MaxTxSize, pp.MaxBlockHeaderSize, pp.KeyDeposit, pp.PoolDeposit, pp.MaxEpoch, pp.NOpt, pp.A0, pp.Rho, pp.Tau, pp.ProtocolMajor, pp.ProtocolMinor)
@@ -3132,17 +3144,46 @@ func fillAlonzoPParamsInfo(
 	// Alonzo stores the protocol's per-word value while Babbage and later
 	// store the per-byte value. Blockfrost uses one era-neutral field for
 	// both, so preserve the native unit instead of relabelling it here.
-	info.CoinsPerUtxoSize = strconv.FormatUint(coinsPerUtxoUnit, 10)
-	info.PriceMem = ratToFloat64(executionCosts.MemPrice)
-	info.PriceStep = ratToFloat64(executionCosts.StepPrice)
-	info.MaxTxExMem = exUnitsMemString(maxTxExUnits)
-	info.MaxTxExSteps = exUnitsStepsString(maxTxExUnits)
-	info.MaxBlockExMem = exUnitsMemString(maxBlockExUnits)
-	info.MaxBlockExSteps = exUnitsStepsString(maxBlockExUnits)
-	info.MaxValSize = strconv.FormatUint(uint64(maxValueSize), 10)
-	info.CollateralPercent = uintToInt(collateralPercentage)
-	info.MaxCollateralInputs = uintToInt(maxCollateralInputs)
+	coinsPerUtxo := strconv.FormatUint(coinsPerUtxoUnit, 10)
+	info.CoinsPerUtxoSize = &coinsPerUtxo
+	// Blockfrost reports min_utxo as COALESCE(coins_per_utxo_size,
+	// min_utxo_value), so from Alonzo on it is the coins-per-UTxO value and
+	// the retained genesis minUTxOValue is never shown.
+	info.MinUtxo = coinsPerUtxo
+	priceMem := ratToFloat64(executionCosts.MemPrice)
+	info.PriceMem = &priceMem
+	priceStep := ratToFloat64(executionCosts.StepPrice)
+	info.PriceStep = &priceStep
+	maxTxExMem := exUnitsMemString(maxTxExUnits)
+	info.MaxTxExMem = &maxTxExMem
+	maxTxExSteps := exUnitsStepsString(maxTxExUnits)
+	info.MaxTxExSteps = &maxTxExSteps
+	maxBlockExMem := exUnitsMemString(maxBlockExUnits)
+	info.MaxBlockExMem = &maxBlockExMem
+	maxBlockExSteps := exUnitsStepsString(maxBlockExUnits)
+	info.MaxBlockExSteps = &maxBlockExSteps
+	maxValSize := strconv.FormatUint(uint64(maxValueSize), 10)
+	info.MaxValSize = &maxValSize
+	collateralPercent := uintToInt(collateralPercentage)
+	info.CollateralPercent = &collateralPercent
+	maxCollInputs := uintToInt(maxCollateralInputs)
+	info.MaxCollateralInputs = &maxCollInputs
 	info.CostModelsRaw = costModelsRaw(costModels)
+}
+
+// fillTPraosPParamsInfo maps the decentralisation parameter and extraEntropy,
+// which exist only through Alonzo. Babbage removed both, so later eras keep
+// d at 0 and extra_entropy null, as Blockfrost reports them.
+func fillTPraosPParamsInfo(
+	info *ProtocolParamsInfo,
+	decentralization *cbor.Rat,
+	extraEntropy lcommon.Nonce,
+) {
+	info.DecentralisationParam = ratToFloat64(decentralization)
+	if extraEntropy.Type == lcommon.NonceTypeNonce {
+		entropy := hex.EncodeToString(extraEntropy.Value[:])
+		info.ExtraEntropy = &entropy
+	}
 }
 
 // fillConwayPParamsInfo maps Conway-era governance and reference-script
@@ -4953,12 +4994,25 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		return nil, err
 	}
 
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+
 	networkID := a.networkID()
 	ret := []TransactionPoolUpdateInfo{}
 	for _, cert := range certs {
 		c, ok := cert.Certificate.(*lcommon.PoolRegistrationCertificate)
 		if !ok {
 			continue
+		}
+		metadata, err := transactionPoolMetadata(db, txn, c.PoolMetadata)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"get pool metadata for transaction %x cert %d: %w",
+				hash,
+				cert.Index,
+				err,
+			)
 		}
 		owners := make([]string, 0, len(c.PoolOwners))
 		for _, owner := range c.PoolOwners {
@@ -4995,19 +5049,11 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 		}
 
 		ret = append(ret, TransactionPoolUpdateInfo{
-			ActiveEpoch: epoch.EpochId + 2,
-			CertIndex:   cert.Index,
-			FixedCost:   strconv.FormatUint(c.Cost, 10),
-			MarginCost:  ratToFloat64(&c.Margin),
-			Metadata: func() *TransactionPoolMetadataInfo {
-				if c.PoolMetadata == nil {
-					return nil
-				}
-				return &TransactionPoolMetadataInfo{
-					URL:  c.PoolMetadata.Url,
-					Hash: hex.EncodeToString(c.PoolMetadata.Hash.Bytes()),
-				}
-			}(),
+			ActiveEpoch:   epoch.EpochId + 2,
+			CertIndex:     cert.Index,
+			FixedCost:     strconv.FormatUint(c.Cost, 10),
+			MarginCost:    ratToFloat64(&c.Margin),
+			Metadata:      metadata,
 			Owners:        owners,
 			Pledge:        strconv.FormatUint(c.Pledge, 10),
 			PoolID:        lcommon.PoolId(c.Operator).String(),
@@ -5015,6 +5061,45 @@ func (a *NodeAdapter) TransactionPoolUpdates(
 			RewardAccount: rewardAccount,
 			VrfKey:        hex.EncodeToString(c.VrfKeyHash.Bytes()),
 		})
+	}
+	return ret, nil
+}
+
+// transactionPoolMetadata returns a pool registration certificate's metadata
+// anchor with the off-chain fields of the document fetched for that anchor's
+// URL and hash. A document fetched for a later registration at the same URL
+// carries a different hash and is not used.
+func transactionPoolMetadata(
+	db *database.Database,
+	txn *database.Txn,
+	anchor *lcommon.PoolMetadata,
+) (*TransactionPoolMetadataInfo, error) {
+	if anchor == nil {
+		return nil, nil
+	}
+	metadataHash := anchor.Hash.Bytes()
+	doc, err := db.Metadata().GetOffchainMetadata(
+		models.OffchainMetadataSourcePool,
+		anchor.Url,
+		metadataHash,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	ret := &TransactionPoolMetadataInfo{
+		URL:  anchor.Url,
+		Hash: hex.EncodeToString(metadataHash),
+	}
+	// tx_content_pool_certs has no error object, so a failed fetch reads the
+	// same as one never made: the anchor with null off-chain fields.
+	if fields := buildPoolExtendedMetadata(
+		anchor.Url, metadataHash, doc,
+	); fields != nil {
+		ret.Ticker = fields.Ticker
+		ret.Name = fields.Name
+		ret.Description = fields.Description
+		ret.Homepage = fields.Homepage
 	}
 	return ret, nil
 }
@@ -5130,14 +5215,17 @@ func (a *NodeAdapter) TransactionRedeemers(
 			redeemer.ExUnitsMemory,
 			redeemer.ExUnitsCPU,
 		)
+		dataHashHex := hex.EncodeToString(dataHash.Bytes())
 		ret = append(ret, TransactionRedeemerInfo{
-			DatumHash: redeemerMetadata.DatumHash,
+			// Blockfrost's deprecated datum_hash is the redeemer data hash
+			// for every purpose, not the spent output's datum hash.
+			DatumHash: dataHashHex,
 			TxIndex:   int(redeemer.Index),
 			Purpose: redeemerPurpose(
 				lcommon.RedeemerTag(redeemer.Tag),
 			),
 			ScriptHash:       redeemerMetadata.ScriptHash,
-			RedeemerDataHash: hex.EncodeToString(dataHash.Bytes()),
+			RedeemerDataHash: dataHashHex,
 			UnitMem:          strconv.FormatUint(redeemer.ExUnitsMemory, 10),
 			UnitSteps:        strconv.FormatUint(redeemer.ExUnitsCPU, 10),
 			Fee:              strconv.FormatUint(fee, 10),
@@ -5299,7 +5387,6 @@ type transactionCertificate struct {
 }
 
 type transactionRedeemerMetadata struct {
-	DatumHash  *string
 	ScriptHash string
 }
 
@@ -5497,20 +5584,9 @@ func (a *NodeAdapter) transactionRedeemerMetadata(
 				redeemer.Index,
 			)
 		}
-		metadata := transactionRedeemerMetadata{
+		ret[key] = transactionRedeemerMetadata{
 			ScriptHash: hex.EncodeToString(purpose.ScriptHash().Bytes()),
 		}
-		if spending, ok := purpose.(gscript.ScriptPurposeSpending); ok {
-			if datum := spending.Input.Output.Datum(); datum != nil {
-				hash := datum.Hash()
-				hashStr := hex.EncodeToString(hash.Bytes())
-				metadata.DatumHash = &hashStr
-			} else if datumHash := spending.Input.Output.DatumHash(); datumHash != nil {
-				hashStr := hex.EncodeToString(datumHash.Bytes())
-				metadata.DatumHash = &hashStr
-			}
-		}
-		ret[key] = metadata
 	}
 	return ret, nil
 }
@@ -5693,9 +5769,9 @@ func redeemerPurpose(tag lcommon.RedeemerTag) string {
 	case lcommon.RedeemerTagReward:
 		return "reward"
 	case lcommon.RedeemerTagVoting:
-		return "voting"
+		return "vote"
 	case lcommon.RedeemerTagProposing:
-		return "proposing"
+		return "propose"
 	case lcommon.RedeemerTagGuarding:
 		return "guard"
 	default:

@@ -841,6 +841,25 @@ func newAdapterFixture(
 	nodeConfig ...*cardano.CardanoNodeConfig,
 ) *adapterFixture {
 	t.Helper()
+	return newAdapterFixtureWithLedgerConfig(
+		t,
+		opts,
+		func(cfg *ledger.LedgerStateConfig) {
+			if len(nodeConfig) > 0 {
+				cfg.CardanoNodeConfig = nodeConfig[0]
+			}
+		},
+	)
+}
+
+// newAdapterFixtureWithLedgerConfig is newAdapterFixture with configure
+// applied to the LedgerStateConfig before the ledger is opened.
+func newAdapterFixtureWithLedgerConfig(
+	t *testing.T,
+	opts dbtest.IndexerOptions,
+	configure func(*ledger.LedgerStateConfig),
+) *adapterFixture {
+	t.Helper()
 	consensus, err := dbtest.NewDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
@@ -858,9 +877,7 @@ func newAdapterFixture(
 		ChainManager: cm,
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	}
-	if len(nodeConfig) > 0 {
-		lsConfig.CardanoNodeConfig = nodeConfig[0]
-	}
+	configure(&lsConfig)
 	ls, err := ledger.NewLedgerState(lsConfig)
 	require.NoError(t, err)
 
@@ -948,15 +965,29 @@ func setChainTip(t *testing.T, adapter *NodeAdapter, tip ochainsync.Tip) {
 	setIndexerTip(t, adapter, tip)
 }
 
-// seedEpochs stores epochs [from, to) of 86400 one-second slots in the
-// ledger's LedgerDB set, where the ledger's epoch cache loads them from, and
-// in the IndexerDB, where the adapter's SQL reads them, and reloads the cache.
+// seedEpochs stores Conway epochs [from, to) of 86400 one-second slots in
+// the ledger's LedgerDB set, where the ledger's epoch cache loads them from,
+// and in the IndexerDB, where the adapter's SQL reads them, and reloads the
+// cache.
 func seedEpochs(
 	t *testing.T,
 	adapter *NodeAdapter,
 	raw *sql.DB,
 	from uint64,
 	to uint64,
+) {
+	t.Helper()
+	seedEpochsInEra(t, adapter, raw, from, to, 6)
+}
+
+// seedEpochsInEra is seedEpochs with every seeded epoch in era eraId.
+func seedEpochsInEra(
+	t *testing.T,
+	adapter *NodeAdapter,
+	raw *sql.DB,
+	from uint64,
+	to uint64,
+	eraId uint,
 ) {
 	t.Helper()
 	set, ok := livesettest.LedgerDBOf(adapter.ledgerState.Database())
@@ -968,11 +999,11 @@ func seedEpochs(
 			StartSlot:     epoch * 86400,
 			LengthInSlots: 86400,
 			SlotLength:    1000,
-			EraId:         6,
+			EraId:         eraId,
 		})
 		_, err := raw.Exec(
-			`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (?, ?, 86400, 1000, 6)`,
-			epoch, epoch*86400,
+			`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (?, ?, 86400, 1000, ?)`,
+			epoch, epoch*86400, eraId,
 		)
 		require.NoError(t, err)
 	}
@@ -1969,5 +2000,22 @@ func TestNodeAdapterAddressUTXOsFarPastEnd(t *testing.T) {
 		require.Empty(t, rows)
 		// An offset past the end leaves the address index's total unknown.
 		require.Equal(t, -1, total)
+	}
+}
+
+// The Blockfrost OpenAPI enum for redeemer purpose is
+// spend, mint, cert, reward, vote, propose; it is the tag name, not the
+// Conway script-purpose constructor name.
+func TestRedeemerPurposeMatchesOpenAPIEnum(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[lcommon.RedeemerTag]string{
+		lcommon.RedeemerTagSpend:     "spend",
+		lcommon.RedeemerTagMint:      "mint",
+		lcommon.RedeemerTagCert:      "cert",
+		lcommon.RedeemerTagReward:    "reward",
+		lcommon.RedeemerTagVoting:    "vote",
+		lcommon.RedeemerTagProposing: "propose",
+	} {
+		require.Equal(t, want, redeemerPurpose(tag), "tag %d", tag)
 	}
 }
