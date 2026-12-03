@@ -2733,6 +2733,10 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		if err != nil {
 			return nil, 0, fmt.Errorf("delegation pool key hash: %w", err)
 		}
+		amount, err := a.transactionLovelaceOutput(ctx, row.TxHash)
+		if err != nil {
+			return nil, 0, err
+		}
 		activeEpoch, err := delegationActivationEpoch(
 			a.ledgerState,
 			row.AddedSlot,
@@ -2755,7 +2759,7 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		ret = append(ret, AccountDelegationHistoryInfo{
 			ActiveEpoch: activeEpoch,
 			TxHash:      hex.EncodeToString(row.TxHash),
-			Amount:      "0",
+			Amount:      amount,
 			PoolID:      lcommon.PoolId(poolKeyHash).String(),
 			TxSlot:      txSlot,
 			BlockTime:   blockTime,
@@ -2763,6 +2767,28 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		})
 	}
 	return ret, total, nil
+}
+
+// transactionLovelaceOutput is the lovelace a transaction's outputs carry,
+// which db-sync records as tx.out_sum and Blockfrost reports as a
+// delegation's amount. A transaction the store does not hold, such as one
+// behind a ledger-state import, reports zero.
+func (a *NodeAdapter) transactionLovelaceOutput(
+	ctx context.Context,
+	hash []byte,
+) (string, error) {
+	tx, err := a.db().GetTransactionByHash(ctx, hash, nil)
+	if err != nil {
+		return "", fmt.Errorf("get delegation transaction %x: %w", hash, err)
+	}
+	if tx == nil {
+		return "0", nil
+	}
+	var sum uint64
+	for _, output := range tx.Outputs {
+		sum += uint64(output.Amount)
+	}
+	return strconv.FormatUint(sum, 10), nil
 }
 
 // AccountRegistrationHistory returns registration
