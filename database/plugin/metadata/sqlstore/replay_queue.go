@@ -166,7 +166,7 @@ func (s *Store) reserveReplayOutputIDs(
 	n int,
 ) ([]int64, error) {
 	if n == 0 {
-		return nil, nil
+		return []int64{}, nil
 	}
 	queued := b.queuedOutputs.rows
 	if len(queued) == 0 {
