@@ -48,9 +48,130 @@ func (ls *LedgerState) runChunkedStakeRewardPrecompute(
 	boundarySlot uint64,
 ) error {
 	_, err := ls.runChunkedStakeRewardPrecomputeRound(
-		newEpoch, capturedSlot, boundarySlot,
+		newEpoch, capturedSlot, boundarySlot, ls.rewardInputVersion(),
 	)
 	return err
+}
+
+// fenceRewardPrecompute invalidates a test's background attempt.
+func (ls *LedgerState) fenceRewardPrecompute() {
+	ls.rewardPrecomputeWriteMu.Lock()
+	ls.rewardPrecomputeFence.Add(1)
+	ls.rewardPrecomputeWriteMu.Unlock()
+}
+
+type rewardPrecomputeReadDB struct {
+	ledgerdb.LedgerDB
+	afterBegin func()
+}
+
+func (db rewardPrecomputeReadDB) Begin(
+	ctx context.Context,
+	readWrite bool,
+) ledgerdb.Txn {
+	txn := db.LedgerDB.Begin(ctx, readWrite)
+	if !readWrite {
+		db.afterBegin()
+	}
+	return txn
+}
+
+type rewardPrecomputeReadHost struct {
+	engineHost
+	db ledgerdb.LedgerDB
+}
+
+func (h rewardPrecomputeReadHost) LedgerDB() ledgerdb.LedgerDB { return h.db }
+
+func TestChunkedRewardPrecomputeRejectsEarlierReadView(t *testing.T) {
+	t.Parallel()
+	ls, db := seedMultiPoolRewardPrecomputeFixture(t, 3, 2, 7)
+	ls.rewardPrecomputeChunkPoolsOverride = 1
+	host := rewardPrecomputeReadHost{
+		engineHost: engineHost{ls: ls},
+		db: rewardPrecomputeReadDB{
+			LedgerDB: ls.ledgerDB(),
+			// Simulate the generation change of a rollback while the
+			// read view opens, keeping its mark snapshot unchanged.
+			afterBegin: func() { ls.rewardInputGeneration.Add(2) },
+		},
+	}
+	engine := epochengine.New(epochengine.Config{
+		Logger:                      ls.config.Logger,
+		CardanoNodeConfig:           ls.config.CardanoNodeConfig,
+		RewardUpdateStabilityWindow: ls.rewardUpdateWindowOverride,
+	}, host)
+	const (
+		newEpoch     = uint64(4)
+		capturedSlot = uint64(200)
+		boundarySlot = uint64(1_200)
+	)
+	stale, ok, err := engine.ResolveStakeRewardPrecomputeRound(
+		newEpoch, capturedSlot, boundarySlot,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	done, err := ls.stakeRewardPrecomputeChunkStep(stale)
+	require.NoError(t, err)
+	require.True(t, done)
+	outputs, err := seedDB(t, db).GetRewardPoolOutputs(stale.Epochs.Snapshot, nil)
+	require.NoError(t, err)
+	require.Empty(t, outputs)
+
+	current, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+		newEpoch, capturedSlot, boundarySlot,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	done, err = ls.stakeRewardPrecomputeChunkStep(current)
+	require.NoError(t, err)
+	require.False(t, done)
+	outputs, err = seedDB(t, db).GetRewardPoolOutputs(current.Epochs.Snapshot, nil)
+	require.NoError(t, err)
+	require.Len(t, outputs, 1)
+}
+
+func TestBackgroundRewardPrecomputeLeavesWritesToBoundary(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"chunked", "single pass"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ls, db := seedRewardPrecomputeTimingState(t, 7)
+			const (
+				newEpoch     = uint64(4)
+				capturedSlot = uint64(200)
+				boundarySlot = uint64(1_200)
+			)
+			run := func() {
+				switch mode {
+				case "chunked":
+					round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+						newEpoch, capturedSlot, boundarySlot,
+					)
+					require.NoError(t, err)
+					require.True(t, ok)
+					_, err = ls.stakeRewardPrecomputeChunkStep(round)
+					require.NoError(t, err)
+				case "single pass":
+					require.NoError(t, ls.precomputeStakeRewardsSinglePass(
+						newEpoch, capturedSlot, boundarySlot, ls.rewardInputVersion(),
+					))
+				}
+			}
+			release := ls.beginRewardPrecomputeBoundary()
+			t.Cleanup(release)
+			run()
+			outputs, err := seedDB(t, db).GetRewardPoolOutputs(1, nil)
+			require.NoError(t, err)
+			require.Empty(t, outputs)
+
+			release()
+			run()
+			outputs, err = seedDB(t, db).GetRewardPoolOutputs(1, nil)
+			require.NoError(t, err)
+			require.Len(t, outputs, 1)
+		})
+	}
 }
 
 func chunkedFixtureCredential(domain byte, index uint64) []byte {
