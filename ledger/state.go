@@ -1808,28 +1808,29 @@ type LedgerState struct {
 	chain     *chain.Chain
 	db        *database.Database
 	// ldb, when set, replaces the LedgerDB derived from db; see ledgerDB.
-	ldb                         ledgerdb.LedgerDB
-	chainsyncState              ChainsyncState
-	currentTipBlockNonce        []byte
-	epochCache                  []models.Epoch
-	epochNonceHexCache          map[uint64]epochNonceHexCacheEntry
-	checkpoints                 map[uint64]string // configured chain checkpoints keyed by block number (height)
-	slotsPerKESPeriod           atomic.Uint64
-	forgedBlockChecker          atomic.Pointer[forgedBlockCheckerHolder]
-	slotBattleRecorder          atomic.Pointer[slotBattleRecorderHolder]
-	slotBattles                 slotBattleBook
-	cachedShape                 atomic.Pointer[hardfork.Shape]                  // lazy-built from CardanoNodeConfig; immutable for the LedgerState's lifetime
-	hardForkSummaryCache        atomic.Pointer[hardForkSummaryCacheEntry]       // last hardForkSummaryAnchoredAt result, keyed by publication generation and horizon anchor (see hardfork_summary.go)
-	epochSnapshotHook           atomic.Pointer[epochBoundarySnapshotHookHolder] // epoch-boundary snapshot capture (nil = no mark snapshot is captured)
-	epochSnapshotStakeHook      atomic.Pointer[epochBoundarySnapshotHookHolder] // optional SNAP-point stake read for the authoritative capture (nil = read at persist time)
-	deferredStakeInputsHook     atomic.Pointer[epochBoundaryDeferredStakeInputsHookHolder]
-	currentBoundarySPOStakeHook atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for governance's RATIFY phase (nil = governance falls back to reading the not-yet-written persisted row)
-	reachedTip                  atomic.Bool
-	catchup                     catchupTrace
-	currentTip                  ochainsync.Tip
-	electingVrfMemo             electingVrfMemo // immutable electing VRF key hashes below the stability window (see electing_vrf_memo.go)
-	byronPBFT                   byronPBFTCache
-	currentEpoch                models.Epoch
+	ldb                            ledgerdb.LedgerDB
+	chainsyncState                 ChainsyncState
+	currentTipBlockNonce           []byte
+	epochCache                     []models.Epoch
+	epochNonceHexCache             map[uint64]epochNonceHexCacheEntry
+	checkpoints                    map[uint64]string // configured chain checkpoints keyed by block number (height)
+	slotsPerKESPeriod              atomic.Uint64
+	forgedBlockChecker             atomic.Pointer[forgedBlockCheckerHolder]
+	slotBattleRecorder             atomic.Pointer[slotBattleRecorderHolder]
+	slotBattles                    slotBattleBook
+	cachedShape                    atomic.Pointer[hardfork.Shape]                  // lazy-built from CardanoNodeConfig; immutable for the LedgerState's lifetime
+	hardForkSummaryCache           atomic.Pointer[hardForkSummaryCacheEntry]       // last hardForkSummaryAnchoredAt result, keyed by publication generation and horizon anchor (see hardfork_summary.go)
+	epochSnapshotHook              atomic.Pointer[epochBoundarySnapshotHookHolder] // epoch-boundary snapshot capture (nil = no mark snapshot is captured)
+	epochSnapshotStakeHook         atomic.Pointer[epochBoundarySnapshotHookHolder] // optional SNAP-point stake read for the authoritative capture (nil = read at persist time)
+	deferredStakeInputsHook        atomic.Pointer[epochBoundaryDeferredStakeInputsHookHolder]
+	validationBoundarySPOStakeHook atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for RATIFY in a validation-only rollover, read without touching the snapshot manager's shared pending state
+	currentBoundarySPOStakeHook    atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for governance's RATIFY phase (nil = governance falls back to reading the not-yet-written persisted row)
+	reachedTip                     atomic.Bool
+	catchup                        catchupTrace
+	currentTip                     ochainsync.Tip
+	electingVrfMemo                electingVrfMemo // immutable electing VRF key hashes below the stability window (see electing_vrf_memo.go)
+	byronPBFT                      byronPBFTCache
+	currentEpoch                   models.Epoch
 	// ledgerEpoch is the epoch label carried by cardano-ledger's
 	// NewEpochState. It normally equals currentEpoch.EpochId, but remains at
 	// the last sequential transition when a block jumps over an empty epoch.
@@ -4503,6 +4504,32 @@ func (ls *LedgerState) SetCurrentBoundarySPOStakeHook(
 // stake-rows hook, or nil when none is set.
 func (ls *LedgerState) currentBoundarySPOStakeHookFn() func(ledgerdb.Txn, event.EpochTransitionEvent, uint) ([]*models.PoolStakeSnapshot, error) {
 	if h := ls.currentBoundarySPOStakeHook.Load(); h != nil {
+		return h.fn
+	}
+	return nil
+}
+
+// SetValidationBoundarySPOStakeHook installs (or clears, with a nil fn) the
+// same-boundary SPO stake-rows callback a validation-only rollover's RATIFY
+// uses. It has the contract of SetCurrentBoundarySPOStakeHook, except that fn
+// must leave no trace outside txn, since a validation rollover may not touch
+// the snapshot manager's shared pending boundary.
+func (ls *LedgerState) SetValidationBoundarySPOStakeHook(
+	fn func(ledgerdb.Txn, event.EpochTransitionEvent, uint) ([]*models.PoolStakeSnapshot, error),
+) {
+	if fn == nil {
+		ls.validationBoundarySPOStakeHook.Store(nil)
+		return
+	}
+	ls.validationBoundarySPOStakeHook.Store(
+		&currentBoundarySPOStakeHookHolder{fn: fn},
+	)
+}
+
+// validationBoundarySPOStakeHookFn returns the installed validation stake-rows
+// hook, or nil when none is set.
+func (ls *LedgerState) validationBoundarySPOStakeHookFn() func(ledgerdb.Txn, event.EpochTransitionEvent, uint) ([]*models.PoolStakeSnapshot, error) {
+	if h := ls.validationBoundarySPOStakeHook.Load(); h != nil {
 		return h.fn
 	}
 	return nil
