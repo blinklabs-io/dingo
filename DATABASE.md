@@ -9679,6 +9679,11 @@ slot and counting a missing `tx_index` as 0. On MySQL the key columns are
 `VARBINARY(255)` so the indexes cover the full ordering.
 The quantity of each listed asset is its live holdings, as in
 `/assets/{asset}`.
+A policy filter that counts no minted asset falls back to `PolicyHeld`, an
+`EXISTS` over `asset_identity` (its `(policy_id, name)` unique index) joined to
+`asset_holding`: a policy with a retained holding but no mint history, as a
+snapshot-restored database has, lists as an empty page, and only a policy with
+neither is not found.
 `GetAssetMintBurnHistory` orders one asset's rows by `(slot, tx_index, id)`; a
 negative `quantity` is a burn. `GetAssetTransactions` lists the transactions
 that mint or burn an asset (`asset_mint_burn.tx_hash`), produce an output

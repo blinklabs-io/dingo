@@ -82,6 +82,12 @@ func TestHandleAssetsListEmptyAndInvalid(t *testing.T) {
 	node.assetListErr = errors.New("boom")
 	w = serve(t, node, "/api/v0/assets")
 	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	node = &mockNode{}
+	node.assetListErr = ErrAssetNotFound
+	w = serve(t, node, "/api/v0/assets/policy/"+testPolicy)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "The requested component has not been found.")
 }
 
 func TestHandleAssetListingsMapErrors(t *testing.T) {
