@@ -95,6 +95,11 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 			IOProfileResolutionNotApplicable:   2,
 		},
 	}
+	wantScenarios := map[string]string{
+		"profilesChainsync":  "chainsync",
+		"profilesIdle":       "idle",
+		"profilesTracerOnly": "tracer-only",
+	}
 	gotFamilies := make(map[string]int, len(wantFamilies))
 	gotApplicability := make(map[string]map[string]int, len(wantFamilies))
 	gotResolution := make(map[string]map[string]int, len(wantFamilies))
@@ -117,6 +122,12 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 		}
 		gotResolution[entry.Family][entry.ResolutionInputContract.State]++
 		require.NotEmpty(t, entry.Source)
+		wantScenario := wantScenarios[entry.Family]
+		if wantScenario == "" {
+			wantScenario = "fixed-loaded"
+		}
+		require.Equal(t, wantScenario, entry.Scenario)
+		require.NoError(t, validateIOProfileScenario("catalog", entry.Scenario))
 		require.NoError(t, entry.Applicability.validate())
 		require.NoError(t, entry.ResolutionInputContract.validate(entry.Applicability))
 		require.Contains(t, []string{

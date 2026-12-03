@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -406,6 +407,7 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 		"node": map[string]any{
 			"shutdown_on_slot_synced": nil, "shutdown_on_block_synced": nil,
 			"snapshot_interval_override": 0,
+			"verbatim":                   map[string]any{"EnableP2P": true},
 		},
 		"derived": map[string]any{
 			"delegators_effective": 1, "utxo_stuffed": 0,
@@ -416,6 +418,14 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(resolvedPath, resolvedRaw, 0o600))
 	resolvedDigest, err := experiment.FileSHA256(resolvedPath)
+	require.NoError(t, err)
+	generatorPath := filepath.Join(filepath.Dir(resolvedPath), "generator.json")
+	require.NoError(t, os.WriteFile(
+		generatorPath,
+		[]byte(`{"workload":"fixed-loaded"}`),
+		0o600,
+	))
+	generatorDigest, err := experiment.FileSHA256(generatorPath)
 	require.NoError(t, err)
 	startup := int64(0)
 	inputs := map[string]experiment.IOProfileInput{}
@@ -432,11 +442,15 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 	inputs["resolved-profile"] = experiment.IOProfileInput{
 		Disposition: "artifact", Path: resolvedPath, SHA256: resolvedDigest,
 	}
+	inputs["generator"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: generatorPath, SHA256: generatorDigest,
+	}
 	profile := experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               entry.Name,
 		Family:             entry.Family,
 		Scenario:           "fixed-loaded",
+		EnableP2P:          true,
 		PopulationIdentity: entry.PopulationIdentity,
 		MeasurementNS:      3_000_000_000,
 		Genesis: experiment.IOProfileGenesis{
@@ -484,6 +498,22 @@ func TestResourceRecordingRetainsUnavailableIOProjection(t *testing.T) {
 					var plan resourcePlan
 					require.NoError(t, json.Unmarshal(rows[i].Data, &plan))
 					plan.IOProfile = &profile
+					plan.Generator = &experiment.GeneratorPlan{
+						Process: experiment.ProcessSpec{
+							Name: "generator", Generation: 1,
+							Executable: "/fixture/generator",
+							Directory:  filepath.Dir(generatorPath),
+							StateDirectory: filepath.Join(
+								filepath.Dir(generatorPath),
+								"generator-state",
+							),
+							SHA256: strings.Repeat("b", 64),
+							InputFiles: map[string]string{
+								generatorPath: generatorDigest,
+							},
+						},
+						DeclaredOffers: profile.Generator.TransactionCount,
+					}
 					plan.Nodes[0].Process.InputFiles = map[string]string{
 						resolvedPath: resolvedDigest,
 					}

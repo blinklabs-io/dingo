@@ -145,6 +145,58 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	}, map[string]string{path: digest}
 }
 
+func rewriteIOProfileFixture(
+	t *testing.T,
+	profile *IOProfileResolution,
+	declared map[string]string,
+	mutate func(map[string]any),
+) {
+	t.Helper()
+	path := profile.Inputs["resolved-profile"].Path
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var document map[string]any
+	require.NoError(t, json.Unmarshal(raw, &document))
+	mutate(document)
+	raw, err = json.Marshal(document)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	digest, err := FileSHA256(path)
+	require.NoError(t, err)
+	declared[path] = digest
+	for name, input := range profile.Inputs {
+		if input.Path == path {
+			input.SHA256 = digest
+			profile.Inputs[name] = input
+		}
+	}
+}
+
+func nonGeneratorIOScenarioFixture(
+	t *testing.T,
+	scenario string,
+	mutate func(*ioResolvedProfile),
+) (IOProfileResolution, ioResolvedProfile, ioProfileScenarioContract) {
+	t.Helper()
+	profile := IOProfileResolution{
+		Scenario: scenario,
+		Inputs: map[string]IOProfileInput{
+			"generator": {
+				Disposition: "not-applicable",
+				Reason:      scenario + " has no transaction generator",
+			},
+		},
+	}
+	resolved := ioResolvedProfile{Scenario: scenario}
+	resolved.Generator.Epochs = json.Number("0")
+	resolved.Generator.InitCooldown = json.Number("-1")
+	resolved.Derived.GeneratorDuration = json.Number("0")
+	mutate(&resolved)
+	contract, err := resolved.scenarioContract()
+	require.NoError(t, err)
+	return profile, resolved, contract
+}
+
 func TestIOProfileResolutionRequiresResolvedP2P(t *testing.T) {
 	t.Parallel()
 	tests := map[string]struct {
@@ -226,7 +278,7 @@ func TestIOProfileResolutionPinsResolvedScenario(t *testing.T) {
 			name:             "resolved scenario differs",
 			declaredScenario: "fixed-loaded",
 			resolvedScenario: "idle",
-			wantError:        "declared IO scenario differs from the resolved profile",
+			wantError:        "resolved IO scenario differs from the profile catalog",
 		},
 		{
 			name:             "declared scenario missing",
@@ -282,6 +334,30 @@ func TestIOProfileResolutionPinsResolvedScenario(t *testing.T) {
 				[]string{"node-0"},
 				declared,
 			), test.wantError)
+		})
+	}
+}
+
+func TestIOProfileResolutionCannotReclassifyCatalogScenario(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"chainsync", "idle"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			profile, declared := ioProfileFixture(t)
+			profile.Scenario = scenario
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					document["scenario"] = scenario
+				},
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				[]string{"node-0"},
+				declared,
+			), "declared IO scenario differs from the profile catalog")
 		})
 	}
 }
@@ -382,12 +458,13 @@ func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(
 		Disposition: "not-applicable",
 		Reason:      "profile has no transaction workload",
 	}
-	require.NoError(t, profile.Validate(
+	require.ErrorContains(t, profile.Validate(
 		profile.MeasurementNS,
 		[]string{"node-0"},
 		declared,
-	))
+	), "fixed-loaded IO profile requires a generator artifact")
 
+	profile, declared = ioProfileFixture(t)
 	settings := profile.NodeSettings["node-0"]
 	settings.RuntimeOptions = nil
 	profile.NodeSettings["node-0"] = settings
@@ -407,6 +484,147 @@ func TestIOProfileResolutionPreservesApplicabilityAndEffectiveSettings(
 		[]string{"node-0"},
 		declared,
 	), "must be an artifact")
+}
+
+func TestIOProfileResolutionIgnoresIdleGeneratorDefaults(t *testing.T) {
+	t.Parallel()
+	profile, resolved, contract := nonGeneratorIOScenarioFixture(
+		t,
+		"idle",
+		func(*ioResolvedProfile) {},
+	)
+	require.NoError(t, profile.validateScenarioResolution(resolved, contract))
+
+	generatorInput := profile.Inputs["generator"]
+	profile.Inputs["generator"] = IOProfileInput{Disposition: "artifact"}
+	require.ErrorContains(t, profile.validateScenarioResolution(
+		resolved,
+		contract,
+	), "requires generator input to be not applicable")
+	profile.Inputs["generator"] = generatorInput
+
+	profile.Generator.TransactionCount = 1
+	require.ErrorContains(t, profile.validateScenarioResolution(
+		resolved,
+		contract,
+	), "must declare a zero generator workload")
+	profile.Generator = IOProfileGenerator{}
+
+	profile.Plutus = &IOProfilePlutus{Type: "unexpected"}
+	require.ErrorContains(t, profile.validateScenarioResolution(
+		resolved,
+		contract,
+	), "must not declare a Plutus workload")
+}
+
+func TestIOProfileResolutionRetainsChainsyncTarget(t *testing.T) {
+	t.Parallel()
+	profile, resolved, contract := nonGeneratorIOScenarioFixture(
+		t,
+		"chainsync",
+		func(resolved *ioResolvedProfile) {
+			target := json.Number("42")
+			shutdown := json.Number("42")
+			resolved.Node.ShutdownOnSlotSynced = &target
+			resolved.Derived.ShutdownTime = &shutdown
+		},
+	)
+	target := uint64(42)
+	shutdownTime := int64(42 * time.Second)
+	profile.Lifecycle.ShutdownOnSlotSynced = &target
+	profile.Lifecycle.ShutdownTimeNS = &shutdownTime
+	require.NoError(t, profile.validateScenarioResolution(resolved, contract))
+}
+
+func TestIOProfileResolutionRejectsIdleTermination(t *testing.T) {
+	t.Parallel()
+	tests := map[string]func(*ioResolvedProfile){
+		"slot target": func(resolved *ioResolvedProfile) {
+			value := json.Number("42")
+			resolved.Node.ShutdownOnSlotSynced = &value
+		},
+		"block target": func(resolved *ioResolvedProfile) {
+			value := json.Number("1")
+			resolved.Node.ShutdownOnBlockSynced = &value
+		},
+		"shutdown time": func(resolved *ioResolvedProfile) {
+			value := json.Number("42")
+			resolved.Derived.ShutdownTime = &value
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, resolved, contract := nonGeneratorIOScenarioFixture(
+				t,
+				"idle",
+				func(resolved *ioResolvedProfile) {
+					mutate(resolved)
+				},
+			)
+			require.ErrorContains(t, profile.validateScenarioResolution(
+				resolved,
+				contract,
+			), "idle IO profile must not declare node shutdown")
+		})
+	}
+}
+
+func TestIOProfileResolutionRequiresOnePositiveChainsyncTarget(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		slot      string
+		block     string
+		wantError string
+	}{
+		"missing": {
+			wantError: "requires exactly one node shutdown target",
+		},
+		"zero": {
+			slot:      "0",
+			wantError: "node shutdown target must be positive",
+		},
+		"multiple": {
+			slot: "42", block: "1",
+			wantError: "requires exactly one node shutdown target",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile, resolved, contract := nonGeneratorIOScenarioFixture(
+				t,
+				"chainsync",
+				func(resolved *ioResolvedProfile) {
+					if test.slot != "" {
+						value := json.Number(test.slot)
+						resolved.Node.ShutdownOnSlotSynced = &value
+					}
+					if test.block != "" {
+						value := json.Number(test.block)
+						resolved.Node.ShutdownOnBlockSynced = &value
+					}
+				},
+			)
+			require.ErrorContains(t, profile.validateScenarioResolution(
+				resolved,
+				contract,
+			), test.wantError)
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsTracerOnlyProfile(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	profile.Name = "tracer-only"
+	profile.Family = "profilesTracerOnly"
+	profile.Scenario = "tracer-only"
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "tracer-only scenario has no measured node process")
 }
 
 func TestIOProfileResolutionBindsWorkBenchSnapshotSchedule(t *testing.T) {

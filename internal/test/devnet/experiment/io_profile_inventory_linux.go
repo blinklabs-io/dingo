@@ -65,6 +65,7 @@ type IOProfileResolutionInputContract struct {
 type IOProfileCatalogEntry struct {
 	Name                    string                           `json:"name"`
 	Family                  string                           `json:"family"`
+	Scenario                string                           `json:"scenario"`
 	PopulationIdentity      string                           `json:"population_identity"`
 	Source                  string                           `json:"source"`
 	Applicability           IOProfileApplicability           `json:"applicability"`
@@ -304,7 +305,8 @@ var ioProfileCatalog = catalogEntries(
 		"model-value-test",
 	),
 	// profilesChainsync, profilesIdle, and profilesTracerOnly.
-	profileNames(
+	profileNamesForScenario(
+		"chainsync",
 		"profilesChainsync",
 		IOProfilePopulationDefined,
 		chainsyncProfileSource,
@@ -315,7 +317,8 @@ var ioProfileCatalog = catalogEntries(
 		"chainsync-early-alonzo",
 		"chainsync-early-alonzo-notracer",
 	),
-	profileNames(
+	profileNamesForScenario(
+		"idle",
 		"profilesIdle",
 		IOProfilePopulationDefined,
 		idleProfileSource,
@@ -324,7 +327,8 @@ var ioProfileCatalog = catalogEntries(
 		"devops",
 		"idle",
 	),
-	profileNames(
+	profileNamesForScenario(
+		"tracer-only",
 		"profilesTracerOnly",
 		IOProfilePopulationDefined,
 		tracerOnlyProfileSource,
@@ -529,6 +533,13 @@ func (i IOProfileInventory) Validate() error {
 				entry.Name,
 			)
 		}
+		if err := validateIOProfileScenario("catalog", entry.Scenario); err != nil {
+			return fmt.Errorf(
+				"IO profile catalog scenario for %s: %w",
+				entry.Name,
+				err,
+			)
+		}
 		if err := entry.ResolutionInputContract.validate(entry.Applicability); err != nil {
 			return fmt.Errorf(
 				"IO profile catalog resolution input contract for %s: %w",
@@ -611,11 +622,31 @@ func profileNames(
 	applicability IOProfileApplicability,
 	resolution IOProfileResolutionInputContract, names ...string,
 ) []IOProfileCatalogEntry {
+	return profileNamesForScenario(
+		"fixed-loaded",
+		family,
+		populationIdentity,
+		source,
+		applicability,
+		resolution,
+		names...,
+	)
+}
+
+func profileNamesForScenario(
+	scenario string,
+	family string,
+	populationIdentity string,
+	source string,
+	applicability IOProfileApplicability,
+	resolution IOProfileResolutionInputContract, names ...string,
+) []IOProfileCatalogEntry {
 	ret := make([]IOProfileCatalogEntry, 0, len(names))
 	for _, name := range names {
 		ret = append(ret, IOProfileCatalogEntry{
 			Name:                    name,
 			Family:                  family,
+			Scenario:                scenario,
 			PopulationIdentity:      populationIdentity,
 			Source:                  source,
 			Applicability:           applicability,

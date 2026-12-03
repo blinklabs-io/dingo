@@ -157,8 +157,9 @@ type IOProfileGenesis struct {
 	FutureOffsetNS         int64  `json:"future_offset_ns"`
 }
 
-// IOProfileLifecycle retains the resolved generator and node termination
-// contract. Nil shutdown fields remain distinct from zero-valued targets.
+// IOProfileLifecycle retains the scenario-applicable generator and node
+// termination contract. Nil shutdown fields remain distinct from zero-valued
+// targets.
 type IOProfileLifecycle struct {
 	GeneratorEpochs       uint64  `json:"generator_epochs"`
 	GeneratorDurationNS   int64   `json:"generator_duration_ns"`
@@ -357,7 +358,10 @@ func (p IOProfileResolution) Validate(
 			return err
 		}
 	}
-	if err := p.validateResolved(p.Inputs["resolved-profile"]); err != nil {
+	if err := p.validateResolved(
+		p.Inputs["resolved-profile"],
+		entry.Scenario,
+	); err != nil {
 		return err
 	}
 	if uint64(len(eligibleNodes)) != p.Topology.measuredNodes() {
@@ -454,8 +458,15 @@ type ioResolvedProfile struct {
 	} `json:"derived"`
 }
 
+type ioProfileScenarioContract struct {
+	name               string
+	usesGenerator      bool
+	requiresSyncTarget bool
+}
+
 func (p IOProfileResolution) validateResolved(
 	input IOProfileInput,
+	expectedScenario string,
 ) error {
 	if input.Disposition != "artifact" {
 		return errors.New("resolved IO profile must be an artifact")
@@ -483,16 +494,28 @@ func (p IOProfileResolution) validateResolved(
 			"resolved IO profile name differs from its declared identity",
 		)
 	}
+	if err = validateIOProfileScenario("catalog", expectedScenario); err != nil {
+		return err
+	}
 	if err = validateIOProfileScenario("declared", p.Scenario); err != nil {
 		return err
+	}
+	if p.Scenario != expectedScenario {
+		return errors.New(
+			"declared IO scenario differs from the profile catalog",
+		)
 	}
 	if err = validateIOProfileScenario("resolved", resolved.Scenario); err != nil {
 		return err
 	}
-	if resolved.Scenario != p.Scenario {
+	if resolved.Scenario != expectedScenario {
 		return errors.New(
-			"declared IO scenario differs from the resolved profile",
+			"resolved IO scenario differs from the profile catalog",
 		)
+	}
+	contract, err := resolved.scenarioContract()
+	if err != nil {
+		return err
 	}
 	if resolved.Node.Verbatim.EnableP2P == nil {
 		return errors.New("resolved IO profile EnableP2P is missing")
@@ -523,23 +546,8 @@ func (p IOProfileResolution) validateResolved(
 			"declared IO topology differs from the resolved profile",
 		)
 	}
-	wantLifecycle, err := resolved.lifecycle()
-	if err != nil {
+	if err = p.validateScenarioResolution(resolved, contract); err != nil {
 		return err
-	}
-	if !p.Lifecycle.equal(wantLifecycle) {
-		return errors.New(
-			"declared IO lifecycle differs from the resolved profile",
-		)
-	}
-	wantGenerator, err := resolved.generatorWorkload()
-	if err != nil {
-		return err
-	}
-	if p.Generator != wantGenerator {
-		return errors.New(
-			"declared IO generator workload differs from the resolved profile",
-		)
 	}
 	wantSnapshots, err := resolved.snapshotPolicy(p.Genesis.SlotDurationNS)
 	if err != nil {
@@ -553,18 +561,103 @@ func (p IOProfileResolution) validateResolved(
 			)
 		}
 	}
-	wantPlutus, err := resolved.plutusWorkload(wantGenerator)
+	return nil
+}
+
+func (p IOProfileResolution) validateScenarioResolution(
+	resolved ioResolvedProfile,
+	contract ioProfileScenarioContract,
+) error {
+	if err := contract.validateGeneratorInput(p.Inputs["generator"]); err != nil {
+		return err
+	}
+	wantLifecycle, err := resolved.lifecycle(contract)
 	if err != nil {
 		return err
 	}
+	if !p.Lifecycle.equal(wantLifecycle) {
+		return errors.New(
+			"declared IO lifecycle differs from the resolved profile",
+		)
+	}
+	wantGenerator := IOProfileGenerator{}
+	if contract.usesGenerator {
+		wantGenerator, err = resolved.generatorWorkload()
+		if err != nil {
+			return err
+		}
+	}
+	if p.Generator != wantGenerator {
+		if contract.usesGenerator {
+			return errors.New(
+				"declared IO generator workload differs from the resolved profile",
+			)
+		}
+		return fmt.Errorf(
+			"%s IO profile must declare a zero generator workload",
+			contract.name,
+		)
+	}
+	var wantPlutus *IOProfilePlutus
+	if contract.usesGenerator {
+		wantPlutus, err = resolved.plutusWorkload(wantGenerator)
+		if err != nil {
+			return err
+		}
+	}
 	if !p.Plutus.equal(wantPlutus) {
+		if !contract.usesGenerator {
+			return fmt.Errorf(
+				"%s IO profile must not declare a Plutus workload",
+				contract.name,
+			)
+		}
 		return errors.New(
 			"declared IO Plutus workload differs from the resolved profile",
 		)
 	}
-	if p.MeasurementNS != wantLifecycle.GeneratorDurationNS {
+	if contract.usesGenerator &&
+		p.MeasurementNS != wantLifecycle.GeneratorDurationNS {
 		return errors.New(
 			"IO measurement duration differs from the resolved generator duration",
+		)
+	}
+	return nil
+}
+
+func (p ioResolvedProfile) scenarioContract() (
+	ioProfileScenarioContract,
+	error,
+) {
+	if err := validateIOProfileScenario("resolved", p.Scenario); err != nil {
+		return ioProfileScenarioContract{}, err
+	}
+	contract := ioProfileScenarioContract{name: p.Scenario}
+	switch p.Scenario {
+	case "fixed-loaded":
+		contract.usesGenerator = true
+	case "chainsync":
+		contract.requiresSyncTarget = true
+	case "idle", "tracer-only":
+	}
+	return contract, nil
+}
+
+func (c ioProfileScenarioContract) validateGeneratorInput(
+	input IOProfileInput,
+) error {
+	if c.usesGenerator {
+		if input.Disposition != "artifact" {
+			return errors.New(
+				"fixed-loaded IO profile requires a generator artifact",
+			)
+		}
+		return nil
+	}
+	if input.Disposition != "not-applicable" {
+		return fmt.Errorf(
+			"%s IO profile requires generator input to be not applicable",
+			c.name,
 		)
 	}
 	return nil
@@ -993,18 +1086,79 @@ func ioSecondsNS(value json.Number) (int64, error) {
 	return nanoseconds.Num().Int64(), nil
 }
 
-func (p ioResolvedProfile) lifecycle() (IOProfileLifecycle, error) {
+func (p ioResolvedProfile) lifecycle(
+	contract ioProfileScenarioContract,
+) (IOProfileLifecycle, error) {
+	termination, err := p.nodeTermination()
+	if err != nil {
+		return IOProfileLifecycle{}, err
+	}
+	result := termination
+	if contract.usesGenerator {
+		generator, generatorErr := p.generatorLifecycle()
+		if generatorErr != nil {
+			return result, generatorErr
+		}
+		result.GeneratorEpochs = generator.GeneratorEpochs
+		result.GeneratorDurationNS = generator.GeneratorDurationNS
+		result.InitCooldownNS = generator.InitCooldownNS
+	}
+	if contract.requiresSyncTarget {
+		if (result.ShutdownOnSlotSynced == nil) ==
+			(result.ShutdownOnBlockSynced == nil) {
+			return result, errors.New(
+				"chainsync IO profile requires exactly one node shutdown target",
+			)
+		}
+		if result.ShutdownOnSlotSynced != nil &&
+			*result.ShutdownOnSlotSynced == 0 ||
+			result.ShutdownOnBlockSynced != nil &&
+				*result.ShutdownOnBlockSynced == 0 {
+			return result, errors.New(
+				"chainsync IO profile node shutdown target must be positive",
+			)
+		}
+	}
+	if contract.name == "idle" &&
+		(result.ShutdownOnSlotSynced != nil ||
+			result.ShutdownOnBlockSynced != nil ||
+			result.ShutdownTimeNS != nil) {
+		return result, errors.New(
+			"idle IO profile must not declare node shutdown",
+		)
+	}
+	return result, nil
+}
+
+func (p ioResolvedProfile) generatorLifecycle() (IOProfileLifecycle, error) {
 	var result IOProfileLifecycle
 	var err error
-	if result.GeneratorEpochs, err = ioUint64("generator epochs", p.Generator.Epochs); err != nil {
+	if result.GeneratorEpochs, err = ioUint64(
+		"generator epochs",
+		p.Generator.Epochs,
+	); err != nil {
 		return result, err
 	}
-	if result.GeneratorDurationNS, err = ioSecondsNS(p.Derived.GeneratorDuration); err != nil {
+	if result.GeneratorDurationNS, err = ioSecondsNS(
+		p.Derived.GeneratorDuration,
+	); err != nil {
 		return result, fmt.Errorf("resolved IO generator duration: %w", err)
 	}
-	if result.InitCooldownNS, err = ioSecondsNS(p.Generator.InitCooldown); err != nil {
+	if result.InitCooldownNS, err = ioSecondsNS(
+		p.Generator.InitCooldown,
+	); err != nil {
 		return result, fmt.Errorf("resolved IO generator cooldown: %w", err)
 	}
+	if result.GeneratorEpochs == 0 || result.GeneratorDurationNS <= 0 ||
+		result.InitCooldownNS < 0 {
+		return result, errors.New("resolved IO lifecycle is incomplete")
+	}
+	return result, nil
+}
+
+func (p ioResolvedProfile) nodeTermination() (IOProfileLifecycle, error) {
+	var result IOProfileLifecycle
+	var err error
 	if result.ShutdownOnSlotSynced, err = ioOptionalUint64(
 		"shutdown slot",
 		p.Node.ShutdownOnSlotSynced,
@@ -1023,10 +1177,6 @@ func (p ioResolvedProfile) lifecycle() (IOProfileLifecycle, error) {
 			return result, fmt.Errorf("resolved IO shutdown time: %w", parseErr)
 		}
 		result.ShutdownTimeNS = &value
-	}
-	if result.GeneratorEpochs == 0 || result.GeneratorDurationNS <= 0 ||
-		result.InitCooldownNS < 0 {
-		return result, errors.New("resolved IO lifecycle is incomplete")
 	}
 	return result, nil
 }

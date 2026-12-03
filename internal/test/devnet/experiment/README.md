@@ -661,6 +661,15 @@ targeted profiles fail closed when the target is already reached at readiness,
 when their slot-derived shutdown time is inconsistent, or when combined with
 fixed-offset actions or an external peer.
 
+The catalog-pinned scenario and the checksummed resolved scenario must match
+before the scenario determines which lifecycle fields apply.
+`fixed-loaded` requires the generator artifact and binds its workload, Plutus
+configuration, epochs, cooldown and duration. `chainsync` and `idle` require an
+explicitly non-applicable generator input and zero declared generator state;
+generator defaults present in the resolved document do not become workload or
+measurement settings. `chainsync` retains exactly one positive selected-chain
+shutdown target. `idle` has no selected-chain or wall-clock shutdown target.
+
 Both fixed-trial benchmark entrypoints write `resources.json` only after durable
 recording verification. When the plan declares an `io_analysis` reference
 report alongside its resolved `io_profile`, they also write `io-analysis.json`.
