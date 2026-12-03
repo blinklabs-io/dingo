@@ -154,6 +154,22 @@ func TestGovernanceDescriptionIsLedgerJSON(t *testing.T) {
 			},
 			want: `{"tag":"ParameterChange","contents":[null,{"utxoCostPerByte":3000},null]}`,
 		},
+		"quorum at 19 decimal places": {
+			action: &lcommon.UpdateCommitteeGovAction{
+				Credentials: []lcommon.Credential{},
+				CredEpochs:  map[*lcommon.Credential]uint64{},
+				Quorum:      cbor.Rat{Rat: big.NewRat(1, 524288)},
+			},
+			want: `{"tag":"UpdateCommittee","contents":[null,[],{},{"numerator":1,"denominator":524288}]}`,
+		},
+		"quorum at 18 decimal places": {
+			action: &lcommon.UpdateCommitteeGovAction{
+				Credentials: []lcommon.Credential{},
+				CredEpochs:  map[*lcommon.Credential]uint64{},
+				Quorum:      cbor.Rat{Rat: big.NewRat(1, 262144)},
+			},
+			want: `{"tag":"UpdateCommittee","contents":[null,[],{},0.000003814697265625]}`,
+		},
 		"quorum past 19 decimal places": {
 			action: &lcommon.UpdateCommitteeGovAction{
 				Credentials: []lcommon.Credential{},

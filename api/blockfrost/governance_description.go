@@ -68,9 +68,10 @@ func ledgerRewardAccount(addr *lcommon.Address) map[string]any {
 }
 
 // ledgerRational is a unit interval as the ledger renders it: a JSON number
-// when the value has a finite decimal expansion of at most 19 places, as
+// when the value has a finite decimal expansion of fewer than 19 places, as
 // 0.66 does, and its numerator and denominator otherwise, as for 7/19 or
-// 1/1048576 (BoundedRatio's ToJSON, limited to maxDecimalsWord64).
+// 1/524288 (BoundedRatio's ToJSON: the expansion is limited to
+// maxDecimalsWord64 = 19 places and fails on reaching it).
 func ledgerRational(r *big.Rat) any {
 	if r == nil {
 		return nil
@@ -86,7 +87,7 @@ func ledgerRational(r *big.Rat) any {
 		}
 	}
 	decimals := max(places[2], places[5])
-	if !rest.IsInt64() || rest.Int64() != 1 || decimals > maxLedgerDecimals {
+	if !rest.IsInt64() || rest.Int64() != 1 || decimals >= maxLedgerDecimals {
 		return map[string]any{
 			"numerator":   r.Num(),
 			"denominator": r.Denom(),
@@ -95,8 +96,9 @@ func ledgerRational(r *big.Rat) any {
 	return json.Number(r.FloatString(decimals))
 }
 
-// maxLedgerDecimals is the most decimal places the ledger renders a ratio
-// with before falling back to its numerator and denominator.
+// maxLedgerDecimals is the decimal places at which the ledger stops
+// rendering a ratio as a number and falls back to its numerator and
+// denominator.
 const maxLedgerDecimals = 19
 
 func ledgerRat(r *cbor.Rat) any {
