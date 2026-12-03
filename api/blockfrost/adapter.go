@@ -2778,6 +2778,12 @@ func (a *NodeAdapter) transactionLovelaceOutput(
 	hash []byte,
 ) (string, error) {
 	tx, err := a.db().GetTransactionByHash(ctx, hash, nil)
+	if errors.Is(err, dbtypes.ErrHistoryExpired) {
+		// The transaction's metadata named an expired block. The amount
+		// is reported as zero, as for a transaction the store does not
+		// hold, rather than failing the whole page.
+		return "0", nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("get delegation transaction %x: %w", hash, err)
 	}

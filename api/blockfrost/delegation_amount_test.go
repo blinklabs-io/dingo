@@ -17,6 +17,7 @@ package blockfrost
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -48,7 +49,8 @@ func TestNodeAdapterDelegationAmountIsTransactionOutput(t *testing.T) {
 	pool := bytes.Repeat([]byte{0x63}, lcommon.Blake2b224Size)
 	delegTx := bytes.Repeat([]byte{0x64}, 32)
 	importedTx := bytes.Repeat([]byte{0x65}, 32)
-	store := &malformedHashStore{
+	expiredTx := bytes.Repeat([]byte{0x66}, 32)
+	history := &malformedHashStore{
 		delegations: []models.AccountDelegationHistoryRow{
 			{
 				PoolKeyHash: pool,
@@ -62,7 +64,17 @@ func TestNodeAdapterDelegationAmountIsTransactionOutput(t *testing.T) {
 				TxSlot:      10,
 				BlockHash:   block.Hash().Bytes(),
 			},
+			{
+				PoolKeyHash: pool,
+				TxHash:      expiredTx,
+				TxSlot:      10,
+				BlockHash:   block.Hash().Bytes(),
+			},
 		},
+	}
+	store := &expiredTransactionStore{
+		malformedHashStore: history,
+		expired:            expiredTx,
 	}
 	adapter, raw, db := newDBBackedAdapterWithIndexer(
 		t,
@@ -114,8 +126,8 @@ func TestNodeAdapterDelegationAmountIsTransactionOutput(t *testing.T) {
 		PaginationParams{Count: 10, Page: 1},
 	)
 	require.NoError(t, err)
-	require.Equal(t, 2, total)
-	require.Len(t, rows, 2)
+	require.Equal(t, 3, total)
+	require.Len(t, rows, 3)
 	assert.Equal(t, "10000816943", rows[0].Amount)
 	assert.Equal(
 		t,
@@ -123,4 +135,27 @@ func TestNodeAdapterDelegationAmountIsTransactionOutput(t *testing.T) {
 		rows[1].Amount,
 		"a transaction the store does not hold",
 	)
+	assert.Equal(
+		t,
+		"0",
+		rows[2].Amount,
+		"a transaction whose metadata names an expired block",
+	)
+}
+
+// expiredTransactionStore reports one transaction's metadata as naming an
+// expired block, as a history-expiry node does.
+type expiredTransactionStore struct {
+	*malformedHashStore
+	expired []byte
+}
+
+func (s *expiredTransactionStore) GetTransactionByHash(
+	hash []byte,
+	txn types.Txn,
+) (*models.Transaction, error) {
+	if bytes.Equal(hash, s.expired) {
+		return nil, fmt.Errorf("transaction metadata: %w", types.ErrHistoryExpired)
+	}
+	return s.malformedHashStore.GetTransactionByHash(hash, txn)
 }
