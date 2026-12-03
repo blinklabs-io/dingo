@@ -334,6 +334,13 @@ type MidnightRegistration struct {
 	BlockTimestampMs int64
 }
 
+type MintedAsset struct {
+	PolicyID     []byte
+	Name         []byte
+	FirstSlot    int64
+	FirstTxIndex int64
+}
+
 type NetworkDonation struct {
 	ID     int64
 	Slot   int64

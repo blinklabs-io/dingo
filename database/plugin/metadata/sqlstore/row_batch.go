@@ -439,6 +439,13 @@ func (b *rowBatch) flush(
 					"insert %s rows: %w", entry.shape.table, err,
 				)
 			}
+			if entry.shape.name == assetMintBurnShape.name {
+				if err := s.recordMintedAssets(
+					ctx, db, entry.rows[start:end], parameterLimit,
+				); err != nil {
+					return err
+				}
+			}
 			if entry.shape.name == utxoAddressShape.name {
 				ids := make([]int64, 0, end-start)
 				for _, row := range entry.rows[start:end] {

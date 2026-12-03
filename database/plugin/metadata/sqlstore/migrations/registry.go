@@ -127,6 +127,7 @@ const (
 	poolLiveStakeFundedSchemaRelease                    = "pool-live-stake-funded"
 	indexerCborOffsetColumnsSchemaRelease               = "indexer-cbor-offset-columns"
 	utxoSpendRowsSchemaRelease                          = "utxo-spend-rows"
+	mintedAssetSummarySchemaRelease                     = "minted-asset-summary"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -690,6 +691,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = utxoSpendRowsBackfill(dialect)
 			migration.BatchSize = utxoSpendRowsBatchSize
+		}
+		if version.Name == mintedAssetSummarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = mintedAssetSummaryBackfill
+			migration.BatchSize = mintedAssetSummaryBatchPolicies
 		}
 		ret = append(ret, migration)
 	}
