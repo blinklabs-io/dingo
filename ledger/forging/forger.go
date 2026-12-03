@@ -5365,9 +5365,9 @@ func (l leiosSelectionLimits) expired() bool {
 
 // leiosEBCaps bounds the manifest a single endorser block may carry. The
 // zero value imposes no cap, matching the behaviour before these existed.
-// They are a backstop for the slot deadline: when the slot clock cannot
-// answer, the deadline is absent and only these keep construction cost and
-// wire size from scaling without limit with mempool depth.
+// They are an independent backstop to the selection deadline: the deadline
+// bounds elapsed time even when the slot clock cannot answer, while these
+// keep construction cost and wire size bounded and may stop selection first.
 type leiosEBCaps struct {
 	// maxRefs caps the number of transaction references.
 	maxRefs uint64
