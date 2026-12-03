@@ -129,7 +129,7 @@ func (u *Uint64) Scan(val any) error {
 
 // NullableHash is a byte slice that serializes to SQL NULL when empty,
 // rather than to an empty blob. It is used for nullable foreign-key columns
-// that reference transaction(hash) (e.g. utxo.spent_at_tx_id) and are unset
+// that reference transaction(hash) (e.g. a spend's spender) and are unset
 // until the UTxO is spent/referenced.
 //
 // Without a custom driver.Valuer, an empty/nil []byte can be bound by some

@@ -868,7 +868,7 @@ func TestTransactionForeignKeyChildColumnsAreIndexed(t *testing.T) {
 	named := []child{
 		{"applied_transaction", "tx_id"},
 		{"utxo", "tx_id"},
-		{"utxo", "spent_at_tx_id"},
+		{"utxo_spend", "spender_tx_id"},
 		{"utxo", "collateral_return_for_tx_id"},
 		{"utxo_reference_edge", "tx_id"},
 		{"utxo_collateral_edge", "tx_id"},
@@ -915,7 +915,7 @@ ORDER BY m.name, fk."from"`)
 	}
 	require.Subset(t, declared(), []child{
 		{"utxo", "tx_id"},
-		{"utxo", "spent_at_tx_id"},
+		{"utxo_spend", "spender_tx_id"},
 		{"utxo", "collateral_return_for_tx_id"},
 		{"applied_transaction", "tx_id"},
 	}, "the schema must declare the utxo foreign keys to transaction(id)")

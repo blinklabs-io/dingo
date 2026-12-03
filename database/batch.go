@@ -69,6 +69,36 @@ func (d *Database) FlushBatch(
 	return d.transactionStore().FlushBatch(acc, metadataTxn)
 }
 
+// ResolveBatchIdentities resolves the identity rows of the transactions and
+// blocks a batch is about to apply, when the metadata provider can do so
+// ahead of them. Providers without the capability resolve each row as it is
+// applied.
+func (d *Database) ResolveBatchIdentities(
+	acc BatchAccumulator,
+	txn *Txn,
+	transactionHashes [][]byte,
+	blockHashes [][]byte,
+) error {
+	if acc == nil || txn == nil ||
+		(len(transactionHashes) == 0 && len(blockHashes) == 0) {
+		return nil
+	}
+	if err := d.requireStore("ResolveBatchIdentities"); err != nil {
+		return err
+	}
+	resolver, ok := d.transactionStore().(metadata.BatchIdentityResolver)
+	if !ok {
+		return nil
+	}
+	metadataTxn := txn.Metadata()
+	if metadataTxn == nil {
+		return types.ErrNilTxn
+	}
+	return resolver.ResolveBatchIdentities(
+		acc, metadataTxn, transactionHashes, blockHashes,
+	)
+}
+
 // EnableLeiosClosureUtxoOverlay enables retained UTxO staging when the
 // provider supports the complete closure. Unsupported providers or closures
 // continue through the ordinary ordered API writer.
@@ -327,7 +357,8 @@ func (d *Database) SetTransactionBatchedWithOpts(
 
 	produced := tx.Produced()
 	offsetData := EncodeTxOffset(&txOffset)
-	if !opts.OffsetsPersisted {
+	inRow := entriesRideWithRows(blob)
+	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
 		}
@@ -349,7 +380,7 @@ func (d *Database) SetTransactionBatchedWithOpts(
 				point.Slot,
 			)
 		}
-		if opts.OffsetsPersisted || d.liveUtxo {
+		if opts.OffsetsPersisted || d.liveUtxo || inRow {
 			// Offset is required to be computed (validated above) so a
 			// regression in the indexer is still caught, but the blob
 			// write itself is elided.
@@ -379,6 +410,8 @@ func (d *Database) SetTransactionBatchedWithOpts(
 	if setter, ok := acc.(types.PayloadLocatorSetter); ok && offsets != nil {
 		setter.SetPayloadLocator(offsets.Payloads)
 	}
+	bindCborOffsets(blob, metadataTxn, offsets)
+	bindCborOffsets(blob, acc, offsets)
 	var metadataErr error
 	if closureBatch {
 		if err := d.requireStore("SetTransactionBatchedWithOpts"); err != nil {

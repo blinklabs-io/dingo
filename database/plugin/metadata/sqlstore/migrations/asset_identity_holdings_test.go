@@ -88,6 +88,7 @@ func assetSplitRunner(
 	t.Helper()
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
+	registry = registryBeforeUtxoSpendRows(t, registry)
 	migration := &registry[assetSplitVersion-1]
 	require.Equal(t, "asset-identity-holdings", migration.Name)
 	require.NotNil(t, migration.Backfill)

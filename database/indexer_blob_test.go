@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -121,6 +120,26 @@ func indexedConsumer(t *testing.T) (
 	gapRollbackCandidate,
 ) {
 	t.Helper()
+	fixture, guard, candidate := ledgerBlocksOfConsumer(t)
+	require.NoError(t, fixture.indexer.SetTransaction(
+		context.Background(),
+		candidate.consumerTx,
+		candidate.consumerPoint,
+		0, 0, nil, nil,
+		mustBlockOffsets(t, candidate.consumerBlock),
+		nil, 0,
+	))
+	return fixture, guard, candidate
+}
+
+// ledgerBlocksOfConsumer stores the blocks of a produce-then-consume pair in
+// the ledger's block store and leaves the IndexerDB empty.
+func ledgerBlocksOfConsumer(t *testing.T) (
+	indexerTestDB,
+	*writeGuardStore,
+	gapRollbackCandidate,
+) {
+	t.Helper()
 	guard := &writeGuardStore{}
 	fixture := newIndexerTestDBOver(t, nil, func(
 		ledger blob.BlobStore,
@@ -138,20 +157,12 @@ func indexedConsumer(t *testing.T) (
 		}
 		return fixture.ledger.BlockCreate(candidate.consumerBlock, txn)
 	}))
-	require.NoError(t, fixture.indexer.SetTransaction(
-		context.Background(),
-		candidate.consumerTx,
-		candidate.consumerPoint,
-		0, 0, nil, nil,
-		mustBlockOffsets(t, candidate.consumerBlock),
-		nil, 0,
-	))
 	return fixture, guard, candidate
 }
 
-func indexerOffsets(t *testing.T, db *Database) metadata.IndexerOffsetStore {
+func indexerOffsets(t *testing.T, db *Database) indexerOffsetStore {
 	t.Helper()
-	offsets, ok := db.Metadata().(metadata.IndexerOffsetStore)
+	offsets, ok := db.Metadata().(indexerOffsetStore)
 	require.True(t, ok)
 	return offsets
 }
@@ -163,7 +174,7 @@ func TestIndexerDBResolvesCborThroughItsOwnOffsets(t *testing.T) {
 	txHash := tx.Hash().Bytes()
 	offsets := indexerOffsets(t, fixture.indexer)
 
-	data, ok, err := offsets.GetTransactionOffset(nil, txHash)
+	data, ok, err := offsets.GetTransactionCborOffset(nil, txHash)
 	require.NoError(t, err)
 	require.True(t, ok, "the transaction's offset is in the IndexerDB")
 	require.True(t, IsTxOffsetStorage(data))
@@ -171,7 +182,7 @@ func TestIndexerDBResolvesCborThroughItsOwnOffsets(t *testing.T) {
 	require.NoError(t, err)
 	block := candidate.consumerBlock.Cbor
 	wantTx := block[txOffset.ByteOffset : txOffset.ByteOffset+txOffset.ByteLength]
-	data, ok, err = offsets.GetUtxoOffset(nil, txHash, 0)
+	data, ok, err = offsets.GetUtxoCborOffset(nil, txHash, 0)
 	require.NoError(t, err)
 	require.True(t, ok, "the output's offset is in the IndexerDB")
 	require.True(t, IsUtxoOffsetStorage(data))
@@ -217,7 +228,7 @@ func TestIndexerDBRollbackRemovesItsOffsets(t *testing.T) {
 	fixture, _, candidate := indexedConsumer(t)
 	txHash := candidate.consumerTx.Hash().Bytes()
 	offsets := indexerOffsets(t, fixture.indexer)
-	_, ok, err := offsets.GetUtxoOffset(nil, txHash, 0)
+	_, ok, err := offsets.GetUtxoCborOffset(nil, txHash, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -227,11 +238,11 @@ func TestIndexerDBRollbackRemovesItsOffsets(t *testing.T) {
 		nil,
 	))
 	for idx := range candidate.consumerTx.Produced() {
-		_, ok, err := offsets.GetUtxoOffset(nil, txHash, uint32(idx)) // #nosec G115
+		_, ok, err := offsets.GetUtxoCborOffset(nil, txHash, uint32(idx)) // #nosec G115
 		require.NoError(t, err)
 		require.False(t, ok, "the rolled-back output %d keeps no offset", idx)
 	}
-	_, ok, err = offsets.GetTransactionOffset(nil, txHash)
+	_, ok, err = offsets.GetTransactionCborOffset(nil, txHash)
 	require.NoError(t, err)
 	require.False(t, ok, "the rolled-back transaction keeps no offset")
 }

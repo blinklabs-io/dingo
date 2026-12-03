@@ -1940,6 +1940,11 @@ type LedgerState struct {
 	// unique block in the current batch, including the near-tip shadow.
 	blockfetchProgressContributors []ouroboros.ConnectionId
 
+	// forkCandidateWorkers tracks completed fetches until validation finishes,
+	// so a disconnect or pipeline reset can invalidate them. Guarded by
+	// chainsyncBlockfetchMutex.
+	forkCandidateWorkers map[*forkCandidate]struct{}
+
 	// batchFirstBlockAt and batchLastBlockAt bracket the arrival of the
 	// current batch's blocks, and batchStreamBytes counts the bytes of every
 	// block after the first. Together they give the batch's delivery rate
@@ -2988,6 +2993,15 @@ func (ls *LedgerState) SetCurrentPParamsForTesting(
 	ls.publishSnapshotsLocked()
 }
 
+// SetCurrentEpochNonceForTesting sets the current epoch's nonce and publishes
+// it, for tests that read the current epoch nonce without running a rollover.
+func (ls *LedgerState) SetCurrentEpochNonceForTesting(nonce []byte) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentEpoch.Nonce = slices.Clone(nonce)
+	ls.publishSnapshotsLocked()
+}
+
 // MarkReachedTipForTesting latches the flag a node sets the first time it
 // reaches the stability window, as a live node at its tip has. It exists for
 // black-box tests that drive a started ledger as a live node without an
@@ -2995,6 +3009,13 @@ func (ls *LedgerState) SetCurrentPParamsForTesting(
 // each under-full batch while it waits for more blocks.
 func (ls *LedgerState) MarkReachedTipForTesting() {
 	ls.reachedTip.Store(true)
+}
+
+// ActiveEras returns the eras this ledger can enter, in order. It includes
+// Dijkstra only when the ledger was configured with EnableDijkstra. The slice
+// is a copy; eraList can return the package-level era tables themselves.
+func (ls *LedgerState) ActiveEras() []eras.EraDesc {
+	return slices.Clone(ls.eraList())
 }
 
 func (ls *LedgerState) eraList() []eras.EraDesc {
@@ -4857,13 +4878,13 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// A target sharing the applied tip's slot with a different hash cannot be
 	// expressed by the UTxO and transaction truncation predicates in
 	// database.TruncateAfterSlot. Those are slot-only (added_slot > slot,
-	// deleted_slot > slot), unlike DeleteBlockNoncesAfterPoint beside them,
+	// spend slot > slot), unlike DeleteBlockNoncesAfterPoint beside them,
 	// which is point-aware (slot > ? OR (slot = ? AND hash <> ?)) precisely
 	// because same-slot competitors must not survive a rollback.
 	//
 	// Left alone, such a target truncates nothing at the contested slot: the
 	// abandoned same-slot block's outputs stay live, and the UTxOs it consumed
-	// stay marked spent with deleted_slot equal to the boundary, so the
+	// stay marked spent with a spend slot equal to the boundary, so the
 	// strictly-greater restore never matches them. Once cleanup hard-deletes
 	// those rows there is nothing left to restore at all. The next block that
 	// legitimately spends one of them cannot resolve the input, which Conway
@@ -14588,6 +14609,26 @@ func (ls *LedgerState) GetCurrentPParamsForReporting() lcommon.ProtocolParameter
 		snapshot.syntheticV2CostModelInEffect,
 		ls.config.Logger,
 	)
+}
+
+// CurrentEpochNonceAndPParamsForReporting returns the current epoch, its
+// epoch nonce and the reporting view of its protocol parameters (see
+// GetCurrentPParamsForReporting), all read from one published consensus
+// snapshot, so an epoch rollover cannot pair one epoch's parameters with
+// another epoch's nonce.
+func (ls *LedgerState) CurrentEpochNonceAndPParamsForReporting() (
+	uint64,
+	[]byte,
+	lcommon.ProtocolParameters,
+) {
+	snapshot := ls.loadConsensusSnapshot()
+	return snapshot.currentEpoch.EpochId,
+		slices.Clone(snapshot.currentEpoch.Nonce),
+		withoutSyntheticV2CostModel(
+			snapshot.currentPParams,
+			snapshot.syntheticV2CostModelInEffect,
+			ls.config.Logger,
+		)
 }
 
 // ProtocolParamsForSlot returns the protocol parameters that should

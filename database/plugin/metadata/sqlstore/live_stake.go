@@ -674,7 +674,8 @@ func rewardLiveStakeRowValues(
 const sumCredentialUtxoStakeQuery = `-- name: SumCredentialUtxoStake :one
 SELECT SUM(CAST(amount AS BIGINT))
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`
+WHERE credential_tag = ? AND staking_key = ?
+  AND ` + liveUtxo
 
 func (s *Store) sumCredentialUtxoStake(
 	ctx context.Context,
@@ -780,7 +781,7 @@ func (r stakeKeyRange) predicate(tagColumn, keyColumn string) (string, []any) {
 	return strings.Join(clauses, " AND "), args
 }
 
-const liveUtxoStakeKeyFilter = `deleted_slot = 0
+const liveUtxoStakeKeyFilter = liveUtxo + `
       AND staking_key IS NOT NULL
       AND LENGTH(staking_key) > 0`
 

@@ -348,9 +348,8 @@ INSERT INTO account
 VALUES (?, 0, ?, ?, ?, ?, ?)`)
 	utxoStmt := prepare(`
 INSERT INTO utxo
-    (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot,
-     amount)
-VALUES (?, 0, ?, 0, ?, 0, ?)`)
+    (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES (?, 0, ?, 0, ?, ?)`)
 	totalStmt := prepare(`
 INSERT INTO reward_live_stake
     (credential_tag, staking_key, utxo_stake, reward_stake, total_stake,

@@ -46,9 +46,7 @@ var (
 // utxoStatements collects the text of every statement of the SQLite utxo
 // statement sets.
 func utxoStatements() map[string]string {
-	statements := map[string]string{
-		"consumeUtxoSQLiteReturningSQL": consumeUtxoSQLiteReturningSQL,
-	}
+	statements := map[string]string{}
 	v := reflect.ValueOf(*sqliteUtxoSQL)
 	for i := range v.NumField() {
 		if v.Field(i).Kind() == reflect.String && v.Field(i).String() != "" {
@@ -291,9 +289,9 @@ func TestHashJoinStatementsKeepCrossJoinToSQLite(t *testing.T) {
 	t.Parallel()
 	for _, n := range []int{1, 4} {
 		for name, query := range map[string][2]string{
-			"stake_consumed_delta": {
-				utxoStakeConsumedDeltaQuery(n, true),
-				utxoStakeConsumedDeltaQuery(n, false),
+			"spend_lookup": {
+				utxoSpendLookupQuery(n, true),
+				utxoSpendLookupQuery(n, false),
 			},
 			"stake_refs": {
 				utxoStakeRefsByTxIDQuery(n, true),

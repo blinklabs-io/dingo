@@ -45,6 +45,8 @@ func newReleasedTestDB(t *testing.T) *Database {
 type indexerTestDB struct {
 	ledger  *Database
 	indexer *Database
+	// dir holds the IndexerDB's metadata.sqlite.
+	dir string
 }
 
 // newIndexerTestDB opens the ledger's database and an IndexerDB over its
@@ -119,7 +121,7 @@ func newIndexerTestDBOver(
 			t.Errorf("close test indexer database: %v", closeErr)
 		}
 	})
-	return indexerTestDB{ledger: ledger, indexer: indexer}
+	return indexerTestDB{ledger: ledger, indexer: indexer, dir: dir}
 }
 
 // newIndexerTestDatabase returns the IndexerDB of newIndexerTestDB, in the

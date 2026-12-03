@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"math"
 	"net/http/httptest"
 	"strconv"
 	"sync"
@@ -148,6 +149,106 @@ func TestNodeAdapterAccountBalanceIncludesRewards(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "7000000", got.WithdrawableAmount)
 	require.Equal(t, "10000000", got.ControlledAmount)
+}
+
+// TestNodeAdapterAccountRewardsSumIsLifetimeTotal requires rewards_sum to be
+// every reward credited to the account, withdrawn or not: the withdrawals
+// already taken plus the balance still withdrawable. MIR credits sit in that
+// balance and stay counted, as Blockfrost counts instant rewards in
+// rewards_sum while also reporting them in reserves_sum and treasury_sum.
+func TestNodeAdapterAccountRewardsSumIsLifetimeTotal(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		key          byte
+		withdrawals  []uint64
+		reservesMIR  string
+		treasuryMIR  string
+		want         string
+		wantSum      string
+		wantReserves string
+		wantTreasury string
+		wantErr      string
+	}{
+		{
+			name: "withdrawn", key: 0x94,
+			withdrawals: []uint64{1_500_000, 2_500_000},
+			want:        "11000000", wantSum: "4000000",
+			wantReserves: "0", wantTreasury: "0",
+		},
+		{
+			name: "never withdrawn", key: 0x95,
+			want: "7000000", wantSum: "0",
+			wantReserves: "0", wantTreasury: "0",
+		},
+		{
+			name: "MIR credits", key: 0x96,
+			withdrawals: []uint64{1_500_000},
+			reservesMIR: "2000000", treasuryMIR: "1000000",
+			want: "8500000", wantSum: "1500000",
+			wantReserves: "2000000", wantTreasury: "1000000",
+		},
+		{
+			name: "overflow", key: 0x97,
+			withdrawals: []uint64{math.MaxUint64 - 1_000_000},
+			wantErr:     "account rewards sum",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			stakingKey := bytes.Repeat([]byte{tc.key}, 28)
+			require.NoError(t, db.CreateAccount(
+				context.Background(), nil, &models.Account{
+					StakingKey: stakingKey,
+					Reward:     types.Uint64(7_000_000),
+				},
+			))
+			for i, amount := range tc.withdrawals {
+				_, err := raw.Exec(`
+INSERT INTO account_reward_delta (
+    staking_key, credential_tag, tx_hash, amount, added_slot, withdrawal
+) VALUES (?, 0, ?, ?, 10, TRUE)`,
+					stakingKey, bytes.Repeat([]byte{byte(i + 1)}, 32),
+					strconv.FormatUint(amount, 10),
+				)
+				require.NoError(t, err)
+			}
+			for pot, amount := range []string{tc.reservesMIR, tc.treasuryMIR} {
+				if amount == "" {
+					continue
+				}
+				res, err := raw.Exec(`
+INSERT INTO move_instantaneous_rewards (
+    pot, certificate_id, added_slot, other_pot
+) VALUES (?, 0, 10, '0')`, pot)
+				require.NoError(t, err)
+				mirID, err := res.LastInsertId()
+				require.NoError(t, err)
+				_, err = raw.Exec(`
+INSERT INTO move_instantaneous_rewards_reward (
+    credential, credential_tag, amount, mir_id
+) VALUES (?, 0, ?, ?)`, stakingKey, amount, mirID)
+				require.NoError(t, err)
+			}
+
+			got, err := adapter.Account(
+				context.Background(),
+				newRewardHistoryStakeAddress(t, stakingKey),
+			)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "7000000", got.WithdrawableAmount)
+			require.Equal(t, tc.wantSum, got.WithdrawalsSum)
+			require.Equal(t, tc.wantReserves, got.ReservesSum)
+			require.Equal(t, tc.wantTreasury, got.TreasurySum)
+			require.Equal(t, tc.want, got.RewardsSum,
+				"rewards_sum must equal withdrawals_sum + withdrawable_amount")
+		})
+	}
 }
 
 // TestAddPoolRewardBalancesAddsDelegatedRewards requires Blockfrost live

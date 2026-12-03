@@ -60,8 +60,8 @@ func seedCreditedAccounts(
 		_, err := fx(store).ExecContext(context.Background(),
 			`INSERT INTO utxo
     (tx_id, output_idx, credential_tag, staking_key, added_slot,
-     deleted_slot, amount)
-VALUES (?, 0, 0, ?, 1, 0, ?)`,
+     amount)
+VALUES (?, 0, 0, ?, 1, ?)`,
 			txID, key, utxoAmount,
 		)
 		require.NoError(t, err)
@@ -192,8 +192,8 @@ func seedMixedCreditAccounts(t *testing.T, store *Store, count int) [][]byte {
 			_, err := fx(store).ExecContext(context.Background(),
 				`INSERT INTO utxo
     (tx_id, output_idx, credential_tag, staking_key, added_slot,
-     deleted_slot, amount)
-VALUES (?, 1, 0, ?, 1, 0, '777')`,
+     amount)
+VALUES (?, 1, 0, ?, 1, '777')`,
 				txID, key,
 			)
 			require.NoError(t, err)
@@ -320,8 +320,8 @@ func BenchmarkRewardCreditBatch(b *testing.B) {
 						_, err := fx(store).ExecContext(context.Background(),
 							`INSERT INTO utxo
     (tx_id, output_idx, credential_tag, staking_key, added_slot,
-     deleted_slot, amount)
-VALUES (?, ?, 0, ?, 1, 0, '1000')`, txID, i*utxosPerAccount+o, key)
+     amount)
+VALUES (?, ?, 0, ?, 1, '1000')`, txID, i*utxosPerAccount+o, key)
 						require.NoError(b, err)
 					}
 					require.NoError(b, store.refreshRewardLiveStakeAggregate(

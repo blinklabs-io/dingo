@@ -34,7 +34,7 @@ import (
 )
 
 // ErrUtxoNotFound signals that the metadata row for a UTxO does not
-// exist (or was filtered out, e.g. by deleted_slot != 0 in the live
+// exist (or was filtered out because it has a spend row in the live
 // view). Callers may use errors.Is to detect a genuinely-absent row.
 var ErrUtxoNotFound = types.ErrUtxoNotFound
 

@@ -35,19 +35,6 @@ CREATE TABLE sync_state (
     value TEXT NOT NULL
 );
 
-CREATE TABLE utxo_offset (
-    tx_id BLOB NOT NULL,
-    output_idx INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (tx_id, output_idx)
-) WITHOUT ROWID;
-
-CREATE TABLE transaction_offset (
-    hash BLOB NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (hash)
-) WITHOUT ROWID;
-
 CREATE TABLE epoch (
     nonce BLOB,
     evolving_nonce BLOB,
@@ -470,7 +457,6 @@ CREATE TABLE utxo (
     tx_id INTEGER NOT NULL,
     output_idx INTEGER NOT NULL,
     collateral_return_for_tx_id INTEGER,
-    spent_at_tx_id INTEGER,
     payment_key BLOB,
     staking_key BLOB,
     credential_tag INTEGER NOT NULL DEFAULT 0,
@@ -478,11 +464,22 @@ CREATE TABLE utxo (
     amount TEXT,
     payment_script BOOLEAN,
     added_slot INTEGER,
-    deleted_slot INTEGER,
     created_slot INTEGER,
     created_block_index INTEGER,
+    cbor_offset BLOB,
     UNIQUE (tx_id, output_idx)
 );
+
+CREATE TABLE utxo_spend (
+    utxo_id INTEGER PRIMARY KEY,
+    spender_tx_id INTEGER,
+    slot INTEGER,
+    FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE,
+    FOREIGN KEY (spender_tx_id) REFERENCES "transaction"(id)
+);
+
+CREATE INDEX idx_utxo_spend_spender_tx_id ON utxo_spend(spender_tx_id);
+CREATE INDEX idx_utxo_spend_slot ON utxo_spend(slot);
 
 CREATE TABLE asset_identity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -495,13 +492,12 @@ CREATE TABLE asset_holding (
     utxo_id INTEGER NOT NULL,
     asset_id INTEGER NOT NULL,
     amount TEXT,
-    deleted_slot INTEGER DEFAULT 0,
     PRIMARY KEY (utxo_id, asset_id),
     FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE,
     FOREIGN KEY (asset_id) REFERENCES asset_identity(id)
 ) WITHOUT ROWID;
 
-CREATE INDEX idx_asset_holding_asset_deleted ON asset_holding(asset_id, deleted_slot, utxo_id);
+CREATE INDEX idx_asset_holding_asset_id ON asset_holding(asset_id);
 
 CREATE TABLE utxo_address (
     utxo_id INTEGER PRIMARY KEY,
@@ -594,7 +590,8 @@ CREATE TABLE applied_transaction (
     collateral_fee TEXT,
     ttl TEXT,
     block_index INTEGER,
-    valid BOOLEAN
+    valid BOOLEAN,
+    cbor_offset BLOB
 );
 
 CREATE TABLE address_transaction (
