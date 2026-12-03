@@ -180,8 +180,8 @@ func TestNodeAdapterAssetHistory(t *testing.T) {
 	adapter, raw, db := newDBBackedAdapter(t)
 	policy := bytes.Repeat([]byte{0xc1}, lcommon.AddressHashSize)
 	addr, _, _ := testKeyAddress(t, 0xc2, 0)
-	seedMintBurn(t, raw, fill32(0x01), policy, "T", 1, "10")
-	seedMintBurn(t, raw, fill32(0x02), policy, "T", 2, "-3")
+	seedMintBurn(t, raw, fill32(0x01), policy, "T", 1, "9223372036854775807")
+	seedMintBurn(t, raw, fill32(0x02), policy, "T", 2, "-9223372036854775807")
 	policyHex := hex.EncodeToString(policy)
 	ctx := context.Background()
 
@@ -195,12 +195,12 @@ func TestNodeAdapterAssetHistory(t *testing.T) {
 		{
 			TxHash: hex.EncodeToString(fill32(0x01)),
 			Action: "minted",
-			Amount: "10",
+			Amount: "9223372036854775807",
 		},
 		{
 			TxHash: hex.EncodeToString(fill32(0x02)),
 			Action: "burned",
-			Amount: "3",
+			Amount: "-9223372036854775807",
 		},
 	}, items)
 
