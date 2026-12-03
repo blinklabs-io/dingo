@@ -87,23 +87,36 @@ func TestReduceIOChainFiltersBindsProfileInputToRecordedPopulations(
 	require.EqualValues(t, 81, result.Blocks.Accepted[0].Row.BodySize)
 	require.EqualValues(t, 100, result.Blocks.Accepted[0].Row.MaxBlockBodySize)
 	require.Len(t, result.Observers, 1)
-	require.Empty(t, result.Observers[0].Population.Accepted)
-	require.Len(t, result.Observers[0].Population.Excluded, 1)
+	if len(result.Observers[0].Population.Accepted) != 1 ||
+		len(result.Observers[0].Population.Excluded) != 0 {
+		t.Fatalf(
+			"observer chain delta classification = %d accepted, %d excluded; want 1 accepted, 0 excluded",
+			len(result.Observers[0].Population.Accepted),
+			len(result.Observers[0].Population.Excluded),
+		)
+	}
 	require.Equal(
 		t,
 		"observer",
-		result.Observers[0].Population.Excluded[0].Observer.ID,
+		result.Observers[0].Population.Accepted[0].Observer.ID,
 	)
 	require.True(
 		t,
-		result.Observers[0].Population.Excluded[0].Observer.
+		result.Observers[0].Population.Accepted[0].Observer.
 			ObservationComplete,
 	)
-	require.True(t, result.Observers[0].Population.Excluded[0].Observer.Adopted)
-	require.Contains(
+	require.True(
 		t,
-		result.Observers[0].Population.Excluded[0].Reasons,
-		"observer chain delta is unavailable",
+		result.Observers[0].Population.Accepted[0].Observer.Adopted,
+	)
+	require.True(
+		t,
+		result.Observers[0].Population.Accepted[0].Observer.ChainDeltaKnown,
+	)
+	require.EqualValues(
+		t,
+		1,
+		result.Observers[0].Population.Accepted[0].Observer.ChainDelta,
 	)
 }
 
@@ -410,18 +423,21 @@ func TestIORecordedReferenceObserverRequiresCompletePhases(t *testing.T) {
 
 	hash := strings.Repeat("ab", 32)
 	node := ioReferenceObserverNode(hash)
-	observation := ioRecordedReferenceObserver(node, hash)
+	observation, err := ioRecordedReferenceObserver(node, hash)
+	require.NoError(t, err)
 	require.True(t, observation.Complete)
 	require.True(t, observation.Adopted)
 
 	node.ReferenceFetchRequests[0].Head = strings.Repeat("cd", 32)
-	observation = ioRecordedReferenceObserver(node, hash)
+	observation, err = ioRecordedReferenceObserver(node, hash)
+	require.NoError(t, err)
 	require.False(t, observation.Complete)
 	require.True(t, observation.Adopted)
 
 	node = ioReferenceObserverNode(hash)
 	node.ReferencePublications = nil
-	observation = ioRecordedReferenceObserver(node, hash)
+	observation, err = ioRecordedReferenceObserver(node, hash)
+	require.NoError(t, err)
 	require.True(t, observation.Complete)
 	require.False(t, observation.Adopted)
 }
@@ -449,9 +465,227 @@ func TestIORecordedReferenceObserverUsesOnlyExactTipAdoption(t *testing.T) {
 			t.Parallel()
 			node := ioReferenceObserverNode(hash)
 			mutate(&node.ReferencePublications[0])
-			observation := ioRecordedReferenceObserver(node, hash)
+			observation, err := ioRecordedReferenceObserver(node, hash)
+			require.NoError(t, err)
 			require.True(t, observation.Complete)
 			require.False(t, observation.Adopted)
+		})
+	}
+}
+
+func TestIORecordedReferenceObserverClassifiesExactAdoptionDelta(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	tests := map[string]struct {
+		configure    func(*NodeResources)
+		wantDelta    int64
+		wantAccepted bool
+	}{
+		"unitary": {
+			configure: func(node *NodeResources) {
+				node.ReferencePublications[0].Observation.Fields =
+					map[string]json.RawMessage{
+						"chainLengthDelta": json.RawMessage(`1`),
+					}
+			},
+			wantDelta:    1,
+			wantAccepted: true,
+		},
+		"non-unitary": {
+			configure: func(node *NodeResources) {
+				node.ReferencePublications[0].Observation.Fields =
+					map[string]json.RawMessage{
+						"chainLengthDelta": json.RawMessage(`2`),
+					}
+			},
+			wantDelta: 2,
+		},
+		"absent defaults to one": {
+			configure:    func(*NodeResources) {},
+			wantDelta:    1,
+			wantAccepted: true,
+		},
+		"null defaults to one": {
+			configure: func(node *NodeResources) {
+				node.ReferencePublications[0].Observation.Fields =
+					map[string]json.RawMessage{
+						"chainLengthDelta": json.RawMessage(`null`),
+					}
+			},
+			wantDelta:    1,
+			wantAccepted: true,
+		},
+		"later adoption cannot replace first": {
+			configure: func(node *NodeResources) {
+				first := node.ReferencePublications[0]
+				first.Observation.Fields = map[string]json.RawMessage{
+					"chainLengthDelta": json.RawMessage(`1`),
+				}
+				later := first
+				later.Observation.Sequence++
+				later.Observation.Fields = map[string]json.RawMessage{
+					"chainLengthDelta": json.RawMessage(`2`),
+				}
+				node.ReferencePublications = []ReferencePublication{later, first}
+			},
+			wantDelta:    1,
+			wantAccepted: true,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			node := ioReferenceObserverNode(hash)
+			test.configure(&node)
+			observation, err := ioRecordedReferenceObserver(node, hash)
+			require.NoError(t, err)
+			require.True(t, observation.Complete)
+			require.True(t, observation.Adopted)
+			require.True(t, observation.ChainDeltaKnown)
+			require.Equal(t, test.wantDelta, observation.ChainDelta)
+
+			population := ClassifyIOBlockObservers([]IOBlockObserver{{
+				ID:                  node.Name,
+				ObservationComplete: observation.Complete,
+				Adopted:             observation.Adopted,
+				ChainDeltaKnown:     observation.ChainDeltaKnown,
+				ChainDelta:          observation.ChainDelta,
+				CriticalErrors:      observation.CriticalErrors,
+			}})
+			if test.wantAccepted {
+				require.Len(t, population.Accepted, 1)
+				require.Empty(t, population.Excluded)
+				return
+			}
+			require.Empty(t, population.Accepted)
+			require.Len(t, population.Excluded, 1)
+			require.Contains(
+				t,
+				population.Excluded[0].Reasons,
+				"observer_chain_delta=2, want 1",
+			)
+		})
+	}
+}
+
+func TestIORecordedReferenceObserverSelectsCompleteGenerationAdoption(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	node := ioReferenceObserverNode(hash)
+	first := &node.ReferencePublications[0]
+	first.Observation.Fields = map[string]json.RawMessage{
+		"chainLengthDelta": json.RawMessage(`2`),
+	}
+	second := *first
+	second.Observation.Generation = 2
+	second.Observation.Fields = map[string]json.RawMessage{
+		"chainLengthDelta": json.RawMessage(`1`),
+	}
+	node.ReferencePublications = append(node.ReferencePublications, second)
+	node.ReferenceHeaderNotices[0].Observation.Generation = 2
+	node.ReferenceFetchRequests[0].Observation.Generation = 2
+	node.ReferenceFetchTimings[0].Observation.Generation = 2
+
+	observation, err := ioRecordedReferenceObserver(node, hash)
+	require.NoError(t, err)
+	require.True(t, observation.Complete)
+	require.True(t, observation.Adopted)
+	require.True(t, observation.ChainDeltaKnown)
+	require.EqualValues(t, 1, observation.ChainDelta)
+}
+
+func TestIORecordedReferenceObserverRejectsMalformedAdoptionDelta(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	node := ioReferenceObserverNode(hash)
+	node.ReferencePublications[0].Observation.Fields =
+		map[string]json.RawMessage{
+			"chainLengthDelta": json.RawMessage(`1.5`),
+		}
+	_, err := ioRecordedObserver([]NodeResources{node}, node.Name, hash)
+	require.ErrorContains(t, err, "chainLengthDelta is not an integer")
+}
+
+func TestIORecordedNativeObserverUsesBoundBatchMemberCount(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("ab", 32)
+	tests := map[string]struct {
+		configure      func(*NodeResources)
+		wantAdopted    bool
+		wantDeltaKnown bool
+		wantDelta      int64
+		wantAccepted   bool
+	}{
+		"one member": {
+			configure:      func(*NodeResources) {},
+			wantAdopted:    true,
+			wantDeltaKnown: true,
+			wantDelta:      1,
+			wantAccepted:   true,
+		},
+		"two members": {
+			configure: func(node *NodeResources) {
+				batch := &node.NativeBlocks.AppliedBatches[0]
+				batch.Members = append(batch.Members, NativeBlockStage{})
+			},
+			wantAdopted:    true,
+			wantDeltaKnown: true,
+			wantDelta:      2,
+		},
+		"adoption without member evidence": {
+			configure: func(node *NodeResources) {
+				node.NativeBlocks.AppliedBatches[0].Members = nil
+			},
+			wantAdopted: true,
+		},
+		"missing batch": {
+			configure: func(node *NodeResources) {
+				node.NativeBlocks.AppliedBatches = nil
+			},
+		},
+		"unbound batch": {
+			configure: func(node *NodeResources) {
+				node.NativeBlocks.AppliedBatches[0].Publication = nil
+			},
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			node := ioNativeObserverNode(hash)
+			test.configure(&node)
+			observation := ioRecordedNativeObserver(node, hash)
+			require.True(t, observation.Complete)
+			require.Equal(t, test.wantAdopted, observation.Adopted)
+			require.Equal(
+				t,
+				test.wantDeltaKnown,
+				observation.ChainDeltaKnown,
+			)
+			require.Equal(t, test.wantDelta, observation.ChainDelta)
+
+			population := ClassifyIOBlockObservers([]IOBlockObserver{{
+				ID:                  node.Name,
+				ObservationComplete: observation.Complete,
+				Adopted:             observation.Adopted,
+				ChainDeltaKnown:     observation.ChainDeltaKnown,
+				ChainDelta:          observation.ChainDelta,
+			}})
+			if test.wantAccepted {
+				require.Len(t, population.Accepted, 1)
+				require.Empty(t, population.Excluded)
+				return
+			}
+			require.Empty(t, population.Accepted)
+			require.Len(t, population.Excluded, 1)
 		})
 	}
 }
@@ -470,7 +704,8 @@ func TestIORecordedObserverRejectsPreNoticePhases(t *testing.T) {
 	)
 	reference.ReferenceFetchTimings[0].Observation.Sequence = 30
 	reference.ReferencePublications[0].Observation.Sequence = 40
-	observation := ioRecordedReferenceObserver(reference, hash)
+	observation, err := ioRecordedReferenceObserver(reference, hash)
+	require.NoError(t, err)
 	require.False(t, observation.Complete)
 	require.False(t, observation.Adopted)
 
@@ -497,7 +732,8 @@ func TestIORecordedReferenceObserverAllowsFetchBeforeRequest(t *testing.T) {
 	node := ioReferenceObserverNode(hash)
 	node.ReferenceFetchTimings[0].Observation.Sequence = 20
 	node.ReferenceFetchRequests[0].Observation.Sequence = 30
-	observation := ioRecordedReferenceObserver(node, hash)
+	observation, err := ioRecordedReferenceObserver(node, hash)
+	require.NoError(t, err)
 	require.True(t, observation.Complete)
 	require.True(t, observation.Adopted)
 	require.Contains(
@@ -760,6 +996,12 @@ func ioChainFilterRecording() ResourceRecording {
 					AppliedBatches: []NativeAppliedBatch{{
 						Source:     "observer",
 						Generation: 1,
+						Members: []NativeBlockStage{{
+							Observation: experiment.NativeObservation{
+								Source:   "observer",
+								Sequence: 4,
+							},
+						}},
 						Publication: &NativeLedgerView{
 							Observation: experiment.NativeObservation{
 								Source:   "observer",
@@ -922,6 +1164,12 @@ func ioNativeObserverNode(hash string) NodeResources {
 			AppliedBatches: []NativeAppliedBatch{{
 				Source:     "observer",
 				Generation: 1,
+				Members: []NativeBlockStage{{
+					Observation: experiment.NativeObservation{
+						Source:   "observer",
+						Sequence: 40,
+					},
+				}},
 				Publication: &NativeLedgerView{
 					Observation: experiment.NativeObservation{
 						Source:   "observer",

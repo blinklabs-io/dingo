@@ -548,15 +548,20 @@ func ioRecordedBlockRows(
 			if observer == forger {
 				continue
 			}
-			observation := ioRecordedObserver(
+			observation, err := ioRecordedObserver(
 				recording.Nodes,
 				observer,
 				publication.Hash,
 			)
+			if err != nil {
+				return nil, err
+			}
 			entry := IOBlockObserver{
 				ID:                  observer,
 				ObservationComplete: observation.Complete,
 				Adopted:             observation.Adopted,
+				ChainDeltaKnown:     observation.ChainDeltaKnown,
+				ChainDelta:          observation.ChainDelta,
 				CriticalErrors:      observation.CriticalErrors,
 			}
 			if !entry.ObservationComplete {
@@ -805,23 +810,27 @@ const (
 )
 
 type ioObserverEvent struct {
-	source     string
-	generation uint64
-	sequence   uint64
-	kind       ioObserverEventKind
+	source          string
+	generation      uint64
+	sequence        uint64
+	kind            ioObserverEventKind
+	chainDeltaKnown bool
+	chainDelta      int64
 }
 
 type ioRecordedObserverResult struct {
-	Complete       bool
-	Adopted        bool
-	CriticalErrors []string
+	Complete        bool
+	Adopted         bool
+	ChainDeltaKnown bool
+	ChainDelta      int64
+	CriticalErrors  []string
 }
 
 func ioRecordedObserver(
 	nodes []NodeResources,
 	name string,
 	hash string,
-) ioRecordedObserverResult {
+) (ioRecordedObserverResult, error) {
 	for _, node := range nodes {
 		if node.Name != name {
 			continue
@@ -829,15 +838,15 @@ func ioRecordedObserver(
 		if node.Implementation == "reference" {
 			return ioRecordedReferenceObserver(node, hash)
 		}
-		return ioRecordedNativeObserver(node, hash)
+		return ioRecordedNativeObserver(node, hash), nil
 	}
-	return ioRecordedObserverResult{}
+	return ioRecordedObserverResult{}, nil
 }
 
 func ioRecordedReferenceObserver(
 	node NodeResources,
 	hash string,
-) ioRecordedObserverResult {
+) (ioRecordedObserverResult, error) {
 	events := []ioObserverEvent{}
 	add := func(o ReferenceObservation, kind ioObserverEventKind) {
 		if o.Source == node.Name && o.Generation != 0 && o.Sequence != 0 {
@@ -883,14 +892,50 @@ func ioRecordedReferenceObserver(
 			add(o, ioObserverFetch)
 		}
 	}
-	for _, publication := range node.ReferencePublications {
+	adoptions := map[uint64]*ReferenceObservation{}
+	for i := range node.ReferencePublications {
+		publication := &node.ReferencePublications[i]
 		o := publication.Observation
 		if !publication.Fork && publication.Tip.Hash == hash &&
-			o.Namespace == "ChainDB.AddBlockEvent.AddedToCurrentChain" {
-			add(o, ioObserverAdoption)
+			o.Source == node.Name && o.Generation != 0 && o.Sequence != 0 &&
+			o.Namespace == "ChainDB.AddBlockEvent.AddedToCurrentChain" &&
+			(adoptions[o.Generation] == nil ||
+				o.Sequence < adoptions[o.Generation].Sequence) {
+			adoptions[o.Generation] = &publication.Observation
 		}
 	}
-	return replayIOObserverEvents(events)
+	selected := make([]*ReferenceObservation, 0, len(adoptions))
+	for _, adoption := range adoptions {
+		selected = append(selected, adoption)
+	}
+	slices.SortFunc(selected, func(a, b *ReferenceObservation) int {
+		if a.Generation < b.Generation {
+			return -1
+		}
+		if a.Generation > b.Generation {
+			return 1
+		}
+		return 0
+	})
+	for _, adoption := range selected {
+		delta := int64(1)
+		if raw, ok := adoption.Fields["chainLengthDelta"]; ok {
+			var err error
+			delta, err = decodeIOReferenceChainDelta(raw)
+			if err != nil {
+				return ioRecordedObserverResult{}, err
+			}
+		}
+		events = append(events, ioObserverEvent{
+			source:          adoption.Source,
+			generation:      adoption.Generation,
+			sequence:        adoption.Sequence,
+			kind:            ioObserverAdoption,
+			chainDeltaKnown: true,
+			chainDelta:      delta,
+		})
+	}
+	return replayIOObserverEvents(events), nil
 }
 
 func ioRecordedNativeObserver(
@@ -898,12 +943,19 @@ func ioRecordedNativeObserver(
 	hash string,
 ) ioRecordedObserverResult {
 	events := []ioObserverEvent{}
-	add := func(sequence uint64, kind ioObserverEventKind) {
+	add := func(
+		sequence uint64,
+		kind ioObserverEventKind,
+		chainDeltaKnown bool,
+		chainDelta int64,
+	) {
 		if sequence != 0 {
 			events = append(events, ioObserverEvent{
-				source:   node.Name,
-				sequence: sequence,
-				kind:     kind,
+				source:          node.Name,
+				sequence:        sequence,
+				kind:            kind,
+				chainDeltaKnown: chainDeltaKnown,
+				chainDelta:      chainDelta,
 			})
 		}
 	}
@@ -911,7 +963,7 @@ func ioRecordedNativeObserver(
 		for _, notice := range node.NativeDiffusion.Notices {
 			if notice.Hash == hash && notice.Observation.Source == node.Name &&
 				notice.Observation.Sequence != 0 {
-				add(notice.Observation.Sequence, ioObserverNotice)
+				add(notice.Observation.Sequence, ioObserverNotice, false, 0)
 			}
 		}
 		for _, fetch := range node.NativeDiffusion.Fetches {
@@ -920,12 +972,12 @@ func ioRecordedNativeObserver(
 				continue
 			}
 			for _, sequence := range fetch.NoticeSequences {
-				add(sequence, ioObserverNotice)
+				add(sequence, ioObserverNotice, false, 0)
 			}
 			if fetch.RequestSequence != nil {
-				add(*fetch.RequestSequence, ioObserverRequest)
+				add(*fetch.RequestSequence, ioObserverRequest, false, 0)
 			}
-			add(fetch.BodySequence, ioObserverFetch)
+			add(fetch.BodySequence, ioObserverFetch, false, 0)
 		}
 	}
 	if node.NativeBlocks != nil {
@@ -939,7 +991,13 @@ func ioRecordedNativeObserver(
 				publication.NewTip.Hash != hash {
 				continue
 			}
-			add(publication.Observation.Sequence, ioObserverAdoption)
+			memberCount := len(batch.Members)
+			add(
+				publication.Observation.Sequence,
+				ioObserverAdoption,
+				memberCount != 0,
+				int64(memberCount),
+			)
 		}
 	}
 	return replayIOObserverEvents(events)
@@ -967,7 +1025,7 @@ func replayIOObserverEvents(
 		return int(a.kind) - int(b.kind)
 	})
 	var result ioRecordedObserverResult
-	var completeAdopted, incompleteAdopted bool
+	var completeAdoption, incompleteAdoption *ioRecordedObserverResult
 	for begin := 0; begin < len(events); {
 		end := begin + 1
 		for end < len(events) &&
@@ -983,14 +1041,24 @@ func replayIOObserverEvents(
 				generation.CriticalErrors...,
 			)
 			if generation.Adopted {
-				completeAdopted = true
+				if completeAdoption == nil {
+					completeAdoption = &generation
+				}
 			}
-		} else if generation.Adopted {
-			incompleteAdopted = true
+		} else if generation.Adopted && incompleteAdoption == nil {
+			incompleteAdoption = &generation
 		}
 		begin = end
 	}
-	result.Adopted = completeAdopted || !result.Complete && incompleteAdopted
+	adoption := completeAdoption
+	if adoption == nil && !result.Complete {
+		adoption = incompleteAdoption
+	}
+	if adoption != nil {
+		result.Adopted = true
+		result.ChainDeltaKnown = adoption.ChainDeltaKnown
+		result.ChainDelta = adoption.ChainDelta
+	}
 	return result
 }
 
@@ -1028,6 +1096,8 @@ func replayIOObserverGeneration(
 			result.Adopted = true
 			if adoptionSequence == 0 {
 				adoptionSequence = event.sequence
+				result.ChainDeltaKnown = event.chainDeltaKnown
+				result.ChainDelta = event.chainDelta
 			}
 		}
 	}
