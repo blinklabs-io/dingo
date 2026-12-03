@@ -1982,7 +1982,7 @@ func parseDRepIdentifier(
 		return DRepCredential{}, fmt.Errorf("decode DRep bech32: %w", err)
 	}
 	hrp = strings.ToLower(hrp)
-	if hrp != "drep" {
+	if hrp != "drep" && hrp != "drep_script" {
 		return DRepCredential{}, fmt.Errorf("invalid DRep prefix %q", hrp)
 	}
 	// Bech32 stores payload data as 5-bit groups. Convert it back to
@@ -1994,12 +1994,35 @@ func parseDRepIdentifier(
 
 	switch len(payload) {
 	case drepCredentialHashLen:
+		// A bare hash says what it hashes only through the prefix: CIP-105
+		// "drep_script" names a script, while legacy "drep" was used for
+		// both kinds.
+		if hrp == "drep_script" {
+			// Blockfrost answers a drep_script identifier with the legacy
+			// drep form of the same hash.
+			legacyID, err := bech32EncodeData("drep", payload)
+			if err != nil {
+				return DRepCredential{}, fmt.Errorf("encode DRep id: %w", err)
+			}
+			return DRepCredential{
+				ID:                 legacyID,
+				Hash:               payload,
+				HasScript:          true,
+				CredentialTagKnown: true,
+			}, nil
+		}
 		return DRepCredential{
 			ID:        id,
 			Hash:      payload,
 			HasScript: false,
 		}, nil
 	case drepCIP129PayloadLen:
+		if hrp == "drep_script" {
+			return DRepCredential{}, fmt.Errorf(
+				"invalid drep_script credential length %d",
+				len(payload),
+			)
+		}
 		hasScript, err := parseCIP129DRepScriptFlag(payload[0])
 		if err != nil {
 			return DRepCredential{}, err
@@ -2009,6 +2032,7 @@ func parseDRepIdentifier(
 			Hash:               payload[1:],
 			HasScript:          hasScript,
 			CredentialTagKnown: true,
+			CIP129:             true,
 		}, nil
 	default:
 		return DRepCredential{}, fmt.Errorf(

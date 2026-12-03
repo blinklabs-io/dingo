@@ -1120,6 +1120,10 @@ type DRepCredential struct {
 	Hash               []byte
 	HasScript          bool
 	CredentialTagKnown bool
+	// CIP129 is set when the identifier carried the CIP-129 header byte,
+	// which responses then echo in hex. A CIP-105 drep_script identifier
+	// names the credential kind by its prefix and carries no header.
+	CIP129 bool
 	// Predefined is set for the special DReps
 	// (drep_always_abstain, drep_always_no_confidence), which carry
 	// no credential hash. The value is a models.DrepType* constant.

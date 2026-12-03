@@ -1545,7 +1545,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	// the credential-type prefix byte in hex, legacy inputs the bare
 	// 28-byte hash.
 	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
+	if credential.CIP129 {
 		hexID = hex.EncodeToString(
 			append(
 				[]byte{cip129DRepHeader(hasScript)},
@@ -2438,7 +2438,7 @@ func (a *NodeAdapter) Account(
 	ctx context.Context,
 	stakeAddress string,
 ) (AccountInfo, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(
 		stakeAddress,
 	)
 	if err != nil {
@@ -2563,7 +2563,7 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)
 	}
 	return AccountInfo{
-		StakeAddress:       stakeAddress,
+		StakeAddress:       stakeAddr.String(),
 		Active:             delegating,
 		ActiveEpoch:        activeEpoch,
 		ControlledAmount:   strconv.FormatUint(controlledAmount, 10),
@@ -2617,7 +2617,7 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountAssociatedAddressInfo, int, error) {
-	stakeAddr, credentialTag, stakeKey, err := parseStakeAddress(
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(
 		stakeAddress,
 	)
 	if err != nil {
@@ -2702,7 +2702,7 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountDelegationHistoryInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2828,7 +2828,7 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountRegistrationHistoryInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2938,7 +2938,7 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountRewardHistoryInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -3126,6 +3126,55 @@ func blockIssuer(issuer lcommon.IssuerVkey) string {
 		return ""
 	}
 	return issuer.PoolId()
+}
+
+// stakeCredentialKeyLen is the length of a stake verification key, which a
+// "stake_vk" identifier carries in place of its hash.
+const stakeCredentialKeyLen = 32
+
+// parseStakeAddress parses an account identifier as Blockfrost's
+// validateStakeCred does: a stake address, or a bare stake credential in
+// "stake_vkh" (key hash), "script" (script hash) or "stake_vk" (verification
+// key) bech32 form, which names this network's stake address for it.
+func (a *NodeAdapter) parseStakeAddress(
+	stakeAddress string,
+) (lcommon.Address, uint8, []byte, error) {
+	hrp, data, err := bech32.Decode(stakeAddress)
+	if err != nil {
+		return parseStakeAddress(stakeAddress)
+	}
+	var addrType uint8
+	switch strings.ToLower(hrp) {
+	case "stake_vkh", "stake_vk":
+		addrType = lcommon.AddressTypeNoneKey
+	case "script":
+		addrType = lcommon.AddressTypeNoneScript
+	default:
+		return parseStakeAddress(stakeAddress)
+	}
+	payload, err := bech32.ConvertBits(data, 5, 8, false)
+	if err != nil {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	if strings.ToLower(hrp) == "stake_vk" {
+		if len(payload) != stakeCredentialKeyLen {
+			return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+		}
+		payload = lcommon.Blake2b224Hash(payload).Bytes()
+	}
+	if len(payload) != lcommon.AddressHashSize {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	addr, err := lcommon.NewAddressFromParts(
+		addrType,
+		a.networkID(),
+		nil,
+		payload,
+	)
+	if err != nil {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	return parseStakeAddress(addr.String())
 }
 
 func parseStakeAddress(
