@@ -89,7 +89,6 @@ func closureTestBackfill(
 	}
 	bf := NewBackfill(idx, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	bf.SetDelegatorInactivityEnabled(false)
-	bf.DisableNonceComputation()
 	bf.SetClosureSource(dledger.NewDatabaseClosureSource(core))
 	return bf, idx, raw
 }

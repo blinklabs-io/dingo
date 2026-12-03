@@ -465,6 +465,7 @@ func NewRewardBlocksScenarioForTest(
 				replayBoundaryNewEpoch,
 				replayBoundaryEndedEra*uint64(replayBoundaryLength),
 				replayBoundaryNewEpoch*uint64(replayBoundaryLength),
+				h.ls.rewardInputVersion(),
 			)
 			return err
 		},

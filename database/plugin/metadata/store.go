@@ -2599,15 +2599,8 @@ type MetadataStore interface {
 	GetDelegatedPoolKeyHashes(types.Txn) ([][]byte, error)
 
 	// RebuildRewardLiveStake rebuilds the live reward stake aggregate from
-	// canonical account and live UTxO metadata. Node startup uses it as an
-	// upgrade/repair backstop when RewardLiveStakeNeedsBackfill reports gaps.
+	// canonical account and live UTxO metadata.
 	RebuildRewardLiveStake(uint64, types.Txn) error
-
-	// RewardLiveStakeNeedsBackfill reports whether the reward_live_stake
-	// aggregate needs a RebuildRewardLiveStake pass. It compares calculation
-	// versions, credentials, stake values, registration, and delegation state
-	// with canonical account and live-UTxO metadata.
-	RewardLiveStakeNeedsBackfill(types.Txn) (bool, error)
 
 	// HealRewardLiveStake refreshes the reward_live_stake rows that disagree
 	// with their accounts (missing, without UTxO stake, or registered to
@@ -2802,13 +2795,6 @@ type MetadataStore interface {
 	// slot so the clear is rollback-safe. The delegation half of POOLREAP; see
 	// the sqlstore implementation for why the import baseline is left alone.
 	ClearDelegationsToRetiredPool([]byte, uint64, types.Txn) error
-
-	// RestoreImportedAccountStates sets active, pool and DRep delegation back
-	// to each account's import baseline recorded at or after the given slot,
-	// leaving reward untouched, and returns the number of rows changed.
-	// Historical API backfill calls it at the Mithril anchor, because replay
-	// runs certificates but not POOLREAP or the PV10 HARDFORK rule.
-	RestoreImportedAccountStates(uint64, types.Txn) (int, error)
 
 	// DeactivateAccounts records the imported snapshot's inactive state for the
 	// given accounts at the supplied slot. Used by Mithril v2 catch-up
@@ -3499,11 +3485,6 @@ type MetadataStore interface {
 	// Pseudo-DRep delegations are preserved. Returns the cleared account count.
 	ClearDanglingDRepDelegations(atSlot uint64, txn types.Txn) (int, error)
 
-	// ReconcileImportedDRepDelegations rejects dangling forward targets for
-	// authoritative baselines at exactly atSlot, then performs the PV10
-	// dangling-target cleanup and reverse-index reconciliation atomically.
-	ReconcileImportedDRepDelegations(atSlot uint64, txn types.Txn) error
-
 	// DeletePParamsAfterSlot removes protocol parameter records added after
 	// the given slot.
 	DeletePParamsAfterSlot(uint64, types.Txn) error
@@ -3664,13 +3645,6 @@ type ActivePayloadChecker interface {
 // GetUtxoIncludingSpent. Providers without this capability keep the full lookup.
 type UtxoSpendStateReader interface {
 	GetUtxoSpendState([]byte, uint32, types.Txn) (*models.UtxoSpendState, error)
-}
-
-// BackfillInputPrefetcher optionally warms metadata pages for the consumed
-// inputs of upcoming historical blocks. The operation is advisory only: it
-// must not mutate state or change the result of the ordered backfill writer.
-type BackfillInputPrefetcher interface {
-	PrefetchBackfillInputs(context.Context, []models.UtxoId) error
 }
 
 // BatchIdentityResolver optionally resolves, ahead of a batch's

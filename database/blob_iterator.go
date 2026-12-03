@@ -108,13 +108,11 @@ func (d *Database) BlocksFromSlot(startSlot uint64) *BlobBlockIterator {
 // index starting at startIndex. previous, the last block a resumed traversal
 // processed, seeds slot ordering: each block's slot must exceed the previous
 // block's, except that a Byron epoch boundary block shares its slot with the
-// block that follows it. When endSlot is set, entries above it are audited without
-// fetching their block bodies; iteration still continues through index EOF.
+// block that follows it.
 func (d *Database) CanonicalBlocksFromIndex(
 	ctx context.Context,
 	startIndex uint64,
 	previous *ocommon.Point,
-	endSlot *uint64,
 ) (*BlobBlockIterator, error) {
 	ctx = nonNilContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -130,10 +128,6 @@ func (d *Database) CanonicalBlocksFromIndex(
 		ret.lastCanonicalSlot = previous.Slot
 		ret.lastCanonicalHash = append([]byte(nil), previous.Hash...)
 		ret.hasCanonicalSlot = true
-	}
-	if endSlot != nil {
-		ret.endSlot = *endSlot
-		ret.hasEndSlot = true
 	}
 	return ret, nil
 }
@@ -220,14 +214,10 @@ func (it *BlobBlockIterator) NextRaw() (*BlobBlockResult, error) {
 			meta types.BlockMetadata
 		)
 		if it.canonical {
-			var yieldBlock bool
 			var err error
-			entry, cbor, meta, yieldBlock, err = it.fetchCanonicalBlock(entry)
+			entry, cbor, meta, err = it.fetchCanonicalBlock(entry)
 			if err != nil {
 				return nil, err
-			}
-			if !yieldBlock {
-				continue
 			}
 		} else {
 			var fetchErr error
@@ -511,17 +501,17 @@ func getBlobContext(
 // batch of serial GETs before returning the first block.
 func (it *BlobBlockIterator) fetchCanonicalBlock(
 	entry blobBlockEntry,
-) (blobBlockEntry, []byte, types.BlockMetadata, bool, error) {
+) (blobBlockEntry, []byte, types.BlockMetadata, error) {
 	store := it.batchStore
 	if store == nil {
-		return entry, nil, types.BlockMetadata{}, false,
+		return entry, nil, types.BlockMetadata{},
 			types.ErrBlobStoreUnavailable
 	}
 	// CanonicalBlocksFromIndex, the only constructor of a canonical
 	// iterator, already replaced a nil context, so it.ctx is non-nil here.
 	ctx := it.ctx
 	if err := ctx.Err(); err != nil {
-		return entry, nil, types.BlockMetadata{}, false, err
+		return entry, nil, types.BlockMetadata{}, err
 	}
 
 	txn := store.NewTransaction(false)
@@ -531,19 +521,19 @@ func (it *BlobBlockIterator) fetchCanonicalBlock(
 		ctx, store, txn, entry.key, int64(types.BlockBlobKeySize),
 	)
 	if err != nil {
-		return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+		return entry, nil, types.BlockMetadata{}, fmt.Errorf(
 			"reading canonical block index %d: %w", entry.index, err,
 		)
 	}
 	if len(blockKey) != types.BlockBlobKeySize {
-		return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+		return entry, nil, types.BlockMetadata{}, fmt.Errorf(
 			"canonical block index %d has invalid value length %d",
 			entry.index, len(blockKey),
 		)
 	}
 	point, err := BlockBlobKeyToPoint(blockKey)
 	if err != nil {
-		return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+		return entry, nil, types.BlockMetadata{}, fmt.Errorf(
 			"parsing canonical block index %d value: %w",
 			entry.index, err,
 		)
@@ -553,12 +543,12 @@ func (it *BlobBlockIterator) fetchCanonicalBlock(
 	if it.hasCanonicalSlot && entry.slot <= it.lastCanonicalSlot {
 		follows, err := it.followsBoundaryBlock(ctx, store, txn, entry)
 		if err != nil {
-			return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+			return entry, nil, types.BlockMetadata{}, fmt.Errorf(
 				"canonical block index %d: %w", entry.index, err,
 			)
 		}
 		if !follows {
-			return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+			return entry, nil, types.BlockMetadata{}, fmt.Errorf(
 				"canonical block index %d points to non-increasing slot %d after slot %d",
 				entry.index, entry.slot, it.lastCanonicalSlot,
 			)
@@ -567,23 +557,19 @@ func (it *BlobBlockIterator) fetchCanonicalBlock(
 	it.lastCanonicalSlot = entry.slot
 	it.lastCanonicalHash = entry.hash
 	it.hasCanonicalSlot = true
-	if it.hasEndSlot && entry.slot > it.endSlot {
-		return entry, nil, types.BlockMetadata{}, false, nil
-	}
 	cbor, meta, err := store.GetBlock(txn, entry.slot, entry.hash)
 	if err != nil {
-		return entry, nil, types.BlockMetadata{}, false, fmt.Errorf(
+		return entry, nil, types.BlockMetadata{}, fmt.Errorf(
 			"fetching block at slot %d: %w", entry.slot, err,
 		)
 	}
-	return entry, cbor, meta, true, nil
+	return entry, cbor, meta, nil
 }
 
 // followsBoundaryBlock reports whether entry legitimately shares the previous
 // canonical block's slot: the previous block is a Byron epoch boundary block
 // and entry is a different block that is not one. Only the two metadata
-// values are read, so an audited tail entry above endSlot is checked without
-// fetching its body.
+// values are read.
 func (it *BlobBlockIterator) followsBoundaryBlock(
 	ctx context.Context,
 	store blob.BlobStore,

@@ -390,7 +390,7 @@ func TestDeferredCreditsFundIndexedDijkstraWithdrawals(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			bf := NewBackfill(idx, nil, logger)
 			bf.SetDelegatorInactivityEnabled(false)
-			bf.DisableNonceComputation()
+			bf.computeNonces = false
 			bf.SetClosureSource(dledger.NewDatabaseClosureSource(core))
 			store, err := indexerdb.NewStore(idx, idx, 10)
 			require.NoError(t, err)

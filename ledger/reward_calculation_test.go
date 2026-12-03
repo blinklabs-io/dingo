@@ -10061,7 +10061,7 @@ func TestRewardPrecomputeRetryRejectsAbandonedGeneration(t *testing.T) {
 			} else {
 				ls.rewardInputGeneration.Add(2)
 			}
-			ls.deferStakeRewardPrecompute(4, 100, 0)
+			ls.deferStakeRewardPrecompute(4, 100, epochengine.RewardInputVersion{})
 			require.Nil(t, ls.rewardPrecomputeRetry,
 				"an old calculation must not reinstall an abandoned retry")
 

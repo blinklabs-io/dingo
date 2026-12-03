@@ -76,8 +76,7 @@ func (b *Backfill) Prepare(
 }
 
 // IndexBlocks writes the history rows of consecutive canonical blocks inside
-// txn, the per-block work of Run without its checkpointing, so the indexer
-// writer can commit rows and tip together. blocks is the next run of the
+// txn, so the indexer writer can commit rows and tip together. blocks is the next run of the
 // blocks batch was prepared from. The first block of a call must follow the
 // previous call's last block, or follow the writer's tip after a rollback;
 // the running nonce and epoch state are rebuilt from the stored parent in the
@@ -477,7 +476,7 @@ func (b *Backfill) indexBlock(
 	// the writer adopted rows from an interrupted backfill.
 	return b.processBlockTxsBatched(
 		ctx, decoded.txs, point, epochId, txEraId, pp, decoded.offsets,
-		acc, txn, nil,
+		acc, txn,
 		b.indexBatches > 0,
 	)
 }
