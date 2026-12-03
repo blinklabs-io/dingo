@@ -140,9 +140,21 @@ func supersededSince(
 		for it.Rewind(); it.Valid(); it.Next() {
 			item := it.Item()
 			if key != nil && bytes.Equal(item.Key(), key) {
+				// With no baseline every older version counts, and this
+				// iterator already visits them newest first, so one pass
+				// does what a key iterator per key would.
+				if since == 0 {
+					superseded += treeValueBytes(item)
+					if superseded > 0 && superseded*flattenShare >= lsm {
+						return nil
+					}
+				}
 				continue
 			}
 			key = item.KeyCopy(key[:0])
+			if since == 0 {
+				continue
+			}
 			superseded += olderVersionBytes(txn, key, since)
 			if superseded > 0 && superseded*flattenShare >= lsm {
 				return nil
@@ -175,17 +187,23 @@ func olderVersionBytes(
 			newest = false
 			continue
 		}
-		// A version's residence is fixed when it is written, so it is read
-		// from the item, not from the current threshold: an inline value's
-		// estimated size is its key plus its value, a value pointer's adds
-		// the entry header, timestamp and checksum (badger iterator.go,
-		// EstimatedSize and ValueSize).
-		if size := item.ValueSize(); item.EstimatedSize()-size == item.KeySize() {
-			total += size
-		}
+		total += treeValueBytes(item)
 		if item.Version() <= since {
 			break
 		}
 	}
 	return total
+}
+
+// treeValueBytes returns the size of the item's value when it is stored in the
+// LSM tree, and 0 when it is a value-log pointer. A version's residence is
+// fixed when it is written, so it is read from the item, not from the current
+// threshold: an inline value's estimated size is its key plus its value, a
+// value pointer's adds the entry header, timestamp and checksum (badger
+// iterator.go, EstimatedSize and ValueSize).
+func treeValueBytes(item *badger.Item) int64 {
+	if size := item.ValueSize(); item.EstimatedSize()-size == item.KeySize() {
+		return size
+	}
+	return 0
 }

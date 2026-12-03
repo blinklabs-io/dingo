@@ -542,3 +542,77 @@ func TestReclaimSpaceCountsBacklogAcrossReopen(t *testing.T) {
 		"backlog of 30 percent still on disk after the reclaim that crossed the share",
 	)
 }
+
+// TestSupersededSinceSinglePassMatchesPerKey checks the one-pass measurement
+// used with no baseline against the per-key one on keys with several
+// versions: tree values, value-log values, a deleted key and a key written
+// again after its deletion.
+func TestSupersededSinceSinglePassMatchesPerKey(t *testing.T) {
+	t.Parallel()
+	store, err := New(
+		WithDataDir(t.TempDir()),
+		WithGc(false),
+		WithValueLogFileSize(1<<24),
+		WithMemTableSize(32<<20),
+		WithValueThreshold(1024),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	small := func(n int) []byte { return bytes.Repeat([]byte{byte(n)}, 200) }
+	large := func(n int) []byte { return bytes.Repeat([]byte{byte(n)}, 4096) }
+	set := func(key string, v []byte) {
+		txn := store.NewTransaction(true)
+		require.NoError(t, store.Set(txn, []byte(key), v))
+		require.NoError(t, txn.Commit())
+	}
+	del := func(key string) {
+		require.NoError(t, store.DB().Update(func(txn *badgerdb.Txn) error {
+			return txn.Delete([]byte(key))
+		}))
+	}
+	// Filler gives the tree a size, so neither measurement stops early.
+	for start := 0; start < 2000; start += 100 {
+		txn := store.NewTransaction(true)
+		for i := start; i < start+100; i++ {
+			require.NoError(t, store.Set(txn, []byte(fmt.Sprintf("fill%08d", i)), bytes.Repeat([]byte{1}, 900)))
+		}
+		require.NoError(t, txn.Commit())
+	}
+	set("a", small(1))
+	set("b", large(1))
+	set("c", small(1))
+	set("d", small(1))
+	flushMemtable(t, store)
+	set("a", small(2))
+	set("b", large(2))
+	del("c")
+	set("d", small(2))
+	set("a", small(3))
+	set("b", small(3))
+	del("d")
+	set("d", small(4))
+
+	var singlePass, perKey int64
+	singlePass, lsm, _, err := supersededSince(store.DB(), 0)
+	require.NoError(t, err)
+	require.NoError(t, store.DB().View(func(txn *badgerdb.Txn) error {
+		opts := badgerdb.DefaultIteratorOptions
+		opts.AllVersions = true
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		var last []byte
+		for it.Rewind(); it.Valid(); it.Next() {
+			if last != nil && bytes.Equal(it.Item().Key(), last) {
+				continue
+			}
+			last = it.Item().KeyCopy(last[:0])
+			perKey += olderVersionBytes(txn, last, 0)
+		}
+		return nil
+	}))
+	require.NotZero(t, perKey, "setup must leave superseded tree values")
+	require.Less(t, perKey*flattenShare, lsm, "setup must not reach the early stop")
+	require.Equal(t, perKey, singlePass)
+}
