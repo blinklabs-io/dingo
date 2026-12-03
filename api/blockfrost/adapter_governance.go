@@ -16,6 +16,7 @@ package blockfrost
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -316,29 +317,55 @@ func optionalHex(b []byte) any {
 func treasuryWithdrawals(
 	action *lcommon.TreasuryWithdrawalGovAction,
 ) []GovernanceWithdrawalInfo {
-	ret := make([]GovernanceWithdrawalInfo, 0, len(action.Withdrawals))
+	type withdrawal struct {
+		address *lcommon.Address
+		amount  uint64
+	}
+	rows := make([]withdrawal, 0, len(action.Withdrawals))
 	for address, amount := range action.Withdrawals {
 		if address == nil {
 			continue
 		}
+		rows = append(rows, withdrawal{address: address, amount: amount})
+	}
+	// A CBOR map's wire order is lost on decode. db-sync stores withdrawals
+	// in the ledger's map order, which Blockfrost lists: by network, then
+	// script credentials before key credentials, then credential hash.
+	slices.SortFunc(rows, func(x, y withdrawal) int {
+		return compareRewardAccounts(x.address, y.address)
+	})
+	ret := make([]GovernanceWithdrawalInfo, 0, len(rows))
+	for _, row := range rows {
 		ret = append(ret, GovernanceWithdrawalInfo{
-			StakeAddress: address.String(),
-			Amount:       strconv.FormatUint(amount, 10),
+			StakeAddress: row.address.String(),
+			Amount:       strconv.FormatUint(row.amount, 10),
 		})
 	}
-	// The wire order of a CBOR map is not preserved on decode, so order by
-	// address for a stable listing.
-	slices.SortFunc(ret, func(x, y GovernanceWithdrawalInfo) int {
-		switch {
-		case x.StakeAddress < y.StakeAddress:
-			return -1
-		case x.StakeAddress > y.StakeAddress:
-			return 1
-		default:
-			return 0
-		}
-	})
 	return ret
+}
+
+// compareRewardAccounts orders reward accounts as the ledger's Ord instance
+// does: network, then credential kind (a script before a key hash), then the
+// credential hash.
+func compareRewardAccounts(x, y *lcommon.Address) int {
+	if c := cmp.Compare(x.NetworkId(), y.NetworkId()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(
+		rewardCredentialRank(x),
+		rewardCredentialRank(y),
+	); c != 0 {
+		return c
+	}
+	xHash, yHash := x.StakeKeyHash(), y.StakeKeyHash()
+	return bytes.Compare(xHash[:], yHash[:])
+}
+
+func rewardCredentialRank(addr *lcommon.Address) int {
+	if addr.Type() == lcommon.AddressTypeNoneScript {
+		return 0
+	}
+	return 1
 }
 
 // GovernanceProposal returns a proposal and its lifecycle.
