@@ -1949,18 +1949,9 @@ func addCoin(a, b uint64) (uint64, error) {
 
 // offchainFetchError maps a failed off-chain metadata cache row to
 // Blockfrost's error object, matching the hosted API's codes and
-// message formats. sourceLabel is the capitalized source name used in
-// the message ("Pool", "Drep").
-//
-// Every current caller passes "Pool" because pool metadata is the only
-// off-chain source whose fetch errors are surfaced through a Blockfrost
-// response so far. The parameter is kept rather than hardcoded because
-// models.OffchainMetadataSource* defines seven other sources (drep,
-// drep_registration, drep_update, gov_proposal, gov_vote, constitution,
-// committee_resign) that share this cache and this error classification,
-// and whose messages differ only by this label.
-//
-//nolint:unparam // sourceLabel is "Pool" for every caller today; see above.
+// message formats. sourceLabel names the source in the message ("Pool",
+// "Drep", "Voting Anchor"); the sources share this cache and this error
+// classification, and their messages differ only by this label.
 func offchainFetchError(
 	sourceLabel string,
 	url string,

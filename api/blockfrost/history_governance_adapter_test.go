@@ -275,6 +275,30 @@ func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
 	_, err = fx.adapter.GovernanceProposalMetadata(ctx, ref)
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "a pending document is not available")
 
+	// A failed fetch is served with null content and Blockfrost's error
+	// object, not as a missing document.
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
+		proposal.AnchorURL, models.OffchainMetadataStatusFailed, "http status 404", nil)
+	_, err = fx.raw.Exec(
+		`UPDATE offchain_metadata SET last_http_status = 404 WHERE source_type = ? AND url = ?`,
+		models.OffchainMetadataSourceGovernanceProposal, proposal.AnchorURL,
+	)
+	require.NoError(t, err)
+	failed, err := fx.adapter.GovernanceProposalMetadata(ctx, ref)
+	require.NoError(t, err)
+	assert.Equal(t, testGovActionID(t, 0x01, 0), failed.ID)
+	assert.Equal(t, proposal.AnchorURL, failed.URL)
+	assert.Equal(t, hexOf(proposal.AnchorHash), failed.Hash)
+	assert.Nil(t, failed.JSONMetadata)
+	assert.Nil(t, failed.Bytes)
+	require.NotNil(t, failed.Error)
+	assert.Equal(t, "HTTP_RESPONSE_ERROR", failed.Error.Code)
+	assert.Equal(t,
+		"Error Offchain Voting Anchor: HTTP Response error from "+
+			proposal.AnchorURL+` resulted in HTTP status code : 404 "Not Found"`,
+		failed.Error.Message,
+	)
+
 	content := []byte(`{"title":"x"}`)
 	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
 		proposal.AnchorURL, models.OffchainMetadataStatusFetched, "", content)
@@ -283,7 +307,9 @@ func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
 	assert.Equal(t, proposal.AnchorURL, info.URL)
 	assert.Equal(t, hexOf(proposal.AnchorHash), info.Hash)
 	assert.JSONEq(t, string(content), string(info.JSONMetadata))
-	assert.Equal(t, "\\x"+hexOf(content), info.Bytes)
+	require.NotNil(t, info.Bytes)
+	assert.Equal(t, "\\x"+hexOf(content), *info.Bytes)
+	assert.Nil(t, info.Error)
 	assert.Equal(t, testGovActionID(t, 0x01, 0), info.ID)
 
 	_, err = fx.adapter.GovernanceProposalMetadata(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})

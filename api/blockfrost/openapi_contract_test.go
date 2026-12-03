@@ -499,6 +499,12 @@ func openAPIContractMockNode() *mockNode {
 			GovernanceType: "info_action",
 		},
 	}
+	// A fetched document: the pinned schema has no shape for a failed fetch,
+	// which Blockfrost serves with null bytes and an error object.
+	proposalBytes := "\\x7b7d"
+	node.proposalMetadata.value = GovernanceProposalMetadataInfo{
+		Bytes: &proposalBytes,
+	}
 	return node
 }
 

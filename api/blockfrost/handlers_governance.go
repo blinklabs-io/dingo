@@ -205,7 +205,20 @@ func (b *Blockfrost) serveProposalPart(
 			b.writeHistoryError(w, err, "failed to retrieve proposal metadata")
 			return
 		}
-		writeJSON(w, http.StatusOK, GovernanceProposalMetadataResponse(info))
+		resp := GovernanceProposalMetadataResponse{
+			ID:           info.ID,
+			TxHash:       info.TxHash,
+			CertIndex:    info.CertIndex,
+			URL:          info.URL,
+			Hash:         info.Hash,
+			JSONMetadata: info.JSONMetadata,
+			Bytes:        info.Bytes,
+		}
+		if info.Error != nil {
+			respErr := OffchainFetchErrorResponse(*info.Error)
+			resp.Error = &respErr
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 

@@ -498,6 +498,21 @@ func (a *NodeAdapter) GovernanceProposalMetadata(
 			"get proposal metadata: %w", err,
 		)
 	}
+	ret := GovernanceProposalMetadataInfo{
+		ID:        summary.ID,
+		TxHash:    summary.TxHash,
+		CertIndex: summary.CertIndex,
+		URL:       proposal.AnchorURL,
+		Hash:      hex.EncodeToString(proposal.AnchorHash),
+	}
+	// A fetch that failed is reported, as Blockfrost does, with null content
+	// and the error object; only a document never fetched is not found.
+	if doc != nil && doc.Status == models.OffchainMetadataStatusFailed {
+		ret.Error = offchainFetchError(
+			"Voting Anchor", proposal.AnchorURL, proposal.AnchorHash, doc,
+		)
+		return ret, nil
+	}
 	if doc == nil ||
 		doc.Status != models.OffchainMetadataStatusFetched ||
 		len(doc.Content) == 0 {
@@ -506,14 +521,8 @@ func (a *NodeAdapter) GovernanceProposalMetadata(
 			ref.TxHash, ref.Index, models.ErrGovernanceProposalNotFound,
 		)
 	}
-	ret := GovernanceProposalMetadataInfo{
-		ID:        summary.ID,
-		TxHash:    summary.TxHash,
-		CertIndex: summary.CertIndex,
-		URL:       proposal.AnchorURL,
-		Hash:      hex.EncodeToString(proposal.AnchorHash),
-		Bytes:     "\\x" + hex.EncodeToString(doc.Content),
-	}
+	encoded := "\\x" + hex.EncodeToString(doc.Content)
+	ret.Bytes = &encoded
 	if json.Valid(doc.Content) {
 		ret.JSONMetadata = json.RawMessage(doc.Content)
 	}
