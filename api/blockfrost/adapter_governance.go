@@ -444,6 +444,10 @@ func (a *NodeAdapter) GovernanceProposalWithdrawals(
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 	proposal, err := a.proposalByRef(ctx, ref, txn.Metadata())
+	// Blockfrost lists nothing for a proposal it does not know.
+	if errors.Is(err, models.ErrGovernanceProposalNotFound) {
+		return []GovernanceWithdrawalInfo{}, 0, nil
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -856,6 +860,9 @@ func (a *NodeAdapter) GovernanceProposalVotes(
 	txn := db.Transaction(ctx, false)
 	proposal, err := a.proposalByRef(ctx, ref, txn.Metadata())
 	txn.Release()
+	if errors.Is(err, models.ErrGovernanceProposalNotFound) {
+		return []GovernanceProposalVoteInfo{}, 0, nil
+	}
 	if err != nil {
 		return nil, 0, err
 	}

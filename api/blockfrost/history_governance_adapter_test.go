@@ -179,8 +179,11 @@ func TestNodeAdapterGovernanceProposalWithdrawals(t *testing.T) {
 	assert.Equal(t, 0, total, "an info action withdraws nothing")
 	assert.Empty(t, rows)
 
-	_, _, err = fx.adapter.GovernanceProposalWithdrawals(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
-	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+	// Blockfrost lists nothing for a proposal it does not know.
+	rows, total, err = fx.adapter.GovernanceProposalWithdrawals(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+	assert.Empty(t, rows)
 }
 
 func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
@@ -463,8 +466,9 @@ func TestNodeAdapterGovernanceProposalVotes(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Equal(t, hexOf(fill32(0xb1)), rows[0].TxHash)
 
-	_, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
-	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+	rows, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
 }
 
 // A vote whose casting transaction cannot be located is reported, never

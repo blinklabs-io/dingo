@@ -32,23 +32,50 @@ func writeBadRequest(w http.ResponseWriter, message string) {
 }
 
 // govActionRefFromParts parses the transaction hash and certificate index
-// path form of a governance action reference. On failure it returns the
-// message to answer with: Blockfrost's schema rejects a non-integer
-// cert_index before the handler runs, so that check comes first.
-func govActionRefFromParts(txHash, index string) (GovActionRef, string) {
+// path form of a governance action reference. Blockfrost's schema rejects
+// only a non-integer cert_index, with the message returned here; any other
+// hash or index names no proposal, which found reports as false.
+func govActionRefFromParts(
+	txHash, index string,
+) (ref GovActionRef, found bool, message string) {
 	if _, err := strconv.ParseInt(index, 10, 64); err != nil {
-		return GovActionRef{}, "params/cert_index must be integer"
+		return GovActionRef{}, false, "params/cert_index must be integer"
 	}
-	const invalid = "Invalid transaction hash or certificate index."
 	hash, err := hex.DecodeString(txHash)
 	if err != nil || len(hash) != 32 {
-		return GovActionRef{}, invalid
+		return GovActionRef{}, false, ""
 	}
 	parsed, err := strconv.ParseUint(index, 10, 32)
 	if err != nil {
-		return GovActionRef{}, invalid
+		return GovActionRef{}, false, ""
 	}
-	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, ""
+	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, true, ""
+}
+
+// writeProposalNotFound answers for a proposal that does not exist as
+// Blockfrost does: its vote and withdrawal lists are empty, and the proposal
+// and its other parts are not found.
+func (b *Blockfrost) writeProposalNotFound(
+	w http.ResponseWriter,
+	r *http.Request,
+	part string,
+) {
+	switch part {
+	case "votes", "withdrawals":
+		params, ok := parsePaginationOrWriteError(w, r)
+		if !ok {
+			return
+		}
+		SetPaginationHeaders(w, 0, params)
+		writeJSON(w, http.StatusOK, []struct{}{})
+	default:
+		writeError(
+			w,
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
+		)
+	}
 }
 
 // govActionRefFromID parses a CIP-129 governance action identifier.
@@ -103,9 +130,13 @@ func (b *Blockfrost) handleProposalTwoSegments(
 		b.serveProposalPart(w, r, ref, second)
 		return
 	}
-	ref, errMsg := govActionRefFromParts(first, second)
-	if errMsg != "" {
-		writeBadRequest(w, errMsg)
+	ref, found, message := govActionRefFromParts(first, second)
+	if message != "" {
+		writeBadRequest(w, message)
+		return
+	}
+	if !found {
+		b.writeProposalNotFound(w, r, "")
 		return
 	}
 	b.serveProposalPart(w, r, ref, "")
@@ -122,12 +153,16 @@ func (b *Blockfrost) handleProposalThreeSegments(
 		b.handleNotFound(w, r)
 		return
 	}
-	ref, errMsg := govActionRefFromParts(
+	ref, found, message := govActionRefFromParts(
 		r.PathValue("first"),
 		r.PathValue("second"),
 	)
-	if errMsg != "" {
-		writeBadRequest(w, errMsg)
+	if message != "" {
+		writeBadRequest(w, message)
+		return
+	}
+	if !found {
+		b.writeProposalNotFound(w, r, part)
 		return
 	}
 	b.serveProposalPart(w, r, ref, part)

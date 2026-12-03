@@ -101,12 +101,9 @@ func (b *Blockfrost) handleNotFound(
 	if b.writeUnsupportedOperation(w, r) {
 		return
 	}
-	writeError(
-		w,
-		http.StatusNotFound,
-		"Not Found",
-		"The requested component has not been found.",
-	)
+	// Blockfrost answers every path it does not route, including a routed
+	// path under the wrong method, with this 400.
+	writeBadRequest(w, "Invalid path. Please check https://docs.blockfrost.io/")
 }
 
 // handleHealth handles GET /health and returns node health
@@ -328,18 +325,8 @@ func (b *Blockfrost) handleEpochParams(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	epoch, err := strconv.ParseUint(
-		r.PathValue("number"),
-		10,
-		64,
-	)
-	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Missing, out of range or malformed epoch_number.",
-		)
+	epoch, ok := epochNumberOrWriteError(w, r)
+	if !ok {
 		return
 	}
 	info, err := b.node.EpochProtocolParams(epoch)
