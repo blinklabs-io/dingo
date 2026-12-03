@@ -77,4 +77,3 @@ func TestProtocolParamsCostModelsNamedByParameter(t *testing.T) {
 	assert.InDelta(t, 4, plutusV1["blake2b_256-memory-arguments"], 0)
 	assert.InDelta(t, 3345831, plutusV1["verifyEd25519Signature-cpu-arguments-intercept"], 0)
 }
-
