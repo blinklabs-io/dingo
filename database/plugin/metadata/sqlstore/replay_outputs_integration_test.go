@@ -43,7 +43,7 @@ func TestPostgresReplayBatchWritesOutputsTogether(t *testing.T) {
 				t, "pgx", dsn, "postgres", schema, reg,
 			)
 		},
-		"select", "ReserveUtxoIDs",
+		"select", "ReserveUtxoIDs", false,
 	)
 }
 
@@ -57,7 +57,7 @@ func TestMySQLReplayBatchWritesOutputsTogether(t *testing.T) {
 				t, "mysql", dsn, "mysql", database, reg,
 			)
 		},
-		"other", "GetUtxoAutoIncrement",
+		"other", "GetUtxoAutoIncrement", true,
 	)
 }
 
@@ -120,7 +120,9 @@ func replayChainTx(
 
 // replayChain applies replayChainLength transactions, each spending the
 // previous one's output 0 and the first a stored output, calls between
-// after them, and then applies the second one again.
+// after them, applies the second one again, and then applies one more
+// transaction for the first time, so a batch reserves output ids again after
+// between has written the queue.
 func replayChain(
 	t *testing.T,
 	spent []byte,
@@ -135,6 +137,11 @@ func replayChain(
 	}
 	between()
 	tx, point := replayChainTx(t, 2, bytes.Repeat([]byte{1}, 32))
+	apply(tx, point)
+	last := byte(replayChainLength)
+	tx, point = replayChainTx(
+		t, last+1, bytes.Repeat([]byte{last}, 32),
+	)
 	apply(tx, point)
 }
 
@@ -189,6 +196,15 @@ ORDER BY u.id, i.policy_id, i.name`)
 	return out
 }
 
+// withoutRowIDs drops the leading row id of each row replayOutputRows lists.
+func withoutRowIDs(rows []string) []string {
+	out := make([]string, len(rows))
+	for i, row := range rows {
+		_, out[i], _ = strings.Cut(row, " ")
+	}
+	return out
+}
+
 // replayLiveStakeRows lists the live stake rows.
 func replayLiveStakeRows(t *testing.T, store *Store) []string {
 	t.Helper()
@@ -212,14 +228,16 @@ ORDER BY credential_tag, staking_key`)
 
 // testReplayBatchWritesOutputsTogether pins that a replay batch writes the
 // outputs of the transactions it applies for the first time in a number of
-// statements that does not grow with them, reading the id sequence once
-// (idOp, idQuery), and that their rows, ids, child rows, spends and live
+// statements that does not grow with them, reserving ids once per write of
+// the queue (idOp, idQuery), and that their rows, ids
+// (their order only when exactIDs is false), child rows, spends and live
 // stake equal those of the per-transaction path, including a read of the
 // outputs inside the batch and a transaction the batch applies twice.
 func testReplayBatchWritesOutputsTogether(
 	t *testing.T,
 	open func(*prometheus.Registry) *Store,
 	idOp, idQuery string,
+	exactIDs bool,
 ) {
 	t.Helper()
 	perRow := open(nil)
@@ -260,21 +278,27 @@ func testReplayBatchWritesOutputsTogether(
 	require.NoError(t, store.FlushBatch(acc, txn))
 	require.NoError(t, txn.Commit())
 
-	require.Equal(t, uint64(1), histogramSampleCount(
+	require.Equal(t, uint64(2), histogramSampleCount(
 		t, reg, "insert", "InsertReplayUtxoBatch",
-	), "a batch must write its new outputs together")
+	), "a batch must write its new outputs once per queue, not per output")
 	require.Equal(t, uint64(2), histogramSampleCount(
 		t, reg, "insert", "InsertUtxoIfAbsent",
 	)+histogramSampleCount(t, reg, "insert", "InsertUtxoBatch"),
 		"only the second application inserts outputs on its own")
-	require.Equal(t, uint64(1), histogramSampleCount(
+	require.Equal(t, uint64(2), histogramSampleCount(
 		t, reg, idOp, idQuery,
-	), "a batch must reserve its output ids at once")
-	require.Equal(t, uint64(1), histogramSampleCount(
+	), "a batch must reserve its output ids once per queue it writes")
+	require.Equal(t, uint64(2), histogramSampleCount(
 		t, reg, "insert", "UpsertUtxoReferenceScriptBatch",
-	), "a batch must write its reference script rows together")
+	), "a batch must write its reference script rows once per queue")
 	want := replayOutputRows(t, perRow.writeDB)
-	require.Len(t, want, 1+2*replayChainLength)
-	require.Equal(t, want, replayOutputRows(t, store.writeDB))
+	require.Len(t, want, 1+2*(replayChainLength+1))
+	got := replayOutputRows(t, store.writeDB)
+	if !exactIDs {
+		// A sequence skips the ids of a block left unassigned when the
+		// queue is written, so only the order of the rows is comparable.
+		want, got = withoutRowIDs(want), withoutRowIDs(got)
+	}
+	require.Equal(t, want, got)
 	require.Equal(t, replayLiveStakeRows(t, perRow), replayLiveStakeRows(t, store))
 }
