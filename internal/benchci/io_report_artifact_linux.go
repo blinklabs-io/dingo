@@ -106,7 +106,7 @@ func buildIOAnalysisArtifact(
 			projectedRaw, err = EncodeIOClusterAnalysisReport(projected.Report)
 		}
 	case IOReportKindBlockPropagation:
-		projected, err = ProjectIOBlockPropAnalysisReport(reference)
+		projected, err = ProjectIOBlockPropAnalysisReport(reference, recording)
 		if err == nil {
 			projectedRaw, err = EncodeIOBlockPropAnalysisReport(projected.Report)
 		}

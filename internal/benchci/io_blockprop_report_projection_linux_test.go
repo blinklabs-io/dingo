@@ -18,38 +18,286 @@ package benchci
 
 import (
 	"encoding/json"
-	"math/big"
+	"fmt"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/stretchr/testify/require"
 )
 
-func ioBlockPropFiltersForTest() *IOChainFilterAnalysis {
-	decision := func(id string, size uint64, accepted bool) IOBlockFilterDecision {
-		return IOBlockFilterDecision{
-			Row: IOBlockFilterRow{
-				IOSlotFilterRow: IOSlotFilterRow{ID: id},
-				BodySize:        size,
-			},
-			Accepted: accepted,
-		}
-	}
-	return &IOChainFilterAnalysis{
-		SourceRevision: experiment.IOProfileSourceRevision,
-		Blocks: IOBlockFilterResult{
-			Accepted: []IOBlockFilterDecision{
-				decision("small", 100, true),
-				decision("middle", 300, true),
-				decision("large", 500, true),
-			},
-			Excluded: []IOBlockFilterDecision{
-				decision("excluded", 900, false),
+const (
+	ioBlockPropHashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	ioBlockPropHashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	ioBlockPropHashC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	ioBlockPropHashD = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+	ioBlockPropHashE = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	ioBlockPropHashF = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+)
+
+func ioBlockPropPointForTest(hash string, slot uint64) ReferencePoint {
+	return ReferencePoint{Hash: hash, Slot: slot}
+}
+
+func ioBlockPropNativeCandidateForTest(
+	point ReferencePoint,
+	header uint64,
+	body uint64,
+) NativeForgeCandidate {
+	return NativeForgeCandidate{
+		Hash:        point.Hash,
+		Slot:        point.Slot,
+		BlockNumber: point.Slot / 10,
+		Observation: experiment.NativeObservation{
+			Name: "block.forge.signed",
+			Attributes: map[string]json.RawMessage{
+				"block.header_size": json.RawMessage(
+					`"` + fmt.Sprint(header) + `"`,
+				),
+				"block.body_size": json.RawMessage(
+					`"` + fmt.Sprint(body) + `"`,
+				),
 			},
 		},
 	}
+}
+
+func ioBlockPropReferenceAttemptForTest(
+	point ReferencePoint,
+	size uint64,
+) ReferenceForgeAttempt {
+	hash, _ := json.Marshal(point.Hash)
+	blockSize, _ := json.Marshal(size)
+	return ReferenceForgeAttempt{
+		Source:     "reference",
+		Generation: 1,
+		Thread:     "forge",
+		Slot:       point.Slot,
+		Complete:   true,
+		Outcome:    "self_adopted",
+		Candidate: &ReferenceForgeCandidate{
+			Hash:   point.Hash,
+			Number: point.Slot / 10,
+			Observation: ReferenceObservation{
+				Source:     "reference",
+				Generation: 1,
+				Thread:     "forge",
+				Namespace:  "Forge.Loop.ForgedBlock",
+			},
+			Adopted: &ReferenceObservation{
+				Source:     "reference",
+				Generation: 1,
+				Thread:     "forge",
+				Namespace:  "Forge.Loop.AdoptedBlock",
+				Fields: map[string]json.RawMessage{
+					"blockHash": hash,
+					"blockSize": blockSize,
+				},
+			},
+		},
+	}
+}
+
+func ioBlockPropSlotDecisionForTest(
+	t *testing.T,
+	slot uint64,
+	filters []IOChainFilter,
+) IOSlotFilterDecision {
+	t.Helper()
+	row := IOSlotFilterRow{ID: strconv.FormatUint(slot, 10), Slot: slot}
+	result := IOSlotFilterDecision{Row: row, Accepted: true}
+	for _, filter := range filters {
+		decision := ioSlotDecision(row, filter, false)
+		result.Decisions = append(result.Decisions, decision)
+		result.Accepted = result.Accepted && decision.Accepted
+	}
+	return result
+}
+
+func ioBlockPropDecisionForTest(
+	t *testing.T,
+	point ReferencePoint,
+	body uint64,
+	filters []IOChainFilter,
+) IOBlockFilterDecision {
+	t.Helper()
+	result := IOBlockFilterDecision{Row: IOBlockFilterRow{
+		IOSlotFilterRow:  IOSlotFilterRow{ID: point.Hash, Slot: point.Slot},
+		BodySize:         body,
+		MaxBlockBodySize: 1000,
+	}}
+	result.Accepted = true
+	for _, filter := range filters {
+		decision, err := ioBlockDecision(result.Row, filter)
+		require.NoError(t, err)
+		result.Decisions = append(result.Decisions, decision)
+		result.Accepted = result.Accepted && decision.Accepted
+	}
+	return result
+}
+
+func ioBlockPropRecordingForTest(t *testing.T) *ResourceRecording {
+	t.Helper()
+	a := ioBlockPropPointForTest(ioBlockPropHashA, 10)
+	b := ioBlockPropPointForTest(ioBlockPropHashB, 20)
+	tip := ioBlockPropPointForTest(ioBlockPropHashC, 30)
+	decisions := []IOBlockFilterDecision{
+		ioBlockPropDecisionForTest(t, a, 100, nil),
+		ioBlockPropDecisionForTest(t, b, 200, nil),
+	}
+	return &ResourceRecording{
+		IOChainFilters: &IOChainFilterAnalysis{
+			SourceRevision: experiment.IOProfileSourceRevision,
+			Slots: IOSlotFilterResult{Accepted: []IOSlotFilterDecision{
+				ioBlockPropSlotDecisionForTest(t, a.Slot, nil),
+				ioBlockPropSlotDecisionForTest(t, b.Slot, nil),
+				ioBlockPropSlotDecisionForTest(t, tip.Slot, nil),
+			}},
+			Blocks: IOBlockFilterResult{Accepted: decisions},
+		},
+		Nodes: []NodeResources{{
+			Name:           "native",
+			Role:           "producer",
+			Implementation: "dingo",
+			Eligible:       true,
+			SelectedChain: &SelectedChainRecording{FinalCanonical: []ReferencePoint{
+				a, b, tip,
+			}},
+			Forge: &NativeForgeAnalysis{Attempts: []NativeForgeAttempt{{
+				Candidates: []NativeForgeCandidate{
+					ioBlockPropNativeCandidateForTest(a, 10, 100),
+					ioBlockPropNativeCandidateForTest(b, 20, 200),
+				},
+			}}},
+		}},
+	}
+}
+
+func ioBlockPropBattleRecordingForTest(t *testing.T) *ResourceRecording {
+	t.Helper()
+	recording := ioBlockPropRecordingForTest(t)
+	a := recording.Nodes[0].SelectedChain.FinalCanonical[0]
+	rivals := []NativeForgeCandidate{
+		ioBlockPropNativeCandidateForTest(
+			ioBlockPropPointForTest(ioBlockPropHashD, a.Slot), 1, 1,
+		),
+		ioBlockPropNativeCandidateForTest(
+			ioBlockPropPointForTest(ioBlockPropHashE, a.Slot), 1, 1,
+		),
+		ioBlockPropNativeCandidateForTest(
+			ioBlockPropPointForTest(ioBlockPropHashF, a.Slot+1), 1, 1,
+		),
+	}
+	rivals[0].BlockNumber = 9
+	rivals[1].BlockNumber = a.Slot / 10
+	rivals[2].BlockNumber = a.Slot / 10
+	recording.Nodes[0].Forge.Attempts[0].Candidates = append(
+		recording.Nodes[0].Forge.Attempts[0].Candidates,
+		rivals...,
+	)
+	return recording
+}
+
+func ioBlockPropUseReferenceForgeForTest(
+	t *testing.T,
+	recording *ResourceRecording,
+) {
+	t.Helper()
+	node := &recording.Nodes[0]
+	var attempts []ReferenceForgeAttempt
+	for _, nativeAttempt := range node.Forge.Attempts {
+		for _, candidate := range nativeAttempt.Candidates {
+			point := ioBlockPropPointForTest(candidate.Hash, candidate.Slot)
+			attempt := ioBlockPropReferenceAttemptForTest(point, 8)
+			attempt.Candidate.Number = candidate.BlockNumber
+			attempts = append(attempts, attempt)
+		}
+	}
+	node.Implementation = "reference"
+	node.ReferenceForge = &ReferenceForgeAnalysis{Attempts: attempts}
+	node.Forge = nil
+}
+
+func ioBlockPropSetFiltersForTest(
+	t *testing.T,
+	recording *ResourceRecording,
+	filters []IOChainFilter,
+) {
+	t.Helper()
+	analysis := recording.IOChainFilters
+	analysis.Filters = slices.Clone(filters)
+	slotFilters := slices.DeleteFunc(
+		slices.Clone(filters),
+		func(filter IOChainFilter) bool { return !ioSlotFilterKind(filter.Kind) },
+	)
+	analysis.Slots = IOSlotFilterResult{}
+	seenSlots := make(map[uint64]bool)
+	for _, node := range recording.Nodes {
+		if node.Forge != nil {
+			for _, attempt := range node.Forge.Attempts {
+				for _, candidate := range attempt.Candidates {
+					seenSlots[candidate.Slot] = true
+				}
+			}
+		}
+		if node.ReferenceForge != nil {
+			for _, attempt := range node.ReferenceForge.Attempts {
+				if attempt.Candidate != nil {
+					seenSlots[attempt.Slot] = true
+				}
+			}
+		}
+	}
+	for _, point := range recording.Nodes[0].SelectedChain.FinalCanonical {
+		seenSlots[point.Slot] = true
+	}
+	slots := slices.Sorted(maps.Keys(seenSlots))
+	for _, slot := range slots {
+		decision := ioBlockPropSlotDecisionForTest(t, slot, slotFilters)
+		if decision.Accepted {
+			analysis.Slots.Accepted = append(analysis.Slots.Accepted, decision)
+		} else {
+			analysis.Slots.Excluded = append(analysis.Slots.Excluded, decision)
+		}
+	}
+	analysis.Blocks = IOBlockFilterResult{}
+	for i, point := range recording.Nodes[0].SelectedChain.FinalCanonical[:2] {
+		decision := ioBlockPropDecisionForTest(
+			t, point, uint64((i+1)*100), filters,
+		)
+		if decision.Accepted {
+			analysis.Blocks.Accepted = append(analysis.Blocks.Accepted, decision)
+		} else {
+			analysis.Blocks.Excluded = append(analysis.Blocks.Excluded, decision)
+		}
+	}
+}
+
+func ioBlockPropReferenceForTest(t *testing.T, nested bool) IOAnalysisReport {
+	t.Helper()
+	raw := ioBlockPropReferenceFixture(t)
+	if nested {
+		var root map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(raw, &root))
+		for _, path := range []string{
+			"cdfBlockSize",
+			"cdfHeightBattle",
+			"cdfSlotBattle",
+		} {
+			root[path] = json.RawMessage(ioNestedCDFFixture)
+		}
+		var err error
+		raw, err = json.Marshal(root)
+		require.NoError(t, err)
+	}
+	reference, err := DecodeIOStockAnalysisReport(raw)
+	require.NoError(t, err)
+	return reference
 }
 
 func TestIOBlockPropReportManifestPinsCompleteCDFInterface(t *testing.T) {
@@ -63,28 +311,268 @@ func TestIOBlockPropReportManifestPinsCompleteCDFInterface(t *testing.T) {
 			supported = append(supported, field.Path)
 		}
 	}
-	require.Empty(t, supported)
+	require.Equal(
+		t,
+		[]string{"/cdfBlockSize", "/cdfHeightBattle", "/cdfSlotBattle"},
+		supported,
+	)
 }
 
-func TestProjectIOBlockPropAnalysisReportMarksEveryCDFUnavailable(t *testing.T) {
+func TestProjectIOBlockPropAnalysisReportProjectsExactBattles(t *testing.T) {
 	t.Parallel()
-	reference, err := DecodeIOStockAnalysisReport(ioBlockPropReferenceFixture(t))
-	require.NoError(t, err)
+	recording := ioBlockPropBattleRecordingForTest(t)
 
-	projected, err := ProjectIOBlockPropAnalysisReport(reference)
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false), recording,
+	)
+	require.NoError(t, err)
+	require.Len(t, projected.Report.Metrics, 3)
+	for path, expectedRange := range map[string][2]string{
+		"/cdfSlotBattle":   {"0", "2"},
+		"/cdfHeightBattle": {"0", "1"},
+	} {
+		field := ioProjectionFieldForTest(t, projected, path)
+		require.True(t, field.Available)
+		metric := ioBlockPropMetricForTest(t, projected, path)
+		require.Equal(t, uint64(2), metric.CDF.Size)
+		require.Equal(t, expectedRange, metric.CDF.Range)
+	}
+}
+
+func ioBlockPropMetricForTest(
+	t *testing.T,
+	projected IOProjectedAnalysisReport,
+	path string,
+) IOReportMetric {
+	t.Helper()
+	for _, metric := range projected.Report.Metrics {
+		if metric.Path == path {
+			return metric
+		}
+	}
+	require.FailNow(t, "projected metric is missing", path)
+	return IOReportMetric{}
+}
+
+func TestProjectIOBlockPropAnalysisReportBattleNativeReferenceMatch(
+	t *testing.T,
+) {
+	t.Parallel()
+	native := ioBlockPropBattleRecordingForTest(t)
+	referenceRecording := ioBlockPropBattleRecordingForTest(t)
+	ioBlockPropUseReferenceForgeForTest(t, referenceRecording)
+	// A forged identity remains exact even if no later terminal event was
+	// observed; locli's maps are populated at the forged-block boundary.
+	referenceRecording.Nodes[0].ReferenceForge.Attempts[2].Complete = false
+	referenceRecording.Nodes[0].ReferenceForge.Attempts[2].Outcome = ""
+	referenceRecording.Nodes[0].ReferenceForge.Attempts[2].Unavailable =
+		"source tail lacks an observed terminal outcome"
+
+	reference := ioBlockPropReferenceForTest(t, false)
+	nativeProjected, err := ProjectIOBlockPropAnalysisReport(reference, native)
+	require.NoError(t, err)
+	referenceProjected, err := ProjectIOBlockPropAnalysisReport(
+		reference,
+		referenceRecording,
+	)
+	require.NoError(t, err)
+	for _, path := range []string{"/cdfHeightBattle", "/cdfSlotBattle"} {
+		require.Equal(
+			t,
+			ioBlockPropMetricForTest(t, nativeProjected, path).CDF,
+			ioBlockPropMetricForTest(t, referenceProjected, path).CDF,
+		)
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportBattleFilterSemantics(t *testing.T) {
+	t.Parallel()
+	tests := map[string]struct {
+		filter       IOChainFilter
+		slotSize     uint64
+		slotRange    [2]string
+		heightRange  [2]string
+		blockSizeCDF bool
+	}{
+		"slot predicate applies": {
+			filter:       IOChainFilter{Kind: IOFilterSlotGEq, Value: 20},
+			slotSize:     1,
+			slotRange:    [2]string{"0", "0"},
+			heightRange:  [2]string{"0", "0"},
+			blockSizeCDF: true,
+		},
+		"block predicate is ignored": {
+			filter:       IOChainFilter{Kind: IOFilterBlockSizeGEq, Value: 1000},
+			slotSize:     2,
+			slotRange:    [2]string{"0", "2"},
+			heightRange:  [2]string{"0", "1"},
+			blockSizeCDF: false,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropBattleRecordingForTest(t)
+			ioBlockPropSetFiltersForTest(t, recording, []IOChainFilter{test.filter})
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false), recording,
+			)
+			require.NoError(t, err)
+			slot := ioBlockPropMetricForTest(t, projected, "/cdfSlotBattle")
+			height := ioBlockPropMetricForTest(t, projected, "/cdfHeightBattle")
+			require.Equal(t, test.slotSize, slot.CDF.Size)
+			require.Equal(t, test.slotRange, slot.CDF.Range)
+			require.Equal(t, test.heightRange, height.CDF.Range)
+			blockSize := ioProjectionFieldForTest(t, projected, "/cdfBlockSize")
+			require.Equal(t, test.blockSizeCDF, blockSize.Available)
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportBattleIdentityEvidence(t *testing.T) {
+	t.Parallel()
+	t.Run("identical duplicate deduplicates", func(t *testing.T) {
+		t.Parallel()
+		recording := ioBlockPropBattleRecordingForTest(t)
+		duplicate := recording.Nodes[0].Forge.Attempts[0].Candidates[2]
+		recording.Nodes[0].Forge.Attempts[0].Candidates = append(
+			recording.Nodes[0].Forge.Attempts[0].Candidates,
+			duplicate,
+		)
+		projected, err := ProjectIOBlockPropAnalysisReport(
+			ioBlockPropReferenceForTest(t, false), recording,
+		)
+		require.NoError(t, err)
+		require.Equal(
+			t,
+			[2]string{"0", "2"},
+			ioBlockPropMetricForTest(t, projected, "/cdfSlotBattle").CDF.Range,
+		)
+	})
+
+	tests := map[string]func(*ResourceRecording){
+		"conflicting hash metadata": func(recording *ResourceRecording) {
+			candidate := recording.Nodes[0].Forge.Attempts[0].Candidates[2]
+			candidate.BlockNumber++
+			recording.Nodes[0].Forge.Attempts[0].Candidates = append(
+				recording.Nodes[0].Forge.Attempts[0].Candidates,
+				candidate,
+			)
+		},
+		"missing producer forge graph": func(recording *ResourceRecording) {
+			recording.Nodes[0].Forge = nil
+		},
+		"canonical identity missing": func(recording *ResourceRecording) {
+			recording.Nodes[0].Forge.Attempts[0].Candidates = slices.DeleteFunc(
+				recording.Nodes[0].Forge.Attempts[0].Candidates,
+				func(candidate NativeForgeCandidate) bool {
+					return candidate.Hash == ioBlockPropHashA
+				},
+			)
+		},
+		"ineligible producer forged": func(recording *ResourceRecording) {
+			producer := &recording.Nodes[0]
+			producer.Eligible = false
+			relay := *producer
+			relay.Name = "relay"
+			relay.Role = "relay"
+			relay.Eligible = true
+			relay.Forge = nil
+			recording.Nodes = append(recording.Nodes, relay)
+		},
+		"non-producer forged": func(recording *ResourceRecording) {
+			recording.Nodes[0].Role = "relay"
+		},
+		"unknown producer implementation": func(recording *ResourceRecording) {
+			recording.Nodes[0].Implementation = "unknown"
+		},
+		"canonical slot decision missing": func(recording *ResourceRecording) {
+			recording.IOChainFilters.Slots.Accepted =
+				recording.IOChainFilters.Slots.Accepted[1:]
+		},
+		"slot filter excludes every canonical block": func(recording *ResourceRecording) {
+			ioBlockPropSetFiltersForTest(
+				t,
+				recording,
+				[]IOChainFilter{{Kind: IOFilterSlotGEq, Value: 100}},
+			)
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropBattleRecordingForTest(t)
+			mutate(recording)
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false), recording,
+			)
+			require.NoError(t, err)
+			for _, path := range []string{
+				"/cdfHeightBattle",
+				"/cdfSlotBattle",
+			} {
+				field := ioProjectionFieldForTest(t, projected, path)
+				require.False(t, field.Available)
+				require.NotEmpty(t, field.Unavailable)
+			}
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportAllowsRelayWithoutForgeGraph(
+	t *testing.T,
+) {
+	t.Parallel()
+	recording := ioBlockPropBattleRecordingForTest(t)
+	relay := recording.Nodes[0]
+	relay.Name = "relay"
+	relay.Role = "relay"
+	relay.Forge = nil
+	recording.Nodes = append(recording.Nodes, relay)
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false), recording,
+	)
+	require.NoError(t, err)
+	require.True(
+		t,
+		ioProjectionFieldForTest(t, projected, "/cdfSlotBattle").Available,
+	)
+}
+
+func TestProjectIOBlockPropAnalysisReportExcludesForkAndFinalTip(t *testing.T) {
+	t.Parallel()
+	recording := ioBlockPropRecordingForTest(t)
+	fork := ioBlockPropPointForTest(ioBlockPropHashD, 15)
+	tip := recording.Nodes[0].SelectedChain.FinalCanonical[2]
+	recording.Nodes[0].Forge.Attempts[0].Candidates = append(
+		recording.Nodes[0].Forge.Attempts[0].Candidates,
+		ioBlockPropNativeCandidateForTest(fork, 100, 900),
+		ioBlockPropNativeCandidateForTest(tip, 200, 900),
+	)
+	recording.IOChainFilters.Blocks.Accepted = append(
+		recording.IOChainFilters.Blocks.Accepted,
+		ioBlockPropDecisionForTest(t, fork, 900, nil),
+		ioBlockPropDecisionForTest(t, tip, 900, nil),
+	)
+
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false),
+		recording,
+	)
 	require.NoError(t, err)
 	require.Len(t, projected.Fields, 33)
-	require.Empty(t, projected.Report.Metrics)
-
-	for _, field := range projected.Fields {
-		require.False(t, field.Available)
-		require.NotEmpty(t, field.Unavailable)
-	}
+	require.Len(t, projected.Report.Metrics, 3)
+	blockSizeMetric := ioBlockPropMetricForTest(t, projected, "/cdfBlockSize")
+	require.Equal(t, uint64(2), blockSizeMetric.CDF.Size)
+	require.Equal(t, [2]string{"118", "228"}, blockSizeMetric.CDF.Range)
+	require.Equal(
+		t,
+		uint64(2),
+		ioBlockPropMetricForTest(t, projected, "/cdfHeightBattle").CDF.Size,
+	)
 	blockSize := ioProjectionFieldForTest(t, projected, "/cdfBlockSize")
-	require.Contains(t, blockSize.Unavailable, "body bytes")
-	require.Contains(t, blockSize.Unavailable, "whole-block")
-	require.Contains(t, blockSize.Unavailable, "noncanonical")
-	require.Contains(t, blockSize.Unavailable, "rolled back")
+	require.True(t, blockSize.Available)
+	require.Empty(t, blockSize.Unavailable)
 	propagation := ioProjectionFieldForTest(
 		t,
 		projected,
@@ -94,51 +582,276 @@ func TestProjectIOBlockPropAnalysisReportMarksEveryCDFUnavailable(t *testing.T) 
 
 	encoded, err := EncodeIOBlockPropAnalysisReport(projected.Report)
 	require.NoError(t, err)
-	require.JSONEq(t, `{}`, string(encoded))
+	require.Contains(t, string(encoded), `"cdfBlockSize"`)
+	require.Contains(t, string(encoded), `"cdfHeightBattle"`)
+	require.Contains(t, string(encoded), `"cdfSlotBattle"`)
 }
 
-func TestEncodeIOBlockPropAnalysisReportRejectsBlockSizeSubstitution(
+func TestProjectIOBlockPropAnalysisReportNativeAndReferenceSizesMatch(t *testing.T) {
+	t.Parallel()
+	native := ioBlockPropRecordingForTest(t)
+	referenceRecording := ioBlockPropRecordingForTest(t)
+	a := referenceRecording.Nodes[0].SelectedChain.FinalCanonical[0]
+	b := referenceRecording.Nodes[0].SelectedChain.FinalCanonical[1]
+	referenceRecording.Nodes[0].Forge = nil
+	referenceRecording.Nodes[0].Implementation = "reference"
+	referenceRecording.Nodes[0].ReferenceForge = &ReferenceForgeAnalysis{
+		Attempts: []ReferenceForgeAttempt{
+			ioBlockPropReferenceAttemptForTest(a, 118),
+			ioBlockPropReferenceAttemptForTest(b, 228),
+		},
+	}
+	reference := ioBlockPropReferenceForTest(t, false)
+	nativeProjected, err := ProjectIOBlockPropAnalysisReport(reference, native)
+	require.NoError(t, err)
+	referenceProjected, err := ProjectIOBlockPropAnalysisReport(reference, referenceRecording)
+	require.NoError(t, err)
+	require.Equal(t, nativeProjected.Report.Metrics, referenceProjected.Report.Metrics)
+}
+
+func TestProjectIOBlockPropAnalysisReportLocliIntSizeBoundary(t *testing.T) {
+	t.Parallel()
+	maxLocliInt := uint64(math.MaxInt64)
+	tests := map[string]struct {
+		reference bool
+		size      uint64
+		available bool
+	}{
+		"native maximum":          {size: maxLocliInt, available: true},
+		"native above maximum":    {size: maxLocliInt + 1},
+		"reference maximum":       {reference: true, size: maxLocliInt, available: true},
+		"reference above maximum": {reference: true, size: maxLocliInt + 1},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropRecordingForTest(t)
+			point := recording.Nodes[0].SelectedChain.FinalCanonical[0]
+			if test.reference {
+				recording.Nodes[0].Forge = nil
+				recording.Nodes[0].Implementation = "reference"
+				recording.Nodes[0].ReferenceForge = &ReferenceForgeAnalysis{
+					Attempts: []ReferenceForgeAttempt{
+						ioBlockPropReferenceAttemptForTest(point, test.size),
+						ioBlockPropReferenceAttemptForTest(
+							recording.Nodes[0].SelectedChain.FinalCanonical[1],
+							228,
+						),
+					},
+				}
+			} else {
+				candidate := &recording.Nodes[0].Forge.Attempts[0].Candidates[0]
+				candidate.Observation.Attributes["block.header_size"] =
+					json.RawMessage(`"` + fmt.Sprint(test.size-8) + `"`)
+				candidate.Observation.Attributes["block.body_size"] =
+					json.RawMessage(`"0"`)
+			}
+
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false), recording,
+			)
+			require.NoError(t, err)
+			field := ioProjectionFieldForTest(t, projected, "/cdfBlockSize")
+			require.Equal(t, test.available, field.Available)
+			if test.available {
+				require.Len(t, projected.Report.Metrics, 3)
+				require.Equal(
+					t,
+					fmt.Sprint(maxLocliInt),
+					ioBlockPropMetricForTest(
+						t,
+						projected,
+						"/cdfBlockSize",
+					).CDF.Range[1],
+				)
+			} else {
+				require.Len(t, projected.Report.Metrics, 2)
+				require.Contains(t, field.Unavailable, "locli Int range")
+			}
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportRejectsOversizedSizeFilter(
 	t *testing.T,
 ) {
 	t.Parallel()
-	reference, err := DecodeIOStockAnalysisReport(ioBlockPropReferenceFixture(t))
-	require.NoError(t, err)
-	var blockSize IOReportMetric
-	for _, metric := range reference.Metrics {
-		if metric.Path == "/cdfBlockSize" {
-			blockSize = metric
-			break
-		}
+	maxLocliInt := uint64(math.MaxInt64)
+	tests := map[string]IOChainFilter{
+		"maximum accepted": {
+			Kind:  IOFilterBlockSizeLEq,
+			Value: maxLocliInt,
+		},
+		"greater-than-or-equal above maximum": {
+			Kind:  IOFilterBlockSizeGEq,
+			Value: maxLocliInt + 1,
+		},
+		"less-than-or-equal above maximum": {
+			Kind:  IOFilterBlockSizeLEq,
+			Value: maxLocliInt + 1,
+		},
 	}
-	require.Equal(t, "/cdfBlockSize", blockSize.Path)
-	filters := ioBlockPropFiltersForTest()
-	filters.Blocks.Accepted[0].Row.ID = "rolled-back-publication"
-	values := make([]*big.Rat, 0, len(filters.Blocks.Accepted))
-	for _, block := range filters.Blocks.Accepted {
-		values = append(values, new(big.Rat).SetUint64(block.Row.BodySize))
+	for name, filter := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropRecordingForTest(t)
+			recording.IOChainFilters.Filters = []IOChainFilter{filter}
+			recording.IOChainFilters.Blocks = IOBlockFilterResult{}
+			for i, point := range recording.Nodes[0].SelectedChain.FinalCanonical[:2] {
+				decision := ioBlockPropDecisionForTest(
+					t,
+					point,
+					uint64((i+1)*100),
+					[]IOChainFilter{filter},
+				)
+				if decision.Accepted {
+					recording.IOChainFilters.Blocks.Accepted = append(
+						recording.IOChainFilters.Blocks.Accepted,
+						decision,
+					)
+				} else {
+					recording.IOChainFilters.Blocks.Excluded = append(
+						recording.IOChainFilters.Blocks.Excluded,
+						decision,
+					)
+				}
+			}
+
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false), recording,
+			)
+			require.NoError(t, err)
+			field := ioProjectionFieldForTest(t, projected, "/cdfBlockSize")
+			if filter.Value == maxLocliInt {
+				require.True(t, field.Available)
+				require.Len(t, projected.Report.Metrics, 3)
+			} else {
+				require.False(t, field.Available)
+				require.Len(t, projected.Report.Metrics, 2)
+				require.Contains(t, field.Unavailable, "filter threshold")
+			}
+		})
 	}
-	centiles, err := ioProjectionSampleCentiles(blockSize.CDF)
-	require.NoError(t, err)
-	bodySizeCDF, err := ioProjectionCDF(
-		values,
-		ioReportProjectionWord,
-		centiles,
+}
+
+func TestProjectIOBlockPropAnalysisReportReappliesWholeBlockThreshold(t *testing.T) {
+	t.Parallel()
+	tests := map[string]IOChainFilter{
+		"size":     {Kind: IOFilterBlockSizeGEq, Value: 110},
+		"fullness": {Kind: IOFilterByteFullnessGEq, Fraction: 0.11},
+	}
+	for name, filter := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropRecordingForTest(t)
+			recording.IOChainFilters.Filters = []IOChainFilter{filter}
+			recording.IOChainFilters.Blocks.Accepted = nil
+			for i, point := range recording.Nodes[0].SelectedChain.FinalCanonical[:2] {
+				decision := ioBlockPropDecisionForTest(t, point, uint64((i+1)*100), []IOChainFilter{filter})
+				if decision.Accepted {
+					recording.IOChainFilters.Blocks.Accepted = append(recording.IOChainFilters.Blocks.Accepted, decision)
+				} else {
+					recording.IOChainFilters.Blocks.Excluded = append(recording.IOChainFilters.Blocks.Excluded, decision)
+				}
+			}
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false), recording,
+			)
+			require.NoError(t, err)
+			blockSize := ioBlockPropMetricForTest(t, projected, "/cdfBlockSize")
+			require.Equal(t, uint64(2), blockSize.CDF.Size)
+			require.Equal(t, [2]string{"118", "228"}, blockSize.CDF.Range)
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportPreservesUnavailableOnEvidenceGap(t *testing.T) {
+	t.Parallel()
+	tests := map[string]func(*ResourceRecording){
+		"divergent paths": func(recording *ResourceRecording) {
+			other := recording.Nodes[0]
+			other.Name = "other"
+			other.SelectedChain = &SelectedChainRecording{FinalCanonical: slices.Clone(other.SelectedChain.FinalCanonical)}
+			other.SelectedChain.FinalCanonical[1] = ioBlockPropPointForTest(ioBlockPropHashD, 20)
+			other.Forge = nil
+			recording.Nodes = append(recording.Nodes, other)
+		},
+		"missing size": func(recording *ResourceRecording) {
+			recording.Nodes[0].Forge.Attempts[0].Candidates = recording.Nodes[0].Forge.Attempts[0].Candidates[1:]
+		},
+		"custom builder only": func(recording *ResourceRecording) {
+			attrs := recording.Nodes[0].Forge.Attempts[0].Candidates[0].Observation.Attributes
+			delete(attrs, "block.header_size")
+			delete(attrs, "block.body_size")
+			attrs["block.size"] = json.RawMessage(`"118"`)
+		},
+		"uint64 overflow": func(recording *ResourceRecording) {
+			candidate := &recording.Nodes[0].Forge.Attempts[0].Candidates[0]
+			candidate.Observation.Attributes["block.header_size"] = json.RawMessage(`"18446744073709551615"`)
+		},
+		"duplicate": func(recording *ResourceRecording) {
+			candidate := recording.Nodes[0].Forge.Attempts[0].Candidates[0]
+			recording.Nodes[0].Forge.Attempts[0].Candidates = append(recording.Nodes[0].Forge.Attempts[0].Candidates, candidate)
+		},
+		"conflicting": func(recording *ResourceRecording) {
+			candidate := recording.Nodes[0].Forge.Attempts[0].Candidates[0]
+			candidate.Observation.Attributes = maps.Clone(candidate.Observation.Attributes)
+			candidate.Observation.Attributes["block.body_size"] = json.RawMessage(`"101"`)
+			recording.Nodes[0].Forge.Attempts[0].Candidates = append(recording.Nodes[0].Forge.Attempts[0].Candidates, candidate)
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			recording := ioBlockPropRecordingForTest(t)
+			mutate(recording)
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, false), recording,
+			)
+			require.NoError(t, err)
+			field := ioProjectionFieldForTest(t, projected, "/cdfBlockSize")
+			require.False(t, field.Available)
+			require.NotEmpty(t, field.Unavailable)
+		})
+	}
+}
+
+func TestProjectIOBlockPropAnalysisReportPreservesReferenceCDFShape(t *testing.T) {
+	t.Parallel()
+	for _, nested := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
+			t.Parallel()
+			projected, err := ProjectIOBlockPropAnalysisReport(
+				ioBlockPropReferenceForTest(t, nested),
+				ioBlockPropRecordingForTest(t),
+			)
+			require.NoError(t, err)
+			for _, metric := range projected.Report.Metrics {
+				cdf := metric.CDF
+				if nested {
+					require.Nil(t, cdf.Average.Number)
+					require.NotNil(t, cdf.Average.CDF)
+					require.NotNil(t, cdf.Samples[0].Value.CDF)
+				} else {
+					require.NotNil(t, cdf.Average.Number)
+					require.Nil(t, cdf.Average.CDF)
+				}
+			}
+		})
+	}
+}
+
+func TestEncodeIOBlockPropAnalysisReportRejectsOtherMetric(t *testing.T) {
+	t.Parallel()
+	projected, err := ProjectIOBlockPropAnalysisReport(
+		ioBlockPropReferenceForTest(t, false),
+		ioBlockPropRecordingForTest(t),
 	)
 	require.NoError(t, err)
-	// This accepted-publication body-byte CDF still lacks both locli's
-	// whole-block estimate and proof that the rolled-back publication was
-	// excluded. The BlockProp exporter must reject that substitution.
-	report := IOAnalysisReport{
-		SourceRevision: experiment.IOProfileSourceRevision,
-		Kind:           IOReportKindBlockPropagation,
-		Metrics: []IOReportMetric{{
-			Path: "/cdfBlockSize",
-			CDF:  bodySizeCDF,
-		}},
-	}
+	projected.Report.Metrics[0].Path = "/cdfPeerFetch"
 
-	_, err = EncodeIOBlockPropAnalysisReport(report)
-	require.ErrorContains(t, err, "no supported projected metrics")
+	_, err = EncodeIOBlockPropAnalysisReport(projected.Report)
+	require.ErrorContains(t, err, "unsupported")
 }
 
 func TestDecodeIOStockAnalysisReportRejectsInvalidBlockPropContract(
@@ -191,8 +904,18 @@ func TestProjectIOBlockPropAnalysisReportRejectsDuplicatePaths(t *testing.T) {
 	require.NoError(t, err)
 	reference.Metrics[1].Path = reference.Metrics[0].Path
 
-	_, err = ProjectIOBlockPropAnalysisReport(reference)
+	_, err = ProjectIOBlockPropAnalysisReport(reference, nil)
 	require.ErrorContains(t, err, "duplicate metric path")
+}
+
+func TestIOBlockPropCanonicalPathRejectsNoEligibleNodes(t *testing.T) {
+	t.Parallel()
+	recording := ioBlockPropRecordingForTest(t)
+	recording.Nodes[0].Eligible = false
+
+	path, unavailable := ioBlockPropCanonicalPath(recording)
+	require.Nil(t, path)
+	require.Equal(t, "resource recording has no eligible nodes", unavailable)
 }
 
 func TestBuildIOAnalysisArtifactDiscriminatesBlockProp(t *testing.T) {
@@ -208,12 +931,12 @@ func TestBuildIOAnalysisArtifactDiscriminatesBlockProp(t *testing.T) {
 		ReferenceReportSHA256: digest,
 	}
 
-	artifact, err := buildIOAnalysisArtifact(plan, &ResourceRecording{
-		IOChainFilters: ioBlockPropFiltersForTest(),
-	})
+	artifact, err := buildIOAnalysisArtifact(plan, ioBlockPropRecordingForTest(t))
 	require.NoError(t, err)
 	require.Equal(t, IOReportKindBlockPropagation, artifact.ReportKind)
 	require.Equal(t, IOReportKindBlockPropagation, artifact.Reference.Kind)
-	require.Empty(t, artifact.Projected.Report.Metrics)
-	require.JSONEq(t, `{}`, string(artifact.ProjectedReport))
+	require.Len(t, artifact.Projected.Report.Metrics, 3)
+	require.Contains(t, string(artifact.ProjectedReport), `"cdfBlockSize"`)
+	require.Contains(t, string(artifact.ProjectedReport), `"cdfHeightBattle"`)
+	require.Contains(t, string(artifact.ProjectedReport), `"cdfSlotBattle"`)
 }

@@ -329,9 +329,8 @@ func EncodeIOClusterAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	return encoded, nil
 }
 
-// EncodeIOBlockPropAnalysisReport emits the safe empty partial BlockProp
-// projection. No currently recorded Dingo population exactly matches a pinned
-// stock BlockProp CDF; unavailable fields remain in the projection ledger.
+// EncodeIOBlockPropAnalysisReport emits the exact projected block-size and
+// battle-count CDFs when available. Other unavailable fields remain absent.
 func EncodeIOBlockPropAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 	if report.SourceRevision != experiment.IOProfileSourceRevision {
 		return nil, errors.New(
@@ -343,10 +342,34 @@ func EncodeIOBlockPropAnalysisReport(report IOAnalysisReport) ([]byte, error) {
 			"IO BlockProp report export has an unsupported report kind",
 		)
 	}
-	if len(report.Metrics) != 0 {
+	root := make(map[string]any)
+	for _, metric := range report.Metrics {
+		switch metric.Path {
+		case "/cdfBlockSize", "/cdfHeightBattle", "/cdfSlotBattle":
+		default:
+			return nil, fmt.Errorf(
+				"IO BlockProp report export metric path %s is unsupported",
+				metric.Path,
+			)
+		}
+		if err := insertIOReportCDF(root, metric.Path, metric.CDF); err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := json.Marshal(root)
+	if err != nil || len(report.Metrics) == 0 {
+		return encoded, err
+	}
+	roundTrip, err := DecodeIOAnalysisReport(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("validate exported IO BlockProp report: %w", err)
+	}
+	roundTrip.Kind = IOReportKindBlockPropagation
+	comparison := CompareIOAnalysisReports(report, roundTrip)
+	if !comparison.Compatible {
 		return nil, errors.New(
-			"IO BlockProp report export has no supported projected metrics",
+			"exported IO BlockProp report differs from its normalized source",
 		)
 	}
-	return json.Marshal(map[string]any{})
+	return encoded, nil
 }

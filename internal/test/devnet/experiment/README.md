@@ -708,13 +708,24 @@ and retain their reason in the projection field ledger; the artifact does not
 claim that a partial projection is a complete stock report.
 The artifact discriminates stock ClusterPerf (`mpVersion`) and BlockProp
 (`bpVersion`) reports and records that report kind. The BlockProp interface pins
-the complete stock CDF manifest, but currently emits an empty partial report
-and records every field as explicitly unavailable. Recorded `BodySize` values
-are body bytes rather than locli's whole-block estimate, and accepted filtered
-publications do not establish canonical-chain membership, so `cdfBlockSize` is
-not exported. Recorded notice, request, fetch and propagation observations are
-censored populations and are likewise not exported as stock BlockProp
-intervals.
+the complete stock CDF manifest. It exports `cdfBlockSize` only when every
+eligible node records the same complete final selected chain, after removing
+the final point to match locli's one-block rewind. Each remaining point must
+join to exactly one native forge estimate (`8 + header bytes + body bytes`) or
+reference `AdoptedBlock.blockSize`, and the declared size and fullness filters
+are reapplied to those whole-block estimates. Missing, duplicate, conflicting,
+custom-builder-only or overflowing size evidence leaves the field explicitly
+unavailable. It exports `cdfSlotBattle` and `cdfHeightBattle` from every signed
+candidate recorded by each eligible producer. For each rewound canonical block,
+same-slot candidates are counted first; same-height candidates from other slots
+are counted separately, matching locli's slot-first partition. Repeated hashes
+with identical slot and height metadata are deduplicated, while conflicting
+metadata, missing producer forge graphs or forging by an ineligible producer
+leave both battle fields unavailable. Only slot predicates select the battle
+population; block predicates do not. Eligible relays need no forge graph.
+Recorded notice, request, fetch and propagation observations are censored
+populations and remain unavailable rather than being exported as stock
+BlockProp intervals.
 The stock `mpDomainCDFSlots` object carries scalar cross-node CDFs for the
 first accepted slot, last accepted slot and last-minus-first width of each
 host's already-filtered slot domain. The raw and filtered intervals are
