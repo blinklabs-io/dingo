@@ -1077,7 +1077,7 @@ type TransactionPoolRetireInfo struct {
 
 // TransactionRedeemerInfo holds one Plutus redeemer.
 type TransactionRedeemerInfo struct {
-	DatumHash        *string
+	DatumHash        string
 	TxIndex          int
 	Purpose          string
 	ScriptHash       string
