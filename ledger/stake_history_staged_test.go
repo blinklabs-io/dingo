@@ -18,6 +18,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -143,7 +144,7 @@ func TestStagedStakeHistoryViewMatchesSequentialApply(t *testing.T) {
 			)
 			got, err := ls.stakeHistoryView(r, nil, ref)
 			require.NoError(t, err)
-			staged := ls.stagedStakeHistory(nil, ref)
+			staged := ls.stagedStakeHistoryLocked(nil, ref)
 			replayed := replayStakeEvents(
 				slices.Clone(r.committed[ref.MapKey()]), staged,
 			)
@@ -177,4 +178,58 @@ func stagedEventsOf(staged []stagedStakeBatch) [][]StakeEvent {
 		out = append(out, b.events)
 	}
 	return out
+}
+
+// stakeHistoryApplyProbe is a reader whose committed read tries to apply the
+// staged batch, as the apply goroutine does, and records whether the apply
+// finished while the read was in progress.
+type stakeHistoryApplyProbe struct {
+	stagedStakeHistoryReader
+	ls      *LedgerState
+	batch   *utxoSetBatch
+	done    chan struct{}
+	applied bool
+}
+
+func (p *stakeHistoryApplyProbe) StakeHistory(
+	ref models.StakeCredentialRef,
+) ([]StakeEvent, error) {
+	go func() {
+		p.ls.applyAndForgetUtxoSet(p.batch)
+		close(p.done)
+	}()
+	select {
+	case <-p.done:
+		p.applied = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	return p.stagedStakeHistoryReader.StakeHistory(ref)
+}
+
+// A read of a credential's history takes the staged batches and the
+// committed events as one view: the set must not apply a batch between the
+// two, or a batch applied after the sample would lay its older events over
+// the newer committed ones.
+func TestStakeHistoryViewHoldsApplyAcrossSampleAndRead(t *testing.T) {
+	t.Parallel()
+	ref := testStakeRef(1)
+	batch := &utxoSetBatch{stakeEvents: []StakeEventChange{{
+		Ref:   ref,
+		Event: StakeEvent{Slot: 30, Registered: true},
+	}}}
+	ls := overlayLedger(batch)
+	probe := &stakeHistoryApplyProbe{
+		stagedStakeHistoryReader: stagedStakeHistoryReader{
+			committed: map[string][]StakeEvent{},
+		},
+		ls: ls, batch: batch, done: make(chan struct{}),
+	}
+	events, err := ls.stakeHistoryView(probe, nil, ref)
+	require.NoError(t, err)
+	require.False(
+		t, probe.applied,
+		"the set applied a batch between the staged sample and the committed read",
+	)
+	require.Equal(t, []StakeEvent{{Slot: 30, Registered: true}}, events)
+	<-probe.done
 }

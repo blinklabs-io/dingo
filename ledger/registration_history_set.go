@@ -160,15 +160,19 @@ func (ls *LedgerState) registrationHistoryReader(
 
 // stakeHistoryView returns ref's events as txn sees the set, oldest first:
 // the committed events, cut back by each staged rollback, with the staged
-// batches' events laid over them. It takes the staged events before the
-// committed ones, so a batch the set applies in between shows in both and
-// its events replace themselves.
+// batches' events laid over them. It holds utxoSetApplyMu for reading across
+// the staged sample and the committed read: the set applies a batch and
+// forgets it under the write lock, so no batch moves from staged to
+// committed in between, and a batch applied after the sample cannot lay its
+// older events over the newer committed ones.
 func (ls *LedgerState) stakeHistoryView(
 	r RegistrationHistoryReader,
 	txn ledgerdb.Txn,
 	ref models.StakeCredentialRef,
 ) ([]StakeEvent, error) {
-	staged := ls.stagedStakeHistory(txn, ref)
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	staged := ls.stagedStakeHistoryLocked(txn, ref)
 	events, err := r.StakeHistory(ref)
 	if err != nil {
 		return nil, err
@@ -184,16 +188,15 @@ type stagedStakeBatch struct {
 	events     []StakeEvent
 }
 
-// stagedStakeHistory returns, in staging order, the batches txn sees that
+// stagedStakeHistoryLocked returns, in staging order, the batches txn sees that
 // roll the set back or stage an event of ref. A read takes only these: an
 // apply chunk is one transaction, so its batch can hold thousands of events,
-// and each certificate's validation reads its credential's history.
-func (ls *LedgerState) stagedStakeHistory(
+// and each certificate's validation reads its credential's history. The
+// caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) stagedStakeHistoryLocked(
 	txn ledgerdb.Txn,
 	ref models.StakeCredentialRef,
 ) []stagedStakeBatch {
-	ls.utxoSetApplyMu.RLock()
-	defer ls.utxoSetApplyMu.RUnlock()
 	batches := ls.stagedBatchesSeenBy(txn)
 	ls.utxoSetMu.Lock()
 	defer ls.utxoSetMu.Unlock()
