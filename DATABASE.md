@@ -7857,7 +7857,7 @@ contiguous key range:
 | `d` + slot (8) + EB hash + `a` | Presence marker: certified transaction `DOFF` offsets use the `t` record as their exact-byte backing |
 | `d` + slot (8) + EB hash + `c` | Legacy standalone certified-closure backing written through the compatibility API |
 | `v` + slot (8) + EB hash + `v` | Volatile-retention marker for current data |
-| `i` + slot (8) + EB hash + `p` | The pin record: the slot and hash of the ranking block that certifies the endorser block. Its presence is what `IsPinned` reads. |
+| `i` + slot (8) + EB hash + `p` | The pin record: the slot and hash of the ranking block that certifies the endorser block. Its presence is what `IsPinned` reads, and `PinCertifier` returns its certifier. |
 | `v` or `i` + slot (8) + EB hash + `m`, `t`, or `c` | Payload layout written by older versions; readers, pinning, rollback and collection retain compatibility |
 | `q` + slot (8) + EB hash | Index of pins still missing their manifest or transaction list; the value is the certifier |
 | `wp` | Pin watermark: slot and hash of the newest ranking block whose certification has been pinned |
@@ -7898,7 +7898,18 @@ with a pin record may read legacy immutable records; without a pin, a partial
 immutable copy from an interrupted old-version pin remains invisible. They
 return `ErrBlobKeyNotFound` for an
 occurrence the store does not hold. Until the migration below finishes, a miss
-also falls back to the shared store's legacy records. The offset resolver
+also falls back to the shared store's legacy records. `GetLeiosEBBackingTxs`
+reads the `t` record of an occurrence with the `a` marker whether or not its
+manifest is stored. The ledger writes that marker only for a closure it
+applied, so when the closure loader reports
+`ledger.ErrCertifiedClosureUnavailable` for an applied certifying block, such
+as a content-pending pin, `LedgerState.BlockTransactions` and
+`BlockTransactionCount` serve that list instead. A `c` record holds payload
+ranges, not whole transactions, and cannot serve them. With no backing list
+the error stands, and the Blockfrost block routes return it rather than the
+IndexerDB rows recorded under the block: those rows include Dijkstra
+sub-transactions and omit a transaction an earlier endorser block applied, so
+they do not give the block's transaction list or count. The offset resolver
 (`TieredCborCache`) reads a closure from the shared blob store first, so
 synthetic closure blocks written before the LeiosDB stay readable, and then
 from the LeiosDB, and so does recovery of a consumed output
@@ -7921,16 +7932,41 @@ one transaction. Legacy payloads are first copied to their immutable layout.
 Afterward the watermark advances. A pin whose content is not in the store is recorded
 content-pending (`q` index, the
 `dingo_ledger_leios_pins_content_pending_total` counter) and never blocks the
-walk. Later passes repair a pending pin from the in-memory endorser-block
-cache and then from the endorser-block backfiller, a few per pass. Pinning is
+walk. The pin itself, and later passes a few at a time, repair a pending pin
+first from the transaction list the ledger applied (the `t` record with the
+`a` marker): the manifest is rebuilt from it as one (hash, size) reference per
+transaction and stored only when it hashes to the endorser block's hash. A
+manifest encoded other than canonically, or a missing transaction list, falls
+through to the in-memory endorser-block cache and then to the endorser-block
+backfiller, which fetches from peers. Pinning is
 idempotent, so a crash after a pin and before the watermark advances repeats
 that pin. With no watermark yet the walk starts at the chain's beginning.
 The immutable point is derived from the applied tip, so an ordinary rollback of
 the tip lowers it. A pin watermark above the immutable point is therefore left
 alone while the watermark's ranking block is still on the primary chain; pins
-are rolled back from the walk only when that block is no longer on the chain.
-The same check covers a watermark at the immutable point's slot: another block
-at that slot is a removed one. Repair of content-pending pins rotates through
+are rolled back from the walk only when that block is no longer on the chain,
+at any slot. The same check covers a watermark at the immutable point's slot:
+another block at that slot is a removed one. The rollback target is not the
+immutable point, because the current chain can certify below it an endorser
+block the other fork's walk did not pin, or pinned with a certifier the
+rollback removes; a walk starting at the immutable point would never pin it
+and collection would delete it. The walk goes back from the immutable point to
+the newest certifying block, with its announcer at or below the off-chain
+watermark's slot, whose endorser block is pinned by a child of that same
+announcer (`leiosdb.Store.PinCertifier`) or with no recorded certifier, and
+rolls back to that block's parent, the announcer, so the walk re-pins it under
+its current certifier and everything after it. A pin is keyed by the endorser
+block alone, which another fork can announce at the same slot, so a pin naming
+a certifier of another announcer is passed over. With none, the pins roll back
+to the chain's beginning and the walk restarts there. History expiry bounds
+both the search and the walk: a block whose parent's history expired cannot
+have its certification resolved, so the search stops at the first such block
+it reaches and rolls back to it, raising the watermark to it when it lies
+above the off-chain watermark, and the walk starts after it. A walk that
+reaches an expired block runs the same search, raises the watermark to that
+block and walks again. The
+watermark's chain membership is read from retained metadata, so a watermark on
+an expired block is still on the chain. Repair of content-pending pins rotates through
 the list with a cursor, so pins that stay unavailable do not keep later ones
 from being tried.
 
@@ -8015,7 +8051,7 @@ closure and a surviving certification pins the block again. The pin watermark mo
 the target's slot, so the re-applied chain can store and pin again. A crash
 between the commit and the pin rollback leaves pins above the chain, which the
 next pin walk finds the pin watermark's ranking block off the chain and rolls
-the pins back to the immutable point. A pin with an unknown
+the pins back as described under certification. A pin with an unknown
 certifier (written by the migration from a marker) is kept.
 
 **Snapshot and restore.** Certified offset backing lives only in the LeiosDB, so
