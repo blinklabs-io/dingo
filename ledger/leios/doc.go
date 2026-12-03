@@ -28,7 +28,9 @@
 // hash; Musashi prototype votes sign the hash of the ranking block that
 // announced the endorser block. Collected votes meet quorum when their combined
 // stake is at least the QuorumStakeThreshold protocol parameter (tau) times
-// total active stake. Quorum produces a certificate of the signers bitfield
+// total active stake. Committee size is frozen with the stake snapshot, while
+// the quorum threshold comes from the certificate epoch's protocol parameters.
+// Quorum produces a certificate of the signers bitfield
 // plus one aggregated BLS signature.
 //
 // All state is in-memory: the committee is a pure function of the persisted

@@ -280,9 +280,9 @@ func TestVoteManagerCommitteeCoalescesConcurrentSameEpochMisses(t *testing.T) {
 	}
 	require.Equal(
 		t,
-		1,
+		2,
 		params.callCount(),
-		"committee parameters must be resolved once per epoch, not once per caller",
+		"snapshot and current parameters must each be resolved once, not once per caller",
 	)
 	require.Equal(
 		t,
@@ -310,7 +310,7 @@ func TestVoteManagerCommitteeSingleMissComputesOnce(t *testing.T) {
 	first, err := fixture.mgr.CommitteeForEpoch(5)
 	require.NoError(t, err)
 	require.NotNil(t, first)
-	require.Equal(t, 1, params.callCount())
+	require.Equal(t, 2, params.callCount())
 	require.Equal(t, 1, fixture.stake.callCount())
 
 	// And the claim was released, not left held: a second call is served
@@ -319,7 +319,7 @@ func TestVoteManagerCommitteeSingleMissComputesOnce(t *testing.T) {
 	second, err := fixture.mgr.CommitteeForEpoch(5)
 	require.NoError(t, err)
 	require.Same(t, first, second)
-	require.Equal(t, 1, params.callCount())
+	require.Equal(t, 2, params.callCount())
 	require.Equal(t, 1, fixture.stake.callCount())
 }
 
@@ -7132,4 +7132,123 @@ func (f *managerFixture) retainedVotes(
 		}
 	}
 	return ret
+}
+
+type epochCommitteeParamsProvider struct {
+	params map[uint64]*fakeParamsProvider
+}
+
+func (p epochCommitteeParamsProvider) LeiosCommitteeParameters(
+	epoch uint64,
+) (uint16, *big.Rat, error) {
+	params, ok := p.params[epoch]
+	if !ok {
+		return 0, nil, fmt.Errorf("parameters unavailable for epoch %d", epoch)
+	}
+	return params.LeiosCommitteeParameters(epoch)
+}
+
+func TestVoteManagerCertificateUsesCurrentQuorumAndHistoricalCommittee(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                string
+		historical, current *big.Rat
+		wantQuorum          bool
+	}{
+		{"lowered quorum", big.NewRat(3, 4), big.NewRat(11, 20), true},
+		{"raised quorum", big.NewRat(11, 20), big.NewRat(3, 4), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newManagerFixture(
+				t,
+				func(f *managerFixture, cfg *VoteManagerConfig) {
+					cfg.ParamsProvider = epochCommitteeParamsProvider{
+						params: map[uint64]*fakeParamsProvider{
+							4: {committeeSize: 10, tau: tc.historical},
+							5: {committeeSize: 2, tau: tc.current},
+						},
+					}
+					keys := make(map[string]*lcommon.LeiosKey)
+					for _, member := range f.members {
+						key := f.keys[member.VoterId]
+						proof, err := signWithDST(
+							key,
+							key.PublicKeyBytes(),
+							LeiosPoPDST,
+						)
+						require.NoError(t, err)
+						keys[hex.EncodeToString(member.PoolKeyHash)] = &lcommon.LeiosKey{
+							PublicKey:       key.PublicKeyBytes(),
+							PossessionProof: proof,
+						}
+					}
+					cfg.KeyProvider = &fakeLeiosKeyProvider{keys: keys}
+				},
+			)
+			message := []byte("certificate after protocol parameter update")
+			signers := []byte{0xf0, 0}
+			signatures := make([][]byte, 0, 4)
+			for voterID := range uint64(4) {
+				sig, err := SignVote(fixture.keys[voterID], message)
+				require.NoError(t, err)
+				signatures = append(signatures, sig)
+			}
+			aggregate, err := AggregateSignatures(signatures)
+			require.NoError(t, err)
+			err = fixture.mgr.ValidateDijkstraCertificate(
+				5,
+				signers,
+				aggregate,
+				message,
+			)
+			if tc.wantQuorum {
+				require.NoError(
+					t,
+					err,
+					"340 of 550 stake meets the current 55%% quorum",
+				)
+				require.ErrorIs(
+					t,
+					fixture.mgr.ValidateDijkstraCertificate(
+						5,
+						signers,
+						aggregate,
+						[]byte("wrong message"),
+					),
+					ErrInvalidCertificate,
+				)
+			} else {
+				require.ErrorIs(t, err, ErrQuorumNotMet, "the current 75%% quorum must reject 340 of 550 stake")
+				require.ErrorContains(t, err, "signer stake 340 total active stake 550 threshold 3/4")
+			}
+			committee, err := fixture.mgr.CommitteeForEpoch(5)
+			require.NoError(t, err)
+			require.Equal(
+				t,
+				uint64(10),
+				committee.Size(),
+				"committee size remains frozen at the snapshot epoch",
+			)
+		})
+	}
+}
+
+func TestVoteManagerCertificateRequiresCurrentQuorumParameters(t *testing.T) {
+	t.Parallel()
+	fixture := newManagerFixture(
+		t,
+		func(_ *managerFixture, cfg *VoteManagerConfig) {
+			cfg.ParamsProvider = epochCommitteeParamsProvider{
+				params: map[uint64]*fakeParamsProvider{
+					4: {committeeSize: 10, tau: big.NewRat(3, 4)},
+				},
+			}
+		},
+	)
+	_, err := fixture.mgr.CommitteeForEpoch(5)
+	require.ErrorContains(t, err, "parameters unavailable for epoch 5")
+	require.NotErrorIs(t, err, ErrInvalidCertificate)
 }

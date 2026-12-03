@@ -300,10 +300,11 @@ type SlotTimeProvider interface {
 }
 
 // CommitteeParamsProvider supplies the committee size and quorum threshold
-// captured by the mark snapshot used for the requested epoch.
+// in the protocol parameters for the requested epoch. Committee membership
+// uses the mark-snapshot epoch; its quorum uses the certificate epoch.
 type CommitteeParamsProvider interface {
 	LeiosCommitteeParameters(
-		snapshotEpoch uint64,
+		epoch uint64,
 	) (committeeSize uint16, tau *big.Rat, err error)
 }
 
@@ -1596,7 +1597,16 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 		return err
 	}
 	if !quorumMet {
-		return fmt.Errorf("%w: %w", ErrInvalidCertificate, ErrQuorumNotMet)
+		return fmt.Errorf(
+			"%w: %w: epoch %d snapshot %d signer stake %d total active stake %d threshold %s",
+			ErrInvalidCertificate,
+			ErrQuorumNotMet,
+			epoch,
+			entry.committee.SnapshotEpoch,
+			signerStake,
+			entry.committee.TotalActiveStake,
+			entry.tau.String(),
+		)
 	}
 	if err := VerifyAggregateSignature(signerPubs, message, aggregatedSignature); err != nil {
 		return fmt.Errorf(
@@ -1750,6 +1760,16 @@ func (m *VoteManager) computeCommitteeEntry(
 			"leios committee parameters: %w",
 			err,
 		)
+	}
+	// Membership is frozen with the stake snapshot, but the quorum changes
+	// with the certificate epoch's protocol parameters (PraosLedgerView).
+	if epoch != snapshotEpoch {
+		_, tau, err = m.paramsProvider.LeiosCommitteeParameters(epoch)
+		if err != nil {
+			return nil, snapshotEpoch, fmt.Errorf(
+				"leios quorum parameters for epoch %d: %w", epoch, err,
+			)
+		}
 	}
 	poolStakes, totalActiveStake, err := m.stakeProvider.GetStakeDistribution(
 		snapshotEpoch,

@@ -288,8 +288,8 @@ func leiosDijkstraPParamsForEpoch(
 }
 
 // leiosCommitteeParamsFromPParams extracts the Dijkstra committee size and
-// quorum threshold. These consensus values must be present in the historical
-// parameters captured for the committee's mark snapshot.
+// quorum threshold from one epoch's protocol parameters. Membership reads the
+// mark snapshot's epoch; quorum reads the certificate's epoch.
 func leiosCommitteeParamsFromPParams(
 	dijkstraPParams *gdijkstra.DijkstraProtocolParameters,
 ) (uint16, *big.Rat, error) {
