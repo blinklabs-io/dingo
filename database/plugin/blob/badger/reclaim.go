@@ -101,8 +101,6 @@ func supersededSince(
 	since uint64,
 ) (superseded, lsm int64, readTs uint64, err error) {
 	// Value sizes are uncompressed, so the tree is measured the same way.
-	// A value of at least the value threshold lives in the value log.
-	threshold := db.Opts().ValueThreshold
 	for _, ti := range db.Tables() {
 		lsm += int64(ti.UncompressedSize)
 	}
@@ -121,7 +119,7 @@ func supersededSince(
 				continue
 			}
 			key = item.KeyCopy(key[:0])
-			superseded += olderVersionBytes(txn, key, since, threshold)
+			superseded += olderVersionBytes(txn, key, since)
 			if superseded > 0 && superseded*flattenShare >= lsm {
 				return nil
 			}
@@ -135,13 +133,11 @@ func supersededSince(
 // after since superseded: every version newer than since but the newest, and
 // the newest version at or before since, which the first later write
 // replaced. Older versions were superseded before since and belong to an
-// earlier window. A value of at least threshold bytes sits in the value log
-// and is skipped.
+// earlier window. A value kept in the value log is skipped.
 func olderVersionBytes(
 	txn *badger.Txn,
 	key []byte,
 	since uint64,
-	threshold int64,
 ) int64 {
 	opts := badger.DefaultIteratorOptions
 	opts.PrefetchValues = false
@@ -155,7 +151,12 @@ func olderVersionBytes(
 			newest = false
 			continue
 		}
-		if size := item.ValueSize(); size < threshold {
+		// A version's residence is fixed when it is written, so it is read
+		// from the item, not from the current threshold: an inline value's
+		// estimated size is its key plus its value, a value pointer's adds
+		// the entry header, timestamp and checksum (badger iterator.go,
+		// EstimatedSize and ValueSize).
+		if size := item.ValueSize(); item.EstimatedSize()-size == item.KeySize() {
 			total += size
 		}
 		if item.Version() <= since {

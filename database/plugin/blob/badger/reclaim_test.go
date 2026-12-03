@@ -403,3 +403,61 @@ func TestSupersededSinceIgnoresEarlierWindows(t *testing.T) {
 		"only the version replaced after since is superseded in this window",
 	)
 }
+
+// TestSupersededSinceReadsResidenceFromTheItem covers a store reopened with a
+// different value threshold, as a sync-mode store run normally: where a
+// version lives was fixed when it was written, so the count must not follow
+// the threshold of the current open.
+func TestSupersededSinceReadsResidenceFromTheItem(t *testing.T) {
+	t.Parallel()
+	const keys = 50
+	for _, tc := range []struct {
+		name      string
+		written   int64
+		reopened  int64
+		wantBytes int
+	}{
+		{"inline then smaller threshold", 1 << 20, 1024, keys * reclaimBodySize},
+		{"value log then larger threshold", 1024, 1 << 20, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			open := func(threshold int64) *BlobStoreBadger {
+				store, err := New(
+					WithDataDir(dir),
+					WithGc(false),
+					WithValueLogFileSize(1<<24),
+					WithMemTableSize(32<<20),
+					WithValueThreshold(threshold),
+				)
+				require.NoError(t, err)
+				return store
+			}
+			store := open(tc.written)
+			body := make([]byte, reclaimBodySize)
+			// Filler gives the tree a size, so the sum does not stop early.
+			for start := 0; start < 1000; start += 100 {
+				txn := store.NewTransaction(true)
+				for i := start; i < start+100; i++ {
+					require.NoError(t, store.Set(txn, []byte(fmt.Sprintf("fill%08d", i)), body))
+				}
+				require.NoError(t, txn.Commit())
+			}
+			for _, v := range [][]byte{body, []byte("marker")} {
+				txn := store.NewTransaction(true)
+				for i := range keys {
+					require.NoError(t, store.Set(txn, reclaimKey(i), v))
+				}
+				require.NoError(t, txn.Commit())
+			}
+			require.NoError(t, store.Close())
+
+			store = open(tc.reopened)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			superseded, _, _, err := supersededSince(store.DB(), 0)
+			require.NoError(t, err)
+			require.EqualValues(t, tc.wantBytes, superseded)
+		})
+	}
+}
