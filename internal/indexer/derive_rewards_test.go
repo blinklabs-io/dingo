@@ -147,8 +147,10 @@ func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	require.Equal(t, uint64(340), pending)
 }
 
-// Compaction folds the credits of the rounds older than the newest two, one
-// bounded step per call, and never changes a balance.
+// Compaction folds every credit of the rounds older than the newest two in one
+// call, and never changes a balance. A writer batch can span most of an
+// epoch, so a call that folded one round at a time fell behind the rounds the
+// epochs credit.
 func TestDeriverCompactsOldRewardRounds(t *testing.T) {
 	t.Parallel()
 	d, db := newRewardDeriver(t)
@@ -163,9 +165,9 @@ func TestDeriverCompactsOldRewardRounds(t *testing.T) {
 	for epoch := uint64(1); epoch <= 4; epoch++ {
 		creditedRound(t, d, db, epoch, 10*epoch, key)
 	}
-	// One call folds one round, and the third has nothing older than the
-	// newest two left to fold.
-	for call, want := range [][2]uint64{{10, 90}, {30, 70}, {30, 70}} {
+	// The first call folds rounds 1 and 2; the second has nothing older than
+	// the newest two left to fold.
+	for call, want := range [][2]uint64{{30, 70}, {30, 70}} {
 		require.NoError(t, db.Transaction(t.Context(), true).Do(
 			func(txn *database.Txn) error {
 				return d.compactRewardCredits(t.Context(), txn)

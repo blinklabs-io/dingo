@@ -99,7 +99,8 @@ func (d *Deriver) PrecomputeRewards(
 	return nil
 }
 
-// rewardCreditFoldChunk bounds the credits one compaction step writes.
+// rewardCreditFoldChunk bounds the credits one claim of a compaction pass
+// reads and writes at once.
 const rewardCreditFoldChunk = 5_000
 
 // rewardCreditRoundsKeptUnfolded is how many of the newest credited rounds
@@ -108,10 +109,13 @@ const rewardCreditFoldChunk = 5_000
 // its journal row as well as its flag.
 const rewardCreditRoundsKeptUnfolded = 2
 
-// compactRewardCredits folds one chunk of the oldest credited round that is
-// older than the newest rewardCreditRoundsKeptUnfolded, leaving the rest to
-// later batches. Folding never changes a balance: every reader adds the
-// credits of a round that is not folded.
+// compactRewardCredits folds every credit of the credited rounds older than
+// the newest rewardCreditRoundsKeptUnfolded, a chunk at a time. It runs once
+// per writer batch, and a batch can span most of an epoch, so a pass that
+// left part of a round to later batches folded fewer credits than an epoch
+// credits and the unfolded set, which every pending-credit read visits, grew
+// for the rest of a catch-up. Folding never changes a balance: every reader
+// adds the credits of a round that is not folded.
 func (d *Deriver) compactRewardCredits(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -131,16 +135,23 @@ func (d *Deriver) compactRewardCredits(
 		return err
 	}
 	for _, round := range old {
-		outputs, err := d.ldb.ClaimUnfoldedRewardCredits(
-			round.SnapshotEpoch, rewardCreditFoldChunk, txn,
-		)
-		if err != nil {
-			return fmt.Errorf("claim reward credits: %w", err)
+		for {
+			outputs, err := d.ldb.ClaimUnfoldedRewardCredits(
+				round.SnapshotEpoch, rewardCreditFoldChunk, txn,
+			)
+			if err != nil {
+				return fmt.Errorf("claim reward credits: %w", err)
+			}
+			if len(outputs) == 0 {
+				break
+			}
+			if err := d.writeClaimedCredits(ctx, txn, outputs); err != nil {
+				return err
+			}
+			if len(outputs) < rewardCreditFoldChunk {
+				break
+			}
 		}
-		if len(outputs) == 0 {
-			continue
-		}
-		return d.writeClaimedCredits(ctx, txn, outputs)
 	}
 	return nil
 }
