@@ -2445,6 +2445,7 @@ func (a *NodeAdapter) Account(
 	readTxn := db.Transaction(ctx, false)
 	var controlledAmount uint64
 	var sums models.AccountSums
+	var lastRegistration []models.AccountRegistrationHistoryRow
 	if err := readTxn.Do(func(txn *database.Txn) error {
 		var err error
 		account, err = db.GetAccountByCredential(
@@ -2475,6 +2476,12 @@ func (a *NodeAdapter) Account(
 		if err != nil {
 			return fmt.Errorf("get account sums: %w", err)
 		}
+		lastRegistration, err = db.GetAccountRegistrationHistoryByCredential(
+			ctx, credentialTag, stakeKey, 1, 0, PaginationOrderDesc, txn,
+		)
+		if err != nil {
+			return fmt.Errorf("get last account registration: %w", err)
+		}
 		return nil
 	}); err != nil {
 		return AccountInfo{}, err
@@ -2498,13 +2505,25 @@ func (a *NodeAdapter) Account(
 		pool := lcommon.PoolId(poolKeyHash).String()
 		poolID = &pool
 	}
+	// Blockfrost's active_epoch is the epoch of the account's latest stake
+	// registration or deregistration certificate, whether or not the
+	// account is registered now.
 	var activeEpoch *int64
-	if account.Active {
-		epoch, err := a.ledgerState.SlotToEpoch(account.AddedSlot)
+	if len(lastRegistration) == 0 && account.Active {
+		// An account registered by genesis or carried in from an import has
+		// no certificate history, so its row's slot is the best known
+		// registration point.
+		lastRegistration = []models.AccountRegistrationHistoryRow{
+			{AddedSlot: account.AddedSlot},
+		}
+	}
+	if len(lastRegistration) > 0 {
+		slot := lastRegistration[0].AddedSlot
+		epoch, err := a.ledgerState.SlotToEpoch(slot)
 		if err != nil {
 			return AccountInfo{}, fmt.Errorf(
 				"get account active epoch for slot %d: %w",
-				account.AddedSlot,
+				slot,
 				err,
 			)
 		}
