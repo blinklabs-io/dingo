@@ -541,6 +541,10 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		)
 	}
 
+	slotLeader, err := a.blockSlotLeader(block, decodedBlock)
+	if err != nil {
+		return BlockInfo{}, err
+	}
 	return BlockInfo{
 		Hash:       hex.EncodeToString(block.Hash),
 		Slot:       block.Slot,
@@ -550,7 +554,7 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		Time:       slotTime.Unix(),
 		Size:       blockSize(block, decodedBlock),
 		TxCount:    transactionCount,
-		SlotLeader: a.blockSlotLeader(block, decodedBlock),
+		SlotLeader: slotLeader,
 		PreviousBlock: blockHashString(
 			block.PrevHash,
 		),
@@ -2976,23 +2980,30 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 // blockSlotLeader names the issuer of a block as db-sync records it: a block
 // issued by a Shelley genesis delegate rather than a pool is named
 // "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
-// hash.
+// hash. Only the eras with a decentralisation parameter, Shelley through
+// Alonzo, let genesis delegates issue blocks; Babbage removed it, so later
+// blocks skip the delegate lookup.
 func (a *NodeAdapter) blockSlotLeader(
 	block models.Block,
 	decoded gledger.Block,
-) string {
+) (string, error) {
 	issuer := decoded.IssuerVkey()
 	switch block.Type {
-	case gledger.BlockTypeByronEbb, gledger.BlockTypeByronMain:
-		return blockIssuer(issuer)
+	case gledger.BlockTypeShelley, gledger.BlockTypeAllegra,
+		gledger.BlockTypeMary, gledger.BlockTypeAlonzo:
+	default:
+		return blockIssuer(issuer), nil
 	}
-	var delegates []lcommon.Blake2b224
-	if a.ledgerState != nil {
-		// Without the genesis configuration every issuer is named as a
-		// pool, as before the delegates could be told apart.
-		delegates, _ = a.ledgerState.GenesisDelegateKeyHashes(block.Slot)
+	if a.ledgerState == nil {
+		return blockIssuer(issuer), nil
 	}
-	return slotLeaderName(issuer, delegates)
+	delegates, err := a.ledgerState.GenesisDelegateKeyHashes(block.Slot)
+	if err != nil {
+		return "", fmt.Errorf(
+			"get genesis delegates at slot %d: %w", block.Slot, err,
+		)
+	}
+	return slotLeaderName(issuer, delegates), nil
 }
 
 func slotLeaderName(
@@ -3000,10 +3011,8 @@ func slotLeaderName(
 	genesisDelegates []lcommon.Blake2b224,
 ) string {
 	hash := issuer.Hash()
-	for _, delegate := range genesisDelegates {
-		if delegate == hash {
-			return "ShelleyGenesis-" + hash.String()[:16]
-		}
+	if slices.Contains(genesisDelegates, hash) {
+		return "ShelleyGenesis-" + hash.String()[:16]
 	}
 	return blockIssuer(issuer)
 }
