@@ -482,6 +482,17 @@ func (a *NodeAdapter) blockInfoFromBlock(
 	ctx context.Context,
 	block models.Block,
 ) (BlockInfo, error) {
+	return a.blockInfoWithDelegates(ctx, block, nil)
+}
+
+// blockInfoWithDelegates builds a block's info, naming its slot leader from
+// delegates, the genesis delegate keys by slot, when it holds the block's
+// slot.
+func (a *NodeAdapter) blockInfoWithDelegates(
+	ctx context.Context,
+	block models.Block,
+	delegates map[uint64][]lcommon.Blake2b224,
+) (BlockInfo, error) {
 	decodedBlock, err := block.Decode()
 	if err != nil {
 		return BlockInfo{}, fmt.Errorf(
@@ -541,7 +552,7 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		)
 	}
 
-	slotLeader, err := a.blockSlotLeader(block, decodedBlock)
+	slotLeader, err := a.blockSlotLeader(block, decodedBlock, delegates)
 	if err != nil {
 		return BlockInfo{}, err
 	}
@@ -2986,24 +2997,46 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 func (a *NodeAdapter) blockSlotLeader(
 	block models.Block,
 	decoded gledger.Block,
+	delegates map[uint64][]lcommon.Blake2b224,
 ) (string, error) {
 	issuer := decoded.IssuerVkey()
-	switch block.Type {
+	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
+		return blockIssuer(issuer), nil
+	}
+	active, ok := delegates[block.Slot]
+	if !ok {
+		bySlot, err := a.genesisDelegates([]uint64{block.Slot})
+		if err != nil {
+			return "", err
+		}
+		active = bySlot[block.Slot]
+	}
+	return slotLeaderName(issuer, active), nil
+}
+
+// genesisDelegateEra reports whether blocks of the type can be issued by a
+// genesis delegate: only the eras with a decentralisation parameter.
+func genesisDelegateEra(blockType uint) bool {
+	switch blockType {
 	case gledger.BlockTypeShelley, gledger.BlockTypeAllegra,
 		gledger.BlockTypeMary, gledger.BlockTypeAlonzo:
-	default:
-		return blockIssuer(issuer), nil
+		return true
 	}
-	if a.ledgerState == nil {
-		return blockIssuer(issuer), nil
+	return false
+}
+
+// genesisDelegates resolves the genesis delegate keys active at each slot.
+func (a *NodeAdapter) genesisDelegates(
+	slots []uint64,
+) (map[uint64][]lcommon.Blake2b224, error) {
+	if a.ledgerState == nil || len(slots) == 0 {
+		return nil, nil
 	}
-	delegates, err := a.ledgerState.GenesisDelegateKeyHashes(block.Slot)
+	delegates, err := a.ledgerState.GenesisDelegateKeyHashesForSlots(slots)
 	if err != nil {
-		return "", fmt.Errorf(
-			"get genesis delegates at slot %d: %w", block.Slot, err,
-		)
+		return nil, fmt.Errorf("get genesis delegates: %w", err)
 	}
-	return slotLeaderName(issuer, delegates), nil
+	return delegates, nil
 }
 
 func slotLeaderName(
