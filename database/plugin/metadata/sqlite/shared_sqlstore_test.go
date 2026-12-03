@@ -3478,3 +3478,119 @@ func TestWriteConnectionKeepsTempStoreInMemory(t *testing.T) {
 	require.NotEqual(t, tempStoreMemory, tempStore(readDB),
 		"read pool must not hold temporaries in memory")
 }
+
+// cache_size is per connection and the memory map is shared through the OS
+// page cache, so the write connection and every read connection must each
+// carry the sizes resolved for their role and storage mode.
+func TestSQLiteMemoryPragmasReachEachPool(t *testing.T) {
+	t.Parallel()
+	const (
+		kib            = 1024
+		mib            = 1 << 20
+		readPoolConns  = 3
+		cacheSizeQuery = "PRAGMA cache_size"
+		mmapSizeQuery  = "PRAGMA mmap_size"
+	)
+	cases := []struct {
+		name          string
+		config        Config
+		storageMode   string
+		writeCacheKiB int64
+		readCacheKiB  int64
+		mmapBytes     int64
+	}{
+		{
+			name:          "core defaults",
+			storageMode:   types.StorageModeCore,
+			writeCacheKiB: 128 * kib,
+			readCacheKiB:  32 * kib,
+			mmapBytes:     256 * mib,
+		},
+		{
+			name:          "api defaults",
+			storageMode:   types.StorageModeAPI,
+			writeCacheKiB: 256 * kib,
+			readCacheKiB:  32 * kib,
+			mmapBytes:     1024 * mib,
+		},
+		{
+			name: "configured",
+			config: Config{
+				WriteCacheSizeMb: 300,
+				ReadCacheSizeMb:  7,
+				MmapSizeMb:       64,
+			},
+			storageMode:   types.StorageModeAPI,
+			writeCacheKiB: 300 * kib,
+			readCacheKiB:  7 * kib,
+			mmapBytes:     64 * mib,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.config
+			cfg.DataDir = t.TempDir()
+			store, writeDB, readDB, err := openSQLStore(
+				cfg,
+				metadata.ProviderDependencies{
+					StorageMode:    tc.storageMode,
+					MaxConnections: readPoolConns,
+				},
+			)
+			require.NoError(t, err)
+			require.NoError(t, store.Start(t.Context()))
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+			pragma := func(conn *sql.Conn, query string) int64 {
+				t.Helper()
+				var v int64
+				require.NoError(t, conn.QueryRowContext(
+					t.Context(), query,
+				).Scan(&v))
+				return v
+			}
+
+			writeConn, err := writeDB.Conn(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, -tc.writeCacheKiB, pragma(writeConn, cacheSizeQuery),
+				"write connection cache_size")
+			require.Equal(t, tc.mmapBytes, pragma(writeConn, mmapSizeQuery),
+				"write connection mmap_size")
+			require.NoError(t, writeConn.Close())
+
+			// Hold every read connection at once so each is a distinct
+			// connection rather than the same idle one reused.
+			readConns := make([]*sql.Conn, 0, readPoolConns)
+			t.Cleanup(func() {
+				for _, conn := range readConns {
+					_ = conn.Close()
+				}
+			})
+			for range readPoolConns {
+				conn, err := readDB.Conn(t.Context())
+				require.NoError(t, err)
+				readConns = append(readConns, conn)
+			}
+			for i, conn := range readConns {
+				require.Equal(t, -tc.readCacheKiB, pragma(conn, cacheSizeQuery),
+					"read connection %d cache_size", i)
+				require.Equal(t, tc.mmapBytes, pragma(conn, mmapSizeQuery),
+					"read connection %d mmap_size", i)
+			}
+		})
+	}
+}
+
+func TestOpenSQLStoreRejectsOversizedMemorySizes(t *testing.T) {
+	t.Parallel()
+	for _, cfg := range []Config{
+		{WriteCacheSizeMb: maxSQLiteMemorySizeMb + 1},
+		{ReadCacheSizeMb: maxSQLiteMemorySizeMb + 1},
+		{MmapSizeMb: maxSQLiteMemorySizeMb + 1},
+	} {
+		cfg.DataDir = t.TempDir()
+		_, _, _, err := openSQLStore(cfg, metadata.ProviderDependencies{})
+		require.ErrorContains(t, err, "exceeds maximum")
+	}
+}

@@ -692,6 +692,30 @@ storage providers. `plugins.storage.blob.config.dataDir` and
 `plugins.storage.metadata.config.dataDir` may override the paths independently;
 when either is unset, that provider inherits `databasePath`.
 
+File-backed SQLite sizes its page cache and memory map per connection role.
+The single write connection gets a large page cache, because the page cache is
+private to a connection and the writer re-reads the B-tree pages its inserts
+touch. Read connections share pages through the memory map, which is backed by
+the OS page cache, so each keeps a modest cache of its own and the read pool's
+total does not grow by a large cache per connection. The defaults depend on
+the store's storage mode. An API-mode store, which is the IndexerDB when one is
+configured, takes the replay's writes during catch-up and serves the API's
+reads, so it gets the larger write cache and memory map:
+
+| Setting (`plugins.storage.metadata.config.*`) | Applies to | Core default | API default |
+|---|---|---|---|
+| `writeCacheSizeMb` | the write connection's `cache_size` | 128 MiB | 256 MiB |
+| `readCacheSizeMb` | each read connection's `cache_size` | 32 MiB | 32 MiB |
+| `mmapSizeMb` | every connection's `mmap_size` | 256 MiB | 1024 MiB |
+
+Zero or unset selects the default; a value above 1048576 is refused. They are
+set through YAML or the generic plugin environment variables, such as
+`DINGO_PLUGINS_STORAGE_METADATA_CONFIG_WRITE_CACHE_SIZE_MB`. A SQLite IndexerDB
+derives its configuration from the metadata selection, so it inherits any
+value set there. SQLite allocates cache pages as it uses them, so a small
+database does not reach these sizes. The in-memory database used without a
+data directory does not apply them.
+
 File-backed SQLite supports an optional
 `plugins.storage.metadata.config.vacuumIntervalSeconds` setting. It defaults to
 `0`, which disables space reclaim. A full `VACUUM` rewrites the file under
