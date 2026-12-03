@@ -181,7 +181,7 @@ func (a *NodeAdapter) governanceDescription(
 				"unsupported parameter change action %T", action,
 			)
 		}
-		params, err := proposalParameters(update, proposal.ProposedEpoch)
+		params, err := proposalParameters(update)
 		if err != nil {
 			return nil, err
 		}
@@ -419,7 +419,7 @@ func (a *NodeAdapter) GovernanceProposalParameters(
 			"unsupported parameter change action %T", action,
 		)
 	}
-	params, err := proposalParameters(update, proposal.ProposedEpoch)
+	params, err := proposalParameters(update)
 	if err != nil {
 		return GovernanceProposalParametersInfo{}, err
 	}

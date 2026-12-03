@@ -57,10 +57,14 @@ func decimalPointer[T ~uint | ~uint64 | ~int64](v *T) *string {
 // coins per UTxO word) stay null.
 func proposalParameters(
 	update *conway.ConwayProtocolParameterUpdate,
-	proposedEpoch uint64,
 ) (ProposalParametersResponse, error) {
+	// db-sync records no epoch for a governance proposal's parameters, and
+	// it fills min_utxo and coins_per_utxo_word from coinsPerUTxOByte, the
+	// one UTxO cost a Conway update carries.
+	coinsPerUtxoByte := decimalPointer(update.AdaPerUtxoByte)
 	ret := ProposalParametersResponse{
-		Epoch:                  &proposedEpoch,
+		MinUtxo:                coinsPerUtxoByte,
+		CoinsPerUtxoWord:       coinsPerUtxoByte,
 		MinFeeA:                uintPointer(update.MinFeeA),
 		MinFeeB:                uintPointer(update.MinFeeB),
 		MaxBlockSize:           uintPointer(update.MaxBlockBodySize),
@@ -77,7 +81,7 @@ func proposalParameters(
 		MaxValSize:             decimalPointer(update.MaxValueSize),
 		CollateralPercent:      uintPointer(update.CollateralPercentage),
 		MaxCollateralInputs:    uintPointer(update.MaxCollateralInputs),
-		CoinsPerUtxoSize:       decimalPointer(update.AdaPerUtxoByte),
+		CoinsPerUtxoSize:       coinsPerUtxoByte,
 		CommitteeMinSize:       decimalPointer(update.MinCommitteeSize),
 		CommitteeMaxTermLength: decimalPointer(update.CommitteeTermLimit),
 		GovActionLifetime: decimalPointer(
