@@ -1279,7 +1279,8 @@ type TransactionStore interface {
 		types.Txn,
 	) (int, error)
 
-	// GetAddressesByCredential retrieves distinct address mappings for a stake credential.
+	// GetAddressesByCredential retrieves the distinct payment credentials of
+	// a stake credential, ordered by the first output paying each.
 	GetAddressesByCredential(
 		uint8, // credentialTag
 		[]byte, // stakingKey

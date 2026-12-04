@@ -9398,16 +9398,36 @@ spend relationships.
 
 ### `GetAddressesByCredential`
 
+Lists the payment credentials paired with a stake credential (Blockfrost
+`/accounts/{stake_address}/addresses`) in the order db-sync's query lists
+them: by the first output paying each, that is slot, transaction position in
+the block, then output index. An address enters `address_transaction` through
+an output before an input can spend it, so its earliest row is that output's
+transaction:
+
 ```sql
-SELECT MIN(id) AS id, payment_key, credential_tag, staking_key
-FROM address_transaction
-WHERE credential_tag = $1
-  AND staking_key = decode($2, 'hex')
-  AND length(payment_key) > 0
-GROUP BY payment_key, credential_tag, staking_key
-ORDER BY payment_key ASC
-LIMIT 100;
+SELECT b.id, b.payment_key, b.payment_script, b.transaction_id, b.slot,
+       b.tx_index
+FROM (
+  SELECT payment_key, MIN(slot) AS first_slot
+  FROM address_transaction
+  WHERE credential_tag = $1 AND staking_key = $2 AND length(payment_key) > 0
+  GROUP BY payment_key
+) f
+JOIN address_transaction b
+  ON b.credential_tag = $1 AND b.staking_key = $2
+ AND b.slot = f.first_slot AND b.payment_key = f.payment_key;
 ```
+
+The grouping reads only `idx_addr_tx_stake_position`; the join visits the
+rows at each credential's first slot, of which the lowest `tx_index` is kept.
+Credentials first paid by the same transaction are ordered by the lowest
+`utxo.output_idx` of that transaction's outputs to each (one
+`(tx_id, output_idx)` index lookup per such transaction), then by credential
+bytes. The sort and page are applied in Go; `desc` reverses the order. The
+returned `payment_script` is the first row's, which the adapter uses to render
+a script payment credential as a script address. A payment hash used both as a
+key and as a script under one stake credential is listed once.
 
 ### `GetAccountAssetBalances` and `GetAccountAddressTotals`
 
@@ -9421,10 +9441,15 @@ that dimension unbounded.
 - `MaxUtxos` adds a `LIMIT` of one row past the bound to each lovelace sum.
   The transaction count counts distinct `address_transaction` transaction ids
   under a `LIMIT` of twice that bound plus one.
-- `MaxAssetRows` caps the asset holdings read. The holdings are selected under
-  a `LIMIT` of one row past the bound in a subquery and ordered outside it, so
-  the ordering sorts at most that many rows.
+- `MaxAssetRows` caps the asset holdings read with a `LIMIT` of one row past
+  the bound.
 - `MaxAssets` fails the read at the first distinct asset past the bound.
+
+The holdings are read unordered with each output's position (`created_slot`,
+`created_block_index`, `output_idx`) and folded per asset in Go.
+`GetAccountAssetBalances` lists the live balances as db-sync's Blockfrost query
+does: ascending by the earliest live output holding each asset, descending by
+the latest, with ties in `(policy id, name)` order either way.
 
 The Blockfrost adapter passes no bounds by default (its `addressSummaryLimits`
 field is zero), so these queries read the whole credential; a caller that sets
