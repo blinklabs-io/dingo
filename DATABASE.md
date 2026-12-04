@@ -9998,11 +9998,14 @@ returns. Folding marks a row folded in the write that adds it to
 `account.reward`, so each credit is counted once. `GetRewardBalanceByPools` runs
 one wide-sum query over `account.reward` and one over the joined pending rows,
 and adds the two in Go, since the columns may differ in type across engines.
-`/pools/extended` `live_stake` is `GetStakeByPools` plus
-`GetRewardBalanceByPools`. `GetPoolLiveStakes` returns the same sum and the
-delegator count for each requested pool from its `pool_live_stake` row (zero
-for a pool with no row), and pool detail `live_stake`, `live_delegators` and
-`live_size` read it. The network live stake that `/network` and pool
+`GetPoolLiveStakes` returns the same sum as `GetStakeByPools` plus
+`GetRewardBalanceByPools`, and the delegator count, for each requested pool
+from its `pool_live_stake` row (zero for a pool with no row). Pool detail
+`live_stake`, `live_delegators` and `live_size` and `/pools/extended`
+`live_stake` read it. Blockfrost does not serve `GetRewardBalanceByPools`: on
+SQLite its pending-credit join is driven from `reward_account_output` by
+epoch, every pending credit of the credited rounds, and takes tens of seconds
+on a synced network for a page of five pools. The network live stake that `/network` and pool
 `live_size` use is `GetActivePoolStakeTotal` plus
 `GetActivePoolRewardBalanceTotal`. The Blockfrost
 adapter keeps that network total in memory under the IndexerDB tip (slot and
