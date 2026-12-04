@@ -396,6 +396,9 @@ func (a *NodeAdapter) BlockByHashOrNumber(
 	ctx context.Context,
 	id string,
 ) (BlockInfo, error) {
+	if a.isGenesisHash(id) {
+		return a.genesisBlockByHash(ctx, id)
+	}
 	block, err := a.resolveBlock(ctx, id)
 	if err != nil {
 		return BlockInfo{}, err
@@ -555,15 +558,15 @@ func (a *NodeAdapter) blockInfoWithDelegates(
 		return BlockInfo{}, err
 	}
 	return BlockInfo{
-		Hash:       hex.EncodeToString(block.Hash),
-		Slot:       block.Slot,
-		Height:     block.Number,
-		Epoch:      epoch.EpochId,
-		EpochSlot:  block.Slot - epoch.StartSlot,
-		Time:       slotTime.Unix(),
-		Size:       blockSize(block, decodedBlock),
-		TxCount:    transactionCount,
-		SlotLeader: slotLeader,
+		Hash:          hex.EncodeToString(block.Hash),
+		Slot:          block.Slot,
+		Height:        block.Number,
+		Epoch:         epoch.EpochId,
+		EpochSlot:     block.Slot - epoch.StartSlot,
+		Time:          slotTime.Unix(),
+		Size:          blockSize(block, decodedBlock),
+		TxCount:       transactionCount,
+		SlotLeader:    slotLeader,
 		PreviousBlock: a.previousBlockHash(block.PrevHash),
 		Confirmations: confirmations,
 		Output:        output,

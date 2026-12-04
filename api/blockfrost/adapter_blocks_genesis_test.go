@@ -16,6 +16,7 @@ package blockfrost
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -203,4 +204,33 @@ func TestGenesisBlockResponseNullsChainPosition(t *testing.T) {
 	require.Equal(t, next, got["next_block"])
 	require.Equal(t, "30000000000000000", got["output"])
 	require.Equal(t, "0", got["fees"])
+}
+
+// The hash reported as block 0's previous_block resolves to the genesis
+// pseudo-block, and nothing precedes it.
+func TestGenesisPseudoBlockByHash(t *testing.T) {
+	t.Parallel()
+	adapter, chain := seedChainFromOrigin(t, 2)
+	first := chain[0].Hash().String()
+	ctx := t.Context()
+
+	block0, err := adapter.BlockByHashOrNumber(ctx, "0")
+	require.NoError(t, err)
+	info, err := adapter.BlockByHashOrNumber(ctx, block0.PreviousBlock)
+	require.NoError(t, err)
+	requirePreviewGenesisBlock(t, info, first)
+	require.Equal(t, uint64(1), info.Confirmations)
+
+	upper, err := adapter.BlockByHashOrNumber(
+		ctx, strings.ToUpper(previewByronGenesisHash),
+	)
+	require.NoError(t, err)
+	require.Equal(t, info, upper)
+
+	infos, total, err := adapter.BlockPrevious(
+		ctx, previewByronGenesisHash, PaginationParams{Count: 2, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, infos)
 }

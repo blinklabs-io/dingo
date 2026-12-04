@@ -22,6 +22,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -253,6 +254,11 @@ func (a *NodeAdapter) BlockPrevious(
 	id string,
 	params PaginationParams,
 ) ([]BlockInfo, int, error) {
+	// The genesis pseudo-block is the origin of the chain, so nothing
+	// precedes it.
+	if a.isGenesisHash(id) {
+		return []BlockInfo{}, 0, nil
+	}
 	blocks, total, err := a.neighborBlocks(ctx, id, params, false)
 	if err != nil {
 		return nil, 0, err
@@ -281,13 +287,9 @@ func (a *NodeAdapter) BlockPrevious(
 	if !found {
 		return infos, total, nil
 	}
-	tip, err := a.dataTip()
-	if err != nil {
+	if err := a.linkGenesisBlock(&genesis, &first); err != nil {
 		return nil, 0, err
 	}
-	next := hex.EncodeToString(first.Hash)
-	genesis.NextBlock = &next
-	genesis.Confirmations = tip.BlockNumber
 	// The genesis pseudo-block is the farthest entry, so it leads an
 	// ascending page and ends a descending one.
 	if params.Order == PaginationOrderDesc {
@@ -351,6 +353,59 @@ func (a *NodeAdapter) firstBlockBeforePage(
 func (a *NodeAdapter) isChainFirstBlock(block models.Block) bool {
 	prev := blockHashString(block.PrevHash)
 	return prev == "" || prev == a.byronGenesisHash()
+}
+
+// isGenesisHash reports whether id names the genesis pseudo-block by hash. No
+// stored block carries the Byron genesis hash, but db-sync stores the
+// pseudo-block under it and Blockfrost serves it by that hash.
+func (a *NodeAdapter) isGenesisHash(id string) bool {
+	hash := a.byronGenesisHash()
+	return len(id) == 64 && hash != "" && strings.EqualFold(id, hash)
+}
+
+// genesisBlockByHash returns the genesis pseudo-block, linked to the chain's
+// first block when that block is within the data tip.
+func (a *NodeAdapter) genesisBlockByHash(
+	ctx context.Context,
+	id string,
+) (BlockInfo, error) {
+	genesis, ok, err := a.genesisBlockInfo()
+	if err != nil {
+		return BlockInfo{}, err
+	}
+	if !ok {
+		return BlockInfo{}, fmt.Errorf("block %s: %w", id, ErrBlockNotFound)
+	}
+	var first *models.Block
+	block, err := a.resolveBlock(ctx, "0")
+	switch {
+	case err == nil && a.isChainFirstBlock(block):
+		first = &block
+	case err != nil && !errors.Is(err, ErrBlockNotFound):
+		return BlockInfo{}, err
+	}
+	if err := a.linkGenesisBlock(&genesis, first); err != nil {
+		return BlockInfo{}, err
+	}
+	return genesis, nil
+}
+
+// linkGenesisBlock sets the genesis pseudo-block's next_block to first, when
+// known, and its confirmations to the data tip's height.
+func (a *NodeAdapter) linkGenesisBlock(
+	genesis *BlockInfo,
+	first *models.Block,
+) error {
+	tip, err := a.dataTip()
+	if err != nil {
+		return err
+	}
+	if first != nil {
+		next := hex.EncodeToString(first.Hash)
+		genesis.NextBlock = &next
+	}
+	genesis.Confirmations = tip.BlockNumber
+	return nil
 }
 
 // genesisSlotLeader is the slot_leader db-sync gives the genesis pseudo-block.
