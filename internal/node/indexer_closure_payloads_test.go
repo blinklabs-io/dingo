@@ -75,7 +75,7 @@ func TestIndexBlocksStoresClosurePayloadsAsEndorserOffsets(t *testing.T) {
 	bf, idx, raw := closureTestBackfill(t, scenario, false)
 	require.NoError(t, idx.Transaction(context.Background(), true).Do(
 		func(txn *database.Txn) error {
-			return bf.IndexBlocks(context.Background(), txn, []models.Block{
+			return indexPrepared(context.Background(), bf, txn, []models.Block{
 				leiosclosurefixture.Model(scenario.Announcing),
 				leiosclosurefixture.Model(scenario.Certifying),
 			})

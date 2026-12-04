@@ -174,7 +174,7 @@ and indexer handle data lifecycles:
 | :--- | :--- | :--- | :--- |
 | **Live Consensus & Ephemeral State** | Dynamic, volatile point-in-time consensus state (changes every slot/block). Volatile; cannot be cached long-term. | `get_cardano_tip`, `get_node_info`, `dingo://node/status` | In-memory Go ledger state & Ouroboros Praos engine (~1.5ms). |
 | **Settled / Historical Ledger** | Fully validated, immutable on-chain records (blocks, transactions, historical outputs, stake certificates). | `get_block`, `get_transaction`, `get_account`, `sqlite_query` | Metadata SQLite indexer & Badger DB blob storage. |
-| **Active UTxO Set & Asset Graph** | Current live unspent outputs (`deleted_slot = 0`), multi-asset balances, and attached datum hashes. | `get_utxos`, `get_utxos_by_asset`, `get_asset_info` | Relational SQLite indexes covering policy, credential, and address. |
+| **Active UTxO Set & Asset Graph** | Current live unspent outputs (no `utxo_spend` row), multi-asset balances, and attached datum hashes. | `get_utxos`, `get_utxos_by_asset`, `get_asset_info` | Relational SQLite indexes covering policy, credential, and address. |
 | **Deterministic Simulation (Sandboxed)** | Off-chain predictive dry-runs against active protocol parameters before broadcasting. Zero side-effects. | `evaluate_tx`, `sqlite_explain` | Pure-Go Plutus CEK interpreter & SQLite query planner. |
 | **Off-Chain & Semantic Anchors** | Off-chain metadata referenced by on-chain hashes (Token Registry, IPFS Constitution, CIP-25 NFT labels). | `get_asset_info`, `resolve_datum_or_script`, `get_governance_state` | CIP-26 registry cache and decoded CBOR payloads. |
 
@@ -246,7 +246,7 @@ Cardano domains:
 | **Address Cryptography** | *"Decode this Bech32 address and extract its payment and stake credentials."* | `decode_address` | `{"address": "addr_test1..."}` | Cryptographically decodes Bech32 or raw hex into network ID, address type (Base, Enterprise, Reward, Pointer, Byron), payment credential (key vs script hash), stake credential, and derived stake address. |
 | **Minimum UTxO Deposit** | *"Calculate the minimum required Lovelace deposit for an output with 2 native assets and an inline datum."* | `calculate_min_utxo` | `{"output_cbor_hex": "<complete serialized output>"}` | Computes CIP-55 minimum required Lovelace using active ledger `coins_per_utxo_byte` and exact serialized output byte size formula. |
 | **Schema Introspection** | *"What are the exact column names and types for the live UTxO table?"* | `sqlite_table_schema` | `{"table_name": "utxo"}` | Queries `sqlite_master` DDL schema and returns structured column catalog. |
-| **Ad-Hoc Read Query** | *"Query 3 live unspent outputs that have not been spent."* | `sqlite_query` | `{"query": "SELECT * FROM utxo WHERE deleted_slot = 0 LIMIT 3"}` | Executes read-only `SELECT` with automatic BLOB hex formatting and row caps. |
+| **Ad-Hoc Read Query** | *"Query 3 live unspent outputs that have not been spent."* | `sqlite_query` | `{"query": "SELECT * FROM utxo WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id) LIMIT 3"}` | Executes read-only `SELECT` with automatic BLOB hex formatting and row caps. |
 | **Plutus Simulation** | *"Evaluate execution budget and redeemers for this transaction."* | `evaluate_tx` | `{"cbor": "84a4..."}` | Simulates Plutus V1/V2/V3 script execution in pure Go and returns exact ExUnits (CPU/Memory). |
 
 ### 2. Stake Pool Operations
@@ -261,7 +261,7 @@ Cardano domains:
 ### 3. Decentralized Exchange & Liquidity
 | Question Style / Intent | Example Natural Language Query | Mapped Tool / Resource | Parameters | Under-the-Hood Behavior |
 | :--- | :--- | :--- | :--- | :--- |
-| **Asset UTxO Matching** | *"Kupo-style search: Find all live UTxOs holding token policy X."* | `get_utxos_by_asset` | `{"policy_id": "00000000..."}` | Performs an indexed join across `asset_identity`, `asset_holding` and `utxo` where `deleted_slot = 0`; the fingerprint is computed from the policy and name. |
+| **Asset UTxO Matching** | *"Kupo-style search: Find all live UTxOs holding token policy X."* | `get_utxos_by_asset` | `{"policy_id": "00000000..."}` | Performs an indexed join across `asset_identity`, `asset_holding` and `utxo` for outputs with no `utxo_spend` row; the fingerprint is computed from the policy and name. |
 | **CIP-26 Token Registry** | *"Lookup decimals, ticker, and circulating supply for token Y."* | `get_asset_info` | `{"policy_id": "0000...", "asset_name": "TEST"}` | Calculates total on-chain circulating supply and queries CIP-26 registry metadata. |
 | **Mempool In-Flight** | *"Inspect pending transactions in the mempool or check if tx X is queued for admission."* | `get_mempool_info` | `{"tx_hash": "01ab..."}` | Queries live Go mempool service: pending transaction count, total memory footprint, capacity saturation percentage, and individual transaction presence. |
 | **DEX Contract UTxOs** | *"Fetch all unspent liquidity outputs for DEX script credential 5e68f6..."* | `get_utxos` | `{"address_or_credential": "5e68f6..."}` | Resolves 28-byte payment credential and returns list of UTxOs with amounts and datums. |
@@ -831,7 +831,7 @@ a specific minting policy:
 - Returns a markdown table detailing UTxO reference (`tx_hash#index`), payment
   credential hash, lovelace balance, asset amount, asset fingerprint, and datum
   hash.
-- Filters out spent outputs (`deleted_slot = 0`).
+- Filters out spent outputs (those with a `utxo_spend` row).
 
 #### `get_asset_info`
 Consolidates on-chain and off-chain asset intelligence into a unified profile:

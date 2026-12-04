@@ -398,7 +398,8 @@ func (d *Database) SetTransactionWithOpts(
 	}
 	// Store offset reference
 	offsetData := EncodeTxOffset(&txOffset)
-	if !opts.OffsetsPersisted {
+	inRow := entriesRideWithRows(blob)
+	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
 		}
@@ -463,7 +464,7 @@ func (d *Database) SetTransactionWithOpts(
 		}
 		// Store offset reference. The live UTxO set holds output bytes
 		// itself.
-		if opts.OffsetsPersisted || d.liveUtxo {
+		if opts.OffsetsPersisted || d.liveUtxo || inRow {
 			continue
 		}
 		offsetData := EncodeUtxoOffset(&offset)
@@ -495,6 +496,7 @@ func (d *Database) SetTransactionWithOpts(
 	// legitimate cross-EB double-consume. Ranking-block application keeps the
 	// hard conflict check.
 	bindPayloadLocator(txn.Metadata(), offsets)
+	bindCborOffsets(blob, txn.Metadata(), offsets)
 	setTxErr := error(nil)
 	if opts.LedgerContextSlot != nil {
 		if !opts.SkipConsumedInputRecovery {
@@ -661,9 +663,12 @@ func (d *Database) SetGapBlockTransaction(
 			point.Slot,
 		)
 	}
-	offsetData := EncodeTxOffset(&txOffset)
-	if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
-		return fmt.Errorf("set gap block tx offset: %w", err)
+	if !entriesRideWithRows(blob) {
+		if err := blob.SetTx(
+			blobTxn, txHashBytes, EncodeTxOffset(&txOffset),
+		); err != nil {
+			return fmt.Errorf("set gap block tx offset: %w", err)
+		}
 	}
 	// The produced outputs live in the LedgerDB UTxO set, so only their
 	// offsets' presence is checked here.
@@ -689,6 +694,7 @@ func (d *Database) SetGapBlockTransaction(
 	if err := d.requireStore("SetGapBlockTransaction"); err != nil {
 		return err
 	}
+	bindCborOffsets(blob, txn.Metadata(), offsets)
 	if err := d.transactionStore().SetGapBlockTransaction(
 		tx, point, idx, certDeposits, txn.Metadata(), protocolMajor,
 	); err != nil {
@@ -738,12 +744,6 @@ func (d *Database) ensureTransactionConsumedUtxos(
 	// producers. Consumed inputs are therefore already represented in the
 	// metadata store, so per-input blob recovery is redundant.
 	if opts.SkipConsumedInputRecovery || opts.TrustedImmutableReplay {
-		if opts.Stats != nil {
-			// Count inputs that would have triggered GetUtxoIncludingSpent
-			// lookups. The in-flight check below is cheap and would have
-			// avoided recovery anyway, so count the full consumed set.
-			opts.Stats.SkippedInputRecovery += uint64(len(consumed))
-		}
 		// Return early: skip GetUtxoIncludingSpent, SetUtxoDeletedAtSlot,
 		// recoverConsumedUtxo, and ImportUtxos. The in-flight producer
 		// optimization is moot when the recovery path is disabled.
@@ -808,8 +808,8 @@ func (d *Database) ensureTransactionConsumedUtxos(
 		// This check is deliberately after the existing-row repair above so a
 		// partially-written row from a resumed backfill (DeletedSlot ==
 		// point.Slot, SpentAtTxHash == nil) still gets its spender link
-		// backfilled — batchSpendUtxos only updates rows where deleted_slot
-		// = 0 and would not fix it later.
+		// backfilled — the batched spend only spends outputs with no spend
+		// row and would not fix it later.
 		if inFlight != nil &&
 			inFlight.HasInFlightProducer(inputTxId, input.Index()) {
 			continue
@@ -1263,7 +1263,8 @@ func (d *Database) SetGenesisTransaction(
 
 		// The metadata store still needs the model of a live-set output: its
 		// stake credential feeds reward_live_stake.
-		if !d.liveUtxo {
+		inRow := entriesRideWithRows(blob)
+		if !d.liveUtxo && !inRow {
 			offsetData := EncodeUtxoOffset(&offset)
 			if err := blob.SetUtxo(
 				blobTxn, txId, outputIdx, offsetData,
@@ -1289,6 +1290,9 @@ func (d *Database) SetGenesisTransaction(
 				outputIdx,
 				err,
 			)
+		}
+		if inRow {
+			model.CborOffset = EncodeUtxoOffset(&offset)
 		}
 		utxoModels[i] = model
 	}
@@ -1743,7 +1747,7 @@ func (d *Database) CountTransactionsByAddress(
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
 	}
-	indexed, err := d.exactAddressIndexComplete(txn)
+	indexed, err := d.ExactAddressIndexComplete(txn)
 	if err != nil {
 		return 0, err
 	}

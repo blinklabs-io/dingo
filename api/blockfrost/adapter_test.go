@@ -570,8 +570,8 @@ func seedAssetHolderRows(
 	t.Cleanup(func() { _ = txn.Rollback() })
 	txIDs := testutil.NewTransactionIDs(t, txn)
 	utxoStmt, err := txn.Prepare(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`)
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`)
 	require.NoError(t, err)
 	defer utxoStmt.Close()
 	addressStmt, err := txn.Prepare(`
@@ -841,6 +841,25 @@ func newAdapterFixture(
 	nodeConfig ...*cardano.CardanoNodeConfig,
 ) *adapterFixture {
 	t.Helper()
+	return newAdapterFixtureWithLedgerConfig(
+		t,
+		opts,
+		func(cfg *ledger.LedgerStateConfig) {
+			if len(nodeConfig) > 0 {
+				cfg.CardanoNodeConfig = nodeConfig[0]
+			}
+		},
+	)
+}
+
+// newAdapterFixtureWithLedgerConfig is newAdapterFixture with configure
+// applied to the LedgerStateConfig before the ledger is opened.
+func newAdapterFixtureWithLedgerConfig(
+	t *testing.T,
+	opts dbtest.IndexerOptions,
+	configure func(*ledger.LedgerStateConfig),
+) *adapterFixture {
+	t.Helper()
 	consensus, err := dbtest.NewDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
@@ -858,9 +877,7 @@ func newAdapterFixture(
 		ChainManager: cm,
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	}
-	if len(nodeConfig) > 0 {
-		lsConfig.CardanoNodeConfig = nodeConfig[0]
-	}
+	configure(&lsConfig)
 	ls, err := ledger.NewLedgerState(lsConfig)
 	require.NoError(t, err)
 
@@ -948,15 +965,29 @@ func setChainTip(t *testing.T, adapter *NodeAdapter, tip ochainsync.Tip) {
 	setIndexerTip(t, adapter, tip)
 }
 
-// seedEpochs stores epochs [from, to) of 86400 one-second slots in the
-// ledger's LedgerDB set, where the ledger's epoch cache loads them from, and
-// in the IndexerDB, where the adapter's SQL reads them, and reloads the cache.
+// seedEpochs stores Conway epochs [from, to) of 86400 one-second slots in
+// the ledger's LedgerDB set, where the ledger's epoch cache loads them from,
+// and in the IndexerDB, where the adapter's SQL reads them, and reloads the
+// cache.
 func seedEpochs(
 	t *testing.T,
 	adapter *NodeAdapter,
 	raw *sql.DB,
 	from uint64,
 	to uint64,
+) {
+	t.Helper()
+	seedEpochsInEra(t, adapter, raw, from, to, 6)
+}
+
+// seedEpochsInEra is seedEpochs with every seeded epoch in era eraId.
+func seedEpochsInEra(
+	t *testing.T,
+	adapter *NodeAdapter,
+	raw *sql.DB,
+	from uint64,
+	to uint64,
+	eraId uint,
 ) {
 	t.Helper()
 	set, ok := livesettest.LedgerDBOf(adapter.ledgerState.Database())
@@ -968,11 +999,11 @@ func seedEpochs(
 			StartSlot:     epoch * 86400,
 			LengthInSlots: 86400,
 			SlotLength:    1000,
-			EraId:         6,
+			EraId:         eraId,
 		})
 		_, err := raw.Exec(
-			`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (?, ?, 86400, 1000, 6)`,
-			epoch, epoch*86400,
+			`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (?, ?, 86400, 1000, ?)`,
+			epoch, epoch*86400, eraId,
 		)
 		require.NoError(t, err)
 	}
@@ -1014,9 +1045,9 @@ func insertAdapterUtxo(
 	result, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, collateral_return_for_tx_id, payment_key,
-    staking_key, credential_tag, added_slot, deleted_slot, amount, output_idx,
+    staking_key, credential_tag, added_slot, amount, output_idx,
     payment_script, created_slot, created_block_index
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
     COALESCE((SELECT slot FROM applied_transaction WHERE tx_id = ?), ?),
     COALESCE((SELECT block_index FROM applied_transaction WHERE tx_id = ?), 0))`,
 		producer,
@@ -1025,7 +1056,6 @@ INSERT INTO utxo (
 		utxo.StakingKey,
 		utxo.CredentialTag,
 		utxo.AddedSlot,
-		utxo.DeletedSlot,
 		strconv.FormatUint(uint64(utxo.Amount), 10),
 		utxo.OutputIdx,
 		utxo.PaymentScript,
@@ -1036,6 +1066,13 @@ INSERT INTO utxo (
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
 	require.NoError(t, err)
+	if utxo.DeletedSlot != 0 {
+		_, err = raw.Exec(
+			`INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)`,
+			utxoID, utxo.DeletedSlot,
+		)
+		require.NoError(t, err)
+	}
 	if len(utxo.Address) > 0 {
 		_, err = raw.Exec(`
 INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
@@ -1214,6 +1251,7 @@ func TestNodeAdapterAddressPointerIncludesSnapshotUtxos(t *testing.T) {
 	t.Parallel()
 
 	adapter, store, db := newDBBackedAdapter(t)
+	markAddressIndexIncomplete(t, db)
 
 	paymentHash := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
 	wantAddr := testPointerAddress(t, paymentHash, 0x01)
@@ -1300,7 +1338,8 @@ func TestNodeAdapterAddressPointerIncludesSnapshotUtxos(t *testing.T) {
 func TestNodeAdapterAddressPointerRejectsMissingCandidateCbor(t *testing.T) {
 	t.Parallel()
 
-	adapter, store, _ := newDBBackedAdapter(t)
+	adapter, store, db := newDBBackedAdapter(t)
+	markAddressIndexIncomplete(t, db)
 
 	paymentHash := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
 	addr := testPointerAddress(t, paymentHash, 0x01)
@@ -1954,14 +1993,34 @@ func TestBlockfrostAdaptersHonorCancelledContext(t *testing.T) {
 
 func TestNodeAdapterAddressUTXOsFarPastEnd(t *testing.T) {
 	t.Parallel()
-	adapter, _, _ := newDBBackedAdapter(t)
+	adapter, raw, db := newDBBackedAdapter(t)
 	addr, err := lcommon.NewAddressFromParts(lcommon.AddressTypeKeyNone, lcommon.AddressNetworkTestnet, bytes.Repeat([]byte{0x95}, lcommon.AddressHashSize), nil)
 	require.NoError(t, err)
+	// One output makes the address known, so paging past it is empty rather
+	// than not found.
+	seedAddressOutput(t, raw, db, addr, fill32(0x96), 1, 1_000_000, nil, nil)
 	for _, params := range []PaginationParams{{Page: 11, Count: 100, Order: PaginationOrderAsc}, {Page: 1001, Count: 1, Order: PaginationOrderAsc}} {
 		rows, total, err := adapter.AddressUTXOs(t.Context(), addr.String(), params)
 		require.NoError(t, err)
 		require.Empty(t, rows)
 		// An offset past the end leaves the address index's total unknown.
 		require.Equal(t, -1, total)
+	}
+}
+
+// The Blockfrost OpenAPI enum for redeemer purpose is
+// spend, mint, cert, reward, vote, propose; it is the tag name, not the
+// Conway script-purpose constructor name.
+func TestRedeemerPurposeMatchesOpenAPIEnum(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[lcommon.RedeemerTag]string{
+		lcommon.RedeemerTagSpend:     "spend",
+		lcommon.RedeemerTagMint:      "mint",
+		lcommon.RedeemerTagCert:      "cert",
+		lcommon.RedeemerTagReward:    "reward",
+		lcommon.RedeemerTagVoting:    "vote",
+		lcommon.RedeemerTagProposing: "propose",
+	} {
+		require.Equal(t, want, redeemerPurpose(tag), "tag %d", tag)
 	}
 }

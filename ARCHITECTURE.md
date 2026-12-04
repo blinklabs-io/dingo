@@ -185,6 +185,11 @@ the correct era-specific boundary, in the reference rule order. An
 unavailable reward basis or inconsistent boundary state stops application;
 API history and a current-state approximation cannot replace it.
 
+Epoch rollover checks its applied predecessor before committing and publishes
+the resulting ledger snapshot under the same rollback lock. The boundary
+reserves the write phase through publication so background reward
+precompute and ratification cannot commit alongside it.
+
 Stake snapshots retain the distinction between the distribution being
 captured, the distribution used for leadership and the distribution used for
 delayed rewards. Their epoch labels describe capture boundaries, so a reader
@@ -275,7 +280,12 @@ are specified in [DATABASE.md](DATABASE.md). They are not duplicated here.
 The indexer follows committed ledger progress and commits its rows and its
 own tip together. A notification wakes it; the durable ledger tip and block
 history determine what to index. Startup and catch-up therefore do not depend
-on receiving every historical wake notification.
+on receiving every historical wake notification. While a batch commits, the
+indexer reads and prepares the next one (decoding, and the rows that depend
+only on a block's content), so its write transaction mostly resolves ids and
+stored state and executes statements. Only one
+batch is prepared ahead, and it is discarded unless the batch it follows
+commits.
 
 Rollback brings the indexer's view back to the surviving lineage. Historical
 API reads use the IndexerDB, while consensus reads continue to use the

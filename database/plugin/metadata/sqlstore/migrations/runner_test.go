@@ -777,7 +777,7 @@ func TestNormalizeColumnDefaultPreservesPostgresStringLiteral(t *testing.T) {
 func TestAddColumnPatternMatchesShippedMigrations(t *testing.T) {
 	t.Parallel()
 	// v2 adds four columns, v5 adds two, and later migrations add twenty.
-	const shippedAddColumns = 38
+	const shippedAddColumns = 42
 	// The replay guard compares the type the statement declares with the type
 	// the live schema reports, so every shipped ADD COLUMN has to declare a
 	// type whose two spellings are already known to agree after
@@ -1244,5 +1244,23 @@ FROM (SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name)`).Scan(
 			)
 			require.False(t, upgraded)
 		})
+	}
+}
+
+func TestParseMySQLDropForeignKeyStatement(t *testing.T) {
+	t.Parallel()
+	table, name, ok := parseMySQLDropForeignKeyStatement(
+		"ALTER TABLE `utxo` DROP FOREIGN KEY `fk_utxo_spent_at_tx`;",
+	)
+	require.True(t, ok)
+	require.Equal(t, "utxo", table)
+	require.Equal(t, "fk_utxo_spent_at_tx", name)
+	for _, statement := range []string{
+		"ALTER TABLE `utxo` DROP COLUMN `spent_at_tx_id`",
+		"ALTER TABLE `utxo` DROP FOREIGN KEY",
+		"DROP INDEX `idx_utxo_spent_at_tx_id` ON `utxo`",
+	} {
+		_, _, ok := parseMySQLDropForeignKeyStatement(statement)
+		require.False(t, ok, statement)
 	}
 }

@@ -51,6 +51,15 @@ VALUES (?, ?, ?, ?, ?, ?, 0)`,
 		txHash, policy, []byte(name), []byte("fp"), slot, quantity,
 	)
 	require.NoError(t, err)
+	// The asset listing reads minted_asset, which the row writer maintains.
+	_, err = raw.Exec(`
+INSERT INTO minted_asset (policy_id, name, first_slot, first_tx_index)
+VALUES (?, ?, ?, 0)
+ON CONFLICT (policy_id, name) DO UPDATE SET
+    first_slot = MIN(minted_asset.first_slot, excluded.first_slot)`,
+		policy, []byte(name), slot,
+	)
+	require.NoError(t, err)
 }
 
 func assetUnit(policy []byte, name string) string {
@@ -63,6 +72,15 @@ func TestNodeAdapterAssetListings(t *testing.T) {
 	p1 := bytes.Repeat([]byte{0xb1}, lcommon.AddressHashSize)
 	p2 := bytes.Repeat([]byte{0xb2}, lcommon.AddressHashSize)
 	addr, _, _ := testKeyAddress(t, 0xb3, 0)
+	ctx := context.Background()
+
+	// With nothing minted, the unfiltered listing is an empty page.
+	items, total, err := adapter.Assets(
+		ctx, PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, items)
 
 	seedMintBurn(t, raw, fill32(0x01), p1, "A", 1, "12")
 	seedMintBurn(t, raw, fill32(0x02), p1, "B", 2, "5")
@@ -91,8 +109,7 @@ func TestNodeAdapterAssetListings(t *testing.T) {
 		fill32(0x99),
 	)
 
-	ctx := context.Background()
-	items, total, err := adapter.Assets(
+	items, total, err = adapter.Assets(
 		ctx, PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.NoError(t, err)
@@ -128,13 +145,20 @@ func TestNodeAdapterAssetListings(t *testing.T) {
 	require.Len(t, items, 2)
 	require.Equal(t, "12", items[0].Quantity)
 
+	// A page past the end of a policy that has minted is empty, not missing.
 	items, total, err = adapter.AssetsByPolicy(
+		ctx, hex.EncodeToString(p1),
+		PaginationParams{Count: 10, Page: 2, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Empty(t, items)
+
+	_, _, err = adapter.AssetsByPolicy(
 		ctx, hex.EncodeToString(bytes.Repeat([]byte{0xee}, 28)),
 		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, items)
+	require.ErrorIs(t, err, ErrAssetNotFound)
 
 	// Past the last page and beyond the representable offset are empty pages
 	// that still report the total.
@@ -419,15 +443,9 @@ func TestNodeAdapterAssetUTXOs(t *testing.T) {
 		})
 		if spentBy != nil {
 			_, err := raw.Exec(
-				`UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 41 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+				`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 41 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
 				spentBy,
 				tx.Hash,
-			)
-			require.NoError(t, err)
-			// A spend made in SQL must update the holdings' copy of
-			// deleted_slot, as the store's writers do.
-			_, err = raw.Exec(
-				`UPDATE asset_holding SET deleted_slot = (SELECT u.deleted_slot FROM utxo u WHERE u.id = asset_holding.utxo_id)`,
 			)
 			require.NoError(t, err)
 		}
@@ -650,6 +668,16 @@ func TestNodeAdapterAssetDetailReadsHoldings(t *testing.T) {
 
 	_, err = adapter.Asset(context.Background(), policyHex, []byte("never"))
 	require.ErrorIs(t, err, ErrAssetNotFound)
+
+	// The policy has holdings but no recorded mint, so it exists: its
+	// listing is empty rather than a 404 while its assets are served above.
+	items, total, err := adapter.AssetsByPolicy(
+		context.Background(), policyHex,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, items)
 }
 
 // TestNodeAdapterAssetIdentityWithoutHoldingsIs404 removes every holding of an
@@ -680,6 +708,12 @@ func TestNodeAdapterAssetIdentityWithoutHoldingsIs404(t *testing.T) {
 	require.ErrorIs(t, err, ErrAssetNotFound)
 	_, _, err = adapter.AssetHistory(
 		context.Background(), policyHex, []byte("pruned"),
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.ErrorIs(t, err, ErrAssetNotFound)
+	// An identity row alone does not make the policy known either.
+	_, _, err = adapter.AssetsByPolicy(
+		context.Background(), policyHex,
 		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.ErrorIs(t, err, ErrAssetNotFound)

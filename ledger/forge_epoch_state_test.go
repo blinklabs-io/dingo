@@ -368,18 +368,18 @@ func (c *boundaryHookCalls) install(ls *LedgerState, deferred bool) {
 		},
 	)
 	ls.SetEpochBoundaryDeferredStakeInputsHook(
-		func(ledgerdb.Txn) (uint64, uint64, []*models.RewardStakeInput, bool) {
+		func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 			c.stakeInputs++
-			return 0, 0, nil, false
+			return nil, false
 		},
 	)
 	if !deferred {
 		return
 	}
 	ls.SetDeferredEpochBoundarySnapshotHooks(
-		func(ledgerdb.Txn, event.EpochTransitionEvent) error {
+		func(ledgerdb.Txn, event.EpochTransitionEvent) (bool, error) {
 			c.capture++
-			return nil
+			return true, nil
 		},
 		func(uint64) { c.discard++ },
 		func(ledgerdb.Txn, event.EpochTransitionEvent) (
@@ -649,4 +649,196 @@ func refScriptBlockAt(slot uint64) *conway.ConwayBlock {
 		}},
 		TransactionWitnessSets: []conway.ConwayTransactionWitnessSet{{}},
 	}
+}
+
+func TestPreparedLeiosSelectionAcrossEpochBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, stagingFails := range []bool{false, true} {
+		name := "positive fee uses the forecast epoch"
+		if stagingFails {
+			name = "account staging failure leaves the live ledger healthy"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const fee = uint64(200_000)
+			f := newLeiosCertApplyFixtureWithTransactions(
+				t, nil, pathSignerKey, []pathTx{{top: pathLevel{
+					fields: map[uint]any{
+						2: fee,
+						4: []any{pathRegistration(pathSignerKey)},
+					},
+					funds: fee,
+				}}},
+			)
+			f.storeOriginAndBlock(false)
+			ls := f.ls
+			cfg := ls.config.CardanoNodeConfig
+			cfg.ShelleyGenesisHash = treasuryRolloverGenesisHash
+			live := ls.config.UtxoSet.(UtxoSetReader)
+			liveTip := ls.config.UtxoSet.(UtxoSetTipReader)
+			rewards := ls.rewardBlocksReader(nil)
+			require.NotNil(t, rewards)
+			stagingFault := errors.New("account lookup failed during staging")
+			var faults *SetFaultsForTest
+			if stagingFails {
+				faults = fxFaultedLedger(t, ls, SetFaultsForTest{})
+			}
+			var fatal error
+			ls.config.FatalErrorFunc = func(err error) { fatal = err }
+
+			consensus, publishedTip := ls.loadStateSnapshots()
+			epoch := consensus.currentEpoch
+			slot := epoch.StartSlot + uint64(epoch.LengthInSlots)
+			nextEpoch := epoch.EpochId + 1
+			epochsBefore, err := ls.ledgerDB().GetEpochs(nil)
+			require.NoError(t, err)
+			feesBefore, err := rewards.RewardBlocksEpoch(nextEpoch, nil)
+			require.NoError(t, err)
+			require.Zero(t, feesBefore.Fees)
+			tipBefore, err := f.db.GetTip(nil)
+			require.NoError(t, err)
+			setTipBefore, found, err := liveTip.Tip()
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, tipBefore.Point, setTipBefore)
+			require.Equal(t, fee, f.ebTx.Fee().Uint64())
+			input := f.ebTx.Inputs()[0]
+			inputID, inputIndex := input.Id().Bytes(), input.Index()
+			inputBytes, found, err := live.Get(inputID, inputIndex)
+			require.NoError(t, err)
+			require.True(t, found)
+
+			var stagingErr error
+			receipt, err := ls.WithPreparedLeiosSelection(
+				t.Context(),
+				f.originHash,
+				slot,
+				func(
+					validate func(
+						[]byte,
+						map[utxoref.Key]struct{},
+						map[utxoref.Key]lcommon.Utxo,
+					) (lcommon.Transaction, error),
+					_ forging.TxRefScriptSizeFunc,
+					admit func([]byte) error,
+					_ func() bool,
+				) error {
+					raw := f.ebTxs[0]
+					_, err := validate(
+						raw,
+						make(map[utxoref.Key]struct{}),
+						make(map[utxoref.Key]lcommon.Utxo),
+					)
+					if err != nil {
+						return err
+					}
+					if faults != nil {
+						// The real transaction passed validation. Fail its
+						// certificate's account read when staging applies it.
+						faults.Account = stagingFault
+						defer func() { faults.Account = nil }()
+						stagingErr = admit(raw)
+						// Selection still fails if the caller returns normally.
+						return nil
+					}
+					if err := admit(raw); err != nil {
+						return err
+					}
+
+					// Only this rollback-only session has an open writer.
+					// Observe the fee in its overlay before the rollback.
+					ls.utxoSetMu.Lock()
+					var txn ledgerdb.Txn
+					for stagedTxn := range ls.utxoSetBatches {
+						txn = stagedTxn
+					}
+					batches := len(ls.utxoSetBatches)
+					ls.utxoSetMu.Unlock()
+					require.Equal(t, 1, batches)
+					require.NotNil(t, txn)
+					staged, err := ls.rewardBlocksView(rewards, txn, nextEpoch)
+					require.NoError(t, err)
+					require.Equal(t, fee, staged.Fees)
+					return nil
+				},
+			)
+			require.False(t, ls.utxoSetFailed.Load(),
+				"rollback-only selection stopped the live set: %v", fatal,
+			)
+			require.NoError(t, fatal)
+			if stagingFails {
+				require.ErrorIs(t, stagingErr, stagingFault)
+				require.ErrorIs(t, err, stagingFault)
+				require.Nil(t, receipt)
+			} else {
+				require.NoError(t, err)
+				prepared, ok := receipt.(forging.LeiosPreparationReceipt)
+				require.True(t, ok, "expected a preparation receipt")
+				require.True(t, prepared.StillValidForParent(
+					t.Context(), f.originHash, slot,
+				))
+			}
+
+			afterConsensus, afterTip := ls.loadStateSnapshots()
+			require.Same(t, consensus, afterConsensus)
+			require.Same(t, publishedTip, afterTip)
+			epochsAfter, err := ls.ledgerDB().GetEpochs(nil)
+			require.NoError(t, err)
+			require.Equal(t, epochsBefore, epochsAfter)
+			feesAfter, err := rewards.RewardBlocksEpoch(nextEpoch, nil)
+			require.NoError(t, err)
+			require.Equal(t, feesBefore, feesAfter)
+			tipAfter, err := f.db.GetTip(nil)
+			require.NoError(t, err)
+			require.Equal(t, tipBefore, tipAfter)
+			setTipAfter, found, err := liveTip.Tip()
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, setTipBefore, setTipAfter)
+			afterInput, found, err := live.Get(inputID, inputIndex)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, inputBytes, afterInput)
+			_, found, err = live.Get(f.ebTx.Hash().Bytes(), 0)
+			require.NoError(t, err)
+			require.False(t, found, "forecast output reached the live set")
+			_, found, err = ls.ledgerDB().GetTransactionSlotByHash(
+				t.Context(), f.ebTx.Hash().Bytes(), nil,
+			)
+			require.NoError(t, err)
+			require.False(t, found, "forecast transaction must not be recorded")
+		})
+	}
+}
+
+type validationRollbackFaultDB struct {
+	ledgerdb.LedgerDB
+	fault error
+}
+
+func (d validationRollbackFaultDB) Run(
+	txn ledgerdb.Txn,
+	fn func(ledgerdb.Txn) error,
+) error {
+	err := d.LedgerDB.Run(txn, fn)
+	if errors.Is(err, errRollbackLedgerValidationSession) {
+		// The backend rolled back. Model the adapter reporting a rollback
+		// fault alongside the error that requested it.
+		return errors.Join(err, d.fault)
+	}
+	return err
+}
+
+func TestTxValidationSessionPreservesRollbackFault(t *testing.T) {
+	t.Parallel()
+
+	f := slotSessionFixture(t)
+	wantErr := errors.New("validation rollback failed")
+	f.ls.ldb = validationRollbackFaultDB{
+		LedgerDB: f.ls.ledgerDB(),
+		fault:    wantErr,
+	}
+	slot := f.currentEpoch.StartSlot + uint64(f.currentEpoch.LengthInSlots)
+	require.ErrorIs(t, runSlotSession(t.Context(), f.ls, slot), wantErr)
 }

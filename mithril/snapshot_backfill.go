@@ -634,8 +634,7 @@ func RunSnapshotBackfill(
 		return ocommon.Point{}, fmt.Errorf("importing ledger state: %w", err)
 	}
 	// The block copy stores produced-UTxO offsets only outside Core mode, so
-	// only then may the marker claim them; a later API backfill builds the
-	// ones a Core restore left out.
+	// only then may the marker claim them.
 	if db.StorageMode() != datatypes.StorageModeCore {
 		if err := node.MarkImmutableUtxoOffsetsComplete(
 			db, immutableTip.Slot,

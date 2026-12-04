@@ -447,7 +447,7 @@ func TestNodeAdapterEpochsAfterAndBefore(t *testing.T) {
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(100, 1))
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
-	assert.Equal(t, []uint64{1, 0}, numbers(items), "nearest epoch first")
+	assert.Equal(t, []uint64{0, 1}, numbers(items), "a page lists epochs ascending")
 
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(1, 2))
 	require.NoError(t, err)
@@ -574,6 +574,79 @@ func TestNodeAdapterBlockListsRefuseUnretainedHistory(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, total)
 		assert.Equal(t, []string{hexOf(0x14)}, hashes)
+	})
+}
+
+// The epoch summary counts blocks from block_nonce but transactions from the
+// full transaction table, so outside retained block history it would report a
+// zero or partial block_count beside a complete tx_count.
+func TestNodeAdapterEpochSummaryRefusesUnretainedHistory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	page := PaginationParams{Count: 100, Page: 1}
+
+	t.Run("pruned epoch", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		// Epoch 1 keeps only its checkpoint; epoch 2 is retained in full.
+		_, err := fx.raw.Exec(`UPDATE block_nonce SET is_checkpoint = TRUE WHERE slot IN (90000, 172850)`)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(`DELETE FROM block_nonce WHERE slot IN (100000, 110000)`)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(
+			`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, 172870, FALSE)`,
+			fill32(0x15), fill32(0x00),
+		)
+		require.NoError(t, err)
+
+		_, err = fx.adapter.Epoch(ctx, 1)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, _, err = fx.adapter.EpochsBefore(ctx, 2, page)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, _, err = fx.adapter.EpochsAfter(ctx, 0, page)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.Epoch(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 2, info.BlockCount)
+		items, total, err := fx.adapter.EpochsAfter(ctx, 1, page)
+		require.NoError(t, err)
+		assert.Equal(t, 1, total)
+		require.Len(t, items, 1)
+		assert.Equal(t, 2, items[0].BlockCount)
+	})
+
+	t.Run("bootstrap anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "100000", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 1)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, err = fx.adapter.Epoch(ctx, 0)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.Epoch(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, info.BlockCount)
+	})
+
+	// The latest epoch keeps answering while the backfill below an anchor in
+	// the current epoch is still running.
+	t.Run("latest epoch above anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "172840", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 2)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.CurrentEpoch(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), info.Epoch)
+		assert.Equal(t, 1, info.BlockCount)
 	})
 }
 
@@ -735,8 +808,13 @@ func TestEpochWindow(t *testing.T) {
 		{"after second page", 5, 8, true, PaginationParams{Count: 2, Page: 2}, 8, 1, 3},
 		{"after past end", 5, 8, true, PaginationParams{Count: 2, Page: 3}, 0, 0, 3},
 		{"after at tip", 8, 8, true, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
-		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 4, 5, 5},
-		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 2, 2, 5},
+		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 0, 5, 5},
+		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 1, 2, 5},
+		// Preview: /epochs/10/previous?count=5 lists epochs 5 to 9, and
+		// /epochs/121/previous lists 21 to 120.
+		{"before nearest page", 10, 1500, false, PaginationParams{Count: 5, Page: 1}, 5, 5, 10},
+		{"before default page", 121, 1500, false, PaginationParams{Count: 100, Page: 1}, 21, 100, 121},
+		{"before short last page", 121, 1500, false, PaginationParams{Count: 100, Page: 2}, 0, 21, 121},
 		{"before epoch zero", 0, 8, false, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
 		{"invalid page", 5, 8, true, PaginationParams{Count: 2, Page: 0}, 0, 0, 3},
 	} {

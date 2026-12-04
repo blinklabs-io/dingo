@@ -39,6 +39,9 @@ var (
 	ErrExactAddressRequiresCbor = errors.New(
 		"exact address matching requires output CBOR",
 	)
+	ErrOutputFilterRequiresPage = errors.New(
+		"an output filter requires a bounded page scan",
+	)
 	ErrOffsetKeysetUnsupported = errors.New(
 		"keyset pagination (After) does not support Offset",
 	)
@@ -315,13 +318,17 @@ type Utxo struct {
 	// DatumOffset is the stored CBOR offset of Datum. Only
 	// GetMidnightCandidates sets it.
 	DatumOffset []byte
-	ScriptRef   []byte // Reference script bytes, not stored in metadata DB
+	// CborOffset is the output's CBOR entry in the IndexerDB: an encoded
+	// block offset, or the raw CBOR once the block has expired. A writer sets
+	// it and the row is written with it; readers of the row leave it empty.
+	CborOffset []byte
+	ScriptRef  []byte // Reference script bytes, not stored in metadata DB
 	// ReferenceScriptHash is the hash of the script the output carries as a
 	// reference script. It is not a utxo column; API storage mode indexes it
 	// in utxo_reference_script.
 	ReferenceScriptHash []byte
 	// SpentAtTxHash is the hash of the transaction that spent the output,
-	// empty while it is unspent. The table stores the spender's row id
+	// empty while it is unspent. utxo_spend stores the spender's row id
 	// (SpentAtTxID); readers project the hash. types.NullableHash serializes
 	// an empty value to SQL NULL.
 	SpentAtTxHash types.NullableHash
@@ -330,15 +337,17 @@ type Utxo struct {
 	SpentAtTxID *uint
 	ID          uint
 	AddedSlot   uint64
+	// DeletedSlot is the slot of the output's spend, 0 while it is unspent.
 	DeletedSlot uint64
 	Amount      types.Uint64
 	OutputIdx   uint32
 	// PaymentScript is true when the output's payment credential is a
 	// script hash (as opposed to a key hash). It is derived from the
 	// address type at index time and used to compute the network's
-	// script-locked supply (see GetScriptLockedSupply). The composite
-	// index (deleted_slot, payment_script, amount) lets the supply sum
-	// scan only live script UTxOs.
+	// script-locked supply (see GetScriptLockedSupply). An index over
+	// the amounts of script outputs only (partial on SQLite and Postgres,
+	// (payment_script, amount) on MySQL) lets the supply sum scan only
+	// script UTxOs, and a spend row marks the spent ones.
 	PaymentScript bool
 	// Pointer is set only for a pointer address (types 4 and 5), which
 	// designates a stake registration certificate by position instead of
@@ -482,6 +491,14 @@ type UtxoAddressPage struct {
 // position (slot, block index), the same position the ordering uses. Nil
 // leaves that side open. Both GetUtxosByAddressWithOrdering and
 // CountUtxosByAddressWithOrdering apply them, so a ranged listing pages in SQL.
+//
+// OutputFilter: when non-nil, a candidate that satisfies the address and asset
+// fields matches only if OutputFilter also reports true for its decoded
+// output. It cannot be expressed in SQL, so only the page scans apply it
+// (Database.UtxosByAddressPage, UtxosByAddressBoundedPage and
+// ScanUtxosByAddress, and LedgerState.UtxosByAddressBoundedPage);
+// GetUtxosByAddressWithOrdering and CountUtxosByAddressWithOrdering reject a
+// query that sets it.
 type UtxoWithOrderingQuery struct {
 	MatchAllAddresses bool
 	AddressPatterns   []UtxoAddressPattern
@@ -499,6 +516,7 @@ type UtxoWithOrderingQuery struct {
 	AssetName           []byte
 	CreatedFrom         *AddressTransactionPosition
 	CreatedTo           *AddressTransactionPosition
+	OutputFilter        func(ledger.TransactionOutput) bool
 }
 
 func (u *Utxo) Decode() (ledger.TransactionOutput, error) {

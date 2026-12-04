@@ -1559,6 +1559,7 @@ func (ls *LedgerState) handleConnectionClosedEvent(evt event.Event) {
 		sameConnectionId(ls.forkCandidate.connection, e.ConnectionId) {
 		ls.discardForkCandidateLocked()
 	}
+	ls.discardForkCandidateWorkersLocked(&e.ConnectionId)
 	if sameConnectionId(ls.selectedBlockfetchConnId, e.ConnectionId) {
 		ls.setSelectedBlockfetchConnId(ouroboros.ConnectionId{})
 	}
@@ -4198,6 +4199,7 @@ func (ls *LedgerState) resetChainsyncResyncState(
 	ls.bufferedHeaderMutex.Unlock()
 	ls.clearQueuedHeaders()
 	ls.discardForkCandidateLocked()
+	ls.discardForkCandidateWorkersLocked(nil)
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
@@ -4659,8 +4661,8 @@ func (ls *LedgerState) recoverPeerHeaderHistoryFromPointLocked(
 // rollback, then replays any peer-local header history that still fits the new
 // tip. This keeps rollback recovery local to the node instead of re-entering
 // FindIntersect on live ChainSync sessions. The result reports whether peer
-// history was replayed and whether connection closure should be skipped because
-// the primary chain tip is already past the completed rollback point.
+// history was replayed and whether to keep connections open because ingest is
+// held or the primary chain tip has moved past the completed rollback point.
 func (ls *LedgerState) RecoverAfterLocalRollback(
 	ctx context.Context,
 	connIds []ouroboros.ConnectionId,
@@ -4676,6 +4678,11 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	ls.chainsyncMutex.Lock()
 	defer ls.chainsyncMutex.Unlock()
 
+	// The hold sets its flag before taking chainsyncMutex to discard the
+	// pipeline. The resync subscriber may already have passed its own check.
+	if ls.NetworkIngestHeld() {
+		return LocalRollbackRecoveryResult{SkipConnectionClose: true}
+	}
 	if ls.chain == nil {
 		return LocalRollbackRecoveryResult{}
 	}
@@ -4718,6 +4725,9 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 	}
 
 	for _, connId := range preferredConnIds {
+		if ls.connectionIngestHeld(connId) {
+			continue
+		}
 		headerCount, err := ls.recoverPeerHeaderHistoryFromPointLocked(
 			ctx,
 			connId,
@@ -4754,6 +4764,7 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 				// otherwise the pipeline stalls until restart.
 				if ls.config.GetActiveConnectionFunc != nil {
 					if activeConnId := ls.config.GetActiveConnectionFunc(); activeConnId != nil &&
+						!ls.connectionIngestHeld(*activeConnId) &&
 						!sameConnectionId(*activeConnId, connId) {
 						ls.config.Logger.Info(
 							"local rollback recovery connection unavailable, retrying with active best peer",
@@ -9496,6 +9507,7 @@ type boundaryReplay struct {
 // live UTxO set, or to replay when the rollover is a boundary replay.
 func (ls *LedgerState) saveBoundarySnapshot(
 	replay *boundaryReplay,
+	validationOnly bool,
 ) func(context.Context, *models.GovernanceBoundarySnapshot, ledgerdb.Txn) error {
 	return func(
 		_ context.Context,
@@ -9504,6 +9516,11 @@ func (ls *LedgerState) saveBoundarySnapshot(
 	) error {
 		if replay != nil {
 			replay.snapshot = snapshot
+			return nil
+		}
+		if validationOnly {
+			// Validation discards its transaction, so the row is never
+			// retained.
 			return nil
 		}
 		// The row reaches the set after the commit, under the ledger
@@ -9518,8 +9535,12 @@ func (ls *LedgerState) saveBoundarySnapshot(
 // that transaction, so it skips every rule that calls into the snapshot
 // manager (its shared pending SNAP distribution, deferred captures and staged
 // reward inputs), schedules no background boundary job, and records no phase
-// metrics. It also skips RATIFY, which only marks proposals for the next
-// boundary's enactment, because that needs the boundary's mark snapshot.
+// metrics. Under fork candidate validation it runs RATIFY at once in the
+// transaction, so the candidate's next boundary enacts what the candidate
+// ratified, reading the boundary's mark distribution through the validation
+// stake hook rather than the snapshot manager's shared pending one. Any other
+// validation rollover, and a Dijkstra boundary, which needs the mark
+// distribution taken after enactment, skips RATIFY.
 func (ls *LedgerState) processEpochRolloverWithOptions(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -9896,9 +9917,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	// The snapshot row is written at the end of the
 	// rollover where the new epoch record and the post-enactment protocol
 	// version exist.
-	// A Conway boundary with the deferred-snapshot hooks leaves mark[new
-	// epoch] to its background job, which repeats the live SNAP-point read on
-	// the committed boundary and corrects it for what followed SNAP; without
+	// A Conway boundary with the deferred-snapshot hooks and no usable
+	// previous capture leaves mark[new epoch] to its background job, which
+	// repeats the live SNAP-point read on the committed boundary and corrects
+	// it for what followed SNAP. With a usable capture the boundary reads the
+	// changed credentials at SNAP and captures the mark itself. Without
 	// the live read's hook the boundary keeps its own capture. HARDFORK and era transitions rewrite state the
 	// reconstruction reads, and CIP-0163 activation restamps expiries after
 	// SNAP, so those boundaries capture it here.
@@ -9917,9 +9940,11 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if snapDeferred {
 		if err := timePhase(
 			currentEpoch.EpochId+1, "snap_capture", func() error {
-				return ls.captureDeferredBoundarySnapshot(
+				var err error
+				snapDeferred, err = ls.captureDeferredBoundarySnapshot(
 					txn, currentEpoch.EpochId, epochStartSlot,
 				)
+				return err
 			},
 		); err != nil {
 			return nil, fmt.Errorf("capture SNAP-point pool retirements: %w", err)
@@ -9956,7 +9981,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			currentEpoch.EpochId+1, "spo_state_resolve", func() error {
 				var err error
 				currentBoundarySPOState, err = ls.currentBoundarySPOStakeState(
-					txn, currentEpoch, epochStartSlot, currentEra.Id,
+					txn, currentEpoch, epochStartSlot, currentEra.Id, false,
 				)
 				return err
 			},
@@ -10081,7 +10106,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 				BoundarySPOStateDeferred: snapDeferred || validationOnly ||
 					currentEra.Id >= eras.DijkstraEraDesc.Id,
 				PendingTreasuryDonations: pendingDonations,
-				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay),
+				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay, validationOnly),
 			})
 			return err
 		},
@@ -10102,19 +10127,36 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		ls.discardDeferredBoundarySnapshot(currentEpoch.EpochId + 1)
 		snapDeferred = false
 	}
+	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
+	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
+		version.Major >= lcommon.ProtocolVersionDijkstra {
+		snapshotAfterEnactment = true
+	}
 	var deferredPlan *governance.RatificationPlan
 	applyRatification := func() error {
-		if validationOnly && replay == nil {
+		// Only fork candidate validation can reach the boundary that enacts
+		// what this one ratifies; a transaction validation session ticks a
+		// single boundary. A Dijkstra boundary ratifies against the mark
+		// distribution taken after enactment, which a validation rollover
+		// does not capture, and without a validation stake hook there is no
+		// distribution to tally.
+		if validationOnly && replay == nil &&
+			(!forkCandidateValidationFrom(ctx) || snapshotAfterEnactment ||
+				ls.validationBoundarySPOStakeHookFn() == nil) {
 			return nil
 		}
 		if plan := govOut.Ratification; plan != nil {
 			if err := timePhase(
 				currentEpoch.EpochId+1, "ratify", func() error {
-					if ls.ratifyAtBoundary ||
-						hardForkHere || replay != nil {
+					// A validation rollover decides at once: the background
+					// job that would decide a deferred plan outlives the
+					// transaction the candidate validates in.
+					if ls.ratifyAtBoundary || hardForkHere ||
+						replay != nil || validationOnly {
 						if currentBoundarySPOState == nil {
 							state, err := ls.currentBoundarySPOStakeState(
-								txn, currentEpoch, epochStartSlot, currentEra.Id,
+								txn, currentEpoch, epochStartSlot,
+								currentEra.Id, validationOnly,
 							)
 							if err != nil {
 								return fmt.Errorf(
@@ -10139,11 +10181,6 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			}
 		}
 		return nil
-	}
-	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
-	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
-		version.Major >= lcommon.ProtocolVersionDijkstra {
-		snapshotAfterEnactment = true
 	}
 	if !snapshotAfterEnactment {
 		if err := applyRatification(); err != nil {
@@ -10412,6 +10449,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			currentEpoch,
 			epochStartSlot,
 			result.NewCurrentEpoch.EraId,
+			false,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("resolve post-enactment SPO stake: %w", err)
@@ -10535,8 +10573,12 @@ func (ls *LedgerState) currentBoundarySPOStakeState(
 	prevEpoch models.Epoch,
 	boundarySlot uint64,
 	incomingEraID uint,
+	validationOnly bool,
 ) (*governance.SPOVotingState, error) {
 	hook := ls.currentBoundarySPOStakeHookFn()
+	if validationOnly {
+		hook = ls.validationBoundarySPOStakeHookFn()
+	}
 	if hook == nil {
 		return nil, nil
 	}
@@ -10685,13 +10727,10 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		return
 	}
 
-	config := incomingView.TiebreakerConfig
-	if config.Flavor == praos.PraosTiebreakerUnknown {
-		config = localView.TiebreakerConfig
-	}
-	if config.Flavor != praos.PraosTiebreakerRestricted ||
-		slotDistance(incomingTip.Point.Slot, localTip.Point.Slot) >
-			config.MaxSlotDistance {
+	if praos.ActiveVRFTiebreakerFlavor(
+		incomingTip.Point.Slot, localTip.Point.Slot,
+		incomingView.TiebreakerConfig, localView.TiebreakerConfig,
+	) != praos.PraosTiebreakerRestricted {
 		return
 	}
 
@@ -10713,13 +10752,6 @@ func (ls *LedgerState) checkComparedTipSlotBattle(
 		incomingTip.Point.Slot,
 		incomingTip.Point.Hash,
 	)
-}
-
-func slotDistance(a, b uint64) uint64 {
-	if a >= b {
-		return a - b
-	}
-	return b - a
 }
 
 func (ls *LedgerState) recordSlotBattle(

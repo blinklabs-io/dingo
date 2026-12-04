@@ -36,6 +36,7 @@ import (
 	_ "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite/coinsum"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/database/types"
 	driversqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -279,13 +280,90 @@ func vacuumWith(
 // CREATE INDEX or a whole-table ORDER BY performs, such as the deferred
 // index rebuild at the end of a backfill; ordinary statements never sort
 // enough to use them.
+//
+// cache_size and mmap_size are absent for the same reason as
+// wal_autocheckpoint: each pool's DSN carries its own sizes once, from
+// sqliteMemoryPragmas.
 const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_pragma=journal_size_limit(67108864)" +
-	"&_pragma=cache_size(-50000)" +
 	"&_pragma=foreign_keys(1)" +
-	"&_pragma=mmap_size(268435456)" +
 	"&_pragma=threads(4)"
+
+// Default SQLite memory sizes in MiB. cache_size is private to each
+// connection, while every connection's memory map shares the OS page cache.
+// The single write connection therefore gets the large page cache, and the
+// read pool relies on the shared map with a modest cache per connection, so
+// the total does not grow with maxConnections. An API store (the IndexerDB
+// when one is configured) takes the replay's writes during catch-up and the
+// API's reads, so it gets a larger write cache and map than a core store.
+// Pages are allocated as they are used, so a small database stays small.
+const (
+	defaultCoreWriteCacheSizeMb uint64 = 128
+	defaultAPIWriteCacheSizeMb  uint64 = 256
+	defaultReadCacheSizeMb      uint64 = 32
+	defaultCoreMmapSizeMb       uint64 = 256
+	defaultAPIMmapSizeMb        uint64 = 1024
+	// maxSQLiteMemorySizeMb bounds each size so its conversion to KiB or
+	// bytes cannot overflow the int64 SQLite takes.
+	maxSQLiteMemorySizeMb uint64 = 1 << 20
+)
+
+// sqliteMemorySizes are a file-backed store's page cache and memory map sizes
+// in MiB.
+type sqliteMemorySizes struct {
+	writeCacheMb uint64
+	readCacheMb  uint64
+	mmapMb       uint64
+}
+
+// resolveSQLiteMemorySizes applies config over the defaults for storageMode.
+// A zero field selects the default.
+func resolveSQLiteMemorySizes(
+	config Config,
+	storageMode string,
+) (sqliteMemorySizes, error) {
+	sizes := sqliteMemorySizes{
+		writeCacheMb: defaultCoreWriteCacheSizeMb,
+		readCacheMb:  defaultReadCacheSizeMb,
+		mmapMb:       defaultCoreMmapSizeMb,
+	}
+	if storageMode == types.StorageModeAPI {
+		sizes.writeCacheMb = defaultAPIWriteCacheSizeMb
+		sizes.mmapMb = defaultAPIMmapSizeMb
+	}
+	for _, field := range []struct {
+		name       string
+		configured uint64
+		resolved   *uint64
+	}{
+		{"writeCacheSizeMb", config.WriteCacheSizeMb, &sizes.writeCacheMb},
+		{"readCacheSizeMb", config.ReadCacheSizeMb, &sizes.readCacheMb},
+		{"mmapSizeMb", config.MmapSizeMb, &sizes.mmapMb},
+	} {
+		if field.configured > maxSQLiteMemorySizeMb {
+			return sqliteMemorySizes{}, fmt.Errorf(
+				"SQLite %s exceeds maximum %d",
+				field.name,
+				maxSQLiteMemorySizeMb,
+			)
+		}
+		if field.configured > 0 {
+			*field.resolved = field.configured
+		}
+	}
+	return sizes, nil
+}
+
+// sqliteMemoryPragmas is the DSN fragment setting one pool's page cache and
+// memory map. A negative cache_size is a size in KiB rather than in pages.
+func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
+	return fmt.Sprintf(
+		"&_pragma=cache_size(-%d)&_pragma=mmap_size(%d)",
+		cacheMb*1024,
+		mmapMb<<20,
+	)
+}
 
 // sqliteWritePragmas is appended to the write pool's DSN only.
 //
@@ -708,6 +786,13 @@ func openSQLStoreWithDialect(
 			maxVacuumIntervalSeconds,
 		)
 	}
+	memorySizes, err := resolveSQLiteMemorySizes(
+		config,
+		dependencies.StorageMode,
+	)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	dataDir := dependencies.DataDir
 	if config.DataDir != "" {
 		dataDir = config.DataDir
@@ -790,10 +875,11 @@ func openSQLStoreWithDialect(
 		writeDB, err = sqlstore.OpenGuardedDB(
 			"sqlite",
 			fmt.Sprintf(
-				"%s?_txlock=immediate%s%s",
+				"%s?_txlock=immediate%s%s%s",
 				databaseURI,
 				sqliteCommonPragmas,
 				sqliteWritePragmas,
+				sqliteMemoryPragmas(memorySizes.writeCacheMb, memorySizes.mmapMb),
 			),
 			"sqlite",
 			dependencies.TracingEnabled,
@@ -805,10 +891,11 @@ func openSQLStoreWithDialect(
 		readDB, err = sqlstore.OpenGuardedDB(
 			"sqlite",
 			fmt.Sprintf(
-				"%s?mode=ro%s%s",
+				"%s?mode=ro%s%s%s",
 				databaseURI,
 				sqliteCommonPragmas,
 				sqliteReadPragmas,
+				sqliteMemoryPragmas(memorySizes.readCacheMb, memorySizes.mmapMb),
 			),
 			"sqlite",
 			dependencies.TracingEnabled,
@@ -854,7 +941,7 @@ func openSQLStoreWithDialect(
 		GenesisStakingEmpty: dependencies.GenesisStakingEmpty,
 		SQLitePath:          databasePath,
 		// modernc prepares eagerly; runtime probing remains on the active Tx.
-		SQLiteOverlayInsertRows: 2047,
+		SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
 		LazyHotStatements:       LazyHotStatements,
 		WriteDB:                 writeDB,
 		ReadDB:                  readDB,

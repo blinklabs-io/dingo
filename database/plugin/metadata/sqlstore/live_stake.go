@@ -41,7 +41,7 @@ import (
 // QueryRowContext call is exactly what a cached *sql.Stmt (already
 // dialect-translated at prepare time, see prepareHotStatements) reproduces.
 const rewardLiveStakeAccountQuery = `-- name: GetRewardLiveStakeAccount :one
-SELECT reward, pool, active, added_slot
+SELECT reward, pool, active, added_slot, drep, drep_type, expiration_epoch
 FROM account
 WHERE credential_tag = ? AND staking_key = ?`
 
@@ -184,7 +184,9 @@ func pendingUtxoStakeDelta(
 // The stored reward and registration complete the row's share of its pool's
 // pool_live_stake row, which the write replaces.
 const rewardLiveStakeUtxoStakeQuery = `-- name: GetRewardLiveStakeUtxoStake :one
-SELECT utxo_stake, pool_key_hash, reward_stake, registered FROM reward_live_stake
+SELECT utxo_stake, pool_key_hash, calculation_version, registered,
+       reward_stake
+FROM reward_live_stake
 WHERE credential_tag = ? AND staking_key = ?`
 
 // liveStakePrior is a credential's stored reward_live_stake row as the next
@@ -199,6 +201,9 @@ type liveStakePrior struct {
 	hasTotal bool
 	utxo     uint64
 	pool     []byte
+	// current is whether the stored row carries the calculation version the
+	// voting-power reads accept.
+	current bool
 	// share is the row's contribution to pool_live_stake as stored.
 	share liveStakeShare
 }
@@ -208,22 +213,45 @@ func (s *Store) priorLiveStake(
 	db queryer,
 	ref models.StakeCredentialRef,
 ) (liveStakePrior, error) {
+	return scanLiveStakePrior(s.queryRowCached(
+		ctx, db, rewardLiveStakeUtxoStakeQuery, ref.Tag, ref.Key,
+	))
+}
+
+// priorLiveStakeOnce is priorLiveStake for the delete branch, which a
+// transaction can reach once per credential that never had a row: caching the
+// statement there would retain one more per-transaction statement for a path
+// that rarely runs.
+func (s *Store) priorLiveStakeOnce(
+	ctx context.Context,
+	db queryer,
+	ref models.StakeCredentialRef,
+) (liveStakePrior, error) {
+	return scanLiveStakePrior(db.QueryRowContext(
+		ctx, rewardLiveStakeUtxoStakeQuery, ref.Tag, ref.Key,
+	))
+}
+
+func scanLiveStakePrior(row *sql.Row) (liveStakePrior, error) {
 	var (
 		raw        sql.NullString
 		pool       []byte
-		reward     sql.NullString
+		version    sql.NullInt64
 		registered sql.NullBool
+		reward     sql.NullString
 	)
-	err := s.queryRowCached(
-		ctx, db, rewardLiveStakeUtxoStakeQuery, ref.Tag, ref.Key,
-	).Scan(&raw, &pool, &reward, &registered)
+	err := row.Scan(&raw, &pool, &version, &registered, &reward)
 	if errors.Is(err, sql.ErrNoRows) {
 		return liveStakePrior{}, nil
 	}
 	if err != nil {
 		return liveStakePrior{}, err
 	}
-	prior := liveStakePrior{exists: true, pool: pool}
+	prior := liveStakePrior{
+		exists:  true,
+		pool:    pool,
+		current: version.Valid && version.Int64 == int64(models.RewardStakeCalculationVersion),
+	}
 	var storedReward uint64
 	if reward.Valid && reward.String != "" {
 		storedReward, err = parseUint64(
@@ -320,7 +348,7 @@ func applyUtxoStakeDelta(
 // ledger's single apply loop is the whole of it.) The consequence of breaking
 // that property is worse here than on the full-scan path -- a lost update
 // there is recomputed from the utxo table on the next touch, while a lost
-// update here persists until RewardLiveStakeNeedsBackfill runs -- so a future
+// update here persists until the aggregate is rebuilt -- so a future
 // caller that writes this table off the apply loop must make the read and
 // write atomic rather than reuse this function as-is.
 //
@@ -397,7 +425,10 @@ func (s *Store) applyRewardLiveStakeAggregateWithPrior(
 	var account liveStakeAccount
 	err := s.queryRowCached(
 		ctx, db, rewardLiveStakeAccountQuery, ref.Tag, ref.Key,
-	).Scan(&account.reward, &account.pool, &account.active, &account.addedSlot)
+	).Scan(
+		&account.reward, &account.pool, &account.active, &account.addedSlot,
+		&account.drep, &account.drepType, &account.expiration,
+	)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("query reward live stake account: %w", err)
 	}
@@ -406,12 +437,32 @@ func (s *Store) applyRewardLiveStakeAggregateWithPrior(
 	if err != nil {
 		return err
 	}
+	// An account row is what puts a credential in a DRep's total, so a refresh
+	// of a credential without one reads nothing extra.
+	if account.exists && untrackedDRepPower(ctx) {
+		if prior == nil {
+			read, err := s.priorLiveStake(ctx, db, ref)
+			if err != nil {
+				return fmt.Errorf("read reward live stake row: %w", err)
+			}
+			prior = &read
+		}
+		if err := s.applyLiveStakeDRepPower(
+			ctx, db, ref, account, prior, utxoStake, keep,
+		); err != nil {
+			return err
+		}
+	}
 	if prior == nil {
-		read, err := s.priorLiveStake(ctx, db, ref)
+		read := s.priorLiveStake
+		if !keep {
+			read = s.priorLiveStakeOnce
+		}
+		stored, err := read(ctx, db, ref)
 		if err != nil {
 			return fmt.Errorf("read reward live stake row: %w", err)
 		}
-		prior = &read
+		prior = &stored
 	}
 	var next liveStakeShare
 	if keep {
@@ -419,7 +470,7 @@ func (s *Store) applyRewardLiveStakeAggregateWithPrior(
 	}
 	var deltas poolLiveStakeDeltas
 	if err := s.addShareChange(
-		ctx, db, ref, prior.share, next, &deltas,
+		ctx, db, ref, prior.share, next, expirationOf(account.expiration), &deltas,
 	); err != nil {
 		return err
 	}
@@ -458,6 +509,51 @@ WHERE credential_tag = ? AND staking_key = ?`,
 	return nil
 }
 
+// applyLiveStakeDRepPower applies to drep_voting_power the change a refresh of
+// ref's reward_live_stake row makes: from the stored row (prior) to a row
+// holding utxoStake, or to no row when keep is false. The account's reward is
+// unchanged by a refresh, so only the UTxO total and the row's presence move.
+func (s *Store) applyLiveStakeDRepPower(
+	ctx context.Context,
+	db queryer,
+	ref models.StakeCredentialRef,
+	account liveStakeAccount,
+	prior *liveStakePrior,
+	utxoStake uint64,
+	keep bool,
+) error {
+	collector := collectorOf(ctx)
+	key, ok := drepPowerKeyOf(
+		account.active, account.drepType, account.drep, account.expiration,
+	)
+	if !ok {
+		return nil
+	}
+	const limit = uint64(1) << 62
+	oldPresent := prior.exists && prior.current
+	if utxoStake > limit || prior.utxo > limit {
+		return fmt.Errorf("drep power amount out of range for %d:%x", ref.Tag, ref.Key)
+	}
+	var power, missing int64
+	if keep {
+		power += int64(utxoStake) //nolint:gosec // bounded above
+	} else {
+		missing++
+	}
+	if oldPresent {
+		power -= int64(prior.utxo) //nolint:gosec // bounded above
+	} else {
+		missing--
+	}
+	if collector != nil {
+		collector.batch.add(key, power, missing)
+		return nil
+	}
+	batch := drepPowerBatch{}
+	batch.add(key, power, missing)
+	return s.flushDRepPower(ctx, db, batch)
+}
+
 // liveStakeAccount is the account state a reward_live_stake row is derived
 // from; exists is false when the credential has no account row.
 type liveStakeAccount struct {
@@ -466,6 +562,10 @@ type liveStakeAccount struct {
 	pool      []byte
 	active    sql.NullBool
 	addedSlot sql.NullInt64
+	drep      []byte
+	drepType  sql.NullInt64
+	// expiration is the account's CIP-0163 expiration_epoch.
+	expiration sql.NullInt64
 }
 
 // liveStakeRowContent is the content of one credential's reward_live_stake
@@ -578,7 +678,8 @@ func rewardLiveStakeRowValues(
 const sumCredentialUtxoStakeQuery = `-- name: SumCredentialUtxoStake :one
 SELECT SUM(CAST(amount AS BIGINT))
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`
+WHERE credential_tag = ? AND staking_key = ?
+  AND ` + liveUtxo
 
 func (s *Store) sumCredentialUtxoStake(
 	ctx context.Context,
@@ -626,104 +727,7 @@ func (s *Store) RebuildRewardLiveStake(
 	slot uint64,
 	txn types.Txn,
 ) error {
-	return s.rebuildRewardLiveStake(slot, txn, false)
-}
-
-// RebuildRewardLiveStakeFromRunningTotals finalizes the aggregate using the
-// running UTxO totals maintained during Mithril ledger-state import. It is
-// valid only after that import has completed: historical API replay preserves
-// the snapshot's live UTxO set while filling in transaction history.
-func (s *Store) RebuildRewardLiveStakeFromRunningTotals(
-	slot uint64,
-	txn types.Txn,
-) error {
-	if s.liveUtxo != nil {
-		return errLiveUtxoStakeIncomplete
-	}
-	return s.rebuildRewardLiveStake(slot, txn, true)
-}
-
-// RebuildRewardLiveStakeFromRunningTotalsInBatches finalizes imported stake
-// state in separate metadata transactions. The caller supplies the transaction
-// runner so each range participates in Database's commit barrier. Account,
-// UTxO, and delegation rows must remain stable until the finalizer returns; a
-// failed pass is safe to retry because the ranges only rewrite derived rows.
-func (s *Store) RebuildRewardLiveStakeFromRunningTotalsInBatches(
-	slot uint64,
-	runTxn func(func(types.Txn) error) error,
-) error {
-	if runTxn == nil {
-		return errors.New("reward live stake batch transaction runner is nil")
-	}
-	if s.liveUtxo != nil {
-		return errLiveUtxoStakeIncomplete
-	}
-	return s.rebuildRewardLiveStakeInBatches(slot, runTxn, nil)
-}
-
-// verifyRewardLiveStakeRunningTotals enforces the running-total path's
-// precondition: the ledger-state importer must have recorded a utxo_stake for
-// every credential that still holds a live UTxO, because that path never
-// rescans the live UTxO set to derive one.
-//
-// This is one indexed semi-join over the distinct live-UTxO credentials
-// rather than a correlated EXISTS evaluated per credential inside the
-// finalizer's own SELECT. The per-credential form made the finalizer's cost
-// grow with the credential population twice over, and it is a large part of
-// why that SELECT could hold its write transaction -- and so the WAL snapshot
-// -- far longer than the work required.
-func (s *Store) verifyRewardLiveStakeRunningTotals(
-	ctx context.Context,
-	db queryer,
-) error {
-	row := db.QueryRowContext(ctx, `
-SELECT live.credential_tag, live.staking_key
-FROM (
-    SELECT DISTINCT credential_tag, staking_key
-    FROM utxo
-    WHERE deleted_slot = 0
-      AND staking_key IS NOT NULL
-      AND LENGTH(staking_key) > 0
-) live
-WHERE NOT EXISTS (
-    SELECT 1 FROM reward_live_stake
-    WHERE reward_live_stake.credential_tag = live.credential_tag
-      AND reward_live_stake.staking_key = live.staking_key
-      AND reward_live_stake.utxo_stake IS NOT NULL
-)
-LIMIT 1`)
-	var tag uint8
-	var key []byte
-	switch err := row.Scan(&tag, &key); {
-	case errors.Is(err, sql.ErrNoRows):
-		return nil
-	case err != nil:
-		return fmt.Errorf("verify reward live stake running totals: %w", err)
-	}
-	return fmt.Errorf(
-		"missing reward live stake running total for credential %d:%x",
-		tag,
-		key,
-	)
-}
-
-func (s *Store) refreshRewardLiveStakePlannerStats(
-	ctx context.Context,
-	db queryer,
-) error {
-	if s.dialect.Name() != "sqlite" {
-		return nil
-	}
-	// Historical replay grows these tables after the bulk-load ANALYZE. Refresh
-	// their estimates before the finalizer joins certificates to transactions.
-	for _, table := range []string{`"transaction"`, "applied_transaction"} {
-		if _, err := db.ExecContext(ctx, "ANALYZE "+table); err != nil {
-			return fmt.Errorf(
-				"analyze %s before reward live stake rebuild: %w", table, err,
-			)
-		}
-	}
-	return nil
+	return s.rebuildRewardLiveStake(slot, txn)
 }
 
 // rewardLiveStakeRebuildBatch is how many stake keys one pass of the rebuild
@@ -746,22 +750,6 @@ func (s *Store) rewardLiveStakeBatch() int {
 
 // rewardLiveStakeProgressInterval throttles the rebuild's Info progress log.
 const rewardLiveStakeProgressInterval = 10 * time.Second
-
-const deleteOrphanRewardLiveStakeRowsQuery = `
-DELETE FROM reward_live_stake
-WHERE NOT EXISTS (
-    SELECT 1 FROM account
-    WHERE account.credential_tag = reward_live_stake.credential_tag
-      AND account.staking_key = reward_live_stake.staking_key
-)
-AND NOT EXISTS (
-    SELECT 1 FROM utxo
-    WHERE utxo.deleted_slot = 0
-      AND utxo.staking_key IS NOT NULL
-      AND LENGTH(utxo.staking_key) > 0
-      AND utxo.credential_tag = reward_live_stake.credential_tag
-      AND utxo.staking_key = reward_live_stake.staking_key
-)`
 
 type stakeKeyBound struct {
 	tag uint8
@@ -797,7 +785,7 @@ func (r stakeKeyRange) predicate(tagColumn, keyColumn string) (string, []any) {
 	return strings.Join(clauses, " AND "), args
 }
 
-const liveUtxoStakeKeyFilter = `deleted_slot = 0
+const liveUtxoStakeKeyFilter = liveUtxo + `
       AND staking_key IS NOT NULL
       AND LENGTH(staking_key) > 0`
 
@@ -884,7 +872,6 @@ LIMIT 1 OFFSET ?`, args...).Scan(&end.tag, &end.key)
 // deregistered long ago grows with the chain's age, and driving the ranked
 // input from the accounts means that history is never read.
 func rewardLiveStakeCredentialQuery(
-	fromRunningTotals bool,
 	keys stakeKeyRange,
 ) (string, []any) {
 	var args []any
@@ -919,15 +906,6 @@ func rewardLiveStakeCredentialQuery(
 		inRange("credential_tag", "staking_key"),
 		inRange("credential_tag", "staking_key"),
 	)
-	utxoStakeSelect := "NULL"
-	runningTotalJoin := ""
-	if fromRunningTotals {
-		utxoStakeSelect = "reward_live_stake.utxo_stake"
-		runningTotalJoin = `
-LEFT JOIN reward_live_stake
-  ON reward_live_stake.credential_tag = creds.credential_tag
- AND reward_live_stake.staking_key = creds.staking_key`
-	}
 	return `
 WITH latest_delegation AS (
     SELECT credential_tag, staking_key, pool_key_hash, added_slot,
@@ -948,8 +926,7 @@ SELECT creds.credential_tag, creds.staking_key,
        account.reward, account.active, account.added_slot,
        latest_delegation.added_slot,
        latest_delegation.block_index,
-       latest_delegation.cert_index,
-       ` + utxoStakeSelect + `
+       latest_delegation.cert_index
 FROM (` + creds + `) creds
 LEFT JOIN account
   ON account.credential_tag = creds.credential_tag
@@ -957,7 +934,7 @@ LEFT JOIN account
 LEFT JOIN latest_delegation
   ON latest_delegation.credential_tag = account.credential_tag
  AND latest_delegation.staking_key = account.staking_key
- AND latest_delegation.pool_key_hash = account.pool` + runningTotalJoin, args
+ AND latest_delegation.pool_key_hash = account.pool`, args
 }
 
 // sqliteRewardLiveStakeAccountFirstQuery keeps SQLite's loop order on the
@@ -1000,7 +977,6 @@ func sqliteRewardLiveStakeAccountFirstQuery(query string) (string, error) {
 func (s *Store) rebuildRewardLiveStake(
 	slot uint64,
 	txn types.Txn,
-	fromRunningTotals bool,
 ) error {
 	slotValue, err := checkedInt64(slot)
 	if err != nil {
@@ -1009,223 +985,70 @@ func (s *Store) rebuildRewardLiveStake(
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			rebuildStart := time.Now()
-			if fromRunningTotals {
-				if err := s.refreshRewardLiveStakePlannerStats(ctx, db); err != nil {
-					return err
-				}
-			}
-			if !fromRunningTotals {
-				if _, err := db.ExecContext(
-					ctx,
-					"DELETE FROM reward_live_stake",
-				); err != nil {
-					return fmt.Errorf("clear reward live stake: %w", err)
-				}
-			} else {
-				// A fresh Mithril import normally starts with an empty aggregate, but
-				// clearing orphan rows keeps the fast path correct if a prior run left
-				// aggregate state behind while its sync marker was lost.
-				if _, err := db.ExecContext(
-					ctx,
-					deleteOrphanRewardLiveStakeRowsQuery,
-				); err != nil {
-					return fmt.Errorf("clear orphan reward live stake: %w", err)
-				}
-				if err := s.verifyRewardLiveStakeRunningTotals(
-					ctx,
-					db,
-				); err != nil {
-					return err
-				}
-			}
-			// The clear above removed rows; each key range below then moves
-			// its pools' sums from the rows it replaces to the rows it writes.
-			if err := s.rebuildPoolLiveStake(ctx, db); err != nil {
+			if err := s.rebuildRewardLiveStakeRows(
+				ctx, db, slotValue,
+			); err != nil {
 				return err
 			}
-			total, err := countRewardLiveStakeKeys(ctx, db)
-			if err != nil {
+			if err := invalidateRewardStakeCapture(ctx, db); err != nil {
 				return err
 			}
-			s.logger.Info(
-				"reward live stake rebuild: started",
-				"stake_keys", total,
-				"from_running_totals", fromRunningTotals,
-			)
-			upserter := s.newRewardLiveStakeUpserter(db)
-			defer upserter.Close()
-			var processed int64
-			lastProgress := time.Now()
-			var lo *stakeKeyBound
-			for {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				hi, err := nextRewardLiveStakeBatchEnd(
-					ctx, db, lo, s.rewardLiveStakeBatch(),
-				)
-				if err != nil {
-					return err
-				}
-				rows, err := s.rebuildRewardLiveStakeRange(
-					ctx,
-					db,
-					upserter,
-					stakeKeyRange{lo: lo, hi: hi},
-					fromRunningTotals,
-					slotValue,
-				)
-				if err != nil {
-					return err
-				}
-				processed += int64(rows)
-				if hi == nil {
-					break
-				}
-				lo = hi
-				if time.Since(lastProgress) >= rewardLiveStakeProgressInterval {
-					lastProgress = time.Now()
-					elapsed := time.Since(rebuildStart)
-					remaining := time.Duration(0)
-					if processed > 0 && total > processed {
-						remaining = time.Duration(
-							float64(elapsed) *
-								float64(total-processed) / float64(processed),
-						)
-					}
-					s.logger.Info(
-						"reward live stake rebuild: progress",
-						"stake_keys_done", processed,
-						"stake_keys", total,
-						"elapsed", elapsed.Round(time.Second).String(),
-						"eta", remaining.Round(time.Second).String(),
-					)
-				}
-			}
-			if s.liveUtxo != nil && !fromRunningTotals {
-				n, err := s.rebuildLiveUtxoOnlyStake(
-					ctx,
-					db,
-					upserter,
-					slotValue,
-				)
-				if err != nil {
-					return err
-				}
-				processed += int64(n)
-			}
-			s.logger.Info(
-				"reward live stake rebuild: complete",
-				"rows", processed,
-				"duration", time.Since(rebuildStart).String(),
-			)
-			return nil
+			return s.drepPower().rebuildDRepPower(ctx, db)
 		},
 	)
 }
 
-func (s *Store) rebuildRewardLiveStakeInBatches(
-	slot uint64,
-	runTxn func(func(types.Txn) error) error,
-	afterBatch func(int64) error,
+func (s *Store) rebuildRewardLiveStakeRows(
+	ctx context.Context,
+	db queryer,
+	slotValue int64,
 ) error {
-	slotValue, err := checkedInt64(slot)
-	if err != nil {
-		return err
-	}
-	if err := s.ensureReady(); err != nil {
-		return err
-	}
-	ctx := context.Background()
 	rebuildStart := time.Now()
-	runWriteTxn := func(fn func(queryer, context.Context) error) error {
-		return runTxn(func(txn types.Txn) error {
-			return s.withWriteTransaction(txn, fn)
-		})
+	if _, err := db.ExecContext(
+		ctx,
+		"DELETE FROM reward_live_stake",
+	); err != nil {
+		return fmt.Errorf("clear reward live stake: %w", err)
 	}
-
-	if err := runWriteTxn(func(db queryer, ctx context.Context) error {
-		// The batch path runs after snapshot import and historical replay, before
-		// live block processing resumes. Keep validation and cleanup atomic.
-		if _, err := db.ExecContext(
-			ctx,
-			deleteOrphanRewardLiveStakeRowsQuery,
-		); err != nil {
-			return fmt.Errorf("clear orphan reward live stake: %w", err)
-		}
-		if err := s.verifyRewardLiveStakeRunningTotals(ctx, db); err != nil {
-			return err
-		}
-		if err := s.refreshRewardLiveStakePlannerStats(ctx, db); err != nil {
-			return err
-		}
-		// Each batch below commits its key range's rows and their pools'
-		// sums together, so the sums start from the rows left here.
-		return s.rebuildPoolLiveStake(ctx, db)
-	}); err != nil {
+	// The clear above removed rows; each key range below then moves its
+	// pools' sums from the rows it replaces to the rows it writes.
+	if err := s.rebuildPoolLiveStake(ctx, db); err != nil {
 		return err
 	}
-
-	readDB := s.instrumentedQueryer(s.readDB)
-	total, err := countRewardLiveStakeKeys(ctx, readDB)
+	total, err := countRewardLiveStakeKeys(ctx, db)
 	if err != nil {
 		return err
 	}
 	s.logger.Info(
 		"reward live stake rebuild: started",
 		"stake_keys", total,
-		"from_running_totals", true,
 	)
-	lastProgress := time.Now()
+	upserter := s.newRewardLiveStakeUpserter(db)
+	defer upserter.Close()
 	var processed int64
+	lastProgress := time.Now()
 	var lo *stakeKeyBound
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		hi, err := nextRewardLiveStakeBatchEnd(
-			ctx,
-			readDB,
-			lo,
-			s.rewardLiveStakeBatch(),
+			ctx, db, lo, s.rewardLiveStakeBatch(),
 		)
 		if err != nil {
 			return err
 		}
-		var rows int
-		err = runWriteTxn(func(db queryer, ctx context.Context) error {
-			// A pooled connection may still cache statistics from before replay.
-			if s.dialect.Name() == "sqlite" {
-				if _, err := db.ExecContext(ctx, "ANALYZE sqlite_schema"); err != nil {
-					return fmt.Errorf(
-						"reload reward live stake planner stats: %w",
-						err,
-					)
-				}
-			}
-			upserter := s.newRewardLiveStakeUpserter(db)
-			defer upserter.Close()
-			var err error
-			rows, err = s.rebuildRewardLiveStakeRange(
-				ctx,
-				db,
-				upserter,
-				stakeKeyRange{lo: lo, hi: hi},
-				true,
-				slotValue,
-			)
-			return err
-		})
+		rows, err := s.rebuildRewardLiveStakeRange(
+			ctx,
+			db,
+			upserter,
+			stakeKeyRange{lo: lo, hi: hi},
+			slotValue,
+		)
 		if err != nil {
 			return err
 		}
 		processed += int64(rows)
-		if afterBatch != nil {
-			if err := afterBatch(processed); err != nil {
-				return err
-			}
-		}
 		if hi == nil {
 			break
 		}
@@ -1236,13 +1059,8 @@ func (s *Store) rebuildRewardLiveStakeInBatches(
 			remaining := time.Duration(0)
 			if processed > 0 && total > processed {
 				remaining = time.Duration(
-					float64(
-						elapsed,
-					) * float64(
-						total-processed,
-					) / float64(
-						processed,
-					),
+					float64(elapsed) *
+						float64(total-processed) / float64(processed),
 				)
 			}
 			s.logger.Info(
@@ -1253,6 +1071,18 @@ func (s *Store) rebuildRewardLiveStakeInBatches(
 				"eta", remaining.Round(time.Second).String(),
 			)
 		}
+	}
+	if s.liveUtxo != nil {
+		n, err := s.rebuildLiveUtxoOnlyStake(
+			ctx,
+			db,
+			upserter,
+			slotValue,
+		)
+		if err != nil {
+			return err
+		}
+		processed += int64(n)
 	}
 	s.logger.Info(
 		"reward live stake rebuild: complete",
@@ -1271,7 +1101,6 @@ type rewardLiveStakeCredential struct {
 	delegationSlot  sql.NullInt64
 	delegationBlock sql.NullInt64
 	delegationCert  sql.NullInt64
-	utxoStake       sql.NullString
 }
 
 // rebuildRewardLiveStakeRange rebuilds the aggregate rows for one key range
@@ -1281,18 +1110,17 @@ func (s *Store) rebuildRewardLiveStakeRange(
 	db queryer,
 	upserter *rewardLiveStakeUpserter,
 	keys stakeKeyRange,
-	fromRunningTotals bool,
 	slotValue int64,
 ) (int, error) {
 	var utxoStakes map[string]uint64
 	var err error
-	if !fromRunningTotals && s.liveUtxo == nil {
+	if s.liveUtxo == nil {
 		utxoStakes, err = sumRewardLiveStakeUtxos(ctx, db, keys)
 		if err != nil {
 			return 0, err
 		}
 	}
-	query, args := rewardLiveStakeCredentialQuery(fromRunningTotals, keys)
+	query, args := rewardLiveStakeCredentialQuery(keys)
 	if s.dialect.Name() == "sqlite" {
 		query, err = sqliteRewardLiveStakeAccountFirstQuery(query)
 		if err != nil {
@@ -1318,7 +1146,6 @@ func (s *Store) rebuildRewardLiveStakeRange(
 			&credential.reward, &credential.active, &credential.addedSlot,
 			&credential.delegationSlot, &credential.delegationBlock,
 			&credential.delegationCert,
-			&credential.utxoStake,
 		); err != nil {
 			_ = rows.Close()
 			return 0, fmt.Errorf("scan reward live stake credential: %w", err)
@@ -1332,7 +1159,7 @@ func (s *Store) rebuildRewardLiveStakeRange(
 	if err := rows.Close(); err != nil {
 		return 0, fmt.Errorf("close reward live stake credentials: %w", err)
 	}
-	if !fromRunningTotals && s.liveUtxo != nil {
+	if s.liveUtxo != nil {
 		// With no utxo rows the key source holds only accounts; credentials
 		// with stake but no account follow in rebuildLiveUtxoOnlyStake.
 		utxoStakes = make(map[string]uint64, len(credentials))
@@ -1346,11 +1173,7 @@ func (s *Store) rebuildRewardLiveStakeRange(
 			utxoStakes[rewardLiveStakeKey(c.tag, c.key)] = n
 		}
 	}
-	values, err := rewardLiveStakeRows(
-		credentials,
-		utxoStakes,
-		fromRunningTotals,
-	)
+	values, err := rewardLiveStakeRows(credentials, utxoStakes)
 	if err != nil {
 		return 0, err
 	}
@@ -1378,12 +1201,10 @@ func (s *Store) rebuildRewardLiveStakeRange(
 }
 
 // rewardLiveStakeRows builds the aggregate rows for credentials, taking each
-// one's UTxO stake from utxoStakes or, fromRunningTotals, from its row's
-// running total.
+// one's UTxO stake from utxoStakes.
 func rewardLiveStakeRows(
 	credentials []rewardLiveStakeCredential,
 	utxoStakes map[string]uint64,
-	fromRunningTotals bool,
 ) ([]rewardLiveStakeRow, error) {
 	var err error
 	values := make([]rewardLiveStakeRow, 0, len(credentials))
@@ -1392,15 +1213,6 @@ func rewardLiveStakeRows(
 		key := credential.key
 		pool := credential.pool
 		utxoStake := utxoStakes[rewardLiveStakeKey(tag, key)]
-		if fromRunningTotals && credential.utxoStake.Valid {
-			utxoStake, err = parseUint64(
-				"reward live stake running UTxO total",
-				credential.utxoStake.String,
-			)
-			if err != nil {
-				return nil, err
-			}
-		}
 		rewardStake := uint64(0)
 		if credential.reward.Valid && credential.reward.String != "" {
 			rewardStake, err = parseUint64(
@@ -1488,7 +1300,7 @@ SELECT EXISTS (
 				missing = append(missing, c)
 			}
 		}
-		values, err := rewardLiveStakeRows(missing, stakes, false)
+		values, err := rewardLiveStakeRows(missing, stakes)
 		if err != nil {
 			return err
 		}
@@ -1807,160 +1619,6 @@ func (s *Store) HealRewardLiveStake(
 		},
 	)
 	return healed, err
-}
-
-func (s *Store) RewardLiveStakeNeedsBackfill(
-	txn types.Txn,
-) (bool, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return false, fmt.Errorf(
-			"reward live stake needs backfill: resolve db: %w",
-			err,
-		)
-	}
-	if s.liveUtxo != nil {
-		return s.liveRewardLiveStakeNeedsBackfill(ctx, db)
-	}
-	type credentialKey struct {
-		tag uint8
-		key string
-	}
-	utxoStakes := make(map[credentialKey]uint64)
-	utxoRows, err := db.QueryContext(
-		ctx,
-		`SELECT credential_tag, staking_key, amount FROM utxo WHERE deleted_slot = 0 AND staking_key IS NOT NULL AND LENGTH(staking_key) > 0`,
-	)
-	if err != nil {
-		return false, fmt.Errorf("load reward live stake UTxOs: %w", err)
-	}
-	for utxoRows.Next() {
-		var tag uint8
-		var key []byte
-		var raw sql.NullString
-		if err := utxoRows.Scan(&tag, &key, &raw); err != nil {
-			utxoRows.Close()
-			return false, err
-		}
-		if !raw.Valid || raw.String == "" {
-			continue
-		}
-		value, err := parseUint64("reward live stake UTxO amount", raw.String)
-		if err != nil {
-			utxoRows.Close()
-			return false, err
-		}
-		ref := credentialKey{tag: tag, key: string(key)}
-		if ^uint64(0)-utxoStakes[ref] < value {
-			utxoRows.Close()
-			return false, errors.New("reward live stake UTxO overflow")
-		}
-		utxoStakes[ref] += value
-	}
-	if err := utxoRows.Err(); err != nil {
-		utxoRows.Close()
-		return false, err
-	}
-	if err := utxoRows.Close(); err != nil {
-		return false, err
-	}
-	rows, err := db.QueryContext(ctx, `
-SELECT canonical.credential_tag, canonical.staking_key,
-       account.reward, account.active, account.pool,
-       reward_live_stake.id, reward_live_stake.calculation_version,
-       reward_live_stake.utxo_stake, reward_live_stake.reward_stake,
-       reward_live_stake.total_stake, reward_live_stake.registered,
-       reward_live_stake.pool_key_hash
-FROM (
-  SELECT credential_tag, staking_key FROM account WHERE LENGTH(staking_key) > 0
-  UNION SELECT credential_tag, staking_key FROM utxo
-    WHERE deleted_slot = 0 AND staking_key IS NOT NULL AND LENGTH(staking_key) > 0
-) canonical
-LEFT JOIN account ON account.credential_tag = canonical.credential_tag
- AND account.staking_key = canonical.staking_key
-LEFT JOIN reward_live_stake ON reward_live_stake.credential_tag = canonical.credential_tag
- AND reward_live_stake.staking_key = canonical.staking_key`)
-	if err != nil {
-		return false, fmt.Errorf("load reward live stake consistency: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var tag uint8
-		var key, pool, storedPool []byte
-		var reward, storedUtxo, storedReward, storedTotal sql.NullString
-		var active, registered sql.NullBool
-		var id, version sql.NullInt64
-		if err := rows.Scan(&tag, &key, &reward, &active, &pool, &id, &version, &storedUtxo, &storedReward, &storedTotal, &registered, &storedPool); err != nil {
-			return false, err
-		}
-		ref := credentialKey{tag: tag, key: string(key)}
-		utxoStake := utxoStakes[ref]
-		rewardStake := uint64(0)
-		if reward.Valid && reward.String != "" {
-			rewardStake, err = parseUint64(
-				"reward live stake reward",
-				reward.String,
-			)
-			if err != nil {
-				return false, err
-			}
-		}
-		if ^uint64(0)-utxoStake < rewardStake {
-			return false, errors.New("reward live stake overflow")
-		}
-		total := utxoStake + rewardStake
-		if !id.Valid || !version.Valid ||
-			uint64(
-				version.Int64,
-			) != uint64(
-				models.RewardStakeCalculationVersion,
-			) ||
-			!storedUtxo.Valid ||
-			!storedReward.Valid ||
-			!storedTotal.Valid {
-			return true, nil
-		}
-		storedUtxoValue, err := parseUint64(
-			"stored UTxO stake",
-			storedUtxo.String,
-		)
-		if err != nil {
-			return false, err
-		}
-		storedRewardValue, err := parseUint64(
-			"stored reward stake",
-			storedReward.String,
-		)
-		if err != nil {
-			return false, err
-		}
-		storedTotalValue, err := parseUint64(
-			"stored total stake",
-			storedTotal.String,
-		)
-		if err != nil {
-			return false, err
-		}
-		if storedUtxoValue != utxoStake || storedRewardValue != rewardStake ||
-			storedTotalValue != total ||
-			registered.Bool != active.Bool {
-			return true, nil
-		}
-		if active.Bool && len(pool) > 0 && string(pool) != string(storedPool) {
-			return true, nil
-		}
-		if (!active.Bool || len(pool) == 0) && len(storedPool) > 0 {
-			return true, nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	var orphan bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM reward_live_stake r WHERE NOT EXISTS (SELECT 1 FROM account a WHERE a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key) AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.credential_tag = r.credential_tag AND u.staking_key = r.staking_key AND u.deleted_slot = 0))`).Scan(&orphan); err != nil {
-		return false, err
-	}
-	return orphan, nil
 }
 
 func (s *Store) GetPostSnapshotRewardCredits(
@@ -2312,33 +1970,6 @@ WHERE pool_key_hash IS NOT NULL AND LENGTH(pool_key_hash) > 0`)
 var errLiveUtxoStakeIncomplete = errors.New(
 	"reward_live_stake is incomplete and there are no utxo rows to fall back to",
 )
-
-// liveRewardLiveStakeNeedsBackfill is RewardLiveStakeNeedsBackfill for a store
-// that keeps no utxo rows. reward_live_stake is then maintained only
-// transactionally, from the live UTxO set, so it needs a rebuild only when a
-// row predates the current calculation or an active account has none; the
-// UTxO side cannot be cross-checked against rows that do not exist.
-func (s *Store) liveRewardLiveStakeNeedsBackfill(
-	ctx context.Context,
-	db queryer,
-) (bool, error) {
-	var stale bool
-	if err := db.QueryRowContext(ctx, `
-SELECT EXISTS (
-  SELECT 1 FROM reward_live_stake WHERE calculation_version <> ?
-) OR EXISTS (
-  SELECT 1 FROM account a
-  WHERE a.active = TRUE AND LENGTH(a.staking_key) > 0
-    AND NOT EXISTS (
-      SELECT 1 FROM reward_live_stake r
-      WHERE r.credential_tag = a.credential_tag
-        AND r.staking_key = a.staking_key
-    )
-)`, models.RewardStakeCalculationVersion).Scan(&stale); err != nil {
-		return false, fmt.Errorf("check live reward stake: %w", err)
-	}
-	return stale, nil
-}
 
 // errLiveUtxoAsOf reports a stake read as of a slot the ledger has moved
 // past, in a store that keeps no utxo rows to read history from.

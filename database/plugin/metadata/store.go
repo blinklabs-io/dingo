@@ -815,14 +815,14 @@ type UtxoStore interface {
 	GetUtxosAddedAfterSlot(uint64, types.Txn) ([]models.Utxo, error)
 
 	// GetLiveUtxosBySlot returns the references ({TxId, OutputIdx}) of all
-	// live UTxOs (deleted_slot = 0) created at the given slot. Used by the
+	// live (unspent) UTxOs created at the given slot. Used by the
 	// pruner to materialize block-referenced UTxO bytes before deleting the
 	// source block.
 	GetLiveUtxosBySlot(uint64, types.Txn) ([]models.UtxoId, error)
 
 	// GetUtxosBySlot returns the references ({TxId, OutputIdx}) of every
-	// UTxO created at the given slot, including rows soft-marked as spent
-	// (deleted_slot != 0). Used by the pruner in API storage mode to
+	// UTxO created at the given slot, including rows with a spend
+	// row. Used by the pruner in API storage mode to
 	// materialize CBOR bytes for retained spent UTxOs before tombstoning
 	// the source block, since API mode keeps spent rows past the stability
 	// window for historical transaction queries.
@@ -1492,6 +1492,10 @@ type EpochStore interface {
 
 	// GetEpochs retrieves all epochs.
 	GetEpochs(types.Txn) ([]models.Epoch, error)
+
+	// GetLatestEpoch retrieves the epoch with the greatest ID without reading
+	// the others. Returns nil if no epoch is stored.
+	GetLatestEpoch(types.Txn) (*models.Epoch, error)
 
 	// GetEpochBySlot retrieves the epoch containing the given slot.
 	// Returns nil if no matching epoch exists.
@@ -2595,15 +2599,8 @@ type MetadataStore interface {
 	GetDelegatedPoolKeyHashes(types.Txn) ([][]byte, error)
 
 	// RebuildRewardLiveStake rebuilds the live reward stake aggregate from
-	// canonical account and live UTxO metadata. Node startup uses it as an
-	// upgrade/repair backstop when RewardLiveStakeNeedsBackfill reports gaps.
+	// canonical account and live UTxO metadata.
 	RebuildRewardLiveStake(uint64, types.Txn) error
-
-	// RewardLiveStakeNeedsBackfill reports whether the reward_live_stake
-	// aggregate needs a RebuildRewardLiveStake pass. It compares calculation
-	// versions, credentials, stake values, registration, and delegation state
-	// with canonical account and live-UTxO metadata.
-	RewardLiveStakeNeedsBackfill(types.Txn) (bool, error)
 
 	// HealRewardLiveStake refreshes the reward_live_stake rows that disagree
 	// with their accounts (missing, without UTxO stake, or registered to
@@ -2799,13 +2796,6 @@ type MetadataStore interface {
 	// the sqlstore implementation for why the import baseline is left alone.
 	ClearDelegationsToRetiredPool([]byte, uint64, types.Txn) error
 
-	// RestoreImportedAccountStates sets active, pool and DRep delegation back
-	// to each account's import baseline recorded at or after the given slot,
-	// leaving reward untouched, and returns the number of rows changed.
-	// Historical API backfill calls it at the Mithril anchor, because replay
-	// runs certificates but not POOLREAP or the PV10 HARDFORK rule.
-	RestoreImportedAccountStates(uint64, types.Txn) (int, error)
-
 	// DeactivateAccounts records the imported snapshot's inactive state for the
 	// given accounts at the supplied slot. Used by Mithril v2 catch-up
 	// reconciliation; credentials that match no row are ignored.
@@ -2898,6 +2888,14 @@ type MetadataStore interface {
 	AssetHeld(
 		lcommon.Blake2b224,
 		[]byte, // assetName
+		types.Txn,
+	) (bool, error)
+
+	// PolicyHeld reports whether any retained holding of any asset under the
+	// policy exists, live or spent and not yet pruned. It is AssetHeld for a
+	// whole policy.
+	PolicyHeld(
+		[]byte, // policyID
 		types.Txn,
 	) (bool, error)
 
@@ -3495,11 +3493,6 @@ type MetadataStore interface {
 	// Pseudo-DRep delegations are preserved. Returns the cleared account count.
 	ClearDanglingDRepDelegations(atSlot uint64, txn types.Txn) (int, error)
 
-	// ReconcileImportedDRepDelegations rejects dangling forward targets for
-	// authoritative baselines at exactly atSlot, then performs the PV10
-	// dangling-target cleanup and reverse-index reconciliation atomically.
-	ReconcileImportedDRepDelegations(atSlot uint64, txn types.Txn) error
-
 	// DeletePParamsAfterSlot removes protocol parameter records added after
 	// the given slot.
 	DeletePParamsAfterSlot(uint64, types.Txn) error
@@ -3662,11 +3655,19 @@ type UtxoSpendStateReader interface {
 	GetUtxoSpendState([]byte, uint32, types.Txn) (*models.UtxoSpendState, error)
 }
 
-// BackfillInputPrefetcher optionally warms metadata pages for the consumed
-// inputs of upcoming historical blocks. The operation is advisory only: it
-// must not mutate state or change the result of the ordered backfill writer.
-type BackfillInputPrefetcher interface {
-	PrefetchBackfillInputs(context.Context, []models.UtxoId) error
+// BatchIdentityResolver optionally resolves, ahead of a batch's
+// transactions, the identity rows of the transactions and blocks it will
+// apply, so the batch writes them with a few multi-row statements instead of
+// one per row. The resolution lasts until the accumulator's SQL transaction
+// ends or rolls back; a transaction or block it did not cover is resolved as
+// it is applied.
+type BatchIdentityResolver interface {
+	ResolveBatchIdentities(
+		accumulator types.MetadataBatchAccumulator,
+		txn types.Txn,
+		transactionHashes [][]byte,
+		blockHashes [][]byte,
+	) error
 }
 
 // LeiosClosureUtxoOverlay optionally batches plain certified-closure UTxO
@@ -3732,4 +3733,71 @@ type RewardSeedFailureSlotReader interface {
 		snapshotType string,
 		txn types.Txn,
 	) (string, uint64, error)
+}
+
+// RewardStakeInputSetStore is an optional capability of a metadata store: it
+// stores the stake inputs of an epoch as the change from the preceding epoch.
+type RewardStakeInputSetStore interface {
+	// SaveRewardStakeInputSet replaces the complete stake input set of epoch
+	// with inputs. Readers return exactly the rows SaveRewardStakeInputs
+	// would have stored.
+	SaveRewardStakeInputSet(
+		epoch uint64,
+		inputs []*models.RewardStakeInput,
+		txn types.Txn,
+	) error
+}
+
+// RewardStakeCaptureStore is an optional capability of a metadata store: it
+// keeps the per-pool live stake and the credentials changed since the last
+// epoch-boundary capture, so the capture reads the changes rather than every
+// credential.
+type RewardStakeCaptureStore interface {
+	// BeginRewardStakeCapture starts the capture of epoch under the CIP-0163
+	// gate expiryEpoch (zero for off) and empties the dirty set. It returns
+	// nil when the capture must read every credential.
+	BeginRewardStakeCapture(
+		epoch uint64,
+		expiryEpoch uint64,
+		txn types.Txn,
+	) (*models.RewardStakeCaptureBase, error)
+	// GetLiveStakeInputsForCredentials returns the live stake input of each
+	// of refs that is registered and delegated and that the CIP-0163 gate
+	// expiryEpoch (zero for off) counts.
+	GetLiveStakeInputsForCredentials(
+		refs []models.StakeCredentialRef,
+		expiryEpoch uint64,
+		txn types.Txn,
+	) ([]*models.RewardStakeInput, error)
+	// GetLivePoolDelegators returns the registered credentials whose live row
+	// names one of pools.
+	GetLivePoolDelegators(
+		pools [][]byte,
+		txn types.Txn,
+	) ([]models.StakeCredentialRef, error)
+	// GetOpenRewardStakeInputs returns the stored stake inputs of refs in the
+	// latest stored set.
+	GetOpenRewardStakeInputs(
+		refs []models.StakeCredentialRef,
+		txn types.Txn,
+	) ([]*models.RewardStakeInput, error)
+	// SaveRewardStakeInputDelta stores the stake input set of epoch as the
+	// latest stored set changed at candidates.
+	SaveRewardStakeInputDelta(
+		epoch uint64,
+		capturedSlot uint64,
+		boundarySlot uint64,
+		inputs []*models.RewardStakeInput,
+		candidates []models.StakeCredentialRef,
+		excludedPools [][]byte,
+		txn types.Txn,
+	) error
+	// FinalizeRewardStakeCapture marks the stored set of epoch as the base of
+	// the next capture when valid.
+	FinalizeRewardStakeCapture(
+		epoch uint64,
+		valid bool,
+		sticky []models.StakeCredentialRef,
+		txn types.Txn,
+	) error
 }

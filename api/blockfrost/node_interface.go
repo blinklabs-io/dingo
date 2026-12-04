@@ -17,6 +17,8 @@ package blockfrost
 import (
 	"context"
 	"encoding/json"
+
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // BlockfrostNode is the interface that the Blockfrost API
@@ -342,8 +344,15 @@ type BlockfrostNode interface {
 	TransactionSubmit(ctx context.Context, txCbor []byte) (string, error)
 
 	// TransactionEvaluate evaluates script execution units for raw transaction
-	// CBOR without submitting the transaction.
-	TransactionEvaluate(context.Context, []byte) (TransactionEvaluationResponse, error)
+	// CBOR without submitting the transaction. Inputs found in the
+	// additional UTxOs resolve to them before the ledger's UTxO set. Shelley
+	// through Mary transactions return an *IncompatibleEraError, and Byron
+	// transactions return ErrInvalidTransaction.
+	TransactionEvaluate(
+		ctx context.Context,
+		txCbor []byte,
+		additional []lcommon.Utxo,
+	) (TransactionEvaluationResponse, error)
 
 	// TransactionCBOR returns raw signed transaction CBOR bytes.
 	TransactionCBOR(ctx context.Context, hash []byte) ([]byte, error)
@@ -533,6 +542,10 @@ type BlockInfo struct {
 	// NextBlock is the hash of the block that builds on this one, or nil when
 	// this block is the chain tip.
 	NextBlock *string
+	// IsGenesis marks the pseudo-block db-sync records for the genesis
+	// distribution. It has no height, slot, epoch or predecessor, so those
+	// fields are reported as null.
+	IsGenesis bool
 }
 
 // EpochInfo holds epoch data needed by the API.
@@ -563,9 +576,12 @@ type PoolHistoryInfo struct {
 	// ActiveSize is the pool's share of the network's active stake.
 	ActiveSize      float64
 	DelegatorsCount uint64
-	// Rewards is the lovelace distributed to the pool's delegators.
+	// Rewards is the lovelace the pool's leader and members earned, before
+	// it is split between them.
 	Rewards string
-	// Fees is the lovelace the pool operator earned.
+	// Fees is the operator's cut of Rewards: the fixed cost plus the margin
+	// of the remainder, never more than Rewards. When Rewards does not exceed
+	// the fixed cost, Fees equals Rewards.
 	Fees string
 }
 
@@ -610,32 +626,43 @@ type EpochPoolStakeInfo struct {
 // ProtocolParamsInfo holds protocol parameter data needed
 // by the API.
 type ProtocolParamsInfo struct {
-	Epoch               uint64
-	MinFeeA             int
-	MinFeeB             int
-	MaxBlockSize        int
-	MaxTxSize           int
-	MaxBlockHeaderSize  int
-	KeyDeposit          string
-	PoolDeposit         string
-	EMax                int
-	NOpt                int
-	A0                  float64
-	Rho                 float64
-	Tau                 float64
-	ProtocolMajorVer    int
-	ProtocolMinorVer    int
-	MinPoolCost         string
-	CoinsPerUtxoSize    string
-	PriceMem            float64
-	PriceStep           float64
-	MaxTxExMem          string
-	MaxTxExSteps        string
-	MaxBlockExMem       string
-	MaxBlockExSteps     string
-	MaxValSize          string
-	CollateralPercent   int
-	MaxCollateralInputs int
+	Epoch              uint64
+	MinFeeA            int
+	MinFeeB            int
+	MaxBlockSize       int
+	MaxTxSize          int
+	MaxBlockHeaderSize int
+	KeyDeposit         string
+	PoolDeposit        string
+	EMax               int
+	NOpt               int
+	A0                 float64
+	Rho                float64
+	Tau                float64
+	ProtocolMajorVer   int
+	ProtocolMinorVer   int
+	MinPoolCost        string
+	// MinUtxo is minUTxOValue through Mary and the coins-per-UTxO value from
+	// Alonzo on, matching Blockfrost's min_utxo.
+	MinUtxo               string
+	DecentralisationParam float64
+	// ExtraEntropy is the extraEntropy nonce as hex, nil when it is neutral
+	// or the era has no such parameter.
+	ExtraEntropy *string
+	// Nonce is the epoch nonce as hex, empty when the node holds none.
+	Nonce string
+	// Alonzo-era execution, size and collateral parameters. These are nil
+	// for pre-Alonzo eras where they do not exist.
+	CoinsPerUtxoSize    *string
+	PriceMem            *float64
+	PriceStep           *float64
+	MaxTxExMem          *string
+	MaxTxExSteps        *string
+	MaxBlockExMem       *string
+	MaxBlockExSteps     *string
+	MaxValSize          *string
+	CollateralPercent   *int
+	MaxCollateralInputs *int
 	// Conway-era governance and reference-script parameters. These are nil
 	// for pre-Conway eras where they do not apply.
 	PvtMotionNoConfidence      *float64
@@ -660,6 +687,10 @@ type ProtocolParamsInfo struct {
 	DRepDeposit                *string
 	DRepActivity               *string
 	MinFeeRefScriptCostPerByte *float64
+	// CostModels holds cost models keyed by Plutus version name, each mapping
+	// parameter names to values, matching the Blockfrost cost_models field.
+	// nil when the era carries no cost models.
+	CostModels *any
 	// CostModelsRaw holds cost models keyed by Plutus version name with raw
 	// integer arrays, matching the Blockfrost cost_models_raw field. nil
 	// when the era carries no cost models.
@@ -817,11 +848,9 @@ type PoolDetailInfo struct {
 	MarginCost     float64
 }
 
-// PoolCalidusKeyInfo holds a pool's latest valid CIP-0088 Calidus key
-// registration (Blockfrost's calidus_key object). dingo does not currently
-// ingest Calidus key registrations from any source, so every
-// BlockfrostNode implementation returns a nil *PoolCalidusKeyInfo here; the
-// type exists so PoolDetailInfo mirrors the OpenAPI schema exactly.
+// PoolCalidusKeyInfo holds a pool's latest valid CIP-0151 Calidus key
+// registration (Blockfrost's calidus_key object), read from CIP-0088
+// metadata under label 867.
 type PoolCalidusKeyInfo struct {
 	ID          string
 	PubKey      string
@@ -1032,10 +1061,17 @@ type TransactionPoolUpdateInfo struct {
 	VrfKey        string
 }
 
-// TransactionPoolMetadataInfo holds on-chain pool metadata pointer data.
+// TransactionPoolMetadataInfo holds a pool registration certificate's
+// metadata anchor plus the off-chain document fields fetched for that anchor's
+// URL and hash. The off-chain fields are nil when no valid document was
+// fetched for the anchor.
 type TransactionPoolMetadataInfo struct {
-	URL  string
-	Hash string
+	URL         string
+	Hash        string
+	Ticker      *string
+	Name        *string
+	Description *string
+	Homepage    *string
 }
 
 // TransactionPoolRelayInfo holds one pool relay from a pool registration cert.
@@ -1056,7 +1092,7 @@ type TransactionPoolRetireInfo struct {
 
 // TransactionRedeemerInfo holds one Plutus redeemer.
 type TransactionRedeemerInfo struct {
-	DatumHash        *string
+	DatumHash        string
 	TxIndex          int
 	Purpose          string
 	ScriptHash       string
@@ -1080,7 +1116,6 @@ type AssetInfo struct {
 	Asset                   string
 	PolicyID                string
 	AssetName               string
-	AssetNameASCII          string
 	Fingerprint             string
 	Quantity                string
 	InitialMintTxHash       string
@@ -1099,6 +1134,10 @@ type DRepCredential struct {
 	Hash               []byte
 	HasScript          bool
 	CredentialTagKnown bool
+	// CIP129 is set when the identifier carried the CIP-129 header byte,
+	// which responses then echo in hex. A CIP-105 drep_script identifier
+	// names the credential kind by its prefix and carries no header.
+	CIP129 bool
 	// Predefined is set for the special DReps
 	// (drep_always_abstain, drep_always_no_confidence), which carry
 	// no credential hash. The value is a models.DrepType* constant.

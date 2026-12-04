@@ -1,0 +1,263 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package indexer
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
+	"github.com/stretchr/testify/require"
+)
+
+func newRewardDeriver(t *testing.T) (*Deriver, *database.Database) {
+	t.Helper()
+	consensus, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(), Network: "preview",
+	})
+	require.NoError(t, err)
+	db, err := dbtest.NewIndexerDatabase(t, consensus, dbtest.IndexerOptions{})
+	require.NoError(t, err)
+	d, err := NewDeriver(db, DeriveConfig{})
+	require.NoError(t, err)
+	return d, db
+}
+
+// creditedRound registers a credited round with one output per key.
+func creditedRound(
+	t *testing.T,
+	d *Deriver,
+	db *database.Database,
+	epoch uint64,
+	amount uint64,
+	keys ...[]byte,
+) {
+	t.Helper()
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			var outputs []*models.RewardAccountOutput
+			for _, key := range keys {
+				outputs = append(outputs, &models.RewardAccountOutput{
+					StakingKey: key, PoolKeyHash: bytes.Repeat([]byte{8}, 28),
+					RewardType: "member", Epoch: epoch,
+					Amount: types.Uint64(amount), Spendable: true,
+					BoundarySlot: 1_000 * epoch,
+				})
+			}
+			if err := d.ldb.SaveRewardAccountOutputs(outputs, txn); err != nil {
+				return err
+			}
+			return d.ldb.AddAppliedRewardCreditRound(models.RewardCreditRound{
+				SnapshotEpoch: epoch, BoundarySlot: 1_000 * epoch,
+			}, txn)
+		},
+	))
+}
+
+func rewardBalance(
+	t *testing.T,
+	d *Deriver,
+	db *database.Database,
+	key []byte,
+) (stored, pending uint64) {
+	t.Helper()
+	txn := db.Transaction(t.Context(), false)
+	t.Cleanup(txn.Release)
+	account, err := db.GetAccountByCredential(t.Context(), 0, key, false, txn)
+	require.NoError(t, err)
+	outputs, err := d.ldb.GetPendingRewardAccountOutputsForCredential(0, key, txn)
+	require.NoError(t, err)
+	for _, o := range outputs {
+		pending += uint64(o.Amount)
+	}
+	return uint64(account.Reward), pending
+}
+
+// A credential a transaction withdraws from has its unfolded credits written
+// to its account before the debit. Every other credential keeps them
+// pending, and its balance, with them, is unchanged.
+func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
+	t.Parallel()
+	d, db := newRewardDeriver(t)
+	withdrawing := bytes.Repeat([]byte{0x51}, 28)
+	other := bytes.Repeat([]byte{0x52}, 28)
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			for _, key := range [][]byte{withdrawing, other} {
+				if err := db.CreateAccount(t.Context(), txn, &models.Account{
+					StakingKey: key, Active: true,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	))
+	creditedRound(t, d, db, 5, 300, withdrawing, other)
+	creditedRound(t, d, db, 6, 40, withdrawing, other)
+
+	address, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyKey, lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x53}, 28), withdrawing,
+	)
+	require.NoError(t, err)
+	input, err := mockledger.NewTransactionInputBuilder().
+		WithTxId(bytes.Repeat([]byte{0x54}, 32)).WithIndex(0).Build()
+	require.NoError(t, err)
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress(address.String()).WithLovelace(1_000_000).Build()
+	require.NoError(t, err)
+	builder := mockledger.NewTransactionBuilder()
+	builder.WithInputs(input)
+	builder.WithOutputs(output)
+	builder.WithWithdrawals(map[*lcommon.Address]uint64{&address: 340})
+	tx, err := builder.Build()
+	require.NoError(t, err)
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return d.FoldWithdrawalCredits(t.Context(), txn, tx)
+		},
+	))
+
+	stored, pending := rewardBalance(t, d, db, withdrawing)
+	require.Equal(t, uint64(340), stored)
+	require.Zero(t, pending)
+	stored, pending = rewardBalance(t, d, db, other)
+	require.Zero(t, stored)
+	require.Equal(t, uint64(340), pending)
+}
+
+// Compaction folds every credit of the rounds older than the newest two in one
+// call, and never changes a balance. A writer batch can span most of an
+// epoch, so a call that folded one round at a time fell behind the rounds the
+// epochs credit.
+func TestDeriverCompactsOldRewardRounds(t *testing.T) {
+	t.Parallel()
+	d, db := newRewardDeriver(t)
+	key := bytes.Repeat([]byte{0x61}, 28)
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return db.CreateAccount(t.Context(), txn, &models.Account{
+				StakingKey: key, Active: true,
+			})
+		},
+	))
+	for epoch := uint64(1); epoch <= 4; epoch++ {
+		creditedRound(t, d, db, epoch, 10*epoch, key)
+	}
+	// The first call folds rounds 1 and 2; the second has nothing older than
+	// the newest two left to fold.
+	for call, want := range [][2]uint64{{30, 70}, {30, 70}} {
+		require.NoError(t, db.Transaction(t.Context(), true).Do(
+			func(txn *database.Txn) error {
+				return d.compactRewardCredits(t.Context(), txn)
+			},
+		))
+		stored, pending := rewardBalance(t, d, db, key)
+		require.Equal(t, want, [2]uint64{stored, pending}, "after call %d", call+1)
+		require.Equal(t, uint64(100), stored+pending)
+	}
+	stored, pending := rewardBalance(t, d, db, key)
+	require.Equal(t, uint64(30), stored, "rounds 1 and 2 are folded")
+	require.Equal(t, uint64(70), pending, "the newest two rounds stay unfolded")
+}
+
+// A batch whose blocks first pass the reward update window of their epoch
+// computes the round the boundary applies as it indexes them, so the window is
+// judged by the batch's own newest block rather than the previous batch's tip.
+func TestWriterPrecomputesRewardsOnceABatchPassesTheWindow(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"), "preview", cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+	store := newTestStore(t)
+	require.NoError(t, store.Database().SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 86400, nil,
+	))
+	deriver, err := NewDeriver(store.Database(), DeriveConfig{NodeConfig: cfg})
+	require.NoError(t, err)
+
+	// One block ends the epoch's start window before the next batch begins;
+	// the next is well past it and before the boundary.
+	chain := newFakeChain(0, "a")
+	first := mkBlock(0, nil, "a")
+	first.Slot = 10
+	second := mkBlock(1, first.Hash, "a")
+	second.Slot = 70_000
+	chain.canonical = []models.Block{first, second}
+	chain.stored[string(first.Hash)] = first
+	chain.stored[string(second.Hash)] = second
+
+	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 1).WithDeriver(deriver)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.True(t, deriver.precompute.valid,
+		"no reward round was resolved for the epoch")
+	require.Equal(t, uint64(0), deriver.precompute.epoch)
+}
+
+// A round larger than one claim is folded whole in one call: compaction keeps
+// claiming until the round is empty, and leaves the newest two rounds alone.
+func TestDeriverCompactsARoundLargerThanOneClaim(t *testing.T) {
+	t.Parallel()
+	d, db := newRewardDeriver(t)
+	keys := make([][]byte, rewardCreditFoldChunk+1)
+	for i := range keys {
+		key := make([]byte, 28)
+		key[0], key[1], key[2] = 0x71, byte(i>>8), byte(i)
+		keys[i] = key
+	}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			for _, key := range keys {
+				if err := db.CreateAccount(t.Context(), txn, &models.Account{
+					StakingKey: key, Active: true,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	))
+	creditedRound(t, d, db, 1, 10, keys...)
+	for epoch := uint64(2); epoch <= 4; epoch++ {
+		creditedRound(t, d, db, epoch, 10, keys[0])
+	}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return d.compactRewardCredits(t.Context(), txn)
+		},
+	))
+	txn := db.Transaction(t.Context(), false)
+	defer txn.Release()
+	due, err := d.ldb.HasUnfoldedRewardCreditsThroughEpoch(2, txn)
+	require.NoError(t, err)
+	require.False(t, due, "rounds 1 and 2 must be folded whole")
+	recent, err := d.ldb.HasUnfoldedRewardCreditsThroughEpoch(4, txn)
+	require.NoError(t, err)
+	require.True(t, recent, "the newest two rounds stay unfolded")
+	stored, pending := rewardBalance(t, d, db, keys[0])
+	require.Equal(t, [2]uint64{20, 20}, [2]uint64{stored, pending})
+	stored, pending = rewardBalance(t, d, db, keys[len(keys)-1])
+	require.Equal(t, [2]uint64{10, 0}, [2]uint64{stored, pending})
+}

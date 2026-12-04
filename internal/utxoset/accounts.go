@@ -350,3 +350,59 @@ func (s *Set) ensureRewardRecords(
 	s.logger.Info("loaded reward records into the live UTxO set", "records", n)
 	return nil
 }
+
+// DRepPower returns the voting power of the DRep of typ and credential drep
+// and how many active accounts delegate to it, as the set's applied state
+// holds them. ok is false when the set keeps no maintained power, and the
+// caller must sum it from the accounts.
+func (s *Set) DRepPower(
+	typ uint64,
+	drep []byte,
+) (power, count uint64, ok bool, err error) {
+	if typ > 0xff {
+		return 0, 0, false, nil
+	}
+	return s.store.DRepPower(uint8(typ), drep)
+}
+
+type drepPowerView struct{ v *badgerutxo.DRepPowerView }
+
+func (d drepPowerView) Rounds() ([]uint64, error) { return d.v.Rounds() }
+
+func (d drepPowerView) Power(
+	typ uint64,
+	drep []byte,
+	extra []uint64,
+	expiryEpoch uint64,
+) (power, count uint64, err error) {
+	if typ > 0xff {
+		return 0, 0, nil
+	}
+	return d.v.Power(uint8(typ), drep, extra, expiryEpoch)
+}
+
+func (d drepPowerView) Contribution(
+	tag uint8,
+	key []byte,
+) (ledger.DRepContribution, bool, error) {
+	c, ok, err := d.v.Contribution(tag, key)
+	if err != nil || !ok {
+		return ledger.DRepContribution{}, false, err
+	}
+	out := ledger.DRepContribution{
+		Type: uint64(c.Type), DRep: c.DRep, Stake: c.Stake,
+		Expiration: c.Expiration,
+	}
+	for _, o := range c.Outputs {
+		out.Outputs = append(out.Outputs, ledger.EpochAmount{Epoch: o.Epoch, Amount: o.Amount})
+	}
+	return out, true, nil
+}
+
+// ViewDRepPower runs fn over the maintained DRep power as one read
+// transaction sees it. ok is false when the set keeps none.
+func (s *Set) ViewDRepPower(fn func(ledger.DRepPowerView) error) (bool, error) {
+	return s.store.ViewDRepPower(func(v *badgerutxo.DRepPowerView) error {
+		return fn(drepPowerView{v})
+	})
+}

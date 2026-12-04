@@ -27,7 +27,7 @@ func (b *Blockfrost) writeAddressQueryError(
 	address string,
 	what string,
 ) {
-	if errors.Is(err, ErrAddressNotFound) {
+	if errors.Is(err, ErrAddressNotFound) || errors.Is(err, ErrAssetNotFound) {
 		writeError(
 			w,
 			http.StatusNotFound,
@@ -140,9 +140,15 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 		)
 		return
 	}
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
-	if !ok {
-		return
+	var (
+		policyID  = lovelaceUnit
+		assetName []byte
+	)
+	if asset := r.PathValue("asset"); asset != lovelaceUnit {
+		policyID, assetName, ok = parseAssetOrWriteError(w, asset)
+		if !ok {
+			return
+		}
 	}
 	utxos, total, err := b.node.AddressAssetUTXOs(
 		r.Context(), address, policyID, assetName, params,

@@ -38,7 +38,7 @@ import (
 
 // setupTestDB creates a database.Database backed by temporary Badger and
 // SQLite stores. Cleanup is registered with the test.
-func setupTestDB(t *testing.T) *database.Database {
+func setupTestDB(t testing.TB) *database.Database {
 	t.Helper()
 	tmpDir := t.TempDir()
 
@@ -1256,7 +1256,7 @@ func runHistoricalBoundaryStakeIncludesUntickedClosure(t *testing.T, collateralR
 	}
 	_, err := raw.Exec(`INSERT INTO leios_transaction_context (transaction_id, slot) SELECT id, 990 FROM "transaction" WHERE hash = ?`, closureHash)
 	require.NoError(t, err)
-	_, err = raw.Exec(`UPDATE utxo SET deleted_slot = 1020, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?) WHERE staking_key = ?`, closureHash, key)
+	_, err = raw.Exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 1020 FROM utxo WHERE staking_key = ?`, closureHash, key)
 	require.NoError(t, err)
 	for i, hash := range [][]byte{closureHash, rankingHash} {
 		var id uint

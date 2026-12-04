@@ -1634,7 +1634,7 @@ func CopyImmutableBlobsBounded(
 
 // CopyImmutableBlobsBoundedWithoutUtxoOffsets copies immutable blocks without
 // materializing API UTxO offset references. Callers must leave the completion
-// marker unset so a later API backfill rebuilds those references.
+// marker unset: it claims every block has its offset references.
 func CopyImmutableBlobsBoundedWithoutUtxoOffsets(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -2205,6 +2205,12 @@ func storeRawBlockUtxoOffsets(
 	blob := txn.BlobStore()
 	if blob == nil {
 		return 0, errors.New("blob store not available")
+	}
+	if txn.DB().IsIndexer() {
+		// An IndexerDB keeps each entry in the row it describes, which a
+		// write here would reach before the row exists; the replay writes
+		// the entry with the row.
+		return 0, nil
 	}
 	if block.Type == gledger.BlockTypeDijkstra {
 		return storeDijkstraRawBlockUtxoOffsets(txn, blob, block)

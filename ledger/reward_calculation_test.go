@@ -7762,14 +7762,12 @@ func wireDeferredBoundarySnapshot(ls *LedgerState, mgr *snapshot.Manager) {
 // wireDeferredRewardStakeInputs.
 func epochBoundaryBenchWireDeferred(ls *LedgerState, mgr *snapshot.Manager) {
 	ls.SetEpochBoundaryDeferredStakeInputsHook(
-		func(
-			txn ledgerdb.Txn,
-		) (uint64, uint64, []*models.RewardStakeInput, bool) {
+		func(txn ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 			deferred, ok := mgr.TakeDeferredRewardStakeInputs(txn)
 			if !ok {
-				return 0, 0, nil, false
+				return nil, false
 			}
-			return deferred.Epoch, deferred.BoundarySlot, deferred.Inputs, true
+			return deferred.Write, true
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)
@@ -8185,8 +8183,8 @@ VALUES (?, ?, 0, ?, ?, ?, 1, 1, 1, ?)`)
 	txStmt := prepare(`INSERT INTO "transaction" (hash) VALUES (?)`)
 	utxoStmt := prepare(`
 INSERT INTO utxo (tx_id, output_idx, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, payment_script)
-VALUES (?, ?, ?, ?, 0, 1, 0, ?, 0)`)
+    added_slot, amount, payment_script)
+VALUES (?, ?, ?, ?, 0, 1, ?, 0)`)
 	stakeInputStmt := prepare(`
 INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch,
     credential_tag, stake, owner, registered, captured_slot, boundary_slot)
@@ -10063,7 +10061,7 @@ func TestRewardPrecomputeRetryRejectsAbandonedGeneration(t *testing.T) {
 			} else {
 				ls.rewardInputGeneration.Add(2)
 			}
-			ls.deferStakeRewardPrecompute(4, 100, 0)
+			ls.deferStakeRewardPrecompute(4, 100, epochengine.RewardInputVersion{})
 			require.Nil(t, ls.rewardPrecomputeRetry,
 				"an old calculation must not reinstall an abandoned retry")
 

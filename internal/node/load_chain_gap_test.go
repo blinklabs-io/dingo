@@ -40,7 +40,7 @@ const slowFixtureChunks = 2
 
 // copyImmutableChunkPrefix copies chunks [0, count) of the preview testdata
 // ImmutableDB into a fresh directory, so a test can load a short chain.
-func copyImmutableChunkPrefix(t *testing.T, count int) string {
+func copyImmutableChunkPrefix(t testing.TB, count int) string {
 	t.Helper()
 	// DINGO_TEST_IMMUTABLE_DIR points the tests at a different immutable
 	// fixture, as it did before the tests copied only a leading prefix.

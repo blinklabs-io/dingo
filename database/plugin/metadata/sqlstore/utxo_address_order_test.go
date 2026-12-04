@@ -69,8 +69,8 @@ VALUES (?, ?, ?)`, x.id, x.slot, x.blockIndex)
 				added = 15
 			}
 			result, err := store.writeDB.ExecContext(ctx,
-				`INSERT INTO utxo (tx_id, output_idx, amount, added_slot,
-deleted_slot) VALUES (?, ?, '1', ?, 0)`, x.id, o, added)
+				`INSERT INTO utxo (tx_id, output_idx, amount, added_slot)
+VALUES (?, ?, '1', ?)`, x.id, o, added)
 			require.NoError(t, err)
 			utxoID, err := result.LastInsertId()
 			require.NoError(t, err)
@@ -79,7 +79,8 @@ deleted_slot) VALUES (?, ?, '1', ?, 0)`, x.id, o, added)
 	}
 	// A spent output must stay out of the page.
 	_, err := store.writeDB.ExecContext(ctx,
-		`UPDATE utxo SET deleted_slot = 99 WHERE tx_id = 3 AND output_idx = 1`)
+		`INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, 99 FROM utxo WHERE tx_id = 3 AND output_idx = 1`)
 	require.NoError(t, err)
 	return fx
 }
@@ -170,7 +171,7 @@ func TestIndexedAddressPageFollowsLaterApplication(t *testing.T) {
 	hash := bytes.Repeat([]byte{4}, 32)
 	_, _, err := fx.store.insertTransactionUnbatched(
 		context.Background(), fx.store.writeDB,
-		hash, nil, nil, uint64(5), 0, "0", "0", "0", uint32(7), true,
+		hash, nil, nil, uint64(5), 0, "0", "0", "0", uint32(7), true, nil,
 	)
 	require.NoError(t, err)
 	keys := fx.page(t, models.UtxoWithOrderingQuery{})

@@ -15,11 +15,13 @@
 package blockfrost
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,6 +84,12 @@ func TestHandleAssetsListEmptyAndInvalid(t *testing.T) {
 	node.assetListErr = errors.New("boom")
 	w = serve(t, node, "/api/v0/assets")
 	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	node = &mockNode{}
+	node.assetListErr = ErrAssetNotFound
+	w = serve(t, node, "/api/v0/assets/policy/"+testPolicy)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "The requested component has not been found.")
 }
 
 func TestHandleAssetListingsMapErrors(t *testing.T) {
@@ -193,7 +201,7 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 	require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 
 	w = serve(t, node, "/api/v0/assets/"+testAsset+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = serve(
 		t,
@@ -201,4 +209,24 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 		"/api/v0/assets/"+testAsset,
 	)
 	require.Equal(t, http.StatusOK, w.Code)
+}
+
+// Blockfrost's asset object has no ASCII rendering of the name, and an asset
+// minted with an empty name has a null asset_name.
+func TestHandleAssetMatchesBlockfrostNameFields(t *testing.T) {
+	t.Parallel()
+	node := &mockNode{}
+	node.asset = AssetInfo{Asset: testPolicy, PolicyID: testPolicy}
+	w := serve(t, node, "/api/v0/assets/"+testPolicy)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.NotContains(t, got, "asset_name_ascii")
+	require.Contains(t, got, "asset_name")
+	assert.Nil(t, got["asset_name"])
+
+	node.asset.AssetName = "746f6b656e"
+	w = serve(t, node, "/api/v0/assets/"+testPolicy+"746f6b656e")
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, "746f6b656e", got["asset_name"])
 }

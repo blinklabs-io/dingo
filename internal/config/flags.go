@@ -1375,6 +1375,12 @@ var flagSpecs = []flagSpec{
 		"file holding the Ed25519 Mithril genesis signing key",
 	),
 	stringFlag(
+		"Mithril.Server.Aggregator.StakeDistributionFile",
+		"mithril-aggregator-stake-distribution-file",
+		"",
+		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
+	),
+	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",
 		"mithril-aggregator-operator-token-file",
 		"",

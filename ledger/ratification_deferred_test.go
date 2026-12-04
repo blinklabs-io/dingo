@@ -28,6 +28,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -117,6 +118,128 @@ func TestNextBoundaryWritesUndeliveredRatification(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, rec)
 	require.Equal(t, uint64(743), *s.proposalByMarker(t, 0x71).EnactedEpoch)
+}
+
+// epochWriteObserver observes writer acquisition without doing I/O inside a
+// synctest bubble. The governance scenario tests exercise the real write.
+type epochWriteObserver struct {
+	ledgerdb.LedgerDB
+	writes chan struct{}
+}
+
+func (db epochWriteObserver) Begin(
+	_ context.Context,
+	readWrite bool,
+) ledgerdb.Txn {
+	if readWrite {
+		db.writes <- struct{}{}
+	}
+	return nil
+}
+
+func (epochWriteObserver) Run(ledgerdb.Txn, func(ledgerdb.Txn) error) error {
+	return nil
+}
+
+func TestDecidedRatificationWaitsForBoundaryWriter(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		finish     func(release, settle, closeLedger func())
+		wantWrites int
+		retry      bool
+	}{
+		{
+			name:       "boundary releases its writer",
+			finish:     func(release, _, _ func()) { release() },
+			wantWrites: 1,
+		},
+		{
+			name:   "boundary applies the decision itself",
+			finish: func(_, settle, _ func()) { settle() },
+		},
+		{
+			name:   "ledger closes",
+			finish: func(_, _, closeLedger func()) { closeLedger() },
+		},
+		{
+			name:       "rollback retries a retained decision",
+			finish:     func(release, _, _ func()) { release() },
+			wantWrites: 1,
+			retry:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				db := epochWriteObserver{writes: make(chan struct{}, 1)}
+				publishCtx, closeLedger := context.WithCancel(t.Context())
+				defer closeLedger()
+				job := &ratificationJob{
+					record: pendingRatificationRecord{
+						Epoch: 742, BoundarySlot: 74_200, ID: 1,
+					},
+					decided: make(chan struct{}),
+					settled: make(chan struct{}),
+				}
+				close(job.decided)
+				ls := &LedgerState{
+					ldb: db, publishCtx: publishCtx, ratificationJob: job,
+				}
+				if tc.retry {
+					ls.rewardInputRollbackActive.Add(1)
+					ls.applyRatificationJob(t.Context(), job)
+					ls.rewardInputRollbackActive.Add(-1)
+				}
+				release := ls.beginRewardPrecomputeBoundary()
+				defer release()
+
+				workerDone := make(chan struct{})
+				go func() {
+					defer close(workerDone)
+					if tc.retry {
+						ls.retryRatificationApply(t.Context())
+						ls.ratificationWG.Wait()
+						return
+					}
+					ls.applyRatificationJob(t.Context(), job)
+				}()
+				synctest.Wait()
+				require.Empty(t, db.writes,
+					"background ratification opened a writer during the boundary")
+				select {
+				case <-workerDone:
+					t.Fatal("ratification stopped waiting before the boundary completed")
+				default:
+				}
+
+				tc.finish(release, job.settle, closeLedger)
+				synctest.Wait()
+				select {
+				case <-workerDone:
+				default:
+					t.Fatal("ratification writer did not finish")
+				}
+				require.Len(t, db.writes, tc.wantWrites)
+			})
+		})
+	}
+}
+
+func TestDeferredRewardStakeInputWriterSkipsActiveBoundary(t *testing.T) {
+	t.Parallel()
+	db := epochWriteObserver{writes: make(chan struct{}, 1)}
+	ls := &LedgerState{ldb: db}
+	release := ls.beginRewardPrecomputeBoundary()
+	defer release()
+
+	require.NoError(t, ls.completePendingRewardStakeInputs(742))
+	require.Empty(t, db.writes,
+		"stake-input rebuild opened a writer during the boundary")
+
+	release()
+	require.NoError(t, ls.completePendingRewardStakeInputs(742))
+	require.Len(t, db.writes, 1)
 }
 
 // Readers of the boundary's marks wait for them to be durable.
@@ -1165,11 +1288,9 @@ func TestConsumePendingRatificationValidationOnlyKeepsStagedStakeInputs(
 			ls.ratificationMu.Unlock()
 			var taken int
 			ls.SetEpochBoundaryDeferredStakeInputsHook(
-				func(
-					ledgerdb.Txn,
-				) (uint64, uint64, []*models.RewardStakeInput, bool) {
+				func(ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 					taken++
-					return 0, 0, nil, false
+					return nil, false
 				},
 			)
 

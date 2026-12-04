@@ -77,8 +77,8 @@ VALUES (?, ?, ?)`, txID, slot, blockIndex,
 		require.NoError(t, err)
 	}
 	result, err := store.writeDB.ExecContext(ctx,
-		`INSERT INTO utxo (tx_id, output_idx, amount, added_slot, deleted_slot)
-VALUES (?, ?, '1', ?, 0)`, txID, outputIdx, slot,
+		`INSERT INTO utxo (tx_id, output_idx, amount, added_slot)
+VALUES (?, ?, '1', ?)`, txID, outputIdx, slot,
 	)
 	require.NoError(t, err)
 	id, err := result.LastInsertId()

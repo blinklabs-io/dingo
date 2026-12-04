@@ -80,17 +80,16 @@ func TestHandleScriptJSONAndCBOR(t *testing.T) {
 
 func TestHandleScriptRedeemers(t *testing.T) {
 	t.Parallel()
-	datumHash := "dd"
 	node := &mockNode{}
 	node.scriptRedeemers = []ScriptRedeemerInfo{
 		{
 			TxHash: "aa", TxIndex: 1, Purpose: "spend",
-			RedeemerDataHash: "rd", DatumHash: &datumHash,
+			RedeemerDataHash: "rd", DatumHash: "rd",
 			UnitMem: "10", UnitSteps: "20", Fee: "30",
 		},
 		{
 			TxHash: "bb", TxIndex: 0, Purpose: "mint",
-			RedeemerDataHash: "re", UnitMem: "1", UnitSteps: "2", Fee: "3",
+			RedeemerDataHash: "re", DatumHash: "re", UnitMem: "1", UnitSteps: "2", Fee: "3",
 		},
 	}
 	node.scriptTotal = 2
@@ -101,8 +100,8 @@ func TestHandleScriptRedeemers(t *testing.T) {
 	)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.JSONEq(t, `[
-{"tx_hash":"aa","tx_index":1,"purpose":"spend","redeemer_data_hash":"rd","datum_hash":"dd","unit_mem":"10","unit_steps":"20","fee":"30"},
-{"tx_hash":"bb","tx_index":0,"purpose":"mint","redeemer_data_hash":"re","datum_hash":null,"unit_mem":"1","unit_steps":"2","fee":"3"}]`, w.Body.String())
+{"tx_hash":"aa","tx_index":1,"purpose":"spend","redeemer_data_hash":"rd","datum_hash":"rd","unit_mem":"10","unit_steps":"20","fee":"30"},
+{"tx_hash":"bb","tx_index":0,"purpose":"mint","redeemer_data_hash":"re","datum_hash":"re","unit_mem":"1","unit_steps":"2","fee":"3"}]`, w.Body.String())
 	require.Equal(t, "2", w.Header().Get("X-Pagination-Count-Total"))
 	node.mu.Lock()
 	require.Equal(t, "desc", node.lastScriptPage.Order)
@@ -117,9 +116,10 @@ func TestHandleScriptRoutesValidateAndMapErrors(t *testing.T) {
 	for _, route := range scriptRoutes {
 		path := "/api/v0/scripts/" + testScriptHash + route
 		for _, hash := range []string{"abcd", strings.Repeat("z", 56), testDatumHash} {
+			// Blockfrost does not validate a script hash: one that is not
+			// a hash names no script.
 			w := serve(t, &mockNode{}, "/api/v0/scripts/"+hash+route)
-			require.Equal(t, http.StatusBadRequest, w.Code, hash+route)
-			require.Contains(t, w.Body.String(), "Invalid script hash.")
+			require.Equal(t, http.StatusNotFound, w.Code, hash+route)
 		}
 		node := &mockNode{}
 		node.scriptErr = ErrScriptNotFound
@@ -155,8 +155,7 @@ func TestHandleScriptRoutesValidateAndMapErrors(t *testing.T) {
 		path := "/api/v0/scripts/datum/" + testDatumHash + route
 		for _, hash := range []string{"abcd", strings.Repeat("z", 64), testScriptHash} {
 			w := serve(t, &mockNode{}, "/api/v0/scripts/datum/"+hash+route)
-			require.Equal(t, http.StatusBadRequest, w.Code, hash+route)
-			require.Contains(t, w.Body.String(), "Invalid datum hash.")
+			require.Equal(t, http.StatusNotFound, w.Code, hash+route)
 		}
 		node := &mockNode{}
 		node.scriptErr = ErrDatumNotFound
@@ -176,10 +175,9 @@ func TestHandleScriptRoutesDoNotShadowEachOther(t *testing.T) {
 	node := &mockNode{}
 	node.datumJSON = json.RawMessage(`{}`)
 	w := serve(t, node, "/api/v0/scripts/datum/json")
-	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid datum hash.")
+	require.Equal(t, http.StatusNotFound, w.Code)
 	w = serve(t, node, "/api/v0/scripts/"+testScriptHash+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 	w = serve(t, node, "/api/v0/scripts/datum/"+testDatumHash+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 }

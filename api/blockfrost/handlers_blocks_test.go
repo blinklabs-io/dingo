@@ -77,7 +77,7 @@ func TestHandleBlockNextAndPrevious(t *testing.T) {
 			var got []BlockResponse
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 			require.Len(t, got, 1)
-			require.Equal(t, tc.height, got[0].Height)
+			require.Equal(t, &tc.height, got[0].Height)
 			require.Equal(t, "5", w.Header().Get("X-Pagination-Count-Total"))
 			require.Equal(t, "3", w.Header().Get("X-Pagination-Page-Total"))
 			node.mu.Lock()
@@ -254,7 +254,7 @@ func TestHandleBlockRoutesDoNotShadowEachOther(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.Contains(t, w.Body.String(), "Missing, out of range or malformed slot_number.")
 	w = serve(t, node, "/api/v0/blocks/abc/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 	w = serve(t, node, "/api/v0/blocks/latest/txs")
 	require.Equal(t, http.StatusOK, w.Code)
 }

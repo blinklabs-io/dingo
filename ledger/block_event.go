@@ -570,14 +570,19 @@ func (ls *LedgerState) validateAndEmitRollbackUndoEmitted(ctx context.Context,
 	point ocommon.Point,
 ) (bool, error) {
 	existing, _, pending, loadErr := pendingRollbackIntent(ls.db)
-	if loadErr != nil || (pending && !pointMatches(existing, point) &&
-		point.Slot >= existing.Slot) {
-		if err := ls.recoverRollbackIntentLocked(ctx); err != nil {
-			return false, fmt.Errorf(
-				"complete previous rollback intent: %w",
-				err,
-			)
-		}
+	if loadErr != nil {
+		return false, loadErr
+	}
+	// Preflight may reuse an intent for the same point or extend a windowed
+	// rewind to a deeper point. Completing a previous intent can itself
+	// rewind the chain and publish ledger snapshots, so callers must do
+	// that before taking the fetch lock or entering the chain barrier.
+	if pending && !pointMatches(existing, point) &&
+		point.Slot >= existing.Slot {
+		return false, fmt.Errorf(
+			"%w: intent at slot %d must complete before rollback to slot %d",
+			errRollbackIntentConflict, existing.Slot, point.Slot,
+		)
 	}
 	if err := ls.chain.ValidateRollback(ctx, point); err != nil {
 		return false, err
@@ -1025,6 +1030,7 @@ func (ls *LedgerState) rollbackAppliedStateWithUndo(
 		true,
 		false,
 		true,
+		nil,
 	)
 }
 

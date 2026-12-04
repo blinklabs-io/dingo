@@ -54,7 +54,7 @@ func TestClassifySQLStatementName(t *testing.T) {
 		},
 		{
 			name:     "sqlc update, lowercase keyword",
-			query:    "-- name: TouchThing :exec\nupdate utxo set deleted_slot = ? where id = ?",
+			query:    "-- name: TouchThing :exec\nupdate utxo set amount = ? where id = ?",
 			wantOp:   "update",
 			wantName: "TouchThing",
 		},
@@ -286,7 +286,7 @@ func TestBatchInsertTransactionIsCounted(t *testing.T) {
 	_, _, err = acc.insertTransaction(
 		dbCtx,
 		db,
-		[]byte{0x20}, []byte{0x21}, nil, 1, 0, "0", "0", "0", 0, true,
+		[]byte{0x20}, []byte{0x21}, nil, 1, 0, "0", "0", "0", 0, true, nil,
 	)
 	require.NoError(t, err)
 	require.Equal(
@@ -327,39 +327,6 @@ func histogramSampleCount(
 			}
 			if gotOp == op && gotQuery == query {
 				return metric.GetHistogram().GetSampleCount()
-			}
-		}
-	}
-	return 0
-}
-
-// histogramSampleSum returns the summed observed duration recorded for
-// dingo_database_sql_query_duration_seconds under the given op/query label
-// pair, or 0 if no such series has been observed yet.
-func histogramSampleSum(
-	t *testing.T,
-	reg *prometheus.Registry,
-	op, query string,
-) float64 {
-	t.Helper()
-	families, err := reg.Gather()
-	require.NoError(t, err)
-	for _, family := range families {
-		if family.GetName() != "dingo_database_sql_query_duration_seconds" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			var gotOp, gotQuery string
-			for _, label := range metric.GetLabel() {
-				switch label.GetName() {
-				case "op":
-					gotOp = label.GetValue()
-				case "query":
-					gotQuery = label.GetValue()
-				}
-			}
-			if gotOp == op && gotQuery == query {
-				return metric.GetHistogram().GetSampleSum()
 			}
 		}
 	}

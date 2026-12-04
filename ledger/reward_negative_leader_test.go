@@ -296,6 +296,7 @@ func TestChunkedRewardPrecomputeDeclinesNegativeLeaderReward(t *testing.T) {
 	ls, db, _ := seedNegativeLeaderRewardRound(t, false)
 	handled, err := ls.runChunkedStakeRewardPrecomputeRound(
 		negativeLeaderNewEpoch, 300, negativeLeaderBoundarySlot,
+		ls.rewardInputVersion(),
 	)
 	require.NoError(t, err)
 	require.False(t, handled)

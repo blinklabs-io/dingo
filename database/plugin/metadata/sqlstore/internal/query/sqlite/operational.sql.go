@@ -983,15 +983,6 @@ func (q *Queries) DeleteRewardStakeInputsBeforeEpoch(ctx context.Context, epoch 
 	return err
 }
 
-const deleteRewardStakeInputsForEpoch = `-- name: DeleteRewardStakeInputsForEpoch :exec
-DELETE FROM reward_stake_input WHERE epoch = ?
-`
-
-func (q *Queries) DeleteRewardStakeInputsForEpoch(ctx context.Context, epoch int64) error {
-	_, err := q.db.ExecContext(ctx, deleteRewardStakeInputsForEpoch, epoch)
-	return err
-}
-
 const deleteSyncState = `-- name: DeleteSyncState :exec
 DELETE FROM sync_state
 WHERE sync_key = ?
@@ -1008,31 +999,6 @@ DELETE FROM transaction_metadata_label WHERE slot > ?
 
 func (q *Queries) DeleteTransactionMetadataLabelsAfterSlot(ctx context.Context, slot sql.NullInt64) error {
 	_, err := q.db.ExecContext(ctx, deleteTransactionMetadataLabelsAfterSlot, slot)
-	return err
-}
-
-const deleteTransactionOffset = `-- name: DeleteTransactionOffset :exec
-DELETE FROM transaction_offset
-WHERE hash = ?
-`
-
-func (q *Queries) DeleteTransactionOffset(ctx context.Context, hash []byte) error {
-	_, err := q.db.ExecContext(ctx, deleteTransactionOffset, hash)
-	return err
-}
-
-const deleteUtxoOffset = `-- name: DeleteUtxoOffset :exec
-DELETE FROM utxo_offset
-WHERE tx_id = ? AND output_idx = ?
-`
-
-type DeleteUtxoOffsetParams struct {
-	TxID      []byte
-	OutputIdx int64
-}
-
-func (q *Queries) DeleteUtxoOffset(ctx context.Context, arg DeleteUtxoOffsetParams) error {
-	_, err := q.db.ExecContext(ctx, deleteUtxoOffset, arg.TxID, arg.OutputIdx)
 	return err
 }
 
@@ -1619,7 +1585,8 @@ func (q *Queries) GetConstitution(ctx context.Context) (Constitution, error) {
 const getControlledAmountByCredential = `-- name: GetControlledAmountByCredential :many
 SELECT amount
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0
+WHERE credential_tag = ? AND staking_key = ?
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
 `
 
 type GetControlledAmountByCredentialParams struct {
@@ -2183,6 +2150,46 @@ func (q *Queries) GetLastBlockNonceInRange(ctx context.Context, arg GetLastBlock
 	return nonce, err
 }
 
+const getLatestEpoch = `-- name: GetLatestEpoch :one
+SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
+       last_epoch_block_nonce, era_id, slot_length, length_in_slots
+FROM epoch
+WHERE epoch_id IS NOT NULL
+ORDER BY epoch_id DESC
+LIMIT 1
+`
+
+type GetLatestEpochRow struct {
+	ID                  int64
+	EpochID             sql.NullInt64
+	StartSlot           sql.NullInt64
+	Nonce               []byte
+	EvolvingNonce       []byte
+	CandidateNonce      []byte
+	LastEpochBlockNonce []byte
+	EraID               sql.NullInt64
+	SlotLength          sql.NullInt64
+	LengthInSlots       sql.NullInt64
+}
+
+func (q *Queries) GetLatestEpoch(ctx context.Context) (GetLatestEpochRow, error) {
+	row := q.db.QueryRowContext(ctx, getLatestEpoch)
+	var i GetLatestEpochRow
+	err := row.Scan(
+		&i.ID,
+		&i.EpochID,
+		&i.StartSlot,
+		&i.Nonce,
+		&i.EvolvingNonce,
+		&i.CandidateNonce,
+		&i.LastEpochBlockNonce,
+		&i.EraID,
+		&i.SlotLength,
+		&i.LengthInSlots,
+	)
+	return i, err
+}
+
 const getLatestEpochSummary = `-- name: GetLatestEpochSummary :one
 SELECT id, epoch, total_active_stake, total_pool_count, total_delegators,
        epoch_nonce, boundary_slot, snapshot_ready
@@ -2271,7 +2278,8 @@ const getLiveUtxoRefsBySlot = `-- name: GetLiveUtxoRefsBySlot :many
 SELECT t.hash AS tx_hash, u.output_idx
 FROM utxo AS u
 JOIN "transaction" AS t ON t.id = u.tx_id
-WHERE u.deleted_slot = 0 AND u.added_slot = ?
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
+  AND u.added_slot = ?
 ORDER BY u.id
 `
 
@@ -3162,7 +3170,8 @@ func (q *Queries) GetScript(ctx context.Context, hash []byte) (Script, error) {
 const getScriptLockedSupply = `-- name: GetScriptLockedSupply :many
 SELECT amount
 FROM utxo
-WHERE payment_script = TRUE AND deleted_slot = 0
+WHERE payment_script = TRUE
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id)
 `
 
 func (q *Queries) GetScriptLockedSupply(ctx context.Context) ([]sql.NullString, error) {
@@ -3373,19 +3382,6 @@ func (q *Queries) GetTransactionMetadataByHash(ctx context.Context, hash []byte)
 	return metadata, err
 }
 
-const getTransactionOffset = `-- name: GetTransactionOffset :one
-SELECT data
-FROM transaction_offset
-WHERE hash = ?
-`
-
-func (q *Queries) GetTransactionOffset(ctx context.Context, hash []byte) ([]byte, error) {
-	row := q.db.QueryRowContext(ctx, getTransactionOffset, hash)
-	var data []byte
-	err := row.Scan(&data)
-	return data, err
-}
-
 const getTransactionSlotByHash = `-- name: GetTransactionSlotByHash :one
 SELECT a.slot
 FROM "transaction" AS t
@@ -3457,24 +3453,6 @@ func (q *Queries) GetTransactionsByBlockHash(ctx context.Context, hash []byte) (
 		return nil, err
 	}
 	return items, nil
-}
-
-const getUtxoOffset = `-- name: GetUtxoOffset :one
-SELECT data
-FROM utxo_offset
-WHERE tx_id = ? AND output_idx = ?
-`
-
-type GetUtxoOffsetParams struct {
-	TxID      []byte
-	OutputIdx int64
-}
-
-func (q *Queries) GetUtxoOffset(ctx context.Context, arg GetUtxoOffsetParams) ([]byte, error) {
-	row := q.db.QueryRowContext(ctx, getUtxoOffset, arg.TxID, arg.OutputIdx)
-	var data []byte
-	err := row.Scan(&data)
-	return data, err
 }
 
 const getUtxoRefsBySlot = `-- name: GetUtxoRefsBySlot :many
@@ -4700,39 +4678,6 @@ type SetTipParams struct {
 
 func (q *Queries) SetTip(ctx context.Context, arg SetTipParams) error {
 	_, err := q.db.ExecContext(ctx, setTip, arg.Hash, arg.Slot, arg.BlockNumber)
-	return err
-}
-
-const setTransactionOffset = `-- name: SetTransactionOffset :exec
-INSERT INTO transaction_offset (hash, data)
-VALUES (?, ?)
-ON CONFLICT (hash) DO UPDATE SET data = excluded.data
-`
-
-type SetTransactionOffsetParams struct {
-	Hash []byte
-	Data []byte
-}
-
-func (q *Queries) SetTransactionOffset(ctx context.Context, arg SetTransactionOffsetParams) error {
-	_, err := q.db.ExecContext(ctx, setTransactionOffset, arg.Hash, arg.Data)
-	return err
-}
-
-const setUtxoOffset = `-- name: SetUtxoOffset :exec
-INSERT INTO utxo_offset (tx_id, output_idx, data)
-VALUES (?, ?, ?)
-ON CONFLICT (tx_id, output_idx) DO UPDATE SET data = excluded.data
-`
-
-type SetUtxoOffsetParams struct {
-	TxID      []byte
-	OutputIdx int64
-	Data      []byte
-}
-
-func (q *Queries) SetUtxoOffset(ctx context.Context, arg SetUtxoOffsetParams) error {
-	_, err := q.db.ExecContext(ctx, setUtxoOffset, arg.TxID, arg.OutputIdx, arg.Data)
 	return err
 }
 

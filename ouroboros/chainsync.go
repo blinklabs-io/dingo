@@ -4273,15 +4273,17 @@ func (o *Ouroboros) SubscribeChainsyncResync(ctx context.Context) {
 					return
 				}
 				if recovery.SkipConnectionClose {
-					o.config.Logger.Info(
-						"skipping connection closure: chain already past rollback point",
-						"component",
-						"ouroboros",
-						"rollback_slot",
-						e.Point.Slot,
-						"chain_tip_slot",
-						recovery.PrimaryChainTipSlot,
-					)
+					if recovery.PrimaryChainTipSlot > e.Point.Slot {
+						o.config.Logger.Info(
+							"skipping connection closure: chain already past rollback point",
+							"component",
+							"ouroboros",
+							"rollback_slot",
+							e.Point.Slot,
+							"chain_tip_slot",
+							recovery.PrimaryChainTipSlot,
+						)
+					}
 					return
 				}
 				// No recoverable peer history — close the affected
