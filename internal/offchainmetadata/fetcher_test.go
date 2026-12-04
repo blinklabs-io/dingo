@@ -246,11 +246,6 @@ func TestFetchOneSanitizesContentType(t *testing.T) {
 			expected:     "application/json",
 		},
 		{
-			name:         "media type is lowercased",
-			responseType: "APPLICATION/JSON",
-			expected:     "application/json",
-		},
-		{
 			name:         "json-ld is allowed",
 			responseType: "application/ld+json",
 			expected:     "application/ld+json",
@@ -291,6 +286,9 @@ func TestFetchOneSanitizesContentType(t *testing.T) {
 			require.Equal(t, tc.expected, doc.ContentType)
 		})
 	}
+	// db-sync matches accepted types case-sensitively, so an upper-case
+	// header fails the fetch; the stored type is still lowercased.
+	require.Equal(t, "application/json", sanitizeContentType("APPLICATION/JSON"))
 }
 
 func TestFetchOneRejectsHashMismatch(t *testing.T) {
@@ -491,6 +489,112 @@ func TestRunOnceSkipsFetchResultWhenCanceled(t *testing.T) {
 		"runOnce should return after parent context cancellation",
 	)
 	require.Empty(t, store.results)
+}
+
+type pagedStore struct {
+	fakeStore
+	pages   [][]models.OffchainMetadata
+	results []models.OffchainMetadata
+}
+
+func (s *pagedStore) GetOffchainMetadataFetchBatch(
+	context.Context,
+	int,
+	time.Time,
+	types.Txn,
+) ([]models.OffchainMetadata, error) {
+	if len(s.pages) == 0 {
+		return nil, nil
+	}
+	page := s.pages[0]
+	s.pages = s.pages[1:]
+	return page, nil
+}
+
+func (s *pagedStore) SetOffchainMetadataFetchResult(
+	_ context.Context,
+	doc *models.OffchainMetadata,
+	_ types.Txn,
+) error {
+	s.results = append(s.results, *doc)
+	return nil
+}
+
+func TestRunOnceFetchesEveryDueBatch(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"name":"doc"}`)
+	hash := blake2b.Sum256(body)
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		},
+	))
+	t.Cleanup(server.Close)
+
+	store := &pagedStore{}
+	for page := range 3 {
+		store.pages = append(store.pages, []models.OffchainMetadata{
+			{ID: uint(page*2 + 1), URL: server.URL, Hash: hash[:]},
+			{ID: uint(page*2 + 2), URL: server.URL, Hash: hash[:]},
+		})
+	}
+	fetcher, err := New(Config{
+		Store:                 store,
+		HTTPClient:            server.Client(),
+		AllowPrivateAddresses: true,
+		BatchSize:             2,
+	})
+	require.NoError(t, err)
+
+	fetcher.runOnce(t.Context())
+
+	require.Len(t, store.results, 6)
+	for _, doc := range store.results {
+		require.Equal(t, models.OffchainMetadataStatusFetched, doc.Status)
+	}
+}
+
+// TestFetchOneRejectsHTMLBeforeHash covers an anchor URL that redirects to
+// an HTML page: like db-sync, the fetch fails on the content type, not on
+// the hash the page cannot match.
+func TestFetchOneRejectsHTMLBeforeHash(t *testing.T) {
+	t.Parallel()
+
+	expected := blake2b.Sum256([]byte("expected"))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/short", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landing", http.StatusMovedPermanently)
+	})
+	mux.HandleFunc("/landing", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html><body>landing</body></html>"))
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	fetcher, err := New(Config{
+		Store:                 fakeStore{},
+		HTTPClient:            server.Client(),
+		AllowPrivateAddresses: true,
+	})
+	require.NoError(t, err)
+
+	doc := models.OffchainMetadata{
+		URL:  server.URL + "/short",
+		Hash: expected[:],
+	}
+	require.NoError(t, fetcher.fetchOne(t.Context(), &doc))
+
+	require.Equal(t, models.OffchainMetadataStatusFailed, doc.Status)
+	require.Equal(
+		t,
+		models.OffchainFetchErrBadContentTypePrefix+"text/html; charset=utf-8",
+		doc.LastError,
+	)
+	require.Equal(t, uint(http.StatusOK), doc.LastHTTPStatus)
+	require.Empty(t, doc.Content)
 }
 
 func TestRunOnceSkipsStoreWhenCanceled(t *testing.T) {
