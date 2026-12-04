@@ -144,21 +144,51 @@ func (s drepPowerOps) nextUnfoldedCreditEpoch(
 	return next, rows.Err()
 }
 
-// pendingByEpochSQL sums the unfolded credits of the credentials predicate
-// names by round epoch. With epochs it also names each epoch that holds an
-// unfolded credit, so idx_reward_account_output_credential_epoch is searched
-// on (credential, epoch) instead of returning each credential's whole history
-// of folded credits to be fetched and discarded.
-func (s drepPowerOps) pendingByEpochSQL(predicate string, epochs int) string {
-	query := `SELECT credential_tag, staking_key, epoch,
-       SUM(CAST(amount AS ` + s.castType() + `))
+// pendingByEpochQuery sums the unfolded credits of the credentials predicate
+// names by round epoch, and returns the query with its arguments. With epochs
+// it also names each epoch that holds an unfolded credit, so
+// idx_reward_account_output_credential_epoch is searched on (credential, epoch)
+// instead of returning each credential's whole history of folded credits to
+// be fetched and discarded.
+//
+// SQLite searches the index on (credential, epoch) only while its statistics
+// count a credential's history as long. Statistics taken early in a sync
+// count a few rows a credential, and SQLite then searches on the credential
+// alone and filters the epoch per row, which reads hundreds of rows a
+// credential by the later epochs. On SQLite the epochs therefore drive an
+// outer loop (CROSS JOIN fixes the order), so each search has an epoch to
+// match, and the index is named so that a pending-round search, which stale
+// statistics also favour, is not chosen in its place.
+func (s drepPowerOps) pendingByEpochQuery(
+	predicate string,
+	predicateArgs []any,
+	epochs []any,
+) (string, []any) {
+	sum := `SELECT credential_tag, staking_key, epoch,
+       SUM(CAST(amount AS ` + s.castType() + `))`
+	group := `
+GROUP BY credential_tag, staking_key, epoch`
+	if len(epochs) > 0 && s.dialect.Name() == "sqlite" {
+		args := make([]any, 0, len(epochs)+len(predicateArgs))
+		args = append(args, epochs...)
+		args = append(args, predicateArgs...)
+		return `WITH unfolded_round(round_epoch) AS (VALUES ` +
+			strings.TrimSuffix(strings.Repeat("(?),", len(epochs)), ",") + `)
+` + sum + `
+FROM unfolded_round CROSS JOIN reward_account_output
+    INDEXED BY idx_reward_account_output_credential_epoch
+WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate + `
+  AND epoch = round_epoch` + group, args
+	}
+	query := sum + `
 FROM reward_account_output
 WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate
-	if epochs > 0 {
-		query += ` AND epoch IN (` + bindPlaceholders(epochs) + `)`
+	args := predicateArgs
+	if len(epochs) > 0 {
+		query += ` AND epoch IN (` + bindPlaceholders(len(epochs)) + `)`
+		args = append(args, epochs...)
 	}
-	return query + `
-GROUP BY credential_tag, staking_key, epoch`
+	return query + group, args
 }
 
 // readPendingByEpoch adds the pending credits of refs, which share one
@@ -173,15 +203,11 @@ func (s drepPowerOps) readPendingByEpoch(
 	if epochs.none() {
 		return nil
 	}
-	predicate, args := paddedCredentialRefsPredicate(
+	predicate, predicateArgs := paddedCredentialRefsPredicate(
 		"credential_tag", "staking_key", refs, s.credentialChunk(),
 	)
-	args = append(args, epochs.list...)
-	rows, err := s.store.queryBatch(
-		ctx, db,
-		s.dialect.Rebind(s.pendingByEpochSQL(predicate, len(epochs.list))),
-		args...,
-	)
+	query, args := s.pendingByEpochQuery(predicate, predicateArgs, epochs.list)
+	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(query), args...)
 	if err != nil {
 		if missingTable(err) {
 			return nil

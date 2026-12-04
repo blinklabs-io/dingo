@@ -6863,8 +6863,16 @@ unfolded credit with one `MIN(epoch) ... AND epoch > ?` seek per epoch on
 the index prefix), and then names those epochs, so
 `idx_reward_account_output_credential_epoch` is searched on
 `(credential, epoch)` instead of returning each credential's folded history.
-More than 64 such epochs means compaction is behind, and the read then names
-no epoch: it reads every unfolded credit of the credentials, in all epochs. `TestPendingCreditsByEpochSeekTheUnfoldedEpochs` and
+Statistics taken early in a sync count a few rows a credential, and with an
+`epoch IN (...)` predicate SQLite then searches on the credential alone or
+walks the pending round. On SQLite the epochs are therefore a `VALUES` list
+cross-joined ahead of `reward_account_output INDEXED BY
+idx_reward_account_output_credential_epoch`, so each search matches an epoch;
+PostgreSQL and MySQL keep `epoch IN (...)`. More than 64 such epochs means
+compaction is behind, and the read then names no epoch: it reads every
+unfolded credit of the credentials, in all epochs.
+`TestPendingCreditsByEpochSeekTheUnfoldedEpochs`,
+`TestPendingCreditsByEpochSeekTheEpochsUnderStaleStatistics` and
 `TestUnfoldedCreditEpochsSeekThePendingRoundIndex` pin the plans.
 
 Migration `utxo-created-position` (identifier derived from its name, after
