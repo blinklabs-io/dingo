@@ -631,12 +631,24 @@ func (f *ChunkFeed) download(num uint64) (int64, error) {
 		ImmutableFileNumber: num,
 		Locations:           len(f.locations),
 	}
+	retain := f.keep != nil && num < f.last &&
+		f.cfg.retainImmutableArchives != nil &&
+		f.cfg.retainImmutableArchives(num)
 	if f.keep != nil {
 		bytes, cached, err := reuseCachedImmutableTrio(
 			f.cfg.Logger, f.immRoot, num, f.digests, archiveErr,
 		)
 		if err != nil || cached {
 			return bytes, err
+		}
+		if retain {
+			bytes, cached, err := reuseRetainedImmutableArchive(
+				f.ctx, f.cfg, f.cfg.Logger, f.immRoot, f.extractDir, num,
+				f.digests, archiveErr,
+			)
+			if err != nil || cached {
+				return bytes, err
+			}
 		}
 	}
 	// Each in-flight download is charged at its size limit, as in the
@@ -649,7 +661,7 @@ func (f *ChunkFeed) download(num uint64) (int64, error) {
 	// scale; progress is aggregated by the caller instead.
 	bytes, err := fetchVerifiedImmutableTrio(
 		f.ctx, f.cfg, slog.New(slog.DiscardHandler), f.locations, num,
-		f.archiveDir, f.extractDir, f.immRoot, f.digests, archiveErr,
+		f.archiveDir, f.extractDir, f.immRoot, f.digests, archiveErr, retain,
 	)
 	if err == nil {
 		f.cfg.Metrics.chunkDownloaded()
