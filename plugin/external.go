@@ -76,8 +76,8 @@ type ExternalConfig struct {
 	RuntimeDir string `yaml:"runtimeDir"`
 	// StartTimeout bounds launch plus negotiation.
 	StartTimeout time.Duration `yaml:"startTimeout"`
-	// StopTimeout bounds each stop phase: the Stop request, then SIGTERM,
-	// then SIGKILL is sent without further waiting beyond a fixed bound.
+	// StopTimeout bounds each of the Stop request and SIGTERM phases. SIGKILL
+	// follows, with a fixed wait for the process to exit.
 	StopTimeout time.Duration `yaml:"stopTimeout"`
 	// KeepaliveInterval is how often the host pings a running plugin.
 	KeepaliveInterval time.Duration `yaml:"keepaliveInterval"`
@@ -172,8 +172,9 @@ func (h *Host) reportFailure(f Failure) {
 // into the capability's service type, typically a generated client, so Resolve
 // returns the same S a built-in provider returns and its callers do not
 // change. DurableClose is rejected: Stop bounds each phase by StopTimeout and
-// signals the process, so it cannot honor a cancellation-free close. D is the dependency bundle type of the built-in providers of the
-// capability; an external provider ignores it.
+// signals the process, so it cannot honor a cancellation-free close. D is the
+// dependency bundle type of the built-in providers of the capability; an
+// external provider ignores it.
 func RegisterExternal[S, D any](
 	host *Host,
 	descriptor Descriptor,
@@ -533,9 +534,10 @@ func (i *externalInstance) fail(err error) {
 }
 
 // Stop asks the plugin to stop, then sends SIGTERM and finally SIGKILL, each
-// phase bounded by StopTimeout and ctx. It reports an error when the plugin
-// needed more than the Stop request. Stop releases the runtime directory in
-// every case.
+// phase but the last bounded by StopTimeout and ctx. A plugin that failed
+// verification is sent signals only. Stop reports an error when the plugin
+// outlived its expected stop: the Stop request, or SIGTERM for an unverified
+// plugin. It releases the runtime directory in every case.
 func (i *externalInstance) Stop(ctx context.Context) error {
 	i.stopping.Store(true)
 	if i.watchCancel != nil {
@@ -555,7 +557,10 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 		return nil
 	default:
 	}
-	if i.verified.Load() {
+	// A plugin that failed verification is never sent Control.Stop, which
+	// carries the token; SIGTERM is then its ordinary stop, not an escalation.
+	sentStop := i.verified.Load()
+	if sentStop {
 		phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
 		_, _ = i.control.Stop(phase, &pluginrpc.StopRequest{})
 		exited := i.waitExit(phase)
@@ -563,6 +568,10 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 		if exited {
 			return nil
 		}
+	}
+	ignored := "SIGTERM"
+	if sentStop {
+		ignored = "Stop and SIGTERM"
 	}
 
 	// A plugin that ignores Stop still gets a signal it can handle before the
@@ -573,6 +582,9 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 		exited := i.waitExit(phase)
 		cancel()
 		if exited {
+			if !sentStop {
+				return nil
+			}
 			return fmt.Errorf(
 				"plugin %s ignored Stop and exited after SIGTERM",
 				i.name(),
@@ -585,10 +597,7 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 	if !i.waitExit(killCtx) {
 		return fmt.Errorf("plugin %s did not exit after SIGKILL", i.name())
 	}
-	return fmt.Errorf(
-		"plugin %s ignored Stop and SIGTERM and was killed",
-		i.name(),
-	)
+	return fmt.Errorf("plugin %s ignored %s and was killed", i.name(), ignored)
 }
 
 func (i *externalInstance) waitExit(ctx context.Context) bool {

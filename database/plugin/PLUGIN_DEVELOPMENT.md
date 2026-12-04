@@ -232,8 +232,8 @@ writes one JSON line to its standard input: control protocol version, socket
 path, token. Standard input stays open; a plugin that sees it close exits, so
 a dead host leaves no orphan. The plugin serves its capability services and
 the `dingo.plugin.v0.Control` service on that socket and rejects any call
-other than `Negotiate` without the token. The socket path is kept under 100
-bytes for the `sun_path` limit.
+other than `Negotiate` without the token. The socket path may be at most 100
+bytes, for the `sun_path` limit.
 
 `Negotiate` carries the control protocol version, the requested capability and
 a nonce, and is the one call sent without the token. The plugin answers with
@@ -252,8 +252,8 @@ cause, then passed to the handler set by `Host.SetFailureHandler`. `Node.New`
 installs a handler that records the failure as the node's fatal error, so
 `Run` returns an error naming the plugin. Stopping a plugin first ends the
 keepalive and exit watch, so an orderly stop is never reported as a failure,
-then sends `Control.Stop`, SIGTERM and SIGKILL, each phase bounded by
-`stopTimeout` and the stop context. Because of that bound, `RegisterExternal`
+then sends `Control.Stop` and SIGTERM, each bounded by `stopTimeout` and the
+stop context, and finally SIGKILL. Because of that bound, `RegisterExternal`
 rejects a descriptor with `DurableClose`. A relative `runtimeDir` is made
 absolute before the socket path is built.
 

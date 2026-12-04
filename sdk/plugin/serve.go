@@ -20,8 +20,9 @@
 // on, and a one-time token. Serve listens on that socket, answers the node's
 // Negotiate, Ping and Stop calls, and rejects any call other than Negotiate
 // that does not carry the token. Negotiate is answered without it, because its
-// reply proves to the node that the plugin holds the token. A plugin implements each capability as an ordinary gRPC service
-// defined by that capability's contract.
+// reply proves to the node that the plugin holds the token. A plugin
+// implements each capability as an ordinary gRPC service defined by that
+// capability's contract.
 //
 // Contract versions are matched exactly while the sdk is below 1.0: a plugin
 // reports the capabilities it implements as "<name>/v<N>", and the node

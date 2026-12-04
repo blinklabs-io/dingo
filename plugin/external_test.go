@@ -196,6 +196,18 @@ func TestExternalPlugin(t *testing.T) {
 		h.requireRuntimeDirEmpty(t)
 	})
 
+	t.Run("rejected plugin stops on SIGTERM without error", func(t *testing.T) {
+		t.Parallel()
+		h := newExternalHarness(t, binary)
+		_, err := h.resolve(t, []string{"-capability=example.widget/v1"}, nil)
+		require.ErrorContains(t, err, "must match exactly")
+		// A plugin that fails verification is never sent Control.Stop, so
+		// SIGTERM is its expected stop, not an escalation.
+		require.NotContains(t, err.Error(), "ignored")
+		require.True(t, h.exited(t), "rejected plugin was left running")
+		h.requireRuntimeDirEmpty(t)
+	})
+
 	t.Run("crash at start", func(t *testing.T) {
 		t.Parallel()
 		h := newExternalHarness(t, binary)
@@ -464,7 +476,11 @@ func TestExternalStopWithholdsTokenFromUnprovenPlugin(t *testing.T) {
 	_ = inst.Stop(ctx)
 
 	_, sawStop := rec.tokensFor("stop")
-	require.False(t, sawStop, "Control.Stop reached a plugin that never proved the token")
+	require.False(
+		t,
+		sawStop,
+		"Control.Stop reached a plugin that never proved the token",
+	)
 	select {
 	case <-inst.exited:
 	default:
