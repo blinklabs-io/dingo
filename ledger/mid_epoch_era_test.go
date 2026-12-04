@@ -207,7 +207,7 @@ func TestMidEpochEraSwitchRollsBack(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, uint(8), ver.Major)
 		requireMidEpochEraTip(t, ls, before)
-		conwayRow, err := ls.db.GetPParams(
+		conwayRow, err := seedDB(t, ls.db).GetPParams(
 			ls.currentEpoch.EpochId,
 			eras.ConwayEraDesc.Id,
 			eras.ConwayEraDesc.DecodePParamsFunc,
@@ -224,6 +224,46 @@ func TestMidEpochEraSwitchRollsBack(t *testing.T) {
 		assert.Equal(t, eras.BabbageEraDesc.Id, ls.currentEra.Id,
 			"a reload after the rollback must not find the abandoned switch")
 	})
+}
+
+func TestMidEpochEraSwitchReservesRewardWritesThroughCommit(t *testing.T) {
+	t.Parallel()
+	past := uint64(midEpochEraDeadline)
+	ls, blocks := newBoundaryEraLedgerChain(t, midEpochEraCase(
+		past,
+		boundaryEraFollower{babbageBody: true, slot: past + 1},
+		boundaryEraFollower{slot: past + 2},
+	))
+	require.NoError(t, processMidEpochEraBlocks(t, ls, blocks[:2]))
+
+	fenceBefore := ls.rewardPrecomputeFence.Load()
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, ls.applyMidEpochEraSwitch(
+		cancelled, blocks[2], eras.ConwayEraDesc.Id,
+	), context.Canceled)
+	assert.Equal(t, fenceBefore+2, ls.rewardPrecomputeFence.Load(),
+		"a failed transition must release the reservation and invalidate its attempts")
+	require.Equal(t, eras.BabbageEraDesc.Id, ls.currentEra.Id)
+
+	var reserved chan struct{}
+	ls.afterLedgerWriteCommit = func() {
+		ls.rewardPrecomputeWriteMu.Lock()
+		reserved = ls.rewardPrecomputeBoundaryDone
+		ls.rewardPrecomputeWriteMu.Unlock()
+	}
+	require.NoError(t, ls.applyMidEpochEraSwitch(
+		t.Context(), blocks[2], eras.ConwayEraDesc.Id,
+	))
+	require.NotNil(t, reserved,
+		"mid-epoch transition did not reserve the writer through commit")
+	select {
+	case <-reserved:
+	default:
+		t.Fatal("mid-epoch transition did not release the reservation")
+	}
+	require.Equal(t, fenceBefore+4, ls.rewardPrecomputeFence.Load())
+	require.Equal(t, eras.ConwayEraDesc.Id, ls.currentEra.Id)
 }
 
 // TestMidEpochEraIsKnownBeforeTheBlockIsApplied pins that everything which

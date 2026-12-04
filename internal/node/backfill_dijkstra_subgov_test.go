@@ -39,7 +39,7 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 	t *testing.T,
 ) {
 	t.Parallel()
-	db := newTestDB(t)
+	db := newIndexerTestDB(t)
 	backfill := NewBackfill(
 		db,
 		nil,
@@ -75,7 +75,7 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 		Slot: 1000,
 		Hash: bytes.Repeat([]byte{0x34}, 32),
 	}
-	require.NoError(t, db.BlockCreate(models.Block{
+	require.NoError(t, consensusOf(t, db).BlockCreate(models.Block{
 		Slot:   point.Slot,
 		Hash:   point.Hash,
 		Number: 1,
@@ -104,7 +104,6 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 			offsets,
 			acc,
 			txn,
-			nil,
 			true,
 		); err != nil {
 			return err
@@ -140,14 +139,10 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 		require.Nil(t, proposal.EnactedSlot)
 		require.Nil(t, proposal.RatifiedEpoch)
 		require.Nil(t, proposal.RatifiedSlot)
-		require.NotNil(t, proposal.ExpiredEpoch)
-		require.Equal(t, uint64(12), *proposal.ExpiredEpoch)
-		require.NotNil(t, proposal.ExpiredSlot)
-		require.Equal(t, uint64(point.Slot), *proposal.ExpiredSlot)
-		require.NotNil(t, proposal.DroppedEpoch)
-		require.Equal(t, uint64(12), *proposal.DroppedEpoch)
-		require.NotNil(t, proposal.DroppedSlot)
-		require.Equal(t, uint64(point.Slot), *proposal.DroppedSlot)
+		require.Nil(t, proposal.ExpiredEpoch)
+		require.Nil(t, proposal.ExpiredSlot)
+		require.Nil(t, proposal.DroppedEpoch)
+		require.Nil(t, proposal.DroppedSlot)
 		require.Nil(t, proposal.DeletedSlot)
 	}
 	require.Empty(t, root.ParentTxHash)

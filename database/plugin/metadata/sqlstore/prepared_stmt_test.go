@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -99,7 +100,7 @@ func TestGetUtxoUsesPreparedLiveAndIncludingSpentStatements(t *testing.T) {
 
 	_, err = store.writeDB.ExecContext(
 		t.Context(),
-		"UPDATE utxo SET deleted_slot = 43 WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
+		"INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 43 FROM utxo WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
 		txID,
 		3,
 	)
@@ -115,15 +116,41 @@ func TestGetUtxoUsesPreparedLiveAndIncludingSpentStatements(t *testing.T) {
 	require.Equal(t, uint64(43), includingSpent.DeletedSlot)
 }
 
-// TestPrepareHotStatementsIsBestEffortWithoutMigrations proves a Store
-// constructed without its full migration registry (as many unrelated
-// sqlstore unit tests do, via newTestStore, to exercise transaction/
-// savepoint/close mechanics against a bare connection with no utxo table)
-// still starts successfully: prepareHotStatements logs and skips a failing
-// entry instead of failing Start.
+// TestPrepareHotStatementsIsBestEffortWithoutMigrations proves an eager Store
+// constructed without its full migration registry (no utxo table) still
+// starts successfully: prepareHotStatements logs a warning and skips each
+// failing entry instead of failing Start. newTestStore is lazy and never
+// reaches that pass, so this test builds its own eager store.
 func TestPrepareHotStatementsIsBestEffortWithoutMigrations(t *testing.T) {
 	t.Parallel()
-	store := newTestStore(t)
+	db, err := sql.Open(
+		"sqlite",
+		fmt.Sprintf(
+			"file:eager_skip_%d?mode=memory&cache=shared",
+			testStoreSequence.Add(1),
+		),
+	)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	store, err := New(Config{
+		WriteDB: db,
+		Dialect: SQLiteDialect(),
+		Logger: slog.New(slog.NewTextHandler(
+			&logs,
+			&slog.HandlerOptions{Level: slog.LevelWarn},
+		)),
+	})
+	require.NoError(t, err)
+	require.NoError(t, store.Start(context.Background()))
+	t.Cleanup(func() {
+		require.NoError(t, store.Close())
+	})
+	require.Contains(
+		t,
+		logs.String(),
+		"sqlstore: skipping prepared-statement cache entry",
+		"expected eager Start to warn about each skipped entry",
+	)
 
 	_, ok := store.lookupCachedStmt(sumCredentialUtxoStakeQuery)
 	require.False(
@@ -138,7 +165,7 @@ func TestPrepareHotStatementsIsBestEffortWithoutMigrations(t *testing.T) {
 	// utxo table here, so assert only that the miss path is taken (a
 	// query error, rather than a cache-related failure).
 	ctx := context.Background()
-	_, err := store.sumCredentialUtxoStake(
+	_, err = store.sumCredentialUtxoStake(
 		ctx,
 		store.writeDB,
 		models.NewStakeCredentialRef(0, credentialKeyForIndex(0)),
@@ -399,13 +426,14 @@ func TestRefreshRewardLiveStakeRefsBoundsTxScopedStatementRetention(t *testing.T
 
 	// None of refCount's unseeded credentials has an account row or live
 	// UTxOs, so every ref takes the early DELETE-and-return path and never
-	// reaches rewardLiveStakeUpsertQuery -- only rewardLiveStakeAccountQuery
-	// and sumCredentialUtxoStakeQuery are consulted here, so 2 is the exact
-	// bound, not just an upper one.
+	// reaches rewardLiveStakeUpsertQuery -- only rewardLiveStakeAccountQuery,
+	// sumCredentialUtxoStakeQuery and the stored-row read
+	// rewardLiveStakeUtxoStakeQuery (whose pool share a delete removes) are
+	// consulted here, so 3 is the exact bound, not just an upper one.
 	require.LessOrEqual(
 		t,
 		retained,
-		2,
+		3,
 		"expected bounded Tx-scoped statement retention for %d refs, got %d",
 		refCount,
 		retained,
@@ -534,22 +562,21 @@ func TestCacheableForDialect(t *testing.T) {
 	}
 }
 
-func TestCacheableConsumeUtxosForDialect(t *testing.T) {
+func TestCacheableSpendStatementsForDialect(t *testing.T) {
 	t.Parallel()
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			t.Parallel()
-			require.True(t, cacheableForDialect(dialect, consumeUtxoSQL))
-			for rowCount := 2; rowCount <= utxoSpendBatchSize; rowCount++ {
-				for _, returnStake := range []bool{false, true} {
-					require.Equal(t, dialect == "sqlite",
-						cacheableForDialect(dialect,
-							consumeUtxosBatchQuery(rowCount, returnStake)),
-						"batch size %d, return stake %t", rowCount, returnStake)
-				}
+			for rowCount := 1; rowCount <= utxoInsertBatchSize; rowCount++ {
+				require.True(t, cacheableForDialect(
+					dialect, utxoSpendInsertQuery(rowCount),
+				), "spend insert of %d rows", rowCount)
 			}
-			require.Equal(t, dialect == "sqlite",
-				cacheableForDialect(dialect, consumeUtxoSQLiteReturningSQL))
+			for _, size := range sqliteInListSizes {
+				require.True(t, cacheableForDialect(
+					dialect, utxoSpendLookupQuery(size, dialect == "sqlite"),
+				), "spend lookup of %d hashes", size)
+			}
 		})
 	}
 }
@@ -574,14 +601,21 @@ func TestCacheableConsumeUtxosForDialect(t *testing.T) {
 func TestPrepareHotStatementsSkipsReturningIDQueryOnMySQL(t *testing.T) {
 	t.Parallel()
 	sqliteStore := newMigratedSQLiteStore(t)
+	var logs bytes.Buffer
 
 	mysqlStore := &Store{
 		writeDB: sqliteStore.writeDB,
 		dialect: MySQLDialect(),
-		logger:  slog.Default(),
+		// The SQLite backing database intentionally exercises only MySQL cache
+		// membership, so its expected parser mismatches are not test output.
+		logger: slog.New(slog.NewTextHandler(
+			&logs,
+			&slog.HandlerOptions{Level: slog.LevelError},
+		)),
 	}
 	t.Cleanup(mysqlStore.closePreparedStatements)
 	mysqlStore.prepareHotStatements(context.Background())
+	require.Empty(t, logs.String())
 
 	_, ok := mysqlStore.lookupCachedStmt(insertUtxoQuery)
 	require.False(t, ok, "expected insertUtxoQuery to be uncached on MySQL")
@@ -594,15 +628,14 @@ func TestPrepareHotStatementsSkipsReturningIDQueryOnMySQL(t *testing.T) {
 	)
 
 	for _, query := range []string{
-		consumeUtxoSQLiteReturningSQL,
-		consumeUtxosBatchQuery(2, false),
-		consumeUtxosBatchQuery(2, true),
+		insertUtxoBatchQuery(2),
+		sqliteUtxoSQL.insertResult,
 	} {
 		_, cached := mysqlStore.lookupCachedStmt(query)
 		require.False(
 			t,
 			cached,
-			"SQLite consume query must be uncached on MySQL",
+			"SQLite-only utxo insert query must be uncached on MySQL",
 		)
 	}
 

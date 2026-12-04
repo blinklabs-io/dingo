@@ -26,11 +26,9 @@ import (
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
 	"github.com/blinklabs-io/dingo/database/types"
-	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -50,8 +48,8 @@ func transactionFee(transaction lcommon.Transaction) types.Uint64 {
 }
 
 // transactionBatchAccumulator owns statements that are safe to reuse for one
-// metadata transaction.  API backfill keeps one SQL transaction open across a
-// block window; preparing the transaction upsert for every row defeats much
+// metadata transaction.  The IndexerDB writer keeps one SQL transaction open
+// across a block window; preparing the transaction upsert for every row defeats much
 // of that batching.  The statement is deliberately scoped to the accumulator
 // (and therefore to one caller transaction), because database/sql statements
 // prepared on a transaction must not escape it.
@@ -63,16 +61,13 @@ type transactionBatchAccumulator struct {
 	debitWithdrawals bool
 	// debitWithdrawalsSet records that the caller chose debitWithdrawals,
 	// which a certified closure honours: its default is to debit.
-	debitWithdrawalsSet  bool
-	validatedAPIRowsOnly bool
-	transactionInsert    *sql.Stmt
+	debitWithdrawalsSet bool
+	transactionInsert   *sql.Stmt
 	// store routes the applied-transaction statements through the Store's
 	// prepared statements; nil runs them unprepared.
-	store                *Store
-	mysql                bool
-	sqlite               bool
-	backfillBatchLimits  func() (int64, int)
-	backfillBatchFlushed func(int64)
+	store  *Store
+	mysql  bool
+	sqlite bool
 	// sqlOperations is the same counter instrumentedQueryer increments for
 	// every other query path (see metrics.go); nil when Config.PromRegistry
 	// was nil. insertTransaction executes transactionInsert directly against
@@ -91,9 +86,28 @@ type transactionBatchAccumulator struct {
 	// nonces holds block nonces queued by QueueBlockNonce, in application
 	// order, until FlushBatch writes them.
 	nonces []models.BlockNonce
-	// overlay stages UTxO writes in memory when EnableBatchUtxoOverlay
-	// attached one; nil on the per-row path.
+	// overlay stages UTxO writes in memory when
+	// EnableLeiosClosureUtxoOverlay attached one; nil on the per-row path.
 	overlay *utxoOverlay
+	// replay queues a historical replay's spends and address rows until
+	// FlushBatch, or a read barrier, writes them; see replayQueue.
+	replay *replayQueue
+	// locator names payloads by their position in the block of the
+	// transaction being applied; see SetPayloadLocator.
+	locator types.PayloadLocator
+	// offsets names the CBOR entries of the transaction being applied; see
+	// SetCborOffsets.
+	offsets types.CborOffsetSource
+	// prepared holds the rows prepared for the next transaction applied;
+	// see SetPreparedRows.
+	prepared *preparedTransaction
+	// blockIDs holds the block identity ids resolved in the current SQL
+	// transaction, and txIDs the transaction identities
+	// ResolveBatchIdentities resolved in it. They share transactionInsert's
+	// lifetime: resetStatement, which every rollback goes through, drops
+	// them all.
+	blockIDs map[string]int64
+	txIDs    map[string]batchIdentity
 }
 
 type poolOpCertSequenceKey struct {
@@ -123,6 +137,7 @@ type transactionBatchCheckpoint struct {
 	nonces          []models.BlockNonce
 	overlay         *utxoOverlay
 	overlayVersion  uint64
+	replay          *replayQueue
 }
 
 func (a *transactionBatchAccumulator) addStakeDeltas(
@@ -170,6 +185,7 @@ func (a *transactionBatchAccumulator) checkpoint() transactionBatchCheckpoint {
 	if a.overlay != nil {
 		checkpoint.overlayVersion = a.overlay.mutations
 	}
+	checkpoint.replay = a.replay.clone()
 	if len(a.stakeDeltas) > 0 {
 		checkpoint.stakeDeltas = make(
 			map[string]pendingStakeCredentialDelta,
@@ -208,6 +224,7 @@ func (a *transactionBatchAccumulator) restore(
 		a.overlay.err == nil {
 		a.overlay.err = errOverlaySavepoint
 	}
+	a.replay = checkpoint.replay.clone()
 }
 
 // Applying a transaction writes two rows. The identity row, which holds only
@@ -231,106 +248,30 @@ SELECT id FROM "transaction" WHERE hash = ?`
 // write paths can skip replay cleanup after an insert that created it.
 const appliedTransactionInsertSQL = `-- name: InsertAppliedTransaction :execresult
 INSERT INTO applied_transaction (
-    tx_id, block_hash, metadata, slot, type, fee, collateral_fee, ttl,
-    block_index, valid
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    tx_id, block_id, metadata, slot, type, fee, collateral_fee, ttl,
+    block_index, valid, cbor_offset
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (tx_id) DO NOTHING`
+
+const appliedTransactionExistsSQL = `-- name: GetAppliedTransactionExists :one
+SELECT 1 FROM applied_transaction WHERE tx_id = ?`
 
 const appliedTransactionUpdateSQL = `-- name: UpdateAppliedTransactionOnConflict :exec
 UPDATE applied_transaction
-SET block_hash = ?, block_index = ?, slot = ?, collateral_fee = ?
+SET block_id = ?, block_index = ?, slot = ?, collateral_fee = ?,
+    cbor_offset = COALESCE(?, cbor_offset)
 WHERE tx_id = ?`
 
-// consumeUtxoSQL is the PostgreSQL and MySQL spend of one input. SQLite
-// spends through consumeUtxoSQLiteReturningSQL and consumeUtxosBatchQuery.
-const consumeUtxoSQL = `-- name: ConsumeUtxo :execrows
-UPDATE utxo
-SET deleted_slot = ?, spent_at_tx_id = ?
-WHERE ` + refEq + `
-  AND deleted_slot = 0 AND spent_at_tx_id IS NULL`
-
-const consumeUtxoSQLiteReturningSQL = `-- name: ConsumeUtxoReturningStake :one
-UPDATE utxo
-SET deleted_slot = ?, spent_at_tx_id = ?
-WHERE ` + refEq + `
-  AND deleted_slot = 0 AND spent_at_tx_id IS NULL
-RETURNING ` + utxoConsumedHash + `, output_idx, credential_tag, staking_key, amount`
+// restampUtxoCreatedPositionSQL sets the creation position of a
+// transaction's outputs to its application row's slot and block index.
+const restampUtxoCreatedPositionSQL = `-- name: RestampUtxoCreatedPosition :exec
+UPDATE utxo SET created_slot = ?, created_block_index = ?
+WHERE tx_id = ?`
 
 // insertUtxoBatchQuery is the SQLite batched insert of rowCount outputs, one
 // of the sizes in sqliteRefs.
 func insertUtxoBatchQuery(rowCount int) string {
 	return sqliteRefs.insertBatch[rowCount]
-}
-
-// consumeUtxosBatchQuery is the SQLite batched spend for rowCount inputs, one
-// of the statements of sqliteRefs. Each input is its own "id = <reference>"
-// arm of an id subquery, the shape of consumeUtxoSQLiteReturningSQL, so SQLite
-// resolves it through the unique producer or imported index whatever its
-// statistics say.
-//
-// A row-value "(tx_id, output_idx) IN (...)" list or a join against VALUES
-// does not hold that plan. "deleted_slot = 0" and "spent_at_tx_id IS NULL"
-// match every live row, but spent rows carry many distinct values with few
-// rows each, so sqlite_stat1 reports both columns as selective and SQLite
-// drives the statement from a deleted_slot-leading index, visiting every live
-// UTxO per transaction. The liveness predicates stay inside each arm, where
-// the fully bound key already pins the plan; the outer statement carries
-// none, because any predicate on deleted_slot there lets the planner choose
-// that index again (see markUtxosDeletedQuery).
-//
-// Arguments are the two SET values followed by hash, index, hash, index per
-// input.
-func consumeUtxosBatchQuery(rowCount int, returnStake bool) string {
-	if returnStake {
-		return sqliteRefs.consumeBatch[1][rowCount]
-	}
-	return sqliteRefs.consumeBatch[0][rowCount]
-}
-
-func scanConsumedUtxoRows(
-	rows *sql.Rows,
-	returnStake bool,
-) (map[string]struct{}, []stakeCredentialDelta, error) {
-	updated := make(map[string]struct{})
-	var deltas []stakeCredentialDelta
-	for rows.Next() {
-		var (
-			txID      []byte
-			outputIdx uint32
-			tag       int64
-			key       []byte
-			amount    sql.NullString
-		)
-		if returnStake {
-			if err := rows.Scan(
-				&txID, &outputIdx, &tag, &key, &amount,
-			); err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			delta, ok, err := consumedUtxoStakeDelta(tag, key, amount)
-			if err != nil {
-				_ = rows.Close()
-				return nil, nil, err
-			}
-			if ok {
-				deltas = append(deltas, delta)
-			}
-		} else if err := rows.Scan(&txID, &outputIdx); err != nil {
-			_ = rows.Close()
-			return nil, nil, err
-		}
-		updated[utxoIdentityKey(txID, outputIdx)] = struct{}{}
-	}
-	rowsErr := rows.Err()
-	closeErr := rows.Close()
-	if rowsErr != nil {
-		return nil, nil, rowsErr
-	}
-	if closeErr != nil {
-		return nil, nil, closeErr
-	}
-	return updated, deltas, nil
 }
 
 func utxoIdentityKey(txID []byte, outputIdx uint32) string {
@@ -369,7 +310,7 @@ func (s *Store) insertUtxoModelsChecked(
 	for start := 0; start < len(utxos); start += utxoInsertBatchSize {
 		end := min(start+utxoInsertBatchSize, len(utxos))
 		chunk := utxos[start:end]
-		args := make([]any, 0, len(chunk)*12)
+		args := make([]any, 0, len(chunk)*15)
 		for _, utxo := range chunk {
 			params, err := createUtxoParams(utxo)
 			if err != nil {
@@ -424,6 +365,9 @@ func (s *Store) insertUtxoModelsChecked(
 			}
 			utxo.ID = id
 			inserted[start+i] = true
+			if err := s.persistUtxoSpend(ctx, db, int64(id), utxo); err != nil {
+				return nil, err
+			}
 			var err error
 			if deferredRows != nil {
 				err = s.persistUtxoRelationsWithDeferredAssets(
@@ -475,7 +419,8 @@ func (s *Store) repairConflictedUtxo(
 	var id int64
 	u := s.utxoSQL()
 	args := u.bindRef(
-		[]any{params.CollateralReturnForTxID}, utxo.TxId, params.OutputIdx,
+		[]any{params.CollateralReturnForTxID, params.CborOffset},
+		utxo.TxId, params.OutputIdx,
 	)
 	if err := s.queryRowCached(ctx, db, u.repairConflicted, args...).
 		Scan(&id); err != nil {
@@ -525,17 +470,25 @@ type transactionRowOps struct {
 	// refreshAddressOrder asks for the address-page position of the
 	// transaction's outputs to be refreshed after its application row is
 	// written. API storage mode sets it; a staged UTxO overlay does not,
-	// because it refreshes when it writes the staged rows.
+	// because it writes its outputs' address rows after the application row.
 	refreshAddressOrder bool
+	// blockIDs, when non-nil, remembers the block identities resolved in
+	// the current SQL transaction; see resolveBlockID.
+	blockIDs map[string]int64
+	// skipCreatedPositionRestamp is set under a staged UTxO overlay, which
+	// is admitted only when none of its transactions' outputs is stored, so
+	// there is no stored output to restamp, and which forbids writes to utxo
+	// before its flush.
+	skipCreatedPositionRestamp bool
 }
 
 // insertIdentityRow returns the id of the identity row of hash, inserting the
-// row if absent.
+// row if absent, and whether this call inserted it.
 func insertIdentityRow(
 	dialect string,
 	ops transactionRowOps,
 	hash any,
-) (int64, error) {
+) (int64, bool, error) {
 	var (
 		id  int64
 		err error
@@ -549,37 +502,45 @@ func insertIdentityRow(
 			id, err = insertedRowID(result)
 		}
 	}
+	inserted := err == nil
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ops.queryRow(transactionIdentityIDSQL, hash).Scan(&id)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("insert transaction identity: %w", err)
+		return 0, false, fmt.Errorf("insert transaction identity: %w", err)
 	}
-	return id, nil
+	return id, inserted, nil
 }
 
 // insertTransactionRows resolves the identity row of args[0], inserting it
-// if absent, then writes the application row. args are the ten values of
-// applied_transaction in column order after the hash: hash, block_hash,
-// metadata, slot, type, fee, collateral_fee, ttl, block_index, valid. It
-// returns the identity row id and whether the application row was created;
-// on a replay the application row's position fields are updated.
+// if absent, then writes the application row. args are the values of
+// applied_transaction in column order after the hash: hash, block hash,
+// metadata, slot, type, fee, collateral_fee, ttl, block_index, valid,
+// cbor_offset. It returns the identity row id and whether the application row
+// was created; on a replay the application row's position fields are updated,
+// and its entry when the replay has one.
 func insertTransactionRows(
 	dialect string,
 	ops transactionRowOps,
 	args []any,
 ) (int64, bool, error) {
-	if len(args) != 10 {
+	if len(args) != 11 {
 		return 0, false, fmt.Errorf(
-			"insert transaction: got %d arguments, want 10",
+			"insert transaction: got %d arguments, want 11",
 			len(args),
 		)
 	}
-	id, err := insertIdentityRow(dialect, ops, args[0])
+	id, identityInserted, err := insertIdentityRow(dialect, ops, args[0])
 	if err != nil {
 		return 0, false, err
 	}
-	applied := append([]any{id}, args[1:]...)
+	blockID, err := resolveBlockID(
+		ops.queryRow, ops.exec, args[1], ops.blockIDs, dialect != "postgres",
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	applied := append([]any{id, blockID}, args[2:]...)
 	result, err := ops.exec(appliedTransactionInsertSQL, applied...)
 	if err != nil {
 		return 0, false, fmt.Errorf("insert applied transaction: %w", err)
@@ -592,9 +553,23 @@ func insertTransactionRows(
 	if !created {
 		if _, err := ops.exec(
 			appliedTransactionUpdateSQL,
-			args[1], args[8], args[3], args[6], id,
+			blockID, args[8], args[3], args[6], args[10], id,
 		); err != nil {
 			return 0, false, fmt.Errorf("update applied transaction: %w", err)
+		}
+	}
+	// An output stored before its producer was applied, or applied at
+	// another position, still carries its old creation position, and a write
+	// that applies the producer without replaying its outputs, such as gap
+	// or metadata-only ingestion, reaches no output insert to restamp it. A
+	// freshly inserted identity row has no outputs yet.
+	if !identityInserted && !ops.skipCreatedPositionRestamp {
+		if _, err := ops.exec(
+			restampUtxoCreatedPositionSQL, args[3], args[8], id,
+		); err != nil {
+			return 0, false, fmt.Errorf(
+				"restamp UTxO creation position: %w", err,
+			)
 		}
 	}
 	if ops.refreshAddressOrder {
@@ -647,6 +622,36 @@ func (a *transactionBatchAccumulator) insertTransaction(
 	db queryer,
 	args ...any,
 ) (uint, bool, error) {
+	dialect, ops, err := a.transactionRowOps(ctx, db)
+	if err != nil {
+		return 0, false, err
+	}
+	id, isNew, err := insertTransactionRows(dialect, ops, args)
+	return uint(id), isNew, err
+}
+
+// queueTransaction is insertTransaction for a replay batch, which queues the
+// application row on replay instead of writing it.
+func (a *transactionBatchAccumulator) queueTransaction(
+	ctx context.Context,
+	db queryer,
+	replay *replayQueue,
+	args ...any,
+) (uint, bool, error) {
+	dialect, ops, err := a.transactionRowOps(ctx, db)
+	if err != nil {
+		return 0, false, err
+	}
+	id, isNew, err := a.queueTransactionRows(dialect, ops, replay, args)
+	return uint(id), isNew, err //nolint:gosec // row ids are positive
+}
+
+// transactionRowOps returns the accumulator's dialect and the runners of its
+// transaction row statements on db.
+func (a *transactionBatchAccumulator) transactionRowOps(
+	ctx context.Context,
+	db queryer,
+) (string, transactionRowOps, error) {
 	if a.transactionInsert == nil {
 		// unwrapDialectQueryer, not a bare type assertion: whenever
 		// Config.PromRegistry is set, Store.instrumentedQueryer wraps every
@@ -664,9 +669,12 @@ func (a *transactionBatchAccumulator) insertTransaction(
 		}
 		stmt, err := db.PrepareContext(ctx, query)
 		if err != nil {
-			return 0, false, err
+			return "", transactionRowOps{}, err
 		}
 		a.transactionInsert = stmt
+		if a.blockIDs == nil {
+			a.blockIDs = make(map[string]int64)
+		}
 	}
 	dialect := "postgres"
 	switch {
@@ -675,8 +683,10 @@ func (a *transactionBatchAccumulator) insertTransaction(
 	case a.mysql:
 		dialect = "mysql"
 	}
-	id, isNew, err := insertTransactionRows(dialect, transactionRowOps{
-		refreshAddressOrder: a.apiRowsOnly() && a.overlay == nil,
+	ops := transactionRowOps{
+		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
+		skipCreatedPositionRestamp: a.overlay != nil,
+		blockIDs:                   a.blockIDs,
 		insertIdentity: func(hash any) (sql.Result, error) {
 			a.countInsert()
 			return a.transactionInsert.ExecContext(ctx, hash)
@@ -692,10 +702,66 @@ func (a *transactionBatchAccumulator) insertTransaction(
 			return db.ExecContext(ctx, query, args...)
 		},
 		queryRow: func(query string, args ...any) *sql.Row {
+			if a.store != nil {
+				return a.store.queryRowCached(ctx, db, query, args...)
+			}
 			return db.QueryRowContext(ctx, query, args...)
 		},
-	}, args)
-	return uint(id), isNew, err
+	}
+	return dialect, ops, nil
+}
+
+// queueTransactionRows resolves a transaction's identity and block identity
+// rows, from the ids ResolveBatchIdentities left when it has them, and
+// queues the application row on replay. It returns the identity row id and
+// whether the application row is new, with the meaning insertTransactionRows
+// gives it.
+func (a *transactionBatchAccumulator) queueTransactionRows(
+	dialect string,
+	ops transactionRowOps,
+	replay *replayQueue,
+	args []any,
+) (int64, bool, error) {
+	if len(args) != 11 {
+		return 0, false, fmt.Errorf(
+			"insert transaction: got %d arguments, want 11",
+			len(args),
+		)
+	}
+	hash, _ := args[0].([]byte)
+	identity, ok := a.txIDs[string(hash)]
+	// A resolved identity describes the row before the transaction is
+	// applied; a later application resolves it again.
+	delete(a.txIDs, string(hash))
+	if !ok {
+		id, inserted, err := insertIdentityRow(dialect, ops, args[0])
+		if err != nil {
+			return 0, false, err
+		}
+		identity = batchIdentity{id: id, stored: !inserted}
+		if identity.stored && !replay.appliedInBatch(id) {
+			var one int
+			err := ops.queryRow(appliedTransactionExistsSQL, id).Scan(&one)
+			switch {
+			case err == nil:
+				identity.applied = true
+			case !errors.Is(err, sql.ErrNoRows):
+				return 0, false, fmt.Errorf(
+					"read applied transaction: %w", err,
+				)
+			}
+		}
+	}
+	blockID, err := resolveBlockID(
+		ops.queryRow, ops.exec, args[1], ops.blockIDs, dialect != "postgres",
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	created := replay.queueApplied(
+		identity, append([]any{identity.id, blockID}, args[2:]...),
+	)
+	return identity.id, created, nil
 }
 
 // countInsert counts the identity insert, which runs on a prepared
@@ -712,6 +778,24 @@ func (a *transactionBatchAccumulator) resetStatement() {
 		_ = a.transactionInsert.Close()
 		a.transactionInsert = nil
 	}
+	a.blockIDs = nil
+	a.txIDs = nil
+}
+
+// historicalCertificateDeltas is the stake refresh the certificates of a
+// historical replay owe the live aggregate. A replay that leaves account state
+// to a final rebuild owes none. One that applies the reward credits and
+// debits as it goes (DebitWithdrawals) has no rebuild before the epoch
+// boundaries it crosses read the aggregate, so each registration, delegation
+// and deregistration must reach its row as it does on live ingestion.
+func historicalCertificateDeltas(
+	a *transactionBatchAccumulator,
+	refs []models.StakeCredentialRef,
+) []stakeCredentialDelta {
+	if a == nil || !a.debitWithdrawals {
+		return nil
+	}
+	return refsToStakeCredentialDeltas(refs)
 }
 
 // SetDebitWithdrawals selects whether withdrawals applied through this
@@ -732,11 +816,17 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.opCertOrder = nil
 	a.nonces = nil
 	a.overlay = nil
+	a.replay = nil
+	a.offsets = nil
+	a.prepared = nil
 }
 
-// Len reports pending metadata rows for the API backfill batch bound.
+// Len reports pending metadata rows for the IndexerDB writer batch bound.
 func (a *transactionBatchAccumulator) Len() int {
 	length := len(a.stakeDeltaOrder) + len(a.opCertOrder) + len(a.nonces)
+	if a.replay != nil {
+		length += len(a.replay.pending) + len(a.replay.addresses)
+	}
 	for i := range a.rows.entries {
 		length += len(a.rows.entries[i].rows)
 	}
@@ -744,7 +834,7 @@ func (a *transactionBatchAccumulator) Len() int {
 }
 
 // EstimatedSizeBytes reports queued SQL argument payload and per-value
-// overhead for the API backfill memory bound. It is an estimate, not RSS.
+// overhead for the IndexerDB writer memory bound. It is an estimate, not RSS.
 func (a *transactionBatchAccumulator) EstimatedSizeBytes() int64 {
 	if !a.rows.trackSize {
 		return 0
@@ -754,16 +844,6 @@ func (a *transactionBatchAccumulator) EstimatedSizeBytes() int64 {
 
 func (a *transactionBatchAccumulator) EnableSizeTracking() {
 	a.rows.enableSizeTracking()
-}
-
-// SetBackfillBatchLimitCallbacks lets API backfill bound temporary detail
-// rows and account for rows flushed into its open SQL transaction.
-func (a *transactionBatchAccumulator) SetBackfillBatchLimitCallbacks(
-	remaining func() (int64, int),
-	flushed func(int64),
-) {
-	a.backfillBatchLimits = remaining
-	a.backfillBatchFlushed = flushed
 }
 
 func (s *Store) NewBatchAccumulator() types.MetadataBatchAccumulator {
@@ -793,7 +873,7 @@ func (s *Store) FlushBatch(
 	}
 	if !batched.rows.empty() || len(batched.stakeDeltaOrder) > 0 ||
 		len(batched.opCertOrder) > 0 || len(batched.nonces) > 0 ||
-		batched.overlay != nil {
+		batched.overlay != nil || batched.replay != nil {
 		if err := s.flushBlockNonces(batched, txn); err != nil {
 			return err
 		}
@@ -806,6 +886,16 @@ func (s *Store) FlushBatch(
 				if batched.overlay != nil {
 					return s.flushOverlay(ctx, db, batched)
 				}
+				if err := s.writeReplayOutputs(ctx, db, batched); err != nil {
+					return err
+				}
+				if err := s.writeQueuedApplied(ctx, db, batched); err != nil {
+					return err
+				}
+				// The spends' stake deltas join the queue below.
+				if err := s.flushReplayQueue(ctx, db, batched); err != nil {
+					return err
+				}
 				if err := batched.rows.flush(
 					ctx, db, s, s.dialect.ParameterLimit(),
 				); err != nil {
@@ -817,10 +907,17 @@ func (s *Store) FlushBatch(
 			return err
 		}
 	}
-	if transaction != nil && batched.overlay != nil {
+	if transaction != nil && (batched.overlay != nil || batched.replay != nil) {
 		transaction.setOverlayAccumulator(nil)
 	}
+	// The resolved identity ids stay valid for the rest of the SQL
+	// transaction, which may flush more than once; its end or rollback
+	// drops them.
+	blockIDs, txIDs := batched.blockIDs, batched.txIDs
 	accumulator.Reset()
+	if transaction != nil {
+		batched.blockIDs, batched.txIDs = blockIDs, txIDs
+	}
 	return nil
 }
 
@@ -892,7 +989,7 @@ func (s *Store) SetTransactionBatched(
 }
 
 // SetTransactionBatchedHistorical is the historical-replay variant. It keeps
-// the public MetadataStore contract stable while allowing API backfill to
+// the public MetadataStore contract stable while allowing the IndexerDB writer to
 // preserve snapshot-boundary reward balances instead of applying live-slot
 // withdrawal sufficiency checks.
 func (s *Store) SetTransactionBatchedHistorical(
@@ -967,22 +1064,17 @@ func (s *Store) NewLeiosClosureBatchAccumulator() types.MetadataBatchAccumulator
 	}
 }
 
-// NewValidatedBlockBatchAccumulator defers API indexes while keeping every
-// stateful transaction effect visible to subsequent validation.
-func (s *Store) NewValidatedBlockBatchAccumulator() types.MetadataBatchAccumulator {
-	if s.storageMode != types.StorageModeAPI {
-		return nil
-	}
-	return &transactionBatchAccumulator{
-		sqlite:               s.dialect.Name() == "sqlite",
-		validatedAPIRowsOnly: true,
-		sqlOperations:        s.sqlOperations,
-		store:                s,
-	}
+func (a *transactionBatchAccumulator) apiRowsOnly() bool {
+	return a.leiosAPIRowsOnly
 }
 
-func (a *transactionBatchAccumulator) apiRowsOnly() bool {
-	return a.leiosAPIRowsOnly || a.validatedAPIRowsOnly
+// queuesReplay reports whether a write through the accumulator joins its
+// replay batch's queue; see replayQueue.
+func (a *transactionBatchAccumulator) queuesReplay(
+	historicalBackfill bool,
+	txn types.Txn,
+) bool {
+	return historicalBackfill && txn != nil && !a.apiRowsOnly()
 }
 
 // LeiosClosureRowsOnly identifies the ordered API-detail accumulator.
@@ -998,8 +1090,7 @@ func (s *Store) SetTransactionLeiosClosureBatched(
 	txn types.Txn, protocolMajor uint64,
 ) error {
 	acc, ok := accumulator.(*transactionBatchAccumulator)
-	if !ok || !acc.leiosAPIRowsOnly ||
-		(acc.overlay != nil && !acc.overlay.retainHistory) {
+	if !ok || !acc.leiosAPIRowsOnly {
 		return errors.New("closure batching requires an API-only accumulator")
 	}
 	if txn == nil {
@@ -1115,22 +1206,46 @@ func (s *Store) setTransactionWithAccumulator(
 	if transaction == nil {
 		return errors.New("set transaction: nil transaction")
 	}
+	if s.liveUtxo != nil {
+		// The ledger's store: the LedgerDB holds every ledger effect of the
+		// transaction and its index entry, and the IndexerDB writer records
+		// its history, so nothing is kept here.
+		return nil
+	}
 	hash := transaction.Hash().Bytes()
+	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
+	// Rows prepared ahead replace the derivation only on the replay-batch
+	// path, whose detail rows reach the accumulator whole: a write that may
+	// flush them early depends on the order they are queued across shapes.
+	var prepared *preparedTransaction
+	if batchedAccumulator != nil {
+		prepared = batchedAccumulator.takePrepared(hash, point.Slot, index)
+		if !batchedAccumulator.queuesReplay(historicalBackfill, txn) ||
+			batchedAccumulator.overlay != nil {
+			prepared = nil
+		}
+	}
+	locate := payloadLocate(payloadLocatorFor(txn, batchedAccumulator))
+	offsets := cborOffsetsFor(txn, batchedAccumulator)
+	var txOffset []byte
+	if offsets != nil {
+		txOffset = offsets.TransactionCborOffset(hash)
+	}
 	var (
 		metadataValue  []byte
 		metadataLabels []labelcodec.Entry
 	)
-	if transaction.Metadata() != nil &&
-		s.storageMode == types.StorageModeAPI {
+	if prepared != nil {
+		metadataValue = prepared.metadataValue
+	} else {
 		var err error
-		metadataValue, metadataLabels, err = labelcodec.EncodeAndExtract(
-			transaction.Metadata(),
+		metadataValue, metadataLabels, err = s.transactionMetadata(
+			transaction, locate,
 		)
 		if err != nil {
-			return fmt.Errorf("extract transaction metadata: %w", err)
+			return err
 		}
 	}
-	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
 	if batchedAccumulator != nil && txn == nil {
 		defer batchedAccumulator.resetStatement()
 	}
@@ -1143,7 +1258,7 @@ func (s *Store) setTransactionWithAccumulator(
 	if batchedAccumulator != nil {
 		overlay = batchedAccumulator.overlay
 	}
-	if overlay != nil && overlay.retainHistory {
+	if overlay != nil {
 		if !batchedAccumulator.leiosAPIRowsOnly ||
 			!tolerateConsumedInputConflict ||
 			historicalBackfill ||
@@ -1172,34 +1287,38 @@ func (s *Store) setTransactionWithAccumulator(
 		transactionIsNew   bool
 		batchedStakeDeltas []stakeCredentialDelta
 		repairedUtxoIDs    []int64
+		// replay is the batch's queue when this write joins it, and the
+		// remaining variables what this write adds to it on success.
+		replay           *replayQueue
+		stagedSpends     []pendingSpend
+		producedForBatch []models.Utxo
+		producedInBatch  []bool
 	)
+	if overlay == nil && batchedAccumulator != nil &&
+		batchedAccumulator.queuesReplay(historicalBackfill, txn) {
+		if batchedAccumulator.replay == nil {
+			batchedAccumulator.replay = newReplayQueue()
+		}
+		replay = batchedAccumulator.replay
+		replay.stagedAddresses = nil
+		replay.stagedEdges = nil
+		replay.stagedFresh = false
+		replay.stagedOutputs = replayOutputs{}
+		if transaction, ok := txn.(*sqlTxn); ok {
+			// Its handles now carry the read barrier.
+			transaction.setOverlayAccumulator(batchedAccumulator)
+		}
+	}
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			if historicalBackfill && txn != nil &&
-				batchedAccumulator != nil &&
-				batchedAccumulator.backfillBatchLimits != nil {
-				staged.enableSizeTracking()
-				maxBytes, maxRows := batchedAccumulator.backfillBatchLimits()
-				staged.setFlushLimit(
-					maxBytes,
-					maxRows,
-					func() error {
-						return staged.flush(
-							ctx, db, s, s.dialect.ParameterLimit(),
-						)
-					},
-					batchedAccumulator.backfillBatchFlushed,
-					batchedAccumulator.backfillBatchLimits,
-				)
-			}
+			phase := startPhases(ctx, "dingo.sqlstore.tx.prepare")
+			defer phase.end()
 			var (
 				collateralFee uint64
 				err           error
 			)
-			if s.liveUtxo != nil {
-				collateralFee, err = s.liveCollateralFee(txn, transaction)
-			} else if overlay != nil {
+			if overlay != nil {
 				collateralFee, err = overlay.collateralFee(
 					ctx, db, transaction,
 				)
@@ -1211,23 +1330,18 @@ func (s *Store) setTransactionWithAccumulator(
 			if err != nil {
 				return err
 			}
-			if overlay != nil && !overlay.retainHistory {
-				transactionID, err = overlay.stageTransaction(
-					hash,
-					point.Hash,
-					metadataValue,
-					point.Slot,
-					transaction.Type(),
-					decimalUint64(transactionFee(transaction)),
-					decimalUint64(types.Uint64(collateralFee)),
-					decimalUint64(types.Uint64(transaction.TTL())),
-					index,
-					transaction.IsValid(),
-				)
-				transactionIsNew = true
-			} else if batched := batchedAccumulator; batched != nil {
+			phase.next(ctx, "dingo.sqlstore.tx.identity")
+			if batched := batchedAccumulator; batched != nil {
 				var id uint
-				id, transactionIsNew, err = batched.insertTransaction(ctx, db,
+				insert := batched.insertTransaction
+				if replay != nil {
+					insert = func(
+						ctx context.Context, db queryer, args ...any,
+					) (uint, bool, error) {
+						return batched.queueTransaction(ctx, db, replay, args...)
+					}
+				}
+				id, transactionIsNew, err = insert(ctx, db,
 					hash,
 					point.Hash,
 					metadataValue,
@@ -1238,6 +1352,7 @@ func (s *Store) setTransactionWithAccumulator(
 					decimalUint64(types.Uint64(transaction.TTL())),
 					index,
 					transaction.IsValid(),
+					txOffset,
 				)
 				transactionID = int64(id)
 			} else {
@@ -1252,29 +1367,34 @@ func (s *Store) setTransactionWithAccumulator(
 					decimalUint64(types.Uint64(transaction.TTL())),
 					index,
 					transaction.IsValid(),
+					txOffset,
 				)
 			}
 			if err != nil {
 				return fmt.Errorf("create transaction %x: %w", hash, err)
 			}
 			if ledgerContextSlot != nil {
-				if err := recordTransactionLedgerContext(ctx, db, transactionID, *ledgerContextSlot, !s.poolsDrained()); err != nil {
+				if err := recordTransactionLedgerContext(ctx, db, transactionID, *ledgerContextSlot); err != nil {
 					return err
 				}
 			}
-			s.applyTransactionMetadataLabels(
-				&staged,
-				transactionID,
-				point.Slot,
-				metadataLabels,
-			)
-			s.applyTransactionAssetMintBurn(
-				transaction,
-				hash,
-				point.Slot,
-				index,
-				&staged,
-			)
+			if prepared != nil {
+				staged.addNamingTransaction(&prepared.content, transactionID)
+			} else {
+				s.applyTransactionMetadataLabels(
+					&staged,
+					transactionID,
+					point.Slot,
+					metadataLabels,
+				)
+				s.applyTransactionAssetMintBurn(
+					transaction,
+					hash,
+					point.Slot,
+					index,
+					&staged,
+				)
+			}
 			// Collected here and merged with this transaction's UTxO-driven
 			// refresh below rather than refreshed immediately: see the
 			// mergeStakeCredentialRefs call beside stakeRefs for why.
@@ -1310,42 +1430,50 @@ func (s *Store) setTransactionWithAccumulator(
 					return err
 				}
 			}
-			collateralReturn := transaction.CollateralReturn()
-			producedModels := make(
-				[]models.Utxo,
-				0,
-				len(transaction.Produced()),
+			phase.next(ctx, "dingo.sqlstore.tx.produced")
+			var (
+				producedModels   []models.Utxo
+				collateralReturn []bool
 			)
-			for _, produced := range transaction.Produced() {
-				model, err := models.UtxoLedgerToModel(produced, point.Slot)
-				if err != nil {
-					return fmt.Errorf(
-						"convert output %d: %w",
-						produced.Id.Index(),
-						err,
-					)
-				}
-				if collateralReturn != nil &&
-					produced.Output == collateralReturn {
-					id := uint(transactionID)
-					model.CollateralReturnForTxID = &id
-				} else {
-					id := uint(transactionID)
-					model.TransactionID = &id
-				}
-				producedModels = append(producedModels, model)
-			}
-			if overlay != nil {
-				var produced, consumed, skipped []stakeCredentialDelta
-				produced, consumed, skipped, err = s.setTransactionOverlayUtxos(
-					ctx, db, overlay, transaction, point, transactionID,
-					producedModels, uniqueConsumedInputs(transaction),
+			if prepared != nil {
+				producedModels = prepared.produced
+				collateralReturn = prepared.collateralReturn
+			} else {
+				producedModels, collateralReturn, err = producedUtxoModels(
+					transaction, point.Slot, offsets,
 				)
 				if err != nil {
 					return err
 				}
+			}
+			nameProducedUtxoModels(
+				producedModels, collateralReturn, transactionID, index,
+			)
+			if overlay != nil {
+				if overlay.err != nil {
+					return overlay.err
+				}
+				// The overlay stages outputs and resolves inputs in memory;
+				// no utxo statement runs.
+				var produced, consumed, skipped []stakeCredentialDelta
+				produced, err = overlay.create(producedModels)
+				if err != nil {
+					return err
+				}
+				phase.next(ctx, "dingo.sqlstore.tx.spend")
+				consumed, skipped, err = overlay.consume(
+					ctx, db, uniqueConsumedInputs(transaction), point.Slot,
+					transaction.Hash().Bytes(), transactionID,
+				)
+				if err != nil {
+					return err
+				}
+				phase.next(ctx, "dingo.sqlstore.tx.supply_stake")
 				if historicalBackfill {
 					batchedStakeDeltas = mergeStakeCredentialDeltas(
+						historicalCertificateDeltas(
+							batchedAccumulator, certificateRefs,
+						),
 						consumed, produced,
 					)
 					return nil
@@ -1356,54 +1484,15 @@ func (s *Store) setTransactionWithAccumulator(
 					skipped,
 					produced,
 				)
-				if overlay.retainHistory {
-					for i := range producedModels {
-						output := overlay.created[newOverlayKey(producedModels[i].TxId, producedModels[i].OutputIdx)]
-						producedModels[i].ID = uint(output.id)
-					}
-					if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew); err != nil {
-						return err
-					}
-					if err := staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit()); err != nil {
-						return err
-					}
-					return nil
+				for i := range producedModels {
+					output := overlay.created[newOverlayKey(producedModels[i].TxId, producedModels[i].OutputIdx)]
+					producedModels[i].ID = uint(output.id)
 				}
-				return nil
-			}
-			if s.liveUtxo != nil {
-				// The live UTxO set holds the outputs. reward_live_stake still
-				// carries their stake: produced outputs add theirs from the
-				// row models, spent inputs subtract theirs from the set as
-				// this transaction sees it.
-				produced, err := liveProducedStakeDeltas(producedModels)
-				if err != nil {
+				phase.next(ctx, "dingo.sqlstore.tx.api_details")
+				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil, false); err != nil {
 					return err
 				}
-				consumed, err := s.liveConsumedStakeDeltas(txn, transaction)
-				if err != nil {
-					return err
-				}
-				deltas := mergeStakeCredentialDeltas(
-					refsToStakeCredentialDeltas(certificateRefs),
-					consumed,
-					produced,
-				)
-				// Applied now, never queued for a batch flush: the live set
-				// is staged only after this write, so a credential re-sum
-				// here sees the set before this transaction and must add
-				// the transaction's own change, which a flush after staging
-				// would count twice.
-				if err := s.refreshRewardLiveStakeDeltas(
-					context.WithValue(ctx, liveUtxoPreWriteKey{}, true),
-					db, deltas, point.Slot,
-				); err != nil {
-					return err
-				}
-				if batchedAccumulator != nil {
-					return nil
-				}
-				return staged.flush(ctx, db, s, s.dialect.ParameterLimit())
+				return staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit())
 			}
 			producedModelPtrs := make([]*models.Utxo, len(producedModels))
 			for i := range producedModels {
@@ -1413,12 +1502,24 @@ func (s *Store) setTransactionWithAccumulator(
 			if batchedAccumulator != nil {
 				deferredRows = &staged
 			}
-			producedInserted, err := s.insertUtxoModelsChecked(
-				ctx, db, producedModelPtrs, true, deferredRows,
-			)
+			var producedInserted []bool
+			// Outputs of a transaction applied for the first time, whose
+			// identity row the batch inserted, cannot conflict, so the
+			// batch writes them together; see replayQueue.
+			if replay != nil && replay.stagedFresh &&
+				s.dialect.Name() == "sqlite" {
+				producedInserted, err = s.stageReplayOutputs(
+					ctx, db, replay, producedModelPtrs, deferredRows,
+				)
+			} else {
+				producedInserted, err = s.insertUtxoModelsChecked(
+					ctx, db, producedModelPtrs, true, deferredRows,
+				)
+			}
 			if err != nil {
 				return fmt.Errorf("create transaction outputs: %w", err)
 			}
+			producedForBatch, producedInBatch = producedModels, producedInserted
 			if batchedAccumulator != nil && s.storageMode == types.StorageModeAPI {
 				for i, created := range producedInserted {
 					if !created {
@@ -1442,6 +1543,7 @@ func (s *Store) setTransactionWithAccumulator(
 					producedStakeDeltas = append(producedStakeDeltas, gain)
 				}
 			}
+			phase.next(ctx, "dingo.sqlstore.tx.api_details")
 			if err := s.applyTransactionAPIDetails(
 				ctx,
 				db,
@@ -1452,6 +1554,9 @@ func (s *Store) setTransactionWithAccumulator(
 				producedModels,
 				&staged,
 				transactionIsNew,
+				locate,
+				replay,
+				prepared != nil,
 			); err != nil {
 				return err
 			}
@@ -1468,154 +1573,56 @@ func (s *Store) setTransactionWithAccumulator(
 					return err
 				}
 			}
-			// spentRefs holds only the inputs this write actually moved from
-			// live to deleted, and is what the live-stake delta is derived
-			// from. skippedRefs holds the inputs whose UPDATE matched nothing
-			// because the row was already spent -- by an earlier certified
-			// endorser block on the Leios closure path, or by an earlier
-			// application of this same transaction. Those changed nothing in
-			// the utxo table, so they contribute no delta; they
-			// are still refreshed at zero delta so the set of credentials this
-			// write touches is unchanged from the full-scan path.
-			var spentRefs []models.UtxoId
-			if s.dialect.Name() != "sqlite" {
-				spentRefs = make(
-					[]models.UtxoId,
-					0,
-					len(transaction.Consumed()),
-				)
-			}
-			var skippedRefs []models.UtxoId
+			// Only an input this write spent contributes a stake delta. An
+			// input whose output already has a spend row -- an earlier
+			// certified endorser block on the Leios closure path, or an
+			// earlier application of this same transaction -- changed
+			// nothing, so it is refreshed at zero delta: the set of
+			// credentials this write touches stays what a full scan would
+			// find.
+			phase.next(ctx, "dingo.sqlstore.tx.spend")
+			var skippedStakeDeltas []stakeCredentialDelta
 			consumedStakeDeltas := make(
 				[]stakeCredentialDelta, 0, len(transaction.Consumed()),
 			)
-			u := s.utxoSQL()
 			uniqueConsumed := uniqueConsumedInputs(transaction)
+			if replay != nil {
+				// The spends and their stake deltas are written with the
+				// batch; see replayQueue.
+				stagedSpends, err = replay.stageSpends(
+					uniqueConsumed, point.Slot, transactionID,
+					tolerateConsumedInputConflict,
+				)
+				if err != nil {
+					return err
+				}
+				uniqueConsumed = nil
+			}
 			for start := 0; start < len(uniqueConsumed); start += utxoSpendBatchSize {
 				end := min(start+utxoSpendBatchSize, len(uniqueConsumed))
-				batch := uniqueConsumed[start:end]
-				updated := make(map[string]struct{}, len(batch))
-				if s.dialect.Name() == "sqlite" && len(batch) > 1 {
-					query := consumeUtxosBatchQuery(len(batch), true)
-					args := make([]any, 0, 2+len(batch)*4)
-					args = append(args, point.Slot, transactionID)
-					for _, ref := range batch {
-						args = u.bindRef(args, ref.Hash, ref.Idx)
-					}
-					rows, err := s.queryRowsCached(ctx, db, query, args...)
-					if err != nil {
-						return err
-					}
-					updatedRows, deltas, scanErr := scanConsumedUtxoRows(
-						rows,
-						true,
-					)
-					if scanErr != nil {
-						return scanErr
-					}
-					updated = updatedRows
-					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
-				} else if s.dialect.Name() == "sqlite" {
-					rows, err := s.queryRowsCached(
-						ctx, db, consumeUtxoSQLiteReturningSQL,
-						u.bindRef(
-							[]any{point.Slot, transactionID},
-							batch[0].Hash, batch[0].Idx,
-						)...,
-					)
-					if err != nil {
-						return err
-					}
-					updatedRows, deltas, scanErr := scanConsumedUtxoRows(
-						rows, true,
-					)
-					if scanErr != nil {
-						return scanErr
-					}
-					updated = updatedRows
-					consumedStakeDeltas = append(consumedStakeDeltas, deltas...)
-				} else {
-					for _, ref := range batch {
-						result, err := s.execCached(
-							ctx, db, consumeUtxoSQL,
-							point.Slot, transactionID, ref.Hash, ref.Idx,
-						)
-						if err != nil {
-							return err
-						}
-						affected, err := result.RowsAffected()
-						if err != nil {
-							return err
-						}
-						if affected > 0 {
-							updated[utxoIdentityKey(ref.Hash, ref.Idx)] = struct{}{}
-						}
-					}
+				spent, skipped, err := s.spendUtxos(
+					ctx, db, uniqueConsumed[start:end],
+					point.Slot, transactionID,
+					tolerateConsumedInputConflict,
+				)
+				if err != nil {
+					return err
 				}
-
-				for _, utxoID := range batch {
-					if _, ok := updated[utxoIdentityKey(utxoID.Hash, utxoID.Idx)]; ok {
-						if s.dialect.Name() != "sqlite" {
-							spentRefs = append(spentRefs, utxoID)
-						}
-						continue
-					}
-					if !historicalBackfill {
-						skippedRefs = append(skippedRefs, utxoID)
-					}
-					var (
-						deletedSlot uint64
-						spentBy     sql.NullInt64
-					)
-					err = s.queryRowCached(ctx, db, u.getSpendState,
-						u.refArgs(utxoID.Hash, utxoID.Idx)...,
-					).Scan(&deletedSlot, &spentBy)
-					if errors.Is(err, sql.ErrNoRows) {
-						continue
-					}
-					if err != nil {
-						return err
-					}
-					if spentBy.Valid && spentBy.Int64 == transactionID {
-						continue
-					}
-					if deletedSlot == 0 && !spentBy.Valid {
-						return fmt.Errorf(
-							"consume UTxO %x#%d: row was not updated",
-							utxoID.Hash,
-							utxoID.Idx,
-						)
-					}
-					if tolerateConsumedInputConflict {
-						continue
-					}
-					return fmt.Errorf(
-						"%w: %x:%d (already spent_at_tx_id=%v deleted_slot=%d, this_tx_id=%d)",
-						types.ErrUtxoConflict,
-						utxoID.Hash,
-						utxoID.Idx,
-						spentBy.Int64,
-						deletedSlot,
-						transactionID,
-					)
+				consumedStakeDeltas = append(consumedStakeDeltas, spent...)
+				if !historicalBackfill {
+					skippedStakeDeltas = append(skippedStakeDeltas, skipped...)
 				}
 			}
+			phase.next(ctx, "dingo.sqlstore.tx.supply_stake")
 			if historicalBackfill {
-				if s.dialect.Name() != "sqlite" {
-					consumedStakeDeltas, err = s.queryUtxoStakeConsumedDeltas(
-						ctx,
-						db,
-						spentRefs,
-					)
-					if err != nil {
-						return err
-					}
-				}
 				// Historical replay defers account-derived fields to the final
 				// rebuild, but it still changes the live UTxO set. Keep its
 				// running stake totals aligned with the outputs it inserts and
 				// inputs it spends.
 				batchedStakeDeltas = mergeStakeCredentialDeltas(
+					historicalCertificateDeltas(
+						batchedAccumulator, certificateRefs,
+					),
 					consumedStakeDeltas,
 					producedStakeDeltas,
 				)
@@ -1624,31 +1631,6 @@ func (s *Store) setTransactionWithAccumulator(
 				}
 				return s.refreshRewardLiveStakeDeltas(
 					ctx, db, batchedStakeDeltas, point.Slot,
-				)
-			}
-			if s.dialect.Name() != "sqlite" {
-				consumedStakeDeltas, err = s.queryUtxoStakeConsumedDeltas(
-					ctx,
-					db,
-					spentRefs,
-				)
-				if err != nil {
-					return err
-				}
-			}
-			// An input this write did not actually spend still names a
-			// credential the full-scan path would have refreshed, so keep it
-			// in the touch set at zero delta rather than dropping it.
-			var skippedStakeDeltas []stakeCredentialDelta
-			if len(skippedRefs) > 0 {
-				skippedStakeRefs, err := queryUtxoStakeRefs(
-					ctx, db, u, skippedRefs, false,
-				)
-				if err != nil {
-					return err
-				}
-				skippedStakeDeltas = refsToStakeCredentialDeltas(
-					skippedStakeRefs,
 				)
 			}
 			// Merge every credential this transaction touched -- via its
@@ -1680,15 +1662,13 @@ func (s *Store) setTransactionWithAccumulator(
 			)
 		},
 	)
-	if err == nil && staged.flushErr != nil {
-		err = fmt.Errorf(
-			"flushing bounded metadata rows: %w", staged.flushErr,
-		)
-	}
 	if err != nil || batchedAccumulator == nil {
 		return err
 	}
-	retained := batchedAccumulator.overlay != nil && batchedAccumulator.overlay.retainHistory
+	if replay != nil {
+		replay.commit(producedForBatch, producedInBatch, stagedSpends)
+	}
+	retained := batchedAccumulator.overlay != nil
 	if !batchedAccumulator.apiRowsOnly() || retained {
 		if err := batchedAccumulator.addStakeDeltas(batchedStakeDeltas, point.Slot); err != nil {
 			return err
@@ -1743,6 +1723,10 @@ func (s *Store) SetGapBlockTransaction(
 			if err != nil {
 				return err
 			}
+			var txOffset []byte
+			if offsets := cborOffsetsFor(txn, nil); offsets != nil {
+				txOffset = offsets.TransactionCborOffset(hash)
+			}
 			rowID, _, err := s.insertTransactionUnbatched(
 				ctx,
 				db,
@@ -1756,6 +1740,7 @@ func (s *Store) SetGapBlockTransaction(
 				decimalUint64(types.Uint64(transaction.TTL())),
 				index,
 				transaction.IsValid(),
+				txOffset,
 			)
 			transactionID := rowID
 			if err != nil {
@@ -1788,12 +1773,17 @@ func (s *Store) SetGenesisTransaction(
 	outputs []models.Utxo,
 	txn types.Txn,
 ) error {
+	if s.liveUtxo != nil {
+		// The ledger's store: the LedgerDB holds the genesis outputs and
+		// the transaction's index entry.
+		return nil
+	}
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			id, _, err := s.insertTransactionUnbatched(
 				ctx, db,
-				hash, blockHash, nil, 0, 0, "0", "0", "0", 0, true,
+				hash, blockHash, nil, 0, 0, "0", "0", "0", 0, true, nil,
 			)
 			if err != nil {
 				return fmt.Errorf(
@@ -1807,10 +1797,8 @@ func (s *Store) SetGenesisTransaction(
 			for i := range outputs {
 				outputs[i].ID = 0
 				outputs[i].TransactionID = &transactionID
-				if s.liveUtxo == nil {
-					if err := s.insertUtxoModel(ctx, db, &outputs[i], true); err != nil {
-						return err
-					}
+				if err := s.insertUtxoModel(ctx, db, &outputs[i], true); err != nil {
+					return err
 				}
 				refs = append(refs, models.NewStakeCredentialRef(
 					outputs[i].CredentialTag,
@@ -1852,7 +1840,7 @@ const (
 	rollbackIdentityDelete = `DELETE FROM "transaction" WHERE id IN (`
 	rollbackIdentityGuard  = `)
   AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.tx_id = "transaction".id)
-  AND NOT EXISTS (SELECT 1 FROM utxo u WHERE u.spent_at_tx_id = "transaction".id)
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend sp WHERE sp.spender_tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo_reference_edge e WHERE e.tx_id = "transaction".id)
   AND NOT EXISTS (SELECT 1 FROM utxo_collateral_edge e WHERE e.tx_id = "transaction".id)`
 )
@@ -1893,13 +1881,11 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 			}
 			// The delete below removes these transactions' certificate and
 			// context rows, the keys their pool certificates rank by. A
-			// drained pools family has no pool rows to refresh.
+			// store without pool rows has none to refresh.
 			var poolHashes [][]byte
-			if !s.poolsDrained() {
-				poolHashes, err = poolHashesOfTransactions(ctx, db, txIDs)
-				if err != nil {
-					return err
-				}
+			poolHashes, err = poolHashesOfTransactions(ctx, db, txIDs)
+			if err != nil {
+				return err
 			}
 			refs := []models.StakeCredentialRef{}
 			for start := 0; start < len(txIDs); start += 400 {
@@ -1936,8 +1922,7 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 					)
 				}
 				if _, err := db.ExecContext(ctx, `
-UPDATE utxo SET spent_at_tx_id = NULL, deleted_slot = 0
-WHERE spent_at_tx_id IN (`+bindPlaceholders(len(idArgs))+`)`,
+DELETE FROM utxo_spend WHERE spender_tx_id IN (`+bindPlaceholders(len(idArgs))+`)`,
 					idArgs...,
 				); err != nil {
 					return err
@@ -1964,11 +1949,22 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 			); err != nil {
 				return err
 			}
+			// An asset's first event is its earliest, so it survives a
+			// rollback unless every event of the asset is after the slot.
+			if _, err := db.ExecContext(ctx, `
+DELETE FROM minted_asset WHERE first_slot > ?`,
+				slot,
+			); err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(
 				ctx,
 				`DELETE FROM applied_transaction WHERE slot > ?`,
 				slot,
 			); err != nil {
+				return err
+			}
+			if err := s.rollbackContentRows(ctx, db, slot); err != nil {
 				return err
 			}
 			// A rolled-back transaction's identity row is deleted unless
@@ -2007,7 +2003,7 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 // natively; MySQL's dialect layer emulates it from the insert result.
 const insertUtxoQuery = `-- name: InsertUtxo :one
 INSERT INTO utxo (` + utxoInsertColumns + `
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (` + utxoInsertValues + `)
 RETURNING id`
 
 // utxoSQL.insertIgnore leaves an existing output untouched: its conflict
@@ -2111,8 +2107,10 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 		}
 		if err == nil {
 			// An import can create an output before its producer is
-			// applied. The row already carries the producer's id; only the
-			// collateral-return marker is missing.
+			// applied. The row already carries the producer's id; it lacks
+			// the collateral-return marker, and its creation position is
+			// restamped from the application row as repairConflictedUtxoHead
+			// does.
 			//
 			// The stake credential deliberately is not repaired here. A
 			// pointer address's credential is not stored on the row at all
@@ -2122,9 +2120,20 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 				ctx,
 				`-- name: RepairConflictedUtxoByID :exec
 UPDATE utxo
-SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?)
+SET collateral_return_for_tx_id = COALESCE(collateral_return_for_tx_id, ?),
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction AS a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction AS a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    ),
+    cbor_offset = COALESCE(?, cbor_offset)
 WHERE id = ?`,
 				params.CollateralReturnForTxID,
+				params.CborOffset,
 				id,
 			)
 		}
@@ -2133,6 +2142,11 @@ WHERE id = ?`,
 		return false, err
 	}
 	utxo.ID = uint(id)
+	if inserted {
+		if err := s.persistUtxoSpend(ctx, db, id, &resolved); err != nil {
+			return false, err
+		}
+	}
 	// A pointer address names a certificate position rather than carrying a
 	// credential, so the position is recorded alongside the output and
 	// resolved when stake is computed. This runs on the
@@ -2191,7 +2205,7 @@ func (s *Store) persistUtxoRelationsWithoutAssets(
 			return err
 		}
 		addressRows.dropUtxoAddress(int64(id))
-		addressRows.add(utxoAddressShape, int64(id), address)
+		queueUtxoAddress(addressRows, int64(id), address, utxo)
 	} else if err := s.persistUtxoAddress(ctx, db, int64(id), utxo); err != nil {
 		return err
 	}
@@ -2210,21 +2224,47 @@ func (s *Store) persistUtxoRelationsWithDeferredAssets(
 	id uint,
 	rows *rowBatch,
 ) error {
+	return s.queueUtxoRelations(ctx, db, utxo, id, rows, nil)
+}
+
+// queueUtxoRelations queues the address and asset rows of a new output on
+// rows. Its pointer and reference-script rows are queued on relations when
+// that is set, and written now otherwise.
+func (s *Store) queueUtxoRelations(
+	ctx context.Context,
+	db queryer,
+	utxo *models.Utxo,
+	id uint,
+	rows *rowBatch,
+	relations *rowBatch,
+) error {
 	utxo.ID = id
 	if s.storageMode == types.StorageModeAPI {
 		address, err := utxoAddress(utxo)
 		if err != nil {
 			return err
 		}
-		rows.add(utxoAddressShape, int64(id), address)
+		queueUtxoAddress(rows, int64(id), address, utxo)
 	}
-	if err := persistUtxoPointer(ctx, db, int64(id), utxo.Pointer); err != nil {
-		return err
-	}
-	if err := s.persistUtxoReferenceScript(
-		ctx, db, id, utxo.ReferenceScriptHash,
-	); err != nil {
-		return err
+	if relations != nil {
+		queueUtxoPointer(relations, int64(id), utxo.Pointer)
+		if s.storageMode == types.StorageModeAPI &&
+			len(utxo.ReferenceScriptHash) != 0 {
+			relations.add(
+				utxoReferenceScriptShape, int64(id), utxo.ReferenceScriptHash,
+			)
+		}
+	} else {
+		if err := persistUtxoPointer(
+			ctx, db, int64(id), utxo.Pointer,
+		); err != nil {
+			return err
+		}
+		if err := s.persistUtxoReferenceScript(
+			ctx, db, id, utxo.ReferenceScriptHash,
+		); err != nil {
+			return err
+		}
 	}
 	for i := range utxo.Assets {
 		if !s.storesUtxoAssets() {
@@ -2350,9 +2390,6 @@ func (s *Store) applyTransactionWithdrawals(
 	txn types.Txn,
 	batchedAccumulator *transactionBatchAccumulator,
 ) error {
-	if s.familyDrained(nodesettings.FamilyAccounts) {
-		return nil
-	}
 	for address, amount := range transaction.Withdrawals() {
 		if address == nil || amount == nil {
 			continue
@@ -2449,44 +2486,51 @@ func (s *Store) applyTransactionWithdrawals(
 		if amount.Sign() == 0 {
 			continue
 		}
-		// Historical API backfill replays withdrawals before the imported
+		// Historical replay applies withdrawals before the imported
 		// snapshot balance's intervening credits are available. Record the
 		// withdrawal history, but leave that trusted boundary balance untouched,
 		// unless the caller replays the credits too. A debited replay may reach
 		// an account deregistered since, which keeps its balance row; the
 		// lookup above returns early for a missing account otherwise.
-		if debit {
-			rewardAfter := previous - amount.Uint64()
-			if _, err := s.execCached(ctx, db, updateAccountRewardSQL,
-				strconv.FormatUint(rewardAfter, 10),
-				accountID,
-			); err != nil {
-				return err
-			}
-		}
-		if _, err := s.execCached(ctx, db, insertWithdrawalRewardDeltaSQL,
-			stakeKey.Bytes(),
-			tag,
-			txHash,
-			strconv.FormatUint(amount.Uint64(), 10),
-			strconv.FormatUint(previous, 10),
-			slot,
-		); err != nil {
+		withdrawalRef := models.NewStakeCredentialRef(tag, stakeKey.Bytes())
+		if err := s.trackDRepPower(ctx, db, []models.StakeCredentialRef{withdrawalRef},
+			func(ctx context.Context) error {
+				if debit {
+					rewardAfter := previous - amount.Uint64()
+					if _, err := s.execCached(ctx, db, updateAccountRewardSQL,
+						strconv.FormatUint(rewardAfter, 10),
+						accountID,
+					); err != nil {
+						return err
+					}
+				}
+				if _, err := s.execCached(ctx, db, insertWithdrawalRewardDeltaSQL,
+					stakeKey.Bytes(),
+					tag,
+					txHash,
+					strconv.FormatUint(amount.Uint64(), 10),
+					strconv.FormatUint(previous, 10),
+					slot,
+				); err != nil {
+					return err
+				}
+				if debit {
+					ref := withdrawalRef
+					pending, err := pendingUtxoStakeDelta(
+						ctx, db, txn, batchedAccumulator, ref,
+					)
+					if err != nil {
+						return err
+					}
+					if err := s.refreshRewardLiveStakeAggregateNetOfPending(
+						ctx, db, ref, slot, pending,
+					); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
 			return err
-		}
-		if debit {
-			ref := models.NewStakeCredentialRef(tag, stakeKey.Bytes())
-			pending, err := pendingUtxoStakeDelta(
-				ctx, db, txn, batchedAccumulator, ref,
-			)
-			if err != nil {
-				return err
-			}
-			if err := s.refreshRewardLiveStakeAggregateNetOfPending(
-				ctx, db, ref, slot, pending,
-			); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -2497,7 +2541,6 @@ func recordTransactionLedgerContext(
 	db queryer,
 	transactionID int64,
 	slot uint64,
-	refreshPools bool,
 ) error {
 	value, err := checkedInt64(slot)
 	if err != nil {
@@ -2509,11 +2552,7 @@ INSERT INTO leios_transaction_context (transaction_id, slot) VALUES (?, ?) ON CO
 		return err
 	}
 	// The context slot is the effective slot of the transaction's pool
-	// certificates, which pool_current_state ranks by. A drained pools
-	// family has no pool rows to refresh.
-	if !refreshPools {
-		return nil
-	}
+	// certificates, which pool_current_state ranks by.
 	return refreshPoolCurrentStateForTransactions(
 		ctx, db, []int64{transactionID},
 	)
@@ -2523,31 +2562,28 @@ INSERT INTO leios_transaction_context (transaction_id, slot) VALUES (?, ?) ON CO
 // reads. It is a deferred index, so it can be absent while a bulk-load
 // rebuild is pending.
 var rollbackSpentStakeRefsIndex = deferred.Index{
-	Name:  "idx_utxo_spent_at_tx_id",
-	Table: "utxo",
+	Name:  "idx_utxo_spend_spender_tx_id",
+	Table: "utxo_spend",
 }
 
 // rollbackSpentStakeRefsQuery returns the statement that collects the stake
 // credentials of the UTxOs spent by n rolled-back transactions.
 //
-// On SQLite the statement names idx_utxo_spent_at_tx_id whenever that index
-// exists. Its statistics are unreliable: utxo statistics taken over an
-// imported, never-spent UTxO set record spent_at_tx_id as one value covering
-// every row, and the table never grows enough afterwards for the incremental
-// refresh to re-analyze it. With those statistics a single-hash lookup was
-// planned as a pass over every utxo row, holding the ledger write lock for
-// tens of seconds on a mainnet-sized table. Without the index any plan scans,
-// so the hint is dropped rather than failing the rollback.
+// On SQLite the statement names idx_utxo_spend_spender_tx_id whenever that
+// index exists, so statistics that predate the spends of a bulk load cannot
+// steer a single-hash lookup into a pass over every spend row. Without the
+// index any plan scans, so the hint is dropped rather than failing the
+// rollback.
 //
-// There is no DISTINCT: it lets SQLite satisfy the query by walking
-// idx_utxo_staking_deleted_amount in credential order, and the caller
-// deduplicates in Go across all chunks anyway.
+// There is no DISTINCT: it can let SQLite satisfy the query by walking an
+// index in credential order, and the caller deduplicates in Go across all
+// chunks anyway.
 func (s *Store) rollbackSpentStakeRefsQuery(
 	ctx context.Context,
 	db queryer,
 	n int,
 ) (string, error) {
-	from := "FROM utxo"
+	from := "FROM utxo_spend AS s"
 	if s.dialect.Name() == "sqlite" {
 		exists, err := s.deferredIndexExists(
 			ctx, db, rollbackSpentStakeRefsIndex,
@@ -2562,8 +2598,9 @@ func (s *Store) rollbackSpentStakeRefsQuery(
 		}
 	}
 	return "-- name: GetRollbackSpentStakeRefs\n" +
-		"SELECT credential_tag, staking_key " + from + "\n" +
-		"WHERE spent_at_tx_id IN (" + bindPlaceholders(n) + ")", nil
+		"SELECT utxo.credential_tag, utxo.staking_key " + from + "\n" +
+		"JOIN utxo ON utxo.id = s.utxo_id\n" +
+		"WHERE s.spender_tx_id IN (" + bindPlaceholders(n) + ")", nil
 }
 
 const insertAccountWithdrawalWitnessSQL = `-- name: InsertAccountWithdrawalWitness :exec
@@ -2606,103 +2643,6 @@ func (s *Store) SetLiveUtxoSource(src types.LiveUtxoSource) {
 	s.liveUtxo = src
 }
 
-// liveCollateralFee is collateralFeeForTransaction with each collateral
-// input's amount read from the live UTxO set.
-func (s *Store) liveCollateralFee(
-	txn types.Txn,
-	transaction lcommon.Transaction,
-) (uint64, error) {
-	return collateralFeeWithLookup(transaction, func(
-		input lcommon.TransactionInput,
-	) (string, bool, error) {
-		cbor, ok, err := s.liveUtxo.LiveUtxoCbor(
-			txn, input.Id().Bytes(), input.Index(),
-		)
-		if err != nil || !ok {
-			return "", false, err
-		}
-		out, err := gledger.NewTransactionOutputFromCbor(cbor)
-		if err != nil {
-			return "", false, fmt.Errorf(
-				"decode collateral input %x#%d: %w",
-				input.Id().Bytes(), input.Index(), err,
-			)
-		}
-		return out.Amount().String(), true, nil
-	})
-}
-
 // liveUtxoTxnKey carries, in a write's context, the metadata transaction a
 // live UTxO source answers for.
 type liveUtxoTxnKey struct{}
-
-// liveUtxoPreWriteKey marks a stake refresh made inside a transaction write
-// before the live UTxO set holds that transaction's changes.
-type liveUtxoPreWriteKey struct{}
-
-func liveProducedStakeDeltas(
-	produced []models.Utxo,
-) ([]stakeCredentialDelta, error) {
-	ret := make([]stakeCredentialDelta, 0, len(produced))
-	for i := range produced {
-		m := &produced[i]
-		if len(m.StakingKey) == 0 {
-			continue
-		}
-		gain, err := producedStakeCredentialDelta(
-			m.CredentialTag, m.StakingKey, m.Amount, true,
-		)
-		if err != nil {
-			return nil, err
-		}
-		ret = append(ret, gain)
-	}
-	return ret, nil
-}
-
-// liveConsumedStakeDeltas is the stake each live input of transaction takes
-// from its credential, read from the live UTxO set before transaction
-// applies. An input that is not live changes nothing.
-func (s *Store) liveConsumedStakeDeltas(
-	txn types.Txn,
-	transaction lcommon.Transaction,
-) ([]stakeCredentialDelta, error) {
-	inputs := uniqueConsumedInputs(transaction)
-	ret := make([]stakeCredentialDelta, 0, len(inputs))
-	for _, in := range inputs {
-		cbor, ok, err := s.liveUtxo.LiveUtxoCbor(txn, in.Hash, in.Idx)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		out, err := gledger.NewTransactionOutputFromCbor(cbor)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"decode input %x#%d: %w",
-				in.Hash,
-				in.Idx,
-				err,
-			)
-		}
-		skh := out.Address().StakeKeyHash()
-		if skh == (lcommon.Blake2b224{}) {
-			continue
-		}
-		tag, _ := models.StakeCredentialTagFromAddress(out.Address())
-		amount, err := models.CheckedUint64FromBigInt(out.Amount())
-		if err != nil {
-			return nil, err
-		}
-		gain, err := producedStakeCredentialDelta(
-			tag, skh.Bytes(), types.Uint64(amount), true,
-		)
-		if err != nil {
-			return nil, err
-		}
-		gain.delta = -gain.delta
-		ret = append(ret, gain)
-	}
-	return ret, nil
-}

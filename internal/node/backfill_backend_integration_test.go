@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/mysql"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/postgres"
+	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/storagetest"
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -38,11 +39,11 @@ import (
 
 var backfillBackendSeq atomic.Uint64
 
-// TestBackfillAnchorOnPostgresAndMySQL runs the backfill anchor tests against
+// TestIndexBlocksOnPostgresAndMySQL runs the indexer tests against
 // the two non-default metadata backends, each test in its own schema or
 // database, reading the same DINGO_POSTGRES_DSN / DINGO_MYSQL_DSN variables
 // as the sqlstore integration tests.
-func TestBackfillAnchorOnPostgresAndMySQL(t *testing.T) {
+func TestIndexBlocksOnPostgresAndMySQL(t *testing.T) {
 	backends := []struct {
 		name  string
 		newDB func(*testing.T) *database.Database
@@ -58,19 +59,8 @@ func TestBackfillAnchorOnPostgresAndMySQL(t *testing.T) {
 			"ReplaysRegistrationBeforeHistoricalWithdrawal",
 			testBackfillReplaysRegistrationBeforeHistoricalWithdrawal,
 		},
-		{"ResumeStopsAtRecordedMithrilAnchor", testRun_ResumeStopsAtRecordedMithrilAnchor},
-		{
-			"RestoresSnapshotAccountDelegationAtAnchor",
-			testRun_RestoresSnapshotAccountDelegationAtAnchor,
-		},
-		{"KeepsSnapshotDRepExpiryAtAnchor", testRun_KeepsSnapshotDRepExpiryAtAnchor},
-		{
-			"SettlesReplayedProposalsTheSnapshotDoesNotHold",
-			testRun_SettlesReplayedProposalsTheSnapshotDoesNotHold,
-		},
-		{"KeepsImportedProtocolParameters", testRun_KeepsImportedProtocolParameters},
-		{"EnactsPendingUpdateBeforeHardFork", testRunEnactsPendingUpdateBeforeHardFork},
-		{"RederivesPParamsBelowTheAnchor", testRunRederivesPParamsBelowTheAnchor},
+		{"KeepsStoredProtocolParameters", testIndexBlocksKeepsStoredProtocolParameters},
+		{"EnactsPendingUpdateBeforeHardFork", testIndexBlocksEnactsPendingUpdateBeforeHardFork},
 	}
 	for _, backend := range backends {
 		t.Run(backend.name, func(t *testing.T) {
@@ -103,14 +93,26 @@ func newBackendBackfillDB(
 	register.Config = config
 	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
 		Config: &database.Config{
-			DataDir: t.TempDir(),
-			Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+			DataDir:     t.TempDir(),
+			Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Role:        database.RoleIndexer,
+			StorageMode: types.StorageModeAPI,
 		},
 		Metadata: register,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		dbtest.CloseDatabase(db) //nolint:errcheck
+	})
+	// The IndexerDB owns its blob store here, so it stores the blocks too.
+	indexerConsensus.Store(db, db)
+	// testing keeps a finished test's cleanups reachable until the run
+	// ends; dropping the reference lets the closed database be collected.
+	closing := db
+	t.Cleanup(func() {
+		key := closing
+		closing = nil
+		indexerConsensus.Delete(key)
 	})
 	return db
 }

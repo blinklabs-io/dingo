@@ -125,8 +125,8 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		marginCost, _ = pool.Margin.Float64()
 	}
 
-	// Live stake and delegator count.
-	liveStakeByPool, delegatorsByPool, err := db.Metadata().GetStakeByPools(
+	// Live stake, reward balances included, and delegator count.
+	liveStakeByPool, delegatorsByPool, err := db.Metadata().GetPoolLiveStakes(
 		[][]byte{pool.PoolKeyHash}, txn.Metadata(),
 	)
 	if err != nil {
@@ -137,16 +137,11 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	liveStake := liveStakeByPool[string(pool.PoolKeyHash)]
 	liveDelegators := delegatorsByPool[string(pool.PoolKeyHash)]
 
-	// Active stake: the Mark snapshot at currentEpoch-2, matching
-	// PoolsExtended and Network. A single targeted row lookup rather than
-	// GetPoolStakeSnapshotsByEpoch's full-network fetch-then-linear-scan:
-	// on mainnet that call returns ~3,000 pools' rows to find the one that
-	// matches.
+	// A single targeted row lookup rather than GetPoolStakeSnapshotsByEpoch's
+	// full-network fetch-then-linear-scan: on mainnet that call returns
+	// ~3,000 pools' rows to find the one that matches.
 	currentEpoch := a.ledgerState.CurrentEpoch()
-	activeStakeEpoch := uint64(0)
-	if currentEpoch >= 2 {
-		activeStakeEpoch = currentEpoch - 2
-	}
+	activeStakeEpoch := activeStakeLabel(currentEpoch)
 	snapshot, err := db.Metadata().GetPoolStakeSnapshot(
 		activeStakeEpoch, "mark", pool.PoolKeyHash, txn.Metadata(),
 	)
@@ -178,7 +173,7 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	// on live_saturation below. 0.0 is a value a real pool can
 	// legitimately have (no active stake), so it cannot double as a
 	// placeholder for "no snapshot captured for this epoch yet".
-	// activeStakeEpoch floors to 0 for currentEpoch < 2, and any node
+	// activeStakeEpoch is 0 in epochs 0 and 1, and any node
 	// missing that epoch's snapshot hits this through the normal path,
 	// not a pathological one. Error instead of silently reporting every
 	// pool as 0% active-saturated, consistent with the protocol-parameters
@@ -190,10 +185,9 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		)
 	}
 
-	// Network-wide total live stake, for live_size, summed by the database
-	// within txn so it stays in the same snapshot as the reads above (see
-	// liveStake's doc comment for the one read that still can't).
-	totalLiveStake, err := a.liveStake(txn.Metadata())
+	// Network-wide total live stake, for live_size, read within txn so it
+	// stays in the same snapshot as the reads above.
+	totalLiveStake, err := a.liveStake(ctx, txn)
 	if err != nil {
 		return PoolDetailInfo{}, err
 	}
@@ -208,7 +202,7 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	// CurrentProtocolParams reads the ledger state's own cached current
 	// parameters rather than a value scoped to txn — the same convention
 	// PoolsExtended and Network already rely on for their own out-of-txn
-	// reads (see liveStake). It matters less here in practice than it
+	// reads. It matters less here in practice than it
 	// would for a live-stake read: protocol parameters only change at
 	// epoch boundaries via governance action, not every block, so the
 	// window in which this could disagree with the rest of this
@@ -338,6 +332,12 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 	for _, h := range retirementTxHashes {
 		retirement = append(retirement, hex.EncodeToString(h))
 	}
+	calidusKey, err := a.poolCalidusKey(ctx, db, txn, poolKeyHash)
+	if err != nil {
+		return PoolDetailInfo{}, fmt.Errorf(
+			"get calidus key for pool %x: %w", poolKeyHash, err,
+		)
+	}
 
 	return PoolDetailInfo{
 		PoolID: lcommon.PoolId(
@@ -361,7 +361,7 @@ func (a *NodeAdapter) PoolDetail(ctx context.Context, poolID string) (PoolDetail
 		Owners:         owners,
 		Registration:   registration,
 		Retirement:     retirement,
-		CalidusKey:     nil,
+		CalidusKey:     calidusKey,
 	}, nil
 }
 

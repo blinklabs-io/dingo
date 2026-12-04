@@ -46,7 +46,7 @@ func seedEpoch(
 // errors rather than being attributed to the nearest epoch.
 func TestEpochBySlot_Boundaries(t *testing.T) {
 	t.Parallel()
-	db := openTestDB(t)
+	db := openIndexerTestDB(t)
 	// Three contiguous epochs: [10,110), [110,260), [260,460).
 	seedEpoch(t, db, 0, 10, 100)
 	seedEpoch(t, db, 1, 110, 150)
@@ -78,4 +78,33 @@ func TestEpochBySlot_Boundaries(t *testing.T) {
 			require.Equal(t, tt.wantEpoch, got.EpochId)
 		})
 	}
+}
+
+// GetLatestEpoch is the last row GetEpochs returns, nil on an empty table, and
+// follows a rollback that deletes the newest epochs.
+func TestGetLatestEpoch(t *testing.T) {
+	t.Parallel()
+	db := openIndexerTestDB(t)
+
+	latest, err := db.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	require.Nil(t, latest)
+
+	seedEpoch(t, db, 0, 10, 100)
+	seedEpoch(t, db, 1, 110, 150)
+	seedEpoch(t, db, 2, 260, 200)
+	latest, err = db.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	require.NotNil(t, latest)
+	require.Equal(t, uint64(2), latest.EpochId)
+	require.Equal(t, uint64(260), latest.StartSlot)
+	all, err := db.GetEpochs(nil)
+	require.NoError(t, err)
+	require.Equal(t, all[len(all)-1], *latest)
+
+	require.NoError(t, db.DeleteEpochsAfterSlot(110, nil))
+	latest, err = db.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	require.NotNil(t, latest)
+	require.Equal(t, uint64(1), latest.EpochId)
 }

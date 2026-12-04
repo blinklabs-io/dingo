@@ -760,6 +760,8 @@ case "${1:-}" in
     # prevents the failure-artifact path from trying to copy a config volume.
     ;;
   compose)
+    printf 'REFERENCE_IMAGE=%s\nDIJKSTRA_GENESIS=%s\n' \
+      "${DEVNET_CARDANO_NODE_IMAGE:-}" "${DEVNET_NODE_DIJKSTRA_GENESIS:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'TXPUMP_WINDOW=%s\n' "${DEVNET_TXPUMP_CONFIRMATION_SLOTS:-600}" >>"${FAKE_DOCKER_LOG}"
     printf 'DINGO_SPEC=%s\nLEIOS_ENABLED=%s\nLEIOS_KEY_FILE=%s\n' \
       "${DEVNET_DINGO_SPEC:-}" "${DEVNET_LEIOS_ENABLED:-}" \
@@ -848,6 +850,34 @@ type fakeDevnetResult struct {
 	artifactDirs []string
 }
 
+func TestRunTestsConformanceSelectsCurrentOracleAndKeepsOverrides(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		image   string
+		genesis string
+	}{
+		{name: "default", args: []string{"--conformance"}, image: "ghcr.io/intersectmbo/cardano-node@sha256:086caa65be8bd06703d1ceb18b7159982d5302fc6484af1848864a9d4878015d", genesis: "1"},
+		{name: "explicit", args: []string{"--conformance"}, env: map[string]string{"DEVNET_CARDANO_NODE_IMAGE": "caller/oracle:version", "DEVNET_NODE_DIJKSTRA_GENESIS": "0"}, image: "caller/oracle:version", genesis: "0"},
+		{name: "all-dingo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			result := runFakeDevnetWithEnv(t, 0, false, tc.env, tc.args...)
+			require.Zero(t, result.exitCode, result.output)
+			require.Contains(
+				t,
+				result.dockerLog,
+				"REFERENCE_IMAGE="+tc.image+"\nDIJKSTRA_GENESIS="+tc.genesis+"\n",
+			)
+		})
+	}
+}
+
 func TestRunTestsCompilesBeforeGenesis(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{nil, {"--conformance", "--accelerated"}} {
@@ -907,20 +937,29 @@ func TestRunTestsTachysSelectsSupportedTxPumpEra(t *testing.T) {
 func TestStartNonLeiosClearsDijkstraOverrides(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{{"--tachys"}, {"--accelerated"}, {}} {
-		t.Run(strings.Join(append([]string{"start"}, args...), "_"), func(t *testing.T) {
-			t.Parallel()
-			result := runFakeDevnetScript(t, "start.sh", 0, false, map[string]string{
-				"DEVNET_LEIOS_ENABLED":               "1",
-				"DEVNET_LEIOS_VOTE_SIGNING_KEY_FILE": "/configs/keys/leios-vote.skey",
-				"DEVNET_DINGO_RUN_MODE":              "leios",
-				"DEVNET_DINGO_START_ERA":             "dijkstra",
-			}, args...)
-			require.Zero(t, result.exitCode, result.output)
-			require.Contains(t, result.dockerLog, "LEIOS_ENABLED=\n")
-			require.Contains(t, result.dockerLog, "LEIOS_KEY_FILE=\n")
-			require.Contains(t, result.dockerLog, "DINGO_RUN_MODE=\n")
-			require.Contains(t, result.dockerLog, "DINGO_START_ERA=\n")
-		})
+		t.Run(
+			strings.Join(append([]string{"start"}, args...), "_"),
+			func(t *testing.T) {
+				t.Parallel()
+				result := runFakeDevnetScript(
+					t,
+					"start.sh",
+					0,
+					false,
+					map[string]string{
+						"DEVNET_LEIOS_ENABLED":               "1",
+						"DEVNET_LEIOS_VOTE_SIGNING_KEY_FILE": "/configs/keys/leios-vote.skey",
+						"DEVNET_DINGO_RUN_MODE":              "leios",
+						"DEVNET_DINGO_START_ERA":             "dijkstra",
+					},
+					args...)
+				require.Zero(t, result.exitCode, result.output)
+				require.Contains(t, result.dockerLog, "LEIOS_ENABLED=\n")
+				require.Contains(t, result.dockerLog, "LEIOS_KEY_FILE=\n")
+				require.Contains(t, result.dockerLog, "DINGO_RUN_MODE=\n")
+				require.Contains(t, result.dockerLog, "DINGO_START_ERA=\n")
+			},
+		)
 	}
 }
 
@@ -1014,7 +1053,14 @@ func TestRunTestsTakesNetworkMagicFromSpec(t *testing.T) {
 			if override != "" {
 				env["DEVNET_SPEC_OVERRIDE"] = override
 			}
-			result := runFakeDevnetWithEnv(t, 0, false, env, "--conformance", "--accelerated")
+			result := runFakeDevnetWithEnv(
+				t,
+				0,
+				false,
+				env,
+				"--conformance",
+				"--accelerated",
+			)
 			require.Zero(t, result.exitCode, result.output)
 			require.Contains(t, result.dockerLog, "NETWORK_MAGIC="+want+"\n")
 			require.NotContains(t, result.dockerLog, "NETWORK_MAGIC=1\n")
@@ -1087,8 +1133,11 @@ func TestRunTestsReservesGovernanceKeyForAcceleratedDingo(t *testing.T) {
 			t.Parallel()
 			result := runFakeDevnetWithEnv(t, 0, false, stale, c.args...)
 			require.Zero(t, result.exitCode, result.output)
-			require.Contains(t, result.dockerLog,
-				"TXPUMP_USERS="+c.users+"\nGOVERNANCE_PAYMENT_KEY="+c.reserved+"\n")
+			require.Contains(
+				t,
+				result.dockerLog,
+				"TXPUMP_USERS="+c.users+"\nGOVERNANCE_PAYMENT_KEY="+c.reserved+"\n",
+			)
 		})
 	}
 }
@@ -1345,6 +1394,9 @@ func cleanRunnerEnv(overrides map[string]string) []string {
 		"STAKE_KEYS_HOST_DIR":                {},
 		"TMPDIR":                             {},
 		"DEVNET_RUNTIME":                     {},
+		"TEST_TIMEOUT":                       {},
+		"DEVNET_CARDANO_NODE_IMAGE":          {},
+		"DEVNET_NODE_DIJKSTRA_GENESIS":       {},
 	}
 	env := make([]string, 0, len(os.Environ())+len(overrides))
 	for _, item := range os.Environ() {

@@ -1794,6 +1794,50 @@ func TestPinnedSourceRefusesCheckWrites(t *testing.T) {
 	assert.Empty(t, rows)
 }
 
+// TestPinKoiosSourcePinsTheSourceItCompared covers a run that queries one root
+// against a cache it must not re-record. The pin has to be the root the
+// comparison accepted: a cache re-pointed before the pin is refused, not
+// adopted, and one re-pointed after it fails the run's writes.
+func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
+	const (
+		first  = "https://first.example/api/v1"
+		second = "https://second.example/api/v1"
+	)
+	path := filepath.Join(t.TempDir(), "cache.db")
+	owner, err := openTestCache(path, nil)
+	require.NoError(t, err)
+	defer owner.Close() //nolint:errcheck
+	_, err = owner.RecordKoiosSource("preview", first, time.Now().UTC())
+	require.NoError(t, err)
+	status := CheckEpochStatus{
+		Network: "preview", Epoch: 7,
+		LastCheckedAt: time.Now().UTC(), Status: StatusPass,
+	}
+
+	run, err := openTestCache(path, nil)
+	require.NoError(t, err)
+	defer run.Close() //nolint:errcheck
+	pinned, recorded, err := run.PinKoiosSource("preview", first)
+	require.NoError(t, err)
+	require.True(t, pinned)
+	assert.Equal(t, first, recorded)
+	require.NoError(t, run.UpsertCheckEpochStatus(status))
+
+	_, err = owner.RecordKoiosSource("preview", second, time.Now().UTC())
+	require.NoError(t, err)
+	assert.Error(t, run.UpsertCheckEpochStatus(status),
+		"a re-point after the pin must fail the run's writes")
+
+	late, err := openTestCache(path, nil)
+	require.NoError(t, err)
+	defer late.Close() //nolint:errcheck
+	pinned, recorded, err = late.PinKoiosSource("preview", first)
+	require.NoError(t, err)
+	assert.False(t, pinned,
+		"a cache re-pointed before the pin must be refused, not adopted")
+	assert.Equal(t, second, recorded)
+}
+
 // TestPinnedUnstampedCacheWritesUntilItIsStamped covers the legacy cache. It
 // has to hold both halves at once: a check against a cache nothing has ever
 // stamped must keep working exactly as before, and must still stop if another
@@ -2781,10 +2825,7 @@ func TestDatabaseSourcePropagatesApplyingEpochLookupError(t *testing.T) {
 		DelegatedStake: types.Uint64(1000),
 		DelegatorCount: 1,
 	}).Error)
-	require.NoError(t, sqlDB.Exec(
-		`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
-		[]byte{0x01}, 100, 1,
-	).Error)
+	setSourceTip(t, db, []byte{0x01}, 100)
 	require.NoError(t, sqlDB.Exec(`DROP TABLE epoch`).Error)
 
 	source, err := NewDatabaseSource(db)
@@ -2829,10 +2870,7 @@ func TestMissingApplyingEpochIsThePendingCase(t *testing.T) {
 			DelegatedStake: types.Uint64(1000),
 			DelegatorCount: 1,
 		}).Error)
-		require.NoError(t, sqlDB.Exec(
-			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
-			[]byte{0x01}, 100, 1,
-		).Error)
+		setSourceTip(t, db, []byte{0x01}, 100)
 
 		source, err := NewDatabaseSource(db)
 		require.NoError(t, err)
@@ -2875,10 +2913,7 @@ func TestPositiveSlotWithoutTipHashIsNotPending(t *testing.T) {
 		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
 			PoolKeyHash: pool, Epoch: 9, DelegatedStake: types.Uint64(1000), DelegatorCount: 1,
 		}).Error)
-		require.NoError(t, sqlDB.Exec(
-			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
-			[]byte{}, 100, 1,
-		).Error)
+		setSourceTip(t, db, []byte{}, 100)
 
 		source, err := NewDatabaseSource(db)
 		require.NoError(t, err)
@@ -2918,10 +2953,7 @@ func TestZeroSlotWithTipHashIsNotPending(t *testing.T) {
 		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
 			PoolKeyHash: pool, Epoch: 9, DelegatedStake: types.Uint64(1000), DelegatorCount: 1,
 		}).Error)
-		require.NoError(t, sqlDB.Exec(
-			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
-			[]byte{0x01}, 0, 1,
-		).Error)
+		setSourceTip(t, db, []byte{0x01}, 0)
 		source, err := NewDatabaseSource(db)
 		require.NoError(t, err)
 		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
@@ -3183,7 +3215,7 @@ func testSchema(includePools bool) []string {
 		`CREATE TABLE governance_proposal_drop (proposal_id INTEGER PRIMARY KEY, dropped_epoch INTEGER, dropped_slot INTEGER)`,
 		`CREATE TABLE account_reward_delta (id INTEGER PRIMARY KEY AUTOINCREMENT, staking_key BLOB NOT NULL, credential_tag INTEGER NOT NULL DEFAULT 0, tx_hash BLOB NOT NULL, amount TEXT, previous_reward TEXT, added_slot INTEGER NOT NULL, withdrawal NUMERIC NOT NULL DEFAULT 0, post_snapshot NUMERIC NOT NULL DEFAULT 0)`,
 		`CREATE TABLE "transaction" (id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE)`,
-		`CREATE TABLE applied_transaction (tx_id INTEGER PRIMARY KEY, block_hash BLOB, metadata BLOB, slot INTEGER, type INTEGER, fee TEXT, collateral_fee TEXT, ttl TEXT, block_index INTEGER, valid NUMERIC NOT NULL DEFAULT 1)`,
+		`CREATE TABLE applied_transaction (tx_id INTEGER PRIMARY KEY, block_id INTEGER, metadata BLOB, slot INTEGER, type INTEGER, fee TEXT, collateral_fee TEXT, ttl TEXT, block_index INTEGER, valid NUMERIC NOT NULL DEFAULT 1)`,
 		`CREATE TABLE certs (id INTEGER PRIMARY KEY AUTOINCREMENT, transaction_id INTEGER, slot INTEGER, cert_index INTEGER)`,
 	}
 	if includePools {

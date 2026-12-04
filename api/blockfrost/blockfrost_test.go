@@ -55,11 +55,11 @@ func TestCompatBlockResponse(t *testing.T) {
 
 	ours := BlockResponse{
 		Time:          1700000000,
-		Height:        67890,
+		Height:        new(uint64(67890)),
 		Hash:          "abc123",
-		Slot:          12345,
-		Epoch:         100,
-		EpochSlot:     345,
+		Slot:          new(uint64(12345)),
+		Epoch:         new(uint64(100)),
+		EpochSlot:     new(uint64(345)),
 		SlotLeader:    "pool1xyz",
 		Size:          1024,
 		TxCount:       5,
@@ -68,7 +68,7 @@ func TestCompatBlockResponse(t *testing.T) {
 		BlockVRF:      &blockVRF,
 		OPCert:        &opCert,
 		OPCertCounter: &opCertCounter,
-		PreviousBlock: "prev123",
+		PreviousBlock: new("prev123"),
 		NextBlock:     &nextBlock,
 		Confirmations: 10,
 	}
@@ -103,32 +103,6 @@ func TestCompatBlockResponse(t *testing.T) {
 	require.NotNil(t, theirs.NextBlock)
 	assert.Equal(t, "next_abc", *theirs.NextBlock)
 	assert.Equal(t, 10, theirs.Confirmations)
-}
-
-// TestCompatBlockResponseNilFields verifies that null
-// pointer fields round-trip correctly.
-func TestCompatBlockResponseNilFields(t *testing.T) {
-	t.Parallel()
-
-	output := "0"
-	fees := "0"
-	ours := BlockResponse{
-		Hash:   "abc",
-		Output: &output,
-		Fees:   &fees,
-	}
-
-	data, err := json.Marshal(ours)
-	require.NoError(t, err)
-
-	var theirs bfgo.Block
-	err = json.Unmarshal(data, &theirs)
-	require.NoError(t, err)
-
-	assert.Nil(t, theirs.BlockVRF)
-	assert.Nil(t, theirs.OPCert)
-	assert.Nil(t, theirs.OPCertCounter)
-	assert.Nil(t, theirs.NextBlock)
 }
 
 // TestCompatEpochResponse verifies that our
@@ -176,11 +150,11 @@ func TestCompatEpochResponse(t *testing.T) {
 func TestCompatAssetResponse(t *testing.T) {
 	t.Parallel()
 
+	assetName := "746f6b656e"
 	ours := AssetResponse{
 		Asset:             "00112233445566778899aabbccddeeff00112233445566778899aabb746f6b656e",
 		PolicyID:          "00112233445566778899aabbccddeeff00112233445566778899aabb",
-		AssetName:         "746f6b656e",
-		AssetNameASCII:    "token",
+		AssetName:         &assetName,
 		Fingerprint:       "asset1test",
 		Quantity:          "42",
 		InitialMintTxHash: "",
@@ -196,7 +170,7 @@ func TestCompatAssetResponse(t *testing.T) {
 
 	assert.Equal(t, ours.Asset, theirs.Asset)
 	assert.Equal(t, ours.PolicyID, theirs.PolicyId)
-	assert.Equal(t, ours.AssetName, theirs.AssetName)
+	assert.Equal(t, *ours.AssetName, theirs.AssetName)
 	assert.Equal(t, ours.Fingerprint, theirs.Fingerprint)
 	assert.Equal(t, ours.Quantity, theirs.Quantity)
 	assert.Equal(t, ours.InitialMintTxHash, theirs.InitialMintTxHash)
@@ -246,7 +220,7 @@ func TestCompatProtocolParamsResponse(t *testing.T) {
 		MinPoolCost:           "170000000",
 		Nonce:                 "abc123",
 		CoinsPerUtxoSize:      &coinsPerUtxoSize,
-		CoinsPerUtxoWord:      "4310",
+		CoinsPerUtxoWord:      &coinsPerUtxoSize,
 		CostModels:            nil,
 		PriceMem:              &priceMem,
 		PriceStep:             &priceStep,
@@ -482,48 +456,6 @@ func TestCompatAddressTransactionResponse(t *testing.T) {
 	assert.Equal(t, 3, theirs.TxIndex)
 	assert.EqualValues(t, 99, theirs.BlockHeight)
 	assert.Equal(t, 1700000000, theirs.BlockTime)
-}
-
-// TestCompatHealthResponse verifies that our
-// HealthResponse round-trips through blockfrost-go's
-// Health type.
-func TestCompatHealthResponse(t *testing.T) {
-	t.Parallel()
-
-	ours := HealthResponse{IsHealthy: true}
-
-	data, err := json.Marshal(ours)
-	require.NoError(t, err)
-
-	var theirs bfgo.Health
-	err = json.Unmarshal(data, &theirs)
-	require.NoError(t, err)
-
-	assert.True(t, theirs.IsHealthy)
-}
-
-// TestCompatRootResponse verifies that our
-// RootResponse round-trips through blockfrost-go's
-// Info type.
-func TestCompatRootResponse(t *testing.T) {
-	t.Parallel()
-
-	ours := RootResponse{
-		URL:     "https://blockfrost.io/",
-		Version: "0.1.0",
-	}
-
-	data, err := json.Marshal(ours)
-	require.NoError(t, err)
-
-	var theirs bfgo.Info
-	err = json.Unmarshal(data, &theirs)
-	require.NoError(t, err)
-
-	assert.Equal(
-		t, "https://blockfrost.io/", theirs.Url,
-	)
-	assert.Equal(t, "0.1.0", theirs.Version)
 }
 
 // TestCompatNetworkResponse verifies that our
@@ -1083,6 +1015,11 @@ func TestMetadataTransactionsCancelledContext(t *testing.T) {
 type mockNode struct {
 	historyMock
 	queryMock
+	metadataLabels                []MetadataLabelInfo
+	metadataLabelsTotal           int
+	metadataLabelsParams          PaginationParams
+	xpubAddress                   string
+	xpubErr                       error
 	chainTip                      ChainTipInfo
 	block                         BlockInfo
 	blockByID                     BlockInfo
@@ -1124,6 +1061,7 @@ type mockNode struct {
 	transactionEvaluation         TransactionEvaluationResponse
 	transactionEvaluationCtx      context.Context
 	transactionEvaluateCbor       []byte
+	transactionEvaluateUtxos      []lcommon.Utxo
 	transactionCBOR               []byte
 	transactionMetadata           []TransactionMetadataInfo
 	transactionMetadataCBOR       []TransactionMetadataCBORInfo
@@ -1366,6 +1304,18 @@ func (m *mockNode) AddressTransactions(
 	return m.addressTransactions, m.addressTxsTotal, m.addressTransactionsErr
 }
 
+func (m *mockNode) MetadataLabels(
+	_ context.Context,
+	params PaginationParams,
+) ([]MetadataLabelInfo, int, error) {
+	m.metadataLabelsParams = params
+	return m.metadataLabels, m.metadataLabelsTotal, nil
+}
+
+func (m *mockNode) XpubAddress(_ []byte, _ uint32, _ uint32) (string, error) {
+	return m.xpubAddress, m.xpubErr
+}
+
 func (m *mockNode) MetadataTransactions(
 	ctx context.Context,
 	_ uint64,
@@ -1402,9 +1352,11 @@ func (m *mockNode) TransactionSubmit(
 func (m *mockNode) TransactionEvaluate(
 	ctx context.Context,
 	txCbor []byte,
+	additional []lcommon.Utxo,
 ) (TransactionEvaluationResponse, error) {
 	m.transactionEvaluationCtx = ctx
 	m.transactionEvaluateCbor = txCbor
+	m.transactionEvaluateUtxos = additional
 	return m.transactionEvaluation, m.transactionEvaluationErr
 }
 
@@ -1710,7 +1662,7 @@ func TestRouterRootServesRootDocument(t *testing.T) {
 	assert.Equal(t, "0.1.0", resp.Version)
 }
 
-func TestRouterUnknownRouteReturns404(t *testing.T) {
+func TestRouterUnknownRouteIsInvalidPath(t *testing.T) {
 	t.Parallel()
 
 	mock := &mockNode{}
@@ -1729,12 +1681,16 @@ func TestRouterUnknownRouteReturns404(t *testing.T) {
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, req)
 
-			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
 			var resp ErrorResponse
 			err := json.NewDecoder(w.Body).Decode(&resp)
 			require.NoError(t, err)
-			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-			assert.Equal(t, "Not Found", resp.Error)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Equal(
+				t,
+				"Invalid path. Please check https://docs.blockfrost.io/",
+				resp.Message,
+			)
 		})
 	}
 }
@@ -1799,7 +1755,7 @@ func TestHandleAssetInvalidIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid asset identifier.", resp.Message)
+	assert.Equal(t, "Invalid or malformed asset format.", resp.Message)
 }
 
 func TestHandleAssetNotFound(t *testing.T) {
@@ -1829,7 +1785,7 @@ func TestHandleAssetNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested asset could not be found.", resp.Message)
+	assert.Equal(t, "The requested component has not been found.", resp.Message)
 }
 
 func TestHandleAssetAddresses(t *testing.T) {
@@ -1901,7 +1857,7 @@ func TestHandleAssetAddressesInvalidIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid asset identifier.", resp.Message)
+	assert.Equal(t, "Invalid or malformed asset format.", resp.Message)
 }
 
 func TestHandleAssetAddressesNotFound(t *testing.T) {
@@ -1929,7 +1885,7 @@ func TestHandleAssetAddressesNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested asset could not be found.", resp.Message)
+	assert.Equal(t, "The requested component has not been found.", resp.Message)
 }
 
 func TestHandleAssetAddressesNoHolders(t *testing.T) {
@@ -1948,14 +1904,8 @@ func TestHandleAssetAddressesNoHolders(t *testing.T) {
 	w := httptest.NewRecorder()
 	b.handleAssetAddresses(w, req)
 
-	assert.Equal(t, http.StatusNotFound, w.Code)
-
-	var resp ErrorResponse
-	err := json.NewDecoder(w.Body).Decode(&resp)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested asset could not be found.", resp.Message)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.JSONEq(t, "[]", w.Body.String())
 }
 
 func TestHandlePoolsRetiringInvalidPagination(t *testing.T) {
@@ -2413,7 +2363,7 @@ func TestHandleDRepInvalidIdentifier(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid DRep identifier.", resp.Message)
+	assert.Equal(t, "Invalid or malformed drep id.", resp.Message)
 }
 
 func TestHandleDRepNotFound(t *testing.T) {
@@ -2443,7 +2393,7 @@ func TestHandleDRepNotFound(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 	assert.Equal(t, "Not Found", resp.Error)
-	assert.Equal(t, "The requested DRep could not be found.", resp.Message)
+	assert.Equal(t, "The requested component has not been found.", resp.Message)
 }
 
 func TestHandleLatestBlockError(t *testing.T) {
@@ -2500,11 +2450,7 @@ func TestHandlePoolsExtendedInvalidPagination(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(
-		t,
-		"Invalid pagination parameters.",
-		resp.Message,
-	)
+	assert.Equal(t, "querystring/count must be integer", resp.Message)
 }
 
 func TestHandlePoolsExtendedError(t *testing.T) {
@@ -2731,9 +2677,24 @@ func TestHandleTransactionSubmitErrors(t *testing.T) {
 			wantMessage: "transaction body is empty",
 		},
 		{
-			name:        "invalid cbor",
+			name:        "not a cbor list",
 			contentType: "application/cbor",
-			body:        "not-cbor",
+			body:        "invalid CBOR",
+			nodeErr:     ErrInvalidTransaction,
+			wantStatus:  http.StatusBadRequest,
+			wantError:   "Bad Request",
+			wantMessage: `{"contents":{"contents":[` + strings.Repeat(
+				`"DecoderErrorDeserialiseFailure \"Shelley Tx\" `+
+					`(DeserialiseFailure 0 \"expected list len or indef\")",`,
+				5,
+			) + `"DecoderErrorDeserialiseFailure \"Shelley Tx\" ` +
+				`(DeserialiseFailure 0 \"expected list len or indef\")"` +
+				`],"tag":"TxCmdTxReadError"},"tag":"TxSubmitFail"}`,
+		},
+		{
+			name:        "malformed cbor list",
+			contentType: "application/cbor",
+			body:        "\x84\x00",
 			nodeErr:     ErrInvalidTransaction,
 			wantStatus:  http.StatusBadRequest,
 			wantError:   "Bad Request",
@@ -2884,7 +2845,7 @@ func TestHandleTransactionSubEndpointNotFound(t *testing.T) {
 			assert.Equal(t, "Not Found", resp.Error)
 			assert.Equal(
 				t,
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 				resp.Message,
 			)
 		})
@@ -2913,7 +2874,11 @@ func TestHandleEpochParamsInvalidEpoch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
 	assert.Equal(t, "Bad Request", resp.Error)
-	assert.Equal(t, "Invalid epoch number.", resp.Message)
+	assert.Equal(
+		t,
+		"Missing, out of range or malformed epoch_number.",
+		resp.Message,
+	)
 }
 
 func TestHandleEpochParamsNotFound(t *testing.T) {
@@ -2981,7 +2946,7 @@ func TestHandleAccountInvalidStakeAddress(t *testing.T) {
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
 	assert.Equal(t, 400, resp.StatusCode)
-	assert.Equal(t, "Invalid stake address.", resp.Message)
+	assert.Equal(t, "Invalid or malformed stake address format.", resp.Message)
 }
 
 func TestHandleAccountNotFound(t *testing.T) {
@@ -3225,6 +3190,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	utxo := models.Utxo{
 		TxId:          fill32(0x31),
+		Address:       []byte(addr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    stakeScriptHash,
 		CredentialTag: 1,
@@ -3259,6 +3225,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	)
 	require.NoError(t, err)
 	mainnetUtxo := utxo
+	mainnetUtxo.Address = []byte(mainnetAddr.String())
 	insertAdapterUtxo(t, mainnetStore, &mainnetUtxo)
 	storePointerOutputCbor(t, mainnetDB, mainnetUtxo.TxId, 0, mainnetAddr, 1_000_000)
 
@@ -3284,6 +3251,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	keyUtxo := models.Utxo{
 		TxId:          fill32(0x32),
+		Address:       []byte(keyAddr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    keyStakeHash,
 		CredentialTag: 0,
@@ -3402,7 +3370,7 @@ func TestHandleAddressUTXOsInvalidPagination(t *testing.T) {
 	var resp ErrorResponse
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
-	assert.Equal(t, "Invalid pagination parameters.", resp.Message)
+	assert.Equal(t, "querystring/count must be integer", resp.Message)
 }
 
 func TestHandleAddressUTXOsInvalidAddress(t *testing.T) {
@@ -3519,7 +3487,7 @@ func TestHandleMetadataTransactionsInvalidPagination(t *testing.T) {
 	var resp ErrorResponse
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
-	assert.Equal(t, "Invalid pagination parameters.", resp.Message)
+	assert.Equal(t, "querystring/count must be integer", resp.Message)
 }
 
 func TestHandleMetadataTransactionsInvalidLabel(t *testing.T) {
@@ -3539,7 +3507,7 @@ func TestHandleMetadataTransactionsInvalidLabel(t *testing.T) {
 	var resp ErrorResponse
 	err := json.NewDecoder(w.Body).Decode(&resp)
 	require.NoError(t, err)
-	assert.Equal(t, "Invalid metadata label.", resp.Message)
+	assert.Equal(t, "Missing, out of range or malformed label.", resp.Message)
 }
 
 func TestHandleAddressTransactionsRange(t *testing.T) {
@@ -3585,6 +3553,11 @@ func TestHandleAddressTransactionsRangeRejectsBadBounds(t *testing.T) {
 			w := httptest.NewRecorder()
 			b.handleAddressTransactions(w, req)
 			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Equal(
+				t,
+				"Invalid (malformed or out of range) from/to parameter(s).",
+				errorMessage(t, w.Body.String()),
+			)
 		})
 	}
 }

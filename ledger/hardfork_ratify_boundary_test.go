@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"math/big"
@@ -33,6 +34,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +42,7 @@ func (f *hardForkRatifyFixture) reloadProposal(
 	t *testing.T,
 ) *models.GovernanceProposal {
 	t.Helper()
-	loaded, err := f.db.GetGovernanceProposal(context.Background(),
+	loaded, err := seedDB(t, f.db).GetGovernanceProposal(context.Background(),
 		f.proposal.TxHash, f.proposal.ActionIndex, nil,
 	)
 	require.NoError(t, err)
@@ -145,9 +147,10 @@ func newHardForkRatifyLiveStakeFixture(
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
+	OpenLiveSetForTest(t, db)
 
 	currentEpoch := newTestEpoch(741, 74_100, 100, eras.ConwayEraDesc.Id)
-	require.NoError(t, db.SetEpoch(
+	require.NoError(t, seedDB(t, db).SetEpoch(
 		currentEpoch.StartSlot,
 		currentEpoch.EpochId,
 		currentEpoch.Nonce,
@@ -165,26 +168,26 @@ func newHardForkRatifyLiveStakeFixture(
 
 	// Live delegation state at the decisive ratio (0.6283, mark[742] in the
 	// real incident) -- no pool_stake_snapshot row exists for epoch 742 at
-	// all. ImportPool + CreateAccount + CreateUtxo is exactly how a normal
-	// block-processing run builds the stake the SNAP-point calculator reads.
+	// all. A pool, a delegated account and a live output are what a normal
+	// block-processing run builds the stake the SNAP-point calculator reads
+	// from.
 	seedLiveDelegatedStake(t, db, hfrLiveYesPool, 6_283)
 	seedLiveDelegatedStake(t, db, hfrLiveSilentPool, 3_717)
 
 	coldCredential := repeatByte(28, 0xD1)
 	hotCredential := repeatByte(28, 0xD2)
-	require.NoError(t, db.SetCommitteeMembers(context.Background(), []*models.CommitteeMember{{
+	require.NoError(t, seedDB(t, db).SetCommitteeMembers(context.Background(), []*models.CommitteeMember{{
 		ColdCredHash: coldCredential,
 		ExpiresEpoch: 1000,
 		AddedSlot:    1,
 	}}, nil))
-	require.NoError(t, db.SetCommitteeQuorum(context.Background(), big.NewRat(1, 1), 1, nil))
-	raw, err := dbtest.RawSQLiteMetadata(t, db)
-	require.NoError(t, err)
-	_, err = raw.Exec(`
-INSERT INTO auth_committee_hot (
-    cold_credential, host_credential, certificate_id, added_slot
-) VALUES (?, ?, ?, ?)`, coldCredential, hotCredential, 1, 1)
-	require.NoError(t, err)
+	require.NoError(t, seedDB(t, db).SetCommitteeQuorum(context.Background(), big.NewRat(1, 1), 1, nil))
+	committeeSeedAuthorization(
+		t, db,
+		lcommon.Credential{Credential: lcommon.NewBlake2b224(coldCredential)},
+		lcommon.Credential{Credential: lcommon.NewBlake2b224(hotCredential)},
+		1, 1,
+	)
 
 	action := &lcommon.HardForkInitiationGovAction{Type: 1}
 	action.ProtocolVersion.Major = 10
@@ -205,19 +208,19 @@ INSERT INTO auth_committee_hot (
 		GovActionCbor: actionCbor,
 		AddedSlot:     1,
 	}
-	require.NoError(t, db.SetGovernanceProposal(context.Background(), proposal, nil))
-	loaded, err := db.GetGovernanceProposal(context.Background(), proposal.TxHash, 0, nil)
+	require.NoError(t, seedDB(t, db).SetGovernanceProposal(context.Background(), proposal, nil))
+	loaded, err := seedDB(t, db).GetGovernanceProposal(context.Background(), proposal.TxHash, 0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, loaded)
 
-	require.NoError(t, db.SetGovernanceVote(context.Background(), &models.GovernanceVote{
+	require.NoError(t, seedDB(t, db).SetGovernanceVote(context.Background(), &models.GovernanceVote{
 		ProposalID:      loaded.ID,
 		VoterType:       models.VoterTypeCC,
 		VoterCredential: hotCredential,
 		Vote:            models.VoteYes,
 		AddedSlot:       2,
 	}, nil))
-	require.NoError(t, db.SetGovernanceVote(context.Background(), &models.GovernanceVote{
+	require.NoError(t, seedDB(t, db).SetGovernanceVote(context.Background(), &models.GovernanceVote{
 		ProposalID:      loaded.ID,
 		VoterType:       models.VoterTypeSPO,
 		VoterCredential: []byte(hfrLiveYesPool),
@@ -237,6 +240,7 @@ INSERT INTO auth_committee_hot (
 			Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
 	}
+	attachTestLiveSet(t, ls)
 
 	// Wire the authoritative persist hook, matching production, but not the
 	// SNAP-point fast-path stake hook: this synthetic fixture seeds
@@ -244,13 +248,9 @@ INSERT INTO auth_committee_hot (
 	// processing, so the live reward aggregate ComputeEpochBoundarySnapshot's
 	// fast path reads is empty here even though the historical
 	// reconstruction both CaptureEpochBoundarySnapshot and
-	// CurrentBoundarySPOStakeRows fall back to is not. That fallback path is
-	// exactly what a real node also uses whenever the fast path is unset or
-	// fails (TestCaptureEpochBoundarySnapshotStakeHookFailureDeferred), so
-	// this is still a realistic, supported configuration -- not a
-	// fixture-only shortcut.
+	// CurrentBoundarySPOStakeRows fall back to is not.
 	snapshotMgr := snapshot.NewManager(
-		dbadapter.New(db),
+		ls.LedgerDB(),
 		newTestEventBus(t, nil),
 		nil,
 	)
@@ -288,13 +288,38 @@ INSERT INTO auth_committee_hot (
 
 // seedLiveDelegatedStake registers a pool with one delegator holding amount
 // (in whole ADA-equivalent units matching the fixture's 10_000-unit ratio
-// scale) as live Pool/Account/UTxO state, matching how a normal sync
-// populates the tables the SNAP-point calculator reads.
+// scale) as live pool, account and output state in db's open LedgerDB set,
+// which the SNAP-point calculator reads.
 func seedLiveDelegatedStake(
 	t *testing.T,
 	db *database.Database,
 	poolKeyHash string,
 	amount uint64,
+) {
+	seedLiveDelegatedStakeAtSlotWithRewardAccount(
+		t, db, poolKeyHash, amount, 74_100, false,
+	)
+}
+
+func seedLiveDelegatedStakeAtSlot(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash string,
+	amount uint64,
+	addedSlot uint64,
+) {
+	seedLiveDelegatedStakeAtSlotWithRewardAccount(
+		t, db, poolKeyHash, amount, addedSlot, true,
+	)
+}
+
+func seedLiveDelegatedStakeAtSlotWithRewardAccount(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash string,
+	amount uint64,
+	addedSlot uint64,
+	setRewardAccount bool,
 ) {
 	t.Helper()
 	stakingKey := append([]byte(nil), []byte(poolKeyHash)...)
@@ -302,34 +327,35 @@ func seedLiveDelegatedStake(
 		stakingKey = append(stakingKey, 0)
 	}
 	stakingKey = stakingKey[:28]
+	rewardAccount := []byte(nil)
+	if setRewardAccount {
+		rewardAccount = stakingKey
+	}
 
-	require.NoError(t, db.ImportPool(context.Background(), nil, &models.Pool{
+	require.NoError(t, fxImportPool(t, db, context.Background(), nil, &models.Pool{
 		PoolKeyHash: []byte(poolKeyHash),
 		VrfKeyHash:  make([]byte, 32),
 		Pledge:      1_000_000,
 		Cost:        340_000_000,
 		Margin:      &types.Rat{Rat: big.NewRat(1, 100)},
 	}, &models.PoolRegistration{
-		PoolKeyHash: []byte(poolKeyHash),
-		AddedSlot:   74_100,
-		Pledge:      1_000_000,
-		Cost:        340_000_000,
-		Margin:      &types.Rat{Rat: big.NewRat(1, 100)},
-		VrfKeyHash:  make([]byte, 32),
+		PoolKeyHash:   []byte(poolKeyHash),
+		RewardAccount: rewardAccount,
+		AddedSlot:     addedSlot,
+		Pledge:        1_000_000,
+		Cost:          340_000_000,
+		Margin:        &types.Rat{Rat: big.NewRat(1, 100)},
+		VrfKeyHash:    make([]byte, 32),
 	}))
-	require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+	require.NoError(t, seedCreateAccount(t, db, context.Background(), nil, &models.Account{
 		StakingKey: stakingKey,
 		Pool:       []byte(poolKeyHash),
-		AddedSlot:  74_100,
+		AddedSlot:  addedSlot,
 		Active:     true,
 	}))
-	require.NoError(t, db.CreateUtxo(context.Background(), nil, &models.Utxo{
-		TxId:       repeatByte(32, poolKeyHash[len(poolKeyHash)-1]),
-		OutputIdx:  0,
-		StakingKey: stakingKey,
-		Amount:     types.Uint64(amount),
-		AddedSlot:  74_100,
-	}))
+	txID := repeatByte(32, poolKeyHash[len(poolKeyHash)-1])
+	ls := seedLedgerOf(t, db)
+	seedTestStakedOutput(t, ls, txID, 0, stakingKey, amount)
 }
 
 // TestHardForkInitiation_RatifiesFromLiveStakeWithHookWired proves the
@@ -374,4 +400,91 @@ func TestHardForkInitiation_NeverRatifiesWithoutCurrentBoundaryHook(
 		"without SetCurrentBoundarySPOStakeHook wired, governance falls "+
 			"back to reading the not-yet-persisted mark[742] row and must "+
 			"see zero SPO stake, never ratifying")
+}
+
+// validationRolloverRatifiedEpoch runs a validation-only rollover over the
+// live-stake fixture with ctx, checks it staged no governance boundary
+// snapshot, and returns the fixture proposal's ratified epoch as the
+// rollover's transaction saw it before rolling back.
+func validationRolloverRatifiedEpoch(
+	t *testing.T,
+	ctx context.Context,
+) (*hardForkRatifyLiveStakeFixture, *uint64) {
+	t.Helper()
+	f := newHardForkRatifyLiveStakeFixture(t, false)
+	f.ls.SetValidationBoundarySPOStakeHook(
+		func(
+			txn ledgerdb.Txn,
+			evt event.EpochTransitionEvent,
+			incomingEraID uint,
+		) ([]*models.PoolStakeSnapshot, error) {
+			return f.snapshotMgr.ValidationBoundarySPOStakeRows(
+				ctx, txn, evt, incomingEraID,
+			)
+		},
+	)
+	seedEmptyRewardBasisForRollover(t, f.db, f.ls.currentEpoch, f.pparams)
+	errRollback := errors.New("roll back the validation")
+	var ratified *uint64
+	err := f.db.Transaction(ctx, true).Do(
+		func(txn *database.Txn) error {
+			result, err := f.ls.processEpochRolloverWithOptions(
+				ctx, dbadapter.Txn(txn), f.ls.currentEpoch,
+				eras.ConwayEraDesc, f.pparams, false, false, nil, true, nil,
+			)
+			require.NoError(t, err)
+			require.Equal(t, uint64(742), result.NewCurrentEpoch.EpochId)
+			inTxn, err := f.ls.ledgerDB().GetGovernanceProposal(
+				ctx, f.proposal.TxHash, f.proposal.ActionIndex,
+				dbadapter.Txn(txn),
+			)
+			require.NoError(t, err)
+			require.NotNil(t, inTxn)
+			ratified = inTxn.RatifiedEpoch
+			f.ls.utxoSetMu.Lock()
+			staged := f.ls.utxoSetBatches[dbadapter.Txn(txn)]
+			f.ls.utxoSetMu.Unlock()
+			require.NotNil(t, staged,
+				"the rollover must stage its writes on the transaction")
+			assert.Empty(t, staged.governanceBoundaries,
+				"a validation rollover must not stage a governance "+
+					"boundary snapshot")
+			return errRollback
+		},
+	)
+	require.ErrorIs(t, err, errRollback)
+	require.NoError(t, f.ls.WaitEpochBoundaryJob(ctx))
+	return f, ratified
+}
+
+// TestValidationRolloverRatifiesInItsTransaction pins that the validation-only
+// rollover fork candidate validation runs ratifies in the transaction it
+// validates in, so the candidate's next boundary enacts what the candidate
+// ratified, and leaves nothing behind once that transaction rolls back.
+func TestValidationRolloverRatifiesInItsTransaction(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.WithValue(
+		t.Context(), forkCandidateValidationContextKey{}, true,
+	)
+	f, ratified := validationRolloverRatifiedEpoch(t, ctx)
+	require.NotNil(t, ratified,
+		"the validation rollover must ratify in its own transaction")
+	assert.Equal(t, uint64(742), *ratified)
+	assert.Nil(t, f.reloadProposal(t).RatifiedEpoch,
+		"a rolled-back validation must leave the proposal unratified")
+}
+
+// TestTxValidationRolloverLeavesRatificationUndecided pins that a
+// validation-only rollover outside fork candidate validation, which a
+// slot-pinned transaction validation session ticks for a slot past the
+// applied epoch, does not run RATIFY: that session never reaches the
+// boundary that would enact the result.
+func TestTxValidationRolloverLeavesRatificationUndecided(t *testing.T) {
+	t.Parallel()
+
+	f, ratified := validationRolloverRatifiedEpoch(t, t.Context())
+	assert.Nil(t, ratified,
+		"a transaction validation tick must not ratify")
+	assert.Nil(t, f.reloadProposal(t).RatifiedEpoch)
 }

@@ -56,10 +56,14 @@ func (e *assetSplitEngine) query(q string) string {
 	return out.String()
 }
 
-func newPostgresAssetSplitEngine(t *testing.T) *assetSplitEngine {
+// newPostgresAssetSplitEngine returns an engine on a fresh schema of the
+// given name, so tests running in parallel never share one.
+func newPostgresAssetSplitEngine(
+	t *testing.T,
+	schema string,
+) *assetSplitEngine {
 	t.Helper()
 	dsn := postgresEngineTestDSN(t)
-	schema := "dingo_v74_split"
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = admin.Close() })
@@ -102,10 +106,14 @@ WHERE schemaname = $1 AND tablename = $2 AND indexname = $3`,
 	}
 }
 
-func newMySQLAssetSplitEngine(t *testing.T) *assetSplitEngine {
+// newMySQLAssetSplitEngine returns an engine on a fresh database of the given
+// name, so tests running in parallel never share one.
+func newMySQLAssetSplitEngine(
+	t *testing.T,
+	database string,
+) *assetSplitEngine {
 	t.Helper()
 	rootDSN := mysqlEngineTestRootDSN(t)
-	database := "dingo_v74_split"
 	admin, err := sql.Open("mysql", rootDSN)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = admin.Close() })
@@ -202,13 +210,13 @@ VALUES (?, ?, ?, ?, ?)`), row.name, row.policy, []byte("fp"), row.utxo,
 	// The legacy unique key rejects an exact duplicate on both engines.
 	require.Error(t, insertLegacy(legacyAssetRow{3, shared, []byte("dup"), "9"}))
 
-	e.run(t, e.registry)
+	e.run(t, registryBeforeUtxoSpendRows(t, e.registry))
 	require.False(t, e.tableExists(t, "asset"), "the legacy table is dropped")
 	require.True(t, e.tableExists(t, "asset_identity"))
 	require.True(t, e.tableExists(t, "asset_holding"))
 	require.True(
 		t,
-		e.indexExists(t, "asset_holding", "idx_asset_holding_asset_id"),
+		e.indexExists(t, "asset_holding", "idx_asset_holding_asset_deleted"),
 	)
 
 	holdings := func() []string {
@@ -243,20 +251,24 @@ FROM asset_holding h JOIN asset_identity i ON i.id = h.asset_id`)
 
 	// A crash between the contract phase and its completion replays every
 	// earlier phase against a database whose legacy table is already gone.
-	_, err := e.db.Exec(e.query(`
+	_, err := e.db.Exec(e.query(
+		`DELETE FROM schema_migrations WHERE version > ?`,
+	), assetSplitVersion)
+	require.NoError(t, err)
+	_, err = e.db.Exec(e.query(`
 UPDATE schema_migrations SET phase = 'expand', dirty = ?, completed_at = NULL
 WHERE version = ?`), true, assetSplitVersion)
 	require.NoError(t, err)
-	e.run(t, e.registry)
+	e.run(t, e.registry[:assetSplitVersion])
 	require.ElementsMatch(t, got, holdings())
 }
 
 func TestAssetIdentityHoldingsAppliesOnPostgres(t *testing.T) {
 	t.Parallel()
-	exerciseAssetSplit(t, newPostgresAssetSplitEngine(t))
+	exerciseAssetSplit(t, newPostgresAssetSplitEngine(t, "dingo_v73_split"))
 }
 
 func TestAssetIdentityHoldingsAppliesOnMySQL(t *testing.T) {
 	t.Parallel()
-	exerciseAssetSplit(t, newMySQLAssetSplitEngine(t))
+	exerciseAssetSplit(t, newMySQLAssetSplitEngine(t, "dingo_v73_split"))
 }

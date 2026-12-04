@@ -68,6 +68,14 @@ SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
 FROM epoch
 ORDER BY epoch_id;
 
+-- name: GetLatestEpoch :one
+SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
+       last_epoch_block_nonce, era_id, slot_length, length_in_slots
+FROM epoch
+WHERE epoch_id IS NOT NULL
+ORDER BY epoch_id DESC
+LIMIT 1;
+
 -- name: GetEpochBySlot :one
 SELECT id, epoch_id, start_slot, nonce, evolving_nonce, candidate_nonce,
        last_epoch_block_nonce, era_id, slot_length, length_in_slots
@@ -206,16 +214,6 @@ ON CONFLICT (slot) DO UPDATE SET
 -- name: DeleteNetworkDonationsAfterSlot :exec
 DELETE FROM network_donation
 WHERE slot > ?;
-
--- name: GetImportCheckpoint :one
-SELECT id, import_key, phase
-FROM import_checkpoint
-WHERE import_key = ?;
-
--- name: SetImportCheckpoint :exec
-INSERT INTO import_checkpoint (import_key, phase)
-VALUES (?, ?)
-ON CONFLICT (import_key) DO UPDATE SET phase = excluded.phase;
 
 -- name: GetBackfillCheckpoint :one
 SELECT id, phase, last_slot, last_index_id, last_block_hash,
@@ -470,30 +468,6 @@ RETURNING id;
 DELETE FROM reward_snapshot
 WHERE epoch = ? AND snapshot_type = ? AND authoritative = false;
 
--- name: InsertRewardSnapshot :one
-INSERT INTO reward_snapshot (
-    epoch, snapshot_type, total_active_stake, total_pool_count,
-    total_delegators, captured_slot, boundary_slot, epoch_nonce,
-    protocol_version, authoritative, calculation_version,
-    excluded_active_stake
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (epoch, snapshot_type) DO NOTHING
-RETURNING id;
-
--- name: UpdateFallbackRewardSnapshot :execrows
-UPDATE reward_snapshot
-SET total_active_stake = ?,
-    total_pool_count = ?,
-    total_delegators = ?,
-    captured_slot = ?,
-    boundary_slot = ?,
-    epoch_nonce = ?,
-    protocol_version = ?,
-    authoritative = FALSE,
-    calculation_version = ?,
-    excluded_active_stake = ?
-WHERE epoch = ? AND snapshot_type = ? AND authoritative = FALSE;
-
 -- name: GetRewardSnapshot :one
 SELECT id, epoch, snapshot_type, total_active_stake, total_pool_count,
        total_delegators, captured_slot, boundary_slot, epoch_nonce,
@@ -556,10 +530,6 @@ WHERE epoch = ?;
 -- name: DeleteImportedEpochBlockTotalForEpoch :exec
 DELETE FROM imported_epoch_block_total
 WHERE epoch = ?;
-
--- name: ReleaseFallbackRewardSnapshotGuard :execrows
-DELETE FROM reward_snapshot
-WHERE id = ? AND authoritative = FALSE;
 
 -- name: SaveRewardPoolInput :one
 INSERT INTO reward_pool_input (
@@ -624,9 +594,6 @@ ORDER BY pool_key_hash ASC, credential_tag ASC, staking_key ASC;
 -- name: DeleteRewardPoolInputsForEpoch :exec
 DELETE FROM reward_pool_input WHERE epoch = ?;
 
--- name: DeleteRewardStakeInputsForEpoch :exec
-DELETE FROM reward_stake_input WHERE epoch = ?;
-
 -- name: SaveRewardPoolOutput :one
 INSERT INTO reward_pool_output (
     apparent_performance, pool_key_hash, epoch, optimal_reward,
@@ -671,61 +638,6 @@ ON CONFLICT (
     captured_slot = excluded.captured_slot,
     boundary_slot = excluded.boundary_slot
 RETURNING id;
-
--- name: SaveRewardLikelihoodState :one
-INSERT INTO reward_likelihood_state (
-    epoch, reward_pot, captured_slot, boundary_slot, complete
-) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT (epoch) DO UPDATE SET
-    reward_pot = excluded.reward_pot,
-    captured_slot = excluded.captured_slot,
-    boundary_slot = excluded.boundary_slot,
-    complete = excluded.complete
-RETURNING id;
-
--- name: SaveRewardPoolLikelihood :one
-INSERT INTO reward_pool_likelihood (
-    epoch, pool_key_hash, log_weights, performance_estimate, boundary_slot
-) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT (epoch, pool_key_hash) DO UPDATE SET
-    log_weights = excluded.log_weights,
-    performance_estimate = excluded.performance_estimate,
-    boundary_slot = excluded.boundary_slot
-RETURNING id;
-
--- name: DeleteRewardPoolLikelihoodsForEpoch :exec
-DELETE FROM reward_pool_likelihood WHERE epoch = ?;
-
--- name: GetRewardLikelihoodStateBeforeEpoch :one
-SELECT id, epoch, reward_pot, captured_slot, boundary_slot, complete
-FROM reward_likelihood_state
-WHERE epoch < ?
-ORDER BY epoch DESC
-LIMIT 1;
-
--- name: GetRewardLikelihoodStateAtSlot :one
-SELECT id, epoch, reward_pot, captured_slot, boundary_slot, complete
-FROM reward_likelihood_state
-WHERE boundary_slot <= ?
-ORDER BY boundary_slot DESC, epoch DESC
-LIMIT 1;
-
--- name: GetRewardPoolLikelihoods :many
-SELECT id, epoch, pool_key_hash, log_weights, performance_estimate,
-       boundary_slot
-FROM reward_pool_likelihood
-WHERE epoch = ?
-ORDER BY pool_key_hash ASC;
-
--- name: DeleteRewardLikelihoodStatesAfterSlot :exec
-DELETE FROM reward_likelihood_state WHERE boundary_slot > ?;
-
--- name: DeleteOrphanRewardPoolLikelihoods :exec
-DELETE FROM reward_pool_likelihood
-WHERE NOT EXISTS (
-    SELECT 1 FROM reward_likelihood_state
-    WHERE reward_likelihood_state.epoch = reward_pool_likelihood.epoch
-);
 
 -- name: GetRewardAccountOutputs :many
 SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
@@ -776,9 +688,6 @@ DELETE FROM reward_account_output WHERE captured_slot > ?;
 
 -- name: DeleteRewardStakeInputsBeforeEpoch :exec
 DELETE FROM reward_stake_input WHERE epoch < ?;
-
--- name: DeleteRewardAccountOutputsBeforeEpoch :exec
-DELETE FROM reward_account_output WHERE epoch < ?;
 
 -- name: CreateMidnightAssetCreate :one
 INSERT INTO midnight_asset_creates (
@@ -1048,7 +957,8 @@ WHERE source_type = ? AND url = ? AND hash = ?;
 SELECT t.hash AS tx_hash, u.output_idx
 FROM utxo AS u
 JOIN "transaction" AS t ON t.id = u.tx_id
-WHERE u.deleted_slot = 0 AND u.added_slot = ?
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)
+  AND u.added_slot = ?
 ORDER BY u.id;
 
 -- name: GetUtxoRefsBySlot :many
@@ -1061,12 +971,14 @@ ORDER BY u.id;
 -- name: GetControlledAmountByCredential :many
 SELECT amount
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0;
+WHERE credential_tag = ? AND staking_key = ?
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 
 -- name: GetScriptLockedSupply :many
 SELECT amount
 FROM utxo
-WHERE payment_script = TRUE AND deleted_slot = 0;
+WHERE payment_script = TRUE
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 
 -- AssetHeld reports whether any retained holding, live or spent and not yet
 -- pruned, exists for the asset. An identity with no holding does not count.
@@ -1261,10 +1173,11 @@ JOIN registration_drep r
 WHERE d.active = TRUE;
 
 -- name: GetTransactionByHash :one
-SELECT t.hash, a.block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
+SELECT t.hash, b.hash AS block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
        a.collateral_fee, a.ttl, a.block_index, a.valid
 FROM "transaction" AS t
 JOIN applied_transaction AS a ON a.tx_id = t.id
+LEFT JOIN block_identity AS b ON b.id = a.block_id
 WHERE t.hash = ?;
 
 -- name: GetTransactionSlotByHash :one
@@ -1286,11 +1199,12 @@ JOIN applied_transaction AS a ON a.tx_id = t.id
 WHERE t.hash = ?;
 
 -- name: GetTransactionsByBlockHash :many
-SELECT t.hash, a.block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
+SELECT t.hash, b.hash AS block_hash, a.metadata, a.slot, a.type, t.id, a.fee,
        a.collateral_fee, a.ttl, a.block_index, a.valid
-FROM applied_transaction AS a
+FROM block_identity AS b
+JOIN applied_transaction AS a ON a.block_id = b.id
 JOIN "transaction" AS t ON t.id = a.tx_id
-WHERE a.block_hash = ?
+WHERE b.hash = ?
 ORDER BY a.block_index ASC;
 
 -- name: SumTransactionFeesInSlotRange :many

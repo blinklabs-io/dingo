@@ -95,11 +95,40 @@ VALUES (?, 0, ?, 0, TRUE, 0, '2')`), stakingKey, drepKey)
 	require.NoError(t, err)
 	require.Equal(t, uint64(25), after[historicalRewardKey{tag: 0, key: string(stakingKey)}])
 
-	byCredential, _, err := store.pendingDRepCredits(
+	byCredential, _, err := store.pendingDRepCreditJoin(
 		context.Background(), store.writeDB, 0, "drep", []any{drepKey},
 	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(25), byCredential[models.NewStakeCredentialRef(0, drepKey).MapKey()])
+	// The maintained reader keeps every bound variable under the limit: ten
+	// DRep filters, with one slot reserved for the gate by the expired read,
+	// put the tenth filter in a second chunk, whose credit must not be lost.
+	filters := make([]any, 10)
+	for i := range filters {
+		drep := bytesRepeat(byte(0x60+i), 28)
+		filters[i] = drep
+		_, err := store.writeDB.Exec(store.dialect.Rebind(`
+INSERT INTO drep_pending_credit (epoch, drep_type, drep, amount)
+VALUES (?, 0, ?, ?)`), roundCount-1, drep, 10*(i+1))
+		require.NoError(t, err)
+	}
+	_, err = store.writeDB.Exec(store.dialect.Rebind(`
+INSERT INTO drep_expiring_pending_credit (epoch, drep_type, drep, expiration_epoch, amount)
+VALUES (?, 0, ?, 3, 4)`), roundCount-1, filters[0])
+	require.NoError(t, err)
+	maintained, _, err := store.pendingDRepCreditsFor(
+		context.Background(), store.writeDB, 5, "drep", filters,
+	)
+	require.NoError(t, err)
+	for i, filter := range filters {
+		want := uint64(10 * (i + 1)) //nolint:gosec // small test value
+		if i == 0 {
+			want -= 4
+		}
+		require.Equal(t, want,
+			maintained[models.NewStakeCredentialRef(0, filter.([]byte)).MapKey()],
+			"filter %d", i)
+	}
 	hasPending, err := store.HasPendingRewardCreditRounds(nil)
 	require.NoError(t, err)
 	require.True(t, hasPending)

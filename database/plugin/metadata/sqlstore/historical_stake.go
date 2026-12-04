@@ -389,6 +389,13 @@ func historicalRewardsBatch(
 // The LEFT JOINs in the queries below supply lc and tx. The transaction hash
 // index is unique and leios_transaction_context is keyed by transaction_id, so
 // each delta row joins at most one context row.
+// liveAtSlotClosure is liveAtSlot with each spend's effective slot: the slot
+// of the Leios transaction context its spender belongs to, else the slot it
+// was recorded at. It takes the same one argument.
+const liveAtSlotClosure = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR COALESCE(" +
+	"(SELECT lc.slot FROM leios_transaction_context lc " +
+	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?))"
+
 const historicalRewardEffectiveSlot = "COALESCE(lc.slot, d.added_slot)"
 
 const historicalRewardDeltaJoins = `
@@ -548,9 +555,6 @@ func (s *Store) GetStakeByPoolsAtSlot(
 	inactivityPeriod uint64,
 	txn types.Txn,
 ) (map[string]uint64, map[string]uint64, error) {
-	if err := s.refuseDrained(rewardReadTables...); err != nil {
-		return nil, nil, err
-	}
 	return s.getStakeByPoolsAtSlot(
 		poolKeyHashes, slot, 0, nil, expiryEpoch, inactivityPeriod, txn,
 	)
@@ -565,9 +569,6 @@ func (s *Store) GetEpochBoundaryStakeByPools(
 	inactivityPeriod uint64,
 	txn types.Txn,
 ) (map[string]uint64, map[string]uint64, error) {
-	if err := s.refuseDrained(rewardReadTables...); err != nil {
-		return nil, nil, err
-	}
 	if boundarySlot <= snapshotSlot {
 		boundarySlot = 0
 		incomingEraID = nil
@@ -699,9 +700,6 @@ func (s *Store) GetPoolOwnerStakeAtSlot(
 	inactivityPeriod uint64,
 	txn types.Txn,
 ) (map[string]uint64, error) {
-	if err := s.refuseDrained(rewardReadTables...); err != nil {
-		return nil, err
-	}
 	ret := make(map[string]uint64)
 	if len(ownerKeys) == 0 {
 		return ret, nil
@@ -797,9 +795,6 @@ func (s *Store) GetRewardStakeInputsForPools(
 	inactivityPeriod uint64,
 	txn types.Txn,
 ) ([]*models.RewardStakeInput, error) {
-	if err := s.refuseDrained(rewardReadTables...); err != nil {
-		return nil, err
-	}
 	return s.getRewardStakeInputsForPools(
 		poolKeyHashes, slot, 0, false, nil,
 		expiryEpoch, inactivityPeriod, txn,
@@ -815,9 +810,6 @@ func (s *Store) GetEpochBoundaryRewardStakeInputsForPools(
 	inactivityPeriod uint64,
 	txn types.Txn,
 ) ([]*models.RewardStakeInput, error) {
-	if err := s.refuseDrained(rewardReadTables...); err != nil {
-		return nil, err
-	}
 	if boundarySlot <= snapshotSlot {
 		boundarySlot = 0
 		incomingEraID = nil
@@ -1093,7 +1085,7 @@ active_delegator_stake AS (
    ON utxo.credential_tag = active_delegation.credential_tag
   AND utxo.staking_key = active_delegation.staking_key
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
-  AND (utxo.deleted_slot = 0 OR COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.spent_at_tx_id), utxo.deleted_slot) > ?)
+  AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
 		args = append(args, slot, slot)
 	}
@@ -1135,7 +1127,7 @@ active_delegator_stake AS (
  JOIN utxo
    ON utxo.id = pointer_resolution.utxo_id
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
-  AND (utxo.deleted_slot = 0 OR COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.spent_at_tx_id), utxo.deleted_slot) > ?)
+  AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
 		args = append(args, slot, slot)
 		if expiryEpoch > 0 {
@@ -1464,8 +1456,8 @@ WHERE `+scopedWhere("account")+`account.created_slot <= ?`+
 // account_withdrawal_witness inserts are separately elided when
 // DelegatorInactivityEnabled is off, which is the same
 // network-wide setting this function's caller already requires to match, so
-// it introduces no new divergence. See ARCHITECTURE.md's CIP-0163 section
-// before adding any other deletion path for these tables.
+// it introduces no new divergence. A new deletion path must preserve that
+// network-wide witness history or rollback can change the reward result.
 func historicalExpirationSQL(
 	ctx context.Context,
 	db queryer,
@@ -1625,9 +1617,6 @@ func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 	boundarySlot uint64,
 	txn types.Txn,
 ) ([][]byte, error) {
-	if err := s.refuseDrained(rewardReadTables...); err != nil {
-		return nil, err
-	}
 	if boundarySlot <= snapshotSlot {
 		boundarySlot = 0
 	}
@@ -1703,13 +1692,13 @@ JOIN leios_transaction_context lc ON lc.transaction_id = utxo.tx_id
 WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
   AND lc.slot <> utxo.added_slot`},
 		{true, `
-SELECT t.hash, utxo.output_idx, utxo.deleted_slot, lc.slot,
+SELECT t.hash, utxo.output_idx, s.slot, lc.slot,
        utxo.credential_tag, utxo.staking_key, utxo.amount
-FROM utxo
+FROM utxo` + utxoSpentJoin + `
 JOIN "transaction" t ON t.id = utxo.tx_id
-JOIN leios_transaction_context lc ON lc.transaction_id = utxo.spent_at_tx_id
+JOIN leios_transaction_context lc ON lc.transaction_id = s.spender_tx_id
 WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
-  AND utxo.deleted_slot <> 0 AND lc.slot <> utxo.deleted_slot`},
+  AND lc.slot <> s.slot`},
 	} {
 		if err := func() error {
 			rows, err := db.QueryContext(ctx, q.query)
@@ -1743,6 +1732,47 @@ WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
 		}
 	}
 	return nil
+}
+
+// IterateAppliedTransactions calls fn with every applied transaction. It
+// reads only values a v0.94.2 store holds.
+func (s *Store) IterateAppliedTransactions(
+	txn types.Txn,
+	fn func(models.AppliedTransaction) error,
+) error {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT t.hash, `+appliedBlockHashSQL("a")+`, a.slot, a.type, a.block_index,
+       a.valid
+FROM applied_transaction a
+JOIN "transaction" t ON t.id = a.tx_id`)
+	if err != nil {
+		return fmt.Errorf("iterate applied transactions: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			tx                    models.AppliedTransaction
+			slot, era, blockIndex sql.NullInt64
+			valid                 sql.NullBool
+		)
+		if err := rows.Scan(
+			&tx.Hash, &tx.BlockHash, &slot, &era, &blockIndex, &valid,
+		); err != nil {
+			return fmt.Errorf("iterate applied transactions: %w", err)
+		}
+		tx.Slot = uint64(slot.Int64)             //nolint:gosec // slots are non-negative
+		tx.Type = uint8(era.Int64)               //nolint:gosec // era ids fit a byte
+		tx.BlockIndex = uint32(blockIndex.Int64) //nolint:gosec // bounded by the block
+		tx.Valid = valid.Bool
+		if err := fn(tx); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // IterateStakeDelegationEvents calls fn with every pool delegation

@@ -15,11 +15,13 @@
 package blockfrost
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -65,23 +67,29 @@ func TestHandleAssetsListEmptyAndInvalid(t *testing.T) {
 	require.JSONEq(t, `[]`, w.Body.String())
 	require.Equal(t, "0", w.Header().Get("X-Pagination-Count-Total"))
 
-	for _, path := range []string{
-		"/api/v0/assets?count=101",
-		"/api/v0/assets/policy/" + testPolicy + "?page=0",
+	for path, message := range map[string]string{
+		"/api/v0/assets?count=101":                        "querystring/count must be <= 100",
+		"/api/v0/assets/policy/" + testPolicy + "?page=0": "querystring/page must be >= 1",
 	} {
 		w := serve(t, &mockNode{}, path)
 		require.Equal(t, http.StatusBadRequest, w.Code, path)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(t, message, errorMessage(t, w.Body.String()), path)
 	}
 	for _, policy := range []string{"abcd", strings.Repeat("z", 56), testAsset} {
 		w := serve(t, &mockNode{}, "/api/v0/assets/policy/"+policy)
 		require.Equal(t, http.StatusBadRequest, w.Code, policy)
-		require.Contains(t, w.Body.String(), "Invalid policy ID.")
+		require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 	}
 	node := &mockNode{}
 	node.assetListErr = errors.New("boom")
 	w = serve(t, node, "/api/v0/assets")
 	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	node = &mockNode{}
+	node.assetListErr = ErrAssetNotFound
+	w = serve(t, node, "/api/v0/assets/policy/"+testPolicy)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Contains(t, w.Body.String(), "The requested component has not been found.")
 }
 
 func TestHandleAssetListingsMapErrors(t *testing.T) {
@@ -95,7 +103,7 @@ func TestHandleAssetListingsMapErrors(t *testing.T) {
 		require.Contains(
 			t,
 			w.Body.String(),
-			"The requested asset could not be found.",
+			"The requested component has not been found.",
 		)
 
 		node = &mockNode{}
@@ -105,11 +113,16 @@ func TestHandleAssetListingsMapErrors(t *testing.T) {
 
 		w = serve(t, &mockNode{}, "/api/v0/assets/abcd/"+route)
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid asset identifier.")
+		require.Contains(t, w.Body.String(), "Invalid or malformed asset format.")
 
 		w = serve(t, &mockNode{}, path+"?count=0")
 		require.Equal(t, http.StatusBadRequest, w.Code, route)
-		require.Contains(t, w.Body.String(), "Invalid pagination parameters.")
+		require.Equal(
+			t,
+			"querystring/count must be >= 1",
+			errorMessage(t, w.Body.String()),
+			route,
+		)
 	}
 }
 
@@ -185,10 +198,10 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 
 	w = serve(t, node, "/api/v0/assets/policy/addresses")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid policy ID.")
+	require.Contains(t, w.Body.String(), "Invalid or malformed policy format.")
 
 	w = serve(t, node, "/api/v0/assets/"+testAsset+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 
 	w = serve(
 		t,
@@ -196,4 +209,24 @@ func TestHandleAssetRoutesDoNotShadowEachOther(t *testing.T) {
 		"/api/v0/assets/"+testAsset,
 	)
 	require.Equal(t, http.StatusOK, w.Code)
+}
+
+// Blockfrost's asset object has no ASCII rendering of the name, and an asset
+// minted with an empty name has a null asset_name.
+func TestHandleAssetMatchesBlockfrostNameFields(t *testing.T) {
+	t.Parallel()
+	node := &mockNode{}
+	node.asset = AssetInfo{Asset: testPolicy, PolicyID: testPolicy}
+	w := serve(t, node, "/api/v0/assets/"+testPolicy)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.NotContains(t, got, "asset_name_ascii")
+	require.Contains(t, got, "asset_name")
+	assert.Nil(t, got["asset_name"])
+
+	node.asset.AssetName = "746f6b656e"
+	w = serve(t, node, "/api/v0/assets/"+testPolicy+"746f6b656e")
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	assert.Equal(t, "746f6b656e", got["asset_name"])
 }

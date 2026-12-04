@@ -70,6 +70,34 @@ func TestResourceHonorsOTELResourceAttributes(t *testing.T) {
 	require.NotEmpty(t, attrs["service.version"])
 }
 
+// Not t.Parallel: reads OTEL_RESOURCE_ATTRIBUTES through t.Setenv.
+func TestMultiNodeTracingResourceDoesNotClaimOneNetwork(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	n := &Node{config: NewConfig(
+		WithNetwork("preview"),
+		WithNetworkMagic(2),
+		WithTracingResourceNetworkAttributes(false),
+	)}
+	res, err := n.telemetryResource(t.Context())
+	require.NoError(t, err)
+	attrs := map[string]string{}
+	for _, kv := range res.Attributes() {
+		attrs[string(kv.Key)] = kv.Value.Emit()
+	}
+	require.NotContains(t, attrs, "cardano.network.name")
+	require.NotContains(t, attrs, "cardano.network.magic")
+}
+
+// Not t.Parallel: changes the process-wide block tracing configuration.
+func TestPeerShutdownKeepsProcessTracingEnabled(t *testing.T) {
+	tracing.Configure(tracing.Config{SampleRatio: 1})
+	t.Cleanup(tracing.Disable)
+	n := &Node{config: NewConfig(WithProcessTracingOwner(false))}
+	n.shutdownTelemetry()
+	require.True(t, tracing.Enabled())
+}
+
 type blockingExporter struct{ release chan struct{} }
 
 func (b blockingExporter) ExportSpans(
@@ -201,4 +229,57 @@ func TestStandaloneTracingOffIsNoop(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, shutdown(context.Background()))
 	require.Same(t, previous, otel.GetTracerProvider())
+}
+
+// Not t.Parallel: installs the process-wide tracing provider and configuration.
+func TestStandaloneCompleteTracingPreservesRecordingFailures(t *testing.T) {
+	server := httptest.NewServer(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}),
+	)
+	t.Cleanup(server.Close)
+	stop, err := SetupStandaloneTracing(t.Context(), NewConfig(
+		WithTracingComplete(true), WithTracingEndpoint(server.URL)))
+	require.NoError(t, err)
+	tracing.MarkIncomplete()
+	require.ErrorContains(t, stop(t.Context()), "incomplete trace recording")
+	require.False(t, tracing.Enabled())
+}
+
+// Not t.Parallel: setupTracing replaces process-wide OpenTelemetry state.
+func TestCompleteTracingWiresNativeRecorders(t *testing.T) {
+	previous := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		otel.SetTextMapPropagator(previousPropagator)
+		tracing.Disable()
+	})
+	server := httptest.NewServer(
+		http.HandlerFunc(
+			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
+		),
+	)
+	t.Cleanup(server.Close)
+	n := &Node{
+		config: NewConfig(
+			WithTracingComplete(true),
+			WithTracingSampleRatio(0),
+			WithTracingEndpoint(server.URL),
+		),
+	}
+	require.Zero(t, n.config.TracingSampleRatio())
+	require.NoError(t, n.setupTracing(t.Context()))
+	_, span := otel.Tracer("test").Start(t.Context(), "complete.zero_ratio")
+	require.True(t, span.IsRecording())
+	span.End()
+	require.NotNil(t, n.requestWriteRecorder)
+	require.NotNil(t, n.bodyReceiveRecorder)
+	cfg := n.newOuroborosConfig(false, 0, 0)
+	require.Same(t, n.requestWriteRecorder, cfg.RequestWriteRecorder)
+	require.Same(t, n.bodyReceiveRecorder, cfg.BodyReceiveRecorder)
+	for _, stop := range n.shutdownFuncs {
+		require.NoError(t, stop(t.Context()))
+	}
 }

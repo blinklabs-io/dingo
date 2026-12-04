@@ -19,8 +19,6 @@ import (
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/nodesettings"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 )
 
@@ -57,83 +55,30 @@ func (d *Database) RebuildRewardLiveStake(
 	return nil
 }
 
-// RebuildRewardLiveStakeFromRunningTotals finalizes the aggregate after a
-// Mithril API backfill. The snapshot importer has already maintained the
-// reward_live_stake.utxo_stake running totals while loading the live UTxO set;
-// historical replay does not change that set, so rescanning every UTxO here
-// would only repeat work. Providers without this optional fast path fall back
-// to the authoritative rebuild.
-func (d *Database) RebuildRewardLiveStakeFromRunningTotals(
-	ctx context.Context,
-	slot uint64,
-	txn *Txn,
-) error {
-	if txn == nil {
-		if finalizer, ok := d.metadata.(interface {
-			RebuildRewardLiveStakeFromRunningTotalsInBatches(
-				uint64,
-				func(func(types.Txn) error) error,
-			) error
-		}); ok {
-			// Keep transaction creation here so each committed range participates
-			// in Database's commit barrier instead of pinning one WAL snapshot
-			// across the full rebuild.
-			return finalizer.RebuildRewardLiveStakeFromRunningTotalsInBatches(
-				slot,
-				func(runBatch func(types.Txn) error) error {
-					return d.withMetadataWriteTxn(ctx, nil, func(t *Txn) error {
-						return runBatch(t.Metadata())
-					})
-				},
-			)
+// HealRewardLiveStake refreshes, in one metadata write transaction, the
+// reward_live_stake rows that disagree with their accounts, stamped with the
+// metadata tip slot, and returns how many it refreshed. The per-pool live
+// stake rows move with them.
+func (d *Database) HealRewardLiveStake(ctx context.Context) (int, error) {
+	var healed int
+	err := d.MetadataTxn(ctx, true).Do(func(t *Txn) error {
+		tip, err := d.metadata.GetTip(t.Metadata())
+		if err != nil {
+			return fmt.Errorf("read metadata tip: %w", err)
 		}
-	}
-	finalizer, ok := d.metadata.(interface {
-		RebuildRewardLiveStakeFromRunningTotals(uint64, types.Txn) error
+		healed, err = d.metadata.HealRewardLiveStake(
+			tip.Point.Slot, t.Metadata(),
+		)
+		return err
 	})
-	if !ok {
-		return d.RebuildRewardLiveStake(ctx, slot, txn)
+	if err != nil {
+		return 0, fmt.Errorf("heal reward live stake: %w", err)
 	}
-	if txn == nil {
-		return d.MetadataTxn(ctx, true).Do(func(t *Txn) error {
-			return finalizer.RebuildRewardLiveStakeFromRunningTotals(
-				slot,
-				t.Metadata(),
-			)
-		})
-	}
-	if txn.db != d || txn.Metadata() == nil {
-		return fmt.Errorf(
-			"rebuild reward live stake from running totals: %w",
-			types.ErrTxnWrongType,
-		)
-	}
-	if !txn.IsReadWrite() {
-		return fmt.Errorf(
-			"rebuild reward live stake from running totals: %w",
-			types.ErrTxnWrongType,
-		)
-	}
-	if err := finalizer.RebuildRewardLiveStakeFromRunningTotals(
-		slot,
-		txn.Metadata(),
-	); err != nil {
-		return fmt.Errorf(
-			"rebuild reward live stake from running totals at slot %d: %w",
-			slot,
-			err,
-		)
-	}
-	return nil
+	return healed, nil
 }
 
 // DeleteRewardStateAfterSlot deletes reward-state rows captured from
 // rolled-back blocks.
-//
-// A drained reward-blocks-fees family has no imported block count rows, and a
-// drained reward-inputs family none of the pots, snapshot, seed failure, pool
-// and stake input rows, and a drained reward-outputs family none of the pool
-// and account outputs or credited rounds, so their deletes are skipped.
 func (d *Database) DeleteRewardStateAfterSlot(
 	slot uint64,
 	txn *Txn,
@@ -142,21 +87,10 @@ func (d *Database) DeleteRewardStateAfterSlot(
 	if txn != nil {
 		store, meta = txn.db.metadata, txn.Metadata()
 	}
-	var err error
-	skips := types.RewardStateSkips{
-		BlockCounts: d.FamilyDrained(nodesettings.FamilyRewardBlocksFees),
-		Inputs:      d.FamilyDrained(nodesettings.FamilyRewardInputs),
-		Outputs:     d.FamilyDrained(nodesettings.FamilyRewardOutputs),
+	if store == nil {
+		return fmt.Errorf("%w: DeleteRewardStateAfterSlot", ErrNoMetadataStore)
 	}
-	if skips != (types.RewardStateSkips{}) {
-		skipper, ok := store.(metadata.RewardStateRollbackSkipper)
-		if !ok {
-			return ErrCannotDrain
-		}
-		err = skipper.DeleteRewardStateAfterSlotSkipping(slot, skips, meta)
-	} else {
-		err = store.DeleteRewardStateAfterSlot(slot, meta)
-	}
+	err := store.DeleteRewardStateAfterSlot(slot, meta)
 	if err != nil && txn != nil {
 		return fmt.Errorf("delete reward state after slot %d: %w", slot, err)
 	}
@@ -179,6 +113,9 @@ func (d *Database) GetRewardAccountOutputsByCredential(
 	if txn == nil {
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
+	}
+	if err := d.requireStore("GetRewardAccountOutputsByCredential"); err != nil {
+		return nil, err
 	}
 	rows, err := d.metadata.GetRewardAccountOutputsByCredential(
 		credentialTag,
@@ -209,6 +146,9 @@ func (d *Database) CountRewardAccountOutputsByCredential(
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
 	}
+	if err := d.requireStore("CountRewardAccountOutputsByCredential"); err != nil {
+		return 0, err
+	}
 	count, err := d.metadata.CountRewardAccountOutputsByCredential(
 		credentialTag,
 		stakingKey,
@@ -221,23 +161,4 @@ func (d *Database) CountRewardAccountOutputsByCredential(
 		)
 	}
 	return count, nil
-}
-
-// DeleteRewardAccountOutputsBeforeEpoch prunes the reward account outputs
-// below epoch and leaves the stake inputs, for a database whose reward-inputs
-// family is drained.
-func (d *Database) DeleteRewardAccountOutputsBeforeEpoch(
-	ctx context.Context,
-	epoch uint64,
-	txn *Txn,
-) error {
-	store, meta := d.metadata, types.Txn(nil)
-	if txn != nil {
-		store, meta = txn.db.metadata, txn.Metadata()
-	}
-	pruner, ok := store.(metadata.RewardOutputPruner)
-	if !ok {
-		return ErrCannotDrain
-	}
-	return pruner.DeleteRewardAccountOutputsBeforeEpoch(ctx, epoch, meta)
 }

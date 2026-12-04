@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -61,6 +62,9 @@ type csjAgreement struct {
 	jumper ouroboros.ConnectionId
 	dynamo ouroboros.ConnectionId
 	point  ocommon.Point
+	// stored reports whether the jumper's agreed point was already recorded
+	// when the agreement was published.
+	stored bool
 }
 
 // csjPeer is one remote peer: a real gouroboros ChainSync server over a pipe
@@ -112,14 +116,19 @@ func (p *csjPeer) holds(point ocommon.Point) bool {
 }
 
 type csjHarness struct {
-	t          *testing.T
-	o          *Ouroboros
-	cm         *connmanager.ConnectionManager
-	active     atomic.Bool
-	fragment   atomic.Uint64 // dynamo fragment head block
-	agreements chan csjAgreement
-	rejections chan ouroboros.ConnectionId
-	stopped    chan ouroboros.ConnectionId
+	t        *testing.T
+	o        *Ouroboros
+	cm       *connmanager.ConnectionManager
+	active   atomic.Bool
+	fragment atomic.Uint64 // dynamo fragment head block
+	// deliveryEntered and deliveryGate let a test hold delivery immediately
+	// before CSJ observes it, then release it to exercise scheduling order.
+	deliveryEntered   chan struct{}
+	deliveryGate      chan struct{}
+	delayNextDelivery atomic.Bool
+	agreements        chan csjAgreement
+	rejections        chan ouroboros.ConnectionId
+	stopped           chan ouroboros.ConnectionId
 	// unidentified holds connections without a corroboration identity.
 	unidentified sync.Map // ouroboros.ConnectionId -> struct{}
 	peers        int
@@ -143,7 +152,7 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 	t.Cleanup(bus.Close)
 	o, cm, _ := newOutboundStartTestOuroboros(t, logger, bus)
 	ls, _ := newTestLedgerStateWithChain(t, 5)
-	o.ledgerState = ls
+	installTestLedger(o, ls)
 	// Registered after the ledger and before any peer, so it runs after
 	// their connections close and before the ledger closes: it stops the
 	// refresh loop and waits for in-flight jump work, which reads the ledger.
@@ -164,6 +173,10 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 	o.config.ChainsyncRecordDeliveredPeerTip = func(
 		chainselection.PeerTipUpdateEvent,
 	) {
+		if h.delayNextDelivery.CompareAndSwap(true, false) {
+			close(h.deliveryEntered)
+			<-h.deliveryGate
+		}
 	}
 	o.config.ChainsyncJumping = ChainsyncJumpingConfig{
 		Enabled: enabled,
@@ -191,10 +204,16 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 			point ocommon.Point,
 			_ ochainsync.Tip,
 		) bool {
+			j := h.o.csj
+			j.mu.Lock()
+			state, ok := j.jumpers[jumper]
+			stored := ok && state.agreed && pointsEqual(state.lastAgreed, point)
+			j.mu.Unlock()
 			h.agreements <- csjAgreement{
 				jumper: jumper,
 				dynamo: dynamo,
 				point:  point,
+				stored: stored,
 			}
 			return true
 		},
@@ -289,12 +308,12 @@ func (h *csjHarness) addPeer(name string, tipBlock uint64) *csjPeer {
 		h.o.chainsyncConnectionConfigOption(t.Context(), true),
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = clientConn.Close(context.Background()) })
 	select {
 	case err := <-serverErrCh:
 		t.Fatalf("peer connection setup failed: %v", err)
 	case serverConn := <-serverConnCh:
-		t.Cleanup(func() { _ = serverConn.Close() })
+		t.Cleanup(func() { _ = serverConn.Close(context.Background()) })
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for peer connection setup")
 	}
@@ -346,6 +365,34 @@ func (h *csjHarness) awaitRound() {
 	}, 5*time.Second, time.Millisecond)
 }
 
+// awaitJumps waits for every targeted jumper request to finish. A targeted
+// first jump does not set roundInFlight, and its agreement callback runs
+// before the request clears the jumper's jumping flag.
+func (h *csjHarness) awaitJumps() {
+	h.t.Helper()
+	require.Eventually(h.t, func() bool {
+		h.o.csj.mu.Lock()
+		defer h.o.csj.mu.Unlock()
+		for _, jumper := range h.o.csj.jumpers {
+			if jumper.jumping {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, time.Millisecond)
+}
+
+// awaitRoundStarted waits until a round started reading the candidate fragment
+// after reads was captured, then waits for that round to finish.
+func (h *csjHarness) awaitRoundStarted(reads int64) {
+	h.t.Helper()
+	require.Eventually(h.t, func() bool {
+		return h.fragmentReads.Load() > reads
+	}, 5*time.Second, time.Millisecond,
+		"jump round to read the candidate fragment")
+	h.awaitRound()
+}
+
 func (h *csjHarness) requireAgreement(
 	jumper, dynamo ouroboros.ConnectionId,
 	point ocommon.Point,
@@ -360,6 +407,11 @@ func (h *csjHarness) requireAgreement(
 	require.Equal(h.t, jumper, got.jumper)
 	require.Equal(h.t, dynamo, got.dynamo)
 	require.Equal(h.t, point, got.point)
+	require.True(
+		h.t,
+		got.stored,
+		"agreement published before the jumper's agreed point was stored",
+	)
 }
 
 // requireAgreements receives one agreement per jumper, in any order.
@@ -527,6 +579,7 @@ func TestChainsyncJumpingObjectorStreamsFromLastAgreedPoint(t *testing.T) {
 	t.Parallel()
 	h := newCsjHarness(t, true)
 	dynamo, jumpers := h.startDynamoAndJumpers(100, 100)
+	h.awaitJumps()
 	behind, forked := jumpers[0], jumpers[1]
 	behind.tipBlock.Store(17)
 	forked.forkBlock.Store(16)
@@ -993,9 +1046,13 @@ func TestChainsyncJumpingDynamoRestartJumpsAtOnce(t *testing.T) {
 	h.fragment.Store(15)
 	h.deliver(dynamo.connId, 15)
 	h.awaitRound()
+	// The round ends before its jump request does, and a jumper still
+	// jumping is skipped by the next round.
+	h.awaitJumps()
 	h.fragment.Store(11)
 	h.deliver(dynamo.connId, 12)
 	h.awaitRound()
+	h.awaitJumps()
 	h.fragment.Store(12)
 	h.deliver(dynamo.connId, 12)
 	points := jumper.requireJump(t, "jump after the dynamo restarted")
@@ -1031,13 +1088,29 @@ func TestChainsyncJumpingDifferentHeaderAtSameBlockIsARestart(t *testing.T) {
 	h := newCsjHarness(t, true)
 	dynamo, _ := h.startDynamoAndJumpers(100)
 
-	h.fragment.Store(15)
-	h.deliver(dynamo.connId, 15)
-	h.awaitRound()
-	h.deliverPoint(dynamo.connId, 15, ocommon.NewPoint(151, []byte("forked")))
+	h.deliveryEntered = make(chan struct{})
+	h.deliveryGate = make(chan struct{})
+	h.delayNextDelivery.Store(true)
+	reads := h.fragmentReads.Load()
+	h.fragment.Store(20)
+	delivered := make(chan struct{})
+	go func() {
+		h.deliver(dynamo.connId, 20)
+		close(delivered)
+	}()
+	testutil.RequireReceive(t, h.deliveryEntered, 5*time.Second,
+		"first delivery before CSJ observation")
+	close(h.deliveryGate)
+	testutil.RequireReceive(t, delivered, 5*time.Second,
+		"first delivery after CSJ observation")
+	h.awaitRoundStarted(reads)
+	forked := ocommon.NewPoint(201, []byte("forked"))
+	h.deliverPoint(dynamo.connId, 20, forked)
 
 	h.o.csj.mu.Lock()
 	defer h.o.csj.mu.Unlock()
-	require.Equal(t, uint64(15), h.o.csj.restartBlock)
+	require.Equal(t, uint64(20), h.o.csj.restartBlock)
+	require.Equal(t, forked, h.o.csj.streamPoint,
+		"the restart header must follow the first round's delivery")
 	require.True(t, h.o.csj.roundInFlight)
 }

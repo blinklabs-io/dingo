@@ -60,7 +60,7 @@ func testConwayProtocolParameters() *conway.ConwayProtocolParameters {
 
 func TestDormantDRepBoundaryUsesNewEpochProposalSet(t *testing.T) {
 	t.Parallel()
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -132,7 +132,7 @@ func TestEpochContainsSlotZeroLengthRejectsAll(t *testing.T) {
 func TestProcessProposalsRejectsExpiredCommitteeAdditions(t *testing.T) {
 	t.Parallel()
 
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -230,27 +230,12 @@ func TestGovernanceEffectsRejectOverwideCostModelLanguageIDs(t *testing.T) {
 				0,
 				1,
 				20,
-				false,
 				dbadapter.New(db),
 				nil,
 			)
 		},
 		"live proposals": func(db *database.Database, tx lcommon.Transaction) error {
 			return ProcessProposals(
-				t.Context(),
-				tx,
-				ocommon.Point{Slot: 100},
-				0,
-				1,
-				20,
-				nil,
-				dbadapter.New(db),
-				nil,
-				&validated,
-			)
-		},
-		"historical proposals": func(db *database.Database, tx lcommon.Transaction) error {
-			return ProcessHistoricalProposals(
 				t.Context(),
 				tx,
 				ocommon.Point{Slot: 100},
@@ -279,20 +264,6 @@ func TestGovernanceEffectsRejectOverwideCostModelLanguageIDs(t *testing.T) {
 				&validated,
 			)
 		},
-		"historical transaction effects": func(db *database.Database, tx lcommon.Transaction) error {
-			return ProcessHistoricalTransactionEffects(
-				t.Context(),
-				tx,
-				ocommon.Point{Slot: 100},
-				0,
-				1,
-				20,
-				dbadapter.New(db),
-				nil,
-				nil,
-				&validated,
-			)
-		},
 	}
 	rewardAccount, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeNoneKey,
@@ -313,7 +284,7 @@ func TestGovernanceEffectsRejectOverwideCostModelLanguageIDs(t *testing.T) {
 				name := fmt.Sprintf("%s/language-%d/%s", era, languageID, path)
 				t.Run(name, func(t *testing.T) {
 					t.Parallel()
-					db, err := dbtest.NewDatabase(t, &database.Config{
+					db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 						DataDir: t.TempDir(),
 						Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 					})
@@ -414,7 +385,7 @@ func TestMapVoterType(t *testing.T) {
 func TestProcessDRepActivityCertificates(t *testing.T) {
 	t.Parallel()
 
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -502,7 +473,7 @@ func TestProcessDRepActivityCertificates(t *testing.T) {
 func TestPV9DRepRegistrationUsesProposalDormancyReset(t *testing.T) {
 	t.Parallel()
 
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -778,7 +749,7 @@ func TestExtractGovActionInfo_Info(t *testing.T) {
 func TestProcessVotesRepairsMissingDRepRow(t *testing.T) {
 	t.Parallel()
 
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -877,7 +848,7 @@ func TestProcessVotesRepairsMissingGovernanceProposal(t *testing.T) {
 
 	tmpDir := t.TempDir()
 
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: tmpDir,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -1093,7 +1064,7 @@ func TestProcessVotesRepairsMissingDijkstraGovernanceProposal(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: tmpDir,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -1304,12 +1275,10 @@ func TestProposalRepairRejectsUnknownGovernanceEra(t *testing.T) {
 	require.ErrorContains(t, err, "unexpected governance era 999")
 }
 
-// TestProcessHistoricalVotesSettlesRebuiltProposal covers the vote path's
-// proposal rebuild below a Mithril anchor. A proposal the snapshot does not
-// hold was already enacted, expired or dropped on chain, so a historical vote
-// that rebuilds it must store it settled, while the live path keeps a rebuilt
-// proposal eligible.
-func TestProcessHistoricalVotesSettlesRebuiltProposal(t *testing.T) {
+// TestProcessVotesRebuildsMissingProposalEligible covers the vote path's
+// proposal rebuild: a proposal with no stored row is rebuilt from its
+// transaction and stays eligible for expiry and refund at the boundaries.
+func TestProcessVotesRebuildsMissingProposalEligible(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1317,157 +1286,122 @@ func TestProcessHistoricalVotesSettlesRebuiltProposal(t *testing.T) {
 		proposalSlot  = uint64(1000)
 		voteEpoch     = uint64(101)
 	)
-	for _, tc := range []struct {
-		name       string
-		historical bool
-	}{
-		{name: "live"},
-		{name: "historical", historical: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			db, err := dbtest.NewDatabase(t, &database.Config{
-				DataDir: t.TempDir(),
-				Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-			})
-			require.NoError(t, err)
-			defer dbtest.CloseDatabase(db)
-			require.NoError(t, db.SetEpoch(
-				proposalSlot, proposalEpoch, nil, nil, nil, nil,
-				conway.EraIdConway, 1, 432000, nil,
-			))
-			pparamsCbor, err := cbor.Encode(testConwayProtocolParameters())
-			require.NoError(t, err)
-			require.NoError(t, db.SetPParams(
-				pparamsCbor, proposalSlot, proposalEpoch,
-				conway.EraIdConway, nil,
-			))
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, err)
+	defer dbtest.CloseDatabase(db)
+	require.NoError(t, db.SetEpoch(
+		proposalSlot, proposalEpoch, nil, nil, nil, nil,
+		conway.EraIdConway, 1, 432000, nil,
+	))
+	pparamsCbor, err := cbor.Encode(testConwayProtocolParameters())
+	require.NoError(t, err)
+	require.NoError(t, db.SetPParams(
+		pparamsCbor, proposalSlot, proposalEpoch,
+		conway.EraIdConway, nil,
+	))
 
-			rewardAddress, err := lcommon.NewAddressFromBytes(
-				append([]byte{0xE1}, testHash28("settle-reward")...),
-			)
-			require.NoError(t, err)
-			proposalProcedure := conway.ConwayProposalProcedure{
-				PPDeposit:       42,
-				PPRewardAccount: rewardAddress,
-				PPGovAction: conway.ConwayGovAction{
-					Type: uint(lcommon.GovActionTypeInfo),
-					Action: &lcommon.InfoGovAction{
-						Type: uint(lcommon.GovActionTypeInfo),
-					},
-				},
-				PPAnchor: lcommon.GovAnchor{
-					DataHash: [32]byte(testHash32("settle-anchor")),
-				},
-			}
-			proposalBodyCbor, err := cbor.Encode(&conway.ConwayTransactionBody{
-				TxProposalProcedures: []conway.ConwayProposalProcedure{
-					proposalProcedure,
-				},
-			})
-			require.NoError(t, err)
-			proposalTxHash := lcommon.Blake2b256Hash(proposalBodyCbor)
-			proposalTx := mockledger.NewTransactionBuilder()
-			proposalTx.WithId(proposalTxHash.Bytes())
-			proposalTx.WithType(gledger.TxTypeConway)
-			proposalTx.WithProposalProcedures(proposalProcedure)
-			proposalTx.WithValid(true)
-			proposalPoint := ocommon.Point{
-				Slot: proposalSlot,
-				Hash: testHash32("settle-proposal-block"),
-			}
-			blockBytes := append([]byte("settle-prefix-"), proposalBodyCbor...)
-			var blockHash [32]byte
-			copy(blockHash[:], proposalPoint.Hash)
-			var proposalHash [32]byte
-			copy(proposalHash[:], proposalTxHash.Bytes())
-			offsets := &database.BlockIngestionResult{
-				TxOffsets: map[[32]byte]database.CborOffset{
-					proposalHash: {
-						BlockSlot:  proposalSlot,
-						BlockHash:  blockHash,
-						ByteOffset: uint32(len(blockBytes) - len(proposalBodyCbor)),
-						ByteLength: uint32(len(proposalBodyCbor)),
-					},
-				},
-				UtxoOffsets: make(map[database.UtxoRef]database.CborOffset),
-			}
-			var voterHash [28]byte
-			copy(voterHash[:], testHash28("settle-voter"))
-			voteTx := mockledger.NewTransactionBuilder()
-			voteTx.WithId(testHash32("settle-vote-tx"))
-			voteTx.WithType(gledger.TxTypeConway)
-			voteTx.WithValid(true)
-			voteTx.WithVotingProcedures(lcommon.VotingProcedures{
-				&lcommon.Voter{
-					Type: lcommon.VoterTypeConstitutionalCommitteeHotKeyHash,
-					Hash: voterHash,
-				}: {
-					&lcommon.GovActionId{TransactionId: proposalHash}: {
-						Vote: models.VoteYes,
-					},
-				},
-			})
-			votePoint := ocommon.Point{
-				Slot: proposalSlot + 50,
-				Hash: testHash32("settle-vote-block"),
-			}
-
-			txn := db.Transaction(context.Background(), true)
-			defer txn.Release()
-			require.NoError(t, txn.Do(func(txn *database.Txn) error {
-				if err := db.Blob().SetBlock(
-					txn.Blob(), proposalSlot, proposalPoint.Hash, blockBytes,
-					0, 0, 0, nil,
-				); err != nil {
-					return err
-				}
-				if err := db.SetGapBlockTransaction(
-					context.Background(),
-					proposalTx, proposalPoint, 0, nil, offsets, txn, 0,
-				); err != nil {
-					return err
-				}
-				if tc.historical {
-					return ProcessHistoricalVotes(
-						context.Background(),
-						voteTx, votePoint, voteEpoch, dbadapter.New(db), txn,
-					)
-				}
-				return ProcessVotes(
-					context.Background(),
-					voteTx,
-					votePoint,
-					voteEpoch,
-					20,
-					dbadapter.New(db),
-					txn,
-				)
-			}))
-
-			active, err := db.GetActiveGovernanceProposals(context.Background(), voteEpoch, nil)
-			require.NoError(t, err)
-			if !tc.historical {
-				require.Len(t, active, 1)
-				return
-			}
-			assert.Empty(t, active)
-			expiring, err := db.GetExpiringGovernanceProposals(context.Background(), 200, nil)
-			require.NoError(t, err)
-			assert.Empty(t, expiring)
-			awaitingDrop, err := db.GetExpiredAwaitingDropGovernanceProposals(
-				context.Background(),
-				200,
-				nil,
-			)
-			require.NoError(t, err)
-			assert.Empty(t, awaitingDrop)
-			rebuilt, err := db.GetGovernanceProposal(context.Background(), proposalHash[:], 0, nil)
-			require.NoError(t, err)
-			require.NotNil(t, rebuilt.DroppedEpoch)
-			assert.Equal(t, proposalEpoch, *rebuilt.DroppedEpoch)
-		})
+	rewardAddress, err := lcommon.NewAddressFromBytes(
+		append([]byte{0xE1}, testHash28("settle-reward")...),
+	)
+	require.NoError(t, err)
+	proposalProcedure := conway.ConwayProposalProcedure{
+		PPDeposit:       42,
+		PPRewardAccount: rewardAddress,
+		PPGovAction: conway.ConwayGovAction{
+			Type: uint(lcommon.GovActionTypeInfo),
+			Action: &lcommon.InfoGovAction{
+				Type: uint(lcommon.GovActionTypeInfo),
+			},
+		},
+		PPAnchor: lcommon.GovAnchor{
+			DataHash: [32]byte(testHash32("settle-anchor")),
+		},
 	}
+	proposalBodyCbor, err := cbor.Encode(&conway.ConwayTransactionBody{
+		TxProposalProcedures: []conway.ConwayProposalProcedure{
+			proposalProcedure,
+		},
+	})
+	require.NoError(t, err)
+	proposalTxHash := lcommon.Blake2b256Hash(proposalBodyCbor)
+	proposalTx := mockledger.NewTransactionBuilder()
+	proposalTx.WithId(proposalTxHash.Bytes())
+	proposalTx.WithType(gledger.TxTypeConway)
+	proposalTx.WithProposalProcedures(proposalProcedure)
+	proposalTx.WithValid(true)
+	proposalPoint := ocommon.Point{
+		Slot: proposalSlot,
+		Hash: testHash32("settle-proposal-block"),
+	}
+	blockBytes := append([]byte("settle-prefix-"), proposalBodyCbor...)
+	var blockHash [32]byte
+	copy(blockHash[:], proposalPoint.Hash)
+	var proposalHash [32]byte
+	copy(proposalHash[:], proposalTxHash.Bytes())
+	offsets := &database.BlockIngestionResult{
+		TxOffsets: map[[32]byte]database.CborOffset{
+			proposalHash: {
+				BlockSlot:  proposalSlot,
+				BlockHash:  blockHash,
+				ByteOffset: uint32(len(blockBytes) - len(proposalBodyCbor)),
+				ByteLength: uint32(len(proposalBodyCbor)),
+			},
+		},
+		UtxoOffsets: make(map[database.UtxoRef]database.CborOffset),
+	}
+	var voterHash [28]byte
+	copy(voterHash[:], testHash28("settle-voter"))
+	voteTx := mockledger.NewTransactionBuilder()
+	voteTx.WithId(testHash32("settle-vote-tx"))
+	voteTx.WithType(gledger.TxTypeConway)
+	voteTx.WithValid(true)
+	voteTx.WithVotingProcedures(lcommon.VotingProcedures{
+		&lcommon.Voter{
+			Type: lcommon.VoterTypeConstitutionalCommitteeHotKeyHash,
+			Hash: voterHash,
+		}: {
+			&lcommon.GovActionId{TransactionId: proposalHash}: {
+				Vote: models.VoteYes,
+			},
+		},
+	})
+	votePoint := ocommon.Point{
+		Slot: proposalSlot + 50,
+		Hash: testHash32("settle-vote-block"),
+	}
+
+	txn := db.Transaction(context.Background(), true)
+	defer txn.Release()
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		if err := db.Blob().SetBlock(
+			txn.Blob(), proposalSlot, proposalPoint.Hash, blockBytes,
+			0, 0, 0, nil,
+		); err != nil {
+			return err
+		}
+		if err := db.SetGapBlockTransaction(
+			context.Background(),
+			proposalTx, proposalPoint, 0, nil, offsets, txn, 0,
+		); err != nil {
+			return err
+		}
+		return ProcessVotes(
+			context.Background(),
+			voteTx,
+			votePoint,
+			voteEpoch,
+			20,
+			dbadapter.New(db),
+			txn,
+		)
+	}))
+
+	active, err := db.GetActiveGovernanceProposals(context.Background(), voteEpoch, nil)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
 }
 
 // Every cast is recorded with its transaction and per-voter index, including a
@@ -1476,7 +1410,7 @@ func TestProcessHistoricalVotesSettlesRebuiltProposal(t *testing.T) {
 func TestProcessVotesRecordsEveryCast(t *testing.T) {
 	t.Parallel()
 
-	db, err := dbtest.NewDatabase(t, &database.Config{
+	db, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})

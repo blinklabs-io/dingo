@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -67,6 +68,11 @@ type BlockIngestionResult struct {
 
 	// ScriptOffsets maps script hash to its CborOffset within the block
 	ScriptOffsets map[[32]byte]CborOffset
+
+	// Payloads names payload bytes (datums, scripts, metadata, protocol
+	// parameter updates) by their position in the block. It is nil when the
+	// result was not computed from the block's CBOR.
+	Payloads types.PayloadLocator
 }
 
 // BlockIndexer computes byte offsets for all items within a block.
@@ -131,9 +137,16 @@ func (bi *BlockIndexer) ComputeOffsets(
 		return nil, bi.blockHashErr
 	}
 
+	payloads, err := types.NewBlockPayloadLocator(
+		bi.blockSlot, bi.blockHash[:], blockCbor,
+	)
+	if err != nil {
+		return nil, err
+	}
 	result := &BlockIngestionResult{
 		TxOffsets:   make(map[[32]byte]CborOffset),
 		UtxoOffsets: make(map[UtxoRef]CborOffset),
+		Payloads:    payloads,
 	}
 	// TxParts, DatumOffsets, RedeemerOffsets, and ScriptOffsets remain nil
 	// unless extended offsets are requested.
@@ -469,4 +482,37 @@ func (bi *BlockIndexer) extractOutputOffsets(
 	}
 
 	return nil
+}
+
+var _ types.CborOffsetSource = (*BlockIngestionResult)(nil)
+
+// UtxoCborOffset returns the encoded entry of an output of the block, or nil.
+func (r *BlockIngestionResult) UtxoCborOffset(
+	txID []byte,
+	outputIdx uint32,
+) []byte {
+	var ref UtxoRef
+	if copy(ref.TxId[:], txID) != len(ref.TxId) || len(txID) != len(ref.TxId) {
+		return nil
+	}
+	ref.OutputIdx = outputIdx
+	offset, ok := r.UtxoOffsets[ref]
+	if !ok {
+		return nil
+	}
+	return EncodeUtxoOffset(&offset)
+}
+
+// TransactionCborOffset returns the encoded entry of a transaction of the
+// block, or nil.
+func (r *BlockIngestionResult) TransactionCborOffset(hash []byte) []byte {
+	var key [32]byte
+	if copy(key[:], hash) != len(key) || len(hash) != len(key) {
+		return nil
+	}
+	offset, ok := r.TxOffsets[key]
+	if !ok {
+		return nil
+	}
+	return EncodeTxOffset(&offset)
 }

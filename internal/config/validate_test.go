@@ -71,6 +71,21 @@ func TestValidateDefaultsPass(t *testing.T) {
 	assert.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
 }
 
+func TestValidateCompleteTracingCapacity(t *testing.T) {
+	t.Parallel()
+	for _, capacity := range []int{-1, 0, 1, 65536, 1000000, 1000001} {
+		cfg := validTestConfig()
+		cfg.TracingComplete = true
+		cfg.TracingTransportCapacity = capacity
+		err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
+		if capacity < 1 || capacity > 1000000 {
+			require.ErrorContains(t, err, "tracingTransportCapacity")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}
+
 func TestValidateUnixSocketModes(t *testing.T) {
 	t.Parallel()
 
@@ -512,6 +527,32 @@ func TestValidate(t *testing.T) {
 			modify: func(c *Config) { c.BindAddr = "127.0.0.2"; setPluginPort(&c.Plugins.API.Mcp, c.RelayPort) },
 		},
 		{
+			name: "UTxORPC default host collides with MCP default host",
+			modify: func(c *Config) {
+				c.BindAddr = "127.0.0.2"
+				setPluginPort(&c.Plugins.API.Mcp, 14000)
+				setPluginPort(&c.Plugins.API.Utxorpc, 14000)
+			},
+			wantErr: "is assigned to both",
+		},
+		{
+			name: "UTxORPC empty host inherits node bind address",
+			modify: func(c *Config) {
+				c.BindAddr = "127.0.0.2"
+				c.Plugins.API.Utxorpc.Config["host"] = ""
+				setPluginPort(&c.Plugins.API.Utxorpc, c.RelayPort)
+			},
+			wantErr: "is assigned to both",
+		},
+		{
+			name: "UTxORPC distinct host avoids MCP collision",
+			modify: func(c *Config) {
+				setPluginPort(&c.Plugins.API.Mcp, 14000)
+				setPluginPort(&c.Plugins.API.Utxorpc, 14000)
+				c.Plugins.API.Utxorpc.Config["host"] = "127.0.0.2"
+			},
+		},
+		{
 			name: "optional port disabled with zero",
 			modify: func(c *Config) {
 				c.StorageMode = storageModeAPI
@@ -531,15 +572,22 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			// UTxORPC/Blockfrost/Kupo/Mesh/Midnight bind only under API storage
-			// mode; in core mode their ports never bind, so even an
+			// Blockfrost/Kupo/Mesh/Midnight bind only under API storage mode;
+			// in core mode their ports never bind, so even an
 			// out-of-range or privileged value must not be rejected.
 			name: "core mode skips inactive API port validation",
 			modify: func(c *Config) {
 				c.StorageMode = storageModeCore
-				setPluginPort(&c.Plugins.API.Utxorpc, 99999999)
 				setPluginPort(&c.Plugins.API.Blockfrost, 443)
 			},
+		},
+		{
+			name: "core mode validates active UTxORPC port",
+			modify: func(c *Config) {
+				c.StorageMode = storageModeCore
+				setPluginPort(&c.Plugins.API.Utxorpc, 99999999)
+			},
+			wantErr: "invalid plugins.api.utxorpc.config.port",
 		},
 		{
 			// An API port colliding with an active serving port is not a
@@ -1313,6 +1361,14 @@ func TestValidateMithrilServer(t *testing.T) {
 			wantErr: "mithril.server.aggregator.genesisSigningKeyFile",
 		},
 		{
+			name: "enabled mithril aggregator needs a stake distribution",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.StakeDistributionFile = ""
+			},
+			wantErr: "mithril.server.aggregator.stakeDistributionFile",
+		},
+		{
 			name: "enabled mithril aggregator permits anonymous requests",
 			modify: func(c *Config) {
 				c.Mithril.Server.Aggregator = validMithrilAggregator()
@@ -1432,16 +1488,14 @@ func TestValidatePledgeLeverage(t *testing.T) {
 }
 
 // TestValidateMidnightEnabled pins the contradiction check: the Midnight
-// indexer needs the api-mode indexes to function, so midnight.enabled
-// requires storageMode "api". Dev mode is exempted because node.Run
-// force-upgrades storage mode to api at startup regardless of what is
-// configured (see TestValidateMidnightEnabledAllowedInDevMode).
+// The composition layer owns storage-tier compatibility so it can report all
+// incompatible consumers together. Parsing and field validation must leave
+// that decision to Node.New.
 func TestValidateMidnightEnabled(t *testing.T) {
 	tests := []struct {
 		name        string
 		enabled     bool
 		storageMode string
-		wantErr     string
 	}{
 		{
 			name:        "disabled with core mode",
@@ -1462,13 +1516,11 @@ func TestValidateMidnightEnabled(t *testing.T) {
 			name:        "enabled with core mode",
 			enabled:     true,
 			storageMode: storageModeCore,
-			wantErr:     `midnight.enabled requires storageMode "api"`,
 		},
 		{
 			name:        "enabled with unset storage mode",
 			enabled:     true,
 			storageMode: "",
-			wantErr:     `midnight.enabled requires storageMode "api"`,
 		},
 	}
 	for _, tt := range tests {
@@ -1477,21 +1529,13 @@ func TestValidateMidnightEnabled(t *testing.T) {
 			cfg.Midnight.Enabled = tt.enabled
 			cfg.StorageMode = tt.storageMode
 			err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
-			if tt.wantErr == "" {
-				assert.NoError(t, err)
-				return
-			}
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NoError(t, err)
 		})
 	}
 }
 
-// TestValidateMidnightEnabledAllowedInDevMode verifies that dev mode's
-// storage-mode force-upgrade (node.Run) is honored the same way it already
-// is for the API listener ports above: midnight.enabled with a configured
-// core storage mode must not be rejected when runMode is dev, because the
-// node will actually start in api mode.
+// TestValidateMidnightEnabledAllowedInDevMode keeps the configuration-layer
+// contract consistent when dev mode later selects the API tier.
 func TestValidateMidnightEnabledAllowedInDevMode(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.RunMode = RunModeDev
@@ -1530,11 +1574,10 @@ func TestValidateMidnightServerPolicy(t *testing.T) {
 			},
 		},
 		{
-			name: "enabled server requires api storage",
+			name: "enabled server tier check belongs to composition",
 			configure: func(c *Config) {
 				c.Midnight.ServerEnabled = true
 			},
-			wantErr: `midnight.serverEnabled requires storageMode "api"`,
 		},
 		{
 			name: "enabled server requires a port",
@@ -2509,6 +2552,7 @@ func validMithrilAggregator() MithrilAggregatorConfig {
 		M:                     40,
 		PhiF:                  0.5,
 		GenesisSigningKeyFile: "genesis.skey",
+		StakeDistributionFile: "stake.json",
 		OperatorTokenFile:     "operator.token",
 	}
 }
@@ -2593,4 +2637,47 @@ func setRemoteKESAgent(c *Config) {
 	c.ShelleyKESAgentClientCertFile = "/keys/kes-client.crt"
 	c.ShelleyKESAgentClientKeyFile = "/keys/kes-client.key"
 	c.ShelleyKESAgentServerSPKISHA256 = strings.Repeat("ab", 32)
+}
+
+// An API-mode node builds its IndexerDB from every block since genesis, which
+// a Mithril snapshot restore with history expiry never keeps, so the
+// combination is refused before any restore begins.
+func TestValidateRefusesMithrilSnapshotRestoreInAPIMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		mithril bool
+		expiry  bool
+		wantErr bool
+	}{
+		{"api, mithril and expiry", storageModeAPI, true, true, true},
+		{"api, mithril only", storageModeAPI, true, false, false},
+		{"api, expiry only", storageModeAPI, false, true, false},
+		{"core, mithril and expiry", storageModeCore, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.StorageMode = tc.mode
+			cfg.Mithril.Enabled = tc.mithril
+			cfg.HistoryExpiry.Enabled = tc.expiry
+			err := cfg.validate(RunModeServe, minUnprivilegedPort)
+			if !tc.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "historyExpiry")
+		})
+	}
+}
+
+func TestValidateRefusesOneShotMithrilSyncWithExpiredAPIHistory(t *testing.T) {
+	t.Parallel()
+	cfg := validTestConfig()
+	cfg.StorageMode = storageModeAPI
+	cfg.Mithril.Enabled = false
+	cfg.HistoryExpiry.Enabled = true
+	require.ErrorContains(
+		t, cfg.validate(RunModeSync, minUnprivilegedPort), "historyExpiry",
+	)
 }

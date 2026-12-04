@@ -16,7 +16,6 @@ package node
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"log/slog"
 	"testing"
@@ -169,7 +168,7 @@ func alonzoUpdateBlock(t *testing.T, slot, epoch uint64) models.Block {
 	)
 }
 
-// TestRun_EnactsPendingUpdateBeforeHardFork covers the classic update system
+// TestIndexBlocksEnactsPendingUpdateBeforeHardFork covers the classic update system
 // at an era boundary. The EPOCH rule enacts the proposals agreed for the
 // boundary (UPEC/NEWPP, Cardano.Ledger.Shelley.Rules.Upec and Newpp) before
 // the hard-fork combinator translates the ledger state into the new era, so
@@ -177,15 +176,15 @@ func alonzoUpdateBlock(t *testing.T, slot, epoch uint64) models.Block {
 // live rollover follows that order (ledger/chainsync.go epoch-rollover steps
 // 4 and 9: ComputeAndApplyPParamUpdates, then transitionToEraFrom).
 //
-// Both shapes a backfill meets are covered: proposals already stored (a
-// resumed run) and proposals carried by a replayed block of the submission
-// epoch (a fresh run, where nothing is stored until replay writes it).
-func TestRun_EnactsPendingUpdateBeforeHardFork(t *testing.T) {
+// Both shapes the indexer meets are covered: proposals already stored (a
+// resumed call) and proposals carried by an indexed block of the submission
+// epoch (a fresh call, where nothing is stored until indexing writes it).
+func TestIndexBlocksEnactsPendingUpdateBeforeHardFork(t *testing.T) {
 	t.Parallel()
-	testRunEnactsPendingUpdateBeforeHardFork(t, newTestDB)
+	testIndexBlocksEnactsPendingUpdateBeforeHardFork(t, newIndexerTestDB)
 }
 
-func testRunEnactsPendingUpdateBeforeHardFork(
+func testIndexBlocksEnactsPendingUpdateBeforeHardFork(
 	t *testing.T,
 	newDB func(*testing.T) *database.Database,
 ) {
@@ -253,38 +252,48 @@ func testRunEnactsPendingUpdateBeforeHardFork(
 					10, ppupTargetEpoch, nil, nil, nil, nil,
 					boundary.target.Id, 1000, 10, nil,
 				))
+				var blocks []models.Block
 				if replayed {
-					require.NoError(t, db.BlockCreate(
-						boundary.updateBlock(t, 5, ppupSourceEpoch),
-						nil,
+					blocks = append(blocks, boundary.updateBlock(
+						t, 5, ppupSourceEpoch,
 					))
 				} else {
 					for _, key := range ppupGenesisKeys() {
-						require.NoError(t, db.SetPParamUpdate(
-							key.Bytes(), ppupUpdateCbor(t), 5, ppupSourceEpoch, nil,
-						))
+						setTestPParamUpdate(
+							t, db, key.Bytes(), ppupUpdateCbor(t), 5,
+							ppupSourceEpoch,
+						)
 					}
 				}
 				targetBlocks, err := boundary.targetBlock(10)
 				require.NoError(t, err)
 				for _, block := range targetBlocks {
-					require.NoError(t, db.BlockCreate(models.Block{
+					blocks = append(blocks, models.Block{
 						Slot:   block.SlotNumber(),
 						Hash:   block.Hash().Bytes(),
 						Number: block.BlockNumber(),
 						Cbor:   block.Cbor(),
 						Type:   uint(block.Type()),
-					}, nil))
+					})
 				}
-				require.NoError(t, db.SetSyncState("mithril_ledger_slot", "12", nil))
 
+				// The update proposals are read back from the stored block
+				// bodies, which the writer's source also reads.
+				for _, block := range blocks {
+					require.NoError(t, consensusOf(t, db).BlockCreate(
+						block, nil,
+					))
+				}
 				bf := NewBackfill(
 					db,
 					nodeCfg,
 					slog.New(slog.NewTextHandler(io.Discard, nil)),
 				)
-				bf.DisableNonceComputation()
-				require.NoError(t, bf.Run(context.Background()))
+				bf.SetDelegatorInactivityEnabled(false)
+				bf.computeNonces = false
+				require.NoError(t, indexDecodeTestBlocks(
+					t.Context(), db, bf, blocks,
+				))
 				stored, err := db.Metadata().GetPParamUpdates(ppupSourceEpoch, nil)
 				require.NoError(t, err)
 				require.Len(t, stored, len(ppupGenesisKeys()),
@@ -328,82 +337,4 @@ func testRunEnactsPendingUpdateBeforeHardFork(
 			})
 		}
 	}
-}
-
-// TestRun_RederivesPParamsBelowTheAnchor covers a row an earlier backfill
-// derived for an era-transition epoch without the update enacted at it, as a
-// build that resolved every epoch before replay stored any proposal did. Only
-// the anchor epoch and the one before carry imported rows, so an older row is
-// derived again from the stored proposals rather than kept.
-func TestRun_RederivesPParamsBelowTheAnchor(t *testing.T) {
-	t.Parallel()
-	testRunRederivesPParamsBelowTheAnchor(t, newTestDB)
-}
-
-func testRunRederivesPParamsBelowTheAnchor(
-	t *testing.T,
-	newDB func(*testing.T) *database.Database,
-) {
-	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
-		cardano.EmbeddedConfigPath("preview"),
-		"preview",
-		cardano.EmbeddedConfigFS,
-	)
-	require.NoError(t, err)
-	db := newDB(t)
-	for i, eraID := range []uint{
-		eras.MaryEraDesc.Id,
-		eras.AlonzoEraDesc.Id,
-		eras.AlonzoEraDesc.Id,
-		eras.AlonzoEraDesc.Id,
-	} {
-		require.NoError(t, db.SetEpoch(
-			uint64(i)*10, ppupSourceEpoch+uint64(i), nil, nil, nil, nil,
-			eraID, 1000, 10, nil,
-		))
-	}
-	for _, key := range ppupGenesisKeys() {
-		require.NoError(t, db.SetPParamUpdate(
-			key.Bytes(), ppupUpdateCbor(t), 5, ppupSourceEpoch, nil,
-		))
-	}
-	bootstrap := NewBackfill(db, nodeCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	require.NoError(t, bootstrap.bootstrapEraChain(eras.MaryEraDesc.Id))
-	stale, err := eras.AlonzoEraDesc.HardForkFunc(nodeCfg, bootstrap.currentPParams)
-	require.NoError(t, err)
-	staleCbor, err := cbor.Encode(&stale)
-	require.NoError(t, err)
-	require.NoError(t, db.SetPParams(
-		staleCbor, 10, ppupTargetEpoch, eras.AlonzoEraDesc.Id, nil,
-	))
-	for _, slot := range []uint64{10, 30} {
-		blocks, err := mockfixtures.GenerateAlonzoChain(1, lcommon.Blake2b256{}, slot, 1, 3)
-		require.NoError(t, err)
-		for _, block := range blocks {
-			require.NoError(t, db.BlockCreate(models.Block{
-				Slot:   block.SlotNumber(),
-				Hash:   block.Hash().Bytes(),
-				Number: block.BlockNumber(),
-				Cbor:   block.Cbor(),
-				Type:   uint(block.Type()),
-			}, nil))
-		}
-	}
-	require.NoError(t, db.SetSyncState("mithril_ledger_slot", "32", nil))
-
-	bf := NewBackfill(db, nodeCfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	bf.DisableNonceComputation()
-	require.NoError(t, bf.Run(context.Background()))
-
-	got, err := db.GetPParams(
-		ppupTargetEpoch,
-		eras.AlonzoEraDesc.Id,
-		eras.AlonzoEraDesc.DecodePParamsFunc,
-		nil,
-	)
-	require.NoError(t, err)
-	alonzoPP, ok := got.(*alonzo.AlonzoProtocolParameters)
-	require.True(t, ok, "target parameters are %T", got)
-	assert.Equal(t, ppupMaxTxSize, alonzoPP.MaxTxSize,
-		"stale derived parameters were kept below the anchor")
 }

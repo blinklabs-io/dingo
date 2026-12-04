@@ -123,9 +123,9 @@ INSERT INTO "transaction" (
 				require.NoError(t, err)
 				_, err = tx.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, added_slot, deleted_slot, amount,
+    tx_id, payment_key, added_slot, amount,
     output_idx, payment_script
-) VALUES (?, ?, ?, 0, '1000000', ?, FALSE)`,
+) VALUES (?, ?, ?, '1000000', ?, FALSE)`,
 					txRowID, historyFixturePayment, slot, output,
 				)
 				require.NoError(t, err)
@@ -136,6 +136,7 @@ INSERT INTO utxo (
 			}
 		}
 	}
+	testutil.StampUtxoCreatedPositions(t, tx)
 	require.NoError(t, tx.Commit())
 	require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
 		for _, r := range refs {
@@ -163,7 +164,7 @@ INSERT INTO utxo (
 	require.NoError(t, err)
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:     consensus,
-		UtxoSet:      livesettest.New(),
+		UtxoSet:      livesettest.OpenLedgerDB(t, consensus),
 		ChainManager: chainManager,
 	})
 	require.NoError(t, err)

@@ -16,11 +16,12 @@ package forging
 
 import (
 	"context"
+	"encoding/hex"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/gouroboros/ledger"
-	"go.opentelemetry.io/otel"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -54,6 +55,9 @@ func traceForgedBlock(
 	span.SetAttributes(tracing.Uint64("forge.slot", slot))
 	root := span.SpanContext()
 	span.End(trace.WithTimestamp(end))
+	if tracing.Complete() {
+		return func() {}
+	}
 	timings, ok := ctx.Value(forgeTraceKey{}).(*forgeTrace)
 	if !ok {
 		return func() {}
@@ -68,7 +72,7 @@ func traceForgedBlock(
 			if phase.parent >= 0 {
 				parent = parents[phase.parent]
 			}
-			_, child := otel.Tracer(tracing.Name).Start(
+			_, child := tracing.StartWithOptions(
 				trace.ContextWithSpanContext(ctx, parent), phase.name,
 				trace.WithTimestamp(start.Add(phase.start.Sub(start))),
 				trace.WithAttributes(phase.attrs...))
@@ -102,6 +106,9 @@ func withForgeTrace(
 	if !tracing.Enabled() {
 		return ctx
 	}
+	if _, ok := ctx.Value(forgeTraceKey{}).(*forgeTrace); ok {
+		return ctx
+	}
 	timings := &forgeTrace{phases: make([]forgePhase, 1, 16), active: -1}
 	timings.phases[0] = forgePhase{
 		name:  "block.forge.leader_check",
@@ -124,11 +131,183 @@ func beginForgePhase(
 		name: name, start: time.Now(), parent: parent,
 	})
 	timings.active = index
+	ended := false
 	return func(attrs ...attribute.KeyValue) {
+		if ended {
+			return
+		}
+		ended = true
 		timings.phases[index].end = time.Now()
 		timings.phases[index].attrs = attrs
 		timings.active = parent
 	}
+}
+
+type forgeAttemptKey struct{}
+
+type forgeAttempt struct {
+	span          trace.Span
+	start         time.Time
+	signedAt      time.Time
+	signedCount   uint64
+	buildCount    uint64
+	leaderChecked bool
+	leader        bool
+	checkerPanic  bool
+	adopted       bool
+}
+
+//
+//nolint:spancheck // the returned attempt owns the span; callers defer finish
+func beginForgeAttempt(
+	ctx context.Context,
+	start time.Time,
+) (context.Context, *forgeAttempt) {
+	ctx, span := tracing.StartWithOptions(
+		ctx,
+		"block.forge.attempt",
+		trace.WithTimestamp(start),
+	)
+	span.SetAttributes(
+		attribute.String("forge.attempt", span.SpanContext().SpanID().String()),
+	)
+	a := &forgeAttempt{span: span, start: start}
+	ctx = context.WithValue(ctx, forgeAttemptKey{}, a)
+	ctx = context.WithValue(ctx, forgeTraceKey{}, &forgeTrace{active: -1})
+	return ctx, a
+}
+
+func (a *forgeAttempt) finish(ctx context.Context, err error) {
+	end := time.Now()
+	outcome := "refused"
+	switch {
+	case a.checkerPanic:
+		outcome = "checker_panic"
+	case err != nil:
+		outcome = "error"
+	case a.adopted:
+		outcome = "adopted"
+	case a.signedCount > 0:
+		outcome = "signed_not_adopted"
+	case a.leaderChecked && !a.leader:
+		outcome = "not_leader"
+	}
+	a.span.SetAttributes(
+		attribute.String("forge.outcome", outcome),
+		attribute.Bool("forge.leader_checked", a.leaderChecked),
+		attribute.Bool("forge.leader", a.leader),
+		tracing.Unsigned("forge.signed_count", a.signedCount),
+	)
+	exportForgePhases(ctx, a.span.SpanContext(), a.start, end)
+	tracing.EndAt(a.span, err, a.start.Add(end.Sub(a.start)))
+}
+
+func exportForgePhases(
+	ctx context.Context,
+	root trace.SpanContext,
+	start, end time.Time,
+) {
+	timings, ok := ctx.Value(forgeTraceKey{}).(*forgeTrace)
+	if !ok {
+		return
+	}
+	parents := make([]trace.SpanContext, len(timings.phases))
+	for i, phase := range timings.phases {
+		parent := root
+		if phase.parent >= 0 {
+			parent = parents[phase.parent]
+		}
+		_, span := tracing.StartWithOptions(
+			trace.ContextWithSpanContext(ctx, parent), phase.name,
+			trace.WithTimestamp(start.Add(phase.start.Sub(start))),
+			trace.WithAttributes(phase.attrs...),
+		)
+		parents[i] = span.SpanContext()
+		phaseEnd := phase.end
+		if phaseEnd.IsZero() {
+			phaseEnd = end
+			span.SetAttributes(attribute.Bool("forge.phase.interrupted", true))
+		}
+		span.End(trace.WithTimestamp(start.Add(phaseEnd.Sub(start))))
+	}
+}
+
+func forgeAttemptFrom(ctx context.Context) *forgeAttempt {
+	a, _ := ctx.Value(forgeAttemptKey{}).(*forgeAttempt)
+	return a
+}
+
+func recordSignedCandidate(
+	ctx context.Context,
+	block ledger.Block,
+	size int,
+	at time.Time,
+) {
+	a := forgeAttemptFrom(ctx)
+	if a == nil {
+		return
+	}
+	hash := block.Hash()
+	a.signedCount++
+	knownSigningTime := !at.IsZero()
+	if !knownSigningTime {
+		at = time.Now()
+	}
+	a.span.SetAttributes(
+		attribute.String("block.hash", hex.EncodeToString(hash.Bytes())),
+	)
+	tracing.ObserveHeader(
+		ctx,
+		"block.forge.signed",
+		block,
+		at,
+		attribute.String(
+			"forge.attempt",
+			a.span.SpanContext().SpanID().String(),
+		),
+		tracing.Unsigned("forge.candidate", a.signedCount),
+		attribute.Int("block.size", size),
+		attribute.Bool("forge.signing_time_known", knownSigningTime),
+	)
+}
+
+func recordSignedHeader(
+	ctx context.Context,
+	header []byte,
+	parent []byte,
+	slot, number, bodySize uint64,
+) trace.Span {
+	a := forgeAttemptFrom(ctx)
+	if a == nil {
+		return nil
+	}
+	a.signedCount++
+	hash := lcommon.Blake2b256Hash(header)
+	_, span := tracing.StartBlock(
+		ctx,
+		tracing.StageForge,
+		"block.forge.signed",
+		hash.Bytes(),
+		nil,
+		trace.WithTimestamp(a.signedAt),
+	)
+	span.SetAttributes(
+		attribute.String(
+			"forge.attempt",
+			a.span.SpanContext().SpanID().String(),
+		),
+		tracing.Unsigned("forge.candidate", a.signedCount),
+		attribute.Bool("forge.signing_time_known", true),
+		attribute.String("block.parent", hex.EncodeToString(parent)),
+		tracing.Unsigned("block.slot", slot),
+		tracing.Unsigned("block.number", number),
+		attribute.Int("block.header_size", len(header)),
+		tracing.Unsigned("block.body_size", bodySize),
+	)
+	a.span.SetAttributes(
+		attribute.String("block.hash", hex.EncodeToString(hash.Bytes())),
+	)
+	return span
 }
 
 // Publication enqueues diffusion after adoption. Keep it separate so the

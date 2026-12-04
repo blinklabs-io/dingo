@@ -20,8 +20,8 @@ Two networks are available, selected by a Docker Compose profile:
 
 The Go test harness lives alongside this directory: `internal/test/devnet/`
 (helpers and config loader at the top level, runnable scenarios under
-`internal/test/devnet/scenarios/`). Every Go file in the tree has a `linux`
-build constraint because the harness requires a native Linux Docker engine,
+`internal/test/devnet/scenarios/`). The scenario harness has a `linux`
+build constraint because it requires a native Linux Docker engine,
 Bash, Linux container networking, and Unix ownership semantics. Code that talks
 to a running network additionally requires the `devnet` build tag, and
 conformance-only tests also require `devnet_conformance` (see Test scenarios
@@ -33,6 +33,13 @@ only the `linux` constraint, so its unit tests run in the ordinary Linux
 `go test ./...` with no Docker involved. That is what keeps an invalid
 accelerated spec or a broken rollback rule from only surfacing as a mysterious
 DevNet stall.
+
+The [controlled benchmark adapters](experiment/README.md) also reuse these
+helpers through `testing.TB` while controlling ordinary daemon executables.
+Their record framing, journal and transaction-accounting logic runs without
+a network in Linux unit tests. All adapter files retain the directory-wide
+Linux build constraint. The adapters do
+not require the scenario deployment environment.
 
 ## Topology — dingo mode (default)
 
@@ -625,6 +632,14 @@ over TCP instead. There is no host socket bind mount and no
 
 ### LocalStateQuery in conformance mode
 
+`run-tests.sh` in conformance mode selects the digest-pinned Cardano node
+11.2.0 oracle and its matching genesis-schema defaults. Its epoch-zero Shelley bootstrap
+seeds the initial Set and Go stake snapshots, including their query views.
+The upstream image supplies this version because the Blink Labs image does
+not currently publish 11.2.0. Explicit `DEVNET_CARDANO_NODE_IMAGE` and
+`DEVNET_NODE_DIJKSTRA_GENESIS` selections remain available for versioned
+compatibility checks; a selected oracle must use its matching genesis schema.
+
 Conformance mode exposes NtC for both producers, so ledger state (not just
 chain tip/growth) can be compared against the reference implementation
 (`TestLedgerStateConsensus`, blinklabs-io/dingo#1900):
@@ -644,8 +659,8 @@ chain tip/growth) can be compared against the reference implementation
 
 `internal/test/devnet/endpoints_conformance.go`'s `DingoProducerNtcAddr()`
 and `CardanoProducerNtcAddr()` return these host addresses, and
-`internal/nodeparity`'s `SnapshotAtTip(addr, magic)` (shared with
-`cmd/node-parity`; this scenario is not the only caller) queries one node's
+`internal/nodeparity`'s `SnapshotAtTip(addr, magic)` (shared with the
+live parity tests; this scenario is not the only caller) queries one node's
 current protocol parameters, stake distribution, and whole UTxO set
 (normalized into a comparable form) via a single acquired LocalStateQuery
 session; `DiffSnapshots(a, b)` reports every divergence between two such
@@ -665,14 +680,10 @@ sample is still available:
 The runner compiles the host-side tests before starting the nodes so a cold
 build cannot consume the bootstrap sampling window.
 
-`GetStakeDistribution` and `GetUTxOWhole` (the two queries `SnapshotAtTip`
-needs beyond the ones already used elsewhere in this harness) did not have
-server-side support in Dingo before this scenario — they were part of the
-`// TODO (#394)` block in `ledger/queries.go`'s query dispatcher. They are
-implemented in `ledger/queries_stakedistribution.go` and
-`ledger/queries_utxowhole.go`, closing out #394 for those two query types
-specifically (the rest of that TODO block is unrelated to this scenario and
-remains open).
+`GetStakeDistribution` and `GetUTxOWhole` are the two queries `SnapshotAtTip`
+needs beyond those used elsewhere in this harness. Their implementations live
+in `ledger/queries_stakedistribution.go` and `ledger/queries_utxowhole.go`; this
+scenario exercises both against the reference node at the same acquired point.
 
 Dingo's LocalStateQuery server (`ouroboros/localstatequery.go`) answers every
 query in a session from a ledger snapshot opened at `Acquire`, and

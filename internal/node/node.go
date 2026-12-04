@@ -149,12 +149,14 @@ func logRepeatedShutdownSignals(
 // that it is still waiting for shutdown to finish past the request deadline.
 const requestedShutdownProgressInterval = 10 * time.Second
 
+var errChainRestartRequested = errors.New("process restart requested")
+
 // runRequestedShutdown performs a stop or restart accepted over the remote
 // lifecycle service. The request deadline marks the graceful shutdown as
 // overrun and reports it, but does not abandon it: shutdown's own deadline
 // already bounds everything except storage closes, which run to completion,
 // and exiting or re-executing before they finish would leave the store with an
-// unfinished close for the next process. A restart re-executes the process
+// unfinished close for the next process. The supplied restart action runs
 // once shutdown has returned.
 func runRequestedShutdown(
 	logger *slog.Logger,
@@ -435,7 +437,7 @@ func nodeHealthChecks(d *dingo.Node) []health.Check {
 //
 // Two properties are covered by tests:
 //
-//  1. It is not gated on storage mode. Client API listeners require
+//  1. It is not gated on storage mode. API-tier client listeners require
 //     storageMode.IsAPI(), while health probes must remain available in core
 //     mode so an orchestrator can verify node state.
 //  2. It binds cfg.BindAddr, the address the relay and metrics listeners
@@ -641,7 +643,7 @@ func Run(
 	if err != nil {
 		return err
 	}
-	if cfg.SplitIndexer() {
+	if cfg.HasIndexerDB() {
 		logger.Info(
 			"API endpoints read the IndexerDB and answer 503 until it is ready",
 		)
@@ -656,7 +658,7 @@ func Run(
 		"mode", string(storageMode),
 		"blockfrost", apiMode && blockfrostPort > 0,
 		"kupo", apiMode && kupoPort > 0,
-		"utxorpc", apiMode && utxorpcPort > 0,
+		"utxorpc", utxorpcPort > 0,
 		"mesh", apiMode && meshPort > 0,
 		"mcp", mcpPort > 0,
 		"midnight_indexing", cfg.Midnight.Enabled && apiMode,
@@ -799,7 +801,8 @@ func Run(
 			"timeout", req.Timeout,
 		)
 		return runRequestedShutdown(
-			logger, *req, err, shutdown, dingo.ReExec,
+			logger, *req, err, shutdown,
+			func() error { return errChainRestartRequested },
 			requestedShutdownProgressInterval,
 		)
 	}
@@ -978,6 +981,7 @@ func buildDingoConfig(
 			cfg.BarkEventMaxSubscribersPerClient,
 		),
 		dingo.WithBarkEventNodeID(cfg.BarkEventNodeID),
+		dingo.WithBarkEventSources(cfg.BarkEventSources...),
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
 		dingo.WithBarkLifecycleOperatorCertificateFingerprints(
 			cfg.BarkLifecycleOperatorCertificateFingerprints,
@@ -1085,6 +1089,8 @@ func buildDingoConfig(
 		// Enable metrics with default prometheus registry
 		dingo.WithPrometheusRegistry(prometheus.DefaultRegisterer),
 		dingo.WithTracing(cfg.Tracing),
+		dingo.WithTracingComplete(cfg.TracingComplete),
+		dingo.WithTracingTransportCapacity(cfg.TracingTransportCapacity),
 		dingo.WithTracingStdout(cfg.TracingStdout),
 		dingo.WithTracingEndpoint(cfg.TracingEndpoint),
 		dingo.WithTracingServiceName(cfg.TracingServiceName),
@@ -1207,6 +1213,7 @@ func buildDingoConfig(
 		dingo.WithShelleyKESAgentPlaintext(cfg.ShelleyKESAgentPlaintext),
 		dingo.WithShelleyKESAgentAddresses(cfg.ShelleyKESAgentAddresses...),
 		dingo.WithShelleyKESAgentProfile(cfg.ShelleyKESAgentProfile),
+		dingo.WithShelleyKESAgentShared(cfg.ShelleyKESAgentShared),
 		// A slice of structs, so the scalar forwarding test cannot see it;
 		// TestBuildDingoConfigForwardsBlockProducerPools covers it.
 		dingo.WithBlockProducerPools(cfg.BlockProducerPools...),

@@ -62,9 +62,15 @@ var (
 	logExportShutdown = func(context.Context) error { return nil }
 )
 
+// errShutdownRequested reports that a shutdown signal interrupted startup
+// before the command began serving. It is not a failure: run exits 0 without
+// logging it, as it does for a signal received by a running node.
+var errShutdownRequested = errors.New("shutdown requested during startup")
+
 func commonRun(
 	ctx context.Context,
 	cfg *config.Config,
+	migrationConfigs ...*config.Config,
 ) (*slog.Logger, error) {
 	// Configure logger from config. The --debug flag is the highest-precedence
 	// override (CLI > env > YAML > defaults): it forces debug level and source
@@ -75,6 +81,12 @@ func commonRun(
 		cfg.Logging.Level,
 		globalFlags.debug,
 	)
+	telemetryNetwork := cfg.Network
+	telemetryNetworkMagic := cfg.NetworkMagic
+	if cfg.HasNamedChains() {
+		telemetryNetwork = ""
+		telemetryNetworkMagic = 0
+	}
 	logger, logExportShutdown = withOTLPLogs(
 		ctx,
 		logger,
@@ -82,8 +94,8 @@ func commonRun(
 			return dingo.NewTelemetryResource(
 				ctx,
 				cfg.TracingServiceName,
-				cfg.Network,
-				cfg.NetworkMagic,
+				telemetryNetwork,
+				telemetryNetworkMagic,
 			)
 		},
 		os.Stderr,
@@ -119,10 +131,31 @@ func commonRun(
 	)
 	// Before any command opens the consensus store: opening an API-mode store
 	// in core mode would otherwise latch the mode before its rows are copied.
-	if err := node.MigrateToSplit(ctx, cfg, logger); err != nil {
-		return nil, fmt.Errorf("migrate to the split indexer layout: %w", err)
+	migrationCfg := cfg
+	if len(migrationConfigs) > 0 && migrationConfigs[0] != nil {
+		migrationCfg = migrationConfigs[0]
+	}
+	if err := node.MigrateToIndexerDB(ctx, migrationCfg, logger); err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return nil, errShutdownRequested
+		}
+		return nil, fmt.Errorf("migrate to the IndexerDB layout: %w", err)
 	}
 	return logger, nil
+}
+
+func validateChainsCommand(cmd *cobra.Command, cfg *config.Config) error {
+	if !cfg.HasNamedChains() || effectiveRunMode(cmd, cfg).RequiresListeners() {
+		return nil
+	}
+	name := cmd.CommandPath()
+	if name == "" {
+		name = programName
+	}
+	return fmt.Errorf(
+		"chains config requires a serving node command; %s operates on one node",
+		name,
+	)
 }
 
 // applyDebugLevelOverride records the --debug override in cfg so anything that
@@ -518,21 +551,38 @@ Database Workers:
 		if err != nil {
 			return err
 		}
+		if err := validateChainsCommand(cmd, cfg); err != nil {
+			return err
+		}
 
 		// Gated settings persisted in the database supply defaults, so a
 		// bare `dingo` resumes the network and storage mode it was created
 		// with. This must precede ApplyDefaults, Validate, and topology
 		// loading, all of which derive from Network.
-		if err := settingsresolve.Apply(cfg); err != nil {
+		if err := cfg.UpdateChainConfigs(func(
+			_ string, chainCfg *config.Config,
+		) error {
+			return settingsresolve.Apply(chainCfg)
+		}); err != nil {
 			return fmt.Errorf("resolving persisted node settings: %w", err)
 		}
+		// settingsresolve publishes the config it resolves. Named resolution
+		// visits children, so restore the aggregate process snapshot afterward.
+		config.PublishConfig(cfg)
 
 		// `dingo load <path>`: the positional argument is the
 		// highest-precedence source for ImmutableDbPath; merge it before
 		// validation so a config with runMode "load" and no
 		// immutableDbPath doesn't fail spuriously.
 		if top != nil && top.Name() == "load" && len(args) > 0 {
-			cfg.ImmutableDbPath = args[0]
+			if err := cfg.UpdateChainConfigs(func(
+				_ string, chainCfg *config.Config,
+			) error {
+				chainCfg.ImmutableDbPath = args[0]
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 
 		// Every configuration source is merged at this point (defaults,
@@ -540,20 +590,42 @@ Database Workers:
 		// argument), so defaults derived from other settings can now be
 		// filled in and the final configuration validated.
 		cfg.ApplyDefaults()
+		config.PublishConfig(cfg)
+		mode := effectiveRunMode(cmd, cfg)
+		if err := config.ValidateChainProcessSettings(
+			cfg,
+			cfg.ChainConfigs(),
+		); err != nil {
+			return fmt.Errorf("invalid chain process settings: %w", err)
+		}
 
-		if err := cfg.Validate(effectiveRunMode(cmd, cfg)); err != nil {
+		if err := cfg.UpdateChainConfigs(func(
+			_ string, chainCfg *config.Config,
+		) error {
+			return chainCfg.Validate(mode)
+		}); err != nil {
 			return fmt.Errorf("invalid configuration: %w", err)
+		}
+		chains := cfg.ChainConfigs()
+		if mode.RequiresListeners() {
+			if err := config.ValidateChainResources(chains, mode); err != nil {
+				return fmt.Errorf("invalid chain resources: %w", err)
+			}
 		}
 
 		host, err := internalplugins.NewHost()
 		if err != nil {
 			return fmt.Errorf("create plugin host: %w", err)
 		}
-		if err := host.ValidateSelection(
-			plugin.CapabilityConsensus,
-			cfg.Plugins.Consensus.Provider,
-			cfg.Plugins.Consensus.Config,
-		); err != nil {
+		if err := cfg.UpdateChainConfigs(func(
+			_ string, chainCfg *config.Config,
+		) error {
+			return host.ValidateSelection(
+				plugin.CapabilityConsensus,
+				chainCfg.Plugins.Consensus.Provider,
+				chainCfg.Plugins.Consensus.Config,
+			)
+		}); err != nil {
 			return fmt.Errorf("invalid consensus plugin selection: %w", err)
 		}
 
@@ -570,8 +642,18 @@ Database Workers:
 		// static topology.json (e.g. devnet, or any custom network name),
 		// even though the command never uses it.
 		if effectiveRunMode(cmd, cfg) != config.RunModeDatabase {
-			if _, err := config.LoadTopologyConfig(); err != nil {
+			if err := cfg.UpdateChainConfigs(func(
+				_ string, chainCfg *config.Config,
+			) error {
+				_, err := config.LoadTopologyConfigFor(chainCfg)
+				return err
+			}); err != nil {
 				return fmt.Errorf("loading topology: %w", err)
+			}
+			if !cfg.HasNamedChains() {
+				if _, err := config.LoadTopologyConfig(); err != nil {
+					return fmt.Errorf("loading topology: %w", err)
+				}
 			}
 		}
 
@@ -591,7 +673,8 @@ Database Workers:
 
 	// Execute cobra command
 	exitCode := 0
-	if err := executeWithSignalContext(rootCmd); err != nil {
+	if err := executeWithSignalContext(rootCmd); err != nil &&
+		!errors.Is(err, errShutdownRequested) {
 		logExecuteError(slog.Default(), err)
 		exitCode = 1
 	}

@@ -17,6 +17,7 @@ package blockfrost
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -26,6 +27,8 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,7 +128,8 @@ func TestNodeAdapterGovernanceProposalsAndDetail(t *testing.T) {
 	returnAddress, err := lcommon.NewAddressFromBytes(rewardAccount(t, 0x77))
 	require.NoError(t, err)
 	assert.Equal(t, returnAddress.String(), detail.ReturnAddress)
-	assert.Equal(t, uint64(7), detail.Expiration)
+	assert.Equal(t, uint64(8), detail.Expiration,
+		"Blockfrost reports one past the ledger's last ratifiable epoch 7")
 	require.NotNil(t, detail.RatifiedEpoch)
 	assert.Equal(t, uint64(2), *detail.RatifiedEpoch)
 	assert.Equal(t, uint64(3), *detail.EnactedEpoch)
@@ -137,7 +141,13 @@ func TestNodeAdapterGovernanceProposalsAndDetail(t *testing.T) {
 	address, err := lcommon.NewAddressFromBytes(rewardAccount(t, 0x31))
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"TreasuryWithdrawals"`)
-	assert.Contains(t, string(detail.Description), `"`+address.String()+`":5000`)
+	hash := address.StakeKeyHash()
+	assert.Contains(
+		t,
+		string(detail.Description),
+		`[{"credential":{"keyHash":"`+hash.String()+`"},"network":"Testnet"},5000]`,
+		"a withdrawal is the ledger's [reward account, amount] pair",
+	)
 	assert.Nil(t, detail.RatifiedEpoch)
 
 	_, err = fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})
@@ -176,8 +186,11 @@ func TestNodeAdapterGovernanceProposalWithdrawals(t *testing.T) {
 	assert.Equal(t, 0, total, "an info action withdraws nothing")
 	assert.Empty(t, rows)
 
-	_, _, err = fx.adapter.GovernanceProposalWithdrawals(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
-	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+	// Blockfrost lists nothing for a proposal it does not know.
+	rows, total, err = fx.adapter.GovernanceProposalWithdrawals(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+	assert.Empty(t, rows)
 }
 
 func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
@@ -207,18 +220,52 @@ func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
 	assert.InDelta(t, 0.6, *params.PvtPPSecurityGroup, 1e-9)
 	assert.Nil(t, params.MinFeeB, "a parameter the update leaves alone is null")
 	assert.Nil(t, params.DvtTreasuryWithdrawal)
-	require.NotNil(t, params.Epoch)
-	assert.Equal(t, uint64(1), *params.Epoch, "the proposal's epoch")
+	assert.Nil(t, params.Epoch, "db-sync records no epoch for proposal parameters")
 
 	detail, err := fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x03), Index: 0})
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
-	assert.Contains(t, string(detail.Description), `"min_fee_a":44`)
+	assert.Contains(t, string(detail.Description), `"txFeePerByte":44`)
 
 	_, err = fx.adapter.GovernanceProposalParameters(ctx, GovActionRef{TxHash: fill32(0x01), Index: 0})
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "an info action has no parameters")
 	_, err = fx.adapter.GovernanceProposalParameters(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+}
+
+// A Dijkstra parameter change may set parameters that only Dijkstra defines
+// (the endorser-block limits, keys 45-48). Blockfrost has no field for them,
+// so they are omitted, while the parameters it does define are still filled.
+func TestNodeAdapterGovernanceProposalParametersDijkstraOnlyKeys(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
+		&dijkstra.DijkstraProtocolParameters{},
+	)
+	ctx := context.Background()
+	update := map[uint]any{
+		0:  uint(44),
+		45: uint(600_000),
+		46: uint(5_000_000),
+		47: []uint64{1_440_000_000, 400_000_000_000},
+		48: uint(8_000_000),
+	}
+	fx.addProposal(t, 0x03, 0, lcommon.GovActionTypeParameterChange,
+		mustCbor(t, []any{0, nil, update, nil}), 100)
+	ref := GovActionRef{TxHash: fill32(0x03), Index: 0}
+
+	info, err := fx.adapter.GovernanceProposalParameters(ctx, ref)
+	require.NoError(t, err)
+	params := info.Parameters
+	require.NotNil(t, params.MinFeeA)
+	assert.Equal(t, uint64(44), *params.MinFeeA)
+	assert.Nil(t, params.MaxBlockExMem, "endorser-block units are not block units")
+	assert.Nil(t, params.MaxBlockSize)
+
+	detail, err := fx.adapter.GovernanceProposal(ctx, ref)
+	require.NoError(t, err)
+	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
+	assert.Contains(t, string(detail.Description), `"txFeePerByte":44`)
 }
 
 func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
@@ -425,8 +472,9 @@ func TestNodeAdapterGovernanceProposalVotes(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Equal(t, hexOf(fill32(0xb1)), rows[0].TxHash)
 
-	_, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
-	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+	rows, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
 }
 
 // A vote whose casting transaction cannot be located is reported, never
@@ -577,7 +625,9 @@ func TestNodeAdapterDRepUpdatesDelegatorsAndMetadata(t *testing.T) {
 	want := []DRepUpdateInfo{
 		{TxHash: hexOf(fill32(0xe1)), CertIndex: 0xe1, Action: "registered", Deposit: &deposit},
 		{TxHash: hexOf(fill32(0xe2)), CertIndex: 0xe2, Action: "updated"},
-		{TxHash: hexOf(fill32(0xe3)), CertIndex: 0xe3, Action: "deregistered", Deposit: &deposit},
+		// Blockfrost reports no deposit for a deregistration, though it
+		// refunds one.
+		{TxHash: hexOf(fill32(0xe3)), CertIndex: 0xe3, Action: "deregistered"},
 	}
 	rows, total, err := fx.adapter.DRepUpdates(ctx, credential, asc)
 	require.NoError(t, err)
@@ -710,23 +760,23 @@ func TestNodeAdapterGovernanceCommittee(t *testing.T) {
 	for _, member := range info.Members {
 		byCold[member.ColdHex] = member
 	}
-	authorized := byCold["12"+hexOf(bytes32of(28, 0x0a))]
+	authorized := byCold[hexOf(bytes32of(28, 0x0a))]
 	assert.Equal(t, "authorized", authorized.Status)
 	assert.Equal(t, uint64(500), authorized.ExpirationEpoch)
 	assert.False(t, authorized.ColdHasScript)
 	require.NotNil(t, authorized.HotID)
 	assert.Equal(t, committeeCredentialID("cc_hot", false, bytes32of(28, 0x1a), false), *authorized.HotID)
-	assert.Equal(t, "02"+hexOf(bytes32of(28, 0x1a)), *authorized.HotHex)
+	assert.Equal(t, hexOf(bytes32of(28, 0x1a)), *authorized.HotHex)
 	assert.False(t, *authorized.HotHasScript)
 	assert.Equal(t, committeeCredentialID("cc_cold", true, bytes32of(28, 0x0a), false), authorized.ColdID)
 
-	unauthorized := byCold["13"+hexOf(bytes32of(28, 0x0b))]
+	unauthorized := byCold[hexOf(bytes32of(28, 0x0b))]
 	assert.Equal(t, "not_authorized", unauthorized.Status)
 	assert.True(t, unauthorized.ColdHasScript)
 	assert.Nil(t, unauthorized.HotID)
 	assert.Nil(t, unauthorized.HotHasScript)
 
-	resigned := byCold["12"+hexOf(bytes32of(28, 0x0c))]
+	resigned := byCold[hexOf(bytes32of(28, 0x0c))]
 	assert.Equal(t, "resigned", resigned.Status)
 	assert.Nil(t, resigned.HotID, "a resigned member reports no hot key")
 
@@ -737,6 +787,36 @@ func TestNodeAdapterGovernanceCommittee(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.IsDissolved)
 	assert.Empty(t, info.Members)
+}
+
+// Preview's seated committee: cc_cold_hex and cc_hot_hex carry the raw
+// 28-byte credential hash, while the bech32 IDs keep the CIP-129 header byte.
+func TestNodeAdapterGovernanceCommitteeCredentialHexPreview(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	cold, err := hex.DecodeString("6a0cd9563908692460413e08bef26eda0265ec23868fd1560d5cd42f")
+	require.NoError(t, err)
+	hot, err := hex.DecodeString("3ecd2ec198f40aeb3348cdd7b6cc4986b893e99d4098663768f92f76")
+	require.NoError(t, err)
+	require.NoError(t, fx.adapter.db().Metadata().SetCommitteeMembers([]*models.CommitteeMember{
+		{ColdCredentialTag: 1, ColdCredHash: cold, ExpiresEpoch: 1720, AddedSlot: 10},
+	}, nil))
+	_, err = fx.raw.Exec(
+		`INSERT INTO auth_committee_hot (cold_credential_tag, cold_credential, hot_credential_tag, host_credential, certificate_id, added_slot) VALUES (1, ?, 1, ?, 0, 20)`,
+		cold, hot,
+	)
+	require.NoError(t, err)
+
+	info, err := fx.adapter.GovernanceCommittee(context.Background())
+	require.NoError(t, err)
+	require.Len(t, info.Members, 1)
+	member := info.Members[0]
+	assert.Equal(t, "cc_cold1zd4qek2k8yyxjfrqgylq30hjdmdqye0vywrgl52kp4wdgtc7h4max", member.ColdID)
+	assert.Equal(t, "6a0cd9563908692460413e08bef26eda0265ec23868fd1560d5cd42f", member.ColdHex)
+	require.NotNil(t, member.HotID)
+	assert.Equal(t, "cc_hot1qvlv6tkpnr6q46enfrxa0dkvfxrt3ylfn4qfse3hdruj7as2x8xlw", *member.HotID)
+	require.NotNil(t, member.HotHex)
+	assert.Equal(t, "3ecd2ec198f40aeb3348cdd7b6cc4986b893e99d4098663768f92f76", *member.HotHex)
 }
 
 func TestNodeAdapterGovernanceCommitteeBeforeAnyChange(t *testing.T) {
@@ -937,17 +1017,43 @@ func TestNodeAdapterCommitteeVotesReportOnlyRecordedAnchors(t *testing.T) {
 // update that leaves them alone reports null.
 func TestProposalParametersKeepEmptyCostModels(t *testing.T) {
 	t.Parallel()
-	ret, err := proposalParameters(mustCbor(t, map[uint]any{18: map[uint][]int64{}}), 1)
+	decode := func(update map[uint]any) *conway.ConwayProtocolParameterUpdate {
+		var ret conway.ConwayProtocolParameterUpdate
+		_, err := cbor.Decode(mustCbor(t, update), &ret)
+		require.NoError(t, err)
+		return &ret
+	}
+	ret, err := proposalParameters(decode(map[uint]any{18: map[uint][]int64{}}))
 	require.NoError(t, err)
 	encoded, err := json.Marshal(ret)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"cost_models":{}`)
 
-	ret, err = proposalParameters(mustCbor(t, map[uint]any{0: uint(44)}), 1)
+	ret, err = proposalParameters(decode(map[uint]any{0: uint(44)}))
 	require.NoError(t, err)
 	encoded, err = json.Marshal(ret)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"cost_models":null`)
+}
+
+// A Conway update carries one UTxO cost, coinsPerUTxOByte, which db-sync
+// also records as min_utxo and coins_per_utxo_word.
+func TestProposalParametersCoinsPerUtxoByte(t *testing.T) {
+	t.Parallel()
+	var update conway.ConwayProtocolParameterUpdate
+	_, err := cbor.Decode(mustCbor(t, map[uint]any{17: uint64(6500)}), &update)
+	require.NoError(t, err)
+	ret, err := proposalParameters(&update)
+	require.NoError(t, err)
+	for name, got := range map[string]*string{
+		"coins_per_utxo_size": ret.CoinsPerUtxoSize,
+		"coins_per_utxo_word": ret.CoinsPerUtxoWord,
+		"min_utxo":            ret.MinUtxo,
+	} {
+		require.NotNil(t, got, name)
+		assert.Equal(t, "6500", *got, name)
+	}
+	assert.Nil(t, ret.Epoch)
 }
 
 // A member that re-authorizes on a schedule accumulates hot credentials

@@ -15,11 +15,14 @@
 package sqlstore
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,9 +84,6 @@ func TestMissingDeferredIndexesNamesDroppedEntries(t *testing.T) {
 	missing, err = store.MissingDeferredIndexes()
 	require.NoError(t, err)
 	require.NotEmpty(t, missing)
-	critical, err := store.MissingCriticalDeferredIndexes()
-	require.NoError(t, err)
-	require.Subset(t, missing, critical)
 }
 
 func TestBuildDeferredIndexesContextWithProgressReportsOnlyMissingIndexes(
@@ -177,81 +177,7 @@ func TestBuildDeferredIndexesContextCommitsEachSQLiteIndex(t *testing.T) {
 	require.Empty(t, missing)
 }
 
-// TestDropLazyDeferredIndexesKeepsCriticalIndexes drops only the lazy
-// manifest entries, behind the same recovery marker a full drop records, and
-// BuildDeferredIndexes ends that cycle.
-func TestDropLazyDeferredIndexesKeepsCriticalIndexes(t *testing.T) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	require.NoError(t, store.DropLazyDeferredIndexesContext(t.Context()))
-
-	pending, err := store.HasDeferredIndexesPending()
-	require.NoError(t, err)
-	require.True(t, pending, "a lazy drop must record the recovery marker")
-	critical, err := store.MissingCriticalDeferredIndexes()
-	require.NoError(t, err)
-	require.Empty(t, critical, "a lazy drop removed a critical index")
-	var lazy []string
-	for _, index := range deferred.LazyManifest() {
-		lazy = append(lazy, index.Name)
-	}
-	require.NotEmpty(t, lazy)
-	missing, err := store.MissingDeferredIndexes()
-	require.NoError(t, err)
-	require.ElementsMatch(t, lazy, missing)
-
-	require.NoError(t, store.BuildDeferredIndexesContext(t.Context()))
-	pending, err = store.HasDeferredIndexesPending()
-	require.NoError(t, err)
-	require.False(t, pending)
-	missing, err = store.MissingDeferredIndexes()
-	require.NoError(t, err)
-	require.Empty(t, missing)
-}
-
-// TestCatchUpIndexDropAndRebuild drops the lazy and catch-up droppable
-// entries behind the recovery marker. The catch-up rebuild restores the
-// droppable ones and keeps the marker, which only the full rebuild clears.
-func TestCatchUpIndexDropAndRebuild(t *testing.T) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	var lazy, droppable []string
-	for _, index := range deferred.LazyManifest() {
-		lazy = append(lazy, index.Name)
-	}
-	for _, index := range deferred.CatchUpDroppableManifest() {
-		droppable = append(droppable, index.Name)
-	}
-	require.NotEmpty(t, droppable)
-	require.NoError(t, store.DropCatchUpIndexesContext(t.Context()))
-
-	pending, err := store.HasDeferredIndexesPending()
-	require.NoError(t, err)
-	require.True(t, pending, "a catch-up drop must record the recovery marker")
-	missing, err := store.MissingDeferredIndexes()
-	require.NoError(t, err)
-	require.ElementsMatch(t, append(append([]string(nil), lazy...),
-		droppable...), missing)
-	critical, err := store.MissingCriticalDeferredIndexes()
-	require.NoError(t, err)
-	require.ElementsMatch(t, droppable, critical)
-
-	require.NoError(t, store.BuildCatchUpIndexesContext(t.Context()))
-	missing, err = store.MissingDeferredIndexes()
-	require.NoError(t, err)
-	require.ElementsMatch(t, lazy, missing,
-		"the catch-up rebuild must restore exactly the droppable entries")
-	pending, err = store.HasDeferredIndexesPending()
-	require.NoError(t, err)
-	require.True(t, pending, "the lazy entries are still missing")
-
-	require.NoError(t, store.BuildDeferredIndexesContext(t.Context()))
-	pending, err = store.HasDeferredIndexesPending()
-	require.NoError(t, err)
-	require.False(t, pending)
-}
-
-// A bulk-load cycle drops the spender indexes and the rebuild recreates them.
+// A bulk-load cycle drops the deferred indexes and the rebuild recreates them.
 // The rebuild must restore the partial definition the schema migration
 // installed, not a full-table index over the mostly-NULL columns.
 func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
@@ -264,26 +190,15 @@ func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
 	var retained string
 	require.NoError(t, store.readDB.QueryRow(
 		"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-		"idx_utxo_staking_deleted_amount",
+		"idx_utxo_staking_amount",
 	).Scan(&retained))
 	require.Contains(t, retained, "WHERE staking_key IS NOT NULL")
 
 	require.NoError(t, store.BuildDeferredIndexes())
 
-	for _, column := range []string{
-		"spent_at_tx_id",
-	} {
-		var definition string
-		require.NoError(t, store.readDB.QueryRow(
-			"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-			"idx_utxo_"+column,
-		).Scan(&definition))
-		require.Contains(t, definition, "WHERE "+column+" IS NOT NULL",
-			"rebuilt idx_utxo_%s must stay partial: %s", column, definition)
-	}
 	for _, name := range []string{
 		"idx_utxo_staking_key",
-		"idx_utxo_staking_deleted_amount",
+		"idx_utxo_staking_amount",
 	} {
 		var definition string
 		require.NoError(t, store.readDB.QueryRow(
@@ -300,24 +215,24 @@ func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
 func TestDeferredIndexSQLPartialPredicateByDialect(t *testing.T) {
 	t.Parallel()
 	index := deferred.Index{
-		Name:    "idx_utxo_spent_at_tx_id",
+		Name:    "idx_utxo_datum_hash",
 		Table:   "utxo",
-		Columns: []string{"spent_at_tx_id"},
-		Where:   "spent_at_tx_id IS NOT NULL",
+		Columns: []string{"datum_hash"},
+		Where:   "datum_hash IS NOT NULL",
 	}
 	require.Equal(
 		t,
-		`CREATE INDEX IF NOT EXISTS "idx_utxo_spent_at_tx_id" ON "utxo" ("spent_at_tx_id") WHERE spent_at_tx_id IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS "idx_utxo_datum_hash" ON "utxo" ("datum_hash") WHERE datum_hash IS NOT NULL`,
 		deferredIndexCreateSQL(SQLiteDialect(), index),
 	)
 	require.Equal(
 		t,
-		`CREATE INDEX IF NOT EXISTS "idx_utxo_spent_at_tx_id" ON "utxo" ("spent_at_tx_id") WHERE spent_at_tx_id IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS "idx_utxo_datum_hash" ON "utxo" ("datum_hash") WHERE datum_hash IS NOT NULL`,
 		deferredIndexCreateSQL(PostgresDialect(), index),
 	)
 	require.Equal(
 		t,
-		"CREATE INDEX `idx_utxo_spent_at_tx_id` ON `utxo` (`spent_at_tx_id`)",
+		"CREATE INDEX `idx_utxo_datum_hash` ON `utxo` (`datum_hash`)",
 		deferredIndexCreateSQL(MySQLDialect(), index),
 	)
 }
@@ -329,8 +244,7 @@ func TestBulkLoadDefersAddressAndScriptIndexes(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	names := []string{
-		"idx_utxo_address_address", "idx_utxo_address_order",
-		"idx_redeemer_script_position",
+		"idx_utxo_address_order", "idx_redeemer_script_position",
 	}
 
 	require.NoError(t, store.DropDeferredIndexesContext(t.Context()))
@@ -338,13 +252,72 @@ func TestBulkLoadDefersAddressAndScriptIndexes(t *testing.T) {
 	require.NoError(t, err)
 	require.Subset(t, missing, names)
 
-	require.NoError(t, store.BuildCriticalDeferredIndexesContext(t.Context()))
-	critical, err := store.MissingCriticalDeferredIndexes()
-	require.NoError(t, err)
-	require.Empty(t, critical)
+	require.NoError(t, store.BuildDeferredIndexesContext(t.Context()))
 	missing, err = store.MissingDeferredIndexes()
 	require.NoError(t, err)
 	for _, name := range names {
 		require.NotContains(t, missing, name)
+	}
+}
+
+// The epoch engine sums an epoch's fees by slot range at every epoch boundary
+// of an IndexerDB replay, which runs with the manifest dropped. That read must
+// still seek an index rather than scan every applied transaction.
+func TestEpochFeeSumSeeksResidentIndexWithManifestDropped(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	require.NoError(t, store.DropDeferredIndexes())
+	require.NoError(t, store.refreshReadPool(t.Context()))
+
+	mark := len(recorder.snapshot())
+	// The recording store registers no dingo_coin_sum, so the call itself
+	// fails after the statement has been recorded.
+	_, _ = store.SumTransactionFeesInSlotRange(10, 20, nil)
+	var statement string
+	for _, s := range recorder.snapshot()[mark:] {
+		if strings.Contains(s, "FROM applied_transaction") {
+			statement = s
+		}
+	}
+	require.NotEmpty(t, statement, "the fee sum issued no applied_transaction read")
+	statement = strings.ReplaceAll(statement, "dingo_coin_sum(", "sum(")
+	args := make([]any, strings.Count(statement, "?"))
+	for i := range args {
+		args[i] = int64(15)
+	}
+	plan := queryPlan(t, store.writeDB, statement, args...)
+	require.Contains(t, plan, "idx_applied_transaction_slot", plan)
+	require.NotRegexp(t, `SCAN tx\b`, plan)
+}
+
+// The epoch engine counts an epoch's blocks per pool by slot range at every
+// reward-update boundary of an IndexerDB replay, which runs with the manifest
+// dropped. Neither count may scan every pool_opcert_sequence row.
+func TestEpochBlockCountSeeksResidentIndexWithManifestDropped(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	require.NoError(t, store.DropDeferredIndexes())
+	require.NoError(t, store.refreshReadPool(t.Context()))
+
+	mark := len(recorder.snapshot())
+	pool := lcommon.PoolKeyHash(bytes.Repeat([]byte{0x01}, 28))
+	_, _, err := store.CountPoolBlocksInSlotRange(
+		[]lcommon.PoolKeyHash{pool}, 10, 20, nil,
+	)
+	require.NoError(t, err)
+	var statements []string
+	for _, s := range recorder.snapshot()[mark:] {
+		if strings.Contains(s, "FROM pool_opcert_sequence") {
+			statements = append(statements, s)
+		}
+	}
+	require.Len(t, statements, 2, "expected the total and per-pool counts")
+	for _, statement := range statements {
+		args := make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = int64(15)
+		}
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		require.NotRegexp(t, `SCAN pool_opcert_sequence\b`, plan, statement)
 	}
 }

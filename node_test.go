@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -36,6 +35,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/api/blockfrost"
@@ -63,11 +64,13 @@ import (
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
 	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/kes"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
@@ -469,6 +472,11 @@ func TestNewInvalidConfigPreservesMetricsRegistry(t *testing.T) {
 		{"era", WithStartEra("invalid"), "invalid start era"},
 		{"margin", WithMinPoolMargin(10001), "min pool margin"},
 		{"leverage", WithPledgeLeverage(true, 0), "pledge leverage"},
+		{
+			"bark event source",
+			WithBarkEventSources(BarkEventSource{Name: "a", URL: "ftp://x"}),
+			"barkEventSources[0]",
+		},
 		{
 			"bark event limit",
 			WithBarkEventService(true, false, 0, -1, 0),
@@ -1244,27 +1252,27 @@ func TestMidnightServerActiveRequiresExplicitEnablement(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		storageMode StorageMode
-		config      MidnightConfig
-		want        bool
+		name     string
+		features []plugin.StorageFeature
+		config   MidnightConfig
+		want     bool
 	}{
 		{
-			name:        "disabled despite configured default port",
-			storageMode: StorageModeAPI,
-			config:      MidnightConfig{Port: 50051},
+			name:     "disabled despite configured default port",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
+			config:   MidnightConfig{Port: 50051},
 		},
 		{
-			name:        "indexer enabled without server",
-			storageMode: StorageModeAPI,
+			name:     "indexer enabled without server",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
 			config: MidnightConfig{
 				Enabled: true,
 				Port:    50051,
 			},
 		},
 		{
-			name:        "enabled in api mode",
-			storageMode: StorageModeAPI,
+			name:     "enabled in api mode",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
 			config: MidnightConfig{
 				ServerEnabled: true,
 				Port:          50051,
@@ -1272,23 +1280,22 @@ func TestMidnightServerActiveRequiresExplicitEnablement(t *testing.T) {
 			want: true,
 		},
 		{
-			name:        "enabled in core mode",
-			storageMode: StorageModeCore,
+			name: "enabled in core mode",
 			config: MidnightConfig{
 				ServerEnabled: true,
 				Port:          50051,
 			},
 		},
 		{
-			name:        "enabled with zero port",
-			storageMode: StorageModeAPI,
-			config:      MidnightConfig{ServerEnabled: true},
+			name:     "enabled with zero port",
+			features: []plugin.StorageFeature{plugin.StorageFeatureMidnight},
+			config:   MidnightConfig{ServerEnabled: true},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := midnightServerActive(tt.storageMode, tt.config); got != tt.want {
+			if got := midnightServerActive(tt.features, tt.config); got != tt.want {
 				t.Fatalf("midnightServerActive() = %v, want %v", got, tt.want)
 			}
 		})
@@ -1376,10 +1383,10 @@ func newHandleConnManagerClosedOwnerConn(
 	)
 	t.Cleanup(func() {
 		if local.conn != nil {
-			_ = local.conn.Close()
+			_ = local.conn.Close(context.Background())
 		}
 		if peer.conn != nil {
-			_ = peer.conn.Close()
+			_ = peer.conn.Close(context.Background())
 		}
 	})
 	require.NoError(t, local.err)
@@ -1431,7 +1438,7 @@ func TestHandleConnManagerClosedOwnerLogsNtCCloseCause(t *testing.T) {
 	}}
 	conn, err := ouroboros.NewConnection()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	cause := errors.New("local client reset")
 	n.handleConnManagerClosedOwner(conn, true, cause)
@@ -1522,7 +1529,7 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 	require.NoError(t, err)
 	ledgerState, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:     db,
-		UtxoSet:      livesettest.New(),
+		UtxoSet:      livesettest.OpenLedgerDB(t, db),
 		ChainManager: chainManager,
 		Logger:       logger,
 	})
@@ -1541,6 +1548,7 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 		Logger:         logger,
 		EventBus:       bus,
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		NetworkMagic:   ouroboros_mock.MockNetworkMagic,
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(bus, ledgerState),
@@ -1607,7 +1615,7 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 	require.NoError(t, err)
 	ledgerState, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:     db,
-		UtxoSet:      livesettest.New(),
+		UtxoSet:      livesettest.OpenLedgerDB(t, db),
 		ChainManager: chainManager,
 		Logger:       logger,
 	})
@@ -1626,6 +1634,7 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 		Logger:         logger,
 		EventBus:       bus,
 		LedgerState:    ledgerState,
+		ChainLedger:    newSDKLedgerRole(ledgerState),
 		Mempool:        &mempool.FIFO{Mempool: harnessMempool},
 		ChainsyncState: chainsync.NewState(bus, ledgerState),
 		ConnManager:    connManager,
@@ -1712,7 +1721,16 @@ func registerAPIProbe(
 	probe *apiLifecycleProbe,
 ) {
 	t.Helper()
-	descriptor := plugin.Descriptor{Capability: capability, Name: name}
+	descriptor := plugin.Descriptor{
+		Capability: capability,
+		Name:       name,
+		Storage: plugin.StorageRequirements{
+			Tier: plugin.StorageTierCore,
+			Features: []plugin.StorageFeature{
+				plugin.StorageFeature("test-" + capability.Name()),
+			},
+		},
+	}
 	var err error
 	switch capability {
 	case plugin.CapabilityAPIUtxorpc:
@@ -2245,28 +2263,9 @@ func TestConnectionRecycleSubscriptionsRemainLossless(t *testing.T) {
 	require.Equal(t, int32(total), handled.Load())
 }
 
-// TestNodeSettingsGateValuesAssemblesLedgerAndGenesisGates covers the one
-// piece of the phase 2 gate-enforcement wiring that is reachable without
-// booting a full Node: nodeSettingsGateValues, the assembly function Run
-// calls from both the normal-startup call site and the deferred,
-// post-recovery call site. Testing it here is exactly what makes "factor
-// so both call sites use the same values" a real guarantee rather than an
-// aspiration -- a future edit that changes one call site's inputs without
-// updating this function would be caught here.
-//
-// This does not, and cannot without booting a real Node through Run,
-// exercise the control flow itself: that dbNeedsRecovery defers the call
-// rather than skipping it, and that the deferred call runs immediately
-// after RecoverCommitTimestampConflict and before history expiry, the
-// Midnight indexer, or any network listener starts. Run is a single large
-// method whose body constructs the ledger state, event bus, chain
-// selector, and every network listener as a side effect of reaching that
-// code, so isolating just the recovery-then-enforce sequence would require
-// either duplicating most of Run's setup or refactoring Run to extract a
-// narrower seam -- out of scope for this fix. That gap is a known,
-// explicitly accepted one (see the coordinator's note deferring a
-// DevNet/integration-level test of the real Node.Run wiring), not a gap
-// this test is pretending to close.
+// TestNodeSettingsGateValuesAssemblesLedgerAndGenesisGates covers
+// nodeSettingsGateValues, the phase 2 gate values Run passes to
+// EnforceNodeSettings.
 func TestNodeSettingsGateValuesAssemblesLedgerAndGenesisGates(t *testing.T) {
 	t.Parallel()
 
@@ -2459,7 +2458,7 @@ func newStartupCleanupProducerNodeWithGenesisStart(
 	require.NoError(t, err)
 	ledgerState, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:          db,
-		UtxoSet:           livesettest.New(),
+		UtxoSet:           livesettest.OpenLedgerDB(t, db),
 		ChainManager:      chainManager,
 		EventBus:          eventBus,
 		CardanoNodeConfig: cardanoCfg,
@@ -2739,75 +2738,6 @@ func TestEffectiveBarkHostDefaultsToLoopbackWhenLifecycleEnabled(t *testing.T) {
 	require.Equal(t, "", effectiveBarkHost("", false))
 	require.Equal(t, "0.0.0.0", effectiveBarkHost("0.0.0.0", true))
 	require.Equal(t, "10.0.0.5", effectiveBarkHost("10.0.0.5", false))
-}
-
-func TestBackfillRewardLiveStakeAtStartup(t *testing.T) {
-	t.Parallel()
-
-	db, err := dbtest.NewDatabase(t, &database.Config{
-		DataDir: t.TempDir(),
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
-
-	raw, err := dbtest.RawSQLiteMetadata(t, db)
-	require.NoError(t, err)
-	stakeKey := make([]byte, 28)
-	stakeKey[0] = 0x51
-	missingStakeKey := make([]byte, 28)
-	missingStakeKey[0] = 0x52
-	_, err = raw.Exec(`
-INSERT INTO account (staking_key, pool, added_slot, active)
-VALUES (?, ?, 50, TRUE), (?, ?, 60, TRUE)`,
-		stakeKey, make([]byte, 28),
-		missingStakeKey, make([]byte, 28),
-	)
-	require.NoError(t, err)
-	// Simulate a post-upgrade write that populated only one credential. The
-	// startup check must detect the missing canonical credential, not merely
-	// test whether reward_live_stake is empty.
-	_, err = raw.Exec(`
-INSERT INTO reward_live_stake
-    (staking_key, credential_tag, utxo_stake, reward_stake, total_stake,
-     registered, updated_slot)
-VALUES (?, 0, '0', '0', '0', TRUE, 75)`,
-		stakeKey,
-	)
-	require.NoError(t, err)
-	require.NoError(t, db.SetTip(ochainsync.Tip{
-		Point: ocommon.NewPoint(100, make([]byte, 32)),
-	}, nil))
-	needed, err := db.Metadata().RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.True(t, needed)
-
-	n := &Node{
-		db: db,
-		config: Config{
-			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		},
-	}
-	n.utxoSetReconciled = true
-	require.NoError(t, n.backfillRewardLiveStake(context.Background()))
-
-	needed, err = db.Metadata().RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.False(t, needed)
-	for _, key := range [][]byte{stakeKey, missingStakeKey} {
-		var live models.RewardLiveStake
-		require.NoError(t, raw.QueryRow(`
-SELECT staking_key, credential_tag, registered, updated_slot
-FROM reward_live_stake
-WHERE credential_tag = ? AND staking_key = ?`,
-			0, key,
-		).Scan(
-			&live.StakingKey,
-			&live.CredentialTag,
-			&live.Registered,
-			&live.UpdatedSlot,
-		))
-		require.Equal(t, uint64(100), live.UpdatedSlot)
-	}
 }
 
 func newNodeTestConnId(id uint) ouroboros.ConnectionId {
@@ -3388,7 +3318,7 @@ func TestDevModeUsesTheStandardBlockProducer(t *testing.T) {
 	)}
 
 	assert.True(t, node.config.blockProducer)
-	assert.True(t, node.config.splitIndexer)
+	assert.True(t, node.config.hasIndexerDB)
 	assert.Equal(t, StorageModeCore, node.config.storageMode)
 	assert.False(t, node.ledgerStateConfig().ForgeBlocks)
 }
@@ -3462,6 +3392,15 @@ func TestLedgerStateConfigCallbacksTolerateMissingOuroboros(t *testing.T) {
 		assert.ErrorIs(t, err, ledger.ErrEndorserBlockFetchNoPeer)
 	})
 
+	t.Run("cached endorser block check returns an error", func(t *testing.T) {
+		t.Parallel()
+		cfg := newConfig(t)
+		require.ErrorIs(
+			t, cfg.ValidateAvailableLeiosAnnouncement(t.Context(), nil),
+			errOuroborosNotStarted,
+		)
+	})
+
 	t.Run("blockfetch range request returns an error", func(t *testing.T) {
 		t.Parallel()
 		cfg := newConfig(t)
@@ -3501,6 +3440,50 @@ func TestLedgerStateConfigCallbacksDelegateOnceOuroborosExists(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, errOuroborosNotStarted)
+}
+
+func TestLedgerStateConfigCachedLeiosAnnouncementDelegates(t *testing.T) {
+	t.Parallel()
+
+	rawHex, err := os.ReadFile(
+		"ouroboros/testdata/musashi_type8_dijkstra_header.hex",
+	)
+	require.NoError(t, err)
+	raw, err := hex.DecodeString(strings.TrimSpace(string(rawHex)))
+	require.NoError(t, err)
+	header, err := dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+	endorserHash := lcommon.Blake2b256Hash([]byte("endorser block"))
+	announcement, err := cbor.Encode([]any{endorserHash.Bytes(), uint64(1234)})
+	require.NoError(t, err)
+	header.LeiosHeaderExtension[1] = announcement
+	header.SetCbor(nil)
+	raw, err = header.MarshalCBOR()
+	require.NoError(t, err)
+	header, err = dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+	gotHash, _, announced := header.LeiosAnnouncement()
+	require.True(t, announced)
+	require.Equal(t, endorserHash, gotHash)
+
+	n, _ := newLiveLifecycleTestNode(t, 1)
+	networking := n.ouroborosConfig
+	networking.EnableLeios = true
+	networking.LeiosAnnouncementLedger = n.ledgerState
+	o, err := ouroborosPkg.NewOuroboros(networking)
+	require.NoError(t, err)
+	previous := n.ouroborosRef.Swap(o)
+	t.Cleanup(func() {
+		n.ouroborosRef.Store(previous)
+		require.NoError(t, o.Close())
+	})
+
+	cfg := n.ledgerStateConfig()
+	require.ErrorIs(
+		t,
+		cfg.ValidateAvailableLeiosAnnouncement(t.Context(), header),
+		ledger.ErrLeiosValidationParentUnavailable,
+	)
 }
 
 func TestLedgerStateConfigValidatesMusashiBlocks(t *testing.T) {
@@ -3962,8 +3945,8 @@ func TestShutdownDoesNotCloseDatabaseWhenLedgerDrainIsUnconfirmed(
 // down becomes available -- so driving the real path here would mean
 // injecting a failure at a specific point inside that sequence rather than
 // calling one self-contained function. This test therefore only proves the
-// guard logic is correct given the order Run() is documented (here and in
-// ARCHITECTURE.md) to register it in; it cannot catch a future edit to Run()
+// guard logic is correct given Run()'s current registration order;
+// it cannot catch a future edit to Run()
 // that reorders the db.Close/pluginHost.Stop/ledgerState.Close registrations
 // relative to each other. Matches this file's existing convention for
 // exercising cleanupFailedStartup with a hand-built `started` (see the
@@ -4477,109 +4460,42 @@ func TestNodePeerPriorityEventUpdatesChainSelector(t *testing.T) {
 	)
 }
 
-// seedIncompleteRewardLiveStake reproduces a post-upgrade database whose
-// reward_live_stake aggregate covers only one of two registered credentials,
-// which is the state RewardLiveStakeNeedsBackfill is meant to detect.
-func seedIncompleteRewardLiveStake(
-	t *testing.T,
-	db *database.Database,
-) {
-	t.Helper()
-	raw, err := dbtest.RawSQLiteMetadata(t, db)
-	require.NoError(t, err)
-	stakeKey := make([]byte, 28)
-	stakeKey[0] = 0x51
-	missingStakeKey := make([]byte, 28)
-	missingStakeKey[0] = 0x52
-	_, err = raw.Exec(`
-INSERT INTO account (staking_key, pool, added_slot, active)
-VALUES (?, ?, 50, TRUE), (?, ?, 60, TRUE)`,
-		stakeKey, make([]byte, 28),
-		missingStakeKey, make([]byte, 28),
-	)
-	require.NoError(t, err)
-	_, err = raw.Exec(`
-INSERT INTO reward_live_stake
-    (staking_key, credential_tag, utxo_stake, reward_stake, total_stake,
-     registered, updated_slot)
-VALUES (?, 0, '0', '0', '0', TRUE, 75)`,
-		stakeKey,
-	)
-	require.NoError(t, err)
-	require.NoError(t, db.SetTip(ochainsync.Tip{
-		Point: ocommon.NewPoint(100, make([]byte, 32)),
-	}, nil))
-}
-
-// TestBackfillRewardLiveStakeSkipsScanWhenConfigured pins the opt-out: with
-// the flag set the whole-UTxO consistency scan must not run, so a database
-// that genuinely needs a backfill is left untouched rather than rebuilt.
-// Without the flag the sibling test above rebuilds the same fixture, so this
-// fails if the flag ever stops being honored.
-func TestBackfillRewardLiveStakeSkipsScanWhenConfigured(t *testing.T) {
+// TestCheckStakeSnapshotProvenanceRefusesOlderAccounting pins that a LedgerDB
+// holding a stake snapshot from an older accounting version fails closed,
+// because such a database cannot be safely reconstructed.
+func TestCheckStakeSnapshotProvenanceRefusesOlderAccounting(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
 
-	seedIncompleteRewardLiveStake(t, db)
-
-	needed, err := db.Metadata().RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.True(t, needed)
+	set := openTestUtxoSet(t)
+	tip := ocommon.NewPoint(100, make([]byte, 32))
+	require.NoError(t, set.ApplyLedgerChanges(&tip, ledger.LedgerChanges{
+		Snapshots: []ledger.SnapshotChange{{
+			Kind: ledger.SnapshotSave,
+			Snapshot: &models.PoolStakeSnapshot{
+				Epoch:              650,
+				SnapshotType:       models.PoolStakeSnapshotTypeMark,
+				PoolKeyHash:        make([]byte, 28),
+				CapturedSlot:       100,
+				CalculationVersion: models.RewardStakeCalculationVersion - 1,
+			},
+		}},
+	}))
 
 	n := &Node{
-		db: db,
+		db:      db,
+		utxoSet: set,
 		config: Config{
 			logger: slog.New(
 				slog.NewTextHandler(io.Discard, nil),
 			),
-			skipRewardLiveStakeBackfillCheck: true,
 		},
 	}
 	n.utxoSetReconciled = true
-	require.NoError(t, n.backfillRewardLiveStake(context.Background()))
-
-	// Still needed: the scan was skipped, so no rebuild happened.
-	needed, err = db.Metadata().RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.True(t, needed)
-}
-
-// TestBackfillRewardLiveStakeChecksProvenanceWhenSkipping pins the boundary
-// of the opt-out: the flag suppresses only the reward_live_stake scan, never
-// the stake-snapshot provenance probe, which fails closed because such a
-// database cannot be safely reconstructed.
-func TestBackfillRewardLiveStakeChecksProvenanceWhenSkipping(t *testing.T) {
-	db, err := dbtest.NewDatabase(t, &database.Config{
-		DataDir: t.TempDir(),
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
-
-	raw, err := dbtest.RawSQLiteMetadata(t, db)
-	require.NoError(t, err)
-	_, err = raw.Exec(`
-INSERT INTO pool_stake_snapshot
-    (epoch, snapshot_type, pool_key_hash, total_stake, stake_denominator,
-     delegator_count, captured_slot, calculation_version)
-VALUES (?, 'mark', ?, '0', '0', 0, 100, ?)`,
-		650, make([]byte, 28), models.RewardStakeCalculationVersion-1,
-	)
-	require.NoError(t, err)
-
-	n := &Node{
-		db: db,
-		config: Config{
-			logger: slog.New(
-				slog.NewTextHandler(io.Discard, nil),
-			),
-			skipRewardLiveStakeBackfillCheck: true,
-		},
-	}
-	n.utxoSetReconciled = true
-	err = n.backfillRewardLiveStake(context.Background())
+	err = n.checkStakeSnapshotProvenance()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "older accounting")
 }
@@ -4592,6 +4508,23 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
+}
+
+type configTestMempoolRole struct{}
+
+func (*configTestMempoolRole) AddTx(context.Context, sdkchain.Tx) error {
+	return nil
+}
+
+func (*configTestMempoolRole) RemoveTx(string) {}
+
+func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
+	t.Parallel()
+
+	role := &configTestMempoolRole{}
+	n := &Node{config: NewConfig(), chainMempool: role}
+
+	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
 }
 
 func TestNewOuroborosConfigCarriesLeiosMinOfferLead(t *testing.T) {
@@ -4665,6 +4598,39 @@ func TestChainsyncConfigReportsAdvertisedTipStale(t *testing.T) {
 	)
 	assert.True(t, cfg.AdvertisedTipStale(staleTip), "older than the window")
 	assert.False(t, cfg.AdvertisedTipStale(freshTip), "at the wall clock")
+}
+
+func TestChainsyncConfigDemotesPraosPeerFarBehindLocalTip(t *testing.T) {
+	t.Parallel()
+
+	const securityParam = uint64(20)
+	n := &Node{config: NewConfig()}
+	n.chainSelector = chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{
+			SecurityParam:             securityParam,
+			DisableEventSubscriptions: true,
+		},
+	)
+	n.chainSelector.SetLocalTip(ochainsync.Tip{
+		Point:       ocommon.NewPoint(1000, []byte("local")),
+		BlockNumber: 1000,
+	})
+	state := chainsync.NewStateWithConfig(nil, nil, n.chainsyncConfig())
+	connId := newNodeTestConnId(3105)
+	require.True(t, state.AddClientConnId(connId))
+	require.True(t, state.RecordClientAdvertisedTip(connId, ochainsync.Tip{
+		Point:       ocommon.NewPoint(979, []byte("lagging")),
+		BlockNumber: 979,
+	}))
+
+	assert.Equal(
+		t,
+		[]ouroboros.ConnectionId{connId},
+		state.DemoteStaleAdvertisingClients(),
+	)
+	observabilityOnly, tracked := state.ClientObservabilityOnly(connId)
+	require.True(t, tracked)
+	assert.True(t, observabilityOnly)
 }
 
 // Not t.Parallel: swaps the package-level closeOuroborosInstance seam.

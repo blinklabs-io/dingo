@@ -160,8 +160,20 @@ type syncRowIndexer struct {
 
 const rowPrefix = "test_idx_"
 
+// unprepared is the batch of an indexer with nothing to prepare.
+type unprepared struct{}
+
+func (unprepared) Close() {}
+
+func (s *syncRowIndexer) Prepare(
+	context.Context, []models.Block,
+) PreparedBlocks {
+	return unprepared{}
+}
+
 func (s *syncRowIndexer) IndexBlocks(
-	_ context.Context, txn *database.Txn, blocks []models.Block,
+	_ context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -205,7 +217,7 @@ func (s *syncRowIndexer) RollbackTo(
 
 func newTestStore(t *testing.T) *indexerdb.Store {
 	t.Helper()
-	db, err := dbtest.NewDatabase(t, &database.Config{})
+	db, err := dbtest.NewDatabase(t, &database.Config{Role: database.RoleIndexer})
 	require.NoError(t, err)
 	store, err := indexerdb.NewStore(db, db, 10)
 	require.NoError(t, err)
@@ -455,39 +467,6 @@ func TestWriterRollsBackToNothingWhenNoCheckpointIsOnTheChain(t *testing.T) {
 	}
 }
 
-func TestRollbackToBelowTheAnchorIsRefused(t *testing.T) {
-	t.Parallel()
-	store := newTestStore(t)
-	chain := newFakeChain(10, "a")
-	idx := &syncRowIndexer{}
-	w := NewWriter(store, chain, idx, nil, 4)
-	require.NoError(t, w.CatchUp(t.Context()))
-	anchorBlock := chain.canonical[5]
-	require.NoError(t, store.Database().Transaction(t.Context(), true).Do(
-		func(txn *database.Txn) error {
-			return store.SetAnchor(indexerdb.Tip{
-				Slot:        anchorBlock.Slot,
-				BlockNumber: anchorBlock.Number,
-				Hash:        anchorBlock.Hash,
-			}, txn)
-		},
-	))
-	below := chain.canonical[3]
-	err := w.RollbackTo(t.Context(), indexerdb.Tip{
-		Slot: below.Slot, BlockNumber: below.Number, Hash: below.Hash,
-	})
-	require.ErrorIs(t, err, ErrRollbackBelowAnchor)
-	requireMatchesChain(t, store, chain)
-
-	at := chain.canonical[5]
-	require.NoError(t, w.RollbackTo(t.Context(), indexerdb.Tip{
-		Slot: at.Slot, BlockNumber: at.Number, Hash: at.Hash,
-	}))
-	tip, err := store.Tip(nil)
-	require.NoError(t, err)
-	require.Equal(t, at.Number, tip.BlockNumber)
-}
-
 // notFromGenesis is a chain that starts at an imported state rather than at
 // genesis.
 type notFromGenesis struct {
@@ -612,13 +591,14 @@ type sizeLimitedIndexer struct {
 }
 
 func (s *sizeLimitedIndexer) IndexBlocks(
-	ctx context.Context, txn *database.Txn, blocks []models.Block,
+	ctx context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
 ) error {
 	s.calls.Add(1)
 	if len(blocks) > s.limit {
 		return fmt.Errorf("set utxo offset: %v", badger.ErrTxnTooBig)
 	}
-	return s.syncRowIndexer.IndexBlocks(ctx, txn, blocks)
+	return s.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 func TestCatchUpShrinksBatchWhenBlobWritesAreTooBig(t *testing.T) {
@@ -666,12 +646,13 @@ type denseBelowIndexer struct {
 }
 
 func (d *denseBelowIndexer) IndexBlocks(
-	ctx context.Context, txn *database.Txn, blocks []models.Block,
+	ctx context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
 ) error {
 	if blocks[0].Number < d.dense && len(blocks) > d.limit {
 		return fmt.Errorf("set utxo offset: %w", badger.ErrTxnTooBig)
 	}
-	return d.syncRowIndexer.IndexBlocks(ctx, txn, blocks)
+	return d.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 func TestCatchUpGrowsBatchBackAfterTheDenseRegion(t *testing.T) {
@@ -683,51 +664,12 @@ func TestCatchUpGrowsBatchBackAfterTheDenseRegion(t *testing.T) {
 	require.NoError(t, w.CatchUp(t.Context()))
 	requireMatchesChain(t, store, chain.fakeChain)
 	// Blocks 0..7 fail at 8 and commit at 4; the limit climbs back to 8 after
-	// each commit, so the batches past the dense region are full again.
-	require.Equal(t, []int{8, 4, 8, 4, 8, 8, 8, 8}, chain.limits)
-}
-
-// tooBigAboveIndexer refuses a call for more than limit blocks while still
-// counting the transactions of the calls it accepts.
-type tooBigAboveIndexer struct {
-	*countingIndexer
-	limit int
-}
-
-func (s *tooBigAboveIndexer) IndexBlocks(
-	ctx context.Context, txn *database.Txn, blocks []models.Block,
-) error {
-	if len(blocks) > s.limit {
-		return fmt.Errorf("set utxo offset: %w", badger.ErrTxnTooBig)
-	}
-	return s.countingIndexer.IndexBlocks(ctx, txn, blocks)
-}
-
-func TestReplayShrinksBatchWhenBlobWritesAreTooBig(t *testing.T) {
-	t.Parallel()
-	log := &[]string{}
-	chain := &anchoredChain{
-		fakeChain: newFakeChain(30, "c"), anchorNumber: 12,
-	}
-	store := newTestStore(t)
-	facts := &anchorFacts{recordingFacts: &recordingFacts{log: log}}
-	idx := &tooBigAboveIndexer{
-		countingIndexer: &countingIndexer{
-			loggingIndexer: &loggingIndexer{
-				syncRowIndexer: &syncRowIndexer{},
-				log:            log,
-			},
-		},
-		limit: 2,
-	}
-	w := NewWriter(store, chain, idx, nil, 5).WithFacts(facts)
-	require.NoError(t, w.CatchUp(t.Context()))
-	// The refused batches rolled back with their transaction count, so the
-	// replay still counts each of blocks 0..12 once.
-	require.Contains(t, *log, "verify@120 replayed=13")
-	tip, err := store.Tip(nil)
-	require.NoError(t, err)
-	require.Equal(t, uint64(29), tip.BlockNumber)
+	// each commit, so the batches past the dense region are full again. Each
+	// batch but the last also reads the next one ahead with the limit its
+	// commit leaves: 0..7 at 8 (ahead 8..15, dropped), 0..3 at 4 (ahead
+	// 4..11), 4..11 fails (ahead 12..19, dropped), 4..7 at 4 (ahead 8..15),
+	// then 16..23, 24..31 and 32..39 ahead.
+	require.Equal(t, []int{8, 8, 4, 8, 8, 4, 8, 8, 8, 8}, chain.limits)
 }
 
 // withContent gives every block of the chain a CBOR body of size bytes.
@@ -813,4 +755,114 @@ func TestSparseBatchesKeepReadPrefixWhenContinuationFails(t *testing.T) {
 	w.sparseBytes = 1000
 	require.NoError(t, w.CatchUp(t.Context()))
 	requireMatchesChain(t, store, chain.fakeChain)
+}
+
+// An empty IndexerDB over a block history that starts after genesis, as a
+// Mithril restore that kept only recent blocks leaves, cannot be derived: the
+// writer refuses it, and Run stops and reports it rather than retrying.
+func TestWriterRefusesABlockHistoryThatDoesNotStartAtGenesis(t *testing.T) {
+	t.Parallel()
+	chain := newFakeChain(8, "a")
+	chain.mu.Lock()
+	chain.canonical = chain.canonical[3:]
+	chain.mu.Unlock()
+	store := newTestStore(t)
+	fatal := make(chan error, 1)
+	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 2).
+		WithFatal(func(err error) { fatal <- err })
+
+	require.ErrorIs(t, w.CatchUp(t.Context()), ErrChainNotFromGenesis)
+	require.Empty(t, rows(t, store), "nothing is indexed past the gap")
+
+	done := make(chan error, 1)
+	go func() { done <- w.Run(t.Context()) }()
+	require.ErrorIs(t,
+		testutil.RequireReceive(t, done, 5*time.Second, "Run must stop"),
+		ErrChainNotFromGenesis)
+	require.ErrorIs(t,
+		testutil.RequireReceive(t, fatal, time.Second, "the stop is reported"),
+		ErrChainNotFromGenesis)
+}
+
+// overlapProbe makes the write of the batch starting at block hold and the
+// preparation of the batch starting at block next wait for each other: each
+// gives up, and records it, unless the other has started. Only a writer that
+// prepares the next batch while the current one is being written passes;
+// one that prepares it before or after that write leaves one side waiting.
+type overlapProbe struct {
+	syncRowIndexer
+	hold, next uint64
+	prepared   chan struct{}
+	writing    chan struct{}
+	gaveUp     atomic.Bool
+}
+
+func (p *overlapProbe) await(ch <-chan struct{}) {
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		p.gaveUp.Store(true)
+	}
+}
+
+func (p *overlapProbe) Prepare(
+	ctx context.Context, blocks []models.Block,
+) PreparedBlocks {
+	if blocks[0].Number == p.next {
+		close(p.prepared)
+		p.await(p.writing)
+	}
+	return p.syncRowIndexer.Prepare(ctx, blocks)
+}
+
+func (p *overlapProbe) IndexBlocks(
+	ctx context.Context, txn *database.Txn, batch PreparedBlocks,
+	blocks []models.Block,
+) error {
+	if blocks[0].Number == p.hold {
+		close(p.writing)
+		p.await(p.prepared)
+	}
+	return p.syncRowIndexer.IndexBlocks(ctx, txn, batch, blocks)
+}
+
+// The next batch is read and prepared while the current one is written, so
+// building a batch overlaps the previous batch's statements.
+func TestCatchUpPreparesNextBatchWhileWriting(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(9, "a")
+	idx := &overlapProbe{
+		hold: 3, next: 6,
+		prepared: make(chan struct{}), writing: make(chan struct{}),
+	}
+	w := NewWriter(store, chain, idx, nil, 3)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.False(
+		t, idx.gaveUp.Load(),
+		"the batch at block 6 was not prepared while the batch at block 3 was written",
+	)
+	requireMatchesChain(t, store, chain)
+}
+
+// A ledger rollback between two batches leaves the batch read ahead reaching
+// past the new ledger tip, onto blocks the ledger abandoned, though it still
+// links from the committed tip. The writer reads that batch again rather than
+// commit an IndexerDB tip ahead of the ledger.
+func TestReadAheadPastALedgerRollbackIsReadAgain(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(20, "a")
+	w := NewWriter(store, chain, &syncRowIndexer{}, nil, 5)
+	var tips []uint64
+	w.afterBatch = func(tip indexerdb.Tip) {
+		tips = append(tips, tip.BlockNumber)
+		if len(tips) == 1 {
+			<-w.ahead.done
+			chain.extend(7, 0, "a")
+		}
+	}
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.Equal(t, []uint64{4, 6}, tips)
+	requireMatchesChain(t, store, chain)
 }

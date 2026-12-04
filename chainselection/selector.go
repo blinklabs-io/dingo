@@ -29,9 +29,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -154,7 +154,11 @@ const (
 
 // ChainSelectorConfig holds configuration for the ChainSelector.
 type ChainSelectorConfig struct {
-	Consensus          nodeconsensus.Provider
+	// ConsensusRole is the chain-neutral consensus boundary used by the node.
+	// Consensus remains as a compatibility path for callers that have not yet
+	// adapted a legacy provider.
+	ConsensusRole      sdkchain.Consensus
+	Consensus          LegacyConsensus
 	Logger             *slog.Logger
 	EventBus           *event.EventBus
 	EvaluationInterval time.Duration
@@ -177,9 +181,26 @@ type ChainSelectorConfig struct {
 	// the last SetLocalTip value. It must not block or take locks shared with
 	// the selector.
 	AppliedTip func() (ochainsync.Tip, bool)
+	// AppliedChainTip is the chain-neutral form of AppliedTip. It takes
+	// precedence when both are configured.
+	AppliedChainTip func() (sdkchain.Tip, bool)
+	// LocalPointBlockNumber returns the block number of a point on the node's
+	// own chain, including a header queued ahead of the applied tip. A
+	// chainsync rollback carries only a point, and a re-intersect lands on
+	// the node's chain, possibly beyond any header the peer delivered on this
+	// connection; its block number then bounds the peer's next header. It is
+	// called without the selector mutex held. Nil, or false, leaves such a
+	// point with an unknown (zero) block number.
+	LocalPointBlockNumber func(ocommon.Point) (uint64, bool)
+	// LocalChainPointBlockNumber is the chain-neutral form of
+	// LocalPointBlockNumber and takes precedence when configured.
+	LocalChainPointBlockNumber func(sdkchain.Point) (uint64, bool)
 	// PointOnLocalChain confirms a point against the current applied chain.
 	// The Genesis ingress gate calls it without holding the selector mutex.
 	PointOnLocalChain func(ocommon.Point) bool
+	// ChainPointOnLocalChain is the chain-neutral form of PointOnLocalChain
+	// and takes precedence when configured.
+	ChainPointOnLocalChain func(sdkchain.Point) bool
 	// HeaderCryptoVerificationGenerationCurrent reports whether a nonzero
 	// producer-authorization generation still matches the live ledger state.
 	// It is optional for callers that do not stage cryptographically verified
@@ -707,8 +728,8 @@ func (cs *ChainSelector) refreshGenesisSelectionSnapshotLocked() {
 
 // NewChainSelector creates a new ChainSelector with the given configuration.
 func NewChainSelector(cfg ChainSelectorConfig) *ChainSelector {
-	if cfg.Consensus == nil {
-		cfg.Consensus = nodeconsensus.NewPraosProvider()
+	if cfg.ConsensusRole == nil && cfg.Consensus == nil {
+		cfg.Consensus = defaultLegacyConsensus()
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -894,12 +915,24 @@ func (cs *ChainSelector) advertisedTipStaleLocked(
 	) < wall
 }
 
-// AdvertisedTipStale reports whether a peer advertising tip is excluded by the
-// stale-tip rule (see advertisedTipStaleLocked), so it can never be selected.
+// AdvertisedTipStale reports whether a peer advertising tip can never be
+// selected: it is excluded by the stale-tip rule (see
+// advertisedTipStaleLocked), or in any selection mode it advertises a block
+// more than k below the applied local tip, which candidate eligibility rejects
+// as unable to extend the local chain.
 func (cs *ChainSelector) AdvertisedTipStale(tip ochainsync.Tip) bool {
 	cs.mutex.RLock()
 	defer cs.mutex.RUnlock()
-	return cs.advertisedTipStaleLocked(&PeerChainTip{Tip: tip})
+	if cs.advertisedTipStaleLocked(&PeerChainTip{Tip: tip}) {
+		return true
+	}
+	return cs.localTipKnown &&
+		cs.tipBlockFarBehindLocalLocked(tip.BlockNumber)
+}
+
+func (cs *ChainSelector) tipBlockFarBehindLocalLocked(blockNumber uint64) bool {
+	return cs.securityParam > 0 && cs.localTip.BlockNumber > 0 &&
+		safeAddUint64(blockNumber, cs.securityParam) < cs.localTip.BlockNumber
 }
 
 // staleTipRuleWallSlotLocked returns the wall-clock slot the stale-tip rule
@@ -3307,15 +3340,21 @@ func (cs *ChainSelector) removePeer(
 // reset the clock because the comparison is against the previous applied tip,
 // not an all-time high-water mark.
 func (cs *ChainSelector) SetLocalTip(tip ochainsync.Tip) {
+	cs.SetLocalChainTip(toChainTip(tip))
+}
+
+// SetLocalChainTip updates the local chain tip through the neutral SDK type.
+func (cs *ChainSelector) SetLocalChainTip(tip sdkchain.Tip) {
+	cardanoTip := toCardanoTip(tip)
 	shouldEvaluate := false
 	func() {
 		cs.mutex.Lock()
 		defer cs.mutex.Unlock()
-		if tip.BlockNumber > cs.localTipProgressBlock {
+		if cardanoTip.BlockNumber > cs.localTipProgressBlock {
 			cs.localTipProgressAt = cs.now()
 		}
-		cs.localTipProgressBlock = tip.BlockNumber
-		cs.localTip = tip
+		cs.localTipProgressBlock = cardanoTip.BlockNumber
+		cs.localTip = cardanoTip
 		cs.localTipKnown = true
 		if len(cs.pendingFarTipClaims) > 0 || len(cs.pendingPeerTips) > 0 {
 			cs.rebuildPendingAdmissionStateLocked()
@@ -3332,16 +3371,25 @@ func (cs *ChainSelector) SetLocalTip(tip ochainsync.Tip) {
 // number changed. It leaves the progress clock that SetLocalTip maintains to
 // SetLocalTip. Must be called with cs.mutex held for writing.
 func (cs *ChainSelector) refreshAppliedLocalTipLocked() bool {
-	if cs.config.AppliedTip == nil {
-		return false
-	}
-	if tip, ok := cs.config.AppliedTip(); ok {
-		changed := !cs.localTipKnown || tip.BlockNumber != cs.localTip.BlockNumber
+	if tip, ok := cs.configuredAppliedTip(); ok {
+		changed := !cs.localTipKnown ||
+			tip.BlockNumber != cs.localTip.BlockNumber
 		cs.localTip = tip
 		cs.localTipKnown = true
 		return changed
 	}
 	return false
+}
+
+func (cs *ChainSelector) configuredAppliedTip() (ochainsync.Tip, bool) {
+	if cs.config.AppliedChainTip != nil {
+		tip, ok := cs.config.AppliedChainTip()
+		return toCardanoTip(tip), ok
+	}
+	if cs.config.AppliedTip != nil {
+		return cs.config.AppliedTip()
+	}
+	return ochainsync.Tip{}, false
 }
 
 // peerTipBeyondCatchUpCeilingLocked reports whether staged header admission
@@ -3653,9 +3701,7 @@ func (cs *ChainSelector) isPeerSelectableWithBestKnownBlockLocked(
 	// frontier: selection compares the delivered block number, and each
 	// delivered header is bounded by checkPeerTipPlausibleLocked.
 	if peerTip.awaitingFirstHeader {
-		if cs.securityParam > 0 && cs.localTip.BlockNumber > 0 &&
-			safeAddUint64(peerTip.Tip.BlockNumber, cs.securityParam) <
-				cs.localTip.BlockNumber {
+		if cs.tipBlockFarBehindLocalLocked(peerTip.Tip.BlockNumber) {
 			if logSkip {
 				cs.config.Logger.Debug(
 					"skipping rollback-registered peer advertising a tip "+
@@ -3669,9 +3715,7 @@ func (cs *ChainSelector) isPeerSelectableWithBestKnownBlockLocked(
 			return false
 		}
 	} else {
-		if cs.securityParam > 0 && cs.localTip.BlockNumber > 0 &&
-			safeAddUint64(selectionTip.BlockNumber, cs.securityParam) <
-				cs.localTip.BlockNumber {
+		if cs.tipBlockFarBehindLocalLocked(selectionTip.BlockNumber) {
 			if logSkip {
 				cs.config.Logger.Debug(
 					"skipping implausibly-behind peer",
@@ -3907,10 +3951,9 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 // peers name the identical advertised tip and neither one's retained delivered
 // history contradicts the other, and withdrawn as soon as a contradiction is
 // visible. It is never positive confirmation that the two peers hold the same
-// chain: observedHistoryConflictsAt is one-sided by construction, so when the
-// other peer's frontier slot falls outside the retained k+1 history window
-// there is nothing to check and the allowance stands on the advertisement
-// alone.
+// chain: the conflict checks are one-sided by construction, so when the two
+// retained k+1 history windows share no slot there is nothing to check and the
+// allowance stands on the advertisement alone.
 //
 // Agreement on the advertised tip is the primary signal, and it is exactly the
 // canonical-public-root case that flapped: both roots named block 4625199 at
@@ -3918,9 +3961,11 @@ func sameAdvertisedTip(a, b ochainsync.Tip) bool {
 //
 // The advertised tip is untrusted on its own, so it is checked against the
 // delivered evidence that is available: if either peer's retained delivered
-// history holds a different block at the other's frontier slot, they
-// demonstrably served conflicting chains and the copied advertisement buys
-// nothing. The predicate never grants the allowance over a contradiction it can
+// history holds a different block at the other's frontier slot, or the two
+// histories hold different blocks at any slot both retain, they demonstrably
+// served conflicting chains and the copied advertisement buys nothing. A peer
+// that advertises the honest tip while serving a sparser fork is caught by the
+// second check even when neither frontier slot appears in the other history. The predicate never grants the allowance over a contradiction it can
 // see, and never invents one it cannot.
 //
 // The allowance is deliberately narrow, which is what bounds a peer that copies
@@ -3942,7 +3987,8 @@ func sameCanonicalChain(a, b *PeerChainTip) bool {
 		return false
 	}
 	if a.observedHistoryConflictsAt(b.SelectionTip().Point) ||
-		b.observedHistoryConflictsAt(a.SelectionTip().Point) {
+		b.observedHistoryConflictsAt(a.SelectionTip().Point) ||
+		observedHistoriesConflict(a, b) {
 		return false
 	}
 	return true
@@ -4019,6 +4065,41 @@ func (cs *ChainSelector) comparePeerTips(
 	)
 }
 
+// genesisDensityWinLocked reports whether, in Genesis mode, challenger is a
+// different chain with strictly more observed blocks than incumbent in the
+// Genesis window that starts at their fork point. That is a different chain
+// winning on density, so neither the equal-length Praos check nor the head
+// micro-fork pin applies to it.
+//
+// Both densities are counted over the same slot range. Each peer's own latest
+// window is no common ground: a peer trailing on the same chain can be denser
+// in its own, earlier window than the incumbent is in its later one. The fork
+// point is the highest point the two retained delivered histories share, and
+// each count is taken from that history. When there is no shared point, or it
+// is either peer's tip, one chain may extend the other, so there is no fork to
+// compare and no density win.
+func (cs *ChainSelector) genesisDensityWinLocked(
+	incumbentTip *PeerChainTip,
+	challengerTip *PeerChainTip,
+) bool {
+	if cs.mode != SelectionModeGenesis {
+		return false
+	}
+	fork := fragmentIntersection(incumbentTip, challengerTip)
+	if fork == nil ||
+		pointsEqual(*fork, incumbentTip.SelectionTip().Point) ||
+		pointsEqual(*fork, challengerTip.SelectionTip().Point) {
+		return false
+	}
+	endSlot := safeAddUint64(fork.Slot, cs.genesisWindowSlotsLocked())
+	incumbentDensity, ok := incumbentTip.observedBlocksAfter(*fork, endSlot)
+	if !ok {
+		return false
+	}
+	challengerDensity, ok := challengerTip.observedBlocksAfter(*fork, endSlot)
+	return ok && challengerDensity > incumbentDensity
+}
+
 func (cs *ChainSelector) comparePeerTipsPraos(
 	connIdA ouroboros.ConnectionId,
 	peerTipA *PeerChainTip,
@@ -4027,12 +4108,7 @@ func (cs *ChainSelector) comparePeerTipsPraos(
 ) ChainComparisonResult {
 	tipA := peerTipA.SelectionTip()
 	tipB := peerTipB.SelectionTip()
-	comparison := cs.config.Consensus.CompareTips(
-		tipA,
-		tipB,
-		peerTipA.PraosView,
-		peerTipB.PraosView,
-	)
+	comparison := cs.compareConsensusTips(peerTipA, peerTipB)
 	switch comparison {
 	case ChainABetter, ChainBBetter, ChainComparisonUnknown:
 		return comparison
@@ -4045,6 +4121,60 @@ func (cs *ChainSelector) comparePeerTipsPraos(
 		return cs.compareTransportLocked(connIdA, connIdB, false)
 	default:
 		return ChainComparisonUnknown
+	}
+}
+
+func (cs *ChainSelector) compareConsensusTips(
+	a, b *PeerChainTip,
+) ChainComparisonResult {
+	if cs.config.ConsensusRole != nil {
+		if observed, ok := cs.config.ConsensusRole.(interface {
+			CompareObservedTips(
+				sdkchain.Tip,
+				sdkchain.Tip,
+				PraosTiebreakerView,
+				PraosTiebreakerView,
+			) sdkchain.Comparison
+		}); ok {
+			return ChainComparisonResult(observed.CompareObservedTips(
+				toChainTip(a.SelectionTip()),
+				toChainTip(b.SelectionTip()),
+				a.PraosView,
+				b.PraosView,
+			))
+		}
+		return ChainComparisonResult(cs.config.ConsensusRole.Compare(
+			toChainTip(a.SelectionTip()),
+			toChainTip(b.SelectionTip()),
+		))
+	}
+	return cs.config.Consensus.CompareTips(
+		a.SelectionTip(),
+		b.SelectionTip(),
+		a.PraosView,
+		b.PraosView,
+	)
+}
+
+func toChainPoint(point ocommon.Point) sdkchain.Point {
+	return sdkchain.Point{Slot: point.Slot, Hash: bytes.Clone(point.Hash)}
+}
+
+func toCardanoPoint(point sdkchain.Point) ocommon.Point {
+	return ocommon.Point{Slot: point.Slot, Hash: bytes.Clone(point.Hash)}
+}
+
+func toChainTip(tip ochainsync.Tip) sdkchain.Tip {
+	return sdkchain.Tip{
+		Point:       toChainPoint(tip.Point),
+		BlockNumber: tip.BlockNumber,
+	}
+}
+
+func toCardanoTip(tip sdkchain.Tip) ochainsync.Tip {
+	return ochainsync.Tip{
+		Point:       toCardanoPoint(tip.Point),
+		BlockNumber: tip.BlockNumber,
 	}
 }
 
@@ -4319,6 +4449,52 @@ func (cs *ChainSelector) catchingUpLocked(bestKnownBlock *uint64) bool {
 	return best-local > catchUpPinBlockThreshold
 }
 
+// observeLocalProgressLocked brings the stall clock read by
+// localTipStalledLocked up to date for one selection pass. SetLocalTip runs
+// only on the chain-sync recycler's tick, which by default is longer than
+// catchUpPinStallTimeout, so a block applied since its last call would
+// otherwise count as no progress until the next tick. And while no live peer
+// has delivered a header past the applied tip, the node has nothing to apply,
+// so it is not stalled however long the chain has been quiet: without
+// restarting the clock then, the first header after a quiet spell of catchUpPinStallTimeout
+// would release the pin to whichever peer delivered it first, away from an
+// incumbent that delivers the same block moments later. Must be called with
+// cs.mutex held for writing.
+func (cs *ChainSelector) observeLocalProgressLocked() {
+	applied := cs.localTip.BlockNumber
+	if tip, ok := cs.configuredAppliedTip(); ok {
+		applied = tip.BlockNumber
+		if applied > cs.localTipProgressBlock {
+			cs.localTipProgressAt = cs.now()
+		}
+		cs.localTipProgressBlock = applied
+	}
+	// A clock that never started stays unstarted, as localTipStalledLocked
+	// documents for a freshly started node.
+	if cs.localTipProgressAt.IsZero() {
+		return
+	}
+	if !cs.deliveredFrontierPastLocked(applied) {
+		cs.localTipProgressAt = cs.now()
+	}
+}
+
+// deliveredFrontierPastLocked reports whether any live, eligible, non-stale
+// peer has delivered a header past block. It deliberately ignores Genesis
+// corroboration: a challenger leading with headers no other peer has
+// delivered yet is uncorroborated, and it is exactly what a node with a
+// silent incumbent is waiting to apply, so the stall clock must keep running
+// for it. Must be called with cs.mutex held.
+func (cs *ChainSelector) deliveredFrontierPastLocked(block uint64) bool {
+	for connId, pt := range cs.peerTips {
+		if pt.SelectionTip().BlockNumber > block &&
+			cs.peerLiveEligibleNonStaleLocked(connId, pt) {
+			return true
+		}
+	}
+	return false
+}
+
 // localTipStalledLocked reports whether the applied local tip has stopped
 // advancing for at least catchUpPinStallTimeout. This is the progress-aware
 // escape: when true, the pin releases so the node can switch away from a
@@ -4357,8 +4533,11 @@ func (cs *ChainSelector) localTipStalledLocked() bool {
 //     (progress-aware escape — cannot pin to a dead peer forever).
 //   - the challenger is genuinely ahead of the incumbent by more than
 //     catchUpPinHeadMargin blocks (a real longer chain, not a head micro-fork).
+//   - in Genesis mode the challenger is a fork denser than the incumbent in
+//     the Genesis window after their fork point (a different chain, not a
+//     head micro-fork).
 //
-// The last two releases are DISCRETIONARY and are rate-limited by
+// The last three releases are DISCRETIONARY and are rate-limited by
 // SwitchBackCooldown, both per abandoned connection and globally across every
 // discretionary hand-off; the releases above them are mandatory and ungated.
 //
@@ -4442,7 +4621,7 @@ func (cs *ChainSelector) pinIncumbentDuringCatchUpLocked(
 	if cs.localTipStalledLocked() || cs.longerChainEscapeLocked(
 		incumbentTip,
 		challengerTip,
-	) {
+	) || cs.genesisDensityWinLocked(incumbentTip, challengerTip) {
 		if cs.switchBackDebouncedLocked(challengerConn) {
 			cs.config.Logger.Debug(
 				"debouncing switch back to recently abandoned connection",
@@ -4551,6 +4730,7 @@ func (cs *ChainSelector) evaluateBestPeerLocked() (
 	// One frontier serves the whole pass: the mode check, every candidate,
 	// the incumbent re-check and the anti-flap pin.
 	bestKnownBlock := cs.prepareSelectionLocked()
+	cs.observeLocalProgressLocked()
 	// Compute Genesis corroboration status once per evaluation, independent of
 	// which peer (if any) is ultimately selected, so a stalled selection still
 	// reports why the densest fast source was denied.
@@ -4586,12 +4766,8 @@ func (cs *ChainSelector) evaluateBestPeerLocked() (
 			if !ok {
 				return false, nil, nil, corroborationEvent
 			}
-			if cs.config.Consensus.CompareTips(
-				newPeerTip.SelectionTip(),
-				previousPeerTip.SelectionTip(),
-				newPeerTip.PraosView,
-				previousPeerTip.PraosView,
-			) == ChainEqual {
+			if cs.compareConsensusTips(newPeerTip, previousPeerTip) == ChainEqual &&
+				!cs.genesisDensityWinLocked(previousPeerTip, newPeerTip) {
 				// When two peers have delivered the same observed frontier,
 				// or the reference implementation's equal-length Praos
 				// tiebreaker is not armed, keep following the incumbent.
@@ -4864,9 +5040,11 @@ func (cs *ChainSelector) HandlePeerRollbackEvent(evt event.Event) {
 		return
 	}
 
+	pointBlock := cs.localPointBlockNumber(e.Point)
+
 	// Fast path: a tracked peer needs no liveness decision, so the rollback is
 	// applied in place under a single lock acquisition.
-	if cs.applyRollbackToTrackedPeer(e) {
+	if cs.applyRollbackToTrackedPeer(e, pointBlock) {
 		cs.EvaluateAndSwitch()
 		return
 	}
@@ -4906,12 +5084,14 @@ func (cs *ChainSelector) HandlePeerRollbackEvent(evt event.Event) {
 		cs.rollbackEagernessDeliveryLocked(e.ConnectionId, e.Point)
 		if deliveredTip := cs.deliveredPeerTips[e.ConnectionId]; deliveredTip != nil {
 			deliveredTip.ApplyRollback(e.Point, e.Tip)
+			deliveredTip.restoreRollbackBlockNumber(e.Point, pointBlock)
 		}
 		cs.rebuildPendingAdmissionStateLocked()
 		// Re-check under the lock: a concurrent roll forward (or another
 		// rollback) may have created the entry while liveness was evaluated.
 		if peerTip, exists := cs.peerTips[e.ConnectionId]; exists {
 			peerTip.ApplyRollback(e.Point, e.Tip)
+			peerTip.restoreRollbackBlockNumber(e.Point, pointBlock)
 			cs.rebuildPendingAdmissionStateLocked()
 			shouldEvaluate = true
 			return
@@ -4940,10 +5120,36 @@ func (cs *ChainSelector) HandlePeerRollbackEvent(evt event.Event) {
 	}
 }
 
+// localPointBlockNumber resolves point's block number on the node's own chain
+// through LocalPointBlockNumber, returning 0 when it is unknown. Must be called
+// without cs.mutex held.
+func (cs *ChainSelector) localPointBlockNumber(point ocommon.Point) uint64 {
+	if point.Slot == 0 && len(point.Hash) == 0 {
+		return 0
+	}
+	var blockNumber uint64
+	var ok bool
+	if cs.config.LocalChainPointBlockNumber != nil {
+		blockNumber, ok = cs.config.LocalChainPointBlockNumber(
+			toChainPoint(point),
+		)
+	} else if cs.config.LocalPointBlockNumber != nil {
+		blockNumber, ok = cs.config.LocalPointBlockNumber(point)
+	}
+	if !ok {
+		return 0
+	}
+	return blockNumber
+}
+
 // applyRollbackToTrackedPeer applies a rollback to an already-tracked peer and
-// reports whether it did. It takes cs.mutex itself and calls no configured
-// callback while holding it.
-func (cs *ChainSelector) applyRollbackToTrackedPeer(e PeerRollbackEvent) bool {
+// reports whether it did. pointBlock is the rollback point's block number on
+// the node's own chain, or 0 when unknown. It takes cs.mutex itself and calls
+// no configured callback while holding it.
+func (cs *ChainSelector) applyRollbackToTrackedPeer(
+	e PeerRollbackEvent,
+	pointBlock uint64,
+) bool {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
 	peerTip, exists := cs.peerTips[e.ConnectionId]
@@ -4955,9 +5161,11 @@ func (cs *ChainSelector) applyRollbackToTrackedPeer(e PeerRollbackEvent) bool {
 	delete(cs.pendingPeerTipFrontiers, e.ConnectionId)
 	cs.prunePeerTipRejectionReportsLocked()
 	peerTip.ApplyRollback(e.Point, e.Tip)
+	peerTip.restoreRollbackBlockNumber(e.Point, pointBlock)
 	cs.rollbackEagernessDeliveryLocked(e.ConnectionId, e.Point)
 	if deliveredTip := cs.deliveredPeerTips[e.ConnectionId]; deliveredTip != nil {
 		deliveredTip.ApplyRollback(e.Point, e.Tip)
+		deliveredTip.restoreRollbackBlockNumber(e.Point, pointBlock)
 	}
 	cs.rebuildPendingAdmissionStateLocked()
 	cs.computeEagernessLimitLocked(nil, cs.localTip)

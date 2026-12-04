@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package benchci implements CI benchmark regression detection for Dingo's
-// weekly benchmark workflow. It shells out to
+// Package benchci reduces recorded network measurements and implements CI
+// benchmark regression detection for Dingo's weekly workflow. Network resource
+// reduction verifies recording integrity and preserves window uncertainty;
+// it does not establish full experiment-catalogue acceptance. Regression
+// detection shells out to
 // golang.org/x/perf/cmd/benchstat to compare two `go test -bench`-format
 // result files, restricts the comparison to a curated set of benchmark
 // names, and flags a benchmark as regressed only when both:

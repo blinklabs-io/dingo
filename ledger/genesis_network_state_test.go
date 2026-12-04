@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -58,6 +59,7 @@ func TestCreateGenesisBlockPropagatesReadFailure(t *testing.T) {
 		Database: db, CardanoNodeConfig: nodeCfg,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}}
+	attachTestLiveSet(t, ls)
 	ls.currentTip.Point.Slot = 42
 	base := db.Blob()
 	failure := errors.New("genesis read failed")
@@ -65,11 +67,11 @@ func TestCreateGenesisBlockPropagatesReadFailure(t *testing.T) {
 	err = ls.createGenesisBlock(t.Context())
 	db.SetBlobStore(base)
 	require.ErrorIs(t, err, failure)
-	state, err := db.Metadata().GetNetworkState(nil)
+	state, err := seedDB(t, db).GetNetworkState(nil)
 	require.NoError(t, err)
 	require.Nil(t, state)
 	require.NoError(t, ls.createGenesisBlock(t.Context()))
-	state, err = db.Metadata().GetNetworkState(nil)
+	state, err = seedDB(t, db).GetNetworkState(nil)
 	require.NoError(t, err)
 	require.NotNil(t, state)
 }
@@ -96,7 +98,7 @@ func TestCreateGenesisBlockRejectsDifferentSyntheticGenesis(t *testing.T) {
 				t.Fatal("startup accepted a different stored synthetic genesis")
 			}
 			require.ErrorContains(t, err, "stored synthetic genesis does not match")
-			state, err := db.Metadata().GetNetworkState(nil)
+			state, err := seedDB(t, db).GetNetworkState(nil)
 			require.NoError(t, err)
 			require.Nil(t, state)
 		})
@@ -129,9 +131,10 @@ func TestCreateGenesisBlockInitializesMusashiNetworkState(t *testing.T) {
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 
-	state, err := db.Metadata().GetNetworkState(nil)
+	state, err := seedDB(t, db).GetNetworkState(nil)
 	require.NoError(t, err)
 	require.NotNil(t, state)
 	require.Equal(t, uint64(0), state.Slot)
@@ -173,7 +176,7 @@ func TestCreateGenesisBlockStoresExactlyOneUtxoPerGenesisOutput(t *testing.T) {
 		append([]lcommon.Utxo{}, byronUtxos...),
 		shelleyUtxos...,
 	)
-	require.NoError(t, rejectDuplicateGenesisUtxos(genesisUtxos))
+	require.NoError(t, epochengine.RejectDuplicateGenesisUtxos(genesisUtxos))
 
 	ls := &LedgerState{
 		db: db,
@@ -185,16 +188,17 @@ func TestCreateGenesisBlockStoresExactlyOneUtxoPerGenesisOutput(t *testing.T) {
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 
 	for i := range genesisUtxos {
 		txId := genesisUtxos[i].Id.Id()
 		idx := genesisUtxos[i].Id.Index()
-		exists, err := db.UtxoExists(context.Background(), txId[:], idx, nil)
+		model, err := ls.UtxoByRef(txId[:], idx)
 		require.NoError(t, err)
-		require.True(
+		require.NotNil(
 			t,
-			exists,
+			model,
 			"genesis output %x#%d must be stored exactly once",
 			txId,
 			idx,
@@ -205,8 +209,6 @@ func TestCreateGenesisBlockStoresExactlyOneUtxoPerGenesisOutput(t *testing.T) {
 		// not another output's -- existence alone would not catch an
 		// offset collapsed onto the wrong reference.
 		wantCbor, err := cbor.Encode(genesisUtxos[i].Output)
-		require.NoError(t, err)
-		model, err := db.UtxoByRef(context.Background(), txId[:], idx, nil)
 		require.NoError(t, err)
 		require.Equal(
 			t,
@@ -275,17 +277,18 @@ func TestCreateGenesisBlockRejectsAvvmNonAvvmCollisionBeforeWriting(t *testing.T
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	err = ls.createGenesisBlock(context.Background())
 	require.ErrorContains(t, err, "duplicate Byron genesis UTxO reference")
 
-	state, stateErr := db.Metadata().GetNetworkState(nil)
+	state, stateErr := seedDB(t, db).GetNetworkState(nil)
 	require.NoError(t, stateErr)
 	require.Nil(
 		t,
 		state,
 		"genesis network state must not be written when validation fails",
 	)
-	pots, potsErr := db.Metadata().GetRewardAdaPots(0, nil)
+	pots, potsErr := seedDB(t, db).GetRewardAdaPots(0, nil)
 	require.NoError(t, potsErr)
 	require.Nil(
 		t,
@@ -348,6 +351,7 @@ func TestCreateGenesisBlockPersistsMusashiExtraConfigStaking(t *testing.T) {
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 	expectedDeposit := uint64(
 		nodeCfg.ShelleyGenesis().ProtocolParameters.KeyDeposit,
@@ -361,7 +365,7 @@ func TestCreateGenesisBlockPersistsMusashiExtraConfigStaking(t *testing.T) {
 	require.NotNil(t, deposit)
 	require.Equal(t, expectedDeposit, *deposit)
 
-	pool, err := db.GetPool(
+	pool, err := seedDB(t, db).GetPool(
 		context.Background(),
 		lcommon.PoolKeyHash(poolKeyHash),
 		false,
@@ -369,9 +373,11 @@ func TestCreateGenesisBlockPersistsMusashiExtraConfigStaking(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotNil(t, pool)
-	_, delegatorCount, err := db.Metadata().GetStakeByPool(poolKeyHash, nil)
+	_, delegatorCounts, err := seedDB(t, db).GetStakeByPools(
+		context.Background(), [][]byte{poolKeyHash}, nil,
+	)
 	require.NoError(t, err)
-	require.Equal(t, uint64(1), delegatorCount)
+	require.Equal(t, uint64(1), delegatorCounts[string(poolKeyHash)])
 }
 
 func TestGenesisStakeDelegationsRejectsConflictingPools(t *testing.T) {
@@ -426,10 +432,11 @@ func TestCreateGenesisBlockBackfillsMissingNetworkState(t *testing.T) {
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	ls.currentTip.Point.Slot = 42
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 
-	state, err := db.Metadata().GetNetworkState(nil)
+	state, err := seedDB(t, db).GetNetworkState(nil)
 	require.NoError(t, err)
 	require.NotNil(t, state)
 	require.Equal(t, uint64(0), state.Slot)
@@ -461,15 +468,15 @@ func TestRejectDuplicateGenesisUtxosDetectsOverlap(t *testing.T) {
 			Output: &shelley.ShelleyTransactionOutput{OutputAmount: 2_000_000},
 		},
 	}
-	err := rejectDuplicateGenesisUtxos(utxos)
+	err := epochengine.RejectDuplicateGenesisUtxos(utxos)
 	require.ErrorContains(t, err, "duplicate genesis UTxO reference")
 
-	_, err = genesisReserveBalance(100_000_000, utxos)
+	_, err = epochengine.GenesisReserveBalance(100_000_000, utxos)
 	require.NoError(
 		t,
 		err,
-		"genesisReserveBalance alone does not see the duplicate; "+
-			"callers must run rejectDuplicateGenesisUtxos first",
+		"GenesisReserveBalance alone does not see the duplicate; "+
+			"callers must run RejectDuplicateGenesisUtxos first",
 	)
 
 	// A duplicate reference is rejected even when both entries carry the
@@ -487,7 +494,7 @@ func TestRejectDuplicateGenesisUtxosDetectsOverlap(t *testing.T) {
 	}
 	require.ErrorContains(
 		t,
-		rejectDuplicateGenesisUtxos(equalValueUtxos),
+		epochengine.RejectDuplicateGenesisUtxos(equalValueUtxos),
 		"duplicate genesis UTxO reference",
 	)
 }
@@ -506,13 +513,13 @@ func TestRejectDuplicateGenesisUtxosAllowsDistinctRefs(t *testing.T) {
 		{Id: shelley.MustNewShelleyTransactionInput(hashA, 1)},
 		{Id: shelley.MustNewShelleyTransactionInput(hashB, 0)},
 	}
-	require.NoError(t, rejectDuplicateGenesisUtxos(utxos))
+	require.NoError(t, epochengine.RejectDuplicateGenesisUtxos(utxos))
 }
 
 func TestGenesisReserveBalanceRejectsInvalidInputs(t *testing.T) {
 	t.Parallel()
 
-	_, err := genesisReserveBalance(1, []lcommon.Utxo{{}})
+	_, err := epochengine.GenesisReserveBalance(1, []lcommon.Utxo{{}})
 	require.ErrorContains(t, err, "has no output")
 
 	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
@@ -524,7 +531,7 @@ func TestGenesisReserveBalanceRejectsInvalidInputs(t *testing.T) {
 	utxos, err := nodeCfg.ShelleyGenesis().GenesisUtxos()
 	require.NoError(t, err)
 	require.NotEmpty(t, utxos)
-	_, err = genesisReserveBalance(0, utxos)
+	_, err = epochengine.GenesisReserveBalance(0, utxos)
 	require.ErrorContains(t, err, "exceeds max lovelace supply")
 }
 
@@ -560,9 +567,10 @@ func TestCreateGenesisBlockSeedsEpochZeroRewardAdaPots(t *testing.T) {
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 
-	pots, err := db.Metadata().GetRewardAdaPots(0, nil)
+	pots, err := seedDB(t, db).GetRewardAdaPots(0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, pots)
 	require.Equal(t, uint64(0), pots.Epoch)
@@ -615,10 +623,11 @@ func TestCreateGenesisBlockBackfillsMissingEpochZeroRewardAdaPots(
 			),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	ls.currentTip.Point.Slot = 42
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 
-	pots, err := db.Metadata().GetRewardAdaPots(0, nil)
+	pots, err := seedDB(t, db).GetRewardAdaPots(0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, pots)
 	require.Equal(t, uint64(0), uint64(pots.Treasury))
@@ -660,6 +669,7 @@ func TestCreateGenesisBlockStoresCanonicalRelayAddress(t *testing.T) {
 			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		},
 	}
+	attachTestLiveSet(t, ls)
 	require.NoError(t, ls.createGenesisBlock(t.Context()))
 
 	var poolKeyHash []byte
@@ -667,7 +677,7 @@ func TestCreateGenesisBlockStoresCanonicalRelayAddress(t *testing.T) {
 		poolKeyHash, err = hex.DecodeString(id)
 		require.NoError(t, err)
 	}
-	pool, err := db.GetPool(t.Context(), lcommon.PoolKeyHash(poolKeyHash), false, nil)
+	pool, err := seedDB(t, db).GetPool(t.Context(), lcommon.PoolKeyHash(poolKeyHash), false, nil)
 	require.NoError(t, err)
 	require.Len(t, pool.Registration, 1)
 	require.Len(t, pool.Registration[0].Relays, 1)

@@ -17,42 +17,90 @@ package blockfrost
 import (
 	"context"
 	"encoding/hex"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
-// writeInvalidIdentifier answers a malformed path identifier.
-func writeInvalidIdentifier(w http.ResponseWriter, what string) {
-	writeError(w, http.StatusBadRequest, "Bad Request", "Invalid "+what+".")
+// writeBadRequest answers a malformed request with Blockfrost's message for
+// that input.
+func writeBadRequest(w http.ResponseWriter, message string) {
+	writeError(w, http.StatusBadRequest, "Bad Request", message)
 }
 
 // govActionRefFromParts parses the transaction hash and certificate index
-// path form of a governance action reference.
-func govActionRefFromParts(txHash, index string) (GovActionRef, bool) {
+// path form of a governance action reference. Blockfrost's schema rejects
+// only a non-integer cert_index, with the message returned here; any other
+// hash or index names no proposal, which found reports as false.
+func govActionRefFromParts(
+	txHash, index string,
+) (ref GovActionRef, found bool, message string) {
+	if _, err := strconv.ParseInt(index, 10, 64); err != nil {
+		return GovActionRef{}, false, "params/cert_index must be integer"
+	}
 	hash, err := hex.DecodeString(txHash)
 	if err != nil || len(hash) != 32 {
-		return GovActionRef{}, false
+		return GovActionRef{}, false, ""
 	}
 	parsed, err := strconv.ParseUint(index, 10, 32)
 	if err != nil {
-		return GovActionRef{}, false
+		return GovActionRef{}, false, ""
 	}
-	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, true
+	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, true, ""
 }
 
-// govActionRefFromID parses a CIP-129 governance action identifier.
+// writeProposalNotFound answers for a proposal that does not exist as
+// Blockfrost does: its vote and withdrawal lists are empty, and the proposal
+// and its other parts are not found.
+func (b *Blockfrost) writeProposalNotFound(
+	w http.ResponseWriter,
+	r *http.Request,
+	part string,
+) {
+	switch part {
+	case "votes", "withdrawals":
+		params, ok := parsePaginationOrWriteError(w, r)
+		if !ok {
+			return
+		}
+		SetPaginationHeaders(w, 0, params)
+		writeJSON(w, http.StatusOK, []struct{}{})
+	default:
+		writeError(
+			w,
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
+		)
+	}
+}
+
+// govActionRefFromID parses a CIP-129 governance action identifier as
+// Blockfrost's validateGovActionId does: the bytes after the 32-byte
+// transaction hash are the certificate index, big-endian, so the minimal
+// encoding of index 0 omits them.
 func govActionRefFromID(id string) (GovActionRef, bool) {
-	var parsed lcommon.GovActionId
-	if err := parsed.UnmarshalText([]byte(id)); err != nil {
+	hrp, data, err := bech32.DecodeNoLimit(id)
+	if err != nil || hrp != "gov_action" {
 		return GovActionRef{}, false
 	}
+	payload, err := bech32.ConvertBits(data, 5, 8, false)
+	if err != nil || len(payload) < 32 {
+		return GovActionRef{}, false
+	}
+	var index uint64
+	for _, b := range payload[32:] {
+		index = index<<8 | uint64(b)
+		if index > math.MaxUint32 {
+			return GovActionRef{}, false
+		}
+	}
 	return GovActionRef{
-		TxHash: append([]byte(nil), parsed.TransactionId[:]...),
-		Index:  parsed.GovActionIdx,
+		TxHash: append([]byte(nil), payload[:32]...),
+		Index:  uint32(index),
 	}, true
 }
 
@@ -71,7 +119,7 @@ func (b *Blockfrost) handleProposalByID(
 ) {
 	ref, ok := govActionRefFromID(r.PathValue("first"))
 	if !ok {
-		writeInvalidIdentifier(w, "governance action id")
+		writeBadRequest(w, "Invalid or malformed gov action id.")
 		return
 	}
 	b.serveProposalPart(w, r, ref, "")
@@ -90,15 +138,19 @@ func (b *Blockfrost) handleProposalTwoSegments(
 	if proposalSubresources[second] {
 		ref, ok := govActionRefFromID(first)
 		if !ok {
-			writeInvalidIdentifier(w, "governance action id")
+			writeBadRequest(w, "Invalid or malformed gov action id.")
 			return
 		}
 		b.serveProposalPart(w, r, ref, second)
 		return
 	}
-	ref, ok := govActionRefFromParts(first, second)
-	if !ok {
-		writeInvalidIdentifier(w, "transaction hash or certificate index")
+	ref, found, message := govActionRefFromParts(first, second)
+	if message != "" {
+		writeBadRequest(w, message)
+		return
+	}
+	if !found {
+		b.writeProposalNotFound(w, r, "")
 		return
 	}
 	b.serveProposalPart(w, r, ref, "")
@@ -115,12 +167,16 @@ func (b *Blockfrost) handleProposalThreeSegments(
 		b.handleNotFound(w, r)
 		return
 	}
-	ref, ok := govActionRefFromParts(
+	ref, found, message := govActionRefFromParts(
 		r.PathValue("first"),
 		r.PathValue("second"),
 	)
-	if !ok {
-		writeInvalidIdentifier(w, "transaction hash or certificate index")
+	if message != "" {
+		writeBadRequest(w, message)
+		return
+	}
+	if !found {
+		b.writeProposalNotFound(w, r, part)
 		return
 	}
 	b.serveProposalPart(w, r, ref, part)
@@ -223,7 +279,7 @@ func drepOrWriteError(
 ) (DRepCredential, bool) {
 	credential, err := parseDRepIdentifier(r.PathValue("drep_id"))
 	if err != nil {
-		writeInvalidIdentifier(w, "DRep identifier")
+		writeBadRequest(w, "Invalid or malformed drep id.")
 		return DRepCredential{}, false
 	}
 	return credential, true
@@ -444,7 +500,7 @@ func (b *Blockfrost) handleCommitteeMemberVotes(
 ) {
 	credential, cold, ok := parseCommitteeCredential(r.PathValue("cc_id"))
 	if !ok {
-		writeInvalidIdentifier(w, "committee credential")
+		writeBadRequest(w, "Invalid or malformed cc credential id.")
 		return
 	}
 	servePage(

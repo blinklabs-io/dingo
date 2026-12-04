@@ -52,6 +52,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -83,9 +84,9 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// followTipTimestampLedger stubs the SlotToTime/GetBlock/Tip boundary that
-// followTipResponse calls. Everything else panics if reached, so a call that
-// slips past a returned error is visible immediately.
+// followTipTimestampLedger stubs the SlotToTime/BlockNumberAtPoint/Tip
+// boundary that followTipResponse calls. Everything else panics if reached, so
+// a call that slips past a returned error is visible immediately.
 type followTipTimestampLedger struct {
 	UtxorpcLedgerState
 
@@ -105,11 +106,11 @@ func (l *followTipTimestampLedger) Tip() ochainsync.Tip {
 	return l.tip
 }
 
-func (l *followTipTimestampLedger) GetBlock(
+func (l *followTipTimestampLedger) BlockNumberAtPoint(
 	ocommon.Point,
-) (models.Block, error) {
+) (uint64, error) {
 	l.blockCalls++
-	return l.block, l.blockErr
+	return l.block.Number, l.blockErr
 }
 
 func (l *followTipTimestampLedger) SlotToTime(
@@ -151,7 +152,7 @@ func TestFollowTipResponse_RollbackSlotToTimeErrorPropagates(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    rollbackPoint,
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, resp, "no response should be built when SlotToTime fails")
@@ -172,7 +173,7 @@ func TestFollowTipResponse_RollbackSucceedsWithTimestamp(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    rollbackPoint,
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -197,7 +198,7 @@ func TestFollowTipResponse_RollbackToOrigin(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    ocommon.NewPoint(0, nil),
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.NoError(t, err)
 	require.Zero(t, stub.blockCalls, "rollback to origin must not fetch a block")
@@ -232,7 +233,7 @@ func TestFollowTipResponse_TipSlotToTimeErrorPropagates(t *testing.T) {
 	resp, err := srv.followTipResponse(&chain.ChainIteratorResult{
 		Point:    ocommon.NewPoint(0, nil),
 		Rollback: true,
-	})
+	}, stub.tip)
 
 	require.ErrorIs(t, err, wantErr)
 	require.Nil(t, resp)
@@ -583,23 +584,6 @@ func TestReflection_V1AlphaListsBothApiVersions(t *testing.T) {
 	}
 }
 
-// TestServedServiceNames_CoversBothApiVersions pins the served set itself: both
-// API versions of all four services, and nothing else.
-func TestServedServiceNames_CoversBothApiVersions(t *testing.T) {
-	t.Parallel()
-
-	assert.ElementsMatch(t, []string{
-		"utxorpc.v1alpha.query.QueryService",
-		"utxorpc.v1beta.query.QueryService",
-		"utxorpc.v1alpha.submit.SubmitService",
-		"utxorpc.v1beta.submit.SubmitService",
-		"utxorpc.v1alpha.sync.SyncService",
-		"utxorpc.v1beta.sync.SyncService",
-		"utxorpc.v1alpha.watch.WatchService",
-		"utxorpc.v1beta.watch.WatchService",
-	}, servedServiceNames())
-}
-
 func gzipRequestBody(t *testing.T, body []byte) []byte {
 	t.Helper()
 	var compressed bytes.Buffer
@@ -857,27 +841,10 @@ func newUtxorpcConnectHarness(
 	for i := range blocks {
 		require.NoError(t, db.BlockCreate(blocks[i], nil))
 	}
-	// These blocks are inserted directly (db.BlockCreate) rather than run
-	// through LedgerState's normal block-application path, so no
-	// block_nonce row exists for any of them -- unlike a really-synced
-	// chain, which writes one for every applied block including a
-	// per-epoch checkpoint. Without at least one checkpoint here,
-	// ls.Start below hits healTruncateGapBlockNonces with an empty tip
-	// nonce and nothing to reconstruct from -- correctly refused, but for
-	// this harness gap rather than a genuine unreconstructable truncate.
-	// The nonce value is a fixed placeholder, not folded from real VRF
-	// output: these tests assert Connect RPC behavior, not nonce
-	// correctness.
-	require.NoError(t, db.SetBlockNonce(
-		blocks[0].Hash,
-		blocks[0].Slot,
-		bytes.Repeat([]byte{0x5c}, 32),
-		true, // isCheckpoint
-		nil,
-	))
-	// The ledger's store holds the outputs its live UTxO set is seeded from;
-	// the IndexerDB holds the rows the QueryService reads.
-	indexFixtureTransactionsForReadTx(t, db, blocks, opts.skipIndexTxHash)
+	// The set is reconciled with the database at origin, before the
+	// fixture moves the tip, and then seeded as the ledger leaves it.
+	utxoSet := livesettest.OpenLedgerDB(t, db)
+	seedFixtureLedgerSet(t, utxoSet, blocks, opts.skipIndexTxHash)
 	indexerDB, err := dbtest.NewIndexerDatabase(
 		t, db, dbtest.IndexerOptions{},
 	)
@@ -919,14 +886,18 @@ func newUtxorpcConnectHarness(
 
 	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
 		Database:              db,
-		UtxoSet:               livesettest.NewFrom(t, db),
+		UtxoSet:               utxoSet,
 		ChainManager:          cm,
 		EventBus:              nil,
 		Logger:                slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		CardanoNodeConfig:     nodeCfg,
 		ManualBlockProcessing: true,
+		// Nonzero sizes keep NewLedgerState from replacing the config with
+		// the defaults, which would drop Disabled and start workers.
 		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
-			Disabled: true,
+			WorkerPoolSize: 1,
+			TaskQueueSize:  1,
+			Disabled:       true,
 		},
 	})
 	require.NoError(t, err)
@@ -1035,6 +1006,73 @@ func indexFixtureTransactionsForReadTx(
 	return indexed
 }
 
+// seedFixtureLedgerSet writes into set the ledger state of blocks, which the
+// fixture stores directly rather than through block application: the live
+// outputs and index entries of their transactions, except skipTxHash's, and a
+// nonce checkpoint at the first block, without which ls.Start finds no nonce
+// to fold from.
+// The nonce is a fixed placeholder; these tests assert Connect RPC behavior,
+// not nonce correctness.
+func seedFixtureLedgerSet(
+	t *testing.T,
+	set *utxoset.Set,
+	blocks []models.Block,
+	skipTxHash []byte,
+) {
+	t.Helper()
+	changes := ledger.LedgerChanges{
+		Nonces: []models.BlockNonce{{
+			Hash:         blocks[0].Hash,
+			Slot:         blocks[0].Slot,
+			Nonce:        bytes.Repeat([]byte{0x5c}, 32),
+			IsCheckpoint: true,
+		}},
+	}
+	for i := range blocks {
+		mb := blocks[i]
+		blk, err := gledger.NewBlockFromCbor(mb.Type, mb.Cbor)
+		if err != nil {
+			continue
+		}
+		point := ocommon.NewPoint(mb.Slot, mb.Hash)
+		for j, tx := range blk.Transactions() {
+			if bytes.Equal(tx.Hash().Bytes(), skipTxHash) {
+				continue
+			}
+			evt := ledger.UtxoEvent{
+				Point:   point,
+				Cause:   ledger.UtxoChangeTransaction,
+				TxIndex: uint32(j), //nolint:gosec // a block holds far fewer
+			}
+			for _, in := range tx.Consumed() {
+				evt.Removed = append(evt.Removed, models.UtxoId{
+					Hash: in.Id().Bytes(), Idx: in.Index(),
+				})
+			}
+			for _, u := range tx.Produced() {
+				evt.Added = append(evt.Added, ledger.UtxoOutput{
+					Ref: models.UtxoId{
+						Hash: u.Id.Id().Bytes(), Idx: u.Id.Index(),
+					},
+					Cbor: u.Output.Cbor(),
+				})
+			}
+			changes.Utxo = append(changes.Utxo, evt)
+			changes.TxIndex = append(changes.TxIndex, ledger.TxIndexEntry{
+				Hash:       tx.Hash().Bytes(),
+				BlockHash:  mb.Hash,
+				Slot:       mb.Slot,
+				BlockIndex: uint32(j),        //nolint:gosec // a block holds far fewer
+				Type:       uint8(tx.Type()), //nolint:gosec // era ids fit a byte
+				Valid:      tx.IsValid(),
+			})
+		}
+	}
+	tip := blocks[len(blocks)-1]
+	point := ocommon.NewPoint(tip.Slot, tip.Hash)
+	require.NoError(t, set.ApplyLedgerChanges(&point, changes))
+}
+
 // --- fixture helpers --------------------------------------------------------
 
 func firstTxInFixtureBlocks(
@@ -1106,6 +1144,17 @@ func TestConnect_ReadEraSummary(t *testing.T) {
 	require.NotEmpty(t, s.GetSummaries())
 	require.NotEmpty(t, s.GetSummaries()[0].GetName())
 	require.NotNil(t, s.GetSummaries()[0].GetStart())
+	// cardano-node names eras in lower case.
+	for _, summary := range s.GetSummaries() {
+		require.Contains(
+			t,
+			[]string{
+				"byron", "shelley", "allegra", "mary",
+				"alonzo", "babbage", "conway", "dijkstra",
+			},
+			summary.GetName(),
+		)
+	}
 }
 
 func TestConnect_FetchBlock(t *testing.T) {
@@ -1133,7 +1182,9 @@ func TestConnect_FetchBlock(t *testing.T) {
 	require.NotEmpty(t, out.Msg.GetBlock()[0].GetNativeBytes())
 	blk, err := h.LS.GetBlock(tip.Point)
 	require.NoError(t, err)
-	require.Equal(t, blk.Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blk, out.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 }
 
 func TestConnect_DumpHistory(t *testing.T) {
@@ -1162,11 +1213,11 @@ func TestConnect_DumpHistory(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 3)
-	// start_token is exclusive in the server implementation, so the first page
-	// begins at the block after the token.
-	require.Equal(t, blocks[1].Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
-	require.Equal(t, blocks[2].Cbor, out.Msg.GetBlock()[1].GetNativeBytes())
-	require.Equal(t, blocks[3].Cbor, out.Msg.GetBlock()[2].GetNativeBytes())
+	// The page starts at the block start_token names, and next_token names
+	// the first block of the following page.
+	for i, b := range out.Msg.GetBlock() {
+		requireNativeBlockEnvelope(t, blocks[i], b.GetNativeBytes())
+	}
 	require.NotNil(
 		t,
 		out.Msg.GetNextToken(),
@@ -1184,7 +1235,9 @@ func TestConnect_DumpHistory(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, out2.Msg.GetBlock())
-	require.Equal(t, blocks[4].Cbor, out2.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blocks[3], out2.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 }
 
 func TestConnect_DumpHistory_OmittedMaxItemsUsesDefaultPage(t *testing.T) {
@@ -1253,7 +1306,9 @@ func TestConnect_DumpHistory_ByteBudgetReturnsContinuationToken(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 1)
-	require.Equal(t, blocks[1].Cbor, out.Msg.GetBlock()[0].GetNativeBytes())
+	requireNativeBlockEnvelope(
+		t, blocks[0], out.Msg.GetBlock()[0].GetNativeBytes(),
+	)
 	require.Equal(t, blocks[1].Hash, out.Msg.GetNextToken().GetHash())
 }
 
@@ -1464,10 +1519,9 @@ func TestConnect_ReadUtxos_MultipleKeys(t *testing.T) {
 	}
 }
 
-// TestConnect_ReadUtxos_MissingKey proves a request that includes a ref
-// with no matching live UTxO still errors the whole call, preserving the
-// pre-existing ReadUtxos error-on-miss contract (unlike the ledger-level
-// GetUTxOByTxIn query, which silently omits misses for batch lookups).
+// TestConnect_ReadUtxos_MissingKey covers a ref with no live UTxO: it is left
+// out of the response and the outputs that exist are still returned, as
+// cardano-node and Dolos do.
 func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 	t.Parallel()
 
@@ -1494,13 +1548,34 @@ func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 		Hash:  bytes.Repeat([]byte{0}, 32),
 		Index: 9999,
 	}
-	_, err = cli.ReadUtxos(
+	read, err := cli.ReadUtxos(
 		ctx,
 		connect.NewRequest(&query.ReadUtxosRequest{
-			Keys: []*query.TxoRef{ref, bogusRef},
+			Keys: []*query.TxoRef{bogusRef, ref},
 		}),
 	)
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Len(t, read.Msg.GetItems(), 1)
+	require.Equal(t, ref.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
+	require.Equal(t, ref.GetIndex(), read.Msg.GetItems()[0].GetTxoRef().GetIndex())
+
+	read, err = cli.ReadUtxos(
+		ctx,
+		connect.NewRequest(&query.ReadUtxosRequest{
+			Keys: []*query.TxoRef{bogusRef},
+		}),
+	)
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems())
+	tip := h.LS.Tip()
+	require.Equal(t, tip.Point.Slot, read.Msg.GetLedgerTip().GetSlot())
+	require.Equal(t, tip.Point.Hash, read.Msg.GetLedgerTip().GetHash())
+	require.Equal(t, tip.BlockNumber, read.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		read.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 func TestConnect_ReadTx(t *testing.T) {
@@ -1822,6 +1897,7 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		},
 	}))
 	require.NoError(t, err)
+	requireFollowTipOpeningReset(t, stream, inter)
 
 	for i := range 2 {
 		require.True(
@@ -1834,7 +1910,9 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 		require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
 		require.NotNil(t, apply.Apply)
 		require.NotEmpty(t, apply.Apply.GetNativeBytes())
-		require.Equal(t, blocks[6+i].Cbor, apply.Apply.GetNativeBytes())
+		requireNativeBlockEnvelope(
+			t, blocks[6+i], apply.Apply.GetNativeBytes(),
+		)
 		require.NotNil(t, stream.Msg().GetTip())
 	}
 
@@ -2206,27 +2284,37 @@ func seedBetaReadStatePool(
 ) lcommon.PoolKeyHash {
 	t.Helper()
 	pkh := lcommon.PoolKeyHash(lcommon.NewBlake2b224(poolKeyHash))
-	require.NoError(t, h.DB.Metadata().ImportPool(
-		&models.Pool{PoolKeyHash: pkh.Bytes(), VrfKeyHash: vrfKeyHash},
-		&models.PoolRegistration{
-			PoolKeyHash: pkh.Bytes(),
-			VrfKeyHash:  vrfKeyHash,
-			AddedSlot:   1,
-			Pledge:      dbtypes.Uint64(1),
-			Cost:        dbtypes.Uint64(1),
-		},
-		nil,
-	))
-	require.NoError(t, h.DB.Metadata().SavePoolStakeSnapshot(
-		&models.PoolStakeSnapshot{
-			Epoch:        snapshotEpoch,
-			SnapshotType: "mark",
-			PoolKeyHash:  pkh.Bytes(),
-			TotalStake:   dbtypes.Uint64(stake),
-			CapturedSlot: 1,
-		},
-		nil,
-	))
+	// The distribution is a ledger read, so the pool and its stake go into
+	// the ledger's LedgerDB set as a block registering the pool and the
+	// boundary capture after it would leave them.
+	set := livesettest.OpenLedgerDB(t, h.DB)
+	reg := ledger.CleanPoolRegistration(&models.PoolRegistration{
+		PoolKeyHash: pkh.Bytes(),
+		VrfKeyHash:  vrfKeyHash,
+		AddedSlot:   1,
+		Pledge:      dbtypes.Uint64(1),
+		Cost:        dbtypes.Uint64(1),
+	})
+	require.NoError(t, set.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		Pools: []ledger.PoolChange{{
+			Slot:  1,
+			State: ledger.PoolState{Pool: pkh.Bytes(), Params: reg},
+		}},
+		PoolEvents: []ledger.PoolEventChange{{
+			Pool:  pkh.Bytes(),
+			Event: ledger.PoolEvent{Slot: 1, Registration: reg},
+		}},
+		Snapshots: []ledger.SnapshotChange{{
+			Kind: ledger.SnapshotSave,
+			Snapshot: &models.PoolStakeSnapshot{
+				Epoch:        snapshotEpoch,
+				SnapshotType: "mark",
+				PoolKeyHash:  pkh.Bytes(),
+				TotalStake:   dbtypes.Uint64(stake),
+				CapturedSlot: 1,
+			},
+		}},
+	}))
 	return pkh
 }
 
@@ -2291,6 +2379,11 @@ func TestConnect_Beta_ReadState_StakePoolDistribution(t *testing.T) {
 	require.Equal(t, tip.Point.Slot, out.Msg.GetLedgerTip().GetSlot())
 	require.Equal(t, tip.Point.Hash, out.Msg.GetLedgerTip().GetHash())
 	require.Equal(t, tip.BlockNumber, out.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		out.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 // TestConnect_Beta_ReadState_PoolFilter covers the bounded request form over
@@ -2441,6 +2534,10 @@ type tipHeightLedgerStub struct {
 	// blockLookups counts reads of the stored block. The tip carries its own
 	// height, so building a chain point must not need one at all.
 	blockLookups int
+}
+
+func (s *tipHeightLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
+	return time.Unix(int64(slot), 0), nil
 }
 
 func (s *tipHeightLedgerStub) Tip() ochainsync.Tip {

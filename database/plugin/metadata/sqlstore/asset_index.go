@@ -42,8 +42,10 @@ func nonNilName(name []byte) []byte {
 // ListMintedAssets implements metadata.MetadataStore. Assets are ordered by
 // the position of their first recorded event (slot, then transaction index),
 // with assets first minted by one transaction in policy ID then asset name
-// order. Row ids are not used: rows written before canonical ordering hold
-// one transaction's assets in arbitrary insertion order.
+// order. The pair is compared column by column, never folded into one
+// integer, which overflows BIGINT once slots pass 2^31. The order is the
+// column order of idx_minted_asset_first and idx_minted_asset_policy_first,
+// so a page reads only its own index entries.
 func (s *Store) ListMintedAssets(
 	policyID []byte,
 	limit int,
@@ -55,25 +57,19 @@ func (s *Store) ListMintedAssets(
 	if err != nil {
 		return nil, err
 	}
-	query := `SELECT policy_id, name FROM (` +
-		`SELECT policy_id, name, MIN(slot) AS first_slot ` +
-		`FROM asset_mint_burn`
+	query := `SELECT policy_id, name FROM minted_asset`
 	args := []any{}
+	// Under an equality on policy_id the order terms reduce to the policy's
+	// own index order, so the policy is left out of ORDER BY there.
+	dir := orderDirection(descending)
+	order := ` ORDER BY first_slot ` + dir + `, first_tx_index ` + dir
 	if policyID != nil {
 		query += ` WHERE policy_id = ?`
 		args = append(args, policyID)
+	} else {
+		order += `, policy_id ` + dir
 	}
-	// The first event is the (slot, tx_index) pair minimum, so the
-	// transaction index is the smallest one within the first slot. Folding
-	// the pair into one integer overflows BIGINT once slots pass 2^31.
-	dir := orderDirection(descending)
-	query += ` GROUP BY policy_id, name) AS first_mint ` +
-		`ORDER BY first_slot ` + dir + `, (` +
-		`SELECT MIN(mint_event.tx_index) FROM asset_mint_burn AS mint_event ` +
-		`WHERE mint_event.policy_id = first_mint.policy_id ` +
-		`AND mint_event.name = first_mint.name ` +
-		`AND mint_event.slot = first_mint.first_slot) ` + dir +
-		`, policy_id ` + dir + `, name ` + dir
+	query += order + `, name ` + dir
 	query, args = addLimitOffset(query, args, limit, offset)
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
 	if err != nil {
@@ -103,13 +99,12 @@ func (s *Store) CountMintedAssets(
 	if err != nil {
 		return 0, err
 	}
-	query := `SELECT COUNT(*) FROM (SELECT 1 FROM asset_mint_burn`
+	query := `SELECT COUNT(*) FROM minted_asset`
 	args := []any{}
 	if policyID != nil {
 		query += ` WHERE policy_id = ?`
 		args = append(args, policyID)
 	}
-	query += ` GROUP BY policy_id, name) AS minted`
 	var count int
 	if err := db.QueryRowContext(
 		ctx, s.dialect.Rebind(query), args...,
@@ -224,8 +219,8 @@ func (s *Store) CountAssetMintBurnHistory(
 // predicate applied by the caller. Each branch starts from an indexed asset
 // or mint/burn lookup. Branches are UNIONed rather than OR-ed so that none
 // loses its index and a transaction matching several branches appears once.
-const assetTransactionsSource = `
-SELECT t.hash AS hash, a.block_hash AS block_hash, a.slot AS slot,
+var assetTransactionsSource = `
+SELECT t.hash AS hash, ` + appliedBlockHashSQL("a") + ` AS block_hash, a.slot AS slot,
        a.block_index AS block_index, t.id AS id
 FROM "transaction" AS t
 JOIN applied_transaction AS a ON a.tx_id = t.id
@@ -235,13 +230,13 @@ WHERE t.id IN (
     JOIN utxo AS u ON u.id = h.utxo_id
     WHERE i.policy_id = ? AND i.name = ?
     UNION
-    SELECT u.spent_at_tx_id FROM asset_identity AS i
+    SELECT s.spender_tx_id FROM asset_identity AS i
     JOIN asset_holding AS h ON h.asset_id = i.id
-    JOIN utxo AS u ON u.id = h.utxo_id
-    WHERE i.policy_id = ? AND i.name = ? AND u.spent_at_tx_id IS NOT NULL
+    JOIN utxo_spend AS s ON s.utxo_id = h.utxo_id
+    WHERE i.policy_id = ? AND i.name = ? AND s.spender_tx_id IS NOT NULL
 )
 UNION
-SELECT t.hash, a.block_hash, a.slot, a.block_index, t.id
+SELECT t.hash, ` + appliedBlockHashSQL("a") + `, a.slot, a.block_index, t.id
 FROM "transaction" AS t
 JOIN applied_transaction AS a ON a.tx_id = t.id
 WHERE t.hash IN (

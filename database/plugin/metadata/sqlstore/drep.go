@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -709,9 +710,6 @@ func (s *Store) GetDRepDelegators(
 	credential []byte,
 	txn types.Txn,
 ) ([]models.StakeCredentialRef, error) {
-	if err := s.refuseDrained("account"); err != nil {
-		return nil, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
@@ -737,53 +735,23 @@ func (s *Store) GetDRepDelegators(
 	return ret, nil
 }
 
+// GetDRepVotingPower answers one DRep through GetDRepVotingPowerBatch, whose
+// reads start from the DRep's delegators. A query that starts from utxo
+// instead walks every live output to find the few the delegators hold.
 func (s *Store) GetDRepVotingPower(
 	credentialTag uint8,
 	credential []byte,
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (uint64, error) {
-	if err := s.refuseDrained("account", "reward_live_stake"); err != nil {
-		return 0, err
-	}
-	if s.liveUtxo != nil {
-		// No utxo rows to sum; reward_live_stake carries UTxO stake.
-		ref := models.NewStakeCredentialRef(credentialTag, credential)
-		byCredential, err := s.GetDRepVotingPowerBatch(
-			[]models.StakeCredentialRef{ref}, expiryEpoch, txn,
-		)
-		if err != nil {
-			return 0, err
-		}
-		return byCredential[ref.MapKey()], nil
-	}
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return 0, err
-	}
-	query, args := drepquery.VotingPowerSQL(
-		s.dialect.Name(),
-		credentialTag,
-		credential,
-		expiryEpoch,
-	)
-	var stake int64
-	if err := db.QueryRowContext(
-		ctx,
-		s.dialect.Rebind(query),
-		args...,
-	).Scan(&stake); err != nil {
-		return 0, fmt.Errorf("get drep voting power: %w", err)
-	}
-	byCredential, _, err := s.pendingDRepCredits(
-		ctx, db, expiryEpoch, "drep", []any{credential},
+	ref := models.NewStakeCredentialRef(credentialTag, credential)
+	byCredential, err := s.GetDRepVotingPowerBatch(
+		[]models.StakeCredentialRef{ref}, expiryEpoch, txn,
 	)
 	if err != nil {
 		return 0, err
 	}
-	return uint64(stake) + byCredential[models.NewStakeCredentialRef(
-		credentialTag, credential,
-	).MapKey()], nil
+	return byCredential[ref.MapKey()], nil
 }
 
 func (s *Store) GetDRepVotingPowerBatch(
@@ -791,9 +759,6 @@ func (s *Store) GetDRepVotingPowerBatch(
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (map[string]uint64, error) {
-	if err := s.refuseDrained("account", "reward_live_stake"); err != nil {
-		return nil, err
-	}
 	ret := make(map[string]uint64, len(credentials))
 	if len(credentials) == 0 {
 		return ret, nil
@@ -802,11 +767,18 @@ func (s *Store) GetDRepVotingPowerBatch(
 	if err != nil {
 		return nil, err
 	}
-	allHashes := make([][]byte, len(credentials))
+	// A hash listed twice would be totalled once per occurrence by the
+	// chunked reads, which add each chunk's totals together.
+	allHashes := make([][]byte, 0, len(credentials))
 	requested := make(map[string]struct{}, len(credentials))
+	seenHashes := make(map[string]struct{}, len(credentials))
 	for i := range credentials {
-		allHashes[i] = credentials[i].Key
 		requested[credentials[i].MapKey()] = struct{}{}
+		if _, ok := seenHashes[string(credentials[i].Key)]; ok {
+			continue
+		}
+		seenHashes[string(credentials[i].Key)] = struct{}{}
+		allHashes = append(allHashes, credentials[i].Key)
 	}
 	values := make([]any, len(allHashes))
 	for i := range allHashes {
@@ -879,7 +851,7 @@ func (s *Store) GetDRepVotingPowerBatch(
 			return nil, err
 		}
 	}
-	byCredential, _, err := s.pendingDRepCredits(
+	byCredential, _, err := s.pendingDRepCreditsFor(
 		ctx, db, expiryEpoch, "drep", values,
 	)
 	if err != nil {
@@ -898,9 +870,6 @@ func (s *Store) GetDRepVotingPowerByType(
 	expiryEpoch uint64,
 	txn types.Txn,
 ) (map[uint64]uint64, error) {
-	if err := s.refuseDrained("account", "reward_live_stake"); err != nil {
-		return nil, err
-	}
 	ret := make(map[uint64]uint64, len(drepTypes))
 	if len(drepTypes) == 0 {
 		return ret, nil
@@ -908,6 +877,9 @@ func (s *Store) GetDRepVotingPowerByType(
 	if err := models.ValidatePredefinedDrepTypes(drepTypes); err != nil {
 		return nil, err
 	}
+	// A type listed twice would be totalled once per occurrence by the
+	// chunked reads, which add each chunk's totals together.
+	drepTypes = slices.Compact(slices.Sorted(slices.Values(drepTypes)))
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
@@ -975,7 +947,7 @@ func (s *Store) addPendingDRepTypeCredits(
 	for i := range drepTypes {
 		values[i] = drepTypes[i]
 	}
-	_, byType, err := s.pendingDRepCredits(
+	_, byType, err := s.pendingDRepCreditsFor(
 		ctx, db, expiryEpoch, "drep_type", values,
 	)
 	if err != nil {
@@ -996,10 +968,18 @@ type drepLiveStakeTotals struct {
 
 // drepVotingPowerFromLiveStake totals DRep voting power from each delegator's
 // reward_live_stake UTxO total and its account reward, the same sum the
-// UTxO-scanning query computes, with one indexed lookup per delegator instead
-// of a scan of its UTxOs. A DRep with a delegator that has no current
-// reward_live_stake row is returned in incomplete, keyed by the filterCol
-// value, and its power must come from the UTxO-scanning query instead.
+// UTxO-scanning query computes, over the delegators the CIP-0163 gate
+// expiryEpoch (zero for off) leaves counted. A DRep with a counted delegator
+// that has no current reward_live_stake row is returned in incomplete, keyed
+// by the filterCol value, and its power must come from the UTxO-scanning
+// query instead.
+//
+// It reads drep_voting_power, which every writer of account and
+// reward_live_stake keeps equal to those sums over all active delegators (see
+// drep_power.go), less the drep_expiring_power rows of the delegators expired
+// at expiryEpoch: those whose expiration_epoch is nonzero and below it. Each
+// DRep costs one primary-key lookup and a range of its expired epochs however
+// many delegators it has.
 func (s *Store) drepVotingPowerFromLiveStake(
 	ctx context.Context,
 	db queryer,
@@ -1007,67 +987,93 @@ func (s *Store) drepVotingPowerFromLiveStake(
 	values []any,
 	expiryEpoch uint64,
 ) (*drepLiveStakeTotals, map[string]struct{}, error) {
+	type row struct {
+		drep           []byte
+		power, missing int64
+	}
+	rows := make(map[drepPowerKey]*row)
+	read := func(table, extra string, extraArgs []any, sign int64) error {
+		chunkSize := max(1, s.dialect.ParameterLimit()-len(extraArgs))
+		for start := 0; start < len(values); start += chunkSize {
+			end := min(start+chunkSize, len(values))
+			where := "drep_type IN (" + bindPlaceholders(end-start) + ")"
+			if filterCol == "drep" {
+				where = "drep_type IN (0, 1) AND drep IN (" +
+					bindPlaceholders(end-start) + ")"
+			}
+			args := append(append([]any{}, values[start:end]...), extraArgs...)
+			result, err := db.QueryContext(ctx, s.dialect.Rebind(
+				"SELECT drep_type, drep, SUM(power), SUM(missing) FROM "+table+
+					" WHERE "+where+extra+" GROUP BY drep_type, drep",
+			), args...)
+			if err != nil {
+				return fmt.Errorf("get maintained drep voting power: %w", err)
+			}
+			for result.Next() {
+				var drep []byte
+				var drepType, power, missing int64
+				if err := result.Scan(&drepType, &drep, &power, &missing); err != nil {
+					result.Close()
+					return err
+				}
+				key := drepPowerKey{typ: drepType, drep: string(drep)}
+				r := rows[key]
+				if r == nil {
+					r = &row{drep: drep}
+					rows[key] = r
+				}
+				r.power += sign * power
+				r.missing += sign * missing
+			}
+			if err := result.Close(); err != nil {
+				return err
+			}
+			if err := result.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := read("drep_voting_power", "", nil, 1); err != nil {
+		return nil, nil, err
+	}
+	if expiryEpoch > 1 {
+		expiry, err := checkedInt64(expiryEpoch)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := read(
+			"drep_expiring_power", " AND expiration_epoch < ?", []any{expiry}, -1,
+		); err != nil {
+			return nil, nil, err
+		}
+	}
 	totals := &drepLiveStakeTotals{
 		byCredential: make(map[string]uint64),
 		byType:       make(map[uint64]uint64),
 	}
 	incomplete := make(map[string]struct{})
-	cast := s.pendingCreditCastType()
-	chunkSize := max(1, s.dialect.ParameterLimit()-2)
-	for start := 0; start < len(values); start += chunkSize {
-		end := min(start+chunkSize, len(values))
-		args := make([]any, 0, end-start+2)
-		args = append(args, models.RewardStakeCalculationVersion)
-		args = append(args, values[start:end]...)
-		expiry := ""
-		if expiryEpoch > 0 {
-			expiry = " AND (a.expiration_epoch = 0 OR a.expiration_epoch >= ?)"
-			args = append(args, expiryEpoch)
+	for key, r := range rows {
+		if r.power < 0 || r.missing < 0 {
+			return nil, nil, fmt.Errorf(
+				"invalid maintained drep voting power type %d: power %d missing %d",
+				key.typ, r.power, r.missing,
+			)
 		}
-		rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT a.drep, a.drep_type,
-       COALESCE(SUM(COALESCE(CAST(rls.utxo_stake AS `+cast+`), 0)
-           + COALESCE(CAST(a.reward AS `+cast+`), 0)), 0),
-       SUM(CASE WHEN rls.id IS NULL THEN 1 ELSE 0 END)
-FROM account a
-LEFT JOIN reward_live_stake rls
-  ON rls.credential_tag = a.credential_tag
- AND rls.staking_key = a.staking_key
- AND rls.calculation_version = ?
-WHERE a.`+filterCol+` IN (`+bindPlaceholders(end-start)+`)
-  AND a.active = TRUE`+expiry+`
-GROUP BY a.drep, a.drep_type`), args...)
-		if err != nil {
-			return nil, nil, fmt.Errorf("get drep voting power: %w", err)
-		}
-		for rows.Next() {
-			var drep []byte
-			var drepType, stake, missing int64
-			if err := rows.Scan(&drep, &drepType, &stake, &missing); err != nil {
-				rows.Close()
-				return nil, nil, err
+		if r.missing > 0 {
+			if filterCol == "drep_type" {
+				incomplete[strconv.FormatInt(key.typ, 10)] = struct{}{}
+			} else {
+				incomplete[key.drep] = struct{}{}
 			}
-			if missing > 0 {
-				if filterCol == "drep_type" {
-					incomplete[strconv.FormatInt(drepType, 10)] = struct{}{}
-				} else {
-					incomplete[string(drep)] = struct{}{}
-				}
-				continue
-			}
-			if drepType <= 1 {
-				totals.byCredential[models.NewStakeCredentialRef(
-					uint8(drepType), drep, //nolint:gosec
-				).MapKey()] += uint64(stake) //nolint:gosec
-			}
-			totals.byType[uint64(drepType)] += uint64(stake) //nolint:gosec
+			continue
 		}
-		if err := rows.Close(); err != nil {
-			return nil, nil, err
+		if key.typ <= 1 {
+			totals.byCredential[models.NewStakeCredentialRef(
+				uint8(key.typ), r.drep, //nolint:gosec
+			).MapKey()] += uint64(r.power) //nolint:gosec
 		}
-		if err := rows.Err(); err != nil {
-			return nil, nil, err
-		}
+		totals.byType[uint64(key.typ)] += uint64(r.power) //nolint:gosec
 	}
 	return totals, incomplete, nil
 }
@@ -1164,45 +1170,6 @@ func (s *Store) UpdateDRepActivity(
 	)
 }
 
-// RecordDRepActivityEpoch sets a DRep's last activity epoch and leaves its
-// expiry alone. Historical replay stops at a snapshot anchor whose DRepState
-// expiry already includes dormant-epoch bumps the replay never sees, so only
-// the activity epoch, which the snapshot does not carry, is taken from it.
-// A missing DRep returns models.ErrDrepActivityNotUpdated, as
-// UpdateDRepActivity does.
-func (s *Store) RecordDRepActivityEpoch(
-	credentialTag uint8,
-	credential []byte,
-	activityEpoch uint64,
-	txn types.Txn,
-) error {
-	existing, err := s.GetDrepByCredential(credentialTag, credential, true, txn)
-	if err != nil {
-		return fmt.Errorf("check drep exists before activity record: %w", err)
-	}
-	if existing == nil {
-		return models.ErrDrepActivityNotUpdated
-	}
-	activity, err := checkedInt64(activityEpoch)
-	if err != nil {
-		return err
-	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
-	if _, err := db.ExecContext(ctx, s.dialect.Rebind(`-- name: UpdateDrepLastActivityEpoch :exec
-UPDATE drep SET last_activity_epoch = ?
-WHERE credential_tag = ? AND credential = ?`),
-		activity,
-		credentialTag,
-		credential,
-	); err != nil {
-		return fmt.Errorf("record drep activity epoch: %w", err)
-	}
-	return nil
-}
-
 func (s *Store) GetExpiredDReps(
 	epoch uint64,
 	txn types.Txn,
@@ -1289,9 +1256,6 @@ func (s *Store) GetDrepLastRegistrationDeposit(
 func (s *Store) GetDreps(
 	txn types.Txn,
 ) ([]models.DrepListRow, error) {
-	if err := s.refuseDrained("drep"); err != nil {
-		return nil, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err
@@ -1383,30 +1347,13 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 	return ret, nil
 }
 
-func (s *Store) GetDrepsPage(
-	page models.DrepListPageQuery,
-	txn types.Txn,
-) ([]models.DrepListRow, int, error) {
-	if err := s.refuseDrained("drep", "account", "reward_live_stake"); err != nil {
-		return nil, 0, err
-	}
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, 0, err
-	}
-	if page.Limit < 1 || page.Offset < 0 {
-		return []models.DrepListRow{}, 0, nil
-	}
-	currentEpoch, err := checkedInt64(page.CurrentEpoch)
-	if err != nil {
-		return nil, 0, err
-	}
-	inactivity, err := checkedInt64(page.InactivityPeriod)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	ctes := `
+// drepPageCTEs lists every DRep and classifies it as retired or expired; its
+// four arguments are the current epoch, whether the inactivity period is
+// known, the period, and the current epoch again. Each row's registration
+// epoch is the newest epoch starting at or before the registration, read by
+// seeking idx_epoch_start_slot: MAX(epoch_id) over the same range walks the
+// epoch table once per DRep, and the list builds every DRep before LIMIT.
+const drepPageCTEs = `
 WITH first_seen AS (
     SELECT cred, tag, MIN(slot) AS slot FROM (
         SELECT drep_credential AS cred, credential_tag AS tag,
@@ -1454,8 +1401,9 @@ listed AS (
            drep.last_activity_epoch, drep.expiry_epoch, drep.active,
            COALESCE(first_seen.slot, drep.added_slot) first_seen_slot,
            COALESCE(last_reg.slot, 0) last_registration_slot,
-           COALESCE((SELECT MAX(epoch_id) FROM epoch
-                     WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)), 0)
+           COALESCE((SELECT epoch_id FROM epoch
+                     WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)
+                     ORDER BY start_slot DESC, epoch_id DESC LIMIT 1), 0)
                registration_epoch,
            NULL predefined
     FROM drep
@@ -1481,6 +1429,28 @@ classified AS (
            END expired
     FROM listed
 ) `
+
+func (s *Store) GetDrepsPage(
+	page models.DrepListPageQuery,
+	txn types.Txn,
+) ([]models.DrepListRow, int, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	if page.Limit < 1 || page.Offset < 0 {
+		return []models.DrepListRow{}, 0, nil
+	}
+	currentEpoch, err := checkedInt64(page.CurrentEpoch)
+	if err != nil {
+		return nil, 0, err
+	}
+	inactivity, err := checkedInt64(page.InactivityPeriod)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	ctes := drepPageCTEs
 	baseArgs := []any{
 		currentEpoch,
 		page.InactivityKnown,
@@ -1520,7 +1490,7 @@ account_power AS (
                           FROM utxo fallback_utxo
                           WHERE fallback_utxo.credential_tag = account_power_source.credential_tag
                             AND fallback_utxo.staking_key = account_power_source.staking_key
-                            AND fallback_utxo.deleted_slot = 0)
+                            AND ` + liveUtxoOf("fallback_utxo.id") + `)
                END
                + COALESCE(CAST(account_power_source.reward AS ` + cast + `), 0)
                + ` + pending + `) amount
@@ -1790,41 +1760,6 @@ func (s *Store) ClearDanglingDRepDelegations(
 	return cleared, err
 }
 
-func (s *Store) ReconcileImportedDRepDelegations(
-	atSlot uint64,
-	txn types.Txn,
-) error {
-	slot, err := checkedInt64(atSlot)
-	if err != nil {
-		return err
-	}
-	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
-		var dangling int
-		err := db.QueryRowContext(ctx, s.dialect.Rebind(`
--- name: CountImportedDanglingDRepTargetsAtAnchor :one
-SELECT COUNT(*) FROM account a
-JOIN account_import_baseline b
-  ON b.credential_tag = a.credential_tag AND b.staking_key = a.staking_key
-WHERE b.added_slot = ?
-  AND a.drep IS NOT NULL AND a.drep_type IN (0, 1)
-  AND NOT EXISTS (
-      SELECT 1 FROM drep d
-      WHERE d.credential_tag = a.drep_type AND d.credential = a.drep
-        AND d.active = TRUE
-  )`), slot).Scan(&dangling)
-		if err != nil {
-			return fmt.Errorf("validate imported DRep targets: %w", err)
-		}
-		if dangling != 0 {
-			return fmt.Errorf(
-				"snapshot anchor contains %d dangling DRep delegations", dangling,
-			)
-		}
-		_, err = s.clearDanglingDRepDelegations(ctx, db, slot)
-		return err
-	})
-}
-
 func (s *Store) clearDanglingDRepDelegations(
 	ctx context.Context,
 	db queryer,
@@ -1855,18 +1790,29 @@ WHERE ` + predicate
 	if _, err := db.ExecContext(ctx, insertClear, slot); err != nil {
 		return 0, fmt.Errorf("record dangling DRep delegation clears: %w", err)
 	}
-	result, err := db.ExecContext(ctx, `
+	power := s.drepPower()
+	dangling, err := power.accountRefsWhere(ctx, db, predicate)
+	if err != nil {
+		return 0, err
+	}
+	var cleared int
+	if err := power.trackDRepPower(ctx, db, dangling, func(ctx context.Context) error {
+		result, err := db.ExecContext(ctx, `
 UPDATE account
 SET drep = NULL, drep_type = 0, added_slot = ?
 WHERE `+predicate, slot)
-	if err != nil {
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		cleared = int(affected)
+		return nil
+	}); err != nil {
 		return 0, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	cleared := int(affected)
 	if _, err := db.ExecContext(ctx, `
 UPDATE drep_delegator SET removed_slot = ?
 WHERE removed_slot IS NULL
@@ -2093,9 +2039,6 @@ func validBool(value bool) sql.NullBool {
 func (s *Store) GetDrepLastRegistrationDeposits(
 	txn types.Txn,
 ) (map[string]uint64, error) {
-	if err := s.refuseDrained("drep"); err != nil {
-		return nil, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, err

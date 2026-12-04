@@ -93,7 +93,7 @@ type PoolEventChange struct {
 // PoolHistoryReader serves pool certificate events from a live UTxO set.
 type PoolHistoryReader interface {
 	// PoolHistoryLoaded reports whether the reader holds every event up to
-	// its tip; until it does, reads stay on the metadata store.
+	// its tip; until it does, the set does not serve the reads.
 	PoolHistoryLoaded() (bool, error)
 	// PoolHistory returns every event of pool, oldest first.
 	PoolHistory(pool []byte) ([]PoolEvent, error)
@@ -106,7 +106,7 @@ func poolEventBefore(a, b PoolEvent) bool {
 }
 
 // poolHistoryReader returns the set's pool history reader once it holds the
-// history, or nil when reads stay on the metadata store.
+// history, or nil when the set does not serve them.
 func (ls *LedgerState) poolHistoryReader(txn ledgerdb.Txn) PoolHistoryReader {
 	if ls.accountReader(txn) == nil || ls.utxoSetFailed.Load() {
 		return nil
@@ -128,45 +128,184 @@ func (ls *LedgerState) poolHistoryReader(txn ledgerdb.Txn) PoolHistoryReader {
 	return r
 }
 
-// poolHistoryView returns pool's events as txn sees the set, oldest first:
-// the committed events, cut back by each staged rollback, with the staged
-// batches' events laid over them.
-func (ls *LedgerState) poolHistoryView(
-	r PoolHistoryReader,
+// stagedPoolHistory is the pool certificate events of the batches one read
+// sees, indexed by pool. A read takes it once: an apply chunk is one
+// transaction, so its batch can hold thousands of events of one pool, and a
+// read of every pool would otherwise copy every batch and scan every staged
+// event for each pool, and for each staged event of the pool.
+type stagedPoolHistory struct {
+	// batches is the batches' rollbacks and pool events, in staging order.
+	batches []stagedPoolBatch
+	// rollsBack reports whether any batch rolls the set back.
+	rollsBack bool
+	// byPool is where each pool's staged events are, in staging order.
+	byPool map[string][]stagedPoolRef
+	// pools is the pools with a staged event, in the order first staged.
+	pools [][]byte
+}
+
+type stagedPoolBatch struct {
+	rollbackTo *uint64
+	events     []PoolEventChange
+}
+
+type stagedPoolRef struct {
+	batch, index int
+}
+
+// stagedPoolHistory returns the pool events of the batches txn sees, and
+// the count of batches begun applying to the set as it took them.
+func (ls *LedgerState) stagedPoolHistory(
 	txn ledgerdb.Txn,
-	pool []byte,
-) ([]PoolEvent, error) {
-	events, err := r.PoolHistory(pool)
-	if err != nil {
-		return nil, err
+) (*stagedPoolHistory, uint64) {
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	applies := ls.utxoSetApplies.Load()
+	batches := ls.stagedBatchesSeenBy(txn)
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	h := &stagedPoolHistory{
+		batches: make([]stagedPoolBatch, 0, len(batches)),
+		byPool:  make(map[string][]stagedPoolRef),
 	}
-	for _, o := range ls.stagedOps(txn) {
-		if o.rollbackTo != nil {
-			to := *o.rollbackTo
-			events = slices.DeleteFunc(events, func(e PoolEvent) bool {
-				return e.Slot > to
-			})
+	for i, b := range batches {
+		sb := stagedPoolBatch{
+			rollbackTo: batchRollbackTo(b),
+			events:     slices.Clone(b.poolEvents),
 		}
-		for _, c := range o.poolEvents {
-			if !bytes.Equal(c.Pool, pool) {
-				continue
+		h.rollsBack = h.rollsBack || sb.rollbackTo != nil
+		// A run of events of one pool, as a block of its re-registrations
+		// stages, looks the pool up once.
+		for j := 0; j < len(sb.events); {
+			pool := sb.events[j].Pool
+			refs, ok := h.byPool[string(pool)]
+			if !ok {
+				h.pools = append(h.pools, bytes.Clone(pool))
 			}
-			events = slices.DeleteFunc(events, func(e PoolEvent) bool {
-				return e.Slot == c.Event.Slot && e.Position == c.Event.Position
-			})
-			events = append(events, c.Event)
+			for j < len(sb.events) && bytes.Equal(sb.events[j].Pool, pool) {
+				refs = append(refs, stagedPoolRef{batch: i, index: j})
+				j++
+			}
+			h.byPool[string(pool)] = refs
+		}
+		h.batches = append(h.batches, sb)
+	}
+	return h, applies
+}
+
+func (h *stagedPoolHistory) event(r stagedPoolRef) PoolEvent {
+	return h.batches[r.batch].events[r.index].Event
+}
+
+// view returns pool's events oldest first: the committed events, cut back by
+// each staged rollback, with the staged events laid over them. It is the
+// result of applying the batches in order, each its rollback and then its
+// events, an event replacing any at its slot and position.
+func (h *stagedPoolHistory) view(
+	committed []PoolEvent,
+	pool []byte,
+) []PoolEvent {
+	refs := h.byPool[string(pool)]
+	if len(refs) == 0 && !h.rollsBack {
+		slices.SortFunc(committed, comparePoolEvents)
+		return committed
+	}
+	if !h.rollsBack {
+		if out, ok := h.merge(committed, refs); ok {
+			return out
 		}
 	}
-	slices.SortFunc(events, func(a, b PoolEvent) int {
-		if poolEventBefore(a, b) {
-			return -1
+	return h.overlay(committed, refs)
+}
+
+// merge lays the staged events refs names over committed in one merge of
+// the two, when no batch rolls back and each list is in strictly increasing
+// slot and position order, so neither holds two events at one slot and
+// position. Otherwise it reports false.
+func (h *stagedPoolHistory) merge(
+	committed []PoolEvent,
+	refs []stagedPoolRef,
+) ([]PoolEvent, bool) {
+	for i := 1; i < len(committed); i++ {
+		if !poolEventBefore(committed[i-1], committed[i]) {
+			return nil, false
 		}
-		if poolEventBefore(b, a) {
-			return 1
+	}
+	for i := 1; i < len(refs); i++ {
+		if !poolEventBefore(h.event(refs[i-1]), h.event(refs[i])) {
+			return nil, false
 		}
-		return 0
-	})
-	return events, nil
+	}
+	out := make([]PoolEvent, 0, len(committed)+len(refs))
+	i := 0
+	for _, r := range refs {
+		s := h.event(r)
+		for i < len(committed) && poolEventBefore(committed[i], s) {
+			out = append(out, committed[i])
+			i++
+		}
+		if i < len(committed) && !poolEventBefore(s, committed[i]) {
+			// The staged event replaces the committed one at its slot and
+			// position.
+			i++
+		}
+		out = append(out, s)
+	}
+	return append(out, committed[i:]...), true
+}
+
+// overlay lays the staged events refs names over committed in one pass from
+// the newest staged event back: an event survives unless a later batch's
+// rollback is below its slot or a later staged event has its slot and
+// position.
+func (h *stagedPoolHistory) overlay(
+	committed []PoolEvent,
+	refs []stagedPoolRef,
+) []PoolEvent {
+	type key struct{ slot, position uint64 }
+	replaced := make(map[key]struct{}, len(refs))
+	floor := uint64(math.MaxUint64)
+	next := len(h.batches) - 1
+	// lowerTo lowers floor to the rollbacks of the batches after batch.
+	lowerTo := func(batch int) {
+		for ; next > batch; next-- {
+			if to := h.batches[next].rollbackTo; to != nil {
+				floor = min(floor, *to)
+			}
+		}
+	}
+	kept := make([]PoolEvent, 0, len(refs))
+	for _, r := range slices.Backward(refs) {
+		lowerTo(r.batch)
+		e := h.event(r)
+		k := key{e.Slot, e.Position}
+		if _, ok := replaced[k]; !ok && e.Slot <= floor {
+			kept = append(kept, e)
+		}
+		replaced[k] = struct{}{}
+	}
+	lowerTo(-1)
+	events := make([]PoolEvent, 0, len(committed)+len(kept))
+	for _, e := range committed {
+		if _, ok := replaced[key{e.Slot, e.Position}]; !ok && e.Slot <= floor {
+			events = append(events, e)
+		}
+	}
+	slices.Reverse(kept)
+	events = append(events, kept...)
+	slices.SortFunc(events, comparePoolEvents)
+	return events
+}
+
+// comparePoolEvents orders events by poolEventBefore.
+func comparePoolEvents(a, b PoolEvent) int {
+	if poolEventBefore(a, b) {
+		return -1
+	}
+	if poolEventBefore(b, a) {
+		return 1
+	}
+	return 0
 }
 
 // stagePoolEvent stages a pool certificate as a history event.
@@ -308,7 +447,7 @@ func (s stagingLedgerDB) GetPoolVrfKeyHashAtSlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) ([]byte, bool, error) {
-	a, err := drainedPoolRead(s, txn, func(b *poolBook) (vrfAnswer, error) {
+	a, err := setPoolRead(s, txn, func(b *poolBook) (vrfAnswer, error) {
 		events, err := b.events(poolKeyHash)
 		if err != nil {
 			return vrfAnswer{}, err
@@ -323,7 +462,7 @@ func (s stagingLedgerDB) GetPoolEarliestVrfKeyHashAtSlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) ([]byte, bool, error) {
-	a, err := drainedPoolRead(s, txn, func(b *poolBook) (vrfAnswer, error) {
+	a, err := setPoolRead(s, txn, func(b *poolBook) (vrfAnswer, error) {
 		events, err := b.events(poolKeyHash)
 		if err != nil {
 			return vrfAnswer{}, err
@@ -339,7 +478,7 @@ func (s stagingLedgerDB) GetPoolVrfState(
 	pkh lcommon.PoolKeyHash,
 	txn ledgerdb.Txn,
 ) (*models.Pool, error) {
-	got, err := drainedPoolRead(s, txn, func(b *poolBook) (*models.Pool, error) {
+	got, err := setPoolRead(s, txn, func(b *poolBook) (*models.Pool, error) {
 		return b.pool(pkh[:], true)
 	})
 	return notFoundIfNil(got, err)
@@ -352,7 +491,7 @@ func (s stagingLedgerDB) GetPool(
 	includeInactive bool,
 	txn ledgerdb.Txn,
 ) (*models.Pool, error) {
-	got, err := drainedPoolRead(s, txn, func(b *poolBook) (*models.Pool, error) {
+	got, err := setPoolRead(s, txn, func(b *poolBook) (*models.Pool, error) {
 		return b.pool(pkh[:], includeInactive)
 	})
 	return notFoundIfNil(got, err)
@@ -363,7 +502,7 @@ func (s stagingLedgerDB) GetPoolRegistrations(
 	pkh lcommon.PoolKeyHash,
 	txn ledgerdb.Txn,
 ) ([]lcommon.PoolRegistrationCertificate, error) {
-	return drainedPoolRead(s, txn, func(b *poolBook) ([]lcommon.PoolRegistrationCertificate, error) {
+	return setPoolRead(s, txn, func(b *poolBook) ([]lcommon.PoolRegistrationCertificate, error) {
 		return b.registrations(pkh)
 	})
 }
@@ -375,7 +514,7 @@ func (s stagingLedgerDB) GetPoolsRetiringAtEpoch(
 	boundarySlot uint64,
 	txn ledgerdb.Txn,
 ) ([]models.PoolRetirementRefund, error) {
-	return drainedPoolRead(s, txn, func(b *poolBook) ([]models.PoolRetirementRefund, error) {
+	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRetirementRefund, error) {
 		return b.retiringAtEpoch(epoch, boundarySlot)
 	})
 }

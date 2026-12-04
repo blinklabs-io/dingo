@@ -18,6 +18,7 @@ package sqlstore
 import (
 	"database/sql"
 	"fmt"
+	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -43,11 +44,14 @@ func (s *Store) GetPoolHistory(
 	if err != nil {
 		return nil, 0, err
 	}
-	// reward_pool_output is unique per (epoch, pool), so the join never
-	// multiplies a snapshot row and the count can share the FROM clause.
+	// reward_pool_output and reward_pool_input are unique per (epoch, pool),
+	// so the joins never multiply a snapshot row and the count can share the
+	// FROM clause.
 	const from = ` FROM pool_stake_snapshot s
 LEFT JOIN reward_pool_output o
        ON o.epoch = s.epoch AND o.pool_key_hash = s.pool_key_hash
+LEFT JOIN reward_pool_input i
+       ON i.epoch = s.epoch AND i.pool_key_hash = s.pool_key_hash
 WHERE s.pool_key_hash = ? AND s.snapshot_type = 'mark' AND s.epoch < ?`
 	args := []any{poolKeyHash, through}
 	var total int
@@ -63,7 +67,8 @@ WHERE s.pool_key_hash = ? AND s.snapshot_type = 'mark' AND s.epoch < ?`
 		`SELECT s.epoch, s.total_stake, s.delegator_count,
        (SELECT es.total_active_stake FROM epoch_summary es
         WHERE es.epoch = s.epoch AND es.snapshot_ready = TRUE),
-       o.member_reward_total, o.leader_reward`+from+
+       o.total_reward, o.undistributed, o.unspendable,
+       i.cost, i.margin`+from+
 			" ORDER BY s.epoch "+orderDirectionFromString(order),
 		args, limit, offset,
 	)
@@ -75,10 +80,12 @@ WHERE s.pool_key_hash = ? AND s.snapshot_type = 'mark' AND s.epoch < ?`
 	for rows.Next() {
 		var row models.PoolHistoryRow
 		var stake string
-		var totalActive, member, leader sql.NullString
+		var totalActive, totalReward, undistributed, unspendable sql.NullString
+		var cost, margin sql.NullString
 		if err := rows.Scan(
 			&row.Epoch, &stake, &row.DelegatorCount,
-			&totalActive, &member, &leader,
+			&totalActive, &totalReward, &undistributed, &unspendable,
+			&cost, &margin,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -93,17 +100,28 @@ WHERE s.pool_key_hash = ? AND s.snapshot_type = 'mark' AND s.epoch < ?`
 				return nil, 0, err
 			}
 		}
-		if member.Valid && leader.Valid {
+		if totalReward.Valid {
 			row.RewardsCalculated = true
-			if row.MemberRewards, err = parseUint64(
-				"pool history member rewards", member.String,
+			if row.Rewards, err = poolHistoryCreditedRewards(
+				totalReward.String, undistributed.String, unspendable.String,
 			); err != nil {
 				return nil, 0, err
 			}
-			if row.LeaderRewards, err = parseUint64(
-				"pool history leader rewards", leader.String,
-			); err != nil {
-				return nil, 0, err
+			// A NULL or empty margin is a missing pool parameter, not a zero
+			// margin, so PoolMargin stays nil for the caller to reject.
+			if cost.Valid && margin.Valid && margin.String != "" {
+				if row.PoolCost, err = parseUint64(
+					"pool history cost", cost.String,
+				); err != nil {
+					return nil, 0, err
+				}
+				poolMargin, ok := new(big.Rat).SetString(margin.String)
+				if !ok {
+					return nil, 0, fmt.Errorf(
+						"pool history margin: decode rational %q", margin.String,
+					)
+				}
+				row.PoolMargin = poolMargin
 			}
 		}
 		ret = append(ret, row)
@@ -114,6 +132,31 @@ WHERE s.pool_key_hash = ? AND s.snapshot_type = 'mark' AND s.epoch < ?`
 	return ret, total, nil
 }
 
+// poolHistoryCreditedRewards is the part of a pool's total reward the
+// calculation credited to a registered account: total_reward less the
+// undistributed remainder (rounding, and a leader or member the ledger never
+// paid) and less the unspendable rewards the ledger withheld. That is the
+// pool's leader plus member rewards as db-sync records them.
+func poolHistoryCreditedRewards(
+	totalReward, undistributed, unspendable string,
+) (uint64, error) {
+	values, err := parseUint64Fields(
+		[]string{totalReward, undistributed, unspendable},
+	)
+	if err != nil {
+		return 0, fmt.Errorf("pool history rewards: %w", err)
+	}
+	if values[1] > values[0] || values[2] > values[0]-values[1] {
+		return 0, fmt.Errorf(
+			"pool history rewards: undistributed %d and unspendable %d exceed total %d",
+			values[1],
+			values[2],
+			values[0],
+		)
+	}
+	return values[0] - values[1] - values[2], nil
+}
+
 func (s *Store) GetPoolDelegators(
 	poolKeyHash []byte,
 	limit int,
@@ -121,9 +164,6 @@ func (s *Store) GetPoolDelegators(
 	order string,
 	txn types.Txn,
 ) ([]models.PoolDelegatorRow, int, error) {
-	if err := s.refuseDrained("reward_live_stake"); err != nil {
-		return nil, 0, err
-	}
 	ret := []models.PoolDelegatorRow{}
 	if len(poolKeyHash) == 0 {
 		return ret, 0, nil
@@ -197,9 +237,6 @@ func (s *Store) GetPoolCertificateEvents(
 	order string,
 	txn types.Txn,
 ) ([]models.PoolCertificateEvent, int, error) {
-	if err := s.refuseDrained("pool_registration"); err != nil {
-		return nil, 0, err
-	}
 	ret := []models.PoolCertificateEvent{}
 	if len(poolKeyHash) == 0 {
 		return ret, 0, nil

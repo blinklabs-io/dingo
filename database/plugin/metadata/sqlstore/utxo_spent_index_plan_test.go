@@ -21,13 +21,10 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
-
-const spentStakingIndex = "idx_utxo_deleted_staking_amount"
 
 // planSpendSequence selects a distinct live seeded output for each spend, so
 // a scenario can run once per planner-statistics stage.
@@ -71,20 +68,9 @@ func utxoPlanScenarios() []utxoPlanScenario {
 			run: func(t *testing.T, store *Store) {
 				require.NoError(t, store.SetUtxosNotDeletedAfterSlot(slot, nil))
 			},
-			indexes: []string{
-				// The stake-reference sweep reads only the index; the
-				// un-spend UPDATE seeks it and fetches the row.
-				"USING COVERING INDEX idx_utxo_deleted_staking_amount (deleted_slot>?)",
-				"USING INDEX idx_utxo_deleted_staking_amount (deleted_slot>?)",
-			},
-		},
-		{
-			name: "spent prune window",
-			run: func(t *testing.T, store *Store) {
-				_, err := store.GetUtxosDeletedBeforeSlot(spentFrom, 100, nil)
-				require.NoError(t, err)
-			},
-			indexes: []string{"idx_utxo_deleted_staking_amount"},
+			// The stake-reference sweep seeks the spend rows above the slot
+			// and the un-spend deletes them by the same range.
+			indexes: []string{"idx_utxo_spend_slot (slot>?)"},
 		},
 		{
 			name: "spent rows missing an address",
@@ -99,7 +85,7 @@ func utxoPlanScenarios() []utxoPlanScenario {
 			name:    "live stake of a credential",
 			run:     func(*testing.T, *Store) {},
 			cached:  []string{sumCredentialUtxoStakeQuery},
-			indexes: []string{"idx_utxo_staking_deleted_amount"},
+			indexes: []string{"idx_utxo_staking_amount"},
 		},
 		{
 			name: "account totals",
@@ -197,10 +183,13 @@ func utxoPlanScenarios() []utxoPlanScenario {
 				}, nil)
 				require.NoError(t, err)
 			},
-			indexes: []string{"idx_utxo_deleted_staking_amount"},
+			indexes: []string{"idx_utxo_spend_slot"},
 		},
 		{
 			name: "spend one output",
+			// The spend statements are prepared at Start, which the recorder
+			// never sees run.
+			cached: []string{sqliteRefs.spendLookup[1]},
 			run: func(t *testing.T, store *Store) {
 				input, err := mockledger.NewTransactionInputBuilder().
 					WithTxId(churnHash(
@@ -244,7 +233,7 @@ func utxoPlanScenarios() []utxoPlanScenario {
 			run: func(*testing.T, *Store) {},
 			cached: []string{
 				"SELECT SUM(CAST(amount AS BIGINT)) FROM utxo " +
-					"WHERE deleted_slot = 0",
+					"WHERE " + liveUtxo,
 			},
 			wholeSet: true,
 		},
@@ -262,34 +251,18 @@ func utxoPlanScenarios() []utxoPlanScenario {
 
 var utxoTableScan = regexp.MustCompile(`(?m)^SCAN utxo( AS \w+)?$`)
 
-// TestSpentStakingIndexReadersKeepAnIndex runs each reader of utxo that
-// idx_utxo_deleted_staking_amount could serve and checks the plan of every
-// statement it issues: none may pass over the utxo table, and the readers that
-// range over spent rows must choose the partial index. The scenarios run with
-// no planner statistics and again after ANALYZE.
-//
-// idx_utxo_deleted_payment_script also leads with deleted_slot and holds every
-// row, so while it exists the planner may choose it over the partial index for
-// a spent-row range. The "supply index dropped" variant removes it so that the
-// partial index is the only deleted_slot candidate and the choice rests on the
-// statement text alone; the other variant keeps the production schema.
-func TestSpentStakingIndexReadersKeepAnIndex(t *testing.T) {
+// TestUtxoReadersKeepAnIndex runs each reader of utxo and its spend rows and
+// checks the plan of every statement it issues: none may pass over the utxo
+// table except the readers of the whole live set, and the readers that range
+// over spent rows must choose the spend-slot index. The scenarios run with no
+// planner statistics and again after ANALYZE.
+func TestUtxoReadersKeepAnIndex(t *testing.T) {
 	t.Parallel()
 	skipPlanTestUnderRace(t)
-	for _, dropSupplyIndex := range []bool{false, true} {
-		name := "supply index present"
-		if dropSupplyIndex {
-			name = "supply index dropped"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			skipPlanTestUnderRace(t)
-			checkSpentStakingIndexReaders(t, dropSupplyIndex)
-		})
-	}
+	checkUtxoReaders(t)
 }
 
-func checkSpentStakingIndexReaders(t *testing.T, dropSupplyIndex bool) {
+func checkUtxoReaders(t *testing.T) {
 	t.Helper()
 	store, recorder := newRecordingSQLiteStore(t)
 	seedChurnUtxos(t, store, "shelley", 20_000)
@@ -299,21 +272,9 @@ func checkSpentStakingIndexReaders(t *testing.T, dropSupplyIndex bool) {
 	_, err := store.writeDB.Exec(
 		"INSERT INTO utxo_pointer (utxo_id, ptr_slot, ptr_tx_index, " +
 			"ptr_cert_index) SELECT id, id, 0, 0 FROM utxo " +
-			"WHERE deleted_slot = 0 LIMIT 50",
+			"WHERE " + liveUtxo + " LIMIT 50",
 	)
 	require.NoError(t, err)
-	var definition string
-	require.NoError(t, store.writeDB.QueryRow(
-		"SELECT sql FROM sqlite_master WHERE name = ?", spentStakingIndex,
-	).Scan(&definition))
-	require.Contains(t, definition, "WHERE deleted_slot > 0",
-		"the readers below are only meaningful against the partial index")
-	if dropSupplyIndex {
-		_, err = store.writeDB.Exec("DROP INDEX idx_utxo_deleted_payment_script")
-		require.NoError(t, err)
-		// Idle read connections keep the schema they loaded at Start.
-		require.NoError(t, store.refreshReadPool(t.Context()))
-	}
 
 	for _, stage := range []string{"no statistics", "analyzed"} {
 		if stage == "analyzed" {
@@ -358,9 +319,6 @@ func checkSpentStakingIndexReaders(t *testing.T, dropSupplyIndex bool) {
 				}
 			}
 			joined := strings.Join(plans, "\n")
-			if !dropSupplyIndex {
-				continue
-			}
 			if scenario.wholeSet {
 				require.Regexp(t, utxoTableScan, joined,
 					"%s/%s is the pass over every live row", stage, scenario.name)
@@ -372,71 +330,4 @@ func checkSpentStakingIndexReaders(t *testing.T, dropSupplyIndex bool) {
 			}
 		}
 	}
-}
-
-// TestDeferredRebuildKeepsSpentStakingIndexPartial drops the manifest and
-// rebuilds it: the bulk-load rebuild must restore the index with the predicate
-// the upgrade gives it, or a node that bulk-loads would carry the full index
-// again.
-func TestDeferredRebuildKeepsSpentStakingIndexPartial(t *testing.T) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	check := func() {
-		t.Helper()
-		var definition string
-		require.NoError(t, store.readDB.QueryRow(
-			"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
-			spentStakingIndex,
-		).Scan(&definition))
-		require.Contains(t, definition, "WHERE deleted_slot > 0")
-	}
-	check()
-	require.NoError(t, store.DropDeferredIndexes())
-	require.NoError(t, store.BuildDeferredIndexes())
-	check()
-}
-
-// TestSpentStakingIndexDeferredCreateSQLPerDialect pins the statement the
-// bulk-load rebuild issues for each engine: the partial index on SQLite and
-// PostgreSQL, and on MySQL, which has no partial index, an index on
-// deleted_slot alone rather than one that holds every live row by credential.
-func TestSpentStakingIndexDeferredCreateSQLPerDialect(t *testing.T) {
-	t.Parallel()
-	var entry deferred.Index
-	for _, index := range deferred.Manifest {
-		if index.Name == spentStakingIndex {
-			entry = index
-		}
-	}
-	require.Equal(t, spentStakingIndex, entry.Name)
-
-	for _, dialect := range []Dialect{SQLiteDialect(), PostgresDialect()} {
-		statement := deferredIndexCreateSQL(dialect, entry)
-		require.Contains(t, statement,
-			`("deleted_slot", "credential_tag", "staking_key", "amount")`,
-			dialect.Name())
-		require.True(t, strings.HasSuffix(statement, " WHERE deleted_slot > 0"),
-			"%s: %s", dialect.Name(), statement)
-	}
-	require.Equal(t,
-		"CREATE INDEX `"+spentStakingIndex+"` ON `utxo` (`deleted_slot`)",
-		deferredIndexCreateSQL(MySQLDialect(), entry))
-}
-
-// useFullSpentStakingIndex replaces the partial index with the full definition
-// databases carried before it became partial. A test that shows a statement
-// shape can be steered onto a deleted_slot index needs an index that holds
-// every live row to reproduce the steering.
-func useFullSpentStakingIndex(tb testing.TB, store *Store) {
-	tb.Helper()
-	for _, statement := range []string{
-		"DROP INDEX " + spentStakingIndex,
-		"CREATE INDEX " + spentStakingIndex + " ON utxo " +
-			"(deleted_slot, credential_tag, staking_key, amount)",
-	} {
-		_, err := store.writeDB.Exec(statement)
-		require.NoError(tb, err, statement)
-	}
-	// Idle read connections keep the schema they loaded at Start.
-	require.NoError(tb, store.refreshReadPool(tb.Context()))
 }

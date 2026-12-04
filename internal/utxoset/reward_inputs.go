@@ -299,6 +299,58 @@ func decodeRewardPots(k, v []byte) (*models.RewardAdaPots, error) {
 	return out, c.err()
 }
 
+func encodeRewardLikelihoodState(st *models.RewardLikelihoodState) []byte {
+	v := []byte{flag(st.Complete, 1)}
+	for _, n := range []uint64{
+		uint64(st.RewardPot), st.CapturedSlot, st.BoundarySlot,
+	} {
+		v = appendU64(v, n)
+	}
+	return v
+}
+
+func decodeRewardLikelihoodState(
+	k, v []byte,
+) (*models.RewardLikelihoodState, error) {
+	epoch, pool, err := badgerutxo.DecodeRewardLikelihoodKey(k)
+	if err != nil {
+		return nil, err
+	}
+	if pool != nil {
+		return nil, errRewardInputRow
+	}
+	c := rewardCursor{b: v}
+	f := c.u8()
+	out := &models.RewardLikelihoodState{Epoch: epoch, Complete: f&1 != 0}
+	out.RewardPot = types.Uint64(c.u64())
+	out.CapturedSlot = c.u64()
+	out.BoundarySlot = c.u64()
+	return out, c.err()
+}
+
+func encodeRewardPoolLikelihood(p *models.RewardPoolLikelihood) []byte {
+	v := appendU64(nil, math.Float64bits(p.PerformanceEstimate))
+	return append(v, p.LogWeights...)
+}
+
+func decodeRewardPoolLikelihood(
+	k, v []byte,
+) (*models.RewardPoolLikelihood, error) {
+	epoch, pool, err := badgerutxo.DecodeRewardLikelihoodKey(k)
+	if err != nil {
+		return nil, err
+	}
+	if pool == nil || len(v) < 8 {
+		return nil, errRewardInputRow
+	}
+	return &models.RewardPoolLikelihood{
+		Epoch:               epoch,
+		PoolKeyHash:         slices.Clone(pool),
+		PerformanceEstimate: math.Float64frombits(binary.BigEndian.Uint64(v)),
+		LogWeights:          slices.Clone(v[8:]),
+	}, nil
+}
+
 func encodeRewardFailure(slot uint64, reason string) []byte {
 	return append(appendU64(nil, slot), reason...)
 }
@@ -321,9 +373,26 @@ type rewardInputRows struct {
 	written map[string][]byte
 	// bulk marks the epochs whose stake rows are written under a tombstone.
 	bulk map[uint64]bool
-	// stakes counts the stake rows an earlier change of the commit put or
-	// wiped, by epoch: -1 once wiped.
+	// wiped marks the epochs whose stake rows an earlier change of the commit
+	// wiped.
 	wiped map[uint64]bool
+	// asOf is the slot a rollback in the same commit leaves the set at, nil
+	// without one: the rows the commit's changes start from are those of the
+	// set as of it, not the committed ones.
+	asOf *uint64
+	// marks are the stake epoch marks as the commit's changes left them, read
+	// on first use.
+	marks map[uint64]*stakeMark
+	// spanStaged is set once a change of the commit put stake spans, which
+	// the committed rows no longer describe.
+	spanStaged bool
+	// closed are the spans the commit closed.
+	closed []closedSpan
+	// replacedAt is the slot of the capture the commit stores for an epoch
+	// it replaces: the slot a rollback undoes the replacement at.
+	replacedAt map[uint64]uint64
+	// capture are the commit's changes to the stake capture record.
+	capture []badgerutxo.StakeCaptureOp
 }
 
 func (b *rewardInputRows) get(k []byte) ([]byte, bool, error) {
@@ -444,7 +513,15 @@ func (b *rewardInputRows) apply(c ledger.RewardInputChange) error {
 			if err != nil {
 				return err
 			}
-			b.del(ledger.RewardInputSlot(p.CapturedSlot, p.BoundarySlot), k)
+			// Journaled at the replacement's slot, so a rollback that undoes
+			// the replacement brings the row back.
+			b.del(max(
+				ledger.RewardInputSlot(p.CapturedSlot, p.BoundarySlot),
+				b.replacedAt[c.Epoch],
+			), k)
+		}
+		if err := b.voidDelta(c.Epoch, b.replacedAt[c.Epoch]); err != nil {
+			return err
 		}
 		b.rows = append(b.rows, badgerutxo.RowPut{
 			Key:        badgerutxo.RewardStakeInputEpochPrefix(c.Epoch),
@@ -454,12 +531,46 @@ func (b *rewardInputRows) apply(c ledger.RewardInputChange) error {
 		delete(b.bulk, c.Epoch)
 	case ledger.RewardInputStakes:
 		return b.stakes(c)
+	case ledger.RewardInputStakeDelta:
+		return b.stakeDelta(c)
+	case ledger.RewardInputCapture:
+		b.stakeCapture(c)
 	case ledger.RewardInputPending:
 		return b.pending(c.Pending)
+	case ledger.RewardInputLikelihood:
+		return b.likelihood(c.Likelihood, c.LikelihoodPools)
 	case ledger.RewardInputPrune:
 		return b.prune(c.PruneBelow)
 	default:
 		return fmt.Errorf("utxoset: unknown reward input change %d", c.Kind)
+	}
+	return nil
+}
+
+// likelihood writes state and replaces the pool rows of its epoch, every
+// row journaled at the state's boundary slot.
+func (b *rewardInputRows) likelihood(
+	state *models.RewardLikelihoodState,
+	pools []*models.RewardPoolLikelihood,
+) error {
+	slot := state.BoundarySlot
+	keys, err := b.keys(badgerutxo.RewardLikelihoodPoolPrefix(state.Epoch))
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		b.del(slot, k)
+	}
+	b.put(
+		slot, badgerutxo.RewardLikelihoodStateKey(state.Epoch),
+		encodeRewardLikelihoodState(state),
+	)
+	for _, p := range pools {
+		k, err := badgerutxo.RewardLikelihoodPoolKey(state.Epoch, p.PoolKeyHash)
+		if err != nil {
+			return err
+		}
+		b.put(slot, k, encodeRewardPoolLikelihood(p))
 	}
 	return nil
 }
@@ -496,6 +607,24 @@ func (b *rewardInputRows) pending(
 }
 
 func (b *rewardInputRows) stakes(c ledger.RewardInputChange) error {
+	if c.Complete {
+		done, err := b.stakeSet(c)
+		if err != nil || done {
+			return err
+		}
+	}
+	var converted map[uint64]bool
+	for _, s := range c.Stakes {
+		if !converted[s.Epoch] {
+			if converted == nil {
+				converted = map[uint64]bool{}
+			}
+			converted[s.Epoch] = true
+			if err := b.convertDelta(s.Epoch); err != nil {
+				return err
+			}
+		}
+	}
 	for _, s := range c.Stakes {
 		slot := ledger.RewardInputSlot(s.CapturedSlot, s.BoundarySlot)
 		k, err := badgerutxo.RewardStakeInputKey(
@@ -570,26 +699,79 @@ func (b *rewardInputRows) prune(below uint64) error {
 			)
 		}
 	}
-	return nil
+	return b.pruneSpans(below)
 }
 
-// rewardInputPuts converts the commit's reward input changes.
+// stakeCapture turns a change to the capture record into the op the store
+// applies once the commit is in.
+func (b *rewardInputRows) stakeCapture(c ledger.RewardInputChange) {
+	creds := func(refs []models.StakeCredentialRef) []badgerutxo.CaptureCredential {
+		out := make([]badgerutxo.CaptureCredential, 0, len(refs))
+		for _, ref := range refs {
+			out = append(out, badgerutxo.CaptureCredential{
+				Tag: ref.Tag, Key: slices.Clone(ref.Key),
+			})
+		}
+		return out
+	}
+	op := badgerutxo.StakeCaptureOp{Epoch: c.Epoch}
+	if c.Capture.Begin {
+		op.Kind = badgerutxo.StakeCaptureBegin
+		op.BaseEpoch, op.HasBase = c.Capture.BaseEpoch, c.Capture.HasBase
+		op.ExpiryEpoch = c.Capture.ExpiryEpoch
+	} else {
+		op.Kind = badgerutxo.StakeCaptureFinish
+		op.Valid = c.Capture.Valid
+		op.Owners = creds(c.Capture.Owners)
+		op.Sticky = creds(c.Capture.Sticky)
+	}
+	b.capture = append(b.capture, op)
+}
+
+// rewardInputPuts converts the commit's reward input changes into row puts and
+// changes to the stake capture record.
 func (s *Set) rewardInputPuts(
 	lc ledger.LedgerChanges,
-) ([]badgerutxo.RowPut, error) {
+) ([]badgerutxo.RowPut, []badgerutxo.StakeCaptureOp, error) {
 	if len(lc.RewardInputs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	b := &rewardInputRows{
 		s: s, written: map[string][]byte{},
 		bulk: map[uint64]bool{}, wiped: map[uint64]bool{},
 	}
-	for _, c := range lc.RewardInputs {
-		if err := b.apply(c); err != nil {
-			return nil, err
+	for _, evt := range lc.Utxo {
+		if evt.Cause == ledger.UtxoChangeRollback &&
+			(b.asOf == nil || evt.Point.Slot < *b.asOf) {
+			slot := evt.Point.Slot
+			b.asOf = &slot
 		}
 	}
-	return b.rows, nil
+	b.replacedAt = map[uint64]uint64{}
+	for _, c := range lc.RewardInputs {
+		if c.Kind == ledger.RewardInputSnapshot {
+			b.replacedAt[c.Snapshot.Epoch] = max(
+				b.replacedAt[c.Snapshot.Epoch],
+				ledger.RewardInputSlot(
+					c.Snapshot.CapturedSlot, c.Snapshot.BoundarySlot,
+				),
+			)
+		}
+		if c.Kind == ledger.RewardInputStakes {
+			for _, in := range c.Stakes {
+				b.replacedAt[in.Epoch] = max(
+					b.replacedAt[in.Epoch],
+					ledger.RewardInputSlot(in.CapturedSlot, in.BoundarySlot),
+				)
+			}
+		}
+	}
+	for _, c := range lc.RewardInputs {
+		if err := b.apply(c); err != nil {
+			return nil, nil, err
+		}
+	}
+	return b.rows, b.capture, nil
 }
 
 // ensureRewardInputs loads the reward snapshot inputs the reward round can
@@ -644,7 +826,7 @@ func (s *Set) ensureRewardInputs(
 			}
 			n, err := s.loadRewardEpoch(
 				ldb, txn, e.EpochId,
-				s.retainRewards || e.EpochId+uint64(ledger.RewardInputEpochWindow) >= newest,
+				e.EpochId+uint64(ledger.RewardInputEpochWindow) >= newest,
 				put, tombstone,
 			)
 			if err != nil {
@@ -666,7 +848,7 @@ func (s *Set) ensureRewardInputs(
 
 // loadPendingStakeInputs carries the pending stake-input record into the set,
 // so an epoch whose stake rows were only partly written stays marked
-// incomplete after the sync_state key is drained.
+// incomplete in the set.
 func (s *Set) loadPendingStakeInputs(
 	ldb ledgerdb.LedgerDB,
 	txn ledgerdb.Txn,
@@ -859,6 +1041,47 @@ func (s *Set) RewardPots(
 	return decodeRewardPots(k, v)
 }
 
+// RewardLikelihoodStates returns every likelihood state the set holds,
+// oldest epoch first.
+func (s *Set) RewardLikelihoodStates(
+	asOf *uint64,
+) ([]*models.RewardLikelihoodState, error) {
+	var out []*models.RewardLikelihoodState
+	err := s.rewardRows(
+		badgerutxo.RewardLikelihoodStatePrefix(), asOf,
+		func(k, v []byte) error {
+			st, err := decodeRewardLikelihoodState(k, v)
+			if err != nil {
+				return err
+			}
+			out = append(out, st)
+			return nil
+		},
+	)
+	return out, err
+}
+
+// RewardPoolLikelihoodRows returns the pool likelihoods of epoch's state,
+// ordered by pool.
+func (s *Set) RewardPoolLikelihoodRows(
+	epoch uint64,
+	asOf *uint64,
+) ([]*models.RewardPoolLikelihood, error) {
+	var out []*models.RewardPoolLikelihood
+	err := s.rewardRows(
+		badgerutxo.RewardLikelihoodPoolPrefix(epoch), asOf,
+		func(k, v []byte) error {
+			p, err := decodeRewardPoolLikelihood(k, v)
+			if err != nil {
+				return err
+			}
+			out = append(out, p)
+			return nil
+		},
+	)
+	return out, err
+}
+
 // RewardSnapshotRow returns the snapshot header, nil when the set holds none.
 func (s *Set) RewardSnapshotRow(
 	epoch uint64, typ string, asOf *uint64,
@@ -917,6 +1140,13 @@ func (s *Set) RewardPoolRows(
 func (s *Set) RewardStakeRows(
 	epoch uint64, lo, hi []byte, asOf *uint64,
 ) ([]*models.RewardStakeInput, error) {
+	m, marked, err := s.stakeMarkRow(epoch, asOf)
+	if err != nil {
+		return nil, err
+	}
+	if marked && m.live {
+		return s.readStakeSpans(epoch, m, lo, hi, asOf)
+	}
 	var out []*models.RewardStakeInput
 	prefix := badgerutxo.RewardStakeInputEpochPrefix(epoch)
 	// Keys lead with the pool, so the pool range is a key range: a mainnet
@@ -929,7 +1159,7 @@ func (s *Set) RewardStakeRows(
 	if hi != nil {
 		to = badgerutxo.KeyAfter(append(bytes.Clone(prefix), hi...))
 	}
-	err := s.rewardRowsBetween(
+	err = s.rewardRowsBetween(
 		prefix, from, to, asOf,
 		func(k, v []byte) error {
 			st, err := decodeRewardStake(k, v)
@@ -945,29 +1175,6 @@ func (s *Set) RewardStakeRows(
 		},
 	)
 	return out, err
-}
-
-// RewardStakeSlotBounds returns the slots the epoch's first and last stake
-// rows, in key order, were captured at, and false when the epoch holds none.
-// It reads those two rows only.
-func (s *Set) RewardStakeSlotBounds(
-	epoch uint64,
-) (first, last uint64, found bool, err error) {
-	fk, fv, lk, lv, found, err := s.store.EdgeRows(
-		badgerutxo.RewardStakeInputEpochPrefix(epoch),
-	)
-	if err != nil || !found {
-		return 0, 0, false, err
-	}
-	f, err := decodeRewardStake(fk, fv)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	l, err := decodeRewardStake(lk, lv)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	return f.CapturedSlot, l.CapturedSlot, true, nil
 }
 
 // RewardStakePending returns the snapshots whose stake rows are still being
@@ -1011,6 +1218,21 @@ func (s *Set) RewardInputEpochs() (snapshots, pots []uint64, err error) {
 			return nil, nil, err
 		}
 	}
+	err = s.store.Rows(
+		badgerutxo.RewardStakeEpochMarkPrefix(),
+		func(k, v []byte) error {
+			m, err := decodeStakeMark(v)
+			if err != nil || !m.live {
+				return err
+			}
+			e, err := badgerutxo.DecodeRewardStakeEpochKey(k)
+			seen[e] = struct{}{}
+			return err
+		},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
 	for e := range seen {
 		snapshots = append(snapshots, e)
 	}
@@ -1026,9 +1248,10 @@ func (s *Set) RewardInputEpochs() (snapshots, pots []uint64, err error) {
 	return snapshots, pots, err
 }
 
-// StaleRewardSnapshotEpochs lists, oldest first, the epochs whose mark
-// snapshot header carries a calculation version other than version.
-func (s *Set) StaleRewardSnapshotEpochs(version uint) ([]uint64, error) {
+// StaleStakeSnapshotEpochs lists, oldest first, the epochs holding a mark
+// reward snapshot header, or a mark, set or go pool stake snapshot row, whose
+// calculation version is not version.
+func (s *Set) StaleStakeSnapshotEpochs(version uint) ([]uint64, error) {
 	snapshots, _, err := s.RewardInputEpochs()
 	if err != nil {
 		return nil, err
@@ -1043,7 +1266,24 @@ func (s *Set) StaleRewardSnapshotEpochs(version uint) ([]uint64, error) {
 			stale = append(stale, epoch)
 		}
 	}
-	return stale, nil
+	err = s.store.EachSnapshot(func(r badgerutxo.SnapshotRow) error {
+		if r.Type == models.PoolStakeSnapshotTypeActive {
+			return nil
+		}
+		sn, err := decodeSnapshot(r)
+		if err != nil {
+			return err
+		}
+		if sn.CalculationVersion != version {
+			stale = append(stale, r.Epoch)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(stale)
+	return slices.Compact(stale), nil
 }
 
 var _ ledger.RewardInputsReader = (*Set)(nil)

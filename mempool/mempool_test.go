@@ -1852,7 +1852,8 @@ func TestMempool_Eviction_OldestTxsEvictedFirst(t *testing.T) {
 
 	m.Lock()
 	m.consumersMutex.Lock()
-	m.evictOldestLocked(200)
+	var observations []mutationObservation
+	m.evictOldestLocked(200, &observations)
 
 	// Should have evicted tx-sized-0, tx-sized-1, tx-sized-2
 	require.Equal(
@@ -2062,8 +2063,11 @@ func TestMempool_TTL_ExpiredTransactionsRemoved(t *testing.T) {
 		"current size should be 0",
 	)
 	m.RUnlock()
-	assert.Equal(
-		t, float64(3), testutil.ToFloat64(m.metrics.txsExpired),
+	// The cleanup goroutine increments the counter after it releases the
+	// mempool lock, so the counter can trail the emptied transaction list.
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(m.metrics.txsExpired) == 3
+	}, 2*time.Second, 10*time.Millisecond,
 		"expired counter should be 3",
 	)
 }
@@ -2118,7 +2122,7 @@ func TestMempool_TTL_ConsumerIndexAdjustedOnExpiry(t *testing.T) {
 		require.NotNil(t, tx)
 	}
 
-	m.removeExpiredTransactions()
+	m.removeExpiredTransactions(t.Context())
 	m.RLock()
 	require.Len(t, m.transactions, 3, "expired transactions should be removed")
 	m.RUnlock()
@@ -2168,7 +2172,7 @@ func TestMempool_TTL_LastSeenUpdatePreventsExpiry(t *testing.T) {
 	m.txByHash["refresh-tx"].LastSeen = time.Now()
 	m.Unlock()
 
-	m.removeExpiredTransactions()
+	m.removeExpiredTransactions(t.Context())
 
 	m.RLock()
 	defer m.RUnlock()
@@ -2223,10 +2227,10 @@ func TestMempool_TTL_ConcurrentExpiryAndAddition(t *testing.T) {
 		<-start
 		<-expiredInserted
 		for range 200 {
-			m.removeExpiredTransactions()
+			m.removeExpiredTransactions(t.Context())
 		}
 		<-addDone
-		m.removeExpiredTransactions()
+		m.removeExpiredTransactions(t.Context())
 	})
 
 	// Goroutine reading transactions via consumer
@@ -2550,7 +2554,7 @@ func TestMempool_RemovalsContinueDuringRevalidation(t *testing.T) {
 				m.transactions[0].LastSeen = time.Now().Add(-time.Hour)
 				m.transactionTTL = time.Minute
 				m.Unlock()
-				m.removeExpiredTransactions()
+				m.removeExpiredTransactions(t.Context())
 			},
 		},
 	}
@@ -3684,8 +3688,7 @@ func TestCatchupBudgetAccountsForRoundsAlreadySpent(t *testing.T) {
 // any work is pending, the recomputed budget is strictly greater than the round
 // the loop has reached, so `round < catchupRounds` can never end the loop. The
 // terminators are an empty journal, the journal cap, or a replay error. If this
-// ever fails, the loop gained a new exit that the surrounding comments and the
-// ARCHITECTURE.md note do not describe.
+// ever fails, the loop gained a new exit beyond those terminators.
 func TestCatchupBudgetAlwaysExceedsCurrentRound(t *testing.T) {
 	t.Parallel()
 	for _, deltaCap := range []int{1, 8, 64, 4096} {

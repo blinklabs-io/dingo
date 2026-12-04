@@ -123,6 +123,30 @@ LIMIT 1`,
 	return models.PointerStakeCountedInEra(uint(eraID.Int64)), nil
 }
 
+// queueUtxoPointer queues the pointer row persistUtxoPointer writes.
+func queueUtxoPointer(
+	rows *rowBatch,
+	utxoID int64,
+	pointer *models.UtxoPointer,
+) {
+	if pointer == nil {
+		return
+	}
+	slot, err := checkedInt64(pointer.Slot)
+	if err != nil {
+		return
+	}
+	txIndex, err := checkedInt64(pointer.TxIndex)
+	if err != nil {
+		return
+	}
+	certIndex, err := checkedInt64(pointer.CertIndex)
+	if err != nil {
+		return
+	}
+	rows.add(utxoPointerShape, utxoID, slot, txIndex, certIndex)
+}
+
 // persistUtxoPointer records the certificate position a pointer address names.
 //
 // The position is a property of the address, so re-applying the same output
@@ -260,7 +284,7 @@ func pointerStakeInputsSQL(
  JOIN utxo
    ON utxo.id = utxo_pointer.utxo_id
   AND utxo.added_slot <= ?
-  AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)
+  AND `+liveAtSlot+`
  JOIN certs
    ON certs.slot = utxo_pointer.ptr_slot
   AND certs.cert_index = utxo_pointer.ptr_cert_index
@@ -304,7 +328,7 @@ JOIN pointer_resolution
 JOIN utxo
   ON utxo.id = pointer_resolution.utxo_id
  AND utxo.added_slot <= ?
- AND (utxo.deleted_slot = 0 OR utxo.deleted_slot > ?)
+ AND ` + liveAtSlot + `
 ` + expiryJoin + expiryPredicate
 	args = append(args, slotValue, slotValue)
 	if expiryEpoch > 0 {
@@ -323,8 +347,8 @@ JOIN utxo
 // certificate history at the slot being evaluated -- a registration or
 // de-registration anywhere can change which credential an existing pointer
 // output belongs to -- and reward_live_stake is an incrementally maintained
-// aggregate keyed on (credential_tag, staking_key) with its own consistency
-// verifier (RewardLiveStakeNeedsBackfill) that has no notion of "as of slot".
+// aggregate keyed on (credential_tag, staking_key) that has no notion of
+// "as of slot".
 // Rather than teach that aggregate to react to registration/de-registration/
 // era-translation events out of band, this recomputes the same
 // activeDelegationSQL/pointerResolutionSQL join the historical fallback
@@ -345,9 +369,6 @@ func (s *Store) GetPointerStakeInputsForPools(
 ) ([]*models.RewardStakeInput, error) {
 	if len(poolKeyHashes) == 0 {
 		return nil, nil
-	}
-	if err := s.refuseDrained("account", "stake_registration"); err != nil {
-		return nil, err
 	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {

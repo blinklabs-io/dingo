@@ -15,6 +15,7 @@
 package badgerutxo
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -254,119 +255,447 @@ func (s *Store) SetAfterBootstrapFlushForTest(fn func() error) {
 	s.afterBootstrapFlush = fn
 }
 
-// WriteLegacyRewardRecordsForTest stores records as a store from before
-// sequences and the sequence index wrote them: the amount only, no number, no
-// index entry, and clears the marks that say the index is built.
-func (s *Store) WriteLegacyRewardRecordsForTest(recs []RewardRecord) error {
-	return s.db.Update(func(txn *badger.Txn) error {
-		for _, r := range recs {
-			v := make([]byte, rewardRecordAmountLen)
-			v[7] = byte(r.Amount) //nolint:gosec // a small test amount
-			if err := txn.Set(rewardRecordKey(r), v); err != nil {
-				return err
-			}
-		}
-		if err := txn.Delete(rewardSeqKey); err != nil {
-			return err
-		}
-		return txn.Delete(rewardIndexedKey)
-	})
+// WithMigrationHookForTest runs fn after each layout migration step; an error
+// from it stops the migration there, as a crash would.
+func WithMigrationHookForTest(fn func(step string) error) Option {
+	return func(s *Store) { s.migrationHook = fn }
 }
 
-// DeleteExportFloorForTest removes the export floor, as a store written
-// before it existed lacks it.
-func (s *Store) DeleteExportFloorForTest() error {
+// WriteRetiredLayoutForTest writes rows and markers in the layout the
+// migration retires: reward records carrying a sequence number with their
+// index and consumer marks, DRep history rows with their journal entry, the
+// pool stake snapshot capture index with headed values, import baselines with
+// delegations and their journal entry, and the retired markers. It clears the
+// layout mark, as a store from before the migration lacks it.
+func (s *Store) WriteRetiredLayoutForTest(
+	record RewardRecord,
+	snapshot SnapshotRow,
+	baselineKey []byte,
+	baseline []byte,
+	journalSlot uint64,
+) error {
 	return s.db.Update(func(txn *badger.Txn) error {
-		return txn.Delete(exportFloorKey)
-	})
-}
-
-// PutLegacySnapshotRowForTest stores r as a store wrote it before capture
-// slots were kept: the value alone, with no index entry.
-func (s *Store) PutLegacySnapshotRowForTest(r SnapshotRow) error {
-	return s.db.Update(func(txn *badger.Txn) error {
-		return txn.Set(snapshotKey(r), r.Value)
-	})
-}
-
-// PutUnindexedSnapshotRowForTest stores r as an interrupted backfill leaves
-// it: with its capture slot and no index entry.
-func (s *Store) PutUnindexedSnapshotRowForTest(r SnapshotRow) error {
-	return s.db.Update(func(txn *badger.Txn) error {
-		return txn.Set(snapshotKey(r), encodeSnapshotValue(r.CapturedSlot, r.Value))
-	})
-}
-
-// ClearSnapshotSlotsMarkerForTest removes the marker that says every
-// snapshot row is indexed.
-func (s *Store) ClearSnapshotSlotsMarkerForTest() error {
-	return s.db.Update(func(txn *badger.Txn) error {
-		return txn.Delete(snapshotSlotsKey)
-	})
-}
-
-// SnapshotIndexMismatchForTest compares the capture index with the rows that
-// carry a capture slot and returns what differs: a row with no entry, or an
-// entry with no row or the wrong slot. It is empty when they agree.
-func (s *Store) SnapshotIndexMismatchForTest() ([]string, error) {
-	var out []string
-	err := s.db.View(func(txn *badger.Txn) error {
-		_, err := txn.Get(snapshotSlotsKey)
-		marked := err == nil
-		if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-			return err
-		}
-		want := map[string]bool{}
-		err = eachPrefix(txn, []byte{SnapshotTag}, func(k, v []byte) error {
-			idx, err := snapshotSlotKeyOf(k, v)
-			if idx != nil {
-				want[string(idx)] = true
-			} else if err == nil && marked {
-				out = append(out, fmt.Sprintf("indexed store has legacy row: %x", k))
-			}
-			return err
-		})
+		k, err := rewardRecordKey(record)
 		if err != nil {
 			return err
 		}
-		err = eachPrefix(txn, []byte{SnapshotSlotTag}, func(k, _ []byte) error {
-			if !want[string(k)] {
-				out = append(out, fmt.Sprintf("entry without row: %x", k))
+		v := binary.BigEndian.AppendUint64(nil, record.Amount)
+		v = append(v, 0)
+		v = binary.BigEndian.AppendUint64(v, 7)
+		if err := txn.Set(k, v); err != nil {
+			return err
+		}
+		if err := txn.Set(append([]byte("mrwq"), 0, 0, 0, 0, 0, 0, 0, 7), k); err != nil {
+			return err
+		}
+		sk := snapshotKey(snapshot)
+		header := append([]byte{snapshotHeaderMark}, binary.BigEndian.AppendUint64(nil, 55)...)
+		if err := txn.Set(sk, append(header, snapshot.Value...)); err != nil {
+			return err
+		}
+		idx := append(binary.BigEndian.AppendUint64([]byte{retiredSnapshotSlotTag}, 55), sk[1:]...)
+		if err := txn.Set(idx, nil); err != nil {
+			return err
+		}
+		hist := append(binary.BigEndian.AppendUint64([]byte{retiredDRepHistoryTag}, journalSlot), 2)
+		if err := txn.Set(hist, nil); err != nil {
+			return err
+		}
+		if err := txn.Set(stateJournalKey(journalSlot, hist), []byte{0}); err != nil {
+			return err
+		}
+		if err := txn.Set(baselineKey, baseline); err != nil {
+			return err
+		}
+		if err := txn.Set(
+			stateJournalKey(journalSlot, baselineKey), append([]byte{1}, baseline...),
+		); err != nil {
+			return err
+		}
+		for _, m := range retiredMarkers {
+			if err := txn.Set(m, []byte{1}); err != nil {
+				return err
 			}
-			delete(want, string(k))
+		}
+		return txn.Delete(layoutKey)
+	})
+}
+
+// RetiredKeysForTest lists the keys the layout migration retires that the
+// store still holds.
+func (s *Store) RetiredKeysForTest() ([]string, error) {
+	var out []string
+	err := s.db.View(func(txn *badger.Txn) error {
+		for _, m := range retiredMarkers {
+			if _, err := txn.Get(m); err == nil {
+				out = append(out, string(m))
+			} else if !errors.Is(err, badger.ErrKeyNotFound) {
+				return err
+			}
+		}
+		for _, p := range retiredPrefixes {
+			if err := eachPrefix(txn, p, func(k, _ []byte) error {
+				out = append(out, fmt.Sprintf("%x", k))
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return eachPrefix(txn, []byte{StateJournalTag}, func(k, _ []byte) error {
+			if len(k) > 9 && k[9] == retiredDRepHistoryTag {
+				out = append(out, fmt.Sprintf("%x", k))
+			}
 			return nil
 		})
-		for k := range want {
-			out = append(out, fmt.Sprintf("row without entry: %x", k))
+	})
+	return out, err
+}
+
+// RawValueForTest returns the value stored under key.
+func (s *Store) RawValueForTest(key []byte) ([]byte, bool, error) {
+	var v []byte
+	var ok bool
+	err := s.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get(key)
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ok = true
+		v, err = item.ValueCopy(nil)
+		return err
+	})
+	return v, ok, err
+}
+
+// StateJournalKeyForTest is the state journal key of the row under pk at slot.
+func StateJournalKeyForTest(slot uint64, pk []byte) []byte {
+	return stateJournalKey(slot, pk)
+}
+
+// SnapshotKeyForTest is the key of r.
+func SnapshotKeyForTest(r SnapshotRow) []byte { return snapshotKey(r) }
+
+// RewardRecordKeyForTest is the key of r.
+func RewardRecordKeyForTest(r RewardRecord) ([]byte, error) {
+	return rewardRecordKey(r)
+}
+
+// PutRawForTest stores value under key.
+func (s *Store) PutRawForTest(key, value []byte) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return txn.Set(key, value)
+	})
+}
+
+// StopIndexBuildAfterForTest makes the output index build of a store opened
+// with it stop with err once n batches are written.
+func StopIndexBuildAfterForTest(n int, err error) Option {
+	return func(s *Store) {
+		s.afterIndexBatch = func(done int) error {
+			if done >= n {
+				return err
+			}
+			return nil
+		}
+	}
+}
+
+// TopSeeksForTest returns how many journal and state journal scans have
+// started at the top of their prefix since the process began.
+func TopSeeksForTest() uint64 {
+	return topSeeks.Load()
+}
+
+// RawSetAccountForTest writes an account row outside the store's write
+// transaction, as a writer that skips the DRep power rows would.
+func (s *Store) RawSetAccountForTest(r AccountRow) error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		return setAccount(txn, r.Tag, r.Key, &r)
+	})
+}
+
+// auditPoolStake fails when the maintained rows differ from a recompute.
+func (s *Store) auditPoolStake(txn *badger.Txn) error {
+	want, err := s.recomputePoolStake(txn, nil)
+	if err != nil {
+		return err
+	}
+	got := poolStakeState{}
+	err = eachPrefix(txn, []byte{PoolStakeTag}, func(k, v []byte) error {
+		if len(k) < 2 || int(k[1]) != len(k)-2 {
+			return errors.New("badgerutxo: malformed pool stake key")
+		}
+		stake, delegators, funded, err := decodePoolStake(v)
+		got[string(k[2:])] = poolDelta{ //nolint:gosec // lovelace and counts fit int64
+			int64(stake), int64(delegators), int64(funded), //nolint:gosec // lovelace and counts fit int64
 		}
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return out, nil
-}
-
-// AddedIndexFloorForTest returns the floor the family's index of rows below
-// the floor was built at, and whether one is held.
-func (s *Store) AddedIndexFloorForTest(family byte) (uint64, bool) {
-	s.added.mu.Lock()
-	defer s.added.mu.Unlock()
-	idx := s.added.fam[family]
-	if idx == nil {
-		return 0, false
+	if len(got) != len(want.pools) {
+		return fmt.Errorf(
+			"badgerutxo: %d pool stake rows kept, %d recomputed",
+			len(got), len(want.pools),
+		)
 	}
-	return idx.floor, true
+	for pool, w := range want.pools {
+		if g, ok := got[pool]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: pool %x holds %+v, recomputed %+v", pool, g, w,
+			)
+		}
+	}
+	gotExp := map[poolExpKey]poolDelta{}
+	err = eachPrefix(txn, []byte{PoolExpiringTag}, func(k, v []byte) error {
+		if len(k) < 10 || int(k[1]) != len(k)-10 {
+			return errors.New("badgerutxo: malformed pool expiring key")
+		}
+		stake, delegators, funded, err := decodePoolStake(v)
+		gotExp[poolExpKey{string(k[2 : len(k)-8]), binary.BigEndian.Uint64(k[len(k)-8:])}] = poolDelta{ //nolint:gosec // lovelace and counts fit int64
+			int64(stake), int64(delegators), int64(funded), //nolint:gosec // lovelace and counts fit int64
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotExp) != len(want.expiring) {
+		return fmt.Errorf(
+			"badgerutxo: %d pool expiring rows kept, %d recomputed",
+			len(gotExp), len(want.expiring),
+		)
+	}
+	for k, w := range want.expiring {
+		if g, ok := gotExp[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: pool %x expiring at %d holds %+v, recomputed %+v",
+				k.pool, k.exp, g, w,
+			)
+		}
+	}
+	gotIndex := map[string]struct{}{}
+	err = eachPrefix(txn, []byte{AccountExpiryTag}, func(k, _ []byte) error {
+		gotIndex[string(k)] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotIndex) != len(want.index) {
+		return fmt.Errorf(
+			"badgerutxo: %d account expiry keys kept, %d recomputed",
+			len(gotIndex), len(want.index),
+		)
+	}
+	for k := range want.index {
+		if _, ok := gotIndex[k]; !ok {
+			return fmt.Errorf("badgerutxo: account expiry key %x missing", k)
+		}
+	}
+	return nil
 }
 
-// SetAfterRowsGenerationForTest sets fn to run when EachRowChangedIn has read
-// the rows' generation and not yet begun its transaction.
-func (s *Store) SetAfterRowsGenerationForTest(fn func()) {
-	s.added.afterGen = fn
+// AuditPoolStake fails when the maintained pool stake rows differ from a
+// recompute from the account and stake sum rows. It reads every account, so
+// only tests and checks call it. It reports nothing while the rows are not
+// kept.
+func (s *Store) AuditPoolStake() error {
+	return s.view(func(txn *badger.Txn) error {
+		if _, err := txn.Get(poolStakeKey); err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			return err
+		}
+		return s.auditPoolStake(txn)
+	})
 }
 
-// SetBeforeAddedIndexForTest sets fn to run inside the transaction of a read
-// below the floor, before it looks up the family's index.
-func (s *Store) SetBeforeAddedIndexForTest(fn func()) {
-	s.added.beforeIndex = fn
+// PoolStakeKept reports whether the store keeps pool stake rows that agree
+// with their inputs.
+func (s *Store) PoolStakeKept() (bool, error) {
+	return s.hasMarker(poolStakeKey)
+}
+
+// auditPower fails when the maintained rows differ from a recompute.
+func (s *Store) auditPower(txn *badger.Txn) error {
+	want, err := s.recomputePower(txn, nil)
+	if err != nil {
+		return err
+	}
+	gotContribs := make(map[string]contribution)
+	err = eachPrefix(txn, []byte{DRepContribTag}, func(k, v []byte) error {
+		c, err := decodeContribution(v)
+		gotContribs[string(k[1:])] = c
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotContribs) != len(want.contribs) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep contributions kept, %d recomputed",
+			len(gotContribs), len(want.contribs),
+		)
+	}
+	for k, w := range want.contribs {
+		if g, ok := gotContribs[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep contribution of %x is %+v, recomputed %+v",
+				k, g, w,
+			)
+		}
+	}
+	gotTotals := make(map[drepRef]powerDelta)
+	err = eachPrefix(txn, []byte{DRepPowerTag}, func(k, v []byte) error {
+		d, err := decodeDRepRef(k[1], k[2:])
+		if err != nil {
+			return err
+		}
+		power, count, err := decodePower(v)
+		gotTotals[d] = powerDelta{int64(power), int64(count)} //nolint:gosec // lovelace and counts fit int64
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotTotals) != len(want.totals) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep totals kept, %d recomputed",
+			len(gotTotals), len(want.totals),
+		)
+	}
+	for d, w := range want.totals {
+		if g, ok := gotTotals[d]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x holds %+v, recomputed %+v",
+				d.typ, d.drep, g, w,
+			)
+		}
+	}
+	gotPending := make(map[pendingKey]uint64)
+	err = eachPrefix(txn, []byte{DRepPendingTag}, func(k, v []byte) error {
+		if len(k) < 11 || len(v) != 8 {
+			return errors.New("badgerutxo: malformed DRep pending row")
+		}
+		d, err := decodeDRepRef(k[9], k[10:])
+		gotPending[pendingKey{binary.BigEndian.Uint64(k[1:]), d}] = binary.BigEndian.Uint64(v)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotPending) != len(want.pending) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep pending rows kept, %d recomputed",
+			len(gotPending), len(want.pending),
+		)
+	}
+	for k, w := range want.pending {
+		if g, ok := gotPending[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending of epoch %d holds %d, recomputed %d",
+				k.drep.typ, k.drep.drep, k.epoch, g, w,
+			)
+		}
+	}
+	return auditExpiringPower(txn, want)
+}
+
+// auditExpiringPower fails when the expiration rows differ from want.
+func auditExpiringPower(txn *badger.Txn, want *powerState) error {
+	gotExpiring := make(map[expiringRef]powerDelta)
+	err := eachPrefix(txn, []byte{DRepExpiringTag}, func(k, v []byte) error {
+		if len(k) < 11 {
+			return errors.New("badgerutxo: malformed DRep expiring key")
+		}
+		d, err := decodeDRepRef(k[1], k[2:len(k)-8])
+		if err != nil {
+			return err
+		}
+		power, count, err := decodePower(v)
+		gotExpiring[expiringRef{d, binary.BigEndian.Uint64(k[len(k)-8:])}] = powerDelta{int64(power), int64(count)} //nolint:gosec // lovelace and counts fit int64
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotExpiring) != len(want.expiring) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep expiring rows kept, %d recomputed",
+			len(gotExpiring), len(want.expiring),
+		)
+	}
+	for r, w := range want.expiring {
+		if g, ok := gotExpiring[r]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x expiring at %d holds %+v, recomputed %+v",
+				r.drep.typ, r.drep.drep, r.exp, g, w,
+			)
+		}
+	}
+	gotPending := make(map[expiringPendingKey]uint64)
+	err = eachPrefix(txn, []byte{DRepExpiringPendingTag}, func(k, v []byte) error {
+		if len(k) < 19 || len(v) != 8 {
+			return errors.New("badgerutxo: malformed DRep expiring pending row")
+		}
+		d, err := decodeDRepRef(k[9], k[10:len(k)-8])
+		gotPending[expiringPendingKey{
+			binary.BigEndian.Uint64(k[1:]),
+			expiringRef{d, binary.BigEndian.Uint64(k[len(k)-8:])},
+		}] = binary.BigEndian.Uint64(v)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if len(gotPending) != len(want.expiringPending) {
+		return fmt.Errorf(
+			"badgerutxo: %d DRep expiring pending rows kept, %d recomputed",
+			len(gotPending), len(want.expiringPending),
+		)
+	}
+	for k, w := range want.expiringPending {
+		if g, ok := gotPending[k]; !ok || g != w {
+			return fmt.Errorf(
+				"badgerutxo: DRep %d/%x pending of epoch %d expiring at %d holds %d, recomputed %d",
+				k.ref.drep.typ, k.ref.drep.drep, k.epoch, k.ref.exp, g, w,
+			)
+		}
+	}
+	return nil
+}
+
+// AuditDRepPower fails when the maintained DRep power rows differ from a
+// recompute from the account, sum and reward output rows. It reads every
+// account, so only tests and checks call it. It reports nothing while the
+// rows are not kept.
+func (s *Store) AuditDRepPower() error {
+	return s.view(func(txn *badger.Txn) error {
+		if _, err := txn.Get(drepPowerKey); err != nil {
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				return nil
+			}
+			return err
+		}
+		return s.auditPower(txn)
+	})
+}
+
+// DRepPowerKept reports whether the store keeps DRep power rows that agree
+// with their inputs.
+func (s *Store) DRepPowerKept() (bool, error) {
+	return s.hasMarker(drepPowerKey)
+}
+
+func decodeDRepRef(typ uint8, rest []byte) (drepRef, error) {
+	if len(rest) < 1 || int(rest[0]) != len(rest)-1 {
+		return drepRef{}, errors.New("badgerutxo: malformed DRep power key")
+	}
+	return drepRef{typ: typ, drep: string(rest[1:])}, nil
 }

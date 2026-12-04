@@ -53,6 +53,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 		rewardLiveStakeUpsertQuery,
 		rewardLiveStakeUpsertKeepPoolQuery,
 		rewardLiveStakeUtxoStakeQuery,
+		poolLiveStakeAddQuery,
 		insertUtxoQuery,
 		u.insertIgnore,
 		u.repairConflicted,
@@ -68,11 +69,12 @@ func hotStatementsFor(u *utxoSQL) []string {
 		transactionIdentityInsertSQL,
 		transactionIdentityInsertReturningSQL,
 		transactionIdentityIDSQL,
+		blockIdentityIDSQL,
+		blockIdentityInsertSQL,
 		appliedTransactionInsertSQL,
 		appliedTransactionUpdateSQL,
 		committeeHotAuthorizationDeleteIDQuery,
 		u.getSpendState,
-		u.getSpendStateHash,
 		poolOpCertSequenceInsertSQL,
 		poolOpCertSequenceBySlotSQL,
 		poolUpdateLatestOpCertSequenceSQL,
@@ -108,7 +110,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 	}
 	queries = append(queries, upsertAccountChangedSQLs[:]...)
 	for _, size := range sqliteInListSizes {
-		queries = append(queries, u.stakeConsumedDeltaQuery(size))
+		queries = append(queries, u.spendLookupQuery(size))
 	}
 	for _, table := range transactionWitnessTables {
 		queries = append(queries, TransactionWitnessCleanupSQL(table))
@@ -125,19 +127,17 @@ func hotStatementsFor(u *utxoSQL) []string {
 			queries = append(queries, u.edgeInsertQuery(table, size))
 		}
 	}
-	if !u.sqlite {
-		return append(queries, consumeUtxoSQL)
+	for n := 1; n <= utxoInsertBatchSize; n++ {
+		queries = append(queries, u.spendInsert(n))
 	}
-	queries = append(queries, u.insertResult, u.insertResultIgnore,
-		consumeUtxoSQLiteReturningSQL)
+	if !u.sqlite {
+		return queries
+	}
+	queries = append(
+		queries, u.insertResult, u.insertResultIgnore, utxoSequenceSQL,
+	)
 	for rowCount := 2; rowCount <= utxoInsertBatchSize; rowCount++ {
 		queries = append(queries, insertUtxoBatchQuery(rowCount))
-	}
-	for rowCount := 2; rowCount <= utxoSpendBatchSize; rowCount++ {
-		queries = append(queries,
-			consumeUtxosBatchQuery(rowCount, false),
-			consumeUtxosBatchQuery(rowCount, true),
-		)
 	}
 	return queries
 }
@@ -166,7 +166,6 @@ var hotStatementSet = func() map[string]struct{} {
 func cacheableForDialect(dialect, query string) bool {
 	if dialect != "sqlite" && (isSQLiteBatchQuery(query) ||
 		query == transactionIdentityInsertSQL ||
-		query == consumeUtxoSQLiteReturningSQL ||
 		query == sqliteUtxoSQL.insertResult ||
 		query == sqliteUtxoSQL.insertResultIgnore) {
 		return false
@@ -175,8 +174,7 @@ func cacheableForDialect(dialect, query string) bool {
 }
 
 func isSQLiteBatchQuery(query string) bool {
-	return strings.HasPrefix(query, "-- name: InsertUtxoBatch ") ||
-		strings.HasPrefix(query, "-- name: ConsumeUtxosBatch")
+	return strings.HasPrefix(query, "-- name: InsertUtxoBatch ")
 }
 
 // prepareHotStatements prepares every entry in hotStatements once against
@@ -289,9 +287,10 @@ func (s *Store) buildHotStatements(ctx context.Context) map[string]*sql.Stmt {
 // against the caller's connection. Pool statements enter the shared cache;
 // transaction statements stay in that transaction's cache. Neither needs a
 // second connection while a transaction holds the first.
-// A failed pool prepare is not returned: like the eager pass it is logged and
-// remembered, so the query takes the uncached path, which reports any real SQL
-// error to the caller, and the statement is not re-prepared on every call.
+// A failed pool prepare is remembered, so the query takes the uncached path,
+// which reports the SQL error to the caller, and the statement is not
+// re-prepared on every call. Lazy preparation is for deliberately incomplete
+// test schemas, so it does not duplicate that caller-visible error in logs.
 // Reset, RestoreFrom and Close forget the failures and stop further lazy
 // preparation, matching the eager cache, which they empty without refilling.
 
@@ -374,21 +373,65 @@ func (s *Store) transactionStmt(
 
 // execBatch runs a row-batch INSERT. Inside a write transaction the statement
 // is prepared once per distinct text on that transaction and reused by every
-// later flush in it; each shape has one text per row count, bounded by the
-// dialect's parameter limit, and the cache dies with the transaction. Outside
-// a transaction, or with a nil Store, it is a plain ExecContext, because
-// preparing on the pool while a transaction holds its only connection would
-// deadlock.
+// later flush in it; each shape has a bounded set of texts, one per row
+// count, and the cache dies with the transaction. Outside a transaction, or
+// with a nil Store, it is a plain ExecContext, because preparing on the pool
+// while a transaction holds its only connection would deadlock.
 func (s *Store) execBatch(
 	ctx context.Context,
 	db queryer,
 	query string,
 	args ...any,
 ) error {
+	_, err := runTransactionStmt(
+		ctx, s, db, query,
+		func(stmt *sql.Stmt) (sql.Result, error) {
+			return stmt.ExecContext(ctx, args...)
+		},
+		func() (sql.Result, error) {
+			return db.ExecContext(ctx, query, args...)
+		},
+	)
+	return err
+}
+
+// queryBatch is execBatch for a query that returns rows: a statement a write
+// transaction runs many times, over lists padded to a bounded set of sizes,
+// is parsed once per text in the transaction.
+func (s *Store) queryBatch(
+	ctx context.Context,
+	db queryer,
+	query string,
+	args ...any,
+) (*sql.Rows, error) {
+	return runTransactionStmt(
+		ctx, s, db, query,
+		func(stmt *sql.Stmt) (*sql.Rows, error) {
+			return stmt.QueryContext(ctx, args...)
+		},
+		func() (*sql.Rows, error) {
+			return db.QueryContext(ctx, query, args...)
+		},
+	)
+}
+
+// runTransactionStmt runs query through run on db's transaction's own
+// prepared statement, after db's read barrier, and through plain otherwise:
+// outside a transaction, with a nil Store, when the statement cannot be
+// prepared, or when database/sql closed it with a cancelled transaction.
+func runTransactionStmt[T any](
+	ctx context.Context,
+	s *Store,
+	db queryer,
+	query string,
+	run func(*sql.Stmt) (T, error),
+	plain func() (T, error),
+) (T, error) {
 	if s != nil {
 		if tx, ok := unwrapQueryer(db).(*sql.Tx); ok {
 			if err := overlayReadBarrier(ctx, db, query); err != nil {
-				return err
+				var zero T
+				return zero, err
 			}
 			// The statement is tx's own; database/sql closes it with tx.
 			if stmt, ok := s.transactionStmt(ctx, tx, query); ok { //nolint:sqlclosecheck
@@ -397,19 +440,20 @@ func (s *Store) execBatch(
 					s.sqlOperations.WithLabelValues(op).Inc()
 				}
 				start := time.Now()
-				_, err := stmt.ExecContext(ctx, args...)
+				result, err := inStatementRegion(
+					ctx, query, func() (T, error) { return run(stmt) },
+				)
 				if s.sqlQueryDuration != nil {
 					s.sqlQueryDuration.WithLabelValues(op, name).
 						Observe(time.Since(start).Seconds())
 				}
 				if !isClosedStmtErr(err) {
-					return err
+					return result, err
 				}
 			}
 		}
 	}
-	_, err := db.ExecContext(ctx, query, args...)
-	return err
+	return plain()
 }
 
 // prepareLazily prepares and caches query if it is a cacheable hot statement
@@ -445,13 +489,6 @@ func (s *Store) prepareLazily(
 			s.stmtFailed[query] = struct{}{}
 		}
 		s.stmtMu.Unlock()
-		if ctx.Err() == nil {
-			s.logger.Warn(
-				"sqlstore: skipping prepared-statement cache entry",
-				"dialect", s.dialect.Name(),
-				"error", err,
-			)
-		}
 		return false
 	}
 	if s.stmtsInvalidated || s.closed.Load() {
@@ -809,7 +846,7 @@ func (s *Store) queryRowCached(
 		// invokes Scan.
 		stmt := s.stmtForQueryer(ctx, db, cached) //nolint:sqlclosecheck
 		start := time.Now()
-		row := stmt.QueryRowContext(ctx, args...)
+		row := queryRowInStatementRegion(ctx, query, stmt, args...)
 		release()
 		if s.sqlQueryDuration != nil {
 			s.sqlQueryDuration.WithLabelValues(op, name).
@@ -843,7 +880,13 @@ func (s *Store) execCached(
 		// close.
 		stmt := s.stmtForQueryer(ctx, db, cached) //nolint:sqlclosecheck
 		start := time.Now()
-		result, err := stmt.ExecContext(ctx, args...)
+		result, err := inStatementRegion(
+			ctx,
+			query,
+			func() (sql.Result, error) {
+				return stmt.ExecContext(ctx, args...)
+			},
+		)
 		release()
 		if s.sqlQueryDuration != nil {
 			s.sqlQueryDuration.WithLabelValues(op, name).
@@ -924,7 +967,9 @@ func (s *Store) queryRowsCached(
 		}
 		stmt := s.stmtForQueryer(ctx, db, cached) //nolint:sqlclosecheck
 		start := time.Now()
-		rows, err := stmt.QueryContext(ctx, args...)
+		rows, err := inStatementRegion(ctx, query, func() (*sql.Rows, error) {
+			return stmt.QueryContext(ctx, args...)
+		})
 		release()
 		if s.sqlQueryDuration != nil {
 			s.sqlQueryDuration.WithLabelValues(op, name).

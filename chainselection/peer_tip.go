@@ -301,6 +301,26 @@ func (p *PeerChainTip) ApplyRollback(
 	}
 }
 
+// restoreRollbackBlockNumber gives a rollback point that ApplyRollback left
+// with an unknown block number the block number it has on the node's own
+// chain. Without it the peer's own reference reads 0, and its next header,
+// which continues from that point, is held to the catch-up ceiling instead of
+// to its own frontier: past the ceiling an honest header is then refused
+// rather than held until the ledger catches up. blockNumber 0 means unknown
+// and changes nothing.
+func (p *PeerChainTip) restoreRollbackBlockNumber(
+	point ocommon.Point,
+	blockNumber uint64,
+) {
+	if p == nil || blockNumber == 0 || p.ObservedTip.BlockNumber != 0 ||
+		p.ObservedTip.Point.Slot != point.Slot ||
+		!bytes.Equal(p.ObservedTip.Point.Hash, point.Hash) {
+		return
+	}
+	p.ObservedTip.BlockNumber = blockNumber
+	p.observedTipHistory = []ochainsync.Tip{cloneObservedTip(p.ObservedTip)}
+}
+
 func (p *PeerChainTip) resetObservedPoints() {
 	p.observedPoints = nil
 	p.observedPointsRef = windowRef[ocommon.Point]{}
@@ -620,6 +640,63 @@ func (p *PeerChainTip) observedHistoryConflictsAt(point ocommon.Point) bool {
 		return !bytes.Equal(historyTip.Point.Hash, point.Hash)
 	}
 	return false
+}
+
+// observedHistoriesConflict reports whether a and b's recorded delivered header
+// histories hold different blocks at any slot both retain. Like
+// observedHistoryConflictsAt it is one-sided: only a true result is evidence.
+// Each history is strictly ascending by slot (recordObservedTipHistory drops
+// every entry at or above a new slot), so one merge walk covers the overlap.
+func observedHistoriesConflict(a, b *PeerChainTip) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	i, j := 0, 0
+	for i < len(a.observedTipHistory) && j < len(b.observedTipHistory) {
+		pointA := a.observedTipHistory[i].Point
+		pointB := b.observedTipHistory[j].Point
+		switch {
+		case pointA.Slot < pointB.Slot:
+			i++
+		case pointA.Slot > pointB.Slot:
+			j++
+		default:
+			if len(pointA.Hash) > 0 && len(pointB.Hash) > 0 &&
+				!bytes.Equal(pointA.Hash, pointB.Hash) {
+				return true
+			}
+			i++
+			j++
+		}
+	}
+	return false
+}
+
+// observedBlocksAfter counts the delivered headers this peer's retained
+// history holds in the slot range (fork.Slot, endSlot]. It requires fork
+// itself in the history: the history keeps the latest k+1 delivered tips, so
+// every header after a retained point is retained too and the count is exact.
+// ok is false when fork is not retained.
+func (p *PeerChainTip) observedBlocksAfter(
+	fork ocommon.Point,
+	endSlot uint64,
+) (count uint64, ok bool) {
+	if p == nil {
+		return 0, false
+	}
+	for i, historyTip := range p.observedTipHistory {
+		if !pointsEqual(historyTip.Point, fork) {
+			continue
+		}
+		for _, later := range p.observedTipHistory[i+1:] {
+			if later.Point.Slot > endSlot {
+				break
+			}
+			count++
+		}
+		return count, true
+	}
+	return 0, false
 }
 
 func (p *PeerChainTip) observedDensity(window uint64) uint64 {

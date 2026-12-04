@@ -634,7 +634,9 @@ func TestFetchBlock_ResponseByteBudget(t *testing.T) {
 		{Slot: blocks[1].Slot, Hash: blocks[1].Hash},
 		{Slot: blocks[2].Slot, Hash: blocks[2].Hash},
 	}
-	total := int64(len(blocks[1].Cbor) + len(blocks[2].Cbor))
+	// Each block is charged as its [era, block] envelope, two bytes over the
+	// stored block for a Conway block.
+	total := int64(len(blocks[1].Cbor) + len(blocks[2].Cbor) + 4)
 
 	fetchWith := func(
 		budget int64,

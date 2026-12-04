@@ -541,7 +541,16 @@ func validateParameterChangeExcludesProtocolVersion(
 	_ lcommon.LedgerState,
 	_ lcommon.ProtocolParameters,
 ) error {
-	for i, proposal := range tx.ProposalProcedures() {
+	return validateProposalsExcludeProtocolVersion(tx.ProposalProcedures())
+}
+
+// validateProposalsExcludeProtocolVersion checks one transaction level's
+// proposals, so a Dijkstra sub-transaction is held to the rule
+// validateParameterChangeExcludesProtocolVersion describes.
+func validateProposalsExcludeProtocolVersion(
+	proposals []lcommon.ProposalProcedure,
+) error {
+	for i, proposal := range proposals {
 		var setsProtocolVersion bool
 		switch action := proposal.GovAction().(type) {
 		case *conway.ConwayParameterChangeGovAction:
@@ -869,13 +878,13 @@ func SafeAddExUnits(
 }
 
 // TxSizeForFee computes the transaction size used in the Cardano fee formula.
-// For Alonzo through Conway, toCBORForSizeComputation uses a canonical
-// three-element array [body, witnesses, auxiliary_data]. The retained
-// components keep their exact bytes while non-canonical outer framing and an
-// optional IsValid component do not contribute. Pre-Alonzo transactions use
-// their full CBOR length except when preAlonzoRebuiltWireSize reconstructs a
-// transaction assembled from block components. Dijkstra retains its own
-// three-component envelope behavior.
+// Shelley through Conway use the canonical three-element array
+// [body, witnesses, auxiliary_data] that toCBORForSizeComputation encodes:
+// the retained components keep their exact bytes while non-canonical outer
+// framing and an optional IsValid component do not contribute. A
+// preAlonzoRebuiltWireSize transaction assembled from block components is
+// sized from the same parts. Dijkstra retains its own three-component
+// envelope behavior.
 func TxSizeForFee(tx lcommon.Transaction) uint64 {
 	if size, ok := preAlonzoRebuiltWireSize(tx); ok {
 		return size

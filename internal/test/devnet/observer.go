@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
@@ -58,8 +60,67 @@ type ChainObservers struct {
 	magic     uint32
 	logf      func(format string, args ...any)
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	journal       *experiment.Journal
+	errMu         sync.Mutex
+	err           error
+	sink          func(ChainObservation) error
+	nodeToClient  bool
+	done          <-chan struct{}
+	readyMu       sync.Mutex
+	selectedReady chan struct{}
+	selectedAtTip map[string]bool
+}
+
+// ChainObservation identifies a received header or a full intersection/rollback
+// point. At is callback occurrence, not the later body-fetch completion time.
+type ChainObservation struct {
+	Node    string
+	Session uint64
+	Kind    string
+	At      time.Time
+	Header  *ObservedHeader
+	Point   *ChainPoint
+	Tip     ChainTip
+}
+
+// ObserverOption configures evidence collection for controlled experiments.
+type ObserverOption func(*ChainObservers)
+
+// WithObservationJournal retains every header, rollback and connection boundary
+// independently of the bounded scenario state. NtN follows headers; the
+// selected-chain NtC mode also retains each decoded block's original CBOR.
+// Neither collector is an eligible cluster member.
+func WithObservationJournal(j *experiment.Journal) ObserverOption {
+	return func(o *ChainObservers) { o.journal = j }
+}
+
+// WithChainEvidenceSink feeds a declared external collector. The sink must
+// enqueue without blocking and report overflow; a loss invalidates capture.
+func WithChainEvidenceSink(sink func(ChainObservation) error) ObserverOption {
+	return func(o *ChainObservers) { o.sink = sink }
+}
+
+func (o *ChainObservers) collect(e ChainObservation) error {
+	if o.sink == nil {
+		return nil
+	}
+	if err := o.sink(e); err != nil {
+		o.errMu.Lock()
+		o.err = errors.Join(o.err, err)
+		o.errMu.Unlock()
+		o.cancel()
+		return err
+	}
+	return nil
+}
+
+// WithSelectedChainProtocol uses node-to-client ChainSync, whose reference
+// follower reports the selected ledger-valid chain rather than tentative
+// diffusion headers. Evidence has its own source suffix and collector role.
+func WithSelectedChainProtocol() ObserverOption {
+	return func(o *ChainObservers) { o.nodeToClient = true }
 }
 
 // StartObservers opens a ChainSync session to every endpoint and follows
@@ -71,6 +132,7 @@ func StartObservers(
 	endpoints []NodeEndpoint,
 	magic uint32,
 	logf func(format string, args ...any),
+	opts ...ObserverOption,
 ) *ChainObservers {
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -83,11 +145,17 @@ func StartObservers(
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	o := &ChainObservers{
-		group:     NewChainGroup(names...),
-		endpoints: byName,
-		magic:     magic,
-		logf:      logf,
-		cancel:    cancel,
+		group:         NewChainGroup(names...),
+		endpoints:     byName,
+		magic:         magic,
+		logf:          logf,
+		cancel:        cancel,
+		done:          runCtx.Done(),
+		selectedReady: make(chan struct{}),
+		selectedAtTip: make(map[string]bool),
+	}
+	for _, opt := range opts {
+		opt(o)
 	}
 	for _, ep := range endpoints {
 		o.wg.Add(1)
@@ -97,6 +165,57 @@ func StartObservers(
 		}(ep)
 	}
 	return o
+}
+
+// AwaitSelectedReady waits until every NtC follower has received AwaitReply
+// after its initial selected-chain backlog. Replayed historical blocks cannot
+// masquerade as new adoptions at the beginning of the measurement window.
+func (o *ChainObservers) AwaitSelectedReady(ctx context.Context) error {
+	if !o.nodeToClient {
+		return errors.New("selected-chain readiness requires NtC mode")
+	}
+	if len(o.endpoints) == 0 {
+		return nil
+	}
+	select {
+	case <-o.selectedReady:
+		return nil
+	case <-o.done:
+		if err := o.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Err reports a durable recording failure. Reconnecting cannot repair a lost
+// record, so this error cancels all sessions and invalidates the experiment.
+func (o *ChainObservers) Err() error { o.errMu.Lock(); defer o.errMu.Unlock(); return o.err }
+
+func (o *ChainObservers) record(
+	node string,
+	session uint64,
+	kind string,
+	at time.Time,
+	data any,
+) error {
+	if o.journal == nil {
+		return nil
+	}
+	suffix := ".chainsync"
+	if o.nodeToClient {
+		suffix = ".selected_chain"
+	}
+	err := o.journal.Append(node+suffix, session, kind, at, data)
+	if err != nil {
+		o.errMu.Lock()
+		o.err = errors.Join(o.err, err)
+		o.errMu.Unlock()
+		o.cancel()
+	}
+	return err
 }
 
 // Group returns the observed chains, for waiting on conditions.
@@ -126,8 +245,16 @@ func (o *ChainObservers) follow(ctx context.Context, ep NodeEndpoint) {
 		return
 	}
 	backoff := observerMinBackoff
+	var session uint64
 	for ctx.Err() == nil {
-		established, err := o.session(ctx, ep, chain)
+		session++
+		if err := o.record(ep.Name, session, "chain.connect_attempt", time.Now(), ep); err != nil {
+			return
+		}
+		established, err := o.session(ctx, ep, chain, session)
+		if recordErr := o.record(ep.Name, session, "chain.disconnect", time.Now(), map[string]any{"error": fmt.Sprint(err), "established": established}); recordErr != nil {
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -161,12 +288,19 @@ func (o *ChainObservers) session(
 	ctx context.Context,
 	ep NodeEndpoint,
 	chain *ObservedChain,
+	session uint64,
 ) (established bool, err error) {
 	dialer := &net.Dialer{Timeout: observerDialTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", ep.Address)
+	network := "tcp"
+	if o.nodeToClient && filepath.IsAbs(ep.Address) {
+		network = "unix"
+	}
+	rawConn, err := dialer.DialContext(ctx, network, ep.Address)
 	if err != nil {
 		return false, fmt.Errorf("dial %s: %w", ep.Address, err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stop()
 
 	rollForward := func(
 		_ chainsync.CallbackContext,
@@ -174,11 +308,15 @@ func (o *ChainObservers) session(
 		headerAny any,
 		tip chainsync.Tip,
 	) error {
+		at := time.Now()
 		header, ok := headerAny.(lcommon.BlockHeader)
 		if !ok {
 			return fmt.Errorf(
 				"observer %s: unexpected header type %T", ep.Name, headerAny,
 			)
+		}
+		if block, ok := headerAny.(lcommon.Block); ok {
+			header = block.Header()
 		}
 		hash := header.Hash()
 		observed := ObservedHeader{
@@ -190,14 +328,30 @@ func (o *ChainObservers) session(
 			BodySize:    header.BlockBodySize(),
 		}
 		if dijkstraHeader, ok := header.(*gdijkstra.DijkstraBlockHeader); ok {
-			announcementHash, announcementSize, announces :=
-				dijkstraHeader.LeiosAnnouncement()
+			announcementHash, announcementSize, announces := dijkstraHeader.LeiosAnnouncement()
 			if announces {
 				observed.LeiosAnnouncementHash = announcementHash.Bytes()
 				observed.LeiosAnnouncementSize = announcementSize
 			}
 			certified, present := dijkstraHeader.LeiosCertified()
 			observed.LeiosCertified = present && certified
+		}
+		data := map[string]any{"header": observed, "tip": tipFrom(tip)}
+		if o.nodeToClient {
+			block, ok := headerAny.(lcommon.Block)
+			if !ok || len(block.Cbor()) == 0 {
+				return fmt.Errorf(
+					"selected-chain observer %s: missing full block CBOR",
+					ep.Name,
+				)
+			}
+			data["block_type"], data["block_cbor"] = block.Type(), block.Cbor()
+		}
+		if err := o.record(ep.Name, session, "chain.roll_forward", at, data); err != nil {
+			return err
+		}
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_forward", At: at, Header: &observed, Tip: tipFrom(tip)}); err != nil {
+			return err
 		}
 		chain.RollForward(
 			observed,
@@ -210,6 +364,14 @@ func (o *ChainObservers) session(
 		point pcommon.Point,
 		tip chainsync.Tip,
 	) error {
+		at := time.Now()
+		observedPoint := ChainPoint{Slot: point.Slot, Hash: point.Hash}
+		if err := o.record(ep.Name, session, "chain.roll_backward", at, map[string]any{"point": observedPoint, "tip": tipFrom(tip)}); err != nil {
+			return err
+		}
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_backward", At: at, Point: &observedPoint, Tip: tipFrom(tip)}); err != nil {
+			return err
+		}
 		chain.RollBackward(
 			ChainPoint{Slot: point.Slot, Hash: point.Hash},
 			tipFrom(tip),
@@ -218,22 +380,52 @@ func (o *ChainObservers) session(
 	}
 	intersectFound := func(
 		_ chainsync.CallbackContext,
-		_ pcommon.Point,
+		point pcommon.Point,
 		tip chainsync.Tip,
 	) error {
-		chain.ObserveServerTip(tipFrom(tip))
+		at := time.Now()
+		observedPoint := ChainPoint{Slot: point.Slot, Hash: point.Hash}
+		if err := o.record(ep.Name, session, "chain.intersect", at, map[string]any{"point": observedPoint, "tip": tipFrom(tip)}); err != nil {
+			return err
+		}
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "intersect", At: at, Point: &observedPoint, Tip: tipFrom(tip)}); err != nil {
+			return err
+		}
+		chain.ReconcileIntersection(
+			ChainPoint{Slot: point.Slot, Hash: point.Hash},
+			tipFrom(tip),
+		)
 		return nil
 	}
 
 	conn, err := ouroboros.NewConnection(
 		ouroboros.WithConnection(rawConn),
 		ouroboros.WithNetworkMagic(o.magic),
-		ouroboros.WithNodeToNode(true),
+		ouroboros.WithNodeToNode(!o.nodeToClient),
 		// A session outlives many blocks, so it needs keep-alive to stay
 		// up through the quiet stretches the scenario creates when it
 		// stops a producer.
-		ouroboros.WithKeepAlive(true),
+		ouroboros.WithKeepAlive(!o.nodeToClient),
 		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
+			chainsync.WithAwaitReplyFunc(
+				func(_ chainsync.CallbackContext) error {
+					if !o.nodeToClient {
+						return nil
+					}
+					if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
+						return err
+					}
+					o.readyMu.Lock()
+					defer o.readyMu.Unlock()
+					if !o.selectedAtTip[ep.Name] {
+						o.selectedAtTip[ep.Name] = true
+						if len(o.selectedAtTip) == len(o.endpoints) {
+							close(o.selectedReady)
+						}
+					}
+					return nil
+				},
+			),
 			chainsync.WithRollForwardFunc(rollForward),
 			chainsync.WithRollBackwardFunc(rollBackward),
 			chainsync.WithIntersectFoundFunc(intersectFound),
@@ -245,7 +437,7 @@ func (o *ChainObservers) session(
 			"ouroboros handshake with %s: %w", ep.Name, err,
 		)
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 
 	cs := conn.ChainSync()
 	if cs == nil || cs.Client == nil {
@@ -257,6 +449,9 @@ func (o *ChainObservers) session(
 		return false, fmt.Errorf("observer %s: sync: %w", ep.Name, err)
 	}
 	chain.Connected()
+	if err := o.record(ep.Name, session, "chain.connected", time.Now(), ep); err != nil {
+		return false, err
+	}
 	o.logf("observer %s: following chain from %s", ep.Name, ep.Address)
 
 	select {

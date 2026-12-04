@@ -193,6 +193,7 @@ type stakeTxSpec struct {
 	spend       *stakeWorkloadCred
 	outputs     []*stakeWorkloadCred
 	register    bool
+	deregister  bool
 	delegate    []byte
 	withdrawal  uint64
 	outputValue uint64
@@ -225,6 +226,15 @@ func (w *stakeWorkload) apply(txn types.Txn, spec stakeTxSpec) {
 			},
 		})
 		deposits[len(certs)-1] = 2_000_000
+	}
+	if spec.deregister {
+		certs = append(certs, &lcommon.StakeDeregistrationCertificate{
+			CertType: uint(lcommon.CertificateTypeStakeDeregistration),
+			StakeCredential: lcommon.Credential{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: cred.stake,
+			},
+		})
 	}
 	if spec.delegate != nil {
 		var pool lcommon.PoolKeyHash

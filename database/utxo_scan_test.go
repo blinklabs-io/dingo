@@ -24,7 +24,6 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
-	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
@@ -43,8 +42,7 @@ type scanFixture struct {
 
 func newScanFixture(t *testing.T) *scanFixture {
 	t.Helper()
-	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
-	require.NoError(t, err)
+	db := newIndexerDB(t)
 	payment := bytes.Repeat([]byte{0x46}, lcommon.AddressHashSize)
 	exact, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone, 0, payment, nil,
@@ -98,6 +96,7 @@ func (f *scanFixture) add(
 			if err := f.db.CreateUtxo(t.Context(), txn, &models.Utxo{
 				TxId: txID, OutputIdx: outputIdx, PaymentKey: f.payment,
 				StakingKey: stake, AddedSlot: slot, Amount: 1_000_000,
+				Address: []byte(addr.String()),
 			}); err != nil {
 				return err
 			}
@@ -223,4 +222,62 @@ func TestScanUtxosByAddressReadsOneSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.Equal(t, tip, gotTip)
+}
+
+// TestUtxosByAddressBoundedPageAppliesOutputFilter pages through every live
+// output and through exact-address candidates with a filter that keeps only
+// outputs carrying native assets. Each page holds only filtered matches, the
+// cursor still advances over rejected candidates, and the store refuses a
+// filter it cannot apply in SQL.
+func TestUtxosByAddressBoundedPageAppliesOutputFilter(t *testing.T) {
+	t.Parallel()
+	f := newScanFixture(t)
+	var wantAll, wantExact []string
+	for i := range 6 {
+		slot := uint64(10 + i)
+		assets := i % 2 * 2
+		key := f.add(t, f.exact, slot, 0, assets)
+		otherKey := f.add(t, f.other, slot, 1, 1-i%2)
+		if assets > 0 {
+			wantAll = append(wantAll, key)
+			wantExact = append(wantExact, key)
+		} else {
+			wantAll = append(wantAll, otherKey)
+		}
+	}
+	hasAssets := func(out lcommon.TransactionOutput) bool {
+		return out.Assets() != nil && len(out.Assets().Policies()) > 0
+	}
+	collect := func(q *models.UtxoWithOrderingQuery) []string {
+		var got []string
+		for pages := 0; ; pages++ {
+			require.Less(t, pages, 20, "paging did not end")
+			page, err := f.db.UtxosByAddressBoundedPage(t.Context(), q, 3, 0)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(page.Utxos), q.Limit)
+			for i := range page.Utxos {
+				got = append(got, coinKey(&page.Utxos[i]))
+			}
+			if page.Next == nil {
+				return got
+			}
+			q.After = page.Next
+		}
+	}
+
+	all := &models.UtxoWithOrderingQuery{
+		MatchAllAddresses: true, Limit: 2, OutputFilter: hasAssets,
+	}
+	require.Equal(t, wantAll, collect(all))
+	exact := f.query(t, 2)
+	exact.OutputFilter = hasAssets
+	require.Equal(t, wantExact, collect(exact))
+
+	_, err := f.db.Metadata().GetUtxosByAddressWithOrdering(
+		&models.UtxoWithOrderingQuery{
+			MatchAllAddresses: true, Limit: 1, OutputFilter: hasAssets,
+		},
+		nil,
+	)
+	require.ErrorIs(t, err, models.ErrOutputFilterRequiresPage)
 }

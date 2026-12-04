@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -129,10 +128,24 @@ func formatHash(val any) string {
 // collateral return included: every output carries its producer's row id in
 // tx_id, which the unique (tx_id, output_idx) index leads with. It binds the
 // transaction's row id.
+// An output with no utxo_spend row is live; these are the same tests
+// sqlstore's liveUtxo fragments state, which this package cannot import.
+const (
+	liveUtxoSQL = "NOT EXISTS (SELECT 1 FROM utxo_spend s " +
+		"WHERE s.utxo_id = utxo.id)"
+	liveHoldingSQL = "NOT EXISTS (SELECT 1 FROM utxo_spend s " +
+		"WHERE s.utxo_id = h.utxo_id)"
+)
+
 const transactionOutputTotalsSQL = `SELECT count(*), coalesce(sum(amount), 0)
 FROM utxo WHERE tx_id = ?`
 
 type utxoAddressLookup func(context.Context, *models.UtxoWithOrderingQuery, int) (models.UtxoAddressPage, error)
+
+// retainedWindowNote qualifies a block count read from the block nonces the
+// ledger retains, which it prunes behind a window of recent epochs.
+const retainedWindowNote = " (blocks in the ledger's retained window; " +
+	"older blocks of the epoch are not counted)"
 
 // RegisterCardanoTools registers domain-specific Cardano and db-sync aligned tools.
 // Each call creates its own concurrency budget for get_asset_info, separate
@@ -147,9 +160,13 @@ func RegisterCardanoTools(
 	queryTimeout time.Duration,
 	addressLookups ...utxoAddressLookup,
 ) {
+	var reads indexerReads
+	if len(addressLookups) > 0 {
+		reads.addressLookup = addressLookups[0]
+	}
 	registerCardanoTools(
 		server, db, ledgerStateOf(ls), mp, network, queryTimeout,
-		newReadLimits(), addressLookups...,
+		newReadLimits(), reads,
 	)
 }
 
@@ -161,7 +178,7 @@ func registerCardanoTools(
 	network string,
 	queryTimeout time.Duration,
 	limits *readLimits,
-	addressLookups ...utxoAddressLookup,
+	reads indexerReads,
 ) {
 	if queryTimeout <= 0 {
 		queryTimeout = defaultQueryTimeout
@@ -200,8 +217,8 @@ func registerCardanoTools(
 				"- **Software**: Dingo (pure-Go Cardano node implementation by Blink Labs)\n"+
 				"- **Configured Network**: `%s`\n"+
 				"- **Block Header Protocol Minor Identifier**: `69` in the low byte of the protocol minor field (identifies Dingo-forged blocks on-chain without altering ledger protocol major version; with CIP-0203 enabled the upper bits carry an optional release-version payload)\n"+
-				"- **Block Production**: Enabled via `--block-producer` with VRF, KES, and OpCert; tracks slots in SQLite `sync_state` (`forge_fence:<pool_id>`) and `pool_opcert_sequence`\n"+
-				"- **Storage Modes**: `core` (Badger block blob store + SQLite WAL metadata) and `api` (PostgreSQL / indexed store)\n"+
+				"- **Block Production**: Enabled via `--block-producer` with VRF, KES, and OpCert; records the last forged slot as block-store chain state (`forge_fence:<pool_id>`) and operational certificate counters in the LedgerDB\n"+
+				"- **Storage Modes**: `core` (block store, ImmutableDB and LedgerDB; no SQL store) and `api` (core plus an IndexerDB on SQLite, PostgreSQL or MySQL)\n"+
 				"- **Mithril Bootstrap**: Supported for rapid certified state synchronisation\n\n"+
 				"### Available MCP Documentation Resources\n"+
 				"- `dingo://docs/identity`: How Dingo identifies itself to peers and on-chain via protocol minor version 69\n"+
@@ -253,7 +270,7 @@ func registerCardanoTools(
 			queries := []struct{ sql, source string }{
 				{"SELECT slot, hash, block_number FROM tip ORDER BY id DESC LIMIT 1", "metadata_tip"},
 				{"SELECT slot, hash, height FROM blocks ORDER BY slot DESC LIMIT 1", "metadata_blocks"},
-				{"SELECT slot, block_hash, 0 FROM applied_transaction ORDER BY slot DESC LIMIT 1", "metadata_transaction"},
+				{"SELECT a.slot, b.hash, 0 FROM applied_transaction a LEFT JOIN block_identity b ON b.id = a.block_id ORDER BY a.slot DESC LIMIT 1", "metadata_transaction"},
 			}
 			for _, query := range queries {
 				err := db.QueryRowContext(qCtx, query.sql).Scan(&slot, &rawHash, &blockHeight)
@@ -386,12 +403,25 @@ func registerCardanoTools(
 				}
 			}
 		} else {
-			if !bySlot {
-				where = "block_hash = ? OR block_hash = ?"
+			// Dingo's applied_transaction names its block through
+			// block_identity; the db-sync style tx table keeps a block_hash
+			// column.
+			sources := []struct{ from, where, hash string }{
+				{
+					"applied_transaction a JOIN block_identity b ON b.id = a.block_id",
+					"a.slot = ?", "b.hash",
+				},
+				{"tx", "slot = ?", "block_hash"},
 			}
-			for _, table := range []string{"applied_transaction", "tx"} {
+			for i := range sources {
+				if !bySlot {
+					sources[i].where = sources[i].hash + " = ? OR " +
+						sources[i].hash + " = ?"
+				}
+			}
+			for _, source := range sources {
 				// HAVING avoids scanning NULL aggregates when no transaction matches.
-				ok, err := scan("SELECT count(*), coalesce(sum(fee), 0), min(slot), min(block_hash) FROM "+table+" WHERE "+where+" HAVING count(*) > 0", &txCount, &totalFees, &slot, &rawHash)
+				ok, err := scan("SELECT count(*), coalesce(sum(fee), 0), min(slot), min("+source.hash+") FROM "+source.from+" WHERE "+source.where+" HAVING count(*) > 0", &txCount, &totalFees, &slot, &rawHash)
 				if err != nil {
 					return nil, nil, fmt.Errorf("read block transactions: %w", err)
 				}
@@ -540,8 +570,12 @@ func registerCardanoTools(
 		qCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 		defer cancel()
 
+		lookup := reads.addressLookup
+		if db == nil && lookup == nil && ls != nil {
+			return liveUtxoPage(qCtx, ls, limits, addr, input.Cursor, limit, offset)
+		}
 		if address, err := lcommon.NewAddress(addr); err == nil {
-			if len(addressLookups) == 0 || addressLookups[0] == nil {
+			if lookup == nil {
 				return nil, nil, errors.New(
 					"exact address lookup requires the active metadata and blob stores",
 				)
@@ -553,7 +587,7 @@ func registerCardanoTools(
 			return exactAddressPage(
 				qCtx,
 				ctx,
-				addressLookups[0],
+				lookup,
 				pattern,
 				network,
 				addr,
@@ -636,7 +670,7 @@ func registerCardanoTools(
 			defer qRows.Close()
 			queryCols, _ = qRows.Columns()
 		} else if hasCol("payment_key") {
-			// Real Dingo schema with payment_key and optional staking_key / deleted_slot
+			// Real Dingo schema with payment_key and optional staking_key
 			pk, sk, parseErr := parseAddressOrCredential(addr)
 			if parseErr != nil {
 				return &mcp.CallToolResult{
@@ -661,9 +695,7 @@ func registerCardanoTools(
 				args = append(args, sk)
 			}
 
-			if hasCol("deleted_slot") {
-				whereClauses = append(whereClauses, "deleted_slot = 0")
-			}
+			whereClauses = append(whereClauses, liveUtxoSQL)
 
 			orderClause := ""
 			if hasCol("added_slot") {
@@ -756,9 +788,9 @@ func registerCardanoTools(
 	// Tool: get_account
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_account",
-		Description: "Query stake account details (delegation, pool ID, DRep, resignation status) from Dingo's SQLite store.",
+		Description: "Query stake account details (delegation, pool ID, DRep, reward balance, active status) from the ledger state, with the account's IndexerDB row references when the node has an IndexerDB.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input AccountParams) (*mcp.CallToolResult, any, error) {
-		if db == nil {
+		if db == nil && stateDB == nil {
 			return &mcp.CallToolResult{
 				IsError: true,
 				Content: []mcp.Content{
@@ -769,15 +801,49 @@ func registerCardanoTools(
 			}, nil, nil
 		}
 
-		if err := limits.refuseDrainedFamilies(
-			nodesettings.FamilyAccounts,
-		); err != nil {
-			return nil, nil, err
-		}
-
 		cred := strings.TrimSpace(input.StakeAddressOrCredential)
 		qCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 		defer cancel()
+
+		if stateDB != nil {
+			hash, tag, err := parseStakeCredential(cred, input.CredentialType)
+			if err != nil {
+				return nil, nil, err
+			}
+			account, err := accountFromLedger(qCtx, stateDB, tag, hash)
+			if err != nil {
+				return nil, nil, fmt.Errorf("read stake account: %w", err)
+			}
+			if account == nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{
+						&mcp.TextContent{
+							Text: fmt.Sprintf(
+								"Stake account not found for credential '%s'",
+								cred,
+							),
+						},
+					},
+				}, nil, nil
+			}
+			var rowRefs []string
+			if db != nil {
+				rowRefs, err = accountRowRefs(qCtx, db, tag, hash)
+				if err != nil {
+					return nil, nil, fmt.Errorf(
+						"read the account's IndexerDB row: %w", err,
+					)
+				}
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{
+						Text: renderAccount(cred, account, rowRefs),
+					},
+				},
+			}, nil, nil
+		}
 
 		var cols []string
 		colsErr := func() error {
@@ -897,6 +963,22 @@ func registerCardanoTools(
 				rowStr = append(rowStr, fmt.Sprintf("%v", val))
 			}
 		}
+		if whereCol == "staking_key" {
+			// The row is read; a connection pool of one needs it released.
+			_ = qRows.Close()
+			if err := addPendingRewardToRow(
+				qCtx, db, cols, vals, rowStr,
+			); err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{
+						&mcp.TextContent{
+							Text: "Stake account reward error: " + err.Error(),
+						},
+					},
+				}, nil, nil
+			}
+		}
 
 		table := FormatMarkdownTable(cols, [][]string{rowStr})
 		markdown := fmt.Sprintf("### Stake Account: `%s`\n\n%s", cred, table)
@@ -929,50 +1011,90 @@ func registerCardanoTools(
 
 		var epochNum, blockCount int
 		var rawNonce []byte
-		if stateDB != nil {
+		var blocksNote string
+		readLedger := func() error {
 			read, err := epochSummaryFromLedger(qCtx, stateDB, input.Epoch)
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			epochNum, rawNonce, blockCount = read.epoch, read.nonce, read.blockCount
-		} else {
-			if err := limits.refuseDrainedFamilies(
-				nodesettings.FamilyNonces,
-				nodesettings.FamilyEpochs,
-				nodesettings.FamilySummaries,
-			); err != nil {
+			blocksNote = retainedWindowNote
+			if reads.epochBlocks != nil {
+				blockCount, err = reads.epochBlocks(
+					qCtx, read.startSlot, read.startSlot+read.length-1,
+				)
+				if err != nil {
+					return fmt.Errorf("count epoch blocks: %w", err)
+				}
+				blocksNote = ""
+			}
+			return nil
+		}
+		if db == nil {
+			if err := readLedger(); err != nil {
 				return nil, nil, err
 			}
+		} else {
+			found := true
 			if input.Epoch != nil {
 				epochNum = *input.Epoch
 				if epochNum < 0 {
 					return nil, nil, errors.New("epoch must be nonnegative")
 				}
-			} else if err := db.QueryRowContext(qCtx, "SELECT max(epoch_id) FROM epoch").Scan(&epochNum); err != nil {
-				return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+			} else if stateDB == nil {
+				if err := db.QueryRowContext(
+					qCtx, "SELECT max(epoch_id) FROM epoch",
+				).Scan(&epochNum); err != nil {
+					return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+				}
+			} else {
+				var latest sql.NullInt64
+				if err := db.QueryRowContext(
+					qCtx, "SELECT max(epoch_id) FROM epoch",
+				).Scan(&latest); err != nil {
+					return nil, nil, fmt.Errorf("read latest epoch: %w", err)
+				}
+				found = latest.Valid
+				if found {
+					epochNum = int(latest.Int64)
+				}
 			}
 			var startSlot, length uint64
-			err := db.QueryRowContext(qCtx, "SELECT nonce, start_slot, length_in_slots FROM epoch WHERE epoch_id = ?", epochNum).
-				Scan(&rawNonce, &startSlot, &length)
-			if err != nil {
-				return nil, nil, fmt.Errorf("read epoch boundaries: %w", err)
+			if found {
+				err := db.QueryRowContext(qCtx, "SELECT nonce, start_slot, length_in_slots FROM epoch WHERE epoch_id = ?", epochNum).
+					Scan(&rawNonce, &startSlot, &length)
+				if errors.Is(err, sql.ErrNoRows) {
+					found = false
+				} else if err != nil {
+					return nil, nil, fmt.Errorf("read epoch boundaries: %w", err)
+				}
 			}
-			var summaryNonce []byte
-			err = db.QueryRowContext(qCtx, "SELECT epoch_nonce FROM epoch_summary WHERE epoch = ?", epochNum).
-				Scan(&summaryNonce)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, nil, fmt.Errorf("read epoch summary: %w", err)
-			}
-			if len(summaryNonce) > 0 {
-				rawNonce = summaryNonce
-			}
-			if length == 0 || startSlot > ^uint64(0)-length {
-				return nil, nil, errors.New("invalid epoch boundaries")
-			}
-			err = db.QueryRowContext(qCtx, "SELECT count(*) FROM block_nonce WHERE slot >= ? AND slot < ?", startSlot, startSlot+length).
-				Scan(&blockCount)
-			if err != nil {
-				return nil, nil, fmt.Errorf("count recorded epoch blocks: %w", err)
+			if !found && stateDB != nil {
+				if err := readLedger(); err != nil {
+					return nil, nil, err
+				}
+			} else if !found {
+				return nil, nil, fmt.Errorf(
+					"read epoch boundaries: %w", sql.ErrNoRows,
+				)
+			} else {
+				var summaryNonce []byte
+				err := db.QueryRowContext(qCtx, "SELECT epoch_nonce FROM epoch_summary WHERE epoch = ?", epochNum).
+					Scan(&summaryNonce)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, nil, fmt.Errorf("read epoch summary: %w", err)
+				}
+				if len(summaryNonce) > 0 {
+					rawNonce = summaryNonce
+				}
+				if length == 0 || startSlot > ^uint64(0)-length {
+					return nil, nil, errors.New("invalid epoch boundaries")
+				}
+				err = db.QueryRowContext(qCtx, "SELECT count(*) FROM block_nonce WHERE slot >= ? AND slot < ?", startSlot, startSlot+length).
+					Scan(&blockCount)
+				if err != nil {
+					return nil, nil, fmt.Errorf("count recorded epoch blocks: %w", err)
+				}
 			}
 		}
 		nonceHex := "unknown / not recorded"
@@ -982,8 +1104,8 @@ func registerCardanoTools(
 		markdown := fmt.Sprintf("### Epoch Summary: `%d`\n\n"+
 			"- **Network**: `%s`\n"+
 			"- **Epoch Nonce**: `%s`\n"+
-			"- **Recorded Blocks**: %d\n",
-			epochNum, network, nonceHex, blockCount)
+			"- **Recorded Blocks**: %d%s\n",
+			epochNum, network, nonceHex, blockCount, blocksNote)
 
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
@@ -1044,7 +1166,7 @@ func registerCardanoTools(
 				IsError: true,
 				Content: []mcp.Content{
 					&mcp.TextContent{
-						Text: "Error: SQLite database is not available to resolve datums or scripts.",
+						Text: "Error: SQLite database is not available to resolve datums or scripts; " + apiIndexesUnavailable,
 					},
 				},
 			}, nil, nil
@@ -1058,6 +1180,15 @@ func registerCardanoTools(
 		err = db.QueryRowContext(qCtx, "SELECT raw_datum, added_slot FROM datum WHERE hash = ? LIMIT 1", hashBytes).
 			Scan(&rawDatum, &addedSlot)
 		if err == nil {
+			rawDatum, err = limits.payloadColumn(rawDatum)
+			if err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{
+						Text: fmt.Sprintf("Error: cannot read the datum: %v", err),
+					}},
+				}, nil, nil
+			}
 			slotStr := "unknown"
 			if addedSlot.Valid {
 				slotStr = strconv.FormatInt(addedSlot.Int64, 10)
@@ -1104,6 +1235,15 @@ func registerCardanoTools(
 		err = db.QueryRowContext(qCtx, "SELECT content, created_slot, type FROM script WHERE hash = ? LIMIT 1", hashBytes).
 			Scan(&content, &createdSlot, &scriptType)
 		if err == nil {
+			content, err = limits.payloadColumn(content)
+			if err != nil {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{
+						Text: fmt.Sprintf("Error: cannot read the script: %v", err),
+					}},
+				}, nil, nil
+			}
 			slotStr := "unknown"
 			if createdSlot.Valid {
 				slotStr = strconv.FormatInt(createdSlot.Int64, 10)
@@ -1165,7 +1305,7 @@ func registerCardanoTools(
 				IsError: true,
 				Content: []mcp.Content{
 					&mcp.TextContent{
-						Text: "Error: SQLite database is not available",
+						Text: "Error: SQLite database is not available; " + apiIndexesUnavailable,
 					},
 				},
 			}, nil, nil
@@ -1230,7 +1370,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0
+				 WHERE i.policy_id = ? AND i.name = ? AND ` + liveHoldingSQL + `
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{
@@ -1245,7 +1385,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND u.deleted_slot = 0
+				 WHERE i.policy_id = ? AND ` + liveHoldingSQL + `
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{policyBytes, limit, offset}
@@ -1375,7 +1515,7 @@ func registerCardanoTools(
 				IsError: true,
 				Content: []mcp.Content{
 					&mcp.TextContent{
-						Text: "Error: SQLite database is not available",
+						Text: "Error: SQLite database is not available; " + apiIndexesUnavailable,
 					},
 				},
 			}, nil, nil
@@ -1439,22 +1579,20 @@ func registerCardanoTools(
 		var circQuery string
 		var circArgs []any
 		if len(rawName) > 0 {
-			circQuery = `SELECT h.amount, u.id
+			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 JOIN utxo u ON h.utxo_id = u.id
-						 WHERE i.policy_id = ? AND i.name = ? AND u.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND i.name = ? AND ` + liveHoldingSQL + ` LIMIT ?`
 			circArgs = []any{
 				policyBytes,
 				rawName,
 				limits.assetScanLimit(),
 			}
 		} else {
-			circQuery = `SELECT h.amount, u.id
+			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 JOIN utxo u ON h.utxo_id = u.id
-						 WHERE i.policy_id = ? AND u.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND ` + liveHoldingSQL + ` LIMIT ?`
 			circArgs = []any{policyBytes, limits.assetScanLimit()}
 		}
 		if err := func() error {
@@ -1685,13 +1823,7 @@ func registerCardanoTools(
 		if stateDB != nil {
 			gs, err = governanceStateFromLedger(qCtx, stateDB)
 		} else {
-			err = limits.refuseDrainedFamilies(
-				nodesettings.FamilyCommitteeConstitution,
-				nodesettings.FamilyDReps,
-			)
-			if err == nil {
-				gs, err = governanceStateFromSQL(qCtx, db)
-			}
+			gs, err = governanceStateFromSQL(qCtx, db)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -1806,9 +1938,9 @@ func registerCardanoTools(
 	// Tool: get_pool_performance
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_pool_performance",
-		Description: "Query stake pool historical performance and rewards from Dingo's SQLite store: blocks produced, apparent performance, pledge, cost/margin, and member/leader rewards.",
+		Description: "Query stake pool performance and rewards per epoch: blocks produced, apparent performance, pledge, cost/margin, and member/leader rewards. The IndexerDB holds every epoch; without one, the epochs the ledger state keeps.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input PoolPerformanceParams) (*mcp.CallToolResult, any, error) {
-		if db == nil {
+		if db == nil && stateDB == nil {
 			return &mcp.CallToolResult{
 				IsError: true,
 				Content: []mcp.Content{
@@ -1831,13 +1963,6 @@ func registerCardanoTools(
 			}, nil, nil
 		}
 
-		if err := limits.refuseDrainedFamilies(
-			nodesettings.FamilyRewardInputs,
-			nodesettings.FamilyRewardOutputs,
-		); err != nil {
-			return nil, nil, err
-		}
-
 		limit := input.Limit
 		if limit <= 0 {
 			limit = 10
@@ -1847,6 +1972,27 @@ func registerCardanoTools(
 
 		qCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 		defer cancel()
+
+		if db == nil {
+			poolRows, err := poolPerformanceFromLedger(
+				qCtx, stateDB, poolBytes, input.Epoch, limit,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{
+						Text: renderPoolPerformance(
+							input.PoolID, poolBytes, poolRows,
+							"\n\n*Read from the ledger state, which keeps "+
+								"only the epochs its reward calculation still "+
+								"uses; older epochs "+needsIndexerDB+".*",
+						),
+					},
+				},
+			}, nil, nil
+		}
 
 		var q string
 		var args []any
@@ -1881,18 +2027,6 @@ func registerCardanoTools(
 		}
 		defer rows.Close()
 
-		cols := []string{
-			"Epoch",
-			"Blocks",
-			"Delegated Stake (lovelace)",
-			"Pledge (lovelace)",
-			"Fixed Cost (lovelace)",
-			"Margin",
-			"Apparent Performance",
-			"Total Reward",
-			"Leader Reward",
-			"Member Rewards",
-		}
 		var poolRows [][]string
 		for rows.Next() {
 			var epoch int64
@@ -1966,32 +2100,11 @@ func registerCardanoTools(
 			}, nil, nil
 		}
 
-		if len(poolRows) == 0 {
-			msg := fmt.Sprintf(
-				"No historical reward performance records found for pool `%s` (hash `%s`).\n\n"+
-					"**Possible reasons:**\n"+
-					"1. The pool did not produce blocks in recent epochs.\n"+
-					"2. Reward snapshot calculations for this epoch have not finalized yet.\n"+
-					"3. The pool ID is valid but not currently registered on this network.",
-				input.PoolID,
-				hex.EncodeToString(poolBytes),
-			)
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{
-					&mcp.TextContent{Text: msg},
-				},
-			}, nil, nil
-		}
-
-		md := fmt.Sprintf(
-			"### Performance History for Pool `%s`\n\n*(Showing %d epoch snapshots)*\n\n%s",
-			input.PoolID,
-			len(poolRows),
-			FormatMarkdownTable(cols, poolRows),
-		)
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{
-				&mcp.TextContent{Text: md},
+				&mcp.TextContent{
+					Text: renderPoolPerformance(input.PoolID, poolBytes, poolRows, ""),
+				},
 			},
 		}, nil, nil
 	})

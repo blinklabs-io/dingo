@@ -19,7 +19,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"runtime"
 	"strings"
 )
 
@@ -28,16 +27,12 @@ import (
 // behind this interface.
 type Dialect interface {
 	Name() string
+	// SupportsReturning reports whether UPDATE and INSERT accept RETURNING.
+	SupportsReturning() bool
 	Rebind(string) string
 	QuoteIdentifier(string) string
 	ParameterLimit() int
 	BeginOptions(readOnly bool) *sql.TxOptions
-	SetBulkMode(context.Context, Execer) error
-	// SetCatchUpMode applies the crash-safe subset of bulk tuning to a
-	// database that keeps serving: memory only, never durability. A backend
-	// with no such subset issues nothing. RestoreNormalMode undoes it.
-	SetCatchUpMode(context.Context, Execer) error
-	RestoreNormalMode(context.Context, Execer) error
 	UpdatePlannerStats(context.Context, Execer) error
 	// OptimizePlannerStats runs the backend's incremental statistics
 	// maintenance. supported is false, with no statement issued, for a
@@ -75,9 +70,6 @@ type dialect struct {
 	parameterLimit int
 	rebind         func(string) string
 	beginOptions   func(bool) *sql.TxOptions
-	setBulk        func(context.Context, Execer) error
-	setCatchUp     func(context.Context, Execer) error
-	restore        func(context.Context, Execer) error
 	analyze        func(context.Context, Execer) error
 	optimize       func(context.Context, Execer) error
 	updateFromJoin func(string, string, string, []JoinAssignment) string
@@ -102,21 +94,6 @@ func (d dialect) ParameterLimit() int {
 
 func (d dialect) BeginOptions(readOnly bool) *sql.TxOptions {
 	return d.beginOptions(readOnly)
-}
-
-func (d dialect) SetBulkMode(ctx context.Context, exec Execer) error {
-	return d.setBulk(ctx, exec)
-}
-
-func (d dialect) SetCatchUpMode(ctx context.Context, exec Execer) error {
-	if d.setCatchUp == nil {
-		return nil
-	}
-	return d.setCatchUp(ctx, exec)
-}
-
-func (d dialect) RestoreNormalMode(ctx context.Context, exec Execer) error {
-	return d.restore(ctx, exec)
 }
 
 func (d dialect) UpdatePlannerStats(ctx context.Context, exec Execer) error {
@@ -250,7 +227,6 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 	"utxo": {
 		"payment_key": true, "staking_key": true, "amount": true,
 	},
-	"applied_transaction":  {"block_hash": true},
 	"pool_opcert_sequence": {"pool_key_hash": true},
 	"asset_mint_burn": {
 		"policy_id": true, "name": true, "fingerprint": true,
@@ -267,9 +243,6 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 }
 
 var mysqlForeignKeyIndexes = map[string]map[string]bool{
-	"utxo": {
-		"idx_utxo_spent_at_tx_id": true,
-	},
 	"redeemer":        {"idx_redeemer_transaction_id": true},
 	"key_witness":     {"idx_key_witness_transaction_id": true},
 	"witness_scripts": {"idx_witness_scripts_transaction_id": true},
@@ -285,49 +258,6 @@ func SQLiteDialect() Dialect {
 		beginOptions: func(readOnly bool) *sql.TxOptions {
 			return &sql.TxOptions{ReadOnly: readOnly}
 		},
-		setBulk: func(ctx context.Context, exec Execer) error {
-			if err := execStatements(
-				"PRAGMA synchronous = OFF",
-				"PRAGMA cache_size = -200000",
-				"PRAGMA temp_store = MEMORY",
-				"PRAGMA wal_autocheckpoint = 0",
-			)(ctx, exec); err != nil {
-				return err
-			}
-			// Leave one P for the goroutine driving CREATE INDEX and cap
-			// SQLite's auxiliary sorter workers.
-			workers := min(4, max(0, runtime.GOMAXPROCS(0)-1))
-			_, err := exec.ExecContext(
-				ctx,
-				fmt.Sprintf("PRAGMA threads = %d", workers),
-			)
-			return err
-		},
-		// Only the page cache and temporary storage change: synchronous and
-		// the journal keep their normal settings, because the node keeps
-		// serving and committing while it catches up, and a power loss must
-		// not lose more than it would at any other time. mmap_size is
-		// already set on every connection by the DSN.
-		setCatchUp: execStatements(
-			"PRAGMA cache_size = -200000",
-			"PRAGMA temp_store = MEMORY",
-		),
-		// wal_autocheckpoint stays 0, the value the write connection's DSN
-		// sets (sqliteWritePragmas in database/plugin/metadata/sqlite/
-		// shared_sqlstore.go): the store's own checkpointer drains the WAL,
-		// so a commit never runs the checkpoint itself.
-		//
-		// temp_store is restored to MEMORY for the same reason: the write
-		// connection runs with it from the DSN (sqliteWritePragmas) so
-		// statement journals never spill to a temp file, and DEFAULT here
-		// would silently bring those spills back after the first bulk load.
-		restore: execStatements(
-			"PRAGMA synchronous = NORMAL",
-			"PRAGMA cache_size = -50000",
-			"PRAGMA temp_store = MEMORY",
-			"PRAGMA threads = 4",
-			"PRAGMA wal_autocheckpoint = 0",
-		),
 		analyze: execStatements("ANALYZE"),
 		// A bounded ANALYZE of every table rather than PRAGMA optimize:
 		// optimize re-analyzes a table only once its row count has moved by
@@ -359,14 +289,6 @@ func PostgresDialect() Dialect {
 				ReadOnly:  true,
 			}
 		},
-		setBulk: execStatements(
-			"SET synchronous_commit = OFF",
-			"SET session_replication_role = replica",
-		),
-		restore: execStatements(
-			"SET session_replication_role = DEFAULT",
-			"SET synchronous_commit = DEFAULT",
-		),
 		analyze:        execStatements("ANALYZE"),
 		updateFromJoin: standardUpdateFromJoinSQL,
 	}
@@ -388,14 +310,6 @@ func MySQLDialect() Dialect {
 				ReadOnly:  true,
 			}
 		},
-		setBulk: execStatements(
-			"SET foreign_key_checks = 0",
-			"SET unique_checks = 0",
-		),
-		restore: execStatements(
-			"SET unique_checks = 1",
-			"SET foreign_key_checks = 1",
-		),
 		analyze: func(context.Context, Execer) error {
 			// MySQL requires a table list. The store's deferred-index manager
 			// supplies it where planner refresh is needed.
@@ -484,7 +398,13 @@ func rebindPostgres(query string) string {
 	return result.String()
 }
 
-// sqliteAnalysisLimit is the rows per index a periodic ANALYZE samples.
+// SupportsReturning reports whether UPDATE and INSERT accept a RETURNING
+// clause.
+func (d dialect) SupportsReturning() bool {
+	return d.name != "mysql"
+}
+
+// sqliteAnalysisLimit is the rows per index a bounded ANALYZE samples.
 const sqliteAnalysisLimit = 1000
 
 // sqliteBoundedAnalyze runs ANALYZE under analysis_limit, then restores the

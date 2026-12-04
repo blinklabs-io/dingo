@@ -27,14 +27,35 @@ type HealthResponse struct {
 	IsHealthy bool `json:"is_healthy"`
 }
 
+// HealthClockResponse is returned by GET /health/clock.
+type HealthClockResponse struct {
+	ServerTime int64 `json:"server_time"`
+}
+
+// MetadataLabelResponse is one entry of GET /metadata/txs/labels.
+type MetadataLabelResponse struct {
+	Label string  `json:"label"`
+	CIP10 *string `json:"cip10"`
+	Count string  `json:"count"`
+}
+
+// XpubAddressResponse is returned by
+// GET /utils/addresses/xpub/{xpub}/{role}/{index}.
+type XpubAddressResponse struct {
+	Xpub    string `json:"xpub"`
+	Role    uint32 `json:"role"`
+	Index   uint32 `json:"index"`
+	Address string `json:"address"`
+}
+
 // BlockResponse represents a Blockfrost block object.
 type BlockResponse struct {
 	Time          int64   `json:"time"`
-	Height        uint64  `json:"height"`
+	Height        *uint64 `json:"height"`
 	Hash          string  `json:"hash"`
-	Slot          uint64  `json:"slot"`
-	Epoch         uint64  `json:"epoch"`
-	EpochSlot     uint64  `json:"epoch_slot"`
+	Slot          *uint64 `json:"slot"`
+	Epoch         *uint64 `json:"epoch"`
+	EpochSlot     *uint64 `json:"epoch_slot"`
 	SlotLeader    string  `json:"slot_leader"`
 	Size          uint64  `json:"size"`
 	TxCount       int     `json:"tx_count"`
@@ -43,7 +64,7 @@ type BlockResponse struct {
 	BlockVRF      *string `json:"block_vrf"`
 	OPCert        *string `json:"op_cert"`
 	OPCertCounter *string `json:"op_cert_counter"`
-	PreviousBlock string  `json:"previous_block"`
+	PreviousBlock *string `json:"previous_block"`
 	NextBlock     *string `json:"next_block"`
 	Confirmations uint64  `json:"confirmations"`
 }
@@ -93,25 +114,25 @@ type ProtocolParamsResponse struct {
 	Rho                float64 `json:"rho"`
 	Tau                float64 `json:"tau"`
 	//nolint:tagliatelle
-	DecentralisationParam float64         `json:"decentralisation_param"`
-	ExtraEntropy          *map[string]any `json:"extra_entropy"`
-	ProtocolMajorVer      int             `json:"protocol_major_ver"`
-	ProtocolMinorVer      int             `json:"protocol_minor_ver"`
-	MinUtxo               string          `json:"min_utxo"`
-	MinPoolCost           string          `json:"min_pool_cost"`
-	Nonce                 string          `json:"nonce"`
-	CoinsPerUtxoSize      *string         `json:"coins_per_utxo_size"`
-	CoinsPerUtxoWord      string          `json:"coins_per_utxo_word"`
-	CostModels            *any            `json:"cost_models"`
-	PriceMem              *float64        `json:"price_mem"`
-	PriceStep             *float64        `json:"price_step"`
-	MaxTxExMem            *string         `json:"max_tx_ex_mem"`
-	MaxTxExSteps          *string         `json:"max_tx_ex_steps"`
-	MaxBlockExMem         *string         `json:"max_block_ex_mem"`
-	MaxBlockExSteps       *string         `json:"max_block_ex_steps"`
-	MaxValSize            *string         `json:"max_val_size"`
-	CollateralPercent     *int            `json:"collateral_percent"`
-	MaxCollateralInputs   *int            `json:"max_collateral_inputs"`
+	DecentralisationParam float64  `json:"decentralisation_param"`
+	ExtraEntropy          *string  `json:"extra_entropy"`
+	ProtocolMajorVer      int      `json:"protocol_major_ver"`
+	ProtocolMinorVer      int      `json:"protocol_minor_ver"`
+	MinUtxo               string   `json:"min_utxo"`
+	MinPoolCost           string   `json:"min_pool_cost"`
+	Nonce                 string   `json:"nonce"`
+	CoinsPerUtxoSize      *string  `json:"coins_per_utxo_size"`
+	CoinsPerUtxoWord      *string  `json:"coins_per_utxo_word"`
+	CostModels            *any     `json:"cost_models"`
+	PriceMem              *float64 `json:"price_mem"`
+	PriceStep             *float64 `json:"price_step"`
+	MaxTxExMem            *string  `json:"max_tx_ex_mem"`
+	MaxTxExSteps          *string  `json:"max_tx_ex_steps"`
+	MaxBlockExMem         *string  `json:"max_block_ex_mem"`
+	MaxBlockExSteps       *string  `json:"max_block_ex_steps"`
+	MaxValSize            *string  `json:"max_val_size"`
+	CollateralPercent     *int     `json:"collateral_percent"`
+	MaxCollateralInputs   *int     `json:"max_collateral_inputs"`
 	// Conway-era governance and reference-script parameters. These are
 	// null for pre-Conway eras where they do not apply.
 	PvtMotionNoConfidence    *float64 `json:"pvt_motion_no_confidence"`
@@ -259,8 +280,7 @@ type AssetAddressResponse struct {
 type AssetResponse struct {
 	Asset                   string  `json:"asset"`
 	PolicyID                string  `json:"policy_id"`
-	AssetName               string  `json:"asset_name"`
-	AssetNameASCII          string  `json:"asset_name_ascii"`
+	AssetName               *string `json:"asset_name"`
 	Fingerprint             string  `json:"fingerprint"`
 	Quantity                string  `json:"quantity"`
 	InitialMintTxHash       string  `json:"initial_mint_tx_hash"`
@@ -393,9 +413,8 @@ type PoolDetailResponse struct {
 	CalidusKey     *PoolCalidusKeyResponse `json:"calidus_key"`
 }
 
-// PoolCalidusKeyResponse represents a pool's latest valid CIP-0088 Calidus
-// key registration. dingo does not ingest Calidus key registrations from
-// any source, so this field is always null in responses.
+// PoolCalidusKeyResponse represents a pool's latest valid CIP-0151 Calidus
+// key registration.
 type PoolCalidusKeyResponse struct {
 	ID          string `json:"id"`
 	PubKey      string `json:"pub_key"`
@@ -599,10 +618,16 @@ type TransactionPoolUpdateResponse struct {
 	VrfKey        string                           `json:"vrf_key"`
 }
 
-// TransactionPoolMetadataResponse represents pool metadata pointer data.
+// TransactionPoolMetadataResponse represents a pool registration
+// certificate's metadata anchor and the off-chain fields fetched for it.
+// Every field is null for a certificate without a metadata anchor.
 type TransactionPoolMetadataResponse struct {
-	Hash string `json:"hash"`
-	URL  string `json:"url"`
+	Ticker      *string `json:"ticker"`
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Homepage    *string `json:"homepage"`
+	Hash        *string `json:"hash"`
+	URL         *string `json:"url"`
 }
 
 // TransactionPoolRelayResponse represents one relay in a pool registration cert.
@@ -623,14 +648,14 @@ type TransactionPoolRetireResponse struct {
 
 // TransactionRedeemerResponse represents one Plutus redeemer.
 type TransactionRedeemerResponse struct {
-	DatumHash        *string `json:"datum_hash"`
-	TxIndex          int     `json:"tx_index"`
-	Purpose          string  `json:"purpose"`
-	ScriptHash       string  `json:"script_hash"`
-	RedeemerDataHash string  `json:"redeemer_data_hash"`
-	UnitMem          string  `json:"unit_mem"`
-	UnitSteps        string  `json:"unit_steps"`
-	Fee              string  `json:"fee"`
+	DatumHash        string `json:"datum_hash"`
+	TxIndex          int    `json:"tx_index"`
+	Purpose          string `json:"purpose"`
+	ScriptHash       string `json:"script_hash"`
+	RedeemerDataHash string `json:"redeemer_data_hash"`
+	UnitMem          string `json:"unit_mem"`
+	UnitSteps        string `json:"unit_steps"`
+	Fee              string `json:"fee"`
 }
 
 // TransactionRequiredSignerResponse represents one required signing key hash.

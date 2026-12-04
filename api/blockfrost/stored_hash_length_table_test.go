@@ -22,11 +22,13 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -35,17 +37,12 @@ import (
 // behind each blockfrost path under test; a nil field keeps the real read.
 type malformedHashStore struct {
 	metadata.MetadataStore
-	retiring        []models.PoolRetiringRow
-	activePools     [][]byte
-	activePoolPage  [][]byte
-	activePoolTotal int
-	pageOverride    bool
-	pageLimit       int
-	pageOffset      int
-	pageDescending  bool
-	stakePoolCount  int
-	delegations     []models.AccountDelegationHistoryRow
-	delegationSize  int
+	retiring       []models.PoolRetiringRow
+	activePools    [][]byte
+	stakeProbe     bool
+	stakePoolCount int
+	delegations    []models.AccountDelegationHistoryRow
+	delegationSize int
 }
 
 func (s *malformedHashStore) GetRetiringPools(
@@ -89,23 +86,13 @@ func (s *malformedHashStore) GetActivePoolKeyHashes(
 	return s.activePools, nil
 }
 
-func (s *malformedHashStore) GetActivePoolKeyHashesPage(
-	limit, offset int,
-	descending bool,
+func (s *malformedHashStore) GetActivePoolKeyHashesOrdered(
 	txn types.Txn,
-) ([][]byte, int, error) {
-	if !s.pageOverride {
-		if s.activePools != nil {
-			return s.activePools, len(s.activePools), nil
-		}
-		return s.MetadataStore.GetActivePoolKeyHashesPage(
-			limit, offset, descending, txn,
-		)
+) ([][]byte, error) {
+	if s.activePools == nil {
+		return s.MetadataStore.GetActivePoolKeyHashesOrdered(txn)
 	}
-	s.pageLimit = limit
-	s.pageOffset = offset
-	s.pageDescending = descending
-	return s.activePoolPage, s.activePoolTotal, nil
+	return s.activePools, nil
 }
 
 func TestPoolsExtendedPaginatesBeforeEnrichment(t *testing.T) {
@@ -119,10 +106,8 @@ func TestPoolsExtendedPaginatesBeforeEnrichment(t *testing.T) {
 	t.Run("small page", func(t *testing.T) {
 		t.Parallel()
 		store := &malformedHashStore{
-			activePools:     allPools,
-			activePoolPage:  [][]byte{pool},
-			activePoolTotal: 100,
-			pageOverride:    true,
+			activePools: allPools,
+			stakeProbe:  true,
 		}
 		adapter := newMalformedHashAdapter(t, store, nil)
 		_, _, err := adapter.PoolsExtended(
@@ -131,18 +116,13 @@ func TestPoolsExtendedPaginatesBeforeEnrichment(t *testing.T) {
 		)
 		require.ErrorContains(t, err, "stop after stake probe")
 		require.Equal(t, 1, store.stakePoolCount)
-		require.Equal(t, 1, store.pageLimit)
-		require.Equal(t, 1, store.pageOffset)
-		require.True(t, store.pageDescending)
 	})
 
 	t.Run("out of range", func(t *testing.T) {
 		t.Parallel()
 		store := &malformedHashStore{
-			activePools:     allPools,
-			activePoolPage:  [][]byte{},
-			activePoolTotal: 100,
-			pageOverride:    true,
+			activePools: allPools,
+			stakeProbe:  true,
 		}
 		adapter := newMalformedHashAdapter(t, store, nil)
 		pools, total, err := adapter.PoolsExtended(
@@ -153,7 +133,6 @@ func TestPoolsExtendedPaginatesBeforeEnrichment(t *testing.T) {
 		require.Empty(t, pools)
 		require.Equal(t, 100, total)
 		require.Zero(t, store.stakePoolCount)
-		require.Equal(t, 100, store.pageOffset)
 	})
 
 	t.Run("cancelled request", func(t *testing.T) {
@@ -170,12 +149,12 @@ func TestPoolsExtendedPaginatesBeforeEnrichment(t *testing.T) {
 	})
 }
 
-func (s *malformedHashStore) GetStakeByPools(
+func (s *malformedHashStore) GetPoolLiveStakes(
 	poolKeyHashes [][]byte,
 	txn types.Txn,
 ) (map[string]uint64, map[string]uint64, error) {
-	if !s.pageOverride {
-		return s.MetadataStore.GetStakeByPools(poolKeyHashes, txn)
+	if !s.stakeProbe {
+		return s.MetadataStore.GetPoolLiveStakes(poolKeyHashes, txn)
 	}
 	s.stakePoolCount = len(poolKeyHashes)
 	return nil, nil, errors.New("stop after stake probe")
@@ -226,6 +205,11 @@ func newMalformedHashAdapter(
 	seed func(db *database.Database),
 ) *NodeAdapter {
 	t.Helper()
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
 	adapter, raw, db := newDBBackedAdapterWithIndexer(
 		t,
 		dbtest.IndexerOptions{
@@ -236,6 +220,7 @@ func newMalformedHashAdapter(
 				return store
 			},
 		},
+		nodeConfig,
 	)
 	seedEpochs(t, adapter, raw, 0, 1)
 	if seed != nil {
@@ -401,5 +386,43 @@ func TestBlockfrostRejectsMalformedStoredHashes(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 			require.ErrorContains(t, err, "invalid blake2b-224 hash")
 		})
+	}
+}
+
+// A node with no epoch yet lists no pools rather than failing the request.
+func TestNodeAdapterPoolsExtendedEmptyBeforeFirstEpoch(t *testing.T) {
+	t.Parallel()
+	adapter, _, _ := newDBBackedAdapter(t)
+	pools, total, err := adapter.PoolsExtended(
+		context.Background(), PaginationParams{Count: 10, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Empty(t, pools)
+	require.Zero(t, total)
+}
+
+// The CIP-0008 hashed flag is a boolean (or 0/1) in the unprotected header;
+// anything else makes the witness malformed rather than unhashed.
+func TestCose1HashedFlag(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		header        any
+		hashed, valid bool
+	}{
+		"absent":          {map[string]any{}, false, true},
+		"true":            {map[string]any{"hashed": true}, true, true},
+		"false":           {map[string]any{"hashed": false}, false, true},
+		"one":             {map[string]any{"hashed": uint64(1)}, true, true},
+		"two":             {map[string]any{"hashed": uint64(2)}, false, false},
+		"text":            {map[string]any{"hashed": "yes"}, false, false},
+		"not a map, text": {"hashed", false, false},
+	} {
+		raw, err := cbor.Encode(tc.header)
+		require.NoError(t, err, name)
+		hashed, valid := cose1Hashed(raw)
+		require.Equal(t, tc.valid, valid, name)
+		if valid {
+			require.Equal(t, tc.hashed, hashed, name)
+		}
 	}
 }

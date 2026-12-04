@@ -107,6 +107,10 @@ func (b *Blockfrost) handleAccountTransactions(
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// invalidFromToMessage is Blockfrost's single answer for a malformed from or
+// to value and for an inverted range.
+const invalidFromToMessage = "Invalid (malformed or out of range) from/to parameter(s)."
+
 // parseTransactionRangeOrWriteError parses the optional inclusive from/to
 // block-range query parameters shared by the account and address transaction
 // endpoints, writing a Blockfrost 400 when one is malformed or inverted.
@@ -130,25 +134,14 @@ func parseTransactionRangeOrWriteError(
 		}
 		pos, err := parseBlockRangePosition(raw)
 		if err != nil {
-			writeError(
-				w,
-				http.StatusBadRequest,
-				"Bad Request",
-				"querystring/"+bound.name+" must be a block number, "+
-					`optionally suffixed with ":index".`,
-			)
+			writeBadRequest(w, invalidFromToMessage)
 			return TransactionRangeParams{}, false
 		}
 		*bound.dest = &pos
 	}
 	if params.From != nil && params.To != nil &&
 		blockRangeInverted(*params.From, *params.To) {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"querystring/from must be lower than or equal to querystring/to.",
-		)
+		writeBadRequest(w, invalidFromToMessage)
 		return TransactionRangeParams{}, false
 	}
 	return params, true

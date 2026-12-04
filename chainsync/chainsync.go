@@ -247,9 +247,9 @@ type Config struct {
 	CorroborationIdentity func(ouroboros.ConnectionId) string
 	// AdvertisedTipStale reports whether chain selection will never select a
 	// peer advertising tip, so its connection must not hold an eligible slot.
-	// The answer can change between calls as the wall clock advances. It is
-	// called with no State lock held, so it may take locks that are held while
-	// calling into State. When nil no tip is stale.
+	// The answer can change between calls as the wall clock or the local tip
+	// advances. It is called with no State lock held, so it may take locks
+	// that are held while calling into State. When nil no tip is stale.
 	AdvertisedTipStale func(ochainsync.Tip) bool
 }
 
@@ -528,6 +528,49 @@ func (s *State) AddClient(
 	}
 	if owner != nil {
 		s.clientOwners[connId] = owner
+	}
+	return s.clients[connId], nil
+}
+
+// ResetClient registers a server-side (N2C) chainsync client at
+// intersectPoint, replacing any client already registered for the
+// connection. The client's next update is a rollback to intersectPoint, as
+// the ChainSync protocol requires after IntersectFound, whatever the
+// connection had been served before.
+//
+// The replaced entry's iterator is cancelled, and the entry itself is
+// swapped rather than modified, so a goroutine still holding the old entry
+// never races with the new iterator.
+func (s *State) ResetClient(
+	connId connection.ConnectionId,
+	intersectPoint ocommon.Point,
+	owners ...*ochainsync.Server,
+) (*ChainsyncClientState, error) {
+	s.Lock()
+	defer s.Unlock()
+	if s.chainProvider == nil {
+		return nil, errors.New("no chain provider available")
+	}
+	chainIter, err := s.chainProvider.GetChainFromPoint(
+		intersectPoint,
+		false,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"GetChainFromPoint failed: %w", err,
+		)
+	}
+	if existing, ok := s.clients[connId]; ok &&
+		existing != nil && existing.ChainIter != nil {
+		existing.ChainIter.Cancel()
+	}
+	s.clients[connId] = &ChainsyncClientState{
+		Cursor:               intersectPoint,
+		ChainIter:            chainIter,
+		NeedsInitialRollback: true,
+	}
+	if len(owners) > 0 && owners[0] != nil {
+		s.clientOwners[connId] = owners[0]
 	}
 	return s.clients[connId], nil
 }

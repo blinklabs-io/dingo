@@ -20,18 +20,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math/big"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/blinklabs-io/dingo/chain"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -323,12 +325,33 @@ func (ls *LedgerState) ValidatePeerChainSelectionHeaderCrypto(
 	connId ouroboros.ConnectionId,
 	header ledger.BlockHeader,
 ) error {
+	return ls.validatePeerChainSelectionHeaderCrypto(
+		context.Background(), connId, header,
+	)
+}
+
+func (ls *LedgerState) validatePeerChainSelectionHeaderCrypto(
+	ctx context.Context,
+	connId ouroboros.ConnectionId,
+	header ledger.BlockHeader,
+) error {
+	mu := ls.peerHeaderVerificationLock(connId)
+	mu.Lock()
+	defer mu.Unlock()
 	return ls.validateChainSelectionHeaderCrypto(
-		context.Background(),
+		ctx,
 		connId,
 		header,
 		true,
 	)
+}
+
+func (ls *LedgerState) peerHeaderVerificationLock(
+	connId ouroboros.ConnectionId,
+) *sync.Mutex {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(connIdKey(connId)))
+	return &ls.peerHeaderVerificationMutex[hash.Sum32()%64]
 }
 
 func (ls *LedgerState) validateChainSelectionHeaderCrypto(
@@ -520,8 +543,18 @@ func (ls *LedgerState) ValidatePeerChainSelectionHeaderCryptoWithGeneration(
 	connId ouroboros.ConnectionId,
 	header ledger.BlockHeader,
 ) (uint64, error) {
+	return ls.validatePeerChainSelectionHeaderCryptoWithGeneration(
+		context.Background(), connId, header,
+	)
+}
+
+func (ls *LedgerState) validatePeerChainSelectionHeaderCryptoWithGeneration(
+	ctx context.Context,
+	connId ouroboros.ConnectionId,
+	header ledger.BlockHeader,
+) (uint64, error) {
 	return ls.withStableHeaderVerificationContext(func() error {
-		return ls.ValidatePeerChainSelectionHeaderCrypto(connId, header)
+		return ls.validatePeerChainSelectionHeaderCrypto(ctx, connId, header)
 	})
 }
 
@@ -1871,6 +1904,81 @@ func (ls *LedgerState) activeGenesisDelegationForSlotWithTxn(
 	}, nil
 }
 
+// GenesisDelegateKeyHashesForSlots returns the active Shelley genesis
+// delegate keys at each slot. A delegation certificate takes effect a
+// stability window after its slot, so when none takes effect after the
+// lowest slot and by the highest, one lookup per genesis key serves them all
+// rather than one per slot.
+func (ls *LedgerState) GenesisDelegateKeyHashesForSlots(
+	slots []uint64,
+) (map[uint64][]lcommon.Blake2b224, error) {
+	ret := make(map[uint64][]lcommon.Blake2b224, len(slots))
+	if len(slots) == 0 {
+		return ret, nil
+	}
+	lo, hi := slices.Min(slots), slices.Max(slots)
+	stable := lo == hi
+	if !stable {
+		if ls.db == nil {
+			return nil, errors.New(
+				"genesis delegation state has no metadata database",
+			)
+		}
+		window, err := ls.genesisDelegationWindow()
+		if err != nil {
+			return nil, err
+		}
+		// Certificates from lo-window+1 through hi-window take effect
+		// in (lo, hi].
+		stable = hi < window
+		if !stable {
+			from := uint64(0)
+			if lo >= window {
+				from = lo - window + 1
+			}
+			upto := hi - window
+			stable = upto < from
+			if !stable {
+				changes, err := ls.ledgerDB().GetGenesisDelegationsInSlotRange(
+					from,
+					upto,
+					nil,
+				)
+				if err != nil {
+					return nil, fmt.Errorf(
+						"get genesis delegations in slots %d-%d: %w",
+						from,
+						upto,
+						err,
+					)
+				}
+				stable = len(changes) == 0
+			}
+		}
+	}
+	if stable {
+		delegates, err := ls.genesisDelegateKeyHashes(lo, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, slot := range slots {
+			ret[slot] = delegates
+		}
+		return ret, nil
+	}
+	for _, slot := range slots {
+		if _, ok := ret[slot]; ok {
+			continue
+		}
+		delegates, err := ls.genesisDelegateKeyHashes(slot, nil)
+		if err != nil {
+			return nil, err
+		}
+		ret[slot] = delegates
+	}
+	return ret, nil
+}
+
 // GenesisDelegateKeyHashes returns the active Shelley genesis delegate keys
 // used by the classic PPUP and MIR rules at slot.
 func (ls *LedgerState) GenesisDelegateKeyHashes(
@@ -2616,15 +2724,11 @@ func (ls *LedgerState) verifyBlockLeaderEligibilityFromSnapshot(
 // gone because they fell below the retention window (currentEpoch-3, see
 // snapshot.Manager.cleanupOldSnapshots). Pruning deletes whole epochs, and
 // epoch_summary rows survive it, so an epoch with no rows at all is the
-// signature; a populated snapshot that lacks the pool is not pruned. API
-// storage mode never prunes.
+// signature; a populated snapshot that lacks the pool is not pruned.
 func (ls *LedgerState) poolSnapshotPruned(
 	snapshotEpoch uint64,
 	snapshotType string,
 ) bool {
-	if ls.ledgerDB().StorageMode() == types.StorageModeAPI {
-		return false
-	}
 	current := ls.loadConsensusSnapshot().currentEpoch.EpochId
 	if current < 3 || snapshotEpoch >= current-3 {
 		return false
@@ -3691,7 +3795,7 @@ func (ls *LedgerState) oldestRequiredSnapshotEpochLocked() (uint64, bool) {
 // caller's pool-snapshot prune. The prune must NOT run under the lock: it opens
 // the single sqlite write connection (SetMaxOpenConns(1)) via Transaction(true),
 // and block apply holds that connection before taking this same mutex through
-// consumeDeferredHeaderValidation. Holding the mutex across prune therefore
+// takeDeferredHeaderValidation. Holding the mutex across prune therefore
 // inverts the lock order (mutex→write-conn here vs. write-conn→mutex on apply)
 // and deadlocks the node on the single write connection. Under
 // the lock it, in order:
@@ -3736,7 +3840,7 @@ func (ls *LedgerState) PrunePoolSnapshotsWithRetentionFloor(
 	// Read BEFORE taking deferredHeaderValidationMu: both of these take
 	// ls.RWMutex (calculateStabilityWindow reads ls.currentEra under RLock),
 	// and block apply holds the ls lock before taking
-	// deferredHeaderValidationMu via consumeDeferredHeaderValidation. Taking
+	// deferredHeaderValidationMu via takeDeferredHeaderValidation. Taking
 	// the ls lock under this mutex would invert that order.
 	tipSlot := ls.loadTipSnapshot().currentTip.Point.Slot
 	rollbackHorizon := ls.calculateStabilityWindow()
@@ -4012,7 +4116,7 @@ func (ls *LedgerState) validateEpochCacheForecastTo(
 
 // computeEpochNonceForSlot computes the epoch nonce, evolving nonce,
 // and lastEpochBlockNonce for a new epoch starting at epochStartSlot. This
-// mirrors calculateEpochNonce but uses non-transactional DB lookups
+// mirrors CalculateEpochNonce but uses non-transactional DB lookups
 // since we're not inside the ledger processing pipeline.
 //
 // Returns (epochNonce, evolvingNonce, candidateNonce, labNonce, error).
@@ -4042,7 +4146,7 @@ func (ls *LedgerState) computeEpochNonceForSlot(
 	// (nil): cardano-ledger initializes praosStateLastEpochBlockNonce to
 	// NeutralNonce at genesis, so the first from-genesis boundary uses the
 	// identity (eta = candidate ⭒ NeutralNonce = candidate). Do NOT seed this
-	// with the genesis nonce. Mirrors calculateEpochNonce; the Mithril
+	// with the genesis nonce. Mirrors CalculateEpochNonce; the Mithril
 	// bootstrap path imports a non-nil lastEpochBlockNonce and never takes this
 	// branch.
 	if len(prevEpoch.Nonce) == 0 {
@@ -4140,7 +4244,7 @@ func (ls *LedgerState) computeEpochNonceForSlot(
 	// last-block-of-previous-epoch nonce (cardano-ledger
 	// praosStateLastEpochBlockNonce), i.e. prevEpoch.LastEpochBlockNonce — NOT
 	// the last block of the epoch being closed. This must match the rollover
-	// path (calculateEpochNonce);
+	// path (CalculateEpochNonce);
 	//   epochNonce(N+1) = candidateNonce(N) ⭒ prevEpoch(N).LastEpochBlockNonce
 	labForEta := cloneNonce(prevEpoch.LastEpochBlockNonce)
 
@@ -4176,7 +4280,7 @@ func (ls *LedgerState) computeEpochNonceForSlot(
 		// the currently published ledger view rather than a chain of
 		// per-epoch forecasts.
 		if consensusState != nil {
-			extraEntropy = extraEntropyFromPParams(
+			extraEntropy = epochengine.ExtraEntropyFromPParams(
 				consensusState.currentPParams,
 			)
 		}
@@ -4207,7 +4311,7 @@ func (ls *LedgerState) computeEpochNonceForSlot(
 		return candidateNonce, evolvingNonce, candidateNonce, labNonceToSave, nil
 	}
 
-	result, err := assembleEpochNonce(
+	result, err := epochengine.AssembleEpochNonce(
 		candidateNonce,
 		labForEta,
 		extraEntropy,

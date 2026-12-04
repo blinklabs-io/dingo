@@ -115,7 +115,7 @@ func TestReviewStatusAndQuotedSchema(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	_, err = db.Exec(
-		`CREATE TABLE applied_transaction(slot INTEGER, hash BLOB, block_hash BLOB); INSERT INTO applied_transaction VALUES (42,x'aa',x'bb'); CREATE TABLE "catalog's probe"("quoted col" TEXT);`,
+		`CREATE TABLE block_identity(id INTEGER PRIMARY KEY, hash BLOB); INSERT INTO block_identity VALUES (1,x'bb'); CREATE TABLE applied_transaction(slot INTEGER, hash BLOB, block_id INTEGER); INSERT INTO applied_transaction VALUES (42,x'aa',1); CREATE TABLE "catalog's probe"("quoted col" TEXT);`,
 	)
 	require.NoError(t, err)
 	server := mcp.NewServer(
@@ -156,18 +156,24 @@ func TestReviewAssetSupplyAndLiveRows(t *testing.T) {
 	t.Parallel()
 	db := newSchemaDB(t)
 	policy := bytes.Repeat([]byte{1}, 28)
-	for i, deleted := range []any{0, 0, nil, 5} {
+	for i, spendSlot := range []int{0, 0, 7, 5} {
 		txID := testutil.InsertTransactionIdentity(
 			t, db, int64(i+1), bytes.Repeat([]byte{byte(i + 1)}, 32),
 		)
 		_, err := db.Exec(
-			"INSERT INTO utxo(id,tx_id,output_idx,payment_key,added_slot,deleted_slot) VALUES (?,?,0,?,100,?)",
+			"INSERT INTO utxo(id,tx_id,output_idx,payment_key,added_slot) VALUES (?,?,0,?,100)",
 			i+1,
 			txID,
 			policy,
-			deleted,
 		)
 		require.NoError(t, err)
+		if spendSlot != 0 {
+			_, err = db.Exec(
+				"INSERT INTO utxo_spend(utxo_id,slot) VALUES (?,?)",
+				i+1, spendSlot,
+			)
+			require.NoError(t, err)
+		}
 		testutil.InsertAssetHolding(
 			t, db, int64(i+1), policy, []byte("A"), "18446744073709551615",
 		)
@@ -425,7 +431,7 @@ func TestReviewTipAndLookupFailures(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.Exec(
-		`CREATE TABLE "transaction"(id INTEGER PRIMARY KEY, hash BLOB); CREATE TABLE applied_transaction(tx_id INTEGER PRIMARY KEY, slot INTEGER, block_hash BLOB, fee INTEGER, block_index INTEGER); INSERT INTO "transaction" VALUES(1,x'aa'); INSERT INTO applied_transaction VALUES(1,42,x'bb',0,0)`,
+		`CREATE TABLE "transaction"(id INTEGER PRIMARY KEY, hash BLOB); CREATE TABLE block_identity(id INTEGER PRIMARY KEY, hash BLOB); INSERT INTO block_identity VALUES(1,x'bb'); CREATE TABLE applied_transaction(tx_id INTEGER PRIMARY KEY, slot INTEGER, block_id INTEGER, fee INTEGER, block_index INTEGER); INSERT INTO "transaction" VALUES(1,x'aa'); INSERT INTO applied_transaction VALUES(1,42,1,0,0)`,
 	)
 	require.NoError(t, err)
 	cs := newToolSession(t, db, 100)
@@ -498,7 +504,7 @@ func TestReviewPolicyOnlyPagination(t *testing.T) {
 	db := newSchemaDB(t)
 	_, err := db.Exec(
 		`INSERT INTO "transaction"(id,hash) VALUES(1,zeroblob(32));
- INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount,deleted_slot) VALUES(1,1,0,zeroblob(28),'1',0);`,
+ INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount) VALUES(1,1,0,zeroblob(28),'1');`,
 	)
 	require.NoError(t, err)
 	policy := make([]byte, 28)

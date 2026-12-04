@@ -348,6 +348,7 @@ func TestPoolCurrentStateWritersRefresh(t *testing.T) {
 	)
 	// Each statement and the function that refreshes the pools it touches.
 	want := []string{
+		"cbor_offset.go UPDATE applied_transaction: the CBOR entry column, which no pool certificate or ranking key reads",
 		"certificates.go DELETE FROM certs: DeleteCertificatesAfterSlot",
 		"genesis_remove.go DELETE FROM applied_transaction: genesis transaction, which carries no certificate",
 		"pool.go INSERT INTO pool_registration: insertPoolRegistration callers ImportPool, applyPoolRegistrationCertificate",
@@ -361,7 +362,6 @@ func TestPoolCurrentStateWritersRefresh(t *testing.T) {
 		"transaction_write.go INSERT INTO applied_transaction: new transaction row, no pool certificate refers to it yet",
 		"transaction_write.go INSERT INTO leios_transaction_context: recordTransactionLedgerContext",
 		"transaction_write.go UPDATE applied_transaction: replay, followed by deleteSpecializedCertificates and the certificate apply",
-		"utxo_overlay.go INSERT INTO applied_transaction: new transaction row, no pool certificate refers to it yet",
 	}
 	files, err := filepath.Glob("*.go")
 	require.NoError(t, err)

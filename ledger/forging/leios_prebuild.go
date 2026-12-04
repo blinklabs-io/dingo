@@ -17,13 +17,17 @@ package forging
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const leiosPrebuildLead = 3 * time.Second
@@ -152,6 +156,25 @@ func (p *leiosPrebuildWorker) run(parentCtx context.Context) {
 			p.cancelJob = cancel
 			p.mu.Unlock()
 			started := time.Now()
+			var observation trace.Span
+			if tracing.Complete() {
+				ctx = context.WithValue(
+					ctx,
+					forgeTraceKey{},
+					&forgeTrace{active: -1},
+				)
+				ctx, observation = tracing.StartAt(
+					ctx,
+					"block.forge.leios.precompute",
+					started,
+					tracing.Unsigned("precompute.id", request.id),
+					tracing.Unsigned("forge.slot", request.slot),
+					attribute.String(
+						"block.parent",
+						hex.EncodeToString(request.parent),
+					),
+				)
+			}
 			result, err := p.buildSafely(ctx, request)
 			contextErr := ctx.Err()
 			cancel()
@@ -172,6 +195,19 @@ func (p *leiosPrebuildWorker) run(parentCtx context.Context) {
 				}
 			}
 			p.mu.Unlock()
+			if observation != nil {
+				ended := time.Now()
+				observation.SetAttributes(
+					attribute.String("precompute.outcome", outcome),
+				)
+				exportForgePhases(
+					ctx,
+					observation.SpanContext(),
+					started,
+					ended,
+				)
+				tracing.EndAt(observation, err, started.Add(ended.Sub(started)))
+			}
 			if p.observe != nil {
 				p.observe(outcome, time.Since(started), err)
 			}
@@ -293,7 +329,7 @@ func (f *BlockForger) scheduleLeiosPrebuild(currentSlot uint64) {
 		return
 	}
 	parent := f.slotClock.PrimaryChainTip()
-	applied := f.slotClock.ChainTip()
+	applied := f.appliedTip()
 	if len(parent.Hash) == 0 || parent.Slot != applied.Slot ||
 		!bytes.Equal(parent.Hash, applied.Hash) {
 		return

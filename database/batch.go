@@ -19,9 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"time"
 
-	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -33,8 +31,12 @@ import (
 type BatchAccumulator = types.MetadataBatchAccumulator
 
 // NewBatchAccumulator creates an accumulator for the configured metadata
-// plugin.
+// plugin, or returns nil for a database without a metadata store, as the
+// ledger's is: there are no metadata rows to accumulate.
 func (d *Database) NewBatchAccumulator() BatchAccumulator {
+	if d.metadata == nil {
+		return nil
+	}
 	return d.transactionStore().NewBatchAccumulator()
 }
 
@@ -47,16 +49,6 @@ func (d *Database) NewLeiosClosureBatchAccumulator() BatchAccumulator {
 		return nil
 	}
 	return store.NewLeiosClosureBatchAccumulator()
-}
-
-// NewValidatedBlockBatchAccumulator creates an API-detail accumulator whose
-// consensus state remains immediate. Unsupported providers return nil.
-func (d *Database) NewValidatedBlockBatchAccumulator() BatchAccumulator {
-	store, ok := d.transactionStore().(metadata.ValidatedBlockBatcher)
-	if !ok {
-		return nil
-	}
-	return store.NewValidatedBlockBatchAccumulator()
 }
 
 // FlushBatch writes accumulated metadata rows for the active metadata plugin.
@@ -77,30 +69,33 @@ func (d *Database) FlushBatch(
 	return d.transactionStore().FlushBatch(acc, metadataTxn)
 }
 
-// EnableBatchUtxoOverlay attaches a batch UTxO overlay to acc for the rest
-// of txn when the metadata plugin supports one (see
-// metadata.BatchUtxoOverlay). It reports false, and changes nothing, when it
-// does not.
-func (d *Database) EnableBatchUtxoOverlay(
+// ResolveBatchIdentities resolves the identity rows of the transactions and
+// blocks a batch is about to apply, when the metadata provider can do so
+// ahead of them. Providers without the capability resolve each row as it is
+// applied.
+func (d *Database) ResolveBatchIdentities(
 	acc BatchAccumulator,
 	txn *Txn,
-	inputs []models.UtxoId,
-	deleteOnSpend []models.UtxoId,
-	producers [][]byte,
-) (bool, error) {
-	if acc == nil || txn == nil {
-		return false, nil
+	transactionHashes [][]byte,
+	blockHashes [][]byte,
+) error {
+	if acc == nil || txn == nil ||
+		(len(transactionHashes) == 0 && len(blockHashes) == 0) {
+		return nil
 	}
-	overlay, ok := d.transactionStore().(metadata.BatchUtxoOverlay)
+	if err := d.requireStore("ResolveBatchIdentities"); err != nil {
+		return err
+	}
+	resolver, ok := d.transactionStore().(metadata.BatchIdentityResolver)
 	if !ok {
-		return false, nil
+		return nil
 	}
 	metadataTxn := txn.Metadata()
 	if metadataTxn == nil {
-		return false, types.ErrNilTxn
+		return types.ErrNilTxn
 	}
-	return overlay.EnableBatchUtxoOverlay(
-		acc, metadataTxn, inputs, deleteOnSpend, producers,
+	return resolver.ResolveBatchIdentities(
+		acc, metadataTxn, transactionHashes, blockHashes,
 	)
 }
 
@@ -112,6 +107,9 @@ func (d *Database) EnableLeiosClosureUtxoOverlay(
 ) (bool, error) {
 	if acc == nil || txn == nil {
 		return false, nil
+	}
+	if err := d.requireStore("EnableLeiosClosureUtxoOverlay"); err != nil {
+		return false, err
 	}
 	overlay, ok := d.transactionStore().(metadata.LeiosClosureUtxoOverlay)
 	if !ok {
@@ -131,6 +129,9 @@ func (d *Database) PrepareLeiosClosureBatch(
 ) (int, error) {
 	if len(transactions) == 0 || acc == nil || txn == nil {
 		return len(transactions), nil
+	}
+	if err := d.requireStore("PrepareLeiosClosureBatch"); err != nil {
+		return 0, err
 	}
 	preparer, ok := d.transactionStore().(metadata.LeiosClosureBatchPreparer)
 	if !ok {
@@ -155,29 +156,10 @@ func (d *Database) PrepareLeiosClosureBatch(
 	return n, nil
 }
 
-// WithBatchUtxoOverlayError joins err with the error acc's batch UTxO overlay
-// recorded. A read barrier inside QueryRowContext cannot return its error, so
-// the statement and those after it run against tables the barrier failed to
-// write, and the failure a caller then reports does not name the overlay. A
-// caller that answers an overlay conflict with a per-row retry passes the
-// errors of everything it ran under the overlay through this. err is
-// returned unchanged when it is nil or acc records nothing.
-func WithBatchUtxoOverlayError(acc BatchAccumulator, err error) error {
-	recorder, ok := acc.(interface{ BatchUtxoOverlayError() error })
-	if err == nil || !ok {
-		return err
-	}
-	overlayErr := recorder.BatchUtxoOverlayError()
-	if overlayErr == nil || errors.Is(err, overlayErr) {
-		return err
-	}
-	return errors.Join(overlayErr, err)
-}
-
 // BatchedTxIngestOpts toggles optional behaviors of SetTransactionBatched.
 //
 // Defaults preserve the original full-write behavior; setters opt callers
-// (currently API-mode Mithril backfill) into write-elision when the offsets
+// (currently the IndexerDB writer's block replay) into write-elision when the offsets
 // are known to already be present.
 type BatchedTxIngestOpts struct {
 	// ProtocolMajor is the protocol version in force for certificate
@@ -187,16 +169,6 @@ type BatchedTxIngestOpts struct {
 	// LedgerContextSlot is the unticked parent slot for a prototype closure.
 	// Point still identifies its certifying block for rollback.
 	LedgerContextSlot *uint64
-
-	// SkipProducedUtxoOffsetWrites elides blob.SetUtxo calls for produced
-	// outputs. Use when the produced-UTxO offset references for this block
-	// have already been written (e.g. by the Mithril immutable-copy phase
-	// reflected in the immutable_utxo_offsets_tip sync-state key). Offsets
-	// must still be computed and present in the BlockIngestionResult — the
-	// guarantee is verified, only the redundant blob write is dropped.
-	// TX offset writes, metadata writes, and consumed-input handling are
-	// unaffected.
-	SkipProducedUtxoOffsetWrites bool
 
 	// OffsetsPersisted elides both the transaction offset and the
 	// produced-UTxO offset blob writes. Use when the caller has written
@@ -233,11 +205,6 @@ type BatchedTxIngestOpts struct {
 	// effect only when StrictUtxoValidation is enabled on the Database.
 	StrictAppliedInputConservation bool
 
-	// Stats receives hot-path timings and row-ish counts for operator
-	// visibility during API-mode Mithril backfill. It is optional and is
-	// intentionally updated only at coarse stage boundaries.
-	Stats *types.BackfillHotPathStats
-
 	// SkipWithdrawalWitnessWrite elides the CIP-0163 account_withdrawal_witness
 	// insert for each reward withdrawal. That table is only ever read by the
 	// delegator-inactivity gate's rollback/renewal paths
@@ -265,14 +232,67 @@ type BatchedTxIngestOpts struct {
 	// balance was built from; a replay over an imported balance leaves it
 	// false.
 	DebitWithdrawals bool
+
+	// Prepared holds the rows PrepareTransaction derived for the transaction
+	// from the same offsets. Nil derives them in the write.
+	Prepared *PreparedTransaction
+}
+
+// PreparedTransaction is the row content the metadata store derived from one
+// transaction alone, before the write transaction that applies it, so the
+// derivation need not run on the goroutine that holds the write transaction.
+type PreparedTransaction struct {
+	offsets *BlockIngestionResult
+	rows    types.PreparedTransactionRows
+}
+
+// EstimatedSizeBytes approximates the memory the prepared rows hold.
+func (p *PreparedTransaction) EstimatedSizeBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	return p.rows.EstimatedSizeBytes()
+}
+
+type transactionRowPreparer interface {
+	PrepareTransactionRows(
+		lcommon.Transaction,
+		uint64,
+		uint32,
+		types.PayloadLocator,
+		types.CborOffsetSource,
+	) types.PreparedTransactionRows
+}
+
+// PrepareTransaction derives the rows of tx, applied at slot as the block's
+// index'th transaction body, that depend on its content and its block's
+// offsets alone. It is safe to call concurrently with a write transaction.
+// It returns nil when the metadata store derives nothing ahead, or when the
+// rows the write stores carry no CBOR entries, which only an IndexerDB's do.
+func (d *Database) PrepareTransaction(
+	tx lcommon.Transaction,
+	slot uint64,
+	index uint32,
+	offsets *BlockIngestionResult,
+) *PreparedTransaction {
+	if offsets == nil || !entriesRideWithRows(d.Blob()) {
+		return nil
+	}
+	preparer, ok := d.transactionStore().(transactionRowPreparer)
+	if !ok {
+		return nil
+	}
+	rows := preparer.PrepareTransactionRows(
+		tx, slot, index, offsets.Payloads, offsets,
+	)
+	if rows == nil {
+		return nil
+	}
+	return &PreparedTransaction{offsets: offsets, rows: rows}
 }
 
 type withdrawalDebitSetter interface {
 	SetDebitWithdrawals(bool)
-}
-
-type batchStatsSetter interface {
-	SetBackfillStats(*types.BackfillHotPathStats)
 }
 
 type transactionStoreHistoricalBackfill interface {
@@ -295,33 +315,6 @@ type transactionStoreHistoricalBackfill interface {
 // producer that will be created (and spent) by the pending FlushBatch.
 type inFlightProducerLookup interface {
 	HasInFlightProducer(txId []byte, outputIdx uint32) bool
-}
-
-type transactionStoreStakeDeltaFlusher interface {
-	FlushBatchStakeDeltas(types.MetadataBatchAccumulator, types.Txn) error
-}
-
-// FlushBatchStakeDeltas applies pending live-stake changes while leaving the
-// accumulator's other batched rows queued for FlushBatch.
-func (d *Database) FlushBatchStakeDeltas(
-	acc BatchAccumulator,
-	txn *Txn,
-) error {
-	if acc == nil {
-		return nil
-	}
-	flusher, ok := d.transactionStore().(transactionStoreStakeDeltaFlusher)
-	if !ok {
-		return nil
-	}
-	var metadataTxn types.Txn
-	if txn != nil {
-		metadataTxn = txn.Metadata()
-		if metadataTxn == nil {
-			return types.ErrNilTxn
-		}
-	}
-	return flusher.FlushBatchStakeDeltas(acc, metadataTxn)
 }
 
 // SetTransactionBatched stores transaction blob offsets and immediate
@@ -420,23 +413,11 @@ func (d *Database) SetTransactionBatchedWithOpts(
 	}
 
 	produced := tx.Produced()
-	if opts.Stats != nil {
-		// Record interval density so timings can be compared across eras.
-		opts.Stats.Txs++
-		opts.Stats.Utxos += uint64(len(produced))
-		opts.Stats.InputRefs += uint64(len(tx.Inputs()) +
-			len(tx.Collateral()) + len(tx.ReferenceInputs()))
-	}
-
-	blobStart := time.Now()
 	offsetData := EncodeTxOffset(&txOffset)
-	if !opts.OffsetsPersisted {
+	inRow := entriesRideWithRows(blob)
+	if !opts.OffsetsPersisted && !inRow {
 		if err := blob.SetTx(blobTxn, txHashBytes, offsetData); err != nil {
 			return fmt.Errorf("set tx offset: %w", err)
-		}
-		if opts.Stats != nil {
-			// Count tx offset writes separately from produced UTxO offset writes.
-			opts.Stats.BlobTxOffsetWrites++
 		}
 	}
 
@@ -456,12 +437,10 @@ func (d *Database) SetTransactionBatchedWithOpts(
 				point.Slot,
 			)
 		}
-		if opts.SkipProducedUtxoOffsetWrites || opts.OffsetsPersisted ||
-			d.liveUtxo {
+		if opts.OffsetsPersisted || d.liveUtxo || inRow {
 			// Offset is required to be computed (validated above) so a
 			// regression in the indexer is still caught, but the blob
-			// write itself is elided: the immutable-copy phase already
-			// persisted this exact reference.
+			// write itself is elided.
 			continue
 		}
 		offsetData := EncodeUtxoOffset(&offset)
@@ -473,40 +452,38 @@ func (d *Database) SetTransactionBatchedWithOpts(
 				err,
 			)
 		}
-		if opts.Stats != nil {
-			// Count produced UTxO offset writes that were not elided.
-			opts.Stats.BlobUtxoOffsetWrites++
-		}
 	}
-	if opts.Stats != nil {
-		if opts.SkipProducedUtxoOffsetWrites {
-			// Count saved blob writes from the Mithril immutable-copy phase.
-			opts.Stats.SkippedUtxoOffsets += uint64(len(produced))
-		}
-		// Time spent writing offset refs to the blob plugin.
-		opts.Stats.BlobOffsetWrites += time.Since(blobStart)
-	}
-
-	recoverStart := time.Now()
 	if err := d.ensureTransactionConsumedUtxos(tx, point, txn, acc, opts); err != nil {
 		return err
-	}
-	if opts.Stats != nil {
-		// Time consumed-input lookup/recovery before metadata batching.
-		opts.Stats.ConsumedInputRecovery += time.Since(recoverStart)
 	}
 	metadataTxn := txn.Metadata()
 	if metadataTxn == nil {
 		return types.ErrNilTxn
 	}
-	if setter, ok := acc.(batchStatsSetter); ok {
-		setter.SetBackfillStats(opts.Stats)
-	}
 	if setter, ok := acc.(withdrawalDebitSetter); ok {
 		setter.SetDebitWithdrawals(opts.DebitWithdrawals)
 	}
+	bindPayloadLocator(metadataTxn, offsets)
+	if setter, ok := acc.(types.PayloadLocatorSetter); ok && offsets != nil {
+		setter.SetPayloadLocator(offsets.Payloads)
+	}
+	bindCborOffsets(blob, metadataTxn, offsets)
+	bindCborOffsets(blob, acc, offsets)
+	if setter, ok := acc.(types.PreparedRowsSetter); ok {
+		// Prepared rows hold the locator and entries of the offsets they
+		// were prepared from, which are the ones just bound only when the
+		// offsets match and the entries ride with the rows.
+		var rows types.PreparedTransactionRows
+		if p := opts.Prepared; p != nil && p.offsets == offsets && inRow {
+			rows = p.rows
+		}
+		setter.SetPreparedRows(rows)
+	}
 	var metadataErr error
 	if closureBatch {
+		if err := d.requireStore("SetTransactionBatchedWithOpts"); err != nil {
+			return err
+		}
 		store, ok := d.transactionStore().(metadata.LeiosClosureBatcher)
 		if !ok {
 			return errors.New("metadata provider does not support closure batching")
@@ -537,7 +514,7 @@ func (d *Database) SetTransactionBatchedWithOpts(
 
 	if len(pparamUpdates) > 0 && tx.IsValid() {
 		for genesisHash, update := range pparamUpdates {
-			if d.pparamsDrained() {
+			if d.pparamsFromSource() {
 				break
 			}
 			if err := d.SetPParamUpdate(
@@ -549,10 +526,6 @@ func (d *Database) SetTransactionBatchedWithOpts(
 			); err != nil {
 				return fmt.Errorf("set pparam update: %w", err)
 			}
-		}
-		if opts.Stats != nil {
-			// Count pparam updates written from valid update transactions.
-			opts.Stats.PParamUpdates += uint64(len(pparamUpdates))
 		}
 	}
 

@@ -33,89 +33,72 @@ func readSpenderRow(t *testing.T, store *Store, txID []byte) spenderRow {
 	t.Helper()
 	var row spenderRow
 	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT deleted_slot, spent_at_tx_id FROM utxo
+		`SELECT COALESCE(s.slot, 0), s.spender_tx_id FROM utxo
+LEFT JOIN utxo_spend s ON s.utxo_id = utxo.id
 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`, txID,
 	).Scan(&row.deletedSlot, &row.spentBy))
 	return row
 }
 
 // TestSpendStoresSpenderTransactionID applies a transaction that spends an
-// existing output through the per-row path and through the trusted batch
-// overlay, then reads the spend back every way a reader can: the raw column,
-// the model's spender hash, the spending transaction's inputs, and the
+// existing output, then reads the spend back every way a reader can: the raw
+// column, the model's spender hash, the spending transaction's inputs, and the
 // rollback that restores the output.
 func TestSpendStoresSpenderTransactionID(t *testing.T) {
 	t.Parallel()
-	for _, overlay := range []bool{false, true} {
-		name := "per_row"
-		if overlay {
-			name = "overlay"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			store := newMigratedSQLiteStore(t)
-			fx := buildSharedCredentialTx(t, 0x31)
-			seedConsumedUtxo(t, store, fx)
-			ctx := context.Background()
+	store := newMigratedSQLiteStore(t)
+	fx := buildSharedCredentialTx(t, 0x31)
+	seedConsumedUtxo(t, store, fx)
+	ctx := context.Background()
 
-			txn := store.Transaction(ctx)
-			acc := store.NewBatchAccumulator()
-			if overlay {
-				enabled, err := store.EnableBatchUtxoOverlay(
-					acc, txn,
-					[]models.UtxoId{{Hash: fx.consumedTxID, Idx: 0}}, nil, nil,
-				)
-				require.NoError(t, err)
-				require.True(t, enabled)
-			}
-			require.NoError(t, store.SetTransactionBatched(
-				fx.tx, fx.point, 0, fx.certDeposits, false, acc, txn, 0,
-			))
-			require.NoError(t, store.FlushBatch(acc, txn))
-			require.NoError(t, txn.Commit())
+	txn := store.Transaction(ctx)
+	acc := store.NewBatchAccumulator()
+	require.NoError(t, store.SetTransactionBatched(
+		fx.tx, fx.point, 0, fx.certDeposits, false, acc, txn, 0,
+	))
+	require.NoError(t, store.FlushBatch(acc, txn))
+	require.NoError(t, txn.Commit())
 
-			var spenderID int64
-			require.NoError(t, store.writeDB.QueryRow(
-				`SELECT id FROM "transaction" WHERE hash = ?`,
-				fx.tx.Hash().Bytes(),
-			).Scan(&spenderID))
+	var spenderID int64
+	require.NoError(t, store.writeDB.QueryRow(
+		`SELECT id FROM "transaction" WHERE hash = ?`,
+		fx.tx.Hash().Bytes(),
+	).Scan(&spenderID))
 
-			row := readSpenderRow(t, store, fx.consumedTxID)
-			require.Equal(t, int64(fx.point.Slot), row.deletedSlot)
-			require.Equal(
-				t, sql.NullInt64{Int64: spenderID, Valid: true}, row.spentBy,
-				"spent_at_tx_id must be the spender's transaction id",
-			)
+	row := readSpenderRow(t, store, fx.consumedTxID)
+	require.Equal(t, int64(fx.point.Slot), row.deletedSlot)
+	require.Equal(
+		t, sql.NullInt64{Int64: spenderID, Valid: true}, row.spentBy,
+		"the spend row must name the spender's transaction id",
+	)
 
-			spent, err := store.GetUtxoIncludingSpent(fx.consumedTxID, 0, nil)
-			require.NoError(t, err)
-			require.NotNil(t, spent)
-			require.Equal(
-				t, fx.tx.Hash().Bytes(), []byte(spent.SpentAtTxHash),
-				"the model must still carry the spender's hash",
-			)
+	spent, err := store.GetUtxoIncludingSpent(fx.consumedTxID, 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, spent)
+	require.Equal(
+		t, fx.tx.Hash().Bytes(), []byte(spent.SpentAtTxHash),
+		"the model must still carry the spender's hash",
+	)
 
-			stored, err := store.GetTransactionByHash(
-				fx.tx.Hash().Bytes(), nil,
-			)
-			require.NoError(t, err)
-			require.NotNil(t, stored)
-			require.Len(t, stored.Inputs, 1)
-			require.Equal(t, fx.consumedTxID, stored.Inputs[0].TxId)
+	stored, err := store.GetTransactionByHash(
+		fx.tx.Hash().Bytes(), nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Len(t, stored.Inputs, 1)
+	require.Equal(t, fx.consumedTxID, stored.Inputs[0].TxId)
 
-			require.NoError(t, store.DeleteTransactionsAfterSlot(
-				fx.point.Slot-1, nil,
-			))
-			row = readSpenderRow(t, store, fx.consumedTxID)
-			require.Zero(t, row.deletedSlot)
-			require.False(t, row.spentBy.Valid, "rollback must clear the spender")
-		})
-	}
+	require.NoError(t, store.DeleteTransactionsAfterSlot(
+		fx.point.Slot-1, nil,
+	))
+	row = readSpenderRow(t, store, fx.consumedTxID)
+	require.Zero(t, row.deletedSlot)
+	require.False(t, row.spentBy.Valid, "rollback must clear the spender")
 }
 
 // TestSpenderQueriesSearchTheSpenderIndex pins the plans of the statements
 // that read or clear the spender column: each must search
-// idx_utxo_spent_at_tx_id, and the statements that resolve a spender hash
+// idx_utxo_spend_spender_tx_id, and the statements that resolve a spender hash
 // must reach the transaction table by key rather than scan it.
 func TestSpenderQueriesSearchTheSpenderIndex(t *testing.T) {
 	t.Parallel()
@@ -125,14 +108,14 @@ func TestSpenderQueriesSearchTheSpenderIndex(t *testing.T) {
 	analyzeStore(t, store)
 
 	for name, query := range map[string]string{
-		"unspend": `UPDATE utxo SET spent_at_tx_id = NULL, deleted_slot = 0
-WHERE spent_at_tx_id IN (?, ?, ?)`,
+		"unspend": `DELETE FROM utxo_spend WHERE spender_tx_id IN (?, ?, ?)`,
 		"spender_inputs": `SELECT ` + utxoRowColumns +
-			` FROM utxo WHERE utxo.spent_at_tx_id IN (?, ?, ?)`,
+			` FROM utxo` + utxoSpendJoin +
+			` WHERE s.spender_tx_id IN (?, ?, ?)`,
 	} {
 		plan := explainQueryPlan(t, store, query, int64(1), int64(2), int64(3))
 		require.Contains(
-			t, plan, "USING INDEX idx_utxo_spent_at_tx_id (spent_at_tx_id=?)",
+			t, plan, "USING INDEX idx_utxo_spend_spender_tx_id (spender_tx_id=?)",
 			"%s: %s", name, plan,
 		)
 		require.NotContains(t, plan, "SCAN utxo", "%s: %s", name, plan)
@@ -182,7 +165,7 @@ func TestInputEdgeQueriesSearchTheEdgeIndex(t *testing.T) {
 	for _, table := range []string{utxoCollateralEdgeTable, utxoReferenceEdgeTable} {
 		for name, query := range map[string]string{
 			"read": `SELECT ` + utxoRowColumns + `, input.tx_id
-FROM utxo AS utxo JOIN ` + table + ` AS input ON input.utxo_id = utxo.id
+FROM utxo AS utxo` + utxoSpendJoin + ` JOIN ` + table + ` AS input ON input.utxo_id = utxo.id
 WHERE input.tx_id IN (?, ?) ORDER BY utxo.id`,
 			"rollback": `DELETE FROM ` + table + ` WHERE tx_id IN (?, ?)`,
 		} {
@@ -202,11 +185,17 @@ func TestRestoreClearsTheSpender(t *testing.T) {
 	txID, spender := bytes32(0xc1), bytes32(0xc2)
 	spenderID := testutil.InsertAppliedTransaction(t, store.writeDB,
 		testutil.AppliedTransaction{Hash: spender, Slot: 9})
-	_, err := store.writeDB.Exec(
-		`INSERT INTO utxo (tx_id, output_idx, deleted_slot, added_slot, amount,
-    spent_at_tx_id) VALUES (?, 0, 9, 3, '1', ?)`,
-		testutil.TransactionID(t, store.writeDB, txID), spenderID,
+	result, err := store.writeDB.Exec(
+		`INSERT INTO utxo (tx_id, output_idx, added_slot, amount)
+VALUES (?, 0, 3, '1')`,
+		testutil.TransactionID(t, store.writeDB, txID),
 	)
+	require.NoError(t, err)
+	utxoID, err := result.LastInsertId()
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, ?, 9)`, utxoID, spenderID)
 	require.NoError(t, err)
 
 	state, err := store.GetUtxoSpendState(txID, 0, nil)

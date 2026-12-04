@@ -20,6 +20,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 )
 
 // These conservative accounting weights include row/value descriptors and
@@ -40,6 +43,11 @@ type rowShape struct {
 	table   string
 	columns []string
 	suffix  string
+	// conflict, when set, replaces suffix with a clause that differs by
+	// dialect and takes arguments after the rows'. Rows of the shape are
+	// written first-wins on their first column within a statement, as
+	// PostgreSQL refuses to update one row twice in one INSERT.
+	conflict func(dialect string) (string, []any)
 	// resolveAssets marks queued asset holdings, whose rows name an asset by
 	// (policy_id, name) and are written through flushAssetHoldings.
 	resolveAssets bool
@@ -105,18 +113,44 @@ var (
     json_value = excluded.json_value`,
 	}
 	// datum rows are content-addressed and shared between transactions, so
-	// they carry no transaction_id and are never replaced.
+	// they carry no transaction_id. A row keeps the block that first carried
+	// it unless that block expired with no other carrier holding the bytes.
 	datumShape = rowShape{
 		name:    "InsertDatumBatch",
 		table:   "datum",
 		columns: []string{"hash", "raw_datum", "added_slot"},
-		suffix:  "ON CONFLICT (hash) DO NOTHING",
+		conflict: func(dialect string) (string, []any) {
+			return expiredContentConflict(dialect, "datum", "raw_datum", "added_slot")
+		},
+	}
+	// script rows are content-addressed like datum rows.
+	scriptShape = rowShape{
+		name:    "InsertScriptBatch",
+		table:   "script",
+		columns: []string{"hash", "content", "created_slot", "type"},
+		conflict: func(dialect string) (string, []any) {
+			return expiredContentConflict(dialect, "script", "content", "created_slot")
+		},
 	}
 	utxoAddressShape = rowShape{
 		name:    "UpsertUtxoAddressBatch",
 		table:   "utxo_address",
 		columns: []string{"utxo_id", "address"},
 		suffix:  "ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address",
+	}
+	// utxoAddressOrderedShape writes the row with the page position that
+	// fillUtxoAddressOrderByIDs would otherwise set by a second statement,
+	// for outputs whose producing transaction's row id and block position
+	// the writer already knows.
+	utxoAddressOrderedShape = rowShape{
+		name:  "UpsertUtxoAddressOrderedBatch",
+		table: "utxo_address",
+		columns: []string{
+			"utxo_id", "address", "tx_id", "output_idx", "slot", "block_index",
+		},
+		suffix: "ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address, " +
+			"tx_id = excluded.tx_id, output_idx = excluded.output_idx, " +
+			"slot = excluded.slot, block_index = excluded.block_index",
 	}
 	assetMintBurnShape = rowShape{
 		name:  "InsertAssetMintBurnBatch",
@@ -145,13 +179,6 @@ type rowBatch struct {
 	estimatedSizeBytes int64
 	rowCount           int
 	trackSize          bool
-	// Backfill sets these only on a transaction level's temporary row buffer.
-	maxSizeBytes   int64
-	maxRows        int
-	flushAtLimit   func() error
-	onLimitFlushed func(int64)
-	nextLimit      func() (int64, int)
-	flushErr       error
 	// queued records which transactions have rows pending, so replacing a
 	// transaction's rows only scans when it actually has some.
 	queued map[int64]struct{}
@@ -162,25 +189,12 @@ func (b *rowBatch) empty() bool {
 }
 
 func (b *rowBatch) add(shape rowShape, row ...any) {
-	if b.flushErr != nil {
-		return
-	}
 	if len(row) != len(shape.columns) {
 		panic("sqlstore: row width does not match shape")
 	}
 	var rowSize int64
 	if b.trackSize {
 		rowSize = estimateRowSizeBytes(row)
-	}
-	// Flush before adding a row that would cross the cap. One row larger than
-	// the cap is still inserted and flushed as the minimum unit.
-	if b.flushAtLimit != nil && !b.empty() &&
-		((b.maxRows > 0 && b.rowCount >= b.maxRows) ||
-			(b.maxSizeBytes > 0 && b.estimatedSizeBytes+rowSize > b.maxSizeBytes)) {
-		b.flushForLimit()
-		if b.flushErr != nil {
-			return
-		}
 	}
 	i := b.entryIndex(shape)
 	b.entries[i].rows = append(b.entries[i].rows, row)
@@ -195,42 +209,6 @@ func (b *rowBatch) add(shape rowShape, row ...any) {
 		}
 		id, _ := row[col].(int64)
 		b.queued[id] = struct{}{}
-	}
-	if b.flushAtLimit != nil &&
-		((b.maxRows > 0 && b.rowCount >= b.maxRows) ||
-			(b.maxSizeBytes > 0 && b.estimatedSizeBytes >= b.maxSizeBytes)) {
-		b.flushForLimit()
-	}
-}
-
-func (b *rowBatch) setFlushLimit(
-	maxBytes int64,
-	maxRows int,
-	flush func() error,
-	onFlushed func(int64),
-	nextLimit func() (int64, int),
-) {
-	b.maxSizeBytes = maxBytes
-	b.maxRows = maxRows
-	b.flushAtLimit = flush
-	b.onLimitFlushed = onFlushed
-	b.nextLimit = nextLimit
-}
-
-func (b *rowBatch) flushForLimit() {
-	if b.flushErr != nil || b.flushAtLimit == nil || b.empty() {
-		return
-	}
-	flushedBytes := b.estimatedSizeBytes
-	if err := b.flushAtLimit(); err != nil {
-		b.flushErr = err
-		return
-	}
-	if b.onLimitFlushed != nil {
-		b.onLimitFlushed(flushedBytes)
-	}
-	if b.nextLimit != nil {
-		b.maxSizeBytes, b.maxRows = b.nextLimit()
 	}
 }
 
@@ -300,7 +278,6 @@ func (b *rowBatch) dropUtxoAddress(id int64) {
 		}
 		clear(entry.rows[len(kept):])
 		entry.rows = kept
-		return
 	}
 }
 
@@ -329,12 +306,6 @@ func (b *rowBatch) merge(other *rowBatch) {
 
 func (b *rowBatch) reset() {
 	b.clearRows()
-	b.maxSizeBytes = 0
-	b.maxRows = 0
-	b.flushAtLimit = nil
-	b.onLimitFlushed = nil
-	b.nextLimit = nil
-	b.flushErr = nil
 }
 
 func (b *rowBatch) clearRows() {
@@ -381,24 +352,39 @@ func (b *rowBatch) flush(
 		for start := 0; start < len(entry.rows); start += perStatement {
 			end := min(start+perStatement, len(entry.rows))
 			args := make([]any, 0, (end-start)*width)
-			for _, row := range entry.rows[start:end] {
+			statementRows := entry.rows[start:end]
+			var conflictArgs []any
+			suffix := entry.shape.suffix
+			if entry.shape.conflict != nil {
+				statementRows = firstByKey(statementRows)
+				suffix, conflictArgs = entry.shape.conflict(queryerDialect(db))
+			}
+			for _, row := range statementRows {
 				args = append(args, row...)
 			}
+			args = append(args, conflictArgs...)
 			query := "-- name: " + entry.shape.name + " :exec\n" +
 				"INSERT INTO " + entry.shape.table + " (" +
 				strings.Join(entry.shape.columns, ", ") + ") VALUES " +
 				strings.TrimSuffix(
-					strings.Repeat(placeholder+", ", end-start), ", ",
+					strings.Repeat(placeholder+", ", len(statementRows)), ", ",
 				)
-			if entry.shape.suffix != "" {
-				query += "\n" + entry.shape.suffix
+			if suffix != "" {
+				query += "\n" + suffix
 			}
 			if err := s.execBatch(ctx, db, query, args...); err != nil {
 				return fmt.Errorf(
 					"insert %s rows: %w", entry.shape.table, err,
 				)
 			}
-			if entry.shape.table == "utxo_address" {
+			if entry.shape.name == assetMintBurnShape.name {
+				if err := s.recordMintedAssets(
+					ctx, db, entry.rows[start:end], parameterLimit,
+				); err != nil {
+					return err
+				}
+			}
+			if entry.shape.name == utxoAddressShape.name {
 				ids := make([]int64, 0, end-start)
 				for _, row := range entry.rows[start:end] {
 					id, _ := row[0].(int64)
@@ -449,4 +435,83 @@ func (b *rowBatch) flushExceptClosureAPIRows(ctx context.Context, db queryer, s 
 	}
 	*b = deferred
 	return nil
+}
+
+// queueUtxoAddress queues utxo's address row, with its page position when
+// the producing transaction's row id and block position are known. The
+// position is the one utxoAddressOrderSet derives: the producing
+// transaction's application slot, which is the output's added slot, and its
+// block index.
+func queueUtxoAddress(
+	rows *rowBatch,
+	id int64,
+	address []byte,
+	utxo *models.Utxo,
+) {
+	txID := utxo.TransactionID
+	if txID == nil {
+		txID = utxo.CollateralReturnForTxID
+	}
+	if txID == nil || utxo.BlockIndex == nil {
+		rows.add(utxoAddressShape, id, address)
+		return
+	}
+	rows.add(
+		utxoAddressOrderedShape, id, address,
+		int64(*txID), //nolint:gosec // SQL INTEGER row id
+		int64(utxo.OutputIdx),
+		int64(utxo.AddedSlot), //nolint:gosec // SQL INTEGER slot
+		int64(*utxo.BlockIndex),
+	)
+}
+
+// queryerDialect returns the dialect db translates statements for; an
+// untranslated handle is SQLite's.
+func queryerDialect(db queryer) string {
+	if wrapped, ok := unwrapDialectQueryer(db); ok {
+		return wrapped.dialect
+	}
+	return "sqlite"
+}
+
+// firstByKey returns rows without those whose first column repeats an earlier
+// row's.
+func firstByKey(rows [][]any) [][]any {
+	seen := make(map[string]struct{}, len(rows))
+	kept := make([][]any, 0, len(rows))
+	for _, row := range rows {
+		key, _ := row[0].([]byte)
+		if _, ok := seen[string(key)]; ok {
+			continue
+		}
+		seen[string(key)] = struct{}{}
+		kept = append(kept, row)
+	}
+	return kept
+}
+
+// expiredContentConflict is the conflict clause of a content-addressed
+// insert: the existing row is replaced only when it holds an expired-payload
+// marker, so the row moves to a carrier whose block still holds the bytes and
+// otherwise keeps the block that first carried them.
+func expiredContentConflict(
+	dialect, table, content, slot string,
+) (string, []any) {
+	magic := types.ExpiredPayloadMagic[:]
+	if dialect == "mysql" {
+		// MySQL applies the assignments in order, each seeing those before
+		// it, so the content column the condition reads is assigned last.
+		return fmt.Sprintf(
+			"ON DUPLICATE KEY UPDATE "+
+				"%[2]s = IF(SUBSTR(%[1]s, 1, 4) = ?, VALUES(%[2]s), %[2]s), "+
+				"%[1]s = IF(SUBSTR(%[1]s, 1, 4) = ?, VALUES(%[1]s), %[1]s)",
+			content, slot,
+		), []any{magic, magic}
+	}
+	return fmt.Sprintf(
+		"ON CONFLICT (hash) DO UPDATE SET "+
+			"%[2]s = excluded.%[2]s, %[3]s = excluded.%[3]s "+
+			"WHERE SUBSTR(%[1]s.%[2]s, 1, 4) = ?",
+		table, content, slot,
+	), []any{magic}
 }

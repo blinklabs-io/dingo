@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -43,6 +44,30 @@ func seedActivePool(t *testing.T, store *Store, pool []byte) {
 		&models.Pool{PoolKeyHash: pool},
 		&models.PoolRegistration{PoolKeyHash: pool, AddedSlot: 10},
 		nil,
+	))
+}
+
+// syncPoolLiveStake brings reward_live_stake's account columns and
+// pool_live_stake up to date after a test wrote account or reward_live_stake
+// rows directly, as the store's own writers keep them. reward_live_stake's
+// utxo_stake is left as written.
+func syncPoolLiveStake(t *testing.T, store *Store) {
+	t.Helper()
+	const account = `FROM account a
+WHERE a.credential_tag = reward_live_stake.credential_tag
+  AND a.staking_key = reward_live_stake.staking_key`
+	_, err := store.writeDB.Exec(`
+UPDATE reward_live_stake SET
+    registered = (SELECT a.active ` + account + `),
+    pool_key_hash = (SELECT CASE WHEN a.active THEN a.pool END ` + account + `),
+    reward_stake = (SELECT a.reward ` + account + `)
+WHERE EXISTS (SELECT 1 ` + account + `)`)
+	require.NoError(t, err)
+	require.NoError(t, store.withWriteTransaction(
+		nil,
+		func(db queryer, ctx context.Context) error {
+			return store.rebuildPoolLiveStake(ctx, db)
+		},
 	))
 }
 
@@ -122,7 +147,7 @@ func TestGetStakeByPoolsDoesNotStreamDelegators(t *testing.T) {
 }
 
 // TestGetActivePoolStakeTotalDoesNotStreamDelegators proves the network-wide
-// total is a single aggregate row.
+// total is a single aggregate row over the per-pool rows.
 func TestGetActivePoolStakeTotalDoesNotStreamDelegators(t *testing.T) {
 	t.Parallel()
 	store, counter := newRowCountingStore(t)
@@ -137,6 +162,7 @@ func TestGetActivePoolStakeTotalDoesNotStreamDelegators(t *testing.T) {
 		}
 	}
 	seedPoolTip(t, store)
+	syncPoolLiveStake(t, store)
 
 	counter.armed.Store(true)
 	total, err := store.GetActivePoolStakeTotal(nil)
@@ -169,10 +195,10 @@ func seedPoolUtxo(
 }
 
 // testPoolStakeAggregateContract pins the exact-value contract of
-// GetStakeByPools and GetActivePoolStakeTotal on every dialect: sums past
-// int64, a pool at the uint64 ceiling, an error rather than a wrapped value
-// above it, a fall back to the UTxO table when a live row is missing or
-// empty, and zero for a pool with no delegators.
+// GetStakeByPools on every dialect: sums past int64, a pool at the uint64
+// ceiling, an error rather than a wrapped value above it, a fall back to the
+// UTxO table when a live row is missing or empty, and zero for a pool with no
+// delegators.
 func testPoolStakeAggregateContract(t *testing.T, store *Store) {
 	t.Helper()
 	poolWide := bytes.Repeat([]byte{0xb1}, 28)
@@ -234,51 +260,109 @@ func testPoolStakeAggregateContract(t *testing.T, store *Store) {
 	require.Equal(t, uint64(300), stakes[string(poolBlank)])
 	require.Equal(t, uint64(1), counts[string(poolBlank)])
 
-	total, err := store.GetActivePoolStakeTotal(nil)
-	require.NoError(t, err)
-	require.Equal(t, uint64(9223372036854775812), total)
-
-	// One incomplete pool makes the whole live aggregate incomplete, so the
-	// total is the UTxO truth for every active pool: poolWide holds no UTxOs.
-	seedActivePool(t, store, poolMissing)
-	seedActivePool(t, store, poolBlank)
-	total, err = store.GetActivePoolStakeTotal(nil)
-	require.NoError(t, err)
-	require.Equal(t, uint64(700+300), total)
-
 	seedPoolDelegator(t, store, poolOver, 0, "18446744073709551615")
 	seedPoolDelegator(t, store, poolOver, 1, "1")
 	_, _, err = store.GetStakeByPools([][]byte{poolOver}, nil)
 	require.ErrorContains(t, err, "overflow")
-	seedActivePool(t, store, poolOver)
-	_, err = store.GetActivePoolStakeTotal(nil)
-	require.Error(t, err)
 }
 
-// TestGetActivePoolStakeTotalRejectsTotalPastUint64 proves a complete live
-// aggregate whose pools each fit in uint64 but whose sum does not is an error
-// rather than a wrapped total.
-func TestGetActivePoolStakeTotalRejectsTotalPastUint64(t *testing.T) {
+// TestPoolLiveStakeRejectsStakePastInt64 proves a live stake row larger than
+// any lovelace amount fails the per-pool sums rather than wrapping them.
+func TestPoolLiveStakeRejectsStakePastInt64(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
-	poolFull := bytes.Repeat([]byte{0xc1}, 28)
-	poolOne := bytes.Repeat([]byte{0xc2}, 28)
-	seedActivePool(t, store, poolFull)
-	seedActivePool(t, store, poolOne)
-	seedPoolTip(t, store)
-	seedPoolDelegator(t, store, poolFull, 0, "18446744073709551615")
-	seedPoolDelegator(t, store, poolOne, 0, "1")
-
-	stakes, _, err := store.GetStakeByPools([][]byte{poolFull, poolOne}, nil)
-	require.NoError(t, err)
-	require.Equal(t, uint64(18446744073709551615), stakes[string(poolFull)])
-	require.Equal(t, uint64(1), stakes[string(poolOne)])
-
-	_, err = store.GetActivePoolStakeTotal(nil)
-	require.ErrorContains(t, err, "outside uint64")
+	pool := bytes.Repeat([]byte{0xc1}, 28)
+	seedPoolDelegator(t, store, pool, 0, "9223372036854775808")
+	err := store.withWriteTransaction(
+		nil,
+		func(db queryer, ctx context.Context) error {
+			return store.rebuildPoolLiveStake(ctx, db)
+		},
+	)
+	require.ErrorContains(t, err, "out of range")
 }
 
 func TestSQLitePoolStakeAggregateContract(t *testing.T) {
 	t.Parallel()
 	testPoolStakeAggregateContract(t, newMigratedSQLiteStore(t))
+}
+
+// TestRewardBalanceByPoolsSumsActiveDelegators requires the per-pool and
+// network-wide reward balances to sum account.reward over the active
+// accounts delegated to each pool, and the network total to count only
+// active pools, while GetStakeByPools keeps reporting UTxO stake alone.
+func TestRewardBalanceByPoolsSumsActiveDelegators(t *testing.T) {
+	t.Parallel()
+	store, _ := newRowCountingStore(t)
+	active := bytes.Repeat([]byte{0xb1}, 28)
+	other := bytes.Repeat([]byte{0xb2}, 28)
+	unregistered := bytes.Repeat([]byte{0xb3}, 28)
+	seedActivePool(t, store, active)
+	seedActivePool(t, store, other)
+	setReward := func(key []byte, reward uint64) {
+		t.Helper()
+		_, err := store.writeDB.Exec(
+			store.dialect.Rebind("UPDATE account SET reward = ? WHERE staking_key = ?"),
+			reward, key,
+		)
+		require.NoError(t, err)
+	}
+	first := seedPoolDelegator(t, store, active, 0, "1000")
+	setReward(first, 700)
+	setReward(seedPoolDelegator(t, store, active, 1, "2000"), 50)
+	otherDelegator := seedPoolDelegator(t, store, other, 0, "3000")
+	setReward(otherDelegator, 9)
+	setReward(seedPoolDelegator(t, store, unregistered, 0, "4000"), 100_000)
+	inactive := seedPoolDelegator(t, store, active, 2, "5000")
+	setReward(inactive, 1_000_000)
+	_, err := store.writeDB.Exec(
+		store.dialect.Rebind("UPDATE account SET active = FALSE WHERE staking_key = ?"),
+		inactive,
+	)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		"INSERT INTO reward_credit_round (snapshot_epoch, boundary_slot) VALUES (5, 100)",
+	)
+	require.NoError(t, err)
+	// Only a spendable, unguarded, unfolded output of an applied round is a
+	// pending credit; a folded one is already in account.reward.
+	addOutput := func(
+		key, pool []byte, rewardType string, epoch uint64, amount string,
+		spendable, guarded, folded bool,
+	) {
+		t.Helper()
+		_, err := store.writeDB.Exec(store.dialect.Rebind(`
+INSERT INTO reward_account_output (
+	staking_key, pool_key_hash, reward_type, epoch, credential_tag, amount,
+	spendable, guarded, captured_slot, boundary_slot, folded
+) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 90, 100, ?)`),
+			key, pool, rewardType, epoch, amount, spendable, guarded, folded,
+		)
+		require.NoError(t, err)
+	}
+	addOutput(first, active, "member", 5, "40", true, false, false)
+	addOutput(first, active, "leader", 5, "11", true, false, true)
+	addOutput(first, other, "member", 5, "13", true, true, false)
+	addOutput(first, other, "leader", 5, "17", false, false, false)
+	addOutput(first, active, "member", 6, "19", true, false, false)
+	addOutput(otherDelegator, other, "member", 5, "2", true, false, false)
+	addOutput(inactive, active, "member", 5, "23", true, false, false)
+	seedPoolTip(t, store)
+	syncPoolLiveStake(t, store)
+
+	balances, err := store.GetRewardBalanceByPools(
+		[][]byte{active, other, unregistered}, nil,
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 790, balances[string(active)])
+	require.EqualValues(t, 11, balances[string(other)])
+	require.EqualValues(t, 100_000, balances[string(unregistered)])
+
+	total, err := store.GetActivePoolRewardBalanceTotal(nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 801, total, "only active pools count toward the total")
+
+	stakes, _, err := store.GetStakeByPools([][]byte{active}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 3000, stakes[string(active)], "GetStakeByPools stays UTxO stake")
 }

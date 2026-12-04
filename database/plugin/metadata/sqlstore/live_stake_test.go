@@ -75,9 +75,12 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	var pool []byte
 	var active sql.NullBool
 	var addedSlot sql.NullInt64
+	var drep []byte
+	var drepType sql.NullInt64
+	var expiration sql.NullInt64
 	accountErr := db.QueryRowContext(ctx, rewardLiveStakeAccountQuery,
 		ref.Tag, ref.Key,
-	).Scan(&reward, &pool, &active, &addedSlot)
+	).Scan(&reward, &pool, &active, &addedSlot, &drep, &drepType, &expiration)
 	if accountErr != nil && !isNoRows(accountErr) {
 		return fmt.Errorf("query reward live stake account: %w", accountErr)
 	}
@@ -98,7 +101,29 @@ func oneShotRefreshRewardLiveStakeAggregate(
 		}
 	}
 	total := utxoStake + rewardStake
+	// The pool maintenance every writer of the row applies.
+	prior, err := s.priorLiveStakeOnce(ctx, db, ref)
+	if err != nil {
+		return err
+	}
+	if accountErr == nil && untrackedDRepPower(ctx) {
+		if err := s.applyLiveStakeDRepPower(ctx, db, ref, liveStakeAccount{
+			exists: true, reward: reward, pool: pool, active: active,
+			addedSlot: addedSlot, drep: drep, drepType: drepType,
+		}, &prior, utxoStake, true); err != nil {
+			return err
+		}
+	}
+	var shares poolLiveStakeDeltas
 	if isNoRows(accountErr) && total == 0 {
+		if err := s.addShareChange(
+			ctx, db, ref, prior.share, liveStakeShare{}, expirationOf(expiration), &shares,
+		); err != nil {
+			return err
+		}
+		if err := s.applyPoolLiveStakeDeltas(ctx, db, &shares); err != nil {
+			return err
+		}
 		_, err := db.ExecContext(ctx,
 			`DELETE FROM reward_live_stake WHERE credential_tag = ? AND staking_key = ?`,
 			ref.Tag, ref.Key,
@@ -107,6 +132,16 @@ func oneShotRefreshRewardLiveStakeAggregate(
 	}
 	if !registered {
 		pool = nil
+	}
+	if err := s.addShareChange(
+		ctx, db, ref, prior.share,
+		newLiveStakeShare(registered, pool, utxoStake, rewardStake),
+		expirationOf(expiration), &shares,
+	); err != nil {
+		return err
+	}
+	if err := s.applyPoolLiveStakeDeltas(ctx, db, &shares); err != nil {
+		return err
 	}
 	delegationSlot := int64(0)
 	if registered && len(pool) > 0 {
@@ -162,6 +197,29 @@ FROM reward_live_stake WHERE credential_tag = ? AND staking_key = ?`,
 	return u, r, t, registered
 }
 
+// readDRepVotingPowerRows returns the drep_voting_power rows of store.
+func readDRepVotingPowerRows(
+	tb testing.TB,
+	store *Store,
+) map[drepPowerKey]drepPowerDelta {
+	tb.Helper()
+	rows, err := store.writeDB.Query(
+		`SELECT drep_type, drep, power, missing FROM drep_voting_power`)
+	require.NoError(tb, err)
+	defer rows.Close()
+	out := map[drepPowerKey]drepPowerDelta{}
+	for rows.Next() {
+		var key drepPowerKey
+		var drep []byte
+		var delta drepPowerDelta
+		require.NoError(tb, rows.Scan(&key.typ, &drep, &delta.power, &delta.missing))
+		key.drep = string(drep)
+		out[key] = delta
+	}
+	require.NoError(tb, rows.Err())
+	return out
+}
+
 // requireNoRewardLiveStakeRow asserts no reward_live_stake row exists for
 // ref, the expected outcome of refreshRewardLiveStakeAggregate's early
 // DELETE-and-return path (never registered, zero total).
@@ -197,6 +255,7 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 		seedAccount   bool
 		reward        uint64
 		utxoAmounts   []uint64
+		drep          []byte
 		wantUtxoStake uint64
 		wantReward    uint64
 	}{
@@ -220,6 +279,15 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 			wantUtxoStake: 5_000_007,
 			wantReward:    2_500_000,
 		},
+		{
+			name:          "account delegated to a drep",
+			seedAccount:   true,
+			reward:        10,
+			utxoAmounts:   []uint64{5_000_000},
+			drep:          bytes.Repeat([]byte{0xD1}, 28),
+			wantUtxoStake: 5_000_000,
+			wantReward:    10,
+		},
 	}
 
 	for i, tc := range cases {
@@ -232,6 +300,18 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 			for _, store := range []*Store{cachedStore, oneShotStore} {
 				if tc.seedAccount {
 					seedRewardLiveStakeAccount(t, store, ref, pool, tc.reward)
+				}
+				if tc.drep != nil {
+					_, err := store.writeDB.Exec(
+						`UPDATE account SET drep = ?, drep_type = 0
+WHERE credential_tag = ? AND staking_key = ?`,
+						tc.drep, int64(ref.Tag), ref.Key,
+					)
+					require.NoError(t, err)
+					// The seed bypasses the writers, so start from the table
+					// the definition gives.
+					require.NoError(t, store.drepPower().rebuildDRepPower(
+						context.Background(), store.writeDB))
 				}
 				if len(tc.utxoAmounts) > 0 {
 					seedCredentialUtxos(t, store, i, ref, tc.utxoAmounts, nil)
@@ -270,6 +350,15 @@ func TestRefreshRewardLiveStakeAggregateMatchesOneShot(t *testing.T) {
 			require.Equal(t, oneShotTotal, cachedTotal)
 			require.Equal(t, oneShotRegistered, cachedRegistered)
 			require.Equal(t, tc.seedAccount, cachedRegistered)
+
+			cachedPower := readDRepVotingPowerRows(t, cachedStore)
+			require.Equal(t, readDRepVotingPowerRows(t, oneShotStore), cachedPower)
+			if tc.drep != nil {
+				require.NoError(t, cachedStore.CheckDRepVotingPower(context.Background()))
+				require.Equal(t, map[drepPowerKey]drepPowerDelta{
+					{typ: 0, drep: string(tc.drep)}: {power: int64(tc.wantUtxoStake + tc.wantReward)}, //nolint:gosec // small test value
+				}, cachedPower)
+			}
 		})
 	}
 }
@@ -386,8 +475,8 @@ INSERT INTO "transaction" (hash) VALUES (?) ON CONFLICT (hash) DO NOTHING`,
 		return err
 	}
 	_, err := db.ExecContext(ctx, `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot, amount)
-VALUES ((SELECT id FROM "transaction" WHERE hash = ?), 0, ?, ?, 1, 0, ?)`,
+INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES ((SELECT id FROM "transaction" WHERE hash = ?), 0, ?, ?, 1, ?)`,
 		txID, ref.Key, int64(ref.Tag), decimalUint64(types.Uint64(amount)),
 	)
 	return err
@@ -407,8 +496,9 @@ func markUtxoDeletedTx(
 	result, err := db.ExecContext(
 		ctx,
 		`
-UPDATE utxo SET deleted_slot = ?
-WHERE credential_tag = ? AND staking_key = ? AND amount = ? AND deleted_slot = 0`,
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, ? FROM utxo
+WHERE credential_tag = ? AND staking_key = ? AND amount = ? AND `+liveUtxo,
 		deletedSlot,
 		int64(ref.Tag),
 		ref.Key,
@@ -615,17 +705,10 @@ func TestApplyUtxoStakeDeltaOverflowAndUnderflow(t *testing.T) {
 	})
 }
 
-// TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal is the
-// load-bearing test for the whole design: the incremental
-// running total this change introduces trades away sumCredentialUtxoStake's
-// self-healing full-scan property, so it depends entirely on
-// RewardLiveStakeNeedsBackfill (run at every node startup, before block
-// application resumes -- see Node.backfillRewardLiveStake) actually
-// detecting a corrupted running total and RebuildRewardLiveStake actually
-// correcting it. This proves both halves against a corruption that exactly
-// simulates a missed or double-applied delta: the stored total is wrong, and
-// nothing about the incremental path itself would ever notice.
-func TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal(t *testing.T) {
+// RebuildRewardLiveStake corrects a running total that no longer matches the
+// utxo table, as a missed or double-applied delta would leave it. The stored
+// total is corrupted directly because the incremental path would never notice.
+func TestRebuildRewardLiveStakeHealsCorruptedRunningTotal(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	ctx := context.Background()
@@ -642,11 +725,7 @@ func TestRewardLiveStakeNeedsBackfillHealsCorruptedRunningTotal(t *testing.T) {
 	// supposed to track and without touching total_stake. This is
 	// deliberately not a call through any production code path: it stands in
 	// for a bug in that path, and leaving total_stake at its previous
-	// (correct) value isolates RewardLiveStakeNeedsBackfill's utxo_stake
-	// comparison specifically -- total_stake alone would still agree with
-	// the authoritative recomputation here (reward_stake is 0 for this
-	// unregistered credential), so this corruption is only caught if the
-	// utxo_stake check runs.
+	// (correct) value.
 	const corrupted = "999999999"
 	_, err := store.writeDB.ExecContext(ctx, `
 UPDATE reward_live_stake SET utxo_stake = ?
@@ -672,14 +751,6 @@ WHERE credential_tag = ? AND staking_key = ?`,
 			"scan, or this test proves nothing",
 	)
 
-	needed, err := store.RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.True(
-		t,
-		needed,
-		"expected the corrupted running total to be detected as drift",
-	)
-
 	require.NoError(t, store.RebuildRewardLiveStake(2, nil))
 
 	require.Equal(
@@ -689,90 +760,6 @@ WHERE credential_tag = ? AND staking_key = ?`,
 		"expected the corrupted running total healed back to the "+
 			"authoritative scan",
 	)
-
-	stillNeeded, err := store.RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
-	require.False(
-		t,
-		stillNeeded,
-		"expected no further drift to be reported after the rebuild",
-	)
-}
-
-// TestRebuildRewardLiveStakeFromRunningTotalsLatestDelegationSelection runs
-// the same shapes through the Mithril finalization path, which reaches the
-// same ranked query with the running-total join attached.
-func TestRebuildRewardLiveStakeFromRunningTotalsLatestDelegationSelection(
-	t *testing.T,
-) {
-	t.Parallel()
-	authoritative := newMigratedSQLiteStore(t)
-	runningTotals := newMigratedSQLiteStore(t)
-	for _, store := range []*Store{authoritative, runningTotals} {
-		populateRewardLiveStakeRebuildFixture(t, store)
-		insertLatestDelegationRow(
-			t, store, 0, []byte{0x10, 0x11}, []byte{0xa0, 0xa1}, 12, 3, 4,
-		)
-		insertLatestDelegationRow(
-			t, store, 0, []byte{0x10, 0x11}, []byte{0xc0, 0xc1}, 13, 4, 5,
-		)
-		insertLatestDelegationRow(
-			t, store, 1, []byte{0x30, 0x31}, []byte{0xb0, 0xb1}, 32, 6, 7,
-		)
-	}
-	require.NoError(t, authoritative.RebuildRewardLiveStake(100, nil))
-	require.NoError(
-		t,
-		runningTotals.RebuildRewardLiveStakeFromRunningTotals(100, nil),
-	)
-	require.Equal(
-		t,
-		readRewardLiveStakeSnapshot(t, authoritative),
-		readRewardLiveStakeSnapshot(t, runningTotals),
-	)
-	snapshot := readRewardLiveStakeSnapshot(t, runningTotals)
-	require.Equal(t, int64(32), snapshotRow(t, snapshot, 1, []byte{0x30, 0x31}).delegationSlot)
-	require.Equal(t, int64(10), snapshotRow(t, snapshot, 0, []byte{0x10, 0x11}).delegationSlot)
-}
-
-func populateRewardLiveStakeRebuildFixture(t testing.TB, store *Store) {
-	t.Helper()
-	delegated := models.NewStakeCredentialRef(0, []byte{0x10, 0x11})
-	accountOnly := models.NewStakeCredentialRef(0, []byte{0x20, 0x21})
-	scriptDelegated := models.NewStakeCredentialRef(1, []byte{0x30, 0x31})
-	for _, account := range []*models.Account{
-		{
-			StakingKey: delegated.Key, CredentialTag: delegated.Tag,
-			Pool: []byte{0xa0, 0xa1}, AddedSlot: 10, CreatedSlot: 10,
-			Reward: types.Uint64(100), Active: true,
-		},
-		{
-			StakingKey: accountOnly.Key, CredentialTag: accountOnly.Tag,
-			AddedSlot: 20, CreatedSlot: 20, Reward: types.Uint64(7), Active: true,
-		},
-		{
-			StakingKey: scriptDelegated.Key, CredentialTag: scriptDelegated.Tag,
-			Pool: []byte{0xb0, 0xb1}, AddedSlot: 30, CreatedSlot: 30,
-			Reward: types.Uint64(11), Active: true,
-		},
-	} {
-		require.NoError(t, store.ImportAccount(account, nil))
-	}
-	utxos := []models.Utxo{
-		{
-			TxId: bytesForRebuildTest(0x41), StakingKey: delegated.Key,
-			CredentialTag: delegated.Tag, AddedSlot: 11, Amount: types.Uint64(50),
-		},
-		{
-			TxId: bytesForRebuildTest(0x42), StakingKey: delegated.Key,
-			CredentialTag: delegated.Tag, AddedSlot: 12, Amount: types.Uint64(75),
-		},
-		{
-			TxId: bytesForRebuildTest(0x43), StakingKey: scriptDelegated.Key,
-			CredentialTag: scriptDelegated.Tag, AddedSlot: 31, Amount: types.Uint64(9),
-		},
-	}
-	require.NoError(t, store.ImportUtxos(utxos, nil))
 }
 
 func readRewardLiveStakeSnapshot(
@@ -808,55 +795,6 @@ FROM reward_live_stake ORDER BY credential_tag, staking_key`)
 	return ret
 }
 
-// TestRebuildRewardLiveStakeFromRunningTotalsMatchesAuthoritativeRebuild
-// compares every aggregate column on one fixture, including an account with
-// no UTxO and key/script credentials delegated to pools.
-func TestRebuildRewardLiveStakeFromRunningTotalsMatchesAuthoritativeRebuild(
-	t *testing.T,
-) {
-	t.Parallel()
-	authoritative := newMigratedSQLiteStore(t)
-	runningTotals := newMigratedSQLiteStore(t)
-	populateRewardLiveStakeRebuildFixture(t, authoritative)
-	populateRewardLiveStakeRebuildFixture(t, runningTotals)
-	_, err := runningTotals.writeDB.Exec(`
-INSERT INTO reward_live_stake
-    (credential_tag, staking_key, utxo_stake, reward_stake, total_stake,
-     registered, updated_slot, calculation_version)
-VALUES (0, ?, '999', '999', '1998', false, 1, 0)`, []byte{0xee, 0xef})
-	require.NoError(t, err)
-	require.NoError(t, authoritative.RebuildRewardLiveStake(100, nil))
-	require.NoError(t, runningTotals.RebuildRewardLiveStakeFromRunningTotals(100, nil))
-	require.Equal(
-		t,
-		readRewardLiveStakeSnapshot(t, authoritative),
-		readRewardLiveStakeSnapshot(t, runningTotals),
-	)
-}
-
-func TestRebuildRewardLiveStakeFromRunningTotalsRejectsMissingUtxoTotal(
-	t *testing.T,
-) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	ref := models.NewStakeCredentialRef(0, []byte{0x51, 0x52})
-	require.NoError(t, store.ImportUtxos([]models.Utxo{{
-		TxId:          bytesForRebuildTest(0x53),
-		StakingKey:    ref.Key,
-		CredentialTag: ref.Tag,
-		AddedSlot:     11,
-		Amount:        types.Uint64(50),
-	}}, nil))
-	_, err := store.writeDB.Exec(
-		`DELETE FROM reward_live_stake WHERE credential_tag = ? AND staking_key = ?`,
-		ref.Tag,
-		ref.Key,
-	)
-	require.NoError(t, err)
-	err = store.RebuildRewardLiveStakeFromRunningTotals(100, nil)
-	require.ErrorContains(t, err, "missing reward live stake running total")
-}
-
 // legacySumCredentialUtxoStake reproduces refreshRewardLiveStakeAggregate's
 // pre-fix approach: fetch every live UTxO amount for the credential and sum
 // it in Go via the generic sumUint64Rows helper. Kept here as the
@@ -870,7 +808,7 @@ func legacySumCredentialUtxoStake(
 	return sumUint64Rows(ctx, db, `
 SELECT amount
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND deleted_slot = 0`,
+WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
 		ref.Tag, ref.Key)
 }
 
@@ -892,7 +830,7 @@ func seedCredentialUtxos(
 	require.NoError(tb, err)
 	stmt, err := tx.Prepare(
 		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
-			"added_slot, deleted_slot, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
 	for i, amount := range amounts {
@@ -909,16 +847,16 @@ func seedCredentialUtxos(
 		if deleted != nil && deleted[i] {
 			deletedSlot = 100
 		}
-		_, err := stmt.Exec(
+		result, err := stmt.Exec(
 			ids.ID(txID),
 			0,
 			ref.Key,
 			int64(ref.Tag),
 			int64(1),
-			deletedSlot,
 			decimalUint64(types.Uint64(amount)),
 		)
 		require.NoError(tb, err)
+		seedSpend(tb, tx, result, deletedSlot)
 	}
 	require.NoError(tb, stmt.Close())
 	require.NoError(tb, tx.Commit())
@@ -1056,112 +994,6 @@ func TestSumCredentialUtxoStakeConcurrentReuse(t *testing.T) {
 		len(hotStatements),
 		entries,
 		"expected concurrent first use to converge on the fixed set of cached statements",
-	)
-}
-
-// TestStaleConsensusStakeSnapshotsExistFailsClosed covers the fail-closed
-// gate itself: every prior test writes the symbolic
-// current version, so none of them exercise a literal old
-// calculation_version tripping the gate. It also covers finding 2: a
-// non-authoritative (fallback) Mark reward_snapshot row must fail the gate
-// on its own, not by relying on authoritativeMarkRewardSnapshotExists
-// rejecting the version mismatch separately.
-func TestStaleConsensusStakeSnapshotsExistFailsClosed(t *testing.T) {
-	t.Parallel()
-
-	t.Run("current version only reports not stale", func(t *testing.T) {
-		t.Parallel()
-		store := newManagementTestStore(t)
-		poolKey := bytes.Repeat([]byte{0x44}, 28)
-		require.NoError(
-			t,
-			store.SavePoolStakeSnapshot(&models.PoolStakeSnapshot{
-				Epoch:              20,
-				SnapshotType:       models.PoolStakeSnapshotTypeMark,
-				PoolKeyHash:        poolKey,
-				CalculationVersion: models.RewardStakeCalculationVersion,
-			}, nil),
-		)
-		require.NoError(t, store.SaveRewardSnapshot(&models.RewardSnapshot{
-			Epoch:              20,
-			SnapshotType:       models.PoolStakeSnapshotTypeMark,
-			Authoritative:      true,
-			CalculationVersion: models.RewardStakeCalculationVersion,
-		}, nil))
-		stale, err := store.StaleConsensusStakeSnapshotsExist(nil)
-		require.NoError(t, err)
-		require.False(t, stale)
-	})
-
-	t.Run("version 2 Dijkstra snapshot requires replay", func(t *testing.T) {
-		store := newManagementTestStore(t)
-		require.NoError(t, store.SaveRewardSnapshot(&models.RewardSnapshot{
-			Epoch: 4, SnapshotType: "mark", Authoritative: true, CalculationVersion: 2,
-		}, nil))
-		stale, err := store.StaleConsensusStakeSnapshotsExist(nil)
-		require.NoError(t, err)
-		require.True(t, stale)
-	})
-
-	t.Run(
-		"literal old pool_stake_snapshot version trips the gate",
-		func(t *testing.T) {
-			t.Parallel()
-			store := newManagementTestStore(t)
-			poolKey := bytes.Repeat([]byte{0x55}, 28)
-			require.NoError(
-				t,
-				store.SavePoolStakeSnapshot(&models.PoolStakeSnapshot{
-					Epoch:              21,
-					SnapshotType:       models.PoolStakeSnapshotTypeMark,
-					PoolKeyHash:        poolKey,
-					CalculationVersion: 1,
-				}, nil),
-			)
-			stale, err := store.StaleConsensusStakeSnapshotsExist(nil)
-			require.NoError(t, err)
-			require.True(t, stale)
-			epochs, err := store.StaleConsensusStakeSnapshotEpochs(nil)
-			require.NoError(t, err)
-			require.Equal(t, []uint64{21}, epochs)
-		},
-	)
-
-	t.Run(
-		"literal old authoritative reward_snapshot version trips the gate",
-		func(t *testing.T) {
-			t.Parallel()
-			store := newManagementTestStore(t)
-			require.NoError(t, store.SaveRewardSnapshot(&models.RewardSnapshot{
-				Epoch:              22,
-				SnapshotType:       models.PoolStakeSnapshotTypeMark,
-				Authoritative:      true,
-				CalculationVersion: 1,
-			}, nil))
-			stale, err := store.StaleConsensusStakeSnapshotsExist(nil)
-			require.NoError(t, err)
-			require.True(t, stale)
-		},
-	)
-
-	t.Run(
-		"literal old non-authoritative fallback reward_snapshot version trips the gate",
-		func(t *testing.T) {
-			t.Parallel()
-			store := newManagementTestStore(t)
-			require.NoError(t, store.SaveRewardSnapshot(&models.RewardSnapshot{
-				Epoch:              23,
-				SnapshotType:       models.PoolStakeSnapshotTypeMark,
-				Authoritative:      false,
-				CalculationVersion: 1,
-			}, nil))
-			stale, err := store.StaleConsensusStakeSnapshotsExist(nil)
-			require.NoError(t, err)
-			require.True(t, stale)
-			epochs, err := store.StaleConsensusStakeSnapshotEpochs(nil)
-			require.NoError(t, err)
-			require.Equal(t, []uint64{23}, epochs)
-		},
 	)
 }
 

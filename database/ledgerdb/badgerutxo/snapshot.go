@@ -18,7 +18,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/dgraph-io/badger/v4"
 )
 
@@ -110,7 +109,7 @@ func (s *Store) snapshotChecked(
 		return nil, err
 	}
 	sn.idle = sync.NewCond(&sn.mu)
-	return &Store{db: s.db, agg: s.agg, snap: sn}, nil
+	return &Store{db: s.db, agg: s.agg, indexer: s.indexer, snap: sn}, nil
 }
 
 // view runs fn on the snapshot's transaction, or on a fresh read
@@ -169,7 +168,19 @@ func (s *Store) update(fn func(txn *badger.Txn) error) error {
 		if err := checkBootstrapComplete(txn); err != nil {
 			return err
 		}
-		return fn(txn)
+		pt, err := s.beginPower(txn)
+		if err != nil {
+			return err
+		}
+		if pt == nil {
+			return fn(txn)
+		}
+		powerTxns.Store(txn, pt)
+		defer powerTxns.Delete(txn)
+		if err := fn(txn); err != nil {
+			return err
+		}
+		return pt.finish(txn)
 	})
 }
 
@@ -202,34 +213,41 @@ func (s *Store) BootstrapIncomplete() (bool, error) {
 }
 
 func (s *Store) dropPrefix(prefixes ...[]byte) error {
-	if s.merging.Load() {
-		return s.dropWindowed(prefixes)
-	}
-	if drained := nodesettings.FamilyMask(s.loadsRefused.Load()); drained != 0 {
-		var held bool
-		err := s.view(func(txn *badger.Txn) error {
-			for _, p := range prefixes {
-				if !tagDrained(drained, p) {
-					continue
-				}
-				opts := badger.DefaultIteratorOptions
-				opts.PrefetchValues = false
-				opts.Prefix = p
-				it := txn.NewIterator(opts)
-				it.Rewind()
-				held = held || it.Valid()
-				it.Close()
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if held {
-			return ErrLoadsRefused
-		}
+	if err := s.checkLoadAllowed(prefixes...); err != nil {
+		return err
 	}
 	return s.dropPrefixAlways(prefixes...)
+}
+
+// checkLoadAllowed returns ErrLoadsRefused when RefuseLoads was called and a
+// row family under prefixes is held. A load runs it before changing anything.
+func (s *Store) checkLoadAllowed(prefixes ...[]byte) error {
+	if !s.loadsRefused.Load() {
+		return nil
+	}
+	var held bool
+	err := s.view(func(txn *badger.Txn) error {
+		for _, p := range prefixes {
+			if !loadRefused(p) {
+				continue
+			}
+			opts := badger.DefaultIteratorOptions
+			opts.PrefetchValues = false
+			opts.Prefix = p
+			it := txn.NewIterator(opts)
+			it.Rewind()
+			held = held || it.Valid()
+			it.Close()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if held {
+		return ErrLoadsRefused
+	}
+	return nil
 }
 
 // dropPrefixAlways is dropPrefix for a rebuild, which replaces the whole
@@ -260,7 +278,6 @@ func (s *Store) dropPrefixAlways(prefixes ...[]byte) error {
 			break
 		}
 	}
-	defer s.rewriteRows()()
 	return s.db.DropPrefix(prefixes...)
 }
 
@@ -282,12 +299,12 @@ func (s *Store) newWriteBatch() *badger.WriteBatch {
 // loaded.
 func rollsBackWithoutJournal(tag byte) bool {
 	switch tag {
-	case NonceTag, EpochTag, SnapshotTag, SnapshotSlotTag, SummaryTag, NetworkStateTag,
+	case NonceTag, EpochTag, SnapshotTag, SummaryTag, NetworkStateTag,
 		DonationTag, PParamsTag, PParamsSlotTag, RewardRecordTag,
 		RewardStakeInputTag, RewardPoolInputTag, RewardSnapshotTag,
 		RewardPotsTag, RewardDerivedTag, RewardCursorTag,
 		RewardOutputTag, RewardEpochTag, RewardRoundTag, RewardPostSnapTag,
-		ImportedBlocksTag:
+		ImportedBlocksTag, InactivityTag, RatifyPendingTag:
 		return true
 	}
 	return false
@@ -300,9 +317,10 @@ func rollsBackWithoutJournal(tag byte) bool {
 // load is accepted today.
 var journaledFamilyTags = []byte{
 	AccountTag, AccountPoolTag, AccountDRepTag, DRepTag, DRepLinkTag,
-	DRepHistoryTag, PoolTag, PoolHistoryTag, StakeHistoryTag, DRepDepositTag,
+	PoolTag, PoolHistoryTag, StakeHistoryTag, DRepDepositTag,
 	OpCertTag, GenesisDelegationTag, MIRCertTag, CommitteeMemberTag,
 	CommitteeQuorumTag, ConstitutionTag, HotAuthTag, ResignTag, ProposalTag,
 	VoteTag, PParamUpdateTag, ImportBaselineTag, WitnessTag, ClosureUtxoTag,
-	DelegationTag,
+	DelegationTag, TxIndexTag, RewardStakeSpanTag, RewardStakeEpochTag,
+	RewardStakeClosedTag, OpenSpanTag,
 }

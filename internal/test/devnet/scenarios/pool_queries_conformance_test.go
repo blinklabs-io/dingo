@@ -43,7 +43,7 @@ func queryPoolSample(
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close() //nolint:errcheck
+	defer conn.Close(context.Background()) //nolint:errcheck
 	client := conn.LocalStateQuery().Client
 	if err := client.Acquire(point); err != nil {
 		return nil, fmt.Errorf("acquire point: %w", err)

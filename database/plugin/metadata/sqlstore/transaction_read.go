@@ -35,7 +35,8 @@ import (
 // imported output's producer is until it is applied, is not a transaction
 // here.
 const (
-	sqliteTransactionColumns = `t.hash, a.block_hash, a.metadata, a.slot,
+	sqliteTransactionColumns = `t.hash, (SELECT bi.hash FROM block_identity AS bi
+WHERE bi.id = a.block_id), a.metadata, a.slot,
 a.type, t.id, a.fee, a.collateral_fee, a.ttl, a.block_index, a.valid`
 	appliedTransactionFrom = `"transaction" AS t
 JOIN applied_transaction AS a ON a.tx_id = t.id`
@@ -72,7 +73,7 @@ func (s *Store) GetTransactionByHash(
 	if err != nil {
 		return nil, err
 	}
-	ret, err := transactionFromSQLite(transactionRow(row))
+	ret, err := s.transactionFromSQLite(transactionRow(row))
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +137,10 @@ func (s *Store) GetTransactionMetadataByHash(
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return metadata, err
+	if err != nil {
+		return nil, err
+	}
+	return s.resolvePayload(metadata)
 }
 
 func (s *Store) SumTransactionFeesInSlotRange(
@@ -201,7 +205,7 @@ func (s *Store) GetTransactionsByBlockHash(
 	for i := range rows {
 		converted[i] = transactionRow(rows[i])
 	}
-	ret, err := transactionsFromSQLite(converted)
+	ret, err := s.transactionsFromSQLite(converted)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +251,7 @@ FROM `+appliedTransactionFrom+` WHERE t.hash IN (`+bindPlaceholders(len(chunk))+
 				rows.Close()
 				return nil, err
 			}
-			item, err := transactionFromSQLite(row)
+			item, err := s.transactionFromSQLite(row)
 			if err != nil {
 				rows.Close()
 				return nil, err
@@ -263,54 +267,6 @@ FROM `+appliedTransactionFrom+` WHERE t.hash IN (`+bindPlaceholders(len(chunk))+
 	}
 	if err := s.hydrateTransactionSlice(ctx, db, ret); err != nil {
 		return nil, err
-	}
-	return ret, nil
-}
-
-func (s *Store) GetExistingTransactionHashes(
-	hashes [][]byte,
-	txn types.Txn,
-) ([][]byte, error) {
-	ret := [][]byte{}
-	if len(hashes) == 0 {
-		return ret, nil
-	}
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, err
-	}
-	for start := 0; start < len(hashes); start += s.dialect.ParameterLimit() {
-		end := min(start+s.dialect.ParameterLimit(), len(hashes))
-		chunk := hashes[start:end]
-		args := make([]any, len(chunk))
-		for i := range chunk {
-			args[i] = chunk[i]
-		}
-		rows, err := db.QueryContext(
-			ctx,
-			s.dialect.Rebind(
-				`SELECT t.hash FROM `+appliedTransactionFrom+
-					` WHERE t.hash IN (`+bindPlaceholders(len(chunk))+`)`,
-			),
-			args...,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("get existing tx hashes: %w", err)
-		}
-		for rows.Next() {
-			var hash []byte
-			if err := rows.Scan(&hash); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			ret = append(ret, hash)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
 	}
 	return ret, nil
 }
@@ -385,6 +341,87 @@ func (s *Store) CountTransactionsByMetadataLabel(
 			label,
 			err,
 		)
+	}
+	return int(count), nil
+}
+
+// Labels are stored as the decimal text of a uint64, without leading zeros,
+// so ordering by length and then text is numeric order on every backend,
+// including labels above the signed 64-bit range an integer cast would clamp.
+const (
+	listMetadataLabelCountsAscSQL = `
+SELECT label, COUNT(*)
+FROM transaction_metadata_label
+GROUP BY label
+ORDER BY LENGTH(label) ASC, label ASC`
+	listMetadataLabelCountsDescSQL = `
+SELECT label, COUNT(*)
+FROM transaction_metadata_label
+GROUP BY label
+ORDER BY LENGTH(label) DESC, label DESC`
+	countMetadataLabelsSQL = `
+SELECT COUNT(DISTINCT label) FROM transaction_metadata_label`
+)
+
+func (s *Store) ListMetadataLabelCounts(
+	limit int,
+	offset int,
+	descending bool,
+	txn types.Txn,
+) ([]models.MetadataLabelCount, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	query := listMetadataLabelCountsAscSQL
+	if descending {
+		query = listMetadataLabelCountsDescSQL
+	}
+	query, args := addLimitOffset(query, nil, limit, offset)
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list metadata label counts: %w", err)
+	}
+	defer rows.Close()
+	ret := []models.MetadataLabelCount{}
+	for rows.Next() {
+		var (
+			label string
+			count int64
+		)
+		if err := rows.Scan(&label, &count); err != nil {
+			return nil, fmt.Errorf("scan metadata label count: %w", err)
+		}
+		parsed, err := strconv.ParseUint(label, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"parse stored metadata label %q: %w",
+				label,
+				err,
+			)
+		}
+		ret = append(ret, models.MetadataLabelCount{
+			Label: parsed,
+			Count: uint64(max(count, 0)),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list metadata label counts: %w", err)
+	}
+	return ret, nil
+}
+
+func (s *Store) CountMetadataLabels(txn types.Txn) (int, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, err
+	}
+	var count int64
+	if err := db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(countMetadataLabelsSQL),
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count metadata labels: %w", err)
 	}
 	return int(count), nil
 }
@@ -540,6 +577,98 @@ FROM address_transaction WHERE `+predicate),
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count txs by address: %w", err)
+	}
+	return int(count), nil
+}
+
+// exactAddressTouchedTransactions lists the transactions whose loaded
+// outputs, collateral return, inputs, collateral or reference inputs (the sets
+// hydrateTransactionSlice reads) include an output stored at the bound
+// rendered address. It binds that address five times.
+const exactAddressTouchedTransactions = `
+SELECT utxo.tx_id FROM utxo_address
+JOIN utxo ON utxo.id = utxo_address.utxo_id
+WHERE utxo_address.address = ? AND utxo.tx_id IS NOT NULL
+UNION
+SELECT s.spender_tx_id FROM utxo_address
+JOIN utxo_spend AS s ON s.utxo_id = utxo_address.utxo_id
+WHERE utxo_address.address = ? AND s.spender_tx_id IS NOT NULL
+UNION
+SELECT utxo.collateral_return_for_tx_id FROM utxo_address
+JOIN utxo ON utxo.id = utxo_address.utxo_id
+WHERE utxo_address.address = ? AND utxo.collateral_return_for_tx_id IS NOT NULL
+UNION
+SELECT edge.tx_id FROM utxo_address
+JOIN utxo_collateral_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
+WHERE utxo_address.address = ?
+UNION
+SELECT edge.tx_id FROM utxo_address
+JOIN utxo_reference_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
+WHERE utxo_address.address = ?`
+
+// exactAddressTransactionCountQuery counts the address_transaction
+// candidates for the credential predicate that are applied and that touch an
+// output stored at address.
+func exactAddressTransactionCountQuery(
+	predicate string,
+	keyArgs []any,
+	address []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) (string, []any) {
+	query := `SELECT COUNT(DISTINCT transaction_id) FROM address_transaction
+WHERE ` + predicate
+	args := append([]any{}, keyArgs...)
+	if from != nil {
+		query += " AND (slot, tx_index) >= (?, ?)"
+		args = append(args, from.Slot, from.TxIndex)
+	}
+	if to != nil {
+		query += " AND (slot, tx_index) <= (?, ?)"
+		args = append(args, to.Slot, to.TxIndex)
+	}
+	query += `
+  AND EXISTS (
+    SELECT 1 FROM applied_transaction AS a
+    WHERE a.tx_id = address_transaction.transaction_id
+  )
+  AND transaction_id IN (` + exactAddressTouchedTransactions + `
+)`
+	for range 5 {
+		args = append(args, address)
+	}
+	return query, args
+}
+
+func (s *Store) CountTransactionsByExactAddress(
+	address []byte,
+	paymentKey []byte,
+	credentialTag uint8,
+	stakingKey []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn types.Txn,
+) (int, error) {
+	predicate, keyArgs := addressTransactionPredicate(
+		paymentKey,
+		credentialTag,
+		stakingKey,
+	)
+	if predicate == "" || len(address) == 0 {
+		return 0, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, err
+	}
+	query, args := exactAddressTransactionCountQuery(
+		predicate, keyArgs, address, from, to,
+	)
+	var count int64
+	if err := db.QueryRowContext(
+		ctx, s.dialect.Rebind(query), args...,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count txs by exact address: %w", err)
 	}
 	return int(count), nil
 }
@@ -828,7 +957,8 @@ func addressTransactionRangeQuery(
 	to *models.AddressTransactionPosition,
 ) (string, []any) {
 	query := `
-SELECT at.payment_key, th.hash, at.slot, at.tx_index, tx.block_hash
+SELECT at.payment_key, th.hash, at.slot, at.tx_index, ` +
+		appliedBlockHashSQL("tx") + `
 FROM address_transaction at
 JOIN "transaction" th ON th.id = at.transaction_id
 JOIN applied_transaction tx ON tx.tx_id = th.id
@@ -866,7 +996,7 @@ func (s *Store) queryTransactions(
 		if err != nil {
 			return nil, err
 		}
-		item, err := transactionFromSQLite(row)
+		item, err := s.transactionFromSQLite(row)
 		if err != nil {
 			return nil, err
 		}
@@ -906,12 +1036,12 @@ func addressTransactionPredicate(
 	}
 }
 
-func transactionsFromSQLite(
+func (s *Store) transactionsFromSQLite(
 	rows []transactionRow,
 ) ([]models.Transaction, error) {
 	ret := make([]models.Transaction, len(rows))
 	for i := range rows {
-		item, err := transactionFromSQLite(rows[i])
+		item, err := s.transactionFromSQLite(rows[i])
 		if err != nil {
 			return nil, err
 		}
@@ -920,9 +1050,13 @@ func transactionsFromSQLite(
 	return ret, nil
 }
 
-func transactionFromSQLite(
+func (s *Store) transactionFromSQLite(
 	row transactionRow,
 ) (*models.Transaction, error) {
+	metadata, err := s.resolvePayload(row.Metadata)
+	if err != nil {
+		return nil, fmt.Errorf("transaction metadata: %w", err)
+	}
 	fee, err := parseNullUint64("transaction fee", row.Fee)
 	if err != nil {
 		return nil, err
@@ -950,7 +1084,7 @@ func transactionFromSQLite(
 		Inputs:          []models.Utxo{},
 		Redeemers:       []models.Redeemer{},
 		ReferenceInputs: []models.Utxo{},
-		Metadata:        row.Metadata,
+		Metadata:        metadata,
 		Slot:            uint64(row.Slot.Int64),
 		Type:            int(row.Type.Int64),
 		ID:              uint(row.ID),

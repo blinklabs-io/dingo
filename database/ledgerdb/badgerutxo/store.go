@@ -32,13 +32,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
-	"github.com/blinklabs-io/dingo/database/nodesettings"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
@@ -87,6 +87,11 @@ type ApplyResult struct {
 type Store struct {
 	db  *badger.DB
 	agg Aggregator
+	// indexer derives the output index rows; nil keeps no index.
+	indexer Indexer
+	// afterIndexBatch observes the output index build between its
+	// transactions; an error stops it there. Only tests set it.
+	afterIndexBatch func(done int) error
 	// snap is set on a store returned by Snapshot: every read goes through
 	// its transaction and every write is refused.
 	snap *snapshot
@@ -106,47 +111,39 @@ type Store struct {
 	// afterBootstrapFlush runs between a bootstrap's contents and its tip;
 	// an error stops the bootstrap there. Only tests set it.
 	afterBootstrapFlush func() error
-	// loadsRefused holds the families whose source tables have lost rows; see
-	// RefuseLoadsFor.
-	loadsRefused atomic.Uint64
-	// merging makes family loads upsert; see BeginMerge.
-	merging atomic.Bool
-	// added holds, for each family, the index of rows below the export floor
-	// that eachRowAddedIn serves. rowsRewritten counts the operations that can
-	// put a row below the floor, each of which invalidates it.
-	added         addedIndexes
-	rowsRewritten atomic.Uint64
+	// loadsRefused is set by RefuseLoads.
+	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
 	// and added-row readers stepped over.
 	rangeRowsVisited atomic.Uint64
-	// rewardIndexVisited counts the index entries credit pages examined.
-	rewardIndexVisited atomic.Uint64
+	// retention is the window the layout migration prunes to.
+	retention Retention
+	// migrationHook observes the layout migration between its steps; an error
+	// stops it there. Only tests set it.
+	migrationHook func(step string) error
 	// memTableSize replaces Badger's memtable size when positive.
 	memTableSize int64
 	// blockCacheSize replaces Badger's block cache size when positive.
 	blockCacheSize int64
+	// stakeCodec names the credential of a stake sum; see
+	// WithStakeKeyCodec.
+	stakeCodec StakeKeyCodec
+	// log receives the progress of long rebuilds; nil discards it.
+	log *slog.Logger
 }
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
 var ErrLoadsRefused = errors.New(
-	"badgerutxo: a row family cannot be reloaded from a source that has lost rows",
+	"badgerutxo: a row family cannot be reloaded while the set holds its rows",
 )
 
-// RefuseLoadsFor makes a Load* method fail with ErrLoadsRefused, changing
-// nothing, while the family it replaces is in drained and holds rows. A load
-// replaces a family's rows with the source's, which is wrong once the source
-// has drained that family: it would replace the set's only copy with nothing.
-// A family outside drained still has its source rows, and a family that holds
-// no row loses none.
-func (s *Store) RefuseLoadsFor(drained nodesettings.FamilyMask) {
-	s.loadsRefused.Store(uint64(drained))
-}
-
-// LoadsRefusedFor reports whether family has lost its source rows. In-place
-// migrations use this to avoid querying a drained source before upgrading the
-// set's retained rows.
-func (s *Store) LoadsRefusedFor(family nodesettings.Family) bool {
-	return nodesettings.FamilyMask(s.loadsRefused.Load()).Has(family)
+// RefuseLoads makes a Load* method fail with ErrLoadsRefused, changing
+// nothing, while the rows it replaces are held. A load replaces a family's
+// rows with the source's, which is wrong once the set is the ledger's only
+// copy of its state: no metadata store holds the rows to load. A family that
+// holds no row loses none.
+func (s *Store) RefuseLoads() {
+	s.loadsRefused.Store(true)
 }
 
 // Open opens or creates the store in dir.
@@ -186,11 +183,39 @@ func Open(dir string, options ...Option) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
-	if err := s.ensureRewardSeqIndex(); err != nil {
+	if err := s.ensureAddressIndex(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
-	if err := s.ensureExportFloor(); err != nil {
+	if err := s.migrateLayout(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: migrate %s: %w", dir, err)
+	}
+	// A store that cannot maintain the DRep power rows must not leave rows
+	// that a later writer would let go stale. A partial bootstrap holds none.
+	if partial, err := s.BootstrapIncomplete(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if partial {
+		return s, nil
+	}
+	if !s.powerEnabled() {
+		if err := s.invalidateDRepPower(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+		if err := s.InvalidatePoolStake(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+	} else if err := s.EnsureDRepPower(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if err := s.EnsurePoolStake(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	}
+	if err := s.EnsureSpanIndex(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
@@ -359,26 +384,14 @@ func (s *Store) Bootstrap(
 	point ocommon.Point,
 	feed func(put func(Output) error) error,
 ) error {
-	return s.bootstrap(point, feed, false)
-}
-
-// BootstrapCatchUp replaces the live outputs, their running sums and the UTxO
-// journal with the ones feed supplies, as of point, and keeps every other
-// family's rows and loaded markers, so the families hold the history the
-// catch-up's snapshot does not. It marks a merge pending, which only
-// BeginMerge and EndMerge clear: the rows of the families the snapshot
-// carries still have to be merged in.
-func (s *Store) BootstrapCatchUp(
-	point ocommon.Point,
-	feed func(put func(Output) error) error,
-) error {
-	return s.bootstrap(point, feed, true)
+	return s.bootstrap(point, feed, false, false)
 }
 
 func (s *Store) bootstrap(
 	point ocommon.Point,
 	feed func(put func(Output) error) error,
 	catchUp bool,
+	importing bool,
 ) error {
 	// Clear the markers first, in one transaction: until the final commit
 	// below the contents are partial, and a store with no tip and no format
@@ -392,10 +405,15 @@ func (s *Store) bootstrap(
 		if err := txn.Set(bootstrapKey, []byte{1}); err != nil {
 			return err
 		}
-		if catchUp {
-			if err := txn.Set(mergeKey, []byte{1}); err != nil {
+		// An import marks the set before anything of it changes; any other
+		// bootstrap replaces what a stopped import left.
+		if importing {
+			err := txn.Set(importKey, importValue(point, false))
+			if err != nil {
 				return err
 			}
+		} else if err := txn.Delete(importKey); err != nil {
+			return err
 		}
 		for _, key := range markers {
 			if err := txn.Delete(key); err != nil {
@@ -409,7 +427,6 @@ func (s *Store) bootstrap(
 	// The journal describes history the new contents do not share.
 	// The tip is cleared, so no floor is raised: the contents the floors
 	// describe are gone with the rows.
-	defer s.rewriteRows()()
 	if err := s.db.DropPrefix(prefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop for bootstrap: %w", err)
 	}
@@ -420,6 +437,11 @@ func (s *Store) bootstrap(
 	err := feed(func(o Output) error {
 		n++
 		s.addOutput(sums, o.Cbor, 1)
+		for _, k := range s.indexKeys(o.Ref, o.Cbor) {
+			if err := wb.Set(k, nil); err != nil {
+				return err
+			}
+		}
 		return wb.Set(utxoKey(o.Ref), o.Cbor)
 	})
 	if err != nil {
@@ -453,6 +475,14 @@ func (s *Store) bootstrap(
 		}
 		if err := txn.Set(formatKey, []byte{formatVersion}); err != nil {
 			return err
+		}
+		if err := s.markAddressIndexed(txn); err != nil {
+			return err
+		}
+		if importing {
+			if err := txn.Set(importKey, importValue(point, true)); err != nil {
+				return err
+			}
 		}
 		return txn.Set(tipKey, encodePoint(point))
 	})
@@ -540,21 +570,44 @@ type LedgerBatch struct {
 	// RewardBlocks are changes to the reward block rows, in order, after
 	// Rows.
 	RewardBlocks []RewardBlockOp
+	// StakeCapture are changes to the stake capture record, applied in order
+	// once the rest of the batch has committed.
+	StakeCapture []StakeCaptureOp
 }
 
-// ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces and
-// the nonce prune are written in the same transaction as the UTxO changes.
-// A rollback deletes the nonces above the point it restores, so nonces need
-// no journal.
+// ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces are
+// written with the UTxO changes. The nonce prune is not: after any
+// RowPut.WipePrefix delete, the non-checkpoint nonces before
+// PruneNoncesBefore are deleted in transactions of their own, ahead of the
+// UTxO changes and the tip. An error before the first UTxO transaction
+// leaves the prune committed and the tip and UTxOs unchanged; the next prune
+// deletes any nonces it left. An error after a UTxO transaction has
+// committed leaves the tip unchanged and, for a batch with a tip, changes or
+// slotted rows, a failure mark from which startup rewinds the partial
+// changes. A rollback deletes the nonces above the point
+// it restores, so nonces need no journal.
 func (s *Store) ApplyLedgerBatch(
 	tip *ocommon.Point,
 	batch LedgerBatch,
 ) (ApplyResult, error) {
+	// A wipe runs after the batch's first transaction has committed, so its
+	// key is checked before anything is written.
+	for _, r := range batch.Rows {
+		if r.WipeRewardEpoch && len(r.Key) != 8 {
+			return ApplyResult{}, errors.New(
+				"badgerutxo: a reward epoch wipe needs an 8-byte epoch",
+			)
+		}
+	}
 	changes := batch.Changes
 	var res ApplyResult
 	var pending bool
+	var startSeq uint64
 	if err := s.view(func(txn *badger.Txn) error {
 		var err error
+		if startSeq, err = readJournalSeq(txn); err != nil {
+			return err
+		}
 		_, pending, err = readPendingRollback(txn)
 		return err
 	}); err != nil {
@@ -588,6 +641,17 @@ func (s *Store) ApplyLedgerBatch(
 			)
 		}
 	}
+	// A prune can find more nonces than one transaction deletes, so they go
+	// in transactions of their own first; the batch's own prune then finds
+	// only the nonces the batch wrote.
+	if batch.PruneNoncesBefore > 0 {
+		if err := s.pruneNoncesBulk(batch.PruneNoncesBefore); err != nil {
+			return ApplyResult{}, fmt.Errorf(
+				"badgerutxo: prune nonces before slot %d: %w",
+				batch.PruneNoncesBefore, err,
+			)
+		}
+	}
 	err := s.applyChunked(tip, batch, &res, pre)
 	if err != nil {
 		slot := uint64(0)
@@ -599,6 +663,13 @@ func (s *Store) ApplyLedgerBatch(
 		return ApplyResult{}, fmt.Errorf(
 			"badgerutxo: apply %d changes at slot %d: %w",
 			len(changes), slot, err,
+		)
+	}
+	if err := s.applyStakeCapture(
+		batch.StakeCapture, startSeq, batch.DeleteNoncesAfter != nil,
+	); err != nil {
+		return ApplyResult{}, fmt.Errorf(
+			"badgerutxo: apply stake capture: %w", err,
 		)
 	}
 	return res, nil
@@ -630,7 +701,7 @@ func (s *Store) applyLedgerTxn(
 	res *ApplyResult,
 ) error {
 	if batch.DeleteNoncesAfter != nil {
-		err := rollbackLedgerState(txn, *batch.DeleteNoncesAfter)
+		err := rollbackLedgerState(txn, *batch.DeleteNoncesAfter, nil)
 		if err != nil {
 			return err
 		}
@@ -786,6 +857,9 @@ func (s *Store) applyLedgerTxn(
 			if err := txn.Delete(utxoKey(r)); err != nil {
 				return err
 			}
+			if err := s.deleteIndex(txn, r, v); err != nil {
+				return err
+			}
 			s.addOutput(sums, v, -1)
 			count--
 		}
@@ -796,11 +870,17 @@ func (s *Store) applyLedgerTxn(
 			}
 			if live {
 				res.Duplicate = append(res.Duplicate, o.Ref)
+				if err := s.deleteIndex(txn, o.Ref, v); err != nil {
+					return err
+				}
 				s.addOutput(sums, v, -1)
 			} else {
 				count++
 			}
 			if err := txn.Set(utxoKey(o.Ref), o.Cbor); err != nil {
+				return err
+			}
+			if err := s.setIndex(txn, o.Ref, o.Cbor); err != nil {
 				return err
 			}
 			s.addOutput(sums, o.Cbor, 1)
@@ -949,6 +1029,9 @@ func (s *Store) RemoveOutputs(
 				if err := txn.Delete(utxoKey(r)); err != nil {
 					return err
 				}
+				if err := s.deleteIndex(txn, r, v); err != nil {
+					return err
+				}
 				s.addOutput(sums, v, -1)
 				count--
 				n++
@@ -967,4 +1050,9 @@ func (s *Store) RemoveOutputs(
 		removed += n
 	}
 	return removed, nil
+}
+
+// Sync makes every write committed so far durable.
+func (s *Store) Sync() error {
+	return s.db.Sync()
 }

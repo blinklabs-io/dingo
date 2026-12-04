@@ -125,6 +125,7 @@ func TestBatchedWitnessRowsAreFlushedAsOneMultiRowInsert(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	for seed := byte(1); seed <= 3; seed++ {
@@ -139,12 +140,17 @@ func TestBatchedWitnessRowsAreFlushedAsOneMultiRowInsert(t *testing.T) {
 		"witness rows must wait in the accumulator until FlushBatch",
 	)
 
-	insertsBefore := counterValue(t, reg, "insert")
+	// FlushBatch also writes the batch's queued application rows, so the
+	// witness insert is counted by name.
+	insertsBefore := histogramSampleCount(
+		t, reg, "insert", vkeyWitnessShape.name,
+	)
 	require.NoError(t, store.FlushBatch(acc, txn))
 	require.Equal(
 		t,
-		float64(1),
-		counterValue(t, reg, "insert")-insertsBefore,
+		uint64(1),
+		histogramSampleCount(t, reg, "insert", vkeyWitnessShape.name)-
+			insertsBefore,
 		"FlushBatch must write all queued witness rows with one INSERT",
 	)
 	require.Equal(t, 6, keyWitnessCount(t, store, txn))
@@ -159,6 +165,7 @@ func TestBatchedWitnessRowsReplacePendingRowsOfSameTransaction(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	for range 2 {
@@ -180,6 +187,7 @@ func TestBatchedWitnessRowsReplaceFlushedRowsOfSameTransaction(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	for range 2 {
@@ -200,6 +208,7 @@ func TestBatchAccumulatorResetDropsQueuedWitnessRows(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	tx, point := witnessTx(t, 5, 2)
@@ -287,6 +296,7 @@ func TestBatchedWitnessRowsReplacePendingRowsOfEveryShape(t *testing.T) {
 	immediate := newAPIModeSQLiteStore(t, nil)
 	immediateTxn := immediate.Transaction(context.Background())
 	t.Cleanup(func() { _ = immediateTxn.Rollback() })
+	bindTestPayloads(t, immediate, immediateTxn)
 	tx, point := allShapesWitnessTx(t, 11)
 	require.NoError(t, immediate.SetTransaction(
 		tx, point, 0, nil, true, immediateTxn, 0,
@@ -297,6 +307,7 @@ func TestBatchedWitnessRowsReplacePendingRowsOfEveryShape(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 	for range 2 {
 		tx, point := allShapesWitnessTx(t, 11)
@@ -355,8 +366,8 @@ func TestAddressTransactionIndexUsesOnlyRequestedOutputFromProducer(t *testing.T
 		_, err := store.writeDB.Exec(`
 INSERT INTO utxo (
     tx_id, output_idx, payment_key, credential_tag, added_slot,
-    deleted_slot, amount, payment_script
-) VALUES (?, ?, ?, 0, 1, 0, '1000000', FALSE)`,
+    amount, payment_script
+) VALUES (?, ?, ?, 0, 1, '1000000', FALSE)`,
 			testutil.TransactionID(t, store.writeDB, producerID), outputIndex, paymentKey,
 		)
 		require.NoError(t, err)
@@ -429,8 +440,8 @@ func TestAddressTransactionIndexPreservesCredentialKindForInvalidInputs(t *testi
 		_, err := store.writeDB.ExecContext(ctx, `
 INSERT INTO utxo (
     tx_id, output_idx, payment_key, payment_script, staking_key,
-    credential_tag, added_slot, deleted_slot, amount
-) VALUES (?, 0, ?, ?, ?, 0, 1, 0, '1000000')`,
+    credential_tag, added_slot, amount
+) VALUES (?, 0, ?, ?, ?, 0, 1, '1000000')`,
 			testutil.TransactionID(t, store.writeDB, output.txHash),
 			payment, output.script, staking,
 		)
@@ -723,6 +734,7 @@ func TestBatchedAPIDetailRowsWaitForFlush(t *testing.T) {
 	immediate := newAPIModeSQLiteStore(t, nil)
 	immediateTxn := immediate.Transaction(context.Background())
 	t.Cleanup(func() { _ = immediateTxn.Rollback() })
+	bindTestPayloads(t, immediate, immediateTxn)
 	tx, point := apiDetailTx(t, 21)
 	require.NoError(t, immediate.SetTransaction(
 		tx, point, 0, nil, true, immediateTxn, 0,
@@ -736,6 +748,7 @@ func TestBatchedAPIDetailRowsWaitForFlush(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 	for range 2 {
 		tx, point := apiDetailTx(t, 21)
@@ -756,6 +769,7 @@ func TestBatchedProducedAssetRowsWaitForFlush(t *testing.T) {
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	type assetRef struct {
@@ -811,12 +825,13 @@ func TestBatchedStakeDeltasCoalesceUntilFlush(t *testing.T) {
 	} {
 		txID := make([]byte, 32)
 		txID[0] = byte(i + 1)
-		_, err := store.writeDB.ExecContext(t.Context(), `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, ?, 1, ?, ?)`,
-			testutil.TransactionID(t, store.writeDB, txID), credential.Key, int64(credential.Tag), row.deletedSlot, row.amount,
+		result, err := store.writeDB.ExecContext(t.Context(), `
+INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+VALUES (?, 0, ?, ?, 1, ?)`,
+			testutil.TransactionID(t, store.writeDB, txID), credential.Key, int64(credential.Tag), row.amount,
 		)
 		require.NoError(t, err)
+		seedSpend(t, store.writeDB, result, row.deletedSlot)
 	}
 	_, err := store.writeDB.ExecContext(t.Context(), `
 INSERT INTO reward_live_stake (
@@ -863,6 +878,7 @@ func TestSetTransactionBatchedCoalescesStakeDeltas(t *testing.T) {
 	t.Parallel()
 	store := newAPIModeSQLiteStore(t, nil)
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	stakingKey := lcommon.NewBlake2b224([]byte("stake-key"))
@@ -978,15 +994,20 @@ func TestBatchedRowsOfFailedWriteAreNotQueued(t *testing.T) {
 	t.Parallel()
 	store := newAPIModeSQLiteStore(t, nil)
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 
 	tx, point := apiDetailTx(t, 23)
 	_, err := store.writeDB.ExecContext(context.Background(), `
-INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, spent_at_tx_id, amount)
-VALUES (?, 0, 1, 5, ?, '1')`,
+INSERT INTO utxo (tx_id, output_idx, added_slot, amount)
+VALUES (?, 0, 1, '1')`,
 		testutil.TransactionID(t, store.writeDB, tx.Inputs()[0].Id().Bytes()),
-		int64(999999),
 	)
+	require.NoError(t, err)
+	other := testutil.TransactionID(t, store.writeDB, bytes32(0xc7))
+	_, err = store.writeDB.ExecContext(context.Background(), `
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, ?, 5 FROM utxo`, other)
 	require.NoError(t, err)
 	err = store.SetTransactionBatchedHistorical(
 		tx, point, 0, nil, true, true, acc, nil, 0,
@@ -1154,7 +1175,10 @@ func TestRowBatchFlushTranslatesForProviders(t *testing.T) {
 				metadataLabelShape.suffix,
 			"INSERT INTO datum (hash, raw_datum, added_slot) " +
 				"VALUES ($1, $2, $3), ($4, $5, $6)\n" +
-				"ON CONFLICT (hash) DO NOTHING",
+				"ON CONFLICT (hash) DO UPDATE SET " +
+				"raw_datum = excluded.raw_datum, " +
+				"added_slot = excluded.added_slot " +
+				"WHERE SUBSTR(datum.raw_datum, 1, 4) = $7",
 		},
 		"mysql": {
 			"INSERT INTO key_witness (vkey, signature, transaction_id, type) " +
@@ -1180,7 +1204,11 @@ func TestRowBatchFlushTranslatesForProviders(t *testing.T) {
 				"    json_value = VALUES(json_value)",
 			"INSERT INTO datum (hash, raw_datum, added_slot) " +
 				"VALUES (?, ?, ?), (?, ?, ?)\n" +
-				"ON DUPLICATE KEY UPDATE hash = hash",
+				"ON DUPLICATE KEY UPDATE " +
+				"added_slot = IF(SUBSTR(raw_datum, 1, 4) = ?, " +
+				"VALUES(added_slot), added_slot), " +
+				"raw_datum = IF(SUBSTR(raw_datum, 1, 4) = ?, " +
+				"VALUES(raw_datum), raw_datum)",
 		},
 	}
 	for dialect, statements := range want {
@@ -1236,6 +1264,7 @@ func TestBatchedRowsRestoreQueueOnCallerRollback(t *testing.T) {
 	t.Parallel()
 	store := newAPIModeSQLiteStore(t, nil)
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 	retained, point := witnessTx(t, 7, 2)
 	require.NoError(t, store.SetTransactionBatchedHistorical(retained, point, 0, nil, true, true, acc, nil, 0))
@@ -1252,6 +1281,7 @@ func TestBatchedRowsRestoreQueueOnSavepointRollback(t *testing.T) {
 	t.Parallel()
 	store := newAPIModeSQLiteStore(t, nil)
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })
@@ -1269,6 +1299,7 @@ func TestBatchedRowsResetOnRollbackBeforeFirstSavepointBinding(t *testing.T) {
 	t.Parallel()
 	store := newAPIModeSQLiteStore(t, nil)
 	acc := store.NewBatchAccumulator()
+	bindTestPayloads(t, store, acc)
 	defer acc.Reset()
 	txn := store.Transaction(context.Background())
 	t.Cleanup(func() { _ = txn.Rollback() })

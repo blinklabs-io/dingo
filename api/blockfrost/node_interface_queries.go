@@ -99,9 +99,16 @@ type AddressQueryNode interface {
 		address string,
 	) (AddressTotalInfo, error)
 
+	// ValidateUTxOAddress returns an error wrapping ErrInvalidAddress for an
+	// address the UTxO listings reject: one that does not parse or belongs to
+	// another network.
+	ValidateUTxOAddress(address string) error
+
 	// AddressAssetUTXOs returns the paginated current UTxOs of an address
 	// that hold the given asset, along with the total number of matching
-	// results before pagination.
+	// results before pagination. A policyID of "lovelace" selects the UTxOs
+	// holding no native asset. An address untouched by any transaction wraps
+	// ErrAddressNotFound, and an asset never minted ErrAssetNotFound.
 	AddressAssetUTXOs(
 		ctx context.Context,
 		address string,
@@ -121,7 +128,8 @@ type AssetQueryNode interface {
 	) ([]AssetListItemInfo, int, error)
 
 	// AssetsByPolicy returns the paginated assets minted under a policy,
-	// along with the total before pagination.
+	// along with the total before pagination. It returns ErrAssetNotFound
+	// for a policy with no mint or burn event and no retained holding.
 	AssetsByPolicy(
 		ctx context.Context,
 		policyID string,
@@ -316,7 +324,7 @@ type ScriptRedeemerInfo struct {
 	TxIndex          int
 	Purpose          string
 	RedeemerDataHash string
-	DatumHash        *string
+	DatumHash        string
 	UnitMem          string
 	UnitSteps        string
 	Fee              string

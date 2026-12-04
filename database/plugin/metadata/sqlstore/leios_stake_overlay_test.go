@@ -76,7 +76,7 @@ func retainedStakeChain(
 func retainedStakeState(t testing.TB, db queryer) string {
 	t.Helper()
 	var result []any
-	for _, q := range []string{`SELECT * FROM reward_live_stake ORDER BY credential_tag,staking_key`, `SELECT name,seq FROM sqlite_sequence WHERE name='reward_live_stake'`} {
+	for _, q := range []string{`SELECT * FROM reward_live_stake ORDER BY credential_tag,staking_key`, `SELECT name,seq FROM sqlite_sequence WHERE name='reward_live_stake'`, `SELECT * FROM pool_live_stake ORDER BY pool_key_hash`} {
 		rows, err := db.QueryContext(context.Background(), q)
 		require.NoError(t, err)
 		cols, err := rows.Columns()
@@ -125,6 +125,7 @@ func retainedStakeStore(
 			&models.Account{
 				StakingKey:    bytes.Repeat([]byte{0x41}, 28),
 				CredentialTag: 0,
+				Pool:          bytes.Repeat([]byte{0x51}, 28),
 				AddedSlot:     1,
 				CreatedSlot:   999,
 				Active:        true,
@@ -135,6 +136,12 @@ func retainedStakeStore(
 	if emptyBaseline {
 		_, err := s.writeDB.Exec(`UPDATE reward_live_stake SET utxo_stake=''`)
 		require.NoError(t, err)
+		require.NoError(t, s.withWriteTransaction(
+			nil,
+			func(db queryer, ctx context.Context) error {
+				return s.rebuildPoolLiveStake(ctx, db)
+			},
+		))
 	}
 	return s
 }
@@ -149,6 +156,7 @@ func writeRetainedStakeChain(
 	txn := s.Transaction(context.Background())
 	defer func() { _ = txn.Rollback() }()
 	acc := s.NewLeiosClosureBatchAccumulator()
+	bindTestPayloads(t, s, acc)
 	defer acc.Reset()
 	if enabled {
 		n, err := s.PrepareLeiosClosureBatch(acc, txn, txs)
@@ -235,6 +243,7 @@ func TestLeiosRetainedStakeMatchesPerTransactionState(t *testing.T) {
 							t,
 							s.writeDB,
 						)
+						requirePoolLiveStakeMatchesRows(t, s)
 					}
 					require.Equal(t, views[0], views[1])
 					require.Equal(t, states[0], states[1])
@@ -266,6 +275,7 @@ func BenchmarkLeiosRetainedStake(b *testing.B) {
 			for range b.N {
 				txn := s.Transaction(context.Background())
 				acc := s.NewLeiosClosureBatchAccumulator()
+				bindTestPayloads(b, s, acc)
 				if enabled {
 					ok, err := s.EnableLeiosClosureUtxoOverlay(acc, txn, txs)
 					require.NoError(b, err)
@@ -343,6 +353,7 @@ func TestLeiosRetainedStakeRejectsAccountMutation(t *testing.T) {
 	txn := s.Transaction(t.Context())
 	defer func() { _ = txn.Rollback() }()
 	acc := s.NewLeiosClosureBatchAccumulator()
+	bindTestPayloads(t, s, acc)
 	defer acc.Reset()
 	enabled, err := s.EnableLeiosClosureUtxoOverlay(acc, txn, txs)
 	require.NoError(t, err)
@@ -375,6 +386,7 @@ BEGIN SELECT RAISE(ABORT, 'reject retained output'); END`,
 	txn := s.Transaction(t.Context())
 	defer func() { _ = txn.Rollback() }()
 	acc := s.NewLeiosClosureBatchAccumulator()
+	bindTestPayloads(t, s, acc)
 	defer acc.Reset()
 	n, err := s.PrepareLeiosClosureBatch(acc, txn, txs)
 	require.NoError(t, err)

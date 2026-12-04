@@ -102,52 +102,76 @@ func (s *Store) applyTransactionAPIDetails(
 	produced []models.Utxo,
 	rows *rowBatch,
 	transactionIsNew bool,
+	locate locateFunc,
+	queue *replayQueue,
+	// contentQueued reports that the rows queueTransactionContent queues
+	// were queued from rows prepared ahead.
+	contentQueued bool,
 ) error {
 	if s.storageMode != types.StorageModeAPI {
 		return nil
 	}
-	if err := s.markTransactionUtxoReferences(
-		ctx,
-		db,
-		transaction.Collateral(),
-		utxoCollateralEdgeTable,
-		transactionID,
-	); err != nil {
-		return fmt.Errorf("mark collateral inputs: %w", err)
+	if queue != nil {
+		queue.stageEdges(
+			transactionID, transaction.Collateral(),
+			transaction.ReferenceInputs(),
+		)
+	} else {
+		if err := s.markTransactionUtxoReferences(
+			ctx,
+			db,
+			transaction.Collateral(),
+			utxoCollateralEdgeTable,
+			transactionID,
+		); err != nil {
+			return fmt.Errorf("mark collateral inputs: %w", err)
+		}
+		if err := s.markTransactionUtxoReferences(
+			ctx,
+			db,
+			transaction.ReferenceInputs(),
+			utxoReferenceEdgeTable,
+			transactionID,
+		); err != nil {
+			return fmt.Errorf("mark reference inputs: %w", err)
+		}
 	}
-	if err := s.markTransactionUtxoReferences(
-		ctx,
-		db,
-		transaction.ReferenceInputs(),
-		utxoReferenceEdgeTable,
-		transactionID,
-	); err != nil {
-		return fmt.Errorf("mark reference inputs: %w", err)
+	var err error
+	if queue != nil {
+		err = s.stageTransactionAddresses(
+			ctx, db, queue, transactionID, transaction, slot, index,
+			produced, transactionIsNew,
+		)
+	} else {
+		err = s.indexTransactionAddresses(
+			ctx,
+			db,
+			rows,
+			transactionID,
+			transaction,
+			slot,
+			index,
+			produced,
+			s.dialect.ParameterLimit(),
+			transactionIsNew,
+		)
 	}
-	if err := s.indexTransactionAddresses(
-		ctx,
-		db,
-		rows,
-		transactionID,
-		transaction,
-		slot,
-		index,
-		produced,
-		s.dialect.ParameterLimit(),
-		transactionIsNew,
-	); err != nil {
+	if err != nil {
 		return err
 	}
-	if err := s.storeTransactionWitnesses(
-		ctx,
-		db,
-		rows,
-		transactionID,
-		transaction,
-		slot,
-		transactionIsNew,
-	); err != nil {
-		return err
+	if !transactionIsNew {
+		if err := s.deleteTransactionWitnesses(
+			ctx, db, transactionID,
+		); err != nil {
+			return err
+		}
+	}
+	if !contentQueued {
+		if err := queueTransactionWitnessRows(
+			rows, transactionID, transaction, slot, locate,
+		); err != nil {
+			return err
+		}
 	}
 	if err := s.storeRedeemerScripts(
 		ctx,
@@ -161,18 +185,18 @@ func (s *Store) applyTransactionAPIDetails(
 	); err != nil {
 		return err
 	}
+	if contentQueued {
+		return nil
+	}
 	if err := storeTransactionIndexedScripts(
-		ctx,
-		db,
+		rows,
 		transaction,
 		slot,
+		locate,
 	); err != nil {
 		return err
 	}
-	if err := storeTransactionDatumIndex(rows, transaction, slot); err != nil {
-		return err
-	}
-	return nil
+	return storeTransactionDatumIndex(rows, transaction, slot, locate)
 }
 
 // Edge tables hold one row per (output, transaction) pair for the outputs a
@@ -304,44 +328,9 @@ func (s *Store) indexTransactionAddresses(
 			return fmt.Errorf("delete existing address transactions: %w", err)
 		}
 	}
-	addresses := make(map[addressIndexKey]struct{})
-	add := func(payment []byte, paymentScript bool, tag uint8, staking []byte) {
-		if len(payment) == 0 && len(staking) == 0 {
-			return
-		}
-		addresses[addressIndexKey{
-			payment:       string(payment),
-			paymentScript: paymentScript,
-			tag:           tag,
-			staking:       string(staking),
-		}] = struct{}{}
-	}
-	for _, output := range produced {
-		add(
-			output.PaymentKey,
-			output.PaymentScript,
-			output.CredentialTag,
-			output.StakingKey,
-		)
-	}
-	allInputs := make(
-		[]lcommon.TransactionInput,
-		0,
-		len(transaction.Inputs())+
-			len(transaction.Collateral())+
-			len(transaction.ReferenceInputs()),
-	)
-	allInputs = append(allInputs, transaction.Inputs()...)
-	allInputs = append(allInputs, transaction.Collateral()...)
-	allInputs = append(allInputs, transaction.ReferenceInputs()...)
-	refs := make([]models.UtxoId, 0, len(allInputs))
-	for _, input := range allInputs {
-		refs = append(refs, models.UtxoId{
-			Hash: input.Id().Bytes(),
-			Idx:  input.Index(),
-		})
-	}
-	inputRefs := dedupeUtxoIDs(refs)
+	addresses := producedAddresses(produced)
+	add := addresses.add
+	inputRefs := addressInputRefs(transaction)
 	if overlay := retainedOverlayFromQueryer(db); overlay != nil {
 		unresolved := make([]models.UtxoId, 0, len(inputRefs))
 		for _, ref := range inputRefs {
@@ -417,7 +406,38 @@ func (s *Store) indexTransactionAddresses(
 			return err
 		}
 	}
-	for address := range addresses {
+	addresses.queue(rows, transactionID, slot, index)
+	return nil
+}
+
+// addressSet is the distinct addresses a transaction touches.
+type addressSet map[addressIndexKey]struct{}
+
+func (a addressSet) add(
+	payment []byte,
+	paymentScript bool,
+	tag uint8,
+	staking []byte,
+) {
+	if len(payment) == 0 && len(staking) == 0 {
+		return
+	}
+	a[addressIndexKey{
+		payment:       string(payment),
+		paymentScript: paymentScript,
+		tag:           tag,
+		staking:       string(staking),
+	}] = struct{}{}
+}
+
+// queue queues one address_transaction row per address.
+func (a addressSet) queue(
+	rows *rowBatch,
+	transactionID int64,
+	slot uint64,
+	index uint32,
+) {
+	for address := range a {
 		rows.add(
 			addressTransactionShape,
 			[]byte(address.payment),
@@ -429,11 +449,86 @@ func (s *Store) indexTransactionAddresses(
 			index,
 		)
 	}
+}
+
+// producedAddresses is the address set of a transaction's outputs.
+func producedAddresses(produced []models.Utxo) addressSet {
+	addresses := make(addressSet)
+	for _, output := range produced {
+		addresses.add(
+			output.PaymentKey,
+			output.PaymentScript,
+			output.CredentialTag,
+			output.StakingKey,
+		)
+	}
+	return addresses
+}
+
+// addressInputRefs is every distinct output a transaction names as an
+// input, collateral or reference input.
+func addressInputRefs(transaction lcommon.Transaction) []models.UtxoId {
+	inputs := transaction.Inputs()
+	collateral := transaction.Collateral()
+	references := transaction.ReferenceInputs()
+	refs := make(
+		[]models.UtxoId, 0, len(inputs)+len(collateral)+len(references),
+	)
+	for _, set := range [][]lcommon.TransactionInput{
+		inputs, collateral, references,
+	} {
+		for _, input := range set {
+			refs = append(refs, models.UtxoId{
+				Hash: input.Id().Bytes(),
+				Idx:  input.Index(),
+			})
+		}
+	}
+	return dedupeUtxoIDs(refs)
+}
+
+// stageTransactionAddresses is indexTransactionAddresses for a transaction
+// of a replay batch: inputs the batch created are resolved from queue, and
+// the rest when the queue is written, which also queues the rows.
+func (s *Store) stageTransactionAddresses(
+	ctx context.Context,
+	db queryer,
+	queue *replayQueue,
+	transactionID int64,
+	transaction lcommon.Transaction,
+	slot uint64,
+	index uint32,
+	produced []models.Utxo,
+	transactionIsNew bool,
+) error {
+	if !transactionIsNew {
+		if _, err := s.execCached(ctx, db, deleteAddressTransactionSQL,
+			transactionID,
+		); err != nil {
+			return fmt.Errorf("delete existing address transactions: %w", err)
+		}
+	}
+	staged := &pendingAddresses{
+		transactionID: transactionID,
+		slot:          slot,
+		index:         index,
+		known:         producedAddresses(produced),
+	}
+	for _, ref := range addressInputRefs(transaction) {
+		if out, ok := queue.outputs[newOverlayKey(ref.Hash, ref.Idx)]; ok {
+			staged.known.add(
+				out.paymentKey, out.paymentScript, out.tag, out.stakingKey,
+			)
+			continue
+		}
+		staged.unresolved = append(staged.unresolved, ref)
+	}
+	queue.stagedAddresses = staged
 	return nil
 }
 
 // transactionWitnessTables are the per-transaction detail tables
-// storeTransactionWitnesses rewrites wholesale on replay. Fresh transaction
+// deleteTransactionWitnesses clears when a transaction is applied again. Fresh transaction
 // IDs have no rows to clear.
 var transactionWitnessTables = []string{
 	"key_witness",
@@ -443,13 +538,13 @@ var transactionWitnessTables = []string{
 }
 
 // TransactionWitnessTables lists the tables TransactionWitnessCleanupSQL is
-// issued against, in the order storeTransactionWitnesses clears them.
+// issued against, in the order deleteTransactionWitnesses clears them.
 func TransactionWitnessTables() []string {
 	return slices.Clone(transactionWitnessTables)
 }
 
 // TransactionWitnessCleanupSQL is the idempotency delete
-// storeTransactionWitnesses runs against one witness table when an API-mode
+// deleteTransactionWitnesses runs against one witness table when an API-mode
 // transaction is replayed.
 //
 // Exported so a test can pin its query plan against the statement the store
@@ -460,24 +555,32 @@ func TransactionWitnessCleanupSQL(table string) string {
 		"DELETE FROM " + table + " WHERE transaction_id = ?"
 }
 
-func (s *Store) storeTransactionWitnesses(
+// deleteTransactionWitnesses deletes the witness rows of an earlier
+// application of the transaction transactionID names.
+func (s *Store) deleteTransactionWitnesses(
 	ctx context.Context,
 	db queryer,
+	transactionID int64,
+) error {
+	for _, table := range transactionWitnessTables {
+		if _, err := s.execCached(
+			ctx, db, TransactionWitnessCleanupSQL(table), transactionID,
+		); err != nil {
+			return fmt.Errorf("delete existing %s rows: %w", table, err)
+		}
+	}
+	return nil
+}
+
+// queueTransactionWitnessRows queues transaction's witness rows and the
+// content rows of its witness scripts.
+func queueTransactionWitnessRows(
 	rows *rowBatch,
 	transactionID int64,
 	transaction lcommon.Transaction,
 	slot uint64,
-	transactionIsNew bool,
+	locate locateFunc,
 ) error {
-	if !transactionIsNew {
-		for _, table := range transactionWitnessTables {
-			if _, err := s.execCached(
-				ctx, db, TransactionWitnessCleanupSQL(table), transactionID,
-			); err != nil {
-				return fmt.Errorf("delete existing %s rows: %w", table, err)
-			}
-		}
-	}
 	witnesses := transaction.Witnesses()
 	// Key/bootstrap witnesses and redeemers keep their existing top-level
 	// transaction semantics. Nested witness sets extend only the script and
@@ -507,62 +610,57 @@ func (s *Store) storeTransactionWitnesses(
 	seenData := make(map[string]struct{})
 	for _, witnessSet := range allTransactionWitnessSets(transaction) {
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypeNativeScript),
 			witnessSet.NativeScripts(),
 			slot,
 			seenScripts,
+			locate,
 		); err != nil {
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV4),
 			lcommon.PlutusV4ScriptsFromWitnessSet(witnessSet),
 			slot,
 			seenScripts,
+			locate,
 		); err != nil {
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV1),
 			witnessSet.PlutusV1Scripts(),
 			slot,
 			seenScripts,
+			locate,
 		); err != nil {
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV2),
 			witnessSet.PlutusV2Scripts(),
 			slot,
 			seenScripts,
+			locate,
 		); err != nil {
 			return err
 		}
 		if err := storeWitnessScripts(
-			ctx,
-			db,
 			rows,
 			transactionID,
 			uint8(lcommon.ScriptRefTypePlutusV3),
 			witnessSet.PlutusV3Scripts(),
 			slot,
 			seenScripts,
+			locate,
 		); err != nil {
 			return err
 		}
@@ -625,14 +723,13 @@ type witnessScriptKey struct {
 }
 
 func storeWitnessScripts[T lcommon.Script](
-	ctx context.Context,
-	db queryer,
 	rows *rowBatch,
 	transactionID int64,
 	scriptType uint8,
 	scripts []T,
 	slot uint64,
 	seen map[witnessScriptKey]struct{},
+	locate locateFunc,
 ) error {
 	for _, script := range scripts {
 		hash := script.Hash()
@@ -646,39 +743,36 @@ func storeWitnessScripts[T lcommon.Script](
 			transactionID,
 			scriptType,
 		)
-		if err := storeScriptContent(ctx, db, script, scriptType, slot); err != nil {
+		if err := storeScriptContent(rows, script, scriptType, slot, locate); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// storeScriptContent queues script's content row, written first-wins by
+// hash, as datums are.
 func storeScriptContent[T lcommon.Script](
-	ctx context.Context,
-	db queryer,
+	rows *rowBatch,
 	script T,
 	scriptType uint8,
 	slot uint64,
+	locate locateFunc,
+	container ...[]byte,
 ) error {
-	if _, err := db.ExecContext(ctx, `-- name: InsertScriptIfAbsent :exec
-INSERT INTO script (hash, content, created_slot, type)
-VALUES (?, ?, ?, ?)
-ON CONFLICT (hash) DO NOTHING`,
-		script.Hash().Bytes(),
-		script.RawScriptBytes(),
-		slot,
-		scriptType,
-	); err != nil {
-		return fmt.Errorf("create script content: %w", err)
+	content, err := locate(script.RawScriptBytes(), container...)
+	if err != nil {
+		return fmt.Errorf("locate script %s: %w", script.Hash(), err)
 	}
+	rows.add(scriptShape, script.Hash().Bytes(), content, slot, scriptType)
 	return nil
 }
 
 func storeTransactionIndexedScripts(
-	ctx context.Context,
-	db queryer,
+	rows *rowBatch,
 	transaction lcommon.Transaction,
 	slot uint64,
+	locate locateFunc,
 ) error {
 	outputs := make([]lcommon.TransactionOutput, 0)
 	for _, produced := range transaction.Produced() {
@@ -702,7 +796,9 @@ func storeTransactionIndexedScripts(
 		if err != nil {
 			return err
 		}
-		if err := storeScriptContent(ctx, db, script, scriptType, slot); err != nil {
+		if err := storeScriptContent(
+			rows, script, scriptType, slot, locate, output.Cbor(),
+		); err != nil {
 			return fmt.Errorf("store reference script: %w", err)
 		}
 	}
@@ -758,11 +854,11 @@ func storeTransactionIndexedScripts(
 	for _, group := range groups {
 		for _, script := range group.scripts {
 			if err := storeScriptContent(
-				ctx,
-				db,
+				rows,
 				script,
 				group.scriptType,
 				slot,
+				locate,
 			); err != nil {
 				return fmt.Errorf("store auxiliary script: %w", err)
 			}
@@ -800,6 +896,7 @@ func storeTransactionDatumIndex(
 	rows *rowBatch,
 	transaction lcommon.Transaction,
 	slot uint64,
+	locate locateFunc,
 ) error {
 	seen := make(map[lcommon.Blake2b256]struct{})
 	for _, output := range transaction.Produced() {
@@ -811,6 +908,8 @@ func storeTransactionDatumIndex(
 			output.Output.Datum(),
 			slot,
 			seen,
+			locate,
+			output.Output.Cbor(),
 		); err != nil {
 			return err
 		}
@@ -819,14 +918,14 @@ func storeTransactionDatumIndex(
 		if output == nil {
 			continue
 		}
-		if err := storeDatumIndexRow(rows, output.Datum(), slot, seen); err != nil {
+		if err := storeDatumIndexRow(rows, output.Datum(), slot, seen, locate, output.Cbor()); err != nil {
 			return err
 		}
 	}
 	for _, witnesses := range allTransactionWitnessSets(transaction) {
 		for _, datum := range witnesses.PlutusData() {
 			copy := datum
-			if err := storeDatumIndexRow(rows, &copy, slot, seen); err != nil {
+			if err := storeDatumIndexRow(rows, &copy, slot, seen, locate, nil); err != nil {
 				return err
 			}
 		}
@@ -839,6 +938,8 @@ func storeDatumIndexRow(
 	datum *lcommon.Datum,
 	slot uint64,
 	seen map[lcommon.Blake2b256]struct{},
+	locate locateFunc,
+	container []byte,
 ) error {
 	if datum == nil {
 		return nil
@@ -859,6 +960,10 @@ func storeDatumIndexRow(
 		return nil
 	}
 	seen[hash] = struct{}{}
-	rows.add(datumShape, hash.Bytes(), raw, slot)
+	offset, err := locate(raw, container)
+	if err != nil {
+		return fmt.Errorf("locate datum %s: %w", hash, err)
+	}
+	rows.add(datumShape, hash.Bytes(), offset, slot)
 	return nil
 }

@@ -31,7 +31,7 @@ func (a *NodeAdapter) knownAccount(
 	ctx context.Context,
 	stakeAddress string,
 ) (uint8, []byte, *models.Account, error) {
-	_, tag, key, err := parseStakeAddress(stakeAddress)
+	_, tag, key, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -86,8 +86,8 @@ func (a *NodeAdapter) accountFirstStakeLabel(
 // labelled E is active in epoch E+1, and only snapshots whose epoch has begun
 // are listed.
 //
-// Per-credential rows are pruned outside API storage mode and before a node
-// first retained them, so an account whose history may predate the oldest
+// The IndexerDB holds per-credential rows only from the epoch it first derived
+// them, so an account whose history may predate the oldest
 // retained row and has no retained row at all is reported as
 // ErrHistoryNotRetained rather than as an empty history. A partly retained
 // history lists the retained epochs. A node with no retained rows at all
@@ -120,7 +120,7 @@ func (a *NodeAdapter) AccountStakeHistory(
 	meta := db.Metadata()
 	// A snapshot captured before the account existed holds none of its
 	// stake, so only labels from first on can leave its history partial.
-	incomplete, err := a.rewardStakeInputsIncomplete(first, current)
+	incomplete, err := a.rewardStakeInputsIncomplete(txn, first, current)
 	if err != nil {
 		return nil, 0, fmt.Errorf("check account stake history: %w", err)
 	}
@@ -252,6 +252,10 @@ func (a *NodeAdapter) AccountAddressTotal(
 	if err != nil {
 		return AccountAddressTotalInfo{}, err
 	}
+	stakeAddr, _, _, err := a.parseStakeAddress(stakeAddress)
+	if err != nil {
+		return AccountAddressTotalInfo{}, err
+	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
@@ -277,7 +281,7 @@ func (a *NodeAdapter) AccountAddressTotal(
 		)
 	}
 	return AccountAddressTotalInfo{
-		StakeAddress: stakeAddress,
+		StakeAddress: stakeAddr.String(),
 		ReceivedSum:  amounts(totals.ReceivedLovelace, totals.ReceivedAssets),
 		SentSum:      amounts(totals.SentLovelace, totals.SentAssets),
 		TxCount:      totals.TxCount,

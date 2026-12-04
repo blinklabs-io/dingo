@@ -78,15 +78,25 @@ func exactAddressTestPointer(
 	return addr
 }
 
+// openTestDBWithStorageMode opens an IndexerDB, the only database that keeps
+// the SQL UTxO and address index these tests read, in mode.
 func openTestDBWithStorageMode(t *testing.T, mode string) *Database {
 	t.Helper()
 	db, err := newTestDatabase(t, &Config{
 		DataDir:     t.TempDir(),
 		StorageMode: mode,
+		Role:        RoleIndexer,
 		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	// testing keeps a finished test's cleanups reachable until the run
+	// ends; dropping the reference lets the closed database be collected.
+	closing := db
+	t.Cleanup(func() {
+		open := closing
+		closing = nil
+		require.NoError(t, open.Close())
+	})
 	return db
 }
 
@@ -122,8 +132,8 @@ func seedLegacyAssetUtxosWithoutAddress(
 		binary.BigEndian.PutUint64(txID[24:], uint64(i+1))
 		result, err := metadataTxn.Exec(`
 INSERT INTO utxo (
-    tx_id, added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, 1, 0, '1', 0, FALSE)`, testutil.TransactionID(t, metadataTxn, txID))
+    tx_id, added_slot, amount, output_idx, payment_script
+) VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, metadataTxn, txID))
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()
 		require.NoError(t, err)
@@ -255,7 +265,8 @@ INSERT INTO "transaction" (hash, slot, block_index) VALUES (?, 20, 0)`,
 			)
 			require.NoError(t, err)
 			_, err = raw.Exec(`
-UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, spenderHash)
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 20 FROM utxo`, spenderHash)
 			require.NoError(t, err)
 
 			if tc.metadataOnly {
@@ -270,7 +281,6 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 				err = db.RollbackMetadataAfterSlot(
 					t.Context(),
 					ocommon.NewPoint(10, []byte("rollback")),
-					0,
 					nil,
 				)
 			}
@@ -280,7 +290,7 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 				var addressRows int
 				var transactionRows int
 				require.NoError(t, raw.QueryRow(
-					`SELECT deleted_slot FROM utxo`,
+					`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 				).Scan(&deletedSlot))
 				assert.Equal(t, uint64(20), deletedSlot)
 				require.NoError(t, raw.QueryRow(
@@ -298,7 +308,7 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 			var deletedSlot uint64
 			var addressRows int
 			require.NoError(t, raw.QueryRow(
-				`SELECT deleted_slot FROM utxo`,
+				`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 			).Scan(&deletedSlot))
 			require.Zero(t, deletedSlot)
 			require.NoError(t, raw.QueryRow(
@@ -329,7 +339,7 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 }
 
 func TestBackfillUtxoAddressesSkipsCoreMode(t *testing.T) {
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 	addr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
@@ -355,6 +365,21 @@ func TestBackfillUtxoAddressesSkipsCoreMode(t *testing.T) {
 	complete, err := db.GetSyncState(utxoAddressBackfillSyncKey, nil)
 	require.NoError(t, err)
 	require.NotEqual(t, "true", complete)
+}
+
+func TestOpenBackfillsUtxoAddressesInIndexer(t *testing.T) {
+	t.Parallel()
+	db, err := newTestDatabase(t, &Config{
+		DataDir:     t.TempDir(),
+		Role:        RoleIndexer,
+		StorageMode: types.StorageModeAPI,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, err)
+	complete, err := db.GetSyncState(utxoAddressBackfillSyncKey, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "true", complete)
+	require.NoError(t, db.Close())
 }
 
 func TestBackfillUtxoAddressesSkipsCompletedMarker(t *testing.T) {
@@ -408,7 +433,7 @@ func TestAPIModeAssetUtxoRequiresAddressIdentity(t *testing.T) {
 }
 
 func TestCoreModeAssetUtxoSkipsAddressIdentity(t *testing.T) {
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 	newUtxo := func(txID byte) models.Utxo {
 		return models.Utxo{
@@ -475,8 +500,8 @@ INSERT INTO "transaction" (
 	_, err = raw.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, ?, ?, ?, 0, ?, ?, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)`,
 		txID,
 		paymentKey,
 		row.StakingKey,
@@ -512,6 +537,7 @@ INSERT INTO address_transaction (
 			encoded,
 		)
 	}))
+	testutil.StampUtxoCreatedPositions(t, raw)
 	return row
 }
 
@@ -586,7 +612,7 @@ func TestHistoricalAddressBalanceUsesExactIdentityAndSlot(t *testing.T) {
 	seedExactAddressUtxo(t, db, raw, enterprise, 10, 0x44)
 	second := seedExactAddressUtxo(t, db, raw, enterprise, 11, 0x45)
 	seedExactAddressUtxo(t, db, raw, base, 9, 0x46)
-	_, err = raw.Exec(`UPDATE utxo SET deleted_slot = 12 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, second.TxId)
+	_, err = raw.Exec(`INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 12 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, second.TxId)
 	require.NoError(t, err)
 	require.NoError(t, db.SetSyncState(utxoAddressBackfillSyncKey, "", nil))
 	require.NoError(t, db.backfillUtxoAddresses(context.Background()))
@@ -625,8 +651,8 @@ func TestHistoricalAddressBalanceAggregatesLargeResultSet(t *testing.T) {
 		txID := make([]byte, 32)
 		binary.BigEndian.PutUint64(txID[24:], uint64(i))
 		result, err := txn.Exec(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()
 		require.NoError(t, err)
@@ -671,8 +697,8 @@ func TestHistoricalAddressBalanceEnforcesAssetRowLimit(t *testing.T) {
 	raw := rawSQLiteMetadataFixture(t, db)
 	address := []byte("addr_test1_asset_budget")
 	result, err := raw.Exec(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`,
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`,
 		testutil.TransactionID(t, raw, bytes.Repeat([]byte{0x49}, 32)))
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
@@ -699,7 +725,7 @@ VALUES (?, 1, 0, '1', 0, FALSE)`,
 func TestUtxoAddressQueriesPreserveExactIdentityAndPagination(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
@@ -908,7 +934,7 @@ func TestUtxosWithHistoryLoadsCborAndPreservesExactAddressIdentity(
 ) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0xbc}, lcommon.AddressHashSize)
@@ -943,7 +969,8 @@ INSERT INTO "transaction" (
 	)
 	require.NoError(t, err)
 	_, err = raw.Exec(`
-UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 30 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 30 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
 		spenderHash,
 		enterpriseUtxo.TxId,
 	)
@@ -992,7 +1019,7 @@ func TestUtxosWithHistoryExactAddressLimitFillsPage(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			db := openTestDB(t)
+			db := openTestDBWithStorageMode(t, types.StorageModeCore)
 			raw := rawSQLiteMetadataFixture(t, db)
 
 			payment := bytes.Repeat(
@@ -1060,7 +1087,7 @@ func TestUtxosWithHistoryExactAddressLimitFillsPage(t *testing.T) {
 func TestUtxosWithHistoryExactAddressHasNoTotalCandidateCap(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0xbe}, lcommon.AddressHashSize)
@@ -1101,8 +1128,8 @@ func TestUtxosWithHistoryExactAddressHasNoTotalCandidateCap(t *testing.T) {
 			if _, err := metadataTxn.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, NULL, 0, ?, 0, '1000000', 0, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, NULL, 0, ?, '1000000', 0, FALSE)`,
 				testutil.TransactionID(t, metadataTxn, txHash),
 				payment,
 				slot,
@@ -1118,6 +1145,7 @@ INSERT INTO utxo (
 				return err
 			}
 		}
+		testutil.StampUtxoCreatedPositions(t, metadataTxn)
 		return metadataTxn.Commit()
 	}))
 
@@ -1144,7 +1172,7 @@ INSERT INTO utxo (
 func TestCountAndPageUtxosByAddressWithOrderingCoarseMatch(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	const total = 250
@@ -1232,7 +1260,7 @@ func TestCountAndPageUtxosByAddressWithOrderingCoarseMatch(t *testing.T) {
 func TestCountUtxosByAddressWithOrderingRejectsExactAddress(t *testing.T) {
 	t.Parallel()
 
-	db := newTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 
 	payment := bytes.Repeat([]byte{0x11}, lcommon.AddressHashSize)
 	addr, err := lcommon.NewAddressFromParts(
@@ -1263,7 +1291,7 @@ func TestCountUtxosByAddressWithOrderingRejectsExactAddress(t *testing.T) {
 func TestUtxosByAddressWithOrderingRejectsOffsetOnExactAddress(t *testing.T) {
 	t.Parallel()
 
-	db := newTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 
 	payment := bytes.Repeat([]byte{0x22}, lcommon.AddressHashSize)
 	addr, err := lcommon.NewAddressFromParts(
@@ -1291,7 +1319,7 @@ func TestUtxosByAddressWithOrderingRejectsOffsetOnExactAddress(t *testing.T) {
 func TestUtxosByAddressWithOrderingKeysetDirections(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 	payment := bytes.Repeat([]byte{0x23}, lcommon.AddressHashSize)
 	addr, err := lcommon.NewAddressFromParts(
@@ -1364,7 +1392,7 @@ func TestUtxosByAddressWithOrderingKeysetDirections(t *testing.T) {
 func TestUtxosByAddressWithOrderingRejectsOffsetKeyset(t *testing.T) {
 	t.Parallel()
 
-	db := newTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 
 	_, err := db.UtxosByAddressWithOrdering(
 		context.Background(),
@@ -1389,7 +1417,7 @@ func TestUtxosByAddressWithOrderingRejectsOffsetKeyset(t *testing.T) {
 func TestCountAndFetchShareSnapshotWithinOneTxn(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	stakeKey := bytes.Repeat([]byte{0x81}, lcommon.AddressHashSize)
@@ -1461,7 +1489,7 @@ func TestMatchingUtxoRefsByAddressWithOrderingBoundedExcludesPointerSiblings(
 ) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)
@@ -1521,7 +1549,7 @@ func TestMatchingUtxoRefsByAddressWithOrderingBoundedCrossesBatchBoundary(
 ) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0x71}, lcommon.AddressHashSize)
@@ -1592,8 +1620,8 @@ func seedExactAddressImportedUtxo(
 	_, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, ?, 0, ?, 0, ?, ?, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, ?, 0, ?, ?, ?, FALSE)`,
 		testutil.TransactionID(t, raw, txHash),
 		paymentKey,
 		stakingKey,
@@ -1614,7 +1642,7 @@ INSERT INTO utxo (
 func TestMatchingUtxoRefsByAddressWithOrderingBoundedSnapshotTieBreak(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0x9a}, lcommon.AddressHashSize)
@@ -1685,7 +1713,7 @@ func TestMatchingUtxoRefsByAddressWithOrderingBoundedSnapshotTieBreak(t *testing
 func TestMatchingUtxoRefsByAddressWithOrderingBoundedCandidateLimit(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 	payment := bytes.Repeat([]byte{0x9b}, lcommon.AddressHashSize)
 	addr, err := lcommon.NewAddressFromParts(
@@ -1759,7 +1787,7 @@ func TestMatchingUtxoRefsByAddressWithOrderingBoundedCandidateLimit(t *testing.T
 func TestUtxosByAddressWithOrderingSnapshotTieBreak(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0x4d}, lcommon.AddressHashSize)
@@ -1851,7 +1879,7 @@ func seedManyUtxoAddressesAndAssertRoundTrip(
 	newAddr func(i int) lcommon.Address,
 ) {
 	t.Helper()
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	zeroHash := lcommon.NewBlake2b224(nil)
@@ -1888,8 +1916,8 @@ INSERT INTO "transaction" (
 			if _, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key, staking_key, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, ?, 0, ?, 0, ?, 0, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, ?, 0, ?, ?, 0, FALSE)`,
 				txID, paymentKey, stakingKey, uint64(i+1),
 				strconv.FormatUint(amount, 10),
 			); err != nil {
@@ -1971,7 +1999,7 @@ func TestUtxosByAddressManyZeroArgBranches(t *testing.T) {
 
 	const patternCount = 1_000
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 	zeroPayment := bytes.Repeat([]byte{0x00}, lcommon.AddressHashSize)
 	zeroHash := lcommon.NewBlake2b224(nil)
@@ -2020,7 +2048,7 @@ func TestUtxosByAddressManyZeroArgBranches(t *testing.T) {
 // proves the replacement, ResolveUtxoCborWithRecovery, actually performs the
 // same recovery loadCbor did rather than only wrapping the bare resolve.
 func TestResolveUtxoCborWithRecoveryReconstructsMissingBlob(t *testing.T) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2098,7 +2126,7 @@ func TestResolveUtxoCborWithRecoveryReconstructsMissingBlob(t *testing.T) {
 func TestResolveUtxoCborWithRecoveryUpgradesBlobOnlyTxnForRecovery(
 	t *testing.T,
 ) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2175,7 +2203,7 @@ func TestResolveUtxoCborWithRecoveryUpgradesBlobOnlyTxnForRecovery(
 func TestResolveUtxoCborWithRecoveryUpgradesMetadataOnlyTxnForRecovery(
 	t *testing.T,
 ) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2260,7 +2288,7 @@ func TestResolveUtxoCborWithRecoveryUpgradesMetadataOnlyTxnForRecovery(
 func TestResolveUtxoCborWithRecoveryMetadataOnlyWriteCapableCallerPersistsRepair(
 	t *testing.T,
 ) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2346,7 +2374,7 @@ func TestResolveUtxoCborWithRecoveryMetadataOnlyWriteCapableCallerPersistsRepair
 func TestResolveUtxoCborWithRecoverySharedBlobRollbackDoesNotFinishCallersTxn(
 	t *testing.T,
 ) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2446,7 +2474,7 @@ func TestResolveUtxoCborWithRecoverySharedBlobRollbackDoesNotFinishCallersTxn(
 func TestResolveUtxoCborWithRecoverySharedMetadataRollbackDoesNotFinishCallersTxn(
 	t *testing.T,
 ) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2514,7 +2542,7 @@ func TestResolveUtxoCborWithRecoverySharedMetadataRollbackDoesNotFinishCallersTx
 // decide whether to still omit a row after actually trying recovery, versus
 // the pre-fix behavior of omitting on the bare ErrBlobKeyNotFound alone.
 func TestResolveUtxoCborWithRecoveryPropagatesUnrecoverable(t *testing.T) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2541,7 +2569,7 @@ func TestResolveUtxoCborWithRecoveryPropagatesUnrecoverable(t *testing.T) {
 // The test installs an empty store after the read and checks the repair stays
 // in the originally pinned store.
 func TestRepairUtxoBlobWritesThroughCallersPinnedStore(t *testing.T) {
-	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir()})
+	db, err := newTestDatabase(t, &Config{DataDir: t.TempDir(), Role: RoleIndexer})
 	require.NoError(t, err)
 	defer db.Close() //nolint:errcheck
 
@@ -2724,7 +2752,8 @@ INSERT INTO "transaction" (hash, slot, valid) VALUES (?, 10, TRUE)`,
 				consumerHash)
 			require.NoError(t, err)
 			_, err = raw.Exec(`
-UPDATE utxo SET deleted_slot = 10, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, consumerHash)
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 10 FROM utxo`, consumerHash)
 			require.NoError(t, err)
 
 			err = db.Transaction(context.Background(), true).Do(func(txn *Txn) error {
@@ -2739,7 +2768,7 @@ UPDATE utxo SET deleted_slot = 10, spent_at_tx_id = (SELECT id FROM "transaction
 				require.Error(t, err)
 				var deletedSlot uint64
 				require.NoError(t, raw.QueryRow(
-					`SELECT deleted_slot FROM utxo`,
+					`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 				).Scan(&deletedSlot))
 				require.Equal(t, uint64(10), deletedSlot)
 				var txCount int
@@ -2757,41 +2786,11 @@ UPDATE utxo SET deleted_slot = 10, spent_at_tx_id = (SELECT id FROM "transaction
 			require.Equal(t, wantAddress, string(gotAddress))
 			var deletedSlot uint64
 			require.NoError(t, raw.QueryRow(
-				`SELECT deleted_slot FROM utxo`,
+				`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 			).Scan(&deletedSlot))
 			require.Zero(t, deletedSlot)
 		})
 	}
-}
-
-// TestUtxosDeleteSpentInBatchFloor pins that removing a batch's spent rows
-// raises the consumed-UTxO prune floor to the batch's slot and never lowers
-// it, and that the delete refuses to run outside the caller's transaction.
-func TestUtxosDeleteSpentInBatchFloor(t *testing.T) {
-	t.Parallel()
-
-	db := newTestDB(t)
-	ids := []models.UtxoId{{Hash: bytes.Repeat([]byte{0x01}, 32), Idx: 0}}
-	require.ErrorIs(t,
-		db.UtxosDeleteSpentInBatch(ids, 10, nil), types.ErrNilTxn)
-	require.NoError(t, db.UtxosDeleteSpentInBatch(nil, 10, nil),
-		"an empty batch needs no transaction")
-
-	apply := func(slot uint64) {
-		txn := db.Transaction(context.Background(), true)
-		require.NoError(t, txn.Do(func(txn *Txn) error {
-			return db.UtxosDeleteSpentInBatch(ids, slot, txn)
-		}))
-	}
-	floor := func() uint64 {
-		value, err := db.ConsumedUtxoPruneFloor(nil)
-		require.NoError(t, err)
-		return value
-	}
-	apply(50)
-	require.Equal(t, uint64(50), floor())
-	apply(20)
-	require.Equal(t, uint64(50), floor(), "the floor must not move down")
 }
 
 // TestFilterUtxosByAddressPatternsExactSetMatchesLinear pins the keyed
@@ -2845,7 +2844,7 @@ func TestFilterUtxosByAddressPatternsExactSetMatchesLinear(t *testing.T) {
 func TestTransactionsByAddressHonorSlotRange(t *testing.T) {
 	t.Parallel()
 
-	db := openTestDB(t)
+	db := openTestDBWithStorageMode(t, types.StorageModeCore)
 	raw := rawSQLiteMetadataFixture(t, db)
 
 	payment := bytes.Repeat([]byte{0xab}, lcommon.AddressHashSize)

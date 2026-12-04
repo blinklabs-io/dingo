@@ -254,6 +254,25 @@ CREATE TABLE reward_stake_input (
     UNIQUE (epoch, pool_key_hash, credential_tag, staking_key)
 );
 
+CREATE TABLE reward_stake_input_span (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_key_hash BLOB NOT NULL,
+    staking_key BLOB NOT NULL,
+    credential_tag INTEGER NOT NULL DEFAULT 0,
+    first_epoch INTEGER NOT NULL,
+    last_epoch INTEGER NOT NULL,
+    stake TEXT NOT NULL,
+    owner BOOLEAN NOT NULL DEFAULT FALSE,
+    registered BOOLEAN NOT NULL
+);
+
+CREATE TABLE reward_stake_input_epoch (
+    epoch INTEGER PRIMARY KEY,
+    captured_slot INTEGER NOT NULL,
+    boundary_slot INTEGER NOT NULL,
+    row_count INTEGER NOT NULL
+);
+
 CREATE TABLE reward_pool_output (
     apparent_performance TEXT,
     pool_key_hash BLOB NOT NULL,
@@ -268,25 +287,6 @@ CREATE TABLE reward_pool_output (
     undistributed TEXT NOT NULL,
     unspendable TEXT NOT NULL,
     captured_slot INTEGER NOT NULL,
-    boundary_slot INTEGER NOT NULL,
-    UNIQUE (epoch, pool_key_hash)
-);
-
-CREATE TABLE reward_likelihood_state (
-    id INTEGER PRIMARY KEY,
-    epoch INTEGER NOT NULL UNIQUE,
-    reward_pot TEXT NOT NULL,
-    captured_slot INTEGER NOT NULL,
-    boundary_slot INTEGER NOT NULL,
-    complete BOOLEAN NOT NULL
-);
-
-CREATE TABLE reward_pool_likelihood (
-    id INTEGER PRIMARY KEY,
-    epoch INTEGER NOT NULL,
-    pool_key_hash BLOB NOT NULL,
-    log_weights BLOB NOT NULL,
-    performance_estimate REAL NOT NULL,
     boundary_slot INTEGER NOT NULL,
     UNIQUE (epoch, pool_key_hash)
 );
@@ -457,7 +457,6 @@ CREATE TABLE utxo (
     tx_id INTEGER NOT NULL,
     output_idx INTEGER NOT NULL,
     collateral_return_for_tx_id INTEGER,
-    spent_at_tx_id INTEGER,
     payment_key BLOB,
     staking_key BLOB,
     credential_tag INTEGER NOT NULL DEFAULT 0,
@@ -465,9 +464,22 @@ CREATE TABLE utxo (
     amount TEXT,
     payment_script BOOLEAN,
     added_slot INTEGER,
-    deleted_slot INTEGER,
+    created_slot INTEGER,
+    created_block_index INTEGER,
+    cbor_offset BLOB,
     UNIQUE (tx_id, output_idx)
 );
+
+CREATE TABLE utxo_spend (
+    utxo_id INTEGER PRIMARY KEY,
+    spender_tx_id INTEGER,
+    slot INTEGER,
+    FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE,
+    FOREIGN KEY (spender_tx_id) REFERENCES "transaction"(id)
+);
+
+CREATE INDEX idx_utxo_spend_spender_tx_id ON utxo_spend(spender_tx_id);
+CREATE INDEX idx_utxo_spend_slot ON utxo_spend(slot);
 
 CREATE TABLE asset_identity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -497,7 +509,6 @@ CREATE TABLE utxo_address (
     FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE
 );
 
-CREATE INDEX idx_utxo_address_address ON utxo_address(address);
 CREATE INDEX idx_utxo_address_order ON utxo_address(address, slot, block_index, output_idx, tx_id);
 
 CREATE TABLE asset_mint_burn (
@@ -511,6 +522,17 @@ CREATE TABLE asset_mint_burn (
     tx_index INTEGER,
     UNIQUE (tx_hash, policy_id, name)
 );
+
+CREATE TABLE minted_asset (
+    policy_id BLOB NOT NULL,
+    name BLOB NOT NULL,
+    first_slot INTEGER NOT NULL,
+    first_tx_index INTEGER NOT NULL,
+    PRIMARY KEY (policy_id, name)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_minted_asset_first ON minted_asset(first_slot, first_tx_index, policy_id, name);
+CREATE INDEX idx_minted_asset_policy_first ON minted_asset(policy_id, first_slot, first_tx_index, name);
 
 CREATE TABLE account (
     staking_key BLOB,
@@ -563,9 +585,15 @@ CREATE TABLE "transaction" (
     UNIQUE (hash)
 );
 
+CREATE TABLE block_identity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hash BLOB NOT NULL,
+    UNIQUE (hash)
+);
+
 CREATE TABLE applied_transaction (
     tx_id INTEGER PRIMARY KEY,
-    block_hash BLOB,
+    block_id INTEGER,
     metadata BLOB,
     slot INTEGER,
     type INTEGER,
@@ -573,7 +601,8 @@ CREATE TABLE applied_transaction (
     collateral_fee TEXT,
     ttl TEXT,
     block_index INTEGER,
-    valid BOOLEAN
+    valid BOOLEAN,
+    cbor_offset BLOB
 );
 
 CREATE TABLE address_transaction (
@@ -648,3 +677,10 @@ CREATE INDEX IF NOT EXISTS `idx_drep_delegator_rollback`
     ON `drep_delegator`(`added_slot`,`removed_slot`);
 CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_cred_epoch`
     ON `reward_stake_input`(`credential_tag`,`staking_key`,`epoch`);
+
+CREATE UNIQUE INDEX IF NOT EXISTS `idx_reward_stake_input_span_cred_first`
+    ON `reward_stake_input_span`(`credential_tag`,`staking_key`,`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_first`
+    ON `reward_stake_input_span`(`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_last_first`
+    ON `reward_stake_input_span`(`last_epoch`,`first_epoch`);

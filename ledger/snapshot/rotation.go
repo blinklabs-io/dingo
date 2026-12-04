@@ -56,19 +56,7 @@ func poolRegistrationSnapshotWindow(
 	return previousEpochStartSlot, evt.PreviousEpoch
 }
 
-// errFallbackSupersededByAuthoritative is returned internally by
-// saveSnapshotInTxn (never to an outside caller — saveSnapshot translates it
-// into saved=false, nil) when a fallback, non-authoritative write's
-// in-transaction re-check finds that an authoritative mark snapshot has
-// already landed for the target epoch/boundary. See saveSnapshot's
-// checkAuthoritativeMark parameter.
-var errFallbackSupersededByAuthoritative = errors.New(
-	"snapshot: authoritative mark snapshot already captured",
-)
-
 // saveSnapshot saves a stake distribution as a snapshot of the given type.
-// It returns saved=false with no error when a fallback capture is superseded by
-// an authoritative capture that already landed for the target epoch.
 //
 // resolveAutoVote controls whether the CIP-1694 reward-account auto-vote is
 // computed against the live Pool/Account tables and frozen onto the snapshot
@@ -86,20 +74,6 @@ var errFallbackSupersededByAuthoritative = errors.New(
 // persisting reward inputs would make the reward calculator consume synthetic
 // current-state rows as if they were exact historical inputs. Historical rows
 // with unresolved auto-vote are tallied as PoolRewardAccountAutoVoteNone.
-//
-// checkAuthoritativeMark must be true only for the fallback (event-driven)
-// mark-snapshot capture path (captureMarkSnapshot); the authoritative
-// CaptureEpochBoundarySnapshot path always passes false. A fallback claims the
-// lockable reward_snapshot key before replacing Mark rows and is superseded
-// (this method returns errFallbackSupersededByAuthoritative) whenever an
-// authoritative row already exists. When reward inputs are available, the
-// normal ClaimFallbackRewardSnapshot marker provides that guard. Without
-// ended-epoch metadata, ClaimFallbackRewardSnapshotGuard temporarily claims the
-// same key and removes only the row it inserted before commit, preserving the
-// invariant that no reward_snapshot remains without reward inputs. In both
-// cases a concurrent authoritative writer blocks on the same key/row lock
-// (MySQL/Postgres) or is serialized by single-writer semantics (SQLite),
-// closing the check-then-write race outright rather than merely narrowing it.
 func (m *Manager) saveSnapshot(
 	ctx context.Context,
 	epoch uint64,
@@ -108,8 +82,7 @@ func (m *Manager) saveSnapshot(
 	evt event.EpochTransitionEvent,
 	resolveAutoVote bool,
 	persistRewardInputs bool,
-	checkAuthoritativeMark bool,
-) (bool, error) {
+) error {
 	_ = ctx
 	txn := m.db.Begin(ctx, true) // read-write transaction
 	defer func() { _ = txn.Rollback() }()
@@ -122,29 +95,11 @@ func (m *Manager) saveSnapshot(
 		evt,
 		resolveAutoVote,
 		persistRewardInputs,
-		checkAuthoritativeMark,
 		txn,
 	); err != nil {
-		switch {
-		case errors.Is(err, errFallbackSupersededByAuthoritative):
-			m.logger.Debug(
-				"authoritative mark snapshot landed concurrently; discarding fallback capture",
-				"component",
-				"snapshot",
-				"epoch",
-				epoch,
-				"snapshot_type",
-				snapshotType,
-			)
-			return false, nil
-		}
-		return false, err
+		return err
 	}
-
-	if err := txn.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return txn.Commit()
 }
 
 func (m *Manager) saveSnapshotInTxn(
@@ -155,13 +110,12 @@ func (m *Manager) saveSnapshotInTxn(
 	evt event.EpochTransitionEvent,
 	resolveAutoVote bool,
 	persistRewardInputs bool,
-	checkAuthoritativeMark bool,
 	txn ledgerdb.Txn,
 ) error {
 	return m.saveSnapshotInTxnDeferring(
 		ctx,
 		epoch, snapshotType, distribution, evt, resolveAutoVote,
-		persistRewardInputs, checkAuthoritativeMark, false, txn,
+		persistRewardInputs, false, txn,
 	)
 }
 
@@ -176,7 +130,6 @@ func (m *Manager) saveSnapshotInTxnDeferring(
 	evt event.EpochTransitionEvent,
 	resolveAutoVote bool,
 	persistRewardInputs bool,
-	checkAuthoritativeMark bool,
 	deferStakeInputs bool,
 	txn ledgerdb.Txn,
 ) error {
@@ -189,7 +142,7 @@ func (m *Manager) saveSnapshotInTxnDeferring(
 		return err
 	}
 	return m.writePreparedSnapshot(
-		prepared, checkAuthoritativeMark, deferStakeInputs, txn,
+		prepared, deferStakeInputs, txn,
 	)
 }
 
@@ -296,7 +249,6 @@ func (m *Manager) prepareSnapshot(
 // writePreparedSnapshot writes a prepared snapshot through txn.
 func (m *Manager) writePreparedSnapshot(
 	prepared *preparedSnapshot,
-	checkAuthoritativeMark bool,
 	deferStakeInputs bool,
 	txn ledgerdb.Txn,
 ) error {
@@ -304,38 +256,11 @@ func (m *Manager) writePreparedSnapshot(
 	epoch := prepared.epoch
 	snapshotType := prepared.snapshotType
 	bundle := prepared.bundle
-	authoritative := !checkAuthoritativeMark
-	var temporaryFallbackGuardID uint
 	if bundle != nil {
-		bundle.snapshot.Authoritative = authoritative
-		if authoritative {
-			if err := ldb.SaveRewardSnapshot(bundle.snapshot, txn); err != nil {
-				return fmt.Errorf("save reward snapshot: %w", err)
-			}
-		} else {
-			proceed, err := ldb.ClaimFallbackRewardSnapshot(
-				bundle.snapshot, txn,
-			)
-			if err != nil {
-				return fmt.Errorf("claim fallback reward snapshot: %w", err)
-			}
-			if !proceed {
-				return errFallbackSupersededByAuthoritative
-			}
+		bundle.snapshot.Authoritative = true
+		if err := ldb.SaveRewardSnapshot(bundle.snapshot, txn); err != nil {
+			return fmt.Errorf("save reward snapshot: %w", err)
 		}
-	} else if checkAuthoritativeMark {
-		proceed, guardID, err := ldb.ClaimFallbackRewardSnapshotGuard(
-			epoch,
-			snapshotType,
-			txn,
-		)
-		if err != nil {
-			return fmt.Errorf("claim fallback reward snapshot guard: %w", err)
-		}
-		if !proceed {
-			return errFallbackSupersededByAuthoritative
-		}
-		temporaryFallbackGuardID = guardID
 	}
 
 	if err := ldb.DeletePoolStakeSnapshotsForEpoch(
@@ -359,21 +284,15 @@ func (m *Manager) writePreparedSnapshot(
 		if deferStakeInputs {
 			m.mu.Lock()
 			m.deferredStakeInputs = &DeferredRewardStakeInputs{
+				db:           ldb,
 				txn:          txn,
-				Epoch:        epoch,
-				BoundarySlot: prepared.evt.BoundarySlot,
-				Inputs:       bundle.stakeInputs,
+				epoch:        epoch,
+				capturedSlot: bundle.snapshot.CapturedSlot,
+				boundarySlot: bundle.snapshot.BoundarySlot,
+				inputs:       bundle.stakeInputs,
+				incremental:  bundle.incremental,
 			}
 			m.mu.Unlock()
-		}
-	}
-
-	if temporaryFallbackGuardID != 0 {
-		if err := ldb.ReleaseFallbackRewardSnapshotGuard(
-			temporaryFallbackGuardID,
-			txn,
-		); err != nil {
-			return fmt.Errorf("release fallback reward snapshot guard: %w", err)
 		}
 	}
 
@@ -497,6 +416,14 @@ type rewardStateBundle struct {
 	snapshot    *models.RewardSnapshot
 	poolInputs  []*models.RewardPoolInput
 	stakeInputs []*models.RewardStakeInput
+	// incremental is set when stakeInputs holds only the candidates' inputs.
+	incremental *incrementalBundle
+}
+
+// incrementalBundle is what saving a partial stakeInputs needs besides it.
+type incrementalBundle struct {
+	candidates    []models.StakeCredentialRef
+	excludedPools [][]byte
 }
 
 // buildRewardStateInputs computes the reward-state bundle without writing any
@@ -566,6 +493,27 @@ func (m *Manager) buildRewardStateInputs(
 		return nil, err
 	}
 
+	var incremental *incrementalBundle
+	if effective.Incremental != nil {
+		incremental = &incrementalBundle{
+			candidates: append(
+				append(
+					[]models.StakeCredentialRef(nil),
+					effective.Incremental.Candidates...,
+				),
+				effective.Incremental.Owners...,
+			),
+		}
+		for poolKey := range rewardDistribution.PoolStakes {
+			if _, ok := effective.PoolStakes[poolKey]; !ok {
+				incremental.excludedPools = append(
+					incremental.excludedPools,
+					append([]byte(nil), poolKey[:]...),
+				)
+			}
+		}
+	}
+
 	totalActiveStake := rewardTotalActiveStake(rewardDistribution)
 	// The full reward-stake distribution's sum minus the post-exclusion
 	// distribution's sum is exactly the stake degraded-pool exclusion removed
@@ -594,6 +542,7 @@ func (m *Manager) buildRewardStateInputs(
 		},
 		poolInputs:  poolInputs,
 		stakeInputs: stakeInputs,
+		incremental: incremental,
 	}, nil
 }
 
@@ -627,6 +576,9 @@ func rewardStakeDistribution(
 		}
 	}
 	deduped := dedupeStakeInputs(dist.StakeInputs)
+	if dist.Incremental != nil {
+		return incrementalRewardStakeDistribution(dist, deduped)
+	}
 	reward := &StakeDistribution{
 		Slot:           dist.Slot,
 		StakeInputs:    deduped,
@@ -683,7 +635,44 @@ func (m *Manager) saveRewardStateInputRows(
 	if deferStakeInputs {
 		return nil
 	}
-	if err := meta.SaveRewardStakeInputs(bundle.stakeInputs, metaTxn); err != nil {
+	return saveStakeInputRows(
+		meta, metaTxn, epoch,
+		bundle.snapshot.CapturedSlot, bundle.snapshot.BoundarySlot,
+		bundle.stakeInputs, bundle.incremental,
+	)
+}
+
+// saveStakeInputRows stores the per-credential stake inputs of epoch: as a
+// delta over the latest stored set when incremental is set, as the whole set
+// otherwise.
+func saveStakeInputRows(
+	meta ledgerdb.LedgerDB,
+	txn ledgerdb.Txn,
+	epoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	inputs []*models.RewardStakeInput,
+	incremental *incrementalBundle,
+) error {
+	if incremental != nil {
+		capture, ok := meta.(ledgerdb.RewardStakeCapture)
+		if !ok {
+			return errors.New("incremental stake inputs need a stake capture store")
+		}
+		if err := capture.SaveRewardStakeInputDelta(
+			epoch,
+			capturedSlot,
+			boundarySlot,
+			inputs,
+			incremental.candidates,
+			incremental.excludedPools,
+			txn,
+		); err != nil {
+			return fmt.Errorf("save reward stake inputs: %w", err)
+		}
+		return nil
+	}
+	if err := meta.SaveRewardStakeInputSet(epoch, inputs, txn); err != nil {
 		return fmt.Errorf("save reward stake inputs: %w", err)
 	}
 	return nil
@@ -792,6 +781,13 @@ func cloneStakeDistributionForRewardInputs(
 		StakeInputs: append([]StakeInput(nil), dist.StakeInputs...),
 		TotalStake:  dist.TotalStake,
 		TotalPools:  dist.TotalPools,
+	}
+	if dist.Incremental != nil {
+		inc := *dist.Incremental
+		inc.Candidates = append(
+			[]models.StakeCredentialRef(nil), inc.Candidates...,
+		)
+		clone.Incremental = &inc
 	}
 	maps.Copy(clone.PoolStakes, dist.PoolStakes)
 	maps.Copy(clone.DelegatorCount, dist.DelegatorCount)
@@ -927,9 +923,18 @@ func (m *Manager) rewardInputs(
 	if err != nil {
 		return nil, nil, err
 	}
+	inputDistribution := distribution
+	if distribution.Incremental != nil {
+		inputDistribution, err = withOwnerStakeInputs(
+			distribution, ownerSets, meta, metaTxn,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	stakeInputs, ownerStakeByPool := rewardStakeInputs(
 		epoch,
-		distribution,
+		inputDistribution,
 		evt,
 		ownerSets,
 	)
@@ -1070,6 +1075,11 @@ func rewardPoolBlockCounts(
 func validateRewardStakeInputTotals(distribution *StakeDistribution) error {
 	if distribution == nil {
 		return errors.New("missing stake distribution")
+	}
+	if distribution.Incremental != nil {
+		// The inputs are not the whole set, so they cannot sum to the pool
+		// totals; the totals come from the maintained per-pool stake.
+		return nil
 	}
 	stakeByPool := make(
 		map[lcommon.PoolKeyHash]uint64,
@@ -1237,44 +1247,38 @@ func (m *Manager) rotateSnapshots(ctx context.Context, newEpoch uint64) {
 // never binds; it exists only so a permanently-stuck deferred header cannot pin
 // ~1.3M rows/epoch on mainnet without limit. Retention never drops below the
 // default currentEpoch-3 window regardless.
-const poolSnapshotRetentionMaxDepth uint64 = 24
+const poolSnapshotRetentionMaxDepth = ledgerdb.PoolSnapshotRetentionBackstopEpochs
+
+// RewardStateRetainedFrom returns the first epoch whose pool stake snapshots
+// and reward state cleanupOldSnapshots keeps once the boundary into
+// currentEpoch is processed. Rows of every epoch at or above it are still
+// held; rows below it may be gone.
+func RewardStateRetainedFrom(currentEpoch uint64) uint64 {
+	if currentEpoch < 3 {
+		return 0
+	}
+	return currentEpoch - 3
+}
 
 // cleanupOldSnapshots removes snapshots older than needed for the rotation and
 // delayed reward models. We keep 4 epochs of per-pool and per-credential rows:
 // current, current-1, current-2 for Go, and current-3 so reward calculation can
 // be replayed after a rollback across the boundary where those rewards were
-// applied.
+// applied. It prunes the same way in every storage mode.
 //
 // reward_stake_input scales with delegator count (~1.3M rows/epoch on mainnet)
-// and is not needed once the epoch it snapshots has finished replaying, so
-// outside API storage mode it is pruned to that 4-epoch window. In API storage
-// mode (types.StorageModeAPI) it is retained WITHOUT BOUND so the Blockfrost
-// epoch stake and account stake-history endpoints can answer for any epoch the
-// node has run in that mode. reward_account_output is pruned to the same
-// window in CORE storage mode (types.StorageModeCore), matching dingo's original pruning behavior exactly, but likewise retained
-// WITHOUT BOUND in API storage mode so the Blockfrost account
-// reward-history endpoint (GET /accounts/{stake_address}/rewards)
-// can serve an account's full reward history instead of only the trailing few
-// epochs — the same "silently look empty past the window" failure mode that
-// epoch_summary rows once showed. reward_account_output is likewise
-// retained without bound whenever SetRewardAccountOutputRetentionUnbounded(true)
-// has been called (node.go wires this from the koios-parity observer's Enabled
-// config): that observer only validates a closed epoch after fetching and
-// comparing over the network, which can fall arbitrarily far behind chain
-// progression during a from-genesis or catch-up sync, so the fixed 4-epoch
-// window otherwise prunes an epoch's rows before the observer ever reads them.
-// See rewardstate.DeleteStateBeforeEpoch (core, prunes both tables) and
-// rewardstate.DeleteStakeInputBeforeEpoch (koios-parity, prunes only
-// reward_stake_input) for the implementation and full rationale.
+// and is not needed once the epoch it snapshots has finished replaying, so it
+// is pruned to that 4-epoch window, together with the account reward outputs.
+// Through the ledger's staging LedgerDB the same prune also drops the live
+// set's derived reward rows, the pool outputs and precompute cursors. Reward
+// history older than the window is API data, which the IndexerDB derives and
+// holds.
 //
 // epoch_summary is deliberately NOT pruned. It is a single small row per epoch
 // (aggregate stake/pool/delegator totals plus the epoch nonce and boundary
-// slot), so retaining the full history costs one row per epoch — roughly a
-// thousand rows over a network's lifetime — while making historical epoch
-// aggregates permanently queryable. Pruning it also made a legitimately
-// captured boundary indistinguishable from one that was never captured, which
-// is what made it read as a missing epoch-2 snapshot on a node that
-// had in fact captured it correctly 400 epochs earlier.
+// slot), so retaining the full history costs one row per epoch, and pruning it
+// would make a legitimately captured boundary indistinguishable from one that
+// was never captured.
 func (m *Manager) cleanupOldSnapshots(
 	ctx context.Context,
 	currentEpoch uint64,
@@ -1284,90 +1288,72 @@ func (m *Manager) cleanupOldSnapshots(
 		return nil // Not enough history to clean
 	}
 
-	deleteBeforeEpoch := currentEpoch - 3
+	deleteBeforeEpoch := RewardStateRetainedFrom(currentEpoch)
 
-	// Pool-stake snapshots are retained without bound in API storage mode,
-	// the same way UTxO's own consumed-row cleanup and reward_account_output
-	// already are (types.StorageModeAPI, ledger/state.go's
-	// cleanupConsumedUtxos and this function's own reward-state section
-	// below): API mode's whole purpose is retaining full history for
-	// historical queries, and a fixed 3-epoch pool-snapshot window
-	// contradicts that for GetStakeDistribution/GetPoolDistr2 pinned to an
-	// older epoch the same way an unbounded UTxO table does for
-	// GetUTxOWhole. VerifyPointQueryable's Acquire-time gate
-	// checks stake retention on every Acquire
-	// regardless of which query type the caller actually intends to ask,
-	// so even removing only UTxO's own window still leaves a historical
-	// Acquire failing at this pool-snapshot floor instead -- there is no
-	// protocol-level way to know in advance which query type a session
-	// will ask, so the whole Acquire is only as long-lived as its
-	// strictest per-query floor.
-	if m.db.StorageMode() != types.StorageModeAPI {
-		// Pool-stake snapshots may still be needed below the default window by a
-		// queued/deferred header that validates leader eligibility against an
-		// older epoch's mark snapshot. Pruning them out from under
-		// such a header makes leaderEligibilityStake read the missing rows as a
-		// zero-stake "pool absent" answer, which the reference node never
-		// intended. So pool-snapshot pruning runs THROUGH the retention guard: the
-		// guard holds the deferred-header set stable across both the retention
-		// floor selection and this delete+commit, so no header can be admitted
-		// between the floor read and the prune and lose its snapshot. Only the
-		// pool-snapshot boundary moves; reward-state retention keeps the unchanged
-		// currentEpoch-3 window (deferred header validation reads pool stake, never
-		// reward rows), and runs in a separate transaction outside the guard to
-		// keep the locked section tight.
-		//
-		// prunePoolSnapshots deletes AND commits below the boundary the guard
-		// hands back (its own transaction), so the rows are actually gone before
-		// the guard releases the deferred-header lock.
-		prunePoolSnapshots := func(before uint64) error {
-			if before < deleteBeforeEpoch {
-				m.logger.Info(
-					"retaining historical pool stake snapshots for deferred header validation",
-					"component",
-					"snapshot",
-					"current_epoch",
-					currentEpoch,
-					"default_before_epoch",
-					deleteBeforeEpoch,
-					"pinned_before_epoch",
-					before,
-				)
-			}
-			poolTxn := m.db.Begin(ctx, true)
-			defer func() { _ = poolTxn.Rollback() }()
-			if err := m.db.DeletePoolStakeSnapshotsBeforeEpoch(
-				before,
-				poolTxn,
-			); err != nil {
-				return fmt.Errorf("cleanup pool snapshots: %w", err)
-			}
-			return poolTxn.Commit()
-		}
-		// minPoolSnapshotDeleteBefore is the hard backstop on how far the retention
-		// pin can lower pruning: retain at most poolSnapshotRetentionMaxDepth epochs
-		// of pool snapshots so an unresolvable deferred header cannot pin them
-		// without bound. It never rises above the default
-		// window (a header needing a within-window snapshot is unaffected), and the
-		// guard clamps the pinned boundary up to it.
-		minPoolSnapshotDeleteBefore := uint64(0)
-		if currentEpoch > poolSnapshotRetentionMaxDepth {
-			minPoolSnapshotDeleteBefore = currentEpoch - poolSnapshotRetentionMaxDepth
-		}
-		if minPoolSnapshotDeleteBefore > deleteBeforeEpoch {
-			minPoolSnapshotDeleteBefore = deleteBeforeEpoch
-		}
-		if guard := m.poolSnapshotRetentionGuard(); guard != nil {
-			if err := guard(
+	// Pool-stake snapshots may still be needed below the default window by a
+	// queued/deferred header that validates leader eligibility against an
+	// older epoch's mark snapshot. Pruning them out from under
+	// such a header makes leaderEligibilityStake read the missing rows as a
+	// zero-stake "pool absent" answer, which the reference node never
+	// intended. So pool-snapshot pruning runs THROUGH the retention guard: the
+	// guard holds the deferred-header set stable across both the retention
+	// floor selection and this delete+commit, so no header can be admitted
+	// between the floor read and the prune and lose its snapshot. Only the
+	// pool-snapshot boundary moves; reward-state retention keeps the unchanged
+	// currentEpoch-3 window (deferred header validation reads pool stake, never
+	// reward rows), and runs in a separate transaction outside the guard to
+	// keep the locked section tight.
+	//
+	// prunePoolSnapshots deletes AND commits below the boundary the guard
+	// hands back (its own transaction), so the rows are actually gone before
+	// the guard releases the deferred-header lock.
+	prunePoolSnapshots := func(before uint64) error {
+		if before < deleteBeforeEpoch {
+			m.logger.Info(
+				"retaining historical pool stake snapshots for deferred header validation",
+				"component",
+				"snapshot",
+				"current_epoch",
+				currentEpoch,
+				"default_before_epoch",
 				deleteBeforeEpoch,
-				minPoolSnapshotDeleteBefore,
-				prunePoolSnapshots,
-			); err != nil {
-				return err
-			}
-		} else if err := prunePoolSnapshots(deleteBeforeEpoch); err != nil {
+				"pinned_before_epoch",
+				before,
+			)
+		}
+		poolTxn := m.db.Begin(ctx, true)
+		defer func() { _ = poolTxn.Rollback() }()
+		if err := m.db.DeletePoolStakeSnapshotsBeforeEpoch(
+			before,
+			poolTxn,
+		); err != nil {
+			return fmt.Errorf("cleanup pool snapshots: %w", err)
+		}
+		return poolTxn.Commit()
+	}
+	// minPoolSnapshotDeleteBefore is the hard backstop on how far the retention
+	// pin can lower pruning: retain at most poolSnapshotRetentionMaxDepth epochs
+	// of pool snapshots so an unresolvable deferred header cannot pin them
+	// without bound. It never rises above the default
+	// window (a header needing a within-window snapshot is unaffected), and the
+	// guard clamps the pinned boundary up to it.
+	minPoolSnapshotDeleteBefore := uint64(0)
+	if currentEpoch > poolSnapshotRetentionMaxDepth {
+		minPoolSnapshotDeleteBefore = currentEpoch - poolSnapshotRetentionMaxDepth
+	}
+	if minPoolSnapshotDeleteBefore > deleteBeforeEpoch {
+		minPoolSnapshotDeleteBefore = deleteBeforeEpoch
+	}
+	if guard := m.poolSnapshotRetentionGuard(); guard != nil {
+		if err := guard(
+			deleteBeforeEpoch,
+			minPoolSnapshotDeleteBefore,
+			prunePoolSnapshots,
+		); err != nil {
 			return err
 		}
+	} else if err := prunePoolSnapshots(deleteBeforeEpoch); err != nil {
+		return err
 	}
 
 	// Reward-state pruning: unchanged currentEpoch-3 window, outside the
@@ -1378,30 +1364,12 @@ func (m *Manager) cleanupOldSnapshots(
 	// on mainnet is minutes.
 	ldb := m.db
 
-	switch {
-	case m.db.StorageMode() == types.StorageModeAPI:
-		// API storage mode retains both reward tables without bound: the
-		// Blockfrost epoch stake and account history endpoints read
-		// reward_stake_input for epochs far behind the tip. This costs about
-		// 1.3M rows per epoch on mainnet.
-	case m.RewardAccountOutputRetentionUnbounded():
-		// The in-process Koios parity observer needs reward_account_output
-		// only (see doc comment above).
-		if err := ldb.DeleteRewardStakeInputBeforeEpoch(
-			ctx,
-			deleteBeforeEpoch,
-			nil,
-		); err != nil {
-			return fmt.Errorf("cleanup reward state: %w", err)
-		}
-	default:
-		if err := ldb.DeleteRewardStateBeforeEpoch(
-			ctx,
-			deleteBeforeEpoch,
-			nil,
-		); err != nil {
-			return fmt.Errorf("cleanup reward state: %w", err)
-		}
+	if err := ldb.DeleteRewardStateBeforeEpoch(
+		ctx,
+		deleteBeforeEpoch,
+		nil,
+	); err != nil {
+		return fmt.Errorf("cleanup reward state: %w", err)
 	}
 
 	m.logger.Debug(

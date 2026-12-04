@@ -135,172 +135,6 @@ func (s *Store) GetRewardAdaPots(
 	}, nil
 }
 
-func (s *Store) SaveRewardLikelihoodState(
-	state *models.RewardLikelihoodState,
-	pools []*models.RewardPoolLikelihood,
-	txn types.Txn,
-) error {
-	if state == nil {
-		return errors.New("save reward likelihood state: state is nil")
-	}
-	return s.withWriteTransaction(
-		txn,
-		func(db queryer, ctx context.Context) error {
-			q := s.operationalQueries(db)
-			for _, pool := range pools {
-				if pool == nil {
-					return errors.New("save reward pool likelihood: pool is nil")
-				}
-				if pool.Epoch != state.Epoch {
-					return fmt.Errorf(
-						"save reward pool likelihood: pool epoch %d does not match state epoch %d",
-						pool.Epoch,
-						state.Epoch,
-					)
-				}
-			}
-			epoch, err := checkedInt64(state.Epoch)
-			if err != nil {
-				return err
-			}
-			capturedSlot, err := checkedInt64(state.CapturedSlot)
-			if err != nil {
-				return err
-			}
-			boundarySlot, err := checkedInt64(state.BoundarySlot)
-			if err != nil {
-				return err
-			}
-			id, err := q.SaveRewardLikelihoodState(
-				ctx,
-				sqlitequery.SaveRewardLikelihoodStateParams{
-					Epoch:        epoch,
-					RewardPot:    decimalUint64(state.RewardPot),
-					CapturedSlot: capturedSlot,
-					BoundarySlot: boundarySlot,
-					Complete:     state.Complete,
-				},
-			)
-			if err != nil {
-				return fmt.Errorf("save reward likelihood state: %w", err)
-			}
-			state.ID = uint(id)
-			if err := q.DeleteRewardPoolLikelihoodsForEpoch(ctx, epoch); err != nil {
-				return fmt.Errorf("replace reward pool likelihoods: %w", err)
-			}
-			for _, pool := range pools {
-				poolID, err := q.SaveRewardPoolLikelihood(
-					ctx,
-					sqlitequery.SaveRewardPoolLikelihoodParams{
-						Epoch:               epoch,
-						PoolKeyHash:         pool.PoolKeyHash,
-						LogWeights:          pool.LogWeights,
-						PerformanceEstimate: pool.PerformanceEstimate,
-						BoundarySlot:        boundarySlot,
-					},
-				)
-				if err != nil {
-					return fmt.Errorf("save reward pool likelihood: %w", err)
-				}
-				pool.ID = uint(poolID)
-			}
-			return nil
-		},
-	)
-}
-
-func rewardLikelihoodStateFromRow(
-	row sqlitequery.RewardLikelihoodState,
-) (*models.RewardLikelihoodState, error) {
-	rewardPot, err := parseUint64("reward_pot", row.RewardPot)
-	if err != nil {
-		return nil, err
-	}
-	return &models.RewardLikelihoodState{
-		ID:           uint(row.ID),
-		Epoch:        uint64(row.Epoch),
-		RewardPot:    types.Uint64(rewardPot),
-		CapturedSlot: uint64(row.CapturedSlot),
-		BoundarySlot: uint64(row.BoundarySlot),
-		Complete:     row.Complete,
-	}, nil
-}
-
-func (s *Store) GetRewardLikelihoodStateBeforeEpoch(
-	epoch uint64,
-	txn types.Txn,
-) (*models.RewardLikelihoodState, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, err
-	}
-	sqlEpoch, err := checkedInt64(epoch)
-	if err != nil {
-		return nil, err
-	}
-	row, err := s.operationalQueries(db).
-		GetRewardLikelihoodStateBeforeEpoch(ctx, sqlEpoch)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get reward likelihood state before epoch: %w", err)
-	}
-	return rewardLikelihoodStateFromRow(row)
-}
-
-func (s *Store) GetRewardLikelihoodStateAtSlot(
-	slot uint64,
-	txn types.Txn,
-) (*models.RewardLikelihoodState, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, err
-	}
-	sqlSlot, err := checkedInt64(slot)
-	if err != nil {
-		return nil, err
-	}
-	row, err := s.operationalQueries(db).
-		GetRewardLikelihoodStateAtSlot(ctx, sqlSlot)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get reward likelihood state at slot: %w", err)
-	}
-	return rewardLikelihoodStateFromRow(row)
-}
-
-func (s *Store) GetRewardPoolLikelihoods(
-	epoch uint64,
-	txn types.Txn,
-) ([]*models.RewardPoolLikelihood, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return nil, err
-	}
-	sqlEpoch, err := checkedInt64(epoch)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.operationalQueries(db).GetRewardPoolLikelihoods(ctx, sqlEpoch)
-	if err != nil {
-		return nil, fmt.Errorf("get reward pool likelihoods: %w", err)
-	}
-	ret := make([]*models.RewardPoolLikelihood, 0, len(rows))
-	for _, row := range rows {
-		ret = append(ret, &models.RewardPoolLikelihood{
-			ID:                  uint(row.ID),
-			Epoch:               uint64(row.Epoch),
-			PoolKeyHash:         row.PoolKeyHash,
-			LogWeights:          row.LogWeights,
-			PerformanceEstimate: row.PerformanceEstimate,
-		})
-	}
-	return ret, nil
-}
-
 func (s *Store) SaveRewardSnapshot(
 	snapshot *models.RewardSnapshot,
 	txn types.Txn,
@@ -457,11 +291,6 @@ func (s *Store) GetImportedPoolBlockCounts(
 	epoch uint64,
 	txn types.Txn,
 ) (map[string]uint64, uint64, bool, error) {
-	if err := s.refuseDrained(
-		"imported_epoch_block_total", "imported_pool_block_count",
-	); err != nil {
-		return nil, 0, false, err
-	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, 0, false, err
@@ -665,167 +494,6 @@ func (s *Store) DeleteProvisionalRewardSnapshot(
 	return nil
 }
 
-func (s *Store) ClaimFallbackRewardSnapshot(
-	snapshot *models.RewardSnapshot,
-	txn types.Txn,
-) (bool, error) {
-	if snapshot == nil {
-		return false, errors.New(
-			"claim fallback reward snapshot: snapshot is nil",
-		)
-	}
-	snapshot.Authoritative = false
-	params, err := rewardSnapshotParams(snapshot)
-	if err != nil {
-		return false, err
-	}
-	proceed := false
-	err = s.withWriteTransaction(
-		txn,
-		func(db queryer, ctx context.Context) error {
-			queries := s.operationalQueries(db)
-			id, err := queries.InsertRewardSnapshot(
-				ctx,
-				sqlitequery.InsertRewardSnapshotParams(params),
-			)
-			if err == nil {
-				snapshot.ID = uint(id)
-				proceed = true
-				return nil
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			existing, err := queries.GetRewardSnapshot(
-				ctx,
-				sqlitequery.GetRewardSnapshotParams{
-					Epoch:        params.Epoch,
-					SnapshotType: params.SnapshotType,
-				},
-			)
-			if err != nil {
-				return err
-			}
-			if existing.Authoritative {
-				return nil
-			}
-			updated, err := queries.UpdateFallbackRewardSnapshot(
-				ctx,
-				sqlitequery.UpdateFallbackRewardSnapshotParams{
-					TotalActiveStake:    params.TotalActiveStake,
-					TotalPoolCount:      params.TotalPoolCount,
-					TotalDelegators:     params.TotalDelegators,
-					CapturedSlot:        params.CapturedSlot,
-					BoundarySlot:        params.BoundarySlot,
-					EpochNonce:          params.EpochNonce,
-					ProtocolVersion:     params.ProtocolVersion,
-					CalculationVersion:  params.CalculationVersion,
-					ExcludedActiveStake: params.ExcludedActiveStake,
-					Epoch:               params.Epoch,
-					SnapshotType:        params.SnapshotType,
-				},
-			)
-			if err == nil && updated == 1 {
-				snapshot.ID = uint(existing.ID)
-				proceed = true
-			}
-			return err
-		},
-	)
-	if err != nil {
-		return false, fmt.Errorf("claim fallback reward snapshot: %w", err)
-	}
-	return proceed, nil
-}
-
-func (s *Store) ClaimFallbackRewardSnapshotGuard(
-	epoch uint64,
-	snapshotType string,
-	txn types.Txn,
-) (bool, uint, error) {
-	if txn == nil {
-		return false, 0, errors.New(
-			"ClaimFallbackRewardSnapshotGuard: transaction is required",
-		)
-	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return false, 0, err
-	}
-	queries := s.operationalQueries(db)
-	guard := &models.RewardSnapshot{
-		Epoch:        epoch,
-		SnapshotType: snapshotType,
-	}
-	params, err := rewardSnapshotParams(guard)
-	if err != nil {
-		return false, 0, err
-	}
-	id, err := queries.InsertRewardSnapshot(
-		ctx,
-		sqlitequery.InsertRewardSnapshotParams(params),
-	)
-	if err == nil {
-		return true, uint(id), nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, 0, fmt.Errorf(
-			"claim fallback reward snapshot guard: %w",
-			err,
-		)
-	}
-	existing, err := queries.GetRewardSnapshot(
-		ctx,
-		sqlitequery.GetRewardSnapshotParams{
-			Epoch:        params.Epoch,
-			SnapshotType: params.SnapshotType,
-		},
-	)
-	if err != nil {
-		return false, 0, fmt.Errorf(
-			"claim fallback reward snapshot guard: %w",
-			err,
-		)
-	}
-	if existing.Authoritative {
-		return false, 0, nil
-	}
-	return true, 0, nil
-}
-
-func (s *Store) ReleaseFallbackRewardSnapshotGuard(
-	guardID uint,
-	txn types.Txn,
-) error {
-	if txn == nil {
-		return errors.New(
-			"ReleaseFallbackRewardSnapshotGuard: transaction is required",
-		)
-	}
-	if guardID == 0 {
-		return nil
-	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
-	queries := s.operationalQueries(db)
-	rows, err := queries.ReleaseFallbackRewardSnapshotGuard(
-		ctx,
-		int64(guardID),
-	)
-	if err != nil {
-		return fmt.Errorf("release fallback reward snapshot guard: %w", err)
-	}
-	if rows != 1 {
-		return fmt.Errorf(
-			"release fallback reward snapshot guard: expected 1 row, deleted %d",
-			rows,
-		)
-	}
-	return nil
-}
-
 func (s *Store) GetRewardSnapshot(
 	epoch uint64,
 	snapshotType string,
@@ -921,6 +589,24 @@ func (s *Store) SaveRewardStakeInputs(
 	if len(inputs) == 0 {
 		return nil
 	}
+	err := s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			return s.saveRewardStakeInputRows(ctx, db, inputs)
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("save reward stake inputs: %w", err)
+	}
+	return nil
+}
+
+// saveRewardStakeInputRows saves inputs as full rows through db.
+func (s *Store) saveRewardStakeInputRows(
+	ctx context.Context,
+	db queryer,
+	inputs []*models.RewardStakeInput,
+) error {
 	params := make([]sqlitequery.SaveRewardStakeInputParams, len(inputs))
 	for index, input := range inputs {
 		if input == nil {
@@ -950,32 +636,10 @@ func (s *Store) SaveRewardStakeInputs(
 		uniqueParams = append(uniqueParams, value)
 	}
 	resolvedIDs := make(map[rewardStakeInputKey]uint, len(uniqueParams))
-	err := s.withWriteTransaction(
-		txn,
-		func(db queryer, ctx context.Context) error {
-			// One statement per row cost ~200us of SQL parsing each on
-			// SQLite, which at 1.3M mainnet delegators was minutes inside the
-			// epoch-boundary transaction.
-			chunkSize := min(1000, max(1, s.dialect.ParameterLimit()/9))
-			for start := 0; start < len(uniqueParams); start += chunkSize {
-				end := min(start+chunkSize, len(uniqueParams))
-				ids, err := s.saveRewardStakeInputChunk(
-					ctx, db, uniqueParams[start:end],
-				)
-				if err != nil {
-					return err
-				}
-				for index, id := range ids {
-					resolvedIDs[rewardStakeInputKeyOf(
-						uniqueParams[start+index],
-					)] = uint(id)
-				}
-			}
-			return nil
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("save reward stake inputs: %w", err)
+	if err := s.saveRewardStakeInputChunks(
+		ctx, db, uniqueParams, resolvedIDs,
+	); err != nil {
+		return err
 	}
 	for index, value := range params {
 		id, ok := resolvedIDs[rewardStakeInputKeyOf(value)]
@@ -985,6 +649,43 @@ func (s *Store) SaveRewardStakeInputs(
 			)
 		}
 		inputs[index].ID = id
+	}
+	return nil
+}
+
+// saveRewardStakeInputChunks writes params, one chunk per statement, and
+// records each row's ID in ids. A delta epoch the rows name is converted to
+// full rows first, so they amend the set the readers see.
+func (s *Store) saveRewardStakeInputChunks(
+	ctx context.Context,
+	db queryer,
+	params []sqlitequery.SaveRewardStakeInputParams,
+	ids map[rewardStakeInputKey]uint,
+) error {
+	epochs := make([]int64, 0, len(params))
+	for _, value := range params {
+		epochs = append(epochs, value.Epoch)
+	}
+	if err := s.materializeRewardStakeInputEpochs(
+		ctx, db, epochs,
+	); err != nil {
+		return err
+	}
+	// One statement per row cost ~200us of SQL parsing each on
+	// SQLite, which at 1.3M mainnet delegators was minutes inside the
+	// epoch-boundary transaction.
+	chunkSize := min(1000, max(1, s.dialect.ParameterLimit()/9))
+	for start := 0; start < len(params); start += chunkSize {
+		end := min(start+chunkSize, len(params))
+		chunkIDs, err := s.saveRewardStakeInputChunk(
+			ctx, db, params[start:end],
+		)
+		if err != nil {
+			return err
+		}
+		for index, id := range chunkIDs {
+			ids[rewardStakeInputKeyOf(params[start+index])] = uint(id)
+		}
 	}
 	return nil
 }
@@ -1117,6 +818,15 @@ func (s *Store) GetRewardStakeInputs(
 	if err != nil {
 		return nil, err
 	}
+	mark, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	if err != nil {
+		return nil, err
+	}
+	if delta {
+		return s.readRewardStakeInputDeltaSet(
+			ctx, db, sqlEpoch, mark, nil, nil,
+		)
+	}
 	rows, err := queries.GetRewardStakeInputs(ctx, sqlEpoch)
 	if err != nil {
 		return nil, fmt.Errorf("get reward stake inputs: %w", err)
@@ -1147,6 +857,15 @@ func (s *Store) GetRewardStakeInputsInPoolKeyHashRange(
 	if err != nil {
 		return nil, err
 	}
+	mark, delta, err := s.rewardStakeInputSetMark(ctx, db, sqlEpoch)
+	if err != nil {
+		return nil, err
+	}
+	if delta {
+		return s.readRewardStakeInputDeltaSet(
+			ctx, db, sqlEpoch, mark, poolKeyHashLo, poolKeyHashHi,
+		)
+	}
 	rows, err := queries.GetRewardStakeInputsInPoolKeyHashRange(
 		ctx,
 		sqlitequery.GetRewardStakeInputsInPoolKeyHashRangeParams{
@@ -1176,46 +895,79 @@ func (s *Store) DeleteRewardInputsForEpoch(
 	epoch uint64,
 	txn types.Txn,
 ) error {
-	return s.deleteRewardPair(
-		"inputs for epoch",
-		epoch,
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return err
+	}
+	err = s.withWriteTransaction(
 		txn,
-		func(q *sqlitequery.Queries, ctx context.Context, value int64) error {
-			if err := q.DeleteRewardPoolInputsForEpoch(
-				ctx,
-				value,
+		func(db queryer, ctx context.Context) error {
+			queries := s.operationalQueries(db)
+			if err := queries.DeleteRewardPoolInputsForEpoch(
+				ctx, sqlEpoch,
 			); err != nil {
 				return err
 			}
-			return q.DeleteRewardStakeInputsForEpoch(
-				ctx,
-				value,
-			)
+			return s.deleteRewardStakeInputEpoch(ctx, db, sqlEpoch)
 		},
 	)
+	if err != nil {
+		return fmt.Errorf("delete reward inputs for epoch: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) DeleteRewardOutputsForEpoch(
 	epoch uint64,
 	txn types.Txn,
 ) error {
-	return s.deleteRewardPair(
-		"outputs for epoch",
-		epoch,
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return err
+	}
+	err = s.withWriteTransaction(
 		txn,
-		func(q *sqlitequery.Queries, ctx context.Context, value int64) error {
+		func(db queryer, ctx context.Context) error {
+			q := s.operationalQueries(db)
+			credited, err := s.creditedEpochsIntersect(
+				ctx, db, []int64{sqlEpoch},
+			)
+			if err != nil {
+				return err
+			}
 			if err := q.DeleteRewardPoolOutputsForEpoch(
 				ctx,
-				value,
+				sqlEpoch,
 			); err != nil {
 				return err
 			}
-			return q.DeleteRewardAccountOutputsForEpoch(
+			if err := q.DeleteRewardAccountOutputsForEpoch(
 				ctx,
-				value,
-			)
+				sqlEpoch,
+			); err != nil {
+				return err
+			}
+			// Every output of the epoch is gone, and its pending credits with
+			// them, split included.
+			for _, table := range []string{
+				"drep_pending_credit", "drep_expiring_pending_credit",
+			} {
+				if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+					"DELETE FROM "+table+" WHERE epoch = ?"), sqlEpoch,
+				); err != nil && !missingTable(err) {
+					return err
+				}
+			}
+			if credited {
+				return s.rebuildPoolPendingReward(ctx, db)
+			}
+			return nil
 		},
 	)
+	if err != nil {
+		return fmt.Errorf("delete reward outputs for epoch: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) SaveRewardPoolOutputs(
@@ -1344,6 +1096,23 @@ func (s *Store) SaveRewardAccountOutputs(
 					)
 				}
 			}
+			// Outputs are normally saved before their round is credited.
+			// Written into a credited round, they change pending credits.
+			epochs := make([]int64, 0, 1)
+			seenEpochs := make(map[int64]struct{}, 1)
+			for _, value := range uniqueParams {
+				if _, ok := seenEpochs[value.Epoch]; !ok {
+					seenEpochs[value.Epoch] = struct{}{}
+					epochs = append(epochs, value.Epoch)
+				}
+			}
+			credited, err := s.creditedEpochsIntersect(ctx, db, epochs)
+			if err != nil {
+				return err
+			}
+			if credited {
+				return s.rebuildPoolPendingReward(ctx, db)
+			}
 			return nil
 		},
 	)
@@ -1371,7 +1140,27 @@ type rewardAccountOutputKey struct {
 	rewardType    string
 }
 
+// saveRewardAccountOutputChunk writes a chunk of outputs and keeps the pending
+// credits of their credentials' DReps equal.
 func (s *Store) saveRewardAccountOutputChunk(
+	ctx context.Context,
+	db queryer,
+	params []sqlitequery.SaveRewardAccountOutputParams,
+) ([]int64, error) {
+	refs := make([]models.StakeCredentialRef, len(params))
+	for i, p := range params {
+		refs[i] = models.NewStakeCredentialRef(uint8(p.CredentialTag), p.StakingKey) //nolint:gosec // stored from uint8
+	}
+	var ids []int64
+	err := s.trackDRepPower(ctx, db, refs, func(ctx context.Context) error {
+		var err error
+		ids, err = s.insertRewardAccountOutputChunk(ctx, db, params)
+		return err
+	})
+	return ids, err
+}
+
+func (s *Store) insertRewardAccountOutputChunk(
 	ctx context.Context,
 	db queryer,
 	params []sqlitequery.SaveRewardAccountOutputParams,
@@ -1543,9 +1332,6 @@ func (s *Store) GetRewardAccountOutputsByCredential(
 	order string,
 	txn types.Txn,
 ) ([]*models.RewardAccountOutput, error) {
-	if err := s.refuseDrained("reward_account_output"); err != nil {
-		return nil, err
-	}
 	ret := make([]*models.RewardAccountOutput, 0)
 	if len(stakingKey) == 0 {
 		return ret, nil
@@ -1627,9 +1413,6 @@ func (s *Store) CountRewardAccountOutputsByCredential(
 	stakingKey []byte,
 	txn types.Txn,
 ) (int, error) {
-	if err := s.refuseDrained("reward_account_output"); err != nil {
-		return 0, err
-	}
 	if len(stakingKey) == 0 {
 		return 0, nil
 	}
@@ -1659,7 +1442,7 @@ WHERE credential_tag = ? AND staking_key = ?
 
 // rewardPotWithoutOutputsResetQuery clears the reward pot of every pots-epoch
 // row whose round has no pool outputs. A round's snapshot epoch is two below
-// its pots epoch (stakeRewardEpochsForNewEpoch); the bootstrap rounds below
+// its pots epoch (StakeRewardEpochsForNewEpoch); the bootstrap rounds below
 // that mapping are always recalculated and keep their pot.
 const rewardPotWithoutOutputsResetQuery = `UPDATE reward_ada_pots
 SET rewards = '0'
@@ -1674,37 +1457,6 @@ func (s *Store) DeleteRewardStateAfterSlot(
 	slot uint64,
 	txn types.Txn,
 ) error {
-	return s.deleteRewardStateAfterSlot(slot, types.RewardStateSkips{}, txn)
-}
-
-// DeleteRewardStateAfterSlotSkippingBlockCounts is DeleteRewardStateAfterSlot
-// without the delete of the imported pool block counts and epoch block
-// totals, for a database that drained them.
-func (s *Store) DeleteRewardStateAfterSlotSkippingBlockCounts(
-	slot uint64,
-	txn types.Txn,
-) error {
-	return s.deleteRewardStateAfterSlot(
-		slot, types.RewardStateSkips{BlockCounts: true}, txn,
-	)
-}
-
-// DeleteRewardStateAfterSlotSkipping is DeleteRewardStateAfterSlot without
-// the deletes of the tables skips names, for a database that drained them.
-func (s *Store) DeleteRewardStateAfterSlotSkipping(
-	slot uint64,
-	skips types.RewardStateSkips,
-	txn types.Txn,
-) error {
-	return s.deleteRewardStateAfterSlot(slot, skips, txn)
-}
-
-func (s *Store) deleteRewardStateAfterSlot(
-	slot uint64,
-	skips types.RewardStateSkips,
-	txn types.Txn,
-) error {
-	skipBlockCounts := skips.BlockCounts
 	sqlSlot, err := checkedInt64(slot)
 	if err != nil {
 		return err
@@ -1713,81 +1465,87 @@ func (s *Store) deleteRewardStateAfterSlot(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			q := s.operationalQueries(db)
+			pendingChanged, err := s.rollbackChangesPendingReward(
+				ctx, db, sqlSlot,
+			)
+			if err != nil {
+				return err
+			}
 			pair := sqlitequery.DeleteRewardSnapshotsAfterSlotParams{
 				CapturedSlot: sqlSlot,
 				BoundarySlot: sqlSlot,
 			}
-			if !skips.Inputs {
-				if err := q.DeleteRewardAdaPotsAfterSlot(
-					ctx,
-					sqlSlot,
-				); err != nil {
-					return err
-				}
-				if err := q.DeleteRewardSnapshotsAfterSlot(
-					ctx,
-					pair,
-				); err != nil {
-					return err
-				}
-				if err := q.DeleteRewardSeedFailuresAfterSlot(
-					ctx,
-					sqlSlot,
-				); err != nil {
-					return err
-				}
-			}
-			if !skipBlockCounts {
-				if err := q.DeleteImportedPoolBlockCountsAfterSlot(
-					ctx,
-					sqlSlot,
-				); err != nil {
-					return err
-				}
-				if err := q.DeleteImportedEpochBlockTotalsAfterSlot(
-					ctx,
-					sqlSlot,
-				); err != nil {
-					return err
-				}
-			}
-			if !skips.Inputs {
-				if err := q.DeleteRewardPoolInputsAfterSlot(
-					ctx,
-					sqlitequery.DeleteRewardPoolInputsAfterSlotParams(pair),
-				); err != nil {
-					return err
-				}
-				if err := q.DeleteRewardStakeInputsAfterSlot(
-					ctx,
-					sqlitequery.DeleteRewardStakeInputsAfterSlotParams(pair),
-				); err != nil {
-					return err
-				}
-			}
-			if err := q.DeleteRewardLikelihoodStatesAfterSlot(
-				ctx, sqlSlot,
+			if err := q.DeleteRewardAdaPotsAfterSlot(
+				ctx,
+				sqlSlot,
 			); err != nil {
 				return err
 			}
-			if err := q.DeleteOrphanRewardPoolLikelihoods(ctx); err != nil {
+			if err := q.DeleteRewardSnapshotsAfterSlot(
+				ctx,
+				pair,
+			); err != nil {
+				return err
+			}
+			if err := q.DeleteRewardSeedFailuresAfterSlot(
+				ctx,
+				sqlSlot,
+			); err != nil {
+				return err
+			}
+			if err := q.DeleteImportedPoolBlockCountsAfterSlot(
+				ctx,
+				sqlSlot,
+			); err != nil {
+				return err
+			}
+			if err := q.DeleteImportedEpochBlockTotalsAfterSlot(
+				ctx,
+				sqlSlot,
+			); err != nil {
+				return err
+			}
+			if err := q.DeleteRewardPoolInputsAfterSlot(
+				ctx,
+				sqlitequery.DeleteRewardPoolInputsAfterSlotParams(pair),
+			); err != nil {
+				return err
+			}
+			if err := q.DeleteRewardStakeInputsAfterSlot(
+				ctx,
+				sqlitequery.DeleteRewardStakeInputsAfterSlotParams(pair),
+			); err != nil {
+				return err
+			}
+			if err := s.rollbackRewardStakeInputDelta(
+				ctx, db, sqlSlot,
+			); err != nil {
 				return err
 			}
 			// A reward output depends only on inputs captured at or before
 			// its captured slot, so a rollback that stays above that slot
 			// leaves it valid even before it is applied: its boundary slot is
 			// the future boundary that applies it.
-			if !skips.Outputs {
-				if err := q.DeleteRewardPoolOutputsAfterSlot(
-					ctx, sqlSlot,
-				); err != nil {
-					return err
-				}
-				if err := q.DeleteRewardAccountOutputsAfterSlot(
-					ctx, sqlSlot,
-				); err != nil {
-					return err
-				}
+			if err := q.DeleteRewardPoolOutputsAfterSlot(
+				ctx, sqlSlot,
+			); err != nil {
+				return err
+			}
+			outputEpochs, err := s.drepPower().rewardOutputEpochsAfterSlot(
+				ctx, db, sqlSlot,
+			)
+			if err != nil {
+				return err
+			}
+			if err := q.DeleteRewardAccountOutputsAfterSlot(
+				ctx, sqlSlot,
+			); err != nil {
+				return err
+			}
+			if err := s.drepPower().rebuildDRepPendingEpochs(
+				ctx, db, outputEpochs,
+			); err != nil {
+				return err
 			}
 			// Applying a round writes its reward pot into the row of its
 			// pots epoch, which sits below the rollback slot, and the round's
@@ -1796,18 +1554,21 @@ func (s *Store) deleteRewardStateAfterSlot(
 			// and a row with a nonzero pot is what marks a round as
 			// precomputed. A round whose outputs survived keeps its pot.
 			// The reset reads both the pots and the pool outputs.
-			if !skips.Inputs && !skips.Outputs {
-				if _, err := db.ExecContext(
-					ctx,
-					rewardPotWithoutOutputsResetQuery,
-				); err != nil {
-					return err
-				}
+			if _, err := db.ExecContext(
+				ctx,
+				rewardPotWithoutOutputsResetQuery,
+			); err != nil {
+				return err
 			}
-			if skips.Outputs {
-				return nil
+			if err := s.deleteRewardCreditRoundsAfterSlot(
+				ctx, db, slot,
+			); err != nil {
+				return err
 			}
-			return s.deleteRewardCreditRoundsAfterSlot(ctx, db, slot)
+			if pendingChanged {
+				return s.rebuildPoolPendingReward(ctx, db)
+			}
+			return nil
 		},
 	)
 	if err != nil {
@@ -1944,6 +1705,23 @@ func (s *Store) DeleteRewardStateBeforeEpoch(
 	if err := s.DeleteRewardStakeInputBeforeEpoch(ctx, epoch, txn); err != nil {
 		return err
 	}
+	// The prune removes unfolded outputs of rounds that were never credited,
+	// whose pending credits the epochs' rows count.
+	var staleEpochs []int64
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return err
+	}
+	if err := s.withWriteTransactionContext(ctx, txn, func(db queryer, ctx context.Context) error {
+		var err error
+		staleEpochs, err = s.drepPower().rewardOutputEpochs(ctx, db, "reward_account_output",
+			rewardAccountOutputPrunePredicate+
+				" AND spendable = TRUE AND guarded = FALSE AND folded = FALSE",
+			sqlEpoch)
+		return err
+	}); err != nil {
+		return fmt.Errorf("list pruned reward output epochs: %w", err)
+	}
 	if err := s.pruneRewardRowsBeforeEpoch(
 		ctx,
 		"reward_account_output",
@@ -1953,27 +1731,12 @@ func (s *Store) DeleteRewardStateBeforeEpoch(
 	); err != nil {
 		return fmt.Errorf("delete reward account outputs before epoch: %w", err)
 	}
-	return nil
-}
-
-// DeleteRewardAccountOutputsBeforeEpoch prunes reward_account_output below
-// epoch as DeleteRewardStateBeforeEpoch does, without touching
-// reward_stake_input, for a database that drained it.
-func (s *Store) DeleteRewardAccountOutputsBeforeEpoch(
-	ctx context.Context,
-	epoch uint64,
-	txn types.Txn,
-) error {
-	if err := s.pruneRewardRowsBeforeEpoch(
-		ctx,
-		"reward_account_output",
-		rewardAccountOutputPrunePredicate,
-		epoch,
-		txn,
-	); err != nil {
-		return fmt.Errorf("delete reward account outputs before epoch: %w", err)
+	if len(staleEpochs) == 0 {
+		return nil
 	}
-	return nil
+	return s.withWriteTransactionContext(ctx, txn, func(db queryer, ctx context.Context) error {
+		return s.drepPower().rebuildDRepPendingEpochs(ctx, db, staleEpochs)
+	})
 }
 
 // DeleteRewardStakeInputBeforeEpoch prunes reward_stake_input below epoch,
@@ -1989,6 +1752,19 @@ func (s *Store) DeleteRewardStakeInputBeforeEpoch(
 		rewardStakeInputPrunePredicate,
 		epoch,
 		txn,
+	); err != nil {
+		return fmt.Errorf("delete reward stake input before epoch: %w", err)
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return err
+	}
+	if err := s.withWriteTransactionContext(
+		ctx,
+		txn,
+		func(db queryer, ctx context.Context) error {
+			return s.pruneRewardStakeInputDelta(ctx, db, sqlEpoch)
+		},
 	); err != nil {
 		return fmt.Errorf("delete reward stake input before epoch: %w", err)
 	}
@@ -2043,16 +1819,15 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sqlTransaction, release, err := s.beginWriteTx(ctx)
+		sqlTransaction, err := s.beginWriteTx(ctx)
 		if err != nil {
 			return err
 		}
 		started := s.rewardStatePruneClock()
 		state := &sqlTxn{
-			owner:   s,
-			tx:      sqlTransaction,
-			ctx:     ctx,
-			release: release,
+			owner: s,
+			tx:    sqlTransaction,
+			ctx:   ctx,
 		}
 		db := s.instrumentedQueryer(sqlTransaction)
 		ids, err := s.selectRewardRowIDs(
@@ -2176,29 +1951,6 @@ func (s *Store) saveRewardRows(
 	)
 	if err != nil {
 		return fmt.Errorf("save reward %s: %w", description, err)
-	}
-	return nil
-}
-
-func (s *Store) deleteRewardPair(
-	description string,
-	value uint64,
-	txn types.Txn,
-	deleteFn func(*sqlitequery.Queries, context.Context, int64) error,
-) error {
-	sqlValue, err := checkedInt64(value)
-	if err != nil {
-		return err
-	}
-	err = s.withWriteTransaction(
-		txn,
-		func(db queryer, ctx context.Context) error {
-			queries := s.operationalQueries(db)
-			return deleteFn(queries, ctx, sqlValue)
-		},
-	)
-	if err != nil {
-		return fmt.Errorf("delete reward %s: %w", description, err)
 	}
 	return nil
 }

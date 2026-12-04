@@ -36,7 +36,7 @@ func TestActivePoolCacheLoadsOncePerTip(t *testing.T) {
 		loads.Add(1)
 		return [][]byte{{1}, {2}}, nil
 	}
-	tipA := activePoolCacheKey{slot: 10, hash: "a"}
+	tipA := tipCacheKey{slot: 10, hash: "a"}
 
 	first, err := cache.get(context.Background(), tipA, load)
 	require.NoError(t, err)
@@ -49,7 +49,7 @@ func TestActivePoolCacheLoadsOncePerTip(t *testing.T) {
 
 	// A rollback to the same slot on another block is another tip.
 	_, err = cache.get(
-		context.Background(), activePoolCacheKey{slot: 10, hash: "b"}, load,
+		context.Background(), tipCacheKey{slot: 10, hash: "b"}, load,
 	)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), loads.Load())
@@ -58,7 +58,7 @@ func TestActivePoolCacheLoadsOncePerTip(t *testing.T) {
 func TestActivePoolCacheDoesNotCacheFailure(t *testing.T) {
 	t.Parallel()
 	var cache activePoolCache
-	key := activePoolCacheKey{slot: 1, hash: "a"}
+	key := tipCacheKey{slot: 1, hash: "a"}
 	boom := errors.New("boom")
 	_, err := cache.get(context.Background(), key, func() ([][]byte, error) {
 		return nil, boom
@@ -77,7 +77,7 @@ func TestActivePoolCacheDoesNotCacheFailure(t *testing.T) {
 func TestActivePoolCacheSharesConcurrentLoad(t *testing.T) {
 	t.Parallel()
 	var cache activePoolCache
-	key := activePoolCacheKey{slot: 1, hash: "a"}
+	key := tipCacheKey{slot: 1, hash: "a"}
 	var loads atomic.Int32
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -124,7 +124,7 @@ func TestActivePoolCacheSharesConcurrentLoad(t *testing.T) {
 func TestActivePoolCachePanicReleasesWaiters(t *testing.T) {
 	t.Parallel()
 	var cache activePoolCache
-	key := activePoolCacheKey{slot: 1, hash: "a"}
+	key := tipCacheKey{slot: 1, hash: "a"}
 	require.Panics(t, func() {
 		_, _ = cache.get(context.Background(), key,
 			func() ([][]byte, error) { panic("boom") })
@@ -167,7 +167,7 @@ func TestPoolsListCachesUnderSnapshotTip(t *testing.T) {
 	require.True(t, adapter.activePools.valid)
 	require.Equal(
 		t,
-		activePoolCacheKey{slot: 50, hash: string(stored.Point.Hash)},
+		tipCacheKey{slot: 50, hash: string(stored.Point.Hash)},
 		adapter.activePools.key,
 	)
 }

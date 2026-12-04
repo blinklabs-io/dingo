@@ -18,7 +18,9 @@
 // ledger's durable tip. A ledger tip signal only wakes it: every pass starts
 // from the two tips, so a missed or coalesced signal, or blocks applied before
 // the writer started, cost nothing. Each batch's rows and the new tip commit
-// in one SQL transaction.
+// in one SQL transaction. While a batch commits, another goroutine reads the
+// next batch and the BlockIndexer prepares it, so the write goroutine spends
+// its time on the statements.
 package indexer
 
 import (
@@ -28,7 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
+	rtrace "runtime/trace"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +38,8 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/tracing"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -81,9 +84,17 @@ type ChainSource interface {
 // BlockIndexer writes the IndexerDB rows for blocks inside the writer's
 // transaction. It must not commit or roll back txn.
 type BlockIndexer interface {
+	// Prepare starts the work on a batch that needs neither the writer's
+	// transaction nor the rows of earlier batches, and returns at once. The
+	// writer calls it for the next batch while the current one commits, so
+	// it may run beside IndexBlocks.
+	Prepare(ctx context.Context, blocks []models.Block) PreparedBlocks
+	// IndexBlocks writes the rows of blocks, the next run of the blocks
+	// batch was prepared from, in order.
 	IndexBlocks(
 		ctx context.Context,
 		txn *database.Txn,
+		batch PreparedBlocks,
 		blocks []models.Block,
 	) error
 	// RollbackTo removes the rows of every block above point inside txn.
@@ -94,6 +105,13 @@ type BlockIndexer interface {
 	) error
 }
 
+// PreparedBlocks is a batch a BlockIndexer is preparing.
+type PreparedBlocks interface {
+	// Close stops the preparation and releases what it holds. The writer
+	// calls it once for every prepared batch, indexed or not.
+	Close()
+}
+
 // IndexAborter is an optional BlockIndexer capability: discarding the running
 // state built up across IndexBlocks calls. The writer calls it whenever its
 // transaction fails, since the rollback takes rows the running state covered.
@@ -101,28 +119,18 @@ type IndexAborter interface {
 	AbortIndexing()
 }
 
-// RollbackFloorSetter is an optional BlockIndexer capability: the lowest slot
-// a rollback may reach, the Mithril anchor recorded in the IndexerDB. The
-// IndexerDB carries no trust boundary of its own, so the writer supplies it.
-type RollbackFloorSetter interface {
-	SetRollbackFloor(slot uint64)
-}
+// WithdrawalCreditFolder folds the credits needed by a transaction before
+// its withdrawals debit the account balances in the same transaction.
+type WithdrawalCreditFolder func(
+	context.Context,
+	*database.Txn,
+	lcommon.Transaction,
+) error
 
-// ErrRollbackBelowAnchor is returned for a rollback past the Mithril anchor:
-// the IndexerDB's history below it was imported, not replayed from blocks the
-// ledger still holds, and cannot be rebuilt.
-var ErrRollbackBelowAnchor = errors.New(
-	"indexer: rollback target is below the Mithril anchor",
-)
-
-// WithdrawalDebiter is an optional BlockIndexer capability: choosing whether
-// the withdrawals of the blocks it indexes debit account reward balances.
-// The writer enables it for every batch that replays the ledger's reward
-// credits, so a balance is the credits less the withdrawals, and disables it
-// for the replay up to a Mithril anchor, whose balances are set from the
-// imported state afterwards.
+// WithdrawalDebiter is an optional BlockIndexer capability. The writer
+// enables reward debits, supplying a folder when it derives reward credits.
 type WithdrawalDebiter interface {
-	DebitWithdrawals(on bool)
+	DebitWithdrawals(fold WithdrawalCreditFolder)
 }
 
 // Writer follows the ledger into the IndexerDB.
@@ -130,7 +138,7 @@ type Writer struct {
 	store   *indexerdb.Store
 	src     ChainSource
 	idx     BlockIndexer
-	facts   FactsSource
+	derive  *Deriver
 	genesis func(ctx context.Context, txn *database.Txn) error
 	logger  *slog.Logger
 	batch   int
@@ -150,24 +158,24 @@ type Writer struct {
 	// ancestorLost is called when a rollback is refused with
 	// ErrNoRollbackAncestor.
 	ancestorLost func()
+	// fatal is called once when Run stops with ErrChainNotFromGenesis.
+	fatal func(error)
 	// failures is called after each Run pass with the number of
 	// consecutive passes that failed with the same error, zero on success.
 	failures   func(int)
 	afterBatch func(indexerdb.Tip) // test seam: called after each committed batch
+	// ahead is the batch being read and prepared while the current one
+	// commits, if any.
+	ahead *readAhead
 
-	// commitSync makes the IndexerDB's commits durable; nil when they are
-	// durable on return.
-	commitSync       func(ctx context.Context) error
-	syncEveryBatches int
-	// unsynced counts the batches committed since the last durability sync.
-	unsynced int
-
-	dropIndexes  func(ctx context.Context) error
-	buildIndexes func(ctx context.Context) error
-	// failed is a verification failure at the anchor. It is returned again
-	// without redoing the work until the writer restarts, since every ledger
-	// tip signal would otherwise repeat the digest of both UTxO sets.
-	failed error
+	// deferDropLag and deferRebuildLag are the lag thresholds, in blocks, of
+	// the deferred-index cycle; see WithDeferredIndexes.
+	deferDropLag    uint64
+	deferRebuildLag uint64
+	// deferring is whether the cycle is open, read once from the durable
+	// marker and kept in step with it afterwards.
+	deferring    bool
+	deferringSet bool
 }
 
 // NewWriter builds a writer. batchBlocks <= 0 selects DefaultBatchBlocks.
@@ -192,9 +200,9 @@ func NewWriter(
 		batch:  batchBlocks,
 		limit:  batchBlocks,
 		wake:   make(chan struct{}, 1),
-	}
-	if syncer, ok := store.Database().Metadata().(metadata.CommitSyncer); ok {
-		w.commitSync = syncer.SyncCommits
+
+		deferDropLag:    DefaultDeferIndexLagBlocks,
+		deferRebuildLag: DefaultRebuildIndexLagBlocks,
 	}
 	return w
 }
@@ -210,10 +218,11 @@ func (w *Writer) WithSparseBatches() *Writer {
 	return w
 }
 
-// WithFacts makes the writer copy ledger facts alongside blocks. Without it
-// only block-derived rows are written.
-func (w *Writer) WithFacts(f FactsSource) *Writer {
-	w.facts = f
+// WithDeriver makes the writer derive the ledger facts itself: it crosses
+// each epoch boundary of the blocks it indexes with the epoch engine, over the
+// IndexerDB's own rows.
+func (w *Writer) WithDeriver(d *Deriver) *Writer {
+	w.derive = d
 	return w
 }
 
@@ -229,6 +238,14 @@ func (w *Writer) WithProgress(fn func(indexerdb.Tip, ochainsync.Tip)) *Writer {
 // with ErrNoRollbackAncestor, for alerting.
 func (w *Writer) WithRollbackAncestorLost(fn func()) *Writer {
 	w.ancestorLost = fn
+	return w
+}
+
+// WithFatal sets a function Run calls when it stops on an error that no retry
+// can clear, ErrChainNotFromGenesis, so the node can stop rather than serve
+// an IndexerDB that will never catch up.
+func (w *Writer) WithFatal(fn func(error)) *Writer {
+	w.fatal = fn
 	return w
 }
 
@@ -258,17 +275,6 @@ func (w *Writer) WithGenesisSeed(
 	return w
 }
 
-// WithDeferredIndexes sets how the replay to a Mithril anchor drops the
-// IndexerDB's deferred indexes before it starts and builds them once it has
-// reached the anchor. Both must be idempotent: a replay resumed after a stop
-// drops again, and a build resumed after a stop builds what is missing.
-func (w *Writer) WithDeferredIndexes(
-	drop, build func(ctx context.Context) error,
-) *Writer {
-	w.dropIndexes, w.buildIndexes = drop, build
-	return w
-}
-
 // Wake asks Run for another pass. Signals coalesce.
 func (w *Writer) Wake() {
 	select {
@@ -278,13 +284,21 @@ func (w *Writer) Wake() {
 }
 
 // Run catches up, then again after each Wake, until ctx ends. A pass that
-// fails is logged and retried with bounded backoff, or on the next wake.
+// fails is logged and retried with bounded backoff, or on the next wake,
+// except one that fails with ErrChainNotFromGenesis, which ends Run.
 func (w *Writer) Run(ctx context.Context) error {
 	var lastErr string
 	var consecutive int
 	delay := time.Second
 	for {
 		err := w.CatchUp(ctx)
+		if errors.Is(err, ErrChainNotFromGenesis) {
+			w.logger.Error("indexer cannot start", "error", err)
+			if w.fatal != nil {
+				w.fatal(err)
+			}
+			return err
+		}
 		switch {
 		case err == nil:
 			lastErr, consecutive = "", 0
@@ -325,6 +339,27 @@ func (w *Writer) Run(ctx context.Context) error {
 	}
 }
 
+// ErrChainNotFromGenesis is returned when the IndexerDB is empty and the first
+// block the ledger's database holds is not the chain's first block, as after a
+// Mithril restore that kept only recent block history. The IndexerDB derives
+// every fact by replaying blocks from genesis, so it cannot be built without
+// the earlier blocks.
+var ErrChainNotFromGenesis = errors.New(
+	"indexer: the block history does not start at genesis, so the IndexerDB " +
+		"cannot be derived; restore a snapshot with full block history",
+)
+
+// isNullHash reports a header's previous-hash field that names no block: the
+// decoder reads a null field as the all-zero hash.
+func isNullHash(h []byte) bool {
+	for _, c := range h {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // errForked reports that the chain changed under a batch.
 var errForked = errors.New("indexer: chain changed under batch")
 
@@ -348,106 +383,30 @@ func isTxnTooBig(err error) bool {
 func (w *Writer) CatchUp(ctx context.Context) error {
 	w.runMu.Lock()
 	defer w.runMu.Unlock()
-	if w.failed != nil {
-		return w.failed
-	}
+	defer w.dropAhead()
 	if err := w.adoptLegacyCheckpoint(ctx); err != nil {
 		return err
 	}
-	if err := w.bootstrap(ctx); err != nil {
-		if errors.Is(err, ErrAnchorMismatch) {
-			w.failed = err
-		}
-		return err
-	}
-	refreshAtTip := true
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		done, err := w.step(ctx, nil, refreshAtTip)
-		if errors.Is(err, errForked) {
-			refreshAtTip = true
-			continue
-		}
-		if errors.Is(err, errBatchShrunk) {
+		done, err := w.step(ctx)
+		if errors.Is(err, errForked) || errors.Is(err, errBatchShrunk) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
 		if done {
-			w.syncAndAck(ctx)
 			return nil
 		}
-		// The batch copied completed facts. A later reward commit wakes Run.
-		refreshAtTip = false
 	}
 }
 
-// DurableAckBatches is how many committed batches pass between durability
-// syncs while the writer is behind. A caught-up pass always syncs.
-const DurableAckBatches = 64
-
-// FactsAcker is an optional capability of a FactsSource whose ledger retains
-// what the writer has not copied. FactsCommitted notes a committed batch;
-// AckFacts releases the retention of every committed batch, and must be called
-// only once those commits are durable in the IndexerDB.
-type FactsAcker interface {
-	FactsCommitted()
-	AckFacts() error
-}
-
-// factsCommitted notes a committed batch and syncs once enough have passed.
-// The acknowledgement lets the ledger prune the records the batch copied, and
-// a commit the IndexerDB can still lose to a power failure would then be lost
-// for good, so it waits for syncAndAck.
-func (w *Writer) factsCommitted(ctx context.Context) {
-	a, ok := w.facts.(FactsAcker)
-	if !ok {
-		return
-	}
-	a.FactsCommitted()
-	w.unsynced++
-	every := w.syncEveryBatches
-	if every <= 0 {
-		every = DurableAckBatches
-	}
-	if w.unsynced >= every {
-		w.syncAndAck(ctx)
-	}
-}
-
-// syncAndAck makes the committed batches durable and acknowledges them. A
-// failure only leaves the acknowledgement pending: the ledger keeps what it
-// holds a little longer and the next sync retries.
-func (w *Writer) syncAndAck(ctx context.Context) {
-	a, ok := w.facts.(FactsAcker)
-	if !ok || ctx.Err() != nil {
-		return
-	}
-	if w.commitSync != nil {
-		if err := w.commitSync(ctx); err != nil {
-			if ctx.Err() == nil {
-				w.logger.Warn("make indexer commits durable", "error", err)
-			}
-			return
-		}
-	}
-	w.unsynced = 0
-	if err := a.AckFacts(); err != nil {
-		w.logger.Warn("acknowledge reward journal", "error", err)
-	}
-}
-
-// step indexes one batch. A non-nil ceiling is a replay to that block: the
-// ledger tip is read for reporting only, no block past the ceiling is indexed,
-// and a store with no tip is seeded with the chain's origin.
-func (w *Writer) step(
-	ctx context.Context,
-	ceiling *indexerdb.Tip,
-	refreshAtTip bool,
-) (bool, error) {
+// step indexes one batch and reports whether the IndexerDB is at the ledger's
+// tip.
+func (w *Writer) step(ctx context.Context) (bool, error) {
 	tip, err := w.store.Tip(nil)
 	if err != nil {
 		return false, fmt.Errorf("read indexer tip: %w", err)
@@ -464,40 +423,27 @@ func (w *Writer) step(
 			return false, errForked
 		}
 	}
-	ledgerTip, err := w.src.LedgerTip(ctx)
+	target, err := w.src.LedgerTip(ctx)
 	if err != nil {
 		return false, fmt.Errorf("read ledger tip: %w", err)
 	}
-	target := ledgerTip
-	if ceiling != nil {
-		target = ochainsync.Tip{
-			Point:       ocommon.NewPoint(ceiling.Slot, ceiling.Hash),
-			BlockNumber: ceiling.BlockNumber,
-		}
+	if err := w.manageDeferredIndexes(ctx, tip, target); err != nil {
+		return false, err
 	}
 	if !tip.IsZero() &&
 		(bytes.Equal(tip.Hash, target.Point.Hash) ||
 			tip.Slot > target.Point.Slot) {
-		if refresh, ok := w.facts.(FactsRefresher); ok && ceiling == nil &&
-			refreshAtTip &&
-			bytes.Equal(tip.Hash, target.Point.Hash) {
-			txn := w.store.Database().Transaction(ctx, true)
-			if err := txn.Do(func(txn *database.Txn) error {
-				return refresh.RefreshFacts(ctx, txn, tip.Slot)
-			}); err != nil {
-				return false, fmt.Errorf("refresh ledger facts at tip: %w", err)
-			}
-		}
-		w.report(tip, ledgerTip)
+		w.report(tip, target)
 		return true, nil
 	}
-	blocks, err := w.readBlocks(ctx, tip, target.Point.Slot)
+	blocks, batch, err := w.nextBatch(ctx, tip, target.Point.Slot)
 	if err != nil {
 		return false, fmt.Errorf("read canonical blocks: %w", err)
 	}
 	if len(blocks) == 0 {
 		return true, nil
 	}
+	defer batch.Close()
 	// A chain switch between reading the tip and the blocks shows as a gap
 	// in the links; rewind and read again rather than index across it.
 	prev := tip.Hash
@@ -513,69 +459,60 @@ func (w *Writer) step(
 		BlockNumber: last.Number,
 		Hash:        last.Hash,
 	}
-	segments, err := w.segments(ctx, tip, blocks)
-	if err != nil {
-		return false, err
+	// The chain always starts at genesis: a Mithril bootstrap is replayed
+	// from the first block, never from an imported ledger state. The chain's
+	// first block is a Byron block 0, or a later era's block with no previous
+	// header hash; an empty IndexerDB that starts at any other block would
+	// miss every fact the earlier blocks carry.
+	if tip.IsZero() && blocks[0].Number != 0 && !isNullHash(blocks[0].PrevHash) {
+		return false, fmt.Errorf(
+			"%w: first stored block is number %d at slot %d",
+			ErrChainNotFromGenesis, blocks[0].Number, blocks[0].Slot,
+		)
 	}
-	seed := false
-	if tip.IsZero() && w.genesis != nil && ceiling != nil {
-		// A replay starts at the chain's origin by construction, whatever
-		// state the ledger was later imported at.
-		seed = true
-	} else if tip.IsZero() && w.genesis != nil {
-		if gc, ok := w.src.(GenesisChain); ok {
-			if seed, err = gc.FromGenesis(ctx); err != nil {
-				return false, fmt.Errorf("read chain origin: %w", err)
-			}
-		}
+	if !bytes.Equal(last.Hash, target.Point.Hash) {
+		w.readAhead(ctx, newTip, target.Point.Slot)
 	}
+	seed := tip.IsZero() && w.genesis != nil
 	if d, ok := w.idx.(WithdrawalDebiter); ok {
-		d.DebitWithdrawals(ceiling == nil)
+		var fold WithdrawalCreditFolder
+		if w.derive != nil {
+			fold = w.derive.FoldWithdrawalCredits
+		}
+		d.DebitWithdrawals(fold)
 	}
-	txn := w.store.Database().Transaction(ctx, true)
-	err = txn.Do(func(txn *database.Txn) error {
+	write := func(txn *database.Txn) error {
 		if seed {
 			if err := w.genesis(ctx, txn); err != nil {
 				return fmt.Errorf("seed genesis state: %w", err)
 			}
-			if ceiling != nil {
-				if err := w.countSeeded(ctx, txn); err != nil {
-					return err
-				}
-			}
 		}
-		for _, seg := range segments {
-			if w.facts != nil {
-				if err := w.facts.CopyFacts(ctx, txn, seg.from, seg.through); err != nil {
-					return fmt.Errorf("copy ledger facts: %w", err)
-				}
+		if w.derive != nil {
+			if err := w.deriveAndIndex(ctx, txn, batch, blocks); err != nil {
+				return err
 			}
-			if len(seg.blocks) > 0 {
-				if err := w.idx.IndexBlocks(ctx, txn, seg.blocks); err != nil {
-					return err
-				}
-				if ceiling != nil {
-					if err := w.countReplayed(txn); err != nil {
-						return err
-					}
-				}
-			}
-			if w.facts != nil {
-				if err := w.facts.PatchFacts(ctx, txn, seg.from, seg.through); err != nil {
-					return fmt.Errorf("patch ledger facts: %w", err)
-				}
-			}
+		} else if err := w.indexBlocks(ctx, txn, batch, blocks); err != nil {
+			return err
 		}
 		if err := w.store.AddCheckpoint(newTip, txn); err != nil {
 			return err
 		}
 		return w.store.SetTip(newTip, txn)
+	}
+	txn := w.store.Database().Transaction(ctx, true)
+	err = withRegion(ctx, tracing.RegionIndexerBatch, func() error {
+		return txn.Do(write)
 	})
 	if err != nil {
+		// The batch read ahead follows a tip that was not committed.
+		w.dropAhead()
 		// Whatever step failed, the transaction rolled back every row the
 		// indexer wrote, so the state it carried between calls is stale.
 		if a, ok := w.idx.(IndexAborter); ok {
 			a.AbortIndexing()
+		}
+		if w.derive != nil {
+			w.derive.Reset()
 		}
 		// The same batch would fail the same way on every retry, so read
 		// fewer blocks. A single block that is too big cannot shrink.
@@ -602,14 +539,8 @@ func (w *Writer) step(
 		}
 		return false, fmt.Errorf("index blocks up to %d: %w", last.Number, err)
 	}
-	if w.limit < w.batch {
-		w.limit = min(2*w.limit, w.batch)
-	}
-	if w.reach < SparseBatchFactor {
-		w.reach = min(2*w.reach, SparseBatchFactor)
-	}
-	w.factsCommitted(ctx)
-	w.report(newTip, ledgerTip)
+	w.limit, w.reach = w.grownLimits()
+	w.report(newTip, target)
 	if w.afterBatch != nil {
 		w.afterBatch(newTip)
 	}
@@ -618,17 +549,129 @@ func (w *Writer) step(
 	return false, nil
 }
 
-// readBlocks reads the next batch. A sparse batch that fills its block limit
-// with fewer than w.sparseBytes of content keeps reading, limit blocks at a
-// time, until it has that much content or SparseBatchFactor times the limit.
-// The links are checked across the whole batch afterwards, so a chain switch
-// between reads shows as a gap.
+// grownLimits are the block limit and sparse reach after a batch commits:
+// both climb back toward their maximum.
+func (w *Writer) grownLimits() (limit, reach int) {
+	return min(2*w.limit, w.batch), min(2*w.reach, SparseBatchFactor)
+}
+
+// readAhead is the batch after the one being written, read and being
+// prepared while that one commits.
+type readAhead struct {
+	// after is the hash of the block the batch follows: the tip the current
+	// batch commits.
+	after  []byte
+	done   chan struct{}
+	blocks []models.Block
+	batch  PreparedBlocks
+	err    error
+}
+
+// readAhead starts reading and preparing the batch that follows after, the
+// tip the current batch commits. It reads with the limits that batch's commit
+// leaves, since it is used only once that commit succeeds. At most one batch
+// is read ahead, so the work in flight is the batch being written and the one
+// after it.
+func (w *Writer) readAhead(
+	ctx context.Context,
+	after indexerdb.Tip,
+	throughSlot uint64,
+) {
+	limit, reach := w.grownLimits()
+	a := &readAhead{after: after.Hash, done: make(chan struct{})}
+	w.ahead = a
+	go func() {
+		defer close(a.done)
+		a.err = withRegion(ctx, tracing.RegionIndexerReadBlocks, func() error {
+			var err error
+			a.blocks, err = w.readBlocks(ctx, after, throughSlot, limit, reach)
+			return err
+		})
+		if a.err == nil && len(a.blocks) > 0 {
+			a.batch = w.idx.Prepare(ctx, a.blocks)
+		}
+	}()
+}
+
+// nextBatch returns the batch that follows tip and its preparation: the batch
+// read ahead when it follows tip, or a fresh read. A batch read ahead that
+// failed is read again, since its read raced the commit it followed.
+func (w *Writer) nextBatch(
+	ctx context.Context,
+	tip indexerdb.Tip,
+	throughSlot uint64,
+) ([]models.Block, PreparedBlocks, error) {
+	if a := w.ahead; a != nil {
+		w.ahead = nil
+		<-a.done
+		if a.err == nil && len(a.blocks) > 0 && bytes.Equal(a.after, tip.Hash) {
+			current, err := w.aheadCurrent(ctx, a.blocks, throughSlot)
+			if err != nil {
+				a.close()
+				return nil, nil, err
+			}
+			if current {
+				return a.blocks, a.batch, nil
+			}
+		}
+		a.close()
+	}
+	var blocks []models.Block
+	err := withRegion(ctx, tracing.RegionIndexerReadBlocks, func() error {
+		var err error
+		blocks, err = w.readBlocks(ctx, tip, throughSlot, w.limit, w.reach)
+		return err
+	})
+	if err != nil || len(blocks) == 0 {
+		return nil, nil, err
+	}
+	return blocks, w.idx.Prepare(ctx, blocks), nil
+}
+
+// aheadCurrent reports whether a batch read ahead still belongs to the ledger's
+// chain through throughSlot. A ledger rollback after the read leaves a batch
+// that still links from the committed tip but reaches blocks the ledger
+// abandoned; the batch's links hold, so a canonical last block proves the
+// rest.
+func (w *Writer) aheadCurrent(
+	ctx context.Context,
+	blocks []models.Block,
+	throughSlot uint64,
+) (bool, error) {
+	last := blocks[len(blocks)-1]
+	if last.Slot > throughSlot {
+		return false, nil
+	}
+	return w.src.IsCanonical(ctx, last.Hash)
+}
+
+func (a *readAhead) close() {
+	if a.batch != nil {
+		a.batch.Close()
+	}
+}
+
+// dropAhead discards the batch read ahead, waiting for its read to end.
+func (w *Writer) dropAhead() {
+	if a := w.ahead; a != nil {
+		w.ahead = nil
+		<-a.done
+		a.close()
+	}
+}
+
+// readBlocks reads the batch after tip with a block limit and, for a sparse
+// batch, a reach. A sparse batch that fills its block limit with fewer than
+// w.sparseBytes of content keeps reading, limit blocks at a time, until it has
+// that much content or reach times the limit. The links are checked across
+// the whole batch afterwards, so a chain switch between reads shows as a gap.
 func (w *Writer) readBlocks(
 	ctx context.Context,
 	tip indexerdb.Tip,
 	throughSlot uint64,
+	limit, reach int,
 ) ([]models.Block, error) {
-	blocks, err := w.src.BlocksAfter(ctx, tip, throughSlot, w.limit)
+	blocks, err := w.src.BlocksAfter(ctx, tip, throughSlot, limit)
 	if err != nil || !w.sparse {
 		return blocks, err
 	}
@@ -636,13 +679,13 @@ func (w *Writer) readBlocks(
 	for _, b := range blocks {
 		size += len(b.Cbor)
 	}
-	maxBlocks := w.limit * w.reach
-	for len(blocks) > 0 && len(blocks)%w.limit == 0 &&
+	maxBlocks := limit * reach
+	for len(blocks) > 0 && len(blocks)%limit == 0 &&
 		len(blocks) < maxBlocks && size < w.sparseBytes {
 		last := blocks[len(blocks)-1]
 		more, err := w.src.BlocksAfter(ctx, indexerdb.Tip{
 			Slot: last.Slot, BlockNumber: last.Number, Hash: last.Hash,
-		}, throughSlot, w.limit)
+		}, throughSlot, limit)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
@@ -657,7 +700,7 @@ func (w *Writer) readBlocks(
 			size += len(b.Cbor)
 		}
 		blocks = append(blocks, more...)
-		if len(more) < w.limit {
+		if len(more) < limit {
 			break
 		}
 	}
@@ -668,55 +711,6 @@ func (w *Writer) report(tip indexerdb.Tip, ledgerTip ochainsync.Tip) {
 	if w.progress != nil {
 		w.progress(tip, ledgerTip)
 	}
-}
-
-// segment is a run of blocks inside one epoch, with the slot range of the
-// ledger facts that belong with it.
-type segment struct {
-	blocks        []models.Block
-	from, through uint64
-}
-
-// segments splits blocks at each epoch boundary the ledger crossed, so a
-// boundary's reward credits land between the blocks before and after it
-// rather than after the whole batch. Without facts the batch is one segment.
-func (w *Writer) segments(
-	ctx context.Context,
-	tip indexerdb.Tip,
-	blocks []models.Block,
-) ([]segment, error) {
-	from := uint64(0)
-	if !tip.IsZero() {
-		from = tip.Slot + 1
-	}
-	through := blocks[len(blocks)-1].Slot
-	if w.facts == nil {
-		return []segment{{blocks: blocks, from: from, through: through}}, nil
-	}
-	boundaries, err := w.facts.Boundaries(ctx, from, through)
-	if err != nil {
-		return nil, fmt.Errorf("read epoch boundaries: %w", err)
-	}
-	var out []segment
-	start, startSlot := 0, from
-	for _, b := range boundaries {
-		if b <= blocks[0].Slot {
-			continue
-		}
-		cut := start + sort.Search(len(blocks)-start, func(i int) bool {
-			return blocks[start+i].Slot >= b
-		})
-		if cut == start || cut >= len(blocks) {
-			continue
-		}
-		out = append(out, segment{
-			blocks: blocks[start:cut], from: startSlot, through: b - 1,
-		})
-		start, startSlot = cut, b
-	}
-	return append(out, segment{
-		blocks: blocks[start:], from: startSlot, through: through,
-	}), nil
 }
 
 // rollback moves the IndexerDB to a block on the canonical chain that its
@@ -821,28 +815,20 @@ func (w *Writer) moveBack(
 	ctx context.Context,
 	tip, ancestor indexerdb.Tip,
 ) error {
-	anchor, err := w.store.Anchor(nil)
-	if err != nil {
-		return fmt.Errorf("read Mithril anchor: %w", err)
-	}
-	if !anchor.IsZero() && ancestor.Slot < anchor.Slot {
-		return fmt.Errorf(
-			"%w: target slot %d, anchor slot %d",
-			ErrRollbackBelowAnchor, ancestor.Slot, anchor.Slot,
-		)
-	}
-	if f, ok := w.idx.(RollbackFloorSetter); ok {
-		f.SetRollbackFloor(anchor.Slot)
-	}
 	point := ocommon.Point{Slot: ancestor.Slot, Hash: ancestor.Hash}
 	txn := w.store.Database().Transaction(ctx, true)
-	err = txn.Do(func(txn *database.Txn) error {
+	err := txn.Do(func(txn *database.Txn) error {
+		if w.derive != nil {
+			if err := w.derive.BeforeRollback(ctx, txn, point.Slot); err != nil {
+				return err
+			}
+		}
 		if err := w.idx.RollbackTo(ctx, txn, point); err != nil {
 			return err
 		}
-		if w.facts != nil {
-			if err := w.facts.RollbackFacts(ctx, txn, point); err != nil {
-				return fmt.Errorf("roll back ledger facts: %w", err)
+		if w.derive != nil {
+			if err := w.derive.RollbackTo(ctx, txn, point.Slot); err != nil {
+				return fmt.Errorf("roll back derived facts: %w", err)
 			}
 		}
 		if err := w.store.DropCheckpointsAbove(ancestor.BlockNumber, txn); err != nil {
@@ -850,6 +836,9 @@ func (w *Writer) moveBack(
 		}
 		return w.store.SetTip(ancestor, txn)
 	})
+	if w.derive != nil {
+		w.derive.Reset()
+	}
 	if err != nil {
 		return fmt.Errorf(
 			"roll back indexer to slot %d: %w",
@@ -973,4 +962,66 @@ func (w *Writer) adoptLegacyCheckpoint(ctx context.Context) error {
 	return txn.Do(func(txn *database.Txn) error {
 		return w.store.SetTip(seeded, txn)
 	})
+}
+
+// withRegion runs fn inside a runtime/trace region and ends the region on the
+// way out even when fn panics. Txn.Do recovers a panic from its function, so a
+// region ended only on the normal path would stay open while the enclosing
+// batch region ends; the trace parser rejects that end as a misuse and drops
+// every region after it.
+func withRegion(ctx context.Context, name string, fn func() error) error {
+	defer rtrace.StartRegion(ctx, name).End()
+	return fn()
+}
+
+func (w *Writer) indexBlocks(
+	ctx context.Context,
+	txn *database.Txn,
+	batch PreparedBlocks,
+	blocks []models.Block,
+) error {
+	defer rtrace.StartRegion(ctx, tracing.RegionIndexerIndexBlocks).End()
+	return w.idx.IndexBlocks(ctx, txn, batch, blocks)
+}
+
+// deriveAndIndex indexes blocks, crossing every epoch boundary they contain
+// first: the boundary's facts are derived before the block that opens the new
+// epoch is indexed.
+func (w *Writer) deriveAndIndex(
+	ctx context.Context,
+	txn *database.Txn,
+	batch PreparedBlocks,
+	blocks []models.Block,
+) error {
+	if err := w.derive.BeginBatch(ctx, txn); err != nil {
+		return fmt.Errorf("compact reward credits: %w", err)
+	}
+	rest := blocks
+	for len(rest) > 0 {
+		n, err := w.derive.Split(txn, rest)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			if err := w.indexBlocks(ctx, txn, batch, rest[:n]); err != nil {
+				return err
+			}
+			w.derive.Indexed(rest[n-1])
+			// The reward update window is judged by the newest indexed block,
+			// so a segment that first passes the window before its epoch's
+			// boundary still computes a chunk ahead of it.
+			if err := w.derive.PrecomputeRewards(ctx, txn); err != nil {
+				return fmt.Errorf("precompute rewards: %w", err)
+			}
+			rest = rest[n:]
+			continue
+		}
+		err = withRegion(ctx, tracing.RegionIndexerCopyFacts, func() error {
+			return w.derive.Cross(ctx, txn, rest[0])
+		})
+		if err != nil {
+			return fmt.Errorf("derive ledger facts: %w", err)
+		}
+	}
+	return nil
 }

@@ -28,9 +28,6 @@ import (
 // pool, snapshot and pots rows are kept for good.
 const RewardInputEpochWindow = 3
 
-// rewardSnapshotMark is the only snapshot type reward calculation reads.
-const rewardSnapshotMark = "mark"
-
 // RewardInputKind is what a RewardInputChange does.
 type RewardInputKind uint8
 
@@ -51,6 +48,15 @@ const (
 	// RewardInputPending replaces the snapshots whose stake rows are still
 	// being written with Pending.
 	RewardInputPending
+	// RewardInputLikelihood sets the non-myopic likelihood state of an epoch
+	// and replaces its pool likelihoods.
+	RewardInputLikelihood
+	// RewardInputStakeDelta sets the stake set of Epoch to that of BaseEpoch
+	// with the Candidates' rows replaced by Stakes and the spans of
+	// ExcludedPools closed.
+	RewardInputStakeDelta
+	// RewardInputCapture changes the stake capture record.
+	RewardInputCapture
 )
 
 // RewardInputChange is one change to the reward snapshot inputs the live
@@ -58,14 +64,53 @@ const (
 // metadata store rolls it back by: the later of its captured and boundary
 // slots.
 type RewardInputChange struct {
-	Kind       RewardInputKind
-	Epoch      uint64
-	Pots       *models.RewardAdaPots
-	Snapshot   *models.RewardSnapshot
-	Pools      []*models.RewardPoolInput
-	Stakes     []*models.RewardStakeInput
+	Kind     RewardInputKind
+	Epoch    uint64
+	Pots     *models.RewardAdaPots
+	Snapshot *models.RewardSnapshot
+	Pools    []*models.RewardPoolInput
+	Stakes   []*models.RewardStakeInput
+	// Complete marks Stakes as the whole stake set of Epoch, which the set
+	// may keep as the change from the epoch before. The rows read back are
+	// those a change without it stores.
+	Complete   bool
 	PruneBelow uint64
 	Pending    []RewardStakeInputsPendingEntry
+	// Likelihood and LikelihoodPools are a RewardInputLikelihood change's
+	// state and the pools it ranks, journaled at the state's boundary slot.
+	Likelihood      *models.RewardLikelihoodState
+	LikelihoodPools []*models.RewardPoolLikelihood
+	// BaseEpoch, Candidates, ExcludedPools, CapturedSlot and BoundarySlot
+	// describe a RewardInputStakeDelta.
+	BaseEpoch     uint64
+	Candidates    []models.StakeCredentialRef
+	ExcludedPools [][]byte
+	CapturedSlot  uint64
+	BoundarySlot  uint64
+	// Capture is a RewardInputCapture's change.
+	Capture *StakeCaptureChange
+}
+
+// StakeCaptureChange is a change to the stake capture record. A begin
+// consumes the dirty credentials the capture read and leaves the record
+// invalid; a finish marks the stored set of Epoch complete.
+type StakeCaptureChange struct {
+	Begin bool
+	// BaseEpoch and HasBase, for a begin, name the stored set the capture
+	// is measured against.
+	BaseEpoch uint64
+	HasBase   bool
+	// BaseOwners, for a begin, are the owners of that stored set.
+	BaseOwners []models.StakeCredentialRef
+	// ExpiryEpoch, for a begin, is the CIP-0163 gate epoch the capture
+	// reads under.
+	ExpiryEpoch uint64
+	// Valid, Owners and Sticky, for a finish, are whether the stored set may
+	// be the next base, the credentials whose stored input carries the owner
+	// flag, and the credentials to keep in the dirty set.
+	Valid  bool
+	Owners []models.StakeCredentialRef
+	Sticky []models.StakeCredentialRef
 }
 
 // RewardInputSlot is the slot a rollback to that slot or later keeps the
@@ -109,6 +154,17 @@ type RewardInputsReader interface {
 	RewardStakePending(
 		asOf *uint64,
 	) ([]RewardStakeInputsPendingEntry, error)
+	// RewardLikelihoodStates returns every likelihood state, oldest epoch
+	// first.
+	RewardLikelihoodStates(
+		asOf *uint64,
+	) ([]*models.RewardLikelihoodState, error)
+	// RewardPoolLikelihoodRows returns the pool likelihoods of epoch's
+	// state, ordered by pool.
+	RewardPoolLikelihoodRows(
+		epoch uint64,
+		asOf *uint64,
+	) ([]*models.RewardPoolLikelihood, error)
 }
 
 // rewardInputsReader returns the set's reader when it keeps reward inputs
@@ -125,7 +181,7 @@ func (ls *LedgerState) rewardInputsReader(txn ledgerdb.Txn) RewardInputsReader {
 }
 
 // rewardInputsServing returns the reader when reward input reads are
-// answered from the set, nil when they stay on the metadata store.
+// answered from the set, nil when the set does not serve them.
 func (ls *LedgerState) rewardInputsServing(
 	txn ledgerdb.Txn,
 ) RewardInputsReader {
@@ -190,7 +246,15 @@ func dropRewardInputsAfter(
 			) > slot {
 				continue
 			}
-		case RewardInputReplace, RewardInputPrune:
+		case RewardInputReplace, RewardInputPrune, RewardInputCapture:
+		case RewardInputStakeDelta:
+			if RewardInputSlot(c.CapturedSlot, c.BoundarySlot) > slot {
+				continue
+			}
+		case RewardInputLikelihood:
+			if c.Likelihood.BoundarySlot > slot {
+				continue
+			}
 		case RewardInputPending:
 			c.Pending = slices.DeleteFunc(
 				slices.Clone(c.Pending),
@@ -215,6 +279,7 @@ func dropRewardInputsAfter(
 					kept = append(kept, s)
 				}
 			}
+			c.Complete = c.Complete && len(kept) == len(c.Stakes)
 			c.Stakes = kept
 		}
 		out = append(out, c)
@@ -343,43 +408,6 @@ func inPoolRange(pool, lo, hi []byte) bool {
 		(hi == nil || bytes.Compare(pool, hi) <= 0)
 }
 
-// stakeSlotBounder is a reader that reports the slots an epoch's first and
-// last stake rows were captured at without reading the epoch.
-type stakeSlotBounder interface {
-	RewardStakeSlotBounds(epoch uint64) (first, last uint64, found bool, err error)
-}
-
-// stakesCapturedOutside reports whether the epoch's stake rows were all
-// captured outside from through through, without reading them. Every stake row
-// of an epoch comes from one distribution and carries one captured slot, so an
-// epoch whose first and last rows share a slot outside the range holds no row
-// in it; an epoch whose first and last rows differ is not decided here. It is
-// false when the reader cannot tell, or when staged changes or a rollback
-// ceiling make the committed rows differ from what the view serves.
-func (v rewardInputsView) stakesCapturedOutside(
-	epoch, from, through uint64,
-) (bool, error) {
-	b, ok := v.r.(stakeSlotBounder)
-	if !ok || v.at != nil {
-		return false, nil
-	}
-	for _, c := range v.st.changes {
-		if (c.Epoch == epoch &&
-			(c.Kind == RewardInputStakes || c.Kind == RewardInputReplace)) ||
-			(c.Kind == RewardInputPrune && epoch < c.PruneBelow) {
-			return false, nil
-		}
-	}
-	first, last, found, err := b.RewardStakeSlotBounds(epoch)
-	if err != nil {
-		return false, err
-	}
-	if !found {
-		return true, nil
-	}
-	return first == last && (first < from || first > through), nil
-}
-
 func (v rewardInputsView) stakes(
 	epoch uint64,
 	lo, hi []byte,
@@ -391,7 +419,8 @@ func (v rewardInputsView) stakes(
 	touched := false
 	for _, c := range v.st.changes {
 		touched = touched || (c.Epoch == epoch &&
-			(c.Kind == RewardInputStakes || c.Kind == RewardInputReplace)) ||
+			(c.Kind == RewardInputStakes || c.Kind == RewardInputReplace ||
+				c.Kind == RewardInputStakeDelta)) ||
 			(c.Kind == RewardInputPrune && epoch < c.PruneBelow)
 	}
 	if !touched {
@@ -414,6 +443,37 @@ func (v rewardInputsView) stakes(
 			for _, s := range c.Stakes {
 				if s.Epoch == epoch && inPoolRange(s.PoolKeyHash, lo, hi) {
 					byKey[key(s)] = s
+				}
+			}
+		case c.Kind == RewardInputStakeDelta && c.Epoch == epoch:
+			base, err := v.stakes(c.BaseEpoch, lo, hi)
+			if err != nil {
+				return nil, err
+			}
+			clear(byKey)
+			gone := make(map[string]struct{}, len(c.Candidates))
+			for _, ref := range c.Candidates {
+				gone[string([]byte{ref.Tag})+string(ref.Key)] = struct{}{}
+			}
+			excluded := make(map[string]struct{}, len(c.ExcludedPools))
+			for _, pool := range c.ExcludedPools {
+				excluded[string(pool)] = struct{}{}
+			}
+			for _, s := range base {
+				_, dropped := gone[string([]byte{s.CredentialTag})+string(s.StakingKey)]
+				_, out := excluded[string(s.PoolKeyHash)]
+				if dropped || out {
+					continue
+				}
+				s.Epoch = epoch
+				s.CapturedSlot, s.BoundarySlot = c.CapturedSlot, c.BoundarySlot
+				byKey[key(s)] = s
+			}
+			for _, s := range c.Stakes {
+				if inPoolRange(s.PoolKeyHash, lo, hi) {
+					cp := *s
+					cp.Epoch = epoch
+					byKey[key(&cp)] = &cp
 				}
 			}
 		}

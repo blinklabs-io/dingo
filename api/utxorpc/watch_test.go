@@ -17,6 +17,7 @@ package utxorpc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"sync/atomic"
@@ -170,8 +171,11 @@ func requireFixtureWatchTxAppliedCount(t *testing.T, block models.Block) int {
 	decoded, err := gledger.NewBlockFromCbor(block.Type, block.Cbor)
 	require.NoError(t, err)
 	applied, _, err := watchTxBuildForwardMessagesForTransactions(
-		decoded.Transactions(), block.Slot, block.Number, block.Hash,
+		wireV1Alpha,
+		decoded.Transactions(), block.Slot, block.Number, block.Type,
+		block.Hash, block.Cbor,
 		func(gledger.Transaction) bool { return true },
+		fixedBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, applied)
@@ -194,6 +198,99 @@ func requireWatchTxUndos(
 		_, ok := stream.Msg().Action.(*watch.WatchTxResponse_Undo)
 		require.True(t, ok, "expected Undo, got %T", stream.Msg().Action)
 	}
+}
+
+// fixedBlockTimestamp stands in for pointTimestamp where the containing
+// block's timestamp is not under test.
+func fixedBlockTimestamp(uint64, []byte) (uint64, error) {
+	return 1, nil
+}
+
+// requireWatchTxContainingBlock asserts that got identifies want: its native
+// bytes, a parsed header and the block's ms timestamp, without a parsed body.
+func requireWatchTxContainingBlock(
+	t *testing.T,
+	got *watch.AnyChainBlock,
+	want models.Block,
+) {
+	t.Helper()
+	require.NotNil(t, got, "transaction carries no containing block")
+	require.NotEmpty(t, want.Cbor)
+	requireNativeBlockEnvelope(t, want, got.GetNativeBytes())
+	header := got.GetCardano().GetHeader()
+	require.NotNil(t, header, "containing block has no header")
+	require.Equal(t, want.Slot, header.GetSlot())
+	require.Equal(t, want.Hash, header.GetHash())
+	require.Equal(t, want.Number, header.GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, want.Slot),
+		got.GetCardano().GetTimestamp(),
+		"containing block timestamp",
+	)
+	require.Nil(t, got.GetCardano().GetBody())
+}
+
+func requireWatchTxUndosFromBlock(
+	t *testing.T,
+	stream *connect.ServerStreamForClient[watch.WatchTxResponse],
+	count int,
+	want models.Block,
+) {
+	t.Helper()
+	for range count {
+		require.True(
+			t,
+			stream.Receive(),
+			"WatchTx stream ended: %v",
+			stream.Err(),
+		)
+		undo := stream.Msg().GetUndo()
+		require.NotNil(t, undo, "expected Undo, got %T", stream.Msg().Action)
+		requireWatchTxContainingBlock(t, undo.GetBlock(), want)
+	}
+}
+
+// An Apply carries the block that confirmed the transaction, and the Undo
+// that a rollback replays from the stream's retained history carries the
+// same block.
+func TestConnect_WatchTx_ApplyAndUndoCarryContainingBlock(t *testing.T) {
+	t.Parallel()
+	env := newBetaTestEnv(t)
+	ctx := betaCtx(t)
+	stored, err := env.h.LS.BlockByHash(ctx, env.blocks[1].Hash)
+	require.NoError(t, err)
+	require.Equal(t, env.blocks[1].Cbor, stored.Cbor)
+
+	cli := watchconnect.NewWatchServiceClient(
+		env.h.Client, env.url, connect.WithGRPC(),
+	)
+	stream, err := cli.WatchTx(
+		ctx,
+		connect.NewRequest(&watch.WatchTxRequest{
+			Intersect: []*watch.BlockRef{{
+				Slot:   env.blocks[0].Slot,
+				Hash:   env.blocks[0].Hash,
+				Height: env.blocks[0].Number,
+			}},
+		}),
+	)
+	require.NoError(t, err)
+	require.True(t, stream.Receive(), "WatchTx stream ended: %v", stream.Err())
+	apply := stream.Msg().GetApply()
+	require.NotNil(t, apply, "expected Apply, got %T", stream.Msg().Action)
+	require.Equal(
+		t,
+		env.richTx.Hash().Bytes(),
+		apply.GetCardano().GetHash(),
+	)
+	requireWatchTxContainingBlock(t, apply.GetBlock(), stored)
+
+	require.NoError(t, env.h.LS.Chain().Rollback(ctx, ocommon.NewPoint(
+		env.blocks[0].Slot,
+		env.blocks[0].Hash,
+	)))
+	requireWatchTxUndosFromBlock(t, stream, 1, stored)
 }
 
 func TestConnect_WatchTx_SequentialDeepRollbacksRetainCursor(t *testing.T) {
@@ -244,7 +341,10 @@ func TestConnect_WatchTx_SequentialDeepRollbacksRetainCursor(t *testing.T) {
 			blocks[start-2].Hash,
 		)),
 	)
-	requireWatchTxUndos(t, stream, undoCount)
+	// These undos are rebuilt from persisted blocks, not retained history.
+	requireWatchTxUndosFromBlock(
+		t, stream, undoCount, persistedWithTxPayload(blocks[start-1]),
+	)
 
 	require.NoError(
 		t,
@@ -262,7 +362,9 @@ func TestConnect_WatchTx_SequentialDeepRollbacksRetainCursor(t *testing.T) {
 		t,
 		h.LS.Chain().AddBlock(context.Background(), readded, nil),
 	)
-	requireWatchTxUndos(t, stream, undoCount)
+	requireWatchTxUndosFromBlock(
+		t, stream, undoCount, persistedWithTxPayload(blocks[start-2]),
+	)
 	requireWatchTxIdle(t, stream)
 }
 
@@ -354,11 +456,15 @@ func TestWatchTxBuildMessages_IdleOnEmptyBlock(t *testing.T) {
 
 	wantHash := append([]byte(nil), blk.Hash().Bytes()...)
 	appliedTxs, out, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
+		uint(blk.Type()),
 		blk.Hash().Bytes(),
+		nil,
 		func(ledger.Transaction) bool { return true },
+		fixedBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Empty(t, appliedTxs)
@@ -382,11 +488,15 @@ func TestWatchTxBuildMessages_IdleWhenNoPredicateMatch(t *testing.T) {
 
 	metaHash := append([]byte(nil), blk.Hash().Bytes()...)
 	appliedTxs, out, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
+		uint(blk.Type()),
 		metaHash,
+		nil,
 		func(ledger.Transaction) bool { return false },
+		fixedBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Empty(t, appliedTxs)
@@ -408,11 +518,15 @@ func TestWatchTxBuildMessages_ApplyWhenMatching(t *testing.T) {
 	require.NoError(t, err)
 
 	appliedTxs, out, err := watchTxBuildForwardMessagesForTransactions(
+		wireV1Alpha,
 		blk.Transactions(),
 		blk.SlotNumber(),
 		blk.BlockNumber(),
+		uint(blk.Type()),
 		blk.Hash().Bytes(),
+		nil,
 		func(ledger.Transaction) bool { return true },
+		fixedBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, appliedTxs, len(blk.Transactions()))
@@ -421,6 +535,51 @@ func TestWatchTxBuildMessages_ApplyWhenMatching(t *testing.T) {
 		_, ok := resp.Action.(*watch.WatchTxResponse_Apply)
 		require.True(t, ok, "expected Apply for each transaction")
 	}
+}
+
+// The containing block's timestamp is a plain uint64 whose zero asserts the
+// Unix epoch, so a failed slot conversion fails the build instead of sending
+// 0, and a block with no accepted transaction never converts its slot.
+func TestWatchTxBuildMessages_TimestampErrorFailsBuild(t *testing.T) {
+	t.Parallel()
+	blocks, err := testfixtures.GenerateConwayChainWithTransactions(1)
+	require.NoError(t, err)
+	require.Len(t, blocks, 1)
+	block := blocks[0]
+	blk, err := ledger.NewBlockFromCbor(uint(block.Type()), block.Cbor())
+	require.NoError(t, err)
+	require.NotEmpty(t, blk.Transactions())
+
+	errSlotTime := errors.New("slot time unavailable")
+	calls := 0
+	failing := func(uint64, []byte) (uint64, error) {
+		calls++
+		return 0, errSlotTime
+	}
+	build := func(send bool) ([]*watch.WatchTxResponse, error) {
+		_, out, err := watchTxBuildForwardMessagesForTransactions(
+			wireV1Alpha,
+			blk.Transactions(),
+			blk.SlotNumber(),
+			blk.BlockNumber(),
+			uint(blk.Type()),
+			blk.Hash().Bytes(),
+			nil,
+			func(ledger.Transaction) bool { return send },
+			failing,
+		)
+		return out, err
+	}
+
+	out, err := build(false)
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.Zero(t, calls)
+
+	out, err = build(true)
+	require.ErrorIs(t, err, errSlotTime)
+	require.Nil(t, out)
+	require.Equal(t, 1, calls)
 }
 
 func TestWatchTxBuildRollbackMessages_StopsAtRollbackPoint(t *testing.T) {
@@ -496,6 +655,10 @@ type securityParamProbe struct {
 }
 
 func (p *securityParamProbe) SecurityParam() int { return p.k }
+
+func (p *securityParamProbe) SlotToTime(uint64) (time.Time, error) {
+	return time.Unix(1, 0), nil
+}
 
 func (p *securityParamProbe) BlockTransactions(
 	_ context.Context,
@@ -654,11 +817,15 @@ func TestWatchTxBuildMessages_SkipsConversionWhenPredicateRejects(
 	build := func(send bool) func() {
 		return func() {
 			_, _, err := watchTxBuildForwardMessagesForTransactions(
+				wireV1Alpha,
 				txs,
 				blk.SlotNumber(),
 				blk.BlockNumber(),
+				uint(blk.Type()),
 				blk.Hash().Bytes(),
+				nil,
 				func(ledger.Transaction) bool { return send },
+				fixedBlockTimestamp,
 			)
 			require.NoError(t, err)
 		}

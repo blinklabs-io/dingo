@@ -276,15 +276,15 @@ func (f *leiosCertApplyFixture) requireEndorserEffects(want bool) {
 	t := f.t
 	t.Helper()
 	txHash := f.ebTx.Hash().Bytes()
-	utxo, err := f.db.Metadata().GetUtxo(txHash, 0, nil)
+	_, live, err := f.ls.config.UtxoSet.(UtxoSetReader).Get(txHash, 0)
 	require.NoError(t, err)
-	txs, err := f.db.GetTransactionsByHashes(
+	txs, err := f.ls.ledgerDB().GetTransactionsByHashes(
 		context.Background(),
 		[][]byte{txHash},
 		nil,
 	)
 	require.NoError(t, err)
-	account, accountErr := f.db.GetAccountByCredential(
+	account, accountErr := f.ls.ledgerDB().GetAccountByCredential(
 		context.Background(),
 		0,
 		f.stakeKey,
@@ -292,13 +292,13 @@ func (f *leiosCertApplyFixture) requireEndorserEffects(want bool) {
 		nil,
 	)
 	if !want {
-		require.Nil(t, utxo, "endorser transaction output reached the UTxO set")
+		require.False(t, live, "endorser transaction output reached the UTxO set")
 		require.Empty(t, txs, "endorser transaction was recorded")
 		require.NoError(t, accountErr)
 		require.Equal(t, leiosCertApplyInitialReward, uint64(account.Reward))
 		return
 	}
-	require.NotNil(t, utxo, "certified endorser output is missing")
+	require.True(t, live, "certified endorser output is missing")
 	require.Len(t, txs, 1, "certified endorser transaction is not recorded")
 	require.NoError(t, accountErr, "certified direct-deposit account is missing")
 	require.NotNil(t, account)
@@ -454,7 +454,7 @@ func TestLeiosCertifiedClosureAppliesStateBeforeValidatingNextTransaction(
 		[]gledger.Block{certifier},
 	))
 	require.NoError(t, f.process(certifier, offsets, envParent))
-	account, err := f.db.GetAccountByCredential(
+	account, err := seedDB(t, f.db).GetAccountByCredential(
 		t.Context(),
 		0,
 		pathStakeKey(pathSignerKey),
@@ -655,7 +655,7 @@ func TestLeiosCertifiedClosureRejectsInvalidDirectDeposit(t *testing.T) {
 		funds: leiosCertApplyDeposit,
 	}})
 	requireRejectedEndorserClosure(t, f)
-	_, err := f.db.GetAccountByCredential(
+	_, err := seedDB(t, f.db).GetAccountByCredential(
 		context.Background(),
 		0,
 		pathStakeKey(0x43),
@@ -671,6 +671,7 @@ func TestLeiosCertifiedClosureRejectsInvalidCachedVerdict(t *testing.T) {
 	f.ls.config.EndorserBlockValidation = func(
 		[]byte,
 		uint64,
+		[]byte,
 	) EndorserBlockValidationStatus {
 		return EndorserBlockValidationInvalid
 	}
@@ -688,6 +689,7 @@ func TestLeiosCertifiedClosureWaitsForPendingCachedVerdict(t *testing.T) {
 	f.ls.config.EndorserBlockValidation = func(
 		[]byte,
 		uint64,
+		[]byte,
 	) EndorserBlockValidationStatus {
 		return EndorserBlockValidationPending
 	}
@@ -927,7 +929,7 @@ func TestLeiosRollbackSkipsUndoForEndorserTransactionRecordedElsewhere(
 		[]gledger.Block{certifier},
 	))
 	require.NoError(t, f.process(certifier, offsets, envParent))
-	recorded, err := f.db.GetTransactionsByHashes(
+	recorded, err := f.ls.ledgerDB().GetTransactionsByHashes(
 		t.Context(),
 		[][]byte{f.ebTx.Hash().Bytes()},
 		nil,
@@ -1338,4 +1340,22 @@ func TestLeiosRejectedRankingBlockLeavesOnlyVolatileContent(t *testing.T) {
 			require.False(t, pinned)
 		})
 	}
+}
+
+func TestLeiosCertifiedClosureQueriesVerdictForAnnouncingParent(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixture(t)
+	var gotBasis []byte
+	f.ls.config.EndorserBlockValidation = func(
+		_ []byte,
+		_ uint64,
+		basis []byte,
+	) EndorserBlockValidationStatus {
+		gotBasis = append([]byte(nil), basis...)
+		return EndorserBlockValidationInvalid
+	}
+	parent := f.announce()
+	certifier, offsets, envParent := f.certifyingChild(parent)
+	_ = f.process(certifier, offsets, envParent)
+	require.Equal(t, certifier.PrevHash().Bytes(), gotBasis)
 }

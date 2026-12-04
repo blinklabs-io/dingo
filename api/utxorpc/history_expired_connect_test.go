@@ -213,8 +213,8 @@ func TestConnect_FetchBlock_NamesOldestRetainedSlot(t *testing.T) {
 	h, blocks := newPrunedHistoryHarness(t, 2)
 	pruneHarnessBlock(t, h, blocks[0].Slot, blocks[0].Hash)
 	pruneHarnessBlock(t, h, blocks[1].Slot, blocks[1].Hash)
-	require.NoError(t, h.DB.SetSyncState(
-		database.HistoryExpiryCursorSyncKey,
+	require.NoError(t, h.DB.SetChainState(
+		database.HistoryExpiryCursorKey,
 		strconv.FormatUint(blocks[2].Slot, 10),
 		nil,
 	))
@@ -257,14 +257,14 @@ func TestConnect_FetchBlock_BoundNotScannedPerRequest(t *testing.T) {
 	h, blocks := newPrunedHistoryHarness(t, 2)
 	pruneHarnessBlock(t, h, blocks[0].Slot, blocks[0].Hash)
 	pruneHarnessBlock(t, h, blocks[1].Slot, blocks[1].Hash)
-	require.NoError(t, h.DB.SetSyncState(
-		database.HistoryExpiryCursorSyncKey,
+	require.NoError(t, h.DB.SetChainState(
+		database.HistoryExpiryCursorKey,
 		strconv.FormatUint(blocks[2].Slot, 10),
 		nil,
 	))
 	require.NoError(t, h.DB.RefreshOldestRetainedSlot(t.Context()))
-	require.NoError(t, h.DB.SetSyncState(
-		database.HistoryExpiryCursorSyncKey,
+	require.NoError(t, h.DB.SetChainState(
+		database.HistoryExpiryCursorKey,
 		"not a slot",
 		nil,
 	))
@@ -289,4 +289,65 @@ func TestConnect_FetchBlock_BoundNotScannedPerRequest(t *testing.T) {
 			fmt.Sprintf("oldest retained slot=%d", blocks[3].Slot),
 		)
 	}
+}
+
+// The opening reset names the intersect from its retained metadata, so an
+// intersect whose body has expired still opens the stream when the blocks
+// after it are retained.
+func TestConnect_FollowTip_PrunedIntersectOpensFromMetadata(t *testing.T) {
+	t.Parallel()
+	h, blocks := newPrunedHistoryHarness(t, 2)
+	cli := syncconnect.NewSyncServiceClient(
+		h.Client,
+		h.Server.URL,
+		connect.WithGRPC(),
+	)
+	stream, err := cli.FollowTip(
+		expiredHistoryContext(t),
+		connect.NewRequest(&sync.FollowTipRequest{
+			Intersect: []*sync.BlockRef{
+				{Slot: blocks[2].Slot, Hash: blocks[2].Hash},
+			},
+		}),
+	)
+	require.NoError(t, err)
+	require.True(t, stream.Receive(), "opening reset: %v", stream.Err())
+	reset := stream.Msg().GetReset_()
+	require.NotNil(t, reset, "first message is not a reset")
+	require.Equal(t, blocks[2].Slot, reset.GetSlot())
+	require.Equal(t, blocks[2].Hash, reset.GetHash())
+	require.Equal(t, blocks[2].Number, reset.GetHeight())
+
+	require.True(t, stream.Receive(), "apply: %v", stream.Err())
+	apply := stream.Msg().GetApply().GetCardano().GetHeader()
+	require.NotNil(t, apply)
+	require.Equal(t, blocks[3].Number, apply.GetHeight())
+}
+
+// The replay-distance check reads the intersect's height from retained
+// metadata, so a WatchTx intersect whose body has expired is admitted when
+// the blocks after it are retained.
+func TestConnect_WatchTx_PrunedIntersectPassesReplayDistance(t *testing.T) {
+	t.Parallel()
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks: expiredHistoryHarnessBlocks,
+		tune:      func(cfg *UtxorpcConfig) { cfg.MaxReplayBlocks = 100 },
+	})
+	blocks := loadTestChainBlocks(t, expiredHistoryHarnessBlocks)
+	pruneHarnessBlock(t, h, blocks[2].Slot, blocks[2].Hash)
+	cli := watchconnect.NewWatchServiceClient(
+		h.Client,
+		h.Server.URL,
+		connect.WithGRPC(),
+	)
+	stream, err := cli.WatchTx(
+		expiredHistoryContext(t),
+		connect.NewRequest(&watch.WatchTxRequest{
+			Intersect: []*watch.BlockRef{
+				{Slot: blocks[2].Slot, Hash: blocks[2].Hash},
+			},
+		}),
+	)
+	require.NoError(t, err)
+	require.True(t, stream.Receive(), "first event: %v", stream.Err())
 }

@@ -105,7 +105,6 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		PromRegistry:       n.config.promRegistry,
 		ValidateHistorical: n.config.validateHistorical,
 		EnableDijkstra:     n.config.experimentalDijkstraEnabled(),
-		WarmGenesisStake:   n.config.leiosRuntimeEnabled(),
 		LeiosStorage:       n.config.leiosRuntimeEnabled(),
 		StartInDijkstra:    n.config.startEra.IsDijkstra(),
 		// Parallel block-decode pipeline for the chainsync replay loop
@@ -120,9 +119,6 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		// Verify validated blocks' witness signatures ahead of the apply
 		// loop. Not consensus-affecting; on by default.
 		LedgerValidateAheadEnabled: n.config.ledgerValidateAheadEnabled,
-		// Core-mode batched metadata writes for blocks that are not
-		// validated. Not consensus-affecting; off by default.
-		ApplyRowBatchingEnabled: n.config.ledgerApplyRowBatchingEnabled,
 		// Start blockfetch at one range of queued headers while far from
 		// the peer tip. Not consensus-affecting; off by default.
 		BlockfetchLowWatermarkEnabled: n.config.blockfetchLowWatermarkEnabled,
@@ -156,12 +152,13 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		EndorserBlockValidation: func(
 			ebHash []byte,
 			ebSlot uint64,
+			basis []byte,
 		) ledger.EndorserBlockValidationStatus {
 			o := n.ouroboros()
 			if o == nil {
 				return ledger.EndorserBlockValidationUnknown
 			}
-			return o.EndorserBlockValidation(ebHash, ebSlot)
+			return o.EndorserBlockValidation(ebHash, ebSlot, basis)
 		},
 		// Actively fetches a referenced endorser block by point and caches
 		// it. Used during historical catch-up: the prototype relay serves
@@ -196,6 +193,20 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 				return errOuroborosNotStarted
 			}
 			return o.ValidateLeiosEndorserBlockForHeader(
+				ctx,
+				header,
+				ledger.LeiosEndorserBlockBasisHash(header),
+			)
+		},
+		ValidateAvailableLeiosAnnouncement: func(
+			ctx context.Context,
+			header lcommon.BlockHeader,
+		) error {
+			o := n.ouroboros()
+			if o == nil {
+				return errOuroborosNotStarted
+			}
+			return o.ValidateAvailableLeiosEndorserBlockForHeader(
 				ctx,
 				header,
 				ledger.LeiosEndorserBlockBasisHash(header),
@@ -278,6 +289,9 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			start ocommon.Point,
 			end ocommon.Point,
 		) (uint64, error) {
+			if override := n.blockfetchRangeOverride.Load(); override != nil {
+				return (*override)(connId, start, end)
+			}
 			o := n.ouroboros()
 			if o == nil {
 				return 0, errOuroborosNotStarted

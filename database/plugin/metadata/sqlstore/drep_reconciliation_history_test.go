@@ -16,7 +16,6 @@ package sqlstore
 
 import (
 	"bytes"
-	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -156,7 +155,7 @@ func TestReverseReconciliationSkipsLegacyMissingStakeCredentials(t *testing.T) {
 	}
 }
 
-func TestImportedDRepProtectionDoesNotChangeNativeHardforkCleanup(
+func TestClearDanglingDRepDelegationsClearsAccountTargetKeepingReward(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -166,11 +165,6 @@ func TestImportedDRepProtectionDoesNotChangeNativeHardforkCleanup(
 	require.NoError(t, store.ImportAccount(&models.Account{
 		StakingKey: stake, Drep: target, AddedSlot: 100, Reward: 700, Active: true,
 	}, nil))
-	require.ErrorContains(
-		t,
-		store.ReconcileImportedDRepDelegations(100, nil),
-		"snapshot anchor contains",
-	)
 	db, ctx, err := store.dbFromTxn(nil)
 	require.NoError(t, err)
 	var actual []byte
@@ -191,32 +185,4 @@ func TestImportedDRepProtectionDoesNotChangeNativeHardforkCleanup(
 	)
 	require.Empty(t, actual)
 	require.Equal(t, uint64(700), reward)
-}
-
-func TestImportedDRepProtectionMatchesExactAnchor(t *testing.T) {
-	t.Parallel()
-	for _, baselineSlot := range []uint64{99, 101} {
-		t.Run(fmt.Sprint(baselineSlot), func(t *testing.T) {
-			t.Parallel()
-			store := newMigratedSQLiteStore(t)
-			stake := bytes.Repeat([]byte{0xe5}, 28)
-			target := bytes.Repeat([]byte{0xe6}, 28)
-			require.NoError(t, store.ImportAccount(&models.Account{
-				StakingKey: stake, Drep: target, AddedSlot: baselineSlot, Reward: 700, Active: true,
-			}, nil))
-			require.NoError(t, store.ReconcileImportedDRepDelegations(100, nil))
-			db, ctx, err := store.dbFromTxn(nil)
-			require.NoError(t, err)
-			var actual []byte
-			var reward, added uint64
-			require.NoError(
-				t,
-				db.QueryRowContext(ctx, "SELECT drep,reward,added_slot FROM account WHERE staking_key = ?", stake).
-					Scan(&actual, &reward, &added),
-			)
-			require.Empty(t, actual)
-			require.Equal(t, uint64(700), reward)
-			require.Equal(t, uint64(100), added)
-		})
-	}
 }

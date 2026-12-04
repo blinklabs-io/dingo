@@ -83,8 +83,9 @@ var rowCountStoreSequence atomic.Uint64
 
 // rowCounter counts the rows the driver hands to database/sql while armed.
 type rowCounter struct {
-	armed atomic.Bool
-	rows  atomic.Int64
+	armed   atomic.Bool
+	rows    atomic.Int64
+	queries atomic.Int64
 }
 
 type rowCountConnector struct {
@@ -147,6 +148,9 @@ func (c *rowCountConn) QueryContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Rows, error) {
+	if c.counter.armed.Load() {
+		c.counter.queries.Add(1)
+	}
 	rows, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 	if err != nil {
 		return nil, err
@@ -254,14 +258,17 @@ func testAccountAggregateContract(t *testing.T, store *Store) {
 	} {
 		exec(`
 INSERT INTO utxo (
-    tx_id, output_idx, staking_key, credential_tag, added_slot, deleted_slot,
-    amount
-) VALUES (?, 0, ?, 0, 1, ?, ?)`,
+    tx_id, output_idx, staking_key, credential_tag, added_slot, amount
+) VALUES (?, 0, ?, 0, 1, ?)`,
 			fixtureIdentityRow(t, store, 0, bytes.Repeat([]byte{byte(i + 1)}, 32)),
 			row.key,
-			row.deleted,
 			row.amount,
 		)
+		if row.deleted != 0 {
+			exec(`
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, ? FROM utxo ORDER BY id DESC LIMIT 1`, row.deleted)
+		}
 	}
 	for i, row := range []struct {
 		amount     string

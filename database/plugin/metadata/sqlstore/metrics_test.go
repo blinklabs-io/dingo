@@ -54,7 +54,7 @@ func TestClassifySQLStatementName(t *testing.T) {
 		},
 		{
 			name:     "sqlc update, lowercase keyword",
-			query:    "-- name: TouchThing :exec\nupdate utxo set deleted_slot = ? where id = ?",
+			query:    "-- name: TouchThing :exec\nupdate utxo set amount = ? where id = ?",
 			wantOp:   "update",
 			wantName: "TouchThing",
 		},
@@ -286,15 +286,15 @@ func TestBatchInsertTransactionIsCounted(t *testing.T) {
 	_, _, err = acc.insertTransaction(
 		dbCtx,
 		db,
-		[]byte{0x20}, []byte{0x21}, nil, 1, 0, "0", "0", "0", 0, true,
+		[]byte{0x20}, []byte{0x21}, nil, 1, 0, "0", "0", "0", 0, true, nil,
 	)
 	require.NoError(t, err)
 	require.Equal(
 		t,
-		before+2,
+		before+3,
 		counterValue(t, reg, "insert"),
-		"expected the prepared identity insert and the application row "+
-			"insert to be counted",
+		"expected the prepared identity insert, the block dictionary "+
+			"insert and the application row insert to be counted",
 	)
 
 	require.NoError(t, txn.Rollback())
@@ -327,39 +327,6 @@ func histogramSampleCount(
 			}
 			if gotOp == op && gotQuery == query {
 				return metric.GetHistogram().GetSampleCount()
-			}
-		}
-	}
-	return 0
-}
-
-// histogramSampleSum returns the summed observed duration recorded for
-// dingo_database_sql_query_duration_seconds under the given op/query label
-// pair, or 0 if no such series has been observed yet.
-func histogramSampleSum(
-	t *testing.T,
-	reg *prometheus.Registry,
-	op, query string,
-) float64 {
-	t.Helper()
-	families, err := reg.Gather()
-	require.NoError(t, err)
-	for _, family := range families {
-		if family.GetName() != "dingo_database_sql_query_duration_seconds" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			var gotOp, gotQuery string
-			for _, label := range metric.GetLabel() {
-				switch label.GetName() {
-				case "op":
-					gotOp = label.GetValue()
-				case "query":
-					gotQuery = label.GetValue()
-				}
-			}
-			if gotOp == op && gotQuery == query {
-				return metric.GetHistogram().GetSampleSum()
 			}
 		}
 	}
@@ -484,23 +451,22 @@ func TestSQLQueryDurationHistogramObservesCachedAndUncachedQueries(
 	)
 }
 
-// TestMissingCriticalDeferredIndexesIsCounted is the regression test for
+// TestMissingDeferredIndexesIsCounted is the regression test for
 // dingo_database_sql_operations_total's Help text claim that it covers
-// every domain query: MissingCriticalDeferredIndexes used to call
+// every domain query: the missing-index lister once called
 // newDialectQueryer directly instead of instrumentedQueryer, so its
 // per-index existence checks bypassed the counter entirely. It runs one
-// SELECT per deferred.CriticalManifest() entry regardless of whether the
-// index is actually missing (a freshly migrated store has every deferred
-// index already present -- the manifest only matters to bulk-load's
-// drop/rebuild cycle), so the counter delta this asserts is exactly
-// len(deferred.CriticalManifest()); without the fix it stays 0.
-func TestMissingCriticalDeferredIndexesIsCounted(t *testing.T) {
+// SELECT per deferred.Manifest entry regardless of whether the index is
+// actually missing (a freshly migrated store has every deferred index
+// already present -- the manifest only matters to bulk-load's drop/rebuild
+// cycle), so the counter delta this asserts is exactly len(deferred.Manifest).
+func TestMissingDeferredIndexesIsCounted(t *testing.T) {
 	t.Parallel()
 	reg := prometheus.NewRegistry()
 	store := newMigratedSQLiteStoreWithRegistry(t, reg)
 
 	before := counterValue(t, reg, "select")
-	missing, err := store.MissingCriticalDeferredIndexes()
+	missing, err := store.MissingDeferredIndexes()
 	require.NoError(t, err)
 	require.Empty(
 		t,
@@ -509,9 +475,9 @@ func TestMissingCriticalDeferredIndexesIsCounted(t *testing.T) {
 	)
 	require.Equal(
 		t,
-		before+float64(len(deferred.CriticalManifest())),
+		before+float64(len(deferred.Manifest)),
 		counterValue(t, reg, "select"),
-		"expected MissingCriticalDeferredIndexes' per-index checks to be counted",
+		"expected MissingDeferredIndexes' per-index checks to be counted",
 	)
 }
 

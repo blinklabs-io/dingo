@@ -51,12 +51,14 @@ func TestStoreTransactionIndexedScriptsIncludesReferenceScripts(t *testing.T) {
 	require.NoError(t, err)
 
 	const slot = uint64(42)
+	scriptRows := &rowBatch{}
 	require.NoError(t, storeTransactionIndexedScripts(
-		t.Context(),
-		store.writeDB,
+		scriptRows,
 		tx,
 		slot,
+		testLocate(store),
 	))
+	require.NoError(t, scriptRows.flush(t.Context(), store.writeDB, nil, 999))
 	got, err := store.GetScript(script.Hash(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -89,14 +91,12 @@ func TestStoreTransactionWitnessesIncludesPlutusV4(t *testing.T) {
 
 	const slot = uint64(43)
 	rows := &rowBatch{}
-	require.NoError(t, store.storeTransactionWitnesses(
-		t.Context(),
-		store.writeDB,
+	require.NoError(t, queueTransactionWitnessRows(
 		rows,
 		transactionID,
 		tx,
 		slot,
-		false,
+		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
 	var witnessHash []byte
@@ -179,14 +179,12 @@ func TestStoreTransactionWitnessesIncludesDijkstraSubTransactions(
 
 	const slot = uint64(45)
 	rows := &rowBatch{}
-	require.NoError(t, store.storeTransactionWitnesses(
-		t.Context(),
-		store.writeDB,
+	require.NoError(t, queueTransactionWitnessRows(
 		rows,
 		transactionID,
 		tx,
 		slot,
-		false,
+		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
 	var witnessScriptCount int
@@ -215,6 +213,7 @@ func TestStoreTransactionWitnessesIncludesDijkstraSubTransactions(
 		rows,
 		tx,
 		slot,
+		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
 	gotDatum, err := store.GetDatum(
@@ -264,12 +263,14 @@ func TestStoreTransactionIndexesDijkstraSubTransactionOutputs(t *testing.T) {
 	}
 
 	const slot = uint64(46)
+	scriptRows := &rowBatch{}
 	require.NoError(t, storeTransactionIndexedScripts(
-		t.Context(),
-		store.writeDB,
+		scriptRows,
 		tx,
 		slot,
+		testLocate(store),
 	))
+	require.NoError(t, scriptRows.flush(t.Context(), store.writeDB, nil, 999))
 	gotScript, err := store.GetScript(script.Hash(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, gotScript)
@@ -281,6 +282,7 @@ func TestStoreTransactionIndexesDijkstraSubTransactionOutputs(t *testing.T) {
 		rows,
 		tx,
 		slot,
+		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
 	gotDatum, err := store.GetDatum(lcommon.Blake2b256Hash(datumRaw), nil)
@@ -311,6 +313,7 @@ func TestStoreTransactionDatumIndexIncludesInvalidWitnesses(t *testing.T) {
 		rows,
 		tx,
 		slot,
+		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
 	got, err := store.GetDatum(lcommon.Blake2b256Hash(raw), nil)

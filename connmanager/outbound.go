@@ -73,7 +73,7 @@ func (c *ConnectionManager) CreateOutboundConn(
 	connOpts := make(
 		[]ouroboros.ConnectionOptionFunc,
 		0,
-		2+len(c.outboundConnOptList()),
+		3+len(c.outboundConnOptList()),
 	)
 	connOpts = append(connOpts,
 		ouroboros.WithConnection(tmpConn),
@@ -83,6 +83,8 @@ func (c *ConnectionManager) CreateOutboundConn(
 		connOpts,
 		c.outboundConnOptList()...,
 	)
+	// Protocol callbacks must not run until their connection has an owner.
+	connOpts = append(connOpts, ouroboros.WithDelayMuxerStart(true))
 	// Setup Ouroboros connection
 	c.config.Logger.Debug(
 		"establishing ouroboros protocol to "+address,
@@ -118,7 +120,8 @@ func (c *ConnectionManager) CreateOutboundConn(
 			"connection rejected (shutdown or collision): %s",
 			address,
 		)
-		return nil, joinCloseErr(rejectErr, oConn)
+		return nil, joinCloseErr(rejectErr, OuroborosCloser{Conn: oConn})
 	}
+	oConn.Muxer().Start()
 	return oConn, nil
 }

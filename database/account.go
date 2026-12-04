@@ -32,8 +32,8 @@ func (d *Database) CreateAccount(
 	txn *Txn,
 	account *models.Account,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	if txn != nil {
@@ -56,8 +56,8 @@ func (d *Database) RenewAccountExpirations(
 	expirationEpoch uint64,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	if txn != nil {
@@ -88,8 +88,8 @@ func (d *Database) AccountLastWitnessSlots(
 	maxSlot uint64,
 	txn *Txn,
 ) (map[string]uint64, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return nil, err
 	}
 	if txn == nil {
@@ -111,8 +111,8 @@ func (d *Database) AccountsWitnessedAfterSlot(
 	txn *Txn,
 ) ([]models.StakeCredentialRef, error) {
 	// The set restores a rolled-back account's expiration itself, so a
-	// drained family has no credential to recompute.
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
+	// database with no metadata store has no credential to recompute.
+	if d.metadata == nil {
 		return nil, nil
 	}
 	if txn == nil {
@@ -134,8 +134,8 @@ func (d *Database) StampAllActiveAccountExpirations(
 	expirationEpoch uint64,
 	txn *Txn,
 ) (int64, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return 0, err
 	}
 	if txn != nil {
@@ -167,6 +167,9 @@ func (d *Database) AccountInactivityActivationMembership(
 		txn = d.MetadataTxn(ctx, false)
 		defer txn.Release()
 	}
+	if err := d.requireStore("AccountInactivityActivationMembership"); err != nil {
+		return nil, err
+	}
 	return d.metadata.AccountInactivityActivationMembership(
 		refs,
 		txn.Metadata(),
@@ -182,8 +185,8 @@ func (d *Database) ResetAccountExpirationActivation(
 	ctx context.Context,
 	txn *Txn,
 ) ([]models.StakeCredentialRef, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return nil, err
 	}
 	if txn != nil {
@@ -200,39 +203,6 @@ func (d *Database) ResetAccountExpirationActivation(
 	return refs, err
 }
 
-// RestoreImportedAccountStates sets each account whose import baseline was
-// recorded at or after minBaselineSlot back to that baseline's registration
-// and delegation, leaving reward untouched. Historical API backfill calls it
-// once replay reaches the Mithril anchor: replay applies certificates but not
-// POOLREAP or the PV10 HARDFORK rule, both of which clear delegations the
-// snapshot already reflects. Returns the number of accounts changed.
-func (d *Database) RestoreImportedAccountStates(
-	ctx context.Context,
-	minBaselineSlot uint64,
-	txn *Txn,
-) (int, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
-		return 0, err
-	}
-	var n int
-	err := d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
-		restored, err := d.metadata.RestoreImportedAccountStates(
-			minBaselineSlot,
-			txn.Metadata(),
-		)
-		if err != nil {
-			return err
-		}
-		n = restored
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
-}
-
 // ClearDanglingDRepDelegations applies the cardano-ledger Conway HARDFORK
 // STS rule at protocol major version 10 (Plomin): it clears credential-backed
 // account delegations to inactive DReps and rebuilds the reverse delegator set
@@ -246,12 +216,12 @@ func (d *Database) ClearDanglingDRepDelegations(
 	atSlot uint64,
 	txn *Txn,
 ) (int, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return 0, err
 	}
-	if d.FamilyDrained(nodesettings.FamilyDReps) {
-		err := drainedWrite(nodesettings.FamilyDReps)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyDReps)
 		return 0, err
 	}
 	var n int
@@ -276,35 +246,6 @@ func (d *Database) ClearDanglingDRepDelegations(
 	return n, nil
 }
 
-// ReconcileImportedDRepDelegations preserves authoritative account targets
-// at the import anchor while applying the PV10 cleanup to replay-only rows.
-func (d *Database) ReconcileImportedDRepDelegations(
-	ctx context.Context,
-	atSlot uint64,
-	txn *Txn,
-) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
-		return err
-	}
-	if d.FamilyDrained(nodesettings.FamilyDReps) {
-		err := drainedWrite(nodesettings.FamilyDReps)
-		return err
-	}
-	return d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
-		if err := d.metadata.ReconcileImportedDRepDelegations(
-			atSlot, txn.Metadata(),
-		); err != nil {
-			return fmt.Errorf(
-				"reconcile imported DRep memberships at slot %d: %w",
-				atSlot,
-				err,
-			)
-		}
-		return nil
-	})
-}
-
 // RestoreAccountStateAtSlot reverts account delegation state to the given
 // slot. For accounts modified after the slot, this restores their Pool and
 // Drep delegations to the state they had at the given slot, or deletes them
@@ -314,8 +255,8 @@ func (d *Database) RestoreAccountStateAtSlot(
 	slot uint64,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	return d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
@@ -341,8 +282,8 @@ func (d *Database) GetAccountByCredential(
 	includeInactive bool,
 	txn *Txn,
 ) (*models.Account, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return nil, err
 	}
 	if txn == nil {
@@ -372,8 +313,8 @@ func (d *Database) GetAccountsByCredential(
 	includeInactive bool,
 	txn *Txn,
 ) (map[string]*models.Account, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return nil, err
 	}
 	if txn == nil {
@@ -396,8 +337,8 @@ func (d *Database) GetAccountsByCredentialAtSlot(
 	slot uint64,
 	txn *Txn,
 ) (map[string]*models.Account, error) {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return nil, err
 	}
 	if txn == nil {
@@ -427,8 +368,8 @@ func (d *Database) AddAccountRewardByCredential(
 	sourceHash []byte,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	return d.addAccountRewardByCredential(
@@ -445,8 +386,8 @@ func (d *Database) AddAccountRewardsByCredential(
 	credits []models.AccountRewardCredit,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	if len(credits) == 0 {
@@ -479,8 +420,8 @@ func (d *Database) AddPostSnapshotAccountRewardByCredential(
 	sourceHash []byte,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	return d.addAccountRewardByCredential(
@@ -529,8 +470,8 @@ func (d *Database) DeleteAccountRewardsAfterSlot(
 	slot uint64,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	return d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
@@ -558,8 +499,8 @@ func (d *Database) DeleteAccountRewardJournalForCredentialsAfterSlot(
 	refs []models.StakeCredentialRef,
 	txn *Txn,
 ) error {
-	if d.FamilyDrained(nodesettings.FamilyAccounts) {
-		err := drainedWrite(nodesettings.FamilyAccounts)
+	if d.metadata == nil {
+		err := errNoMetadataStore(nodesettings.FamilyAccounts)
 		return err
 	}
 	return d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {

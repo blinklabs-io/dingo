@@ -16,11 +16,10 @@ package badgerutxo
 
 import (
 	"bytes"
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
+	"math"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -66,25 +65,70 @@ func accountKey(tag uint8, key []byte) []byte {
 	return append([]byte{AccountTag}, credKey(tag, key)...)
 }
 
-func accountPoolKey(r AccountRow) []byte {
-	k := []byte{AccountPoolTag, byte(len(r.Pool))} //nolint:gosec // a pool key hash
-	k = append(k, r.Pool...)
-	return append(k, credKey(r.Tag, r.Key)...)
+// ErrKeyPartTooLong reports a hash too long for the one-byte length a key
+// stores it behind.
+var ErrKeyPartTooLong = errors.New("badgerutxo: key part longer than 255 bytes")
+
+// keyPartLen returns the length byte of v in a key. A longer part would wrap
+// to the length of a shorter one and be filed under that part's keys.
+func keyPartLen(v []byte) (byte, error) {
+	n := len(v)
+	if n > math.MaxUint8 {
+		return 0, fmt.Errorf("%w: %d bytes", ErrKeyPartTooLong, n)
+	}
+	return byte(n), nil
 }
 
-func accountPoolPrefix(pool []byte) []byte {
-	return append([]byte{AccountPoolTag, byte(len(pool))}, pool...) //nolint:gosec // a pool key hash
+func accountPoolKey(r AccountRow) ([]byte, error) {
+	k, err := accountPoolPrefix(r.Pool)
+	if err != nil {
+		return nil, err
+	}
+	return append(k, credKey(r.Tag, r.Key)...), nil
 }
 
-func accountDrepKey(r AccountRow) []byte {
-	k := accountDrepPrefix(r.DrepType, r.Drep)
-	return append(k, credKey(r.Tag, r.Key)...)
+func accountPoolPrefix(pool []byte) ([]byte, error) {
+	n, err := keyPartLen(pool)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte{AccountPoolTag, n}, pool...), nil
 }
 
-func accountDrepPrefix(typ uint8, drep []byte) []byte {
-	k := make([]byte, 0, 3+len(drep))
-	k = append(k, AccountDRepTag, typ, byte(len(drep))) //nolint:gosec // a DRep credential
-	return append(k, drep...)
+func accountDrepKey(r AccountRow) ([]byte, error) {
+	k, err := accountDrepPrefix(r.DrepType, r.Drep)
+	if err != nil {
+		return nil, err
+	}
+	return append(k, credKey(r.Tag, r.Key)...), nil
+}
+
+func accountDrepPrefix(typ uint8, drep []byte) ([]byte, error) {
+	n, err := keyPartLen(drep)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte{AccountDRepTag, typ, n}, drep...), nil
+}
+
+// accountSecondaryKeys returns the secondary keys r has.
+func accountSecondaryKeys(r AccountRow) ([][]byte, error) {
+	var keys [][]byte
+	if delegatesToPool(r) {
+		k, err := accountPoolKey(r)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	if delegatesToDrep(r) {
+		k, err := accountDrepKey(r)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, k)
+	}
+	return keys, nil
 }
 
 // delegatesToPool and delegatesToDrep say which secondary keys r has: an
@@ -117,14 +161,6 @@ func encodeAccount(r AccountRow) []byte {
 		b = append(b, 0)
 	}
 	return binary.BigEndian.AppendUint64(b, r.InactivityActivationEpoch)
-}
-
-// accountAddedSlot reads the AddedSlot out of an account's value.
-func accountAddedSlot(v []byte) (uint64, error) {
-	if len(v) < 34 {
-		return 0, errMalformedAccount
-	}
-	return binary.BigEndian.Uint64(v[10:]), nil
 }
 
 var errMalformedAccount = errors.New("badgerutxo: malformed account entry")
@@ -205,15 +241,23 @@ func setAccount(txn *badger.Txn, tag uint8, key []byte, r *AccountRow) error {
 		return err
 	}
 	if had {
-		if delegatesToPool(old) {
-			if err := txn.Delete(accountPoolKey(old)); err != nil {
+		stale, err := accountSecondaryKeys(old)
+		if err != nil {
+			return err
+		}
+		for _, k := range stale {
+			if err := txn.Delete(k); err != nil {
 				return err
 			}
 		}
-		if delegatesToDrep(old) {
-			if err := txn.Delete(accountDrepKey(old)); err != nil {
-				return err
-			}
+	}
+	if pt := powerOf(txn); pt != nil {
+		var previous *AccountRow
+		if had {
+			previous = &old
+		}
+		if err := pt.account(txn, tag, key, previous, r); err != nil {
+			return err
 		}
 	}
 	if r == nil {
@@ -222,16 +266,15 @@ func setAccount(txn *badger.Txn, tag uint8, key []byte, r *AccountRow) error {
 		}
 		return txn.Delete(accountKey(tag, key))
 	}
+	secondary, err := accountSecondaryKeys(*r)
+	if err != nil {
+		return err
+	}
 	if err := txn.Set(accountKey(tag, key), encodeAccount(*r)); err != nil {
 		return err
 	}
-	if delegatesToPool(*r) {
-		if err := txn.Set(accountPoolKey(*r), nil); err != nil {
-			return err
-		}
-	}
-	if delegatesToDrep(*r) {
-		if err := txn.Set(accountDrepKey(*r), nil); err != nil {
+	for _, k := range secondary {
+		if err := txn.Set(k, nil); err != nil {
 			return err
 		}
 	}
@@ -307,7 +350,11 @@ func (s *Store) eachAccountUnder(prefix []byte, fn func(AccountRow) error) error
 
 // AccountsByPool calls fn with every active account delegating to pool.
 func (s *Store) AccountsByPool(pool []byte, fn func(AccountRow) error) error {
-	return s.eachAccountUnder(accountPoolPrefix(pool), fn)
+	prefix, err := accountPoolPrefix(pool)
+	if err != nil {
+		return err
+	}
+	return s.eachAccountUnder(prefix, fn)
 }
 
 // AccountsByDrep calls fn with every active account delegating to the DRep
@@ -318,7 +365,11 @@ func (s *Store) AccountsByDrep(
 	drep []byte,
 	fn func(AccountRow) error,
 ) error {
-	return s.eachAccountUnder(accountDrepPrefix(typ, drep), fn)
+	prefix, err := accountDrepPrefix(typ, drep)
+	if err != nil {
+		return err
+	}
+	return s.eachAccountUnder(prefix, fn)
 }
 
 // Accounts calls fn with every account, in key order.
@@ -334,60 +385,44 @@ func (s *Store) Accounts(fn func(AccountRow) error) error {
 	})
 }
 
-// AccountsAfter calls fn with each account whose key is strictly after the
-// account key after (every account when nil), in key order, with that key,
-// until fn returns ErrStopRows.
-func (s *Store) AccountsAfter(
-	after []byte,
-	fn func(r AccountRow, key []byte) error,
-) error {
-	return s.EachRowAfter([]byte{AccountTag}, after, nil, func(k, v []byte) error {
-		r, err := decodeAccount(k[1:], v)
-		if err != nil {
-			return err
-		}
-		return fn(r, bytes.Clone(k))
-	})
-}
-
 // LoadAccounts replaces the store's accounts with the ones feed supplies and
 // marks them loaded, for a store from before it kept them.
 func (s *Store) LoadAccounts(feed func(put func(AccountRow) error) error) error {
-	if err := s.dropPrefix(
-		[]byte{AccountTag}, []byte{AccountPoolTag}, []byte{AccountDRepTag},
-		[]byte{RewardRecordTag},
-	); err != nil {
+	prefixes := [][]byte{
+		{AccountTag}, {AccountPoolTag}, {AccountDRepTag}, {RewardRecordTag},
+	}
+	// A refused load must leave the power rows alone.
+	if err := s.checkLoadAllowed(prefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
 	}
-	if !s.merging.Load() {
-		if err := s.dropAccountJournal(); err != nil {
-			return fmt.Errorf("badgerutxo: drop accounts: %w", err)
-		}
-		if err := s.dropRewardSeqIndex(); err != nil {
-			return fmt.Errorf("badgerutxo: drop accounts: %w", err)
-		}
+	if err := s.invalidateDRepPower(); err != nil {
+		return fmt.Errorf("badgerutxo: drop DRep power: %w", err)
+	}
+	if err := s.InvalidatePoolStake(); err != nil {
+		return fmt.Errorf("badgerutxo: drop pool stake: %w", err)
+	}
+	if err := s.dropPrefix(prefixes...); err != nil {
+		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
+	}
+	if err := s.dropAccountJournal(); err != nil {
+		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
 	}
 	wb := s.newLoadSink()
 	defer wb.Cancel()
 	n := 0
 	err := feed(func(r AccountRow) error {
 		n++
+		secondary, err := accountSecondaryKeys(r)
+		if err != nil {
+			return err
+		}
 		if err := wb.Set(accountKey(r.Tag, r.Key), encodeAccount(r)); err != nil {
 			return err
 		}
-		if wb.wb == nil {
-			// A merge writes the account through setAccount, which keeps
-			// the secondary keys in step and removes the ones the account
-			// it overwrites held.
-			return nil
-		}
-		if delegatesToPool(r) {
-			if err := wb.Set(accountPoolKey(r), nil); err != nil {
+		for _, k := range secondary {
+			if err := wb.Set(k, nil); err != nil {
 				return err
 			}
-		}
-		if delegatesToDrep(r) {
-			return wb.Set(accountDrepKey(r), nil)
 		}
 		return nil
 	})
@@ -529,57 +564,39 @@ type RewardRecord struct {
 	Amount uint64
 	// PostSnapshot marks a credit a boundary applied after its SNAP point.
 	PostSnapshot bool
-	// Seq orders records by when the store wrote them, whatever their slot:
-	// a credit journaled lazily under an old boundary slot is newer than
-	// every record written before it. The store assigns it; it is zero for a
-	// record written before sequences were kept, and is ignored on write.
-	Seq uint64
 }
 
-// rewardRecordValue is a record's value: its amount, then a flag byte, then
-// its sequence number, 8 bytes big-endian each. A record from before flags
-// and sequences hold only the amount.
+// A record's value is its amount, 8 bytes big-endian, then a flag byte that
+// is set for a credit applied after its SNAP point.
 const (
 	rewardRecordAmountLen = 8
-	rewardRecordLen       = 17
+	rewardRecordLen       = rewardRecordAmountLen + 1
 )
 
-func readRewardSeq(txn *badger.Txn) (uint64, error) {
-	item, err := txn.Get(rewardSeqKey)
-	if errors.Is(err, badger.ErrKeyNotFound) {
-		return 0, nil
-	}
+func rewardRecordKey(r RewardRecord) ([]byte, error) {
+	n, err := keyPartLen(r.Source)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	v, err := item.ValueCopy(nil)
-	if err != nil {
-		return 0, err
-	}
-	if len(v) != 8 {
-		return 0, errors.New("badgerutxo: malformed reward record sequence")
-	}
-	return binary.BigEndian.Uint64(v), nil
-}
-
-func rewardRecordKey(r RewardRecord) []byte {
-	k := make([]byte, 0, 12+len(r.Source)+len(r.Key))
-	k = append(k, RewardRecordTag)
-	k = binary.BigEndian.AppendUint64(k, r.Slot)
+	k := binary.BigEndian.AppendUint64([]byte{RewardRecordTag}, r.Slot)
 	kind := byte(0)
 	if r.Withdrawal {
 		kind = 1
 	}
-	k = append(k, kind, byte(len(r.Source))) //nolint:gosec // a hash
+	k = append(k, kind, n)
 	k = append(k, r.Source...)
-	return append(k, credKey(r.Tag, r.Key)...)
+	return append(k, credKey(r.Tag, r.Key)...), nil
 }
 
 // HasRewardRecord reports whether r was applied.
 func (s *Store) HasRewardRecord(r RewardRecord) (bool, error) {
+	k, err := rewardRecordKey(r)
+	if err != nil {
+		return false, err
+	}
 	var ok bool
-	err := s.view(func(txn *badger.Txn) error {
-		_, err := txn.Get(rewardRecordKey(r))
+	err = s.view(func(txn *badger.Txn) error {
+		_, err := txn.Get(k)
 		if errors.Is(err, badger.ErrKeyNotFound) {
 			return nil
 		}
@@ -590,118 +607,21 @@ func (s *Store) HasRewardRecord(r RewardRecord) (bool, error) {
 }
 
 func putRewardRecords(txn *badger.Txn, records []RewardRecord) error {
-	if len(records) == 0 {
-		return nil
-	}
-	next, err := readRewardSeq(txn)
-	if err != nil {
-		return err
-	}
 	for _, r := range records {
-		k := rewardRecordKey(r)
-		seq := next
-		item, err := txn.Get(k)
-		switch {
-		case errors.Is(err, badger.ErrKeyNotFound):
-			next++
-		case err != nil:
+		k, err := rewardRecordKey(r)
+		if err != nil {
 			return err
-		default:
-			// The same record written again keeps its place in the order.
-			v, err := item.ValueCopy(nil)
-			if err != nil {
-				return err
-			}
-			if len(v) == rewardRecordLen {
-				seq = binary.BigEndian.Uint64(v[9:])
-			} else {
-				next++
-			}
 		}
 		v := binary.BigEndian.AppendUint64(nil, r.Amount)
 		flag := byte(0)
 		if r.PostSnapshot {
 			flag = 1
 		}
-		v = append(v, flag)
-		if err := txn.Set(
-			k, binary.BigEndian.AppendUint64(v, seq),
-		); err != nil {
-			return err
-		}
-		if err := setRewardSeqIndex(txn, k, seq); err != nil {
+		if err := txn.Set(k, append(v, flag)); err != nil {
 			return err
 		}
 	}
-	return txn.Set(rewardSeqKey, binary.BigEndian.AppendUint64(nil, next))
-}
-
-// RewardRecordsIn returns the records dated in [from, through], each with
-// its sequence number, oldest write first.
-func (s *Store) RewardRecordsIn(from, through uint64) ([]RewardRecord, error) {
-	var out []RewardRecord
-	err := s.EachRewardRecordIn(from, through, func(r RewardRecord) error {
-		out = append(out, r)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	slices.SortStableFunc(out, func(a, b RewardRecord) int {
-		return cmp.Compare(a.Seq, b.Seq)
-	})
-	return out, nil
-}
-
-// EachRewardRecordIn calls fn with each record dated in [from, through], in
-// slot order, without holding them all.
-func (s *Store) EachRewardRecordIn(
-	from, through uint64,
-	fn func(RewardRecord) error,
-) error {
-	return s.view(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.Prefix = []byte{RewardRecordTag}
-		it := txn.NewIterator(opts)
-		defer it.Close()
-		for it.Seek(slotKey(RewardRecordTag, from)); it.Valid(); it.Next() {
-			k := it.Item().Key()
-			if len(k) < 11 {
-				continue
-			}
-			slot := binary.BigEndian.Uint64(k[1:9])
-			if slot > through {
-				return nil
-			}
-			srcLen := int(k[10])
-			if len(k) < 11+srcLen+1 {
-				return fmt.Errorf("badgerutxo: malformed reward record key %x", k)
-			}
-			v, err := it.Item().ValueCopy(nil)
-			if err != nil {
-				return err
-			}
-			if len(v) < rewardRecordAmountLen {
-				return fmt.Errorf("badgerutxo: malformed reward record at slot %d", slot)
-			}
-			rec := RewardRecord{
-				Slot:       slot,
-				Withdrawal: k[9] == 1,
-				Source:     bytes.Clone(k[11 : 11+srcLen]),
-				Tag:        k[11+srcLen],
-				Key:        bytes.Clone(k[11+srcLen+1:]),
-				Amount:     binary.BigEndian.Uint64(v),
-			}
-			if len(v) == rewardRecordLen {
-				rec.PostSnapshot = v[8] == 1
-				rec.Seq = binary.BigEndian.Uint64(v[9:])
-			}
-			if err := fn(rec); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return nil
 }
 
 // WithdrawnAt returns the lovelace withdrawn at slot per credential (tag then
@@ -740,22 +660,12 @@ func (s *Store) WithdrawnAt(slot uint64) (out map[string]uint64, ok bool, err er
 }
 
 // pruneRewardRecords deletes the records before slot, which no rollback will
-// reach and no replay will repeat. While a consumer is registered it keeps the
-// records it has not yet copied: those numbered at or above its consumed mark.
+// reach and no replay will repeat.
 func (s *Store) pruneRewardRecords(slot uint64) error {
-	var keys, indexKeys [][]byte
+	var keys [][]byte
 	if err := s.view(func(txn *badger.Txn) error {
-		consumed, held, err := rewardConsumed(txn)
-		if err != nil {
-			return err
-		}
-		var through uint64
-		if held {
-			if through, err = readConsumedSlot(txn); err != nil {
-				return err
-			}
-		}
 		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
 		opts.Prefix = []byte{RewardRecordTag}
 		it := txn.NewIterator(opts)
 		defer it.Close()
@@ -764,26 +674,7 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 			if len(k) < 9 || binary.BigEndian.Uint64(k[1:9]) >= slot {
 				return nil
 			}
-			v, err := it.Item().ValueCopy(nil)
-			if err != nil {
-				return err
-			}
-			if held {
-				if binary.BigEndian.Uint64(k[1:9]) > through {
-					continue
-				}
-				var seq uint64
-				if len(v) == rewardRecordLen {
-					seq = binary.BigEndian.Uint64(v[9:])
-				}
-				if seq >= consumed {
-					continue
-				}
-			}
 			keys = append(keys, k)
-			if rewardKeyIsCredit(k) && len(v) == rewardRecordLen {
-				indexKeys = append(indexKeys, rewardSeqIndexKey(binary.BigEndian.Uint64(v[9:])))
-			}
 		}
 		return nil
 	}); err != nil {
@@ -791,7 +682,7 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 	}
 	wb := s.newWriteBatch()
 	defer wb.Cancel()
-	for _, k := range slices.Concat(keys, indexKeys) {
+	for _, k := range keys {
 		if err := wb.Delete(k); err != nil {
 			return fmt.Errorf("badgerutxo: prune reward records: %w", err)
 		}
@@ -799,124 +690,9 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 	return wb.Flush()
 }
 
-// rewardConsumed returns the consumed mark and whether a consumer is
-// registered.
-func rewardConsumed(txn *badger.Txn) (uint64, bool, error) {
-	if _, err := txn.Get(rewardConsumerKey); errors.Is(err, badger.ErrKeyNotFound) {
-		return 0, false, nil
-	} else if err != nil {
-		return 0, false, err
-	}
-	item, err := txn.Get(rewardConsumedKey)
-	if errors.Is(err, badger.ErrKeyNotFound) {
-		return 0, true, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	v, err := item.ValueCopy(nil)
-	if err != nil || len(v) != 8 {
-		return 0, false, errors.New("badgerutxo: malformed reward consumed mark")
-	}
-	return binary.BigEndian.Uint64(v), true, nil
-}
-
-// SetRewardConsumer registers, or with on false removes, a reader that copies
-// the reward records and needs every one it has not yet acknowledged.
-func (s *Store) SetRewardConsumer(on bool) error {
-	return s.update(func(txn *badger.Txn) error {
-		_, err := txn.Get(rewardConsumerKey)
-		held := err == nil
-		if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-			return err
-		}
-		switch {
-		case on && !held:
-			return txn.Set(rewardConsumerKey, []byte{1})
-		case !on && held:
-			if err := txn.Delete(rewardConsumedKey); err != nil {
-				return err
-			}
-			if err := txn.Delete(rewardConsumedSlotKey); err != nil {
-				return err
-			}
-			return txn.Delete(rewardConsumerKey)
-		}
-		return nil
-	})
-}
-
-// RewardRecordHigh returns the sequence number the next record will take:
-// every record held so far is numbered below it.
-func (s *Store) RewardRecordHigh() (uint64, error) {
-	var n uint64
-	err := s.view(func(txn *badger.Txn) error {
-		var err error
-		n, err = readRewardSeq(txn)
-		return err
-	})
-	return n, err
-}
-
-// AckRewardRecords records that the consumer has copied every record numbered
-// below seq and dated through slot, and the reward rows dated through slot.
-// The marks never move back.
-func (s *Store) AckRewardRecords(seq, slot uint64) error {
-	return s.update(func(txn *badger.Txn) error {
-		cur, held, err := rewardConsumed(txn)
-		if err != nil || !held {
-			return err
-		}
-		if seq > cur {
-			err := txn.Set(rewardConsumedKey, binary.BigEndian.AppendUint64(nil, seq))
-			if err != nil {
-				return err
-			}
-		}
-		prev, err := readConsumedSlot(txn)
-		if err != nil || slot <= prev {
-			return err
-		}
-		return txn.Set(rewardConsumedSlotKey, binary.BigEndian.AppendUint64(nil, slot))
-	})
-}
-
-func readConsumedSlot(txn *badger.Txn) (uint64, error) {
-	item, err := txn.Get(rewardConsumedSlotKey)
-	if errors.Is(err, badger.ErrKeyNotFound) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	v, err := item.ValueCopy(nil)
-	if err != nil || len(v) != 8 {
-		return 0, errors.New("badgerutxo: malformed reward consumed slot")
-	}
-	return binary.BigEndian.Uint64(v), nil
-}
-
-// RewardConsumedSlot returns the slot through which the consumer has copied
-// the reward rows, and whether a consumer is registered.
-func (s *Store) RewardConsumedSlot() (slot uint64, held bool, err error) {
-	err = s.view(func(txn *badger.Txn) error {
-		if _, e := txn.Get(rewardConsumerKey); errors.Is(e, badger.ErrKeyNotFound) {
-			return nil
-		} else if e != nil {
-			return e
-		}
-		held = true
-		slot, err = readConsumedSlot(txn)
-		return err
-	})
-	return slot, held, err
-}
-
 // LoadRewardRecords loads the metadata store's reward journal into a store
-// from before it kept the records, numbering them in the order feed supplies
-// them, and marks them loaded.
+// from before it kept the records, and marks them loaded.
 func (s *Store) LoadRewardRecords(
-	lost bool,
 	feed func(put func(RewardRecord) error) error,
 ) error {
 	var batch []RewardRecord
@@ -944,7 +720,7 @@ func (s *Store) LoadRewardRecords(
 		return fmt.Errorf("badgerutxo: load reward records: %w", err)
 	}
 	return s.update(func(txn *badger.Txn) error {
-		return txn.Set(rewardRecordsKey, markerValue(lost))
+		return txn.Set(rewardRecordsKey, loadedMarker)
 	})
 }
 
@@ -952,19 +728,6 @@ func (s *Store) LoadRewardRecords(
 // the metadata store's journal.
 func (s *Store) RewardRecordsLoaded() (bool, error) {
 	return s.hasMarker(rewardRecordsKey)
-}
-
-// RewardRecordsLost reports whether the journal had been drained before the
-// store could load it, so the records before the load are gone.
-func (s *Store) RewardRecordsLost() (bool, error) {
-	return s.markerLost(rewardRecordsKey)
-}
-
-// MarkRewardRecordsLost marks the records as lost to a drain that came first.
-func (s *Store) MarkRewardRecordsLost() error {
-	return s.update(func(txn *badger.Txn) error {
-		return txn.Set(rewardRecordsKey, markerValue(true))
-	})
 }
 
 // dropAccountJournal deletes the state journal entries of account rows, which

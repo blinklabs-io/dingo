@@ -17,15 +17,59 @@
 //
 // The Utxorpc type is a gRPC server that translates incoming requests
 // into queries against the ledger and mempool packages and streams
-// results back to clients. It is only started when the node runs in
-// "api" storage mode and DINGO_PLUGINS_API_UTXORPC_CONFIG_PORT is non-zero — "core" mode
-// nodes do not index the data required to answer query requests.
+// results back to clients. It is started when
+// DINGO_PLUGINS_API_UTXORPC_CONFIG_PORT is non-zero, in either storage mode.
+// An "api" node answers query requests from its IndexerDB; a "core" node
+// answers UTxO and inline datum reads from the ledger's live UTxO set and
+// refuses transaction reads (ErrQueryNeedsAPIStorage).
+//
+// # API versions
+//
+// Methods present in both versions are implemented once, on the v1alpha
+// messages. The v1beta services reuse them and encode every response as the
+// matching v1beta message (see betaCodec), because the two cardano schemas are
+// not wire-compatible. ReadState exists only in v1beta and is implemented on
+// the v1beta messages directly.
+// The v1beta-only fields Tx.votes, WitnessSet.redeemers and
+// WitnessSet.bootstrap_witnesses, and TxOutput.original_cbor, are read from
+// the ledger objects the response is built from; original_cbor is the stored
+// output encoding, never a re-encoding. Because a v1beta response carries
+// stored bytes twice, MaxResponseBytes charges them twice for v1beta.
+//
+// # Field masks
+//
+// A request's field_mask prunes the response with standard FieldMask
+// semantics; an empty mask returns the full response. Paths use proto field
+// names, and the JSON (lowerCamel) spelling is accepted as well. Only a
+// path's last element may be a repeated field. A path that names no field is
+// InvalidArgument rather than ignored. Each method applies the mask to the
+// data it returns, never to the cursors and stream position a client needs
+// to continue:
+//
+//   - ReadParams, ReadGenesis, ReadEraSummary, ReadTx and ReadState: the
+//     whole response.
+//   - FetchBlock and DumpHistory: each block (AnyChainBlock), so
+//     "native_bytes" returns only the stored block bytes; DumpHistory's
+//     next_token is never masked.
+//   - ReadUtxos and SearchUtxos: each AnyUtxoData; ReadData: each
+//     AnyChainDatum. ledger_tip and SearchUtxos' next_token are never masked.
+//   - FollowTip: the block of each apply or undo; WatchTx: the transaction of
+//     each apply or undo; WatchMempool: each TxInMempool. Reset, idle and tip
+//     are never masked.
+//
+// v1beta paths resolve against the v1beta messages, so a v1beta-only field
+// such as TxOutput.original_cbor can be selected there; v1alpha rejects it.
+// Response limits are charged before the mask is applied.
 //
 // # Predicate evaluation
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
-// are credential-scoped; a nil SearchUtxos predicate scans all addresses.
+// are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
+// lone match becomes the query's address and asset fields. A predicate with
+// not, all_of or any_of scans the outputs of the addresses it can match, or
+// every live output when a not leaves nothing to narrow by, and evaluates the
+// whole predicate on each one with the TxPredicate rules below.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,
