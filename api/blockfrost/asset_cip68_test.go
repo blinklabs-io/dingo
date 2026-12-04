@@ -137,24 +137,27 @@ func TestCIP68MetadataRules(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "fffe", got["name"])
 	})
-	for label, datum := range map[string][]byte{
-		"nft without image":      constr(metadata(name), encode(1)),
-		"ft without description": constr(metadata(name), encode(1)),
-		"version above 3":        constr(metadata(name, image), encode(4)),
-		"no version":             constr(metadata(name, image)),
-		"not a constructor":      encode([]any{1, 2}),
-		"decimals not a number": constr(metadata(
-			name, image, [2]any{[]byte("decimals"), []byte("6")},
-		), encode(1)),
+	for label, tc := range map[string]struct {
+		datum    []byte
+		standard string
+	}{
+		"nft without image": {constr(metadata(name), encode(1)), "nft"},
+		"ft without description": {
+			constr(metadata(name), encode(1)), "ft",
+		},
+		"version above 3": {
+			constr(metadata(name, image), encode(4)), "nft",
+		},
+		"no version":        {constr(metadata(name, image)), "nft"},
+		"not a constructor": {encode([]any{1, 2}), "nft"},
+		"decimals not a number": {
+			constr(metadata(
+				name, image, [2]any{[]byte("decimals"), []byte("6")},
+			), encode(1)),
+			"rft",
+		},
 	} {
-		standard := "nft"
-		if label == "ft without description" {
-			standard = "ft"
-		}
-		if label == "decimals not a number" {
-			standard = "rft"
-		}
-		_, _, _, ok := cip68Metadata(datum, standard)
+		_, _, _, ok := cip68Metadata(tc.datum, tc.standard)
 		assert.False(t, ok, label)
 	}
 }

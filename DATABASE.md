@@ -9710,8 +9710,9 @@ that ever held that one NFT, not the UTxO history. No index or table beyond
 those exists for it. The newest live output with a datum supplies it: an
 inline datum from the output CBOR, or a datum hash resolved through `datum`.
 `GET /addresses/{address}/extended` runs the same lookup for every CIP-68
-token the address holds, together with its registry and CIP-25 reads, inside
-the one read transaction it opens, so a large balance never asks the pool for
+token the address holds, reading CIP-25 only for a token without valid CIP-68
+metadata, and keeps those and its registry reads inside the one read
+transaction it opens, so a large balance never asks the pool for
 a second connection while it holds one.
 
 The Blockfrost-compatible `GET /api/v0/assets/{asset}/addresses` endpoint
