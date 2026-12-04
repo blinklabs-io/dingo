@@ -130,6 +130,7 @@ const (
 	drepExpiringPowerSchemaRelease                      = "drep-expiring-power"
 	poolExpiringStakeSchemaRelease                      = "pool-expiring-stake"
 	mintedAssetSummarySchemaRelease                     = "minted-asset-summary"
+	addressTransactionReferenceOnlySchemaRelease        = "address-transaction-reference-only"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -706,6 +707,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = mintedAssetSummaryBackfill
 			migration.BatchSize = mintedAssetSummaryBatchPolicies
+		}
+		if version.Name == addressTransactionReferenceOnlySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = addressTransactionReferenceOnlyBackfill
+			migration.BatchSize = addressTransactionReferenceOnlyBatchSize
 		}
 		ret = append(ret, migration)
 	}

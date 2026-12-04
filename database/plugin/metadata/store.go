@@ -1253,8 +1253,9 @@ type TransactionStore interface {
 	// CountTransactionsByExactAddress returns the number of applied
 	// transactions with an address_transaction row for the credential pair,
 	// optionally within an inclusive (slot, block index) range, that produce,
-	// spend, return as collateral, consume as collateral or reference an
-	// output whose utxo_address row holds the rendered address. It reads only
+	// spend, return as collateral or consume as collateral an output whose
+	// utxo_address row holds the rendered address; a reference input does
+	// not count. It reads only
 	// utxo_address, so it is complete only in API storage mode once the
 	// UTxO address backfill has finished.
 	CountTransactionsByExactAddress(
