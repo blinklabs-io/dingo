@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -370,6 +371,18 @@ func TestReferenceTracerPlanRejectsConfigurationDrift(t *testing.T) {
 func TestReferenceTracerLifecycleOrdersNodesAndSealsArtifacts(t *testing.T) {
 	t.Parallel()
 	plan := referenceTracerTestPlan(t)
+	wantSpec := referenceChainSyncTracerProcessSpec(plan)
+	tracked := false
+	plan.TrackProcess = func(process *experiment.Process) error {
+		if process == nil || !reflect.DeepEqual(process.Spec, wantSpec) {
+			return errors.New("reference tracer tracked the wrong generation")
+		}
+		if err := process.Alive(); err != nil {
+			return err
+		}
+		tracked = true
+		return nil
+	}
 	var recording bytes.Buffer
 	journal := experiment.NewJournal(&recording)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -390,6 +403,7 @@ func TestReferenceTracerLifecycleOrdersNodesAndSealsArtifacts(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.True(t, artifact.Complete)
+	require.True(t, tracked)
 	require.True(t, artifact.OwnerTerminated)
 	require.True(t, artifact.Stdout.Complete)
 	require.True(t, artifact.Stderr.Complete)
@@ -414,6 +428,31 @@ func TestReferenceTracerLifecycleOrdersNodesAndSealsArtifacts(t *testing.T) {
 	require.Less(t, index("reference.tracer.nodes.start"), index("reference.tracer.nodes.stop"))
 	require.Less(t, index("reference.tracer.nodes.stop"), index("process.stop"))
 	require.Less(t, index("process.stop"), index("reference.tracer.final"))
+}
+
+func TestReferenceTracerLifecycleOwnsCleanupBeforeTracking(t *testing.T) {
+	t.Parallel()
+	plan := referenceTracerTestPlan(t)
+	var tracked *experiment.Process
+	plan.TrackProcess = func(process *experiment.Process) error {
+		tracked = process
+		return errors.New("track failed")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	artifact, err := runReferenceChainSyncTracer(
+		ctx,
+		plan,
+		experiment.NewJournal(io.Discard),
+		func(context.Context, referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
+			return nil, errors.New("node callback ran after tracking failed")
+		},
+	)
+	require.ErrorContains(t, err, "track failed")
+	require.NotNil(t, tracked)
+	require.True(t, artifact.OwnerTerminated)
+	require.True(t, tracked.OwnerStopInitiated())
+	require.Error(t, tracked.Alive())
 }
 
 func TestReferenceTracerLifecycleFailsWhenTracerExitsBeforeNodes(t *testing.T) {

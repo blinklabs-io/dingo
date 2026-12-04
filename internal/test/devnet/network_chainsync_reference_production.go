@@ -131,6 +131,20 @@ type referenceChainSyncProductionDeps struct {
 		referenceChainSyncTracerConnection,
 		*experiment.Journal,
 	) (referenceNodeLifecycleArtifact, error)
+	newEvidence func(
+		context.Context,
+		context.CancelCauseFunc,
+		NetworkExperiment,
+		referenceChainSyncTracerPlan,
+		referenceChainSyncNodePlan,
+		*experiment.Journal,
+	) (referenceChainSyncEvidenceLifecycle, error)
+}
+
+type referenceChainSyncEvidenceLifecycle interface {
+	referenceChainSyncNodeEvidence
+	Prepare() error
+	Finish() error
 }
 
 type referenceChainDBPrefixMaterialization interface {
@@ -149,6 +163,77 @@ func productionReferenceChainSyncDeps() referenceChainSyncProductionDeps {
 		prepareRole: prepareReferenceChainDBRole,
 		runTracer:   runReferenceChainSyncTracer,
 		runNodes:    runReferenceChainSyncNodes,
+		newEvidence: newProductionReferenceChainSyncEvidence,
+	}
+}
+
+func newProductionReferenceChainSyncEvidence(
+	ctx context.Context,
+	fail context.CancelCauseFunc,
+	trial NetworkExperiment,
+	tracerPlan referenceChainSyncTracerPlan,
+	nodePlan referenceChainSyncNodePlan,
+	journal *experiment.Journal,
+) (referenceChainSyncEvidenceLifecycle, error) {
+	connection, err := validateReferenceChainSyncTracerPlan(tracerPlan)
+	if err != nil {
+		return nil, err
+	}
+	reference := referenceChainSyncProfile(nodePlan.Profile)
+	if reference == nil {
+		return nil, errors.New("reference ChainSync evidence profile is unavailable")
+	}
+	serverPlan := nodePlan.ChainDBServer
+	serverPlan.DatabaseResult.Destination = serverPlan.DatabasePlan.Destination
+	server, err := referenceNodeRoleRuntime(
+		experiment.IOProfileChainSyncRoleChainDBServer,
+		serverPlan,
+		connection,
+		reference.ShutdownOnSlotSynced,
+		nodePlan.ChainDBServerPort,
+	)
+	if err != nil {
+		return nil, err
+	}
+	explorerPlan := nodePlan.Explorer
+	explorerPlan.DatabaseResult.Destination = explorerPlan.DatabasePlan.Destination
+	explorer, err := referenceNodeRoleRuntime(
+		experiment.IOProfileChainSyncRoleExplorer,
+		explorerPlan,
+		connection,
+		reference.ShutdownOnSlotSynced,
+		nodePlan.ExplorerPort,
+	)
+	if err != nil {
+		return nil, err
+	}
+	trial.Nodes = []ExperimentNode{
+		referenceChainSyncEvidenceNode(server, false),
+		referenceChainSyncEvidenceNode(explorer, true),
+	}
+	return newReferenceChainSyncEvidence(
+		ctx,
+		fail,
+		trial,
+		referenceChainSyncTracerProcessSpec(tracerPlan),
+		server.spec,
+		explorer.spec,
+		journal,
+	)
+}
+
+func referenceChainSyncEvidenceNode(
+	runtime referenceNodeRuntime,
+	eligible bool,
+) ExperimentNode {
+	return ExperimentNode{
+		Process: runtime.spec,
+		Mode:    "managed",
+		Endpoint: NodeEndpoint{
+			Name: runtime.spec.Name, Address: runtime.address,
+			IsReference: true,
+		},
+		NtC: runtime.socket, Eligible: eligible, StatePolicy: "fresh",
 	}
 }
 
@@ -175,6 +260,9 @@ func runReferenceChainSyncReference(
 		return artifact, err
 	}
 	plan.ArtifactDirectory = canonical
+	runCtx, failRun := context.WithCancelCause(ctx)
+	ctx = runCtx
+	defer func() { failRun(resultErr) }()
 	resources, err := deps.acquireResources(plan.ArtifactDirectory)
 	if err != nil {
 		return artifact, fmt.Errorf(
@@ -232,6 +320,29 @@ func runReferenceChainSyncReference(
 		)
 	}
 	defer func() { resultErr = errors.Join(resultErr, materialized.Close()) }()
+	evidence, err := deps.newEvidence(
+		ctx,
+		failRun,
+		plan,
+		inputs.tracer,
+		inputs.nodes,
+		journal,
+	)
+	if err != nil {
+		return artifact, fmt.Errorf(
+			"declaring reference ChainSync evidence: %w",
+			err,
+		)
+	}
+	defer func() { resultErr = errors.Join(resultErr, evidence.Finish()) }()
+	if err = evidence.Prepare(); err != nil {
+		return artifact, fmt.Errorf(
+			"preparing reference ChainSync evidence: %w",
+			err,
+		)
+	}
+	inputs.tracer.TrackProcess = evidence.Track
+	inputs.nodes.Evidence = evidence
 
 	artifact.Tracer, err = deps.runTracer(
 		ctx,
@@ -857,9 +968,9 @@ func validateReferenceChainSyncPlan(plan NetworkExperiment) error {
 			declaredInputs[input.Path] = input.SHA256
 		}
 	}
-	if err := plan.IOProfile.Validate(
+	if err := plan.IOProfile.ValidateReferenceChainSyncEvidence(
 		plan.MeasurementNS,
-		[]string{referenceNodeExplorerName},
+		referenceNodeExplorerName,
 		declaredInputs,
 	); err != nil {
 		return err

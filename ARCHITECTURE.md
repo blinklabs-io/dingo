@@ -623,9 +623,27 @@ tracer -> explorer database preparation -> server database preparation ->
 server -> explorer sequence. Receipt-backed reduction reopens and rehashes tracer logs,
 stdout/stderr, gcstats and prepared/runtime ledger snapshots, checks their exact
 tree and lifecycle identities, and retains source clocks and namespaces from
-valid tracer records. The adapter still does not provide the IO measurement and
-evidence lifecycles,
-so the profile binding does not claim a complete runnable profile. It also binds
+valid tracer records. The reference ChainSync evidence lifecycle records
+collector, tracer, server and explorer resource baselines, binds the certified
+role prefixes to the selected-chain target and requires a positive bounded
+measurement completion. The reducer retains the tracer separately from the
+eligible node population and rejects missing or reordered sampler, readiness or
+measurement evidence. It also binds the explorer's actual selected-chain target
+record and `reference.target.final` to the exact process generation, session,
+occurrence, point, qualified clocks and measurement end. Composition calls
+`Prepare` before launch, tracks every process immediately after start, records
+readiness and calls `Start` before releasing explorer target delivery. Only the
+explorer receives the internal slot-synced shutdown option. Its exact pidfd
+generation crosses a `WNOWAIT` boundary when that natural exit occurs, retaining
+terminal cumulative counters until `End` durably appends all four sampler
+finals. Collector, tracer and ChainDB server remain alive throughout that
+barrier. Composition permits `cmd.Wait` to reap the explorer only after `End`
+returns, then records the target-final boundary before calling `Finish` and
+publishing the receipt. This removes any dependency on a future one-second tick
+after explorer exit.
+The explicit reference plan supplies production input materialization,
+pre-materialization lease acquisition and this exact process composition. It
+also binds
 every ordered standalone workload descriptor, including its
 normalized parameters, nullable pre-generator entrypoint, producer entrypoint
 and node/pool lifecycle toggles. These descriptors do not grant process or

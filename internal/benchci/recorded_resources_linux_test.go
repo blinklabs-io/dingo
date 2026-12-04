@@ -35,6 +35,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
@@ -569,8 +570,19 @@ func preparedChainSyncProfileFixture(
 	t *testing.T,
 	directory string,
 ) (experiment.IOProfileResolution, string, string) {
+	return chainSyncProfileFixture(
+		t,
+		directory,
+		"chainsync-early-byron-notracer",
+	)
+}
+
+func chainSyncProfileFixture(
+	t *testing.T,
+	directory string,
+	name string,
+) (experiment.IOProfileResolution, string, string) {
 	t.Helper()
-	const name = "chainsync-early-byron-notracer"
 	var entry experiment.IOProfileCatalogEntry
 	for _, candidate := range experiment.IOProfileCatalog() {
 		if candidate.Name == name {
@@ -580,6 +592,7 @@ func preparedChainSyncProfileFixture(
 	}
 	require.NotNil(t, entry.ChainSyncReference)
 	reference := *entry.ChainSyncReference
+	traceForwarding := !strings.HasSuffix(name, "-notracer")
 	document := map[string]any{
 		"name": name, "scenario": "chainsync", "preset": reference.Preset,
 		"cluster": nil,
@@ -617,7 +630,7 @@ func preparedChainSyncProfileFixture(
 		},
 		"workloads": []any{},
 		"node": map[string]any{
-			"utxo_lsmt": false, "ssd_directory": nil, "tracer": false,
+			"utxo_lsmt": false, "ssd_directory": nil, "tracer": traceForwarding,
 			"tracing_backend":    "trace-dispatcher",
 			"rts_flags_override": []string{}, "heap_limit": nil,
 			"shutdown_on_slot_synced":    reference.ShutdownOnSlotSynced,
@@ -679,7 +692,8 @@ func preparedChainSyncProfileFixture(
 		Tracer:    &experiment.IOProfileTracer{},
 		Workloads: []experiment.IOProfileWorkload{},
 		ReferenceNode: experiment.IOProfileReferenceNode{
-			TracingBackend: "trace-dispatcher", RTSFlagsOverride: []string{},
+			TraceForwarding: traceForwarding,
+			TracingBackend:  "trace-dispatcher", RTSFlagsOverride: []string{},
 		},
 		NodeSettings: map[string]experiment.IOProfileNodeSettings{
 			"explorer": {
@@ -1389,6 +1403,621 @@ func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
 			require.Error(t, err)
 			require.Nil(t, result)
 			require.NoFileExists(t, filepath.Join(directory, "resources.json"))
+		})
+	}
+}
+
+// referenceChainSyncTargetBlockHex is the exact mainnet Byron block at the
+// certified early-Byron target, retrieved through NtN block fetch. Its decoded
+// header hash is 2a5fd14ba10583ba912ec75e03f24179d187ab7f37dcf769558952c954af2b22.
+const referenceChainSyncTargetBlockHex = `83851a2d964a095820327fec77eb58082c55a16792d5cf9c651e5963273992a86022a74f03afb2f32084830058200e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a85820afc0da64183bf2664f3d4eec7238d524ba607faeeab24fc100eb861dba69971b83025820d36a2619a672494604e11bb447cbcf5231e9f2ba25c2169177edc941bd50ad6c5820d36a2619a672494604e11bb447cbcf5231e9f2ba25c2169177edc941bd50ad6c5820afc0da64183bf2664f3d4eec7238d524ba607faeeab24fc100eb861dba69971b58204e66280cd94d591072349bec0a3090a53aa945562efb6d08d56e53654b0e409884820a19545f5840993a8f056d2d3e50b0ac60139f10df8f8123d5f7c4817b40dac2b5dd8aa94a82e8536832e6312ddfc0787d7b5310c815655ada4fdbcf6b12297d4458eccc2dfb811a00039fff82028284005840993a8f056d2d3e50b0ac60139f10df8f8123d5f7c4817b40dac2b5dd8aa94a82e8536832e6312ddfc0787d7b5310c815655ada4fdbcf6b12297d4458eccc2dfb584089c29f8c4af27b7accbe589747820134ebbaa1caf3ce949270a3d0c7dcfd541b1def326d2ef0db780341c9e261f04890cdeef1f9c99f6d90b8edca7d3cfc09885840496b29b5c57e8ac7cffc6e8b5e40b3d260e407ad4d09792decb0a22d54da7f8828265688a18aa1a5c76d9e7477a5f4a650501409fdcd3855b300fd2e2bc3c6055840edbc87756ae902dcd2cffd66159c18f72a149cfaf9fd0e5f71bdebdfab14f6a56f77d1d7a1ac0af6156920f0c688bed88cf996b3c48d3bd00d86e7b78ec3320c8483000000826a63617264616e6f2d736c02a058204ba92aa320c60acc9ad7b9a64f2eda55c4d2ec28e604faf186708b4f0c4e8edf849fff8302a0d90102809fff82809fff81a0`
+
+func referenceChainSyncRecordingFixture(
+	t *testing.T,
+	edit func([]experiment.Record) []experiment.Record,
+) string {
+	t.Helper()
+	directory := t.TempDir()
+	profile, input, digest := chainSyncProfileFixture(
+		t,
+		directory,
+		"chainsync-early-byron",
+	)
+	return resourceRecordingFixtureAt(
+		t,
+		directory,
+		false,
+		func(rows []experiment.Record) []experiment.Record {
+			rows = pairedResourceFixture(t, rows)
+			var template struct {
+				Identity experiment.ProcessIdentity `json:"identity"`
+				Spec     experiment.ProcessSpec     `json:"spec"`
+			}
+			for _, row := range rows {
+				if row.Source == "node" && row.Kind == "process.start" {
+					require.NoError(t, json.Unmarshal(row.Data, &template))
+					break
+				}
+			}
+			require.NotZero(t, template.Identity.PID)
+			makeProcess := func(
+				name string,
+				pid int,
+				startTicks uint64,
+			) (experiment.ProcessSpec, experiment.ProcessIdentity) {
+				spec := template.Spec
+				spec.Name = name
+				spec.Directory = directory
+				spec.StateDirectory = filepath.Join(directory, name)
+				spec.Arguments = []string{"--config", input}
+				spec.InputFiles = map[string]string{input: digest}
+				identity := template.Identity
+				identity.PID = pid
+				identity.StartTicks = startTicks
+				identity.WorkingDirectory = directory
+				identity.Arguments = append(
+					[]string{spec.Executable},
+					spec.Arguments...,
+				)
+				return spec, identity
+			}
+			tracerSpec, tracerIdentity := makeProcess(
+				"reference-tracer",
+				19,
+				29,
+			)
+			serverSpec, serverIdentity := makeProcess(
+				"node-0",
+				20,
+				30,
+			)
+			explorerSpec, explorerIdentity := makeProcess(
+				"explorer",
+				21,
+				31,
+			)
+			explorerSpec.WaitBeforeReap = true
+			makeNode := func(
+				spec experiment.ProcessSpec,
+				address string,
+			) resourceNodePlan {
+				node := resourceNodePlan{
+					Process: spec, Mode: "managed", StatePolicy: "fresh",
+					NtC: filepath.Join(directory, spec.Name+".socket"),
+				}
+				node.Endpoint.Name = spec.Name
+				node.Endpoint.Address = address
+				node.Endpoint.IsReference = true
+				node.Eligible = spec.Name == "explorer"
+				return node
+			}
+			plan := resourcePlan{
+				ArtifactDirectory: directory,
+				Version:           1,
+				ID:                "reference-chainsync-fixture",
+				NetworkMagic:      764824073,
+				MeasurementNS:     profile.MeasurementNS,
+				ReadinessNS:       int64(time.Second),
+				DrainNS:           int64(time.Second),
+				HostCachePolicy:   "uncontrolled",
+				Nodes: []resourceNodePlan{
+					makeNode(serverSpec, "127.0.0.1:3001"),
+					makeNode(explorerSpec, "127.0.0.1:3002"),
+				},
+				Workload:  "chainsync",
+				IOProfile: &profile,
+				ChainSyncReference: &experiment.ChainSyncReferencePlan{
+					Tracer: tracerSpec, ChainDBServer: "node-0", Explorer: "explorer",
+				},
+			}
+			var (
+				collectorPrefix, collectorSamples, collectorFinal []experiment.Record
+				collectorFinalCounter                             experiment.Record
+				hostFinal, start, end                             experiment.Record
+				tracerPrefix, tracerSamples, tracerFinal          []experiment.Record
+				tracerFinalCounter                                experiment.Record
+				serverPrefix, serverSamples, serverFinal          []experiment.Record
+				serverFinalCounter                                experiment.Record
+				explorerPrefix, explorerSamples, explorerFinal    []experiment.Record
+				explorerFinalCounter                              experiment.Record
+				tracerStreams, serverStreams, explorerStreams     []experiment.Record
+			)
+			for _, row := range rows[1:] {
+				if row.Kind == "trial.measurement.start" ||
+					row.Kind == "trial.measurement.end" {
+					var boundary experiment.MeasurementBoundary
+					require.NoError(t, json.Unmarshal(row.Data, &boundary))
+					boundary.DurationNS = profile.MeasurementNS
+					row.Data = fixtureJSON(t, boundary)
+				}
+				switch {
+				case row.Source == "controller" && row.Kind == "trial.measurement.start":
+					start = row
+				case row.Source == "controller" && row.Kind == "trial.measurement.end":
+					end = row
+				case row.Kind == "host.clock.final":
+					hostFinal = row
+				case row.Source == "benchmark-collector" && row.Kind == "resource.sample":
+					collectorSamples = append(collectorSamples, row)
+				case row.Source == "benchmark-collector" && row.Kind == "resource.sampler.final":
+					collectorFinal = append(collectorFinal, row)
+				case row.Source == "benchmark-collector" ||
+					row.Source == "controller" && row.Kind == "collector.declaration":
+					collectorPrefix = append(collectorPrefix, row)
+				case row.Source == "node" || strings.HasPrefix(row.Source, "node."):
+					copies := []struct {
+						name     string
+						spec     experiment.ProcessSpec
+						identity experiment.ProcessIdentity
+						prefix   *[]experiment.Record
+						samples  *[]experiment.Record
+						final    *[]experiment.Record
+						streams  *[]experiment.Record
+					}{
+						{"reference-tracer", tracerSpec, tracerIdentity, &tracerPrefix, &tracerSamples, &tracerFinal, &tracerStreams},
+						{"node-0", serverSpec, serverIdentity, &serverPrefix, &serverSamples, &serverFinal, &serverStreams},
+						{"explorer", explorerSpec, explorerIdentity, &explorerPrefix, &explorerSamples, &explorerFinal, &explorerStreams},
+					}
+					for _, copy := range copies {
+						cloned := preparedChainSyncNodeRow(
+							t,
+							directory,
+							row,
+							copy.name,
+							copy.spec,
+							copy.identity,
+						)
+						switch row.Kind {
+						case "process.start", "resource.sampler.start":
+							*copy.prefix = append(*copy.prefix, cloned)
+						case "resource.sample":
+							*copy.samples = append(*copy.samples, cloned)
+						case "resource.sampler.final":
+							*copy.final = append(*copy.final, cloned)
+						default:
+							*copy.streams = append(*copy.streams, cloned)
+						}
+					}
+				}
+			}
+			var endBoundary experiment.MeasurementBoundary
+			require.NoError(t, json.Unmarshal(end.Data, &endBoundary))
+			finalCounter := func(sampleRow experiment.Record) experiment.Record {
+				var sample experiment.ResourceSample
+				require.NoError(t, json.Unmarshal(sampleRow.Data, &sample))
+				sample.CounterStartNS = sample.CounterEndNS + 10_000_000
+				sample.CounterEndNS = sample.CounterStartNS + 10_000_000
+				sample.ElapsedNS = sample.CounterEndNS
+				sample.IntervalNS = 0
+				sample.ReadNS = 10_000_000
+				sample.Scheduled = sample.Scheduled.Add(20 * time.Millisecond)
+				sample.At = sample.Scheduled.Add(10 * time.Millisecond)
+				sample.Clock.At = sample.Scheduled
+				if sample.HostClock != nil {
+					sample.HostClock.BeforeNS += int64(20 * time.Millisecond)
+					sample.HostClock.AfterNS += int64(20 * time.Millisecond)
+					sample.HostClock.WallUTC = sample.HostClock.WallUTC.Add(
+						20 * time.Millisecond,
+					)
+				}
+				sampleRow.Kind = "resource.final_counter"
+				sampleRow.Data = fixtureJSON(t, sample)
+				return sampleRow
+			}
+			collectorFinalCounter = finalCounter(
+				collectorSamples[len(collectorSamples)-1],
+			)
+			tracerFinalCounter = finalCounter(
+				tracerSamples[len(tracerSamples)-1],
+			)
+			serverFinalCounter = finalCounter(
+				serverSamples[len(serverSamples)-1],
+			)
+			explorerFinalCounter = finalCounter(
+				explorerSamples[len(explorerSamples)-1],
+			)
+			var explorerTerminal experiment.ResourceSample
+			require.NoError(
+				t,
+				json.Unmarshal(explorerFinalCounter.Data, &explorerTerminal),
+			)
+			explorerTerminal.Terminal = true
+			explorerTerminal.GaugesCarried = true
+			explorerFinalCounter.Data = fixtureJSON(t, explorerTerminal)
+			ready := experiment.Record{
+				Source: "controller", Kind: "trial.reference.ready",
+				Data: fixtureJSON(t, experiment.ChainSyncReferenceReadiness{
+					ChainDBServer: profile.ChainSync.ChainDBServer.CertifiedPrefix,
+					Explorer:      profile.ChainSync.Explorer.CertifiedPrefix,
+				}),
+			}
+			completion := experiment.Record{
+				Source: "controller",
+				Kind:   "trial.measurement.chainsync_reference",
+				Data: fixtureJSON(t, experiment.ChainSyncReferenceMeasurement{
+					Target:     profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip,
+					ObservedAt: endBoundary.Scheduled,
+					DurationNS: endBoundary.ScheduledNS - 150_000_000,
+				}),
+			}
+			var collectorIdentity experiment.ProcessIdentity
+			for _, row := range collectorPrefix {
+				if row.Kind != "process.attach" {
+					continue
+				}
+				var attached struct {
+					Identity experiment.ProcessIdentity `json:"identity"`
+				}
+				require.NoError(t, json.Unmarshal(row.Data, &attached))
+				collectorIdentity = attached.Identity
+			}
+			require.NotZero(t, collectorIdentity.PID)
+			observedAt := endBoundary.Scheduled
+			target := profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip
+			targetHash, err := hex.DecodeString(target.Hash)
+			require.NoError(t, err)
+			blockCBOR, err := hex.DecodeString(referenceChainSyncTargetBlockHex)
+			require.NoError(t, err)
+			observerBlock, err := gledger.NewBlockFromCbor(
+				1,
+				blockCBOR,
+			)
+			require.NoError(t, err)
+			observerHeader := experiment.RecordedBodyHeader{
+				Slot:     observerBlock.SlotNumber(),
+				Number:   observerBlock.BlockNumber(),
+				Era:      observerBlock.Era().Name,
+				Hash:     observerBlock.Hash().Bytes(),
+				Parent:   observerBlock.PrevHash().Bytes(),
+				BodySize: observerBlock.BlockBodySize(),
+			}
+			require.Equal(t, target.Slot, observerHeader.Slot)
+			require.Equal(t, targetHash, observerHeader.Hash)
+			hostClock := experiment.HostClockPair{
+				BeforeNS: 1,
+				AfterNS:  2,
+				WallUTC:  observedAt.Add(10 * time.Millisecond),
+			}
+			clock := experiment.ClockQuality{
+				At: observedAt.Add(20 * time.Millisecond), Synchronized: true,
+				UncertaintyNS: 1,
+			}
+			evidence := referenceTargetEvidence{
+				Source: "node-to-client", Endpoint: plan.Nodes[1].NtC,
+				Session: 1, Occurrence: 1, Point: target,
+				ObservedAt: observedAt, ObservedMonotonicNS: int64(time.Second),
+				Controller: collectorIdentity,
+				PeerCredentials: experiment.UnixPeerCredentials{
+					PID: explorerIdentity.PID,
+				},
+				Process: explorerIdentity, ProcessGeneration: explorerSpec.Generation,
+				HostClock: hostClock, Clock: clock,
+			}
+			selectedSource := "explorer.selected_chain"
+			connect := experiment.Record{
+				Source: selectedSource, Session: 1, Kind: "chain.connect_attempt",
+				Occurrence: observedAt.Add(-300 * time.Millisecond),
+				Data: fixtureJSON(t, map[string]any{
+					"Name": "explorer", "Address": plan.Nodes[1].NtC,
+					"IsReference": true,
+				}),
+			}
+			connected := experiment.Record{
+				Source: selectedSource, Session: 1, Kind: "chain.connected",
+				Occurrence: observedAt.Add(-200 * time.Millisecond),
+				Data:       fixtureJSON(t, map[string]any{}),
+			}
+			rollForward := experiment.Record{
+				Source: selectedSource, Session: 1, Kind: "chain.roll_forward",
+				Occurrence: observedAt,
+				Data: fixtureJSON(t, map[string]any{
+					"header":     observerHeader,
+					"tip":        map[string]any{"slot": target.Slot, "hash": targetHash},
+					"block_type": uint(1), "block_cbor": blockCBOR,
+					"endpoint": plan.Nodes[1].NtC,
+					"peer": map[string]any{
+						"Credentials": evidence.PeerCredentials,
+						"Process":     explorerIdentity,
+					},
+				}),
+			}
+			disconnect := experiment.Record{
+				Source: selectedSource, Session: 1, Kind: "chain.disconnect",
+				Occurrence: observedAt.Add(30 * time.Millisecond),
+				Data: fixtureJSON(t, map[string]any{
+					"error": "<nil>", "established": true,
+				}),
+			}
+			exitedAt := observedAt.Add(100 * time.Millisecond)
+			targetBoundary := experiment.Record{
+				Source: selectedSource, Session: 1, Kind: "reference.target.final",
+				Occurrence: exitedAt,
+				Data: fixtureJSON(t, referenceTargetBoundary{
+					Evidence: evidence, ExitedAt: exitedAt,
+					ExitedMonotonicNS: evidence.ObservedMonotonicNS + int64(100*time.Millisecond),
+				}),
+			}
+			result := []experiment.Record{{
+				Source: "controller", Kind: "trial.preparation",
+				Data: fixturePreparedPlanJSON(t, plan),
+			}}
+			result = append(result, collectorPrefix...)
+			result = append(result, collectorSamples[0])
+			result = append(result, tracerPrefix...)
+			result = append(result, tracerSamples[0])
+			result = append(result, serverPrefix...)
+			result = append(result, serverSamples[0])
+			result = append(result, explorerPrefix...)
+			result = append(result, explorerSamples[0], ready, start, connect, connected)
+			result = append(result, collectorSamples[1:]...)
+			result = append(result, tracerSamples[1:]...)
+			result = append(result, serverSamples[1:]...)
+			result = append(result, explorerSamples[1:]...)
+			result = append(result, rollForward, disconnect)
+			result = append(
+				result,
+				collectorFinalCounter,
+				tracerFinalCounter,
+				serverFinalCounter,
+				explorerFinalCounter,
+			)
+			result = append(result, tracerFinal...)
+			result = append(result, serverFinal...)
+			result = append(result, explorerFinal...)
+			result = append(result, collectorFinal...)
+			result = append(result, completion, end, targetBoundary)
+			result = append(result, tracerStreams...)
+			result = append(result, serverStreams...)
+			result = append(result, explorerStreams...)
+			result = append(result, hostFinal)
+			if edit != nil {
+				result = edit(result)
+			}
+			return result
+		},
+	)
+}
+
+func TestReferenceChainSyncRecordingRequiresTracerAndMeasurementEvidence(
+	t *testing.T,
+) {
+	t.Parallel()
+	valid := referenceChainSyncRecordingFixture(t, nil)
+	result, err := ReadResourceRecording(valid)
+	require.NoError(t, err)
+	require.Len(t, result.Nodes, 2)
+	require.NotNil(t, result.Tracer)
+	require.Equal(t, "reference-tracer", result.Tracer.Name)
+	require.False(t, result.Tracer.Eligible)
+	require.NotNil(t, result.Collector)
+	require.NotNil(t, result.ReferenceChainSyncTarget)
+	require.EqualValues(t, 1, result.ReferenceChainSyncTarget.Session)
+	require.EqualValues(t, 1, result.ReferenceChainSyncTarget.Occurrence)
+	require.EqualValues(t, 1, result.ReferenceChainSyncTarget.ProcessGeneration)
+	require.NotEmpty(t, result.ReferenceChainSyncTarget.Point.Hash)
+	require.Less(
+		t,
+		result.ReferenceChainSyncTarget.TargetJournalSequence,
+		result.ReferenceChainSyncTarget.BoundaryJournalSequence,
+	)
+
+	mutateTargetBoundary := func(
+		rows []experiment.Record,
+		mutate func(*referenceTargetBoundary),
+	) []experiment.Record {
+		for index := range rows {
+			if rows[index].Kind != "reference.target.final" {
+				continue
+			}
+			var boundary referenceTargetBoundary
+			require.NoError(t, json.Unmarshal(rows[index].Data, &boundary))
+			mutate(&boundary)
+			rows[index].Data = fixtureJSON(t, boundary)
+			return rows
+		}
+		panic("missing reference target boundary")
+	}
+	for _, test := range []struct {
+		name    string
+		kind    string
+		message string
+	}{
+		{
+			name: "missing tracer sampler final", kind: "resource.sampler.final",
+			message: "reference ChainSync lifecycle lacks a completed final counter",
+		},
+		{
+			name: "missing measurement completion", kind: "trial.measurement.chainsync_reference",
+			message: "reference ChainSync completion lacks a positive bounded measurement window",
+		},
+		{
+			name: "missing readiness", kind: "trial.reference.ready",
+			message: "reference ChainSync measurement precedes readiness",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			directory := referenceChainSyncRecordingFixture(
+				t,
+				func(rows []experiment.Record) []experiment.Record {
+					return slices.DeleteFunc(rows, func(row experiment.Record) bool {
+						if test.kind == "resource.sampler.final" {
+							return row.Source == "reference-tracer" && row.Kind == test.kind
+						}
+						return row.Kind == test.kind
+					})
+				},
+			)
+			_, err := ReadResourceRecording(directory)
+			require.ErrorContains(t, err, test.message)
+		})
+	}
+
+	for _, test := range []struct {
+		name    string
+		message string
+		edit    func([]experiment.Record) []experiment.Record
+	}{
+		{
+			name:    "missing selected target",
+			message: "lacks sealed selected-chain evidence",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return slices.DeleteFunc(rows, func(row experiment.Record) bool {
+					return row.Source == "explorer.selected_chain" &&
+						row.Kind == "chain.roll_forward"
+				})
+			},
+		},
+		{
+			name:    "missing target boundary",
+			message: "lacks sealed selected-chain evidence",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return slices.DeleteFunc(rows, func(row experiment.Record) bool {
+					return row.Source == "explorer.selected_chain" &&
+						row.Kind == "reference.target.final"
+				})
+			},
+		},
+		{
+			name:    "wrong explorer generation",
+			message: "differs from its exact process generation",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return mutateTargetBoundary(rows, func(boundary *referenceTargetBoundary) {
+					boundary.Evidence.ProcessGeneration++
+				})
+			},
+		},
+		{
+			name:    "wrong target session",
+			message: "differs from its exact process generation",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return mutateTargetBoundary(rows, func(boundary *referenceTargetBoundary) {
+					boundary.Evidence.Session++
+				})
+			},
+		},
+		{
+			name:    "wrong target occurrence",
+			message: "differs from its exact process generation",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return mutateTargetBoundary(rows, func(boundary *referenceTargetBoundary) {
+					boundary.Evidence.Occurrence++
+				})
+			},
+		},
+		{
+			name:    "wrong target hash",
+			message: "differs from its exact process generation",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return mutateTargetBoundary(rows, func(boundary *referenceTargetBoundary) {
+					boundary.Evidence.Point.Hash = strings.Repeat("f", 64)
+				})
+			},
+		},
+		{
+			name:    "invalid target block CBOR",
+			message: "decode",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				for index := range rows {
+					if rows[index].Source != "explorer.selected_chain" ||
+						rows[index].Kind != "chain.roll_forward" {
+						continue
+					}
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(rows[index].Data, &fields))
+					fields["block_cbor"] = json.RawMessage(`"/w=="`)
+					rows[index].Data = fixtureJSON(t, fields)
+					return rows
+				}
+				panic("missing reference target block")
+			},
+		},
+		{
+			name:    "target header differs from block CBOR",
+			message: "header differs from its original full block CBOR",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				for index := range rows {
+					if rows[index].Source != "explorer.selected_chain" ||
+						rows[index].Kind != "chain.roll_forward" {
+						continue
+					}
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(rows[index].Data, &fields))
+					var header experiment.RecordedBodyHeader
+					require.NoError(t, json.Unmarshal(fields["header"], &header))
+					header.BodySize++
+					fields["header"] = fixtureJSON(t, header)
+					rows[index].Data = fixtureJSON(t, fields)
+					return rows
+				}
+				panic("missing reference target block")
+			},
+		},
+		{
+			name:    "contradictory target clock",
+			message: "lacks qualified clock evidence",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return mutateTargetBoundary(rows, func(boundary *referenceTargetBoundary) {
+					boundary.Evidence.Clock.Status = 0x40
+				})
+			},
+		},
+		{
+			name:    "missing explorer final counter",
+			message: "lacks a completed final counter",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				return slices.DeleteFunc(rows, func(row experiment.Record) bool {
+					return row.Source == "explorer" &&
+						row.Kind == "resource.final_counter"
+				})
+			},
+		},
+		{
+			name:    "explorer final counter is not terminal",
+			message: "invalid identity, bracket or quality",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				for index := range rows {
+					if rows[index].Source != "explorer" ||
+						rows[index].Kind != "resource.final_counter" {
+						continue
+					}
+					var sample experiment.ResourceSample
+					require.NoError(t, json.Unmarshal(rows[index].Data, &sample))
+					sample.Terminal = false
+					rows[index].Data = fixtureJSON(t, sample)
+					return rows
+				}
+				panic("missing explorer final counter")
+			},
+		},
+		{
+			name:    "explorer sampler final follows measurement",
+			message: "final counter does not bracket measurement end",
+			edit: func(rows []experiment.Record) []experiment.Record {
+				final := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Source == "explorer" &&
+						row.Kind == "resource.sampler.final"
+				})
+				measurement := slices.IndexFunc(rows, func(row experiment.Record) bool {
+					return row.Kind == "trial.measurement.chainsync_reference"
+				})
+				if final < 0 || measurement < 0 {
+					panic("missing explorer final or measurement")
+				}
+				row := rows[final]
+				rows = slices.Delete(rows, final, final+1)
+				measurement = slices.IndexFunc(rows, func(candidate experiment.Record) bool {
+					return candidate.Kind == "trial.measurement.chainsync_reference"
+				})
+				return slices.Insert(rows, measurement+1, row)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			directory := referenceChainSyncRecordingFixture(t, test.edit)
+			_, err := ReadResourceRecording(directory)
+			require.ErrorContains(t, err, test.message)
 		})
 	}
 }

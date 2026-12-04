@@ -66,13 +66,18 @@ func runReferenceNodeFixture(arguments []string) int {
 		values[arguments[index]] = arguments[index+1]
 		index++
 	}
+	role := os.Getenv("TRACE_DISPATCHER_LOGGING_HOSTNAME")
 	for _, name := range []string{
 		"--config", "--database-path", "--topology", "--host-addr", "--port",
-		"--socket-path", "--tracer-socket-path-connect", "--shutdown-on-slot-synced",
+		"--socket-path", "--tracer-socket-path-connect",
 	} {
 		if values[name] == "" {
 			return 4
 		}
+	}
+	if role == referenceNodeExplorerName &&
+		values["--shutdown-on-slot-synced"] == "" {
+		return 4
 	}
 	data, err := os.ReadFile(values["--config"])
 	if err != nil {
@@ -118,6 +123,10 @@ func runReferenceNodeFixture(arguments []string) int {
 	if err = tracer.Close(); err != nil {
 		return 12
 	}
+	if role == referenceNodeServerName &&
+		values["--shutdown-on-slot-synced"] != "" {
+		return 25
+	}
 	go acceptReferenceNodeFixture(tcpListener)
 	targetObserved := make(chan struct{})
 	var targetOnce sync.Once
@@ -138,7 +147,7 @@ func runReferenceNodeFixture(arguments []string) int {
 			return 0
 		}
 	}
-	if os.Getenv("TRACE_DISPATCHER_LOGGING_HOSTNAME") == referenceNodeExplorerName {
+	if role == referenceNodeExplorerName {
 		select {
 		case <-targetObserved:
 			if err = writeReferenceNodeFixtureOutputs(
@@ -410,8 +419,105 @@ type referenceNodeFixtureTargetObserver struct {
 	controller experiment.ProcessIdentity
 	journal    *experiment.Journal
 	process    chan *experiment.Process
+	release    chan func(referenceNodeTargetEvidence) error
 	result     chan referenceNodeTargetResult
 	stopOnce   sync.Once
+}
+
+type referenceNodeFixtureEvidence struct {
+	mu         sync.Mutex
+	events     []string
+	processes  map[string]*experiment.Process
+	endErr     error
+	endStarted chan struct{}
+	releaseEnd chan struct{}
+	endOnce    sync.Once
+}
+
+func (e *referenceNodeFixtureEvidence) Track(process *experiment.Process) error {
+	if process == nil || process.Spec.Generation != 1 {
+		return errors.New("fixture evidence received the wrong process generation")
+	}
+	if err := process.Alive(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.processes == nil {
+		e.processes = make(map[string]*experiment.Process, 2)
+	}
+	if e.processes[process.Spec.Name] != nil {
+		return errors.New("fixture evidence tracked a process twice")
+	}
+	e.processes[process.Spec.Name] = process
+	e.events = append(e.events, "track-"+process.Spec.Name)
+	return nil
+}
+
+func (e *referenceNodeFixtureEvidence) Ready(
+	mithrilidentity.Prefix,
+	mithrilidentity.Prefix,
+) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.processes) != 2 {
+		return errors.New("fixture evidence readiness lacks both nodes")
+	}
+	e.events = append(e.events, "ready")
+	return nil
+}
+
+func (e *referenceNodeFixtureEvidence) Start() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, "start")
+	return nil
+}
+
+func (e *referenceNodeFixtureEvidence) End(
+	referenceNodeTargetEvidence,
+) error {
+	if e.endStarted != nil {
+		e.endOnce.Do(func() { close(e.endStarted) })
+	}
+	if e.releaseEnd != nil {
+		<-e.releaseEnd
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, process := range e.processes {
+		var err error
+		if process.Spec.WaitBeforeReap {
+			wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err = process.AwaitTerminal(wait)
+			cancel()
+		} else {
+			err = process.Alive()
+		}
+		if err != nil {
+			return fmt.Errorf(
+				"fixture evidence process %s lacks its final boundary: %w",
+				process.Spec.Name,
+				err,
+			)
+		}
+	}
+	e.events = append(e.events, "end")
+	return e.endErr
+}
+
+func (e *referenceNodeFixtureEvidence) Events() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.events...)
+}
+
+func (e *referenceNodeFixtureEvidence) Process(
+	name string,
+) *experiment.Process {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.processes[name]
 }
 
 func startReferenceNodeFixtureTargetObserver(
@@ -429,6 +535,7 @@ func startReferenceNodeFixtureTargetObserver(
 		ctx: runCtx, cancel: cancel, socket: socket, target: target,
 		started: time.Now(), controller: controller, journal: journal,
 		process: make(chan *experiment.Process, 1),
+		release: make(chan func(referenceNodeTargetEvidence) error, 1),
 		result:  make(chan referenceNodeTargetResult, 1),
 	}
 	go observer.run()
@@ -459,6 +566,26 @@ func (o *referenceNodeFixtureTargetObserver) run() {
 		o.result <- referenceNodeTargetResult{Err: context.Cause(o.ctx)}
 		return
 	}
+	if _, err := io.WriteString(connection, "observe\n"); err != nil {
+		o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
+		return
+	}
+	if unix, ok := connection.(*net.UnixConn); ok {
+		if err := unix.CloseWrite(); err != nil {
+			o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
+			return
+		}
+	}
+	var point mithrilidentity.Point
+	err := errors.Join(json.NewDecoder(connection).Decode(&point), connection.Close())
+	if err != nil {
+		o.result <- referenceNodeTargetResult{Err: err}
+		return
+	}
+	if point != o.target {
+		o.result <- referenceNodeTargetResult{Err: fmt.Errorf("unexpected target: %+v", point)}
+		return
+	}
 	observed := time.Now()
 	hash, err := hex.DecodeString(o.target.Hash)
 	if err != nil {
@@ -486,29 +613,9 @@ func (o *referenceNodeFixtureTargetObserver) run() {
 		o.result <- referenceNodeTargetResult{Err: err}
 		return
 	}
-	if _, err := io.WriteString(connection, "observe\n"); err != nil {
-		o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
-		return
-	}
-	if unix, ok := connection.(*net.UnixConn); ok {
-		if err := unix.CloseWrite(); err != nil {
-			o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
-			return
-		}
-	}
-	var point mithrilidentity.Point
-	err = errors.Join(json.NewDecoder(connection).Decode(&point), connection.Close())
-	if err != nil {
-		o.result <- referenceNodeTargetResult{Err: err}
-		return
-	}
-	if point != o.target {
-		o.result <- referenceNodeTargetResult{Err: fmt.Errorf("unexpected target: %+v", point)}
-		return
-	}
-	o.result <- referenceNodeTargetResult{Evidence: referenceNodeTargetEvidence{
+	evidence := referenceNodeTargetEvidence{
 		Source: "node-to-client", Endpoint: o.socket, Session: 1,
-		Occurrence: 1, Point: point, ObservedAt: observed.UTC(),
+		Occurrence: 1, Point: o.target, ObservedAt: observed.UTC(),
 		ObservedMonotonicNS: observed.Sub(o.started).Nanoseconds(),
 		Controller:          o.controller,
 		PeerCredentials: experiment.UnixPeerCredentials{
@@ -521,7 +628,19 @@ func (o *referenceNodeFixtureTargetObserver) run() {
 			At: time.Now().UTC(), Synchronized: true,
 		},
 		observerStarted: o.started,
-	}}
+	}
+	var release func(referenceNodeTargetEvidence) error
+	select {
+	case release = <-o.release:
+	case <-o.ctx.Done():
+		o.result <- referenceNodeTargetResult{Err: context.Cause(o.ctx)}
+		return
+	}
+	if err = release(evidence); err != nil {
+		o.result <- referenceNodeTargetResult{Err: err}
+		return
+	}
+	o.result <- referenceNodeTargetResult{Evidence: evidence}
 }
 
 func (o *referenceNodeFixtureTargetObserver) Bind(process *experiment.Process) error {
@@ -533,6 +652,20 @@ func (o *referenceNodeFixtureTargetObserver) Bind(process *experiment.Process) e
 		return nil
 	default:
 		return errors.New("fixture target observer process changed")
+	}
+}
+
+func (o *referenceNodeFixtureTargetObserver) Release(
+	onTarget func(referenceNodeTargetEvidence) error,
+) error {
+	if onTarget == nil {
+		return errors.New("fixture target observer release callback is nil")
+	}
+	select {
+	case o.release <- onTarget:
+		return nil
+	default:
+		return errors.New("fixture target observer was released more than once")
 	}
 }
 
@@ -688,10 +821,11 @@ func TestReferenceNodePlanPinsWorkbenchProcessesAndPreparedDatabases(t *testing.
 		"--socket-path", filepath.Join(plan.ChainDBServer.WorkingDirectory, "node.socket"),
 		"--tracer-socket-path-connect", tracer.SocketPath,
 		"+RTS", "-scardano-node.gcstats", "-RTS",
-		"--shutdown-on-slot-synced", "237599",
 	}, server.spec.Arguments)
 	require.Equal(t, fmt.Sprintf("127.0.0.1:%d", plan.ExplorerPort), explorer.address)
 	require.Equal(t, []string{"--shutdown-on-slot-synced", "237599"}, explorer.spec.Arguments[len(explorer.spec.Arguments)-2:])
+	require.False(t, server.spec.WaitBeforeReap)
+	require.True(t, explorer.spec.WaitBeforeReap)
 	require.Equal(t, []string{"TRACE_DISPATCHER_LOGGING_HOSTNAME=node-0"}, server.spec.Environment)
 	require.Len(t, server.spec.InputFiles, 7)
 	plan.ChainDBServer.Configuration.SHA256 = strings.Repeat("0", 64)
@@ -924,6 +1058,116 @@ func TestReferenceNodeLifecycleOwnsReadinessCompletionAndEvidence(t *testing.T) 
 	require.Len(t, artifact.Explorer.RuntimeLedger, 1)
 	require.NotEmpty(t, artifact.Explorer.RuntimeLedger[0].SHA256)
 	require.Contains(t, journalData.String(), `"kind":"reference.nodes.final"`)
+}
+
+func TestReferenceNodeLifecycleKeepsPreparedServerAliveThroughTargetExit(
+	t *testing.T,
+) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	evidence := &referenceNodeFixtureEvidence{}
+	plan.Evidence = evidence
+	journalData := &strings.Builder{}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	artifact, err := runReferenceChainSyncNodes(
+		ctx,
+		plan,
+		tracer,
+		experiment.NewJournal(journalData),
+	)
+	require.NoError(t, err)
+	require.True(t, artifact.Explorer.NaturalTargetTermination)
+	require.Equal(t, []string{
+		"track-node-0",
+		"track-explorer",
+		"ready",
+		"start",
+		"end",
+	}, evidence.Events())
+	require.Contains(t, journalData.String(), `"kind":"reference.target.final"`)
+}
+
+func TestReferenceNodeLifecycleRetainsTerminalExitUntilEvidenceEnds(
+	t *testing.T,
+) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	evidence := &referenceNodeFixtureEvidence{
+		endStarted: make(chan struct{}),
+		releaseEnd: make(chan struct{}),
+	}
+	released := false
+	defer func() {
+		if !released {
+			close(evidence.releaseEnd)
+		}
+	}()
+	plan.Evidence = evidence
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type result struct {
+		artifact referenceNodeLifecycleArtifact
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		artifact, err := runReferenceChainSyncNodes(
+			ctx,
+			plan,
+			tracer,
+			experiment.NewJournal(io.Discard),
+		)
+		done <- result{artifact: artifact, err: err}
+	}()
+	select {
+	case <-evidence.endStarted:
+	case <-ctx.Done():
+		t.Fatal(context.Cause(ctx))
+	}
+	explorer := evidence.Process(referenceNodeExplorerName)
+	require.NotNil(t, explorer)
+	require.NoError(t, explorer.AwaitTerminal(ctx))
+	require.Never(t, func() bool {
+		_, completed := explorer.CompletionTime()
+		return completed
+	}, 250*time.Millisecond, 10*time.Millisecond)
+	close(evidence.releaseEnd)
+	released = true
+	outcome := <-done
+	require.NoError(t, outcome.err)
+	require.True(t, outcome.artifact.Explorer.NaturalTargetTermination)
+}
+
+func TestReferenceNodeLifecycleCleansUpWhenEvidenceEndFails(t *testing.T) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	serverPort, explorerPort := plan.ChainDBServerPort, plan.ExplorerPort
+	evidence := &referenceNodeFixtureEvidence{
+		endErr: errors.New("final counter failed"),
+	}
+	plan.Evidence = evidence
+	journalData := &strings.Builder{}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	artifact, err := runReferenceChainSyncNodes(
+		ctx,
+		plan,
+		tracer,
+		experiment.NewJournal(journalData),
+	)
+	require.ErrorContains(t, err, "final counter failed")
+	require.False(t, artifact.Explorer.NaturalTargetTermination)
+	require.True(t, artifact.ChainDBServer.OwnerTerminated)
+	require.False(t, artifact.Explorer.OwnerTerminated)
+	explorer := evidence.Process(referenceNodeExplorerName)
+	require.NotNil(t, explorer)
+	_, completed := explorer.CompletionTime()
+	require.True(t, completed)
+	require.Error(t, explorer.Alive())
+	require.NotContains(t, journalData.String(), `"kind":"reference.target.final"`)
+	require.Error(t, plan.Resources.Validate(
+		plan.ArtifactDirectory,
+		serverPort,
+		explorerPort,
+	))
 }
 
 func TestReferenceNodeLifecycleStartsObserverBeforeExplorer(t *testing.T) {

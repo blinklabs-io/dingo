@@ -87,6 +87,9 @@ func TestReferenceNodeTargetObserverStartsBeforeEndpointAndBindsExactSource(
 		Spec: experiment.ProcessSpec{Generation: 7}, Identity: identity,
 	}
 	require.NoError(t, observer.Bind(process))
+	require.NoError(t, observer.Release(func(referenceNodeTargetEvidence) error {
+		return nil
+	}))
 	evidence, err := observer.Wait(ctx)
 	require.NoError(t, err)
 	require.Equal(t, target, evidence.Point)
@@ -181,12 +184,12 @@ func TestReferenceNodeTargetObserverRejectsRelabeledPeerGeneration(t *testing.T)
 		observers: &ChainObservers{
 			cancel: func() {}, joined: joined,
 		},
-		matched: make(chan referenceNodeTargetOccurrence, 1),
+		matched: make(chan referenceNodeTargetEvidence, 1),
 	}
 	require.NoError(t, observer.Bind(&experiment.Process{
 		Spec: experiment.ProcessSpec{Generation: 9}, Identity: wrong,
 	}))
-	observer.matched <- referenceNodeTargetOccurrence{
+	_, err = observer.targetEvidence(referenceNodeTargetOccurrence{
 		observation: ChainObservation{
 			Session: 1, At: started.Add(time.Millisecond),
 		},
@@ -196,8 +199,7 @@ func TestReferenceNodeTargetObserverRejectsRelabeledPeerGeneration(t *testing.T)
 			At: time.Now().UTC(), Synchronized: true,
 		},
 		peer: identity,
-	}
-	_, err = observer.Wait(t.Context())
+	})
 	require.ErrorContains(t, err, "invalid reference node target occurrence")
 }
 
@@ -215,7 +217,7 @@ func TestReferenceNodeTargetObserverJoinsCallbacksBeforeNoMatch(t *testing.T) {
 		observers: &ChainObservers{
 			cancel: stop, joined: joined,
 		},
-		matched: make(chan referenceNodeTargetOccurrence, 1),
+		matched: make(chan referenceNodeTargetEvidence, 1),
 	}
 	process := &experiment.Process{
 		Spec: experiment.ProcessSpec{Generation: 4}, Identity: identity,
@@ -229,7 +231,7 @@ func TestReferenceNodeTargetObserverJoinsCallbacksBeforeNoMatch(t *testing.T) {
 		result <- referenceNodeTargetResult{Evidence: evidence, Err: waitErr}
 	}()
 	<-stopStarted
-	observer.matched <- referenceNodeTargetOccurrence{
+	evidence, err := observer.targetEvidence(referenceNodeTargetOccurrence{
 		observation: ChainObservation{
 			Session: 2, At: started.Add(time.Millisecond),
 		},
@@ -239,7 +241,9 @@ func TestReferenceNodeTargetObserverJoinsCallbacksBeforeNoMatch(t *testing.T) {
 			At: time.Now().UTC(), Synchronized: true,
 		},
 		peer: identity,
-	}
+	})
+	require.NoError(t, err)
+	observer.matched <- evidence
 	select {
 	case <-result:
 		t.Fatal("observer returned before callback join")

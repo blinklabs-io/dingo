@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/dingo/mithril"
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,48 @@ type fakeReferencePrefixMaterialization struct {
 	mu     sync.Mutex
 	events *[]string
 	closed bool
+}
+
+type recordingReferenceChainSyncEvidence struct {
+	events    *[]string
+	finishErr error
+}
+
+func (e *recordingReferenceChainSyncEvidence) Prepare() error {
+	*e.events = append(*e.events, "evidence-prepare")
+	return nil
+}
+
+func (e *recordingReferenceChainSyncEvidence) Track(
+	process *experiment.Process,
+) error {
+	*e.events = append(*e.events, "track-"+process.Spec.Name)
+	return nil
+}
+
+func (e *recordingReferenceChainSyncEvidence) Ready(
+	mithrilidentity.Prefix,
+	mithrilidentity.Prefix,
+) error {
+	*e.events = append(*e.events, "evidence-ready")
+	return nil
+}
+
+func (e *recordingReferenceChainSyncEvidence) Start() error {
+	*e.events = append(*e.events, "evidence-start")
+	return nil
+}
+
+func (e *recordingReferenceChainSyncEvidence) End(
+	referenceNodeTargetEvidence,
+) error {
+	*e.events = append(*e.events, "evidence-end")
+	return nil
+}
+
+func (e *recordingReferenceChainSyncEvidence) Finish() error {
+	*e.events = append(*e.events, "evidence-finish")
+	return e.finishErr
 }
 
 func (m *fakeReferencePrefixMaterialization) CopyVerifiedPrefix(
@@ -428,14 +471,43 @@ func TestReferenceChainSyncProductionCompositionOrder(t *testing.T) {
 			events = append(events, "prepare-"+role.Role.Role)
 			return referenceChainDBResult{}, nil
 		},
-		runTracer: func(ctx context.Context, _ referenceChainSyncTracerPlan, _ *experiment.Journal, run func(context.Context, referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error)) (referenceTracerArtifact, error) {
+		runTracer: func(ctx context.Context, tracerPlan referenceChainSyncTracerPlan, _ *experiment.Journal, run func(context.Context, referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error)) (referenceTracerArtifact, error) {
 			events = append(events, "tracer")
+			require.NoError(t, tracerPlan.TrackProcess(&experiment.Process{
+				Spec: experiment.ProcessSpec{
+					Name: "reference-tracer", Generation: 1,
+				},
+			}))
 			_, runErr := run(ctx, referenceChainSyncTracerConnection{})
 			return referenceTracerArtifact{}, runErr
 		},
-		runNodes: func(context.Context, referenceChainSyncNodePlan, referenceChainSyncTracerConnection, *experiment.Journal) (referenceNodeLifecycleArtifact, error) {
-			events = append(events, "server", "explorer")
+		runNodes: func(_ context.Context, nodePlan referenceChainSyncNodePlan, _ referenceChainSyncTracerConnection, _ *experiment.Journal) (referenceNodeLifecycleArtifact, error) {
+			events = append(events, "server")
+			require.NoError(t, nodePlan.Evidence.Track(&experiment.Process{
+				Spec: experiment.ProcessSpec{
+					Name: referenceNodeServerName, Generation: 1,
+				},
+			}))
+			events = append(events, "explorer")
+			require.NoError(t, nodePlan.Evidence.Track(&experiment.Process{
+				Spec: experiment.ProcessSpec{
+					Name: referenceNodeExplorerName, Generation: 1,
+				},
+			}))
+			require.NoError(t, nodePlan.Evidence.Ready(
+				plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix,
+				plan.IOProfile.ChainSync.Explorer.CertifiedPrefix,
+			))
+			require.NoError(t, nodePlan.Evidence.Start())
+			require.NoError(t, nodePlan.Evidence.End(
+				referenceNodeTargetEvidence{},
+			))
+			events = append(events, "target-final")
 			return referenceNodeLifecycleArtifact{}, nil
+		},
+		newEvidence: func(context.Context, context.CancelCauseFunc, NetworkExperiment, referenceChainSyncTracerPlan, referenceChainSyncNodePlan, *experiment.Journal) (referenceChainSyncEvidenceLifecycle, error) {
+			events = append(events, "evidence-declare")
+			return &recordingReferenceChainSyncEvidence{events: &events}, nil
 		},
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -453,13 +525,127 @@ func TestReferenceChainSyncProductionCompositionOrder(t *testing.T) {
 		"resolve-server",
 		"resolve-explorer",
 		"materialize-prefix",
+		"evidence-declare",
+		"evidence-prepare",
 		"tracer",
+		"track-reference-tracer",
 		"prepare-explorer",
 		"prepare-chaindb_server",
 		"materialization-close",
 		"server",
+		"track-node-0",
 		"explorer",
+		"track-explorer",
+		"evidence-ready",
+		"evidence-start",
+		"evidence-end",
+		"target-final",
+		"evidence-finish",
 	}, events)
+}
+
+func TestReferenceChainSyncProductionDeclaresExactEvidenceGenerations(
+	t *testing.T,
+) {
+	t.Parallel()
+	plan := tracerBackedChainSyncPlan(t)
+	resources, err := acquireReferenceNodeResourceLease(plan.ArtifactDirectory)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, resources.Close()) })
+	inputs, err := materializeReferenceChainSyncInputs(plan, resources)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	runCtx, fail := context.WithCancelCause(ctx)
+	defer fail(nil)
+	declared, err := newProductionReferenceChainSyncEvidence(
+		runCtx,
+		fail,
+		plan,
+		inputs.tracer,
+		inputs.nodes,
+		experiment.NewJournal(io.Discard),
+	)
+	require.NoError(t, err)
+	evidence, ok := declared.(*referenceChainSyncEvidence)
+	require.True(t, ok)
+	defer evidence.cancelSampling()
+	require.Equal(
+		t,
+		referenceChainSyncTracerProcessSpec(inputs.tracer),
+		evidence.plan.Tracer,
+	)
+	require.Len(t, evidence.trial.Nodes, 2)
+	for _, node := range evidence.trial.Nodes {
+		require.Equal(t, uint64(1), node.Process.Generation)
+		require.Equal(t, node.Process.Name, node.Endpoint.Name)
+		require.Equal(t, "managed", node.Mode)
+		require.True(t, node.Endpoint.IsReference)
+		require.Equal(
+			t,
+			node.Process.Name == referenceNodeExplorerName,
+			node.Process.WaitBeforeReap,
+		)
+		require.Equal(
+			t,
+			node.Process.Name == referenceNodeExplorerName,
+			node.Eligible,
+		)
+	}
+}
+
+func TestReferenceChainSyncProductionFinishesEvidenceAfterTracerFailure(
+	t *testing.T,
+) {
+	t.Parallel()
+	plan := tracerBackedChainSyncPlan(t)
+	var events []string
+	materialized := &fakeReferencePrefixMaterialization{events: &events}
+	deps := productionReferenceChainSyncDeps()
+	deps.materializeInputs = func(NetworkExperiment, *referenceNodeResourceLease) (referenceChainSyncProductionInputs, error) {
+		return referenceChainSyncProductionInputs{
+			tracer: referenceChainSyncTracerPlan{Profile: plan.IOProfile.Name},
+			nodes:  referenceChainSyncNodePlan{Profile: plan.IOProfile.Name},
+		}, nil
+	}
+	deps.resolvePrefix = func(_ context.Context, _ mithril.BootstrapConfig, chunk uint64) (*mithril.CertifiedImmutablePrefix, error) {
+		if chunk == plan.IOProfile.ChainSync.ChainDBServer.MainnetChunk {
+			return certifiedPrefixFromIdentity(
+				plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix,
+			), nil
+		}
+		return certifiedPrefixFromIdentity(
+			plan.IOProfile.ChainSync.Explorer.CertifiedPrefix,
+		), nil
+	}
+	deps.materializePrefix = func(context.Context, mithril.BootstrapConfig, *mithril.CertifiedImmutablePrefix) (referenceChainDBPrefixMaterialization, error) {
+		return materialized, nil
+	}
+	deps.newEvidence = func(context.Context, context.CancelCauseFunc, NetworkExperiment, referenceChainSyncTracerPlan, referenceChainSyncNodePlan, *experiment.Journal) (referenceChainSyncEvidenceLifecycle, error) {
+		return &recordingReferenceChainSyncEvidence{events: &events}, nil
+	}
+	deps.runTracer = func(context.Context, referenceChainSyncTracerPlan, *experiment.Journal, func(context.Context, referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error)) (referenceTracerArtifact, error) {
+		events = append(events, "tracer-failure")
+		return referenceTracerArtifact{}, errors.New("tracer failed")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	_, err := runReferenceChainSyncReference(
+		ctx,
+		plan,
+		experiment.NewJournal(io.Discard),
+		deps,
+	)
+	require.ErrorContains(t, err, "tracer failed")
+	require.Equal(t, []string{
+		"evidence-prepare",
+		"tracer-failure",
+		"evidence-finish",
+		"materialization-close",
+	}, events)
+	reacquired, err := acquireReferenceNodeResourceLease(plan.ArtifactDirectory)
+	require.NoError(t, err)
+	require.NoError(t, reacquired.Close())
 }
 
 func TestReferenceChainSyncProductionReleasesLeaseAfterInputFailure(

@@ -321,6 +321,35 @@ func TestIOProfileResolutionPinsChainSyncReferenceShapes(t *testing.T) {
 	}
 }
 
+func TestIOProfileResolutionValidatesReferenceChainSyncEvidenceBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+	profile, declared := ioChainSyncProfileFixture(
+		t,
+		"chainsync-early-byron",
+	)
+	require.NoError(t, profile.ValidateReferenceChainSyncEvidence(
+		profile.MeasurementNS,
+		"explorer",
+		declared,
+	))
+
+	profile.Tracer.WithResources = true
+	require.Error(t, profile.ValidateReferenceChainSyncEvidence(
+		profile.MeasurementNS,
+		"explorer",
+		declared,
+	))
+	profile.Tracer.WithResources = false
+	profile.ReferenceNode.TraceForwarding = false
+	require.Error(t, profile.ValidateReferenceChainSyncEvidence(
+		profile.MeasurementNS,
+		"explorer",
+		declared,
+	))
+}
+
 func TestIOProfileResolutionRejectsChainSyncReferenceDriftBeforeBlocker(
 	t *testing.T,
 ) {

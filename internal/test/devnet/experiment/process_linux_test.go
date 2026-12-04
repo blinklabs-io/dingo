@@ -122,6 +122,10 @@ func TestProcessFixture(t *testing.T) {
 		if conn != nil {
 			defer conn.Close() //nolint:errcheck
 		}
+		if os.Getenv("DINGO_EXPERIMENT_EXIT_AFTER_ACCEPT") == "1" {
+			fmt.Println(`{"kind":"terminal"}`)
+			return
+		}
 	case <-ctx.Done():
 		_ = listener.Close()
 	}
@@ -501,6 +505,341 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 		sealed,
 		"both process output streams must finalize, including an empty stderr",
 	)
+}
+
+func TestResourceSamplerFinalCounterDoesNotWaitForAnotherGrid(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var raw bytes.Buffer
+	journal := NewJournal(&raw)
+	process, err := StartProcess(
+		ctx,
+		fixtureSpec(t),
+		t.TempDir(),
+		journal,
+		nil,
+		nil,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop, stopCancel := context.WithTimeout(
+			context.Background(),
+			5*time.Second,
+		)
+		defer stopCancel()
+		require.NoError(t, process.Stop(stop))
+	})
+	baseline := make(chan time.Time, 1)
+	finalizer := NewResourceSamplerFinalizer()
+	result := make(chan error, 1)
+	go func() {
+		result <- SampleResourcesWithFinalCounter(
+			ctx,
+			process,
+			journal,
+			false,
+			0,
+			baseline,
+			finalizer,
+		)
+	}()
+	select {
+	case <-baseline:
+	case err := <-result:
+		require.NoError(t, err)
+		t.Fatal("resource sampler stopped before its baseline")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, finalizer.Finalize(ctx))
+	require.NoError(t, <-result)
+	require.NoError(t, process.Stop(ctx))
+	require.NoError(t, journal.Finish(nil))
+
+	var kinds []string
+	require.NoError(t, ReadJournal(&raw, func(row Record) error {
+		if strings.HasPrefix(row.Kind, "resource.") {
+			kinds = append(kinds, row.Kind)
+		}
+		return nil
+	}))
+	require.Equal(t, []string{
+		"resource.sampler.start",
+		"resource.sample",
+		"resource.final_counter",
+		"resource.sampler.final",
+	}, kinds)
+}
+
+func TestResourceSamplerFinalCounterRetainsTerminalGenerationBeforeReap(
+	t *testing.T,
+) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var raw bytes.Buffer
+	journal := NewJournal(&raw)
+	endpoint := make(chan string, 1)
+	spec := fixtureSpec(t)
+	spec.WaitBeforeReap = true
+	spec.Environment = append(
+		spec.Environment,
+		"DINGO_EXPERIMENT_EXIT_AFTER_ACCEPT=1",
+	)
+	process, err := StartProcess(
+		ctx,
+		spec,
+		t.TempDir(),
+		journal,
+		nil,
+		func(record JSONRecord) error {
+			var row struct {
+				Endpoint string `json:"endpoint"`
+			}
+			if err := json.Unmarshal(record.Raw, &row); err != nil {
+				return err
+			}
+			if row.Endpoint != "" {
+				endpoint <- row.Endpoint
+			}
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		require.NoError(t, process.Stop(stop))
+	})
+	baseline := make(chan time.Time, 1)
+	finalizer := NewResourceSamplerFinalizer()
+	result := make(chan error, 1)
+	go func() {
+		result <- SampleResourcesWithFinalCounter(
+			ctx,
+			process,
+			journal,
+			false,
+			0,
+			baseline,
+			finalizer,
+		)
+	}()
+	select {
+	case <-baseline:
+	case err := <-result:
+		require.NoError(t, err)
+		t.Fatal("resource sampler stopped before its baseline")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	var address string
+	select {
+	case address = <-endpoint:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	connection, err := net.Dial("tcp", address)
+	require.NoError(t, err)
+	require.NoError(t, connection.Close())
+	require.NoError(t, finalizer.Finalize(ctx))
+	require.NoError(t, <-result)
+	require.NoError(t, process.AwaitTerminal(ctx))
+	_, completed := process.CompletionTime()
+	require.False(t, completed)
+	require.NoError(t, process.ReleaseReap())
+	require.NoError(t, process.Wait(ctx))
+	require.NoError(t, process.Stop(ctx))
+	require.NoError(t, journal.Finish(nil))
+
+	var regular, terminal ResourceSample
+	var kinds []string
+	require.NoError(t, ReadJournal(&raw, func(row Record) error {
+		if strings.HasPrefix(row.Kind, "resource.") {
+			kinds = append(kinds, row.Kind)
+		}
+		switch row.Kind {
+		case "resource.sample":
+			return json.Unmarshal(row.Data, &regular)
+		case "resource.final_counter":
+			return json.Unmarshal(row.Data, &terminal)
+		default:
+			return nil
+		}
+	}))
+	require.Equal(t, []string{
+		"resource.sampler.start",
+		"resource.sample",
+		"resource.final_counter",
+		"resource.sampler.final",
+	}, kinds)
+	require.True(t, terminal.Terminal)
+	require.True(t, terminal.GaugesCarried)
+	require.Equal(t, regular.RSSBytes, terminal.RSSBytes)
+	require.Equal(t, regular.OSThreads, terminal.OSThreads)
+	require.GreaterOrEqual(t, terminal.CPUSeconds, regular.CPUSeconds)
+	require.GreaterOrEqual(t, terminal.ReadBytes, regular.ReadBytes)
+	require.GreaterOrEqual(t, terminal.WriteBytes, regular.WriteBytes)
+	require.Greater(t, terminal.WriteChars, regular.WriteChars)
+}
+
+func TestPreReapProcessStopReleasesTerminalBoundary(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	spec := fixtureSpec(t)
+	spec.WaitBeforeReap = true
+	process, err := StartProcess(
+		ctx,
+		spec,
+		t.TempDir(),
+		NewJournal(io.Discard),
+		nil,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, process.Stop(ctx))
+	require.True(t, process.OwnerStopInitiated())
+	_, completed := process.CompletionTime()
+	require.True(t, completed)
+	require.Error(t, process.Alive())
+}
+
+func TestPreReapProcessStopPreservesNaturalTerminalExit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	endpoint := make(chan string, 1)
+	spec := fixtureSpec(t)
+	spec.WaitBeforeReap = true
+	spec.Environment = append(
+		spec.Environment,
+		"DINGO_EXPERIMENT_EXIT_AFTER_ACCEPT=1",
+	)
+	process, err := StartProcess(
+		ctx,
+		spec,
+		t.TempDir(),
+		NewJournal(io.Discard),
+		nil,
+		func(record JSONRecord) error {
+			var row struct {
+				Endpoint string `json:"endpoint"`
+			}
+			if err := json.Unmarshal(record.Raw, &row); err != nil {
+				return err
+			}
+			if row.Endpoint != "" {
+				endpoint <- row.Endpoint
+			}
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		require.NoError(t, process.Stop(stop))
+	})
+
+	var address string
+	select {
+	case address = <-endpoint:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	connection, err := net.Dial("tcp", address)
+	require.NoError(t, err)
+	require.NoError(t, connection.Close())
+	require.NoError(t, process.AwaitTerminal(ctx))
+	require.NoError(t, process.Stop(ctx))
+	require.False(t, process.OwnerStopInitiated())
+	_, completed := process.CompletionTime()
+	require.True(t, completed)
+}
+
+func TestResourceSamplerFinalCounterWinsReadyTick(t *testing.T) {
+	t.Parallel()
+	tick := make(chan time.Time, 1)
+	finalizer := &ResourceSamplerFinalizer{
+		requests: make(chan resourceSamplerFinalRequest, 1),
+	}
+	request := resourceSamplerFinalRequest{result: make(chan error, 1)}
+	tick <- time.Now()
+	finalizer.requests <- request
+
+	select {
+	case <-tick:
+		got, ok := takeResourceSamplerFinalRequest(finalizer)
+		require.True(t, ok)
+		require.Equal(t, request.result, got.result)
+	default:
+		t.Fatal("simultaneously ready sampler tick was not ready")
+	}
+}
+
+var errRejectSamplerFinal = errors.New("reject sampler final")
+
+type rejectSamplerFinalWriter struct {
+	bytes.Buffer
+}
+
+func (w *rejectSamplerFinalWriter) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte(`"kind":"resource.sampler.final"`)) {
+		return 0, errRejectSamplerFinal
+	}
+	return w.Buffer.Write(data)
+}
+
+func TestResourceSamplerFinalCounterAcknowledgesDurableFinal(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var raw rejectSamplerFinalWriter
+	journal := NewJournal(&raw)
+	process, err := StartProcess(
+		ctx,
+		fixtureSpec(t),
+		t.TempDir(),
+		journal,
+		nil,
+		nil,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop, stopCancel := context.WithTimeout(
+			context.Background(),
+			5*time.Second,
+		)
+		defer stopCancel()
+		require.ErrorIs(t, process.Stop(stop), errRejectSamplerFinal)
+	})
+	baseline := make(chan time.Time, 1)
+	finalizer := NewResourceSamplerFinalizer()
+	result := make(chan error, 1)
+	go func() {
+		result <- SampleResourcesWithFinalCounter(
+			ctx,
+			process,
+			journal,
+			false,
+			0,
+			baseline,
+			finalizer,
+		)
+	}()
+	select {
+	case <-baseline:
+	case err := <-result:
+		require.NoError(t, err)
+		t.Fatal("resource sampler stopped before its baseline")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.ErrorIs(t, finalizer.Finalize(ctx), errRejectSamplerFinal)
+	require.ErrorIs(t, <-result, errRejectSamplerFinal)
+	require.Contains(t, raw.String(), `"kind":"resource.final_counter"`)
 }
 
 func TestReferenceTracerSocketRejectsAnotherProcessOwner(t *testing.T) {

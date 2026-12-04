@@ -16,7 +16,11 @@
 
 package benchci
 
-import "errors"
+import (
+	"errors"
+	"math"
+	"time"
+)
 
 // CPUCounterBoundary keeps the nearest actual counter observations on either
 // side of one controller-clock boundary. A read straddling that boundary
@@ -44,10 +48,38 @@ func BoundWholeNodeCPU(
 	samples []ResourceCounters,
 	window MeasurementWindow,
 ) (*WholeNodeCPUWindow, error) {
+	return boundWholeNodeCPU(samples, window, false)
+}
+
+func boundWholeNodeCPU(
+	samples []ResourceCounters,
+	window MeasurementWindow,
+	finalCounter bool,
+) (*WholeNodeCPUWindow, error) {
 	if !window.valid() || len(samples) < 2 {
 		return nil, errors.New("whole-node CPU needs a complete counter window")
 	}
-	for i := 1; i < len(samples); i++ {
+	regular := len(samples)
+	if finalCounter {
+		regular--
+		before, after := samples[regular-1], samples[regular]
+		if before.Identity != after.Identity ||
+			after.Sequence <= before.Sequence ||
+			after.Read.StartNS < before.Read.EndNS ||
+			after.Read.EndNS < after.Read.StartNS ||
+			after.Read.EndNS-after.Read.StartNS > int64(100*time.Millisecond) ||
+			math.IsNaN(after.CPUSeconds) || math.IsInf(after.CPUSeconds, 0) ||
+			after.CPUSeconds < before.CPUSeconds || after.RSSBytes == 0 ||
+			after.OSThreads <= 0 || after.ReadBytes < before.ReadBytes ||
+			after.WriteBytes < before.WriteBytes ||
+			after.ReadChars < before.ReadChars ||
+			after.WriteChars < before.WriteChars {
+			return nil, errors.New(
+				"whole-node final counter is invalid or decreased",
+			)
+		}
+	}
+	for i := 1; i < regular; i++ {
 		if _, err := ReduceResourceInterval(samples[i-1], samples[i], window); err != nil {
 			return nil, err
 		}

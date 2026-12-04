@@ -987,9 +987,9 @@ const (
 	// IOProfileChainSyncExecutionBlocker directs no-tracer profiles to the
 	// dedicated lifecycle that owns their prepared execution contract.
 	IOProfileChainSyncExecutionBlocker = "a dedicated prepared ChainSync lifecycle is required"
-	// IOProfileChainSyncTracerExecutionBlocker names the remaining contract not
-	// supplied by the composed reference process lifecycle.
-	IOProfileChainSyncTracerExecutionBlocker = "IO measurement and evidence lifecycles are not represented"
+	// IOProfileChainSyncTracerExecutionBlocker names the declaration required
+	// when a tracer-backed profile is selected without its composed plan.
+	IOProfileChainSyncTracerExecutionBlocker = "an explicit tracer-backed ChainSync reference plan is required"
 )
 
 // IOProfileChainSyncRole retains one semantic role's cardano-node Workbench
@@ -1239,6 +1239,20 @@ func (p IOProfileResolution) Validate(
 	eligibleNodes []string,
 	declaredInputs map[string]string,
 ) error {
+	return p.validate(
+		measurementNS,
+		eligibleNodes,
+		declaredInputs,
+		false,
+	)
+}
+
+func (p IOProfileResolution) validate(
+	measurementNS int64,
+	eligibleNodes []string,
+	declaredInputs map[string]string,
+	allowReferenceChainSyncEvidence bool,
+) error {
 	entry, ok := ioProfileCatalogByName[p.Name]
 	if p.SourceRevision != IOProfileSourceRevision || !ok ||
 		p.Family != entry.Family ||
@@ -1252,7 +1266,13 @@ func (p IOProfileResolution) Validate(
 			entry.Applicability.Reason,
 		)
 	}
-	if entry.ResolutionInputContract.State != IOProfileResolutionInputsRepresented {
+	allowMissing := allowReferenceChainSyncEvidence &&
+		entry.ResolutionInputContract.State == IOProfileResolutionMissingContract &&
+		p.Scenario == "chainsync" &&
+		(p.Name == "chainsync-early-byron" ||
+			p.Name == "chainsync-early-alonzo")
+	if entry.ResolutionInputContract.State != IOProfileResolutionInputsRepresented &&
+		!allowMissing {
 		if entry.ResolutionInputContract.State == IOProfileResolutionMissingContract {
 			input, exists := p.Inputs["resolved-profile"]
 			if !exists {
@@ -1340,6 +1360,40 @@ func (p IOProfileResolution) Validate(
 				name,
 			)
 		}
+	}
+	return nil
+}
+
+// ValidateReferenceChainSyncEvidence validates the source-bound tracer profile
+// through the measurement/evidence boundary while its execution composition
+// remains a separately tracked contract.
+func (p IOProfileResolution) ValidateReferenceChainSyncEvidence(
+	measurementNS int64,
+	measuredNode string,
+	declaredInputs map[string]string,
+) error {
+	if p.Name != "chainsync-early-byron" &&
+		p.Name != "chainsync-early-alonzo" {
+		return errors.New(
+			"reference ChainSync evidence requires a pinned tracer-backed profile",
+		)
+	}
+	if err := p.validate(
+		measurementNS,
+		[]string{measuredNode},
+		declaredInputs,
+		true,
+	); err != nil {
+		return err
+	}
+	if p.Lifecycle.ShutdownTimeNS == nil ||
+		*p.Lifecycle.ShutdownTimeNS != measurementNS ||
+		p.Tracer == nil || p.Tracer.EKG || p.Tracer.WithResources ||
+		p.Tracer.Timeseries || !p.ReferenceNode.TraceForwarding ||
+		p.ReferenceNode.TracingBackend != "trace-dispatcher" {
+		return errors.New(
+			"reference ChainSync evidence differs from its source-bound tracer settings",
+		)
 	}
 	return nil
 }

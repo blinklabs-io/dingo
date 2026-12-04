@@ -35,6 +35,7 @@ import (
 
 type referenceNodeTargetObserver interface {
 	Bind(*experiment.Process) error
+	Release(func(referenceNodeTargetEvidence) error) error
 	Wait(context.Context) (referenceNodeTargetEvidence, error)
 	Stop()
 }
@@ -61,6 +62,7 @@ type referenceNodeTargetOccurrence struct {
 }
 
 type selectedChainReferenceNodeObserver struct {
+	ctx        context.Context
 	endpoint   string
 	target     mithrilidentity.Point
 	targetHash []byte
@@ -69,7 +71,8 @@ type selectedChainReferenceNodeObserver struct {
 
 	cancel    context.CancelFunc
 	observers *ChainObservers
-	matched   chan referenceNodeTargetOccurrence
+	matched   chan referenceNodeTargetEvidence
+	release   chan func(referenceNodeTargetEvidence) error
 	sequence  atomic.Uint64
 	stopOnce  sync.Once
 
@@ -99,9 +102,10 @@ func startReferenceNodeTargetObserver(
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	observer := &selectedChainReferenceNodeObserver{
-		endpoint: endpoint, target: target, targetHash: targetHash,
+		ctx: runCtx, endpoint: endpoint, target: target, targetHash: targetHash,
 		started: time.Now(), controller: controller, cancel: cancel,
-		matched: make(chan referenceNodeTargetOccurrence, 1),
+		matched: make(chan referenceNodeTargetEvidence, 1),
+		release: make(chan func(referenceNodeTargetEvidence) error, 1),
 	}
 	observer.observers = StartObservers(
 		runCtx,
@@ -139,8 +143,21 @@ func (o *selectedChainReferenceNodeObserver) observe(
 		credentials: observation.Peer.Credentials,
 		peer:        observation.Peer.Process,
 	}
+	var release func(referenceNodeTargetEvidence) error
 	select {
-	case o.matched <- record:
+	case release = <-o.release:
+	case <-o.ctx.Done():
+		return context.Cause(o.ctx)
+	}
+	evidence, err := o.targetEvidence(record)
+	if err != nil {
+		return err
+	}
+	if err = release(evidence); err != nil {
+		return err
+	}
+	select {
+	case o.matched <- evidence:
 		o.cancel()
 		return nil
 	default:
@@ -148,53 +165,9 @@ func (o *selectedChainReferenceNodeObserver) observe(
 	}
 }
 
-func (o *selectedChainReferenceNodeObserver) Bind(
-	process *experiment.Process,
-) error {
-	if process == nil {
-		return errors.New("reference node target observer lacks a process")
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.process != nil {
-		return errors.New("reference node target observer process changed")
-	}
-	o.process = process
-	return nil
-}
-
-func (o *selectedChainReferenceNodeObserver) Wait(
-	ctx context.Context,
+func (o *selectedChainReferenceNodeObserver) targetEvidence(
+	occurrence referenceNodeTargetOccurrence,
 ) (referenceNodeTargetEvidence, error) {
-	receive := func() (referenceNodeTargetOccurrence, bool) {
-		select {
-		case occurrence := <-o.matched:
-			return occurrence, true
-		default:
-			return referenceNodeTargetOccurrence{}, false
-		}
-	}
-	var occurrence referenceNodeTargetOccurrence
-	matched := false
-	var terminalErr error
-	select {
-	case occurrence = <-o.matched:
-		matched = true
-	case <-ctx.Done():
-		terminalErr = context.Cause(ctx)
-	case <-o.observers.Joined():
-		terminalErr = context.Canceled
-	}
-	o.Stop()
-	if !matched {
-		occurrence, matched = receive()
-	}
-	if !matched {
-		if err := o.observers.Err(); err != nil {
-			return referenceNodeTargetEvidence{}, err
-		}
-		return referenceNodeTargetEvidence{}, terminalErr
-	}
 	o.mu.Lock()
 	process := o.process
 	o.mu.Unlock()
@@ -225,6 +198,70 @@ func (o *selectedChainReferenceNodeObserver) Wait(
 		Clock:               occurrence.clock,
 		observerStarted:     o.started,
 	}, nil
+}
+
+func (o *selectedChainReferenceNodeObserver) Bind(
+	process *experiment.Process,
+) error {
+	if process == nil {
+		return errors.New("reference node target observer lacks a process")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.process != nil {
+		return errors.New("reference node target observer process changed")
+	}
+	o.process = process
+	return nil
+}
+
+func (o *selectedChainReferenceNodeObserver) Release(
+	onTarget func(referenceNodeTargetEvidence) error,
+) error {
+	if onTarget == nil {
+		return errors.New("reference node target release callback is nil")
+	}
+	select {
+	case o.release <- onTarget:
+		return nil
+	default:
+		return errors.New("reference node target was released more than once")
+	}
+}
+
+func (o *selectedChainReferenceNodeObserver) Wait(
+	ctx context.Context,
+) (referenceNodeTargetEvidence, error) {
+	receive := func() (referenceNodeTargetEvidence, bool) {
+		select {
+		case occurrence := <-o.matched:
+			return occurrence, true
+		default:
+			return referenceNodeTargetEvidence{}, false
+		}
+	}
+	var evidence referenceNodeTargetEvidence
+	matched := false
+	var terminalErr error
+	select {
+	case evidence = <-o.matched:
+		matched = true
+	case <-ctx.Done():
+		terminalErr = context.Cause(ctx)
+	case <-o.observers.Joined():
+		terminalErr = context.Canceled
+	}
+	o.Stop()
+	if !matched {
+		evidence, matched = receive()
+	}
+	if !matched {
+		if err := o.observers.Err(); err != nil {
+			return referenceNodeTargetEvidence{}, err
+		}
+		return referenceNodeTargetEvidence{}, terminalErr
+	}
+	return evidence, nil
 }
 
 func (o *selectedChainReferenceNodeObserver) Stop() {

@@ -66,9 +66,17 @@ type referenceChainSyncNodePlan struct {
 	ChainDBServerPort   uint16
 	ExplorerPort        uint16
 	Resources           *referenceNodeResourceLease
+	Evidence            referenceChainSyncNodeEvidence
 	StartTargetObserver referenceNodeTargetObserverFactory
 	ChainDBServer       referenceChainSyncNodeRolePlan
 	Explorer            referenceChainSyncNodeRolePlan
+}
+
+type referenceChainSyncNodeEvidence interface {
+	Track(*experiment.Process) error
+	Ready(mithrilidentity.Prefix, mithrilidentity.Prefix) error
+	Start() error
+	End(referenceNodeTargetEvidence) error
 }
 
 type referenceNodeTargetEvidence struct {
@@ -296,9 +304,14 @@ func referenceNodeRoleRuntime(
 	arguments = append(arguments, tracer.NodeArguments...)
 	arguments = append(arguments,
 		"+RTS", "-scardano-node.gcstats", "-RTS",
-		"--shutdown-on-slot-synced",
-		strconv.FormatUint(shutdownSlot, 10),
 	)
+	if role == experiment.IOProfileChainSyncRoleExplorer {
+		arguments = append(
+			arguments,
+			"--shutdown-on-slot-synced",
+			strconv.FormatUint(shutdownSlot, 10),
+		)
+	}
 	inputs := map[string]string{
 		plan.Configuration.Path:                plan.Configuration.SHA256,
 		plan.Topology.Path:                     plan.Topology.SHA256,
@@ -322,6 +335,7 @@ func referenceNodeRoleRuntime(
 			StateDirectory: plan.DatabaseResult.Destination,
 			InputFiles:     inputs,
 			Generation:     plan.Generation,
+			WaitBeforeReap: role == experiment.IOProfileChainSyncRoleExplorer,
 		},
 	}, nil
 }
@@ -921,6 +935,14 @@ func runReferenceChainSyncNodes(
 	if err != nil {
 		return artifact, err
 	}
+	if plan.Evidence != nil {
+		if err = plan.Evidence.Track(server.process); err != nil {
+			return artifact, fmt.Errorf(
+				"tracking reference ChainDB server evidence: %w",
+				err,
+			)
+		}
+	}
 	artifact.ChainDBServer.Process = server.process.Identity
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.process.Wait(context.WithoutCancel(ctx)) }()
@@ -954,6 +976,14 @@ func runReferenceChainSyncNodes(
 	if err != nil {
 		return artifact, err
 	}
+	if plan.Evidence != nil {
+		if err = plan.Evidence.Track(explorer.process); err != nil {
+			return artifact, fmt.Errorf(
+				"tracking reference explorer evidence: %w",
+				err,
+			)
+		}
+	}
 	artifact.Explorer.Process = explorer.process.Identity
 	explorerDone := make(chan error, 1)
 	go func() { explorerDone <- explorer.process.Wait(context.WithoutCancel(ctx)) }()
@@ -977,11 +1007,6 @@ func runReferenceChainSyncNodes(
 			err,
 		)
 	}
-	targetResult := make(chan referenceNodeTargetResult, 1)
-	go func() {
-		evidence, observeErr := targetObserver.Wait(ctx)
-		targetResult <- referenceNodeTargetResult{Evidence: evidence, Err: observeErr}
-	}()
 	if err = journal.Append(
 		"reference-nodes", server.spec.Generation,
 		"reference.nodes.ready", time.Time{},
@@ -992,6 +1017,48 @@ func runReferenceChainSyncNodes(
 	); err != nil {
 		return artifact, err
 	}
+	if plan.Evidence != nil {
+		if err = plan.Evidence.Ready(
+			server.plan.DatabasePrefix.Identity(),
+			explorer.plan.DatabasePrefix.Identity(),
+		); err != nil {
+			return artifact, fmt.Errorf(
+				"recording reference ChainSync readiness: %w",
+				err,
+			)
+		}
+		if err = plan.Evidence.Start(); err != nil {
+			return artifact, fmt.Errorf(
+				"starting reference ChainSync measurement: %w",
+				err,
+			)
+		}
+	}
+	if err = targetObserver.Release(
+		func(evidence referenceNodeTargetEvidence) error {
+			if aliveErr := server.process.Alive(); aliveErr != nil {
+				return fmt.Errorf(
+					"reference target arrived after the ChainDB server exited: %w",
+					aliveErr,
+				)
+			}
+			var endErr error
+			if plan.Evidence != nil {
+				endErr = plan.Evidence.End(evidence)
+			}
+			return errors.Join(endErr, explorer.process.ReleaseReap())
+		},
+	); err != nil {
+		return artifact, fmt.Errorf(
+			"releasing reference explorer target delivery: %w",
+			err,
+		)
+	}
+	targetResult := make(chan referenceNodeTargetResult, 1)
+	go func() {
+		evidence, observeErr := targetObserver.Wait(ctx)
+		targetResult <- referenceNodeTargetResult{Evidence: evidence, Err: observeErr}
+	}()
 	complete := func(evidence referenceNodeTargetEvidence, exitedAt time.Time) error {
 		exitedMonotonicNS, completionErr := validateReferenceNodeTargetCompletion(
 			evidence,

@@ -208,7 +208,9 @@ func FileSHA256(path string) (string, error) {
 // StateDirectory and InputFiles bind the declared state to immutable config
 // bytes; the experiment manifest supplies network/genesis identities separately.
 // StartGate declares a controller-owned pre-configuration launch barrier and
-// is accepted only by StartProcessGated.
+// is accepted only by StartProcessGated. WaitBeforeReap opts an owned daemon
+// into a pidfd WNOWAIT terminal-evidence boundary; attachments and finite
+// commands cannot request it.
 type ProcessSpec struct {
 	Name           string            `json:"name"`
 	Executable     string            `json:"executable"`
@@ -220,31 +222,39 @@ type ProcessSpec struct {
 	InputFiles     map[string]string `json:"input_files"`
 	Generation     uint64            `json:"generation"`
 	StartGate      bool              `json:"start_gate,omitempty"`
+	WaitBeforeReap bool              `json:"wait_before_reap,omitempty"`
 }
 
 // Process owns only the exact child it started. Attachments have no signaling
 // authority. A pidfd prevents a stopped/reaped PID from targeting a successor.
 type Process struct {
-	Spec        ProcessSpec
-	Identity    ProcessIdentity
-	journal     *Journal
-	cmd         *exec.Cmd
-	pidfd       int
-	done        chan struct{}
-	waitErr     error
-	captureWG   sync.WaitGroup
-	captureDone chan struct{}
-	readers     []*os.File
-	captureMu   sync.Mutex
-	captureErr  error
-	artifacts   map[string]RawArtifact
-	closeOnce   sync.Once
-	closeErr    error
-	ownerStop   bool
-	directory   string
-	exitedAt    time.Time
-	capturedAt  time.Time
-	startGate   *startgate.Controller
+	Spec         ProcessSpec
+	Identity     ProcessIdentity
+	journal      *Journal
+	cmd          *exec.Cmd
+	pidfd        int
+	done         chan struct{}
+	waitErr      error
+	captureWG    sync.WaitGroup
+	captureDone  chan struct{}
+	readers      []*os.File
+	captureMu    sync.Mutex
+	captureErr   error
+	artifacts    map[string]RawArtifact
+	closeOnce    sync.Once
+	closeErr     error
+	ownerStop    bool
+	terminal     chan struct{}
+	reap         chan struct{}
+	reapOnce     sync.Once
+	terminalErr  error
+	terminalAt   time.Time
+	terminalIO   *os.File
+	terminalIOMu sync.Mutex
+	directory    string
+	exitedAt     time.Time
+	capturedAt   time.Time
+	startGate    *startgate.Controller
 }
 
 // RawArtifact seals one stdout/stderr stream, including ordinary text. A full
@@ -408,8 +418,10 @@ func StartCommand(
 	j *Journal,
 	onJSON func(JSONRecord) error,
 ) (*Process, error) {
-	if s.StartGate {
-		return nil, errors.New("gated process cannot run as a finite command")
+	if s.StartGate || s.WaitBeforeReap {
+		return nil, errors.New(
+			"gated or pre-reap process cannot run as a finite command",
+		)
 	}
 	image, err := os.Open(s.Executable)
 	if err != nil {
@@ -444,6 +456,8 @@ func startProcess(
 		pidfd:       -1,
 		done:        make(chan struct{}),
 		captureDone: make(chan struct{}),
+		terminal:    make(chan struct{}),
+		reap:        make(chan struct{}),
 		directory:   directory,
 		startGate:   gate,
 	}
@@ -645,9 +659,38 @@ func startProcess(
 		id = commandIdentity
 		id.PID = cmd.Process.Pid
 	}
-	// Reap only after the ownership handle and identity are established. A
-	// short-lived child may already be a zombie, but its pidfd remains exact.
-	go func() { p.waitErr = cmd.Wait(); p.exitedAt = time.Now(); close(p.done) }()
+	if err == nil && s.WaitBeforeReap {
+		p.terminalIO, err = os.Open(
+			filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "io"),
+		)
+	}
+	// Reap only after the ownership handle and identity are established. An
+	// opted-in daemon first publishes a pidfd WNOWAIT terminal boundary, then
+	// remains inspectable until its evidence owner releases cmd.Wait.
+	go func() {
+		if s.WaitBeforeReap {
+			var info unix.Siginfo
+			p.terminalErr = unix.Waitid(
+				unix.P_PIDFD,
+				p.pidfd,
+				&info,
+				unix.WEXITED|unix.WNOWAIT,
+				nil,
+			)
+			p.terminalAt = time.Now()
+			close(p.terminal)
+			if p.terminalErr == nil {
+				<-p.reap
+			}
+		}
+		p.waitErr = cmd.Wait()
+		if s.WaitBeforeReap && p.terminalErr == nil {
+			p.exitedAt = p.terminalAt
+		} else {
+			p.exitedAt = time.Now()
+		}
+		close(p.done)
+	}()
 	if err == nil {
 		err = verifyProcessArguments(s, id, arguments)
 	}
@@ -669,8 +712,14 @@ func startProcess(
 			err = errors.Join(err, gate.Abort())
 		}
 		_ = unix.PidfdSendSignal(p.pidfd, unix.SIGKILL, nil, 0)
+		if s.WaitBeforeReap {
+			_ = p.ReleaseReap()
+		}
 		<-p.done
 		err = errors.Join(err, p.drainFailedStartup(ctx))
+		if p.terminalIO != nil {
+			err = errors.Join(err, p.terminalIO.Close())
+		}
 		_ = unix.Close(p.pidfd)
 		return nil, err
 	}
@@ -707,8 +756,10 @@ func (w *countWriter) Write(raw []byte) (int, error) {
 
 // AttachProcess verifies a local daemon without acquiring control over it.
 func AttachProcess(s ProcessSpec, pid int, j *Journal) (*Process, error) {
-	if s.StartGate {
-		return nil, errors.New("gated process cannot be attached")
+	if s.StartGate || s.WaitBeforeReap {
+		return nil, errors.New(
+			"gated or pre-reap process cannot be attached",
+		)
 	}
 	if err := s.validate(); err != nil {
 		return nil, err
@@ -779,6 +830,52 @@ func (p *Process) Alive() error {
 	if timens != p.Identity.TimeNamespace {
 		return errors.New("process time namespace changed during trial")
 	}
+	return nil
+}
+
+// AwaitTerminal waits for an opted-in owned process to exit without permitting
+// cmd.Wait to reap it. The pidfd WNOWAIT boundary keeps the exact generation's
+// terminal procfs counters available until ReleaseReap.
+func (p *Process) AwaitTerminal(ctx context.Context) error {
+	if p.cmd == nil || !p.Spec.WaitBeforeReap || p.terminal == nil {
+		return errors.New("pre-reap terminal boundary is unavailable")
+	}
+	select {
+	case <-p.terminal:
+		return p.verifyTerminalGeneration()
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func (p *Process) verifyTerminalGeneration() error {
+	if p.terminalErr != nil {
+		return p.terminalErr
+	}
+	proc, err := procfs.NewProc(p.Identity.PID)
+	if err != nil {
+		return err
+	}
+	stat, err := proc.Stat()
+	if err != nil {
+		return err
+	}
+	if stat.Starttime != p.Identity.StartTicks || stat.State != "Z" {
+		return errors.New(
+			"pre-reap terminal process generation is unavailable",
+		)
+	}
+	return nil
+}
+
+// ReleaseReap permits cmd.Wait to reap an opted-in terminal process. It is
+// idempotent so both successful evidence finalization and owner cleanup can
+// release the same boundary safely.
+func (p *Process) ReleaseReap() error {
+	if p.cmd == nil || !p.Spec.WaitBeforeReap || p.reap == nil {
+		return errors.New("pre-reap terminal boundary is unavailable")
+	}
+	p.reapOnce.Do(func() { close(p.reap) })
 	return nil
 }
 
@@ -1084,14 +1181,34 @@ func (p *Process) Stop(ctx context.Context) error {
 		return errors.New("disruption unsupported for attached processes")
 	}
 	p.closeOnce.Do(func() {
-		defer func() { p.closeErr = errors.Join(p.closeErr, unix.Close(p.pidfd)) }()
-		err := unix.PidfdSendSignal(p.pidfd, unix.SIGTERM, nil, 0)
-		if err != nil && !errors.Is(err, unix.ESRCH) {
-			p.closeErr = err
+		defer func() {
+			if p.terminalIO != nil {
+				p.terminalIOMu.Lock()
+				p.closeErr = errors.Join(p.closeErr, p.terminalIO.Close())
+				p.terminalIOMu.Unlock()
+			}
+			p.closeErr = errors.Join(p.closeErr, unix.Close(p.pidfd))
+		}()
+		terminal := false
+		if p.Spec.WaitBeforeReap {
+			select {
+			case <-p.terminal:
+				terminal = p.terminalErr == nil
+			default:
+			}
 		}
-		p.ownerStop = err == nil
+		if !terminal {
+			err := unix.PidfdSendSignal(p.pidfd, unix.SIGTERM, nil, 0)
+			if err != nil && !errors.Is(err, unix.ESRCH) {
+				p.closeErr = err
+			}
+			p.ownerStop = err == nil
+		}
 		if p.startGate != nil {
 			p.closeErr = errors.Join(p.closeErr, p.startGate.Abort())
+		}
+		if p.Spec.WaitBeforeReap {
+			p.closeErr = errors.Join(p.closeErr, p.ReleaseReap())
 		}
 		select {
 		case <-p.done:

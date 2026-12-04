@@ -32,6 +32,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	"golang.org/x/sys/unix"
 )
 
 // RecordedResourceSample preserves native sampler semantics and clock quality.
@@ -62,6 +63,7 @@ type NodeResources struct {
 	ReferenceHeaderDispatches   []ReferenceHeaderDispatch             `json:"reference_header_dispatches"`
 	SelectedChain               *SelectedChainRecording               `json:"selected_chain"`
 	SelectedChainUnavailable    string                                `json:"selected_chain_unavailable"`
+	FinalCounter                *RecordedResourceSample               `json:"final_counter,omitempty"`
 	ReferenceFetchTimings       []ReferenceFetchTiming                `json:"reference_fetch_timings"`
 	ReferenceHeaderNotices      []ReferenceHeaderNotice               `json:"reference_header_notices"`
 	NativeBlocks                *NativeBlockAnalysis                  `json:"native_blocks"`
@@ -120,9 +122,29 @@ type ResourceRecording struct {
 	UTCWindow                          UTCWindow                        `json:"utc_window"`
 	Nodes                              []NodeResources                  `json:"nodes"`
 	Collector                          *NodeResources                   `json:"collector"`
+	Tracer                             *NodeResources                   `json:"tracer,omitempty"`
+	ReferenceChainSyncTarget           *ReferenceChainSyncTarget        `json:"reference_chainsync_target,omitempty"`
 	HostClock                          *HostClockModel                  `json:"host_clock"`
 	HostWindow                         *HostWindow                      `json:"host_window"`
 	HostClockUnavailable               string                           `json:"host_clock_unavailable"`
+}
+
+// ReferenceChainSyncTarget retains the independently observed target and its
+// natural-exit boundary after exact process, session and clock validation.
+type ReferenceChainSyncTarget struct {
+	TargetJournalSequence   uint64                     `json:"target_journal_sequence"`
+	BoundaryJournalSequence uint64                     `json:"boundary_journal_sequence"`
+	Session                 uint64                     `json:"session"`
+	Occurrence              uint64                     `json:"occurrence"`
+	Point                   mithrilidentity.Point      `json:"point"`
+	ObservedAt              time.Time                  `json:"observed_at"`
+	ObservedMonotonicNS     int64                      `json:"observed_monotonic_ns"`
+	Process                 experiment.ProcessIdentity `json:"process"`
+	ProcessGeneration       uint64                     `json:"process_generation"`
+	HostClock               experiment.HostClockPair   `json:"host_clock"`
+	Clock                   experiment.ClockQuality    `json:"clock"`
+	ExitedAt                time.Time                  `json:"exited_at"`
+	ExitedMonotonicNS       int64                      `json:"exited_monotonic_ns"`
 }
 
 // WriteResourceRecording verifies a completed trial before writing its resource,
@@ -183,35 +205,36 @@ type resourceChainSyncPreparedPlan struct {
 }
 
 type resourcePlan struct {
-	Actions                   []runtimeAction                 `json:"actions"`
-	ArtifactDirectory         string                          `json:"artifact_directory"`
-	Version                   int                             `json:"version"`
-	ID                        string                          `json:"id"`
-	NetworkMagic              uint32                          `json:"network_magic"`
-	MeasurementNS             int64                           `json:"measurement_ns"`
-	ReadinessNS               int64                           `json:"readiness_ns"`
-	DrainNS                   int64                           `json:"drain_ns"`
-	HostCachePolicy           string                          `json:"host_cache_policy"`
-	RequireUTC                bool                            `json:"require_utc"`
-	ClockUncertaintyNS        int64                           `json:"clock_uncertainty_ns"`
-	StabilityBlocks           uint64                          `json:"stability_blocks"`
-	BodyQueueCapacity         int                             `json:"body_queue_capacity"`
-	Nodes                     []resourceNodePlan              `json:"nodes"`
-	Peer                      *experiment.PeerPlan            `json:"peer"`
-	Workload                  string                          `json:"workload"`
-	Generator                 *experiment.GeneratorPlan       `json:"generator"`
-	GeneratorPrelaunch        *struct{}                       `json:"generator_prelaunch"`
-	GeneratedGenesisBaseline  *struct{}                       `json:"generated_genesis_baseline"`
-	MinimumInitialUTxOEntries uint64                          `json:"minimum_initial_utxo_entries"`
-	GeneratedStakeDelegators  uint64                          `json:"generated_stake_delegators"`
-	MinimumNewBlocks          uint64                          `json:"minimum_new_blocks"`
-	MinimumEpochTransitions   uint64                          `json:"minimum_epoch_transitions"`
-	Termination               *experiment.ChainTermination    `json:"termination"`
-	Plutus                    []json.RawMessage               `json:"plutus"`
-	BodyArchive               []experiment.BlockArtifact      `json:"body_archive"`
-	IOProfile                 *experiment.IOProfileResolution `json:"io_profile"`
-	IOAnalysis                *experiment.IOAnalysisPlan      `json:"io_analysis"`
-	ChainSyncPrepared         *resourceChainSyncPreparedPlan  `json:"chainsync_prepared"`
+	Actions                   []runtimeAction                    `json:"actions"`
+	ArtifactDirectory         string                             `json:"artifact_directory"`
+	Version                   int                                `json:"version"`
+	ID                        string                             `json:"id"`
+	NetworkMagic              uint32                             `json:"network_magic"`
+	MeasurementNS             int64                              `json:"measurement_ns"`
+	ReadinessNS               int64                              `json:"readiness_ns"`
+	DrainNS                   int64                              `json:"drain_ns"`
+	HostCachePolicy           string                             `json:"host_cache_policy"`
+	RequireUTC                bool                               `json:"require_utc"`
+	ClockUncertaintyNS        int64                              `json:"clock_uncertainty_ns"`
+	StabilityBlocks           uint64                             `json:"stability_blocks"`
+	BodyQueueCapacity         int                                `json:"body_queue_capacity"`
+	Nodes                     []resourceNodePlan                 `json:"nodes"`
+	Peer                      *experiment.PeerPlan               `json:"peer"`
+	Workload                  string                             `json:"workload"`
+	Generator                 *experiment.GeneratorPlan          `json:"generator"`
+	GeneratorPrelaunch        *struct{}                          `json:"generator_prelaunch"`
+	GeneratedGenesisBaseline  *struct{}                          `json:"generated_genesis_baseline"`
+	MinimumInitialUTxOEntries uint64                             `json:"minimum_initial_utxo_entries"`
+	GeneratedStakeDelegators  uint64                             `json:"generated_stake_delegators"`
+	MinimumNewBlocks          uint64                             `json:"minimum_new_blocks"`
+	MinimumEpochTransitions   uint64                             `json:"minimum_epoch_transitions"`
+	Termination               *experiment.ChainTermination       `json:"termination"`
+	Plutus                    []json.RawMessage                  `json:"plutus"`
+	BodyArchive               []experiment.BlockArtifact         `json:"body_archive"`
+	IOProfile                 *experiment.IOProfileResolution    `json:"io_profile"`
+	IOAnalysis                *experiment.IOAnalysisPlan         `json:"io_analysis"`
+	ChainSyncPrepared         *resourceChainSyncPreparedPlan     `json:"chainsync_prepared"`
+	ChainSyncReference        *experiment.ChainSyncReferencePlan `json:"chainsync_reference"`
 }
 
 type resourceTermination struct {
@@ -337,6 +360,101 @@ func validatePreparedChainSyncPlan(plan resourcePlan) error {
 	return nil
 }
 
+func validateReferenceChainSyncPlan(plan resourcePlan) error {
+	if plan.ChainSyncReference == nil {
+		return nil
+	}
+	if plan.ChainSyncPrepared != nil || plan.Version != 1 || plan.ID == "" ||
+		!filepath.IsAbs(plan.ArtifactDirectory) ||
+		plan.NetworkMagic != 764824073 || plan.MeasurementNS <= 0 ||
+		plan.ReadinessNS <= 0 || plan.DrainNS <= 0 ||
+		plan.HostCachePolicy != "uncontrolled" || plan.Workload != "chainsync" {
+		return errors.New("incomplete reference ChainSync trial declaration")
+	}
+	if plan.Peer != nil || plan.Generator != nil ||
+		plan.GeneratorPrelaunch != nil ||
+		plan.GeneratedGenesisBaseline != nil || plan.IOAnalysis != nil ||
+		len(plan.Actions) != 0 || len(plan.Plutus) != 0 ||
+		len(plan.BodyArchive) != 0 || plan.Termination != nil ||
+		plan.StabilityBlocks != 0 || plan.BodyQueueCapacity != 0 ||
+		plan.MinimumInitialUTxOEntries != 0 ||
+		plan.GeneratedStakeDelegators != 0 || plan.MinimumNewBlocks != 0 ||
+		plan.MinimumEpochTransitions != 0 {
+		return errors.New(
+			"reference ChainSync cannot include a generic workload lifecycle",
+		)
+	}
+	profile := plan.IOProfile
+	if profile == nil || profile.Scenario != "chainsync" ||
+		profile.ChainSync == nil ||
+		(profile.Name != "chainsync-early-byron" &&
+			profile.Name != "chainsync-early-alonzo") ||
+		profile.Tracer == nil || profile.Tracer.EKG ||
+		profile.Tracer.WithResources || profile.Tracer.Timeseries ||
+		!profile.ReferenceNode.TraceForwarding ||
+		profile.ReferenceNode.TracingBackend != "trace-dispatcher" {
+		return errors.New(
+			"reference ChainSync lacks its tracer-backed IO profile declaration",
+		)
+	}
+	declaration := plan.ChainSyncReference
+	if declaration.Tracer.Name != "reference-tracer" ||
+		declaration.Tracer.StartGate || declaration.Tracer.WaitBeforeReap ||
+		!preparedResourcePathContains(
+			filepath.Clean(plan.ArtifactDirectory),
+			filepath.Clean(declaration.Tracer.StateDirectory),
+			false,
+		) {
+		return errors.New("reference ChainSync tracer declaration is invalid")
+	}
+	roles := map[string]string{
+		declaration.ChainDBServer: experiment.IOProfileChainSyncRoleChainDBServer,
+		declaration.Explorer:      experiment.IOProfileChainSyncRoleExplorer,
+	}
+	if len(roles) != 2 || len(plan.Nodes) != 2 {
+		return errors.New("reference ChainSync requires two distinct role bindings")
+	}
+	artifact := filepath.Clean(plan.ArtifactDirectory)
+	states := make([]string, 0, 3)
+	states = append(states, filepath.Clean(declaration.Tracer.StateDirectory))
+	seen := make(map[string]bool, 2)
+	for _, node := range plan.Nodes {
+		role, ok := roles[node.Process.Name]
+		state := filepath.Clean(node.Process.StateDirectory)
+		if !ok || seen[role] || node.Mode != "managed" || node.PID != 0 ||
+			node.StatePolicy != "fresh" ||
+			node.Eligible != (role == experiment.IOProfileChainSyncRoleExplorer) ||
+			node.RequireNative || node.ProfileName != "" ||
+			node.RequiredPoint != nil || node.Outcomes != nil ||
+			node.MempoolSampling != nil || node.GoRuntimeSampling != nil ||
+			node.ReferenceEventLog != nil || !node.Endpoint.IsReference ||
+			node.Endpoint.IsDingo || node.Endpoint.Name != node.Process.Name ||
+			node.Endpoint.Address == "" || node.Endpoint.Role != "" ||
+			node.Endpoint.Container != "" || node.NtC == "" ||
+			node.Process.StartGate ||
+			node.Process.WaitBeforeReap !=
+				(role == experiment.IOProfileChainSyncRoleExplorer) ||
+			!preparedResourcePathContains(artifact, state, false) ||
+			node.ReferenceTxConfiguration != nil {
+			return errors.New(
+				"reference ChainSync node differs from its exact reference role",
+			)
+		}
+		for _, other := range states {
+			if preparedResourcePathContains(other, state, true) ||
+				preparedResourcePathContains(state, other, true) {
+				return errors.New("reference ChainSync state roots overlap")
+			}
+		}
+		states = append(states, state)
+		seen[role] = true
+	}
+	if len(seen) != 2 {
+		return errors.New("reference ChainSync role binding is incomplete")
+	}
+	return nil
+}
+
 func validatePreparedChainSyncMeasurement(
 	plan resourcePlan,
 	observed *preparedChainSyncMeasurement,
@@ -400,6 +518,323 @@ func validatePreparedChainSyncMeasurement(
 		observed.NtCObserved != expected {
 		return errors.New(
 			"prepared ChainSync completion differs from its exact terminal full point",
+		)
+	}
+	return nil
+}
+
+func validateReferenceChainSyncMeasurement(
+	plan resourcePlan,
+	ready *experiment.ChainSyncReferenceReadiness,
+	observed *experiment.ChainSyncReferenceMeasurement,
+	windowNS int64,
+) error {
+	if plan.ChainSyncReference == nil {
+		if ready != nil || observed != nil {
+			return errors.New(
+				"reference ChainSync evidence lacks its declared lifecycle",
+			)
+		}
+		return nil
+	}
+	if plan.IOProfile == nil || plan.IOProfile.ChainSync == nil ||
+		ready == nil || observed == nil || windowNS <= 0 ||
+		windowNS > plan.MeasurementNS || observed.DurationNS != windowNS ||
+		observed.ObservedAt.IsZero() {
+		return errors.New(
+			"reference ChainSync completion lacks a positive bounded measurement window",
+		)
+	}
+	wantReady := experiment.ChainSyncReferenceReadiness{
+		ChainDBServer: plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix,
+		Explorer:      plan.IOProfile.ChainSync.Explorer.CertifiedPrefix,
+	}
+	wantTarget := wantReady.ChainDBServer.Tip
+	if *ready != wantReady || observed.Target != wantTarget ||
+		wantTarget.Slot == 0 ||
+		wantTarget.Slot != plan.IOProfile.ChainSync.ShutdownOnSlotSynced {
+		return errors.New(
+			"reference ChainSync completion differs from its exact prefixes or target",
+		)
+	}
+	return nil
+}
+
+type referenceTargetEvidence struct {
+	Source              string                         `json:"source"`
+	Endpoint            string                         `json:"endpoint"`
+	Session             uint64                         `json:"session"`
+	Occurrence          uint64                         `json:"occurrence"`
+	Point               mithrilidentity.Point          `json:"point"`
+	ObservedAt          time.Time                      `json:"observed_at"`
+	ObservedMonotonicNS int64                          `json:"observed_monotonic_ns"`
+	Controller          experiment.ProcessIdentity     `json:"controller"`
+	PeerCredentials     experiment.UnixPeerCredentials `json:"peer_credentials"`
+	Process             experiment.ProcessIdentity     `json:"process"`
+	ProcessGeneration   uint64                         `json:"process_generation"`
+	HostClock           experiment.HostClockPair       `json:"host_clock"`
+	Clock               experiment.ClockQuality        `json:"clock"`
+}
+
+type referenceTargetBoundary struct {
+	Evidence          referenceTargetEvidence `json:"evidence"`
+	ExitedAt          time.Time               `json:"exited_at"`
+	ExitedMonotonicNS int64                   `json:"exited_monotonic_ns"`
+}
+
+type referenceTargetSelected struct {
+	Header    experiment.RecordedBodyHeader `json:"header"`
+	Tip       json.RawMessage               `json:"tip"`
+	BlockType uint                          `json:"block_type"`
+	BlockCBOR []byte                        `json:"block_cbor"`
+	Endpoint  string                        `json:"endpoint"`
+	Peer      *struct {
+		Credentials experiment.UnixPeerCredentials `json:"Credentials"`
+		Process     experiment.ProcessIdentity     `json:"Process"`
+	} `json:"peer"`
+}
+
+type referenceTargetReducer struct {
+	active           bool
+	connected        bool
+	session          uint64
+	occurrence       uint64
+	targetRow        *experiment.Record
+	target           *referenceTargetSelected
+	targetOccurrence uint64
+	boundaryRow      *experiment.Record
+	boundary         *referenceTargetBoundary
+}
+
+func (r *referenceTargetReducer) observe(
+	row experiment.Record,
+	want mithrilidentity.Point,
+) error {
+	if row.Session == 0 || row.Occurrence.IsZero() {
+		return errors.New(
+			"reference selected-chain observation lacks its session or callback time",
+		)
+	}
+	switch row.Kind {
+	case "chain.connect_attempt":
+		if r.active || row.Session != r.session+1 {
+			return errors.New(
+				"reference selected-chain session overlaps or skips an incarnation",
+			)
+		}
+		r.session = row.Session
+		r.active = true
+		r.connected = false
+	case "chain.connected":
+		if !r.active || r.connected || row.Session != r.session {
+			return errors.New(
+				"reference selected-chain connection is reordered",
+			)
+		}
+		r.connected = true
+	case "chain.intersect", "chain.roll_backward":
+		if !r.active || row.Session != r.session {
+			return errors.New(
+				"reference selected-chain point has no active session",
+			)
+		}
+		r.occurrence++
+	case "chain.await_reply":
+		if !r.active || !r.connected || row.Session != r.session {
+			return errors.New(
+				"reference selected-chain await has no active session",
+			)
+		}
+	case "chain.roll_forward":
+		if !r.active || !r.connected || row.Session != r.session {
+			return errors.New(
+				"reference selected-chain target has no active session",
+			)
+		}
+		r.occurrence++
+		if err := exactResourceFields(
+			row.Data,
+			"header",
+			"tip",
+			"block_type",
+			"block_cbor",
+			"endpoint",
+			"peer",
+		); err != nil {
+			return err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(row.Data, &fields); err != nil {
+			return err
+		}
+		if err := exactResourceFields(
+			fields["peer"],
+			"Credentials",
+			"Process",
+		); err != nil {
+			return err
+		}
+		var selected referenceTargetSelected
+		if err := json.Unmarshal(row.Data, &selected); err != nil {
+			return err
+		}
+		block, err := decodeSelectedChainBlockEvidence(row.Data)
+		if err != nil {
+			return err
+		}
+		selected.Header = block.Header
+		selected.BlockType = block.Type
+		selected.BlockCBOR = block.CBOR
+		if selected.Header.Slot == want.Slot &&
+			hex.EncodeToString(selected.Header.Hash) == want.Hash {
+			if r.targetRow != nil || selected.Endpoint == "" ||
+				len(selected.Tip) == 0 || len(selected.BlockCBOR) == 0 ||
+				selected.Peer == nil {
+				return errors.New(
+					"reference selected-chain target is incomplete or repeated",
+				)
+			}
+			copy := row
+			r.targetRow = &copy
+			r.target = &selected
+			r.targetOccurrence = r.occurrence
+		}
+	case "chain.disconnect":
+		if !r.active || row.Session != r.session {
+			return errors.New(
+				"reference selected-chain disconnect has no active session",
+			)
+		}
+		r.active = false
+		r.connected = false
+	case "reference.target.final":
+		if r.boundaryRow != nil || r.active || row.Session != r.session {
+			return errors.New(
+				"reference selected-chain target boundary is repeated or premature",
+			)
+		}
+		if err := exactResourceFields(
+			row.Data,
+			"evidence",
+			"exited_at",
+			"exited_monotonic_ns",
+		); err != nil {
+			return err
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(row.Data, &fields); err != nil {
+			return err
+		}
+		if err := exactResourceFields(
+			fields["evidence"],
+			"source",
+			"endpoint",
+			"session",
+			"occurrence",
+			"point",
+			"observed_at",
+			"observed_monotonic_ns",
+			"controller",
+			"peer_credentials",
+			"process",
+			"process_generation",
+			"host_clock",
+			"clock",
+		); err != nil {
+			return err
+		}
+		var boundary referenceTargetBoundary
+		if err := json.Unmarshal(row.Data, &boundary); err != nil {
+			return err
+		}
+		copy := row
+		r.boundaryRow = &copy
+		r.boundary = &boundary
+	default:
+		return errors.New(
+			"unknown reference selected-chain protocol observation",
+		)
+	}
+	return nil
+}
+
+func validateReferenceTargetEvidence(
+	plan resourcePlan,
+	reducer *referenceTargetReducer,
+	explorer *resourceNodeCapture,
+	collector *resourceNodeCapture,
+	measurement *experiment.ChainSyncReferenceMeasurement,
+	measurementSequence uint64,
+	end *experiment.MeasurementBoundary,
+	endSequence uint64,
+) error {
+	if plan.ChainSyncReference == nil {
+		if reducer != nil {
+			return errors.New(
+				"reference selected-chain evidence lacks its declared lifecycle",
+			)
+		}
+		return nil
+	}
+	if reducer == nil || reducer.active || reducer.targetRow == nil ||
+		reducer.target == nil || reducer.boundaryRow == nil ||
+		reducer.boundary == nil || explorer == nil || collector == nil ||
+		measurement == nil || end == nil || measurementSequence == 0 ||
+		endSequence == 0 {
+		return errors.New(
+			"reference ChainSync measurement lacks sealed selected-chain evidence",
+		)
+	}
+	want := plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip
+	evidence := reducer.boundary.Evidence
+	selected := reducer.target
+	if evidence.Source != "node-to-client" ||
+		evidence.Endpoint != explorer.plan.NtC || evidence.Session == 0 ||
+		evidence.Session != reducer.targetRow.Session ||
+		evidence.Occurrence != reducer.targetOccurrence || evidence.Point != want ||
+		!evidence.ObservedAt.Equal(reducer.targetRow.Occurrence) ||
+		evidence.ProcessGeneration != explorer.plan.Process.Generation ||
+		evidence.PeerCredentials.PID != evidence.Process.PID ||
+		!reflect.DeepEqual(evidence.Process, explorer.result.Identity) ||
+		!reflect.DeepEqual(selected.Peer.Process, evidence.Process) ||
+		selected.Peer.Credentials != evidence.PeerCredentials ||
+		selected.Endpoint != evidence.Endpoint ||
+		!reflect.DeepEqual(evidence.Controller, collector.result.Identity) {
+		return errors.New(
+			"reference selected-chain target differs from its exact process generation",
+		)
+	}
+	if evidence.ObservedMonotonicNS < 0 ||
+		reducer.boundary.ExitedMonotonicNS < evidence.ObservedMonotonicNS ||
+		reducer.boundary.ExitedAt.Before(evidence.ObservedAt) ||
+		!reducer.boundaryRow.Occurrence.Equal(reducer.boundary.ExitedAt) ||
+		reducer.boundaryRow.Session != evidence.Session ||
+		!measurement.ObservedAt.Equal(evidence.ObservedAt) ||
+		measurement.Target != evidence.Point ||
+		!end.Scheduled.Equal(evidence.ObservedAt) {
+		return errors.New(
+			"reference selected-chain target has inconsistent measurement or monotonic boundaries",
+		)
+	}
+	if _, _, err := evidence.HostClock.OffsetBounds(); err != nil ||
+		evidence.Clock.At.IsZero() || evidence.Clock.Error != "" ||
+		!evidence.Clock.Synchronized || evidence.Clock.UncertaintyNS < 0 ||
+		evidence.Clock.Status&(unix.STA_UNSYNC|unix.STA_CLOCKERR) != 0 ||
+		evidence.HostClock.WallUTC.Before(evidence.ObservedAt) ||
+		evidence.Clock.At.Before(evidence.HostClock.WallUTC) {
+		return errors.Join(
+			errors.New(
+				"reference selected-chain target lacks qualified clock evidence",
+			),
+			err,
+		)
+	}
+	if reducer.targetRow.Sequence >= measurementSequence ||
+		measurementSequence >= endSequence ||
+		endSequence >= reducer.boundaryRow.Sequence ||
+		reducer.targetRow.At.Before(reducer.targetRow.Occurrence) {
+		return errors.New(
+			"reference selected-chain target and measurement are reordered",
 		)
 	}
 	return nil
@@ -476,7 +911,7 @@ func validateResourceTermination(
 }
 
 func resourcePlanProcesses(plan *resourcePlan) []*experiment.ProcessSpec {
-	processes := make([]*experiment.ProcessSpec, 0, len(plan.Nodes)+2)
+	processes := make([]*experiment.ProcessSpec, 0, len(plan.Nodes)+3)
 	for index := range plan.Nodes {
 		processes = append(processes, &plan.Nodes[index].Process)
 	}
@@ -485,6 +920,9 @@ func resourcePlanProcesses(plan *resourcePlan) []*experiment.ProcessSpec {
 	}
 	if plan.Peer != nil {
 		processes = append(processes, &plan.Peer.Process)
+	}
+	if plan.ChainSyncReference != nil {
+		processes = append(processes, &plan.ChainSyncReference.Tracer)
 	}
 	return processes
 }
@@ -613,28 +1051,29 @@ func relocatedIOProfile(
 }
 
 type resourceNodeCapture struct {
-	selected             *selectedChainReducer
-	plan                 resourceNodePlan
-	result               NodeResources
-	anchor               *resourceAnchor
-	resourceFinal        bool
-	native               *experiment.NativeCapture
-	finalized            map[string]bool
-	admissions           NativeAdmissionReducer
-	forge                NativeForgeReducer
-	transport            []experiment.NativeObservation
-	diffusion            []experiment.NativeObservation
-	mempoolStart         *int64
-	mempoolFinal         bool
-	mempoolSamples       []experiment.MempoolSample
-	goRuntimeStart       *int64
-	goRuntimeFinal       bool
-	goRuntimeSamples     []experiment.GoRuntimeSample
-	runtimeActions       []runtimeAction
-	runtimeActionRows    []experiment.Record
-	referenceRows        map[uint64]experiment.Record
-	snapshotRows         []experiment.Record
-	snapshotDeletionRows []experiment.Record
+	selected              *selectedChainReducer
+	plan                  resourceNodePlan
+	result                NodeResources
+	anchor                *resourceAnchor
+	resourceFinal         bool
+	resourceFinalSequence uint64
+	native                *experiment.NativeCapture
+	finalized             map[string]bool
+	admissions            NativeAdmissionReducer
+	forge                 NativeForgeReducer
+	transport             []experiment.NativeObservation
+	diffusion             []experiment.NativeObservation
+	mempoolStart          *int64
+	mempoolFinal          bool
+	mempoolSamples        []experiment.MempoolSample
+	goRuntimeStart        *int64
+	goRuntimeFinal        bool
+	goRuntimeSamples      []experiment.GoRuntimeSample
+	runtimeActions        []runtimeAction
+	runtimeActionRows     []experiment.Record
+	referenceRows         map[uint64]experiment.Record
+	snapshotRows          []experiment.Record
+	snapshotDeletionRows  []experiment.Record
 }
 
 type resourceAnchor struct {
@@ -664,14 +1103,30 @@ func readResourceRecording(
 	var termination *resourceTermination
 	var chainSyncMeasurement *preparedChainSyncMeasurement
 	var chainSyncPrepared, chainSyncReady *preparedChainSyncRoles
+	var referenceReady *experiment.ChainSyncReferenceReadiness
+	var referenceMeasurement *experiment.ChainSyncReferenceMeasurement
+	var referenceMeasurementSequence uint64
+	var referenceTarget *referenceTargetReducer
 	var startSequence uint64
+	var endSequence uint64
 	var collector *resourceNodeCapture
+	var tracer *resourceNodeCapture
 	var hostStart, hostFinal *experiment.HostClockPair
 	nodes := make(map[string]*resourceNodeCapture)
 	err := experiment.ReadCompletedStreams(
 		directory,
 		func(row experiment.Record, frame *experiment.JSONRecord) error {
 			if before, ok := strings.CutSuffix(row.Source, ".selected_chain"); ok {
+				if plan.ChainSyncReference != nil &&
+					before == plan.ChainSyncReference.Explorer {
+					if referenceTarget == nil {
+						referenceTarget = &referenceTargetReducer{}
+					}
+					return referenceTarget.observe(
+						row,
+						plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip,
+					)
+				}
 				node := nodes[before]
 				if node == nil || node.selected == nil ||
 					node.result.Identity.PID == 0 {
@@ -751,6 +1206,68 @@ func readResourceRecording(
 					return err
 				}
 				termination = &observed
+				return nil
+			case "trial.reference.ready":
+				if result.Plan == nil || plan.ChainSyncReference == nil ||
+					row.Source != "controller" || row.Session != 0 ||
+					start != nil || end != nil || referenceReady != nil ||
+					tracer == nil || tracer.anchor == nil ||
+					len(tracer.result.Samples) == 0 {
+					return errors.New(
+						"invalid or reordered reference ChainSync readiness",
+					)
+				}
+				for _, declared := range plan.Nodes {
+					node := nodes[declared.Process.Name]
+					if node == nil || node.anchor == nil ||
+						len(node.result.Samples) == 0 {
+						return errors.New(
+							"reference ChainSync readiness lacks process baselines",
+						)
+					}
+				}
+				if err := exactResourceFields(
+					row.Data,
+					"chaindb_server",
+					"explorer",
+				); err != nil {
+					return err
+				}
+				var observed experiment.ChainSyncReferenceReadiness
+				if err := json.Unmarshal(row.Data, &observed); err != nil {
+					return err
+				}
+				if err := exactDecodedResourceValue(row.Data, observed); err != nil {
+					return err
+				}
+				referenceReady = &observed
+				return nil
+			case "trial.measurement.chainsync_reference":
+				if result.Plan == nil || plan.ChainSyncReference == nil ||
+					row.Source != "controller" || row.Session != 0 ||
+					start == nil || end != nil || referenceReady == nil ||
+					referenceMeasurement != nil {
+					return errors.New(
+						"invalid or reordered reference ChainSync completion",
+					)
+				}
+				if err := exactResourceFields(
+					row.Data,
+					"target",
+					"observed_at",
+					"duration_ns",
+				); err != nil {
+					return err
+				}
+				var observed experiment.ChainSyncReferenceMeasurement
+				if err := json.Unmarshal(row.Data, &observed); err != nil {
+					return err
+				}
+				if err := exactDecodedResourceValue(row.Data, observed); err != nil {
+					return err
+				}
+				referenceMeasurement = &observed
+				referenceMeasurementSequence = row.Sequence
 				return nil
 			case "trial.measurement.chainsync_prepared":
 				if result.Plan == nil || row.Source != "controller" ||
@@ -861,6 +1378,9 @@ func readResourceRecording(
 				if err := validatePreparedChainSyncPlan(plan); err != nil {
 					return err
 				}
+				if err := validateReferenceChainSyncPlan(plan); err != nil {
+					return err
+				}
 				result.Plan = bytes.Clone(row.Data)
 				for _, n := range plan.Nodes {
 					if n.Process.Name == "" ||
@@ -902,6 +1422,27 @@ func readResourceRecording(
 					}
 					nodes[n.Process.Name] = capture
 				}
+				if plan.ChainSyncReference != nil {
+					tracer = &resourceNodeCapture{
+						plan: resourceNodePlan{
+							Process: plan.ChainSyncReference.Tracer,
+							Mode:    "managed",
+						},
+						result: NodeResources{
+							Name:           plan.ChainSyncReference.Tracer.Name,
+							Role:           "tracer",
+							Implementation: "reference-tracer",
+						},
+						finalized:     make(map[string]bool),
+						referenceRows: make(map[uint64]experiment.Record),
+					}
+					if nodes[tracer.plan.Process.Name] != nil {
+						return errors.New(
+							"reference tracer conflicts with the declared node population",
+						)
+					}
+					nodes[tracer.plan.Process.Name] = tracer
+				}
 			case "trial.measurement.start", "trial.measurement.end":
 				if result.Plan == nil || row.Source != "controller" ||
 					row.Session != 0 {
@@ -935,6 +1476,11 @@ func readResourceRecording(
 							"prepared ChainSync measurement precedes readiness",
 						)
 					}
+					if plan.ChainSyncReference != nil && referenceReady == nil {
+						return errors.New(
+							"reference ChainSync measurement precedes readiness",
+						)
+					}
 					start = &b
 					startSequence = row.Sequence
 				} else {
@@ -942,6 +1488,7 @@ func readResourceRecording(
 						return errors.New("duplicate or reordered measurement end")
 					}
 					end = &b
+					endSequence = row.Sequence
 				}
 			case "collector.declaration":
 				if result.Plan == nil || collector != nil ||
@@ -990,6 +1537,13 @@ func readResourceRecording(
 							start != nil) {
 						return errors.New(
 							"prepared ChainSync process startup is reordered",
+						)
+					}
+					if plan.ChainSyncReference != nil && node != collector &&
+						(row.Kind != "process.start" || referenceReady != nil ||
+							start != nil) {
+						return errors.New(
+							"reference ChainSync process startup is reordered",
 						)
 					}
 					if err := node.process(row); err != nil {
@@ -1045,6 +1599,7 @@ func readResourceRecording(
 				}
 			case "resource.sampler.start",
 				"resource.sample",
+				"resource.final_counter",
 				"resource.sampler.final":
 				node := nodes[row.Source]
 				if node == nil || row.Session != node.plan.Process.Generation ||
@@ -1303,6 +1858,26 @@ func readResourceRecording(
 			)
 		}
 	}
+	if plan.ChainSyncReference != nil &&
+		(collector == nil || tracer == nil || hostStart == nil || hostFinal == nil) {
+		return nil, errors.New(
+			"reference ChainSync lifecycle lacks tracer or collector clock coverage",
+		)
+	}
+	if plan.ChainSyncReference != nil {
+		captures := []*resourceNodeCapture{collector, tracer}
+		for _, declared := range plan.Nodes {
+			captures = append(captures, nodes[declared.Process.Name])
+		}
+		for _, capture := range captures {
+			if capture == nil || capture.result.FinalCounter == nil ||
+				!capture.resourceFinal {
+				return nil, errors.New(
+					"reference ChainSync lifecycle lacks a completed final counter",
+				)
+			}
+		}
+	}
 	if start == nil || end == nil || end.ScheduledNS <= start.ScheduledNS {
 		return nil, errors.New(
 			"missing or inconsistent native measurement window",
@@ -1316,10 +1891,80 @@ func readResourceRecording(
 	); err != nil {
 		return nil, err
 	}
-	if plan.ChainSyncPrepared != nil {
+	if err := validateReferenceChainSyncMeasurement(
+		plan,
+		referenceReady,
+		referenceMeasurement,
+		windowNS,
+	); err != nil {
+		return nil, err
+	}
+	if referenceMeasurement != nil &&
+		!referenceMeasurement.ObservedAt.Equal(end.Scheduled) {
+		return nil, errors.New(
+			"reference ChainSync completion differs from its measurement end",
+		)
+	}
+	var referenceExplorer *resourceNodeCapture
+	if plan.ChainSyncReference != nil {
+		referenceExplorer = nodes[plan.ChainSyncReference.Explorer]
+	}
+	if err := validateReferenceTargetEvidence(
+		plan,
+		referenceTarget,
+		referenceExplorer,
+		collector,
+		referenceMeasurement,
+		referenceMeasurementSequence,
+		end,
+		endSequence,
+	); err != nil {
+		return nil, err
+	}
+	if plan.ChainSyncReference != nil {
+		if referenceTarget == nil || referenceTarget.targetRow == nil ||
+			referenceTarget.boundaryRow == nil || referenceTarget.boundary == nil {
+			return nil, errors.New(
+				"reference ChainSync lifecycle lacks target evidence",
+			)
+		}
+		evidence := referenceTarget.boundary.Evidence
+		result.ReferenceChainSyncTarget = &ReferenceChainSyncTarget{
+			TargetJournalSequence:   referenceTarget.targetRow.Sequence,
+			BoundaryJournalSequence: referenceTarget.boundaryRow.Sequence,
+			Session:                 evidence.Session,
+			Occurrence:              evidence.Occurrence,
+			Point:                   evidence.Point,
+			ObservedAt:              evidence.ObservedAt,
+			ObservedMonotonicNS:     evidence.ObservedMonotonicNS,
+			Process:                 evidence.Process,
+			ProcessGeneration:       evidence.ProcessGeneration,
+			HostClock:               evidence.HostClock,
+			Clock:                   evidence.Clock,
+			ExitedAt:                referenceTarget.boundary.ExitedAt,
+			ExitedMonotonicNS:       referenceTarget.boundary.ExitedMonotonicNS,
+		}
+		captures := []*resourceNodeCapture{collector, tracer}
+		for _, declared := range plan.Nodes {
+			captures = append(captures, nodes[declared.Process.Name])
+		}
+		for _, capture := range captures {
+			final := capture.result.FinalCounter
+			if final.JournalSequence <= referenceTarget.targetRow.Sequence ||
+				final.JournalSequence >= capture.resourceFinalSequence ||
+				capture.resourceFinalSequence >= referenceMeasurementSequence ||
+				capture.anchor.ControllerNS+final.Sample.CounterStartNS <
+					end.ScheduledNS {
+				return nil, errors.New(
+					"reference ChainSync final counter does not bracket measurement end",
+				)
+			}
+		}
+	}
+	if plan.ChainSyncPrepared != nil || plan.ChainSyncReference != nil {
 		if termination != nil {
 			return nil, errors.New(
-				"prepared ChainSync trial includes generic chain termination",
+				"ChainSync trial includes generic chain termination",
 			)
 		}
 	} else if err := validateResourceTermination(
@@ -1403,6 +2048,10 @@ func readResourceRecording(
 		} else if node.plan.Endpoint.IsReference {
 			node.result.SelectedChainUnavailable = "an independent NtC selected-chain follower was not recorded"
 		}
+		if plan.ChainSyncReference != nil &&
+			declared.Process.Name == plan.ChainSyncReference.Explorer {
+			node.result.SelectedChainUnavailable = ""
+		}
 		if node.native != nil {
 			transport, err := ReduceNativeTransport(node.transport)
 			if err != nil {
@@ -1430,6 +2079,20 @@ func readResourceRecording(
 		processes[key] = true
 		result.Nodes = append(result.Nodes, node.result)
 	}
+	if tracer != nil {
+		if err := tracer.finish(result.Window); err != nil {
+			return nil, fmt.Errorf("reference tracer resources: %w", err)
+		}
+		id := tracer.result.Identity
+		key := fmt.Sprintf("%s/%d/%d", id.BootID, id.PID, id.StartTicks)
+		if processes[key] {
+			return nil, errors.New(
+				"reference tracer process also appears in the node population",
+			)
+		}
+		processes[key] = true
+		result.Tracer = &tracer.result
+	}
 	if collector != nil {
 		if err := collector.finish(result.Window); err != nil {
 			return nil, fmt.Errorf("collector resources: %w", err)
@@ -1453,6 +2116,9 @@ func readResourceRecording(
 	for i := range result.Nodes {
 		clockSamples = append(clockSamples, &result.Nodes[i])
 	}
+	if result.Tracer != nil {
+		clockSamples = append(clockSamples, result.Tracer)
+	}
 	if result.Collector != nil {
 		clockSamples = append(clockSamples, result.Collector)
 	}
@@ -1463,6 +2129,15 @@ func readResourceRecording(
 				q.Synchronized &&
 				q.Error == "" &&
 				q.UncertaintyNS > 0
+			controllerBound.UncertaintyNS = max(
+				controllerBound.UncertaintyNS,
+				q.UncertaintyNS,
+			)
+		}
+		if node.FinalCounter != nil {
+			q := node.FinalCounter.Sample.Clock
+			controllerBound.Synchronized = controllerBound.Synchronized &&
+				q.Synchronized && q.Error == "" && q.UncertaintyNS > 0
 			controllerBound.UncertaintyNS = max(
 				controllerBound.UncertaintyNS,
 				q.UncertaintyNS,
@@ -1482,6 +2157,17 @@ func readResourceRecording(
 				return nil, errors.New("paired host clock capture lost a collector observation")
 			}
 			pairs = append(pairs, *sample.Sample.HostClock)
+		}
+		if result.Collector.FinalCounter != nil {
+			if result.Collector.FinalCounter.Sample.HostClock == nil {
+				return nil, errors.New(
+					"paired host clock capture lost the collector final counter",
+				)
+			}
+			pairs = append(
+				pairs,
+				*result.Collector.FinalCounter.Sample.HostClock,
+			)
 		}
 		pairs = append(pairs, *hostFinal)
 		identity := result.Collector.Identity
@@ -1886,6 +2572,16 @@ func readResourceRecording(
 				measuredNode,
 				profileInputs,
 			)
+		} else if plan.ChainSyncReference != nil {
+			measuredNode := ""
+			if len(eligible) == 1 {
+				measuredNode = eligible[0]
+			}
+			err = resolved.ValidateReferenceChainSyncEvidence(
+				plan.MeasurementNS,
+				measuredNode,
+				profileInputs,
+			)
 		} else {
 			err = resolved.Validate(
 				plan.MeasurementNS,
@@ -1910,10 +2606,12 @@ func readResourceRecording(
 				ReferenceTxConfiguration: node.ReferenceTxConfiguration,
 			})
 		}
-		if err := resolved.ValidateProcessSettings(bindings); err != nil {
-			return nil, fmt.Errorf("IO profile process settings: %w", err)
+		if plan.ChainSyncReference == nil {
+			if err := resolved.ValidateProcessSettings(bindings); err != nil {
+				return nil, fmt.Errorf("IO profile process settings: %w", err)
+			}
 		}
-		if plan.ChainSyncPrepared == nil {
+		if plan.ChainSyncPrepared == nil && plan.ChainSyncReference == nil {
 			profileTermination, err := resolved.ChainTermination()
 			if err != nil {
 				return nil, fmt.Errorf("IO profile declaration: %w", err)
@@ -1941,6 +2639,9 @@ func readResourceRecording(
 			)
 		}
 		result.IOSnapshotSchedule = snapshotSchedule
+		return &result, nil
+	}
+	if plan.ChainSyncReference != nil {
 		return &result, nil
 	}
 	ioFilters, err := reduceIOChainFilterAnalysis(
@@ -2075,6 +2776,73 @@ func (n *resourceNodeCapture) observeSample(
 	if n.resourceFinal {
 		return errors.New("resource sample follows sampler finalization")
 	}
+	if row.Kind == "resource.final_counter" {
+		if n.anchor == nil || n.result.FinalCounter != nil ||
+			len(n.result.Samples) == 0 {
+			return errors.New(
+				"resource final counter lacks one sampler lifetime",
+			)
+		}
+		if err := requiredResourceFields(
+			row.Data,
+			"identity",
+			"scheduled",
+			"at",
+			"elapsed_ns",
+			"interval_ns",
+			"read_ns",
+			"counter_start_ns",
+			"counter_end_ns",
+			"cpu_seconds",
+			"rss_bytes",
+			"os_threads",
+			"read_bytes",
+			"write_bytes",
+			"read_chars",
+			"write_chars",
+			"clock",
+		); err != nil {
+			return err
+		}
+		var sample experiment.ResourceSample
+		if err := json.Unmarshal(row.Data, &sample); err != nil {
+			return err
+		}
+		last := n.result.Samples[len(n.result.Samples)-1].Sample
+		terminal := n.plan.Process.WaitBeforeReap
+		if sample.Error != "" ||
+			!reflect.DeepEqual(sample.Identity, n.result.Identity) ||
+			sample.Terminal != terminal ||
+			sample.GaugesCarried != terminal ||
+			terminal && (sample.RSSBytes != last.RSSBytes ||
+				sample.OSThreads != last.OSThreads) ||
+			sample.Scheduled.IsZero() || sample.At.IsZero() ||
+			sample.At.Before(sample.Scheduled) ||
+			sample.At.Sub(sample.Scheduled) > 100*time.Millisecond ||
+			sample.IntervalNS != 0 ||
+			sample.CounterStartNS < last.CounterEndNS ||
+			sample.CounterEndNS < sample.CounterStartNS ||
+			sample.ReadNS < sample.CounterEndNS-sample.CounterStartNS ||
+			sample.ReadNS > int64(100*time.Millisecond) ||
+			n.anchor.ControllerNS+sample.CounterEndNS > row.ElapsedNS {
+			return errors.New(
+				"resource final counter has invalid identity, bracket or quality",
+			)
+		}
+		if requireUTC && (!sample.Clock.Synchronized ||
+			sample.Clock.Error != "" || sample.Clock.UncertaintyNS <= 0 ||
+			sample.Clock.UncertaintyNS > bound || sample.Clock.At.IsZero()) {
+			return errors.New(
+				"resource final counter has an unqualified required UTC clock",
+			)
+		}
+		final := RecordedResourceSample{
+			JournalSequence: row.Sequence,
+			Sample:          sample,
+		}
+		n.result.FinalCounter = &final
+		return nil
+	}
 	if row.Kind == "resource.sampler.final" {
 		if err := requiredResourceFields(row.Data, "samples", "controller_elapsed_ns", "complete"); err != nil {
 			return err
@@ -2093,12 +2861,16 @@ func (n *resourceNodeCapture) observeSample(
 			final.Error != "" ||
 			final.Samples != uint64(count) ||
 			final.StoppedNS > row.ElapsedNS ||
-			final.StoppedNS < n.anchor.ControllerNS+n.result.Samples[count-1].Sample.CounterEndNS {
+			final.StoppedNS < n.anchor.ControllerNS+n.result.Samples[count-1].Sample.CounterEndNS ||
+			n.result.FinalCounter != nil &&
+				final.StoppedNS < n.anchor.ControllerNS+
+					n.result.FinalCounter.Sample.CounterEndNS {
 			return errors.New(
 				"resource sampler final population or stop boundary is invalid",
 			)
 		}
 		n.resourceFinal = true
+		n.resourceFinalSequence = row.Sequence
 		return nil
 	}
 	if row.Kind == "resource.sampler.start" {
@@ -2170,7 +2942,9 @@ func (n *resourceNodeCapture) observeSample(
 }
 
 func (n *resourceNodeCapture) finish(window MeasurementWindow) error {
-	if len(n.result.Samples) < 2 || n.anchor == nil || !n.resourceFinal ||
+	if len(n.result.Samples) == 0 ||
+		len(n.result.Samples) < 2 && n.result.FinalCounter == nil ||
+		n.anchor == nil || !n.resourceFinal ||
 		n.result.Identity.PID == 0 ||
 		n.plan.Mode == "managed" &&
 			(!n.finalized[".stdout"] || !n.finalized[".stderr"]) {
@@ -2203,9 +2977,12 @@ func (n *resourceNodeCapture) finish(window MeasurementWindow) error {
 			RSSBytes: s.RSSBytes, OSThreads: s.OSThreads,
 		}
 	}
-	counters := make([]ResourceCounters, len(n.result.Samples))
-	for i, sample := range n.result.Samples {
-		counters[i] = convert(sample)
+	counters := make([]ResourceCounters, 0, len(n.result.Samples)+1)
+	for _, sample := range n.result.Samples {
+		counters = append(counters, convert(sample))
+	}
+	if n.result.FinalCounter != nil {
+		counters = append(counters, convert(*n.result.FinalCounter))
 	}
 	first := counters[0]
 	last := counters[len(counters)-1]
@@ -2214,7 +2991,11 @@ func (n *resourceNodeCapture) finish(window MeasurementWindow) error {
 			"resource samples do not bracket the complete declared measurement window",
 		)
 	}
-	cpu, err := BoundWholeNodeCPU(counters, window)
+	cpu, err := boundWholeNodeCPU(
+		counters,
+		window,
+		n.result.FinalCounter != nil,
+	)
 	if err != nil {
 		return err
 	}

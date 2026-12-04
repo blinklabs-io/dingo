@@ -61,6 +61,7 @@ type referenceChainSyncTracerPlan struct {
 	PrometheusPort         uint16
 	ExpectedLogDirectories []string
 	RequireNodeBindings    bool
+	TrackProcess           func(*experiment.Process) error
 }
 
 type referenceChainSyncTracerConnection struct {
@@ -379,17 +380,7 @@ func runReferenceChainSyncTracer(
 			resultErr = errors.Join(resultErr, root.Close())
 		}
 	}()
-	spec := experiment.ProcessSpec{
-		Name: "reference-tracer", Executable: plan.Executable.Path,
-		SHA256:    plan.Executable.SHA256,
-		Arguments: []string{"--config", plan.Configuration.Path},
-		Directory: plan.WorkingDirectory, StateDirectory: plan.WorkingDirectory,
-		InputFiles: map[string]string{
-			plan.Configuration.Path: plan.Configuration.SHA256,
-			plan.MetricsHelp.Path:   plan.MetricsHelp.SHA256,
-		},
-		Generation: plan.Generation,
-	}
+	spec := referenceChainSyncTracerProcessSpec(plan)
 	process, err := experiment.StartProcess(
 		ctx, spec, plan.ArtifactDirectory, journal, nil, nil,
 	)
@@ -449,6 +440,14 @@ func runReferenceChainSyncTracer(
 			"reference.tracer.final", time.Time{}, artifact,
 		))
 	}()
+	if plan.TrackProcess != nil {
+		if err = plan.TrackProcess(process); err != nil {
+			return artifact, fmt.Errorf(
+				"tracking reference tracer evidence: %w",
+				err,
+			)
+		}
+	}
 	socketIdentity, err = awaitReferenceTracerSocket(
 		ctx,
 		process,
@@ -506,6 +505,22 @@ func runReferenceChainSyncTracer(
 		map[string]string{"error": referenceTracerErrorText(err)},
 	))
 	return artifact, resultErr
+}
+
+func referenceChainSyncTracerProcessSpec(
+	plan referenceChainSyncTracerPlan,
+) experiment.ProcessSpec {
+	return experiment.ProcessSpec{
+		Name: "reference-tracer", Executable: plan.Executable.Path,
+		SHA256:    plan.Executable.SHA256,
+		Arguments: []string{"--config", plan.Configuration.Path},
+		Directory: plan.WorkingDirectory, StateDirectory: plan.WorkingDirectory,
+		InputFiles: map[string]string{
+			plan.Configuration.Path: plan.Configuration.SHA256,
+			plan.MetricsHelp.Path:   plan.MetricsHelp.SHA256,
+		},
+		Generation: plan.Generation,
+	}
 }
 
 func drainReferenceTracerNodes(

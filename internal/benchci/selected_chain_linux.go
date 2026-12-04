@@ -66,6 +66,69 @@ type selectedChainReducer struct {
 	path    []ReferencePoint
 }
 
+type selectedChainBlockEvidence struct {
+	Header experiment.RecordedBodyHeader `json:"header"`
+	Type   uint                          `json:"block_type"`
+	CBOR   []byte                        `json:"block_cbor"`
+}
+
+func decodeSelectedChainBlockEvidence(
+	raw json.RawMessage,
+) (selectedChainBlockEvidence, error) {
+	var data selectedChainBlockEvidence
+	if err := requiredResourceFields(
+		raw,
+		"header",
+		"tip",
+		"block_type",
+		"block_cbor",
+	); err != nil {
+		return data, err
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return data, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return data, err
+	}
+	if err := requiredResourceFields(
+		fields["header"],
+		"slot",
+		"block",
+		"era",
+		"hash",
+		"prevHash",
+		"bodySize",
+	); err != nil {
+		return data, err
+	}
+	block, err := gledger.NewBlockFromCbor(data.Type, data.CBOR)
+	if err != nil {
+		return data, err
+	}
+	actual := experiment.RecordedBodyHeader{
+		Slot:     block.SlotNumber(),
+		Number:   block.BlockNumber(),
+		Era:      block.Era().Name,
+		Hash:     block.Hash().Bytes(),
+		Parent:   block.PrevHash().Bytes(),
+		BodySize: block.BlockBodySize(),
+	}
+	if !reflect.DeepEqual(actual, data.Header) {
+		return data, errors.New(
+			"selected-chain header differs from its original full block CBOR",
+		)
+	}
+	if len(actual.Hash) != sha256.Size || len(actual.Parent) != sha256.Size {
+		return data, errors.New(
+			"selected-chain block lacks full identity or ancestry",
+		)
+	}
+	data.Header = actual
+	return data, nil
+}
+
 func (r *selectedChainReducer) observe(row experiment.Record) error {
 	if row.Session == 0 || row.Occurrence.IsZero() {
 		return errors.New("selected-chain observation lacks its session or callback time")
@@ -156,42 +219,11 @@ func (r *selectedChainReducer) observe(row experiment.Record) error {
 			r.result.RollBackwards++
 		}
 	case "chain.roll_forward":
-		if err := requiredResourceFields(row.Data, "header", "tip", "block_type", "block_cbor"); err != nil {
-			return err
-		}
-		var data struct {
-			Header experiment.RecordedBodyHeader `json:"header"`
-			Type   uint                          `json:"block_type"`
-			CBOR   []byte                        `json:"block_cbor"`
-		}
-		if err := json.Unmarshal(row.Data, &data); err != nil {
-			return err
-		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(row.Data, &fields); err != nil {
-			return err
-		}
-		if err := requiredResourceFields(fields["header"], "slot", "block", "era", "hash", "prevHash", "bodySize"); err != nil {
-			return err
-		}
-		block, err := gledger.NewBlockFromCbor(data.Type, data.CBOR)
+		data, err := decodeSelectedChainBlockEvidence(row.Data)
 		if err != nil {
 			return err
 		}
-		actual := experiment.RecordedBodyHeader{
-			Slot:     block.SlotNumber(),
-			Number:   block.BlockNumber(),
-			Era:      block.Era().Name,
-			Hash:     block.Hash().Bytes(),
-			Parent:   block.PrevHash().Bytes(),
-			BodySize: block.BlockBodySize(),
-		}
-		if !reflect.DeepEqual(actual, data.Header) {
-			return errors.New("selected-chain header differs from its original full block CBOR")
-		}
-		if len(actual.Hash) != 32 || len(actual.Parent) != 32 {
-			return errors.New("selected-chain block lacks full identity or ancestry")
-		}
+		actual := data.Header
 		if len(r.path) == 0 {
 			if !bytes.Equal(actual.Parent, make([]byte, 32)) {
 				return errors.New("selected-chain first block does not extend the observed origin")

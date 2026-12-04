@@ -20,7 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/procfs"
@@ -55,6 +59,8 @@ func ReadClockQuality() ClockQuality {
 // ResourceSample measures one actual process generation. Node and collector
 // samples retain separate identities and populations.
 // CPUSeconds and I/O are cumulative counters; RSSBytes and OSThreads are gauges.
+// A terminal sample marks cumulative counters read from the retained zombie and
+// explicitly carries the last live gauges, which Linux no longer exposes.
 type ResourceSample struct {
 	Identity       ProcessIdentity `json:"identity"`
 	Scheduled      time.Time       `json:"scheduled"`
@@ -73,7 +79,59 @@ type ResourceSample struct {
 	WriteChars     uint64          `json:"write_chars"`
 	Clock          ClockQuality    `json:"clock"`
 	HostClock      *HostClockPair  `json:"host_clock"`
+	Terminal       bool            `json:"terminal,omitempty"`
+	GaugesCarried  bool            `json:"gauges_carried,omitempty"`
 	Error          string          `json:"error,omitempty"`
+}
+
+type resourceSamplerFinalRequest struct {
+	result chan error
+}
+
+// ResourceSamplerFinalizer requests one immediate counter read from the exact
+// process generation without waiting for another grid tick. An opted-in
+// pre-reap process supplies its terminal cumulative counters from the retained
+// zombie generation and carries its last live gauges explicitly.
+type ResourceSamplerFinalizer struct {
+	requests chan resourceSamplerFinalRequest
+	mu       sync.Mutex
+	used     bool
+}
+
+// NewResourceSamplerFinalizer creates a single-use terminal counter request.
+func NewResourceSamplerFinalizer() *ResourceSamplerFinalizer {
+	return &ResourceSamplerFinalizer{
+		requests: make(chan resourceSamplerFinalRequest),
+	}
+}
+
+// Finalize requests the sampler's one terminal counter read and returns only
+// after its resource.sampler.final record has also been appended.
+func (f *ResourceSamplerFinalizer) Finalize(ctx context.Context) error {
+	if f == nil || ctx == nil {
+		return errors.New("resource sampler finalizer is incomplete")
+	}
+	f.mu.Lock()
+	if f.used {
+		f.mu.Unlock()
+		return errors.New(
+			"resource sampler final counter was requested more than once",
+		)
+	}
+	f.used = true
+	f.mu.Unlock()
+	request := resourceSamplerFinalRequest{result: make(chan error, 1)}
+	select {
+	case f.requests <- request:
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+	select {
+	case err := <-request.result:
+		return err
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
 }
 
 // ReadResources brackets procfs reads with generation checks. Sampling latency,
@@ -82,6 +140,32 @@ func ReadResources(
 	p *Process,
 	scheduled, start time.Time,
 	previous *ResourceSample,
+) (ResourceSample, error) {
+	return readResources(p, scheduled, start, previous, false)
+}
+
+func readTerminalResources(
+	ctx context.Context,
+	p *Process,
+	start time.Time,
+	previous *ResourceSample,
+) (ResourceSample, error) {
+	if previous == nil {
+		return ResourceSample{}, errors.New(
+			"terminal resource counter lacks a live gauge sample",
+		)
+	}
+	if err := p.AwaitTerminal(ctx); err != nil {
+		return ResourceSample{}, err
+	}
+	return readResources(p, time.Now(), start, previous, true)
+}
+
+func readResources(
+	p *Process,
+	scheduled, start time.Time,
+	previous *ResourceSample,
+	terminal bool,
 ) (ResourceSample, error) {
 	begin := time.Now()
 	hostClock := ReadHostClockPair()
@@ -92,9 +176,14 @@ func ReadResources(
 		ElapsedNS: begin.Sub(start).Nanoseconds(),
 		Clock:     ReadClockQuality(),
 		HostClock: &hostClock,
+		Terminal:  terminal,
 	}
 	read := func() error {
-		if err := p.Alive(); err != nil {
+		if terminal {
+			if err := p.verifyTerminalGeneration(); err != nil {
+				return err
+			}
+		} else if err := p.Alive(); err != nil {
 			return err
 		}
 		proc, err := procfs.NewProc(p.Identity.PID)
@@ -112,12 +201,25 @@ func ReadResources(
 		if err != nil {
 			return err
 		}
-		io, err := proc.IO()
+		var processIO resourceProcessIO
+		if terminal {
+			processIO, err = readTerminalProcessIO(p)
+		} else {
+			var observed procfs.ProcIO
+			observed, err = proc.IO()
+			processIO = resourceProcessIO{
+				readBytes:  observed.ReadBytes,
+				writeBytes: observed.WriteBytes,
+				readChars:  observed.RChar,
+				writeChars: observed.WChar,
+			}
+		}
 		if err != nil {
 			return err
 		}
-		if stat.Starttime != p.Identity.StartTicks || stat.RSS <= 0 ||
-			stat.NumThreads < 1 {
+		if stat.Starttime != p.Identity.StartTicks ||
+			terminal && stat.State != "Z" ||
+			!terminal && (stat.State == "Z" || stat.RSS <= 0 || stat.NumThreads < 1) {
 			return errors.New("invalid daemon generation or resource counters")
 		}
 		pageSize := os.Getpagesize()
@@ -125,12 +227,22 @@ func ReadResources(
 			return errors.New("invalid kernel page size")
 		}
 		s.CPUSeconds = stat.CPUTime()
-		s.RSSBytes = uint64(stat.RSS) * uint64(pageSize)
-		s.OSThreads = stat.NumThreads
-		s.ReadBytes = io.ReadBytes
-		s.WriteBytes = io.WriteBytes
-		s.ReadChars = io.RChar
-		s.WriteChars = io.WChar
+		if terminal {
+			s.RSSBytes = previous.RSSBytes
+			s.OSThreads = previous.OSThreads
+			s.GaugesCarried = true
+		} else {
+			// stat.RSS is validated positive for every live sample above.
+			s.RSSBytes = uint64(stat.RSS) * uint64(pageSize) //nolint:gosec
+			s.OSThreads = stat.NumThreads
+		}
+		s.ReadBytes = processIO.readBytes
+		s.WriteBytes = processIO.writeBytes
+		s.ReadChars = processIO.readChars
+		s.WriteChars = processIO.writeChars
+		if terminal {
+			return p.verifyTerminalGeneration()
+		}
 		return p.Alive()
 	}
 	err := read()
@@ -154,12 +266,63 @@ func ReadResources(
 			errors.New("resource sampling missed 1000ms +/-10% deadline"),
 		)
 	}
-	if previous != nil {
+	if previous != nil && !terminal {
 		s.IntervalNS = s.CounterEndNS - previous.CounterEndNS
 		err = errors.Join(err, resourceIntervalError(*previous, s))
 	}
 	s.Error = errorText(err)
 	return s, err
+}
+
+type resourceProcessIO struct {
+	readBytes  uint64
+	writeBytes uint64
+	readChars  uint64
+	writeChars uint64
+}
+
+func readTerminalProcessIO(p *Process) (resourceProcessIO, error) {
+	var result resourceProcessIO
+	if p.terminalIO == nil {
+		return result, errors.New("terminal process I/O handle is unavailable")
+	}
+	p.terminalIOMu.Lock()
+	defer p.terminalIOMu.Unlock()
+	if _, err := p.terminalIO.Seek(0, io.SeekStart); err != nil {
+		return result, err
+	}
+	data, err := io.ReadAll(p.terminalIO)
+	if err != nil {
+		return result, err
+	}
+	values := make(map[string]uint64, 4)
+	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
+		name, raw, found := strings.Cut(line, ":")
+		if !found {
+			return result, errors.New("invalid terminal process I/O counter")
+		}
+		value, parseErr := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		if parseErr != nil {
+			return result, parseErr
+		}
+		values[name] = value
+	}
+	var ok bool
+	for name, target := range map[string]*uint64{
+		"read_bytes":  &result.readBytes,
+		"write_bytes": &result.writeBytes,
+		"rchar":       &result.readChars,
+		"wchar":       &result.writeChars,
+	} {
+		*target, ok = values[name]
+		if !ok {
+			return result, fmt.Errorf(
+				"terminal process I/O counter %q is unavailable",
+				name,
+			)
+		}
+	}
+	return result, nil
 }
 
 func resourceIntervalError(previous, current ResourceSample) error {
@@ -198,6 +361,7 @@ func SampleResources(
 		requireUTC,
 		maxUncertainty,
 		nil,
+		nil,
 	)
 }
 
@@ -222,6 +386,35 @@ func SampleResourcesWithBaseline(
 		requireUTC,
 		maxUncertainty,
 		baseline,
+		nil,
+	)
+}
+
+// SampleResourcesWithFinalCounter records the fixed-grid baseline and cadence,
+// then accepts one explicit final counter request. Ordinary processes must be
+// alive; an opted-in pre-reap process supplies its retained terminal counters.
+func SampleResourcesWithFinalCounter(
+	ctx context.Context,
+	p *Process,
+	j *Journal,
+	requireUTC bool,
+	maxUncertainty time.Duration,
+	baseline chan<- time.Time,
+	finalizer *ResourceSamplerFinalizer,
+) (resultErr error) {
+	if baseline == nil || finalizer == nil {
+		return errors.New(
+			"resource sampler baseline or finalizer is nil",
+		)
+	}
+	return sampleResources(
+		ctx,
+		p,
+		j,
+		requireUTC,
+		maxUncertainty,
+		baseline,
+		finalizer,
 	)
 }
 
@@ -232,12 +425,14 @@ func sampleResources(
 	requireUTC bool,
 	maxUncertainty time.Duration,
 	baseline chan<- time.Time,
+	finalizer *ResourceSamplerFinalizer,
 ) (resultErr error) {
 	start := time.Now()
 	if err := j.Append(p.Spec.Name, p.Spec.Generation, "resource.sampler.start", start, map[string]any{"controller_elapsed_ns": start.Sub(j.start).Nanoseconds(), "period_ns": int64(time.Second), "tolerance_ns": int64(100 * time.Millisecond)}); err != nil {
 		return err
 	}
 	var samples uint64
+	var finalRequest *resourceSamplerFinalRequest
 	defer func() {
 		stopped := time.Now()
 		resultErr = errors.Join(
@@ -253,22 +448,113 @@ func sampleResources(
 				},
 			),
 		)
+		if finalRequest != nil {
+			finalRequest.result <- resultErr
+		}
 	}()
 	var previous *ResourceSample
 	for n := int64(0); ; n++ {
 		scheduled := start.Add(time.Duration(n) * time.Second)
 		closing := false
+		if request, ok := takeResourceSamplerFinalRequest(finalizer); ok {
+			finalRequest = &request
+			resultErr = recordResourceFinalCounter(
+				ctx,
+				p,
+				j,
+				start,
+				previous,
+				requireUTC,
+				maxUncertainty,
+			)
+			return resultErr
+		}
 		if wait := time.Until(scheduled); wait > 0 {
 			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				closing = true
-				<-timer.C
-			case <-timer.C:
+			if finalizer == nil {
+				select {
+				case <-ctx.Done():
+					closing = true
+					<-timer.C
+				case <-timer.C:
+				}
+			} else {
+				select {
+				case request := <-finalizer.requests:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					finalRequest = &request
+					resultErr = recordResourceFinalCounter(
+						ctx,
+						p,
+						j,
+						start,
+						previous,
+						requireUTC,
+						maxUncertainty,
+					)
+					return resultErr
+				case <-ctx.Done():
+					closing = true
+					<-timer.C
+				case <-timer.C:
+					if request, ok := takeResourceSamplerFinalRequest(
+						finalizer,
+					); ok {
+						finalRequest = &request
+						resultErr = recordResourceFinalCounter(
+							ctx,
+							p,
+							j,
+							start,
+							previous,
+							requireUTC,
+							maxUncertainty,
+						)
+						return resultErr
+					}
+				}
+			}
+		} else if finalizer != nil {
+			if request, ok := takeResourceSamplerFinalRequest(finalizer); ok {
+				finalRequest = &request
+				resultErr = recordResourceFinalCounter(
+					ctx,
+					p,
+					j,
+					start,
+					previous,
+					requireUTC,
+					maxUncertainty,
+				)
+				return resultErr
 			}
 		}
 		closing = closing || ctx.Err() != nil
 		s, err := ReadResources(p, scheduled, start, previous)
+		if err != nil && p.Spec.WaitBeforeReap && finalizer != nil &&
+			p.Alive() != nil {
+			select {
+			case request := <-finalizer.requests:
+				finalRequest = &request
+				resultErr = recordResourceFinalCounter(
+					ctx,
+					p,
+					j,
+					start,
+					previous,
+					requireUTC,
+					maxUncertainty,
+				)
+				return resultErr
+			case <-ctx.Done():
+				return errors.Join(err, context.Cause(ctx))
+			}
+		}
 		previous = &s
 		if requireUTC &&
 			(!s.Clock.Synchronized || s.Clock.UncertaintyNS <= 0 || maxUncertainty <= 0 || s.Clock.UncertaintyNS > int64(maxUncertainty)) {
@@ -298,4 +584,57 @@ func sampleResources(
 			return nil
 		}
 	}
+}
+
+func takeResourceSamplerFinalRequest(
+	finalizer *ResourceSamplerFinalizer,
+) (resourceSamplerFinalRequest, bool) {
+	if finalizer == nil {
+		return resourceSamplerFinalRequest{}, false
+	}
+	select {
+	case request := <-finalizer.requests:
+		return request, true
+	default:
+		return resourceSamplerFinalRequest{}, false
+	}
+}
+
+func recordResourceFinalCounter(
+	ctx context.Context,
+	p *Process,
+	j *Journal,
+	start time.Time,
+	previous *ResourceSample,
+	requireUTC bool,
+	maxUncertainty time.Duration,
+) error {
+	var sample ResourceSample
+	var err error
+	if p.Spec.WaitBeforeReap {
+		sample, err = readTerminalResources(ctx, p, start, previous)
+	} else {
+		scheduled := time.Now()
+		sample, err = ReadResources(p, scheduled, start, nil)
+	}
+	if requireUTC &&
+		(!sample.Clock.Synchronized || sample.Clock.UncertaintyNS <= 0 ||
+			maxUncertainty <= 0 ||
+			sample.Clock.UncertaintyNS > int64(maxUncertainty)) {
+		err = errors.Join(
+			err,
+			fmt.Errorf("unqualified UTC clock: %+v", sample.Clock),
+		)
+		sample.Error = errorText(err)
+	}
+	return errors.Join(
+		err,
+		j.Append(
+			p.Spec.Name,
+			p.Spec.Generation,
+			"resource.final_counter",
+			time.Time{},
+			sample,
+		),
+	)
 }

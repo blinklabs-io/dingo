@@ -233,10 +233,27 @@ role configuration and leased topology there, and composes the upstream tracer
 explorer sequence. Receipt-backed reduction reopens and rehashes
 tracer logs, stdout/stderr, gcstats and prepared/runtime ledger snapshots,
 checks their exact tree and lifecycle identities, and retains source clocks and
-namespaces from valid tracer records. The tracer-backed profiles' resolved input
-contracts are represented, but they still lack their IO measurement and evidence
-lifecycles, so this process lifecycle does not qualify as complete IO-profile
-execution.
+namespaces from valid tracer records. The reference ChainSync evidence adapter
+declares the tracer outside the eligible node population, records resource
+baselines for the collector, tracer, server and explorer, and binds the exact
+selected-chain target to a positive bounded measurement window. Reduction
+requires the explorer's actual selected-chain session and final target boundary,
+all four sampler lifecycles, the certified role prefixes and the exact
+measurement completion before it retains the tracer separately. `Prepare`
+precedes every launch; each process is tracked immediately after start; exact
+role readiness precedes `Start`; and the explorer remains behind the composition
+gate until then. Only the explorer receives the internal slot-synced shutdown
+option. On its exact-target exit, a pidfd `WNOWAIT` boundary retains the terminal
+generation so `End` can capture its terminal cumulative counters while the
+collector, tracer and ChainDB server remain alive. `End` durably appends every
+sampler final and records the measurement boundary before permitting `cmd.Wait`
+to reap the explorer and record `reference.target.final`; the terminal sample
+explicitly carries its last live RSS and thread gauges because Linux zeros them
+after exit. `Finish` joins the
+complete lifecycle before receipt publication. No future one-second sampler
+tick is required after target exit. A tracer-backed profile requires its
+explicit reference plan so the production runner can materialize and compose
+those inputs before executing this lifecycle.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
