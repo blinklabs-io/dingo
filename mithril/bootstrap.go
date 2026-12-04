@@ -29,6 +29,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/blinklabs-io/dingo/database/immutable"
 )
 
 // Mithril artifact backends.
@@ -51,6 +53,9 @@ func AcceptedBackends() []string {
 // BootstrapConfig holds configuration for the Mithril bootstrap
 // process.
 type BootstrapConfig struct {
+	// retainImmutableArchives is enabled only when Sync is adopting local
+	// compressed chunks. The final chunk stays writable in plain files.
+	retainImmutableArchives func(uint64) bool
 	// Network is the Cardano network name (e.g., "mainnet",
 	// "preprod", "preview").
 	Network string
@@ -880,7 +885,8 @@ func hasChunkFilesIn(root *os.Root, rel string) bool {
 
 func holdsChunkFile[E fs.DirEntry](entries []E) bool {
 	for _, e := range entries {
-		if !e.IsDir() && filepath.Ext(e.Name()) == ".chunk" {
+		if !e.IsDir() && (filepath.Ext(e.Name()) == ".chunk" ||
+			strings.HasSuffix(e.Name(), immutable.ArchiveExtension)) {
 			return true
 		}
 	}

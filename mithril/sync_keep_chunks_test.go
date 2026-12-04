@@ -17,13 +17,20 @@ package mithril
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/immutable/chunkfile"
+	"github.com/blinklabs-io/dingo/plugin"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -67,16 +74,16 @@ func TestSyncConfigImmutableConfigUsesSupportedProviders(t *testing.T) {
 	require.ErrorContains(t, err, "does not support Mithril chunk adoption")
 }
 
-// layoutPrimaryIndex rewrites chunk 0's primary index of db as cardano-node
+// layoutPrimaryIndex rewrites a chunk's primary index of db as cardano-node
 // lays it out for the network's geometry, which adoption requires: an offset
 // for the epoch boundary slot, every relative slot and the final one. The
 // shared fixture's primary lists only the occupied slots.
-func layoutPrimaryIndex(t *testing.T, db, network string) {
+func layoutPrimaryIndex(t *testing.T, db, network string, num uint64) {
 	t.Helper()
 	cfg, err := SyncConfig{Network: network, KeepChunks: true}.immutableConfig()
 	require.NoError(t, err)
 	secondary, err := os.ReadFile(
-		filepath.Join(db, "immutable", "00000.secondary"),
+		filepath.Join(db, "immutable", immutable.ChunkName(num)+".secondary"),
 	)
 	require.NoError(t, err)
 	const entrySize = 56
@@ -96,7 +103,13 @@ func layoutPrimaryIndex(t *testing.T, db, network string) {
 	}
 	primary = binary.BigEndian.AppendUint32(primary, end)
 	require.NoError(t, os.WriteFile(
-		filepath.Join(db, "immutable", "00000.primary"), primary, 0o640,
+		filepath.Join(
+			db,
+			"immutable",
+			immutable.ChunkName(num)+".primary",
+		),
+		primary,
+		0o640,
 	))
 }
 
@@ -123,7 +136,7 @@ func syncedBlocks(
 func TestSyncKeepChunksMatchesBodyCopy(t *testing.T) {
 	t.Parallel()
 	db := newSyncableDB(t)
-	layoutPrimaryIndex(t, db, "preprod")
+	layoutPrimaryIndex(t, db, "preprod", 0)
 	_, key := newSigningKey(t)
 	store, _ := newLocalStore(t)
 	_, err := CreateSnapshot(
@@ -173,4 +186,106 @@ func TestSyncKeepChunksMatchesBodyCopy(t *testing.T) {
 	_, err = os.Stat(filepath.Join(copied.DataDir, "immutable"))
 	require.ErrorIs(t, err, os.ErrNotExist,
 		"without the flag nothing is placed in an ImmutableDB")
+}
+
+func TestSyncRetainsCompressedImmutableArchives(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	source := newSyncableDB(t)
+	layoutPrimaryIndex(t, source, "preprod", 0)
+	files, prev := validImmutableFiles(t, 1000)
+	// Serve a valid archive with different tar metadata from the local packer.
+	// Byte equality at the destination then proves the archive was retained.
+	for name := range files {
+		filename := filepath.Join(source, name)
+		var err error
+		files[name], err = os.ReadFile(filename)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(filename))
+	}
+	require.NoError(t, os.WriteFile(
+		filepath.Join(source, "immutable", immutable.ArchiveName(0)),
+		buildTarZst(t, files), 0o640,
+	))
+	next, _ := validImmutableChunkStartingAt(
+		t, 21601, 1, 3, common.Blake2b256(prev),
+	)
+	tail, _ := validImmutableChunk(t, 43200, 0, common.Blake2b256{})
+	for num, files := range []map[string][]byte{next, tail} {
+		for name, data := range files {
+			name = strings.Replace(
+				name,
+				"00000",
+				immutable.ChunkName(uint64(num+1)),
+				1,
+			)
+			require.NoError(
+				t,
+				os.WriteFile(filepath.Join(source, name), data, 0o640),
+			)
+		}
+	}
+	layoutPrimaryIndex(t, source, "preprod", 1)
+	_, key := newSigningKey(t)
+	store, _ := newLocalStore(t)
+	snapshot, err := CreateSnapshot(
+		ctx,
+		newSnapshotConfig(t, source, store, key),
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), snapshot.Beacon.ImmutableFileNumber)
+	reader, err := store.Open(
+		ctx,
+		path.Join(snapshot.Hash, immutableArchiveName(0)),
+	)
+	require.NoError(t, err)
+	served, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.NoError(t, reader.Close())
+
+	srv := newMithrilTestServer(t, ServerConfig{Store: store})
+	cfg := SyncConfig{
+		UtxoSet:           newSyncTestSet(t),
+		Network:           "preprod",
+		DataDir:           t.TempDir(),
+		Backend:           BackendV2,
+		AggregatorURL:     srv.URL,
+		AllowInsecureHTTP: true,
+		KeepChunks:        true,
+		Logger:            slog.New(slog.DiscardHandler),
+		StoragePlugins: StoragePlugins{Immutable: plugin.Selection{
+			Config: map[string]any{"compression": chunkfile.CompressionMithril},
+		}},
+	}
+	interrupted, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cfg.OnProgress = func(p SyncProgress) {
+		if p.Phase == PhaseLedgerImport && p.Active {
+			cancel()
+		}
+	}
+	_, err = Sync(interrupted, cfg)
+	require.ErrorIs(t, err, context.Canceled)
+	cfg.OnProgress = nil
+	result, err := Sync(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
+	dir := filepath.Join(cfg.DataDir, "immutable")
+	adopted, err := os.ReadFile(filepath.Join(dir, immutable.ArchiveName(0)))
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		served,
+		adopted,
+		"bootstrap must preserve the downloaded archive bytes",
+	)
+	require.NoFileExists(t, filepath.Join(dir, immutable.ArchiveName(1)))
+	for _, ext := range []string{".chunk", ".primary", ".secondary"} {
+		require.NoFileExists(t, filepath.Join(dir, "00000"+ext))
+		require.FileExists(t, filepath.Join(dir, "00001"+ext))
+	}
+	_, blocks := syncedBlocks(t, cfg)
+	require.Len(t, blocks, 3)
+	require.Equal(t, prev, blocks[1].Hash)
+	require.NotEmpty(t, blocks[1].Cbor)
 }

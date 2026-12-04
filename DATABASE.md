@@ -8608,15 +8608,19 @@ written.
   chunks exist as empty trios. A Byron epoch boundary block takes relative slot
   0 with `BlockOrEbb` set to the epoch. Writing a block appends the chunk bytes,
   then the secondary entry, then the primary offsets.
-- **Compressed chunks.** The local `chunkfile` provider's `compression: mithril`
-  keeps each chunk it completes as `NNNNN.tar.zst`: the chunk's `.chunk`,
+- **Compressed chunks.** Set `plugins.storage.immutable.config.compression` to
+  `mithril` for the local `chunkfile` provider. Omitting the setting keeps newly completed chunks plain. With compression,
+  each completed chunk is kept as `NNNNN.tar.zst` with its `.chunk`,
   `.primary` and `.secondary` files, named `immutable/NNNNN.*`, in one
   zstd-compressed USTAR archive, the layout of a Mithril immutable archive. The
   open chunk stays in plain files. A chunk is archived when the store moves past
   it, and a chunk taken in from Mithril once its markers commit: the archive is
   written under a temporary name, fsynced and renamed into place before the plain
   files are removed, and startup removes a leftover temporary file and the plain
-  files of a chunk whose archive is in place. A chunk with a file over 1 GiB,
+  files of a chunk whose archive is in place. During local Mithril bootstrap,
+  eligible completed chunks are verified from their downloaded archives and
+  adopted byte for byte. The last certified chunk is extracted into writable
+  files. A chunk with a file over 1 GiB,
   the largest entry the reader accepts, stays plain. Truncating into an archived chunk,
   or reopening with an archived chunk highest, returns it to plain files first.
   Existing chunks keep their form, and every reader takes either, so a store can

@@ -423,6 +423,9 @@ func New(cfg Config) (*Node, error) {
 		))
 	})
 	for capability, selection := range cfg.pluginSelections {
+		if capability == plugin.CapabilityStorageImmutable {
+			selection = n.storageSelections().ImmutableSelection()
+		}
 		// API capabilities are validated against their *merged* config
 		// (shared api.tls defaults folded in) so an invalid
 		// effective TLS policy -- e.g. a partial certificate/key

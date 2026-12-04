@@ -40,6 +40,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/httpuseragent"
 	"github.com/klauspost/compress/zstd"
 )
@@ -129,6 +130,8 @@ type DownloadConfig struct {
 	URL string
 	// DestDir is the directory where the archive will be saved.
 	DestDir string
+	// destRoot binds a kept archive download to an already-vetted directory.
+	destRoot *os.Root
 	// Filename is the name of the downloaded file. If empty, a
 	// default name is generated from the snapshot digest.
 	Filename string
@@ -692,26 +695,14 @@ func downloadSnapshot(
 	// operation in this download then goes through the returned root, so
 	// a symlink swapped in afterward cannot redirect them either.
 	cleanDestDir := filepath.Clean(cfg.DestDir)
-	parent := filepath.Dir(cleanDestDir)
-	if err := os.MkdirAll(parent, extractDirMode); err != nil {
-		return "", nil, fmt.Errorf("creating download directory: %w", err)
+	var root *os.Root
+	if cfg.destRoot != nil {
+		root, err = cfg.destRoot.OpenRoot(".")
+	} else {
+		root, err = openDownloadRoot(cleanDestDir)
 	}
-	parentRoot, err := os.OpenRoot(parent)
 	if err != nil {
-		return "", nil, fmt.Errorf("opening download parent: %w", err)
-	}
-	root, rootErr := openExtractRoot(parentRoot, filepath.Base(cleanDestDir))
-	closeErr := parentRoot.Close()
-	if rootErr != nil {
-		return "", nil, fmt.Errorf("creating download directory: %w", rootErr)
-	}
-	if closeErr != nil {
-		// root itself opened fine; only closing parentRoot failed. Close
-		// it here rather than returning it: a caller that only sees an
-		// error return has no reason to expect a handle to clean up, and
-		// leaving that expectation implicit is how it gets leaked.
-		_ = root.Close()
-		return "", nil, fmt.Errorf("creating download directory: %w", closeErr)
+		return "", nil, err
 	}
 	if cfg.spaceBudget == nil {
 		cfg.spaceBudget, err = newDownloadSpaceBudget(cleanDestDir)
@@ -1541,13 +1532,22 @@ func extractArchiveFile(
 	)
 
 	extractCfg := newExtractConfig(opts)
-	workDir, publish, cleanup, err := prepareExtractDestination(
-		destDir, extractCfg,
-	)
-	if err != nil {
-		return "", err
+	var workDir *os.Root
+	var publish func() error
+	var verified map[string]bool
+	if extractCfg.verifyImmutable == nil {
+		var cleanup func()
+		var err error
+		workDir, publish, cleanup, err = prepareExtractDestination(
+			destDir, extractCfg,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer cleanup()
+	} else {
+		verified = make(map[string]bool)
 	}
-	defer cleanup()
 
 	fileInfo, err := file.Stat()
 	if err != nil {
@@ -1583,7 +1583,7 @@ func extractArchiveFile(
 	defer zr.Close()
 
 	limits := extractCfg.limits
-	tr := tar.NewReader(&archiveStreamReader{
+	stream := &archiveStreamReader{
 		ctx: ctx,
 		reader: &expansionReader{
 			reader: zr,
@@ -1593,7 +1593,8 @@ func extractArchiveFile(
 		},
 		budget:   limits.budget,
 		maxBytes: archiveStreamLimit(limits.maxTotalBytes, limits.maxEntries),
-	})
+	}
+	tr := tar.NewReader(stream)
 
 	entryCounter := newExtractionEntryCounter(
 		limits.maxEntries,
@@ -1656,6 +1657,23 @@ func extractArchiveFile(
 			)
 		}
 
+		if verified != nil {
+			if header.Typeflag == tar.TypeDir && header.Size == 0 &&
+				name == "immutable" {
+				continue
+			}
+			if header.Typeflag != tar.TypeReg ||
+				header.Size > immutable.ChunkArchiveMaxEntry {
+				return "", errImmutableArchiveNeedsExtraction
+			}
+			if _, ok := limits.digests[name]; !ok || verified[name] {
+				return "", fmt.Errorf(
+					"%w: %s", ErrExtractUnexpectedMember, header.Name,
+				)
+			}
+			verified[name] = true
+		}
+
 		// Entry paths stay relative and are resolved through the
 		// extraction root handle, which refuses anything landing outside
 		// it. validRelPath above already rejected absolute paths and ".."
@@ -1691,35 +1709,36 @@ func extractArchiveFile(
 				)
 			}
 
-			// Ensure parent directory exists
-			parent := filepath.Dir(target)
-			if err := mkdirExtracted(workDir, parent); err != nil {
-				return "", fmt.Errorf(
-					"creating parent directory %s: %w",
-					parent,
-					err,
-				)
+			var outFile *os.File
+			dst := io.Discard
+			if workDir != nil {
+				parent := filepath.Dir(target)
+				if err := mkdirExtracted(workDir, parent); err != nil {
+					return "", fmt.Errorf(
+						"creating parent directory %s: %w",
+						parent,
+						err,
+					)
+				}
+				outFile, err = createExtractedFile(workDir, target)
+				if err != nil {
+					return "", fmt.Errorf("creating file %s: %w", target, err)
+				}
+				dst = outFile
 			}
 
-			outFile, err := createExtractedFile(workDir, target)
-			if err != nil {
-				return "", fmt.Errorf(
-					"creating file %s: %w",
-					target,
-					err,
-				)
-			}
-
-			// Cap actual bytes written to the per-file limit,
-			// independent of the attacker-controlled header.Size.
-			var dst io.Writer = outFile
+			// Bound actual output independently of the declared member size.
 			var hasher hash.Hash
 			expectedDigest, verifyDigest := limits.digests[name]
 			if verifyDigest {
 				hasher = sha256.New()
-				dst = io.MultiWriter(outFile, hasher)
+				if outFile == nil {
+					dst = hasher
+				} else {
+					dst = io.MultiWriter(outFile, hasher)
+				}
 			}
-			if limits.budget != nil {
+			if limits.budget != nil && outFile != nil {
 				dst = &extractionBudgetWriter{
 					writer: dst,
 					budget: limits.budget,
@@ -1735,9 +1754,14 @@ func extractArchiveFile(
 					)+1,
 				),
 			)
-			closeErr := outFile.Close()
+			var closeErr error
+			removeFile := func() {}
+			if outFile != nil {
+				closeErr = outFile.Close()
+				removeFile = func() { _ = workDir.Remove(target) }
+			}
 			if err != nil {
-				_ = workDir.Remove(target)
+				removeFile()
 				return "", fmt.Errorf(
 					"extracting file %s: %w",
 					target,
@@ -1745,7 +1769,7 @@ func extractArchiveFile(
 				)
 			}
 			if closeErr != nil {
-				_ = workDir.Remove(target)
+				removeFile()
 				return "", fmt.Errorf(
 					"closing file %s: %w",
 					target,
@@ -1753,7 +1777,7 @@ func extractArchiveFile(
 				)
 			}
 			if written > limits.maxMemberBytes {
-				_ = workDir.Remove(target)
+				removeFile()
 				return "", fmt.Errorf(
 					"%w: file %s decompressed beyond %d",
 					ErrExtractLimitExceeded,
@@ -1763,7 +1787,7 @@ func extractArchiveFile(
 			if hasher != nil {
 				observed := hex.EncodeToString(hasher.Sum(nil))
 				if observed != expectedDigest {
-					_ = workDir.Remove(target)
+					removeFile()
 					return "", &DigestMismatchError{
 						FileName: path.Base(name),
 						Expected: expectedDigest,
@@ -1775,7 +1799,7 @@ func extractArchiveFile(
 			// header.Size) for cumulative extraction limit.
 			totalExtracted += written
 			if totalExtracted > limits.maxTotalBytes {
-				_ = workDir.Remove(target)
+				removeFile()
 				return "", fmt.Errorf(
 					"%w: expanded size exceeds %d",
 					ErrExtractLimitExceeded, limits.maxTotalBytes,
@@ -1809,6 +1833,20 @@ func extractArchiveFile(
 			// Skip symlinks and other types for security
 			continue
 		}
+	}
+	if verified != nil {
+		// tar.Reader stops at its end marker, before all zstd data may
+		// have been read and its frame checksum checked.
+		if _, err := io.Copy(io.Discard, stream); err != nil {
+			return "", fmt.Errorf("finishing immutable archive: %w", err)
+		}
+		for name := range limits.digests {
+			if !verified[name] {
+				return "", fmt.Errorf("archive lacks %s", name)
+			}
+		}
+		*extractCfg.verifyImmutable = totalExtracted
+		return "", nil
 	}
 
 	if err := publish(); err != nil {
@@ -1859,4 +1897,29 @@ func validRelPath(p string) bool {
 	// "../bar"). The substring check for "../" alone misses a
 	// trailing ".." without a slash.
 	return !slices.Contains(strings.Split(p, "/"), "..")
+}
+
+func openDownloadRoot(cleanDestDir string) (*os.Root, error) {
+	parent := filepath.Dir(cleanDestDir)
+	if err := os.MkdirAll(parent, extractDirMode); err != nil {
+		return nil, fmt.Errorf("creating download directory: %w", err)
+	}
+	parentRoot, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, fmt.Errorf("opening download parent: %w", err)
+	}
+	root, rootErr := openExtractRoot(parentRoot, filepath.Base(cleanDestDir))
+	closeErr := parentRoot.Close()
+	if rootErr != nil {
+		return nil, fmt.Errorf("creating download directory: %w", rootErr)
+	}
+	if closeErr != nil {
+		// root itself opened fine; only closing parentRoot failed. Close
+		// it here rather than returning it: a caller that only sees an
+		// error return has no reason to expect a handle to clean up, and
+		// leaving that expectation implicit is how it gets leaked.
+		_ = root.Close()
+		return nil, fmt.Errorf("creating download directory: %w", closeErr)
+	}
+	return root, nil
 }

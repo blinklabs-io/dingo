@@ -60,6 +60,8 @@ type ImmutableDb struct {
 	// maxChunk, when non-empty, is the highest chunk name this database will
 	// expose. See NewFromRootVerified.
 	maxChunk string
+	// archive is set only on a per-chunk copy, after decoding and verification.
+	archive *chunkFiles
 }
 
 // maxSinglePassVerifiedEntrySize bounds what readVerifiedEntry buffers before
@@ -256,6 +258,13 @@ func (i *ImmutableDb) entryPath(name string) string {
 // something nobody else can reach, which is a buffer whose own digest was
 // compared. See readVerifiedEntry for its bounded small-file fast path.
 func (i *ImmutableDb) openEntry(name string) (entryReader, error) {
+	if i.archive != nil {
+		data, err := i.archive.file(filepath.Ext(name))
+		if err != nil {
+			return nil, err
+		}
+		return newBytesEntry(data), nil
+	}
 	var f *os.File
 	var err error
 	if i.root != nil {
@@ -274,6 +283,61 @@ func (i *ImmutableDb) openEntry(name string) (entryReader, error) {
 	// being removed.
 	defer func() { _ = f.Close() }()
 	return i.readVerifiedEntry(f, name)
+}
+
+// chunkEntries opens a compressed chunk once so its index and blocks are
+// parsed from the same verified buffers. Plain files take precedence, as
+// they do in the local chunk writer while completing a chunk.
+func (i *ImmutableDb) chunkEntries(chunkName string) (*ImmutableDb, error) {
+	if i.archive != nil {
+		return i, nil
+	}
+	stat, open := os.Stat, os.Open
+	resolve := i.entryPath
+	if i.root != nil {
+		stat, open = i.root.Stat, i.root.Open
+		resolve = func(name string) string { return name }
+	}
+	if _, err := stat(resolve(chunkName + chunkFileExtension)); !errors.Is(
+		err,
+		fs.ErrNotExist,
+	) {
+		return i, err
+	}
+	num, err := strconv.ParseUint(chunkName, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	f, err := open(resolve(ArchiveName(num)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return i, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	files := new(chunkFiles)
+	files.chunk, files.primary, files.secondary, err = ReadChunkArchive(f, num)
+	if err != nil {
+		return nil, err
+	}
+	if i.digests != nil {
+		for _, ext := range archiveFileExtensions {
+			name := chunkName + ext
+			data, err := files.file(ext)
+			if err != nil {
+				return nil, err
+			}
+			sum := sha256.Sum256(data)
+			if got := hex.EncodeToString(sum[:]); got != i.digests[name] {
+				return nil, fmt.Errorf("%w: %s computed %s, certified %s",
+					ErrDigestMismatch, name, got, i.digests[name])
+			}
+		}
+	}
+	scoped := *i
+	scoped.archive = files
+	return &scoped, nil
 }
 
 // verifiedSource is what readVerifiedEntry needs of an opened entry. An
@@ -441,17 +505,24 @@ func (i *ImmutableDb) readDir() ([]os.DirEntry, error) {
 
 func (i *ImmutableDb) getChunkNames() ([]string, error) {
 	ret := []string{}
+	seen := make(map[string]bool)
 	files, err := i.readDir()
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range files {
 		entryName := entry.Name()
-		entryExt := filepath.Ext(entryName)
-		if entryExt != chunkFileExtension {
+		chunkName, ok := strings.CutSuffix(entryName, chunkFileExtension)
+		if !ok {
+			chunkName, ok = strings.CutSuffix(entryName, ArchiveExtension)
+			if !ok {
+				continue
+			}
+		}
+		if seen[chunkName] {
 			continue
 		}
-		chunkName := strings.TrimSuffix(entryName, entryExt)
+		seen[chunkName] = true
 		// Only ChunkName's own output. The ordering below is numeric because
 		// these names are canonical, and one that is not — differently
 		// padded, or not a number at all — would sort by neither rule and
@@ -631,6 +702,16 @@ func (i *ImmutableDb) getChunkPrimaryIndex(
 func (i *ImmutableDb) getChunkSecondaryIndex(
 	chunkName string,
 ) (*secondaryIndex, error) {
+	i, err := i.chunkEntries(chunkName)
+	if err != nil {
+		return nil, err
+	}
+	return i.openChunkSecondaryIndex(chunkName)
+}
+
+func (i *ImmutableDb) openChunkSecondaryIndex(
+	chunkName string,
+) (*secondaryIndex, error) {
 	primary, err := i.getChunkPrimaryIndex(chunkName)
 	if err != nil {
 		return nil, err
@@ -659,8 +740,11 @@ func (i *ImmutableDb) getChunkSecondaryIndex(
 }
 
 func (i *ImmutableDb) getChunk(chunkName string) (*chunk, error) {
-	// Open secondary index
-	secondary, err := i.getChunkSecondaryIndex(chunkName)
+	i, err := i.chunkEntries(chunkName)
+	if err != nil {
+		return nil, err
+	}
+	secondary, err := i.openChunkSecondaryIndex(chunkName)
 	if err != nil {
 		return nil, err
 	}
@@ -695,7 +779,11 @@ func (i *ImmutableDb) getChunk(chunkName string) (*chunk, error) {
 func (i *ImmutableDb) ValidateChunkBlockSpans(
 	chunkName string,
 ) (retErr error) {
-	secondary, err := i.getChunkSecondaryIndex(chunkName)
+	i, err := i.chunkEntries(chunkName)
+	if err != nil {
+		return err
+	}
+	secondary, err := i.openChunkSecondaryIndex(chunkName)
 	if err != nil {
 		return err
 	}
@@ -996,21 +1084,39 @@ type BlockIterator struct {
 	foundStartPoint bool
 }
 
+// PrimaryIndexSize returns the size of the primary index the iterator will
+// use, opening the first chunk if needed.
+func (b *BlockIterator) PrimaryIndexSize() (int64, error) {
+	if err := b.openFirstChunk(); err != nil {
+		return 0, err
+	}
+	if b.chunk == nil {
+		return 0, fs.ErrNotExist
+	}
+	return b.chunk.secondary.primary.file.Size()
+}
+
+func (b *BlockIterator) openFirstChunk() error {
+	if b.chunk != nil || b.chunkIdx != 0 || len(b.chunkNames) == 0 {
+		return nil
+	}
+	first, err := b.db.getChunk(b.chunkNames[0])
+	if err != nil {
+		return err
+	}
+	b.chunk = first
+	return nil
+}
+
 func (b *BlockIterator) Next() (*Block, error) {
+	if err := b.openFirstChunk(); err != nil {
+		return nil, err
+	}
+	if b.chunk == nil {
+		return nil, nil
+	}
 	var err error
 	var tmpChunk *chunk
-	if b.chunk == nil {
-		if b.chunkIdx == 0 && len(b.chunkNames) > 0 {
-			// Open initial chunk
-			tmpChunk, err = b.db.getChunk(b.chunkNames[b.chunkIdx])
-			if err != nil {
-				return nil, err
-			}
-			b.chunk = tmpChunk
-		} else {
-			return nil, nil
-		}
-	}
 	var tmpBlock *Block
 	for {
 		tmpBlock, err = b.chunk.Next()

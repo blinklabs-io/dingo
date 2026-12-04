@@ -165,6 +165,17 @@ func validImmutableChunk(
 	prev common.Blake2b256,
 ) (map[string][]byte, [][]byte) {
 	t.Helper()
+	return validImmutableChunkStartingAt(t, lastSlot, count, 1, prev)
+}
+
+func validImmutableChunkStartingAt(
+	t *testing.T,
+	lastSlot uint64,
+	count int,
+	firstNumber uint64,
+	prev common.Blake2b256,
+) (map[string][]byte, [][]byte) {
+	t.Helper()
 	makeBlock := func(
 		blockNumber, blockSlot uint64, prevHash common.Blake2b256,
 	) ([]byte, []byte) {
@@ -198,7 +209,7 @@ func validImmutableChunk(
 		// #nosec G115 -- count is a small test constant
 		blockSlot := lastSlot - uint64(count-1-i)
 		// #nosec G115 -- count is a small test constant
-		block, hash := makeBlock(uint64(i+1), blockSlot, prev)
+		block, hash := makeBlock(firstNumber+uint64(i), blockSlot, prev)
 		base := i * 56
 		// #nosec G115 -- small test offsets
 		primary = binary.BigEndian.AppendUint32(primary, uint32(base))
