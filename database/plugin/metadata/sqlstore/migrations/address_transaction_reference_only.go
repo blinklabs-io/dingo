@@ -19,11 +19,17 @@ import (
 	"database/sql"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // addressTransactionReferenceOnlyBatchSize is the number of transactions
 // with reference inputs one cleanup batch examines.
 const addressTransactionReferenceOnlyBatchSize = 1000
+
+// addressTransactionDeleteChunk bounds the ids one DELETE binds. It stays
+// under SQLite's oldest default of 999 bound parameters; PostgreSQL and MySQL
+// allow 65535.
+const addressTransactionDeleteChunk = 500
 
 // addressHistoryKey is an address_transaction credential set, normalized as
 // the indexer writes it: a missing key is empty and a NULL payment_script is
@@ -190,12 +196,18 @@ WHERE a.transaction_id IN (`+page+`) AND t.valid = TRUE`), last, upper.Int64)
 			"read address rows of referencing transactions: %w", err,
 		)
 	}
-	for _, id := range stale {
+	for start := 0; start < len(stale); start += addressTransactionDeleteChunk {
+		chunk := stale[start:min(start+addressTransactionDeleteChunk, len(stale))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		in := strings.TrimSuffix(strings.Repeat("?, ", len(chunk)), ", ")
 		if _, err := batch.Tx.ExecContext(ctx, batch.Rebind(
-			`DELETE FROM address_transaction WHERE id = ?`), id,
+			`DELETE FROM address_transaction WHERE id IN (`+in+`)`), args...,
 		); err != nil {
 			return BatchResult{}, fmt.Errorf(
-				"delete reference-only address row %d: %w", id, err,
+				"delete reference-only address rows: %w", err,
 			)
 		}
 	}
