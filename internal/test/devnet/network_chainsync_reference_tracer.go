@@ -75,12 +75,19 @@ type referenceTracerFileArtifact struct {
 	SHA256 string `json:"sha256"`
 }
 
+type referenceTracerLogFileArtifact struct {
+	Path    string `json:"path"`
+	Bytes   int64  `json:"bytes"`
+	SHA256  string `json:"sha256"`
+	Records uint64 `json:"records"`
+}
+
 type referenceTracerLogDirectoryArtifact struct {
-	Name          string                        `json:"name"`
-	Node          experiment.ProcessIdentity    `json:"node"`
-	Generation    uint64                        `json:"generation"`
-	CurrentTarget string                        `json:"current_target"`
-	Files         []referenceTracerFileArtifact `json:"files"`
+	Name          string                           `json:"name"`
+	Node          experiment.ProcessIdentity       `json:"node"`
+	Generation    uint64                           `json:"generation"`
+	CurrentTarget string                           `json:"current_target"`
+	Files         []referenceTracerLogFileArtifact `json:"files"`
 }
 
 type referenceTracerArtifact struct {
@@ -934,6 +941,7 @@ func captureReferenceTracerLogDirectory(
 	for _, entryName := range names {
 		artifact, records, captureErr := captureReferenceTracerLogFile(
 			directory,
+			result.Name,
 			entryName,
 			regular[entryName],
 			entryName == result.CurrentTarget,
@@ -955,7 +963,7 @@ func captureReferenceTracerLogDirectory(
 			errors.New("reference tracer log directory changed during capture"), err,
 		)
 	}
-	slices.SortFunc(result.Files, func(a, b referenceTracerFileArtifact) int {
+	slices.SortFunc(result.Files, func(a, b referenceTracerLogFileArtifact) int {
 		return strings.Compare(a.Path, b.Path)
 	})
 	return result, nil
@@ -963,11 +971,12 @@ func captureReferenceTracerLogDirectory(
 
 func captureReferenceTracerLogFile(
 	directory *os.File,
+	source string,
 	name string,
 	declared unix.Stat_t,
 	allowEmpty bool,
-) (referenceTracerFileArtifact, int, error) {
-	result := referenceTracerFileArtifact{Path: name}
+) (referenceTracerLogFileArtifact, int, error) {
+	result := referenceTracerLogFileArtifact{Path: name}
 	if declared.Nlink != 1 {
 		return result, 0, errors.New("reference tracer log file is multiply linked")
 	}
@@ -1000,10 +1009,11 @@ func captureReferenceTracerLogFile(
 		if line == "" {
 			continue
 		}
-		if !json.Valid([]byte(line)) {
-			return result, 0, errors.New(
-				"reference tracer log contains a truncated record",
-			)
+		if _, decodeErr := decodeReferenceArtifactLogRecord(
+			[]byte(line),
+			source,
+		); decodeErr != nil {
+			return result, 0, decodeErr
 		}
 		records++
 	}
@@ -1039,6 +1049,7 @@ func captureReferenceTracerLogFile(
 	}
 	result.Bytes = after.Size
 	result.SHA256 = hex.EncodeToString(hash.Sum(nil))
+	result.Records = uint64(records)
 	return result, records, file.Sync()
 }
 

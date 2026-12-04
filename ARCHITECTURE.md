@@ -613,13 +613,16 @@ loopback listener and node socket to the exact child generation. Independent
 node-to-client evidence must match the target slot and hash before the explorer
 exits naturally. Reverse-order shutdown joins node writers before tracer
 sealing, removes only the sockets those children created, and hashes runtime
-gcstats and ledger snapshots after exit. This adapter does not acquire or
-isolate ports and other run resources, materialize its production inputs, wire
-a production node-to-client observer with attested source identity and
-controller/host clock alignment, compose the upstream tracer -> explorer
-database preparation -> server database preparation -> server -> explorer
-sequence, or run completed-trial reduction that reopens and rehashes sealed
-artifacts. It also does not provide the IO measurement and evidence lifecycles,
+gcstats and ledger snapshots after exit. This adapter owns a run-scoped port
+lease and a production node-to-client observer with attested source identity
+and controller/host clock alignment. Its production caller does not yet acquire
+the lease before materializing inputs or compose the upstream tracer ->
+explorer database preparation -> server database preparation -> server ->
+explorer sequence. Receipt-backed reduction reopens and rehashes tracer logs,
+stdout/stderr, gcstats and prepared/runtime ledger snapshots, checks their exact
+tree and lifecycle identities, and retains source clocks and namespaces from
+valid tracer records. The adapter still does not provide the IO measurement and
+evidence lifecycles,
 so the profile binding does not claim a complete runnable profile. It also binds
 every ordered standalone workload descriptor, including its
 normalized parameters, nullable pre-generator entrypoint, producer entrypoint

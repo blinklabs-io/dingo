@@ -993,7 +993,6 @@ const (
 		"pre-materialization managed resource lease acquisition, " +
 		"exact tracer-to-explorer-" +
 		"preparation-to-server-preparation-to-server-to-explorer composition, " +
-		"completed-trial reduction with artifact reopen and rehash, " +
 		"and IO measurement and evidence lifecycles are not represented"
 )
 

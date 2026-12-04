@@ -77,7 +77,12 @@ func runReferenceTracerFixture(arguments []string) int {
 			"node-2026-12-04T11-59-45.json",
 			"node-2026-12-04T12-00-00.json",
 		} {
-			payload := []byte("\n{\"kind\":\"fixture\"}\n")
+			payload := []byte(
+				"\n{\"at\":\"2026-12-04T11:59:30Z\"," +
+					"\"ns\":\"Resources\",\"sev\":\"Info\"," +
+					"\"thread\":\"1\",\"host\":\"" + name + "\"," +
+					"\"data\":{\"kind\":\"fixture\"}}\n",
+			)
 			if index == 2 {
 				payload = nil
 			}
@@ -119,6 +124,26 @@ func runReferenceTracerFixture(arguments []string) int {
 				if err := os.Rename(serverDirectory, nodeDirectory); err != nil {
 					_, _ = fmt.Fprintln(os.Stderr, err)
 					return
+				}
+				for _, filename := range []string{
+					"node-2026-12-04T11-59-30.json",
+					"node-2026-12-04T11-59-45.json",
+				} {
+					path := filepath.Join(nodeDirectory, filename)
+					raw, readErr := os.ReadFile(path)
+					if readErr != nil {
+						_, _ = fmt.Fprintln(os.Stderr, readErr)
+						return
+					}
+					raw = bytes.ReplaceAll(
+						raw,
+						[]byte(`"host":"server"`),
+						[]byte(`"host":"node-0"`),
+					)
+					if writeErr := os.WriteFile(path, raw, 0o600); writeErr != nil {
+						_, _ = fmt.Fprintln(os.Stderr, writeErr)
+						return
+					}
 				}
 				current := filepath.Join(nodeDirectory, "node.json")
 				if err := os.Remove(current); err != nil {
@@ -591,7 +616,14 @@ func createReferenceTracerLogTree(
 			"node-2026-12-04T11-59-45.json",
 			"node-2026-12-04T12-00-00.json",
 		} {
-			payload := []byte("\n{\"ok\":true}\n")
+			payload := fmt.Appendf(
+				nil,
+				"\n{\"at\":\"2026-12-04T11:59:30Z\","+
+					"\"ns\":\"Resources\",\"sev\":\"Info\","+
+					"\"thread\":\"1\",\"host\":%q,"+
+					"\"data\":{\"kind\":\"fixture\"}}\n",
+				name,
+			)
 			if index == 2 {
 				payload = nil
 			}

@@ -36,6 +36,7 @@ import (
 	mithrilidentity "github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/dingo/mithril"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -88,6 +89,20 @@ type referenceNodeTargetEvidence struct {
 	observerStarted time.Time
 }
 
+const referenceNodeTargetBoundaryKind = "reference.target.final"
+
+type referenceNodeTargetBoundary struct {
+	Evidence          referenceNodeTargetEvidence `json:"evidence"`
+	ExitedAt          time.Time                   `json:"exited_at"`
+	ExitedMonotonicNS int64                       `json:"exited_monotonic_ns"`
+}
+
+type referenceNodeLedgerArtifact struct {
+	Slot   uint64 `json:"slot"`
+	Source string `json:"source"`
+	referenceTracerFileArtifact
+}
+
 type referenceNodeRoleArtifact struct {
 	Role                     string                            `json:"role"`
 	PreparedRole             experiment.IOProfileChainSyncRole `json:"prepared_role"`
@@ -97,10 +112,10 @@ type referenceNodeRoleArtifact struct {
 	Topology                 referenceChainDBFile              `json:"topology"`
 	InputFiles               map[string]string                 `json:"input_files"`
 	Database                 string                            `json:"database"`
-	PreparedLedgerSnapshots  map[uint64]string                 `json:"prepared_ledger_snapshots"`
+	PreparedLedgerSnapshots  []referenceNodeLedgerArtifact     `json:"prepared_ledger_snapshots"`
 	SnapshotInfoSHA256       string                            `json:"snapshot_info_sha256"`
 	GCStats                  referenceTracerFileArtifact       `json:"gcstats"`
-	RuntimeLedger            []referenceTracerFileArtifact     `json:"runtime_ledger"`
+	RuntimeLedger            []referenceNodeLedgerArtifact     `json:"runtime_ledger"`
 	Socket                   string                            `json:"socket"`
 	Address                  string                            `json:"address"`
 	Ready                    bool                              `json:"ready"`
@@ -742,8 +757,18 @@ func runReferenceChainSyncNodes(
 		return artifact, err
 	}
 	artifact.Profile = plan.Profile
-	initializeReferenceNodeArtifact(&artifact.ChainDBServer, server)
-	initializeReferenceNodeArtifact(&artifact.Explorer, explorer)
+	if err = initializeReferenceNodeArtifact(
+		&artifact.ChainDBServer,
+		server,
+	); err != nil {
+		return artifact, err
+	}
+	if err = initializeReferenceNodeArtifact(
+		&artifact.Explorer,
+		explorer,
+	); err != nil {
+		return artifact, err
+	}
 	defer func() {
 		stopCtx, cancel := context.WithTimeout(
 			context.WithoutCancel(ctx), plan.DrainTimeout,
@@ -875,6 +900,19 @@ func runReferenceChainSyncNodes(
 		if completionErr != nil {
 			return completionErr
 		}
+		if appendErr := journal.Append(
+			referenceNodeExplorerName+".selected_chain",
+			evidence.Session,
+			referenceNodeTargetBoundaryKind,
+			exitedAt,
+			referenceNodeTargetBoundary{
+				Evidence:          evidence,
+				ExitedAt:          exitedAt,
+				ExitedMonotonicNS: exitedMonotonicNS,
+			},
+		); appendErr != nil {
+			return appendErr
+		}
 		artifact.Explorer.Target = evidence
 		artifact.Explorer.ExitedAt = exitedAt
 		artifact.Explorer.ExitedMonotonicNS = exitedMonotonicNS
@@ -989,26 +1027,33 @@ func validateReferenceNodeTargetCompletion(
 func initializeReferenceNodeArtifact(
 	artifact *referenceNodeRoleArtifact,
 	runtime referenceNodeRuntime,
-) {
+) error {
 	digest := sha256.Sum256(runtime.plan.DatabaseResult.SnapshotInfoData)
+	prepared, err := captureReferenceNodeLedgerArtifacts(
+		runtime,
+		runtime.plan.DatabaseResult.SnapshotSHA256,
+		"prepared",
+	)
+	if err != nil {
+		return err
+	}
 	*artifact = referenceNodeRoleArtifact{
 		Role: runtime.role, PreparedRole: runtime.plan.DatabasePlan.Role,
 		Arguments:     slices.Clone(runtime.spec.Arguments),
 		Configuration: runtime.plan.Configuration, Topology: runtime.plan.Topology,
-		InputFiles: cloneReferenceNodeInputs(runtime.spec.InputFiles),
-		Database:   runtime.plan.DatabaseResult.Destination,
-		PreparedLedgerSnapshots: cloneReferenceNodeSnapshots(
-			runtime.plan.DatabaseResult.SnapshotSHA256,
-		),
-		SnapshotInfoSHA256: hex.EncodeToString(digest[:]),
-		Socket:             runtime.socket,
-		Address:            runtime.address,
+		InputFiles:              cloneReferenceNodeInputs(runtime.spec.InputFiles),
+		Database:                runtime.plan.DatabaseResult.Destination,
+		PreparedLedgerSnapshots: prepared,
+		SnapshotInfoSHA256:      hex.EncodeToString(digest[:]),
+		Socket:                  runtime.socket,
+		Address:                 runtime.address,
 	}
+	return nil
 }
 
 func captureReferenceNodeRuntimeOutputs(
 	runtime referenceNodeRuntime,
-) (referenceTracerFileArtifact, []referenceTracerFileArtifact, error) {
+) (referenceTracerFileArtifact, []referenceNodeLedgerArtifact, error) {
 	gcstats, err := captureReferenceNodeOutputFile(filepath.Join(
 		runtime.plan.WorkingDirectory, "cardano-node.gcstats",
 	))
@@ -1020,7 +1065,7 @@ func captureReferenceNodeRuntimeOutputs(
 	if err != nil {
 		return gcstats, nil, err
 	}
-	runtimeFiles := make([]referenceTracerFileArtifact, 0)
+	runtimeFiles := make([]referenceNodeLedgerArtifact, 0)
 	for _, entry := range entries {
 		slot, parseErr := strconv.ParseUint(entry.Name(), 10, 64)
 		if parseErr != nil || entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
@@ -1030,11 +1075,11 @@ func captureReferenceNodeRuntimeOutputs(
 		}
 		path := filepath.Join(ledger, entry.Name())
 		if want, prepared := runtime.plan.DatabaseResult.SnapshotSHA256[slot]; prepared {
-			got, hashErr := experiment.FileSHA256(path)
-			if hashErr != nil || got != want {
+			file, captureErr := captureReferenceNodeOutputFile(path)
+			if captureErr != nil || file.SHA256 != want {
 				return gcstats, nil, errors.Join(
 					errors.New("prepared reference ledger snapshot changed at runtime"),
-					hashErr,
+					captureErr,
 				)
 			}
 			continue
@@ -1043,10 +1088,12 @@ func captureReferenceNodeRuntimeOutputs(
 		if fileErr != nil {
 			return gcstats, nil, fileErr
 		}
-		runtimeFiles = append(runtimeFiles, file)
+		runtimeFiles = append(runtimeFiles, referenceNodeLedgerArtifact{
+			Slot: slot, Source: "runtime", referenceTracerFileArtifact: file,
+		})
 	}
 	sort.Slice(runtimeFiles, func(left, right int) bool {
-		return runtimeFiles[left].Path < runtimeFiles[right].Path
+		return runtimeFiles[left].Slot < runtimeFiles[right].Slot
 	})
 	if runtime.role == experiment.IOProfileChainSyncRoleExplorer &&
 		len(runtimeFiles) == 0 {
@@ -1057,34 +1104,89 @@ func captureReferenceNodeRuntimeOutputs(
 	return gcstats, runtimeFiles, nil
 }
 
+func captureReferenceNodeLedgerArtifacts(
+	runtime referenceNodeRuntime,
+	snapshots map[uint64]string,
+	source string,
+) ([]referenceNodeLedgerArtifact, error) {
+	result := make([]referenceNodeLedgerArtifact, 0, len(snapshots))
+	for slot, want := range snapshots {
+		file, err := captureReferenceNodeOutputFile(filepath.Join(
+			runtime.plan.DatabaseResult.Destination,
+			"ledger",
+			strconv.FormatUint(slot, 10),
+		))
+		if err != nil {
+			return nil, err
+		}
+		if file.SHA256 != want {
+			return nil, errors.New(
+				"prepared reference ledger snapshot changed before launch",
+			)
+		}
+		result = append(result, referenceNodeLedgerArtifact{
+			Slot: slot, Source: source, referenceTracerFileArtifact: file,
+		})
+	}
+	sort.Slice(result, func(left, right int) bool {
+		return result[left].Slot < result[right].Slot
+	})
+	return result, nil
+}
+
 func captureReferenceNodeOutputFile(path string) (referenceTracerFileArtifact, error) {
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	result := referenceTracerFileArtifact{Path: path}
+	var before unix.Stat_t
+	if err := unix.Lstat(path, &before); err != nil ||
+		before.Mode&unix.S_IFMT != unix.S_IFREG || before.Nlink != 1 {
 		return referenceTracerFileArtifact{}, errors.Join(
-			errors.New("reference node runtime output is not a regular file"), err,
+			errors.New("reference node output is not one regular file"), err,
 		)
 	}
-	digest, err := experiment.FileSHA256(path)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return referenceTracerFileArtifact{}, err
+		return result, err
 	}
-	return referenceTracerFileArtifact{
-		Path: path, Bytes: info.Size(), SHA256: digest,
-	}, nil
+	file := os.NewFile(uintptr(fd), filepath.Base(path))
+	var opened unix.Stat_t
+	if err = unix.Fstat(fd, &opened); err != nil ||
+		!sameReferenceTracerSnapshot(before, opened) {
+		_ = file.Close()
+		return result, errors.Join(
+			errors.New("reference node output changed before capture"),
+			err,
+		)
+	}
+	hash := sha256.New()
+	_, copyErr := io.Copy(hash, file)
+	var after unix.Stat_t
+	statErr := unix.Fstat(fd, &after)
+	var current unix.Stat_t
+	currentErr := unix.Lstat(path, &current)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err = errors.Join(
+		copyErr,
+		statErr,
+		currentErr,
+		syncErr,
+		closeErr,
+	); err != nil {
+		return result, err
+	}
+	if !sameReferenceTracerSnapshot(opened, after) ||
+		!sameReferenceTracerSnapshot(after, current) {
+		return result, errors.New("reference node output changed during capture")
+	}
+	result.Bytes = after.Size
+	result.SHA256 = hex.EncodeToString(hash.Sum(nil))
+	return result, nil
 }
 
 func cloneReferenceNodeInputs(inputs map[string]string) map[string]string {
 	result := make(map[string]string, len(inputs))
 	for path, digest := range inputs {
 		result[path] = digest
-	}
-	return result
-}
-
-func cloneReferenceNodeSnapshots(inputs map[uint64]string) map[uint64]string {
-	result := make(map[uint64]string, len(inputs))
-	for slot, digest := range inputs {
-		result[slot] = digest
 	}
 	return result
 }

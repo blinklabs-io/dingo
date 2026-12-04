@@ -390,6 +390,7 @@ func (o *ChainObservers) session(
 				)
 			}
 			data["block_type"], data["block_cbor"] = block.Type(), block.Cbor()
+			data["endpoint"], data["peer"] = ep.Address, peer
 		}
 		if err := o.record(ep.Name, session, "chain.roll_forward", at, data); err != nil {
 			return err

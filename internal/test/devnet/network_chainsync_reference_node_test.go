@@ -18,6 +18,7 @@ package devnet
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -407,6 +408,7 @@ type referenceNodeFixtureTargetObserver struct {
 	target     mithrilidentity.Point
 	started    time.Time
 	controller experiment.ProcessIdentity
+	journal    *experiment.Journal
 	process    chan *experiment.Process
 	result     chan referenceNodeTargetResult
 	stopOnce   sync.Once
@@ -416,7 +418,7 @@ func startReferenceNodeFixtureTargetObserver(
 	ctx context.Context,
 	socket string,
 	target mithrilidentity.Point,
-	_ *experiment.Journal,
+	journal *experiment.Journal,
 ) (referenceNodeTargetObserver, error) {
 	controller, err := experiment.InspectProcess(os.Getpid())
 	if err != nil {
@@ -425,7 +427,7 @@ func startReferenceNodeFixtureTargetObserver(
 	runCtx, cancel := context.WithCancel(ctx) //nolint:gosec // cancellation ownership is transferred to the observer
 	observer := &referenceNodeFixtureTargetObserver{
 		ctx: runCtx, cancel: cancel, socket: socket, target: target,
-		started: time.Now(), controller: controller,
+		started: time.Now(), controller: controller, journal: journal,
 		process: make(chan *experiment.Process, 1),
 		result:  make(chan referenceNodeTargetResult, 1),
 	}
@@ -457,6 +459,33 @@ func (o *referenceNodeFixtureTargetObserver) run() {
 		o.result <- referenceNodeTargetResult{Err: context.Cause(o.ctx)}
 		return
 	}
+	observed := time.Now()
+	hash, err := hex.DecodeString(o.target.Hash)
+	if err != nil {
+		o.result <- referenceNodeTargetResult{Err: err}
+		return
+	}
+	if err = o.journal.Append(
+		referenceNodeExplorerName+".selected_chain",
+		1,
+		"chain.roll_forward",
+		observed,
+		referenceArtifactSelectedChainData{
+			Header:    ObservedHeader{Slot: o.target.Slot, Hash: hash},
+			BlockType: 1,
+			BlockCBOR: []byte{1},
+			Endpoint:  o.socket,
+			Peer: &ChainPeerIdentity{
+				Credentials: experiment.UnixPeerCredentials{
+					PID: process.Identity.PID,
+				},
+				Process: process.Identity,
+			},
+		},
+	); err != nil {
+		o.result <- referenceNodeTargetResult{Err: err}
+		return
+	}
 	if _, err := io.WriteString(connection, "observe\n"); err != nil {
 		o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
 		return
@@ -468,7 +497,7 @@ func (o *referenceNodeFixtureTargetObserver) run() {
 		}
 	}
 	var point mithrilidentity.Point
-	err := errors.Join(json.NewDecoder(connection).Decode(&point), connection.Close())
+	err = errors.Join(json.NewDecoder(connection).Decode(&point), connection.Close())
 	if err != nil {
 		o.result <- referenceNodeTargetResult{Err: err}
 		return
@@ -477,7 +506,6 @@ func (o *referenceNodeFixtureTargetObserver) run() {
 		o.result <- referenceNodeTargetResult{Err: fmt.Errorf("unexpected target: %+v", point)}
 		return
 	}
-	observed := time.Now()
 	o.result <- referenceNodeTargetResult{Evidence: referenceNodeTargetEvidence{
 		Source: "node-to-client", Endpoint: o.socket, Session: 1,
 		Occurrence: 1, Point: point, ObservedAt: observed.UTC(),

@@ -228,10 +228,12 @@ false endpoint ownership, which is still checked against the exact process.
 The adapter does not materialize production inputs, acquire that lease for a
 production caller, compose the
 upstream tracer -> explorer database preparation -> server database preparation
--> server -> explorer sequence, or run completed-trial reduction that reopens
-and rehashes sealed artifacts. The tracer-backed profiles also lack their IO
-measurement and evidence lifecycles. These gaps keep full profile execution
-missing-contract.
+-> server -> explorer sequence. Receipt-backed reduction reopens and rehashes
+tracer logs, stdout/stderr, gcstats and prepared/runtime ledger snapshots,
+checks their exact tree and lifecycle identities, and retains source clocks and
+namespaces from valid tracer records. The tracer-backed profiles still lack
+their IO measurement and evidence lifecycles. These gaps keep full profile
+execution missing-contract.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
@@ -506,8 +508,11 @@ a logical journal footer alone does not certify successful filesystem recording.
 its compressed and uncompressed digests, contiguous frame coverage and terminal
 lengths. It replays the original JSON bytes alongside journal records without
 retaining the entire run in memory. Reducer effects remain provisional until
-the reader succeeds. Native source finalizers and body artifacts require their
-own checks before benchmark results can be accepted.
+the reader succeeds. The reference-node artifact reducer starts only after that
+receipt check, binds final records to exact process generations, reopens every
+declared output, rejects tree drift and reads tracer JSON in deterministic
+directory, rotation and physical-line order. Native source finalizers and body
+artifacts require their own checks before benchmark results can be accepted.
 
 For a resolved IO profile, `resources.json` binds the declared filter artifact
 and its digest to the recorded slot and block populations. The reader accepts
