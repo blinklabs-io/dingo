@@ -112,8 +112,9 @@ func (ls *LedgerState) VerifyPeerHeaderAncestry(
 					headers[len(headers)-1].Hash().Bytes(),
 					target.Point.Hash,
 				) {
-				// A queued-parent fallback postpones opcert-counter checks
-				// until application and cannot certify the skipped suffix.
+				// A queued-parent fallback checks the header against the
+				// local chain and queue, not the peer's path, so it cannot
+				// certify the skipped suffix.
 				return errHeaderVerificationDeferred
 			}
 			if opCert, hasOpCert := opCertFromHeader(header); !hasOpCert ||
