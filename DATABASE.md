@@ -9439,8 +9439,7 @@ WHERE payment_key = $1 [AND (slot, tx_index) range];
 
 The count needs no `applied_transaction` check: rows are written with a
 transaction's application and removed with it, by slot on rollback and by
-transaction id on replay. `TestTransactionsByPaymentKeyReadThePaymentPositionIndex`
-pins the SQLite plans (covering index search, no temporary sort).
+transaction id on replay.
 
 ### `GetAddressesByCredential`
 
