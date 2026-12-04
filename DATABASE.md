@@ -7091,31 +7091,25 @@ therefore prunes `pool_stake_snapshot` *through a retention guard*
    snapshots (~1.3M rows/epoch on mainnet). It never rises above the default
    window.
 
-The eviction and the floor read happen under one lock hold, so the boundary
-handed to `prune` is a coherent read of the deferred set — never a mix of pre-
-and post-eviction state. The lock is then **released before `prune` runs**, and
-this is a correctness requirement, not just an optimization: `prune` opens the
-single SQLite write connection (`SetMaxOpenConns(1)`) via `Transaction(ctx,
-true)`, and block apply holds that connection *before* taking
-`deferredHeaderValidationMu` (`ledgerProcessBlock` →
-`verifyDeferredBlockHeaderState` → `deferredHeaderValidationRequiredWithMode`, all inside
-its write txn). Holding the mutex across `prune` would invert the lock order —
-`mutex → write-conn` in the guard vs. `write-conn → mutex` on apply — and
-**deadlock the node on the single write connection**. The same applies to the
-evicted-marker cleanup (`deletePersistedDeferredMarkers`), which takes the lock
-only to test membership per key and releases it before each delete (a legacy
-`sync_state` row delete is a write-connection op). Because that membership test
-cannot be atomic with the delete, the delete is made conditional *after the
-fact*: `deleteDeferredMarkerUnlessReadmitted` re-tests membership once the
-delete returns and re-writes the marker (`SetDeferredHeaderMarker`, idempotent)
-for a key that was re-deferred in the window. Without that restore, a point
-re-admitted between the test and the delete keeps its in-memory entry but loses
-its durable marker, so after a restart `repopulateDeferredHeaderValidation`
-misses it and the apply-time stateful check is skipped for a header that is
-still outstanding. The earlier claim that this lock "does no I/O, so it cannot
-deadlock" was wrong: the hazard is never the mutex holder's own I/O, it is the
-*caller on the other path* holding the single write connection while it waits
-for this mutex.
+Eviction and the floor read share one lock acquisition, so `prune` receives a
+coherent view of the deferred set. Pruning runs after the lock is released.
+Block apply already holds the SQLite write connection when it takes
+`deferredHeaderValidationMu` in `deferredHeaderValidationRequiredWithMode`.
+Holding that lock during pruning would reverse their order and risk deadlock.
+
+Evicted-marker cleanup checks membership under the same lock and releases it
+before each blob-store delete. If a key returns to the set during a delete,
+`deleteDeferredMarkerUnlessReadmitted` restores the marker with its source
+value. This keeps the marker available for startup recovery.
+
+Each fetched copy that defers header validation owns a separate in-memory
+claim on the point's durable marker. Discarding a copy releases its claim.
+Accepting a copy transfers its claim to the point. Markers retained this way
+or recovered at startup remain pinned independently of new fetches.
+Cleanup deletes an unretained marker after its last claim is released and
+serializes the delete with the write required before a new deferred copy can
+enter the chain. Apply resolves the marker for the point and removes it
+after commit.
 
 **Acquired-point retention pin.** `pool_stake_snapshot` is also held for
 LocalStateQuery points that clients currently hold, since a pinned
@@ -7147,11 +7141,10 @@ not pinned by the pass in flight. This is safe because the retention floor is a
 below-`current-3` snapshot only if it is deeply lagged, and the next pass pins
 the lower floor and the header resolves then. The pin never prunes more than the
 default window, releases as headers resolve (the set shrinks) or are evicted,
-and with no guard set is byte-identical to the original behavior. Across a
-restart the in-memory set is rebuilt from the persisted markers
-(`repopulateDeferredHeaderValidation`, via `ListSyncStateKeysByPrefix`) before
-the first cleanup, so the pin covers headers still awaiting apply from before
-the restart.
+and with no guard set is byte-identical to the original behavior. At startup,
+`repopulateDeferredHeaderValidation` reads the blob-store markers with
+`ListDeferredHeaderMarkerValues` before the first cleanup, so the pin covers
+headers still awaiting apply from before the restart.
 
 The pin is what makes a deferred header *resolve* (its snapshot is retained
 until the cursor reaches it). The classification in `verifyBlockHeaderState` is
@@ -7684,14 +7677,9 @@ back toward zero, while a persistently held reader snapshot can leave it at its
 current size until a later attempt succeeds.
 
 **Write/read connection-pool metrics.** A live goroutine-dump/`pprof`
-investigation found `writeDB` — capped at `SetMaxOpenConns(1)` because SQLite
-allows only one writer regardless of connection count — measurably contended:
-`persistDeferredHeaderValidation`'s per-block durability write competes with
-block-apply's own writes for that single connection, and there was no metric
-showing connection-pool wait time directly, only ad hoc pprof/goroutine-dump
-forensics. `sql.DBStats` — already surfaced by
-`Store.WritePoolStats`/`ReadPoolStats`, but previously read only from tests —
-already carries the missing signal, so `newSQLPoolMetrics`
+investigation found contention on `writeDB`, which uses
+`SetMaxOpenConns(1)` to match SQLite's single writer. Deferred-header
+marker writes now use the blob store. `newSQLPoolMetrics`
 (`database/plugin/metadata/sqlstore/metrics.go`, wired from `sqlstore.New`)
 registers it directly, for both pools:
 `dingo_database_sql_pool_wait_count_total` and
