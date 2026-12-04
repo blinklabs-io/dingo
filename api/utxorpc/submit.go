@@ -1083,7 +1083,7 @@ func (u *Utxorpc) ledgerOutput(
 }
 
 // collectOutputsForHasAddress returns outputs, collateral return, and UTxOs
-// resolved from ordinary, reference, and collateral inputs (same set as before).
+// resolved from ordinary, reference, and collateral inputs.
 func (u *Utxorpc) collectOutputsForHasAddress(
 	tx gledger.Transaction,
 	lookup spentOutputLookup,
@@ -1175,6 +1175,11 @@ func txPatternMatchMint(
 	return predNoMatch
 }
 
+// txPatternMatchAsset matches an asset the transaction moves: one held by an
+// output it spends or creates. Consumed and Produced follow the validity flag,
+// so a phase-2 invalid transaction moves its collateral inputs and collateral
+// return rather than its regular inputs and outputs. Reference inputs are read
+// but never spent, so an asset held only there is not moved.
 func (u *Utxorpc) txPatternMatchAsset(
 	tx gledger.Transaction,
 	assetPattern *cardano.AssetPattern,
@@ -1183,9 +1188,20 @@ func (u *Utxorpc) txPatternMatchAsset(
 	if assetPattern == nil {
 		return predUnevaluable
 	}
-	utxos, sawUnevaluable := u.collectOutputsForHasAddress(tx, lookup)
-	for _, utxo := range utxos {
-		if u.txOutputHasAssetPattern(utxo, assetPattern) {
+	for _, utxo := range tx.Produced() {
+		if utxo.Output != nil &&
+			u.txOutputHasAssetPattern(utxo.Output, assetPattern) {
+			return predMatch
+		}
+	}
+	var sawUnevaluable bool
+	for _, in := range tx.Consumed() {
+		out, err := lookup(in)
+		if err != nil {
+			sawUnevaluable = true
+			continue
+		}
+		if u.txOutputHasAssetPattern(out, assetPattern) {
 			return predMatch
 		}
 	}
