@@ -38,8 +38,8 @@ file is only what isn't derivable.
 - Top-level tests call `t.Parallel()` in most packages, including every one that
   dominates the suite; new tests there should too. Keep a test sequential — with
   a `// Not t.Parallel: ...` comment — when it reaches process-global state:
-  replacing a process-global
-  (`slog.SetDefault`, `config.PublishConfig`), asserting a delta of a
+  swapping a package-level seam (`renameFile`, `syncDir`), replacing a
+  process-global (`slog.SetDefault`, `config.PublishConfig`), asserting a delta of a
   process-wide counter (the blob orphan metric), or taking a process-wide
   measurement (`testing.AllocsPerRun`, `runtime.NumGoroutine`, `testing.Benchmark`,
   `goleak.VerifyNone`). A fixture that serializes for the whole test instead —

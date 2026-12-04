@@ -192,7 +192,7 @@ named for the implementation file it exercises:
 ```go
 func TestBlobStoreConformance(t *testing.T) {
     storagetest.RunBlobStoreConformance(t, func(t *testing.T) blob.BlobStore {
-        store, err := NewWithOptions(WithBucket(bucket))
+        store, err := New(/* the plugin's own constructor and options */)
         require.NoError(t, err)
         require.NoError(t, store.Start())
         t.Cleanup(func() { require.NoError(t, store.Stop()) })
