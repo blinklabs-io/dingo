@@ -257,8 +257,10 @@ func (a *NodeAdapter) currentEpochNumberAt(
 }
 
 // epochWindow resolves a page of epoch numbers on one side of epoch: the
-// first number of the page, how many it holds, and the size of the whole
-// window. A page past the end of the window holds none.
+// lowest number of the page, how many it holds, and the size of the whole
+// window. A page past the end of the window holds none. Blockfrost pages the
+// preceding epochs nearest first but lists each page in ascending order, so
+// a page before epoch ends just below the epochs that earlier pages took.
 func epochWindow(
 	epoch uint64,
 	current uint64,
@@ -285,7 +287,7 @@ func epochWindow(
 	if after {
 		return epoch + 1 + skipped, count, total
 	}
-	return epoch - 1 - skipped, count, total
+	return epoch - skipped - nonNegativeUint64(count), count, total
 }
 
 // saturatingInt converts v to int, stopping at the largest value a count in
@@ -327,9 +329,6 @@ func (a *NodeAdapter) epochsAround(
 	tipSlot := tip.Point.Slot
 	for i := range count {
 		number := first + uint64(i)
-		if !after {
-			number = first - uint64(i)
-		}
 		row, err := a.reachedEpoch(ctx, number)
 		if err != nil {
 			return nil, 0, err
@@ -352,7 +351,8 @@ func (a *NodeAdapter) EpochsAfter(
 	return a.epochsAround(ctx, epoch, true, params)
 }
 
-// EpochsBefore returns the epochs preceding epoch, nearest first.
+// EpochsBefore returns a page of the epochs preceding epoch. Pages run
+// nearest first; each page is in ascending order.
 func (a *NodeAdapter) EpochsBefore(
 	ctx context.Context,
 	epoch uint64,

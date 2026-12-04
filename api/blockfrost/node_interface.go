@@ -683,6 +683,10 @@ type ProtocolParamsInfo struct {
 	DRepDeposit                *string
 	DRepActivity               *string
 	MinFeeRefScriptCostPerByte *float64
+	// CostModels holds cost models keyed by Plutus version name, each mapping
+	// parameter names to values, matching the Blockfrost cost_models field.
+	// nil when the era carries no cost models.
+	CostModels *any
 	// CostModelsRaw holds cost models keyed by Plutus version name with raw
 	// integer arrays, matching the Blockfrost cost_models_raw field. nil
 	// when the era carries no cost models.
