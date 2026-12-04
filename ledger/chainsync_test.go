@@ -21626,8 +21626,6 @@ func TestDeferredHeaderMarkerDoesNotPersistUnparseableSource(t *testing.T) {
 // keeps the supplying peer's address.
 // Not t.Parallel: swaps the package-level afterDeferredMarkerDeleteHook seam.
 func TestDeferredMarkerRestoreKeepsSource(t *testing.T) {
-	t.Parallel()
-
 	tb := createTestBlock(t, [32]byte{50}, 0, tamperNone)
 	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
 	connId := testRecycleConnId()
