@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,6 +96,27 @@ func policyPredicate(policy byte) *query.UtxoPredicate {
 	}}
 }
 
+// fullScanCountingDB counts the pages asked for with no address or asset
+// bound, which an IndexerDB can answer only by reading every live output.
+type fullScanCountingDB struct {
+	QueryDatabase
+	fullScans atomic.Int64
+}
+
+func (d *fullScanCountingDB) UtxosByAddressBoundedPage(
+	ctx context.Context,
+	q *models.UtxoWithOrderingQuery,
+	maxCandidates int,
+	maxBytes int64,
+) (models.UtxoAddressPage, error) {
+	if q.MatchAllAddresses && !q.FilterByAsset && len(q.AnyAsset) == 0 {
+		d.fullScans.Add(1)
+	}
+	return d.QueryDatabase.UtxosByAddressBoundedPage(
+		ctx, q, maxCandidates, maxBytes,
+	)
+}
+
 // TestSearchUtxosEvaluatesCompositePredicates covers not, all_of and any_of,
 // alone and next to a match, over live-set outputs of three addresses. Pages
 // of one item make the scan resume from its cursor between matches.
@@ -104,13 +126,15 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 		policyP = 0x50
 		policyQ = 0x51
 	)
+	counting := &fullScanCountingDB{}
 	core := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
 		numBlocks:       20,
 		maxHistoryItems: 3,
 		tune: func(cfg *UtxorpcConfig) {
 			ledger, ok := cfg.LedgerState.(QueryLedger)
 			require.True(t, ok)
-			cfg.QueryDatabase = NewLedgerQueryDatabase(ledger)
+			counting.QueryDatabase = NewLedgerQueryDatabase(ledger)
+			cfg.QueryDatabase = counting
 		},
 	})
 	cli := queryconnect.NewQueryServiceClient(
@@ -173,6 +197,9 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 	for name, tc := range map[string]struct {
 		pred *query.UtxoPredicate
 		want []string
+		// fullScan is whether the predicate leaves the query no address
+		// or asset to read candidates by.
+		fullScan bool
 	}{
 		"any of two addresses": {
 			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
@@ -185,6 +212,45 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 				exactAddressPredicate(t, addrA), policyPredicate(policyP),
 			}},
 			want: []string{key(0x10, 0), key(0x10, 1)},
+		},
+		"all of policy alone": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				policyPredicate(policyP),
+			}},
+			want: []string{key(0x10, 0), key(0x10, 1), key(0x13, 1)},
+		},
+		"any of two policies": {
+			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
+				policyPredicate(policyP), policyPredicate(policyQ),
+			}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x12, 0), key(0x13, 1),
+			},
+		},
+		"all of policy and any of addresses": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				policyPredicate(policyP),
+				{AnyOf: []*query.UtxoPredicate{
+					exactAddressPredicate(t, addrB), exactAddressPredicate(t, addrC),
+				}},
+			}},
+			want: []string{key(0x13, 1)},
+		},
+		"any of address and policy scans every output": {
+			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrB), policyPredicate(policyP),
+			}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x12, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"not policy under all of policy": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				policyPredicate(policyQ),
+				{Not: []*query.UtxoPredicate{policyPredicate(policyP)}},
+			}},
+			want: []string{key(0x12, 0)},
 		},
 		"match address and not policy": {
 			pred: &query.UtxoPredicate{
@@ -204,7 +270,8 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 			pred: &query.UtxoPredicate{Not: []*query.UtxoPredicate{
 				policyPredicate(policyP),
 			}},
-			want: []string{key(0x11, 0), key(0x12, 0), key(0x13, 0)},
+			want:     []string{key(0x11, 0), key(0x12, 0), key(0x13, 0)},
+			fullScan: true,
 		},
 		"any of under all of": {
 			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
@@ -220,7 +287,12 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			counting.fullScans.Store(0)
 			require.Equal(t, tc.want, search(tc.pred))
+			require.Equal(
+				t, tc.fullScan, counting.fullScans.Load() > 0,
+				"full scan of the live set",
+			)
 		})
 	}
 
