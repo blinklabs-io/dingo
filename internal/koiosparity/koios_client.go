@@ -184,8 +184,8 @@ const (
 	//
 	// Applies to every KoiosClient, not only node-parity's live
 	// per-epoch checking that this investigation was run against:
-	// observer.go's in-process Observer and fetch.go's Fetch
-	// both construct their client through this same NewKoiosClient, and
+	// observer.go's in-process Observer and fetch.go's FetchEpochWithPools
+	// callers both construct their client through this same NewKoiosClient, and
 	// each one makes is still a single bounded, page-sized Koios API call
 	// (koiosPageSize) -- a long-running bulk fetch is many such calls over
 	// time, not one call carrying a larger payload, so it has no distinct
@@ -480,8 +480,8 @@ func validateKoiosClientNetwork(network string) error {
 }
 
 // validateKoiosNetwork rejects any network the reward/account comparison
-// doesn't support. Called by Fetch (the live-fetch path) and by
-// Check/CheckEpoch (the cache-only path, which never constructs a KoiosClient
+// doesn't support. Called by the live-fetch path (NewKoiosClient) and by
+// CheckEpoch (the cache-only path, which never constructs a KoiosClient
 // and so would otherwise let an unsupported network reach
 // compareEpochAccounts/StakeAddressFromCredential unvalidated, deriving stake
 // addresses with the wrong network ID instead of erroring). Every network

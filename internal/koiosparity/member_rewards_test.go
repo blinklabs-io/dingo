@@ -282,7 +282,7 @@ func runMemberRewardsScenario(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -401,7 +401,7 @@ func accountScope(ms []CheckMismatch) []CheckMismatch {
 }
 
 // TestCheckMemberRewardsEpoch302Shape runs the forfeited-reward shape through
-// Check: the account phase passes with one informational row, and the
+// CheckEpoch: the account phase passes with one informational row, and the
 // aggregate phase carries no member_rewards row.
 func TestCheckMemberRewardsEpoch302Shape(t *testing.T) {
 	t.Parallel()

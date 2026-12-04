@@ -33,7 +33,7 @@ import (
 // subsequent epoch and is worth stopping the whole batch for immediately),
 // a transient failure — most often a brief Koios backend blip on one request
 // among many thousands — has no reason to affect any other epoch, so the
-// dispatcher in Fetch skips just this epoch instead of cancelling every
+// caller skips just this epoch instead of cancelling every
 // other in-flight epoch in the batch.
 type transientEpochFetchErr struct {
 	err error
@@ -47,9 +47,9 @@ func transientErr(err error) error {
 }
 
 // classifyFetchErr wraps a Koios client error as either permanent (returned
-// as-is, which the caller then propagates as a hard Fetch error that aborts
+// as-is, which the caller then propagates as a hard fetch error that aborts
 // the whole run) or transient (wrapped in transientEpochFetchErr, isolated to
-// this one epoch and retried on a future Fetch run), based on whether err
+// this one epoch and retried on a future fetch attempt), based on whether err
 // wraps the ErrKoiosPermanent sentinel — daily-quota exhaustion, auth
 // failures, and other hard 4xx the client already identifies as non-retryable.
 func classifyFetchErr(err error) error {
@@ -126,7 +126,7 @@ func recordKoiosSource(
 	return nil
 }
 
-// FetchEpochWithPools is FetchEpochWithPools with the pool universe
+// FetchEpochWithPools fetches one epoch with the pool universe
 // (poolIDs/firstActiveEpochs) already resolved by the caller — see
 // resolvePoolUniverse. Intended for a caller that fetches the same epoch
 // across multiple attempts (a retry loop) or fetches several epochs in one
@@ -222,7 +222,7 @@ func (s *poolHistoryFetchState) rows(
 // needs beyond the target epoch's own history. Factored out so callers that
 // fetch more than one epoch (or retry the same epoch) can resolve it once
 // and reuse it via FetchEpochWithPools, instead of paying for both full
-// Koios scans again on every call the way FetchEpochWithPools does.
+// Koios scans again on every call when the caller resolves it per call.
 func resolvePoolUniverse(
 	ctx context.Context,
 	koios *KoiosClient,
@@ -438,7 +438,7 @@ func fetchEpochWithPoolState(
 	// poolCtx is cancelled the moment any pool request hits a permanent
 	// (non-retryable) error, so a quota/auth failure stops the loop below from
 	// scheduling every remaining pool as a doomed request. Deriving from ctx
-	// means an outer Fetch-level cancellation (a permanent error in another
+	// means an outer cancellation (a permanent error in another
 	// epoch) also stops this loop, while the ctx.Err() check after
 	// poolWg.Wait() below still inspects the original ctx so a locally
 	// triggered poolCancel is never confused with real caller cancellation.

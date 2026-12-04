@@ -393,8 +393,8 @@ func (o *Observer) seedBacklog(ctx context.Context) error {
 	}
 
 	// latest is Dingo's own current (most recently started) epoch; only
-	// epochs strictly before it are safely closed — mirrors Fetch's own
-	// "tipEpoch - 1" bound.
+	// epochs strictly before it are safely closed — the same
+	// "tipEpoch - 1" bound the live fetch uses.
 	throughEpoch := latest - 1
 
 	// seedFrom additionally bounds every backlog-seed query below at
@@ -999,7 +999,7 @@ func (o *Observer) reportNotChecked(
 // fetchIfNeeded/CheckEpoch, not a genuine Koios/tool failure that merely
 // happens to surface as a context error. Mirrors check.go's own
 // shutdown-vs-failure distinction (its ctx.Err() check before consuming
-// errCh in Check). Only ctx.Err() != nil is treated as "shutdown in
+// errCh). Only ctx.Err() != nil is treated as "shutdown in
 // progress" — a context.DeadlineExceeded bubbling up from some inner,
 // still-live context (e.g. a per-request Koios timeout) would not also
 // mark the outer ctx done, so it is correctly still treated as a real

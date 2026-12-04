@@ -365,9 +365,9 @@ type Cache struct {
 	//
 	// Written only by RecordKoiosSource, PinRecordedSource and PinKoiosSource,
 	// which every caller runs before starting the goroutines that read it
-	// (Fetch before its epoch fetchers, Observer.Start before its run
-	// goroutine, Check before its workers, the live parity tests before their
-	// run). Claiming on a handle already in concurrent use would need a lock
+	// (FetchEpochWithPools callers before their epoch fetchers, Observer.Start
+	// before its run goroutine, CheckEpoch callers before their workers, the live parity tests before
+	// their run). Claiming on a handle already in concurrent use would need a lock
 	// added here.
 	claimedSources map[string]string
 }
@@ -1550,8 +1550,8 @@ func (c *Cache) GetZeroRewardSummary(
 // the zero-reward count/sample remain available for historical checks.
 //
 // Callers must invoke this only after all account fetches for the run have
-// joined (Fetch does so after its worker group, and Observer does so after its
-// sequential epoch check). An evicted incomplete epoch is correct to restart
+// joined (a FetchEpochWithPools caller does so after its worker group, and Observer
+// does so after its sequential epoch check). An evicted incomplete epoch is correct to restart
 // from scratch; retaining it indefinitely would let repeated failed backfills
 // defeat the bound.
 func (c *Cache) PruneAccountCoverage(
@@ -1700,7 +1700,7 @@ func (c *Cache) GetEpochsNeedingCheck(
 // accountsEnabled branch: GetUncachedEpochs alone (keyed purely off
 // koios_epoch_info presence) can never re-select an epoch whose pool-level
 // data was fetched before AccountsEnabled existed or was turned on — it would
-// look "already fetched" forever and never get a per-account backfill. Fetch
+// look "already fetched" forever and never get a per-account backfill. The fetch
 // unions this into its epoch list only when cfg.AccountsEnabled, and skips
 // the redundant pool-history re-fetch for any epoch this returns that
 // GetUncachedEpochs did not also return (see fetchEpoch's caller in fetch.go).
@@ -1874,7 +1874,7 @@ func (c *Cache) EpochAwaitingPoolHistory(
 }
 
 // GetUncachedEpochs returns epoch numbers in [from, through] (inclusive) that
-// are NOT yet complete in the cache for the given network. This is used by Fetch
+// are NOT yet complete in the cache for the given network. This is used by the fetch
 // to fill holes left by prior failed or interrupted runs rather than naively
 // resuming from max(fetched) + 1.
 func (c *Cache) GetUncachedEpochs(
@@ -2582,7 +2582,7 @@ func (c *Cache) PendingKoiosSourceChange(
 // to, without recording or discarding anything.
 //
 // It is for a run that writes verdicts derived from the cache but has no Koios
-// client of its own to name a source — Check. Pinning at the start makes its
+// client of its own to name a source — CheckEpoch. Pinning at the start makes its
 // writes fail if another process re-points the cache mid-run, rather than
 // letting it repopulate check evidence that RecordKoiosSource just discarded,
 // now stamped with a source the verdicts were never computed against.

@@ -44,7 +44,7 @@ import (
 
 // The two tests here pin the hop from a config's BaseURL to the client the
 // caller actually queries. The other base-URL tests construct a KoiosClient
-// directly, so nothing else covers NewObserver and Fetch passing cfg.BaseURL
+// directly, so nothing else covers NewObserver passing cfg.BaseURL
 // through: dropping that argument would leave a configured host accepted while
 // every request still went to the network default.
 //

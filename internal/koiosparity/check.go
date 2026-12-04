@@ -46,9 +46,8 @@ func CheckEpoch(
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	// See Check's identical guard: CheckEpoch is a separate public entry
-	// point (used directly by Observer) that likewise never constructs a
-	// KoiosClient, so it needs its own validateKoiosNetwork call rather than
+	// CheckEpoch is a public entry point (used directly by Observer) that
+	// never constructs a KoiosClient, so it needs its own validateKoiosNetwork call rather than
 	// relying on a caller upstream to have already checked network.
 	if err := validateKoiosNetwork(network); err != nil {
 		return nil, err
@@ -1237,8 +1236,9 @@ func compareEpochAccounts(
 // addresses Koios knows only as "not registered".
 //
 // Per-account comparison includes leader rewards credited to the pool's
-// reward account. A pool's member reward total includes only spendable member
-// rewards.
+// reward account. Dingo's member_reward_total also counts unspendable member
+// rewards, so the member comparison sums only the spendable rows
+// (addSpendableMemberRewards).
 //
 // Every row is decoded, credited or not, and a credential that cannot be
 // decoded is returned as an error for the caller to report. The narrowing is
@@ -1361,7 +1361,7 @@ func accountLifecycleMismatches(
 	// Dingo actually computed a reward output for at this specific stake
 	// epoch — not from koios_account_checked's persisted "requested
 	// universe". That set unions in Koios's own all-time historical account
-	// list (BuildAccountAddressUniverse), resolved once per Fetch run and
+	// list (BuildAccountAddressUniverse), resolved once per run and
 	// reused across every epoch, so it stays essentially static regardless
 	// of whether an account is genuinely active/delegated in any given
 	// epoch: diffing against it would make this report reflect almost

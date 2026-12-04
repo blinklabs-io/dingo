@@ -824,15 +824,12 @@ func (s *DatabaseSource) GetEpochData(
 	return data, nil
 }
 
-// GetPoolEpochDataMap returns per-pool reward data assembled for Koios
-// reporting epoch koiosEpoch — see DatabaseSource.GetPoolEpochDataMap's doc comment
-// for the stakeEpoch/paramEpoch derivation this mirrors exactly.
-// GetPoolStakeSnapshotMembers implements RewardParitySource by reading the
-// mark pool_stake_snapshot rows for epoch.
 // snapshotTypeMark is the pool_stake_snapshot/reward_snapshot type the parity
 // comparison reads; Dingo writes the boundary capture under this name.
 const snapshotTypeMark = "mark"
 
+// GetPoolStakeSnapshotMembers implements RewardParitySource by reading the
+// mark pool_stake_snapshot rows for epoch.
 func (s *DatabaseSource) GetPoolStakeSnapshotMembers(
 	ctx context.Context,
 	epoch uint64,
@@ -937,6 +934,31 @@ func (s *DatabaseSource) GetRewardSnapshot(
 	return out, nil
 }
 
+// GetPoolEpochDataMap returns per-pool reward data assembled for Koios
+// reporting epoch K, keyed by pool-key-hash hex. Dingo's reward_pool_input/
+// reward_pool_output rows do not use Koios's epoch numbering uniformly across
+// fields, so the caller must resolve and pass two distinct Dingo epoch
+// numbers rather than K itself:
+//
+//   - stakeEpoch (K-1): the mark stake distribution actually used as Praos's
+//     active-stake/reward-calculation basis for K. reward_pool_input's
+//     DelegatedStake/DelegatorCount/Margin/FixedCost and
+//     reward_pool_output's MemberRewardTotal are all read at this epoch;
+//     ledger/epochengine/reward_calculation.go computes both from the same
+//     snapshot, so input and output share one Epoch.
+//   - paramEpoch (K+1): reward_pool_input's BlocksProduced is captured onto
+//     the row for the epoch *after* the one it describes (see
+//     ledger/snapshot/rotation.go's buildRewardStateInputs, which stamps it
+//     from evt.PreviousEpoch, not from the row's own Epoch). Only
+//     BlocksProduced is read there; Margin/FixedCost are stake-epoch fields.
+//
+// See koiosStakeEpoch/koiosParamEpoch in check.go and README.md's "Epoch
+// alignment" section for the full derivation.
+//
+// A pool present in only one of the two reward_pool_input reads still gets an
+// entry; StakePresent/ParamsPresent/MemberRewardPresent record which pieces
+// are available so ComparePoolEpoch never mistakes "not yet computed" for
+// "compared and equal". ctx is checked before the reads start.
 func (s *DatabaseSource) GetPoolEpochDataMap(
 	ctx context.Context,
 	stakeEpoch, paramEpoch uint64,

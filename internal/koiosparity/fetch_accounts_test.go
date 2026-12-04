@@ -1673,7 +1673,7 @@ func TestFetchAccountRewardsForEpochZeroRowsGraceDisabledMarksComplete(
 // FetchEpochAccountsWithAddrs resolves epochEndTime from the epoch's
 // already-committed koios_epoch_info row (rather than requiring the caller
 // to pass it explicitly), so the grace-window gate above actually applies
-// end-to-end through the caller every real Fetch/Observer path uses.
+// end-to-end through the caller every real fetch/Observer path uses.
 func TestFetchEpochAccountsWithAddrsLooksUpEpochEndTimeFromCache(t *testing.T) {
 	t.Parallel()
 

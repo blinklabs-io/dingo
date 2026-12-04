@@ -31,17 +31,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestDatabaseSource creates a DatabaseSource over a live test database and a
-// writable handle for seeding committed reward state.
-func newTestDatabaseSource(t *testing.T) (source *DatabaseSource, gdb *testDB) {
-	t.Helper()
-	db := newTestDatabaseSourceDB(t)
-	var err error
-	source, err = NewDatabaseSource(db)
-	require.NoError(t, err)
-	return source, sourceSQLDB(t, db)
-}
-
 // TestCheckAlignsRewardScheduleEpochsEndToEnd checks the relationship between
 // the snapshot and reward epochs through CheckEpoch. For Koios reporting
 // epoch K=10 it seeds:
@@ -60,7 +49,7 @@ func newTestDatabaseSource(t *testing.T) (source *DatabaseSource, gdb *testDB) {
 //
 // The cached Koios reference row for epoch 10 is built to match this real
 // data exactly, so a fully correct field-level epoch mapping is the only way
-// Check reports PASS.
+// CheckEpoch reports PASS.
 func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	t.Parallel()
 
@@ -70,7 +59,7 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 
 	// Decoy at the naive "same epoch as Koios" (10): wrong in every field.
 	badBlocks := uint64(999)
@@ -187,14 +176,14 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 // same epoch. CompareEpochTotals must not silently skip comparison whenever
 // koiosTotals is nil -- doing so would let an epoch like this report a
 // clean PASS despite treasury/reserves/fees never actually being validated.
-// This confirms Check surfaces it as ERROR instead.
+// This confirms CheckEpoch surfaces it as ERROR instead.
 func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 	t.Parallel()
 
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 
 	// Stake epoch (9 = K-1): total_active_stake matches Koios exactly so this
 	// path alone contributes no mismatches.
@@ -303,7 +292,7 @@ func TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure(
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            9,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -397,7 +386,7 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            9,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -441,7 +430,7 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 // query failure (e.g. a corrupted cache) the same as "no account fetch has
 // been attempted yet" (sql.ErrNoRows). Replacing the table with one missing
 // the "requested_count" column produces a real, non-ErrNoRows error from
-// GetAccountCoverage's own SELECT — unlike a dropped table (which Check's own
+// GetAccountCoverage's own SELECT — unlike a dropped table (which CheckEpoch's own
 // OpenCache call would silently recreate via "CREATE TABLE IF NOT EXISTS",
 // a no-op once a table of that name already exists — the same reason
 // TestAccountRewardsAdditiveColumnMigration builds its pre-migration table
@@ -461,7 +450,7 @@ func TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage(
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            9,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -533,7 +522,7 @@ func TestCheckAccountsEndToEndExactMatchAndMismatch(t *testing.T) {
 	const koiosEpoch = uint64(10)
 	const stakeEpoch = uint64(9) // K-1, per koiosStakeEpoch
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -733,7 +722,7 @@ func seedPoolPresenceFixture(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	source, gdb := newTestDatabaseSource(t)
+	source, gdb := openTestDatabaseSource(t)
 
 	// Established pool: complete rows at both epochs.
 	require.NoError(t, gdb.Create(&models.EpochSummary{
@@ -1054,7 +1043,7 @@ func seedDepartureFixtureWithCount(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	source, gdb := newTestDatabaseSource(t)
+	source, gdb := openTestDatabaseSource(t)
 
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
@@ -1577,7 +1566,7 @@ func TestCheckAccountRewardsPendingWiring(t *testing.T) {
 
 	run := func(t *testing.T, tipSlot uint64) []CheckMismatch {
 		t.Helper()
-		dingoDir, gdb := newTestDatabaseSource(t)
+		dingoDir, gdb := openTestDatabaseSource(t)
 		poolHash := testPoolKeyHash(t, 0x03)
 		stakingKey := testPoolKeyHash(t, 0x42)
 
@@ -1709,7 +1698,7 @@ func TestCheckUncreditedDingoRowStillFailsAgainstKoios(t *testing.T) {
 	const koiosEpoch = uint64(10)
 	const stakeEpoch = koiosEpoch - 1
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -1811,7 +1800,7 @@ func TestCheckAccountDecodeErrorReachesOutput(t *testing.T) {
 		{"uncredited row", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dingoDir, gdb := newTestDatabaseSource(t)
+			dingoDir, gdb := openTestDatabaseSource(t)
 			require.NoError(t, gdb.Create(&models.EpochSummary{
 				Epoch:            stakeEpoch,
 				TotalActiveStake: types.Uint64(5_000_000),
@@ -1882,7 +1871,7 @@ func TestCheckAccountPoolDecodeErrorIsNotAnAddressError(t *testing.T) {
 	const koiosEpoch = uint64(10)
 	const stakeEpoch = koiosEpoch - 1
 
-	dingoDir, gdb := newTestDatabaseSource(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),

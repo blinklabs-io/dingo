@@ -2810,8 +2810,9 @@ func TestAccountRewardsPendingFold(t *testing.T) {
 	}
 }
 
-// TestDatabaseSourcePropagatesApplyingEpochLookupError prevents a failed E+3 lookup
-// from being treated as evidence that rewards are pending. The pending flag is
+// TestDatabaseSourcePropagatesApplyingEpochLookupError prevents a failed E+3
+// lookup from being treated as evidence that rewards are pending: the error
+// must surface instead of reading as a missing applying epoch.
 func TestDatabaseSourcePropagatesApplyingEpochLookupError(t *testing.T) {
 	t.Parallel()
 
@@ -2836,7 +2837,7 @@ func TestDatabaseSourcePropagatesApplyingEpochLookupError(t *testing.T) {
 func TestMissingApplyingEpochIsThePendingCase(t *testing.T) {
 	t.Parallel()
 
-	t.Run("standalone source", func(t *testing.T) {
+	t.Run("database source", func(t *testing.T) {
 		db := newTestDatabaseSourceDB(t)
 		source, err := NewDatabaseSource(db)
 		require.NoError(t, err)
@@ -2856,33 +2857,12 @@ func TestMissingApplyingEpochIsThePendingCase(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, data.RewardsPending)
 	})
-
-	t.Run("in-process source", func(t *testing.T) {
-		db := newTestDatabaseSourceDB(t)
-		sqlDB := sourceSQLDB(t, db)
-		pool := testPoolKeyHash(t, 0x44)
-		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
-			PoolKeyHash:    pool,
-			Epoch:          9,
-			DelegatedStake: types.Uint64(1000),
-			DelegatorCount: 1,
-		}).Error)
-		setSourceTip(t, db, []byte{0x01}, 100)
-
-		source, err := NewDatabaseSource(db)
-		require.NoError(t, err)
-		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
-		require.NoError(t, err)
-		data, ok := m[hex.EncodeToString(pool)]
-		require.True(t, ok)
-		require.True(t, data.RewardsPending)
-	})
 }
 
 func TestPositiveSlotWithoutTipHashIsNotPending(t *testing.T) {
 	t.Parallel()
 
-	t.Run("standalone source", func(t *testing.T) {
+	t.Run("database source", func(t *testing.T) {
 		db := newTestDatabaseSourceDB(t)
 		source, err := NewDatabaseSource(db)
 		require.NoError(t, err)
@@ -2900,28 +2880,12 @@ func TestPositiveSlotWithoutTipHashIsNotPending(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
 	})
-
-	t.Run("in-process source", func(t *testing.T) {
-		db := newTestDatabaseSourceDB(t)
-		sqlDB := sourceSQLDB(t, db)
-		pool := testPoolKeyHash(t, 0x46)
-		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
-			PoolKeyHash: pool, Epoch: 9, DelegatedStake: types.Uint64(1000), DelegatorCount: 1,
-		}).Error)
-		setSourceTip(t, db, []byte{}, 100)
-
-		source, err := NewDatabaseSource(db)
-		require.NoError(t, err)
-		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
-		require.NoError(t, err)
-		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
-	})
 }
 
 func TestZeroSlotWithTipHashIsNotPending(t *testing.T) {
 	t.Parallel()
 
-	t.Run("standalone source", func(t *testing.T) {
+	t.Run("database source", func(t *testing.T) {
 		db := newTestDatabaseSourceDB(t)
 		source, err := NewDatabaseSource(db)
 		require.NoError(t, err)
@@ -2934,21 +2898,6 @@ func TestZeroSlotWithTipHashIsNotPending(t *testing.T) {
 			DelegatorCount: 1,
 		}).Error)
 		setSourceTip(t, db, []byte{0x01}, 0)
-		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
-		require.NoError(t, err)
-		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
-	})
-
-	t.Run("in-process source", func(t *testing.T) {
-		db := newTestDatabaseSourceDB(t)
-		sqlDB := sourceSQLDB(t, db)
-		pool := testPoolKeyHash(t, 0x48)
-		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
-			PoolKeyHash: pool, Epoch: 9, DelegatedStake: types.Uint64(1000), DelegatorCount: 1,
-		}).Error)
-		setSourceTip(t, db, []byte{0x01}, 0)
-		source, err := NewDatabaseSource(db)
-		require.NoError(t, err)
 		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
 		require.NoError(t, err)
 		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)

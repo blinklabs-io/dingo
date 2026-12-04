@@ -366,7 +366,7 @@ func BuildAccountAddressUniverse(
 // committed), because — unlike a single pool's history query — a missing
 // chunk here means a whole slice of the requested address universe has no
 // answer at all, which can never be treated as "this epoch's reference data
-// is complete". The caller (Fetch's per-epoch worker, or the Observer's
+// is complete". The caller (FetchEpochWithPools, or the Observer's
 // fetchIfNeeded retry loop) is expected to retry the whole epoch, the same
 // way it already retries a fetchEpoch pool-history failure.
 //
@@ -382,7 +382,7 @@ func BuildAccountAddressUniverse(
 // closed less than graceHours ago (epochEndTime non-zero), the coverage row
 // is committed with complete=false instead — recording the attempt without
 // ever letting a lag-induced empty snapshot look like an authoritative "zero
-// accounts earned rewards this epoch" — so a later Fetch/Observer attempt
+// accounts earned rewards this epoch" — so a later Observer attempt
 // retries it. Once the grace window elapses, a persistently empty result is
 // accepted as final (complete=true) so the epoch is not retried forever.
 func FetchAccountRewardsForEpoch(
@@ -435,7 +435,7 @@ func FetchAccountRewardsForEpoch(
 // --account-chunk-max-bytes tuning change only re-fetches the affected
 // chunks, never silently reuses stale progress from a different plan.
 //
-// forceRefresh (threaded from forceRefresh option) bypasses that same
+// The forceRefresh parameter bypasses that same
 // content-addressed resume logic entirely: an unchanged address universe
 // produces the exact same chunk hashes as a prior run, so without this an
 // operator re-running with --force-refresh to repair suspected stale/corrupt
@@ -542,7 +542,7 @@ func fetchAccountRewardsForEpoch(
 	// wiped or partial if this call then fails partway (e.g. a mid-refresh
 	// Koios outage), while the untouched koios_account_coverage row from the
 	// last successful commit still reports complete=true — so a later
-	// Observer/Fetch attempt would never retry, and accountLifecycleMismatches
+	// Observer attempt would never retry, and accountLifecycleMismatches
 	// would read that partial/wiped state as if it belonged to a genuinely
 	// complete epoch. forceRefresh instead bypasses the doneHashes skip below,
 	// so every chunk is re-dispatched regardless — each one's own
@@ -788,7 +788,7 @@ outer:
 	}
 	// koios_account_fetch_staged_rows/koios_account_checked are deliberately
 	// retained here, even once complete=true, so a later idempotent re-run of
-	// this same epoch can reuse its checkpointed chunks. Fetch and Observer
+	// this same epoch can reuse its checkpointed chunks. FetchEpochWithPools callers and the Observer
 	// evict rows outside the rolling accountCheckpointRetentionEpochs window
 	// only after their account workers have joined. The coverage row retains
 	// the exact zero-reward count/sample after those per-address rows age out,
@@ -811,7 +811,7 @@ outer:
 // account-address list (koiosAddrs — see ResolveKoiosAccountUniverseCached) and
 // the Dingo RewardParitySource (nil is valid; see
 // BuildAccountAddressUniverse) to union in Dingo's own known addresses.
-// Callers that fetch many epochs in one run (Fetch, Observer) should resolve
+// Callers that fetch many epochs in one run (FetchEpochWithPools callers, Observer) should resolve
 // koiosAddrs once and reuse it across every call, exactly like
 // FetchEpochWithPools does for the pool universe.
 //
@@ -833,7 +833,7 @@ outer:
 // fetchAccountRewardsForEpoch's dual-bounded chunking; 0 for either means
 // "use the package default" (koiosAccountChunkSize/koiosAccountChunkMaxBytesDefault).
 //
-// forceRefresh (threaded from forceRefresh option; always false for the
+// The forceRefresh parameter (always false for the
 // Observer, which has no force-refresh concept) forces
 // fetchAccountRewardsForEpoch to re-dispatch every chunk in the current plan
 // regardless of existing checkpoint state, so an operator-requested
