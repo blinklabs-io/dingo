@@ -64,6 +64,28 @@ func TestRunRestoresSQLitePragmasAfterCancellation(t *testing.T) {
 	require.Equal(t, configured, pragmas(t.Context()))
 }
 
+func TestRunReportsAFailedRestore(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "metadata.sqlite"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	// Settings the run changes, so the restore has something to write.
+	_, err = conn.ExecContext(t.Context(), "PRAGMA cache_size = -262144")
+	require.NoError(t, err)
+
+	// Closing the connection inside the run leaves nothing to restore the
+	// settings on, so the restore fails and the connection cannot be reused.
+	err = Run(t.Context(), conn, func() error {
+		return conn.Close()
+	})
+	require.ErrorContains(t, err, "restore SQLite bulk settings")
+	require.ErrorIs(t, err, sql.ErrConnDone)
+	_, err = conn.ExecContext(t.Context(), "SELECT 1")
+	require.ErrorIs(t, err, sql.ErrConnDone)
+}
+
 func TestRunPreservesTemporarySchema(t *testing.T) {
 	t.Parallel()
 	db, err := sql.Open("sqlite", ":memory:")
