@@ -178,9 +178,7 @@ spends are written, before a restamp, and before any statement on the
 batch's transaction that names `utxo`, a `utxo_` table or `asset_holding`
 (`barrierQueryer`). That barrier also keeps any other `utxo` insert -- a
 transaction applied again or whose identity row was stored, which inserts its
-outputs as before -- from taking an id below a queued one. API backfill,
-whose detail rows may be written before a transaction ends, inserts outputs
-per transaction.
+outputs as before -- from taking an id below a queued one.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
