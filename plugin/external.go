@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,7 +171,8 @@ func (h *Host) reportFailure(f Failure) {
 // serves its capability over gRPC. bind turns the connection to the plugin
 // into the capability's service type, typically a generated client, so Resolve
 // returns the same S a built-in provider returns and its callers do not
-// change. D is the dependency bundle type of the built-in providers of the
+// change. DurableClose is rejected: Stop bounds each phase by StopTimeout and
+// signals the process, so it cannot honor a cancellation-free close. D is the dependency bundle type of the built-in providers of the
 // capability; an external provider ignores it.
 func RegisterExternal[S, D any](
 	host *Host,
@@ -181,6 +183,13 @@ func RegisterExternal[S, D any](
 	if bind == nil {
 		return fmt.Errorf(
 			"external plugin bind function is nil for %s/%s",
+			descriptor.Capability.Name(),
+			descriptor.Name,
+		)
+	}
+	if descriptor.DurableClose {
+		return fmt.Errorf(
+			"external plugin %s/%s cannot set DurableClose: its stop is bounded by stopTimeout",
 			descriptor.Capability.Name(),
 			descriptor.Name,
 		)
@@ -225,6 +234,9 @@ type externalInstance struct {
 	exited   chan struct{}
 	exitErr  error
 	stopping atomic.Bool
+	// verified is set once the plugin has proved it holds the launch token.
+	// Until then only signals may stop it: Control.Stop carries the token.
+	verified atomic.Bool
 
 	watchCancel context.CancelFunc
 	watchDone   chan struct{}
@@ -250,6 +262,14 @@ func newExternalInstance(
 	if err != nil {
 		return nil, fmt.Errorf("create plugin runtime directory: %w", err)
 	}
+	// A relative directory would give the dial target a host part that gRPC's
+	// unix resolver rejects.
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("resolve plugin runtime directory: %w", err)
+	}
+	dir = absDir
 	i := &externalInstance{
 		host:       host,
 		descriptor: descriptor,
@@ -270,7 +290,7 @@ func newExternalInstance(
 		)
 	}
 	conn, err := grpc.NewClient(
-		"unix://"+i.socketPath,
+		(&url.URL{Scheme: "unix", Path: i.socketPath}).String(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(i.attachTokenUnary),
 		grpc.WithStreamInterceptor(i.attachTokenStream),
@@ -394,6 +414,7 @@ func (i *externalInstance) Start(ctx context.Context) error {
 	if err := i.verify(resp, nonce); err != nil {
 		return err
 	}
+	i.verified.Store(true)
 
 	watchCtx, watchCancel := context.WithCancel(
 		context.WithoutCancel(ctx),
@@ -534,19 +555,21 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 		return nil
 	default:
 	}
-	phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
-	_, _ = i.control.Stop(phase, &pluginrpc.StopRequest{})
-	if i.waitExit(phase) {
+	if i.verified.Load() {
+		phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
+		_, _ = i.control.Stop(phase, &pluginrpc.StopRequest{})
+		exited := i.waitExit(phase)
 		cancel()
-		return nil
+		if exited {
+			return nil
+		}
 	}
-	cancel()
 
 	// A plugin that ignores Stop still gets a signal it can handle before the
 	// one it cannot. Windows has no SIGTERM, so Signal fails and the kill
 	// follows immediately.
 	if err := i.cmd.Process.Signal(syscall.SIGTERM); err == nil {
-		phase, cancel = context.WithTimeout(ctx, i.cfg.StopTimeout)
+		phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
 		exited := i.waitExit(phase)
 		cancel()
 		if exited {

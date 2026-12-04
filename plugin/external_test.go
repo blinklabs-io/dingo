@@ -16,6 +16,8 @@ package plugin
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"log/slog"
 	"maps"
 	"net"
@@ -236,7 +238,12 @@ func TestExternalPlugin(t *testing.T) {
 				func(context.Context, struct{}, struct{}) (struct{}, Instance, error) {
 					return struct{}{}, Lifecycle{
 						StopFunc: func(context.Context) error {
-							externalGoneAtOtherStop.Store(h.exited(t))
+							// The runtime directory is removed only after the
+							// external plugin has stopped.
+							entries, err := os.ReadDir(h.dir)
+							externalGoneAtOtherStop.Store(
+								err == nil && len(entries) == 0,
+							)
 							close(otherStopped)
 							return nil
 						},
@@ -396,6 +403,156 @@ func (r *recordingControl) Ping(
 ) (*pluginrpc.PingResponse, error) {
 	r.record(ctx, "ping")
 	return &pluginrpc.PingResponse{}, nil
+}
+
+func (r *recordingControl) Stop(
+	ctx context.Context,
+	_ *pluginrpc.StopRequest,
+) (*pluginrpc.StopResponse, error) {
+	r.record(ctx, "stop")
+	return &pluginrpc.StopResponse{}, nil
+}
+
+func serveRecorder(t *testing.T, socketPath string) *recordingControl {
+	t.Helper()
+	listener, err := net.Listen("unix", socketPath)
+	require.NoError(t, err)
+	rec := &recordingControl{tokens: map[string][]string{}}
+	srv := grpc.NewServer()
+	pluginrpc.RegisterControlServer(srv, rec)
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(srv.Stop)
+	return rec
+}
+
+func (r *recordingControl) tokensFor(method string) ([]string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok := r.tokens[method]
+	return v, ok
+}
+
+func TestExternalStopWithholdsTokenFromUnprovenPlugin(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("external plugins use Unix sockets and signals")
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep is not available")
+	}
+	cfg := defaultExternalConfig()
+	cfg.Command = "unused"
+	cfg.RuntimeDir = h0(t)
+	cfg.StopTimeout = 200 * time.Millisecond
+	inst, err := newExternalInstance(
+		NewHost(),
+		Descriptor{Capability: externalTestCapability, Name: "impostor"},
+		cfg,
+		externalOptions{command: func(ExternalConfig) (*exec.Cmd, error) {
+			return exec.Command(sleep, "60"), nil
+		}},
+	)
+	require.NoError(t, err)
+	// The listener answers Negotiate with an empty proof.
+	rec := serveRecorder(t, inst.socketPath)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	err = inst.Start(ctx)
+	require.ErrorContains(t, err, "did not prove it holds the launch token")
+	_ = inst.Stop(ctx)
+
+	_, sawStop := rec.tokensFor("stop")
+	require.False(t, sawStop, "Control.Stop reached a plugin that never proved the token")
+	select {
+	case <-inst.exited:
+	default:
+		t.Fatal("unproven plugin process was left running")
+	}
+}
+
+func TestExternalRelativeRuntimeDirAndSpecialCharacters(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("external plugins use Unix sockets")
+	}
+	abs, err := os.MkdirTemp("", "d#")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(abs) })
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	rel, err := filepath.Rel(cwd, abs)
+	require.NoError(t, err)
+	require.False(t, filepath.IsAbs(rel))
+
+	cfg := defaultExternalConfig()
+	cfg.Command = "unused"
+	cfg.RuntimeDir = rel
+	inst, err := newExternalInstance(
+		NewHost(),
+		Descriptor{Capability: externalTestCapability, Name: "relative"},
+		cfg,
+		externalOptions{command: defaultCommand},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inst.cleanup() })
+	require.True(t, filepath.IsAbs(inst.socketPath), inst.socketPath)
+	serveRecorder(t, inst.socketPath)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err = inst.control.Negotiate(
+		ctx,
+		&pluginrpc.NegotiateRequest{Nonce: []byte("n")},
+		grpc.WaitForReady(true),
+	)
+	require.NoError(t, err)
+}
+
+func TestExternalVerifyRejectsProtocolVersionMismatch(t *testing.T) {
+	t.Parallel()
+	cfg := defaultExternalConfig()
+	cfg.Command = "unused"
+	cfg.RuntimeDir = h0(t)
+	inst, err := newExternalInstance(
+		NewHost(),
+		Descriptor{Capability: externalTestCapability, Name: "old"},
+		cfg,
+		externalOptions{command: defaultCommand},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inst.cleanup() })
+
+	nonce := []byte("nonce")
+	mac := hmac.New(sha256.New, []byte(inst.token))
+	mac.Write(nonce)
+	err = inst.verify(&pluginrpc.NegotiateResponse{
+		PluginName:      "old-plugin",
+		ProtocolVersion: ExternalProtocolVersion + 1,
+		Capabilities:    []string{string(externalTestCapability)},
+		Proof:           mac.Sum(nil),
+	}, nonce)
+	require.ErrorContains(t, err, `"old-plugin"`)
+	require.ErrorContains(t, err, "control protocol v1")
+	require.ErrorContains(t, err, "host speaks v0")
+	require.ErrorContains(t, err, "must match exactly")
+}
+
+func TestRegisterExternalRejectsDurableClose(t *testing.T) {
+	t.Parallel()
+	host := NewHost()
+	require.NoError(t, host.Declare(externalTestCapability))
+	err := RegisterExternal[healthpb.HealthClient, struct{}](
+		host,
+		Descriptor{
+			Capability:   externalTestCapability,
+			Name:         "durable",
+			DurableClose: true,
+		},
+		healthpb.NewHealthClient,
+	)
+	require.ErrorContains(t, err, "DurableClose")
 }
 
 func TestExternalNegotiateWithholdsToken(t *testing.T) {

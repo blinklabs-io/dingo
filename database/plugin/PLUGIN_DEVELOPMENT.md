@@ -243,7 +243,8 @@ A different protocol version, or a capability with the same name at another
 version, is a startup error naming both. A process that exits before
 negotiating fails `Resolve` at once with its exit status and the tail of its
 standard error. A failed start stops the process and removes the runtime
-directory.
+directory. A process that fails verification never receives the token, so it
+is stopped with signals only.
 
 After start the host pings the plugin every `keepaliveInterval` and watches the
 process. An exit or a failed ping is logged with the capability, provider and
@@ -252,7 +253,9 @@ installs a handler that records the failure as the node's fatal error, so
 `Run` returns an error naming the plugin. Stopping a plugin first ends the
 keepalive and exit watch, so an orderly stop is never reported as a failure,
 then sends `Control.Stop`, SIGTERM and SIGKILL, each phase bounded by
-`stopTimeout` and the stop context.
+`stopTimeout` and the stop context. Because of that bound, `RegisterExternal`
+rejects a descriptor with `DurableClose`. A relative `runtimeDir` is made
+absolute before the socket path is built.
 
 The control protocol is `sdk/plugin/proto/plugin.proto`. `make proto`
 generates it into `sdk/plugin/internal/pluginrpc` and into `plugin/pluginrpc`,
