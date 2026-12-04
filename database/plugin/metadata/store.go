@@ -1279,6 +1279,29 @@ type TransactionStore interface {
 		types.Txn,
 	) (int, error)
 
+	// CountTransactionsByPaymentKey returns the number of applied
+	// transactions whose address_transaction rows carry the payment hash,
+	// key or script, within an inclusive (slot, block index) range.
+	CountTransactionsByPaymentKey(
+		[]byte, // paymentKey
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) (int, error)
+
+	// GetTransactionsByPaymentKey returns one page of the transactions
+	// CountTransactionsByPaymentKey counts, each once, ordered by slot,
+	// block index and transaction id.
+	GetTransactionsByPaymentKey(
+		[]byte, // paymentKey
+		int, // limit
+		int, // offset
+		string, // order (asc|desc)
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) ([]models.Transaction, error)
+
 	// GetAddressesByCredential retrieves distinct address mappings for a stake credential.
 	GetAddressesByCredential(
 		uint8, // credentialTag

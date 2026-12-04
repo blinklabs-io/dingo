@@ -5863,7 +5863,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `asset_holding` | `utxo_id`, `asset_id`, `amount` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_id` (`asset_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; a holding is live while its output has no `utxo_spend` row, which a live read tests by the holding's `utxo_id` without reading `utxo`. `idx_asset_holding_asset_id` serves live holders, quantities and UTxO lookups by asset and full-history reads; it is a critical deferred index. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
 | `asset_mint_burn` | `id`, `tx_hash`, `policy_id`, `name`, `fingerprint`, `slot`, `quantity`, `tx_index` | PK `id`; unique `(tx_hash, policy_id, name)` (`idx_asset_mint_burn_unique`); composite `(policy_id, name, slot)` (`idx_asset_mint_burn_lookup`); indexes `fingerprint`, `slot` | API-mode-only mint/burn history: one row per `(transaction, asset)` for every tx that mints or burns the asset. Populated from `tx.AssetMint()` during indexing; `quantity` is a signed decimal string (negative for burns). Unlike `asset_holding` (holdings of retained outputs), this preserves full history so Blockfrost `/assets/{asset}` can derive `initial_mint_tx_hash` (earliest event by `(slot, tx_index, id)`) and `mint_or_burn_count` (row count). The unique key makes re-applying a transaction after a rollback idempotent. The lookup and slot indexes are deferred during bulk import and restored before API or rollback traffic; the fingerprint index is rebuilt by background maintenance. Rows with `slot > rollback_slot` are deleted alongside `transaction` on rollback. |
 | `minted_asset` | `policy_id`, `name`, `first_slot`, `first_tx_index` | PK `(policy_id, name)` (`WITHOUT ROWID` on SQLite); indexes `idx_minted_asset_first` (`first_slot`, `first_tx_index`, `policy_id`, `name`) and `idx_minted_asset_policy_first` (`policy_id`, `first_slot`, `first_tx_index`, `name`) | API-mode summary of `asset_mint_burn`: one row per distinct minted asset with the position of its first event, read by the Blockfrost asset listings and their counts. All four columns are `NOT NULL`; the empty asset name is a zero-length value. Maintained by the row writer alongside `asset_mint_burn` and by rollback (`first_slot > rollback_slot` rows are deleted); backfilled by the `minted-asset-summary` migration. |
-| `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `payment_key`, `transaction_id`, `slot`; composite `(credential_tag, staking_key, slot, tx_index, payment_key)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The composite index supports credential-scoped pagination and its leading columns cover simple credential lookups. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
+| `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `transaction_id`, `slot`; composites `(credential_tag, staking_key, slot, tx_index, payment_key)` and `(payment_key, slot, tx_index, transaction_id)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The stake composite index supports credential-scoped pagination and its leading columns cover simple credential lookups; the payment composite (`idx_addr_tx_payment_position`) pages a payment hash's transactions in chain order and serves every `payment_key` lookup. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
 | `transaction_metadata_label` | `id`, `transaction_id`, `label`, `slot`, `cbor_value`, `json_value` | PK `id`; unique `(transaction_id, label)`; indexes `label`, `slot`, `idx_transaction_metadata_label_label_slot` `(label, slot, transaction_id)` (schema version 58) | API-mode per-label metadata index. Join to `transaction.id`. `GetTransactionsByMetadataLabel` drives from the label rows through the `(label, slot, transaction_id)` index and joins `transaction` and `applied_transaction`, so a page reads its first rows in slot order and sorts only ties within a slot (by `block_index`, `id`) instead of every transaction carrying the label. `cbor_value` is the `DOFF` offset of the label's value CBOR in the transaction's block; no query reads it. A label row's `slot` equals its transaction's `slot`. The label, slot and label-slot indexes are deferred during bulk import and restored before API or rollback traffic; the unique key remains for idempotent inserts. |
 | `key_witness` | `id`, `transaction_id`, `type`, `vkey`, `signature`, `public_key`, `chain_code`, `attributes` | PK `id`; indexes `transaction_id`, `type` | API-mode vkey/bootstrap witnesses. Join to `transaction.id`. The type index is deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
 | `redeemer_script` | `transaction_id`, `tag`, `index`, `script_hash`, `slot`, `tx_index` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_script_position` (`script_hash`, `slot`, `tx_index`, `tag`, `index`) | API-mode index of the script each redeemer executes, one row per attributed redeemer pointer, written by `storeRedeemerScripts` next to the `redeemer` rows. A redeemer pointer does not name its script: it resolves through the transaction body -- the spent input's address for a spend (the index points into the inputs sorted by transaction id and output index, not their body order; the address is read from the stored output's `payment_key` and `payment_script`), the sorted mint policy for a mint, the certificate or withdrawal credential, the voter, the proposal guardrail. A guarding redeemer resolves to the guard at its index in the body's guards set, in serialized order. A pointer that cannot be resolved (an input the index never saw, a spend of an output no script locks, a key-hash guard) has no row rather than failing the block. `slot` and `tx_index` repeat the transaction position so a script's redeemers page in chain order straight off the index; replaying a transaction deletes and rewrites its rows, and the cascade is how rollback reaches them. |
@@ -6926,6 +6926,17 @@ keeps the remaining columns of an index when one is dropped). The indexes
 `TestUtxoSpendRowsMigrationMovesSpentState` pins the SQLite upgrade and
 `TestUtxoSpendRowsMigrationCarriesCborOffsets` the upgrade of a database that
 still holds `utxo_offset` entries and spent outputs.
+
+Migration `address-transaction-payment-position-index` (identifier derived from
+its name, after `minted-asset-summary`, declared in `migration-manifests/`)
+creates `idx_addr_tx_payment_position`
+(`address_transaction(payment_key, slot, tx_index, transaction_id)`) and drops
+`idx_addr_tx_payment` (`payment_key`), whose lookups the new index's leading
+column serves. It builds the index from the existing rows and needs no
+backfill; the translated SQLite SQL runs on every engine, and MySQL indexes the
+`payment_key` prefix. The deferred-index manifest names the new index. While a
+bulk load's `metadata_indexes_pending` marker is set the index may be absent
+until the rebuild, as the one it replaces was.
 
 #### Spend rows
 
@@ -9395,6 +9406,40 @@ namespace. Invalid transactions also contribute their regular inputs to
 address history even though they do not spend those outputs, so the count uses
 the typed address index directly rather than inferring credential kind from
 spend relationships.
+
+### `CountTransactionsByPaymentKey` and `GetTransactionsByPaymentKey`
+
+Count and page the transactions of a bare payment credential for the
+Blockfrost `/addresses/{addr_vkh|script}/transactions` and `/txs` routes,
+optionally within an inclusive `(slot, tx_index)` range. Unlike
+`CountTransactionsByPaymentCred` they do not bind `payment_script`: Blockfrost
+lists the same transactions for a hash whichever prefix names it. Both read
+only `idx_addr_tx_payment_position`. The page takes the distinct positions in
+index order and stops at its offset plus limit, then joins the transactions; a
+transaction with several rows (one per address form or input) has one
+position, so it is listed once:
+
+```sql
+SELECT <transaction columns>
+FROM (
+    SELECT DISTINCT slot, tx_index, transaction_id
+    FROM address_transaction
+    WHERE payment_key = $1 [AND (slot, tx_index) range]
+    ORDER BY slot, tx_index, transaction_id  -- or all DESC
+    LIMIT $2 OFFSET $3
+) AS p
+JOIN "transaction" t ON t.id = p.transaction_id
+JOIN applied_transaction a ON a.tx_id = t.id
+ORDER BY p.slot, p.tx_index, p.transaction_id;
+
+SELECT COUNT(DISTINCT transaction_id) FROM address_transaction
+WHERE payment_key = $1 [AND (slot, tx_index) range];
+```
+
+The count needs no `applied_transaction` check: rows are written with a
+transaction's application and removed with it, by slot on rollback and by
+transaction id on replay. `TestTransactionsByPaymentKeyReadThePaymentPositionIndex`
+pins the SQLite plans (covering index search, no temporary sort).
 
 ### `GetAddressesByCredential`
 

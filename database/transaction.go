@@ -1839,6 +1839,61 @@ func (d *Database) CountTransactionsByPaymentCred(
 	return count, nil
 }
 
+// CountTransactionsByPaymentKey returns the number of transactions touching
+// any address whose payment part is paymentKey, key or script, within the
+// inclusive (slot, block index) range [from, to]. A nil bound is open.
+func (d *Database) CountTransactionsByPaymentKey(
+	ctx context.Context,
+	paymentKey []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn *Txn,
+) (int, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("CountTransactionsByPaymentKey"); err != nil {
+		return 0, err
+	}
+	count, err := d.transactionStore().CountTransactionsByPaymentKey(
+		paymentKey, from, to, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("count txs by payment key %x: %w", paymentKey, err)
+	}
+	return count, nil
+}
+
+// GetTransactionsByPaymentKey returns one page of the transactions
+// CountTransactionsByPaymentKey counts, each once, in chain order (slot, then
+// block index) or its reverse.
+func (d *Database) GetTransactionsByPaymentKey(
+	ctx context.Context,
+	paymentKey []byte,
+	limit int,
+	offset int,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn *Txn,
+) ([]models.Transaction, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("GetTransactionsByPaymentKey"); err != nil {
+		return nil, err
+	}
+	txs, err := d.transactionStore().GetTransactionsByPaymentKey(
+		paymentKey, limit, offset, order, from, to, txn.Metadata(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("get txs by payment key %x: %w", paymentKey, err)
+	}
+	return txs, nil
+}
+
 // GetAddressesByCredential returns distinct address mappings for a stake credential.
 func (d *Database) GetAddressesByCredential(
 	ctx context.Context,
