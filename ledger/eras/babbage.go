@@ -595,6 +595,19 @@ func EvaluateTxBabbage(
 		}
 		switch s := tmpScript.(type) {
 		case lcommon.PlutusV1Script:
+			if err := plutusV1TranslationError(
+				tx,
+				resolvedInputs,
+				resolvedRefInputs,
+				s,
+			); err != nil {
+				failures.add(
+					redeemer.Tag,
+					redeemer.Index,
+					lcommon.ScriptContextConstructionError{Err: err},
+				)
+				continue
+			}
 			// Built at most once per transaction via txInfos, regardless of
 			// how many PlutusV1 redeemers share it.
 			txInfoV1, err := txInfos.v1Context()

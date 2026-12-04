@@ -51,7 +51,11 @@
 // purpose and index, and the v1alpha message names it. A redeemer that points
 // to no script purpose fails on its own, and a redeemer whose script context
 // cannot be built fails with that translation error and no execution units;
-// the other redeemers still evaluate and keep their units. When any redeemer
+// the other redeemers still evaluate and keep their units. That includes the
+// PlutusV1 and PlutusV2 rules SubmitTx applies to the whole transaction: a
+// PlutusV1 context cannot carry an inline datum on any input, reference input
+// or output, and neither language can carry a treasury donation, the current
+// treasury value, votes, proposals or Conway-only certificates. When any redeemer
 // fails the report carries no fee or total execution units. A failure no
 // redeemer caused, such as an unresolvable input, is one error with no
 // purpose.
