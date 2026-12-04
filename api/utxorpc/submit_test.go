@@ -1885,6 +1885,77 @@ func TestMatchesTxPattern_SignedMint(t *testing.T) {
 	}
 }
 
+// An AssetPattern field left empty matches any value, so a name-only pattern
+// matches that name under any policy and an empty pattern any native asset.
+func TestMatchesTxPattern_AssetPatternWithoutPolicyMatchesAnyPolicy(
+	t *testing.T,
+) {
+	t.Parallel()
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	u := txPatternTestUtxorpc(t)
+	policy := common.Blake2b224{7}
+	name := []byte("token")
+	held := common.NewMultiAsset(
+		map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeOutput{
+			policy: {cbor.NewByteString(name): big.NewInt(1)},
+		},
+	)
+	mint := common.NewMultiAsset(
+		map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeMint{
+			policy: {cbor.NewByteString(name): big.NewInt(1)},
+		},
+	)
+	holder := &txPatternTestOutput{addr: addrA, ma: &held}
+	tx := &txPatternTestTx{
+		outs: []common.TransactionOutput{holder},
+		mint: &mint,
+	}
+	// The consumed input resolves to the asset holder through the lookup, so
+	// consumes is checked against the spent output rather than tx outputs.
+	consuming := &txPatternTestTx{
+		consumed: []common.TransactionInput{
+			&txPatternTestInput{id: common.Blake2b256{0x01}, idx: 0},
+		},
+	}
+	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
+		return holder, nil
+	}
+	for _, tt := range []struct {
+		name    string
+		tx      gledger.Transaction
+		pattern func(*cardano.AssetPattern) *cardano.TxPattern
+	}{
+		{"mints_asset", tx, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{MintsAsset: ap}
+		}},
+		{"moves_asset", tx, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{MovesAsset: ap}
+		}},
+		{"produces", tx, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{Produces: &cardano.TxOutputPattern{Asset: ap}}
+		}},
+		{"consumes", consuming, func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{Consumes: &cardano.TxOutputPattern{Asset: ap}}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			check := func(want predOutcome, ap *cardano.AssetPattern, msg string) {
+				require.Equal(t, want, u.matchesTxPatternWithLookup(
+					tt.tx, tt.pattern(ap), lookup,
+				), msg)
+			}
+			check(predMatch, &cardano.AssetPattern{AssetName: name}, "name only")
+			check(predMatch, &cardano.AssetPattern{}, "empty pattern")
+			check(predNoMatch,
+				&cardano.AssetPattern{AssetName: []byte("other")}, "other name")
+			check(predNoMatch,
+				&cardano.AssetPattern{PolicyId: []byte{8}, AssetName: name},
+				"other policy")
+		})
+	}
+}
+
 func TestWaitForTxLimitsReferences(t *testing.T) {
 	t.Parallel()
 

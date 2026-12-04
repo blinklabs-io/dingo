@@ -66,7 +66,12 @@
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
 // are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
-// lone match becomes the query's address and asset fields. A predicate with
+// lone match becomes the query's address and asset fields, except that an
+// asset pattern without a policy id has no index to use and is evaluated on
+// each output the address fields select. In any AssetPattern an empty policy
+// id matches every policy and an empty asset name every name, so an empty
+// pattern matches any native asset; it never matches an output or transaction
+// that holds, moves or mints no native asset. A predicate with
 // not, all_of or any_of scans the outputs of the addresses it can match, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
 // whole predicate on each one with the TxPredicate rules below.
