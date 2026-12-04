@@ -98,6 +98,8 @@ func (s *Store) GetGovernanceVotesPage(
 	const from = ` FROM governance_vote_history h
 JOIN governance_vote v ON v.id = h.vote_id
 JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL
+LEFT JOIN "transaction" cast_tx ON cast_tx.hash = h.tx_hash
+LEFT JOIN applied_transaction cast_at ON cast_at.tx_id = cast_tx.id
 WHERE h.deleted = false`
 	where := ""
 	var args []any
@@ -180,7 +182,7 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
       AND (later.transition_slot > h.transition_slot
         OR (later.transition_slot = h.transition_slot AND later.id > h.id))
 ) THEN 1 ELSE 0 END`+from+where+
-			" ORDER BY h.transition_slot "+dir+", h.id "+dir,
+			governanceVoteCastOrder(dir),
 		args, limit, offset,
 	)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
@@ -223,6 +225,31 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
 		return nil, 0, err
 	}
 	return ret, total, nil
+}
+
+// governanceVoteCastOrder orders vote casts as db-sync lists its
+// voting_procedure rows: by block, by the transaction's position in its
+// block, then in the ledger's order of a transaction's voting procedures. The
+// ledger keys them by voter, ordered by voter kind (committee, DRep, stake
+// pool), then credential with a script hash before a key hash, then hash
+// bytes; each voter's procedures are keyed by governance action id. The
+// history row id cannot order a transaction's casts: they are written while
+// ranging over a Go map, so their ids follow no ledger order. A cast journaled
+// without its transaction (before v48) has no block position and sorts first
+// in its slot.
+func governanceVoteCastOrder(dir string) string {
+	rev := "DESC"
+	if dir == "DESC" {
+		rev = "ASC"
+	}
+	return " ORDER BY h.transition_slot " + dir +
+		", COALESCE(cast_at.block_index, 0) " + dir +
+		", v.voter_type " + dir +
+		", v.voter_credential_tag " + rev +
+		", v.voter_credential " + dir +
+		", p.tx_hash " + dir +
+		", p.action_index " + dir +
+		", h.id " + dir
 }
 
 const drepUpdatesQuery = `
