@@ -620,9 +620,9 @@ func (m *mockFeeTx) Type() int {
 
 // CurrentTreasuryValue reports no current-treasury-value present (nil),
 // since the embedded lcommon.Transaction is otherwise left nil and would
-// panic if this method were left to promotion -- needed by every TxInfo
-// build, which calls this regardless of which Plutus language a test
-// exercises.
+// panic if this method were left to promotion. The PlutusV3 TxInfo build
+// reads it, and so does the PlutusV1/V2 Conway-feature check, which runs for
+// every V1/V2 redeemer.
 func (m *mockFeeTx) CurrentTreasuryValue() *big.Int {
 	return nil
 }
