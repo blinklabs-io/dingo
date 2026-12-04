@@ -245,8 +245,10 @@ VALUES (?, 0, ?, ?, 0)`), stakingKey, 1000+i, 1000+i)
 		)
 		require.ErrorIs(t, err, models.ErrAccountAggregateLimit)
 		err = accountAssetRows(
-			ctx, db, 0, stakingKey, false, "asc", 2,
-			func([]byte, []byte, *big.Int, bool) error { return nil },
+			ctx, db, 0, stakingKey, false, 2,
+			func([]byte, []byte, *big.Int, utxoPosition, bool) error {
+				return nil
+			},
 		)
 		require.ErrorIs(t, err, models.ErrAccountAggregateLimit)
 		require.Equal(t, []int{3, 3}, db.rows)
@@ -272,7 +274,8 @@ VALUES (?, 0, ?, ?, 0)`), stakingKey, 1000+i, 1000+i)
 		for _, balance := range balances {
 			names = append(names, string(balance.Name))
 		}
-		require.Equal(t, []string{"o", "n", "m"}, names)
+		// Latest holding first; the two assets of one output in name order.
+		require.Equal(t, []string{"e", "o", "d"}, names)
 
 		totals, err := store.GetAccountAddressTotals(
 			0, stakingKey, limits, nil,
