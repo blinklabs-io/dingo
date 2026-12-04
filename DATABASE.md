@@ -10312,7 +10312,10 @@ row is built before the page is cut, so its registration epoch is one seek on
 over the same range walks the epoch table once per DRep. Amount
 ordering reads the maintained `reward_live_stake` aggregate and falls back to
 an indexed per-account UTxO sum only when that account has no current
-aggregate row. The adapter enriches only
+aggregate row. Pending reward credits are totalled once per credential
+from `idx_reward_account_output_pending_round` and joined, and the
+per-DRep and predefined-DRep power rows are joined by equality, so the
+ranking does no per-account or per-pair work. The adapter enriches only
 those rows.
 
 Full DRep listing (including deregistered rows) ordered by the
