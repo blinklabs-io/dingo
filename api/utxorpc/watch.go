@@ -215,7 +215,9 @@ func (u *Utxorpc) watchTxFilterFor(
 // oldest first, whose input source also resolves the outputs of every block
 // passed before. Rolling back the ledger removes the outputs of every undone
 // block, so an undone transaction spending an output of an earlier undone
-// block can resolve that input only from the range itself.
+// block can resolve that input only from the range itself. The source keeps
+// every block it is given, so it is only for the bounded rollback undo walk;
+// the forward stream uses watchTxFilterFor, one source per block.
 func (u *Utxorpc) watchTxRangeFilterFor(
 	ctx context.Context,
 	predTree *txPredicateNode,
@@ -464,7 +466,7 @@ func (s *watchServiceServer) WatchTx(
 
 	defer chainIter.Cancel()
 
-	filter := s.utxorpc.watchTxRangeFilterFor(ctx, predTree)
+	filter := s.utxorpc.watchTxFilterFor(ctx, predTree)
 	history := make([]watchTxHistoryEntry, 0, 256)
 	historyBytes := newWatchTxHistoryTracker(
 		s.utxorpc.watchHistory,
