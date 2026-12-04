@@ -141,7 +141,13 @@ func TestNodeAdapterGovernanceProposalsAndDetail(t *testing.T) {
 	address, err := lcommon.NewAddressFromBytes(rewardAccount(t, 0x31))
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"TreasuryWithdrawals"`)
-	assert.Contains(t, string(detail.Description), `"`+address.String()+`":5000`)
+	hash := address.StakeKeyHash()
+	assert.Contains(
+		t,
+		string(detail.Description),
+		`[{"credential":{"keyHash":"`+hash.String()+`"},"network":"Testnet"},5000]`,
+		"a withdrawal is the ledger's [reward account, amount] pair",
+	)
 	assert.Nil(t, detail.RatifiedEpoch)
 
 	_, err = fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})
@@ -219,7 +225,7 @@ func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
 	detail, err := fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x03), Index: 0})
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
-	assert.Contains(t, string(detail.Description), `"min_fee_a":44`)
+	assert.Contains(t, string(detail.Description), `"txFeePerByte":44`)
 
 	_, err = fx.adapter.GovernanceProposalParameters(ctx, GovActionRef{TxHash: fill32(0x01), Index: 0})
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "an info action has no parameters")
@@ -259,7 +265,7 @@ func TestNodeAdapterGovernanceProposalParametersDijkstraOnlyKeys(t *testing.T) {
 	detail, err := fx.adapter.GovernanceProposal(ctx, ref)
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
-	assert.Contains(t, string(detail.Description), `"min_fee_a":44`)
+	assert.Contains(t, string(detail.Description), `"txFeePerByte":44`)
 }
 
 func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
