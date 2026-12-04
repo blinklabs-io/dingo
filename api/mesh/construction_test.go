@@ -1297,6 +1297,29 @@ func TestConstructionSubmitRejected(t *testing.T) {
 	require.Contains(t, got.Details["error"], "fee too small")
 }
 
+// TestConstructionSubmitChecksSizeBeforeDecode submits bytes that are both
+// oversized and undecodable: the size refusal must win, since determining the
+// transaction type already runs the era decoders.
+func TestConstructionSubmitChecksSizeBeforeDecode(t *testing.T) {
+	t.Parallel()
+
+	deps := newTestDeps()
+	deps.mempool.sizeErr = shelley.MaxTxSizeUtxoError{
+		TxSize: 20000, MaxTxSize: 16384,
+	}
+	h := newTestHandler(t, deps)
+
+	rec := postJSON(
+		t, h, "/construction/submit", submitRequest("84ff"),
+	)
+
+	got := requireMeshError(
+		t, rec, ErrSubmitFailed, http.StatusInternalServerError,
+	)
+	require.Contains(t, got.Details["error"], "transaction size too large")
+	require.Empty(t, deps.mempool.submitted)
+}
+
 func TestConstructionSubmitInvalid(t *testing.T) {
 	t.Parallel()
 

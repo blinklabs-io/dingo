@@ -16,6 +16,7 @@ package safedecode
 
 import (
 	"errors"
+	"math"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 )
@@ -45,6 +46,9 @@ const (
 type scanner struct {
 	limit    int
 	maxDepth int
+	// structural skips the item a tag-24 wrapper holds, so the scan copies
+	// nothing. Only rational checks need to look inside the wrapper.
+	structural bool
 }
 
 var errScanMalformed = errors.New("malformed cbor")
@@ -83,6 +87,35 @@ func RejectOversizedRationals(data []byte, maxMagnitudeBytes int) error {
 		return err
 	}
 	return nil
+}
+
+// ArrayFirstItem returns the first element of the CBOR array data starts
+// with and the offset just past it, located by a structural scan that builds
+// nothing. ok is false when data does not start with a non-empty array the
+// scan can walk.
+func ArrayFirstItem(data []byte) (item []byte, end int, ok bool) {
+	if len(data) == 0 || data[0]>>5 != 4 {
+		return nil, 0, false
+	}
+	count, next, indefinite, err := readHead(data, 0, data[0]&0x1f)
+	// A break byte where the first element belongs ends an empty
+	// indefinite array, and is not an item in a definite one.
+	if err != nil || (!indefinite && count == 0) ||
+		next >= len(data) || data[next] == 0xff {
+		return nil, 0, false
+	}
+	// No rational is refused here: the limit only exists for
+	// RejectOversizedRationals.
+	s := scanner{
+		limit:      math.MaxInt,
+		maxDepth:   cbor.MaxNestedLevels,
+		structural: true,
+	}
+	end, err = s.item(data, next, 1)
+	if err != nil {
+		return nil, 0, false
+	}
+	return data[next:end], end, true
 }
 
 // item walks one data item starting at pos and returns the offset just
@@ -276,7 +309,7 @@ func (s scanner) encodedCbor(data []byte, pos int, depth int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if data[pos]>>5 != 2 {
+	if s.structural || data[pos]>>5 != 2 {
 		return end, nil
 	}
 	_, contentStart, indefinite, err := readHead(

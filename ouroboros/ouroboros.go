@@ -305,6 +305,11 @@ type Ouroboros struct {
 	// decoder runs. Nil derives them from ledgerState. Tests override it
 	// without a LedgerState.
 	decodeLimits func(txType uint) peerDecodeLimits
+	// declaredBodySize and byronBlockSizeLimit bound a fetched block before
+	// it is decoded. Nil reads them from ledgerState. Tests override them
+	// without a LedgerState.
+	declaredBodySize    func(hash []byte) (uint64, bool)
+	byronBlockSizeLimit func(boundary bool) (uint64, bool)
 	// chainsyncLocalTipBlock returns the local tip's block number and the
 	// security parameter k. Tests override it without a LedgerState.
 	chainsyncLocalTipBlock func() (tipBlock, k uint64)

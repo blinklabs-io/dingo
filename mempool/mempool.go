@@ -240,6 +240,13 @@ type TxSizeLimitProvider interface {
 	MaxTxSize(txType uint) (uint, bool)
 }
 
+// CurrentTxSizeLimitProvider optionally reports the current era's
+// transaction type and the MaxTxSize ledger validation applies to it, under
+// the same contract as TxSizeLimitProvider. LedgerState implements it.
+type CurrentTxSizeLimitProvider interface {
+	CurrentTxSizeLimit() (txType uint, maxSize uint, known bool)
+}
+
 type MempoolConfig struct {
 	PromRegistry    prometheus.Registerer
 	Validator       TxValidator
@@ -2738,6 +2745,32 @@ func (m *Mempool) rejectOversizedTx(txType uint, txBytes []byte) error {
 		return nil
 	}
 	maxSize, known := provider.MaxTxSize(txType)
+	return oversizedTxError(txType, maxSize, known, txBytes)
+}
+
+// CheckSubmittedTxSize refuses submitted transaction bytes whose ledger size
+// exceeds MaxTxSize, without decoding them, so an API can refuse an oversized
+// submission before its own decode. The bytes are measured as a transaction
+// of the current era: a submission from an earlier era is translated by
+// decoding the same bytes as the current era, so the ledger measures every
+// admissible submission that way.
+func (m *Mempool) CheckSubmittedTxSize(txBytes []byte) error {
+	provider, ok := m.validator.(CurrentTxSizeLimitProvider)
+	if !ok {
+		return nil
+	}
+	txType, maxSize, known := provider.CurrentTxSizeLimit()
+	return oversizedTxError(txType, maxSize, known, txBytes)
+}
+
+// oversizedTxError returns the ledger's MaxTxSize error when txBytes, measured
+// as a transaction of txType, exceed a known maxSize.
+func oversizedTxError(
+	txType uint,
+	maxSize uint,
+	known bool,
+	txBytes []byte,
+) error {
 	if !known {
 		return nil
 	}

@@ -74,6 +74,11 @@ func (s *submitServiceServer) SubmitTx(
 	resp := &submit.SubmitTxResponse{}
 
 	txRawBytes := txRaw.GetRaw()
+	if err := mempool.CheckSubmittedTxSize(
+		s.utxorpc.config.Mempool, txRawBytes,
+	); err != nil {
+		return nil, fmt.Errorf("failed to add tx to mempool: %w", err)
+	}
 	txType, err := safedecode.TransactionType(txRawBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed decoding tx: %w", err)

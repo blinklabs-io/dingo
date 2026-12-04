@@ -591,6 +591,35 @@ func TestTransactionSubmitInputResolutionFailureIsNotARejection(t *testing.T) {
 	assert.ErrorIs(t, err, mempool.ErrInputResolution)
 }
 
+// sizeCheckingSubmitter refuses every submission at the size check that runs
+// before the adapter's own decode.
+type sizeCheckingSubmitter struct {
+	stubSubmitter
+}
+
+func (s *sizeCheckingSubmitter) CheckSubmittedTxSize([]byte) error {
+	return shelley.MaxTxSizeUtxoError{TxSize: 20000, MaxTxSize: 16384}
+}
+
+// TestTransactionSubmitChecksSizeBeforeDecode submits bytes that are both
+// oversized and undecodable: the size refusal must win, since determining the
+// transaction type already runs the era decoders.
+func TestTransactionSubmitChecksSizeBeforeDecode(t *testing.T) {
+	t.Parallel()
+	submitter := &sizeCheckingSubmitter{}
+	adapter := &NodeAdapter{submitter: submitter}
+
+	_, err := adapter.TransactionSubmit(
+		context.Background(), []byte{0x84, 0xff},
+	)
+
+	var sizeErr shelley.MaxTxSizeUtxoError
+	require.ErrorAs(t, err, &sizeErr)
+	var rejected *TransactionRejectedError
+	require.ErrorAs(t, err, &rejected)
+	assert.Zero(t, submitter.calls)
+}
+
 // eraTaggedErr stands in for the mempool's validation error, which names the
 // era the transaction was validated in.
 type eraTaggedErr struct {
