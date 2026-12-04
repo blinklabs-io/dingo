@@ -50,8 +50,9 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	txn := a.db().Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, txn); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, txn,
+	); err != nil {
 		return nil, 0, err
 	}
 
@@ -165,8 +166,9 @@ func (a *NodeAdapter) AccountWithdrawals(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, nil); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, nil,
+	); err != nil {
 		return nil, 0, err
 	}
 
@@ -247,8 +249,9 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, nil); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, nil,
+	); err != nil {
 		return nil, 0, err
 	}
 
