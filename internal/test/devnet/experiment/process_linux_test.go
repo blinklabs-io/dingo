@@ -500,6 +500,62 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 	)
 }
 
+func TestReferenceTracerSocketRejectsAnotherProcessOwner(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	journal := NewJournal(io.Discard)
+	start := func(name string) (*Process, ProcessSpec) {
+		t.Helper()
+		spec := fixtureSpec(t)
+		spec.Name = name
+		ready := make(chan struct{}, 1)
+		process, err := StartProcess(
+			ctx,
+			spec,
+			t.TempDir(),
+			journal,
+			nil,
+			func(record JSONRecord) error {
+				var row struct {
+					Endpoint string `json:"endpoint"`
+				}
+				if err := json.Unmarshal(record.Raw, &row); err != nil {
+					return err
+				}
+				if row.Endpoint != "" {
+					ready <- struct{}{}
+				}
+				return nil
+			},
+		)
+		require.NoError(t, err)
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return process, spec
+	}
+	first, _ := start("reference-tracer")
+	second, secondSpec := start("other-process")
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(
+			context.WithoutCancel(t.Context()),
+			5*time.Second,
+		)
+		defer stopCancel()
+		require.NoError(t, errors.Join(
+			first.Stop(stopCtx),
+			second.Stop(stopCtx),
+		))
+	})
+	require.ErrorContains(t, first.VerifyEndpoint(
+		ctx,
+		filepath.Join(secondSpec.StateDirectory, "node.socket"),
+	), "peer credentials do not belong")
+}
+
 func TestProcessCaptureFailureInvalidatesAnOtherwiseCleanExit(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

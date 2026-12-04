@@ -178,15 +178,20 @@ declared watchdog. Artifact reduction also binds the prepared and ready prefix
 identities to the resolved roles and rejects any generic lifecycle declaration
 that the runner excludes. Samplers are joined before process shutdown, the
 final collector clock follows its resource sampler, and the sealed journal
-precedes artifact reduction. Tracer-backed profiles and
-reference node execution remain unsupported rather than being treated as this
-Dingo-only lifecycle. The inventory records the two `-notracer` profiles as
+precedes artifact reduction. Tracer-backed profiles and reference node
+execution remain unsupported rather than being treated as this Dingo-only
+lifecycle. The standalone tracer adapter does own the checksummed Workbench
+service configuration and executable, proves the exact `tracer.socket`
+listener, monitors it while a reference-node callback runs, stops it after that
+callback, and seals stdout, stderr and the rotating per-node log tree. It does
+not launch those reference nodes or claim a runnable profile. The inventory
+records the two `-notracer` profiles as
 missing-contract because their complete generic IO profile declarations remain
 unrepresented; their preparation, materialization, Dingo import, measurement
 and resource-evidence lifecycle are represented by the dedicated path. The
-tracer-backed profiles additionally remain missing-contract for their reference
-tracer and reference-node lifecycles. None of those inventory entries claims
-full profile execution.
+tracer-backed profiles additionally remain missing-contract for their
+reference-node, measurement and evidence lifecycles. None of those inventory
+entries claims full profile execution.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to

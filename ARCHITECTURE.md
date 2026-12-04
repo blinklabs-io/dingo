@@ -589,8 +589,12 @@ selected-chain follower that preserves original full-block CBOR, observed
 rollback history and the final canonical path. A resolved IO profile slot
 termination target expands that follower role to every eligible node and ends
 measurement only after every connected selected chain reaches the target. The
-resolved profile also binds every standalone tracer-service toggle without
-claiming that the benchmark owns or can launch that service. It also binds
+resolved profile also binds every standalone tracer-service toggle. The
+ChainSync adapter separately owns the checksummed Workbench tracer process,
+its exact Unix listener and monitoring configuration, and its sealed rotating
+log tree. That lifecycle starts before and stops after its reference-node
+callback, but does not itself provide reference-node execution. The profile
+binding alone still does not claim a complete runnable profile. It also binds
 every ordered standalone workload descriptor, including its
 normalized parameters, nullable pre-generator entrypoint, producer entrypoint
 and node/pool lifecycle toggles. These descriptors do not grant process or

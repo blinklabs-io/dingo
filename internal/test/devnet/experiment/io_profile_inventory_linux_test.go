@@ -300,7 +300,7 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			name: "chainsync tracer scenario", profile: "chainsync-early-byron",
 			family: "profilesChainsync", population: IOProfilePopulationDefined,
 			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "measurement and evidence, reference tracer, and reference-node lifecycles",
+			reason: "measurement and evidence and the reference-node lifecycle",
 		},
 		{
 			name: "chainsync Dingo-only scenario", profile: "chainsync-early-byron-notracer",

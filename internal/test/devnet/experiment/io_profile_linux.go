@@ -982,8 +982,9 @@ const (
 	// or evidence.
 	IOProfileChainSyncExecutionBlocker = "IO measurement and evidence lifecycle is not represented"
 	// IOProfileChainSyncTracerExecutionBlocker additionally names the reference
-	// tracer and reference-node lifecycles required by the other two profiles.
-	IOProfileChainSyncTracerExecutionBlocker = "IO measurement and evidence, reference tracer, and reference-node lifecycles are not represented"
+	// node lifecycle still required by the other two profiles. Their standalone
+	// tracer lifecycle is represented separately from profile execution.
+	IOProfileChainSyncTracerExecutionBlocker = "IO measurement and evidence and the reference-node lifecycle are not represented"
 )
 
 // IOProfileChainSyncRole retains one semantic role's cardano-node Workbench
