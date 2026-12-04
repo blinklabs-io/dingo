@@ -1879,6 +1879,63 @@ func TestMatchesTxPattern_SignedMint(t *testing.T) {
 	}
 }
 
+// An AssetPattern field left empty matches any value, so a name-only pattern
+// matches that name under any policy and an empty pattern any native asset.
+func TestMatchesTxPattern_AssetPatternWithoutPolicyMatchesAnyPolicy(
+	t *testing.T,
+) {
+	t.Parallel()
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	u := txPatternTestUtxorpc(t)
+	policy := common.Blake2b224{7}
+	name := []byte("token")
+	held := common.NewMultiAsset(
+		map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeOutput{
+			policy: {cbor.NewByteString(name): big.NewInt(1)},
+		},
+	)
+	mint := common.NewMultiAsset(
+		map[common.Blake2b224]map[cbor.ByteString]common.MultiAssetTypeMint{
+			policy: {cbor.NewByteString(name): big.NewInt(1)},
+		},
+	)
+	tx := &txPatternTestTx{
+		outs: []common.TransactionOutput{
+			&txPatternTestOutput{addr: addrA, ma: &held},
+		},
+		mint: &mint,
+	}
+	for _, tt := range []struct {
+		name    string
+		pattern func(*cardano.AssetPattern) *cardano.TxPattern
+	}{
+		{"mints_asset", func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{MintsAsset: ap}
+		}},
+		{"moves_asset", func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{MovesAsset: ap}
+		}},
+		{"produces", func(ap *cardano.AssetPattern) *cardano.TxPattern {
+			return &cardano.TxPattern{Produces: &cardano.TxOutputPattern{Asset: ap}}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, predMatch, u.matchesTxPattern(tx, tt.pattern(
+				&cardano.AssetPattern{AssetName: name},
+			)), "name only")
+			require.Equal(t, predMatch, u.matchesTxPattern(tx, tt.pattern(
+				&cardano.AssetPattern{},
+			)), "empty pattern")
+			require.Equal(t, predNoMatch, u.matchesTxPattern(tx, tt.pattern(
+				&cardano.AssetPattern{AssetName: []byte("other")},
+			)), "other name")
+			require.Equal(t, predNoMatch, u.matchesTxPattern(tx, tt.pattern(
+				&cardano.AssetPattern{PolicyId: []byte{8}, AssetName: name},
+			)), "other policy")
+		})
+	}
+}
 func TestWaitForTxLimitsReferences(t *testing.T) {
 	t.Parallel()
 

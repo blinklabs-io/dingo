@@ -245,3 +245,119 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 		})
 	}
 }
+
+// An asset pattern without a policy id matches its name under any policy. A
+// lone match with one has no index to use, so the search scans the outputs of
+// its address, or every live output, and pages across the rejected ones.
+func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
+	t.Parallel()
+	core := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
+		numBlocks:       20,
+		maxHistoryItems: 3,
+		tune: func(cfg *UtxorpcConfig) {
+			ledger, ok := cfg.LedgerState.(QueryLedger)
+			require.True(t, ok)
+			cfg.QueryDatabase = NewLedgerQueryDatabase(ledger)
+		},
+	})
+	cli := queryconnect.NewQueryServiceClient(
+		core.Client, core.Server.URL, connect.WithGRPC(),
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	addrA := predicateTestAddress(t, 0xA2)
+	addrB := predicateTestAddress(t, 0xB2)
+	txid := func(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+	key := func(b byte, idx uint32) string { return fmt.Sprintf("%x#%d", txid(b)[:1], idx) }
+	added := []ledger.UtxoOutput{
+		{Ref: models.UtxoId{Hash: txid(0x20), Idx: 0}, Cbor: predicateTestOutput(t, addrA)},
+		{Ref: models.UtxoId{Hash: txid(0x20), Idx: 1}, Cbor: predicateTestOutput(t, addrA, 0x60)},
+		{Ref: models.UtxoId{Hash: txid(0x21), Idx: 0}, Cbor: predicateTestOutput(t, addrB)},
+		{Ref: models.UtxoId{Hash: txid(0x21), Idx: 1}, Cbor: predicateTestOutput(t, addrB, 0x61)},
+	}
+	set := livesettest.OpenLedgerDB(t, core.DB)
+	require.NoError(t, set.ApplyUtxoChanges(nil, []ledger.UtxoEvent{{
+		Point: core.LS.Tip().Point, Added: added,
+	}}))
+	ours := map[string]bool{}
+	for _, a := range added {
+		ours[fmt.Sprintf("%x#%d", a.Ref.Hash[:1], a.Ref.Idx)] = true
+	}
+	addrABytes, err := addrA.Bytes()
+	require.NoError(t, err)
+
+	match := func(pat *utxorpcCardano.TxOutputPattern) *query.UtxoPredicate {
+		return &query.UtxoPredicate{Match: &query.AnyUtxoPattern{
+			UtxoPattern: &query.AnyUtxoPattern_Cardano{Cardano: pat},
+		}}
+	}
+	nameOnly := func(name string) *utxorpcCardano.TxOutputPattern {
+		return &utxorpcCardano.TxOutputPattern{
+			Asset: &utxorpcCardano.AssetPattern{AssetName: []byte(name)},
+		}
+	}
+	addrAPattern := &utxorpcCardano.AddressPattern{ExactAddress: addrABytes}
+	search := func(pred *query.UtxoPredicate) []string {
+		var got []string
+		token := ""
+		for pages := 0; ; pages++ {
+			require.Less(t, pages, 200, "paging did not end")
+			res, err := cli.SearchUtxos(ctx, connect.NewRequest(
+				&query.SearchUtxosRequest{
+					Predicate: pred, MaxItems: 1, StartToken: token,
+				},
+			))
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(res.Msg.GetItems()), 1)
+			for _, item := range res.Msg.GetItems() {
+				k := fmt.Sprintf(
+					"%x#%d",
+					item.GetTxoRef().GetHash()[:1],
+					item.GetTxoRef().GetIndex(),
+				)
+				if ours[k] {
+					got = append(got, k)
+				}
+			}
+			token = res.Msg.GetNextToken()
+			if token == "" {
+				return got
+			}
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		pred *query.UtxoPredicate
+		want []string
+	}{
+		"exact address and name": {
+			pred: match(&utxorpcCardano.TxOutputPattern{
+				Address: addrAPattern,
+				Asset:   nameOnly("token").GetAsset(),
+			}),
+			want: []string{key(0x20, 1)},
+		},
+		"name alone": {
+			pred: match(nameOnly("token")),
+			want: []string{key(0x20, 1), key(0x21, 1)},
+		},
+		"exact address and other name": {
+			pred: match(&utxorpcCardano.TxOutputPattern{
+				Address: addrAPattern,
+				Asset:   nameOnly("other").GetAsset(),
+			}),
+		},
+		"all of address and name": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				match(&utxorpcCardano.TxOutputPattern{Address: addrAPattern}),
+				match(nameOnly("token")),
+			}},
+			want: []string{key(0x20, 1)},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.want, search(tc.pred))
+		})
+	}
+}
