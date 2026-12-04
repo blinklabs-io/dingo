@@ -677,7 +677,11 @@ func (s *submitServiceServer) WatchMempool(
 				return
 			}
 			shouldSend := predicate == nil ||
-				s.utxorpc.matchTxPredicateNode(tx, predTree)
+				s.utxorpc.matchTxPredicateNode(
+					tx,
+					predTree,
+					s.utxorpc.newTxInputSource(ctx, nil),
+				)
 			if !shouldSend {
 				return
 			}
@@ -803,10 +807,6 @@ func (u *Utxorpc) matchConsumesWithLookup(
 	for _, in := range tx.Consumed() {
 		out, err := lookup(in)
 		if err != nil {
-			u.config.Logger.Error(
-				"failed to look up input for consumes predicate",
-				"error", err,
-			)
 			sawUnevaluable = true
 			continue
 		}
@@ -967,20 +967,110 @@ func assetPatternFieldMatches(want, got []byte) bool {
 	return len(want) == 0 || bytes.Equal(want, got)
 }
 
-func (u *Utxorpc) lookupSpentOutput(
+// txInputSource resolves the output each transaction input spends, whatever
+// its spent state. It looks in the transactions of the blocks added to it,
+// then the mempool, then the ledger: a parent produced earlier in the same
+// block, or one only the mempool holds, is not in the ledger yet, an input of
+// a replayed transaction is usually spent already, and a parent in a
+// rolled-back block is no longer in the ledger.
+type txInputSource struct {
+	u   *Utxorpc
+	ctx context.Context
+	// pending holds the added blocks whose outputs blockOutputs has not
+	// indexed yet; they are indexed on the next lookup. A source with blocks
+	// is used by one goroutine only.
+	pending      [][]gledger.Transaction
+	blockOutputs map[spentOutputRef]gledger.TransactionOutput
+}
+
+// newTxInputSource returns a source for transactions of block, or for
+// transactions outside any block when block is nil.
+func (u *Utxorpc) newTxInputSource(
+	ctx context.Context,
+	block []gledger.Transaction,
+) *txInputSource {
+	s := &txInputSource{u: u, ctx: ctx}
+	s.addBlock(block)
+	return s
+}
+
+// addBlock makes the outputs of block's transactions resolvable alongside
+// those of the blocks added before it.
+func (s *txInputSource) addBlock(block []gledger.Transaction) {
+	if len(block) > 0 {
+		s.pending = append(s.pending, block)
+	}
+}
+
+func (s *txInputSource) lookup(
 	in gledger.TransactionInput,
+) (gledger.TransactionOutput, error) {
+	ref := spentOutputRef{id: in.Id(), index: in.Index()}
+	if out, ok := s.blockOutput(ref); ok {
+		return out, nil
+	}
+	if mp := s.u.config.Mempool; mp != nil {
+		if out, ok := mp.PendingOutput(ref.id, ref.index); ok {
+			return out, nil
+		}
+	}
+	out, err := s.u.ledgerOutput(s.ctx, ref)
+	if err != nil {
+		// An unresolvable input makes its pattern unevaluable, which the
+		// predicate result already reflects. Replaying history can hit this
+		// for every transaction, so it is not worth more than a debug line.
+		s.u.config.Logger.Debug(
+			"transaction input not resolvable for predicate",
+			"input", fmt.Sprintf("%s#%d", ref.id.String(), ref.index),
+			"error", err,
+		)
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *txInputSource) blockOutput(
+	ref spentOutputRef,
+) (gledger.TransactionOutput, bool) {
+	for _, block := range s.pending {
+		if s.blockOutputs == nil {
+			s.blockOutputs = make(
+				map[spentOutputRef]gledger.TransactionOutput,
+			)
+		}
+		for _, tx := range block {
+			for _, utxo := range tx.Produced() {
+				if utxo.Id == nil || utxo.Output == nil {
+					continue
+				}
+				key := spentOutputRef{
+					id:    utxo.Id.Id(),
+					index: utxo.Id.Index(),
+				}
+				s.blockOutputs[key] = utxo.Output
+			}
+		}
+	}
+	clear(s.pending)
+	s.pending = s.pending[:0]
+	out, ok := s.blockOutputs[ref]
+	return out, ok
+}
+
+func (u *Utxorpc) ledgerOutput(
+	ctx context.Context,
+	ref spentOutputRef,
 ) (gledger.TransactionOutput, error) {
 	if u.config.LedgerState == nil {
 		return nil, errors.New("ledger state not available")
 	}
-	rec, err := u.config.LedgerState.UtxoByRef(
-		in.Id().Bytes(),
-		in.Index(),
+	rec, err := u.config.LedgerState.UtxoByRefIncludingSpent(
+		ctx,
+		ref.id.Bytes(),
+		ref.index,
 	)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"UtxoByRef(%x, %d): %w", in.Id().Bytes(), in.Index(), err,
-		)
+		return nil, err
 	}
 	out, err := rec.Decode()
 	if err != nil {
@@ -1018,10 +1108,6 @@ func (u *Utxorpc) collectOutputsForHasAddress(
 	for _, input := range inputs {
 		out, err := lookup(input)
 		if err != nil {
-			u.config.Logger.Error(
-				"failed to look up input for predicate",
-				"error", err,
-			)
 			sawUnevaluable = true
 			continue
 		}

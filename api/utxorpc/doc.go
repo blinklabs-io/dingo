@@ -81,6 +81,18 @@
 // produces, …). That path is stricter: evalTxPredicateOutcome returns
 // predNoMatch for a nil converted TxPredicate node.
 //
+// Input-side patterns (consumes, and the inputs has_address and moves_asset
+// read) resolve each input whether or not it has been spent: from outputs of
+// the same block (WatchTx), then outputs of mempool transactions, then the
+// ledger, which rebuilds a spent output from its producing transaction. So
+// WatchTx replay and chained transactions see their inputs. When WatchTx
+// rebuilds the Undo messages of a rollback from the rolled-back blocks, the
+// outputs of every earlier block in that range also resolve, because the
+// rolled-back ledger no longer holds them. An input none of
+// them resolves, such as one whose producing block body has expired, cannot
+// match: the pattern still matches through another input or output, and is
+// unevaluable only when nothing else matches it.
+//
 // # Authentication
 //
 // This server does not authenticate clients. Authentication, rate

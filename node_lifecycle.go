@@ -217,10 +217,10 @@ func (n *Node) quiesceComponentStops() []namedStop {
 			stop: n.dbLifecycleMgr.Stop,
 		})
 	}
-	if n.indexerPlannerStatsMgr != nil {
+	if mgr := n.indexerPlannerStatsMgr.Load(); mgr != nil {
 		stops = append(stops, namedStop{
 			name: "IndexerDB planner statistics manager",
-			stop: n.indexerPlannerStatsMgr.Stop,
+			stop: mgr.Stop,
 		})
 	}
 	return stops

@@ -157,20 +157,28 @@ statement on the batch's transaction that names `utxo_spend` or
 batch see them. A rollback to a savepoint or of the transaction restores the
 queue with the rest of the accumulator.
 
-On SQLite the queue also holds the outputs of every transaction the batch
-applies for the first time and whose identity row it inserted: such a
-transaction has no stored output, so none of its outputs can conflict. Each
-output takes its row id when the transaction is applied, continuing the
-`utxo` sequence (read once whenever nothing is queued) in the order the
-per-transaction inserts would take them, and its address, asset, pointer and
-reference-script rows name that id. The queued rows are written with
-multi-row inserts of 62 outputs, followed by their pointer and
-reference-script rows, at `FlushBatch`, before the queued spends are written,
-before a restamp, and before any statement on the batch's transaction that
-names `utxo`, a `utxo_` table or `asset_holding` (`barrierQueryer`). That
-barrier also keeps any other `utxo` insert -- a transaction applied again or
-whose identity row was stored, which inserts its outputs as before -- from
-taking a reserved id. PostgreSQL and MySQL insert outputs per transaction.
+The queue also holds the outputs of every transaction the batch applies for
+the first time and whose identity row it inserted: such a transaction has no
+stored output, so none of its outputs can conflict. Each output takes its row
+id when the transaction is applied, above every id the `utxo` sequence has
+handed out and in the order the per-transaction inserts would take them, and
+its address, asset, pointer and reference-script rows name that id
+(`reserveReplayOutputIDs`). SQLite continues its `AUTOINCREMENT` sequence and
+MySQL its InnoDB `AUTO_INCREMENT` counter, read (from `SHOW CREATE TABLE`,
+since `information_schema` reports a cached value) once whenever nothing is
+queued; an explicit id advances the counter for later inserts. These ids are
+safe because the IndexerDB writer is the only writer of `utxo` while a batch
+is open: it applies one batch at a time under its run lock, which rollback
+takes too. PostgreSQL draws the ids from the column's sequence in blocks of
+at least 1024 (`nextval` over `generate_series`), so they are unique whatever
+else inserts; the ids of a block left unassigned when nothing is queued are
+skipped. The queued rows are written with multi-row inserts, followed by
+their pointer and reference-script rows, at `FlushBatch`, before the queued
+spends are written, before a restamp, and before any statement on the
+batch's transaction that names `utxo`, a `utxo_` table or `asset_holding`
+(`barrierQueryer`). That barrier also keeps any other `utxo` insert -- a
+transaction applied again or whose identity row was stored, which inserts its
+outputs as before -- from taking an id below a queued one.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
@@ -195,7 +203,37 @@ it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
 in its row count, leaving a steadily growing table with stale statistics. The
 pass holds one write connection throughout, because `analysis_limit` is per
-connection. Only an API node's IndexerDB, which holds the API history, has a
+connection.
+
+The IndexerDB catches up from genesis behind a ledger already at its tip, so
+its tables grow by orders of magnitude with no epoch rollover to refresh their
+statistics. After each writer pass that moves the IndexerDB's tip, at most once
+a minute (`plannerstats.CatchUpRequestInterval`), the node requests a
+catch-up pass. It is gated on growth like an epoch pass, measured from the last
+pass of either kind, and it runs no full `ANALYZE`: a full pass holds the write
+connection, and on a catch-up IndexerDB of a few gigabytes each took minutes,
+long enough to stall the writer for most of the catch-up. For each
+table that grew past its statistics it multiplies the `sqlite_stat1` entry
+counts by the table's highest rowid over its largest recorded entry count, so
+a partial index keeps its share. It scales by the same factor the average
+rows per value of an index prefix that held between 2 and 16 distinct values
+when analyzed, such as `account.active`, since such a column keeps its few
+values as the table grows; it keeps every other average, including that of a
+prefix that held one value, which may be a column still all NULL. Left
+unscaled, `active = TRUE` keeps the selectivity it had on a small table, and
+`GetAccountsByCredential` scans the active accounts per chunk instead of
+seeking `idx_account_credential`. The pass then deletes the table's
+`sqlite_stat4` samples,
+which were counted at the old size, and reloads the statistics on the write
+connection and the read pool. SQLite records a zero count for an index or table
+that was empty when analyzed, and a zero stays zero under any scale, so each
+zero entry of a table that now holds rows is analyzed again on its own, bounded
+like a full pass. The rescale and each of those analyzes commit before the
+reload, so when a pass fails after any of them the reload stays due, and the
+next pass reloads even though it finds the counts already matching. Statistics taken when `transaction` held a few
+rows otherwise turn the writer's hash lookups (`GetTransactionIdentitiesByHash`,
+`GetUtxoSpendLookup`) into full scans of `transaction`. A catch-up pass does
+not reset the growth an epoch pass is gated on. Only an API node's IndexerDB, which holds the API history, has a
 manager: the node starts its listeners first and runs the startup pass on the
 manager worker, so planner maintenance does not delay API availability. Epoch
 passes follow because statistics recorded at startup can understate tables that block application then
@@ -471,7 +509,7 @@ offered an index over it.
 `dingo_database_sql_planner_stats_runs_total{trigger,result}`,
 `dingo_database_sql_planner_stats_duration_seconds{trigger}` and
 `dingo_database_sql_planner_stats_errors_total` report runs (`trigger` is
-`startup` or `epoch`; `result` is `changed`, `unchanged`, `skipped`
+`startup`, `epoch` or `catchup`; `result` is `changed`, `unchanged`, `skipped`
 or `error`). `plannerStatsRefreshEnabled` (environment
 `DINGO_PLANNER_STATS_REFRESH_ENABLED`, default true) disables the whole
 mechanism and exists only as an escape hatch.
@@ -566,7 +604,12 @@ aggregation and return a non-nil `*big.Int` from
 `SumTransactionOutputsInSlotRange`; repeated transfers can exceed both signed
 and unsigned 64-bit totals without exceeding the supply in any one output. The
 Blockfrost response preserves the total as a decimal string. Totals count a
-Leios closure transaction at its `leios_transaction_context` slot. Output
+Leios closure transaction at its `leios_transaction_context` slot. The slot
+range of epoch 0 also holds the genesis transactions, which
+`SetGenesisTransaction` records at slot 0 in the synthetic block keyed by the
+Byron genesis hash; db-sync keeps that block outside every epoch, so the
+Blockfrost adapter subtracts that block's `GetBlockTransactionTotals` count
+and output from epoch 0's. Output
 aggregation selects normal transactions by their slot index and closure
 transactions by their execution-slot index in disjoint branches before reading
 outputs by transaction ID; it does not scan retained transaction history for a
@@ -7086,31 +7129,25 @@ therefore prunes `pool_stake_snapshot` *through a retention guard*
    snapshots (~1.3M rows/epoch on mainnet). It never rises above the default
    window.
 
-The eviction and the floor read happen under one lock hold, so the boundary
-handed to `prune` is a coherent read of the deferred set — never a mix of pre-
-and post-eviction state. The lock is then **released before `prune` runs**, and
-this is a correctness requirement, not just an optimization: `prune` opens the
-single SQLite write connection (`SetMaxOpenConns(1)`) via `Transaction(ctx,
-true)`, and block apply holds that connection *before* taking
-`deferredHeaderValidationMu` (`ledgerProcessBlock` →
-`verifyDeferredBlockHeaderState` → `deferredHeaderValidationRequiredWithMode`, all inside
-its write txn). Holding the mutex across `prune` would invert the lock order —
-`mutex → write-conn` in the guard vs. `write-conn → mutex` on apply — and
-**deadlock the node on the single write connection**. The same applies to the
-evicted-marker cleanup (`deletePersistedDeferredMarkers`), which takes the lock
-only to test membership per key and releases it before each delete (a legacy
-`sync_state` row delete is a write-connection op). Because that membership test
-cannot be atomic with the delete, the delete is made conditional *after the
-fact*: `deleteDeferredMarkerUnlessReadmitted` re-tests membership once the
-delete returns and re-writes the marker (`SetDeferredHeaderMarker`, idempotent)
-for a key that was re-deferred in the window. Without that restore, a point
-re-admitted between the test and the delete keeps its in-memory entry but loses
-its durable marker, so after a restart `repopulateDeferredHeaderValidation`
-misses it and the apply-time stateful check is skipped for a header that is
-still outstanding. The earlier claim that this lock "does no I/O, so it cannot
-deadlock" was wrong: the hazard is never the mutex holder's own I/O, it is the
-*caller on the other path* holding the single write connection while it waits
-for this mutex.
+Eviction and the floor read share one lock acquisition, so `prune` receives a
+coherent view of the deferred set. Pruning runs after the lock is released.
+Block apply already holds the SQLite write connection when it takes
+`deferredHeaderValidationMu` in `deferredHeaderValidationRequiredWithMode`.
+Holding that lock during pruning would reverse their order and risk deadlock.
+
+Evicted-marker cleanup checks membership under the same lock and releases it
+before each blob-store delete. If a key returns to the set during a delete,
+`deleteDeferredMarkerUnlessReadmitted` restores the marker with its source
+value. This keeps the marker available for startup recovery.
+
+Each fetched copy that defers header validation owns a separate in-memory
+claim on the point's durable marker. Discarding a copy releases its claim.
+Accepting a copy transfers its claim to the point. Markers retained this way
+or recovered at startup remain pinned independently of new fetches.
+Cleanup deletes an unretained marker after its last claim is released and
+serializes the delete with the write required before a new deferred copy can
+enter the chain. Apply resolves the marker for the point and removes it
+after commit.
 
 **Acquired-point retention pin.** `pool_stake_snapshot` is also held for
 LocalStateQuery points that clients currently hold, since a pinned
@@ -7142,11 +7179,10 @@ not pinned by the pass in flight. This is safe because the retention floor is a
 below-`current-3` snapshot only if it is deeply lagged, and the next pass pins
 the lower floor and the header resolves then. The pin never prunes more than the
 default window, releases as headers resolve (the set shrinks) or are evicted,
-and with no guard set is byte-identical to the original behavior. Across a
-restart the in-memory set is rebuilt from the persisted markers
-(`repopulateDeferredHeaderValidation`, via `ListSyncStateKeysByPrefix`) before
-the first cleanup, so the pin covers headers still awaiting apply from before
-the restart.
+and with no guard set is byte-identical to the original behavior. At startup,
+`repopulateDeferredHeaderValidation` reads the blob-store markers with
+`ListDeferredHeaderMarkerValues` before the first cleanup, so the pin covers
+headers still awaiting apply from before the restart.
 
 The pin is what makes a deferred header *resolve* (its snapshot is retained
 until the cursor reaches it). The classification in `verifyBlockHeaderState` is
@@ -7499,19 +7535,31 @@ an older snapshot can prevent reset and leave the file larger. The periodic
 TRUNCATE checkpoint below remains the operation that can reduce an idle WAL to
 zero.
 
-Each connection in both pools also sets `threads=4`, which lets SQLite's sorter
-use up to four helper threads. Only large sorts, such as a `CREATE INDEX` over a
-backfilled table, are split across them; ordinary statements sort on the calling
-thread.
+Each connection in both pools also sets `threads=4`, which lets SQLite use up
+to four helper threads for large sorts during normal operation.
 
 The write connection (not the read pool) also sets `temp_store=MEMORY`
 (`sqliteWritePragmas`). Inside a write transaction, a multi-row
 `INSERT ... RETURNING` keeps a statement journal of the pages it modifies, and
 SQLite moves that journal to an anonymous temp file once it exceeds its
 64 KiB in-memory threshold; with `temp_store=MEMORY` it stays in RAM, bounded
-by the pages one statement touches. Sorter, materialised-subquery and
-index-build temporaries on that connection also stay in RAM. `synchronous` and
-`journal_mode` are unchanged.
+by the pages one statement touches. Sorter and materialised-subquery
+temporaries stay in memory on this connection too. A single writer keeps that
+memory to one connection.
+
+Pending schema migrations, deferred index builds, and retained index repairs
+use file-backed temporary storage on their pinned SQLite writer connection.
+They request a page cache of at most 16 MiB and temporarily disable memory
+mapping and sorter helpers. SQLite can then spill sorted runs to disk as the
+index grows. SQLite chooses its temp directory using `SQLITE_TMPDIR`, `TMPDIR`,
+and platform defaults. On memory-constrained deployments that directory needs
+disk-backed space for the sorter runs and any temporary statement journals.
+The cache setting bounds the requested SQLite page cache. The process still
+uses memory for other connections, and the OS can cache the temporary files.
+These bulk operations restore the connection settings before ordinary writes
+resume, including after cancellation. If a setting cannot be restored, the
+operation returns an error naming the restore and the writer connection is
+dropped from the pool. They leave `synchronous` and `journal_mode` unchanged.
 
 **Periodic forced WAL checkpoint (`checkpointWAL`,
 `database/plugin/metadata/sqlite/shared_sqlstore.go`).** Moving the checkpoint
@@ -7679,14 +7727,9 @@ back toward zero, while a persistently held reader snapshot can leave it at its
 current size until a later attempt succeeds.
 
 **Write/read connection-pool metrics.** A live goroutine-dump/`pprof`
-investigation found `writeDB` — capped at `SetMaxOpenConns(1)` because SQLite
-allows only one writer regardless of connection count — measurably contended:
-`persistDeferredHeaderValidation`'s per-block durability write competes with
-block-apply's own writes for that single connection, and there was no metric
-showing connection-pool wait time directly, only ad hoc pprof/goroutine-dump
-forensics. `sql.DBStats` — already surfaced by
-`Store.WritePoolStats`/`ReadPoolStats`, but previously read only from tests —
-already carries the missing signal, so `newSQLPoolMetrics`
+investigation found contention on `writeDB`, which uses
+`SetMaxOpenConns(1)` to match SQLite's single writer. Deferred-header
+marker writes now use the blob store. `newSQLPoolMetrics`
 (`database/plugin/metadata/sqlstore/metrics.go`, wired from `sqlstore.New`)
 registers it directly, for both pools:
 `dingo_database_sql_pool_wait_count_total` and
@@ -9105,7 +9148,8 @@ or input associations. It includes spent outputs and uses an invalid
 transaction's collateral return instead of its regular outputs when present.
 The recorded body fee retains the existing block API meaning. Decimal totals
 are accumulated in Go so neither SQL integer aggregation nor `uint64` limits
-can truncate them. Empty blocks return zeroes, and the caller's context and
+can truncate them. `TxCount` is the number of the block's applied
+transactions. Empty blocks return zeroes, and the caller's context and
 read transaction govern the query. Providers without the optional capability
 use the existing hydrated transaction read. No schema or retention changes.
 
@@ -9525,6 +9569,13 @@ with the same overflow-free engine-side aggregate as
 so no UTxO row is streamed to the caller. It runs on the caller's transaction
 context.
 
+`HasUtxoByCredential` reports whether any retained `utxo` row, live or spent,
+has the given `(credential_tag, staking_key)`. It reads one row through the
+leading columns of `idx_utxo_staking_amount` and resolves no output CBOR. The
+Blockfrost account endpoints use it to recognize a stake address that appears
+in an output but was never registered; matching the tag keeps a key credential
+apart from a script credential with the same hash.
+
 The SQLite aggregate reuses a private scratch integer for each group and uses
 64-bit parsing when a value fits; wider decimal values still use exact
 arbitrary-precision parsing. Step and inverse operations share those rules.
@@ -9663,7 +9714,7 @@ WHERE u.id IN (
 
 ```sql
 -- Total live quantity for a policy/name pair
-SELECT COALESCE(SUM(CAST(h.amount AS DECIMAL(20, 0))), 0) AS quantity
+SELECT SUM(CAST(h.amount AS NUMERIC)) AS quantity
 FROM asset_identity i
 JOIN asset_holding h ON h.asset_id = i.id
 WHERE i.policy_id = decode($1, 'hex')
@@ -9673,10 +9724,15 @@ WHERE i.policy_id = decode($1, 'hex')
 ```
 
 `GetAssetQuantityByPolicyAndName` runs this as one aggregate row, so the sum
-is computed by the database and no row per holding crosses the driver (SQLite
-uses `dingo_uint64_sum`, which refuses a total past 64 bits; other backends
-sum `DECIMAL(20, 0)` and the store rejects a total past 64 bits). The holdings
-are all read, with no holding cap. The scan runs under the caller's
+is computed by the database and no row per holding crosses the driver. The
+aggregate is the same arbitrary-precision one as
+`GetControlledAmountByCredential`: `NUMERIC` on PostgreSQL,
+`DECIMAL(65, 0)` on MySQL, and `dingo_bigint_sum` on SQLite. Each holding fits
+in 64 bits, but a total need not: an asset minted repeatedly at the int64 mint
+bound is held past 2^64 (Preview has such assets). The store returns the exact
+total as a `*big.Int`, never nil, a NULL sum (no live holding) reading as zero,
+and Blockfrost serves it as its decimal string. The holdings are all read, with
+no holding cap. The scan runs under the caller's
 transaction context and stops when that context ends.
 
 These reads, and the `GetAssetHolders` statements, test liveness against the
@@ -9699,7 +9755,7 @@ keeps SQLite searching `asset_identity` once per pair rather than scanning
 its unique index for the grouping order. Each pair binds two parameters, so a
 page wider than half the dialect's parameter limit is split into chunks. The
 result is aligned with the requested assets; an asset with no live holding
-totals zero, and the overflow rule above applies per asset.
+totals zero, and each total is exact as above.
 
 `GetAssetMintBurnInfo` (Blockfrost `/assets/{asset}` `initial_mint_tx_hash` and
 `mint_or_burn_count`) reads the mint/burn history rather than live holdings:
@@ -9739,6 +9795,12 @@ payloads and bootstrap identities that cannot be reconstructed from credential
 columns alone. API-mode startup backfills missing address rows before exposing
 the API; core-mode nodes do not maintain this API-only index. See the
 historical Mesh balance notes above for its separate bounded row scan.
+`GetAssetHolders` totals each address with the same arbitrary-precision
+aggregate as the asset quantity and orders the page by that total, then by
+address, in the requested direction. PostgreSQL and MySQL compare the numeric
+sums; SQLite's `dingo_bigint_sum` yields unpadded decimal text, so the page
+orders by `LENGTH(quantity)` and then `quantity`, which is numeric order for
+non-negative totals of any width.
 
 The asset listing endpoints read the mint/burn history rather than live
 holdings, through the `minted_asset` summary: one row per distinct
