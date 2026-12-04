@@ -3474,7 +3474,11 @@ func TestWriteConnectionKeepsTempStoreInMemory(t *testing.T) {
 		return v
 	}
 	require.Equal(t, tempStoreMemory, tempStore(writeDB),
-		"write connection must keep statement journals in memory")
+		"write connection must keep statement journals in memory after startup")
+	require.NoError(t, store.DropDeferredIndexesContext(t.Context()))
+	require.NoError(t, store.BuildDeferredIndexesContext(t.Context()))
+	require.Equal(t, tempStoreMemory, tempStore(writeDB),
+		"write connection must keep statement journals in memory after index rebuild")
 	require.NotEqual(t, tempStoreMemory, tempStore(readDB),
 		"read pool must not hold temporaries in memory")
 }

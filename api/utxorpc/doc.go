@@ -66,15 +66,45 @@
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
 // are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
-// lone match becomes the query's address and asset fields. A predicate with
-// not, all_of or any_of scans the outputs of the addresses it can match, or
+// lone match becomes the query's address and asset fields, except that an
+// asset pattern without a policy id has no index to use and is evaluated on
+// each output the address fields select. In any AssetPattern an empty policy
+// id matches every policy and an empty asset name every name, so an empty
+// pattern matches any native asset; it never matches an output or transaction
+// that holds, moves or mints no native asset. A predicate with
+// not, all_of or any_of reads the outputs of the addresses it can match, held
+// to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
-// whole predicate on each one with the TxPredicate rules below.
+// whole predicate on each one with the TxPredicate rules below. An all_of
+// child bounds the whole predicate. An any_of is bounded by address only when
+// every branch that can match is bounded by address, and by asset only when
+// every such branch is bounded by asset, so an any_of mixing an address-only
+// branch with an asset-only branch reads every live output. A not bounds
+// nothing, and an asset pattern bounds only when it names a policy.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,
 // produces, …). That path is stricter: evalTxPredicateOutcome returns
 // predNoMatch for a nil converted TxPredicate node.
+//
+// Input-side patterns (consumes, and the inputs has_address and moves_asset
+// read) resolve each input whether or not it has been spent: from outputs of
+// the same block (WatchTx), then outputs of mempool transactions, then the
+// ledger, which rebuilds a spent output from its producing transaction. So
+// WatchTx replay and chained transactions see their inputs. When WatchTx
+// rebuilds the Undo messages of a rollback from the rolled-back blocks, the
+// outputs of every earlier block in that range also resolve, because the
+// rolled-back ledger no longer holds them. An input none of
+// them resolves, such as one whose producing block body has expired, cannot
+// match: the pattern still matches through another input or output, and is
+// unevaluable only when nothing else matches it.
+//
+// has_address reads every output a transaction touches: its outputs and
+// collateral return, and the outputs its regular, reference and collateral
+// inputs resolve to. moves_asset and consumes read only what the transaction
+// spends, and moves_asset also what it creates: the regular inputs and outputs
+// of a valid transaction, the collateral inputs and collateral return of a
+// phase-2 invalid one. An asset held only by a reference input is not moved.
 //
 // # Authentication
 //

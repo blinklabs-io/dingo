@@ -226,11 +226,24 @@ WHERE epoch = 2 AND folded`,
 	// The maintenance read is scoped to the folded credentials and to the
 	// unfolded, spendable, unguarded credits, so an unrelated grouped read
 	// cannot stand in for it.
+	// SQLite drives it from the unfolded epochs, so it searches the
+	// credential index on (credential, epoch).
 	maintenanceRead := regexp.MustCompile(
-		`(?s)FROM reward_account_output\s+WHERE \(credential_tag = \? AND ` +
+		`(?s)FROM (unfolded_round CROSS JOIN reward_account_output\s+` +
+			`INDEXED BY idx_reward_account_output_credential_epoch|` +
+			`reward_account_output)\s+WHERE \(credential_tag = \? AND ` +
 			`staking_key IN \(\?(,\?)*\)\) AND spendable AND NOT guarded ` +
-			`AND NOT folded\s+GROUP BY credential_tag, staking_key, epoch`,
+			`AND NOT folded(\s+AND epoch( IN \(\?(,\?)*\)| = round_epoch))?\s+` +
+			`GROUP BY credential_tag, staking_key, epoch`,
 	)
+	pendingSeek := regexp.MustCompile(
+		`idx_reward_account_output_credential_epoch ` +
+			`\(credential_tag=\? AND staking_key=\? AND epoch=\?\)`,
+	)
+	// The pending-credit read first finds the epochs holding an unfolded
+	// credit, one seek of the pending-round index per epoch.
+	epochProbe := regexp.MustCompile(`^SELECT MIN\(epoch\) FROM reward_account_output`)
+	epochSeek := regexp.MustCompile(`idx_reward_account_output_pending_round .*epoch>\?`)
 	var idStatements, rowStatements, maintenanceStatements int
 	for _, statement := range claimSQL {
 		if !strings.Contains(statement, "reward_account_output") ||
@@ -245,8 +258,13 @@ WHERE epoch = 2 AND folded`,
 		// credits of each DRep-delegating credential it folds by their
 		// credential index. The checks above already require neither to scan
 		// the table.
+		if epochProbe.MatchString(strings.TrimSpace(statement)) {
+			require.Regexp(t, epochSeek, plan, "statement: %s", statement)
+			continue
+		}
 		if strings.Contains(statement, "GROUP BY") {
 			require.Regexp(t, maintenanceRead, statement)
+			require.Regexp(t, pendingSeek, plan, "statement: %s", statement)
 			maintenanceStatements++
 			continue
 		}

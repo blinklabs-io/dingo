@@ -17,6 +17,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"math/big"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -860,6 +861,11 @@ type UtxoStore interface {
 	// amounts controlled by the given stake credential.
 	GetControlledAmountByCredential(uint8, []byte, types.Txn) (uint64, error)
 
+	// HasUtxoByCredential reports whether any retained output, live or
+	// spent, carries the given stake credential tag and hash. It reads only
+	// metadata columns, never output CBOR.
+	HasUtxoByCredential(uint8, []byte, types.Txn) (bool, error)
+
 	// GetLiveUtxoLovelace returns the total lovelace of every live
 	// (unspent) UTxO.
 	GetLiveUtxoLovelace(types.Txn) (uint64, error)
@@ -1279,6 +1285,29 @@ type TransactionStore interface {
 		bool, // paymentScript
 		types.Txn,
 	) (int, error)
+
+	// CountTransactionsByPaymentKey returns the number of applied
+	// transactions whose address_transaction rows carry the payment hash,
+	// key or script, within an inclusive (slot, block index) range.
+	CountTransactionsByPaymentKey(
+		[]byte, // paymentKey
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) (int, error)
+
+	// GetTransactionsByPaymentKey returns one page of the transactions
+	// CountTransactionsByPaymentKey counts, each once, ordered by slot,
+	// block index and transaction id.
+	GetTransactionsByPaymentKey(
+		[]byte, // paymentKey
+		int, // limit
+		int, // offset
+		string, // order (asc|desc)
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) ([]models.Transaction, error)
 
 	// GetAddressesByCredential retrieves distinct address mappings for a stake credential.
 	GetAddressesByCredential(
@@ -2901,21 +2930,23 @@ type MetadataStore interface {
 	) (bool, error)
 
 	// GetAssetQuantityByPolicyAndName returns the sum of live quantities for
-	// the provided policy ID and asset name across all matching UTxOs.
+	// the provided policy ID and asset name across all matching UTxOs. The
+	// sum is exact and can exceed 64 bits; it is never nil.
 	GetAssetQuantityByPolicyAndName(
 		lcommon.Blake2b224,
 		[]byte, // assetName
 		types.Txn,
-	) (uint64, error)
+	) (*big.Int, error)
 
 	// GetAssetQuantitiesByPolicyAndName returns the sum of live quantities
 	// for each asset, aligned with the input; an asset with no live holding
-	// totals zero. It reads every asset with a bounded number of statements
-	// rather than one per asset.
+	// totals zero. Each sum is exact, can exceed 64 bits, and is never nil.
+	// It reads every asset with a bounded number of statements rather than
+	// one per asset.
 	GetAssetQuantitiesByPolicyAndName(
 		[]models.MintedAsset,
 		types.Txn,
-	) ([]uint64, error)
+	) ([]*big.Int, error)
 
 	// GetAssetMintBurnInfo returns the hash of the earliest transaction that
 	// minted the asset (its initial mint) and the total number of recorded

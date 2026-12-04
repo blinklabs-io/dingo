@@ -719,6 +719,107 @@ ORDER BY a.slot ` + direction + `, a.block_index ` + direction + `,
 	return s.queryTransactions(ctx, db, query, args)
 }
 
+// paymentKeyTransactionRows selects the address_transaction rows of a
+// payment hash within the inclusive (slot, tx_index) range. It does not filter
+// on payment_script: Blockfrost's payment-credential transaction listings
+// match the hash whether addr_vkh or script names it. Every predicate is a
+// column of idx_addr_tx_payment_position, so the rows are read from it alone.
+func paymentKeyTransactionRows(
+	paymentKey []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) (string, []any) {
+	query := `address_transaction WHERE payment_key = ?`
+	args := []any{paymentKey}
+	if from != nil {
+		query += " AND (slot, tx_index) >= (?, ?)"
+		args = append(args, from.Slot, from.TxIndex)
+	}
+	if to != nil {
+		query += " AND (slot, tx_index) <= (?, ?)"
+		args = append(args, to.Slot, to.TxIndex)
+	}
+	return query, args
+}
+
+// CountTransactionsByPaymentKey counts distinct transaction ids. A row's
+// transaction is always applied: rows are written with the application and
+// removed with it (by slot on rollback, by transaction id on replay).
+func (s *Store) CountTransactionsByPaymentKey(
+	paymentKey []byte,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn types.Txn,
+) (int, error) {
+	if len(paymentKey) == 0 {
+		return 0, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return 0, err
+	}
+	rows, args := paymentKeyTransactionRows(paymentKey, from, to)
+	var count int64
+	if err := db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(`SELECT COUNT(DISTINCT transaction_id) FROM `+rows),
+		args...,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count txs by payment key: %w", err)
+	}
+	return int(count), nil
+}
+
+// paymentKeyPageQuery pages the distinct (slot, tx_index, transaction_id) of
+// the rows in index order before joining the transactions, so a page reads
+// the index up to its offset plus limit and sorts nothing. A transaction with
+// several rows (one per address form or input) has the same position in each,
+// so DISTINCT over the ordered key lists it once.
+func paymentKeyPageQuery(rows string, direction string) string {
+	return `SELECT ` + sqliteTransactionColumns + `
+FROM (
+    SELECT DISTINCT slot, tx_index, transaction_id FROM ` + rows + `
+    ORDER BY slot ` + direction + `, tx_index ` + direction + `,
+             transaction_id ` + direction
+}
+
+func (s *Store) GetTransactionsByPaymentKey(
+	paymentKey []byte,
+	limit int,
+	offset int,
+	order string,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+	txn types.Txn,
+) ([]models.Transaction, error) {
+	if len(paymentKey) == 0 {
+		return []models.Transaction{}, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	direction := "DESC"
+	if strings.EqualFold(order, "asc") {
+		direction = "ASC"
+	}
+	rows, args := paymentKeyTransactionRows(paymentKey, from, to)
+	query, args := addLimitOffset(
+		paymentKeyPageQuery(rows, direction), args, limit, offset,
+	)
+	query += `
+) AS p
+JOIN "transaction" AS t ON t.id = p.transaction_id
+JOIN applied_transaction AS a ON a.tx_id = t.id
+ORDER BY p.slot ` + direction + `, p.tx_index ` + direction + `,
+         p.transaction_id ` + direction
+	ret, err := s.queryTransactions(ctx, db, query, args)
+	if err != nil {
+		return nil, fmt.Errorf("get txs by payment key: %w", err)
+	}
+	return ret, nil
+}
+
 // metadataLabelPageQuery drives from the label rows so the
 // (label, slot, transaction_id) index supplies slot order and the page stops
 // early. Ordering by the transaction's own slot instead would sort every

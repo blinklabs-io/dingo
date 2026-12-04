@@ -16,9 +16,12 @@ package blockfrost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/blinklabs-io/dingo/database"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -56,6 +59,32 @@ func (a *NodeAdapter) PoolsList(ctx context.Context,
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	page, total, err := a.activePoolKeyHashPage(ctx, db, txn, params)
+	if err != nil {
+		return nil, 0, err
+	}
+	ret := make([]string, 0, len(page))
+	for _, pkh := range page {
+		poolKeyHash, err := lcommon.NewBlake2b224Checked(pkh)
+		if err != nil {
+			return nil, 0, fmt.Errorf("active pool key hash: %w", err)
+		}
+		ret = append(ret, lcommon.PoolId(poolKeyHash).String())
+	}
+	return ret, total, nil
+}
+
+// activePoolKeyHashPage returns one page of the active pool key hashes in
+// pool_list order, read from txn, and the number of active pools. Both
+// /pools and /pools/extended page through this one list: Blockfrost serves
+// the two in the same order, so a page of one names the same pools as the
+// same page of the other.
+func (a *NodeAdapter) activePoolKeyHashPage(
+	ctx context.Context,
+	db *database.Database,
+	txn *database.Txn,
+	params PaginationParams,
+) ([][]byte, int, error) {
 	// The cache key is the tip stored in the same read snapshot the list is
 	// computed from, so a list is filed under the state it was read at. The
 	// in-memory ledger tip cannot serve as the key: a block applied and then
@@ -73,6 +102,10 @@ func (a *NodeAdapter) PoolsList(ctx context.Context,
 			return db.GetActivePoolKeyHashesOrdered(ctx, txn)
 		},
 	)
+	if errors.Is(err, dbtypes.ErrNoEpochData) {
+		// A node with no epoch yet has no active pools.
+		return [][]byte{}, 0, nil
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get active pool key hashes ordered: %w",
@@ -84,20 +117,10 @@ func (a *NodeAdapter) PoolsList(ctx context.Context,
 		slices.Reverse(poolKeyHashes)
 	}
 	total := len(poolKeyHashes)
-
-	start := (params.Page - 1) * params.Count
-	if start >= total {
-		return []string{}, total, nil
+	start, ok := paginationOffset(params)
+	if !ok || start >= total {
+		return [][]byte{}, total, nil
 	}
 	end := min(start+params.Count, total)
-
-	ret := make([]string, 0, end-start)
-	for _, pkh := range poolKeyHashes[start:end] {
-		poolKeyHash, err := lcommon.NewBlake2b224Checked(pkh)
-		if err != nil {
-			return nil, 0, fmt.Errorf("active pool key hash: %w", err)
-		}
-		ret = append(ret, lcommon.PoolId(poolKeyHash).String())
-	}
-	return ret, total, nil
+	return poolKeyHashes[start:end], total, nil
 }

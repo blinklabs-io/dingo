@@ -96,6 +96,7 @@ const (
 	backfillCheckpointIdentitySchemaRelease             = "backfill-checkpoint-identity"
 	utxoStakingPartialIndexSchemaRelease                = "utxo-staking-partial-indexes"
 	rewardOutputCredentialPendingIndexSchemaRelease     = "reward-account-output-credential-pending-index"
+	boundaryReadPartialIndexesSchemaRelease             = "boundary-read-partial-indexes"
 	poolSnapshotVrfKeySchemaRelease                     = "pool-snapshot-vrf-key"
 	blockNonceSlotIndexSchemaRelease                    = "block-nonce-slot-leading-index"
 	rewardOutputIndexReshapeSchemaRelease               = "reward-account-output-index-reshape"
@@ -572,6 +573,12 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		// never covers its column, so the pending-credit covering index would
 		// cost every reward output write there and save no table fetch.
 		if version.Name == rewardOutputCredentialPendingIndexSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
+		// MySQL has no partial indexes, so its open-span read stays on the
+		// credential index.
+		if version.Name == boundaryReadPartialIndexesSchemaRelease &&
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}
@@ -2384,6 +2391,7 @@ func translateSchemaSQLInSchema(
 				"idx_applied_transaction_block_hash":  "applied_transaction",
 				"idx_utxo_address_address":            "utxo_address",
 				"idx_asset_holding_asset_id":          "asset_holding",
+				"idx_addr_tx_payment":                 "address_transaction",
 			} {
 				value = strings.ReplaceAll(
 					value,

@@ -912,7 +912,9 @@ func TestTryRecoverFromTxValidationErrorRejectsReplayBelowMithrilBoundary(
 	ls.shadowBlockReceivedHashes = map[string]struct{}{"stale": {}}
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 	ls.chainsyncBlockfetchTimeoutTimer = timer
-	ls.pendingBlockfetchEvents = []BlockfetchEvent{{Point: boundaryTip.Point}}
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(
+		BlockfetchEvent{Point: boundaryTip.Point},
+	)
 	ls.firstBlockReceived = true
 
 	producerTxHash := testHashBytes("mithril-recovery-producer-tx")

@@ -562,8 +562,7 @@ func (b *Blockfrost) handleAsset(
 	writeJSON(w, http.StatusOK, AssetResponse{
 		Asset:                   asset.Asset,
 		PolicyID:                asset.PolicyID,
-		AssetName:               asset.AssetName,
-		AssetNameASCII:          asset.AssetNameASCII,
+		AssetName:               optionalResponseString(asset.AssetName),
 		Fingerprint:             asset.Fingerprint,
 		Quantity:                asset.Quantity,
 		InitialMintTxHash:       asset.InitialMintTxHash,
@@ -2159,12 +2158,14 @@ func convertAddressAmounts(
 func transactionPoolMetadataResponse(
 	metadata *TransactionPoolMetadataInfo,
 ) *TransactionPoolMetadataResponse {
+	// Blockfrost left-joins the anchor, so a certificate without one still
+	// carries the metadata object, with every field null, never null itself.
 	if metadata == nil {
-		return nil
+		return &TransactionPoolMetadataResponse{}
 	}
 	return &TransactionPoolMetadataResponse{
-		Hash:        metadata.Hash,
-		URL:         metadata.URL,
+		Hash:        &metadata.Hash,
+		URL:         &metadata.URL,
 		Ticker:      metadata.Ticker,
 		Name:        metadata.Name,
 		Description: metadata.Description,
@@ -2195,19 +2196,6 @@ func optionalResponseString(v string) *string {
 	return &v
 }
 
-func assetNameASCII(
-	assetName []byte,
-) string {
-	ret := make([]byte, 0, len(assetName))
-	for _, b := range assetName {
-		if b < 32 || b > 126 {
-			return ""
-		}
-		ret = append(ret, b)
-	}
-	return string(ret)
-}
-
 func blockResponse(info BlockInfo) BlockResponse {
 	// Blockfrost sums output and fees over the block's transactions, and a
 	// sum over none is null rather than zero.
@@ -2216,17 +2204,26 @@ func blockResponse(info BlockInfo) BlockResponse {
 		output = &info.Output
 		fees = &info.Fees
 	}
+	var slot, epoch, epochSlot, height *uint64
+	if !info.IsGenesis {
+		slot, epoch, epochSlot, height = &info.Slot, &info.Epoch,
+			&info.EpochSlot, &info.Height
+	}
+	var previousBlock *string
+	if info.PreviousBlock != "" {
+		previousBlock = &info.PreviousBlock
+	}
 	return BlockResponse{
 		Hash:          info.Hash,
-		Slot:          info.Slot,
-		Epoch:         info.Epoch,
-		EpochSlot:     info.EpochSlot,
-		Height:        info.Height,
+		Slot:          slot,
+		Epoch:         epoch,
+		EpochSlot:     epochSlot,
+		Height:        height,
 		Time:          info.Time,
 		Size:          info.Size,
 		TxCount:       info.TxCount,
 		SlotLeader:    info.SlotLeader,
-		PreviousBlock: info.PreviousBlock,
+		PreviousBlock: previousBlock,
 		Confirmations: info.Confirmations,
 		Output:        output,
 		Fees:          fees,

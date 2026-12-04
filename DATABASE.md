@@ -157,20 +157,28 @@ statement on the batch's transaction that names `utxo_spend` or
 batch see them. A rollback to a savepoint or of the transaction restores the
 queue with the rest of the accumulator.
 
-On SQLite the queue also holds the outputs of every transaction the batch
-applies for the first time and whose identity row it inserted: such a
-transaction has no stored output, so none of its outputs can conflict. Each
-output takes its row id when the transaction is applied, continuing the
-`utxo` sequence (read once whenever nothing is queued) in the order the
-per-transaction inserts would take them, and its address, asset, pointer and
-reference-script rows name that id. The queued rows are written with
-multi-row inserts of 62 outputs, followed by their pointer and
-reference-script rows, at `FlushBatch`, before the queued spends are written,
-before a restamp, and before any statement on the batch's transaction that
-names `utxo`, a `utxo_` table or `asset_holding` (`barrierQueryer`). That
-barrier also keeps any other `utxo` insert -- a transaction applied again or
-whose identity row was stored, which inserts its outputs as before -- from
-taking a reserved id. PostgreSQL and MySQL insert outputs per transaction.
+The queue also holds the outputs of every transaction the batch applies for
+the first time and whose identity row it inserted: such a transaction has no
+stored output, so none of its outputs can conflict. Each output takes its row
+id when the transaction is applied, above every id the `utxo` sequence has
+handed out and in the order the per-transaction inserts would take them, and
+its address, asset, pointer and reference-script rows name that id
+(`reserveReplayOutputIDs`). SQLite continues its `AUTOINCREMENT` sequence and
+MySQL its InnoDB `AUTO_INCREMENT` counter, read (from `SHOW CREATE TABLE`,
+since `information_schema` reports a cached value) once whenever nothing is
+queued; an explicit id advances the counter for later inserts. These ids are
+safe because the IndexerDB writer is the only writer of `utxo` while a batch
+is open: it applies one batch at a time under its run lock, which rollback
+takes too. PostgreSQL draws the ids from the column's sequence in blocks of
+at least 1024 (`nextval` over `generate_series`), so they are unique whatever
+else inserts; the ids of a block left unassigned when nothing is queued are
+skipped. The queued rows are written with multi-row inserts, followed by
+their pointer and reference-script rows, at `FlushBatch`, before the queued
+spends are written, before a restamp, and before any statement on the
+batch's transaction that names `utxo`, a `utxo_` table or `asset_holding`
+(`barrierQueryer`). That barrier also keeps any other `utxo` insert -- a
+transaction applied again or whose identity row was stored, which inserts its
+outputs as before -- from taking an id below a queued one.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
@@ -195,7 +203,37 @@ it runs. `PRAGMA
 optimize` is not used because it re-analyzes a table only after a large change
 in its row count, leaving a steadily growing table with stale statistics. The
 pass holds one write connection throughout, because `analysis_limit` is per
-connection. Only an API node's IndexerDB, which holds the API history, has a
+connection.
+
+The IndexerDB catches up from genesis behind a ledger already at its tip, so
+its tables grow by orders of magnitude with no epoch rollover to refresh their
+statistics. After each writer pass that moves the IndexerDB's tip, at most once
+a minute (`plannerstats.CatchUpRequestInterval`), the node requests a
+catch-up pass. It is gated on growth like an epoch pass, measured from the last
+pass of either kind, and it runs no full `ANALYZE`: a full pass holds the write
+connection, and on a catch-up IndexerDB of a few gigabytes each took minutes,
+long enough to stall the writer for most of the catch-up. For each
+table that grew past its statistics it multiplies the `sqlite_stat1` entry
+counts by the table's highest rowid over its largest recorded entry count, so
+a partial index keeps its share. It scales by the same factor the average
+rows per value of an index prefix that held between 2 and 16 distinct values
+when analyzed, such as `account.active`, since such a column keeps its few
+values as the table grows; it keeps every other average, including that of a
+prefix that held one value, which may be a column still all NULL. Left
+unscaled, `active = TRUE` keeps the selectivity it had on a small table, and
+`GetAccountsByCredential` scans the active accounts per chunk instead of
+seeking `idx_account_credential`. The pass then deletes the table's
+`sqlite_stat4` samples,
+which were counted at the old size, and reloads the statistics on the write
+connection and the read pool. SQLite records a zero count for an index or table
+that was empty when analyzed, and a zero stays zero under any scale, so each
+zero entry of a table that now holds rows is analyzed again on its own, bounded
+like a full pass. The rescale and each of those analyzes commit before the
+reload, so when a pass fails after any of them the reload stays due, and the
+next pass reloads even though it finds the counts already matching. Statistics taken when `transaction` held a few
+rows otherwise turn the writer's hash lookups (`GetTransactionIdentitiesByHash`,
+`GetUtxoSpendLookup`) into full scans of `transaction`. A catch-up pass does
+not reset the growth an epoch pass is gated on. Only an API node's IndexerDB, which holds the API history, has a
 manager: the node starts its listeners first and runs the startup pass on the
 manager worker, so planner maintenance does not delay API availability. Epoch
 passes follow because statistics recorded at startup can understate tables that block application then
@@ -471,7 +509,7 @@ offered an index over it.
 `dingo_database_sql_planner_stats_runs_total{trigger,result}`,
 `dingo_database_sql_planner_stats_duration_seconds{trigger}` and
 `dingo_database_sql_planner_stats_errors_total` report runs (`trigger` is
-`startup` or `epoch`; `result` is `changed`, `unchanged`, `skipped`
+`startup`, `epoch` or `catchup`; `result` is `changed`, `unchanged`, `skipped`
 or `error`). `plannerStatsRefreshEnabled` (environment
 `DINGO_PLANNER_STATS_REFRESH_ENABLED`, default true) disables the whole
 mechanism and exists only as an escape hatch.
@@ -566,7 +604,12 @@ aggregation and return a non-nil `*big.Int` from
 `SumTransactionOutputsInSlotRange`; repeated transfers can exceed both signed
 and unsigned 64-bit totals without exceeding the supply in any one output. The
 Blockfrost response preserves the total as a decimal string. Totals count a
-Leios closure transaction at its `leios_transaction_context` slot. Output
+Leios closure transaction at its `leios_transaction_context` slot. The slot
+range of epoch 0 also holds the genesis transactions, which
+`SetGenesisTransaction` records at slot 0 in the synthetic block keyed by the
+Byron genesis hash; db-sync keeps that block outside every epoch, so the
+Blockfrost adapter subtracts that block's `GetBlockTransactionTotals` count
+and output from epoch 0's. Output
 aggregation selects normal transactions by their slot index and closure
 transactions by their execution-slot index in disjoint branches before reading
 outputs by transaction ID; it does not scan retained transaction history for a
@@ -2839,32 +2882,30 @@ disaster-recovery truncate — or, for Ouroboros Genesis chain selection, an
 ordinary rollback deeper than the Praos security parameter, since Genesis has no
 k-bound — can land on a slot whose own row was already pruned by that routine
 retention. For a non-Byron target with an empty lookup, `TruncateAfterSlot` now
-consults `hasBlockNonceCheckpointAtOrBeforeSlot`: if a checkpoint row
-(`is_checkpoint`, retained forever regardless of the 3-epoch window) survives at
-or before the target's slot, the truncate proceeds with a nil nonce instead of
+consults `hasBlockNonceCheckpointAtOrBeforeSlot`: if a valid checkpoint row
+(`is_checkpoint` with a 32-byte nonce, retained forever regardless of the
+3-epoch window) survives at or before the target's slot, the truncate proceeds with a nil nonce instead of
 being rejected, deferring reconstruction to the ledger layer — this package
 deliberately has no era/VRF knowledge to fold a nonce itself.
-`ledger.LedgerState.healTruncateGapBlockNonces`
-(`ledger/heal_truncate_gap_nonce.go`) performs that reconstruction: it runs at
-every `LedgerState` startup (after `healMithrilGapBlockNonces`, mirroring its
-fold-forward technique and sharing its per-block VRF fold, `foldBlockEtaV`) and
-again after `ledger.LedgerState.rollback` in-process, folding the evolving nonce
-forward from the nearest surviving checkpoint through the still-present block
-CBOR up to the tip — `lifecycle.DeleteBlocksAfter` only removes blocks strictly
-*after* its target, so that history is guaranteed present even though the
-computed `block_nonce` cache for it was pruned.
-`hasBlockNonceCheckpointAtOrBeforeSlot` is deliberately coarse — it verifies a
-checkpoint row exists, not that it sits on the primary chain, since `database`
-has no chain-topology knowledge to check that itself — so
-`healTruncateGapBlockNonces` performs the authoritative check with full
-primary-chain awareness and hard-fails startup (rather than silently leaving the
-tip nonce empty) if the checkpoint the database layer found turns out to belong
-to a since-abandoned fork, or if no checkpoint exists at or before the target at
-all. The latter should be unreachable for a normal chain (every epoch writes
-one, and `healMithrilGapBlockNonces` guarantees one at the Mithril trust
-boundary), so in practice it is a fallback for a chain whose `block_nonce`
-history itself is missing, corrupted, or fork-only. Byron-era targets are exempt
-from the whole check since PBFT blocks have no Praos nonce at all.
+The ledger uses `reconstructTruncateGapBlockNonces` to fold the evolving nonce
+from the nearest surviving checkpoint through the retained block CBOR up to the
+target. It shares the per-block VRF fold (`foldBlockEtaV`) with the Mithril repair.
+Startup runs this reconstruction after the Mithril repair. In-process rollback
+runs it after the rollback transaction commits and before publishing the
+restored tip and its nonce together. `lifecycle.DeleteBlocksAfter` only removes
+blocks strictly after its target, so the block bodies remain available to the
+fold.
+`hasBlockNonceCheckpointAtOrBeforeSlot` checks only that a checkpoint row with
+a 32-byte nonce exists; rows with any other nonce length are ignored, here and
+by the ledger. With a chain attached, the ledger takes the newest such
+checkpoint that is on the primary chain, skipping checkpoints of abandoned
+forks. A missing canonical checkpoint fails startup or triggers a fatal
+rollback error before the restored tip is published. Without an attached chain
+(offline tooling) there is no membership check: reconstruction folds from the
+newest valid checkpoint at or before the target, so it is only as safe as the
+database's own checkpoint rows. Every epoch writes a checkpoint, and the Mithril
+repair guarantees one at the trust boundary. Byron-era targets are exempt
+because PBFT blocks have no Praos nonce.
 
 `lifecycle.Truncate` additionally removes blob-store blocks above the target via
 `lifecycle.DeleteBlocksAfter`, which batches deletes across many blob
@@ -5863,7 +5904,7 @@ the stored blocks as they age past the window, as it does on any node.
 | `asset_holding` | `utxo_id`, `asset_id`, `amount` | PK `(utxo_id, asset_id)`, `WITHOUT ROWID` on SQLite; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `asset_id -> asset_identity.id`; index `idx_asset_holding_asset_id` (`asset_id`) | Quantity of one asset held by one output. `amount` is decimal text, nullable, copied verbatim from the legacy column. The primary key serves the cascade from `utxo` and keeps one output's holdings together; rows are written in ascending `utxo_id` order, so inserts append. Spending an output keeps its holdings, which back spent-output history; a holding is live while its output has no `utxo_spend` row, which a live read tests by the holding's `utxo_id` without reading `utxo`. `idx_asset_holding_asset_id` serves live holders, quantities and UTxO lookups by asset and full-history reads; it is a critical deferred index. Maintained in API storage mode only: core mode reads output values from the stored CBOR, so block apply, ledger-state import and `CreateUtxo` write no rows there. |
 | `asset_mint_burn` | `id`, `tx_hash`, `policy_id`, `name`, `fingerprint`, `slot`, `quantity`, `tx_index` | PK `id`; unique `(tx_hash, policy_id, name)` (`idx_asset_mint_burn_unique`); composite `(policy_id, name, slot)` (`idx_asset_mint_burn_lookup`); indexes `fingerprint`, `slot` | API-mode-only mint/burn history: one row per `(transaction, asset)` for every tx that mints or burns the asset. Populated from `tx.AssetMint()` during indexing; `quantity` is a signed decimal string (negative for burns). Unlike `asset_holding` (holdings of retained outputs), this preserves full history so Blockfrost `/assets/{asset}` can derive `initial_mint_tx_hash` (earliest event by `(slot, tx_index, id)`) and `mint_or_burn_count` (row count). The unique key makes re-applying a transaction after a rollback idempotent. The lookup and slot indexes are deferred during bulk import and restored before API or rollback traffic; the fingerprint index is rebuilt by background maintenance. Rows with `slot > rollback_slot` are deleted alongside `transaction` on rollback. |
 | `minted_asset` | `policy_id`, `name`, `first_slot`, `first_tx_index` | PK `(policy_id, name)` (`WITHOUT ROWID` on SQLite); indexes `idx_minted_asset_first` (`first_slot`, `first_tx_index`, `policy_id`, `name`) and `idx_minted_asset_policy_first` (`policy_id`, `first_slot`, `first_tx_index`, `name`) | API-mode summary of `asset_mint_burn`: one row per distinct minted asset with the position of its first event, read by the Blockfrost asset listings and their counts. All four columns are `NOT NULL`; the empty asset name is a zero-length value. Maintained by the row writer alongside `asset_mint_burn` and by rollback (`first_slot > rollback_slot` rows are deleted); backfilled by the `minted-asset-summary` migration. |
-| `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `payment_key`, `transaction_id`, `slot`; composite `(credential_tag, staking_key, slot, tx_index, payment_key)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. A transaction's rows are the addresses of its outputs (or, when phase-2 invalid, its collateral return), inputs and collateral inputs; a reference input adds none, since db-sync's address history leaves reference inputs out. The `address-transaction-reference-only` migration removes the rows earlier indexers wrote for reference inputs (see the migration notes). `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The composite index supports credential-scoped pagination and its leading columns cover simple credential lookups. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
+| `address_transaction` | `id`, `payment_key`, `payment_script`, `credential_tag`, `staking_key`, `transaction_id`, `slot`, `tx_index` | PK `id`; indexes `transaction_id`, `slot`; composites `(credential_tag, staking_key, slot, tx_index, payment_key)` and `(payment_key, slot, tx_index, transaction_id)` | API-mode address-to-transaction index. Join to `transaction.id`. `payment_script` distinguishes key hashes from script hashes, which share one byte namespace. A transaction's rows are the addresses of its outputs (or, when phase-2 invalid, its collateral return), inputs and collateral inputs; a reference input adds none, since db-sync's address history leaves reference inputs out. The `address-transaction-reference-only` migration removes the rows earlier indexers wrote for reference inputs (see the migration notes). `credential_tag`: 0 key hash, 1 script hash for stake-bearing addresses. The stake composite index supports credential-scoped pagination and its leading columns cover simple credential lookups; the payment composite (`idx_addr_tx_payment_position`) pages a payment hash's transactions in chain order and serves every `payment_key` lookup. The slot, stake-position, and payment query indexes are deferred during bulk import. The transaction-id index remains resident because SetTransaction clears address history by transaction_id on replays. Migration `v46` stages the old transaction inventory and reconstructs typed rows from retained blocks before API startup; startup fails if required block or input history is unavailable. The rebuild finds each transaction row by hash, not by `block_index`: a valid Dijkstra transaction stores each sub-transaction as its own row ahead of itself, so `block_index` counts those levels, and a certified Leios closure transaction is stored under its ranking block while its transaction offset names the endorser block's standalone blob, from which only its body is read, its stored `valid` deciding whether it produced its outputs or only its collateral return. |
 | `transaction_metadata_label` | `id`, `transaction_id`, `label`, `slot`, `cbor_value`, `json_value` | PK `id`; unique `(transaction_id, label)`; indexes `label`, `slot`, `idx_transaction_metadata_label_label_slot` `(label, slot, transaction_id)` (schema version 58) | API-mode per-label metadata index. Join to `transaction.id`. `GetTransactionsByMetadataLabel` drives from the label rows through the `(label, slot, transaction_id)` index and joins `transaction` and `applied_transaction`, so a page reads its first rows in slot order and sorts only ties within a slot (by `block_index`, `id`) instead of every transaction carrying the label. `cbor_value` is the `DOFF` offset of the label's value CBOR in the transaction's block; no query reads it. A label row's `slot` equals its transaction's `slot`. The label, slot and label-slot indexes are deferred during bulk import and restored before API or rollback traffic; the unique key remains for idempotent inserts. |
 | `key_witness` | `id`, `transaction_id`, `type`, `vkey`, `signature`, `public_key`, `chain_code`, `attributes` | PK `id`; indexes `transaction_id`, `type` | API-mode vkey/bootstrap witnesses. Join to `transaction.id`. The type index is deferred and rebuilt before API traffic; transaction_id remains resident because SetTransaction clears witness rows on replays. |
 | `redeemer_script` | `transaction_id`, `tag`, `index`, `script_hash`, `slot`, `tx_index` | PK (`transaction_id`, `tag`, `index`); FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_redeemer_script_position` (`script_hash`, `slot`, `tx_index`, `tag`, `index`) | API-mode index of the script each redeemer executes, one row per attributed redeemer pointer, written by `storeRedeemerScripts` next to the `redeemer` rows. A redeemer pointer does not name its script: it resolves through the transaction body -- the spent input's address for a spend (the index points into the inputs sorted by transaction id and output index, not their body order; the address is read from the stored output's `payment_key` and `payment_script`), the sorted mint policy for a mint, the certificate or withdrawal credential, the voter, the proposal guardrail. A guarding redeemer resolves to the guard at its index in the body's guards set, in serialized order. A pointer that cannot be resolved (an input the index never saw, a spend of an output no script locks, a key-hash guard) has no row rather than failing the block. `slot` and `tx_index` repeat the transaction position so a script's redeemers page in chain order straight off the index; replaying a transaction deletes and rewrites its rows, and the cascade is how rollback reaches them. |
@@ -6428,7 +6469,7 @@ process the same pointer unless the claim expires before a result is recorded.
 | `reward_live_stake` | `id`, `credential_tag`, `staking_key`, `pool_key_hash`, `utxo_stake`, `reward_stake`, `total_stake`, `registered`, `pool_delegation_slot`, `pool_delegation_block_index`, `pool_delegation_cert_index`, `updated_slot`, `calculation_version` | PK `id`; unique `(credential_tag, staking_key)`; index `(pool_key_hash, credential_tag, staking_key)` | Live per-stake-credential aggregate maintained transactionally with UTxO, account, delegation, and reward-balance writes. `calculation_version` is set on every rebuild and incremental update. An epoch-boundary capture that reads every credential reads all registered, delegated rows through `GetLiveStakeInputsForPools` (an incremental capture reads only the changed credentials; see `GetLiveStakeInputsForPools` below): zero-stake rows contribute to Mark delegator counts, while positive rows also become `reward_stake_input`. The pool/credential index supports this ordered boundary scan without retaining the legacy index on `total_stake`. `RebuildRewardLiveStake` rewrites the table in contiguous `(credential_tag, staking_key)` key-range batches inside the caller's single transaction. It reads stake-assignment history only for keys whose account is active with a pool, so its cost is linear in the live key count and independent of the history left by deregistered keys; it logs progress with an ETA. The ledger's database keeps no such table. `HealRewardLiveStake` is the IndexerDB's startup check (see "Per-pool live stake"): it compares rows with their accounts only, without the UTxO scan, and refreshes the rows that disagree. The `(credential_tag, staking_key)` uniqueness protects the invariant that each stake credential contributes to exactly one reward aggregate and pool input. `pool_key_hash` mirrors `account.pool`, but only when `refreshRewardLiveStakeAggregate` runs for the credential, which a POOLREAP does not trigger — so `ClearDelegationsToRetiredPool` nulls it here alongside the account row, resetting `pool_delegation_slot`/`pool_delegation_block_index`/`pool_delegation_cert_index` to zero and stamping `updated_slot` with the boundary slot. Since `GetLiveStakeInputsForPools` selects on this column, leaving it behind would keep the reaped pool's delegators in the stake distribution the boundary capture reads. `updated_slot` is written on every refresh and read by nothing, so migration 59 dropped its index. A refresh that leaves `pool_key_hash` unchanged omits it from the upsert's conflict branch (`rewardLiveStakeUpsertKeepPoolQuery`, and `BatchOverlayUpdateRewardLiveStakeKeepPool` on the batch overlay path) so the pool index is not rewritten. |
 | `pool_live_stake` | `pool_key_hash`, `utxo_stake`, `reward_stake`, `pending_reward`, `delegators`, `funded` | PK `pool_key_hash` (SQLite `WITHOUT ROWID`; MySQL `VARBINARY(255)`); the amounts and counts are `BIGINT` | Per-pool sums over the `reward_live_stake` rows that delegate to the pool (`registered` and a non-empty `pool_key_hash`): their `utxo_stake`, their `reward_stake`, the pending reward credits of their credentials (spendable, unguarded, unfolded `reward_account_output` rows of a credited `reward_credit_round`), their count and, as `funded`, how many of them hold a positive `utxo_stake` plus `reward_stake`, which the epoch-boundary capture reads for the reward inputs' delegator count. An empty amount counts as zero. Written in the transaction of every write that changes those inputs (see "Per-pool live stake" below), so a committed row always equals the sums over the committed rows; a pool whose delegators all left keeps a row of zeros until a POOLREAP deletes it. Read by `GetActivePoolStakeTotal`, `GetActivePoolRewardBalanceTotal` and `GetPoolLiveStakes`. IndexerDB (API) data: the ledger never reads it. Logical join to `pool.pool_key_hash`. Migrations `pool-live-stake` and `pool-live-stake-funded` (adds and backfills `funded`). |
 | `pool_expiring_stake` | `pool_key_hash`, `expiration_epoch`, `utxo_stake`, `reward_stake`, `delegators`, `funded` | PK `(pool_key_hash, expiration_epoch)` | The part of each `pool_live_stake` row, pending credits excepted, held by `reward_live_stake` rows whose account has that nonzero `expiration_epoch`. A stake capture gated at epoch E subtracts the rows below E from `pool_live_stake`; it reads the unfolded credits per credential, so they are not split. A writer of `reward_live_stake` that knows the account's expiration adds the row's change under it (`addShareChange`); `trackDRepPower`, which brackets every writer of `account`, compares each touched credential's live row and expiration before and after, so a renewal, a deregistration or a deleted account moves the row (a bracket nested in another brackets the credentials the outer one does not name, as a read barrier that flushes queued stake of every credential does); `StampAllActiveAccountExpirations`, `ResetAccountExpirationActivation` and the `pool_live_stake` rebuilds recompute it; a POOLREAP deletes the pool's rows. Rows that net to zero stay. The gated read has no pool filter, so an index on `expiration_epoch` serves it. Migration `pool-expiring-stake` creates and backfills it. |
-| `drep_voting_power` | `drep_type`, `drep`, `power`, `missing` | PK `(drep_type, drep)` | Per-DRep sum over active delegating accounts of `reward_live_stake.utxo_stake` (current `calculation_version` only) plus `account.reward`, keyed by the account's `drep_type` and `drep`; `drep` is empty for the predefined types 2 and 3. `missing` counts those accounts that have no `reward_live_stake` row of the current version, for which `power` holds only the reward part. An empty amount counts as zero. Migration `drep-voting-power` creates and backfills it. Every writer of `account` or `reward_live_stake` keeps it equal to that sum from Go (`database/plugin/metadata/sqlstore/drep_power.go`): a refresh of a credential's live-stake row (`applyLiveStakeDRepPower`) and a reward credit batch add their difference to a per-call batch that is written as one multi-row upsert; writers that change delegation, registration, balance or deletion (`CreateAccount`, `ImportAccount`, certificate account upserts, genesis delegation, `DeactivateAccounts`, DRep delegator clears, reward withdrawal and single credit, `RestoreAccountStateAtSlot`, `DeleteAccountRewardsAfterSlot`, overlay stake replay) bracket their writes with `trackDRepPower`, which applies the difference between each touched credential's contribution before and after, reading the accounts, live-stake rows and pending credits of a chunk of credentials in one statement each and counting a credential listed twice once; the `reward_live_stake` rebuild recomputes the whole table. The `calculation_version` accepted by those writers is `migrations.DRepVotingPowerStakeVersion`; changing `models.RewardStakeCalculationVersion` requires a migration that rebuilds the table. Rows that net to zero are left in place. |
+| `drep_voting_power` | `drep_type`, `drep`, `power`, `missing` | PK `(drep_type, drep)` | Per-DRep sum over active delegating accounts of `reward_live_stake.utxo_stake` (current `calculation_version` only) plus `account.reward`, keyed by the account's `drep_type` and `drep`; `drep` is empty for the predefined types 2 and 3. `missing` counts those accounts that have no `reward_live_stake` row of the current version, for which `power` holds only the reward part. An empty amount counts as zero. Migration `drep-voting-power` creates and backfills it. Every writer of `account` or `reward_live_stake` keeps it equal to that sum from Go (`database/plugin/metadata/sqlstore/drep_power.go`): a refresh of a credential's live-stake row (`applyLiveStakeDRepPower`) and a reward credit batch add their difference to a per-call batch that is written as one multi-row upsert; writers that change delegation, registration, balance or deletion (`CreateAccount`, `ImportAccount`, certificate account upserts, genesis delegation, `DeactivateAccounts`, DRep delegator clears, reward withdrawal and single credit, `RestoreAccountStateAtSlot`, `DeleteAccountRewardsAfterSlot`, overlay stake replay) bracket their writes with `trackDRepPower`, which applies the difference between each touched credential's contribution before and after, reading the accounts, live-stake rows and pending credits of a chunk of credentials in one statement each (the pending credits only in the epochs that hold an unfolded credit, found first with one seek per epoch) and counting a credential listed twice once; the `reward_live_stake` rebuild recomputes the whole table. The `calculation_version` accepted by those writers is `migrations.DRepVotingPowerStakeVersion`; changing `models.RewardStakeCalculationVersion` requires a migration that rebuilds the table. Rows that net to zero are left in place. |
 | `drep_pending_credit` | `epoch`, `drep_type`, `drep`, `amount` | PK `(epoch, drep_type, drep)` | Per reward round epoch and DRep, the sum of the spendable, unguarded, unfolded `reward_account_output` amounts of that epoch whose credential is an active account delegating to the DRep; `drep` is empty for the predefined types 2 and 3. An ungated DRep power read adds the rows of the credited rounds (`reward_credit_round`), so a credited round's credits reach their DRep without a lookup per delegator at the boundary. Migration `drep-pending-credit` creates and backfills it. The writers of `account` bracket their writes with `trackDRepPower`, which also compares each touched credential's pending amounts by epoch before and after; the writers of `reward_account_output` do the same for the credentials they touch (`saveRewardAccountOutputChunk`, `ClaimUnfoldedRewardCredits`, `ClaimPendingRewardCreditsForCredential`, `FoldRewardAccountOutputs`, `FoldPendingRewardAccountOutputs`), and a sweep over whole epochs recomputes those epochs from the outputs and accounts (`DeleteRewardStateAfterSlot`, the fact-row deletion of a rollback, the unfolding of rolled-back rounds, the prune, and `DeleteRewardOutputsForEpoch`, which drops the epoch's rows here and in `drep_expiring_pending_credit`). Rows that net to zero are deleted. A gated read (nonzero `expiryEpoch`) subtracts the `drep_expiring_pending_credit` rows of the credited rounds expired at its epoch. |
 | `drep_expiring_power` | `drep_type`, `drep`, `expiration_epoch`, `power`, `missing` | PK `(drep_type, drep, expiration_epoch)` | The part of each `drep_voting_power` row contributed by accounts whose `expiration_epoch` is nonzero, split by that epoch (a NULL `expiration_epoch` counts as 0). A DRep power read gated at `expiryEpoch` subtracts the rows with `expiration_epoch < expiryEpoch`, the accounts CIP-0163 counts as expired, from `drep_voting_power`, both `power` and `missing`. The writers of `drep_voting_power` keep it in the same batch: the contribution key of an account carries its `expiration_epoch`, so `trackDRepPower` moves an account between rows when its expiration changes. `RenewAccountExpirations` brackets its update with `trackDRepPower`; `StampAllActiveAccountExpirations` and `ResetAccountExpirationActivation`, whose credentials are unbounded, recompute this table and `drep_expiring_pending_credit`, as do the full `drep_voting_power` rebuilds. Migration `drep-expiring-power` creates and backfills both. Rows that net to zero are left in place. |
 | `drep_expiring_pending_credit` | `epoch`, `drep_type`, `drep`, `expiration_epoch`, `amount` | PK `(epoch, drep_type, drep, expiration_epoch)` | The part of each `drep_pending_credit` row contributed by accounts whose `expiration_epoch` is nonzero, split by that epoch, kept by the same writers and epoch rebuilds as `drep_pending_credit`. Rows that net to zero are deleted. |
@@ -6439,7 +6480,7 @@ process the same pointer unless the claim expires before a result is recorded.
 | `imported_epoch_block_total` | `epoch`, `total_blocks`, `captured_slot` | PK `epoch` | One row per epoch whose block counts came from a bootstrap snapshot, holding the total its `imported_pool_block_count` rows sum to (the reference's `Map.foldr (+) 0` over `BlocksMade`). Written to the LedgerDB set by `ledgerstate.importBlocksMade` unconditionally, including for a map with no entries: an epoch in which no pool minted a block is a state the certified snapshot asserts, and the per-pool rows alone cannot express it. The row's presence is what `epochengine.Engine.RewardBlockCounts` reads as "these counts are known"; its absence for an epoch the anchor covers means the counts are unknown, and the reward round is declined rather than distributed at zero performance. The total is checked against the per-pool rows on every read, so a set truncated by a partial write is an error rather than a smaller self-consistent epoch that would raise every surviving pool's share of the blocks. Rollback removes rows above the rollback slot. Retained for the life of the database (see the retention note below). |
 | `reward_pool_input` | `id`, `epoch`, `pool_key_hash`, `reward_account`, `reward_account_credential_tag`, `pledge`, `delegated_stake`, `owner_stake`, `cost`, `margin`, `delegator_count`, `blocks_produced`, `total_blocks_in_epoch`, `captured_slot`, `boundary_slot` | PK `id`; unique `(epoch, pool_key_hash)`; indexes `captured_slot`, `boundary_slot` | Per-pool metadata captured by epoch rotation. Stake totals are aggregated from the captured `reward_stake_input` credentials, independently of leader-election Mark totals; pool parameters are selected as effective during the ended epoch. Owner stake counts captured key credentials named by the effective pool registration. Block counts are stored on the row at capture time. Pools with missing or invalid registration data are excluded from reward inputs without changing `pool_stake_snapshot` or `epoch_summary`. Retained for the life of the database (see the retention note below), so it is the durable per-pool reward basis for any closed epoch. Logical join to `pool.pool_key_hash`. |
 | `reward_stake_input` | `id`, `epoch`, `pool_key_hash`, `credential_tag`, `staking_key`, `stake`, `owner`, `registered`, `captured_slot`, `boundary_slot` | PK `id`; unique `(epoch, pool_key_hash, credential_tag, staking_key)`; indexes `captured_slot`, `boundary_slot`, `(credential_tag, staking_key, epoch)` (migration v47, for per-account stake history), `idx_reward_stake_input_epoch_registered_id` `(epoch, registered, id)` (migration v64, for the epoch-wide stakes count and page: the count reads only registered entries of the epoch and the page, ordered by `id`, needs no sort; the key holds no blob column because MySQL keys those by a 255-byte prefix that cannot serve an `ORDER BY`; a single pool's page keeps the credential order and is served by the unique `(epoch, pool_key_hash, credential_tag, staking_key)` index; `GetEpochStakes` skips the page query when the offset is at or past the count) | Per-credential positive stake frozen by the reward snapshot capture in the epoch-rollover transaction or the startup seed of `CaptureGenesisSnapshot`, or reconstructed provisionally from a Mithril-imported snapshot. The capture copies from `reward_live_stake` for both gate states, applying the live account-expiration filter inside the exact SNAP-point transaction; with no usable SNAP-point read it reconstructs historical stake at the snapshot slot in that same transaction. Check the matching `reward_snapshot.authoritative` value to distinguish a captured or seeded row from an imported one. `owner` records whether the effective pool registration names the key credential as an owner. Capture defensively deduplicates by `(credential_tag, staking_key)` before deriving `reward_pool_input.delegated_stake` and `delegator_count`, so a corrupted credential cannot contribute to multiple pools and the persisted pool totals remain equal to the sum of their stake-input rows. **Delta sets.** The authoritative boundary capture goes through `SaveRewardStakeInputSet`, which writes only the credentials whose pool, stake, `owner` or `registered` differ from the set it replaces, so a capture costs the changed credentials rather than every delegator (see `reward_stake_input_span`). An epoch's inputs live either here or as a delta set, never both; every reader (`GetRewardStakeInputs`, its pool-range form, `GetEpochStakes`, `GetAccountStakeHistory`, `GetEarliestRewardStakeInputEpoch`) asks `reward_stake_input_epoch` first. A full-row write that names a delta epoch (`SaveRewardStakeInputs`: a repair, a Mithril import, a deferred save) first converts that epoch to full rows. A delta epoch's pages order by `(pool_key_hash, credential_tag, staking_key)`, which is the order the capture writes full rows in. |
-| `reward_stake_input_span` | `id`, `pool_key_hash`, `staking_key`, `credential_tag`, `first_epoch`, `last_epoch`, `stake`, `owner`, `registered` | PK `id`; unique `idx_reward_stake_input_span_cred_first` `(credential_tag, staking_key, first_epoch)`; indexes `idx_reward_stake_input_span_first` `(first_epoch)`, `idx_reward_stake_input_span_last_first` `(last_epoch, first_epoch)` | One credential's stake input values for the epochs `first_epoch` through `last_epoch`; `last_epoch` is the largest signed 64-bit integer while the values are current. The set of a delta epoch `e` is the spans with `first_epoch <= e <= last_epoch`. A capture compares its distribution with the current spans, closes those whose values changed or whose credential left (`last_epoch` becomes the previous epoch) and inserts a span from the capture epoch for each changed or new credential. Rollback to a slot, and removal of the newest delta epoch, delete the spans starting at or after the first undone epoch and reopen the spans closed by those captures. Pruning below an epoch deletes the marks below it and the spans whose `last_epoch` is below it; a span still current is kept whatever epoch it started in. |
+| `reward_stake_input_span` | `id`, `pool_key_hash`, `staking_key`, `credential_tag`, `first_epoch`, `last_epoch`, `stake`, `owner`, `registered` | PK `id`; unique `idx_reward_stake_input_span_cred_first` `(credential_tag, staking_key, first_epoch)`; indexes `idx_reward_stake_input_span_first` `(first_epoch)`, `idx_reward_stake_input_span_last_first` `(last_epoch, first_epoch)`; partial index `idx_reward_stake_input_span_open` `(credential_tag, staking_key)` over `last_epoch = 9223372036854775807` (SQLite and PostgreSQL; MySQL has no partial indexes) | One credential's stake input values for the epochs `first_epoch` through `last_epoch`; `last_epoch` is the largest signed 64-bit integer while the values are current. The set of a delta epoch `e` is the spans with `first_epoch <= e <= last_epoch`. A capture compares its distribution with the current spans, closes those whose values changed or whose credential left (`last_epoch` becomes the previous epoch) and inserts a span from the capture epoch for each changed or new credential. Rollback to a slot, and removal of the newest delta epoch, delete the spans starting at or after the first undone epoch and reopen the spans closed by those captures. Pruning below an epoch deletes the marks below it and the spans whose `last_epoch` is below it; a span still current is kept whatever epoch it started in. |
 | `reward_stake_input_epoch` | `epoch`, `captured_slot`, `boundary_slot`, `row_count` | PK `epoch` | Marks an epoch whose stake inputs are a delta set, with the slot pair every credential of the capture shares and the number of credentials. An epoch with no mark is read from `reward_stake_input`. A capture that carries mixed slots, a repeated credential or no credential, or that lands below a later delta epoch, is written as full rows. Migration `reward-stake-input-delta` creates both tables; epochs already in `reward_stake_input` need no conversion. |
 | `reward_stake_dirty` | `credential_tag`, `staking_key` | PK `(credential_tag, staking_key)` | The credentials whose `reward_live_stake` row changed pool, registration or stake since the last epoch-boundary capture began. Every writer of such a row records the credential where it moves the credential's `pool_live_stake` share (`addShareChange`, through the same `drep_voting_power` batch), and `ClearDelegationsToRetiredPool` records every credential of the pool. `BeginRewardStakeCapture` reads and empties it at the SNAP point, so a change after that read, a POOLREAP clear or a post-SNAP credit, belongs to the next capture. `FinalizeRewardStakeCapture` re-adds the credentials whose stake input was formed from pointer stake or unfolded reward credits, which change with no row write. Created by migration `reward-stake-capture`. |
 | `reward_stake_capture_base` | `id`, `epoch`, `valid`, `base_epoch`, `expiry_epoch` | PK `id` (one row) | The capture that began last: its epoch, whether its stored stake inputs are complete (`valid`, set by `FinalizeRewardStakeCapture` for a capture of the live SNAP-point read), the earlier epoch its dirty set is measured against (`base_epoch`, -1 when it read every credential) and the CIP-0163 gate epoch it read under (`expiry_epoch`, 0 for off; added by migration `pool-expiring-stake`). A gated capture takes the pool totals less the `pool_expiring_stake` rows below its gate, leaves expired accounts out of the unfolded credits and of `GetLiveStakeInputsForCredentials`, and reads again the accounts whose `expiration_epoch` lies between the base's gate and its own (`idx_account_expiration_epoch`). `RenewAccountExpirations` marks its credentials in `reward_stake_dirty`; the activation stamp and its reset set `valid` false. The next capture reads only the changes when `valid` holds, `epoch` is the stored delta epoch just below it and no delta epoch at or above it exists; otherwise, and after a rebuild of `reward_live_stake` or any full write of a stake input set (both set `valid` false), it reads every credential and logs the reason. The incremental capture writes through `SaveRewardStakeInputDelta`: only the dirty, pointer, unfolded-credit and pool-owner credentials, and the delegators of a pool whose reward participation changed, are compared with their open spans. This includes a pool that remains active but returns to the reward inputs after its registration is repaired. A serving node stages the capture's inputs, with the delta's candidates and excluded pools, and writes them in the boundary transaction after the rest of the rollover (`DeferredRewardStakeInputs.Write`): through the same delta or set writer, then `FinalizeRewardStakeCapture`, so a deferred capture is the base of the next one like any other. A boundary with no usable previous capture leaves the read to the background snapshot job, which writes the inputs in its own transaction (`DeferredEpochBoundarySnapshot.Write`) and then calls `FinalizeRewardStakeCapture`. |
@@ -6710,6 +6751,7 @@ naming columns they do not change.
 | `idx_reward_stake_input_span_cred_first` | kept | Unique key and per-account stake history of delta epochs. |
 | `idx_reward_stake_input_span_owner_last` `(owner, last_epoch)` | kept | The credentials the stored set marks as pool owners, which the incremental capture re-reads. |
 | `idx_reward_stake_input_span_first`, `idx_reward_stake_input_span_last_first` | kept | Removal of the epochs from some epoch up, reopening closed spans, and the spans covering one epoch. |
+| `idx_reward_stake_input_span_open` | added (SQLite and PostgreSQL) | The open spans of the credentials the incremental capture re-reads, without the closed history of each credential. |
 | `idx_account_reward_delta_tx_hash`, `idx_account_reward_delta_withdrawal` | dropped | Complete-key credit probes need neither single-column index. |
 | `idx_account_reward_delta_w_tx_s_slot`, `idx_account_reward_delta_credential` | dropped | Migration 72 replaces both with one credential-leading unique index, so replay does not maintain the same random credential entry twice. |
 | `idx_account_reward_delta_credential_slot_kind_source` | kept | Unique replay key and credential-history reader. Indexer replay orders each bounded source page by this key before writing. |
@@ -6844,6 +6886,36 @@ Migration `epoch-start-slot-index` (identifier derived from its name, after
 starting at or before a slot. `TestDrepPageResolvesRegistrationEpochBySeek`
 pins the DRep page's use of it.
 
+Migration `boundary-read-partial-indexes` (identifier derived from its name,
+after `reward-stake-capture`, declared in `migration-manifests/`; no MySQL SQL,
+since MySQL has no partial indexes) adds `idx_reward_stake_input_span_open`
+`(credential_tag, staking_key)` over `last_epoch = 9223372036854775807`, which
+serves the open-span read of the incremental stake capture without visiting a
+credential's closed spans. That read states the sentinel as a literal and names
+the index with `INDEXED BY`, because a bound value does not match a partial
+index and the planner could otherwise scan every open span through
+`idx_reward_stake_input_span_last_first`. It is not a deferred index: the read
+runs during catch-up. `TestOpenSpanReadUsesTheOpenSpanIndex` pins the plan.
+
+The per-epoch pending-credit read of the DRep power batch
+(`readPendingByEpoch`) adds no index. It first finds the epochs holding an
+unfolded credit with one `MIN(epoch) ... AND epoch > ?` seek per epoch on
+`idx_reward_account_output_pending_round` (the flags as equalities, so they are
+the index prefix), and then names those epochs, so
+`idx_reward_account_output_credential_epoch` is searched on
+`(credential, epoch)` instead of returning each credential's folded history.
+Statistics taken early in a sync count a few rows a credential, and with an
+`epoch IN (...)` predicate SQLite then searches on the credential alone or
+walks the pending round. On SQLite the epochs are therefore a `VALUES` list
+cross-joined ahead of `reward_account_output INDEXED BY
+idx_reward_account_output_credential_epoch`, so each search matches an epoch;
+PostgreSQL and MySQL keep `epoch IN (...)`. More than 64 such epochs means
+compaction is behind, and the read then names no epoch: it reads every
+unfolded credit of the credentials, in all epochs.
+`TestPendingCreditsByEpochSeekTheUnfoldedEpochs`,
+`TestPendingCreditsByEpochSeekTheEpochsUnderStaleStatistics` and
+`TestUnfoldedCreditEpochsSeekThePendingRoundIndex` pin the plans.
+
 Migration `utxo-created-position` (identifier derived from its name, after
 `epoch-start-slot-index`, declared in `migration-manifests/`; it shares that
 predecessor with `applied-transaction-block-identity`, which runs first by
@@ -6926,6 +6998,17 @@ keeps the remaining columns of an index when one is dropped). The indexes
 `TestUtxoSpendRowsMigrationMovesSpentState` pins the SQLite upgrade and
 `TestUtxoSpendRowsMigrationCarriesCborOffsets` the upgrade of a database that
 still holds `utxo_offset` entries and spent outputs.
+
+Migration `address-transaction-payment-position-index` (identifier derived from
+its name, after `minted-asset-summary`, declared in `migration-manifests/`)
+creates `idx_addr_tx_payment_position`
+(`address_transaction(payment_key, slot, tx_index, transaction_id)`) and drops
+`idx_addr_tx_payment` (`payment_key`), whose lookups the new index's leading
+column serves. It builds the index from the existing rows and needs no
+backfill; the translated SQLite SQL runs on every engine, and MySQL indexes the
+`payment_key` prefix. The deferred-index manifest names the new index. While a
+bulk load's `metadata_indexes_pending` marker is set the index may be absent
+until the rebuild, as the one it replaces was.
 
 #### Spend rows
 
@@ -7055,31 +7138,25 @@ therefore prunes `pool_stake_snapshot` *through a retention guard*
    snapshots (~1.3M rows/epoch on mainnet). It never rises above the default
    window.
 
-The eviction and the floor read happen under one lock hold, so the boundary
-handed to `prune` is a coherent read of the deferred set — never a mix of pre-
-and post-eviction state. The lock is then **released before `prune` runs**, and
-this is a correctness requirement, not just an optimization: `prune` opens the
-single SQLite write connection (`SetMaxOpenConns(1)`) via `Transaction(ctx,
-true)`, and block apply holds that connection *before* taking
-`deferredHeaderValidationMu` (`ledgerProcessBlock` →
-`verifyDeferredBlockHeaderState` → `deferredHeaderValidationRequiredWithMode`, all inside
-its write txn). Holding the mutex across `prune` would invert the lock order —
-`mutex → write-conn` in the guard vs. `write-conn → mutex` on apply — and
-**deadlock the node on the single write connection**. The same applies to the
-evicted-marker cleanup (`deletePersistedDeferredMarkers`), which takes the lock
-only to test membership per key and releases it before each delete (a legacy
-`sync_state` row delete is a write-connection op). Because that membership test
-cannot be atomic with the delete, the delete is made conditional *after the
-fact*: `deleteDeferredMarkerUnlessReadmitted` re-tests membership once the
-delete returns and re-writes the marker (`SetDeferredHeaderMarker`, idempotent)
-for a key that was re-deferred in the window. Without that restore, a point
-re-admitted between the test and the delete keeps its in-memory entry but loses
-its durable marker, so after a restart `repopulateDeferredHeaderValidation`
-misses it and the apply-time stateful check is skipped for a header that is
-still outstanding. The earlier claim that this lock "does no I/O, so it cannot
-deadlock" was wrong: the hazard is never the mutex holder's own I/O, it is the
-*caller on the other path* holding the single write connection while it waits
-for this mutex.
+Eviction and the floor read share one lock acquisition, so `prune` receives a
+coherent view of the deferred set. Pruning runs after the lock is released.
+Block apply already holds the SQLite write connection when it takes
+`deferredHeaderValidationMu` in `deferredHeaderValidationRequiredWithMode`.
+Holding that lock during pruning would reverse their order and risk deadlock.
+
+Evicted-marker cleanup checks membership under the same lock and releases it
+before each blob-store delete. If a key returns to the set during a delete,
+`deleteDeferredMarkerUnlessReadmitted` restores the marker with its source
+value. This keeps the marker available for startup recovery.
+
+Each fetched copy that defers header validation owns a separate in-memory
+claim on the point's durable marker. Discarding a copy releases its claim.
+Accepting a copy transfers its claim to the point. Markers retained this way
+or recovered at startup remain pinned independently of new fetches.
+Cleanup deletes an unretained marker after its last claim is released and
+serializes the delete with the write required before a new deferred copy can
+enter the chain. Apply resolves the marker for the point and removes it
+after commit.
 
 **Acquired-point retention pin.** `pool_stake_snapshot` is also held for
 LocalStateQuery points that clients currently hold, since a pinned
@@ -7111,11 +7188,10 @@ not pinned by the pass in flight. This is safe because the retention floor is a
 below-`current-3` snapshot only if it is deeply lagged, and the next pass pins
 the lower floor and the header resolves then. The pin never prunes more than the
 default window, releases as headers resolve (the set shrinks) or are evicted,
-and with no guard set is byte-identical to the original behavior. Across a
-restart the in-memory set is rebuilt from the persisted markers
-(`repopulateDeferredHeaderValidation`, via `ListSyncStateKeysByPrefix`) before
-the first cleanup, so the pin covers headers still awaiting apply from before
-the restart.
+and with no guard set is byte-identical to the original behavior. At startup,
+`repopulateDeferredHeaderValidation` reads the blob-store markers with
+`ListDeferredHeaderMarkerValues` before the first cleanup, so the pin covers
+headers still awaiting apply from before the restart.
 
 The pin is what makes a deferred header *resolve* (its snapshot is retained
 until the cursor reaches it). The classification in `verifyBlockHeaderState` is
@@ -7468,19 +7544,31 @@ an older snapshot can prevent reset and leave the file larger. The periodic
 TRUNCATE checkpoint below remains the operation that can reduce an idle WAL to
 zero.
 
-Each connection in both pools also sets `threads=4`, which lets SQLite's sorter
-use up to four helper threads. Only large sorts, such as a `CREATE INDEX` over a
-backfilled table, are split across them; ordinary statements sort on the calling
-thread.
+Each connection in both pools also sets `threads=4`, which lets SQLite use up
+to four helper threads for large sorts during normal operation.
 
 The write connection (not the read pool) also sets `temp_store=MEMORY`
 (`sqliteWritePragmas`). Inside a write transaction, a multi-row
 `INSERT ... RETURNING` keeps a statement journal of the pages it modifies, and
 SQLite moves that journal to an anonymous temp file once it exceeds its
 64 KiB in-memory threshold; with `temp_store=MEMORY` it stays in RAM, bounded
-by the pages one statement touches. Sorter, materialised-subquery and
-index-build temporaries on that connection also stay in RAM. `synchronous` and
-`journal_mode` are unchanged.
+by the pages one statement touches. Sorter and materialised-subquery
+temporaries stay in memory on this connection too. A single writer keeps that
+memory to one connection.
+
+Pending schema migrations, deferred index builds, and retained index repairs
+use file-backed temporary storage on their pinned SQLite writer connection.
+They request a page cache of at most 16 MiB and temporarily disable memory
+mapping and sorter helpers. SQLite can then spill sorted runs to disk as the
+index grows. SQLite chooses its temp directory using `SQLITE_TMPDIR`, `TMPDIR`,
+and platform defaults. On memory-constrained deployments that directory needs
+disk-backed space for the sorter runs and any temporary statement journals.
+The cache setting bounds the requested SQLite page cache. The process still
+uses memory for other connections, and the OS can cache the temporary files.
+These bulk operations restore the connection settings before ordinary writes
+resume, including after cancellation. If a setting cannot be restored, the
+operation returns an error naming the restore and the writer connection is
+dropped from the pool. They leave `synchronous` and `journal_mode` unchanged.
 
 **Periodic forced WAL checkpoint (`checkpointWAL`,
 `database/plugin/metadata/sqlite/shared_sqlstore.go`).** Moving the checkpoint
@@ -7648,14 +7736,9 @@ back toward zero, while a persistently held reader snapshot can leave it at its
 current size until a later attempt succeeds.
 
 **Write/read connection-pool metrics.** A live goroutine-dump/`pprof`
-investigation found `writeDB` — capped at `SetMaxOpenConns(1)` because SQLite
-allows only one writer regardless of connection count — measurably contended:
-`persistDeferredHeaderValidation`'s per-block durability write competes with
-block-apply's own writes for that single connection, and there was no metric
-showing connection-pool wait time directly, only ad hoc pprof/goroutine-dump
-forensics. `sql.DBStats` — already surfaced by
-`Store.WritePoolStats`/`ReadPoolStats`, but previously read only from tests —
-already carries the missing signal, so `newSQLPoolMetrics`
+investigation found contention on `writeDB`, which uses
+`SetMaxOpenConns(1)` to match SQLite's single writer. Deferred-header
+marker writes now use the blob store. `newSQLPoolMetrics`
 (`database/plugin/metadata/sqlstore/metrics.go`, wired from `sqlstore.New`)
 registers it directly, for both pools:
 `dingo_database_sql_pool_wait_count_total` and
@@ -9074,7 +9157,8 @@ or input associations. It includes spent outputs and uses an invalid
 transaction's collateral return instead of its regular outputs when present.
 The recorded body fee retains the existing block API meaning. Decimal totals
 are accumulated in Go so neither SQL integer aggregation nor `uint64` limits
-can truncate them. Empty blocks return zeroes, and the caller's context and
+can truncate them. `TxCount` is the number of the block's applied
+transactions. Empty blocks return zeroes, and the caller's context and
 read transaction govern the query. Providers without the optional capability
 use the existing hydrated transaction read. No schema or retention changes.
 
@@ -9408,6 +9492,40 @@ address history even though they do not spend those outputs, so the count uses
 the typed address index directly rather than inferring credential kind from
 spend relationships.
 
+### `CountTransactionsByPaymentKey` and `GetTransactionsByPaymentKey`
+
+Count and page the transactions of a bare payment credential for the
+Blockfrost `/addresses/{addr_vkh|script}/transactions` and `/txs` routes,
+optionally within an inclusive `(slot, tx_index)` range. Unlike
+`CountTransactionsByPaymentCred` they do not bind `payment_script`: Blockfrost
+lists the same transactions for a hash whichever prefix names it. The count
+reads only `idx_addr_tx_payment_position`. The page reads that index for the
+distinct positions in index order, stops at its offset plus limit, and only
+then joins `transaction` and `applied_transaction` for those rows; a
+transaction with several rows (one per address form or input) has one
+position, so it is listed once:
+
+```sql
+SELECT <transaction columns>
+FROM (
+    SELECT DISTINCT slot, tx_index, transaction_id
+    FROM address_transaction
+    WHERE payment_key = $1 [AND (slot, tx_index) range]
+    ORDER BY slot, tx_index, transaction_id  -- or all DESC
+    LIMIT $2 OFFSET $3
+) AS p
+JOIN "transaction" t ON t.id = p.transaction_id
+JOIN applied_transaction a ON a.tx_id = t.id
+ORDER BY p.slot, p.tx_index, p.transaction_id;
+
+SELECT COUNT(DISTINCT transaction_id) FROM address_transaction
+WHERE payment_key = $1 [AND (slot, tx_index) range];
+```
+
+The count needs no `applied_transaction` check: rows are written with a
+transaction's application and removed with it, by slot on rollback and by
+transaction id on replay.
+
 ### `GetAddressesByCredential`
 
 ```sql
@@ -9505,6 +9623,13 @@ with the same overflow-free engine-side aggregate as
 `GetAccountSumsByCredential` (NUMERIC, DECIMAL(65, 0), or `dingo_bigint_sum`),
 so no UTxO row is streamed to the caller. It runs on the caller's transaction
 context.
+
+`HasUtxoByCredential` reports whether any retained `utxo` row, live or spent,
+has the given `(credential_tag, staking_key)`. It reads one row through the
+leading columns of `idx_utxo_staking_amount` and resolves no output CBOR. The
+Blockfrost account endpoints use it to recognize a stake address that appears
+in an output but was never registered; matching the tag keeps a key credential
+apart from a script credential with the same hash.
 
 The SQLite aggregate reuses a private scratch integer for each group and uses
 64-bit parsing when a value fits; wider decimal values still use exact
@@ -9644,7 +9769,7 @@ WHERE u.id IN (
 
 ```sql
 -- Total live quantity for a policy/name pair
-SELECT COALESCE(SUM(CAST(h.amount AS DECIMAL(20, 0))), 0) AS quantity
+SELECT SUM(CAST(h.amount AS NUMERIC)) AS quantity
 FROM asset_identity i
 JOIN asset_holding h ON h.asset_id = i.id
 WHERE i.policy_id = decode($1, 'hex')
@@ -9654,10 +9779,15 @@ WHERE i.policy_id = decode($1, 'hex')
 ```
 
 `GetAssetQuantityByPolicyAndName` runs this as one aggregate row, so the sum
-is computed by the database and no row per holding crosses the driver (SQLite
-uses `dingo_uint64_sum`, which refuses a total past 64 bits; other backends
-sum `DECIMAL(20, 0)` and the store rejects a total past 64 bits). The holdings
-are all read, with no holding cap. The scan runs under the caller's
+is computed by the database and no row per holding crosses the driver. The
+aggregate is the same arbitrary-precision one as
+`GetControlledAmountByCredential`: `NUMERIC` on PostgreSQL,
+`DECIMAL(65, 0)` on MySQL, and `dingo_bigint_sum` on SQLite. Each holding fits
+in 64 bits, but a total need not: an asset minted repeatedly at the int64 mint
+bound is held past 2^64 (Preview has such assets). The store returns the exact
+total as a `*big.Int`, never nil, a NULL sum (no live holding) reading as zero,
+and Blockfrost serves it as its decimal string. The holdings are all read, with
+no holding cap. The scan runs under the caller's
 transaction context and stops when that context ends.
 
 These reads, and the `GetAssetHolders` statements, test liveness against the
@@ -9680,7 +9810,7 @@ keeps SQLite searching `asset_identity` once per pair rather than scanning
 its unique index for the grouping order. Each pair binds two parameters, so a
 page wider than half the dialect's parameter limit is split into chunks. The
 result is aligned with the requested assets; an asset with no live holding
-totals zero, and the overflow rule above applies per asset.
+totals zero, and each total is exact as above.
 
 `GetAssetMintBurnInfo` (Blockfrost `/assets/{asset}` `initial_mint_tx_hash` and
 `mint_or_burn_count`) reads the mint/burn history rather than live holdings:
@@ -9709,9 +9839,23 @@ inputs/outputs/witnesses), extracts CIP-25 metadata label `721`, and matches
 the policy/asset entry. The asset-name key format is chosen from the detected
 standard — UTF-8 for v1, hex for v2 — rather than trying both, so an asset
 whose UTF-8 name collides with another asset's hex name is not mismatched.
-Off-chain `metadata` (the Cardano token registry) has no on-node source and,
-like CIP-68 (`onchain_metadata_extra`) datum-based metadata, is returned as
-`null` to match the Blockfrost response shape.
+Off-chain `metadata` comes from the CIP-26 registry cache
+(`token_registry_entry`).
+
+A CIP-68 user token (asset name label 222, 333 or 444) instead reports the
+datum of its label 100 reference NFT, and then CIP-25 is not read. The adapter
+finds the outputs holding the reference NFT with `GetUtxosByAssets` (above):
+the reference name resolves through `asset_identity`'s unique key, its
+holdings through `idx_asset_holding_asset_id`, and spent holdings are dropped
+by the `utxo_spend` primary key, so the cost follows the handful of outputs
+that ever held that one NFT, not the UTxO history. No index or table beyond
+those exists for it. The newest live output with a datum supplies it: an
+inline datum from the output CBOR, or a datum hash resolved through `datum`.
+`GET /addresses/{address}/extended` runs the same lookup for every CIP-68
+token the address holds, reading CIP-25 only for a token without valid CIP-68
+metadata, and keeps those and its registry reads inside the one read
+transaction it opens, so a large balance never asks the pool for
+a second connection while it holds one.
 
 The Blockfrost-compatible `GET /api/v0/assets/{asset}/addresses` endpoint
 groups live asset quantities by canonical address in metadata storage. The
@@ -9720,6 +9864,12 @@ payloads and bootstrap identities that cannot be reconstructed from credential
 columns alone. API-mode startup backfills missing address rows before exposing
 the API; core-mode nodes do not maintain this API-only index. See the
 historical Mesh balance notes above for its separate bounded row scan.
+`GetAssetHolders` totals each address with the same arbitrary-precision
+aggregate as the asset quantity and orders the page by that total, then by
+address, in the requested direction. PostgreSQL and MySQL compare the numeric
+sums; SQLite's `dingo_bigint_sum` yields unpadded decimal text, so the page
+orders by `LENGTH(quantity)` and then `quantity`, which is numeric order for
+non-negative totals of any width.
 
 The asset listing endpoints read the mint/burn history rather than live
 holdings, through the `minted_asset` summary: one row per distinct
@@ -9863,6 +10013,16 @@ not remove them), so testing liveness on `utxo` would read every output that
 ever held the asset; the spend table's primary key keeps the cost at one probe
 per holding. With an address filter the asset filter
 remains a per-row `EXISTS` over the already narrowed set.
+`UtxoWithOrderingQuery.AnyAsset` admits a UTxO holding any of several
+`(policy, optional name)` patterns, ANDed with `FilterByAsset`, and takes the
+same two forms with the identity conditions ORed. UTxO RPC `SearchUtxos` sets
+it for a composite predicate bounded by asset patterns that name a policy (an
+`all_of` child, or every matchable `any_of` branch). With no address bound
+the holdings drive, so such a predicate reads the asset's holdings instead of
+every live output; with an address bound the asset patterns are a per-row
+`EXISTS` over that address's outputs. The live UTxO set
+(`LedgerState.UtxosByAddressBoundedPage`) has no asset index and checks it
+against each decoded output.
 
 `AddressUTXOs` (exact address) pages through the API-mode `utxo_address`
 index once its startup backfill has completed: `UtxoRefsByIndexedAddressPage`
@@ -10312,6 +10472,10 @@ them while the IndexerDB is behind the ledger. `GetActivePoolKeyHashesPage`, `Ge
 `GetDrepsPage` apply their ordering and filters before returning rows and
 inherit cancellation from the request-backed read transaction. The pool pages
 count first and short-circuit offsets beyond the matching total.
+`GetActivePoolKeyHashesPage` orders by pool key, so neither `/pools` nor
+`/pools/extended` reads it: Blockfrost serves both in first-registration
+order, and both page in memory through the tip-cached
+`GetActivePoolKeyHashesOrdered` list.
 `GetDrepsPage` instead returns the matching total from the page statement
 (`COUNT(*) OVER ()`), so a non-empty page aggregates the delegation tables
 once; only an empty page past offset 0 issues a separate count. Every DRep

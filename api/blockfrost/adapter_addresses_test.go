@@ -71,6 +71,7 @@ func seedAddressOutput(
 	spentBy []byte,
 ) *models.Transaction {
 	t.Helper()
+	credentialTag, _ := models.StakeCredentialTagFromAddress(addr)
 	tx := &models.Transaction{
 		Hash:  txHash,
 		Slot:  slot,
@@ -81,7 +82,7 @@ func seedAddressOutput(
 			PaymentKey:    addr.PaymentKeyHash().Bytes(),
 			PaymentScript: models.PaymentScriptFromAddress(addr),
 			StakingKey:    stakingKeyOf(addr),
-			CredentialTag: 0,
+			CredentialTag: credentialTag,
 			AddedSlot:     slot,
 			Amount:        types.Uint64(amount),
 			Assets:        assets,
@@ -574,6 +575,29 @@ func TestNodeAdapterAddressTransactionsRejectForeignNetwork(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = adapter.AddressTransactions(
 		context.Background(), mainnet.String(), params,
+	)
+	require.ErrorIs(t, err, ErrInvalidAddress)
+}
+
+// Transaction history parses addresses as the other address routes do: a
+// stake address has no payment part and is rejected, as Blockfrost does,
+// rather than listing nothing.
+func TestNodeAdapterAddressTransactionsRejectStakeAddress(t *testing.T) {
+	t.Parallel()
+	adapter, _, _ := newDBBackedAdapter(t)
+	stake, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeNoneKey,
+		lcommon.AddressNetworkTestnet,
+		nil,
+		bytes.Repeat([]byte{0x87}, lcommon.AddressHashSize),
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		context.Background(), stake.String(), TransactionRangeParams{
+			Pagination: PaginationParams{
+				Count: 10, Page: 1, Order: PaginationOrderAsc,
+			},
+		},
 	)
 	require.ErrorIs(t, err, ErrInvalidAddress)
 }

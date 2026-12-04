@@ -330,6 +330,8 @@ A rollback changes a chain lineage, not just a height. The ledger identifies
 the surviving point, serializes against in-flight application, restores state
 and invalidates work derived from the discarded branch. A fresh iterator must
 resume from the surviving applied point rather than continue a stale read.
+The ledger publishes the restored tip and its evolving nonce together,
+reconstructing a pruned target nonce from a checkpoint before publication.
 
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
@@ -442,6 +444,18 @@ mempool, then starts enabled client services against ready dependencies.
 Failures unwind acquired resources. Normal shutdown stops consumers before
 the dependencies they use, and the host tears down providers in reverse
 start order.
+
+A provider may also run as a separate executable that serves its capability
+over gRPC on a private Unix socket. The host resolves it to the same typed
+service a compiled-in provider returns, so consumers do not know where a
+provider runs. The plugin process is untrusted until it proves it holds the
+host's one-time launch token; the host never sends the token to an unproven
+listener, and the contract versions must match exactly while the SDK is
+pre-1.0. A plugin that exits or stops answering keepalives is a fatal
+component failure: the node shuts down through its ordinary path, stopping
+providers in reverse start order. The process is launched through one command
+seam so a sandbox can wrap it. Protocol details are in the
+[plugin development reference](database/plugin/PLUGIN_DEVELOPMENT.md#out-of-process-providers).
 
 ### Live database lifecycle
 
