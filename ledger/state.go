@@ -2051,9 +2051,15 @@ type LedgerState struct {
 	// lock order and deadlocks the node. The eviction+floor read is
 	// atomic; a header admitted after the lock is released is handled by the next
 	// cleanup pass (the floor is a lower-watermark recomputed each pass). A
-	// point remains tracked while any fetched copy or restored marker owns it.
+	// point remains tracked while any fetched copy or restored marker owns it,
+	// until block apply consumes the whole entry
+	// (takeDeferredHeaderValidation), claims still held by other in-flight
+	// copies included.
 	deferredHeaderValidation map[string]deferredHeaderEntry
-	// Serializes marker writes made by admission and last-claim cleanup.
+	// Serializes marker writes made by admission and last-claim cleanup. It is
+	// held across the blob write and acquired before
+	// deferredHeaderValidationMu, which those paths take while holding it. The
+	// eviction path (deletePersistedDeferredMarkers) does not take it.
 	deferredHeaderMarkerWriteMu sync.Mutex
 	// deferredHeaderValidationFloor is the highest slot below which a block
 	// needs full header verification at apply even without a marker, because
