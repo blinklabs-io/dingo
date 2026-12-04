@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/sdk/plugin"
@@ -35,7 +37,7 @@ import (
 func main() {
 	if err := plugin.Serve(
 		plugin.Manifest{Name: "backup-fixture"},
-		backup.Implementation(&server{root: os.Args[1]}),
+		backup.Implementation(&server{root: filepath.Clean(os.Args[1])}),
 	); err != nil {
 		log.Fatal(err)
 	}
@@ -51,7 +53,51 @@ func (s *server) location(uri string) (string, error) {
 	if err != nil || u.Scheme != "backupfixture" || u.Host != "bucket" {
 		return "", status.Error(codes.InvalidArgument, "invalid destination")
 	}
-	return filepath.Join(s.root, u.Path), nil
+	dir := filepath.Join(s.root, filepath.FromSlash(u.Path))
+	if dir != s.root && !strings.HasPrefix(dir, s.root+string(filepath.Separator)) {
+		return "", status.Error(codes.InvalidArgument, "destination escapes root")
+	}
+	return dir, nil
+}
+
+// objectPath names one object directly inside dir.
+func objectPath(dir, name string) (string, error) {
+	if name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, `/\`) {
+		return "", status.Error(codes.InvalidArgument, "invalid object name")
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// requirePayloads checks that every payload the manifest declares is stored.
+// blob.bak is always present; metadata.sqlite and utxoset.bak are present
+// only when the manifest declares their bytes.
+func requirePayloads(dir, manifest string) error {
+	raw, err := os.ReadFile(manifest)
+	if err != nil {
+		return err
+	}
+	var m struct {
+		BlobBytes     int64 `json:"blobBytes"`
+		MetadataBytes int64 `json:"metadataBytes"`
+		UtxoSetBytes  int64 `json:"utxoSetBytes"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return status.Error(codes.InvalidArgument, "invalid manifest")
+	}
+	required := []string{"blob.bak"}
+	if m.MetadataBytes > 0 {
+		required = append(required, "metadata.sqlite")
+	}
+	if m.UtxoSetBytes > 0 {
+		required = append(required, "utxoset.bak")
+	}
+	for _, payload := range required {
+		if _, err := os.Stat(filepath.Join(dir, payload)); err != nil {
+			return status.Error(codes.FailedPrecondition, "manifest sent before payloads")
+		}
+	}
+	return nil
 }
 
 func (s *server) PutObject(
@@ -66,6 +112,10 @@ func (s *server) PutObject(
 		return status.Error(codes.InvalidArgument, "no object header")
 	}
 	dir, err := s.location(object.GetUri())
+	if err != nil {
+		return err
+	}
+	dest, err := objectPath(dir, object.GetName())
 	if err != nil {
 		return err
 	}
@@ -98,13 +148,11 @@ func (s *server) PutObject(
 		return err
 	}
 	if object.GetName() == "manifest.json" {
-		for _, payload := range []string{"blob.bak", "utxoset.bak"} {
-			if _, err := os.Stat(filepath.Join(dir, payload)); err != nil {
-				return status.Error(codes.FailedPrecondition, "manifest sent before payloads")
-			}
+		if err := requirePayloads(dir, tmp.Name()); err != nil {
+			return err
 		}
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, object.GetName())); err != nil {
+	if err := os.Rename(tmp.Name(), dest); err != nil {
 		return err
 	}
 	return stream.SendAndClose(&backup.PutObjectResponse{})
@@ -117,7 +165,11 @@ func (s *server) GetObject(
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(filepath.Join(dir, req.GetObject().GetName()))
+	path, err := objectPath(dir, req.GetObject().GetName())
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return status.Error(codes.NotFound, "object missing")
 	}

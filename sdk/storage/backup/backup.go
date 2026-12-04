@@ -22,8 +22,14 @@ import "github.com/blinklabs-io/dingo/sdk/plugin"
 // negotiation.
 const Capability = "storage.backup/v0"
 
-// Implementation prepares the destination server for plugin.Serve.
+// Implementation prepares the destination server for plugin.Serve. Like the
+// generated RegisterBackupDestinationServer, it panics when the server embeds
+// UnimplementedBackupDestinationServer by a nil pointer, so the mistake fails
+// at startup instead of in the first unimplemented RPC.
 func Implementation(server BackupDestinationServer) plugin.Implementation {
+	if t, ok := server.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
 	return plugin.Implementation{
 		Capability: Capability,
 		Service:    &BackupDestination_ServiceDesc,
