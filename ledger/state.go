@@ -1947,9 +1947,19 @@ type LedgerState struct {
 	// test can publish a new snapshot mid-lookup.
 	headerVerificationEpochLookupHook func()
 	// peerForkOpCertCheckedHook is a test seam, nil in production. It runs
-	// after a candidate's opcert counters are checked and before they are
-	// committed, so a test can publish a snapshot mid-check.
+	// after a candidate's opcert counters are checked and before the verdict
+	// is committed or returned, so a test can publish a snapshot mid-check.
 	peerForkOpCertCheckedHook func()
+	// unappliedBlockLimitOverride is a test seam, zero in production. A
+	// positive value replaces queuedChildUnappliedBlockLimit.
+	unappliedBlockLimitOverride int
+	// unappliedChainBlockReadHook is a test seam, nil in production. It runs
+	// for each chain block unappliedChainHeaders reads.
+	unappliedChainBlockReadHook func()
+	// unappliedHeaders holds the last unapplied chain stretch read for a
+	// queued child's opcert check, guarded by unappliedHeadersMutex.
+	unappliedHeadersMutex sync.Mutex
+	unappliedHeaders      unappliedHeaderWalk
 	// blockfetchContinuationPending prevents a chainsync handler from starting
 	// a competing batch in the short interval after the blockfetch subscriber
 	// schedules its next request on a worker. The worker must run outside the
@@ -1960,7 +1970,7 @@ type LedgerState struct {
 	blockfetchContinuationWG      sync.WaitGroup
 	forkCandidate                 *forkCandidate
 	headerPipelineConnId          ouroboros.ConnectionId // connection that currently owns the queued header/blockfetch pipeline
-	pendingBlockfetchEvents       []BlockfetchEvent
+	pendingBlockfetchEvents       []pendingBlockfetchEvent
 	activeBlockfetchStart         time.Time           // when RequestRange was issued (for latency measurement)
 	firstBlockReceived            bool                // true after latency sample recorded for this batch
 	shadowBlockReceivedHashes     map[string]struct{} // blocks delivered this batch (dedup shadow vs primary)
@@ -2050,10 +2060,17 @@ type LedgerState struct {
 	// takeDeferredHeaderValidation, so holding it across that write inverts the
 	// lock order and deadlocks the node. The eviction+floor read is
 	// atomic; a header admitted after the lock is released is handled by the next
-	// cleanup pass (the floor is a lower-watermark recomputed each pass). Each
-	// value is the connection that supplied the block, or the zero value when
-	// unknown (markers restored after a restart carry none).
-	deferredHeaderValidation map[string]ouroboros.ConnectionId
+	// cleanup pass (the floor is a lower-watermark recomputed each pass). A
+	// point remains tracked while any fetched copy or restored marker owns it,
+	// until block apply consumes the whole entry
+	// (takeDeferredHeaderValidation), claims still held by other in-flight
+	// copies included.
+	deferredHeaderValidation map[string]deferredHeaderEntry
+	// Serializes marker writes made by admission and last-claim cleanup. It is
+	// held across the blob write and acquired before
+	// deferredHeaderValidationMu, which those paths take while holding it. The
+	// eviction path (deletePersistedDeferredMarkers) does not take it.
+	deferredHeaderMarkerWriteMu sync.Mutex
 	// deferredHeaderValidationFloor is the highest slot below which a block
 	// needs full header verification at apply even without a marker, because
 	// its marker may have been evicted to bound the set. Guarded by
@@ -15654,6 +15671,25 @@ func (ls *LedgerState) UtxoByRef(
 	return ls.utxoByRefForValidation(txId, outputIdx, nil)
 }
 
+// UtxoByRefIncludingSpent returns the output txId#outputIdx whether or not it
+// has been spent. A spent output is rebuilt from the body of the transaction
+// that produced it, so it is unavailable once that block's body has expired.
+// An output the ledger has never applied reports database.ErrUtxoNotFound.
+func (ls *LedgerState) UtxoByRefIncludingSpent(
+	ctx context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	utxo, err := ls.utxoIncludingSpent(ctx, nil, txId, outputIdx)
+	if err != nil {
+		return nil, err
+	}
+	if utxo == nil {
+		return nil, database.ErrUtxoNotFound
+	}
+	return utxo, nil
+}
+
 // UtxosByRefs returns the live UTxOs matching the given references in a
 // single batch. Refs with no matching live UTxO are simply absent from the
 // result.
@@ -16970,7 +17006,12 @@ func (l *evaluationLimiter) acquire(ctx context.Context) (func(), error) {
 }
 
 // EvaluateTx evaluates the scripts in the provided transaction and returns the calculated
-// fee, per-redeemer ExUnits, and total ExUnits.
+// fee, per-redeemer ExUnits, and total ExUnits. For a transaction decoded
+// from its wire CBOR, the fee is the minimum fee of the transaction with the
+// evaluated ExUnits written into its redeemers, so it does not depend on the
+// placeholder units the submitted transaction carries. A transaction whose
+// witness set has no stored CBOR, or whose redeemers cannot be walked, is
+// sized as submitted.
 //
 //nolint:contextcheck // Preserve the public context-free compatibility method.
 func (ls *LedgerState) EvaluateTx(

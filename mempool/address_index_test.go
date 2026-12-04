@@ -1160,3 +1160,36 @@ func TestAddressIndexInputWithNoLiveOutputIsLeftOut(t *testing.T) {
 	require.True(t, ok)
 	requireIndexMatchesPool(t, m)
 }
+
+func TestPendingOutputSurvivesPoolSpend(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		v := newResolvingValidator()
+		m := newIndexTestPool(t, v, useDAG, nil)
+		parentPayee, funder := indexTestAddress(t, 1), indexTestAddress(t, 3)
+		fundIn := indexTxInput{hash: [32]byte{0xc5}}
+		v.confirm(fundIn, funder)
+
+		parentRaw, parentTx := buildIndexTx(t, indexTxSpec{
+			inputs:  []indexTxInput{fundIn},
+			outputs: []lcommon.Address{parentPayee},
+		})
+		require.NoError(t, m.AddTransaction(
+			context.Background(), uint(conway.EraIdConway), parentRaw,
+		))
+		addIndexTx(t, m, indexTxSpec{
+			inputs: []indexTxInput{{
+				hash: [32]byte(parentTx.Hash().Bytes()),
+			}},
+			outputs: []lcommon.Address{indexTestAddress(t, 2)},
+		})
+
+		out, ok := m.PendingOutput(parentTx.Hash(), 0)
+		require.True(t, ok, "a pool output spent by another pool transaction")
+		require.Equal(t, parentPayee.String(), out.Address().String())
+		_, ok = m.PendingOutput(parentTx.Hash(), 1)
+		require.False(t, ok)
+		_, ok = m.PendingOutput(lcommon.Blake2b256(fundIn.hash), 0)
+		require.False(t, ok, "a ledger output is not a pool output")
+	})
+}

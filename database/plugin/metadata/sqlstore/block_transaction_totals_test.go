@@ -70,7 +70,7 @@ func TestBlockTransactionTotalsSumsOutputsAndFees(t *testing.T) {
 	totals, err := store.GetBlockTransactionTotals(hash, nil)
 	require.NoError(t, err)
 	require.Equal(t, models.BlockTransactionTotals{
-		Output: "10000", Fees: "35",
+		Output: "10000", Fees: "35", TxCount: 5,
 	}, totals)
 }
 
@@ -106,7 +106,9 @@ func TestBlockTransactionTotalsQueryIsIndexBacked(t *testing.T) {
 func BenchmarkBlockTransactionTotals(b *testing.B) {
 	store := newMigratedSQLiteStore(b)
 	hash := seedBlockAmountRows(b, store, 1000)
-	want := models.BlockTransactionTotals{Output: "2000000", Fees: "7000"}
+	want := models.BlockTransactionTotals{
+		Output: "2000000", Fees: "7000", TxCount: 1000,
+	}
 	project := func() (models.BlockTransactionTotals, error) {
 		return store.GetBlockTransactionTotals(hash, nil)
 	}
@@ -124,7 +126,7 @@ func BenchmarkBlockTransactionTotals(b *testing.B) {
 			}
 		}
 		return models.BlockTransactionTotals{
-			Output: output.String(), Fees: fees.String(),
+			Output: output.String(), Fees: fees.String(), TxCount: len(txs),
 		}, nil
 	}
 	for _, test := range []struct {
