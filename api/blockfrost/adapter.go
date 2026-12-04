@@ -1228,7 +1228,7 @@ func (a *NodeAdapter) Asset(
 		Fingerprint: lcommon.NewAssetFingerprint(
 			policyIDBytes, assetName,
 		).String(),
-		Quantity:        strconv.FormatUint(quantity, 10),
+		Quantity:        quantity.String(),
 		MintOrBurnCount: mintOrBurnCount,
 	}
 	if len(initialMintTxHash) > 0 {
@@ -1355,7 +1355,7 @@ func (a *NodeAdapter) AssetAddresses(
 	for i := range rows {
 		holders[i] = AssetHolderInfo{
 			Address:  string(rows[i].Address),
-			Quantity: strconv.FormatUint(rows[i].Quantity, 10),
+			Quantity: rows[i].Quantity.String(),
 		}
 	}
 	return holders, total, nil

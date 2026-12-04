@@ -17,6 +17,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"math/big"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -2905,21 +2906,23 @@ type MetadataStore interface {
 	) (bool, error)
 
 	// GetAssetQuantityByPolicyAndName returns the sum of live quantities for
-	// the provided policy ID and asset name across all matching UTxOs.
+	// the provided policy ID and asset name across all matching UTxOs. The
+	// sum is exact and can exceed 64 bits; it is never nil.
 	GetAssetQuantityByPolicyAndName(
 		lcommon.Blake2b224,
 		[]byte, // assetName
 		types.Txn,
-	) (uint64, error)
+	) (*big.Int, error)
 
 	// GetAssetQuantitiesByPolicyAndName returns the sum of live quantities
 	// for each asset, aligned with the input; an asset with no live holding
-	// totals zero. It reads every asset with a bounded number of statements
-	// rather than one per asset.
+	// totals zero. Each sum is exact, can exceed 64 bits, and is never nil.
+	// It reads every asset with a bounded number of statements rather than
+	// one per asset.
 	GetAssetQuantitiesByPolicyAndName(
 		[]models.MintedAsset,
 		types.Txn,
-	) ([]uint64, error)
+	) ([]*big.Int, error)
 
 	// GetAssetMintBurnInfo returns the hash of the earliest transaction that
 	// minted the asset (its initial mint) and the total number of recorded
