@@ -2575,7 +2575,11 @@ epoch). `GetPendingRewardCreditRounds` and
 `SetPendingRewardCreditRounds` read and replace the table rows.
 `ClaimUnfoldedRewardCredits` selects the ids on the pending index first and
 then reads the rows by primary key, so a claim, including an empty one, does not
-visit every spendable, unguarded row.
+visit every spendable, unguarded row. On SQLite the row read names the table
+`NOT INDEXED`: statistics taken while the table was small put a few rows behind
+each epoch, and with them SQLite searched
+`idx_reward_account_output_epoch_pool_cred_type` for every credited round to
+keep the listed ids.
 `DeleteRewardStateAfterSlot` drops every round whose `boundary_slot` is after
 the rollback slot and clears `folded` on its surviving outputs. It also zeroes
 `reward_ada_pots.rewards` for every pots epoch from 2 up whose snapshot epoch
@@ -5155,9 +5159,11 @@ valid transaction body debits a reward account, the deriver folds that
 account's credits into its balance with the journal rows a boundary credit
 writes. This follows replay order in ranking blocks and certified Leios
 closures, including Dijkstra children. At the start of each batch it also
-folds one chunk (5000 credits) of the oldest credited round older than the
-newest two (`compactRewardCredits`), which bounds the unfolded set the readers
-add. A rollback clears the folded flags and removes the journal rows of the
+folds every credit of the credited rounds older than the newest two, 5000
+credits per claim (`compactRewardCredits`), which bounds the unfolded set the
+readers add to about two rounds. A batch can span most of an epoch where blocks
+are near-empty, so folding one chunk per batch would fall behind the credits
+each epoch adds. A rollback clears the folded flags and removes the journal rows of the
 rounds it passes.
 
 `pparam_update`, certificates, transactions and UTxOs are derived by block
