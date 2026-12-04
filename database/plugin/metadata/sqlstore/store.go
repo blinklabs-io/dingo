@@ -290,7 +290,8 @@ type Store struct {
 	// plannerStatsMu.
 	plannerStatsScaledSizes map[string]int64
 	// plannerStatsReloadDue is set once a catch-up pass has committed
-	// rescaled statistics and cleared once every connection has loaded them.
+	// rescaled or re-analyzed statistics, even if the pass then failed, and
+	// cleared once every connection has loaded them.
 	// Guarded by plannerStatsMu.
 	plannerStatsReloadDue bool
 

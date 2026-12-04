@@ -220,7 +220,9 @@ which were counted at the old size, and reloads the statistics on the write
 connection and the read pool. SQLite records a zero count for an index or table
 that was empty when analyzed, and a zero stays zero under any scale, so each
 zero entry of a table that now holds rows is analyzed again on its own, bounded
-like a full pass. Statistics taken when `transaction` held a few
+like a full pass. The rescale and each of those analyzes commit before the
+reload, so when a pass fails after any of them the reload stays due, and the
+next pass reloads even though it finds the counts already matching. Statistics taken when `transaction` held a few
 rows otherwise turn the writer's hash lookups (`GetTransactionIdentitiesByHash`,
 `GetUtxoSpendLookup`) into full scans of `transaction`. A catch-up pass does
 not reset the growth an epoch pass is gated on. Only an API node's IndexerDB, which holds the API history, has a

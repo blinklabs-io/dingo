@@ -1003,6 +1003,46 @@ func TestOptimizePlannerStatsCatchUpRetriesAFailedReload(t *testing.T) {
 	require.NotContains(t, plan, "SCAN", plan)
 }
 
+// The rescale commits before the pass analyzes the entries recorded empty.
+// When that analyze fails, the committed counts still need loading: the next
+// pass finds them matching the tables and must reload them anyway.
+func TestOptimizePlannerStatsCatchUpReloadsAfterAFailedAnalyze(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertTransactions(t, store.writeDB, 3)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertTransactions(t, store.writeDB, 50_000)
+	require.Contains(t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"fixture must show the stale-statistics scan")
+	// A zero-count entry naming no index makes the analyze of the empty
+	// entries fail after the rescale has committed.
+	_, err = store.writeDB.Exec(
+		"INSERT INTO sqlite_stat1 (tbl, idx, stat) " +
+			"VALUES ('transaction', 'idx_absent', '0')",
+	)
+	require.NoError(t, err)
+
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.ErrorContains(t, err, "idx_absent")
+	_, err = store.writeDB.Exec(
+		"DELETE FROM sqlite_stat1 WHERE idx = 'idx_absent'",
+	)
+	require.NoError(t, err)
+
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	for name, db := range map[string]*sql.DB{
+		"write": store.writeDB, "read": store.readDB,
+	} {
+		plan := identityLookupPlan(t, db)
+		require.Contains(t, plan, "idx_transaction_hash", "%s: %s", name, plan)
+		require.NotContains(t, plan, "SCAN", "%s: %s", name, plan)
+	}
+}
+
 // SQLite records a zero count for a partial index that is empty when it is
 // analyzed. Scaling keeps a zero at zero, so a catch-up pass must analyze such
 // an index again once its table has grown, or the planner keeps treating it as

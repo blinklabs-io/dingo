@@ -392,10 +392,11 @@ func (s *Store) rescalePlannerStats(
 		return s.plannerStatsFailed(trigger, started, result, err)
 	}
 	changed, rows, err := sqliteRescaleStat1(ctx, conn, sizes)
-	// The rescale commits before the reload, so a failed reload leaves
-	// sqlite_stat1 already matching sizes: the next pass would find nothing
-	// to change and never load it. The reload stays due until it succeeds.
-	if err == nil && changed {
+	// The rescale and each analyze commit before the reload, so a pass that
+	// fails after them leaves sqlite_stat1 already matching sizes: the next
+	// pass would find nothing to change and never load it. The reload stays
+	// due until it succeeds, even when this pass ends in an error.
+	if changed {
 		s.plannerStatsReloadDue = true
 	}
 	changed = s.plannerStatsReloadDue
@@ -503,7 +504,8 @@ func sqliteRescaleStat1(
 		if err := tx.Commit(); err != nil {
 			return false, 0, fmt.Errorf("commit statistics rescale: %w", err)
 		}
-		return analyzeEmptyStat1(ctx, conn, empty, len(stat1))
+		analyzed, err := analyzeEmptyStat1(ctx, conn, empty)
+		return analyzed, len(stat1), err
 	}
 	if stat4 > 0 {
 		for tbl := range scaled {
@@ -517,10 +519,8 @@ func sqliteRescaleStat1(
 	if err := tx.Commit(); err != nil {
 		return false, 0, fmt.Errorf("commit statistics rescale: %w", err)
 	}
-	if _, _, err := analyzeEmptyStat1(ctx, conn, empty, len(stat1)); err != nil {
-		return false, 0, err
-	}
-	return true, len(stat1), nil
+	_, err = analyzeEmptyStat1(ctx, conn, empty)
+	return true, len(stat1), err
 }
 
 // stat1FewDistinct is the most distinct values a column prefix may have held
@@ -556,19 +556,20 @@ func scaleStat1(row stat1Row, growth float64) string {
 }
 
 // analyzeEmptyStat1 analyzes each of names, the zero-count sqlite_stat1
-// entries of tables that now hold rows, and reports whether there were any.
+// entries of tables that now hold rows, and reports whether it analyzed any.
+// Each ANALYZE commits on its own, so a failure still reports the ones before
+// it.
 func analyzeEmptyStat1(
 	ctx context.Context,
 	conn *sql.Conn,
 	names []string,
-	rows int,
-) (bool, int, error) {
-	for _, name := range names {
+) (bool, error) {
+	for i, name := range names {
 		if err := sqliteBoundedAnalyzeTarget(ctx, conn, name); err != nil {
-			return false, 0, fmt.Errorf("analyze %s: %w", name, err)
+			return i > 0, fmt.Errorf("analyze %s: %w", name, err)
 		}
 	}
-	return len(names) > 0, rows, nil
+	return len(names) > 0, nil
 }
 
 // readStat1 reads the sqlite_stat1 rows whose stat starts with an entry
