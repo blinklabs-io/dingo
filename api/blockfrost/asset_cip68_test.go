@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -210,6 +211,80 @@ func TestNodeAdapterAssetReadsCIP68ReferenceDatum(t *testing.T) {
 	assert.Equal(t, "CIP68v1", *info.OnchainMetadataStandard)
 	require.NotNil(t, info.OnchainMetadata)
 	assertJSONMetadata(t, ovo78Metadata, *info.OnchainMetadata)
+}
+
+// A user token whose reference datum fails CIP-68 validation reports the
+// CIP-25 metadata of its mint transaction instead, as Blockfrost does.
+func TestNodeAdapterAssetFallsBackToCIP25OnInvalidCIP68(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	policy := bytes.Repeat([]byte{0x9e}, 28)
+	policyHex := hex.EncodeToString(policy)
+	user, _ := hex.DecodeString("000de1406f766f3738")
+	ref, _ := hex.DecodeString("000643b06f766f3738")
+	encode := func(v any) []byte {
+		b, err := cbor.Encode(v)
+		require.NoError(t, err)
+		return b
+	}
+
+	// CIP-25 v2 keys the asset by its name bytes, which Go maps cannot hold.
+	label721 := slices.Concat(
+		[]byte{0xa2}, encode(policyHex),
+		[]byte{0xa1}, encode(user), encode(map[string]any{"name": "OVO 78"}),
+		encode("version"), encode(2),
+	)
+	mint := &models.Transaction{
+		Hash:     fill32(0xb4),
+		Slot:     9,
+		Valid:    true,
+		Metadata: slices.Concat([]byte{0xa1}, encode(uint64(721)), label721),
+	}
+	insertAdapterTransaction(t, raw, mint)
+	_, err := raw.Exec(`
+INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
+VALUES (?, ?, ?, ?, 9, '1', 0)`, mint.Hash, policy, user, []byte("fp"))
+	require.NoError(t, err)
+
+	holder, _, _ := testKeyAddress(t, 0x24, 0x25)
+	seedAddressOutput(
+		t,
+		raw,
+		db,
+		holder,
+		bytes.Repeat([]byte{0xb5}, 32),
+		10,
+		2_000_000,
+		[]models.Asset{{PolicyId: policy, Name: user, Amount: types.Uint64(1)}},
+		nil,
+	)
+	refTx := bytes.Repeat([]byte{0xb6}, 32)
+	locker, _, _ := testKeyAddress(t, 0x26, 0)
+	seedAddressOutput(
+		t,
+		raw,
+		db,
+		locker,
+		refTx,
+		11,
+		2_000_000,
+		[]models.Asset{{PolicyId: policy, Name: ref, Amount: types.Uint64(1)}},
+		nil,
+	)
+	// Constr 0 [{"name": "Token"}, 1]: an NFT without the required image.
+	datum, err := hex.DecodeString("d8799fa1446e616d6545546f6b656e01ff")
+	require.NoError(t, err)
+	output := encodeInlineDatumOutput(t, locker.Bytes, datum)
+	require.NoError(t, db.BlobTxn(true).Do(func(txn *database.Txn) error {
+		return db.Blob().SetUtxo(txn.Blob(), refTx, 0, output)
+	}))
+
+	info, err := adapter.Asset(t.Context(), policyHex, user)
+	require.NoError(t, err)
+	require.NotNil(t, info.OnchainMetadataStandard)
+	assert.Equal(t, onchainMetadataStandardCIP25v2, *info.OnchainMetadataStandard)
+	require.NotNil(t, info.OnchainMetadata)
+	assertJSONMetadata(t, `{"name":"OVO 78"}`, *info.OnchainMetadata)
 }
 
 func encodeInlineDatumOutput(
