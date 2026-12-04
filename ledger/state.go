@@ -17022,7 +17022,10 @@ func (l *evaluationLimiter) acquire(ctx context.Context) (func(), error) {
 // evaluated ExUnits written into its redeemers, so it does not depend on the
 // placeholder units the submitted transaction carries. A transaction whose
 // witness set has no stored CBOR, or whose redeemers cannot be walked, is
-// sized as submitted.
+// sized as submitted. When a redeemer fails, the returned error wraps an
+// *eras.RedeemerEvaluationError, which callers reach with errors.As; it carries
+// the succeeded redeemers' units, their total, and the fee priced with each
+// failed redeemer's submitted units.
 //
 //nolint:contextcheck // Preserve the public context-free compatibility method.
 func (ls *LedgerState) EvaluateTx(
