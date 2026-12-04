@@ -18,6 +18,7 @@ package experiment
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -78,10 +79,13 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 			IOProfileResolutionInputsRepresented: 22,
 			IOProfileResolutionNotApplicable:     8,
 		},
-		"profilesPlutuscall":   {IOProfileResolutionInputsRepresented: 13},
-		"profilesK3":           {IOProfileResolutionInputsRepresented: 3},
-		"profilesModel":        {IOProfileResolutionInputsRepresented: 4},
-		"profilesChainsync":    {IOProfileResolutionMissingContract: 4},
+		"profilesPlutuscall": {IOProfileResolutionInputsRepresented: 13},
+		"profilesK3":         {IOProfileResolutionInputsRepresented: 3},
+		"profilesModel":      {IOProfileResolutionInputsRepresented: 4},
+		"profilesChainsync": {
+			IOProfileResolutionInputsRepresented: 2,
+			IOProfileResolutionMissingContract:   2,
+		},
 		"profilesIdle":         {IOProfileResolutionInputsRepresented: 2},
 		"profilesTracerOnly":   {IOProfileResolutionNotApplicable: 1},
 		"profilesDense":        {IOProfileResolutionInputsRepresented: 1},
@@ -305,8 +309,7 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 		{
 			name: "chainsync Dingo-only scenario", profile: "chainsync-early-byron-notracer",
 			family: "profilesChainsync", population: IOProfilePopulationDefined,
-			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "measurement and evidence lifecycle",
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 		{
 			name: "tracer-only scenario", profile: "tracer-only",
@@ -389,24 +392,24 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 func TestChainSyncInventoryNamesExactRemainingContract(t *testing.T) {
 	t.Parallel()
 	base := "reference ChainSync coordinates and certified immutable-prefix identities are represented; "
-	want := map[string]string{
-		"chainsync-early-byron": base +
-			IOProfileChainSyncTracerExecutionBlocker,
-		"chainsync-early-byron-notracer": base +
-			IOProfileChainSyncExecutionBlocker,
-		"chainsync-early-alonzo": base +
-			IOProfileChainSyncTracerExecutionBlocker,
-		"chainsync-early-alonzo-notracer": base +
-			IOProfileChainSyncExecutionBlocker,
+	want := map[string]IOProfileResolutionInputContract{
+		"chainsync-early-byron": {
+			State:  IOProfileResolutionMissingContract,
+			Reason: base + IOProfileChainSyncTracerExecutionBlocker,
+		},
+		"chainsync-early-byron-notracer": chainsyncProfileResolution,
+		"chainsync-early-alonzo": {
+			State:  IOProfileResolutionMissingContract,
+			Reason: base + IOProfileChainSyncTracerExecutionBlocker,
+		},
+		"chainsync-early-alonzo-notracer": chainsyncProfileResolution,
 	}
 	for _, entry := range IOProfileCatalog() {
-		reason, ok := want[entry.Name]
+		contract, ok := want[entry.Name]
 		if !ok {
 			continue
 		}
-		require.Equal(t, IOProfileResolutionMissingContract,
-			entry.ResolutionInputContract.State)
-		require.Equal(t, reason, entry.ResolutionInputContract.Reason)
+		require.Equal(t, contract, entry.ResolutionInputContract)
 		delete(want, entry.Name)
 	}
 	require.Empty(t, want)
@@ -428,12 +431,11 @@ func TestIOProfileCatalogPinsChainSyncReferenceCoordinates(t *testing.T) {
 		entry := ioProfileCatalogByName[name]
 		require.True(t, reference.equal(entry.ChainSyncReference), name)
 		require.Equal(t, "chainsync", entry.Scenario, name)
-		require.Equal(
-			t,
-			IOProfileResolutionMissingContract,
-			entry.ResolutionInputContract.State,
-			name,
-		)
+		wantState := IOProfileResolutionMissingContract
+		if strings.HasSuffix(name, "-notracer") {
+			wantState = IOProfileResolutionInputsRepresented
+		}
+		require.Equal(t, wantState, entry.ResolutionInputContract.State, name)
 		require.Equal(
 			t,
 			reference.ChainDBServer.MainnetChunk,

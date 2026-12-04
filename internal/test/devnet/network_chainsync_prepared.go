@@ -25,6 +25,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,8 +33,12 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
+	db "github.com/blinklabs-io/bark/proto/v1alpha1/database"
+	dbconnect "github.com/blinklabs-io/bark/proto/v1alpha1/database/databasev1alpha1connect"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/immutable"
+	dblifecycle "github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/node"
@@ -85,17 +90,28 @@ type chainSyncEvidence interface {
 }
 
 type chainSyncDeps struct {
-	states       *chainSyncStateOwner
-	prepareState func(string) error
-	loadConfig   func(ExperimentNode, chainSyncTopologyExpectation) (*config.Config, error)
-	resolve      func(context.Context, mithril.BootstrapConfig, uint64) (*mithril.CertifiedImmutablePrefix, error)
-	materialize  func(context.Context, mithril.BootstrapConfig, *mithril.CertifiedImmutablePrefix) (chainSyncMaterialization, error)
-	replay       func(context.Context, *config.Config, *immutable.ImmutableDb, ocommon.Point) error
-	start        func(context.Context, ExperimentNode) (chainSyncProcess, error)
-	startGated   func(context.Context, ExperimentNode) (chainSyncProcess, error)
-	waitPoint    func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) (chainSyncPointObservation, error)
-	record       func(string, any) error
-	evidence     chainSyncEvidence
+	states                 *chainSyncStateOwner
+	prepareState           func(string) error
+	loadConfig             func(ExperimentNode, chainSyncTopologyExpectation) (*config.Config, error)
+	resolve                func(context.Context, mithril.BootstrapConfig, uint64) (*mithril.CertifiedImmutablePrefix, error)
+	materialize            func(context.Context, mithril.BootstrapConfig, *mithril.CertifiedImmutablePrefix) (chainSyncMaterialization, error)
+	replay                 func(context.Context, *config.Config, *immutable.ImmutableDb, ocommon.Point) error
+	start                  func(context.Context, ExperimentNode) (chainSyncProcess, error)
+	startGated             func(context.Context, ExperimentNode) (chainSyncProcess, error)
+	waitPoint              func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) (chainSyncPointObservation, error)
+	waitSlot               func(context.Context, ExperimentNode, chainSyncProcess, uint64) (mithrilidentity.Point, error)
+	snapshot               func(context.Context, ExperimentNode, chainSyncProcess, *config.Config, uint64, mithrilidentity.Point) (string, error)
+	deleteSnapshot         func(context.Context, ExperimentNode, chainSyncProcess, *config.Config, string) error
+	record                 func(string, any) error
+	evidence               chainSyncEvidence
+	now                    func() time.Time
+	snapshotNow            func() time.Time
+	publishSnapshotOutcome func()
+}
+
+type chainSyncSnapshotOutcome struct {
+	err         error
+	completedAt time.Time
 }
 
 type chainSyncStateOwner struct {
@@ -263,7 +279,8 @@ func (p NetworkExperiment) validatePreparedChainSync() error {
 			n.PID != 0 || n.StatePolicy != "fresh" || !n.Endpoint.IsDingo ||
 			n.Endpoint.IsReference || n.Endpoint.Name != n.Process.Name ||
 			n.Endpoint.Address == "" || n.Endpoint.Role != "" ||
-			n.Endpoint.Container != "" || n.NtC == "" || n.Eligible ||
+			n.Endpoint.Container != "" || n.NtC == "" ||
+			n.Eligible != (role == experiment.IOProfileChainSyncRoleExplorer) ||
 			n.ProfileName != "" || n.RequireNative || n.RequiredPoint != nil ||
 			n.Outcomes != nil || n.MempoolSampling != nil ||
 			n.GoRuntimeSampling != nil || n.ReferenceTxConfiguration != nil ||
@@ -333,7 +350,11 @@ func (p NetworkExperiment) validatePreparedChainSync() error {
 	if len(seen) != 2 {
 		return errors.New("prepared ChainSync role binding is incomplete")
 	}
-	return p.IOProfile.ValidatePreparedChainSync(declaredInputs)
+	return p.IOProfile.ValidatePreparedChainSync(
+		p.MeasurementNS,
+		plan.Explorer,
+		declaredInputs,
+	)
 }
 
 func (p NetworkExperiment) chainSyncNode(name string) (ExperimentNode, error) {
@@ -441,6 +462,9 @@ func runPreparedChainSyncExperiment(
 	if serverBootstrap.PinnedDigest != explorerBootstrap.PinnedDigest {
 		return errors.New("ChainSync roles select different Mithril artifacts")
 	}
+	if err = validateChainSyncSnapshotRuntime(p, serverCfg, explorerCfg); err != nil {
+		return err
+	}
 	reference := p.IOProfile.ChainSync
 	serverPrefix, err := deps.resolve(
 		ctx, serverBootstrap, reference.ChainDBServer.MainnetChunk,
@@ -532,7 +556,50 @@ func runPreparedChainSyncExperiment(
 		cancelExplorerStart()
 		return fmt.Errorf("recording ChainSync readiness: %w", err)
 	}
-	measurementStart := time.Now()
+	measurementStart := deps.now()
+	completionDeadlineCtx, cancelCompletionDeadline := context.WithDeadline(
+		ctx,
+		measurementStart.Add(time.Duration(p.MeasurementNS)),
+	)
+	completionCtx, cancelCompletion := context.WithCancelCause(
+		completionDeadlineCtx,
+	)
+	startSnapshots := make(chan struct{})
+	snapshotResult := make(chan chainSyncSnapshotOutcome, 1)
+	go func() {
+		select {
+		case <-completionCtx.Done():
+			outcome := chainSyncSnapshotOutcome{
+				err: context.Cause(completionCtx), completedAt: deps.snapshotNow(),
+			}
+			if deps.publishSnapshotOutcome != nil {
+				deps.publishSnapshotOutcome()
+			}
+			snapshotResult <- outcome
+			return
+		case <-startSnapshots:
+		}
+		snapshotErr := runPreparedChainSyncSnapshots(
+			completionCtx,
+			p,
+			explorer,
+			explorerProcess,
+			explorerCfg,
+			explorerPrefix.Tip.Slot,
+			serverPrefix.Tip.Slot,
+			deps,
+		)
+		outcome := chainSyncSnapshotOutcome{
+			err: snapshotErr, completedAt: deps.snapshotNow(),
+		}
+		if snapshotErr != nil {
+			cancelCompletion(snapshotErr)
+		}
+		if deps.publishSnapshotOutcome != nil {
+			deps.publishSnapshotOutcome()
+		}
+		snapshotResult <- outcome
+	}()
 	err = explorerProcess.ReleaseStartGate(func() error {
 		return deps.evidence.Start(
 			measurementStart,
@@ -541,29 +608,66 @@ func runPreparedChainSyncExperiment(
 	})
 	cancelExplorerStart()
 	if err != nil {
+		cancelCompletion(err)
+		snapshotOutcome := <-snapshotResult
+		cancelCompletionDeadline()
 		return fmt.Errorf(
 			"releasing ChainSync explorer after measurement boundary: %w",
-			err,
+			errors.Join(err, snapshotOutcome.err),
 		)
 	}
-	completionCtx, cancelCompletion := context.WithDeadline(
-		ctx,
-		measurementStart.Add(time.Duration(p.MeasurementNS)),
-	)
+	close(startSnapshots)
 	observed, err := deps.waitPoint(
 		completionCtx,
 		explorer,
 		explorerProcess,
 		serverPrefix.Tip,
 	)
-	cancelCompletion()
+	targetObservedAt := deps.now()
+	var pointFailureCause error
+	if err != nil {
+		pointFailureCause = fmt.Errorf(
+			"prepared ChainSync point wait failed: %w",
+			err,
+		)
+		cancelCompletion(pointFailureCause)
+	}
+	boundaryErr := errors.New(
+		"prepared ChainSync snapshots did not complete before target observation",
+	)
+	if pointFailureCause == nil {
+		cancelCompletion(boundaryErr)
+	}
+	snapshotOutcome := <-snapshotResult
+	snapshotErr := snapshotOutcome.err
+	cancelCompletionDeadline()
+	if pointFailureCause == nil &&
+		(snapshotOutcome.completedAt.IsZero() ||
+			snapshotOutcome.completedAt.After(targetObservedAt)) {
+		return fmt.Errorf(
+			"running prepared ChainSync snapshots: %w",
+			errors.Join(boundaryErr, snapshotErr),
+		)
+	}
+	if snapshotErr != nil && (pointFailureCause == nil ||
+		!errors.Is(snapshotErr, pointFailureCause)) {
+		return fmt.Errorf(
+			"running prepared ChainSync snapshots: %w",
+			snapshotErr,
+		)
+	}
 	if err != nil {
 		return fmt.Errorf("waiting for ChainSync explorer completion: %w", err)
 	}
-	measurementEnd := time.Now()
+	if snapshotErr != nil {
+		return fmt.Errorf(
+			"running prepared ChainSync snapshots: %w",
+			snapshotErr,
+		)
+	}
 	if err = deps.evidence.End(
 		measurementStart,
-		measurementEnd,
+		targetObservedAt,
 		time.Duration(p.MeasurementNS),
 		serverPrefix.Identity().Tip,
 		observed,
@@ -648,11 +752,420 @@ func productionChainSyncDeps(
 			)
 		},
 		waitPoint: awaitChainSyncPoint,
+		waitSlot:  awaitChainSyncSlot,
+		snapshot: func(ctx context.Context, n ExperimentNode, process chainSyncProcess, cfg *config.Config, slot uint64, observed mithrilidentity.Point) (string, error) {
+			return createPreparedChainSyncSnapshot(
+				ctx, n, process, cfg, slot, observed, journal,
+			)
+		},
+		deleteSnapshot: func(ctx context.Context, n ExperimentNode, process chainSyncProcess, cfg *config.Config, id string) error {
+			return deletePreparedChainSyncSnapshot(
+				ctx, n, process, cfg, id, journal,
+			)
+		},
 		record: func(kind string, data any) error {
 			return journal.Append("controller", 0, kind, time.Now(), data)
 		},
-		evidence: evidence,
+		evidence:    evidence,
+		now:         time.Now,
+		snapshotNow: time.Now,
 	}
+}
+
+func validateChainSyncSnapshotRuntime(
+	p NetworkExperiment,
+	serverCfg *config.Config,
+	explorerCfg *config.Config,
+) error {
+	if serverCfg.BarkPort != 0 ||
+		serverCfg.DatabaseLifecycle.SnapshotDir != "" {
+		return errors.New(
+			"prepared ChainSync support server must not expose snapshot lifecycle",
+		)
+	}
+	if explorerCfg.BarkPort == 0 ||
+		!filepath.IsAbs(explorerCfg.DatabaseLifecycle.SnapshotDir) {
+		return errors.New(
+			"prepared ChainSync explorer lacks its manual snapshot lifecycle",
+		)
+	}
+	if _, err := preparedChainSyncDatabaseAddress(explorerCfg); err != nil {
+		return err
+	}
+	settings, ok := p.IOProfile.NodeSettings[p.ChainSyncPrepared.Explorer]
+	if !ok || settings.StorageBackend != fmt.Sprintf(
+		"blob=%s;metadata=%s",
+		explorerCfg.Plugins.Storage.Blob.Provider,
+		explorerCfg.Plugins.Storage.Metadata.Provider,
+	) || settings.StorageBackend != experiment.IOProfileDingoCoreStorage ||
+		settings.TracingMode != experiment.IOProfileDingoTracingDisabled ||
+		explorerCfg.Tracing || explorerCfg.TracingStdout {
+		return errors.New(
+			"prepared ChainSync measured-node settings differ from runtime",
+		)
+	}
+	if explorerCfg.DatabaseLifecycle.SnapshotEnabled ||
+		explorerCfg.DatabaseLifecycle.SnapshotCloudDestination != "" ||
+		explorerCfg.DatabaseLifecycle.SnapshotCloudDestinationPrefix != "" ||
+		explorerCfg.DatabaseLifecycle.SnapshotRetention != 0 {
+		return errors.New(
+			"prepared ChainSync snapshots must be controller-scheduled and local",
+		)
+	}
+	root, err := normalizeChainSyncStatePath(p.ArtifactDirectory)
+	if err != nil {
+		return err
+	}
+	snapshotRoot, err := normalizeChainSyncStatePath(
+		explorerCfg.DatabaseLifecycle.SnapshotDir,
+	)
+	if err != nil {
+		return err
+	}
+	if !chainSyncPathContains(root, snapshotRoot, false) {
+		return errors.New(
+			"prepared ChainSync snapshot directory is outside its artifact directory",
+		)
+	}
+	for _, node := range p.Nodes {
+		stateRoot, stateErr := normalizeChainSyncStatePath(
+			node.Process.StateDirectory,
+		)
+		if stateErr != nil {
+			return stateErr
+		}
+		if chainSyncPathsOverlap(snapshotRoot, stateRoot) {
+			return errors.New(
+				"prepared ChainSync snapshot directory overlaps daemon state",
+			)
+		}
+	}
+	return nil
+}
+
+func chainSyncSnapshotSlots(
+	policy experiment.IOProfileSnapshotPolicy,
+	after uint64,
+	target uint64,
+) ([]uint64, error) {
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	if policy.Mode != experiment.IOProfileSnapshotsScheduled {
+		return nil, errors.New(
+			"prepared ChainSync requires scheduled snapshots",
+		)
+	}
+	if after >= target {
+		return nil, errors.New(
+			"prepared ChainSync snapshot window is empty",
+		)
+	}
+	first := policy.OffsetSlots
+	if first <= after {
+		steps := (after-first)/policy.IntervalSlots + 1
+		if steps > (^uint64(0)-first)/policy.IntervalSlots {
+			return nil, errors.New(
+				"prepared ChainSync snapshot schedule overflows",
+			)
+		}
+		first += steps * policy.IntervalSlots
+	}
+	var slots []uint64
+	for slot := first; slot <= target; {
+		slots = append(slots, slot)
+		if ^uint64(0)-slot < policy.IntervalSlots {
+			break
+		}
+		slot += policy.IntervalSlots
+	}
+	if len(slots) == 0 {
+		return nil, errors.New(
+			"prepared ChainSync snapshot schedule does not intersect the sync window",
+		)
+	}
+	return slots, nil
+}
+
+func runPreparedChainSyncSnapshots(
+	ctx context.Context,
+	p NetworkExperiment,
+	node ExperimentNode,
+	process chainSyncProcess,
+	cfg *config.Config,
+	after uint64,
+	target uint64,
+	deps chainSyncDeps,
+) error {
+	policy, err := p.IOProfile.SnapshotPolicy()
+	if err != nil {
+		return err
+	}
+	slots, err := chainSyncSnapshotSlots(policy, after, target)
+	if err != nil {
+		return err
+	}
+	if deps.waitSlot == nil || deps.snapshot == nil ||
+		deps.deleteSnapshot == nil {
+		return errors.New(
+			"prepared ChainSync snapshot lifecycle is incomplete",
+		)
+	}
+	retained := make([]string, 0, policy.Retention)
+	for _, slot := range slots {
+		observed, waitErr := deps.waitSlot(ctx, node, process, slot)
+		if waitErr != nil {
+			return fmt.Errorf(
+				"waiting for prepared ChainSync snapshot slot %d: %w",
+				slot,
+				waitErr,
+			)
+		}
+		id, snapshotErr := deps.snapshot(
+			ctx, node, process, cfg, slot, observed,
+		)
+		if snapshotErr != nil {
+			return fmt.Errorf(
+				"capturing prepared ChainSync snapshot at slot %d: %w",
+				slot,
+				snapshotErr,
+			)
+		}
+		if id == "" || filepath.Base(id) != id || id == "." || id == ".." {
+			return errors.New(
+				"prepared ChainSync snapshot has an invalid identity",
+			)
+		}
+		retained = append(retained, id)
+		if uint64(len(retained)) <= policy.Retention {
+			continue
+		}
+		if err = deps.deleteSnapshot(
+			ctx, node, process, cfg, retained[0],
+		); err != nil {
+			return fmt.Errorf(
+				"pruning prepared ChainSync snapshot %s: %w",
+				retained[0],
+				err,
+			)
+		}
+		retained = retained[1:]
+	}
+	return nil
+}
+
+func preparedChainSyncDatabaseClient(
+	cfg *config.Config,
+) (dbconnect.DatabaseServiceClient, string, func(), error) {
+	address, err := preparedChainSyncDatabaseAddress(cfg)
+	if err != nil {
+		return nil, "", func() {}, err
+	}
+	transport := &http.Transport{}
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	client := &http.Client{Transport: transport}
+	return dbconnect.NewDatabaseServiceClient(
+		client,
+		"http://"+address,
+	), address, transport.CloseIdleConnections, nil
+}
+
+func preparedChainSyncDatabaseAddress(cfg *config.Config) (string, error) {
+	host := cfg.BarkHost
+	if host == "" {
+		host = "127.0.0.1"
+	} else {
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return "", errors.New(
+				"prepared ChainSync snapshot lifecycle has an invalid listener address",
+			)
+		}
+		switch {
+		case ip.IsLoopback():
+		case ip.IsUnspecified() && ip.To4() != nil:
+			host = "127.0.0.1"
+		case ip.IsUnspecified():
+			host = "::1"
+		default:
+			return "", errors.New(
+				"prepared ChainSync snapshot lifecycle is not locally reachable",
+			)
+		}
+	}
+	return net.JoinHostPort(
+		host,
+		strconv.FormatUint(uint64(cfg.BarkPort), 10),
+	), nil
+}
+
+func createPreparedChainSyncSnapshot(
+	ctx context.Context,
+	node ExperimentNode,
+	process chainSyncProcess,
+	cfg *config.Config,
+	slot uint64,
+	observed mithrilidentity.Point,
+	journal *experiment.Journal,
+) (string, error) {
+	if observed.Slot < slot {
+		return "", errors.New(
+			"prepared ChainSync snapshot trigger precedes its scheduled slot",
+		)
+	}
+	client, address, closeClient, err := preparedChainSyncDatabaseClient(cfg)
+	if err != nil {
+		return "", err
+	}
+	defer closeClient()
+	if err = errors.Join(
+		process.Alive(),
+		process.VerifyState(),
+		process.VerifyEndpoint(ctx, address),
+	); err != nil {
+		return "", err
+	}
+	runner := networkActions{journal: journal}
+	response, err := client.CreateSnapshot(
+		ctx,
+		connect.NewRequest(&db.CreateSnapshotRequest{
+			Name: fmt.Sprintf("chainsync-slot-%d", slot),
+		}),
+	)
+	if err != nil {
+		return "", err
+	}
+	if err = runner.record(node.Process.Name, "snapshot.accepted", response.Msg); err != nil {
+		return "", err
+	}
+	id := response.Msg.GetSnapshotId()
+	if id == "" || filepath.Base(id) != id || id == "." || id == ".." {
+		return "", errors.New("invalid snapshot identity")
+	}
+	if err = runner.awaitOperation(
+		ctx, node.Process.Name, client, response.Msg.GetOperationId(),
+	); err != nil {
+		return "", err
+	}
+	verify, err := client.VerifySnapshot(
+		ctx,
+		connect.NewRequest(&db.VerifySnapshotRequest{SnapshotId: id}),
+	)
+	if err != nil {
+		return "", err
+	}
+	if err = runner.record(
+		node.Process.Name,
+		"snapshot.verify.accepted",
+		verify.Msg,
+	); err != nil {
+		return "", err
+	}
+	if err = runner.awaitOperation(
+		ctx, node.Process.Name, client, verify.Msg.GetOperationId(),
+	); err != nil {
+		return "", err
+	}
+	directory := filepath.Join(cfg.DatabaseLifecycle.SnapshotDir, id)
+	manifest, err := dblifecycle.ReadManifest(directory)
+	if err != nil {
+		return "", err
+	}
+	digest, err := experiment.FileSHA256(
+		filepath.Join(directory, dblifecycle.ManifestFileName),
+	)
+	if err != nil {
+		return "", err
+	}
+	if len(manifest.TipHash) != 32 || manifest.TipBlockNumber == 0 ||
+		manifest.TipSlot < slot {
+		return "", errors.New(
+			"prepared ChainSync snapshot has no complete scheduled ledger point",
+		)
+	}
+	if err = journal.Append(
+		node.Process.Name,
+		0,
+		"snapshot.verified",
+		time.Now(),
+		map[string]any{
+			"id":                   fmt.Sprintf("chainsync-slot-%d", slot),
+			"snapshot_id":          id,
+			"manifest":             manifest,
+			"manifest_sha256":      digest,
+			"scheduled_chain_slot": slot,
+			"trigger_chain_slot":   observed.Slot,
+			"completion_boundary":  "dingo_durable_manifest_verified",
+		},
+	); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func deletePreparedChainSyncSnapshot(
+	ctx context.Context,
+	node ExperimentNode,
+	process chainSyncProcess,
+	cfg *config.Config,
+	id string,
+	journal *experiment.Journal,
+) error {
+	client, address, closeClient, err := preparedChainSyncDatabaseClient(cfg)
+	if err != nil {
+		return err
+	}
+	defer closeClient()
+	if err := errors.Join(
+		process.Alive(),
+		process.VerifyState(),
+		process.VerifyEndpoint(ctx, address),
+	); err != nil {
+		return err
+	}
+	response, err := client.DeleteSnapshot(
+		ctx,
+		connect.NewRequest(&db.DeleteSnapshotRequest{SnapshotId: id}),
+	)
+	if err != nil {
+		return err
+	}
+	deletedAt := response.Msg.GetDeletedAt()
+	if deletedAt == nil || !deletedAt.IsValid() {
+		return errors.New("prepared ChainSync snapshot deletion has no valid timestamp")
+	}
+	if err = confirmPreparedChainSyncSnapshotDeleted(
+		cfg.DatabaseLifecycle.SnapshotDir,
+		id,
+	); err != nil {
+		return err
+	}
+	return journal.Append(
+		node.Process.Name,
+		0,
+		"snapshot.retention.deleted",
+		time.Now(),
+		map[string]any{
+			"snapshot_id": id,
+			"deleted_at":  deletedAt.AsTime(),
+		},
+	)
+}
+
+func confirmPreparedChainSyncSnapshotDeleted(root, id string) error {
+	if id == "" || filepath.Base(id) != id || id == "." || id == ".." {
+		return errors.New("invalid snapshot identity")
+	}
+	_, err := os.Lstat(filepath.Join(root, id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("deleted prepared ChainSync snapshot is still present")
 }
 
 func loadChainSyncRuntimeConfig(
@@ -1022,6 +1535,46 @@ func awaitChainSyncPoint(
 					"NtC reached slot %d without required point at slot %d",
 					ntc.Slot, want.Slot,
 				)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return observed, context.Cause(ctx)
+		case <-ticker.C:
+		}
+	}
+}
+
+func awaitChainSyncSlot(
+	ctx context.Context,
+	n ExperimentNode,
+	process chainSyncProcess,
+	want uint64,
+) (mithrilidentity.Point, error) {
+	var observed mithrilidentity.Point
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := process.Alive(); err != nil {
+			return observed, fmt.Errorf(
+				"process exited before reaching snapshot slot: %w",
+				err,
+			)
+		}
+		if err := errors.Join(
+			process.VerifyState(),
+			process.VerifyEndpoint(ctx, n.NtC),
+		); err == nil {
+			point, pointErr := queryChainSyncNtCPoint(
+				ctx,
+				n.NtC,
+				mainnetNetworkMagic,
+			)
+			if pointErr == nil {
+				observed = chainSyncObservedPoint(point)
+				if point.Slot >= want {
+					return observed, nil
+				}
 			}
 		}
 		select {

@@ -300,7 +300,9 @@ func validatePreparedChainSyncPlan(plan resourcePlan) error {
 		role, ok := roles[node.Process.Name]
 		state := filepath.Clean(node.Process.StateDirectory)
 		if !ok || seen[role] || node.Mode != "managed" || node.PID != 0 ||
-			node.StatePolicy != "fresh" || node.Eligible ||
+			node.StatePolicy != "fresh" ||
+			node.Eligible !=
+				(role == experiment.IOProfileChainSyncRoleExplorer) ||
 			node.RequireNative || node.ProfileName != "" ||
 			node.RequiredPoint != nil || node.Outcomes != nil ||
 			node.MempoolSampling != nil || node.GoRuntimeSampling != nil ||
@@ -368,7 +370,10 @@ func validatePreparedChainSyncMeasurement(
 	for _, node := range plan.Nodes {
 		if _, ok := bindings[node.Process.Name]; !ok ||
 			bindings[node.Process.Name] || node.Mode != "managed" ||
-			node.PID != 0 || node.Eligible || node.RequireNative ||
+			node.PID != 0 ||
+			node.Eligible !=
+				(node.Process.Name == plan.ChainSyncPrepared.Explorer) ||
+			node.RequireNative ||
 			node.MempoolSampling != nil || node.GoRuntimeSampling != nil ||
 			node.ReferenceTxConfiguration != nil ||
 			node.ReferenceEventLog != nil || !node.Endpoint.IsDingo ||
@@ -536,7 +541,9 @@ func verifiedResourceInputs(
 			}
 		}
 		if originalRoot == "" && len(declaredInputs) != 0 {
-			return nil, nil, errors.New("resource plan has no process input root")
+			return nil, nil, errors.New(
+				"resource plan has no process input root",
+			)
 		}
 		relocate = func(path string) (string, error) {
 			relative, err := filepath.Rel(originalRoot, path)
@@ -572,7 +579,10 @@ func verifiedResourceInputs(
 			return nil, nil, fmt.Errorf("process input %s: %w", path, err)
 		}
 		if got != want {
-			return nil, nil, fmt.Errorf("process input digest mismatch: %s", path)
+			return nil, nil, fmt.Errorf(
+				"process input digest mismatch: %s",
+				path,
+			)
 		}
 	}
 	return relocated, relocate, nil
@@ -603,27 +613,28 @@ func relocatedIOProfile(
 }
 
 type resourceNodeCapture struct {
-	selected          *selectedChainReducer
-	plan              resourceNodePlan
-	result            NodeResources
-	anchor            *resourceAnchor
-	resourceFinal     bool
-	native            *experiment.NativeCapture
-	finalized         map[string]bool
-	admissions        NativeAdmissionReducer
-	forge             NativeForgeReducer
-	transport         []experiment.NativeObservation
-	diffusion         []experiment.NativeObservation
-	mempoolStart      *int64
-	mempoolFinal      bool
-	mempoolSamples    []experiment.MempoolSample
-	goRuntimeStart    *int64
-	goRuntimeFinal    bool
-	goRuntimeSamples  []experiment.GoRuntimeSample
-	runtimeActions    []runtimeAction
-	runtimeActionRows []experiment.Record
-	referenceRows     map[uint64]experiment.Record
-	snapshotRows      []experiment.Record
+	selected             *selectedChainReducer
+	plan                 resourceNodePlan
+	result               NodeResources
+	anchor               *resourceAnchor
+	resourceFinal        bool
+	native               *experiment.NativeCapture
+	finalized            map[string]bool
+	admissions           NativeAdmissionReducer
+	forge                NativeForgeReducer
+	transport            []experiment.NativeObservation
+	diffusion            []experiment.NativeObservation
+	mempoolStart         *int64
+	mempoolFinal         bool
+	mempoolSamples       []experiment.MempoolSample
+	goRuntimeStart       *int64
+	goRuntimeFinal       bool
+	goRuntimeSamples     []experiment.GoRuntimeSample
+	runtimeActions       []runtimeAction
+	runtimeActionRows    []experiment.Record
+	referenceRows        map[uint64]experiment.Record
+	snapshotRows         []experiment.Record
+	snapshotDeletionRows []experiment.Record
 }
 
 type resourceAnchor struct {
@@ -1070,12 +1081,30 @@ func readResourceRecording(
 			case "snapshot.verified":
 				node := nodes[row.Source]
 				if node == nil || row.Session != 0 ||
-					!node.plan.Endpoint.IsDingo {
+					!node.plan.Endpoint.IsDingo ||
+					plan.ChainSyncPrepared != nil &&
+						(start == nil || end != nil ||
+							chainSyncMeasurement != nil) {
 					return errors.New(
 						"snapshot verification lacks its declared Dingo",
 					)
 				}
 				node.snapshotRows = append(node.snapshotRows, row)
+			case "snapshot.retention.deleted":
+				node := nodes[row.Source]
+				if node == nil || row.Session != 0 ||
+					!node.plan.Endpoint.IsDingo ||
+					plan.ChainSyncPrepared != nil &&
+						(start == nil || end != nil ||
+							chainSyncMeasurement != nil) {
+					return errors.New(
+						"snapshot retention deletion lacks its declared Dingo",
+					)
+				}
+				node.snapshotDeletionRows = append(
+					node.snapshotDeletionRows,
+					row,
+				)
 			case "go_runtime.sampler.start",
 				"go_runtime.sample",
 				"go_runtime.sampler.final":
@@ -1848,7 +1877,15 @@ func readResourceRecording(
 		}
 		resolvedIOProfile = &resolved
 		if plan.ChainSyncPrepared != nil {
-			err = resolved.ValidatePreparedChainSync(profileInputs)
+			measuredNode := ""
+			if len(eligible) == 1 {
+				measuredNode = eligible[0]
+			}
+			err = resolved.ValidatePreparedChainSync(
+				plan.MeasurementNS,
+				measuredNode,
+				profileInputs,
+			)
 		} else {
 			err = resolved.Validate(
 				plan.MeasurementNS,
@@ -1891,6 +1928,19 @@ func readResourceRecording(
 		}
 	}
 	if plan.ChainSyncPrepared != nil {
+		snapshotSchedule, err := reducePreparedChainSyncSnapshots(
+			plan,
+			resolvedIOProfile,
+			&result,
+			nodes,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"prepared ChainSync snapshot schedule: %w",
+				err,
+			)
+		}
+		result.IOSnapshotSchedule = snapshotSchedule
 		return &result, nil
 	}
 	ioFilters, err := reduceIOChainFilterAnalysis(

@@ -156,11 +156,21 @@ Workbench ledger snapshot slots remain reference-node restore coordinates; they
 are not substituted for Dingo's full selected points. In particular, the Byron
 explorer's chunk-zero prefix terminates at a non-origin full point even though
 its Workbench ledger snapshot slot is zero. These identities can be produced by
-`mithril.ResolveCertifiedImmutablePrefix`. The ordinary profile path still
-rejects chainsync before generic node-role, workload or fresh-state validation.
+`mithril.ResolveCertifiedImmutablePrefix`. The two `-notracer` profiles also
+bind their complete generic declarations: P2P is enabled; workloads are present
+and empty; the common genesis, topology, lifecycle shutdown slot and time,
+all-false tracer settings, disabled reference-node execution and exact source
+input dispositions are retained. Their declared duration remains the watchdog,
+not the observed sync duration. The ordinary profile path still rejects
+chainsync before live preparation because execution belongs to the dedicated
+lifecycle.
 An explicit `chainsync_prepared` plan admits the two `-notracer` profiles to a
-narrow Dingo-only certified-prefix sync lifecycle; it does not claim generic IO
-profile execution. The dedicated path rejects every unsupported sampler,
+narrow Dingo-only certified-prefix sync lifecycle. The explorer is the sole
+measured-node binding; the ChainDB server is an ineligible support process. The
+measured-node declaration names the actual core-store providers
+(`blob=badger;metadata=sqlite`) and disabled tracing; it does not describe the
+unexecuted reference-node store or tracing format. The
+dedicated path rejects every unsupported sampler,
 native-capture, reference-node and generic-workload declaration. It requires
 attested Dingo configuration and exact loopback topology bytes, with no server
 upstream and only the declared server as the explorer's configured source. It
@@ -171,27 +181,30 @@ launch. It starts the server first and requires process, NtN, NtC and
 exact-point readiness. The explorer then exists behind a controller-owned
 pre-configuration gate. Collector and process samplers establish baselines
 before the typed measurement boundary; only after that boundary succeeds may
-the explorer read configuration, open state, or use networking. Completion
+the explorer read configuration, open state, or use networking. While the
+explorer syncs, the controller waits for every profile slot in the 4,230-slot
+schedule with offset 1,000, creates and verifies each snapshot through the
+existing loopback Bark lifecycle, and deletes older snapshots to retain exactly
+two. A completed snapshot requires its durable manifest and a ledger point at
+or beyond the scheduled slot; an accepted RPC is not completion. Every
+scheduled verification and retention deletion must finish before the exact
+target point is observed, so snapshot finalization cannot extend the measured
+sync duration. Completion
 records the actual NtN and NtC full points and independently verifies both
 against the exact shutdown slot and hash, with a positive duration within the
 declared watchdog. Artifact reduction also binds the prepared and ready prefix
 identities to the resolved roles and rejects any generic lifecycle declaration
 that the runner excludes. Samplers are joined before process shutdown, the
 final collector clock follows its resource sampler, and the sealed journal
-precedes artifact reduction. Tracer-backed profiles and reference node
-execution remain unsupported rather than being treated as this Dingo-only
-lifecycle. The standalone tracer adapter does own the checksummed Workbench
-service configuration and executable, proves the exact `tracer.socket`
-listener, monitors it while a reference-node callback runs, stops it after that
-callback, and seals stdout, stderr and the rotating per-node log tree. It does
-not launch those reference nodes or claim a runnable profile. The inventory
-records the two `-notracer` profiles as
-missing-contract because their complete generic IO profile declarations remain
-unrepresented; their preparation, materialization, Dingo import, measurement
-and resource-evidence lifecycle are represented by the dedicated path. The
-tracer-backed profiles additionally remain missing-contract for their
-reference-node, measurement and evidence lifecycles. None of those inventory
-entries claims full profile execution.
+precedes artifact reduction. The inventory records the two `-notracer` input
+contracts as represented. The standalone tracer adapter owns the checksummed
+Workbench service configuration and executable, proves the exact
+`tracer.socket` listener, monitors it while a reference-node callback runs,
+stops it after that callback, and seals stdout, stderr and the rotating per-node
+log tree. It does not launch those reference nodes or claim a runnable profile.
+The tracer-backed profiles remain missing-contract for their reference-node,
+measurement and evidence lifecycles. Represented inputs and a standalone tracer
+lifecycle do not claim full profile execution.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to

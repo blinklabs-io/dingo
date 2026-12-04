@@ -17,6 +17,7 @@
 package benchci
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,7 +25,9 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
+	dblifecycle "github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 )
 
@@ -64,6 +67,234 @@ type referenceSnapshotBoundary struct {
 	point     *ReferencePoint
 	completed bool
 	boundary  IOSnapshotBoundary
+}
+
+func reducePreparedChainSyncSnapshots(
+	plan resourcePlan,
+	profile *experiment.IOProfileResolution,
+	result *ResourceRecording,
+	captures map[string]*resourceNodeCapture,
+) (*IOSnapshotScheduleEvidence, error) {
+	if plan.ChainSyncPrepared == nil || profile == nil ||
+		profile.ChainSync == nil {
+		return nil, errors.New("prepared snapshot schedule lacks its exact profile")
+	}
+	policy, err := profile.SnapshotPolicy()
+	if err != nil {
+		return nil, err
+	}
+	if policy.Mode != experiment.IOProfileSnapshotsScheduled ||
+		policy.Retention != 2 {
+		return nil, errors.New("prepared snapshot schedule is not exact")
+	}
+	expected, err := preparedSnapshotSlots(
+		policy,
+		profile.ChainSync.Explorer.CertifiedPrefix.Tip.Slot,
+		profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Slot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	explorerName := plan.ChainSyncPrepared.Explorer
+	serverName := plan.ChainSyncPrepared.ChainDBServer
+	explorer := captures[explorerName]
+	server := captures[serverName]
+	if explorer == nil || server == nil ||
+		len(server.snapshotRows) != 0 ||
+		len(server.snapshotDeletionRows) != 0 {
+		return nil, errors.New("prepared snapshots are not explorer-only")
+	}
+	for name, capture := range captures {
+		if name != explorerName && name != serverName &&
+			(len(capture.snapshotRows) != 0 ||
+				len(capture.snapshotDeletionRows) != 0) {
+			return nil, errors.New("prepared snapshots have an undeclared source")
+		}
+	}
+	if len(explorer.snapshotRows) != len(expected) {
+		return nil, errors.New("prepared snapshot verification population is not exact")
+	}
+	retention := int(policy.Retention)
+	if len(explorer.snapshotDeletionRows) != len(expected)-retention {
+		return nil, errors.New("prepared snapshot retention population is not exact")
+	}
+	boundaries := make([]IOSnapshotBoundary, 0, len(expected))
+	snapshotIDs := make([]string, 0, len(expected))
+	createdAt := make([]time.Time, 0, len(expected))
+	verificationSequences := make([]uint64, 0, len(expected))
+	seenIDs := make(map[string]bool, len(expected))
+	var previousTrigger uint64
+	for index, row := range explorer.snapshotRows {
+		if err := exactResourceFields(
+			row.Data,
+			"id", "snapshot_id", "manifest", "manifest_sha256",
+			"scheduled_chain_slot", "trigger_chain_slot",
+			"completion_boundary",
+		); err != nil {
+			return nil, err
+		}
+		var data struct {
+			ID                 string               `json:"id"`
+			SnapshotID         string               `json:"snapshot_id"`
+			Manifest           dblifecycle.Manifest `json:"manifest"`
+			ManifestSHA256     string               `json:"manifest_sha256"`
+			ScheduledChainSlot *uint64              `json:"scheduled_chain_slot"`
+			TriggerChainSlot   *uint64              `json:"trigger_chain_slot"`
+			CompletionBoundary string               `json:"completion_boundary"`
+		}
+		if err := json.Unmarshal(row.Data, &data); err != nil {
+			return nil, err
+		}
+		var rawFields map[string]json.RawMessage
+		if err := json.Unmarshal(row.Data, &rawFields); err != nil {
+			return nil, err
+		}
+		if err := exactDecodedResourceValue(
+			rawFields["manifest"],
+			data.Manifest,
+		); err != nil {
+			return nil, err
+		}
+		manifestChecksum := data.Manifest.Checksum
+		data.Manifest.Checksum = ""
+		manifestBytes, err := json.Marshal(data.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		checksum := sha256.Sum256(manifestBytes)
+		if manifestChecksum != hex.EncodeToString(checksum[:]) {
+			return nil, errors.New("prepared snapshot manifest checksum is invalid")
+		}
+		data.Manifest.Checksum = manifestChecksum
+		manifestFileBytes, err := json.MarshalIndent(data.Manifest, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		manifestFileDigest := sha256.Sum256(manifestFileBytes)
+		if data.ManifestSHA256 != hex.EncodeToString(manifestFileDigest[:]) {
+			return nil, errors.New(
+				"prepared snapshot manifest file digest is invalid",
+			)
+		}
+		slot := expected[index]
+		if data.ScheduledChainSlot == nil || *data.ScheduledChainSlot != slot ||
+			data.TriggerChainSlot == nil || *data.TriggerChainSlot < slot ||
+			*data.TriggerChainSlot >
+				profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Slot ||
+			(index > 0 && *data.TriggerChainSlot < previousTrigger) ||
+			data.ID != fmt.Sprintf("chainsync-slot-%d", slot) ||
+			data.SnapshotID == "" || data.SnapshotID == "." ||
+			data.SnapshotID == ".." || strings.Contains(data.SnapshotID, "/") ||
+			seenIDs[data.SnapshotID] ||
+			data.CompletionBoundary != "dingo_durable_manifest_verified" ||
+			data.Manifest.FormatVersion < dblifecycle.ManifestFormatVersionImmutable ||
+			data.Manifest.FormatVersion > dblifecycle.ManifestFormatVersionIndexer ||
+			data.Manifest.ID != data.SnapshotID ||
+			data.Manifest.Name != data.ID ||
+			data.Manifest.Trigger != dblifecycle.TriggerManual ||
+			data.Manifest.StorageMode != "core" ||
+			data.Manifest.Network != "mainnet" ||
+			data.Manifest.BlobPlugin != "badger" ||
+			data.Manifest.MetadataPlugin != "sqlite" ||
+			data.Manifest.TipSlot < slot ||
+			data.Manifest.TipSlot >
+				profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Slot ||
+			data.Manifest.CreatedAt.IsZero() ||
+			len(data.Manifest.TipHash) != 32 ||
+			data.Manifest.TipBlockNumber == 0 ||
+			len(data.ManifestSHA256) != 64 ||
+			strings.ToLower(data.ManifestSHA256) != data.ManifestSHA256 {
+			return nil, errors.New("prepared snapshot verification is not exact")
+		}
+		if data.Manifest.ImmutableIndexBytes <= 0 ||
+			!validPreparedSnapshotDigest(data.Manifest.ImmutableIndexSHA256) ||
+			(data.Manifest.FormatVersion == dblifecycle.ManifestFormatVersionImmutable &&
+				(data.Manifest.IndexerBytes != 0 ||
+					data.Manifest.IndexerSHA256 != "" ||
+					data.Manifest.IndexerTipSlot != 0 ||
+					data.Manifest.IndexerTipHash != "")) ||
+			(data.Manifest.FormatVersion == dblifecycle.ManifestFormatVersionIndexer &&
+				(data.Manifest.IndexerBytes <= 0 ||
+					!validPreparedSnapshotDigest(data.Manifest.IndexerSHA256) ||
+					data.Manifest.IndexerTipSlot != data.Manifest.TipSlot ||
+					data.Manifest.IndexerTipHash !=
+						hex.EncodeToString(data.Manifest.TipHash))) {
+			return nil, errors.New("prepared snapshot payload manifest is not exact")
+		}
+		if _, err := hex.DecodeString(data.ManifestSHA256); err != nil {
+			return nil, errors.New("prepared snapshot manifest digest is invalid")
+		}
+		seenIDs[data.SnapshotID] = true
+		previousTrigger = *data.TriggerChainSlot
+		snapshotIDs = append(snapshotIDs, data.SnapshotID)
+		createdAt = append(createdAt, data.Manifest.CreatedAt)
+		verificationSequences = append(verificationSequences, row.Sequence)
+		boundaries = append(boundaries, IOSnapshotBoundary{
+			Node: explorerName, Boundary: data.CompletionBoundary,
+			SourceSequence: row.SourceSequence, JournalSequence: row.Sequence,
+			JournalElapsedNS: row.ElapsedNS, ScheduledSlot: slot,
+			TriggerSlot: *data.TriggerChainSlot, TipSlot: data.Manifest.TipSlot,
+		})
+	}
+	for index, row := range explorer.snapshotDeletionRows {
+		if err := exactResourceFields(row.Data, "snapshot_id", "deleted_at"); err != nil {
+			return nil, err
+		}
+		var data struct {
+			SnapshotID string    `json:"snapshot_id"`
+			DeletedAt  time.Time `json:"deleted_at"`
+		}
+		if err := json.Unmarshal(row.Data, &data); err != nil {
+			return nil, err
+		}
+		createdIndex := index + retention
+		if data.SnapshotID != snapshotIDs[index] || data.DeletedAt.IsZero() ||
+			data.DeletedAt.Before(createdAt[index]) ||
+			row.Sequence <= verificationSequences[createdIndex] ||
+			(createdIndex+1 < len(verificationSequences) &&
+				row.Sequence >= verificationSequences[createdIndex+1]) {
+			return nil, errors.New("prepared snapshot retention order is not exact")
+		}
+	}
+	evidence := &IOSnapshotScheduleEvidence{Policy: policy}
+	for index, slot := range expected {
+		evidence.Slots = append(evidence.Slots, IOSnapshotSlotEvidence{
+			Slot: slot, Dingo: []IOSnapshotBoundary{boundaries[index]},
+		})
+	}
+	if len(result.Nodes) != 2 {
+		return nil, errors.New("prepared snapshot evidence has an invalid node population")
+	}
+	return evidence, nil
+}
+
+func validPreparedSnapshotDigest(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func preparedSnapshotSlots(
+	policy experiment.IOProfileSnapshotPolicy,
+	after uint64,
+	target uint64,
+) ([]uint64, error) {
+	through, err := scheduledSlotsThrough(policy, target)
+	if err != nil {
+		return nil, err
+	}
+	result := through[:0]
+	for _, slot := range through {
+		if slot > after {
+			result = append(result, slot)
+		}
+	}
+	if len(result) == 0 {
+		return nil, errors.New("prepared snapshot schedule is empty")
+	}
+	return result, nil
 }
 
 func selectedTipAt(

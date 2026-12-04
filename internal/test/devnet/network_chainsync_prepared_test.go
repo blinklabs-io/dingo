@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -83,6 +84,22 @@ type failingStopChainSyncProcess struct {
 
 type fakeChainSyncEvidence struct {
 	events *[]string
+}
+
+type targetTimeChainSyncEvidence struct {
+	chainSyncEvidence
+	end time.Time
+}
+
+func (e *targetTimeChainSyncEvidence) End(
+	start time.Time,
+	end time.Time,
+	duration time.Duration,
+	target mithrilidentity.Point,
+	observed chainSyncPointObservation,
+) error {
+	e.end = end
+	return e.chainSyncEvidence.End(start, end, duration, target, observed)
 }
 
 type failingStartChainSyncEvidence struct {
@@ -179,7 +196,7 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 	require.True(t, found)
 	resolved := map[string]any{
 		"name": "chainsync-early-byron-notracer", "scenario": "chainsync",
-		"preset": reference.Preset,
+		"preset": reference.Preset, "cluster": nil,
 		"composition": map[string]any{
 			"locations": []string{"loopback"}, "n_bft_hosts": 0,
 			"n_singular_hosts": 0, "n_dense_hosts": 0,
@@ -198,9 +215,29 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 				"explorer":       reference.Explorer.LedgerSnapshotSlot,
 			},
 		},
+		"genesis": map[string]any{
+			"slot_duration": 1, "epoch_length": 432_000,
+			"active_slots_coeff": 0.05, "parameter_k": 2_160,
+			"utxo": 0, "dreps": 0,
+		},
+		"derived": map[string]any{
+			"delegators_effective": 0, "utxo_stuffed": 0,
+			"genesis_future_offset": 40,
+			"shutdown_time":         reference.ShutdownOnSlotSynced,
+		},
+		"tracer": map[string]any{
+			"ekg": false, "withresources": false, "timeseries": false,
+		},
+		"workloads": []any{},
 		"node": map[string]any{
-			"shutdown_on_slot_synced":  reference.ShutdownOnSlotSynced,
-			"shutdown_on_block_synced": nil,
+			"utxo_lsmt": false, "ssd_directory": nil, "tracer": false,
+			"tracing_backend":    "trace-dispatcher",
+			"rts_flags_override": []string{}, "heap_limit": nil,
+			"shutdown_on_slot_synced":    reference.ShutdownOnSlotSynced,
+			"shutdown_on_block_synced":   nil,
+			"snapshot_interval_override": nil,
+			"slot_offset_override":       nil,
+			"verbatim":                   map[string]any{"EnableP2P": true},
 		},
 	}
 	raw, err := json.Marshal(resolved)
@@ -210,11 +247,32 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 	require.NoError(t, os.WriteFile(resolvedPath, raw, 0o600))
 	digest, err := experiment.FileSHA256(resolvedPath)
 	require.NoError(t, err)
+	shutdownNS := int64(reference.ShutdownOnSlotSynced) * int64(time.Second)
+	inputs := map[string]experiment.IOProfileInput{}
+	for _, name := range []string{
+		"resolved-profile", "genesis", "protocol-parameters", "topology",
+		"dataset", "generator", "filters", "snapshot-policy",
+		"node-configuration",
+	} {
+		inputs[name] = experiment.IOProfileInput{
+			Disposition: "not-applicable",
+			Reason:      "the prepared ChainSync lifecycle does not consume this standalone input",
+		}
+	}
+	inputs["resolved-profile"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: resolvedPath, SHA256: digest,
+	}
 	profile := &experiment.IOProfileResolution{
 		SourceRevision: experiment.IOProfileSourceRevision,
 		Name:           "chainsync-early-byron-notracer", Family: "profilesChainsync",
-		Scenario:           "chainsync",
+		Scenario: "chainsync", EnableP2P: true,
 		PopulationIdentity: experiment.IOProfilePopulationDefined,
+		MeasurementNS:      shutdownNS,
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: int64(time.Second), EpochLength: 432_000,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 2_160,
+			FutureOffsetNS: int64(40 * time.Second),
+		},
 		Topology: experiment.IOProfileTopology{
 			Locations: []string{"loopback"}, Kind: "uni-circle",
 			DensePoolDensity: 1, WithExplorer: true, WithChainDBServer: true,
@@ -222,10 +280,25 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 		ChainSync: &reference,
 		Lifecycle: experiment.IOProfileLifecycle{
 			ShutdownOnSlotSynced: &reference.ShutdownOnSlotSynced,
+			ShutdownTimeNS:       &shutdownNS,
 		},
-		Inputs: map[string]experiment.IOProfileInput{
-			"resolved-profile": {
-				Disposition: "artifact", Path: resolvedPath, SHA256: digest,
+		Inputs: inputs,
+		ArtifactRevisions: map[string]string{
+			"cardano-node": experiment.IOProfileSourceRevision,
+		},
+		Tracer:    &experiment.IOProfileTracer{},
+		Workloads: []experiment.IOProfileWorkload{},
+		ReferenceNode: experiment.IOProfileReferenceNode{
+			TracingBackend: "trace-dispatcher", RTSFlagsOverride: []string{},
+		},
+		NodeSettings: map[string]experiment.IOProfileNodeSettings{
+			"explorer": {
+				StorageBackend:        experiment.IOProfileDingoCoreStorage,
+				RuntimeOptions:        []string{},
+				TracingMode:           experiment.IOProfileDingoTracingDisabled,
+				SnapshotPolicy:        experiment.IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots: 4_230, SnapshotOffsetSlots: 1_000,
+				SnapshotRetention: 2,
 			},
 		},
 	}
@@ -244,6 +317,7 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 				StartGate:  role == experiment.IOProfileChainSyncRoleExplorer,
 			},
 			Mode: "managed", StatePolicy: "fresh",
+			Eligible: role == experiment.IOProfileChainSyncRoleExplorer,
 			Endpoint: NodeEndpoint{
 				Name: name, Address: "127.0.0.1:" + strconv.Itoa(port),
 				IsDingo: true,
@@ -253,7 +327,7 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 	}
 	return NetworkExperiment{
 		Version: 1, ID: "chainsync", ArtifactDirectory: artifact,
-		NetworkMagic: mainnetNetworkMagic, MeasurementNS: int64(time.Minute),
+		NetworkMagic: mainnetNetworkMagic, MeasurementNS: shutdownNS,
 		ReadinessNS: int64(time.Second), DrainNS: int64(time.Second),
 		HostCachePolicy: "uncontrolled", Workload: "chainsync",
 		Nodes: []ExperimentNode{
@@ -308,6 +382,16 @@ func successfulChainSyncDeps(
 			return nil
 		},
 	)
+	policy, err := p.IOProfile.SnapshotPolicy()
+	require.NoError(t, err)
+	slots, err := chainSyncSnapshotSlots(
+		policy,
+		p.IOProfile.ChainSync.Explorer.CertifiedPrefix.Tip.Slot,
+		p.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Slot,
+	)
+	require.NoError(t, err)
+	snapshotsDone := make(chan struct{})
+	deletedSnapshots := 0
 	return chainSyncDeps{
 		states: states,
 		prepareState: func(path string) error {
@@ -320,14 +404,24 @@ func successfulChainSyncDeps(
 		},
 		loadConfig: func(n ExperimentNode, _ chainSyncTopologyExpectation) (*config.Config, error) {
 			*events = append(*events, "config:"+n.Process.Name)
-			return &config.Config{
+			cfg := &config.Config{
 				Network: "mainnet", NetworkMagic: mainnetNetworkMagic,
 				DatabasePath: n.Process.StateDirectory,
 				Mithril: config.MithrilConfig{
 					PinnedDigest:       p.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Artifact.Digest,
 					VerifyCertificates: true,
 				},
-			}, nil
+			}
+			cfg.Plugins.Storage.Blob.Provider = "badger"
+			cfg.Plugins.Storage.Metadata.Provider = "sqlite"
+			if n.Process.Name == p.ChainSyncPrepared.Explorer {
+				cfg.BarkPort = 3333
+				cfg.DatabaseLifecycle.SnapshotDir = filepath.Join(
+					p.ArtifactDirectory,
+					"snapshots",
+				)
+			}
+			return cfg, nil
 		},
 		resolve: func(_ context.Context, _ mithril.BootstrapConfig, chunk uint64) (*mithril.CertifiedImmutablePrefix, error) {
 			*events = append(*events, "resolve")
@@ -359,13 +453,38 @@ func successfulChainSyncDeps(
 				events: events,
 			}, nil
 		},
-		waitPoint: func(_ context.Context, n ExperimentNode, _ chainSyncProcess, point ocommon.Point) (chainSyncPointObservation, error) {
+		waitPoint: func(ctx context.Context, n ExperimentNode, _ chainSyncProcess, point ocommon.Point) (chainSyncPointObservation, error) {
 			*events = append(*events, "point:"+n.Process.Name)
+			if n.Process.Name == p.ChainSyncPrepared.Explorer {
+				select {
+				case <-snapshotsDone:
+				case <-ctx.Done():
+					return chainSyncPointObservation{}, context.Cause(ctx)
+				}
+			}
 			observed := chainSyncObservedPoint(point)
 			return chainSyncPointObservation{NtN: observed, NtC: observed}, nil
 		},
-		record:   func(kind string, _ any) error { *events = append(*events, kind); return nil },
-		evidence: &fakeChainSyncEvidence{events: events},
+		waitSlot: func(_ context.Context, _ ExperimentNode, _ chainSyncProcess, slot uint64) (mithrilidentity.Point, error) {
+			return mithrilidentity.Point{
+				Slot: slot,
+				Hash: strings.Repeat("a", 64),
+			}, nil
+		},
+		snapshot: func(_ context.Context, _ ExperimentNode, _ chainSyncProcess, _ *config.Config, slot uint64, _ mithrilidentity.Point) (string, error) {
+			return fmt.Sprintf("snapshot-%d", slot), nil
+		},
+		deleteSnapshot: func(context.Context, ExperimentNode, chainSyncProcess, *config.Config, string) error {
+			deletedSnapshots++
+			if deletedSnapshots == len(slots)-int(policy.Retention) {
+				close(snapshotsDone)
+			}
+			return nil
+		},
+		record:      func(kind string, _ any) error { *events = append(*events, kind); return nil },
+		evidence:    &fakeChainSyncEvidence{events: events},
+		now:         time.Now,
+		snapshotNow: time.Now,
 	}
 }
 
@@ -434,6 +553,372 @@ func TestPreparedChainSyncLifecycleOrdersBarriersAndCleanup(t *testing.T) {
 		},
 		events[len(events)-4:],
 	)
+}
+
+func TestPreparedChainSyncCompletionUsesTargetObservationTime(t *testing.T) {
+	t.Parallel()
+	p := preparedChainSyncPlan(t)
+	var events []string
+	deps := successfulChainSyncDeps(t, p, &events)
+	start := time.Now().UTC()
+	completedAt := start.Add(16 * time.Second)
+	targetObservedAt := start.Add(17 * time.Second)
+	snapshotStamped := make(chan struct{})
+	releaseOutcome := make(chan struct{})
+	originalWaitPoint := deps.waitPoint
+	deps.waitPoint = func(
+		ctx context.Context,
+		n ExperimentNode,
+		process chainSyncProcess,
+		point ocommon.Point,
+	) (chainSyncPointObservation, error) {
+		observed, err := originalWaitPoint(ctx, n, process, point)
+		if err == nil && n.Process.Name == p.ChainSyncPrepared.Explorer {
+			<-snapshotStamped
+		}
+		return observed, err
+	}
+	deps.snapshotNow = func() time.Time {
+		close(snapshotStamped)
+		return completedAt
+	}
+	deps.publishSnapshotOutcome = func() { <-releaseOutcome }
+	call := 0
+	deps.now = func() time.Time {
+		call++
+		if call == 1 {
+			return start
+		}
+		close(releaseOutcome)
+		return targetObservedAt
+	}
+	evidence := &targetTimeChainSyncEvidence{chainSyncEvidence: deps.evidence}
+	deps.evidence = evidence
+	require.NoError(t, runPreparedChainSyncExperiment(t, t.Context(), p, deps))
+	require.Equal(t, targetObservedAt, evidence.end)
+	require.Equal(t, 2, call)
+}
+
+func TestPreparedChainSyncRejectsSnapshotCompletionAfterTarget(
+	t *testing.T,
+) {
+	t.Parallel()
+	p := preparedChainSyncPlan(t)
+	var events []string
+	deps := successfulChainSyncDeps(t, p, &events)
+	policy, err := p.IOProfile.SnapshotPolicy()
+	require.NoError(t, err)
+	slots, err := chainSyncSnapshotSlots(
+		policy,
+		p.IOProfile.ChainSync.Explorer.CertifiedPrefix.Tip.Slot,
+		p.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Slot,
+	)
+	require.NoError(t, err)
+	finalSnapshotStarted := make(chan struct{})
+	deps.snapshot = func(
+		ctx context.Context,
+		_ ExperimentNode,
+		_ chainSyncProcess,
+		_ *config.Config,
+		slot uint64,
+		_ mithrilidentity.Point,
+	) (string, error) {
+		if slot != slots[len(slots)-1] {
+			return fmt.Sprintf("snapshot-%d", slot), nil
+		}
+		close(finalSnapshotStarted)
+		<-ctx.Done()
+		return "", context.Cause(ctx)
+	}
+	deps.waitPoint = func(
+		_ context.Context,
+		n ExperimentNode,
+		_ chainSyncProcess,
+		point ocommon.Point,
+	) (chainSyncPointObservation, error) {
+		if n.Process.Name == p.ChainSyncPrepared.Explorer {
+			<-finalSnapshotStarted
+		}
+		observed := chainSyncObservedPoint(point)
+		return chainSyncPointObservation{NtN: observed, NtC: observed}, nil
+	}
+	start := time.Now().UTC()
+	targetObservedAt := start.Add(17 * time.Second)
+	times := []time.Time{start, targetObservedAt}
+	deps.now = func() time.Time {
+		value := times[0]
+		times = times[1:]
+		return value
+	}
+	deps.snapshotNow = func() time.Time {
+		return targetObservedAt.Add(time.Second)
+	}
+	err = runPreparedChainSyncExperiment(t, t.Context(), p, deps)
+	require.ErrorContains(
+		t,
+		err,
+		"snapshots did not complete before target observation",
+	)
+	require.Empty(t, times)
+	require.NotContains(t, events, "trial.measurement.chainsync_prepared")
+}
+
+func TestPreparedChainSyncSnapshotSchedulePinsProfileBoundaries(t *testing.T) {
+	t.Parallel()
+	policy := experiment.IOProfileSnapshotPolicy{
+		Mode:          experiment.IOProfileSnapshotsScheduled,
+		IntervalSlots: 4_230,
+		OffsetSlots:   1_000,
+		Retention:     2,
+	}
+	tests := []struct {
+		name        string
+		profile     string
+		count       int
+		first, last uint64
+	}{
+		{
+			name: "Byron", profile: "chainsync-early-byron-notracer",
+			count: 51, first: 22_150, last: 233_650,
+		},
+		{
+			name: "Alonzo", profile: "chainsync-early-alonzo-notracer",
+			count: 5, first: 38_883_160, last: 38_900_080,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var reference *experiment.IOProfileChainSyncReference
+			for _, entry := range experiment.IOProfileCatalog() {
+				if entry.Name == test.profile {
+					reference = entry.ChainSyncReference
+					break
+				}
+			}
+			require.NotNil(t, reference)
+			slots, err := chainSyncSnapshotSlots(
+				policy,
+				reference.Explorer.CertifiedPrefix.Tip.Slot,
+				reference.ChainDBServer.CertifiedPrefix.Tip.Slot,
+			)
+			require.NoError(t, err)
+			require.Len(t, slots, test.count)
+			require.Equal(t, test.first, slots[0])
+			require.Equal(t, test.last, slots[len(slots)-1])
+			require.Greater(
+				t, slots[0], reference.Explorer.CertifiedPrefix.Tip.Slot,
+			)
+			require.LessOrEqual(
+				t, slots[len(slots)-1],
+				reference.ChainDBServer.CertifiedPrefix.Tip.Slot,
+			)
+		})
+	}
+}
+
+func TestPreparedChainSyncSnapshotsExecuteAndRetainExactlyTwo(t *testing.T) {
+	t.Parallel()
+	p := preparedChainSyncPlan(t)
+	node := p.Nodes[1]
+	process := &fakeChainSyncProcess{
+		name:   node.Process.Name,
+		events: &[]string{},
+	}
+	var waited []uint64
+	var captured []uint64
+	var deleted []string
+	deps := chainSyncDeps{
+		waitSlot: func(_ context.Context, _ ExperimentNode, _ chainSyncProcess, slot uint64) (mithrilidentity.Point, error) {
+			waited = append(waited, slot)
+			return mithrilidentity.Point{Slot: slot}, nil
+		},
+		snapshot: func(_ context.Context, _ ExperimentNode, _ chainSyncProcess, _ *config.Config, slot uint64, observed mithrilidentity.Point) (string, error) {
+			require.Equal(t, slot, observed.Slot)
+			captured = append(captured, slot)
+			return fmt.Sprintf("snapshot-%d", slot), nil
+		},
+		deleteSnapshot: func(_ context.Context, _ ExperimentNode, _ chainSyncProcess, _ *config.Config, id string) error {
+			deleted = append(deleted, id)
+			return nil
+		},
+	}
+	require.NoError(t, runPreparedChainSyncSnapshots(
+		t.Context(), p, node, process, &config.Config{}, 999, 9_460, deps,
+	))
+	require.Equal(t, []uint64{1_000, 5_230, 9_460}, waited)
+	require.Equal(t, waited, captured)
+	require.Equal(t, []string{"snapshot-1000"}, deleted)
+}
+
+func TestPreparedChainSyncSnapshotScheduleRejectsBoundaries(t *testing.T) {
+	t.Parallel()
+	policy := experiment.IOProfileSnapshotPolicy{
+		Mode:          experiment.IOProfileSnapshotsScheduled,
+		IntervalSlots: 4_230,
+		OffsetSlots:   1_000,
+		Retention:     2,
+	}
+	_, err := chainSyncSnapshotSlots(policy, 1_000, 1_000)
+	require.ErrorContains(t, err, "window is empty")
+	_, err = chainSyncSnapshotSlots(policy, 1_001, 5_229)
+	require.ErrorContains(t, err, "does not intersect")
+}
+
+func TestPreparedChainSyncSnapshotRuntimeIsExactAndIsolated(t *testing.T) {
+	t.Parallel()
+	valid := func(t *testing.T) (NetworkExperiment, *config.Config, *config.Config) {
+		t.Helper()
+		p := preparedChainSyncPlan(t)
+		server := &config.Config{}
+		explorer := &config.Config{BarkPort: 3_333}
+		explorer.Plugins.Storage.Blob.Provider = "badger"
+		explorer.Plugins.Storage.Metadata.Provider = "sqlite"
+		explorer.DatabaseLifecycle.SnapshotDir = filepath.Join(
+			p.ArtifactDirectory, "snapshots",
+		)
+		return p, server, explorer
+	}
+	p, server, explorer := valid(t)
+	require.NoError(t, validateChainSyncSnapshotRuntime(p, server, explorer))
+	for _, host := range []string{"0.0.0.0", "::"} {
+		p, server, explorer := valid(t)
+		explorer.BarkHost = host
+		require.NoError(t, validateChainSyncSnapshotRuntime(p, server, explorer))
+		require.Equal(t, host, explorer.BarkHost)
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*NetworkExperiment, *config.Config, *config.Config)
+		want   string
+	}{
+		{
+			name: "support server",
+			mutate: func(_ *NetworkExperiment, server, _ *config.Config) {
+				server.BarkPort = 3_333
+			},
+			want: "support server must not expose",
+		},
+		{
+			name: "missing explorer service",
+			mutate: func(_ *NetworkExperiment, _, explorer *config.Config) {
+				explorer.BarkPort = 0
+			},
+			want: "explorer lacks its manual snapshot lifecycle",
+		},
+		{
+			name: "remote service",
+			mutate: func(_ *NetworkExperiment, _, explorer *config.Config) {
+				explorer.BarkHost = "192.0.2.1"
+			},
+			want: "not locally reachable",
+		},
+		{
+			name: "runtime storage provider",
+			mutate: func(_ *NetworkExperiment, _, explorer *config.Config) {
+				explorer.Plugins.Storage.Blob.Provider = "memory"
+			},
+			want: "measured-node settings differ from runtime",
+		},
+		{
+			name: "declared tracing mode",
+			mutate: func(p *NetworkExperiment, _, _ *config.Config) {
+				settings := p.IOProfile.NodeSettings[p.ChainSyncPrepared.Explorer]
+				settings.TracingMode = "structured"
+				p.IOProfile.NodeSettings[p.ChainSyncPrepared.Explorer] = settings
+			},
+			want: "measured-node settings differ from runtime",
+		},
+		{
+			name: "automatic snapshots",
+			mutate: func(_ *NetworkExperiment, _, explorer *config.Config) {
+				explorer.DatabaseLifecycle.SnapshotEnabled = true
+			},
+			want: "controller-scheduled and local",
+		},
+		{
+			name: "runtime retention",
+			mutate: func(_ *NetworkExperiment, _, explorer *config.Config) {
+				explorer.DatabaseLifecycle.SnapshotRetention = 2
+			},
+			want: "controller-scheduled and local",
+		},
+		{
+			name: "outside artifacts",
+			mutate: func(_ *NetworkExperiment, _, explorer *config.Config) {
+				explorer.DatabaseLifecycle.SnapshotDir = filepath.Join(
+					filepath.Dir(explorer.DatabaseLifecycle.SnapshotDir),
+					"..", "outside",
+				)
+			},
+			want: "outside its artifact directory",
+		},
+		{
+			name: "overlapping state",
+			mutate: func(p *NetworkExperiment, _, explorer *config.Config) {
+				explorer.DatabaseLifecycle.SnapshotDir =
+					p.Nodes[1].Process.StateDirectory
+			},
+			want: "overlaps daemon state",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			p, server, explorer := valid(t)
+			test.mutate(&p, server, explorer)
+			require.ErrorContains(
+				t,
+				validateChainSyncSnapshotRuntime(p, server, explorer),
+				test.want,
+			)
+		})
+	}
+}
+
+func TestPreparedChainSyncDatabaseAddressPreservesWildcardListener(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, test := range []struct {
+		host string
+		want string
+	}{
+		{"", "127.0.0.1:3333"},
+		{"127.0.0.1", "127.0.0.1:3333"},
+		{"::1", "[::1]:3333"},
+		{"0.0.0.0", "127.0.0.1:3333"},
+		{"::", "[::1]:3333"},
+	} {
+		t.Run(test.host, func(t *testing.T) {
+			t.Parallel()
+			cfg := &config.Config{BarkHost: test.host, BarkPort: 3333}
+			address, err := preparedChainSyncDatabaseAddress(cfg)
+			require.NoError(t, err)
+			require.Equal(t, test.want, address)
+			require.Equal(t, test.host, cfg.BarkHost)
+		})
+	}
+}
+
+func TestPreparedChainSyncDeletionRequiresPayloadAbsence(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	id := "snapshot-1"
+	require.NoError(t, os.Mkdir(filepath.Join(root, id), 0o700))
+	require.ErrorContains(
+		t,
+		confirmPreparedChainSyncSnapshotDeleted(root, id),
+		"still present",
+	)
+	require.NoError(t, os.Remove(filepath.Join(root, id)))
+	require.NoError(t, confirmPreparedChainSyncSnapshotDeleted(root, id))
+	require.NoError(t, os.Symlink("missing-target", filepath.Join(root, id)))
+	require.ErrorContains(
+		t,
+		confirmPreparedChainSyncSnapshotDeleted(root, id),
+		"still present",
+	)
+	require.Error(t, confirmPreparedChainSyncSnapshotDeleted(root, "../escape"))
 }
 
 func TestPreparedChainSyncEvidenceSealsOrderedCollectorLifecycle(
@@ -645,6 +1130,14 @@ func TestPreparedChainSyncLifecycleFailsClosedAndCleansUp(t *testing.T) {
 			},
 		},
 		{
+			name: "snapshot failure", want: "running prepared ChainSync snapshots",
+			mutate: func(d *chainSyncDeps) {
+				d.snapshot = func(context.Context, ExperimentNode, chainSyncProcess, *config.Config, uint64, mithrilidentity.Point) (string, error) {
+					return "", errors.New("snapshot")
+				}
+			},
+		},
+		{
 			name: "early exit", want: "starting ChainSync server",
 			mutate: func(d *chainSyncDeps) {
 				d.waitPoint = func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) (chainSyncPointObservation, error) {
@@ -714,7 +1207,7 @@ func TestPreparedChainSyncCleanupContinuesAfterErrors(t *testing.T) {
 	)
 }
 
-func TestPreparedChainSyncDoesNotWeakenMissingContractRejection(t *testing.T) {
+func TestPreparedChainSyncRequiresPreparedPlan(t *testing.T) {
 	t.Parallel()
 	p := preparedChainSyncPlan(t)
 	p.ChainSyncPrepared = nil
@@ -832,68 +1325,112 @@ func TestPreparedChainSyncRejectsUnexecutedDeclarations(t *testing.T) {
 		},
 		{
 			"p2p",
-			func(p *NetworkExperiment) { p.IOProfile.EnableP2P = true },
-			"unsupported generic IO profile fields",
+			func(p *NetworkExperiment) { p.IOProfile.EnableP2P = false },
+			"EnableP2P differs",
 		},
 		{
 			"measurement",
-			func(p *NetworkExperiment) { p.IOProfile.MeasurementNS = 1 },
-			"unsupported generic IO profile fields",
+			func(p *NetworkExperiment) { p.IOProfile.MeasurementNS++ },
+			"duration differs",
+		},
+		{
+			"joint watchdog drift",
+			func(p *NetworkExperiment) {
+				p.MeasurementNS++
+				p.IOProfile.MeasurementNS++
+			},
+			"source-bound shutdown time",
 		},
 		{
 			"genesis",
-			func(p *NetworkExperiment) { p.IOProfile.Genesis.SlotDurationNS = 1 },
-			"unsupported generic IO profile fields",
+			func(p *NetworkExperiment) { p.IOProfile.Genesis.SlotDurationNS++ },
+			"genesis geometry differs",
 		},
 		{
 			"generator",
 			func(p *NetworkExperiment) { p.IOProfile.Generator.TransactionCount = 1 },
-			"unsupported generic IO profile fields",
+			"zero generator workload",
 		},
 		{
 			"plutus profile",
 			func(p *NetworkExperiment) { p.IOProfile.Plutus = &experiment.IOProfilePlutus{} },
-			"unsupported generic IO profile fields",
+			"must not declare a Plutus workload",
 		},
 		{
 			"cluster",
 			func(p *NetworkExperiment) { p.IOProfile.Cluster = &experiment.IOProfileDeployment{} },
-			"unsupported generic IO profile fields",
+			"deployment does not apply",
 		},
 		{
 			"tracer",
-			func(p *NetworkExperiment) { p.IOProfile.Tracer = &experiment.IOProfileTracer{} },
-			"unsupported generic IO profile fields",
+			func(p *NetworkExperiment) { p.IOProfile.Tracer.EKG = true },
+			"tracer settings differ",
 		},
 		{
 			"revisions",
 			func(p *NetworkExperiment) { p.IOProfile.ArtifactRevisions = map[string]string{} },
-			"unsupported generic IO profile fields",
+			"lacks artifact revisions",
+		},
+		{
+			"wrong revision",
+			func(p *NetworkExperiment) {
+				p.IOProfile.ArtifactRevisions["cardano-node"] = "wrong"
+			},
+			"artifact revision differs from the pinned source",
+		},
+		{
+			"extra revision",
+			func(p *NetworkExperiment) {
+				p.IOProfile.ArtifactRevisions["unexpected"] = "wrong"
+			},
+			"artifact revision differs from the pinned source",
 		},
 		{
 			"workloads",
-			func(p *NetworkExperiment) { p.IOProfile.Workloads = []experiment.IOProfileWorkload{} },
-			"unsupported generic IO profile fields",
+			func(p *NetworkExperiment) {
+				p.IOProfile.Workloads = []experiment.IOProfileWorkload{
+					{Name: "unexpected"},
+				}
+			},
+			"workload producers entrypoint is empty",
 		},
 		{
 			"node settings",
 			func(p *NetworkExperiment) { p.IOProfile.NodeSettings = map[string]experiment.IOProfileNodeSettings{} },
-			"unsupported generic IO profile fields",
+			"lacks effective settings",
 		},
 		{
 			"reference node",
 			func(p *NetworkExperiment) { p.IOProfile.ReferenceNode.UTxOLSMT = true },
-			"unsupported generic IO profile fields",
+			"reference node settings differ",
 		},
 		{
 			"generator epochs",
 			func(p *NetworkExperiment) { p.IOProfile.Lifecycle.GeneratorEpochs = 1 },
-			"unsupported generic IO profile fields",
+			"lifecycle differs",
 		},
 		{
 			"extra input",
 			func(p *NetworkExperiment) { p.IOProfile.Inputs["extra"] = experiment.IOProfileInput{} },
-			"only its resolved profile input",
+			"input extra has an unknown disposition",
+		},
+		{
+			"wrong input disposition",
+			func(p *NetworkExperiment) {
+				resolved := p.IOProfile.Inputs["resolved-profile"]
+				p.IOProfile.Inputs["topology"] = resolved
+			},
+			"topology input has the wrong disposition",
+		},
+		{
+			"server measured",
+			func(p *NetworkExperiment) { p.Nodes[0].Eligible = true },
+			"exact Dingo role",
+		},
+		{
+			"explorer unmeasured",
+			func(p *NetworkExperiment) { p.Nodes[1].Eligible = false },
+			"exact Dingo role",
 		},
 	}
 	for _, test := range tests {

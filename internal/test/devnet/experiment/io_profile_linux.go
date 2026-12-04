@@ -72,6 +72,15 @@ type IOProfileNodeSettings struct {
 	SnapshotRetention              uint64   `json:"snapshot_retention,omitempty"`
 }
 
+const (
+	// IOProfileDingoCoreStorage names the concrete providers accepted by the
+	// prepared Dingo ChainSync runtime.
+	IOProfileDingoCoreStorage = "blob=badger;metadata=sqlite"
+	// IOProfileDingoTracingDisabled records that native Dingo tracing and its
+	// tracing stdout sink are both disabled for the no-tracer profiles.
+	IOProfileDingoTracingDisabled = "disabled"
+)
+
 // IOProfileProcessBinding joins one declared node implementation and selected
 // reference configuration to its effective profile settings.
 type IOProfileProcessBinding struct {
@@ -975,15 +984,13 @@ const (
 	IOProfileChainSyncRoleChainDBServer = "chaindb_server"
 	IOProfileChainSyncRoleExplorer      = "explorer"
 
-	// IOProfileChainSyncExecutionBlocker names the remaining contract missing
-	// from the two Dingo-only profiles without a reference tracer. Their exact
-	// certified prefixes now have a materialization, import, and launch path,
-	// but that narrow lifecycle does not collect the declared IO measurements
-	// or evidence.
-	IOProfileChainSyncExecutionBlocker = "IO measurement and evidence lifecycle is not represented"
-	// IOProfileChainSyncTracerExecutionBlocker additionally names the reference
-	// node lifecycle still required by the other two profiles. Their standalone
-	// tracer lifecycle is represented separately from profile execution.
+	// IOProfileChainSyncExecutionBlocker directs no-tracer profiles to the
+	// dedicated lifecycle that owns their prepared execution contract.
+	IOProfileChainSyncExecutionBlocker = "a dedicated prepared ChainSync lifecycle is required"
+	// IOProfileChainSyncTracerExecutionBlocker names the reference-node,
+	// measurement and evidence lifecycles required by the tracer-backed profiles.
+	// Their standalone tracer lifecycle is represented separately from profile
+	// execution.
 	IOProfileChainSyncTracerExecutionBlocker = "IO measurement and evidence and the reference-node lifecycle are not represented"
 )
 
@@ -1339,12 +1346,11 @@ func (p IOProfileResolution) Validate(
 	return nil
 }
 
-// ValidatePreparedChainSync validates the pinned reference shape used by the
-// dedicated Dingo ChainSync lifecycle. The catalog remains missing-contract
-// until the complete generic IO profile contract is represented; ordinary
-// NetworkExperiment validation continues to reject ChainSync profiles unless
-// the dedicated preparation plan is present.
+// ValidatePreparedChainSync validates the complete no-tracer profile contract
+// used by the dedicated Dingo ChainSync lifecycle.
 func (p IOProfileResolution) ValidatePreparedChainSync(
+	measurementNS int64,
+	measuredNode string,
 	declaredInputs map[string]string,
 ) error {
 	entry, ok := ioProfileCatalogByName[p.Name]
@@ -1354,58 +1360,66 @@ func (p IOProfileResolution) ValidatePreparedChainSync(
 		p.Scenario != "chainsync" || entry.Scenario != "chainsync" {
 		return errors.New("unknown or unpinned IO ChainSync profile identity")
 	}
-	if entry.Applicability.Disposition != IOProfileApplicabilityInScope {
-		return fmt.Errorf(
-			"IO profile %s is not applicable: %s",
-			p.Name,
-			entry.Applicability.Reason,
-		)
-	}
-	if entry.ResolutionInputContract.State != IOProfileResolutionMissingContract {
+	if p.Name != "chainsync-early-byron-notracer" &&
+		p.Name != "chainsync-early-alonzo-notracer" {
 		return errors.New(
-			"IO ChainSync profile is not a pinned missing-contract profile",
+			"prepared Dingo ChainSync requires a pinned no-tracer profile",
 		)
 	}
-	if p.EnableP2P || p.MeasurementNS != 0 ||
-		p.Genesis != (IOProfileGenesis{}) ||
-		p.Generator != (IOProfileGenerator{}) ||
-		p.Plutus != nil ||
-		p.Cluster != nil ||
-		p.Tracer != nil ||
-		p.ArtifactRevisions != nil ||
-		p.Workloads != nil ||
-		p.NodeSettings != nil ||
-		p.Lifecycle.GeneratorEpochs != 0 ||
-		p.Lifecycle.GeneratorDurationNS != 0 ||
-		p.Lifecycle.InitCooldownNS != 0 ||
-		p.Lifecycle.ShutdownOnBlockSynced != nil ||
-		p.Lifecycle.ShutdownTimeNS != nil ||
-		!p.ReferenceNode.emptyPreparedChainSync() {
-		return errors.New(
-			"prepared ChainSync includes unsupported generic IO profile fields",
-		)
-	}
-	if len(p.Inputs) != 1 {
-		return errors.New(
-			"prepared ChainSync requires only its resolved profile input",
-		)
-	}
-	input, ok := p.Inputs["resolved-profile"]
-	if !ok {
-		return errors.New(
-			"missing-contract IO profile lacks its resolved profile artifact",
-		)
-	}
-	if err := input.validate("resolved-profile", declaredInputs); err != nil {
+	if err := p.Validate(
+		measurementNS,
+		[]string{measuredNode},
+		declaredInputs,
+	); err != nil {
 		return err
 	}
-	return p.validateMissingResolutionReference(input, entry)
-}
-
-func (s IOProfileReferenceNode) emptyPreparedChainSync() bool {
-	return !s.UTxOLSMT && s.SSDDirectory == nil && !s.TraceForwarding &&
-		s.TracingBackend == "" && s.RTSFlagsOverride == nil &&
-		s.HeapLimit == nil && !s.decoded && s.present == 0
+	if p.Lifecycle.ShutdownTimeNS == nil ||
+		p.MeasurementNS != *p.Lifecycle.ShutdownTimeNS ||
+		measurementNS != *p.Lifecycle.ShutdownTimeNS {
+		return errors.New(
+			"prepared ChainSync watchdog differs from the source-bound shutdown time",
+		)
+	}
+	if len(p.ArtifactRevisions) != 1 ||
+		p.ArtifactRevisions["cardano-node"] != IOProfileSourceRevision {
+		return errors.New(
+			"prepared ChainSync artifact revision differs from the pinned source",
+		)
+	}
+	if len(p.Inputs) != len(ioProfileRequiredInputs) {
+		return errors.New(
+			"prepared ChainSync input dispositions are incomplete",
+		)
+	}
+	for _, name := range ioProfileRequiredInputs {
+		input, exists := p.Inputs[name]
+		if !exists {
+			return fmt.Errorf(
+				"prepared ChainSync lacks %s input disposition",
+				name,
+			)
+		}
+		want := "not-applicable"
+		if name == "resolved-profile" {
+			want = "artifact"
+		}
+		if input.Disposition != want {
+			return fmt.Errorf(
+				"prepared ChainSync %s input has the wrong disposition",
+				name,
+			)
+		}
+	}
+	settings := p.NodeSettings[measuredNode]
+	if settings.TransactionSubmissionStartupNS != nil ||
+		settings.StorageBackend != IOProfileDingoCoreStorage ||
+		settings.RuntimeOptions == nil || len(settings.RuntimeOptions) != 0 ||
+		settings.TracingMode != IOProfileDingoTracingDisabled {
+		return errors.New(
+			"prepared ChainSync measured-node settings differ from Dingo execution",
+		)
+	}
+	return nil
 }
 
 // ValidateProcessSettings requires implementation-specific profile settings

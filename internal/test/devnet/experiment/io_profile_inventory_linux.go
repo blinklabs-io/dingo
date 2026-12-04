@@ -119,9 +119,8 @@ var (
 		RequiresDeployment: true,
 	}
 	chainsyncProfileResolution = IOProfileResolutionInputContract{
-		State: IOProfileResolutionMissingContract,
-		Reason: "reference ChainSync coordinates and certified immutable-prefix identities are represented; " +
-			IOProfileChainSyncExecutionBlocker,
+		State:  IOProfileResolutionInputsRepresented,
+		Reason: "required no-tracer ChainSync inputs are represented",
 	}
 	chainsyncTracerProfileResolution = IOProfileResolutionInputContract{
 		State: IOProfileResolutionMissingContract,

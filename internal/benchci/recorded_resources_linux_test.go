@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ import (
 	"testing"
 	"time"
 
+	dblifecycle "github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/dingo/internal/tracing"
@@ -173,7 +175,7 @@ func TestValidatePreparedChainSyncMeasurementBindsExactPointAndWindow(
 			Process: experiment.ProcessSpec{
 				Name: "explorer", StartGate: true,
 			},
-			Mode: "managed",
+			Mode: "managed", Eligible: true,
 		}
 		explorer.Endpoint.IsDingo = true
 		plan := resourcePlan{
@@ -580,6 +582,7 @@ func preparedChainSyncProfileFixture(
 	reference := *entry.ChainSyncReference
 	document := map[string]any{
 		"name": name, "scenario": "chainsync", "preset": reference.Preset,
+		"cluster": nil,
 		"composition": map[string]any{
 			"locations": []string{"loopback"}, "n_bft_hosts": 0,
 			"n_singular_hosts": 0, "n_dense_hosts": 0,
@@ -599,9 +602,29 @@ func preparedChainSyncProfileFixture(
 				"explorer":       reference.Explorer.LedgerSnapshotSlot,
 			},
 		},
+		"genesis": map[string]any{
+			"slot_duration": 1, "epoch_length": 432_000,
+			"active_slots_coeff": 0.05, "parameter_k": 2_160,
+			"utxo": 0, "dreps": 0,
+		},
+		"derived": map[string]any{
+			"delegators_effective": 0, "utxo_stuffed": 0,
+			"genesis_future_offset": 40,
+			"shutdown_time":         reference.ShutdownOnSlotSynced,
+		},
+		"tracer": map[string]any{
+			"ekg": false, "withresources": false, "timeseries": false,
+		},
+		"workloads": []any{},
 		"node": map[string]any{
-			"shutdown_on_slot_synced":  reference.ShutdownOnSlotSynced,
-			"shutdown_on_block_synced": nil,
+			"utxo_lsmt": false, "ssd_directory": nil, "tracer": false,
+			"tracing_backend":    "trace-dispatcher",
+			"rts_flags_override": []string{}, "heap_limit": nil,
+			"shutdown_on_slot_synced":    reference.ShutdownOnSlotSynced,
+			"shutdown_on_block_synced":   nil,
+			"snapshot_interval_override": nil,
+			"slot_offset_override":       nil,
+			"verbatim":                   map[string]any{"EnableP2P": true},
 		},
 	}
 	raw, err := json.Marshal(document)
@@ -610,12 +633,35 @@ func preparedChainSyncProfileFixture(
 	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	digest := resourceFixtureHash(raw)
 	shutdown := reference.ShutdownOnSlotSynced
+	shutdownNS := int64(shutdown) * int64(time.Second)
+	inputs := map[string]experiment.IOProfileInput{}
+	for _, inputName := range []string{
+		"resolved-profile", "genesis", "protocol-parameters", "topology",
+		"dataset", "generator", "filters", "snapshot-policy",
+		"node-configuration",
+	} {
+		inputs[inputName] = experiment.IOProfileInput{
+			Disposition: "not-applicable",
+			Reason: "the prepared ChainSync lifecycle does not consume this " +
+				"standalone input",
+		}
+	}
+	inputs["resolved-profile"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: path, SHA256: digest,
+	}
 	return experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               name,
 		Family:             entry.Family,
 		Scenario:           "chainsync",
+		EnableP2P:          true,
 		PopulationIdentity: entry.PopulationIdentity,
+		MeasurementNS:      shutdownNS,
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: int64(time.Second), EpochLength: 432_000,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 2_160,
+			FutureOffsetNS: int64(40 * time.Second),
+		},
 		Topology: experiment.IOProfileTopology{
 			Locations: []string{"loopback"}, Kind: "uni-circle",
 			DensePoolDensity: 1, WithExplorer: true,
@@ -624,10 +670,26 @@ func preparedChainSyncProfileFixture(
 		ChainSync: &reference,
 		Lifecycle: experiment.IOProfileLifecycle{
 			ShutdownOnSlotSynced: &shutdown,
+			ShutdownTimeNS:       &shutdownNS,
 		},
-		Inputs: map[string]experiment.IOProfileInput{
-			"resolved-profile": {
-				Disposition: "artifact", Path: path, SHA256: digest,
+		Inputs: inputs,
+		ArtifactRevisions: map[string]string{
+			"cardano-node": experiment.IOProfileSourceRevision,
+		},
+		Tracer:    &experiment.IOProfileTracer{},
+		Workloads: []experiment.IOProfileWorkload{},
+		ReferenceNode: experiment.IOProfileReferenceNode{
+			TracingBackend: "trace-dispatcher", RTSFlagsOverride: []string{},
+		},
+		NodeSettings: map[string]experiment.IOProfileNodeSettings{
+			"explorer": {
+				StorageBackend:        experiment.IOProfileDingoCoreStorage,
+				RuntimeOptions:        []string{},
+				TracingMode:           experiment.IOProfileDingoTracingDisabled,
+				SnapshotPolicy:        experiment.IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots: 4_230,
+				SnapshotOffsetSlots:   1_000,
+				SnapshotRetention:     2,
 			},
 		},
 	}, path, digest
@@ -693,16 +755,74 @@ func fixturePreparedPlanJSON(
 	plan resourcePlan,
 ) json.RawMessage {
 	t.Helper()
-	var declaration map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(fixtureJSON(t, plan), &declaration))
-	var profile map[string]json.RawMessage
-	require.NoError(
-		t,
-		json.Unmarshal(declaration["io_profile"], &profile),
+	return fixtureJSON(t, plan)
+}
+
+func preparedChainSyncSnapshotRows(
+	t *testing.T,
+	profile experiment.IOProfileResolution,
+) []experiment.Record {
+	t.Helper()
+	policy, err := profile.SnapshotPolicy()
+	require.NoError(t, err)
+	slots, err := preparedSnapshotSlots(
+		policy,
+		profile.ChainSync.Explorer.CertifiedPrefix.Tip.Slot,
+		profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Slot,
 	)
-	delete(profile, "reference_node")
-	declaration["io_profile"] = fixtureJSON(t, profile)
-	return fixtureJSON(t, declaration)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(slots))
+	rows := make([]experiment.Record, 0, len(slots)*2)
+	for index, slot := range slots {
+		id := fmt.Sprintf("snapshot-%03d", index)
+		label := fmt.Sprintf("chainsync-slot-%d", slot)
+		ids = append(ids, id)
+		manifest := dblifecycle.Manifest{
+			FormatVersion:        dblifecycle.ManifestFormatVersionImmutable,
+			ID:                   id,
+			CreatedAt:            time.Unix(int64(index+1), 0).UTC(),
+			Trigger:              dblifecycle.TriggerManual,
+			Name:                 label,
+			StorageMode:          "core",
+			Network:              "mainnet",
+			TipSlot:              slot,
+			TipHash:              bytes.Repeat([]byte{byte(index + 1)}, 32),
+			TipBlockNumber:       uint64(index + 1),
+			BlobPlugin:           "badger",
+			MetadataPlugin:       "sqlite",
+			ImmutableIndexBytes:  1,
+			ImmutableIndexSHA256: fmt.Sprintf("%064x", index+1000),
+		}
+		manifestBytes, err := json.Marshal(manifest)
+		require.NoError(t, err)
+		manifest.Checksum = resourceFixtureHash(manifestBytes)
+		manifestFileBytes, err := json.MarshalIndent(manifest, "", "  ")
+		require.NoError(t, err)
+		manifestFileDigest := resourceFixtureHash(manifestFileBytes)
+		rows = append(rows, experiment.Record{
+			Source: "explorer", Session: 0, Kind: "snapshot.verified",
+			Data: fixtureJSON(t, map[string]any{
+				"id":                   label,
+				"snapshot_id":          id,
+				"manifest":             manifest,
+				"manifest_sha256":      manifestFileDigest,
+				"scheduled_chain_slot": slot,
+				"trigger_chain_slot":   slot,
+				"completion_boundary":  "dingo_durable_manifest_verified",
+			}),
+		})
+		if index >= int(policy.Retention) {
+			rows = append(rows, experiment.Record{
+				Source: "explorer", Session: 0,
+				Kind: "snapshot.retention.deleted",
+				Data: fixtureJSON(t, map[string]any{
+					"snapshot_id": ids[index-int(policy.Retention)],
+					"deleted_at":  time.Unix(int64(index+1), 1).UTC(),
+				}),
+			})
+		}
+	}
+	return rows
 }
 
 func preparedChainSyncRecordingFixture(
@@ -714,8 +834,14 @@ func preparedChainSyncRecordingFixture(
 	profile, input, digest := preparedChainSyncProfileFixture(t, directory)
 	config := filepath.Join(directory, "config.json")
 	topology := filepath.Join(directory, "topology.json")
-	require.NoError(t, os.WriteFile(config, []byte(`{"network":"mainnet"}`), 0o600))
-	require.NoError(t, os.WriteFile(topology, []byte(`{"Producers":[]}`), 0o600))
+	require.NoError(
+		t,
+		os.WriteFile(config, []byte(`{"network":"mainnet"}`), 0o600),
+	)
+	require.NoError(
+		t,
+		os.WriteFile(topology, []byte(`{"Producers":[]}`), 0o600),
+	)
 	configDigest, err := experiment.FileSHA256(config)
 	require.NoError(t, err)
 	topologyDigest, err := experiment.FileSHA256(topology)
@@ -778,6 +904,7 @@ func preparedChainSyncRecordingFixture(
 				node.Endpoint.Name = spec.Name
 				node.Endpoint.Address = address
 				node.Endpoint.IsDingo = true
+				node.Eligible = spec.Name == "explorer"
 				return node
 			}
 			plan := resourcePlan{
@@ -785,7 +912,7 @@ func preparedChainSyncRecordingFixture(
 				Version:           1,
 				ID:                "prepared-chainsync-fixture",
 				NetworkMagic:      764824073,
-				MeasurementNS:     int64(3 * time.Second),
+				MeasurementNS:     profile.MeasurementNS,
 				ReadinessNS:       int64(time.Second),
 				DrainNS:           int64(time.Second),
 				HostCachePolicy:   "uncontrolled",
@@ -816,6 +943,13 @@ func preparedChainSyncRecordingFixture(
 				serverStreams, explorerStreams                    []experiment.Record
 			)
 			for _, row := range rows[1:] {
+				if row.Kind == "trial.measurement.start" ||
+					row.Kind == "trial.measurement.end" {
+					var boundary experiment.MeasurementBoundary
+					require.NoError(t, json.Unmarshal(row.Data, &boundary))
+					boundary.DurationNS = profile.MeasurementNS
+					row.Data = fixtureJSON(t, boundary)
+				}
 				switch {
 				case row.Source == "controller" && row.Kind == "trial.measurement.start":
 					start = row
@@ -895,6 +1029,10 @@ func preparedChainSyncRecordingFixture(
 			result = append(result, collectorSamples[1:]...)
 			result = append(result, serverSamples[1:]...)
 			result = append(result, explorerSamples[1:]...)
+			result = append(
+				result,
+				preparedChainSyncSnapshotRows(t, profile)...,
+			)
 			result = append(result, completion, end)
 			result = append(result, serverFinal...)
 			result = append(result, explorerFinal...)
@@ -920,6 +1058,8 @@ func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
 	require.Len(t, result.Nodes, 2)
 	require.NotNil(t, result.Collector)
 	require.NotNil(t, result.HostClock)
+	require.NotNil(t, result.IOSnapshotSchedule)
+	require.Len(t, result.IOSnapshotSchedule.Slots, 51)
 	require.NoError(t, WriteResourceRecording(valid))
 	_, err = os.Stat(filepath.Join(valid, "resources.json"))
 	require.NoError(t, err)
@@ -1072,32 +1212,40 @@ func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
 					}
 					switch name {
 					case "relative process input":
-						mutateNodeProcess(func(process *experiment.ProcessSpec) {
-							path := ""
-							for candidate := range process.InputFiles {
-								if filepath.Base(candidate) == "config.json" {
-									path = candidate
+						mutateNodeProcess(
+							func(process *experiment.ProcessSpec) {
+								path := ""
+								for candidate := range process.InputFiles {
+									if filepath.Base(
+										candidate,
+									) == "config.json" {
+										path = candidate
+									}
 								}
-							}
-							require.NotEmpty(t, path)
-							digest := process.InputFiles[path]
-							delete(process.InputFiles, path)
-							process.InputFiles["config.json"] = digest
-						})
+								require.NotEmpty(t, path)
+								digest := process.InputFiles[path]
+								delete(process.InputFiles, path)
+								process.InputFiles["config.json"] = digest
+							},
+						)
 					case "malformed process input digest":
-						mutateNodeProcess(func(process *experiment.ProcessSpec) {
-							process.InputFiles[filepath.Join(
-								process.Directory,
-								"malformed.input",
-							)] = strings.Repeat("g", 64)
-						})
+						mutateNodeProcess(
+							func(process *experiment.ProcessSpec) {
+								process.InputFiles[filepath.Join(
+									process.Directory,
+									"malformed.input",
+								)] = strings.Repeat("g", 64)
+							},
+						)
 					case "reserved controller gate argument":
-						mutateNodeProcess(func(process *experiment.ProcessSpec) {
-							process.Arguments = append(
-								process.Arguments,
-								"--controller-start-gate=reserved",
-							)
-						})
+						mutateNodeProcess(
+							func(process *experiment.ProcessSpec) {
+								process.Arguments = append(
+									process.Arguments,
+									"--controller-start-gate=reserved",
+								)
+							},
+						)
 					case "wrong config bytes":
 						require.NoError(
 							t,
@@ -1241,6 +1389,170 @@ func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
 			require.Error(t, err)
 			require.Nil(t, result)
 			require.NoFileExists(t, filepath.Join(directory, "resources.json"))
+		})
+	}
+}
+
+func TestPreparedChainSyncRecordingRejectsInexactSnapshotLifecycle(
+	t *testing.T,
+) {
+	t.Parallel()
+	indexes := func(rows []experiment.Record, kind string) []int {
+		result := []int{}
+		for index := range rows {
+			if rows[index].Kind == kind {
+				result = append(result, index)
+			}
+		}
+		return result
+	}
+	remove := func(rows []experiment.Record, index int) []experiment.Record {
+		return append(rows[:index], rows[index+1:]...)
+	}
+	insertBeforeCompletion := func(
+		rows []experiment.Record,
+		row experiment.Record,
+	) []experiment.Record {
+		index := slices.IndexFunc(rows, func(candidate experiment.Record) bool {
+			return candidate.Kind == "trial.measurement.chainsync_prepared"
+		})
+		require.NotEqual(t, -1, index)
+		rows = append(rows, experiment.Record{})
+		copy(rows[index+1:], rows[index:])
+		rows[index] = row
+		return rows
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func([]experiment.Record) []experiment.Record
+	}{
+		{
+			name: "missing verification",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				return remove(rows, indexes(rows, "snapshot.verified")[0])
+			},
+		},
+		{
+			name: "mutated verification",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				index := indexes(rows, "snapshot.verified")[0]
+				var data map[string]any
+				require.NoError(t, json.Unmarshal(rows[index].Data, &data))
+				data["manifest_sha256"] = strings.Repeat("g", 64)
+				rows[index].Data = fixtureJSON(t, data)
+				return rows
+			},
+		},
+		{
+			name: "wrong valid manifest digest",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				index := indexes(rows, "snapshot.verified")[0]
+				var data map[string]any
+				require.NoError(t, json.Unmarshal(rows[index].Data, &data))
+				data["manifest_sha256"] = strings.Repeat("0", 64)
+				rows[index].Data = fixtureJSON(t, data)
+				return rows
+			},
+		},
+		{
+			name: "mutated manifest",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				index := indexes(rows, "snapshot.verified")[0]
+				var data map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(rows[index].Data, &data))
+				var manifest map[string]any
+				require.NoError(t, json.Unmarshal(data["manifest"], &manifest))
+				manifest["name"] = "wrong-label"
+				data["manifest"] = fixtureJSON(t, manifest)
+				rows[index].Data = fixtureJSON(t, data)
+				return rows
+			},
+		},
+		{
+			name: "reordered verification",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				found := indexes(rows, "snapshot.verified")
+				rows[found[0]].Data, rows[found[1]].Data =
+					rows[found[1]].Data, rows[found[0]].Data
+				return rows
+			},
+		},
+		{
+			name: "extra verification",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				return insertBeforeCompletion(
+					rows,
+					rows[indexes(rows, "snapshot.verified")[0]],
+				)
+			},
+		},
+		{
+			name: "missing deletion",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				return remove(
+					rows,
+					indexes(rows, "snapshot.retention.deleted")[0],
+				)
+			},
+		},
+		{
+			name: "mutated deletion",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				index := indexes(rows, "snapshot.retention.deleted")[0]
+				var data map[string]any
+				require.NoError(t, json.Unmarshal(rows[index].Data, &data))
+				data["snapshot_id"] = "wrong-snapshot"
+				rows[index].Data = fixtureJSON(t, data)
+				return rows
+			},
+		},
+		{
+			name: "reordered deletion",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				found := indexes(rows, "snapshot.retention.deleted")
+				rows[found[0]].Data, rows[found[1]].Data =
+					rows[found[1]].Data, rows[found[0]].Data
+				return rows
+			},
+		},
+		{
+			name: "extra deletion",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				return insertBeforeCompletion(
+					rows,
+					rows[indexes(rows, "snapshot.retention.deleted")[0]],
+				)
+			},
+		},
+		{
+			name: "completion before snapshot evidence",
+			mutate: func(rows []experiment.Record) []experiment.Record {
+				completion := slices.IndexFunc(
+					rows,
+					func(row experiment.Record) bool {
+						return row.Kind ==
+							"trial.measurement.chainsync_prepared"
+					},
+				)
+				firstSnapshot := indexes(rows, "snapshot.verified")[0]
+				require.Greater(t, completion, firstSnapshot)
+				row := rows[completion]
+				rows = remove(rows, completion)
+				rows = append(rows, experiment.Record{})
+				copy(rows[firstSnapshot+1:], rows[firstSnapshot:])
+				rows[firstSnapshot] = row
+				return rows
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			directory := preparedChainSyncRecordingFixture(t, test.mutate)
+			_, err := ReadResourceRecording(directory)
+			require.Error(t, err)
+			require.Error(t, WriteResourceRecording(directory))
+			_, statErr := os.Stat(filepath.Join(directory, "resources.json"))
+			require.ErrorIs(t, statErr, os.ErrNotExist)
 		})
 	}
 }

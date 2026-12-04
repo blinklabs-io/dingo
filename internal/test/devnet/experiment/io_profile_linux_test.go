@@ -182,6 +182,7 @@ func ioChainSyncProfileFixture(
 		"name":     name,
 		"scenario": "chainsync",
 		"preset":   reference.Preset,
+		"cluster":  nil,
 		"composition": map[string]any{
 			"locations":           []any{"loopback"},
 			"n_bft_hosts":         0,
@@ -208,9 +209,29 @@ func ioChainSyncProfileFixture(
 				"explorer":       reference.Explorer.LedgerSnapshotSlot,
 			},
 		},
+		"genesis": map[string]any{
+			"slot_duration": 1, "epoch_length": 432_000,
+			"active_slots_coeff": 0.05, "parameter_k": 2_160,
+			"utxo": 0, "dreps": 0,
+		},
+		"derived": map[string]any{
+			"delegators_effective": 0, "utxo_stuffed": 0,
+			"genesis_future_offset": 40,
+			"shutdown_time":         reference.ShutdownOnSlotSynced,
+		},
+		"tracer": map[string]any{
+			"ekg": false, "withresources": false, "timeseries": false,
+		},
+		"workloads": []any{},
 		"node": map[string]any{
-			"shutdown_on_slot_synced":  reference.ShutdownOnSlotSynced,
-			"shutdown_on_block_synced": nil,
+			"utxo_lsmt": false, "ssd_directory": nil, "tracer": false,
+			"tracing_backend":    "trace-dispatcher",
+			"rts_flags_override": []string{}, "heap_limit": nil,
+			"shutdown_on_slot_synced":    reference.ShutdownOnSlotSynced,
+			"shutdown_on_block_synced":   nil,
+			"snapshot_interval_override": nil,
+			"slot_offset_override":       nil,
+			"verbatim":                   map[string]any{"EnableP2P": true},
 		},
 	}
 	raw, err := json.Marshal(document)
@@ -219,12 +240,30 @@ func ioChainSyncProfileFixture(
 	digest, err := FileSHA256(path)
 	require.NoError(t, err)
 	shutdown := reference.ShutdownOnSlotSynced
+	shutdownNS := int64(reference.ShutdownOnSlotSynced) * int64(time.Second)
+	inputs := make(map[string]IOProfileInput, len(ioProfileRequiredInputs))
+	for _, inputName := range ioProfileRequiredInputs {
+		inputs[inputName] = IOProfileInput{
+			Disposition: "not-applicable",
+			Reason:      "the prepared ChainSync lifecycle does not consume this standalone input",
+		}
+	}
+	inputs["resolved-profile"] = IOProfileInput{
+		Disposition: "artifact", Path: path, SHA256: digest,
+	}
 	return IOProfileResolution{
 		SourceRevision:     IOProfileSourceRevision,
 		Name:               name,
 		Family:             "profilesChainsync",
 		Scenario:           "chainsync",
+		EnableP2P:          true,
 		PopulationIdentity: IOProfilePopulationDefined,
+		MeasurementNS:      shutdownNS,
+		Genesis: IOProfileGenesis{
+			SlotDurationNS: int64(time.Second), EpochLength: 432_000,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 2_160,
+			FutureOffsetNS: int64(40 * time.Second),
+		},
 		Topology: IOProfileTopology{
 			Locations:         []string{"loopback"},
 			Kind:              "uni-circle",
@@ -235,12 +274,25 @@ func ioChainSyncProfileFixture(
 		ChainSync: &reference,
 		Lifecycle: IOProfileLifecycle{
 			ShutdownOnSlotSynced: &shutdown,
+			ShutdownTimeNS:       &shutdownNS,
 		},
-		Inputs: map[string]IOProfileInput{
-			"resolved-profile": {
-				Disposition: "artifact",
-				Path:        path,
-				SHA256:      digest,
+		Inputs: inputs,
+		ArtifactRevisions: map[string]string{
+			"cardano-node": IOProfileSourceRevision,
+		},
+		Tracer:    &IOProfileTracer{},
+		Workloads: []IOProfileWorkload{},
+		ReferenceNode: IOProfileReferenceNode{
+			TracingBackend: "trace-dispatcher", RTSFlagsOverride: []string{},
+		},
+		NodeSettings: map[string]IOProfileNodeSettings{
+			"explorer": {
+				StorageBackend:        IOProfileDingoCoreStorage,
+				RuntimeOptions:        []string{},
+				TracingMode:           IOProfileDingoTracingDisabled,
+				SnapshotPolicy:        IOProfileSnapshotsScheduled,
+				SnapshotIntervalSlots: 4_230, SnapshotOffsetSlots: 1_000,
+				SnapshotRetention: 2,
 			},
 		},
 	}, map[string]string{path: digest}
@@ -257,12 +309,20 @@ func TestIOProfileResolutionPinsChainSyncReferenceShapes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			profile, declared := ioChainSyncProfileFixture(t, name)
-			err := profile.Validate(0, nil, declared)
-			require.ErrorContains(
-				t,
-				err,
-				"lacks a resolution input contract: reference ChainSync coordinates and certified immutable-prefix identities are represented",
+			err := profile.Validate(
+				profile.MeasurementNS,
+				[]string{"explorer"},
+				declared,
 			)
+			if strings.HasSuffix(name, "-notracer") {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(
+					t,
+					err,
+					"lacks a resolution input contract: reference ChainSync coordinates and certified immutable-prefix identities are represented",
+				)
+			}
 		})
 	}
 }
@@ -348,7 +408,11 @@ func TestIOProfileResolutionRejectsChainSyncReferenceDriftBeforeBlocker(
 			rewriteIOProfileFixture(t, &profile, declared, mutate)
 			err := profile.Validate(0, nil, declared)
 			require.Error(t, err)
-			require.NotContains(t, err.Error(), "lacks a resolution input contract")
+			require.NotContains(
+				t,
+				err.Error(),
+				"lacks a resolution input contract",
+			)
 		})
 	}
 }
@@ -359,9 +423,16 @@ func TestIOProfileResolutionAllowsUnmodeledTopLevelProfileFields(t *testing.T) {
 		t,
 		"chainsync-early-byron",
 	)
-	rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
-		document["future_top_level_field"] = map[string]any{"retained": true}
-	})
+	rewriteIOProfileFixture(
+		t,
+		&profile,
+		declared,
+		func(document map[string]any) {
+			document["future_top_level_field"] = map[string]any{
+				"retained": true,
+			}
+		},
+	)
 	require.ErrorContains(
 		t,
 		profile.Validate(0, nil, declared),
@@ -395,7 +466,10 @@ func TestIOProfileResolutionRejectsCertifiedChainSyncStateDriftBeforeBlocker(
 			reference.ChainDBServer.CertifiedPrefix.Artifact.Network = "preview"
 		},
 		"artifact hash": func(reference *IOProfileChainSyncReference) {
-			reference.ChainDBServer.CertifiedPrefix.Artifact.Digest = strings.Repeat("1", 64)
+			reference.ChainDBServer.CertifiedPrefix.Artifact.Digest = strings.Repeat(
+				"1",
+				64,
+			)
 		},
 		"artifact epoch": func(reference *IOProfileChainSyncReference) {
 			reference.ChainDBServer.CertifiedPrefix.Artifact.Epoch++
@@ -404,10 +478,16 @@ func TestIOProfileResolutionRejectsCertifiedChainSyncStateDriftBeforeBlocker(
 			reference.ChainDBServer.CertifiedPrefix.Artifact.LastImmutable++
 		},
 		"certificate hash": func(reference *IOProfileChainSyncReference) {
-			reference.ChainDBServer.CertifiedPrefix.Artifact.CertificateHash = strings.Repeat("2", 64)
+			reference.ChainDBServer.CertifiedPrefix.Artifact.CertificateHash = strings.Repeat(
+				"2",
+				64,
+			)
 		},
 		"digest-list root": func(reference *IOProfileChainSyncReference) {
-			reference.ChainDBServer.CertifiedPrefix.MerkleRoot = strings.Repeat("3", 64)
+			reference.ChainDBServer.CertifiedPrefix.MerkleRoot = strings.Repeat(
+				"3",
+				64,
+			)
 		},
 		"prefix upper chunk": func(reference *IOProfileChainSyncReference) {
 			reference.ChainDBServer.CertifiedPrefix.LastImmutable++
@@ -416,7 +496,10 @@ func TestIOProfileResolutionRejectsCertifiedChainSyncStateDriftBeforeBlocker(
 			reference.ChainDBServer.CertifiedPrefix.Tip.Slot++
 		},
 		"boundary hash": func(reference *IOProfileChainSyncReference) {
-			reference.ChainDBServer.CertifiedPrefix.Tip.Hash = strings.Repeat("4", 64)
+			reference.ChainDBServer.CertifiedPrefix.Tip.Hash = strings.Repeat(
+				"4",
+				64,
+			)
 		},
 		"explorer boundary": func(reference *IOProfileChainSyncReference) {
 			reference.Explorer.CertifiedPrefix.Tip.Slot++
@@ -431,11 +514,20 @@ func TestIOProfileResolutionRejectsCertifiedChainSyncStateDriftBeforeBlocker(
 			)
 			// Re-checksum the authoritative Workbench input so the failure is
 			// solely the declared certified-state drift.
-			rewriteIOProfileFixture(t, &profile, declared, func(map[string]any) {})
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(map[string]any) {},
+			)
 			mutate(profile.ChainSync)
 			err := profile.Validate(0, nil, declared)
 			require.Error(t, err)
-			require.NotContains(t, err.Error(), "lacks a resolution input contract")
+			require.NotContains(
+				t,
+				err.Error(),
+				"lacks a resolution input contract",
+			)
 		})
 	}
 }
@@ -528,18 +620,23 @@ func certifiedTipJSON(document map[string]any) map[string]any {
 func TestIOProfileResolutionRejectsUndeclaredResolvedWorkload(t *testing.T) {
 	t.Parallel()
 	profile, declared := ioProfileFixture(t)
-	rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
-		document["workloads"] = []any{map[string]any{
-			"name":       "latency",
-			"parameters": map[string]any{},
-			"entrypoints": map[string]any{
-				"pre_generator": nil,
-				"producers":     "latency",
-			},
-			"before_nodes": false,
-			"wait_pools":   false,
-		}}
-	})
+	rewriteIOProfileFixture(
+		t,
+		&profile,
+		declared,
+		func(document map[string]any) {
+			document["workloads"] = []any{map[string]any{
+				"name":       "latency",
+				"parameters": map[string]any{},
+				"entrypoints": map[string]any{
+					"pre_generator": nil,
+					"producers":     "latency",
+				},
+				"before_nodes": false,
+				"wait_pools":   false,
+			}}
+		},
+	)
 	require.ErrorContains(t, profile.Validate(
 		profile.MeasurementNS,
 		[]string{"node-0"},
@@ -587,13 +684,18 @@ func applyIOWorkloadFixture(
 ) {
 	t.Helper()
 	profile.Workloads = declaredIOWorkloads(t, descriptors...)
-	rewriteIOProfileFixture(t, profile, declared, func(document map[string]any) {
-		values := make([]any, len(descriptors))
-		for index := range descriptors {
-			values[index] = descriptors[index]
-		}
-		document["workloads"] = values
-	})
+	rewriteIOProfileFixture(
+		t,
+		profile,
+		declared,
+		func(document map[string]any) {
+			values := make([]any, len(descriptors))
+			for index := range descriptors {
+				values[index] = descriptors[index]
+			}
+			document["workloads"] = values
+		},
+	)
 }
 
 func TestIOProfileResolutionPinsDistinctWorkloadDescriptors(t *testing.T) {
@@ -688,10 +790,15 @@ func TestIOProfileResolutionRequiresCompleteWorkloadContract(t *testing.T) {
 			)
 			profile, declared := ioProfileFixture(t)
 			profile.Workloads = declaredIOWorkloads(t, latency)
-			rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
-				document["workloads"] = []any{latency}
-				test.mutate(document)
-			})
+			rewriteIOProfileFixture(
+				t,
+				&profile,
+				declared,
+				func(document map[string]any) {
+					document["workloads"] = []any{latency}
+					test.mutate(document)
+				},
+			)
 			require.Error(t, profile.Validate(
 				profile.MeasurementNS,
 				[]string{"node-0"},
@@ -983,51 +1090,73 @@ func idleIOProfileFixture(
 	}
 	settings := profile.NodeSettings["node-0"]
 	settings.SnapshotIntervalSlots = test.snapshotIntervalSlots
-	eligible := []string{"node-0", "node-1", "node-2", "node-3", "node-4", "node-5"}
+	eligible := []string{
+		"node-0",
+		"node-1",
+		"node-2",
+		"node-3",
+		"node-4",
+		"node-5",
+	}
 	profile.NodeSettings = make(map[string]IOProfileNodeSettings, len(eligible))
 	for _, name := range eligible {
 		profile.NodeSettings[name] = settings
 	}
-	rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
-		document["name"] = test.name
-		document["scenario"] = "idle"
-		composition := document["composition"].(map[string]any)
-		for _, field := range []string{
-			"n_hosts", "n_pools", "n_pool_hosts", "n_singular_hosts",
-			"n_singular_pools",
-		} {
-			composition[field] = 6
-		}
-		genesis := document["genesis"].(map[string]any)
-		genesis["slot_duration"] = float64(test.slotDurationNS) / float64(time.Second)
-		genesis["epoch_length"] = test.epochLength
-		coefficient, ok := new(big.Rat).SetString(test.activeSlotsCoefficient)
-		require.True(t, ok)
-		coefficientValue, _ := coefficient.Float64()
-		genesis["active_slots_coeff"] = coefficientValue
-		genesis["parameter_k"] = test.securityParameter
-		genesis["utxo"] = 0
-		genesis["dreps"] = 0
-		generator := document["generator"].(map[string]any)
-		generator["epochs"] = 3
-		generator["init_cooldown"] = 5
-		generator["tps"] = 12
-		generator["inputs_per_tx"] = 2
-		generator["outputs_per_tx"] = 2
-		generator["tx_fee"] = 1_000_000
-		generator["tx_count"] = test.measurementNS / int64(time.Second) * 12
-		generator["add_tx_size"] = 100
-		generator["plutus"] = map[string]any{"script": nil, "type": nil}
-		derived := document["derived"].(map[string]any)
-		derived["delegators_effective"] = 6
-		derived["utxo_stuffed"] = 0
-		derived["genesis_future_offset"] = test.futureOffsetNS / int64(time.Second)
-		derived["generator_duration"] = test.measurementNS / int64(time.Second)
-		derived["shutdown_time"] = nil
-		node := document["node"].(map[string]any)
-		node["shutdown_on_slot_synced"] = nil
-		node["shutdown_on_block_synced"] = nil
-	})
+	rewriteIOProfileFixture(
+		t,
+		&profile,
+		declared,
+		func(document map[string]any) {
+			document["name"] = test.name
+			document["scenario"] = "idle"
+			composition := document["composition"].(map[string]any)
+			for _, field := range []string{
+				"n_hosts", "n_pools", "n_pool_hosts", "n_singular_hosts",
+				"n_singular_pools",
+			} {
+				composition[field] = 6
+			}
+			genesis := document["genesis"].(map[string]any)
+			genesis["slot_duration"] = float64(
+				test.slotDurationNS,
+			) / float64(
+				time.Second,
+			)
+			genesis["epoch_length"] = test.epochLength
+			coefficient, ok := new(
+				big.Rat,
+			).SetString(test.activeSlotsCoefficient)
+			require.True(t, ok)
+			coefficientValue, _ := coefficient.Float64()
+			genesis["active_slots_coeff"] = coefficientValue
+			genesis["parameter_k"] = test.securityParameter
+			genesis["utxo"] = 0
+			genesis["dreps"] = 0
+			generator := document["generator"].(map[string]any)
+			generator["epochs"] = 3
+			generator["init_cooldown"] = 5
+			generator["tps"] = 12
+			generator["inputs_per_tx"] = 2
+			generator["outputs_per_tx"] = 2
+			generator["tx_fee"] = 1_000_000
+			generator["tx_count"] = test.measurementNS / int64(time.Second) * 12
+			generator["add_tx_size"] = 100
+			generator["plutus"] = map[string]any{"script": nil, "type": nil}
+			derived := document["derived"].(map[string]any)
+			derived["delegators_effective"] = 6
+			derived["utxo_stuffed"] = 0
+			derived["genesis_future_offset"] = test.futureOffsetNS / int64(
+				time.Second,
+			)
+			derived["generator_duration"] = test.measurementNS / int64(
+				time.Second,
+			)
+			derived["shutdown_time"] = nil
+			node := document["node"].(map[string]any)
+			node["shutdown_on_slot_synced"] = nil
+			node["shutdown_on_block_synced"] = nil
+		},
+	)
 	return profile, declared, eligible
 }
 
@@ -1078,9 +1207,14 @@ func TestIOProfileResolutionValidatesIdleContract(t *testing.T) {
 		profile, declared, eligible := idleIOProfileFixture(t, idleProfiles[1])
 		target := uint64(60)
 		profile.Lifecycle.ShutdownOnSlotSynced = &target
-		rewriteIOProfileFixture(t, &profile, declared, func(document map[string]any) {
-			document["node"].(map[string]any)["shutdown_on_slot_synced"] = 60
-		})
+		rewriteIOProfileFixture(
+			t,
+			&profile,
+			declared,
+			func(document map[string]any) {
+				document["node"].(map[string]any)["shutdown_on_slot_synced"] = 60
+			},
+		)
 		require.ErrorContains(t, profile.Validate(
 			profile.MeasurementNS,
 			eligible,
@@ -1667,7 +1801,9 @@ func TestIOProfileResolutionRequiresResolvedP2P(t *testing.T) {
 	), "declared IO EnableP2P differs from the resolved profile")
 }
 
-func TestIOProfileResolutionRequiresCompleteReferenceNodeSettings(t *testing.T) {
+func TestIOProfileResolutionRequiresCompleteReferenceNodeSettings(
+	t *testing.T,
+) {
 	t.Parallel()
 	tests := map[string]struct {
 		field     string
@@ -2507,13 +2643,21 @@ func TestIOProfilePlutusBindsCalibratedBudget(t *testing.T) {
 
 	changed = budget.clone()
 	changed.ScriptArgRedeemer = json.RawMessage(`{"int":1003776}`)
-	require.ErrorContains(t, profile.ValidateBudget(changed), "redeemer differs")
+	require.ErrorContains(
+		t,
+		profile.ValidateBudget(changed),
+		"redeemer differs",
+	)
 
 	changed = budget.clone()
 	changed.BudgetStrategy = json.RawMessage(
 		`{"contents":8,"tag":"TargetTxsPerBlock"}`,
 	)
-	require.ErrorContains(t, profile.ValidateBudget(changed), "strategy differs")
+	require.ErrorContains(
+		t,
+		profile.ValidateBudget(changed),
+		"strategy differs",
+	)
 }
 
 func TestCalibratedPlutusRedeemerUsesIndependentTraversals(t *testing.T) {
