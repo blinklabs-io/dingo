@@ -211,7 +211,7 @@ func (d *gcsDestination) uploadAuthenticatedSnapshot(
 	}
 	defer finishSnapshotUpload(files, root, &result, &retErr)
 	if err := forEachSnapshotUploadFile(
-		ctx, root, files, snapshotUploadWorkers,
+		ctx, root, files,
 		func(ctx context.Context, file snapshotUploadFile, f *os.File) error {
 			key := d.objectKey(file.name)
 			w := d.bucket.Object(key).NewWriter(ctx)

@@ -1,0 +1,197 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+
+	"github.com/blinklabs-io/dingo/sdk/plugin"
+	"github.com/blinklabs-io/dingo/sdk/storage/backup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func main() {
+	if err := plugin.Serve(
+		plugin.Manifest{Name: "backup-fixture"},
+		backup.Implementation(&server{root: os.Args[1]}),
+	); err != nil {
+		log.Fatal(err)
+	}
+}
+
+type server struct {
+	backup.UnimplementedBackupDestinationServer
+	root string
+}
+
+func (s *server) location(uri string) (string, error) {
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "backupfixture" || u.Host != "bucket" {
+		return "", status.Error(codes.InvalidArgument, "invalid destination")
+	}
+	return filepath.Join(s.root, u.Path), nil
+}
+
+func (s *server) PutObject(
+	stream grpc.ClientStreamingServer[backup.PutObjectRequest, backup.PutObjectResponse],
+) error {
+	header, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	object := header.GetObject()
+	if object == nil {
+		return status.Error(codes.InvalidArgument, "no object header")
+	}
+	dir, err := s.location(object.GetUri())
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "incoming-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	for {
+		frame, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		data := frame.GetData()
+		if len(data) == 0 || len(data) > 64*1024 {
+			return status.Error(codes.InvalidArgument, "invalid object chunk")
+		}
+		if _, err := tmp.Write(data); err != nil {
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if object.GetName() == "manifest.json" {
+		for _, payload := range []string{"blob.bak", "utxoset.bak"} {
+			if _, err := os.Stat(filepath.Join(dir, payload)); err != nil {
+				return status.Error(codes.FailedPrecondition, "manifest sent before payloads")
+			}
+		}
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, object.GetName())); err != nil {
+		return err
+	}
+	return stream.SendAndClose(&backup.PutObjectResponse{})
+}
+
+func (s *server) GetObject(
+	req *backup.GetObjectRequest, stream grpc.ServerStreamingServer[backup.ObjectChunk],
+) error {
+	dir, err := s.location(req.GetObject().GetUri())
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(filepath.Join(dir, req.GetObject().GetName()))
+	if errors.Is(err, os.ErrNotExist) {
+		return status.Error(codes.NotFound, "object missing")
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() > req.GetMaxBytes() {
+		return status.Error(codes.OutOfRange, "object exceeds declared limit")
+	}
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := f.Read(buf)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&backup.ObjectChunk{Data: slices.Clone(buf[:n])}); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *server) ListSnapshots(
+	_ context.Context, req *backup.ListSnapshotsRequest,
+) (*backup.ListSnapshotsResponse, error) {
+	dir, err := s.location(req.GetUri())
+	if err != nil {
+		return nil, err
+	}
+	children, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return &backup.ListSnapshotsResponse{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Return one result per page to exercise continuation in real calls.
+	i := 0
+	if req.GetPageToken() != "" {
+		i, err = strconv.Atoi(req.GetPageToken())
+		if err != nil || i < 0 || i >= len(children) {
+			return nil, status.Error(codes.InvalidArgument, "invalid token")
+		}
+	}
+	response := &backup.ListSnapshotsResponse{}
+	if i < len(children) {
+		if children[i].IsDir() {
+			response.SnapshotIds = []string{children[i].Name()}
+		} else {
+			response.DirectObjectCount = 1
+		}
+	}
+	if i+1 < len(children) {
+		response.NextPageToken = strconv.Itoa(i + 1)
+	}
+	return response, nil
+}
+
+func (s *server) DeleteSnapshot(
+	_ context.Context, req *backup.DeleteSnapshotRequest,
+) (*backup.DeleteSnapshotResponse, error) {
+	dir, err := s.location(req.GetUri())
+	if err != nil {
+		return nil, err
+	}
+	if dir == s.root {
+		return nil, status.Error(codes.InvalidArgument, "cannot delete root")
+	}
+	return &backup.DeleteSnapshotResponse{}, os.RemoveAll(dir)
+}

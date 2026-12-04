@@ -2286,17 +2286,13 @@ objects with the newest one's. `database/lifecycle/destination.go` defines the
 directory's flat file list, and `DownloadFiles`, which fetches exactly the named
 objects with a per-object byte bound), an optional `SnapshotLister` interface
 for cataloging what's already stored at a destination, and
-`DestinationRegistry`, an instance-owned registry of scheme -> factory (`s3`,
-`gcs`) — every function that resolves a cloud destination (`SnapshotToCloud`,
+`DestinationRegistry`, an instance-owned registry of schemes and their factories.
+Every function that resolves a cloud destination (`SnapshotToCloud`,
 `MirrorToCloud`, `Restore`, `RestoreValidated`, `PeekManifest`,
 `ListCloudSnapshots`, `FetchCloudManifest`, `DeleteCloudSnapshot`) takes a
-`*DestinationRegistry` explicitly (a nil registry behaves as an empty one)
-rather than resolving against a process-global registry, so this package never
-itself imports a cloud SDK and never depends on which schemes some other part of
-the binary happened to link in. Implementations live in build-tag-gated files,
-mirroring `database/plugin`'s existing optional-plugin convention, each exposing
-a `RegisterS3`/`RegisterGCS(*DestinationRegistry)` function instead of
-registering itself via `init()`:
+`*DestinationRegistry` explicitly. A nil registry behaves as an empty one.
+The built-in implementations use the same build tag as the optional storage
+plugins and expose explicit registration functions.
 
 - `destination_s3.go` (`dingo_extra_plugins`) — scheme `s3://bucket/prefix`,
   using `s3.NewFromConfig` + `manager.Uploader`/`manager.Downloader` for
@@ -2321,8 +2317,8 @@ registering itself via `init()`:
 refuses a local manifest that does not authenticate, including a format 1 or
 digest-less one (`ErrManifestUnauthenticated`); such a snapshot must be
 re-created rather than gaining the cloud trust root through automatic retry.
-S3 and GCS open the snapshot directory through one `os.Root`, open
-`manifest.json` and the two declared payloads as stable regular files (a
+Built-in and gRPC destinations open `manifest.json` and the declared payloads
+as stable regular files through one `os.Root` (a
 symlink or a swapped entry is refused), authenticate the manifest and check
 each payload's size and digest through those handles, and upload from the same
 handles, payloads first and the manifest last, so a remote manifest marks a
@@ -2349,12 +2345,36 @@ registry down through `internal/dblifecycle.Manager`/`Service`,
 `destinationRegistry` field — nothing in this call chain re-resolves schemes
 against a package-level registry.
 
-Configuration validation is build-aware: a non-empty
-`databaseLifecycle.snapshotCloudDestination` requires `snapshotTrustKeyFile`,
-must be a well-formed `s3://` or `gcs://` URI, and those schemes are accepted
-only in a binary built with `dingo_extra_plugins`. A missing trust root, typoed
-URI, or unavailable scheme therefore fails startup rather than waiting until an
-epoch-boundary upload to surface as a logged background error.
+An external destination implements `storage.backup/v0` and runs on the
+node's plugin host. Set `plugins.storage.backup.provider` to its URI scheme
+and `plugins.storage.backup.config.command` to the executable. The scheme can
+also be set with `--backup-provider` or `DINGO_PLUGINS_STORAGE_BACKUP_PROVIDER`.
+For example,
+to mirror to `s3://backups/preview` using an installed backup plugin:
+
+```yaml
+plugins:
+  storage:
+    backup:
+      provider: s3
+      config:
+        command: /usr/local/bin/dingo-backup-s3
+databaseLifecycle:
+  snapshotCloudDestination: s3://backups/preview
+  snapshotTrustKeyFile: /etc/dingo/snapshot-trust.key
+```
+
+The selected external destination takes precedence over the matching compiled-in
+scheme and works without `dingo_extra_plugins`. The external process receives
+its own configured `config.env`; Dingo does not forward its environment or
+the snapshot signing key. The plugin transfers individual named objects in
+bounded gRPC chunks and lists snapshot prefixes in pages. Dingo owns manifest
+authentication, payload checks, and local snapshot and restore paths.
+
+A nonempty `databaseLifecycle.snapshotCloudDestination` requires a trust key
+and a valid URI whose scheme matches the selected external provider or an
+available compiled-in destination. Local snapshot directories and local
+restore paths keep their existing behavior.
 
 **Interrupted truncate marker.** Before `lifecycle.Truncate` begins its batched
 blob deletion, it records `chainstate/database_lifecycle_truncate_pending` in the

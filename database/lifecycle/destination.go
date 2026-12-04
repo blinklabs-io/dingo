@@ -255,10 +255,9 @@ func EffectiveCloudDestination(base string, prefix string) string {
 // CloudDestination mirrors a snapshot directory to/from object storage, in
 // addition to (not instead of) the local copy Snapshot/Restore already
 // produce/consume — see SnapshotToCloud and Restore's cloud-source
-// handling. Implementations live in build-tag-gated files (destination_s3.go,
-// destination_gcs.go); composition code registers the ones it wants
-// available on a *DestinationRegistry via RegisterS3/RegisterGCS (or
-// RegisterBuiltinDestinations for all schemes compiled into this build).
+// handling. Composition registers built-in schemes with
+// RegisterBuiltinDestinations and resolves external storage.backup providers
+// with DestinationRegistry.ResolveExternal.
 type CloudDestination interface {
 	// UploadDir uploads every regular file directly inside localDir
 	// (Snapshot's manifest.json/blob.bak/metadata.sqlite — it is not
@@ -513,7 +512,7 @@ func ParseCloudDestination(
 	}
 	if !ok {
 		return nil, fmt.Errorf(
-			"unsupported cloud destination scheme %q (was dingo built with -tags dingo_extra_plugins, and was it registered with this component?)",
+			"unsupported cloud destination scheme %q (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 			u.Scheme,
 		)
 	}

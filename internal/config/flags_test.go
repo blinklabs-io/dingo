@@ -127,6 +127,7 @@ func TestRegisterFlags_CoversAllExportedConfigFields(t *testing.T) {
 		"GenesisBootstrap.ControlGroups":       {},
 		"MetricsAuthToken":                     {},
 		"KoiosParity.APIKey":                   {},
+		"Plugins.Storage.Backup.Config":        {},
 		"Plugins.Storage.Blob.Config":          {},
 		"Plugins.Storage.Metadata.Config":      {},
 		"Plugins.Consensus.Config":             {},
