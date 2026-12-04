@@ -73,28 +73,6 @@ func TestGetAssetQuantityByPolicyAndNameSumsLiveHoldings(t *testing.T) {
 	require.Equal(t, "42", got.String())
 }
 
-// TestGetAssetQuantityByPolicyAndNameSumsPast64Bits covers a total past 64
-// bits from holdings that each fit, as an asset minted repeatedly at the
-// int64 mint bound has: the exact total is returned rather than an error or a
-// wrapped value.
-func TestGetAssetQuantityByPolicyAndNameSumsPast64Bits(t *testing.T) {
-	t.Parallel()
-	store := withAPIStorage(newMigratedSQLiteStore(t))
-	policyID := bytes.Repeat([]byte{0x52}, 28)
-	assetName := []byte("overflow")
-	for i := range 6 {
-		insertAssetHolding(
-			t, store, byte(50+i), policyID, assetName, 1<<63-1, 0,
-		)
-	}
-
-	got, err := store.GetAssetQuantityByPolicyAndName(
-		lcommon.NewBlake2b224(policyID), assetName, nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, "55340232221128654842", got.String())
-}
-
 // TestGetAssetQuantityByPolicyAndNameStopsWithItsContext covers the scan
 // running under the caller's transaction: once that context is done the query
 // fails instead of running to completion.

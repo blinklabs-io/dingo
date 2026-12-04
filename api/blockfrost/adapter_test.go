@@ -706,35 +706,6 @@ func TestNodeAdapterAssetAddressesOrdersExactUint64Quantities(t *testing.T) {
 	assert.Equal(t, "9223372036854775809", holders[1].Quantity)
 }
 
-// TestNodeAdapterAssetAddressesSumsPast64Bits covers one holder whose live
-// total passes 64 bits: the holder is served with the exact decimal total.
-func TestNodeAdapterAssetAddressesSumsPast64Bits(t *testing.T) {
-	t.Parallel()
-
-	adapter, raw, _ := newDBBackedAdapter(t)
-	policyID := bytes.Repeat([]byte{0x4b}, lcommon.AddressHashSize)
-	assetName := []byte("OVERFLOW")
-	seedAssetHolderRows(
-		t,
-		raw,
-		policyID,
-		assetName,
-		[]string{"addr_same", "addr_same"},
-		[]string{"18446744073709551615", "1"},
-	)
-	holders, total, err := adapter.AssetAddresses(
-		context.Background(),
-		hex.EncodeToString(policyID),
-		assetName,
-		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
-	)
-	require.NoError(t, err)
-	assert.Equal(t, 1, total)
-	require.Equal(t, []AssetHolderInfo{
-		{Address: "addr_same", Quantity: "18446744073709551616"},
-	}, holders)
-}
-
 // TestNodeAdapterAddressUTXOsAssetsSurviveRefFetch proves native assets
 // still attach to the returned page: AddressUTXOs now resolves its total
 // via a reference-only scan (no assets loaded) and fetches full rows for

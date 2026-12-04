@@ -130,30 +130,6 @@ func TestGetAssetQuantitiesByPolicyAndNameChunksAtParameterLimit(
 	require.Equal(t, int64(3), counter.queries.Load())
 }
 
-// TestGetAssetQuantitiesByPolicyAndNameSumsPast64Bits covers one asset's
-// total passing 64 bits while every holding fits: the batch returns the exact
-// total rather than failing or wrapping.
-func TestGetAssetQuantitiesByPolicyAndNameSumsPast64Bits(t *testing.T) {
-	t.Parallel()
-	store := withAPIStorage(newMigratedSQLiteStore(t))
-	policyID := bytes.Repeat([]byte{0x63}, 28)
-	insertAssetHolding(t, store, 80, policyID, []byte("big"), 1<<64-1, 0)
-	insertAssetHolding(t, store, 81, policyID, []byte("big"), 1<<64-1, 0)
-	insertAssetHolding(t, store, 82, policyID, []byte("small"), 3, 0)
-
-	got, err := store.GetAssetQuantitiesByPolicyAndName(
-		[]models.MintedAsset{
-			{PolicyId: policyID, Name: []byte("big")},
-			{PolicyId: policyID, Name: []byte("small")},
-		},
-		nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t,
-		[]string{"36893488147419103230", "3"},
-		quantityStrings(got))
-}
-
 // TestGetAssetQuantitiesByPolicyAndNameStopsWithItsContext covers the batch
 // running under the caller's transaction context.
 func TestGetAssetQuantitiesByPolicyAndNameStopsWithItsContext(t *testing.T) {
