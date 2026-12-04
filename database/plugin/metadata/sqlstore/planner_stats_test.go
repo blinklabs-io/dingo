@@ -1036,3 +1036,60 @@ FROM utxo`)
 	require.True(t, result.Changed)
 	require.False(t, strings.HasPrefix(stat(), "0 "), stat())
 }
+
+func insertAccounts(tb testing.TB, db *sql.DB, n int) {
+	tb.Helper()
+	_, err := db.Exec(
+		`WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < ?)
+INSERT INTO account (staking_key, credential_tag, active)
+SELECT randomblob(28), 0, i % 2 = 0 FROM s`,
+		n,
+	)
+	require.NoError(tb, err)
+}
+
+func accountLookupPlan(tb testing.TB, db *sql.DB) string {
+	tb.Helper()
+	keys := make([][]byte, 500)
+	for i := range keys {
+		keys[i] = []byte{byte(i), byte(i >> 8)}
+	}
+	query, args := accountsByCredentialChunkQuery(0, keys, false)
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+query, args...)
+	require.NoError(tb, err)
+	defer func() { require.NoError(tb, rows.Close()) }()
+	var lines []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(tb, rows.Scan(&id, &parent, &notUsed, &detail))
+		lines = append(lines, detail)
+	}
+	require.NoError(tb, rows.Err())
+	return strings.Join(lines, "\n")
+}
+
+// An average over a column with few distinct values, such as account.active,
+// grows with its table, while an average over a key stays put. A catch-up
+// pass that scaled only the row count left active = TRUE looking as selective
+// as it was at a thousand rows, and every credential lookup scanned the active
+// accounts instead of seeking the credential index.
+func TestOptimizePlannerStatsCatchUpScalesLowCardinalityAverages(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertAccounts(t, store.writeDB, 1_000)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertAccounts(t, store.writeDB, 100_000)
+
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	for name, db := range map[string]*sql.DB{
+		"write": store.writeDB, "read": store.readDB,
+	} {
+		plan := accountLookupPlan(t, db)
+		require.Contains(t, plan, "idx_account_credential", "%s: %s", name, plan)
+	}
+}

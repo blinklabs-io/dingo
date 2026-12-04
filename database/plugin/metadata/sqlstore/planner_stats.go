@@ -365,14 +365,15 @@ func (s *Store) plannerStatsFailed(
 // rescalePlannerStats is the catch-up pass. A catch-up grows the IndexerDB's
 // tables by orders of magnitude between epoch passes, and a full pass, which
 // holds the only write connection, took minutes each time on a catch-up
-// IndexerDB of a few gigabytes. The plans that fail on stale statistics fail on the row counts
-// (a scan of a table the statistics hold at a few rows), so this pass
-// multiplies each grown table's sqlite_stat1 entry counts by the table's
-// growth and drops its sqlite_stat4 samples, which are counted at the old
-// size, then reloads the statistics. The growth is the table's highest rowid
-// over its largest recorded index count, so a partial index keeps its share.
-// It reads no index and costs one statement per sqlite_stat1 row. Callers
-// hold plannerStatsMu.
+// IndexerDB of a few gigabytes. Plans fail on stale statistics through their
+// counts: a table held at a few rows is scanned, and a flag held at a few
+// rows per value looks selective. So this pass multiplies each grown table's
+// sqlite_stat1 entry counts, and the averages of its few-valued prefixes
+// (scaleStat1), by the table's growth, drops its sqlite_stat4 samples, which
+// are counted at the old size, then reloads the statistics. The growth is the
+// table's highest rowid over its largest recorded index count, so a partial
+// index keeps its share. It reads no index and costs one statement per
+// sqlite_stat1 row. Callers hold plannerStatsMu.
 func (s *Store) rescalePlannerStats(
 	ctx context.Context,
 	trigger string,
@@ -489,11 +490,10 @@ func sqliteRescaleStat1(
 		if top <= ref {
 			continue
 		}
-		count := int64(float64(row.count) * float64(top) / float64(ref))
 		if _, err := tx.ExecContext(
 			ctx,
 			"UPDATE sqlite_stat1 SET stat = ? WHERE rowid = ?",
-			strconv.FormatInt(count, 10)+row.rest, row.rowid,
+			scaleStat1(row, float64(top)/float64(ref)), row.rowid,
 		); err != nil {
 			return false, 0, fmt.Errorf("rescale statistics of %s: %w", row.tbl, err)
 		}
@@ -521,6 +521,38 @@ func sqliteRescaleStat1(
 		return false, 0, err
 	}
 	return true, len(stat1), nil
+}
+
+// stat1FewDistinct is the most distinct values a column prefix may have held
+// when it was analyzed for scaleStat1 to treat it as a category whose rows per
+// value grow with its table.
+const stat1FewDistinct = 16
+
+// scaleStat1 returns row's stat with its entry count multiplied by growth.
+// Each later field is the average number of entries sharing one value of an
+// index prefix. A prefix with few distinct values (a flag, a tag, a type)
+// keeps that number of values as its table grows, so its average grows with
+// the table; left unscaled, active = TRUE on a large table looks as selective
+// as it did on a small one and the planner scans it instead of seeking a key.
+// Every other average is kept, since a key's values grow with its table. So is
+// a prefix that held a single value, which is as likely a column still all
+// NULL or zero that fills with distinct values later.
+// Fields that are not numbers, such as "unordered", are kept as they are.
+func scaleStat1(row stat1Row, growth float64) string {
+	fields := strings.Fields(row.rest)
+	for i, field := range fields {
+		avg, err := strconv.ParseInt(field, 10, 64)
+		if err != nil || avg <= 1 || avg*stat1FewDistinct < row.count ||
+			avg*2 > row.count {
+			continue
+		}
+		fields[i] = strconv.FormatInt(int64(float64(avg)*growth), 10)
+	}
+	out := strconv.FormatInt(int64(float64(row.count)*growth), 10)
+	if len(fields) > 0 {
+		out += " " + strings.Join(fields, " ")
+	}
+	return out
 }
 
 // analyzeEmptyStat1 analyzes each of names, the zero-count sqlite_stat1
