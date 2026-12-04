@@ -107,7 +107,7 @@ func (a *NodeAdapter) poolCalidusKey(
 }
 
 // latestCalidusRegistrations reads every label 867 transaction and keeps,
-// per pool, the valid registration with the highest nonce. Of equal nonces
+// per pool, the witness-valid registration from a phase-2 valid transaction with the highest nonce. Of equal nonces
 // the later transaction wins.
 func latestCalidusRegistrations(
 	ctx context.Context,
@@ -123,6 +123,12 @@ func latestCalidusRegistrations(
 			return nil, fmt.Errorf("get calidus registrations: %w", err)
 		}
 		for _, tx := range txs {
+			// db-sync stores metadata only for transactions whose scripts
+			// validated, so Blockfrost never sees a phase-2 invalid
+			// registration.
+			if !tx.Valid {
+				continue
+			}
 			value, err := labelcodec.RawValue(tx.Metadata, calidusMetadataLabel)
 			if err != nil {
 				continue
