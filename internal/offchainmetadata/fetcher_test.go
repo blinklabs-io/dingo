@@ -18,16 +18,21 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/blake2b"
@@ -554,6 +559,136 @@ func TestRunOnceFetchesEveryDueBatch(t *testing.T) {
 	for _, doc := range store.results {
 		require.Equal(t, models.OffchainMetadataStatusFetched, doc.Status)
 	}
+}
+
+// TestRunOnceDrainsRealStoreOnce runs a pass against the SQLite store with
+// more due rows than one batch, half of them failing: the pass must end, fetch
+// every due row, and fetch none twice, because each row it processes is
+// either finished or leased or rescheduled past the pass's due cutoff.
+func TestRunOnceDrainsRealStoreOnce(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	template, err := dbtest.MetadataTemplateBytes()
+	require.NoError(t, err)
+	require.NoError(t, dbtest.SeedMetadataTemplateBytes(dataDir, template))
+	store, err := sqlite.NewSQLStore(
+		sqlite.Config{DataDir: dataDir},
+		metadata.ProviderDependencies{},
+	)
+	require.NoError(t, err)
+	require.NoError(t, store.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	body := []byte(`{"name":"doc"}`)
+	hash := blake2b.Sum256(body)
+	var mu sync.Mutex
+	hits := map[string]int{}
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hits[r.URL.Path]++
+			if hits[r.URL.Path] > 1 {
+				// A refetch means the pass will not end on its own.
+				cancel()
+			}
+			mu.Unlock()
+			if strings.HasPrefix(r.URL.Path, "/fail-") {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+		},
+	))
+	t.Cleanup(server.Close)
+
+	const rows = 7
+	urls := make([]string, 0, rows)
+	for i := range rows {
+		kind := "ok"
+		if i%2 == 1 {
+			kind = "fail"
+		}
+		url := fmt.Sprintf("%s/%s-%d", server.URL, kind, i)
+		urls = append(urls, url)
+		credential := bytes.Repeat([]byte{byte(i + 1)}, 28)
+		require.NoError(
+			t,
+			store.SetDrep(0, credential, 10, url, hash[:], true, nil),
+		)
+	}
+
+	fetcher, err := New(Config{
+		Store:                 store,
+		HTTPClient:            server.Client(),
+		AllowPrivateAddresses: true,
+		BatchSize:             2,
+	})
+	require.NoError(t, err)
+	passStart := time.Now()
+	fetcher.runOnce(ctx)
+	require.NoError(t, ctx.Err(), "pass refetched a row or did not end")
+
+	mu.Lock()
+	require.Len(t, hits, rows)
+	for p, n := range hits {
+		require.Equal(t, 1, n, p)
+	}
+	mu.Unlock()
+	for _, url := range urls {
+		doc, err := store.GetOffchainMetadata(
+			models.OffchainMetadataSourceDrep,
+			url,
+			hash[:],
+			nil,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, doc, url)
+		if strings.Contains(url, "/fail-") {
+			require.Equal(t, models.OffchainMetadataStatusFailed, doc.Status)
+			require.NotNil(t, doc.NextFetchAfter)
+			require.True(t, doc.NextFetchAfter.After(passStart), url)
+			continue
+		}
+		require.Equal(t, models.OffchainMetadataStatusFetched, doc.Status)
+	}
+}
+
+// TestFetchOneRejectsUpperCaseContentType pins db-sync's case-sensitive
+// content-type match: an upper-case JSON header fails the fetch.
+func TestFetchOneRejectsUpperCaseContentType(t *testing.T) {
+	t.Parallel()
+
+	body := []byte(`{"name":"Test Pool"}`)
+	hash := blake2b.Sum256(body)
+	server := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "APPLICATION/JSON")
+			_, _ = w.Write(body)
+		},
+	))
+	t.Cleanup(server.Close)
+
+	fetcher, err := New(Config{
+		Store:                 fakeStore{},
+		HTTPClient:            server.Client(),
+		AllowPrivateAddresses: true,
+	})
+	require.NoError(t, err)
+
+	doc := models.OffchainMetadata{URL: server.URL, Hash: hash[:]}
+	require.NoError(t, fetcher.fetchOne(t.Context(), &doc))
+
+	require.Equal(t, models.OffchainMetadataStatusFailed, doc.Status)
+	require.Equal(
+		t,
+		models.OffchainFetchErrBadContentTypePrefix+"APPLICATION/JSON",
+		doc.LastError,
+	)
+	require.Empty(t, doc.Content)
 }
 
 // TestFetchOneRejectsHTMLBeforeHash covers an anchor URL that redirects to

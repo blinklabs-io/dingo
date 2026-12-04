@@ -6471,6 +6471,8 @@ its content type rather than on the hash.
 `GetOffchainMetadataFetchBatch` claims due rows before returning them by moving
 `next_fetch_after` forward for a short lease, so concurrent fetchers do not
 process the same pointer unless the claim expires before a result is recorded.
+The lease runs from the time each row is claimed, never ending before the
+requested cutoff, so a long pass does not claim rows with an expired lease.
 Each fetcher pass requests batches until no row is due at the pass's start
 time, so the whole due backlog is fetched in one pass rather than one batch per
 interval.
