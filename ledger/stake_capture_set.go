@@ -43,6 +43,9 @@ type StakeCaptureRecord struct {
 	RollbackSeq uint64
 	Cutoff      uint64
 	Owners      []models.StakeCredentialRef
+	// ExpiryEpoch is the CIP-0163 gate epoch the capture read under, zero
+	// for off.
+	ExpiryEpoch uint64
 }
 
 // StakeCaptureReader serves the rows a stake capture reads from a set that
@@ -60,13 +63,17 @@ type StakeCaptureReader interface {
 // StakeCaptureView reads the maintained pool stake and capture state from
 // one read.
 type StakeCaptureView interface {
-	// Pools returns the stake of every pool with a delegating account:
-	// UTxO stake and reward balance, not unfolded reward credits.
-	Pools() ([]models.RewardPoolLiveStake, error)
-	// Contribution returns the pool the credential's account delegates to
-	// and the stake the pool rows hold for it; ok is false when it adds to
-	// no pool.
-	Contribution(tag uint8, key []byte) (pool []byte, stake uint64, ok bool, err error)
+	// Pools returns the stake of every pool with a delegating account that
+	// the CIP-0163 gate at expiryEpoch (zero for off) counts: UTxO stake and
+	// reward balance, not unfolded reward credits.
+	Pools(expiryEpoch uint64) ([]models.RewardPoolLiveStake, error)
+	// Contribution returns the pool the credential's account delegates to,
+	// the stake the pool rows hold for it and the account's expiration
+	// epoch; ok is false when it adds to no pool.
+	Contribution(tag uint8, key []byte) (pool []byte, stake, expiration uint64, ok bool, err error)
+	// AccountsExpiringBetween returns the accounts delegating to a pool whose
+	// expiration epoch is at least lo and below hi.
+	AccountsExpiringBetween(lo, hi uint64) ([]models.StakeCredentialRef, error)
 	// Record returns the capture record; ok is false when there is none.
 	Record() (StakeCaptureRecord, bool, error)
 	// RollbackSeq returns the set's rollback counter.
@@ -114,11 +121,13 @@ func (s stagingLedgerDB) captureSource(
 	return src, reader, true
 }
 
-// BeginRewardStakeCapture starts the capture of epoch. It returns nil, and
-// the capture reads every credential, unless the set holds a valid base
-// measured against the stored set just below epoch.
+// BeginRewardStakeCapture starts the capture of epoch under the CIP-0163
+// gate expiryEpoch (zero for off). It returns nil, and the capture reads every
+// credential, unless the set holds a valid base measured against the stored
+// set just below epoch.
 func (s stagingLedgerDB) BeginRewardStakeCapture(
 	epoch uint64,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) (*models.RewardStakeCaptureBase, error) {
 	src, reader, ok := s.captureSource(txn)
@@ -141,7 +150,7 @@ func (s stagingLedgerDB) BeginRewardStakeCapture(
 		var err error
 		kept, err = reader.ViewStakeCapture(func(v StakeCaptureView) error {
 			var err error
-			base, rec, err = src.captureBase(v, epoch)
+			base, rec, err = src.captureBase(v, epoch, expiryEpoch)
 			return err
 		})
 		if errors.Is(err, errDerivedStakeRows) {
@@ -168,7 +177,7 @@ func (s stagingLedgerDB) BeginRewardStakeCapture(
 	if !stable {
 		base = nil
 	}
-	change := &StakeCaptureChange{Begin: true}
+	change := &StakeCaptureChange{Begin: true, ExpiryEpoch: expiryEpoch}
 	if base != nil {
 		change.HasBase = true
 		change.BaseEpoch = base.BaseEpoch
@@ -182,12 +191,16 @@ func (s stagingLedgerDB) BeginRewardStakeCapture(
 
 type captureAggregate struct{ stake, delegators, funded int64 }
 
-// captureBase reads what a capture of epoch reads in place of every
-// credential, or nil when it must read every credential, along with the
-// record it measured against.
+// captureBase reads what a capture of epoch under the CIP-0163 gate
+// expiryEpoch reads in place of every credential, or nil when it must read
+// every credential, along with the record it measured against. The pool
+// totals and the staged correction leave out the accounts the gate does, and
+// the accounts whose expiration lies between the record's gate and this one
+// are read again: the gate passing them changes their input with no write.
 func (src liveStakeSource) captureBase(
 	v StakeCaptureView,
 	epoch uint64,
+	expiryEpoch uint64,
 ) (*models.RewardStakeCaptureBase, StakeCaptureRecord, error) {
 	rec, hasRec, err := v.Record()
 	if err != nil || !hasRec {
@@ -230,7 +243,7 @@ func (src liveStakeSource) captureBase(
 		return nil, rec, err
 	}
 
-	pools, err := v.Pools()
+	pools, err := v.Pools(expiryEpoch)
 	if err != nil {
 		return nil, rec, err
 	}
@@ -282,11 +295,11 @@ func (src liveStakeSource) captureBase(
 	}
 	for _, ref := range creds {
 		add(ref)
-		pool, stake, ok, err := v.Contribution(ref.Tag, ref.Key)
+		pool, stake, exp, ok, err := v.Contribution(ref.Tag, ref.Key)
 		if err != nil {
 			return nil, rec, err
 		}
-		if ok {
+		if ok && (expiryEpoch == 0 || exp == 0 || exp >= expiryEpoch) {
 			if err := move(pool, stake, -1); err != nil {
 				return nil, rec, err
 			}
@@ -295,7 +308,8 @@ func (src liveStakeSource) captureBase(
 		if err != nil {
 			return nil, rec, err
 		}
-		if a == nil || !a.Active || len(a.Pool) == 0 {
+		if a == nil || !a.Active || len(a.Pool) == 0 ||
+			!expiryAllows(a, expiryEpoch) {
 			continue
 		}
 		utxo, err := src.ls.utxoStakeSeenBy(
@@ -329,7 +343,8 @@ func (src liveStakeSource) captureBase(
 		if err != nil {
 			return nil, rec, err
 		}
-		if a == nil || !a.Active || len(a.Pool) == 0 {
+		if a == nil || !a.Active || len(a.Pool) == 0 ||
+			!expiryAllows(a, expiryEpoch) {
 			continue
 		}
 		utxo, err := src.ls.utxoStakeSeenBy(
@@ -383,6 +398,16 @@ func (src liveStakeSource) captureBase(
 	for _, ref := range rec.Owners {
 		add(ref)
 	}
+	if lo, hi := max(1, min(rec.ExpiryEpoch, expiryEpoch)),
+		max(1, max(rec.ExpiryEpoch, expiryEpoch)); lo < hi {
+		moved, err := v.AccountsExpiringBetween(lo, hi)
+		if err != nil {
+			return nil, rec, err
+		}
+		for _, ref := range moved {
+			add(ref)
+		}
+	}
 	base.Dirty = make([]models.StakeCredentialRef, 0, len(dirty))
 	for _, ref := range dirty {
 		base.Dirty = append(base.Dirty, ref)
@@ -433,9 +458,11 @@ func (src liveStakeSource) pendingCreditRefs() ([]models.StakeCredentialRef, err
 }
 
 // GetLiveStakeInputsForCredentials returns the live stake input of each of
-// refs that is registered and delegated.
+// refs that is registered and delegated and that the CIP-0163 gate
+// expiryEpoch (zero for off) counts.
 func (s stagingLedgerDB) GetLiveStakeInputsForCredentials(
 	refs []models.StakeCredentialRef,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) ([]*models.RewardStakeInput, error) {
 	src, err := s.liveStakeServed(txn)
@@ -448,7 +475,8 @@ func (s stagingLedgerDB) GetLiveStakeInputsForCredentials(
 		if err != nil {
 			return nil, err
 		}
-		if a == nil || !a.Active || len(a.Pool) == 0 {
+		if a == nil || !a.Active || len(a.Pool) == 0 ||
+			!expiryAllows(a, expiryEpoch) {
 			continue
 		}
 		_, total, err := src.stake(a)

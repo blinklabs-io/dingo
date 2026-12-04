@@ -268,9 +268,10 @@ func (s *captureSpy) SaveRewardStakeInputDelta(
 
 func (s *captureSpy) BeginRewardStakeCapture(
 	epoch uint64,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) (*models.RewardStakeCaptureBase, error) {
-	base, err := s.stagingLedgerDB.BeginRewardStakeCapture(epoch, txn)
+	base, err := s.stagingLedgerDB.BeginRewardStakeCapture(epoch, expiryEpoch, txn)
 	if base == nil {
 		s.full++
 	}
@@ -735,7 +736,7 @@ func (poolRowsView) HasStakeRows(uint64) (bool, error)    { return false, nil }
 func (poolRowsView) Dirty(uint64) ([]models.StakeCredentialRef, error) {
 	return nil, nil
 }
-func (v poolRowsView) Pools() ([]models.RewardPoolLiveStake, error) {
+func (v poolRowsView) Pools(uint64) ([]models.RewardPoolLiveStake, error) {
 	return v.pools, v.err
 }
 
@@ -753,16 +754,16 @@ func TestSetStakeCaptureBaseOfCorruptPoolRows(t *testing.T) {
 		"funded above delegators":  {{PoolKeyHash: pool, Stake: 5, Delegators: 1, Funded: 2}},
 		"stake above int64":        {{PoolKeyHash: pool, Stake: 1 << 63, Delegators: 1}},
 	} {
-		_, _, err := src.captureBase(poolRowsView{pools: pools}, 2)
+		_, _, err := src.captureBase(poolRowsView{pools: pools}, 2, 0)
 		require.ErrorIs(t, err, errDerivedStakeRows, name)
 	}
 	_, _, err := src.captureBase(poolRowsView{pools: []models.RewardPoolLiveStake{
 		{PoolKeyHash: pool, Stake: 5, Delegators: 1, Funded: 1},
-	}}, 2)
+	}}, 2, 0)
 	require.NoError(t, err, "agreeing pool rows give a base")
 
 	failure := errors.New("read failed")
-	_, _, err = src.captureBase(poolRowsView{err: failure}, 2)
+	_, _, err = src.captureBase(poolRowsView{err: failure}, 2, 0)
 	require.ErrorIs(t, err, failure)
 	require.NotErrorIs(t, err, errDerivedStakeRows)
 }

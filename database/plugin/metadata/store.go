@@ -2891,6 +2891,14 @@ type MetadataStore interface {
 		types.Txn,
 	) (bool, error)
 
+	// PolicyHeld reports whether any retained holding of any asset under the
+	// policy exists, live or spent and not yet pruned. It is AssetHeld for a
+	// whole policy.
+	PolicyHeld(
+		[]byte, // policyID
+		types.Txn,
+	) (bool, error)
+
 	// GetAssetQuantityByPolicyAndName returns the sum of live quantities for
 	// the provided policy ID and asset name across all matching UTxOs.
 	GetAssetQuantityByPolicyAndName(
@@ -3745,16 +3753,20 @@ type RewardStakeInputSetStore interface {
 // epoch-boundary capture, so the capture reads the changes rather than every
 // credential.
 type RewardStakeCaptureStore interface {
-	// BeginRewardStakeCapture starts the capture of epoch and empties the
-	// dirty set. It returns nil when the capture must read every credential.
+	// BeginRewardStakeCapture starts the capture of epoch under the CIP-0163
+	// gate expiryEpoch (zero for off) and empties the dirty set. It returns
+	// nil when the capture must read every credential.
 	BeginRewardStakeCapture(
 		epoch uint64,
+		expiryEpoch uint64,
 		txn types.Txn,
 	) (*models.RewardStakeCaptureBase, error)
 	// GetLiveStakeInputsForCredentials returns the live stake input of each
-	// of refs that is registered and delegated.
+	// of refs that is registered and delegated and that the CIP-0163 gate
+	// expiryEpoch (zero for off) counts.
 	GetLiveStakeInputsForCredentials(
 		refs []models.StakeCredentialRef,
+		expiryEpoch uint64,
 		txn types.Txn,
 	) ([]*models.RewardStakeInput, error)
 	// GetLivePoolDelegators returns the registered credentials whose live row

@@ -32,6 +32,10 @@ import (
 // keeps it equal through trackDRepPower, which compares each touched
 // credential's pending amounts before and after; a sweep over outputs with no
 // bounded credential set rebuilds the epochs it touched.
+//
+// drep_expiring_pending_credit splits the part of each row that comes from
+// accounts with a nonzero expiration_epoch by that epoch, and is kept by the
+// same writers, as drep_expiring_power is for drep_voting_power.
 
 type pendingKey struct {
 	epoch int64
@@ -116,6 +120,25 @@ func (s drepPowerOps) flushDRepPending(
 	db queryer,
 	batch drepPendingBatch,
 ) error {
+	totals := drepPendingBatch{}
+	expiring := drepPendingBatch{}
+	for key, delta := range batch {
+		totals[pendingKey{epoch: key.epoch, key: key.key.powerRow()}] += delta
+		if key.key.exp > 0 {
+			expiring[key] += delta
+		}
+	}
+	if err := s.flushDRepPendingTotals(ctx, db, totals); err != nil {
+		return err
+	}
+	return s.flushDRepExpiringPending(ctx, db, expiring)
+}
+
+func (s drepPowerOps) flushDRepPendingTotals(
+	ctx context.Context,
+	db queryer,
+	batch drepPendingBatch,
+) error {
 	keys := make([]pendingKey, 0, len(batch))
 	epochs := map[int64]struct{}{}
 	for key, delta := range batch {
@@ -156,12 +179,65 @@ func (s drepPowerOps) flushDRepPending(
 			return fmt.Errorf("update drep pending credit: %w", err)
 		}
 	}
-	return s.deleteZeroPending(ctx, db, epochs)
+	return s.deleteZeroPending(ctx, db, "drep_pending_credit", epochs)
+}
+
+// flushDRepExpiringPending adds the batch's differences to
+// drep_expiring_pending_credit and drops the rows that net to zero.
+func (s drepPowerOps) flushDRepExpiringPending(
+	ctx context.Context,
+	db queryer,
+	batch drepPendingBatch,
+) error {
+	keys := make([]pendingKey, 0, len(batch))
+	epochs := map[int64]struct{}{}
+	for key, delta := range batch {
+		if delta == 0 {
+			continue
+		}
+		keys = append(keys, key)
+		epochs[key.epoch] = struct{}{}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	const columns = 5
+	rowsPerStatement := max(1, s.dialect.ParameterLimit()/columns)
+	for start := 0; start < len(keys); start += rowsPerStatement {
+		end := min(start+rowsPerStatement, len(keys))
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO drep_expiring_pending_credit " +
+			"(epoch, drep_type, drep, expiration_epoch, amount) VALUES ")
+		args := make([]any, 0, (end-start)*columns)
+		for i, key := range keys[start:end] {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("(?, ?, ?, ?, ?)")
+			args = append(args, key.epoch, key.key.typ, []byte(key.key.drep),
+				key.key.exp, batch[key])
+		}
+		if s.dialect.Name() == "mysql" {
+			sb.WriteString(" AS n ON DUPLICATE KEY UPDATE " +
+				"amount = drep_expiring_pending_credit.amount + n.amount")
+		} else {
+			sb.WriteString(" ON CONFLICT (epoch, drep_type, drep, expiration_epoch) DO UPDATE SET " +
+				"amount = drep_expiring_pending_credit.amount + excluded.amount")
+		}
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(sb.String()), args...); err != nil {
+			if missingTable(err) {
+				return nil
+			}
+			return fmt.Errorf("update drep expiring pending credit: %w", err)
+		}
+	}
+	return s.deleteZeroPending(ctx, db, "drep_expiring_pending_credit", epochs)
 }
 
 func (s drepPowerOps) deleteZeroPending(
 	ctx context.Context,
 	db queryer,
+	table string,
 	epochs map[int64]struct{},
 ) error {
 	if len(epochs) == 0 {
@@ -179,7 +255,7 @@ func (s drepPowerOps) deleteZeroPending(
 			args = append(args, e)
 		}
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
-			"DELETE FROM drep_pending_credit WHERE amount = 0 AND epoch IN ("+
+			"DELETE FROM "+table+" WHERE amount = 0 AND epoch IN ("+
 				bindPlaceholders(len(args))+")"), args...); err != nil {
 			return fmt.Errorf("delete empty drep pending credit: %w", err)
 		}
@@ -207,9 +283,11 @@ func (s drepPowerOps) rebuildDRepPendingEpochs(
 		for i, e := range part {
 			args[i] = e
 		}
-		for _, statement := range migrations.DRepPendingCreditRebuildSQL(
-			s.dialect.Name(), len(part),
-		) {
+		statements := append(
+			migrations.DRepPendingCreditRebuildSQL(s.dialect.Name(), len(part)),
+			migrations.DRepExpiringPendingRebuildSQL(s.dialect.Name(), len(part))...,
+		)
+		for _, statement := range statements {
 			if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement), args...); err != nil {
 				if missingTable(err) {
 					return nil
@@ -270,6 +348,20 @@ func (s drepPowerOps) rebuildDRepPendingAll(ctx context.Context, db queryer) err
 				return nil
 			}
 			return fmt.Errorf("rebuild drep pending credit: %w", err)
+		}
+	}
+	return s.rebuildDRepExpiringPendingAll(ctx, db)
+}
+
+// rebuildDRepExpiringPendingAll recomputes every epoch of
+// drep_expiring_pending_credit.
+func (s drepPowerOps) rebuildDRepExpiringPendingAll(ctx context.Context, db queryer) error {
+	for _, statement := range migrations.DRepExpiringPendingRebuildSQL(s.dialect.Name(), 0) {
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement)); err != nil {
+			if missingTable(err) {
+				return nil
+			}
+			return fmt.Errorf("rebuild drep expiring pending credit: %w", err)
 		}
 	}
 	return nil

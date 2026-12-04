@@ -63,7 +63,7 @@ func runStakeCaptureScenario(t *testing.T, store *Store) {
 	}
 
 	// With no stored set the first capture has no base.
-	base, err := store.BeginRewardStakeCapture(1, nil)
+	base, err := store.BeginRewardStakeCapture(1, 0, nil)
 	require.NoError(t, err)
 	require.Nil(t, base)
 	first := []*models.RewardStakeInput{}
@@ -97,7 +97,7 @@ func runStakeCaptureScenario(t *testing.T, store *Store) {
 		Amount: 800, AddedSlot: 32,
 	}))
 
-	base, err = store.BeginRewardStakeCapture(2, nil)
+	base, err = store.BeginRewardStakeCapture(2, 0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, base)
 	require.Equal(t, uint64(1), base.BaseEpoch)
@@ -117,7 +117,7 @@ func runStakeCaptureScenario(t *testing.T, store *Store) {
 		PoolKeyHash: pool(1), Stake: 2000 + 4000 + 6000, Delegators: 3, Funded: 3,
 	}, totals[string(pool(1))])
 
-	rows, err := store.GetLiveStakeInputsForCredentials(dirty, nil)
+	rows, err := store.GetLiveStakeInputsForCredentials(dirty, 0, nil)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
 	var write []*models.RewardStakeInput
@@ -144,16 +144,16 @@ func runStakeCaptureScenario(t *testing.T, store *Store) {
 
 	// A capture of an epoch with a set stored above it, and one after a full
 	// write of a set, have no usable base.
-	base, err = store.BeginRewardStakeCapture(2, nil)
+	base, err = store.BeginRewardStakeCapture(2, 0, nil)
 	require.NoError(t, err)
 	require.Nil(t, base)
-	_, err = store.BeginRewardStakeCapture(3, nil)
+	_, err = store.BeginRewardStakeCapture(3, 0, nil)
 	require.NoError(t, err)
 	require.NoError(t, store.SaveRewardStakeInputSet(3, []*models.RewardStakeInput{
 		input(3, 1, 1, 1000),
 	}, nil))
 	require.NoError(t, store.FinalizeRewardStakeCapture(3, true, nil, nil))
-	base, err = store.BeginRewardStakeCapture(4, nil)
+	base, err = store.BeginRewardStakeCapture(4, 0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, base)
 	require.NoError(t, store.SaveRewardStakeInputSet(4, []*models.RewardStakeInput{
@@ -167,7 +167,7 @@ func runStakeCaptureScenario(t *testing.T, store *Store) {
 	require.NoError(t, store.SaveRewardStakeInputSet(4, []*models.RewardStakeInput{
 		input(4, 1, 1, 2000),
 	}, nil))
-	base, err = store.BeginRewardStakeCapture(5, nil)
+	base, err = store.BeginRewardStakeCapture(5, 0, nil)
 	require.NoError(t, err)
 	require.Nil(t, base)
 }
@@ -196,21 +196,21 @@ func TestRewardStakeCaptureBaseEndsAtBulkRewrite(t *testing.T) {
 		Address: []byte("addr_capture"), TxId: bytes.Repeat([]byte{1}, 32),
 		StakingKey: captureCred(0), Amount: 100, AddedSlot: 20,
 	}))
-	_, err := store.BeginRewardStakeCapture(1, nil)
+	_, err := store.BeginRewardStakeCapture(1, 0, nil)
 	require.NoError(t, err)
 	require.NoError(t, store.SaveRewardStakeInputSet(1, []*models.RewardStakeInput{{
 		Epoch: 1, PoolKeyHash: capturePool(0), StakingKey: captureCred(0),
 		Stake: 100, Registered: true, CapturedSlot: 1, BoundarySlot: 2,
 	}}, nil))
 	require.NoError(t, store.FinalizeRewardStakeCapture(1, true, nil, nil))
-	base, err := store.BeginRewardStakeCapture(2, nil)
+	base, err := store.BeginRewardStakeCapture(2, 0, nil)
 	require.NoError(t, err)
 	require.NotNil(t, base, "the set just stored is a usable base")
 	require.NoError(t, store.SaveRewardStakeInputDelta(2, 3, 4, nil, nil, nil, nil))
 	require.NoError(t, store.FinalizeRewardStakeCapture(2, true, nil, nil))
 
 	require.NoError(t, store.RebuildRewardLiveStake(50, nil))
-	base, err = store.BeginRewardStakeCapture(3, nil)
+	base, err = store.BeginRewardStakeCapture(3, 0, nil)
 	require.NoError(t, err)
 	require.Nil(t, base)
 }

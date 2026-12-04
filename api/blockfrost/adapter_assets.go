@@ -84,6 +84,21 @@ func (a *NodeAdapter) listAssets(
 	if err != nil {
 		return nil, 0, fmt.Errorf("count assets: %w", err)
 	}
+	// As in assetKnown, a policy exists if it has a mint or burn event or a
+	// retained holding: a database restored from a snapshot holds assets
+	// with no recorded mint. An empty unfiltered listing is a valid page.
+	if policyID != nil && total == 0 {
+		held, err := meta.PolicyHeld(policyID, txn.Metadata())
+		if err != nil {
+			return nil, 0, fmt.Errorf("check policy holdings: %w", err)
+		}
+		if !held {
+			return nil, 0, fmt.Errorf(
+				"policy %x: %w", policyID, ErrAssetNotFound,
+			)
+		}
+		return []AssetListItemInfo{}, 0, nil
+	}
 	offset, ok := paginationOffset(params)
 	if !ok || offset >= total {
 		return []AssetListItemInfo{}, total, nil
@@ -130,7 +145,9 @@ func (a *NodeAdapter) Assets(
 	return a.listAssets(ctx, nil, params)
 }
 
-// AssetsByPolicy returns the assets minted under one policy.
+// AssetsByPolicy returns the assets minted under one policy. A policy with no
+// recorded mint or burn and no retained holding yields ErrAssetNotFound; one
+// that is only held lists as an empty page.
 func (a *NodeAdapter) AssetsByPolicy(
 	ctx context.Context,
 	policyID string,

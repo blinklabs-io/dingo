@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -508,11 +509,12 @@ func (s *queryServiceServer) ReadUtxos(
 		utxoByRef[utxoRefKey(utxos[i].TxId, utxos[i].OutputIdx)] = &utxos[i]
 	}
 
-	// Get UTxOs from ledger
+	// A spent or unknown output is left out of the response rather than
+	// failing the request, as cardano-node and Dolos do.
 	for _, txo := range keys {
 		utxo, ok := utxoByRef[utxoRefKey(txo.GetHash(), txo.GetIndex())]
 		if !ok {
-			return nil, database.ErrUtxoNotFound
+			continue
 		}
 		charge := s.version.storedBytesCharge(len(utxo.Cbor))
 		if !budget.fits(charge) {
@@ -633,36 +635,59 @@ func (s *queryServiceServer) SearchUtxos(
 	}
 	effectiveMax := effectiveSearchUtxosMaxItems(maxItems, maxAllowed)
 
-	addressPattern, assetPattern := extractSearchPredicatePatterns(predicate)
-
-	// Address resolution for the query:
-	// - MatchAllAddresses → scan all live UTxOs (nil predicate, or asset-only predicate);
-	//   still limited by max_items and optional asset filter.
-	// - predicate != nil with address pattern but no decodable address fields → empty result.
-	// - predicate != nil with one or more decoded addresses → OR of those constraints.
-	matchAllAddresses := searchUtxosMatchAllAddresses(
-		predicate,
-		addressPattern,
-		assetPattern,
+	var (
+		matchAllAddresses bool
+		addressPatterns   []models.UtxoAddressPattern
+		filterByAsset     bool
+		assetPolicy       []byte
+		assetName         []byte
+		outputFilter      func(gledger.TransactionOutput) bool
 	)
-
-	addressPatterns, err := searchUtxoAddressPatterns(addressPattern)
-	if err != nil {
-		return nil, err
-	}
-
-	filterByAsset := assetPattern != nil
-	var assetPolicy []byte
-	var assetName []byte
-	if filterByAsset {
-		assetPolicy = assetPattern.GetPolicyId()
-		if len(assetPolicy) == 0 {
-			return nil, connect.NewError(
-				connect.CodeInvalidArgument,
-				errors.New("asset pattern requires non-empty policy id"),
-			)
+	if node := utxoPredicateFromProto(predicate); node != nil &&
+		!node.plainMatch() {
+		// not, all_of and any_of have no query form: scan a superset of the
+		// outputs the predicate can match and evaluate it on each one.
+		candidates, err := utxoPredicateCandidates(node, 0)
+		if err != nil {
+			return nil, err
 		}
-		assetName = assetPattern.GetAssetName()
+		matchAllAddresses = candidates.all
+		addressPatterns = candidates.patterns
+		if !candidates.none() {
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return s.utxorpc.evalUtxoPredicate(out, node, 0) == predMatch
+			}
+		}
+	} else {
+		addressPattern, assetPattern := extractSearchPredicatePatterns(
+			predicate,
+		)
+		// Address resolution for a nil predicate or a lone match:
+		// - MatchAllAddresses → scan all live UTxOs (nil predicate, or
+		//   asset-only predicate); still limited by max_items and optional
+		//   asset filter.
+		// - address pattern but no decodable address fields → empty result.
+		// - one or more decoded addresses → OR of those constraints.
+		matchAllAddresses = searchUtxosMatchAllAddresses(
+			predicate,
+			addressPattern,
+			assetPattern,
+		)
+		addressPatterns, err = searchUtxoAddressPatterns(addressPattern)
+		if err != nil {
+			return nil, err
+		}
+		filterByAsset = assetPattern != nil
+		if filterByAsset {
+			assetPolicy = assetPattern.GetPolicyId()
+			if len(assetPolicy) == 0 {
+				return nil, connect.NewError(
+					connect.CodeInvalidArgument,
+					errors.New("asset pattern requires non-empty policy id"),
+				)
+			}
+			assetName = assetPattern.GetAssetName()
+		}
 	}
 
 	after, err := parseSearchUtxosStartToken(startToken)
@@ -705,6 +730,7 @@ func (s *queryServiceServer) SearchUtxos(
 		FilterByAsset:     filterByAsset,
 		AssetPolicyID:     assetPolicy,
 		AssetName:         assetName,
+		OutputFilter:      outputFilter,
 	}
 
 	page, err := s.utxorpc.queryDB().UtxosByAddressBoundedPage(

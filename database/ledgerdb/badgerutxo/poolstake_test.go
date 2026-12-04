@@ -50,7 +50,7 @@ func requirePoolStake(
 	t.Helper()
 	var got badgerutxo.PoolStake
 	ok, err := s.ViewPoolStake(func(v *badgerutxo.PoolStakeView) error {
-		pools, err := v.Pools()
+		pools, err := v.Pools(0)
 		for _, p := range pools {
 			if bytes.Equal(p.Pool, bytes.Repeat([]byte{pool}, 28)) {
 				got = p

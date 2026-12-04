@@ -16,7 +16,10 @@ package blockfrost
 
 import (
 	"bytes"
+	"context"
 	"testing"
+
+	"github.com/blinklabs-io/dingo/database/models"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
@@ -87,6 +90,21 @@ func TestParseDRepIdentifierScriptPrefix(t *testing.T) {
 	require.Equal(t, hash, credential.Hash)
 	require.True(t, credential.HasScript)
 	require.True(t, credential.CredentialTagKnown)
+	// Blockfrost answers with the legacy drep form and a headerless hex.
+	require.Equal(t, testBech32(t, "drep", hash), credential.ID)
+	require.False(t, credential.CIP129)
+}
+
+// A drep_script prefix names the credential kind, so a CIP-129 payload
+// whose header could name a key DRep is refused rather than trusted.
+func TestParseDRepIdentifierScriptPrefixRejectsCIP129Payload(t *testing.T) {
+	t.Parallel()
+	payload := append(
+		[]byte{0x22},
+		bytes.Repeat([]byte{0x41}, drepCredentialHashLen)...,
+	)
+	_, err := parseDRepIdentifier(testBech32(t, "drep_script", payload))
+	require.Error(t, err)
 }
 
 // The certificate index follows the transaction hash big-endian, and the
@@ -117,4 +135,22 @@ func TestGovActionRefFromIDIndexEncodings(t *testing.T) {
 		_, ok := govActionRefFromID(id)
 		require.False(t, ok, id)
 	}
+}
+
+// An account named by its bare credential reports its stake address, as the
+// Blockfrost schema requires, not the identifier the request used.
+func TestNodeAdapterAccountReportsStakeAddressForCredentialForm(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, stakingKey := testKeyAddress(t, 0xa1, 0xa2)
+	seedAddressOutput(t, raw, db, addr, fill32(0xa3), 10, 1_000_000, nil, nil)
+	require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
+		StakingKey: stakingKey,
+	}))
+
+	got, err := adapter.Account(
+		context.Background(), testBech32(t, "stake_vkh", stakingKey),
+	)
+	require.NoError(t, err)
+	require.Equal(t, newRewardHistoryStakeAddress(t, stakingKey), got.StakeAddress)
 }

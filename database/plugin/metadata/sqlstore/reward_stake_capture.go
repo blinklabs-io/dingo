@@ -37,6 +37,14 @@ import (
 // stake inputs it is measured against, so a capture whose base is not the
 // immediately preceding stored set, or whose live rows were rewritten in bulk,
 // reads every credential instead.
+//
+// The base row also records the CIP-0163 gate epoch the capture read under
+// (expiry_epoch, zero for off). A gated capture takes the pool totals less
+// the pool_expiring_stake rows expired at its gate, and reads again, besides
+// the dirty credentials, the accounts whose expiration falls between the base
+// capture's gate and its own: a passing epoch moves them in or out of the
+// gated set with no write. A renewal marks its credentials dirty, and a
+// rewrite of every expiration invalidates the base.
 
 // stakeDirtyBatch accumulates the credentials to record until
 // flushStakeDirty writes them as multi-row inserts.
@@ -161,9 +169,10 @@ var ErrRewardStakeCaptureUnusable = errors.New(
 )
 
 type rewardStakeCaptureBaseRow struct {
-	epoch     int64
-	valid     bool
-	baseEpoch int64
+	epoch       int64
+	valid       bool
+	baseEpoch   int64
+	expiryEpoch int64
 }
 
 func (s *Store) rewardStakeCaptureBaseRow(
@@ -172,8 +181,8 @@ func (s *Store) rewardStakeCaptureBaseRow(
 ) (rewardStakeCaptureBaseRow, bool, error) {
 	var row rewardStakeCaptureBaseRow
 	err := db.QueryRowContext(ctx,
-		"SELECT epoch, valid, base_epoch FROM reward_stake_capture_base WHERE id = 1",
-	).Scan(&row.epoch, &row.valid, &row.baseEpoch)
+		"SELECT epoch, valid, base_epoch, expiry_epoch FROM reward_stake_capture_base WHERE id = 1",
+	).Scan(&row.epoch, &row.valid, &row.baseEpoch, &row.expiryEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, false, nil
 	}
@@ -211,38 +220,45 @@ func (s *Store) precedingStoredEpoch(
 }
 
 // usableCaptureBase returns the epoch the capture of epoch can be measured
-// against, or false when it must read every credential: the last capture did
-// not complete with a stored set, that set is not the immediately preceding
-// one, or a set is already held at epoch or later.
+// against and the gate epoch that capture read under, or false when it must
+// read every credential: the last capture did not complete with a stored set,
+// that set is not the immediately preceding one, or a set is already held at
+// epoch or later.
 func (s *Store) usableCaptureBase(
 	ctx context.Context,
 	db queryer,
 	epoch int64,
-) (int64, bool, error) {
+) (int64, int64, bool, error) {
 	row, ok, err := s.rewardStakeCaptureBaseRow(ctx, db)
 	if err != nil || !ok || !row.valid {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	preceding, delta, err := s.precedingStoredEpoch(ctx, db, epoch)
 	if err != nil || !delta || preceding != row.epoch {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 	later, err := s.rewardStakeInputDeltaAfter(ctx, db, epoch-1)
 	if err != nil || later {
-		return 0, false, err
+		return 0, 0, false, err
 	}
-	return preceding, true, nil
+	return preceding, row.expiryEpoch, true, nil
 }
 
-// BeginRewardStakeCapture starts the stake capture of epoch. It returns what
-// the capture reads in place of every credential, or nil when it must read
-// every credential, and empties the dirty set: whatever changes after this
-// call belongs to the next capture.
+// BeginRewardStakeCapture starts the stake capture of epoch under the CIP-0163
+// gate expiryEpoch (zero for off). It returns what the capture reads in place
+// of every credential, or nil when it must read every credential, and empties
+// the dirty set: whatever changes after this call belongs to the next
+// capture.
 func (s *Store) BeginRewardStakeCapture(
 	epoch uint64,
+	expiryEpoch uint64,
 	txn types.Txn,
 ) (*models.RewardStakeCaptureBase, error) {
 	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return nil, err
+	}
+	gate, err := checkedInt64(expiryEpoch)
 	if err != nil {
 		return nil, err
 	}
@@ -250,13 +266,15 @@ func (s *Store) BeginRewardStakeCapture(
 	err = s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			baseEpoch, usable, err := s.usableCaptureBase(ctx, db, sqlEpoch)
+			baseEpoch, baseGate, usable, err := s.usableCaptureBase(ctx, db, sqlEpoch)
 			if err != nil {
 				return err
 			}
 			recorded := int64(-1)
 			if usable {
-				base, err = s.readRewardStakeCaptureBase(ctx, db, baseEpoch)
+				base, err = s.readRewardStakeCaptureBase(
+					ctx, db, baseEpoch, baseGate, gate,
+				)
 				if err != nil {
 					return err
 				}
@@ -271,9 +289,9 @@ func (s *Store) BeginRewardStakeCapture(
 				return fmt.Errorf("reset reward stake capture base: %w", err)
 			}
 			if _, err := db.ExecContext(ctx, s.dialect.Rebind(
-				"INSERT INTO reward_stake_capture_base (id, epoch, valid, base_epoch)"+
-					" VALUES (1, ?, FALSE, ?)",
-			), sqlEpoch, recorded); err != nil {
+				"INSERT INTO reward_stake_capture_base (id, epoch, valid, base_epoch, expiry_epoch)"+
+					" VALUES (1, ?, FALSE, ?, ?)",
+			), sqlEpoch, recorded, gate); err != nil {
 				return fmt.Errorf("record reward stake capture base: %w", err)
 			}
 			return nil
@@ -285,13 +303,21 @@ func (s *Store) BeginRewardStakeCapture(
 	return base, nil
 }
 
+// gateCounts reports whether a stake capture gated at gate (zero for off)
+// counts an account with expiration exp, as the gated full read does.
+func gateCounts(exp, gate int64) bool {
+	return gate == 0 || exp == 0 || exp >= gate
+}
+
 func (s *Store) readRewardStakeCaptureBase(
 	ctx context.Context,
 	db queryer,
 	baseEpoch int64,
+	baseGate int64,
+	gate int64,
 ) (*models.RewardStakeCaptureBase, error) {
 	base := &models.RewardStakeCaptureBase{BaseEpoch: uint64(baseEpoch)} //nolint:gosec // non-negative
-	pools, err := s.readPoolLiveStake(ctx, db)
+	pools, err := s.readPoolLiveStake(ctx, db, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +344,8 @@ func (s *Store) readRewardStakeCaptureBase(
 		for _, ref := range refs {
 			dirty.add(ref)
 			row, ok := live[ref.MapKey()]
-			if !ok || !row.registered || len(row.pool) == 0 {
+			if !ok || !row.registered || len(row.pool) == 0 ||
+				!gateCounts(row.exp, gate) {
 				continue
 			}
 			entry := pools[string(row.pool)]
@@ -361,6 +388,9 @@ func (s *Store) readRewardStakeCaptureBase(
 	if err := scanCredentialRefs(ownerRows, dirty.add); err != nil {
 		return nil, err
 	}
+	if err := s.addGateMoved(ctx, db, baseGate, gate, dirty.add); err != nil {
+		return nil, err
+	}
 	base.Dirty = make([]models.StakeCredentialRef, 0, len(dirty))
 	for _, ref := range dirty {
 		base.Dirty = append(base.Dirty, ref)
@@ -368,11 +398,38 @@ func (s *Store) readRewardStakeCaptureBase(
 	return base, nil
 }
 
+// addGateMoved adds the accounts the gate at baseGate and the one at gate
+// count differently: those with an expiration from the lower of the two up to
+// the higher. Gate zero counts every account, as gate 1 does.
+func (s *Store) addGateMoved(
+	ctx context.Context,
+	db queryer,
+	baseGate int64,
+	gate int64,
+	add func(models.StakeCredentialRef),
+) error {
+	lo, hi := max(1, min(baseGate, gate)), max(1, max(baseGate, gate))
+	if lo == hi {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+		"SELECT credential_tag, staking_key FROM account"+
+			" WHERE expiration_epoch >= ? AND expiration_epoch < ?",
+	), lo, hi)
+	if err != nil {
+		return fmt.Errorf("read accounts expiring between capture gates: %w", err)
+	}
+	return scanCredentialRefs(rows, add)
+}
+
 // readPoolLiveStake reads each pool's stake, net of unfolded reward credits,
-// from its pool_live_stake row, with its delegator and funded counts.
+// from its pool_live_stake row, with its delegator and funded counts, less the
+// pool_expiring_stake rows of the delegators the gate (zero for off) leaves
+// out.
 func (s *Store) readPoolLiveStake(
 	ctx context.Context,
 	db queryer,
+	gate int64,
 ) (map[string]*models.RewardPoolLiveStake, error) {
 	rows, err := db.QueryContext(ctx,
 		"SELECT pool_key_hash, utxo_stake, reward_stake, delegators, funded"+
@@ -402,7 +459,54 @@ func (s *Store) readPoolLiveStake(
 			Funded:      uint64(funded),
 		}
 	}
-	return pools, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if gate <= 1 {
+		return pools, nil
+	}
+	expired, err := db.QueryContext(ctx, s.dialect.Rebind(
+		"SELECT pool_key_hash, SUM(utxo_stake + reward_stake), SUM(delegators),"+
+			" SUM(funded) FROM pool_expiring_stake WHERE expiration_epoch < ?"+
+			" GROUP BY pool_key_hash",
+	), gate)
+	if err != nil {
+		return nil, fmt.Errorf("read pool expiring stake: %w", err)
+	}
+	defer expired.Close()
+	for expired.Next() {
+		var pool []byte
+		var stake, delegators, funded int64
+		if err := expired.Scan(&pool, &stake, &delegators, &funded); err != nil {
+			return nil, err
+		}
+		entry := pools[string(pool)]
+		if entry == nil {
+			if stake == 0 && delegators == 0 && funded == 0 {
+				continue
+			}
+			return nil, fmt.Errorf(
+				"pool expiring stake of pool %x has no pool live stake row", pool,
+			)
+		}
+		if stake < 0 || delegators < 0 || funded < 0 ||
+			uint64(stake) > entry.Stake || uint64(delegators) > entry.Delegators ||
+			uint64(funded) > entry.Funded {
+			return nil, fmt.Errorf(
+				"pool expiring stake of pool %x exceeds its pool live stake", pool,
+			)
+		}
+		entry.Stake -= uint64(stake)
+		entry.Delegators -= uint64(delegators)
+		entry.Funded -= uint64(funded)
+		if entry.Delegators == 0 {
+			delete(pools, string(pool))
+		}
+	}
+	return pools, expired.Err()
 }
 
 func scanCredentialRefs(
@@ -425,6 +529,9 @@ type liveStakeRow struct {
 	pool       []byte
 	total      uint64
 	registered bool
+	// exp is the expiration_epoch of the credential's account, zero when it
+	// has none.
+	exp int64
 }
 
 // credentialRefsPredicate returns a predicate for refs, which must share one
@@ -512,11 +619,14 @@ func (s *Store) readLiveStakeChunk(
 	into map[string]liveStakeRow,
 ) error {
 	predicate, args := credentialRefsPredicate(
-		"credential_tag", "staking_key", refs,
+		"r.credential_tag", "r.staking_key", refs,
 	)
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-		"SELECT credential_tag, staking_key, pool_key_hash, total_stake,"+
-			" registered FROM reward_live_stake WHERE "+predicate,
+		"SELECT r.credential_tag, r.staking_key, r.pool_key_hash, r.total_stake,"+
+			" r.registered, COALESCE(a.expiration_epoch, 0)"+
+			" FROM reward_live_stake r LEFT JOIN account a"+
+			" ON a.credential_tag = r.credential_tag AND a.staking_key = r.staking_key"+
+			" WHERE "+predicate,
 	), args...)
 	if err != nil {
 		return fmt.Errorf("read reward live stake rows: %w", err)
@@ -527,7 +637,7 @@ func (s *Store) readLiveStakeChunk(
 		var key []byte
 		var row liveStakeRow
 		var total string
-		if err := rows.Scan(&tag, &key, &row.pool, &total, &row.registered); err != nil {
+		if err := rows.Scan(&tag, &key, &row.pool, &total, &row.registered, &row.exp); err != nil {
 			return err
 		}
 		if row.total, err = parseUint64("live stake", total); err != nil {
@@ -541,12 +651,20 @@ func (s *Store) readLiveStakeChunk(
 // GetLiveStakeInputsForCredentials returns the stake input of each of refs
 // that is registered and delegated: the rows GetLiveStakeInputsForPools
 // returns for the pools they name, with unfolded reward credits counted.
+//
+// With the CIP-0163 gate expiryEpoch nonzero it leaves out the credentials
+// whose account expired before it, as that read does.
 func (s *Store) GetLiveStakeInputsForCredentials(
 	refs []models.StakeCredentialRef,
+	expiryEpoch uint64,
 	txn types.Txn,
 ) ([]*models.RewardStakeInput, error) {
 	if len(refs) == 0 {
 		return nil, nil
+	}
+	gate, err := checkedInt64(expiryEpoch)
+	if err != nil {
+		return nil, err
 	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
@@ -576,7 +694,8 @@ func (s *Store) GetLiveStakeInputsForCredentials(
 	ret := make([]*models.RewardStakeInput, 0, len(live))
 	for _, ref := range refs {
 		row, ok := live[ref.MapKey()]
-		if !ok || !row.registered || len(row.pool) == 0 {
+		if !ok || !row.registered || len(row.pool) == 0 ||
+			!gateCounts(row.exp, gate) {
 			continue
 		}
 		stake := row.total

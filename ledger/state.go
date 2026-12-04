@@ -1808,28 +1808,29 @@ type LedgerState struct {
 	chain     *chain.Chain
 	db        *database.Database
 	// ldb, when set, replaces the LedgerDB derived from db; see ledgerDB.
-	ldb                         ledgerdb.LedgerDB
-	chainsyncState              ChainsyncState
-	currentTipBlockNonce        []byte
-	epochCache                  []models.Epoch
-	epochNonceHexCache          map[uint64]epochNonceHexCacheEntry
-	checkpoints                 map[uint64]string // configured chain checkpoints keyed by block number (height)
-	slotsPerKESPeriod           atomic.Uint64
-	forgedBlockChecker          atomic.Pointer[forgedBlockCheckerHolder]
-	slotBattleRecorder          atomic.Pointer[slotBattleRecorderHolder]
-	slotBattles                 slotBattleBook
-	cachedShape                 atomic.Pointer[hardfork.Shape]                  // lazy-built from CardanoNodeConfig; immutable for the LedgerState's lifetime
-	hardForkSummaryCache        atomic.Pointer[hardForkSummaryCacheEntry]       // last hardForkSummaryAnchoredAt result, keyed by publication generation and horizon anchor (see hardfork_summary.go)
-	epochSnapshotHook           atomic.Pointer[epochBoundarySnapshotHookHolder] // epoch-boundary snapshot capture (nil = no mark snapshot is captured)
-	epochSnapshotStakeHook      atomic.Pointer[epochBoundarySnapshotHookHolder] // optional SNAP-point stake read for the authoritative capture (nil = read at persist time)
-	deferredStakeInputsHook     atomic.Pointer[epochBoundaryDeferredStakeInputsHookHolder]
-	currentBoundarySPOStakeHook atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for governance's RATIFY phase (nil = governance falls back to reading the not-yet-written persisted row)
-	reachedTip                  atomic.Bool
-	catchup                     catchupTrace
-	currentTip                  ochainsync.Tip
-	electingVrfMemo             electingVrfMemo // immutable electing VRF key hashes below the stability window (see electing_vrf_memo.go)
-	byronPBFT                   byronPBFTCache
-	currentEpoch                models.Epoch
+	ldb                            ledgerdb.LedgerDB
+	chainsyncState                 ChainsyncState
+	currentTipBlockNonce           []byte
+	epochCache                     []models.Epoch
+	epochNonceHexCache             map[uint64]epochNonceHexCacheEntry
+	checkpoints                    map[uint64]string // configured chain checkpoints keyed by block number (height)
+	slotsPerKESPeriod              atomic.Uint64
+	forgedBlockChecker             atomic.Pointer[forgedBlockCheckerHolder]
+	slotBattleRecorder             atomic.Pointer[slotBattleRecorderHolder]
+	slotBattles                    slotBattleBook
+	cachedShape                    atomic.Pointer[hardfork.Shape]                  // lazy-built from CardanoNodeConfig; immutable for the LedgerState's lifetime
+	hardForkSummaryCache           atomic.Pointer[hardForkSummaryCacheEntry]       // last hardForkSummaryAnchoredAt result, keyed by publication generation and horizon anchor (see hardfork_summary.go)
+	epochSnapshotHook              atomic.Pointer[epochBoundarySnapshotHookHolder] // epoch-boundary snapshot capture (nil = no mark snapshot is captured)
+	epochSnapshotStakeHook         atomic.Pointer[epochBoundarySnapshotHookHolder] // optional SNAP-point stake read for the authoritative capture (nil = read at persist time)
+	deferredStakeInputsHook        atomic.Pointer[epochBoundaryDeferredStakeInputsHookHolder]
+	validationBoundarySPOStakeHook atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for RATIFY in a validation-only rollover, read without touching the snapshot manager's shared pending state
+	currentBoundarySPOStakeHook    atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for governance's RATIFY phase (nil = governance falls back to reading the not-yet-written persisted row)
+	reachedTip                     atomic.Bool
+	catchup                        catchupTrace
+	currentTip                     ochainsync.Tip
+	electingVrfMemo                electingVrfMemo // immutable electing VRF key hashes below the stability window (see electing_vrf_memo.go)
+	byronPBFT                      byronPBFTCache
+	currentEpoch                   models.Epoch
 	// ledgerEpoch is the epoch label carried by cardano-ledger's
 	// NewEpochState. It normally equals currentEpoch.EpochId, but remains at
 	// the last sequential transition when a block jumps over an empty epoch.
@@ -4503,6 +4504,32 @@ func (ls *LedgerState) SetCurrentBoundarySPOStakeHook(
 // stake-rows hook, or nil when none is set.
 func (ls *LedgerState) currentBoundarySPOStakeHookFn() func(ledgerdb.Txn, event.EpochTransitionEvent, uint) ([]*models.PoolStakeSnapshot, error) {
 	if h := ls.currentBoundarySPOStakeHook.Load(); h != nil {
+		return h.fn
+	}
+	return nil
+}
+
+// SetValidationBoundarySPOStakeHook installs (or clears, with a nil fn) the
+// same-boundary SPO stake-rows callback a validation-only rollover's RATIFY
+// uses. It has the contract of SetCurrentBoundarySPOStakeHook, except that fn
+// must leave no trace outside txn, since a validation rollover may not touch
+// the snapshot manager's shared pending boundary.
+func (ls *LedgerState) SetValidationBoundarySPOStakeHook(
+	fn func(ledgerdb.Txn, event.EpochTransitionEvent, uint) ([]*models.PoolStakeSnapshot, error),
+) {
+	if fn == nil {
+		ls.validationBoundarySPOStakeHook.Store(nil)
+		return
+	}
+	ls.validationBoundarySPOStakeHook.Store(
+		&currentBoundarySPOStakeHookHolder{fn: fn},
+	)
+}
+
+// validationBoundarySPOStakeHookFn returns the installed validation stake-rows
+// hook, or nil when none is set.
+func (ls *LedgerState) validationBoundarySPOStakeHookFn() func(ledgerdb.Txn, event.EpochTransitionEvent, uint) ([]*models.PoolStakeSnapshot, error) {
+	if h := ls.validationBoundarySPOStakeHook.Load(); h != nil {
 		return h.fn
 	}
 	return nil
@@ -16958,6 +16985,39 @@ func (ls *LedgerState) EvaluateTxContext(
 	ctx context.Context,
 	tx lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	return ls.EvaluateTxWithUtxosContext(ctx, tx, nil)
+}
+
+// AdditionalUtxoOverlapError reports supplied UTxOs that the ledger's own
+// UTxO set also holds for the transaction's inputs. Ogmios refuses such a
+// request rather than letting either version stand.
+type AdditionalUtxoOverlapError struct {
+	Inputs []lcommon.TransactionInput
+}
+
+func (e *AdditionalUtxoOverlapError) Error() string {
+	return fmt.Sprintf(
+		"%d supplied UTxOs overlap the ledger's UTxO set",
+		len(e.Inputs),
+	)
+}
+
+// EvaluateTxWithUtxosContext evaluates transaction scripts as
+// EvaluateTxContext does, resolving any input or reference input found in
+// additional from that set. A supplied entry for an input the ledger's own
+// UTxO set also holds returns an *AdditionalUtxoOverlapError.
+func (ls *LedgerState) EvaluateTxWithUtxosContext(
+	ctx context.Context,
+	tx lcommon.Transaction,
+	additional []lcommon.Utxo,
+) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	var supplied map[utxoref.Key]lcommon.Utxo
+	if len(additional) > 0 {
+		supplied = make(map[utxoref.Key]lcommon.Utxo, len(additional))
+		for _, utxo := range additional {
+			supplied[utxoref.ForInput(utxo.Id)] = utxo
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
@@ -17008,12 +17068,18 @@ func (ls *LedgerState) EvaluateTxContext(
 				txn:            txn,
 				ls:             ls,
 				epochStartSlot: consensusState.currentEpoch.StartSlot,
+				// UtxoById consults the intra-block overlay before
+				// storage, which is the precedence supplied UTxOs need.
+				intraBlockUtxos: supplied,
 			}).pinCommitteeState(
 				consensusState.currentEpoch.EpochId,
 				pp,
 			).pinSyntheticV2CostModel(synthetic)
 			var err error
 			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := suppliedUtxoOverlap(ctx, ls, txn, tx, supplied); err != nil {
 				return err
 			}
 			fee, totalExUnits, redeemerExUnits, err = validationEra.EvaluateTxFunc(
@@ -17043,6 +17109,51 @@ func (ls *LedgerState) EvaluateTxContext(
 		}
 	}
 	return fee, totalExUnits, redeemerExUnits, nil
+}
+
+// suppliedUtxoOverlap returns an *AdditionalUtxoOverlapError naming each of
+// tx's inputs, collateral and reference inputs that is in supplied and also
+// in the ledger's UTxO set.
+func suppliedUtxoOverlap(
+	ctx context.Context,
+	ls *LedgerState,
+	txn ledgerdb.Txn,
+	tx lcommon.Transaction,
+	supplied map[utxoref.Key]lcommon.Utxo,
+) error {
+	if len(supplied) == 0 {
+		return nil
+	}
+	// No overlay, so lookups read only the ledger's own UTxO set.
+	stored := &LedgerView{ctx: ctx, txn: txn, ls: ls}
+	seen := make(map[utxoref.Key]struct{})
+	var overlap []lcommon.TransactionInput
+	for _, inputs := range [][]lcommon.TransactionInput{
+		tx.Inputs(), tx.Collateral(), tx.ReferenceInputs(),
+	} {
+		for _, input := range inputs {
+			key := utxoref.ForInput(input)
+			if _, ok := supplied[key]; !ok {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			_, err := stored.UtxoById(input)
+			if errors.Is(err, database.ErrUtxoNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			overlap = append(overlap, input)
+		}
+	}
+	if len(overlap) > 0 {
+		return &AdditionalUtxoOverlapError{Inputs: overlap}
+	}
+	return nil
 }
 
 // Sets the mempool for accessing transactions

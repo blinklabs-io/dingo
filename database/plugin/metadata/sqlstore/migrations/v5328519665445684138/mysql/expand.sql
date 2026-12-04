@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS `drep_expiring_power` (`drep_type` BIGINT NOT NULL,`drep` VARBINARY(255) NOT NULL,`expiration_epoch` BIGINT NOT NULL,`power` BIGINT NOT NULL DEFAULT 0,`missing` BIGINT NOT NULL DEFAULT 0,PRIMARY KEY (`drep_type`,`drep`,`expiration_epoch`));
+CREATE TABLE IF NOT EXISTS `drep_expiring_pending_credit` (`epoch` BIGINT NOT NULL,`drep_type` BIGINT NOT NULL,`drep` VARBINARY(255) NOT NULL,`expiration_epoch` BIGINT NOT NULL,`amount` BIGINT NOT NULL DEFAULT 0,PRIMARY KEY (`epoch`,`drep_type`,`drep`,`expiration_epoch`));

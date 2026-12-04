@@ -217,14 +217,25 @@ const (
 	DRepPowerTag = '4'
 	// DRepContribTag keys what one account contributes to the DRep it
 	// delegates to: 5 <tag:1> <key>, valued with the DRep type (1 byte), the
-	// account's UTxO stake and reward balance (8 bytes BE each) and the DRep
-	// credential.
+	// account's UTxO stake, reward balance and CIP-0163 expiration epoch
+	// (8 bytes BE each) and the DRep credential.
 	DRepContribTag = '5'
 	// DRepPendingTag keys the unfolded reward outputs of an epoch held by the
 	// accounts delegating to a DRep: 6 <epoch:8 BE> <type:1> <len:1> <DRep>,
 	// valued with the lovelace (8 bytes BE). Only the epochs whose round is
 	// credited count towards the DRep's power.
 	DRepPendingTag = '6'
+	// DRepExpiringTag keys the part of a DRep's power held by delegating
+	// accounts with a CIP-0163 expiration epoch, per that epoch:
+	// % <type:1> <len:1> <DRep> <expiration:8 BE>, valued as a DRepPowerTag
+	// row. A read gated at epoch E subtracts the rows below E. It is derived
+	// as DRepPowerTag is.
+	DRepExpiringTag = '%'
+	// DRepExpiringPendingTag keys the part of a DRepPendingTag row held by
+	// accounts with a CIP-0163 expiration epoch, per that epoch:
+	// ^ <epoch:8 BE> <type:1> <len:1> <DRep> <expiration:8 BE>, valued with
+	// the lovelace (8 bytes BE).
+	DRepExpiringPendingTag = '^'
 	// PoolStakeTag keys the maintained live stake of a pool: ! <len:1> <pool>,
 	// valued with the lovelace its delegating accounts hold as UTxO stake plus
 	// reward balance, the number of those accounts and how many of them hold
@@ -234,6 +245,17 @@ const (
 	// is not journaled: a rollback restores its inputs through the same
 	// writers.
 	PoolStakeTag = '!'
+	// PoolExpiringTag keys the part of a pool's maintained live stake held by
+	// delegating accounts with a CIP-0163 expiration epoch, per that epoch:
+	// ( <len:1> <pool> <expiration:8 BE>, valued as a PoolStakeTag row. A
+	// capture gated at epoch E subtracts the rows below E. It is derived as
+	// PoolStakeTag is.
+	PoolExpiringTag = '('
+	// AccountExpiryTag indexes the accounts delegating to a pool by their
+	// nonzero CIP-0163 expiration epoch: ) <expiration:8 BE> <tag:1> <key>,
+	// with no value. A capture reads again the accounts whose expiration lies
+	// between the previous capture's gate and its own.
+	AccountExpiryTag = ')'
 	// StakeDirtyTag keys the credentials whose pool stake contribution changed:
 	// & <seq:8 BE> <tag:1> <key>, with no value. seq is the journal sequence
 	// the writing transaction began at, so every row of the commit that began
@@ -412,15 +434,21 @@ var (
 	// the transaction that makes it, so a reader that recorded the counter
 	// knows whether any rollback has run since.
 	rollbackSeqKey = []byte("mrbseq")
-	// drepPowerKey is set once the DRepPowerTag, DRepContribTag and
-	// DRepPendingTag rows agree with the account, stake sum and reward output
-	// rows. While it is absent the writers leave those rows alone and a read
-	// is not served from them.
-	drepPowerKey = []byte("mdreppower")
+	// drepPowerKey is set once the DRepPowerTag, DRepContribTag,
+	// DRepPendingTag, DRepExpiringTag and DRepExpiringPendingTag rows agree
+	// with the account, stake sum and reward output rows. While it is absent
+	// the writers leave those rows alone and a read is not served from them.
+	// A store marked under the earlier name keeps contributions without an
+	// expiration epoch, which are rebuilt rather than read.
+	drepPowerKey       = []byte("mdrepexpiry")
+	legacyDRepPowerKey = []byte("mdreppower")
 	// poolStakeKey is set once the PoolStakeTag rows agree with the account
 	// and stake sum rows. While it is absent the writers leave those rows
 	// and the dirty rows alone and no stake capture reads them.
-	poolStakeKey = []byte("mlivepool")
+	// A store marked under legacyPoolStakeKey has no PoolExpiringTag or
+	// AccountExpiryTag rows and builds the families again.
+	poolStakeKey       = []byte("mpoolexpiry")
+	legacyPoolStakeKey = []byte("mlivepool")
 	// spanIndexKey is set once the OpenSpanTag rows name every open stake
 	// span.
 	spanIndexKey = []byte("mspanindex")

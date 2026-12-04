@@ -35,6 +35,15 @@ type Config struct {
 	// write pool and SQLite's database-wide writer lock for the whole rewrite.
 	VacuumIntervalSeconds uint64 `yaml:"vacuumIntervalSeconds"`
 	MaxConnections        int    `yaml:"maxConnections"`
+	// WriteCacheSizeMb is the write connection's page cache in MiB. Zero
+	// selects 256 in API storage mode and 128 otherwise.
+	WriteCacheSizeMb uint64 `yaml:"writeCacheSizeMb"`
+	// ReadCacheSizeMb is each read connection's page cache in MiB. Zero
+	// selects 32.
+	ReadCacheSizeMb uint64 `yaml:"readCacheSizeMb"`
+	// MmapSizeMb is the memory map size in MiB for every connection. Zero
+	// selects 1024 in API storage mode and 256 otherwise.
+	MmapSizeMb uint64 `yaml:"mmapSizeMb"`
 }
 
 // DefaultMaxConnections is the default SQLite connection pool size.
