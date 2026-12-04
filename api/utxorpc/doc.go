@@ -56,9 +56,12 @@
 // PlutusV1 context cannot carry an inline datum on any input, reference input
 // or output, and neither language can carry a treasury donation, the current
 // treasury value, votes, proposals or Conway-only certificates. When any redeemer
-// fails the report carries no fee or total execution units. A failure no
-// redeemer caused, such as an unresolvable input, is one error with no
-// purpose.
+// fails the report still carries a fee and total execution units, as
+// cardano-node's does: the total sums the succeeded redeemers, and the fee is
+// the minimum fee of the transaction with each succeeded redeemer's evaluated
+// units written into it and each failed redeemer keeping the units it was
+// submitted with. A failure no redeemer caused, such as an unresolvable input,
+// is one error with no purpose, fee or execution units.
 //
 // # Field masks
 //

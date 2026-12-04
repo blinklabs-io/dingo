@@ -442,3 +442,181 @@ func TestEvaluateTxBabbageReportsDanglingRedeemerPerRedeemer(t *testing.T) {
 		},
 	)
 }
+
+// setSubmittedExUnits sets the execution units every redeemer of tx carries.
+func setSubmittedExUnits(tx *mockConwayFeeTx, units lcommon.ExUnits) {
+	redeemers := tx.witnesses.(*mockWitnessSet).redeemers.(*mockRedeemers)
+	for i := range redeemers.entries {
+		redeemers.entries[i].val.ExUnits = units
+	}
+}
+
+// failedEvaluationExpectedFee is feeTestExpectedMin for a mock transaction,
+// which carries no CBOR: it is sized as the evaluator sizes it, and only the
+// execution part comes from the independent oracle.
+func failedEvaluationExpectedFee(
+	t *testing.T,
+	tx lcommon.Transaction,
+	budgets ...lcommon.ExUnits,
+) uint64 {
+	t.Helper()
+	exec := feeTestExpectedMin(t, tx, budgets...) - feeTestExpectedMin(t, tx)
+	return TxSizeForFee(tx)*feeTestMinFeeA + feeTestMinFeeB + exec
+}
+
+type failedEvaluationEvaluator func(
+	t *testing.T,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error
+
+// requireFailedEvaluationFee evaluates a passing spend 0 beside a failing
+// spend 1 and, when dangling is set, a passing spend 0 beside a spend 5 that
+// names no input. Like cardano-node, the fee is the minimum fee of the
+// transaction with each succeeded redeemer carrying its evaluated units and
+// each failed redeemer its submitted units, and the total sums the succeeded
+// redeemers alone.
+func requireFailedEvaluationFee(
+	t *testing.T,
+	pass, fail lcommon.Script,
+	dangling bool,
+	eval failedEvaluationEvaluator,
+) {
+	t.Helper()
+	submitted := lcommon.ExUnits{Memory: 7_001, Steps: 3_000_001}
+	spend0 := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 0}
+
+	tx, ls := newSpendOutcomeTx(t, []lcommon.Script{pass, fail})
+	setSubmittedExUnits(tx, submitted)
+	evalErr, ok := errors.AsType[*RedeemerEvaluationError](eval(t, tx, ls))
+	require.True(t, ok, "want *RedeemerEvaluationError")
+	require.Len(t, evalErr.Failures, 1)
+	evaluated := evalErr.Evaluated[spend0]
+	require.NotZero(t, evaluated.Steps)
+	require.NotEqual(t, submitted, evaluated)
+	require.Equal(t, evaluated, evalErr.ExUnits)
+	require.Equal(
+		t,
+		failedEvaluationExpectedFee(t, tx, evaluated, submitted),
+		evalErr.Fee,
+	)
+
+	if !dangling {
+		return
+	}
+	tx, ls = newSpendOutcomeTx(t, []lcommon.Script{pass})
+	addDanglingSpendRedeemer(tx, 5)
+	setSubmittedExUnits(tx, submitted)
+	evalErr, ok = errors.AsType[*RedeemerEvaluationError](eval(t, tx, ls))
+	require.True(t, ok, "want *RedeemerEvaluationError")
+	require.Len(t, evalErr.Failures, 2)
+	require.Empty(t, evalErr.Evaluated)
+	require.Zero(t, evalErr.ExUnits)
+	require.NotZero(t, evalErr.Fee)
+	require.Equal(
+		t,
+		failedEvaluationExpectedFee(t, tx, submitted, submitted),
+		evalErr.Fee,
+	)
+}
+
+func TestEvaluateTxReportsFeeWhenRedeemersFail(t *testing.T) {
+	t.Parallel()
+	maxTxExUnits := lcommon.ExUnits{Memory: 10_000_000, Steps: 1_000_000_000}
+
+	t.Run("conway", func(t *testing.T) {
+		t.Parallel()
+		v3 := lang.LanguageVersion{1, 1, 0}
+		pp := &conway.ConwayProtocolParameters{
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: lcommon.ProtocolVersionVanRossem,
+			},
+			MinFeeA:        feeTestMinFeeA,
+			MinFeeB:        feeTestMinFeeB,
+			ExecutionCosts: feeTestPrices(),
+			CostModels: map[uint][]int64{
+				2: defaultMachineCostModel(t, lang.LanguageVersionV3),
+			},
+			MaxTxExUnits: maxTxExUnits,
+		}
+		requireFailedEvaluationFee(
+			t,
+			lcommon.PlutusV3Script(evalSpendScript(t, v3, 1, false)),
+			lcommon.PlutusV3Script(evalSpendScript(t, v3, 1, true)),
+			true,
+			func(
+				t *testing.T,
+				tx lcommon.Transaction,
+				ls lcommon.LedgerState,
+			) error {
+				fee, total, perRedeemer, err := EvaluateTxConway(tx, ls, pp)
+				require.Zero(t, fee)
+				require.Zero(t, total)
+				require.Nil(t, perRedeemer)
+				return err
+			},
+		)
+	})
+	t.Run("babbage", func(t *testing.T) {
+		t.Parallel()
+		pp := &babbage.BabbageProtocolParameters{
+			ProtocolMajor:  7,
+			MinFeeA:        feeTestMinFeeA,
+			MinFeeB:        feeTestMinFeeB,
+			ExecutionCosts: feeTestPrices(),
+			CostModels: map[uint][]int64{
+				1: defaultMachineCostModel(t, lang.LanguageVersionV2),
+			},
+			MaxTxExUnits: maxTxExUnits,
+		}
+		requireFailedEvaluationFee(
+			t,
+			lcommon.PlutusV2Script(
+				evalSpendScript(t, lang.LanguageVersionV1, 2, false),
+			),
+			lcommon.PlutusV2Script(
+				evalSpendScript(t, lang.LanguageVersionV1, 2, true),
+			),
+			true,
+			func(
+				t *testing.T,
+				tx lcommon.Transaction,
+				ls lcommon.LedgerState,
+			) error {
+				_, _, _, err := EvaluateTxBabbage(tx, ls, pp)
+				return err
+			},
+		)
+	})
+	t.Run("alonzo", func(t *testing.T) {
+		t.Parallel()
+		pp := &alonzo.AlonzoProtocolParameters{
+			ProtocolMajor:  6,
+			MinFeeA:        feeTestMinFeeA,
+			MinFeeB:        feeTestMinFeeB,
+			ExecutionCosts: feeTestPrices(),
+			CostModels: map[uint][]int64{
+				0: defaultMachineCostModel(t, lang.LanguageVersionV1),
+			},
+			MaxTxExUnits: maxTxExUnits,
+		}
+		requireFailedEvaluationFee(
+			t,
+			lcommon.PlutusV1Script(
+				evalSpendScript(t, lang.LanguageVersionV1, 2, false),
+			),
+			lcommon.PlutusV1Script(
+				evalSpendScript(t, lang.LanguageVersionV1, 2, true),
+			),
+			false,
+			func(
+				t *testing.T,
+				tx lcommon.Transaction,
+				ls lcommon.LedgerState,
+			) error {
+				_, _, _, err := EvaluateTxAlonzo(tx, ls, pp)
+				return err
+			},
+		)
+	})
+}

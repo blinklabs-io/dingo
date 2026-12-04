@@ -54,12 +54,19 @@ func (f RedeemerFailure) Unwrap() error {
 // RedeemerEvaluationError is returned by an EvaluateTxFunc when one or more
 // redeemers fail. Every redeemer is evaluated even after one fails, so the
 // error lists each failure and carries the execution units of the redeemers
-// that succeeded.
+// that succeeded and the transaction's minimum fee.
 type RedeemerEvaluationError struct {
 	// Failures lists the failed redeemers, ordered by tag then index.
 	Failures []RedeemerFailure
 	// Evaluated holds the execution units of every redeemer that succeeded.
 	Evaluated map[lcommon.RedeemerKey]lcommon.ExUnits
+	// Fee is the minimum fee of the transaction with each succeeded
+	// redeemer's evaluated units written into it and each failed redeemer
+	// keeping the units it was submitted with, as cardano-node prices a
+	// transaction whose redeemers do not all succeed.
+	Fee uint64
+	// ExUnits is the sum of the succeeded redeemers' execution units.
+	ExUnits lcommon.ExUnits
 }
 
 // Error joins the failures' messages.
@@ -112,10 +119,14 @@ func (f *redeemerFailures) addExecuted(
 	return SafeAddExUnits(total, used)
 }
 
-// result returns a *RedeemerEvaluationError when any redeemer failed, with a
-// copy of the succeeded redeemers' units, and nil otherwise.
+// result returns a *RedeemerEvaluationError when any redeemer failed, and nil
+// otherwise. The error carries a copy of the succeeded redeemers' units, their
+// sum, and the fee minFee prices for tx's redeemers as pricedExUnits counts
+// them.
 func (f *redeemerFailures) result(
+	tx lcommon.Transaction,
 	evaluated map[lcommon.RedeemerKey]lcommon.ExUnits,
+	minFee func(lcommon.ExUnits) uint64,
 ) error {
 	if len(f.list) == 0 {
 		return nil
@@ -127,10 +138,56 @@ func (f *redeemerFailures) result(
 			cmp.Compare(a.Key.Index, b.Key.Index),
 		)
 	})
+	var total lcommon.ExUnits
+	for _, units := range evaluated {
+		var err error
+		total, err = SafeAddExUnits(total, units)
+		if err != nil {
+			return fmt.Errorf("aggregate execution units: %w", err)
+		}
+	}
+	priced, err := pricedExUnits(tx, evaluated)
+	if err != nil {
+		return fmt.Errorf("aggregate execution units: %w", err)
+	}
 	return &RedeemerEvaluationError{
 		Failures:  failures,
 		Evaluated: maps.Clone(evaluated),
+		Fee:       minFee(priced),
+		ExUnits:   total,
 	}
+}
+
+// pricedExUnits sums the execution units of every redeemer in tx's witness
+// set, taking a redeemer's evaluated units where it has them and its
+// submitted units otherwise. The ledger prices the units the redeemers carry,
+// and a failed redeemer has no evaluated units to replace its submitted ones,
+// so cardano-node charges those.
+func pricedExUnits(
+	tx lcommon.Transaction,
+	evaluated map[lcommon.RedeemerKey]lcommon.ExUnits,
+) (lcommon.ExUnits, error) {
+	var total lcommon.ExUnits
+	witnesses := tx.Witnesses()
+	if witnesses == nil {
+		return total, nil
+	}
+	redeemers := witnesses.Redeemers()
+	if redeemers == nil {
+		return total, nil
+	}
+	for key, value := range redeemers.Iter() {
+		units, ok := evaluated[key]
+		if !ok {
+			units = value.ExUnits
+		}
+		var err error
+		total, err = SafeAddExUnits(total, units)
+		if err != nil {
+			return lcommon.ExUnits{}, err
+		}
+	}
+	return total, nil
 }
 
 func redeemerTagName(tag lcommon.RedeemerTag) string {

@@ -750,9 +750,6 @@ func EvaluateTxBabbage(
 			return 0, lcommon.ExUnits{}, nil, fmt.Errorf("unimplemented script type: %T", tmpScript)
 		}
 	}
-	if err := failures.result(retRedeemerExUnits); err != nil {
-		return 0, lcommon.ExUnits{}, nil, err
-	}
 	txSize := evaluatedTxSizeForFee(tx, retRedeemerExUnits)
 	var pricesMem, pricesSteps *big.Rat
 	if tmpPparams.ExecutionCosts.MemPrice != nil {
@@ -761,13 +758,18 @@ func EvaluateTxBabbage(
 	if tmpPparams.ExecutionCosts.StepPrice != nil {
 		pricesSteps = tmpPparams.ExecutionCosts.StepPrice.ToBigRat()
 	}
-	fee := CalculateMinFee(
-		txSize,
-		retTotalExUnits,
-		tmpPparams.MinFeeA,
-		tmpPparams.MinFeeB,
-		pricesMem,
-		pricesSteps,
-	)
-	return fee, retTotalExUnits, retRedeemerExUnits, nil
+	minFee := func(exUnits lcommon.ExUnits) uint64 {
+		return CalculateMinFee(
+			txSize,
+			exUnits,
+			tmpPparams.MinFeeA,
+			tmpPparams.MinFeeB,
+			pricesMem,
+			pricesSteps,
+		)
+	}
+	if err := failures.result(tx, retRedeemerExUnits, minFee); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
+	}
+	return minFee(retTotalExUnits), retTotalExUnits, retRedeemerExUnits, nil
 }

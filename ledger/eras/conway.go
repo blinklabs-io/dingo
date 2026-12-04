@@ -1929,30 +1929,29 @@ func evaluateTxConway(
 			Index: redeemer.Index,
 		}] = usedBudget
 	}
-	if err := failures.result(retRedeemerExUnits); err != nil {
-		return 0, lcommon.ExUnits{}, nil, err
-	}
-	fee := evaluationMinFee(
-		evaluatedTxSizeForFee(tx, retRedeemerExUnits),
-		tmpPparams,
-		retTotalExUnits,
-	)
 	refScriptSize, err := ReferenceScriptSizeFromUtxos(
 		scriptInputs.resolvedAllInputs,
 	)
 	if err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
-	fee = saturatedAddUint64(
-		fee,
-		calculateTieredRefScriptFee(
-			refScriptSize,
-			refScriptCostPerByteRat(tmpPparams),
-			refScriptCostStride,
-			refScriptCostMultiplier,
-		),
+	refScriptFee := calculateTieredRefScriptFee(
+		refScriptSize,
+		refScriptCostPerByteRat(tmpPparams),
+		refScriptCostStride,
+		refScriptCostMultiplier,
 	)
-	return fee, retTotalExUnits, retRedeemerExUnits, nil
+	txSize := evaluatedTxSizeForFee(tx, retRedeemerExUnits)
+	minFee := func(exUnits lcommon.ExUnits) uint64 {
+		return saturatedAddUint64(
+			evaluationMinFee(txSize, tmpPparams, exUnits),
+			refScriptFee,
+		)
+	}
+	if err := failures.result(tx, retRedeemerExUnits, minFee); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
+	}
+	return minFee(retTotalExUnits), retTotalExUnits, retRedeemerExUnits, nil
 }
 
 // evaluationMinFee is the size and execution part of the minimum fee for a
