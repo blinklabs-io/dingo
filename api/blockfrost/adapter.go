@@ -4444,23 +4444,11 @@ func (a *NodeAdapter) AddressTransactions(
 	address string,
 	params TransactionRangeParams,
 ) ([]AddressTransactionInfo, int, error) {
-	addr, err := lcommon.NewAddress(address)
+	// A bare payment credential lists the transactions of every address
+	// carrying it, as Blockfrost's paymentCred does.
+	addr, isPaymentCred, err := a.parseQueryAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"parse address %q: %w: %w",
-			address,
-			ErrInvalidAddress,
-			err,
-		)
-	}
-	// The match is on the exact address, so a foreign-network address would
-	// list nothing rather than being rejected as Blockfrost does.
-	if addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
-			"address %q network mismatch: %w",
-			address,
-			ErrInvalidAddress,
-		)
+		return nil, 0, err
 	}
 
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
@@ -4486,6 +4474,10 @@ func (a *NodeAdapter) AddressTransactions(
 	}
 	if !toSatisfiable {
 		return []AddressTransactionInfo{}, 0, nil
+	}
+
+	if isPaymentCred {
+		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
 	}
 
 	total, err := a.db().CountTransactionsByAddress(
@@ -4521,6 +4513,57 @@ func (a *NodeAdapter) AddressTransactions(
 		)
 	}
 
+	ret, err := a.transactionPositionInfos(ctx, txs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return ret, total, nil
+}
+
+// paymentCredTransactions pages the transactions of a bare payment
+// credential. Count and page share one read transaction so they agree.
+func (a *NodeAdapter) paymentCredTransactions(
+	ctx context.Context,
+	addr lcommon.Address,
+	params PaginationParams,
+	from *models.AddressTransactionPosition,
+	to *models.AddressTransactionPosition,
+) ([]AddressTransactionInfo, int, error) {
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+	paymentKey := addr.PaymentKeyHash().Bytes()
+	total, err := db.CountTransactionsByPaymentKey(
+		ctx, paymentKey, from, to, txn,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"count payment credential transactions %x: %w",
+			paymentKey,
+			err,
+		)
+	}
+	offset, ok := paginationOffset(params)
+	if !ok || offset >= total {
+		return []AddressTransactionInfo{}, total, nil
+	}
+	txs, err := db.GetTransactionsByPaymentKey(
+		ctx,
+		paymentKey,
+		params.Count,
+		offset,
+		params.Order,
+		from,
+		to,
+		txn,
+	)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get payment credential transactions %x: %w",
+			paymentKey,
+			err,
+		)
+	}
 	ret, err := a.transactionPositionInfos(ctx, txs)
 	if err != nil {
 		return nil, 0, err
