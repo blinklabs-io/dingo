@@ -1002,3 +1002,37 @@ func TestOptimizePlannerStatsCatchUpRetriesAFailedReload(t *testing.T) {
 	require.Contains(t, plan, "idx_transaction_hash", plan)
 	require.NotContains(t, plan, "SCAN", plan)
 }
+
+// SQLite records a zero count for a partial index that is empty when it is
+// analyzed. Scaling keeps a zero at zero, so a catch-up pass must analyze such
+// an index again once its table has grown, or the planner keeps treating it as
+// empty after it fills.
+func TestOptimizePlannerStatsCatchUpAnalyzesAnIndexRecordedEmpty(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	seedStakeRefLookupUtxos(t, store, 3_000, 256)
+	_, err := store.writeDB.Exec("UPDATE utxo SET staking_key = NULL")
+	require.NoError(t, err)
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	stat := func() string {
+		var value string
+		require.NoError(t, store.writeDB.QueryRow(
+			"SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_utxo_staking_amount'",
+		).Scan(&value))
+		return value
+	}
+	require.True(t, strings.HasPrefix(stat(), "0"),
+		"fixture must record the partial index as empty: %s", stat())
+
+	_, err = store.writeDB.Exec(`INSERT INTO utxo
+ (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+SELECT tx_id, output_idx + 100000, randomblob(28), 0, added_slot, amount
+FROM utxo`)
+	require.NoError(t, err)
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.False(t, strings.HasPrefix(stat(), "0 "), stat())
+}

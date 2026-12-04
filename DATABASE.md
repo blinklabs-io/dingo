@@ -202,14 +202,17 @@ its tables grow by orders of magnitude with no epoch rollover to refresh their
 statistics. After each writer pass that moves the IndexerDB's tip, at most once
 a minute (`plannerstats.CatchUpRequestInterval`), the node requests a
 catch-up pass. It is gated on growth like an epoch pass, measured from the last
-pass of either kind, and it runs no `ANALYZE`: a full pass holds the write
+pass of either kind, and it runs no full `ANALYZE`: a full pass holds the write
 connection, and on a catch-up IndexerDB of a few gigabytes each took minutes,
 long enough to stall the writer for most of the catch-up. For each
 table that grew past its statistics it multiplies the `sqlite_stat1` entry
 counts by the table's highest rowid over its largest recorded entry count, so
 a partial index keeps its share, deletes the table's `sqlite_stat4` samples,
 which were counted at the old size, and reloads the statistics on the write
-connection and the read pool. Statistics taken when `transaction` held a few
+connection and the read pool. SQLite records a zero count for an index or table
+that was empty when analyzed, and a zero stays zero under any scale, so each
+zero entry of a table that now holds rows is analyzed again on its own, bounded
+like a full pass. Statistics taken when `transaction` held a few
 rows otherwise turn the writer's hash lookups (`GetTransactionIdentitiesByHash`,
 `GetUtxoSpendLookup`) into full scans of `transaction`. A catch-up pass does
 not reset the growth an epoch pass is gated on. Only an API node's IndexerDB, which holds the API history, has a

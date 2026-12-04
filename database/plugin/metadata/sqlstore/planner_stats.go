@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -428,13 +429,18 @@ func (s *Store) rescalePlannerStats(
 type stat1Row struct {
 	rowid int64
 	tbl   string
+	idx   string
 	count int64
 	rest  string
 }
 
 // sqliteRescaleStat1 scales the sqlite_stat1 entry counts of every table that
 // has grown past them to sizes, in one transaction on conn, and reports
-// whether any changed and how many sqlite_stat1 rows there are.
+// whether any changed and how many sqlite_stat1 rows there are. A zero count,
+// which SQLite records for an index or table that was empty when analyzed,
+// stays zero under any scale, and the planner keeps treating the index as
+// empty after it fills; each such entry of a table that has rows is analyzed
+// again instead, bounded like a full pass and limited to that one name.
 func sqliteRescaleStat1(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -471,9 +477,16 @@ func sqliteRescaleStat1(
 		return false, 0, fmt.Errorf("probe sqlite_stat4: %w", err)
 	}
 	scaled := make(map[string]bool)
+	var empty []string
 	for _, row := range stat1 {
 		top, ref := sizes[row.tbl], largest[row.tbl]
-		if ref <= 0 || top <= ref {
+		if row.count == 0 {
+			if top > 0 {
+				empty = append(empty, cmp.Or(row.idx, row.tbl))
+			}
+			continue
+		}
+		if top <= ref {
 			continue
 		}
 		count := int64(float64(row.count) * float64(top) / float64(ref))
@@ -487,7 +500,10 @@ func sqliteRescaleStat1(
 		scaled[row.tbl] = true
 	}
 	if len(scaled) == 0 {
-		return false, len(stat1), nil
+		if err := tx.Commit(); err != nil {
+			return false, 0, fmt.Errorf("commit statistics rescale: %w", err)
+		}
+		return analyzeEmptyStat1(ctx, conn, empty, len(stat1))
 	}
 	if stat4 > 0 {
 		for tbl := range scaled {
@@ -501,14 +517,35 @@ func sqliteRescaleStat1(
 	if err := tx.Commit(); err != nil {
 		return false, 0, fmt.Errorf("commit statistics rescale: %w", err)
 	}
+	if _, _, err := analyzeEmptyStat1(ctx, conn, empty, len(stat1)); err != nil {
+		return false, 0, err
+	}
 	return true, len(stat1), nil
+}
+
+// analyzeEmptyStat1 analyzes each of names, the zero-count sqlite_stat1
+// entries of tables that now hold rows, and reports whether there were any.
+func analyzeEmptyStat1(
+	ctx context.Context,
+	conn *sql.Conn,
+	names []string,
+	rows int,
+) (bool, int, error) {
+	for _, name := range names {
+		if err := sqliteBoundedAnalyzeTarget(ctx, conn, name); err != nil {
+			return false, 0, fmt.Errorf("analyze %s: %w", name, err)
+		}
+	}
+	return len(names) > 0, rows, nil
 }
 
 // readStat1 reads the sqlite_stat1 rows whose stat starts with an entry
 // count.
 func readStat1(ctx context.Context, conn *sql.Conn) ([]stat1Row, error) {
 	rows, err := conn.QueryContext(
-		ctx, "SELECT rowid, tbl, COALESCE(stat, '') FROM sqlite_stat1",
+		ctx,
+		"SELECT rowid, tbl, COALESCE(idx, ''), COALESCE(stat, '') "+
+			"FROM sqlite_stat1",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("read sqlite_stat1: %w", err)
@@ -520,7 +557,7 @@ func readStat1(ctx context.Context, conn *sql.Conn) ([]stat1Row, error) {
 			row  stat1Row
 			stat string
 		)
-		if err := rows.Scan(&row.rowid, &row.tbl, &stat); err != nil {
+		if err := rows.Scan(&row.rowid, &row.tbl, &row.idx, &stat); err != nil {
 			return nil, fmt.Errorf("scan sqlite_stat1: %w", err)
 		}
 		head, rest, _ := strings.Cut(stat, " ")
