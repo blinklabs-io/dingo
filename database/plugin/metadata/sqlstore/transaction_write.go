@@ -98,6 +98,9 @@ type transactionBatchAccumulator struct {
 	// offsets names the CBOR entries of the transaction being applied; see
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
+	// prepared holds the rows prepared for the next transaction applied;
+	// see SetPreparedRows.
+	prepared *preparedTransaction
 	// blockIDs holds the block identity ids resolved in the current SQL
 	// transaction, and txIDs the transaction identities
 	// ResolveBatchIdentities resolved in it. They share transactionInsert's
@@ -815,6 +818,7 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.overlay = nil
 	a.replay = nil
 	a.offsets = nil
+	a.prepared = nil
 }
 
 // Len reports pending metadata rows for the IndexerDB writer batch bound.
@@ -1064,6 +1068,15 @@ func (a *transactionBatchAccumulator) apiRowsOnly() bool {
 	return a.leiosAPIRowsOnly
 }
 
+// queuesReplay reports whether a write through the accumulator joins its
+// replay batch's queue; see replayQueue.
+func (a *transactionBatchAccumulator) queuesReplay(
+	historicalBackfill bool,
+	txn types.Txn,
+) bool {
+	return historicalBackfill && txn != nil && !a.apiRowsOnly()
+}
+
 // LeiosClosureRowsOnly identifies the ordered API-detail accumulator.
 // Retained UTxO staging is a separate optional capability.
 func (a *transactionBatchAccumulator) LeiosClosureRowsOnly() bool { return a.leiosAPIRowsOnly }
@@ -1200,42 +1213,37 @@ func (s *Store) setTransactionWithAccumulator(
 		return nil
 	}
 	hash := transaction.Hash().Bytes()
-	var (
-		metadataValue  []byte
-		metadataLabels []labelcodec.Entry
-	)
-	if transaction.Metadata() != nil &&
-		s.storageMode == types.StorageModeAPI {
-		var err error
-		metadataValue, metadataLabels, err = labelcodec.EncodeAndExtract(
-			transaction.Metadata(),
-		)
-		if err != nil {
-			return fmt.Errorf("extract transaction metadata: %w", err)
+	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
+	// Rows prepared ahead replace the derivation only on the replay-batch
+	// path, whose detail rows reach the accumulator whole: a write that may
+	// flush them early depends on the order they are queued across shapes.
+	var prepared *preparedTransaction
+	if batchedAccumulator != nil {
+		prepared = batchedAccumulator.takePrepared(hash, point.Slot, index)
+		if !batchedAccumulator.queuesReplay(historicalBackfill, txn) ||
+			batchedAccumulator.overlay != nil {
+			prepared = nil
 		}
 	}
-	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
 	locate := payloadLocate(payloadLocatorFor(txn, batchedAccumulator))
 	offsets := cborOffsetsFor(txn, batchedAccumulator)
 	var txOffset []byte
 	if offsets != nil {
 		txOffset = offsets.TransactionCborOffset(hash)
 	}
-	if metadataValue != nil {
+	var (
+		metadataValue  []byte
+		metadataLabels []labelcodec.Entry
+	)
+	if prepared != nil {
+		metadataValue = prepared.metadataValue
+	} else {
 		var err error
-		if metadataValue, err = locate(metadataValue); err != nil {
-			return fmt.Errorf("locate transaction metadata: %w", err)
-		}
-		for i := range metadataLabels {
-			metadataLabels[i].CborValue, err = locate(
-				metadataLabels[i].CborValue,
-			)
-			if err != nil {
-				return fmt.Errorf(
-					"locate metadata label %d: %w",
-					metadataLabels[i].Label, err,
-				)
-			}
+		metadataValue, metadataLabels, err = s.transactionMetadata(
+			transaction, locate,
+		)
+		if err != nil {
+			return err
 		}
 	}
 	if batchedAccumulator != nil && txn == nil {
@@ -1286,8 +1294,8 @@ func (s *Store) setTransactionWithAccumulator(
 		producedForBatch []models.Utxo
 		producedInBatch  []bool
 	)
-	if overlay == nil && historicalBackfill && txn != nil &&
-		batchedAccumulator != nil && !batchedAccumulator.apiRowsOnly() {
+	if overlay == nil && batchedAccumulator != nil &&
+		batchedAccumulator.queuesReplay(historicalBackfill, txn) {
 		if batchedAccumulator.replay == nil {
 			batchedAccumulator.replay = newReplayQueue()
 		}
@@ -1370,19 +1378,23 @@ func (s *Store) setTransactionWithAccumulator(
 					return err
 				}
 			}
-			s.applyTransactionMetadataLabels(
-				&staged,
-				transactionID,
-				point.Slot,
-				metadataLabels,
-			)
-			s.applyTransactionAssetMintBurn(
-				transaction,
-				hash,
-				point.Slot,
-				index,
-				&staged,
-			)
+			if prepared != nil {
+				staged.addNamingTransaction(&prepared.content, transactionID)
+			} else {
+				s.applyTransactionMetadataLabels(
+					&staged,
+					transactionID,
+					point.Slot,
+					metadataLabels,
+				)
+				s.applyTransactionAssetMintBurn(
+					transaction,
+					hash,
+					point.Slot,
+					index,
+					&staged,
+				)
+			}
 			// Collected here and merged with this transaction's UTxO-driven
 			// refresh below rather than refreshed immediately: see the
 			// mergeStakeCredentialRefs call beside stakeRefs for why.
@@ -1419,38 +1431,24 @@ func (s *Store) setTransactionWithAccumulator(
 				}
 			}
 			phase.next(ctx, "dingo.sqlstore.tx.produced")
-			collateralReturn := transaction.CollateralReturn()
-			producedModels := make(
-				[]models.Utxo,
-				0,
-				len(transaction.Produced()),
+			var (
+				producedModels   []models.Utxo
+				collateralReturn []bool
 			)
-			for _, produced := range transaction.Produced() {
-				model, err := models.UtxoLedgerToModel(produced, point.Slot)
+			if prepared != nil {
+				producedModels = prepared.produced
+				collateralReturn = prepared.collateralReturn
+			} else {
+				producedModels, collateralReturn, err = producedUtxoModels(
+					transaction, point.Slot, offsets,
+				)
 				if err != nil {
-					return fmt.Errorf(
-						"convert output %d: %w",
-						produced.Id.Index(),
-						err,
-					)
+					return err
 				}
-				if collateralReturn != nil &&
-					produced.Output == collateralReturn {
-					id := uint(transactionID)
-					model.CollateralReturnForTxID = &id
-				} else {
-					id := uint(transactionID)
-					model.TransactionID = &id
-				}
-				blockIndex := index
-				model.BlockIndex = &blockIndex
-				if offsets != nil {
-					model.CborOffset = offsets.UtxoCborOffset(
-						model.TxId, model.OutputIdx,
-					)
-				}
-				producedModels = append(producedModels, model)
 			}
+			nameProducedUtxoModels(
+				producedModels, collateralReturn, transactionID, index,
+			)
 			if overlay != nil {
 				if overlay.err != nil {
 					return overlay.err
@@ -1491,7 +1489,7 @@ func (s *Store) setTransactionWithAccumulator(
 					producedModels[i].ID = uint(output.id)
 				}
 				phase.next(ctx, "dingo.sqlstore.tx.api_details")
-				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil); err != nil {
+				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil, false); err != nil {
 					return err
 				}
 				return staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit())
@@ -1508,8 +1506,7 @@ func (s *Store) setTransactionWithAccumulator(
 			// Outputs of a transaction applied for the first time, whose
 			// identity row the batch inserted, cannot conflict, so the
 			// batch writes them together; see replayQueue.
-			if replay != nil && replay.stagedFresh &&
-				s.dialect.Name() == "sqlite" {
+			if replay != nil && replay.stagedFresh {
 				producedInserted, err = s.stageReplayOutputs(
 					ctx, db, replay, producedModelPtrs, deferredRows,
 				)
@@ -1558,6 +1555,7 @@ func (s *Store) setTransactionWithAccumulator(
 				transactionIsNew,
 				locate,
 				replay,
+				prepared != nil,
 			); err != nil {
 				return err
 			}

@@ -237,7 +237,7 @@ func (ls *LedgerState) tryPromoteQueuedBlockfetchLocked() bool {
 	ls.blockfetchBatchChainGeneration = next.chainGeneration
 	ls.activeBlockfetchStart = next.dispatchedAt
 	ls.firstBlockReceived = false
-	ls.pendingBlockfetchEvents = ls.pendingBlockfetchEvents[:0]
+	ls.resetPendingBlockfetchEvents()
 	ls.blockfetchRequestGeneration++
 	ls.blockfetchPrimaryRequestGeneration = 0
 	ls.armBlockfetchTimeoutLocked(next.connId)

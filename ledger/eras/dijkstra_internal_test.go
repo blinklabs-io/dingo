@@ -1079,13 +1079,15 @@ func TestDijkstraEvaluationFeeChargesChildRefScripts(t *testing.T) {
 	state := newRefFeeTestState(t, size)
 	params := refFeeTestParams()
 	var exUnits lcommon.ExUnits
+	topTx := newRefFeeTestTx(t, refFeeTestBase, false)
+	childTx := newRefFeeTestTx(t, refFeeTestBase, true)
 
 	topFee, err := dijkstraEvaluationFee(
-		newRefFeeTestTx(t, refFeeTestBase, false), state, params, exUnits,
+		topTx, TxSizeForFee(topTx), state, params, exUnits,
 	)
 	require.NoError(t, err)
 	childFee, err := dijkstraEvaluationFee(
-		newRefFeeTestTx(t, refFeeTestBase, true), state, params, exUnits,
+		childTx, TxSizeForFee(childTx), state, params, exUnits,
 	)
 	require.NoError(t, err)
 	require.Equal(

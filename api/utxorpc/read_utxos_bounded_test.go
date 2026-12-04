@@ -58,11 +58,12 @@ func TestReadUtxos_PassesByteLimitToLookup(t *testing.T) {
 		QueryDatabase:    stubQueryDB(stub),
 		MaxResponseBytes: 4321,
 	})}
-	_, err := srv.ReadUtxos(
+	resp, err := srv.ReadUtxos(
 		context.Background(),
 		connect.NewRequest(&query.ReadUtxosRequest{Keys: readUtxosKeys()}),
 	)
-	require.ErrorIs(t, err, database.ErrUtxoNotFound)
+	require.NoError(t, err)
+	require.Empty(t, resp.Msg.GetItems())
 	require.Equal(t, int64(4321), stub.gotBytes)
 }
 

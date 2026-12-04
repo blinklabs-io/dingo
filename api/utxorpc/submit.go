@@ -32,12 +32,14 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
+	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 )
 
 // submitServiceServer implements the SubmitService API
@@ -354,6 +356,12 @@ func (s *submitServiceServer) EvalTx(
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
+	// A redeemer failure does not hide the redeemers that did evaluate.
+	type redeemerError = *eras.RedeemerEvaluationError
+	redeemerFailure, isRedeemerFailure := errors.AsType[redeemerError](err)
+	if isRedeemerFailure {
+		redeemerExUnits = redeemerFailure.Evaluated
+	}
 	// Populate response
 	redeemerData := redeemerDataByKey(tx)
 	// cardano-node lists redeemers in (purpose, index) order; ranging over
@@ -401,7 +409,16 @@ func (s *submitServiceServer) EvalTx(
 		tmpRedeemers = append(tmpRedeemers, r)
 	}
 	var txEval *cardano.TxEval
-	if err != nil {
+	if isRedeemerFailure {
+		evalErrors, evalErr := s.redeemerEvalErrors(redeemerFailure)
+		if evalErr != nil {
+			return nil, evalErr
+		}
+		txEval = &cardano.TxEval{
+			Errors:    evalErrors,
+			Redeemers: tmpRedeemers,
+		}
+	} else if err != nil {
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
 				{
@@ -441,6 +458,31 @@ func (s *submitServiceServer) EvalTx(
 		},
 	}
 	return connect.NewResponse(resp), nil
+}
+
+// redeemerEvalErrors lists one EvalError per failed redeemer. The v1alpha
+// EvalError has only a message, which names the redeemer; a v1beta service
+// also sets the error's purpose and index. A guarding redeemer has no v1beta
+// purpose, so its error carries neither and is identified by message alone.
+func (s *submitServiceServer) redeemerEvalErrors(
+	failure *eras.RedeemerEvaluationError,
+) ([]*cardano.EvalError, error) {
+	ret := make([]*cardano.EvalError, 0, len(failure.Failures))
+	for _, f := range failure.Failures {
+		evalErr := &cardano.EvalError{Msg: f.Error()}
+		if s.version == wireV1Beta {
+			if purpose, err := betaRedeemerPurpose(f.Key.Tag); err == nil {
+				if err := addUnknown(evalErr, &betacardano.EvalReport{
+					Purpose: purpose,
+					Index:   f.Key.Index,
+				}); err != nil {
+					return nil, fmt.Errorf("v1beta eval error fields: %w", err)
+				}
+			}
+		}
+		ret = append(ret, evalErr)
+	}
+	return ret, nil
 }
 
 // ReadMempool returns a bounded prefix of the mempool snapshot. The request
@@ -635,7 +677,11 @@ func (s *submitServiceServer) WatchMempool(
 				return
 			}
 			shouldSend := predicate == nil ||
-				s.utxorpc.matchTxPredicateNode(tx, predTree)
+				s.utxorpc.matchTxPredicateNode(
+					tx,
+					predTree,
+					s.utxorpc.newTxInputSource(ctx, nil),
+				)
 			if !shouldSend {
 				return
 			}
@@ -761,10 +807,6 @@ func (u *Utxorpc) matchConsumesWithLookup(
 	for _, in := range tx.Consumed() {
 		out, err := lookup(in)
 		if err != nil {
-			u.config.Logger.Error(
-				"failed to look up input for consumes predicate",
-				"error", err,
-			)
 			sawUnevaluable = true
 			continue
 		}
@@ -890,8 +932,9 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 	return predMatch
 }
 
-// txOutputHasAssetPattern reports whether the output holds an asset under the
-// pattern's policy. An omitted asset name matches any name under the policy.
+// txOutputHasAssetPattern reports whether the output holds an asset matching
+// the pattern. An omitted policy id or asset name matches any value, as
+// assetPatternFieldMatches describes.
 func (u *Utxorpc) txOutputHasAssetPattern(
 	out gledger.TransactionOutput,
 	ap *cardano.AssetPattern,
@@ -904,12 +947,11 @@ func (u *Utxorpc) txOutputHasAssetPattern(
 		return false
 	}
 	for _, policyID := range assets.Policies() {
-		if !bytes.Equal(policyID.Bytes(), ap.GetPolicyId()) {
+		if !assetPatternFieldMatches(ap.GetPolicyId(), policyID.Bytes()) {
 			continue
 		}
 		for _, asset := range assets.Assets(policyID) {
-			if len(ap.GetAssetName()) == 0 ||
-				bytes.Equal(asset, ap.GetAssetName()) {
+			if assetPatternFieldMatches(ap.GetAssetName(), asset) {
 				return true
 			}
 		}
@@ -917,20 +959,118 @@ func (u *Utxorpc) txOutputHasAssetPattern(
 	return false
 }
 
-func (u *Utxorpc) lookupSpentOutput(
+// assetPatternFieldMatches compares one AssetPattern field with an asset's
+// value. Both fields are optional proto3 bytes, which decode as empty when
+// unset, so an empty field matches any value: a name-only pattern matches the
+// name under every policy, and an empty pattern any native asset.
+func assetPatternFieldMatches(want, got []byte) bool {
+	return len(want) == 0 || bytes.Equal(want, got)
+}
+
+// txInputSource resolves the output each transaction input spends, whatever
+// its spent state. It looks in the transactions of the blocks added to it,
+// then the mempool, then the ledger: a parent produced earlier in the same
+// block, or one only the mempool holds, is not in the ledger yet, an input of
+// a replayed transaction is usually spent already, and a parent in a
+// rolled-back block is no longer in the ledger.
+type txInputSource struct {
+	u   *Utxorpc
+	ctx context.Context
+	// pending holds the added blocks whose outputs blockOutputs has not
+	// indexed yet; they are indexed on the next lookup. A source with blocks
+	// is used by one goroutine only.
+	pending      [][]gledger.Transaction
+	blockOutputs map[spentOutputRef]gledger.TransactionOutput
+}
+
+// newTxInputSource returns a source for transactions of block, or for
+// transactions outside any block when block is nil.
+func (u *Utxorpc) newTxInputSource(
+	ctx context.Context,
+	block []gledger.Transaction,
+) *txInputSource {
+	s := &txInputSource{u: u, ctx: ctx}
+	s.addBlock(block)
+	return s
+}
+
+// addBlock makes the outputs of block's transactions resolvable alongside
+// those of the blocks added before it.
+func (s *txInputSource) addBlock(block []gledger.Transaction) {
+	if len(block) > 0 {
+		s.pending = append(s.pending, block)
+	}
+}
+
+func (s *txInputSource) lookup(
 	in gledger.TransactionInput,
+) (gledger.TransactionOutput, error) {
+	ref := spentOutputRef{id: in.Id(), index: in.Index()}
+	if out, ok := s.blockOutput(ref); ok {
+		return out, nil
+	}
+	if mp := s.u.config.Mempool; mp != nil {
+		if out, ok := mp.PendingOutput(ref.id, ref.index); ok {
+			return out, nil
+		}
+	}
+	out, err := s.u.ledgerOutput(s.ctx, ref)
+	if err != nil {
+		// An unresolvable input makes its pattern unevaluable, which the
+		// predicate result already reflects. Replaying history can hit this
+		// for every transaction, so it is not worth more than a debug line.
+		s.u.config.Logger.Debug(
+			"transaction input not resolvable for predicate",
+			"input", fmt.Sprintf("%s#%d", ref.id.String(), ref.index),
+			"error", err,
+		)
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *txInputSource) blockOutput(
+	ref spentOutputRef,
+) (gledger.TransactionOutput, bool) {
+	for _, block := range s.pending {
+		if s.blockOutputs == nil {
+			s.blockOutputs = make(
+				map[spentOutputRef]gledger.TransactionOutput,
+			)
+		}
+		for _, tx := range block {
+			for _, utxo := range tx.Produced() {
+				if utxo.Id == nil || utxo.Output == nil {
+					continue
+				}
+				key := spentOutputRef{
+					id:    utxo.Id.Id(),
+					index: utxo.Id.Index(),
+				}
+				s.blockOutputs[key] = utxo.Output
+			}
+		}
+	}
+	clear(s.pending)
+	s.pending = s.pending[:0]
+	out, ok := s.blockOutputs[ref]
+	return out, ok
+}
+
+func (u *Utxorpc) ledgerOutput(
+	ctx context.Context,
+	ref spentOutputRef,
 ) (gledger.TransactionOutput, error) {
 	if u.config.LedgerState == nil {
 		return nil, errors.New("ledger state not available")
 	}
-	rec, err := u.config.LedgerState.UtxoByRef(
-		in.Id().Bytes(),
-		in.Index(),
+	rec, err := u.config.LedgerState.UtxoByRefIncludingSpent(
+		ctx,
+		ref.id.Bytes(),
+		ref.index,
 	)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"UtxoByRef(%x, %d): %w", in.Id().Bytes(), in.Index(), err,
-		)
+		return nil, err
 	}
 	out, err := rec.Decode()
 	if err != nil {
@@ -968,10 +1108,6 @@ func (u *Utxorpc) collectOutputsForHasAddress(
 	for _, input := range inputs {
 		out, err := lookup(input)
 		if err != nil {
-			u.config.Logger.Error(
-				"failed to look up input for predicate",
-				"error", err,
-			)
 			sawUnevaluable = true
 			continue
 		}
@@ -1009,7 +1145,8 @@ func (u *Utxorpc) txPatternMatchHasAddress(
 }
 
 // txPatternMatchMint matches minting and burning from the signed mint field.
-// An omitted asset name matches any nonzero quantity under the policy.
+// An omitted policy id or asset name matches any value; the quantity must be
+// nonzero.
 func txPatternMatchMint(
 	tx gledger.Transaction,
 	pattern *cardano.AssetPattern,
@@ -1022,12 +1159,11 @@ func txPatternMatchMint(
 		return predNoMatch
 	}
 	for _, policy := range mint.Policies() {
-		if !bytes.Equal(policy.Bytes(), pattern.GetPolicyId()) {
+		if !assetPatternFieldMatches(pattern.GetPolicyId(), policy.Bytes()) {
 			continue
 		}
 		for _, name := range mint.Assets(policy) {
-			if len(pattern.GetAssetName()) > 0 &&
-				!bytes.Equal(name, pattern.GetAssetName()) {
+			if !assetPatternFieldMatches(pattern.GetAssetName(), name) {
 				continue
 			}
 			quantity := mint.Asset(policy, name)

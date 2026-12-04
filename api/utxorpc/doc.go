@@ -65,12 +65,33 @@
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
-// are credential-scoped; a nil SearchUtxos predicate scans all addresses.
+// are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
+// lone match becomes the query's address and asset fields, except that an
+// asset pattern without a policy id has no index to use and is evaluated on
+// each output the address fields select. In any AssetPattern an empty policy
+// id matches every policy and an empty asset name every name, so an empty
+// pattern matches any native asset; it never matches an output or transaction
+// that holds, moves or mints no native asset. A predicate with
+// not, all_of or any_of scans the outputs of the addresses it can match, or
+// every live output when a not leaves nothing to narrow by, and evaluates the
+// whole predicate on each one with the TxPredicate rules below.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,
 // produces, …). That path is stricter: evalTxPredicateOutcome returns
 // predNoMatch for a nil converted TxPredicate node.
+//
+// Input-side patterns (consumes, and the inputs has_address and moves_asset
+// read) resolve each input whether or not it has been spent: from outputs of
+// the same block (WatchTx), then outputs of mempool transactions, then the
+// ledger, which rebuilds a spent output from its producing transaction. So
+// WatchTx replay and chained transactions see their inputs. When WatchTx
+// rebuilds the Undo messages of a rollback from the rolled-back blocks, the
+// outputs of every earlier block in that range also resolve, because the
+// rolled-back ledger no longer holds them. An input none of
+// them resolves, such as one whose producing block body has expired, cannot
+// match: the pattern still matches through another input or output, and is
+// unevaluable only when nothing else matches it.
 //
 // # Authentication
 //

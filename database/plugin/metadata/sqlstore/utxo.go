@@ -2239,6 +2239,12 @@ func (s *Store) GetUtxosByAddressWithOrdering(
 			models.ErrNilUtxoWithOrderingQuery,
 		)
 	}
+	if query.OutputFilter != nil {
+		return nil, fmt.Errorf(
+			"GetUtxosByAddressWithOrdering: %w",
+			models.ErrOutputFilterRequiresPage,
+		)
+	}
 	if query.After != nil && query.Offset > 0 {
 		return nil, fmt.Errorf(
 			"GetUtxosByAddressWithOrdering: %w",
@@ -2534,6 +2540,12 @@ func (s *Store) CountUtxosByAddressWithOrdering(
 			models.ErrNilUtxoWithOrderingQuery,
 		)
 	}
+	if query.OutputFilter != nil {
+		return 0, fmt.Errorf(
+			"CountUtxosByAddressWithOrdering: %w",
+			models.ErrOutputFilterRequiresPage,
+		)
+	}
 	if models.RequiresExactAddressFilter(query.AddressPatterns) {
 		return 0, fmt.Errorf(
 			"CountUtxosByAddressWithOrdering: %w",
@@ -2581,6 +2593,38 @@ WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
 		credentialTag,
 		stakingKey,
 	)
+}
+
+func (s *Store) HasUtxoByCredential(
+	credentialTag uint8,
+	stakingKey []byte,
+	txn types.Txn,
+) (bool, error) {
+	if len(stakingKey) == 0 {
+		return false, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	var found int
+	err = db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(`
+SELECT 1
+FROM utxo
+WHERE credential_tag = ? AND staking_key = ?
+LIMIT 1`),
+		credentialTag,
+		stakingKey,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find utxo by stake credential: %w", err)
+	}
+	return true, nil
 }
 
 func (s *Store) GetLiveUtxoLovelace(txn types.Txn) (uint64, error) {

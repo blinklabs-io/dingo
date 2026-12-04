@@ -513,10 +513,12 @@ func (ls *LedgerState) installForkCandidate(
 		ls.blockfetchBatchChainGeneration = supersededChain
 	}()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
-	ls.pendingBlockfetchEvents = append(
-		ls.pendingBlockfetchEvents,
-		candidate.blocks...,
-	)
+	ls.pendingBlockfetchEvents = slices.Grow(ls.pendingBlockfetchEvents, len(candidate.blocks))
+	for _, block := range candidate.blocks {
+		ls.pendingBlockfetchEvents = append(ls.pendingBlockfetchEvents, pendingBlockfetchEvent{
+			BlockfetchEvent: block,
+		})
+	}
 	if err := ls.flushPendingBlockfetchBlocksDeferred(pending); err != nil {
 		return nil, fmt.Errorf("flush validated fork blocks: %w", err)
 	}

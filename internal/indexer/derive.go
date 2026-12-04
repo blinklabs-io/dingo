@@ -148,8 +148,8 @@ func (db indexedTipDB) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
 }
 
 // BeginBatch prepares the deriver for the blocks of one writer transaction. It
-// folds one bounded chunk of the credited rounds old enough to leave unfolded,
-// so the unfolded credits the readers add stay the newest rounds' alone.
+// folds every credit of the credited rounds old enough to leave unfolded, so
+// the unfolded credits the readers add stay the newest rounds' alone.
 func (d *Deriver) BeginBatch(ctx context.Context, txn *database.Txn) error {
 	d.indexed = nil
 	return d.compactRewardCredits(ctx, txn)

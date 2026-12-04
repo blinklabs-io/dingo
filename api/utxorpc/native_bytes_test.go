@@ -160,10 +160,9 @@ func TestNativeBytesDumpHistoryEraEnvelope(t *testing.T) {
 		},
 	))
 	require.NoError(t, err)
-	// start_token is exclusive.
-	require.Len(t, out.Msg.GetBlock(), len(env.blocks)-1)
+	require.Len(t, out.Msg.GetBlock(), len(env.blocks))
 	for i, b := range out.Msg.GetBlock() {
-		requireNativeBlockEnvelope(t, env.blocks[i+1], b.GetNativeBytes())
+		requireNativeBlockEnvelope(t, env.blocks[i], b.GetNativeBytes())
 	}
 }
 

@@ -211,10 +211,14 @@ func forgeStaleTipMessage(reason string) string {
 //
 // Ranking-block assembly for a certifying block measures in single-digit
 // milliseconds (its body is empty; the payload lives in the endorser
-// block), so the reserve is dominated by broadcast and adoption. 300ms is
-// two orders of magnitude above the observed cost and still leaves most of
-// a 1-second slot for selection.
+// block), so the reserve is dominated by broadcast and adoption.
 const defaultForgeEBSelectionReserve = 300 * time.Millisecond
+
+// defaultForgeEBSelectionBudget caps the foreground fallback independently
+// of the slot-end reserve. Selection forges the valid prefix accumulated at
+// this deadline, leaving most of a one-second leader slot for assembling,
+// adopting and broadcasting the endorser and ranking blocks.
+const defaultForgeEBSelectionBudget = 350 * time.Millisecond
 
 // Backstops on the endorser-block manifest, applied when ForgerConfig
 // leaves the cap unset. They exist so that an embedder constructing a
@@ -4701,7 +4705,7 @@ func (f *BlockForger) slotEndTime(slot uint64) (time.Time, bool) {
 // late the endorser block cannot be certified through it either.
 //
 // When the slot clock cannot place this forge in its slot, the deadline is
-// a minimal fixed budget instead. Unbounded is never an option: every
+// the fixed foreground budget instead. Unbounded is never an option: every
 // candidate costs a full ledger re-validation, so a pass over a deep
 // mempool runs for seconds, and it is no more acceptable without a clock
 // than with one.
@@ -4714,10 +4718,12 @@ func (f *BlockForger) slotEndTime(slot uint64) (time.Time, bool) {
 // budget at all.
 func (f *BlockForger) ebSelectionBudget(slot uint64) (time.Time, bool) {
 	slotEnd, ok := f.slotEndTime(slot)
+	now := f.now()
+	budgetDeadline := now.Add(defaultForgeEBSelectionBudget)
 	if !ok {
-		return f.now().Add(f.forgeEBSelectionReserve), false
+		return budgetDeadline, false
 	}
-	remaining := slotEnd.Sub(f.now())
+	remaining := slotEnd.Sub(now)
 	if remaining <= 0 {
 		return time.Time{}, true
 	}
@@ -4725,7 +4731,11 @@ func (f *BlockForger) ebSelectionBudget(slot uint64) (time.Time, bool) {
 	if half := remaining / 2; reserve > half {
 		reserve = half
 	}
-	return slotEnd.Add(-reserve), false
+	reserveDeadline := slotEnd.Add(-reserve)
+	if budgetDeadline.Before(reserveDeadline) {
+		return budgetDeadline, false
+	}
+	return reserveDeadline, false
 }
 
 // checkAndForgeLeiosEB attempts to produce and broadcast a Leios endorser
@@ -5329,9 +5339,9 @@ func (l leiosSelectionLimits) expired() bool {
 
 // leiosEBCaps bounds the manifest a single endorser block may carry. The
 // zero value imposes no cap, matching the behaviour before these existed.
-// They are a backstop for the slot deadline: when the slot clock cannot
-// answer, the deadline is absent and only these keep construction cost and
-// wire size from scaling without limit with mempool depth.
+// They are an independent backstop to the selection deadline: the deadline
+// bounds elapsed time even when the slot clock cannot answer, while these
+// keep construction cost and wire size bounded and may stop selection first.
 type leiosEBCaps struct {
 	// maxRefs caps the number of transaction references.
 	maxRefs uint64

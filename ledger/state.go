@@ -1926,9 +1926,19 @@ type LedgerState struct {
 	// test can publish a new snapshot mid-lookup.
 	headerVerificationEpochLookupHook func()
 	// peerForkOpCertCheckedHook is a test seam, nil in production. It runs
-	// after a candidate's opcert counters are checked and before they are
-	// committed, so a test can publish a snapshot mid-check.
+	// after a candidate's opcert counters are checked and before the verdict
+	// is committed or returned, so a test can publish a snapshot mid-check.
 	peerForkOpCertCheckedHook func()
+	// unappliedBlockLimitOverride is a test seam, zero in production. A
+	// positive value replaces queuedChildUnappliedBlockLimit.
+	unappliedBlockLimitOverride int
+	// unappliedChainBlockReadHook is a test seam, nil in production. It runs
+	// for each chain block unappliedChainHeaders reads.
+	unappliedChainBlockReadHook func()
+	// unappliedHeaders holds the last unapplied chain stretch read for a
+	// queued child's opcert check, guarded by unappliedHeadersMutex.
+	unappliedHeadersMutex sync.Mutex
+	unappliedHeaders      unappliedHeaderWalk
 	// blockfetchContinuationPending prevents a chainsync handler from starting
 	// a competing batch in the short interval after the blockfetch subscriber
 	// schedules its next request on a worker. The worker must run outside the
@@ -1939,7 +1949,7 @@ type LedgerState struct {
 	blockfetchContinuationWG      sync.WaitGroup
 	forkCandidate                 *forkCandidate
 	headerPipelineConnId          ouroboros.ConnectionId // connection that currently owns the queued header/blockfetch pipeline
-	pendingBlockfetchEvents       []BlockfetchEvent
+	pendingBlockfetchEvents       []pendingBlockfetchEvent
 	activeBlockfetchStart         time.Time           // when RequestRange was issued (for latency measurement)
 	firstBlockReceived            bool                // true after latency sample recorded for this batch
 	shadowBlockReceivedHashes     map[string]struct{} // blocks delivered this batch (dedup shadow vs primary)
@@ -2029,10 +2039,17 @@ type LedgerState struct {
 	// takeDeferredHeaderValidation, so holding it across that write inverts the
 	// lock order and deadlocks the node. The eviction+floor read is
 	// atomic; a header admitted after the lock is released is handled by the next
-	// cleanup pass (the floor is a lower-watermark recomputed each pass). Each
-	// value is the connection that supplied the block, or the zero value when
-	// unknown (markers restored after a restart carry none).
-	deferredHeaderValidation map[string]ouroboros.ConnectionId
+	// cleanup pass (the floor is a lower-watermark recomputed each pass). A
+	// point remains tracked while any fetched copy or restored marker owns it,
+	// until block apply consumes the whole entry
+	// (takeDeferredHeaderValidation), claims still held by other in-flight
+	// copies included.
+	deferredHeaderValidation map[string]deferredHeaderEntry
+	// Serializes marker writes made by admission and last-claim cleanup. It is
+	// held across the blob write and acquired before
+	// deferredHeaderValidationMu, which those paths take while holding it. The
+	// eviction path (deletePersistedDeferredMarkers) does not take it.
+	deferredHeaderMarkerWriteMu sync.Mutex
 	// deferredHeaderValidationFloor is the highest slot below which a block
 	// needs full header verification at apply even without a marker, because
 	// its marker may have been evicted to bound the set. Guarded by
@@ -15623,6 +15640,25 @@ func (ls *LedgerState) UtxoByRef(
 	return ls.utxoByRefForValidation(txId, outputIdx, nil)
 }
 
+// UtxoByRefIncludingSpent returns the output txId#outputIdx whether or not it
+// has been spent. A spent output is rebuilt from the body of the transaction
+// that produced it, so it is unavailable once that block's body has expired.
+// An output the ledger has never applied reports database.ErrUtxoNotFound.
+func (ls *LedgerState) UtxoByRefIncludingSpent(
+	ctx context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	utxo, err := ls.utxoIncludingSpent(ctx, nil, txId, outputIdx)
+	if err != nil {
+		return nil, err
+	}
+	if utxo == nil {
+		return nil, database.ErrUtxoNotFound
+	}
+	return utxo, nil
+}
+
 // UtxosByRefs returns the live UTxOs matching the given references in a
 // single batch. Refs with no matching live UTxO are simply absent from the
 // result.
@@ -16939,7 +16975,12 @@ func (l *evaluationLimiter) acquire(ctx context.Context) (func(), error) {
 }
 
 // EvaluateTx evaluates the scripts in the provided transaction and returns the calculated
-// fee, per-redeemer ExUnits, and total ExUnits.
+// fee, per-redeemer ExUnits, and total ExUnits. For a transaction decoded
+// from its wire CBOR, the fee is the minimum fee of the transaction with the
+// evaluated ExUnits written into its redeemers, so it does not depend on the
+// placeholder units the submitted transaction carries. A transaction whose
+// witness set has no stored CBOR, or whose redeemers cannot be walked, is
+// sized as submitted.
 //
 //nolint:contextcheck // Preserve the public context-free compatibility method.
 func (ls *LedgerState) EvaluateTx(
@@ -16954,6 +16995,39 @@ func (ls *LedgerState) EvaluateTxContext(
 	ctx context.Context,
 	tx lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	return ls.EvaluateTxWithUtxosContext(ctx, tx, nil)
+}
+
+// AdditionalUtxoOverlapError reports supplied UTxOs that the ledger's own
+// UTxO set also holds for the transaction's inputs. Ogmios refuses such a
+// request rather than letting either version stand.
+type AdditionalUtxoOverlapError struct {
+	Inputs []lcommon.TransactionInput
+}
+
+func (e *AdditionalUtxoOverlapError) Error() string {
+	return fmt.Sprintf(
+		"%d supplied UTxOs overlap the ledger's UTxO set",
+		len(e.Inputs),
+	)
+}
+
+// EvaluateTxWithUtxosContext evaluates transaction scripts as
+// EvaluateTxContext does, resolving any input or reference input found in
+// additional from that set. A supplied entry for an input the ledger's own
+// UTxO set also holds returns an *AdditionalUtxoOverlapError.
+func (ls *LedgerState) EvaluateTxWithUtxosContext(
+	ctx context.Context,
+	tx lcommon.Transaction,
+	additional []lcommon.Utxo,
+) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+	var supplied map[utxoref.Key]lcommon.Utxo
+	if len(additional) > 0 {
+		supplied = make(map[utxoref.Key]lcommon.Utxo, len(additional))
+		for _, utxo := range additional {
+			supplied[utxoref.ForInput(utxo.Id)] = utxo
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
@@ -17004,12 +17078,18 @@ func (ls *LedgerState) EvaluateTxContext(
 				txn:            txn,
 				ls:             ls,
 				epochStartSlot: consensusState.currentEpoch.StartSlot,
+				// UtxoById consults the intra-block overlay before
+				// storage, which is the precedence supplied UTxOs need.
+				intraBlockUtxos: supplied,
 			}).pinCommitteeState(
 				consensusState.currentEpoch.EpochId,
 				pp,
 			).pinSyntheticV2CostModel(synthetic)
 			var err error
 			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := suppliedUtxoOverlap(ctx, ls, txn, tx, supplied); err != nil {
 				return err
 			}
 			fee, totalExUnits, redeemerExUnits, err = validationEra.EvaluateTxFunc(
@@ -17039,6 +17119,51 @@ func (ls *LedgerState) EvaluateTxContext(
 		}
 	}
 	return fee, totalExUnits, redeemerExUnits, nil
+}
+
+// suppliedUtxoOverlap returns an *AdditionalUtxoOverlapError naming each of
+// tx's inputs, collateral and reference inputs that is in supplied and also
+// in the ledger's UTxO set.
+func suppliedUtxoOverlap(
+	ctx context.Context,
+	ls *LedgerState,
+	txn ledgerdb.Txn,
+	tx lcommon.Transaction,
+	supplied map[utxoref.Key]lcommon.Utxo,
+) error {
+	if len(supplied) == 0 {
+		return nil
+	}
+	// No overlay, so lookups read only the ledger's own UTxO set.
+	stored := &LedgerView{ctx: ctx, txn: txn, ls: ls}
+	seen := make(map[utxoref.Key]struct{})
+	var overlap []lcommon.TransactionInput
+	for _, inputs := range [][]lcommon.TransactionInput{
+		tx.Inputs(), tx.Collateral(), tx.ReferenceInputs(),
+	} {
+		for _, input := range inputs {
+			key := utxoref.ForInput(input)
+			if _, ok := supplied[key]; !ok {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			_, err := stored.UtxoById(input)
+			if errors.Is(err, database.ErrUtxoNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			overlap = append(overlap, input)
+		}
+	}
+	if len(overlap) > 0 {
+		return &AdditionalUtxoOverlapError{Inputs: overlap}
+	}
+	return nil
 }
 
 // Sets the mempool for accessing transactions

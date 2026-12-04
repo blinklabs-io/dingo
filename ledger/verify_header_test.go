@@ -3249,7 +3249,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Resolving the epoch-11 header releases the pin up to the next-oldest
 	// required snapshot epoch, StakeSnapshotEpoch(14) == 13.
-	ls.clearDeferredHeaderValidation(
+	ls.takeDeferredHeaderValidation(
 		ocommon.Point{Slot: 1_150, Hash: []byte{0x11}},
 	)
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
@@ -3279,7 +3279,7 @@ func TestOldestRequiredSnapshotEpoch(t *testing.T) {
 
 	// Once the unmappable slot is dropped, the floor returns to the real
 	// minimum over the remaining mappable headers.
-	ls.clearDeferredHeaderValidation(
+	ls.takeDeferredHeaderValidation(
 		ocommon.Point{Slot: 9_999_999, Hash: []byte{0xFF}},
 	)
 	floor, ok = ls.OldestRequiredSnapshotEpoch()
@@ -10060,4 +10060,48 @@ func (ls *LedgerState) consumeDeferredHeaderValidation(
 ) bool {
 	_, ok := ls.takeDeferredHeaderValidation(point)
 	return ok
+}
+
+// GenesisDelegateKeyHashesForSlots answers each slot as the per-slot lookup
+// does, whether or not a delegation takes effect within the slots' range.
+func TestGenesisDelegateKeyHashesForSlotsMatchesPerSlot(t *testing.T) {
+	t.Parallel()
+
+	tb := createTestBlock(t, [32]byte{56}, 0, tamperNone)
+	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+	initialDelegate := bytes.Repeat([]byte{0xaa}, lcommon.Blake2b224Size)
+	ls.config.CardanoNodeConfig = newGenesisDelegateShelleyGenesisCfg(
+		t,
+		hex.EncodeToString(initialDelegate),
+		strings.Repeat("bb", lcommon.Blake2b256Size),
+	)
+	const certSlot = uint64(100)
+	fxGenesisDelegation(t, db, models.GenesisDelegation{
+		GenesisHash:         bytes.Repeat([]byte{0x11}, lcommon.Blake2b224Size),
+		GenesisDelegateHash: bytes.Repeat([]byte{0xcc}, lcommon.Blake2b224Size),
+		VrfKeyHash:          bytes.Repeat([]byte{0xdd}, lcommon.Blake2b256Size),
+		AddedSlot:           certSlot,
+	})
+	window, err := eras.StabilityWindowForEra(
+		ls.config.CardanoNodeConfig,
+		eras.ShelleyEraDesc.Id,
+	)
+	require.NoError(t, err)
+	effective := certSlot + window
+
+	for name, slots := range map[string][]uint64{
+		"before the delegation takes effect": {0, effective - 1},
+		"across the slot it takes effect":    {effective - 1, effective},
+		"after it took effect":               {effective, effective + 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := ls.GenesisDelegateKeyHashesForSlots(slots)
+			require.NoError(t, err)
+			for _, slot := range slots {
+				want, err := ls.GenesisDelegateKeyHashes(slot)
+				require.NoError(t, err)
+				require.Equal(t, want, got[slot], "slot %d", slot)
+			}
+		})
+	}
 }

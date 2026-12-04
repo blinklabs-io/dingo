@@ -90,7 +90,8 @@ type GovernanceProposalMetadataInfo struct {
 	URL          string
 	Hash         string
 	JSONMetadata json.RawMessage
-	Bytes        string
+	Bytes        *string
+	Error        *OffchainFetchErrorInfo
 }
 
 // DRepDelegatorInfo is one delegator of a DRep.
@@ -292,13 +293,14 @@ type GovernanceProposalVoteResponse struct {
 // GovernanceProposalMetadataResponse is the off-chain document behind a
 // proposal's anchor.
 type GovernanceProposalMetadataResponse struct {
-	ID           string          `json:"id"`
-	TxHash       string          `json:"tx_hash"`
-	CertIndex    int             `json:"cert_index"`
-	URL          string          `json:"url"`
-	Hash         string          `json:"hash"`
-	JSONMetadata json.RawMessage `json:"json_metadata"`
-	Bytes        string          `json:"bytes"`
+	ID           string                      `json:"id"`
+	TxHash       string                      `json:"tx_hash"`
+	CertIndex    int                         `json:"cert_index"`
+	URL          string                      `json:"url"`
+	Hash         string                      `json:"hash"`
+	JSONMetadata json.RawMessage             `json:"json_metadata"`
+	Bytes        *string                     `json:"bytes"`
+	Error        *OffchainFetchErrorResponse `json:"error,omitempty"`
 }
 
 // DRepDelegatorResponse is one delegator of a DRep.

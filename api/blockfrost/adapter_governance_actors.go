@@ -115,7 +115,7 @@ func (a *NodeAdapter) DRepMetadata(
 		)
 	}
 	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
+	if credential.CIP129 {
 		hexID = hex.EncodeToString(
 			append([]byte{cip129DRepHeader(tag == 1)}, credential.Hash...),
 		)
@@ -282,12 +282,6 @@ func committeeCredentialHeader(cold bool, hasScript bool) byte {
 	return header
 }
 
-func committeeCredentialHex(cold bool, hash []byte, hasScript bool) string {
-	return hex.EncodeToString(
-		append([]byte{committeeCredentialHeader(cold, hasScript)}, hash...),
-	)
-}
-
 func committeeCredentialID(
 	hrp string,
 	cold bool,
@@ -374,7 +368,7 @@ func (a *NodeAdapter) GovernanceCommittee(
 		coldScript := member.ColdCredentialTag == 1
 		info := CommitteeMemberInfo{
 			ColdID:          committeeColdID(cold, coldScript),
-			ColdHex:         committeeCredentialHex(true, cold, coldScript),
+			ColdHex:         hex.EncodeToString(cold),
 			ColdHasScript:   coldScript,
 			Status:          "not_authorized",
 			ExpirationEpoch: member.ExpiresEpoch,
@@ -391,7 +385,7 @@ func (a *NodeAdapter) GovernanceCommittee(
 			if auth != nil {
 				hotScript := auth.HotCredentialTag == 1
 				hotID := committeeCredentialID("cc_hot", false, auth.HotCredential, hotScript)
-				hotHex := committeeCredentialHex(false, auth.HotCredential, hotScript)
+				hotHex := hex.EncodeToString(auth.HotCredential)
 				info.HotID, info.HotHex, info.HotHasScript = &hotID, &hotHex, &hotScript
 				info.Status = "authorized"
 			}

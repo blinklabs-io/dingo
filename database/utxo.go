@@ -1050,6 +1050,37 @@ func (d *Database) loadAndFilterHistoricalUtxos(
 		func(item *models.UtxoWithHistory) *models.Utxo { return &item.Utxo })
 }
 
+// HasUtxoByCredential reports whether any retained output, live or spent,
+// carries the given stake credential. It resolves no output CBOR.
+func (d *Database) HasUtxoByCredential(
+	ctx context.Context,
+	credentialTag uint8,
+	stakingKey []byte,
+	txn *Txn,
+) (bool, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("HasUtxoByCredential"); err != nil {
+		return false, err
+	}
+	found, err := d.utxoStore().HasUtxoByCredential(
+		credentialTag,
+		stakingKey,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return false, fmt.Errorf(
+			"find utxo by credential tag=%d key=%x: %w",
+			credentialTag,
+			stakingKey,
+			err,
+		)
+	}
+	return found, nil
+}
+
 // GetControlledAmountByCredential returns the sum of live UTxO amounts
 // controlled by the given stake credential.
 func (d *Database) GetControlledAmountByCredential(
