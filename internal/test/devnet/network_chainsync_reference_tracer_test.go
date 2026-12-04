@@ -56,8 +56,211 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestManagedReferenceTracerPortLeaseBindsDistinctEndpoints(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	first, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, first.Close()) })
+	second, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, second.Close()) })
+
+	ports := map[uint16]bool{}
+	for _, lease := range []*ManagedReferenceTracerPortLease{first, second} {
+		for _, port := range []uint16{
+			lease.EKGPort,
+			lease.PrometheusPort,
+			lease.TimeseriesPort,
+		} {
+			require.NotZero(t, port)
+			require.False(t, ports[port], "duplicate leased port %d", port)
+			ports[port] = true
+		}
+	}
+	require.Len(t, ports, 6)
+
+	plan := ManagedReferenceTracerPlan{
+		Tracer:         experiment.IOProfileTracer{Timeseries: true},
+		EKGPort:        first.EKGPort,
+		PrometheusPort: first.PrometheusPort,
+		TimeseriesPort: first.TimeseriesPort,
+	}
+	trial := NetworkExperiment{
+		ArtifactDirectory: root,
+		ReferenceTracer:   &plan,
+	}
+	require.NoError(t, BindManagedReferenceTracerPortLease(&trial, first))
+	bound, err := trial.referenceTracerPortLeaseForRun()
+	require.NoError(t, err)
+	require.Same(t, first, bound)
+}
+
+func TestDeserializedManagedReferenceTracerReacquiresRecordedFallbackGroup(
+	t *testing.T,
+) {
+	// Not t.Parallel: the test releases and reacquires one process-global port
+	// lease group to reproduce the serialized-plan boundary.
+	root := t.TempDir()
+	preferred, err := acquireReferenceNodeResourceLease(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, preferred.Close()) })
+	fallback, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, fallback.Close()) })
+	require.NotEqual(
+		t,
+		preferred.TracerEKGPort,
+		fallback.EKGPort,
+		"the serialized plan must use a fallback resource group",
+	)
+
+	declared := NetworkExperiment{
+		ArtifactDirectory: root,
+		ReferenceTracer: &ManagedReferenceTracerPlan{
+			Tracer:  experiment.IOProfileTracer{Timeseries: true},
+			EKGPort: fallback.EKGPort, PrometheusPort: fallback.PrometheusPort,
+			TimeseriesPort: fallback.TimeseriesPort,
+		},
+	}
+	raw, err := json.Marshal(declared)
+	require.NoError(t, err)
+	var loaded NetworkExperiment
+	require.NoError(t, json.Unmarshal(raw, &loaded))
+	_, err = loaded.referenceTracerPortLeaseForRun()
+	require.ErrorContains(t, err, "resource group is unavailable")
+
+	require.NoError(t, fallback.Close())
+	require.NoError(t, preferred.Close())
+	reacquired, err := loaded.referenceTracerPortLeaseForRun()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reacquired.Close()) })
+	require.Equal(t, fallback.EKGPort, reacquired.EKGPort)
+	require.Equal(t, fallback.PrometheusPort, reacquired.PrometheusPort)
+	require.Equal(t, fallback.TimeseriesPort, reacquired.TimeseriesPort)
+}
+
+func TestDeserializedManagedReferenceTracerRejectsMismatchedPortGroups(
+	t *testing.T,
+) {
+	t.Parallel()
+	base := ManagedReferenceTracerPlan{
+		Tracer:         experiment.IOProfileTracer{Timeseries: true},
+		TimeseriesPort: referenceNodePortBase,
+		EKGPort:        referenceNodePortBase + 2,
+		PrometheusPort: referenceNodePortBase + 3,
+	}
+	tests := map[string]func(*ManagedReferenceTracerPlan){
+		"EKG offset": func(plan *ManagedReferenceTracerPlan) {
+			plan.EKGPort = referenceNodePortBase + 1
+		},
+		"Prometheus group": func(plan *ManagedReferenceTracerPlan) {
+			plan.PrometheusPort += referenceNodePortsPerGroup
+		},
+		"timeseries group": func(plan *ManagedReferenceTracerPlan) {
+			plan.TimeseriesPort += referenceNodePortsPerGroup
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			plan := base
+			mutate(&plan)
+			trial := NetworkExperiment{
+				ArtifactDirectory: t.TempDir(),
+				ReferenceTracer:   &plan,
+			}
+			_, err := trial.referenceTracerPortLeaseForRun()
+			require.ErrorContains(
+				t,
+				err,
+				"ports do not encode one resource group",
+			)
+		})
+	}
+}
+
+func TestRunNetworkExperimentReleasesTracerPortLeaseOnValidationFailure(
+	t *testing.T,
+) {
+	t.Parallel()
+	root := t.TempDir()
+	lease, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	want := []uint16{
+		lease.EKGPort,
+		lease.PrometheusPort,
+		lease.TimeseriesPort,
+	}
+	plan := ManagedReferenceTracerPlan{
+		Tracer:         experiment.IOProfileTracer{Timeseries: true},
+		EKGPort:        lease.EKGPort,
+		PrometheusPort: lease.PrometheusPort,
+		TimeseriesPort: lease.TimeseriesPort,
+	}
+	trial := NetworkExperiment{
+		ArtifactDirectory: root,
+		ReferenceTracer:   &plan,
+	}
+	require.NoError(t, BindManagedReferenceTracerPortLease(&trial, lease))
+	require.Error(t, RunNetworkExperiment(t, context.Background(), trial))
+
+	reacquired, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reacquired.Close()) })
+	require.Equal(t, want, []uint16{
+		reacquired.EKGPort,
+		reacquired.PrometheusPort,
+		reacquired.TimeseriesPort,
+	})
+}
+
+func TestRunNetworkExperimentReleasesTracerPortLeaseOnBindingDrift(
+	t *testing.T,
+) {
+	t.Parallel()
+	root := t.TempDir()
+	lease, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	want := []uint16{
+		lease.EKGPort,
+		lease.PrometheusPort,
+		lease.TimeseriesPort,
+	}
+	plan := ManagedReferenceTracerPlan{
+		Tracer:         experiment.IOProfileTracer{Timeseries: true},
+		EKGPort:        lease.EKGPort,
+		PrometheusPort: lease.PrometheusPort,
+		TimeseriesPort: lease.TimeseriesPort,
+	}
+	trial := NetworkExperiment{
+		ArtifactDirectory: root,
+		ReferenceTracer:   &plan,
+	}
+	require.NoError(t, BindManagedReferenceTracerPortLease(&trial, lease))
+	trial.ReferenceTracer.EKGPort++
+	require.ErrorContains(
+		t,
+		RunNetworkExperiment(t, context.Background(), trial),
+		"ports differ from the live lease",
+	)
+
+	reacquired, err := AcquireManagedReferenceTracerPortLease(root, true)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reacquired.Close()) })
+	require.Equal(t, want, []uint16{
+		reacquired.EKGPort,
+		reacquired.PrometheusPort,
+		reacquired.TimeseriesPort,
+	})
+}
+
 func runReferenceTracerFixture(arguments []string) int {
-	if len(arguments) != 2 || arguments[0] != "--config" {
+	withResources := len(arguments) == 5 &&
+		slices.Equal(arguments[2:], []string{
+			"+RTS", "-scardano-tracer.gcstats", "-RTS",
+		})
+	if (len(arguments) != 2 && !withResources) || arguments[0] != "--config" {
 		return 2
 	}
 	data, err := os.ReadFile(arguments[1])
@@ -67,6 +270,22 @@ func runReferenceTracerFixture(arguments []string) int {
 	var config referenceTracerConfig
 	if err = json.Unmarshal(data, &config); err != nil {
 		return 4
+	}
+	if strings.HasSuffix(filepath.Base(os.Args[0]), "-no-socket") {
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(stop)
+		<-stop
+		return 0
+	}
+	if string(config.ResourceFreq) != "null" {
+		if err = os.WriteFile(
+			"cardano-tracer.gcstats",
+			[]byte("fixture gcstats\n"),
+			0o600,
+		); err != nil {
+			return 9
+		}
 	}
 	for _, name := range []string{"server", "explorer"} {
 		directory := filepath.Join(config.Logging[0].Root, name)
@@ -428,6 +647,92 @@ func TestReferenceTracerLifecycleOrdersNodesAndSealsArtifacts(t *testing.T) {
 	require.Less(t, index("reference.tracer.nodes.start"), index("reference.tracer.nodes.stop"))
 	require.Less(t, index("reference.tracer.nodes.stop"), index("process.stop"))
 	require.Less(t, index("process.stop"), index("reference.tracer.final"))
+}
+
+func TestManagedReferenceTracerReusesHardenedLifecycle(t *testing.T) {
+	t.Parallel()
+	service := referenceTracerTestPlan(t)
+	rewriteReferenceTracerConfig(t, &service, func(config map[string]any) {
+		config["networkMagic"] = float64(42)
+		config["resourceFreq"] = float64(1000)
+	})
+	service.Tracer.WithResources = true
+	process := referenceChainSyncTracerProcessSpec(service)
+	plan := ManagedReferenceTracerPlan{
+		Profile: "live-forwarding", Process: process,
+		Configuration: ReferenceTracerInput{
+			Path: service.Configuration.Path, SHA256: service.Configuration.SHA256,
+		},
+		MetricsHelp: ReferenceTracerInput{
+			Path: service.MetricsHelp.Path, SHA256: service.MetricsHelp.SHA256,
+		},
+		NetworkMagic: 42, TraceForwarding: true,
+		Tracer: experiment.IOProfileTracer{
+			WithResources: true,
+		},
+		EKGPort: 3100, PrometheusPort: 3200,
+		ExpectedLogDirectories: []string{"server", "explorer"},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	runtime, err := startManagedReferenceTracer(
+		ctx,
+		plan,
+		service.ArtifactDirectory,
+		experiment.NewJournal(io.Discard),
+	)
+	require.NoError(t, err)
+	require.Equal(t, process, runtime.process.Spec)
+	bindings := []referenceTracerNodeBinding{
+		{Name: "server", Identity: runtime.process.Identity, Generation: 1},
+		{Name: "explorer", Identity: runtime.process.Identity, Generation: 1},
+	}
+	artifact, err := runtime.finish(ctx, bindings)
+	require.NoError(t, err)
+	require.True(t, artifact.Complete)
+	require.True(t, artifact.OwnerTerminated)
+	require.Len(t, artifact.Logs, 2)
+	require.Len(t, artifact.RuntimeFiles, 1)
+	require.Equal(
+		t,
+		filepath.Join(service.WorkingDirectory, "cardano-tracer.gcstats"),
+		artifact.RuntimeFiles[0].Path,
+	)
+	for _, log := range artifact.Logs {
+		require.Equal(t, runtime.process.Identity, log.Node)
+		require.Equal(t, uint64(1), log.Generation)
+	}
+}
+
+func TestManagedReferenceTracerReadinessBoundsMissingSocket(t *testing.T) {
+	t.Parallel()
+	service := referenceTracerTestPlan(t)
+	noSocketExecutable := service.Executable.Path + "-no-socket"
+	require.NoError(t, os.Rename(service.Executable.Path, noSocketExecutable))
+	service.Executable.Path = noSocketExecutable
+	process := referenceChainSyncTracerProcessSpec(service)
+	plan := ManagedReferenceTracerPlan{
+		Profile: "live-forwarding", Process: process,
+		Configuration: ReferenceTracerInput{
+			Path: service.Configuration.Path, SHA256: service.Configuration.SHA256,
+		},
+		MetricsHelp: ReferenceTracerInput{
+			Path: service.MetricsHelp.Path, SHA256: service.MetricsHelp.SHA256,
+		},
+		NetworkMagic: referenceTracerNetworkMagic, TraceForwarding: true,
+		EKGPort: service.EKGPort, PrometheusPort: service.PrometheusPort,
+		ExpectedLogDirectories: slices.Clone(service.ExpectedLogDirectories),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	runtime, err := startManagedReferenceTracer(
+		ctx,
+		plan,
+		service.ArtifactDirectory,
+		experiment.NewJournal(io.Discard),
+	)
+	require.Nil(t, runtime)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestReferenceTracerLifecycleOwnsCleanupBeforeTracking(t *testing.T) {

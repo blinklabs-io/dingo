@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -119,21 +118,29 @@ func liveIOProfileReferenceNode() experiment.IOProfileReferenceNode {
 	}
 }
 
-func TestLiveIOProfileRejectsTraceForwardingWithoutManagedProcess(
+func TestLiveIOProfileAcceptsTraceForwardingForManagedPreparation(
 	t *testing.T,
 ) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
+		Name:          "forwarded-live-profile",
+		Generator:     liveIOProfileGenerator(),
+		Tracer:        &experiment.IOProfileTracer{},
 		ReferenceNode: liveIOProfileReferenceNode(),
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: 1_000_000_000, EpochLength: 600,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			StakeDelegators: 1,
+		},
+		Lifecycle: experiment.IOProfileLifecycle{
+			GeneratorEpochs: 1, GeneratorDurationNS: 60_000_000_000,
+		},
 	}
 	profile.ReferenceNode.TraceForwarding = true
-	_, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
-	if err == nil || !strings.Contains(
-		err.Error(),
-		"trace forwarding requires a managed forwarding process",
-	) {
-		t.Fatalf("trace forwarding was not rejected: %v", err)
-	}
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.True(t, plan.IOProfile.ReferenceNode.TraceForwarding)
+	require.Equal(t, profile.Tracer, plan.IOProfile.Tracer)
 }
 
 func TestLiveIOProfileRejectsAuxiliaryWorkloadWithoutManagedProcess(

@@ -62,6 +62,8 @@ type referenceChainSyncTracerPlan struct {
 	ExpectedLogDirectories []string
 	RequireNodeBindings    bool
 	TrackProcess           func(*experiment.Process) error
+	NetworkMagic           uint64
+	TimeseriesPort         uint16
 }
 
 type referenceChainSyncTracerConnection struct {
@@ -99,6 +101,7 @@ type referenceTracerArtifact struct {
 	Stdout          experiment.RawArtifact                `json:"stdout"`
 	Stderr          experiment.RawArtifact                `json:"stderr"`
 	Logs            []referenceTracerLogDirectoryArtifact `json:"logs"`
+	RuntimeFiles    []referenceTracerFileArtifact         `json:"runtime_files,omitempty"`
 	OwnerTerminated bool                                  `json:"owner_terminated"`
 	Complete        bool                                  `json:"complete"`
 	Error           string                                `json:"error,omitempty"`
@@ -139,6 +142,10 @@ type referenceTracerConfig struct {
 		Host string `json:"epHost"`
 		Port uint16 `json:"epPort"`
 	} `json:"hasPrometheus"`
+	HasTimeseries *struct {
+		Host string `json:"epHost"`
+		Port uint16 `json:"epPort"`
+	} `json:"hasTimeseries,omitempty"`
 	Logging []struct {
 		Root   string `json:"logRoot"`
 		Mode   string `json:"logMode"`
@@ -157,8 +164,37 @@ type referenceTracerConfig struct {
 func validateReferenceChainSyncTracerPlan(
 	plan referenceChainSyncTracerPlan,
 ) (referenceChainSyncTracerConnection, error) {
+	if plan.Profile != "chainsync-early-byron" &&
+		plan.Profile != "chainsync-early-alonzo" {
+		return referenceChainSyncTracerConnection{}, errors.New(
+			"reference tracer requires a pinned tracer-backed ChainSync profile",
+		)
+	}
+	if !plan.TraceForwarding || plan.Tracer.EKG ||
+		plan.Tracer.WithResources || plan.Tracer.Timeseries {
+		return referenceChainSyncTracerConnection{}, errors.New(
+			"reference tracer settings differ from the pinned ChainSync profile",
+		)
+	}
+	if len(plan.ExpectedLogDirectories) != 2 {
+		return referenceChainSyncTracerConnection{}, errors.New(
+			"reference tracer requires both reference node log directories",
+		)
+	}
+	if plan.NetworkMagic == 0 {
+		plan.NetworkMagic = referenceTracerNetworkMagic
+	}
+	return validateReferenceTracerServicePlan(plan)
+}
+
+func validateReferenceTracerServicePlan(
+	plan referenceChainSyncTracerPlan,
+) (referenceChainSyncTracerConnection, error) {
 	connection := referenceChainSyncTracerConnection{
-		SocketPath:        filepath.Join(plan.WorkingDirectory, "tracer.socket"),
+		SocketPath: filepath.Join(
+			plan.WorkingDirectory,
+			"tracer.socket",
+		),
 		Configuration:     plan.Configuration,
 		EKGAddress:        fmt.Sprintf("127.0.0.1:%d", plan.EKGPort),
 		PrometheusAddress: fmt.Sprintf("127.0.0.1:%d", plan.PrometheusPort),
@@ -166,17 +202,8 @@ func validateReferenceChainSyncTracerPlan(
 	connection.NodeArguments = []string{
 		"--tracer-socket-path-connect", connection.SocketPath,
 	}
-	if plan.Profile != "chainsync-early-byron" &&
-		plan.Profile != "chainsync-early-alonzo" {
-		return connection, errors.New(
-			"reference tracer requires a pinned tracer-backed ChainSync profile",
-		)
-	}
-	if !plan.TraceForwarding || plan.Tracer.EKG ||
-		plan.Tracer.WithResources || plan.Tracer.Timeseries {
-		return connection, errors.New(
-			"reference tracer settings differ from the pinned ChainSync profile",
-		)
+	if plan.Profile == "" || !plan.TraceForwarding || plan.NetworkMagic == 0 {
+		return connection, errors.New("incomplete reference tracer declaration")
 	}
 	if !filepath.IsAbs(plan.ArtifactDirectory) ||
 		!filepath.IsAbs(plan.WorkingDirectory) || plan.Generation == 0 ||
@@ -206,11 +233,18 @@ func validateReferenceChainSyncTracerPlan(
 		return connection, err
 	}
 	if len(entries) != 0 {
-		return connection, errors.New("reference tracer working directory is not empty")
-	}
-	if len(plan.ExpectedLogDirectories) != 2 {
 		return connection, errors.New(
-			"reference tracer requires both reference node log directories",
+			"reference tracer working directory is not empty",
+		)
+	}
+	if len(plan.ExpectedLogDirectories) == 0 {
+		return connection, errors.New(
+			"reference tracer requires forwarded log owners",
+		)
+	}
+	if plan.Tracer.Timeseries != (plan.TimeseriesPort != 0) {
+		return connection, errors.New(
+			"reference tracer timeseries endpoint differs from the resolved profile",
 		)
 	}
 	expected := make(map[string]bool, len(plan.ExpectedLogDirectories))
@@ -230,8 +264,12 @@ func validateReferenceChainSyncTracerPlan(
 	}
 	paths := make(map[string]bool, len(inputs))
 	for name, input := range inputs {
-		if !filepath.IsAbs(input.Path) || !validReferenceTracerDigest(input.SHA256) {
-			return connection, fmt.Errorf("incomplete reference tracer %s identity", name)
+		if !filepath.IsAbs(input.Path) ||
+			!validReferenceTracerDigest(input.SHA256) {
+			return connection, fmt.Errorf(
+				"incomplete reference tracer %s identity",
+				name,
+			)
 		}
 		clean := filepath.Clean(input.Path)
 		if paths[clean] {
@@ -250,10 +288,17 @@ func validateReferenceChainSyncTracerPlan(
 		}
 		digest, hashErr := experiment.FileSHA256(input.Path)
 		if hashErr != nil {
-			return connection, fmt.Errorf("hashing reference tracer %s: %w", name, hashErr)
+			return connection, fmt.Errorf(
+				"hashing reference tracer %s: %w",
+				name,
+				hashErr,
+			)
 		}
 		if digest != input.SHA256 {
-			return connection, fmt.Errorf("reference tracer %s digest mismatch", name)
+			return connection, fmt.Errorf(
+				"reference tracer %s digest mismatch",
+				name,
+			)
 		}
 	}
 	if err = validateReferenceTracerMetricsHelp(plan.MetricsHelp.Path); err != nil {
@@ -306,6 +351,9 @@ func validateReferenceTracerConfiguration(
 		"hasPrometheus", "logging", "rotation", "metricsHelp",
 		"resourceFreq",
 	}
+	if plan.Tracer.Timeseries {
+		expectedFields = append(expectedFields, "hasTimeseries")
+	}
 	if len(fields) != len(expectedFields) ||
 		slices.ContainsFunc(expectedFields, func(name string) bool {
 			_, ok := fields[name]
@@ -326,7 +374,11 @@ func validateReferenceTracerConfiguration(
 	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return errors.New("reference tracer configuration has trailing data")
 	}
-	if config.NetworkMagic != referenceTracerNetworkMagic ||
+	wantResourceFreq := "null"
+	if plan.Tracer.WithResources {
+		wantResourceFreq = "1000"
+	}
+	if config.NetworkMagic != plan.NetworkMagic ||
 		config.Network.Tag != "AcceptAt" ||
 		config.Network.Contents != "tracer.socket" ||
 		config.EKGRequestFreq.String() != "1" ||
@@ -342,7 +394,12 @@ func validateReferenceTracerConfiguration(
 		config.Rotation.LimitBytes != 1_000_000_000 ||
 		config.Rotation.MaxAgeHours != 24 ||
 		config.MetricsHelp != plan.MetricsHelp.Path ||
-		string(config.ResourceFreq) != "null" {
+		string(config.ResourceFreq) != wantResourceFreq ||
+		(plan.Tracer.Timeseries &&
+			(config.HasTimeseries == nil ||
+				config.HasTimeseries.Host != "127.0.0.1" ||
+				config.HasTimeseries.Port != plan.TimeseriesPort)) ||
+		(!plan.Tracer.Timeseries && config.HasTimeseries != nil) {
 		return errors.New(
 			"reference tracer configuration differs from the pinned service",
 		)
@@ -510,10 +567,18 @@ func runReferenceChainSyncTracer(
 func referenceChainSyncTracerProcessSpec(
 	plan referenceChainSyncTracerPlan,
 ) experiment.ProcessSpec {
+	arguments := []string{"--config", plan.Configuration.Path}
+	if plan.Tracer.WithResources {
+		arguments = append(
+			arguments,
+			"+RTS",
+			"-scardano-tracer.gcstats",
+			"-RTS",
+		)
+	}
 	return experiment.ProcessSpec{
 		Name: "reference-tracer", Executable: plan.Executable.Path,
-		SHA256:    plan.Executable.SHA256,
-		Arguments: []string{"--config", plan.Configuration.Path},
+		SHA256: plan.Executable.SHA256, Arguments: arguments,
 		Directory: plan.WorkingDirectory, StateDirectory: plan.WorkingDirectory,
 		InputFiles: map[string]string{
 			plan.Configuration.Path: plan.Configuration.SHA256,
@@ -778,25 +843,76 @@ func captureReferenceTracerLogTree(
 	root *os.File,
 	expectedDirectories []string,
 ) ([]referenceTracerLogDirectoryArtifact, error) {
+	logs, _, err := captureReferenceTracerOutputTree(
+		rootPath,
+		root,
+		expectedDirectories,
+		nil,
+	)
+	return logs, err
+}
+
+func captureReferenceTracerOutputTree(
+	rootPath string,
+	root *os.File,
+	expectedDirectories []string,
+	expectedFiles []string,
+) (
+	[]referenceTracerLogDirectoryArtifact,
+	[]referenceTracerFileArtifact,
+	error,
+) {
 	if err := verifyReferenceTracerRootPath(rootPath, root); err != nil {
-		return nil, errors.Join(errors.New("reference tracer log root was substituted"), err)
+		return nil, nil, errors.Join(
+			errors.New("reference tracer log root was substituted"),
+			err,
+		)
 	}
 	entries, err := root.ReadDir(-1)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(entries) != len(expectedDirectories) {
-		return nil, errors.New("reference tracer log root has extra or missing entries")
+	if len(entries) != len(expectedDirectories)+len(expectedFiles) {
+		names := make([]string, len(entries))
+		for index, entry := range entries {
+			names[index] = entry.Name()
+		}
+		slices.Sort(names)
+		return nil, nil, fmt.Errorf(
+			"reference tracer log root has extra or missing entries: %v",
+			names,
+		)
 	}
 	expected := make(map[string]bool, len(expectedDirectories))
 	for _, name := range expectedDirectories {
 		expected[name] = true
 	}
+	files := make(map[string]bool, len(expectedFiles))
+	for _, name := range expectedFiles {
+		if name == "" || name != filepath.Base(name) || files[name] ||
+			expected[name] {
+			return nil, nil, errors.New(
+				"reference tracer root file declaration is invalid",
+			)
+		}
+		files[name] = true
+	}
 	seen := make(map[[2]uint64]string)
 	result := make([]referenceTracerLogDirectoryArtifact, 0, len(entries))
+	fileArtifacts := make([]referenceTracerFileArtifact, 0, len(expectedFiles))
 	for _, entry := range entries {
+		if files[entry.Name()] {
+			artifact, captureErr := captureReferenceNodeOutputFile(
+				filepath.Join(rootPath, entry.Name()),
+			)
+			if captureErr != nil {
+				return nil, nil, captureErr
+			}
+			fileArtifacts = append(fileArtifacts, artifact)
+			continue
+		}
 		if !expected[entry.Name()] {
-			return nil, errors.New(
+			return nil, nil, errors.New(
 				"reference tracer log root contains an unexpected entry",
 			)
 		}
@@ -805,12 +921,12 @@ func captureReferenceTracerLogTree(
 			entry.Name(),
 		)
 		if openErr != nil {
-			return nil, openErr
+			return nil, nil, openErr
 		}
 		key := [2]uint64{directoryIdentity.Device, directoryIdentity.Inode}
 		if previous := seen[key]; previous != "" {
 			_ = directoryHandle.Close()
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"reference tracer filesystem identity is duplicated by %s and %s",
 				previous,
 				entry.Name(),
@@ -827,7 +943,7 @@ func captureReferenceTracerLogTree(
 		)
 		captureErr = errors.Join(captureErr, directoryHandle.Close())
 		if captureErr != nil {
-			return nil, captureErr
+			return nil, nil, captureErr
 		}
 		result = append(result, directoryArtifact)
 	}
@@ -835,11 +951,14 @@ func captureReferenceTracerLogTree(
 		return strings.Compare(a.Name, b.Name)
 	})
 	if err = verifyReferenceTracerRootPath(rootPath, root); err != nil {
-		return nil, errors.Join(
+		return nil, nil, errors.Join(
 			errors.New("reference tracer log root changed during capture"), err,
 		)
 	}
-	return result, nil
+	slices.SortFunc(fileArtifacts, func(a, b referenceTracerFileArtifact) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return result, fileArtifacts, nil
 }
 
 func openReferenceTracerDirectoryAt(

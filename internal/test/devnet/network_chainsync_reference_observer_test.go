@@ -284,6 +284,42 @@ func TestReferenceNodeResourceLeaseSerializesExactEndpoints(t *testing.T) {
 	require.Equal(t, first.TracerPromPort, third.TracerPromPort)
 }
 
+func TestReferenceNodeResourceLeaseSkipsBoundEndpoint(t *testing.T) {
+	t.Parallel()
+	var root string
+	var seed *referenceNodeResourceLease
+	var listener net.Listener
+	var err error
+	for range 32 {
+		root = t.TempDir()
+		seed, err = acquireReferenceNodeResourceLease(root)
+		require.NoError(t, err)
+		listener, err = net.Listen(
+			"tcp4",
+			fmt.Sprintf("127.0.0.1:%d", seed.ChainDBServerPort),
+		)
+		if err == nil {
+			break
+		}
+		require.NoError(t, seed.Close())
+	}
+	require.NoError(t, err)
+	preferredGroup := (int(seed.ChainDBServerPort) - referenceNodePortBase) /
+		referenceNodePortsPerGroup
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	require.NoError(t, seed.Close())
+
+	canonical, err := canonicalReferenceArtifactDirectory(root)
+	require.NoError(t, err)
+	lease, err := acquireReferenceNodeResourceLeaseFromGroup(
+		canonical,
+		preferredGroup,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, lease.Close()) })
+	require.NotEqual(t, seed.ChainDBServerPort, lease.ChainDBServerPort)
+}
+
 func TestReferenceNodeResourceLeaseCoordinatesPublishedPairLocks(
 	t *testing.T,
 ) {

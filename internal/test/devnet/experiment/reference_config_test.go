@@ -55,6 +55,38 @@ func TestReferenceAdmissionConfigurationBindsActualCommandAndTracePolicy(t *test
 	require.Error(t, config.Validate(process))
 }
 
+func TestReferenceAdmissionConfigurationBindsForwarderIdentity(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+  "TxSubmissionInitDelay": 0,
+  "TxSubmissionLogicVersion": "TxSubmissionLogicV1",
+  "UseTraceDispatcher": true,
+  "TraceOptionNodeName": "reference-0",
+  "TraceOptionResourceFrequency": 1000,
+  "TraceOptionForwarder": {"queueSize": 192},
+  "TraceOptions": {
+    "": {
+      "detail": "DDetailed",
+      "severity": "Info",
+      "backends": ["Stdout MachineFormat", "EKGBackend", "Forwarder"]
+    },
+    "TxSubmission.TxInbound": {"severity": "Debug"}
+  }
+}`)
+	config := ReferenceTxConfiguration{
+		Path: "/network/reference.json", JSON: raw, TraceForwarding: true,
+	}
+	hash := sha256.Sum256(raw)
+	process := ProcessSpec{
+		Name: "reference-0", Arguments: []string{"run", "--config", config.Path},
+		InputFiles: map[string]string{config.Path: hex.EncodeToString(hash[:])},
+	}
+	require.NoError(t, config.Validate(process))
+
+	process.Name = "reference-1"
+	require.ErrorContains(t, config.Validate(process), "forwarding configuration")
+}
+
 func TestReferenceAdmissionConfigurationRejectsDifferentLogicAndFilteredVerdicts(t *testing.T) {
 	t.Parallel()
 	for _, raw := range []string{

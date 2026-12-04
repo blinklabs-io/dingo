@@ -112,9 +112,19 @@ relabeling them as shared Dingo settings. These fields and
 `node.verbatim.EnableP2P` must be present and are bound to the checksummed
 resolved-profile artifact; `EnableP2P` must be true. The separate tracer
 service contract retains the resolved `ekg`, `withresources` and `timeseries`
-booleans exactly. All three fields are required, but recording them does not
-declare a managed tracer process or make forwarding-enabled profiles
-executable. The ordered standalone workload contract likewise retains each
+booleans exactly. All three fields are required. The forwarding-enabled
+`fixed-loaded` live value-generator composition additionally requires
+checksummed `cardano-tracer`, metrics-help and rendered configuration inputs.
+The controller starts that tracer before any node, binds each reference node
+and the generator to its exact Unix socket, and stops and seals it only after
+the generator and nodes stop. The resolved resource and timeseries toggles
+control the tracer RTS/configuration fields; the EKG toggle remains recorded
+independently while the pinned Workbench service endpoint is present.
+Generator forwarding is additive to the detailed stdout stream, so setup,
+offer and summary evidence continues to be captured live while the forwarded
+log tree is retained with exact process owners. Idle profiles have no generator
+and remain rejected until their separate forwarding composition is managed.
+The ordered standalone workload contract likewise retains each
 workload name, normalized parameter object, nullable pre-generator entrypoint,
 producer entrypoint and the `before_nodes` and `wait_pools` lifecycle toggles.
 This binding records the resolved contract; it does not provide the managed

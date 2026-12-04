@@ -21,8 +21,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -69,76 +71,162 @@ func acquireReferenceNodeResourceLeaseFromGroup(
 	canonical string,
 	start int,
 ) (*referenceNodeResourceLease, error) {
+	root, err := referenceNodeResourceLeaseRoot()
+	if err != nil {
+		return nil, err
+	}
+	for attempt := range referenceNodeResourceGroups {
+		index := (start + attempt) % referenceNodeResourceGroups
+		lease, available, acquireErr := tryAcquireReferenceNodeResourceLeaseGroup(
+			canonical,
+			root,
+			index,
+		)
+		if acquireErr != nil {
+			return nil, acquireErr
+		}
+		if available {
+			return lease, nil
+		}
+	}
+	return nil, errors.New("reference node port leases are exhausted")
+}
+
+func acquireReferenceNodeResourceLeaseExactGroup(
+	canonical string,
+	group int,
+) (*referenceNodeResourceLease, error) {
+	if group < 0 || group >= referenceNodeResourceGroups {
+		return nil, errors.New("reference node resource group is invalid")
+	}
+	root, err := referenceNodeResourceLeaseRoot()
+	if err != nil {
+		return nil, err
+	}
+	lease, available, err := tryAcquireReferenceNodeResourceLeaseGroup(
+		canonical,
+		root,
+		group,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !available {
+		return nil, errors.New("reference node resource group is unavailable")
+	}
+	return lease, nil
+}
+
+func referenceNodeResourceLeaseRoot() (string, error) {
 	root := filepath.Join(
 		os.TempDir(),
 		fmt.Sprintf("dingo-reference-node-ports-%d", os.Getuid()),
 	)
 	if err := os.Mkdir(root, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
+		return "", err
 	}
 	info, err := os.Lstat(root)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() ||
 		info.Mode().Perm() != 0o700 {
-		return nil, errors.Join(
+		return "", errors.Join(
 			errors.New("reference node resource lease directory is unsafe"),
 			err,
 		)
 	}
-	for attempt := range referenceNodeResourceGroups {
-		index := (start + attempt) % referenceNodeResourceGroups
-		server := uint16(
-			referenceNodePortBase + index*referenceNodePortsPerGroup,
-		)
-		explorer := server + 1
-		ekg := server + 2
-		prometheus := server + 3
-		paths := []string{
-			filepath.Join(
-				root,
-				fmt.Sprintf(
-					"%d-%d-%d-%d.lock",
-					server,
-					explorer,
-					ekg,
-					prometheus,
-				),
-			),
-			filepath.Join(root, fmt.Sprintf("%d-%d.lock", server, explorer)),
-			filepath.Join(root, fmt.Sprintf("%d-%d.lock", ekg, prometheus)),
-		}
-		files := make([]*os.File, 0, len(paths))
-		available := true
-		for _, path := range paths {
-			file, acquired, lockErr := acquireReferenceNodeResourceLock(path)
-			if lockErr != nil {
-				return nil, errors.Join(
-					lockErr,
-					releaseReferenceNodeResourceLocks(files...),
-				)
-			}
-			if !acquired {
-				available = false
-				if cleanupErr := releaseReferenceNodeResourceLocks(files...); cleanupErr != nil {
-					return nil, cleanupErr
-				}
-				break
-			}
-			files = append(files, file)
-		}
-		if !available {
-			continue
-		}
-		return &referenceNodeResourceLease{
-			ArtifactDirectory: canonical,
-			ChainDBServerPort: server,
-			ExplorerPort:      explorer,
-			TracerEKGPort:     ekg,
-			TracerPromPort:    prometheus,
-			file:              files[0],
-			pairs:             [2]*os.File{files[1], files[2]},
-		}, nil
+	return root, nil
+}
+
+func tryAcquireReferenceNodeResourceLeaseGroup(
+	canonical string,
+	root string,
+	index int,
+) (*referenceNodeResourceLease, bool, error) {
+	if index < 0 || index >= referenceNodeResourceGroups {
+		return nil, false, errors.New("reference node resource group is invalid")
 	}
-	return nil, errors.New("reference node port leases are exhausted")
+	server := uint16(referenceNodePortBase) +
+		uint16(index)*referenceNodePortsPerGroup
+	explorer := server + 1
+	ekg := server + 2
+	prometheus := server + 3
+	paths := []string{
+		filepath.Join(
+			root,
+			fmt.Sprintf(
+				"%d-%d-%d-%d.lock",
+				server,
+				explorer,
+				ekg,
+				prometheus,
+			),
+		),
+		filepath.Join(root, fmt.Sprintf("%d-%d.lock", server, explorer)),
+		filepath.Join(root, fmt.Sprintf("%d-%d.lock", ekg, prometheus)),
+	}
+	files := make([]*os.File, 0, len(paths))
+	for _, path := range paths {
+		file, acquired, err := acquireReferenceNodeResourceLock(path)
+		if err != nil {
+			return nil, false, errors.Join(
+				err,
+				releaseReferenceNodeResourceLocks(files...),
+			)
+		}
+		if !acquired {
+			return nil, false, releaseReferenceNodeResourceLocks(files...)
+		}
+		files = append(files, file)
+	}
+	portsAvailable, err := referenceNodeResourcePortsAvailable(
+		server,
+		explorer,
+		ekg,
+		prometheus,
+	)
+	if err != nil {
+		return nil, false, errors.Join(
+			err,
+			releaseReferenceNodeResourceLocks(files...),
+		)
+	}
+	if !portsAvailable {
+		return nil, false, releaseReferenceNodeResourceLocks(files...)
+	}
+	return &referenceNodeResourceLease{
+		ArtifactDirectory: canonical,
+		ChainDBServerPort: server,
+		ExplorerPort:      explorer,
+		TracerEKGPort:     ekg,
+		TracerPromPort:    prometheus,
+		file:              files[0],
+		pairs:             [2]*os.File{files[1], files[2]},
+	}, true, nil
+}
+
+func referenceNodeResourcePortsAvailable(ports ...uint16) (bool, error) {
+	listeners := make([]net.Listener, 0, len(ports))
+	closeListeners := func() error {
+		var result error
+		for _, listener := range listeners {
+			result = errors.Join(result, listener.Close())
+		}
+		return result
+	}
+	for _, port := range ports {
+		listener, err := net.Listen(
+			"tcp4",
+			net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))),
+		)
+		if err != nil {
+			closeErr := closeListeners()
+			if errors.Is(err, unix.EADDRINUSE) {
+				return false, closeErr
+			}
+			return false, errors.Join(err, closeErr)
+		}
+		listeners = append(listeners, listener)
+	}
+	return true, closeListeners()
 }
 
 func acquireReferenceNodeResourceLock(path string) (*os.File, bool, error) {

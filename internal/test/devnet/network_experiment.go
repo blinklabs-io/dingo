@@ -103,6 +103,35 @@ type NetworkExperiment struct {
 	IOAnalysis                *experiment.IOAnalysisPlan      `json:"io_analysis,omitempty"`
 	ChainSyncPrepared         *ChainSyncPreparedPlan          `json:"chainsync_prepared,omitempty"`
 	ChainSyncReference        *ChainSyncReferencePlan         `json:"chainsync_reference,omitempty"`
+	ReferenceTracer           *ManagedReferenceTracerPlan     `json:"reference_tracer,omitempty"`
+
+	referenceTracerPortLease *ManagedReferenceTracerPortLease
+}
+
+// BindManagedReferenceTracerPortLease retains a prepared tracer reservation
+// through execution. RunNetworkExperiment owns and releases a bound lease.
+func BindManagedReferenceTracerPortLease(
+	p *NetworkExperiment,
+	lease *ManagedReferenceTracerPortLease,
+) error {
+	if p == nil {
+		return errors.New(
+			"managed reference tracer port lease lacks an experiment",
+		)
+	}
+	if p.ReferenceTracer == nil {
+		return errors.New(
+			"managed reference tracer port lease lacks a tracer declaration",
+		)
+	}
+	if p.referenceTracerPortLease != nil {
+		return errors.New("managed reference tracer port lease is already bound")
+	}
+	if err := lease.validate(p.ArtifactDirectory, *p.ReferenceTracer); err != nil {
+		return err
+	}
+	p.referenceTracerPortLease = lease
+	return nil
 }
 
 // LoadNetworkExperiment rejects unknown configuration rather than silently
@@ -167,6 +196,9 @@ func (p NetworkExperiment) Validate() error {
 	}
 	if p.ChainSyncPrepared != nil {
 		return p.validatePreparedChainSync()
+	}
+	if err := p.validateManagedReferenceTracer(); err != nil {
+		return err
 	}
 	if p.Termination != nil {
 		if err := p.Termination.Validate(); err != nil {
@@ -555,6 +587,181 @@ func (p NetworkExperiment) Validate() error {
 	return p.validateActions()
 }
 
+func (p NetworkExperiment) validateManagedReferenceTracer() error {
+	wantsForwarding := p.IOProfile != nil &&
+		p.IOProfile.ReferenceNode.TraceForwarding
+	if !wantsForwarding {
+		if p.ReferenceTracer != nil {
+			return errors.New(
+				"managed reference tracer requires resolved profile forwarding",
+			)
+		}
+		if p.Generator != nil && (p.Generator.TracerSocket != "" ||
+			declaresTracerArgument(p.Generator.Process.Arguments)) {
+			return errors.New(
+				"generator forwarding requires a managed reference tracer",
+			)
+		}
+		for _, node := range p.Nodes {
+			forwardingConfig := node.ReferenceTxConfiguration != nil &&
+				node.ReferenceTxConfiguration.TraceForwarding
+			forwardingEnvironment := false
+			for _, value := range node.Process.Environment {
+				if strings.HasPrefix(
+					value,
+					"TRACE_DISPATCHER_LOGGING_HOSTNAME=",
+				) {
+					forwardingEnvironment = true
+					break
+				}
+			}
+			if forwardingConfig || forwardingEnvironment || declaresArgument(
+				node.Process.Arguments,
+				"--tracer-socket-path-connect",
+			) {
+				return errors.New(
+					"reference node forwarding requires a managed reference tracer",
+				)
+			}
+		}
+		return nil
+	}
+	if p.ReferenceTracer == nil || p.IOProfile.Tracer == nil ||
+		p.Generator == nil {
+		return errors.New(
+			"resolved profile forwarding requires a managed reference tracer and generator-driven workload",
+		)
+	}
+	if p.IOProfile.Scenario != "fixed-loaded" {
+		return errors.New(
+			"managed reference tracer supports only generator-driven fixed-loaded profiles",
+		)
+	}
+	plan := *p.ReferenceTracer
+	if err := plan.validateDeclaration(); err != nil {
+		return err
+	}
+	resolved := *p.IOProfile.Tracer
+	if plan.Profile != p.IOProfile.Name ||
+		plan.NetworkMagic != uint64(p.NetworkMagic) ||
+		plan.Tracer.EKG != resolved.EKG ||
+		plan.Tracer.WithResources != resolved.WithResources ||
+		plan.Tracer.Timeseries != resolved.Timeseries ||
+		plan.Process.Name != "reference-tracer" {
+		return errors.New(
+			"managed reference tracer differs from the resolved profile",
+		)
+	}
+	socket := filepath.Join(plan.Process.Directory, "tracer.socket")
+	wantLogs := []string{"TxGenerator"}
+	for _, node := range p.Nodes {
+		if !node.Endpoint.IsReference {
+			continue
+		}
+		wantLogs = append(wantLogs, node.Process.Name)
+		if !containsExactArgumentPair(
+			node.Process.Arguments,
+			"--tracer-socket-path-connect",
+			socket,
+		) || !containsExactEnvironment(
+			node.Process.Environment,
+			"TRACE_DISPATCHER_LOGGING_HOSTNAME="+node.Process.Name,
+		) || node.ReferenceTxConfiguration == nil ||
+			!node.ReferenceTxConfiguration.TraceForwarding {
+			return errors.New(
+				"reference node forwarding is not bound to the managed tracer",
+			)
+		}
+	}
+	if !containsExactArgumentPair(
+		p.Generator.Process.Arguments,
+		"--cardano-tracer",
+		socket,
+	) || p.Generator.TracerSocket != socket ||
+		declaresShortOrEqualTracerArgument(p.Generator.Process.Arguments) {
+		return errors.New(
+			"reference generator forwarding is not bound to the managed tracer",
+		)
+	}
+	slices.Sort(wantLogs)
+	gotLogs := slices.Clone(plan.ExpectedLogDirectories)
+	slices.Sort(gotLogs)
+	if !slices.Equal(gotLogs, wantLogs) {
+		return errors.New(
+			"managed reference tracer log owners differ from forwarded processes",
+		)
+	}
+	return nil
+}
+
+func declaresTracerArgument(arguments []string) bool {
+	for _, argument := range arguments {
+		if argument == "--cardano-tracer" ||
+			strings.HasPrefix(argument, "-t") ||
+			strings.HasPrefix(argument, "--cardano-tracer=") {
+			return true
+		}
+	}
+	return false
+}
+
+func declaresArgument(arguments []string, name string) bool {
+	for _, argument := range arguments {
+		if argument == name || strings.HasPrefix(argument, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func declaresShortOrEqualTracerArgument(arguments []string) bool {
+	for _, argument := range arguments {
+		if strings.HasPrefix(argument, "-t") ||
+			strings.HasPrefix(argument, "--cardano-tracer=") {
+			return true
+		}
+	}
+	return false
+}
+
+func containsExactArgumentPair(
+	arguments []string,
+	name string,
+	value string,
+) bool {
+	count := 0
+	for index, argument := range arguments {
+		if argument != name {
+			if strings.HasPrefix(argument, name+"=") {
+				return false
+			}
+			continue
+		}
+		if index+1 >= len(arguments) || arguments[index+1] != value {
+			return false
+		}
+		count++
+	}
+	return count == 1
+}
+
+func containsExactEnvironment(environment []string, value string) bool {
+	count := 0
+	for _, entry := range environment {
+		if !strings.HasPrefix(
+			entry,
+			"TRACE_DISPATCHER_LOGGING_HOSTNAME=",
+		) {
+			continue
+		}
+		if entry != value {
+			return false
+		}
+		count++
+	}
+	return count == 1
+}
+
 func validateGeneratorPrelaunch(p NetworkExperiment) error {
 	if p.GeneratorPrelaunch == nil {
 		return nil
@@ -641,6 +848,35 @@ func validateIOPlutusWorkload(
 	return nil
 }
 
+func (p NetworkExperiment) referenceTracerPortLeaseForRun() (
+	*ManagedReferenceTracerPortLease,
+	error,
+) {
+	if p.ReferenceTracer == nil {
+		if p.referenceTracerPortLease != nil {
+			return nil, errors.New(
+				"managed reference tracer port lease lacks a tracer declaration",
+			)
+		}
+		return nil, nil
+	}
+	lease := p.referenceTracerPortLease
+	if lease == nil {
+		var err error
+		lease, err = acquireManagedReferenceTracerPortLeaseForPlan(
+			p.ArtifactDirectory,
+			*p.ReferenceTracer,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := lease.validate(p.ArtifactDirectory, *p.ReferenceTracer); err != nil {
+		return nil, errors.Join(err, lease.Close())
+	}
+	return lease, nil
+}
+
 // RunNetworkExperiment executes real daemons through readiness, a fixed window
 // and stable drain. Raw recordings are finalized even on partial startup or a
 // testing.TB fatal assertion. It does not compute final metric distributions.
@@ -650,6 +886,15 @@ func RunNetworkExperiment(
 	p NetworkExperiment,
 ) (resultErr error) {
 	tb.Helper()
+	tracerPorts, err := p.referenceTracerPortLeaseForRun()
+	if err != nil {
+		return err
+	}
+	if tracerPorts != nil {
+		defer func() {
+			resultErr = errors.Join(resultErr, tracerPorts.Close())
+		}()
+	}
 	if err := p.Validate(); err != nil {
 		return err
 	}
@@ -685,6 +930,8 @@ func RunNetworkExperiment(
 	var peerResult <-chan error
 	var generator *experiment.ReferenceGenerator
 	var generatorResult <-chan error
+	var referenceTracer *managedReferenceTracer
+	var cancelReferenceTracerMonitor context.CancelFunc
 	var samplerResults []<-chan error
 	var samplerStarts []<-chan time.Time
 	var prelaunchTiming *prelaunchMeasurement
@@ -775,6 +1022,39 @@ func RunNetworkExperiment(
 				resultErr = errors.Join(resultErr, node.Stop(stop))
 			}
 		}
+		if cancelReferenceTracerMonitor != nil {
+			cancelReferenceTracerMonitor()
+		}
+		if referenceTracer != nil {
+			bindings := make([]referenceTracerNodeBinding, 0, len(nodes)+1)
+			for i, node := range nodes {
+				if p.Nodes[i].Endpoint.IsReference {
+					bindings = append(bindings, referenceTracerNodeBinding{
+						Name: node.Spec.Name, Identity: node.Identity,
+						Generation: node.Spec.Generation,
+					})
+				}
+			}
+			if generator != nil {
+				bindings = append(bindings, referenceTracerNodeBinding{
+					Name: "TxGenerator", Identity: generator.Process.Identity,
+					Generation: generator.Process.Spec.Generation,
+				})
+			}
+			tracerArtifact, tracerErr := referenceTracer.finish(stop, bindings)
+			if tracerErr == nil && !tracerArtifact.Complete {
+				tracerErr = errors.New(
+					"managed reference tracer produced incomplete evidence",
+				)
+			}
+			resultErr = errors.Join(
+				resultErr,
+				managedReferenceTracerStopError(
+					referenceTracer.plan.Profile,
+					tracerErr,
+				),
+			)
+		}
 		resultErr = errors.Join(resultErr, captureEventLogs())
 		resultErr = errors.Join(resultErr, finishHostClock())
 		for _, capture := range captures {
@@ -839,6 +1119,24 @@ func RunNetworkExperiment(
 		return err
 	}
 	startSampler(collector)
+	if p.ReferenceTracer != nil {
+		ready, cancel := context.WithTimeout(
+			ctx,
+			time.Duration(p.ReadinessNS),
+		)
+		referenceTracer, err = startManagedReferenceTracer(
+			ready,
+			*p.ReferenceTracer,
+			p.ArtifactDirectory,
+			j,
+		)
+		cancel()
+		if err != nil {
+			return err
+		}
+		startSampler(referenceTracer.process)
+		cancelReferenceTracerMonitor = referenceTracer.monitor(ctx, failRun)
+	}
 	bodyArchive, err := experiment.OpenBodyArchive(p.BodyArchive)
 	if err != nil {
 		return err

@@ -52,6 +52,7 @@ type GeneratorPlan struct {
 	ExpectedUnavailable uint64                  `json:"expected_unavailable"`
 	ValueWorkload       *ValueWorkloadEvidence  `json:"value_workload,omitempty"`
 	PlutusWorkload      *PlutusWorkloadEvidence `json:"plutus_workload,omitempty"`
+	TracerSocket        string                  `json:"tracer_socket,omitempty"`
 }
 
 // GeneratorDestination binds one measured-node identity and optional pinned
@@ -265,13 +266,8 @@ func StartGenerator(
 			)
 		}
 	}
-	for _, arg := range p.Process.Arguments {
-		if arg == "--cardano-tracer" || arg == "-t" ||
-			strings.HasPrefix(arg, "--cardano-tracer=") {
-			return nil, errors.New(
-				"generator capture requires its detailed stdout source, without a forwarding dependency",
-			)
-		}
+	if err = validateGeneratorTracerArguments(p); err != nil {
+		return nil, err
 	}
 	g := &ReferenceGenerator{
 		plan: p, sessions: sessions,
@@ -311,6 +307,36 @@ func StartGenerator(
 	}
 	g.Process = proc
 	return g, nil
+}
+
+func validateGeneratorTracerArguments(p GeneratorPlan) error {
+	forwardingArguments := 0
+	for index, arg := range p.Process.Arguments {
+		if arg == "--cardano-tracer" {
+			if index+1 >= len(p.Process.Arguments) ||
+				p.Process.Arguments[index+1] != p.TracerSocket {
+				return errors.New(
+					"generator forwarding differs from its managed tracer socket",
+				)
+			}
+			forwardingArguments++
+			continue
+		}
+		if strings.HasPrefix(arg, "-t") ||
+			strings.HasPrefix(arg, "--cardano-tracer=") {
+			return errors.New(
+				"generator capture requires an explicit managed tracer socket",
+			)
+		}
+	}
+	if (p.TracerSocket == "" && forwardingArguments != 0) ||
+		(p.TracerSocket != "" &&
+			(!filepath.IsAbs(p.TracerSocket) || forwardingArguments != 1)) {
+		return errors.New(
+			"generator forwarding requires one explicit managed tracer socket",
+		)
+	}
+	return nil
 }
 
 // WaitSetup requires the exact setup-complete source event and its controller

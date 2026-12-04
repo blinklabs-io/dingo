@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -719,6 +720,203 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	}}
 
 	require.NoError(t, plan.Validate())
+}
+
+func TestManagedReferenceTracerBindsForwardedProcessOwners(t *testing.T) {
+	t.Parallel()
+	const digest = "0123456789abcdef0123456789abcdef" +
+		"0123456789abcdef0123456789abcdef"
+	root := t.TempDir()
+	tracerDirectory := filepath.Join(root, "tracer")
+	configPath := filepath.Join(root, "tracer-config.json")
+	metricsPath := filepath.Join(root, "metrics-help.json")
+	socket := filepath.Join(tracerDirectory, "tracer.socket")
+	plan := NetworkExperiment{
+		NetworkMagic: 42,
+		IOProfile: &experiment.IOProfileResolution{
+			Name: "forwarded-live-profile", Scenario: "fixed-loaded",
+			Tracer: &experiment.IOProfileTracer{},
+			ReferenceNode: experiment.IOProfileReferenceNode{
+				TraceForwarding: true,
+			},
+		},
+		Generator: &experiment.GeneratorPlan{
+			Process: experiment.ProcessSpec{Arguments: []string{
+				"json", "/inputs/generator.json", "--cardano-tracer", socket,
+			}},
+			TracerSocket: socket,
+		},
+		Nodes: []ExperimentNode{{
+			Process: experiment.ProcessSpec{
+				Name: "reference-0",
+				Arguments: []string{
+					"run", "--tracer-socket-path-connect", socket,
+				},
+				Environment: []string{
+					"TRACE_DISPATCHER_LOGGING_HOSTNAME=reference-0",
+				},
+			},
+			Endpoint: NodeEndpoint{IsReference: true},
+			ReferenceTxConfiguration: &experiment.ReferenceTxConfiguration{
+				TraceForwarding: true,
+			},
+		}},
+	}
+	plan.ReferenceTracer = &ManagedReferenceTracerPlan{
+		Profile: "forwarded-live-profile",
+		Process: experiment.ProcessSpec{
+			Name: "reference-tracer", Executable: filepath.Join(root, "cardano-tracer"),
+			SHA256: digest, Arguments: []string{"--config", configPath},
+			Directory: tracerDirectory, StateDirectory: tracerDirectory,
+			InputFiles: map[string]string{
+				configPath:  digest,
+				metricsPath: digest,
+			},
+			Generation: 1,
+		},
+		Configuration: ReferenceTracerInput{Path: configPath, SHA256: digest},
+		MetricsHelp:   ReferenceTracerInput{Path: metricsPath, SHA256: digest},
+		NetworkMagic:  42, TraceForwarding: true,
+		EKGPort: 3100, PrometheusPort: 3200,
+		ExpectedLogDirectories: []string{"reference-0", "TxGenerator"},
+	}
+	require.NoError(t, plan.validateManagedReferenceTracer())
+
+	idle := plan
+	idleProfile := *plan.IOProfile
+	idleProfile.Scenario = "idle"
+	idle.IOProfile = &idleProfile
+	require.ErrorContains(
+		t,
+		idle.validateManagedReferenceTracer(),
+		"generator-driven fixed-loaded",
+	)
+
+	missingForwardingConfig := plan
+	missingForwardingConfig.Nodes = slices.Clone(plan.Nodes)
+	missingForwardingConfig.Nodes[0].ReferenceTxConfiguration = nil
+	require.ErrorContains(
+		t,
+		missingForwardingConfig.validateManagedReferenceTracer(),
+		"reference node forwarding is not bound",
+	)
+
+	originalTracer := plan.ReferenceTracer
+	extraProcessState := *originalTracer
+	extraProcessState.Process.Environment = []string{"UNDECLARED=1"}
+	plan.ReferenceTracer = &extraProcessState
+	require.ErrorContains(
+		t,
+		plan.validateManagedReferenceTracer(),
+		"process differs",
+	)
+	plan.ReferenceTracer = originalTracer
+
+	unmanagedProfile := *plan.IOProfile
+	unmanagedProfile.ReferenceNode.TraceForwarding = false
+	unmanagedGenerator := plan
+	unmanagedGenerator.IOProfile = &unmanagedProfile
+	unmanagedGenerator.ReferenceTracer = nil
+	unmanagedGenerator.Nodes = nil
+	require.ErrorContains(
+		t,
+		unmanagedGenerator.validateManagedReferenceTracer(),
+		"generator forwarding requires a managed reference tracer",
+	)
+	for _, argument := range []string{"-t" + socket, "-t=" + socket} {
+		attached := unmanagedGenerator
+		generator := *plan.Generator
+		generator.Process.Arguments = []string{
+			"json", "/inputs/generator.json", argument,
+		}
+		generator.TracerSocket = ""
+		attached.Generator = &generator
+		require.ErrorContains(
+			t,
+			attached.validateManagedReferenceTracer(),
+			"generator forwarding requires a managed reference tracer",
+		)
+	}
+
+	unmanagedNode := plan
+	unmanagedNode.IOProfile = &unmanagedProfile
+	unmanagedNode.ReferenceTracer = nil
+	unmanagedNode.Generator = nil
+	require.ErrorContains(
+		t,
+		unmanagedNode.validateManagedReferenceTracer(),
+		"reference node forwarding requires a managed reference tracer",
+	)
+	unmanagedEqualNode := unmanagedNode
+	unmanagedEqualNode.Nodes = slices.Clone(plan.Nodes)
+	unmanagedEqualNode.Nodes[0].Process.Arguments = []string{
+		"run", "--tracer-socket-path-connect=" + socket,
+	}
+	unmanagedEqualNode.Nodes[0].Process.Environment = nil
+	unmanagedEqualNode.Nodes[0].ReferenceTxConfiguration = nil
+	require.ErrorContains(
+		t,
+		unmanagedEqualNode.validateManagedReferenceTracer(),
+		"reference node forwarding requires a managed reference tracer",
+	)
+
+	conflictingNodeSocket := plan
+	conflictingNodeSocket.Nodes = slices.Clone(plan.Nodes)
+	conflictingNodeSocket.Nodes[0].Process.Arguments = append(
+		slices.Clone(plan.Nodes[0].Process.Arguments),
+		"--tracer-socket-path-connect",
+		socket+".other",
+	)
+	require.ErrorContains(
+		t,
+		conflictingNodeSocket.validateManagedReferenceTracer(),
+		"reference node forwarding is not bound",
+	)
+
+	conflictingNodeOwner := plan
+	conflictingNodeOwner.Nodes = slices.Clone(plan.Nodes)
+	conflictingNodeOwner.Nodes[0].Process.Environment = append(
+		slices.Clone(plan.Nodes[0].Process.Environment),
+		"TRACE_DISPATCHER_LOGGING_HOSTNAME=other",
+	)
+	require.ErrorContains(
+		t,
+		conflictingNodeOwner.validateManagedReferenceTracer(),
+		"reference node forwarding is not bound",
+	)
+
+	conflictingGenerator := plan
+	generator := *plan.Generator
+	generator.Process.Arguments = append(
+		slices.Clone(plan.Generator.Process.Arguments),
+		"--cardano-tracer",
+		socket+".other",
+	)
+	conflictingGenerator.Generator = &generator
+	require.ErrorContains(
+		t,
+		conflictingGenerator.validateManagedReferenceTracer(),
+		"generator forwarding is not bound",
+	)
+	attachedGenerator := plan
+	generator = *plan.Generator
+	generator.Process.Arguments = append(
+		slices.Clone(plan.Generator.Process.Arguments),
+		"-t"+socket+".other",
+	)
+	attachedGenerator.Generator = &generator
+	require.ErrorContains(
+		t,
+		attachedGenerator.validateManagedReferenceTracer(),
+		"generator forwarding is not bound",
+	)
+
+	plan.Generator.Process.Arguments[3] += ".other"
+	require.ErrorContains(
+		t,
+		plan.validateManagedReferenceTracer(),
+		"generator forwarding is not bound",
+	)
 }
 
 func TestIOProfileSubmissionStartupBindsEligibleProcess(t *testing.T) {

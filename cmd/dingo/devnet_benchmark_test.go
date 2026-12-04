@@ -78,6 +78,8 @@ type liveDevnetBenchmark struct {
 	Reference               liveBenchmarkBinary                  `json:"reference"`
 	Generator               liveBenchmarkBinary                  `json:"generator"`
 	CLI                     liveBenchmarkBinary                  `json:"cli"`
+	Tracer                  liveBenchmarkBinary                  `json:"tracer,omitempty"`
+	TracerMetricsHelp       liveBenchmarkBinary                  `json:"tracer_metrics_help,omitempty"`
 	MeasurementNS           int64                                `json:"measurement_ns"`
 	ReadinessNS             int64                                `json:"readiness_ns"`
 	DrainNS                 int64                                `json:"drain_ns"`
@@ -587,9 +589,13 @@ func (p liveDevnetBenchmark) dingoNativeObservation(
 func prepareLiveDevnet(
 	ctx context.Context,
 	p liveDevnetBenchmark,
-) (devnet.NetworkExperiment, error) {
-	var trial devnet.NetworkExperiment
-	var err error
+) (trial devnet.NetworkExperiment, err error) {
+	var tracerPortLease *devnet.ManagedReferenceTracerPortLease
+	defer func() {
+		if err != nil && tracerPortLease != nil {
+			err = errors.Join(err, tracerPortLease.Close())
+		}
+	}()
 	p, err = p.applyIOProfile()
 	if err != nil {
 		return trial, err
@@ -706,6 +712,16 @@ func prepareLiveDevnet(
 	if nodes.countImplementation("dingo") != 0 {
 		binaries = append(binaries, p.Dingo)
 	}
+	traceForwarding := p.IOProfile != nil &&
+		p.IOProfile.ReferenceNode.TraceForwarding
+	if traceForwarding {
+		if p.IOProfile.Tracer == nil {
+			return trial, errors.New(
+				"IO profile trace forwarding lacks resolved tracer settings",
+			)
+		}
+		binaries = append(binaries, p.Tracer, p.TracerMetricsHelp)
+	}
 	for _, binary := range binaries {
 		if !filepath.IsAbs(binary.Path) || len(binary.SHA256) != 64 {
 			return trial, errors.New("incomplete live executable identity")
@@ -763,6 +779,7 @@ func prepareLiveDevnet(
 			p.Producer,
 			referenceSnapshots,
 			enableP2P,
+			traceForwarding,
 		)
 		if configErr != nil {
 			return trial, configErr
@@ -779,6 +796,36 @@ func prepareLiveDevnet(
 			)
 		}
 	}
+	if traceForwarding {
+		commonPath := filepath.Join(cardanoDir, "reference-config.json")
+		commonRaw, readErr := os.ReadFile(commonPath)
+		if readErr != nil {
+			return trial, readErr
+		}
+		for _, node := range nodes {
+			if node.Implementation != "reference" {
+				continue
+			}
+			var nodeConfig map[string]any
+			if err = json.Unmarshal(commonRaw, &nodeConfig); err != nil {
+				return trial, err
+			}
+			nodeConfig["TraceOptionNodeName"] = node.Name
+			path := filepath.Join(
+				cardanoDir,
+				node.Name+"-reference-config.json",
+			)
+			if err = writeJSON(path, nodeConfig); err != nil {
+				return trial, err
+			}
+			if _, err = cardano.NewCardanoNodeConfigFromFile(path); err != nil {
+				return trial, fmt.Errorf(
+					"validating generated reference tracer config: %w",
+					err,
+				)
+			}
+		}
+	}
 	for _, node := range nodes {
 		topology := livePeerTopology(nodes.peerPorts(node.Name)...)
 		if node.ProfileName != "" {
@@ -792,6 +839,74 @@ func prepareLiveDevnet(
 		}
 	}
 	artifact := filepath.Join(p.Directory, "run")
+	var tracerPlan *devnet.ManagedReferenceTracerPlan
+	var tracerSocket string
+	if traceForwarding {
+		tracerPortLease, err = devnet.AcquireManagedReferenceTracerPortLease(
+			artifact,
+			p.IOProfile.Tracer.Timeseries,
+		)
+		if err != nil {
+			return trial, err
+		}
+		tracerDirectory := filepath.Join(p.Directory, "reference-tracer")
+		if err = os.Mkdir(tracerDirectory, 0o700); err != nil {
+			return trial, err
+		}
+		tracerSocket = filepath.Join(tracerDirectory, "tracer.socket")
+		tracerConfig := filepath.Join(
+			p.Directory,
+			"reference-tracer-config.json",
+		)
+		if err = writeLiveTracerConfiguration(
+			tracerConfig,
+			p.TracerMetricsHelp.Path,
+			*p.IOProfile.Tracer,
+			tracerPortLease.EKGPort,
+			tracerPortLease.PrometheusPort,
+			tracerPortLease.TimeseriesPort,
+		); err != nil {
+			return trial, err
+		}
+		configDigest, hashErr := experiment.FileSHA256(tracerConfig)
+		if hashErr != nil {
+			return trial, hashErr
+		}
+		arguments := []string{"--config", tracerConfig}
+		if p.IOProfile.Tracer.WithResources {
+			arguments = append(
+				arguments,
+				"+RTS",
+				"-scardano-tracer.gcstats",
+				"-RTS",
+			)
+		}
+		tracerProcess := experiment.ProcessSpec{
+			Name: "reference-tracer", Generation: 1,
+			Executable: p.Tracer.Path, SHA256: p.Tracer.SHA256,
+			Arguments: arguments, Directory: tracerDirectory,
+			StateDirectory: tracerDirectory,
+			InputFiles: map[string]string{
+				tracerConfig:             configDigest,
+				p.TracerMetricsHelp.Path: p.TracerMetricsHelp.SHA256,
+			},
+		}
+		tracerPlan = &devnet.ManagedReferenceTracerPlan{
+			Profile: p.IOProfile.Name, Process: tracerProcess,
+			Configuration: devnet.ReferenceTracerInput{
+				Path: tracerConfig, SHA256: configDigest,
+			},
+			MetricsHelp: devnet.ReferenceTracerInput{
+				Path: p.TracerMetricsHelp.Path, SHA256: p.TracerMetricsHelp.SHA256,
+			},
+			NetworkMagic: 42, TraceForwarding: true,
+			Tracer: *p.IOProfile.Tracer, EKGPort: tracerPortLease.EKGPort,
+			PrometheusPort: tracerPortLease.PrometheusPort,
+		}
+		if p.IOProfile.Tracer.Timeseries {
+			tracerPlan.TimeseriesPort = tracerPortLease.TimeseriesPort
+		}
+	}
 	for _, node := range nodes {
 		if node.Implementation != "dingo" {
 			continue
@@ -983,6 +1098,13 @@ func prepareLiveDevnet(
 		[]string{"json", scriptPath},
 		cardanoDir,
 	)
+	if traceForwarding {
+		generator.Arguments = append(
+			generator.Arguments,
+			"--cardano-tracer",
+			tracerSocket,
+		)
+	}
 	trial = devnet.NetworkExperiment{
 		Version:                   1,
 		ID:                        "live-devnet",
@@ -1005,6 +1127,7 @@ func prepareLiveDevnet(
 		Workload:                  "reference",
 		IOProfile:                 p.IOProfile,
 		IOAnalysis:                p.IOAnalysis,
+		ReferenceTracer:           tracerPlan,
 		Generator: &experiment.GeneratorPlan{
 			Process:  generator,
 			Target:   target.Name,
@@ -1028,6 +1151,7 @@ func prepareLiveDevnet(
 			DeclaredOffers: p.TransactionCount,
 			MinimumPulls:   p.TransactionCount,
 			ValueWorkload:  &valueWorkload,
+			TracerSocket:   tracerSocket,
 		},
 	}
 	if p.PrelaunchGenerator {
@@ -1056,8 +1180,15 @@ func prepareLiveDevnet(
 			)
 		} else {
 			eventLog := filepath.Join(artifact, node.Name+".rts.eventlog")
+			referenceConfig := filepath.Join(cardanoDir, "reference-config.json")
+			if traceForwarding {
+				referenceConfig = filepath.Join(
+					cardanoDir,
+					node.Name+"-reference-config.json",
+				)
+			}
 			args := []string{
-				"run", "--config", filepath.Join(cardanoDir, "reference-config.json"),
+				"run", "--config", referenceConfig,
 				"--topology", filepath.Join(p.Directory, node.Name+"-topology.json"),
 				"--database-path", state,
 				"--socket-path", filepath.Join(artifact, node.Name+".socket"),
@@ -1071,8 +1202,25 @@ func prepareLiveDevnet(
 					"--shelley-operational-certificate", filepath.Join(cardanoDir, "pools-keys", node.Pool, "opcert.cert"),
 				)
 			}
+			if traceForwarding {
+				args = append(
+					args,
+					"--tracer-socket-path-connect",
+					tracerSocket,
+				)
+				tracerPlan.ExpectedLogDirectories = append(
+					tracerPlan.ExpectedLogDirectories,
+					node.Name,
+				)
+			}
 			nodeProcess = process(node.Name, p.Reference, args, state)
 			nodeProcess.Environment = append(nodeProcess.Environment, "GHCRTS=")
+			if traceForwarding {
+				nodeProcess.Environment = append(
+					nodeProcess.Environment,
+					"TRACE_DISPATCHER_LOGGING_HOSTNAME="+node.Name,
+				)
+			}
 		}
 		experimentNode := devnet.ExperimentNode{
 			Process:     nodeProcess,
@@ -1096,6 +1244,12 @@ func prepareLiveDevnet(
 		}
 		if node.Implementation == "reference" {
 			path := filepath.Join(cardanoDir, "reference-config.json")
+			if traceForwarding {
+				path = filepath.Join(
+					cardanoDir,
+					node.Name+"-reference-config.json",
+				)
+			}
 			raw, err := os.ReadFile(path)
 			if err != nil {
 				return trial, err
@@ -1104,8 +1258,7 @@ func prepareLiveDevnet(
 				Path: filepath.Join(artifact, node.Name+".rts.eventlog"),
 			}
 			experimentNode.ReferenceTxConfiguration = &experiment.ReferenceTxConfiguration{
-				Path: path,
-				JSON: raw,
+				Path: path, JSON: raw, TraceForwarding: traceForwarding,
 			}
 		}
 		if node.Implementation == "dingo" {
@@ -1117,6 +1270,18 @@ func prepareLiveDevnet(
 		}
 		trial.Nodes = append(trial.Nodes, experimentNode)
 	}
+	if traceForwarding {
+		tracerPlan.ExpectedLogDirectories = append(
+			tracerPlan.ExpectedLogDirectories,
+			"TxGenerator",
+		)
+		if err = devnet.BindManagedReferenceTracerPortLease(
+			&trial,
+			tracerPortLease,
+		); err != nil {
+			return trial, err
+		}
+	}
 	if err = trial.Validate(); err != nil {
 		return trial, err
 	}
@@ -1126,12 +1291,64 @@ func prepareLiveDevnet(
 	return trial, nil
 }
 
+func writeLiveTracerConfiguration(
+	path string,
+	metricsHelp string,
+	tracer experiment.IOProfileTracer,
+	ekgPort uint16,
+	prometheusPort uint16,
+	timeseriesPort uint16,
+) error {
+	if ekgPort == 0 || prometheusPort == 0 || ekgPort == prometheusPort ||
+		tracer.Timeseries != (timeseriesPort != 0) ||
+		(timeseriesPort != 0 &&
+			(timeseriesPort == ekgPort || timeseriesPort == prometheusPort)) {
+		return errors.New("invalid live tracer endpoint declaration")
+	}
+	resourceFrequency := any(nil)
+	if tracer.WithResources {
+		resourceFrequency = 1000
+	}
+	configuration := map[string]any{
+		"networkMagic": 42,
+		"network": map[string]any{
+			"tag": "AcceptAt", "contents": "tracer.socket",
+		},
+		"ekgRequestFreq": 1,
+		"hasEKG": map[string]any{
+			"epHost": "127.0.0.1", "epPort": ekgPort,
+		},
+		"hasPrometheus": map[string]any{
+			"epHost": "127.0.0.1", "epPort": prometheusPort,
+		},
+		"logging": []map[string]any{{
+			"logRoot": ".", "logMode": "FileMode", "logFormat": "ForMachine",
+		}},
+		"rotation": map[string]any{
+			"rpFrequencySecs": 15, "rpKeepFilesNum": 10,
+			"rpLogLimitBytes": 1_000_000_000, "rpMaxAgeHours": 24,
+		},
+		"metricsHelp": metricsHelp, "resourceFreq": resourceFrequency,
+	}
+	if tracer.Timeseries {
+		configuration["hasTimeseries"] = map[string]any{
+			"epHost": "127.0.0.1", "epPort": timeseriesPort,
+		}
+	}
+	raw, err := json.MarshalIndent(configuration, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(raw, '\n'), 0o600)
+}
+
 func liveNodeConfiguration(
 	configRaw []byte,
 	implementation string,
 	producer string,
 	referenceSnapshots map[string]any,
 	enableP2P bool,
+	traceForwarding bool,
 ) (map[string]any, error) {
 	var result map[string]any
 	if err := json.Unmarshal(configRaw, &result); err != nil {
@@ -1149,9 +1366,15 @@ func liveNodeConfiguration(
 	result["EnableP2P"] = enableP2P
 	result["PeerSharing"] = false
 	result["UseTraceDispatcher"] = true
+	backends := []string{"Stdout MachineFormat"}
+	if implementation == "reference" && traceForwarding {
+		backends = append(backends, "EKGBackend", "Forwarder")
+		result["TraceOptionResourceFrequency"] = 1000
+		result["TraceOptionForwarder"] = map[string]any{"queueSize": 192}
+	}
 	result["TraceOptions"] = map[string]any{
 		"": map[string]any{
-			"backends": []string{"Stdout MachineFormat"},
+			"backends": backends,
 			"detail":   "DDetailed",
 			"severity": "Info",
 		},
@@ -1193,12 +1416,95 @@ func TestLiveNodeConfigurationsBindEnableP2P(t *testing.T) {
 						"dingo",
 						nil,
 						enableP2P,
+						false,
 					)
 					require.NoError(t, configErr)
 					require.Equal(t, enableP2P, config["EnableP2P"])
 				},
 			)
 		}
+	}
+}
+
+func TestLiveReferenceNodeConfigurationBindsForwarding(t *testing.T) {
+	t.Parallel()
+	configRaw, err := cardano.EmbeddedConfigFS.ReadFile("devnet/config.json")
+	require.NoError(t, err)
+	config, err := liveNodeConfiguration(
+		configRaw,
+		"reference",
+		"reference",
+		nil,
+		true,
+		true,
+	)
+	require.NoError(t, err)
+	root := config["TraceOptions"].(map[string]any)[""].(map[string]any)
+	require.Equal(
+		t,
+		[]string{"Stdout MachineFormat", "EKGBackend", "Forwarder"},
+		root["backends"],
+	)
+	require.Equal(t, 1000, config["TraceOptionResourceFrequency"])
+	require.Equal(
+		t,
+		map[string]any{"queueSize": 192},
+		config["TraceOptionForwarder"],
+	)
+}
+
+func TestLiveTracerConfigurationBindsResolvedToggles(t *testing.T) {
+	t.Parallel()
+	for name, tracer := range map[string]experiment.IOProfileTracer{
+		"plain":      {},
+		"resources":  {WithResources: true},
+		"timeseries": {Timeseries: true},
+		"all":        {EKG: true, WithResources: true, Timeseries: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "tracer-config.json")
+			timeseriesPort := uint16(0)
+			if tracer.Timeseries {
+				timeseriesPort = 4300
+			}
+			require.NoError(t, writeLiveTracerConfiguration(
+				path,
+				"/inputs/metrics-help.json",
+				tracer,
+				4100,
+				4200,
+				timeseriesPort,
+			))
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var config map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &config))
+			_, hasTimeseries := config["hasTimeseries"]
+			require.Equal(t, tracer.Timeseries, hasTimeseries)
+			require.JSONEq(
+				t,
+				`{"epHost":"127.0.0.1","epPort":4100}`,
+				string(config["hasEKG"]),
+			)
+			require.JSONEq(
+				t,
+				`{"epHost":"127.0.0.1","epPort":4200}`,
+				string(config["hasPrometheus"]),
+			)
+			if tracer.Timeseries {
+				require.JSONEq(
+					t,
+					`{"epHost":"127.0.0.1","epPort":4300}`,
+					string(config["hasTimeseries"]),
+				)
+			}
+			if tracer.WithResources {
+				require.JSONEq(t, "1000", string(config["resourceFreq"]))
+			} else {
+				require.JSONEq(t, "null", string(config["resourceFreq"]))
+			}
+		})
 	}
 }
 
@@ -1941,11 +2247,6 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 	}
 	if err := profile.ReferenceNode.ValidateDingoComparison(); err != nil {
 		return p, err
-	}
-	if profile.ReferenceNode.TraceForwarding {
-		return p, errors.New(
-			"IO profile trace forwarding requires a managed forwarding process",
-		)
 	}
 	if profile.Plutus != nil {
 		return p, errors.New(

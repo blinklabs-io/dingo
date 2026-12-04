@@ -21,6 +21,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +54,66 @@ func generatorTrace(
 	)
 	require.NoError(t, err)
 	return raw
+}
+
+func TestGeneratorForwardingRequiresExactManagedSocket(t *testing.T) {
+	t.Parallel()
+	socket := filepath.Join(t.TempDir(), "tracer.socket")
+	plan := GeneratorPlan{
+		Process: ProcessSpec{Arguments: []string{
+			"json", "/inputs/generator.json", "--cardano-tracer", socket,
+		}},
+		TracerSocket: socket,
+	}
+	require.NoError(t, validateGeneratorTracerArguments(plan))
+
+	for name, mutate := range map[string]func(*GeneratorPlan){
+		"undeclared": func(plan *GeneratorPlan) { plan.TracerSocket = "" },
+		"different":  func(plan *GeneratorPlan) { plan.TracerSocket += ".other" },
+		"duplicate": func(plan *GeneratorPlan) {
+			plan.Process.Arguments = append(
+				plan.Process.Arguments,
+				"--cardano-tracer",
+				plan.TracerSocket,
+			)
+		},
+		"short flag": func(plan *GeneratorPlan) {
+			plan.Process.Arguments = []string{
+				"json", "/inputs/generator.json", "-t", socket,
+			}
+		},
+		"short attached": func(plan *GeneratorPlan) {
+			plan.Process.Arguments = []string{
+				"json", "/inputs/generator.json", "-t" + socket,
+			}
+		},
+		"short attached equals": func(plan *GeneratorPlan) {
+			plan.Process.Arguments = []string{
+				"json", "/inputs/generator.json", "-t=" + socket,
+			}
+		},
+		"managed plus attached short": func(plan *GeneratorPlan) {
+			plan.Process.Arguments = append(
+				plan.Process.Arguments,
+				"-t"+socket+".other",
+			)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			candidate := plan
+			candidate.Process.Arguments = slices.Clone(plan.Process.Arguments)
+			mutate(&candidate)
+			require.Error(t, validateGeneratorTracerArguments(candidate))
+		})
+	}
+
+	for _, argument := range []string{"-t" + socket, "-t=" + socket} {
+		unmanaged := GeneratorPlan{Process: ProcessSpec{Arguments: []string{
+			"json", "/inputs/generator.json", argument,
+		}}}
+		require.Error(t, validateGeneratorTracerArguments(unmanaged))
+	}
 }
 
 func generatorDebugTrace(t *testing.T, message string) []byte {

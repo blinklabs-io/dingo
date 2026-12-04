@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -30,8 +31,9 @@ import (
 // the reference admission logic and detailed verdict traces. The bytes must
 // match the command's attested input; a caller's version label is insufficient.
 type ReferenceTxConfiguration struct {
-	Path string `json:"path"`
-	JSON []byte `json:"json"`
+	Path            string `json:"path"`
+	JSON            []byte `json:"json"`
+	TraceForwarding bool   `json:"trace_forwarding,omitempty"`
 }
 
 // Validate requires explicit V1 selection and unthrottled detailed machine
@@ -63,6 +65,11 @@ func (c ReferenceTxConfiguration) Validate(process ProcessSpec) error {
 		Logic               string                                `json:"TxSubmissionLogicVersion"`
 		Dispatcher          bool                                  `json:"UseTraceDispatcher"`
 		Options             map[string]map[string]json.RawMessage `json:"TraceOptions"`
+		NodeName            string                                `json:"TraceOptionNodeName"`
+		ResourceFrequency   uint64                                `json:"TraceOptionResourceFrequency"`
+		Forwarder           struct {
+			QueueSize uint64 `json:"queueSize"`
+		} `json:"TraceOptionForwarder"`
 	}
 	if err := json.Unmarshal(c.JSON, &config); err != nil {
 		return err
@@ -76,6 +83,16 @@ func (c ReferenceTxConfiguration) Validate(process ProcessSpec) error {
 	}
 	if config.Logic != "TxSubmissionLogicV1" || !config.Dispatcher {
 		return errors.New("reference admission requires explicit V1 logic and trace dispatcher")
+	}
+	wantBackends := []string{"Stdout MachineFormat"}
+	if c.TraceForwarding {
+		wantBackends = append(wantBackends, "EKGBackend", "Forwarder")
+		if config.NodeName != process.Name ||
+			config.ResourceFrequency != 1000 || config.Forwarder.QueueSize != 192 {
+			return errors.New(
+				"reference admission forwarding configuration is incomplete",
+			)
+		}
 	}
 	for _, suffix := range []string{"Collected", "Processed", "AddedToMempool", "RejectedFromMempool", "Terminated"} {
 		namespace := "TxSubmission.TxInbound." + suffix
@@ -105,8 +122,8 @@ func (c ReferenceTxConfiguration) Validate(process ProcessSpec) error {
 				}
 			}
 		}
-		if severity != "Debug" || detail != "DDetailed" || len(backends) != 1 ||
-			backends[0] != "Stdout MachineFormat" {
+		if severity != "Debug" || detail != "DDetailed" ||
+			!slices.Equal(backends, wantBackends) {
 			return errors.New("reference admission does not retain every detailed machine boundary")
 		}
 	}
