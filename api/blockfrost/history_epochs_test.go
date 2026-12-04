@@ -949,3 +949,52 @@ func TestNodeAdapterEpochOutputRejectsNegativeSubtotal(t *testing.T) {
 		})
 	}
 }
+
+// TestNodeAdapterEpochExcludesGenesisTransactions reads Preview epoch 0:
+// db-sync keeps the genesis distribution outside every epoch, so the genesis
+// transaction Dingo stores at slot 0 under the Byron genesis hash counts
+// toward neither the epoch's transactions nor its output. Blockfrost reports
+// tx_count 2 and output 59999998493362207.
+func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	genesis := mustHex(
+		"4843cf2e582b2f9ce37600e5ab4cc678991f988f8780fed05407f9537f7712bd",
+	)
+	first := mustHex(
+		"a8fa4293645facb2a0332f4dfc442dff3fc9ca021c95ee908df5d9605e3825be",
+	)
+	second := mustHex(
+		"e3ca57e8f323265742a8f4e79ff9af884c9ff8719bd4f7788adaea4c33ba07b6",
+	)
+	for _, tx := range []*models.Transaction{
+		{
+			Hash: genesis, Slot: 0, Valid: true,
+			BlockHash: mustHex(fx.adapter.ledgerState.CardanoNodeConfig().ByronGenesisHash),
+			Outputs: []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
+		},
+		{
+			Hash: first, Slot: 60, Valid: true, Fee: 200000,
+			BlockHash: mustHex("e19690d1a8ab6cab8ba342970bac8bc530a21425e011df916b1b84235217558c"),
+			Outputs:   []models.Utxo{{TxId: first, Amount: 29999999999800000}},
+		},
+		{
+			Hash: second, Slot: 320, Valid: true, Fee: 237793,
+			BlockHash: mustHex("f4217a065ec70a058315bdbf37f2f8809e3f91deb5edd96e81b2eecb28d10426"),
+			Outputs: []models.Utxo{
+				{TxId: second, OutputIdx: 0, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 1, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 2, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 3, Amount: 29699998493562207},
+			},
+		},
+	} {
+		insertAdapterTransaction(t, fx.raw, tx)
+	}
+
+	info, err := fx.adapter.Epoch(context.Background(), 0)
+	require.NoError(t, err)
+	assert.Equal(t, 2, info.TxCount)
+	assert.Equal(t, "59999998493362207", info.Output)
+	assert.Equal(t, "437793", info.Fees)
+}
