@@ -680,15 +680,17 @@ func (s *queryServiceServer) SearchUtxos(
 		if err != nil {
 			return nil, err
 		}
-		filterByAsset = assetPattern != nil
-		if filterByAsset {
-			assetPolicy = assetPattern.GetPolicyId()
-			if len(assetPolicy) == 0 {
-				return nil, connect.NewError(
-					connect.CodeInvalidArgument,
-					errors.New("asset pattern requires non-empty policy id"),
-				)
+		switch {
+		case assetPattern == nil:
+		case len(assetPattern.GetPolicyId()) == 0:
+			// The asset index is keyed by policy, so a pattern without one
+			// is checked on each output the address fields select.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return s.utxorpc.txOutputHasAssetPattern(out, assetPattern)
 			}
+		default:
+			filterByAsset = true
+			assetPolicy = assetPattern.GetPolicyId()
 			assetName = assetPattern.GetAssetName()
 		}
 	}

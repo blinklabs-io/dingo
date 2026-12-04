@@ -1947,9 +1947,19 @@ type LedgerState struct {
 	// test can publish a new snapshot mid-lookup.
 	headerVerificationEpochLookupHook func()
 	// peerForkOpCertCheckedHook is a test seam, nil in production. It runs
-	// after a candidate's opcert counters are checked and before they are
-	// committed, so a test can publish a snapshot mid-check.
+	// after a candidate's opcert counters are checked and before the verdict
+	// is committed or returned, so a test can publish a snapshot mid-check.
 	peerForkOpCertCheckedHook func()
+	// unappliedBlockLimitOverride is a test seam, zero in production. A
+	// positive value replaces queuedChildUnappliedBlockLimit.
+	unappliedBlockLimitOverride int
+	// unappliedChainBlockReadHook is a test seam, nil in production. It runs
+	// for each chain block unappliedChainHeaders reads.
+	unappliedChainBlockReadHook func()
+	// unappliedHeaders holds the last unapplied chain stretch read for a
+	// queued child's opcert check, guarded by unappliedHeadersMutex.
+	unappliedHeadersMutex sync.Mutex
+	unappliedHeaders      unappliedHeaderWalk
 	// blockfetchContinuationPending prevents a chainsync handler from starting
 	// a competing batch in the short interval after the blockfetch subscriber
 	// schedules its next request on a worker. The worker must run outside the
@@ -16970,7 +16980,12 @@ func (l *evaluationLimiter) acquire(ctx context.Context) (func(), error) {
 }
 
 // EvaluateTx evaluates the scripts in the provided transaction and returns the calculated
-// fee, per-redeemer ExUnits, and total ExUnits.
+// fee, per-redeemer ExUnits, and total ExUnits. For a transaction decoded
+// from its wire CBOR, the fee is the minimum fee of the transaction with the
+// evaluated ExUnits written into its redeemers, so it does not depend on the
+// placeholder units the submitted transaction carries. A transaction whose
+// witness set has no stored CBOR, or whose redeemers cannot be walked, is
+// sized as submitted.
 //
 //nolint:contextcheck // Preserve the public context-free compatibility method.
 func (ls *LedgerState) EvaluateTx(
