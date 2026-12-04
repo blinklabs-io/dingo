@@ -1987,7 +1987,16 @@ func TestBlockfrostAdaptersHonorCancelledContext(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, _, err = adapter.AccountTransactions(ctx, stakeAddr, TransactionRangeParams{})
 	require.ErrorIs(t, err, context.Canceled)
-	_, _, err = adapter.AddressTransactions(ctx, stakeAddr, TransactionRangeParams{})
+	paymentAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x78}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	_, _, err = adapter.AddressTransactions(
+		ctx, paymentAddr.String(), TransactionRangeParams{},
+	)
 	require.ErrorIs(t, err, context.Canceled)
 }
 

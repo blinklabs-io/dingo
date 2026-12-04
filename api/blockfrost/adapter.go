@@ -4445,27 +4445,10 @@ func (a *NodeAdapter) AddressTransactions(
 	params TransactionRangeParams,
 ) ([]AddressTransactionInfo, int, error) {
 	// A bare payment credential lists the transactions of every address
-	// carrying it, as Blockfrost's paymentCred does, and has no network.
-	addr, isPaymentCred, err := paymentCredAddress(address)
-	if !isPaymentCred && err == nil {
-		addr, err = lcommon.NewAddress(address)
-	}
+	// carrying it, as Blockfrost's paymentCred does.
+	addr, isPaymentCred, err := a.parseQueryAddress(address)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"parse address %q: %w: %w",
-			address,
-			ErrInvalidAddress,
-			err,
-		)
-	}
-	// The match is on the exact address, so a foreign-network address would
-	// list nothing rather than being rejected as Blockfrost does.
-	if !isPaymentCred && addr.NetworkId() != uint(a.networkID()) {
-		return nil, 0, fmt.Errorf(
-			"address %q network mismatch: %w",
-			address,
-			ErrInvalidAddress,
-		)
+		return nil, 0, err
 	}
 
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(

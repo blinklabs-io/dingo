@@ -9413,9 +9413,10 @@ Count and page the transactions of a bare payment credential for the
 Blockfrost `/addresses/{addr_vkh|script}/transactions` and `/txs` routes,
 optionally within an inclusive `(slot, tx_index)` range. Unlike
 `CountTransactionsByPaymentCred` they do not bind `payment_script`: Blockfrost
-lists the same transactions for a hash whichever prefix names it. Both read
-only `idx_addr_tx_payment_position`. The page takes the distinct positions in
-index order and stops at its offset plus limit, then joins the transactions; a
+lists the same transactions for a hash whichever prefix names it. The count
+reads only `idx_addr_tx_payment_position`. The page reads that index for the
+distinct positions in index order, stops at its offset plus limit, and only
+then joins `transaction` and `applied_transaction` for those rows; a
 transaction with several rows (one per address form or input) has one
 position, so it is listed once:
 
