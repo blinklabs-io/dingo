@@ -378,6 +378,11 @@ func (a *NodeAdapter) AssetUTXOs(
 	return infos, total, nil
 }
 
+// assetSwapScanBatch is the number of candidate UTxOs whose output CBOR is
+// held at once while AssetSwapUTXOs reads prices. It sizes the scan, not the
+// result: every candidate is still examined.
+const assetSwapScanBatch = 128
+
 // AssetSwapUTXOs returns the current UTxOs holding an asset whose inline
 // datum carries a swap price, ordered by that price. Ties keep producing order
 // in both directions. The price is a property of the datum, not of any
@@ -389,6 +394,23 @@ func (a *NodeAdapter) AssetSwapUTXOs(
 	assetName []byte,
 	params TransactionRangeParams,
 ) ([]AssetUTXOInfo, int, error) {
+	return a.assetSwapUTXOs(
+		ctx, policyID, assetName, params, assetSwapScanBatch,
+	)
+}
+
+// assetSwapUTXOs scans the asset's UTxOs in producing order, batch rows at a
+// time without their native assets, and keeps only each swap's reference,
+// position and price; a batch's CBOR is dropped before the next is read. Only
+// the page cut from the sorted prices is read back in full, inside the same
+// snapshot, so every row of the page is still live.
+func (a *NodeAdapter) assetSwapUTXOs(
+	ctx context.Context,
+	policyID string,
+	assetName []byte,
+	params TransactionRangeParams,
+	batch int,
+) ([]AssetUTXOInfo, int, error) {
 	query, policy, satisfiable, err := a.assetUTXOQuery(
 		ctx, policyID, assetName, params,
 	)
@@ -399,36 +421,65 @@ func (a *NodeAdapter) AssetSwapUTXOs(
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	var candidates []models.UtxoWithOrdering
+	type swapCandidate struct {
+		ref        database.UtxoRef
+		slot       uint64
+		blockIndex uint32
+		price      *big.Rat
+	}
+	var (
+		priced []swapCandidate
+		found  bool
+	)
 	if satisfiable {
-		// No limit: the store returns every match with its output CBOR.
-		candidates, err = db.UtxosByAddressWithOrdering(ctx, &query, txn)
-		if err != nil {
-			return nil, 0, fmt.Errorf("get asset UTxOs: %w", err)
+		scan := query
+		scan.Limit = batch
+		scan.SkipAssets = true
+		for {
+			rows, err := db.UtxosByAddressWithOrdering(ctx, &scan, txn)
+			if err != nil {
+				return nil, 0, fmt.Errorf("get asset UTxOs: %w", err)
+			}
+			found = found || len(rows) > 0
+			for i := range rows {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+				price, ok := swapPrice(rows[i].Cbor)
+				if !ok {
+					continue
+				}
+				ref, err := utxoRef(rows[i].Utxo)
+				if err != nil {
+					return nil, 0, err
+				}
+				priced = append(priced, swapCandidate{
+					ref:        ref,
+					slot:       rows[i].TxSlot,
+					blockIndex: rows[i].TxBlockIndex,
+					price:      price,
+				})
+			}
+			if len(rows) < batch {
+				break
+			}
+			last := rows[len(rows)-1]
+			scan.After = &models.UtxoOrderingCursor{
+				Slot:       last.TxSlot,
+				BlockIndex: last.TxBlockIndex,
+				OutputIdx:  last.OutputIdx,
+				TxId:       last.TxId,
+			}
 		}
 	}
-	if len(candidates) == 0 {
+	if !found {
 		if err := a.requireAssetKnown(policy, assetName, txn); err != nil {
 			return nil, 0, err
 		}
 	}
-	txn.Release()
 
-	type pricedUtxo struct {
-		utxo  models.UtxoWithOrdering
-		price *big.Rat
-	}
-	priced := make([]pricedUtxo, 0, len(candidates))
-	for _, utxo := range candidates {
-		if err := ctx.Err(); err != nil {
-			return nil, 0, err
-		}
-		if price, ok := swapPrice(utxo.Cbor); ok {
-			priced = append(priced, pricedUtxo{utxo: utxo, price: price})
-		}
-	}
 	descending := params.Pagination.Order == PaginationOrderDesc
-	slices.SortStableFunc(priced, func(x, y pricedUtxo) int {
+	slices.SortStableFunc(priced, func(x, y swapCandidate) int {
 		if descending {
 			return y.price.Cmp(x.price)
 		}
@@ -437,12 +488,45 @@ func (a *NodeAdapter) AssetSwapUTXOs(
 	total := len(priced)
 	var page []models.UtxoWithOrdering
 	if offset, ok := paginationOffset(params.Pagination); ok && offset < total {
-		end := min(offset+params.Pagination.Count, total)
-		page = make([]models.UtxoWithOrdering, 0, end-offset)
-		for _, p := range priced[offset:end] {
-			page = append(page, p.utxo)
+		selected := priced[offset:min(offset+params.Pagination.Count, total)]
+		refs := make([]models.UtxoId, 0, len(selected))
+		for i := range selected {
+			refs = append(refs, models.UtxoId{
+				Hash: selected[i].ref.TxId[:],
+				Idx:  selected[i].ref.OutputIdx,
+			})
+		}
+		utxos, err := db.UtxosByRefs(ctx, refs, txn)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get swap UTxOs: %w", err)
+		}
+		byRef := make(map[database.UtxoRef]models.Utxo, len(utxos))
+		for _, utxo := range utxos {
+			ref, err := utxoRef(utxo)
+			if err != nil {
+				return nil, 0, err
+			}
+			byRef[ref] = utxo
+		}
+		page = make([]models.UtxoWithOrdering, 0, len(selected))
+		for _, c := range selected {
+			utxo, ok := byRef[c.ref]
+			if !ok {
+				return nil, 0, fmt.Errorf(
+					"swap UTxO %x#%d missing from its own snapshot",
+					c.ref.TxId, c.ref.OutputIdx,
+				)
+			}
+			page = append(page, models.UtxoWithOrdering{
+				Utxo:         utxo,
+				TxSlot:       c.slot,
+				TxBlockIndex: c.blockIndex,
+			})
 		}
 	}
+	// assetUTXOInfos reads block hashes and output CBOR on connections of its
+	// own; see AssetUTXOs.
+	txn.Release()
 	infos, err := a.assetUTXOInfos(ctx, page)
 	if err != nil {
 		return nil, 0, err

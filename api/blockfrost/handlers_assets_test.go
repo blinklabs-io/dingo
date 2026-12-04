@@ -238,13 +238,28 @@ func TestHandleSwaps(t *testing.T) {
 		swap        bool
 		status      int
 		message     string
+		want        TransactionRangeParams
 	}{
-		{name: "chain order", query: "?count=1&page=2", status: http.StatusOK},
+		{
+			name:   "chain order",
+			query:  "?count=1&page=2",
+			status: http.StatusOK,
+			want: TransactionRangeParams{Pagination: PaginationParams{
+				Count: 1, Page: 2, Order: PaginationOrderAsc,
+			}},
+		},
 		{
 			name:   "price order",
 			query:  "?order_by=price&order=desc&from=5&to=9",
 			swap:   true,
 			status: http.StatusOK,
+			want: TransactionRangeParams{
+				Pagination: PaginationParams{
+					Count: 100, Page: 1, Order: PaginationOrderDesc,
+				},
+				From: &BlockRangePosition{Block: 5},
+				To:   &BlockRangePosition{Block: 9},
+			},
 		},
 		{
 			name:    "unknown order_by",
@@ -292,6 +307,7 @@ func TestHandleSwaps(t *testing.T) {
 				return
 			}
 			require.Equal(t, tc.swap, node.lastAssetSwap)
+			require.Equal(t, tc.want, node.lastAssetRange)
 			require.Equal(t, testPolicy, node.lastAssetPolicy)
 			require.Equal(t, []byte("nutcoin"), node.lastAssetName)
 			require.Equal(t, "3", w.Header().Get("X-Pagination-Count-Total"))

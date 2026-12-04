@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -545,15 +546,17 @@ func TestNodeAdapterAssetSwapUTXOs(t *testing.T) {
 	addr, _, _ := testKeyAddress(t, 0xe4, 0)
 	held := []models.Asset{{PolicyId: policy, Name: []byte("B"), Amount: 1}}
 
-	// swapDatum mirrors the cardano-swaps datum layout: eight leading fields,
-	// then the price constructor.
+	// swapDatum builds a constructor of exactly fields fields in the
+	// cardano-swaps layout: the price is the ninth, and a two-way datum
+	// carries further fields after it.
 	swapDatum := func(fields int, price data.PlutusData) data.PlutusData {
 		items := make([]data.PlutusData, 0, fields)
-		for range min(fields, 8) {
+		for i := range fields {
+			if i == 8 {
+				items = append(items, price)
+				continue
+			}
 			items = append(items, data.NewByteString([]byte{0x01}))
-		}
-		if fields > 8 {
-			items = append(items, price)
 		}
 		return data.NewConstr(0, items...)
 	}
@@ -619,52 +622,68 @@ func TestNodeAdapterAssetSwapUTXOs(t *testing.T) {
 		}
 		return ret
 	}
-	read := func(params TransactionRangeParams) ([]string, int) {
-		t.Helper()
-		rows, total, err := adapter.AssetSwapUTXOs(
-			ctx, policyHex, []byte("B"), params,
-		)
-		require.NoError(t, err)
-		return names(rows), total
-	}
 	page := func(count, page int, order string) TransactionRangeParams {
 		return TransactionRangeParams{Pagination: PaginationParams{
 			Count: count, Page: page, Order: order,
 		}}
 	}
-
-	// Equal prices keep producing order whichever way the price runs.
-	got, total := read(page(10, 1, PaginationOrderAsc))
-	require.Equal(t, 4, total)
-	require.Equal(
-		t,
-		[]string{"tenth", "one half", "two quarters", "three halves"},
-		got,
-	)
-	got, total = read(page(10, 1, PaginationOrderDesc))
-	require.Equal(t, 4, total)
-	require.Equal(
-		t,
-		[]string{"three halves", "one half", "two quarters", "tenth"},
-		got,
-	)
-	got, total = read(page(2, 2, PaginationOrderAsc))
-	require.Equal(t, 4, total)
-	require.Equal(t, []string{"two quarters", "three halves"}, got)
-
-	ranged := page(10, 1, PaginationOrderAsc)
-	ranged.From = &BlockRangePosition{Block: 2}
-	ranged.To = &BlockRangePosition{Block: 7}
-	got, total = read(ranged)
-	require.Equal(t, 2, total)
-	require.Equal(t, []string{"one half", "two quarters"}, got)
-
-	rows, total, err := adapter.AssetSwapUTXOs(
-		ctx, policyHex, []byte("B"), page(1, 9, PaginationOrderAsc),
+	all, _, err := adapter.AssetUTXOs(
+		ctx, policyHex, []byte("B"), page(10, 1, PaginationOrderAsc),
 	)
 	require.NoError(t, err)
-	require.Equal(t, 4, total)
-	require.Empty(t, rows)
+	amounts := make(map[string][]AddressAmountInfo, len(all))
+	for _, row := range all {
+		amounts[row.TxHash] = row.Amount
+	}
+
+	// Batches smaller than the candidate set make the scan resume from its
+	// cursor; every size must give the single-batch result.
+	for _, batch := range []int{1, 3, assetSwapScanBatch} {
+		t.Run(fmt.Sprintf("batch %d", batch), func(t *testing.T) {
+			read := func(params TransactionRangeParams) ([]string, int) {
+				t.Helper()
+				rows, total, err := adapter.assetSwapUTXOs(
+					ctx, policyHex, []byte("B"), params, batch,
+				)
+				require.NoError(t, err)
+				for _, row := range rows {
+					require.Len(t, row.Amount, 2)
+					require.Equal(t, amounts[row.TxHash], row.Amount)
+				}
+				return names(rows), total
+			}
+
+			// Equal prices keep producing order whichever way the price runs.
+			got, total := read(page(10, 1, PaginationOrderAsc))
+			require.Equal(t, 4, total)
+			require.Equal(
+				t,
+				[]string{"tenth", "one half", "two quarters", "three halves"},
+				got,
+			)
+			got, total = read(page(10, 1, PaginationOrderDesc))
+			require.Equal(t, 4, total)
+			require.Equal(
+				t,
+				[]string{"three halves", "one half", "two quarters", "tenth"},
+				got,
+			)
+			got, total = read(page(2, 2, PaginationOrderAsc))
+			require.Equal(t, 4, total)
+			require.Equal(t, []string{"two quarters", "three halves"}, got)
+
+			ranged := page(10, 1, PaginationOrderAsc)
+			ranged.From = &BlockRangePosition{Block: 2}
+			ranged.To = &BlockRangePosition{Block: 7}
+			got, total = read(ranged)
+			require.Equal(t, 2, total)
+			require.Equal(t, []string{"one half", "two quarters"}, got)
+
+			got, total = read(page(1, 9, PaginationOrderAsc))
+			require.Equal(t, 4, total)
+			require.Empty(t, got)
+		})
+	}
 
 	_, _, err = adapter.AssetSwapUTXOs(
 		ctx, policyHex, []byte("other"), page(10, 1, PaginationOrderAsc),
