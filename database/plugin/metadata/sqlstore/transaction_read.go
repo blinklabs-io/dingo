@@ -784,60 +784,59 @@ func (s *Store) GetAddressesByCredential(
 	if err != nil {
 		return nil, err
 	}
-	// The innermost grouping reads only idx_addr_tx_stake_position. The
-	// second keeps the lowest tx_index at each credential's first slot, and
-	// the third folds the key and script rows a payment hash may have in one
+	// A payment credential is a hash and its kind: Blockfrost lists a hash
+	// paid both as a key and as a script as two addresses. The innermost
+	// grouping finds each credential's first slot, the second keeps the
+	// lowest tx_index there, and the third its first row in that
 	// transaction. Only then does each credential probe its first
-	// transaction's outputs through utxo's (tx_id, output_idx) index: for the
-	// output index that orders credentials first paid by one transaction, and
-	// for the credential kind of that earliest output.
+	// transaction's outputs through utxo's (tx_id, output_idx) index, for
+	// the output index that orders credentials first paid by one
+	// transaction.
 	direction := orderDirectionFromString(order)
 	query := `
 SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
-       COALESCE(q.output_script, q.address_script)
+       CASE WHEN q.payment_script THEN 1 ELSE 0 END
 FROM (
-  SELECT p.id, p.payment_key, p.transaction_id, p.slot, p.tx_index,
-         p.address_script,
+  SELECT p.id, p.payment_key, p.payment_script, p.transaction_id, p.slot,
+         p.tx_index,
          (SELECT MIN(u.output_idx) FROM utxo u
           WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
             AND u.staking_key = ? AND u.payment_key = p.payment_key
-         ) AS first_output,
-         (SELECT CASE WHEN u.payment_script THEN 1 ELSE 0 END FROM utxo u
-          WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
-            AND u.staking_key = ? AND u.payment_key = p.payment_key
-          ORDER BY u.output_idx LIMIT 1
-         ) AS output_script
+            AND u.payment_script = p.payment_script
+         ) AS first_output
   FROM (
-    SELECT f.payment_key, f.slot, f.tx_index, MIN(a.id) AS id,
-           MIN(a.transaction_id) AS transaction_id,
-           MAX(CASE WHEN a.payment_script THEN 1 ELSE 0 END)
-             AS address_script
+    SELECT f.payment_key, f.payment_script, f.slot, f.tx_index,
+           MIN(a.id) AS id, MIN(a.transaction_id) AS transaction_id
     FROM (
-      SELECT g.payment_key, g.slot, MIN(b.tx_index) AS tx_index
+      SELECT g.payment_key, g.payment_script, g.slot,
+             MIN(b.tx_index) AS tx_index
       FROM (
-        SELECT payment_key, MIN(slot) AS slot
+        SELECT payment_key, payment_script, MIN(slot) AS slot
         FROM address_transaction
         WHERE credential_tag = ? AND staking_key = ?
           AND LENGTH(payment_key) > 0
-        GROUP BY payment_key
+        GROUP BY payment_key, payment_script
       ) g
       JOIN address_transaction b
         ON b.credential_tag = ? AND b.staking_key = ?
        AND b.slot = g.slot AND b.payment_key = g.payment_key
-      GROUP BY g.payment_key, g.slot
+       AND b.payment_script = g.payment_script
+      GROUP BY g.payment_key, g.payment_script, g.slot
     ) f
     JOIN address_transaction a
       ON a.credential_tag = ? AND a.staking_key = ?
      AND a.slot = f.slot AND a.tx_index = f.tx_index
      AND a.payment_key = f.payment_key
-    GROUP BY f.payment_key, f.slot, f.tx_index
+     AND a.payment_script = f.payment_script
+    GROUP BY f.payment_key, f.payment_script, f.slot, f.tx_index
   ) p
 ) q
 ORDER BY q.slot ` + direction + `, q.tx_index ` + direction +
 		`, COALESCE(q.first_output, 0) ` + direction +
-		`, q.payment_key ` + direction
-	args := make([]any, 0, 12)
-	for range 5 {
+		`, q.payment_key ` + direction +
+		`, CASE WHEN q.payment_script THEN 1 ELSE 0 END ` + direction
+	args := make([]any, 0, 10)
+	for range 4 {
 		args = append(args, credentialTag, stakingKey)
 	}
 	query, args = addLimitOffset(query, args, limit, offset)
@@ -884,10 +883,12 @@ func (s *Store) CountAddressesByCredential(
 	}
 	var count int64
 	err = db.QueryRowContext(ctx, `
-SELECT COUNT(DISTINCT payment_key)
-FROM address_transaction
-WHERE credential_tag = ? AND staking_key = ?
-  AND LENGTH(payment_key) > 0`,
+SELECT COUNT(*) FROM (
+  SELECT DISTINCT payment_key, payment_script
+  FROM address_transaction
+  WHERE credential_tag = ? AND staking_key = ?
+    AND LENGTH(payment_key) > 0
+) d`,
 		credentialTag,
 		stakingKey,
 	).Scan(&count)

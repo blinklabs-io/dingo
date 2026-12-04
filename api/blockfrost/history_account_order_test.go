@@ -183,10 +183,11 @@ func TestNodeAdapterAccountAddressesScriptCredentials(t *testing.T) {
 	}}, rows)
 }
 
-// TestNodeAdapterAccountAddressesEarliestOutputKind renders a payment hash
-// that one transaction pays both as a key and as a script by the kind of the
-// earlier output, whichever address_transaction row is read first.
-func TestNodeAdapterAccountAddressesEarliestOutputKind(t *testing.T) {
+// TestNodeAdapterAccountAddressesSeparateKeyAndScript lists a payment hash
+// that one transaction pays both as a key and as a script as two addresses,
+// as Blockfrost's DISTINCT ON (payment_cred, address_has_script) does, in
+// output order.
+func TestNodeAdapterAccountAddressesSeparateKeyAndScript(t *testing.T) {
 	t.Parallel()
 	fx := newEpochFixture(t)
 	staking := mustHex("3cf104c3f49a0337f2396862fd9374cbf1e2d3704c7c41dffb7c6f69")
@@ -201,10 +202,11 @@ func TestNodeAdapterAccountAddressesEarliestOutputKind(t *testing.T) {
 		PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
 	)
 	require.NoError(t, err)
-	assert.Equal(t, 1, total)
-	assert.Equal(t, []AccountAssociatedAddressInfo{{
-		Address: "addr_test1zpv68zsj9af8sxg0du6zxzmnwm4ch6atlyhcwfqdyfc7qy3u7yzv8ay6qvmlywtgvt7exaxt783dxuzv03qal7muda5srdg8p9",
-	}}, rows)
+	assert.Equal(t, 2, total)
+	assert.Equal(t, []AccountAssociatedAddressInfo{
+		{Address: "addr_test1zpv68zsj9af8sxg0du6zxzmnwm4ch6atlyhcwfqdyfc7qy3u7yzv8ay6qvmlywtgvt7exaxt783dxuzv03qal7muda5srdg8p9"},
+		{Address: "addr_test1qpv68zsj9af8sxg0du6zxzmnwm4ch6atlyhcwfqdyfc7qy3u7yzv8ay6qvmlywtgvt7exaxt783dxuzv03qal7muda5svz3ul3"},
+	}, rows)
 }
 
 // TestNodeAdapterAccountAddressAssetsFirstHeldOrder lists the native assets

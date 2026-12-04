@@ -9407,58 +9407,57 @@ transaction. One statement orders and pages in SQL:
 
 ```sql
 SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
-       COALESCE(q.output_script, q.address_script)
+       CASE WHEN q.payment_script THEN 1 ELSE 0 END
 FROM (
   SELECT p.*,
          (SELECT MIN(u.output_idx) FROM utxo u
           WHERE u.tx_id = p.transaction_id AND u.credential_tag = $1
             AND u.staking_key = $2 AND u.payment_key = p.payment_key
-         ) AS first_output,
-         (SELECT CASE WHEN u.payment_script THEN 1 ELSE 0 END FROM utxo u
-          WHERE u.tx_id = p.transaction_id AND u.credential_tag = $1
-            AND u.staking_key = $2 AND u.payment_key = p.payment_key
-          ORDER BY u.output_idx LIMIT 1
-         ) AS output_script
+            AND u.payment_script = p.payment_script
+         ) AS first_output
   FROM (
-    SELECT f.payment_key, f.slot, f.tx_index, MIN(a.id) AS id,
-           MIN(a.transaction_id) AS transaction_id,
-           MAX(CASE WHEN a.payment_script THEN 1 ELSE 0 END)
-             AS address_script
+    SELECT f.payment_key, f.payment_script, f.slot, f.tx_index,
+           MIN(a.id) AS id, MIN(a.transaction_id) AS transaction_id
     FROM (
-      SELECT g.payment_key, g.slot, MIN(b.tx_index) AS tx_index
+      SELECT g.payment_key, g.payment_script, g.slot,
+             MIN(b.tx_index) AS tx_index
       FROM (
-        SELECT payment_key, MIN(slot) AS slot
+        SELECT payment_key, payment_script, MIN(slot) AS slot
         FROM address_transaction
         WHERE credential_tag = $1 AND staking_key = $2
           AND length(payment_key) > 0
-        GROUP BY payment_key
+        GROUP BY payment_key, payment_script
       ) g
       JOIN address_transaction b
         ON b.credential_tag = $1 AND b.staking_key = $2
        AND b.slot = g.slot AND b.payment_key = g.payment_key
-      GROUP BY g.payment_key, g.slot
+       AND b.payment_script = g.payment_script
+      GROUP BY g.payment_key, g.payment_script, g.slot
     ) f
     JOIN address_transaction a
       ON a.credential_tag = $1 AND a.staking_key = $2
      AND a.slot = f.slot AND a.tx_index = f.tx_index
      AND a.payment_key = f.payment_key
-    GROUP BY f.payment_key, f.slot, f.tx_index
+     AND a.payment_script = f.payment_script
+    GROUP BY f.payment_key, f.payment_script, f.slot, f.tx_index
   ) p
 ) q
-ORDER BY q.slot, q.tx_index, COALESCE(q.first_output, 0), q.payment_key
+ORDER BY q.slot, q.tx_index, COALESCE(q.first_output, 0), q.payment_key,
+         q.payment_script
 LIMIT 100;
 ```
 
-The innermost grouping reads only `idx_addr_tx_stake_position`; the next keeps
-the lowest `tx_index` at each credential's first slot, and the outer grouping
-folds the key and script rows one payment hash may have in that transaction.
-Each credential then probes its first transaction's outputs through the
-`(tx_id, output_idx)` index: the lowest output index orders credentials first
-paid by one transaction, and the kind of that earliest output is the returned
-`payment_script`, which the adapter uses to render a script payment credential
-as a script address (the `address_transaction` rows decide only when no output
-row is found). `desc` reverses every ordering column. A payment hash used both
-as a key and as a script under one stake credential is listed once.
+A payment credential is a hash and its kind, as in Blockfrost's
+`DISTINCT ON (payment_cred, address_has_script)`: a hash paid both as a key
+and as a script under one stake credential is listed as two addresses, and
+`CountAddressesByCredential` counts distinct `(payment_key, payment_script)`
+pairs. The innermost grouping finds each credential's first slot, the next
+keeps the lowest `tx_index` there, and the outer grouping its first row in
+that transaction. Each credential then probes its first transaction's outputs
+through the `(tx_id, output_idx)` index for the lowest output index of its
+kind, which orders credentials first paid by one transaction. The returned
+`payment_script` lets the adapter render a script payment credential as a
+script address. `desc` reverses every ordering column.
 
 ### `GetAccountAssetBalances` and `GetAccountAddressTotals`
 
