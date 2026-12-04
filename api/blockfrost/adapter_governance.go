@@ -155,13 +155,6 @@ func (a *NodeAdapter) decodedProposalAction(
 	return action, nil
 }
 
-func optionalActionID(id *lcommon.GovActionId) any {
-	if id == nil {
-		return nil
-	}
-	return id.String()
-}
-
 // governanceDescription renders a governance action as the tagged JSON
 // object the Blockfrost description field carries.
 func (a *NodeAdapter) governanceDescription(
@@ -181,77 +174,78 @@ func (a *NodeAdapter) governanceDescription(
 				"unsupported parameter change action %T", action,
 			)
 		}
-		params, err := proposalParameters(update)
-		if err != nil {
-			return nil, err
-		}
 		tagged.Tag = "ParameterChange"
 		tagged.Contents = []any{
-			optionalActionID(previous), params, optionalHex(policy),
+			ledgerActionID(previous),
+			ledgerParameterUpdate(update),
+			optionalHex(policy),
 		}
 	case *lcommon.HardForkInitiationGovAction:
 		tagged.Tag = "HardForkInitiation"
 		tagged.Contents = []any{
-			optionalActionID(act.ActionId),
+			ledgerActionID(act.ActionId),
 			map[string]uint{
 				"major": act.ProtocolVersion.Major,
 				"minor": act.ProtocolVersion.Minor,
 			},
 		}
 	case *lcommon.TreasuryWithdrawalGovAction:
-		withdrawals := treasuryWithdrawals(act)
-		amounts := make(map[string]uint64, len(withdrawals))
-		for _, w := range withdrawals {
-			amount, err := strconv.ParseUint(w.Amount, 10, 64)
-			if err != nil {
-				return nil, err
+		accounts := make([]*lcommon.Address, 0, len(act.Withdrawals))
+		for account := range act.Withdrawals {
+			if account != nil {
+				accounts = append(accounts, account)
 			}
-			amounts[w.StakeAddress] = amount
+		}
+		slices.SortFunc(accounts, compareRewardAccounts)
+		withdrawals := make([]any, 0, len(accounts))
+		for _, account := range accounts {
+			withdrawals = append(withdrawals, []any{
+				ledgerRewardAccount(account), act.Withdrawals[account],
+			})
 		}
 		tagged.Tag = "TreasuryWithdrawals"
-		tagged.Contents = []any{amounts, optionalHex(act.PolicyHash)}
+		tagged.Contents = []any{withdrawals, optionalHex(act.PolicyHash)}
 	case *lcommon.NoConfidenceGovAction:
 		tagged.Tag = "NoConfidence"
-		tagged.Contents = []any{optionalActionID(act.ActionId)}
+		// The ledger names the previous action here, and writes null when
+		// there is none rather than leaving contents out.
+		tagged.Contents = json.RawMessage("null")
+		if act.ActionId != nil {
+			tagged.Contents = ledgerActionID(act.ActionId)
+		}
 	case *lcommon.UpdateCommitteeGovAction:
-		removed := make([]string, 0, len(act.Credentials))
+		removed := make([]map[string]string, 0, len(act.Credentials))
 		for _, credential := range act.Credentials {
-			removed = append(removed, committeeColdID(
-				credential.Credential[:],
+			removed = append(removed, ledgerCredential(
 				credential.CredType == uint(lcommon.CredentialTypeScriptHash),
+				credential.Credential[:],
 			))
 		}
-		slices.Sort(removed)
 		added := make(map[string]uint64, len(act.CredEpochs))
 		for credential, epoch := range act.CredEpochs {
 			if credential == nil {
 				continue
 			}
-			added[committeeColdID(
-				credential.Credential[:],
+			added[ledgerCredentialKey(
 				credential.CredType == uint(lcommon.CredentialTypeScriptHash),
+				credential.Credential[:],
 			)] = epoch
-		}
-		quorum := map[string]int64{}
-		if act.Quorum.Rat != nil {
-			quorum["numerator"] = act.Quorum.Num().Int64()
-			quorum["denominator"] = act.Quorum.Denom().Int64()
 		}
 		tagged.Tag = "UpdateCommittee"
 		tagged.Contents = []any{
-			optionalActionID(act.ActionId), removed, added, quorum,
+			ledgerActionID(act.ActionId),
+			removed,
+			added,
+			ledgerRational(act.Quorum.Rat),
 		}
 	case *lcommon.NewConstitutionGovAction:
 		tagged.Tag = "NewConstitution"
 		tagged.Contents = []any{
-			optionalActionID(act.ActionId),
-			map[string]any{
-				"anchor": map[string]string{
-					"url":  act.Constitution.Anchor.Url,
-					"hash": hex.EncodeToString(act.Constitution.Anchor.DataHash[:]),
-				},
-				"script": optionalHex(act.Constitution.ScriptHash),
-			},
+			ledgerActionID(act.ActionId),
+			ledgerConstitution(
+				act.Constitution.Anchor,
+				act.Constitution.ScriptHash,
+			),
 		}
 	case *lcommon.InfoGovAction:
 		tagged.Tag = "InfoAction"
@@ -316,28 +310,30 @@ func optionalHex(b []byte) any {
 func treasuryWithdrawals(
 	action *lcommon.TreasuryWithdrawalGovAction,
 ) []GovernanceWithdrawalInfo {
-	ret := make([]GovernanceWithdrawalInfo, 0, len(action.Withdrawals))
+	type withdrawal struct {
+		address *lcommon.Address
+		amount  uint64
+	}
+	rows := make([]withdrawal, 0, len(action.Withdrawals))
 	for address, amount := range action.Withdrawals {
 		if address == nil {
 			continue
 		}
+		rows = append(rows, withdrawal{address: address, amount: amount})
+	}
+	// A CBOR map's wire order is lost on decode. db-sync stores withdrawals
+	// in the ledger's map order, which Blockfrost lists: by network, then
+	// script credentials before key credentials, then credential hash.
+	slices.SortFunc(rows, func(x, y withdrawal) int {
+		return compareRewardAccounts(x.address, y.address)
+	})
+	ret := make([]GovernanceWithdrawalInfo, 0, len(rows))
+	for _, row := range rows {
 		ret = append(ret, GovernanceWithdrawalInfo{
-			StakeAddress: address.String(),
-			Amount:       strconv.FormatUint(amount, 10),
+			StakeAddress: row.address.String(),
+			Amount:       strconv.FormatUint(row.amount, 10),
 		})
 	}
-	// The wire order of a CBOR map is not preserved on decode, so order by
-	// address for a stable listing.
-	slices.SortFunc(ret, func(x, y GovernanceWithdrawalInfo) int {
-		switch {
-		case x.StakeAddress < y.StakeAddress:
-			return -1
-		case x.StakeAddress > y.StakeAddress:
-			return 1
-		default:
-			return 0
-		}
-	})
 	return ret
 }
 

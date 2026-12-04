@@ -199,7 +199,7 @@ func TestConnect_DumpHistory_ReportsTimestamps(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 3)
 	for i, got := range out.Msg.GetBlock() {
-		want := blocks[i+1]
+		want := blocks[i]
 		requireNativeBlockEnvelope(t, want, got.GetNativeBytes())
 		require.Equal(
 			t,

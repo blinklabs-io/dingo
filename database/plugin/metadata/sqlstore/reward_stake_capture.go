@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -842,6 +843,23 @@ func (s *Store) openRewardStakeInputSpansFor(
 	return ret, nil
 }
 
+// openSpanReadSQL selects the open spans of the credentials predicate names.
+// The open sentinel is a literal, not a bind: SQLite matches a partial index
+// to a query only when the query states the index's WHERE term verbatim.
+// idx_reward_stake_input_span_open holds just the open spans, so the read
+// visits no closed span however much history a credential has. Without the
+// hint the planner can pick idx_reward_stake_input_span_last_first on the
+// sentinel and scan every open span instead of seeking the credentials.
+func (s *Store) openSpanReadSQL(predicate string) string {
+	table := "reward_stake_input_span"
+	if s.dialect.Name() == "sqlite" {
+		table += " INDEXED BY idx_reward_stake_input_span_open"
+	}
+	return "SELECT id, pool_key_hash, credential_tag, staking_key, stake," +
+		" owner, registered FROM " + table + " WHERE " + predicate +
+		" AND last_epoch = " + strconv.FormatInt(rewardStakeInputOpenEpoch, 10)
+}
+
 func (s *Store) readOpenSpanChunk(
 	ctx context.Context,
 	db queryer,
@@ -851,12 +869,8 @@ func (s *Store) readOpenSpanChunk(
 	predicate, args := credentialRefsPredicate(
 		"credential_tag", "staking_key", refs,
 	)
-	// The open span is picked out below: naming last_epoch here lets a
-	// planner scan every open span instead of seeking the credentials.
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-		"SELECT id, pool_key_hash, credential_tag, staking_key, stake,"+
-			" owner, registered, last_epoch FROM reward_stake_input_span"+
-			" WHERE "+predicate,
+		s.openSpanReadSQL(predicate),
 	), args...)
 	if err != nil {
 		return fmt.Errorf("read open reward stake input spans: %w", err)
@@ -864,16 +878,13 @@ func (s *Store) readOpenSpanChunk(
 	defer rows.Close()
 	for rows.Next() {
 		var span rewardStakeInputSpan
-		var tag, lastEpoch int64
+		var tag int64
 		var key []byte
 		if err := rows.Scan(
 			&span.id, &span.poolKeyHash, &tag, &key, &span.stake,
-			&span.owner, &span.registered, &lastEpoch,
+			&span.owner, &span.registered,
 		); err != nil {
 			return err
-		}
-		if lastEpoch != int64(rewardStakeInputOpenEpoch) {
-			continue
 		}
 		into[models.NewStakeCredentialRef(uint8(tag), key).MapKey()] = span //nolint:gosec // stored as a tag
 	}

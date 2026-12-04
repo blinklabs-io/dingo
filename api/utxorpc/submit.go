@@ -32,12 +32,14 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
+	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 )
 
 // submitServiceServer implements the SubmitService API
@@ -354,6 +356,12 @@ func (s *submitServiceServer) EvalTx(
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
+	// A redeemer failure does not hide the redeemers that did evaluate.
+	type redeemerError = *eras.RedeemerEvaluationError
+	redeemerFailure, isRedeemerFailure := errors.AsType[redeemerError](err)
+	if isRedeemerFailure {
+		redeemerExUnits = redeemerFailure.Evaluated
+	}
 	// Populate response
 	redeemerData := redeemerDataByKey(tx)
 	// cardano-node lists redeemers in (purpose, index) order; ranging over
@@ -401,7 +409,16 @@ func (s *submitServiceServer) EvalTx(
 		tmpRedeemers = append(tmpRedeemers, r)
 	}
 	var txEval *cardano.TxEval
-	if err != nil {
+	if isRedeemerFailure {
+		evalErrors, evalErr := s.redeemerEvalErrors(redeemerFailure)
+		if evalErr != nil {
+			return nil, evalErr
+		}
+		txEval = &cardano.TxEval{
+			Errors:    evalErrors,
+			Redeemers: tmpRedeemers,
+		}
+	} else if err != nil {
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
 				{
@@ -441,6 +458,31 @@ func (s *submitServiceServer) EvalTx(
 		},
 	}
 	return connect.NewResponse(resp), nil
+}
+
+// redeemerEvalErrors lists one EvalError per failed redeemer. The v1alpha
+// EvalError has only a message, which names the redeemer; a v1beta service
+// also sets the error's purpose and index. A guarding redeemer has no v1beta
+// purpose, so its error carries neither and is identified by message alone.
+func (s *submitServiceServer) redeemerEvalErrors(
+	failure *eras.RedeemerEvaluationError,
+) ([]*cardano.EvalError, error) {
+	ret := make([]*cardano.EvalError, 0, len(failure.Failures))
+	for _, f := range failure.Failures {
+		evalErr := &cardano.EvalError{Msg: f.Error()}
+		if s.version == wireV1Beta {
+			if purpose, err := betaRedeemerPurpose(f.Key.Tag); err == nil {
+				if err := addUnknown(evalErr, &betacardano.EvalReport{
+					Purpose: purpose,
+					Index:   f.Key.Index,
+				}); err != nil {
+					return nil, fmt.Errorf("v1beta eval error fields: %w", err)
+				}
+			}
+		}
+		ret = append(ret, evalErr)
+	}
+	return ret, nil
 }
 
 // ReadMempool returns a bounded prefix of the mempool snapshot. The request
@@ -890,8 +932,9 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 	return predMatch
 }
 
-// txOutputHasAssetPattern reports whether the output holds an asset under the
-// pattern's policy. An omitted asset name matches any name under the policy.
+// txOutputHasAssetPattern reports whether the output holds an asset matching
+// the pattern. An omitted policy id or asset name matches any value, as
+// assetPatternFieldMatches describes.
 func (u *Utxorpc) txOutputHasAssetPattern(
 	out gledger.TransactionOutput,
 	ap *cardano.AssetPattern,
@@ -904,17 +947,24 @@ func (u *Utxorpc) txOutputHasAssetPattern(
 		return false
 	}
 	for _, policyID := range assets.Policies() {
-		if !bytes.Equal(policyID.Bytes(), ap.GetPolicyId()) {
+		if !assetPatternFieldMatches(ap.GetPolicyId(), policyID.Bytes()) {
 			continue
 		}
 		for _, asset := range assets.Assets(policyID) {
-			if len(ap.GetAssetName()) == 0 ||
-				bytes.Equal(asset, ap.GetAssetName()) {
+			if assetPatternFieldMatches(ap.GetAssetName(), asset) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// assetPatternFieldMatches compares one AssetPattern field with an asset's
+// value. Both fields are optional proto3 bytes, which decode as empty when
+// unset, so an empty field matches any value: a name-only pattern matches the
+// name under every policy, and an empty pattern any native asset.
+func assetPatternFieldMatches(want, got []byte) bool {
+	return len(want) == 0 || bytes.Equal(want, got)
 }
 
 func (u *Utxorpc) lookupSpentOutput(
@@ -1009,7 +1059,8 @@ func (u *Utxorpc) txPatternMatchHasAddress(
 }
 
 // txPatternMatchMint matches minting and burning from the signed mint field.
-// An omitted asset name matches any nonzero quantity under the policy.
+// An omitted policy id or asset name matches any value; the quantity must be
+// nonzero.
 func txPatternMatchMint(
 	tx gledger.Transaction,
 	pattern *cardano.AssetPattern,
@@ -1022,12 +1073,11 @@ func txPatternMatchMint(
 		return predNoMatch
 	}
 	for _, policy := range mint.Policies() {
-		if !bytes.Equal(policy.Bytes(), pattern.GetPolicyId()) {
+		if !assetPatternFieldMatches(pattern.GetPolicyId(), policy.Bytes()) {
 			continue
 		}
 		for _, name := range mint.Assets(policy) {
-			if len(pattern.GetAssetName()) > 0 &&
-				!bytes.Equal(name, pattern.GetAssetName()) {
+			if !assetPatternFieldMatches(pattern.GetAssetName(), name) {
 				continue
 			}
 			quantity := mint.Asset(policy, name)

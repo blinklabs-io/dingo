@@ -1133,19 +1133,26 @@ func EvaluateTxDijkstra(
 			redeemers[result.Key] = result.ExUnits
 		}
 	}
-	fee, err := dijkstraEvaluationFee(tx, ls, tmpPparams, total)
+	fee, err := dijkstraEvaluationFee(
+		tx,
+		evaluatedDijkstraTxSizeForFee(dijkstraTx, results),
+		ls,
+		tmpPparams,
+		total,
+	)
 	if err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
 	return fee, total, redeemers, nil
 }
 
-// dijkstraEvaluationFee is the Dijkstra minimum fee for tx with exUnits as
-// its execution units. As in the Dijkstra minimum-fee rule, the reference
-// scripts of the top-level transaction and of every sub-transaction are
-// charged, at the protocol's tiered stride and multiplier.
+// dijkstraEvaluationFee is the Dijkstra minimum fee for tx, sized as txSize,
+// with exUnits as its execution units. As in the Dijkstra minimum-fee rule,
+// the reference scripts of the top-level transaction and of every
+// sub-transaction are charged, at the protocol's tiered stride and multiplier.
 func dijkstraEvaluationFee(
 	tx lcommon.Transaction,
+	txSize uint64,
 	ls lcommon.LedgerState,
 	pp *gdijkstra.DijkstraProtocolParameters,
 	exUnits lcommon.ExUnits,
@@ -1163,7 +1170,7 @@ func dijkstraEvaluationFee(
 	}
 	stride, multiplier := dijkstraRefScriptTiers(pp)
 	return saturatedAddUint64(
-		evaluationMinFee(tx, &pp.ConwayProtocolParameters, exUnits),
+		evaluationMinFee(txSize, &pp.ConwayProtocolParameters, exUnits),
 		calculateTieredRefScriptFee(
 			refScriptSize,
 			refScriptCostPerByteRat(&pp.ConwayProtocolParameters),

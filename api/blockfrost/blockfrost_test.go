@@ -55,11 +55,11 @@ func TestCompatBlockResponse(t *testing.T) {
 
 	ours := BlockResponse{
 		Time:          1700000000,
-		Height:        67890,
+		Height:        new(uint64(67890)),
 		Hash:          "abc123",
-		Slot:          12345,
-		Epoch:         100,
-		EpochSlot:     345,
+		Slot:          new(uint64(12345)),
+		Epoch:         new(uint64(100)),
+		EpochSlot:     new(uint64(345)),
 		SlotLeader:    "pool1xyz",
 		Size:          1024,
 		TxCount:       5,
@@ -68,7 +68,7 @@ func TestCompatBlockResponse(t *testing.T) {
 		BlockVRF:      &blockVRF,
 		OPCert:        &opCert,
 		OPCertCounter: &opCertCounter,
-		PreviousBlock: "prev123",
+		PreviousBlock: new("prev123"),
 		NextBlock:     &nextBlock,
 		Confirmations: 10,
 	}
@@ -150,11 +150,11 @@ func TestCompatEpochResponse(t *testing.T) {
 func TestCompatAssetResponse(t *testing.T) {
 	t.Parallel()
 
+	assetName := "746f6b656e"
 	ours := AssetResponse{
 		Asset:             "00112233445566778899aabbccddeeff00112233445566778899aabb746f6b656e",
 		PolicyID:          "00112233445566778899aabbccddeeff00112233445566778899aabb",
-		AssetName:         "746f6b656e",
-		AssetNameASCII:    "token",
+		AssetName:         &assetName,
 		Fingerprint:       "asset1test",
 		Quantity:          "42",
 		InitialMintTxHash: "",
@@ -170,7 +170,7 @@ func TestCompatAssetResponse(t *testing.T) {
 
 	assert.Equal(t, ours.Asset, theirs.Asset)
 	assert.Equal(t, ours.PolicyID, theirs.PolicyId)
-	assert.Equal(t, ours.AssetName, theirs.AssetName)
+	assert.Equal(t, *ours.AssetName, theirs.AssetName)
 	assert.Equal(t, ours.Fingerprint, theirs.Fingerprint)
 	assert.Equal(t, ours.Quantity, theirs.Quantity)
 	assert.Equal(t, ours.InitialMintTxHash, theirs.InitialMintTxHash)

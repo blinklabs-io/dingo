@@ -1213,10 +1213,10 @@ func TestConnect_DumpHistory(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 3)
-	// start_token is exclusive in the server implementation, so the first page
-	// begins at the block after the token.
+	// The page starts at the block start_token names, and next_token names
+	// the first block of the following page.
 	for i, b := range out.Msg.GetBlock() {
-		requireNativeBlockEnvelope(t, blocks[i+1], b.GetNativeBytes())
+		requireNativeBlockEnvelope(t, blocks[i], b.GetNativeBytes())
 	}
 	require.NotNil(
 		t,
@@ -1236,7 +1236,7 @@ func TestConnect_DumpHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, out2.Msg.GetBlock())
 	requireNativeBlockEnvelope(
-		t, blocks[4], out2.Msg.GetBlock()[0].GetNativeBytes(),
+		t, blocks[3], out2.Msg.GetBlock()[0].GetNativeBytes(),
 	)
 }
 
@@ -1307,7 +1307,7 @@ func TestConnect_DumpHistory_ByteBudgetReturnsContinuationToken(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, out.Msg.GetBlock(), 1)
 	requireNativeBlockEnvelope(
-		t, blocks[1], out.Msg.GetBlock()[0].GetNativeBytes(),
+		t, blocks[0], out.Msg.GetBlock()[0].GetNativeBytes(),
 	)
 	require.Equal(t, blocks[1].Hash, out.Msg.GetNextToken().GetHash())
 }
