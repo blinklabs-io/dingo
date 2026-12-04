@@ -2882,32 +2882,30 @@ disaster-recovery truncate — or, for Ouroboros Genesis chain selection, an
 ordinary rollback deeper than the Praos security parameter, since Genesis has no
 k-bound — can land on a slot whose own row was already pruned by that routine
 retention. For a non-Byron target with an empty lookup, `TruncateAfterSlot` now
-consults `hasBlockNonceCheckpointAtOrBeforeSlot`: if a checkpoint row
-(`is_checkpoint`, retained forever regardless of the 3-epoch window) survives at
-or before the target's slot, the truncate proceeds with a nil nonce instead of
+consults `hasBlockNonceCheckpointAtOrBeforeSlot`: if a valid checkpoint row
+(`is_checkpoint` with a 32-byte nonce, retained forever regardless of the
+3-epoch window) survives at or before the target's slot, the truncate proceeds with a nil nonce instead of
 being rejected, deferring reconstruction to the ledger layer — this package
 deliberately has no era/VRF knowledge to fold a nonce itself.
-`ledger.LedgerState.healTruncateGapBlockNonces`
-(`ledger/heal_truncate_gap_nonce.go`) performs that reconstruction: it runs at
-every `LedgerState` startup (after `healMithrilGapBlockNonces`, mirroring its
-fold-forward technique and sharing its per-block VRF fold, `foldBlockEtaV`) and
-again after `ledger.LedgerState.rollback` in-process, folding the evolving nonce
-forward from the nearest surviving checkpoint through the still-present block
-CBOR up to the tip — `lifecycle.DeleteBlocksAfter` only removes blocks strictly
-*after* its target, so that history is guaranteed present even though the
-computed `block_nonce` cache for it was pruned.
-`hasBlockNonceCheckpointAtOrBeforeSlot` is deliberately coarse — it verifies a
-checkpoint row exists, not that it sits on the primary chain, since `database`
-has no chain-topology knowledge to check that itself — so
-`healTruncateGapBlockNonces` performs the authoritative check with full
-primary-chain awareness and hard-fails startup (rather than silently leaving the
-tip nonce empty) if the checkpoint the database layer found turns out to belong
-to a since-abandoned fork, or if no checkpoint exists at or before the target at
-all. The latter should be unreachable for a normal chain (every epoch writes
-one, and `healMithrilGapBlockNonces` guarantees one at the Mithril trust
-boundary), so in practice it is a fallback for a chain whose `block_nonce`
-history itself is missing, corrupted, or fork-only. Byron-era targets are exempt
-from the whole check since PBFT blocks have no Praos nonce at all.
+The ledger uses `reconstructTruncateGapBlockNonces` to fold the evolving nonce
+from the nearest surviving checkpoint through the retained block CBOR up to the
+target. It shares the per-block VRF fold (`foldBlockEtaV`) with the Mithril repair.
+Startup runs this reconstruction after the Mithril repair. In-process rollback
+runs it after the rollback transaction commits and before publishing the
+restored tip and its nonce together. `lifecycle.DeleteBlocksAfter` only removes
+blocks strictly after its target, so the block bodies remain available to the
+fold.
+`hasBlockNonceCheckpointAtOrBeforeSlot` checks only that a checkpoint row with
+a 32-byte nonce exists; rows with any other nonce length are ignored, here and
+by the ledger. With a chain attached, the ledger takes the newest such
+checkpoint that is on the primary chain, skipping checkpoints of abandoned
+forks. A missing canonical checkpoint fails startup or triggers a fatal
+rollback error before the restored tip is published. Without an attached chain
+(offline tooling) there is no membership check: reconstruction folds from the
+newest valid checkpoint at or before the target, so it is only as safe as the
+database's own checkpoint rows. Every epoch writes a checkpoint, and the Mithril
+repair guarantees one at the trust boundary. Byron-era targets are exempt
+because PBFT blocks have no Praos nonce.
 
 `lifecycle.Truncate` additionally removes blob-store blocks above the target via
 `lifecycle.DeleteBlocksAfter`, which batches deletes across many blob
