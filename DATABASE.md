@@ -1341,7 +1341,10 @@ Use the Go APIs when code runs inside Dingo:
 - `database.UtxosByAddressBoundedPage` uses ascending keyset batches to cap
   candidate rows and retained output CBOR while preserving a resumption cursor.
   It skips native-asset hydration because callers decode the original output
-  CBOR, and it checks cancellation between SQL, blob, and decode steps.
+  CBOR, and it checks cancellation between SQL, blob, and decode steps. A
+  query's `OutputFilter` is applied to each decoded candidate after the address
+  check; the cursor advances over the candidates it rejects, as over coarse
+  address siblings.
   `UtxosByAddressPage` shares the same scan without a byte cap for internal
   callers that impose their own output bound. `database.ScanUtxosByAddress` runs
   the same bounded pages to exhaustion inside one read transaction, calling a
@@ -9817,7 +9820,12 @@ applying both would filter to rows after the cursor and then additionally skip
 both controls instead of the one either alone describes. `SkipAssets` omits a
 row's native assets from the result, for a candidate scan whose rows are
 discarded or only used to confirm a match and never returned to a caller reading
-`Utxo.Assets`.
+`Utxo.Assets`. `OutputFilter` is a Go predicate over the decoded output that SQL
+cannot express: only the page scans (`Database.UtxosByAddressPage`,
+`UtxosByAddressBoundedPage` and `ScanUtxosByAddress`, and the live set's
+`LedgerState.UtxosByAddressBoundedPage`) apply it, and
+`GetUtxosByAddressWithOrdering` and `CountUtxosByAddressWithOrdering` reject a
+query that sets it with `ErrOutputFilterRequiresPage`.
 
 `CountUtxosByAddressWithOrdering` returns a plain `COUNT(*)` over the coarse
 predicate and is rejected for exact-address patterns, since the coarse

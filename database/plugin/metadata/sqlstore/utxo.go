@@ -2239,6 +2239,12 @@ func (s *Store) GetUtxosByAddressWithOrdering(
 			models.ErrNilUtxoWithOrderingQuery,
 		)
 	}
+	if query.OutputFilter != nil {
+		return nil, fmt.Errorf(
+			"GetUtxosByAddressWithOrdering: %w",
+			models.ErrOutputFilterRequiresPage,
+		)
+	}
 	if query.After != nil && query.Offset > 0 {
 		return nil, fmt.Errorf(
 			"GetUtxosByAddressWithOrdering: %w",
@@ -2532,6 +2538,12 @@ func (s *Store) CountUtxosByAddressWithOrdering(
 		return 0, fmt.Errorf(
 			"CountUtxosByAddressWithOrdering: %w",
 			models.ErrNilUtxoWithOrderingQuery,
+		)
+	}
+	if query.OutputFilter != nil {
+		return 0, fmt.Errorf(
+			"CountUtxosByAddressWithOrdering: %w",
+			models.ErrOutputFilterRequiresPage,
 		)
 	}
 	if models.RequiresExactAddressFilter(query.AddressPatterns) {
