@@ -15,12 +15,14 @@
 package utxorpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -32,6 +34,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	watch "github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
@@ -585,4 +588,114 @@ func TestWatchTxFilter_ResolvesSameBlockParent(t *testing.T) {
 	shouldSend := filter([]gledger.Transaction{parent, child})
 	require.False(t, shouldSend(parent))
 	require.True(t, shouldSend(child))
+}
+
+// rolledBackRangeLedger serves a rollback undo walk over blocks the ledger
+// has already rolled back: the blocks still resolve by hash, but no output
+// they produced resolves through the ledger.
+type rolledBackRangeLedger struct {
+	spentInputLedgerStub
+	byHash map[string]models.Block
+	txs    map[string][]gledger.Transaction
+}
+
+func (l *rolledBackRangeLedger) SecurityParam() int { return 10 }
+
+func (l *rolledBackRangeLedger) SlotToTime(uint64) (time.Time, error) {
+	return time.Unix(1, 0), nil
+}
+
+func (l *rolledBackRangeLedger) BlockByHashIncludingRolledBack(
+	_ context.Context,
+	hash []byte,
+) (models.Block, error) {
+	blk, ok := l.byHash[string(hash)]
+	if !ok {
+		return models.Block{}, models.ErrBlockNotFound
+	}
+	return blk, nil
+}
+
+func (l *rolledBackRangeLedger) BlockTransactions(
+	_ context.Context,
+	block models.Block,
+) ([]gledger.Transaction, error) {
+	return l.txs[string(block.Hash)], nil
+}
+
+// Undoing two blocks, where a transaction in the newer one spends an output
+// of a transaction in the older one, must undo the spender: it matched a
+// consumes predicate on apply, and the rolled-back ledger no longer holds
+// the parent output.
+func TestWatchTxRollbackUndo_ResolvesParentInEarlierUndoneBlock(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	parentOut := &txPatternTestOutput{addr: addrA}
+	parentHash := lcommon.Blake2b256{0x71}
+	parent := &txPatternTestTx{
+		hash: parentHash,
+		outs: []lcommon.TransactionOutput{parentOut},
+		produced: []lcommon.Utxo{{
+			Id:     &txPatternTestInput{id: parentHash, idx: 0},
+			Output: parentOut,
+		}},
+	}
+	childIn := &txPatternTestInput{id: parentHash, idx: 0}
+	child := &txPatternTestTx{
+		hash:     lcommon.Blake2b256{0x72},
+		inputs:   []lcommon.TransactionInput{childIn},
+		consumed: []lcommon.TransactionInput{childIn},
+	}
+	rollbackPoint := models.Block{Slot: 10, Hash: bytes.Repeat([]byte{0x10}, 32)}
+	blockA := models.Block{
+		Slot: 20, Number: 2, Hash: bytes.Repeat([]byte{0x20}, 32),
+		PrevHash: rollbackPoint.Hash,
+	}
+	blockB := models.Block{
+		Slot: 30, Number: 3, Hash: bytes.Repeat([]byte{0x30}, 32),
+		PrevHash: blockA.Hash,
+	}
+	ls := &rolledBackRangeLedger{
+		byHash: map[string]models.Block{
+			string(rollbackPoint.Hash): rollbackPoint,
+			string(blockA.Hash):        blockA,
+			string(blockB.Hash):        blockB,
+		},
+		txs: map[string][]gledger.Transaction{
+			string(blockA.Hash): {parent},
+			string(blockB.Hash): {child},
+		},
+	}
+	u := txPatternTestUtxorpc(t)
+	u.config.LedgerState = ls
+	s := &watchServiceServer{utxorpc: u}
+	pattern := &cardano.TxPattern{
+		Consumes: &cardano.TxOutputPattern{
+			Address: &cardano.AddressPattern{
+				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			},
+		},
+	}
+
+	msgs, err := s.watchTxFetchRollbackUndoFromBlocks(
+		t.Context(),
+		blockB.Hash,
+		ocommon.NewPoint(rollbackPoint.Slot, rollbackPoint.Hash),
+		txPredicateFromWatch(matchWatch(pattern)),
+	)
+
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	undo := msgs[0].GetUndo()
+	require.NotNil(t, undo)
+	// The stub transactions carry no hash on the wire; the child is the only
+	// transaction of block B.
+	require.Equal(
+		t,
+		blockB.Hash,
+		undo.GetBlock().GetCardano().GetHeader().GetHash(),
+	)
 }

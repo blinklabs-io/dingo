@@ -926,16 +926,18 @@ func assetPatternFieldMatches(want, got []byte) bool {
 }
 
 // txInputSource resolves the output each transaction input spends, whatever
-// its spent state. It looks in the transactions of the block being evaluated,
+// its spent state. It looks in the transactions of the blocks added to it,
 // then the mempool, then the ledger: a parent produced earlier in the same
-// block, or one only the mempool holds, is not in the ledger yet, and an
-// input of a replayed transaction is usually spent already.
+// block, or one only the mempool holds, is not in the ledger yet, an input of
+// a replayed transaction is usually spent already, and a parent in a
+// rolled-back block is no longer in the ledger.
 type txInputSource struct {
-	u     *Utxorpc
-	ctx   context.Context
-	block []gledger.Transaction
-	// blockOutputs indexes the outputs block produces on first use. A source
-	// with a block is used by one goroutine only.
+	u   *Utxorpc
+	ctx context.Context
+	// pending holds the added blocks whose outputs blockOutputs has not
+	// indexed yet; they are indexed on the next lookup. A source with blocks
+	// is used by one goroutine only.
+	pending      [][]gledger.Transaction
 	blockOutputs map[spentOutputRef]gledger.TransactionOutput
 }
 
@@ -945,7 +947,17 @@ func (u *Utxorpc) newTxInputSource(
 	ctx context.Context,
 	block []gledger.Transaction,
 ) *txInputSource {
-	return &txInputSource{u: u, ctx: ctx, block: block}
+	s := &txInputSource{u: u, ctx: ctx}
+	s.addBlock(block)
+	return s
+}
+
+// addBlock makes the outputs of block's transactions resolvable alongside
+// those of the blocks added before it.
+func (s *txInputSource) addBlock(block []gledger.Transaction) {
+	if len(block) > 0 {
+		s.pending = append(s.pending, block)
+	}
 }
 
 func (s *txInputSource) lookup(
@@ -978,12 +990,13 @@ func (s *txInputSource) lookup(
 func (s *txInputSource) blockOutput(
 	ref spentOutputRef,
 ) (gledger.TransactionOutput, bool) {
-	if len(s.block) == 0 {
-		return nil, false
-	}
-	if s.blockOutputs == nil {
-		s.blockOutputs = make(map[spentOutputRef]gledger.TransactionOutput)
-		for _, tx := range s.block {
+	for _, block := range s.pending {
+		if s.blockOutputs == nil {
+			s.blockOutputs = make(
+				map[spentOutputRef]gledger.TransactionOutput,
+			)
+		}
+		for _, tx := range block {
 			for _, utxo := range tx.Produced() {
 				if utxo.Id == nil || utxo.Output == nil {
 					continue
@@ -996,6 +1009,8 @@ func (s *txInputSource) blockOutput(
 			}
 		}
 	}
+	clear(s.pending)
+	s.pending = s.pending[:0]
 	out, ok := s.blockOutputs[ref]
 	return out, ok
 }
