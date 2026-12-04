@@ -93,6 +93,13 @@
 // match: the pattern still matches through another input or output, and is
 // unevaluable only when nothing else matches it.
 //
+// has_address reads every output a transaction touches: its outputs and
+// collateral return, and the outputs its regular, reference and collateral
+// inputs resolve to. moves_asset and consumes read only what the transaction
+// spends, and moves_asset also what it creates: the regular inputs and outputs
+// of a valid transaction, the collateral inputs and collateral return of a
+// phase-2 invalid one. An asset held only by a reference input is not moved.
+//
 // # Authentication
 //
 // This server does not authenticate clients. Authentication, rate
