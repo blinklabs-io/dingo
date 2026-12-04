@@ -669,7 +669,7 @@ Configuration-field precedence and certificate loading are specified in
 - [Genesis synchronization](GENESIS_SYNC.md): synchronization policy and
   operator configuration.
 - [Koios parity](internal/koiosparity/README.md): epoch alignment and the
-  validation coverage matrix.
+  fields compared with Koios.
 - [Node parity](internal/nodeparity/README.md): running the live comparison
   tests against a reference node or Koios.
 - [MCP design](docs/mcp/architecture.md): the MCP adapter's internal structure.

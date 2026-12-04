@@ -446,8 +446,7 @@ func OpenCache(
 	// serializes the cache's own reads behind any in-flight write — the
 	// cache is a process-local comparison scratch file, not a
 	// high-throughput read service, so that tradeoff is preferred over a
-	// second unbounded connection. It has no effect on dingo_db.go's
-	// separate *sql.DB against Dingo's own node database.
+	// second unbounded connection.
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -1634,27 +1633,6 @@ func (c *Cache) GetFetchedEpochRange(
 	return min, max, err
 }
 
-// GetAllFetchedEpochs returns all fetched epoch numbers for a network in order.
-func (c *Cache) GetAllFetchedEpochs(network string) ([]uint64, error) {
-	rows, err := c.db.Query(
-		"SELECT epoch FROM koios_epoch_info WHERE network = ? ORDER BY epoch ASC",
-		network,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var epochs []uint64
-	for rows.Next() {
-		var e uint64
-		if err := rows.Scan(&e); err != nil {
-			return nil, err
-		}
-		epochs = append(epochs, e)
-	}
-	return epochs, rows.Err()
-}
-
 // GetEpochsNeedingCheck returns epochs that have Koios reference data but
 // either have no check result yet, OR whose Koios data was refreshed
 // (fetched_at updated) after the last check, OR — when accountsEnabled is
@@ -1668,14 +1646,8 @@ func (c *Cache) GetAllFetchedEpochs(network string) ([]uint64, error) {
 //
 // The accountsEnabled parameter exists because koios_account_coverage
 // freshness is only ever a meaningful recheck trigger when the caller
-// actually runs the per-account comparison phase (CheckConfig.AccountsEnabled/
-// ObserverConfig.AccountsEnabled) — passing false reproduces the exact
-// pre-account-parity query (pool/aggregate staleness only), so a caller that
-// never enables accounts sees no behavior change and never has an epoch queued
-// for recheck purely because its account coverage happens to be absent (which
-// is simply expected in that mode, not a discrepancy worth flagging). See
-// README.md's "Per-account exact parity" section
-// for the full epoch-selection design this is part of.
+// runs the per-account comparison phase. A caller that disables accounts
+// queues rechecks based on aggregate and pool freshness alone.
 func (c *Cache) GetEpochsNeedingCheck(
 	network string,
 	accountsEnabled bool,
@@ -2217,27 +2189,6 @@ func (c *Cache) GetMismatches(
 			return nil, err
 		}
 		ret = append(ret, m)
-	}
-	return ret, rows.Err()
-}
-
-// GetStatusSummary returns all check epoch statuses for a network in epoch order.
-func (c *Cache) GetStatusSummary(network string) ([]CheckEpochStatus, error) {
-	rows, err := c.db.Query(
-		`SELECT network, epoch, last_checked_at, status, mismatch_count, dingo_pool_count, koios_pool_count, only_dingo_pools, only_koios_pools, aggregate_status, aggregate_mismatch_count, account_status, account_mismatch_count, significant_mismatch_count, aggregate_significant_mismatch_count, account_significant_mismatch_count FROM check_epoch_status WHERE network = ? ORDER BY epoch ASC`,
-		network,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ret []CheckEpochStatus
-	for rows.Next() {
-		var s CheckEpochStatus
-		if err := rows.Scan(&s.Network, &s.Epoch, &s.LastCheckedAt, &s.Status, &s.MismatchCount, &s.DingoPoolCount, &s.KoiosPoolCount, &s.OnlyDingoPools, &s.OnlyKoiosPools, &s.AggregateStatus, &s.AggregateMismatchCount, &s.AccountStatus, &s.AccountMismatchCount, &s.SignificantMismatchCount, &s.AggregateSignificantMismatchCount, &s.AccountSignificantMismatchCount); err != nil {
-			return nil, err
-		}
-		ret = append(ret, s)
 	}
 	return ret, rows.Err()
 }

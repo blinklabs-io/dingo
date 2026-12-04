@@ -103,14 +103,8 @@ type ObserverConfig struct {
 	// AccountsEnabled runs the per-account exact-parity fetch+check
 	// phase (FetchAccountRewardsForEpoch / CompareAccountEpoch) alongside
 	// the existing epoch-aggregate/pool phases, for every epoch this
-	// observer processes. Unlike the opt-in-only library default
-	// (see FetchConfig.AccountsEnabled/CheckConfig.AccountsEnabled), the
-	// in-process observer is the operationally-real, continuously-driven
-	// path the observer exists to make possible, so this defaults to true at
-	// the dingo.KoiosParityConfig/DefaultKoiosParityConfig level (not here --
-	// ObserverConfig itself has no zero-value magic, matching Strict's own
-	// pattern) -- set false explicitly to keep the observer pool-level-only,
-	// e.g. to bound Koios request volume on a resource-constrained deployment.
+	// observer processes. The node's default Koios parity configuration
+	// enables this phase.
 	AccountsEnabled bool
 	// GraceHours is forwarded to CheckEpoch/CompareEpochAggregates: the
 	// window after an epoch closes during which a missing Dingo-side row is
@@ -1547,7 +1541,7 @@ func (o *Observer) poolHistoryRefetchDue(epoch uint64) (bool, error) {
 //
 // The pool universe (poolIDs/firstActiveEpochs) is resolved at most once
 // across this call's whole retry loop and reused via FetchEpochWithPools:
-// using the simpler FetchEpochWithClient here would re-run both full
+// using an uncached fetch call here would re-run both full
 // /pool_list and /pool_updates scans on every one of cfg.FetchRetryAttempts
 // attempts, needlessly burning rate-limit/quota budget on a Koios backend
 // blip that has nothing to do with the pool universe at all. The resolution

@@ -40,29 +40,9 @@ const accountFetchConcurrency = 5
 // happened instead of inferring it from a fixed sleep margin.
 var afterChunkCancelForTest func()
 
-// ResolveKoiosAccountUniverse returns the bech32 stake address of every
-// account Koios has ever seen — the Koios side of the per-account address
-// universe. Hoist this once per Fetch run (or once per Observer fetch cycle)
-// and reuse it across every epoch via FetchAccountRewardsForEpoch's
-// addressUniverse parameter, exactly the way resolvePoolUniverse's
-// poolIDs/firstActiveEpochs are hoisted once and reused across epochs for pool
-// history.
-func ResolveKoiosAccountUniverse(
-	ctx context.Context,
-	koios *KoiosClient,
-) ([]string, error) {
-	addrs, err := koios.GetAllAccountAddresses(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("get all koios account addresses: %w", err)
-	}
-	return addrs, nil
-}
-
-// ResolveKoiosAccountUniverseCached is ResolveKoiosAccountUniverse backed by
-// the cache, for a caller that resolves the universe once per epoch rather
-// than once per run. The crawl is 304 sequential /account_list requests for
-// Preview's 303k accounts, and paying it per epoch is why the in-process
-// observer could not keep pace with a syncing node.
+// ResolveKoiosAccountUniverseCached reuses a completed account crawl when it
+// covers the epoch being checked. This lets the observer avoid the sequential
+// /account_list crawl on every epoch while a node syncs.
 //
 // notBefore is the point the cached crawl has to be no older than — the end of
 // the epoch being checked. An account that earned a reward in a closed epoch
@@ -276,7 +256,7 @@ func accountUniverseFresh(fetchedAt, notBefore time.Time) bool {
 }
 
 // BuildAccountAddressUniverse returns the union of koiosAddrs (Koios's full
-// historical account list — see ResolveKoiosAccountUniverse) and Dingo's own
+// historical account list — see ResolveKoiosAccountUniverseCached) and Dingo's own
 // committed reward-account addresses at stakeEpoch (the koiosStakeEpoch(K-1)
 // derivation checkEpoch already uses for reward_account_output — see
 // koiosStakeEpoch's doc comment and README.md's Epoch alignment
@@ -373,7 +353,7 @@ func BuildAccountAddressUniverse(
 // README.md's "Per-account exact parity" section.
 // A process restart mid-fetch simply redoes the whole epoch's account fetch
 // from scratch on the next attempt — safe (idempotent, same final state) even
-// if not maximally efficient, exactly like FetchEpochWithClient's identical
+// if not maximally efficient, exactly like the pool-history worker's identical
 // note about the pool-history fetch.
 //
 // On a permanent Koios error (quota/auth) mid-fetch, remaining chunks are
@@ -455,7 +435,7 @@ func FetchAccountRewardsForEpoch(
 // --account-chunk-max-bytes tuning change only re-fetches the affected
 // chunks, never silently reuses stale progress from a different plan.
 //
-// forceRefresh (threaded from FetchConfig.ForceRefresh) bypasses that same
+// forceRefresh (threaded from forceRefresh option) bypasses that same
 // content-addressed resume logic entirely: an unchanged address universe
 // produces the exact same chunk hashes as a prior run, so without this an
 // operator re-running with --force-refresh to repair suspected stale/corrupt
@@ -828,7 +808,7 @@ outer:
 
 // FetchEpochAccountsWithAddrs fetches and caches Koios account-reward
 // reference data for exactly one epoch, given an already-resolved Koios
-// account-address list (koiosAddrs — see ResolveKoiosAccountUniverse) and
+// account-address list (koiosAddrs — see ResolveKoiosAccountUniverseCached) and
 // the Dingo RewardParitySource (nil is valid; see
 // BuildAccountAddressUniverse) to union in Dingo's own known addresses.
 // Callers that fetch many epochs in one run (Fetch, Observer) should resolve
@@ -853,7 +833,7 @@ outer:
 // fetchAccountRewardsForEpoch's dual-bounded chunking; 0 for either means
 // "use the package default" (koiosAccountChunkSize/koiosAccountChunkMaxBytesDefault).
 //
-// forceRefresh (threaded from FetchConfig.ForceRefresh; always false for the
+// forceRefresh (threaded from forceRefresh option; always false for the
 // Observer, which has no force-refresh concept) forces
 // fetchAccountRewardsForEpoch to re-dispatch every chunk in the current plan
 // regardless of existing checkpoint state, so an operator-requested

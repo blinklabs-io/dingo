@@ -342,10 +342,9 @@ func TestGetPoolKeyHashesRetiredByEpoch(t *testing.T) {
 // by transaction within the block, and cert_index by certificate within the
 // transaction.
 //
-// GetActivePoolKeyHashesAtSlot has ranked synthetic rows first since it was
-// written; this query, GetPoolKeyHashesRetiredByEpoch and DingoDB's copy now
-// agree with it, so the active pool set, the POOLREAP refund and both Koios
-// parity routes cannot resolve the same pool's latest retirement differently.
+// This query, GetActivePoolKeyHashesAtSlot, and GetPoolKeyHashesRetiredByEpoch
+// rank synthetic rows first so the active pool set, POOLREAP refunds, and
+// Koios parity resolve the same latest retirement.
 //
 // poolSyntheticAtBoundry pins the other half: a reconcile row still cannot
 // drive a refund it should not, because RetirePools stamps the catch-up tip as

@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -455,7 +455,7 @@ func TestCompareEpochProtocolParamsFetchError(t *testing.T) {
 	require.Equal(t, StatusError, DetermineStatus(got))
 }
 
-// TestDingoDBGetProtocolParamsResolvesEffectiveRow is the first trap in the
+// TestDatabaseSourceGetProtocolParamsResolvesEffectiveRow is the first trap in the
 // protocol-parameter comparison: `pparams` holds one row per parameter
 // *change*, not one per epoch — preview has ~12 rows spanning epochs 0-415.
 // Asking for epoch 200 must resolve the latest row at or before it (the
@@ -466,110 +466,6 @@ func TestCompareEpochProtocolParamsFetchError(t *testing.T) {
 // rows, which differ in max_block_ex_steps (40000000000 -> 20000000000). That
 // makes the assertion a real comparison of a value that genuinely changed,
 // not a match on a static genesis default.
-//
-// Discriminates: an exact-epoch lookup returns nil here; a lookup ordered the
-// wrong way returns 40000000000.
-func TestDingoDBGetProtocolParamsResolvesEffectiveRow(t *testing.T) {
-	t.Parallel()
-
-	dingo, gdb := openTestDingoDB(t)
-	defer dingo.Close() //nolint:errcheck
-
-	seedEpochEra(t, gdb, 200, 5)
-	seedPParams(t, gdb, 1, 1_900_800, 22, 5,
-		loadPParamsFixture(t, "pparams_preview_epoch22_babbage.hex"))
-	seedPParams(t, gdb, 2, 9_244_800, 107, 5,
-		loadPParamsFixture(t, "pparams_preview_epoch107_babbage.hex"))
-
-	got, err := dingo.GetProtocolParams(context.Background(), 200)
-	require.NoError(t, err)
-	require.NotNil(
-		t,
-		got,
-		"epoch 200 has no pparams row of its own; the effective row must still resolve",
-	)
-	require.Equal(t, uint64(107), got.SourceEpoch)
-	require.Equal(t, "Babbage", got.EraName)
-	require.Equal(t, "20000000000", got.MaxBlockExSteps)
-	require.Equal(t, "62000000", got.MaxBlockExMem)
-	require.Equal(t, "16384", got.MaxTxSize)
-	require.Equal(t, "577/10000", got.PriceMem)
-	require.Equal(t, "721/10000000", got.PriceStep)
-	require.Equal(t, "3/10", got.A0)
-
-	// The epoch-22 row is still the effective one for an epoch before the
-	// change, which is what makes the resolution above a real selection.
-	seedEpochEra(t, gdb, 50, 5)
-	got, err = dingo.GetProtocolParams(context.Background(), 50)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Equal(t, uint64(22), got.SourceEpoch)
-	require.Equal(t, "40000000000", got.MaxBlockExSteps)
-}
-
-// TestDingoDBGetProtocolParamsUsesTheEpochsOwnEra pins the second trap in the
-// same table: at an era boundary Dingo writes BOTH an old-era row and a
-// new-era row at the same epoch (preview really does have two epoch-2 rows,
-// era 4 and era 5, and two epoch-3 rows). The `epoch` table is what says
-// which era is actually in force, and the decoder must be chosen from that —
-// the two rows have different CBOR shapes, so picking the wrong one either
-// fails to decode or yields another era's parameter layout.
-//
-// Discriminates: an era-unfiltered "latest row wins" lookup picks the
-// Babbage row (id 2 below) and reports protocol_major 7, not Alonzo's 6.
-func TestDingoDBGetProtocolParamsUsesTheEpochsOwnEra(t *testing.T) {
-	t.Parallel()
-
-	dingo, gdb := openTestDingoDB(t)
-	defer dingo.Close() //nolint:errcheck
-
-	// Preview's real layout: epoch 2 is still Alonzo, epoch 3 is Babbage.
-	seedEpochEra(t, gdb, 2, 4)
-	seedEpochEra(t, gdb, 3, 5)
-	seedPParams(t, gdb, 1, 172_800, 2, 4,
-		loadPParamsFixture(t, "pparams_preview_epoch2_alonzo.hex"))
-	seedPParams(t, gdb, 2, 259_200, 2, 5,
-		loadPParamsFixture(t, "pparams_preview_epoch2_babbage.hex"))
-
-	got, err := dingo.GetProtocolParams(context.Background(), 2)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Equal(t, uint(4), got.EraID)
-	require.Equal(t, "Alonzo", got.EraName)
-	require.Equal(t, "6", got.ProtocolMajor)
-
-	got, err = dingo.GetProtocolParams(context.Background(), 3)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Equal(t, uint(5), got.EraID)
-	require.Equal(t, "Babbage", got.EraName)
-	require.Equal(t, "7", got.ProtocolMajor)
-}
-
-// TestDingoDBGetProtocolParamsAbsent: no epoch row, or an epoch whose era has
-// no parameter row at or before it, resolves to nil rather than an error, so
-// CompareEpochProtocolParams classifies it as a missing row (ERROR) instead
-// of a DB failure.
-func TestDingoDBGetProtocolParamsAbsent(t *testing.T) {
-	t.Parallel()
-
-	dingo, gdb := openTestDingoDB(t)
-	defer dingo.Close() //nolint:errcheck
-
-	got, err := dingo.GetProtocolParams(context.Background(), 200)
-	require.NoError(t, err)
-	require.Nil(t, got)
-
-	seedEpochEra(t, gdb, 200, 5)
-	got, err = dingo.GetProtocolParams(context.Background(), 200)
-	require.NoError(t, err)
-	require.Nil(
-		t,
-		got,
-		"an epoch row with no pparams row for its era resolves to nil",
-	)
-}
-
 func seedEpochEra(t *testing.T, gdb *testDB, epoch uint64, eraID uint) {
 	t.Helper()
 	require.NoError(t, gdb.Exec(
@@ -688,7 +584,7 @@ func TestDatabaseSourceGetProtocolParams(t *testing.T) {
 	require.NoError(t, err)
 
 	// Epoch 200 has no pparams row of its own; the epoch-107 row is the
-	// effective one, exactly as in TestDingoDBGetProtocolParamsResolvesEffectiveRow.
+	// effective one, exactly as in TestDatabaseSourceGetProtocolParamsResolvesEffectiveRow.
 	seedEpochEra(t, sqlDB, 200, 5)
 	seedPParams(t, sqlDB, 1, 1_900_800, 22, 5,
 		loadPParamsFixture(t, "pparams_preview_epoch22_babbage.hex"))
@@ -712,7 +608,7 @@ func TestDatabaseSourceGetProtocolParams(t *testing.T) {
 
 // TestDatabaseSourceGetProtocolParamsMarksSyntheticV2CostModel is
 // DatabaseSource's half of
-// TestDingoDBGetProtocolParamsMarksSyntheticV2CostModel: both
+// TestDatabaseSourceGetProtocolParamsMarksSyntheticV2CostModel: both
 // RewardParitySource implementations must classify the same fabricated-default
 // row the same way, since checkEpoch's comparison logic is shared between them.
 func TestDatabaseSourceGetProtocolParamsMarksSyntheticV2CostModel(
@@ -736,7 +632,7 @@ func TestDatabaseSourceGetProtocolParamsMarksSyntheticV2CostModel(
 
 	require.NoError(t, sqlDB.Exec(
 		`INSERT INTO sync_state (sync_key, value) VALUES (?, ?)`,
-		syntheticV2CostModelClearedEpochSyncKey, "9",
+		database.SyntheticV2CostModelClearedEpochSyncKey, "9",
 	).Error)
 
 	got, err = source.GetProtocolParams(context.Background(), 3)
@@ -765,9 +661,9 @@ func seedProtocolParamsCheckFixture(
 	koiosEpoch uint64,
 	seedKoiosParams bool,
 	mutateDingo func(gdb *testDB),
-) (dingoDir, cachePath string) {
+) (source *DatabaseSource, cachePath string) {
 	t.Helper()
-	dingoDir, gdb := newTestDingoDB(t)
+	source, gdb := newTestDatabaseSource(t)
 
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            koiosEpoch - 1,
@@ -821,22 +717,17 @@ func seedProtocolParamsCheckFixture(
 	if seedKoiosParams {
 		seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)
 	}
-	return dingoDir, cachePath
+	return source, cachePath
 }
 
 func runProtocolParamsCheck(
 	t *testing.T,
-	network, dingoDir, cachePath string,
+	network string, source RewardParitySource, cachePath string,
 	koiosEpoch uint64,
-) ([]CheckMismatch, *CheckResult) {
+) ([]CheckMismatch, *EpochCompareResult) {
 	t.Helper()
-	result, err := Check(context.Background(), CheckConfig{
-		Network:   network,
-		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
-		CachePath: cachePath,
-	}, slog.New(slog.DiscardHandler))
+	result, err := runCheckEpochFromPath(t, cachePath, source, network, koiosEpoch, false, 0)
 	require.NoError(t, err)
-	require.Equal(t, 1, result.EpochsChecked)
 
 	cache, err := openTestCache(cachePath, nil)
 	require.NoError(t, err)
@@ -846,29 +737,27 @@ func runProtocolParamsCheck(
 	return mismatches, result
 }
 
-// TestCheckPassesWithMatchingProtocolParams is the control for the two tests
+// TestCheckEpochPassesWithMatchingProtocolParams is the control for the two tests
 // below: with both sides present and agreeing, the new comparison contributes
 // nothing, so any finding they report is attributable to what they changed.
-func TestCheckPassesWithMatchingProtocolParams(t *testing.T) {
+func TestCheckEpochPassesWithMatchingProtocolParams(t *testing.T) {
 	t.Parallel()
 
 	const network, koiosEpoch = "preview", uint64(10)
 	dingoDir, cachePath := seedProtocolParamsCheckFixture(
 		t, network, koiosEpoch, true, nil,
 	)
-	mismatches, result := runProtocolParamsCheck(
+	mismatches, _ := runProtocolParamsCheck(
 		t, network, dingoDir, cachePath, koiosEpoch,
 	)
 	require.Empty(t, mismatches)
-	require.Empty(t, result.FailEpochs)
-	require.Empty(t, result.ErrorEpochs)
 }
 
-// TestCheckDetectsWedgeClassProtocolParamDivergence is the end-to-end version
+// TestCheckEpochDetectsWedgeClassProtocolParamDivergence is the end-to-end version
 // of the reason this comparison exists: a stored max_tx_size that disagrees
 // with the network is a replay wedge, and the parity run previously
 // reported PASS for exactly this database.
-func TestCheckDetectsWedgeClassProtocolParamDivergence(t *testing.T) {
+func TestCheckEpochDetectsWedgeClassProtocolParamDivergence(t *testing.T) {
 	t.Parallel()
 
 	const network, koiosEpoch = "preview", uint64(10)
@@ -887,7 +776,7 @@ func TestCheckDetectsWedgeClassProtocolParamDivergence(t *testing.T) {
 	mismatches, result := runProtocolParamsCheck(
 		t, network, dingoDir, cachePath, koiosEpoch,
 	)
-	require.Equal(t, []uint64{koiosEpoch}, result.FailEpochs)
+	require.Equal(t, StatusFail, result.Status)
 
 	fields := make([]string, 0, len(mismatches))
 	for _, m := range mismatches {
@@ -919,12 +808,12 @@ func TestCheckDetectsWedgeClassProtocolParamDivergence(t *testing.T) {
 	}
 }
 
-// TestCheckDetectsMissingKoiosEpochParamsOnUpgradedCache mirrors
+// TestCheckEpochDetectsMissingKoiosEpochParamsOnUpgradedCache mirrors
 // TestCheckDetectsMissingKoiosTotalsOnUpgradedCache for /epoch_params: a
 // cache.db written before protocol-parameter fetching existed has a
 // koios_epoch_info row but no koios_epoch_params row, and that must surface
 // as ERROR rather than a PASS that validated no parameters at all.
-func TestCheckDetectsMissingKoiosEpochParamsOnUpgradedCache(t *testing.T) {
+func TestCheckEpochDetectsMissingKoiosEpochParamsOnUpgradedCache(t *testing.T) {
 	t.Parallel()
 
 	const network, koiosEpoch = "preview", uint64(10)
@@ -934,17 +823,16 @@ func TestCheckDetectsMissingKoiosEpochParamsOnUpgradedCache(t *testing.T) {
 	mismatches, result := runProtocolParamsCheck(
 		t, network, dingoDir, cachePath, koiosEpoch,
 	)
-	require.Empty(t, result.FailEpochs)
-	require.Equal(t, []uint64{koiosEpoch}, result.ErrorEpochs)
+	require.Equal(t, StatusError, result.Status)
 	require.Len(t, mismatches, 1)
 	require.Equal(t, "koios_epoch_params", mismatches[0].Field)
 	require.Equal(t, CategoryDBMissing, mismatches[0].Category)
 }
 
-// TestCheckDetectsMissingDingoProtocolParams: a node with no resolvable
+// TestCheckEpochDetectsMissingDingoProtocolParams: a node with no resolvable
 // parameter row for the epoch has nothing to compare, which is an ERROR
 // (dingo_db_missing) and specifically not a FAIL — no divergence was shown.
-func TestCheckDetectsMissingDingoProtocolParams(t *testing.T) {
+func TestCheckEpochDetectsMissingDingoProtocolParams(t *testing.T) {
 	t.Parallel()
 
 	const network, koiosEpoch = "preview", uint64(10)
@@ -957,8 +845,7 @@ func TestCheckDetectsMissingDingoProtocolParams(t *testing.T) {
 	mismatches, result := runProtocolParamsCheck(
 		t, network, dingoDir, cachePath, koiosEpoch,
 	)
-	require.Empty(t, result.FailEpochs)
-	require.Equal(t, []uint64{koiosEpoch}, result.ErrorEpochs)
+	require.Equal(t, StatusError, result.Status)
 	require.Len(t, mismatches, 1)
 	require.Equal(t, "protocol_params", mismatches[0].Field)
 	require.Equal(t, CategoryDBMissing, mismatches[0].Category)
@@ -1149,33 +1036,9 @@ func TestCompareEpochProtocolParamsRejectsMalformedKoiosCostModels(
 	require.Equal(t, StatusFail, DetermineStatus(got))
 }
 
-// TestDingoDBGetProtocolParamsDecodesCostModels pins the language-key mapping
+// TestDatabaseSourceGetProtocolParamsDecodesCostModels pins the language-key mapping
 // against real stored CBOR: Dingo keys cost models 0/1 where Koios names them
 // PlutusV1/PlutusV2, and the preview epoch-107 row carries 166 and 175
-// entries respectively.
-func TestDingoDBGetProtocolParamsDecodesCostModels(t *testing.T) {
-	t.Parallel()
-
-	dingo, gdb := openTestDingoDB(t)
-	defer dingo.Close() //nolint:errcheck
-	seedDingoBabbageProtocolParams(t, gdb, 107)
-
-	got, err := dingo.GetProtocolParams(context.Background(), 107)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Len(t, got.CostModels, 2)
-	require.Len(t, got.CostModels["PlutusV1"], 166)
-	require.Len(t, got.CostModels["PlutusV2"], 175)
-
-	// Entry-for-entry equality with what Koios publishes for the same epoch
-	// is the property the comparison depends on.
-	require.Equal(t, costModelFixture(t), got.CostModels)
-}
-
-// TestIsSyntheticV2CostModel pins isSyntheticV2CostModel's classification:
-// the durable cleared-epoch marker is authoritative when
-// present, and the value-based comparison against
-// eras.DefaultPlutusV2CostModel is only a fallback for when it is absent.
 func TestIsSyntheticV2CostModel(t *testing.T) {
 	t.Parallel()
 
@@ -1433,59 +1296,8 @@ func TestCompareEpochProtocolParamsSyntheticDowngradeIsNarrow(t *testing.T) {
 	})
 }
 
-// TestDingoDBGetProtocolParamsMarksSyntheticV2CostModel is the DB-layer half
+// TestDatabaseSourceGetProtocolParamsMarksSyntheticV2CostModel is the DB-layer half
 // of that regression, using the exact shape reported: a real
 // preview Babbage pparams row (pparams_preview_epoch2_babbage.hex) whose
 // PlutusV2 cost model is byte-for-byte HardForkBabbage's fabricated default,
 // resolved for epochs before and after the durable cleared-epoch marker
-// records the real update landing.
-func TestDingoDBGetProtocolParamsMarksSyntheticV2CostModel(t *testing.T) {
-	t.Parallel()
-
-	dingo, gdb := openTestDingoDB(t)
-	defer dingo.Close() //nolint:errcheck
-
-	seedEpochEra(t, gdb, 3, 5)
-	seedPParams(t, gdb, 1, 259_200, 3, 5,
-		loadPParamsFixture(t, "pparams_preview_epoch2_babbage.hex"))
-
-	// No cleared-epoch marker recorded yet: falls back to the value-based
-	// heuristic, and this fixture's PlutusV2 model is exactly the default.
-	got, err := dingo.GetProtocolParams(context.Background(), 3)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.True(t, got.SyntheticV2CostModel)
-
-	// Record that real PlutusV2 data was confirmed at epoch 9 (the boundary
-	// the issue reported).
-	require.NoError(t, gdb.Exec(
-		`INSERT INTO sync_state (sync_key, value) VALUES (?, ?)`,
-		syntheticV2CostModelClearedEpochSyncKey, "9",
-	).Error)
-
-	// Epoch 5 still resolves to the epoch-3 fabricated row and still
-	// predates the confirming epoch: still synthetic.
-	seedEpochEra(t, gdb, 5, 5)
-	got, err = dingo.GetProtocolParams(context.Background(), 5)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.True(t, got.SyntheticV2CostModel)
-
-	// Epoch 9 itself is at the confirming epoch: no longer synthetic, even
-	// though no new pparams row has landed yet and the value is unchanged.
-	seedEpochEra(t, gdb, 9, 5)
-	got, err = dingo.GetProtocolParams(context.Background(), 9)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.False(t, got.SyntheticV2CostModel)
-
-	// A real update landing at epoch 9 also resolves as not synthetic
-	// through the normal value path, matching the marker.
-	seedPParams(t, gdb, 2, 2_000_000, 9, 5,
-		loadPParamsFixture(t, "pparams_preview_epoch22_babbage.hex"))
-	got, err = dingo.GetProtocolParams(context.Background(), 9)
-	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Equal(t, uint64(9), got.SourceEpoch)
-	require.False(t, got.SyntheticV2CostModel)
-}

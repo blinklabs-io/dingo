@@ -141,7 +141,7 @@ modernize: ## Fail on modernize findings in hand-written packages
 import-boundaries: ## Check reviewed package import boundaries
 	go test ./internal/architecture
 
-docs-parity: ## Check docs against go.mod, the Makefile, the DevNet compose file, and the Koios coverage matrix
+docs-parity: ## Check docs against go.mod, the Makefile, and the DevNet compose file
 	go test ./internal/docsparity
 
 config-parity: ## Fail if the embedded network configs drift from docker-cardano-configs

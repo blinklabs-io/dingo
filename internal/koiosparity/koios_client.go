@@ -293,7 +293,7 @@ type KoiosPoolHistoryItem struct {
 // Deliberately not modeled: the Conway governance parameters
 // (pvt_*/dvt_*/committee_*/gov_action_*/drep_*/min_fee_ref_script_cost_per_byte),
 // and nonce/block_hash/extra_entropy. Both are classified explicitly in
-// koiosCoverageMatrix; see CompareEpochProtocolParams for why each is left to
+// the Koios parity reference; see CompareEpochProtocolParams for why each is left to
 // follow-up work rather than compared unverified.
 type KoiosEpochParamsResp struct {
 	EpochNo uint64 `json:"epoch_no"`

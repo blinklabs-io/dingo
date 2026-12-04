@@ -114,66 +114,6 @@ func TestObserverSendsRequestsToTheConfiguredBaseURL(t *testing.T) {
 	)
 }
 
-// TestFetchSendsRequestsToTheConfiguredBaseURL is the companion for the other
-// member of the same class: Fetch builds its own KoiosClient, and that
-// pass-through was equally unpinned — blanking cfg.BaseURL there passed the
-// whole suite.
-//
-// Fetch is expected to fail here, because the override serves only a tip
-// epoch. What is being asserted is the routing. Fetch returns no client, so
-// the resolved root is read back from the koios_source row recordKoiosSource
-// stamps on the cache before any epoch is fetched.
-func TestFetchSendsRequestsToTheConfiguredBaseURL(t *testing.T) {
-	t.Parallel()
-
-	var overrideHits atomic.Int32
-	overrideSrv := httptest.NewServer(
-		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			overrideHits.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`[{"epoch_no":42}]`))
-		}),
-	)
-	defer overrideSrv.Close()
-
-	cachePath := filepath.Join(t.TempDir(), "cache.db")
-
-	_, _ = Fetch(
-		context.Background(),
-		FetchConfig{
-			Network:               "preview",
-			CachePath:             cachePath,
-			BaseURL:               overrideSrv.URL,
-			AllowInsecureHTTP:     true,
-			AllowPrivateAddresses: true,
-			FromEpoch:             1,
-			ThroughEpoch:          1,
-		},
-		slog.New(slog.DiscardHandler),
-	)
-
-	cache, err := openTestCache(cachePath, slog.New(slog.DiscardHandler))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cache.Close() })
-
-	recorded, ok, err := cache.GetKoiosSource("preview")
-	require.NoError(t, err)
-	require.True(t, ok, "Fetch recorded no koios source")
-	require.Equal(
-		t, overrideSrv.URL, recorded,
-		"Fetch's client must resolve to the configured BaseURL",
-	)
-	require.NotEqual(
-		t, koiosBaseURLs["preview"], recorded,
-		"Fetch resolved to the network default despite a configured BaseURL",
-	)
-
-	require.Positive(
-		t, overrideHits.Load(),
-		"the configured BaseURL received no request",
-	)
-}
-
 // TestNewObserverWiresPromRegistryIntoMetrics proves NewObserver actually
 // constructs and stores a live *metrics from ObserverConfig.PromRegistry --
 // not just that newMetrics itself works (metrics_test.go covers that in
@@ -1379,11 +1319,8 @@ func TestObserverStartSeedsBacklogForMissingAccountCoverage(t *testing.T) {
 		"preview", stakingKey, 0)
 	require.NoError(t, err)
 
-	// Zero pools/epoch reference data served -- the pool side is never
-	// requested at all (see the epochInfoCalls/totalsCalls-equivalent
-	// reasoning in TestFetchBackfillsAccountsForPreExistingCache): the epoch
-	// is already cached, so fetchPoolsIfNeeded's own GetUncachedEpochs check
-	// skips it, and only the account-fetch endpoints below are ever hit.
+	// The cached epoch lets fetchPoolsIfNeeded skip pool and epoch reference
+	// requests. This fixture serves the account reference data.
 	srv := newFakeKoiosServer(
 		t,
 		map[uint64]*fakeEpochRef{},
