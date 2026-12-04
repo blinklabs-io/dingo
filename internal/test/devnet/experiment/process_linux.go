@@ -58,6 +58,43 @@ type ProcessIdentity struct {
 	ExecutableInode  uint64   `json:"executable_inode"`
 }
 
+// UnixPeerCredentials identifies the peer of one established Unix stream.
+type UnixPeerCredentials struct {
+	PID int    `json:"pid"`
+	UID uint32 `json:"uid"`
+	GID uint32 `json:"gid"`
+}
+
+// ReadUnixPeerCredentials reads kernel-attested credentials from the actual
+// established Unix stream rather than trusting its pathname.
+func ReadUnixPeerCredentials(conn *net.UnixConn) (UnixPeerCredentials, error) {
+	if conn == nil {
+		return UnixPeerCredentials{}, errors.New("unix peer connection is unavailable")
+	}
+	raw, err := conn.SyscallConn()
+	var credential *unix.Ucred
+	if err == nil {
+		var credentialErr error
+		err = raw.Control(func(fd uintptr) {
+			credential, credentialErr = unix.GetsockoptUcred(
+				int(fd),
+				unix.SOL_SOCKET,
+				unix.SO_PEERCRED,
+			)
+		})
+		err = errors.Join(err, credentialErr)
+	}
+	if err != nil {
+		return UnixPeerCredentials{}, err
+	}
+	if credential == nil || credential.Pid <= 0 {
+		return UnixPeerCredentials{}, errors.New("unix peer credentials are unavailable")
+	}
+	return UnixPeerCredentials{
+		PID: int(credential.Pid), UID: credential.Uid, GID: credential.Gid,
+	}, nil
+}
+
 // InspectProcess reads the running image, not a potentially replaced pathname.
 func InspectProcess(pid int) (ProcessIdentity, error) {
 	p, err := procfs.NewProc(pid)
@@ -815,24 +852,12 @@ func (p *Process) VerifyEndpoint(ctx context.Context, address string) error {
 				conn.Close(),
 			)
 		}
-		raw, err := unixConn.SyscallConn()
-		var credential *unix.Ucred
-		if err == nil {
-			var credentialErr error
-			err = raw.Control(func(fd uintptr) {
-				credential, credentialErr = unix.GetsockoptUcred(
-					int(fd),
-					unix.SOL_SOCKET,
-					unix.SO_PEERCRED,
-				)
-			})
-			err = errors.Join(err, credentialErr)
-		}
+		peer, err := ReadUnixPeerCredentials(unixConn)
 		err = errors.Join(err, conn.Close())
 		if err != nil {
 			return err
 		}
-		if credential == nil || int(credential.Pid) != p.Identity.PID {
+		if peer.PID != p.Identity.PID {
 			return errors.New(
 				"unix endpoint peer credentials do not belong to the measured daemon",
 			)
@@ -850,7 +875,7 @@ func (p *Process) VerifyEndpoint(ctx context.Context, address string) error {
 				map[string]any{
 					"address": address,
 					"kind":    "unix-peer-credentials",
-					"pid":     credential.Pid,
+					"pid":     peer.PID,
 				},
 			),
 		)

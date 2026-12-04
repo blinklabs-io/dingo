@@ -58,26 +58,34 @@ type referenceChainSyncNodeRolePlan struct {
 }
 
 type referenceChainSyncNodePlan struct {
-	Profile           string
-	ArtifactDirectory string
-	ReadinessTimeout  time.Duration
-	DrainTimeout      time.Duration
-	ChainDBServerPort uint16
-	ExplorerPort      uint16
-	ObserveTarget     func(
-		context.Context,
-		string,
-		mithrilidentity.Point,
-		*experiment.Process,
-	) (referenceNodeTargetEvidence, error)
-	ChainDBServer referenceChainSyncNodeRolePlan
-	Explorer      referenceChainSyncNodeRolePlan
+	Profile             string
+	ArtifactDirectory   string
+	ReadinessTimeout    time.Duration
+	DrainTimeout        time.Duration
+	ChainDBServerPort   uint16
+	ExplorerPort        uint16
+	Resources           *referenceNodeResourceLease
+	StartTargetObserver referenceNodeTargetObserverFactory
+	ChainDBServer       referenceChainSyncNodeRolePlan
+	Explorer            referenceChainSyncNodeRolePlan
 }
 
 type referenceNodeTargetEvidence struct {
-	Source     string                `json:"source"`
-	Point      mithrilidentity.Point `json:"point"`
-	ObservedAt time.Time             `json:"observed_at"`
+	Source              string                         `json:"source"`
+	Endpoint            string                         `json:"endpoint"`
+	Session             uint64                         `json:"session"`
+	Occurrence          uint64                         `json:"occurrence"`
+	Point               mithrilidentity.Point          `json:"point"`
+	ObservedAt          time.Time                      `json:"observed_at"`
+	ObservedMonotonicNS int64                          `json:"observed_monotonic_ns"`
+	Controller          experiment.ProcessIdentity     `json:"controller"`
+	PeerCredentials     experiment.UnixPeerCredentials `json:"peer_credentials"`
+	Process             experiment.ProcessIdentity     `json:"process"`
+	ProcessGeneration   uint64                         `json:"process_generation"`
+	HostClock           experiment.HostClockPair       `json:"host_clock"`
+	Clock               experiment.ClockQuality        `json:"clock"`
+
+	observerStarted time.Time
 }
 
 type referenceNodeRoleArtifact struct {
@@ -98,6 +106,7 @@ type referenceNodeRoleArtifact struct {
 	Ready                    bool                              `json:"ready"`
 	NaturalTargetTermination bool                              `json:"natural_target_termination"`
 	ExitedAt                 time.Time                         `json:"exited_at"`
+	ExitedMonotonicNS        int64                             `json:"exited_monotonic_ns"`
 	OwnerTerminated          bool                              `json:"owner_terminated"`
 	Target                   referenceNodeTargetEvidence       `json:"target"`
 	Stdout                   experiment.RawArtifact            `json:"stdout"`
@@ -315,13 +324,21 @@ func validateReferenceChainSyncNodePlan(
 	if !filepath.IsAbs(plan.ArtifactDirectory) ||
 		plan.ReadinessTimeout <= 0 || plan.DrainTimeout <= 0 ||
 		plan.ChainDBServerPort == 0 || plan.ExplorerPort == 0 ||
-		plan.ChainDBServerPort == plan.ExplorerPort || plan.ObserveTarget == nil ||
+		plan.ChainDBServerPort == plan.ExplorerPort || plan.Resources == nil ||
+		plan.StartTargetObserver == nil ||
 		len(tracer.NodeArguments) != 2 ||
 		tracer.NodeArguments[0] != "--tracer-socket-path-connect" ||
 		tracer.NodeArguments[1] != tracer.SocketPath {
 		return referenceNodeRuntime{}, referenceNodeRuntime{}, errors.New(
 			"incomplete reference node lifecycle declaration",
 		)
+	}
+	if err := plan.Resources.Validate(
+		plan.ArtifactDirectory,
+		plan.ChainDBServerPort,
+		plan.ExplorerPort,
+	); err != nil {
+		return referenceNodeRuntime{}, referenceNodeRuntime{}, err
 	}
 	reference := referenceChainSyncProfile(plan.Profile)
 	if reference == nil {
@@ -699,12 +716,26 @@ func runReferenceChainSyncNodes(
 	tracer referenceChainSyncTracerConnection,
 	journal *experiment.Journal,
 ) (artifact referenceNodeLifecycleArtifact, resultErr error) {
+	defer func() {
+		if plan.Resources == nil {
+			return
+		}
+		cleanupErr := plan.Resources.Close()
+		resultErr = errors.Join(resultErr, cleanupErr)
+		if cleanupErr != nil {
+			artifact.Complete = false
+		}
+		artifact.Error = referenceTracerErrorText(resultErr)
+	}()
 	if ctx == nil || journal == nil {
 		return artifact, errors.New("incomplete reference node lifecycle")
 	}
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
 		return artifact, errors.New("reference node lifecycle requires a declared deadline")
+	}
+	if plan.StartTargetObserver == nil {
+		plan.StartTargetObserver = startReferenceNodeTargetObserver
 	}
 	server, explorer, err := validateReferenceChainSyncNodePlan(plan, tracer)
 	if err != nil {
@@ -787,6 +818,17 @@ func runReferenceChainSyncNodes(
 		return artifact, fmt.Errorf("waiting for reference ChainDB server readiness: %w", err)
 	}
 	artifact.ChainDBServer.Ready = true
+	target := referenceChainSyncProfile(plan.Profile).ChainDBServer.CertifiedPrefix.Tip
+	targetObserver, err := plan.StartTargetObserver(
+		ctx,
+		explorer.socket,
+		target,
+		journal,
+	)
+	if err != nil {
+		return artifact, fmt.Errorf("starting reference explorer target observer: %w", err)
+	}
+	defer targetObserver.Stop()
 	explorer.process, err = experiment.StartProcess(
 		ctx, explorer.spec, plan.ArtifactDirectory, journal, nil, nil,
 	)
@@ -803,14 +845,14 @@ func runReferenceChainSyncNodes(
 		return artifact, fmt.Errorf("waiting for reference explorer readiness: %w", err)
 	}
 	artifact.Explorer.Ready = true
-	target := referenceChainSyncProfile(plan.Profile).ChainDBServer.CertifiedPrefix.Tip
-	evidence, observeErr := plan.ObserveTarget(
-		ctx, explorer.socket, target, explorer.process,
-	)
-	if observeErr != nil {
-		return artifact, fmt.Errorf("observing reference explorer target: %w", observeErr)
+	if err = targetObserver.Bind(explorer.process); err != nil {
+		return artifact, fmt.Errorf("binding reference explorer target observer: %w", err)
 	}
-	artifact.Explorer.Target = evidence
+	targetResult := make(chan referenceNodeTargetResult, 1)
+	go func() {
+		evidence, observeErr := targetObserver.Wait(ctx)
+		targetResult <- referenceNodeTargetResult{Evidence: evidence, Err: observeErr}
+	}()
 	if err = journal.Append(
 		"reference-nodes", server.spec.Generation,
 		"reference.nodes.ready", time.Time{},
@@ -821,8 +863,55 @@ func runReferenceChainSyncNodes(
 	); err != nil {
 		return artifact, err
 	}
+	complete := func(evidence referenceNodeTargetEvidence, exitedAt time.Time) error {
+		exitedMonotonicNS, completionErr := validateReferenceNodeTargetCompletion(
+			evidence,
+			target,
+			explorer.socket,
+			explorer.process,
+			exitedAt,
+			deadline,
+		)
+		if completionErr != nil {
+			return completionErr
+		}
+		artifact.Explorer.Target = evidence
+		artifact.Explorer.ExitedAt = exitedAt
+		artifact.Explorer.ExitedMonotonicNS = exitedMonotonicNS
+		artifact.Explorer.NaturalTargetTermination = true
+		return nil
+	}
+	awaitExit := func(evidence referenceNodeTargetEvidence) error {
+		select {
+		case waitErr := <-explorerDone:
+			if waitErr != nil {
+				return fmt.Errorf("reference explorer exited unsuccessfully: %w", waitErr)
+			}
+			if aliveErr := server.process.Alive(); aliveErr != nil {
+				return fmt.Errorf("reference ChainDB server exited before explorer: %w", aliveErr)
+			}
+			exitedAt, completed := explorer.process.CompletionTime()
+			if !completed {
+				return errors.New("reference explorer completion time is unavailable")
+			}
+			return complete(evidence, exitedAt)
+		case waitErr := <-serverDone:
+			return errors.Join(errors.New("reference ChainDB server exited before explorer"), waitErr)
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
 	select {
+	case observation := <-targetResult:
+		if observation.Err != nil {
+			return artifact, fmt.Errorf("observing reference explorer target: %w", observation.Err)
+		}
+		targetObserver.Stop()
+		if err = awaitExit(observation.Evidence); err != nil {
+			return artifact, err
+		}
 	case err = <-explorerDone:
+		targetObserver.Stop()
 		if err != nil {
 			return artifact, fmt.Errorf("reference explorer exited unsuccessfully: %w", err)
 		}
@@ -835,13 +924,13 @@ func runReferenceChainSyncNodes(
 				"reference explorer completion time is unavailable",
 			)
 		}
-		if err = validateReferenceNodeTargetCompletion(
-			evidence, target, exitedAt, deadline,
-		); err != nil {
+		observation := <-targetResult
+		if observation.Err != nil {
+			return artifact, fmt.Errorf("observing reference explorer target: %w", observation.Err)
+		}
+		if err = complete(observation.Evidence, exitedAt); err != nil {
 			return artifact, err
 		}
-		artifact.Explorer.ExitedAt = exitedAt
-		artifact.Explorer.NaturalTargetTermination = true
 	case err = <-serverDone:
 		return artifact, errors.Join(
 			errors.New("reference ChainDB server exited before explorer"), err,
@@ -855,26 +944,46 @@ func runReferenceChainSyncNodes(
 func validateReferenceNodeTargetCompletion(
 	evidence referenceNodeTargetEvidence,
 	target mithrilidentity.Point,
+	endpoint string,
+	process *experiment.Process,
 	exitedAt time.Time,
 	deadline time.Time,
-) error {
-	if evidence.Source != "node-to-client" || evidence.Point != target ||
-		evidence.ObservedAt.IsZero() {
-		return errors.New(
+) (int64, error) {
+	if process == nil || evidence.Source != "node-to-client" ||
+		evidence.Endpoint != endpoint || evidence.Session == 0 ||
+		evidence.Occurrence == 0 || evidence.Point != target ||
+		evidence.ObservedAt.IsZero() || evidence.ObservedMonotonicNS < 0 ||
+		evidence.ProcessGeneration != process.Spec.Generation ||
+		evidence.PeerCredentials.PID != evidence.Process.PID ||
+		!reflect.DeepEqual(evidence.Process, process.Identity) ||
+		evidence.Controller.Attestation != "running-image" ||
+		evidence.Controller.BootID != evidence.Process.BootID ||
+		evidence.Controller.TimeNamespace != evidence.Process.TimeNamespace {
+		return 0, errors.New(
 			"reference explorer lacks independent exact target evidence",
 		)
 	}
-	if exitedAt.IsZero() || evidence.ObservedAt.After(exitedAt) {
-		return errors.New(
+	if _, _, err := evidence.HostClock.OffsetBounds(); err != nil ||
+		evidence.Clock.At.IsZero() || evidence.Clock.Error != "" ||
+		!evidence.Clock.Synchronized || evidence.Clock.UncertaintyNS < 0 {
+		return 0, errors.Join(
+			errors.New("reference explorer target evidence lacks clock qualification"),
+			err,
+		)
+	}
+	exitedMonotonicNS := exitedAt.Sub(evidence.observerStarted).Nanoseconds()
+	if evidence.observerStarted.IsZero() || exitedAt.IsZero() ||
+		evidence.ObservedMonotonicNS > exitedMonotonicNS {
+		return 0, errors.New(
 			"reference explorer target evidence follows owned process exit",
 		)
 	}
 	if deadline.IsZero() || exitedAt.After(deadline) {
-		return errors.New(
+		return 0, errors.New(
 			"reference explorer natural exit is outside the declared deadline",
 		)
 	}
-	return nil
+	return exitedMonotonicNS, nil
 }
 
 func initializeReferenceNodeArtifact(

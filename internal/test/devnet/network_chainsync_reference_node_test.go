@@ -191,7 +191,10 @@ func acceptReferenceNodeTargetFixture(
 			if mode != "exit-zero" {
 				target, targetErr := referenceNodeFixtureTarget(shutdownSlot)
 				if targetErr == nil {
-					_ = json.NewEncoder(connection).Encode(target)
+					if err := json.NewEncoder(connection).Encode(target); err != nil {
+						_ = connection.Close()
+						continue
+					}
 				}
 			}
 			once.Do(func() { close(targetObserved) })
@@ -281,7 +284,10 @@ func referenceNodeTestPlanWithTracer(
 	executableDigest, err := experiment.FileSHA256(fixture)
 	require.NoError(t, err)
 	executableFile := referenceChainDBFile{Path: fixture, SHA256: executableDigest}
-	serverPort, explorerPort := referenceNodeTestPorts(t)
+	resources, err := acquireReferenceNodeResourceLease(artifacts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, resources.Close()) })
+	serverPort, explorerPort := resources.ChainDBServerPort, resources.ExplorerPort
 	makeRole := func(roleName string, mode string) referenceChainSyncNodeRolePlan {
 		role := referenceChainDBRole(t, "chainsync-early-byron", roleName)
 		name := referenceNodeExplorerName
@@ -349,9 +355,10 @@ func referenceNodeTestPlanWithTracer(
 		Profile: "chainsync-early-byron", ArtifactDirectory: artifacts,
 		ReadinessTimeout: 5 * time.Second, DrainTimeout: 5 * time.Second,
 		ChainDBServerPort: serverPort, ExplorerPort: explorerPort,
-		ObserveTarget: observeReferenceNodeFixtureTarget,
-		ChainDBServer: makeRole(experiment.IOProfileChainSyncRoleChainDBServer, serverMode),
-		Explorer:      makeRole(experiment.IOProfileChainSyncRoleExplorer, "success"),
+		Resources:           resources,
+		StartTargetObserver: startReferenceNodeFixtureTargetObserver,
+		ChainDBServer:       makeRole(experiment.IOProfileChainSyncRoleChainDBServer, serverMode),
+		Explorer:            makeRole(experiment.IOProfileChainSyncRoleExplorer, "success"),
 	}
 	return plan, referenceChainSyncTracerConnection{
 		SocketPath:    tracerSocket,
@@ -393,69 +400,203 @@ func referenceNodeTestConfig(
 	}
 }
 
-func referenceNodeTestPorts(t *testing.T) (uint16, uint16) {
-	t.Helper()
-	first, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	second, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	firstPort := first.Addr().(*net.TCPAddr).Port
-	secondPort := second.Addr().(*net.TCPAddr).Port
-	require.NotEqual(t, firstPort, secondPort)
-	require.NoError(t, second.Close())
-	require.NoError(t, first.Close())
-	return uint16(firstPort), uint16(secondPort)
+type referenceNodeFixtureTargetObserver struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	socket     string
+	target     mithrilidentity.Point
+	started    time.Time
+	controller experiment.ProcessIdentity
+	process    chan *experiment.Process
+	result     chan referenceNodeTargetResult
+	stopOnce   sync.Once
 }
 
-func observeReferenceNodeFixtureTarget(
+func startReferenceNodeFixtureTargetObserver(
 	ctx context.Context,
 	socket string,
 	target mithrilidentity.Point,
-	process *experiment.Process,
-) (referenceNodeTargetEvidence, error) {
-	if err := process.Alive(); err != nil {
-		return referenceNodeTargetEvidence{}, err
-	}
-	connection, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	_ *experiment.Journal,
+) (referenceNodeTargetObserver, error) {
+	controller, err := experiment.InspectProcess(os.Getpid())
 	if err != nil {
-		return referenceNodeTargetEvidence{}, err
+		return nil, err
 	}
-	if _, err = io.WriteString(connection, "observe\n"); err != nil {
-		return referenceNodeTargetEvidence{}, errors.Join(err, connection.Close())
+	runCtx, cancel := context.WithCancel(ctx) //nolint:gosec // cancellation ownership is transferred to the observer
+	observer := &referenceNodeFixtureTargetObserver{
+		ctx: runCtx, cancel: cancel, socket: socket, target: target,
+		started: time.Now(), controller: controller,
+		process: make(chan *experiment.Process, 1),
+		result:  make(chan referenceNodeTargetResult, 1),
+	}
+	go observer.run()
+	return observer, nil
+}
+
+func (o *referenceNodeFixtureTargetObserver) run() {
+	var connection net.Conn
+	for connection == nil {
+		candidate, err := (&net.Dialer{}).DialContext(o.ctx, "unix", o.socket)
+		if err == nil {
+			connection = candidate
+			break
+		}
+		select {
+		case <-o.ctx.Done():
+			o.result <- referenceNodeTargetResult{Err: context.Cause(o.ctx)}
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	stop := context.AfterFunc(o.ctx, func() { _ = connection.Close() })
+	defer stop()
+	var process *experiment.Process
+	select {
+	case process = <-o.process:
+	case <-o.ctx.Done():
+		o.result <- referenceNodeTargetResult{Err: context.Cause(o.ctx)}
+		return
+	}
+	if _, err := io.WriteString(connection, "observe\n"); err != nil {
+		o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
+		return
 	}
 	if unix, ok := connection.(*net.UnixConn); ok {
-		if err = unix.CloseWrite(); err != nil {
-			return referenceNodeTargetEvidence{}, errors.Join(err, connection.Close())
+		if err := unix.CloseWrite(); err != nil {
+			o.result <- referenceNodeTargetResult{Err: errors.Join(err, connection.Close())}
+			return
 		}
 	}
 	var point mithrilidentity.Point
-	err = errors.Join(json.NewDecoder(connection).Decode(&point), connection.Close())
+	err := errors.Join(json.NewDecoder(connection).Decode(&point), connection.Close())
 	if err != nil {
-		return referenceNodeTargetEvidence{}, err
+		o.result <- referenceNodeTargetResult{Err: err}
+		return
 	}
-	if point != target {
-		return referenceNodeTargetEvidence{}, fmt.Errorf("unexpected target: %+v", point)
+	if point != o.target {
+		o.result <- referenceNodeTargetResult{Err: fmt.Errorf("unexpected target: %+v", point)}
+		return
 	}
-	return referenceNodeTargetEvidence{
-		Source: "node-to-client", Point: point, ObservedAt: time.Now(),
-	}, nil
+	observed := time.Now()
+	o.result <- referenceNodeTargetResult{Evidence: referenceNodeTargetEvidence{
+		Source: "node-to-client", Endpoint: o.socket, Session: 1,
+		Occurrence: 1, Point: point, ObservedAt: observed.UTC(),
+		ObservedMonotonicNS: observed.Sub(o.started).Nanoseconds(),
+		Controller:          o.controller,
+		PeerCredentials: experiment.UnixPeerCredentials{
+			PID: process.Identity.PID,
+		},
+		Process:           process.Identity,
+		ProcessGeneration: process.Spec.Generation,
+		HostClock:         experiment.ReadHostClockPair(),
+		Clock: experiment.ClockQuality{
+			At: time.Now().UTC(), Synchronized: true,
+		},
+		observerStarted: o.started,
+	}}
 }
 
-func awaitReferenceNodeFixtureCompletion(
+func (o *referenceNodeFixtureTargetObserver) Bind(process *experiment.Process) error {
+	if process == nil {
+		return errors.New("fixture target observer lacks process")
+	}
+	select {
+	case o.process <- process:
+		return nil
+	default:
+		return errors.New("fixture target observer process changed")
+	}
+}
+
+func (o *referenceNodeFixtureTargetObserver) Wait(
 	ctx context.Context,
+) (referenceNodeTargetEvidence, error) {
+	select {
+	case result := <-o.result:
+		return result.Evidence, result.Err
+	case <-ctx.Done():
+		select {
+		case result := <-o.result:
+			return result.Evidence, result.Err
+		default:
+			return referenceNodeTargetEvidence{}, context.Cause(ctx)
+		}
+	}
+}
+
+func (o *referenceNodeFixtureTargetObserver) Stop() {
+	o.stopOnce.Do(o.cancel)
+}
+
+type mutatingReferenceNodeTargetObserver struct {
+	referenceNodeTargetObserver
+	mutate func(referenceNodeTargetEvidence) referenceNodeTargetEvidence
+}
+
+type exitFirstReferenceNodeTargetObserver struct {
+	referenceNodeTargetObserver
+	process *experiment.Process
+}
+
+func (o *exitFirstReferenceNodeTargetObserver) Bind(
 	process *experiment.Process,
-) (time.Time, error) {
+) error {
+	if err := o.referenceNodeTargetObserver.Bind(process); err != nil {
+		return err
+	}
+	o.process = process
+	return nil
+}
+
+func (o *exitFirstReferenceNodeTargetObserver) Wait(
+	ctx context.Context,
+) (referenceNodeTargetEvidence, error) {
+	evidence, err := o.referenceNodeTargetObserver.Wait(ctx)
+	if err != nil {
+		return evidence, err
+	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if completedAt, completed := process.CompletionTime(); completed {
-			return completedAt, nil
+		if _, completed := o.process.CompletionTime(); completed {
+			return evidence, nil
 		}
 		select {
 		case <-ctx.Done():
-			return time.Time{}, context.Cause(ctx)
+			return referenceNodeTargetEvidence{}, context.Cause(ctx)
 		case <-ticker.C:
 		}
+	}
+}
+
+func (o mutatingReferenceNodeTargetObserver) Wait(
+	ctx context.Context,
+) (referenceNodeTargetEvidence, error) {
+	evidence, err := o.referenceNodeTargetObserver.Wait(ctx)
+	if err == nil {
+		evidence = o.mutate(evidence)
+	}
+	return evidence, err
+}
+
+func mutateReferenceNodeTargetObserver(
+	start referenceNodeTargetObserverFactory,
+	mutate func(referenceNodeTargetEvidence) referenceNodeTargetEvidence,
+) referenceNodeTargetObserverFactory {
+	return func(
+		ctx context.Context,
+		socket string,
+		target mithrilidentity.Point,
+		journal *experiment.Journal,
+	) (referenceNodeTargetObserver, error) {
+		observer, err := start(ctx, socket, target, journal)
+		if err != nil {
+			return nil, err
+		}
+		return mutatingReferenceNodeTargetObserver{
+			referenceNodeTargetObserver: observer,
+			mutate:                      mutate,
+		}, nil
 	}
 }
 
@@ -533,6 +674,63 @@ func TestReferenceNodePlanPinsWorkbenchProcessesAndPreparedDatabases(t *testing.
 	plan.Explorer.DatabaseResult.SnapshotInfoData = []byte("changed")
 	_, _, err = validateReferenceChainSyncNodePlan(plan, tracer)
 	require.ErrorContains(t, err, "prepared ChainDB")
+}
+
+func TestReferenceNodePlanRequiresLiveResourceLease(t *testing.T) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	require.NoError(t, plan.Resources.Close())
+	_, _, err := validateReferenceChainSyncNodePlan(plan, tracer)
+	require.ErrorContains(t, err, "resource lease differs")
+}
+
+func TestReferenceNodeLifecycleClosesResourcesWithoutDeadline(t *testing.T) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	serverPort, explorerPort := plan.ChainDBServerPort, plan.ExplorerPort
+	_, err := runReferenceChainSyncNodes(
+		context.Background(),
+		plan,
+		tracer,
+		experiment.NewJournal(io.Discard),
+	)
+	require.ErrorContains(t, err, "requires a declared deadline")
+	require.Error(t, plan.Resources.Validate(
+		plan.ArtifactDirectory,
+		serverPort,
+		explorerPort,
+	))
+}
+
+func TestReferenceNodeLifecycleClosesResourcesForInvalidPlan(t *testing.T) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	serverPort, explorerPort := plan.ChainDBServerPort, plan.ExplorerPort
+	plan.ExplorerPort = plan.ChainDBServerPort
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := runReferenceChainSyncNodes(
+		ctx,
+		plan,
+		tracer,
+		experiment.NewJournal(io.Discard),
+	)
+	require.ErrorContains(t, err, "incomplete reference node lifecycle declaration")
+	require.Error(t, plan.Resources.Validate(
+		plan.ArtifactDirectory,
+		serverPort,
+		explorerPort,
+	))
+}
+
+func TestReferenceNodeLifecycleRetainsEarlyResourceCleanupError(t *testing.T) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	require.NoError(t, plan.Resources.file.Close())
+	_, err := runReferenceChainSyncNodes(
+		context.Background(),
+		plan,
+		tracer,
+		experiment.NewJournal(io.Discard),
+	)
+	require.ErrorContains(t, err, "requires a declared deadline")
+	require.ErrorContains(t, err, "bad file descriptor")
 }
 
 func TestReferenceNodePlanRejectsRehashedSemanticDrift(t *testing.T) {
@@ -679,8 +877,19 @@ func TestReferenceNodeLifecycleOwnsReadinessCompletionAndEvidence(t *testing.T) 
 	require.False(t, artifact.Explorer.OwnerTerminated)
 	require.Equal(t, "node-to-client", artifact.Explorer.Target.Source)
 	require.Equal(t, referenceChainSyncProfile(plan.Profile).ChainDBServer.CertifiedPrefix.Tip, artifact.Explorer.Target.Point)
+	require.Positive(t, artifact.Explorer.Target.Session)
+	require.Positive(t, artifact.Explorer.Target.Occurrence)
+	require.Equal(t, plan.Explorer.Generation, artifact.Explorer.Target.ProcessGeneration)
+	require.Equal(t, artifact.Explorer.Process, artifact.Explorer.Target.Process)
+	require.Equal(t, artifact.Explorer.Process.PID, artifact.Explorer.Target.PeerCredentials.PID)
+	require.Equal(t, artifact.Explorer.Target.Controller.BootID, artifact.Explorer.Target.Process.BootID)
+	require.Equal(t, artifact.Explorer.Target.Controller.NetworkNamespace, artifact.Explorer.Target.Process.NetworkNamespace)
+	require.Equal(t, artifact.Explorer.Target.Controller.TimeNamespace, artifact.Explorer.Target.Process.TimeNamespace)
+	require.Empty(t, artifact.Explorer.Target.HostClock.Error)
+	require.NotZero(t, artifact.Explorer.Target.Clock.At)
 	require.False(t, artifact.Explorer.ExitedAt.IsZero())
 	require.False(t, artifact.Explorer.Target.ObservedAt.After(artifact.Explorer.ExitedAt))
+	require.LessOrEqual(t, artifact.Explorer.Target.ObservedMonotonicNS, artifact.Explorer.ExitedMonotonicNS)
 	require.NotEmpty(t, artifact.ChainDBServer.PreparedLedgerSnapshots)
 	require.NotEmpty(t, artifact.ChainDBServer.SnapshotInfoSHA256)
 	require.NotEmpty(t, artifact.ChainDBServer.GCStats.SHA256)
@@ -689,22 +898,55 @@ func TestReferenceNodeLifecycleOwnsReadinessCompletionAndEvidence(t *testing.T) 
 	require.Contains(t, journalData.String(), `"kind":"reference.nodes.final"`)
 }
 
-func TestReferenceNodeLifecycleAcceptsImmediateExitAfterEvidence(t *testing.T) {
+func TestReferenceNodeLifecycleStartsObserverBeforeExplorer(t *testing.T) {
 	plan, tracer := referenceNodeTestPlan(t, "success")
-	plan.ObserveTarget = func(
+	start := plan.StartTargetObserver
+	started := false
+	plan.StartTargetObserver = func(
 		ctx context.Context,
 		socket string,
 		target mithrilidentity.Point,
-		process *experiment.Process,
-	) (referenceNodeTargetEvidence, error) {
-		evidence, err := observeReferenceNodeFixtureTarget(
-			ctx, socket, target, process,
-		)
-		if err != nil {
-			return evidence, err
+		journal *experiment.Journal,
+	) (referenceNodeTargetObserver, error) {
+		_, err := os.Lstat(socket)
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.Join(
+				errors.New("target observer started after explorer endpoint"),
+				err,
+			)
 		}
-		_, err = awaitReferenceNodeFixtureCompletion(ctx, process)
-		return evidence, err
+		started = true
+		return start(ctx, socket, target, journal)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	artifact, err := runReferenceChainSyncNodes(
+		ctx,
+		plan,
+		tracer,
+		experiment.NewJournal(io.Discard),
+	)
+	require.NoError(t, err)
+	require.True(t, started)
+	require.True(t, artifact.Complete)
+}
+
+func TestReferenceNodeLifecycleAcceptsImmediateExitAfterEvidence(t *testing.T) {
+	plan, tracer := referenceNodeTestPlan(t, "success")
+	start := plan.StartTargetObserver
+	plan.StartTargetObserver = func(
+		ctx context.Context,
+		socket string,
+		target mithrilidentity.Point,
+		journal *experiment.Journal,
+	) (referenceNodeTargetObserver, error) {
+		observer, err := start(ctx, socket, target, journal)
+		if err != nil {
+			return nil, err
+		}
+		return &exitFirstReferenceNodeTargetObserver{
+			referenceNodeTargetObserver: observer,
+		}, nil
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -742,20 +984,15 @@ func TestReferenceNodeLifecycleRejectsUnsuccessfulTargetExit(t *testing.T) {
 
 func TestReferenceNodeLifecycleRejectsInexactTargetEvidence(t *testing.T) {
 	plan, tracer := referenceNodeTestPlan(t, "success")
-	plan.ObserveTarget = func(
-		ctx context.Context,
-		socket string,
-		target mithrilidentity.Point,
-		process *experiment.Process,
-	) (referenceNodeTargetEvidence, error) {
-		evidence, err := observeReferenceNodeFixtureTarget(
-			ctx, socket, target, process,
-		)
-		evidence.Point = mithrilidentity.Point{
-			Slot: 1, Hash: strings.Repeat("0", 64),
-		}
-		return evidence, err
-	}
+	plan.StartTargetObserver = mutateReferenceNodeTargetObserver(
+		plan.StartTargetObserver,
+		func(evidence referenceNodeTargetEvidence) referenceNodeTargetEvidence {
+			evidence.Point = mithrilidentity.Point{
+				Slot: 1, Hash: strings.Repeat("0", 64),
+			}
+			return evidence
+		},
+	)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	artifact, err := runReferenceChainSyncNodes(ctx, plan, tracer, experiment.NewJournal(io.Discard))
@@ -765,22 +1002,13 @@ func TestReferenceNodeLifecycleRejectsInexactTargetEvidence(t *testing.T) {
 
 func TestReferenceNodeLifecycleRejectsEvidenceAfterExit(t *testing.T) {
 	plan, tracer := referenceNodeTestPlan(t, "success")
-	plan.ObserveTarget = func(
-		ctx context.Context,
-		socket string,
-		target mithrilidentity.Point,
-		process *experiment.Process,
-	) (referenceNodeTargetEvidence, error) {
-		evidence, err := observeReferenceNodeFixtureTarget(
-			ctx, socket, target, process,
-		)
-		if err != nil {
-			return evidence, err
-		}
-		exitedAt, err := awaitReferenceNodeFixtureCompletion(ctx, process)
-		evidence.ObservedAt = exitedAt.Add(time.Nanosecond)
-		return evidence, err
-	}
+	plan.StartTargetObserver = mutateReferenceNodeTargetObserver(
+		plan.StartTargetObserver,
+		func(evidence referenceNodeTargetEvidence) referenceNodeTargetEvidence {
+			evidence.ObservedMonotonicNS = int64(time.Hour)
+			return evidence
+		},
+	)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	artifact, err := runReferenceChainSyncNodes(
@@ -790,15 +1018,67 @@ func TestReferenceNodeLifecycleRejectsEvidenceAfterExit(t *testing.T) {
 	require.False(t, artifact.Complete)
 }
 
+func TestReferenceNodeLifecycleRejectsUnqualifiedClock(t *testing.T) {
+	tests := map[string]func(*experiment.ClockQuality){
+		"read error": func(clock *experiment.ClockQuality) {
+			clock.Error = "clock read failed"
+		},
+		"unsynchronized": func(clock *experiment.ClockQuality) {
+			clock.Synchronized = false
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			plan, tracer := referenceNodeTestPlan(t, "success")
+			plan.StartTargetObserver = mutateReferenceNodeTargetObserver(
+				plan.StartTargetObserver,
+				func(evidence referenceNodeTargetEvidence) referenceNodeTargetEvidence {
+					mutate(&evidence.Clock)
+					return evidence
+				},
+			)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			artifact, err := runReferenceChainSyncNodes(
+				ctx,
+				plan,
+				tracer,
+				experiment.NewJournal(io.Discard),
+			)
+			require.ErrorContains(t, err, "lacks clock qualification")
+			require.False(t, artifact.Complete)
+		})
+	}
+}
+
 func TestReferenceNodeCompletionRequiresDeadlineMembership(t *testing.T) {
 	target := mithrilidentity.Point{Slot: 10, Hash: strings.Repeat("a", 64)}
-	observedAt := time.Now()
+	started := time.Now()
+	observedAt := started.Add(time.Second)
 	exitedAt := observedAt.Add(time.Second)
-	err := validateReferenceNodeTargetCompletion(
+	identity, err := experiment.InspectProcess(os.Getpid())
+	require.NoError(t, err)
+	process := &experiment.Process{
+		Spec: experiment.ProcessSpec{Generation: 1}, Identity: identity,
+	}
+	_, err = validateReferenceNodeTargetCompletion(
 		referenceNodeTargetEvidence{
-			Source: "node-to-client", Point: target, ObservedAt: observedAt,
+			Source: "node-to-client", Endpoint: "/tmp/reference.socket",
+			Session: 1, Occurrence: 1, Point: target,
+			ObservedAt: observedAt.UTC(), ObservedMonotonicNS: int64(time.Second),
+			Controller: identity, Process: identity, ProcessGeneration: 1,
+			PeerCredentials: experiment.UnixPeerCredentials{
+				PID: identity.PID,
+			},
+			HostClock: experiment.ReadHostClockPair(),
+			Clock: experiment.ClockQuality{
+				At: time.Now().UTC(), Synchronized: true,
+			},
+			observerStarted: started,
 		},
 		target,
+		"/tmp/reference.socket",
+		process,
 		exitedAt,
 		exitedAt.Add(-time.Nanosecond),
 	)

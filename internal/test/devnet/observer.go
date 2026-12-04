@@ -60,17 +60,19 @@ type ChainObservers struct {
 	magic     uint32
 	logf      func(format string, args ...any)
 
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
-	journal       *experiment.Journal
-	errMu         sync.Mutex
-	err           error
-	sink          func(ChainObservation) error
-	nodeToClient  bool
-	done          <-chan struct{}
-	readyMu       sync.Mutex
-	selectedReady chan struct{}
-	selectedAtTip map[string]bool
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	journal        *experiment.Journal
+	errMu          sync.Mutex
+	err            error
+	sink           func(ChainObservation) error
+	nodeToClient   bool
+	attestUnixPeer bool
+	done           <-chan struct{}
+	joined         chan struct{}
+	readyMu        sync.Mutex
+	selectedReady  chan struct{}
+	selectedAtTip  map[string]bool
 }
 
 // ChainObservation identifies a received header or a full intersection/rollback
@@ -83,6 +85,14 @@ type ChainObservation struct {
 	Header  *ObservedHeader
 	Point   *ChainPoint
 	Tip     ChainTip
+	Peer    *ChainPeerIdentity
+}
+
+// ChainPeerIdentity binds one actual Unix session's kernel credentials to the
+// full process generation present when that session was established.
+type ChainPeerIdentity struct {
+	Credentials experiment.UnixPeerCredentials
+	Process     experiment.ProcessIdentity
 }
 
 // ObserverOption configures evidence collection for controlled experiments.
@@ -123,6 +133,13 @@ func WithSelectedChainProtocol() ObserverOption {
 	return func(o *ChainObservers) { o.nodeToClient = true }
 }
 
+// WithUnixPeerIdentity attests the actual Unix session peer and attaches its
+// full process generation to each observation. Other observer modes keep their
+// existing connection behavior.
+func WithUnixPeerIdentity() ObserverOption {
+	return func(o *ChainObservers) { o.attestUnixPeer = true }
+}
+
 // StartObservers opens a ChainSync session to every endpoint and follows
 // each node's chain until Stop is called or ctx is cancelled. Sessions
 // reconnect on their own, so a node that is stopped and started again
@@ -151,6 +168,7 @@ func StartObservers(
 		logf:          logf,
 		cancel:        cancel,
 		done:          runCtx.Done(),
+		joined:        make(chan struct{}),
 		selectedReady: make(chan struct{}),
 		selectedAtTip: make(map[string]bool),
 	}
@@ -164,6 +182,10 @@ func StartObservers(
 			o.follow(runCtx, ep)
 		}(ep)
 	}
+	go func() {
+		o.wg.Wait()
+		close(o.joined)
+	}()
 	return o
 }
 
@@ -235,8 +257,11 @@ func (o *ChainObservers) Endpoint(node string) (NodeEndpoint, bool) {
 // Stop tears every session down and waits for the goroutines to exit.
 func (o *ChainObservers) Stop() {
 	o.cancel()
-	o.wg.Wait()
+	<-o.joined
 }
+
+// Joined closes only after every session and its protocol callbacks return.
+func (o *ChainObservers) Joined() <-chan struct{} { return o.joined }
 
 // follow keeps one node's session alive for the life of the scenario.
 func (o *ChainObservers) follow(ctx context.Context, ep NodeEndpoint) {
@@ -301,6 +326,25 @@ func (o *ChainObservers) session(
 	}
 	stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
 	defer stop()
+	var peer *ChainPeerIdentity
+	if o.attestUnixPeer && network == "unix" {
+		unixConn, ok := rawConn.(*net.UnixConn)
+		if !ok {
+			return false, errors.New("selected-chain endpoint is not a Unix stream")
+		}
+		credentials, credentialErr := experiment.ReadUnixPeerCredentials(unixConn)
+		if credentialErr != nil {
+			return false, fmt.Errorf("read selected-chain peer credentials: %w", credentialErr)
+		}
+		identity, identityErr := experiment.InspectProcess(credentials.PID)
+		if identityErr != nil {
+			return false, fmt.Errorf("inspect selected-chain peer process: %w", identityErr)
+		}
+		if identity.PID != credentials.PID {
+			return false, errors.New("selected-chain peer process identity changed")
+		}
+		peer = &ChainPeerIdentity{Credentials: credentials, Process: identity}
+	}
 
 	rollForward := func(
 		_ chainsync.CallbackContext,
@@ -350,7 +394,7 @@ func (o *ChainObservers) session(
 		if err := o.record(ep.Name, session, "chain.roll_forward", at, data); err != nil {
 			return err
 		}
-		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_forward", At: at, Header: &observed, Tip: tipFrom(tip)}); err != nil {
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_forward", At: at, Header: &observed, Tip: tipFrom(tip), Peer: peer}); err != nil {
 			return err
 		}
 		chain.RollForward(
@@ -369,7 +413,7 @@ func (o *ChainObservers) session(
 		if err := o.record(ep.Name, session, "chain.roll_backward", at, map[string]any{"point": observedPoint, "tip": tipFrom(tip)}); err != nil {
 			return err
 		}
-		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_backward", At: at, Point: &observedPoint, Tip: tipFrom(tip)}); err != nil {
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "roll_backward", At: at, Point: &observedPoint, Tip: tipFrom(tip), Peer: peer}); err != nil {
 			return err
 		}
 		chain.RollBackward(
@@ -388,7 +432,7 @@ func (o *ChainObservers) session(
 		if err := o.record(ep.Name, session, "chain.intersect", at, map[string]any{"point": observedPoint, "tip": tipFrom(tip)}); err != nil {
 			return err
 		}
-		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "intersect", At: at, Point: &observedPoint, Tip: tipFrom(tip)}); err != nil {
+		if err := o.collect(ChainObservation{Node: ep.Name, Session: session, Kind: "intersect", At: at, Point: &observedPoint, Tip: tipFrom(tip), Peer: peer}); err != nil {
 			return err
 		}
 		chain.ReconcileIntersection(

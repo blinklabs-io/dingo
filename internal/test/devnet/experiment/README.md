@@ -208,12 +208,25 @@ configuration, exact topology and five genesis inputs. It starts the ChainDB
 server before the explorer and requires live process identity, an open prepared
 state tree, the owned loopback listener and the owned node socket for each role.
 Independent node-to-client evidence must match the exact target slot and hash
-before the explorer exits naturally. Owner shutdown then seals runtime gcstats,
+before the explorer exits naturally. The selected-chain follower starts its
+retry loop before explorer launch, stops reconnecting when either the exact
+target or the owned process exit is observed, and accepts an exit race only
+when the same session already recorded the exact point and all observer
+callbacks have joined. The actual Unix session supplies kernel peer
+credentials and resolves that peer's full process generation before following
+ChainSync; exact evidence requires it to match the managed explorer. It retains
+boot, network and time namespaces together with the controller identity,
+monotonic occurrence, paired host clock and synchronized kernel clock
+qualification. Owner shutdown then seals runtime gcstats,
 new ledger snapshots and unchanged prepared snapshots before the tracer is
 sealed. Its plan ports are caller-declared distinct values; this adapter does
-not acquire or isolate them or the other run resources. It also does not
-materialize production inputs, wire a production node-to-client observer with
-attested source identity and controller/host clock alignment, compose the
+not choose them. The plan requires a cooperative port-pair lease acquired
+before port-bearing configuration and topology materialization, and retains it
+through both node teardowns. The child processes perform the only network bind;
+an unrelated host occupant therefore causes a safe startup failure rather than
+false endpoint ownership, which is still checked against the exact process.
+The adapter does not materialize production inputs, acquire that lease for a
+production caller, compose the
 upstream tracer -> explorer database preparation -> server database preparation
 -> server -> explorer sequence, or run completed-trial reduction that reopens
 and rehashes sealed artifacts. The tracer-backed profiles also lack their IO

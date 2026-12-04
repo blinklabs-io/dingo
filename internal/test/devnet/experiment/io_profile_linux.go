@@ -990,8 +990,7 @@ const (
 	// IOProfileChainSyncTracerExecutionBlocker names every contract not composed
 	// by the standalone tracer and managed-node adapters.
 	IOProfileChainSyncTracerExecutionBlocker = "reference input materialization, " +
-		"unique port and resource acquisition or isolation, production node-to-" +
-		"client target observation with controller/host clock and source identity, " +
+		"pre-materialization managed resource lease acquisition, " +
 		"exact tracer-to-explorer-" +
 		"preparation-to-server-preparation-to-server-to-explorer composition, " +
 		"completed-trial reduction with artifact reopen and rehash, " +
