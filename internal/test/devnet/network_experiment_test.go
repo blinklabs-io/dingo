@@ -80,7 +80,9 @@ func TestNetworkExperimentAcceptsDeclaredMeasuredTopologies(t *testing.T) {
 	}
 }
 
-func TestNetworkExperimentRejectsChainSyncBeforeGenericNodeErrors(t *testing.T) {
+func TestNetworkExperimentRejectsChainSyncBeforeGenericNodeErrors(
+	t *testing.T,
+) {
 	t.Parallel()
 	plan := topologyExperiment(
 		topologyExperimentNode("fetcher", 5101, true, true),
@@ -94,6 +96,24 @@ func TestNetworkExperimentRejectsChainSyncBeforeGenericNodeErrors(t *testing.T) 
 		plan.Validate(),
 		"IO ChainSync execution is unavailable: "+
 			experiment.IOProfileChainSyncExecutionBlocker,
+	)
+}
+
+func TestNetworkExperimentNamesTracerChainSyncBlocker(t *testing.T) {
+	t.Parallel()
+	plan := topologyExperiment(
+		topologyExperimentNode("fetcher", 5101, true, true),
+		topologyExperimentNode("server", 5102, false, false),
+	)
+	plan.IOProfile = &experiment.IOProfileResolution{
+		Name:     "chainsync-early-byron",
+		Scenario: "chainsync",
+	}
+	require.EqualError(
+		t,
+		plan.Validate(),
+		"IO ChainSync execution is unavailable: "+
+			experiment.IOProfileChainSyncTracerExecutionBlocker,
 	)
 }
 
@@ -374,9 +394,11 @@ func TestIOGeneratorDestinationsCoverEveryMeasuredProducer(t *testing.T) {
 			Target: "dingo", Endpoint: "127.0.0.1:5101", ProfileName: "node-0",
 		}},
 	}
-	plan.IOProfile = &experiment.IOProfileResolution{Topology: experiment.IOProfileTopology{
-		Hosts: 2,
-	}}
+	plan.IOProfile = &experiment.IOProfileResolution{
+		Topology: experiment.IOProfileTopology{
+			Hosts: 2,
+		},
+	}
 	plan.Generator.Destinations = nil
 	require.ErrorContains(
 		t,
@@ -445,13 +467,27 @@ func TestIOPlutusWorkloadBindsResolvedGeneratorArtifact(t *testing.T) {
 			ProfileName:           "plutuscall-loop",
 			GeneratorScriptSHA256: digest,
 			Budget: experiment.PlutusBudgetSummary{
-				BudgetPerBlock:   experiment.PlutusExecutionUnits{Memory: 62, Steps: 200},
-				BudgetPerTx:      experiment.PlutusExecutionUnits{Memory: 14, Steps: 100},
-				BudgetPerTxInput: experiment.PlutusExecutionUnits{Memory: 14, Steps: 100},
-				BudgetStrategy:   json.RawMessage(`{"tag":"TargetTxExpenditure"}`),
-				BudgetTarget:     experiment.PlutusExecutionUnits{Memory: 14, Steps: 100},
-				ScriptID:         "fallback: Loop.plutus",
-				ScriptArgDatum:   json.RawMessage(`{"int":0}`),
+				BudgetPerBlock: experiment.PlutusExecutionUnits{
+					Memory: 62,
+					Steps:  200,
+				},
+				BudgetPerTx: experiment.PlutusExecutionUnits{
+					Memory: 14,
+					Steps:  100,
+				},
+				BudgetPerTxInput: experiment.PlutusExecutionUnits{
+					Memory: 14,
+					Steps:  100,
+				},
+				BudgetStrategy: json.RawMessage(
+					`{"tag":"TargetTxExpenditure"}`,
+				),
+				BudgetTarget: experiment.PlutusExecutionUnits{
+					Memory: 14,
+					Steps:  100,
+				},
+				ScriptID:       "fallback: Loop.plutus",
+				ScriptArgDatum: json.RawMessage(`{"int":0}`),
 				ScriptArgRedeemer: json.RawMessage(
 					`{"int":1003777}`,
 				),

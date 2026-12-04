@@ -250,6 +250,13 @@ func (s ProcessSpec) validate() error {
 	return nil
 }
 
+// Validate checks every static process and input identity before a controller
+// performs any preparation work. StartProcess repeats the same checks at the
+// launch boundary.
+func (s ProcessSpec) Validate() error {
+	return s.validate()
+}
+
 func verifyProcess(s ProcessSpec, id ProcessIdentity) error {
 	wantDirectory, err := os.Stat(s.Directory)
 	if err != nil {

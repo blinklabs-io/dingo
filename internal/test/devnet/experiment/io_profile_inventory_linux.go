@@ -123,6 +123,11 @@ var (
 		Reason: "reference ChainSync coordinates and certified immutable-prefix identities are represented; " +
 			IOProfileChainSyncExecutionBlocker,
 	}
+	chainsyncTracerProfileResolution = IOProfileResolutionInputContract{
+		State: IOProfileResolutionMissingContract,
+		Reason: "reference ChainSync coordinates and certified immutable-prefix identities are represented; " +
+			IOProfileChainSyncTracerExecutionBlocker,
+	}
 	idleProfileResolution = IOProfileResolutionInputContract{
 		State:  IOProfileResolutionInputsRepresented,
 		Reason: "required resolved inputs are represented",
@@ -711,9 +716,12 @@ func (s IOProfileResolutionInputContract) validate(
 		)
 	}
 	switch s.State {
-	case IOProfileResolutionInputsRepresented, IOProfileResolutionMissingContract:
+	case IOProfileResolutionInputsRepresented,
+		IOProfileResolutionMissingContract:
 		if applicability.Disposition != IOProfileApplicabilityInScope {
-			return errors.New("resolution input contract requires an in-scope profile")
+			return errors.New(
+				"resolution input contract requires an in-scope profile",
+			)
 		}
 	case IOProfileResolutionNotApplicable:
 		if applicability.Disposition != IOProfileApplicabilityNotApplicable {
@@ -800,9 +808,14 @@ func chainSyncProfileNames(
 	for index := range ret {
 		reference, ok := ioProfileChainSyncReferences[ret[index].Name]
 		if !ok {
-			panic("missing pinned ChainSync reference shape for " + ret[index].Name)
+			panic(
+				"missing pinned ChainSync reference shape for " + ret[index].Name,
+			)
 		}
 		ret[index].ChainSyncReference = &reference
+		if !strings.HasSuffix(ret[index].Name, "-notracer") {
+			ret[index].ResolutionInputContract = chainsyncTracerProfileResolution
+		}
 	}
 	return ret
 }

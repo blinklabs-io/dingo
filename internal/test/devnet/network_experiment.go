@@ -62,6 +62,14 @@ type GeneratorPrelaunch struct {
 	SystemStart time.Time `json:"system_start"`
 }
 
+// ChainSyncPreparedPlan selects the two managed Dingo processes that consume
+// the pinned ChainSync roles. The role coordinates and full points remain in
+// IOProfile. This plan only binds those immutable identities to runtime nodes.
+type ChainSyncPreparedPlan struct {
+	ChainDBServer string `json:"chaindb_server"`
+	Explorer      string `json:"explorer"`
+}
+
 // NetworkExperiment declares one fixed trial. Independent repetitions use new
 // artifact directories and restored state, never Go benchmark calibration.
 type NetworkExperiment struct {
@@ -93,6 +101,7 @@ type NetworkExperiment struct {
 	BodyArchive               []experiment.BlockArtifact      `json:"body_archive,omitempty"`
 	IOProfile                 *experiment.IOProfileResolution `json:"io_profile,omitempty"`
 	IOAnalysis                *experiment.IOAnalysisPlan      `json:"io_analysis,omitempty"`
+	ChainSyncPrepared         *ChainSyncPreparedPlan          `json:"chainsync_prepared,omitempty"`
 }
 
 // LoadNetworkExperiment rejects unknown configuration rather than silently
@@ -123,9 +132,9 @@ func (p NetworkExperiment) Validate() error {
 		p.MeasurementNS < int64(time.Second) ||
 		p.ReadinessNS <= 0 ||
 		p.DrainNS <= 0 ||
-		p.StabilityBlocks == 0 ||
 		p.HostCachePolicy == "" ||
-		p.BodyQueueCapacity <= 0 {
+		(p.ChainSyncPrepared == nil &&
+			(p.StabilityBlocks == 0 || p.BodyQueueCapacity <= 0)) {
 		return errors.New(
 			"incomplete fixed-trial, stability or cache declaration",
 		)
@@ -140,11 +149,20 @@ func (p NetworkExperiment) Validate() error {
 			"host cache treatment must be declared uncontrolled; the runner does not evict or certify host page caches",
 		)
 	}
-	if p.IOProfile != nil && p.IOProfile.Scenario == "chainsync" {
+	if p.IOProfile != nil && p.IOProfile.Scenario == "chainsync" &&
+		p.ChainSyncPrepared == nil {
+		blocker := experiment.IOProfileChainSyncExecutionBlocker
+		if p.IOProfile.Name != "" &&
+			!strings.HasSuffix(p.IOProfile.Name, "-notracer") {
+			blocker = experiment.IOProfileChainSyncTracerExecutionBlocker
+		}
 		return fmt.Errorf(
 			"IO ChainSync execution is unavailable: %s",
-			experiment.IOProfileChainSyncExecutionBlocker,
+			blocker,
 		)
+	}
+	if p.ChainSyncPrepared != nil {
+		return p.validatePreparedChainSync()
 	}
 	if p.Termination != nil {
 		if err := p.Termination.Validate(); err != nil {
@@ -357,7 +375,9 @@ func (p NetworkExperiment) Validate() error {
 		for _, destination := range destinations {
 			if destinationTargets[destination.Target] ||
 				destinationEndpoints[destination.Endpoint] {
-				return errors.New("generator has duplicate or ambiguous destinations")
+				return errors.New(
+					"generator has duplicate or ambiguous destinations",
+				)
 			}
 			destinationTargets[destination.Target] = true
 			destinationEndpoints[destination.Endpoint] = true
@@ -377,11 +397,15 @@ func (p NetworkExperiment) Validate() error {
 				}
 			}
 			if !matched {
-				return errors.New("generator destination is not an exact eligible node")
+				return errors.New(
+					"generator destination is not an exact eligible node",
+				)
 			}
 		}
 		if !primaryDestination {
-			return errors.New("generator target is not one of its exact destinations")
+			return errors.New(
+				"generator target is not one of its exact destinations",
+			)
 		}
 		if p.IOProfile != nil {
 			if uint64(len(destinations)) != p.IOProfile.Topology.Hosts {
@@ -624,6 +648,9 @@ func RunNetworkExperiment(
 	tb.Helper()
 	if err := p.Validate(); err != nil {
 		return err
+	}
+	if p.ChainSyncPrepared != nil {
+		return runPreparedChainSyncProduction(tb, ctx, p)
 	}
 	runCtx, failRun := context.WithCancelCause(ctx)
 	defer failRun(nil)

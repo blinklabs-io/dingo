@@ -165,7 +165,12 @@ func FuzzRawBlockTransactionValidity(f *testing.F) {
 		}
 		for i, valid := range validity {
 			if valid == listed[i] {
-				t.Fatalf("transaction %d valid=%t, listed=%t", i, valid, listed[i])
+				t.Fatalf(
+					"transaction %d valid=%t, listed=%t",
+					i,
+					valid,
+					listed[i],
+				)
 			}
 		}
 	})
@@ -1691,6 +1696,76 @@ func TestLoadWithImmutableDBReadsSuppliedVerifiedDatabase(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, wantTip.Slot, gotTip.Point.Slot)
 	assert.Equal(t, wantTip.Hash, gotTip.Point.Hash)
+
+	wrong := ocommon.NewPoint(
+		wantTip.Slot,
+		append([]byte(nil), wantTip.Hash...),
+	)
+	wrong.Hash[0] ^= 0xff
+	wrongDB := newTestDB(t)
+	err = LoadWithImmutableDBAtPoint(
+		t.Context(),
+		&config.Config{Network: "preview", DatabasePath: t.TempDir()},
+		slog.New(slog.NewTextHandler(io.Discard, nil)), imm, wrongDB, wrong,
+	)
+	require.ErrorContains(t, err, "differs from required point")
+}
+
+func TestValidateLoadedPointStateRequiresEveryPersistedSource(t *testing.T) {
+	t.Parallel()
+	expected := ocommon.NewPoint(42, bytes.Repeat([]byte{0x42}, 32))
+	matching := func() loadedPointState {
+		return loadedPointState{
+			chain: expected, ledger: expected, database: expected,
+			utxo: expected, utxoPresent: true,
+		}
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*loadedPointState)
+		want   string
+	}{
+		{
+			name: "chain", want: "loaded chain point differs",
+			mutate: func(s *loadedPointState) {
+				s.chain.Hash = bytes.Repeat([]byte{0x01}, 32)
+			},
+		},
+		{
+			name: "ledger", want: "loaded ledger point differs",
+			mutate: func(s *loadedPointState) {
+				s.ledger.Hash = bytes.Repeat([]byte{0x02}, 32)
+			},
+		},
+		{
+			name: "database", want: "loaded database point differs",
+			mutate: func(s *loadedPointState) {
+				s.database.Hash = bytes.Repeat([]byte{0x03}, 32)
+			},
+		},
+		{
+			name: "UTxO", want: "loaded UTxO point differs",
+			mutate: func(s *loadedPointState) {
+				s.utxo.Hash = bytes.Repeat([]byte{0x04}, 32)
+			},
+		},
+		{
+			name: "UTxO absent", want: "loaded UTxO point is absent",
+			mutate: func(s *loadedPointState) { s.utxoPresent = false },
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			state := matching()
+			test.mutate(&state)
+			require.ErrorContains(
+				t,
+				validateLoadedPointState(expected, state),
+				test.want,
+			)
+		})
+	}
+	require.NoError(t, validateLoadedPointState(expected, matching()))
 }
 
 func TestLoadWithImmutableDBRefusesNil(t *testing.T) {
@@ -1936,7 +2011,12 @@ func TestLoadBlobsWithDBRetiresCommittedChunks(t *testing.T) {
 	require.NoError(t, err)
 	assert.Positive(t, result.BlocksCopied)
 	require.NotEmpty(t, recorded)
-	assert.Len(t, recorded, 2, "retirement should batch the copied chunk prefix")
+	assert.Len(
+		t,
+		recorded,
+		2,
+		"retirement should batch the copied chunk prefix",
+	)
 	last := recorded[len(recorded)-1]
 	assert.Equal(t, uint64(chunks-1), last)
 

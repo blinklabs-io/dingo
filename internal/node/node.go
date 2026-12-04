@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/prometheus/client_golang/prometheus"
@@ -508,23 +509,9 @@ func Run(
 		fmt.Sprintf("topology: %+v", config.GetTopologyConfig()),
 		"component", "node",
 	)
-	// Derive default config path from cfg.Network when cfg.CardanoConfig is empty
-	cardanoConfigPath := cfg.CardanoConfig
-	network := cfg.Network
-	if cardanoConfigPath == "" {
-		if network == "" {
-			network = "preview"
-		}
-		cardanoConfigPath = cardano.EmbeddedConfigPath(network)
-	}
-
 	var nodeCfg *cardano.CardanoNodeConfig
 	var err error
-	nodeCfg, err = cardano.LoadCardanoNodeConfigWithFallback(
-		cardanoConfigPath,
-		network,
-		cardano.EmbeddedConfigFS,
-	)
+	nodeCfg, err = nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
 		return err
 	}

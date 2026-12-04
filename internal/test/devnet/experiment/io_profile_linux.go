@@ -863,7 +863,11 @@ func (p IOProfileResolution) SnapshotPolicy() (IOProfileSnapshotPolicy, error) {
 	for name, settings := range p.NodeSettings {
 		policy := settings.snapshotPolicy()
 		if err := policy.Validate(); err != nil {
-			return result, fmt.Errorf("IO profile settings for %s: %w", name, err)
+			return result, fmt.Errorf(
+				"IO profile settings for %s: %w",
+				name,
+				err,
+			)
 		}
 		if first {
 			result = policy
@@ -871,11 +875,15 @@ func (p IOProfileResolution) SnapshotPolicy() (IOProfileSnapshotPolicy, error) {
 			continue
 		}
 		if result != policy {
-			return result, errors.New("measured nodes disagree on IO snapshot policy")
+			return result, errors.New(
+				"measured nodes disagree on IO snapshot policy",
+			)
 		}
 	}
 	if first {
-		return result, errors.New("IO profile lacks measured-node snapshot policy")
+		return result, errors.New(
+			"IO profile lacks measured-node snapshot policy",
+		)
 	}
 	return result, nil
 }
@@ -967,11 +975,15 @@ const (
 	IOProfileChainSyncRoleChainDBServer = "chaindb_server"
 	IOProfileChainSyncRoleExplorer      = "explorer"
 
-	// IOProfileChainSyncExecutionBlocker names the inputs that still prevent
-	// the pinned reference scenario from becoming an executable Dingo trial.
-	// A certified identity does not mean its prefix has been materialized or
-	// imported into a Dingo database.
-	IOProfileChainSyncExecutionBlocker = "certified-prefix preparation lifecycle and runner import binding are not represented"
+	// IOProfileChainSyncExecutionBlocker names the remaining contract missing
+	// from the two Dingo-only profiles without a reference tracer. Their exact
+	// certified prefixes now have a materialization, import, and launch path,
+	// but that narrow lifecycle does not collect the declared IO measurements
+	// or evidence.
+	IOProfileChainSyncExecutionBlocker = "IO measurement and evidence lifecycle is not represented"
+	// IOProfileChainSyncTracerExecutionBlocker additionally names the reference
+	// tracer and reference-node lifecycles required by the other two profiles.
+	IOProfileChainSyncTracerExecutionBlocker = "IO measurement and evidence, reference tracer, and reference-node lifecycles are not represented"
 )
 
 // IOProfileChainSyncRole retains one semantic role's cardano-node Workbench
@@ -986,8 +998,9 @@ type IOProfileChainSyncRole struct {
 
 // IOProfileChainSyncReference retains the resolved reference scenario shape.
 // Its certified prefixes identify the exact authenticated immutable manifests
-// and full boundary points. They do not claim that state has been prepared or
-// imported into a Dingo database.
+// and full boundary points. The dedicated Dingo-only lifecycle can materialize
+// and import these identities; the reference value alone does not claim that a
+// run completed or produced the profile's measurement and evidence set.
 type IOProfileChainSyncReference struct {
 	Preset               string                 `json:"preset"`
 	ChainDBServer        IOProfileChainSyncRole `json:"chaindb_server"`
@@ -1156,7 +1169,9 @@ func (t IOProfileTopology) validateForScenario(scenario string) error {
 		t.SingularPools != t.SingularHosts ||
 		t.DenseHosts > math.MaxUint64/t.DensePoolDensity ||
 		t.DensePools != t.DenseHosts*t.DensePoolDensity {
-		return errors.New("IO profile topology has inconsistent host or pool counts")
+		return errors.New(
+			"IO profile topology has inconsistent host or pool counts",
+		)
 	}
 	return nil
 }
@@ -1321,6 +1336,75 @@ func (p IOProfileResolution) Validate(
 		}
 	}
 	return nil
+}
+
+// ValidatePreparedChainSync validates the pinned reference shape used by the
+// dedicated Dingo ChainSync lifecycle. The catalog remains missing-contract
+// because this narrow path does not collect the profiles' measurement and
+// evidence set; ordinary NetworkExperiment validation continues to reject
+// ChainSync profiles unless the dedicated preparation plan is present.
+func (p IOProfileResolution) ValidatePreparedChainSync(
+	declaredInputs map[string]string,
+) error {
+	entry, ok := ioProfileCatalogByName[p.Name]
+	if p.SourceRevision != IOProfileSourceRevision || !ok ||
+		p.Family != entry.Family ||
+		p.PopulationIdentity != entry.PopulationIdentity ||
+		p.Scenario != "chainsync" || entry.Scenario != "chainsync" {
+		return errors.New("unknown or unpinned IO ChainSync profile identity")
+	}
+	if entry.Applicability.Disposition != IOProfileApplicabilityInScope {
+		return fmt.Errorf(
+			"IO profile %s is not applicable: %s",
+			p.Name,
+			entry.Applicability.Reason,
+		)
+	}
+	if entry.ResolutionInputContract.State != IOProfileResolutionMissingContract {
+		return errors.New(
+			"IO ChainSync profile is not a pinned missing-contract profile",
+		)
+	}
+	if p.EnableP2P || p.MeasurementNS != 0 ||
+		p.Genesis != (IOProfileGenesis{}) ||
+		p.Generator != (IOProfileGenerator{}) ||
+		p.Plutus != nil ||
+		p.Cluster != nil ||
+		p.Tracer != nil ||
+		p.ArtifactRevisions != nil ||
+		p.Workloads != nil ||
+		p.NodeSettings != nil ||
+		p.Lifecycle.GeneratorEpochs != 0 ||
+		p.Lifecycle.GeneratorDurationNS != 0 ||
+		p.Lifecycle.InitCooldownNS != 0 ||
+		p.Lifecycle.ShutdownOnBlockSynced != nil ||
+		p.Lifecycle.ShutdownTimeNS != nil ||
+		!p.ReferenceNode.emptyPreparedChainSync() {
+		return errors.New(
+			"prepared ChainSync does not execute declared IO measurement or evidence fields",
+		)
+	}
+	if len(p.Inputs) != 1 {
+		return errors.New(
+			"prepared ChainSync requires only its resolved profile input",
+		)
+	}
+	input, ok := p.Inputs["resolved-profile"]
+	if !ok {
+		return errors.New(
+			"missing-contract IO profile lacks its resolved profile artifact",
+		)
+	}
+	if err := input.validate("resolved-profile", declaredInputs); err != nil {
+		return err
+	}
+	return p.validateMissingResolutionReference(input, entry)
+}
+
+func (s IOProfileReferenceNode) emptyPreparedChainSync() bool {
+	return !s.UTxOLSMT && s.SSDDirectory == nil && !s.TraceForwarding &&
+		s.TracingBackend == "" && s.RTSFlagsOverride == nil &&
+		s.HeapLimit == nil && !s.decoded && s.present == 0
 }
 
 // ValidateProcessSettings requires implementation-specific profile settings
@@ -2071,7 +2155,11 @@ func validateIOProfileScenario(kind, scenario string) error {
 	case "fixed-loaded", "chainsync", "idle", "tracer-only":
 		return nil
 	default:
-		return fmt.Errorf("%s IO profile scenario %q is unknown", kind, scenario)
+		return fmt.Errorf(
+			"%s IO profile scenario %q is unknown",
+			kind,
+			scenario,
+		)
 	}
 }
 
@@ -2141,11 +2229,23 @@ func (p ioResolvedProfile) topology() (IOProfileTopology, error) {
 		{"topology hosts", composition.Hosts, &result.Hosts},
 		{"topology BFT hosts", composition.BFTHosts, &result.BFTHosts},
 		{"topology pool hosts", composition.PoolHosts, &result.PoolHosts},
-		{"topology singular hosts", composition.SingularHosts, &result.SingularHosts},
+		{
+			"topology singular hosts",
+			composition.SingularHosts,
+			&result.SingularHosts,
+		},
 		{"topology dense hosts", composition.DenseHosts, &result.DenseHosts},
-		{"topology dense pool density", composition.DensePoolDensity, &result.DensePoolDensity},
+		{
+			"topology dense pool density",
+			composition.DensePoolDensity,
+			&result.DensePoolDensity,
+		},
 		{"topology pools", composition.Pools, &result.Pools},
-		{"topology singular pools", composition.SingularPools, &result.SingularPools},
+		{
+			"topology singular pools",
+			composition.SingularPools,
+			&result.SingularPools,
+		},
 		{"topology dense pools", composition.DensePools, &result.DensePools},
 	}
 	for _, value := range values {
@@ -2212,7 +2312,9 @@ func (p ioResolvedProfile) snapshotPolicy(
 func (p ioResolvedProfile) generatorWorkload() (IOProfileGenerator, error) {
 	var result IOProfileGenerator
 	if p.Generator.TxCount == nil {
-		return result, errors.New("resolved IO generator transaction count is missing")
+		return result, errors.New(
+			"resolved IO generator transaction count is missing",
+		)
 	}
 	rate, ok := new(big.Rat).SetString(string(p.Generator.TPS))
 	if !ok || rate.Sign() <= 0 {
@@ -2227,8 +2329,16 @@ func (p ioResolvedProfile) generatorWorkload() (IOProfileGenerator, error) {
 		out  *uint64
 	}{
 		{"transaction count", *p.Generator.TxCount, &result.TransactionCount},
-		{"inputs per transaction", p.Generator.InputsPerTx, &result.InputsPerTx},
-		{"outputs per transaction", p.Generator.OutputsPerTx, &result.OutputsPerTx},
+		{
+			"inputs per transaction",
+			p.Generator.InputsPerTx,
+			&result.InputsPerTx,
+		},
+		{
+			"outputs per transaction",
+			p.Generator.OutputsPerTx,
+			&result.OutputsPerTx,
+		},
 		{"transaction fee", p.Generator.TxFee, &result.FeeLovelace},
 		{"transaction padding", p.Generator.AddTxSize, &result.AddTxSize},
 	}
@@ -2241,7 +2351,9 @@ func (p ioResolvedProfile) generatorWorkload() (IOProfileGenerator, error) {
 	}
 	if result.TransactionCount == 0 || result.InputsPerTx == 0 ||
 		result.OutputsPerTx == 0 || result.FeeLovelace == 0 {
-		return result, errors.New("resolved IO generator workload is incomplete")
+		return result, errors.New(
+			"resolved IO generator workload is incomplete",
+		)
 	}
 	return result, nil
 }
@@ -2392,9 +2504,12 @@ func calibratedPlutusRedeemer(
 		return nil, err
 	}
 	increment := new(big.Int).SetUint64(loopCounter)
-	value, changed, err := modifyFirstPlutusInteger(value, func(current *big.Int) *big.Int {
-		return new(big.Int).Add(current, increment)
-	})
+	value, changed, err := modifyFirstPlutusInteger(
+		value,
+		func(current *big.Int) *big.Int {
+			return new(big.Int).Add(current, increment)
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2417,11 +2532,15 @@ func modifyFirstPlutusInteger(
 	if raw, exists := object["int"]; exists {
 		number, ok := raw.(json.Number)
 		if !ok {
-			return nil, false, errors.New("IO Plutus redeemer integer is invalid")
+			return nil, false, errors.New(
+				"IO Plutus redeemer integer is invalid",
+			)
 		}
 		current, ok := new(big.Int).SetString(number.String(), 10)
 		if !ok {
-			return nil, false, errors.New("IO Plutus redeemer integer is invalid")
+			return nil, false, errors.New(
+				"IO Plutus redeemer integer is invalid",
+			)
 		}
 		next := update(current)
 		if next.Cmp(current) != 0 {
@@ -2450,9 +2569,14 @@ func modifyFirstPlutusInteger(
 		for _, rawEntry := range entries {
 			entry, ok := rawEntry.(map[string]any)
 			if !ok {
-				return nil, false, errors.New("IO Plutus redeemer map is invalid")
+				return nil, false, errors.New(
+					"IO Plutus redeemer map is invalid",
+				)
 			}
-			updated, changed, err := modifyFirstPlutusInteger(entry["v"], update)
+			updated, changed, err := modifyFirstPlutusInteger(
+				entry["v"],
+				update,
+			)
 			if err != nil {
 				return nil, false, err
 			}

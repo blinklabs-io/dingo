@@ -156,11 +156,29 @@ Workbench ledger snapshot slots remain reference-node restore coordinates; they
 are not substituted for Dingo's full selected points. In particular, the Byron
 explorer's chunk-zero prefix terminates at a non-origin full point even though
 its Workbench ledger snapshot slot is zero. These identities can be produced by
-`mithril.ResolveCertifiedImmutablePrefix`, but the profile contract does not
-claim that a prefix has been downloaded, prepared or imported. The
-certified-prefix preparation lifecycle and runner import binding remain absent,
-so the runner rejects chainsync execution before generic node-role, workload or
-fresh-state validation. Profiles selecting
+`mithril.ResolveCertifiedImmutablePrefix`. The ordinary profile path still
+rejects chainsync before generic node-role, workload or fresh-state validation.
+An explicit `chainsync_prepared` plan admits the two `-notracer` profiles to a
+narrow Dingo-only certified-prefix sync lifecycle; it does not claim full IO
+profile execution or produce the profile's measurement and evidence set. The
+dedicated path rejects every unsupported measurement, sampler, native-capture,
+reference-node and generic-workload declaration. It requires attested Dingo
+configuration and exact loopback topology bytes, with no server upstream and
+only the declared server as the explorer's configured source. It registers and
+prepares both state directories, resolves the exact certified prefixes,
+materializes the server prefix and explorer subview, replays and attests both
+persisted full points, and closes the materialization before launch. It starts
+the server first, requires process, NtN, NtC and exact-point readiness, and
+starts measurement and the explorer only after that barrier. Completion
+requires the exact shutdown slot and hash. Tracer-backed profiles and reference
+node execution remain unsupported rather than being treated as this Dingo-only
+lifecycle. The inventory records the two `-notracer` profiles as
+missing-contract only because their IO measurement and evidence lifecycle is
+not represented; their preparation, materialization and Dingo import binding
+are represented by the dedicated path. The tracer-backed profiles additionally
+remain missing-contract for their reference tracer and reference-node
+lifecycles. None of those inventory entries claims full profile execution.
+Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to
 Dingo. The tracing backend must be `trace-dispatcher`. A forwarding-enabled

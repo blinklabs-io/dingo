@@ -480,8 +480,12 @@ func openConfiguredDatabase(
 	logger *slog.Logger,
 	maxConnections int,
 ) (*internalplugins.DatabaseRuntime, error) {
+	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	genesisStakingEmpty, err := internalplugins.ResolveGenesisStakingEmpty(
-		nil, cfg.CardanoConfig, cfg.Network, cfg.NetworkMagic,
+		nodeCfg, cfg.CardanoConfig, cfg.Network, cfg.NetworkMagic,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("loading cardano node config: %w", err)
@@ -496,7 +500,7 @@ func openConfiguredDatabase(
 		BlobPlugin:     cfg.Plugins.Storage.Blob.Provider,
 		MetadataPlugin: cfg.Plugins.Storage.Metadata.Provider,
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
-			nil, cfg.CardanoConfig, cfg.Network,
+			nodeCfg, cfg.CardanoConfig, cfg.Network,
 		),
 	}
 	return internalplugins.OpenDatabase(
@@ -511,7 +515,7 @@ func openConfiguredDatabase(
 			MigrateReleased: nodestorage.MigrateReleased(
 				cfg,
 				dbConfig,
-				nil,
+				nodeCfg,
 				logger,
 			),
 		},

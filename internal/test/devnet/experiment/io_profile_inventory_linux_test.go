@@ -130,7 +130,10 @@ func TestIOProfileCatalogMatchesPinnedRegistry(t *testing.T) {
 		require.Equal(t, wantScenario, entry.Scenario)
 		require.NoError(t, validateIOProfileScenario("catalog", entry.Scenario))
 		require.NoError(t, entry.Applicability.validate())
-		require.NoError(t, entry.ResolutionInputContract.validate(entry.Applicability))
+		require.NoError(
+			t,
+			entry.ResolutionInputContract.validate(entry.Applicability),
+		)
 		require.Contains(t, []string{
 			IOProfilePopulationDefined,
 			IOProfilePopulationSuppliedBaseline,
@@ -294,10 +297,16 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 		reason      string
 	}{
 		{
-			name: "chainsync scenario", profile: "chainsync-early-byron",
+			name: "chainsync tracer scenario", profile: "chainsync-early-byron",
 			family: "profilesChainsync", population: IOProfilePopulationDefined,
 			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
-			reason: "certified-prefix preparation lifecycle and runner import binding",
+			reason: "measurement and evidence, reference tracer, and reference-node lifecycles",
+		},
+		{
+			name: "chainsync Dingo-only scenario", profile: "chainsync-early-byron-notracer",
+			family: "profilesChainsync", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionMissingContract,
+			reason: "measurement and evidence lifecycle",
 		},
 		{
 			name: "tracer-only scenario", profile: "tracer-only",
@@ -347,7 +356,11 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			t.Parallel()
 			entry := ioProfileCatalogByName[test.profile]
 			require.Equal(t, test.disposition, entry.Applicability.Disposition)
-			require.Equal(t, test.resolution, entry.ResolutionInputContract.State)
+			require.Equal(
+				t,
+				test.resolution,
+				entry.ResolutionInputContract.State,
+			)
 			if test.resolution == IOProfileResolutionInputsRepresented {
 				return
 			}
@@ -371,6 +384,32 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			), test.reason)
 		})
 	}
+}
+
+func TestChainSyncInventoryNamesExactRemainingContract(t *testing.T) {
+	t.Parallel()
+	base := "reference ChainSync coordinates and certified immutable-prefix identities are represented; "
+	want := map[string]string{
+		"chainsync-early-byron": base +
+			IOProfileChainSyncTracerExecutionBlocker,
+		"chainsync-early-byron-notracer": base +
+			IOProfileChainSyncExecutionBlocker,
+		"chainsync-early-alonzo": base +
+			IOProfileChainSyncTracerExecutionBlocker,
+		"chainsync-early-alonzo-notracer": base +
+			IOProfileChainSyncExecutionBlocker,
+	}
+	for _, entry := range IOProfileCatalog() {
+		reason, ok := want[entry.Name]
+		if !ok {
+			continue
+		}
+		require.Equal(t, IOProfileResolutionMissingContract,
+			entry.ResolutionInputContract.State)
+		require.Equal(t, reason, entry.ResolutionInputContract.Reason)
+		delete(want, entry.Name)
+	}
+	require.Empty(t, want)
 }
 
 func TestIOProfileCatalogPinsChainSyncReferenceCoordinates(t *testing.T) {
@@ -458,19 +497,38 @@ func TestIOProfileCatalogPinsCertifiedChainSyncBoundaries(t *testing.T) {
 				{got: reference.ChainDBServer, want: test.server},
 				{got: reference.Explorer, want: test.explorer},
 			} {
-				require.Equal(t, role.want.chunk, role.got.CertifiedPrefix.LastImmutable)
-				require.Equal(t, role.want.slot, role.got.CertifiedPrefix.Tip.Slot)
-				require.Equal(t, role.want.hash, role.got.CertifiedPrefix.Tip.Hash)
-				require.Equal(t, "mainnet", role.got.CertifiedPrefix.Artifact.Network)
-				require.Equal(t,
+				require.Equal(
+					t,
+					role.want.chunk,
+					role.got.CertifiedPrefix.LastImmutable,
+				)
+				require.Equal(
+					t,
+					role.want.slot,
+					role.got.CertifiedPrefix.Tip.Slot,
+				)
+				require.Equal(
+					t,
+					role.want.hash,
+					role.got.CertifiedPrefix.Tip.Hash,
+				)
+				require.Equal(
+					t,
+					"mainnet",
+					role.got.CertifiedPrefix.Artifact.Network,
+				)
+				require.Equal(
+					t,
 					"789ab6b326f81513a40e521b2f0b853b4003b2b65b18424217345ea95b571205",
 					role.got.CertifiedPrefix.Artifact.Digest,
 				)
-				require.Equal(t,
+				require.Equal(
+					t,
 					"b730a5fe5e8419db523f95e91abda83f09b7539fcdeb9cd50527c20e8917e370",
 					role.got.CertifiedPrefix.Artifact.CertificateHash,
 				)
-				require.Equal(t,
+				require.Equal(
+					t,
 					"6b28c0efb6b704ef23719197d566da202a64a48609cfb5728f2f3fa568a8f28d",
 					role.got.CertifiedPrefix.MerkleRoot,
 				)

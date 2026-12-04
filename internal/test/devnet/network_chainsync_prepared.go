@@ -1,0 +1,958 @@
+//go:build linux && devnet
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package devnet
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/database/immutable"
+	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/node"
+	"github.com/blinklabs-io/dingo/internal/nodeparity"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	"github.com/blinklabs-io/dingo/mithril"
+	"github.com/blinklabs-io/dingo/topology"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+)
+
+const mainnetNetworkMagic = 764824073
+
+type chainSyncMaterialization interface {
+	ImmutableDB() (*immutable.ImmutableDb, error)
+	ImmutableDBView(
+		*mithril.CertifiedImmutablePrefix,
+	) (*immutable.ImmutableDb, error)
+	Close() error
+}
+
+type chainSyncProcess interface {
+	Alive() error
+	VerifyState() error
+	VerifyEndpoint(context.Context, string) error
+	Wait(context.Context) error
+	Stop(context.Context) error
+}
+
+type chainSyncDeps struct {
+	states       *chainSyncStateOwner
+	prepareState func(string) error
+	loadConfig   func(ExperimentNode, chainSyncTopologyExpectation) (*config.Config, error)
+	resolve      func(context.Context, mithril.BootstrapConfig, uint64) (*mithril.CertifiedImmutablePrefix, error)
+	materialize  func(context.Context, mithril.BootstrapConfig, *mithril.CertifiedImmutablePrefix) (chainSyncMaterialization, error)
+	replay       func(context.Context, *config.Config, *immutable.ImmutableDb, ocommon.Point) error
+	start        func(context.Context, ExperimentNode) (chainSyncProcess, error)
+	waitPoint    func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) error
+	record       func(string, any) error
+}
+
+type chainSyncStateOwner struct {
+	root   string
+	remove func(string) error
+	paths  []string
+}
+
+func newChainSyncStateOwner(
+	root string,
+	remove func(string) error,
+) *chainSyncStateOwner {
+	return &chainSyncStateOwner{root: filepath.Clean(root), remove: remove}
+}
+
+func (o *chainSyncStateOwner) Register(path string) error {
+	if !filepath.IsAbs(o.root) || !filepath.IsAbs(path) {
+		return errors.New("prepared ChainSync state is outside its owned root")
+	}
+	root, err := normalizeChainSyncStatePath(o.root)
+	if err != nil {
+		return fmt.Errorf("normalizing prepared ChainSync state root: %w", err)
+	}
+	path, err = normalizeChainSyncStatePath(path)
+	if err != nil {
+		return fmt.Errorf("normalizing prepared ChainSync state: %w", err)
+	}
+	if !chainSyncPathContains(root, path, false) {
+		return errors.New("prepared ChainSync state is outside its owned root")
+	}
+	for _, registered := range o.paths {
+		if chainSyncPathsOverlap(registered, path) {
+			return errors.New("prepared ChainSync state roots overlap")
+		}
+	}
+	o.paths = append(o.paths, path)
+	return nil
+}
+
+func normalizeChainSyncStatePath(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	absolute = filepath.Clean(absolute)
+	for candidate := absolute; ; candidate = filepath.Dir(candidate) {
+		resolved, resolveErr := filepath.EvalSymlinks(candidate)
+		if resolveErr == nil {
+			remainder, relErr := filepath.Rel(candidate, absolute)
+			if relErr != nil {
+				return "", relErr
+			}
+			return filepath.Clean(filepath.Join(resolved, remainder)), nil
+		}
+		if !errors.Is(resolveErr, os.ErrNotExist) {
+			return "", resolveErr
+		}
+		if filepath.Dir(candidate) == candidate {
+			return absolute, nil
+		}
+	}
+}
+
+func chainSyncPathContains(root, path string, allowEqual bool) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	if rel == "." {
+		return allowEqual
+	}
+	return rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func chainSyncPathsOverlap(a, b string) bool {
+	return chainSyncPathContains(a, b, true) ||
+		chainSyncPathContains(b, a, true)
+}
+
+func (o *chainSyncStateOwner) Cleanup() error {
+	var result error
+	for index := len(o.paths) - 1; index >= 0; index-- {
+		result = errors.Join(result, o.remove(o.paths[index]))
+	}
+	o.paths = nil
+	return result
+}
+
+type chainSyncTopologyExpectation struct {
+	role          string
+	serverAddress string
+}
+
+type chainSyncConfigLoaders struct {
+	loadNodeConfig func(*config.Config) (*cardano.CardanoNodeConfig, error)
+}
+
+func (p NetworkExperiment) validatePreparedChainSync() error {
+	if p.IOProfile == nil || p.IOProfile.Scenario != "chainsync" ||
+		p.IOProfile.ChainSync == nil {
+		return errors.New(
+			"prepared ChainSync requires a resolved IO ChainSync profile",
+		)
+	}
+	if p.Version != 1 || p.ID == "" || !filepath.IsAbs(p.ArtifactDirectory) ||
+		p.MeasurementNS <= 0 || p.ReadinessNS <= 0 || p.DrainNS <= 0 ||
+		p.HostCachePolicy != "uncontrolled" || p.NetworkMagic != mainnetNetworkMagic {
+		return errors.New("incomplete prepared ChainSync trial declaration")
+	}
+	if p.Workload != "chainsync" || p.Peer != nil || p.Generator != nil ||
+		p.GeneratorPrelaunch != nil || p.GeneratedGenesisBaseline != nil ||
+		p.IOAnalysis != nil || len(p.Actions) != 0 || len(p.Plutus) != 0 ||
+		len(p.BodyArchive) != 0 || p.Termination != nil || p.RequireUTC ||
+		p.ClockUncertaintyNS != 0 || p.StabilityBlocks != 0 ||
+		p.BodyQueueCapacity != 0 || p.MinimumInitialUTxOEntries != 0 ||
+		p.GeneratedStakeDelegators != 0 || p.MinimumNewBlocks != 0 ||
+		p.MinimumEpochTransitions != 0 {
+		return errors.New(
+			"prepared ChainSync cannot include a generic workload lifecycle",
+		)
+	}
+	if !strings.HasSuffix(p.IOProfile.Name, "-notracer") {
+		return errors.New(
+			"prepared Dingo ChainSync does not execute the reference tracer",
+		)
+	}
+	reference := p.IOProfile.ChainSync
+	if reference.Preset != "mainnet" ||
+		reference.ChainDBServer.Role != experiment.IOProfileChainSyncRoleChainDBServer ||
+		reference.Explorer.Role != experiment.IOProfileChainSyncRoleExplorer ||
+		reference.ShutdownOnSlotSynced != reference.ChainDBServer.CertifiedPrefix.Tip.Slot ||
+		reference.Explorer.CertifiedPrefix.Tip.Slot >=
+			reference.ChainDBServer.CertifiedPrefix.Tip.Slot {
+		return errors.New(
+			"prepared ChainSync points do not match the exact role lifecycle",
+		)
+	}
+	plan := p.ChainSyncPrepared
+	if plan.ChainDBServer == "" || plan.Explorer == "" ||
+		plan.ChainDBServer == plan.Explorer || len(p.Nodes) != 2 {
+		return errors.New(
+			"prepared ChainSync requires two distinct role bindings",
+		)
+	}
+	declaredInputs := make(map[string]string)
+	artifactRoot, err := normalizeChainSyncStatePath(p.ArtifactDirectory)
+	if err != nil {
+		return fmt.Errorf(
+			"normalizing prepared ChainSync artifact directory: %w",
+			err,
+		)
+	}
+	stateRoots := make([]string, 0, len(p.Nodes))
+	roles := map[string]string{
+		plan.ChainDBServer: experiment.IOProfileChainSyncRoleChainDBServer,
+		plan.Explorer:      experiment.IOProfileChainSyncRoleExplorer,
+	}
+	seen := make(map[string]bool, 2)
+	addresses := make(map[string]bool, 2)
+	sockets := make(map[string]bool, 2)
+	for _, n := range p.Nodes {
+		role, ok := roles[n.Process.Name]
+		if !ok || seen[role] || n.Mode != "managed" ||
+			n.PID != 0 || n.StatePolicy != "fresh" || !n.Endpoint.IsDingo ||
+			n.Endpoint.IsReference || n.Endpoint.Name != n.Process.Name ||
+			n.Endpoint.Address == "" || n.Endpoint.Role != "" ||
+			n.Endpoint.Container != "" || n.NtC == "" || n.Eligible ||
+			n.ProfileName != "" || n.RequireNative || n.RequiredPoint != nil ||
+			n.Outcomes != nil || n.MempoolSampling != nil ||
+			n.GoRuntimeSampling != nil || n.ReferenceTxConfiguration != nil ||
+			n.ReferenceEventLog != nil {
+			return errors.New(
+				"prepared ChainSync node does not match its exact Dingo role",
+			)
+		}
+		if addresses[n.Endpoint.Address] || sockets[n.NtC] {
+			return errors.New(
+				"prepared ChainSync role endpoints must be distinct",
+			)
+		}
+		addresses[n.Endpoint.Address] = true
+		sockets[n.NtC] = true
+		if err := n.Process.Validate(); err != nil {
+			return fmt.Errorf(
+				"validating prepared ChainSync process %s: %w",
+				n.Process.Name,
+				err,
+			)
+		}
+		if !filepath.IsAbs(n.Process.StateDirectory) {
+			return errors.New(
+				"prepared ChainSync state directory is not absolute",
+			)
+		}
+		stateRoot, err := normalizeChainSyncStatePath(
+			n.Process.StateDirectory,
+		)
+		if err != nil {
+			return fmt.Errorf(
+				"normalizing prepared ChainSync state directory: %w",
+				err,
+			)
+		}
+		if !chainSyncPathContains(artifactRoot, stateRoot, false) {
+			return errors.New(
+				"prepared ChainSync state is outside its artifact directory",
+			)
+		}
+		for _, otherRoot := range stateRoots {
+			if chainSyncPathsOverlap(otherRoot, stateRoot) {
+				return errors.New(
+					"prepared ChainSync state roots overlap",
+				)
+			}
+		}
+		stateRoots = append(stateRoots, stateRoot)
+		seen[role] = true
+		for path, digest := range n.Process.InputFiles {
+			if previous := declaredInputs[path]; previous != "" &&
+				previous != digest {
+				return errors.New(
+					"prepared ChainSync processes disagree on an input digest",
+				)
+			}
+			declaredInputs[path] = digest
+		}
+	}
+	if len(seen) != 2 {
+		return errors.New("prepared ChainSync role binding is incomplete")
+	}
+	return p.IOProfile.ValidatePreparedChainSync(declaredInputs)
+}
+
+func (p NetworkExperiment) chainSyncNode(name string) (ExperimentNode, error) {
+	for _, n := range p.Nodes {
+		if n.Process.Name == name {
+			return n, nil
+		}
+	}
+	return ExperimentNode{}, fmt.Errorf(
+		"prepared ChainSync node %q is missing",
+		name,
+	)
+}
+
+func runPreparedChainSyncExperiment(
+	tb interface{ Helper() },
+	ctx context.Context,
+	p NetworkExperiment,
+	deps chainSyncDeps,
+) (resultErr error) {
+	tb.Helper()
+	if err := p.validatePreparedChainSync(); err != nil {
+		return err
+	}
+	server, err := p.chainSyncNode(p.ChainSyncPrepared.ChainDBServer)
+	if err != nil {
+		return err
+	}
+	explorer, err := p.chainSyncNode(p.ChainSyncPrepared.Explorer)
+	if err != nil {
+		return err
+	}
+
+	var (
+		materialized    chainSyncMaterialization
+		serverProcess   chainSyncProcess
+		explorerProcess chainSyncProcess
+	)
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(
+			context.WithoutCancel(ctx), time.Duration(p.DrainNS),
+		)
+		defer cancel()
+		if explorerProcess != nil {
+			resultErr = errors.Join(resultErr, explorerProcess.Stop(stopCtx))
+		}
+		if serverProcess != nil {
+			resultErr = errors.Join(resultErr, serverProcess.Stop(stopCtx))
+		}
+		if materialized != nil {
+			resultErr = errors.Join(resultErr, materialized.Close())
+		}
+		resultErr = errors.Join(resultErr, deps.states.Cleanup())
+	}()
+	// Register both owned paths before the first preparation call. A failure
+	// creating the first path must still clean either path left by a prior run.
+	if err = deps.states.Register(server.Process.StateDirectory); err != nil {
+		return err
+	}
+	if err = deps.states.Register(explorer.Process.StateDirectory); err != nil {
+		return err
+	}
+
+	if err = deps.prepareState(server.Process.StateDirectory); err != nil {
+		return fmt.Errorf("preparing ChainSync server state: %w", err)
+	}
+	if err = deps.prepareState(explorer.Process.StateDirectory); err != nil {
+		return fmt.Errorf("preparing ChainSync explorer state: %w", err)
+	}
+	serverCfg, err := deps.loadConfig(server, chainSyncTopologyExpectation{
+		role:          experiment.IOProfileChainSyncRoleChainDBServer,
+		serverAddress: server.Endpoint.Address,
+	})
+	if err != nil {
+		return fmt.Errorf(
+			"loading ChainSync server runtime configuration: %w",
+			err,
+		)
+	}
+	explorerCfg, err := deps.loadConfig(explorer, chainSyncTopologyExpectation{
+		role:          experiment.IOProfileChainSyncRoleExplorer,
+		serverAddress: server.Endpoint.Address,
+	})
+	if err != nil {
+		return fmt.Errorf(
+			"loading ChainSync explorer runtime configuration: %w",
+			err,
+		)
+	}
+	serverBootstrap, err := chainSyncBootstrapConfig(serverCfg)
+	if err != nil {
+		return err
+	}
+	explorerBootstrap, err := chainSyncBootstrapConfig(explorerCfg)
+	if err != nil {
+		return err
+	}
+	if serverBootstrap.PinnedDigest != explorerBootstrap.PinnedDigest {
+		return errors.New("ChainSync roles select different Mithril artifacts")
+	}
+	reference := p.IOProfile.ChainSync
+	serverPrefix, err := deps.resolve(
+		ctx, serverBootstrap, reference.ChainDBServer.MainnetChunk,
+	)
+	if err != nil {
+		return fmt.Errorf("resolving ChainSync server prefix: %w", err)
+	}
+	if serverPrefix.Identity() != reference.ChainDBServer.CertifiedPrefix {
+		return errors.New(
+			"resolved ChainSync server prefix differs from the pinned profile",
+		)
+	}
+	explorerPrefix, err := deps.resolve(
+		ctx, explorerBootstrap, reference.Explorer.MainnetChunk,
+	)
+	if err != nil {
+		return fmt.Errorf("resolving ChainSync explorer prefix: %w", err)
+	}
+	if explorerPrefix.Identity() != reference.Explorer.CertifiedPrefix {
+		return errors.New(
+			"resolved ChainSync explorer prefix differs from the pinned profile",
+		)
+	}
+	materialized, err = deps.materialize(ctx, serverBootstrap, serverPrefix)
+	if err != nil {
+		return fmt.Errorf("materializing ChainSync server prefix: %w", err)
+	}
+	serverDB, err := materialized.ImmutableDB()
+	if err != nil {
+		return err
+	}
+	explorerDB, err := materialized.ImmutableDBView(explorerPrefix)
+	if err != nil {
+		return err
+	}
+	if err = deps.replay(ctx, serverCfg, serverDB, serverPrefix.Tip); err != nil {
+		return fmt.Errorf("replaying ChainSync server state: %w", err)
+	}
+	if err = deps.replay(ctx, explorerCfg, explorerDB, explorerPrefix.Tip); err != nil {
+		return fmt.Errorf("replaying ChainSync explorer state: %w", err)
+	}
+	if err = materialized.Close(); err != nil {
+		return fmt.Errorf("closing prepared ChainSync prefix: %w", err)
+	}
+	materialized = nil
+	if err = deps.record("trial.prepared", map[string]any{
+		"chaindb_server": serverPrefix.Identity(),
+		"explorer":       explorerPrefix.Identity(),
+	}); err != nil {
+		return err
+	}
+
+	readyCtx, cancelReady := context.WithTimeout(
+		ctx,
+		time.Duration(p.ReadinessNS),
+	)
+	serverProcess, err = deps.start(readyCtx, server)
+	if err == nil {
+		err = deps.waitPoint(readyCtx, server, serverProcess, serverPrefix.Tip)
+	}
+	cancelReady()
+	if err != nil {
+		return fmt.Errorf("starting ChainSync server: %w", err)
+	}
+	if err = deps.record("trial.measurement.start", serverPrefix.Identity()); err != nil {
+		return err
+	}
+	explorerStartCtx, cancelExplorerStart := context.WithTimeout(
+		ctx, time.Duration(p.ReadinessNS),
+	)
+	explorerProcess, err = deps.start(explorerStartCtx, explorer)
+	cancelExplorerStart()
+	if err != nil {
+		return fmt.Errorf("starting ChainSync explorer: %w", err)
+	}
+	completionCtx, cancelCompletion := context.WithTimeout(
+		ctx, time.Duration(p.MeasurementNS),
+	)
+	err = deps.waitPoint(
+		completionCtx,
+		explorer,
+		explorerProcess,
+		serverPrefix.Tip,
+	)
+	cancelCompletion()
+	if err != nil {
+		return fmt.Errorf("waiting for ChainSync explorer completion: %w", err)
+	}
+	if err = deps.record("trial.measurement.end", serverPrefix.Identity()); err != nil {
+		return err
+	}
+	return nil
+}
+
+func runPreparedChainSyncProduction(
+	tb interface{ Helper() },
+	ctx context.Context,
+	p NetworkExperiment,
+) (resultErr error) {
+	tb.Helper()
+	if err := os.Mkdir(p.ArtifactDirectory, 0o700); err != nil {
+		return err
+	}
+	journal, file, err := experiment.OpenJournal(
+		filepath.Join(p.ArtifactDirectory, "execution.jsonl"),
+	)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		resultErr = experiment.FinishRecording(
+			journal, file, p.ArtifactDirectory, resultErr, nil,
+		)
+	}()
+	return runPreparedChainSyncExperiment(
+		tb, ctx, p, productionChainSyncDeps(p.ArtifactDirectory, journal),
+	)
+}
+
+func productionChainSyncDeps(
+	artifactDirectory string,
+	journal *experiment.Journal,
+) chainSyncDeps {
+	return chainSyncDeps{
+		states:       newChainSyncStateOwner(artifactDirectory, os.RemoveAll),
+		prepareState: prepareFreshExperimentState,
+		loadConfig:   loadChainSyncRuntimeConfig,
+		resolve:      mithril.ResolveCertifiedImmutablePrefix,
+		materialize: func(ctx context.Context, cfg mithril.BootstrapConfig, prefix *mithril.CertifiedImmutablePrefix) (chainSyncMaterialization, error) {
+			return mithril.MaterializeCertifiedImmutablePrefix(ctx, cfg, prefix)
+		},
+		replay: func(ctx context.Context, cfg *config.Config, db *immutable.ImmutableDb, point ocommon.Point) error {
+			return node.LoadWithImmutableDBAtPoint(
+				ctx,
+				cfg,
+				slog.New(slog.NewTextHandler(io.Discard, nil)),
+				db,
+				nil,
+				point,
+			)
+		},
+		start: func(ctx context.Context, n ExperimentNode) (chainSyncProcess, error) {
+			return experiment.StartProcess(
+				ctx, n.Process, artifactDirectory, journal, nil, nil,
+			)
+		},
+		waitPoint: awaitChainSyncPoint,
+		record: func(kind string, data any) error {
+			return journal.Append("controller", 0, kind, time.Now(), data)
+		},
+	}
+}
+
+func loadChainSyncRuntimeConfig(
+	n ExperimentNode,
+	expect chainSyncTopologyExpectation,
+) (*config.Config, error) {
+	return loadChainSyncRuntimeConfigWith(
+		n,
+		expect,
+		chainSyncConfigLoaders{
+			loadNodeConfig: nodestorage.LoadNodeConfig,
+		},
+	)
+}
+
+func loadChainSyncRuntimeConfigWith(
+	n ExperimentNode,
+	expect chainSyncTopologyExpectation,
+	loaders chainSyncConfigLoaders,
+) (*config.Config, error) {
+	if len(n.Process.Arguments) != 2 || n.Process.Arguments[0] != "--config" {
+		return nil, errors.New(
+			"prepared ChainSync admits only one --config process argument",
+		)
+	}
+	for _, entry := range n.Process.Environment {
+		name, _, _ := strings.Cut(entry, "=")
+		switch name {
+		case "PATH", "HOME", "GOMAXPROCS":
+		default:
+			return nil, fmt.Errorf(
+				"prepared ChainSync process environment %q can alter runtime configuration",
+				name,
+			)
+		}
+	}
+	path, err := selectedLiteralArgument(n.Process.Arguments, "--config")
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(path) {
+		return nil, errors.New(
+			"prepared ChainSync Dingo configuration is not absolute",
+		)
+	}
+	if _, err = attestedProcessInput(n.Process, path); err != nil {
+		return nil, err
+	}
+	cfg, err := config.LoadConfigFileExact(path)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.HasNamedChains() {
+		return nil, errors.New(
+			"prepared ChainSync requires one unnamed Dingo chain",
+		)
+	}
+	if err = cfg.Validate(config.RunModeServe); err != nil {
+		return nil, fmt.Errorf(
+			"validating prepared ChainSync runtime configuration: %w",
+			err,
+		)
+	}
+	if cfg.Network != "mainnet" ||
+		(cfg.NetworkMagic != 0 && cfg.NetworkMagic != mainnetNetworkMagic) ||
+		filepath.Clean(
+			cfg.DatabasePath,
+		) != filepath.Clean(
+			n.Process.StateDirectory,
+		) {
+		return nil, errors.New(
+			"prepared ChainSync runtime configuration has the wrong mainnet identity or state path",
+		)
+	}
+	if cfg.CardanoConfig != "" {
+		return nil, errors.New(
+			"prepared ChainSync requires the exact embedded mainnet Cardano configuration",
+		)
+	}
+	if cfg.Topology == "" || !filepath.IsAbs(cfg.Topology) {
+		return nil, errors.New(
+			"prepared ChainSync requires an absolute attested topology file",
+		)
+	}
+	if cfg.PeerSharing == nil || *cfg.PeerSharing ||
+		cfg.AdvertiseAddress != "" {
+		return nil, errors.New(
+			"prepared ChainSync requires explicit peer sharing disablement",
+		)
+	}
+	if len(cfg.GenesisBootstrap.ControlGroups) != 0 {
+		return nil, errors.New(
+			"prepared ChainSync genesis bootstrap admits an alternate peer source",
+		)
+	}
+	if err = validateChainSyncRuntimeClosure(cfg); err != nil {
+		return nil, err
+	}
+	if err = validateChainSyncEndpointConfig(cfg, n.Endpoint.Address); err != nil {
+		return nil, err
+	}
+	topologyBytes, err := attestedProcessInput(n.Process, cfg.Topology)
+	if err != nil {
+		return nil, err
+	}
+	nodeCfg, err := loaders.loadNodeConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if nodeCfg.ShelleyGenesis() == nil ||
+		nodeCfg.ShelleyGenesis().NetworkMagic != mainnetNetworkMagic {
+		return nil, errors.New(
+			"prepared ChainSync Cardano configuration is not mainnet",
+		)
+	}
+	topologyCfg, err := topology.NewTopologyConfigFromReader(
+		bytes.NewReader(topologyBytes),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err = validateChainSyncTopology(topologyCfg, expect); err != nil {
+		return nil, err
+	}
+	if _, err = attestedProcessInput(n.Process, path); err != nil {
+		return nil, err
+	}
+	if _, err = attestedProcessInput(n.Process, cfg.Topology); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func validateChainSyncRuntimeClosure(cfg *config.Config) error {
+	if cfg.StorageMode != "core" || cfg.RunMode != config.RunModeServe ||
+		cfg.BlockProducer || cfg.DMQ.Enabled || cfg.Mithril.Enabled ||
+		cfg.KoiosParity.Enabled || cfg.TokenRegistry.Enabled ||
+		cfg.Midnight.Enabled || cfg.Midnight.ServerEnabled ||
+		cfg.Midnight.ReflectionEnabled || cfg.HistoryExpiry.Enabled ||
+		cfg.Tracing || cfg.TracingComplete || cfg.TracingEndpoint != "" ||
+		cfg.TracingStdout || len(cfg.TracingAlwaysSamplePools) != 0 ||
+		cfg.BarkLifecycleEnabled || cfg.BarkEventEnabled ||
+		cfg.BarkEventPublishEnabled || len(cfg.BarkEventSources) != 0 ||
+		len(cfg.BarkBlockDownloadHosts) != 0 ||
+		cfg.DatabaseLifecycle.SnapshotEnabled || cfg.TlsCertFilePath != "" ||
+		cfg.TlsKeyFilePath != "" || cfg.BarkClientCAFilePath != "" ||
+		cfg.DMQ.TopologyFile != "" || cfg.ShelleyVRFKey != "" ||
+		cfg.ShelleyKESKey != "" || cfg.ShelleyOperationalCertificate != "" ||
+		cfg.ShelleyKESAgentClientCertFile != "" ||
+		cfg.ShelleyKESAgentClientKeyFile != "" ||
+		cfg.LeiosVoteSigningKeyFile != "" ||
+		len(cfg.BlockProducerPools) != 0 ||
+		cfg.DatabaseLifecycle.SnapshotTrustKeyFile != "" ||
+		cfg.Mithril.Server.AncillarySigningKeyFile != "" ||
+		cfg.Mithril.Server.Aggregator.GenesisSigningKeyFile != "" ||
+		cfg.Mithril.Server.Aggregator.OperatorTokenFile != "" ||
+		cfg.API.TLS.CertFilePath != nil || cfg.API.TLS.KeyFilePath != nil {
+		return errors.New(
+			"prepared ChainSync runtime enables an unsupported integration or external input",
+		)
+	}
+	if len(cfg.Plugins.Extra) != 0 ||
+		cfg.Plugins.Storage.Blob.Provider != "badger" ||
+		len(cfg.Plugins.Storage.Blob.Config) != 0 ||
+		cfg.Plugins.Storage.Metadata.Provider != "sqlite" ||
+		len(cfg.Plugins.Storage.Metadata.Config) != 0 ||
+		cfg.Plugins.Consensus.Provider != "praos" ||
+		cfg.Plugins.Mempool.Provider != config.DefaultMempoolImplementation ||
+		cfg.Plugins.API.Blockfrost.Provider != "builtin" ||
+		cfg.Plugins.API.Kupo.Provider != "builtin" ||
+		cfg.Plugins.API.Mesh.Provider != "builtin" ||
+		cfg.Plugins.API.Utxorpc.Provider != "builtin" ||
+		cfg.Plugins.API.Mcp.Provider != "builtin" {
+		return errors.New(
+			"prepared ChainSync requires the built-in runtime plugin closure",
+		)
+	}
+	for name, selection := range map[string]map[string]any{
+		"consensus":  cfg.Plugins.Consensus.Config,
+		"mempool":    cfg.Plugins.Mempool.Config,
+		"blockfrost": cfg.Plugins.API.Blockfrost.Config,
+		"kupo":       cfg.Plugins.API.Kupo.Config,
+		"mesh":       cfg.Plugins.API.Mesh.Config,
+		"utxorpc":    cfg.Plugins.API.Utxorpc.Config,
+		"mcp":        cfg.Plugins.API.Mcp.Config,
+	} {
+		if chainSyncPluginConfigReferencesFile(selection) {
+			return fmt.Errorf(
+				"prepared ChainSync plugin %s references an external file",
+				name,
+			)
+		}
+	}
+	return nil
+}
+
+func chainSyncPluginConfigReferencesFile(values map[string]any) bool {
+	for key, value := range values {
+		lower := strings.ToLower(key)
+		if (strings.Contains(lower, "file") || strings.Contains(lower, "path")) &&
+			value != nil &&
+			fmt.Sprint(value) != "" {
+			return true
+		}
+		if nested, ok := value.(map[string]any); ok &&
+			chainSyncPluginConfigReferencesFile(nested) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateChainSyncEndpointConfig(cfg *config.Config, address string) error {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("prepared ChainSync endpoint: %w", err)
+	}
+	ip := net.ParseIP(host)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 || ip == nil || !ip.IsLoopback() ||
+		cfg.BindAddr != host || cfg.RelayPort != uint(port) {
+		return errors.New(
+			"prepared ChainSync runtime listener differs from its declared endpoint",
+		)
+	}
+	return nil
+}
+
+func validateChainSyncTopology(
+	topologyCfg *topology.TopologyConfig,
+	expect chainSyncTopologyExpectation,
+) error {
+	if topologyCfg == nil || topologyCfg.UseLedgerAfterSlot != -1 ||
+		topologyCfg.PeerSnapshotFile != "" || topologyCfg.PeerSnapshot != nil ||
+		len(
+			topologyCfg.PublicRoots,
+		) != 0 || len(topologyCfg.BootstrapPeers) != 0 {
+		return errors.New(
+			"prepared ChainSync topology admits an alternate peer source",
+		)
+	}
+	if expect.role == experiment.IOProfileChainSyncRoleChainDBServer {
+		if len(topologyCfg.LocalRoots) != 0 {
+			return errors.New(
+				"prepared ChainSync server topology admits an upstream",
+			)
+		}
+		return nil
+	}
+	if expect.role != experiment.IOProfileChainSyncRoleExplorer ||
+		len(topologyCfg.LocalRoots) != 1 {
+		return errors.New("prepared ChainSync explorer topology is not exact")
+	}
+	root := topologyCfg.LocalRoots[0]
+	host, portText, err := net.SplitHostPort(expect.serverAddress)
+	if err != nil {
+		return fmt.Errorf("prepared ChainSync server endpoint: %w", err)
+	}
+	ip := net.ParseIP(host)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 || ip == nil || !ip.IsLoopback() ||
+		len(root.AccessPoints) != 1 ||
+		root.AccessPoints[0].Address != host || root.AccessPoints[0].Port != uint(port) ||
+		root.Advertise || root.Trustable || root.Valency != 1 || root.WarmValency != 1 {
+		return errors.New(
+			"prepared ChainSync explorer topology does not name exactly its server",
+		)
+	}
+	return nil
+}
+
+func chainSyncBootstrapConfig(
+	cfg *config.Config,
+) (mithril.BootstrapConfig, error) {
+	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
+	if err != nil {
+		return mithril.BootstrapConfig{}, err
+	}
+	if cfg.Mithril.PinnedDigest == "" || !cfg.Mithril.VerifyCertificates ||
+		nodeCfg.MithrilGenesisVerificationKey == "" {
+		return mithril.BootstrapConfig{}, errors.New(
+			"prepared ChainSync requires a pinned, certificate-verified Mithril artifact",
+		)
+	}
+	var idle time.Duration
+	if cfg.Mithril.DownloadIdleTimeout != "" {
+		idle, err = time.ParseDuration(cfg.Mithril.DownloadIdleTimeout)
+		if err != nil {
+			return mithril.BootstrapConfig{}, err
+		}
+	}
+	return mithril.BootstrapConfig{
+		Network:                  "mainnet",
+		Backend:                  cfg.Mithril.Backend,
+		AggregatorURL:            cfg.Mithril.AggregatorURL,
+		AllowInsecureHTTP:        cfg.Mithril.AllowInsecureHTTP,
+		DownloadDir:              cfg.Mithril.DownloadDir,
+		VerifyCertificateChain:   true,
+		GenesisVerificationKey:   nodeCfg.MithrilGenesisVerificationKey,
+		AncillaryVerificationKey: nodeCfg.MithrilGenesisAncillaryVerificationKey,
+		DownloadIdleTimeout:      idle,
+		DownloadMaxIdleRetries:   cfg.Mithril.DownloadMaxIdleRetries,
+		DownloadMaxBytes:         cfg.Mithril.DownloadMaxBytes,
+		PinnedDigest:             cfg.Mithril.PinnedDigest,
+		CertificateCache:         mithril.NewCertificateCache(),
+	}, nil
+}
+
+func awaitChainSyncPoint(
+	ctx context.Context,
+	n ExperimentNode,
+	process chainSyncProcess,
+	want ocommon.Point,
+) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := process.Alive(); err != nil {
+			return fmt.Errorf(
+				"process exited before reaching required point: %w",
+				err,
+			)
+		}
+		if err := errors.Join(
+			process.VerifyState(),
+			process.VerifyEndpoint(ctx, n.Endpoint.Address),
+			process.VerifyEndpoint(ctx, n.NtC),
+		); err == nil {
+			ntn, ntnErr := queryChainSyncNtNPoint(
+				ctx,
+				n.Endpoint,
+				mainnetNetworkMagic,
+			)
+			ntc, ntcErr := queryChainSyncNtCPoint(
+				ctx,
+				n.NtC,
+				mainnetNetworkMagic,
+			)
+			if ntnErr == nil && ntcErr == nil &&
+				ntn.Slot == want.Slot && bytes.Equal(ntn.Hash, want.Hash) &&
+				ntc.Slot == want.Slot && bytes.Equal(ntc.Hash, want.Hash) {
+				return nil
+			}
+			if ntnErr == nil && ntn.Slot >= want.Slot &&
+				(ntn.Slot != want.Slot || !bytes.Equal(ntn.Hash, want.Hash)) {
+				return fmt.Errorf(
+					"NtN reached slot %d without required point at slot %d",
+					ntn.Slot, want.Slot,
+				)
+			}
+			if ntcErr == nil && ntc.Slot >= want.Slot &&
+				(ntc.Slot != want.Slot || !bytes.Equal(ntc.Hash, want.Hash)) {
+				return fmt.Errorf(
+					"NtC reached slot %d without required point at slot %d",
+					ntc.Slot, want.Slot,
+				)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-ticker.C:
+		}
+	}
+}
+
+func queryChainSyncNtNPoint(
+	ctx context.Context,
+	endpoint NodeEndpoint,
+	magic uint32,
+) (ocommon.Point, error) {
+	h := &TestHarness{
+		endpoints: endpointSlice(endpoint), networkMagic: magic,
+		tipConnections: make(map[string]*chainTipConnection),
+	}
+	conn, err := h.dialTipConnection(ctx, endpoint)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	defer func() { _ = conn.conn.Close(context.WithoutCancel(ctx)) }()
+	tip, err := queryTipWithContext(ctx, endpoint, conn)
+	return ocommon.NewPoint(tip.SlotNumber, tip.Hash), err
+}
+
+func endpointSlice(endpoint NodeEndpoint) []NodeEndpoint {
+	return []NodeEndpoint{endpoint}
+}
+
+func queryChainSyncNtCPoint(
+	ctx context.Context,
+	address string,
+	magic uint32,
+) (ocommon.Point, error) {
+	conn, err := nodeparity.Dial(ctx, address, magic)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	point, _, pointErr := appliedLedgerTip(conn)
+	return ocommon.NewPoint(point.Slot, point.Hash), errors.Join(
+		pointErr,
+		conn.Close(context.WithoutCancel(ctx)),
+	)
+}

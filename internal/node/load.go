@@ -281,7 +281,12 @@ func ensureDB(
 			MaxConnections: cfg.DatabaseWorkers,
 			Logger:         logger, TracingEnabled: cfg.Tracing,
 			GenesisStakingEmpty: genesisStakingEmpty,
-			MigrateReleased:     nodestorage.MigrateReleased(cfg, dbConfig, nodeCfg, logger),
+			MigrateReleased: nodestorage.MigrateReleased(
+				cfg,
+				dbConfig,
+				nodeCfg,
+				logger,
+			),
 		},
 	)
 	if err != nil {
@@ -540,7 +545,7 @@ func LoadWithDB(
 	immutableDir string,
 	db *database.Database,
 ) error {
-	return loadWithDB(ctx, cfg, logger, immutableDir, db, nil)
+	return loadWithDB(ctx, cfg, logger, immutableDir, db, nil, nil)
 }
 
 // LoadWithImmutableDB loads blocks from an already-open ImmutableDB into the
@@ -563,7 +568,65 @@ func LoadWithImmutableDB(
 				"back to opening a directory by pathname",
 		)
 	}
-	return loadWithDB(ctx, cfg, logger, "", db, immutableDB)
+	return loadWithDB(ctx, cfg, logger, "", db, immutableDB, nil)
+}
+
+// LoadWithImmutableDBAtPoint is the fail-closed experiment variant of
+// LoadWithImmutableDB. In addition to replaying through the caller-owned,
+// verified ImmutableDB handle, it requires both the persisted primary chain
+// and applied ledger to end at expected before returning success.
+func LoadWithImmutableDBAtPoint(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	immutableDB *immutable.ImmutableDb,
+	db *database.Database,
+	expected ocommon.Point,
+) error {
+	if immutableDB == nil {
+		return errors.New(
+			"LoadWithImmutableDBAtPoint was given no ImmutableDB; refusing to fall " +
+				"back to opening a directory by pathname",
+		)
+	}
+	return loadWithDB(ctx, cfg, logger, "", db, immutableDB, &expected)
+}
+
+type loadedPointState struct {
+	chain       ocommon.Point
+	ledger      ocommon.Point
+	database    ocommon.Point
+	utxo        ocommon.Point
+	utxoPresent bool
+}
+
+func validateLoadedPointState(
+	expected ocommon.Point,
+	state loadedPointState,
+) error {
+	for _, source := range []struct {
+		name    string
+		point   ocommon.Point
+		present bool
+	}{
+		{name: "chain", point: state.chain, present: true},
+		{name: "ledger", point: state.ledger, present: true},
+		{name: "database", point: state.database, present: true},
+		{name: "UTxO", point: state.utxo, present: state.utxoPresent},
+	} {
+		if !source.present {
+			return fmt.Errorf("loaded %s point is absent", source.name)
+		}
+		if source.point.Slot != expected.Slot ||
+			!bytes.Equal(source.point.Hash, expected.Hash) {
+			return fmt.Errorf(
+				"loaded %s point differs from required point at slot %d",
+				source.name,
+				expected.Slot,
+			)
+		}
+	}
+	return nil
 }
 
 func loadWithDB(
@@ -573,6 +636,7 @@ func loadWithDB(
 	immutableDir string,
 	db *database.Database,
 	suppliedImmutable *immutable.ImmutableDb,
+	expectedPoint *ocommon.Point,
 ) error {
 	remoteImmutable := false
 	var err error
@@ -939,6 +1003,28 @@ func loadWithDB(
 	// the database missing mark/reward snapshots for those epochs.
 	if err := captureFailures.err(); err != nil {
 		return err
+	}
+	if expectedPoint != nil {
+		persistedTip, persistedErr := db.GetTip(nil)
+		if persistedErr != nil {
+			return fmt.Errorf(
+				"reading persisted loaded point: %w",
+				persistedErr,
+			)
+		}
+		setPoint, setOK, setErr := utxoSet.Tip()
+		if setErr != nil {
+			return fmt.Errorf("reading persisted loaded UTxO point: %w", setErr)
+		}
+		if err := validateLoadedPointState(*expectedPoint, loadedPointState{
+			chain:       c.Tip().Point,
+			ledger:      ls.Tip().Point,
+			database:    persistedTip.Point,
+			utxo:        setPoint,
+			utxoPresent: setOK,
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

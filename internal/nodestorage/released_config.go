@@ -82,7 +82,17 @@ func LoadNodeConfig(cfg *config.Config) (*cardano.CardanoNodeConfig, error) {
 		if network == "" {
 			network = "preview"
 		}
-		path = cardano.EmbeddedConfigPath(network)
+		nodeCfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+			cardano.EmbeddedConfigFS,
+			cardano.EmbeddedConfigPath(network),
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"loading embedded cardano node config: %w",
+				err,
+			)
+		}
+		return nodeCfg, nil
 	}
 	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
 		path, network, cardano.EmbeddedConfigFS,
