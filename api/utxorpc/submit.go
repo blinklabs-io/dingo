@@ -890,8 +890,9 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 	return predMatch
 }
 
-// txOutputHasAssetPattern reports whether the output holds an asset under the
-// pattern's policy. An omitted asset name matches any name under the policy.
+// txOutputHasAssetPattern reports whether the output holds an asset matching
+// the pattern. An omitted policy id or asset name matches any value, as
+// assetPatternFieldMatches describes.
 func (u *Utxorpc) txOutputHasAssetPattern(
 	out gledger.TransactionOutput,
 	ap *cardano.AssetPattern,
@@ -904,17 +905,24 @@ func (u *Utxorpc) txOutputHasAssetPattern(
 		return false
 	}
 	for _, policyID := range assets.Policies() {
-		if !bytes.Equal(policyID.Bytes(), ap.GetPolicyId()) {
+		if !assetPatternFieldMatches(ap.GetPolicyId(), policyID.Bytes()) {
 			continue
 		}
 		for _, asset := range assets.Assets(policyID) {
-			if len(ap.GetAssetName()) == 0 ||
-				bytes.Equal(asset, ap.GetAssetName()) {
+			if assetPatternFieldMatches(ap.GetAssetName(), asset) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// assetPatternFieldMatches compares one AssetPattern field with an asset's
+// value. Both fields are optional proto3 bytes, which decode as empty when
+// unset, so an empty field matches any value: a name-only pattern matches the
+// name under every policy, and an empty pattern any native asset.
+func assetPatternFieldMatches(want, got []byte) bool {
+	return len(want) == 0 || bytes.Equal(want, got)
 }
 
 func (u *Utxorpc) lookupSpentOutput(
@@ -1009,7 +1017,8 @@ func (u *Utxorpc) txPatternMatchHasAddress(
 }
 
 // txPatternMatchMint matches minting and burning from the signed mint field.
-// An omitted asset name matches any nonzero quantity under the policy.
+// An omitted policy id or asset name matches any value; the quantity must be
+// nonzero.
 func txPatternMatchMint(
 	tx gledger.Transaction,
 	pattern *cardano.AssetPattern,
@@ -1022,12 +1031,11 @@ func txPatternMatchMint(
 		return predNoMatch
 	}
 	for _, policy := range mint.Policies() {
-		if !bytes.Equal(policy.Bytes(), pattern.GetPolicyId()) {
+		if !assetPatternFieldMatches(pattern.GetPolicyId(), policy.Bytes()) {
 			continue
 		}
 		for _, name := range mint.Assets(policy) {
-			if len(pattern.GetAssetName()) > 0 &&
-				!bytes.Equal(name, pattern.GetAssetName()) {
+			if !assetPatternFieldMatches(pattern.GetAssetName(), name) {
 				continue
 			}
 			quantity := mint.Asset(policy, name)
