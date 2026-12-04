@@ -505,7 +505,16 @@ func EvaluateTxAlonzo(
 				return 0, lcommon.ExUnits{}, nil, cancelErr
 			}
 			if err != nil {
-				failures.add(redeemer.Tag, redeemer.Index, err)
+				retTotalExUnits, err = failures.addExecuted(
+					retTotalExUnits,
+					usedBudget,
+					redeemer.Tag,
+					redeemer.Index,
+					err,
+				)
+				if err != nil {
+					return 0, lcommon.ExUnits{}, nil, fmt.Errorf("aggregate execution units: %w", err)
+				}
 				continue
 			}
 			retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)

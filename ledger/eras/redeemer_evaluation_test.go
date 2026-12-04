@@ -32,6 +32,12 @@ import (
 
 // evalSpendScript encodes a validator taking params arguments that returns
 // unit, or fails when fail is set.
+//
+// params must be the number of arguments the evaluator applies. The fixture
+// outputs carry no datum, so a PlutusV1/V2 spend receives the redeemer and the
+// context (two) and a PlutusV3 spend the context alone (one). A PlutusV1/V2
+// script left partially applied returns a lambda, which counts as success, so
+// a wrong count would hide the failing case.
 func evalSpendScript(
 	t *testing.T,
 	version lang.LanguageVersion,
@@ -43,6 +49,38 @@ func evalSpendScript(
 	if fail {
 		term = &syn.Error{}
 	}
+	return encodeSpendScript(t, version, params, term)
+}
+
+// evalExhaustScript encodes a validator taking params arguments that loops
+// until it has consumed its whole budget.
+func evalExhaustScript(
+	t *testing.T,
+	version lang.LanguageVersion,
+	params int,
+) []byte {
+	t.Helper()
+	selfApply := &syn.Lambda[syn.DeBruijn]{
+		Body: &syn.Apply[syn.DeBruijn]{
+			Function: &syn.Var[syn.DeBruijn]{Name: 1},
+			Argument: &syn.Var[syn.DeBruijn]{Name: 1},
+		},
+	}
+	return encodeSpendScript(
+		t,
+		version,
+		params,
+		&syn.Apply[syn.DeBruijn]{Function: selfApply, Argument: selfApply},
+	)
+}
+
+func encodeSpendScript(
+	t *testing.T,
+	version lang.LanguageVersion,
+	params int,
+	term syn.Term[syn.DeBruijn],
+) []byte {
+	t.Helper()
 	for range params {
 		term = &syn.Lambda[syn.DeBruijn]{Body: term}
 	}
@@ -117,10 +155,13 @@ type spendOutcomeEvaluator func(
 
 // requireRedeemerFailuresReported evaluates a passing spend 0 with a failing
 // spend 1, and a lone failing spend 0. Each failure names its own redeemer,
-// and a failure does not stop or hide the redeemers that succeeded.
+// and a failure does not stop or hide the redeemers that succeeded. A spend 0
+// that exhausts the transaction budget before failing leaves none for a
+// passing spend 1: a failed script's consumption counts against the budget
+// the later redeemers share.
 func requireRedeemerFailuresReported(
 	t *testing.T,
-	pass, fail lcommon.Script,
+	pass, fail, exhaust lcommon.Script,
 	eval spendOutcomeEvaluator,
 ) {
 	t.Helper()
@@ -153,6 +194,36 @@ func requireRedeemerFailuresReported(
 	perRedeemer, err = eval(t, tx, ls)
 	require.NoError(t, err)
 	require.Contains(t, perRedeemer, spend(0))
+	require.NotZero(t, perRedeemer[spend(0)].Steps)
+
+	tx, ls = newSpendOutcomeTx(t, []lcommon.Script{exhaust, pass})
+	_, err = eval(t, tx, ls)
+	evalErr, ok = errors.AsType[*RedeemerEvaluationError](err)
+	require.True(t, ok, "want *RedeemerEvaluationError, got %T: %v", err, err)
+	require.Len(t, evalErr.Failures, 2, "%v", err)
+	require.Equal(t, spend(0), evalErr.Failures[0].Key)
+	require.Equal(t, spend(1), evalErr.Failures[1].Key)
+	require.Empty(t, evalErr.Evaluated)
+}
+
+func TestRedeemerFailureNamesTag(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[lcommon.RedeemerTag]string{
+		lcommon.RedeemerTagSpend:     "spend redeemer 3: boom",
+		lcommon.RedeemerTagMint:      "mint redeemer 3: boom",
+		lcommon.RedeemerTagCert:      "cert redeemer 3: boom",
+		lcommon.RedeemerTagReward:    "reward redeemer 3: boom",
+		lcommon.RedeemerTagVoting:    "vote redeemer 3: boom",
+		lcommon.RedeemerTagProposing: "propose redeemer 3: boom",
+		lcommon.RedeemerTagGuarding:  "guard redeemer 3: boom",
+		lcommon.RedeemerTag(99):      "tag 99 redeemer 3: boom",
+	} {
+		f := RedeemerFailure{
+			Key: lcommon.RedeemerKey{Tag: tag, Index: 3},
+			Err: errors.New("boom"),
+		}
+		require.Equal(t, want, f.Error())
+	}
 }
 
 func TestEvaluateTxConwayReportsEachFailedRedeemer(t *testing.T) {
@@ -171,6 +242,7 @@ func TestEvaluateTxConwayReportsEachFailedRedeemer(t *testing.T) {
 		t,
 		lcommon.PlutusV3Script(evalSpendScript(t, v3, 1, false)),
 		lcommon.PlutusV3Script(evalSpendScript(t, v3, 1, true)),
+		lcommon.PlutusV3Script(evalExhaustScript(t, v3, 1)),
 		func(
 			t *testing.T,
 			tx lcommon.Transaction,
@@ -213,6 +285,9 @@ func TestEvaluateTxBabbageReportsEachFailedRedeemer(t *testing.T) {
 			lcommon.PlutusV1Script(
 				evalSpendScript(t, lang.LanguageVersionV1, 2, true),
 			),
+			lcommon.PlutusV1Script(
+				evalExhaustScript(t, lang.LanguageVersionV1, 2),
+			),
 			eval,
 		)
 	})
@@ -225,6 +300,9 @@ func TestEvaluateTxBabbageReportsEachFailedRedeemer(t *testing.T) {
 			),
 			lcommon.PlutusV2Script(
 				evalSpendScript(t, lang.LanguageVersionV1, 2, true),
+			),
+			lcommon.PlutusV2Script(
+				evalExhaustScript(t, lang.LanguageVersionV1, 2),
 			),
 			eval,
 		)
@@ -250,6 +328,9 @@ func TestEvaluateTxAlonzoReportsEachFailedRedeemer(t *testing.T) {
 		),
 		lcommon.PlutusV1Script(
 			evalSpendScript(t, lang.LanguageVersionV1, 2, true),
+		),
+		lcommon.PlutusV1Script(
+			evalExhaustScript(t, lang.LanguageVersionV1, 2),
 		),
 		func(
 			t *testing.T,

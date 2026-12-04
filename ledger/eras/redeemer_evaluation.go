@@ -95,6 +95,20 @@ func (f *redeemerFailures) add(
 	})
 }
 
+// addExecuted records a redeemer whose script ran and failed, and returns
+// total plus the units the script consumed before failing. Charging them keeps
+// the budget left for later redeemers the same as if the script had succeeded.
+func (f *redeemerFailures) addExecuted(
+	total lcommon.ExUnits,
+	used lcommon.ExUnits,
+	tag lcommon.RedeemerTag,
+	index uint32,
+	err error,
+) (lcommon.ExUnits, error) {
+	f.add(tag, index, err)
+	return SafeAddExUnits(total, used)
+}
+
 // result returns a *RedeemerEvaluationError when any redeemer failed, with a
 // copy of the succeeded redeemers' units, and nil otherwise.
 func (f *redeemerFailures) result(

@@ -1339,6 +1339,10 @@ func evaluateConwayPlutusScript(
 	// limit, and no post-execution comparison is done. EvaluateTxConway uses
 	// that mode and passes the transaction-wide budget left after earlier
 	// redeemers, rather than any redeemer-declared budget.
+	//
+	// On a script execution failure the returned units are those the script
+	// consumed before failing, so the caller can charge them to that shared
+	// budget.
 	evalBudget := budget
 	if restrictive {
 		evalBudget = pp.MaxTxExUnits
@@ -1388,7 +1392,7 @@ func evaluateConwayPlutusScript(
 			evalContext,
 		)
 		if err != nil {
-			return lcommon.ExUnits{}, newPlutusExecutionFailure(
+			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
 				[]byte(s),
@@ -1455,7 +1459,7 @@ func evaluateConwayPlutusScript(
 			evalContext,
 		)
 		if err != nil {
-			return lcommon.ExUnits{}, newPlutusExecutionFailure(
+			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
 				[]byte(s),
@@ -1512,7 +1516,7 @@ func evaluateConwayPlutusScript(
 			evalContext,
 		)
 		if err != nil {
-			return lcommon.ExUnits{}, newPlutusExecutionFailure(
+			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
 				[]byte(s),
@@ -1813,7 +1817,19 @@ func evaluateTxConway(
 			return 0, lcommon.ExUnits{}, nil, err
 		}
 		if execErr != nil {
-			failures.add(redeemer.Tag, redeemer.Index, execErr)
+			retTotalExUnits, err = failures.addExecuted(
+				retTotalExUnits,
+				usedBudget,
+				redeemer.Tag,
+				redeemer.Index,
+				execErr,
+			)
+			if err != nil {
+				return 0, lcommon.ExUnits{}, nil, fmt.Errorf(
+					"aggregate execution units: %w",
+					err,
+				)
+			}
 			continue
 		}
 		retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
