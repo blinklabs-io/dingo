@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/node"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/settingsresolve"
+	"github.com/blinklabs-io/dingo/internal/startgate"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/mithril"
@@ -391,11 +392,31 @@ func main() {
 }
 
 func run() int {
+	var processArgs []string
+	if len(os.Args) > 1 {
+		processArgs = os.Args[1:]
+	}
+	args, err := startgate.Await(processArgs)
+	if err != nil {
+		fmt.Fprintf(
+			os.Stderr,
+			"%s: controller start gate: %v\n",
+			programName,
+			err,
+		)
+		return 1
+	}
+	programArgument := programName
+	if len(os.Args) > 0 {
+		programArgument = os.Args[0]
+	}
+	os.Args = append([]string{programArgument}, args...)
+
 	// Parse profiling flags before cobra setup (handle both --flag=value and --flag value syntax)
 	cpuprofile := ""
 	memprofile := ""
 	var newArgs []string
-	args := os.Args
+	args = os.Args
 	if len(args) > 0 {
 		args = args[1:] // Skip program name
 	} else {

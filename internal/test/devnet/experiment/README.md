@@ -168,11 +168,14 @@ only the declared server as the explorer's configured source. It registers and
 prepares both state directories, resolves the exact certified prefixes,
 materializes the server prefix and explorer subview, replays and attests both
 persisted full points, and closes the materialization before launch. It starts
-the server first, requires process, NtN, NtC and exact-point readiness, and
-starts measurement and the explorer only after that barrier. Completion
-requires the exact shutdown slot and hash. Tracer-backed profiles and reference
-node execution remain unsupported rather than being treated as this Dingo-only
-lifecycle. The inventory records the two `-notracer` profiles as
+the server first and requires process, NtN, NtC and exact-point readiness. The
+explorer then exists behind a controller-owned pre-configuration gate so a
+process baseline can precede the recorded measurement boundary; only after that
+boundary succeeds may it read configuration, open state, or use networking.
+The gate does not itself provide the missing sampler or evidence lifecycle.
+Completion requires the exact shutdown slot and hash. Tracer-backed profiles
+and reference node execution remain unsupported rather than being treated as
+this Dingo-only lifecycle. The inventory records the two `-notracer` profiles as
 missing-contract only because their IO measurement and evidence lifecycle is
 not represented; their preparation, materialization and Dingo import binding
 are represented by the dedicated path. The tracer-backed profiles additionally

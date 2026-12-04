@@ -36,6 +36,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/startgate"
 	"github.com/prometheus/procfs"
 	"golang.org/x/sys/unix"
 )
@@ -169,6 +170,8 @@ func FileSHA256(path string) (string, error) {
 // ProcessSpec names an ordinary executable and its complete argument vector.
 // StateDirectory and InputFiles bind the declared state to immutable config
 // bytes; the experiment manifest supplies network/genesis identities separately.
+// StartGate declares a controller-owned pre-configuration launch barrier and
+// is accepted only by StartProcessGated.
 type ProcessSpec struct {
 	Name           string            `json:"name"`
 	Executable     string            `json:"executable"`
@@ -179,6 +182,7 @@ type ProcessSpec struct {
 	StateDirectory string            `json:"state_directory"`
 	InputFiles     map[string]string `json:"input_files"`
 	Generation     uint64            `json:"generation"`
+	StartGate      bool              `json:"start_gate,omitempty"`
 }
 
 // Process owns only the exact child it started. Attachments have no signaling
@@ -202,6 +206,7 @@ type Process struct {
 	directory   string
 	exitedAt    time.Time
 	capturedAt  time.Time
+	startGate   *startgate.Controller
 }
 
 // RawArtifact seals one stdout/stderr stream, including ordinary text. A full
@@ -225,6 +230,11 @@ func (s ProcessSpec) validate() error {
 		len(s.SHA256) != 64 ||
 		s.Generation == 0 {
 		return errors.New("incomplete process specification")
+	}
+	if slices.ContainsFunc(s.Arguments, startgate.IsArgument) {
+		return errors.New(
+			"process arguments contain the reserved controller start gate",
+		)
 	}
 	for path, want := range s.InputFiles {
 		if !filepath.IsAbs(path) || len(want) != 64 {
@@ -258,6 +268,14 @@ func (s ProcessSpec) Validate() error {
 }
 
 func verifyProcess(s ProcessSpec, id ProcessIdentity) error {
+	return verifyProcessArguments(s, id, s.Arguments)
+}
+
+func verifyProcessArguments(
+	s ProcessSpec,
+	id ProcessIdentity,
+	wantArguments []string,
+) error {
 	wantDirectory, err := os.Stat(s.Directory)
 	if err != nil {
 		return err
@@ -267,8 +285,12 @@ func verifyProcess(s ProcessSpec, id ProcessIdentity) error {
 		return err
 	}
 	if id.SHA256 != s.SHA256 || !os.SameFile(wantDirectory, actualDirectory) ||
-		len(id.Arguments) == 0 ||
-		!slices.Equal(id.Arguments[1:], s.Arguments) {
+		len(id.Arguments) == 0 {
+		return errors.New(
+			"running process identity does not match declared executable, directory and arguments",
+		)
+	}
+	if !slices.Equal(id.Arguments[1:], wantArguments) {
 		return errors.New(
 			"running process identity does not match declared executable, directory and arguments",
 		)
@@ -287,7 +309,35 @@ func StartProcess(
 	input *os.File,
 	onJSON func(JSONRecord) error,
 ) (*Process, error) {
-	return startProcess(ctx, s, directory, j, input, onJSON, nil)
+	if s.StartGate {
+		return nil, errors.New("gated process requires StartProcessGated")
+	}
+	return startProcess(ctx, s, directory, j, input, onJSON, nil, nil)
+}
+
+// StartProcessGated launches a daemon and returns only after the exact child is
+// blocked at its pre-configuration gate. ReleaseStartGate is the only path to
+// let it continue.
+func StartProcessGated(
+	ctx context.Context,
+	s ProcessSpec,
+	directory string,
+	j *Journal,
+	input *os.File,
+	onJSON func(JSONRecord) error,
+) (*Process, error) {
+	if !s.StartGate {
+		return nil, errors.New("gated process specification is not declared")
+	}
+	gate, err := startgate.NewController()
+	if err != nil {
+		return nil, err
+	}
+	p, err := startProcess(ctx, s, directory, j, input, onJSON, nil, gate)
+	if err != nil {
+		return nil, errors.Join(err, gate.Abort())
+	}
+	return p, nil
 }
 
 // StartCommand executes the exact opened executable for a finite utility. Its
@@ -300,12 +350,15 @@ func StartCommand(
 	j *Journal,
 	onJSON func(JSONRecord) error,
 ) (*Process, error) {
+	if s.StartGate {
+		return nil, errors.New("gated process cannot run as a finite command")
+	}
 	image, err := os.Open(s.Executable)
 	if err != nil {
 		return nil, err
 	}
 	defer image.Close() //nolint:errcheck
-	return startProcess(ctx, s, directory, j, nil, onJSON, image)
+	return startProcess(ctx, s, directory, j, nil, onJSON, image, nil)
 }
 
 func startProcess(
@@ -316,6 +369,7 @@ func startProcess(
 	input *os.File,
 	onJSON func(JSONRecord) error,
 	image *os.File,
+	gate *startgate.Controller,
 ) (*Process, error) {
 	if _, bounded := ctx.Deadline(); !bounded {
 		return nil, errors.New("process startup requires a declared deadline")
@@ -333,10 +387,15 @@ func startProcess(
 		done:        make(chan struct{}),
 		captureDone: make(chan struct{}),
 		directory:   directory,
+		startGate:   gate,
 	}
 	// The plan selects a checksum-verified executable and literal argv; no shell evaluates either.
+	arguments := append([]string(nil), s.Arguments...)
+	if gate != nil {
+		arguments = append(arguments, gate.Argument())
+	}
 	//nolint:gosec // G204: the checksummed artifact and literal argv are the experiment inputs.
-	cmd := exec.Command(s.Executable, s.Arguments...)
+	cmd := exec.Command(s.Executable, arguments...)
 	var commandIdentity ProcessIdentity
 	if image != nil {
 		info, err := image.Stat()
@@ -375,6 +434,8 @@ func startProcess(
 		}
 		cmd.Path = "/proc/self/fd/3"
 		cmd.ExtraFiles = []*os.File{image}
+	} else if gate != nil {
+		cmd.ExtraFiles = gate.ChildFiles()
 	}
 	cmd.Dir = s.Directory
 	if input != nil {
@@ -418,7 +479,18 @@ func startProcess(
 	}
 	if err := cmd.Start(); err != nil {
 		cleanup()
+		if gate != nil {
+			err = errors.Join(err, gate.Abort())
+		}
 		return nil, err
+	}
+	if gate != nil {
+		if err := gate.CloseChildFiles(); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			cleanup()
+			return nil, errors.Join(err, gate.Abort())
+		}
 	}
 	for _, w := range writes {
 		_ = w.Close()
@@ -496,6 +568,9 @@ func startProcess(
 	var fdErr error
 	p.pidfd, fdErr = unix.PidfdOpen(cmd.Process.Pid, 0)
 	if fdErr != nil {
+		if gate != nil {
+			fdErr = errors.Join(fdErr, gate.Abort())
+		}
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		drainErr := p.drainFailedStartup(ctx)
@@ -516,7 +591,10 @@ func startProcess(
 	// short-lived child may already be a zombie, but its pidfd remains exact.
 	go func() { p.waitErr = cmd.Wait(); p.exitedAt = time.Now(); close(p.done) }()
 	if err == nil {
-		err = verifyProcess(s, id)
+		err = verifyProcessArguments(s, id, arguments)
+	}
+	if err == nil && gate != nil {
+		err = gate.AwaitReady(ctx)
 	}
 	if err == nil {
 		p.Identity = id
@@ -529,6 +607,9 @@ func startProcess(
 		)
 	}
 	if err != nil {
+		if gate != nil {
+			err = errors.Join(err, gate.Abort())
+		}
 		_ = unix.PidfdSendSignal(p.pidfd, unix.SIGKILL, nil, 0)
 		<-p.done
 		err = errors.Join(err, p.drainFailedStartup(ctx))
@@ -568,6 +649,9 @@ func (w *countWriter) Write(raw []byte) (int, error) {
 
 // AttachProcess verifies a local daemon without acquiring control over it.
 func AttachProcess(s ProcessSpec, pid int, j *Journal) (*Process, error) {
+	if s.StartGate {
+		return nil, errors.New("gated process cannot be attached")
+	}
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
@@ -582,6 +666,16 @@ func AttachProcess(s ProcessSpec, pid int, j *Journal) (*Process, error) {
 		return nil, err
 	}
 	return &Process{Spec: s, Identity: id, journal: j, pidfd: -1}, nil
+}
+
+// ReleaseStartGate records the controller boundary before allowing the child
+// to read configuration, state, or networking. A failed boundary leaves the
+// child blocked for owner cleanup.
+func (p *Process) ReleaseStartGate(recordBoundary func() error) error {
+	if p.startGate == nil {
+		return errors.New("process has no controller start gate")
+	}
+	return p.startGate.Release(recordBoundary)
 }
 
 // Alive rejects process replacement as well as exit.
@@ -949,6 +1043,9 @@ func (p *Process) Stop(ctx context.Context) error {
 		err := unix.PidfdSendSignal(p.pidfd, unix.SIGTERM, nil, 0)
 		if err != nil && !errors.Is(err, unix.ESRCH) {
 			p.closeErr = err
+		}
+		if p.startGate != nil {
+			p.closeErr = errors.Join(p.closeErr, p.startGate.Abort())
 		}
 		select {
 		case <-p.done:

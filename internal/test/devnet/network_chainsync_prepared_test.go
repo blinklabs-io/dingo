@@ -72,8 +72,9 @@ func (m *fakeChainSyncMaterialization) Close() error {
 }
 
 type fakeChainSyncProcess struct {
-	name   string
-	events *[]string
+	name     string
+	events   *[]string
+	released bool
 }
 
 type failingStopChainSyncProcess struct {
@@ -90,6 +91,19 @@ func (p *fakeChainSyncProcess) VerifyEndpoint(context.Context, string) error {
 	return nil
 }
 func (p *fakeChainSyncProcess) Wait(context.Context) error { return nil }
+func (p *fakeChainSyncProcess) ReleaseStartGate(
+	recordBoundary func() error,
+) error {
+	if p.released {
+		return errors.New("gate already released")
+	}
+	if err := recordBoundary(); err != nil {
+		return err
+	}
+	p.released = true
+	*p.events = append(*p.events, "gate-release:"+p.name)
+	return nil
+}
 func (p *fakeChainSyncProcess) Stop(context.Context) error {
 	*p.events = append(*p.events, "stop:"+p.name)
 	return nil
@@ -171,6 +185,7 @@ func preparedChainSyncPlan(t *testing.T) NetworkExperiment {
 				Executable: executable, SHA256: executableDigest,
 				Directory: root, Generation: 1,
 				InputFiles: map[string]string{resolvedPath: digest},
+				StartGate:  role == experiment.IOProfileChainSyncRoleExplorer,
 			},
 			Mode: "managed", StatePolicy: "fresh",
 			Endpoint: NodeEndpoint{
@@ -271,6 +286,17 @@ func successfulChainSyncDeps(
 			return nil
 		},
 		start: func(_ context.Context, n ExperimentNode) (chainSyncProcess, error) {
+			require.Equal(t, "server", n.Process.Name)
+			require.False(t, n.Process.StartGate)
+			*events = append(*events, "start:"+n.Process.Name)
+			return &fakeChainSyncProcess{
+				name:   n.Process.Name,
+				events: events,
+			}, nil
+		},
+		startGated: func(_ context.Context, n ExperimentNode) (chainSyncProcess, error) {
+			require.Equal(t, "explorer", n.Process.Name)
+			require.True(t, n.Process.StartGate)
 			*events = append(*events, "start:"+n.Process.Name)
 			return &fakeChainSyncProcess{
 				name:   n.Process.Name,
@@ -305,8 +331,15 @@ func TestPreparedChainSyncLifecycleOrdersBarriersAndCleanup(t *testing.T) {
 	requireEventBefore(t, events, "replay:server", "start:server")
 	requireEventBefore(t, events, "replay:explorer", "start:server")
 	requireEventBefore(t, events, "materialization-close", "start:server")
-	requireEventBefore(t, events, "point:server", "trial.measurement.start")
-	requireEventBefore(t, events, "trial.measurement.start", "start:explorer")
+	requireEventBefore(t, events, "point:server", "start:explorer")
+	requireEventBefore(t, events, "start:explorer", "trial.measurement.start")
+	requireEventBefore(
+		t,
+		events,
+		"trial.measurement.start",
+		"gate-release:explorer",
+	)
+	requireEventBefore(t, events, "gate-release:explorer", "point:explorer")
 	requireEventBefore(t, events, "point:explorer", "trial.measurement.end")
 	materializationCloses := 0
 	for _, event := range events {
@@ -400,12 +433,19 @@ func TestPreparedChainSyncLifecycleFailsClosedAndCleansUp(t *testing.T) {
 		{
 			name: "explorer start", want: "starting ChainSync explorer",
 			mutate: func(d *chainSyncDeps) {
-				original := d.start
-				d.start = func(ctx context.Context, n ExperimentNode) (chainSyncProcess, error) {
-					if n.Process.Name == "explorer" {
-						return nil, errors.New("start")
+				d.startGated = func(context.Context, ExperimentNode) (chainSyncProcess, error) {
+					return nil, errors.New("start")
+				}
+			},
+		},
+		{
+			name: "measurement boundary", want: "measurement boundary",
+			mutate: func(d *chainSyncDeps) {
+				d.record = func(kind string, _ any) error {
+					if kind == "trial.measurement.start" {
+						return errors.New("boundary")
 					}
-					return original(ctx, n)
+					return nil
 				}
 			},
 		},
@@ -469,6 +509,7 @@ func TestPreparedChainSyncCleanupContinuesAfterErrors(t *testing.T) {
 			name: n.Process.Name, events: &events,
 		}}, nil
 	}
+	deps.startGated = deps.start
 	deps.states.remove = func(path string) error {
 		events = append(events, "remove:"+filepath.Base(path))
 		return errors.New("remove")
@@ -816,6 +857,7 @@ func writeChainSyncRuntimeFiles(
 			Process: experiment.ProcessSpec{
 				Arguments:      []string{"--config", configPath},
 				StateDirectory: state,
+				StartGate:      role == experiment.IOProfileChainSyncRoleExplorer,
 				InputFiles: map[string]string{
 					configPath: configDigest, topologyPath: topologyDigest,
 				},
@@ -824,6 +866,58 @@ func writeChainSyncRuntimeFiles(
 		}, chainSyncTopologyExpectation{
 			role: role, serverAddress: "127.0.0.1:3001",
 		}
+}
+
+func TestPreparedChainSyncRequiresExplorerGateOnly(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		mutate func(*NetworkExperiment)
+	}{
+		{
+			name: "server gated",
+			mutate: func(p *NetworkExperiment) {
+				p.Nodes[0].Process.StartGate = true
+			},
+		},
+		{
+			name: "explorer ungated",
+			mutate: func(p *NetworkExperiment) {
+				p.Nodes[1].Process.StartGate = false
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			p := preparedChainSyncPlan(t)
+			test.mutate(&p)
+			require.ErrorContains(
+				t,
+				p.Validate(),
+				"start gate does not match its exact Dingo role",
+			)
+		})
+	}
+}
+
+func TestLoadChainSyncRuntimeConfigRequiresExplorerGateOnly(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{
+		experiment.IOProfileChainSyncRoleChainDBServer,
+		experiment.IOProfileChainSyncRoleExplorer,
+	} {
+		t.Run(role, func(t *testing.T) {
+			t.Parallel()
+			n, expect := writeChainSyncRuntimeFiles(t, role)
+			n.Process.StartGate = !n.Process.StartGate
+			_, err := loadChainSyncRuntimeConfig(n, expect)
+			require.ErrorContains(
+				t,
+				err,
+				"start gate does not match its exact Dingo role",
+			)
+		})
+	}
 }
 
 func TestLoadChainSyncRuntimeConfigAttestsExactTopology(t *testing.T) {

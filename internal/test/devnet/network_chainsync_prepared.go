@@ -57,6 +57,7 @@ type chainSyncProcess interface {
 	VerifyState() error
 	VerifyEndpoint(context.Context, string) error
 	Wait(context.Context) error
+	ReleaseStartGate(func() error) error
 	Stop(context.Context) error
 }
 
@@ -68,6 +69,7 @@ type chainSyncDeps struct {
 	materialize  func(context.Context, mithril.BootstrapConfig, *mithril.CertifiedImmutablePrefix) (chainSyncMaterialization, error)
 	replay       func(context.Context, *config.Config, *immutable.ImmutableDb, ocommon.Point) error
 	start        func(context.Context, ExperimentNode) (chainSyncProcess, error)
+	startGated   func(context.Context, ExperimentNode) (chainSyncProcess, error)
 	waitPoint    func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) error
 	record       func(string, any) error
 }
@@ -244,6 +246,12 @@ func (p NetworkExperiment) validatePreparedChainSync() error {
 			n.ReferenceEventLog != nil {
 			return errors.New(
 				"prepared ChainSync node does not match its exact Dingo role",
+			)
+		}
+		if n.Process.StartGate !=
+			(role == experiment.IOProfileChainSyncRoleExplorer) {
+			return errors.New(
+				"prepared ChainSync start gate does not match its exact Dingo role",
 			)
 		}
 		if addresses[n.Endpoint.Address] || sockets[n.NtC] {
@@ -466,16 +474,26 @@ func runPreparedChainSyncExperiment(
 	if err != nil {
 		return fmt.Errorf("starting ChainSync server: %w", err)
 	}
-	if err = deps.record("trial.measurement.start", serverPrefix.Identity()); err != nil {
-		return err
-	}
 	explorerStartCtx, cancelExplorerStart := context.WithTimeout(
 		ctx, time.Duration(p.ReadinessNS),
 	)
-	explorerProcess, err = deps.start(explorerStartCtx, explorer)
+	explorerProcess, err = deps.startGated(explorerStartCtx, explorer)
+	if err != nil {
+		cancelExplorerStart()
+		return fmt.Errorf("starting ChainSync explorer: %w", err)
+	}
+	err = explorerProcess.ReleaseStartGate(func() error {
+		return deps.record(
+			"trial.measurement.start",
+			serverPrefix.Identity(),
+		)
+	})
 	cancelExplorerStart()
 	if err != nil {
-		return fmt.Errorf("starting ChainSync explorer: %w", err)
+		return fmt.Errorf(
+			"releasing ChainSync explorer after measurement boundary: %w",
+			err,
+		)
 	}
 	completionCtx, cancelCompletion := context.WithTimeout(
 		ctx, time.Duration(p.MeasurementNS),
@@ -548,6 +566,11 @@ func productionChainSyncDeps(
 				ctx, n.Process, artifactDirectory, journal, nil, nil,
 			)
 		},
+		startGated: func(ctx context.Context, n ExperimentNode) (chainSyncProcess, error) {
+			return experiment.StartProcessGated(
+				ctx, n.Process, artifactDirectory, journal, nil, nil,
+			)
+		},
 		waitPoint: awaitChainSyncPoint,
 		record: func(kind string, data any) error {
 			return journal.Append("controller", 0, kind, time.Now(), data)
@@ -573,6 +596,12 @@ func loadChainSyncRuntimeConfigWith(
 	expect chainSyncTopologyExpectation,
 	loaders chainSyncConfigLoaders,
 ) (*config.Config, error) {
+	if n.Process.StartGate !=
+		(expect.role == experiment.IOProfileChainSyncRoleExplorer) {
+		return nil, errors.New(
+			"prepared ChainSync start gate does not match its exact Dingo role",
+		)
+	}
 	if len(n.Process.Arguments) != 2 || n.Process.Arguments[0] != "--config" {
 		return nil, errors.New(
 			"prepared ChainSync admits only one --config process argument",

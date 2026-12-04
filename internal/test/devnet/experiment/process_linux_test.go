@@ -24,6 +24,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -37,12 +39,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/startgate"
 	"github.com/stretchr/testify/require"
+)
+
+var fixtureStartGate = flag.String(
+	startgate.ArgumentName,
+	"",
+	"internal controller start gate",
 )
 
 func TestProcessFixture(t *testing.T) {
 	if os.Getenv("DINGO_EXPERIMENT_CHILD") != "1" {
 		return
+	}
+	if err := startgate.AwaitValue(*fixtureStartGate); err != nil {
+		os.Exit(8)
 	}
 	if os.Getenv("DINGO_EXPERIMENT_FINITE") == "1" {
 		if _, err := io.ReadAll(os.Stdin); err != nil {
@@ -117,6 +129,134 @@ func TestProcessFixture(t *testing.T) {
 	_ = listener.Close()
 	<-acceptDone
 	fmt.Println(`{"kind":"stopped"}`)
+}
+
+func TestGatedProcessHasNoStateOrNetworkEffectsBeforeRelease(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	s := fixtureSpec(t)
+	s.StartGate = true
+	ready := make(chan string, 1)
+	p, err := StartProcessGated(
+		ctx,
+		s,
+		t.TempDir(),
+		NewJournal(io.Discard),
+		nil,
+		func(record JSONRecord) error {
+			var message struct {
+				Endpoint string `json:"endpoint"`
+			}
+			if err := json.Unmarshal(record.Raw, &message); err != nil {
+				return err
+			}
+			if message.Endpoint != "" {
+				ready <- message.Endpoint
+			}
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop, stopCancel := context.WithTimeout(
+			context.WithoutCancel(t.Context()),
+			5*time.Second,
+		)
+		defer stopCancel()
+		require.NoError(t, p.Stop(stop))
+	})
+	require.NoError(t, p.Alive())
+	now := time.Now()
+	sample, err := ReadResources(p, now, now, nil)
+	require.NoError(t, err)
+	require.Positive(t, sample.RSSBytes)
+	require.NoFileExists(t, filepath.Join(s.StateDirectory, "database"))
+	require.NoFileExists(t, filepath.Join(s.StateDirectory, "node.socket"))
+	select {
+	case endpoint := <-ready:
+		t.Fatalf("child opened endpoint %q before gate release", endpoint)
+	default:
+	}
+	require.Error(t, p.VerifyState())
+
+	var boundary bool
+	require.NoError(t, p.ReleaseStartGate(func() error {
+		boundary = true
+		return nil
+	}))
+	require.True(t, boundary)
+	require.Error(t, p.ReleaseStartGate(func() error {
+		t.Fatal("a released gate must not run another boundary callback")
+		return nil
+	}))
+
+	var endpoint string
+	select {
+	case endpoint = <-ready:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.FileExists(t, filepath.Join(s.StateDirectory, "database"))
+	require.NoError(t, p.VerifyState())
+	require.NoError(t, p.VerifyEndpoint(ctx, endpoint))
+}
+
+func TestGatedProcessBoundaryFailureAndAbortFailClosed(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	s := fixtureSpec(t)
+	s.StartGate = true
+	p, err := StartProcessGated(
+		ctx,
+		s,
+		t.TempDir(),
+		NewJournal(io.Discard),
+		nil,
+		nil,
+	)
+	require.NoError(t, err)
+	boundaryAttempts := 0
+	require.ErrorContains(
+		t,
+		p.ReleaseStartGate(func() error {
+			boundaryAttempts++
+			return errors.New("boundary")
+		}),
+		"boundary",
+	)
+	require.Error(t, p.ReleaseStartGate(func() error {
+		boundaryAttempts++
+		return nil
+	}))
+	require.Equal(t, 1, boundaryAttempts)
+	require.NoFileExists(t, filepath.Join(s.StateDirectory, "database"))
+	require.NoError(t, p.startGate.Abort())
+	require.Error(t, p.Wait(ctx))
+	require.NoFileExists(t, filepath.Join(s.StateDirectory, "database"))
+	stop, stopCancel := context.WithTimeout(
+		context.WithoutCancel(t.Context()),
+		5*time.Second,
+	)
+	defer stopCancel()
+	require.Error(t, p.Stop(stop))
+}
+
+func TestStartGateCannotBeBypassedThroughOrdinaryProcessAPIs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s := fixtureSpec(t)
+	s.StartGate = true
+	_, err := StartProcess(
+		ctx, s, t.TempDir(), NewJournal(io.Discard), nil, nil,
+	)
+	require.ErrorContains(t, err, "gated")
+	_, err = StartCommand(ctx, s, t.TempDir(), NewJournal(io.Discard), nil)
+	require.ErrorContains(t, err, "gated")
+	_, err = AttachProcess(s, os.Getpid(), NewJournal(io.Discard))
+	require.ErrorContains(t, err, "gated")
 }
 
 func mappedTCPFixtureListener() (net.Listener, error) {
