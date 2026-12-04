@@ -169,8 +169,8 @@ func (ls *LedgerState) discardNextBlockfetchRequestLocked() {
 // a gap it can never fill, since chain insertion requires blocks in queued
 // order.
 //
-// Promotion is refused when the pre-queued request's rollback/chain
-// generations no longer match the live ones: it was dispatched for a chain
+// Promotion is refused when the pre-queued request's chain rollback
+// generation no longer matches the live one: it was dispatched for a chain
 // segment a rollback has since abandoned, exactly like a stale active batch's
 // blocks are discarded by blockfetchBatchStillCurrent. Refusal routes the
 // request's own eventual terminal event through the discard latch and
