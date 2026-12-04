@@ -217,12 +217,18 @@ func TestIndexBlocksCancellationStopsDecodeWorkers(t *testing.T) {
 	})
 }
 
-// A prepared batch holds only the budgeted block bytes while the writer is
-// idle. Once it indexes, the writer consumes the prepared offsets.
+// The decode workers stay within the decode budget of block bytes, and of
+// the rows prepared from them, the writer has not taken, so a batch never
+// holds more decoded blocks than fit in it. The gate holds one worker before
+// its block is decoded, so the budget is the window's block bytes and the
+// rows of every block of it but one. The window is wide enough for those
+// rows to cover the next block, which the workers would claim if the rows
+// held no budget.
 func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
+	// Not t.Parallel: GOMAXPROCS is process-wide.
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	const window = 4
+	const window = 8
 	blocks := decodeTestBlocks(t, 3*window)
 	db := newIndexerTestDB(t)
 	bf := NewBackfill(db, nil, slog.Default())
@@ -233,6 +239,20 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 		budget += len(blk.Cbor)
 	}
 	synctest.Test(t, func(t *testing.T) {
+		sizing := bf.decodeBlocks(t.Context(), blocks[:window], budget<<10)
+		prepared := 0
+		for i, blk := range blocks[:window] {
+			decoded, err := sizing.take(t.Context(), blk)
+			require.NoError(t, err)
+			if i > 0 {
+				prepared += decoded.preparedBytes
+			}
+		}
+		sizing.Close()
+		require.GreaterOrEqual(t, prepared, len(blocks[window].Cbor),
+			"the window's prepared rows must cover the next block's bytes")
+		budget += prepared
+
 		gate := newDecodeWorkerGate(t.Context())
 		dec := bf.decodeBlocks(gate, blocks, budget)
 		defer dec.Close()
@@ -243,16 +263,8 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 		dec.mu.Lock()
 		claimed, held := dec.claimed, dec.held
 		dec.mu.Unlock()
-		require.Equal(t, window, claimed, "workers reserve exactly the byte window")
-		require.Equal(t, budget, held, "ready and in-flight blocks count against the budget")
-		var ready int
-		for i, block := range dec.out {
-			if decodeSignalReady(block.ready) {
-				require.Less(t, i, window, "ready block exceeds the byte window")
-				ready++
-			}
-		}
-		require.Equal(t, window-1, ready, "one claim is still in flight")
+		require.Equal(t, window, claimed, "workers claim only what the budget holds")
+		require.LessOrEqual(t, held, budget, "held bytes stay within the budget")
 		unblock()
 
 		// Keep the same block identities and byte accounting at the
@@ -275,7 +287,7 @@ func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
 		claimed, held = dec.claimed, dec.held
 		dec.mu.Unlock()
 		require.Equal(t, len(blocks), claimed, "every block went through the worker pool")
-		require.Zero(t, held, "writer released the full byte budget")
+		require.Zero(t, held, "writer released the full budget")
 	})
 }
 
@@ -360,4 +372,35 @@ func TestRefreshEpochsFollowsAppendAndRollback(t *testing.T) {
 	refresh()
 	require.Equal(t, []uint64{0, 1, 2}, ids())
 	require.Equal(t, uint64(250), bf.epochs[2].StartSlot)
+}
+
+// The decode workers prepare the rows of every transaction body a block
+// applies, in order, so the writer does not derive them while it holds the
+// write transaction.
+func TestPrepareBuildsTransactionRowsAhead(t *testing.T) {
+	t.Parallel()
+	blocks := decodeTestBlocks(t, 4)
+	db := newIndexerTestDB(t)
+	bf := NewBackfill(db, nil, slog.Default())
+	dec, ok := bf.Prepare(t.Context(), blocks).(*blockDecoder)
+	require.True(t, ok)
+	defer dec.Close()
+	for i, blk := range blocks {
+		decoded, err := dec.take(t.Context(), blk)
+		require.NoError(t, err)
+		require.NoError(t, decoded.err)
+		stored, err := storedTransactions(decoded.txs)
+		require.NoError(t, err)
+		var bodies int
+		for _, st := range stored {
+			bodies += len(st.levels)
+		}
+		require.NotZero(t, bodies)
+		require.Len(t, decoded.prepared, bodies,
+			"block %d: one prepared entry per body", i)
+		for j, p := range decoded.prepared {
+			require.NotNil(t, p, "block %d body %d was not prepared", i, j)
+			require.Positive(t, p.EstimatedSizeBytes())
+		}
+	}
 }

@@ -22,12 +22,15 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
@@ -248,31 +251,6 @@ INSERT INTO move_instantaneous_rewards_reward (
 	}
 }
 
-// TestAddPoolRewardBalancesAddsDelegatedRewards requires Blockfrost live
-// stake to add each pool's delegated reward balances to its UTxO stake and
-// to leave a pool with none unchanged.
-func TestAddPoolRewardBalancesAddsDelegatedRewards(t *testing.T) {
-	t.Parallel()
-	_, _, db := newDBBackedAdapter(t)
-	pool := bytes.Repeat([]byte{0xc1}, 28)
-	empty := bytes.Repeat([]byte{0xc2}, 28)
-	for i, reward := range []uint64{4_000_000, 1_000_000} {
-		require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
-			StakingKey: bytes.Repeat([]byte{byte(0xd0 + i)}, 28),
-			Pool:       pool,
-			Active:     true,
-			Reward:     types.Uint64(reward),
-		}))
-	}
-	stakes := map[string]uint64{string(pool): 2_000_000, string(empty): 3_000_000}
-
-	require.NoError(t, addPoolRewardBalances(
-		db, [][]byte{pool, empty}, stakes, nil,
-	))
-	require.EqualValues(t, 7_000_000, stakes[string(pool)])
-	require.EqualValues(t, 3_000_000, stakes[string(empty)])
-}
-
 // TestNodeAdapterLiveStakeIncludesRewards requires every Blockfrost live-stake
 // figure (the /network total, pool detail live_stake and live_size, and
 // /pools/extended live_stake) to be the delegators' UTxO stake plus their
@@ -284,7 +262,19 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 		cardano.EmbeddedConfigPath("preview"),
 	)
 	require.NoError(t, err)
-	adapter, raw, db := newDBBackedAdapter(t, nodeConfig)
+	var counted *poolStakeReadCountingStore
+	adapter, raw, db := newDBBackedAdapterWithIndexer(
+		t,
+		dbtest.IndexerOptions{
+			WrapMetadata: func(
+				store metadata.MetadataStore,
+			) metadata.MetadataStore {
+				counted = &poolStakeReadCountingStore{MetadataStore: store}
+				return counted
+			},
+		},
+		nodeConfig,
+	)
 	seedEpochs(t, adapter, raw, 0, 1)
 	startConwayLedgerAtTip(t, adapter, 500, 5)
 
@@ -356,4 +346,42 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pools, 1)
 	require.Equal(t, strconv.Itoa(want), pools[0].LiveStake)
+	// Pool detail and PoolsExtended read each pool's live stake from the
+	// maintained pool_live_stake rows; the per-pool reward balance join is
+	// too slow to serve a request. Network's aggregate totals are not
+	// counted here.
+	require.Zero(t, counted.rewardBalanceReads.Load())
+	require.Zero(t, counted.stakeByPoolsReads.Load())
+}
+
+// poolStakeReadCountingStore counts the per-pool stake reads that sum
+// delegator rows instead of reading the maintained pool_live_stake rows.
+type poolStakeReadCountingStore struct {
+	metadata.MetadataStore
+	rewardBalanceReads atomic.Uint64
+	stakeByPoolsReads  atomic.Uint64
+}
+
+func (s *poolStakeReadCountingStore) GetRewardBalanceByPools(
+	poolKeyHashes [][]byte, txn types.Txn,
+) (map[string]uint64, error) {
+	s.rewardBalanceReads.Add(1)
+	return s.MetadataStore.GetRewardBalanceByPools(poolKeyHashes, txn)
+}
+
+func (s *poolStakeReadCountingStore) GetStakeByPools(
+	poolKeyHashes [][]byte, txn types.Txn,
+) (map[string]uint64, map[string]uint64, error) {
+	s.stakeByPoolsReads.Add(1)
+	return s.MetadataStore.GetStakeByPools(poolKeyHashes, txn)
+}
+
+// RebuildAddressTransactionIndex forwards the capability an API-mode database
+// requires of its metadata store, which embedding the interface hides.
+func (s *poolStakeReadCountingStore) RebuildAddressTransactionIndex(
+	ctx context.Context,
+	rebuild func(context.Context, models.Transaction) ([]models.AddressTransaction, error),
+) error {
+	return s.MetadataStore.(metadata.AddressTransactionIndexRebuilder).
+		RebuildAddressTransactionIndex(ctx, rebuild)
 }

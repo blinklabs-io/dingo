@@ -626,11 +626,16 @@ func addDuration(
 	if slotLength <= 0 || base < 0 {
 		return 0, false
 	}
-	if slots > uint64(math.MaxInt64)/uint64(slotLength) {
+	// Compare against the constant before converting: CodeQL accepts only a
+	// constant bound as proof that the uint64-to-int64 conversion is safe.
+	if slots > math.MaxInt64 {
 		return 0, false
 	}
-	// slots is bounded above, so the conversion cannot overflow.
-	span := time.Duration(slots) * slotLength // #nosec G115
+	count := int64(slots)
+	if count > math.MaxInt64/int64(slotLength) {
+		return 0, false
+	}
+	span := time.Duration(count) * slotLength
 	if span > math.MaxInt64-base {
 		return 0, false
 	}

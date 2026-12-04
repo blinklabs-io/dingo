@@ -383,6 +383,22 @@ the insert binds the position it applies the producer at as the fallback
 (`utxoInsertValues`), so the output of a queued producer takes the same
 position.
 
+The IndexerDB writer derives the rows that depend on a transaction's content
+alone on its decode workers, while the previous batch commits
+(`Database.PrepareTransaction`, `prepared_rows.go`): the output rows, the
+located metadata column, and the metadata label, mint and burn, witness,
+script and datum rows, the last naming no transaction row. Applying the
+transaction takes them instead of deriving them again and names the row id it
+resolved; spends, stake deltas, certificates, edges and every row that reads
+stored state are still derived by the write. The rows are used only by the
+transaction, position and block offsets they were prepared for, and only on
+the replay-batch path whose detail rows reach the accumulator whole, so every
+shape's rows are queued in the order the write would queue them and the rows
+are identical. A transaction prepared for nothing, or whose derivation failed,
+is derived by the write, which reports the error. Prepared rows count toward
+the writer's decode budget from when they are built until the writer takes
+their block.
+
 `"transaction".id` is `AUTOINCREMENT` on SQLite (an identity sequence on
 PostgreSQL and MySQL) and that is load-bearing: `utxo.tx_id`,
 `utxo_spend.spender_tx_id` and the edge tables name a transaction by id, so a
@@ -1325,7 +1341,10 @@ Use the Go APIs when code runs inside Dingo:
 - `database.UtxosByAddressBoundedPage` uses ascending keyset batches to cap
   candidate rows and retained output CBOR while preserving a resumption cursor.
   It skips native-asset hydration because callers decode the original output
-  CBOR, and it checks cancellation between SQL, blob, and decode steps.
+  CBOR, and it checks cancellation between SQL, blob, and decode steps. A
+  query's `OutputFilter` is applied to each decoded candidate after the address
+  check; the cursor advances over the candidates it rejects, as over coarse
+  address siblings.
   `UtxosByAddressPage` shares the same scan without a byte cap for internal
   callers that impose their own output bound. `database.ScanUtxosByAddress` runs
   the same bounded pages to exhaustion inside one read transaction, calling a
@@ -2938,7 +2957,7 @@ artifact hash; certificates are keyed by certificate hash under
 | `<hash>/digests.tar.zst` | zstd tar holding `digests.json`, the SHA-256 of every immutable file |
 | `<hash>/ancillary.tar.zst` | zstd tar of the newest `ledger/` state files and `ancillary_manifest.json`, the Ed25519-signed digest map |
 | `certificates/<hash>.json` | Mithril certificate JSON served by `/certificate/<hash>` |
-| `aggregator.json` | aggregator epoch, protocol parameters, closed signer set (BLS key, proof of possession, stake) and the genesis and latest certificate hashes |
+| `aggregator.json` | aggregator epoch, protocol parameters, closed signer set (BLS key, proof of possession, stake) and the genesis and latest certificate hashes; signer stake and BLS key come from the configured stake distribution, and a restart refuses a set whose stake or keys that distribution does not grant |
 
 Local stores write each object to a uniquely named `.partial-*` file and
 rename it, so a reader never sees a partial object and concurrent writers of
@@ -7850,7 +7869,7 @@ contiguous key range:
 | `d` + slot (8) + EB hash + `a` | Presence marker: certified transaction `DOFF` offsets use the `t` record as their exact-byte backing |
 | `d` + slot (8) + EB hash + `c` | Legacy standalone certified-closure backing written through the compatibility API |
 | `v` + slot (8) + EB hash + `v` | Volatile-retention marker for current data |
-| `i` + slot (8) + EB hash + `p` | The pin record: the slot and hash of the ranking block that certifies the endorser block. Its presence is what `IsPinned` reads. |
+| `i` + slot (8) + EB hash + `p` | The pin record: the slot and hash of the ranking block that certifies the endorser block. Its presence is what `IsPinned` reads, and `PinCertifier` returns its certifier. |
 | `v` or `i` + slot (8) + EB hash + `m`, `t`, or `c` | Payload layout written by older versions; readers, pinning, rollback and collection retain compatibility |
 | `q` + slot (8) + EB hash | Index of pins still missing their manifest or transaction list; the value is the certifier |
 | `wp` | Pin watermark: slot and hash of the newest ranking block whose certification has been pinned |
@@ -7891,7 +7910,18 @@ with a pin record may read legacy immutable records; without a pin, a partial
 immutable copy from an interrupted old-version pin remains invisible. They
 return `ErrBlobKeyNotFound` for an
 occurrence the store does not hold. Until the migration below finishes, a miss
-also falls back to the shared store's legacy records. The offset resolver
+also falls back to the shared store's legacy records. `GetLeiosEBBackingTxs`
+reads the `t` record of an occurrence with the `a` marker whether or not its
+manifest is stored. The ledger writes that marker only for a closure it
+applied, so when the closure loader reports
+`ledger.ErrCertifiedClosureUnavailable` for an applied certifying block, such
+as a content-pending pin, `LedgerState.BlockTransactions` and
+`BlockTransactionCount` serve that list instead. A `c` record holds payload
+ranges, not whole transactions, and cannot serve them. With no backing list
+the error stands, and the Blockfrost block routes return it rather than the
+IndexerDB rows recorded under the block: those rows include Dijkstra
+sub-transactions and omit a transaction an earlier endorser block applied, so
+they do not give the block's transaction list or count. The offset resolver
 (`TieredCborCache`) reads a closure from the shared blob store first, so
 synthetic closure blocks written before the LeiosDB stay readable, and then
 from the LeiosDB, and so does recovery of a consumed output
@@ -7914,16 +7944,41 @@ one transaction. Legacy payloads are first copied to their immutable layout.
 Afterward the watermark advances. A pin whose content is not in the store is recorded
 content-pending (`q` index, the
 `dingo_ledger_leios_pins_content_pending_total` counter) and never blocks the
-walk. Later passes repair a pending pin from the in-memory endorser-block
-cache and then from the endorser-block backfiller, a few per pass. Pinning is
+walk. The pin itself, and later passes a few at a time, repair a pending pin
+first from the transaction list the ledger applied (the `t` record with the
+`a` marker): the manifest is rebuilt from it as one (hash, size) reference per
+transaction and stored only when it hashes to the endorser block's hash. A
+manifest encoded other than canonically, or a missing transaction list, falls
+through to the in-memory endorser-block cache and then to the endorser-block
+backfiller, which fetches from peers. Pinning is
 idempotent, so a crash after a pin and before the watermark advances repeats
 that pin. With no watermark yet the walk starts at the chain's beginning.
 The immutable point is derived from the applied tip, so an ordinary rollback of
 the tip lowers it. A pin watermark above the immutable point is therefore left
 alone while the watermark's ranking block is still on the primary chain; pins
-are rolled back from the walk only when that block is no longer on the chain.
-The same check covers a watermark at the immutable point's slot: another block
-at that slot is a removed one. Repair of content-pending pins rotates through
+are rolled back from the walk only when that block is no longer on the chain,
+at any slot. The same check covers a watermark at the immutable point's slot:
+another block at that slot is a removed one. The rollback target is not the
+immutable point, because the current chain can certify below it an endorser
+block the other fork's walk did not pin, or pinned with a certifier the
+rollback removes; a walk starting at the immutable point would never pin it
+and collection would delete it. The walk goes back from the immutable point to
+the newest certifying block, with its announcer at or below the off-chain
+watermark's slot, whose endorser block is pinned by a child of that same
+announcer (`leiosdb.Store.PinCertifier`) or with no recorded certifier, and
+rolls back to that block's parent, the announcer, so the walk re-pins it under
+its current certifier and everything after it. A pin is keyed by the endorser
+block alone, which another fork can announce at the same slot, so a pin naming
+a certifier of another announcer is passed over. With none, the pins roll back
+to the chain's beginning and the walk restarts there. History expiry bounds
+both the search and the walk: a block whose parent's history expired cannot
+have its certification resolved, so the search stops at the first such block
+it reaches and rolls back to it, raising the watermark to it when it lies
+above the off-chain watermark, and the walk starts after it. A walk that
+reaches an expired block runs the same search, raises the watermark to that
+block and walks again. The
+watermark's chain membership is read from retained metadata, so a watermark on
+an expired block is still on the chain. Repair of content-pending pins rotates through
 the list with a cursor, so pins that stay unavailable do not keep later ones
 from being tried.
 
@@ -8008,7 +8063,7 @@ closure and a surviving certification pins the block again. The pin watermark mo
 the target's slot, so the re-applied chain can store and pin again. A crash
 between the commit and the pin rollback leaves pins above the chain, which the
 next pin walk finds the pin watermark's ranking block off the chain and rolls
-the pins back to the immutable point. A pin with an unknown
+the pins back as described under certification. A pin with an unknown
 certifier (written by the migration from a marker) is kept.
 
 **Snapshot and restore.** Certified offset backing lives only in the LeiosDB, so
@@ -9672,6 +9727,11 @@ slot and counting a missing `tx_index` as 0. On MySQL the key columns are
 `VARBINARY(255)` so the indexes cover the full ordering.
 The quantity of each listed asset is its live holdings, as in
 `/assets/{asset}`.
+A policy filter that counts no minted asset falls back to `PolicyHeld`, an
+`EXISTS` over `asset_identity` (its `(policy_id, name)` unique index) joined to
+`asset_holding`: a policy with a retained holding but no mint history, as a
+snapshot-restored database has, lists as an empty page, and only a policy with
+neither is not found.
 `GetAssetMintBurnHistory` orders one asset's rows by `(slot, tx_index, id)`; a
 negative `quantity` is a burn. `GetAssetTransactions` lists the transactions
 that mint or burn an asset (`asset_mint_burn.tx_hash`), produce an output
@@ -9753,7 +9813,12 @@ applying both would filter to rows after the cursor and then additionally skip
 both controls instead of the one either alone describes. `SkipAssets` omits a
 row's native assets from the result, for a candidate scan whose rows are
 discarded or only used to confirm a match and never returned to a caller reading
-`Utxo.Assets`.
+`Utxo.Assets`. `OutputFilter` is a Go predicate over the decoded output that SQL
+cannot express: only the page scans (`Database.UtxosByAddressPage`,
+`UtxosByAddressBoundedPage` and `ScanUtxosByAddress`, and the live set's
+`LedgerState.UtxosByAddressBoundedPage`) apply it, and
+`GetUtxosByAddressWithOrdering` and `CountUtxosByAddressWithOrdering` reject a
+query that sets it with `ErrOutputFilterRequiresPage`.
 
 `CountUtxosByAddressWithOrdering` returns a plain `COUNT(*)` over the coarse
 predicate and is rejected for exact-address patterns, since the coarse
@@ -9847,8 +9912,15 @@ If a ledger map uses a container-valued key, distinct ledger map keys cannot be
 represented uniquely as JSON object keys, the JSON representation exceeds the
 metadata JSON nesting bound, or JSON encoding fails,
 the label remains indexed and `json_value` is NULL; this does not reject an
-otherwise valid transaction. The label-transaction JSON endpoint emits
-`json_metadata: null`, while CBOR endpoints continue to serve the raw value.
+otherwise valid transaction.
+
+The Blockfrost metadata endpoints do not read `json_value`. They render each
+label from its CBOR in db-sync's no-schema form: byte strings and byte-string
+keys as `0x` and their hex, integers as JSON numbers of any size, and a list
+or map used as a key as its JSON text. A value they cannot render (keys that
+collide once rendered, or a container nested past the bound) is served as
+`json_metadata: null`. The CBOR endpoints serve each label as the
+single-entry map from the label to its value, as db-sync stores it.
 
 ### `GetAccount`
 
@@ -9927,11 +9999,14 @@ returns. Folding marks a row folded in the write that adds it to
 `account.reward`, so each credit is counted once. `GetRewardBalanceByPools` runs
 one wide-sum query over `account.reward` and one over the joined pending rows,
 and adds the two in Go, since the columns may differ in type across engines.
-`/pools/extended` `live_stake` is `GetStakeByPools` plus
-`GetRewardBalanceByPools`. `GetPoolLiveStakes` returns the same sum and the
-delegator count for each requested pool from its `pool_live_stake` row (zero
-for a pool with no row), and pool detail `live_stake`, `live_delegators` and
-`live_size` read it. The network live stake that `/network` and pool
+`GetPoolLiveStakes` returns the same sum as `GetStakeByPools` plus
+`GetRewardBalanceByPools`, and the delegator count, for each requested pool
+from its `pool_live_stake` row (zero for a pool with no row). Pool detail
+`live_stake`, `live_delegators` and `live_size` and `/pools/extended`
+`live_stake` read it. Blockfrost does not serve `GetRewardBalanceByPools`: on
+SQLite its pending-credit join is driven from `reward_account_output` by
+epoch, every pending credit of the credited rounds, and takes tens of seconds
+on a synced network for a page of five pools. The network live stake that `/network` and pool
 `live_size` use is `GetActivePoolStakeTotal` plus
 `GetActivePoolRewardBalanceTotal`. The Blockfrost
 adapter keeps that network total in memory under the IndexerDB tip (slot and

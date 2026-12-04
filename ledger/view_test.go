@@ -5663,6 +5663,79 @@ func TestLedgerStateEvaluateTxPinsEpochStartSlot(t *testing.T) {
 	require.NoError(t, dbtest.CloseDatabase(db))
 }
 
+// TestLedgerStateEvaluateTxResolvesSuppliedUtxos pins that inputs supplied
+// to an evaluation resolve to the caller's outputs ahead of storage, and that
+// an input not supplied still reaches storage.
+func TestLedgerStateEvaluateTxResolvesSuppliedUtxos(t *testing.T) {
+	t.Parallel()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
+	require.NoError(t, err)
+
+	suppliedInput, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0xff}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+	missingInput, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0xee}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+	suppliedOutput, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(3_000_000).
+		Build()
+	require.NoError(t, err)
+
+	var resolved lcommon.Utxo
+	var resolveErr, missingErr error
+	capturingEra := eras.ShelleyEraDesc
+	capturingEra.EvaluateTxFunc = func(
+		_ lcommon.Transaction,
+		ls lcommon.LedgerState,
+		_ lcommon.ProtocolParameters,
+	) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+		resolved, resolveErr = ls.UtxoById(suppliedInput)
+		_, missingErr = ls.UtxoById(missingInput)
+		return 0, lcommon.ExUnits{}, nil, nil
+	}
+	ls := &LedgerState{
+		db:             db,
+		currentEra:     capturingEra,
+		currentPParams: dijkstraTestProtocolParameters(),
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	}
+	fxAttachLedgerDB(t, ls)
+	ls.metrics.init(prometheus.NewRegistry())
+	ls.Lock()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+
+	txBuilder := mockledger.NewTransactionBuilder()
+	txBuilder.WithId(bytes.Repeat([]byte{0xda}, lcommon.Blake2b256Size))
+	txBuilder.WithType(gledger.TxTypeShelley)
+	txBuilder.WithValid(true)
+	txBuilder.WithInputs(suppliedInput, missingInput)
+	txBuilder.WithOutputs(suppliedOutput)
+	tx, err := txBuilder.Build()
+	require.NoError(t, err)
+
+	_, _, _, err = ls.EvaluateTxWithUtxosContext(
+		t.Context(),
+		tx,
+		[]lcommon.Utxo{{Id: suppliedInput, Output: suppliedOutput}},
+	)
+	require.NoError(t, err)
+	require.NoError(t, resolveErr)
+	assert.Equal(t, uint64(3_000_000), resolved.Output.Amount().Uint64())
+	require.ErrorIs(t, missingErr, database.ErrUtxoNotFound)
+
+	require.NoError(t, dbtest.CloseDatabase(db))
+}
+
 // TestLedgerViewMinPoolMargin guards the CIP-23 bridge: MinPoolMargin() must
 // forward from the LedgerState embedded via the named ls field, since Go does
 // not promote methods across a named (non-embedded) field. Without this
@@ -8741,4 +8814,91 @@ func TestGenesisKeyDelegationThroughEraValidation(t *testing.T) {
 	err = validate(genesisKey(0x11), delegateOf(3), 0xf1)
 	require.False(t, errors.As(err, &duplicateDelegate), "%v", err)
 	require.False(t, errors.As(err, &duplicateVRF), "%v", err)
+}
+
+// A supplied UTxO for an input the ledger also holds is refused, as Ogmios
+// refuses an additionalUtxoSet that overlaps the UTxOs it fetches, rather
+// than letting the supplied entry shadow the stored one.
+func TestLedgerStateEvaluateTxRejectsSuppliedUtxoOverlap(t *testing.T) {
+	t.Parallel()
+	fx := loadUtxoMemoPreprodFixture(t)
+	inputs := fx.tx.Inputs()
+	require.NotEmpty(t, inputs)
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(1_000_000).
+		Build()
+	require.NoError(t, err)
+	notStored, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0xee}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+
+	_, _, _, err = fx.dingoLS.EvaluateTxWithUtxosContext(
+		t.Context(),
+		fx.tx,
+		[]lcommon.Utxo{
+			{Id: inputs[0], Output: output},
+			{Id: notStored, Output: output},
+		},
+	)
+	overlapErr, ok := errors.AsType[*AdditionalUtxoOverlapError](err)
+	require.True(t, ok, "got %v", err)
+	require.Len(t, overlapErr.Inputs, 1)
+	assert.Equal(t, inputs[0].String(), overlapErr.Inputs[0].String())
+}
+
+// spendingInputsTx narrows a transaction's spent inputs, so the inputs its
+// collateral and reference inputs name are reached only through those lists.
+type spendingInputsTx struct {
+	lcommon.Transaction
+	inputs []lcommon.TransactionInput
+}
+
+func (t spendingInputsTx) Inputs() []lcommon.TransactionInput { return t.inputs }
+
+// Collateral and reference inputs are refused on overlap as spent inputs
+// are, as Ogmios's inputsInAnyEra covers all three. In the fixture the
+// collateral is the second spent input, so the spent inputs are narrowed to
+// the first and each kind is named only through its own list.
+func TestSuppliedUtxoOverlapNamesCollateralAndReferenceInputs(t *testing.T) {
+	t.Parallel()
+	fx := loadUtxoMemoPreprodFixture(t)
+	collateral := fx.tx.Collateral()
+	references := fx.tx.ReferenceInputs()
+	require.Len(t, collateral, 1)
+	require.Len(t, references, 1)
+	tx := spendingInputsTx{
+		Transaction: fx.tx,
+		inputs:      fx.tx.Inputs()[:1],
+	}
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(1_000_000).
+		Build()
+	require.NoError(t, err)
+	supplied := map[utxoref.Key]lcommon.Utxo{}
+	for _, input := range []lcommon.TransactionInput{collateral[0], references[0]} {
+		supplied[utxoref.ForInput(input)] = lcommon.Utxo{Id: input, Output: output}
+	}
+
+	ls := fx.dingoLS
+	err = ls.ledgerDB().Run(
+		ls.ledgerDB().Begin(t.Context(), false),
+		func(txn ledgerdb.Txn) error {
+			return suppliedUtxoOverlap(t.Context(), ls, txn, tx, supplied)
+		},
+	)
+	overlapErr, ok := errors.AsType[*AdditionalUtxoOverlapError](err)
+	require.True(t, ok, "got %v", err)
+	named := []string{}
+	for _, input := range overlapErr.Inputs {
+		named = append(named, input.String())
+	}
+	assert.ElementsMatch(
+		t,
+		[]string{collateral[0].String(), references[0].String()},
+		named,
+	)
 }

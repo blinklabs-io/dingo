@@ -1813,6 +1813,81 @@ func (ls *LedgerState) activeGenesisDelegationForSlotWithTxn(
 	}, nil
 }
 
+// GenesisDelegateKeyHashesForSlots returns the active Shelley genesis
+// delegate keys at each slot. A delegation certificate takes effect a
+// stability window after its slot, so when none takes effect after the
+// lowest slot and by the highest, one lookup per genesis key serves them all
+// rather than one per slot.
+func (ls *LedgerState) GenesisDelegateKeyHashesForSlots(
+	slots []uint64,
+) (map[uint64][]lcommon.Blake2b224, error) {
+	ret := make(map[uint64][]lcommon.Blake2b224, len(slots))
+	if len(slots) == 0 {
+		return ret, nil
+	}
+	lo, hi := slices.Min(slots), slices.Max(slots)
+	stable := lo == hi
+	if !stable {
+		if ls.db == nil {
+			return nil, errors.New(
+				"genesis delegation state has no metadata database",
+			)
+		}
+		window, err := ls.genesisDelegationWindow()
+		if err != nil {
+			return nil, err
+		}
+		// Certificates from lo-window+1 through hi-window take effect
+		// in (lo, hi].
+		stable = hi < window
+		if !stable {
+			from := uint64(0)
+			if lo >= window {
+				from = lo - window + 1
+			}
+			upto := hi - window
+			stable = upto < from
+			if !stable {
+				changes, err := ls.ledgerDB().GetGenesisDelegationsInSlotRange(
+					from,
+					upto,
+					nil,
+				)
+				if err != nil {
+					return nil, fmt.Errorf(
+						"get genesis delegations in slots %d-%d: %w",
+						from,
+						upto,
+						err,
+					)
+				}
+				stable = len(changes) == 0
+			}
+		}
+	}
+	if stable {
+		delegates, err := ls.genesisDelegateKeyHashes(lo, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, slot := range slots {
+			ret[slot] = delegates
+		}
+		return ret, nil
+	}
+	for _, slot := range slots {
+		if _, ok := ret[slot]; ok {
+			continue
+		}
+		delegates, err := ls.genesisDelegateKeyHashes(slot, nil)
+		if err != nil {
+			return nil, err
+		}
+		ret[slot] = delegates
+	}
+	return ret, nil
+}
+
 // GenesisDelegateKeyHashes returns the active Shelley genesis delegate keys
 // used by the classic PPUP and MIR rules at slot.
 func (ls *LedgerState) GenesisDelegateKeyHashes(

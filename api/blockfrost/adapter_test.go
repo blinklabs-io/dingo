@@ -1985,9 +1985,12 @@ func TestBlockfrostAdaptersHonorCancelledContext(t *testing.T) {
 
 func TestNodeAdapterAddressUTXOsFarPastEnd(t *testing.T) {
 	t.Parallel()
-	adapter, _, _ := newDBBackedAdapter(t)
+	adapter, raw, db := newDBBackedAdapter(t)
 	addr, err := lcommon.NewAddressFromParts(lcommon.AddressTypeKeyNone, lcommon.AddressNetworkTestnet, bytes.Repeat([]byte{0x95}, lcommon.AddressHashSize), nil)
 	require.NoError(t, err)
+	// One output makes the address known, so paging past it is empty rather
+	// than not found.
+	seedAddressOutput(t, raw, db, addr, fill32(0x96), 1, 1_000_000, nil, nil)
 	for _, params := range []PaginationParams{{Page: 11, Count: 100, Order: PaginationOrderAsc}, {Page: 1001, Count: 1, Order: PaginationOrderAsc}} {
 		rows, total, err := adapter.AddressUTXOs(t.Context(), addr.String(), params)
 		require.NoError(t, err)

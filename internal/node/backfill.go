@@ -698,11 +698,50 @@ func (b *Backfill) processBlockGovernanceLevel(
 	return nil
 }
 
-// processBlockTxsBatched stores transactions into an existing database
-// transaction and flushes queued metadata rows as their batch fills.
-func (b *Backfill) processBlockTxsBatched(
+// storedTransaction is a transaction of a block with the bodies it applies,
+// in order, and the position its first body is stored at; the others follow
+// it.
+type storedTransaction struct {
+	levels []lcommon.Transaction
+	base   uint64
+}
+
+// storedTransactions returns the bodies txs apply and their stored
+// positions: each nested body takes a position of its own, so the
+// transactions after it move up.
+func storedTransactions(
+	txs []lcommon.Transaction,
+) ([]storedTransaction, error) {
+	ret := make([]storedTransaction, 0, len(txs))
+	var storageIndexOffset uint64
+	for txIndex, tx := range txs {
+		levels := dledger.TransactionLevelsForApply(tx)
+		childCount := uint64(len(levels)) - 1
+		storageBaseIndex := uint64(txIndex) + storageIndexOffset
+		storageParentIndex := storageBaseIndex + childCount
+		if storageParentIndex > math.MaxUint32 {
+			return nil, fmt.Errorf(
+				"expanded transaction index out of range: %d",
+				storageParentIndex,
+			)
+		}
+		storageIndexOffset += childCount
+		ret = append(ret, storedTransaction{
+			levels: levels,
+			base:   storageBaseIndex,
+		})
+	}
+	return ret, nil
+}
+
+// processPreparedBlockTxs stores transactions into an existing database
+// transaction and flushes queued metadata rows as their batch fills. The rows
+// prepared for each body txs apply, in order, are used when present; nil
+// derives them in the write.
+func (b *Backfill) processPreparedBlockTxs(
 	ctx context.Context,
 	txs []lcommon.Transaction,
+	prepared []*database.PreparedTransaction,
 	point ocommon.Point,
 	epochId uint64,
 	eraId uint,
@@ -712,22 +751,21 @@ func (b *Backfill) processBlockTxsBatched(
 	txn *database.Txn,
 	skipInputRecovery bool,
 ) error {
-	var storageIndexOffset uint64
-	for txIndex, tx := range txs {
-		levels := dledger.TransactionLevelsForApply(tx)
-		childCount := uint64(len(levels)) - 1
-		storageBaseIndex := uint64(txIndex) + storageIndexOffset
+	stored, err := storedTransactions(txs)
+	if err != nil {
+		return err
+	}
+	var body int
+	for txIndex, st := range stored {
+		levels := st.levels
 		b.noteWitnessed(epochId, levels)
-		storageParentIndex := storageBaseIndex + childCount
-		if storageParentIndex > math.MaxUint32 {
-			return fmt.Errorf(
-				"expanded transaction index out of range: %d",
-				storageParentIndex,
-			)
-		}
-		storageIndexOffset += childCount
 		for levelIndex, level := range levels {
-			storageIndex := storageBaseIndex + uint64(levelIndex)
+			storageIndex := st.base + uint64(levelIndex)
+			var preparedLevel *database.PreparedTransaction
+			if body < len(prepared) {
+				preparedLevel = prepared[body]
+			}
+			body++
 			updateEpoch, paramUpdates := level.ProtocolParameterUpdates()
 			protocolMajor := uint64(0)
 			if versioned, ok := pp.(lcommon.PoolRuleProtocolParameters); ok {
@@ -759,6 +797,7 @@ func (b *Backfill) processBlockTxsBatched(
 					HistoricalBackfill:         true,
 					DebitWithdrawals:           b.debitWithdrawals,
 					ProtocolMajor:              protocolMajor,
+					Prepared:                   preparedLevel,
 				},
 			); err != nil {
 				return fmt.Errorf(
