@@ -2891,6 +2891,14 @@ type MetadataStore interface {
 		types.Txn,
 	) (bool, error)
 
+	// PolicyHeld reports whether any retained holding of any asset under the
+	// policy exists, live or spent and not yet pruned. It is AssetHeld for a
+	// whole policy.
+	PolicyHeld(
+		[]byte, // policyID
+		types.Txn,
+	) (bool, error)
+
 	// GetAssetQuantityByPolicyAndName returns the sum of live quantities for
 	// the provided policy ID and asset name across all matching UTxOs.
 	GetAssetQuantityByPolicyAndName(

@@ -115,7 +115,7 @@ func (a *NodeAdapter) DRepMetadata(
 		)
 	}
 	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
+	if credential.CIP129 {
 		hexID = hex.EncodeToString(
 			append([]byte{cip129DRepHeader(tag == 1)}, credential.Hash...),
 		)
@@ -184,7 +184,9 @@ func (a *NodeAdapter) DRepUpdates(
 			CertIndex: int(row.CertIndex),
 			Action:    row.Action,
 		}
-		if row.Deposit != nil {
+		// Blockfrost reports the deposit a registration pays; the refund a
+		// deregistration returns is not reported.
+		if row.Deposit != nil && row.Action == "registered" {
 			deposit := strconv.FormatUint(*row.Deposit, 10)
 			info.Deposit = &deposit
 		}

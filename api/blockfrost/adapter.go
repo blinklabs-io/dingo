@@ -428,17 +428,10 @@ func (a *NodeAdapter) resolveBlock(
 		return a.withinDataTip(id, block)
 	}
 
-	height, err := strconv.ParseUint(id, 10, 64)
-	if err != nil {
+	height, ok := parseBlockfrostUint(id)
+	if !ok {
 		return models.Block{}, fmt.Errorf(
 			"parse block height %q: %w",
-			id,
-			ErrInvalidBlockID,
-		)
-	}
-	if height > math.MaxUint64-database.BlockInitialIndex {
-		return models.Block{}, fmt.Errorf(
-			"block height %q exceeds supported range: %w",
 			id,
 			ErrInvalidBlockID,
 		)
@@ -481,6 +474,17 @@ func (a *NodeAdapter) withinDataTip(
 func (a *NodeAdapter) blockInfoFromBlock(
 	ctx context.Context,
 	block models.Block,
+) (BlockInfo, error) {
+	return a.blockInfoWithDelegates(ctx, block, nil)
+}
+
+// blockInfoWithDelegates builds a block's info, naming its slot leader from
+// delegates, the genesis delegate keys by slot, when it holds the block's
+// slot.
+func (a *NodeAdapter) blockInfoWithDelegates(
+	ctx context.Context,
+	block models.Block,
+	delegates map[uint64][]lcommon.Blake2b224,
 ) (BlockInfo, error) {
 	decodedBlock, err := block.Decode()
 	if err != nil {
@@ -541,18 +545,20 @@ func (a *NodeAdapter) blockInfoFromBlock(
 		)
 	}
 
+	slotLeader, err := a.blockSlotLeader(block, decodedBlock, delegates)
+	if err != nil {
+		return BlockInfo{}, err
+	}
 	return BlockInfo{
-		Hash:      hex.EncodeToString(block.Hash),
-		Slot:      block.Slot,
-		Height:    block.Number,
-		Epoch:     epoch.EpochId,
-		EpochSlot: block.Slot - epoch.StartSlot,
-		Time:      slotTime.Unix(),
-		Size:      blockSize(block, decodedBlock),
-		TxCount:   transactionCount,
-		SlotLeader: blockIssuer(
-			decodedBlock.IssuerVkey(),
-		),
+		Hash:       hex.EncodeToString(block.Hash),
+		Slot:       block.Slot,
+		Height:     block.Number,
+		Epoch:      epoch.EpochId,
+		EpochSlot:  block.Slot - epoch.StartSlot,
+		Time:       slotTime.Unix(),
+		Size:       blockSize(block, decodedBlock),
+		TxCount:    transactionCount,
+		SlotLeader: slotLeader,
 		PreviousBlock: blockHashString(
 			block.PrevHash,
 		),
@@ -1539,7 +1545,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	// the credential-type prefix byte in hex, legacy inputs the bare
 	// 28-byte hash.
 	hexID := hex.EncodeToString(credential.Hash)
-	if credential.CredentialTagKnown {
+	if credential.CIP129 {
 		hexID = hex.EncodeToString(
 			append(
 				[]byte{cip129DRepHeader(hasScript)},
@@ -2432,7 +2438,7 @@ func (a *NodeAdapter) Account(
 	ctx context.Context,
 	stakeAddress string,
 ) (AccountInfo, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(
 		stakeAddress,
 	)
 	if err != nil {
@@ -2445,6 +2451,7 @@ func (a *NodeAdapter) Account(
 	readTxn := db.Transaction(ctx, false)
 	var controlledAmount uint64
 	var sums models.AccountSums
+	var lastRegistration []models.AccountRegistrationHistoryRow
 	if err := readTxn.Do(func(txn *database.Txn) error {
 		var err error
 		account, err = db.GetAccountByCredential(
@@ -2475,6 +2482,12 @@ func (a *NodeAdapter) Account(
 		if err != nil {
 			return fmt.Errorf("get account sums: %w", err)
 		}
+		lastRegistration, err = db.GetAccountRegistrationHistoryByCredential(
+			ctx, credentialTag, stakeKey, 1, 0, PaginationOrderDesc, txn,
+		)
+		if err != nil {
+			return fmt.Errorf("get last account registration: %w", err)
+		}
 		return nil
 	}); err != nil {
 		return AccountInfo{}, err
@@ -2498,13 +2511,25 @@ func (a *NodeAdapter) Account(
 		pool := lcommon.PoolId(poolKeyHash).String()
 		poolID = &pool
 	}
+	// Blockfrost's active_epoch is the epoch of the account's latest stake
+	// registration or deregistration certificate, whether or not the
+	// account is registered now.
 	var activeEpoch *int64
-	if account.Active {
-		epoch, err := a.ledgerState.SlotToEpoch(account.AddedSlot)
+	if len(lastRegistration) == 0 && account.Active {
+		// An account registered by genesis or carried in from an import has
+		// no certificate history, so its row's slot is the best known
+		// registration point.
+		lastRegistration = []models.AccountRegistrationHistoryRow{
+			{AddedSlot: account.AddedSlot},
+		}
+	}
+	if len(lastRegistration) > 0 {
+		slot := lastRegistration[0].AddedSlot
+		epoch, err := a.ledgerState.SlotToEpoch(slot)
 		if err != nil {
 			return AccountInfo{}, fmt.Errorf(
 				"get account active epoch for slot %d: %w",
-				account.AddedSlot,
+				slot,
 				err,
 			)
 		}
@@ -2538,7 +2563,7 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, fmt.Errorf("account rewards sum: %w", err)
 	}
 	return AccountInfo{
-		StakeAddress:       stakeAddress,
+		StakeAddress:       stakeAddr.String(),
 		Active:             delegating,
 		ActiveEpoch:        activeEpoch,
 		ControlledAmount:   strconv.FormatUint(controlledAmount, 10),
@@ -2592,7 +2617,7 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountAssociatedAddressInfo, int, error) {
-	stakeAddr, credentialTag, stakeKey, err := parseStakeAddress(
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(
 		stakeAddress,
 	)
 	if err != nil {
@@ -2677,7 +2702,7 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountDelegationHistoryInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2733,6 +2758,10 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		if err != nil {
 			return nil, 0, fmt.Errorf("delegation pool key hash: %w", err)
 		}
+		amount, err := a.transactionLovelaceOutput(ctx, row.TxHash)
+		if err != nil {
+			return nil, 0, err
+		}
 		activeEpoch, err := delegationActivationEpoch(
 			a.ledgerState,
 			row.AddedSlot,
@@ -2755,7 +2784,7 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		ret = append(ret, AccountDelegationHistoryInfo{
 			ActiveEpoch: activeEpoch,
 			TxHash:      hex.EncodeToString(row.TxHash),
-			Amount:      "0",
+			Amount:      amount,
 			PoolID:      lcommon.PoolId(poolKeyHash).String(),
 			TxSlot:      txSlot,
 			BlockTime:   blockTime,
@@ -2765,13 +2794,41 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 	return ret, total, nil
 }
 
+// transactionLovelaceOutput is the lovelace a transaction's outputs carry,
+// which db-sync records as tx.out_sum and Blockfrost reports as a
+// delegation's amount. A transaction the store does not hold, such as one
+// behind a ledger-state import, reports zero.
+func (a *NodeAdapter) transactionLovelaceOutput(
+	ctx context.Context,
+	hash []byte,
+) (string, error) {
+	tx, err := a.db().GetTransactionByHash(ctx, hash, nil)
+	if errors.Is(err, dbtypes.ErrHistoryExpired) {
+		// The transaction's metadata named an expired block. The amount
+		// is reported as zero, as for a transaction the store does not
+		// hold, rather than failing the whole page.
+		return "0", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get delegation transaction %x: %w", hash, err)
+	}
+	if tx == nil {
+		return "0", nil
+	}
+	var sum uint64
+	for _, output := range tx.Outputs {
+		sum += uint64(output.Amount)
+	}
+	return strconv.FormatUint(sum, 10), nil
+}
+
 // AccountRegistrationHistory returns registration
 // history rows for the requested stake address.
 func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountRegistrationHistoryInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2881,7 +2938,7 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountRewardHistoryInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2975,11 +3032,149 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	return ret, total, nil
 }
 
+// blockSlotLeader names the issuer of a block as db-sync records it: a block
+// issued by a Shelley genesis delegate rather than a pool is named
+// "ShelleyGenesis-" and the first 16 hex characters of the delegate's key
+// hash. Only the eras with a decentralisation parameter, Shelley through
+// Alonzo, let genesis delegates issue blocks; Babbage removed it, so later
+// blocks skip the delegate lookup.
+func (a *NodeAdapter) blockSlotLeader(
+	block models.Block,
+	decoded gledger.Block,
+	delegates map[uint64][]lcommon.Blake2b224,
+) (string, error) {
+	issuer := decoded.IssuerVkey()
+	if !genesisDelegateEra(block.Type) || a.ledgerState == nil {
+		return blockIssuer(issuer), nil
+	}
+	active, ok := delegates[block.Slot]
+	if !ok {
+		bySlot, err := a.genesisDelegates([]uint64{block.Slot})
+		if err != nil {
+			return "", err
+		}
+		active = bySlot[block.Slot]
+	}
+	return slotLeaderName(issuer, active), nil
+}
+
+// genesisDelegateEra reports whether blocks of the type can be issued by a
+// genesis delegate: only the eras with a decentralisation parameter.
+func genesisDelegateEra(blockType uint) bool {
+	switch blockType {
+	case gledger.BlockTypeShelley, gledger.BlockTypeAllegra,
+		gledger.BlockTypeMary, gledger.BlockTypeAlonzo:
+		return true
+	}
+	return false
+}
+
+// genesisDelegates resolves the genesis delegate keys active at each slot.
+func (a *NodeAdapter) genesisDelegates(
+	slots []uint64,
+) (map[uint64][]lcommon.Blake2b224, error) {
+	if a.ledgerState == nil || len(slots) == 0 {
+		return nil, nil
+	}
+	delegates, err := a.ledgerState.GenesisDelegateKeyHashesForSlots(slots)
+	if err != nil {
+		return nil, fmt.Errorf("get genesis delegates: %w", err)
+	}
+	return delegates, nil
+}
+
+func slotLeaderName(
+	issuer lcommon.IssuerVkey,
+	genesisDelegates []lcommon.Blake2b224,
+) string {
+	hash := issuer.Hash()
+	if slices.Contains(genesisDelegates, hash) {
+		return "ShelleyGenesis-" + hash.String()[:16]
+	}
+	return blockIssuer(issuer)
+}
+
+// transactionSize is the size the ledger charges fees by, which db-sync and
+// so Blockfrost report: the serialised transaction without its phase-2
+// validity flag (toCBORForSizeComputation in the Alonzo ledger). A
+// four-element transaction carries the flag as one CBOR simple value, and
+// dropping it leaves the array header the same length.
+func transactionSize(txCbor []byte) int {
+	if n, _, indefinite := cbor.ArrayInfo(txCbor); n == 4 && !indefinite {
+		return len(txCbor) - 1
+	}
+	return len(txCbor)
+}
+
+// transactionUtxoCount counts the inputs and outputs db-sync records for a
+// transaction, which Blockfrost reports as utxo_count. Reference inputs are
+// never among them. A phase-2 invalid transaction consumes its collateral and
+// produces only its collateral return.
+func transactionUtxoCount(tx *models.Transaction) int {
+	if !tx.Valid {
+		count := len(tx.Collateral)
+		if tx.CollateralReturn != nil {
+			count++
+		}
+		return count
+	}
+	return len(tx.Inputs) + len(tx.Outputs)
+}
+
 func blockIssuer(issuer lcommon.IssuerVkey) string {
 	if bytes.Equal(issuer[:], make([]byte, len(issuer))) {
 		return ""
 	}
 	return issuer.PoolId()
+}
+
+// stakeCredentialKeyLen is the length of a stake verification key, which a
+// "stake_vk" identifier carries in place of its hash.
+const stakeCredentialKeyLen = 32
+
+// parseStakeAddress parses an account identifier as Blockfrost's
+// validateStakeCred does: a stake address, or a bare stake credential in
+// "stake_vkh" (key hash), "script" (script hash) or "stake_vk" (verification
+// key) bech32 form, which names this network's stake address for it.
+func (a *NodeAdapter) parseStakeAddress(
+	stakeAddress string,
+) (lcommon.Address, uint8, []byte, error) {
+	hrp, data, err := bech32.Decode(stakeAddress)
+	if err != nil {
+		return parseStakeAddress(stakeAddress)
+	}
+	var addrType uint8
+	switch strings.ToLower(hrp) {
+	case "stake_vkh", "stake_vk":
+		addrType = lcommon.AddressTypeNoneKey
+	case "script":
+		addrType = lcommon.AddressTypeNoneScript
+	default:
+		return parseStakeAddress(stakeAddress)
+	}
+	payload, err := bech32.ConvertBits(data, 5, 8, false)
+	if err != nil {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	if strings.ToLower(hrp) == "stake_vk" {
+		if len(payload) != stakeCredentialKeyLen {
+			return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+		}
+		payload = lcommon.Blake2b224Hash(payload).Bytes()
+	}
+	if len(payload) != lcommon.AddressHashSize {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	addr, err := lcommon.NewAddressFromParts(
+		addrType,
+		a.networkID(),
+		nil,
+		payload,
+	)
+	if err != nil {
+		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
+	}
+	return parseStakeAddress(addr.String())
 }
 
 func parseStakeAddress(
@@ -4220,7 +4415,7 @@ func (a *NodeAdapter) Transaction(
 		return TransactionInfo{}, err
 	}
 
-	size := len(decodedTx.Cbor())
+	size := transactionSize(decodedTx.Cbor())
 	withdrawalCount := len(decodedTx.Withdrawals())
 	assetMintBurnCount := 0
 	if mint := decodedTx.AssetMint(); mint != nil {
@@ -4246,13 +4441,7 @@ func (a *NodeAdapter) Transaction(
 		outputs = []models.Utxo{*tx.CollateralReturn}
 	}
 	outputAmount := aggregateTransactionOutputAmount(outputs)
-	utxoCount := len(tx.Inputs) +
-		len(tx.Collateral) +
-		len(tx.ReferenceInputs) +
-		len(tx.Outputs)
-	if tx.CollateralReturn != nil && !tx.Valid {
-		utxoCount++
-	}
+	utxoCount := transactionUtxoCount(tx)
 	// Transaction types share era IDs; block types are one higher.
 	deposit, err := a.transactionDeposit(
 		ctx,

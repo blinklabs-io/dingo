@@ -1950,6 +1950,14 @@ DELETE FROM asset_mint_burn WHERE slot > ?`,
 			); err != nil {
 				return err
 			}
+			// An asset's first event is its earliest, so it survives a
+			// rollback unless every event of the asset is after the slot.
+			if _, err := db.ExecContext(ctx, `
+DELETE FROM minted_asset WHERE first_slot > ?`,
+				slot,
+			); err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(
 				ctx,
 				`DELETE FROM applied_transaction WHERE slot > ?`,
