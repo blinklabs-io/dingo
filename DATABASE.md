@@ -9855,8 +9855,10 @@ remains a per-row `EXISTS` over the already narrowed set.
 `(policy, optional name)` patterns, ANDed with `FilterByAsset`, and takes the
 same two forms with the identity conditions ORed. UTxO RPC `SearchUtxos` sets
 it for a composite predicate bounded by asset patterns that name a policy (an
-`all_of` child, or every matchable `any_of` branch), so such a predicate reads
-the asset's holdings instead of every live output; the live UTxO set
+`all_of` child, or every matchable `any_of` branch). With no address bound
+the holdings drive, so such a predicate reads the asset's holdings instead of
+every live output; with an address bound the asset patterns are a per-row
+`EXISTS` over that address's outputs. The live UTxO set
 (`LedgerState.UtxosByAddressBoundedPage`) has no asset index and checks it
 against each decoded output.
 

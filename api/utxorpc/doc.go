@@ -71,9 +71,11 @@
 // to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
 // whole predicate on each one with the TxPredicate rules below. An all_of
-// child bounds the whole predicate; an any_of is bounded by address or asset
-// only when each of its branches that can match is; a not bounds nothing; an
-// asset pattern bounds only when it names a policy.
+// child bounds the whole predicate. An any_of is bounded by address only when
+// every branch that can match is bounded by address, and by asset only when
+// every such branch is bounded by asset, so an any_of mixing an address-only
+// branch with an asset-only branch reads every live output. A not bounds
+// nothing, and an asset pattern bounds only when it names a policy.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,
