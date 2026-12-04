@@ -93,9 +93,12 @@
 // Input-side patterns (consumes, and the inputs has_address and moves_asset
 // read) resolve each input whether or not it has been spent: from outputs of
 // the same block (WatchTx), then outputs of mempool transactions, then the
-// ledger, which rebuilds a spent output from its producing transaction. So
-// WatchTx replay and chained transactions see their inputs. When WatchTx
-// rebuilds the Undo messages of a rollback from the rolled-back blocks, the
+// ledger, which rebuilds a spent output from its producing transaction, then
+// the IndexerDB, which keeps spent outputs. So WatchTx replay and chained
+// transactions see their inputs. A ledger bootstrapped from a Mithril
+// snapshot has no producing transaction from before the snapshot, so such an
+// output resolves only on a node with an IndexerDB that has reached it. When
+// WatchTx rebuilds the Undo messages of a rollback from the rolled-back blocks, the
 // outputs of every earlier block in that range also resolve, because the
 // rolled-back ledger no longer holds them. An input none of
 // them resolves, such as one whose producing block body has expired, cannot
