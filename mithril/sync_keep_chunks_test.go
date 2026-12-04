@@ -261,8 +261,10 @@ func TestSyncRetainsCompressedImmutableArchives(t *testing.T) {
 	defer cancel()
 	cancelled := false
 	cfg.OnProgress = func(p SyncProgress) {
+		// The fixture's ledger state holds no UTxO entries, so the import
+		// is interrupted once it has begun writing governance state.
 		if !cancelled && p.Phase == PhaseLedgerImport && p.Active &&
-			p.Description == "utxo" && p.Count > 0 {
+			p.Description == "governance" {
 			cancelled = true
 			cancel()
 		}
@@ -270,7 +272,7 @@ func TestSyncRetainsCompressedImmutableArchives(t *testing.T) {
 	_, err = Sync(interrupted, cfg)
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(
-		t, cancelled, "sync must import UTxOs before the interruption",
+		t, cancelled, "sync must start importing ledger state before the interruption",
 	)
 	cfg.OnProgress = nil
 	result, err := Sync(ctx, cfg)
