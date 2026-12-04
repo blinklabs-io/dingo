@@ -15,9 +15,6 @@
 package utxorpc
 
 import (
-	"errors"
-
-	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -122,18 +119,21 @@ func (u *Utxorpc) evalUtxoPredicate(
 }
 
 // utxoCandidates is a superset of the outputs a predicate can match, in the
-// form a query's address fields take: every live output, none, or those
-// matching any of patterns.
+// form a query's address and asset fields take: every live output, none, or
+// those matching any of patterns, narrowed to the outputs holding any of
+// assets when assets is non-empty.
 type utxoCandidates struct {
 	all      bool
 	patterns []models.UtxoAddressPattern
+	assets   []models.UtxoAssetPattern
 }
 
 func (c utxoCandidates) none() bool {
 	return !c.all && len(c.patterns) == 0
 }
 
-// narrower reports whether c bounds a node at least as tightly as other.
+// narrower reports whether c bounds a node by address at least as tightly as
+// other.
 func (c utxoCandidates) narrower(other utxoCandidates) bool {
 	if c.all {
 		return false
@@ -141,10 +141,25 @@ func (c utxoCandidates) narrower(other utxoCandidates) bool {
 	return other.all || len(c.patterns) < len(other.patterns)
 }
 
+// intersect bounds outputs that both c and other admit. Either side's address
+// and asset bounds each hold for them, so it keeps the narrower of each.
+func (c utxoCandidates) intersect(other utxoCandidates) utxoCandidates {
+	out := c
+	if other.narrower(c) {
+		out.all, out.patterns = other.all, other.patterns
+	}
+	if len(other.assets) > 0 &&
+		(len(c.assets) == 0 || len(other.assets) < len(c.assets)) {
+		out.assets = other.assets
+	}
+	return out
+}
+
 // utxoPredicateCandidates returns the candidates a node can match and rejects
 // a malformed pattern anywhere in it, including under not. A not part bounds
 // nothing; an all_of child or the match bounds the whole node, since every
-// part must hold; an any_of part is the union of its children.
+// part must hold; an any_of part is the union of its children, bounded by
+// address or by asset only when every child that can match is.
 func utxoPredicateCandidates(
 	n *utxoPredicateNode,
 	depth int,
@@ -162,9 +177,11 @@ func utxoPredicateCandidates(
 	}
 	var bound *utxoCandidates
 	consider := func(c utxoCandidates) {
-		if bound == nil || c.narrower(*bound) {
+		if bound == nil {
 			bound = &c
+			return
 		}
+		*bound = bound.intersect(c)
 	}
 	if n.match != nil {
 		c, err := outputPatternCandidates(n.match)
@@ -188,16 +205,32 @@ func utxoPredicateCandidates(
 	}
 	if len(n.anyOf) > 0 {
 		var union utxoCandidates
+		matchable, assetUnbounded := false, false
 		for _, c := range n.anyOf {
 			sub, err := utxoPredicateCandidates(c, depth+1)
 			if err != nil {
 				return utxoCandidates{}, err
 			}
+			if sub.none() {
+				continue
+			}
+			matchable = true
 			if sub.all {
-				union = utxoCandidates{all: true}
-			} else if !union.all {
+				union.all = true
+			} else {
 				union.patterns = append(union.patterns, sub.patterns...)
 			}
+			if len(sub.assets) == 0 {
+				assetUnbounded = true
+			} else {
+				union.assets = append(union.assets, sub.assets...)
+			}
+		}
+		if union.all {
+			union.patterns = nil
+		}
+		if assetUnbounded || !matchable {
+			union.assets = nil
 		}
 		consider(union)
 	}
@@ -218,25 +251,30 @@ func validateUtxoPredicateChildren(n *utxoPredicateNode, depth int) error {
 	return nil
 }
 
-// outputPatternCandidates bounds a TxOutputPattern by its address. An asset
-// alone or an empty pattern bounds nothing; an address pattern with no field
-// set is unevaluable and matches no output.
+// outputPatternCandidates bounds a TxOutputPattern by its address and by an
+// asset pattern that names a policy. An empty pattern bounds nothing; an
+// address pattern with no field set is unevaluable and matches no output.
 func outputPatternCandidates(
 	pat *utxorpcCardano.TxOutputPattern,
 ) (utxoCandidates, error) {
-	if asset := pat.GetAsset(); asset != nil && len(asset.GetPolicyId()) == 0 {
-		return utxoCandidates{}, connect.NewError(
-			connect.CodeInvalidArgument,
-			errors.New("asset pattern requires non-empty policy id"),
-		)
+	var assets []models.UtxoAssetPattern
+	if asset := pat.GetAsset(); len(asset.GetPolicyId()) > 0 {
+		// An empty name matches every name under the policy.
+		var name []byte
+		if len(asset.GetAssetName()) > 0 {
+			name = asset.GetAssetName()
+		}
+		assets = []models.UtxoAssetPattern{
+			{PolicyID: asset.GetPolicyId(), Name: name},
+		}
 	}
 	addr := pat.GetAddress()
 	if addr == nil {
-		return utxoCandidates{all: true}, nil
+		return utxoCandidates{all: true, assets: assets}, nil
 	}
 	patterns, err := searchUtxoAddressPatterns(addr)
 	if err != nil {
 		return utxoCandidates{}, err
 	}
-	return utxoCandidates{patterns: patterns}, nil
+	return utxoCandidates{patterns: patterns, assets: assets}, nil
 }

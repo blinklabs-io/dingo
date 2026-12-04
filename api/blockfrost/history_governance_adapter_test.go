@@ -17,6 +17,7 @@ package blockfrost
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -140,7 +141,13 @@ func TestNodeAdapterGovernanceProposalsAndDetail(t *testing.T) {
 	address, err := lcommon.NewAddressFromBytes(rewardAccount(t, 0x31))
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"TreasuryWithdrawals"`)
-	assert.Contains(t, string(detail.Description), `"`+address.String()+`":5000`)
+	hash := address.StakeKeyHash()
+	assert.Contains(
+		t,
+		string(detail.Description),
+		`[{"credential":{"keyHash":"`+hash.String()+`"},"network":"Testnet"},5000]`,
+		"a withdrawal is the ledger's [reward account, amount] pair",
+	)
 	assert.Nil(t, detail.RatifiedEpoch)
 
 	_, err = fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})
@@ -218,7 +225,7 @@ func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
 	detail, err := fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x03), Index: 0})
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
-	assert.Contains(t, string(detail.Description), `"min_fee_a":44`)
+	assert.Contains(t, string(detail.Description), `"txFeePerByte":44`)
 
 	_, err = fx.adapter.GovernanceProposalParameters(ctx, GovActionRef{TxHash: fill32(0x01), Index: 0})
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "an info action has no parameters")
@@ -258,7 +265,7 @@ func TestNodeAdapterGovernanceProposalParametersDijkstraOnlyKeys(t *testing.T) {
 	detail, err := fx.adapter.GovernanceProposal(ctx, ref)
 	require.NoError(t, err)
 	assert.Contains(t, string(detail.Description), `"tag":"ParameterChange"`)
-	assert.Contains(t, string(detail.Description), `"min_fee_a":44`)
+	assert.Contains(t, string(detail.Description), `"txFeePerByte":44`)
 }
 
 func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
@@ -277,6 +284,41 @@ func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
 	_, err = fx.adapter.GovernanceProposalMetadata(ctx, ref)
 	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound, "a pending document is not available")
 
+	// A failed fetch is served with null content and Blockfrost's error
+	// object, not as a missing document.
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
+		proposal.AnchorURL, models.OffchainMetadataStatusFailed, "http status 404", nil)
+	_, err = fx.raw.Exec(
+		`UPDATE offchain_metadata SET last_http_status = 404 WHERE source_type = ? AND url = ?`,
+		models.OffchainMetadataSourceGovernanceProposal, proposal.AnchorURL,
+	)
+	require.NoError(t, err)
+	failed, err := fx.adapter.GovernanceProposalMetadata(ctx, ref)
+	require.NoError(t, err)
+	assert.Equal(t, testGovActionID(t, 0x01, 0), failed.ID)
+	assert.Equal(t, proposal.AnchorURL, failed.URL)
+	assert.Equal(t, hexOf(proposal.AnchorHash), failed.Hash)
+	assert.Nil(t, failed.JSONMetadata)
+	assert.Nil(t, failed.Bytes)
+	require.NotNil(t, failed.Error)
+	assert.Equal(t, "HTTP_RESPONSE_ERROR", failed.Error.Code)
+	assert.Equal(t,
+		"Error Offchain Voting Anchor: HTTP Response error from "+
+			proposal.AnchorURL+` resulted in HTTP status code : 404 "Not Found"`,
+		failed.Error.Message,
+	)
+
+	// A document that does not match the anchor's hash is a failed fetch
+	// too: Blockfrost serves it with the HASH_MISMATCH error object.
+	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
+		proposal.AnchorURL, models.OffchainMetadataStatusFailed,
+		models.OffchainFetchErrHashMismatch, nil)
+	mismatch, err := fx.adapter.GovernanceProposalMetadata(ctx, ref)
+	require.NoError(t, err)
+	assert.Nil(t, mismatch.Bytes)
+	require.NotNil(t, mismatch.Error)
+	assert.Equal(t, "HASH_MISMATCH", mismatch.Error.Code)
+
 	content := []byte(`{"title":"x"}`)
 	setOffchain(t, fx.raw, models.OffchainMetadataSourceGovernanceProposal,
 		proposal.AnchorURL, models.OffchainMetadataStatusFetched, "", content)
@@ -285,7 +327,9 @@ func TestNodeAdapterGovernanceProposalMetadata(t *testing.T) {
 	assert.Equal(t, proposal.AnchorURL, info.URL)
 	assert.Equal(t, hexOf(proposal.AnchorHash), info.Hash)
 	assert.JSONEq(t, string(content), string(info.JSONMetadata))
-	assert.Equal(t, "\\x"+hexOf(content), info.Bytes)
+	require.NotNil(t, info.Bytes)
+	assert.Equal(t, "\\x"+hexOf(content), *info.Bytes)
+	assert.Nil(t, info.Error)
 	assert.Equal(t, testGovActionID(t, 0x01, 0), info.ID)
 
 	_, err = fx.adapter.GovernanceProposalMetadata(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0})
@@ -753,23 +797,23 @@ func TestNodeAdapterGovernanceCommittee(t *testing.T) {
 	for _, member := range info.Members {
 		byCold[member.ColdHex] = member
 	}
-	authorized := byCold["12"+hexOf(bytes32of(28, 0x0a))]
+	authorized := byCold[hexOf(bytes32of(28, 0x0a))]
 	assert.Equal(t, "authorized", authorized.Status)
 	assert.Equal(t, uint64(500), authorized.ExpirationEpoch)
 	assert.False(t, authorized.ColdHasScript)
 	require.NotNil(t, authorized.HotID)
 	assert.Equal(t, committeeCredentialID("cc_hot", false, bytes32of(28, 0x1a), false), *authorized.HotID)
-	assert.Equal(t, "02"+hexOf(bytes32of(28, 0x1a)), *authorized.HotHex)
+	assert.Equal(t, hexOf(bytes32of(28, 0x1a)), *authorized.HotHex)
 	assert.False(t, *authorized.HotHasScript)
 	assert.Equal(t, committeeCredentialID("cc_cold", true, bytes32of(28, 0x0a), false), authorized.ColdID)
 
-	unauthorized := byCold["13"+hexOf(bytes32of(28, 0x0b))]
+	unauthorized := byCold[hexOf(bytes32of(28, 0x0b))]
 	assert.Equal(t, "not_authorized", unauthorized.Status)
 	assert.True(t, unauthorized.ColdHasScript)
 	assert.Nil(t, unauthorized.HotID)
 	assert.Nil(t, unauthorized.HotHasScript)
 
-	resigned := byCold["12"+hexOf(bytes32of(28, 0x0c))]
+	resigned := byCold[hexOf(bytes32of(28, 0x0c))]
 	assert.Equal(t, "resigned", resigned.Status)
 	assert.Nil(t, resigned.HotID, "a resigned member reports no hot key")
 
@@ -780,6 +824,36 @@ func TestNodeAdapterGovernanceCommittee(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.IsDissolved)
 	assert.Empty(t, info.Members)
+}
+
+// Preview's seated committee: cc_cold_hex and cc_hot_hex carry the raw
+// 28-byte credential hash, while the bech32 IDs keep the CIP-129 header byte.
+func TestNodeAdapterGovernanceCommitteeCredentialHexPreview(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	cold, err := hex.DecodeString("6a0cd9563908692460413e08bef26eda0265ec23868fd1560d5cd42f")
+	require.NoError(t, err)
+	hot, err := hex.DecodeString("3ecd2ec198f40aeb3348cdd7b6cc4986b893e99d4098663768f92f76")
+	require.NoError(t, err)
+	require.NoError(t, fx.adapter.db().Metadata().SetCommitteeMembers([]*models.CommitteeMember{
+		{ColdCredentialTag: 1, ColdCredHash: cold, ExpiresEpoch: 1720, AddedSlot: 10},
+	}, nil))
+	_, err = fx.raw.Exec(
+		`INSERT INTO auth_committee_hot (cold_credential_tag, cold_credential, hot_credential_tag, host_credential, certificate_id, added_slot) VALUES (1, ?, 1, ?, 0, 20)`,
+		cold, hot,
+	)
+	require.NoError(t, err)
+
+	info, err := fx.adapter.GovernanceCommittee(context.Background())
+	require.NoError(t, err)
+	require.Len(t, info.Members, 1)
+	member := info.Members[0]
+	assert.Equal(t, "cc_cold1zd4qek2k8yyxjfrqgylq30hjdmdqye0vywrgl52kp4wdgtc7h4max", member.ColdID)
+	assert.Equal(t, "6a0cd9563908692460413e08bef26eda0265ec23868fd1560d5cd42f", member.ColdHex)
+	require.NotNil(t, member.HotID)
+	assert.Equal(t, "cc_hot1qvlv6tkpnr6q46enfrxa0dkvfxrt3ylfn4qfse3hdruj7as2x8xlw", *member.HotID)
+	require.NotNil(t, member.HotHex)
+	assert.Equal(t, "3ecd2ec198f40aeb3348cdd7b6cc4986b893e99d4098663768f92f76", *member.HotHex)
 }
 
 func TestNodeAdapterGovernanceCommitteeBeforeAnyChange(t *testing.T) {

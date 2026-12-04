@@ -542,6 +542,10 @@ type BlockInfo struct {
 	// NextBlock is the hash of the block that builds on this one, or nil when
 	// this block is the chain tip.
 	NextBlock *string
+	// IsGenesis marks the pseudo-block db-sync records for the genesis
+	// distribution. It has no height, slot, epoch or predecessor, so those
+	// fields are reported as null.
+	IsGenesis bool
 }
 
 // EpochInfo holds epoch data needed by the API.
@@ -844,11 +848,9 @@ type PoolDetailInfo struct {
 	MarginCost     float64
 }
 
-// PoolCalidusKeyInfo holds a pool's latest valid CIP-0088 Calidus key
-// registration (Blockfrost's calidus_key object). dingo does not currently
-// ingest Calidus key registrations from any source, so every
-// BlockfrostNode implementation returns a nil *PoolCalidusKeyInfo here; the
-// type exists so PoolDetailInfo mirrors the OpenAPI schema exactly.
+// PoolCalidusKeyInfo holds a pool's latest valid CIP-0151 Calidus key
+// registration (Blockfrost's calidus_key object), read from CIP-0088
+// metadata under label 867.
 type PoolCalidusKeyInfo struct {
 	ID          string
 	PubKey      string
@@ -1114,7 +1116,6 @@ type AssetInfo struct {
 	Asset                   string
 	PolicyID                string
 	AssetName               string
-	AssetNameASCII          string
 	Fingerprint             string
 	Quantity                string
 	InitialMintTxHash       string

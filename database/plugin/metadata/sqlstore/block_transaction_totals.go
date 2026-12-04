@@ -66,6 +66,7 @@ func (s *Store) GetBlockTransactionTotals(
 	defer rows.Close()
 	output, fees := new(big.Int), new(big.Int)
 	var amount big.Int
+	count := 0
 	for rows.Next() {
 		var isOutput int
 		var value types.Uint64
@@ -75,6 +76,9 @@ func (s *Store) GetBlockTransactionTotals(
 		total := fees
 		if isOutput == 1 {
 			total = output
+		} else {
+			// The fee branch yields exactly one row per transaction.
+			count++
 		}
 		total.Add(total, amount.SetUint64(uint64(value)))
 	}
@@ -82,6 +86,6 @@ func (s *Store) GetBlockTransactionTotals(
 		return models.BlockTransactionTotals{}, err
 	}
 	return models.BlockTransactionTotals{
-		Output: output.String(), Fees: fees.String(),
+		Output: output.String(), Fees: fees.String(), TxCount: count,
 	}, nil
 }

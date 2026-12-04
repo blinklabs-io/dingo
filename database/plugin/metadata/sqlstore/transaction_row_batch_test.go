@@ -806,7 +806,7 @@ func TestBatchedProducedAssetRowsWaitForFlush(t *testing.T) {
 			lcommon.NewBlake2b224(ref.policyID), ref.name, txn,
 		)
 		require.NoError(t, err)
-		require.Equal(t, uint64(7), quantity)
+		require.Equal(t, "7", quantity.String())
 	}
 }
 

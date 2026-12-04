@@ -20,7 +20,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
+	"math/big"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -50,6 +50,22 @@ LEFT JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
 WHERE i.policy_id = ? AND i.name = ? AND ` + liveUtxoOf("a.utxo_id") + `
   AND ua.utxo_id IS NULL
 LIMIT 1`
+}
+
+// assetHolderPageQuery is the holder page statement: each holder address with
+// its exact live total, ordered by that total and then by address.
+func (s *Store) assetHolderPageQuery(descending bool) string {
+	direction := orderDirection(descending)
+	orderTerms := `quantity ` + direction
+	if s.dialect.Name() == "sqlite" {
+		// The SQLite aggregate yields unpadded decimal text, and holder totals
+		// are never negative, so a shorter total is the smaller one.
+		orderTerms = `LENGTH(quantity) ` + direction + `, quantity ` +
+			direction
+	}
+	return `SELECT ua.address, ` + s.wideSumExpr("a.amount") +
+		` AS quantity` + assetHolderGroups() + ` ORDER BY ` + orderTerms +
+		`, ua.address ` + direction + ` LIMIT ? OFFSET ?`
 }
 
 func (s *Store) GetAssetHolders(
@@ -84,33 +100,7 @@ func (s *Store) GetAssetHolders(
 	if total == 0 || query.Offset >= total {
 		return nil, total, nil
 	}
-	direction := "ASC"
-	if query.Descending {
-		direction = "DESC"
-	}
-	sumExpression := "SUM(CAST(a.amount AS DECIMAL(20, 0)))"
-	if s.dialect.Name() == "sqlite" {
-		sumExpression = "dingo_uint64_sum(a.amount)"
-	} else {
-		overflowSQL := `SELECT 1` + holderGroups +
-			` HAVING ` + sumExpression +
-			` > CAST('18446744073709551615' AS DECIMAL(20, 0)) LIMIT 1`
-		var overflow int
-		err := db.QueryRowContext(
-			ctx,
-			s.dialect.Rebind(overflowSQL),
-			args...,
-		).Scan(&overflow)
-		if err == nil {
-			return nil, 0, errors.New("asset holder quantity overflow")
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, 0, fmt.Errorf("check asset holder overflow: %w", err)
-		}
-	}
-	pageSQL := `SELECT ua.address, ` + sumExpression + ` AS quantity` +
-		holderGroups + ` ORDER BY quantity ` + direction +
-		`, ua.address ` + direction + ` LIMIT ? OFFSET ?`
+	pageSQL := s.assetHolderPageQuery(query.Descending)
 	rows, err := db.QueryContext(
 		ctx,
 		s.dialect.Rebind(pageSQL),
@@ -130,7 +120,10 @@ func (s *Store) GetAssetHolders(
 		if err := rows.Scan(&holder.Address, &quantity); err != nil {
 			return nil, 0, fmt.Errorf("scan asset holder: %w", err)
 		}
-		holder.Quantity, err = parseUint64("asset holder quantity", quantity)
+		holder.Quantity, err = parseAssetQuantity(sql.NullString{
+			String: quantity,
+			Valid:  true,
+		})
 		if err != nil {
 			return nil, 0, err
 		}
@@ -194,26 +187,22 @@ WHERE i.policy_id = ? AND i.name = ? AND ` + liveUtxoOf("h.utxo_id") + `
   AND h.amount IS NOT NULL`
 }
 
-// assetQuantitySum is the dialect's aggregate over h.amount. The sqlite
-// aggregate refuses a total past 64 bits itself; the others sum DECIMAL(20, 0)
-// and parseAssetQuantity rejects a total past 64 bits.
+// assetQuantitySum is the dialect's arbitrary-precision aggregate over
+// h.amount. A total can pass 64 bits even though every holding fits: an asset
+// minted repeatedly up to the int64 mint bound is one.
 func (s *Store) assetQuantitySum() string {
-	if s.dialect.Name() == "sqlite" {
-		return "dingo_uint64_sum(h.amount)"
-	}
-	return "SUM(CAST(h.amount AS DECIMAL(20, 0)))"
+	return s.wideSumExpr("h.amount")
 }
 
-func parseAssetQuantity(raw sql.NullString) (uint64, error) {
-	if !raw.Valid {
-		return 0, nil
-	}
-	total, err := strconv.ParseUint(raw.String, 10, 64)
+// parseAssetQuantity decodes a quantity total, treating NULL (no holding) as
+// zero. The result is never nil.
+func parseAssetQuantity(raw sql.NullString) (*big.Int, error) {
+	total, err := parseNullBigInt("asset quantity", raw)
 	if err != nil {
-		if errors.Is(err, strconv.ErrRange) {
-			return 0, errors.New("asset quantity overflow")
-		}
-		return 0, fmt.Errorf("decode asset quantity: %w", err)
+		return nil, err
+	}
+	if total.Sign() < 0 {
+		return nil, fmt.Errorf("negative asset quantity %s", total)
 	}
 	return total, nil
 }
@@ -226,10 +215,10 @@ func (s *Store) GetAssetQuantityByPolicyAndName(
 	policyID lcommon.Blake2b224,
 	assetName []byte,
 	txn types.Txn,
-) (uint64, error) {
+) (*big.Int, error) {
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	var raw sql.NullString
 	err = db.QueryRowContext(ctx, s.dialect.Rebind(
@@ -237,7 +226,7 @@ func (s *Store) GetAssetQuantityByPolicyAndName(
 		policyID[:], nonNilName(assetName),
 	).Scan(&raw)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	return parseAssetQuantity(raw)
 }
@@ -249,8 +238,8 @@ func (s *Store) GetAssetQuantityByPolicyAndName(
 func (s *Store) GetAssetQuantitiesByPolicyAndName(
 	assets []models.MintedAsset,
 	txn types.Txn,
-) ([]uint64, error) {
-	ret := make([]uint64, len(assets))
+) ([]*big.Int, error) {
+	ret := make([]*big.Int, len(assets))
 	if len(assets) == 0 {
 		return ret, nil
 	}
@@ -274,7 +263,7 @@ func (s *Store) GetAssetQuantitiesByPolicyAndName(
 	}
 	// Each asset binds its policy ID and name.
 	chunkSize := max(s.dialect.ParameterLimit()/2, 1)
-	totals := make(map[string]uint64, len(unique))
+	totals := make(map[string]*big.Int, len(unique))
 	sum := s.assetQuantitySum()
 	for start := 0; start < len(unique); start += chunkSize {
 		chunk := unique[start:min(start+chunkSize, len(unique))]
@@ -286,7 +275,12 @@ func (s *Store) GetAssetQuantitiesByPolicyAndName(
 		}
 	}
 	for i, asset := range assets {
-		ret[i] = totals[key(asset.PolicyId, asset.Name)]
+		total, ok := totals[key(asset.PolicyId, asset.Name)]
+		if !ok {
+			total = new(big.Int)
+		}
+		// Copy so a repeated asset does not share one mutable value.
+		ret[i] = new(big.Int).Set(total)
 	}
 	return ret, nil
 }
@@ -325,7 +319,7 @@ func (s *Store) sumAssetQuantityChunk(
 	db queryer,
 	query string,
 	args []any,
-	totals map[string]uint64,
+	totals map[string]*big.Int,
 	key func(policyID, name []byte) string,
 ) error {
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)

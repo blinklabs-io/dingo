@@ -21,6 +21,9 @@ const (
 	PlannerStatsTriggerStartup = "startup"
 	// PlannerStatsTriggerEpoch labels a run made after an epoch rollover.
 	PlannerStatsTriggerEpoch = "epoch"
+	// PlannerStatsTriggerCatchUp labels a run requested as the IndexerDB
+	// writer advances its tip.
+	PlannerStatsTriggerCatchUp = "catchup"
 )
 
 // PlannerStatsResult reports one incremental planner-statistics run.

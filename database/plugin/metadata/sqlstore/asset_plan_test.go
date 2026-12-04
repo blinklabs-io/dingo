@@ -171,7 +171,7 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 	}
 
 	plan("asset quantity",
-		assetQuantityQuery("dingo_uint64_sum(h.amount)"),
+		assetQuantityQuery(store.assetQuantitySum()),
 		policy, name)
 	for _, n := range []int{1, 2, 3, 20} {
 		page := make([]models.MintedAsset, 0, n)
@@ -182,7 +182,7 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 			})
 		}
 		query, args := assetQuantitiesQuery(
-			"dingo_uint64_sum(h.amount)", page,
+			store.assetQuantitySum(), page,
 		)
 		plan(fmt.Sprintf("asset quantities (%d assets)", n), query, args...)
 	}
@@ -192,8 +192,7 @@ func TestAssetReadsNeverScanAssetTables(t *testing.T) {
 		`SELECT COUNT(*) FROM (SELECT 1`+assetHolderGroups()+`) AS holders`,
 		policy, name)
 	plan("asset holders page",
-		`SELECT ua.address, dingo_uint64_sum(a.amount) AS quantity`+
-			assetHolderGroups()+` ORDER BY quantity DESC, ua.address DESC LIMIT ? OFFSET ?`,
+		store.assetHolderPageQuery(true),
 		policy, name, 10, 0)
 	source, args, err := assetTransactionsQuery(hash, name, nil, nil)
 	require.NoError(t, err)

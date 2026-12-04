@@ -61,6 +61,6 @@ func (d *Database) GetBlockTransactionTotals(
 		}
 	}
 	return models.BlockTransactionTotals{
-		Output: output.String(), Fees: fees.String(),
+		Output: output.String(), Fees: fees.String(), TxCount: len(txs),
 	}, nil
 }

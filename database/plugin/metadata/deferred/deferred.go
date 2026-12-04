@@ -236,9 +236,9 @@ var Manifest = []Index{
 		Notes: "Stake-credential address history lookup", Critical: true,
 	},
 	{
-		Name: "idx_addr_tx_payment", Table: "address_transaction",
-		Columns: []string{"payment_key"},
-		Notes:   "Payment-credential address history lookup", Critical: true,
+		Name: "idx_addr_tx_payment_position", Table: "address_transaction",
+		Columns: []string{"payment_key", "slot", "tx_index", "transaction_id"},
+		Notes:   "Payment-credential address history page", Critical: true,
 	},
 	// Keyed by an address or a script hash, which arrive in random order, so
 	// each backfill insert would dirty an unrelated leaf page. None is a

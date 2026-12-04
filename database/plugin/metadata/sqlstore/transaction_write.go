@@ -1506,8 +1506,7 @@ func (s *Store) setTransactionWithAccumulator(
 			// Outputs of a transaction applied for the first time, whose
 			// identity row the batch inserted, cannot conflict, so the
 			// batch writes them together; see replayQueue.
-			if replay != nil && replay.stagedFresh &&
-				s.dialect.Name() == "sqlite" {
+			if replay != nil && replay.stagedFresh {
 				producedInserted, err = s.stageReplayOutputs(
 					ctx, db, replay, producedModelPtrs, deferredRows,
 				)

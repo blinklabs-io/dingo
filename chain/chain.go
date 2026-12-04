@@ -2362,6 +2362,31 @@ func (c *Chain) HoldsQueuedHeaderHash(hash []byte) bool {
 	return false
 }
 
+// QueuedHeadersThrough returns, in chain order, the headers queued ahead of
+// the chain's blocks up to and including the one with hash, together with the
+// chain tip they extend, read under one lock so the two agree. It reports
+// false when hash is not queued.
+func (c *Chain) QueuedHeadersThrough(
+	hash []byte,
+) (ochainsync.Tip, []ledger.BlockHeader, bool) {
+	if c == nil {
+		return ochainsync.Tip{}, nil, false
+	}
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	for index, queued := range c.headers {
+		if !bytes.Equal(queued.point.Hash, hash) {
+			continue
+		}
+		headers := make([]ledger.BlockHeader, 0, index+1)
+		for _, header := range c.headers[:index+1] {
+			headers = append(headers, header.header)
+		}
+		return c.currentTip, headers, true
+	}
+	return ochainsync.Tip{}, nil, false
+}
+
 // checkImmutableFloor refuses a rollback that would remove a block already
 // promoted to the ImmutableDB. It applies to bounded and unbounded rollbacks
 // alike: the immutable tip is a storage fact, not a consensus bound.
