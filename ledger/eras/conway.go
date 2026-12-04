@@ -1753,6 +1753,9 @@ func evaluateTxConway(
 	// Evaluate scripts
 	var retTotalExUnits lcommon.ExUnits
 	retRedeemerExUnits := make(map[lcommon.RedeemerKey]lcommon.ExUnits)
+	// Like cardano-node, a failed redeemer does not stop the others, so the
+	// caller learns every failure and every redeemer that did evaluate.
+	var failures redeemerFailures
 	txInfos := newTxInfoCache(
 		ls,
 		tx,
@@ -1781,9 +1784,12 @@ func evaluateTxConway(
 		// Lookup script from redeemer purpose
 		tmpScript := scriptInputs.scripts[purpose.ScriptHash()]
 		if tmpScript == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"could not find needed script",
+			failures.add(
+				redeemer.Tag,
+				redeemer.Index,
+				errors.New("could not find needed script"),
 			)
+			continue
 		}
 		var datum data.PlutusData
 		if tmp, ok := purpose.(script.ScriptPurposeSpending); ok {
@@ -1807,7 +1813,8 @@ func evaluateTxConway(
 			return 0, lcommon.ExUnits{}, nil, err
 		}
 		if execErr != nil {
-			return 0, lcommon.ExUnits{}, nil, execErr
+			failures.add(redeemer.Tag, redeemer.Index, execErr)
+			continue
 		}
 		retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
 		if err != nil {
@@ -1820,6 +1827,9 @@ func evaluateTxConway(
 			Tag:   redeemer.Tag,
 			Index: redeemer.Index,
 		}] = usedBudget
+	}
+	if err := failures.result(retRedeemerExUnits); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
 	}
 	fee := evaluationMinFee(tx, tmpPparams, retTotalExUnits)
 	refScriptSize, err := ReferenceScriptSizeFromUtxos(

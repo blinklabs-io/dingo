@@ -32,12 +32,14 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	submit "github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit/submitconnect"
+	betacardano "github.com/utxorpc/go-codegen/utxorpc/v1beta/cardano"
 )
 
 // submitServiceServer implements the SubmitService API
@@ -354,6 +356,12 @@ func (s *submitServiceServer) EvalTx(
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
+	// A redeemer failure does not hide the redeemers that did evaluate.
+	type redeemerError = *eras.RedeemerEvaluationError
+	redeemerFailure, isRedeemerFailure := errors.AsType[redeemerError](err)
+	if isRedeemerFailure {
+		redeemerExUnits = redeemerFailure.Evaluated
+	}
 	// Populate response
 	redeemerData := redeemerDataByKey(tx)
 	// cardano-node lists redeemers in (purpose, index) order; ranging over
@@ -401,7 +409,16 @@ func (s *submitServiceServer) EvalTx(
 		tmpRedeemers = append(tmpRedeemers, r)
 	}
 	var txEval *cardano.TxEval
-	if err != nil {
+	if isRedeemerFailure {
+		evalErrors, evalErr := s.redeemerEvalErrors(redeemerFailure)
+		if evalErr != nil {
+			return nil, evalErr
+		}
+		txEval = &cardano.TxEval{
+			Errors:    evalErrors,
+			Redeemers: tmpRedeemers,
+		}
+	} else if err != nil {
 		txEval = &cardano.TxEval{
 			Errors: []*cardano.EvalError{
 				{
@@ -441,6 +458,31 @@ func (s *submitServiceServer) EvalTx(
 		},
 	}
 	return connect.NewResponse(resp), nil
+}
+
+// redeemerEvalErrors lists one EvalError per failed redeemer. The v1alpha
+// EvalError has only a message, which names the redeemer; a v1beta service
+// also sets the error's purpose and index. A guarding redeemer has no v1beta
+// purpose, so its error carries neither and is identified by message alone.
+func (s *submitServiceServer) redeemerEvalErrors(
+	failure *eras.RedeemerEvaluationError,
+) ([]*cardano.EvalError, error) {
+	ret := make([]*cardano.EvalError, 0, len(failure.Failures))
+	for _, f := range failure.Failures {
+		evalErr := &cardano.EvalError{Msg: f.Error()}
+		if s.version == wireV1Beta {
+			if purpose, err := betaRedeemerPurpose(f.Key.Tag); err == nil {
+				if err := addUnknown(evalErr, &betacardano.EvalReport{
+					Purpose: purpose,
+					Index:   f.Key.Index,
+				}); err != nil {
+					return nil, fmt.Errorf("v1beta eval error fields: %w", err)
+				}
+			}
+		}
+		ret = append(ret, evalErr)
+	}
+	return ret, nil
 }
 
 // ReadMempool returns a bounded prefix of the mempool snapshot. The request
