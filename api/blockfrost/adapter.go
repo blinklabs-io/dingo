@@ -399,6 +399,9 @@ func (a *NodeAdapter) BlockByHashOrNumber(
 	ctx context.Context,
 	id string,
 ) (BlockInfo, error) {
+	if a.isGenesisHash(id) {
+		return a.genesisBlockByHash(ctx, id)
+	}
 	block, err := a.resolveBlock(ctx, id)
 	if err != nil {
 		return BlockInfo{}, err
@@ -558,18 +561,16 @@ func (a *NodeAdapter) blockInfoWithDelegates(
 		return BlockInfo{}, err
 	}
 	return BlockInfo{
-		Hash:       hex.EncodeToString(block.Hash),
-		Slot:       block.Slot,
-		Height:     block.Number,
-		Epoch:      epoch.EpochId,
-		EpochSlot:  block.Slot - epoch.StartSlot,
-		Time:       slotTime.Unix(),
-		Size:       blockSize(block, decodedBlock),
-		TxCount:    transactionCount,
-		SlotLeader: slotLeader,
-		PreviousBlock: blockHashString(
-			block.PrevHash,
-		),
+		Hash:          hex.EncodeToString(block.Hash),
+		Slot:          block.Slot,
+		Height:        block.Number,
+		Epoch:         epoch.EpochId,
+		EpochSlot:     block.Slot - epoch.StartSlot,
+		Time:          slotTime.Unix(),
+		Size:          blockSize(block, decodedBlock),
+		TxCount:       transactionCount,
+		SlotLeader:    slotLeader,
+		PreviousBlock: a.previousBlockHash(block.PrevHash),
 		Confirmations: confirmations,
 		Output:        output,
 		Fees:          fees,
@@ -578,6 +579,27 @@ func (a *NodeAdapter) blockInfoWithDelegates(
 		OPCertCounter: opCertCounter,
 		NextBlock:     nextBlock,
 	}, nil
+}
+
+// previousBlockHash returns the previous_block of a block whose header names
+// prevHash. The chain's first block names no predecessor, but db-sync records
+// the genesis distribution as a pseudo-block keyed by the Byron genesis hash
+// and links the first block to it, so that hash stands in.
+func (a *NodeAdapter) previousBlockHash(prevHash []byte) string {
+	if hash := blockHashString(prevHash); hash != "" {
+		return hash
+	}
+	return a.byronGenesisHash()
+}
+
+// byronGenesisHash returns the configured Byron genesis hash, or "" when no
+// Byron genesis is loaded.
+func (a *NodeAdapter) byronGenesisHash() string {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesis() == nil {
+		return ""
+	}
+	return cfg.ByronGenesisHash
 }
 
 // blockOutputAndFees aggregates the total lovelace output and fees across all

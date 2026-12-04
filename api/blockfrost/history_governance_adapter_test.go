@@ -17,6 +17,7 @@ package blockfrost
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -753,23 +754,23 @@ func TestNodeAdapterGovernanceCommittee(t *testing.T) {
 	for _, member := range info.Members {
 		byCold[member.ColdHex] = member
 	}
-	authorized := byCold["12"+hexOf(bytes32of(28, 0x0a))]
+	authorized := byCold[hexOf(bytes32of(28, 0x0a))]
 	assert.Equal(t, "authorized", authorized.Status)
 	assert.Equal(t, uint64(500), authorized.ExpirationEpoch)
 	assert.False(t, authorized.ColdHasScript)
 	require.NotNil(t, authorized.HotID)
 	assert.Equal(t, committeeCredentialID("cc_hot", false, bytes32of(28, 0x1a), false), *authorized.HotID)
-	assert.Equal(t, "02"+hexOf(bytes32of(28, 0x1a)), *authorized.HotHex)
+	assert.Equal(t, hexOf(bytes32of(28, 0x1a)), *authorized.HotHex)
 	assert.False(t, *authorized.HotHasScript)
 	assert.Equal(t, committeeCredentialID("cc_cold", true, bytes32of(28, 0x0a), false), authorized.ColdID)
 
-	unauthorized := byCold["13"+hexOf(bytes32of(28, 0x0b))]
+	unauthorized := byCold[hexOf(bytes32of(28, 0x0b))]
 	assert.Equal(t, "not_authorized", unauthorized.Status)
 	assert.True(t, unauthorized.ColdHasScript)
 	assert.Nil(t, unauthorized.HotID)
 	assert.Nil(t, unauthorized.HotHasScript)
 
-	resigned := byCold["12"+hexOf(bytes32of(28, 0x0c))]
+	resigned := byCold[hexOf(bytes32of(28, 0x0c))]
 	assert.Equal(t, "resigned", resigned.Status)
 	assert.Nil(t, resigned.HotID, "a resigned member reports no hot key")
 
@@ -780,6 +781,36 @@ func TestNodeAdapterGovernanceCommittee(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.IsDissolved)
 	assert.Empty(t, info.Members)
+}
+
+// Preview's seated committee: cc_cold_hex and cc_hot_hex carry the raw
+// 28-byte credential hash, while the bech32 IDs keep the CIP-129 header byte.
+func TestNodeAdapterGovernanceCommitteeCredentialHexPreview(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	cold, err := hex.DecodeString("6a0cd9563908692460413e08bef26eda0265ec23868fd1560d5cd42f")
+	require.NoError(t, err)
+	hot, err := hex.DecodeString("3ecd2ec198f40aeb3348cdd7b6cc4986b893e99d4098663768f92f76")
+	require.NoError(t, err)
+	require.NoError(t, fx.adapter.db().Metadata().SetCommitteeMembers([]*models.CommitteeMember{
+		{ColdCredentialTag: 1, ColdCredHash: cold, ExpiresEpoch: 1720, AddedSlot: 10},
+	}, nil))
+	_, err = fx.raw.Exec(
+		`INSERT INTO auth_committee_hot (cold_credential_tag, cold_credential, hot_credential_tag, host_credential, certificate_id, added_slot) VALUES (1, ?, 1, ?, 0, 20)`,
+		cold, hot,
+	)
+	require.NoError(t, err)
+
+	info, err := fx.adapter.GovernanceCommittee(context.Background())
+	require.NoError(t, err)
+	require.Len(t, info.Members, 1)
+	member := info.Members[0]
+	assert.Equal(t, "cc_cold1zd4qek2k8yyxjfrqgylq30hjdmdqye0vywrgl52kp4wdgtc7h4max", member.ColdID)
+	assert.Equal(t, "6a0cd9563908692460413e08bef26eda0265ec23868fd1560d5cd42f", member.ColdHex)
+	require.NotNil(t, member.HotID)
+	assert.Equal(t, "cc_hot1qvlv6tkpnr6q46enfrxa0dkvfxrt3ylfn4qfse3hdruj7as2x8xlw", *member.HotID)
+	require.NotNil(t, member.HotHex)
+	assert.Equal(t, "3ecd2ec198f40aeb3348cdd7b6cc4986b893e99d4098663768f92f76", *member.HotHex)
 }
 
 func TestNodeAdapterGovernanceCommitteeBeforeAnyChange(t *testing.T) {
