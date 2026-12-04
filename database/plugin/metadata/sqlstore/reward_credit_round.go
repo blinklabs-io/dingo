@@ -395,8 +395,8 @@ func (s *Store) claimUnfoldedRewardCredits(
 }
 
 // claimUnfoldedRewardCreditsIn claims the unfolded credits of the credited
-// rounds that where selects from from, which names reward_account_output as
-// rao.
+// rounds that the where condition selects. from is the source the query reads
+// them from, reward_account_output under the alias rao.
 func (s *Store) claimUnfoldedRewardCreditsIn(
 	db queryer,
 	ctx context.Context,
@@ -517,7 +517,8 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 }
 
 // claimUnfoldedRewardCreditsSQL selects the unfolded credits of the credited
-// rounds that where selects from from.
+// rounds that the where condition selects, read from from, which names
+// reward_account_output under the alias rao.
 func (s *Store) claimUnfoldedRewardCreditsSQL(from, where string) string {
 	query := `
 SELECT ` + rewardAccountOutputColumns + `
