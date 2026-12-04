@@ -15,6 +15,8 @@
 package blockfrost
 
 import (
+	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -54,6 +56,39 @@ func TestParseCIP25Metadata(t *testing.T) {
 			wantStandard: onchainMetadataStandardCIP25v2,
 			wantOK:       true,
 			wantName:     "Str Ver",
+		},
+		{
+			// Preview's HelloNFT mint writes its version as "2.0", which
+			// Blockfrost reads with JavaScript Number() as 2.
+			name:         "v2 decimal string version",
+			json:         `{"` + policyID + `":{"746f6b656e":{"name":"HelloNFT"}},"version":"2.0"}`,
+			wantStandard: onchainMetadataStandardCIP25v2,
+			wantOK:       true,
+			wantName:     "HelloNFT",
+		},
+		{
+			name:         "zero version is v1",
+			json:         `{"` + policyID + `":{"token":{"name":"Zero"}},"version":0}`,
+			wantStandard: onchainMetadataStandardCIP25v1,
+			wantOK:       true,
+			wantName:     "Zero",
+		},
+		{
+			// "0" is truthy, so Blockfrost reads Number("0") = 0: neither
+			// version, and the asset has no on-chain metadata.
+			name:   "string zero version has no metadata",
+			json:   `{"` + policyID + `":{"token":{"name":"Zero"}},"version":"0"}`,
+			wantOK: false,
+		},
+		{
+			name:   "unknown version has no metadata",
+			json:   `{"` + policyID + `":{"746f6b656e":{"name":"Three"}},"version":3}`,
+			wantOK: false,
+		},
+		{
+			name:   "non-numeric version has no metadata",
+			json:   `{"` + policyID + `":{"token":{"name":"Word"}},"version":"two"}`,
+			wantOK: false,
 		},
 		{
 			// v1 metadata must not match the hex form of the asset name: here
@@ -109,6 +144,64 @@ func TestParseCIP25Metadata(t *testing.T) {
 			m, isMap := meta.(map[string]any)
 			require.True(t, isMap)
 			assert.Equal(t, tc.wantName, m["name"])
+		})
+	}
+}
+
+// TestCIP25VersionMatchesBlockfrost pins cip25Version to Blockfrost's
+// getOnchainMetadataVersion: falsy is 1, otherwise JavaScript Number().
+func TestCIP25VersionMatchesBlockfrost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		raw  string
+		want float64
+	}{
+		{``, 1},
+		{`null`, 1},
+		{`false`, 1},
+		{`true`, 1},
+		{`0`, 1},
+		{`""`, 1},
+		{`2`, 2},
+		{`"2.0"`, 2},
+		{`" 2 "`, 2},
+		{"\"\u00a02\ufeff\"", 2},
+		{"\"\u20282\u3000\"", 2},
+		// Truthy values that Number() turns into 0 are neither version.
+		{`"0"`, 0},
+		{`"0.0"`, 0},
+		{`" "`, 0},
+		{`[]`, 0},
+		{`[null]`, 0},
+		{`{}`, 0},
+		// U+0085 is Go whitespace but not ECMAScript whitespace.
+		{"\"\u00852\"", 0},
+		{`"0x2"`, 2},
+		{`"0X2"`, 2},
+		{`"0o2"`, 2},
+		{`"0b10"`, 2},
+		{`[2]`, 2},
+		{`["2"]`, 2},
+		{`[[2]]`, 2},
+		{`[1,2]`, 0},
+		{`[true]`, 0},
+		// Go-only numeric syntax that Number() rejects.
+		{`"0x2p0"`, 0},
+		{`"0x1p1"`, 0},
+		{`"1_0"`, 0},
+		{`"inf"`, 0},
+		{`"NaN"`, 0},
+		{`"-0x2"`, 0},
+		{`"Infinity"`, math.Inf(1)},
+		{`"1e400"`, math.Inf(1)},
+		{`".2e1"`, 2},
+		{`"2."`, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, cip25Version(json.RawMessage(tc.raw)))
 		})
 	}
 }

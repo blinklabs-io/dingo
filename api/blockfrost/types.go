@@ -280,8 +280,7 @@ type AssetAddressResponse struct {
 type AssetResponse struct {
 	Asset                   string  `json:"asset"`
 	PolicyID                string  `json:"policy_id"`
-	AssetName               string  `json:"asset_name"`
-	AssetNameASCII          string  `json:"asset_name_ascii"`
+	AssetName               *string `json:"asset_name"`
 	Fingerprint             string  `json:"fingerprint"`
 	Quantity                string  `json:"quantity"`
 	InitialMintTxHash       string  `json:"initial_mint_tx_hash"`

@@ -562,8 +562,7 @@ func (b *Blockfrost) handleAsset(
 	writeJSON(w, http.StatusOK, AssetResponse{
 		Asset:                   asset.Asset,
 		PolicyID:                asset.PolicyID,
-		AssetName:               asset.AssetName,
-		AssetNameASCII:          asset.AssetNameASCII,
+		AssetName:               optionalResponseString(asset.AssetName),
 		Fingerprint:             asset.Fingerprint,
 		Quantity:                asset.Quantity,
 		InitialMintTxHash:       asset.InitialMintTxHash,
@@ -2195,19 +2194,6 @@ func optionalResponseString(v string) *string {
 		return nil
 	}
 	return &v
-}
-
-func assetNameASCII(
-	assetName []byte,
-) string {
-	ret := make([]byte, 0, len(assetName))
-	for _, b := range assetName {
-		if b < 32 || b > 126 {
-			return ""
-		}
-		ret = append(ret, b)
-	}
-	return string(ret)
 }
 
 func blockResponse(info BlockInfo) BlockResponse {

@@ -1116,7 +1116,6 @@ type AssetInfo struct {
 	Asset                   string
 	PolicyID                string
 	AssetName               string
-	AssetNameASCII          string
 	Fingerprint             string
 	Quantity                string
 	InitialMintTxHash       string

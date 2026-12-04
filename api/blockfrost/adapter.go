@@ -1222,10 +1222,9 @@ func (a *NodeAdapter) Asset(
 	}
 
 	info := AssetInfo{
-		Asset:          policyID + hex.EncodeToString(assetName),
-		PolicyID:       policyID,
-		AssetName:      hex.EncodeToString(assetName),
-		AssetNameASCII: assetNameASCII(assetName),
+		Asset:     policyID + hex.EncodeToString(assetName),
+		PolicyID:  policyID,
+		AssetName: hex.EncodeToString(assetName),
 		Fingerprint: lcommon.NewAssetFingerprint(
 			policyIDBytes, assetName,
 		).String(),
