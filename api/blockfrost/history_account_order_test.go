@@ -34,7 +34,7 @@ type accountOutput struct {
 
 // addAccountTransaction records a transaction at slot and blockIndex with
 // the given outputs to the stake credential, and one address_transaction
-// row per payment credential it pays, as the indexer writes them.
+// row per payment credential and kind it pays, as the indexer writes them.
 func (fx *epochFixture) addAccountTransaction(
 	t *testing.T,
 	hash []byte,
@@ -57,12 +57,17 @@ func (fx *epochFixture) addAccountTransaction(
 		})
 	}
 	insertAdapterTransaction(t, fx.raw, tx)
-	seen := map[string]bool{}
+	type address struct {
+		payment string
+		script  bool
+	}
+	seen := map[address]bool{}
 	for _, out := range outputs {
-		if seen[string(out.payment)] {
+		key := address{payment: string(out.payment), script: out.script}
+		if seen[key] {
 			continue
 		}
-		seen[string(out.payment)] = true
+		seen[key] = true
 		_, err := fx.raw.Exec(
 			`INSERT INTO address_transaction (payment_key, payment_script, staking_key, credential_tag, transaction_id, slot, tx_index) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			out.payment, out.script, staking, tag, tx.ID, slot, blockIndex,
@@ -178,10 +183,36 @@ func TestNodeAdapterAccountAddressesScriptCredentials(t *testing.T) {
 	}}, rows)
 }
 
+// TestNodeAdapterAccountAddressesEarliestOutputKind renders a payment hash
+// that one transaction pays both as a key and as a script by the kind of the
+// earlier output, whichever address_transaction row is read first.
+func TestNodeAdapterAccountAddressesEarliestOutputKind(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	staking := mustHex("3cf104c3f49a0337f2396862fd9374cbf1e2d3704c7c41dffb7c6f69")
+	fx.addStakeAccount(t, 0, staking)
+	payment := mustHex("59a38a122f5278190f6f34230b7376eb8bebabf92f87240d2271e012")
+	fx.addAccountTransaction(t, fill32(0x52), 11442006, 40, 0, staking,
+		accountOutput{payment: payment, index: 1},
+		accountOutput{payment: payment, script: true})
+	rows, total, err := fx.adapter.AccountAssociatedAddresses(
+		context.Background(),
+		"stake_test1uq70zpxr7jdqxdlj895x9lvnwn9lrcknwpx8cswlld7x76gtzvrjp",
+		PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 1, total)
+	assert.Equal(t, []AccountAssociatedAddressInfo{{
+		Address: "addr_test1zpv68zsj9af8sxg0du6zxzmnwm4ch6atlyhcwfqdyfc7qy3u7yzv8ay6qvmlywtgvt7exaxt783dxuzv03qal7muda5srdg8p9",
+	}}, rows)
+}
+
 // TestNodeAdapterAccountAddressAssetsFirstHeldOrder lists the native assets
 // of Preview account stake_test1uq70zpxr… as Blockfrost does: ascending by
 // the earliest live output holding each asset, descending by the latest,
-// not by policy id. The holdings are Preview's, at their chain positions.
+// not by policy id. The holdings are Preview's, at their chain positions,
+// plus a later output holding the two earliest assets again, which moves
+// them to the front of the descending list in name order.
 func TestNodeAdapterAccountAddressAssetsFirstHeldOrder(t *testing.T) {
 	t.Parallel()
 	fx := newEpochFixture(t)
@@ -220,6 +251,11 @@ func TestNodeAdapterAccountAddressAssetsFirstHeldOrder(t *testing.T) {
 			held.blockIndex, 0, staking,
 			accountOutput{payment: payment, assets: []models.Asset{held.asset}})
 	}
+	fx.addAccountTransaction(t, fill32(0x53), 60000000, 0, 0, staking,
+		accountOutput{payment: payment, assets: []models.Asset{
+			unit("56455542e52eb9b2a823a045d679ae063c09b2c8c4d9c376294315c0", "000de140426c6f636b66726f73744e4654", 1),
+			unit("56455542e52eb9b2a823a045d679ae063c09b2c8c4d9c376294315c0", "000de140426c6f636b66726f7374", 1),
+		}})
 	units := func(order string, count, number int) []string {
 		t.Helper()
 		rows, total, err := fx.adapter.AccountAddressAssets(ctx, account,
@@ -243,7 +279,11 @@ func TestNodeAdapterAccountAddressAssetsFirstHeldOrder(t *testing.T) {
 	assert.Equal(t, asc, units(PaginationOrderAsc, 100, 1))
 	assert.Equal(t, asc[2:4], units(PaginationOrderAsc, 2, 2))
 	assert.Equal(t,
-		[]string{asc[5], asc[4], asc[3]},
+		[]string{asc[0], asc[1], asc[5]},
 		units(PaginationOrderDesc, 3, 1),
+	)
+	assert.Equal(t,
+		[]string{asc[4], asc[3], asc[2]},
+		units(PaginationOrderDesc, 3, 2),
 	)
 }

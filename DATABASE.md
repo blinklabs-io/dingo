@@ -9403,31 +9403,62 @@ Lists the payment credentials paired with a stake credential (Blockfrost
 them: by the first output paying each, that is slot, transaction position in
 the block, then output index. An address enters `address_transaction` through
 an output before an input can spend it, so its earliest row is that output's
-transaction:
+transaction. One statement orders and pages in SQL:
 
 ```sql
-SELECT b.id, b.payment_key, b.payment_script, b.transaction_id, b.slot,
-       b.tx_index
+SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
+       COALESCE(q.output_script, q.address_script)
 FROM (
-  SELECT payment_key, MIN(slot) AS first_slot
-  FROM address_transaction
-  WHERE credential_tag = $1 AND staking_key = $2 AND length(payment_key) > 0
-  GROUP BY payment_key
-) f
-JOIN address_transaction b
-  ON b.credential_tag = $1 AND b.staking_key = $2
- AND b.slot = f.first_slot AND b.payment_key = f.payment_key;
+  SELECT p.*,
+         (SELECT MIN(u.output_idx) FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = $1
+            AND u.staking_key = $2 AND u.payment_key = p.payment_key
+         ) AS first_output,
+         (SELECT CASE WHEN u.payment_script THEN 1 ELSE 0 END FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = $1
+            AND u.staking_key = $2 AND u.payment_key = p.payment_key
+          ORDER BY u.output_idx LIMIT 1
+         ) AS output_script
+  FROM (
+    SELECT f.payment_key, f.slot, f.tx_index, MIN(a.id) AS id,
+           MIN(a.transaction_id) AS transaction_id,
+           MAX(CASE WHEN a.payment_script THEN 1 ELSE 0 END)
+             AS address_script
+    FROM (
+      SELECT g.payment_key, g.slot, MIN(b.tx_index) AS tx_index
+      FROM (
+        SELECT payment_key, MIN(slot) AS slot
+        FROM address_transaction
+        WHERE credential_tag = $1 AND staking_key = $2
+          AND length(payment_key) > 0
+        GROUP BY payment_key
+      ) g
+      JOIN address_transaction b
+        ON b.credential_tag = $1 AND b.staking_key = $2
+       AND b.slot = g.slot AND b.payment_key = g.payment_key
+      GROUP BY g.payment_key, g.slot
+    ) f
+    JOIN address_transaction a
+      ON a.credential_tag = $1 AND a.staking_key = $2
+     AND a.slot = f.slot AND a.tx_index = f.tx_index
+     AND a.payment_key = f.payment_key
+    GROUP BY f.payment_key, f.slot, f.tx_index
+  ) p
+) q
+ORDER BY q.slot, q.tx_index, COALESCE(q.first_output, 0), q.payment_key
+LIMIT 100;
 ```
 
-The grouping reads only `idx_addr_tx_stake_position`; the join visits the
-rows at each credential's first slot, of which the lowest `tx_index` is kept.
-Credentials first paid by the same transaction are ordered by the lowest
-`utxo.output_idx` of that transaction's outputs to each (one
-`(tx_id, output_idx)` index lookup per such transaction), then by credential
-bytes. The sort and page are applied in Go; `desc` reverses the order. The
-returned `payment_script` is the first row's, which the adapter uses to render
-a script payment credential as a script address. A payment hash used both as a
-key and as a script under one stake credential is listed once.
+The innermost grouping reads only `idx_addr_tx_stake_position`; the next keeps
+the lowest `tx_index` at each credential's first slot, and the outer grouping
+folds the key and script rows one payment hash may have in that transaction.
+Each credential then probes its first transaction's outputs through the
+`(tx_id, output_idx)` index: the lowest output index orders credentials first
+paid by one transaction, and the kind of that earliest output is the returned
+`payment_script`, which the adapter uses to render a script payment credential
+as a script address (the `address_transaction` rows decide only when no output
+row is found). `desc` reverses every ordering column. A payment hash used both
+as a key and as a script under one stake credential is listed once.
 
 ### `GetAccountAssetBalances` and `GetAccountAddressTotals`
 

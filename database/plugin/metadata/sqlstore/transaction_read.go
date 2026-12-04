@@ -16,13 +16,10 @@
 package sqlstore
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -787,143 +784,88 @@ func (s *Store) GetAddressesByCredential(
 	if err != nil {
 		return nil, err
 	}
-	// The grouping reads only idx_addr_tx_stake_position; the join then
-	// visits just the rows at each credential's first slot.
-	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT b.id, b.payment_key, b.payment_script, b.transaction_id, b.slot,
-       b.tx_index
+	// The innermost grouping reads only idx_addr_tx_stake_position. The
+	// second keeps the lowest tx_index at each credential's first slot, and
+	// the third folds the key and script rows a payment hash may have in one
+	// transaction. Only then does each credential probe its first
+	// transaction's outputs through utxo's (tx_id, output_idx) index: for the
+	// output index that orders credentials first paid by one transaction, and
+	// for the credential kind of that earliest output.
+	direction := orderDirectionFromString(order)
+	query := `
+SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
+       COALESCE(q.output_script, q.address_script)
 FROM (
-  SELECT payment_key, MIN(slot) AS first_slot
-  FROM address_transaction
-  WHERE credential_tag = ? AND staking_key = ? AND LENGTH(payment_key) > 0
-  GROUP BY payment_key
-) f
-JOIN address_transaction b
-  ON b.credential_tag = ? AND b.staking_key = ? AND b.slot = f.first_slot
- AND b.payment_key = f.payment_key`),
-		credentialTag, stakingKey, credentialTag, stakingKey,
-	)
+  SELECT p.id, p.payment_key, p.transaction_id, p.slot, p.tx_index,
+         p.address_script,
+         (SELECT MIN(u.output_idx) FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
+            AND u.staking_key = ? AND u.payment_key = p.payment_key
+         ) AS first_output,
+         (SELECT CASE WHEN u.payment_script THEN 1 ELSE 0 END FROM utxo u
+          WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
+            AND u.staking_key = ? AND u.payment_key = p.payment_key
+          ORDER BY u.output_idx LIMIT 1
+         ) AS output_script
+  FROM (
+    SELECT f.payment_key, f.slot, f.tx_index, MIN(a.id) AS id,
+           MIN(a.transaction_id) AS transaction_id,
+           MAX(CASE WHEN a.payment_script THEN 1 ELSE 0 END)
+             AS address_script
+    FROM (
+      SELECT g.payment_key, g.slot, MIN(b.tx_index) AS tx_index
+      FROM (
+        SELECT payment_key, MIN(slot) AS slot
+        FROM address_transaction
+        WHERE credential_tag = ? AND staking_key = ?
+          AND LENGTH(payment_key) > 0
+        GROUP BY payment_key
+      ) g
+      JOIN address_transaction b
+        ON b.credential_tag = ? AND b.staking_key = ?
+       AND b.slot = g.slot AND b.payment_key = g.payment_key
+      GROUP BY g.payment_key, g.slot
+    ) f
+    JOIN address_transaction a
+      ON a.credential_tag = ? AND a.staking_key = ?
+     AND a.slot = f.slot AND a.tx_index = f.tx_index
+     AND a.payment_key = f.payment_key
+    GROUP BY f.payment_key, f.slot, f.tx_index
+  ) p
+) q
+ORDER BY q.slot ` + direction + `, q.tx_index ` + direction +
+		`, COALESCE(q.first_output, 0) ` + direction +
+		`, q.payment_key ` + direction
+	args := make([]any, 0, 12)
+	for range 5 {
+		args = append(args, credentialTag, stakingKey)
+	}
+	query, args = addLimitOffset(query, args, limit, offset)
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
 	if err != nil {
 		return nil, fmt.Errorf("get addresses by stake credential: %w", err)
 	}
-	first := map[string]*models.AddressTransaction{}
-	err = func() error {
-		defer rows.Close()
-		for rows.Next() {
-			var (
-				row           models.AddressTransaction
-				paymentScript sql.NullBool
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			row           models.AddressTransaction
+			paymentScript int64
+		)
+		if err := rows.Scan(
+			&row.ID, &row.PaymentKey, &row.TransactionID, &row.Slot,
+			&row.TxIndex, &paymentScript,
+		); err != nil {
+			return nil, fmt.Errorf(
+				"get addresses by stake credential: %w", err,
 			)
-			if err := rows.Scan(
-				&row.ID, &row.PaymentKey, &paymentScript,
-				&row.TransactionID, &row.Slot, &row.TxIndex,
-			); err != nil {
-				return err
-			}
-			row.PaymentScript = paymentScript.Bool
-			key := string(row.PaymentKey)
-			if seen, ok := first[key]; ok && seen.TxIndex <= row.TxIndex {
-				continue
-			}
-			row.CredentialTag = credentialTag
-			row.StakingKey = stakingKey
-			first[key] = &row
 		}
-		return rows.Err()
-	}()
-	if err != nil {
+		row.PaymentScript = paymentScript != 0
+		row.CredentialTag = credentialTag
+		row.StakingKey = stakingKey
+		ret = append(ret, row)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("get addresses by stake credential: %w", err)
-	}
-	for _, row := range first {
-		ret = append(ret, *row)
-	}
-	outputIndex, err := s.firstOutputIndexes(
-		ctx, db, credentialTag, stakingKey, ret,
-	)
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(ret, func(a, b models.AddressTransaction) int {
-		return cmp.Or(
-			cmp.Compare(a.Slot, b.Slot),
-			cmp.Compare(a.TxIndex, b.TxIndex),
-			cmp.Compare(
-				outputIndex[string(a.PaymentKey)],
-				outputIndex[string(b.PaymentKey)],
-			),
-			bytes.Compare(a.PaymentKey, b.PaymentKey),
-		)
-	})
-	if strings.EqualFold(order, "desc") {
-		slices.Reverse(ret)
-	}
-	if offset >= len(ret) {
-		return []models.AddressTransaction{}, nil
-	}
-	ret = ret[max(offset, 0):]
-	if limit > 0 && limit < len(ret) {
-		ret = ret[:limit]
-	}
-	return ret, nil
-}
-
-// firstOutputIndexes resolves the order of payment credentials first paid
-// by the same transaction: the lowest index of that transaction's outputs
-// to each of them under the stake credential. Credentials first seen in a
-// transaction of their own need no lookup and are absent from the result.
-func (s *Store) firstOutputIndexes(
-	ctx context.Context,
-	db queryer,
-	credentialTag uint8,
-	stakingKey []byte,
-	addresses []models.AddressTransaction,
-) (map[string]uint32, error) {
-	firstPaid := map[uint]map[string]bool{}
-	for _, row := range addresses {
-		if firstPaid[row.TransactionID] == nil {
-			firstPaid[row.TransactionID] = map[string]bool{}
-		}
-		firstPaid[row.TransactionID][string(row.PaymentKey)] = true
-	}
-	ret := map[string]uint32{}
-	for transactionID, keys := range firstPaid {
-		if len(keys) < 2 {
-			continue
-		}
-		rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT payment_key, MIN(output_idx) FROM utxo
-WHERE tx_id = ? AND credential_tag = ? AND staking_key = ?
-GROUP BY payment_key`),
-			transactionID, credentialTag, stakingKey,
-		)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"get first output indexes of transaction %d: %w",
-				transactionID, err,
-			)
-		}
-		err = func() error {
-			defer rows.Close()
-			for rows.Next() {
-				var payment []byte
-				var index uint32
-				if err := rows.Scan(&payment, &index); err != nil {
-					return err
-				}
-				// The transaction may also pay credentials first paid
-				// earlier; their index here does not order them.
-				if keys[string(payment)] {
-					ret[string(payment)] = index
-				}
-			}
-			return rows.Err()
-		}()
-		if err != nil {
-			return nil, fmt.Errorf(
-				"get first output indexes of transaction %d: %w",
-				transactionID, err,
-			)
-		}
 	}
 	return ret, nil
 }
