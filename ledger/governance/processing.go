@@ -520,6 +520,39 @@ func BumpDormantDRepExpiryAtEpochBoundary(
 	return nil
 }
 
+// encodeProposalGovAction encodes a proposal's governance action for
+// gov_action_cbor. A parameter update re-encoded from its decoded fields drops
+// an update to an empty cost-model map, because the field's omitempty cannot
+// tell it from an absent one, so a parameter change keeps the update's
+// submitted bytes.
+func encodeProposalGovAction(action lcommon.GovAction) ([]byte, error) {
+	encoded, err := cbor.Encode(action)
+	if err != nil {
+		return nil, err
+	}
+	var update []byte
+	switch act := action.(type) {
+	case *conway.ConwayParameterChangeGovAction:
+		update = act.ParamUpdate.Cbor()
+	case *gdijkstra.DijkstraParameterChangeGovAction:
+		update = act.ParamUpdate.Cbor()
+	}
+	if len(update) == 0 {
+		return encoded, nil
+	}
+	var fields []cbor.RawMessage
+	if _, err := cbor.Decode(encoded, &fields); err != nil {
+		return nil, err
+	}
+	if len(fields) != 4 {
+		return nil, fmt.Errorf(
+			"parameter change action encodes %d fields, want 4", len(fields),
+		)
+	}
+	fields[2] = cbor.RawMessage(update)
+	return cbor.Encode(fields)
+}
+
 func persistGovernanceProposals(
 	ctx context.Context,
 	tx proposalSource,
@@ -584,7 +617,7 @@ func persistGovernanceProposals(
 			)
 		}
 
-		actionCbor, err := cbor.Encode(govAction)
+		actionCbor, err := encodeProposalGovAction(govAction)
 		if err != nil {
 			return fmt.Errorf(
 				"encode gov action cbor for proposal %d in tx %s: %w",
