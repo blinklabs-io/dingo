@@ -39,6 +39,9 @@ var (
 	ErrExactAddressRequiresCbor = errors.New(
 		"exact address matching requires output CBOR",
 	)
+	ErrOutputFilterRequiresPage = errors.New(
+		"an output filter requires a bounded page scan",
+	)
 	ErrOffsetKeysetUnsupported = errors.New(
 		"keyset pagination (After) does not support Offset",
 	)
@@ -488,6 +491,13 @@ type UtxoAddressPage struct {
 // position (slot, block index), the same position the ordering uses. Nil
 // leaves that side open. Both GetUtxosByAddressWithOrdering and
 // CountUtxosByAddressWithOrdering apply them, so a ranged listing pages in SQL.
+//
+// OutputFilter: when non-nil, a candidate that satisfies the address and asset
+// fields matches only if OutputFilter also reports true for its decoded
+// output. It cannot be expressed in SQL, so only the bounded page scans apply
+// it (Database.UtxosByAddressBoundedPage and its LedgerState counterpart);
+// GetUtxosByAddressWithOrdering and CountUtxosByAddressWithOrdering reject a
+// query that sets it.
 type UtxoWithOrderingQuery struct {
 	MatchAllAddresses bool
 	AddressPatterns   []UtxoAddressPattern
@@ -505,6 +515,7 @@ type UtxoWithOrderingQuery struct {
 	AssetName           []byte
 	CreatedFrom         *AddressTransactionPosition
 	CreatedTo           *AddressTransactionPosition
+	OutputFilter        func(ledger.TransactionOutput) bool
 }
 
 func (u *Utxo) Decode() (ledger.TransactionOutput, error) {
