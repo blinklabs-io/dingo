@@ -235,15 +235,15 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
 // bytes; each voter's procedures are keyed by governance action id. The
 // history row id cannot order a transaction's casts: they are written while
 // ranging over a Go map, so their ids follow no ledger order. A cast journaled
-// without its transaction (before v48) has no block position and sorts first
-// in its slot.
+// without its transaction (before v48) has no block position; the -1 sentinel
+// keeps it ahead of the slot's located casts, block index 0 included.
 func governanceVoteCastOrder(dir string) string {
 	rev := "DESC"
 	if dir == "DESC" {
 		rev = "ASC"
 	}
 	return " ORDER BY h.transition_slot " + dir +
-		", COALESCE(cast_at.block_index, 0) " + dir +
+		", COALESCE(cast_at.block_index, -1) " + dir +
 		", v.voter_type " + dir +
 		", v.voter_credential_tag " + rev +
 		", v.voter_credential " + dir +

@@ -27,7 +27,8 @@ import (
 // db-sync's order: by the transaction's position in its block, then by the
 // ledger's voter order (committee before DRep before stake pool, a script
 // credential before a key, then hash bytes), whatever order they were written
-// in. The two DRep votes are Preview transaction 57806657…'s on proposal
+// in. A cast journaled without its transaction sorts before the located
+// casts, including those of block index 0. The two DRep votes are Preview transaction 57806657…'s on proposal
 // 56348457…#0, which Blockfrost lists e11ab000… first.
 func TestGetGovernanceVotesPage_LedgerVoterOrder(t *testing.T) {
 	t.Parallel()
@@ -90,6 +91,7 @@ func testVotesPageLedgerVoterOrder(t *testing.T, store *Store) {
 	laterCommitteeKey := bytes.Repeat([]byte{0x01}, 28)
 	committeeScript := bytes.Repeat([]byte{0xff}, 28)
 	pool := bytes.Repeat([]byte{0x00}, 28)
+	legacyCommitteeKey := bytes.Repeat([]byte{0x02}, 28)
 	// Written in an order that matches neither the ledger nor the block.
 	for _, cast := range []struct {
 		voterType uint8
@@ -103,6 +105,7 @@ func testVotesPageLedgerVoterOrder(t *testing.T, store *Store) {
 		{models.VoterTypeDRep, 0, drepB, firstTx},
 		{models.VoterTypeCC, 0, laterCommitteeKey, firstTx},
 		{models.VoterTypeCC, 1, committeeScript, firstTx},
+		{models.VoterTypeCC, 0, legacyCommitteeKey, nil},
 	} {
 		require.NoError(t, store.SetGovernanceVote(&models.GovernanceVote{
 			ProposalID:         proposal.ID,
@@ -115,8 +118,18 @@ func testVotesPageLedgerVoterOrder(t *testing.T, store *Store) {
 		}, nil))
 	}
 
-	want := [][]byte{
-		committeeScript, laterCommitteeKey, drepB, drepA, pool, committeeKey,
+	type voter struct {
+		voterType uint8
+		cred      []byte
+	}
+	want := []voter{
+		{models.VoterTypeCC, legacyCommitteeKey},
+		{models.VoterTypeCC, committeeScript},
+		{models.VoterTypeCC, laterCommitteeKey},
+		{models.VoterTypeDRep, drepB},
+		{models.VoterTypeDRep, drepA},
+		{models.VoterTypeSPO, pool},
+		{models.VoterTypeCC, committeeKey},
 	}
 	rows, total, err := store.GetGovernanceVotesPage(
 		models.GovernanceVoteFilter{ProposalID: &proposal.ID},
@@ -126,7 +139,8 @@ func testVotesPageLedgerVoterOrder(t *testing.T, store *Store) {
 	require.Equal(t, len(want), total)
 	require.Len(t, rows, len(want))
 	for i, row := range rows {
-		require.Equal(t, want[i], row.Vote.VoterCredential, "asc row %d", i)
+		require.Equal(t, want[i].voterType, row.Vote.VoterType, "asc row %d", i)
+		require.Equal(t, want[i].cred, row.Vote.VoterCredential, "asc row %d", i)
 	}
 
 	rows, _, err = store.GetGovernanceVotesPage(
@@ -135,6 +149,9 @@ func testVotesPageLedgerVoterOrder(t *testing.T, store *Store) {
 	)
 	require.NoError(t, err)
 	require.Len(t, rows, 2)
-	require.Equal(t, pool, rows[0].Vote.VoterCredential)
-	require.Equal(t, drepA, rows[1].Vote.VoterCredential)
+	for i, row := range rows {
+		w := want[len(want)-2-i]
+		require.Equal(t, w.voterType, row.Vote.VoterType, "desc row %d", i)
+		require.Equal(t, w.cred, row.Vote.VoterCredential, "desc row %d", i)
+	}
 }
