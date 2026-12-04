@@ -36,6 +36,14 @@
 // output encoding, never a re-encoding. Because a v1beta response carries
 // stored bytes twice, MaxResponseBytes charges them twice for v1beta.
 //
+// # Plutus data
+//
+// Every method that returns parsed Plutus data (datums, redeemer payloads)
+// encodes a constructor in the CBOR tag form: Constr.Tag is 121-127 for
+// constructors 0-6 and 1280-1400 for 7-127, and a larger constructor is Tag
+// 102 with the index in AnyConstructor. ReadData and EvalTx use the same
+// converter as ReadUtxos, so one datum has one encoding in every method.
+//
 // # Field masks
 //
 // A request's field_mask prunes the response with standard FieldMask
