@@ -901,6 +901,13 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			false,
 		},
 		{
+			"plugins.api.ogmios.config.port",
+			c.BindAddr,
+			APIPluginPort(c.Plugins.API.Ogmios),
+			serving,
+			false,
+		},
+		{
 			"plugins.api.utxorpc.config.port",
 			apiHosts.utxorpc,
 			utxorpcPort,

@@ -1007,6 +1007,10 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 						Provider: "builtin",
 						Config:   map[string]any{"port": uint(0)},
 					},
+					Ogmios: hostplugin.Selection{
+						Provider: "builtin",
+						Config:   map[string]any{"port": uint(0)},
+					},
 				},
 			},
 		},
@@ -1211,7 +1215,8 @@ func (c *Config) syncCompatFields() {
 		hostplugin.CapabilityMempool:          c.cfg.Plugins.Mempool, hostplugin.CapabilityAPIBlockfrost: c.cfg.Plugins.API.Blockfrost,
 		hostplugin.CapabilityAPIKupo: c.cfg.Plugins.API.Kupo,
 		hostplugin.CapabilityAPIMesh: c.cfg.Plugins.API.Mesh, hostplugin.CapabilityAPIUtxorpc: c.cfg.Plugins.API.Utxorpc,
-		hostplugin.CapabilityAPIMcp: c.cfg.Plugins.API.Mcp,
+		hostplugin.CapabilityAPIMcp:    c.cfg.Plugins.API.Mcp,
+		hostplugin.CapabilityAPIOgmios: c.cfg.Plugins.API.Ogmios,
 	}
 }
 
@@ -1295,6 +1300,8 @@ func WithPluginSelection(
 			c.cfg.Plugins.API.Utxorpc = selection
 		case hostplugin.CapabilityAPIMcp.Name():
 			c.cfg.Plugins.API.Mcp = selection
+		case hostplugin.CapabilityAPIOgmios.Name():
+			c.cfg.Plugins.API.Ogmios = selection
 		default:
 			if c.cfg.Plugins.Extra == nil {
 				c.cfg.Plugins.Extra = make(
@@ -2833,9 +2840,9 @@ func WithChainsyncHeaderStrategy(
 }
 
 // WithAPIListenerFactory supplies sockets to the built-in Blockfrost, Kupo,
-// Mesh and UTxO RPC servers. Nil uses net.Listen. Each successful call transfers
-// ownership to the server; the caller retains ownership of unused reservations.
-// The factory must support every API start, including restarts.
+// Mesh, Ogmios, and UTxO RPC servers. Nil uses net.Listen. Each successful
+// call transfers ownership to the server; the caller retains ownership of
+// unused reservations. The factory must support every API start and restart.
 func WithAPIListenerFactory(
 	listen func(string, string) (net.Listener, error),
 ) ConfigOptionFunc {

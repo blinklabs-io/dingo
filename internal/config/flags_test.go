@@ -140,6 +140,7 @@ func TestRegisterFlags_CoversAllExportedConfigFields(t *testing.T) {
 		"Plugins.Extra":                        {},
 		"TokenRegistry.HeaderSecrets":          {},
 		"Plugins.API.Mcp.Config":               {},
+		"Plugins.API.Ogmios.Config":            {},
 		"Midnight.CNightPolicyID":              {},
 		"Midnight.CNightAssetName":             {},
 		"Midnight.MappingValidatorAddress":     {},

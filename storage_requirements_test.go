@@ -89,6 +89,7 @@ func TestAPIStorageTierEnablesEveryDeclaredFeature(t *testing.T) {
 		plugin.StorageFeatureMesh,
 		plugin.StorageFeatureMidnight,
 		plugin.StorageFeatureOffchainMetadata,
+		plugin.StorageFeatureOgmios,
 		plugin.StorageFeatureUtxorpc,
 	}, n.config.storageFeatures)
 }

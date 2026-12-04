@@ -2766,6 +2766,7 @@ func TestReinitializeAPIServersPreservesListenerFactory(t *testing.T) {
 		plugin.CapabilityAPIBlockfrost,
 		plugin.CapabilityAPIKupo,
 		plugin.CapabilityAPIMesh,
+		plugin.CapabilityAPIOgmios,
 	} {
 		t.Run(string(capability), func(t *testing.T) {
 			WithPluginSelection(capability, plugin.Selection{

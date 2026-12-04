@@ -1807,6 +1807,7 @@ var builtinPluginSelectionPaths = map[string]struct{}{
 	"api.mesh":          {},
 	"api.utxorpc":       {},
 	"api.mcp":           {},
+	"api.ogmios":        {},
 }
 
 func resolvePluginsAlias(node *yaml.Node) *yaml.Node {
@@ -2069,11 +2070,12 @@ type APIPluginsConfig struct {
 	Mesh       hostplugin.Selection `yaml:"mesh"`
 	Utxorpc    hostplugin.Selection `yaml:"utxorpc"`
 	Mcp        hostplugin.Selection `yaml:"mcp"`
+	Ogmios     hostplugin.Selection `yaml:"ogmios"`
 }
 
 // APIConfig holds the shared TLS policy defaults
-// applied to every selected plugins.api.* provider (Blockfrost, Kupo,
-// Mesh, UTxORPC) unless that provider's own plugins.api.<name>.config.tls
+// applied to every selected plugins.api.* provider unless that
+// provider's own plugins.api.<name>.config.tls
 // overrides a field. See ARCHITECTURE.md's "API security" section and
 // internal/apiconfig for the merge/validation rules; composition (node.go)
 // performs the actual per-provider merge, not this package.
@@ -2134,6 +2136,10 @@ func defaultPluginsConfig() PluginsConfig {
 				Config:   map[string]any{"port": 9090},
 			},
 			Mcp: hostplugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": 0},
+			},
+			Ogmios: hostplugin.Selection{
 				Provider: "builtin",
 				Config:   map[string]any{"port": 0},
 			},
@@ -2775,6 +2781,7 @@ func cloneConfig(cfg *Config) *Config {
 	clone.Plugins.API.Mesh = clonePluginSelection(cfg.Plugins.API.Mesh)
 	clone.Plugins.API.Utxorpc = clonePluginSelection(cfg.Plugins.API.Utxorpc)
 	clone.Plugins.API.Mcp = clonePluginSelection(cfg.Plugins.API.Mcp)
+	clone.Plugins.API.Ogmios = clonePluginSelection(cfg.Plugins.API.Ogmios)
 	if cfg.Plugins.Extra != nil {
 		clone.Plugins.Extra = make(
 			map[string]hostplugin.Selection,
@@ -2990,6 +2997,7 @@ func applyConfigEnvironment(cfg *Config, pluginEnviron []string) error {
 		{hostplugin.CapabilityAPIMesh, &cfg.Plugins.API.Mesh},
 		{hostplugin.CapabilityAPIUtxorpc, &cfg.Plugins.API.Utxorpc},
 		{hostplugin.CapabilityAPIMcp, &cfg.Plugins.API.Mcp},
+		{hostplugin.CapabilityAPIOgmios, &cfg.Plugins.API.Ogmios},
 	}
 	for _, item := range pluginSelections {
 		if err := hostplugin.ApplyEnvironment(

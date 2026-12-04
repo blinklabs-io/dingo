@@ -354,6 +354,7 @@ func (n *Node) shutdown() error {
 	if n.pluginHost != nil {
 		for _, capability := range []plugin.Capability{
 			plugin.CapabilityAPIMcp,
+			plugin.CapabilityAPIOgmios,
 			plugin.CapabilityAPIUtxorpc,
 			plugin.CapabilityAPIMesh,
 			plugin.CapabilityAPIKupo,

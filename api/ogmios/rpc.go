@@ -1,0 +1,118 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ogmios
+
+import (
+	"context"
+	"encoding/json"
+	"unicode/utf8"
+)
+
+// A session owns the handlers and any protocol state they close over. A
+// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one.
+type session struct {
+	methods map[string]rpcMethod
+	release func()
+}
+
+type rpcMethod func(context.Context, json.RawMessage) (any, *rpcError)
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
+}
+
+type envelope struct {
+	JSONRPC string    `json:"jsonrpc"`
+	Method  string    `json:"method,omitempty"`
+	Result  any       `json:"result,omitempty"`
+	Error   *rpcError `json:"error,omitempty"`
+}
+
+func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
+	id := json.RawMessage("null")
+	reply := envelope{JSONRPC: "2.0"}
+
+	// Ogmios v7 accepts one object per message. Other JSON values, batch
+	// arrays, and malformed JSON use the same Invalid Request envelope.
+	var fields map[string]json.RawMessage
+	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil ||
+		fields == nil {
+		reply.Error = invalidRequest("must be a well-formed JSON object")
+		return encodeResponse(reply, id)
+	}
+	if value, ok := fields["id"]; ok {
+		id = value
+	}
+
+	method, fault := s.resolve(fields)
+	if fault != nil {
+		reply.Error = fault
+		return encodeResponse(reply, id)
+	}
+	reply.Method = method
+	result, fault := s.methods[method](ctx, fields["params"])
+	if fault != nil {
+		reply.Error = fault
+		return encodeResponse(reply, id)
+	}
+	if result == nil {
+		result = json.RawMessage("null")
+	}
+	reply.Result = result
+	return encodeResponse(reply, id)
+}
+
+func (s session) resolve(
+	fields map[string]json.RawMessage,
+) (string, *rpcError) {
+	var method *string
+	if json.Unmarshal(fields["method"], &method) != nil || method == nil {
+		return "", invalidRequest(
+			"field 'method' must be present and be a string",
+		)
+	}
+	if s.methods[*method] == nil {
+		return "", invalidRequest(
+			"unknown method in 'method' (beware names are case-sensitive)",
+		)
+	}
+	var version string
+	if json.Unmarshal(fields["jsonrpc"], &version) != nil || version != "2.0" {
+		return "", invalidRequest(
+			"invalid value for field 'jsonrpc', expected 2.0",
+		)
+	}
+	return *method, nil
+}
+
+func invalidRequest(message string) *rpcError {
+	return &rpcError{Code: -32600, Message: "Invalid request: " + message + "."}
+}
+
+func encodeResponse(reply envelope, id json.RawMessage) ([]byte, bool) {
+	wire, err := json.Marshal(reply)
+	if err != nil {
+		wire = []byte(
+			`{"jsonrpc":"2.0","error":{"code":-32603,"message":"Internal error"}}`,
+		)
+	}
+	// A valid raw ID can contain escaped text, large numbers, and objects.
+	// Append it after marshaling so the encoder cannot rewrite its bytes.
+	wire = append(wire[:len(wire)-1], `,"id":`...)
+	wire = append(wire, id...)
+	return append(wire, '}'), err == nil && reply.Error == nil
+}

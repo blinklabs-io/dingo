@@ -35,6 +35,11 @@ provides pluggable storage and client interfaces.
   CLI](https://docs.blinklabs.io/guides/dingo/004-using-dingo-with-cardano-cli/).
 - The Kupo-compatible API is disabled by default. To enable it, configure
   `DINGO_PLUGINS_API_KUPO_CONFIG_PORT` and use API storage mode.
+- The Ogmios v7 JSON-RPC transport is disabled by default. Set
+  `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` to enable WebSocket and HTTP
+  JSON-RPC at `/`. The transport is available in both storage modes and
+  uses the shared API TLS configuration. The Cardano mini-protocol methods
+  require their own implementations.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin
