@@ -1228,7 +1228,7 @@ func (a *NodeAdapter) Asset(
 		Fingerprint: lcommon.NewAssetFingerprint(
 			policyIDBytes, assetName,
 		).String(),
-		Quantity:        strconv.FormatUint(quantity, 10),
+		Quantity:        quantity.String(),
 		MintOrBurnCount: mintOrBurnCount,
 	}
 	if len(initialMintTxHash) > 0 {
@@ -1355,7 +1355,7 @@ func (a *NodeAdapter) AssetAddresses(
 	for i := range rows {
 		holders[i] = AssetHolderInfo{
 			Address:  string(rows[i].Address),
-			Quantity: strconv.FormatUint(rows[i].Quantity, 10),
+			Quantity: rows[i].Quantity.String(),
 		}
 	}
 	return holders, total, nil
@@ -2002,18 +2002,9 @@ func addCoin(a, b uint64) (uint64, error) {
 
 // offchainFetchError maps a failed off-chain metadata cache row to
 // Blockfrost's error object, matching the hosted API's codes and
-// message formats. sourceLabel is the capitalized source name used in
-// the message ("Pool", "Drep").
-//
-// Every current caller passes "Pool" because pool metadata is the only
-// off-chain source whose fetch errors are surfaced through a Blockfrost
-// response so far. The parameter is kept rather than hardcoded because
-// models.OffchainMetadataSource* defines seven other sources (drep,
-// drep_registration, drep_update, gov_proposal, gov_vote, constitution,
-// committee_resign) that share this cache and this error classification,
-// and whose messages differ only by this label.
-//
-//nolint:unparam // sourceLabel is "Pool" for every caller today; see above.
+// message formats. sourceLabel names the source in the message ("Pool",
+// "Drep", "Voting Anchor"); the sources share this cache and this error
+// classification, and their messages differ only by this label.
 func offchainFetchError(
 	sourceLabel string,
 	url string,
@@ -2491,11 +2482,10 @@ func (a *NodeAdapter) Account(
 	var lastRegistration []models.AccountRegistrationHistoryRow
 	if err := readTxn.Do(func(txn *database.Txn) error {
 		var err error
-		account, err = db.GetAccountByCredential(
+		account, err = a.accountByCredential(
 			ctx,
 			credentialTag,
 			stakeKey,
-			true,
 			txn,
 		)
 		if err != nil {
@@ -2530,7 +2520,10 @@ func (a *NodeAdapter) Account(
 		return AccountInfo{}, err
 	}
 	if account == nil {
-		return AccountInfo{}, models.ErrAccountNotFound
+		// A stake address seen on chain but never registered: Blockfrost
+		// reports its UTxO stake with no registration, delegation or
+		// rewards.
+		account = &models.Account{}
 	}
 	// Per Blockfrost OpenAPI (>=0.1.85), `active` is the delegation
 	// state (the account is registered and currently delegated to a
@@ -2667,14 +2660,12 @@ func (a *NodeAdapter) AccountAssociatedAddresses(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	total, err := a.db().
@@ -2744,14 +2735,12 @@ func (a *NodeAdapter) AccountDelegationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2870,14 +2859,12 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 		return nil, 0, err
 	}
 
-	if _, err := a.db().
-		GetAccountByCredential(
-			ctx,
-			credentialTag,
-			stakeKey,
-			true,
-			nil,
-		); err != nil {
+	if _, err := a.accountByCredential(
+		ctx,
+		credentialTag,
+		stakeKey,
+		nil,
+	); err != nil {
 		return nil, 0, err
 	}
 	offset := (params.Page - 1) * params.Count
@@ -2981,11 +2968,10 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := db.GetAccountByCredential(
+	if _, err := a.accountByCredential(
 		ctx,
 		credentialTag,
 		stakeKey,
-		true,
 		txn,
 	); err != nil {
 		return nil, 0, err

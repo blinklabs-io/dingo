@@ -15,9 +15,6 @@
 package utxorpc
 
 import (
-	"errors"
-
-	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -224,12 +221,6 @@ func validateUtxoPredicateChildren(n *utxoPredicateNode, depth int) error {
 func outputPatternCandidates(
 	pat *utxorpcCardano.TxOutputPattern,
 ) (utxoCandidates, error) {
-	if asset := pat.GetAsset(); asset != nil && len(asset.GetPolicyId()) == 0 {
-		return utxoCandidates{}, connect.NewError(
-			connect.CodeInvalidArgument,
-			errors.New("asset pattern requires non-empty policy id"),
-		)
-	}
 	addr := pat.GetAddress()
 	if addr == nil {
 		return utxoCandidates{all: true}, nil

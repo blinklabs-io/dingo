@@ -446,7 +446,7 @@ func TestWatchTxRollbackUndo_ExpiredHistoryNamesOldestRetainedSlot(
 				t.Context(),
 				expiredHash(),
 				ocommon.NewPoint(5, bytes.Repeat([]byte{0xcc}, 32)),
-				func(lcommon.Transaction) bool { return true },
+				nil,
 			)
 			requireHistoryExpired(t, err)
 			require.ErrorContains(t, err, "oldest retained slot=777")
