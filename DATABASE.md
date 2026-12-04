@@ -2852,9 +2852,9 @@ disaster-recovery truncate — or, for Ouroboros Genesis chain selection, an
 ordinary rollback deeper than the Praos security parameter, since Genesis has no
 k-bound — can land on a slot whose own row was already pruned by that routine
 retention. For a non-Byron target with an empty lookup, `TruncateAfterSlot` now
-consults `hasBlockNonceCheckpointAtOrBeforeSlot`: if a checkpoint row
-(`is_checkpoint`, retained forever regardless of the 3-epoch window) survives at
-or before the target's slot, the truncate proceeds with a nil nonce instead of
+consults `hasBlockNonceCheckpointAtOrBeforeSlot`: if a valid checkpoint row
+(`is_checkpoint` with a 32-byte nonce, retained forever regardless of the
+3-epoch window) survives at or before the target's slot, the truncate proceeds with a nil nonce instead of
 being rejected, deferring reconstruction to the ledger layer — this package
 deliberately has no era/VRF knowledge to fold a nonce itself.
 The ledger uses `reconstructTruncateGapBlockNonces` to fold the evolving nonce
@@ -2865,10 +2865,15 @@ runs it after the rollback transaction commits and before publishing the
 restored tip and its nonce together. `lifecycle.DeleteBlocksAfter` only removes
 blocks strictly after its target, so the block bodies remain available to the
 fold.
-`hasBlockNonceCheckpointAtOrBeforeSlot` checks that a checkpoint row exists.
-The ledger verifies that the checkpoint belongs to the primary chain. A missing
-canonical checkpoint fails startup or triggers a fatal rollback error before
-the restored tip is published. Every epoch writes a checkpoint, and the Mithril
+`hasBlockNonceCheckpointAtOrBeforeSlot` checks only that a checkpoint row with
+a 32-byte nonce exists; rows with any other nonce length are ignored, here and
+by the ledger. With a chain attached, the ledger takes the newest such
+checkpoint that is on the primary chain, skipping checkpoints of abandoned
+forks. A missing canonical checkpoint fails startup or triggers a fatal
+rollback error before the restored tip is published. Without an attached chain
+(offline tooling) there is no membership check: reconstruction folds from the
+newest valid checkpoint at or before the target, so it is only as safe as the
+database's own checkpoint rows. Every epoch writes a checkpoint, and the Mithril
 repair guarantees one at the trust boundary. Byron-era targets are exempt
 because PBFT blocks have no Praos nonce.
 
