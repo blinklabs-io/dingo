@@ -9494,6 +9494,13 @@ with the same overflow-free engine-side aggregate as
 so no UTxO row is streamed to the caller. It runs on the caller's transaction
 context.
 
+`HasUtxoByCredential` reports whether any retained `utxo` row, live or spent,
+has the given `(credential_tag, staking_key)`. It reads one row through the
+leading columns of `idx_utxo_staking_amount` and resolves no output CBOR. The
+Blockfrost account endpoints use it to recognize a stake address that appears
+in an output but was never registered; matching the tag keeps a key credential
+apart from a script credential with the same hash.
+
 The SQLite aggregate reuses a private scratch integer for each group and uses
 64-bit parsing when a value fits; wider decimal values still use exact
 arbitrary-precision parsing. Step and inverse operations share those rules.

@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -86,4 +88,79 @@ func TestNodeAdapterUnregisteredAccountSeenInOutputs(t *testing.T) {
 	require.ErrorIs(t, err, models.ErrAccountNotFound)
 	_, _, err = adapter.AccountStakeHistory(ctx, unseenAccount, page)
 	require.ErrorIs(t, err, models.ErrAccountNotFound)
+}
+
+// Key and script hashes share one namespace: an output staked to a script
+// does not make the key credential with the same hash known.
+func TestNodeAdapterUnregisteredAccountMatchesCredentialType(t *testing.T) {
+	t.Parallel()
+
+	adapter, raw, db := newDBBackedAdapter(t)
+	ctx := t.Context()
+	page := PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc}
+
+	hash := bytes.Repeat([]byte{0x55}, lcommon.AddressHashSize)
+	scriptStaked, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyScript,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x54}, lcommon.AddressHashSize),
+		hash,
+	)
+	require.NoError(t, err)
+	seedAddressOutput(
+		t, raw, db, scriptStaked, bytes.Repeat([]byte{0xb1}, 32), 10,
+		2_000_000, nil, nil,
+	)
+	scriptAccount, err := stakeAddressFromCredential(
+		lcommon.Credential{
+			CredType:   lcommon.CredentialTypeScriptHash,
+			Credential: lcommon.CredentialHash(hash),
+		},
+		lcommon.AddressNetworkTestnet,
+	)
+	require.NoError(t, err)
+	keyAccount := newRewardHistoryStakeAddress(t, hash)
+
+	_, err = adapter.Account(ctx, scriptAccount)
+	require.NoError(t, err)
+	_, err = adapter.Account(ctx, keyAccount)
+	require.ErrorIs(t, err, models.ErrAccountNotFound)
+	_, _, err = adapter.AccountUTXOs(ctx, keyAccount, page)
+	require.ErrorIs(t, err, models.ErrAccountNotFound)
+}
+
+// Whether a credential is known depends on its output rows alone, so a
+// spent output whose CBOR is no longer available still makes it known.
+func TestNodeAdapterUnregisteredAccountSpentOutputWithoutCbor(t *testing.T) {
+	t.Parallel()
+
+	adapter, raw, _ := newDBBackedAdapter(t)
+	addr, _, stakeKey := testKeyAddress(t, 0x61, 0x62)
+	txHash := bytes.Repeat([]byte{0xc1}, 32)
+	spender := bytes.Repeat([]byte{0xc2}, 32)
+	insertAdapterTransaction(t, raw, &models.Transaction{
+		Hash: txHash, Slot: 10, Valid: true,
+		Outputs: []models.Utxo{{
+			TxId:       txHash,
+			PaymentKey: addr.PaymentKeyHash().Bytes(),
+			StakingKey: stakeKey,
+			AddedSlot:  10,
+			Amount:     types.Uint64(1_000_000),
+		}},
+	})
+	insertAdapterTransaction(t, raw, &models.Transaction{
+		Hash: spender, Slot: 11, Valid: true,
+	})
+	_, err := raw.Exec(
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 11 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+		spender, txHash,
+	)
+	require.NoError(t, err)
+
+	info, err := adapter.Account(
+		t.Context(), newRewardHistoryStakeAddress(t, stakeKey),
+	)
+	require.NoError(t, err)
+	assert.False(t, info.Registered)
+	assert.Equal(t, "0", info.ControlledAmount)
 }

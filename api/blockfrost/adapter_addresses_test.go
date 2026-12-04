@@ -71,6 +71,7 @@ func seedAddressOutput(
 	spentBy []byte,
 ) *models.Transaction {
 	t.Helper()
+	credentialTag, _ := models.StakeCredentialTagFromAddress(addr)
 	tx := &models.Transaction{
 		Hash:  txHash,
 		Slot:  slot,
@@ -81,7 +82,7 @@ func seedAddressOutput(
 			PaymentKey:    addr.PaymentKeyHash().Bytes(),
 			PaymentScript: models.PaymentScriptFromAddress(addr),
 			StakingKey:    stakingKeyOf(addr),
-			CredentialTag: 0,
+			CredentialTag: credentialTag,
 			AddedSlot:     slot,
 			Amount:        types.Uint64(amount),
 			Assets:        assets,

@@ -61,22 +61,14 @@ func (a *NodeAdapter) accountByCredential(
 	if !errors.Is(err, models.ErrAccountNotFound) {
 		return nil, err
 	}
-	if txn == nil {
-		txn = a.db().Transaction(ctx, false)
-		defer txn.Release()
-	}
 	// Spent outputs count too: the stake address stays on chain after the
-	// funds leave it.
-	//nolint:contextcheck // UtxosWithHistory takes its context from txn
-	outputs, err := a.db().UtxosWithHistory(&models.UtxoHistoryQuery{
-		AddressPatterns: []models.UtxoAddressPattern{{DelegationPart: key}},
-		Status:          models.UtxoHistoryStatusAll,
-		Limit:           1,
-	}, txn)
+	// funds leave it. Key and script hashes share one namespace, so the
+	// credential tag is part of the match.
+	seen, err := a.db().HasUtxoByCredential(ctx, tag, key, txn)
 	if err != nil {
 		return nil, fmt.Errorf("find outputs of stake credential: %w", err)
 	}
-	if len(outputs) == 0 {
+	if !seen {
 		return nil, models.ErrAccountNotFound
 	}
 	return nil, nil

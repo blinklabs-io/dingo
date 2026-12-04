@@ -860,6 +860,11 @@ type UtxoStore interface {
 	// amounts controlled by the given stake credential.
 	GetControlledAmountByCredential(uint8, []byte, types.Txn) (uint64, error)
 
+	// HasUtxoByCredential reports whether any retained output, live or
+	// spent, carries the given stake credential tag and hash. It reads only
+	// metadata columns, never output CBOR.
+	HasUtxoByCredential(uint8, []byte, types.Txn) (bool, error)
+
 	// GetLiveUtxoLovelace returns the total lovelace of every live
 	// (unspent) UTxO.
 	GetLiveUtxoLovelace(types.Txn) (uint64, error)

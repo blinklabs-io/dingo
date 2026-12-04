@@ -2595,6 +2595,38 @@ WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
 	)
 }
 
+func (s *Store) HasUtxoByCredential(
+	credentialTag uint8,
+	stakingKey []byte,
+	txn types.Txn,
+) (bool, error) {
+	if len(stakingKey) == 0 {
+		return false, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	var found int
+	err = db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(`
+SELECT 1
+FROM utxo
+WHERE credential_tag = ? AND staking_key = ?
+LIMIT 1`),
+		credentialTag,
+		stakingKey,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find utxo by stake credential: %w", err)
+	}
+	return true, nil
+}
+
 func (s *Store) GetLiveUtxoLovelace(txn types.Txn) (uint64, error) {
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
