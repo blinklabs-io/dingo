@@ -453,9 +453,9 @@ func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
 		},
 		"any of name and policy": {
 			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
-				match(nameOnly("other")), policyPredicate(0x61),
+				match(nameOnly("token")), policyPredicate(0x61),
 			}},
-			want: []string{key(0x21, 1)},
+			want: []string{key(0x20, 1), key(0x21, 1)},
 		},
 		"empty pattern and not policy": {
 			pred: &query.UtxoPredicate{

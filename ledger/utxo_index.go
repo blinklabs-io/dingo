@@ -479,7 +479,7 @@ func outputHoldsAnyAsset(
 		return false
 	}
 	for _, p := range patterns {
-		policies := assets.Policies()
+		var policies []lcommon.Blake2b224
 		if len(p.PolicyID) > 0 {
 			var policy lcommon.Blake2b224
 			if len(p.PolicyID) != len(policy) {
@@ -487,6 +487,8 @@ func outputHoldsAnyAsset(
 			}
 			copy(policy[:], p.PolicyID)
 			policies = []lcommon.Blake2b224{policy}
+		} else {
+			policies = assets.Policies()
 		}
 		for _, policy := range policies {
 			for _, name := range assets.Assets(policy) {
