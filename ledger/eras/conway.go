@@ -1339,6 +1339,10 @@ func evaluateConwayPlutusScript(
 	// limit, and no post-execution comparison is done. EvaluateTxConway uses
 	// that mode and passes the transaction-wide budget left after earlier
 	// redeemers, rather than any redeemer-declared budget.
+	//
+	// On a script execution failure the returned units are those the script
+	// consumed before failing, so the caller can charge them to that shared
+	// budget.
 	evalBudget := budget
 	if restrictive {
 		evalBudget = pp.MaxTxExUnits
@@ -1388,7 +1392,7 @@ func evaluateConwayPlutusScript(
 			evalContext,
 		)
 		if err != nil {
-			return lcommon.ExUnits{}, newPlutusExecutionFailure(
+			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
 				[]byte(s),
@@ -1455,7 +1459,7 @@ func evaluateConwayPlutusScript(
 			evalContext,
 		)
 		if err != nil {
-			return lcommon.ExUnits{}, newPlutusExecutionFailure(
+			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
 				[]byte(s),
@@ -1512,7 +1516,7 @@ func evaluateConwayPlutusScript(
 			evalContext,
 		)
 		if err != nil {
-			return lcommon.ExUnits{}, newPlutusExecutionFailure(
+			return usedBudget, newPlutusExecutionFailure(
 				err,
 				protocolMajorVersion(pp),
 				[]byte(s),
@@ -1753,6 +1757,9 @@ func evaluateTxConway(
 	// Evaluate scripts
 	var retTotalExUnits lcommon.ExUnits
 	retRedeemerExUnits := make(map[lcommon.RedeemerKey]lcommon.ExUnits)
+	// Like cardano-node, a failed redeemer does not stop the others, so the
+	// caller learns every failure and every redeemer that did evaluate.
+	var failures redeemerFailures
 	txInfos := newTxInfoCache(
 		ls,
 		tx,
@@ -1781,9 +1788,12 @@ func evaluateTxConway(
 		// Lookup script from redeemer purpose
 		tmpScript := scriptInputs.scripts[purpose.ScriptHash()]
 		if tmpScript == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"could not find needed script",
+			failures.add(
+				redeemer.Tag,
+				redeemer.Index,
+				errors.New("could not find needed script"),
 			)
+			continue
 		}
 		var datum data.PlutusData
 		if tmp, ok := purpose.(script.ScriptPurposeSpending); ok {
@@ -1807,7 +1817,20 @@ func evaluateTxConway(
 			return 0, lcommon.ExUnits{}, nil, err
 		}
 		if execErr != nil {
-			return 0, lcommon.ExUnits{}, nil, execErr
+			retTotalExUnits, err = failures.addExecuted(
+				retTotalExUnits,
+				usedBudget,
+				redeemer.Tag,
+				redeemer.Index,
+				execErr,
+			)
+			if err != nil {
+				return 0, lcommon.ExUnits{}, nil, fmt.Errorf(
+					"aggregate execution units: %w",
+					err,
+				)
+			}
+			continue
 		}
 		retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
 		if err != nil {
@@ -1820,6 +1843,9 @@ func evaluateTxConway(
 			Tag:   redeemer.Tag,
 			Index: redeemer.Index,
 		}] = usedBudget
+	}
+	if err := failures.result(retRedeemerExUnits); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
 	}
 	fee := evaluationMinFee(
 		evaluatedTxSizeForFee(tx, retRedeemerExUnits),
