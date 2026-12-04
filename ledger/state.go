@@ -1950,6 +1950,9 @@ type LedgerState struct {
 	// after a candidate's opcert counters are checked and before they are
 	// committed, so a test can publish a snapshot mid-check.
 	peerForkOpCertCheckedHook func()
+	// unappliedBlockLimitOverride is a test seam, zero in production. A
+	// positive value replaces queuedChildUnappliedBlockLimit.
+	unappliedBlockLimitOverride int
 	// blockfetchContinuationPending prevents a chainsync handler from starting
 	// a competing batch in the short interval after the blockfetch subscriber
 	// schedules its next request on a worker. The worker must run outside the

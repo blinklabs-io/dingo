@@ -19,12 +19,19 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
+
+// queuedChildUnappliedBlockLimit bounds how far the ledger may trail the
+// chain tip while a queued child's opcert counter is checked. The ledger
+// publishes its tip once per committed batch, so a node keeping pace trails by
+// at most about one batch.
+const queuedChildUnappliedBlockLimit = batchSize
 
 func (ls *LedgerState) validatePeerForkOpCertCounters(
 	ctx context.Context,
@@ -46,9 +53,7 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 		if ls.chain != nil && ls.chain.HoldsQueuedHeaderHash(
 			target.PrevHash().Bytes(),
 		) {
-			// A linear child of a queued header can lack retained peer ancestry.
-			// Its opcert counter is checked when the block is applied.
-			return nil
+			return ls.validateQueuedChildOpCertCounter(ctx, target)
 		}
 		return fmt.Errorf(
 			"%w: candidate opcert ancestry is unavailable for header at slot %d",
@@ -157,6 +162,187 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 		generation,
 		counters,
 	)
+}
+
+// validateQueuedChildOpCertCounter checks a linear child of a queued header
+// that lacks retained peer ancestry. The expected counter is the one recorded
+// for the applied ledger tip, advanced through the chain blocks the ledger has
+// not applied and then through every queued header up to the child's parent,
+// so each step is held to the era's rule as along the candidate chain.
+func (ls *LedgerState) validateQueuedChildOpCertCounter(
+	ctx context.Context,
+	target gledger.BlockHeader,
+) error {
+	opCert, _ := opCertFromHeader(target)
+	if opCert == nil {
+		return fmt.Errorf(
+			"%w: candidate header at slot %d has no decoded opcert",
+			errHeaderVerificationDeferred,
+			target.SlotNumber(),
+		)
+	}
+	_, contextGeneration := ls.currentHeaderVerificationContext()
+	contextChanged := func() bool {
+		_, since := ls.currentHeaderVerificationContext()
+		return since != contextGeneration
+	}
+	chainTip, queued, ok := ls.chain.QueuedHeadersThrough(
+		target.PrevHash().Bytes(),
+	)
+	if !ok {
+		return fmt.Errorf(
+			"%w: candidate opcert ancestry is unavailable for header at slot %d",
+			ErrHeaderAncestryUnavailable,
+			target.SlotNumber(),
+		)
+	}
+	applied := chainTip.Point
+	if snapshot := ls.loadTipSnapshot(); snapshot != nil {
+		applied = snapshot.currentTip.Point
+	}
+	unapplied, err := ls.unappliedChainHeaders(ctx, chainTip.Point, applied)
+	if err != nil {
+		return err
+	}
+	poolKeyHash := lcommon.PoolKeyHash(target.IssuerVkey().Hash())
+	counter, err := ls.peerForkAncestorOpCertCounter(
+		ctx,
+		poolKeyHash,
+		applied.Slot,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"%w: resolve candidate opcert counter for pool %x: %w",
+			errHeaderVerificationDeferred,
+			poolKeyHash.Bytes(),
+			err,
+		)
+	}
+	for _, header := range append(unapplied, queued...) {
+		headerCert, hasOpCert := opCertFromHeader(header)
+		if !hasOpCert ||
+			lcommon.PoolKeyHash(header.IssuerVkey().Hash()) != poolKeyHash {
+			continue
+		}
+		if headerCert == nil {
+			return fmt.Errorf(
+				"%w: ancestor header at slot %d has no decoded opcert",
+				errHeaderVerificationDeferred,
+				header.SlotNumber(),
+			)
+		}
+		// Ancestors passed this check when they were queued or applied, so a
+		// violation here is a changed context rather than a verdict on the
+		// target.
+		if err := validateOpCertCounter(
+			counter.sequence,
+			counter.found,
+			headerCert.IssueNumber,
+			opCertNoGapRuleApplies(header.Era().Id),
+		); err != nil {
+			return fmt.Errorf(
+				"%w: ancestor header at slot %d pool %x: %w",
+				errHeaderVerificationDeferred,
+				header.SlotNumber(),
+				poolKeyHash.Bytes(),
+				err,
+			)
+		}
+		counter = opCertCounterSnapshot{
+			sequence: headerCert.IssueNumber,
+			found:    true,
+		}
+	}
+	verdict := validateOpCertCounter(
+		counter.sequence,
+		counter.found,
+		opCert.IssueNumber,
+		opCertNoGapRuleApplies(target.Era().Id),
+	)
+	// A rejection read outside a stable context is not a verdict on the
+	// header; an acceptance there is rechecked by the caller.
+	if contextChanged() || (verdict != nil && contextGeneration == 0) {
+		return fmt.Errorf(
+			"%w: candidate opcert state changed during header verification",
+			errHeaderVerificationContextChanged,
+		)
+	}
+	if verdict != nil {
+		return fmt.Errorf(
+			"candidate header at slot %d pool %x: %w",
+			target.SlotNumber(),
+			poolKeyHash.Bytes(),
+			verdict,
+		)
+	}
+	return nil
+}
+
+// unappliedChainHeaders returns, oldest first, the headers of chain blocks
+// between applied, the ledger tip, and tip. Their counters are not yet in the
+// ledger's recorded state. The walk must end at applied: a ledger tip that is
+// not an ancestor of tip (a rollback in progress) leaves the recorded
+// counters describing another chain. A ledger trailing by more than
+// queuedChildUnappliedBlockLimit blocks is catching up, and the header waits
+// for it rather than paying a block read and decode per unapplied block.
+func (ls *LedgerState) unappliedChainHeaders(
+	ctx context.Context,
+	tip ocommon.Point,
+	applied ocommon.Point,
+) ([]gledger.BlockHeader, error) {
+	limit := queuedChildUnappliedBlockLimit
+	if ls.unappliedBlockLimitOverride > 0 {
+		limit = ls.unappliedBlockLimitOverride
+	}
+	var reversed []gledger.BlockHeader
+	for hash := tip.Hash; !bytes.Equal(hash, applied.Hash); {
+		if len(reversed) >= limit {
+			return nil, fmt.Errorf(
+				"%w: ledger trails the chain tip by more than %d blocks",
+				errHeaderVerificationDeferred,
+				limit,
+			)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(hash) == 0 {
+			return nil, fmt.Errorf(
+				"%w: ledger tip is not on the chain",
+				errHeaderVerificationDeferred,
+			)
+		}
+		block, err := ls.chain.BlockByHash(ctx, hash)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%w: read unapplied chain block: %w",
+				errHeaderVerificationDeferred,
+				err,
+			)
+		}
+		if block.Slot <= applied.Slot {
+			return nil, fmt.Errorf(
+				"%w: ledger tip is not on the chain",
+				errHeaderVerificationDeferred,
+			)
+		}
+		// The body was checked when the block joined the chain, and only
+		// the header is read here.
+		decoded, err := block.Decode(
+			lcommon.VerifyConfig{SkipBodyHashValidation: true},
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%w: decode unapplied chain block: %w",
+				errHeaderVerificationDeferred,
+				err,
+			)
+		}
+		reversed = append(reversed, decoded.Header())
+		hash = block.PrevHash
+	}
+	slices.Reverse(reversed)
+	return reversed, nil
 }
 
 // peerForkOpCertPrefix returns the cached candidate path that the counter
