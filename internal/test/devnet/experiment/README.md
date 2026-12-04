@@ -130,14 +130,17 @@ coverage are pinned separately per profile. Represented inputs mean only that
 the resolution can faithfully bind the required inputs. The live preparer
 executes homogeneous loopback line and unidirectional-circle profiles when
 every measured host owns exactly one pool. It verifies the checksummed topology
-artifact's ordered node identities and links, assigns each host a distinct
-generated pool credential set and projects each artifact producer as its own
-P2P local-root group. The independent reference verifier remains outside that
-measured graph. Dense hosts retain every resolved pool identity, but fail before
-launch because the native Dingo and cardano-node process interfaces each accept
-only one KES/VRF/operational-certificate set. BFT, proxy, explorer, chain-DB,
-remote-region and torus shapes likewise fail closed rather than being
-reinterpreted as producers and relays.
+artifact's exact identities, roles, regions, pool densities and links after
+normalizing region-grouped nodes by node ID. It assigns each pool host distinct
+generated credentials and projects each artifact producer as its own P2P
+local-root group. The independent reference verifier remains outside that
+measured graph. The pinned registry contains no BFT or proxy profile. Its sole
+multi-pool-host profile, `ci-test-dense10`, remains in scope: topology
+validation retains all ten pool identities on its one host. Dingo supports
+multi-pool forging, but the benchmark preparer currently provisions one
+generated credential set per process, so it rejects that profile before launch.
+Explorer, remote-region and torus artifacts are validated without being claimed
+as locally executable.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
 `profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
 in scope. Idle profile inputs have a represented resolution contract, but their
@@ -148,6 +151,7 @@ and explorer execution remain unsupported and resolution does not claim live
 execution. The nine latency, voting and cgroup profiles have represented
 workload contracts, but the live preparer rejects them before launch until it
 owns the required managed workload processes. The four chainsync profiles bind
+the registry's only ChainDB role through their dedicated lifecycle, along with
 their exact mainnet ChainDB server and explorer chunk/snapshot coordinates and
 slot shutdown target. Each semantic role also pins the same official Mithril
 artifact hash, certificate and verified digest-list root, plus its exact closed

@@ -468,6 +468,21 @@ func ioProfileResourceRecordingFixture(
 	inputs["generator"] = experiment.IOProfileInput{
 		Disposition: "artifact", Path: generatorPath, SHA256: generatorDigest,
 	}
+	topology := experiment.IOProfileTopology{
+		Locations:        []string{"loopback"},
+		Kind:             "uni-circle",
+		Hosts:            1,
+		PoolHosts:        1,
+		SingularHosts:    1,
+		DensePoolDensity: 1,
+		Pools:            1,
+		SingularPools:    1,
+	}
+	inputs["topology"] = writeIOProfileTopologyFixture(
+		t,
+		filepath.Dir(resolvedPath),
+		topology,
+	)
 	profile := experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,
 		Name:               entry.Name,
@@ -481,16 +496,7 @@ func ioProfileResourceRecordingFixture(
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
 			StakeDelegators: 1,
 		},
-		Topology: experiment.IOProfileTopology{
-			Locations:        []string{"loopback"},
-			Kind:             "uni-circle",
-			Hosts:            1,
-			PoolHosts:        1,
-			SingularHosts:    1,
-			DensePoolDensity: 1,
-			Pools:            1,
-			SingularPools:    1,
-		},
+		Topology: topology,
 		Lifecycle: experiment.IOProfileLifecycle{
 			GeneratorEpochs: 1, GeneratorDurationNS: 3_000_000_000,
 		},
@@ -552,7 +558,8 @@ func ioProfileResourceRecordingFixture(
 						DeclaredOffers: profile.Generator.TransactionCount,
 					}
 					plan.Nodes[0].Process.InputFiles = map[string]string{
-						resolvedPath: resolvedDigest,
+						resolvedPath:            resolvedDigest,
+						inputs["topology"].Path: inputs["topology"].SHA256,
 					}
 					if !native {
 						plan.Nodes[0].Process.Arguments = []string{

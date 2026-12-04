@@ -617,8 +617,22 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	require.NoError(t, os.WriteFile(resolvedPath, resolvedRaw, 0o600))
 	resolvedDigest, err := experiment.FileSHA256(resolvedPath)
 	require.NoError(t, err)
+	topologyPath := filepath.Join(filepath.Dir(path), "topology.json")
+	topologyRaw, err := json.Marshal(map[string]any{
+		"coreNodes": []map[string]any{{
+			"name": "node-0", "nodeId": 0, "region": "loopback",
+			"producers": []string{}, "org": "IOHK",
+			"pools": 1, "stakePool": true,
+		}},
+		"relayNodes": []any{},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(topologyPath, topologyRaw, 0o600))
+	topologyDigest, err := experiment.FileSHA256(topologyPath)
+	require.NoError(t, err)
 	plan.Nodes[0].Process.InputFiles = map[string]string{
 		path: digest, resolvedPath: resolvedDigest,
+		topologyPath: topologyDigest,
 	}
 	profileInputs := map[string]experiment.IOProfileInput{}
 	for _, name := range []string{
@@ -636,6 +650,9 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 	}
 	profileInputs["generator"] = experiment.IOProfileInput{
 		Disposition: "artifact", Path: generatorPath, SHA256: generatorDigest,
+	}
+	profileInputs["topology"] = experiment.IOProfileInput{
+		Disposition: "artifact", Path: topologyPath, SHA256: topologyDigest,
 	}
 	plan.IOProfile = &experiment.IOProfileResolution{
 		SourceRevision:     experiment.IOProfileSourceRevision,

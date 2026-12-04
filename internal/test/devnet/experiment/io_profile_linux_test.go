@@ -103,7 +103,7 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	delay := int64(0)
 	shutdownSlot := uint64(60)
 	shutdownTime := int64(60_000_000_000)
-	return IOProfileResolution{
+	profile := IOProfileResolution{
 		SourceRevision:     IOProfileSourceRevision,
 		Name:               "fast-solo",
 		Family:             "profilesEmpty",
@@ -166,7 +166,10 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 				SnapshotRetention:              2,
 			},
 		},
-	}, map[string]string{path: digest}
+	}
+	declared := map[string]string{path: digest}
+	bindIOProfileTopologyFixture(t, &profile, declared)
+	return profile, declared
 }
 
 func ioChainSyncProfileFixture(
@@ -1057,6 +1060,43 @@ func rewriteIOProfileFixture(
 	}
 }
 
+func bindIOProfileTopologyFixture(
+	t *testing.T,
+	profile *IOProfileResolution,
+	declared map[string]string,
+) {
+	t.Helper()
+	input := writeIOTopologyFixture(
+		t,
+		ioTopologyFixture(t, profile.Topology),
+	)
+	profile.Inputs["topology"] = input
+	declared[input.Path] = input.SHA256
+}
+
+func rewriteIOProfileTopologyFixture(
+	t *testing.T,
+	profile *IOProfileResolution,
+	declared map[string]string,
+	mutate func(*ioTopologyTestDocument),
+) {
+	t.Helper()
+	input := profile.Inputs["topology"]
+	raw, err := os.ReadFile(input.Path)
+	require.NoError(t, err)
+	var document ioTopologyTestDocument
+	require.NoError(t, json.Unmarshal(raw, &document))
+	mutate(&document)
+	raw, err = json.Marshal(document)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(input.Path, raw, 0o600))
+	digest, err := FileSHA256(input.Path)
+	require.NoError(t, err)
+	input.SHA256 = digest
+	profile.Inputs["topology"] = input
+	declared[input.Path] = digest
+}
+
 func nonGeneratorIOScenarioFixture(
 	t *testing.T,
 	scenario string,
@@ -1192,6 +1232,7 @@ func idleIOProfileFixture(
 			node["shutdown_on_block_synced"] = nil
 		},
 	)
+	bindIOProfileTopologyFixture(t, &profile, declared)
 	return profile, declared, eligible
 }
 
@@ -1349,6 +1390,7 @@ func cloudIOProfileFixture(
 			node["slot_offset_override"] = nil
 		},
 	)
+	bindIOProfileTopologyFixture(t, &profile, declared)
 	return profile, declared, eligible
 }
 
@@ -1487,6 +1529,62 @@ func TestIOProfileResolutionValidatesCloudDeploymentContract(t *testing.T) {
 				eligible,
 				declared,
 			))
+		})
+	}
+}
+
+func TestIOProfileResolutionRejectsSemanticTopologyMutationWithFreshDigest(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		mutate    func(*ioTopologyTestDocument)
+		wantError string
+	}{
+		{
+			name: "role",
+			mutate: func(document *ioTopologyTestDocument) {
+				document.CoreNodes[0].StakePool = false
+			},
+			wantError: "unexpected pool marker",
+		},
+		{
+			name: "region",
+			mutate: func(document *ioTopologyTestDocument) {
+				document.CoreNodes[0].Region = "us-west-2"
+			},
+			wantError: "unexpected node identity",
+		},
+		{
+			name: "core edge",
+			mutate: func(document *ioTopologyTestDocument) {
+				document.CoreNodes[0].Producers[0] = "node-99"
+			},
+			wantError: "declared network shape",
+		},
+		{
+			name: "explorer edge",
+			mutate: func(document *ioTopologyTestDocument) {
+				document.RelayNodes[0].Producers[0] = "node-99"
+			},
+			wantError: "declared network shape",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			profile, declared, eligible := cloudIOProfileFixture(t, false)
+			rewriteIOProfileTopologyFixture(
+				t,
+				&profile,
+				declared,
+				test.mutate,
+			)
+			require.ErrorContains(t, profile.Validate(
+				profile.MeasurementNS,
+				eligible,
+				declared,
+			), test.wantError)
 		})
 	}
 }
@@ -2173,8 +2271,10 @@ func TestIOProfileResolutionPinsResolvedScenario(t *testing.T) {
 			require.NoError(t, err)
 			declared[path] = digest
 			for name, input := range profile.Inputs {
-				input.SHA256 = digest
-				profile.Inputs[name] = input
+				if input.Path == path {
+					input.SHA256 = digest
+					profile.Inputs[name] = input
+				}
 			}
 			require.ErrorContains(t, profile.Validate(
 				profile.MeasurementNS,
@@ -2629,8 +2729,10 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 	require.NoError(t, err)
 	declared[path] = digest
 	for name, input := range profile.Inputs {
-		input.SHA256 = digest
-		profile.Inputs[name] = input
+		if input.Path == path {
+			input.SHA256 = digest
+			profile.Inputs[name] = input
+		}
 	}
 	profile.Name = "plutuscall-loop"
 	profile.Family = "profilesPlutuscall"
@@ -2660,6 +2762,20 @@ func TestIOProfileResolutionPinsResolvedPlutusWorkload(t *testing.T) {
 		[]string{"node-0"},
 		declared,
 	), "Plutus workload differs")
+
+	rewriteIOProfileTopologyFixture(
+		t,
+		&profile,
+		declared,
+		func(document *ioTopologyTestDocument) {
+			document.CoreNodes[0].Name = "other"
+		},
+	)
+	require.ErrorContains(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"node-0"},
+		declared,
+	), "unexpected node identity")
 }
 
 func TestIOProfilePlutusBindsCalibratedBudget(t *testing.T) {

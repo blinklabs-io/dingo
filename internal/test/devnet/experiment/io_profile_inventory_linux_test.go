@@ -243,7 +243,6 @@ func TestIOProfileInventoryRequiresEveryReasonedApplicabilityDecision(
 		requiredProfileApplicability,
 		inventory.Profiles["value-nomadperf"],
 	)
-
 	delete(inventory.Profiles, "tracer-only")
 	require.ErrorContains(
 		t,
@@ -323,6 +322,11 @@ func TestIOProfileResolutionUsesApplicabilityAndInputContracts(t *testing.T) {
 			family: "profilesMiniature", population: IOProfilePopulationDefined,
 			disposition: IOProfileApplicabilityNotApplicable, resolution: IOProfileResolutionNotApplicable,
 			reason: "LSMT UTxO storage does not apply",
+		},
+		{
+			name: "multi-pool host", profile: "ci-test-dense10",
+			family: "profilesDense", population: IOProfilePopulationDefined,
+			disposition: IOProfileApplicabilityInScope, resolution: IOProfileResolutionInputsRepresented,
 		},
 		{
 			name: "cloud deployment", profile: "value-nomadperf",

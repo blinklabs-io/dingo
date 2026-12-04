@@ -119,7 +119,9 @@ func liveIOProfileReferenceNode() experiment.IOProfileReferenceNode {
 	}
 }
 
-func TestLiveIOProfileRejectsTraceForwardingWithoutManagedProcess(t *testing.T) {
+func TestLiveIOProfileRejectsTraceForwardingWithoutManagedProcess(
+	t *testing.T,
+) {
 	t.Parallel()
 	profile := &experiment.IOProfileResolution{
 		ReferenceNode: liveIOProfileReferenceNode(),
@@ -252,18 +254,32 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 		Pools:            3,
 		SingularPools:    3,
 	}
-	artifact := liveIOProfileTopology{CoreNodes: []liveIOProfileTopologyNode{
-		liveIOProfileArtifactNode(0, []string{"node-1"}),
-		liveIOProfileArtifactNode(1, []string{"node-2"}),
-		liveIOProfileArtifactNode(2, []string{"node-0"}),
-	}}
+	artifact := liveIOProfileTopologyFixture{
+		CoreNodes: []liveIOProfileTopologyFixtureNode{
+			liveIOProfileArtifactNode(0, []string{"node-1"}),
+			liveIOProfileArtifactNode(1, []string{"node-2"}),
+			liveIOProfileArtifactNode(2, []string{"node-0"}),
+		},
+	}
 	profile := liveIOProfileFixture(t, topology, artifact)
 	profileNodes, err := loadLiveIOProfileTopology(profile)
 	require.NoError(t, err)
 	require.Equal(t, []liveIOProfileNode{
-		{Name: "node-0", Producers: []string{"node-1"}, Pools: []string{"pool1"}},
-		{Name: "node-1", Producers: []string{"node-2"}, Pools: []string{"pool2"}},
-		{Name: "node-2", Producers: []string{"node-0"}, Pools: []string{"pool3"}},
+		{
+			Name:      "node-0",
+			Producers: []string{"node-1"},
+			Pools:     []string{"pool1"},
+		},
+		{
+			Name:      "node-1",
+			Producers: []string{"node-2"},
+			Pools:     []string{"pool2"},
+		},
+		{
+			Name:      "node-2",
+			Producers: []string{"node-0"},
+			Pools:     []string{"pool3"},
+		},
 	}, profileNodes, "profile hosts must retain distinct pool credentials")
 
 	for _, implementation := range []string{"dingo", "reference"} {
@@ -295,11 +311,15 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 		PoolHosts: 1, DenseHosts: 1, DensePoolDensity: 10,
 		Pools: 10, DensePools: 10,
 	}
-	denseProfile := liveIOProfileFixture(t, denseTopology, liveIOProfileTopology{
-		CoreNodes: []liveIOProfileTopologyNode{
-			liveIOProfileArtifactNode(0, []string{}, 10),
+	denseProfile := liveIOProfileFixture(
+		t,
+		denseTopology,
+		liveIOProfileTopologyFixture{
+			CoreNodes: []liveIOProfileTopologyFixtureNode{
+				liveIOProfileArtifactNode(0, []string{}),
+			},
 		},
-	})
+	)
 	denseNodes, err := loadLiveIOProfileTopology(denseProfile)
 	require.NoError(t, err)
 	require.Equal(t, []string{
@@ -317,15 +337,25 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 	require.ErrorContains(t, err, "requires 10 pool credential sets")
 
 	badGraph := artifact
-	badGraph.CoreNodes = append([]liveIOProfileTopologyNode(nil), artifact.CoreNodes...)
+	badGraph.CoreNodes = append(
+		[]liveIOProfileTopologyFixtureNode(nil),
+		artifact.CoreNodes...,
+	)
 	badGraph.CoreNodes[0].Producers = []string{"node-2"}
-	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(t, topology, badGraph))
+	_, err = loadLiveIOProfileTopology(
+		liveIOProfileFixture(t, topology, badGraph),
+	)
 	require.ErrorContains(t, err, "declared network shape")
 	badPools := artifact
-	badPools.CoreNodes = append([]liveIOProfileTopologyNode(nil), artifact.CoreNodes...)
+	badPools.CoreNodes = append(
+		[]liveIOProfileTopologyFixtureNode(nil),
+		artifact.CoreNodes...,
+	)
 	badPoolCount := 99
 	badPools.CoreNodes[0].Pools = &badPoolCount
-	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(t, topology, badPools))
+	_, err = loadLiveIOProfileTopology(
+		liveIOProfileFixture(t, topology, badPools),
+	)
 	require.ErrorContains(t, err, "unexpected pool marker")
 
 	hugePoolCount := uint64(1) << 63
@@ -337,9 +367,11 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(
 		t,
 		hugeTopology,
-		liveIOProfileTopology{CoreNodes: []liveIOProfileTopologyNode{
-			liveIOProfileArtifactNode(0, []string{}),
-		}},
+		liveIOProfileTopologyFixture{
+			CoreNodes: []liveIOProfileTopologyFixtureNode{
+				liveIOProfileArtifactNode(0, []string{}),
+			},
+		},
 	))
 	require.ErrorContains(t, err, "pool population exceeds native limits")
 
@@ -350,16 +382,38 @@ func TestLiveIOProfileRequiresExactExecutableTopology(t *testing.T) {
 	lineTopology.SingularHosts = 2
 	lineTopology.Pools = 2
 	lineTopology.SingularPools = 2
-	lineArtifact := liveIOProfileTopology{CoreNodes: []liveIOProfileTopologyNode{
-		liveIOProfileArtifactNode(0, []string{}),
-		liveIOProfileArtifactNode(1, []string{}),
-	}}
+	lineArtifact := liveIOProfileTopologyFixture{
+		CoreNodes: []liveIOProfileTopologyFixtureNode{
+			liveIOProfileArtifactNode(0, []string{}),
+			liveIOProfileArtifactNode(1, []string{}),
+		},
+	}
 	lineNodes, err := loadLiveIOProfileTopology(
 		liveIOProfileFixture(t, lineTopology, lineArtifact),
 	)
 	require.NoError(t, err)
 	require.Empty(t, lineNodes[0].Producers)
 	require.Empty(t, lineNodes[1].Producers)
+
+	remoteTopology := experiment.IOProfileTopology{
+		Locations: []string{"us-east-1"}, Kind: "uni-circle", Hosts: 1,
+		PoolHosts: 1, SingularHosts: 1, DensePoolDensity: 1,
+		Pools: 1, SingularPools: 1,
+	}
+	_, err = loadLiveIOProfileTopology(liveIOProfileFixture(
+		t,
+		remoteTopology,
+		liveIOProfileTopologyFixture{
+			CoreNodes: []liveIOProfileTopologyFixtureNode{
+				liveIOProfileArtifactNodeAt(0, "us-east-1", []string{}),
+			},
+		},
+	))
+	require.ErrorContains(
+		t,
+		err,
+		"cannot reproduce the resolved IO profile placement",
+	)
 
 	profile.Inputs["topology"] = experiment.IOProfileInput{
 		Disposition: "artifact", Path: profile.Inputs["topology"].Path,
@@ -373,23 +427,50 @@ func liveIOProfileArtifactNode(
 	id int,
 	producers []string,
 	pools ...int,
-) liveIOProfileTopologyNode {
+) liveIOProfileTopologyFixtureNode {
+	return liveIOProfileArtifactNodeAt(id, "loopback", producers, pools...)
+}
+
+func liveIOProfileArtifactNodeAt(
+	id int,
+	region string,
+	producers []string,
+	pools ...int,
+) liveIOProfileTopologyFixtureNode {
 	pool, stakePool := 1, true
 	if len(pools) != 0 {
 		pool = pools[0]
 	}
-	return liveIOProfileTopologyNode{
-		Name: "node-" + strconv.Itoa(id), NodeID: id, Region: "loopback",
+	return liveIOProfileTopologyFixtureNode{
+		Name: "node-" + strconv.Itoa(id), NodeID: id, Region: region,
 		Producers: producers, Org: "IOHK", Pools: &pool, StakePool: &stakePool,
 	}
+}
+
+type liveIOProfileTopologyFixture struct {
+	CoreNodes  []liveIOProfileTopologyFixtureNode `json:"coreNodes"`
+	RelayNodes []liveIOProfileTopologyFixtureNode `json:"relayNodes"`
+}
+
+type liveIOProfileTopologyFixtureNode struct {
+	Name      string   `json:"name"`
+	NodeID    int      `json:"nodeId"`
+	Region    string   `json:"region"`
+	Producers []string `json:"producers"`
+	Org       string   `json:"org"`
+	Pools     *int     `json:"pools"`
+	StakePool *bool    `json:"stakePool"`
 }
 
 func liveIOProfileFixture(
 	t *testing.T,
 	topology experiment.IOProfileTopology,
-	artifact liveIOProfileTopology,
+	artifact liveIOProfileTopologyFixture,
 ) *experiment.IOProfileResolution {
 	t.Helper()
+	if artifact.RelayNodes == nil {
+		artifact.RelayNodes = []liveIOProfileTopologyFixtureNode{}
+	}
 	data, err := json.Marshal(artifact)
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "topology.json")

@@ -19,7 +19,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -223,21 +222,6 @@ func (n liveBenchmarkNodes) peerPorts(name string) []int {
 	return ports
 }
 
-type liveIOProfileTopology struct {
-	CoreNodes  []liveIOProfileTopologyNode `json:"coreNodes"`
-	RelayNodes []liveIOProfileTopologyNode `json:"relayNodes"`
-}
-
-type liveIOProfileTopologyNode struct {
-	Name      string   `json:"name"`
-	NodeID    int      `json:"nodeId"`
-	Region    string   `json:"region"`
-	Producers []string `json:"producers"`
-	Org       string   `json:"org"`
-	Pools     *int     `json:"pools"`
-	StakePool *bool    `json:"stakePool"`
-}
-
 type liveIOProfileNode struct {
 	Name      string
 	Producers []string
@@ -250,41 +234,23 @@ func loadLiveIOProfileTopology(
 	if profile == nil {
 		return nil, nil
 	}
-	if err := profile.Topology.Validate(); err != nil {
+	input, ok := profile.Inputs["topology"]
+	if !ok {
+		return nil, errors.New(
+			"IO profile lacks a checksummed topology artifact",
+		)
+	}
+	artifact, err := experiment.LoadIOProfileTopologyArtifact(
+		profile.Topology,
+		input,
+	)
+	if err != nil {
 		return nil, err
 	}
-	input, ok := profile.Inputs["topology"]
-	if !ok || input.Disposition != "artifact" ||
-		!filepath.IsAbs(input.Path) || input.SHA256 == "" {
-		return nil, errors.New("IO profile lacks a checksummed topology artifact")
-	}
-	data, err := os.ReadFile(input.Path)
-	if err != nil {
-		return nil, fmt.Errorf("reading IO topology artifact: %w", err)
-	}
-	digest := sha256.Sum256(data)
-	if hex.EncodeToString(digest[:]) != input.SHA256 {
-		return nil, errors.New("IO topology artifact digest mismatch")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	var artifact liveIOProfileTopology
-	if err = decoder.Decode(&artifact); err != nil {
-		return nil, fmt.Errorf("decoding IO topology artifact: %w", err)
-	}
-	var trailing any
-	if err = decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, errors.New("IO topology artifact has trailing data")
-	}
-	return validateLiveIOProfileArtifact(profile.Topology, artifact)
-}
-
-func validateLiveIOProfileArtifact(
-	topology experiment.IOProfileTopology,
-	artifact liveIOProfileTopology,
-) ([]liveIOProfileNode, error) {
-	if topology.WithProxy || topology.WithExplorer || topology.WithChainDBServer ||
-		len(artifact.RelayNodes) != 0 {
+	topology := profile.Topology
+	if topology.WithProxy || topology.WithExplorer ||
+		topology.WithChainDBServer ||
+		artifact.Explorer != nil {
 		return nil, errors.New(
 			"live preparer cannot reproduce IO proxy, explorer, or chain-DB hosts",
 		)
@@ -295,43 +261,25 @@ func validateLiveIOProfileArtifact(
 			"live preparer cannot reproduce the resolved IO profile placement",
 		)
 	}
-	if topology.Hosts > math.MaxInt || uint64(len(artifact.CoreNodes)) != topology.Hosts {
-		return nil, errors.New("IO topology artifact has a different core population")
-	}
 	if topology.Pools > math.MaxInt {
-		return nil, errors.New("IO topology pool population exceeds native limits")
+		return nil, errors.New(
+			"IO topology pool population exceeds native limits",
+		)
 	}
 	result := make([]liveIOProfileNode, len(artifact.CoreNodes))
 	nextPool := uint64(1)
 	for i, node := range artifact.CoreNodes {
-		name := "node-" + strconv.Itoa(i)
-		if node.Name != name || node.NodeID != i || node.Region != "loopback" ||
-			node.Org != "IOHK" {
-			return nil, errors.New("IO topology artifact has an unexpected core identity")
+		if node.Role != experiment.IOProfileTopologyRolePool {
+			return nil, errors.New(
+				"live preparer cannot reproduce IO BFT hosts",
+			)
 		}
-		poolHost := uint64(i) >= topology.BFTHosts
-		poolCount := uint64(0)
-		if poolHost {
-			poolIndex := uint64(i) - topology.BFTHosts
-			poolCount = 1
-			if poolIndex >= topology.SingularHosts {
-				poolCount = topology.DensePoolDensity
-			}
+		if node.PoolCount > math.MaxInt {
+			return nil, errors.New(
+				"IO topology host pool population exceeds native limits",
+			)
 		}
-		if poolCount > math.MaxInt {
-			return nil, errors.New("IO topology host pool population exceeds native limits")
-		}
-		if node.StakePool == nil || *node.StakePool != poolHost ||
-			(poolHost && (node.Pools == nil || *node.Pools <= 0 ||
-				strconv.Itoa(*node.Pools) != strconv.FormatUint(poolCount, 10))) ||
-			(!poolHost && node.Pools != nil) {
-			return nil, errors.New("IO topology artifact has an unexpected pool marker")
-		}
-		wantProducers := liveIOProfileProducers(topology.Kind, i, len(artifact.CoreNodes))
-		if !slices.Equal(node.Producers, wantProducers) {
-			return nil, errors.New("IO topology artifact differs from its declared network shape")
-		}
-		pools := make([]string, poolCount)
+		pools := make([]string, node.PoolCount)
 		for j := range pools {
 			pools[j] = "pool" + strconv.FormatUint(nextPool, 10)
 			nextPool++
@@ -341,31 +289,11 @@ func validateLiveIOProfileArtifact(
 		}
 	}
 	if nextPool-1 != topology.Pools {
-		return nil, errors.New("IO topology projection has a different pool population")
+		return nil, errors.New(
+			"IO topology projection has a different pool population",
+		)
 	}
 	return result, nil
-}
-
-func liveIOProfileProducers(kind string, index, count int) []string {
-	if count <= 1 {
-		return []string{}
-	}
-	if kind == "uni-circle" {
-		return []string{"node-" + strconv.Itoa((index+1)%count)}
-	}
-	if count == 2 {
-		return []string{}
-	}
-	if index == 0 {
-		return []string{"node-1"}
-	}
-	if index == count-1 {
-		return []string{"node-" + strconv.Itoa(count-2)}
-	}
-	return []string{
-		"node-" + strconv.Itoa(index+1),
-		"node-" + strconv.Itoa(index-1),
-	}
 }
 
 func resolveLiveIOProfileNodes(
@@ -380,7 +308,9 @@ func resolveLiveIOProfileNodes(
 		)
 	}
 	if len(profileNodes) == 0 || producer.Pools <= 0 {
-		return nil, errors.New("IO profile lacks an executable producer population")
+		return nil, errors.New(
+			"IO profile lacks an executable producer population",
+		)
 	}
 	if cluster.Implementation == "dingo" &&
 		(producer.DingoPool == "" || producer.ReferencePool != "") ||
@@ -412,7 +342,7 @@ func resolveLiveIOProfileNodes(
 		profileIndex[profileNode.Name] = i
 		if len(profileNode.Pools) != 1 {
 			return nil, fmt.Errorf(
-				"IO profile node %s requires %d pool credential sets; native node launchers accept exactly one",
+				"IO profile node %s requires %d pool credential sets; the benchmark preparer provisions exactly one",
 				profileNode.Name,
 				len(profileNode.Pools),
 			)
@@ -432,7 +362,9 @@ func resolveLiveIOProfileNodes(
 		for j, peer := range profileNode.Producers {
 			peerIndex, ok := profileIndex[peer]
 			if !ok {
-				return nil, errors.New("IO topology artifact names an unknown producer")
+				return nil, errors.New(
+					"IO topology artifact names an unknown producer",
+				)
 			}
 			peers[j] = 5101 + peerIndex
 		}
@@ -678,7 +610,9 @@ func prepareLiveDevnet(
 			)
 		}
 		if p.IOProfile.Topology.Pools > math.MaxInt {
-			return trial, errors.New("IO profile pool population exceeds native limits")
+			return trial, errors.New(
+				"IO profile pool population exceeds native limits",
+			)
 		}
 		producer.Pools = int(p.IOProfile.Topology.Pools)
 	}
@@ -1076,11 +1010,16 @@ func prepareLiveDevnet(
 			Target:   target.Name,
 			Endpoint: "127.0.0.1:" + strconv.Itoa(target.Port),
 			Destinations: func() []experiment.GeneratorDestination {
-				result := make([]experiment.GeneratorDestination, len(destinations))
+				result := make(
+					[]experiment.GeneratorDestination,
+					len(destinations),
+				)
 				for i, destination := range destinations {
 					result[i] = experiment.GeneratorDestination{
-						Target:      destination.Name,
-						Endpoint:    "127.0.0.1:" + strconv.Itoa(destination.Port),
+						Target: destination.Name,
+						Endpoint: "127.0.0.1:" + strconv.Itoa(
+							destination.Port,
+						),
 						ProfileName: destination.ProfileName,
 					}
 				}
@@ -1633,15 +1572,17 @@ func liveValueGenerator(
 	if workload.AddTxSize > 0 {
 		padding = workload.AddTxSize
 	}
-	return map[string]any{"Take": []any{workload.TransactionCount, map[string]any{
-		"Cycle": map[string]any{"NtoM": []any{
-			workload.BenchmarkWallet,
-			map[string]any{
-				"PayToAddr": []string{"faucet", workload.DestinationWallet},
-			},
-			workload.InputsPerTx, workload.OutputsPerTx, padding, nil,
+	return map[string]any{
+		"Take": []any{workload.TransactionCount, map[string]any{
+			"Cycle": map[string]any{"NtoM": []any{
+				workload.BenchmarkWallet,
+				map[string]any{
+					"PayToAddr": []string{"faucet", workload.DestinationWallet},
+				},
+				workload.InputsPerTx, workload.OutputsPerTx, padding, nil,
+			}},
 		}},
-	}}}
+	}
 }
 
 func generateReferenceDevnet(
@@ -2014,9 +1955,12 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 	generator := profile.Generator
 	if generator.TransactionCount == 0 || generator.TransactionCount > math.MaxInt ||
 		generator.InputsPerTx == 0 || generator.InputsPerTx > math.MaxInt ||
-		generator.OutputsPerTx == 0 || generator.OutputsPerTx > math.MaxInt ||
-		generator.FeeLovelace == 0 || generator.MinimumUTxOLovelace == 0 ||
-		generator.AddTxSize > math.MaxInt || generator.TTL == 0 {
+		generator.OutputsPerTx == 0 ||
+		generator.OutputsPerTx > math.MaxInt ||
+		generator.FeeLovelace == 0 ||
+		generator.MinimumUTxOLovelace == 0 ||
+		generator.AddTxSize > math.MaxInt ||
+		generator.TTL == 0 {
 		return p, errors.New(
 			"IO profile generator workload cannot be executed by the live value generator",
 		)
@@ -2046,7 +1990,8 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 			)
 		}
 	}
-	if p.TransactionCount != 0 && p.TransactionCount != generator.TransactionCount {
+	if p.TransactionCount != 0 &&
+		p.TransactionCount != generator.TransactionCount {
 		return p, errors.New(
 			"live generator transaction count differs from the IO profile",
 		)
@@ -2137,7 +2082,8 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 				OffsetSlots:   snapshotPolicy.OffsetSlots,
 				Keep:          snapshotPolicy.Retention,
 			}
-			if p.ReferenceSnapshots != nil && *p.ReferenceSnapshots != resolved {
+			if p.ReferenceSnapshots != nil &&
+				*p.ReferenceSnapshots != resolved {
 				return p, errors.New(
 					"live reference snapshot policy differs from the IO profile",
 				)

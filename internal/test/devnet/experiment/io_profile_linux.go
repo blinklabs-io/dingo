@@ -1331,6 +1331,14 @@ func (p IOProfileResolution) validate(
 	); err != nil {
 		return err
 	}
+	if p.Scenario != "chainsync" {
+		if _, err := LoadIOProfileTopologyArtifact(
+			p.Topology,
+			p.Inputs["topology"],
+		); err != nil {
+			return fmt.Errorf("validating IO topology artifact: %w", err)
+		}
+	}
 	if uint64(len(eligibleNodes)) != p.Topology.measuredNodes() {
 		return errors.New(
 			"measured node count differs from the resolved IO profile topology",

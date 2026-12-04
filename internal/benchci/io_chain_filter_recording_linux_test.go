@@ -255,6 +255,16 @@ func ioRecordingProfile(
 	inputs["protocol-parameters"] = genesisInput
 	inputs["filters"] = filterInput
 	inputs["generator"] = generatorInput
+	topology := experiment.IOProfileTopology{
+		Locations: []string{"loopback"}, Kind: "uni-circle",
+		Hosts: 2, PoolHosts: 2, SingularHosts: 2,
+		DensePoolDensity: 1, Pools: 2, SingularPools: 2,
+	}
+	inputs["topology"] = writeIOProfileTopologyFixture(
+		t,
+		directory,
+		topology,
+	)
 	startup := int64(0)
 	settings := experiment.IOProfileNodeSettings{
 		TransactionSubmissionStartupNS: &startup,
@@ -273,11 +283,7 @@ func ioRecordingProfile(
 			ActiveSlotsCoefficient: "1/40", SecurityParameter: 3,
 			StakeDelegators: 1,
 		},
-		Topology: experiment.IOProfileTopology{
-			Locations: []string{"loopback"}, Kind: "uni-circle",
-			Hosts: 2, PoolHosts: 2, SingularHosts: 2,
-			DensePoolDensity: 1, Pools: 2, SingularPools: 2,
-		},
+		Topology: topology,
 		Lifecycle: experiment.IOProfileLifecycle{
 			GeneratorEpochs: 1, GeneratorDurationNS: 3_000_000_000,
 		},
