@@ -1266,3 +1266,91 @@ func TestBlockfetchSecondTeardownLeavesUnboundPrefetchHoldingConnection(
 			"request has drained",
 	)
 }
+
+// TestBlockfetchSecondTeardownRecordsBoundAbandonedRequest covers a teardown
+// with no active request that finds an abandoned request whose ID is bound:
+// the prefetch landed after its batch ended and is latched. The teardown frees
+// the connection, so the next batch starts while the request is still
+// outstanding with the peer; its late BatchDone must drain the latch rather
+// than release the next batch's own entry, which has no ID yet.
+func TestBlockfetchSecondTeardownRecordsBoundAbandonedRequest(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	testChain, _ := buildDeepCatchupChain(t, BlockfetchBatchSize+50)
+	connId := testChainsyncConnId(6311, 3001)
+	key := connIdKey(connId)
+
+	var ls *LedgerState
+	var requestCount atomic.Uint64
+	var trackedBefore, trackedAfter int
+	var handleErr error
+	ls = &LedgerState{
+		chain: testChain,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			BlockfetchRequestRangeFunc: func(
+				gotConnId ouroboros.ConnectionId,
+				_ ocommon.Point,
+				_ ocommon.Point,
+			) (uint64, error) {
+				count := requestCount.Add(1)
+				switch count {
+				case 2:
+					// The active batch ends while the prefetch dispatch is
+					// outside the mutex.
+					ls.chainsyncBlockfetchMutex.Lock()
+					ls.blockfetchRequestRangeCleanup()
+					ls.chainsyncBlockfetchMutex.Unlock()
+				case 3:
+					// The next batch's dispatch is outside the mutex and its
+					// request has no ID yet when the abandoned requests'
+					// terminal events arrive.
+					ls.chainsyncBlockfetchMutex.Lock()
+					trackedBefore = len(ls.blockfetchRequestsInFlight[key])
+					for _, requestId := range []uint64{1, 2} {
+						if err := ls.handleEventBlockfetchBatchDone(
+							BlockfetchEvent{
+								ConnectionId: gotConnId,
+								BatchDone:    true,
+								RequestId:    requestId,
+							},
+							nil,
+						); err != nil && handleErr == nil {
+							handleErr = err
+						}
+					}
+					trackedAfter = len(ls.blockfetchRequestsInFlight[key])
+					ls.chainsyncBlockfetchMutex.Unlock()
+				}
+				return count, nil
+			},
+		},
+	}
+	ls.publishSnapshotsLocked()
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	err := ls.startQueuedBlockfetchLocked(connId, nil)
+	require.NoError(t, err)
+	// A resync tears down again with no active request.
+	ls.blockfetchRequestRangeCleanup()
+	err = ls.startQueuedBlockfetchLocked(connId, nil)
+	ls.chainsyncBlockfetchMutex.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, handleErr)
+	require.GreaterOrEqual(t, requestCount.Load(), uint64(3))
+	require.Equal(t, 1, trackedBefore)
+	assert.Equal(
+		t,
+		trackedBefore,
+		trackedAfter,
+		"an abandoned request's BatchDone must not release the next "+
+			"batch's entry",
+	)
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	ls.blockfetchRequestRangeCleanup()
+	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
+	ls.chainsyncBlockfetchMutex.Unlock()
+}

@@ -11226,7 +11226,8 @@ func (ls *LedgerState) completeBlockfetchRequestForEventLocked(
 // nothing, so its late events would be taken for whatever batch next runs on
 // the connection. It stays tracked, holding the connection, until its
 // dispatch binds it and finds its batch gone, or its terminal event releases
-// it. The caller owns chainsyncBlockfetchMutex.
+// it. A bound entry is released and remembered by ID as latched. The caller
+// owns chainsyncBlockfetchMutex.
 func (ls *LedgerState) releaseBlockfetchRequestLocked(
 	connId ouroboros.ConnectionId,
 	done chan struct{},
@@ -11237,6 +11238,19 @@ func (ls *LedgerState) releaseBlockfetchRequestLocked(
 		if len(entries) > 0 {
 			_, dispatching := ls.blockfetchPrefetchDispatching[entries[0]]
 			if dispatching {
+				return
+			}
+			// A request with a bound ID and no owner is an abandoned one the
+			// discard latch counts. Its late terminal event must find it
+			// released and latched; an unrecorded removal lets that event
+			// release the entry of whichever dispatch has no ID yet.
+			if id, bound := ls.blockfetchRequestIds[entries[0]]; bound {
+				ls.removeBlockfetchRequestAtLocked(connIdKey(connId), 0)
+				ls.noteReleasedBlockfetchRequestLocked(
+					connIdKey(connId),
+					id,
+					true,
+				)
 				return
 			}
 		}
