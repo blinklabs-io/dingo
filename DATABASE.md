@@ -566,7 +566,12 @@ aggregation and return a non-nil `*big.Int` from
 `SumTransactionOutputsInSlotRange`; repeated transfers can exceed both signed
 and unsigned 64-bit totals without exceeding the supply in any one output. The
 Blockfrost response preserves the total as a decimal string. Totals count a
-Leios closure transaction at its `leios_transaction_context` slot. Output
+Leios closure transaction at its `leios_transaction_context` slot. The slot
+range of epoch 0 also holds the genesis transactions, which
+`SetGenesisTransaction` records at slot 0 in the synthetic block keyed by the
+Byron genesis hash; db-sync keeps that block outside every epoch, so the
+Blockfrost adapter subtracts that block's `GetBlockTransactionTotals` count
+and output from epoch 0's. Output
 aggregation selects normal transactions by their slot index and closure
 transactions by their execution-slot index in disjoint branches before reading
 outputs by transaction ID; it does not scan retained transaction history for a
@@ -9074,7 +9079,8 @@ or input associations. It includes spent outputs and uses an invalid
 transaction's collateral return instead of its regular outputs when present.
 The recorded body fee retains the existing block API meaning. Decimal totals
 are accumulated in Go so neither SQL integer aggregation nor `uint64` limits
-can truncate them. Empty blocks return zeroes, and the caller's context and
+can truncate them. `TxCount` is the number of the block's applied
+transactions. Empty blocks return zeroes, and the caller's context and
 read transaction govern the query. Providers without the optional capability
 use the existing hydrated transaction read. No schema or retention changes.
 
