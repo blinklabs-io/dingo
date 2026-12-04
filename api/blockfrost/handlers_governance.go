@@ -274,7 +274,7 @@ func (b *Blockfrost) serveProposalMetadata(
 		return
 	}
 	if info.Error != nil && !reportFetchError {
-		b.handleNotFound(w, r)
+		b.writeProposalNotFound(w, r, "metadata")
 		return
 	}
 	resp := GovernanceProposalMetadataResponse{
