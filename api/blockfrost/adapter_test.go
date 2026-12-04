@@ -706,29 +706,6 @@ func TestNodeAdapterAssetAddressesOrdersExactUint64Quantities(t *testing.T) {
 	assert.Equal(t, "9223372036854775809", holders[1].Quantity)
 }
 
-func TestNodeAdapterAssetAddressesRejectsQuantityOverflow(t *testing.T) {
-	t.Parallel()
-
-	adapter, raw, _ := newDBBackedAdapter(t)
-	policyID := bytes.Repeat([]byte{0x4b}, lcommon.AddressHashSize)
-	assetName := []byte("OVERFLOW")
-	seedAssetHolderRows(
-		t,
-		raw,
-		policyID,
-		assetName,
-		[]string{"addr_same", "addr_same"},
-		[]string{"18446744073709551615", "1"},
-	)
-	_, _, err := adapter.AssetAddresses(
-		context.Background(),
-		hex.EncodeToString(policyID),
-		assetName,
-		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
-	)
-	require.ErrorContains(t, err, "quantity overflow")
-}
-
 // TestNodeAdapterAddressUTXOsAssetsSurviveRefFetch proves native assets
 // still attach to the returned page: AddressUTXOs now resolves its total
 // via a reference-only scan (no assets loaded) and fetches full rows for

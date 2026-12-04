@@ -252,17 +252,25 @@ func (s drepPowerOps) readAccountPowers(
 ) (map[string]accountPower, map[string]poolSplit, error) {
 	out := make(map[string]accountPower, len(refs))
 	splits := make(map[string]poolSplit)
+	epochs, err := s.readUnfoldedCreditEpochs(ctx, db)
+	if err != nil {
+		return nil, nil, err
+	}
 	for _, part := range chunkByTag(refs, s.credentialChunk()) {
-		if err := s.readAccountPowerChunk(ctx, db, part, out, splits); err != nil {
+		if err := s.readAccountPowerChunk(
+			ctx, db, part, epochs, out, splits,
+		); err != nil {
 			return nil, nil, err
 		}
 	}
 	return out, splits, nil
 }
 
-// credentialChunk is the most credentials one read names.
+// credentialChunk is the most credentials one read names. The pending-credit
+// read binds the credential tag and up to maxUnfoldedCreditEpochs epochs
+// beside them.
 func (s drepPowerOps) credentialChunk() int {
-	return max(1, min(500, s.dialect.ParameterLimit()-2))
+	return max(1, min(500, s.dialect.ParameterLimit()-2-maxUnfoldedCreditEpochs))
 }
 
 // readAccountPowerChunk adds the contributions of refs, which share one
@@ -271,6 +279,7 @@ func (s drepPowerOps) readAccountPowerChunk(
 	ctx context.Context,
 	db queryer,
 	refs []models.StakeCredentialRef,
+	epochs unfoldedCreditEpochs,
 	out map[string]accountPower,
 	splits map[string]poolSplit,
 ) error {
@@ -361,7 +370,7 @@ WHERE `+predicate), args...,
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	return s.readPendingByEpoch(ctx, db, refs, out)
+	return s.readPendingByEpoch(ctx, db, refs, epochs, out)
 }
 
 func hasSplit(m map[string]poolSplit, k string) bool {
