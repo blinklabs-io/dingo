@@ -78,9 +78,10 @@ func ExactUtxoAddressPattern(addr ledger.Address) (UtxoAddressPattern, error) {
 	return UtxoAddressPattern{ExactAddress: addrBytes}, nil
 }
 
-// UtxoAssetPattern names a native asset an output may hold: every asset under
-// PolicyID, or only the one named Name when Name is non-nil. PolicyID is
-// required.
+// UtxoAssetPattern names the native assets an output may hold. An empty
+// PolicyID matches every policy and a nil Name every name, so a pattern with
+// neither matches any native asset; a non-nil empty Name matches only the
+// empty asset name.
 type UtxoAssetPattern struct {
 	PolicyID []byte
 	Name     []byte
@@ -496,9 +497,8 @@ type UtxoAddressPage struct {
 // the policy (same semantics as GetUtxosByAssets).
 //
 // AnyAsset: when non-empty, a UTxO matches only if it also holds an asset
-// matching at least one of the patterns, each of which needs a PolicyID. It is
-// ANDed with FilterByAsset and, like it, read from the asset holdings rather
-// than decoded from each output.
+// matching at least one of the patterns. It is ANDed with FilterByAsset and,
+// like it, read from the asset holdings rather than decoded from each output.
 //
 // CreatedFrom / CreatedTo: inclusive bounds on the producing transaction
 // position (slot, block index), the same position the ordering uses. Nil

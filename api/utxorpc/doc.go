@@ -66,12 +66,15 @@
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
 // are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
-// lone match becomes the query's address and asset fields, except that an
-// asset pattern without a policy id has no index to use and is evaluated on
-// each output the address fields select. In any AssetPattern an empty policy
-// id matches every policy and an empty asset name every name, so an empty
-// pattern matches any native asset; it never matches an output or transaction
-// that holds, moves or mints no native asset. A predicate with
+// lone match becomes the query's address and asset fields. In any
+// AssetPattern an empty policy id matches every policy and an empty asset
+// name every name, so an empty pattern matches any native asset; it never
+// matches an output or transaction that holds, moves or mints no native
+// asset. On a node with an IndexerDB such a pattern still bounds the read: a
+// name alone reads the holdings of the assets with that name under any
+// policy, and an empty pattern the holdings of every native asset, never
+// every live output. A core node's live UTxO set has no asset index and checks
+// each output it reads. A predicate with
 // not, all_of or any_of reads the outputs of the addresses it can match, held
 // to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
@@ -80,7 +83,7 @@
 // every branch that can match is bounded by address, and by asset only when
 // every such branch is bounded by asset, so an any_of mixing an address-only
 // branch with an asset-only branch reads every live output. A not bounds
-// nothing, and an asset pattern bounds only when it names a policy.
+// nothing; an asset pattern bounds by asset whether or not it names a policy.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,

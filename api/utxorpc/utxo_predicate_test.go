@@ -319,18 +319,21 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 }
 
 // An asset pattern without a policy id matches its name under any policy, and
-// an empty one any output holding a native asset. A lone match with one has
-// no index to use, so the search scans the outputs of its address, or every
-// live output, and pages across the rejected ones.
+// an empty one any output holding a native asset. Alone, as a lone match or
+// in a composite predicate, it still bounds the read by asset rather than
+// asking for every live output, and the search pages across the rejected
+// ones.
 func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
 	t.Parallel()
+	counting := &fullScanCountingDB{}
 	core := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
 		numBlocks:       20,
 		maxHistoryItems: 3,
 		tune: func(cfg *UtxorpcConfig) {
 			ledger, ok := cfg.LedgerState.(QueryLedger)
 			require.True(t, ok)
-			cfg.QueryDatabase = NewLedgerQueryDatabase(ledger)
+			counting.QueryDatabase = NewLedgerQueryDatabase(ledger)
+			cfg.QueryDatabase = counting
 		},
 	})
 	cli := queryconnect.NewQueryServiceClient(
@@ -401,8 +404,9 @@ func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		pred *query.UtxoPredicate
-		want []string
+		pred     *query.UtxoPredicate
+		want     []string
+		fullScan bool
 	}{
 		"exact address and name": {
 			pred: match(&utxorpcCardano.TxOutputPattern{
@@ -441,9 +445,42 @@ func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
 			}},
 			want: []string{key(0x20, 1)},
 		},
+		"all of name alone": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				match(nameOnly("token")),
+			}},
+			want: []string{key(0x20, 1), key(0x21, 1)},
+		},
+		"any of name and policy": {
+			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
+				match(nameOnly("other")), policyPredicate(0x61),
+			}},
+			want: []string{key(0x21, 1)},
+		},
+		"empty pattern and not policy": {
+			pred: &query.UtxoPredicate{
+				Match: match(&utxorpcCardano.TxOutputPattern{
+					Asset: &utxorpcCardano.AssetPattern{},
+				}).GetMatch(),
+				Not: []*query.UtxoPredicate{policyPredicate(0x60)},
+			},
+			want: []string{key(0x21, 1)},
+		},
+		"not name scans every output": {
+			pred: &query.UtxoPredicate{Not: []*query.UtxoPredicate{
+				match(nameOnly("token")),
+			}},
+			want:     []string{key(0x20, 0), key(0x21, 0)},
+			fullScan: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			counting.fullScans.Store(0)
 			require.Equal(t, tc.want, search(tc.pred))
+			require.Equal(
+				t, tc.fullScan, counting.fullScans.Load() > 0,
+				"full scan of the live set",
+			)
 		})
 	}
 }
