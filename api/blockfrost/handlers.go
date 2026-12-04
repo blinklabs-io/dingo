@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
@@ -997,16 +998,7 @@ func (b *Blockfrost) handleAddressUTXOs(
 	address := r.PathValue("address")
 	utxos, total, err := b.node.AddressUTXOs(r.Context(), address, params)
 	if err != nil {
-		b.logger.Error(
-			"failed to get address utxos",
-			"address", address,
-			"error", err,
-		)
-		writeNodeQueryError(
-			w,
-			err,
-			"failed to retrieve address UTxOs",
-		)
+		b.writeAddressQueryError(w, err, address, "address UTxOs")
 		return
 	}
 
@@ -1159,16 +1151,30 @@ func (b *Blockfrost) handleMetadataTransactionsCBOR(
 		return
 	}
 
-	SetPaginationHeaders(w, total, params)
 	resp := make([]MetadataTransactionCBORResponse, 0, len(rows))
 	for _, row := range rows {
-		metadata := row.Metadata
+		metadata, err := labelledMetadataCbor(label, row.Metadata)
+		if err != nil {
+			b.logger.Error(
+				"failed to encode CBOR metadata",
+				"label", label,
+				"error", err,
+			)
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"Internal Server Error",
+				"failed to retrieve transaction metadata",
+			)
+			return
+		}
 		resp = append(resp, MetadataTransactionCBORResponse{
 			TxHash:       row.TxHash,
-			CborMetadata: &metadata,
+			CborMetadata: byteaHex(metadata),
 			Metadata:     metadata,
 		})
 	}
+	SetPaginationHeaders(w, total, params)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1510,10 +1516,39 @@ func (b *Blockfrost) handleTransactionMetadataCBOR(
 
 	resp := make([]TransactionMetadataCBORResponse, 0, len(rows))
 	for _, row := range rows {
-		metadata := row.CBORMetadata
+		label, err := strconv.ParseUint(row.Label, 10, 64)
+		if err != nil {
+			b.logger.Error(
+				"failed to parse transaction metadata label",
+				"label", row.Label,
+				"error", err,
+			)
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"Internal Server Error",
+				"failed to retrieve transaction metadata CBOR",
+			)
+			return
+		}
+		metadata, err := labelledMetadataCbor(label, row.CBORMetadata)
+		if err != nil {
+			b.logger.Error(
+				"failed to encode transaction metadata CBOR",
+				"hash", r.PathValue("hash"),
+				"error", err,
+			)
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"Internal Server Error",
+				"failed to retrieve transaction metadata CBOR",
+			)
+			return
+		}
 		resp = append(resp, TransactionMetadataCBORResponse{
 			Label:        row.Label,
-			CborMetadata: &metadata,
+			CborMetadata: byteaHex(metadata),
 			Metadata:     metadata,
 		})
 	}
@@ -2224,6 +2259,7 @@ func protocolParamsResponse(
 		MinPoolCost:           info.MinPoolCost,
 		CoinsPerUtxoSize:      info.CoinsPerUtxoSize,
 		CoinsPerUtxoWord:      info.CoinsPerUtxoSize,
+		CostModels:            info.CostModels,
 		PriceMem:              info.PriceMem,
 		PriceStep:             info.PriceStep,
 		MaxTxExMem:            info.MaxTxExMem,
@@ -2402,4 +2438,28 @@ func (b *Blockfrost) writeAccountError(
 			internalMessage,
 		)
 	}
+}
+
+// labelledMetadataCbor is the hex CBOR db-sync stores for one metadata
+// label, which Blockfrost serves: a single-entry map from the label to its
+// value, not the value alone.
+func labelledMetadataCbor(label uint64, valueHex string) (string, error) {
+	value, err := hex.DecodeString(valueHex)
+	if err != nil {
+		return "", fmt.Errorf("metadata label %d value: %w", label, err)
+	}
+	encoded, err := cbor.Encode(
+		map[uint64]cbor.RawMessage{label: cbor.RawMessage(value)},
+	)
+	if err != nil {
+		return "", fmt.Errorf("encode metadata label %d: %w", label, err)
+	}
+	return hex.EncodeToString(encoded), nil
+}
+
+// byteaHex renders hex as PostgreSQL's bytea text output, "\\x" and the hex
+// digits, which the deprecated cbor_metadata field carries.
+func byteaHex(hexDigits string) *string {
+	ret := `\x` + hexDigits
+	return &ret
 }

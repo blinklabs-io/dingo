@@ -276,3 +276,49 @@ WHERE epoch = 2 AND folded`,
 	require.Positive(t, maintenanceStatements,
 		"a claim must read the credits it moves between DRep totals")
 }
+
+// Statistics taken when reward_account_output was small put a few rows behind
+// each epoch. With them SQLite searched the epoch index for every credited
+// round to keep the listed ids, which visits every credit of every round; a
+// claim by id must read its rows by primary key whatever the statistics say.
+func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
+	t.Parallel()
+	store := newManagementTestStore(t)
+	conn, err := store.writeDB.Conn(t.Context())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+	for _, statement := range []string{
+		"ANALYZE",
+		"DELETE FROM sqlite_stat1 WHERE tbl = 'reward_account_output'",
+		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
+ ('reward_account_output', 'idx_reward_account_output_epoch_pool_cred_type', '3426181 3 1 1 1 1'),
+ ('reward_account_output', 'idx_reward_account_output_credential_epoch', '3426181 12 12 3 1 1'),
+ ('reward_account_output', 'idx_reward_account_output_pending_round', '3426181 12 12 12 3'),
+ ('reward_account_output', 'idx_reward_account_output_captured_slot', '3426181 3')`,
+		"ANALYZE sqlite_schema",
+	} {
+		_, err := conn.ExecContext(t.Context(), statement)
+		require.NoError(t, err, statement)
+	}
+	ids := make([]any, 4_000)
+	for i := range ids {
+		ids[i] = int64(i + 1)
+	}
+	query := store.claimUnfoldedRewardCreditsSQL(
+		store.claimByIDFrom(), "rao.id IN ("+bindPlaceholders(len(ids))+")",
+	)
+	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, ids...)
+	require.NoError(t, err)
+	var plan []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(t, rows.Scan(&id, &parent, &notUsed, &detail))
+		plan = append(plan, detail)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	joined := strings.Join(plan, "; ")
+	require.Contains(t, joined, "SEARCH rao USING INTEGER PRIMARY KEY", joined)
+	require.NotContains(t, joined, "epoch_pool_cred_type", joined)
+}

@@ -386,29 +386,28 @@ func (s *Store) claimUnfoldedRewardCredits(
 	var ret []*models.RewardAccountOutput
 	err := s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
 		var err error
-		ret, err = s.claimUnfoldedRewardCreditsIn(db, ctx, where, args...)
+		ret, err = s.claimUnfoldedRewardCreditsIn(
+			db, ctx, "reward_account_output rao", where, args...,
+		)
 		return err
 	})
 	return ret, err
 }
 
+// claimUnfoldedRewardCreditsIn claims the unfolded credits of the credited
+// rounds that the where condition selects. from is the source the query reads
+// them from, reward_account_output under the alias rao.
 func (s *Store) claimUnfoldedRewardCreditsIn(
 	db queryer,
 	ctx context.Context,
+	from string,
 	where string,
 	args ...any,
 ) ([]*models.RewardAccountOutput, error) {
-	query := `
-SELECT ` + rewardAccountOutputColumns + `
-FROM reward_account_output rao
-WHERE ` + where + `
-  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded
-  AND rao.epoch IN (SELECT snapshot_epoch FROM reward_credit_round)
-ORDER BY rao.id`
-	if s.dialect.Name() != "sqlite" {
-		query += " FOR UPDATE"
-	}
-	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	rows, err := db.QueryContext(
+		ctx, s.dialect.Rebind(s.claimUnfoldedRewardCreditsSQL(from, where)),
+		args...,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("claim unfolded reward credits: %w", err)
 	}
@@ -503,7 +502,7 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 		for start := 0; start < len(ids); start += chunk {
 			end := min(start+chunk, len(ids))
 			claimed, err := s.claimUnfoldedRewardCreditsIn(
-				db, ctx,
+				db, ctx, s.claimByIDFrom(),
 				"rao.id IN ("+bindPlaceholders(end-start)+")",
 				ids[start:end]...,
 			)
@@ -515,6 +514,36 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 		return nil
 	})
 	return ret, err
+}
+
+// claimUnfoldedRewardCreditsSQL selects the unfolded credits of the credited
+// rounds that the where condition selects, read from from, which names
+// reward_account_output under the alias rao.
+func (s *Store) claimUnfoldedRewardCreditsSQL(from, where string) string {
+	query := `
+SELECT ` + rewardAccountOutputColumns + `
+FROM ` + from + `
+WHERE ` + where + `
+  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded
+  AND rao.epoch IN (SELECT snapshot_epoch FROM reward_credit_round)
+ORDER BY rao.id`
+	if s.dialect.Name() != "sqlite" {
+		query += " FOR UPDATE"
+	}
+	return query
+}
+
+// claimByIDFrom is the source of a claim that names its credits by id. The
+// rows are read by primary key: SQLite otherwise weighs the round-epoch
+// subquery against idx_reward_account_output_epoch_pool_cred_type on
+// statistics taken when the table was small, which put a few rows behind each
+// epoch, and can search every credit of every credited round to keep the
+// listed ids. NOT INDEXED leaves SQLite only the primary key.
+func (s *Store) claimByIDFrom() string {
+	if s.dialect.Name() == "sqlite" {
+		return "reward_account_output rao NOT INDEXED"
+	}
+	return "reward_account_output rao"
 }
 
 const unfoldedRewardOutputIDsSQL = `

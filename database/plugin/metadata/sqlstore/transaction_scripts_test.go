@@ -91,14 +91,11 @@ func TestStoreTransactionWitnessesIncludesPlutusV4(t *testing.T) {
 
 	const slot = uint64(43)
 	rows := &rowBatch{}
-	require.NoError(t, store.storeTransactionWitnesses(
-		t.Context(),
-		store.writeDB,
+	require.NoError(t, queueTransactionWitnessRows(
 		rows,
 		transactionID,
 		tx,
 		slot,
-		false,
 		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
@@ -182,14 +179,11 @@ func TestStoreTransactionWitnessesIncludesDijkstraSubTransactions(
 
 	const slot = uint64(45)
 	rows := &rowBatch{}
-	require.NoError(t, store.storeTransactionWitnesses(
-		t.Context(),
-		store.writeDB,
+	require.NoError(t, queueTransactionWitnessRows(
 		rows,
 		transactionID,
 		tx,
 		slot,
-		false,
 		testLocate(store),
 	))
 	require.NoError(t, rows.flush(t.Context(), store.writeDB, nil, 999))
