@@ -74,6 +74,9 @@ func TestFetchEndorserBlockRequiredWaitsForBusyConnection(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	point := ocommon.NewPoint(300, []byte{3, 0})
 	cacheCompleteLeiosEndorserBlock(o, point)
+	// Read the clock before the hold begins, so the measured wait cannot be
+	// shorter than the hold.
+	start := time.Now()
 	released := holdLeiosFetchGuard(t, o, peers[0].Id(), leiosWaitTestHold)
 
 	ctx, cancel := context.WithTimeout(
@@ -81,7 +84,6 @@ func TestFetchEndorserBlockRequiredWaitsForBusyConnection(t *testing.T) {
 		30*time.Second,
 	)
 	defer cancel()
-	start := time.Now()
 	err := o.fetchEndorserBlockWithCandidates(
 		ctx,
 		point.Slot,
