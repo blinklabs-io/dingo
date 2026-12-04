@@ -164,6 +164,17 @@ type AssetQueryNode interface {
 		assetName []byte,
 		params TransactionRangeParams,
 	) ([]AssetUTXOInfo, int, error)
+
+	// AssetSwapUTXOs returns the paginated current UTxOs holding the asset
+	// whose inline datum carries a swap price, ordered by that price in the
+	// pagination order, optionally restricted to an inclusive from/to
+	// block-range position of the producing transaction.
+	AssetSwapUTXOs(
+		ctx context.Context,
+		policyID string,
+		assetName []byte,
+		params TransactionRangeParams,
+	) ([]AssetUTXOInfo, int, error)
 }
 
 // ScriptQueryNode is the script and datum surface of BlockfrostNode.

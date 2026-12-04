@@ -287,6 +287,10 @@ func (b *Blockfrost) buildMux() *routeMux {
 		b.handleAssetSection,
 	)
 	mux.HandleFunc(
+		"GET /api/v0/swaps/{asset}",
+		b.handleSwaps,
+	)
+	mux.HandleFunc(
 		"GET /api/v0/scripts",
 		b.handleScripts,
 	)

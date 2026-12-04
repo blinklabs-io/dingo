@@ -9755,7 +9755,12 @@ matching several appears once; the inclusive `from`/`to` range filters on the
 transaction's `(slot, block_index)`. The `/assets/{asset}/utxos` listing reuses
 `GetUtxosByAddressWithOrdering` with `MatchAllAddresses` and the asset filter,
 cutting the page in SQL; a block range sets `CreatedFrom`/`CreatedTo`, so the
-ranged count and page are cut in SQL as well.
+ranged count and page are cut in SQL as well. `/swaps/{asset}` serves the same
+listing; with `order_by=price` it reads every matching UTxO through the same
+query without a limit, keeps those whose inline datum is a constructor with a
+ninth field of `Constr [Int numerator, Int denominator]` (nonzero
+denominator), and sorts and pages them in Go, since the price exists only in
+output CBOR.
 
 The script endpoints read the API script indexes. `ListScriptHashes` lists
 `script` by `id` and `CountScripts` counts its rows. `GetScriptRedeemers` reads

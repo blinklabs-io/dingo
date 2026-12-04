@@ -28,6 +28,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +43,13 @@ import (
 const pinnedBlockfrostOpenAPIVersion = "0.1.93"
 
 var openAPIPathParameter = regexp.MustCompile(`\{[^}]+\}`)
+
+// unpublishedOperations are served by hosted Blockfrost and exercised by its
+// conformance fixtures but are absent from every published OpenAPI release;
+// the upstream source keeps their path entries commented out.
+var unpublishedOperations = []string{
+	"GET /api/v0/swaps/{asset}",
+}
 
 type openAPIDocument struct {
 	Info struct {
@@ -240,7 +248,8 @@ func TestPinnedOpenAPICoversEveryOperation(t *testing.T) {
 
 	for _, pattern := range patterns {
 		method, path, _ := strings.Cut(pattern, " ")
-		if !strings.HasPrefix(path, "/api/v0") {
+		if !strings.HasPrefix(path, "/api/v0") ||
+			slices.Contains(unpublishedOperations, pattern) {
 			continue
 		}
 		single := operationMux(t, []string{pattern})

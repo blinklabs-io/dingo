@@ -18,13 +18,17 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/plutigo/data"
 )
 
 func decodePolicyID(policyID string) (lcommon.Blake2b224, error) {
@@ -326,42 +330,21 @@ func (a *NodeAdapter) AssetUTXOs(
 	assetName []byte,
 	params TransactionRangeParams,
 ) ([]AssetUTXOInfo, int, error) {
-	policy, err := decodePolicyID(policyID)
+	query, policy, satisfiable, err := a.assetUTXOQuery(
+		ctx, policyID, assetName, params,
+	)
 	if err != nil {
 		return nil, 0, err
-	}
-	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
-	)
-	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"resolve asset UTxOs from range: %w",
-			err,
-		)
-	}
-	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
-	)
-	if err != nil {
-		return nil, 0, fmt.Errorf("resolve asset UTxOs to range: %w", err)
 	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	query := models.UtxoWithOrderingQuery{
-		MatchAllAddresses: true,
-		FilterByAsset:     true,
-		AssetPolicyID:     policy[:],
-		AssetName:         nonNilAssetName(assetName),
-		CreatedFrom:       from,
-		CreatedTo:         to,
-	}
 	var (
 		page  []models.UtxoWithOrdering
 		total int
 	)
-	if fromSatisfiable && toSatisfiable {
+	if satisfiable {
 		total, err = db.CountUtxosByAddressWithOrdering(ctx, &query, txn)
 		if err != nil {
 			return nil, 0, fmt.Errorf("count asset UTxOs: %w", err)
@@ -379,17 +362,8 @@ func (a *NodeAdapter) AssetUTXOs(
 		}
 	}
 	if total == 0 {
-		known, err := a.assetKnown(policy, assetName, txn.Metadata())
-		if err != nil {
+		if err := a.requireAssetKnown(policy, assetName, txn); err != nil {
 			return nil, 0, err
-		}
-		if !known {
-			return nil, 0, fmt.Errorf(
-				"asset %s%x: %w",
-				policyID,
-				assetName,
-				ErrAssetNotFound,
-			)
 		}
 	}
 	// The response rows resolve block hashes and output CBOR through reads of
@@ -401,6 +375,180 @@ func (a *NodeAdapter) AssetUTXOs(
 		return nil, 0, err
 	}
 	return infos, total, nil
+}
+
+// AssetSwapUTXOs returns the current UTxOs holding an asset whose inline
+// datum carries a swap price, ordered by that price. Ties keep producing order
+// in both directions. The price is a property of the datum, not of any
+// indexed column, so every UTxO of the asset in the block range is decoded
+// before the page is cut.
+func (a *NodeAdapter) AssetSwapUTXOs(
+	ctx context.Context,
+	policyID string,
+	assetName []byte,
+	params TransactionRangeParams,
+) ([]AssetUTXOInfo, int, error) {
+	query, policy, satisfiable, err := a.assetUTXOQuery(
+		ctx, policyID, assetName, params,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	db := a.db()
+	txn := db.Transaction(ctx, false)
+	defer txn.Release()
+
+	var candidates []models.UtxoWithOrdering
+	if satisfiable {
+		// No limit: the store returns every match with its output CBOR.
+		candidates, err = db.UtxosByAddressWithOrdering(ctx, &query, txn)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get asset UTxOs: %w", err)
+		}
+	}
+	if len(candidates) == 0 {
+		if err := a.requireAssetKnown(policy, assetName, txn); err != nil {
+			return nil, 0, err
+		}
+	}
+	txn.Release()
+
+	type pricedUtxo struct {
+		utxo  models.UtxoWithOrdering
+		price *big.Rat
+	}
+	priced := make([]pricedUtxo, 0, len(candidates))
+	for _, utxo := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		if price, ok := swapPrice(utxo.Cbor); ok {
+			priced = append(priced, pricedUtxo{utxo: utxo, price: price})
+		}
+	}
+	descending := params.Pagination.Order == PaginationOrderDesc
+	slices.SortStableFunc(priced, func(x, y pricedUtxo) int {
+		if descending {
+			return y.price.Cmp(x.price)
+		}
+		return x.price.Cmp(y.price)
+	})
+	total := len(priced)
+	var page []models.UtxoWithOrdering
+	if offset, ok := paginationOffset(params.Pagination); ok && offset < total {
+		end := min(offset+params.Pagination.Count, total)
+		page = make([]models.UtxoWithOrdering, 0, end-offset)
+		for _, p := range priced[offset:end] {
+			page = append(page, p.utxo)
+		}
+	}
+	infos, err := a.assetUTXOInfos(ctx, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	return infos, total, nil
+}
+
+// assetUTXOQuery builds the current-UTxO query for an asset bounded by the
+// producing transaction's block range. satisfiable is false when a bound lies
+// beyond the chain, so nothing can match.
+func (a *NodeAdapter) assetUTXOQuery(
+	ctx context.Context,
+	policyID string,
+	assetName []byte,
+	params TransactionRangeParams,
+) (models.UtxoWithOrderingQuery, lcommon.Blake2b224, bool, error) {
+	policy, err := decodePolicyID(policyID)
+	if err != nil {
+		return models.UtxoWithOrderingQuery{}, policy, false, err
+	}
+	from, fromSatisfiable, err := a.resolveBlockRangeBound(
+		ctx, params.From, true,
+	)
+	if err != nil {
+		return models.UtxoWithOrderingQuery{}, policy, false, fmt.Errorf(
+			"resolve asset UTxOs from range: %w",
+			err,
+		)
+	}
+	to, toSatisfiable, err := a.resolveBlockRangeBound(
+		ctx, params.To, false,
+	)
+	if err != nil {
+		return models.UtxoWithOrderingQuery{}, policy, false, fmt.Errorf(
+			"resolve asset UTxOs to range: %w",
+			err,
+		)
+	}
+	return models.UtxoWithOrderingQuery{
+		MatchAllAddresses: true,
+		FilterByAsset:     true,
+		AssetPolicyID:     policy[:],
+		AssetName:         nonNilAssetName(assetName),
+		CreatedFrom:       from,
+		CreatedTo:         to,
+	}, policy, fromSatisfiable && toSatisfiable, nil
+}
+
+// requireAssetKnown returns ErrAssetNotFound when the index has no record of
+// the asset, which separates an unknown asset from one with no current UTxOs.
+func (a *NodeAdapter) requireAssetKnown(
+	policy lcommon.Blake2b224,
+	assetName []byte,
+	txn *database.Txn,
+) error {
+	known, err := a.assetKnown(policy, assetName, txn.Metadata())
+	if err != nil {
+		return err
+	}
+	if !known {
+		return fmt.Errorf("asset %x%x: %w", policy[:], assetName, ErrAssetNotFound)
+	}
+	return nil
+}
+
+// swapPrice reads the price Blockfrost sorts swap UTxOs by: the ninth field of
+// an inline-datum constructor, itself a constructor whose first two fields
+// are the integer numerator and denominator. That is the cardano-swaps
+// one-way swap price and the two-way asset1 price. Outputs whose datum lacks
+// that shape, including datum-hash-only outputs, are not swaps.
+func swapPrice(outputCbor []byte) (*big.Rat, bool) {
+	if len(outputCbor) == 0 {
+		return nil, false
+	}
+	output, err := gledger.NewTransactionOutputFromCbor(outputCbor)
+	if err != nil {
+		return nil, false
+	}
+	datum := output.Datum()
+	if datum == nil {
+		return nil, false
+	}
+	constr, ok := datum.Data.(*data.Constr)
+	if !ok {
+		return nil, false
+	}
+	fields := constr.Fields()
+	if len(fields) < 9 {
+		return nil, false
+	}
+	priceConstr, ok := fields[8].(*data.Constr)
+	if !ok {
+		return nil, false
+	}
+	priceFields := priceConstr.Fields()
+	if len(priceFields) < 2 {
+		return nil, false
+	}
+	num, ok := priceFields[0].(*data.Integer)
+	if !ok || num.Inner == nil {
+		return nil, false
+	}
+	den, ok := priceFields[1].(*data.Integer)
+	if !ok || den.Inner == nil || den.Inner.Sign() == 0 {
+		return nil, false
+	}
+	return new(big.Rat).SetFrac(num.Inner, den.Inner), true
 }
 
 func nonNilAssetName(name []byte) []byte {
