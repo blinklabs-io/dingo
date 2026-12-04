@@ -149,7 +149,15 @@ func utxoPredicateCandidates(
 	n *utxoPredicateNode,
 	depth int,
 ) (utxoCandidates, error) {
-	if n == nil || depth >= maxTxPredicateDepth || n.matchNonCardano {
+	if n == nil || depth >= maxTxPredicateDepth {
+		return utxoCandidates{}, nil
+	}
+	if n.matchNonCardano {
+		// The node never matches, but a malformed pattern beneath it is
+		// still rejected.
+		if err := validateUtxoPredicateChildren(n, depth); err != nil {
+			return utxoCandidates{}, err
+		}
 		return utxoCandidates{}, nil
 	}
 	var bound *utxoCandidates
@@ -197,6 +205,17 @@ func utxoPredicateCandidates(
 		return utxoCandidates{}, nil
 	}
 	return *bound, nil
+}
+
+func validateUtxoPredicateChildren(n *utxoPredicateNode, depth int) error {
+	for _, group := range [][]*utxoPredicateNode{n.not, n.allOf, n.anyOf} {
+		for _, c := range group {
+			if _, err := utxoPredicateCandidates(c, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // outputPatternCandidates bounds a TxOutputPattern by its address. An asset

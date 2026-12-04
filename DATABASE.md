@@ -9805,8 +9805,9 @@ both controls instead of the one either alone describes. `SkipAssets` omits a
 row's native assets from the result, for a candidate scan whose rows are
 discarded or only used to confirm a match and never returned to a caller reading
 `Utxo.Assets`. `OutputFilter` is a Go predicate over the decoded output that SQL
-cannot express: only the bounded page scans (`Database.UtxosByAddressBoundedPage`
-and the live set's `LedgerState.UtxosByAddressBoundedPage`) apply it, and
+cannot express: only the page scans (`Database.UtxosByAddressPage`,
+`UtxosByAddressBoundedPage` and `ScanUtxosByAddress`, and the live set's
+`LedgerState.UtxosByAddressBoundedPage`) apply it, and
 `GetUtxosByAddressWithOrdering` and `CountUtxosByAddressWithOrdering` reject a
 query that sets it with `ErrOutputFilterRequiresPage`.
 

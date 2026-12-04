@@ -494,8 +494,9 @@ type UtxoAddressPage struct {
 //
 // OutputFilter: when non-nil, a candidate that satisfies the address and asset
 // fields matches only if OutputFilter also reports true for its decoded
-// output. It cannot be expressed in SQL, so only the bounded page scans apply
-// it (Database.UtxosByAddressBoundedPage and its LedgerState counterpart);
+// output. It cannot be expressed in SQL, so only the page scans apply it
+// (Database.UtxosByAddressPage, UtxosByAddressBoundedPage and
+// ScanUtxosByAddress, and LedgerState.UtxosByAddressBoundedPage);
 // GetUtxosByAddressWithOrdering and CountUtxosByAddressWithOrdering reject a
 // query that sets it.
 type UtxoWithOrderingQuery struct {

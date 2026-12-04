@@ -224,13 +224,24 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 		})
 	}
 
-	_, err := cli.SearchUtxos(ctx, connect.NewRequest(&query.SearchUtxosRequest{
-		Predicate: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
+	malformed := addressPredicate(
+		&utxorpcCardano.AddressPattern{PaymentPart: []byte{1, 2, 3}},
+	)
+	for name, pred := range map[string]*query.UtxoPredicate{
+		"under not": {AnyOf: []*query.UtxoPredicate{
 			exactAddressPredicate(t, addrA),
-			{Not: []*query.UtxoPredicate{addressPredicate(
-				&utxorpcCardano.AddressPattern{PaymentPart: []byte{1, 2, 3}},
-			)}},
+			{Not: []*query.UtxoPredicate{malformed}},
 		}},
-	}))
-	require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+		"under a match for another chain": {
+			Match: &query.AnyUtxoPattern{},
+			AllOf: []*query.UtxoPredicate{malformed},
+		},
+	} {
+		t.Run("malformed pattern "+name, func(t *testing.T) {
+			_, err := cli.SearchUtxos(ctx, connect.NewRequest(
+				&query.SearchUtxosRequest{Predicate: pred},
+			))
+			require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+		})
+	}
 }
