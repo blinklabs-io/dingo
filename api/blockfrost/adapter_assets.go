@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -130,7 +129,7 @@ func (a *NodeAdapter) listAssets(
 		ret = append(ret, AssetListItemInfo{
 			Asset: hex.EncodeToString(asset.PolicyId) +
 				hex.EncodeToString(asset.Name),
-			Quantity: strconv.FormatUint(quantities[i], 10),
+			Quantity: quantities[i].String(),
 		})
 	}
 	return ret, total, nil

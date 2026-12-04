@@ -140,6 +140,18 @@ func TestAssetHoldingsRoundTripOnEngines(t *testing.T) {
 	}
 }
 
+// TestAssetTotalsPast64BitsOnEngines requires PostgreSQL and MySQL to total
+// and order asset holdings past 64 bits as SQLite does.
+func TestAssetTotalsPast64BitsOnEngines(t *testing.T) {
+	t.Parallel()
+	for _, engine := range []string{"postgres", "mysql"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Parallel()
+			requireWideAssetTotals(t, newAssetIntegrationStore(t, engine))
+		})
+	}
+}
+
 // TestConcurrentAssetIdentityCreationOnPostgres flushes the same new assets
 // from several transactions at once. Each must end with a holding for every
 // asset and the identities must stay unique: the losing writers resolve the

@@ -680,6 +680,50 @@ func TestNodeAdapterAssetDetailReadsHoldings(t *testing.T) {
 	require.Empty(t, items)
 }
 
+// TestNodeAdapterAssetQuantityPast64Bits covers an asset minted six times at
+// the int64 mint bound and held in full: its detail, policy listing and holder
+// page all report the exact supply, which passes 64 bits.
+func TestNodeAdapterAssetQuantityPast64Bits(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, _ := testKeyAddress(t, 0xc7, 0)
+	policy := bytes.Repeat([]byte{0xc8}, lcommon.AddressHashSize)
+	policyHex := hex.EncodeToString(policy)
+	const name = "LP"
+	const maxMint = "9223372036854775807"
+	const supply = "55340232221128654842"
+	for i := range 6 {
+		seedMintBurn(t, raw, fill32(byte(0x60+i)), policy, name,
+			uint64(1+i), maxMint)
+		seedAddressOutput(t, raw, db, addr, fill32(byte(0x70+i)),
+			uint64(1+i), 1_000_000,
+			[]models.Asset{{
+				PolicyId: policy, Name: []byte(name), Amount: 1<<63 - 1,
+			}}, nil)
+	}
+	ctx := context.Background()
+
+	info, err := adapter.Asset(ctx, policyHex, []byte(name))
+	require.NoError(t, err)
+	require.Equal(t, supply, info.Quantity)
+
+	items, total, err := adapter.AssetsByPolicy(ctx, policyHex,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, []AssetListItemInfo{
+		{Asset: assetUnit(policy, name), Quantity: supply},
+	}, items)
+
+	holders, total, err := adapter.AssetAddresses(ctx, policyHex,
+		[]byte(name),
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, holders, 1)
+	require.Equal(t, supply, holders[0].Quantity)
+}
+
 // TestNodeAdapterAssetIdentityWithoutHoldingsIs404 removes every holding of an
 // asset while its identity row stays, as pruning the last holding UTxO does,
 // and requires the asset to read as absent rather than as an asset with zero

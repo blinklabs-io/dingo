@@ -9632,7 +9632,7 @@ WHERE u.id IN (
 
 ```sql
 -- Total live quantity for a policy/name pair
-SELECT COALESCE(SUM(CAST(h.amount AS DECIMAL(20, 0))), 0) AS quantity
+SELECT SUM(CAST(h.amount AS NUMERIC)) AS quantity
 FROM asset_identity i
 JOIN asset_holding h ON h.asset_id = i.id
 WHERE i.policy_id = decode($1, 'hex')
@@ -9642,10 +9642,15 @@ WHERE i.policy_id = decode($1, 'hex')
 ```
 
 `GetAssetQuantityByPolicyAndName` runs this as one aggregate row, so the sum
-is computed by the database and no row per holding crosses the driver (SQLite
-uses `dingo_uint64_sum`, which refuses a total past 64 bits; other backends
-sum `DECIMAL(20, 0)` and the store rejects a total past 64 bits). The holdings
-are all read, with no holding cap. The scan runs under the caller's
+is computed by the database and no row per holding crosses the driver. The
+aggregate is the same arbitrary-precision one as
+`GetControlledAmountByCredential`: `NUMERIC` on PostgreSQL,
+`DECIMAL(65, 0)` on MySQL, and `dingo_bigint_sum` on SQLite. Each holding fits
+in 64 bits, but a total need not: an asset minted repeatedly at the int64 mint
+bound is held past 2^64 (Preview has such assets). The store returns the exact
+total as a `*big.Int`, never nil, a NULL sum (no live holding) reading as zero,
+and Blockfrost serves it as its decimal string. The holdings are all read, with
+no holding cap. The scan runs under the caller's
 transaction context and stops when that context ends.
 
 These reads, and the `GetAssetHolders` statements, test liveness against the
@@ -9668,7 +9673,7 @@ keeps SQLite searching `asset_identity` once per pair rather than scanning
 its unique index for the grouping order. Each pair binds two parameters, so a
 page wider than half the dialect's parameter limit is split into chunks. The
 result is aligned with the requested assets; an asset with no live holding
-totals zero, and the overflow rule above applies per asset.
+totals zero, and each total is exact as above.
 
 `GetAssetMintBurnInfo` (Blockfrost `/assets/{asset}` `initial_mint_tx_hash` and
 `mint_or_burn_count`) reads the mint/burn history rather than live holdings:
@@ -9708,6 +9713,12 @@ payloads and bootstrap identities that cannot be reconstructed from credential
 columns alone. API-mode startup backfills missing address rows before exposing
 the API; core-mode nodes do not maintain this API-only index. See the
 historical Mesh balance notes above for its separate bounded row scan.
+`GetAssetHolders` totals each address with the same arbitrary-precision
+aggregate as the asset quantity and orders the page by that total, then by
+address, in the requested direction. PostgreSQL and MySQL compare the numeric
+sums; SQLite's `dingo_bigint_sum` yields unpadded decimal text, so the page
+orders by `LENGTH(quantity)` and then `quantity`, which is numeric order for
+non-negative totals of any width.
 
 The asset listing endpoints read the mint/burn history rather than live
 holdings, through the `minted_asset` summary: one row per distinct

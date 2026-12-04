@@ -60,7 +60,7 @@ func TestGetAssetQuantityByPolicyAndNameSumsLiveHoldings(t *testing.T) {
 
 	zero, err := store.GetAssetQuantityByPolicyAndName(policy, assetName, nil)
 	require.NoError(t, err)
-	require.Zero(t, zero)
+	require.Equal(t, "0", zero.String())
 
 	insertAssetHolding(t, store, 40, policyID, assetName, 10, 0)
 	insertAssetHolding(t, store, 41, policyID, assetName, 25, 0)
@@ -70,23 +70,29 @@ func TestGetAssetQuantityByPolicyAndNameSumsLiveHoldings(t *testing.T) {
 
 	got, err := store.GetAssetQuantityByPolicyAndName(policy, assetName, nil)
 	require.NoError(t, err)
-	require.Equal(t, uint64(42), got)
+	require.Equal(t, "42", got.String())
 }
 
-// TestGetAssetQuantityByPolicyAndNameRejectsOverflow covers a total past 64
-// bits, which must fail rather than wrap.
-func TestGetAssetQuantityByPolicyAndNameRejectsOverflow(t *testing.T) {
+// TestGetAssetQuantityByPolicyAndNameSumsPast64Bits covers a total past 64
+// bits from holdings that each fit, as an asset minted repeatedly at the
+// int64 mint bound has: the exact total is returned rather than an error or a
+// wrapped value.
+func TestGetAssetQuantityByPolicyAndNameSumsPast64Bits(t *testing.T) {
 	t.Parallel()
 	store := withAPIStorage(newMigratedSQLiteStore(t))
 	policyID := bytes.Repeat([]byte{0x52}, 28)
 	assetName := []byte("overflow")
-	insertAssetHolding(t, store, 50, policyID, assetName, 1<<63, 0)
-	insertAssetHolding(t, store, 51, policyID, assetName, 1<<63, 0)
+	for i := range 6 {
+		insertAssetHolding(
+			t, store, byte(50+i), policyID, assetName, 1<<63-1, 0,
+		)
+	}
 
-	_, err := store.GetAssetQuantityByPolicyAndName(
+	got, err := store.GetAssetQuantityByPolicyAndName(
 		lcommon.NewBlake2b224(policyID), assetName, nil,
 	)
-	require.ErrorContains(t, err, "overflow")
+	require.NoError(t, err)
+	require.Equal(t, "55340232221128654842", got.String())
 }
 
 // TestGetAssetQuantityByPolicyAndNameStopsWithItsContext covers the scan
@@ -107,4 +113,86 @@ func TestGetAssetQuantityByPolicyAndNameStopsWithItsContext(t *testing.T) {
 		lcommon.NewBlake2b224(policyID), assetName, txn,
 	)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// TestGetAssetHoldersOrdersTotalsPast64Bits covers holder totals of different
+// decimal widths, including ones past 64 bits, on SQLite.
+func TestGetAssetHoldersOrdersTotalsPast64Bits(t *testing.T) {
+	t.Parallel()
+	requireWideAssetTotals(t, withAPIStorage(newMigratedSQLiteStore(t)))
+}
+
+// requireWideAssetTotals stores holders whose totals have different decimal
+// widths, including ones past 64 bits, and requires the holder page to order
+// them by value in both directions, not by their text, and the asset's total
+// to be exact.
+func requireWideAssetTotals(t *testing.T, store *Store) {
+	t.Helper()
+	policyID := bytes.Repeat([]byte{0x54}, 28)
+	assetName := []byte("wide")
+	seed := byte(90)
+	hold := func(address string, amounts ...uint64) {
+		for _, amount := range amounts {
+			utxo := utxoForInsertCacheTest(seed, 0, 1_000_000)
+			seed++
+			utxo.Address = []byte("test-address")
+			utxo.Assets = []models.Asset{{
+				Name:     assetName,
+				PolicyId: policyID,
+				Amount:   types.Uint64(amount),
+			}}
+			insertUtxoInTxn(t, store, utxo, true)
+			require.NoError(t, store.SetUtxoAddress(
+				utxo.ID, []byte(address), nil,
+			))
+		}
+	}
+	const maxMint = 1<<63 - 1
+	hold("one-digit", 9)
+	hold("max-uint64", 1<<64-1)
+	hold("six-max-mints",
+		maxMint, maxMint, maxMint, maxMint, maxMint, maxMint)
+	hold("eleven-max-uint64", 1<<64-1, 1<<64-1, 1<<64-1, 1<<64-1,
+		1<<64-1, 1<<64-1, 1<<64-1, 1<<64-1, 1<<64-1, 1<<64-1, 1<<64-1)
+	want := []string{
+		"one-digit=9",
+		"max-uint64=18446744073709551615",
+		"six-max-mints=55340232221128654842",
+		"eleven-max-uint64=202914184810805067765",
+	}
+
+	page := func(descending bool) []string {
+		holders, total, err := store.GetAssetHolders(models.AssetHolderQuery{
+			PolicyID:   policyID,
+			AssetName:  assetName,
+			Descending: descending,
+			Limit:      10,
+		}, nil)
+		require.NoError(t, err)
+		require.Equal(t, len(want), total)
+		ret := make([]string, 0, len(holders))
+		for _, holder := range holders {
+			ret = append(ret,
+				string(holder.Address)+"="+holder.Quantity.String())
+		}
+		return ret
+	}
+	require.Equal(t, want, page(false))
+	reversed := make([]string, len(want))
+	for i, line := range want {
+		reversed[len(want)-1-i] = line
+	}
+	require.Equal(t, reversed, page(true))
+
+	const supply = "276701161105643274231"
+	quantity, err := store.GetAssetQuantityByPolicyAndName(
+		lcommon.NewBlake2b224(policyID), assetName, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, supply, quantity.String())
+	quantities, err := store.GetAssetQuantitiesByPolicyAndName(
+		[]models.MintedAsset{{PolicyId: policyID, Name: assetName}}, nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{supply}, quantityStrings(quantities))
 }
