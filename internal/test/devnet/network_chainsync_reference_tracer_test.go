@@ -30,7 +30,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -44,6 +43,14 @@ const referenceTracerFixturePrefix = "reference-tracer-fixture"
 func TestMain(m *testing.M) {
 	if strings.HasPrefix(filepath.Base(os.Args[0]), referenceTracerFixturePrefix) {
 		os.Exit(runReferenceTracerFixture(os.Args[1:]))
+	}
+	if strings.HasPrefix(filepath.Base(os.Args[0]), referenceNodeFixturePrefix) ||
+		(filepath.Base(os.Args[0]) == "cardano-node" && len(os.Args) > 1 && os.Args[1] == "run") {
+		code := runReferenceNodeFixture(os.Args[1:])
+		if code != 0 {
+			_, _ = fmt.Fprintf(os.Stderr, "reference node fixture exit %d\n", code)
+		}
+		os.Exit(code)
 	}
 	os.Exit(m.Run())
 }
@@ -104,6 +111,32 @@ func runReferenceTracerFixture(arguments []string) int {
 			}
 			payload, _ := io.ReadAll(connection)
 			_ = connection.Close()
+			if string(payload) == referenceNodeServerName+"\n" {
+				serverDirectory := filepath.Join(config.Logging[0].Root, "server")
+				nodeDirectory := filepath.Join(
+					config.Logging[0].Root, referenceNodeServerName,
+				)
+				if err := os.Rename(serverDirectory, nodeDirectory); err != nil {
+					_, _ = fmt.Fprintln(os.Stderr, err)
+					return
+				}
+				current := filepath.Join(nodeDirectory, "node.json")
+				if err := os.Remove(current); err != nil {
+					_, _ = fmt.Fprintln(os.Stderr, err)
+					return
+				}
+				target, err := filepath.Abs(filepath.Join(
+					nodeDirectory, "node-2026-12-04T12-00-00.json",
+				))
+				if err != nil {
+					_, _ = fmt.Fprintln(os.Stderr, err)
+					return
+				}
+				if err = os.Symlink(target, current); err != nil {
+					_, _ = fmt.Fprintln(os.Stderr, err)
+					return
+				}
+			}
 			if string(payload) == "exit\n" {
 				return
 			}
@@ -142,9 +175,18 @@ func referenceTracerTestPlan(t *testing.T) referenceChainSyncTracerPlan {
 	root, err = filepath.EvalSymlinks(root)
 	require.NoError(t, err)
 	artifacts := filepath.Join(root, "artifacts")
-	working := filepath.Join(root, "tracer")
-	inputs := filepath.Join(root, "inputs")
-	for _, directory := range []string{artifacts, working, inputs} {
+	require.NoError(t, os.Mkdir(artifacts, 0o700))
+	return referenceTracerTestPlanAt(t, artifacts)
+}
+
+func referenceTracerTestPlanAt(
+	t *testing.T,
+	artifacts string,
+) referenceChainSyncTracerPlan {
+	t.Helper()
+	working := filepath.Join(artifacts, "tracer")
+	inputs := filepath.Join(artifacts, "tracer-inputs")
+	for _, directory := range []string{working, inputs} {
 		require.NoError(t, os.Mkdir(directory, 0o700))
 	}
 	executable, err := os.Executable()
@@ -308,20 +350,21 @@ func TestReferenceTracerLifecycleOrdersNodesAndSealsArtifacts(t *testing.T) {
 	defer cancel()
 	artifact, err := runReferenceChainSyncTracer(
 		ctx, plan, journal,
-		func(ctx context.Context, connection referenceChainSyncTracerConnection) error {
+		func(ctx context.Context, connection referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			if !slices.Equal([]string{
 				"--tracer-socket-path-connect", connection.SocketPath,
 			}, connection.NodeArguments) {
-				return fmt.Errorf("unexpected node arguments: %v", connection.NodeArguments)
+				return nil, fmt.Errorf("unexpected node arguments: %v", connection.NodeArguments)
 			}
-			return nil
+			return nil, nil
 		},
 	)
 	require.NoError(t, err)
 	require.True(t, artifact.Complete)
+	require.True(t, artifact.OwnerTerminated)
 	require.True(t, artifact.Stdout.Complete)
 	require.True(t, artifact.Stderr.Complete)
 	require.Len(t, artifact.Logs, 2)
@@ -353,25 +396,27 @@ func TestReferenceTracerLifecycleFailsWhenTracerExitsBeforeNodes(t *testing.T) {
 	callbackCanceled := make(chan error, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	_, err := runReferenceChainSyncTracer(
+	artifact, err := runReferenceChainSyncTracer(
 		ctx, plan, experiment.NewJournal(io.Discard),
-		func(ctx context.Context, connection referenceChainSyncTracerConnection) error {
+		func(ctx context.Context, connection referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
 			client, dialErr := net.Dial("unix", connection.SocketPath)
 			if dialErr != nil {
-				return dialErr
+				return nil, dialErr
 			}
 			_, writeErr := io.WriteString(client, "exit\n")
 			closeErr := client.Close()
 			if err := errors.Join(writeErr, closeErr); err != nil {
-				return err
+				return nil, err
 			}
 			<-ctx.Done()
 			cause := context.Cause(ctx)
 			callbackCanceled <- cause
-			return cause
+			return nil, cause
 		},
 	)
 	require.ErrorContains(t, err, "reference tracer exited while reference nodes were running")
+	require.ErrorContains(t, err, "reference tracer was not terminated by its owner")
+	require.False(t, artifact.OwnerTerminated)
 	require.NoError(t, ctx.Err(), "tracer exit must fail before the outer deadline")
 	select {
 	case callbackErr := <-callbackCanceled:
@@ -382,16 +427,68 @@ func TestReferenceTracerLifecycleFailsWhenTracerExitsBeforeNodes(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(plan.WorkingDirectory, "tracer.socket"))
 }
 
+func TestReferenceTracerLifecycleRejectsCleanExitAfterNodeCallback(t *testing.T) {
+	t.Parallel()
+	plan := referenceTracerTestPlan(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	artifact, err := runReferenceChainSyncTracer(
+		ctx,
+		plan,
+		experiment.NewJournal(io.Discard),
+		func(ctx context.Context, connection referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
+			client, dialErr := net.Dial("unix", connection.SocketPath)
+			if dialErr != nil {
+				return nil, dialErr
+			}
+			unixClient, ok := client.(*net.UnixConn)
+			if !ok {
+				return nil, errors.Join(errors.New("tracer fixture is not a Unix connection"), client.Close())
+			}
+			raw, rawErr := unixClient.SyscallConn()
+			var peer *syscall.Ucred
+			if rawErr == nil {
+				rawErr = raw.Control(func(fd uintptr) {
+					peer, rawErr = syscall.GetsockoptUcred(
+						int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED,
+					)
+				})
+			}
+			if rawErr != nil || peer == nil {
+				return nil, errors.Join(rawErr, client.Close())
+			}
+			_, writeErr := io.WriteString(client, "exit\n")
+			if closeErr := client.Close(); writeErr != nil || closeErr != nil {
+				return nil, errors.Join(writeErr, closeErr)
+			}
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				_, statErr := os.Stat(filepath.Join("/proc", fmt.Sprint(peer.Pid)))
+				if errors.Is(statErr, os.ErrNotExist) {
+					return nil, nil
+				}
+				if statErr != nil {
+					return nil, statErr
+				}
+				select {
+				case <-ctx.Done():
+					return nil, context.Cause(ctx)
+				case <-ticker.C:
+				}
+			}
+		},
+	)
+	require.ErrorContains(t, err, "reference tracer was not terminated by its owner")
+	require.False(t, artifact.OwnerTerminated)
+	require.False(t, artifact.Complete)
+}
+
 func TestReferenceTracerLifecycleBoundsUncooperativeNodeDrain(t *testing.T) {
 	t.Parallel()
 	plan := referenceTracerTestPlan(t)
-	release := make(chan struct{})
 	callbackEntered := make(chan struct{})
 	callbackDone := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseCallback := func() { releaseOnce.Do(func() { close(release) }) }
-	watchdog := time.AfterFunc(5*time.Second, releaseCallback)
-	defer watchdog.Stop()
 	outer, stopOuter := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stopOuter()
 	ctx, cancel := context.WithCancelCause(outer)
@@ -406,11 +503,12 @@ func TestReferenceTracerLifecycleBoundsUncooperativeNodeDrain(t *testing.T) {
 			ctx,
 			plan,
 			experiment.NewJournal(io.Discard),
-			func(context.Context, referenceChainSyncTracerConnection) error {
+			func(ctx context.Context, _ referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
 				close(callbackEntered)
 				defer close(callbackDone)
-				<-release
-				return nil
+				<-ctx.Done()
+				<-time.After(referenceTracerNodeDrain + 100*time.Millisecond)
+				return nil, context.Cause(ctx)
 			},
 		)
 		result <- lifecycleResult{artifact: artifact, err: err}
@@ -418,7 +516,6 @@ func TestReferenceTracerLifecycleBoundsUncooperativeNodeDrain(t *testing.T) {
 	select {
 	case <-callbackEntered:
 	case <-t.Context().Done():
-		releaseCallback()
 		t.Fatal("reference tracer node callback did not start")
 	}
 	cancel(context.DeadlineExceeded)
@@ -426,14 +523,13 @@ func TestReferenceTracerLifecycleBoundsUncooperativeNodeDrain(t *testing.T) {
 	select {
 	case got = <-result:
 	case <-t.Context().Done():
-		releaseCallback()
 		t.Fatal("reference tracer lifecycle did not honor the bounded drain")
 	}
-	releaseCallback()
 	select {
 	case <-callbackDone:
-	case <-t.Context().Done():
-		t.Fatal("uncooperative node callback did not leave after release")
+		// The lifecycle cannot seal tracer artifacts until the callback joins.
+	default:
+		t.Fatal("reference tracer returned before the node callback joined")
 	}
 	artifact, err := got.artifact, got.err
 	require.ErrorContains(t, err, "bounded drain interval")
@@ -454,20 +550,20 @@ func TestReferenceTracerLifecycleRejectsSocketReplacement(t *testing.T) {
 		ctx,
 		plan,
 		experiment.NewJournal(io.Discard),
-		func(_ context.Context, connection referenceChainSyncTracerConnection) error {
+		func(_ context.Context, connection referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
 			if err := os.Remove(connection.SocketPath); err != nil {
-				return err
+				return nil, err
 			}
 			listener, listenErr := net.ListenUnix(
 				"unix",
 				&net.UnixAddr{Name: connection.SocketPath, Net: "unix"},
 			)
 			if listenErr != nil {
-				return listenErr
+				return nil, listenErr
 			}
 			listener.SetUnlinkOnClose(false)
 			replacement = listener
-			return nil
+			return nil, nil
 		},
 	)
 	require.ErrorContains(t, err, "substituted reference tracer socket")

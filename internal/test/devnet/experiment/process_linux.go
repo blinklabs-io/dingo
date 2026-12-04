@@ -203,6 +203,7 @@ type Process struct {
 	artifacts   map[string]RawArtifact
 	closeOnce   sync.Once
 	closeErr    error
+	ownerStop   bool
 	directory   string
 	exitedAt    time.Time
 	capturedAt  time.Time
@@ -1020,10 +1021,9 @@ func (p *Process) Wait(ctx context.Context) error {
 	return errors.Join(p.waitErr, p.captureErr)
 }
 
-// exitTime returns when the process exited, and false while it is not yet
-// reaped. The reaper writes the time before closing done, so reading it earlier
-// races with that write.
-func (p *Process) exitTime() (time.Time, bool) {
+// CompletionTime returns when the owned process exited, and false until the
+// reaper has published that timestamp.
+func (p *Process) CompletionTime() (time.Time, bool) {
 	select {
 	case <-p.done:
 		return p.exitedAt, true
@@ -1064,6 +1064,7 @@ func (p *Process) Stop(ctx context.Context) error {
 		if err != nil && !errors.Is(err, unix.ESRCH) {
 			p.closeErr = err
 		}
+		p.ownerStop = err == nil
 		if p.startGate != nil {
 			p.closeErr = errors.Join(p.closeErr, p.startGate.Abort())
 		}
@@ -1119,6 +1120,13 @@ func (p *Process) Stop(ctx context.Context) error {
 		)
 	})
 	return p.closeErr
+}
+
+// OwnerStopInitiated reports whether Stop delivered SIGTERM through this
+// process generation's pidfd. A process that exited before the signal is not
+// attributed to its owner, even when it returned success.
+func (p *Process) OwnerStopInitiated() bool {
+	return p.ownerStop
 }
 
 func errorText(err error) string {

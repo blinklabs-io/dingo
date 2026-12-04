@@ -197,14 +197,28 @@ identities to the resolved roles and rejects any generic lifecycle declaration
 that the runner excludes. Samplers are joined before process shutdown, the
 final collector clock follows its resource sampler, and the sealed journal
 precedes artifact reduction. The inventory records the two `-notracer` input
-contracts as represented. The standalone tracer adapter owns the checksummed
-Workbench service configuration and executable, proves the exact
-`tracer.socket` listener, monitors it while a reference-node callback runs,
-stops it after that callback, and seals stdout, stderr and the rotating per-node
-log tree. It does not launch those reference nodes or claim a runnable profile.
-The tracer-backed profiles remain missing-contract for their reference-node,
-measurement and evidence lifecycles. Represented inputs and a standalone tracer
-lifecycle do not claim full profile execution.
+contracts as represented. The tracer adapter owns the checksummed Workbench
+service configuration and executable, proves the exact `tracer.socket`
+listener, monitors it while its managed reference-node callback runs, stops it
+after that callback joins, and seals stdout, stderr and the rotating per-node
+log tree against the exact process identities. The callback validates each
+already-prepared ChainDB against its exact role contract, derives the Workbench
+`node-0` and `explorer` command lines, and binds the executable, semantic
+configuration, exact topology and five genesis inputs. It starts the ChainDB
+server before the explorer and requires live process identity, an open prepared
+state tree, the owned loopback listener and the owned node socket for each role.
+Independent node-to-client evidence must match the exact target slot and hash
+before the explorer exits naturally. Owner shutdown then seals runtime gcstats,
+new ledger snapshots and unchanged prepared snapshots before the tracer is
+sealed. Its plan ports are caller-declared distinct values; this adapter does
+not acquire or isolate them or the other run resources. It also does not
+materialize production inputs, wire a production node-to-client observer with
+attested source identity and controller/host clock alignment, compose the
+upstream tracer -> explorer database preparation -> server database preparation
+-> server -> explorer sequence, or run completed-trial reduction that reopens
+and rehashes sealed artifacts. The tracer-backed profiles also lack their IO
+measurement and evidence lifecycles. These gaps keep full profile execution
+missing-contract.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to

@@ -308,7 +308,6 @@ func prepareReferenceChainDBRole(
 	if err = writeExclusiveFile(
 		filepath.Join(plan.Destination, "snapshot-info.json"),
 		snapshotInfo,
-		0o600,
 	); err != nil {
 		return result, err
 	}
@@ -366,14 +365,12 @@ func writeReferenceChainDBScaffold(
 	if err := writeExclusiveFile(
 		filepath.Join(plan.Destination, "protocolMagicId"),
 		[]byte(referenceChainDBNetworkMagic),
-		0o600,
 	); err != nil {
 		return "", nil, err
 	}
 	if err := writeExclusiveFile(
 		filepath.Join(plan.Destination, "clean"),
 		nil,
-		0o600,
 	); err != nil {
 		return "", nil, err
 	}
@@ -389,7 +386,7 @@ func writeReferenceChainDBScaffold(
 		ledger,
 		strconv.FormatUint(plan.Role.LedgerSnapshotSlot, 10)+".config",
 	)
-	if err = writeExclusiveFile(configPath, configData, 0o600); err != nil {
+	if err = writeExclusiveFile(configPath, configData); err != nil {
 		return "", nil, err
 	}
 	if plan.Precedent != nil {
@@ -745,8 +742,8 @@ func validateReferenceChainDBImmutable(
 	return nil
 }
 
-func writeExclusiveFile(path string, data []byte, mode os.FileMode) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+func writeExclusiveFile(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}

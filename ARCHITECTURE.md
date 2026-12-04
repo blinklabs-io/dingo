@@ -592,9 +592,23 @@ measurement only after every connected selected chain reaches the target. The
 resolved profile also binds every standalone tracer-service toggle. The
 ChainSync adapter separately owns the checksummed Workbench tracer process,
 its exact Unix listener and monitoring configuration, and its sealed rotating
-log tree. That lifecycle starts before and stops after its reference-node
-callback, but does not itself provide reference-node execution. The profile
-binding alone still does not claim a complete runnable profile. It also binds
+log tree. Inside that lifecycle it owns an already-prepared reference ChainDB
+server and explorer pair. Their Workbench command lines use caller-declared
+distinct ports;
+executable and genesis bytes, semantic configuration and exact cross-role
+topology are bound before launch. Readiness ties the open prepared state,
+loopback listener and node socket to the exact child generation. Independent
+node-to-client evidence must match the target slot and hash before the explorer
+exits naturally. Reverse-order shutdown joins node writers before tracer
+sealing, removes only the sockets those children created, and hashes runtime
+gcstats and ledger snapshots after exit. This adapter does not acquire or
+isolate ports and other run resources, materialize its production inputs, wire
+a production node-to-client observer with attested source identity and
+controller/host clock alignment, compose the upstream tracer -> explorer
+database preparation -> server database preparation -> server -> explorer
+sequence, or run completed-trial reduction that reopens and rehashes sealed
+artifacts. It also does not provide the IO measurement and evidence lifecycles,
+so the profile binding does not claim a complete runnable profile. It also binds
 every ordered standalone workload descriptor, including its
 normalized parameters, nullable pre-generator entrypoint, producer entrypoint
 and node/pool lifecycle toggles. These descriptors do not grant process or

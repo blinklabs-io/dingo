@@ -58,6 +58,7 @@ type referenceChainSyncTracerPlan struct {
 	TraceForwarding        bool
 	Tracer                 experiment.IOProfileTracer
 	ExpectedLogDirectories []string
+	RequireNodeBindings    bool
 }
 
 type referenceChainSyncTracerConnection struct {
@@ -76,18 +77,32 @@ type referenceTracerFileArtifact struct {
 
 type referenceTracerLogDirectoryArtifact struct {
 	Name          string                        `json:"name"`
+	Node          experiment.ProcessIdentity    `json:"node"`
+	Generation    uint64                        `json:"generation"`
 	CurrentTarget string                        `json:"current_target"`
 	Files         []referenceTracerFileArtifact `json:"files"`
 }
 
 type referenceTracerArtifact struct {
-	Profile  string                                `json:"profile"`
-	Identity experiment.ProcessIdentity            `json:"identity"`
-	Stdout   experiment.RawArtifact                `json:"stdout"`
-	Stderr   experiment.RawArtifact                `json:"stderr"`
-	Logs     []referenceTracerLogDirectoryArtifact `json:"logs"`
-	Complete bool                                  `json:"complete"`
-	Error    string                                `json:"error,omitempty"`
+	Profile         string                                `json:"profile"`
+	Identity        experiment.ProcessIdentity            `json:"identity"`
+	Stdout          experiment.RawArtifact                `json:"stdout"`
+	Stderr          experiment.RawArtifact                `json:"stderr"`
+	Logs            []referenceTracerLogDirectoryArtifact `json:"logs"`
+	OwnerTerminated bool                                  `json:"owner_terminated"`
+	Complete        bool                                  `json:"complete"`
+	Error           string                                `json:"error,omitempty"`
+}
+
+type referenceTracerNodeBinding struct {
+	Name       string
+	Identity   experiment.ProcessIdentity
+	Generation uint64
+}
+
+type referenceTracerNodeResult struct {
+	Bindings []referenceTracerNodeBinding
+	Err      error
 }
 
 type referenceTracerFilesystemIdentity struct {
@@ -326,7 +341,10 @@ func runReferenceChainSyncTracer(
 	ctx context.Context,
 	plan referenceChainSyncTracerPlan,
 	journal *experiment.Journal,
-	runNodes func(context.Context, referenceChainSyncTracerConnection) error,
+	runNodes func(
+		context.Context,
+		referenceChainSyncTracerConnection,
+	) ([]referenceTracerNodeBinding, error),
 ) (artifact referenceTracerArtifact, resultErr error) {
 	if ctx == nil || journal == nil || runNodes == nil {
 		return artifact, errors.New("incomplete reference tracer lifecycle")
@@ -369,9 +387,10 @@ func runReferenceChainSyncTracer(
 	artifact.Profile, artifact.Identity = plan.Profile, process.Identity
 	nodesCtx, cancelNodes := context.WithCancelCause(ctx)
 	defer cancelNodes(nil)
-	nodesDone := make(chan error, 1)
+	nodesDone := make(chan referenceTracerNodeResult, 1)
 	processDone := make(chan error, 1)
 	var socketIdentity referenceTracerFilesystemIdentity
+	var nodeBindings []referenceTracerNodeBinding
 	defer func() {
 		cancelNodes(resultErr)
 		stopCtx, cancel := context.WithTimeout(
@@ -379,6 +398,13 @@ func runReferenceChainSyncTracer(
 		)
 		defer cancel()
 		resultErr = errors.Join(resultErr, process.Stop(stopCtx))
+		artifact.OwnerTerminated = process.OwnerStopInitiated()
+		if !artifact.OwnerTerminated {
+			resultErr = errors.Join(
+				resultErr,
+				errors.New("reference tracer was not terminated by its owner"),
+			)
+		}
 		resultErr = errors.Join(
 			resultErr,
 			cleanupReferenceTracerSocket(
@@ -396,6 +422,12 @@ func runReferenceChainSyncTracer(
 			plan.WorkingDirectory, root, plan.ExpectedLogDirectories,
 		)
 		resultErr = errors.Join(resultErr, err)
+		if plan.RequireNodeBindings {
+			resultErr = errors.Join(
+				resultErr,
+				bindReferenceTracerLogOwners(artifact.Logs, nodeBindings),
+			)
+		}
 		resultErr = errors.Join(resultErr, root.Close())
 		root = nil
 		artifact.Complete = resultErr == nil
@@ -423,10 +455,16 @@ func runReferenceChainSyncTracer(
 	}
 	go func() { processDone <- process.Wait(context.WithoutCancel(ctx)) }()
 	go func() {
-		nodesDone <- runNodes(nodesCtx, connection)
+		bindings, nodeErr := runNodes(nodesCtx, connection)
+		nodesDone <- referenceTracerNodeResult{
+			Bindings: bindings,
+			Err:      nodeErr,
+		}
 	}()
 	select {
-	case err = <-nodesDone:
+	case nodesResult := <-nodesDone:
+		nodeBindings = nodesResult.Bindings
+		err = nodesResult.Err
 		if aliveErr := process.Alive(); aliveErr != nil {
 			err = errors.Join(
 				errors.New("reference tracer exited while reference nodes were running"),
@@ -439,11 +477,15 @@ func runReferenceChainSyncTracer(
 			errors.New("reference tracer exited while reference nodes were running"),
 			waitErr,
 		)
-		err = errors.Join(err, drainReferenceTracerNodes(ctx, nodesDone))
+		drained, drainErr := drainReferenceTracerNodes(ctx, nodesDone)
+		nodeBindings = drained.Bindings
+		err = errors.Join(err, drainErr, drained.Err)
 	case <-ctx.Done():
 		cancelNodes(context.Cause(ctx))
 		err = context.Cause(ctx)
-		err = errors.Join(err, drainReferenceTracerNodes(ctx, nodesDone))
+		drained, drainErr := drainReferenceTracerNodes(ctx, nodesDone)
+		nodeBindings = drained.Bindings
+		err = errors.Join(err, drainErr, drained.Err)
 	}
 	resultErr = errors.Join(resultErr, err)
 	resultErr = errors.Join(resultErr, journal.Append(
@@ -454,19 +496,49 @@ func runReferenceChainSyncTracer(
 	return artifact, resultErr
 }
 
-func drainReferenceTracerNodes(ctx context.Context, nodesDone <-chan error) error {
+func drainReferenceTracerNodes(
+	ctx context.Context,
+	nodesDone <-chan referenceTracerNodeResult,
+) (referenceTracerNodeResult, error) {
 	drainCtx, cancel := context.WithTimeout(
 		context.WithoutCancel(ctx), referenceTracerNodeDrain,
 	)
 	defer cancel()
 	select {
-	case err := <-nodesDone:
-		return err
+	case result := <-nodesDone:
+		return result, nil
 	case <-drainCtx.Done():
-		return errors.New(
+		result := <-nodesDone
+		return result, errors.New(
 			"reference nodes did not stop within the bounded drain interval",
 		)
 	}
+}
+
+func bindReferenceTracerLogOwners(
+	logs []referenceTracerLogDirectoryArtifact,
+	bindings []referenceTracerNodeBinding,
+) error {
+	if len(logs) != len(bindings) {
+		return errors.New("reference tracer logs lack exact node bindings")
+	}
+	byName := make(map[string]referenceTracerNodeBinding, len(bindings))
+	for _, binding := range bindings {
+		if binding.Name == "" || binding.Generation == 0 ||
+			binding.Identity.PID <= 0 || byName[binding.Name].Name != "" {
+			return errors.New("reference tracer node binding is incomplete or duplicate")
+		}
+		byName[binding.Name] = binding
+	}
+	for index := range logs {
+		binding, ok := byName[logs[index].Name]
+		if !ok {
+			return errors.New("reference tracer log directory has no exact node owner")
+		}
+		logs[index].Node = binding.Identity
+		logs[index].Generation = binding.Generation
+	}
+	return nil
 }
 
 func awaitReferenceTracerSocket(

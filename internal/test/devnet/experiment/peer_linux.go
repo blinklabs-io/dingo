@@ -314,7 +314,7 @@ func (p *ExternalPeer) Start(at time.Time) error {
 func (p *ExternalPeer) Finish(ctx context.Context) error {
 	err := p.Process.Wait(ctx)
 	err = errors.Join(err, p.closeInput())
-	exitedAt, exited := p.Process.exitTime()
+	exitedAt, exited := p.Process.CompletionTime()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.start.IsZero() || !exited ||

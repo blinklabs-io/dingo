@@ -168,7 +168,7 @@ func (p ReferenceEventLog) Capture(
 			"reference eventlog finalization requires a managed process",
 		)
 	}
-	if _, exited := process.exitTime(); !exited {
+	if _, exited := process.CompletionTime(); !exited {
 		return errors.New("reference eventlog process is still live")
 	}
 	declared, err := os.Lstat(p.Path)
