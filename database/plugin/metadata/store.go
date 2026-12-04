@@ -3424,6 +3424,12 @@ type MetadataStore interface {
 	// Either excluded state records a reward that never reached the account:
 	// deregistration routes non-spendable value to the unspendable total,
 	// while CIP-0163 expiry leaves guarded value undistributed.
+	//
+	// The history also holds the pool deposit refunds POOLREAP credited to
+	// the account, as RewardTypePoolDepositRefund rows whose PoolKeyHash is
+	// the retired pool and whose Epoch is its retirement epoch. Rows are
+	// ordered by earned epoch (a calculated reward's Epoch plus one, a
+	// refund's Epoch), then leader, member, refund, then pool.
 	GetRewardAccountOutputsByCredential(
 		uint8, // credentialTag
 		[]byte, // stakingKey
@@ -3436,7 +3442,7 @@ type MetadataStore interface {
 	// CountRewardAccountOutputsByCredential retrieves the total count of
 	// reward account output rows for a stake credential tag/hash pair.
 	//
-	// Counts only spendable, unguarded rows, matching
+	// Counts only spendable, unguarded rows and pool deposit refunds, matching
 	// GetRewardAccountOutputsByCredential's filter. The two must agree, or
 	// pagination advertises pages of rewards that were never paid.
 	CountRewardAccountOutputsByCredential(

@@ -1324,6 +1324,30 @@ func (s *Store) GetRewardAccountOutputs(
 	return ret, nil
 }
 
+// rewardHistorySQL selects one credential's reward history: the credited
+// reward calculation rows, plus the POOLREAP deposit refunds the credential's
+// reward account received. A refund has no reward_account_output row; it is
+// the post-snapshot account_reward_delta credit whose tx_hash is the reaped
+// pool's 28-byte key hash (governance and treasury-withdrawal credits use
+// 32-byte discriminators, MIR a shorter synthetic one). The refund is credited
+// at the first slot of the retirement epoch, which names it, as db-sync's
+// earned epoch does. Binds credential_tag and staking_key twice.
+const rewardHistorySQL = `
+SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
+       amount, spendable, guarded, captured_slot, boundary_slot
+FROM reward_account_output
+WHERE credential_tag = ? AND staking_key = ?
+  AND spendable AND NOT guarded
+UNION ALL
+SELECT d.staking_key, d.tx_hash, '` + models.RewardTypePoolDepositRefund + `',
+       0, e.epoch_id, d.credential_tag, d.amount, d.post_snapshot,
+       d.withdrawal, d.added_slot, d.added_slot
+FROM account_reward_delta d
+JOIN epoch e ON e.start_slot = d.added_slot
+WHERE d.credential_tag = ? AND d.staking_key = ?
+  AND d.post_snapshot = TRUE AND d.withdrawal = FALSE
+  AND LENGTH(d.tx_hash) = 28`
+
 func (s *Store) GetRewardAccountOutputsByCredential(
 	credentialTag uint8,
 	stakingKey []byte,
@@ -1343,15 +1367,20 @@ func (s *Store) GetRewardAccountOutputsByCredential(
 	query := `
 SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
-FROM reward_account_output
-WHERE credential_tag = ? AND staking_key = ?
-  AND spendable AND NOT guarded`
+FROM (` + rewardHistorySQL + `) h`
+	// A refund row's epoch is already the earned epoch, a calculated row's
+	// is one below it; the history is ordered by earned epoch, then by type
+	// in db-sync's rewardtype enum order (leader, member, refund).
+	direction := "ASC"
 	if strings.EqualFold(order, "desc") {
-		query += " ORDER BY epoch DESC, pool_key_hash ASC, reward_type ASC"
-	} else {
-		query += " ORDER BY epoch ASC, pool_key_hash ASC, reward_type ASC"
+		direction = "DESC"
 	}
-	args := []any{credentialTag, stakingKey}
+	query += `
+ORDER BY epoch + CASE WHEN reward_type = '` + models.RewardTypePoolDepositRefund +
+		`' THEN 0 ELSE 1 END ` + direction + `,
+  CASE reward_type WHEN 'leader' THEN 0 WHEN 'member' THEN 1 ELSE 2 END,
+  pool_key_hash`
+	args := []any{credentialTag, stakingKey, credentialTag, stakingKey}
 	query, args = addLimitOffset(query, args, limit, offset)
 	rows, err := db.QueryContext(
 		ctx,
@@ -1423,11 +1452,9 @@ func (s *Store) CountRewardAccountOutputsByCredential(
 	var count int
 	err = db.QueryRowContext(
 		ctx,
-		s.dialect.Rebind(`
-SELECT COUNT(*)
-FROM reward_account_output
-WHERE credential_tag = ? AND staking_key = ?
-  AND spendable AND NOT guarded`),
+		s.dialect.Rebind(`SELECT COUNT(*) FROM (`+rewardHistorySQL+`) h`),
+		credentialTag,
+		stakingKey,
 		credentialTag,
 		stakingKey,
 	).Scan(&count)
