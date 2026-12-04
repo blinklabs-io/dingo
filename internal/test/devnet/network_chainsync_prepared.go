@@ -19,6 +19,7 @@ package devnet
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +35,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/node"
 	"github.com/blinklabs-io/dingo/internal/nodeparity"
 	"github.com/blinklabs-io/dingo/internal/nodestorage"
@@ -61,6 +64,26 @@ type chainSyncProcess interface {
 	Stop(context.Context) error
 }
 
+type chainSyncPointObservation struct {
+	NtN mithrilidentity.Point `json:"ntn"`
+	NtC mithrilidentity.Point `json:"ntc"`
+}
+
+type chainSyncEvidence interface {
+	Prepare() error
+	Track(ExperimentNode, chainSyncProcess) error
+	Ready(mithrilidentity.Prefix, mithrilidentity.Prefix) error
+	Start(time.Time, time.Duration) error
+	End(
+		time.Time,
+		time.Time,
+		time.Duration,
+		mithrilidentity.Point,
+		chainSyncPointObservation,
+	) error
+	Finish() error
+}
+
 type chainSyncDeps struct {
 	states       *chainSyncStateOwner
 	prepareState func(string) error
@@ -70,8 +93,9 @@ type chainSyncDeps struct {
 	replay       func(context.Context, *config.Config, *immutable.ImmutableDb, ocommon.Point) error
 	start        func(context.Context, ExperimentNode) (chainSyncProcess, error)
 	startGated   func(context.Context, ExperimentNode) (chainSyncProcess, error)
-	waitPoint    func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) error
+	waitPoint    func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) (chainSyncPointObservation, error)
 	record       func(string, any) error
+	evidence     chainSyncEvidence
 }
 
 type chainSyncStateOwner struct {
@@ -154,8 +178,8 @@ func chainSyncPathsOverlap(a, b string) bool {
 
 func (o *chainSyncStateOwner) Cleanup() error {
 	var result error
-	for index := len(o.paths) - 1; index >= 0; index-- {
-		result = errors.Join(result, o.remove(o.paths[index]))
+	for _, path := range slices.Backward(o.paths) {
+		result = errors.Join(result, o.remove(path))
 	}
 	o.paths = nil
 	return result
@@ -342,6 +366,9 @@ func runPreparedChainSyncExperiment(
 	if err != nil {
 		return err
 	}
+	if deps.evidence == nil {
+		return errors.New("prepared ChainSync evidence lifecycle is missing")
+	}
 
 	var (
 		materialized    chainSyncMaterialization
@@ -349,6 +376,7 @@ func runPreparedChainSyncExperiment(
 		explorerProcess chainSyncProcess
 	)
 	defer func() {
+		resultErr = errors.Join(resultErr, deps.evidence.Finish())
 		stopCtx, cancel := context.WithTimeout(
 			context.WithoutCancel(ctx), time.Duration(p.DrainNS),
 		)
@@ -364,6 +392,9 @@ func runPreparedChainSyncExperiment(
 		}
 		resultErr = errors.Join(resultErr, deps.states.Cleanup())
 	}()
+	if err = deps.evidence.Prepare(); err != nil {
+		return fmt.Errorf("preparing ChainSync evidence: %w", err)
+	}
 	// Register both owned paths before the first preparation call. A failure
 	// creating the first path must still clean either path left by a prior run.
 	if err = deps.states.Register(server.Process.StateDirectory); err != nil {
@@ -468,7 +499,15 @@ func runPreparedChainSyncExperiment(
 	)
 	serverProcess, err = deps.start(readyCtx, server)
 	if err == nil {
-		err = deps.waitPoint(readyCtx, server, serverProcess, serverPrefix.Tip)
+		err = deps.evidence.Track(server, serverProcess)
+	}
+	if err == nil {
+		_, err = deps.waitPoint(
+			readyCtx,
+			server,
+			serverProcess,
+			serverPrefix.Tip,
+		)
 	}
 	cancelReady()
 	if err != nil {
@@ -482,10 +521,22 @@ func runPreparedChainSyncExperiment(
 		cancelExplorerStart()
 		return fmt.Errorf("starting ChainSync explorer: %w", err)
 	}
+	if err = deps.evidence.Track(explorer, explorerProcess); err != nil {
+		cancelExplorerStart()
+		return fmt.Errorf("sampling ChainSync explorer baseline: %w", err)
+	}
+	if err = deps.evidence.Ready(
+		serverPrefix.Identity(),
+		explorerPrefix.Identity(),
+	); err != nil {
+		cancelExplorerStart()
+		return fmt.Errorf("recording ChainSync readiness: %w", err)
+	}
+	measurementStart := time.Now()
 	err = explorerProcess.ReleaseStartGate(func() error {
-		return deps.record(
-			"trial.measurement.start",
-			serverPrefix.Identity(),
+		return deps.evidence.Start(
+			measurementStart,
+			time.Duration(p.MeasurementNS),
 		)
 	})
 	cancelExplorerStart()
@@ -495,10 +546,11 @@ func runPreparedChainSyncExperiment(
 			err,
 		)
 	}
-	completionCtx, cancelCompletion := context.WithTimeout(
-		ctx, time.Duration(p.MeasurementNS),
+	completionCtx, cancelCompletion := context.WithDeadline(
+		ctx,
+		measurementStart.Add(time.Duration(p.MeasurementNS)),
 	)
-	err = deps.waitPoint(
+	observed, err := deps.waitPoint(
 		completionCtx,
 		explorer,
 		explorerProcess,
@@ -508,8 +560,15 @@ func runPreparedChainSyncExperiment(
 	if err != nil {
 		return fmt.Errorf("waiting for ChainSync explorer completion: %w", err)
 	}
-	if err = deps.record("trial.measurement.end", serverPrefix.Identity()); err != nil {
-		return err
+	measurementEnd := time.Now()
+	if err = deps.evidence.End(
+		measurementStart,
+		measurementEnd,
+		time.Duration(p.MeasurementNS),
+		serverPrefix.Identity().Tip,
+		observed,
+	); err != nil {
+		return fmt.Errorf("recording ChainSync completion: %w", err)
 	}
 	return nil
 }
@@ -520,6 +579,9 @@ func runPreparedChainSyncProduction(
 	p NetworkExperiment,
 ) (resultErr error) {
 	tb.Helper()
+	runCtx, failRun := context.WithCancelCause(ctx)
+	defer failRun(nil)
+	ctx = runCtx
 	if err := os.Mkdir(p.ArtifactDirectory, 0o700); err != nil {
 		return err
 	}
@@ -534,14 +596,28 @@ func runPreparedChainSyncProduction(
 			journal, file, p.ArtifactDirectory, resultErr, nil,
 		)
 	}()
+	evidence := newPreparedChainSyncEvidence(
+		ctx,
+		failRun,
+		p,
+		journal,
+	)
 	return runPreparedChainSyncExperiment(
-		tb, ctx, p, productionChainSyncDeps(p.ArtifactDirectory, journal),
+		tb,
+		ctx,
+		p,
+		productionChainSyncDeps(
+			p.ArtifactDirectory,
+			journal,
+			evidence,
+		),
 	)
 }
 
 func productionChainSyncDeps(
 	artifactDirectory string,
 	journal *experiment.Journal,
+	evidence chainSyncEvidence,
 ) chainSyncDeps {
 	return chainSyncDeps{
 		states:       newChainSyncStateOwner(artifactDirectory, os.RemoveAll),
@@ -575,6 +651,7 @@ func productionChainSyncDeps(
 		record: func(kind string, data any) error {
 			return journal.Append("controller", 0, kind, time.Now(), data)
 		},
+		evidence: evidence,
 	}
 }
 
@@ -895,12 +972,13 @@ func awaitChainSyncPoint(
 	n ExperimentNode,
 	process chainSyncProcess,
 	want ocommon.Point,
-) error {
+) (chainSyncPointObservation, error) {
+	var observed chainSyncPointObservation
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if err := process.Alive(); err != nil {
-			return fmt.Errorf(
+			return observed, fmt.Errorf(
 				"process exited before reaching required point: %w",
 				err,
 			)
@@ -920,21 +998,27 @@ func awaitChainSyncPoint(
 				n.NtC,
 				mainnetNetworkMagic,
 			)
+			if ntnErr == nil {
+				observed.NtN = chainSyncObservedPoint(ntn)
+			}
+			if ntcErr == nil {
+				observed.NtC = chainSyncObservedPoint(ntc)
+			}
 			if ntnErr == nil && ntcErr == nil &&
 				ntn.Slot == want.Slot && bytes.Equal(ntn.Hash, want.Hash) &&
 				ntc.Slot == want.Slot && bytes.Equal(ntc.Hash, want.Hash) {
-				return nil
+				return observed, nil
 			}
 			if ntnErr == nil && ntn.Slot >= want.Slot &&
 				(ntn.Slot != want.Slot || !bytes.Equal(ntn.Hash, want.Hash)) {
-				return fmt.Errorf(
+				return observed, fmt.Errorf(
 					"NtN reached slot %d without required point at slot %d",
 					ntn.Slot, want.Slot,
 				)
 			}
 			if ntcErr == nil && ntc.Slot >= want.Slot &&
 				(ntc.Slot != want.Slot || !bytes.Equal(ntc.Hash, want.Hash)) {
-				return fmt.Errorf(
+				return observed, fmt.Errorf(
 					"NtC reached slot %d without required point at slot %d",
 					ntc.Slot, want.Slot,
 				)
@@ -942,9 +1026,16 @@ func awaitChainSyncPoint(
 		}
 		select {
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return observed, context.Cause(ctx)
 		case <-ticker.C:
 		}
+	}
+}
+
+func chainSyncObservedPoint(point ocommon.Point) mithrilidentity.Point {
+	return mithrilidentity.Point{
+		Slot: point.Slot,
+		Hash: hex.EncodeToString(point.Hash),
 	}
 }
 

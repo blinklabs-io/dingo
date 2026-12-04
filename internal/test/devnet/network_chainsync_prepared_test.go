@@ -81,6 +81,62 @@ type failingStopChainSyncProcess struct {
 	chainSyncProcess
 }
 
+type fakeChainSyncEvidence struct {
+	events *[]string
+}
+
+type failingStartChainSyncEvidence struct {
+	chainSyncEvidence
+}
+
+func (f failingStartChainSyncEvidence) Start(time.Time, time.Duration) error {
+	return errors.New("measurement boundary")
+}
+
+func (e *fakeChainSyncEvidence) Prepare() error {
+	*e.events = append(*e.events, "trial.preparation")
+	return nil
+}
+
+func (e *fakeChainSyncEvidence) Track(
+	n ExperimentNode,
+	_ chainSyncProcess,
+) error {
+	*e.events = append(*e.events, "baseline:"+n.Process.Name)
+	return nil
+}
+
+func (e *fakeChainSyncEvidence) Ready(
+	_, _ mithrilidentity.Prefix,
+) error {
+	*e.events = append(*e.events, "trial.ready")
+	return nil
+}
+
+func (e *fakeChainSyncEvidence) Start(time.Time, time.Duration) error {
+	*e.events = append(*e.events, "trial.measurement.start")
+	return nil
+}
+
+func (e *fakeChainSyncEvidence) End(
+	_, _ time.Time,
+	_ time.Duration,
+	_ mithrilidentity.Point,
+	_ chainSyncPointObservation,
+) error {
+	*e.events = append(
+		*e.events,
+		"trial.measurement.chainsync_prepared",
+		"trial.measurement.end",
+	)
+	return nil
+}
+
+func (e *fakeChainSyncEvidence) Finish() error {
+	*e.events = append(*e.events, "evidence-finish")
+	return nil
+}
+
 func (p failingStopChainSyncProcess) Stop(ctx context.Context) error {
 	return errors.Join(p.chainSyncProcess.Stop(ctx), errors.New("stop"))
 }
@@ -303,11 +359,13 @@ func successfulChainSyncDeps(
 				events: events,
 			}, nil
 		},
-		waitPoint: func(_ context.Context, n ExperimentNode, _ chainSyncProcess, _ ocommon.Point) error {
+		waitPoint: func(_ context.Context, n ExperimentNode, _ chainSyncProcess, point ocommon.Point) (chainSyncPointObservation, error) {
 			*events = append(*events, "point:"+n.Process.Name)
-			return nil
+			observed := chainSyncObservedPoint(point)
+			return chainSyncPointObservation{NtN: observed, NtC: observed}, nil
 		},
-		record: func(kind string, _ any) error { *events = append(*events, kind); return nil },
+		record:   func(kind string, _ any) error { *events = append(*events, kind); return nil },
+		evidence: &fakeChainSyncEvidence{events: events},
 	}
 }
 
@@ -332,7 +390,12 @@ func TestPreparedChainSyncLifecycleOrdersBarriersAndCleanup(t *testing.T) {
 	requireEventBefore(t, events, "replay:explorer", "start:server")
 	requireEventBefore(t, events, "materialization-close", "start:server")
 	requireEventBefore(t, events, "point:server", "start:explorer")
+	requireEventBefore(t, events, "start:server", "baseline:server")
+	requireEventBefore(t, events, "baseline:server", "point:server")
 	requireEventBefore(t, events, "start:explorer", "trial.measurement.start")
+	requireEventBefore(t, events, "start:explorer", "baseline:explorer")
+	requireEventBefore(t, events, "baseline:explorer", "trial.ready")
+	requireEventBefore(t, events, "trial.ready", "trial.measurement.start")
 	requireEventBefore(
 		t,
 		events,
@@ -340,7 +403,20 @@ func TestPreparedChainSyncLifecycleOrdersBarriersAndCleanup(t *testing.T) {
 		"gate-release:explorer",
 	)
 	requireEventBefore(t, events, "gate-release:explorer", "point:explorer")
-	requireEventBefore(t, events, "point:explorer", "trial.measurement.end")
+	requireEventBefore(
+		t,
+		events,
+		"point:explorer",
+		"trial.measurement.chainsync_prepared",
+	)
+	requireEventBefore(
+		t,
+		events,
+		"trial.measurement.chainsync_prepared",
+		"trial.measurement.end",
+	)
+	requireEventBefore(t, events, "trial.measurement.end", "evidence-finish")
+	requireEventBefore(t, events, "evidence-finish", "stop:explorer")
 	materializationCloses := 0
 	for _, event := range events {
 		if event == "materialization-close" {
@@ -357,6 +433,119 @@ func TestPreparedChainSyncLifecycleOrdersBarriersAndCleanup(t *testing.T) {
 			"remove:server",
 		},
 		events[len(events)-4:],
+	)
+}
+
+func TestPreparedChainSyncEvidenceSealsOrderedCollectorLifecycle(
+	t *testing.T,
+) {
+	t.Parallel()
+	directory := t.TempDir()
+	journal, file, err := experiment.OpenJournal(
+		filepath.Join(directory, "execution.jsonl"),
+	)
+	require.NoError(t, err)
+	ctx, fail := context.WithCancelCause(t.Context())
+	defer fail(nil)
+	plan := preparedChainSyncPlan(t)
+	plan.ArtifactDirectory = directory
+	plan.ReadinessNS = int64(5 * time.Second)
+	plan.MeasurementNS = int64(5 * time.Second)
+	evidence := newPreparedChainSyncEvidence(
+		ctx,
+		fail,
+		plan,
+		journal,
+	)
+	require.NoError(t, evidence.Prepare())
+	start := time.Now()
+	require.NoError(t, evidence.Start(start, 5*time.Second))
+	end := time.Now()
+	for !end.After(start) {
+		end = time.Now()
+	}
+	target := mithrilidentity.Point{
+		Slot: 42, Hash: strings.Repeat("a", 64),
+	}
+	observed := chainSyncPointObservation{NtN: target, NtC: target}
+	mismatch := observed
+	mismatch.NtC.Hash = strings.Repeat("b", 64)
+	require.ErrorContains(t, evidence.End(
+		start,
+		end,
+		5*time.Second,
+		target,
+		mismatch,
+	), "observations differ")
+	require.NoError(t, evidence.End(
+		start,
+		end,
+		5*time.Second,
+		target,
+		observed,
+	))
+	require.NoError(t, evidence.Finish())
+	require.NoError(t, evidence.Finish())
+	require.NoError(t, experiment.FinishRecording(
+		journal,
+		file,
+		directory,
+		nil,
+		nil,
+	))
+	var events []string
+	var declaration NetworkExperiment
+	var completion struct {
+		Target      mithrilidentity.Point `json:"target"`
+		NtNObserved mithrilidentity.Point `json:"ntn_observed"`
+		NtCObserved mithrilidentity.Point `json:"ntc_observed"`
+	}
+	require.NoError(t, experiment.ReadCompletedTrial(
+		directory,
+		func(record experiment.Record) error {
+			events = append(events, record.Kind)
+			if record.Kind == "trial.preparation" {
+				return json.Unmarshal(record.Data, &declaration)
+			}
+			if record.Kind == "trial.measurement.chainsync_prepared" {
+				return json.Unmarshal(record.Data, &completion)
+			}
+			return nil
+		},
+	))
+	require.NotNil(t, declaration.IOProfile)
+	require.Equal(t, target, completion.Target)
+	require.Equal(t, target, completion.NtNObserved)
+	require.Equal(t, target, completion.NtCObserved)
+	requireEventBefore(
+		t,
+		events,
+		"resource.sample",
+		"trial.measurement.start",
+	)
+	requireEventBefore(
+		t,
+		events,
+		"trial.measurement.start",
+		"trial.measurement.chainsync_prepared",
+	)
+	requireEventBefore(
+		t,
+		events,
+		"trial.measurement.chainsync_prepared",
+		"trial.measurement.end",
+	)
+	requireEventBefore(
+		t,
+		events,
+		"trial.measurement.end",
+		"resource.sampler.final",
+	)
+	requireEventBefore(
+		t,
+		events,
+		"resource.sampler.final",
+		"host.clock.final",
 	)
 }
 
@@ -441,39 +630,34 @@ func TestPreparedChainSyncLifecycleFailsClosedAndCleansUp(t *testing.T) {
 		{
 			name: "measurement boundary", want: "measurement boundary",
 			mutate: func(d *chainSyncDeps) {
-				d.record = func(kind string, _ any) error {
-					if kind == "trial.measurement.start" {
-						return errors.New("boundary")
-					}
-					return nil
-				}
+				d.evidence = failingStartChainSyncEvidence{d.evidence}
 			},
 		},
 		{
 			name: "point mismatch", want: "waiting for ChainSync explorer completion",
 			mutate: func(d *chainSyncDeps) {
-				d.waitPoint = func(_ context.Context, n ExperimentNode, _ chainSyncProcess, _ ocommon.Point) error {
+				d.waitPoint = func(_ context.Context, n ExperimentNode, _ chainSyncProcess, _ ocommon.Point) (chainSyncPointObservation, error) {
 					if n.Process.Name == "explorer" {
-						return errors.New("exact point mismatch")
+						return chainSyncPointObservation{}, errors.New("exact point mismatch")
 					}
-					return nil
+					return chainSyncPointObservation{}, nil
 				}
 			},
 		},
 		{
 			name: "early exit", want: "starting ChainSync server",
 			mutate: func(d *chainSyncDeps) {
-				d.waitPoint = func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) error {
-					return errors.New("process exited before readiness")
+				d.waitPoint = func(context.Context, ExperimentNode, chainSyncProcess, ocommon.Point) (chainSyncPointObservation, error) {
+					return chainSyncPointObservation{}, errors.New("process exited before readiness")
 				}
 			},
 		},
 		{
 			name: "cancel", want: "context canceled",
 			mutate: func(d *chainSyncDeps) {
-				d.waitPoint = func(ctx context.Context, _ ExperimentNode, _ chainSyncProcess, _ ocommon.Point) error {
+				d.waitPoint = func(ctx context.Context, _ ExperimentNode, _ chainSyncProcess, _ ocommon.Point) (chainSyncPointObservation, error) {
 					<-ctx.Done()
-					return context.Cause(ctx)
+					return chainSyncPointObservation{}, context.Cause(ctx)
 				}
 			},
 		},
@@ -649,62 +833,62 @@ func TestPreparedChainSyncRejectsUnexecutedDeclarations(t *testing.T) {
 		{
 			"p2p",
 			func(p *NetworkExperiment) { p.IOProfile.EnableP2P = true },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"measurement",
 			func(p *NetworkExperiment) { p.IOProfile.MeasurementNS = 1 },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"genesis",
 			func(p *NetworkExperiment) { p.IOProfile.Genesis.SlotDurationNS = 1 },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"generator",
 			func(p *NetworkExperiment) { p.IOProfile.Generator.TransactionCount = 1 },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"plutus profile",
 			func(p *NetworkExperiment) { p.IOProfile.Plutus = &experiment.IOProfilePlutus{} },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"cluster",
 			func(p *NetworkExperiment) { p.IOProfile.Cluster = &experiment.IOProfileDeployment{} },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"tracer",
 			func(p *NetworkExperiment) { p.IOProfile.Tracer = &experiment.IOProfileTracer{} },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"revisions",
 			func(p *NetworkExperiment) { p.IOProfile.ArtifactRevisions = map[string]string{} },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"workloads",
 			func(p *NetworkExperiment) { p.IOProfile.Workloads = []experiment.IOProfileWorkload{} },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"node settings",
 			func(p *NetworkExperiment) { p.IOProfile.NodeSettings = map[string]experiment.IOProfileNodeSettings{} },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"reference node",
 			func(p *NetworkExperiment) { p.IOProfile.ReferenceNode.UTxOLSMT = true },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"generator epochs",
 			func(p *NetworkExperiment) { p.IOProfile.Lifecycle.GeneratorEpochs = 1 },
-			"measurement or evidence",
+			"unsupported generic IO profile fields",
 		},
 		{
 			"extra input",

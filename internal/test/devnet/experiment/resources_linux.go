@@ -191,6 +191,48 @@ func SampleResources(
 	requireUTC bool,
 	maxUncertainty time.Duration,
 ) (resultErr error) {
+	return sampleResources(
+		ctx,
+		p,
+		j,
+		requireUTC,
+		maxUncertainty,
+		nil,
+	)
+}
+
+// SampleResourcesWithBaseline reports the first successfully recorded sample.
+// The receiver must be buffered or ready because sampling cannot wait on its
+// controller without invalidating the fixed cadence.
+func SampleResourcesWithBaseline(
+	ctx context.Context,
+	p *Process,
+	j *Journal,
+	requireUTC bool,
+	maxUncertainty time.Duration,
+	baseline chan<- time.Time,
+) (resultErr error) {
+	if baseline == nil {
+		return errors.New("resource sampler baseline receiver is nil")
+	}
+	return sampleResources(
+		ctx,
+		p,
+		j,
+		requireUTC,
+		maxUncertainty,
+		baseline,
+	)
+}
+
+func sampleResources(
+	ctx context.Context,
+	p *Process,
+	j *Journal,
+	requireUTC bool,
+	maxUncertainty time.Duration,
+	baseline chan<- time.Time,
+) (resultErr error) {
 	start := time.Now()
 	if err := j.Append(p.Spec.Name, p.Spec.Generation, "resource.sampler.start", start, map[string]any{"controller_elapsed_ns": start.Sub(j.start).Nanoseconds(), "period_ns": int64(time.Second), "tolerance_ns": int64(100 * time.Millisecond)}); err != nil {
 		return err
@@ -242,6 +284,15 @@ func SampleResources(
 		samples++
 		if err != nil {
 			return err
+		}
+		if samples == 1 && baseline != nil {
+			select {
+			case baseline <- s.At:
+			default:
+				return errors.New(
+					"resource sampler baseline receiver is not ready",
+				)
+			}
 		}
 		if closing {
 			return nil

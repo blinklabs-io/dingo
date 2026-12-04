@@ -25,10 +25,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/stretchr/testify/require"
@@ -104,7 +106,10 @@ func TestValidateResourceTerminationBindsObservedSelectedChains(t *testing.T) {
 		},
 		Nodes: []resourceNodePlan{
 			{Process: experiment.ProcessSpec{Name: "dingo"}, Eligible: true},
-			{Process: experiment.ProcessSpec{Name: "reference"}, Eligible: true},
+			{
+				Process:  experiment.ProcessSpec{Name: "reference"},
+				Eligible: true,
+			},
 		},
 	}
 	observed := &resourceTermination{
@@ -141,12 +146,160 @@ func TestValidateResourceTerminationBindsObservedSelectedChains(t *testing.T) {
 		"target was not reached",
 	)
 	plan.Termination = nil
-	require.NoError(t, validateResourceTermination(plan, nil, plan.MeasurementNS))
+	require.NoError(
+		t,
+		validateResourceTermination(plan, nil, plan.MeasurementNS),
+	)
 	require.ErrorContains(
 		t,
 		validateResourceTermination(plan, nil, int64(30*time.Second)),
 		"fixed resource trial",
 	)
+}
+
+func TestValidatePreparedChainSyncMeasurementBindsExactPointAndWindow(
+	t *testing.T,
+) {
+	t.Parallel()
+	const slot = uint64(42)
+	window := int64(2 * time.Second)
+	newPlan := func() resourcePlan {
+		server := resourceNodePlan{
+			Process: experiment.ProcessSpec{Name: "server"},
+			Mode:    "managed",
+		}
+		server.Endpoint.IsDingo = true
+		explorer := resourceNodePlan{
+			Process: experiment.ProcessSpec{
+				Name: "explorer", StartGate: true,
+			},
+			Mode: "managed",
+		}
+		explorer.Endpoint.IsDingo = true
+		plan := resourcePlan{
+			MeasurementNS: int64(3 * time.Second),
+			IOProfile: &experiment.IOProfileResolution{
+				ChainSync: &experiment.IOProfileChainSyncReference{
+					ShutdownOnSlotSynced: slot,
+					ChainDBServer: experiment.IOProfileChainSyncRole{
+						CertifiedPrefix: mithrilidentity.Prefix{
+							Tip: mithrilidentity.Point{
+								Slot: slot,
+								Hash: strings.Repeat("a", 64),
+							},
+						},
+					},
+				},
+			},
+			Nodes: []resourceNodePlan{server, explorer},
+		}
+		plan.ChainSyncPrepared = &resourceChainSyncPreparedPlan{
+			ChainDBServer: "server", Explorer: "explorer",
+		}
+		return plan
+	}
+	newObserved := func(plan resourcePlan) *preparedChainSyncMeasurement {
+		point := plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip
+		return &preparedChainSyncMeasurement{
+			Target: point, NtNObserved: point, NtCObserved: point,
+			DurationNS: window,
+		}
+	}
+	require.NoError(
+		t,
+		validatePreparedChainSyncMeasurement(
+			newPlan(),
+			newObserved(newPlan()),
+			window,
+		),
+	)
+	require.Error(
+		t,
+		validatePreparedChainSyncMeasurement(newPlan(), nil, window),
+	)
+
+	tests := []struct {
+		name   string
+		mutate func(*resourcePlan, *preparedChainSyncMeasurement, *int64)
+	}{
+		{
+			name: "missing evidence",
+			mutate: func(_ *resourcePlan, observed *preparedChainSyncMeasurement, _ *int64) {
+				*observed = preparedChainSyncMeasurement{}
+			},
+		},
+		{
+			name: "observed hash",
+			mutate: func(_ *resourcePlan, observed *preparedChainSyncMeasurement, _ *int64) {
+				observed.NtCObserved.Hash = strings.Repeat("b", 64)
+			},
+		},
+		{
+			name: "target slot",
+			mutate: func(_ *resourcePlan, observed *preparedChainSyncMeasurement, _ *int64) {
+				observed.Target.Slot--
+			},
+		},
+		{
+			name: "uppercase profile hash",
+			mutate: func(plan *resourcePlan, _ *preparedChainSyncMeasurement, _ *int64) {
+				plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip.Hash =
+					strings.Repeat(
+						"A",
+						64,
+					)
+			},
+		},
+		{
+			name: "profile shutdown slot",
+			mutate: func(plan *resourcePlan, _ *preparedChainSyncMeasurement, _ *int64) {
+				plan.IOProfile.ChainSync.ShutdownOnSlotSynced++
+			},
+		},
+		{
+			name: "duration differs from boundary",
+			mutate: func(_ *resourcePlan, observed *preparedChainSyncMeasurement, _ *int64) {
+				observed.DurationNS--
+			},
+		},
+		{
+			name: "zero duration",
+			mutate: func(_ *resourcePlan, observed *preparedChainSyncMeasurement, value *int64) {
+				observed.DurationNS = 0
+				*value = 0
+			},
+		},
+		{
+			name: "watchdog exceeded",
+			mutate: func(plan *resourcePlan, observed *preparedChainSyncMeasurement, value *int64) {
+				*value = plan.MeasurementNS + 1
+				observed.DurationNS = *value
+			},
+		},
+		{
+			name: "role binding",
+			mutate: func(plan *resourcePlan, _ *preparedChainSyncMeasurement, _ *int64) {
+				plan.Nodes[1].Endpoint.IsReference = true
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			plan := newPlan()
+			observed := newObserved(plan)
+			gotWindow := window
+			test.mutate(&plan, observed, &gotWindow)
+			require.Error(
+				t,
+				validatePreparedChainSyncMeasurement(
+					plan,
+					observed,
+					gotWindow,
+				),
+			)
+		})
+	}
 }
 
 func resourceRecordingFixture(
@@ -156,7 +309,23 @@ func resourceRecordingFixture(
 	streamOverride ...[]byte,
 ) string {
 	t.Helper()
-	directory := t.TempDir()
+	return resourceRecordingFixtureAt(
+		t,
+		t.TempDir(),
+		native,
+		edit,
+		streamOverride...,
+	)
+}
+
+func resourceRecordingFixtureAt(
+	t *testing.T,
+	directory string,
+	native bool,
+	edit func([]experiment.Record) []experiment.Record,
+	streamOverride ...[]byte,
+) string {
+	t.Helper()
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	spec := experiment.ProcessSpec{
 		Name: "node", Generation: 1, Executable: "/fixture/node",
@@ -392,6 +561,688 @@ func resourceRecordingFixture(
 func resourceFixtureHash(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func preparedChainSyncProfileFixture(
+	t *testing.T,
+	directory string,
+) (experiment.IOProfileResolution, string, string) {
+	t.Helper()
+	const name = "chainsync-early-byron-notracer"
+	var entry experiment.IOProfileCatalogEntry
+	for _, candidate := range experiment.IOProfileCatalog() {
+		if candidate.Name == name {
+			entry = candidate
+			break
+		}
+	}
+	require.NotNil(t, entry.ChainSyncReference)
+	reference := *entry.ChainSyncReference
+	document := map[string]any{
+		"name": name, "scenario": "chainsync", "preset": reference.Preset,
+		"composition": map[string]any{
+			"locations": []string{"loopback"}, "n_bft_hosts": 0,
+			"n_singular_hosts": 0, "n_dense_hosts": 0,
+			"dense_pool_density": 1, "with_proxy": false,
+			"with_explorer": true, "with_chaindb_server": true,
+			"topology": "uni-circle", "n_hosts": 0, "n_pools": 0,
+			"n_singular_pools": 0, "n_dense_pools": 0,
+			"n_pool_hosts": 0,
+		},
+		"chaindb": map[string]any{
+			"mainnet_chunks": map[string]any{
+				"chaindb_server": reference.ChainDBServer.MainnetChunk,
+				"explorer":       reference.Explorer.MainnetChunk,
+			},
+			"ledger_snapshot": map[string]any{
+				"chaindb_server": reference.ChainDBServer.LedgerSnapshotSlot,
+				"explorer":       reference.Explorer.LedgerSnapshotSlot,
+			},
+		},
+		"node": map[string]any{
+			"shutdown_on_slot_synced":  reference.ShutdownOnSlotSynced,
+			"shutdown_on_block_synced": nil,
+		},
+	}
+	raw, err := json.Marshal(document)
+	require.NoError(t, err)
+	path := filepath.Join(directory, "resolved-chainsync-profile.json")
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	digest := resourceFixtureHash(raw)
+	shutdown := reference.ShutdownOnSlotSynced
+	return experiment.IOProfileResolution{
+		SourceRevision:     experiment.IOProfileSourceRevision,
+		Name:               name,
+		Family:             entry.Family,
+		Scenario:           "chainsync",
+		PopulationIdentity: entry.PopulationIdentity,
+		Topology: experiment.IOProfileTopology{
+			Locations: []string{"loopback"}, Kind: "uni-circle",
+			DensePoolDensity: 1, WithExplorer: true,
+			WithChainDBServer: true,
+		},
+		ChainSync: &reference,
+		Lifecycle: experiment.IOProfileLifecycle{
+			ShutdownOnSlotSynced: &shutdown,
+		},
+		Inputs: map[string]experiment.IOProfileInput{
+			"resolved-profile": {
+				Disposition: "artifact", Path: path, SHA256: digest,
+			},
+		},
+	}, path, digest
+}
+
+func preparedChainSyncNodeRow(
+	t *testing.T,
+	directory string,
+	row experiment.Record,
+	name string,
+	spec experiment.ProcessSpec,
+	identity experiment.ProcessIdentity,
+) experiment.Record {
+	t.Helper()
+	row.Source = strings.TrimPrefix(row.Source, "node")
+	row.Source = name + row.Source
+	row.Session = spec.Generation
+	switch row.Kind {
+	case "process.start":
+		row.Data = fixtureJSON(t, map[string]any{
+			"identity": identity,
+			"spec":     spec,
+		})
+	case "resource.sample":
+		var sample experiment.ResourceSample
+		require.NoError(t, json.Unmarshal(row.Data, &sample))
+		sample.Identity = identity
+		row.Data = fixtureJSON(t, sample)
+	case "stream.final":
+		var artifact experiment.RawArtifact
+		require.NoError(t, json.Unmarshal(row.Data, &artifact))
+		oldPath := filepath.Join(directory, artifact.Artifact)
+		artifact.Artifact = strings.Replace(
+			artifact.Artifact,
+			"node.",
+			name+".",
+			1,
+		)
+		raw, err := os.ReadFile(oldPath)
+		require.NoError(t, err)
+		require.NoError(
+			t,
+			os.WriteFile(
+				filepath.Join(directory, artifact.Artifact),
+				raw,
+				0o600,
+			),
+		)
+		row.Data = fixtureJSON(t, artifact)
+	}
+	return row
+}
+
+func fixtureJSON(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	require.NoError(t, err)
+	return raw
+}
+
+func fixturePreparedPlanJSON(
+	t *testing.T,
+	plan resourcePlan,
+) json.RawMessage {
+	t.Helper()
+	var declaration map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(fixtureJSON(t, plan), &declaration))
+	var profile map[string]json.RawMessage
+	require.NoError(
+		t,
+		json.Unmarshal(declaration["io_profile"], &profile),
+	)
+	delete(profile, "reference_node")
+	declaration["io_profile"] = fixtureJSON(t, profile)
+	return fixtureJSON(t, declaration)
+}
+
+func preparedChainSyncRecordingFixture(
+	t *testing.T,
+	edit func([]experiment.Record) []experiment.Record,
+) string {
+	t.Helper()
+	directory := t.TempDir()
+	profile, input, digest := preparedChainSyncProfileFixture(t, directory)
+	config := filepath.Join(directory, "config.json")
+	topology := filepath.Join(directory, "topology.json")
+	require.NoError(t, os.WriteFile(config, []byte(`{"network":"mainnet"}`), 0o600))
+	require.NoError(t, os.WriteFile(topology, []byte(`{"Producers":[]}`), 0o600))
+	configDigest, err := experiment.FileSHA256(config)
+	require.NoError(t, err)
+	topologyDigest, err := experiment.FileSHA256(topology)
+	require.NoError(t, err)
+	return resourceRecordingFixtureAt(
+		t,
+		directory,
+		false,
+		func(rows []experiment.Record) []experiment.Record {
+			rows = pairedResourceFixture(t, rows)
+			var template struct {
+				Identity experiment.ProcessIdentity `json:"identity"`
+				Spec     experiment.ProcessSpec     `json:"spec"`
+			}
+			for _, row := range rows {
+				if row.Source == "node" && row.Kind == "process.start" {
+					require.NoError(t, json.Unmarshal(row.Data, &template))
+					break
+				}
+			}
+			require.NotZero(t, template.Identity.PID)
+			makeProcess := func(
+				name string,
+				pid int,
+				startTicks uint64,
+				gate bool,
+			) (experiment.ProcessSpec, experiment.ProcessIdentity) {
+				spec := template.Spec
+				spec.Name = name
+				spec.Directory = directory
+				spec.StateDirectory = filepath.Join(directory, name)
+				spec.StartGate = gate
+				spec.InputFiles = map[string]string{
+					input: digest, config: configDigest, topology: topologyDigest,
+				}
+				identity := template.Identity
+				identity.PID = pid
+				identity.StartTicks = startTicks
+				identity.WorkingDirectory = directory
+				identity.Arguments = append(
+					[]string{spec.Executable},
+					spec.Arguments...,
+				)
+				return spec, identity
+			}
+			serverSpec, serverIdentity := makeProcess(
+				"server", 20, 30, false,
+			)
+			explorerSpec, explorerIdentity := makeProcess(
+				"explorer", 21, 31, true,
+			)
+			makeNode := func(
+				spec experiment.ProcessSpec,
+				address string,
+			) resourceNodePlan {
+				node := resourceNodePlan{
+					Process: spec, Mode: "managed", StatePolicy: "fresh",
+					NtC: filepath.Join(directory, spec.Name+".socket"),
+				}
+				node.Endpoint.Name = spec.Name
+				node.Endpoint.Address = address
+				node.Endpoint.IsDingo = true
+				return node
+			}
+			plan := resourcePlan{
+				ArtifactDirectory: directory,
+				Version:           1,
+				ID:                "prepared-chainsync-fixture",
+				NetworkMagic:      764824073,
+				MeasurementNS:     int64(3 * time.Second),
+				ReadinessNS:       int64(time.Second),
+				DrainNS:           int64(time.Second),
+				HostCachePolicy:   "uncontrolled",
+				Nodes: []resourceNodePlan{
+					makeNode(serverSpec, "127.0.0.1:3001"),
+					makeNode(explorerSpec, "127.0.0.1:3002"),
+				},
+				Workload:  "chainsync",
+				IOProfile: &profile,
+				ChainSyncPrepared: &resourceChainSyncPreparedPlan{
+					ChainDBServer: "server", Explorer: "explorer",
+				},
+			}
+			roles := preparedChainSyncRoles{
+				ChainDBServer: profile.ChainSync.ChainDBServer.CertifiedPrefix,
+				Explorer:      profile.ChainSync.Explorer.CertifiedPrefix,
+			}
+			point := profile.ChainSync.ChainDBServer.CertifiedPrefix.Tip
+			measurement := preparedChainSyncMeasurement{
+				Target: point, NtNObserved: point, NtCObserved: point,
+				DurationNS: int64(3 * time.Second),
+			}
+			var (
+				collectorPrefix, collectorSamples, collectorFinal []experiment.Record
+				hostFinal, start, end                             experiment.Record
+				serverPrefix, serverSamples, serverFinal          []experiment.Record
+				explorerPrefix, explorerSamples, explorerFinal    []experiment.Record
+				serverStreams, explorerStreams                    []experiment.Record
+			)
+			for _, row := range rows[1:] {
+				switch {
+				case row.Source == "controller" && row.Kind == "trial.measurement.start":
+					start = row
+				case row.Source == "controller" && row.Kind == "trial.measurement.end":
+					end = row
+				case row.Kind == "host.clock.final":
+					hostFinal = row
+				case row.Source == "benchmark-collector" && row.Kind == "resource.sample":
+					collectorSamples = append(collectorSamples, row)
+				case row.Source == "benchmark-collector" && row.Kind == "resource.sampler.final":
+					collectorFinal = append(collectorFinal, row)
+				case row.Source == "benchmark-collector" ||
+					row.Source == "controller" && row.Kind == "collector.declaration":
+					collectorPrefix = append(collectorPrefix, row)
+				case row.Source == "node" || strings.HasPrefix(row.Source, "node."):
+					serverRow := preparedChainSyncNodeRow(
+						t,
+						directory,
+						row,
+						"server",
+						serverSpec,
+						serverIdentity,
+					)
+					explorerRow := preparedChainSyncNodeRow(
+						t,
+						directory,
+						row,
+						"explorer",
+						explorerSpec,
+						explorerIdentity,
+					)
+					switch row.Kind {
+					case "process.start", "resource.sampler.start":
+						serverPrefix = append(serverPrefix, serverRow)
+						explorerPrefix = append(explorerPrefix, explorerRow)
+					case "resource.sample":
+						serverSamples = append(serverSamples, serverRow)
+						explorerSamples = append(explorerSamples, explorerRow)
+					case "resource.sampler.final":
+						serverFinal = append(serverFinal, serverRow)
+						explorerFinal = append(explorerFinal, explorerRow)
+					default:
+						serverStreams = append(serverStreams, serverRow)
+						explorerStreams = append(
+							explorerStreams,
+							explorerRow,
+						)
+					}
+				}
+			}
+			require.NotEmpty(t, collectorSamples)
+			require.NotEmpty(t, serverSamples)
+			require.NotEmpty(t, explorerSamples)
+			prepared := experiment.Record{
+				Source: "controller", Kind: "trial.prepared",
+				Data: fixtureJSON(t, roles),
+			}
+			ready := experiment.Record{
+				Source: "controller", Kind: "trial.ready",
+				Data: fixtureJSON(t, roles),
+			}
+			completion := experiment.Record{
+				Source: "controller",
+				Kind:   "trial.measurement.chainsync_prepared",
+				Data:   fixtureJSON(t, measurement),
+			}
+			result := []experiment.Record{{
+				Source: "controller", Kind: "trial.preparation",
+				Data: fixturePreparedPlanJSON(t, plan),
+			}}
+			result = append(result, collectorPrefix...)
+			result = append(result, collectorSamples[0], prepared)
+			result = append(result, serverPrefix...)
+			result = append(result, serverSamples[0])
+			result = append(result, explorerPrefix...)
+			result = append(result, explorerSamples[0], ready, start)
+			result = append(result, collectorSamples[1:]...)
+			result = append(result, serverSamples[1:]...)
+			result = append(result, explorerSamples[1:]...)
+			result = append(result, completion, end)
+			result = append(result, serverFinal...)
+			result = append(result, explorerFinal...)
+			result = append(result, collectorFinal...)
+			result = append(result, serverStreams...)
+			result = append(result, explorerStreams...)
+			result = append(result, hostFinal)
+			if edit != nil {
+				result = edit(result)
+			}
+			return result
+		},
+	)
+}
+
+func TestPreparedChainSyncRecordingRequiresCompleteTruthfulLifecycle(
+	t *testing.T,
+) {
+	t.Parallel()
+	valid := preparedChainSyncRecordingFixture(t, nil)
+	result, err := ReadResourceRecording(valid)
+	require.NoError(t, err)
+	require.Len(t, result.Nodes, 2)
+	require.NotNil(t, result.Collector)
+	require.NotNil(t, result.HostClock)
+	require.NoError(t, WriteResourceRecording(valid))
+	_, err = os.Stat(filepath.Join(valid, "resources.json"))
+	require.NoError(t, err)
+	replayRoot := t.TempDir()
+	for _, name := range []string{
+		"resolved-chainsync-profile.json",
+		"config.json",
+		"topology.json",
+	} {
+		raw, readErr := os.ReadFile(filepath.Join(valid, name))
+		require.NoError(t, readErr)
+		require.NoError(
+			t,
+			os.WriteFile(filepath.Join(replayRoot, name), raw, 0o600),
+		)
+	}
+	replayed, err := readResourceRecording(valid, replayRoot)
+	require.NoError(t, err)
+	require.Len(t, replayed.Nodes, 2)
+
+	for _, name := range []string{
+		"relative process input",
+		"malformed process input digest",
+		"reserved controller gate argument",
+		"wrong config bytes",
+		"wrong topology bytes",
+		"missing preparation",
+		"mutated preparation",
+		"missing readiness",
+		"mutated readiness",
+		"generic peer",
+		"generic generator",
+		"generic generator prelaunch",
+		"generic action",
+		"generic genesis baseline",
+		"generic IO analysis",
+		"generic Plutus check",
+		"generic body archive",
+		"generic termination",
+		"generic UTC requirement",
+		"generic stability requirement",
+		"generic body queue",
+		"generic initial UTxO requirement",
+		"generic stake delegators",
+		"generic minimum blocks",
+		"generic epoch transitions",
+		"actual NtN point",
+		"actual NtC point",
+		"process before preparation",
+		"readiness before baseline",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			directory := preparedChainSyncRecordingFixture(
+				t,
+				func(rows []experiment.Record) []experiment.Record {
+					find := func(kind string) int {
+						return slices.IndexFunc(
+							rows,
+							func(row experiment.Record) bool {
+								return row.Kind == kind
+							},
+						)
+					}
+					remove := func(index int) []experiment.Record {
+						require.NotEqual(t, -1, index)
+						return append(rows[:index], rows[index+1:]...)
+					}
+					mutateRoles := func(kind string) {
+						index := find(kind)
+						require.NotEqual(t, -1, index)
+						var roles preparedChainSyncRoles
+						require.NoError(
+							t,
+							json.Unmarshal(rows[index].Data, &roles),
+						)
+						roles.Explorer.Tip.Hash = strings.Repeat("f", 64)
+						rows[index].Data = fixtureJSON(t, roles)
+					}
+					mutatePlan := func(change func(*resourcePlan)) {
+						index := find("trial.preparation")
+						require.NotEqual(t, -1, index)
+						var plan resourcePlan
+						require.NoError(
+							t,
+							json.Unmarshal(rows[index].Data, &plan),
+						)
+						change(&plan)
+						rows[index].Data = fixturePreparedPlanJSON(t, plan)
+					}
+					mutateNodeProcess := func(
+						change func(*experiment.ProcessSpec),
+					) {
+						var updated experiment.ProcessSpec
+						mutatePlan(func(plan *resourcePlan) {
+							change(&plan.Nodes[0].Process)
+							updated = plan.Nodes[0].Process
+						})
+						index := slices.IndexFunc(
+							rows,
+							func(row experiment.Record) bool {
+								return row.Source == updated.Name &&
+									row.Kind == "process.start"
+							},
+						)
+						require.NotEqual(t, -1, index)
+						var process struct {
+							Identity experiment.ProcessIdentity `json:"identity"`
+							Spec     experiment.ProcessSpec     `json:"spec"`
+						}
+						require.NoError(
+							t,
+							json.Unmarshal(rows[index].Data, &process),
+						)
+						process.Spec = updated
+						process.Identity.Arguments = append(
+							[]string{updated.Executable},
+							updated.Arguments...,
+						)
+						rows[index].Data = fixtureJSON(t, process)
+						for rowIndex := range rows {
+							if rows[rowIndex].Source != updated.Name ||
+								rows[rowIndex].Kind != "resource.sample" {
+								continue
+							}
+							var sample experiment.ResourceSample
+							require.NoError(
+								t,
+								json.Unmarshal(rows[rowIndex].Data, &sample),
+							)
+							sample.Identity = process.Identity
+							rows[rowIndex].Data = fixtureJSON(t, sample)
+						}
+					}
+					inputPath := func(base string) string {
+						index := find("trial.preparation")
+						require.NotEqual(t, -1, index)
+						var plan resourcePlan
+						require.NoError(
+							t,
+							json.Unmarshal(rows[index].Data, &plan),
+						)
+						for path := range plan.Nodes[0].Process.InputFiles {
+							if filepath.Base(path) == base {
+								return path
+							}
+						}
+						t.Fatalf("missing process input %q", base)
+						return ""
+					}
+					switch name {
+					case "relative process input":
+						mutateNodeProcess(func(process *experiment.ProcessSpec) {
+							path := ""
+							for candidate := range process.InputFiles {
+								if filepath.Base(candidate) == "config.json" {
+									path = candidate
+								}
+							}
+							require.NotEmpty(t, path)
+							digest := process.InputFiles[path]
+							delete(process.InputFiles, path)
+							process.InputFiles["config.json"] = digest
+						})
+					case "malformed process input digest":
+						mutateNodeProcess(func(process *experiment.ProcessSpec) {
+							process.InputFiles[filepath.Join(
+								process.Directory,
+								"malformed.input",
+							)] = strings.Repeat("g", 64)
+						})
+					case "reserved controller gate argument":
+						mutateNodeProcess(func(process *experiment.ProcessSpec) {
+							process.Arguments = append(
+								process.Arguments,
+								"--controller-start-gate=reserved",
+							)
+						})
+					case "wrong config bytes":
+						require.NoError(
+							t,
+							os.WriteFile(
+								inputPath("config.json"),
+								[]byte("changed"),
+								0o600,
+							),
+						)
+					case "wrong topology bytes":
+						require.NoError(
+							t,
+							os.WriteFile(
+								inputPath("topology.json"),
+								[]byte("changed"),
+								0o600,
+							),
+						)
+					case "missing preparation":
+						return remove(find("trial.prepared"))
+					case "mutated preparation":
+						mutateRoles("trial.prepared")
+					case "missing readiness":
+						return remove(find("trial.ready"))
+					case "mutated readiness":
+						mutateRoles("trial.ready")
+					case "generic peer":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.Peer = &experiment.PeerPlan{}
+						})
+					case "generic generator":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.Generator = &experiment.GeneratorPlan{}
+						})
+					case "generic generator prelaunch":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.GeneratorPrelaunch = &struct{}{}
+						})
+					case "generic action":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.Actions = []runtimeAction{{Kind: "snapshot"}}
+						})
+					case "generic genesis baseline":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.GeneratedGenesisBaseline = &struct{}{}
+						})
+					case "generic IO analysis":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.IOAnalysis = &experiment.IOAnalysisPlan{}
+						})
+					case "generic Plutus check":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.Plutus = []json.RawMessage{
+								json.RawMessage(`{}`),
+							}
+						})
+					case "generic body archive":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.BodyArchive = []experiment.BlockArtifact{{}}
+						})
+					case "generic termination":
+						mutatePlan(func(plan *resourcePlan) {
+							target := uint64(42)
+							plan.Termination = &experiment.ChainTermination{
+								SlotSynced: &target,
+							}
+						})
+					case "generic UTC requirement":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.RequireUTC = true
+							plan.ClockUncertaintyNS = 1
+						})
+					case "generic stability requirement":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.StabilityBlocks = 1
+						})
+					case "generic body queue":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.BodyQueueCapacity = 1
+						})
+					case "generic initial UTxO requirement":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.MinimumInitialUTxOEntries = 1
+						})
+					case "generic stake delegators":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.GeneratedStakeDelegators = 1
+						})
+					case "generic minimum blocks":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.MinimumNewBlocks = 1
+						})
+					case "generic epoch transitions":
+						mutatePlan(func(plan *resourcePlan) {
+							plan.MinimumEpochTransitions = 1
+						})
+					case "actual NtN point", "actual NtC point":
+						index := find(
+							"trial.measurement.chainsync_prepared",
+						)
+						require.NotEqual(t, -1, index)
+						var measured preparedChainSyncMeasurement
+						require.NoError(
+							t,
+							json.Unmarshal(rows[index].Data, &measured),
+						)
+						if name == "actual NtN point" {
+							measured.NtNObserved.Hash = strings.Repeat("e", 64)
+						} else {
+							measured.NtCObserved.Hash = strings.Repeat("e", 64)
+						}
+						rows[index].Data = fixtureJSON(t, measured)
+					case "process before preparation":
+						prepared := find("trial.prepared")
+						process := slices.IndexFunc(
+							rows,
+							func(row experiment.Record) bool {
+								return row.Kind == "process.start"
+							},
+						)
+						require.NotEqual(t, -1, prepared)
+						require.NotEqual(t, -1, process)
+						rows[prepared], rows[process] = rows[process], rows[prepared]
+					case "readiness before baseline":
+						ready := find("trial.ready")
+						baseline := slices.IndexFunc(
+							rows,
+							func(row experiment.Record) bool {
+								return row.Source == "explorer" &&
+									row.Kind == "resource.sample"
+							},
+						)
+						require.NotEqual(t, -1, ready)
+						require.NotEqual(t, -1, baseline)
+						rows[ready], rows[baseline] = rows[baseline], rows[ready]
+					}
+					return rows
+				},
+			)
+			result, err := ReadResourceRecording(directory)
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.NoFileExists(t, filepath.Join(directory, "resources.json"))
+		})
+	}
 }
 
 func TestResourceRecordingReducesNativeAndReferenceCounters(t *testing.T) {

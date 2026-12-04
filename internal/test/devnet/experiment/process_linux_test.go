@@ -396,7 +396,23 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 	require.ErrorContains(t, err, "interval")
 	sampling, cancelSampling := context.WithCancel(ctx)
 	result := make(chan error, 1)
-	go func() { result <- SampleResources(sampling, p, j, false, 0) }()
+	baseline := make(chan time.Time, 1)
+	go func() {
+		result <- SampleResourcesWithBaseline(
+			sampling,
+			p,
+			j,
+			false,
+			0,
+			baseline,
+		)
+	}()
+	select {
+	case at := <-baseline:
+		require.False(t, at.IsZero())
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	timer := time.NewTimer(2200 * time.Millisecond)
 	select {
 	case <-timer.C:

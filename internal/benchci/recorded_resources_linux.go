@@ -18,6 +18,7 @@ package benchci
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 )
 
@@ -152,35 +154,64 @@ func writeResourceRecording(
 
 type resourceNodePlan struct {
 	Process                  experiment.ProcessSpec               `json:"process"`
+	ProfileName              string                               `json:"profile_name"`
 	Mode                     string                               `json:"mode"`
 	PID                      int                                  `json:"pid"`
 	Eligible                 bool                                 `json:"eligible"`
 	RequireNative            bool                                 `json:"require_native"`
+	StatePolicy              string                               `json:"state_policy"`
 	NtC                      string                               `json:"ntc"`
+	RequiredPoint            *json.RawMessage                     `json:"required_point"`
+	Outcomes                 *json.RawMessage                     `json:"expected_outcomes"`
 	MempoolSampling          *experiment.MempoolSampling          `json:"mempool_sampling,omitempty"`
 	GoRuntimeSampling        *experiment.GoRuntimeSampling        `json:"go_runtime_sampling,omitempty"`
 	ReferenceTxConfiguration *experiment.ReferenceTxConfiguration `json:"reference_tx_configuration,omitempty"`
 	ReferenceEventLog        *experiment.ReferenceEventLog        `json:"reference_eventlog,omitempty"`
 	Endpoint                 struct {
+		Name        string `json:"Name"`
+		Address     string `json:"Address"`
 		Role        string `json:"Role"`
 		IsDingo     bool   `json:"IsDingo"`
 		IsReference bool   `json:"IsReference"`
+		Container   string `json:"Container"`
 	} `json:"endpoint"`
 }
 
+type resourceChainSyncPreparedPlan struct {
+	ChainDBServer string `json:"chaindb_server"`
+	Explorer      string `json:"explorer"`
+}
+
 type resourcePlan struct {
-	Actions            []runtimeAction                 `json:"actions"`
-	ArtifactDirectory  string                          `json:"artifact_directory"`
-	Version            int                             `json:"version"`
-	ID                 string                          `json:"id"`
-	MeasurementNS      int64                           `json:"measurement_ns"`
-	RequireUTC         bool                            `json:"require_utc"`
-	ClockUncertaintyNS int64                           `json:"clock_uncertainty_ns"`
-	Nodes              []resourceNodePlan              `json:"nodes"`
-	Generator          *experiment.GeneratorPlan       `json:"generator"`
-	Peer               *experiment.PeerPlan            `json:"peer"`
-	IOProfile          *experiment.IOProfileResolution `json:"io_profile"`
-	Termination        *experiment.ChainTermination    `json:"termination"`
+	Actions                   []runtimeAction                 `json:"actions"`
+	ArtifactDirectory         string                          `json:"artifact_directory"`
+	Version                   int                             `json:"version"`
+	ID                        string                          `json:"id"`
+	NetworkMagic              uint32                          `json:"network_magic"`
+	MeasurementNS             int64                           `json:"measurement_ns"`
+	ReadinessNS               int64                           `json:"readiness_ns"`
+	DrainNS                   int64                           `json:"drain_ns"`
+	HostCachePolicy           string                          `json:"host_cache_policy"`
+	RequireUTC                bool                            `json:"require_utc"`
+	ClockUncertaintyNS        int64                           `json:"clock_uncertainty_ns"`
+	StabilityBlocks           uint64                          `json:"stability_blocks"`
+	BodyQueueCapacity         int                             `json:"body_queue_capacity"`
+	Nodes                     []resourceNodePlan              `json:"nodes"`
+	Peer                      *experiment.PeerPlan            `json:"peer"`
+	Workload                  string                          `json:"workload"`
+	Generator                 *experiment.GeneratorPlan       `json:"generator"`
+	GeneratorPrelaunch        *struct{}                       `json:"generator_prelaunch"`
+	GeneratedGenesisBaseline  *struct{}                       `json:"generated_genesis_baseline"`
+	MinimumInitialUTxOEntries uint64                          `json:"minimum_initial_utxo_entries"`
+	GeneratedStakeDelegators  uint64                          `json:"generated_stake_delegators"`
+	MinimumNewBlocks          uint64                          `json:"minimum_new_blocks"`
+	MinimumEpochTransitions   uint64                          `json:"minimum_epoch_transitions"`
+	Termination               *experiment.ChainTermination    `json:"termination"`
+	Plutus                    []json.RawMessage               `json:"plutus"`
+	BodyArchive               []experiment.BlockArtifact      `json:"body_archive"`
+	IOProfile                 *experiment.IOProfileResolution `json:"io_profile"`
+	IOAnalysis                *experiment.IOAnalysisPlan      `json:"io_analysis"`
+	ChainSyncPrepared         *resourceChainSyncPreparedPlan  `json:"chainsync_prepared"`
 }
 
 type resourceTermination struct {
@@ -193,6 +224,180 @@ type resourceTermination struct {
 			Block uint64 `json:"block"`
 		} `json:"tip"`
 	} `json:"snapshots"`
+}
+
+type preparedChainSyncMeasurement struct {
+	Target      mithrilidentity.Point `json:"target"`
+	NtNObserved mithrilidentity.Point `json:"ntn_observed"`
+	NtCObserved mithrilidentity.Point `json:"ntc_observed"`
+	DurationNS  int64                 `json:"duration_ns"`
+}
+
+type preparedChainSyncRoles struct {
+	ChainDBServer mithrilidentity.Prefix `json:"chaindb_server"`
+	Explorer      mithrilidentity.Prefix `json:"explorer"`
+}
+
+func preparedResourcePathContains(root, path string, allowEqual bool) bool {
+	relative, err := filepath.Rel(root, path)
+	if err != nil || filepath.IsAbs(relative) {
+		return false
+	}
+	if relative == "." {
+		return allowEqual
+	}
+	return relative != ".." &&
+		!strings.HasPrefix(relative, ".."+string(os.PathSeparator))
+}
+
+func validatePreparedChainSyncPlan(plan resourcePlan) error {
+	if plan.ChainSyncPrepared == nil {
+		return nil
+	}
+	if plan.Version != 1 || plan.ID == "" ||
+		!filepath.IsAbs(plan.ArtifactDirectory) ||
+		plan.NetworkMagic != 764824073 || plan.MeasurementNS <= 0 ||
+		plan.ReadinessNS <= 0 || plan.DrainNS <= 0 ||
+		plan.HostCachePolicy != "uncontrolled" || plan.Workload != "chainsync" {
+		return errors.New("incomplete prepared ChainSync trial declaration")
+	}
+	if plan.Peer != nil || plan.Generator != nil ||
+		plan.GeneratorPrelaunch != nil ||
+		plan.GeneratedGenesisBaseline != nil || plan.IOAnalysis != nil ||
+		len(plan.Actions) != 0 || len(plan.Plutus) != 0 ||
+		len(plan.BodyArchive) != 0 || plan.Termination != nil ||
+		plan.RequireUTC || plan.ClockUncertaintyNS != 0 ||
+		plan.StabilityBlocks != 0 || plan.BodyQueueCapacity != 0 ||
+		plan.MinimumInitialUTxOEntries != 0 ||
+		plan.GeneratedStakeDelegators != 0 || plan.MinimumNewBlocks != 0 ||
+		plan.MinimumEpochTransitions != 0 {
+		return errors.New(
+			"prepared ChainSync cannot include a generic workload lifecycle",
+		)
+	}
+	if plan.IOProfile == nil || plan.IOProfile.Scenario != "chainsync" ||
+		plan.IOProfile.ChainSync == nil ||
+		!strings.HasSuffix(plan.IOProfile.Name, "-notracer") {
+		return errors.New(
+			"prepared ChainSync lacks its no-tracer IO profile declaration",
+		)
+	}
+	roles := map[string]string{
+		plan.ChainSyncPrepared.ChainDBServer: experiment.IOProfileChainSyncRoleChainDBServer,
+		plan.ChainSyncPrepared.Explorer:      experiment.IOProfileChainSyncRoleExplorer,
+	}
+	if len(roles) != 2 || len(plan.Nodes) != 2 {
+		return errors.New(
+			"prepared ChainSync requires two distinct role bindings",
+		)
+	}
+	artifact := filepath.Clean(plan.ArtifactDirectory)
+	stateRoots := make([]string, 0, 2)
+	addresses := make(map[string]bool, 2)
+	sockets := make(map[string]bool, 2)
+	seen := make(map[string]bool, 2)
+	for _, node := range plan.Nodes {
+		role, ok := roles[node.Process.Name]
+		state := filepath.Clean(node.Process.StateDirectory)
+		if !ok || seen[role] || node.Mode != "managed" || node.PID != 0 ||
+			node.StatePolicy != "fresh" || node.Eligible ||
+			node.RequireNative || node.ProfileName != "" ||
+			node.RequiredPoint != nil || node.Outcomes != nil ||
+			node.MempoolSampling != nil || node.GoRuntimeSampling != nil ||
+			node.ReferenceTxConfiguration != nil ||
+			node.ReferenceEventLog != nil || !node.Endpoint.IsDingo ||
+			node.Endpoint.IsReference ||
+			node.Endpoint.Name != node.Process.Name ||
+			node.Endpoint.Address == "" || node.Endpoint.Role != "" ||
+			node.Endpoint.Container != "" || node.NtC == "" ||
+			!preparedResourcePathContains(artifact, state, false) ||
+			node.Process.StartGate !=
+				(role == experiment.IOProfileChainSyncRoleExplorer) ||
+			addresses[node.Endpoint.Address] || sockets[node.NtC] {
+			return errors.New(
+				"prepared ChainSync node differs from its exact Dingo role",
+			)
+		}
+		for _, other := range stateRoots {
+			if preparedResourcePathContains(other, state, true) ||
+				preparedResourcePathContains(state, other, true) {
+				return errors.New("prepared ChainSync state roots overlap")
+			}
+		}
+		stateRoots = append(stateRoots, state)
+		addresses[node.Endpoint.Address] = true
+		sockets[node.NtC] = true
+		seen[role] = true
+	}
+	if len(seen) != 2 {
+		return errors.New("prepared ChainSync role binding is incomplete")
+	}
+	return nil
+}
+
+func validatePreparedChainSyncMeasurement(
+	plan resourcePlan,
+	observed *preparedChainSyncMeasurement,
+	windowNS int64,
+) error {
+	if plan.ChainSyncPrepared == nil {
+		if observed != nil {
+			return errors.New(
+				"prepared ChainSync completion lacks its declared lifecycle",
+			)
+		}
+		return nil
+	}
+	if plan.Termination != nil || plan.IOProfile == nil ||
+		plan.IOProfile.ChainSync == nil || observed == nil ||
+		windowNS <= 0 || windowNS > plan.MeasurementNS ||
+		observed.DurationNS != windowNS {
+		return errors.New(
+			"prepared ChainSync completion lacks a positive bounded measurement window",
+		)
+	}
+	bindings := map[string]bool{
+		plan.ChainSyncPrepared.ChainDBServer: false,
+		plan.ChainSyncPrepared.Explorer:      false,
+	}
+	if len(bindings) != 2 || len(plan.Nodes) != 2 {
+		return errors.New(
+			"prepared ChainSync completion lacks two distinct Dingo role bindings",
+		)
+	}
+	for _, node := range plan.Nodes {
+		if _, ok := bindings[node.Process.Name]; !ok ||
+			bindings[node.Process.Name] || node.Mode != "managed" ||
+			node.PID != 0 || node.Eligible || node.RequireNative ||
+			node.MempoolSampling != nil || node.GoRuntimeSampling != nil ||
+			node.ReferenceTxConfiguration != nil ||
+			node.ReferenceEventLog != nil || !node.Endpoint.IsDingo ||
+			node.Endpoint.IsReference ||
+			node.Process.StartGate !=
+				(node.Process.Name == plan.ChainSyncPrepared.Explorer) {
+			return errors.New(
+				"prepared ChainSync completion differs from its Dingo role bindings",
+			)
+		}
+		bindings[node.Process.Name] = true
+	}
+	expected := plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix.Tip
+	digest, err := hex.DecodeString(expected.Hash)
+	if err != nil || len(digest) != 32 ||
+		expected.Hash != strings.ToLower(expected.Hash) ||
+		expected.Slot == 0 ||
+		expected.Slot != plan.IOProfile.ChainSync.ShutdownOnSlotSynced {
+		return errors.New(
+			"prepared ChainSync profile lacks an exact terminal full point",
+		)
+	}
+	if observed.Target != expected || observed.NtNObserved != expected ||
+		observed.NtCObserved != expected {
+		return errors.New(
+			"prepared ChainSync completion differs from its exact terminal full point",
+		)
+	}
+	return nil
 }
 
 func validateResourceTermination(
@@ -216,7 +421,8 @@ func validateResourceTermination(
 		compatibleActions = compatibleActions && action.Kind == "snapshot" &&
 			action.AtSlot != nil && action.EverySlots > 0
 	}
-	if plan.IOProfile == nil || !compatibleActions || plan.Peer != nil || observed == nil ||
+	if plan.IOProfile == nil || !compatibleActions || plan.Peer != nil ||
+		observed == nil ||
 		windowNS > plan.MeasurementNS {
 		return errors.New(
 			"selected-chain termination lacks a bounded compatible measurement window",
@@ -264,19 +470,7 @@ func validateResourceTermination(
 	return nil
 }
 
-func relocatedIOProfile(
-	profile experiment.IOProfileResolution,
-	declaredInputs map[string]string,
-	plan resourcePlan,
-	inputRoot string,
-) (experiment.IOProfileResolution, map[string]string, error) {
-	if inputRoot == "" {
-		return profile, declaredInputs, nil
-	}
-	inputRoot, err := filepath.Abs(inputRoot)
-	if err != nil {
-		return profile, nil, err
-	}
+func resourcePlanProcesses(plan *resourcePlan) []*experiment.ProcessSpec {
 	processes := make([]*experiment.ProcessSpec, 0, len(plan.Nodes)+2)
 	for index := range plan.Nodes {
 		processes = append(processes, &plan.Nodes[index].Process)
@@ -287,48 +481,108 @@ func relocatedIOProfile(
 	if plan.Peer != nil {
 		processes = append(processes, &plan.Peer.Process)
 	}
-	originalRoot := ""
+	return processes
+}
+
+func validateResourceProcessDeclarations(plan *resourcePlan) error {
+	for _, process := range resourcePlanProcesses(plan) {
+		if err := process.ValidateDeclaration(); err != nil {
+			return fmt.Errorf("process %q declaration: %w", process.Name, err)
+		}
+	}
+	return nil
+}
+
+func verifiedResourceInputs(
+	processes []*experiment.ProcessSpec,
+	inputRoot string,
+) (map[string]string, func(string) (string, error), error) {
+	declaredInputs := make(map[string]string)
+	inputProcesses := make([]*experiment.ProcessSpec, 0, len(processes))
 	for _, process := range processes {
-		if !filepath.IsAbs(process.Directory) {
-			return profile, nil, errors.New(
-				"IO profile process lacks an absolute input directory",
-			)
+		if len(process.InputFiles) != 0 {
+			inputProcesses = append(inputProcesses, process)
 		}
-		if originalRoot == "" {
-			originalRoot = filepath.Clean(process.Directory)
-		} else if originalRoot != filepath.Clean(process.Directory) {
-			return profile, nil, errors.New(
-				"IO profile processes have different input directory roots",
-			)
+		for path, digest := range process.InputFiles {
+			if previous := declaredInputs[path]; previous != "" &&
+				previous != digest {
+				return nil, nil, errors.New(
+					"resource plan disagrees on an input digest",
+				)
+			}
+			declaredInputs[path] = digest
 		}
 	}
-	if originalRoot == "" {
-		return profile, nil, errors.New("IO profile has no process input root")
-	}
-	relocate := func(path string) (string, error) {
-		relative, err := filepath.Rel(originalRoot, path)
-		if err != nil || !filepath.IsAbs(path) || relative == "." ||
-			relative == ".." || strings.HasPrefix(relative, "../") {
-			return "", errors.New(
-				"IO profile input escapes declared directory",
-			)
+	relocate := func(path string) (string, error) { return path, nil }
+	if inputRoot != "" {
+		var err error
+		inputRoot, err = filepath.Abs(inputRoot)
+		if err != nil {
+			return nil, nil, err
 		}
-		return filepath.Join(inputRoot, relative), nil
+		originalRoot := ""
+		for _, process := range inputProcesses {
+			if !filepath.IsAbs(process.Directory) {
+				return nil, nil, errors.New(
+					"process lacks an absolute input directory",
+				)
+			}
+			if originalRoot == "" {
+				originalRoot = filepath.Clean(process.Directory)
+			} else if originalRoot != filepath.Clean(process.Directory) {
+				return nil, nil, errors.New(
+					"processes have different input directory roots",
+				)
+			}
+		}
+		if originalRoot == "" && len(declaredInputs) != 0 {
+			return nil, nil, errors.New("resource plan has no process input root")
+		}
+		relocate = func(path string) (string, error) {
+			relative, err := filepath.Rel(originalRoot, path)
+			if err != nil || !filepath.IsAbs(path) || relative == "." ||
+				relative == ".." || strings.HasPrefix(
+				relative,
+				".."+string(os.PathSeparator),
+			) {
+				return "", errors.New(
+					"process input escapes declared directory",
+				)
+			}
+			return filepath.Join(inputRoot, relative), nil
+		}
 	}
 	relocated := make(map[string]string, len(declaredInputs))
 	for path, digest := range declaredInputs {
 		resolved, err := relocate(path)
 		if err != nil {
-			return profile, nil, err
+			return nil, nil, err
 		}
 		if previous := relocated[resolved]; previous != "" &&
 			previous != digest {
-			return profile, nil, errors.New(
-				"relocated IO profile inputs have conflicting digests",
+			return nil, nil, errors.New(
+				"relocated process inputs have conflicting digests",
 			)
 		}
 		relocated[resolved] = digest
 	}
+	for path, want := range relocated {
+		got, err := experiment.FileSHA256(path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("process input %s: %w", path, err)
+		}
+		if got != want {
+			return nil, nil, fmt.Errorf("process input digest mismatch: %s", path)
+		}
+	}
+	return relocated, relocate, nil
+}
+
+func relocatedIOProfile(
+	profile experiment.IOProfileResolution,
+	declaredInputs map[string]string,
+	relocate func(string) (string, error),
+) (experiment.IOProfileResolution, map[string]string, error) {
 	profile.Inputs = maps.Clone(profile.Inputs)
 	for name, input := range profile.Inputs {
 		if input.Disposition != "artifact" {
@@ -345,7 +599,7 @@ func relocatedIOProfile(
 		input.Path = resolved
 		profile.Inputs[name] = input
 	}
-	return profile, relocated, nil
+	return profile, declaredInputs, nil
 }
 
 type resourceNodeCapture struct {
@@ -397,6 +651,8 @@ func readResourceRecording(
 	var plan resourcePlan
 	var start, end *experiment.MeasurementBoundary
 	var termination *resourceTermination
+	var chainSyncMeasurement *preparedChainSyncMeasurement
+	var chainSyncPrepared, chainSyncReady *preparedChainSyncRoles
 	var startSequence uint64
 	var collector *resourceNodeCapture
 	var hostStart, hostFinal *experiment.HostClockPair
@@ -485,6 +741,91 @@ func readResourceRecording(
 				}
 				termination = &observed
 				return nil
+			case "trial.measurement.chainsync_prepared":
+				if result.Plan == nil || row.Source != "controller" ||
+					row.Session != 0 || start == nil || end != nil ||
+					chainSyncMeasurement != nil {
+					return errors.New(
+						"invalid or reordered prepared ChainSync completion",
+					)
+				}
+				if err := exactResourceFields(
+					row.Data,
+					"target",
+					"ntn_observed",
+					"ntc_observed",
+					"duration_ns",
+				); err != nil {
+					return err
+				}
+				var observed preparedChainSyncMeasurement
+				if err := json.Unmarshal(row.Data, &observed); err != nil {
+					return err
+				}
+				if err := exactDecodedResourceValue(
+					row.Data,
+					observed,
+				); err != nil {
+					return err
+				}
+				chainSyncMeasurement = &observed
+				return nil
+			case "trial.prepared", "trial.ready":
+				if result.Plan == nil || plan.ChainSyncPrepared == nil ||
+					row.Source != "controller" || row.Session != 0 ||
+					start != nil || end != nil {
+					return errors.New(
+						"invalid prepared ChainSync lifecycle declaration",
+					)
+				}
+				if err := exactResourceFields(
+					row.Data,
+					"chaindb_server",
+					"explorer",
+				); err != nil {
+					return err
+				}
+				var roles preparedChainSyncRoles
+				if err := json.Unmarshal(row.Data, &roles); err != nil {
+					return err
+				}
+				if err := exactDecodedResourceValue(row.Data, roles); err != nil {
+					return err
+				}
+				if row.Kind == "trial.prepared" {
+					if chainSyncPrepared != nil || chainSyncReady != nil {
+						return errors.New(
+							"duplicate or reordered prepared ChainSync declaration",
+						)
+					}
+					for _, declared := range plan.Nodes {
+						node := nodes[declared.Process.Name]
+						if node == nil || node.result.Identity.PID != 0 ||
+							len(node.result.Samples) != 0 {
+							return errors.New(
+								"prepared ChainSync declaration followed process startup",
+							)
+						}
+					}
+					chainSyncPrepared = &roles
+					return nil
+				}
+				if chainSyncPrepared == nil || chainSyncReady != nil {
+					return errors.New(
+						"duplicate or reordered prepared ChainSync readiness",
+					)
+				}
+				for _, declared := range plan.Nodes {
+					node := nodes[declared.Process.Name]
+					if node == nil || node.result.Identity.PID == 0 ||
+						node.anchor == nil || len(node.result.Samples) == 0 {
+						return errors.New(
+							"prepared ChainSync readiness lacks process baselines",
+						)
+					}
+				}
+				chainSyncReady = &roles
+				return nil
 			case "trial.preparation":
 				if result.Plan != nil || row.Source != "controller" ||
 					row.Session != 0 {
@@ -502,6 +843,12 @@ func readResourceRecording(
 					return errors.New(
 						"missing resource trial population, duration or clock bound",
 					)
+				}
+				if err := validateResourceProcessDeclarations(&plan); err != nil {
+					return err
+				}
+				if err := validatePreparedChainSyncPlan(plan); err != nil {
+					return err
 				}
 				result.Plan = bytes.Clone(row.Data)
 				for _, n := range plan.Nodes {
@@ -571,6 +918,12 @@ func readResourceRecording(
 							"duplicate or reordered measurement start",
 						)
 					}
+					if plan.ChainSyncPrepared != nil &&
+						(chainSyncPrepared == nil || chainSyncReady == nil) {
+						return errors.New(
+							"prepared ChainSync measurement precedes readiness",
+						)
+					}
 					start = &b
 					startSequence = row.Sequence
 				} else {
@@ -602,6 +955,9 @@ func readResourceRecording(
 						"collector identity conflicts with the declared node population",
 					)
 				}
+				if err := declaration.Process.ValidateDeclaration(); err != nil {
+					return fmt.Errorf("collector process declaration: %w", err)
+				}
 				collector = &resourceNodeCapture{
 					plan: resourceNodePlan{
 						Process: declaration.Process,
@@ -617,6 +973,14 @@ func readResourceRecording(
 				nodes[declaration.Process.Name] = collector
 			case "process.start", "process.attach":
 				if node := nodes[row.Source]; node != nil {
+					if plan.ChainSyncPrepared != nil && node != collector &&
+						(row.Kind != "process.start" ||
+							chainSyncPrepared == nil || chainSyncReady != nil ||
+							start != nil) {
+						return errors.New(
+							"prepared ChainSync process startup is reordered",
+						)
+					}
 					if err := node.process(row); err != nil {
 						return err
 					}
@@ -877,13 +1241,59 @@ func readResourceRecording(
 	if err != nil {
 		return nil, err
 	}
+	// Executable bytes are independently bound by each process identity row.
+	// Inputs are portable artifacts, so authenticate them at their replay root.
+	declaredProcesses := resourcePlanProcesses(&plan)
+	if collector != nil {
+		declaredProcesses = append(
+			declaredProcesses,
+			&collector.plan.Process,
+		)
+	}
+	relocatedInputs, relocateInput, err := verifiedResourceInputs(
+		declaredProcesses,
+		inputRoot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if plan.ChainSyncPrepared != nil {
+		expected := preparedChainSyncRoles{
+			ChainDBServer: plan.IOProfile.ChainSync.ChainDBServer.CertifiedPrefix,
+			Explorer:      plan.IOProfile.ChainSync.Explorer.CertifiedPrefix,
+		}
+		if chainSyncPrepared == nil || chainSyncReady == nil ||
+			*chainSyncPrepared != expected || *chainSyncReady != expected {
+			return nil, errors.New(
+				"prepared ChainSync lifecycle differs from its certified prefixes",
+			)
+		}
+		if collector == nil || hostStart == nil || hostFinal == nil {
+			return nil, errors.New(
+				"prepared ChainSync lifecycle lacks collector clock coverage",
+			)
+		}
+	}
 	if start == nil || end == nil || end.ScheduledNS <= start.ScheduledNS {
 		return nil, errors.New(
 			"missing or inconsistent native measurement window",
 		)
 	}
 	windowNS := end.ScheduledNS - start.ScheduledNS
-	if err := validateResourceTermination(
+	if err := validatePreparedChainSyncMeasurement(
+		plan,
+		chainSyncMeasurement,
+		windowNS,
+	); err != nil {
+		return nil, err
+	}
+	if plan.ChainSyncPrepared != nil {
+		if termination != nil {
+			return nil, errors.New(
+				"prepared ChainSync trial includes generic chain termination",
+			)
+		}
+	} else if err := validateResourceTermination(
 		plan,
 		termination,
 		windowNS,
@@ -1423,54 +1833,30 @@ func readResourceRecording(
 	var resolvedIOProfile *experiment.IOProfileResolution
 	if plan.IOProfile != nil {
 		eligible := []string{}
-		declaredInputs := map[string]string{}
 		for _, node := range plan.Nodes {
 			if node.Eligible {
 				eligible = append(eligible, node.Process.Name)
 			}
-			for path, digest := range node.Process.InputFiles {
-				if previous := declaredInputs[path]; previous != "" &&
-					previous != digest {
-					return nil, errors.New(
-						"resource plan disagrees on an IO profile input digest",
-					)
-				}
-				declaredInputs[path] = digest
-			}
 		}
-		processes := []*experiment.ProcessSpec{}
-		if plan.Generator != nil {
-			processes = append(processes, &plan.Generator.Process)
-		}
-		if plan.Peer != nil {
-			processes = append(processes, &plan.Peer.Process)
-		}
-		for _, process := range processes {
-			for path, digest := range process.InputFiles {
-				if previous := declaredInputs[path]; previous != "" &&
-					previous != digest {
-					return nil, errors.New(
-						"resource plan disagrees on an IO profile input digest",
-					)
-				}
-				declaredInputs[path] = digest
-			}
-		}
-		resolved, relocatedInputs, err := relocatedIOProfile(
+		resolved, profileInputs, err := relocatedIOProfile(
 			*plan.IOProfile,
-			declaredInputs,
-			plan,
-			inputRoot,
+			relocatedInputs,
+			relocateInput,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("IO profile declaration: %w", err)
 		}
 		resolvedIOProfile = &resolved
-		if err := resolved.Validate(
-			plan.MeasurementNS,
-			eligible,
-			relocatedInputs,
-		); err != nil {
+		if plan.ChainSyncPrepared != nil {
+			err = resolved.ValidatePreparedChainSync(profileInputs)
+		} else {
+			err = resolved.Validate(
+				plan.MeasurementNS,
+				eligible,
+				profileInputs,
+			)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("IO profile declaration: %w", err)
 		}
 		bindings := make(
@@ -1490,17 +1876,22 @@ func readResourceRecording(
 		if err := resolved.ValidateProcessSettings(bindings); err != nil {
 			return nil, fmt.Errorf("IO profile process settings: %w", err)
 		}
-		profileTermination, err := resolved.ChainTermination()
-		if err != nil {
-			return nil, fmt.Errorf("IO profile declaration: %w", err)
+		if plan.ChainSyncPrepared == nil {
+			profileTermination, err := resolved.ChainTermination()
+			if err != nil {
+				return nil, fmt.Errorf("IO profile declaration: %w", err)
+			}
+			if (profileTermination == nil) != (plan.Termination == nil) ||
+				profileTermination != nil &&
+					!profileTermination.Equal(*plan.Termination) {
+				return nil, errors.New(
+					"resource termination differs from its resolved IO profile",
+				)
+			}
 		}
-		if (profileTermination == nil) != (plan.Termination == nil) ||
-			profileTermination != nil &&
-				!profileTermination.Equal(*plan.Termination) {
-			return nil, errors.New(
-				"resource termination differs from its resolved IO profile",
-			)
-		}
+	}
+	if plan.ChainSyncPrepared != nil {
+		return &result, nil
 	}
 	ioFilters, err := reduceIOChainFilterAnalysis(
 		plan.IOProfile,
@@ -1549,6 +1940,47 @@ func requiredResourceFields(raw json.RawMessage, keys ...string) error {
 		if len(fields[key]) == 0 || bytes.Equal(fields[key], []byte("null")) {
 			return fmt.Errorf("resource recording lacks %s", key)
 		}
+	}
+	return nil
+}
+
+func exactResourceFields(raw json.RawMessage, keys ...string) error {
+	if err := requiredResourceFields(raw, keys...); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if len(fields) != len(keys) {
+		return errors.New("resource recording contains unexpected fields")
+	}
+	return nil
+}
+
+func exactDecodedResourceValue(raw json.RawMessage, value any) error {
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	var observed, expected any
+	for _, input := range []struct {
+		raw    []byte
+		result *any
+	}{
+		{raw: raw, result: &observed},
+		{raw: canonical, result: &expected},
+	} {
+		decoder := json.NewDecoder(bytes.NewReader(input.raw))
+		decoder.UseNumber()
+		if err = decoder.Decode(input.result); err != nil {
+			return err
+		}
+	}
+	if !reflect.DeepEqual(observed, expected) {
+		return errors.New(
+			"resource recording contains an incomplete or extended declaration",
+		)
 	}
 	return nil
 }

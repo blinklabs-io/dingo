@@ -159,28 +159,34 @@ its Workbench ledger snapshot slot is zero. These identities can be produced by
 `mithril.ResolveCertifiedImmutablePrefix`. The ordinary profile path still
 rejects chainsync before generic node-role, workload or fresh-state validation.
 An explicit `chainsync_prepared` plan admits the two `-notracer` profiles to a
-narrow Dingo-only certified-prefix sync lifecycle; it does not claim full IO
-profile execution or produce the profile's measurement and evidence set. The
-dedicated path rejects every unsupported measurement, sampler, native-capture,
-reference-node and generic-workload declaration. It requires attested Dingo
-configuration and exact loopback topology bytes, with no server upstream and
-only the declared server as the explorer's configured source. It registers and
-prepares both state directories, resolves the exact certified prefixes,
-materializes the server prefix and explorer subview, replays and attests both
-persisted full points, and closes the materialization before launch. It starts
-the server first and requires process, NtN, NtC and exact-point readiness. The
-explorer then exists behind a controller-owned pre-configuration gate so a
-process baseline can precede the recorded measurement boundary; only after that
-boundary succeeds may it read configuration, open state, or use networking.
-The gate does not itself provide the missing sampler or evidence lifecycle.
-Completion requires the exact shutdown slot and hash. Tracer-backed profiles
-and reference node execution remain unsupported rather than being treated as
-this Dingo-only lifecycle. The inventory records the two `-notracer` profiles as
-missing-contract only because their IO measurement and evidence lifecycle is
-not represented; their preparation, materialization and Dingo import binding
-are represented by the dedicated path. The tracer-backed profiles additionally
-remain missing-contract for their reference tracer and reference-node
-lifecycles. None of those inventory entries claims full profile execution.
+narrow Dingo-only certified-prefix sync lifecycle; it does not claim generic IO
+profile execution. The dedicated path rejects every unsupported sampler,
+native-capture, reference-node and generic-workload declaration. It requires
+attested Dingo configuration and exact loopback topology bytes, with no server
+upstream and only the declared server as the explorer's configured source. It
+registers and prepares both state directories, resolves the exact certified
+prefixes, materializes the server prefix and explorer subview, replays and
+attests both persisted full points, and closes the materialization before
+launch. It starts the server first and requires process, NtN, NtC and
+exact-point readiness. The explorer then exists behind a controller-owned
+pre-configuration gate. Collector and process samplers establish baselines
+before the typed measurement boundary; only after that boundary succeeds may
+the explorer read configuration, open state, or use networking. Completion
+records the actual NtN and NtC full points and independently verifies both
+against the exact shutdown slot and hash, with a positive duration within the
+declared watchdog. Artifact reduction also binds the prepared and ready prefix
+identities to the resolved roles and rejects any generic lifecycle declaration
+that the runner excludes. Samplers are joined before process shutdown, the
+final collector clock follows its resource sampler, and the sealed journal
+precedes artifact reduction. Tracer-backed profiles and
+reference node execution remain unsupported rather than being treated as this
+Dingo-only lifecycle. The inventory records the two `-notracer` profiles as
+missing-contract because their complete generic IO profile declarations remain
+unrepresented; their preparation, materialization, Dingo import, measurement
+and resource-evidence lifecycle are represented by the dedicated path. The
+tracer-backed profiles additionally remain missing-contract for their reference
+tracer and reference-node lifecycles. None of those inventory entries claims
+full profile execution.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to

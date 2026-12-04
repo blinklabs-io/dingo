@@ -1340,9 +1340,9 @@ func (p IOProfileResolution) Validate(
 
 // ValidatePreparedChainSync validates the pinned reference shape used by the
 // dedicated Dingo ChainSync lifecycle. The catalog remains missing-contract
-// because this narrow path does not collect the profiles' measurement and
-// evidence set; ordinary NetworkExperiment validation continues to reject
-// ChainSync profiles unless the dedicated preparation plan is present.
+// until the complete generic IO profile contract is represented; ordinary
+// NetworkExperiment validation continues to reject ChainSync profiles unless
+// the dedicated preparation plan is present.
 func (p IOProfileResolution) ValidatePreparedChainSync(
 	declaredInputs map[string]string,
 ) error {
@@ -1381,7 +1381,7 @@ func (p IOProfileResolution) ValidatePreparedChainSync(
 		p.Lifecycle.ShutdownTimeNS != nil ||
 		!p.ReferenceNode.emptyPreparedChainSync() {
 		return errors.New(
-			"prepared ChainSync does not execute declared IO measurement or evidence fields",
+			"prepared ChainSync includes unsupported generic IO profile fields",
 		)
 	}
 	if len(p.Inputs) != 1 {

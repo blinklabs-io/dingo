@@ -875,11 +875,15 @@ func TestReduceIOChainFiltersUsesRelocatedAttestedInputs(t *testing.T) {
 			InputFiles: declared,
 		},
 	}}}
+	relocated, relocate, err := verifiedResourceInputs(
+		resourcePlanProcesses(&plan),
+		relocatedRoot,
+	)
+	require.NoError(t, err)
 	resolved, relocated, err := relocatedIOProfile(
 		profile,
-		declared,
-		plan,
-		relocatedRoot,
+		relocated,
+		relocate,
 	)
 	require.NoError(t, err)
 	require.Equal(

@@ -222,12 +222,23 @@ type RawArtifact struct {
 	StoredSHA256 string `json:"stored_sha256"`
 }
 
-func (s ProcessSpec) validate() error {
+func validSHA256(value string) bool {
+	if len(value) != sha256.Size*2 || value != strings.ToLower(value) {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size
+}
+
+// ValidateDeclaration checks the portable shape of a process declaration.
+// It deliberately does not read the executable or inputs, so recording readers
+// can apply the same contract after relocating declared inputs.
+func (s ProcessSpec) ValidateDeclaration() error {
 	if s.Name == "" || strings.ContainsAny(s.Name, "/\\\x00") ||
 		!filepath.IsAbs(s.Executable) ||
 		!filepath.IsAbs(s.Directory) ||
 		!filepath.IsAbs(s.StateDirectory) ||
-		len(s.SHA256) != 64 ||
+		!validSHA256(s.SHA256) ||
 		s.Generation == 0 {
 		return errors.New("incomplete process specification")
 	}
@@ -237,11 +248,20 @@ func (s ProcessSpec) validate() error {
 		)
 	}
 	for path, want := range s.InputFiles {
-		if !filepath.IsAbs(path) || len(want) != 64 {
+		if !filepath.IsAbs(path) || !validSHA256(want) {
 			return errors.New(
 				"input identity requires an absolute path and SHA256",
 			)
 		}
+	}
+	return nil
+}
+
+func (s ProcessSpec) validate() error {
+	if err := s.ValidateDeclaration(); err != nil {
+		return err
+	}
+	for path, want := range s.InputFiles {
 		got, err := FileSHA256(path)
 		if err != nil {
 			return err
