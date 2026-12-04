@@ -2064,8 +2064,23 @@ func offchainFetchError(
 				url,
 			),
 		}
-	case doc.LastHTTPStatus > 0 &&
-		(doc.LastHTTPStatus < 200 || doc.LastHTTPStatus >= 300):
+	case strings.HasPrefix(
+		doc.LastError, models.OffchainFetchErrBadContentTypePrefix,
+	):
+		return &OffchainFetchErrorInfo{
+			Code: "HTTP_RESPONSE_ERROR",
+			Message: fmt.Sprintf(
+				"Error Offchain %s: HTTP Response error from %s: "+
+					"expected JSON, but got : %q",
+				sourceLabel,
+				url,
+				strings.TrimPrefix(
+					doc.LastError,
+					models.OffchainFetchErrBadContentTypePrefix,
+				),
+			),
+		}
+	case doc.LastHTTPStatus > 0 && doc.LastHTTPStatus != http.StatusOK:
 		statusText := http.StatusText(int(doc.LastHTTPStatus))
 		return &OffchainFetchErrorInfo{
 			Code: "HTTP_RESPONSE_ERROR",

@@ -6461,10 +6461,25 @@ documents. Rows fetched before this validation existed and left as `status =
 already-cached invalid documents stop being served as valid, but does not mutate
 the row.
 
+Fetching follows db-sync's checks in db-sync's order: only HTTP 200 is accepted,
+then the `Content-Type` header (absent, or containing `application/json`,
+`application/ld+json`, `text/plain`, `binary/octet-stream`,
+`application/octet-stream` or `application/binary`; `text/html` only when the
+body starts with `{`), then the size limit, then the hash. A rejected content
+type is recorded with `last_error` set to `unexpected content type: ` followed
+by the header, which the Blockfrost API reports as `HTTP_RESPONSE_ERROR`.
+Redirects are followed, so a shortened URL that lands on an HTML page fails on
+its content type rather than on the hash.
+
 `metadata.MetadataStore` off-chain fetch methods accept a `context.Context`.
 `GetOffchainMetadataFetchBatch` claims due rows before returning them by moving
 `next_fetch_after` forward for a short lease, so concurrent fetchers do not
 process the same pointer unless the claim expires before a result is recorded.
+The lease runs from the time each row is claimed, never ending before the
+requested cutoff, so a long pass does not claim rows with an expired lease.
+Each fetcher pass requests batches until no row is due at the pass's start
+time, so the whole due backlog is fetched in one pass rather than one batch per
+interval.
 
 ### Stake Snapshots and Rewards
 
