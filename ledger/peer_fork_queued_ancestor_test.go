@@ -397,3 +397,149 @@ func TestPeerForkQueuedChildOpCertRejectionNeedsStableContext(t *testing.T) {
 	)
 	require.ErrorIs(t, err, errHeaderVerificationContextChanged)
 }
+
+// rollBackAppliedTip moves the chain and the published ledger tip back to
+// block, which leaves the consensus context unchanged.
+func rollBackAppliedTip(t *testing.T, f verifiedAncestryFixture, block gledger.Block) {
+	t.Helper()
+	require.NoError(
+		t,
+		f.ls.chain.RollbackUnbounded(t.Context(), ancestryTip(block).Point),
+	)
+	f.ls.currentTip = ancestryTip(block)
+	f.ls.publishSnapshotsLocked()
+}
+
+// TestPeerForkQueuedChildOpCertRejectionNeedsCurrentBaseline covers a
+// rollback past the applied tip during the check, which keeps the consensus
+// context: the counter baseline read at that tip no longer holds, so the
+// rejection is retried. A publication that keeps the applied tip on the chain
+// still rejects.
+func TestPeerForkQueuedChildOpCertRejectionNeedsCurrentBaseline(t *testing.T) {
+	t.Parallel()
+	t.Run("rollback past the applied tip retries", func(t *testing.T) {
+		t.Parallel()
+		f := queuedChildOpCertScenario(t, 4)
+		f.ls.peerForkOpCertCheckedHook = func() {
+			rollBackAppliedTip(t, f, f.blocks[0])
+		}
+		err := f.ls.validatePeerForkOpCertCounters(
+			t.Context(),
+			ouroboros.ConnectionId{},
+			f.blocks[3].Header(),
+		)
+		require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+	})
+	t.Run("publication keeping the applied tip rejects", func(t *testing.T) {
+		t.Parallel()
+		f := queuedChildOpCertScenario(t, 4)
+		published := 0
+		f.ls.peerForkOpCertCheckedHook = func() {
+			published++
+			f.ls.publishSnapshotsLocked()
+		}
+		err := f.ls.validatePeerForkOpCertCounters(
+			t.Context(),
+			ouroboros.ConnectionId{},
+			f.blocks[3].Header(),
+		)
+		require.ErrorContains(t, err, "stale")
+		require.False(t, IsHeaderVerificationDeferred(err))
+		require.Equal(t, 1, published)
+	})
+}
+
+// TestPeerForkOpCertRejectionNeedsCurrentAncestor covers the retained-path
+// check: a rollback past the fork ancestor during the check retries the
+// header instead of rejecting it against the discarded baseline.
+func TestPeerForkOpCertRejectionNeedsCurrentAncestor(t *testing.T) {
+	t.Parallel()
+	f := newVerifiedAncestryFixtureAt(
+		t, tamperNone, -1, []uint64{5, 5, 5, 9}, 2,
+	)
+	f.stamps[string(f.blocks[2].Hash().Bytes())] =
+		f.ls.CurrentHeaderCryptoVerificationGeneration()
+	pool := lcommon.PoolKeyHash(f.blocks[0].IssuerVkey().Hash())
+	require.NoError(
+		t,
+		seedDB(t, f.ls.db).UpdatePoolOpCertSequence(
+			t.Context(),
+			pool,
+			5,
+			f.blocks[1].SlotNumber(),
+			nil,
+		),
+	)
+	f.ls.peerForkOpCertCheckedHook = func() {
+		rollBackAppliedTip(t, f, f.blocks[0])
+	}
+	err := f.ls.ValidatePeerChainSelectionHeaderCrypto(
+		ouroboros.ConnectionId{},
+		f.blocks[3].Header(),
+	)
+	require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+}
+
+// TestUnappliedChainHeadersReadsEachBlockOnce covers repeated queued-child
+// checks while the ledger trails the chain: the unapplied stretch is read
+// once, reused while the tips hold, trimmed when the ledger advances, and
+// extended by only the new blocks when the chain advances.
+func TestUnappliedChainHeadersReadsEachBlockOnce(t *testing.T) {
+	t.Parallel()
+	walk := func(
+		t *testing.T,
+		f verifiedAncestryFixture,
+		tip, applied gledger.Block,
+	) []gledger.BlockHeader {
+		t.Helper()
+		headers, err := f.ls.unappliedChainHeaders(
+			t.Context(),
+			ancestryTip(tip).Point,
+			ancestryTip(applied).Point,
+		)
+		require.NoError(t, err)
+		return headers
+	}
+	hashes := func(headers []gledger.BlockHeader) []string {
+		ret := make([]string, 0, len(headers))
+		for _, header := range headers {
+			ret = append(ret, header.Hash().String())
+		}
+		return ret
+	}
+	t.Run("reused and trimmed", func(t *testing.T) {
+		t.Parallel()
+		f := laggingLedgerQueuedChildFixture(t, []uint64{5, 6, 6, 7, 7})
+		reads := 0
+		f.ls.unappliedChainBlockReadHook = func() { reads++ }
+		want := hashes([]gledger.BlockHeader{
+			f.blocks[1].Header(), f.blocks[2].Header(),
+		})
+		require.Equal(t, want, hashes(walk(t, f, f.blocks[2], f.blocks[0])))
+		require.Equal(t, 2, reads)
+		require.Equal(t, want, hashes(walk(t, f, f.blocks[2], f.blocks[0])))
+		require.Equal(t, 2, reads, "unchanged tips must not re-read blocks")
+		require.Equal(
+			t,
+			want[1:],
+			hashes(walk(t, f, f.blocks[2], f.blocks[1])),
+		)
+		require.Equal(t, 2, reads, "an advanced ledger must not re-read blocks")
+	})
+	t.Run("extended", func(t *testing.T) {
+		t.Parallel()
+		f := laggingLedgerQueuedChildFixture(t, []uint64{5, 6, 6, 7, 7})
+		reads := 0
+		f.ls.unappliedChainBlockReadHook = func() { reads++ }
+		walk(t, f, f.blocks[1], f.blocks[0])
+		require.Equal(t, 1, reads)
+		require.Equal(
+			t,
+			hashes([]gledger.BlockHeader{
+				f.blocks[1].Header(), f.blocks[2].Header(),
+			}),
+			hashes(walk(t, f, f.blocks[2], f.blocks[0])),
+		)
+		require.Equal(t, 2, reads, "only the new chain block is read")
+	})
+}
