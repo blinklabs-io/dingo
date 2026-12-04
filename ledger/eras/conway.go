@@ -1767,24 +1767,20 @@ func evaluateTxConway(
 		protocolMajorVersion(tmpPparams),
 	)
 	synthetic := syntheticV2CostModelInEffect(ls)
-	var txInfoV3 script.TxInfoV3
-	if txHasRedeemers(tx) {
-		txInfoV3, err = txInfos.v3()
-		if err != nil {
-			return 0, lcommon.ExUnits{}, nil, err
-		}
-	}
-	for _, redeemerPair := range txInfoV3.Redeemers {
+	for _, evalRedeemer := range evaluationRedeemers(
+		tx,
+		scriptInputs.resolvedInputsMap,
+		protocolMajorVersion(tmpPparams),
+	) {
 		if err := checkEvaluationCanceled(ls); err != nil {
 			return 0, lcommon.ExUnits{}, nil, err
 		}
-		purpose := redeemerPair.Key
+		purpose := evalRedeemer.purpose
+		redeemer := evalRedeemer.redeemer
 		if purpose == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"script purpose is nil",
-			)
+			failures.addUnmatched(redeemer)
+			continue
 		}
-		redeemer := redeemerPair.Value
 		// Lookup script from redeemer purpose
 		tmpScript := scriptInputs.scripts[purpose.ScriptHash()]
 		if tmpScript == nil {
@@ -1812,6 +1808,9 @@ func evaluateTxConway(
 		)
 		if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 			return 0, lcommon.ExUnits{}, nil, cancelErr
+		}
+		if failures.addContextError(redeemer, err) {
+			continue
 		}
 		if err != nil {
 			return 0, lcommon.ExUnits{}, nil, err

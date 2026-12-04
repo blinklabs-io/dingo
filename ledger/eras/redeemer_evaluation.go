@@ -16,12 +16,15 @@ package eras
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
+	"github.com/blinklabs-io/plutigo/data"
 )
 
 // RedeemerFailure is a redeemer whose script could not be run or did not
@@ -148,4 +151,94 @@ func redeemerTagName(tag lcommon.RedeemerTag) string {
 		return "guard"
 	}
 	return fmt.Sprintf("tag %d", tag)
+}
+
+// evaluationRedeemer is a witness redeemer and the script purpose it points
+// to, or a nil purpose when it points to nothing.
+type evaluationRedeemer struct {
+	redeemer script.Redeemer
+	purpose  script.ScriptPurpose
+}
+
+// evaluationRedeemers lists the transaction's redeemers in (tag, index)
+// order, the order the shared execution budget is charged in. Each purpose is
+// resolved on its own, so a redeemer that points to nothing is reported
+// against that redeemer while the others still evaluate.
+func evaluationRedeemers(
+	tx lcommon.Transaction,
+	resolvedInputs map[string]lcommon.Utxo,
+	protocolMajor uint,
+) []evaluationRedeemer {
+	witnesses := tx.Witnesses()
+	if witnesses == nil {
+		return nil
+	}
+	redeemers := witnesses.Redeemers()
+	if redeemers == nil {
+		return nil
+	}
+	witnessDatums := make(map[lcommon.Blake2b256]*lcommon.Datum)
+	plutusData := witnesses.PlutusData()
+	for i := range plutusData {
+		witnessDatums[plutusData[i].Hash()] = &plutusData[i]
+	}
+	var assetMint lcommon.MultiAsset[lcommon.MultiAssetTypeMint]
+	if mint := tx.AssetMint(); mint != nil {
+		assetMint = *mint
+	}
+	inputs := script.SortInputs(tx.Inputs())
+	var ret []evaluationRedeemer
+	for key, value := range redeemers.Iter() {
+		purpose, _ := buildConwayScriptPurpose(
+			key,
+			resolvedInputs,
+			inputs,
+			assetMint,
+			tx.Certificates(),
+			tx.Withdrawals(),
+			tx.VotingProcedures(),
+			tx.ProposalProcedures(),
+			witnessDatums,
+			protocolMajor,
+		)
+		ret = append(ret, evaluationRedeemer{
+			redeemer: script.Redeemer{
+				Tag:     key.Tag,
+				Index:   key.Index,
+				Data:    data.NormalizeShared(value.Data.Data),
+				ExUnits: value.ExUnits,
+			},
+			purpose: purpose,
+		})
+	}
+	slices.SortFunc(ret, func(a, b evaluationRedeemer) int {
+		return cmp.Or(
+			cmp.Compare(a.redeemer.Tag, b.redeemer.Tag),
+			cmp.Compare(a.redeemer.Index, b.redeemer.Index),
+		)
+	})
+	return ret
+}
+
+// addUnmatched records a redeemer that points to no script purpose.
+func (f *redeemerFailures) addUnmatched(r script.Redeemer) {
+	f.add(r.Tag, r.Index, script.UnmatchedRedeemerError{
+		RedeemerKey: lcommon.RedeemerKey{Tag: r.Tag, Index: r.Index},
+	})
+}
+
+// addContextError records err against r and returns true when err is a
+// script context construction failure. cardano-node reports one as that
+// redeemer's translation error and charges it no execution units.
+func (f *redeemerFailures) addContextError(
+	r script.Redeemer,
+	err error,
+) bool {
+	if _, ok := errors.AsType[lcommon.ScriptContextConstructionError](
+		err,
+	); !ok {
+		return false
+	}
+	f.add(r.Tag, r.Index, err)
+	return true
 }

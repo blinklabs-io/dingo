@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
@@ -338,6 +339,105 @@ func TestEvaluateTxAlonzoReportsEachFailedRedeemer(t *testing.T) {
 			ls lcommon.LedgerState,
 		) (map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
 			_, _, perRedeemer, err := EvaluateTxAlonzo(tx, ls, pp)
+			return perRedeemer, err
+		},
+	)
+}
+
+// addDanglingSpendRedeemer adds a spend redeemer at index, which must not
+// name an input of tx.
+func addDanglingSpendRedeemer(tx *mockConwayFeeTx, index uint32) {
+	witnesses := tx.witnesses.(*mockWitnessSet)
+	redeemers := witnesses.redeemers.(*mockRedeemers)
+	redeemers.entries = append(redeemers.entries, struct {
+		key lcommon.RedeemerKey
+		val lcommon.RedeemerValue
+	}{
+		key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: index},
+	})
+}
+
+// requireDanglingRedeemerReported evaluates a spend 0 beside a spend 5 that
+// names no input. Like cardano-node, spend 5 fails on its own and spend 0,
+// whose script context lists every redeemer and so cannot be built, fails
+// with a translation error, instead of one error naming no redeemer.
+func requireDanglingRedeemerReported(
+	t *testing.T,
+	pass lcommon.Script,
+	eval spendOutcomeEvaluator,
+) {
+	t.Helper()
+	tx, ls := newSpendOutcomeTx(t, []lcommon.Script{pass})
+	addDanglingSpendRedeemer(tx, 5)
+	_, err := eval(t, tx, ls)
+	evalErr, ok := errors.AsType[*RedeemerEvaluationError](err)
+	require.True(t, ok, "want *RedeemerEvaluationError, got %T: %v", err, err)
+	require.Len(t, evalErr.Failures, 2, "%v", err)
+	spend0, spend5 := evalErr.Failures[0], evalErr.Failures[1]
+	require.Equal(
+		t,
+		lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 0},
+		spend0.Key,
+	)
+	require.ErrorAs(t, spend0.Err, new(conway.ScriptContextConstructionError))
+	require.Equal(
+		t,
+		lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 5},
+		spend5.Key,
+	)
+	require.ErrorAs(t, spend5.Err, new(script.UnmatchedRedeemerError))
+	require.Empty(t, evalErr.Evaluated)
+}
+
+func TestEvaluateTxConwayReportsDanglingRedeemerPerRedeemer(t *testing.T) {
+	t.Parallel()
+	v3 := lang.LanguageVersion{1, 1, 0}
+	pp := &conway.ConwayProtocolParameters{
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: lcommon.ProtocolVersionVanRossem,
+		},
+		CostModels: map[uint][]int64{
+			2: defaultMachineCostModel(t, lang.LanguageVersionV3),
+		},
+		MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 1_000_000_000},
+	}
+	requireDanglingRedeemerReported(
+		t,
+		lcommon.PlutusV3Script(evalSpendScript(t, v3, 1, false)),
+		func(
+			t *testing.T,
+			tx lcommon.Transaction,
+			ls lcommon.LedgerState,
+		) (map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+			_, _, perRedeemer, err := EvaluateTxConway(tx, ls, pp)
+			return perRedeemer, err
+		},
+	)
+}
+
+func TestEvaluateTxBabbageReportsDanglingRedeemerPerRedeemer(t *testing.T) {
+	t.Parallel()
+	pp := &babbage.BabbageProtocolParameters{
+		ProtocolMajor: 7,
+		MaxTxExUnits: lcommon.ExUnits{
+			Memory: 10_000_000,
+			Steps:  1_000_000_000,
+		},
+		CostModels: map[uint][]int64{
+			1: defaultMachineCostModel(t, lang.LanguageVersionV2),
+		},
+	}
+	requireDanglingRedeemerReported(
+		t,
+		lcommon.PlutusV2Script(
+			evalSpendScript(t, lang.LanguageVersionV1, 2, false),
+		),
+		func(
+			t *testing.T,
+			tx lcommon.Transaction,
+			ls lcommon.LedgerState,
+		) (map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
+			_, _, perRedeemer, err := EvaluateTxBabbage(tx, ls, pp)
 			return perRedeemer, err
 		},
 	)

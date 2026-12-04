@@ -44,6 +44,18 @@
 // 102 with the index in AnyConstructor. ReadData and EvalTx use the same
 // converter as ReadUtxos, so one datum has one encoding in every method.
 //
+// # EvalTx
+//
+// EvalTx evaluates every redeemer, as cardano-node does, and a failure is
+// reported against the redeemer that failed: the v1beta EvalError carries its
+// purpose and index, and the v1alpha message names it. A redeemer that points
+// to no script purpose fails on its own, and a redeemer whose script context
+// cannot be built fails with that translation error and no execution units;
+// the other redeemers still evaluate and keep their units. When any redeemer
+// fails the report carries no fee or total execution units. A failure no
+// redeemer caused, such as an unresolvable input, is one error with no
+// purpose.
+//
 // # Field masks
 //
 // A request's field_mask prunes the response with standard FieldMask
