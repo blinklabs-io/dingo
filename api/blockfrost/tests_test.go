@@ -1714,6 +1714,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 			lastActivity, // lastActivityEpoch
 			0,            // expiryEpoch: none recorded
 			5,            // registrationEpoch
+			0,            // retirementEpoch
 			currentEpoch,
 			0,     // inactivityPeriod
 			false, // inactivityKnown
@@ -1734,6 +1735,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 			lastActivity,
 			0,
 			5,
+			0,
 			currentEpoch,
 			0,    // drep_activity configured to 0
 			true, // available
@@ -1761,6 +1763,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 				0,    // lastActivityEpoch: never acted
 				0,    // expiryEpoch: none recorded
 				0,    // registrationEpoch: genesis
+				0,    // retirementEpoch
 				test.current,
 				0,    // drep_activity configured to 0
 				true, // available
@@ -1777,13 +1780,29 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 		}
 	})
 
-	t.Run("stored expiry remains active through its epoch", func(t *testing.T) {
+	t.Run("retirement counts as activity", func(t *testing.T) {
+		retired, expired, lastActive := drepStatus(
+			false, lastActivity, 0, 5, lastActivity+3, currentEpoch+40, 2, true,
+		)
+		assert.True(t, retired)
+		assert.False(t, expired)
+		assert.Equal(t, lastActivity+3, lastActive)
+	})
+
+	t.Run("dormant-extended ledger expiry is ignored", func(t *testing.T) {
+		_, expired, _ := drepStatus(
+			true, lastActivity, currentEpoch+5, 5, 0, currentEpoch, 1, true,
+		)
+		assert.True(t, expired)
+	})
+
+	t.Run("imported expiry without activity is used", func(t *testing.T) {
 		for _, test := range []struct {
 			current uint64
 			expired bool
 		}{{current: currentEpoch}, {current: currentEpoch + 1, expired: true}} {
 			_, expired, _ := drepStatus(
-				true, lastActivity, currentEpoch, 5, test.current, 0, false,
+				true, 0, currentEpoch, 5, 0, test.current, 0, false,
 			)
 			assert.Equal(t, test.expired, expired)
 		}
@@ -1795,6 +1814,7 @@ func TestDrepStatus_UsesAvailabilityNotZeroSentinel(t *testing.T) {
 			lastActivity,
 			0,
 			5,
+			0,
 			currentEpoch,
 			20, // expiry 10+20=30, beyond currentEpoch 12
 			true,

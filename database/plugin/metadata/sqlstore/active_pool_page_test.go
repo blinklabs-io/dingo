@@ -292,3 +292,118 @@ INSERT INTO account (
 	require.Equal(t, credential, page[0].Credential)
 	require.Zero(t, page[0].Amount)
 }
+
+func TestGetDrepsPageExpiresFromLastActivityNotLedgerExpiry(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	credential := bytes.Repeat([]byte{0x55}, 28)
+	// Dormant epochs moved the ledger expiry to 20; Blockfrost still
+	// expires the DRep once drep_activity epochs pass its last activity.
+	_, err := store.writeDB.Exec(`
+INSERT INTO drep (
+    credential, added_slot, last_activity_epoch, expiry_epoch, active
+) VALUES (?, 100, 5, 20, TRUE)`, credential)
+	require.NoError(t, err)
+	expired := true
+	page, total, err := store.GetDrepsPage(models.DrepListPageQuery{
+		CurrentEpoch:     10,
+		InactivityPeriod: 2,
+		InactivityKnown:  true,
+		Expired:          &expired,
+		Limit:            10,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, page, 1)
+	require.Equal(t, credential, page[0].Credential)
+}
+
+func TestGetDrepsPageListsRetirementAndUnregisteredDreps(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	_, err := store.writeDB.Exec(`
+INSERT INTO epoch (epoch_id, start_slot, length_in_slots)
+VALUES (0, 0, 100), (1, 100, 100), (2, 200, 100)`)
+	require.NoError(t, err)
+	retiredCredential := bytes.Repeat([]byte{0x11}, 28)
+	_, err = store.writeDB.Exec(`
+INSERT INTO drep (
+    credential, added_slot, last_activity_epoch, expiry_epoch, active
+) VALUES (?, 250, 1, 0, FALSE)`, retiredCredential)
+	require.NoError(t, err)
+	delegatedOnly := bytes.Repeat([]byte{0x22}, 28)
+	_, err = store.writeDB.Exec(`
+INSERT INTO vote_delegation (drep, drep_type, added_slot)
+VALUES (?, 0, 150)`, delegatedOnly)
+	require.NoError(t, err)
+
+	page, total, err := store.GetDrepsPage(models.DrepListPageQuery{
+		CurrentEpoch:     50,
+		InactivityPeriod: 2,
+		InactivityKnown:  true,
+		Limit:            10,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Len(t, page, 2)
+	require.Equal(t, delegatedOnly, page[0].Credential)
+	require.True(t, page[0].Unregistered)
+	require.Equal(t, retiredCredential, page[1].Credential)
+	require.False(t, page[1].Unregistered)
+	require.Equal(t, uint64(2), page[1].RetirementEpoch)
+
+	retired, expired := false, false
+	page, total, err = store.GetDrepsPage(models.DrepListPageQuery{
+		CurrentEpoch:     50,
+		InactivityPeriod: 2,
+		InactivityKnown:  true,
+		Retired:          &retired,
+		Expired:          &expired,
+		Limit:            10,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, page, 1)
+	require.Equal(t, delegatedOnly, page[0].Credential)
+}
+
+func TestGetDRepDelegatorStakesOrdersPredefinedByDelegation(t *testing.T) {
+	t.Parallel()
+	store := newDepositHeldStore(t)
+	early := bytes.Repeat([]byte{0x01}, 28)
+	late := bytes.Repeat([]byte{0x02}, 28)
+	// early delegated first, then a pool delegation at slot 300 moved its
+	// account's added_slot past late's.
+	for _, row := range []struct {
+		key         []byte
+		addedSlot   int
+		certificate int
+	}{{early, 300, 10}, {late, 200, 20}} {
+		_, err := store.writeDB.Exec(`
+INSERT INTO account (staking_key, credential_tag, drep_type, active, added_slot)
+VALUES (?, 0, ?, TRUE, ?)`, row.key, models.DrepTypeAlwaysAbstain, row.addedSlot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(`
+INSERT INTO vote_delegation (
+    staking_key, credential_tag, drep_type, certificate_id, added_slot
+) VALUES (?, 0, ?, ?, ?)`, row.key, models.DrepTypeAlwaysAbstain,
+			row.certificate, row.certificate*10)
+		require.NoError(t, err)
+	}
+	predefined := uint64(models.DrepTypeAlwaysAbstain)
+	for _, test := range []struct {
+		order string
+		want  [][]byte
+	}{{"asc", [][]byte{early, late}}, {"desc", [][]byte{late, early}}} {
+		rows, total, err := store.GetDRepDelegatorStakes(
+			0, nil, &predefined, 10, 0, test.order, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, 2, total)
+		got := make([][]byte, 0, len(rows))
+		for _, row := range rows {
+			got = append(got, row.StakingKey)
+		}
+		require.Equal(t, test.want, got, test.order)
+	}
+}

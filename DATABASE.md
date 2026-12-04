@@ -10531,6 +10531,23 @@ LEFT JOIN last_reg
 ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id;
 ```
 
+`GetDrepsPage` also lists a credential that appears in `first_seen` but has
+no `drep` row (delegated to, never registered) with `unregistered = TRUE`:
+Blockfrost lists every DRep credential seen on chain as registered,
+unexpired, never active, and with no voting power. A retired row's
+`retirement_epoch` is the epoch of its `added_slot`, the deregistration
+certificate, which Blockfrost counts as activity. `expired` is last activity
+(falling back to the registration epoch) plus `drep_activity` before the
+current epoch, as Blockfrost computes it, not the ledger `expiry_epoch`,
+which dormant epochs extend; `expiry_epoch` is read only for a row with
+`last_activity_epoch = 0`, as a Mithril import writes.
+
+`GetDRepDelegatorStakes` lists an AlwaysAbstain or AlwaysNoConfidence
+delegator in the order of its newest vote-delegation certificate to that DRep
+(`MAX(certificate_id)` across the four vote-delegation tables), which is
+Blockfrost's `delegation_vote.id` order; `account.added_slot` moves with any
+later certificate on the account.
+
 `last_registration_slot` feeds the Blockfrost `active_epoch` field: the
 mutable `drep.added_slot` is overwritten by update and deregistration
 certificates, so the most recent registration certificate is the correct

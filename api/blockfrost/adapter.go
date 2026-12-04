@@ -1483,13 +1483,18 @@ func (a *NodeAdapter) drepInactivityPeriod() (uint64, bool) {
 
 // drepStatus derives the Blockfrost retirement/expiry view of a DRep
 // row. A DRep with no recorded activity falls back to its registration
-// epoch, and a missing expiry epoch is derived from the drep_activity
-// protocol parameter, matching hosted Blockfrost semantics.
+// epoch, and a retired DRep's retirement counts as activity. Expiry is
+// last activity plus drep_activity, as Blockfrost computes it: the
+// ledger's own expiry epoch also counts dormant epochs, so it can keep a
+// DRep active that Blockfrost already reports expired. The ledger expiry is
+// used only for a row with an expiry but no activity epoch, which is what a
+// Mithril import writes: there it is the only activity evidence.
 func drepStatus(
 	active bool,
 	lastActivityEpoch uint64,
 	expiryEpoch uint64,
 	registrationEpoch uint64,
+	retirementEpoch uint64,
 	currentEpoch uint64,
 	inactivityPeriod uint64,
 	inactivityKnown bool,
@@ -1499,24 +1504,20 @@ func drepStatus(
 	if lastActive == 0 {
 		lastActive = registrationEpoch
 	}
-	// Track whether an expiry is known separately from its value. A derived
-	// expiry of 0 is legitimate — drep_activity 0 on a DRep that last acted
-	// in epoch 0 — so testing the number for zero would read a real expiry as
-	// "none known" and report that DRep active forever.
-	//
-	// A stored expiry_epoch of 0 still means "not recorded": the column has
-	// no null, and that convention predates this function.
-	expiry := expiryEpoch
-	expiryKnown := expiry > 0
+	if retired {
+		lastActive = max(lastActive, retirementEpoch)
+	}
 	// Derive an expiry only when the era actually reports drep_activity.
 	// Gating on "inactivityPeriod > 0" instead would conflate an era with no
 	// DRep semantics against a chain that set drep_activity to 0, where a
-	// DRep expires the epoch it last acted.
-	if !expiryKnown && inactivityKnown {
-		expiry = lastActive + inactivityPeriod
-		expiryKnown = true
+	// DRep expires the epoch after it last acted.
+	switch {
+	case retired:
+	case lastActivityEpoch == 0 && expiryEpoch > 0:
+		expired = expiryEpoch < currentEpoch
+	case inactivityKnown:
+		expired = lastActive+inactivityPeriod < currentEpoch
 	}
-	expired = !retired && expiryKnown && expiry < currentEpoch
 	return retired, expired, lastActive
 }
 
@@ -1614,12 +1615,27 @@ func (a *NodeAdapter) drepByCredentialTag(
 		)
 	}
 
+	// A retired DRep's added_slot is its retirement certificate.
+	var retirementEpoch uint64
+	if !drep.Active {
+		retirement, err := a.ledgerState.SlotToEpoch(drep.AddedSlot)
+		if err != nil {
+			return DRepInfo{}, fmt.Errorf(
+				"get DRep retirement epoch for slot %d: %w",
+				drep.AddedSlot,
+				err,
+			)
+		}
+		retirementEpoch = retirement.EpochId
+	}
+
 	inactivityPeriod, inactivityKnown := a.drepInactivityPeriod()
 	retired, expired, lastActive := drepStatus(
 		drep.Active,
 		drep.LastActivityEpoch,
 		drep.ExpiryEpoch,
 		registrationEpoch.EpochId,
+		retirementEpoch,
 		currentEpoch,
 		inactivityPeriod,
 		inactivityKnown,
@@ -1750,6 +1766,8 @@ func (a *NodeAdapter) DReps(
 		expired    bool
 		lastActive *uint64
 		amount     uint64
+		// unregistered has no voting power to look up.
+		unregistered bool
 	}
 	entries := make([]entry, 0, len(dreps)+2)
 	for i := range dreps {
@@ -1765,11 +1783,24 @@ func (a *NodeAdapter) DReps(
 		// The most recent registration certificate is the active_epoch
 		// source; storage has already resolved its epoch for this page.
 		registrationEpoch := drep.RegistrationEpoch
+		if drep.Unregistered {
+			// Blockfrost lists a credential that was only delegated to
+			// as registered, unexpired, never active, and without voting
+			// power.
+			entries = append(entries, entry{
+				credential:   drep.Credential,
+				tag:          drep.CredentialTag,
+				firstSeen:    drep.FirstSeenSlot,
+				unregistered: true,
+			})
+			continue
+		}
 		retired, expired, lastActive := drepStatus(
 			drep.Active,
 			drep.LastActivityEpoch,
 			drep.ExpiryEpoch,
 			registrationEpoch,
+			drep.RetirementEpoch,
 			currentEpoch,
 			inactivity,
 			inactivityKnown,
@@ -1796,6 +1827,9 @@ func (a *NodeAdapter) DReps(
 				specialTypes = append(
 					specialTypes, *items[i].predefined,
 				)
+				continue
+			}
+			if items[i].unregistered {
 				continue
 			}
 			refs = append(refs, models.StakeCredentialRef{
@@ -1859,6 +1893,9 @@ func (a *NodeAdapter) DReps(
 		for i := range items {
 			if items[i].predefined != nil {
 				items[i].amount = typePowers[*items[i].predefined]
+				continue
+			}
+			if items[i].unregistered {
 				continue
 			}
 			ref := models.StakeCredentialRef{

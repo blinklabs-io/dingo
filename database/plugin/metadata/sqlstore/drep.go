@@ -1349,10 +1349,17 @@ ORDER BY COALESCE(first_seen.slot, drep.added_slot), drep.id`
 
 // drepPageCTEs lists every DRep and classifies it as retired or expired; its
 // four arguments are the current epoch, whether the inactivity period is
-// known, the period, and the current epoch again. Each row's registration
-// epoch is the newest epoch starting at or before the registration, read by
-// seeking idx_epoch_start_slot: MAX(epoch_id) over the same range walks the
-// epoch table once per DRep, and the list builds every DRep before LIMIT.
+// known, the period, and the current epoch again. Each row's registration epoch is the newest epoch
+// starting at or before the registration, read by seeking
+// idx_epoch_start_slot: MAX(epoch_id) over the same range walks the epoch
+// table once per DRep, and the list builds every DRep before LIMIT.
+//
+// A credential that was delegated to but never registered is listed too,
+// flagged unregistered: Blockfrost lists every DRep credential seen on chain.
+// Expiry is last activity plus drep_activity, as Blockfrost computes it, not
+// the ledger's expiry_epoch, which dormant epochs push later; that is read only
+// for a row with no activity epoch, as a Mithril import writes. A retired DRep's
+// added_slot is its retirement, which Blockfrost counts as activity.
 const drepPageCTEs = `
 WITH first_seen AS (
     SELECT cred, tag, MIN(slot) AS slot FROM (
@@ -1405,6 +1412,13 @@ listed AS (
                      WHERE start_slot <= COALESCE(NULLIF(last_reg.slot, 0), drep.added_slot)
                      ORDER BY start_slot DESC, epoch_id DESC LIMIT 1), 0)
                registration_epoch,
+           CASE WHEN drep.active THEN 0
+                ELSE COALESCE((SELECT epoch_id FROM epoch
+                               WHERE start_slot <= drep.added_slot
+                               ORDER BY start_slot DESC, epoch_id DESC
+                               LIMIT 1), 0)
+           END retirement_epoch,
+           FALSE unregistered,
            NULL predefined
     FROM drep
     LEFT JOIN first_seen
@@ -1414,16 +1428,27 @@ listed AS (
       ON last_reg.cred = drep.credential
      AND last_reg.tag = drep.credential_tag
     UNION ALL
+    SELECT '', first_seen.cred, NULL, 0, first_seen.slot, first_seen.tag,
+           0, 0, TRUE, first_seen.slot, 0, 0, 0, TRUE, NULL
+    FROM first_seen
+    WHERE NOT EXISTS (
+        SELECT 1 FROM drep
+        WHERE drep.credential = first_seen.cred
+          AND drep.credential_tag = first_seen.tag
+    )
+    UNION ALL
     SELECT '', NULL, NULL, 0, 0, 0, 0, 0, TRUE,
-           slot, 0, 0, drep_type
+           slot, 0, 0, 0, FALSE, drep_type
     FROM special_seen
 ),
 classified AS (
     SELECT *, NOT active retired,
            CASE
              WHEN predefined IS NOT NULL THEN FALSE
+             WHEN unregistered THEN FALSE
              WHEN NOT active THEN FALSE
-             WHEN expiry_epoch > 0 THEN expiry_epoch < ?
+             WHEN last_activity_epoch = 0 AND expiry_epoch > 0
+               THEN expiry_epoch < ?
              WHEN ? THEN COALESCE(NULLIF(last_activity_epoch, 0), registration_epoch) + ? < ?
              ELSE FALSE
            END expired
@@ -1532,8 +1557,10 @@ power_adjustments AS (
 		ctes += `),
 ranked AS (
     SELECT classified.*,
-           COALESCE(account_power.amount, 0)
-             + COALESCE(SUM(power_adjustments.amount), 0) amount
+           CASE WHEN classified.unregistered THEN 0
+                ELSE COALESCE(account_power.amount, 0)
+                       + COALESCE(SUM(power_adjustments.amount), 0)
+           END amount
     FROM classified
     LEFT JOIN account_power
       ON (classified.predefined IS NULL
@@ -1553,7 +1580,9 @@ ranked AS (
              classified.credential_tag, classified.last_activity_epoch,
              classified.expiry_epoch, classified.active,
              classified.first_seen_slot, classified.last_registration_slot,
-             classified.registration_epoch, classified.predefined,
+             classified.registration_epoch,
+             classified.retirement_epoch, classified.unregistered,
+             classified.predefined,
              classified.retired, classified.expired,
              account_power.amount
 ) `
@@ -1579,7 +1608,7 @@ ranked AS (
 SELECT anchor_url, credential, anchor_hash, id, added_slot,
        credential_tag, last_activity_epoch, expiry_epoch, active,
        first_seen_slot, last_registration_slot, registration_epoch,
-       predefined`+amountSelect+`, COUNT(*) OVER () total_count
+       retirement_epoch, unregistered, predefined`+amountSelect+`, COUNT(*) OVER () total_count
 FROM `+from+where+order+" LIMIT ? OFFSET ?"),
 		pageArgs...,
 	)
@@ -1608,6 +1637,8 @@ FROM `+from+where+order+" LIMIT ? OFFSET ?"),
 			&row.FirstSeenSlot,
 			&row.LastRegistrationSlot,
 			&row.RegistrationEpoch,
+			&row.RetirementEpoch,
+			&row.Unregistered,
 			&predefined,
 			&amount,
 			&total,
