@@ -354,3 +354,80 @@ func TestForkCandidateInstallDiscardsSupersededBatchBlocks(t *testing.T) {
 	assert.Empty(t, ls.pendingBlockfetchEvents)
 	assert.False(t, ls.blockfetchBatchStillCurrent())
 }
+
+// TestForkCandidateLedgerViewResolvesCandidateEpoch resolves a slot in an
+// epoch only the candidate's consensus view holds, through the view the
+// pool-retirement bound reads.
+func TestForkCandidateLedgerViewResolvesCandidateEpoch(t *testing.T) {
+	t.Parallel()
+
+	ls, _ := newSubGovLedger(t)
+	live := ls.loadConsensusSnapshot()
+	require.NotNil(t, live)
+	const slot = 15_000
+	snapshot := *live
+	snapshot.epochCache = append(
+		slices.Clone(live.epochCache),
+		models.Epoch{
+			EpochId:       13,
+			StartSlot:     10_000,
+			LengthInSlots: 10_000,
+			EraId:         eras.DijkstraEraDesc.Id,
+		},
+	)
+	require.NoError(t, ls.db.Transaction(context.Background(), true).Do(
+		func(txn *database.Txn) error {
+			view := &LedgerView{ls: ls, txn: dbadapter.Txn(txn)}
+			_, err := view.EpochForSlot(slot)
+			require.Error(t, err, "live view must lack the epoch")
+
+			ls.setValidationConsensus(dbadapter.Txn(txn), &snapshot)
+			epoch, err := view.EpochForSlot(slot)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(13), epoch)
+			return nil
+		},
+	))
+}
+
+// TestForkCandidateLedgerViewEpochBoundsReadCandidateEpoch resolves the epoch
+// end the MIR stability-window bound reads, and the era the MIR rewards fold
+// reads, from an epoch only the candidate's consensus view holds.
+func TestForkCandidateLedgerViewEpochBoundsReadCandidateEpoch(t *testing.T) {
+	t.Parallel()
+
+	ls, _ := newSubGovLedger(t)
+	live := ls.loadConsensusSnapshot()
+	require.NotNil(t, live)
+	const slot = 15_000
+	snapshot := *live
+	snapshot.epochCache = append(
+		slices.Clone(live.epochCache),
+		models.Epoch{
+			EpochId:       13,
+			StartSlot:     10_000,
+			LengthInSlots: 10_000,
+			EraId:         eras.DijkstraEraDesc.Id,
+		},
+	)
+	require.NoError(t, ls.db.Transaction(context.Background(), true).Do(
+		func(txn *database.Txn) error {
+			view := &LedgerView{
+				ls: ls, txn: dbadapter.Txn(txn), epochStartSlot: slot,
+			}
+			_, err := view.NextEpochFirstSlot(slot)
+			require.Error(t, err, "live view must lack the epoch")
+			_, err = view.mirRewardsAdditive()
+			require.Error(t, err, "live view must lack the epoch")
+
+			ls.setValidationConsensus(dbadapter.Txn(txn), &snapshot)
+			next, err := view.NextEpochFirstSlot(slot)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(20_000), next)
+			additive, err := view.mirRewardsAdditive()
+			require.NoError(t, err)
+			assert.True(t, additive)
+			return nil
+		},
+	))
+}

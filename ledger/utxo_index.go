@@ -406,11 +406,22 @@ func (ls *LedgerState) UtxosByAddressBoundedPage(
 }
 
 // liveUtxoMatches reports whether a candidate output satisfies q's address
-// patterns and asset filter, decoded from its CBOR.
+// patterns, asset filter and output filter, decoded from its CBOR.
 func liveUtxoMatches(u *models.Utxo, q *models.UtxoWithOrderingQuery) (bool, error) {
+	match, out, err := liveUtxoMatchesFields(u, q)
+	if err != nil || !match || q.OutputFilter == nil {
+		return match, err
+	}
+	return q.OutputFilter(out), nil
+}
+
+func liveUtxoMatchesFields(
+	u *models.Utxo,
+	q *models.UtxoWithOrderingQuery,
+) (bool, lcommon.TransactionOutput, error) {
 	out, err := u.Decode()
 	if err != nil {
-		return false, fmt.Errorf(
+		return false, nil, fmt.Errorf(
 			"decode utxo %x#%d: %w", u.TxId, u.OutputIdx, err,
 		)
 	}
@@ -421,7 +432,7 @@ func liveUtxoMatches(u *models.Utxo, q *models.UtxoWithOrderingQuery) (bool, err
 				out.Address(), []models.UtxoAddressPattern{p},
 			)
 			if err != nil {
-				return false, err
+				return false, nil, err
 			}
 			if ok && p.PaymentScript != nil && len(p.PaymentPart) > 0 &&
 				models.PaymentScriptFromAddress(out.Address()) != *p.PaymentScript {
@@ -433,27 +444,27 @@ func liveUtxoMatches(u *models.Utxo, q *models.UtxoWithOrderingQuery) (bool, err
 			}
 		}
 		if !matched {
-			return false, nil
+			return false, nil, nil
 		}
 	}
 	if !q.FilterByAsset {
-		return true, nil
+		return true, out, nil
 	}
 	assets := out.Assets()
 	if assets == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	var policy lcommon.Blake2b224
 	if len(q.AssetPolicyID) != len(policy) {
-		return false, nil
+		return false, nil, nil
 	}
 	copy(policy[:], q.AssetPolicyID)
 	for _, name := range assets.Assets(policy) {
 		if q.AssetName == nil || bytes.Equal(name, q.AssetName) {
-			return true, nil
+			return true, out, nil
 		}
 	}
-	return false, nil
+	return false, nil, nil
 }
 
 // InlineDatums returns the inline datums of live outputs, one per hash and

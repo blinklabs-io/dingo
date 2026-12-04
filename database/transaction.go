@@ -744,12 +744,6 @@ func (d *Database) ensureTransactionConsumedUtxos(
 	// producers. Consumed inputs are therefore already represented in the
 	// metadata store, so per-input blob recovery is redundant.
 	if opts.SkipConsumedInputRecovery || opts.TrustedImmutableReplay {
-		if opts.Stats != nil {
-			// Count inputs that would have triggered GetUtxoIncludingSpent
-			// lookups. The in-flight check below is cheap and would have
-			// avoided recovery anyway, so count the full consumed set.
-			opts.Stats.SkippedInputRecovery += uint64(len(consumed))
-		}
 		// Return early: skip GetUtxoIncludingSpent, SetUtxoDeletedAtSlot,
 		// recoverConsumedUtxo, and ImportUtxos. The in-flight producer
 		// optimization is moot when the recovery path is disabled.
@@ -1753,7 +1747,7 @@ func (d *Database) CountTransactionsByAddress(
 		txn = d.Transaction(ctx, false)
 		defer txn.Release()
 	}
-	indexed, err := d.exactAddressIndexComplete(txn)
+	indexed, err := d.ExactAddressIndexComplete(txn)
 	if err != nil {
 		return 0, err
 	}

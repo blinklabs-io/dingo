@@ -93,8 +93,8 @@ func rewardBalance(
 	return uint64(account.Reward), pending
 }
 
-// A credential a block withdraws from has its unfolded credits written to its
-// account before the block is indexed; every other credential keeps them
+// A credential a transaction withdraws from has its unfolded credits written
+// to its account before the debit. Every other credential keeps them
 // pending, and its balance, with them, is unchanged.
 func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	t.Parallel()
@@ -135,9 +135,7 @@ func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Transaction(t.Context(), true).Do(
 		func(txn *database.Txn) error {
-			return d.foldWithdrawalsOf(
-				t.Context(), txn, []lcommon.Transaction{tx},
-			)
+			return d.FoldWithdrawalCredits(t.Context(), txn, tx)
 		},
 	))
 
@@ -149,8 +147,10 @@ func TestDeriverFoldsOnlyTheCreditsOfWithdrawingCredentials(t *testing.T) {
 	require.Equal(t, uint64(340), pending)
 }
 
-// Compaction folds the credits of the rounds older than the newest two, one
-// bounded step per call, and never changes a balance.
+// Compaction folds every credit of the rounds older than the newest two in one
+// call, and never changes a balance. A writer batch can span most of an
+// epoch, so a call that folded one round at a time fell behind the rounds the
+// epochs credit.
 func TestDeriverCompactsOldRewardRounds(t *testing.T) {
 	t.Parallel()
 	d, db := newRewardDeriver(t)
@@ -165,9 +165,9 @@ func TestDeriverCompactsOldRewardRounds(t *testing.T) {
 	for epoch := uint64(1); epoch <= 4; epoch++ {
 		creditedRound(t, d, db, epoch, 10*epoch, key)
 	}
-	// One call folds one round, and the third has nothing older than the
-	// newest two left to fold.
-	for call, want := range [][2]uint64{{10, 90}, {30, 70}, {30, 70}} {
+	// The first call folds rounds 1 and 2; the second has nothing older than
+	// the newest two left to fold.
+	for call, want := range [][2]uint64{{30, 70}, {30, 70}} {
 		require.NoError(t, db.Transaction(t.Context(), true).Do(
 			func(txn *database.Txn) error {
 				return d.compactRewardCredits(t.Context(), txn)
@@ -214,4 +214,50 @@ func TestWriterPrecomputesRewardsOnceABatchPassesTheWindow(t *testing.T) {
 	require.True(t, deriver.precompute.valid,
 		"no reward round was resolved for the epoch")
 	require.Equal(t, uint64(0), deriver.precompute.epoch)
+}
+
+// A round larger than one claim is folded whole in one call: compaction keeps
+// claiming until the round is empty, and leaves the newest two rounds alone.
+func TestDeriverCompactsARoundLargerThanOneClaim(t *testing.T) {
+	t.Parallel()
+	d, db := newRewardDeriver(t)
+	keys := make([][]byte, rewardCreditFoldChunk+1)
+	for i := range keys {
+		key := make([]byte, 28)
+		key[0], key[1], key[2] = 0x71, byte(i>>8), byte(i)
+		keys[i] = key
+	}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			for _, key := range keys {
+				if err := db.CreateAccount(t.Context(), txn, &models.Account{
+					StakingKey: key, Active: true,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	))
+	creditedRound(t, d, db, 1, 10, keys...)
+	for epoch := uint64(2); epoch <= 4; epoch++ {
+		creditedRound(t, d, db, epoch, 10, keys[0])
+	}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return d.compactRewardCredits(t.Context(), txn)
+		},
+	))
+	txn := db.Transaction(t.Context(), false)
+	defer txn.Release()
+	due, err := d.ldb.HasUnfoldedRewardCreditsThroughEpoch(2, txn)
+	require.NoError(t, err)
+	require.False(t, due, "rounds 1 and 2 must be folded whole")
+	recent, err := d.ldb.HasUnfoldedRewardCreditsThroughEpoch(4, txn)
+	require.NoError(t, err)
+	require.True(t, recent, "the newest two rounds stay unfolded")
+	stored, pending := rewardBalance(t, d, db, keys[0])
+	require.Equal(t, [2]uint64{20, 20}, [2]uint64{stored, pending})
+	stored, pending = rewardBalance(t, d, db, keys[len(keys)-1])
+	require.Equal(t, [2]uint64{10, 0}, [2]uint64{stored, pending})
 }

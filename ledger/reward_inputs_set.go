@@ -102,6 +102,9 @@ type StakeCaptureChange struct {
 	HasBase   bool
 	// BaseOwners, for a begin, are the owners of that stored set.
 	BaseOwners []models.StakeCredentialRef
+	// ExpiryEpoch, for a begin, is the CIP-0163 gate epoch the capture
+	// reads under.
+	ExpiryEpoch uint64
 	// Valid, Owners and Sticky, for a finish, are whether the stored set may
 	// be the next base, the credentials whose stored input carries the owner
 	// flag, and the credentials to keep in the dirty set.

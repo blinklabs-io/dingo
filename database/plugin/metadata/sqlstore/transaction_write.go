@@ -48,8 +48,8 @@ func transactionFee(transaction lcommon.Transaction) types.Uint64 {
 }
 
 // transactionBatchAccumulator owns statements that are safe to reuse for one
-// metadata transaction.  API backfill keeps one SQL transaction open across a
-// block window; preparing the transaction upsert for every row defeats much
+// metadata transaction.  The IndexerDB writer keeps one SQL transaction open
+// across a block window; preparing the transaction upsert for every row defeats much
 // of that batching.  The statement is deliberately scoped to the accumulator
 // (and therefore to one caller transaction), because database/sql statements
 // prepared on a transaction must not escape it.
@@ -65,11 +65,9 @@ type transactionBatchAccumulator struct {
 	transactionInsert   *sql.Stmt
 	// store routes the applied-transaction statements through the Store's
 	// prepared statements; nil runs them unprepared.
-	store                *Store
-	mysql                bool
-	sqlite               bool
-	backfillBatchLimits  func() (int64, int)
-	backfillBatchFlushed func(int64)
+	store  *Store
+	mysql  bool
+	sqlite bool
 	// sqlOperations is the same counter instrumentedQueryer increments for
 	// every other query path (see metrics.go); nil when Config.PromRegistry
 	// was nil. insertTransaction executes transactionInsert directly against
@@ -100,6 +98,9 @@ type transactionBatchAccumulator struct {
 	// offsets names the CBOR entries of the transaction being applied; see
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
+	// prepared holds the rows prepared for the next transaction applied;
+	// see SetPreparedRows.
+	prepared *preparedTransaction
 	// blockIDs holds the block identity ids resolved in the current SQL
 	// transaction, and txIDs the transaction identities
 	// ResolveBatchIdentities resolved in it. They share transactionInsert's
@@ -817,9 +818,10 @@ func (a *transactionBatchAccumulator) Reset() {
 	a.overlay = nil
 	a.replay = nil
 	a.offsets = nil
+	a.prepared = nil
 }
 
-// Len reports pending metadata rows for the API backfill batch bound.
+// Len reports pending metadata rows for the IndexerDB writer batch bound.
 func (a *transactionBatchAccumulator) Len() int {
 	length := len(a.stakeDeltaOrder) + len(a.opCertOrder) + len(a.nonces)
 	if a.replay != nil {
@@ -832,7 +834,7 @@ func (a *transactionBatchAccumulator) Len() int {
 }
 
 // EstimatedSizeBytes reports queued SQL argument payload and per-value
-// overhead for the API backfill memory bound. It is an estimate, not RSS.
+// overhead for the IndexerDB writer memory bound. It is an estimate, not RSS.
 func (a *transactionBatchAccumulator) EstimatedSizeBytes() int64 {
 	if !a.rows.trackSize {
 		return 0
@@ -842,16 +844,6 @@ func (a *transactionBatchAccumulator) EstimatedSizeBytes() int64 {
 
 func (a *transactionBatchAccumulator) EnableSizeTracking() {
 	a.rows.enableSizeTracking()
-}
-
-// SetBackfillBatchLimitCallbacks lets API backfill bound temporary detail
-// rows and account for rows flushed into its open SQL transaction.
-func (a *transactionBatchAccumulator) SetBackfillBatchLimitCallbacks(
-	remaining func() (int64, int),
-	flushed func(int64),
-) {
-	a.backfillBatchLimits = remaining
-	a.backfillBatchFlushed = flushed
 }
 
 func (s *Store) NewBatchAccumulator() types.MetadataBatchAccumulator {
@@ -997,7 +989,7 @@ func (s *Store) SetTransactionBatched(
 }
 
 // SetTransactionBatchedHistorical is the historical-replay variant. It keeps
-// the public MetadataStore contract stable while allowing API backfill to
+// the public MetadataStore contract stable while allowing the IndexerDB writer to
 // preserve snapshot-boundary reward balances instead of applying live-slot
 // withdrawal sufficiency checks.
 func (s *Store) SetTransactionBatchedHistorical(
@@ -1074,6 +1066,15 @@ func (s *Store) NewLeiosClosureBatchAccumulator() types.MetadataBatchAccumulator
 
 func (a *transactionBatchAccumulator) apiRowsOnly() bool {
 	return a.leiosAPIRowsOnly
+}
+
+// queuesReplay reports whether a write through the accumulator joins its
+// replay batch's queue; see replayQueue.
+func (a *transactionBatchAccumulator) queuesReplay(
+	historicalBackfill bool,
+	txn types.Txn,
+) bool {
+	return historicalBackfill && txn != nil && !a.apiRowsOnly()
 }
 
 // LeiosClosureRowsOnly identifies the ordered API-detail accumulator.
@@ -1212,42 +1213,37 @@ func (s *Store) setTransactionWithAccumulator(
 		return nil
 	}
 	hash := transaction.Hash().Bytes()
-	var (
-		metadataValue  []byte
-		metadataLabels []labelcodec.Entry
-	)
-	if transaction.Metadata() != nil &&
-		s.storageMode == types.StorageModeAPI {
-		var err error
-		metadataValue, metadataLabels, err = labelcodec.EncodeAndExtract(
-			transaction.Metadata(),
-		)
-		if err != nil {
-			return fmt.Errorf("extract transaction metadata: %w", err)
+	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
+	// Rows prepared ahead replace the derivation only on the replay-batch
+	// path, whose detail rows reach the accumulator whole: a write that may
+	// flush them early depends on the order they are queued across shapes.
+	var prepared *preparedTransaction
+	if batchedAccumulator != nil {
+		prepared = batchedAccumulator.takePrepared(hash, point.Slot, index)
+		if !batchedAccumulator.queuesReplay(historicalBackfill, txn) ||
+			batchedAccumulator.overlay != nil {
+			prepared = nil
 		}
 	}
-	batchedAccumulator, _ := accumulator.(*transactionBatchAccumulator)
 	locate := payloadLocate(payloadLocatorFor(txn, batchedAccumulator))
 	offsets := cborOffsetsFor(txn, batchedAccumulator)
 	var txOffset []byte
 	if offsets != nil {
 		txOffset = offsets.TransactionCborOffset(hash)
 	}
-	if metadataValue != nil {
+	var (
+		metadataValue  []byte
+		metadataLabels []labelcodec.Entry
+	)
+	if prepared != nil {
+		metadataValue = prepared.metadataValue
+	} else {
 		var err error
-		if metadataValue, err = locate(metadataValue); err != nil {
-			return fmt.Errorf("locate transaction metadata: %w", err)
-		}
-		for i := range metadataLabels {
-			metadataLabels[i].CborValue, err = locate(
-				metadataLabels[i].CborValue,
-			)
-			if err != nil {
-				return fmt.Errorf(
-					"locate metadata label %d: %w",
-					metadataLabels[i].Label, err,
-				)
-			}
+		metadataValue, metadataLabels, err = s.transactionMetadata(
+			transaction, locate,
+		)
+		if err != nil {
+			return err
 		}
 	}
 	if batchedAccumulator != nil && txn == nil {
@@ -1298,13 +1294,14 @@ func (s *Store) setTransactionWithAccumulator(
 		producedForBatch []models.Utxo
 		producedInBatch  []bool
 	)
-	if overlay == nil && historicalBackfill && txn != nil &&
-		batchedAccumulator != nil && !batchedAccumulator.apiRowsOnly() {
+	if overlay == nil && batchedAccumulator != nil &&
+		batchedAccumulator.queuesReplay(historicalBackfill, txn) {
 		if batchedAccumulator.replay == nil {
 			batchedAccumulator.replay = newReplayQueue()
 		}
 		replay = batchedAccumulator.replay
 		replay.stagedAddresses = nil
+		replay.stagedEdges = nil
 		replay.stagedFresh = false
 		replay.stagedOutputs = replayOutputs{}
 		if transaction, ok := txn.(*sqlTxn); ok {
@@ -1317,23 +1314,6 @@ func (s *Store) setTransactionWithAccumulator(
 		func(db queryer, ctx context.Context) error {
 			phase := startPhases(ctx, "dingo.sqlstore.tx.prepare")
 			defer phase.end()
-			if historicalBackfill && txn != nil &&
-				batchedAccumulator != nil &&
-				batchedAccumulator.backfillBatchLimits != nil {
-				staged.enableSizeTracking()
-				maxBytes, maxRows := batchedAccumulator.backfillBatchLimits()
-				staged.setFlushLimit(
-					maxBytes,
-					maxRows,
-					func() error {
-						return staged.flush(
-							ctx, db, s, s.dialect.ParameterLimit(),
-						)
-					},
-					batchedAccumulator.backfillBatchFlushed,
-					batchedAccumulator.backfillBatchLimits,
-				)
-			}
 			var (
 				collateralFee uint64
 				err           error
@@ -1398,19 +1378,23 @@ func (s *Store) setTransactionWithAccumulator(
 					return err
 				}
 			}
-			s.applyTransactionMetadataLabels(
-				&staged,
-				transactionID,
-				point.Slot,
-				metadataLabels,
-			)
-			s.applyTransactionAssetMintBurn(
-				transaction,
-				hash,
-				point.Slot,
-				index,
-				&staged,
-			)
+			if prepared != nil {
+				staged.addNamingTransaction(&prepared.content, transactionID)
+			} else {
+				s.applyTransactionMetadataLabels(
+					&staged,
+					transactionID,
+					point.Slot,
+					metadataLabels,
+				)
+				s.applyTransactionAssetMintBurn(
+					transaction,
+					hash,
+					point.Slot,
+					index,
+					&staged,
+				)
+			}
 			// Collected here and merged with this transaction's UTxO-driven
 			// refresh below rather than refreshed immediately: see the
 			// mergeStakeCredentialRefs call beside stakeRefs for why.
@@ -1447,38 +1431,24 @@ func (s *Store) setTransactionWithAccumulator(
 				}
 			}
 			phase.next(ctx, "dingo.sqlstore.tx.produced")
-			collateralReturn := transaction.CollateralReturn()
-			producedModels := make(
-				[]models.Utxo,
-				0,
-				len(transaction.Produced()),
+			var (
+				producedModels   []models.Utxo
+				collateralReturn []bool
 			)
-			for _, produced := range transaction.Produced() {
-				model, err := models.UtxoLedgerToModel(produced, point.Slot)
+			if prepared != nil {
+				producedModels = prepared.produced
+				collateralReturn = prepared.collateralReturn
+			} else {
+				producedModels, collateralReturn, err = producedUtxoModels(
+					transaction, point.Slot, offsets,
+				)
 				if err != nil {
-					return fmt.Errorf(
-						"convert output %d: %w",
-						produced.Id.Index(),
-						err,
-					)
+					return err
 				}
-				if collateralReturn != nil &&
-					produced.Output == collateralReturn {
-					id := uint(transactionID)
-					model.CollateralReturnForTxID = &id
-				} else {
-					id := uint(transactionID)
-					model.TransactionID = &id
-				}
-				blockIndex := index
-				model.BlockIndex = &blockIndex
-				if offsets != nil {
-					model.CborOffset = offsets.UtxoCborOffset(
-						model.TxId, model.OutputIdx,
-					)
-				}
-				producedModels = append(producedModels, model)
 			}
+			nameProducedUtxoModels(
+				producedModels, collateralReturn, transactionID, index,
+			)
 			if overlay != nil {
 				if overlay.err != nil {
 					return overlay.err
@@ -1519,7 +1489,7 @@ func (s *Store) setTransactionWithAccumulator(
 					producedModels[i].ID = uint(output.id)
 				}
 				phase.next(ctx, "dingo.sqlstore.tx.api_details")
-				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil); err != nil {
+				if err := s.applyTransactionAPIDetails(ctx, db, transactionID, transaction, point.Slot, index, producedModels, &staged, transactionIsNew, locate, nil, false); err != nil {
 					return err
 				}
 				return staged.flushExceptClosureAPIRows(ctx, db, s, s.dialect.ParameterLimit())
@@ -1535,12 +1505,9 @@ func (s *Store) setTransactionWithAccumulator(
 			var producedInserted []bool
 			// Outputs of a transaction applied for the first time, whose
 			// identity row the batch inserted, cannot conflict, so the
-			// batch writes them together; see replayQueue. Rows staged under
-			// a backfill size limit may be written before the transaction
-			// ends, ahead of outputs held for the batch.
+			// batch writes them together; see replayQueue.
 			if replay != nil && replay.stagedFresh &&
-				s.dialect.Name() == "sqlite" &&
-				batchedAccumulator.backfillBatchLimits == nil {
+				s.dialect.Name() == "sqlite" {
 				producedInserted, err = s.stageReplayOutputs(
 					ctx, db, replay, producedModelPtrs, deferredRows,
 				)
@@ -1589,6 +1556,7 @@ func (s *Store) setTransactionWithAccumulator(
 				transactionIsNew,
 				locate,
 				replay,
+				prepared != nil,
 			); err != nil {
 				return err
 			}
@@ -1694,11 +1662,6 @@ func (s *Store) setTransactionWithAccumulator(
 			)
 		},
 	)
-	if err == nil && staged.flushErr != nil {
-		err = fmt.Errorf(
-			"flushing bounded metadata rows: %w", staged.flushErr,
-		)
-	}
 	if err != nil || batchedAccumulator == nil {
 		return err
 	}
@@ -1982,6 +1945,14 @@ DELETE FROM transaction_metadata_label WHERE slot > ?`,
 			}
 			if _, err := db.ExecContext(ctx, `
 DELETE FROM asset_mint_burn WHERE slot > ?`,
+				slot,
+			); err != nil {
+				return err
+			}
+			// An asset's first event is its earliest, so it survives a
+			// rollback unless every event of the asset is after the slot.
+			if _, err := db.ExecContext(ctx, `
+DELETE FROM minted_asset WHERE first_slot > ?`,
 				slot,
 			); err != nil {
 				return err
@@ -2515,7 +2486,7 @@ func (s *Store) applyTransactionWithdrawals(
 		if amount.Sign() == 0 {
 			continue
 		}
-		// Historical API backfill replays withdrawals before the imported
+		// Historical replay applies withdrawals before the imported
 		// snapshot balance's intervening credits are available. Record the
 		// withdrawal history, but leave that trusted boundary balance untouched,
 		// unless the caller replays the credits too. A debited replay may reach

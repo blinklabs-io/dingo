@@ -62,15 +62,15 @@ func buildDecodableTestBlock(
 	require.NoError(t, err)
 	hash := decoded.Hash().Bytes()
 	return models.Block{
-		Slot:   slot,
-		Hash:   hash,
-		Number: blockNumber,
-		Type:   gledger.BlockTypeConway,
-		Cbor:   raw,
-	}, ocommon.Point{
-		Slot: slot,
-		Hash: hash,
-	}
+			Slot:   slot,
+			Hash:   hash,
+			Number: blockNumber,
+			Type:   gledger.BlockTypeConway,
+			Cbor:   raw,
+		}, ocommon.Point{
+			Slot: slot,
+			Hash: hash,
+		}
 }
 
 func testLogger() *slog.Logger {

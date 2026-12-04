@@ -17,6 +17,8 @@ package blockfrost
 import (
 	"context"
 	"encoding/json"
+
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // BlockfrostNode is the interface that the Blockfrost API
@@ -342,8 +344,15 @@ type BlockfrostNode interface {
 	TransactionSubmit(ctx context.Context, txCbor []byte) (string, error)
 
 	// TransactionEvaluate evaluates script execution units for raw transaction
-	// CBOR without submitting the transaction.
-	TransactionEvaluate(context.Context, []byte) (TransactionEvaluationResponse, error)
+	// CBOR without submitting the transaction. Inputs found in the
+	// additional UTxOs resolve to them before the ledger's UTxO set. Shelley
+	// through Mary transactions return an *IncompatibleEraError, and Byron
+	// transactions return ErrInvalidTransaction.
+	TransactionEvaluate(
+		ctx context.Context,
+		txCbor []byte,
+		additional []lcommon.Utxo,
+	) (TransactionEvaluationResponse, error)
 
 	// TransactionCBOR returns raw signed transaction CBOR bytes.
 	TransactionCBOR(ctx context.Context, hash []byte) ([]byte, error)
@@ -674,6 +683,10 @@ type ProtocolParamsInfo struct {
 	DRepDeposit                *string
 	DRepActivity               *string
 	MinFeeRefScriptCostPerByte *float64
+	// CostModels holds cost models keyed by Plutus version name, each mapping
+	// parameter names to values, matching the Blockfrost cost_models field.
+	// nil when the era carries no cost models.
+	CostModels *any
 	// CostModelsRaw holds cost models keyed by Plutus version name with raw
 	// integer arrays, matching the Blockfrost cost_models_raw field. nil
 	// when the era carries no cost models.
@@ -1120,6 +1133,10 @@ type DRepCredential struct {
 	Hash               []byte
 	HasScript          bool
 	CredentialTagKnown bool
+	// CIP129 is set when the identifier carried the CIP-129 header byte,
+	// which responses then echo in hex. A CIP-105 drep_script identifier
+	// names the credential kind by its prefix and carries no header.
+	CIP129 bool
 	// Predefined is set for the special DReps
 	// (drep_always_abstain, drep_always_no_confidence), which carry
 	// no credential hash. The value is a models.DrepType* constant.

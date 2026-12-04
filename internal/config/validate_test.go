@@ -1361,6 +1361,14 @@ func TestValidateMithrilServer(t *testing.T) {
 			wantErr: "mithril.server.aggregator.genesisSigningKeyFile",
 		},
 		{
+			name: "enabled mithril aggregator needs a stake distribution",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.StakeDistributionFile = ""
+			},
+			wantErr: "mithril.server.aggregator.stakeDistributionFile",
+		},
+		{
 			name: "enabled mithril aggregator permits anonymous requests",
 			modify: func(c *Config) {
 				c.Mithril.Server.Aggregator = validMithrilAggregator()
@@ -2544,6 +2552,7 @@ func validMithrilAggregator() MithrilAggregatorConfig {
 		M:                     40,
 		PhiF:                  0.5,
 		GenesisSigningKeyFile: "genesis.skey",
+		StakeDistributionFile: "stake.json",
 		OperatorTokenFile:     "operator.token",
 	}
 }

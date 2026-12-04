@@ -288,6 +288,50 @@ func TestIncrementalCaptureMatchesFullCapture(t *testing.T) {
 	require.Equal(t, uint64(2), s.fullReads)
 }
 
+func TestIncrementalCaptureRestoresInputsForRepairedPool(t *testing.T) {
+	t.Parallel()
+	s := newIncrementalScenario(t)
+	s.registerPool(0, 10)
+	// The active pool's legacy registration is missing its margin. It stays
+	// in the mark distribution while its delegators are excluded from rewards.
+	require.NoError(t, s.db.ImportPool(
+		t.Context(), nil,
+		&models.Pool{PoolKeyHash: s.pools[1]},
+		&models.PoolRegistration{
+			PoolKeyHash:   s.pools[1],
+			AddedSlot:     10,
+			RewardAccount: bytes.Repeat([]byte{0xee}, 28),
+		},
+	))
+	s.newAccount(0, 0, true, 20, 5_000_000)
+	s.newAccount(1, 1, true, 20, 7_000_000)
+	// The new registration becomes effective after the first capture. It
+	// changes neither the delegator's live stake nor the pool's active status.
+	s.registerPool(1, 1100)
+	s.boundary(2, nil)
+	previous, err := s.db.Metadata().GetRewardStakeInputs(2, nil)
+	require.NoError(t, err)
+	require.Len(t, previous, 1)
+	require.Equal(t, s.cred(0), previous[0].StakingKey)
+
+	s.boundary(3, nil)
+	require.EqualValues(t, 1, s.fullReads)
+	pools, err := s.db.Metadata().GetRewardPoolInputs(3, nil)
+	require.NoError(t, err)
+	require.Len(t, pools, 2)
+	inputs, err := s.db.Metadata().GetRewardStakeInputs(3, nil)
+	require.NoError(t, err)
+	require.Len(t, inputs, 2)
+	for _, input := range inputs {
+		if bytes.Equal(input.StakingKey, s.cred(1)) {
+			require.Equal(t, s.pools[1], input.PoolKeyHash)
+			require.EqualValues(t, 7_000_000, input.Stake)
+			return
+		}
+	}
+	t.Fatal("repaired pool's delegator is missing from reward inputs")
+}
+
 // A capture that stages its stake inputs for the boundary's later write over
 // a base a capture without deferral finalized keeps reading the changes
 // alone: the write stores them as a delta and finalizes the next base.

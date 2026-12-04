@@ -104,7 +104,6 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 			offsets,
 			acc,
 			txn,
-			nil,
 			true,
 		); err != nil {
 			return err

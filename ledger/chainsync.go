@@ -9507,6 +9507,7 @@ type boundaryReplay struct {
 // live UTxO set, or to replay when the rollover is a boundary replay.
 func (ls *LedgerState) saveBoundarySnapshot(
 	replay *boundaryReplay,
+	validationOnly bool,
 ) func(context.Context, *models.GovernanceBoundarySnapshot, ledgerdb.Txn) error {
 	return func(
 		_ context.Context,
@@ -9515,6 +9516,11 @@ func (ls *LedgerState) saveBoundarySnapshot(
 	) error {
 		if replay != nil {
 			replay.snapshot = snapshot
+			return nil
+		}
+		if validationOnly {
+			// Validation discards its transaction, so the row is never
+			// retained.
 			return nil
 		}
 		// The row reaches the set after the commit, under the ledger
@@ -9529,8 +9535,12 @@ func (ls *LedgerState) saveBoundarySnapshot(
 // that transaction, so it skips every rule that calls into the snapshot
 // manager (its shared pending SNAP distribution, deferred captures and staged
 // reward inputs), schedules no background boundary job, and records no phase
-// metrics. It also skips RATIFY, which only marks proposals for the next
-// boundary's enactment, because that needs the boundary's mark snapshot.
+// metrics. Under fork candidate validation it runs RATIFY at once in the
+// transaction, so the candidate's next boundary enacts what the candidate
+// ratified, reading the boundary's mark distribution through the validation
+// stake hook rather than the snapshot manager's shared pending one. Any other
+// validation rollover, and a Dijkstra boundary, which needs the mark
+// distribution taken after enactment, skips RATIFY.
 func (ls *LedgerState) processEpochRolloverWithOptions(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -9971,7 +9981,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			currentEpoch.EpochId+1, "spo_state_resolve", func() error {
 				var err error
 				currentBoundarySPOState, err = ls.currentBoundarySPOStakeState(
-					txn, currentEpoch, epochStartSlot, currentEra.Id,
+					txn, currentEpoch, epochStartSlot, currentEra.Id, false,
 				)
 				return err
 			},
@@ -10096,7 +10106,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 				BoundarySPOStateDeferred: snapDeferred || validationOnly ||
 					currentEra.Id >= eras.DijkstraEraDesc.Id,
 				PendingTreasuryDonations: pendingDonations,
-				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay),
+				SaveBoundarySnapshot:     ls.saveBoundarySnapshot(replay, validationOnly),
 			})
 			return err
 		},
@@ -10117,19 +10127,36 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		ls.discardDeferredBoundarySnapshot(currentEpoch.EpochId + 1)
 		snapDeferred = false
 	}
+	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
+	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
+		version.Major >= lcommon.ProtocolVersionDijkstra {
+		snapshotAfterEnactment = true
+	}
 	var deferredPlan *governance.RatificationPlan
 	applyRatification := func() error {
-		if validationOnly && replay == nil {
+		// Only fork candidate validation can reach the boundary that enacts
+		// what this one ratifies; a transaction validation session ticks a
+		// single boundary. A Dijkstra boundary ratifies against the mark
+		// distribution taken after enactment, which a validation rollover
+		// does not capture, and without a validation stake hook there is no
+		// distribution to tally.
+		if validationOnly && replay == nil &&
+			(!forkCandidateValidationFrom(ctx) || snapshotAfterEnactment ||
+				ls.validationBoundarySPOStakeHookFn() == nil) {
 			return nil
 		}
 		if plan := govOut.Ratification; plan != nil {
 			if err := timePhase(
 				currentEpoch.EpochId+1, "ratify", func() error {
-					if ls.ratifyAtBoundary ||
-						hardForkHere || replay != nil {
+					// A validation rollover decides at once: the background
+					// job that would decide a deferred plan outlives the
+					// transaction the candidate validates in.
+					if ls.ratifyAtBoundary || hardForkHere ||
+						replay != nil || validationOnly {
 						if currentBoundarySPOState == nil {
 							state, err := ls.currentBoundarySPOStakeState(
-								txn, currentEpoch, epochStartSlot, currentEra.Id,
+								txn, currentEpoch, epochStartSlot,
+								currentEra.Id, validationOnly,
 							)
 							if err != nil {
 								return fmt.Errorf(
@@ -10154,11 +10181,6 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			}
 		}
 		return nil
-	}
-	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
-	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
-		version.Major >= lcommon.ProtocolVersionDijkstra {
-		snapshotAfterEnactment = true
 	}
 	if !snapshotAfterEnactment {
 		if err := applyRatification(); err != nil {
@@ -10427,6 +10449,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			currentEpoch,
 			epochStartSlot,
 			result.NewCurrentEpoch.EraId,
+			false,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("resolve post-enactment SPO stake: %w", err)
@@ -10550,8 +10573,12 @@ func (ls *LedgerState) currentBoundarySPOStakeState(
 	prevEpoch models.Epoch,
 	boundarySlot uint64,
 	incomingEraID uint,
+	validationOnly bool,
 ) (*governance.SPOVotingState, error) {
 	hook := ls.currentBoundarySPOStakeHookFn()
+	if validationOnly {
+		hook = ls.validationBoundarySPOStakeHookFn()
+	}
 	if hook == nil {
 		return nil, nil
 	}

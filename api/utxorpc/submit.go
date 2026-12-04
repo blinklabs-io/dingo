@@ -890,6 +890,8 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 	return predMatch
 }
 
+// txOutputHasAssetPattern reports whether the output holds an asset under the
+// pattern's policy. An omitted asset name matches any name under the policy.
 func (u *Utxorpc) txOutputHasAssetPattern(
 	out gledger.TransactionOutput,
 	ap *cardano.AssetPattern,
@@ -906,7 +908,8 @@ func (u *Utxorpc) txOutputHasAssetPattern(
 			continue
 		}
 		for _, asset := range assets.Assets(policyID) {
-			if bytes.Equal(asset, ap.GetAssetName()) {
+			if len(ap.GetAssetName()) == 0 ||
+				bytes.Equal(asset, ap.GetAssetName()) {
 				return true
 			}
 		}
