@@ -564,7 +564,7 @@ func TestTransactionEvaluateRejectsTrailingBytes(t *testing.T) {
 	adapter := &NodeAdapter{}
 	padded := append(submitTestTxCbor(t), 0x00)
 
-	_, err := adapter.TransactionEvaluate(t.Context(), padded)
+	_, err := adapter.TransactionEvaluate(t.Context(), padded, nil)
 
 	require.ErrorIs(t, err, ErrInvalidTransaction)
 }

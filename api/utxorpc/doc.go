@@ -65,7 +65,11 @@
 //
 // SearchUtxos uses UtxoPredicate filters over live UTxOs. Exact addresses are
 // compared by complete output address bytes, while payment/delegation parts
-// are credential-scoped; a nil SearchUtxos predicate scans all addresses.
+// are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
+// lone match becomes the query's address and asset fields. A predicate with
+// not, all_of or any_of scans the outputs of the addresses it can match, or
+// every live output when a not leaves nothing to narrow by, and evaluates the
+// whole predicate on each one with the TxPredicate rules below.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,

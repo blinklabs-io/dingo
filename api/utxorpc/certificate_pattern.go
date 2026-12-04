@@ -18,6 +18,7 @@ import (
 	"bytes"
 
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"google.golang.org/protobuf/proto"
 )
@@ -281,8 +282,10 @@ func forEachStakeHashInCert(uc *cardano.Certificate, fn func([]byte)) {
 		addSC(uc.GetStakeVoteRegDelegCert().GetStakeCredential())
 	case uc.GetPoolRegistration() != nil:
 		pr := uc.GetPoolRegistration()
-		if ra := pr.GetRewardAccount(); len(ra) > 0 {
-			fn(ra)
+		// reward_account is a reward address: a header byte, then the
+		// credential hash.
+		if ra := pr.GetRewardAccount(); len(ra) == 1+lcommon.AddressHashSize {
+			fn(ra[1:])
 		}
 		for _, o := range pr.GetPoolOwners() {
 			if len(o) > 0 {

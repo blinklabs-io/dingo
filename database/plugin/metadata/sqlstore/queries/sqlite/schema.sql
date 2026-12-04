@@ -523,6 +523,17 @@ CREATE TABLE asset_mint_burn (
     UNIQUE (tx_hash, policy_id, name)
 );
 
+CREATE TABLE minted_asset (
+    policy_id BLOB NOT NULL,
+    name BLOB NOT NULL,
+    first_slot INTEGER NOT NULL,
+    first_tx_index INTEGER NOT NULL,
+    PRIMARY KEY (policy_id, name)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_minted_asset_first ON minted_asset(first_slot, first_tx_index, policy_id, name);
+CREATE INDEX idx_minted_asset_policy_first ON minted_asset(policy_id, first_slot, first_tx_index, name);
+
 CREATE TABLE account (
     staking_key BLOB,
     credential_tag INTEGER NOT NULL DEFAULT 0,

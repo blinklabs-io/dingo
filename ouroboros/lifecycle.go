@@ -158,6 +158,7 @@ func (o *Ouroboros) close() error {
 
 	o.leiosValidationMu.Lock()
 	o.leiosValidationClosed = true
+	o.leiosValidationDeferredHeader = nil
 	if o.leiosValidationCancel != nil {
 		o.leiosValidationCancel()
 	}

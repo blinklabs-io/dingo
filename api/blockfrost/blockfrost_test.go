@@ -220,7 +220,7 @@ func TestCompatProtocolParamsResponse(t *testing.T) {
 		MinPoolCost:           "170000000",
 		Nonce:                 "abc123",
 		CoinsPerUtxoSize:      &coinsPerUtxoSize,
-		CoinsPerUtxoWord:      "4310",
+		CoinsPerUtxoWord:      &coinsPerUtxoSize,
 		CostModels:            nil,
 		PriceMem:              &priceMem,
 		PriceStep:             &priceStep,
@@ -1061,6 +1061,7 @@ type mockNode struct {
 	transactionEvaluation         TransactionEvaluationResponse
 	transactionEvaluationCtx      context.Context
 	transactionEvaluateCbor       []byte
+	transactionEvaluateUtxos      []lcommon.Utxo
 	transactionCBOR               []byte
 	transactionMetadata           []TransactionMetadataInfo
 	transactionMetadataCBOR       []TransactionMetadataCBORInfo
@@ -1351,9 +1352,11 @@ func (m *mockNode) TransactionSubmit(
 func (m *mockNode) TransactionEvaluate(
 	ctx context.Context,
 	txCbor []byte,
+	additional []lcommon.Utxo,
 ) (TransactionEvaluationResponse, error) {
 	m.transactionEvaluationCtx = ctx
 	m.transactionEvaluateCbor = txCbor
+	m.transactionEvaluateUtxos = additional
 	return m.transactionEvaluation, m.transactionEvaluationErr
 }
 
@@ -1659,7 +1662,7 @@ func TestRouterRootServesRootDocument(t *testing.T) {
 	assert.Equal(t, "0.1.0", resp.Version)
 }
 
-func TestRouterUnknownRouteReturns404(t *testing.T) {
+func TestRouterUnknownRouteIsInvalidPath(t *testing.T) {
 	t.Parallel()
 
 	mock := &mockNode{}
@@ -1678,12 +1681,16 @@ func TestRouterUnknownRouteReturns404(t *testing.T) {
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, req)
 
-			assert.Equal(t, http.StatusNotFound, w.Code)
+			assert.Equal(t, http.StatusBadRequest, w.Code)
 			var resp ErrorResponse
 			err := json.NewDecoder(w.Body).Decode(&resp)
 			require.NoError(t, err)
-			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-			assert.Equal(t, "Not Found", resp.Error)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.Equal(
+				t,
+				"Invalid path. Please check https://docs.blockfrost.io/",
+				resp.Message,
+			)
 		})
 	}
 }
@@ -3183,6 +3190,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	utxo := models.Utxo{
 		TxId:          fill32(0x31),
+		Address:       []byte(addr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    stakeScriptHash,
 		CredentialTag: 1,
@@ -3217,6 +3225,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	)
 	require.NoError(t, err)
 	mainnetUtxo := utxo
+	mainnetUtxo.Address = []byte(mainnetAddr.String())
 	insertAdapterUtxo(t, mainnetStore, &mainnetUtxo)
 	storePointerOutputCbor(t, mainnetDB, mainnetUtxo.TxId, 0, mainnetAddr, 1_000_000)
 
@@ -3242,6 +3251,7 @@ func TestNodeAdapterKeyScriptStakeAddress(t *testing.T) {
 	require.NoError(t, err)
 	keyUtxo := models.Utxo{
 		TxId:          fill32(0x32),
+		Address:       []byte(keyAddr.String()),
 		PaymentKey:    paymentHash,
 		StakingKey:    keyStakeHash,
 		CredentialTag: 0,

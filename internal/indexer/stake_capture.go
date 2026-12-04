@@ -25,16 +25,18 @@ var _ ledgerdb.RewardStakeCapture = indexedTipDB{}
 
 func (db indexedTipDB) BeginRewardStakeCapture(
 	epoch uint64,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) (*models.RewardStakeCaptureBase, error) {
-	return db.d.adapter.BeginRewardStakeCapture(epoch, txn)
+	return db.d.adapter.BeginRewardStakeCapture(epoch, expiryEpoch, txn)
 }
 
 func (db indexedTipDB) GetLiveStakeInputsForCredentials(
 	refs []models.StakeCredentialRef,
+	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) ([]*models.RewardStakeInput, error) {
-	return db.d.adapter.GetLiveStakeInputsForCredentials(refs, txn)
+	return db.d.adapter.GetLiveStakeInputsForCredentials(refs, expiryEpoch, txn)
 }
 
 func (db indexedTipDB) GetLivePoolDelegators(

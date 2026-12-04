@@ -67,23 +67,30 @@ type RewardInputGuards struct {
 	Generation *atomic.Uint64
 	// RollbackActive is non-zero while a rollback is in progress.
 	RollbackActive *atomic.Int64
-	// PrecomputeFence is bumped by a boundary before it applies a round, which
-	// stops background chunks from writing that round's outputs.
+	// PrecomputeFence changes when the boundary claims or releases the writer.
 	PrecomputeFence *atomic.Uint64
+	// Version, when set, was captured before any read of the background attempt.
+	Version *RewardInputVersion
 }
 
-func (g RewardInputGuards) generation() uint64 {
-	if g.Generation == nil {
-		return 0
-	}
-	return g.Generation.Load()
+// RewardInputVersion identifies the reward state sampled by a calculation.
+type RewardInputVersion struct {
+	Generation uint64
+	Fence      uint64
 }
 
-func (g RewardInputGuards) fence() uint64 {
-	if g.PrecomputeFence == nil {
-		return 0
+func (g RewardInputGuards) version() RewardInputVersion {
+	if g.Version != nil {
+		return *g.Version
 	}
-	return g.PrecomputeFence.Load()
+	var version RewardInputVersion
+	if g.Generation != nil {
+		version.Generation = g.Generation.Load()
+	}
+	if g.PrecomputeFence != nil {
+		version.Fence = g.PrecomputeFence.Load()
+	}
+	return version
 }
 
 // Host is the state a host owns and the engine reads or notifies.

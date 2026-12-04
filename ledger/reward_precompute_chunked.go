@@ -22,14 +22,34 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
 )
 
-// fenceRewardPrecompute stops background precompute chunks from writing
-// before a boundary completes and applies a round in its own transaction. It
-// waits for a chunk already in flight, and must be called before the boundary
-// transaction opens: on SQLite that chunk may be waiting for the writer.
-func (ls *LedgerState) fenceRewardPrecompute() {
-	ls.rewardPrecomputeWriteMu.Lock()
+// beginRewardPrecomputeBoundary reserves the write phase for the boundary.
+// Acquire it before opening the boundary transaction: a background writer
+// may already hold the mutex while waiting for the database writer. The
+// returned release can run before post-publication work and again on return.
+func (ls *LedgerState) beginRewardPrecomputeBoundary() func() {
+	for {
+		ls.rewardPrecomputeWriteMu.Lock()
+		current := ls.rewardPrecomputeBoundaryDone
+		if current == nil {
+			break
+		}
+		ls.rewardPrecomputeWriteMu.Unlock()
+		<-current
+	}
+	done := make(chan struct{})
 	ls.rewardPrecomputeFence.Add(1)
+	ls.rewardPrecomputeBoundaryDone = done
 	ls.rewardPrecomputeWriteMu.Unlock()
+
+	return func() {
+		ls.rewardPrecomputeWriteMu.Lock()
+		defer ls.rewardPrecomputeWriteMu.Unlock()
+		if ls.rewardPrecomputeBoundaryDone == done {
+			ls.rewardPrecomputeFence.Add(1)
+			ls.rewardPrecomputeBoundaryDone = nil
+			close(done)
+		}
+	}
 }
 
 // runChunkedStakeRewardPrecomputeRound drives Pass 2 (the per-pool member
@@ -40,15 +60,20 @@ func (ls *LedgerState) runChunkedStakeRewardPrecomputeRound(
 	newEpoch uint64,
 	capturedSlot uint64,
 	boundarySlot uint64,
+	version epochengine.RewardInputVersion,
 ) (bool, error) {
-	credited, err := ls.engine().RewardRoundCredited(nil, newEpoch)
+	if !ls.rewardInputVersionCurrent(version) {
+		return true, nil
+	}
+	engine := ls.rewardPrecomputeEngine(&version)
+	credited, err := engine.RewardRoundCredited(nil, newEpoch)
 	if err != nil || credited {
 		return credited, err
 	}
 	if err := ls.completePendingRewardStakeInputs(newEpoch); err != nil {
 		return false, err
 	}
-	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+	round, ok, err := engine.ResolveStakeRewardPrecomputeRound(
 		newEpoch, capturedSlot, boundarySlot,
 	)
 	if err != nil || !ok {
@@ -77,16 +102,18 @@ func (ls *LedgerState) stakeRewardPrecomputeChunkStep(
 ) (bool, error) {
 	ls.rewardPrecomputeWriteMu.Lock()
 	defer ls.rewardPrecomputeWriteMu.Unlock()
+	version := epochengine.RewardInputVersion{
+		Generation: round.Generation,
+		Fence:      round.Fence,
+	}
+	if ls.rewardPrecomputeBoundaryDone != nil ||
+		!ls.rewardInputVersionCurrent(version) {
+		return true, nil
+	}
 
 	done := false
 	writeTxn := ls.beginPrecomputeChunkTxn(context.Background())
 	err := ls.ledgerDB().Run(writeTxn, func(txn ledgerdb.Txn) error {
-		if ls.rewardInputRollbackActive.Load() != 0 ||
-			ls.rewardInputGeneration.Load() != round.Generation ||
-			ls.rewardPrecomputeFence.Load() != round.Fence {
-			done = true
-			return nil
-		}
 		current, err := ls.ledgerDB().GetRewardSnapshot(
 			round.Epochs.Snapshot,
 			"mark",

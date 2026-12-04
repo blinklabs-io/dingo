@@ -140,7 +140,7 @@ func setupTestStore(t *testing.T) *testStore {
 func setupIndexer(t *testing.T, store *testStore) *Indexer {
 	t.Helper()
 	idx, err := New(Config{
-		Metadata:                store,
+		Metadata: store,
 		SlotTimer: timestampFunc(func(slot uint64) (time.Time, error) {
 			return time.UnixMilli(int64(slot)), nil
 		}),

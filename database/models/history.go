@@ -31,14 +31,23 @@ type EpochStakeRow struct {
 // PoolHistoryRow is one epoch of a pool's history: the stake distribution
 // snapshot labelled Epoch joined with the epoch totals and the reward outputs
 // calculated from it. RewardsCalculated is false while the snapshot's rewards
-// have not been calculated, in which case the reward amounts are zero.
+// have not been calculated, in which case Rewards is zero and the pool
+// parameters are unset.
 type PoolHistoryRow struct {
-	Epoch             uint64
-	Stake             uint64
-	DelegatorCount    uint64
-	TotalActiveStake  uint64
-	MemberRewards     uint64
-	LeaderRewards     uint64
+	// PoolMargin and PoolCost are the pool parameters the reward calculation
+	// used. PoolMargin is nil when the calculation's input row is missing or
+	// holds no margin; PoolCost is then zero and does not mean a zero-cost
+	// pool.
+	PoolMargin       *big.Rat
+	Epoch            uint64
+	Stake            uint64
+	DelegatorCount   uint64
+	TotalActiveStake uint64
+	// Rewards is every leader and member reward the pool credited for the
+	// epoch, excluding what the ledger withheld as unspendable and the
+	// pool's undistributed remainder.
+	Rewards           uint64
+	PoolCost          uint64
 	RewardsCalculated bool
 	// TotalActiveStakeKnown is false when the epoch has no ready summary, so
 	// TotalActiveStake is unknown rather than zero.

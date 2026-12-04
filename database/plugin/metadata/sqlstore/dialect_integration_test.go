@@ -752,3 +752,25 @@ func TestMySQLConsensusStateCopy(t *testing.T) {
 	dest := newIntegrationSQLStore(t, "mysql", destDSN, "mysql", destName)
 	testConsensusCopyCarriesCoreModeState(t, source, dest)
 }
+
+func TestPostgresMintedAssetSummary(t *testing.T) {
+	for name, run := range mintedAssetSummaryScenarios() {
+		t.Run(name, func(t *testing.T) {
+			dsn, schema := newPostgresIntegrationSchema(t)
+			store := newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema)
+			store.storageMode = types.StorageModeAPI
+			run(t, store)
+		})
+	}
+}
+
+func TestMySQLMintedAssetSummary(t *testing.T) {
+	for name, run := range mintedAssetSummaryScenarios() {
+		t.Run(name, func(t *testing.T) {
+			dsn, database := newMySQLIntegrationDatabase(t)
+			store := newIntegrationSQLStore(t, "mysql", dsn, "mysql", database)
+			store.storageMode = types.StorageModeAPI
+			run(t, store)
+		})
+	}
+}

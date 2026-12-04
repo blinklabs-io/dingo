@@ -220,7 +220,7 @@ func TestBuildScriptRedeemerInfos(t *testing.T) {
 					TxIndex:          0,
 					Purpose:          "spend",
 					RedeemerDataHash: "r0",
-					DatumHash:        &datum,
+					DatumHash:        datum,
 					UnitMem:          "1",
 					UnitSteps:        "2",
 					Fee:              "3",
@@ -295,7 +295,7 @@ func TestBuildScriptRedeemerInfos(t *testing.T) {
 			TxIndex:          0,
 			Purpose:          "spend",
 			RedeemerDataHash: "r0",
-			DatumHash:        &datum,
+			DatumHash:        datum,
 			UnitMem:          "1",
 			UnitSteps:        "2",
 			Fee:              "3",
@@ -557,7 +557,6 @@ func TestTransactionRedeemerMetadataResolvesGuardingRedeemer(t *testing.T) {
 	mintKey := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint, Index: 0}
 	require.Contains(t, metadata, guardKey)
 	require.Equal(t, hex.EncodeToString(scriptGuard), metadata[guardKey].ScriptHash)
-	require.Nil(t, metadata[guardKey].DatumHash)
 	require.Contains(t, metadata, mintKey)
 	require.Equal(t, hex.EncodeToString(policy), metadata[mintKey].ScriptHash)
 	require.Equal(t, "guard", redeemerPurpose(lcommon.RedeemerTagGuarding))

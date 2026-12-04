@@ -154,7 +154,6 @@ func TestHandleAddressAssetUTXOsRejectsBadInput(t *testing.T) {
 	}{
 		{"short asset", "/api/v0/addresses/a/utxos/abcd", "Invalid or malformed asset format."},
 		{"non hex asset", "/api/v0/addresses/a/utxos/" + strings.Repeat("zz", 28), "Invalid or malformed asset format."},
-		{"lovelace", "/api/v0/addresses/a/utxos/lovelace", "Invalid or malformed asset format."},
 		{"bad count", "/api/v0/addresses/a/utxos/" + testAsset + "?count=0", "querystring/count must be >= 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -354,4 +353,25 @@ func TestHandleAggregateRoutesAnswer400WhenOverBudget(t *testing.T) {
 			require.Contains(t, w.Body.String(), "is too large to compute totals for.")
 		})
 	}
+}
+
+func TestHandleAddressUTXOListingsNotFound(t *testing.T) {
+	t.Parallel()
+	for _, err := range []error{ErrAddressNotFound, ErrAssetNotFound} {
+		for _, path := range []string{
+			"/api/v0/addresses/addr1/utxos",
+			"/api/v0/addresses/addr1/utxos/" + testAsset,
+		} {
+			node := &mockNode{addressUTXOsErr: err}
+			node.addressErr = err
+			w := serve(t, node, path)
+			require.Equal(t, http.StatusNotFound, w.Code, path)
+		}
+	}
+	node := &mockNode{}
+	w := serve(t, node, "/api/v0/addresses/addr1/utxos/lovelace")
+	require.Equal(t, http.StatusOK, w.Code)
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	require.Equal(t, lovelaceUnit, node.lastAssetPolicy)
 }

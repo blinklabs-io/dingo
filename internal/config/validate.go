@@ -1452,6 +1452,12 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 						"when the aggregator is enabled",
 				))
 			}
+			if agg.StakeDistributionFile == "" {
+				errs = append(errs, errors.New(
+					"mithril.server.aggregator.stakeDistributionFile is required "+
+						"when the aggregator is enabled",
+				))
+			}
 		}
 	}
 	// A one-shot sync restores a snapshot regardless of mithril.enabled; a

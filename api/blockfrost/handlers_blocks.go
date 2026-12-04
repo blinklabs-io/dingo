@@ -16,6 +16,7 @@ package blockfrost
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -48,12 +49,28 @@ func parseUintPathOrWriteError(
 	name string,
 	message string,
 ) (uint64, bool) {
-	value, err := strconv.ParseUint(r.PathValue(name), 10, 64)
-	if err != nil {
+	value, ok := parseBlockfrostUint(r.PathValue(name))
+	if !ok {
 		writeError(w, http.StatusBadRequest, "Bad Request", message)
 		return 0, false
 	}
 	return value, true
+}
+
+// maxBlockfrostInt is the largest block number, slot or epoch Blockfrost
+// accepts (validatePositiveInRangeSignedInt): its store keeps them as signed
+// 32-bit integers, and a larger value is a malformed request, not an unknown
+// one.
+const maxBlockfrostInt = math.MaxInt32
+
+// parseBlockfrostUint parses a block number, slot or epoch path value within
+// Blockfrost's range.
+func parseBlockfrostUint(value string) (uint64, bool) {
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || parsed > maxBlockfrostInt {
+		return 0, false
+	}
+	return parsed, true
 }
 
 // jsNumericLiteral matches the strings JavaScript's Number accepts after
@@ -186,8 +203,8 @@ func (b *Blockfrost) handleBlockBySlot(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	slot, err := strconv.ParseUint(r.PathValue("section"), 10, 64)
-	if err != nil {
+	slot, ok := parseBlockfrostUint(r.PathValue("section"))
+	if !ok {
 		writeError(
 			w,
 			http.StatusBadRequest,

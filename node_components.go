@@ -403,5 +403,19 @@ func (n *Node) configureSnapshotManager() error {
 			)
 		},
 	)
+	// A fork candidate's validation ratifies in its own rolled-back
+	// transaction, which must not touch the snapshot manager's shared
+	// pending boundary.
+	n.ledgerState.SetValidationBoundarySPOStakeHook(
+		func(
+			txn ledgerdb.Txn,
+			evt event.EpochTransitionEvent,
+			incomingEraID uint,
+		) ([]*models.PoolStakeSnapshot, error) {
+			return n.snapshotMgr.ValidationBoundarySPOStakeRows(
+				n.ctx, txn, evt, incomingEraID,
+			)
+		},
+	)
 	return nil
 }
