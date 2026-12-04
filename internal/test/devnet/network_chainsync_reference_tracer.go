@@ -57,6 +57,8 @@ type referenceChainSyncTracerPlan struct {
 	Generation             uint64
 	TraceForwarding        bool
 	Tracer                 experiment.IOProfileTracer
+	EKGPort                uint16
+	PrometheusPort         uint16
 	ExpectedLogDirectories []string
 	RequireNodeBindings    bool
 }
@@ -157,8 +159,8 @@ func validateReferenceChainSyncTracerPlan(
 	connection := referenceChainSyncTracerConnection{
 		SocketPath:        filepath.Join(plan.WorkingDirectory, "tracer.socket"),
 		Configuration:     plan.Configuration,
-		EKGAddress:        referenceTracerEKGAddress,
-		PrometheusAddress: referenceTracerPromAddress,
+		EKGAddress:        fmt.Sprintf("127.0.0.1:%d", plan.EKGPort),
+		PrometheusAddress: fmt.Sprintf("127.0.0.1:%d", plan.PrometheusPort),
 	}
 	connection.NodeArguments = []string{
 		"--tracer-socket-path-connect", connection.SocketPath,
@@ -176,7 +178,9 @@ func validateReferenceChainSyncTracerPlan(
 		)
 	}
 	if !filepath.IsAbs(plan.ArtifactDirectory) ||
-		!filepath.IsAbs(plan.WorkingDirectory) || plan.Generation == 0 {
+		!filepath.IsAbs(plan.WorkingDirectory) || plan.Generation == 0 ||
+		plan.EKGPort == 0 || plan.PrometheusPort == 0 ||
+		plan.EKGPort == plan.PrometheusPort {
 		return connection, errors.New("incomplete reference tracer declaration")
 	}
 	if filepath.Clean(plan.ArtifactDirectory) ==
@@ -325,9 +329,10 @@ func validateReferenceTracerConfiguration(
 		config.Network.Tag != "AcceptAt" ||
 		config.Network.Contents != "tracer.socket" ||
 		config.EKGRequestFreq.String() != "1" ||
-		config.HasEKG.Host != "127.0.0.1" || config.HasEKG.Port != 3100 ||
+		config.HasEKG.Host != "127.0.0.1" ||
+		config.HasEKG.Port != plan.EKGPort ||
 		config.HasPrometheus.Host != "127.0.0.1" ||
-		config.HasPrometheus.Port != 3200 ||
+		config.HasPrometheus.Port != plan.PrometheusPort ||
 		len(config.Logging) != 1 || config.Logging[0].Root != "." ||
 		config.Logging[0].Mode != "FileMode" ||
 		config.Logging[0].Format != "ForMachine" ||

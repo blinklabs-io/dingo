@@ -1024,6 +1024,11 @@ func (v *referenceArtifactVerifier) verifyLogFile(
 	if err = errors.Join(scanErr, statErr, closeErr, currentErr); err != nil {
 		return 0, err
 	}
+	if after == nil || current == nil {
+		return 0, errors.New(
+			"reference tracer log metadata is unavailable",
+		)
+	}
 	if !os.SameFile(before, after) || !os.SameFile(after, current) ||
 		before.Size() != after.Size() || before.ModTime() != after.ModTime() ||
 		hex.EncodeToString(digest.Sum(nil)) != artifact.SHA256 {
@@ -1143,6 +1148,11 @@ func (v *referenceArtifactVerifier) verifyFile(
 	current, currentErr := v.root.Lstat(relative)
 	if err = errors.Join(copyErr, statErr, closeErr, currentErr); err != nil {
 		return err
+	}
+	if after == nil || current == nil {
+		return errors.New(
+			"managed reference artifact metadata is unavailable",
+		)
 	}
 	if !os.SameFile(before, after) || !os.SameFile(after, current) ||
 		before.Size() != after.Size() || before.ModTime() != after.ModTime() ||

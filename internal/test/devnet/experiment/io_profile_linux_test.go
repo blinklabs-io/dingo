@@ -177,6 +177,7 @@ func ioChainSyncProfileFixture(
 	entry := ioProfileCatalogByName[name]
 	require.NotNil(t, entry.ChainSyncReference)
 	reference := *entry.ChainSyncReference
+	traceForwarding := !strings.HasSuffix(name, "-notracer")
 	path := filepath.Join(t.TempDir(), "resolved-chainsync-profile.json")
 	document := map[string]any{
 		"name":     name,
@@ -224,7 +225,7 @@ func ioChainSyncProfileFixture(
 		},
 		"workloads": []any{},
 		"node": map[string]any{
-			"utxo_lsmt": false, "ssd_directory": nil, "tracer": false,
+			"utxo_lsmt": false, "ssd_directory": nil, "tracer": traceForwarding,
 			"tracing_backend":    "trace-dispatcher",
 			"rts_flags_override": []string{}, "heap_limit": nil,
 			"shutdown_on_slot_synced":    reference.ShutdownOnSlotSynced,
@@ -283,7 +284,8 @@ func ioChainSyncProfileFixture(
 		Tracer:    &IOProfileTracer{},
 		Workloads: []IOProfileWorkload{},
 		ReferenceNode: IOProfileReferenceNode{
-			TracingBackend: "trace-dispatcher", RTSFlagsOverride: []string{},
+			TraceForwarding: traceForwarding,
+			TracingBackend:  "trace-dispatcher", RTSFlagsOverride: []string{},
 		},
 		NodeSettings: map[string]IOProfileNodeSettings{
 			"explorer": {
@@ -314,15 +316,7 @@ func TestIOProfileResolutionPinsChainSyncReferenceShapes(t *testing.T) {
 				[]string{"explorer"},
 				declared,
 			)
-			if strings.HasSuffix(name, "-notracer") {
-				require.NoError(t, err)
-			} else {
-				require.ErrorContains(
-					t,
-					err,
-					"lacks a resolution input contract: reference ChainSync coordinates and certified immutable-prefix identities are represented",
-				)
-			}
+			require.NoError(t, err)
 		})
 	}
 }
@@ -406,7 +400,11 @@ func TestIOProfileResolutionRejectsChainSyncReferenceDriftBeforeBlocker(
 				"chainsync-early-byron",
 			)
 			rewriteIOProfileFixture(t, &profile, declared, mutate)
-			err := profile.Validate(0, nil, declared)
+			err := profile.Validate(
+				profile.MeasurementNS,
+				[]string{"explorer"},
+				declared,
+			)
 			require.Error(t, err)
 			require.NotContains(
 				t,
@@ -433,11 +431,11 @@ func TestIOProfileResolutionAllowsUnmodeledTopLevelProfileFields(t *testing.T) {
 			}
 		},
 	)
-	require.ErrorContains(
-		t,
-		profile.Validate(0, nil, declared),
-		"lacks a resolution input contract: reference ChainSync coordinates and certified immutable-prefix identities are represented",
-	)
+	require.NoError(t, profile.Validate(
+		profile.MeasurementNS,
+		[]string{"explorer"},
+		declared,
+	))
 }
 
 func TestIOProfileResolutionRejectsNonSemanticChainSyncRoles(t *testing.T) {
@@ -449,7 +447,11 @@ func TestIOProfileResolutionRejectsNonSemanticChainSyncRoles(t *testing.T) {
 	profile.ChainSync.ChainDBServer.Role = "node-0"
 	require.ErrorContains(
 		t,
-		profile.Validate(0, nil, declared),
+		profile.Validate(
+			profile.MeasurementNS,
+			[]string{"explorer"},
+			declared,
+		),
 		"declared IO ChainSync reference shape is inconsistent",
 	)
 }
@@ -521,7 +523,11 @@ func TestIOProfileResolutionRejectsCertifiedChainSyncStateDriftBeforeBlocker(
 				func(map[string]any) {},
 			)
 			mutate(profile.ChainSync)
-			err := profile.Validate(0, nil, declared)
+			err := profile.Validate(
+				profile.MeasurementNS,
+				[]string{"explorer"},
+				declared,
+			)
 			require.Error(t, err)
 			require.NotContains(
 				t,

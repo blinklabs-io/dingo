@@ -102,6 +102,7 @@ type NetworkExperiment struct {
 	IOProfile                 *experiment.IOProfileResolution `json:"io_profile,omitempty"`
 	IOAnalysis                *experiment.IOAnalysisPlan      `json:"io_analysis,omitempty"`
 	ChainSyncPrepared         *ChainSyncPreparedPlan          `json:"chainsync_prepared,omitempty"`
+	ChainSyncReference        *ChainSyncReferencePlan         `json:"chainsync_reference,omitempty"`
 }
 
 // LoadNetworkExperiment rejects unknown configuration rather than silently
@@ -133,7 +134,7 @@ func (p NetworkExperiment) Validate() error {
 		p.ReadinessNS <= 0 ||
 		p.DrainNS <= 0 ||
 		p.HostCachePolicy == "" ||
-		(p.ChainSyncPrepared == nil &&
+		(p.ChainSyncPrepared == nil && p.ChainSyncReference == nil &&
 			(p.StabilityBlocks == 0 || p.BodyQueueCapacity <= 0)) {
 		return errors.New(
 			"incomplete fixed-trial, stability or cache declaration",
@@ -148,6 +149,9 @@ func (p NetworkExperiment) Validate() error {
 		return errors.New(
 			"host cache treatment must be declared uncontrolled; the runner does not evict or certify host page caches",
 		)
+	}
+	if p.ChainSyncReference != nil {
+		return validateReferenceChainSyncPlan(p)
 	}
 	if p.IOProfile != nil && p.IOProfile.Scenario == "chainsync" &&
 		p.ChainSyncPrepared == nil {
@@ -651,6 +655,9 @@ func RunNetworkExperiment(
 	}
 	if p.ChainSyncPrepared != nil {
 		return runPreparedChainSyncProduction(tb, ctx, p)
+	}
+	if p.ChainSyncReference != nil {
+		return runReferenceChainSyncProduction(ctx, p)
 	}
 	runCtx, failRun := context.WithCancelCause(ctx)
 	defer failRun(nil)

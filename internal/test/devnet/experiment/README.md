@@ -219,21 +219,24 @@ boot, network and time namespaces together with the controller identity,
 monotonic occurrence, paired host clock and synchronized kernel clock
 qualification. Owner shutdown then seals runtime gcstats,
 new ledger snapshots and unchanged prepared snapshots before the tracer is
-sealed. Its plan ports are caller-declared distinct values; this adapter does
-not choose them. The plan requires a cooperative port-pair lease acquired
-before port-bearing configuration and topology materialization, and retains it
-through both node teardowns. The child processes perform the only network bind;
+sealed. Its production caller rejects symlink-substituted artifact ancestors,
+then acquires a cooperative lease for the two node ports and the tracer's EKG
+and Prometheus endpoints before rendering port-bearing configuration and
+topology, and retains it through both node teardowns. The child processes
+perform the only network bind;
 an unrelated host occupant therefore causes a safe startup failure rather than
 false endpoint ownership, which is still checked against the exact process.
-The adapter does not materialize production inputs, acquire that lease for a
-production caller, compose the
-upstream tracer -> explorer database preparation -> server database preparation
--> server -> explorer sequence. Receipt-backed reduction reopens and rehashes
+The caller copies the checksummed node, db-analyser, tracer, metrics-help and
+five genesis sources into the common trial root, renders the pinned tracer,
+role configuration and leased topology there, and composes the upstream tracer
+-> explorer database preparation -> server database preparation -> server ->
+explorer sequence. Receipt-backed reduction reopens and rehashes
 tracer logs, stdout/stderr, gcstats and prepared/runtime ledger snapshots,
 checks their exact tree and lifecycle identities, and retains source clocks and
-namespaces from valid tracer records. The tracer-backed profiles still lack
-their IO measurement and evidence lifecycles. These gaps keep full profile
-execution missing-contract.
+namespaces from valid tracer records. The tracer-backed profiles' resolved input
+contracts are represented, but they still lack their IO measurement and evidence
+lifecycles, so this process lifecycle does not qualify as complete IO-profile
+execution.
 Profiles selecting
 GHC runtime options, a GHC heap limit,
 cardano-node LSMT UTxO storage or reference-node SSD placement do not apply to

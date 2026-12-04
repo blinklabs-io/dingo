@@ -29,29 +29,46 @@ import (
 )
 
 const (
-	referenceNodePortBase  = 20000
-	referenceNodePortPairs = 4096
+	referenceNodePortBase       = 20000
+	referenceNodeResourceGroups = 4096
+	referenceNodePortsPerGroup  = 4
 )
 
-// referenceNodeResourceLease coordinates the port pair used by one managed
-// lifecycle. The child processes perform the only network bind; keeping this
-// cooperative lease through teardown avoids a close-then-bind allocation race.
+// referenceNodeResourceLease coordinates every node and tracer endpoint used
+// by one managed lifecycle. The child processes perform the only network bind;
+// keeping this cooperative lease through teardown avoids a close-then-bind
+// allocation race between managed trials. Each group also retains both
+// published two-port lock names so older and newer controllers serialize the
+// same endpoint range.
 type referenceNodeResourceLease struct {
 	ArtifactDirectory string
 	ChainDBServerPort uint16
 	ExplorerPort      uint16
+	TracerEKGPort     uint16
+	TracerPromPort    uint16
 
 	mu     sync.Mutex
 	file   *os.File
+	pairs  [2]*os.File
 	closed bool
 }
 
 func acquireReferenceNodeResourceLease(
 	artifactDirectory string,
 ) (*referenceNodeResourceLease, error) {
-	if !filepath.IsAbs(artifactDirectory) {
-		return nil, errors.New("reference node resources require an absolute artifact directory")
+	canonical, err := canonicalReferenceArtifactDirectory(artifactDirectory)
+	if err != nil {
+		return nil, err
 	}
+	digest := sha256.Sum256([]byte(canonical))
+	start := int(binary.BigEndian.Uint32(digest[:4])) % referenceNodeResourceGroups
+	return acquireReferenceNodeResourceLeaseFromGroup(canonical, start)
+}
+
+func acquireReferenceNodeResourceLeaseFromGroup(
+	canonical string,
+	start int,
+) (*referenceNodeResourceLease, error) {
 	root := filepath.Join(
 		os.TempDir(),
 		fmt.Sprintf("dingo-reference-node-ports-%d", os.Getuid()),
@@ -67,40 +84,96 @@ func acquireReferenceNodeResourceLease(
 			err,
 		)
 	}
-	digest := sha256.Sum256([]byte(filepath.Clean(artifactDirectory)))
-	start := int(binary.BigEndian.Uint32(digest[:4])) % referenceNodePortPairs
-	for attempt := range referenceNodePortPairs {
-		index := (start + attempt) % referenceNodePortPairs
-		server := uint16(referenceNodePortBase + index*2)
-		explorer := server + 1
-		path := filepath.Join(root, fmt.Sprintf("%d-%d.lock", server, explorer))
-		fd, openErr := unix.Open(
-			path,
-			unix.O_CLOEXEC|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_RDWR,
-			0o600,
+	for attempt := range referenceNodeResourceGroups {
+		index := (start + attempt) % referenceNodeResourceGroups
+		server := uint16(
+			referenceNodePortBase + index*referenceNodePortsPerGroup,
 		)
-		if openErr != nil {
-			return nil, openErr
+		explorer := server + 1
+		ekg := server + 2
+		prometheus := server + 3
+		paths := []string{
+			filepath.Join(
+				root,
+				fmt.Sprintf(
+					"%d-%d-%d-%d.lock",
+					server,
+					explorer,
+					ekg,
+					prometheus,
+				),
+			),
+			filepath.Join(root, fmt.Sprintf("%d-%d.lock", server, explorer)),
+			filepath.Join(root, fmt.Sprintf("%d-%d.lock", ekg, prometheus)),
 		}
-		file := os.NewFile(uintptr(fd), path)
-		if lockErr := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); lockErr != nil {
-			closeErr := file.Close()
-			if errors.Is(lockErr, unix.EWOULDBLOCK) {
-				if closeErr != nil {
-					return nil, closeErr
-				}
-				continue
+		files := make([]*os.File, 0, len(paths))
+		available := true
+		for _, path := range paths {
+			file, acquired, lockErr := acquireReferenceNodeResourceLock(path)
+			if lockErr != nil {
+				return nil, errors.Join(
+					lockErr,
+					releaseReferenceNodeResourceLocks(files...),
+				)
 			}
-			return nil, errors.Join(lockErr, closeErr)
+			if !acquired {
+				available = false
+				if cleanupErr := releaseReferenceNodeResourceLocks(files...); cleanupErr != nil {
+					return nil, cleanupErr
+				}
+				break
+			}
+			files = append(files, file)
+		}
+		if !available {
+			continue
 		}
 		return &referenceNodeResourceLease{
-			ArtifactDirectory: filepath.Clean(artifactDirectory),
+			ArtifactDirectory: canonical,
 			ChainDBServerPort: server,
 			ExplorerPort:      explorer,
-			file:              file,
+			TracerEKGPort:     ekg,
+			TracerPromPort:    prometheus,
+			file:              files[0],
+			pairs:             [2]*os.File{files[1], files[2]},
 		}, nil
 	}
 	return nil, errors.New("reference node port leases are exhausted")
+}
+
+func acquireReferenceNodeResourceLock(path string) (*os.File, bool, error) {
+	fd, err := unix.Open(
+		path,
+		unix.O_CLOEXEC|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_RDWR,
+		0o600,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		closeErr := file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, false, closeErr
+		}
+		return nil, false, errors.Join(err, closeErr)
+	}
+	return file, true, nil
+}
+
+func releaseReferenceNodeResourceLocks(files ...*os.File) error {
+	var result error
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		result = errors.Join(
+			result,
+			unix.Flock(int(file.Fd()), unix.LOCK_UN),
+			file.Close(),
+		)
+	}
+	return result
 }
 
 func (l *referenceNodeResourceLease) Validate(
@@ -113,13 +186,44 @@ func (l *referenceNodeResourceLease) Validate(
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || l.file == nil ||
-		l.ArtifactDirectory != filepath.Clean(artifactDirectory) ||
+	canonical, err := canonicalReferenceArtifactDirectory(artifactDirectory)
+	if err != nil {
+		return err
+	}
+	if l.closed || l.file == nil || l.pairs[0] == nil || l.pairs[1] == nil ||
+		l.ArtifactDirectory != canonical ||
 		l.ChainDBServerPort != serverPort || l.ExplorerPort != explorerPort ||
-		serverPort == 0 || explorerPort == 0 || serverPort == explorerPort {
+		serverPort == 0 || explorerPort == 0 || l.TracerEKGPort == 0 ||
+		l.TracerPromPort == 0 ||
+		len(map[uint16]bool{
+			serverPort: serverPort > 0, explorerPort: explorerPort > 0,
+			l.TracerEKGPort:  l.TracerEKGPort > 0,
+			l.TracerPromPort: l.TracerPromPort > 0,
+		}) != referenceNodePortsPerGroup {
 		return errors.New("reference node resource lease differs from the lifecycle")
 	}
 	return nil
+}
+
+func canonicalReferenceArtifactDirectory(path string) (string, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return "", errors.New(
+			"reference artifact directory is not an absolute canonical path",
+		)
+	}
+	resolved, err := normalizeChainSyncStatePath(path)
+	if err != nil {
+		return "", fmt.Errorf(
+			"resolving reference artifact directory ancestors: %w",
+			err,
+		)
+	}
+	if resolved != path {
+		return "", errors.New(
+			"reference artifact directory has a symlink-substituted ancestor",
+		)
+	}
+	return path, nil
 }
 
 func (l *referenceNodeResourceLease) Close() error {
@@ -132,9 +236,12 @@ func (l *referenceNodeResourceLease) Close() error {
 		return nil
 	}
 	l.closed = true
-	if l.file == nil {
+	if l.file == nil || l.pairs[0] == nil || l.pairs[1] == nil {
 		return errors.New("reference node resource lease file is unavailable")
 	}
-	err := unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
-	return errors.Join(err, l.file.Close())
+	return releaseReferenceNodeResourceLocks(
+		l.file,
+		l.pairs[0],
+		l.pairs[1],
+	)
 }

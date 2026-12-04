@@ -383,7 +383,10 @@ func validateReferenceChainSyncNodePlan(
 	}
 	if server.socket == explorer.socket ||
 		server.plan.Generation != explorer.plan.Generation ||
-		chainSyncPathsOverlap(server.plan.WorkingDirectory, explorer.plan.WorkingDirectory) ||
+		chainSyncPathsOverlap(
+			server.plan.WorkingDirectory,
+			explorer.plan.WorkingDirectory,
+		) ||
 		chainSyncPathsOverlap(
 			server.plan.DatabaseResult.Destination,
 			explorer.plan.DatabaseResult.Destination,
@@ -413,9 +416,17 @@ func validateReferenceNodeLayout(
 ) error {
 	root := filepath.Clean(plan.ArtifactDirectory)
 	if tracer.SocketPath != filepath.Join(root, "tracer", "tracer.socket") ||
-		server.plan.WorkingDirectory != filepath.Join(root, referenceNodeServerName) ||
-		explorer.plan.WorkingDirectory != filepath.Join(root, referenceNodeExplorerName) {
-		return errors.New("reference tracer and role layout differ from the run artifact root")
+		server.plan.WorkingDirectory != filepath.Join(
+			root,
+			referenceNodeServerName,
+		) ||
+		explorer.plan.WorkingDirectory != filepath.Join(
+			root,
+			referenceNodeExplorerName,
+		) {
+		return errors.New(
+			"reference tracer and role layout differ from the run artifact root",
+		)
 	}
 	for _, runtime := range []referenceNodeRuntime{server, explorer} {
 		if runtime.plan.DatabaseResult.Destination !=
@@ -424,8 +435,14 @@ func validateReferenceNodeLayout(
 				filepath.Join(runtime.plan.WorkingDirectory, "config.json") ||
 			runtime.plan.Topology.Path !=
 				filepath.Join(runtime.plan.WorkingDirectory, "topology.json") ||
-			runtime.plan.Executable.Path != filepath.Join(root, "inputs", "cardano-node") {
-			return errors.New("reference node inputs differ from the exact role layout")
+			runtime.plan.Executable.Path != filepath.Join(
+				root,
+				"inputs",
+				"cardano-node",
+			) {
+			return errors.New(
+				"reference node inputs differ from the exact role layout",
+			)
 		}
 	}
 	expectedGenesis := []struct {
@@ -433,16 +450,38 @@ func validateReferenceNodeLayout(
 		explorer referenceChainDBFile
 		path     string
 	}{
-		{server.plan.DatabasePlan.Genesis.Byron, explorer.plan.DatabasePlan.Genesis.Byron, "genesis.byron.json"},
-		{server.plan.DatabasePlan.Genesis.Shelley, explorer.plan.DatabasePlan.Genesis.Shelley, "genesis.shelley.json"},
-		{server.plan.DatabasePlan.Genesis.Alonzo, explorer.plan.DatabasePlan.Genesis.Alonzo, "genesis.alonzo.json"},
-		{server.plan.DatabasePlan.Genesis.Conway, explorer.plan.DatabasePlan.Genesis.Conway, "genesis.conway.json"},
-		{server.plan.DijkstraGenesis, explorer.plan.DijkstraGenesis, "genesis.dijkstra.json"},
+		{
+			server.plan.DatabasePlan.Genesis.Byron,
+			explorer.plan.DatabasePlan.Genesis.Byron,
+			"genesis.byron.json",
+		},
+		{
+			server.plan.DatabasePlan.Genesis.Shelley,
+			explorer.plan.DatabasePlan.Genesis.Shelley,
+			"genesis.shelley.json",
+		},
+		{
+			server.plan.DatabasePlan.Genesis.Alonzo,
+			explorer.plan.DatabasePlan.Genesis.Alonzo,
+			"genesis.alonzo.json",
+		},
+		{
+			server.plan.DatabasePlan.Genesis.Conway,
+			explorer.plan.DatabasePlan.Genesis.Conway,
+			"genesis.conway.json",
+		},
+		{
+			server.plan.DijkstraGenesis,
+			explorer.plan.DijkstraGenesis,
+			"genesis.dijkstra.json",
+		},
 	}
 	for _, input := range expectedGenesis {
 		path := filepath.Join(root, "genesis", input.path)
 		if input.server != input.explorer || input.server.Path != path {
-			return errors.New("reference roles do not share the exact read-only genesis inputs")
+			return errors.New(
+				"reference roles do not share the exact read-only genesis inputs",
+			)
 		}
 	}
 	return nil
@@ -467,12 +506,15 @@ func validateReferenceNodeRole(
 	workingRoot, err := normalizeChainSyncStatePath(role.WorkingDirectory)
 	if err != nil || !chainSyncPathContains(artifactRoot, workingRoot, false) {
 		return errors.Join(
-			errors.New("reference node working directory is outside its artifact directory"),
+			errors.New(
+				"reference node working directory is outside its artifact directory",
+			),
 			err,
 		)
 	}
 	workingInfo, err := os.Lstat(role.WorkingDirectory)
-	if err != nil || workingInfo.Mode()&os.ModeSymlink != 0 || !workingInfo.IsDir() {
+	if err != nil || workingInfo.Mode()&os.ModeSymlink != 0 ||
+		!workingInfo.IsDir() {
 		return errors.Join(
 			errors.New("reference node working directory is unavailable"), err,
 		)
@@ -494,7 +536,10 @@ func validateReferenceNodeRole(
 	}
 	if _, err = os.Lstat(runtime.socket); !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(
-			errors.New("reference node socket path is not initially absent"), err,
+			errors.New(
+				"reference node socket path is not initially absent",
+			),
+			err,
 		)
 	}
 	return runtime.spec.Validate()
@@ -540,19 +585,28 @@ func validateReferenceNodeInputs(
 	}
 	paths := make(map[string]bool, len(files))
 	for _, file := range files {
-		if !filepath.IsAbs(file.Path) || !validReferenceTracerDigest(file.SHA256) ||
+		if !filepath.IsAbs(file.Path) ||
+			!validReferenceTracerDigest(file.SHA256) ||
 			paths[filepath.Clean(file.Path)] {
-			return errors.New("reference node inputs require distinct absolute identities")
+			return errors.New(
+				"reference node inputs require distinct absolute identities",
+			)
 		}
 		paths[filepath.Clean(file.Path)] = true
 		info, err := os.Lstat(file.Path)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 ||
 			!info.Mode().IsRegular() {
-			return errors.Join(errors.New("reference node input is not a regular file"), err)
+			return errors.Join(
+				errors.New("reference node input is not a regular file"),
+				err,
+			)
 		}
 		digest, err := experiment.FileSHA256(file.Path)
 		if err != nil || digest != file.SHA256 {
-			return errors.Join(errors.New("reference node input digest mismatch"), err)
+			return errors.Join(
+				errors.New("reference node input digest mismatch"),
+				err,
+			)
 		}
 	}
 	data, err := os.ReadFile(role.Configuration.Path)
@@ -582,7 +636,9 @@ func validateReferenceNodeInputs(
 		"TraceOptionForwarder", "TraceOptions", "LedgerDB",
 	} {
 		if _, ok := configFields[field]; !ok {
-			return errors.New("reference node configuration omits a pinned Workbench field")
+			return errors.New(
+				"reference node configuration omits a pinned Workbench field",
+			)
 		}
 	}
 	if err = validateReferenceNodeTraceOptions(
@@ -626,7 +682,9 @@ func validateReferenceNodeInputs(
 		config.ByronGenesisHash != "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb" ||
 		config.ShelleyGenesisHash != referenceChainDBShelleyGenesisHash ||
 		config.AlonzoGenesisHash != "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874" {
-		return errors.New("reference node configuration differs from the pinned Workbench semantics")
+		return errors.New(
+			"reference node configuration differs from the pinned Workbench semantics",
+		)
 	}
 	declared := []struct {
 		path string
@@ -650,7 +708,10 @@ func validateReferenceNodeInputs(
 		want, err := filepath.EvalSymlinks(input.file.Path)
 		if err != nil || resolved != want {
 			return errors.Join(
-				errors.New("reference node configuration selects an undeclared genesis file"), err,
+				errors.New(
+					"reference node configuration selects an undeclared genesis file",
+				),
+				err,
 			)
 		}
 	}
@@ -675,7 +736,9 @@ func validateReferenceNodeInputs(
 		if value, ok := topologyFields[field]; !ok || bytes.Equal(
 			bytes.TrimSpace(value), []byte("null"),
 		) {
-			return errors.New("reference node topology omits a pinned Workbench field")
+			return errors.New(
+				"reference node topology omits a pinned Workbench field",
+			)
 		}
 	}
 	bootstrap, ok := topologyFields["bootstrapPeers"]
@@ -686,7 +749,9 @@ func validateReferenceNodeInputs(
 		)
 	}
 	if len(topology.PublicRoots) != 0 || topology.UseLedgerAfterSlot != -1 {
-		return errors.New("reference node topology differs from the pinned Workbench policy")
+		return errors.New(
+			"reference node topology differs from the pinned Workbench policy",
+		)
 	}
 	if runtime.role == experiment.IOProfileChainSyncRoleChainDBServer {
 		if len(topology.LocalRoots) != 0 {
@@ -701,7 +766,9 @@ func validateReferenceNodeInputs(
 		topology.LocalRoots[0].Advertise == nil ||
 		*topology.LocalRoots[0].Advertise ||
 		!topology.LocalRoots[0].Trustable || topology.LocalRoots[0].Valency != 1 {
-		return errors.New("reference explorer topology does not select the exact ChainDB server")
+		return errors.New(
+			"reference explorer topology does not select the exact ChainDB server",
+		)
 	}
 	return nil
 }
@@ -712,7 +779,10 @@ func validateReferenceNodeTraceOptions(data []byte) error {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&options); err != nil {
 		return errors.Join(
-			errors.New("reference node TraceOptions differ from Workbench"), err,
+			errors.New(
+				"reference node TraceOptions differ from Workbench",
+			),
+			err,
 		)
 	}
 	var extra any
@@ -747,7 +817,9 @@ func runReferenceChainSyncNodes(
 	}
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
-		return artifact, errors.New("reference node lifecycle requires a declared deadline")
+		return artifact, errors.New(
+			"reference node lifecycle requires a declared deadline",
+		)
 	}
 	if plan.StartTargetObserver == nil {
 		plan.StartTargetObserver = startReferenceNodeTargetObserver
@@ -755,6 +827,10 @@ func runReferenceChainSyncNodes(
 	server, explorer, err := validateReferenceChainSyncNodePlan(plan, tracer)
 	if err != nil {
 		return artifact, err
+	}
+	reference := referenceChainSyncProfile(plan.Profile)
+	if reference == nil {
+		return artifact, errors.New("reference node profile is unavailable")
 	}
 	artifact.Profile = plan.Profile
 	if err = initializeReferenceNodeArtifact(
@@ -784,17 +860,29 @@ func runReferenceChainSyncNodes(
 			if entry.runtime.process == nil {
 				continue
 			}
-			resultErr = errors.Join(resultErr, entry.runtime.process.Stop(stopCtx))
+			resultErr = errors.Join(
+				resultErr,
+				entry.runtime.process.Stop(stopCtx),
+			)
 			entry.artifact.OwnerTerminated = entry.runtime.process.OwnerStopInitiated()
 			resultErr = errors.Join(
 				resultErr,
-				cleanupReferenceNodeSocket(entry.runtime.socket, entry.runtime.identity),
+				cleanupReferenceNodeSocket(
+					entry.runtime.socket,
+					entry.runtime.identity,
+				),
 			)
-			entry.artifact.Stdout, err = entry.runtime.process.FinalizedStreamArtifact("stdout")
+			entry.artifact.Stdout, err = entry.runtime.process.FinalizedStreamArtifact(
+				"stdout",
+			)
 			resultErr = errors.Join(resultErr, err)
-			entry.artifact.Stderr, err = entry.runtime.process.FinalizedStreamArtifact("stderr")
+			entry.artifact.Stderr, err = entry.runtime.process.FinalizedStreamArtifact(
+				"stderr",
+			)
 			resultErr = errors.Join(resultErr, err)
-			entry.artifact.GCStats, entry.artifact.RuntimeLedger, err = captureReferenceNodeRuntimeOutputs(*entry.runtime)
+			entry.artifact.GCStats, entry.artifact.RuntimeLedger, err = captureReferenceNodeRuntimeOutputs(
+				*entry.runtime,
+			)
 			resultErr = errors.Join(resultErr, err)
 		}
 		if artifact.Explorer.NaturalTargetTermination {
@@ -840,10 +928,13 @@ func runReferenceChainSyncNodes(
 	server.identity, err = awaitReferenceNodeReady(readyCtx, &server, nil)
 	cancelReady()
 	if err != nil {
-		return artifact, fmt.Errorf("waiting for reference ChainDB server readiness: %w", err)
+		return artifact, fmt.Errorf(
+			"waiting for reference ChainDB server readiness: %w",
+			err,
+		)
 	}
 	artifact.ChainDBServer.Ready = true
-	target := referenceChainSyncProfile(plan.Profile).ChainDBServer.CertifiedPrefix.Tip
+	target := reference.ChainDBServer.CertifiedPrefix.Tip
 	targetObserver, err := plan.StartTargetObserver(
 		ctx,
 		explorer.socket,
@@ -851,7 +942,10 @@ func runReferenceChainSyncNodes(
 		journal,
 	)
 	if err != nil {
-		return artifact, fmt.Errorf("starting reference explorer target observer: %w", err)
+		return artifact, fmt.Errorf(
+			"starting reference explorer target observer: %w",
+			err,
+		)
 	}
 	defer targetObserver.Stop()
 	explorer.process, err = experiment.StartProcess(
@@ -864,14 +958,24 @@ func runReferenceChainSyncNodes(
 	explorerDone := make(chan error, 1)
 	go func() { explorerDone <- explorer.process.Wait(context.WithoutCancel(ctx)) }()
 	readyCtx, cancelReady = context.WithTimeout(ctx, plan.ReadinessTimeout)
-	explorer.identity, err = awaitReferenceNodeReady(readyCtx, &explorer, server.process)
+	explorer.identity, err = awaitReferenceNodeReady(
+		readyCtx,
+		&explorer,
+		server.process,
+	)
 	cancelReady()
 	if err != nil {
-		return artifact, fmt.Errorf("waiting for reference explorer readiness: %w", err)
+		return artifact, fmt.Errorf(
+			"waiting for reference explorer readiness: %w",
+			err,
+		)
 	}
 	artifact.Explorer.Ready = true
 	if err = targetObserver.Bind(explorer.process); err != nil {
-		return artifact, fmt.Errorf("binding reference explorer target observer: %w", err)
+		return artifact, fmt.Errorf(
+			"binding reference explorer target observer: %w",
+			err,
+		)
 	}
 	targetResult := make(chan referenceNodeTargetResult, 1)
 	go func() {
@@ -923,18 +1027,29 @@ func runReferenceChainSyncNodes(
 		select {
 		case waitErr := <-explorerDone:
 			if waitErr != nil {
-				return fmt.Errorf("reference explorer exited unsuccessfully: %w", waitErr)
+				return fmt.Errorf(
+					"reference explorer exited unsuccessfully: %w",
+					waitErr,
+				)
 			}
 			if aliveErr := server.process.Alive(); aliveErr != nil {
-				return fmt.Errorf("reference ChainDB server exited before explorer: %w", aliveErr)
+				return fmt.Errorf(
+					"reference ChainDB server exited before explorer: %w",
+					aliveErr,
+				)
 			}
 			exitedAt, completed := explorer.process.CompletionTime()
 			if !completed {
-				return errors.New("reference explorer completion time is unavailable")
+				return errors.New(
+					"reference explorer completion time is unavailable",
+				)
 			}
 			return complete(evidence, exitedAt)
 		case waitErr := <-serverDone:
-			return errors.Join(errors.New("reference ChainDB server exited before explorer"), waitErr)
+			return errors.Join(
+				errors.New("reference ChainDB server exited before explorer"),
+				waitErr,
+			)
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		}
@@ -942,7 +1057,10 @@ func runReferenceChainSyncNodes(
 	select {
 	case observation := <-targetResult:
 		if observation.Err != nil {
-			return artifact, fmt.Errorf("observing reference explorer target: %w", observation.Err)
+			return artifact, fmt.Errorf(
+				"observing reference explorer target: %w",
+				observation.Err,
+			)
 		}
 		targetObserver.Stop()
 		if err = awaitExit(observation.Evidence); err != nil {
@@ -951,10 +1069,16 @@ func runReferenceChainSyncNodes(
 	case err = <-explorerDone:
 		targetObserver.Stop()
 		if err != nil {
-			return artifact, fmt.Errorf("reference explorer exited unsuccessfully: %w", err)
+			return artifact, fmt.Errorf(
+				"reference explorer exited unsuccessfully: %w",
+				err,
+			)
 		}
 		if err = server.process.Alive(); err != nil {
-			return artifact, fmt.Errorf("reference ChainDB server exited before explorer: %w", err)
+			return artifact, fmt.Errorf(
+				"reference ChainDB server exited before explorer: %w",
+				err,
+			)
 		}
 		exitedAt, completed := explorer.process.CompletionTime()
 		if !completed {
@@ -964,7 +1088,10 @@ func runReferenceChainSyncNodes(
 		}
 		observation := <-targetResult
 		if observation.Err != nil {
-			return artifact, fmt.Errorf("observing reference explorer target: %w", observation.Err)
+			return artifact, fmt.Errorf(
+				"observing reference explorer target: %w",
+				observation.Err,
+			)
 		}
 		if err = complete(observation.Evidence, exitedAt); err != nil {
 			return artifact, err
@@ -1005,7 +1132,9 @@ func validateReferenceNodeTargetCompletion(
 		evidence.Clock.At.IsZero() || evidence.Clock.Error != "" ||
 		!evidence.Clock.Synchronized || evidence.Clock.UncertaintyNS < 0 {
 		return 0, errors.Join(
-			errors.New("reference explorer target evidence lacks clock qualification"),
+			errors.New(
+				"reference explorer target evidence lacks clock qualification",
+			),
 			err,
 		)
 	}
@@ -1041,7 +1170,9 @@ func initializeReferenceNodeArtifact(
 		Role: runtime.role, PreparedRole: runtime.plan.DatabasePlan.Role,
 		Arguments:     slices.Clone(runtime.spec.Arguments),
 		Configuration: runtime.plan.Configuration, Topology: runtime.plan.Topology,
-		InputFiles:              cloneReferenceNodeInputs(runtime.spec.InputFiles),
+		InputFiles: cloneReferenceNodeInputs(
+			runtime.spec.InputFiles,
+		),
 		Database:                runtime.plan.DatabaseResult.Destination,
 		PreparedLedgerSnapshots: prepared,
 		SnapshotInfoSHA256:      hex.EncodeToString(digest[:]),
@@ -1058,7 +1189,10 @@ func captureReferenceNodeRuntimeOutputs(
 		runtime.plan.WorkingDirectory, "cardano-node.gcstats",
 	))
 	if err != nil {
-		return gcstats, nil, fmt.Errorf("sealing reference node gcstats: %w", err)
+		return gcstats, nil, fmt.Errorf(
+			"sealing reference node gcstats: %w",
+			err,
+		)
 	}
 	ledger := filepath.Join(runtime.plan.DatabaseResult.Destination, "ledger")
 	entries, err := os.ReadDir(ledger)
@@ -1068,7 +1202,8 @@ func captureReferenceNodeRuntimeOutputs(
 	runtimeFiles := make([]referenceNodeLedgerArtifact, 0)
 	for _, entry := range entries {
 		slot, parseErr := strconv.ParseUint(entry.Name(), 10, 64)
-		if parseErr != nil || entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+		if parseErr != nil || entry.Type()&os.ModeSymlink != 0 ||
+			!entry.Type().IsRegular() {
 			return gcstats, nil, errors.New(
 				"reference node ledger contains an unexpected runtime output",
 			)
@@ -1078,7 +1213,9 @@ func captureReferenceNodeRuntimeOutputs(
 			file, captureErr := captureReferenceNodeOutputFile(path)
 			if captureErr != nil || file.SHA256 != want {
 				return gcstats, nil, errors.Join(
-					errors.New("prepared reference ledger snapshot changed at runtime"),
+					errors.New(
+						"prepared reference ledger snapshot changed at runtime",
+					),
 					captureErr,
 				)
 			}
@@ -1134,7 +1271,9 @@ func captureReferenceNodeLedgerArtifacts(
 	return result, nil
 }
 
-func captureReferenceNodeOutputFile(path string) (referenceTracerFileArtifact, error) {
+func captureReferenceNodeOutputFile(
+	path string,
+) (referenceTracerFileArtifact, error) {
 	result := referenceTracerFileArtifact{Path: path}
 	var before unix.Stat_t
 	if err := unix.Lstat(path, &before); err != nil ||
@@ -1176,7 +1315,9 @@ func captureReferenceNodeOutputFile(path string) (referenceTracerFileArtifact, e
 	}
 	if !sameReferenceTracerSnapshot(opened, after) ||
 		!sameReferenceTracerSnapshot(after, current) {
-		return result, errors.New("reference node output changed during capture")
+		return result, errors.New(
+			"reference node output changed during capture",
+		)
 	}
 	result.Bytes = after.Size
 	result.SHA256 = hex.EncodeToString(hash.Sum(nil))
@@ -1241,49 +1382,9 @@ func cleanupReferenceNodeSocket(path string, identity os.FileInfo) error {
 		return err
 	}
 	if current.Mode()&os.ModeSocket == 0 || !os.SameFile(current, identity) {
-		return errors.New("refusing to remove a substituted reference node socket")
-	}
-	return os.Remove(path)
-}
-
-func runReferenceChainSyncTracerNodes(
-	ctx context.Context,
-	tracerPlan referenceChainSyncTracerPlan,
-	nodePlan referenceChainSyncNodePlan,
-	journal *experiment.Journal,
-) (referenceTracerArtifact, referenceNodeLifecycleArtifact, error) {
-	var nodes referenceNodeLifecycleArtifact
-	if tracerPlan.Profile != nodePlan.Profile ||
-		tracerPlan.ArtifactDirectory != nodePlan.ArtifactDirectory ||
-		tracerPlan.WorkingDirectory != filepath.Join(
-			nodePlan.ArtifactDirectory, "tracer",
-		) || !tracerPlan.RequireNodeBindings ||
-		!slices.Equal(
-			tracerPlan.ExpectedLogDirectories,
-			[]string{referenceNodeServerName, referenceNodeExplorerName},
-		) {
-		return referenceTracerArtifact{}, nodes, errors.New(
-			"reference tracer and nodes do not describe the same exact profile roles",
+		return errors.New(
+			"refusing to remove a substituted reference node socket",
 		)
 	}
-	nodeResults := make(chan referenceNodeLifecycleArtifact, 1)
-	tracer, err := runReferenceChainSyncTracer(
-		ctx, tracerPlan, journal,
-		func(nodesCtx context.Context, connection referenceChainSyncTracerConnection) ([]referenceTracerNodeBinding, error) {
-			artifact, nodeErr := runReferenceChainSyncNodes(
-				nodesCtx, nodePlan, connection, journal,
-			)
-			nodeResults <- artifact
-			bindings := []referenceTracerNodeBinding{
-				{Name: referenceNodeServerName, Identity: artifact.ChainDBServer.Process, Generation: nodePlan.ChainDBServer.Generation},
-				{Name: referenceNodeExplorerName, Identity: artifact.Explorer.Process, Generation: nodePlan.Explorer.Generation},
-			}
-			return bindings, nodeErr
-		},
-	)
-	select {
-	case nodes = <-nodeResults:
-	default:
-	}
-	return tracer, nodes, err
+	return os.Remove(path)
 }

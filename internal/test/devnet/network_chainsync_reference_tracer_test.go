@@ -253,6 +253,7 @@ func referenceTracerTestPlanAt(
 		},
 		Configuration: configuration, MetricsHelp: metrics,
 		Generation: 1, TraceForwarding: true,
+		EKGPort: 3100, PrometheusPort: 3200,
 		ExpectedLogDirectories: []string{"server", "explorer"},
 	}
 }

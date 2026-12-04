@@ -987,13 +987,9 @@ const (
 	// IOProfileChainSyncExecutionBlocker directs no-tracer profiles to the
 	// dedicated lifecycle that owns their prepared execution contract.
 	IOProfileChainSyncExecutionBlocker = "a dedicated prepared ChainSync lifecycle is required"
-	// IOProfileChainSyncTracerExecutionBlocker names every contract not composed
-	// by the standalone tracer and managed-node adapters.
-	IOProfileChainSyncTracerExecutionBlocker = "reference input materialization, " +
-		"pre-materialization managed resource lease acquisition, " +
-		"exact tracer-to-explorer-" +
-		"preparation-to-server-preparation-to-server-to-explorer composition, " +
-		"and IO measurement and evidence lifecycles are not represented"
+	// IOProfileChainSyncTracerExecutionBlocker names the remaining contract not
+	// supplied by the composed reference process lifecycle.
+	IOProfileChainSyncTracerExecutionBlocker = "IO measurement and evidence lifecycles are not represented"
 )
 
 // IOProfileChainSyncRole retains one semantic role's cardano-node Workbench

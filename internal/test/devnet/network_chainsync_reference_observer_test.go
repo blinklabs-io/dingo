@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -252,7 +253,7 @@ func TestReferenceNodeTargetObserverJoinsCallbacksBeforeNoMatch(t *testing.T) {
 	require.Equal(t, uint64(3), observation.Evidence.Occurrence)
 }
 
-func TestReferenceNodeResourceLeaseSerializesExactPortPair(t *testing.T) {
+func TestReferenceNodeResourceLeaseSerializesExactEndpoints(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	first, err := acquireReferenceNodeResourceLease(root)
@@ -262,6 +263,8 @@ func TestReferenceNodeResourceLeaseSerializesExactPortPair(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, second.Close()) })
 	require.NotEqual(t, first.ChainDBServerPort, second.ChainDBServerPort)
+	require.NotEqual(t, first.TracerEKGPort, second.TracerEKGPort)
+	require.NotEqual(t, first.TracerPromPort, second.TracerPromPort)
 	require.NoError(t, first.Validate(
 		root,
 		first.ChainDBServerPort,
@@ -273,4 +276,79 @@ func TestReferenceNodeResourceLeaseSerializesExactPortPair(t *testing.T) {
 	defer func() { require.NoError(t, third.Close()) }()
 	require.Equal(t, first.ChainDBServerPort, third.ChainDBServerPort)
 	require.Equal(t, first.ExplorerPort, third.ExplorerPort)
+	require.Equal(t, first.TracerEKGPort, third.TracerEKGPort)
+	require.Equal(t, first.TracerPromPort, third.TracerPromPort)
+}
+
+func TestReferenceNodeResourceLeaseCoordinatesPublishedPairLocks(
+	t *testing.T,
+) {
+	artifactRoot := t.TempDir()
+	canonical, err := canonicalReferenceArtifactDirectory(artifactRoot)
+	require.NoError(t, err)
+	lockRoot := filepath.Join(
+		os.TempDir(),
+		fmt.Sprintf("dingo-reference-node-ports-%d", os.Getuid()),
+	)
+	if err = os.Mkdir(lockRoot, 0o700); err != nil {
+		require.ErrorIs(t, err, os.ErrExist)
+	}
+	start := referenceNodeResourceGroups / 4
+	server := uint16(
+		referenceNodePortBase + start*referenceNodePortsPerGroup,
+	)
+	explorer, ekg, prometheus := server+1, server+2, server+3
+	publishedPath := func(first, second uint16) string {
+		return filepath.Join(
+			lockRoot,
+			fmt.Sprintf("%d-%d.lock", first, second),
+		)
+	}
+	parentSecondPair, acquired, err := acquireReferenceNodeResourceLock(
+		publishedPath(ekg, prometheus),
+	)
+	require.NoError(t, err)
+	require.True(t, acquired)
+	fallback, err := acquireReferenceNodeResourceLeaseFromGroup(
+		canonical,
+		start,
+	)
+	require.NoError(t, err)
+	require.NotEqual(t, server, fallback.ChainDBServerPort)
+	parentFirstPair, acquired, err := acquireReferenceNodeResourceLock(
+		publishedPath(server, explorer),
+	)
+	require.NoError(t, err)
+	require.True(t, acquired, "partial new-lease locks were not released")
+	require.NoError(t, releaseReferenceNodeResourceLocks(parentFirstPair))
+	require.NoError(t, fallback.Close())
+	require.NoError(t, releaseReferenceNodeResourceLocks(parentSecondPair))
+
+	lease, err := acquireReferenceNodeResourceLeaseFromGroup(canonical, start)
+	require.NoError(t, err)
+	require.Equal(t, server, lease.ChainDBServerPort)
+	for _, path := range []string{
+		publishedPath(server, explorer),
+		publishedPath(ekg, prometheus),
+	} {
+		file, pairAcquired, pairErr := acquireReferenceNodeResourceLock(path)
+		require.NoError(t, pairErr)
+		require.False(t, pairAcquired)
+		require.Nil(t, file)
+	}
+	require.NoError(t, lease.Close())
+
+	for _, path := range []string{
+		publishedPath(server, explorer),
+		publishedPath(ekg, prometheus),
+	} {
+		file, pairAcquired, pairErr := acquireReferenceNodeResourceLock(path)
+		require.NoError(t, pairErr)
+		require.True(t, pairAcquired)
+		require.NoError(t, releaseReferenceNodeResourceLocks(file))
+	}
+	reused, err := acquireReferenceNodeResourceLeaseFromGroup(canonical, start)
+	require.NoError(t, err)
+	require.Equal(t, server, reused.ChainDBServerPort)
+	require.NoError(t, reused.Close())
 }
