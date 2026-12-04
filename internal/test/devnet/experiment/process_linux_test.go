@@ -410,6 +410,9 @@ func TestOwnedProcessAttachIdentityAndResourceSampling(t *testing.T) {
 	select {
 	case at := <-baseline:
 		require.False(t, at.IsZero())
+	case err := <-result:
+		require.NoError(t, err, "resource sampler stopped before its baseline")
+		t.Fatal("resource sampler stopped before its baseline without an error")
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
