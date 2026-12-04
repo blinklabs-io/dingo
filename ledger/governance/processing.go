@@ -521,9 +521,10 @@ func BumpDormantDRepExpiryAtEpochBoundary(
 }
 
 // encodeProposalGovAction encodes a proposal's governance action for
-// gov_action_cbor. A parameter update re-encoded from its decoded fields drops
-// an update to an empty cost-model map, because the field's omitempty cannot
-// tell it from an absent one, so a parameter change keeps the update's
+// gov_action_cbor. A Conway parameter update re-encoded from its decoded
+// fields drops an update to an empty cost-model map, because the field's
+// omitempty cannot tell it from an absent one, so a Conway parameter change
+// keeps the update's submitted bytes. A Dijkstra update already encodes its
 // submitted bytes.
 func encodeProposalGovAction(action lcommon.GovAction) ([]byte, error) {
 	encoded, err := cbor.Encode(action)
@@ -531,10 +532,7 @@ func encodeProposalGovAction(action lcommon.GovAction) ([]byte, error) {
 		return nil, err
 	}
 	var update []byte
-	switch act := action.(type) {
-	case *conway.ConwayParameterChangeGovAction:
-		update = act.ParamUpdate.Cbor()
-	case *gdijkstra.DijkstraParameterChangeGovAction:
+	if act, ok := action.(*conway.ConwayParameterChangeGovAction); ok {
 		update = act.ParamUpdate.Cbor()
 	}
 	if len(update) == 0 {

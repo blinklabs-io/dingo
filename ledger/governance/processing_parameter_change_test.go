@@ -299,49 +299,64 @@ func TestProcessProposalsKeepsEmptyCostModelUpdate(t *testing.T) {
 	require.NoError(t, err)
 	defer dbtest.CloseDatabase(db)
 
-	for name, test := range map[string]struct {
-		ppu        map[uint]any
-		costModels map[uint][]int64
-	}{
-		"empty cost models": {
-			ppu: map[uint]any{
-				testutil.PParamUpdateKeyMaxTxSize:  uint64(16_384),
-				testutil.PParamUpdateKeyCostModels: map[uint][]int64{},
+	for _, dijkstra := range []bool{false, true} {
+		for name, test := range map[string]struct {
+			ppu        map[uint]any
+			costModels map[uint][]int64
+		}{
+			"empty cost models": {
+				ppu: map[uint]any{
+					testutil.PParamUpdateKeyMaxTxSize:  uint64(16_384),
+					testutil.PParamUpdateKeyCostModels: map[uint][]int64{},
+				},
+				costModels: map[uint][]int64{},
 			},
-			costModels: map[uint][]int64{},
-		},
-		"no cost models": {
-			ppu: map[uint]any{
-				testutil.PParamUpdateKeyMaxTxSize: uint64(16_384),
+			"no cost models": {
+				ppu: map[uint]any{
+					testutil.PParamUpdateKeyMaxTxSize: uint64(16_384),
+				},
 			},
-		},
-	} {
-		tx := decodeParameterChangeTx(
-			t, false, testutil.ParameterChangeTxCbor(t, test.ppu, name),
-		)
-		pparams := parameterChangeTestPParams(false, 10)
-		require.NoError(t, ProcessProposals(
-			context.Background(),
-			tx,
-			ocommon.Point{Slot: 100},
-			0,
-			100,
-			20,
-			pparams,
-			dbadapter.New(db),
-			nil,
-			nil,
-		), name)
-		stored, err := db.GetGovernanceProposal(
-			context.Background(), tx.Id().Bytes(), 0, nil,
-		)
-		require.NoError(t, err, name)
-		action, err := DecodeGovActionForPParams(
-			stored.GovActionCbor, stored.ActionType, pparams,
-		)
-		require.NoError(t, err, name)
-		change, ok := action.(*conway.ConwayParameterChangeGovAction)
-		require.True(t, ok, name)
-		require.Equal(t, test.costModels, change.ParamUpdate.CostModels, name)
+		} {
+			major := uint(10)
+			if dijkstra {
+				name = "dijkstra " + name
+				major = gdijkstra.MinProtocolVersionDijkstra
+			}
+			tx := decodeParameterChangeTx(
+				t, dijkstra, testutil.ParameterChangeTxCbor(t, test.ppu, name),
+			)
+			pparams := parameterChangeTestPParams(dijkstra, major)
+			require.NoError(t, ProcessProposals(
+				context.Background(),
+				tx,
+				ocommon.Point{Slot: 100},
+				0,
+				100,
+				20,
+				pparams,
+				dbadapter.New(db),
+				nil,
+				nil,
+			), name)
+			stored, err := db.GetGovernanceProposal(
+				context.Background(), tx.Id().Bytes(), 0, nil,
+			)
+			require.NoError(t, err, name)
+			action, err := DecodeGovActionForPParams(
+				stored.GovActionCbor, stored.ActionType, pparams,
+			)
+			require.NoError(t, err, name)
+			var costModels map[uint][]int64
+			if dijkstra {
+				change, ok := action.(*gdijkstra.DijkstraParameterChangeGovAction)
+				require.True(t, ok, name)
+				costModels = change.ParamUpdate.CostModels
+			} else {
+				change, ok := action.(*conway.ConwayParameterChangeGovAction)
+				require.True(t, ok, name)
+				costModels = change.ParamUpdate.CostModels
+			}
+			require.Equal(t, test.costModels, costModels, name)
+		}
 	}
 }

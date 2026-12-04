@@ -1813,6 +1813,8 @@ func TestAccountRewardHistoryExcludesNonSpendableReward(t *testing.T) {
 // reward calculation row. db-sync records it as a "refund" reward earned in
 // the retirement epoch, which Blockfrost lists as pool_deposit_refund; other
 // post-snapshot credits, such as governance deposit refunds, it does not list.
+// Rows earned in one epoch follow db-sync's rewardtype enum order (leader,
+// member, refund) in both directions, as Blockfrost's "r.type ASC" does.
 func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
 	t.Parallel()
 
@@ -1821,6 +1823,9 @@ func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
 	stakingKey := bytes.Repeat([]byte{0x09}, 28)
 	rewardPool := bytes.Repeat([]byte{0xfd}, 28)
 	retiredPool := bytes.Repeat([]byte{0xfc}, 28)
+	// Below retiredPool and rewardPool, so a pool-ordered tie-break would
+	// misplace every row earned in the refund's epoch.
+	otherPool := bytes.Repeat([]byte{0xfa}, 28)
 	require.NoError(
 		t,
 		db.CreateAccount(context.Background(), nil, &models.Account{
@@ -1839,6 +1844,14 @@ func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
 			{
 				Epoch: 1, StakingKey: stakingKey, PoolKeyHash: rewardPool,
 				RewardType: "member", Amount: 10, Spendable: true,
+			},
+			{
+				Epoch: 2, StakingKey: stakingKey, PoolKeyHash: rewardPool,
+				RewardType: "leader", Amount: 20, Spendable: true,
+			},
+			{
+				Epoch: 2, StakingKey: stakingKey, PoolKeyHash: otherPool,
+				RewardType: "member", Amount: 21, Spendable: true,
 			},
 			{
 				Epoch: 3, StakingKey: stakingKey, PoolKeyHash: rewardPool,
@@ -1861,7 +1874,7 @@ func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
 			PaginationParams{Count: count, Page: page, Order: order},
 		)
 		require.NoError(t, err)
-		require.Equal(t, 3, total)
+		require.Equal(t, 5, total)
 		ret := make([]string, 0, len(rows))
 		for _, row := range rows {
 			ret = append(ret, fmt.Sprintf(
@@ -1874,11 +1887,17 @@ func TestAccountRewardHistoryListsPoolDepositRefund(t *testing.T) {
 		return lcommon.PoolId(lcommon.NewBlake2b224(hash)).String()
 	}
 	member := "2 member 10 " + poolID(rewardPool)
+	sameLeader := "3 leader 20 " + poolID(rewardPool)
+	sameMember := "3 member 21 " + poolID(otherPool)
 	refund := "3 pool_deposit_refund 500 " + poolID(retiredPool)
 	leader := "4 leader 30 " + poolID(rewardPool)
-	require.Equal(t, []string{member, refund, leader}, history("asc", 100, 1))
-	require.Equal(t, []string{leader, refund, member}, history("desc", 100, 1))
-	require.Equal(t, []string{refund}, history("asc", 1, 2))
+	require.Equal(t, []string{
+		member, sameLeader, sameMember, refund, leader,
+	}, history("asc", 100, 1))
+	require.Equal(t, []string{
+		leader, sameLeader, sameMember, refund, member,
+	}, history("desc", 100, 1))
+	require.Equal(t, []string{sameMember, refund}, history("asc", 2, 2))
 }
 
 func TestAccountRewardHistoryExcludesGuardedReward(t *testing.T) {
