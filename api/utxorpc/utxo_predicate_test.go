@@ -246,9 +246,10 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 	}
 }
 
-// An asset pattern without a policy id matches its name under any policy. A
-// lone match with one has no index to use, so the search scans the outputs of
-// its address, or every live output, and pages across the rejected ones.
+// An asset pattern without a policy id matches its name under any policy, and
+// an empty one any output holding a native asset. A lone match with one has
+// no index to use, so the search scans the outputs of its address, or every
+// live output, and pages across the rejected ones.
 func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
 	t.Parallel()
 	core := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
@@ -347,6 +348,19 @@ func TestSearchUtxosAssetPatternWithoutPolicy(t *testing.T) {
 				Address: addrAPattern,
 				Asset:   nameOnly("other").GetAsset(),
 			}),
+		},
+		"empty pattern": {
+			pred: match(&utxorpcCardano.TxOutputPattern{
+				Asset: &utxorpcCardano.AssetPattern{},
+			}),
+			want: []string{key(0x20, 1), key(0x21, 1)},
+		},
+		"exact address and empty pattern": {
+			pred: match(&utxorpcCardano.TxOutputPattern{
+				Address: addrAPattern,
+				Asset:   &utxorpcCardano.AssetPattern{},
+			}),
+			want: []string{key(0x20, 1)},
 		},
 		"all of address and name": {
 			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
