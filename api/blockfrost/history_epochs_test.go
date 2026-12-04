@@ -447,7 +447,7 @@ func TestNodeAdapterEpochsAfterAndBefore(t *testing.T) {
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(100, 1))
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
-	assert.Equal(t, []uint64{1, 0}, numbers(items), "nearest epoch first")
+	assert.Equal(t, []uint64{0, 1}, numbers(items), "a page lists epochs ascending")
 
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(1, 2))
 	require.NoError(t, err)
@@ -808,8 +808,13 @@ func TestEpochWindow(t *testing.T) {
 		{"after second page", 5, 8, true, PaginationParams{Count: 2, Page: 2}, 8, 1, 3},
 		{"after past end", 5, 8, true, PaginationParams{Count: 2, Page: 3}, 0, 0, 3},
 		{"after at tip", 8, 8, true, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
-		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 4, 5, 5},
-		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 2, 2, 5},
+		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 0, 5, 5},
+		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 1, 2, 5},
+		// Preview: /epochs/10/previous?count=5 lists epochs 5 to 9, and
+		// /epochs/121/previous lists 21 to 120.
+		{"before nearest page", 10, 1500, false, PaginationParams{Count: 5, Page: 1}, 5, 5, 10},
+		{"before default page", 121, 1500, false, PaginationParams{Count: 100, Page: 1}, 21, 100, 121},
+		{"before short last page", 121, 1500, false, PaginationParams{Count: 100, Page: 2}, 0, 21, 121},
 		{"before epoch zero", 0, 8, false, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
 		{"invalid page", 5, 8, true, PaginationParams{Count: 2, Page: 0}, 0, 0, 3},
 	} {

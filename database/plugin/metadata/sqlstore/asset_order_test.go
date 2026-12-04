@@ -126,6 +126,15 @@ func testListMintedAssetsPastSlotFoldLimit(t *testing.T, store *Store) {
 			txHash, policy, []byte("a"), []byte("fp"), slot, "1", txIndex,
 		)
 		require.NoError(t, err)
+		db, ctx, err := store.dbFromTxn(nil)
+		require.NoError(t, err)
+		require.NoError(t, store.recordMintedAssets(
+			ctx, db,
+			[][]any{{
+				txHash, policy, []byte("a"), []byte("fp"), slot, "1", txIndex,
+			}},
+			store.dialect.ParameterLimit(),
+		))
 	}
 	insert(credentialHash(0x31), p2, slot, 1)
 	insert(credentialHash(0x32), p1, slot, 2)

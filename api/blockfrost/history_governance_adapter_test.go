@@ -127,7 +127,8 @@ func TestNodeAdapterGovernanceProposalsAndDetail(t *testing.T) {
 	returnAddress, err := lcommon.NewAddressFromBytes(rewardAccount(t, 0x77))
 	require.NoError(t, err)
 	assert.Equal(t, returnAddress.String(), detail.ReturnAddress)
-	assert.Equal(t, uint64(7), detail.Expiration)
+	assert.Equal(t, uint64(8), detail.Expiration,
+		"Blockfrost reports one past the ledger's last ratifiable epoch 7")
 	require.NotNil(t, detail.RatifiedEpoch)
 	assert.Equal(t, uint64(2), *detail.RatifiedEpoch)
 	assert.Equal(t, uint64(3), *detail.EnactedEpoch)
@@ -184,8 +185,11 @@ func TestNodeAdapterGovernanceProposalWithdrawals(t *testing.T) {
 	assert.Equal(t, 0, total, "an info action withdraws nothing")
 	assert.Empty(t, rows)
 
-	_, _, err = fx.adapter.GovernanceProposalWithdrawals(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
-	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+	// Blockfrost lists nothing for a proposal it does not know.
+	rows, total, err = fx.adapter.GovernanceProposalWithdrawals(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
+	require.NoError(t, err)
+	assert.Zero(t, total)
+	assert.Empty(t, rows)
 }
 
 func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
@@ -215,8 +219,7 @@ func TestNodeAdapterGovernanceProposalParameters(t *testing.T) {
 	assert.InDelta(t, 0.6, *params.PvtPPSecurityGroup, 1e-9)
 	assert.Nil(t, params.MinFeeB, "a parameter the update leaves alone is null")
 	assert.Nil(t, params.DvtTreasuryWithdrawal)
-	require.NotNil(t, params.Epoch)
-	assert.Equal(t, uint64(1), *params.Epoch, "the proposal's epoch")
+	assert.Nil(t, params.Epoch, "db-sync records no epoch for proposal parameters")
 
 	detail, err := fx.adapter.GovernanceProposal(ctx, GovActionRef{TxHash: fill32(0x03), Index: 0})
 	require.NoError(t, err)
@@ -468,8 +471,9 @@ func TestNodeAdapterGovernanceProposalVotes(t *testing.T) {
 	require.Len(t, rows, 1)
 	assert.Equal(t, hexOf(fill32(0xb1)), rows[0].TxHash)
 
-	_, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
-	assert.ErrorIs(t, err, models.ErrGovernanceProposalNotFound)
+	rows, _, err = fx.adapter.GovernanceProposalVotes(ctx, GovActionRef{TxHash: fill32(0x99), Index: 0}, asc)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
 }
 
 // A vote whose casting transaction cannot be located is reported, never
@@ -620,7 +624,9 @@ func TestNodeAdapterDRepUpdatesDelegatorsAndMetadata(t *testing.T) {
 	want := []DRepUpdateInfo{
 		{TxHash: hexOf(fill32(0xe1)), CertIndex: 0xe1, Action: "registered", Deposit: &deposit},
 		{TxHash: hexOf(fill32(0xe2)), CertIndex: 0xe2, Action: "updated"},
-		{TxHash: hexOf(fill32(0xe3)), CertIndex: 0xe3, Action: "deregistered", Deposit: &deposit},
+		// Blockfrost reports no deposit for a deregistration, though it
+		// refunds one.
+		{TxHash: hexOf(fill32(0xe3)), CertIndex: 0xe3, Action: "deregistered"},
 	}
 	rows, total, err := fx.adapter.DRepUpdates(ctx, credential, asc)
 	require.NoError(t, err)
@@ -986,17 +992,37 @@ func TestProposalParametersKeepEmptyCostModels(t *testing.T) {
 		require.NoError(t, err)
 		return &ret
 	}
-	ret, err := proposalParameters(decode(map[uint]any{18: map[uint][]int64{}}), 1)
+	ret, err := proposalParameters(decode(map[uint]any{18: map[uint][]int64{}}))
 	require.NoError(t, err)
 	encoded, err := json.Marshal(ret)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"cost_models":{}`)
 
-	ret, err = proposalParameters(decode(map[uint]any{0: uint(44)}), 1)
+	ret, err = proposalParameters(decode(map[uint]any{0: uint(44)}))
 	require.NoError(t, err)
 	encoded, err = json.Marshal(ret)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"cost_models":null`)
+}
+
+// A Conway update carries one UTxO cost, coinsPerUTxOByte, which db-sync
+// also records as min_utxo and coins_per_utxo_word.
+func TestProposalParametersCoinsPerUtxoByte(t *testing.T) {
+	t.Parallel()
+	var update conway.ConwayProtocolParameterUpdate
+	_, err := cbor.Decode(mustCbor(t, map[uint]any{17: uint64(6500)}), &update)
+	require.NoError(t, err)
+	ret, err := proposalParameters(&update)
+	require.NoError(t, err)
+	for name, got := range map[string]*string{
+		"coins_per_utxo_size": ret.CoinsPerUtxoSize,
+		"coins_per_utxo_word": ret.CoinsPerUtxoWord,
+		"min_utxo":            ret.MinUtxo,
+	} {
+		require.NotNil(t, got, name)
+		assert.Equal(t, "6500", *got, name)
+	}
+	assert.Nil(t, ret.Epoch)
 }
 
 // A member that re-authorizes on a schedule accumulates hot credentials

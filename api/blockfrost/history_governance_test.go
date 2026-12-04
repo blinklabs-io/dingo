@@ -109,7 +109,7 @@ func TestHandleGovernanceProposalErrors(t *testing.T) {
 	t.Parallel()
 	txHash := hexOf(fill32(1))
 	const (
-		badRef   = "Invalid transaction hash or certificate index."
+		notFound = "The requested component has not been found."
 		badIndex = "params/cert_index must be integer"
 		badID    = "Invalid or malformed gov action id."
 	)
@@ -119,18 +119,20 @@ func TestHandleGovernanceProposalErrors(t *testing.T) {
 		status  int
 		message string
 	}{
-		{"bad hash", "/api/v0/governance/proposals/zz/0", http.StatusBadRequest, badRef},
-		{"short hash", "/api/v0/governance/proposals/abcd/0", http.StatusBadRequest, badRef},
+		// Blockfrost validates only that cert_index is an integer; any
+		// other hash or index names no proposal.
+		{"bad hash", "/api/v0/governance/proposals/zz/0", http.StatusNotFound, notFound},
+		{"short hash", "/api/v0/governance/proposals/abcd/0", http.StatusNotFound, notFound},
 		{"bad index", "/api/v0/governance/proposals/" + txHash + "/x", http.StatusBadRequest, badIndex},
 		{"bad index part", "/api/v0/governance/proposals/" + txHash + "/x/parameters", http.StatusBadRequest, badIndex},
 		// The index is checked before the hash, as Blockfrost's schema does.
 		{"bad hash and index", "/api/v0/governance/proposals/zz/x", http.StatusBadRequest, badIndex},
-		{"negative index", "/api/v0/governance/proposals/" + txHash + "/-1", http.StatusBadRequest, badRef},
+		{"negative index", "/api/v0/governance/proposals/" + txHash + "/-1", http.StatusNotFound, notFound},
 		{"bad id", "/api/v0/governance/proposals/not-an-id", http.StatusBadRequest, badID},
 		{"bad id part", "/api/v0/governance/proposals/not-an-id/votes", http.StatusBadRequest, badID},
-		{"bad tx part", "/api/v0/governance/proposals/zz/0/votes", http.StatusBadRequest, badRef},
-		{"unknown part", "/api/v0/governance/proposals/" + txHash + "/0/other", http.StatusNotFound, ""},
-		{"extra segments", "/api/v0/governance/proposals/" + txHash + "/0/votes/x", http.StatusNotFound, ""},
+		{"bad tx part", "/api/v0/governance/proposals/zz/0/parameters", http.StatusNotFound, notFound},
+		{"unknown part", "/api/v0/governance/proposals/" + txHash + "/0/other", http.StatusBadRequest, ""},
+		{"extra segments", "/api/v0/governance/proposals/" + txHash + "/0/votes/x", http.StatusBadRequest, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

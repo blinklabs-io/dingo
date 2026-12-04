@@ -63,6 +63,9 @@ func (l addressSummaryLimits) accountLimits() models.AccountAggregateLimits {
 	}
 }
 
+// lovelaceUnit is the unit Blockfrost names ADA by.
+const lovelaceUnit = "lovelace"
+
 // AddressAssetUTXOs returns the paginated current UTxOs of an address that
 // hold the given asset.
 func (a *NodeAdapter) AddressAssetUTXOs(
@@ -72,6 +75,11 @@ func (a *NodeAdapter) AddressAssetUTXOs(
 	assetName []byte,
 	params PaginationParams,
 ) ([]AddressUTXOInfo, int, error) {
+	if policyID == lovelaceUnit {
+		return a.addressUTXOs(ctx, address, params, &assetFilter{
+			lovelaceOnly: true,
+		})
+	}
 	policy, err := hex.DecodeString(policyID)
 	if err != nil {
 		return nil, 0, fmt.Errorf(

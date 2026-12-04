@@ -164,6 +164,25 @@ func (s *Store) AssetHeld(
 	)
 }
 
+// PolicyHeld implements metadata.MetadataStore.
+func (s *Store) PolicyHeld(policyID []byte, txn types.Txn) (bool, error) {
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return false, err
+	}
+	var held bool
+	if err := db.QueryRowContext(ctx, s.dialect.Rebind(`
+SELECT EXISTS (
+    SELECT 1
+    FROM asset_identity i
+    JOIN asset_holding h ON h.asset_id = i.id
+    WHERE i.policy_id = ?
+)`), policyID).Scan(&held); err != nil {
+		return false, fmt.Errorf("check policy holdings: %w", err)
+	}
+	return held, nil
+}
+
 // assetQuantityQuery totals the live holdings of one asset with
 // sumExpression, which reads h.amount.
 func assetQuantityQuery(sumExpression string) string {

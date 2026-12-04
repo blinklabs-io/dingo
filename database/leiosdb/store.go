@@ -137,6 +137,10 @@ type Store interface {
 	GetClosure(eb Ref) ([]byte, error)
 	// IsPinned reports whether the endorser block has been pinned.
 	IsPinned(eb Ref) (bool, error)
+	// PinCertifier returns the ranking block recorded as certifying a pinned
+	// endorser block: the zero Ref for a pin whose certifier is unknown.
+	// pinned is false when the endorser block is not pinned.
+	PinCertifier(eb Ref) (certifier Ref, pinned bool, err error)
 	// Pin records the ranking block that certifies an endorser block and removes
 	// its volatile marker. Current payloads stay under the same keys; legacy
 	// volatile payloads are promoted into their immutable partition. Pin is

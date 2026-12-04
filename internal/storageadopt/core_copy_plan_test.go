@@ -46,7 +46,7 @@ func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
 	}
 	for _, table := range []string{
 		"address_transaction", "redeemer_script",
-		"asset_identity", "asset_holding",
+		"asset_identity", "asset_holding", "minted_asset",
 	} {
 		require.NotContains(t, plan.Copied, table)
 	}

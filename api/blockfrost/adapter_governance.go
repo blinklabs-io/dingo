@@ -16,7 +16,6 @@ package blockfrost
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -338,30 +337,6 @@ func treasuryWithdrawals(
 	return ret
 }
 
-// compareRewardAccounts orders reward accounts as the ledger's Ord instance
-// does: network, then credential kind (a script before a key hash), then the
-// credential hash.
-func compareRewardAccounts(x, y *lcommon.Address) int {
-	if c := cmp.Compare(x.NetworkId(), y.NetworkId()); c != 0 {
-		return c
-	}
-	if c := cmp.Compare(
-		rewardCredentialRank(x),
-		rewardCredentialRank(y),
-	); c != 0 {
-		return c
-	}
-	xHash, yHash := x.StakeKeyHash(), y.StakeKeyHash()
-	return bytes.Compare(xHash[:], yHash[:])
-}
-
-func rewardCredentialRank(addr *lcommon.Address) int {
-	if addr.Type() == lcommon.AddressTypeNoneScript {
-		return 0
-	}
-	return 1
-}
-
 // GovernanceProposal returns a proposal and its lifecycle.
 func (a *NodeAdapter) GovernanceProposal(
 	ctx context.Context,
@@ -401,7 +376,9 @@ func (a *NodeAdapter) GovernanceProposal(
 		EnactedEpoch:           proposal.EnactedEpoch,
 		DroppedEpoch:           proposal.DroppedEpoch,
 		ExpiredEpoch:           proposal.ExpiredEpoch,
-		Expiration:             proposal.ExpiresEpoch,
+		// db-sync, which Blockfrost reads, records the ledger's
+		// gasExpiresAfter plus one.
+		Expiration: proposal.ExpiresEpoch + 1,
 	}, nil
 }
 
@@ -440,7 +417,7 @@ func (a *NodeAdapter) GovernanceProposalParameters(
 			"unsupported parameter change action %T", action,
 		)
 	}
-	params, err := proposalParameters(update, proposal.ProposedEpoch)
+	params, err := proposalParameters(update)
 	if err != nil {
 		return GovernanceProposalParametersInfo{}, err
 	}
@@ -463,6 +440,10 @@ func (a *NodeAdapter) GovernanceProposalWithdrawals(
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 	proposal, err := a.proposalByRef(ctx, ref, txn.Metadata())
+	// Blockfrost lists nothing for a proposal it does not know.
+	if errors.Is(err, models.ErrGovernanceProposalNotFound) {
+		return []GovernanceWithdrawalInfo{}, 0, nil
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -875,6 +856,9 @@ func (a *NodeAdapter) GovernanceProposalVotes(
 	txn := db.Transaction(ctx, false)
 	proposal, err := a.proposalByRef(ctx, ref, txn.Metadata())
 	txn.Release()
+	if errors.Is(err, models.ErrGovernanceProposalNotFound) {
+		return []GovernanceProposalVoteInfo{}, 0, nil
+	}
 	if err != nil {
 		return nil, 0, err
 	}

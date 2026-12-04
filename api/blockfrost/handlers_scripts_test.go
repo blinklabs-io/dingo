@@ -116,9 +116,10 @@ func TestHandleScriptRoutesValidateAndMapErrors(t *testing.T) {
 	for _, route := range scriptRoutes {
 		path := "/api/v0/scripts/" + testScriptHash + route
 		for _, hash := range []string{"abcd", strings.Repeat("z", 56), testDatumHash} {
+			// Blockfrost does not validate a script hash: one that is not
+			// a hash names no script.
 			w := serve(t, &mockNode{}, "/api/v0/scripts/"+hash+route)
-			require.Equal(t, http.StatusBadRequest, w.Code, hash+route)
-			require.Contains(t, w.Body.String(), "Invalid script hash.")
+			require.Equal(t, http.StatusNotFound, w.Code, hash+route)
 		}
 		node := &mockNode{}
 		node.scriptErr = ErrScriptNotFound
@@ -154,8 +155,7 @@ func TestHandleScriptRoutesValidateAndMapErrors(t *testing.T) {
 		path := "/api/v0/scripts/datum/" + testDatumHash + route
 		for _, hash := range []string{"abcd", strings.Repeat("z", 64), testScriptHash} {
 			w := serve(t, &mockNode{}, "/api/v0/scripts/datum/"+hash+route)
-			require.Equal(t, http.StatusBadRequest, w.Code, hash+route)
-			require.Contains(t, w.Body.String(), "Invalid datum hash.")
+			require.Equal(t, http.StatusNotFound, w.Code, hash+route)
 		}
 		node := &mockNode{}
 		node.scriptErr = ErrDatumNotFound
@@ -175,10 +175,9 @@ func TestHandleScriptRoutesDoNotShadowEachOther(t *testing.T) {
 	node := &mockNode{}
 	node.datumJSON = json.RawMessage(`{}`)
 	w := serve(t, node, "/api/v0/scripts/datum/json")
-	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid datum hash.")
+	require.Equal(t, http.StatusNotFound, w.Code)
 	w = serve(t, node, "/api/v0/scripts/"+testScriptHash+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 	w = serve(t, node, "/api/v0/scripts/datum/"+testDatumHash+"/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -196,4 +197,140 @@ func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
 	require.Len(t, got.Outputs, 1)
 	require.True(t, got.Outputs[0].Collateral)
 	require.Nil(t, got.Outputs[0].ConsumedByTx)
+}
+
+// Preview transaction 5d438cce...a71b: Blockfrost lists its reference
+// inputs, then its spent inputs, then its collateral, each by output
+// reference.
+func TestTransactionUTXOInputsBlockfrostOrder(t *testing.T) {
+	t.Parallel()
+	ref := func(txHash string, index uint32) models.Utxo {
+		id, err := hex.DecodeString(txHash)
+		require.NoError(t, err)
+		return models.Utxo{TxId: id, OutputIdx: index}
+	}
+	tx := &models.Transaction{
+		Inputs: []models.Utxo{
+			ref("8db8f6df0785f8aec08440b5a8779ff9f97ed507b9ac9955bb33c240c76d6e5f", 11),
+			ref("146b8f67a0563dff1a2cf5130cc4158f4963cbc90f22d8d631841a87774d252a", 0),
+		},
+		Collateral: []models.Utxo{
+			ref("d52faf145379b5eb0e5bcb648fd22aa8877c08e0999badb774a5d8e11572e375", 11),
+		},
+		ReferenceInputs: []models.Utxo{
+			ref("d916fdc77c327d1e28b81cb7dc1d381c0799697d24cadf9d334880a12fd602b6", 0),
+			ref("52fa590cddde104fc9f61f640410fb54ac2a79a2d8c7469089591da45868cd73", 0),
+		},
+	}
+	type entry struct {
+		txHash     string
+		index      uint32
+		collateral bool
+		reference  bool
+	}
+	expected := []entry{
+		{"52fa590cddde104fc9f61f640410fb54ac2a79a2d8c7469089591da45868cd73", 0, false, true},
+		{"d916fdc77c327d1e28b81cb7dc1d381c0799697d24cadf9d334880a12fd602b6", 0, false, true},
+		{"146b8f67a0563dff1a2cf5130cc4158f4963cbc90f22d8d631841a87774d252a", 0, false, false},
+		{"8db8f6df0785f8aec08440b5a8779ff9f97ed507b9ac9955bb33c240c76d6e5f", 11, false, false},
+		{"d52faf145379b5eb0e5bcb648fd22aa8877c08e0999badb774a5d8e11572e375", 11, true, false},
+	}
+	got := make([]entry, 0, len(expected))
+	for _, item := range transactionUTXOInputs(tx) {
+		got = append(got, entry{
+			txHash:     hex.EncodeToString(item.utxo.TxId),
+			index:      item.utxo.OutputIdx,
+			collateral: item.collateral,
+			reference:  item.reference,
+		})
+	}
+	require.Equal(t, expected, got)
+}
+
+// Blockfrost reports reference as false, not null, for an input that is not
+// a reference input.
+func TestTransactionInputInfoReferenceFalse(t *testing.T) {
+	t.Parallel()
+	address, err := lcommon.NewAddress(
+		"addr_test1qq969yp0wz6qw9kcfh3ansqamsvm29x337dkjyf3nfefqrtwu22xqq55v3vnm4fu69p4qf0zu4s57c97qcgyc495wt4smkcg42",
+	)
+	require.NoError(t, err)
+	outputCbor, err := cbor.Encode(&babbage.BabbageTransactionOutput{
+		OutputAddress: address,
+		OutputAmount:  mary.MaryTransactionOutputValue{Amount: 3_059_307_354},
+	})
+	require.NoError(t, err)
+	txID, err := hex.DecodeString(
+		"d52faf145379b5eb0e5bcb648fd22aa8877c08e0999badb774a5d8e11572e375",
+	)
+	require.NoError(t, err)
+	info, err := (&NodeAdapter{}).transactionInputInfoFromUtxo(
+		models.Utxo{
+			TxId:      txID,
+			OutputIdx: 11,
+			Amount:    3_059_307_354,
+			Cbor:      outputCbor,
+		},
+		true,
+		false,
+	)
+	require.NoError(t, err)
+	require.Equal(t, address.String(), info.Address)
+	require.True(t, info.Collateral)
+	require.NotNil(t, info.Reference)
+	require.False(t, *info.Reference)
+}
+
+// A valid transaction's collateral return is listed after its regular
+// outputs, as Preview transaction 5d438cce...a71b's index 3 is.
+func TestNodeAdapterTransactionUTXOsValidCollateralReturn(t *testing.T) {
+	t.Parallel()
+	adapter, raw, _ := newDBBackedAdapter(t)
+	adapter.slotTime = testSlotTime
+	address, err := lcommon.NewAddress(
+		"addr_test1qq969yp0wz6qw9kcfh3ansqamsvm29x337dkjyf3nfefqrtwu22xqq55v3vnm4fu69p4qf0zu4s57c97qcgyc495wt4smkcg42",
+	)
+	require.NoError(t, err)
+	collateralReturn := babbage.BabbageTransactionOutput{
+		OutputAddress: address,
+		OutputAmount:  mary.MaryTransactionOutputValue{Amount: 3_054_307_354},
+	}
+	tx := &conway.ConwayTransaction{
+		Body: conway.ConwayTransactionBody{
+			TxInputs: conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{
+					{TxId: lcommon.Blake2b256{0x02}},
+				},
+			),
+			TxOutputs: []babbage.BabbageTransactionOutput{
+				utxosTestOutput(832_873_020),
+				utxosTestOutput(1_000_000),
+				utxosTestOutput(1_584_063_143),
+			},
+			TxCollateralReturn: &collateralReturn,
+			TxFee:              1,
+		},
+		TxIsValid: true,
+	}
+	stored := storeUtxosTestTx(t, adapter, raw, tx, []models.Utxo{
+		{OutputIdx: 0, AddedSlot: 100, Amount: 832_873_020},
+		{OutputIdx: 1, AddedSlot: 100, Amount: 1_000_000},
+		{OutputIdx: 2, AddedSlot: 100, Amount: 1_584_063_143},
+	}, nil, fill32(0x77))
+	require.True(t, stored.Valid)
+
+	got, err := adapter.TransactionUTXOs(context.Background(), stored.Hash)
+	require.NoError(t, err)
+	require.Len(t, got.Outputs, 4)
+	for _, output := range got.Outputs[:3] {
+		require.False(t, output.Collateral)
+	}
+	require.Equal(t, TransactionOutputInfo{
+		Address: address.String(),
+		Amount: []AddressAmountInfo{
+			{Unit: "lovelace", Quantity: "3054307354"},
+		},
+		OutputIndex: 3,
+		Collateral:  true,
+	}, got.Outputs[3])
 }
