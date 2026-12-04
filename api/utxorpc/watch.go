@@ -187,11 +187,35 @@ func watchTxBuildRollbackMessages(
 	return out, found
 }
 
+// watchTxFilter returns the predicate filter for the transactions of one
+// block.
+type watchTxFilter func(
+	blockTxs []ledger.Transaction,
+) func(ledger.Transaction) bool
+
+// watchTxFilterFor returns the WatchTx filter for predTree; a nil predTree
+// accepts every transaction. Each block gets its own input source, so a
+// transaction can spend an output of an earlier one in the same block.
+func (u *Utxorpc) watchTxFilterFor(
+	ctx context.Context,
+	predTree *txPredicateNode,
+) watchTxFilter {
+	return func(blockTxs []ledger.Transaction) func(ledger.Transaction) bool {
+		if predTree == nil {
+			return func(ledger.Transaction) bool { return true }
+		}
+		inputs := u.newTxInputSource(ctx, blockTxs)
+		return func(tx ledger.Transaction) bool {
+			return u.matchTxPredicateNode(tx, predTree, inputs)
+		}
+	}
+}
+
 func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 	ctx context.Context,
 	startHash []byte,
 	rollbackPoint ocommon.Point,
-	shouldSendTx func(ledger.Transaction) bool,
+	filter watchTxFilter,
 ) (msgs []*watch.WatchTxResponse, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -258,7 +282,7 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 		appliedTxs, _, err := watchTxBuildForwardMessagesForTransactions(
 			s.version,
 			transactions, block.Slot, block.Number, block.Type, block.Hash,
-			block.Cbor, shouldSendTx, s.utxorpc.pointTimestamp,
+			block.Cbor, filter(transactions), s.utxorpc.pointTimestamp,
 		)
 		if err != nil {
 			return nil, err
@@ -389,12 +413,7 @@ func (s *watchServiceServer) WatchTx(
 
 	defer chainIter.Cancel()
 
-	shouldSend := func(tx ledger.Transaction) bool {
-		if predicate == nil {
-			return true
-		}
-		return s.utxorpc.matchTxPredicateNode(tx, predTree)
-	}
+	filter := s.utxorpc.watchTxFilterFor(ctx, predTree)
 	history := make([]watchTxHistoryEntry, 0, 256)
 	historyBytes := newWatchTxHistoryTracker(
 		s.utxorpc.watchHistory,
@@ -450,7 +469,7 @@ func (s *watchServiceServer) WatchTx(
 					ctx,
 					startHash,
 					next.Point,
-					shouldSend,
+					filter,
 				)
 				if err != nil {
 					s.utxorpc.config.Logger.Error(
@@ -500,7 +519,8 @@ func (s *watchServiceServer) WatchTx(
 			appliedTxs, forwardMsgs, err := watchTxBuildForwardMessagesForTransactions(
 				s.version,
 				transactions, next.Block.Slot, next.Block.Number,
-				next.Block.Type, next.Block.Hash, next.Block.Cbor, shouldSend,
+				next.Block.Type, next.Block.Hash, next.Block.Cbor,
+				filter(transactions),
 				s.utxorpc.pointTimestamp,
 			)
 			if err != nil {

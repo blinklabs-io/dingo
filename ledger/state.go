@@ -15654,6 +15654,25 @@ func (ls *LedgerState) UtxoByRef(
 	return ls.utxoByRefForValidation(txId, outputIdx, nil)
 }
 
+// UtxoByRefIncludingSpent returns the output txId#outputIdx whether or not it
+// has been spent. A spent output is rebuilt from the body of the transaction
+// that produced it, so it is unavailable once that block's body has expired.
+// An output the ledger has never applied reports database.ErrUtxoNotFound.
+func (ls *LedgerState) UtxoByRefIncludingSpent(
+	ctx context.Context,
+	txId []byte,
+	outputIdx uint32,
+) (*models.Utxo, error) {
+	utxo, err := ls.utxoIncludingSpent(ctx, nil, txId, outputIdx)
+	if err != nil {
+		return nil, err
+	}
+	if utxo == nil {
+		return nil, database.ErrUtxoNotFound
+	}
+	return utxo, nil
+}
+
 // UtxosByRefs returns the live UTxOs matching the given references in a
 // single batch. Refs with no matching live UTxO are simply absent from the
 // result.

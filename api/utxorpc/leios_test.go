@@ -181,7 +181,9 @@ func TestWatchTxRollbackUndoesCertifiedEndorserTransaction(t *testing.T) {
 			ls.fixture.Announcer.SlotNumber(),
 			ls.fixture.Announcer.Hash().Bytes(),
 		),
-		func(gledger.Transaction) bool { return true },
+		func([]gledger.Transaction) func(gledger.Transaction) bool {
+			return func(gledger.Transaction) bool { return true }
+		},
 	)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)

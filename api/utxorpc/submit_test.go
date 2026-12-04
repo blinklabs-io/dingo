@@ -830,7 +830,9 @@ const (
 type txPatternTestTx struct {
 	common.TransactionBodyBase
 	hash     common.Blake2b256
+	inputs   []common.TransactionInput
 	consumed []common.TransactionInput
+	produced []common.Utxo
 	outs     []common.TransactionOutput
 	collRet  common.TransactionOutput
 	mint     *common.MultiAsset[common.MultiAssetTypeMint]
@@ -853,6 +855,8 @@ func (t *txPatternTestTx) ProtocolParameterUpdates() (
 	return 0, nil
 }
 
+func (t *txPatternTestTx) Inputs() []common.TransactionInput { return t.inputs }
+
 func (t *txPatternTestTx) Outputs() []common.TransactionOutput { return t.outs }
 
 func (t *txPatternTestTx) CollateralReturn() common.TransactionOutput { return t.collRet }
@@ -873,7 +877,7 @@ func (t *txPatternTestTx) IsValid() bool { return true }
 
 func (t *txPatternTestTx) Consumed() []common.TransactionInput { return t.consumed }
 
-func (t *txPatternTestTx) Produced() []common.Utxo { return nil }
+func (t *txPatternTestTx) Produced() []common.Utxo { return t.produced }
 
 func (t *txPatternTestTx) Witnesses() common.TransactionWitnessSet { return nil }
 
@@ -962,7 +966,9 @@ func (u *Utxorpc) matchesTxPattern(
 	return u.matchesTxPatternWithLookup(
 		tx,
 		pattern,
-		cacheSpentOutputLookup(u.lookupSpentOutput),
+		cacheSpentOutputLookup(
+			u.newTxInputSource(context.Background(), nil).lookup,
+		),
 	)
 }
 

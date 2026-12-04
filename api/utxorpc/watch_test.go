@@ -718,7 +718,9 @@ func TestWatchTxRollbackWalkDepthIsSecurityParam(t *testing.T) {
 				context.Background(),
 				blocks[tip].Hash,
 				pointAt(tc.depth),
-				func(gledger.Transaction) bool { return true },
+				func([]gledger.Transaction) func(gledger.Transaction) bool {
+					return func(gledger.Transaction) bool { return true }
+				},
 			)
 
 			if tc.wantErr {

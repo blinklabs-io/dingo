@@ -188,19 +188,21 @@ func txPredicateFromWatch(p *watch.TxPredicate) *txPredicateNode {
 }
 
 // txPatternLeaf matches a transaction against a Cardano TxPattern (consumes,
-// produces, has_address, has_certificate; inputs resolved via ledger where
-// needed).
+// produces, has_address, has_certificate; inputs resolved through a
+// txInputSource where needed).
 type txPatternLeaf func(tx gledger.Transaction, pat *cardano.TxPattern) predOutcome
 
 // matchTxPredicateNode evaluates a prebuilt txPredicateNode (from
 // txPredicateFromSubmit or txPredicateFromWatch). Callers that omit a
 // protobuf predicate must not invoke this with a nil node; nil node
 // yields predNoMatch. Unevaluable predicates do not match (no stream).
+// Each input is resolved through inputs at most once per call.
 func (u *Utxorpc) matchTxPredicateNode(
 	tx gledger.Transaction,
 	node *txPredicateNode,
+	inputs *txInputSource,
 ) bool {
-	lookup := cacheSpentOutputLookup(u.lookupSpentOutput)
+	lookup := cacheSpentOutputLookup(inputs.lookup)
 	leaf := func(tx gledger.Transaction, pattern *cardano.TxPattern) predOutcome {
 		return u.matchesTxPatternWithLookup(tx, pattern, lookup)
 	}
