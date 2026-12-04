@@ -1374,8 +1374,9 @@ func (n *Node) reinitializeBlockProducer() (retErr error) {
 // own one-time resolution.
 func (n *Node) storageSelections() internalplugins.StorageSelections {
 	return internalplugins.StorageSelections{
-		Blob:     n.config.pluginSelections[plugin.CapabilityStorageBlob],
-		Metadata: n.config.pluginSelections[plugin.CapabilityStorageMetadata],
+		Blob:      n.config.pluginSelections[plugin.CapabilityStorageBlob],
+		Immutable: n.config.pluginSelections[plugin.CapabilityStorageImmutable],
+		Metadata:  n.config.pluginSelections[plugin.CapabilityStorageMetadata],
 		IndexerDB: n.hasIndexerDB() ||
 			(n.config.cfg != nil && n.config.cfg.ServerCoreNamespace),
 	}
@@ -2125,6 +2126,7 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 			cfg.NetworkMagic = n.config.networkMagic
 			cfg.StartEra = n.config.startEra
 			cfg.Plugins.Storage.Blob = n.config.pluginSelections[plugin.CapabilityStorageBlob]
+			cfg.Plugins.Storage.Immutable = n.config.pluginSelections[plugin.CapabilityStorageImmutable]
 			cfg.Plugins.Storage.Metadata = n.config.pluginSelections[plugin.CapabilityStorageMetadata]
 			return storageadopt.AdoptStagedAPI(
 				ctx, cfg, n.config.logger, n.config.cardanoNodeConfig, stagingDir,

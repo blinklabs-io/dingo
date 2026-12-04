@@ -72,9 +72,15 @@
 // id matches every policy and an empty asset name every name, so an empty
 // pattern matches any native asset; it never matches an output or transaction
 // that holds, moves or mints no native asset. A predicate with
-// not, all_of or any_of scans the outputs of the addresses it can match, or
+// not, all_of or any_of reads the outputs of the addresses it can match, held
+// to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
-// whole predicate on each one with the TxPredicate rules below.
+// whole predicate on each one with the TxPredicate rules below. An all_of
+// child bounds the whole predicate. An any_of is bounded by address only when
+// every branch that can match is bounded by address, and by asset only when
+// every such branch is bounded by asset, so an any_of mixing an address-only
+// branch with an asset-only branch reads every live output. A not bounds
+// nothing, and an asset pattern bounds only when it names a policy.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,
@@ -92,6 +98,13 @@
 // them resolves, such as one whose producing block body has expired, cannot
 // match: the pattern still matches through another input or output, and is
 // unevaluable only when nothing else matches it.
+//
+// has_address reads every output a transaction touches: its outputs and
+// collateral return, and the outputs its regular, reference and collateral
+// inputs resolve to. moves_asset and consumes read only what the transaction
+// spends, and moves_asset also what it creates: the regular inputs and outputs
+// of a valid transaction, the collateral inputs and collateral return of a
+// phase-2 invalid one. An asset held only by a reference input is not moved.
 //
 // # Authentication
 //

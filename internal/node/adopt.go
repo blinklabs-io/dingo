@@ -52,7 +52,7 @@ var chunkFileExts = [...]string{".chunk", ".primary", ".secondary"}
 
 // AdoptChunksConfig configures AdoptImmutableChunks.
 type AdoptChunksConfig struct {
-	// SourceDir holds the certified chunk trios.
+	// SourceDir holds certified chunk trios and, for local storage, archives.
 	SourceDir string
 	// Digests is the certified SHA-256 of every file by name ("00000.chunk").
 	// Only chunks whose three files are all certified are adopted; anything
@@ -194,6 +194,7 @@ func AdoptImmutableChunks(
 			return nil, err
 		}
 		group := pending[:min(len(pending), adoptGroupChunks)]
+		files := make(map[uint64][]string, len(group))
 		pending = pending[len(group):]
 		// Record the group before any file moves: from the first rename until
 		// a durable tip covers a chunk, reconciliation would read its files
@@ -204,17 +205,36 @@ func AdoptImmutableChunks(
 			return nil, err
 		}
 		for _, num := range group {
+			names, err := adoptionChunkNames(
+				cfg.SourceDir, destDir, num, !db.ImmutableChunksPublished(),
+			)
+			if err != nil {
+				return nil, err
+			}
 			if err := moveChunkFilesIn(
-				cfg.SourceDir, destDir, num, move,
+				cfg.SourceDir, destDir, names, move,
 			); err != nil {
 				return nil, err
 			}
+			if num == lastChunk && slices.Contains(
+				names, immutable.ArchiveName(num),
+			) {
+				// The highest chunk stays plain: the store appends to it,
+				// and archiving it is deferred until a later chunk exists.
+				if err := immutable.UnpackChunk(destDir, num); err != nil {
+					return nil, fmt.Errorf(
+						"unpacking highest chunk %d: %w", num, err,
+					)
+				}
+				names = plainChunkNames(num)
+			}
+			files[num] = names
 		}
 		// Every file must be durable, under its new name, before a tip that
 		// covers it is recorded. One directory sync covers the group's
 		// renames; per-chunk directory syncs were most of the import's time.
 		for _, num := range group {
-			if err := syncChunkFileData(destDir, num); err != nil {
+			if err := syncChunkFileData(destDir, files[num]); err != nil {
 				return nil, err
 			}
 		}
@@ -223,7 +243,7 @@ func AdoptImmutableChunks(
 		}
 		for i, num := range group {
 			n, lastBlock, err := adoptGroupChunk(
-				ctx, db, c, dest, destDir, num, geom, callback, cfg,
+				ctx, db, c, dest, num, geom, callback, cfg,
 				func(copied int, slot uint64) {
 					reportLoadBlobsProgress(
 						cfg.OnProgress, blocksCopied+copied, slot,
@@ -236,7 +256,7 @@ func AdoptImmutableChunks(
 				// record but no tip covers them. Return them to the source
 				// so the failed chunk is undone exactly as it would be alone.
 				if rerr := moveChunksBack(
-					cfg.SourceDir, destDir, group[i+1:], move,
+					cfg.SourceDir, destDir, group[i+1:], files, move,
 				); rerr != nil {
 					return nil, errors.Join(err, rerr)
 				}
@@ -316,31 +336,29 @@ func adoptChunk(
 	db *database.Database,
 	c *chain.Chain,
 	dest *immutable.ImmutableDb,
-	destDir string,
 	num uint64,
 	geom immutable.Geometry,
 	callback func(chain.RawBlock, *database.Txn) error,
 	beforeCommit func(chunk uint64) error,
 	progress func(copied int, slot uint64),
 ) (int, *immutable.Block, error) {
-	// Slot ranges alone cannot tell a geometry with an epoch boundary slot
-	// from one without, and a primary index of the wrong shape would leave
-	// every later lookup in the chunk addressing the wrong entry.
-	pri, err := os.Stat(filepath.Join(destDir, chunkFileName(num, ".primary")))
-	if err != nil {
-		return 0, nil, err
-	}
-	if want := primaryIndexSize(geom); pri.Size() != want {
-		return 0, nil, fmt.Errorf(
-			"%w: primary index of chunk %d is %d bytes, geometry gives %d",
-			ErrAdoptGeometry, num, pri.Size(), want,
-		)
-	}
 	iter, err := dest.BlocksInChunk(num)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer iter.Close()
+	// Validate the geometry against the same verified index the iterator
+	// uses, including when the index lives inside a compressed archive.
+	priSize, err := iter.PrimaryIndexSize()
+	if err != nil {
+		return 0, nil, err
+	}
+	if want := primaryIndexSize(geom); priSize != want {
+		return 0, nil, fmt.Errorf(
+			"%w: primary index of chunk %d is %d bytes, geometry gives %d",
+			ErrAdoptGeometry, num, priSize, want,
+		)
+	}
 	chainTip := c.Tip()
 	skipTo := ocommon.Point{}
 	if chainTip.Point.Slot >= num*geom.ChunkSlots &&
@@ -501,6 +519,7 @@ func removeChunkFiles(dir string, num uint64) {
 	for _, ext := range chunkFileExts {
 		_ = os.Remove(filepath.Join(dir, chunkFileName(num, ext)))
 	}
+	_ = os.Remove(filepath.Join(dir, immutable.ArchiveName(num)))
 }
 
 // Seams a test swaps to observe or force the order of durability steps.
@@ -588,7 +607,6 @@ func adoptGroupChunk(
 	db *database.Database,
 	c *chain.Chain,
 	dest *immutable.ImmutableDb,
-	destDir string,
 	num uint64,
 	geom immutable.Geometry,
 	callback func(chain.RawBlock, *database.Txn) error,
@@ -608,7 +626,7 @@ func adoptGroupChunk(
 		}
 	}
 	n, last, err := adoptChunk(
-		ctx, db, c, dest, destDir, num, geom, callback,
+		ctx, db, c, dest, num, geom, callback,
 		cfg.BeforeCommit, progress,
 	)
 	if err != nil {
@@ -646,7 +664,8 @@ func discardAdoptedChunk(
 			"removing published chunk %d: %w", num, uerr,
 		))
 	}
-	if errors.Is(err, immutable.ErrDigestMismatch) {
+	if errors.Is(err, immutable.ErrDigestMismatch) ||
+		errors.Is(err, immutable.ErrStoreCorrupt) {
 		// Files that are not the certified ones are not worth keeping for
 		// a later run to resume with.
 		removeChunkFiles(destDir, num)
@@ -657,15 +676,49 @@ func discardAdoptedChunk(
 	return err
 }
 
+// adoptionChunkNames keeps the destination's layout on a resumed move.
+// Plain files are moved chunk-first, so a destination .chunk can also
+// represent an interrupted move that still needs its two indexes.
+func adoptionChunkNames(
+	srcDir, destDir string,
+	num uint64,
+	local bool,
+) ([]string, error) {
+	if local {
+		archive := immutable.ArchiveName(num)
+		chunk := chunkFileName(num, ".chunk")
+		for _, dir := range []string{destDir, srcDir} {
+			if _, err := os.Lstat(filepath.Join(dir, chunk)); err == nil {
+				break
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			if _, err := os.Lstat(filepath.Join(dir, archive)); err == nil {
+				return []string{archive}, nil
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+		}
+	}
+	return plainChunkNames(num), nil
+}
+
+func plainChunkNames(num uint64) []string {
+	names := make([]string, 0, len(chunkFileExts))
+	for _, ext := range chunkFileExts {
+		names = append(names, chunkFileName(num, ext))
+	}
+	return names
+}
+
 // moveChunkFilesIn moves a chunk's certified files into destDir without
 // syncing the directory; the caller syncs it once for the group.
 func moveChunkFilesIn(
 	srcDir, destDir string,
-	num uint64,
+	names []string,
 	move func(src, dst string) error,
 ) error {
-	for _, ext := range chunkFileExts {
-		name := chunkFileName(num, ext)
+	for _, name := range names {
 		dst := filepath.Join(destDir, name)
 		if _, err := os.Lstat(dst); err == nil {
 			continue
@@ -691,14 +744,14 @@ func moveChunkFilesIn(
 func moveChunksBack(
 	srcDir, destDir string,
 	nums []uint64,
+	files map[uint64][]string,
 	move func(src, dst string) error,
 ) error {
 	if len(nums) == 0 {
 		return nil
 	}
 	for _, num := range nums {
-		for _, ext := range chunkFileExts {
-			name := chunkFileName(num, ext)
+		for _, name := range files[num] {
 			err := move(
 				filepath.Join(destDir, name),
 				filepath.Join(srcDir, name),
@@ -714,12 +767,10 @@ func moveChunksBack(
 	return syncDir(srcDir)
 }
 
-// syncChunkFileData syncs a chunk's three files but not their directory.
-func syncChunkFileData(dir string, num uint64) error {
-	for _, ext := range chunkFileExts {
-		f, err := os.OpenFile(
-			filepath.Join(dir, chunkFileName(num, ext)), os.O_RDWR, 0,
-		)
+// syncChunkFileData syncs a chunk's files but not their directory.
+func syncChunkFileData(dir string, names []string) error {
+	for _, name := range names {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0)
 		if err != nil {
 			return err
 		}
@@ -728,7 +779,7 @@ func syncChunkFileData(dir string, num uint64) error {
 			err = cerr
 		}
 		if err != nil {
-			return fmt.Errorf("syncing %s: %w", chunkFileName(num, ext), err)
+			return fmt.Errorf("syncing %s: %w", name, err)
 		}
 	}
 	return nil

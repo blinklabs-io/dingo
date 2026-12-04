@@ -48,6 +48,7 @@ func TestWithPluginSelectionAppliesNonAPICapabilities(t *testing.T) {
 
 	for _, capability := range []plugin.Capability{
 		plugin.CapabilityStorageBlob,
+		plugin.CapabilityStorageImmutable,
 		plugin.CapabilityStorageMetadata,
 		plugin.CapabilityConsensus,
 	} {

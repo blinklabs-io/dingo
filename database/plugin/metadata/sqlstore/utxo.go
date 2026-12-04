@@ -2083,22 +2083,29 @@ func utxoOrderingClauses(
 			identityFilter += " AND i.name = ?"
 			assetArgs = append(assetArgs, query.AssetName)
 		}
-		if query.MatchAllAddresses {
-			// Nothing else narrows the live UTxO set, so probing the
-			// holdings once per live UTxO costs the same however few hold
-			// the asset. Resolve the asset's live holdings first, a range of
-			// idx_asset_holding_asset_id filtered by the spend table, and
-			// look the UTxOs up by primary key.
-			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
-				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
-				"asset_identity i WHERE " + identityFilter + ")" +
-				" AND " + liveUtxoOf("h.utxo_id") + ")"
-		} else {
-			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
-				"JOIN asset_identity i ON i.id = h.asset_id " +
-				"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
-		}
+		predicate += utxoHoldsAssetPredicate(
+			identityFilter, query.MatchAllAddresses,
+		)
 		args = append(args, assetArgs...)
+	}
+	if len(query.AnyAsset) > 0 {
+		identities := make([]string, 0, len(query.AnyAsset))
+		for _, asset := range query.AnyAsset {
+			if len(asset.PolicyID) == 0 {
+				return "", "", nil, models.ErrEmptyAssetPolicyID
+			}
+			if asset.Name == nil {
+				identities = append(identities, "i.policy_id = ?")
+				args = append(args, asset.PolicyID)
+				continue
+			}
+			identities = append(identities, "(i.policy_id = ? AND i.name = ?)")
+			args = append(args, asset.PolicyID, asset.Name)
+		}
+		predicate += utxoHoldsAssetPredicate(
+			"("+strings.Join(identities, " OR ")+")",
+			query.MatchAllAddresses,
+		)
 	}
 	if utxoOrderingRanged(query) && len(query.IndexedExactAddress) == 0 {
 		from += utxoProducerJoin
@@ -2116,6 +2123,25 @@ func utxoOrderingClauses(
 		args = append(args, to.Slot, to.Slot, to.TxIndex)
 	}
 	return from, predicate, args, nil
+}
+
+// utxoHoldsAssetPredicate restricts utxo to outputs holding an asset_identity
+// row that identityFilter, a condition on alias i, admits.
+func utxoHoldsAssetPredicate(identityFilter string, matchAll bool) string {
+	if matchAll {
+		// Nothing else narrows the live UTxO set, so probing the holdings
+		// once per live UTxO costs the same however few hold the asset.
+		// Resolve the asset's live holdings first, a range of
+		// idx_asset_holding_asset_id filtered by the spend table, and look
+		// the UTxOs up by primary key.
+		return " AND utxo.id IN (SELECT h.utxo_id FROM " +
+			"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
+			"asset_identity i WHERE " + identityFilter + ")" +
+			" AND " + liveUtxoOf("h.utxo_id") + ")"
+	}
+	return " AND EXISTS (SELECT 1 FROM asset_holding h " +
+		"JOIN asset_identity i ON i.id = h.asset_id " +
+		"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
 }
 
 // utxoOrderingRanged reports whether the query bounds the producing

@@ -796,7 +796,14 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	}()
 	clientConfig := ochainsync.NewConfig(ochainsync.WithPipelineLimit(1), ochainsync.WithRollForwardFunc(func(cb ochainsync.CallbackContext, typ uint, v any, tip ochainsync.Tip) error {
 		err := f.o.chainsyncClientRollForward(cb, typ, v, tip)
-		returned <- err
+		// Only the parked callback's return is asserted. Once Close starts,
+		// the protocol can still dispatch queued RollForwards, and Close
+		// joins every callback, so a blocking send here would hold Close
+		// forever.
+		select {
+		case returned <- err:
+		default:
+		}
 		return err
 	},
 	),
@@ -805,11 +812,21 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	require.NoError(t, err)
 	server := testutil.RequireReceive(t, serverReady, 5*time.Second, "server handshake")
 	require.NoError(t, server.err)
+	// Close joins the protocol callbacks, so bound it: a callback that never
+	// returns fails the test instead of stalling the package.
+	closeBounded := func(c *ouroboros.Connection) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return c.Close(ctx)
+	}
 	t.Cleanup(func() {
 		cleanupRelease.Store(true)
 		settle.publish()
-		_ = client.Close(context.Background())
-		_ = server.conn.Close(context.Background())
+		for _, c := range []*ouroboros.Connection{client, server.conn} {
+			if err := closeBounded(c); errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("connection close did not finish: %v", err)
+			}
+		}
 	})
 	require.True(t, f.state.AddClientConnId(client.Id()))
 	f.state.SetClientConnId(client.Id())
@@ -825,8 +842,8 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	}
 	testutil.RequireNoReceive(t, returned, 100*time.Millisecond, "callback must really be parked before disconnect")
 	closed := make(chan error, 1)
-	go func() { closed <- client.Close(context.Background()) }()
+	go func() { closed <- closeBounded(client) }()
 	testutil.RequireReceive(t, returned, 5*time.Second, "connection shutdown must release verification before protocol completion")
-	require.NoError(t, testutil.RequireReceive(t, closed, 5*time.Second, "connection close must join the protocol callback"))
+	require.NoError(t, testutil.RequireReceive(t, closed, 10*time.Second, "connection close must join the protocol callback"), "connection close must join the protocol callback")
 	testutil.RequireNoReceive(t, ledgerCh, 100*time.Millisecond, "a disconnected unverified header must not reach the ledger")
 }
