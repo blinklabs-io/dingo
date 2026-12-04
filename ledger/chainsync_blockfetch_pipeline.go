@@ -86,6 +86,10 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 	rollbackGeneration := ls.blockfetchRollbackGeneration.Load()
 	chainGeneration := ls.chainRollbackGeneration.Load()
 	requestDone := ls.beginBlockfetchRequestLocked(connId)
+	if ls.blockfetchPrefetchDispatching == nil {
+		ls.blockfetchPrefetchDispatching = make(map[chan struct{}]struct{})
+	}
+	ls.blockfetchPrefetchDispatching[requestDone] = struct{}{}
 	dispatchedAt := time.Now()
 	ls.chainsyncBlockfetchMutex.Unlock()
 	requestId, err := ls.config.BlockfetchRequestRangeFunc(
@@ -94,6 +98,7 @@ func (ls *LedgerState) startQueuedBlockfetchPrefetchLocked(
 		nextEnd,
 	)
 	ls.chainsyncBlockfetchMutex.Lock()
+	delete(ls.blockfetchPrefetchDispatching, requestDone)
 	if err != nil {
 		ls.endBlockfetchRequestLocked(connId, requestDone)
 		ls.config.Logger.Debug(

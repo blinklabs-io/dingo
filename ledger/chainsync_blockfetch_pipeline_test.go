@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1149,4 +1150,119 @@ func TestBlockfetchPrefetchFinishedBeforeDispatchReturnsKeepsNextBatch(
 	ls.blockfetchRequestRangeCleanup()
 	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	ls.chainsyncBlockfetchMutex.Unlock()
+}
+
+// TestBlockfetchSecondTeardownLeavesUnboundPrefetchHoldingConnection covers a
+// teardown that runs with no active request after the active batch's own
+// cleanup, while a pre-queued request's dispatch is still outside the mutex.
+// That request is outstanding with the peer and its ID is not bound yet, so
+// the teardown must neither forget it nor free the connection for another
+// batch: its late events would otherwise be accepted as the next batch's.
+func TestBlockfetchSecondTeardownLeavesUnboundPrefetchHoldingConnection(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	testChain, _ := buildDeepCatchupChain(t, BlockfetchBatchSize+50)
+	connId := testChainsyncConnId(6310, 3001)
+
+	var ls *LedgerState
+	var requestCount atomic.Uint64
+	ls = &LedgerState{
+		chain: testChain,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			BlockfetchRequestRangeFunc: func(
+				_ ouroboros.ConnectionId,
+				_ ocommon.Point,
+				_ ocommon.Point,
+			) (uint64, error) {
+				count := requestCount.Add(1)
+				if count == 2 {
+					// The pre-queued dispatch is outside the mutex: the
+					// active batch is cleaned up, then a resync tears
+					// down again with no active request left.
+					ls.chainsyncBlockfetchMutex.Lock()
+					ls.blockfetchRequestRangeCleanup()
+					ls.blockfetchRequestRangeCleanup()
+					ls.chainsyncBlockfetchMutex.Unlock()
+				}
+				return count, nil
+			},
+		},
+	}
+	ls.publishSnapshotsLocked()
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	err := ls.startQueuedBlockfetchLocked(connId, nil)
+	ls.chainsyncBlockfetchMutex.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), requestCount.Load())
+
+	// The released active request answers first and is dropped.
+	require.NoError(t, handleEventBlockfetchBatchDoneForTest(
+		ls,
+		BlockfetchEvent{
+			ConnectionId: connId,
+			BatchDone:    true,
+			RequestId:    1,
+		},
+		nil,
+	))
+
+	// The next batch on the connection must wait for the pre-queued request
+	// to drain.
+	waitStarted := make(chan struct{})
+	startReturned := make(chan error, 1)
+	go func() {
+		startReturned <- startQueuedBlockfetchWithWaitSignalForTest(
+			ls,
+			connId,
+			nil,
+			waitStarted,
+		)
+	}()
+	select {
+	case <-waitStarted:
+	case err := <-startReturned:
+		t.Fatalf(
+			"next batch dispatched while the pre-queued request is "+
+				"outstanding (err=%v)",
+			err,
+		)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timeout waiting for the next batch to start waiting")
+	}
+
+	// The pre-queued request's own BatchDone drains it and releases the wait.
+	require.NoError(t, handleEventBlockfetchBatchDoneForTest(
+		ls,
+		BlockfetchEvent{
+			ConnectionId: connId,
+			BatchDone:    true,
+			RequestId:    2,
+		},
+		nil,
+	))
+	require.NoError(t, testutil.RequireReceive(
+		t,
+		startReturned,
+		10*time.Second,
+		"next batch dispatch after the pre-queued request drained",
+	))
+
+	ls.chainsyncBlockfetchMutex.Lock()
+	nextBatchCurrent := ls.blockfetchEventCurrent(BlockfetchEvent{
+		ConnectionId: connId,
+		RequestId:    3,
+	})
+	ls.blockfetchRequestRangeCleanup()
+	ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
+	ls.chainsyncBlockfetchMutex.Unlock()
+	assert.True(
+		t,
+		nextBatchCurrent,
+		"the next batch's own blocks must be accepted once the pre-queued "+
+			"request has drained",
+	)
 }

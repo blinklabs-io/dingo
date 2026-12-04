@@ -11220,14 +11220,26 @@ func (ls *LedgerState) completeBlockfetchRequestForEventLocked(
 // for it, which that event then consumes. A request whose ID is not yet bound
 // is remembered as unlatched, which holds for every caller: only the active
 // batch's dispatch can still be outstanding unbound. A nil done is an
-// untracked batch and falls back to the connection's oldest entry. The caller
-// owns chainsyncBlockfetchMutex.
+// untracked batch and falls back to the connection's oldest entry, unless
+// that entry is a pre-queued request whose dispatch is still outside the
+// mutex. No teardown has seen that request and removing it would record
+// nothing, so its late events would be taken for whatever batch next runs on
+// the connection. It stays tracked, holding the connection, until its
+// dispatch binds it and finds its batch gone, or its terminal event releases
+// it. The caller owns chainsyncBlockfetchMutex.
 func (ls *LedgerState) releaseBlockfetchRequestLocked(
 	connId ouroboros.ConnectionId,
 	done chan struct{},
 	latched bool,
 ) {
 	if done == nil {
+		entries := ls.blockfetchRequestsInFlight[connIdKey(connId)]
+		if len(entries) > 0 {
+			_, dispatching := ls.blockfetchPrefetchDispatching[entries[0]]
+			if dispatching {
+				return
+			}
+		}
 		ls.completeBlockfetchRequestLocked(connId)
 		return
 	}
