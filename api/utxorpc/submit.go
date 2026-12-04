@@ -1178,8 +1178,9 @@ func txPatternMatchMint(
 // txPatternMatchAsset matches an asset the transaction moves: one held by an
 // output it spends or creates. Consumed and Produced follow the validity flag,
 // so a phase-2 invalid transaction moves its collateral inputs and collateral
-// return rather than its regular inputs and outputs. Reference inputs are read
-// but never spent, so an asset held only there is not moved.
+// return rather than its regular inputs and outputs. Reference inputs are
+// never considered: the transaction does not spend them, so an asset held only
+// there is not moved.
 func (u *Utxorpc) txPatternMatchAsset(
 	tx gledger.Transaction,
 	assetPattern *cardano.AssetPattern,
