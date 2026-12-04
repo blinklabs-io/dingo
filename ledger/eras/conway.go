@@ -1847,7 +1847,11 @@ func evaluateTxConway(
 	if err := failures.result(retRedeemerExUnits); err != nil {
 		return 0, lcommon.ExUnits{}, nil, err
 	}
-	fee := evaluationMinFee(tx, tmpPparams, retTotalExUnits)
+	fee := evaluationMinFee(
+		evaluatedTxSizeForFee(tx, retRedeemerExUnits),
+		tmpPparams,
+		retTotalExUnits,
+	)
 	refScriptSize, err := ReferenceScriptSizeFromUtxos(
 		scriptInputs.resolvedAllInputs,
 	)
@@ -1866,10 +1870,10 @@ func evaluateTxConway(
 	return fee, retTotalExUnits, retRedeemerExUnits, nil
 }
 
-// evaluationMinFee is the size and execution part of the minimum fee for tx
-// with exUnits as its execution units.
+// evaluationMinFee is the size and execution part of the minimum fee for a
+// transaction of txSize bytes with exUnits as its execution units.
 func evaluationMinFee(
-	tx lcommon.Transaction,
+	txSize uint64,
 	pp *conway.ConwayProtocolParameters,
 	exUnits lcommon.ExUnits,
 ) uint64 {
@@ -1881,7 +1885,7 @@ func evaluationMinFee(
 		pricesSteps = pp.ExecutionCosts.StepPrice.ToBigRat()
 	}
 	return CalculateMinFee(
-		TxSizeForFee(tx),
+		txSize,
 		exUnits,
 		pp.MinFeeA,
 		pp.MinFeeB,
