@@ -304,14 +304,21 @@ func (m *MaterializedCertifiedImmutablePrefix) ImmutableDBView(
 	if m.closed || m.prefix == nil || m.root == nil {
 		return nil, ErrMaterializedCertifiedPrefixClosed
 	}
+	view, _, err := m.verifiedImmutableDBViewLocked(prefix)
+	return view, err
+}
+
+func (m *MaterializedCertifiedImmutablePrefix) verifiedImmutableDBViewLocked(
+	prefix *CertifiedImmutablePrefix,
+) (*immutable.ImmutableDb, map[string]string, error) {
 	if prefix.Artifact != m.prefix.Artifact ||
 		prefix.MerkleRoot != m.prefix.MerkleRoot {
-		return nil, errors.New(
+		return nil, nil, errors.New(
 			"certified immutable prefix view has a different artifact identity",
 		)
 	}
 	if prefix.LastImmutable > m.prefix.LastImmutable {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"certified immutable prefix view boundary %05d exceeds materialized boundary %05d",
 			prefix.LastImmutable,
 			m.prefix.LastImmutable,
@@ -321,10 +328,10 @@ func (m *MaterializedCertifiedImmutablePrefix) ImmutableDBView(
 		m.prefix.Digests, prefix.LastImmutable,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !maps.Equal(expectedDigests, prefix.Digests) {
-		return nil, errors.New(
+		return nil, nil, errors.New(
 			"certified immutable prefix view digest map is not the exact authenticated subset",
 		)
 	}
@@ -333,12 +340,12 @@ func (m *MaterializedCertifiedImmutablePrefix) ImmutableDBView(
 		immutable.ChunkName(prefix.LastImmutable),
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := certifiedPrefixTipMatches(view, prefix.Tip); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return view, nil
+	return view, expectedDigests, nil
 }
 
 // Close invalidates every borrowed database view, closes the retained

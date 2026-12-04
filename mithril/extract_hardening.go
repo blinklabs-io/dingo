@@ -148,6 +148,7 @@ type extractConfig struct {
 	publishedIdentity *os.FileInfo
 	releasePublished  func(*bootstrapDir) error
 	createStaging     func(string, string) (string, *bootstrapDir, error)
+	cleanupStaging    func(*bootstrapDir) error
 }
 
 // ExtractOption configures how ExtractArchive treats its destination.
@@ -207,6 +208,7 @@ func newExtractConfig(opts []ExtractOption) extractConfig {
 		maxZstdMemory:     maxZstdDecoderMemory,
 		releasePublished:  releasePublishedBootstrapDir,
 		createStaging:     createBootstrapDir,
+		cleanupStaging:    cleanupBootstrapStagingDir,
 		limits: archiveLimits{
 			maxEntries:     maxArchiveEntries,
 			maxMemberBytes: maxExtractFileSize,
@@ -219,6 +221,10 @@ func newExtractConfig(opts []ExtractOption) extractConfig {
 		opt(&cfg)
 	}
 	return cfg
+}
+
+func cleanupBootstrapStagingDir(owned *bootstrapDir) error {
+	return owned.cleanup()
 }
 
 func releasePublishedBootstrapDir(owned *bootstrapDir) error {
@@ -549,7 +555,7 @@ func dirIsEmpty(dir string) (bool, error) {
 func prepareExtractDestination(
 	destDir string,
 	cfg extractConfig,
-) (root *os.Root, publish func() error, cleanup func(), err error) {
+) (root *os.Root, publish func() error, cleanup func() error, err error) {
 	cleanDest := filepath.Clean(destDir)
 
 	// The two policies describe incompatible things — merge accumulates into
@@ -613,9 +619,8 @@ func prepareExtractDestination(
 		}
 		return mergeRoot,
 			func() error { return nil },
-			func() {
-				_ = mergeRoot.Close()
-				_ = parentRoot.Close()
+			func() error {
+				return errors.Join(mergeRoot.Close(), parentRoot.Close())
 			},
 			nil
 	}
@@ -651,14 +656,18 @@ func prepareExtractDestination(
 	stagingInfo := stagingOwned.info
 
 	publishedOK := false
-	cleanup = func() {
+	cleanup = func() error {
 		if !publishedOK {
 			stagingOwned.root = stagingRoot
-			_ = stagingOwned.cleanup()
+			cleanupStaging := cfg.cleanupStaging
+			if cleanupStaging == nil {
+				cleanupStaging = cleanupBootstrapStagingDir
+			}
+			err := cleanupStaging(stagingOwned)
 			stagingRoot = stagingOwned.root
-			return
+			return err
 		}
-		_ = stagingOwned.closeParentHandles()
+		return stagingOwned.closeParentHandles()
 	}
 	publish = func() error {
 		// Private staging creation uses 0700 and rename preserves

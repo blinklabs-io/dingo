@@ -1531,7 +1531,7 @@ func extractArchiveFile(
 	destDir string,
 	logger *slog.Logger,
 	opts ...ExtractOption,
-) (string, error) {
+) (result string, retErr error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -1547,7 +1547,9 @@ func extractArchiveFile(
 	if err != nil {
 		return "", err
 	}
-	defer cleanup()
+	defer func() {
+		retErr = errors.Join(retErr, cleanup())
+	}()
 
 	fileInfo, err := file.Stat()
 	if err != nil {

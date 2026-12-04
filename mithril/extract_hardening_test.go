@@ -37,6 +37,11 @@ func writeTestArchive(t *testing.T, files map[string]string) string {
 	return archivePath
 }
 
+func requireExtractCleanup(t *testing.T, cleanup func() error) {
+	t.Helper()
+	t.Cleanup(func() { require.NoError(t, cleanup()) })
+}
+
 // requireSymlinkSupport skips on platforms where an unprivileged process
 // cannot create symlinks (notably Windows without developer mode), since the
 // attack these tests model is not reproducible there.
@@ -157,7 +162,7 @@ func TestExtractPublishSucceedsAfterHandleCloseError(t *testing.T) {
 	})
 	root, publish, cleanup, err := prepareExtractDestination(destDir, cfg)
 	require.NoError(t, err)
-	defer cleanup()
+	defer func() { require.NoError(t, cleanup()) }()
 	require.NoError(t, root.WriteFile("published", []byte("ok"), 0o600))
 
 	require.NoError(t, publish())
@@ -376,7 +381,7 @@ func TestExtractRootWritesSurviveParentSwap(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	stagingPath := extractRoot.Name()
 
 	// An early write, before any tampering.
@@ -452,7 +457,7 @@ func TestExtractRootRefusesEscapingEntry(t *testing.T) {
 		destDir, extractConfig{merge: true},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 
 	_, err = extractRoot.OpenFile(
 		filepath.Join("immutable", "00000.chunk"),
@@ -484,7 +489,7 @@ func TestExtractPublishFollowsParentHandle(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("chunk", []byte("data"), 0o640))
 
 	elsewhere := filepath.Join(root, "elsewhere")
@@ -525,7 +530,7 @@ func TestExtractPublishRefusesConcurrentDestinationContent(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("chunk", []byte("data"), 0o640))
 
 	// Another process populates the destination mid-extraction.
@@ -562,7 +567,7 @@ func TestExtractPublishRefusesSubstitutedStaging(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("ours", []byte("genuine"), 0o640))
 
 	stagingName := filepath.Base(workDir.Name())
@@ -602,7 +607,7 @@ func TestExtractPublishRefusesSymlinkedStaging(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("ours", []byte("genuine"), 0o640))
 
 	stagingName := filepath.Base(workDir.Name())
@@ -638,7 +643,7 @@ func TestExtractPublishRefusesNonDirectoryDestination(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("chunk", []byte("data"), 0o640))
 
 	// Someone else takes the destination name for a file mid-extraction.
@@ -668,7 +673,7 @@ func TestExtractPublishReplacesConcurrentDestinationContent(t *testing.T) {
 		destDir, extractConfig{replace: true},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("chunk", []byte("data"), 0o640))
 
 	require.NoError(t, os.MkdirAll(destDir, 0o750))
@@ -705,7 +710,7 @@ func TestExtractPublishAllowsStableSymlinkedParent(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("chunk", []byte("data"), 0o640))
 
 	require.NoError(t, publish())
@@ -802,7 +807,7 @@ func TestExtractPublishAcceptsDestinationEmptiedConcurrently(t *testing.T) {
 		destDir, extractConfig{},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 	require.NoError(t, workDir.WriteFile("chunk", []byte("data"), 0o640))
 
 	// The destination appears while extraction is running, but stays empty.
@@ -918,7 +923,7 @@ func TestExtractRootRefusesEntrySubstitutedDuringExtraction(t *testing.T) {
 		destDir, extractConfig{merge: true},
 	)
 	require.NoError(t, err)
-	t.Cleanup(cleanup)
+	requireExtractCleanup(t, cleanup)
 
 	// Planted after every destination check has already run.
 	requireSymlinkSupport(
