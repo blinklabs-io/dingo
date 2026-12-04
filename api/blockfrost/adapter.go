@@ -188,6 +188,9 @@ type NodeAdapter struct {
 	activePools activePoolCache
 	// liveStakeTotal caches the network-wide live stake per tip point.
 	liveStakeTotal tipCache[uint64]
+	// calidusKeys caches each pool's selected Calidus key registration per
+	// tip point.
+	calidusKeys tipCache[map[string]calidusRegistration]
 }
 
 // ErrAddressSummaryTooLarge reports an address summary whose read work
@@ -2248,21 +2251,11 @@ func (a *NodeAdapter) PoolsExtended(
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
-	offset, ok := paginationOffset(params)
-	if !ok {
-		return []PoolExtendedInfo{}, 0, nil
-	}
-	poolKeyHashes, total, err := db.Metadata().GetActivePoolKeyHashesPage(
-		params.Count,
-		offset,
-		params.Order == PaginationOrderDesc,
-		txn.Metadata(),
+	poolKeyHashes, total, err := a.activePoolKeyHashPage(
+		ctx, db, txn, params,
 	)
 	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"get active pool key hash page: %w",
-			err,
-		)
+		return nil, 0, err
 	}
 	if len(poolKeyHashes) == 0 {
 		return []PoolExtendedInfo{}, total, nil

@@ -186,7 +186,8 @@ func TestNodeAdapterTransactionPoolUpdatesOffchainMetadata(t *testing.T) {
 }
 
 // Every metadata object carries the six keys tx_content_pool_certs requires,
-// with the off-chain ones null when no document was fetched.
+// with the off-chain ones null when no document was fetched and all of them
+// null when the certificate has no anchor.
 func TestHandleTransactionPoolUpdatesMetadataConformsToOpenAPI(t *testing.T) {
 	t.Parallel()
 	doc := loadPinnedBlockfrostOpenAPI(t)
@@ -258,5 +259,15 @@ func TestHandleTransactionPoolUpdatesMetadataConformsToOpenAPI(t *testing.T) {
 		require.True(t, ok, "metadata carries %q", key)
 		require.Nil(t, value, "%q is null without a fetched document", key)
 	}
-	require.Nil(t, body[2].Metadata)
+	// A certificate without an anchor, as in preview transaction
+	// e3ca57e8f323265742a8f4e79ff9af884c9ff8719bd4f7788adaea4c33ba07b6,
+	// still carries the object, with all six keys null.
+	require.NotNil(t, body[2].Metadata)
+	for _, key := range []string{
+		"url", "hash", "ticker", "name", "description", "homepage",
+	} {
+		value, ok := body[2].Metadata[key]
+		require.True(t, ok, "anchorless metadata carries %q", key)
+		require.Nil(t, value, "%q is null without an anchor", key)
+	}
 }
