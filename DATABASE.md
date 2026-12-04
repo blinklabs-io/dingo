@@ -9827,9 +9827,23 @@ inputs/outputs/witnesses), extracts CIP-25 metadata label `721`, and matches
 the policy/asset entry. The asset-name key format is chosen from the detected
 standard — UTF-8 for v1, hex for v2 — rather than trying both, so an asset
 whose UTF-8 name collides with another asset's hex name is not mismatched.
-Off-chain `metadata` (the Cardano token registry) has no on-node source and,
-like CIP-68 (`onchain_metadata_extra`) datum-based metadata, is returned as
-`null` to match the Blockfrost response shape.
+Off-chain `metadata` comes from the CIP-26 registry cache
+(`token_registry_entry`).
+
+A CIP-68 user token (asset name label 222, 333 or 444) instead reports the
+datum of its label 100 reference NFT, and then CIP-25 is not read. The adapter
+finds the outputs holding the reference NFT with `GetUtxosByAssets` (above):
+the reference name resolves through `asset_identity`'s unique key, its
+holdings through `idx_asset_holding_asset_id`, and spent holdings are dropped
+by the `utxo_spend` primary key, so the cost follows the handful of outputs
+that ever held that one NFT, not the UTxO history. No index or table beyond
+those exists for it. The newest live output with a datum supplies it: an
+inline datum from the output CBOR, or a datum hash resolved through `datum`.
+`GET /addresses/{address}/extended` runs the same lookup for every CIP-68
+token the address holds, reading CIP-25 only for a token without valid CIP-68
+metadata, and keeps those and its registry reads inside the one read
+transaction it opens, so a large balance never asks the pool for
+a second connection while it holds one.
 
 The Blockfrost-compatible `GET /api/v0/assets/{asset}/addresses` endpoint
 groups live asset quantities by canonical address in metadata storage. The

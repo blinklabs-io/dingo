@@ -1231,8 +1231,22 @@ func (a *NodeAdapter) Asset(
 		Quantity:        quantity.String(),
 		MintOrBurnCount: mintOrBurnCount,
 	}
+	cip68, err := a.populateAssetCIP68Metadata(
+		ctx,
+		txn,
+		&info,
+		policyIDBytes,
+		assetName,
+	)
+	if err != nil {
+		return AssetInfo{}, err
+	}
 	if len(initialMintTxHash) > 0 {
 		info.InitialMintTxHash = hex.EncodeToString(initialMintTxHash)
+	}
+	// Blockfrost reads CIP-25 metadata only for an asset without valid
+	// CIP-68 metadata.
+	if len(initialMintTxHash) > 0 && !cip68 {
 		if err := a.populateAssetOnchainMetadata(
 			ctx,
 			txn,
