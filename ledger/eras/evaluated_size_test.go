@@ -230,13 +230,14 @@ func TestRedeemerUnitsSizeDelta(t *testing.T) {
 		},
 		{
 			// Indefinite witness set, redeemer list and entry; a vkey
-			// witness field precedes the redeemers.
+			// witness field precedes the redeemers. 1-byte units grow by 1
+			// and 4, so only a walk through the indefinite items sees them.
 			name: "indefinite",
 			witness: bytes.Join([][]byte{
 				{0xbf, 0x00, 0x80, 0x05, 0x9f, 0x9f, 0x00, 0x01}, datum,
-				{0x82, 0x18, 0xc8, 0x1a, 0, 0x01, 0x11, 0x70, 0xff, 0xff, 0xff},
+				{0x82, 0x01, 0x01, 0xff, 0xff, 0xff},
 			}, nil),
-			want: 0,
+			want: 5,
 		},
 		{
 			// A redeemer that was not evaluated keeps its units.
