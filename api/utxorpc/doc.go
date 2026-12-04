@@ -67,9 +67,13 @@
 // compared by complete output address bytes, while payment/delegation parts
 // are credential-scoped; a nil SearchUtxos predicate scans all addresses. A
 // lone match becomes the query's address and asset fields. A predicate with
-// not, all_of or any_of scans the outputs of the addresses it can match, or
+// not, all_of or any_of reads the outputs of the addresses it can match, held
+// to the assets it can match, through the same address and asset lookups, or
 // every live output when a not leaves nothing to narrow by, and evaluates the
-// whole predicate on each one with the TxPredicate rules below.
+// whole predicate on each one with the TxPredicate rules below. An all_of
+// child bounds the whole predicate; an any_of is bounded by address or asset
+// only when each of its branches that can match is; a not bounds nothing; an
+// asset pattern bounds only when it names a policy.
 // TxPredicate evaluation for
 // transaction streams uses composite operators (not / all_of / any_of)
 // around leaf predicates (address, policy, certificate, consumes,

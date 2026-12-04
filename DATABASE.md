@@ -9851,6 +9851,14 @@ not remove them), so testing liveness on `utxo` would read every output that
 ever held the asset; the spend table's primary key keeps the cost at one probe
 per holding. With an address filter the asset filter
 remains a per-row `EXISTS` over the already narrowed set.
+`UtxoWithOrderingQuery.AnyAsset` admits a UTxO holding any of several
+`(policy, optional name)` patterns, ANDed with `FilterByAsset`, and takes the
+same two forms with the identity conditions ORed. UTxO RPC `SearchUtxos` sets
+it for a composite predicate bounded by asset patterns that name a policy (an
+`all_of` child, or every matchable `any_of` branch), so such a predicate reads
+the asset's holdings instead of every live output; the live UTxO set
+(`LedgerState.UtxosByAddressBoundedPage`) has no asset index and checks it
+against each decoded output.
 
 `AddressUTXOs` (exact address) pages through the API-mode `utxo_address`
 index once its startup backfill has completed: `UtxoRefsByIndexedAddressPage`

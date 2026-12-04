@@ -334,6 +334,11 @@ func (ls *LedgerState) UtxosByAddressBoundedPage(
 	if q.FilterByAsset && len(q.AssetPolicyID) == 0 {
 		return page, models.ErrEmptyAssetPolicyID
 	}
+	for _, a := range q.AnyAsset {
+		if len(a.PolicyID) == 0 {
+			return page, models.ErrEmptyAssetPolicyID
+		}
+	}
 	page.Next = q.After
 	if err := ctx.Err(); err != nil {
 		return page, err
@@ -447,6 +452,9 @@ func liveUtxoMatchesFields(
 			return false, nil, nil
 		}
 	}
+	if len(q.AnyAsset) > 0 && !outputHoldsAnyAsset(out, q.AnyAsset) {
+		return false, nil, nil
+	}
 	if !q.FilterByAsset {
 		return true, out, nil
 	}
@@ -465,6 +473,29 @@ func liveUtxoMatchesFields(
 		}
 	}
 	return false, nil, nil
+}
+
+func outputHoldsAnyAsset(
+	out lcommon.TransactionOutput,
+	patterns []models.UtxoAssetPattern,
+) bool {
+	assets := out.Assets()
+	if assets == nil {
+		return false
+	}
+	for _, p := range patterns {
+		var policy lcommon.Blake2b224
+		if len(p.PolicyID) != len(policy) {
+			continue
+		}
+		copy(policy[:], p.PolicyID)
+		for _, name := range assets.Assets(policy) {
+			if p.Name == nil || bytes.Equal(name, p.Name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // InlineDatums returns the inline datums of live outputs, one per hash and
