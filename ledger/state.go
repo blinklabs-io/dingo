@@ -4725,9 +4725,9 @@ func (ls *LedgerState) withRollbackBoundary(
 	return fn()
 }
 
-// rollbackCommittedError reports an error found after the metadata rollback
-// transaction and in-memory tip update have committed. Callers that publish
-// side effects separately must not treat this as an all-or-nothing failure.
+// rollbackCommittedError reports an error after the rollback transaction
+// committed. Callers may still need to deliver undo events even if publishing
+// the restored ledger state failed.
 type rollbackCommittedError struct {
 	err error
 }
@@ -5129,7 +5129,12 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// when the transaction commits, so the expirations, cost-model markers
 	// and live stake need no work here.
 	finishValidationTransition := ls.beginTxValidationTransition()
-	defer finishValidationTransition()
+	keepValidationTransition := false
+	defer func() {
+		if !keepValidationTransition {
+			finishValidationTransition()
+		}
+	}()
 	err = ls.SubmitAsyncDBTxn(ctx, func(txn ledgerdb.Txn) error {
 		var err error
 		newTip, newNonce, err = ls.truncateLedgerStateInTxn(
@@ -5342,6 +5347,29 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 			}
 		}
 	}
+	// A deep Genesis-mode rollback can land outside nonce retention. Repair
+	// the target's nonce while the validation transition is still open, so
+	// readers receive the restored tip and the matching nonce together.
+	repairedNonce, healErr := ls.reconstructTruncateGapBlockNonces(
+		context.WithoutCancel(ctx), newTip.Point, newNonce,
+	)
+	if healErr != nil {
+		// The rollback already changed durable state. Leave validation fenced
+		// until restart because the published snapshot no longer matches it.
+		keepValidationTransition = true
+		ls.rewardPrecomputeMu.Lock()
+		if snapshot := ls.rewardPrecomputeRollback; snapshot != nil {
+			snapshot.reloadFailed = true
+		}
+		ls.rewardPrecomputeMu.Unlock()
+		if ls.config.FatalErrorFunc != nil {
+			ls.config.FatalErrorFunc(healErr)
+		}
+		return &rollbackCommittedError{err: healErr}
+	}
+	if repairedNonce != nil {
+		newNonce = repairedNonce
+	}
 	newTipDensity := ls.chainFragmentDensity(
 		ctx,
 		newTip,
@@ -5439,6 +5467,9 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	// Always update nonce - clear it on genesis rollback, set
 	// it otherwise
 	ls.currentTipBlockNonce = newNonce
+	if repairedNonce != nil {
+		clear(ls.epochNonceHexCache)
+	}
 	// Allow the nonce-ready event to be emitted again if replay crosses
 	// the cutoff on a different fork after rollback.
 	ls.resetNextEpochNonceReady()
@@ -5450,27 +5481,7 @@ func (ls *LedgerState) rollbackWithBlocksAndIntentOptions(
 	ls.electingVrfMemo.clear()
 	ls.Unlock()
 	finishValidationTransition()
-	// Reconstruct the new tip's block_nonce if TruncateAfterSlot above
-	// allowed this rollback to proceed with an empty nonce: its own row was
-	// pruned by routine 3-epoch retention, but a checkpoint survives below
-	// it (see database.TruncateAfterSlot's checkpoint check). An ordinary,
-	// Praos-security-parameter-bounded rollback target never falls outside
-	// that retention window, so this is reachable only for a Genesis-mode
-	// rollback -- Ouroboros Genesis has no k-bound and can roll back
-	// arbitrarily deep to resolve a dense competing chain. Must run before
-	// publishLocalLedgerRollback below, whose resync event can otherwise
-	// let another component observe the still-empty nonce, and before any
-	// further block application seeds runningNonce from it (see
-	// healTruncateGapBlockNonces's doc comment for the corruption this
-	// prevents).
-	if healErr := ls.healTruncateGapBlockNonces(context.WithoutCancel(ctx)); healErr != nil {
-		if ls.config.FatalErrorFunc != nil {
-			ls.config.FatalErrorFunc(healErr)
-		}
-		return &rollbackCommittedError{err: healErr}
-	}
-	// Production schedule recomputation must observe the replacement snapshot,
-	// including a block nonce healed after a deep rollback.
+	// Production schedule recomputation must observe the restored snapshot.
 	if ls.config.ConsensusStateRestoredFunc != nil {
 		ls.config.ConsensusStateRestoredFunc()
 	}
