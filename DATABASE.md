@@ -645,7 +645,13 @@ single-DRep detail read uses one context-bound read transaction after its
 epoch-boundary wait, so cancellation covers every metadata query and all fields
 come from one database view. The vote endpoints list every cast, not only each
 voter's current vote: one row per `governance_vote_history` entry, so a revote
-keeps its earlier casts. A cast counts toward the tally (`counted`) only when it
+keeps its earlier casts. `GetGovernanceVotesPage` lists casts in db-sync's
+order: by slot, by the cast transaction's `block_index` (joined through
+`transaction.hash`), then in the ledger's order of a transaction's voting
+procedures: voter kind (committee, DRep, stake pool), `voter_credential_tag`
+descending (a script hash before a key hash), `voter_credential` bytes, then the
+proposal's transaction hash and action index. History row ids are not used
+until last, since a transaction's casts are written in map iteration order. A cast counts toward the tally (`counted`) only when it
 is the voter's latest on the proposal and its DRep has not deregistered. Since
 v48, `SetGovernanceVote` records each cast's transaction hash and `cert_index`
 in the history, including a revote that repeats the value; a cast's `cert_index`

@@ -496,13 +496,15 @@ func TestNodeAdapterGovernanceProposalVotes(t *testing.T) {
 		TxHash: hexOf(fill32(0xa2)), CertIndex: 0, VoterRole: "drep",
 		Voter: drepID, Vote: "yes", Counted: true,
 	}, rows[0], "the later transaction of the block set the stored value")
+	// One transaction's casts follow the ledger's voter order, committee
+	// before stake pool, not the order they were written in.
+	assert.Equal(t, "constitutional_committee", rows[1].VoterRole)
+	assert.Equal(t, 0, rows[1].CertIndex)
+	assert.False(t, rows[1].Counted, "a deleted vote is no longer counted")
 	assert.Equal(t, GovernanceProposalVoteInfo{
 		TxHash: hexOf(fill32(0xb1)), CertIndex: 0, VoterRole: "spo",
 		Voter: spoID, Vote: "abstain", Counted: true,
-	}, rows[1], "the pool's only action in the transaction")
-	assert.Equal(t, "constitutional_committee", rows[2].VoterRole)
-	assert.Equal(t, 0, rows[2].CertIndex)
-	assert.False(t, rows[2].Counted, "a deleted vote is no longer counted")
+	}, rows[2], "the pool's only action in the transaction")
 
 	rows, _, err = fx.adapter.GovernanceProposalVotes(ctx, ref, PaginationParams{Count: 1, Page: 1, Order: PaginationOrderDesc})
 	require.NoError(t, err)
