@@ -472,10 +472,10 @@ func (a *NodeAdapter) GovernanceProposalWithdrawals(
 }
 
 // GovernanceProposalMetadata returns the off-chain document behind a
-// proposal's anchor. A fetch that failed for any reason other than a hash
-// mismatch returns a nil error with Error set and no content, so callers
-// check Error. It reports models.ErrGovernanceProposalNotFound when the
-// document is pending, was never fetched, or did not match the anchor hash.
+// proposal's anchor. A failed fetch, including one whose document did not
+// match the anchor hash, returns a nil error with Error set and no content,
+// so callers check Error. It reports models.ErrGovernanceProposalNotFound
+// when the document is pending or was never fetched.
 func (a *NodeAdapter) GovernanceProposalMetadata(
 	ctx context.Context,
 	ref GovActionRef,
@@ -508,10 +508,8 @@ func (a *NodeAdapter) GovernanceProposalMetadata(
 		Hash:      hex.EncodeToString(proposal.AnchorHash),
 	}
 	// A fetch that failed is reported, as Blockfrost does, with null content
-	// and the error object. A document whose hash does not match the anchor
-	// is not found, as is one never fetched.
-	if doc != nil && doc.Status == models.OffchainMetadataStatusFailed &&
-		doc.LastError != models.OffchainFetchErrHashMismatch {
+	// and the error object; only a document never fetched is not found.
+	if doc != nil && doc.Status == models.OffchainMetadataStatusFailed {
 		ret.Error = offchainFetchError(
 			"Voting Anchor", proposal.AnchorURL, proposal.AnchorHash, doc,
 		)

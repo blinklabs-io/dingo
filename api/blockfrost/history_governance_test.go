@@ -93,7 +93,8 @@ func TestHandleGovernanceProposalIdentifierForms(t *testing.T) {
 
 // TestHandleGovernanceProposalMetadataFetchError requires a proposal whose
 // anchor could not be fetched to be served as Blockfrost serves it: 200 with
-// null content and the error object.
+// null content and the error object on the governance action identifier
+// route, and 404 on the transaction hash route.
 func TestHandleGovernanceProposalMetadataFetchError(t *testing.T) {
 	t.Parallel()
 	const (
@@ -121,6 +122,11 @@ func TestHandleGovernanceProposalMetadataFetchError(t *testing.T) {
 		`"url":"`+url+`","hash":"`+hash+`","json_metadata":null,"bytes":null,`+
 		`"error":{"code":"HTTP_RESPONSE_ERROR","message":"`+msg+`"}}`,
 		recorder.Body.String())
+
+	// The transaction hash route's proposal_metadata schema requires the
+	// bytes, so Blockfrost answers a failed fetch there with 404.
+	recorder = get(t, node, "/api/v0/governance/proposals/"+txHash+"/0/metadata")
+	assert.Equal(t, http.StatusNotFound, recorder.Code, recorder.Body.String())
 }
 
 func TestHandleGovernanceProposalParametersAreNullWhenUnset(t *testing.T) {
