@@ -81,8 +81,9 @@
 // the same block (WatchTx), then outputs of mempool transactions, then the
 // ledger, which rebuilds a spent output from its producing transaction. So
 // WatchTx replay and chained transactions see their inputs. An input none of
-// them resolves, such as one whose producing block body has expired, makes
-// the pattern unevaluable, so the transaction does not match through it.
+// them resolves, such as one whose producing block body has expired, cannot
+// match: the pattern still matches through another input or output, and is
+// unevaluable only when nothing else matches it.
 //
 // # Authentication
 //
