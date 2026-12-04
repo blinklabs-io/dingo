@@ -7535,19 +7535,31 @@ an older snapshot can prevent reset and leave the file larger. The periodic
 TRUNCATE checkpoint below remains the operation that can reduce an idle WAL to
 zero.
 
-Each connection in both pools also sets `threads=4`, which lets SQLite's sorter
-use up to four helper threads. Only large sorts, such as a `CREATE INDEX` over a
-backfilled table, are split across them; ordinary statements sort on the calling
-thread.
+Each connection in both pools also sets `threads=4`, which lets SQLite use up
+to four helper threads for large sorts during normal operation.
 
 The write connection (not the read pool) also sets `temp_store=MEMORY`
 (`sqliteWritePragmas`). Inside a write transaction, a multi-row
 `INSERT ... RETURNING` keeps a statement journal of the pages it modifies, and
 SQLite moves that journal to an anonymous temp file once it exceeds its
 64 KiB in-memory threshold; with `temp_store=MEMORY` it stays in RAM, bounded
-by the pages one statement touches. Sorter, materialised-subquery and
-index-build temporaries on that connection also stay in RAM. `synchronous` and
-`journal_mode` are unchanged.
+by the pages one statement touches. Sorter and materialised-subquery
+temporaries stay in memory on this connection too. A single writer keeps that
+memory to one connection.
+
+Pending schema migrations, deferred index builds, and retained index repairs
+use file-backed temporary storage on their pinned SQLite writer connection.
+They request a page cache of at most 16 MiB and temporarily disable memory
+mapping and sorter helpers. SQLite can then spill sorted runs to disk as the
+index grows. SQLite chooses its temp directory using `SQLITE_TMPDIR`, `TMPDIR`,
+and platform defaults. On memory-constrained deployments that directory needs
+disk-backed space for the sorter runs and any temporary statement journals.
+The cache setting bounds the requested SQLite page cache. The process still
+uses memory for other connections, and the OS can cache the temporary files.
+These bulk operations restore the connection settings before ordinary writes
+resume, including after cancellation. If a setting cannot be restored, the
+operation returns an error naming the restore and the writer connection is
+dropped from the pool. They leave `synchronous` and `journal_mode` unchanged.
 
 **Periodic forced WAL checkpoint (`checkpointWAL`,
 `database/plugin/metadata/sqlite/shared_sqlstore.go`).** Moving the checkpoint

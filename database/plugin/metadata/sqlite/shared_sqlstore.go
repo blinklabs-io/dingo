@@ -212,10 +212,9 @@ func vacuumWith(
 // -- the same mechanism that recovers from an explicit rollback or from the
 // Badger-behind-metadata race the Cross-Store Durability Contract documents.
 //
-// threads(4) lets SQLite's sorter use helper threads for the large sorts a
-// CREATE INDEX or a whole-table ORDER BY performs, such as the deferred
-// index rebuild at the end of a backfill; ordinary statements never sort
-// enough to use them.
+// threads(4) lets SQLite use sorter helpers for large sorts in steady-state
+// queries. Schema upgrades and deferred index builds disable helpers on
+// their pinned connection for the duration of the bulk operation.
 //
 // cache_size and mmap_size are absent for the same reason as
 // wal_autocheckpoint: each pool's DSN carries its own sizes once, from
@@ -315,11 +314,8 @@ func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
 // SQLite's 64 KiB in-memory threshold, which a 32-row UTxO batch spread
 // across the indexes routinely does, and with temp_store=MEMORY the journal is
 // never given a file. The journal is bounded by the pages one statement
-// touches. The same setting keeps sorter, materialised-subquery and
-// index-build temporaries in RAM, so it is applied to the single write
-// connection and not to the read pool, where many concurrent connections
-// could each hold large temporaries. synchronous and journal_mode are not
-// touched, so durability is unchanged.
+// touches. Schema upgrades and deferred index builds temporarily use disk
+// for their journals and sorter runs, then restore the writer's settings.
 const sqliteWritePragmas = "&_pragma=temp_store(MEMORY)" +
 	"&_pragma=wal_autocheckpoint(0)"
 

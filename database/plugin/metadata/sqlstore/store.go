@@ -1149,6 +1149,14 @@ func (s *Store) withWriteTransactionContext(
 	if err != nil {
 		return err
 	}
+	return s.runWriteTransaction(ctx, sqlTransaction, fn)
+}
+
+func (s *Store) runWriteTransaction(
+	ctx context.Context,
+	sqlTransaction *sql.Tx,
+	fn func(queryer, context.Context) error,
+) error {
 	sqlTxnState := &sqlTxn{
 		owner: s,
 		tx:    sqlTransaction,
