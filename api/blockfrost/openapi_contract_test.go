@@ -508,6 +508,14 @@ func openAPIContractMockNode() *mockNode {
 			GovernanceType: "info_action",
 		},
 	}
+	// A fetched document exercises the successful response shape. In the
+	// pinned spec this endpoint references proposal_metadata, which has no
+	// failed-fetch shape; proposal_metadata_v2 adds the nullable bytes and
+	// error object a failed fetch is served with.
+	proposalBytes := "\\x7b7d"
+	node.proposalMetadata.value = GovernanceProposalMetadataInfo{
+		Bytes: &proposalBytes,
+	}
 	return node
 }
 

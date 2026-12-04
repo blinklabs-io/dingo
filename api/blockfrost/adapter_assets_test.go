@@ -180,8 +180,8 @@ func TestNodeAdapterAssetHistory(t *testing.T) {
 	adapter, raw, db := newDBBackedAdapter(t)
 	policy := bytes.Repeat([]byte{0xc1}, lcommon.AddressHashSize)
 	addr, _, _ := testKeyAddress(t, 0xc2, 0)
-	seedMintBurn(t, raw, fill32(0x01), policy, "T", 1, "10")
-	seedMintBurn(t, raw, fill32(0x02), policy, "T", 2, "-3")
+	seedMintBurn(t, raw, fill32(0x01), policy, "T", 1, "9223372036854775807")
+	seedMintBurn(t, raw, fill32(0x02), policy, "T", 2, "-9223372036854775807")
 	policyHex := hex.EncodeToString(policy)
 	ctx := context.Background()
 
@@ -195,12 +195,12 @@ func TestNodeAdapterAssetHistory(t *testing.T) {
 		{
 			TxHash: hex.EncodeToString(fill32(0x01)),
 			Action: "minted",
-			Amount: "10",
+			Amount: "9223372036854775807",
 		},
 		{
 			TxHash: hex.EncodeToString(fill32(0x02)),
 			Action: "burned",
-			Amount: "3",
+			Amount: "-9223372036854775807",
 		},
 	}, items)
 
@@ -813,6 +813,50 @@ func TestNodeAdapterAssetDetailReadsHoldings(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, total)
 	require.Empty(t, items)
+}
+
+// TestNodeAdapterAssetQuantityPast64Bits covers an asset minted six times at
+// the int64 mint bound and held in full: its detail, policy listing and holder
+// page all report the exact supply, which passes 64 bits.
+func TestNodeAdapterAssetQuantityPast64Bits(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newDBBackedAdapter(t)
+	addr, _, _ := testKeyAddress(t, 0xc7, 0)
+	policy := bytes.Repeat([]byte{0xc8}, lcommon.AddressHashSize)
+	policyHex := hex.EncodeToString(policy)
+	const name = "LP"
+	const maxMint = "9223372036854775807"
+	const supply = "55340232221128654842"
+	for i := range 6 {
+		seedMintBurn(t, raw, fill32(byte(0x60+i)), policy, name,
+			uint64(1+i), maxMint)
+		seedAddressOutput(t, raw, db, addr, fill32(byte(0x70+i)),
+			uint64(1+i), 1_000_000,
+			[]models.Asset{{
+				PolicyId: policy, Name: []byte(name), Amount: 1<<63 - 1,
+			}}, nil)
+	}
+	ctx := context.Background()
+
+	info, err := adapter.Asset(ctx, policyHex, []byte(name))
+	require.NoError(t, err)
+	require.Equal(t, supply, info.Quantity)
+
+	items, total, err := adapter.AssetsByPolicy(ctx, policyHex,
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, []AssetListItemInfo{
+		{Asset: assetUnit(policy, name), Quantity: supply},
+	}, items)
+
+	holders, total, err := adapter.AssetAddresses(ctx, policyHex,
+		[]byte(name),
+		PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, holders, 1)
+	require.Equal(t, supply, holders[0].Quantity)
 }
 
 // TestNodeAdapterAssetIdentityWithoutHoldingsIs404 removes every holding of an

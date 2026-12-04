@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -134,7 +133,7 @@ func (a *NodeAdapter) listAssets(
 		ret = append(ret, AssetListItemInfo{
 			Asset: hex.EncodeToString(asset.PolicyId) +
 				hex.EncodeToString(asset.Name),
-			Quantity: strconv.FormatUint(quantities[i], 10),
+			Quantity: quantities[i].String(),
 		})
 	}
 	return ret, total, nil
@@ -218,14 +217,16 @@ func (a *NodeAdapter) AssetHistory(
 	}
 	ret := make([]AssetHistoryItemInfo, 0, len(rows))
 	for _, row := range rows {
-		action, amount := "minted", row.Quantity
-		if unsigned, burned := strings.CutPrefix(row.Quantity, "-"); burned {
-			action, amount = "burned", unsigned
+		// Blockfrost reports a burn's amount with its minus sign, as the
+		// ledger's mint field carries it, alongside the "burned" action.
+		action := "minted"
+		if strings.HasPrefix(row.Quantity, "-") {
+			action = "burned"
 		}
 		ret = append(ret, AssetHistoryItemInfo{
 			TxHash: hex.EncodeToString(row.TxHash),
 			Action: action,
-			Amount: amount,
+			Amount: row.Quantity,
 		})
 	}
 	return ret, total, nil

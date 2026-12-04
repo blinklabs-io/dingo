@@ -17,12 +17,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -40,68 +38,6 @@ import (
 	driversqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
-
-type uint64Sum struct {
-	total big.Int
-}
-
-func (s *uint64Sum) Step(
-	_ *driversqlite.FunctionContext,
-	args []driver.Value,
-) error {
-	value, ok := args[0].(string)
-	if !ok {
-		return fmt.Errorf("uint64 sum expects text, got %T", args[0])
-	}
-	var item big.Int
-	if _, ok := item.SetString(value, 10); !ok || item.Sign() < 0 ||
-		item.BitLen() > 64 {
-		return fmt.Errorf("invalid uint64 amount %q", value)
-	}
-	s.total.Add(&s.total, &item)
-	return nil
-}
-
-func (s *uint64Sum) WindowInverse(
-	_ *driversqlite.FunctionContext,
-	args []driver.Value,
-) error {
-	value, ok := args[0].(string)
-	if !ok {
-		return fmt.Errorf("uint64 sum expects text, got %T", args[0])
-	}
-	var item big.Int
-	if _, ok := item.SetString(value, 10); !ok {
-		return fmt.Errorf("invalid uint64 amount %q", value)
-	}
-	s.total.Sub(&s.total, &item)
-	return nil
-}
-
-func (s *uint64Sum) WindowValue(
-	_ *driversqlite.FunctionContext,
-) (driver.Value, error) {
-	if s.total.Sign() < 0 || s.total.BitLen() > 64 {
-		return nil, errors.New("asset holder quantity overflow")
-	}
-	value := s.total.String()
-	return strings.Repeat("0", 20-len(value)) + value, nil
-}
-
-func (*uint64Sum) Final(_ *driversqlite.FunctionContext) {}
-
-func init() {
-	driversqlite.MustRegisterFunction(
-		"dingo_uint64_sum",
-		&driversqlite.FunctionImpl{
-			NArgs:         1,
-			Deterministic: true,
-			MakeAggregate: func(driversqlite.FunctionContext) (driversqlite.AggregateFunction, error) {
-				return &uint64Sum{}, nil
-			},
-		},
-	)
-}
 
 var sharedMemoryDBSequence atomic.Uint64
 
@@ -276,10 +212,9 @@ func vacuumWith(
 // -- the same mechanism that recovers from an explicit rollback or from the
 // Badger-behind-metadata race the Cross-Store Durability Contract documents.
 //
-// threads(4) lets SQLite's sorter use helper threads for the large sorts a
-// CREATE INDEX or a whole-table ORDER BY performs, such as the deferred
-// index rebuild at the end of a backfill; ordinary statements never sort
-// enough to use them.
+// threads(4) lets SQLite use sorter helpers for large sorts in steady-state
+// queries. Schema upgrades and deferred index builds disable helpers on
+// their pinned connection for the duration of the bulk operation.
 //
 // cache_size and mmap_size are absent for the same reason as
 // wal_autocheckpoint: each pool's DSN carries its own sizes once, from
@@ -379,11 +314,8 @@ func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
 // SQLite's 64 KiB in-memory threshold, which a 32-row UTxO batch spread
 // across the indexes routinely does, and with temp_store=MEMORY the journal is
 // never given a file. The journal is bounded by the pages one statement
-// touches. The same setting keeps sorter, materialised-subquery and
-// index-build temporaries in RAM, so it is applied to the single write
-// connection and not to the read pool, where many concurrent connections
-// could each hold large temporaries. synchronous and journal_mode are not
-// touched, so durability is unchanged.
+// touches. Schema upgrades and deferred index builds temporarily use disk
+// for their journals and sorter runs, then restore the writer's settings.
 const sqliteWritePragmas = "&_pragma=temp_store(MEMORY)" +
 	"&_pragma=wal_autocheckpoint(0)"
 

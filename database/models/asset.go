@@ -41,10 +41,11 @@ type AssetHolderQuery struct {
 	Offset     int
 }
 
-// AssetHolder is one metadata-aggregated live holder.
+// AssetHolder is one metadata-aggregated live holder. Quantity is the sum of
+// the holder's live holdings, which can exceed 64 bits; it is never nil.
 type AssetHolder struct {
 	Address  []byte
-	Quantity uint64
+	Quantity *big.Int
 }
 
 // AssetMintBurn records a single asset mint or burn event: one row per

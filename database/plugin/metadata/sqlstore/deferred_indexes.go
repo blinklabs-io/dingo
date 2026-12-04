@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/sqlitebulk"
 )
 
 var (
@@ -52,16 +53,29 @@ func (s *Store) withDeferredIndexWriteContext(
 	if err := s.ensureReady(); err != nil {
 		return err
 	}
-	return s.withWriteTransactionContext(
-		ctx,
-		nil,
-		func(db queryer, ctx context.Context) error {
-			if err := s.ensureRetainedIndexes(ctx, db); err != nil {
-				return err
-			}
-			return fn(db, ctx)
-		},
-	)
+	withRetained := func(db queryer, ctx context.Context) error {
+		if err := s.ensureRetainedIndexes(ctx, db); err != nil {
+			return err
+		}
+		return fn(db, ctx)
+	}
+	if s.dialect.Name() != "sqlite" {
+		return s.withWriteTransactionContext(ctx, nil, withRetained)
+	}
+	// Reserve the existing writer so schema work still queues with normal
+	// writes. SQLite's connection pragmas must be set before BEGIN.
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("reserve SQLite index writer: %w", err)
+	}
+	defer conn.Close()
+	return sqlitebulk.Run(ctx, conn, func() error {
+		tx, err := conn.BeginTx(ctx, s.dialect.BeginOptions(false))
+		if err != nil {
+			return err
+		}
+		return s.runWriteTransaction(ctx, tx, withRetained)
+	})
 }
 
 // EnsureRetainedIndexesContext creates every deferred.Retained index missing
