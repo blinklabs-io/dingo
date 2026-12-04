@@ -15,6 +15,7 @@
 package blockfrost
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -99,42 +100,7 @@ func TestBlockInfoSizeMatchesDbSync(t *testing.T) {
 			}
 
 			adapter, raw, _ := newDBBackedAdapter(t, nodeConfig)
-			require.NoError(t, adapter.ledgerState.Database().BlockCreate(models.Block{
-				Hash:     block.Hash().Bytes(),
-				PrevHash: block.PrevHash().Bytes(),
-				Slot:     block.SlotNumber(),
-				Number:   block.BlockNumber(),
-				ID:       block.BlockNumber() + database.BlockInitialIndex,
-				Type:     uint(block.Type()),
-				Cbor:     block.Cbor(),
-			}, nil))
-			length := block.SlotNumber() + 1
-			set, ok := livesettest.LedgerDBOf(adapter.ledgerState.Database())
-			require.True(t, ok, "the fixture's ledger has a LedgerDB set")
-			_, err := raw.Exec(
-				`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (0, 0, ?, 1000, 6)`,
-				length,
-			)
-			require.NoError(t, err)
-			require.NoError(t, set.ApplyLedgerChanges(
-				nil, ledger.LedgerChanges{Epochs: []models.Epoch{{
-					EpochId:       0,
-					StartSlot:     0,
-					LengthInSlots: uint(length),
-					SlotLength:    1000,
-					EraId:         6,
-				}}},
-			))
-			setChainTip(t, adapter, ochainsync.Tip{
-				Point: ocommon.NewPoint(
-					block.SlotNumber(), block.Hash().Bytes(),
-				),
-				BlockNumber: block.BlockNumber(),
-			})
-			require.NoError(
-				t,
-				adapter.ledgerState.PrepareEpochCacheForStartup(t.Context()),
-			)
+			seedBlockInfoFixture(t, adapter, raw, block)
 
 			info, err := adapter.BlockByHashOrNumber(t.Context(), block.Hash().String())
 			require.NoError(t, err)
@@ -146,4 +112,51 @@ func TestBlockInfoSizeMatchesDbSync(t *testing.T) {
 			require.Equal(t, want, latest.Size)
 		})
 	}
+}
+
+// seedBlockInfoFixture stores block as the chain tip, with one epoch
+// covering it, so the adapter can build its block info.
+func seedBlockInfoFixture(
+	t *testing.T,
+	adapter *NodeAdapter,
+	raw *sql.DB,
+	block gledger.Block,
+) {
+	t.Helper()
+	require.NoError(t, adapter.ledgerState.Database().BlockCreate(models.Block{
+		Hash:     block.Hash().Bytes(),
+		PrevHash: block.PrevHash().Bytes(),
+		Slot:     block.SlotNumber(),
+		Number:   block.BlockNumber(),
+		ID:       block.BlockNumber() + database.BlockInitialIndex,
+		Type:     uint(block.Type()),
+		Cbor:     block.Cbor(),
+	}, nil))
+	length := block.SlotNumber() + 1
+	set, ok := livesettest.LedgerDBOf(adapter.ledgerState.Database())
+	require.True(t, ok, "the fixture's ledger has a LedgerDB set")
+	_, err := raw.Exec(
+		`INSERT INTO epoch (epoch_id, start_slot, length_in_slots, slot_length, era_id) VALUES (0, 0, ?, 1000, 6)`,
+		length,
+	)
+	require.NoError(t, err)
+	require.NoError(t, set.ApplyLedgerChanges(
+		nil, ledger.LedgerChanges{Epochs: []models.Epoch{{
+			EpochId:       0,
+			StartSlot:     0,
+			LengthInSlots: uint(length),
+			SlotLength:    1000,
+			EraId:         6,
+		}}},
+	))
+	setChainTip(t, adapter, ochainsync.Tip{
+		Point: ocommon.NewPoint(
+			block.SlotNumber(), block.Hash().Bytes(),
+		),
+		BlockNumber: block.BlockNumber(),
+	})
+	require.NoError(
+		t,
+		adapter.ledgerState.PrepareEpochCacheForStartup(t.Context()),
+	)
 }

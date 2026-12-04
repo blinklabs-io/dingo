@@ -5173,7 +5173,7 @@ func TestEBSelectionBudgetSkipsALateSlot(t *testing.T) {
 // TestEBSelectionBudgetBoundsWithoutASlotClock closes the other unbounded
 // path. Without a clock there is no slot-derived deadline, but a full
 // mempool re-validation is no more acceptable without a clock than with
-// one, so the minimal fixed budget applies instead.
+// one, so the fixed foreground budget applies instead.
 func TestEBSelectionBudgetBoundsWithoutASlotClock(t *testing.T) {
 	now := time.Now()
 	forger := &BlockForger{
@@ -5183,7 +5183,7 @@ func TestEBSelectionBudgetBoundsWithoutASlotClock(t *testing.T) {
 
 	deadline, expired := forger.ebSelectionBudget(10)
 	require.False(t, expired, "an unreadable clock is not an expired slot")
-	require.Equal(t, now.Add(300*time.Millisecond), deadline)
+	require.Equal(t, now.Add(defaultForgeEBSelectionBudget), deadline)
 }
 
 // TestEBSelectionBudgetBoundsWhenForgingAheadOfTheClock covers the other
@@ -5203,7 +5203,7 @@ func TestEBSelectionBudgetBoundsWhenForgingAheadOfTheClock(t *testing.T) {
 
 	deadline, expired := forger.ebSelectionBudget(10)
 	require.False(t, expired)
-	require.Equal(t, now.Add(300*time.Millisecond), deadline)
+	require.Equal(t, now.Add(defaultForgeEBSelectionBudget), deadline)
 }
 
 // TestEBSelectionBudgetRejectsASlotBoundaryStraddle is the regression test
@@ -5296,14 +5296,14 @@ func TestEBSelectionBudgetShrinksReserveOnShortSlots(t *testing.T) {
 	require.True(t, deadline.After(now), "selection must still get budget")
 }
 
-// TestEBSelectionBudgetUsesFullReserveOnNormalSlots is the negative case:
-// on a one-second slot the configured reserve applies unchanged.
-func TestEBSelectionBudgetUsesFullReserveOnNormalSlots(t *testing.T) {
+// TestEBSelectionBudgetHonorsAnEarlierReserve is the negative case: a
+// configured reserve can stop selection before the foreground cap.
+func TestEBSelectionBudgetHonorsAnEarlierReserve(t *testing.T) {
 	now := time.Now()
-	slotEnd := now.Add(time.Second)
+	slotEnd := now.Add(600 * time.Millisecond)
 	forger := &BlockForger{
 		now:                     func() time.Time { return now },
-		forgeEBSelectionReserve: 300 * time.Millisecond,
+		forgeEBSelectionReserve: 750 * time.Millisecond,
 		slotClock: &ebTestSlotClock{
 			currentSlot: 10,
 			slotEnd:     slotEnd,
@@ -5315,10 +5315,33 @@ func TestEBSelectionBudgetUsesFullReserveOnNormalSlots(t *testing.T) {
 	require.Equal(t, slotEnd.Add(-300*time.Millisecond), deadline)
 }
 
+// TestDefaultEBSelectionBudgetLeavesMostOfTheSlotForPublication pins the
+// foreground fallback's throughput tradeoff. A deep mempool must not spend
+// most of a one-second leader slot on selection before the endorser and
+// ranking blocks can be assembled, adopted and broadcast.
+func TestDefaultEBSelectionBudgetLeavesMostOfTheSlotForPublication(
+	t *testing.T,
+) {
+	now := time.Now()
+	slotEnd := now.Add(time.Second)
+	forger := &BlockForger{
+		now:                     func() time.Time { return now },
+		forgeEBSelectionReserve: defaultForgeEBSelectionReserve,
+		slotClock: &ebTestSlotClock{
+			currentSlot: 10,
+			slotEnd:     slotEnd,
+		},
+	}
+
+	deadline, expired := forger.ebSelectionBudget(10)
+	require.False(t, expired)
+	require.Equal(t, now.Add(350*time.Millisecond), deadline)
+}
+
 // TestCheckAndForgeProductionBoundsEBSelectionWithoutASlotClock closes the
 // last unbounded path at the call site. When the slot clock cannot answer
 // there is no slot-derived deadline, but a full mempool re-validation is
-// no more acceptable without a clock than with one, so the minimal budget
+// no more acceptable without a clock than with one, so the fixed budget
 // applies there too.
 func TestCheckAndForgeProductionBoundsEBSelectionWithoutASlotClock(
 	t *testing.T,

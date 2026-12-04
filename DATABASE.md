@@ -383,6 +383,22 @@ the insert binds the position it applies the producer at as the fallback
 (`utxoInsertValues`), so the output of a queued producer takes the same
 position.
 
+The IndexerDB writer derives the rows that depend on a transaction's content
+alone on its decode workers, while the previous batch commits
+(`Database.PrepareTransaction`, `prepared_rows.go`): the output rows, the
+located metadata column, and the metadata label, mint and burn, witness,
+script and datum rows, the last naming no transaction row. Applying the
+transaction takes them instead of deriving them again and names the row id it
+resolved; spends, stake deltas, certificates, edges and every row that reads
+stored state are still derived by the write. The rows are used only by the
+transaction, position and block offsets they were prepared for, and only on
+the replay-batch path whose detail rows reach the accumulator whole, so every
+shape's rows are queued in the order the write would queue them and the rows
+are identical. A transaction prepared for nothing, or whose derivation failed,
+is derived by the write, which reports the error. Prepared rows count toward
+the writer's decode budget from when they are built until the writer takes
+their block.
+
 `"transaction".id` is `AUTOINCREMENT` on SQLite (an identity sequence on
 PostgreSQL and MySQL) and that is load-bearing: `utxo.tx_id`,
 `utxo_spend.spender_tx_id` and the edge tables name a transaction by id, so a
@@ -2945,7 +2961,7 @@ artifact hash; certificates are keyed by certificate hash under
 | `<hash>/digests.tar.zst` | zstd tar holding `digests.json`, the SHA-256 of every immutable file |
 | `<hash>/ancillary.tar.zst` | zstd tar of the newest `ledger/` state files and `ancillary_manifest.json`, the Ed25519-signed digest map |
 | `certificates/<hash>.json` | Mithril certificate JSON served by `/certificate/<hash>` |
-| `aggregator.json` | aggregator epoch, protocol parameters, closed signer set (BLS key, proof of possession, stake) and the genesis and latest certificate hashes |
+| `aggregator.json` | aggregator epoch, protocol parameters, closed signer set (BLS key, proof of possession, stake) and the genesis and latest certificate hashes; signer stake and BLS key come from the configured stake distribution, and a restart refuses a set whose stake or keys that distribution does not grant |
 
 Local stores write each object to a uniquely named `.partial-*` file and
 rename it, so a reader never sees a partial object and concurrent writers of
@@ -9895,8 +9911,15 @@ If a ledger map uses a container-valued key, distinct ledger map keys cannot be
 represented uniquely as JSON object keys, the JSON representation exceeds the
 metadata JSON nesting bound, or JSON encoding fails,
 the label remains indexed and `json_value` is NULL; this does not reject an
-otherwise valid transaction. The label-transaction JSON endpoint emits
-`json_metadata: null`, while CBOR endpoints continue to serve the raw value.
+otherwise valid transaction.
+
+The Blockfrost metadata endpoints do not read `json_value`. They render each
+label from its CBOR in db-sync's no-schema form: byte strings and byte-string
+keys as `0x` and their hex, integers as JSON numbers of any size, and a list
+or map used as a key as its JSON text. A value they cannot render (keys that
+collide once rendered, or a container nested past the bound) is served as
+`json_metadata: null`. The CBOR endpoints serve each label as the
+single-entry map from the label to its value, as db-sync stores it.
 
 ### `GetAccount`
 
@@ -9975,11 +9998,14 @@ returns. Folding marks a row folded in the write that adds it to
 `account.reward`, so each credit is counted once. `GetRewardBalanceByPools` runs
 one wide-sum query over `account.reward` and one over the joined pending rows,
 and adds the two in Go, since the columns may differ in type across engines.
-`/pools/extended` `live_stake` is `GetStakeByPools` plus
-`GetRewardBalanceByPools`. `GetPoolLiveStakes` returns the same sum and the
-delegator count for each requested pool from its `pool_live_stake` row (zero
-for a pool with no row), and pool detail `live_stake`, `live_delegators` and
-`live_size` read it. The network live stake that `/network` and pool
+`GetPoolLiveStakes` returns the same sum as `GetStakeByPools` plus
+`GetRewardBalanceByPools`, and the delegator count, for each requested pool
+from its `pool_live_stake` row (zero for a pool with no row). Pool detail
+`live_stake`, `live_delegators` and `live_size` and `/pools/extended`
+`live_stake` read it. Blockfrost does not serve `GetRewardBalanceByPools`: on
+SQLite its pending-credit join is driven from `reward_account_output` by
+epoch, every pending credit of the credited rounds, and takes tens of seconds
+on a synced network for a page of five pools. The network live stake that `/network` and pool
 `live_size` use is `GetActivePoolStakeTotal` plus
 `GetActivePoolRewardBalanceTotal`. The Blockfrost
 adapter keeps that network total in memory under the IndexerDB tip (slot and

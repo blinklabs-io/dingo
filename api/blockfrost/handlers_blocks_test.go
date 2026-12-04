@@ -254,7 +254,7 @@ func TestHandleBlockRoutesDoNotShadowEachOther(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.Contains(t, w.Body.String(), "Missing, out of range or malformed slot_number.")
 	w = serve(t, node, "/api/v0/blocks/abc/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 	w = serve(t, node, "/api/v0/blocks/latest/txs")
 	require.Equal(t, http.StatusOK, w.Code)
 }

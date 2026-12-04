@@ -25,17 +25,22 @@ const (
 	datumHashHexLen  = 64
 )
 
-// decodeHashOrWriteError decodes a path value that must be a hex hash of the
-// given length, answering 400 with message otherwise.
+// decodeHashOrWriteError decodes a script or datum hash path value. Blockfrost
+// does not validate these: a value that is not a hash names nothing, so it is
+// not found rather than malformed.
 func decodeHashOrWriteError(
 	w http.ResponseWriter,
 	value string,
 	hexLen int,
-	message string,
 ) ([]byte, bool) {
 	hash, err := hex.DecodeString(value)
 	if err != nil || len(value) != hexLen {
-		writeError(w, http.StatusBadRequest, "Bad Request", message)
+		writeError(
+			w,
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
+		)
 		return nil, false
 	}
 	return hash, true
@@ -110,7 +115,7 @@ func (b *Blockfrost) handleDatum(
 	asCBOR bool,
 ) {
 	hash, ok := decodeHashOrWriteError(
-		w, datumHash, datumHashHexLen, "Invalid datum hash.",
+		w, datumHash, datumHashHexLen,
 	)
 	if !ok {
 		return
@@ -160,7 +165,7 @@ func (b *Blockfrost) handleScript(
 	r *http.Request,
 ) {
 	hash, ok := decodeHashOrWriteError(
-		w, r.PathValue("script_hash"), scriptHashHexLen, "Invalid script hash.",
+		w, r.PathValue("script_hash"), scriptHashHexLen,
 	)
 	if !ok {
 		return
@@ -183,7 +188,7 @@ func (b *Blockfrost) handleScriptJSON(
 	r *http.Request,
 ) {
 	hash, ok := decodeHashOrWriteError(
-		w, r.PathValue("script_hash"), scriptHashHexLen, "Invalid script hash.",
+		w, r.PathValue("script_hash"), scriptHashHexLen,
 	)
 	if !ok {
 		return
@@ -202,7 +207,7 @@ func (b *Blockfrost) handleScriptCBOR(
 	r *http.Request,
 ) {
 	hash, ok := decodeHashOrWriteError(
-		w, r.PathValue("script_hash"), scriptHashHexLen, "Invalid script hash.",
+		w, r.PathValue("script_hash"), scriptHashHexLen,
 	)
 	if !ok {
 		return
@@ -220,13 +225,15 @@ func (b *Blockfrost) handleScriptRedeemers(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	hash, ok := decodeHashOrWriteError(
-		w, r.PathValue("script_hash"), scriptHashHexLen, "Invalid script hash.",
-	)
+	// Blockfrost's schema rejects bad pagination before the handler looks
+	// the script up.
+	params, ok := parsePaginationOrWriteError(w, r)
 	if !ok {
 		return
 	}
-	params, ok := parsePaginationOrWriteError(w, r)
+	hash, ok := decodeHashOrWriteError(
+		w, r.PathValue("script_hash"), scriptHashHexLen,
+	)
 	if !ok {
 		return
 	}
@@ -248,13 +255,15 @@ func (b *Blockfrost) handleScriptUTXOs(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	hash, ok := decodeHashOrWriteError(
-		w, r.PathValue("script_hash"), scriptHashHexLen, "Invalid script hash.",
-	)
+	// Blockfrost's schema rejects bad pagination before the handler looks
+	// the script up.
+	params, ok := parsePaginationOrWriteError(w, r)
 	if !ok {
 		return
 	}
-	params, ok := parsePaginationOrWriteError(w, r)
+	hash, ok := decodeHashOrWriteError(
+		w, r.PathValue("script_hash"), scriptHashHexLen,
+	)
 	if !ok {
 		return
 	}

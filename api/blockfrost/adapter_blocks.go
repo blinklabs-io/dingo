@@ -207,9 +207,20 @@ func (a *NodeAdapter) neighborBlocks(
 }
 
 func (a *NodeAdapter) blockInfos(ctx context.Context, blocks []models.Block) ([]BlockInfo, error) {
+	// A page's genesis delegates are resolved once for all its blocks.
+	var slots []uint64
+	for _, block := range blocks {
+		if genesisDelegateEra(block.Type) {
+			slots = append(slots, block.Slot)
+		}
+	}
+	delegates, err := a.genesisDelegates(slots)
+	if err != nil {
+		return nil, err
+	}
 	ret := make([]BlockInfo, 0, len(blocks))
 	for _, block := range blocks {
-		info, err := a.blockInfoFromBlock(ctx, block)
+		info, err := a.blockInfoWithDelegates(ctx, block, delegates)
 		if err != nil {
 			return nil, err
 		}

@@ -1519,10 +1519,9 @@ func TestConnect_ReadUtxos_MultipleKeys(t *testing.T) {
 	}
 }
 
-// TestConnect_ReadUtxos_MissingKey proves a request that includes a ref
-// with no matching live UTxO still errors the whole call, preserving the
-// pre-existing ReadUtxos error-on-miss contract (unlike the ledger-level
-// GetUTxOByTxIn query, which silently omits misses for batch lookups).
+// TestConnect_ReadUtxos_MissingKey covers a ref with no live UTxO: it is left
+// out of the response and the outputs that exist are still returned, as
+// cardano-node and Dolos do.
 func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 	t.Parallel()
 
@@ -1549,13 +1548,34 @@ func TestConnect_ReadUtxos_MissingKey(t *testing.T) {
 		Hash:  bytes.Repeat([]byte{0}, 32),
 		Index: 9999,
 	}
-	_, err = cli.ReadUtxos(
+	read, err := cli.ReadUtxos(
 		ctx,
 		connect.NewRequest(&query.ReadUtxosRequest{
-			Keys: []*query.TxoRef{ref, bogusRef},
+			Keys: []*query.TxoRef{bogusRef, ref},
 		}),
 	)
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Len(t, read.Msg.GetItems(), 1)
+	require.Equal(t, ref.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
+	require.Equal(t, ref.GetIndex(), read.Msg.GetItems()[0].GetTxoRef().GetIndex())
+
+	read, err = cli.ReadUtxos(
+		ctx,
+		connect.NewRequest(&query.ReadUtxosRequest{
+			Keys: []*query.TxoRef{bogusRef},
+		}),
+	)
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems())
+	tip := h.LS.Tip()
+	require.Equal(t, tip.Point.Slot, read.Msg.GetLedgerTip().GetSlot())
+	require.Equal(t, tip.Point.Hash, read.Msg.GetLedgerTip().GetHash())
+	require.Equal(t, tip.BlockNumber, read.Msg.GetLedgerTip().GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, tip.Point.Slot),
+		read.Msg.GetLedgerTip().GetTimestamp(),
+	)
 }
 
 func TestConnect_ReadTx(t *testing.T) {
