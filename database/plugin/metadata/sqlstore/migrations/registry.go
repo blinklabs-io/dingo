@@ -2385,6 +2385,7 @@ func translateSchemaSQLInSchema(
 				"idx_applied_transaction_block_hash":  "applied_transaction",
 				"idx_utxo_address_address":            "utxo_address",
 				"idx_asset_holding_asset_id":          "asset_holding",
+				"idx_addr_tx_payment":                 "address_transaction",
 			} {
 				value = strings.ReplaceAll(
 					value,
