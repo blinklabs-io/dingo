@@ -211,12 +211,24 @@ func AdoptImmutableChunks(
 			if err != nil {
 				return nil, err
 			}
-			files[num] = names
 			if err := moveChunkFilesIn(
 				cfg.SourceDir, destDir, names, move,
 			); err != nil {
 				return nil, err
 			}
+			if num == lastChunk && slices.Contains(
+				names, immutable.ArchiveName(num),
+			) {
+				// The highest chunk stays plain: the store appends to it,
+				// and archiving it is deferred until a later chunk exists.
+				if err := immutable.UnpackChunk(destDir, num); err != nil {
+					return nil, fmt.Errorf(
+						"unpacking highest chunk %d: %w", num, err,
+					)
+				}
+				names = plainChunkNames(num)
+			}
+			files[num] = names
 		}
 		// Every file must be durable, under its new name, before a tip that
 		// covers it is recorded. One directory sync covers the group's
@@ -688,11 +700,15 @@ func adoptionChunkNames(
 			}
 		}
 	}
+	return plainChunkNames(num), nil
+}
+
+func plainChunkNames(num uint64) []string {
 	names := make([]string, 0, len(chunkFileExts))
 	for _, ext := range chunkFileExts {
 		names = append(names, chunkFileName(num, ext))
 	}
-	return names, nil
+	return names
 }
 
 // moveChunkFilesIn moves a chunk's certified files into destDir without

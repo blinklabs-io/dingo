@@ -76,6 +76,12 @@ plugins:
   storage:
     blob:
       provider: badger
+      config:
+        valueLogFileSize: 16777216
+        memTableSize: 4194304
+        valueThreshold: 1024
+        blockCacheSize: 1048576
+        indexCacheSize: 1048576
     immutable:
       config:
         compression: invalid

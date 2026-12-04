@@ -1826,7 +1826,9 @@ func fetchRetainedImmutableArchive(
 func reuseRetainedImmutableArchive(
 	ctx context.Context,
 	cfg BootstrapConfig,
+	logger *slog.Logger,
 	root *os.Root,
+	extractDir string,
 	num uint64,
 	digests map[string]string,
 	archiveErr *ImmutableArchiveError,
@@ -1839,15 +1841,21 @@ func reuseRetainedImmutableArchive(
 	if err != nil {
 		return 0, false, err
 	}
+	defer file.Close()
 	size, err := verifyRetainedImmutableArchive(ctx, cfg, file, num, digests)
-	if closeErr := file.Close(); closeErr != nil {
-		return 0, false, errors.Join(err, closeErr)
-	}
 	if err == nil {
 		return size, true, nil
 	}
 	if ctx.Err() != nil {
 		return 0, false, err
+	}
+	if errors.Is(err, errImmutableArchiveNeedsExtraction) ||
+		errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		// A valid archive the local reader cannot serve is extracted, as a
+		// download of it would be, instead of fetched again.
+		return extractRetainedImmutableArchive(
+			ctx, cfg, logger, file, root, extractDir, num, digests, archiveErr,
+		)
 	}
 	archiveErr.Attempts = append(archiveErr.Attempts, ImmutableArchiveAttempt{
 		Source: immutableSourceCache,
@@ -1857,6 +1865,46 @@ func reuseRetainedImmutableArchive(
 		return 0, false, errors.Join(err, removeErr)
 	}
 	return 0, false, nil
+}
+
+func extractRetainedImmutableArchive(
+	ctx context.Context,
+	cfg BootstrapConfig,
+	logger *slog.Logger,
+	file *os.File,
+	root *os.Root,
+	extractDir string,
+	num uint64,
+	digests map[string]string,
+	archiveErr *ImmutableArchiveError,
+) (int64, bool, error) {
+	name := immutable.ArchiveName(num)
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return 0, false, err
+	}
+	_, err := extractArchiveFile(ctx, file, name, extractDir, logger,
+		WithMergeIntoDestination(),
+		withDecoderBudget(cfg.decoderBudget),
+		withArchiveLimits(withBootstrapExtractionBudget(
+			immutableArchiveLimits(num, digests), cfg.extractionBudget,
+		)),
+	)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, err
+		}
+		archiveErr.Attempts = append(archiveErr.Attempts,
+			ImmutableArchiveAttempt{Source: immutableSourceCache, Err: err})
+		removeImmutableTrio(root, num)
+		if removeErr := root.Remove(name); removeErr != nil {
+			return 0, false, errors.Join(err, removeErr)
+		}
+		return 0, false, nil
+	}
+	if err := root.Remove(name); err != nil {
+		return 0, false, err
+	}
+	return reuseCachedImmutableTrio(logger, root, num, digests, archiveErr)
 }
 
 func immutableArchivePath(archiveDir string, num uint64) string {

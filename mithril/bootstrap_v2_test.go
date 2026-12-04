@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"math/big"
@@ -43,6 +44,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledgerstate"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -2562,4 +2564,65 @@ func (f *v2Fixture) requestedImmutables() []uint64 {
 	f.immutableMu.Lock()
 	defer f.immutableMu.Unlock()
 	return slices.Clone(f.immutableRequests)
+}
+
+// A retained archive whose zstd window the local archive reader refuses is
+// extracted to plain files, as its download would have been, not removed.
+func TestReuseRetainedImmutableArchiveExtractsAnOversizeWindow(t *testing.T) {
+	t.Parallel()
+	files := map[string][]byte{
+		"immutable/00000.chunk":     []byte("chunk bytes"),
+		"immutable/00000.primary":   []byte("primary bytes"),
+		"immutable/00000.secondary": []byte("secondary bytes"),
+	}
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	digests := map[string]string{}
+	for _, ext := range immutableFileExtensions {
+		name := "immutable/00000." + ext
+		content := files[name]
+		require.NoError(t, tw.WriteHeader(&tar.Header{
+			Name: name, Mode: 0o640, Size: int64(len(content)),
+		}))
+		_, err := tw.Write(content)
+		require.NoError(t, err)
+		sum := sha256.Sum256(content)
+		digests["00000."+ext] = hex.EncodeToString(sum[:])
+	}
+	require.NoError(t, tw.Close())
+	zw, err := zstd.NewWriter(
+		nil,
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(1<<20),
+		zstd.WithSingleSegment(false),
+	)
+	require.NoError(t, err)
+	archive := zw.EncodeAll(tarBuf.Bytes(), nil)
+	// Claim a 256 MiB window in the frame header: the data only reaches back
+	// a little, so the archive still decodes, but its declared window is
+	// above what the local archive reader accepts.
+	require.Zero(t, archive[4]&0x20, "the frame must declare a window")
+	archive[5] = 18 << 3
+
+	extractDir := t.TempDir()
+	_, root, err := openImmutableRoot(extractDir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	name := immutable.ArchiveName(0)
+	require.NoError(t, root.WriteFile(name, archive, 0o640))
+
+	size, cached, err := reuseRetainedImmutableArchive(
+		t.Context(), BootstrapConfig{}, slog.New(slog.DiscardHandler),
+		root, extractDir, 0, digests, &ImmutableArchiveError{},
+	)
+	require.NoError(t, err)
+	require.True(t, cached, "the cached archive must be extracted and reused")
+	require.NotZero(t, size)
+	_, err = root.Lstat(name)
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	for _, ext := range immutableFileExtensions {
+		got, err := root.ReadFile("00000." + ext)
+		require.NoError(t, err)
+		require.Equal(t, files["immutable/00000."+ext], got)
+	}
 }

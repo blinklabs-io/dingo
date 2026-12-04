@@ -459,6 +459,8 @@ var providerConfigPlainKeys = []string{
 	"blockcachesize", "indexcachesize", "valuelogfilesize",
 	"memtablesize", "valuethreshold", "gc", "compression",
 	"compressionlevel", "gcinterval", "gcdiscardratio",
+	// database/plugin/immutable/chunkfile
+	"archivecachemb",
 	// mempool
 	"capacity", "evictionwatermark", "rejectionwatermark",
 	"revalidationdeltacap",

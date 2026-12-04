@@ -1356,3 +1356,43 @@ func TestAdoptImmutableChunksResumesWithRetainedArchive(t *testing.T) {
 		require.Equal(t, block.Cbor, got.Cbor)
 	}
 }
+
+func TestAdoptImmutableChunksUnpacksARetainedHighestArchive(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const chunks = 2
+	dir, digests := adoptSource(t, chunks)
+	for n := range uint64(chunks) {
+		var archive bytes.Buffer
+		require.NoError(t, immutable.WriteChunkArchive(&archive, dir, n))
+		removeChunkFiles(dir, n)
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, immutable.ArchiveName(n)),
+			archive.Bytes(), 0o640,
+		))
+	}
+	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
+		Config: &database.Config{
+			DataDir:     t.TempDir(),
+			Logger:      slog.New(slog.DiscardHandler),
+			StorageMode: datatypes.StorageModeCore,
+			Immutable:   adoptGeometry(t),
+		},
+		ImmutableConfig: map[string]any{"compression": "mithril"},
+	})
+	require.NoError(t, err)
+	_, err = adopt(t, ctx, db, dir, digests, nil)
+	require.NoError(t, err)
+
+	immDir := db.ImmutableDir()
+	require.FileExists(t, filepath.Join(immDir, immutable.ArchiveName(0)))
+	// The highest chunk is appended to, so it must not stay compressed.
+	require.NoFileExists(
+		t, filepath.Join(immDir, immutable.ArchiveName(chunks-1)),
+	)
+	for _, ext := range []string{".chunk", ".primary", ".secondary"} {
+		require.FileExists(
+			t, filepath.Join(immDir, immutable.ChunkName(chunks-1)+ext),
+		)
+	}
+}

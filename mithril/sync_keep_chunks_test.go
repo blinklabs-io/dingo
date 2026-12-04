@@ -259,13 +259,19 @@ func TestSyncRetainsCompressedImmutableArchives(t *testing.T) {
 	}
 	interrupted, cancel := context.WithCancel(ctx)
 	defer cancel()
+	cancelled := false
 	cfg.OnProgress = func(p SyncProgress) {
-		if p.Phase == PhaseLedgerImport && p.Active {
+		if !cancelled && p.Phase == PhaseLedgerImport && p.Active &&
+			p.Description == "utxo" && p.Count > 0 {
+			cancelled = true
 			cancel()
 		}
 	}
 	_, err = Sync(interrupted, cfg)
 	require.ErrorIs(t, err, context.Canceled)
+	require.True(
+		t, cancelled, "sync must import UTxOs before the interruption",
+	)
 	cfg.OnProgress = nil
 	result, err := Sync(ctx, cfg)
 	require.NoError(t, err)

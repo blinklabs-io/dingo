@@ -1033,8 +1033,8 @@ func (i *ImmutableDb) BlocksFromPoint(
 	return ret, nil
 }
 
-// RemoveChunksBefore deletes the .chunk, .primary and .secondary files of every
-// chunk numbered below num. Files already gone are not an error, so a retry
+// RemoveChunksBefore deletes the .chunk, .primary and .secondary files, or the
+// archive that replaces them, of every chunk numbered below num. Files already gone are not an error, so a retry
 // after an interrupted removal completes it. Callers must have made the
 // removed chunks' blocks durable elsewhere first.
 func (i *ImmutableDb) RemoveChunksBefore(num uint64) error {
@@ -1045,7 +1045,8 @@ func (i *ImmutableDb) RemoveChunksBefore(num uint64) error {
 	for _, entry := range entries {
 		name := entry.Name()
 		base, ext, ok := strings.Cut(name, ".")
-		if !ok || (ext != "chunk" && ext != "primary" && ext != "secondary") {
+		if !ok || (ext != "chunk" && ext != "primary" && ext != "secondary" &&
+			"."+ext != ArchiveExtension) {
 			continue
 		}
 		n, err := strconv.ParseUint(base, 10, 64)

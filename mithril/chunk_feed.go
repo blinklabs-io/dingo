@@ -643,7 +643,8 @@ func (f *ChunkFeed) download(num uint64) (int64, error) {
 		}
 		if retain {
 			bytes, cached, err := reuseRetainedImmutableArchive(
-				f.ctx, f.cfg, f.immRoot, num, f.digests, archiveErr,
+				f.ctx, f.cfg, f.cfg.Logger, f.immRoot, f.extractDir, num,
+				f.digests, archiveErr,
 			)
 			if err != nil || cached {
 				return bytes, err

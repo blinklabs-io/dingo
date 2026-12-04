@@ -212,8 +212,10 @@ func ReadChunkArchive(
 				ErrStoreCorrupt, hdr.Name, hdr.Size,
 			)
 		}
-		buf, err := io.ReadAll(tr)
-		if err != nil {
+		// Exactly the declared size: ReadAll's growth keeps spare capacity
+		// that the cache's byte accounting does not count.
+		buf := make([]byte, hdr.Size)
+		if _, err := io.ReadFull(tr, buf); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: %w", ErrStoreCorrupt, err)
 		}
 		*dst = buf
@@ -433,6 +435,12 @@ func ArchiveCompletedChunk(dir string, num uint64) error {
 		return err
 	}
 	return packChunk(dir, num, nil)
+}
+
+// UnpackChunk replaces chunk num's archive in dir with its plain files, so the
+// chunk can be appended to or truncated.
+func UnpackChunk(dir string, num uint64) error {
+	return unpackChunk(dir, num)
 }
 
 // unpackChunk replaces chunk num's archive in dir with its plain files, so the
