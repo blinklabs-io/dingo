@@ -52,15 +52,18 @@ func decimalPointer[T ~uint | ~uint64 | ~int64](v *T) *string {
 }
 
 // proposalParameters renders a protocol parameter update. Parameters the
-// update leaves unset are null. Parameters Blockfrost lists that Conway has
-// no counterpart for (decentralisation, extra entropy, minimum UTxO value,
-// coins per UTxO word) stay null.
+// update leaves unset are null, as are decentralisation and extra entropy,
+// which Conway has no counterpart for. min_utxo and coins_per_utxo_word
+// mirror coinsPerUTxOByte, the one UTxO cost a Conway update carries, as
+// db-sync records them, and the epoch is null because db-sync records none
+// for a governance proposal's parameters.
 func proposalParameters(
 	update *conway.ConwayProtocolParameterUpdate,
-	proposedEpoch uint64,
 ) (ProposalParametersResponse, error) {
+	coinsPerUtxoByte := decimalPointer(update.AdaPerUtxoByte)
 	ret := ProposalParametersResponse{
-		Epoch:                  &proposedEpoch,
+		MinUtxo:                coinsPerUtxoByte,
+		CoinsPerUtxoWord:       coinsPerUtxoByte,
 		MinFeeA:                uintPointer(update.MinFeeA),
 		MinFeeB:                uintPointer(update.MinFeeB),
 		MaxBlockSize:           uintPointer(update.MaxBlockBodySize),
@@ -77,7 +80,7 @@ func proposalParameters(
 		MaxValSize:             decimalPointer(update.MaxValueSize),
 		CollateralPercent:      uintPointer(update.CollateralPercentage),
 		MaxCollateralInputs:    uintPointer(update.MaxCollateralInputs),
-		CoinsPerUtxoSize:       decimalPointer(update.AdaPerUtxoByte),
+		CoinsPerUtxoSize:       coinsPerUtxoByte,
 		CommitteeMinSize:       decimalPointer(update.MinCommitteeSize),
 		CommitteeMaxTermLength: decimalPointer(update.CommitteeTermLimit),
 		GovActionLifetime: decimalPointer(

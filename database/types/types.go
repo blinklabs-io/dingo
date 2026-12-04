@@ -387,6 +387,22 @@ type MetadataBatchAccumulator interface {
 	Reset()
 }
 
+// PreparedTransactionRows is the row content a metadata store derived from
+// one transaction and its block's CBOR offsets, without reading stored state,
+// ahead of the write transaction that applies it.
+// EstimatedSizeBytes approximates the memory it holds.
+type PreparedTransactionRows interface {
+	EstimatedSizeBytes() int64
+}
+
+// PreparedRowsSetter is implemented by batch accumulators that take the rows
+// prepared for the next transaction they apply. The accumulator uses them
+// only for that transaction, and only where its own derivation would produce
+// the same rows; nil clears them.
+type PreparedRowsSetter interface {
+	SetPreparedRows(PreparedTransactionRows)
+}
+
 // BlockMetadata contains metadata for a block stored in blob.
 // IMPORTANT: Field order must remain [ID, Type, Height, PrevHash] because
 // cbor.StructAsArray encodes/decodes by position. Changing the order would

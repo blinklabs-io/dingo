@@ -149,12 +149,12 @@ func TestPoolsExtendedPaginatesBeforeEnrichment(t *testing.T) {
 	})
 }
 
-func (s *malformedHashStore) GetStakeByPools(
+func (s *malformedHashStore) GetPoolLiveStakes(
 	poolKeyHashes [][]byte,
 	txn types.Txn,
 ) (map[string]uint64, map[string]uint64, error) {
 	if !s.stakeProbe {
-		return s.MetadataStore.GetStakeByPools(poolKeyHashes, txn)
+		return s.MetadataStore.GetPoolLiveStakes(poolKeyHashes, txn)
 	}
 	s.stakePoolCount = len(poolKeyHashes)
 	return nil, nil, errors.New("stop after stake probe")
