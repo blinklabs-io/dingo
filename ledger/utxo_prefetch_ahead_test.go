@@ -21,7 +21,6 @@ import (
 	"math/big"
 	"sync"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -178,72 +177,71 @@ func TestUtxoPrefetchAheadStopJoinsAndReleasesReadTxn(t *testing.T) {
 	ldb := fx.dingoLS.ledgerDB()
 	previous := fx.dingoLS.ldb
 	defer func() { fx.dingoLS.ldb = previous }()
-	synctest.Test(t, func(t *testing.T) {
-		for range 10 {
-			func() {
-				finishing := make(chan struct{})
-				released := make(chan struct{})
-				resume := make(chan struct{})
-				unblock := sync.OnceFunc(func() { close(resume) })
-				fx.dingoLS.ldb = prefetchReadObserver{
-					LedgerDB: ldb,
-					observe: func(txn ledgerdb.Txn) {
-						t.Cleanup(txn.Release)
-						txn.OnFinish(func() {
-							close(finishing)
-							<-resume
-							close(released)
-						})
-					},
-				}
-				p := fx.dingoLS.startUtxoPrefetchAhead(
-					t.Context(), blocks, []bool{true, true, true},
-				)
-				defer stopWithin(t, p)
-				defer unblock()
-				// take(0) permits block 1 only. Receiving block 1's slot
-				// directly withholds permission for block 2, so the worker
-				// stays idle holding its read transaction.
-				require.Nil(t, p.take(0))
-				got := testutil.RequireReceive(t, p.slots[1], 10*time.Second, "block 1 was prefetched")
-				require.NotEmpty(t, got)
-				select {
-				case <-finishing:
-					t.Fatal("the read transaction finished while the worker was idle")
-				case <-p.done:
-					t.Fatal("the worker exited without permission for block 2")
-				default:
-				}
+	// Real read transactions use a database opened outside any synctest
+	// bubble, so this test runs on real time.
+	for range 10 {
+		func() {
+			finishing := make(chan struct{})
+			released := make(chan struct{})
+			resume := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			fx.dingoLS.ldb = prefetchReadObserver{
+				LedgerDB: ldb,
+				observe: func(txn ledgerdb.Txn) {
+					t.Cleanup(txn.Release)
+					txn.OnFinish(func() {
+						close(finishing)
+						<-resume
+						close(released)
+					})
+				},
+			}
+			p := fx.dingoLS.startUtxoPrefetchAhead(
+				t.Context(), blocks, []bool{true, true, true},
+			)
+			defer stopWithin(t, p)
+			defer unblock()
+			// take(0) permits block 1 only. Receiving block 1's slot
+			// directly withholds permission for block 2, so the worker
+			// stays idle holding its read transaction.
+			require.Nil(t, p.take(0))
+			got := testutil.RequireReceive(t, p.slots[1], 10*time.Second, "block 1 was prefetched")
+			require.NotEmpty(t, got)
+			select {
+			case <-finishing:
+				t.Fatal("the read transaction finished while the worker was idle")
+			case <-p.done:
+				t.Fatal("the worker exited without permission for block 2")
+			default:
+			}
 
-				stopped := make(chan struct{})
-				go func() {
-					p.stop()
-					close(stopped)
-				}()
-				testutil.RequireReceive(t, finishing, 10*time.Second, "the real read transaction is finishing")
-				synctest.Wait()
-				select {
-				case <-p.done:
-					t.Fatal("the worker exited before read transaction release completed")
-				case <-stopped:
-					t.Fatal("stop returned without joining the worker")
-				default:
-				}
-				unblock()
-				testutil.RequireReceive(t, stopped, 30*time.Second, "stop returned after releasing the read transaction")
-				select {
-				case <-released:
-				default:
-					t.Fatal("read transaction release was incomplete when stop returned")
-				}
-				select {
-				case <-p.done:
-				default:
-					t.Fatal("stop returned before the goroutine exited")
-				}
+			stopped := make(chan struct{})
+			go func() {
+				p.stop()
+				close(stopped)
 			}()
-		}
-	})
+			testutil.RequireReceive(t, finishing, 10*time.Second, "the real read transaction is finishing")
+			select {
+			case <-p.done:
+				t.Fatal("the worker exited before read transaction release completed")
+			case <-stopped:
+				t.Fatal("stop returned without joining the worker")
+			default:
+			}
+			unblock()
+			testutil.RequireReceive(t, stopped, 30*time.Second, "stop returned after releasing the read transaction")
+			select {
+			case <-released:
+			default:
+				t.Fatal("read transaction release was incomplete when stop returned")
+			}
+			select {
+			case <-p.done:
+			default:
+				t.Fatal("stop returned before the goroutine exited")
+			}
+		}()
+	}
 }
 
 func TestUtxoPrefetchAheadResolvesFirstBlockDuringTakeZero(t *testing.T) {
