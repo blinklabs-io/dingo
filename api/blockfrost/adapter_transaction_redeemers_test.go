@@ -39,8 +39,7 @@ func TestNodeAdapterTransactionRedeemersDatumHashIsRedeemerDataHash(
 	t *testing.T,
 ) {
 	t.Parallel()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 	policy := bytes.Repeat([]byte{0xc1}, lcommon.AddressHashSize)
 	mint := lcommon.NewMultiAsset[lcommon.MultiAssetTypeMint](
 		map[lcommon.Blake2b224]map[cbor.ByteString]lcommon.MultiAssetTypeMint{
@@ -94,8 +93,7 @@ func TestNodeAdapterTransactionRedeemersSpendDatumHashIsRedeemerDataHash(
 	t *testing.T,
 ) {
 	t.Parallel()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 	scriptAddr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeScriptNone,
 		lcommon.AddressNetworkTestnet,

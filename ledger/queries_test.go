@@ -1009,7 +1009,7 @@ func TestQueryHardForkEraHistory_TransitionImpossibleReturnsConfirmedEpochEnd(
 	))
 
 	cfg := newTestEraHistoryCfg(t)
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 	shape.Eras[len(shape.Eras)-1].Params.SafeZoneSlots = 0
 	ls := &LedgerState{

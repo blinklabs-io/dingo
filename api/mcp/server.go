@@ -184,7 +184,6 @@ func NewMCPServer(
 		deps.LedgerState,
 		deps.Network,
 		cfg.QueryTimeout,
-		tableEnumerationTimeout,
 		resourceLogger,
 	)
 	RegisterPrompts(server, db, deps.LedgerState, deps.Network)

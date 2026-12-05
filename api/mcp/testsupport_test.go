@@ -121,6 +121,20 @@ func newSchemaDB(t *testing.T) *sql.DB {
 	return db
 }
 
+func newTestMCPServer(
+	t *testing.T,
+	cfg ProviderConfig,
+	deps ProviderDependencies,
+) *mcp.Server {
+	t.Helper()
+	server, openedDB, err := NewMCPServer(t.Context(), cfg, deps)
+	require.NoError(t, err)
+	if openedDB != nil {
+		t.Cleanup(func() { require.NoError(t, openedDB.Close()) })
+	}
+	return server
+}
+
 func newToolSession(
 	t *testing.T,
 	db *sql.DB,
@@ -154,19 +168,14 @@ func newToolSessionWithLookup(
 	lookup utxoAddressLookup,
 ) *mcp.ClientSession {
 	t.Helper()
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1"},
-		nil,
-	)
-	RegisterCardanoTools(
-		server,
-		db,
-		nil,
-		nil,
-		"preview",
-		timeout,
-		lookup)
-	RegisterSQLiteTools(server, db, time.Second, maxRows)
+	cfg := DefaultProviderConfig()
+	cfg.QueryTimeout = timeout
+	cfg.MaxRows = maxRows
+	server := newTestMCPServer(t, cfg, ProviderDependencies{
+		SQLDB:         db,
+		Network:       "preview",
+		AddressLookup: lookup,
+	})
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(t.Context(), serverTransport, nil)
 	require.NoError(t, err)

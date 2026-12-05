@@ -90,7 +90,7 @@ func TestObserverAutomaticallyRecoversErrorEpochWithoutNewEvent(t *testing.T) {
 
 func TestSignificantCountsSurviveIndependentPhaseWrites(t *testing.T) {
 	t.Parallel()
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.Close()) })
 	write := func(s CheckEpochStatus) {
@@ -116,7 +116,7 @@ func TestSignificantCountsSurviveIndependentPhaseWrites(t *testing.T) {
 
 func TestErrorEpochsAreSelectedAfterReferenceBecomesUnchanged(t *testing.T) {
 	t.Parallel()
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cache.Close()) })
 	now := time.Now().UTC()
@@ -143,7 +143,7 @@ func TestReportedErrorRemainsRetryableAfterCacheReopen(t *testing.T) {
 			func(t *testing.T) {
 				t.Parallel()
 				path := filepath.Join(t.TempDir(), "cache.db")
-				cache, err := openTestCache(path, nil)
+				cache, err := OpenCache(path, nil)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, cache.Close()) })
 				now := time.Now().UTC()
@@ -181,7 +181,7 @@ func TestReportedErrorRemainsRetryableAfterCacheReopen(t *testing.T) {
 					errors.New("temporary source failure"),
 				)
 				require.NoError(t, cache.Close())
-				cache, err = openTestCache(path, nil)
+				cache, err = OpenCache(path, nil)
 				require.NoError(t, err)
 				fresh, err := cache.GetEpochsNeedingCheck("preview", false)
 				require.NoError(t, err)
@@ -217,7 +217,7 @@ func TestRecordObserverErrorPreservesOtherQueueFailure(t *testing.T) {
 			map[bool]string{false: "aggregate", true: "accounts"}[accounts],
 			func(t *testing.T) {
 				t.Parallel()
-				cache, err := openTestCache(
+				cache, err := OpenCache(
 					filepath.Join(t.TempDir(), "cache.db"),
 					nil,
 				)
@@ -284,7 +284,7 @@ func TestRecordObserverErrorPreservesOtherQueueFailure(t *testing.T) {
 func TestSignificantCountMigrationUsesStoredCategoryAndScope(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	categories := []string{CategoryPoolDeparted, CategoryPoolZeroStake, CategoryAcctZeroReward, CategoryAcctZeroRewardRow, CategoryAcctNewlyRegistered, CategoryAcctDeregistered, CategoryCostModelSynthetic, CategoryDBError, CategoryReferenceLag, CategoryValueMismatch, "unknown_category"}
 	mismatches := make([]CheckMismatch, 0, len(categories))
@@ -306,7 +306,7 @@ func TestSignificantCountMigrationUsesStoredCategoryAndScope(t *testing.T) {
 	}
 	require.NoError(t, db.Close())
 	for range 2 {
-		cache, err = openTestCache(path, nil)
+		cache, err = OpenCache(path, nil)
 		require.NoError(t, err)
 		statuses, err := cache.GetStatusSummary("preview")
 		require.NoError(t, err)

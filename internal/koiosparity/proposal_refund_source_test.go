@@ -219,7 +219,7 @@ func compareRefundEpoch(
 	koios []KoiosAccountRewards,
 ) []CheckMismatch {
 	t.Helper()
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	require.NoError(t, cache.CommitAccountRewardsForEpoch(
@@ -477,7 +477,7 @@ func TestCompareEpochAccountsLogsRefundCredentialSource(t *testing.T) {
 	db := newTestDatabaseSourceDB(t)
 	inner, err := NewDatabaseSource(db)
 	require.NoError(t, err)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	require.NoError(t, cache.CommitAccountRewardsForEpoch(
@@ -595,7 +595,7 @@ func TestCompareEpochAccountsRefundPendingIsIndependent(t *testing.T) {
 				"database source": source,
 				"dingo db":        dingo,
 			} {
-				cache, err := openTestCache(
+				cache, err := OpenCache(
 					filepath.Join(t.TempDir(), "cache.db"), nil,
 				)
 				require.NoError(t, err)

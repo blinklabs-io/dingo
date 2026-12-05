@@ -101,15 +101,10 @@ type ObserverConfig struct {
 	// exist.
 	Strict bool
 	// AccountsEnabled runs the per-account exact-parity fetch+check
-	// phase (FetchAccountRewardsForEpoch / CompareAccountEpoch) alongside
-	// the existing epoch-aggregate/pool phases, for every epoch this
-	// observer processes. Unlike the opt-in-only library default
-	// (see FetchConfig.AccountsEnabled/CheckConfig.AccountsEnabled), the
-	// in-process observer is the operationally-real, continuously-driven
-	// path the observer exists to make possible, so this defaults to true at
-	// the dingo.KoiosParityConfig/DefaultKoiosParityConfig level (not here --
-	// ObserverConfig itself has no zero-value magic, matching Strict's own
-	// pattern) -- set false explicitly to keep the observer pool-level-only,
+	// phase (fetchAccountRewardsForEpoch / CompareAccountEpoch) alongside
+	// the epoch-aggregate and pool phases for every epoch this observer
+	// processes. Dingo's default configuration enables account parity.
+	// Set this false to keep the observer pool-level-only,
 	// e.g. to bound Koios request volume on a resource-constrained deployment.
 	AccountsEnabled bool
 	// GraceHours is forwarded to CheckEpoch/CompareEpochAggregates: the
@@ -1546,11 +1541,8 @@ func (o *Observer) poolHistoryRefetchDue(epoch uint64) (bool, error) {
 // epoch only if it is not already cached.
 //
 // The pool universe (poolIDs/firstActiveEpochs) is resolved at most once
-// across this call's whole retry loop and reused via FetchEpochWithPools:
-// using the simpler FetchEpochWithClient here would re-run both full
-// /pool_list and /pool_updates scans on every one of cfg.FetchRetryAttempts
-// attempts, needlessly burning rate-limit/quota budget on a Koios backend
-// blip that has nothing to do with the pool universe at all. The resolution
+// across this call's retry loop to keep a pool-history failure from
+// causing another full /pool_list and /pool_updates scan. The resolution
 // itself still participates in the same retry/backoff loop as the per-epoch
 // fetch (rather than being resolved once, unconditionally, before the loop),
 // so a transient failure fetching the pool universe is retried exactly like
@@ -1719,7 +1711,6 @@ func (o *Observer) fetchAccountsIfNeeded(
 			o.cfg.GraceHours,
 			o.cfg.AccountChunkSize,
 			o.cfg.AccountChunkMaxBytes,
-			false,
 			o.cfg.Logger,
 		)
 		if err == nil {

@@ -550,58 +550,9 @@ func (r *BootstrapResult) CloseHandles() {
 	}
 }
 
-// VerifyCertificateChain walks the Mithril certificate chain from
-// the given hash back to the genesis certificate. This verifies
-// the chain is unbroken. It does not verify STM cryptographic signatures
-// (Phase 2).
-func VerifyCertificateChain(
-	ctx context.Context,
-	client *Client,
-	certificateHash string,
-) error {
-	_, err := VerifyCertificateChainWithMode(
-		ctx,
-		client,
-		certificateHash,
-		VerificationModeStructural,
-	)
-	return err
-}
-
-// VerifyCertificateChainWithMode verifies the Mithril certificate chain using
-// the requested verification mode.
-func VerifyCertificateChainWithMode(
-	ctx context.Context,
-	client *Client,
-	certificateHash string,
-	mode VerificationMode,
-) (*CertificateChainVerificationResult, error) {
-	return verifyCertificateChain(
-		ctx,
-		client,
-		certificateHash,
-		mode,
-		newCertificateChainBudget(),
-	)
-}
-
-func verifyCertificateChain(
-	ctx context.Context,
-	client *Client,
-	certificateHash string,
-	mode VerificationMode,
-	budget *certificateChainBudget,
-) (*CertificateChainVerificationResult, error) {
-	return verifyCertificateChainAnchored(
-		ctx, client, certificateHash, mode, budget, nil,
-	)
-}
-
-// verifyCertificateChainAnchored is verifyCertificateChain stopping at the
-// first certificate below the leaf that anchors already verified. The link
-// from the last fetched certificate to it is checked like any other, and the
-// result carries the anchor's verified chain down to genesis, so callers see
-// the same chain a full walk returns.
+// verifyCertificateChainAnchored walks from the leaf to genesis or to the
+// first verified anchor below the leaf. It checks the link to the anchor and
+// includes the anchor's verified chain through genesis in the result.
 func verifyCertificateChainAnchored(
 	ctx context.Context,
 	client *Client,

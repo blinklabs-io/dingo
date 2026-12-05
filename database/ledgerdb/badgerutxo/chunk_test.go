@@ -16,8 +16,6 @@ package badgerutxo_test
 
 import (
 	"encoding/binary"
-	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -89,15 +87,29 @@ func TestApplyBatchLargerThanOneTransactionApplies(t *testing.T) {
 	requireTip(t, s, start)
 }
 
-const chunkPoints, chunkPerPoint = 12, 10
+const (
+	chunkPoints   = 12
+	chunkPerPoint = 10
+	chunkMemtable = 128 << 10
+)
 
-// chunkedStore opens a store whose plan holds about four of the test's
-// points to a transaction, so a batch of chunkPoints points takes three.
+// storeWithMemtable uses native Badger limits small enough to exercise
+// chunking without a large fixture. Bootstrap initializes the ledger layout.
+func storeWithMemtable(
+	t *testing.T, dir string, memtable int64, options ...badgerutxo.Option,
+) *badgerutxo.Store {
+	t.Helper()
+	s, err := badgerutxo.OpenWithBadgerOptionsForTest(
+		chunkBadgerOptions(dir, memtable),
+		options...,
+	)
+	require.NoError(t, err)
+	return s
+}
+
 func chunkedStore(t *testing.T, dir string) *badgerutxo.Store {
 	t.Helper()
-	s := open(t, dir)
-	s.SetBudgetForTest(2*4*(chunkPerPoint*2+4), 1<<30)
-	return s
+	return storeWithMemtable(t, dir, chunkMemtable)
 }
 
 func chunkNonces(changes []badgerutxo.Change) []badgerutxo.Nonce {
@@ -119,26 +131,13 @@ func TestChunkedBatchCommitsTheRowsAndTipLast(t *testing.T) {
 	bootstrap(t, s, start)
 	changes := bigChanges(chunkPoints, chunkPerPoint)
 	tip := changes[len(changes)-1].Point
-	var chunks []uint64
-	s.SetAfterChunkForTest(func(done int) error {
-		// Between chunks the tip, the nonces and the failure mark are
-		// what a crash here would leave.
-		m, err := s.MidBatchStateForTest()
-		require.NoError(t, err)
-		require.True(t, m.HasTip)
-		require.Equal(t, start.Slot, m.Tip.Slot)
-		require.Zero(t, m.Nonces)
-		require.True(t, m.Failed)
-		require.Equal(t, changes[0].Point.Slot, m.FailedAt)
-		chunks = append(chunks, uint64(done))
-		return nil
-	})
+	before := s.DurableVersionForTest()
 	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
 		Changes: changes,
 		Nonces:  chunkNonces(changes),
 	})
 	require.NoError(t, err)
-	require.Greater(t, len(chunks), 1, "the batch should span transactions")
+	requireBatchCommittedLast(t, s, before, changes[0].Point.Slot, chunkPoints)
 	requireTip(t, s, tip)
 	requireCount(t, s, chunkPoints*chunkPerPoint)
 	ns, err := s.NoncesInSlotRange(0, tip.Slot+1)
@@ -168,21 +167,21 @@ func TestChunkedBatchStoppedBetweenChunksRewindsFromItsMark(t *testing.T) {
 	bootstrap(t, s, start)
 	changes := bigChanges(chunkPoints, chunkPerPoint)
 	tip := changes[len(changes)-1].Point
-	stop := errors.New("stopped between chunks")
-	s.SetAfterChunkForTest(func(int) error { return stop })
-	_, err := s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
+	require.NoError(t, s.Close())
+	crashChunkBatch(t, dir, chunkMemtable, 1, &tip, badgerutxo.LedgerBatch{
 		Changes: changes,
 		Nonces:  chunkNonces(changes),
 	})
-	require.ErrorIs(t, err, stop)
-	// A crash leaves what the stop does: reopen to prove it is durable.
-	require.NoError(t, s.Close())
 	s = open(t, dir)
 	defer s.Close()
 	requireTip(t, s, start)
 	n, err := s.Count()
 	require.NoError(t, err)
-	require.NotZero(t, n, "the first chunk's outputs are in the store")
+	require.Positive(t, n, "the first chunk's outputs are in the store")
+	require.Less(t, n, uint64(chunkPoints*chunkPerPoint))
+	nonces, err := s.NoncesInSlotRange(0, tip.Slot+1)
+	require.NoError(t, err)
+	require.Empty(t, nonces, "the final transaction writes the nonces")
 	slot, failed, err := s.Failed()
 	require.NoError(t, err)
 	require.True(t, failed)
@@ -223,55 +222,117 @@ func TestChunkedBatchKeepsAnEarlierFailureMark(t *testing.T) {
 
 func TestChunkedBatchIsHiddenFromReadersUntilItEnds(t *testing.T) {
 	t.Parallel()
-	s := chunkedStore(t, t.TempDir())
+	betweenChunks, resume := make(chan struct{}), make(chan struct{})
+	var s *badgerutxo.Store
+	var before uint64
+	paused := false
+	s = storeWithMemtable(t, t.TempDir(), chunkMemtable, badgerutxo.WithAggregator(
+		func([]byte) ([]byte, uint64, bool) {
+			// The first chunk has committed, and the next one is
+			// building its Badger transaction but has not tried to commit.
+			if !paused && s.DurableVersionForTest() > before {
+				paused = true
+				close(betweenChunks)
+				<-resume
+			}
+			return nil, 0, false
+		},
+	))
 	defer s.Close()
 	bootstrap(t, s, point(0, 0))
+	before = s.DurableVersionForTest()
 	changes := bigChanges(chunkPoints, chunkPerPoint)
 	tip := changes[len(changes)-1].Point
-	counts := make(chan uint64, 1)
-	var once sync.Once
-	s.SetAfterChunkForTest(func(int) error {
-		once.Do(func() {
-			go func() {
-				n, err := s.Count()
-				if err != nil {
-					n = ^uint64(0)
-				}
-				counts <- n
-			}()
-			// A read that begins now waits for the batch: it must not
-			// finish while the batch is part written.
-			select {
-			case n := <-counts:
-				t.Errorf("a read finished mid-batch, seeing %d outputs", n)
-			case <-time.After(200 * time.Millisecond):
-			}
-		})
-		return nil
-	})
-	_, err := s.ApplyBatch(&tip, changes)
-	require.NoError(t, err)
+	applied := make(chan error, 1)
+	go func() {
+		_, err := s.ApplyBatch(&tip, changes)
+		applied <- err
+	}()
 	select {
-	case n := <-counts:
-		require.EqualValues(t, chunkPoints*chunkPerPoint, n)
+	case <-betweenChunks:
+	case err := <-applied:
+		t.Fatalf("the batch ended before a second transaction: %v", err)
+	case <-time.After(10 * time.Second):
+		close(resume)
+		<-applied
+		t.Fatal("the batch did not reach the next transaction")
+	}
+
+	type readResult struct {
+		count uint64
+		err   error
+	}
+	started := make(chan struct{})
+	read := make(chan readResult, 1)
+	go func() {
+		close(started)
+		count, err := s.Count()
+		read <- readResult{count, err}
+	}()
+	<-started
+	select {
+	case result := <-read:
+		close(resume)
+		require.NoError(t, <-applied)
+		t.Fatalf("a mid-batch read finished with %d outputs: %v", result.count, result.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(resume)
+	require.NoError(t, <-applied)
+	select {
+	case result := <-read:
+		require.NoError(t, result.err)
+		require.EqualValues(t, chunkPoints*chunkPerPoint, result.count)
 	case <-time.After(10 * time.Second):
 		t.Fatal("the read did not complete once the batch ended")
 	}
 }
 
+// largeOutputs makes each point's undo fit on its own, but the undo journal
+// for all the points exceeds a Badger transaction's real byte limit. The
+// planner reserves a fixed estimate for a removed output's previous value.
+func largeOutputs(changes []badgerutxo.Change) []badgerutxo.Change {
+	const bodySize = 16 << 10
+	removals := make([]badgerutxo.Change, len(changes))
+	for i, c := range changes {
+		slot := changes[len(changes)-1].Point.Slot + c.Point.Slot
+		removals[i].Point = point(slot, c.Point.Hash[0])
+		for j, output := range c.Added {
+			body := make([]byte, bodySize)
+			copy(body, output.Cbor)
+			changes[i].Added[j].Cbor = body
+			removals[i].Removed = append(removals[i].Removed, output.Ref)
+		}
+	}
+	return removals
+}
+
 func TestApplyBatchHalvesAPlanThatBadgerRefuses(t *testing.T) {
 	t.Parallel()
-	s := open(t, t.TempDir())
-	defer s.Close()
+	s, err := badgerutxo.Open(t.TempDir(), badgerutxo.WithMemTableSize(8<<20))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	bootstrap(t, s, point(0, 0))
-	// The plan believes everything fits one transaction; the commit says
-	// otherwise, and the batch has to land anyway.
-	s.SetBudgetForTest(1<<22, 1<<32)
-	const points, perPoint = 400, 300
+	const points, perPoint = 6, 30
 	changes := bigChanges(points, perPoint)
-	tip := changes[len(changes)-1].Point
-	_, err := s.ApplyBatch(&tip, changes)
+	removals := largeOutputs(changes)
+	seedTip := changes[len(changes)-1].Point
+	_, err = s.ApplyBatch(&seedTip, changes)
+	require.NoError(t, err)
+	requireCount(t, s, points*perPoint)
+
+	tip := removals[len(removals)-1].Point
+	_, err = s.ApplyBatch(&tip, removals)
 	require.NoError(t, err)
 	requireTip(t, s, tip)
+	requireCount(t, s, 0)
+
+	_, err = s.Rollback(seedTip)
+	require.NoError(t, err)
+	requireTip(t, s, seedTip)
 	requireCount(t, s, points*perPoint)
+	restored, present, err := s.Get(changes[0].Added[0].Ref)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, changes[0].Added[0].Cbor, restored)
 }

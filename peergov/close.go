@@ -53,9 +53,6 @@ type deferredClose struct {
 // the connection manager no longer holds it. Called with p.mu held; it does
 // not close anything.
 func (p *PeerGovernor) connCloserLocked(id ouroboros.ConnectionId) io.Closer {
-	if p.connCloser != nil {
-		return p.connCloser(id)
-	}
 	if p.config.ConnManager == nil {
 		return nil
 	}

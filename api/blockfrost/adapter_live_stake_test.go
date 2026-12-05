@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -56,13 +55,7 @@ func newLiveStakeFixture(t *testing.T) liveStakeFixture {
 	require.NoError(t, err)
 	adapter, raw, db := newDBBackedAdapter(t, nodeConfig)
 	seedEpochs(t, adapter, raw, 0, 1)
-	setChainTip(t, adapter, ochainsync.Tip{
-		Point:       ocommon.NewPoint(500, fill32(0x90)),
-		BlockNumber: 5,
-	})
-	adapter.ledgerState.SetCurrentPParamsForTesting(
-		&conway.ConwayProtocolParameters{NOpt: 500},
-	)
+	startConwayLedgerAtTip(t, adapter, 500, 5)
 	_, err = raw.Exec(
 		"INSERT INTO reward_credit_round (snapshot_epoch, boundary_slot) VALUES (5, 100)",
 	)
@@ -204,10 +197,7 @@ func TestNodeAdapterNetworkLiveStakeFollowsTip(t *testing.T) {
 	t.Parallel()
 	fx := newLiveStakeFixture(t)
 	key := fx.stakingKeys[1]
-	tipA := ochainsync.Tip{
-		Point:       ocommon.NewPoint(500, fill32(0x90)),
-		BlockNumber: 5,
-	}
+	tipA := fx.adapter.ledgerState.Tip()
 	atA := strconv.FormatUint(fx.want, 10)
 	require.Equal(t, atA, fx.networkLiveStake(t))
 

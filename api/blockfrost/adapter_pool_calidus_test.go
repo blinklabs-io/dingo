@@ -25,7 +25,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,9 +102,7 @@ func calidusKeyForRegistrations(
 ) *PoolCalidusKeyInfo {
 	t.Helper()
 	fx := newEpochFixture(t)
-	fx.adapter.ledgerState.SetCurrentPParamsForTesting(
-		&conway.ConwayProtocolParameters{NOpt: 500},
-	)
+	startConwayLedgerAtTip(t, fx.adapter, 172900, 5)
 	poolID := fx.addPool(t, mustDecodeHex(t, calidusTestPoolKeyHash), nil)
 	require.Equal(
 		t, "pool1k4rdvvuhy7h927psyew9syupwddy77t4j8lc74hpgzpvv7yklwg", poolID,

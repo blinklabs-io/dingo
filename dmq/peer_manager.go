@@ -164,7 +164,7 @@ func (m *peerManager) run(ctx context.Context) {
 // before the next one.
 func (m *peerManager) reconcile(ctx context.Context) time.Duration {
 	m.mu.Lock()
-	now := m.cfg.now()
+	now := time.Now()
 	m.prune(now)
 	picked, dueAt, ledgerWanted := m.plan(now)
 	for _, c := range picked {
@@ -347,7 +347,7 @@ func (m *peerManager) dial(ctx context.Context, c candidate) {
 	e := m.entryLocked(c.peer)
 	e.conn = peer
 	e.dialing = false
-	e.since = m.cfg.now()
+	e.since = time.Now()
 	m.inflight--
 	m.mu.Unlock()
 	m.logger.Info("dmq peer connected", "peer", c.peer.Address())
@@ -366,7 +366,7 @@ func (m *peerManager) dialFailed(ctx context.Context, p Peer, err error) {
 	e.dialing = false
 	m.inflight--
 	e.failures++
-	e.retryAt = m.cfg.now().Add(m.backoffLocked(e.failures))
+	e.retryAt = time.Now().Add(m.backoffLocked(e.failures))
 	m.mu.Unlock()
 	m.kick()
 }
@@ -381,7 +381,7 @@ func (m *peerManager) watch(ctx context.Context, p Peer, conn *PeerConn) {
 	}
 	m.mu.Lock()
 	e := m.entryLocked(p)
-	now := m.cfg.now()
+	now := time.Now()
 	e.conn = nil
 	if now.Sub(e.since) < stableAfter {
 		e.failures++
@@ -425,9 +425,9 @@ func (m *peerManager) refreshLedgerLocked(ctx context.Context, now time.Time) {
 		peers, err := m.cfg.LedgerPeers(ctx)
 		m.mu.Lock()
 		l.refreshing = false
-		done := m.cfg.now()
+		done := time.Now()
 		if err != nil {
-			l.nextTry = done.Add(m.cfg.ledgerRetry)
+			l.nextTry = done.Add(ledgerRetry)
 			m.mu.Unlock()
 			if ctx.Err() == nil {
 				m.logger.Debug("dmq ledger peer lookup failed", "error", err)

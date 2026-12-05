@@ -108,7 +108,7 @@ func TestCompleteForkObservationsSeparateValidationInstallationAndApplication(
 	require.NoError(t, err)
 	recorder := testutil.RecordSpans(t)
 	testutil.ConfigureBlockTracing(t, tracing.Config{Complete: true})
-	tracing.SetNearTip(false)
+	tracing.SetNearTipFor(context.Background(), false)
 	runLedgerPipeline(t, fixture)
 	deliverForkCandidate(t, fixture, blocks)
 	requireLedgerTipAt(t, fixture, blocks[len(blocks)-1])
@@ -276,10 +276,16 @@ func TestFailedBlockApplySpanMarksOutcome(t *testing.T) {
 func TestCommitSpanPerSampledBlockInBatch(t *testing.T) {
 	blocks := fixtureLedgerBlocks(t)
 	spans := testutil.RecordSpans(t)
-	testutil.ConfigureBlockTracing(t, tracing.Config{SampleRatio: 0.5})
+	const ratio = 0.5
+	testutil.ConfigureBlockTracing(t, tracing.Config{SampleRatio: ratio})
+	sampler := sdktrace.TraceIDRatioBased(ratio)
 	want := 0
 	for _, b := range blocks {
-		if tracing.BlockSampled(b.Hash().Bytes(), nil) {
+		result := sampler.ShouldSample(sdktrace.SamplingParameters{
+			ParentContext: context.Background(),
+			TraceID:       tracing.BlockTraceID(b.Hash().Bytes()),
+		})
+		if result.Decision == sdktrace.RecordAndSample {
 			want++
 		}
 	}

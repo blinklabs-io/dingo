@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// discoverLedgerPeers discovers peers from on-chain stake pool relay registrations.
+// discoverLedgerPeersContext discovers peers from on-chain pool registrations.
 // This method is called during reconciliation if ledger peers are enabled.
 //
 // Selection is bounded: normal discovery adds only enough peers to reach
@@ -29,12 +29,6 @@ import (
 // of connected upstreams. Relays are drawn without replacement weighted by
 // their pool's delegated stake, so high-stake pools are favored while
 // zero-stake relays stay discoverable.
-//
-//nolint:unused // Kept as a context-free test helper for existing discovery tests.
-func (p *PeerGovernor) discoverLedgerPeers() {
-	p.discoverLedgerPeersContext(context.Background())
-}
-
 func (p *PeerGovernor) discoverLedgerPeersContext(ctx context.Context) {
 	// Check if ledger peer provider is configured
 	if p.config.LedgerPeerProvider == nil {
@@ -318,7 +312,7 @@ func (p *PeerGovernor) countLedgerPeersLocked() int {
 }
 
 // flattenRelayCandidates converts a slice of PoolRelays into a flat list
-// of "host:port" address strings suitable for addLedgerPeer.
+// of "host:port" address strings suitable for addLedgerPeerContext.
 func flattenRelayCandidates(relays []PoolRelay) []string {
 	// Pre-size: most relays have 1-2 addresses.
 	candidates := make([]string, 0, len(relays)*2)
@@ -438,14 +432,6 @@ func (p *PeerGovernor) reconcileLedgerKnownAddrs(candidates []string) {
 			delete(p.ledgerKnownAddrs, peerKey)
 		}
 	}
-}
-
-// addLedgerPeer adds a peer from ledger discovery with deduplication.
-// Returns true if the peer was added, false if it already exists or is denied.
-//
-//nolint:unused // Kept as a context-free test helper for existing peer tests.
-func (p *PeerGovernor) addLedgerPeer(address string) bool {
-	return p.addLedgerPeerContext(context.Background(), address, 0, false, "")
 }
 
 // addLedgerPeerContext adds a ledger peer for a relay whose pool has the given

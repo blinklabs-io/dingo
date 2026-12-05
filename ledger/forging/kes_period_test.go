@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
@@ -39,20 +40,42 @@ func synthGenesis(
 }
 
 func TestCurrentKESPeriod_FractionalSlotLength(t *testing.T) {
-	// Devnet style: 50ms slots, 200 slots per period.
-	// At 50_000ms elapsed → 1000 slots → period 5.
+	// A devnet with 50 ms slots advances to period 5 at 50 seconds.
 	systemStart := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	g := &shelley.ShelleyGenesis{
-		SystemStart:       systemStart,
-		SlotsPerKESPeriod: 200,
-		SlotLength:        common.GenesisRat{Rat: big.NewRat(1, 20)},
+	genesis := synthGenesis(200, 62, 50*time.Millisecond, systemStart)
+	history := hardfork.Summary{
+		SystemStart: systemStart,
+		Eras: []hardfork.EraSummary{{
+			Params: hardfork.EraParams{
+				EpochSize:  2000,
+				SlotLength: 50 * time.Millisecond,
+			},
+		}},
 	}
-	got, err := WallClockKESPeriod(g, systemStart.Add(50*time.Second))
-	if err != nil {
-		t.Fatalf("WallClockKESPeriod: %v", err)
+	if err := history.Validate(); err != nil {
+		t.Fatal(err)
 	}
-	if got != 5 {
-		t.Errorf("got %d, want 5", got)
+	for _, tc := range []struct {
+		name string
+		time time.Duration
+		want uint64
+	}{
+		{"before boundary", 50*time.Second - time.Millisecond, 4},
+		{"at boundary", 50 * time.Second, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot, err := history.TimeToSlot(systemStart.Add(tc.time))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := CurrentKESPeriodFromGenesis(genesis, slot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("got period %d at slot %d, want %d", got, slot, tc.want)
+			}
+		})
 	}
 }
 
@@ -75,35 +98,6 @@ func TestCurrentKESPeriod_ZeroSlotsPerKES(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "slotsPerKESPeriod") {
 		t.Errorf("error should mention slotsPerKESPeriod, got: %v", err)
-	}
-}
-
-func TestCurrentKESPeriod_ZeroSlotLength(t *testing.T) {
-	systemStart := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	g := &shelley.ShelleyGenesis{
-		SystemStart:       systemStart,
-		SlotsPerKESPeriod: 100,
-		SlotLength:        common.GenesisRat{Rat: big.NewRat(0, 1)},
-	}
-	_, err := WallClockKESPeriod(g, systemStart.Add(time.Hour))
-	if err == nil {
-		t.Fatal("expected error for zero SlotLength")
-	}
-	if !strings.Contains(err.Error(), "slotLength") {
-		t.Errorf("error should mention slotLength, got: %v", err)
-	}
-}
-
-func TestCurrentKESPeriod_NilSlotLengthRat(t *testing.T) {
-	systemStart := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	g := &shelley.ShelleyGenesis{
-		SystemStart:       systemStart,
-		SlotsPerKESPeriod: 100,
-		SlotLength:        common.GenesisRat{Rat: nil},
-	}
-	_, err := WallClockKESPeriod(g, systemStart.Add(time.Hour))
-	if err == nil {
-		t.Fatal("expected error for nil SlotLength.Rat")
 	}
 }
 

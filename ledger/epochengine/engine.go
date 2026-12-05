@@ -179,16 +179,6 @@ type Host interface {
 	// DeferStakeRewardPrecompute asks the host to retry a precompute of
 	// newEpoch once its tip reaches cutoffSlot.
 	DeferStakeRewardPrecompute(newEpoch, cutoffSlot, generation uint64)
-	// PrecomputeChunkPools returns the pools per precompute chunk, or zero for
-	// the default.
-	PrecomputeChunkPools() int
-	// RewardPrecomputeChunkDone is called after each non-final chunk and its
-	// cursor are staged, inside the chunk's transaction and before it commits.
-	// The final chunk does not call it, so completedPools never equals
-	// totalPools.
-	RewardPrecomputeChunkDone(completedPools, totalPools int)
-	// RewardPrecomputeBeforeSave is called before a precompute chunk is saved.
-	RewardPrecomputeBeforeSave()
 }
 
 // Engine runs epoch-boundary steps over a Host's LedgerDB.

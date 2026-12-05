@@ -333,31 +333,6 @@ Dingo is a modular, high-performance Cardano node written in Go.
 // query that lists tables for per-table schema resources.
 const tableEnumerationTimeout = 30 * time.Second
 
-// RegisterResources registers passive MCP resources for schema exploration and db-sync guidance.
-// Registration problems are logged through slog.Default.
-func RegisterResources(
-	server *mcp.Server,
-	db *sql.DB,
-	ls *ledger.LedgerState,
-	network string,
-	timeouts ...time.Duration,
-) {
-	var queryTimeout time.Duration
-	if len(timeouts) > 0 {
-		queryTimeout = timeouts[0]
-	}
-	registerResources(
-		context.Background(),
-		server,
-		db,
-		ls,
-		network,
-		queryTimeout,
-		tableEnumerationTimeout,
-		slog.Default(),
-	)
-}
-
 func registerResources(
 	ctx context.Context,
 	server *mcp.Server,
@@ -365,7 +340,6 @@ func registerResources(
 	ls *ledger.LedgerState,
 	network string,
 	queryTimeout time.Duration,
-	enumerationFloor time.Duration,
 	logger *slog.Logger,
 ) {
 	if queryTimeout <= 0 {
@@ -537,7 +511,7 @@ func registerResources(
 		// configured query timeout still applies.
 		ctx, cancel := context.WithTimeout(
 			ctx,
-			max(queryTimeout, enumerationFloor),
+			max(queryTimeout, tableEnumerationTimeout),
 		)
 		defer cancel()
 		rows, err := db.QueryContext(ctx,

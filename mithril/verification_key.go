@@ -101,11 +101,6 @@ func decodeMithrilJSONHexKey(raw []byte) ([]byte, error) {
 	return keyBytes, nil
 }
 
-// RawKeyBytesHex returns the raw key bytes as a hex-encoded string.
-func (v *VerificationKey) RawKeyBytesHex() string {
-	return hex.EncodeToString(v.RawKeyBytes)
-}
-
 func decodeHexString(data string) ([]byte, error) {
 	normalized := strings.TrimPrefix(strings.TrimSpace(data), "0x")
 	if len(normalized)%2 != 0 {

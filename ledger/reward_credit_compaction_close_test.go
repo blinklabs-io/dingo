@@ -16,14 +16,28 @@ package ledger
 
 import (
 	"context"
-	"runtime"
-	"sync"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+type observedRewardCreditStore struct {
+	ledgerdb.LedgerDB
+	beforeRead func() error
+}
+
+func (s observedRewardCreditStore) GetPendingRewardCreditRounds(txn ledgerdb.Txn) ([]models.RewardCreditRound, error) {
+	if err := s.beforeRead(); err != nil {
+		return nil, err
+	}
+	return s.LedgerDB.GetPendingRewardCreditRounds(txn)
+}
 
 // The reward credit compaction job reads the LedgerDB set from a goroutine of
 // its own, and the set's store panics on a read after it is closed. The
@@ -38,20 +52,25 @@ func TestClosingTheSetWaitsForARewardCreditCompactionInFlight(t *testing.T) {
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
 	abandon := make(chan struct{})
-	var enteredOnce, proceedOnce, abandonOnce sync.Once
-	ls.rewardCreditCompactionHook = func() {
-		enteredOnce.Do(func() { close(entered) })
-		select {
-		case <-proceed:
-		case <-abandon:
-			// The test failed with the set already closed: end the job
-			// without the read that would panic the whole test binary.
-			runtime.Goexit()
-		}
+	var reads atomic.Int32
+	ls.ldb = observedRewardCreditStore{
+		LedgerDB: ls.ledgerDB(),
+		beforeRead: func() error {
+			if reads.Add(1) != 1 {
+				return errors.New("compaction attempted a second read")
+			}
+			close(entered)
+			select {
+			case <-proceed:
+				return nil
+			case <-abandon:
+				return errors.New("compaction read abandoned")
+			}
+		},
 	}
 	// Registered after the fixture's cleanups, so a failing test ends the
 	// parked job before the ledger's Close waits for it.
-	t.Cleanup(func() { abandonOnce.Do(func() { close(abandon) }) })
+	t.Cleanup(func() { close(abandon) })
 
 	ls.queueRewardCreditCompaction(context.Background())
 	testutil.RequireReceive(t, entered, 5*time.Second,
@@ -62,7 +81,7 @@ func TestClosingTheSetWaitsForARewardCreditCompactionInFlight(t *testing.T) {
 	testutil.RequireNoReceive(t, closed, 200*time.Millisecond,
 		"the set closed under a compaction job that had yet to read it")
 
-	proceedOnce.Do(func() { close(proceed) })
+	close(proceed)
 	require.NoError(t, testutil.RequireReceive(t, closed, 10*time.Second,
 		"the set did not close once the compaction job had read it"))
 
@@ -76,4 +95,5 @@ func TestClosingTheSetWaitsForARewardCreditCompactionInFlight(t *testing.T) {
 	}()
 	testutil.RequireReceive(t, done, 10*time.Second,
 		"a compaction job queued after the set closed did not end")
+	require.Equal(t, int32(1), reads.Load(), "the closed set must never be read")
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -33,6 +34,26 @@ import (
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
+
+type observingAncestorStakeDB struct {
+	ledgerdb.LedgerDB
+	afterRead func(pool []byte)
+}
+
+func (db observingAncestorStakeDB) GetPoolStakeSnapshot(
+	epoch uint64,
+	snapshotType string,
+	pool []byte,
+	txn ledgerdb.Txn,
+) (*models.PoolStakeSnapshot, error) {
+	row, err := db.LedgerDB.GetPoolStakeSnapshot(epoch, snapshotType, pool, txn)
+	db.afterRead(pool)
+	return row, err
+}
+
+func observeAncestorStakeReads(ls *LedgerState, afterRead func([]byte)) {
+	ls.ldb = observingAncestorStakeDB{LedgerDB: ls.ledgerDB(), afterRead: afterRead}
+}
 
 type peerForkAncestorStateFixture struct {
 	ls     *LedgerState
@@ -140,7 +161,16 @@ func newPeerForkAncestorStateFixture(
 		}, anchorPoint.Hash, true
 	}
 	checks := map[uint64]int{}
-	ls.onPeerForkAncestorStateCheck = func(slot uint64) { checks[slot]++ }
+	producerSlots := make(map[string]uint64, len(blocks))
+	for _, block := range blocks {
+		pool := block.IssuerVkey().Hash()
+		producerSlots[string(pool[:])] = block.SlotNumber()
+	}
+	observeAncestorStakeReads(ls, func(pool []byte) {
+		if slot, ok := producerSlots[string(pool)]; ok {
+			checks[slot]++
+		}
+	})
 
 	conn := ouroboros.ConnectionId{}
 	anchorBlock := models.Block{Slot: anchorPoint.Slot, Hash: anchorPoint.Hash}
@@ -185,10 +215,11 @@ func TestPeerForkAncestorStateCheckedOncePerContext(t *testing.T) {
 	require.Equal(t, map[uint64]int{2_200: 1, 2_300: 1}, checks)
 
 	// A new consensus context invalidates every verdict.
-	next := *same
-	next.generation++
-	next.contextGeneration = next.generation
-	require.NoError(t, verify(&next, 3))
+	ls.currentEpoch.EpochId++
+	ls.publishSnapshotsLocked()
+	next := ls.loadConsensusSnapshot()
+	require.Greater(t, next.contextGeneration, same.contextGeneration)
+	require.NoError(t, verify(next, 3))
 	require.Equal(
 		t,
 		map[uint64]int{2_200: 2, 2_300: 2},

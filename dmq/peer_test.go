@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -370,28 +371,30 @@ func TestPeerNeverAnnouncesBackWhatThePeerAnnounced(t *testing.T) {
 
 func TestPeerIgnoresExpiredMessagesWhenAnnouncing(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	s, _ := newTestStack(t, StackConfig{Now: func() time.Time { return now }})
-	p := &PeerConn{
-		stack:     s,
-		logger:    s.logger,
-		cursorKey: "unit",
-		known:     newIDSet(8),
-	}
-	t.Cleanup(func() { s.pool.RemovePeer(p.cursorKey) })
-	// #nosec G115 -- test fixture timestamps
-	soon := uint32(now.Add(time.Minute).Unix())
-	_, err := s.pool.Add(newTestMessage(testBody("soon"), soon))
-	require.NoError(t, err)
-	_, err = s.pool.Add(newTestMessage(testBody("later"), soonExpiry()))
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		s, _ := newUnstartedTestStack(t, StackConfig{})
+		p := &PeerConn{
+			stack:     s,
+			logger:    s.logger,
+			cursorKey: "unit",
+			known:     newIDSet(8),
+		}
+		t.Cleanup(func() { s.pool.RemovePeer(p.cursorKey) })
+		// #nosec G115 -- test fixture timestamps
+		soon := uint32(now.Add(time.Minute).Unix())
+		_, err := s.pool.Add(newTestMessage(testBody("soon"), soon))
+		require.NoError(t, err)
+		_, err = s.pool.Add(newTestMessage(testBody("later"), soonExpiry()))
+		require.NoError(t, err)
 
-	now = now.Add(2 * time.Minute)
-	ids := p.nextMessageIDs(10)
-	require.Len(t, ids, 1)
-	got, ok := s.pool.Get(ids[0].MessageID)
-	require.True(t, ok)
-	require.Equal(t, testBody("later"), got.Payload.MessageBody)
+		time.Sleep(2 * time.Minute)
+		ids := p.nextMessageIDs(10)
+		require.Len(t, ids, 1)
+		got, ok := s.pool.Get(ids[0].MessageID)
+		require.True(t, ok)
+		require.Equal(t, testBody("later"), got.Payload.MessageBody)
+	})
 }
 
 // A message that fails validation is a protocol violation: the connection

@@ -220,22 +220,6 @@ func (h engineHost) DeferStakeRewardPrecompute(
 	h.ls.deferStakeRewardPrecompute(newEpoch, cutoffSlot, version)
 }
 
-func (h engineHost) PrecomputeChunkPools() int {
-	return h.ls.rewardPrecomputeChunkPoolsOverride
-}
-
-func (h engineHost) RewardPrecomputeChunkDone(completed, total int) {
-	if h.ls.rewardPrecomputeChunkHook != nil {
-		h.ls.rewardPrecomputeChunkHook(completed, total)
-	}
-}
-
-func (h engineHost) RewardPrecomputeBeforeSave() {
-	if h.ls.rewardPrecomputeBeforeSaveHook != nil {
-		h.ls.rewardPrecomputeBeforeSaveHook()
-	}
-}
-
 func (h engineHost) TipNonceState() (uint64, []byte) {
 	h.ls.RLock()
 	defer h.ls.RUnlock()

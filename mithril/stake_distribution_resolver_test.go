@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResolveStakeDistributionForCertificateMithril(t *testing.T) {
+func TestResolveMithrilStakeDistribution(t *testing.T) {
 	t.Parallel()
 
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -47,24 +47,19 @@ func TestResolveStakeDistributionForCertificateMithril(t *testing.T) {
 		}
 	})
 
-	result, err := ResolveStakeDistributionForCertificate(
+	result, err := resolveMithrilStakeDistribution(
 		context.Background(),
 		NewClient(server.URL, WithAllowInsecureHTTP()),
-		&CertificateChainVerificationResult{
-			SignedEntityKind: signedEntityTypeMithrilStakeDistribution,
-			LeafCertificate: &Certificate{
-				Hash:  "cert123",
-				Epoch: 270,
-			},
-		},
+		&Certificate{Hash: "cert123", Epoch: 270},
+		true,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, signedEntityTypeMithrilStakeDistribution, result.Kind)
-	require.NotNil(t, result.MithrilStakeDistribution)
+	require.Equal(t, "msd123", result.Hash)
+	require.Equal(t, "cert123", result.CertificateHash)
 }
 
-func TestResolveStakeDistributionForCertificateCardano(t *testing.T) {
+func TestResolveCardanoStakeDistribution(t *testing.T) {
 	t.Parallel()
 
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -88,21 +83,16 @@ func TestResolveStakeDistributionForCertificateCardano(t *testing.T) {
 		}
 	})
 
-	result, err := ResolveStakeDistributionForCertificate(
+	result, err := resolveCardanoStakeDistribution(
 		context.Background(),
 		NewClient(server.URL, WithAllowInsecureHTTP()),
-		&CertificateChainVerificationResult{
-			SignedEntityKind: signedEntityTypeCardanoStakeDistribution,
-			LeafCertificate: &Certificate{
-				Hash:  "cert123",
-				Epoch: 270,
-			},
-		},
+		&Certificate{Hash: "cert123", Epoch: 270},
+		true,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, signedEntityTypeCardanoStakeDistribution, result.Kind)
-	require.NotNil(t, result.CardanoStakeDistribution)
+	require.Equal(t, "csd123", result.Hash)
+	require.Equal(t, "cert123", result.CertificateHash)
 }
 
 // TestResolveStakeDistributionEpochMatchDoesNotOverrideCertHash verifies that
@@ -133,22 +123,24 @@ func TestResolveStakeDistributionEpochMatchDoesNotOverrideCertHash(
 					Epoch:           270,
 				},
 			})
+		case "/artifact/mithril-stake-distribution/msd-wrong":
+			_ = json.NewEncoder(w).Encode(MithrilStakeDistribution{
+				Hash: "msd-wrong", CertificateHash: "cert-OTHER", Epoch: 270,
+			})
+		case "/artifact/cardano-stake-distribution/csd-wrong":
+			_ = json.NewEncoder(w).Encode(CardanoStakeDistribution{
+				Hash: "csd-wrong", CertificateHash: "cert-OTHER", Epoch: 270,
+			})
 		default:
 			http.NotFound(w, r)
 		}
 	})
 
 	// Mithril variant: same epoch, different cert hash -> must fail.
-	_, err := ResolveStakeDistributionForCertificate(
-		context.Background(),
-		NewClient(server.URL, WithAllowInsecureHTTP()),
-		&CertificateChainVerificationResult{
-			SignedEntityKind: signedEntityTypeMithrilStakeDistribution,
-			LeafCertificate: &Certificate{
-				Hash:  "cert-EXPECTED",
-				Epoch: 270,
-			},
-		},
+	client := NewClient(server.URL, WithAllowInsecureHTTP())
+	certificate := &Certificate{Hash: "cert-EXPECTED", Epoch: 270}
+	_, err := resolveMithrilStakeDistribution(
+		t.Context(), client, certificate, true,
 	)
 	require.Error(t, err)
 	require.Contains(
@@ -158,16 +150,8 @@ func TestResolveStakeDistributionEpochMatchDoesNotOverrideCertHash(
 	)
 
 	// Cardano variant: same epoch, different cert hash -> must fail.
-	_, err = ResolveStakeDistributionForCertificate(
-		context.Background(),
-		NewClient(server.URL, WithAllowInsecureHTTP()),
-		&CertificateChainVerificationResult{
-			SignedEntityKind: signedEntityTypeCardanoStakeDistribution,
-			LeafCertificate: &Certificate{
-				Hash:  "cert-EXPECTED",
-				Epoch: 270,
-			},
-		},
+	_, err = resolveCardanoStakeDistribution(
+		t.Context(), client, certificate, true,
 	)
 	require.Error(t, err)
 	require.Contains(
@@ -215,7 +199,7 @@ func TestResolveStakeDistributionFallbackMithril(t *testing.T) {
 		},
 	}
 
-	result, err := ResolveStakeDistributionForCertificate(
+	result, err := BuildVerificationMaterial(
 		context.Background(),
 		NewClient(server.URL, WithAllowInsecureHTTP()),
 		&CertificateChainVerificationResult{
@@ -229,7 +213,7 @@ func TestResolveStakeDistributionFallbackMithril(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, signedEntityTypeMithrilStakeDistribution, result.Kind)
+	require.Same(t, supportCert, result.MithrilCertificate)
 	require.NotNil(t, result.MithrilStakeDistribution)
 	require.Equal(t, "msd-support", result.MithrilStakeDistribution.Hash)
 }
@@ -242,9 +226,13 @@ func TestResolveStakeDistributionFallbackCardano(t *testing.T) {
 	server := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/artifact/mithril-stake-distributions":
-			_ = json.NewEncoder(w).Encode(
-				[]MithrilStakeDistributionListItem{},
-			)
+			_ = json.NewEncoder(w).Encode([]MithrilStakeDistributionListItem{
+				{Hash: "msd-leaf", CertificateHash: "leaf-cert", Epoch: 270},
+			})
+		case "/artifact/mithril-stake-distribution/msd-leaf":
+			_ = json.NewEncoder(w).Encode(MithrilStakeDistribution{
+				Hash: "msd-leaf", CertificateHash: "leaf-cert", Epoch: 270,
+			})
 		case "/artifact/cardano-stake-distributions":
 			_ = json.NewEncoder(w).Encode([]CardanoStakeDistributionListItem{
 				{
@@ -274,7 +262,7 @@ func TestResolveStakeDistributionFallbackCardano(t *testing.T) {
 		},
 	}
 
-	result, err := ResolveStakeDistributionForCertificate(
+	result, err := BuildVerificationMaterial(
 		context.Background(),
 		NewClient(server.URL, WithAllowInsecureHTTP()),
 		&CertificateChainVerificationResult{
@@ -288,7 +276,7 @@ func TestResolveStakeDistributionFallbackCardano(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, signedEntityTypeCardanoStakeDistribution, result.Kind)
+	require.Same(t, supportCert, result.CardanoCertificate)
 	require.NotNil(t, result.CardanoStakeDistribution)
 	require.Equal(t, "csd-support", result.CardanoStakeDistribution.Hash)
 }

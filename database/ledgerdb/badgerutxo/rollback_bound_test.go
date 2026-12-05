@@ -17,13 +17,14 @@ package badgerutxo_test
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,14 +76,16 @@ func TestRollbackRestoresMoreJournaledRowsThanOneTransactionHolds(t *testing.T) 
 	require.Zero(t, countRows(t, s, []byte{'Z', 7}))
 }
 
-// rollbackBudget makes a transaction of about 50 undone rows.
-const rollbackBudget = 2 * 6 * 50
+// At 375 KiB per memtable Badger allows 600 entries. The rollback plan
+// uses half of those, at six entries per restored row.
+const (
+	rollbackMemtable           = 375 << 10
+	rollbackRowsPerTransaction = 50
+)
 
 func smallRollbackStore(t *testing.T, dir string) *badgerutxo.Store {
 	t.Helper()
-	s := open(t, dir)
-	s.SetBudgetForTest(rollbackBudget, 1<<30)
-	return s
+	return storeWithMemtable(t, dir, rollbackMemtable)
 }
 
 func seedRollback(t *testing.T, s *badgerutxo.Store) (mid, tip ocommon.Point) {
@@ -94,6 +97,7 @@ func seedRollback(t *testing.T, s *badgerutxo.Store) (mid, tip ocommon.Point) {
 	})
 	require.NoError(t, err)
 	_, err = s.ApplyLedgerBatch(&tip, badgerutxo.LedgerBatch{
+		Changes: []badgerutxo.Change{{Point: tip, Added: []badgerutxo.Output{out(0x14, 0)}}},
 		Rows: slices.Concat(
 			journaledRows(tip.Slot, 7, 300, 1),
 			bulkRows(tip.Slot, 8, 200, 1),
@@ -106,6 +110,7 @@ func seedRollback(t *testing.T, s *badgerutxo.Store) (mid, tip ocommon.Point) {
 func requireRolledBackToMid(t *testing.T, s *badgerutxo.Store, mid ocommon.Point) {
 	t.Helper()
 	requireTip(t, s, mid)
+	requireLive(t, s, false, ref(0x14, 0))
 	require.Equal(t, 120, countRows(t, s, []byte{'Z', 7}))
 	require.Zero(t, countRows(t, s, []byte{'Z', 8}))
 	for i := range 120 {
@@ -126,40 +131,88 @@ func requireRolledBackToMid(t *testing.T, s *badgerutxo.Store, mid ocommon.Point
 func TestRollbackStoppedBetweenChunksResumesFromTheMark(t *testing.T) {
 	t.Parallel()
 	for _, stopAt := range []int{0, 1, 3, 7, 8} {
-		dir := t.TempDir()
-		s := smallRollbackStore(t, dir)
-		mid, tip := seedRollback(t, s)
-		stop := errors.New("stopped between rollback transactions")
-		s.SetAfterRollbackStepForTest(func(done int) error {
-			if done == stopAt {
-				return stop
+		t.Run(fmt.Sprintf("after-%d-steps", stopAt), func(t *testing.T) {
+			dir := t.TempDir()
+			var interrupt func()
+			s := storeWithMemtable(t, dir, rollbackMemtable, badgerutxo.WithAggregator(
+				func([]byte) ([]byte, uint64, bool) {
+					if interrupt != nil {
+						fail := interrupt
+						interrupt = nil
+						fail()
+					}
+					return nil, 0, false
+				},
+			))
+			t.Cleanup(func() { _ = s.Close() })
+			mid, tip := seedRollback(t, s)
+			before, err := s.RollbackSeq()
+			require.NoError(t, err)
+			var restore func(*badgerutxo.Store) error
+			switch stopAt {
+			case 7:
+				// All rows have been restored. A competing write to the
+				// output now makes Badger abort the block undo's commit.
+				interrupt = func() { require.NoError(t, s.RewriteOutputForTest(out(0x14, 0))) }
+			case 8:
+				// The block undo is in progress. Break the next
+				// transaction's retained record read without touching
+				// any key the block undo has read.
+				interrupt = func() {
+					var err error
+					restore, err = s.EmptyJournalRecordForTest(mid)
+					require.NoError(t, err)
+				}
+			default:
+				// Leave the newest entry, a range tombstone, readable
+				// so its prefix is cleared before the first drain attempt.
+				restore, err = s.EmptyStateJournalValueForTest(
+					mid.Slot, max(1, stopAt*rollbackRowsPerTransaction),
+				)
+				require.NoError(t, err)
 			}
-			return nil
+			_, err = s.Rollback(mid)
+			switch stopAt {
+			case 7:
+				require.ErrorIs(t, err, badger.ErrConflict)
+			case 8:
+				require.ErrorContains(t, err, "truncated journal record")
+			default:
+				require.ErrorContains(t, err, "malformed state journal entry")
+			}
+			require.NoError(t, s.Close())
+
+			s = open(t, dir)
+			target, pending, err := s.PendingRollbackForTest()
+			require.NoError(t, err)
+			require.True(t, pending)
+			require.Equal(t, mid, target)
+			after, err := s.RollbackSeq()
+			require.NoError(t, err)
+			require.Equal(t, before+uint64(stopAt), after)
+			require.Zero(t, countRows(t, s, []byte{'Z', 8}),
+				"the prefix delete must already be durable")
+			if stopAt < 8 {
+				// Only the transaction that undoes the batch moves the tip.
+				requireTip(t, s, tip)
+				requireLive(t, s, true, ref(0x14, 0))
+			} else {
+				requireTip(t, s, mid)
+				requireLive(t, s, false, ref(0x14, 0))
+			}
+			if restore != nil {
+				require.NoError(t, restore(s))
+			}
+
+			resumed, err := s.ResumeRollback()
+			require.NoError(t, err)
+			require.True(t, resumed)
+			requireRolledBackToMid(t, s, mid)
+			resumed, err = s.ResumeRollback()
+			require.NoError(t, err)
+			require.False(t, resumed)
+			require.NoError(t, s.Close())
 		})
-		_, err := s.Rollback(mid)
-		require.ErrorIs(t, err, stop, "stopAt=%d", stopAt)
-		require.NoError(t, s.Close())
-
-		s = open(t, dir)
-		target, pending, err := s.PendingRollbackForTest()
-		require.NoError(t, err)
-		require.True(t, pending, "stopAt=%d: no mark left", stopAt)
-		require.Equal(t, mid.Slot, target.Slot)
-		if stopAt < 8 {
-			// Only the transaction that undoes the batch moves the tip.
-			requireTip(t, s, tip)
-		} else {
-			requireTip(t, s, mid)
-		}
-
-		resumed, err := s.ResumeRollback()
-		require.NoError(t, err)
-		require.True(t, resumed, "stopAt=%d", stopAt)
-		requireRolledBackToMid(t, s, mid)
-		resumed, err = s.ResumeRollback()
-		require.NoError(t, err)
-		require.False(t, resumed)
-		require.NoError(t, s.Close())
 	}
 }
 
@@ -168,12 +221,14 @@ func TestApplyRefusedWhileARollbackIsPending(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s := smallRollbackStore(t, dir)
-	defer s.Close()
+	t.Cleanup(func() { _ = s.Close() })
 	mid, tip := seedRollback(t, s)
-	stop := errors.New("stopped")
-	s.SetAfterRollbackStepForTest(func(int) error { return stop })
-	_, err := s.Rollback(mid)
-	require.ErrorIs(t, err, stop)
+	_, err := s.EmptyStateJournalValueForTest(mid.Slot, 1)
+	require.NoError(t, err)
+	_, err = s.Rollback(mid)
+	require.ErrorContains(t, err, "malformed state journal entry")
+	require.NoError(t, s.Close())
+	s = open(t, dir)
 
 	next := point(30, 0x1e)
 	_, err = s.ApplyLedgerBatch(&next, badgerutxo.LedgerBatch{})
@@ -181,7 +236,8 @@ func TestApplyRefusedWhileARollbackIsPending(t *testing.T) {
 	requireTip(t, s, tip)
 }
 
-// A rollback made in one transaction leaves no mark and takes no step.
+// A small rollback commits the block undo and finalization without an
+// additional transaction for a pending mark.
 func TestSmallRollbackLeavesNoMark(t *testing.T) {
 	t.Parallel()
 	s := open(t, t.TempDir())
@@ -192,11 +248,10 @@ func TestSmallRollbackLeavesNoMark(t *testing.T) {
 		Rows: journaledRows(tip.Slot, 7, 5, 1),
 	})
 	require.NoError(t, err)
-	var steps int
-	s.SetAfterRollbackStepForTest(func(int) error { steps++; return nil })
+	before := s.DurableVersionForTest()
 	_, err = s.Rollback(point(0, 0))
 	require.NoError(t, err)
-	require.Zero(t, steps)
+	require.Equal(t, before+2, s.DurableVersionForTest())
 	_, pending, err := s.PendingRollbackForTest()
 	require.NoError(t, err)
 	require.False(t, pending)
@@ -251,25 +306,27 @@ func TestBatchRollbackStoppedBetweenChunksLeavesAMarkThatRewindsToTheTarget(t *t
 	dir := t.TempDir()
 	s := smallRollbackStore(t, dir)
 	mid, tip := seedRollback(t, s)
-	stop := errors.New("stopped")
-	s.SetAfterRollbackStepForTest(func(done int) error {
-		if done == 2 {
-			return stop
-		}
-		return nil
-	})
+	beforeSeq, err := s.RollbackSeq()
+	require.NoError(t, err)
+	restore, err := s.EmptyStateJournalValueForTest(mid.Slot, 2*rollbackRowsPerTransaction)
+	require.NoError(t, err)
 	to := mid.Slot
 	next := point(15, 0x0f)
-	_, err := s.ApplyLedgerBatch(&next, badgerutxo.LedgerBatch{
+	_, err = s.ApplyLedgerBatch(&next, badgerutxo.LedgerBatch{
 		DeleteNoncesAfter: &to,
 		Rows:              journaledRows(15, 9, 3, 5),
 	})
-	require.ErrorIs(t, err, stop)
+	require.ErrorContains(t, err, "malformed state journal entry")
 	require.NoError(t, s.Close())
 
 	s = open(t, dir)
 	defer s.Close()
 	requireTip(t, s, tip)
+	seq, err := s.RollbackSeq()
+	require.NoError(t, err)
+	require.Equal(t, beforeSeq+2, seq)
+	require.Zero(t, countRows(t, s, []byte{'Z', 8}))
+	require.Zero(t, countRows(t, s, []byte{'Z', 9}))
 	slot, failed, err := s.Failed()
 	require.NoError(t, err)
 	require.True(t, failed)
@@ -278,6 +335,7 @@ func TestBatchRollbackStoppedBetweenChunksLeavesAMarkThatRewindsToTheTarget(t *t
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, mid.Slot, before.Slot)
+	require.NoError(t, restore(s))
 	_, err = s.Rollback(before)
 	require.NoError(t, err)
 	requireRolledBackToMid(t, s, mid)

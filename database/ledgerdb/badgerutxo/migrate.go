@@ -49,7 +49,7 @@ const (
 	baselineKeptLen = 1 + 8 + 1 + 8
 )
 
-// Migration steps, as the hook of a test sees them.
+// Migration step names identify the layout phase in migration errors.
 const (
 	MigrationStepMarkers   = "markers"
 	MigrationStepFamilies  = "families"
@@ -74,11 +74,21 @@ func WithRetention(r Retention) Option {
 	return func(s *Store) { s.retention = r }
 }
 
-func (s *Store) migrationStep(name string) error {
-	if s.migrationHook == nil {
-		return nil
+type layoutMigrationStep struct {
+	name string
+	run  func() error
+}
+
+func (s *Store) layoutMigrationSteps() []layoutMigrationStep {
+	return []layoutMigrationStep{
+		{MigrationStepMarkers, s.dropRetiredMarkers},
+		{MigrationStepFamilies, s.dropRetiredFamilies},
+		{MigrationStepRecords, s.trimRewardRecords},
+		{MigrationStepSnapshots, s.stripSnapshotHeaders},
+		{MigrationStepBaselines, s.trimImportBaselines},
+		{MigrationStepJournal, s.trimStateJournal},
+		{MigrationStepWindow, s.dropRowsBeyondWindow},
 	}
-	return s.migrationHook(name)
 }
 
 // migrateLayout runs the layout migration unless the store holds the layout
@@ -103,24 +113,9 @@ func (s *Store) migrateLayout() error {
 	if err != nil || done {
 		return err
 	}
-	steps := []struct {
-		name string
-		run  func() error
-	}{
-		{MigrationStepMarkers, s.dropRetiredMarkers},
-		{MigrationStepFamilies, s.dropRetiredFamilies},
-		{MigrationStepRecords, s.trimRewardRecords},
-		{MigrationStepSnapshots, s.stripSnapshotHeaders},
-		{MigrationStepBaselines, s.trimImportBaselines},
-		{MigrationStepJournal, s.trimStateJournal},
-		{MigrationStepWindow, s.dropRowsBeyondWindow},
-	}
-	for _, st := range steps {
+	for _, st := range s.layoutMigrationSteps() {
 		if err := st.run(); err != nil {
 			return fmt.Errorf("%s: %w", st.name, err)
-		}
-		if err := s.migrationStep(st.name); err != nil {
-			return err
 		}
 	}
 	return s.db.Update(func(txn *badger.Txn) error {

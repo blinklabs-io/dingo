@@ -22,6 +22,8 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,6 +43,16 @@ import (
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
 )
+
+// hasLocalStateQueryAcquisition reports whether a connection still owns a
+// pinned point or a session, including a session acquired at the live tip.
+func (o *Ouroboros) hasLocalStateQueryAcquisition(connID ouroboros.ConnectionId) bool {
+	o.localstatequeryAcquireMutex.Lock()
+	defer o.localstatequeryAcquireMutex.Unlock()
+	_, hasPoint := o.localstatequeryAcquiredPoints[connID]
+	_, hasSession := o.localstatequerySessions[connID]
+	return hasPoint || hasSession
+}
 
 func TestReleaseLocalStateQueryAcquiredPointOwnerKeepsReplacement(
 	t *testing.T,
@@ -63,10 +75,10 @@ func TestReleaseLocalStateQueryAcquiredPointOwnerKeepsReplacement(
 	}
 
 	o.ReleaseLocalStateQueryAcquiredPointOwner(connID, oldOwner)
-	require.True(t, o.HasLocalStateQueryAcquiredPointForTesting(connID))
+	require.True(t, o.hasLocalStateQueryAcquisition(connID))
 
 	o.ReleaseLocalStateQueryAcquiredPointOwner(connID, replacement)
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(connID))
+	require.False(t, o.hasLocalStateQueryAcquisition(connID))
 }
 
 // TestLocalstatequeryServerAcquire_PointAheadOfTip_GracefulFailure is the
@@ -536,7 +548,50 @@ func TestLocalstatequeryDirectTestOuroborosSurvivesViewExpiry(t *testing.T) {
 // newPinTestOuroboros returns an Ouroboros whose ledger accepts a specific
 // point at slot 2, the same fixture as
 // TestLocalstatequeryServerAcquire_PointOnChain_Succeeds.
-func newPinTestOuroboros(t *testing.T) (*Ouroboros, ocommon.Point) {
+// queryViewTrackingLedger observes the lease returned by PinAcquiredPoint and
+// lets tests intervene at the existing provider's snapshot boundary.
+type queryViewTrackingLedger struct {
+	ProtocolLedger
+	pins          atomic.Int32
+	beforeAcquire func()
+	afterAcquire  func()
+}
+
+func trackLocalStateQueryView(o *Ouroboros) *queryViewTrackingLedger {
+	tracked := &queryViewTrackingLedger{ProtocolLedger: o.ledgerState}
+	o.ledgerState = tracked
+	return tracked
+}
+
+func (l *queryViewTrackingLedger) PinAcquiredPoint(slot uint64) func() {
+	release := l.ProtocolLedger.PinAcquiredPoint(slot)
+	l.pins.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			release()
+			l.pins.Add(-1)
+		})
+	}
+}
+
+func (l *queryViewTrackingLedger) AcquireQueryView(
+	ctx context.Context,
+	at ledger.QueryPoint,
+) (*ledger.QueryView, error) {
+	if l.beforeAcquire != nil {
+		l.beforeAcquire()
+	}
+	view, err := l.ProtocolLedger.AcquireQueryView(ctx, at)
+	if err == nil && l.afterAcquire != nil {
+		l.afterAcquire()
+	}
+	return view, err
+}
+
+func newPinTestOuroboros(
+	t *testing.T,
+) (*Ouroboros, ocommon.Point, *queryViewTrackingLedger) {
 	t.Helper()
 	ls, db := newTestLedgerStateWithChain(t, 2)
 	o := newDirectLocalStateQueryTestOuroboros(t, ls)
@@ -551,7 +606,7 @@ func newPinTestOuroboros(t *testing.T) (*Ouroboros, ocommon.Point) {
 	// GetAccountState needs a network_state row at or before the acquired
 	// slot; genesis sync writes this slot-0 baseline on a real node.
 	require.NoError(t, testLedgerState(t, o).LedgerDB().SetNetworkState(0, 0, 0, nil))
-	return o, ocommon.NewPoint(2, tipHash)
+	return o, ocommon.NewPoint(2, tipHash), trackLocalStateQueryView(o)
 }
 
 func acquireSpecific(
@@ -577,71 +632,71 @@ func TestLocalstatequeryAcquire_PinLifecycle(t *testing.T) {
 
 	t.Run("successful acquire holds exactly one pin", func(t *testing.T) {
 		t.Parallel()
-		o, point := newPinTestOuroboros(t)
+		o, point, tracked := newPinTestOuroboros(t)
 		require.NoError(t, acquireSpecific(t, o, connID, point, false))
-		require.Equal(t, 1, testLedgerState(t, o).AcquiredPointPinCountForTesting())
+		require.EqualValues(t, 1, tracked.pins.Load())
 	})
 
 	t.Run("Release drops the pin", func(t *testing.T) {
 		t.Parallel()
-		o, point := newPinTestOuroboros(t)
+		o, point, tracked := newPinTestOuroboros(t)
 		require.NoError(t, acquireSpecific(t, o, connID, point, false))
 		require.NoError(t, o.localstatequeryServerRelease(
 			olocalstatequery.CallbackContext{ConnectionId: connID},
 		))
-		require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting())
+		require.EqualValues(t, 0, tracked.pins.Load())
 	})
 
 	t.Run("connection close drops the pin", func(t *testing.T) {
 		t.Parallel()
-		o, point := newPinTestOuroboros(t)
+		o, point, tracked := newPinTestOuroboros(t)
 		require.NoError(t, acquireSpecific(t, o, connID, point, false))
 		o.ReleaseLocalStateQueryAcquiredPointOwner(connID, nil)
-		require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting())
+		require.EqualValues(t, 0, tracked.pins.Load())
 	})
 
 	t.Run("acquiring the volatile tip drops the pin", func(t *testing.T) {
 		t.Parallel()
-		o, point := newPinTestOuroboros(t)
+		o, point, tracked := newPinTestOuroboros(t)
 		require.NoError(t, acquireSpecific(t, o, connID, point, false))
 		require.NoError(t, o.localstatequeryServerAcquire(
 			olocalstatequery.CallbackContext{ConnectionId: connID},
 			olocalstatequery.AcquireVolatileTip{},
 			true,
 		))
-		require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting())
+		require.EqualValues(t, 0, tracked.pins.Load())
 	})
 
 	t.Run("re-acquire replaces rather than accumulates", func(t *testing.T) {
 		t.Parallel()
-		o, point := newPinTestOuroboros(t)
+		o, point, tracked := newPinTestOuroboros(t)
 		require.NoError(t, acquireSpecific(t, o, connID, point, false))
 		require.NoError(t, acquireSpecific(t, o, connID, point, true))
-		require.Equal(t, 1, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+		require.EqualValues(t, 1, tracked.pins.Load(),
 			"a re-acquire must release the previous pin, not stack a second",
 		)
 	})
 
 	t.Run("a rejected acquire leaves no pin", func(t *testing.T) {
 		t.Parallel()
-		o, _ := newPinTestOuroboros(t)
+		o, _, tracked := newPinTestOuroboros(t)
 		ahead := ocommon.NewPoint(99, bytes.Repeat([]byte{9}, 32))
 		require.Error(t, acquireSpecific(t, o, connID, ahead, false))
-		require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+		require.EqualValues(t, 0, tracked.pins.Load(),
 			"a point that failed verification must hold nothing",
 		)
 	})
 
 	t.Run("a rejected re-acquire releases the previous pin", func(t *testing.T) {
 		t.Parallel()
-		o, point := newPinTestOuroboros(t)
+		o, point, tracked := newPinTestOuroboros(t)
 		require.NoError(t, acquireSpecific(t, o, connID, point, false))
 		ahead := ocommon.NewPoint(99, bytes.Repeat([]byte{9}, 32))
 		require.Error(t, acquireSpecific(t, o, connID, ahead, true))
-		require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+		require.EqualValues(t, 0, tracked.pins.Load(),
 			"a re-acquire closes the previous session, and its pin with it",
 		)
-		require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(connID))
+		require.False(t, o.hasLocalStateQueryAcquisition(connID))
 	},
 	)
 }
@@ -650,19 +705,19 @@ func TestLocalstatequeryAcquire_PinLifecycle(t *testing.T) {
 // acquire-versus-prune fix, checked at the caller. VerifyPointQueryable is only
 // race-free if the point is already pinned when it runs; the ledger tests call
 // PinAcquiredPoint themselves, so on their own they would still pass if the
-// Acquire handler pinned after verifying. The hook runs at the moment verify
-// starts, and the pin must already be there.
+// Acquire handler pinned after verifying. The provider observes the held pins
+// when it starts opening the query view.
 func TestLocalstatequeryAcquire_PinHeldWhileVerifying(t *testing.T) {
 	t.Parallel()
-	o, point := newPinTestOuroboros(t)
-	pinsAtVerify := -1
-	o.localstatequeryVerifyHook = func() {
-		pinsAtVerify = testLedgerState(t, o).AcquiredPointPinCountForTesting()
+	o, point, tracked := newPinTestOuroboros(t)
+	pinsAtVerify := int32(-1)
+	tracked.beforeAcquire = func() {
+		pinsAtVerify = tracked.pins.Load()
 	}
 	require.NoError(t, acquireSpecific(
 		t, o, ouroboros.ConnectionId{}, point, false,
 	))
-	require.Equal(t, 1, pinsAtVerify,
+	require.EqualValues(t, 1, pinsAtVerify,
 		"the point must be pinned before it is verified, or a prune can "+
 			"run between verify approving it and the point being recorded")
 }
@@ -672,17 +727,17 @@ func TestLocalstatequeryAcquire_PinHeldWhileVerifying(t *testing.T) {
 // Acquire must close that view and release its pin.
 func TestLocalstatequeryAcquire_CloseAfterVerifyLeavesNoPin(t *testing.T) {
 	t.Parallel()
-	o, point := newPinTestOuroboros(t)
+	o, point, tracked := newPinTestOuroboros(t)
 	connID := ouroboros.ConnectionId{}
-	o.localstatequeryVerifiedHook = func() {
+	tracked.afterAcquire = func() {
 		o.ReleaseLocalStateQueryAcquiredPointOwner(connID, nil)
 	}
 	err := acquireSpecific(t, o, connID, point, false)
 	require.ErrorIs(t, err, errLocalStateQueryConnectionClosed)
-	require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+	require.EqualValues(t, 0, tracked.pins.Load(),
 		"a connection closed after verify must not leave a pin behind",
 	)
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(connID))
+	require.False(t, o.hasLocalStateQueryAcquisition(connID))
 }
 
 // TestLocalstatequeryAcquire_CloseDuringVerifyLeavesNoPin covers a client that
@@ -691,16 +746,16 @@ func TestLocalstatequeryAcquire_CloseAfterVerifyLeavesNoPin(t *testing.T) {
 // rather than leave it holding pruning back.
 func TestLocalstatequeryAcquire_CloseDuringVerifyLeavesNoPin(t *testing.T) {
 	t.Parallel()
-	o, point := newPinTestOuroboros(t)
+	o, point, tracked := newPinTestOuroboros(t)
 	connID := ouroboros.ConnectionId{}
-	o.localstatequeryVerifyHook = func() {
+	tracked.beforeAcquire = func() {
 		o.ReleaseLocalStateQueryAcquiredPointOwner(connID, nil)
 	}
 	require.Error(t, acquireSpecific(t, o, connID, point, false))
-	require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+	require.EqualValues(t, 0, tracked.pins.Load(),
 		"a connection closed mid-verify must not leave a pin behind",
 	)
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(connID),
+	require.False(t, o.hasLocalStateQueryAcquisition(connID),
 		"nor a recorded point for the dead connection")
 }
 
@@ -847,7 +902,7 @@ func TestLocalstatequeryImmutableTipReportsDepthKPoint(t *testing.T) {
 		BlockNumber: 4,
 	}
 	require.NoError(t, db.SetTip(tip, nil))
-	ls.SetTipForTesting(tip)
+	publishTestAppliedTip(t, ls, tip)
 	require.NoError(t, testLedgerState(t, o).LedgerDB().SetEpoch(
 		0, 0, nil, nil, nil, nil, 0, 1, 100, nil,
 	),
@@ -914,7 +969,7 @@ func TestLocalstatequeryFailedReAcquireForgetsPreviousSnapshot(t *testing.T) {
 
 	_, err = session.view.Query(t.Context(), &olocalstatequery.ChainPointQuery{}, 0)
 	require.ErrorIs(t, err, ledger.ErrQueryViewClosed)
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(ctx.ConnectionId))
+	require.False(t, o.hasLocalStateQueryAcquisition(ctx.ConnectionId))
 }
 
 // TestLocalstatequeryReleaseClosesSnapshot proves Release closes the session's
@@ -932,7 +987,7 @@ func TestLocalstatequeryReleaseClosesSnapshot(t *testing.T) {
 
 	require.NoError(t, o.localstatequeryServerRelease(ctx))
 
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(ctx.ConnectionId))
+	require.False(t, o.hasLocalStateQueryAcquisition(ctx.ConnectionId))
 	_, err := session.view.Query(context.Background(), &olocalstatequery.ChainPointQuery{}, 0)
 	require.ErrorIs(t, err, ledger.ErrQueryViewClosed)
 }
@@ -957,7 +1012,7 @@ func TestLocalstatequeryDisconnectClosesSnapshot(t *testing.T) {
 	require.NoError(t, err, "a stale owner must not close the live session")
 
 	o.ReleaseLocalStateQueryAcquiredPointOwner(ctx.ConnectionId, owner)
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(ctx.ConnectionId))
+	require.False(t, o.hasLocalStateQueryAcquisition(ctx.ConnectionId))
 	_, err = session.view.Query(context.Background(), &olocalstatequery.ChainPointQuery{}, 0)
 	require.ErrorIs(t, err, ledger.ErrQueryViewClosed)
 }
@@ -1193,7 +1248,7 @@ func TestOuroborosCloseClosesLocalStateQuerySnapshots(t *testing.T) {
 
 	require.NoError(t, o.Close())
 
-	require.False(t, o.HasLocalStateQueryAcquiredPointForTesting(ctx.ConnectionId))
+	require.False(t, o.hasLocalStateQueryAcquisition(ctx.ConnectionId))
 	_, err := session.view.Query(context.Background(), &olocalstatequery.ChainPointQuery{}, 0)
 	require.ErrorIs(t, err, ledger.ErrQueryViewClosed)
 }
@@ -1440,6 +1495,7 @@ func TestLocalstatequeryReopen_PinsReopenedView(t *testing.T) {
 				LocalStateQueryViewMaxLifetime: 200 * time.Millisecond,
 			})
 			prepareReopenableChain(t, o)
+			tracked := trackLocalStateQueryView(o)
 			ctx := olocalstatequery.CallbackContext{
 				ConnectionId: ouroboros.ConnectionId{},
 			}
@@ -1450,17 +1506,17 @@ func TestLocalstatequeryReopen_PinsReopenedView(t *testing.T) {
 			testutil.WaitForCondition(t, func() bool {
 				_, err := expired.Query(t.Context(), &olocalstatequery.ChainPointQuery{}, 0)
 				return errors.Is(err, ledger.ErrQueryViewClosed) &&
-					testLedgerState(t, o).AcquiredPointPinCountForTesting() == 0
+					tracked.pins.Load() == 0
 			}, testutil.AsyncWait, "expiry did not close the snapshot and release its pin")
 
 			_, err := queryChainPoint(t, o, ctx)
 			require.NoError(t, err)
-			require.Equal(t, 1, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+			require.EqualValues(t, 1, tracked.pins.Load(),
 				"the reopened view must be pinned",
 			)
 
 			require.NoError(t, o.localstatequeryServerRelease(ctx))
-			require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+			require.EqualValues(t, 0, tracked.pins.Load(),
 				"Release must drop the reopened view's pin",
 			)
 		})
@@ -1477,6 +1533,7 @@ func TestLocalstatequeryReopen_CloseAfterOpenReleasesPin(t *testing.T) {
 		LocalStateQueryViewMaxLifetime: 200 * time.Millisecond,
 	})
 	prepareReopenableChain(t, o)
+	tracked := trackLocalStateQueryView(o)
 	ctx := olocalstatequery.CallbackContext{ConnectionId: ouroboros.ConnectionId{}}
 	expired := acquireSnapshotTestSession(t, o, ctx).view
 	testutil.WaitForCondition(t, func() bool {
@@ -1484,7 +1541,7 @@ func TestLocalstatequeryReopen_CloseAfterOpenReleasesPin(t *testing.T) {
 		return errors.Is(err, ledger.ErrQueryViewClosed)
 	}, testutil.AsyncWait, "the snapshot was never closed")
 	opened := false
-	o.localstatequeryVerifiedHook = func() {
+	tracked.afterAcquire = func() {
 		opened = true
 		o.ReleaseLocalStateQueryAcquiredPointOwner(ctx.ConnectionId, nil)
 	}
@@ -1495,7 +1552,7 @@ func TestLocalstatequeryReopen_CloseAfterOpenReleasesPin(t *testing.T) {
 		errors.Is(err, errLocalStateQueryConnectionClosed) ||
 			errors.Is(err, context.Canceled),
 		"the disconnect must fail the reopen, got: %v", err)
-	require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+	require.EqualValues(t, 0, tracked.pins.Load(),
 		"a view opened for a dead connection must release its pin",
 	)
 	o.localstatequeryAcquireMutex.Lock()
@@ -1515,6 +1572,7 @@ func TestLocalstatequeryReopen_CloseDuringReopenLeavesNoView(t *testing.T) {
 		LocalStateQueryViewMaxLifetime: 200 * time.Millisecond,
 	})
 	prepareReopenableChain(t, o)
+	tracked := trackLocalStateQueryView(o)
 	ctx := olocalstatequery.CallbackContext{ConnectionId: ouroboros.ConnectionId{}}
 	session := acquireSnapshotTestSession(t, o, ctx)
 	expired := session.view
@@ -1522,7 +1580,7 @@ func TestLocalstatequeryReopen_CloseDuringReopenLeavesNoView(t *testing.T) {
 		_, err := expired.Query(t.Context(), &olocalstatequery.ChainPointQuery{}, 0)
 		return errors.Is(err, ledger.ErrQueryViewClosed)
 	}, testutil.AsyncWait, "the snapshot was never closed")
-	o.localstatequeryVerifyHook = func() {
+	tracked.beforeAcquire = func() {
 		o.ReleaseLocalStateQueryAcquiredPointOwner(ctx.ConnectionId, nil)
 	}
 
@@ -1531,7 +1589,7 @@ func TestLocalstatequeryReopen_CloseDuringReopenLeavesNoView(t *testing.T) {
 		errors.Is(err, errLocalStateQueryConnectionClosed) ||
 			errors.Is(err, context.Canceled),
 		"the disconnect must cancel the reopen, got: %v", err)
-	require.Equal(t, 0, testLedgerState(t, o).AcquiredPointPinCountForTesting(),
+	require.EqualValues(t, 0, tracked.pins.Load(),
 		"a reopen cancelled by a disconnect must not leave a pin behind",
 	)
 	o.localstatequeryAcquireMutex.Lock()
@@ -1568,6 +1626,61 @@ func TestLocalStateQueryAcquireWaitBelowClientTimeout(t *testing.T) {
 	)
 }
 
+// pendingBoundaryQueryLedger holds the ProtocolLedger's snapshot-open
+// boundary until the fixture settles the job.
+type pendingBoundaryQueryLedger struct {
+	ProtocolLedger
+	opening  chan struct{}
+	settled  chan struct{}
+	settling sync.Once
+}
+
+func holdLocalStateQueryBoundary(t *testing.T, o *Ouroboros) *pendingBoundaryQueryLedger {
+	t.Helper()
+	boundary := &pendingBoundaryQueryLedger{
+		ProtocolLedger: o.ledgerState,
+		opening:        make(chan struct{}, 1),
+		settled:        make(chan struct{}),
+	}
+	o.ledgerState = boundary
+	t.Cleanup(boundary.settle)
+	return boundary
+}
+
+func (l *pendingBoundaryQueryLedger) settle() {
+	l.settling.Do(func() { close(l.settled) })
+}
+
+func (l *pendingBoundaryQueryLedger) EpochBoundaryJobPending() bool {
+	select {
+	case <-l.settled:
+		return l.ProtocolLedger.EpochBoundaryJobPending()
+	default:
+		return true
+	}
+}
+
+func (l *pendingBoundaryQueryLedger) AcquireQueryView(
+	ctx context.Context,
+	point ledger.QueryPoint,
+) (*ledger.QueryView, error) {
+	select {
+	case <-l.settled:
+		return l.ProtocolLedger.AcquireQueryView(ctx, point)
+	default:
+	}
+	select {
+	case l.opening <- struct{}{}:
+	default:
+	}
+	select {
+	case <-l.settled:
+		return l.ProtocolLedger.AcquireQueryView(ctx, point)
+	case <-ctx.Done():
+		return nil, errors.Join(ledger.ErrEpochBoundaryJobPending, ctx.Err())
+	}
+}
+
 // A tip Acquire during an epoch boundary's job must not wait for it: the job
 // can outlast the Acquire budget, and a failed tip Acquire closes the
 // connection. The session's first Query opens the snapshot once the job
@@ -1578,15 +1691,17 @@ func TestLocalstatequeryTipAcquireDuringBoundaryJobDefersSnapshot(
 	t.Parallel()
 
 	o, db, _ := newSnapshotTestOuroboros(t, OuroborosConfig{})
-	release := testLedgerState(t, o).HoldEpochBoundaryJobForTesting(163)
+	boundary := holdLocalStateQueryBoundary(t, o)
 	ctx := olocalstatequery.CallbackContext{
 		ConnectionId: ouroboros.ConnectionId{},
 	}
 
 	session := acquireSnapshotTestSession(t, o, ctx)
 	o.localstatequeryAcquireMutex.Lock()
-	require.Nil(t, session.view, "the snapshot must wait for the first Query")
+	view := session.view
 	o.localstatequeryAcquireMutex.Unlock()
+	require.Nil(t, view, "the snapshot must wait for the first Query")
+	require.Empty(t, boundary.opening, "tip Acquire must not open a view")
 
 	settledTip := moveTestTip(t, db, 2)
 	type queryResult struct {
@@ -1598,11 +1713,15 @@ func TestLocalstatequeryTipAcquireDuringBoundaryJobDefersSnapshot(
 		point, err := queryChainPoint(t, o, ctx)
 		done <- queryResult{point: point, err: err}
 	}()
-	testutil.RequireNoReceive(
-		t, done, 100*time.Millisecond,
-		"the first Query must wait for the boundary job",
+	testutil.RequireReceive(
+		t, boundary.opening, testutil.AsyncWait, "first Query opens the deferred view",
 	)
-	release()
+	select {
+	case got := <-done:
+		t.Fatalf("first Query returned while the boundary was pending: %+v", got)
+	default:
+	}
+	boundary.settle()
 	got := testutil.RequireReceive(
 		t, done, testutil.AsyncWait, "the first Query did not finish",
 	)
@@ -1620,12 +1739,13 @@ func TestLocalstatequeryReleaseDeferredSession(t *testing.T) {
 	t.Parallel()
 
 	o, _, _ := newSnapshotTestOuroboros(t, OuroborosConfig{})
-	t.Cleanup(testLedgerState(t, o).HoldEpochBoundaryJobForTesting(163))
+	boundary := holdLocalStateQueryBoundary(t, o)
 	ctx := olocalstatequery.CallbackContext{
 		ConnectionId: ouroboros.ConnectionId{},
 	}
 	acquireSnapshotTestSession(t, o, ctx)
 	require.NoError(t, o.localstatequeryServerRelease(ctx))
+	require.Empty(t, boundary.opening, "release must leave the deferred view unopened")
 	o.localstatequeryAcquireMutex.Lock()
 	_, held := o.localstatequerySessions[ctx.ConnectionId]
 	o.localstatequeryAcquireMutex.Unlock()
@@ -1638,12 +1758,13 @@ func TestLocalstatequeryProtocol_TipAcquireDuringBoundaryJob(t *testing.T) {
 	t.Parallel()
 
 	o, db, _ := newSnapshotTestOuroboros(t, OuroborosConfig{})
-	release := testLedgerState(t, o).HoldEpochBoundaryJobForTesting(163)
+	boundary := holdLocalStateQueryBoundary(t, o)
 	client := newLocalStateQueryTestClient(t, o)
 
 	require.NoError(t, client.AcquireVolatileTip())
+	require.Empty(t, boundary.opening, "wire Acquire must not open a view")
 	settledTip := moveTestTip(t, db, 2)
-	release()
+	boundary.settle()
 	point, err := client.GetChainPoint()
 	require.NoError(t, err)
 	require.Equal(t, settledTip.Slot, point.Slot)

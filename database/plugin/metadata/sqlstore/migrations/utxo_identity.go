@@ -203,8 +203,7 @@ func utxoTransactionIdentityBackfill(dialect string) Backfill {
 }
 
 type identityBackfill struct {
-	dialect          string
-	afterMySQLRename func() error
+	dialect string
 }
 
 // identityTable is the table that holds the identity rows while the
@@ -741,22 +740,25 @@ SELECT GREATEST(
 	return b.exec(ctx, batch, statements...)
 }
 
-func (b identityBackfill) swapMySQL(
+const mysqlUtxoLegacyTable = "utxo_identity_legacy"
+
+// renameMySQLUtxoTables completes the atomic swap and retains the legacy
+// table until the new schema and identity sequence are ready.
+func (b identityBackfill) renameMySQLUtxoTables(
 	ctx context.Context,
 	batch Batch,
-) error {
-	const legacyTable = "utxo_identity_legacy"
+) (sql.NullInt64, error) {
 	utxoExists, err := b.mysqlTableExists(ctx, batch, "utxo")
 	if err != nil {
-		return err
+		return sql.NullInt64{}, err
 	}
 	identityExists, err := b.mysqlTableExists(ctx, batch, "utxo_identity")
 	if err != nil {
-		return err
+		return sql.NullInt64{}, err
 	}
-	legacyExists, err := b.mysqlTableExists(ctx, batch, legacyTable)
+	legacyExists, err := b.mysqlTableExists(ctx, batch, mysqlUtxoLegacyTable)
 	if err != nil {
-		return err
+		return sql.NullInt64{}, err
 	}
 
 	var autoIncrementTable string
@@ -768,12 +770,12 @@ func (b identityBackfill) swapMySQL(
 				ctx, batch, fk.table, fk.name,
 			)
 			if err != nil {
-				return err
+				return sql.NullInt64{}, err
 			}
 			if exists {
 				if err := b.exec(ctx, batch, "ALTER TABLE `"+fk.table+
 					"` DROP FOREIGN KEY `"+fk.name+"`"); err != nil {
-					return err
+					return sql.NullInt64{}, err
 				}
 			}
 		}
@@ -782,14 +784,14 @@ func (b identityBackfill) swapMySQL(
 		// The replacement is complete, so preserve it and finish the swap.
 		autoIncrementTable = "utxo_identity"
 	case utxoExists && !identityExists && legacyExists:
-		autoIncrementTable = legacyTable
+		autoIncrementTable = mysqlUtxoLegacyTable
 	case utxoExists && !identityExists && !legacyExists:
 		// The swap and cleanup committed but the cursor did not.
 		autoIncrementTable = "utxo"
 	default:
-		return fmt.Errorf(
+		return sql.NullInt64{}, fmt.Errorf(
 			"unexpected MySQL utxo swap state: utxo=%t utxo_identity=%t %s=%t",
-			utxoExists, identityExists, legacyTable, legacyExists,
+			utxoExists, identityExists, mysqlUtxoLegacyTable, legacyExists,
 		)
 	}
 
@@ -797,39 +799,42 @@ func (b identityBackfill) swapMySQL(
 		ctx, batch, autoIncrementTable,
 	)
 	if err != nil {
-		return err
+		return sql.NullInt64{}, err
 	}
 	if err := b.exec(ctx, batch,
 		"DROP TABLE IF EXISTS `utxo_reference_input`",
 		"DROP TABLE IF EXISTS `utxo_collateral_input`",
 	); err != nil {
-		return err
+		return sql.NullInt64{}, err
 	}
-	renamed := false
 	switch {
 	case utxoExists && identityExists:
 		// MySQL commits DDL statements implicitly. Renaming both tables in one
 		// statement is the swap's atomic boundary, and retaining the old table
 		// makes every later step restartable.
 		if err := b.exec(ctx, batch,
-			"RENAME TABLE `utxo` TO `"+legacyTable+"`, "+
+			"RENAME TABLE `utxo` TO `"+mysqlUtxoLegacyTable+"`, "+
 				"`utxo_identity` TO `utxo`",
 		); err != nil {
-			return err
+			return sql.NullInt64{}, err
 		}
-		renamed = true
 	case !utxoExists && identityExists:
 		if err := b.exec(ctx, batch,
 			"RENAME TABLE `utxo_identity` TO `utxo`",
 		); err != nil {
-			return err
+			return sql.NullInt64{}, err
 		}
-		renamed = true
 	}
-	if renamed && b.afterMySQLRename != nil {
-		if err := b.afterMySQLRename(); err != nil {
-			return err
-		}
+	return nextAutoIncrement, nil
+}
+
+func (b identityBackfill) swapMySQL(
+	ctx context.Context,
+	batch Batch,
+) error {
+	nextAutoIncrement, err := b.renameMySQLUtxoTables(ctx, batch)
+	if err != nil {
+		return err
 	}
 	if nextAutoIncrement.Valid {
 		if err := b.exec(ctx, batch, fmt.Sprintf(
@@ -871,7 +876,7 @@ WHERE table_schema = DATABASE() AND table_name = 'transaction'
 		"ALTER TABLE `transaction` "+strings.Join(clauses, ", ")); err != nil {
 		return err
 	}
-	return b.exec(ctx, batch, "DROP TABLE IF EXISTS `"+legacyTable+"`")
+	return b.exec(ctx, batch, "DROP TABLE IF EXISTS `"+mysqlUtxoLegacyTable+"`")
 }
 
 func (b identityBackfill) mysqlTableExists(

@@ -29,7 +29,7 @@ func TestCloudReconciliationRejectsEntryUnderAnotherID(t *testing.T) {
 	base := t.TempDir()
 	require.NoError(
 		t,
-		EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)),
+		EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)),
 	)
 	dir := filepath.Join(t.TempDir(), "older")
 	require.NoError(t, os.Mkdir(dir, 0o700))

@@ -65,15 +65,6 @@ type AdoptChunksConfig struct {
 	OnChunkCommitted func(firstUnadopted uint64) error
 	// OnProgress receives progress after each flushed batch.
 	OnProgress func(LoadBlobsProgress)
-	// BeforeCommit, when set, is called with a chunk's number once its files
-	// are verified and durable in the ImmutableDB directory and before any
-	// block of it commits. A non-nil result stops the import there. It exists
-	// so a test can observe or interrupt that point.
-	BeforeCommit func(chunk uint64) error
-	// MoveFile moves src to dst. Nil uses a rename that falls back to a copy
-	// across file systems. It exists so a test can interrupt or tamper with a
-	// move.
-	MoveFile func(src, dst string) error
 }
 
 // AdoptImmutableChunks takes verified Mithril chunk files into the ImmutableDB
@@ -157,10 +148,6 @@ func AdoptImmutableChunks(
 	if err != nil {
 		return nil, fmt.Errorf("opening immutable directory: %w", err)
 	}
-	move := cfg.MoveFile
-	if move == nil {
-		move = moveChunkFile
-	}
 
 	var callback func(chain.RawBlock, *database.Txn) error
 	if db.StorageMode() != datatypes.StorageModeCore {
@@ -212,7 +199,7 @@ func AdoptImmutableChunks(
 				return nil, err
 			}
 			if err := moveChunkFilesIn(
-				cfg.SourceDir, destDir, names, move,
+				cfg.SourceDir, destDir, names,
 			); err != nil {
 				return nil, err
 			}
@@ -243,7 +230,7 @@ func AdoptImmutableChunks(
 		}
 		for i, num := range group {
 			n, lastBlock, err := adoptGroupChunk(
-				ctx, db, c, dest, num, geom, callback, cfg,
+				ctx, db, c, dest, num, geom, callback,
 				func(copied int, slot uint64) {
 					reportLoadBlobsProgress(
 						cfg.OnProgress, blocksCopied+copied, slot,
@@ -256,7 +243,7 @@ func AdoptImmutableChunks(
 				// record but no tip covers them. Return them to the source
 				// so the failed chunk is undone exactly as it would be alone.
 				if rerr := moveChunksBack(
-					cfg.SourceDir, destDir, group[i+1:], files, move,
+					cfg.SourceDir, destDir, group[i+1:], files,
 				); rerr != nil {
 					return nil, errors.Join(err, rerr)
 				}
@@ -339,7 +326,6 @@ func adoptChunk(
 	num uint64,
 	geom immutable.Geometry,
 	callback func(chain.RawBlock, *database.Txn) error,
-	beforeCommit func(chunk uint64) error,
 	progress func(copied int, slot uint64),
 ) (int, *immutable.Block, error) {
 	iter, err := dest.BlocksInChunk(num)
@@ -416,11 +402,6 @@ func adoptChunk(
 	}
 	// The caller made the chunk's files and their names durable before
 	// calling, so no marker below can name a file a crash would lose.
-	if beforeCommit != nil {
-		if err := beforeCommit(num); err != nil {
-			return 0, nil, err
-		}
-	}
 	var lastRaw chain.RawBlock
 	if last != nil {
 		lastRaw, err = rawBlockFromImmutableBlock(last)
@@ -525,16 +506,20 @@ func removeChunkFiles(dir string, num uint64) {
 // Seams a test swaps to observe or force the order of durability steps.
 // A test that swaps one is not t.Parallel.
 var (
-	renameFile       = os.Rename
-	syncDir          = fsyncdir.Sync
-	syncAdoptedBlobs = func(db *database.Database) error {
-		blobStore := db.Blob()
-		if blobStore == nil {
-			return datatypes.ErrBlobStoreUnavailable
-		}
-		return blobStore.Sync()
-	}
+	renameFile = os.Rename
+	syncDir    = fsyncdir.Sync
 )
+
+// syncAdoptedTip makes the recorded immutable tip durable before the adopt
+// record can be removed.
+func syncAdoptedTip(db *database.Database) error {
+	store, release := db.PinBlob()
+	defer release()
+	if store == nil {
+		return datatypes.ErrBlobStoreUnavailable
+	}
+	return store.Sync()
+}
 
 // moveChunkFile renames src to dst, copying through a temporary name when the
 // two are on different file systems so dst never appears partly written. A
@@ -610,7 +595,6 @@ func adoptGroupChunk(
 	num uint64,
 	geom immutable.Geometry,
 	callback func(chain.RawBlock, *database.Txn) error,
-	cfg AdoptChunksConfig,
 	progress func(copied int, slot uint64),
 ) (int, *immutable.Block, error) {
 	if db.ImmutableChunksPublished() {
@@ -626,8 +610,7 @@ func adoptGroupChunk(
 		}
 	}
 	n, last, err := adoptChunk(
-		ctx, db, c, dest, num, geom, callback,
-		cfg.BeforeCommit, progress,
+		ctx, db, c, dest, num, geom, callback, progress,
 	)
 	if err != nil {
 		return 0, nil, fmt.Errorf("adopting chunk %d: %w", num, err)
@@ -651,7 +634,7 @@ func discardAdoptedChunk(
 ) error {
 	cur, _ := db.ImmutableState()
 	if cur.HasTip && num <= cur.TipSlot/geom.ChunkSlots {
-		if serr := syncAdoptedBlobs(db); serr != nil {
+		if serr := syncAdoptedTip(db); serr != nil {
 			return errors.Join(err, serr)
 		}
 		if cerr := db.ClearImmutableAdopt(); cerr != nil {
@@ -716,7 +699,6 @@ func plainChunkNames(num uint64) []string {
 func moveChunkFilesIn(
 	srcDir, destDir string,
 	names []string,
-	move func(src, dst string) error,
 ) error {
 	for _, name := range names {
 		dst := filepath.Join(destDir, name)
@@ -726,7 +708,7 @@ func moveChunkFilesIn(
 			return err
 		}
 		src := filepath.Join(srcDir, name)
-		if err := move(src, dst); err != nil {
+		if err := moveChunkFile(src, dst); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf(
 					"certified chunk file %s is missing from %s and %s: %w",
@@ -745,14 +727,13 @@ func moveChunksBack(
 	srcDir, destDir string,
 	nums []uint64,
 	files map[uint64][]string,
-	move func(src, dst string) error,
 ) error {
 	if len(nums) == 0 {
 		return nil
 	}
 	for _, num := range nums {
 		for _, name := range files[num] {
-			err := move(
+			err := moveChunkFile(
 				filepath.Join(destDir, name),
 				filepath.Join(srcDir, name),
 			)
@@ -799,7 +780,7 @@ func finishAdoptedGroup(
 		return nil
 	}
 	lastNum := group[len(group)-1]
-	if err := syncAdoptedBlobs(db); err != nil {
+	if err := syncAdoptedTip(db); err != nil {
 		return fmt.Errorf("syncing blob store after chunk %d: %w", lastNum, err)
 	}
 	if clearRecord {
