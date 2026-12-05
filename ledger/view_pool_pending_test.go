@@ -714,3 +714,32 @@ func TestDijkstraPoolParametersLegacyRowNeedsOwnerWitness(t *testing.T) {
 		}
 	}
 }
+
+// TestDijkstraPoolParametersKnownPendingOverLegacyCurrent pins that a known
+// pending registration is compared even when the current one, at the same
+// slot as a snapshot's current and staged rows are, has an unknown presence
+// and equals it in every stored value: the rows cannot be told apart by
+// content, so they are not treated as one, and an unchanged re-registration
+// of the pending parameters needs no owner witness.
+func TestDijkstraPoolParametersKnownPendingOverLegacyCurrent(t *testing.T) {
+	t.Parallel()
+	lv, db := newPoolPendingTestView(t)
+	cert := blsOnlyPoolRegistration(t, 1_000_000_000)
+	cert.PoolMetadata = nil
+	pool := &models.Pool{PoolKeyHash: cert.Operator[:]}
+	require.NoError(t, fxImportPool(
+		t, db, t.Context(), nil, pool, legacyPoolRegistration(t, cert, 40),
+	))
+	staged, err := models.PoolRegistrationFromCertificate(cert, 40)
+	require.NoError(t, err)
+	staged.RegistrationIndex = 1
+	fxReregisterPool(t, db, &staged)
+	lv.epochStartSlot = 30
+
+	assert.False(t, lcommon.PoolOwnersWitnessRequired(
+		lv, blsOnlyPoolReregistrationSlot, cert,
+	), "an unchanged re-registration of the known pending parameters needs no owner witness")
+	pending := poolPendingParameters(t, lv, cert.Operator)
+	require.NotNil(t, pending)
+	assert.Nil(t, pending.PoolMetadata)
+}

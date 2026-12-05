@@ -1050,10 +1050,15 @@ func (lv *LedgerView) PoolPendingParameters(
 	// re-registered with other relays in one block has two rows it cannot
 	// tell apart. The relays are compared too, so a pending relay change is
 	// reported; rows equal in every compared parameter give the witness
-	// rule the same verdict whichever one it reads.
+	// rule the same verdict whichever one it reads. Rows are not treated as
+	// one when either one's presence is unknown: a content comparison cannot
+	// tell them apart then, as with a snapshot's current and staged rows at
+	// one slot, and a known pending row must be the one compared. A single
+	// row of unknown presence fails closed below whichever branch it takes.
 	if !ok ||
 		(sameRegistrationRow(latest, &effective[0]) &&
-			samePoolRelays(latest.Relays, effective[0].Relays)) ||
+			samePoolRelays(latest.Relays, effective[0].Relays) &&
+			latest.PresenceKnown() && effective[0].PresenceKnown()) ||
 		latest.AddedSlot < lv.epochStartSlot {
 		// The rule compares the certificate with the current parameters.
 		if !effective[0].PresenceKnown() {

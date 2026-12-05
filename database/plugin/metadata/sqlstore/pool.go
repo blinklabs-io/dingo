@@ -74,7 +74,10 @@ RETURNING id`
 // the unique (pool, slot, certificate, registration index) key; a duplicate
 // returns the existing row ID. Synthetic imports use certificate zero and
 // stable indexes for current and staged parameters, so replay resolves each
-// row separately.
+// row separately. The one exception is metadata_present: a duplicate whose
+// metadataPresent is known records it on an existing row written before the
+// presence migration, whose flag is NULL, as both callers rewrite the row's
+// relays with their port presence. A known stored flag is never changed.
 func insertPoolRegistration(
 	ctx context.Context,
 	db queryer,
@@ -83,14 +86,26 @@ func insertPoolRegistration(
 	slot uint64,
 	certificateID uint,
 	registrationIndex uint,
+	metadataPresent *bool,
 ) (int64, error) {
 	id, err := queryReturnedID(ctx, db, poolRegistrationInsertSQL, values...)
-	if errors.Is(err, sql.ErrNoRows) {
-		return poolRegistrationID(
-			ctx, db, poolID, slot, certificateID, registrationIndex,
-		)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return id, err
 	}
-	return id, err
+	id, err = poolRegistrationID(
+		ctx, db, poolID, slot, certificateID, registrationIndex,
+	)
+	if err != nil || metadataPresent == nil {
+		return id, err
+	}
+	if _, err := db.ExecContext(ctx, `-- name: SetPoolRegistrationMetadataPresent :exec
+UPDATE pool_registration SET metadata_present = ?
+WHERE id = ? AND metadata_present IS NULL`,
+		*metadataPresent, id,
+	); err != nil {
+		return 0, fmt.Errorf("record pool registration metadata presence: %w", err)
+	}
+	return id, nil
 }
 
 // poolCertPosition is a pool certificate's position on the chain: the slot it
@@ -460,7 +475,8 @@ RETURNING id`,
 				registration.LeiosKeyRegistrationEpoch,
 				registration.MetadataPresent,
 			}, int64(registration.PoolID), registration.AddedSlot,
-				registration.CertificateID, registration.RegistrationIndex)
+				registration.CertificateID, registration.RegistrationIndex,
+				registration.MetadataPresent)
 			if err != nil {
 				return fmt.Errorf("import pool registration: %w", err)
 			}

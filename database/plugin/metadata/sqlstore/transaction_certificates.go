@@ -993,7 +993,7 @@ SELECT lc.slot FROM leios_transaction_context lc JOIN certs ON certs.transaction
 		leiosKeyAgeUnknown,
 		leiosKeyEpoch,
 		metadataPresent,
-	}, poolID, slot, certificateID, 0)
+	}, poolID, slot, certificateID, 0, &metadataPresent)
 	if err != nil {
 		return 0, err
 	}

@@ -7090,7 +7090,8 @@ compare with such parameters: `LedgerView.PoolPendingParameters` returns an
 error, not a storage fault, when the parameters the rule compares with have an
 unknown presence, and gouroboros then requires the owner witnesses. A row's
 true presence is only recorded when it is written again, by a replay or a
-fresh sync. The live UTxO set's pool encodings carry the same flags, and
+fresh sync; an import or certificate replay that hits the existing row sets
+`metadata_present` only where it is NULL. The live UTxO set's pool encodings carry the same flags, and
 records written before them decode with the flags unknown.
 
 #### Spend rows
