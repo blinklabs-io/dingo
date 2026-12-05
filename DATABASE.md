@@ -10052,14 +10052,24 @@ remains a per-row `EXISTS` over the already narrowed set.
 `(optional policy, optional name)` patterns, ANDed with `FilterByAsset`, and
 takes the same two forms with the identity conditions ORed. A name without a
 policy resolves through `idx_asset_identity_name`. A pattern with neither
-admits any native asset and drops the identity lookup: with no address bound
-the live holdings drive (`asset_holding` filtered by the spend table, then
-`utxo` by primary key), so outputs holding no asset are never read; with an
-address bound it is a per-row `EXISTS` on the holdings' primary key. UTxO RPC
-`SearchUtxos` sets it for a lone asset pattern without a policy id and for a
-composite predicate bounded by asset patterns (an `all_of` child, or every
-matchable `any_of` branch). With no address bound the holdings drive, so such
-a predicate reads the matching holdings instead of every live output; with an
+admits any native asset and drops the identity lookup: it is always a
+per-row `EXISTS` on the holdings' primary key. With no address bound and no
+selective asset filter (`FilterByAsset` unset, and an `AnyAsset` pattern with
+neither field, or no `AnyAsset` at all) `GetUtxosByAddressWithOrdering` orders
+by the stored creation position (`utxo.created_slot`,
+`utxo.created_block_index`), which equals the producer's position it orders by
+otherwise, and reads `idx_utxo_created_position` in order. A page then stops at
+its limit, and a cursor seeks the index through a leading slot bound, instead
+of reading every live holder or every live output and sorting them before the
+first row; holders are a large share of the live set, so few probes fill a
+page; a page with fewer matches than its limit still reads to the end of the
+live set. With no address bound a selective filter keeps driving from its own
+index and sorts, since
+walking the creation order would visit every live output before a rare match.
+UTxO RPC `SearchUtxos` sets `AnyAsset` for a lone asset pattern without a
+policy id and for a composite predicate bounded by asset patterns (an `all_of`
+child, or every matchable `any_of` branch). With no address bound a name or a
+policy drives from the matching holdings instead of every live output; with an
 address bound the asset patterns are a per-row `EXISTS` over that address's
 outputs. The live UTxO set (`LedgerState.UtxosByAddressBoundedPage`) has no
 asset index and checks it against each decoded output.
