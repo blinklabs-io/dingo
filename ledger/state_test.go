@@ -34,6 +34,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -76,6 +77,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func (ls *LedgerState) rollbackChainAndStateDeferred(ctx context.Context,
+	point ocommon.Point,
+	pubs *pendingPublishes,
+) error {
+	return ls.rollbackChainAndStateDeferredIf(ctx, point, pubs, nil)
+}
 
 // TestCloseStopsForgingScheduler verifies that Close stops ls.Scheduler,
 // not just ls.slotClock/ls.dbWorkerPool. initForge registers the
@@ -2091,19 +2099,6 @@ func TestNextEpochNonceReadyEpoch(t *testing.T) {
 		completeTestShelleyGenesis(cfg).LoadShelleyGenesisFromReader(strings.NewReader(shelleyGenesisJSON)),
 	)
 
-	currentSlot := uint64(1095)
-	provider := newMockSlotTimeProvider(
-		time.Now().Add(-time.Duration(currentSlot)*time.Second),
-		time.Second,
-		100,
-	)
-	clock := NewSlotClock(provider, DefaultSlotClockConfig())
-	clock.nowFunc = func() time.Time {
-		return provider.systemStart.Add(
-			time.Duration(currentSlot) * time.Second,
-		)
-	}
-
 	ls := &LedgerState{
 		currentEra: eras.ShelleyEraDesc,
 		currentEpoch: models.Epoch{
@@ -2121,7 +2116,6 @@ func TestNextEpochNonceReadyEpoch(t *testing.T) {
 				Slot: 1095,
 			},
 		},
-		slotClock: clock,
 		config: LedgerStateConfig{
 			CardanoNodeConfig: cfg,
 			Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -2130,9 +2124,19 @@ func TestNextEpochNonceReadyEpoch(t *testing.T) {
 	ls.syncUpstreamTipSlot.Store(1100)
 	ls.publishSnapshotsLocked()
 
-	readyEpoch, ok := ls.NextEpochNonceReadyEpoch()
-	require.True(t, ok)
-	assert.Equal(t, uint64(11), readyEpoch)
+	synctest.Test(t, func(t *testing.T) {
+		currentSlot := uint64(1095)
+		provider := newMockSlotTimeProvider(
+			time.Now().Add(-time.Duration(currentSlot)*time.Second),
+			time.Second,
+			100,
+		)
+		clock := NewSlotClock(provider, DefaultSlotClockConfig())
+		ls.slotClock = clock
+		readyEpoch, ok := ls.NextEpochNonceReadyEpoch()
+		require.True(t, ok)
+		assert.Equal(t, uint64(11), readyEpoch)
+	})
 }
 
 func TestComputeNextEpochNonceUsesImportedTipAnchor(t *testing.T) {
@@ -2211,19 +2215,6 @@ func TestNextEpochNonceReadyEpochNotReadyBeforeCutoff(t *testing.T) {
 		completeTestShelleyGenesis(cfg).LoadShelleyGenesisFromReader(strings.NewReader(shelleyGenesisJSON)),
 	)
 
-	currentSlot := uint64(1085)
-	provider := newMockSlotTimeProvider(
-		time.Now().Add(-time.Duration(currentSlot)*time.Second),
-		time.Second,
-		100,
-	)
-	clock := NewSlotClock(provider, DefaultSlotClockConfig())
-	clock.nowFunc = func() time.Time {
-		return provider.systemStart.Add(
-			time.Duration(currentSlot) * time.Second,
-		)
-	}
-
 	ls := &LedgerState{
 		currentEra: eras.ShelleyEraDesc,
 		currentEpoch: models.Epoch{
@@ -2241,7 +2232,6 @@ func TestNextEpochNonceReadyEpochNotReadyBeforeCutoff(t *testing.T) {
 				Slot: 1085,
 			},
 		},
-		slotClock: clock,
 		config: LedgerStateConfig{
 			CardanoNodeConfig: cfg,
 			Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -2250,9 +2240,19 @@ func TestNextEpochNonceReadyEpochNotReadyBeforeCutoff(t *testing.T) {
 	ls.syncUpstreamTipSlot.Store(1100)
 	ls.publishSnapshotsLocked()
 
-	readyEpoch, ok := ls.NextEpochNonceReadyEpoch()
-	require.False(t, ok)
-	assert.Equal(t, uint64(0), readyEpoch)
+	synctest.Test(t, func(t *testing.T) {
+		currentSlot := uint64(1085)
+		provider := newMockSlotTimeProvider(
+			time.Now().Add(-time.Duration(currentSlot)*time.Second),
+			time.Second,
+			100,
+		)
+		clock := NewSlotClock(provider, DefaultSlotClockConfig())
+		ls.slotClock = clock
+		readyEpoch, ok := ls.NextEpochNonceReadyEpoch()
+		require.False(t, ok)
+		assert.Equal(t, uint64(0), readyEpoch)
+	})
 }
 
 func TestEmitNextEpochNonceReadyRequiresLedgerTipAtCutoff(t *testing.T) {
@@ -5778,33 +5778,32 @@ func TestLeiosValidationSessionRollsBackStagedCertificateWrites(t *testing.T) {
 // (closeStorageForLiveLifecycleOp) treat an unconfirmed drain as a green light
 // to close and reopen the data directory.
 func TestCloseReturnsErrorWhenDBWorkerPoolDoesNotShutdownInTime(t *testing.T) {
-	origTimeout := CloseDBWorkerPoolShutdownTimeout
-	CloseDBWorkerPoolShutdownTimeout = 10 * time.Millisecond
-	t.Cleanup(func() { CloseDBWorkerPoolShutdownTimeout = origTimeout })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		pool := NewDatabaseWorkerPool(nil, DatabaseWorkerPoolConfig{
+			WorkerPoolSize: 1,
+			TaskQueueSize:  1,
+		})
+		release := make(chan struct{})
+		pool.Submit(DatabaseOperation{
+			OpFunc: func(db *database.Database) error {
+				<-release
+				return nil
+			},
+		})
+		defer close(release)
 
-	pool := NewDatabaseWorkerPool(nil, DatabaseWorkerPoolConfig{
-		WorkerPoolSize: 1,
-		TaskQueueSize:  1,
+		ls := &LedgerState{
+			config: LedgerStateConfig{
+				Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+			dbWorkerPool: pool,
+		}
+
+		err := ls.Close()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "database worker pool")
 	})
-	release := make(chan struct{})
-	pool.Submit(DatabaseOperation{
-		OpFunc: func(db *database.Database) error {
-			<-release
-			return nil
-		},
-	})
-	t.Cleanup(func() { close(release) })
-
-	ls := &LedgerState{
-		config: LedgerStateConfig{
-			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		},
-		dbWorkerPool: pool,
-	}
-
-	err := ls.Close()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "database worker pool")
 }
 
 // TestCloseReturnsErrorWhenBlockProcessingPipelineDoesNotStopInTime covers
@@ -5821,99 +5820,56 @@ func TestCloseReturnsErrorWhenDBWorkerPoolDoesNotShutdownInTime(t *testing.T) {
 func TestCloseReturnsErrorWhenBlockProcessingPipelineDoesNotStopInTime(
 	t *testing.T,
 ) {
-	origTimeout := CloseProcessBlocksDrainTimeout
-	CloseProcessBlocksDrainTimeout = 10 * time.Millisecond
-	t.Cleanup(func() { CloseProcessBlocksDrainTimeout = origTimeout })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{
+			config: LedgerStateConfig{
+				Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+		}
+		ls.processBlocksCancel = func() {}
+		// Simulate an in-flight ledgerProcessBlocks goroutine that outlives the
+		// timeout -- e.g. mid-write on a block when Close is called.
+		ls.processBlocksWG.Add(1)
+		defer ls.processBlocksWG.Done()
 
-	ls := &LedgerState{
-		config: LedgerStateConfig{
-			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		},
-	}
-	ls.processBlocksCancel = func() {}
-	// Simulate an in-flight ledgerProcessBlocks goroutine that outlives the
-	// timeout -- e.g. mid-write on a block when Close is called.
-	ls.processBlocksWG.Add(1)
-	t.Cleanup(ls.processBlocksWG.Done)
-
-	err := ls.Close()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "block-processing pipeline")
+		err := ls.Close()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "block-processing pipeline")
+	})
 }
 
-// TestCloseDoesNotHoldBlockfetchContinuationMutexWhileWaiting verifies that
-// Close releases the continuation scheduling mutex before waiting for the
-// continuation WaitGroup. A worker may need that mutex to complete the request
-// that lets it return, so holding it across the wait deadlocks shutdown.
-//
-// The invariant is asserted directly -- the mutex must be acquirable *while*
-// Close is parked in the wait -- rather than by having a queued worker finish,
-// which passes whether or not Close ever held the mutex.
-// Not t.Parallel: this and the other Close* tests below swap the package-level
-// Close*Timeout tunables.
+// A continuation can need the scheduling mutex to finish. Close must
+// release that mutex while it waits for continuations to finish.
 func TestCloseDoesNotHoldBlockfetchContinuationMutexWhileWaiting(t *testing.T) {
-	origTimeout := CloseBlockfetchDrainTimeout
-	// Generous: the worker is released only after the assertion below, so this
-	// bounds the failure mode rather than the happy path.
-	CloseBlockfetchDrainTimeout = 30 * time.Second
-	t.Cleanup(func() { CloseBlockfetchDrainTimeout = origTimeout })
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{
+			config: LedgerStateConfig{
+				Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+		}
+		proceed := make(chan struct{})
+		release := sync.OnceFunc(func() { close(proceed) })
+		defer release()
+		ls.blockfetchContinuationWG.Go(func() { <-proceed })
 
-	ls := &LedgerState{
-		config: LedgerStateConfig{
-			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		},
-	}
-	schedulingDone := make(chan struct{})
-	ls.blockfetchContinuationSchedulingHook = func() {
-		close(schedulingDone)
-	}
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- ls.Close() }()
+		synctest.Wait()
+		require.True(t, ls.closed.Load())
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned before the continuation finished: %v", err)
+		default:
+		}
 
-	// A continuation worker that stays registered until the test releases it,
-	// so Close cannot leave its wait while the assertion runs. It deliberately
-	// does not touch the mutex: the point is what Close holds, not what the
-	// worker can acquire.
-	proceed := make(chan struct{})
-	ls.blockfetchContinuationWG.Go(func() {
-		<-proceed
+		require.True(t, ls.blockfetchContinuationMu.TryLock(),
+			"Close must release the scheduling mutex before waiting for continuations")
+		ls.blockfetchContinuationMu.Unlock()
+		release()
+		require.NoError(t, <-closeDone)
 	})
-
-	ls.blockfetchContinuationMu.Lock()
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- ls.Close() }()
-	require.Eventually(
-		t,
-		ls.closed.Load,
-		testutil.AsyncWait,
-		time.Millisecond,
-		"Close did not begin before releasing the continuation mutex",
-	)
-	ls.blockfetchContinuationMu.Unlock()
-
-	// The hook fires only after Close has completed the scheduling lock/unlock
-	// pair. The worker remains registered, so Close must still be in its wait.
-	testutil.RequireReceive(
-		t,
-		schedulingDone,
-		testutil.AsyncWait,
-		"Close did not release blockfetchContinuationMu before waiting",
-	)
-	require.True(
-		t,
-		ls.blockfetchContinuationMu.TryLock(),
-		"Close held blockfetchContinuationMu while waiting for continuations",
-	)
-	ls.blockfetchContinuationMu.Unlock()
-
-	// Only now let the worker finish, proving Close was genuinely still waiting
-	// throughout the assertion above.
-	close(proceed)
-	err := testutil.RequireReceive(
-		t,
-		closeDone,
-		testutil.AsyncWait,
-		"Close did not finish after the continuation worker drained",
-	)
-	require.NoError(t, err)
 }
 
 // TestCloseWaitsForBlockProcessingPipelineToActuallyStop is the positive
@@ -5956,18 +5912,17 @@ func TestCloseWaitsForBlockProcessingPipelineToActuallyStop(t *testing.T) {
 }
 
 func TestCloseReplayReturnsWhenPreviousCloseIsStillRunning(t *testing.T) {
-	origTimeout := CloseResultReplayTimeout
-	CloseResultReplayTimeout = 10 * time.Millisecond
-	t.Cleanup(func() { CloseResultReplayTimeout = origTimeout })
-
-	ls := &LedgerState{closeDone: make(chan struct{})}
-	err := ls.Close()
-	require.Error(t, err)
-	assert.Contains(
-		t,
-		err.Error(),
-		"previous ledger state close still in progress",
-	)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{closeDone: make(chan struct{})}
+		err := ls.Close()
+		require.Error(t, err)
+		assert.Contains(
+			t,
+			err.Error(),
+			"previous ledger state close still in progress",
+		)
+	})
 }
 
 // TestCloseStopsDecodePipelineBeforeWaitingForBlockProcessing covers the
@@ -5976,27 +5931,26 @@ func TestCloseReplayReturnsWhenPreviousCloseIsStillRunning(t *testing.T) {
 // is submitted, so stopping the pipeline must close Results before Close
 // waits for the block-processing goroutine.
 func TestCloseStopsDecodePipelineBeforeWaitingForBlockProcessing(t *testing.T) {
-	origTimeout := CloseProcessBlocksDrainTimeout
-	CloseProcessBlocksDrainTimeout = time.Second
-	t.Cleanup(func() { CloseProcessBlocksDrainTimeout = origTimeout })
-
-	ls := &LedgerState{
-		config: LedgerStateConfig{
-			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		},
-		blockPipeline: pipeline.NewBlockPipeline(
-			pipeline.WithTrustedDecodeOnly(),
-			pipeline.WithDecodeWorkers(1),
-		),
-	}
-	require.NoError(t, ls.blockPipeline.Start(t.Context()))
-	ls.processBlocksCancel = func() {}
-	ls.processBlocksWG.Go(func() {
-		for range ls.blockPipeline.Results() {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{
+			config: LedgerStateConfig{
+				Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			},
+			blockPipeline: pipeline.NewBlockPipeline(
+				pipeline.WithTrustedDecodeOnly(),
+				pipeline.WithDecodeWorkers(1),
+			),
 		}
-	})
+		require.NoError(t, ls.blockPipeline.Start(t.Context()))
+		ls.processBlocksCancel = func() {}
+		ls.processBlocksWG.Go(func() {
+			for range ls.blockPipeline.Results() {
+			}
+		})
 
-	require.NoError(t, ls.Close())
+		require.NoError(t, ls.Close())
+	})
 }
 
 // TestReconstructTransitionInfoIgnoresStaleShelleyPParamsUnderByron pins the
@@ -10058,36 +10012,17 @@ func newAlonzoBabbageAtEpoch1Cfg(t *testing.T) *cardano.CardanoNodeConfig {
 	return cfg
 }
 
-// shrinkGatherCoalesceRetryInterval overrides the package-level
-// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam for the
-// duration of the calling test and restores it on cleanup, so these tests
-// must not run in parallel with each other.
-func shrinkGatherCoalesceRetryInterval(
-	t *testing.T,
-	interval time.Duration,
-	attempts int,
-) {
-	t.Helper()
-	prevInterval := gatherCoalesceRetryInterval
-	prevAttempts := gatherCoalesceMaxAttempts
-	gatherCoalesceRetryInterval = interval
-	gatherCoalesceMaxAttempts = attempts
-	t.Cleanup(func() {
-		gatherCoalesceRetryInterval = prevInterval
-		gatherCoalesceMaxAttempts = prevAttempts
-	})
-}
+const (
+	gatherCoalescePassWait = gatherCoalesceRetryInterval * gatherCoalesceMaxAttempts
+	gatherCoalesceGapWait  = gatherCoalesceRetryInterval * gatherCoalesceMaxGapAttempts
+)
 
-// runReaderUntilCleanup runs reader in a goroutine and registers a cleanup
-// that cancels it and waits for it to return. Tests that swap the
-// gatherCoalesce* seams register their restores first, and cleanups run
-// last-registered first, so the reader has exited before any seam is
-// restored.
+// runReaderUntilCleanup starts the reader and waits for it to exit on cleanup.
 func runReaderUntilCleanup(
 	t *testing.T,
 	cancel context.CancelFunc,
 	reader func(),
-) {
+) <-chan struct{} {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
@@ -10102,6 +10037,7 @@ func runReaderUntilCleanup(
 			t.Error("ledgerReadChainIterator did not return after cancel")
 		}
 	})
+	return done
 }
 
 // scriptedGapLedgerReadIterator scripts a fixed sequence of non-blocking
@@ -10136,6 +10072,57 @@ func (s *scriptedGapLedgerReadIterator) Next(
 	return nil, s.ctx.Err()
 }
 
+// gatherGapScript makes a chain with the supplied numbers of empty probes
+// between its consecutive blocks.
+func gatherGapScript(t *testing.T, gaps ...int) []*chain.ChainIteratorResult {
+	t.Helper()
+	var script []*chain.ChainIteratorResult
+	for i := 0; i <= len(gaps); i++ {
+		number := uint64(i) + 1
+		block, point := buildDecodableTestBlock(t, number*10, number)
+		script = append(script, &chain.ChainIteratorResult{Point: point, Block: block})
+		if i < len(gaps) {
+			script = append(script, make([]*chain.ChainIteratorResult, gaps[i])...)
+		}
+	}
+	return script
+}
+
+// receiveGatherResult takes the result already available after the bubble's
+// reader has settled, without advancing its clock into the next retry.
+func receiveGatherResult(
+	t *testing.T,
+	results <-chan readChainResult,
+	message string,
+) readChainResult {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case result := <-results:
+		return result
+	default:
+		t.Fatal(message)
+		return readChainResult{}
+	}
+}
+
+// receiveGatherResultAt checks the expected time against the bubble's clock
+// and bounds a missing result to one additional retry interval.
+func receiveGatherResultAt(
+	t *testing.T,
+	results <-chan readChainResult,
+	start time.Time,
+	elapsed time.Duration,
+	message string,
+) readChainResult {
+	t.Helper()
+	result := testutil.RequireReceive(
+		t, results, elapsed+gatherCoalesceRetryInterval, message,
+	)
+	require.Equal(t, elapsed, time.Since(start))
+	return result
+}
+
 // TestLedgerReadChainIteratorCoalescesGapsDuringBulkReplay is a regression
 // test for confirmed premature-flush defect: the gather loop
 // used to flush a batch the moment a non-blocking iter.Next(false) returned
@@ -10149,63 +10136,43 @@ func (s *scriptedGapLedgerReadIterator) Next(
 // coalescing wait applies. Before the fix, the first gap alone flushed a
 // batch of 1; after it, all five blocks land in one batch.
 func TestLedgerReadChainIteratorCoalescesGapsDuringBulkReplay(t *testing.T) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	// The script below has seven gaps in one pass, and the budget is spent
-	// per pass, so it must cover all of them.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 10)
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
-	block3, point3 := buildDecodableTestBlock(t, 30, 3)
-	block4, point4 := buildDecodableTestBlock(t, 40, 4)
-	block5, point5 := buildDecodableTestBlock(t, 50, 5)
+	synctest.Test(t, func(t *testing.T) {
+		script := gatherGapScript(t, 1, 2, 1, 3)
 
-	script := []*chain.ChainIteratorResult{
-		{Point: point1, Block: block1},
-		nil,
-		{Point: point2, Block: block2},
-		nil,
-		nil,
-		{Point: point3, Block: block3},
-		nil,
-		{Point: point4, Block: block4},
-		nil,
-		nil,
-		nil,
-		{Point: point5, Block: block5},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
+		// Zero-value config: config.GetActiveConnectionFunc is nil and
+		// syncUpstreamTipSlot defaults to 0, so UpstreamTipSlot() returns 0 and
+		// isNearTip is false for every slot -- the "still catching up, or
+		// upstream unknown" default (see isNearTip's doc comment).
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
 
-	// Zero-value config: config.GetActiveConnectionFunc is nil and
-	// syncUpstreamTipSlot defaults to 0, so UpstreamTipSlot() returns 0 and
-	// isNearTip is false for every slot -- the "still catching up, or
-	// upstream unknown" default (see isNearTip's doc comment).
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		resultCh := make(chan readChainResult, 1)
+		start := time.Now()
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		result := receiveGatherResultAt(
+			t, resultCh, start, gatherCoalesceGapWait+7*gatherCoalesceRetryInterval,
+			"reader never delivered a batch",
+		)
+
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(
+			t,
+			result.blocks,
+			5,
+			"gaps during bulk replay should be coalesced into one batch instead "+
+				"of flushing on the very first empty non-blocking check",
+		)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered a batch",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(
-		t,
-		result.blocks,
-		5,
-		"gaps during bulk replay should be coalesced into one batch instead "+
-			"of flushing on the very first empty non-blocking check",
-	)
-	close(result.done)
 }
 
 // TestLedgerReadChainIteratorBoundsCoalesceWaitPerPass pins the coalescing
@@ -10216,57 +10183,47 @@ func TestLedgerReadChainIteratorCoalescesGapsDuringBulkReplay(t *testing.T) {
 // groups, lets one pass hold blockPipelineGatherMutex for batchSize times the
 // budget. Spending one budget per pass bounds that hold to the budget itself.
 //
-// Each gap here is shorter than the budget, so a per-gap budget gathers all
-// four blocks. Spent per pass, the budget runs out in the second gap and the
-// pass flushes the two blocks it has.
+// Each gap fits the single-gap cap, but their sum exceeds the pass budget.
+// A pass whose budget resets at each block gathers all four blocks. A single
+// pass budget runs out in the third gap and flushes the first three blocks.
 func TestLedgerReadChainIteratorBoundsCoalesceWaitPerPass(t *testing.T) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 4)
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
-	block3, point3 := buildDecodableTestBlock(t, 30, 3)
-	block4, point4 := buildDecodableTestBlock(t, 40, 4)
+	synctest.Test(t, func(t *testing.T) {
+		// Each gap fits the gap cap, but all three exceed the pass budget.
+		const gap = gatherCoalesceMaxGapAttempts - 25
+		script := gatherGapScript(t, gap, gap, gap)
 
-	script := []*chain.ChainIteratorResult{
-		{Point: point1, Block: block1},
-		nil, nil, nil,
-		{Point: point2, Block: block2},
-		nil, nil, nil,
-		{Point: point3, Block: block3},
-		nil, nil, nil,
-		{Point: point4, Block: block4},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
 
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		resultCh := make(chan readChainResult, 1)
+		start := time.Now()
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		result := receiveGatherResultAt(
+			t, resultCh, start, gatherCoalescePassWait,
+			"reader did not flush by the pass deadline",
+		)
+
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(
+			t,
+			result.blocks,
+			3,
+			"the coalescing budget must be spent once per gather pass; a "+
+				"budget that resets at every gap lets one pass wait once per "+
+				"block it gathers",
+		)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered a batch",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(
-		t,
-		result.blocks,
-		2,
-		"the coalescing budget must be spent once per gather pass; a "+
-			"budget that resets at every gap lets one pass wait once per "+
-			"block it gathers",
-	)
-	close(result.done)
 }
 
 // TestLedgerReadChainIteratorFlushesWhenChainStopsGrowing pins the per-gap
@@ -10276,51 +10233,41 @@ func TestLedgerReadChainIteratorBoundsCoalesceWaitPerPass(t *testing.T) {
 // outlasts gatherCoalesceMaxGapAttempts, not hold them for the whole pass
 // budget.
 func TestLedgerReadChainIteratorFlushesWhenChainStopsGrowing(t *testing.T) {
-	// Not t.Parallel: swaps the package-level gatherCoalesce* seams.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 100)
-	prevGap := gatherCoalesceMaxGapAttempts
-	gatherCoalesceMaxGapAttempts = 3
-	t.Cleanup(func() { gatherCoalesceMaxGapAttempts = prevGap })
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
-	block3, point3 := buildDecodableTestBlock(t, 30, 3)
+	synctest.Test(t, func(t *testing.T) {
+		// The first gap fits the gap cap; the second exceeds it.
+		script := gatherGapScript(t, 2, gatherCoalesceMaxGapAttempts+1)
 
-	// The first gap fits the gap cap; the second, four probes long, does not.
-	script := []*chain.ChainIteratorResult{
-		{Point: point1, Block: block1},
-		nil, nil,
-		{Point: point2, Block: block2},
-		nil, nil, nil, nil,
-		{Point: point3, Block: block3},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
 
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		resultCh := make(chan readChainResult, 1)
+		start := time.Now()
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		result := receiveGatherResultAt(
+			t, resultCh, start, gatherCoalesceGapWait+2*gatherCoalesceRetryInterval,
+			"reader did not flush by the gap deadline",
+		)
+
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(
+			t,
+			result.blocks,
+			2,
+			"a gap longer than gatherCoalesceMaxGapAttempts must flush the "+
+				"pass even while its per-pass budget remains",
+		)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered a batch",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(
-		t,
-		result.blocks,
-		2,
-		"a gap longer than gatherCoalesceMaxGapAttempts must flush the "+
-			"pass even while its per-pass budget remains",
-	)
-	close(result.done)
 }
 
 // TestLedgerReadChainIteratorGapCapResetsPerBlock is the other side of the
@@ -10328,49 +10275,40 @@ func TestLedgerReadChainIteratorFlushesWhenChainStopsGrowing(t *testing.T) {
 // add up to it. Each gap here fits the cap while their sum does not, and the
 // pass must still gather every block.
 func TestLedgerReadChainIteratorGapCapResetsPerBlock(t *testing.T) {
-	// Not t.Parallel: swaps the package-level gatherCoalesce* seams.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 100)
-	prevGap := gatherCoalesceMaxGapAttempts
-	gatherCoalesceMaxGapAttempts = 3
-	t.Cleanup(func() { gatherCoalesceMaxGapAttempts = prevGap })
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
-	block3, point3 := buildDecodableTestBlock(t, 30, 3)
+	synctest.Test(t, func(t *testing.T) {
+		const gap = gatherCoalesceMaxGapAttempts/2 + 1
+		script := gatherGapScript(t, gap, gap)
 
-	script := []*chain.ChainIteratorResult{
-		{Point: point1, Block: block1},
-		nil, nil,
-		{Point: point2, Block: block2},
-		nil, nil,
-		{Point: point3, Block: block3},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
 
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		resultCh := make(chan readChainResult, 1)
+		start := time.Now()
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		result := receiveGatherResultAt(
+			t, resultCh, start, gatherCoalesceGapWait+2*gap*gatherCoalesceRetryInterval,
+			"reader did not cover two short gaps",
+		)
+
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(
+			t,
+			result.blocks,
+			3,
+			"the gap cap must restart at every gathered block",
+		)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered a batch",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(
-		t,
-		result.blocks,
-		3,
-		"the gap cap must restart at every gathered block",
-	)
-	close(result.done)
 }
 
 // TestLedgerReadChainIteratorNearTipFlushesSingleBlockPromptly confirms the
@@ -10378,47 +10316,39 @@ func TestLedgerReadChainIteratorGapCapResetsPerBlock(t *testing.T) {
 // latency: once isNearTip is true, a solitary new block must still commit
 // immediately rather than wait for a batch that will never fill.
 //
-// The retry interval is deliberately set far larger (minutes) than the
-// receive deadline (seconds) below, so this does not race a tight timing
-// window against scheduler jitter: a correct implementation returns near-
-// instantly regardless of load, while a regressed one that started waiting
-// would still be asleep by the time the deadline below expires.
+// The reader must publish the block without advancing the retry clock.
 func TestLedgerReadChainIteratorNearTipFlushesSingleBlockPromptly(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	shrinkGatherCoalesceRetryInterval(t, 10*time.Minute, 1)
+	t.Parallel()
 
-	block, point := buildDecodableTestBlock(t, 100, 1)
+	synctest.Test(t, func(t *testing.T) {
+		block, point := buildDecodableTestBlock(t, 100, 1)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{
-		ctx:    ctx,
-		script: []*chain.ChainIteratorResult{{Point: point, Block: block}},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{
+			ctx:    ctx,
+			script: []*chain.ChainIteratorResult{{Point: point, Block: block}},
+		}
 
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	// Upstream tip at slot 1: the block's slot (100) is at or past it, so
-	// isNearTip reports "caught up" (see nearUpstreamTip).
-	ls.advanceUpstreamTipSlot(1)
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		// Upstream tip at slot 1: the block's slot (100) is at or past it, so
+		// isNearTip reports "caught up" (see nearUpstreamTip).
+		ls.advanceUpstreamTipSlot(1)
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		resultCh := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
+
+		result := receiveGatherResult(t, resultCh, "a single block at the live tip entered the coalescing wait")
+
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(t, result.blocks, 1)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, 10*time.Second,
-		"single block at live tip did not commit promptly -- looks like it "+
-			"waited on a coalescing batch that will never fill",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(t, result.blocks, 1)
-	close(result.done)
 }
 
 // farUpstreamTipSlot is far enough past the single-digit slots these tests
@@ -10455,7 +10385,11 @@ func (p *pausingGapLedgerReadIterator) Next(
 	// deterministic way to name the first gap without a sync.Once.
 	if idx == 1 {
 		close(p.gapEntered)
-		<-p.resume
+		select {
+		case <-p.resume:
+		case <-p.ctx.Done():
+			return nil, p.ctx.Err()
+		}
 	}
 	if !blocking {
 		return nil, chain.ErrIteratorChainTip
@@ -10489,81 +10423,61 @@ func tryLockGatherMutex(ls *LedgerState) bool {
 func TestLedgerReadChainIteratorHoldsGatherMutexAcrossCoalesceWait(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	//
-	// One attempt, so the pass makes exactly one coalescing wait, and an
-	// interval long enough that the probe below fits comfortably inside
-	// that single wait rather than racing its end.
-	const coalesceWait = 500 * time.Millisecond
-	shrinkGatherCoalesceRetryInterval(t, coalesceWait, 1)
+	t.Parallel()
 
-	block, point := buildDecodableTestBlock(t, 10, 1)
+	for _, mode := range []string{"gap deadline", "cancellation"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &pausingGapLedgerReadIterator{
-		ctx:        ctx,
-		first:      &chain.ChainIteratorResult{Point: point, Block: block},
-		gapEntered: make(chan struct{}),
-		resume:     make(chan struct{}),
+			synctest.Test(t, func(t *testing.T) {
+				block, point := buildDecodableTestBlock(t, 10, 1)
+				ctx, cancel := context.WithCancel(t.Context())
+				iter := &pausingGapLedgerReadIterator{
+					ctx:        ctx,
+					first:      &chain.ChainIteratorResult{Point: point, Block: block},
+					gapEntered: make(chan struct{}),
+					resume:     make(chan struct{}),
+				}
+				ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+				ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+
+				resultCh := make(chan readChainResult, 1)
+				readerDone := runReaderUntilCleanup(t, cancel, func() {
+					ls.ledgerReadChainIterator(ctx, iter, resultCh)
+				})
+				testutil.RequireReceive(t, iter.gapEntered, gatherCoalesceRetryInterval, "reader never reached the chain-tip gap")
+				close(iter.resume)
+				synctest.Wait()
+				require.Empty(t, resultCh)
+				require.False(t, tryLockGatherMutex(ls), "rollback must remain excluded during the coalescing wait")
+
+				if mode == "cancellation" {
+					cancel()
+					synctest.Wait()
+					require.True(t, tryLockGatherMutex(ls), "cancellation must release the gather lock without waiting for a retry")
+					select {
+					case <-readerDone:
+					default:
+						t.Fatal("cancellation did not stop the reader")
+					}
+					require.Empty(t, resultCh, "cancellation must discard the gathered batch")
+					return
+				}
+
+				time.Sleep(gatherCoalesceGapWait - time.Nanosecond)
+				synctest.Wait()
+				require.Empty(t, resultCh, "the gap deadline has not elapsed")
+				require.False(t, tryLockGatherMutex(ls), "rollback must remain excluded until the gap elapses")
+
+				time.Sleep(time.Nanosecond)
+				result := receiveGatherResult(t, resultCh, "reader did not flush at the gap deadline")
+				require.NoError(t, result.err)
+				require.Len(t, result.blocks, 1)
+				require.True(t, tryLockGatherMutex(ls), "the flushed pass must release the gather lock")
+				close(result.done)
+			})
+		})
 	}
-
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
-
-	resultCh := make(chan readChainResult, 1)
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
-	}()
-
-	testutil.RequireReceive(
-		t, iter.gapEntered, testutil.AsyncWait,
-		"reader never reached the chain-tip gap that triggers coalescing",
-	)
-	// Releasing the iterator sends the reader straight into the coalescing
-	// wait: one block is gathered, the batch is under capacity, no attempt
-	// has been spent, and the tip is far away.
-	close(iter.resume)
-
-	require.Never(
-		t,
-		func() bool { return tryLockGatherMutex(ls) },
-		coalesceWait/2,
-		2*time.Millisecond,
-		"blockPipelineGatherMutex.Lock() succeeded while the reader was "+
-			"inside the coalescing wait holding blocks it has not yet "+
-			"submitted -- a concurrent rollback would drain an empty "+
-			"blockPipeline and proceed ahead of them",
-	)
-	// Half the wait has elapsed at most, so the batch cannot have been
-	// delivered yet. A delivery here would mean the probe above ran after
-	// the pass ended rather than during the wait.
-	select {
-	case <-resultCh:
-		t.Fatal(
-			"batch was delivered before the coalescing wait elapsed -- the " +
-				"probe above did not cover the wait",
-		)
-	default:
-	}
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered its coalesced batch",
-	)
-	require.NoError(t, result.err)
-	require.Len(t, result.blocks, 1)
-	close(result.done)
-
-	cancel()
-	testutil.RequireReceive(
-		t, readerDone, testutil.AsyncWait,
-		"ledgerReadChainIterator did not exit after cancellation",
-	)
 }
 
 // TestLedgerReadChainIteratorTakesNoLedgerLockInsideGatherSpan pins the other
@@ -10580,11 +10494,10 @@ func TestLedgerReadChainIteratorHoldsGatherMutexAcrossCoalesceWait(
 func TestLedgerReadChainIteratorTakesNoLedgerLockInsideGatherSpan(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 1)
+	t.Parallel()
 
+	// Use a real deadline here: an unexpected RWMutex wait would keep a
+	// synctest clock from advancing.
 	block, point := buildDecodableTestBlock(t, 10, 1)
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -10704,78 +10617,70 @@ func (p *gatherSpanLockProbe) counts() (int, int, int) {
 func TestLedgerReadChainIteratorTakesNoConnectionLocksInsideGatherSpan(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 5)
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
+	synctest.Test(t, func(t *testing.T) {
+		// The first gap reaches the coalescing branch while the gather lock is held.
+		script := gatherGapScript(t, 1)
 
-	// One gap between two blocks, so the pass enters the coalescing branch --
-	// and therefore evaluates the near-tip term -- with a block already
-	// gathered and the gather read lock held.
-	script := []*chain.ChainIteratorResult{
-		{Point: point1, Block: block1},
-		nil,
-		{Point: point2, Block: block2},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
+		probe := &gatherSpanLockProbe{}
+		connId := testRecycleConnId()
+		ls := &LedgerState{}
+		ls.config = LedgerStateConfig{
+			Logger: testLogger(),
+			GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
+				probe.record(ls, true)
+				return &connId
+			},
+			ConnectionLiveFunc: func(ouroboros.ConnectionId) bool {
+				probe.record(ls, false)
+				return true
+			},
+		}
 
-	probe := &gatherSpanLockProbe{}
-	connId := testRecycleConnId()
-	ls := &LedgerState{}
-	ls.config = LedgerStateConfig{
-		Logger: testLogger(),
-		GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
-			probe.record(ls, true)
-			return &connId
-		},
-		ConnectionLiveFunc: func(ouroboros.ConnectionId) bool {
-			probe.record(ls, false)
-			return true
-		},
-	}
+		resultCh := make(chan readChainResult, 1)
+		start := time.Now()
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		result := receiveGatherResultAt(
+			t, resultCh, start, gatherCoalesceGapWait+gatherCoalesceRetryInterval,
+			"reader never delivered a batch",
+		)
+
+		require.NoError(t, result.err)
+		require.Len(t, result.blocks, 2)
+
+		activeConnCalls, connLiveCalls, insideSpan := probe.counts()
+		// Without these the assertion below would hold vacuously: a pass that
+		// never reads the upstream tip at all never takes the locks either.
+		require.Positive(
+			t,
+			activeConnCalls,
+			"gather pass never read the upstream tip, so this test asserts nothing",
+		)
+		require.Positive(
+			t,
+			connLiveCalls,
+			"gather pass never checked whether the upstream connection is live, "+
+				"so this test asserts nothing",
+		)
+		require.Zero(
+			t,
+			insideSpan,
+			"UpstreamTipSlot ran with blockPipelineGatherMutex held, so the "+
+				"liveLifecycleMu, clientConnIdMutex and connectionsMutex "+
+				"acquisitions it makes are inside the span whose wait "+
+				"coalescing bounds from batchSize and the gatherCoalesce* "+
+				"settings alone",
+		)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered a batch",
-	)
-	require.NoError(t, result.err)
-	require.Len(t, result.blocks, 2)
-	close(result.done)
-
-	activeConnCalls, connLiveCalls, insideSpan := probe.counts()
-	// Without these the assertion below would hold vacuously: a pass that
-	// never reads the upstream tip at all never takes the locks either.
-	require.Positive(
-		t,
-		activeConnCalls,
-		"gather pass never read the upstream tip, so this test asserts nothing",
-	)
-	require.Positive(
-		t,
-		connLiveCalls,
-		"gather pass never checked whether the upstream connection is live, "+
-			"so this test asserts nothing",
-	)
-	require.Zero(
-		t,
-		insideSpan,
-		"UpstreamTipSlot ran with blockPipelineGatherMutex held, so the "+
-			"liveLifecycleMu, clientConnIdMutex and connectionsMutex "+
-			"acquisitions it makes are inside the span whose wait "+
-			"coalescing bounds from batchSize and the gatherCoalesce* "+
-			"settings alone",
-	)
 }
 
 // TestLedgerReadChainIteratorSkipsCoalesceAfterReachingTip covers the case
@@ -10788,44 +10693,38 @@ func TestLedgerReadChainIteratorTakesNoConnectionLocksInsideGatherSpan(
 // distinguishes "catching up and not yet connected" from "was at tip, lost
 // the upstream".
 //
-// The retry interval here is minutes against a seconds-long receive
-// deadline, so a regression cannot pass by winning a timing race: a correct
-// implementation returns near-instantly, a regressed one is still asleep.
+// The reader must publish the block without advancing the retry clock.
 func TestLedgerReadChainIteratorSkipsCoalesceAfterReachingTip(t *testing.T) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	shrinkGatherCoalesceRetryInterval(t, 10*time.Minute, 10)
+	t.Parallel()
 
-	block, point := buildDecodableTestBlock(t, 10, 1)
+	synctest.Test(t, func(t *testing.T) {
+		block, point := buildDecodableTestBlock(t, 10, 1)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{
-		ctx:    ctx,
-		script: []*chain.ChainIteratorResult{{Point: point, Block: block}, nil},
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{
+			ctx:    ctx,
+			script: []*chain.ChainIteratorResult{{Point: point, Block: block}, nil},
+		}
 
-	// No upstream tip: UpstreamTipSlot returns 0 and isNearTip is false for
-	// every slot, exactly as during bulk replay. reachedTip is what tells
-	// the two apart.
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.reachedTip.Store(true)
+		// No upstream tip: UpstreamTipSlot returns 0 and isNearTip is false for
+		// every slot, exactly as during bulk replay. reachedTip is what tells
+		// the two apart.
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		ls.reachedTip.Store(true)
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		resultCh := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
+
+		result := receiveGatherResult(t, resultCh, "a node that already reached tip entered the coalescing wait")
+
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(t, result.blocks, 1)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, 10*time.Second,
-		"a node that already reached tip and then lost its upstream waited "+
-			"on the bulk-replay coalescing batch instead of committing",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(t, result.blocks, 1)
-	close(result.done)
 }
 
 // TestLedgerReadChainIteratorCommitBatchBlocksSkipsEmptyPasses pins the
@@ -10839,58 +10738,54 @@ func TestLedgerReadChainIteratorSkipsCoalesceAfterReachingTip(t *testing.T) {
 func TestLedgerReadChainIteratorCommitBatchBlocksSkipsEmptyPasses(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 2)
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
+	synctest.Test(t, func(t *testing.T) {
+		block1, point1 := buildDecodableTestBlock(t, 10, 1)
+		block2, point2 := buildDecodableTestBlock(t, 20, 2)
 
-	// The leading nil is consumed by the first, non-blocking probe, so that
-	// pass gathers no blocks at all and flushes an empty result. The two
-	// blocks then arrive on the following pass.
-	script := []*chain.ChainIteratorResult{
-		nil,
-		{Point: point1, Block: block1},
-		{Point: point2, Block: block2},
-	}
+		// The leading nil is consumed by the first, non-blocking probe, so that
+		// pass gathers no blocks at all and flushes an empty result. The two
+		// blocks then arrive on the following pass.
+		script := []*chain.ChainIteratorResult{
+			nil,
+			{Point: point1, Block: block1},
+			{Point: point2, Block: block2},
+		}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{ctx: ctx, script: script}
 
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.metrics.init(prometheus.NewRegistry())
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		ls.metrics.init(prometheus.NewRegistry())
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		resultCh := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
+
+		empty := receiveGatherResult(t, resultCh, "reader never delivered the empty pass")
+		require.NoError(t, empty.err)
+		require.Empty(t, empty.blocks)
+		require.Zero(
+			t,
+			readCommitBatchBlocksSampleCount(t, ls),
+			"an empty gather pass must not be recorded as a commit",
+		)
+		close(empty.done)
+
+		batch := testutil.RequireReceive(
+			t, resultCh, testutil.AsyncWait,
+			"reader never delivered the gathered batch",
+		)
+		require.NoError(t, batch.err)
+		require.Len(t, batch.blocks, 2)
+		count, sum := readCommitBatchBlocks(t, ls)
+		require.Equal(t, uint64(1), count)
+		require.InDelta(t, 2.0, sum, 0.0001)
+		close(batch.done)
 	})
-
-	empty := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered the empty pass",
-	)
-	require.NoError(t, empty.err)
-	require.Empty(t, empty.blocks)
-	require.Zero(
-		t,
-		readCommitBatchBlocksSampleCount(t, ls),
-		"an empty gather pass must not be recorded as a commit",
-	)
-	close(empty.done)
-
-	batch := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered the gathered batch",
-	)
-	require.NoError(t, batch.err)
-	require.Len(t, batch.blocks, 2)
-	count, sum := readCommitBatchBlocks(t, ls)
-	require.Equal(t, uint64(1), count)
-	require.InDelta(t, 2.0, sum, 0.0001)
-	close(batch.done)
 }
 
 func readCommitBatchBlocks(
@@ -10913,21 +10808,11 @@ func readCommitBatchBlocksSampleCount(
 	return count
 }
 
-// countingGapLedgerReadIterator returns one block and then reports a
-// chain-tip gap on every later non-blocking call, recording how many such
-// probes were made and how many of them ran while blockPipelineGatherMutex
-// was held. A real iterator's Next takes chain.Chain's tip mutex and the
-// chain manager's read lock (chain.Chain.iterNext), so each in-span probe is
-// one acquisition of the lock the block-append path holds -- the term
-// the coalescing bound has to account for separately from the
-// sleeping, because unlike the near-tip terms it cannot be hoisted out of
-// the span.
+// countingGapLedgerReadIterator counts the tip probes that contend for
+// chain locks while the gather mutex is held.
 type countingGapLedgerReadIterator struct {
-	ctx    context.Context
-	first  *chain.ChainIteratorResult
+	*scriptedGapLedgerReadIterator
 	ls     *LedgerState
-	mu     sync.Mutex
-	calls  int
 	probes int
 	inSpan int
 }
@@ -10935,125 +10820,72 @@ type countingGapLedgerReadIterator struct {
 func (c *countingGapLedgerReadIterator) Next(
 	blocking bool,
 ) (*chain.ChainIteratorResult, error) {
-	c.mu.Lock()
-	idx := c.calls
-	c.calls++
-	c.mu.Unlock()
-	if idx == 0 {
-		return c.first, nil
-	}
-	if !blocking {
-		// Probe for the write lock before answering, so the sample
-		// describes the span the reader is actually inside when it
-		// makes this call rather than the moment after it returns.
-		held := !tryLockGatherMutex(c.ls)
-		c.mu.Lock()
+	next, err := c.scriptedGapLedgerReadIterator.Next(blocking)
+	if !blocking && errors.Is(err, chain.ErrIteratorChainTip) {
 		c.probes++
-		if held {
+		if !tryLockGatherMutex(c.ls) {
 			c.inSpan++
 		}
-		c.mu.Unlock()
-		return nil, chain.ErrIteratorChainTip
 	}
-	<-c.ctx.Done()
-	return nil, c.ctx.Err()
+	return next, err
 }
 
-func (c *countingGapLedgerReadIterator) counts() (int, int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.probes, c.inSpan
-}
-
-// TestLedgerReadChainIteratorBoundsChainProbesPerCoalescePass pins the
-// multiplier in the coalescing bound. The sleeping is
-// bounded by the gatherCoalesce* settings, but each retry also re-probes the
-// iterator while blockPipelineGatherMutex is still held, and that probe
-// reaches chain.Chain.iterNext's c.mutex -- the lock addBlockInternal and
-// addRawBlocks hold to advance the tip. The number of those acquisitions is
-// what the documented worst case multiplies by, so it is the part a later
-// change can silently inflate.
-//
-// A gap that never resolves must therefore cost exactly
-// gatherCoalesceMaxAttempts+1 probes: the one that first reports the tip,
-// plus one per retry the budget allows. Dropping the
-// coalesceAttempts < gatherCoalesceMaxAttempts term in place makes the
-// reader probe forever and never deliver the batch.
+// TestLedgerReadChainIteratorBoundsChainProbesPerCoalescePass pins the number
+// of chain lock acquisitions in a coalescing pass. Each retry re-probes
+// chain.Chain.iterNext under the gather lock, taking the same tip mutex that
+// block appends need. Three individually short gaps exhaust the whole pass's
+// budget. The last unsuccessful probe causes the pass to flush.
 func TestLedgerReadChainIteratorBoundsChainProbesPerCoalescePass(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level
-	// gatherCoalesceRetryInterval/gatherCoalesceMaxAttempts seam via
-	// shrinkGatherCoalesceRetryInterval.
-	const attempts = 4
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, attempts)
+	t.Parallel()
 
-	block, point := buildDecodableTestBlock(t, 10, 1)
+	synctest.Test(t, func(t *testing.T) {
+		const gap = gatherCoalesceMaxGapAttempts - 25
+		script := gatherGapScript(t, gap, gap, gap)
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+		ctx, cancel := context.WithCancel(t.Context())
+		ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
+		ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		iter := &countingGapLedgerReadIterator{
+			scriptedGapLedgerReadIterator: &scriptedGapLedgerReadIterator{
+				ctx: ctx, script: script,
+			},
+			ls: ls,
+		}
 
-	ls := &LedgerState{config: LedgerStateConfig{Logger: testLogger()}}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		resultCh := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
 
-	iter := &countingGapLedgerReadIterator{
-		ctx:   ctx,
-		first: &chain.ChainIteratorResult{Point: point, Block: block},
-		ls:    ls,
-	}
-
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		time.Sleep(gatherCoalescePassWait)
+		result := receiveGatherResult(t, resultCh, "reader kept probing past the per-pass budget")
+		require.NoError(t, result.err)
+		require.False(t, result.rollback)
+		require.Len(t, result.blocks, 3)
+		require.Equal(t, gatherCoalesceMaxAttempts+1, iter.probes)
+		require.Equal(t, iter.probes, iter.inSpan, "every coalesce probe must run under the gather lock")
+		close(result.done)
 	})
-
-	// The whole pass is attempts*1ms of sleeping, so a deadline in seconds
-	// separates "flushed after exhausting the budget" from "still retrying"
-	// without racing scheduler jitter.
-	result := testutil.RequireReceive(
-		t, resultCh, 10*time.Second,
-		"reader never flushed its batch -- the coalesce budget did not "+
-			"stop the retry loop, so the probe count the documented bound "+
-			"multiplies by is unbounded",
-	)
-	require.NoError(t, result.err)
-	require.False(t, result.rollback)
-	require.Len(t, result.blocks, 1)
-	close(result.done)
-
-	probes, inSpan := iter.counts()
-	require.Equal(
-		t, attempts+1, probes,
-		"a gap that never resolves must cost one chain probe to find the "+
-			"tip plus one per allowed retry; the worst case "+
-			"counts gatherCoalesceMaxAttempts probes per pass on that basis",
-	)
-	require.Equal(
-		t, probes, inSpan,
-		"every coalesce probe must run with blockPipelineGatherMutex held "+
-			"-- that is what makes each one an acquisition of the chain tip "+
-			"lock inside the span, and what the bound has to account for",
-	)
 }
 
-// TestWindowedRewindConvergesWhilePrimaryChainExtends pins the descent
-// schedule in rollbackPrimaryChainInSecurityParamWindows against a primary
-// chain that keeps growing underneath it, which is what a recovery rewind
-// races with on a syncing node: blockfetch appends to the chain under
-// chainsyncMutex while the ledger pipeline runs recovery under
-// transactionEventMutex, so nothing serialises the two.
-//
-// The function used to read the chain tip once and then derive every
-// intermediate target as snapshot-n*window. One block appended after that
-// snapshot makes the next target window+1 below the chain's live tip, and
-// Chain.Rollback refuses it as exceeding K. The whole rewind then fails, the
-// pipeline restarts, and recovery recomputes the same doomed schedule against
-// a tip that has grown further --, where that loop ran for nine
-// hours and 1150 restarts without the chain ever being truncated.
-//
-// Each step must therefore be derived from the chain's live tip, so it is a
-// legal K-bounded rollback by construction no matter how far the chain has
-// advanced since the rewind began.
+type observingRewindTipDB struct {
+	ledgerdb.LedgerDB
+	afterRead func() error
+}
+
+func (db observingRewindTipDB) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
+	tip, err := db.LedgerDB.GetTip(txn)
+	if err != nil {
+		return tip, err
+	}
+	return tip, db.afterRead()
+}
+
+// TestWindowedRewindConvergesWhilePrimaryChainExtends verifies that each retry
+// chooses a new target from the live chain when an append puts the previously
+// validated target outside the rollback window.
 func TestWindowedRewindConvergesWhilePrimaryChainExtends(t *testing.T) {
 	t.Parallel()
 
@@ -11084,6 +10916,7 @@ func TestWindowedRewindConvergesWhilePrimaryChainExtends(t *testing.T) {
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
 	ls.metrics.init(prometheus.NewRegistry())
 	// SecurityParam() is era-derived; without this the Byron fallback window
 	// dwarfs the chain and no intermediate step is ever taken.
@@ -11095,32 +10928,35 @@ func TestWindowedRewindConvergesWhilePrimaryChainExtends(t *testing.T) {
 		"rewind window must match the chain manager's k",
 	)
 
-	// Extend the primary chain by one block on every windowed-rewind loop
-	// iteration, mimicking blockfetch appending while recovery descends.
-	// beforeWindowedRewindStep runs synchronously inside
-	// rollbackPrimaryChainInSecurityParamWindows at the top of every loop
-	// iteration, so an append here is guaranteed to land during a step the
-	// rewind is actually taking -- not merely likely to, the way a
-	// separately scheduled goroutine racing the rewind would only
-	// probabilistically overlap it, with no guarantee it is ever scheduled
-	// between the rewind starting and returning. One block per step is
-	// slower than the window each step covers, so a rewind that re-reads
-	// the live tip still converges.
-	var stepCount int
-	ls.beforeWindowedRewindStep = func() {
-		stepCount++
-		tip := pc.Tip()
-		next := chain.RawBlock{
-			Slot: tip.Point.Slot + 1,
-			Hash: testHashBytes(
-				fmt.Sprintf("windowed-race-append-%d", stepCount),
-			),
-			BlockNumber: tip.BlockNumber + 1,
-			Type:        1,
-			PrevHash:    tip.Point.Hash,
-			Cbor:        []byte{0x80},
-		}
-		require.NoError(t, pc.AddRawBlocks(context.Background(), []chain.RawBlock{next}))
+	// The durable-tip read follows ValidateRollback and runs outside the
+	// chain locks. Grow the chain there once per step, then leave it fixed
+	// while recovery retries that step against the new tip.
+	var lastAppendedSlot uint64
+	var appends, retries int
+	originalDB := ls.ldb
+	defer func() { ls.ldb = originalDB }()
+	ls.ldb = observingRewindTipDB{
+		LedgerDB: ls.ledgerDB(),
+		afterRead: func() error {
+			tip := pc.Tip()
+			if tip.Point.Slot == lastAppendedSlot {
+				retries++
+				return nil
+			}
+			appends++
+			next := chain.RawBlock{
+				Slot: tip.Point.Slot + 1,
+				Hash: testHashBytes(
+					fmt.Sprintf("windowed-race-append-%d", appends),
+				),
+				BlockNumber: tip.BlockNumber + 1,
+				Type:        1,
+				PrevHash:    tip.Point.Hash,
+				Cbor:        []byte{0x80},
+			}
+			lastAppendedSlot = next.Slot
+			return pc.AddRawBlocks(t.Context(), []chain.RawBlock{next})
+		},
 	}
 
 	target := ocommon.NewPoint(raw[0].Slot, raw[0].Hash)
@@ -11140,16 +10976,9 @@ func TestWindowedRewindConvergesWhilePrimaryChainExtends(t *testing.T) {
 		committed,
 		"a descent that reached its target committed its steps",
 	)
-	// The hook is called from inside the rewind's own loop, so every call it
-	// receives is by construction a step the rewind is actively taking; the
-	// loop must take at least one such step to reach a target this far
-	// behind the seeded chain. This is therefore a guaranteed fact about the
-	// run rather than a probability the scheduler could fail to realize.
-	require.Positive(
-		t,
-		stepCount,
-		"the windowed rewind must take at least one step that extends the chain",
-	)
+	require.Equal(t, target, pc.Tip().Point)
+	require.Greater(t, appends, 1, "the chain must grow during multiple steps")
+	require.Positive(t, retries, "recovery must retry after the chain grows")
 }
 
 func TestRollbackRequeuesRewardPrecompute(t *testing.T) {
@@ -11467,11 +11296,7 @@ func TestRollbackFailureDuringCloseDoesNotRestoreRewardPrecompute(
 		cutoffSlot: 300,
 	}
 	injected := errors.New("injected rollback failure during close")
-	ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point,
-		uint64,
-		ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
+	observeLedgerTruncation(ls, func() error {
 		// Close marks the ledger closed and discards queued precompute
 		// work while this transaction is still open.
 		ls.closed.Store(true)
@@ -11479,8 +11304,8 @@ func TestRollbackFailureDuringCloseDoesNotRestoreRewardPrecompute(
 		ls.rewardPrecomputePending = nil
 		ls.rewardPrecomputeRetry = nil
 		ls.rewardPrecomputeMu.Unlock()
-		return ochainsync.Tip{}, nil, injected
-	}
+		return injected
+	})
 
 	err := ls.rollbackWithBlocks(context.Background(), fixture.ancestorTip.Point, nil, false)
 
@@ -11515,11 +11340,16 @@ func TestLedgerStateStartQueuesStartupRewardPrecompute(t *testing.T) {
 		pparamsCbor, 0, 0, eras.ShelleyEraDesc.Id, nil,
 	))
 
+	genesisConfig := newTestShelleyGenesisCfg(t)
+	genesisConfig.ByronGenesisHash = strings.Repeat("42", 32)
+	genesisConfig.ShelleyGenesis().InitialFunds = map[string]uint64{
+		"60" + strings.Repeat("01", 28): 1_000_000,
+	}
 	ls, err := NewLedgerState(LedgerStateConfig{
 		Database:          db,
 		UtxoSet:           OpenLiveSetForTest(t, db),
 		ChainManager:      cm,
-		CardanoNodeConfig: newTestShelleyGenesisCfg(t),
+		CardanoNodeConfig: genesisConfig,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	require.NoError(t, err)
@@ -11529,33 +11359,19 @@ func TestLedgerStateStartQueuesStartupRewardPrecompute(t *testing.T) {
 
 	// Occupy the precompute worker slot before Start. queueRewardPrecompute
 	// hands the event to a worker goroutine that clears
-	// rewardPrecomputePending under the same mutex, so a worker that reaches
-	// the mutex before the hook leaves nothing for the hook to observe. With
-	// the slot taken the queued round stays pending, which is what Start owes
-	// the in-progress epoch.
+	// rewardPrecomputePending under the same mutex. With the slot occupied,
+	// Start leaves the in-progress epoch queued for the running worker.
 	ls.rewardPrecomputeMu.Lock()
 	ls.rewardPrecomputeRunning = true
 	ls.rewardPrecomputeMu.Unlock()
 
-	startupQueued := make(chan struct{})
-	ls.startupRewardPrecomputeHook = func() {
-		ls.rewardPrecomputeMu.Lock()
-		pending := ls.rewardPrecomputePending
-		var queued event.EpochTransitionEvent
-		if pending != nil {
-			queued = *pending
-		}
-		ls.rewardPrecomputeMu.Unlock()
-		require.NotNil(
-			t, pending, "Start must queue the established current epoch",
-		)
-		require.Equal(t, uint64(0), queued.NewEpoch)
-		require.Equal(t, nonce, queued.EpochNonce)
-		close(startupQueued)
-	}
-
-	_ = ls.Start(t.Context())
-	testutil.RequireReceive(t, startupQueued, 2*time.Second, "startup precompute queued")
+	require.NoError(t, ls.Start(t.Context()))
+	ls.rewardPrecomputeMu.Lock()
+	defer ls.rewardPrecomputeMu.Unlock()
+	queued := ls.rewardPrecomputePending
+	require.NotNil(t, queued, "Start must queue the established current epoch")
+	require.Equal(t, uint64(0), queued.NewEpoch)
+	require.Equal(t, nonce, queued.EpochNonce)
 }
 
 const (
@@ -12210,7 +12026,7 @@ func TestRollbackRestore_LeavesRealPreExistingModelCorrectlyResolvedAsNotSynthet
 	// A clearedEpoch marker exists (from the first tracked update after
 	// these markers were introduced), even though the real model has
 	// actually been in force since before that epoch.
-	require.NoError(t, database.SetSyntheticV2CostModelClearedEpoch(db, nil, 5))
+	require.NoError(t, store.SetSyncState(database.SyntheticV2CostModelClearedEpochSyncKey, "5", nil))
 	require.NoError(
 		t,
 		store.SetSyncState(database.SyntheticV2CostModelSyncKey, "false", nil),

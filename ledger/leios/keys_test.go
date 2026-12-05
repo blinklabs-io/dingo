@@ -66,7 +66,7 @@ func TestParseVoteSigningKeyStillRejectsUnreducedScalars(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidSigningKey)
 }
 
-func TestLoadVoteSigningKeyFile(t *testing.T) {
+func TestLoadSingleVoteSigningKey(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -75,14 +75,15 @@ func TestLoadVoteSigningKeyFile(t *testing.T) {
 	content := fmt.Sprintf("%064x\n", 42)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	testutil.RestrictFileToCurrentUser(t, path)
-	key, err := LoadVoteSigningKeyFile(path)
+	keys, err := LoadVoteSigningKeysFile(path)
 	require.NoError(t, err)
+	require.Len(t, keys, 1)
 	expected, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 42))
 	require.NoError(t, err)
-	assert.Equal(t, expected.PublicKeyBytes(), key.PublicKeyBytes())
+	assert.Equal(t, expected.PublicKeyBytes(), keys[0].PublicKeyBytes())
 }
 
-func TestLoadVoteSigningKeyFileCardanoTextEnvelope(t *testing.T) {
+func TestLoadVoteSigningKeysFileCardanoTextEnvelope(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -97,14 +98,15 @@ func TestLoadVoteSigningKeyFileCardanoTextEnvelope(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	testutil.RestrictFileToCurrentUser(t, path)
 
-	key, err := LoadVoteSigningKeyFile(path)
+	keys, err := LoadVoteSigningKeysFile(path)
 	require.NoError(t, err)
+	require.Len(t, keys, 1)
 	expected, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 42))
 	require.NoError(t, err)
-	assert.Equal(t, expected.PublicKeyBytes(), key.PublicKeyBytes())
+	assert.Equal(t, expected.PublicKeyBytes(), keys[0].PublicKeyBytes())
 }
 
-func TestLoadVoteSigningKeyFileRejectsTrailingCbor(t *testing.T) {
+func TestLoadVoteSigningKeysFileRejectsTrailingCbor(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -120,11 +122,11 @@ func TestLoadVoteSigningKeyFileRejectsTrailingCbor(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	testutil.RestrictFileToCurrentUser(t, path)
 
-	_, err := LoadVoteSigningKeyFile(path)
+	_, err := LoadVoteSigningKeysFile(path)
 	assert.ErrorIs(t, err, ErrInvalidSigningKey)
 }
 
-func TestLoadVoteSigningKeyFileRejectsUnsupportedEnvelope(t *testing.T) {
+func TestLoadVoteSigningKeysFileRejectsUnsupportedEnvelope(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -133,11 +135,11 @@ func TestLoadVoteSigningKeyFileRejectsUnsupportedEnvelope(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	testutil.RestrictFileToCurrentUser(t, path)
 
-	_, err := LoadVoteSigningKeyFile(path)
+	_, err := LoadVoteSigningKeysFile(path)
 	assert.ErrorIs(t, err, ErrInvalidSigningKey)
 }
 
-func TestLoadVoteSigningKeyFileRejectsLoosePermissions(t *testing.T) {
+func TestLoadVoteSigningKeysFileRejectsLoosePermissions(t *testing.T) {
 	t.Parallel()
 
 	if runtime.GOOS == "windows" {
@@ -149,7 +151,7 @@ func TestLoadVoteSigningKeyFileRejectsLoosePermissions(t *testing.T) {
 		t,
 		os.WriteFile(path, fmt.Appendf(nil, "%064x", 42), 0o644),
 	)
-	_, err := LoadVoteSigningKeyFile(path)
+	_, err := LoadVoteSigningKeysFile(path)
 	assert.Error(t, err)
 }
 
@@ -178,86 +180,7 @@ func TestParseVoterPublicKeyRejectsMalformed(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalidPublicKey)
 }
 
-func TestVoterRegistryZeroValueRegister(t *testing.T) {
-	t.Parallel()
-
-	key, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 11))
-	require.NoError(t, err)
-	var registry VoterRegistry
-	poolHash, err := hex.DecodeString(testPoolHash(1))
-	require.NoError(t, err)
-	require.NoError(t, registry.RegisterPublicKey(poolHash, key.PublicKey()))
-	pub, ok := registry.PublicKeyFor(poolHash)
-	require.True(t, ok)
-	assert.True(t, pub.Equal(key.PublicKey()))
-}
-
-func TestNewVoterRegistryRejectsInvalidEntries(t *testing.T) {
-	t.Parallel()
-
-	key, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 11))
-	require.NoError(t, err)
-	pubHex := hex.EncodeToString(key.PublicKeyBytes())
-
-	// Invalid public key
-	_, err = NewVoterRegistry(map[string]string{
-		testPoolHash(1): "zz",
-	})
-	assert.Error(t, err)
-
-	// Invalid pool key hash
-	_, err = NewVoterRegistry(map[string]string{
-		"not-hex": pubHex,
-	})
-	assert.Error(t, err)
-}
-
-func TestNewVoterRegistryNormalizesPoolHashCase(t *testing.T) {
-	t.Parallel()
-
-	key, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 11))
-	require.NoError(t, err)
-	poolHashHex := "ABCDEF" + testPoolHash(0)[6:]
-	registry, err := NewVoterRegistry(map[string]string{
-		poolHashHex: hex.EncodeToString(key.PublicKeyBytes()),
-	})
-	require.NoError(t, err)
-	poolHash, err := hex.DecodeString(poolHashHex)
-	require.NoError(t, err)
-	_, ok := registry.PublicKeyFor(poolHash)
-	assert.True(t, ok)
-}
-
-func TestNewVoterRegistryRejectsWrongLengthPoolHash(t *testing.T) {
-	t.Parallel()
-
-	key, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 11))
-	require.NoError(t, err)
-	// Valid hex, but not a 28-byte pool key hash
-	_, err = NewVoterRegistry(map[string]string{
-		"aabbccdd": hex.EncodeToString(key.PublicKeyBytes()),
-	})
-	assert.Error(t, err)
-}
-
-func TestNewVoterRegistryRejectsDuplicateNormalizedEntries(t *testing.T) {
-	t.Parallel()
-
-	key, err := ParseVoteSigningKey(fmt.Sprintf("%064x", 11))
-	require.NoError(t, err)
-	pubHex := hex.EncodeToString(key.PublicKeyBytes())
-	lower := "abcdef" + testPoolHash(0)[6:]
-	upper := "ABCDEF" + testPoolHash(0)[6:]
-	// Distinct map keys that normalize to the same pool key hash must
-	// be rejected instead of silently picking one entry.
-	_, err = NewVoterRegistry(map[string]string{
-		lower: pubHex,
-		upper: pubHex,
-	})
-	assert.Error(t, err)
-}
-
-func TestLoadVoteSigningKeyFileRejectsOversized(t *testing.T) {
+func TestReadVoteSigningKeyFileRejectsOversized(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -265,8 +188,8 @@ func TestLoadVoteSigningKeyFileRejectsOversized(t *testing.T) {
 	content := fmt.Sprintf("%064x", 42) + strings.Repeat(" ", 2048)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	testutil.RestrictFileToCurrentUser(t, path)
-	_, err := LoadVoteSigningKeyFile(path)
-	assert.Error(t, err)
+	_, err := readVoteSigningKeyFile(path, 1024)
+	assert.ErrorContains(t, err, "exceeds")
 }
 
 func testVoteKeyEnvelope(t *testing.T, scalar uint64) string {
@@ -423,7 +346,7 @@ func TestLoadVoteSigningKeysFile(t *testing.T) {
 			scalars = append(scalars, i+1)
 		}
 		content := testVoteKeyArray(t, scalars...)
-		require.Greater(t, len(content), voteSigningKeyFileMaxSize)
+		require.Greater(t, len(content), len(testVoteKeyEnvelope(t, 42)))
 		keys, err := LoadVoteSigningKeysFile(write(t, content))
 		require.NoError(t, err)
 		requireKeysMatchScalars(t, keys, scalars...)

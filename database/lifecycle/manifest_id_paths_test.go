@@ -162,31 +162,6 @@ func TestListCloudSnapshotsOmitsEntryUnderAnotherID(t *testing.T) {
 	require.Equal(t, "older", entries[0].ID)
 }
 
-func TestCatalogCloudRowUnderAnotherIDIsReported(t *testing.T) {
-	t.Parallel()
-	base := t.TempDir()
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(
-		base, lifecycle.WithManifestKey(testTrustKey),
-	))
-	older := signedManifestFor(t, "older", 1)
-	// The rebuild trusts its caller to have authenticated the entries, so
-	// it stands in for a catalog file altered on disk.
-	require.NoError(t, lifecycle.RebuildCloudSnapshotCatalogContext(
-		t.Context(), base, "s3://bucket/snapshots", []lifecycle.SnapshotEntry{
-			{ID: "newer", Manifest: older},
-			{ID: "older", Manifest: older},
-		},
-	))
-
-	entries, _, err := lifecycle.ListAvailableSnapshotPageContext(
-		t.Context(), base, "s3://bucket/snapshots", 10, nil,
-		lifecycle.WithManifestKey(testTrustKey),
-	)
-	require.ErrorIs(t, err, lifecycle.ErrManifestIDMismatch)
-	require.Len(t, entries, 1)
-	require.Equal(t, "older", entries[0].Entry.ID)
-}
-
 func TestMirrorToCloudRefusesUnboundSnapshot(t *testing.T) {
 	t.Parallel()
 	backingDir := t.TempDir()

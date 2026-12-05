@@ -32,9 +32,8 @@ import (
 // writes and for the GC worker. A write calls Database.SetLeiosEB, which can
 // block indefinitely on a stuck or slow store, and that must never hang a
 // graceful shutdown or a live restore; the wait is abandoned and the caller
-// told the drain is unconfirmed. Package-level var (not const) so tests can
-// shrink it instead of running a real multi-second timeout.
-var leiosPersistShutdownDrainTimeout = 5 * time.Second
+// told the drain is unconfirmed.
+const leiosPersistShutdownDrainTimeout = 5 * time.Second
 
 // ErrLeiosPersistDrainUnconfirmed is returned when a bounded wait gives up
 // before confirming that in-flight endorser-block writes finished and the GC

@@ -1259,7 +1259,7 @@ func newFIFORevalidationBenchmarkPool(
 		cleanupOnce.Do(eventBus.Close)
 	}
 	b.Cleanup(cleanup)
-	pool, err := NewMempool(MempoolConfig{
+	pool, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:        eventBus,
 		PromRegistry:    prometheus.NewRegistry(),

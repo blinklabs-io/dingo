@@ -227,9 +227,8 @@ type Config struct {
 	// This is the single source of truth for all configuration fields.
 	cfg *internalconfig.Config
 
-	// mempoolCapacitySet records an explicit capacity (WithMempoolCapacity, a
-	// WithPluginSelection mempool config carrying one, or a loaded internal
-	// config), so the Leios default never replaces it.
+	// mempoolCapacitySet records capacity supplied through a mempool plugin
+	// selection or loaded configuration, so the Leios default never replaces it.
 	mempoolCapacitySet bool
 
 	// mempoolCapacityLeiosDefault records that the Leios mempool capacity
@@ -1218,6 +1217,10 @@ func (c *Config) syncCompatFields() {
 		hostplugin.CapabilityAPIMcp:    c.cfg.Plugins.API.Mcp,
 		hostplugin.CapabilityAPIOgmios: c.cfg.Plugins.API.Ogmios,
 	}
+	backup := c.cfg.Plugins.Storage.Backup
+	if backup.Provider != "" || len(backup.Config) > 0 {
+		c.pluginSelections[hostplugin.CapabilityStorageBackup] = backup
+	}
 }
 
 // pluginSelection returns the selection for capability. Built-in capabilities
@@ -1284,6 +1287,8 @@ func WithPluginSelection(
 			c.cfg.Plugins.Storage.Blob = selection
 		case hostplugin.CapabilityStorageMetadata.Name():
 			c.cfg.Plugins.Storage.Metadata = selection
+		case hostplugin.CapabilityStorageBackup.Name():
+			c.cfg.Plugins.Storage.Backup = selection
 		case hostplugin.CapabilityStorageImmutable.Name():
 			c.cfg.Plugins.Storage.Immutable = selection
 		case hostplugin.CapabilityConsensus.Name():
@@ -1509,20 +1514,6 @@ func WithDatabasePath(dataDir string) ConfigOptionFunc {
 	}
 }
 
-// WithBlobPlugin specifies the blob storage plugin to use.
-func WithBlobPlugin(plugin string) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Storage.Blob.Provider = plugin
-	}
-}
-
-// WithMetadataPlugin specifies the metadata storage plugin to use.
-func WithMetadataPlugin(plugin string) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Storage.Metadata.Provider = plugin
-	}
-}
-
 // WithIntersectPoints specifies intersect point(s) for the initial chainsync. The default is to start at chain genesis
 func WithIntersectPoints(points []ocommon.Point) ConfigOptionFunc {
 	return func(c *Config) {
@@ -1571,14 +1562,6 @@ func WithMetricExportEnabled(enabled bool) ConfigOptionFunc {
 func WithMetricExportNetworkAttributes(enabled bool) ConfigOptionFunc {
 	return func(c *Config) {
 		c.metricExportNetworkDisabled = !enabled
-	}
-}
-
-// WithProcessTracingOwner controls whether this node installs and removes the
-// process-global OpenTelemetry provider and block-tracing configuration.
-func WithProcessTracingOwner(enabled bool) ConfigOptionFunc {
-	return func(c *Config) {
-		c.processTracingOwner = enabled
 	}
 }
 
@@ -1642,13 +1625,6 @@ func WithUtxorpcTlsCertFilePath(path string) ConfigOptionFunc {
 func WithUtxorpcTlsKeyFilePath(path string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.TlsKeyFilePath = path
-	}
-}
-
-// WithUtxorpcPort specifies the port to use for the gRPC API listener. 0 disables the server.
-func WithUtxorpcPort(port uint) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.API.Utxorpc.Config["port"] = port
 	}
 }
 
@@ -1763,15 +1739,6 @@ func WithShutdownTimeout(timeout time.Duration) ConfigOptionFunc {
 	}
 }
 
-// WithMempoolCapacity sets the mempool capacity (in bytes)
-func WithMempoolCapacity(capacity int64) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Mempool.Config["capacity"] = capacity
-		c.mempoolCapacitySet = true
-		c.mempoolCapacityLeiosDefault = false
-	}
-}
-
 // WithMempoolCapacityDefaulted records that the capacity in the mempool plugin
 // selection is the Leios default rather than one the operator set. Only that
 // default follows whether the epoch's Leios committee can reach its quorum;
@@ -1787,29 +1754,6 @@ func WithMempoolCapacityDefaulted(defaulted bool) ConfigOptionFunc {
 // Leios default, which follows the committee's quorum.
 func (c *Config) MempoolCapacityLeiosDefault() bool {
 	return c.mempoolCapacityLeiosDefault
-}
-
-// WithEvictionWatermark sets the mempool eviction watermark
-// as a fraction of capacity [0.0-1.0). When a new TX would
-// push the mempool past this fraction, oldest TXs are evicted
-// to make room. A value of 0 disables eviction. Default is 0.
-func WithEvictionWatermark(
-	watermark float64,
-) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Mempool.Config["evictionWatermark"] = watermark
-	}
-}
-
-// WithRejectionWatermark sets the mempool rejection watermark
-// as a fraction of capacity (0.0-1.0]. New TXs are rejected
-// when the mempool would exceed this fraction. Default is 1.0.
-func WithRejectionWatermark(
-	watermark float64,
-) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.Mempool.Config["rejectionWatermark"] = watermark
-	}
 }
 
 // WithRunMode sets the operational mode ("serve", "load", or "dev").
@@ -2460,16 +2404,6 @@ func WithBlockfetchLowWatermarkEnabled(enabled bool) ConfigOptionFunc {
 	}
 }
 
-// WithBlockfrostPort specifies the port for the
-// Blockfrost-compatible REST API server. The built-in
-// provider binds to loopback unless its plugin host is
-// configured explicitly. 0 disables the server.
-func WithBlockfrostPort(port uint) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.API.Blockfrost.Config["port"] = port
-	}
-}
-
 func WithBarkBaseUrl(baseUrl string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.BarkBaseUrl = baseUrl
@@ -2847,16 +2781,6 @@ func WithAPIListenerFactory(
 	listen func(string, string) (net.Listener, error),
 ) ConfigOptionFunc {
 	return func(c *Config) { c.apiListenerFactory = listen }
-}
-
-// WithMeshPort specifies the port for the Mesh (Coinbase
-// Rosetta) compatible REST API server. The server binds
-// to the node's bindAddr on this port. 0 disables the
-// server (default).
-func WithMeshPort(port uint) ConfigOptionFunc {
-	return func(c *Config) {
-		c.cfg.Plugins.API.Mesh.Config["port"] = port
-	}
 }
 
 // IndexerWriter fills the IndexerDB from the ledger's canonical chain.

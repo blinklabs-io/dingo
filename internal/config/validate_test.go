@@ -1772,6 +1772,7 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 	tests := []struct {
 		name    string
 		dest    string
+		backup  string
 		wantErr string
 	}{
 		{name: "empty is fine, no cloud mirroring configured", dest: ""},
@@ -1784,6 +1785,16 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 			name:    "well-formed gcs URI",
 			dest:    "gcs://bucket/prefix",
 			wantErr: unsupportedCloudSchemeTestError("gcs"),
+		},
+		{
+			name:   "external s3 provider is usable in every build",
+			dest:   "s3://bucket/prefix",
+			backup: "s3",
+		},
+		{
+			name:   "custom external provider scheme",
+			dest:   "backup://bucket/prefix",
+			backup: "backup",
 		},
 		{
 			name:    "typoed scheme",
@@ -1810,6 +1821,7 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := validTestConfig()
 			cfg.DatabaseLifecycle.SnapshotCloudDestination = tt.dest
+			cfg.Plugins.Storage.Backup.Provider = tt.backup
 			if tt.dest != "" {
 				cfg.DatabaseLifecycle.SnapshotTrustKeyFile =
 					"snapshot-trust.key"

@@ -14,15 +14,15 @@
 
 package eras
 
-// IsValidEraAdvancement reports whether a block tagged with nextEraId
+// IsValidEraAdvancementIn reports whether a block tagged with nextEraId
 // can legitimately advance the ledger from currentEraId. Valid cases:
 //
 //   - Same era (in-era epoch rollover): nextEraId == currentEraId.
 //   - One step forward: nextEraId is the era immediately following
-//     currentEraId in the ordered Eras slice.
+//     currentEraId in the ordered eraList.
 //
 // All other cases — multi-step forward, any backwards step, and
-// advancement to or from an era that is not present in the Eras slice
+// advancement to or from an era that is not present in eraList
 // — are rejected. Each era boundary on a healthy chain is crossed by a
 // specific block from that era, so multi-step advancement implies a
 // non-conforming block, a malformed snapshot, or a chain-selection bug;
@@ -31,11 +31,7 @@ package eras
 // span.
 //
 // Era IDs are not assumed to be contiguous integers; the check resolves
-// each ID to its position in Eras and compares positions.
-func IsValidEraAdvancement(currentEraId, nextEraId uint) bool {
-	return IsValidEraAdvancementIn(Eras, currentEraId, nextEraId)
-}
-
+// each ID to its position in eraList and compares positions.
 func IsValidEraAdvancementIn(
 	eraList []EraDesc,
 	currentEraId, nextEraId uint,

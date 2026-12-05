@@ -270,7 +270,6 @@ SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 20 FROM utxo`, spender
 			require.NoError(t, err)
 
 			if tc.metadataOnly {
-				db.cborCache = nil
 				txn := NewMetadataOnlyTxn(t.Context(), db, true)
 				t.Cleanup(txn.Release)
 				err = db.TransactionsDeleteRolledback(t.Context(), 10, txn)

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -77,7 +78,7 @@ func stageInFlightBlockfetchBatch(
 ) {
 	t.Helper()
 	point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
+	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
 	ls.blockfetchRangeFailure = blockfetchRangeFailureState{
 		slot:  point.Slot,
 		hash:  string(point.Hash),
@@ -159,7 +160,7 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 		f := newSiblingFixture(t)
 		continuation := newContinuation(t, f)
 		stageInFlightBlockfetchBatch(t, f.ls, continuation)
-		before := f.ls.blockfetchRollbackGeneration.Load()
+		before := f.ls.chainRollbackGeneration.Load()
 
 		// Lower VRF output wins, so the alternative replaces the rival.
 		ours := f.newSibling(t, siblingRivalVrfSeed-1)
@@ -168,7 +169,7 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 		require.True(t, adopted)
 		require.Greater(
 			t,
-			f.ls.blockfetchRollbackGeneration.Load(),
+			f.ls.chainRollbackGeneration.Load(),
 			before,
 			"the adoption must publish a new rollback generation",
 		)
@@ -197,79 +198,35 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 		)
 	})
 
-	t.Run("stale batch inside the rollback window", func(t *testing.T) {
-		// The window the generation exists for. The adoption publishes
-		// the generation before it truncates, and the flush holds a
-		// different mutex, so it can land while the chain is still the
-		// one the batch was fetched for. Here the truncation is refused
-		// after the generation is published (the fork point is below the
-		// Mithril boundary), which leaves the chain at the rival with
-		// the batch's block still fitting its tip perfectly.
-		//
-		// Without the generation the block lands and re-extends a chain
-		// the node has already decided to abandon; the tip-fit check
-		// cannot see anything wrong with it.
+	t.Run("the batch continues after a refused rollback", func(t *testing.T) {
 		f := newSiblingFixture(t)
 		continuation := newContinuation(t, f)
 		stageInFlightBlockfetchBatch(t, f.ls, continuation)
 		f.ls.mithrilLedgerSlot = siblingParentSlot + 1
-		before := f.ls.blockfetchRollbackGeneration.Load()
+		before := f.ls.chainRollbackGeneration.Load()
 
 		ours := f.newSibling(t, siblingRivalVrfSeed-1)
-		adopted, err := f.ls.AdoptLocalForgedSibling(context.Background(), ours)
+		adopted, err := f.ls.AdoptLocalForgedSibling(t.Context(), ours)
 		require.ErrorIs(t, err, ErrRollbackExceedsMithrilBoundary)
 		require.False(t, adopted)
-		require.Greater(
-			t,
-			f.ls.blockfetchRollbackGeneration.Load(),
-			before,
-			"the generation must be published before the truncation",
-		)
-		require.Equal(
-			t,
-			f.rival.Hash().Bytes(),
-			f.ls.chain.Tip().Point.Hash,
-			"precondition: the chain still holds the rival, so the "+
-				"batch's block fits its tip",
-		)
+		require.Equal(t, before, f.ls.chainRollbackGeneration.Load())
+		require.Equal(t, f.rival.Hash().Bytes(), f.ls.chain.Tip().Point.Hash)
 
 		require.NoError(t, f.ls.flushPendingBlockfetchBlocksDeferred(nil))
-		assert.Equal(
-			t,
-			f.rival.Hash().Bytes(),
-			f.ls.chain.Tip().Point.Hash,
-			"a batch superseded by a published rollback generation must "+
-				"not extend the chain even when its block still fits",
-		)
-		assert.Equal(
-			t,
-			1,
-			f.ls.blockfetchRangeFailure.count,
-			"a discarded block is not range progress",
-		)
+		assert.Equal(t, continuation.Hash().Bytes(), f.ls.chain.Tip().Point.Hash)
+		assert.Zero(t, f.ls.blockfetchRangeFailure.count)
 	})
 
 	t.Run("rollback lands after the fast path passes", func(t *testing.T) {
-		// The window the early generation test cannot cover. That test
-		// releases nothing, but it holds nothing either: the adoption
-		// that publishes a generation and truncates holds chainsyncMutex
-		// while this drain holds chainsyncBlockfetchMutex, so a rollback
-		// can land between the drain testing its batch and the chain add
-		// taking the chain mutex.
-		//
-		// Expressed sequentially -- fast path would pass, generation then
-		// moves, add is attempted -- because the guarantee under test is
-		// that the same predicate is re-evaluated at add time. That it is
-		// evaluated under the chain mutex, and so cannot itself be raced,
-		// is pinned by
-		// TestAddBlockWithPointDeferredIfEvaluatesAdmitUnderTheChainMutex.
+		// With an admission check at the chain mutation boundary a
+		// previous successful generation check cannot authorize the add.
 		f := newSiblingFixture(t)
 		continuation := newContinuation(t, f)
 		point := ocommon.NewPoint(
 			continuation.SlotNumber(),
 			continuation.Hash().Bytes(),
 		)
-		f.ls.blockfetchBatchRollbackGeneration = f.ls.blockfetchRollbackGeneration.Load()
+		f.ls.blockfetchBatchChainGeneration = f.ls.chainRollbackGeneration.Load()
 		require.True(
 			t,
 			f.ls.blockfetchBatchStillCurrent(),
@@ -278,7 +235,7 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 
 		// The rollback publishes its generation, as AdoptLocalForgedSibling
 		// does before it truncates.
-		f.ls.blockfetchRollbackGeneration.Add(1)
+		f.ls.chainRollbackGeneration.Add(1)
 
 		// The block still fits the tip perfectly, so nothing the chain
 		// checks for itself can reject it.
@@ -312,7 +269,7 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 		f := newSiblingFixture(t)
 		continuation := newContinuation(t, f)
 		stageInFlightBlockfetchBatch(t, f.ls, continuation)
-		before := f.ls.blockfetchRollbackGeneration.Load()
+		before := f.ls.chainRollbackGeneration.Load()
 
 		// Higher VRF output loses.
 		ours := f.newSibling(t, siblingRivalVrfSeed+1)
@@ -322,7 +279,7 @@ func TestStaleBlockfetchBatchIsDiscardedAfterLocalSiblingAdoption(
 		require.Equal(
 			t,
 			before,
-			f.ls.blockfetchRollbackGeneration.Load(),
+			f.ls.chainRollbackGeneration.Load(),
 			"a lost slot battle truncates nothing and must not invalidate a batch",
 		)
 
@@ -424,6 +381,14 @@ const (
 
 func newSiblingFixture(t *testing.T) *siblingFixture {
 	t.Helper()
+	return newSiblingFixtureWithAppliedRival(t, true)
+}
+
+func newSiblingFixtureWithAppliedRival(
+	t *testing.T,
+	rivalApplied bool,
+) *siblingFixture {
+	t.Helper()
 	db := newTestDB(t)
 	cm, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
@@ -473,14 +438,19 @@ func newSiblingFixture(t *testing.T) *siblingFixture {
 		parentTip.Point.Hash, parentTip.Point.Slot,
 		siblingTestBytes(32, 0xa1), true, nil,
 	))
-	require.NoError(t, seedBlockNonce(t, db,
-		rivalTip.Point.Hash, rivalTip.Point.Slot,
-		siblingTestBytes(32, 0xb2), false, nil,
-	))
-	require.NoError(t, db.SetTip(rivalTip, nil))
-	ls.currentTip = rivalTip
+	appliedTip := parentTip
+	appliedNonce := siblingTestBytes(32, 0xa1)
+	if rivalApplied {
+		appliedTip = rivalTip
+		appliedNonce = siblingTestBytes(32, 0xb2)
+		require.NoError(t, seedBlockNonce(t, db,
+			rivalTip.Point.Hash, rivalTip.Point.Slot, appliedNonce, false, nil,
+		))
+	}
+	require.NoError(t, db.SetTip(appliedTip, nil))
+	ls.currentTip = appliedTip
 	fxJournalChain(t, ls)
-	ls.currentTipBlockNonce = siblingTestBytes(32, 0xb2)
+	ls.currentTipBlockNonce = appliedNonce
 	ls.chainsyncState = SyncingChainsyncState
 	ls.publishSnapshotsLocked()
 
@@ -566,6 +536,97 @@ func TestAdoptLocalForgedSiblingAdoptsTheWinnerOfChainSelection(
 	})
 }
 
+func TestAdoptLocalForgedSiblingBeforeTheRivalIsApplied(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		vrfSeed   byte
+		wantAdopt bool
+	}{
+		{"ours wins the VRF tiebreak", siblingRivalVrfSeed - 1, true},
+		{"the rival wins the VRF tiebreak", siblingRivalVrfSeed + 1, false},
+		{"equal views keep the rival", siblingRivalVrfSeed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSiblingFixtureWithAppliedRival(t, false)
+			parent := ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					f.parent.SlotNumber(), f.parent.Hash().Bytes(),
+				),
+				BlockNumber: f.parent.BlockNumber(),
+			}
+
+			ours := f.newSibling(t, tc.vrfSeed)
+			adopted, err := f.ls.AdoptLocalForgedSibling(t.Context(), ours)
+			require.NoError(t, err, "the shared parent is already applied")
+			require.Equal(t, tc.wantAdopt, adopted)
+
+			wantSelected := f.rival.Hash()
+			if tc.wantAdopt {
+				wantSelected = ours.Hash()
+			}
+			require.Equal(t, wantSelected.Bytes(), f.ls.chain.Tip().Point.Hash)
+			require.Equal(
+				t,
+				parent,
+				f.ls.Tip(),
+				"the applied ledger tip remains at the shared parent",
+			)
+			durableTip, err := f.ls.db.GetTip(nil)
+			require.NoError(t, err)
+			require.Equal(t, parent, durableTip)
+		})
+	}
+}
+
+// siblingComparingProvider lets the test finish a concurrent chain add
+// after taking the same tip comparison used in production.
+type siblingComparingProvider struct {
+	consensus.Provider
+	afterComparison func()
+}
+
+func (p siblingComparingProvider) CompareTips(
+	a, b ochainsync.Tip,
+	viewA, viewB praos.PraosTiebreakerView,
+) praos.ChainComparisonResult {
+	result := p.Provider.CompareTips(a, b, viewA, viewB)
+	p.afterComparison()
+	return result
+}
+
+func TestAdoptLocalForgedSiblingPreservesAConcurrentContinuation(t *testing.T) {
+	t.Parallel()
+	f := newSiblingFixtureWithAppliedRival(t, false)
+	continuation := newSiblingTestBlock(
+		t, f.rival.BlockNumber()+1, f.rival.SlotNumber()+1,
+		f.rival.Hash(), 0x44, 0x44, 1,
+	)
+	next := newSiblingTestBlock(
+		t, continuation.BlockNumber()+1, continuation.SlotNumber()+1,
+		continuation.Hash(), 0x55, 0x55, 1,
+	)
+	f.ls.config.Consensus = siblingComparingProvider{
+		Provider: consensus.NewPraosProvider(),
+		afterComparison: func() {
+			require.NoError(t, f.ls.chain.AddBlock(t.Context(), continuation, nil))
+			stageInFlightBlockfetchBatch(t, f.ls, next)
+		},
+	}
+	ours := f.newSibling(t, siblingRivalVrfSeed-1)
+
+	adopted, err := f.ls.AdoptLocalForgedSibling(t.Context(), ours)
+
+	require.ErrorIs(t, err, ErrNotChainTipSibling)
+	require.False(t, adopted)
+	require.Equal(t, continuation.Hash().Bytes(), f.ls.chain.Tip().Point.Hash)
+	require.Equal(t, f.parent.Hash().Bytes(), f.ls.Tip().Point.Hash)
+	require.True(t, f.ls.blockfetchBatchStillCurrent(),
+		"refusing a stale comparison must preserve a batch for the live chain")
+	require.NoError(t, f.ls.flushPendingBlockfetchBlocksDeferred(nil))
+	require.Equal(t, next.Hash().Bytes(), f.ls.chain.Tip().Point.Hash)
+}
+
 // TestAdoptLocalForgedSiblingRejectsNonSiblings pins the structural
 // precondition. The adoption path rolls the chain back one block, so a block
 // that is not a genuine competitor for the tip must never reach it.
@@ -576,7 +637,10 @@ func TestAdoptLocalForgedSiblingRejectsNonSiblings(t *testing.T) {
 			t, f.rival.BlockNumber()+1, f.rival.SlotNumber()+1,
 			f.rival.Hash(), 0x33, 0x33, 1,
 		)
-		adopted, err := f.ls.AdoptLocalForgedSibling(context.Background(), extension)
+		adopted, err := f.ls.AdoptLocalForgedSibling(
+			context.Background(),
+			extension,
+		)
 		require.ErrorIs(t, err, ErrNotChainTipSibling)
 		assert.False(t, adopted)
 	})
@@ -587,7 +651,10 @@ func TestAdoptLocalForgedSiblingRejectsNonSiblings(t *testing.T) {
 			t, f.rival.BlockNumber()+1, f.rival.SlotNumber(),
 			f.parent.Hash(), 0x33, 0x33, 1,
 		)
-		adopted, err := f.ls.AdoptLocalForgedSibling(context.Background(), wrong)
+		adopted, err := f.ls.AdoptLocalForgedSibling(
+			context.Background(),
+			wrong,
+		)
 		require.ErrorIs(t, err, ErrNotChainTipSibling)
 		assert.False(t, adopted)
 	})
@@ -598,7 +665,10 @@ func TestAdoptLocalForgedSiblingRejectsNonSiblings(t *testing.T) {
 			t, f.rival.BlockNumber(), siblingParentSlot,
 			f.parent.Hash(), 0x33, 0x33, 1,
 		)
-		adopted, err := f.ls.AdoptLocalForgedSibling(context.Background(), wrong)
+		adopted, err := f.ls.AdoptLocalForgedSibling(
+			context.Background(),
+			wrong,
+		)
 		require.ErrorIs(t, err, ErrNotChainTipSibling)
 		assert.False(t, adopted)
 	})
@@ -616,7 +686,10 @@ func TestAdoptLocalForgedSiblingRejectsNonSiblings(t *testing.T) {
 			f.parent.Hash(), 0x33, 0x33, 1,
 		)
 		require.Greater(t, offSlot.SlotNumber(), siblingParentSlot)
-		adopted, err := f.ls.AdoptLocalForgedSibling(context.Background(), offSlot)
+		adopted, err := f.ls.AdoptLocalForgedSibling(
+			context.Background(),
+			offSlot,
+		)
 		require.ErrorIs(t, err, ErrNotChainTipSibling)
 		require.ErrorContains(t, err, "is not the chain tip's slot")
 		assert.False(t, adopted)
@@ -624,7 +697,10 @@ func TestAdoptLocalForgedSiblingRejectsNonSiblings(t *testing.T) {
 
 	t.Run("the block already at the tip", func(t *testing.T) {
 		f := newSiblingFixture(t)
-		adopted, err := f.ls.AdoptLocalForgedSibling(context.Background(), f.rival)
+		adopted, err := f.ls.AdoptLocalForgedSibling(
+			context.Background(),
+			f.rival,
+		)
 		require.ErrorIs(t, err, ErrNotChainTipSibling)
 		assert.False(t, adopted)
 	})

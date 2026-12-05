@@ -16,13 +16,17 @@ package dingo
 
 import (
 	"context"
+	"net"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chainselection"
+	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,6 +72,74 @@ func requireReturnsOrDump(t *testing.T, done <-chan struct{}, what string) {
 	}
 }
 
+func peerDisconnectManager(t *testing.T, n *Node) <-chan ouroboros.ConnectionId {
+	t.Helper()
+	closed := make(chan ouroboros.ConnectionId, 2)
+	n.connManager = connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{
+		Logger: n.config.logger,
+		ConnClosedOwnerFunc: func(conn *ouroboros.Connection, _ bool, _ error) {
+			closed <- conn.Id()
+		},
+	})
+	t.Cleanup(func() { require.NoError(t, n.connManager.Stop(context.Background())) })
+	startPeerDisconnectWorkerForTest(t, n)
+	return closed
+}
+
+func registerPeerDisconnectConnection(
+	t *testing.T,
+	n *Node,
+	id ouroboros.ConnectionId,
+	report func(ouroboros.ConnectionId),
+) *ouroboros.Connection {
+	t.Helper()
+	serverWire, clientWire := newLeiosNotifyTestConnPair(id.LocalAddr, id.RemoteAddr)
+	t.Cleanup(func() { _ = serverWire.Close(); _ = clientWire.Close() })
+	cfg, err := blockfetch.NewConfig(blockfetch.WithRequestRangeFunc(func(
+		ctx blockfetch.CallbackContext, _, _ ocommon.Point,
+	) error {
+		report(ctx.ConnectionId)
+		return nil
+	}))
+	require.NoError(t, err)
+
+	const networkMagic = 42
+	connect := func(
+		wire net.Conn,
+		server bool,
+	) (*ouroboros.Connection, error) {
+		return ouroboros.NewConnection(
+			ouroboros.WithConnection(wire),
+			ouroboros.WithServer(server),
+			ouroboros.WithNetworkMagic(networkMagic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithFullDuplex(true),
+			ouroboros.WithBlockFetchConfig(cfg),
+		)
+	}
+	type connectionResult struct {
+		conn *ouroboros.Connection
+		err  error
+	}
+	serverResult := make(chan connectionResult, 1)
+	go func() {
+		conn, err := connect(serverWire, true)
+		serverResult <- connectionResult{conn, err}
+	}()
+	client, err := connect(clientWire, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connmanager.CloseOuroborosConn(context.Background(), client) })
+	server := testutil.RequireReceive(t, serverResult, peerDisconnectTestBound, "node handshake")
+	require.NoError(t, server.err)
+	t.Cleanup(func() { _ = connmanager.CloseOuroborosConn(context.Background(), server.conn) })
+	require.True(t, n.connManager.AddConnection(server.conn, false, id.RemoteAddr.String()))
+	return client
+}
+
+func requestPeerDisconnectBlock(client *ouroboros.Connection) {
+	_, _ = client.BlockFetch().Client.GetBlock(ocommon.NewPoint(1, make([]byte, 32)))
+}
+
 // A Restore or Truncate holds networkingCoreMu while stopping the connection
 // manager, and that Stop waits for every running callback of the connections
 // it closes. A chain-sync callback that reports a historic peer must
@@ -76,12 +148,9 @@ func requireReturnsOrDump(t *testing.T, done <-chan struct{}, what string) {
 func TestPeerDisconnectHookDoesNotWaitForNetworkingCoreHolder(t *testing.T) {
 	t.Parallel()
 	n, _ := newMetricsTestNode(t)
-	closed := make(chan ouroboros.ConnectionId, 1)
-	n.closePeerConnOverride = func(id ouroboros.ConnectionId, _ string) {
-		closed <- id
-	}
-	startPeerDisconnectWorkerForTest(t, n)
+	closed := peerDisconnectManager(t, n)
 	connID := newNodeTestConnId(3401)
+	registerPeerDisconnectConnection(t, n, connID, func(ouroboros.ConnectionId) {})
 
 	n.networkingCoreMu.Lock()
 	locked := true
@@ -121,33 +190,20 @@ func TestPeerDisconnectHookDoesNotWaitForNetworkingCoreHolder(t *testing.T) {
 func TestPeerDisconnectHookDoesNotCloseFromReportingCallback(t *testing.T) {
 	t.Parallel()
 	n, _ := newMetricsTestNode(t)
-	testCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	closed := peerDisconnectManager(t, n)
 	callbackDone := make(chan struct{})
-	closeDone := make(chan struct{})
-	n.closePeerConnOverride = func(ouroboros.ConnectionId, string) {
-		// A Close that joins the connection's callbacks returns only once
-		// the reporting callback has.
-		select {
-		case <-callbackDone:
-			close(closeDone)
-		case <-testCtx.Done():
-		}
-	}
-	startPeerDisconnectWorkerForTest(t, n)
-
-	go func() {
+	connID := newNodeTestConnId(3402)
+	client := registerPeerDisconnectConnection(t, n, connID, func(id ouroboros.ConnectionId) {
 		defer close(callbackDone)
-		n.onHistoricityDisconnect(chainselection.HistoricityDisconnect{
-			ConnectionId: newNodeTestConnId(3402),
-		})
-	}()
-	requireReturnsOrDump(
-		t,
-		callbackDone,
-		"callback reporting its own connection as historic",
-	)
-	requireReturnsOrDump(t, closeDone, "close of the reported connection")
+		n.onHistoricityDisconnect(chainselection.HistoricityDisconnect{ConnectionId: id})
+	})
+
+	go requestPeerDisconnectBlock(client)
+	requireReturnsOrDump(t, callbackDone, "callback reporting its own connection as historic")
+	require.Equal(t, connID, testutil.RequireReceive(
+		t, closed, peerDisconnectTestBound, "close of the reported connection",
+	))
+	drainPeerDisconnects(t, n)
 }
 
 // A density report from one connection's callback closes another
@@ -156,43 +212,41 @@ func TestPeerDisconnectHookDoesNotCloseFromReportingCallback(t *testing.T) {
 func TestPeerDisconnectHooksDoNotWaitForEachOther(t *testing.T) {
 	t.Parallel()
 	n, _ := newMetricsTestNode(t)
-	testCtx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	closed := peerDisconnectManager(t, n)
 	connA := newNodeTestConnId(3403)
 	connB := newNodeTestConnId(3404)
-	callbackDone := map[ouroboros.ConnectionId]chan struct{}{
-		connA: make(chan struct{}),
-		connB: make(chan struct{}),
-	}
-	bothInHook := make(chan struct{})
-	closedB := make(chan struct{})
-	n.closePeerConnOverride = func(id ouroboros.ConnectionId, _ string) {
-		select {
-		case <-callbackDone[id]:
-			if id == connB {
-				close(closedB)
+	doneA, doneB := make(chan struct{}), make(chan struct{})
+	entered := make(chan struct{}, 2)
+	reportNow := make(chan struct{})
+	report := func(other ouroboros.ConnectionId, done chan struct{}) func(ouroboros.ConnectionId) {
+		return func(ouroboros.ConnectionId) {
+			defer close(done)
+			entered <- struct{}{}
+			select {
+			case <-reportNow:
+			case <-t.Context().Done():
+				return
 			}
-		case <-testCtx.Done():
+			n.onGenesisDensityDisconnect(chainselection.GenesisDensityDisconnect{
+				ConnectionId: other,
+			})
 		}
 	}
-	startPeerDisconnectWorkerForTest(t, n)
+	clientA := registerPeerDisconnectConnection(t, n, connA, report(connB, doneA))
+	clientB := registerPeerDisconnectConnection(t, n, connB, report(connA, doneB))
 
-	// B's callback has entered its own report before A's report runs.
-	go func() {
-		defer close(callbackDone[connB])
-		<-bothInHook
-		n.onGenesisDensityDisconnect(chainselection.GenesisDensityDisconnect{
-			ConnectionId: connA,
-		})
-	}()
-	go func() {
-		defer close(callbackDone[connA])
-		close(bothInHook)
-		n.onGenesisDensityDisconnect(chainselection.GenesisDensityDisconnect{
-			ConnectionId: connB,
-		})
-	}()
-	requireReturnsOrDump(t, callbackDone[connA], "callback of A")
-	requireReturnsOrDump(t, callbackDone[connB], "callback of B")
-	requireReturnsOrDump(t, closedB, "close of B")
+	go requestPeerDisconnectBlock(clientA)
+	go requestPeerDisconnectBlock(clientB)
+	for range 2 {
+		testutil.RequireReceive(t, entered, peerDisconnectTestBound, "running peer callback")
+	}
+	close(reportNow)
+	requireReturnsOrDump(t, doneA, "callback of A")
+	requireReturnsOrDump(t, doneB, "callback of B")
+	got := []ouroboros.ConnectionId{
+		testutil.RequireReceive(t, closed, peerDisconnectTestBound, "close of one reporting peer"),
+		testutil.RequireReceive(t, closed, peerDisconnectTestBound, "close of the other reporting peer"),
+	}
+	require.ElementsMatch(t, []ouroboros.ConnectionId{connA, connB}, got)
+	drainPeerDisconnects(t, n)
 }

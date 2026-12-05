@@ -115,7 +115,7 @@ func (cs *ChainSelector) genesisDensityDisconnectsLocked() []GenesisDensityDisco
 		cs.config.GenesisWindowSlots == 0 {
 		return nil
 	}
-	now := cs.now()
+	now := time.Now()
 	if !cs.lastGenesisDensityEval.IsZero() &&
 		now.Sub(cs.lastGenesisDensityEval) < GenesisDensityEvaluationInterval {
 		return nil

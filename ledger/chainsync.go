@@ -561,11 +561,6 @@ func headerValidationPointKey(point ocommon.Point) string {
 	return fmt.Sprintf("%d:%s", point.Slot, hex.EncodeToString(point.Hash))
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) markDeferredHeaderValidation(point ocommon.Point) {
-	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
-}
-
 // boundDeferredHeaderValidation keeps the deferred-header set, and its
 // persisted markers, within maxDeferredHeaderMarkers. The applied-tip eviction
 // cannot do this: when the header chain runs far ahead of a stalled applied
@@ -863,7 +858,7 @@ func (ls *LedgerState) evictStaleDeferredHeadersLocked(
 // It re-checks each key under deferredHeaderValidationMu and skips any that is
 // present in the in-memory set again: between eviction (which happens for a key
 // whose slot is below the rollback horizon) and this cleanup, that same point
-// can be re-deferred and re-persisted -- markDeferredHeaderValidation and
+// can be re-deferred and re-persisted -- markDeferredHeaderValidationFrom and
 // persistDeferredHeaderValidation run together on the chainsync path. Deleting
 // the marker for a currently-live entry would drop the durable pin for an
 // active deferred header, so on the next restart repopulate would miss it and
@@ -918,16 +913,6 @@ func (ls *LedgerState) deletePersistedDeferredMarkers(mapKeys []string) error {
 	return cleanupErr
 }
 
-// afterDeferredMarkerDeleteHook is a test seam. It is nil in production (a
-// single nil-check, zero cost) and, when set, runs inside
-// deleteDeferredMarkerUnlessReadmitted immediately AFTER the delete returns
-// and BEFORE the membership re-test. It lets a test inject a re-admission
-// (markDeferredHeaderValidation) that lands DURING the delete window rather than
-// before the call, so the TOCTOU restore path is actually exercised: an
-// implementation that tested membership before deleting and skipped the delete
-// would not restore the marker and must fail such a test.
-var afterDeferredMarkerDeleteHook func()
-
 // deferredMarkerRestoreMaxAttempts bounds the retry on re-persisting the marker
 // for a point re-admitted during its delete. A handful of attempts rides out a
 // transient sqlite-busy without spinning; exhausting them is treated as a lost
@@ -968,9 +953,6 @@ func (ls *LedgerState) deleteDeferredMarkerUnlessReadmitted(k string) error {
 			"component", "ledger",
 		)
 		return nil
-	}
-	if hook := afterDeferredMarkerDeleteHook; hook != nil {
-		hook()
 	}
 	ls.deferredHeaderValidationMu.Lock()
 	_, readmitted := ls.deferredHeaderValidation[k]
@@ -1900,9 +1882,6 @@ func (ls *LedgerState) AwaitChainsyncHeaderCapacity(
 			return nil
 		}
 		resumeAt := max(pauseAt-BlockfetchBatchSize, 0)
-		if hook := ls.chainsyncCapacityWaitHook; hook != nil {
-			hook()
-		}
 		if err := ls.chain.WaitForHeaderCountBelowOrSignal(ctx, resumeAt+1, changed); err != nil {
 			return err
 		}
@@ -3048,9 +3027,6 @@ func (ls *LedgerState) blockByHash(
 	ctx context.Context,
 	hash []byte,
 ) (models.Block, error) {
-	if ls.lookupBlockByHash != nil {
-		return ls.lookupBlockByHash(hash)
-	}
 	return database.BlockByHash(ctx, ls.db, hash)
 }
 
@@ -4183,9 +4159,9 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 	return nil
 }
 
-// rollbackIsAppliable reports whether rollbackChainAndStateDeferred(point) would
+// rollbackIsAppliable reports whether rollbackChainAndStateDeferredDepthIf(point) would
 // succeed right now, without mutating any state. It mirrors the pre-checks
-// rollbackChainAndStateDeferred relies on for its block-not-found / exceeds-K /
+// rollbackChainAndStateDeferredDepthIf relies on for its block-not-found / exceeds-K /
 // exceeds-Mithril / below-journal failures: the point must sit at or above
 // the Mithril trust anchor and at or above the live UTxO set's journal floor, and
 // the chain must be able to roll back to it (target block present and within
@@ -4216,7 +4192,7 @@ func (ls *LedgerState) rollbackIsAppliable(point ocommon.Point) bool {
 		return false
 	}
 	// A target below the live UTxO set's journal is not crossable either:
-	// rollbackChainAndStateDeferred refuses it, as it does when the journal
+	// rollbackChainAndStateDeferredDepthIf refuses it, as it does when the journal
 	// floor cannot be read.
 	belowJournal, err := ls.rollbackBelowUtxoSetJournal(resolved)
 	if err != nil || belowJournal {
@@ -6270,7 +6246,7 @@ func (ls *LedgerState) forkAnchorLookups(
 			return ls.chain.HoldsPoint(ctx, point)
 		},
 		blockByHash: func(hash []byte) (ocommon.Point, bool) {
-			if ls.db == nil && ls.lookupBlockByHash == nil {
+			if ls.db == nil {
 				return ocommon.Point{}, false
 			}
 			block, err := ls.blockByHash(ctx, hash)
@@ -7977,13 +7953,6 @@ func (ls *LedgerState) startQueuedBlockfetchLockedWithWaitSignal(
 		BlockfetchBatchSize,
 		BlockfetchMaxRangeBytes,
 	)
-	// Tag the batch with the rollback generation current at request time.
-	// The blocks it delivers are only valid for the chain segment these
-	// queued headers describe; a rollback that abandons that segment
-	// publishes a newer generation before truncating, and the flush below
-	// discards anything still carrying this one. See
-	// blockfetchRollbackGeneration.
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchRequestGeneration++
 	primaryRequestGeneration := ls.blockfetchRequestGeneration
 	ls.blockfetchPrimaryRequestGeneration = primaryRequestGeneration
@@ -8291,21 +8260,18 @@ func (ls *LedgerState) startQueuedBlockfetchFromEventLocked(
 
 // blockfetchBatchStillCurrent reports whether the batch the pending blockfetch
 // events belong to was requested against the chain segment and header queue the
-// chain still holds -- that is, whether neither rollback generation has moved
-// since the request. See blockfetchRollbackGeneration and
-// chainRollbackGeneration.
+// chain still holds. The chain rollback generation advances before truncation
+// and is restored if rollback preflight refuses.
 //
 // It is passed to the chain as an admission predicate so the comparison and
 // the tip mutation it guards happen under one lock; it is also used directly
 // as a fast path, to drop a whole superseded batch without offering any of it
 // to the chain. Callers must hold chainsyncBlockfetchMutex, which is what
-// guards blockfetchBatchRollbackGeneration; the chain calls it while holding
+// guards blockfetchBatchChainGeneration; the chain calls it while holding
 // its own mutex, and takes neither of the ledger's.
 func (ls *LedgerState) blockfetchBatchStillCurrent() bool {
-	return ls.blockfetchBatchRollbackGeneration ==
-		ls.blockfetchRollbackGeneration.Load() &&
-		ls.blockfetchBatchChainGeneration ==
-			ls.chainRollbackGeneration.Load()
+	return ls.blockfetchBatchChainGeneration ==
+		ls.chainRollbackGeneration.Load()
 }
 
 // discardStaleBlockfetchBatch drops blocks delivered for a batch that a
@@ -8332,8 +8298,8 @@ func (ls *LedgerState) discardStaleBlockfetchBatch(
 		"discarding blockfetch blocks fetched before a chain rollback",
 		"component", "ledger",
 		"block_count", len(pending),
-		"batch_generation", ls.blockfetchBatchRollbackGeneration,
-		"rollback_generation", ls.blockfetchRollbackGeneration.Load(),
+		"batch_generation", ls.blockfetchBatchChainGeneration,
+		"rollback_generation", ls.chainRollbackGeneration.Load(),
 	)
 	return err
 }
@@ -8395,7 +8361,7 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 	// longer exists. Discard them rather than offering them to the chain:
 	// the batch was requested against the abandoned segment's queued
 	// headers, which the rollback cleared, and the winner that replaced it
-	// is already on the chain. See blockfetchRollbackGeneration.
+	// is already on the chain. See chainRollbackGeneration.
 	if !ls.blockfetchBatchStillCurrent() {
 		if err := ls.discardStaleBlockfetchBatch(pending); err != nil {
 			return err
@@ -8407,15 +8373,8 @@ func (ls *LedgerState) flushPendingBlockfetchBlocksDeferred(
 	// already-advanced in-memory tip can strand the node on a fork when ancestor
 	// lookups hit uncommitted state.
 	for i, pendingEvent := range pending {
-		// The generation test above is a fast path, not the guarantee. It
-		// releases nothing, but it also holds nothing: a rollback can publish
-		// its generation and truncate between that test and this add, because
-		// the adoption that does so holds chainsyncMutex while this drain
-		// holds chainsyncBlockfetchMutex. Passing the same comparison as an
-		// admission predicate makes it atomic with the tip mutation it
-		// guards -- the chain evaluates it under the mutex that serializes
-		// every chain mutation, so no rollback can interleave between the
-		// two.
+		// Recheck admission at the point where the chain serializes tip
+		// mutations rather than relying on the batch-level fast path.
 		evt, addBlockErr := ls.chain.AddBlockWithPointDeferredIf(
 			ls.lifecycleContext(),
 			pendingEvent.Block,
@@ -10041,7 +10000,6 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		ls.deferredBoundarySnapshotHook.Load() != nil &&
 		ls.epochBoundarySnapshotStakeHook() != nil &&
 		ls.epochBoundarySnapshotHook() != nil &&
-		!ls.ratifyAtBoundary &&
 		currentEra.Id == eras.ConwayEraDesc.Id &&
 		!ls.config.DelegatorInactivityEnabled
 	if validationOnly {
@@ -10263,8 +10221,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 					// A validation rollover decides at once: the background
 					// job that would decide a deferred plan outlives the
 					// transaction the candidate validates in.
-					if ls.ratifyAtBoundary || hardForkHere ||
-						replay != nil || validationOnly {
+					if hardForkHere || replay != nil || validationOnly {
 						if currentBoundarySPOState == nil {
 							state, err := ls.currentBoundarySPOStakeState(
 								txn, currentEpoch, epochStartSlot,

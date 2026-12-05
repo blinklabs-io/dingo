@@ -680,13 +680,24 @@ func (s *queryServiceServer) SearchUtxos(
 		if err != nil {
 			return nil, err
 		}
+		if len(addressPattern.GetPaymentPart()) > 0 {
+			// The payment index keys a Byron output by its root, which
+			// exact-address reads rely on, so the read returns Byron
+			// candidates that a payment part must not match. Filtering
+			// them per candidate keeps pages full and cursors advancing.
+			// No index keys an output by a zero stake key hash, so a
+			// delegation part needs no such filter.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return addressHasPaymentPart(out.Address())
+			}
+		}
 		switch {
 		case assetPattern == nil:
 		case len(assetPattern.GetPolicyId()) == 0:
-			// The asset index is keyed by policy, so a pattern without one
-			// is checked on each output the address fields select.
-			outputFilter = func(out gledger.TransactionOutput) bool {
-				return s.utxorpc.txOutputHasAssetPattern(out, assetPattern)
+			// A name alone, or no field, matches under every policy; the
+			// holdings of the matching identities still bound the read.
+			anyAsset = []models.UtxoAssetPattern{
+				utxoAssetPattern(assetPattern),
 			}
 		default:
 			filterByAsset = true

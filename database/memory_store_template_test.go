@@ -41,6 +41,12 @@ func (b *syncLogBuffer) String() string {
 	return b.buf.String()
 }
 
+func (b *syncLogBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 // An in-memory test database must start from the migrated schema: the
 // migration runner's upgrade check reports its applied migration count, and
 // a database that migrates from scratch reports 0.

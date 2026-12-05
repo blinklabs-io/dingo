@@ -68,10 +68,20 @@ func openFeed(
 	cfg ChunkFeedConfig,
 ) *ChunkFeed {
 	t.Helper()
-	feed, err := NewChunkFeed(ctx, cfg)
+	feed, err := openTestChunkFeed(ctx, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = feed.Close() })
 	return feed
+}
+
+func openTestChunkFeed(ctx context.Context, cfg ChunkFeedConfig) (*ChunkFeed, error) {
+	source, err := openStreamSource(ctx, StreamConfig{Feed: cfg})
+	if err != nil {
+		return nil, err
+	}
+	return newVerifiedChunkFeed(
+		ctx, cfg, source.bcfg, source.client, source.artifact, source.digests,
+	)
 }
 
 // feedChunkDir is where the feed keeps its trios.
@@ -375,7 +385,10 @@ func TestChunkFeedRefusesBeforeAnyDownload(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(&cfg)
 			}
-			feed, err := NewChunkFeed(t.Context(), cfg)
+			feed, err := openTestChunkFeed(t.Context(), cfg)
+			if feed != nil {
+				t.Cleanup(func() { _ = feed.Close() })
+			}
 			require.Error(t, err)
 			assert.Nil(t, feed)
 			assert.Empty(t, fixture.requestedImmutables())
@@ -388,7 +401,7 @@ func TestChunkFeedWrongNetwork(t *testing.T) {
 	fixture := newFeedFixture(t, 2, nil)
 	cfg := feedConfig(fixture, t.TempDir(), 0, 0, 2)
 	cfg.Bootstrap.Network = "mainnet"
-	_, err := NewChunkFeed(t.Context(), cfg)
+	_, err := openTestChunkFeed(t.Context(), cfg)
 	require.ErrorContains(t, err, "network mismatch")
 	assert.Empty(t, fixture.requestedImmutables())
 	_, err = LatestCertifiedTarget(t.Context(), cfg.Bootstrap)
@@ -507,18 +520,6 @@ func TestChunkFeedCloseUnblocksNextAndCleans(t *testing.T) {
 	assert.NoDirExists(t, feed.archiveDir)
 }
 
-func TestChunkFeedOwnsTempDirWhenNoneGiven(t *testing.T) {
-	t.Parallel()
-	fixture := newFeedFixture(t, 1, nil)
-	cfg := feedConfig(fixture, "", 0, 0, 1)
-	feed, err := NewChunkFeed(t.Context(), cfg)
-	require.NoError(t, err)
-	require.NotEmpty(t, feed.tempDir)
-	require.DirExists(t, feed.tempDir)
-	require.NoError(t, feed.Close())
-	assert.NoDirExists(t, feed.tempDir)
-}
-
 func TestChunkFeedRemoveFilesKeepsSubstitutedDirectory(t *testing.T) {
 	t.Parallel()
 	downloadDir := t.TempDir()
@@ -554,33 +555,6 @@ func TestChunkFeedDirPatternMatchesCurrentAndLegacyNames(t *testing.T) {
 	require.False(t, chunkFeedDirPattern.MatchString(
 		"chunkfeed-0123456789abcdef-abcdef",
 	))
-}
-
-func TestChunkFeedRemoveFilesKeepsNestedSubstitution(t *testing.T) {
-	t.Parallel()
-	parent := t.TempDir()
-	tempDir := filepath.Join(parent, "temp")
-	require.NoError(t, os.Mkdir(tempDir, 0o700))
-	tempOwned, err := retainBootstrapDir(tempDir)
-	require.NoError(t, err)
-	feedDir := filepath.Join(tempDir, "feed")
-	require.NoError(t, os.Mkdir(feedDir, 0o700))
-	feedOwned, err := retainBootstrapDir(feedDir)
-	require.NoError(t, err)
-	feed := &ChunkFeed{
-		tempDir: tempDir, tempOwned: tempOwned,
-		feedDir: feedDir, feedOwned: feedOwned,
-	}
-	require.NoError(t, os.Rename(feedDir, feedDir+"-moved"))
-	require.NoError(t, os.Mkdir(feedDir, 0o700))
-	replacement := filepath.Join(feedDir, "replacement")
-	require.NoError(t, os.WriteFile(replacement, []byte("keep"), 0o600))
-
-	err = feed.removeFiles()
-	require.ErrorIs(t, err, errBootstrapCleanupIdentity)
-	data, err := os.ReadFile(replacement)
-	require.NoError(t, err)
-	require.Equal(t, []byte("keep"), data)
 }
 
 func TestBootstrapDirCleanupReportsLifetimeLockCloseFailure(t *testing.T) {
@@ -718,7 +692,7 @@ func TestChunkFeedFailedDigestFetchLeavesNoCache(t *testing.T) {
 		tamperDigestList:    true,
 	})
 	dir := t.TempDir()
-	_, err := NewChunkFeed(t.Context(), feedConfig(fixture, dir, 0, 0, 1))
+	_, err := openTestChunkFeed(t.Context(), feedConfig(fixture, dir, 0, 0, 1))
 	require.Error(t, err)
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)

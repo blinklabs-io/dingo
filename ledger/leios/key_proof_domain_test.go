@@ -32,7 +32,7 @@ var keyProofDomains = []struct {
 	{"legacy_sig", lcommon.DijkstraBlsProofDomainLegacySig, LeiosVoteDST},
 }
 
-func TestVerifyLeiosKeyProofForDomain(t *testing.T) {
+func TestVerifiedLeiosKeyUsesConfiguredDomain(t *testing.T) {
 	t.Parallel()
 	for _, signed := range keyProofDomains {
 		key := testSigningKey(t, 9)
@@ -47,7 +47,7 @@ func TestVerifyLeiosKeyProofForDomain(t *testing.T) {
 				signed.name+"_verified_as_"+verified.name,
 				func(t *testing.T) {
 					t.Parallel()
-					err := VerifyLeiosKeyProofForDomain(
+					pub, err := verifiedLeiosKey(
 						leiosKey,
 						verified.domain,
 					)
@@ -57,6 +57,9 @@ func TestVerifyLeiosKeyProofForDomain(t *testing.T) {
 					)
 					if signed.domain == verified.domain {
 						require.NoError(t, err)
+						require.NotNil(t, pub)
+						bytes := pub.Bytes()
+						require.Equal(t, leiosKey.PublicKey, bytes[:])
 						require.NoError(t, oracle)
 						return
 					}
@@ -66,10 +69,11 @@ func TestVerifyLeiosKeyProofForDomain(t *testing.T) {
 			)
 		}
 	}
-	require.Error(t, VerifyLeiosKeyProofForDomain(
+	_, err := verifiedLeiosKey(
 		testLeiosKey(t, 9),
 		lcommon.DijkstraBlsProofDomain(99),
-	))
+	)
+	require.Error(t, err)
 }
 
 // TestVoteManagerCertificateKeyProofDomain drives the certificate path the
@@ -153,13 +157,12 @@ func TestVerifiedLeiosKeyCacheIsPerDomain(t *testing.T) {
 			PublicKey:       key.PublicKeyBytes(),
 			PossessionProof: proof,
 		}
-		require.NoError(
-			t,
-			VerifyLeiosKeyProofForDomain(leiosKey, signed.domain),
-		)
+		_, err = verifiedLeiosKey(leiosKey, signed.domain)
+		require.NoError(t, err)
+		_, err = verifiedLeiosKey(leiosKey, other.domain)
 		require.Error(
 			t,
-			VerifyLeiosKeyProofForDomain(leiosKey, other.domain),
+			err,
 			"a %s proof cached under its domain must not verify as %s",
 			signed.name,
 			other.name,

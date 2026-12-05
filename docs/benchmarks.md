@@ -304,9 +304,9 @@ SQLite, so the steps map as follows:
   stored list before selecting the requested offsets. Dingo normally serves
   cached EBs from memory, so this measures the database reload path.
 - Vote and apply reads load the transaction list.
-- Collecting with the LeiosDB `GarbageCollect` every 10 fetched EBs keeps the stored
-  window near 1000 EBs, up to 9 more between collections. The cutoff never
-  passes an EB whose readers are still running.
+- The benchmark calls LeiosDB `GarbageCollect` every 10 fetched EBs and targets
+  a window of 1,000 EBs. The window can grow by nine between collections and
+  stay larger when an older EB still has active readers.
 
 Dingo manifest references contain the Blake2b-256 hash and serialized size of
 each CBOR transaction, as required by Dingo's Leios fetch validation, so the

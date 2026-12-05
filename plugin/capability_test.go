@@ -108,6 +108,7 @@ func TestEnvironmentPrefixesUnchangedForBuiltIns(t *testing.T) {
 		CapabilityStorageBlob:      "DINGO_PLUGINS_STORAGE_BLOB_",
 		CapabilityStorageMetadata:  "DINGO_PLUGINS_STORAGE_METADATA_",
 		CapabilityStorageImmutable: "DINGO_PLUGINS_STORAGE_IMMUTABLE_",
+		CapabilityStorageBackup:    "DINGO_PLUGINS_STORAGE_BACKUP_",
 		CapabilityConsensus:        "DINGO_PLUGINS_CONSENSUS_",
 		CapabilityMempool:          "DINGO_PLUGINS_MEMPOOL_",
 		CapabilityAPIBlockfrost:    "DINGO_PLUGINS_API_BLOCKFROST_",

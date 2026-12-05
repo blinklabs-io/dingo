@@ -65,46 +65,30 @@ func (s signatureCachingLedgerState) SignatureResultCache() *SignatureResultCach
 	return s.cache
 }
 
-// countSignatureVerifications replaces preverifySignaturesFunc with a
-// wrapper that counts its calls, for the duration of the test. Tests that use
-// it must not run in parallel.
-func countSignatureVerifications(t *testing.T) *int {
-	t.Helper()
-	calls := 0
-	original := preverifySignaturesFunc
-	preverifySignaturesFunc = func(
-		tx lcommon.Transaction,
-	) *lcommon.PreverifiedSignatures {
-		calls++
-		return original(tx)
-	}
-	t.Cleanup(func() { preverifySignaturesFunc = original })
-	return &calls
-}
-
-// Not t.Parallel: swaps the package-level preverifySignaturesFunc seam.
-func TestSignatureResultCacheVerifiesEachTransactionOnce(t *testing.T) {
-	calls := countSignatureVerifications(t)
+func TestSignatureResultCacheReusesVerdictsThroughValidation(t *testing.T) {
+	t.Parallel()
 	ls := signatureCachingLedgerState{
 		mockLedgerState: newMockLedgerState(),
 		cache:           NewSignatureResultCache(),
 	}
 	rule := reusePreverifiedSignatures(lcommon.UtxoValidateSignatures)
-	tx := signedConwayTestTransaction(t, 1, 1, false)
-	for range 3 {
-		require.NoError(t, rule(tx, 0, ls, nil))
-	}
-	require.Equal(t, 1, *calls, "signatures must be verified once")
+	valid := signedConwayTestTransaction(t, 1, 1, false)
+	require.NoError(t, rule(valid, 0, ls, nil))
+	first := ls.cache.current[valid.Hash()]
+	require.NotNil(t, first)
+	require.NoError(t, rule(valid, 0, ls, nil))
+	require.Same(t, first, ls.cache.Verify(valid))
 
-	// Without a cache every validation verifies inline: a corrupted
-	// signature still fails, and the cache's verifier is never called.
-	*calls = 0
-	forged := signedConwayTestTransaction(t, 1, 1, true)
-	for range 2 {
-		require.NoError(t, rule(tx, 0, newMockLedgerState(), nil))
-		require.Error(t, rule(forged, 0, newMockLedgerState(), nil))
-	}
-	require.Zero(t, *calls)
+	invalid := signedConwayTestTransaction(t, 5, 1, true)
+	cachedErr := rule(invalid, 0, ls, nil)
+	require.ErrorContains(t, cachedErr, "invalid vkey signature")
+	require.Same(t, cachedErr, rule(invalid, 0, ls, nil))
+
+	uncached := newMockLedgerState()
+	require.NoError(t, rule(valid, 0, uncached, nil))
+	inlineErr := rule(invalid, 0, uncached, nil)
+	require.ErrorContains(t, inlineErr, "invalid vkey signature")
+	require.NotSame(t, inlineErr, rule(invalid, 0, uncached, nil))
 }
 
 func TestSignatureResultCacheZeroValueIsUsable(t *testing.T) {
@@ -118,26 +102,25 @@ func TestSignatureResultCacheZeroValueIsUsable(t *testing.T) {
 
 func TestSignatureResultCacheResultCoversOnlyItsWitnesses(t *testing.T) {
 	t.Parallel()
-	ls := signatureCachingLedgerState{
-		mockLedgerState: newMockLedgerState(),
-		cache:           NewSignatureResultCache(),
-	}
 	rule := reusePreverifiedSignatures(lcommon.UtxoValidateSignatures)
 	good := signedConwayTestTransaction(t, 2, 1, false)
 	forged := signedConwayTestTransaction(t, 2, 1, true)
 	require.Equal(t, good.Hash(), forged.Hash(), "the bodies must match")
 
-	// A cached success must not vouch for a corrupted signature over the
-	// same body, nor a cached failure condemn a valid one.
-	require.NoError(t, rule(good, 0, ls, nil))
-	require.Error(t, rule(forged, 0, ls, nil))
-	require.NoError(t, rule(good, 0, ls, nil))
-	require.Error(t, rule(forged, 0, ls, nil))
+	for _, first := range []*conway.ConwayTransaction{good, forged} {
+		ls := signatureCachingLedgerState{
+			mockLedgerState: newMockLedgerState(),
+			cache:           NewSignatureResultCache(),
+		}
+		warmed := ls.cache.Verify(first)
+		require.NoError(t, rule(good, 0, ls, nil))
+		require.Error(t, rule(forged, 0, ls, nil))
+		require.Same(t, warmed, ls.cache.Verify(first))
+	}
 }
 
-// Not t.Parallel: swaps the package-level preverifySignaturesFunc seam.
 func TestSignatureResultCacheKeepsRecentEntries(t *testing.T) {
-	calls := countSignatureVerifications(t)
+	t.Parallel()
 	c := NewSignatureResultCache()
 	txs := make([]lcommon.Transaction, 2*signatureResultCacheGeneration+1)
 	for i := range txs {
@@ -149,32 +132,32 @@ func TestSignatureResultCacheKeepsRecentEntries(t *testing.T) {
 		tx.Body.SetCbor(bodyCbor)
 		txs[i] = tx
 	}
-	for i := range signatureResultCacheGeneration {
-		c.Verify(txs[i])
+	retained, evicted := c.Verify(txs[0]), c.Verify(txs[1])
+	for _, tx := range txs[2:signatureResultCacheGeneration] {
+		c.Verify(tx)
 	}
-	for i := signatureResultCacheGeneration; i < 2*signatureResultCacheGeneration; i++ {
-		c.Verify(txs[i])
-		if i == signatureResultCacheGeneration {
-			c.Verify(txs[0])
-		}
+	c.Verify(txs[signatureResultCacheGeneration])
+	require.Same(t, retained, c.Verify(txs[0]))
+	recentIndex := 2*signatureResultCacheGeneration - 1
+	for _, tx := range txs[signatureResultCacheGeneration+1 : recentIndex] {
+		c.Verify(tx)
 	}
+	recentTx := txs[recentIndex]
+	recent := c.Verify(recentTx)
 	// One more starts a third generation and drops the first, except txs[0],
 	// which the lookup moved forward.
 	c.Verify(txs[2*signatureResultCacheGeneration])
-	*calls = 0
-	c.Verify(txs[0])
-	c.Verify(txs[2*signatureResultCacheGeneration-1])
-	require.Zero(t, *calls)
-	c.Verify(txs[1])
-	require.Equal(t, 1, *calls, "the oldest entries must be dropped")
+	require.Same(t, retained, c.Verify(txs[0]))
+	require.Same(t, recent, c.Verify(recentTx))
+	require.NotSame(t, evicted, c.Verify(txs[1]))
 }
 
-// Not t.Parallel: swaps the package-level preverifySignaturesFunc seam.
 func TestSignatureResultCacheNilVerifiesWithoutCaching(t *testing.T) {
-	calls := countSignatureVerifications(t)
+	t.Parallel()
 	var c *SignatureResultCache
 	tx := signedConwayTestTransaction(t, 3, 1, false)
-	require.NotNil(t, c.Verify(tx))
-	require.NotNil(t, c.Verify(tx))
-	require.Equal(t, 2, *calls)
+	first, second := c.Verify(tx), c.Verify(tx)
+	require.NotNil(t, first)
+	require.NotNil(t, second)
+	require.NotSame(t, first, second)
 }

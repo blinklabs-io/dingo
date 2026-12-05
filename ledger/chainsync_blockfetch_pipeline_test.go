@@ -51,7 +51,9 @@ func buildDeepCatchupChain(
 	headerCount int,
 ) (*chain.Chain, []lcommon.Blake2b256) {
 	t.Helper()
-	testChain := &chain.Chain{}
+	manager, err := chain.NewManager(t.Context(), nil, nil)
+	require.NoError(t, err)
+	testChain := manager.PrimaryChain()
 	prevHash := lcommon.NewBlake2b256(nil)
 	hashes := make([]lcommon.Blake2b256, 0, headerCount)
 	for i := range headerCount {
@@ -379,8 +381,8 @@ func TestHandleEventBlockfetchBatchDoneDiscardsQueuedRequestOnRollbackGeneration
 	// A rollback lands after "next" was dispatched but is reflected only in
 	// the live generation counter -- exactly like AdoptLocalForgedSibling,
 	// which does not touch the still-running active batch's own bookkeeping
-	// (see blockfetchRollbackGeneration's doc comment).
-	ls.blockfetchRollbackGeneration.Add(1)
+	// (see chainRollbackGeneration's doc comment).
+	ls.chainRollbackGeneration.Add(1)
 
 	// The active batch's own BatchDone: promotion must refuse "next" (its
 	// generation is now stale) and fall through to a fresh dispatch, which
@@ -810,7 +812,7 @@ func buildPartiallyAppliedCatchupChain(
 	firstSlot, lastSlot int,
 ) (*chain.Chain, map[int]lcommon.Blake2b256) {
 	t.Helper()
-	testChain := &chain.Chain{}
+	testChain := newHeaderQueueChain(t)
 	hashes := make(map[int]lcommon.Blake2b256, lastSlot)
 	prevHash := lcommon.NewBlake2b256(nil)
 	for i := 1; i <= lastSlot; i++ {

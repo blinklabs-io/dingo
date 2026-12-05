@@ -46,13 +46,6 @@ type AdaptiveEbConfig struct {
 	MinScale float64
 }
 
-// DefaultAdaptiveEbConfig returns the reference producer's defaults
-// (defaultLeiosAdaptiveEbConfig in ouroboros-consensus
-// LeiosAdaptiveEndorsements.hs).
-func DefaultAdaptiveEbConfig() AdaptiveEbConfig {
-	return AdaptiveEbConfig{Decrease: 0.8, Increase: 0.02, MinScale: 0.1}
-}
-
 // StepAdaptiveEb moves the share of the protocol's endorser-block capacity to
 // forge with for one announcement: a miss scales it down, down to MinScale,
 // and a quorum reached adds back, up to the whole capacity. It is float64
@@ -119,8 +112,6 @@ type AdaptiveEbControllerConfig struct {
 	// block that is still the tip when its update is handled is sampled, so
 	// updates queued while the node synced never pass the caught-up gate.
 	ChainTip func() ocommon.Point
-	// inspect reads a block off a chain update. Tests replace it.
-	inspect func(chain.ChainBlockEvent) (adaptiveBlock, bool)
 }
 
 // AdaptiveEbController follows the chain the node adopts and, for each block
@@ -141,14 +132,13 @@ type AdaptiveEbControllerConfig struct {
 // node (runAdaptiveEndorsements in ouroboros-consensus
 // LeiosAdaptiveEndorsements.hs).
 type AdaptiveEbController struct {
-	logger  *slog.Logger
-	bus     *event.EventBus
-	cfg     AdaptiveEbConfig
-	votes   AnnouncementVoteSource
-	gap     func(uint64) (uint64, error)
-	caught  func() bool
-	tip     func() ocommon.Point
-	inspect func(chain.ChainBlockEvent) (adaptiveBlock, bool)
+	logger *slog.Logger
+	bus    *event.EventBus
+	cfg    AdaptiveEbConfig
+	votes  AnnouncementVoteSource
+	gap    func(uint64) (uint64, error)
+	caught func() bool
+	tip    func() ocommon.Point
 
 	// scale holds the float64 bits of the current scale.
 	scale atomic.Uint64
@@ -193,17 +183,13 @@ func NewAdaptiveEbController(
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	c := &AdaptiveEbController{
-		logger:  logger.With("component", "leios-adaptive-endorsements"),
-		bus:     cfg.EventBus,
-		cfg:     cfg.Config,
-		votes:   cfg.Votes,
-		gap:     cfg.CertificationGap,
-		caught:  cfg.CaughtUp,
-		tip:     cfg.ChainTip,
-		inspect: cfg.inspect,
-	}
-	if c.inspect == nil {
-		c.inspect = inspectChainBlock
+		logger: logger.With("component", "leios-adaptive-endorsements"),
+		bus:    cfg.EventBus,
+		cfg:    cfg.Config,
+		votes:  cfg.Votes,
+		gap:    cfg.CertificationGap,
+		caught: cfg.CaughtUp,
+		tip:    cfg.ChainTip,
 	}
 	c.scale.Store(math.Float64bits(1))
 	return c, nil
@@ -340,7 +326,7 @@ func (c *AdaptiveEbController) handleChainUpdate(evt event.Event) {
 }
 
 func (c *AdaptiveEbController) handleBlock(evt chain.ChainBlockEvent) {
-	block, ok := c.inspect(evt)
+	block, ok := inspectChainBlock(evt)
 	if !ok {
 		c.last = nil
 		return

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -435,16 +436,24 @@ func poolSizeSaturation(
 	nOpt int,
 ) (liveSize float64, activeSize float64, liveSaturation float64) {
 	if totalLiveStake > 0 {
-		liveSize = float64(liveStake) / float64(totalLiveStake)
+		liveSize = stakeRatio(liveStake, 1, totalLiveStake)
 	}
 	if totalActiveStake > 0 {
-		activeSize = float64(activeStake) / float64(totalActiveStake)
+		activeSize = stakeRatio(activeStake, 1, totalActiveStake)
 	}
 	if totalCirculation > 0 && nOpt > 0 {
-		saturationThreshold := float64(totalCirculation) / float64(nOpt)
-		if saturationThreshold > 0 {
-			liveSaturation = float64(liveStake) / saturationThreshold
-		}
+		liveSaturation = stakeRatio(liveStake, uint64(nOpt), totalCirculation)
 	}
 	return liveSize, activeSize, liveSaturation
+}
+
+// stakeRatio returns num*mul/den rounded once to the nearest float64, as
+// Blockfrost does. Stake totals exceed 2^53 lovelace, so converting the
+// operands to float64 before dividing rounds them first and can move the
+// result by a few units in the last place. den must be non-zero.
+func stakeRatio(num, mul, den uint64) float64 {
+	n := new(big.Int).SetUint64(num)
+	n.Mul(n, new(big.Int).SetUint64(mul))
+	ratio, _ := new(big.Rat).SetFrac(n, new(big.Int).SetUint64(den)).Float64()
+	return ratio
 }

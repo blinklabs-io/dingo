@@ -196,3 +196,49 @@ func TestOffchainDiscoverySkipsNullAnchorRow(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, created)
 }
+
+// TestOffchainFetchBatchLeaseRunsFromClaim pins that a claim made after the
+// due cutoff is leased from the claim time: a long fetch pass reuses its
+// start time as the cutoff, and a lease measured from that cutoff would
+// already have expired when the row was claimed.
+func TestOffchainFetchBatchLeaseRunsFromClaim(t *testing.T) {
+	t.Parallel()
+	store, _ := newSharedSQLStore(t)
+
+	cutoff := time.Now().Add(-2 * time.Hour)
+	credential := bytes.Repeat([]byte{0x21}, 32)
+	hash := bytes.Repeat([]byte{0x22}, 32)
+	require.NoError(t, store.SetDrep(
+		0,
+		credential,
+		10,
+		"https://metadata.example.test/drep-lease.json",
+		hash,
+		true,
+		nil,
+	))
+	_, err := store.EnsureOffchainMetadataPointers(
+		t.Context(),
+		cutoff.Add(-time.Minute),
+		nil,
+	)
+	require.NoError(t, err)
+
+	claimStart := time.Now()
+	batch, err := store.GetOffchainMetadataFetchBatch(t.Context(), 10, cutoff, nil)
+	require.NoError(t, err)
+	require.Len(t, batch, 1)
+	require.NotNil(t, batch[0].NextFetchAfter)
+	require.True(t, batch[0].NextFetchAfter.After(claimStart))
+
+	doc, err := store.GetOffchainMetadata(
+		models.OffchainMetadataSourceDrep,
+		"https://metadata.example.test/drep-lease.json",
+		hash,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, doc)
+	require.NotNil(t, doc.NextFetchAfter)
+	require.True(t, doc.NextFetchAfter.After(claimStart))
+}

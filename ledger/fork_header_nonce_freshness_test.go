@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -38,6 +39,28 @@ type forkPathFreshnessFixture struct {
 	headers []mockHeader
 	stamps  map[string]uint64
 	lookups int
+}
+
+// observingPeerForkOpCertDB observes the real historical counter read before
+// returning it to header verification.
+type observingPeerForkOpCertDB struct {
+	ledgerdb.LedgerDB
+	afterRead func(lcommon.PoolKeyHash, uint64, uint64, bool)
+}
+
+func (db observingPeerForkOpCertDB) LatestPoolOpCertSequenceAtOrBefore(
+	ctx context.Context,
+	pool lcommon.PoolKeyHash,
+	slot uint64,
+	txn ledgerdb.Txn,
+) (uint64, bool, error) {
+	sequence, found, err := db.LedgerDB.LatestPoolOpCertSequenceAtOrBefore(
+		ctx, pool, slot, txn,
+	)
+	if err == nil {
+		db.afterRead(pool, slot, sequence, found)
+	}
+	return sequence, found, err
 }
 
 // newForkPathFreshnessFixture builds an applied anchor block and a peer
@@ -494,39 +517,99 @@ func TestPeerForkOpCertCountersClassifiesContextChange(t *testing.T) {
 	), "a tip-only publication during the counter check must not defer the header")
 }
 
-// TestValidatePeerForkOpCertCountersSurvivesTipPublicationDuringCheck drives
-// the whole counter check while blocks are applied: a publication that moves
-// only the applied tip lands between the check and its commit, as it does
-// every few milliseconds during catch-up, and the header must still verify.
-func TestValidatePeerForkOpCertCountersSurvivesTipPublicationDuringCheck(
-	t *testing.T,
-) {
+// TestValidatePeerForkOpCertCountersDuringPublication checks that counters
+// read at an ancestor remain usable across a tip publication in the same
+// consensus context, and that context changes and cancellation stop the commit.
+func TestValidatePeerForkOpCertCountersDuringPublication(t *testing.T) {
 	t.Parallel()
-	f := newForkPathFreshnessFixture(t, 0)
-	connID := ouroboros.ConnectionId{}
-	anchor := f.ls.currentTip.Point
-	blockNumber := f.ls.currentTip.BlockNumber + 1
-	nonce := bytes.Repeat([]byte{0x31}, lcommon.Blake2b256Size)
-	target := createTestBlockWithNonceAtSlotsAndBlockNumber(
-		t, [32]byte{71}, nonce, anchor.Slot+1, anchor.Slot+200,
-		anchor.Hash, &blockNumber, tamperNone, 0,
-	).block.Header()
-	_, path, found, err := f.ls.peerHeaderForkPathContext(
-		t.Context(), connID, target,
-	)
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Len(t, path, 1)
-
-	published := 0
-	f.ls.peerForkOpCertCheckedHook = func() {
-		published++
-		f.ls.publishSnapshotsLocked()
+	for _, tc := range []struct {
+		name             string
+		consensusChanged bool
+		cancelled        bool
+		wantErr          error
+	}{
+		{name: "tip publication"},
+		{
+			name:             "consensus change",
+			consensusChanged: true,
+			wantErr:          errHeaderVerificationContextChanged,
+		},
+		{
+			name:      "cancelled during the check",
+			cancelled: true,
+			wantErr:   context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newForkPathFreshnessFixture(t, 0)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			connID := ouroboros.ConnectionId{}
+			anchor := f.ls.currentTip.Point
+			blockNumber := f.ls.currentTip.BlockNumber + 1
+			nonce := bytes.Repeat([]byte{0x31}, lcommon.Blake2b256Size)
+			const oldSequence, newSequence = 7, 8
+			target := createTestBlockWithNonceAtSlotsAndBlockNumber(
+				t, [32]byte{71}, nonce, anchor.Slot+1, anchor.Slot+200,
+				anchor.Hash, &blockNumber, tamperNone, newSequence,
+			).block.Header()
+			pool := lcommon.PoolKeyHash(target.IssuerVkey().Hash())
+			require.NoError(t, seedDB(t, f.ls.db).UpdatePoolOpCertSequence(
+				ctx, pool, oldSequence, anchor.Slot, nil,
+			))
+			generation, contextGeneration := f.ls.currentHeaderVerificationContext()
+			require.NotZero(t, generation)
+			reads := 0
+			f.ls.ldb = observingPeerForkOpCertDB{
+				LedgerDB: f.ls.ledgerDB(),
+				afterRead: func(issuer lcommon.PoolKeyHash, slot, sequence uint64, found bool) {
+					reads++
+					require.Equal(t, pool, issuer)
+					require.Equal(t, anchor.Slot, slot)
+					require.EqualValues(t, oldSequence, sequence)
+					require.True(t, found)
+					f.ls.Lock()
+					if tc.consensusChanged {
+						f.ls.currentEpoch.EpochId++
+					}
+					f.ls.publishSnapshotsLocked()
+					f.ls.Unlock()
+					if tc.cancelled {
+						cancel()
+					}
+				},
+			}
+			err := f.ls.validatePeerForkOpCertCounters(ctx, connID, target)
+			require.Equal(t, 1, reads, "the ancestor counter must be read")
+			current, currentContext := f.ls.currentHeaderVerificationContext()
+			require.Greater(t, current, generation)
+			if tc.consensusChanged {
+				require.Greater(t, currentContext, contextGeneration)
+			} else {
+				require.Equal(t, contextGeneration, currentContext)
+			}
+			f.ls.forkHeaderNonceCacheMutex.Lock()
+			cached := f.ls.forkHeaderPathCache[connIdKey(connID)]
+			f.ls.forkHeaderNonceCacheMutex.Unlock()
+			require.Equal(t, generation, cached.generation)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(
+					t, tc.consensusChanged, IsHeaderVerificationContextTransient(err),
+				)
+				require.Empty(t, cached.opCertLastHash)
+				require.Empty(t, cached.opCertCounters)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, target.Hash().Bytes(), cached.opCertLastHash)
+			require.Equal(
+				t, opCertCounterSnapshot{sequence: newSequence, found: true},
+				cached.opCertCounters[pool],
+			)
+		})
 	}
-	require.NoError(t, f.ls.validatePeerForkOpCertCounters(
-		t.Context(), connID, target,
-	), "a tip publication during the opcert check must not defer the header")
-	require.Equal(t, 1, published, "the check must reach its commit")
 }
 
 // TestPeerForkOpCertCountersRetriesChangedConsensusContext keeps the strict
@@ -633,13 +716,10 @@ func TestPeerHeaderForkPathCancelledDuringAncestorMembership(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	f.ls.lookupBlockByHash = func([]byte) (models.Block, error) {
+	observeBlockHashIndex(t, f.ls, func([]byte) error {
 		cancel()
-		return models.Block{
-			Slot: anchor.Point.Slot,
-			Hash: anchor.Point.Hash,
-		}, nil
-	}
+		return nil
+	})
 	_, _, found, err = f.ls.peerHeaderForkPathContext(
 		ctx, ouroboros.ConnectionId{}, target,
 	)

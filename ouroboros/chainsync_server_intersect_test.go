@@ -97,14 +97,7 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 	t.Parallel()
 
 	parked := make(chan struct{}, 8)
-	f := newChainsyncServerFixtureWithConfig(
-		t,
-		csmock.ModeNtC,
-		OuroborosConfig{},
-		func(o *Ouroboros) {
-			o.chainsyncServerAwaitNextHook = func() { parked <- struct{}{} }
-		},
-	)
+	f := newChainsyncServerFixture(t, csmock.ModeNtC)
 	points := f.appendLinkedBlocks(t, 3)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
@@ -142,6 +135,10 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 	intersected := make(chan struct{}, 2)
 	clientCfg := ochainsync.NewConfig(
 		ochainsync.WithPipelineLimit(1),
+		ochainsync.WithAwaitReplyFunc(func(ochainsync.CallbackContext) error {
+			parked <- struct{}{}
+			return nil
+		}),
 		ochainsync.WithIntersectFoundFunc(func(
 			_ ochainsync.CallbackContext,
 			_ ocommon.Point,

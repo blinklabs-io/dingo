@@ -410,9 +410,8 @@ func (s *Store) GetAccountAddressTotals(
 	ret.SentAssets = sortedAssetQuantities(sent)
 	// Each output the lovelace sums admitted is created by one transaction
 	// and spent by at most one, so twice MaxUtxos covers those. A transaction
-	// that only names an output as a reference or unspent collateral input is
-	// recorded too and can push the count past it; that is refused, not
-	// counted.
+	// that only names an output as an unspent collateral input is recorded
+	// too and can push the count past it; that is refused, not counted.
 	maxTxs := 2 * limits.MaxUtxos
 	countLimit := 0
 	if maxTxs > 0 {

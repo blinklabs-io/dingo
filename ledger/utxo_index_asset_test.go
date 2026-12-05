@@ -79,6 +79,20 @@ func TestLiveUtxoMatchesAnyAsset(t *testing.T) {
 			name: "other policy",
 			any:  []models.UtxoAssetPattern{{PolicyID: policy(0xbb)}},
 		},
+		{
+			name: "held name under any policy",
+			any:  []models.UtxoAssetPattern{{Name: []byte("one")}},
+			want: true,
+		},
+		{
+			name: "other name under any policy",
+			any:  []models.UtxoAssetPattern{{Name: []byte("two")}},
+		},
+		{
+			name: "any asset",
+			any:  []models.UtxoAssetPattern{{}},
+			want: true,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

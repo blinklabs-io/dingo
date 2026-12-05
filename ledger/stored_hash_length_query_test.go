@@ -233,7 +233,7 @@ func TestQueryPoolDistr2RejectsMalformedSnapshotPoolKey(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  shortStoredHash(lcommon.Blake2b224Size, 0x7C),
 		TotalStake:   types.Uint64(1_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 	ls := newPoolDistr2Ledger(t, db)
 

@@ -226,13 +226,6 @@ func (n *Node) quiesceComponentStops() []namedStop {
 	return stops
 }
 
-// componentStopsForQuiesce is (*Node).quiesceComponentStops, indirected
-// through a variable so a quiesce-level test can inject a stop that blocks
-// until released -- the same indirection syncDataDirParent uses for fsync
-// failures. None of these components can be made to block from outside, so
-// without it the escalation path could only be exercised below quiesce.
-var componentStopsForQuiesce = (*Node).quiesceComponentStops
-
 // stopWithDeadline runs a component's Stop and waits at most d for it to
 // return.
 //
@@ -313,7 +306,7 @@ func (n *Node) quiesceForLiveLifecycleOp(ctx context.Context) error {
 	// what a quiesce-level test asserts against, and a call site that went
 	// back to a direct Stop would drop out of it.
 	deadline, _ := ctx.Deadline()
-	for _, cs := range componentStopsForQuiesce(n) {
+	for _, cs := range n.quiesceComponentStops() {
 		if cs.name == "block producer credentials" &&
 			errors.Is(err, errStorageDrainUnconfirmed) {
 			continue
@@ -1686,8 +1679,8 @@ func (n *Node) Restore(
 	// Quiesce and close this node's own storage BEFORE any restore work
 	// touches either the staging directory or (for a client/server
 	// metadata backend) the live remote database, not after: unlike
-	// file-based blob/metadata storage, where lifecycle.Restore below only
-	// ever writes into the isolated stagingDir and the live data directory
+	// file-based blob/metadata storage, where RestoreRecoverable writes
+	// into the isolated stagingDir and the live data directory
 	// is untouched until swapInRestoredDataDir runs, a Resettable provider
 	// (postgres/mysql) has no such staging copy -- its connection config
 	// always points at the one real, already-configured database
@@ -1914,11 +1907,6 @@ const (
 	restoreStagingSuffix   = ".restore-staging"
 )
 
-// syncDataDirParent is fsyncdir.Sync, indirected through a variable so
-// tests can inject a sync failure at any of swapInRestoredDataDir's three
-// call sites without needing real filesystem-level fault injection.
-var syncDataDirParent = fsyncdir.Sync
-
 // swapInRestoredDataDir atomically replaces n.config.dataDir with
 // stagingDir (both must be on the same filesystem for the renames to be
 // atomic), keeping the original data around as a same-directory backup at
@@ -1957,60 +1945,53 @@ func (n *Node) swapInRestoredDataDir(
 	if err := os.Rename(dataDir, backupDir); err != nil {
 		return "", fmt.Errorf("move aside current data directory: %w", err)
 	}
-	if err := syncDataDirParent(parentDir); err != nil {
+	if err := fsyncdir.Sync(parentDir); err != nil {
 		// dataDir was already renamed to backupDir above -- unlike the
 		// rename itself failing, dataDir is NOT left in place here, so
 		// the caller's usual "swap failed, dataDir still holds the
 		// original, safe to resume on it" assumption does not hold
 		// unless this rollback actually succeeds. Roll back immediately
 		// rather than returning an ordinary error with dataDir absent.
-		if rbErr := os.Rename(backupDir, dataDir); rbErr != nil {
-			return "", fmt.Errorf(
-				"%w: sync %q after moving aside current data directory: %w (rollback also failed: %w; original data preserved at %q)",
-				errRestoreSwapUnrecoverable,
-				parentDir,
-				err,
-				rbErr,
-				backupDir,
-			)
-		}
-		if syncErr := syncDataDirParent(parentDir); syncErr != nil {
-			return "", fmt.Errorf(
-				"sync %q after moving aside current data directory: %w (rolled back, but sync after rollback failed too: %w)",
-				parentDir,
-				err,
-				syncErr,
-			)
-		}
-		return "", fmt.Errorf(
+		cause := fmt.Errorf(
 			"sync %q after moving aside current data directory: %w",
 			parentDir, err,
 		)
+		return "", rollbackRestoreSwap(dataDir, backupDir, backupDir, cause)
 	}
 	if err := os.Rename(stagingDir, dataDir); err != nil {
-		if rbErr := os.Rename(backupDir, dataDir); rbErr != nil {
-			return "", fmt.Errorf(
-				"%w: activate restored data directory: %w (rollback also failed: %w; restored data preserved at %q)",
-				errRestoreSwapUnrecoverable,
-				err,
-				rbErr,
-				stagingDir,
-			)
-		}
-		if syncErr := syncDataDirParent(parentDir); syncErr != nil {
-			return "", fmt.Errorf(
-				"activate restored data directory: %w (rolled back, but sync %q after rollback failed: %w)",
-				err,
-				parentDir,
-				syncErr,
-			)
-		}
-		return "", fmt.Errorf("activate restored data directory: %w", err)
+		cause := fmt.Errorf("activate restored data directory: %w", err)
+		return "", rollbackRestoreSwap(dataDir, backupDir, stagingDir, cause)
 	}
-	if err := syncDataDirParent(parentDir); err != nil {
+	return confirmRestoreSwap(parentDir, backupDir, fsyncdir.Sync(parentDir))
+}
+
+// rollbackRestoreSwap reinstates the original directory after its rename has
+// succeeded and the restored data has not yet been activated.
+func rollbackRestoreSwap(dataDir, backupDir, preservedDir string, cause error) error {
+	if err := os.Rename(backupDir, dataDir); err != nil {
+		return fmt.Errorf(
+			"%w: %w (rollback also failed: %w; data preserved at %q)",
+			errRestoreSwapUnrecoverable, cause, err, preservedDir,
+		)
+	}
+	parentDir := filepath.Dir(dataDir)
+	if err := fsyncdir.Sync(parentDir); err != nil {
+		return fmt.Errorf(
+			"%w (rolled back, but sync %q after rollback failed: %w)",
+			cause, parentDir, err,
+		)
+	}
+	return cause
+}
+
+// confirmRestoreSwap classifies a failed parent sync after activation. The
+// caller must preserve the backup while the new directory's durability is
+// unconfirmed.
+func confirmRestoreSwap(parentDir, backupDir string, syncErr error) (string, error) {
+	if syncErr != nil {
 		return backupDir, fmt.Errorf(
 			"%w: sync %q after activating restored data directory: %w",
-			errRestoreSwapActivated, parentDir, err,
+			errRestoreSwapActivated, parentDir, syncErr,
 		)
 	}
 	return backupDir, nil
@@ -2410,25 +2391,16 @@ func (n *Node) Truncate(
 		}
 		defer closeSet() //nolint:errcheck // the set is closed after its rollback committed
 
-		// Test seam: the truncated state before sync resumes, which on a
-		// live network refetches the removed blocks within milliseconds.
-		truncated := func(removed uint64, err error) (uint64, error) {
-			if err == nil && n.afterTruncate != nil {
-				n.afterTruncate(tmpDB)
-			}
-			return removed, err
-		}
-
 		if pending, pendingErr := lifecycle.GetPendingTruncate(tmpDB); pendingErr != nil {
 			return 0, pendingErr
 		} else if pending != nil {
-			return truncated(lifecycle.Truncate(
+			return lifecycle.Truncate(
 				ctx,
 				tmpDB,
 				models.Block{},
 				0,
 				setOpts...,
-			))
+			)
 		}
 
 		block, err := dblifecycle.ResolveTarget(ctx, tmpDB, target)
@@ -2444,20 +2416,13 @@ func (n *Node) Truncate(
 				"%w: %w", lifecycle.ErrTruncateNotStarted, err,
 			)
 		}
-		// Test seam: the one boundary a crash between the two truncate steps
-		// can fall on.
-		if n.afterIndexerRollback != nil {
-			if err := n.afterIndexerRollback(); err != nil {
-				return 0, err
-			}
-		}
-		return truncated(lifecycle.Truncate(
+		return lifecycle.Truncate(
 			ctx,
 			tmpDB,
 			block,
 			0,
 			setOpts...,
-		))
+		)
 	}()
 	// tmpDB's database.New registered its own Prometheus collectors under
 	// the same names reinitializeAndResume's database.New is about to use;

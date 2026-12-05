@@ -62,7 +62,7 @@ func (p *PeerConn) answerMessageIDs(blocking bool, limit int) {
 		// an admission, so the wait also ends when the first one is due.
 		var due <-chan time.Time
 		var dueTimer *time.Timer
-		if wait, ok := p.pace.nextRelease(p.stack.cfg.Now()); ok {
+		if wait, ok := p.pace.nextRelease(time.Now()); ok {
 			dueTimer = time.NewTimer(wait)
 			due = dueTimer.C
 		}
@@ -93,7 +93,7 @@ func (p *PeerConn) answerMessageIDs(blocking bool, limit int) {
 // from the peer's cursor over the pool. Expired messages, and messages the
 // peer itself announced, are passed over: the cursor still moves past them.
 func (p *PeerConn) nextMessageIDs(limit int) []ocommon.MessageIDAndSize {
-	now := p.stack.cfg.Now()
+	now := time.Now()
 	ids := make([]ocommon.MessageIDAndSize, 0, limit)
 	announce := func(msg ocommon.DmqMessage) {
 		id := msg.ID()
@@ -135,7 +135,7 @@ func (p *PeerConn) nextMessageIDs(limit int) []ocommon.MessageIDAndSize {
 // reply can name fewer than were requested, which the protocol allows.
 func (p *PeerConn) onRequestSigs(ids [][]byte) {
 	p.spawn(func() {
-		now := p.stack.cfg.Now()
+		now := time.Now()
 		msgs := make([]ocommon.DmqMessage, 0, len(ids))
 		for _, id := range ids {
 			msg, ok := p.stack.pool.Get(id)

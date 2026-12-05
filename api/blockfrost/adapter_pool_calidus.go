@@ -106,9 +106,9 @@ func (a *NodeAdapter) poolCalidusKey(
 	}, nil
 }
 
-// latestCalidusRegistrations reads every label 867 transaction and keeps,
-// per pool, the witness-valid registration from a phase-2 valid transaction with the highest nonce. Of equal nonces
-// the later transaction wins.
+// latestCalidusRegistrations reads every label 867 transaction and keeps, per
+// pool, the witness-valid registration from a phase-2 valid transaction with
+// the highest nonce. A registration must increase the previous nonce.
 func latestCalidusRegistrations(
 	ctx context.Context,
 	db *database.Database,
@@ -138,7 +138,7 @@ func latestCalidusRegistrations(
 				continue
 			}
 			if prev, seen := ret[string(poolKeyHash)]; seen &&
-				prev.nonce > reg.nonce {
+				prev.nonce >= reg.nonce {
 				continue
 			}
 			reg.tx = tx
@@ -151,10 +151,10 @@ func latestCalidusRegistrations(
 }
 
 // parseCalidusRegistration decodes one label 867 value and reports the pool
-// it registers a Calidus key for. It accepts what Blockfrost accepts: a
-// version 2 or 3 registration of a pool (scope [1, pool key hash]) signed
-// with CIP-0008 (method [2, ...]), publishing a 32-byte key, whose first
-// witness verifies.
+// it registers a Calidus key for. It accepts a version 2 or 3 registration of
+// a pool (scope [1, pool key hash]) signed with CIP-0008 (method [2, ...]),
+// publishing a 32-byte key, whose first witness verifies with the pool's cold
+// key.
 func parseCalidusRegistration(
 	value []byte,
 ) ([]byte, calidusRegistration, bool) {
@@ -200,9 +200,8 @@ func parseCalidusRegistration(
 		len(reg.pubKey) != ed25519.PublicKeySize {
 		return nil, calidusRegistration{}, false
 	}
-	// As Blockfrost does, a valid witness is enough; the signing key is not
-	// matched against the pool the registration names.
-	if _, ok := verifyCalidusWitness(payloadRaw, top[2]); !ok {
+	signerKeyHash, ok := verifyCalidusWitness(payloadRaw, top[2])
+	if !ok || !bytes.Equal(signerKeyHash, scope.PoolKeyHash) {
 		return nil, calidusRegistration{}, false
 	}
 	return scope.PoolKeyHash, reg, true

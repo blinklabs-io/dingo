@@ -152,9 +152,6 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 		}
 	}
 
-	if ls.peerForkOpCertCheckedHook != nil {
-		ls.peerForkOpCertCheckedHook()
-	}
 	if verdict != nil {
 		return ls.peerForkOpCertRejection(ctx, ancestor, generation, verdict)
 	}
@@ -264,9 +261,6 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 		opCert.IssueNumber,
 		opCertNoGapRuleApplies(target.Era().Id),
 	)
-	if ls.peerForkOpCertCheckedHook != nil {
-		ls.peerForkOpCertCheckedHook()
-	}
 	if verdict != nil {
 		return ls.peerForkOpCertRejection(
 			ctx,
@@ -363,9 +357,6 @@ func (ls *LedgerState) unappliedChainHeaders(
 	applied ocommon.Point,
 ) ([]gledger.BlockHeader, error) {
 	limit := queuedChildUnappliedBlockLimit
-	if ls.unappliedBlockLimitOverride > 0 {
-		limit = ls.unappliedBlockLimitOverride
-	}
 	ls.unappliedHeadersMutex.Lock()
 	last := ls.unappliedHeaders
 	ls.unappliedHeadersMutex.Unlock()
@@ -394,9 +385,6 @@ func (ls *LedgerState) unappliedChainHeaders(
 				"%w: ledger tip is not on the chain",
 				errHeaderVerificationDeferred,
 			)
-		}
-		if ls.unappliedChainBlockReadHook != nil {
-			ls.unappliedChainBlockReadHook()
 		}
 		block, err := ls.chain.BlockByHash(ctx, hash)
 		if err != nil {

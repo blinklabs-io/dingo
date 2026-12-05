@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -69,7 +70,7 @@ func seedProposalReturnAccountWithTag(
 	return addrBytes
 }
 
-func TestLoadDRepVotingStateIncludesActiveProposalDeposit(t *testing.T) {
+func TestDRepTallyIncludesActiveProposalDeposit(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -106,17 +107,14 @@ func TestLoadDRepVotingStateIncludesActiveProposalDeposit(t *testing.T) {
 		AddedSlot:     1,
 	}, nil))
 
-	state, err := loadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		5,
-		false,
-	)
-	require.NoError(t, err)
-	ref := models.StakeCredentialRef{Tag: 0, Key: drepCred}
-	assert.Equal(t, uint64(150), state.Powers[ref.MapKey()])
+	proposalEpoch := uint64(5)
+	tally := &ProposalTally{ActionType: uint8(lcommon.GovActionTypeTreasuryWithdrawal)}
+	require.NoError(t, tallyDRepVotes(t.Context(), &TallyContext{
+		DB:                  dbadapter.New(db),
+		CurrentEpoch:        6,
+		ActiveProposalEpoch: &proposalEpoch,
+	}, nil, tally))
+	assert.Equal(t, uint64(150), tally.DRepTotalStake)
 }
 
 func TestSPOVotingPowerIncludesProposalDepositsWithoutChangingMarkStake(
@@ -393,27 +391,21 @@ func TestProcessEpochRatifiesWithMultipleKeyAndScriptProposalDeposits(
 		t,
 		db.DeleteGovernanceProposalsAfterSlot(context.Background(), 0, nil),
 	)
-	drepState, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		epoch,
-		false,
-	)
-	require.NoError(t, err)
-	assert.Equal(
-		t,
-		uint64(100),
-		drepState.Powers[(models.StakeCredentialRef{
-			Tag: 0,
-			Key: drepYes,
-		}).MapKey()],
-	)
-	spoState, err := LoadSPOVotingState(dbadapter.New(db), nil, epoch)
-	require.NoError(t, err)
 	rolledBackTally := &ProposalTally{
 		ActionType: uint8(lcommon.GovActionTypeUpdateCommittee),
 	}
+	require.NoError(t, tallyDRepVotes(t.Context(),
+		&TallyContext{DB: dbadapter.New(db), CurrentEpoch: epoch},
+		[]*models.GovernanceVote{{
+			VoterType:       models.VoterTypeDRep,
+			VoterCredential: drepYes,
+			Vote:            models.VoteYes,
+		}},
+		rolledBackTally,
+	))
+	assert.Equal(t, uint64(100), rolledBackTally.DRepYesStake)
+	spoState, err := LoadSPOVotingState(dbadapter.New(db), nil, epoch)
+	require.NoError(t, err)
 	require.NoError(t, tallySPOVotes(context.Background(),
 		&TallyContext{
 			DB:           dbadapter.New(db),
@@ -568,7 +560,23 @@ func TestProcessEpochUpdateCommitteeThresholdUsesCommitteePresence(
 	}
 }
 
-func TestLoadDRepVotingStateAddsProposalDepositToAlwaysNoConfidence(t *testing.T) {
+func tallyProposalDepositsForTest(
+	t *testing.T,
+	db ledgerdb.LedgerDB,
+	epoch uint64,
+	inactivity bool,
+) (*ProposalTally, error) {
+	t.Helper()
+	tally := &ProposalTally{ActionType: uint8(lcommon.GovActionTypeTreasuryWithdrawal)}
+	err := tallyDRepVotes(t.Context(), &TallyContext{
+		DB:                    db,
+		CurrentEpoch:          epoch,
+		DelegatorInactivityOn: inactivity,
+	}, nil, tally)
+	return tally, err
+}
+
+func TestDRepTallyAddsProposalDepositToAlwaysNoConfidence(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -594,18 +602,12 @@ func TestLoadDRepVotingStateAddsProposalDepositToAlwaysNoConfidence(t *testing.T
 		AddedSlot:     1,
 	}, nil))
 
-	state, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		false,
-	)
+	state, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(75), state.NoConfidencePower)
+	assert.Equal(t, uint64(75), state.DRepNoStake)
 }
 
-func TestLoadDRepVotingStateExcludesAlwaysAbstainProposalDeposit(t *testing.T) {
+func TestDRepTallyExcludesAlwaysAbstainProposalDeposit(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -631,19 +633,13 @@ func TestLoadDRepVotingStateExcludesAlwaysAbstainProposalDeposit(t *testing.T) {
 		AddedSlot:     1,
 	}, nil))
 
-	state, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		false,
-	)
+	state, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(0), state.AbstainPower)
-	assert.Equal(t, uint64(0), state.NoConfidencePower)
+	assert.Equal(t, uint64(0), state.DRepAbstainStake)
+	assert.Equal(t, uint64(0), state.DRepNoStake)
 }
 
-func TestLoadDRepVotingStateExcludesExpiredProposalDeposit(t *testing.T) {
+func TestDRepTallyExcludesExpiredProposalDeposit(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -678,19 +674,12 @@ func TestLoadDRepVotingStateExcludesExpiredProposalDeposit(t *testing.T) {
 		AddedSlot:     1,
 	}, nil))
 
-	state, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		false,
-	)
+	state, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.NoError(t, err)
-	ref := models.StakeCredentialRef{Tag: 0, Key: drepCred}
-	assert.Equal(t, uint64(0), state.Powers[ref.MapKey()])
+	assert.Equal(t, uint64(0), state.DRepTotalStake)
 }
 
-func TestLoadDRepVotingStateExcludesDeregisteredReturnAccountDeposit(t *testing.T) {
+func TestDRepTallyExcludesDeregisteredReturnAccountDeposit(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -727,19 +716,12 @@ func TestLoadDRepVotingStateExcludesDeregisteredReturnAccountDeposit(t *testing.
 		AddedSlot:     1,
 	}, nil))
 
-	state, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		false,
-	)
+	state, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.NoError(t, err)
-	ref := models.StakeCredentialRef{Tag: 0, Key: drepCred}
-	assert.Equal(t, uint64(100), state.Powers[ref.MapKey()])
+	assert.Equal(t, uint64(100), state.DRepTotalStake)
 }
 
-func TestLoadDRepVotingStateHonorsDelegatorInactivityGateOnDeposit(t *testing.T) {
+func TestDRepTallyHonorsDelegatorInactivityGateOnDeposit(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -779,35 +761,21 @@ func TestLoadDRepVotingStateHonorsDelegatorInactivityGateOnDeposit(t *testing.T)
 		AddedSlot:     1,
 	}, nil))
 
-	ref := models.StakeCredentialRef{Tag: 0, Key: drepCred}
-
 	// Gate off: byte-identical to pre-CIP-0163 behavior, deposit still
 	// counts regardless of the stale ExpirationEpoch.
-	offState, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		false,
-	)
+	offState, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(150), offState.Powers[ref.MapKey()])
+	assert.Equal(t, uint64(150), offState.DRepTotalStake)
 
 	// Gate on: the return account is inactive by the same rule
 	// VotingPowerBatchSQL applies to its ordinary stake, so its deposit is
 	// excluded too.
-	onState, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		true,
-	)
+	onState, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, true)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(100), onState.Powers[ref.MapKey()])
+	assert.Equal(t, uint64(100), onState.DRepTotalStake)
 }
 
-// TestLoadDRepVotingStateProposalDepositSumOverflow drives the per-return-
+// TestDRepTallyProposalDepositSumOverflow drives the per-return-
 // account deposit accumulation past the uint64 boundary using three active
 // proposals that all return to the same account: two deposits of MaxInt64
 // (each safely representable in the sqlite INTEGER deposit column) plus one
@@ -816,7 +784,7 @@ func TestLoadDRepVotingStateHonorsDelegatorInactivityGateOnDeposit(t *testing.T)
 // not the later drep-power merge -- a single deposit anywhere near MaxUint64
 // cannot round-trip through the database, since the sqlite INTEGER type is
 // signed 64-bit.
-func TestLoadDRepVotingStateProposalDepositSumOverflow(t *testing.T) {
+func TestDRepTallyProposalDepositSumOverflow(t *testing.T) {
 	t.Parallel()
 
 	db, store := newTallyTestDB(t)
@@ -847,13 +815,7 @@ func TestLoadDRepVotingStateProposalDepositSumOverflow(t *testing.T) {
 		}, nil))
 	}
 
-	_, err := LoadDRepVotingState(
-		context.Background(),
-		dbadapter.New(db),
-		nil,
-		6,
-		false,
-	)
+	_, err := tallyProposalDepositsForTest(t, dbadapter.New(db), 6, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sum active proposal deposits")
 }

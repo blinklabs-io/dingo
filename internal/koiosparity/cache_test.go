@@ -1203,3 +1203,23 @@ func TestTxInfoCacheRoundTripsAndScopesByNetwork(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, other)
 }
+
+func (c *Cache) GetStatusSummary(network string) ([]CheckEpochStatus, error) {
+	rows, err := c.db.Query(
+		`SELECT network, epoch, last_checked_at, status, mismatch_count, dingo_pool_count, koios_pool_count, only_dingo_pools, only_koios_pools, aggregate_status, aggregate_mismatch_count, account_status, account_mismatch_count, significant_mismatch_count, aggregate_significant_mismatch_count, account_significant_mismatch_count FROM check_epoch_status WHERE network = ? ORDER BY epoch ASC`,
+		network,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ret []CheckEpochStatus
+	for rows.Next() {
+		var s CheckEpochStatus
+		if err := rows.Scan(&s.Network, &s.Epoch, &s.LastCheckedAt, &s.Status, &s.MismatchCount, &s.DingoPoolCount, &s.KoiosPoolCount, &s.OnlyDingoPools, &s.OnlyKoiosPools, &s.AggregateStatus, &s.AggregateMismatchCount, &s.AccountStatus, &s.AccountMismatchCount, &s.SignificantMismatchCount, &s.AggregateSignificantMismatchCount, &s.AccountSignificantMismatchCount); err != nil {
+			return nil, err
+		}
+		ret = append(ret, s)
+	}
+	return ret, rows.Err()
+}

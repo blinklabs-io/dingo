@@ -52,7 +52,7 @@ const archiveBoundResolveLookups = 1 + 64 + 1
 // IDs up to the highest indexed one. Each halving seeks the index and reads
 // the metadata of the entry it lands on, to learn its height, so a probe
 // costs two lookups; the matching block is then read once
-// (database.BlockByNumberBounded).
+// (database.BlockByNumberBoundedBudgeted).
 func archiveHeightSearchLookups(bound database.BlockNumberBound) int {
 	return 2*bits.Len64(bound.HighestID) + 1
 }
@@ -308,7 +308,7 @@ func (a *archiveServiceHandler) FetchBlock(
 	// Height is the one identifier nothing is keyed by, so resolving one is
 	// a binary search bounded above by the highest indexed block. Finding
 	// that bound takes up to 64 bounded forward probes of the block index
-	// (database.ResolveBlockNumberBound), not an enumeration of it. It is
+	// (database.ResolveBlockNumberBoundBudgeted). It is
 	// still resolved once for the batch, and only when the batch actually
 	// contains a reference that needs it: ArchiveService is unauthenticated,
 	// so repeating the probes per reference would multiply what one request

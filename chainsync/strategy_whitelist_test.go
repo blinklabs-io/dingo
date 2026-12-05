@@ -12,20 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package drepquery
+package chainsync
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/stretchr/testify/require"
 )
 
-func TestCollectionArgsExpiryOrder(t *testing.T) {
-	values := []uint64{2, 3}
-	require.Equal(t, []any{values, values}, CollectionArgs(values, 0))
-	require.Equal(
+func TestChainsyncStrategyWhitelistParity(t *testing.T) {
+	t.Parallel()
+
+	// Check the config list against the parser table in both directions,
+	// including aliases.
+	require.ElementsMatch(
 		t,
-		[]any{uint64(5), values, uint64(5), values},
-		CollectionArgs(values, 5),
+		slices.Collect(maps.Keys(headerSyncStrategyNames)),
+		config.AcceptedChainsyncStrategies,
 	)
+	for _, name := range config.AcceptedChainsyncStrategies {
+		_, err := ParseHeaderSyncStrategy(name)
+		require.NoError(t, err, "configuration accepts %q", name)
+	}
 }

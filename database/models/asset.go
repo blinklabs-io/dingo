@@ -98,9 +98,12 @@ func ConvertMintToAssetMintBurnModels(
 				assetNameBytes,
 			)
 			rows = append(rows, AssetMintBurn{
-				TxHash:      append([]byte(nil), txHash...),
-				PolicyId:    policyIdBytes,
-				Name:        append([]byte(nil), assetNameBytes...),
+				TxHash:   append([]byte(nil), txHash...),
+				PolicyId: policyIdBytes,
+				// Copying onto a nil slice would turn the empty asset name
+				// into nil, which a driver binds as NULL: the row would
+				// escape its unique key and every name = ? lookup.
+				Name:        append([]byte{}, assetNameBytes...),
 				Fingerprint: []byte(fingerprint.String()),
 				Slot:        slot,
 				Quantity:    amount.String(),

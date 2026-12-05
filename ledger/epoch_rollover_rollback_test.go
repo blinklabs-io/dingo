@@ -19,13 +19,31 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
+
+type rolloverCommitObserver struct {
+	ledgerdb.LedgerDB
+	afterWrite func()
+}
+
+// GetTip observes the durable tip check used by both block-apply paths.
+func (db rolloverCommitObserver) GetTip(txn ledgerdb.Txn) (ochainsync.Tip, error) {
+	tip, err := db.LedgerDB.GetTip(txn)
+	if err == nil && txn != nil && txn.IsReadWrite() {
+		txn.AfterCommit(db.afterWrite)
+	}
+	return tip, err
+}
 
 func TestEpochRolloverRefusesBoundaryRemovedBeforeAdmission(t *testing.T) {
 	t.Parallel()
@@ -33,14 +51,22 @@ func TestEpochRolloverRefusesBoundaryRemovedBeforeAdmission(t *testing.T) {
 	ls, _, firstShelley := newByronShelleyBoundaryLedger(t)
 	byronTip := ls.Tip()
 	byronEpoch := ls.CurrentEpoch()
+	boundaryPoint := ocommon.NewPoint(
+		firstShelley.SlotNumber(), firstShelley.Hash().Bytes(),
+	)
+	boundary, err := database.BlockByPoint(t.Context(), ls.db, boundaryPoint)
+	require.NoError(t, err)
 	boundaryDeferred := make(chan struct{})
-	resume := make(chan struct{})
-	release := sync.OnceFunc(func() { close(resume) })
+	// Hold the production admission lock until the first successful write
+	// transaction has deferred the boundary. The rollback below owns that lock.
+	ls.rollbackMutex.Lock()
+	release := sync.OnceFunc(ls.rollbackMutex.Unlock)
 	defer release()
-	ls.beforeReadResultDoneSignal = sync.OnceFunc(func() {
-		close(boundaryDeferred)
-		<-resume
-	})
+	observe := sync.OnceFunc(func() { close(boundaryDeferred) })
+	ls.ldb = rolloverCommitObserver{
+		LedgerDB:   ls.ledgerDB(),
+		afterWrite: observe,
+	}
 
 	results := make(chan readChainResult, 1)
 	done := make(chan struct{})
@@ -64,9 +90,25 @@ func TestEpochRolloverRefusesBoundaryRemovedBeforeAdmission(t *testing.T) {
 	// the same point, so comparing only tip hashes cannot detect the move.
 	require.NoError(
 		t,
-		ls.rollbackChainAndStateDeferred(t.Context(), byronTip.Point, nil),
+		ls.chain.Rollback(t.Context(), byronTip.Point),
 	)
 	require.Equal(t, byronTip, ls.Tip())
+	// A backend can retain an abandoned body without the primary index
+	// entry. Make the point lookup succeed so it cannot mask the admission
+	// check that the boundary is still on the primary chain.
+	require.NoError(t, ls.db.BlockBlobTxn().Do(func(txn *database.Txn) error {
+		store := txn.BlobStore()
+		if err := store.SetBlock(
+			txn.Blob(), boundary.Slot, boundary.Hash, boundary.Cbor,
+			boundary.ID, boundary.Type, boundary.Number, boundary.PrevHash,
+		); err != nil {
+			return err
+		}
+		return store.Delete(txn.Blob(), types.BlockBlobIndexKey(boundary.ID))
+	}))
+	retained, err := database.BlockByPoint(t.Context(), ls.db, boundaryPoint)
+	require.NoError(t, err)
+	require.Equal(t, boundary.ID, retained.ID)
 	release()
 	processErr := testutil.RequireReceive(
 		t, processDone, testutil.AsyncWait, "block processing did not exit",
@@ -139,10 +181,25 @@ func TestEpochRolloverExcludesRollbackThroughPublication(t *testing.T) {
 	resume := make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	ls.beforeEpochRolloverPublish = func() {
+	holdPublication := sync.OnceFunc(func() {
 		close(committed)
 		<-resume
+	})
+	db := ls.ledgerDB()
+	ls.ldb = rolloverCommitObserver{
+		LedgerDB: db,
+		afterWrite: func() {
+			epoch, err := db.GetLatestEpoch(nil)
+			if err != nil {
+				t.Errorf("read committed epoch: %v", err)
+				return
+			}
+			if epoch != nil && epoch.EpochId == byronEpoch+1 {
+				holdPublication()
+			}
+		},
 	}
+
 	results := make(chan readChainResult, 1)
 	results <- readChainResult{blocks: []gledger.Block{firstShelley}}
 	close(results)

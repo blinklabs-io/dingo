@@ -99,21 +99,9 @@ const (
 	forgeStaleTipReasonAppliedStale        = "applied_tip_stale"
 	forgeStaleTipReasonEbManifestAhead     = "eb_manifest_ahead"
 	forgeStaleTipReasonSharedKESNoUpstream = "shared_kes_no_upstream"
-	// This reason is recorded from a PRE-leader-check refusal: the primary
-	// chain tip already holds a block at the current slot that the ledger has
-	// not applied, so forging would parent a block for slot S on a tip already
-	// at slot S. The others are counted after leader selection has proven this
-	// node elected; this one is counted from the precomputed VRF schedule
-	// (isScheduledLeaderSlot), which the path already consults to choose its
-	// log level. That basis fails quiet -- a checker with no cached schedule
-	// for the epoch reports false -- so the series can under-count.
-	//
-	// It does not count this node's own unapplied block: the refusal first
-	// asks unappliedTipOwnership whose block sits at the primary chain tip,
-	// by hash against SlotTracker and falling back to the forge fence, and
-	// skips at Debug without counting when the answer is ours. An
-	// inconclusive answer is counted, so a slot lost while both signals were
-	// unavailable is still reported.
+	// A rival is selected for the leader slot, but no safe sibling context
+	// is available or the forge fence already reserves the slot. Before
+	// leader selection the cached VRF schedule supplies the count.
 	forgeStaleTipReasonUnappliedRival = "unapplied_rival_at_leader_slot"
 )
 
@@ -1608,53 +1596,11 @@ func (f *BlockForger) checkAndForgeProduction(
 		// selection and the contested-slot branch account for it.
 	}
 
-	// The PRIMARY CHAIN TIP already holds a block at the current slot while
-	// the ledger has not applied it yet (parentSlot == currentSlot > tipSlot,
-	// so neither the strictly-past guard nor the equal-applied-tip branch
-	// above fires). The builder parents on the primary chain tip, so forging
-	// here would produce a block for slot S whose parent is already at slot S
-	// -- a non-increasing slot, admitted locally and broadcast to peers.
-	//
-	// This is deliberately separate from the contested-slot branch above.
-	// There the competing block is applied, so tipBlockOwnership can compare
-	// it against SlotTracker by hash and tell our own block from a rival's.
-	// Here the block is unapplied, so that helper cannot: it compares against
-	// the APPLIED tip hash, which by construction names an earlier block, and
-	// answers tipOwnershipUnknown for everything that reaches this branch.
-	// Ownership is still decidable, just from the other tip --
-	// unappliedTipOwnership compares SlotTracker's hash for this slot against
-	// the PRIMARY chain tip's -- and it has to be decided, because this
-	// node's own just-forged, not-yet-applied block arrives here too: the
-	// refusal is right for it (a second block for the slot would equivocate)
-	// but calling it a rival that cost us a leader slot is not.
-	//
-	// Routed through logGateSkip because this runs before leader selection, so
-	// a slot this node was scheduled to lead would otherwise vanish at Debug.
-	//
-	// The schedule lookup is also what the counter is taken from. This is the
-	// one refusal the gate adds that can lose a scheduled leader slot without
-	// moving any parity counter: it returns before checkLeaderSafe, so
-	// about_to_lead has already incremented and none of node_is_leader,
-	// not_leader or could_not_forge ever will. The same real-world event --
-	// a rival block at our leader slot -- reaches the contested-slot branch
-	// above when the ledger has applied it, where it moves both
-	// slotBattlesTotal and could_not_forge, and lands here when it has not, so
-	// without a counter a dashboard would see the lost block in one case and
-	// not the other purely on pipeline timing.
-	//
-	// Counted on the stale-tip vector because it is the same disagreement the
-	// vector already reports -- applied tip behind primary chain tip -- and a
-	// dashboard summing the reasons then has every locally-caused lost slot in
-	// one series. It is the only reason counted from the VRF schedule rather
-	// than from a completed leader check; see forgeStaleTipReasonUnappliedRival.
+	// When only the selected block tip holds the slot, use its hash for
+	// ownership. A sibling can be forged on the applied ledger state if
+	// that state belongs to the rival's immediate predecessor.
+	var altBlockContext *BlockContext
 	if gates.unappliedBlockAtSlot() {
-		// The unapplied block at the primary chain tip is one this node
-		// forged: the slot produced a block rather than losing one, so this
-		// is the routine re-entry the equal-applied-tip branch above logs at
-		// Debug with no counter, and it must read the same way here. Counting
-		// it would make the series over-report a lost leader slot purely
-		// because the ledger has not caught up with our own block yet, which
-		// is the split on pipeline timing this gate exists to remove.
 		if ownership, matchedBy := f.unappliedTipOwnership(
 			currentSlot,
 			primaryTip.Hash,
@@ -1669,21 +1615,37 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 			return nil
 		}
-		// One schedule read, shared by the counter and the log level, so a
-		// skip does not run the lookup (or the panic recovery around it)
-		// twice.
-		leaderSlot := f.isScheduledLeaderSlot(currentSlot)
-		if leaderSlot && f.metrics != nil {
-			f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+		fenceCovers := f.fenceLoaded && currentSlot <= f.lastForgedSlot
+		if !fenceCovers {
+			if blockCtx, ok := f.unappliedAlternativeContext(ctx, gates); ok {
+				altBlockContext = &blockCtx
+			}
 		}
-		f.logGateSkipScheduled(
-			leaderSlot,
-			"forge skip: primary chain tip already has a block at this slot",
-			"current_slot", currentSlot,
-			"tip_slot", tipSlot,
-			"primary_tip_slot", primaryTip.Slot,
-		)
-		return nil
+		if altBlockContext == nil {
+			detail := "safe_alternative_context_unavailable"
+			if fenceCovers {
+				detail = "forge_slot_already_reserved"
+			}
+			leaderSlot := f.isScheduledLeaderSlot(currentSlot)
+			if leaderSlot && f.metrics != nil {
+				f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+			}
+			f.logGateSkipScheduled(
+				leaderSlot,
+				"forge skip: primary chain tip already has a block at this slot",
+				"reason",
+				forgeStaleTipReasonUnappliedRival,
+				"detail",
+				detail,
+				"current_slot",
+				currentSlot,
+				"tip_slot",
+				tipSlot,
+				"primary_tip_slot",
+				primaryTip.Slot,
+			)
+			return nil
+		}
 	}
 
 	// Skip if the chain is still syncing from a peer.
@@ -1987,15 +1949,14 @@ func (f *BlockForger) checkAndForgeProduction(
 	// exist without a fence. checkSlotBattle returns early when
 	// WasForgedByUs says we never forged the slot, so this is the only
 	// place the battle is counted.
-	var altBlockContext *BlockContext
 	if gates.appliedTipAtSlot() {
-		if f.metrics != nil {
-			f.metrics.slotBattlesTotal.Inc()
-		}
 		blockCtx, ok := f.alternativeBlockContext(ctx, currentSlot)
 		if !ok {
 			// Nothing to build the alternative on. Record the battle
 			// being declined rather than dropping the slot silently.
+			if f.metrics != nil {
+				f.metrics.slotBattlesTotal.Inc()
+			}
 			f.incCouldNotForge()
 			f.logger.Warn(
 				"forge skip: leader slot already holds another block and no alternative can be built",
@@ -2007,6 +1968,12 @@ func (f *BlockForger) checkAndForgeProduction(
 			return nil
 		}
 		altBlockContext = &blockCtx
+	}
+	if altBlockContext != nil {
+		if f.metrics != nil {
+			f.metrics.slotBattlesTotal.Inc()
+		}
+		blockCtx := *altBlockContext
 		f.logger.Info(
 			"leader slot already holds another block; forging an alternative",
 			"current_slot", currentSlot,
@@ -2756,12 +2723,10 @@ func (g forgeTipGates) appliedTipAtSlot() bool {
 	return g.currentSlot == g.tipSlot
 }
 
-// unappliedBlockAtSlot reports that the PRIMARY CHAIN TIP already holds a
-// block at the slot while the ledger has not applied it yet (parentSlot ==
-// currentSlot > tipSlot, so neither tipAheadOfSlot nor appliedTipAtSlot
-// fires). The builder parents on the primary chain tip, so forging here would
-// produce a block for slot S whose parent is already at slot S -- a
-// non-increasing slot, admitted locally and broadcast to peers.
+// unappliedBlockAtSlot reports that the primary chain tip holds the slot and
+// the applied ledger tip is still earlier. An alternative must have an
+// explicit context because directly extending the primary tip at this slot
+// would violate slot ordering.
 func (g forgeTipGates) unappliedBlockAtSlot() bool {
 	return g.currentSlot == g.parentSlot && g.parentSlot > g.tipSlot
 }
@@ -3062,11 +3027,10 @@ var (
 	errChainTipAtSlot = errors.New(
 		"leader slot already holds another block",
 	)
-	// errPrimaryTipAtSlot reports that a rival block took the slot being
-	// forged and is on the primary chain tip, unapplied. Mirrors the entry
-	// gate's unappliedBlockAtSlot refusal.
+	// errPrimaryTipAtSlot reports that the selected tip holds an unapplied
+	// rival and no safe context is available for forging its sibling.
 	errPrimaryTipAtSlot = errors.New(
-		"primary chain tip already holds a block at the forged slot",
+		"primary chain tip holds an unapplied block at the forged slot and no safe alternative context is available",
 	)
 	// errTipsDisagree reports that the applied, selected-block, and admitted
 	// header frontiers are unsafe for forging, or that the newest block held
@@ -3103,30 +3067,14 @@ func isTipGateRefusal(err error) bool {
 // evidence -- the endorser-block watermark and upstream sync reading -- which
 // is not re-read; see forgeTipReading.
 //
-// The decisions are taken in the entry gates' order, so a reading that trips
-// more than one is counted the way entry would have counted it. That order is
-// not the order the gates are declared in: entry takes the parent-slot and
-// unapplied-block decisions before leader selection, then the upstream-sync
-// skip, and only AFTER the leader check the stale-tip refusal and, last, the
-// slot battle for an applied tip at the slot. A reading with an applied tip at
-// the forged slot AND a diverged or behind primary chain tip therefore counts
-// on dingo_forge_stale_tip_skip_total at entry, so it must count there here
-// too -- which is why the staleReason case sits above appliedTipAtSlot below.
-// Every adjacent pair whose order decides a counter is pinned by
-// TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry, one subtest per pair;
-// reordering any of them reds that subtest and nothing else.
+// As at entry, a tip past the slot or an unapplied rival without a safe
+// context is refused first. A viable sibling context still has to pass the
+// sync and stale-tip gates. An applied rival is considered after those gates,
+// so an applied tip on a divergent primary chain is counted as stale.
 //
-// Two of the entry gate's sub-decisions do not apply here and are deliberately
-// not re-run. The pre-leader-check ownership and fence checks on an applied tip
-// at the slot exist to recognise this node's OWN block already at the tip; a
-// build attempt runs before this slot's block exists, under a fence this
-// attempt itself reserved, so an applied tip at the slot can only be a
-// rival's. The retry re-resolves the explicit alternative context when the
-// required chain and builder capabilities are available, and declines only
-// when they are not. Likewise the unapplied-block case cannot be this node's
-// own block for the same reason, and leadership has already been proven, so
-// unapplied_rival_at_leader_slot is counted outright rather than from the
-// schedule.
+// The ownership and fence checks run at entry and the fence is reserved
+// before any build attempt. A rival that arrives during an attempt can be
+// contested under this attempt's existing reservation.
 func (f *BlockForger) tipGatesRefuseSlot(
 	ctx context.Context,
 	slot uint64,
@@ -3150,8 +3098,7 @@ func (f *BlockForger) tipGatesRefuseSlot(
 	reading.upstreamBlockNumber = entry.upstreamBlockNumber
 	reading.upstreamLive = entry.upstreamLive
 	gates := f.evaluateTipGates(reading)
-	switch {
-	case gates.tipAheadOfSlot():
+	if gates.tipAheadOfSlot() {
 		return fmt.Errorf(
 			"%w: parent slot %d (applied tip %d, primary chain tip %d), forged slot %d",
 			errChainTipAheadOfSlot,
@@ -3160,16 +3107,23 @@ func (f *BlockForger) tipGatesRefuseSlot(
 			gates.primaryTip.Slot,
 			slot,
 		)
-	case gates.unappliedBlockAtSlot():
-		if f.metrics != nil {
-			f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+	}
+	if gates.unappliedBlockAtSlot() {
+		alternative, ok := f.unappliedAlternativeContext(ctx, gates)
+		if !ok {
+			if f.metrics != nil {
+				f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+			}
+			return fmt.Errorf(
+				"%w: primary chain tip slot %d, applied tip slot %d",
+				errPrimaryTipAtSlot,
+				gates.primaryTip.Slot,
+				gates.tipSlot,
+			)
 		}
-		return fmt.Errorf(
-			"%w: primary chain tip slot %d, applied tip slot %d",
-			errPrimaryTipAtSlot,
-			gates.primaryTip.Slot,
-			gates.tipSlot,
-		)
+		*blockCtx = &alternative
+	}
+	switch {
 	case gates.syncSkip:
 		// The upstream pair is the cycle's, but the applied tip it is
 		// measured against is this attempt's. A rollback during selection
@@ -3228,11 +3182,13 @@ func (f *BlockForger) tipGatesRefuseSlot(
 				gates.tipSlot,
 			)
 		}
-		if !*slotBattleCounted && f.metrics != nil {
+		*blockCtx = &context
+	}
+	if *blockCtx != nil && !*slotBattleCounted {
+		if f.metrics != nil {
 			f.metrics.slotBattlesTotal.Inc()
 		}
 		*slotBattleCounted = true
-		*blockCtx = &context
 	}
 	return nil
 }
@@ -4333,6 +4289,24 @@ func (f *BlockForger) validateForgedBlockSafe(ctx context.Context,
 		}
 	}()
 	return f.blockValidator.ValidateForgedBlock(ctx, block, blockCbor)
+}
+
+// unappliedAlternativeContext binds the sibling's parent to the applied
+// snapshot and its rival to the selected block in the same tip reading.
+func (f *BlockForger) unappliedAlternativeContext(
+	ctx context.Context,
+	gates forgeTipGates,
+) (BlockContext, bool) {
+	if !gates.appliedTipAncestor || gates.unappliedBlocks != 1 {
+		return BlockContext{}, false
+	}
+	alternative, ok := f.alternativeBlockContext(ctx, gates.currentSlot)
+	if !ok || !pointsEqual(alternative.Parent, gates.appliedTip) ||
+		!pointsEqual(alternative.Rival.Point, gates.primaryTip) ||
+		alternative.BlockNumber != gates.primaryTipBlockNumber {
+		return BlockContext{}, false
+	}
+	return alternative, true
 }
 
 // alternativeBlockContext resolves the context for forging an alternative to

@@ -220,6 +220,12 @@ type RewardAccountOutput struct {
 	BoundarySlot uint64
 }
 
+// RewardTypePoolDepositRefund is the RewardAccountOutput.RewardType of a
+// pool deposit refunded to its reward account when the pool retires, as
+// db-sync's reward table names it. Only the account reward history returns
+// such rows; their Epoch is the retirement epoch rather than a snapshot epoch.
+const RewardTypePoolDepositRefund = "refund"
+
 // RewardCreditRound records a reward snapshot applied at an epoch boundary.
 // It remains indexed until rollback crosses that boundary; the folded flag on
 // reward_account_output rows tracks which account balances already include

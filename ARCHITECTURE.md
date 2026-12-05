@@ -384,6 +384,11 @@ management and diffusion. A forged-but-unapplied block is a separate pipeline
 stage; comparisons against the applied tip must not treat that difference
 alone as evidence of a competing producer or stale state.
 
+A selected rival at the leader slot can be contested before the ledger applies
+it when its direct predecessor is the applied tip. The forger builds a sibling
+on that shared parent, and the consensus provider decides which block wins
+before the chain changes.
+
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve
 shared KES state. A remote KES agent moves signing authority behind an
@@ -635,11 +640,13 @@ must not hold the internal ledger's event consumers. A node can also follow
 other nodes' event streams: Bark republishes their events on the local
 EventBus under a distinct type that its own event stream does not serve, so
 a followed event is never sent back out. MCP, Midnight and DMQ
-have dedicated adapters and lifecycle ownership. Off-chain metadata enriches
-API results without becoming consensus input. The Ogmios transport gives
-each WebSocket connection its own protocol session and each HTTP POST a
-fresh session. Disconnecting or stopping the listener cancels in-flight
-requests and releases the session.
+have dedicated adapters and lifecycle ownership. Midnight indexes
+primary-chain blocks after the durable ledger tip confirms their lineage.
+It queues blocks awaiting commit and processes rollback on the chain-update
+stream. Off-chain metadata enriches API results without becoming consensus
+input. The Ogmios transport gives each WebSocket connection its own protocol
+session and each HTTP POST a fresh session. Disconnecting or stopping the
+listener cancels in-flight requests and releases the session.
 
 ### API restrictions
 
@@ -674,7 +681,7 @@ Configuration-field precedence and certificate loading are specified in
 - [Genesis synchronization](GENESIS_SYNC.md): synchronization policy and
   operator configuration.
 - [Koios parity](internal/koiosparity/README.md): epoch alignment and the
-  validation coverage matrix.
+  fields compared with Koios.
 - [Node parity](internal/nodeparity/README.md): running the live comparison
   tests against a reference node or Koios.
 - [MCP design](docs/mcp/architecture.md): the MCP adapter's internal structure.

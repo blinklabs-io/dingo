@@ -1903,14 +1903,10 @@ type Applier interface {
 	// transactions rewrites identical values. The offsets must point at a blob
 	// already committed. Reads of the written keys through txn use a fresh
 	// snapshot.
-	//
-	// afterBatch, when non-nil, runs after each batch commits; an error from it
-	// stops the write. It is the seam for a crash between batches.
 	PersistTransactionOffsets(
 		txn Txn,
 		txs []lcommon.Transaction,
 		offsets *database.BlockIngestionResult,
-		afterBatch func() error,
 	) error
 	// SetTransactionWithOpts is SetTransaction with control over UTxO ingest
 	// behavior via opts. Certified Leios endorser-block closure application

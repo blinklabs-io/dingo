@@ -38,10 +38,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestStorageHost builds a plugin host with just the badger/sqlite
-// providers registered -- lifecycle.Restore takes a host as an explicit
-// parameter rather than building one itself (composition code's job in
-// production; a test's job here).
+// newTestStorageHost registers the test storage providers for
+// lifecycle.RestoreValidated. Production callers supply their own host.
 func newTestStorageHost(t *testing.T) *plugin.Host {
 	t.Helper()
 	host := plugin.NewHost()
@@ -140,8 +138,11 @@ func TestDatabaseLifecycleSnapshotRestoreRoundTrip(t *testing.T) {
 	require.NotEmpty(t, manifest.UtxoSetSHA256)
 
 	restoredDir := filepath.Join(t.TempDir(), "restored")
-	restoredManifest, err := lifecycle.Restore(
-		context.Background(), newTestStorageHost(t), nil, snapDir, restoredDir,
+	restoredManifest, err := lifecycle.RestoreValidated(
+		t.Context(), newTestStorageHost(t), nil, snapDir, restoredDir,
+		func(m lifecycle.Manifest) error {
+			return m.CheckPluginMatch("badger", "sqlite")
+		},
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)

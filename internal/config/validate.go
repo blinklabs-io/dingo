@@ -469,20 +469,16 @@ func ValidateMithrilPublicBaseURL(value string) error {
 	return nil
 }
 
-// AcceptedChainsyncStrategies mirrors
-// chainsync.AcceptedHeaderSyncStrategyNames (the accepted-name list
-// chainsync.ParseHeaderSyncStrategy is derived from). internal/config
-// cannot import chainsync without pulling node subsystems into the
-// config package, so the two lists are kept in sync by a parity test in
-// cmd/dingo (which can import both).
+// AcceptedChainsyncStrategies mirrors the names accepted by
+// chainsync.ParseHeaderSyncStrategy. The chainsync tests check parity
+// in both directions.
 var AcceptedChainsyncStrategies = []string{
 	"", "primary", "parallel", "round-robin", "roundrobin", "round_robin",
 }
 
 // AcceptedMithrilBackends mirrors mithril.AcceptedBackends plus the
 // empty string (which selects the default v2), matching cmd/dingo's
-// resolveMithrilBackend. Kept in sync by the same parity test in
-// cmd/dingo as AcceptedChainsyncStrategies.
+// resolveMithrilBackend. A parity test in cmd/dingo checks both lists.
 var AcceptedMithrilBackends = []string{"", "v2"}
 
 // FullPotRewardsStandardNetwork reports whether network/networkMagic identifies
@@ -1649,9 +1645,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, errors.New(
 				"invalid databaseLifecycle.snapshotCloudDestination: must be a URI like s3://bucket/prefix or gcs://bucket/prefix",
 			))
-		} else if !snapshotCloudSchemeSupported(u.Scheme) {
+		} else if !snapshotCloudSchemeSupported(u.Scheme) && u.Scheme != c.Plugins.Storage.Backup.Provider {
 			errs = append(errs, fmt.Errorf(
-				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (s3/gcs require -tags dingo_extra_plugins)",
+				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 				u.Scheme,
 			))
 		}

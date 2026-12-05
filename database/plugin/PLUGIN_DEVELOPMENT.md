@@ -38,6 +38,20 @@ iteration and blob-only backup. Remote providers require streamed
 object-file operations from the matching blob provider. Provider descriptors
 set `DurableClose`; host shutdown closes the open writer.
 
+## External snapshot destinations
+
+The SDK's `storage/backup` package exposes the `storage.backup/v0` contract.
+Implement `backup.BackupDestinationServer`, embedding
+`backup.UnimplementedBackupDestinationServer` by value (the interface has an
+unexported method, and `backup.Implementation` panics at startup on a nil
+embedded pointer), and pass `backup.Implementation(server)` to `plugin.Serve`
+alongside any other capabilities the executable serves. The
+[protobuf contract](../../sdk/plugin/proto/backup.proto) defines upload
+publication, read bounds, pagination, deletion scope, and gRPC statuses.
+Dingo streams snapshot objects by URI and basename. The server handles
+object storage and credentials, and Dingo verifies signed manifests and
+payloads. Configure the executable under `plugins.storage.backup`.
+
 ## Provider shape
 
 Define a typed provider config, use the domain dependency bundle for shared
@@ -176,9 +190,8 @@ go test -tags dingo_extra_plugins ./...
 
 ## Conformance tests
 
-`internal/test/storagetest` is a shared conformance suite that checks every
-storage plugin against the same behavioral contract instead of each plugin
-inventing its own CRUD test shape -- CRUD and large-payload round-trips,
+`internal/test/storagetest` provides a shared behavioral contract for storage
+plugins, including CRUD and large-payload round-trips,
 transaction/rollback/iteration semantics, concurrent access, an
 operation-timeout bound, and (as standalone per-plugin tests alongside it)
 unreachable-endpoint, bad-credential, and resource-cleanup checks. See
@@ -193,7 +206,7 @@ named for the implementation file it exercises:
 ```go
 func TestBlobStoreConformance(t *testing.T) {
     storagetest.RunBlobStoreConformance(t, func(t *testing.T) blob.BlobStore {
-        store, err := New(WithBucket(bucket))
+        store, err := New(/* the plugin's own constructor and options */)
         require.NoError(t, err)
         require.NoError(t, store.Start())
         t.Cleanup(func() { require.NoError(t, store.Stop()) })
