@@ -172,6 +172,16 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 	return profile, declared
 }
 
+func TestIOProfilePreflightPreservesExternalFixedLoadedInputs(t *testing.T) {
+	t.Parallel()
+	profile, declared := ioProfileFixture(t)
+	digests, err := profile.PreflightExternalInputs(
+		filepath.Join(t.TempDir(), "trial"),
+	)
+	require.NoError(t, err)
+	require.Equal(t, declared, digests)
+}
+
 func ioChainSyncProfileFixture(
 	t *testing.T,
 	name string,

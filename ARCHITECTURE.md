@@ -603,19 +603,18 @@ selected-chain follower that preserves original full-block CBOR, observed
 rollback history and the final canonical path. A resolved IO profile slot
 termination target expands that follower role to every eligible node and ends
 measurement only after every connected selected chain reaches the target. The
-resolved profile also binds every standalone tracer-service toggle. For the
-forwarding-enabled `fixed-loaded` live value-generator composition, the
-controller owns a checksummed Workbench tracer process and metrics-help input,
-starts its verified Unix acceptor before all nodes, and keeps it alive until
-the generator and nodes have stopped. Reference-node configurations retain the
-pinned stdout, EKG and forwarder backends, node name, resource frequency and
-queue size; their command lines and the generator bind the same verified
-socket. The generator's pinned dual sink preserves the complete detailed
-stdout evidence used during the run while the tracer log tree is sealed
-afterward and bound to each exact process generation. Resource and timeseries
-toggles select their pinned tracer configuration and RTS fields. Idle profiles
-have no generator and remain fail-closed until their distinct forwarding
-composition is managed. The ChainSync adapter separately owns the checksummed
+resolved profile also binds every standalone tracer-service toggle. For
+forwarding-enabled `fixed-loaded` and `idle` live compositions, the controller
+owns a checksummed Workbench tracer process and metrics-help input, starts its
+verified Unix acceptor before all nodes, and keeps it alive until every node has
+stopped. Reference-node configurations retain the pinned stdout, EKG and
+forwarder backends, node name, resource frequency and queue size; their command
+lines bind the same verified socket. A `fixed-loaded` generator also binds that
+socket, and its pinned dual sink preserves the complete detailed stdout evidence
+used during the run. An idle composition creates no generator process or owner.
+The tracer log tree is sealed afterward and bound only to the exact forwarding
+process generations. Resource and timeseries toggles select their pinned tracer
+configuration and RTS fields. The ChainSync adapter separately owns the checksummed
 Workbench tracer process,
 its exact Unix listener and monitoring configuration, and its sealed rotating
 log tree. Inside that lifecycle it owns an already-prepared reference ChainDB

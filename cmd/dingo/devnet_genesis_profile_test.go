@@ -143,6 +143,38 @@ func TestLiveIOProfileAcceptsTraceForwardingForManagedPreparation(
 	require.Equal(t, profile.Tracer, plan.IOProfile.Tracer)
 }
 
+func TestLiveIOProfilePreservesIdleWindowWithoutGenerator(t *testing.T) {
+	t.Parallel()
+	profile := &experiment.IOProfileResolution{
+		Name:          "idle",
+		Scenario:      "idle",
+		MeasurementNS: int64(30 * time.Minute),
+		Tracer: &experiment.IOProfileTracer{
+			EKG: true, WithResources: true, Timeseries: true,
+		},
+		ReferenceNode: liveIOProfileReferenceNode(),
+		Genesis: experiment.IOProfileGenesis{
+			SlotDurationNS: int64(time.Second), EpochLength: 600,
+			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			StakeDelegators: 6,
+		},
+	}
+	profile.ReferenceNode.TraceForwarding = true
+
+	plan, err := (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
+	require.NoError(t, err)
+	require.Equal(t, profile.MeasurementNS, plan.MeasurementNS)
+	require.Zero(t, plan.TransactionCount)
+	require.Zero(t, plan.TransactionsPerSecond)
+	require.Nil(t, plan.InitCooldownSeconds)
+	require.Nil(t, plan.Termination)
+	require.Equal(t, profile.Tracer, plan.IOProfile.Tracer)
+
+	plan.GeneratorTarget = "reference"
+	_, err = plan.applyIOProfile()
+	require.ErrorContains(t, err, "cannot declare a generator workload")
+}
+
 func TestLiveIOProfileRejectsAuxiliaryWorkloadWithoutManagedProcess(
 	t *testing.T,
 ) {

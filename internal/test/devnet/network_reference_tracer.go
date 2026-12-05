@@ -171,7 +171,7 @@ func (l *ManagedReferenceTracerPortLease) Close() error {
 
 // ManagedReferenceTracerPlan declares the standalone cardano-tracer process
 // used by an ordinary live profile. It is separate from the eligible node
-// population and owns only reference-node and tx-generator forwarded logs.
+// population and owns only logs from the exact forwarded processes.
 type ManagedReferenceTracerPlan struct {
 	Profile                string                     `json:"profile"`
 	Process                experiment.ProcessSpec     `json:"process"`
@@ -184,6 +184,7 @@ type ManagedReferenceTracerPlan struct {
 	PrometheusPort         uint16                     `json:"prometheus_port"`
 	TimeseriesPort         uint16                     `json:"timeseries_port,omitempty"`
 	ExpectedLogDirectories []string                   `json:"expected_log_directories"`
+	ProfileInputs          map[string]string          `json:"profile_inputs,omitempty"`
 }
 
 func (p ManagedReferenceTracerPlan) validateDeclaration() error {
@@ -213,9 +214,20 @@ func (p ManagedReferenceTracerPlan) validateDeclaration() error {
 	if p.Tracer.WithResources {
 		wantArgs = append(wantArgs, "+RTS", "-scardano-tracer.gcstats", "-RTS")
 	}
-	wantInputs := map[string]string{
+	wantInputs := maps.Clone(p.ProfileInputs)
+	if wantInputs == nil {
+		wantInputs = make(map[string]string)
+	}
+	for path, digest := range map[string]string{
 		p.Configuration.Path: p.Configuration.SHA256,
 		p.MetricsHelp.Path:   p.MetricsHelp.SHA256,
+	} {
+		if _, exists := wantInputs[path]; exists {
+			return errors.New(
+				"managed reference tracer inputs contain a profile collision",
+			)
+		}
+		wantInputs[path] = digest
 	}
 	if p.Process.Name != "reference-tracer" ||
 		!slices.Equal(p.Process.Arguments, wantArgs) ||

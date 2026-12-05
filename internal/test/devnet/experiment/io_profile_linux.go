@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/mithrilidentity"
@@ -57,6 +58,132 @@ type IOProfileInput struct {
 	Path        string `json:"path,omitempty"`
 	SHA256      string `json:"sha256,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+}
+
+// PreflightExternalInputs validates every resolved input declaration and
+// returns the immutable digest set that preparers must bind to their process
+// specifications. Profile inputs are external evidence: none may be created
+// inside the trial output tree whose preparation they authorize.
+func (p IOProfileResolution) PreflightExternalInputs(
+	outputDirectory string,
+) (map[string]string, error) {
+	if !filepath.IsAbs(outputDirectory) || filepath.Clean(outputDirectory) != outputDirectory {
+		return nil, errors.New(
+			"IO profile output directory is not an absolute canonical path",
+		)
+	}
+	canonicalOutput, err := canonicalPathWithMissingSuffix(outputDirectory)
+	if err != nil {
+		return nil, fmt.Errorf("resolving IO profile output directory: %w", err)
+	}
+	digests, err := p.DeclaredArtifactDigests()
+	if err != nil {
+		return nil, err
+	}
+	for name, input := range p.Inputs {
+		switch input.Disposition {
+		case "artifact":
+			if pathContains(outputDirectory, input.Path) {
+				return nil, fmt.Errorf(
+					"IO profile input %s is inside the trial output tree",
+					name,
+				)
+			}
+			canonicalInput, resolveErr := filepath.EvalSymlinks(input.Path)
+			if resolveErr != nil {
+				return nil, fmt.Errorf(
+					"resolving IO profile input %s: %w",
+					name,
+					resolveErr,
+				)
+			}
+			if canonicalInput != input.Path {
+				return nil, fmt.Errorf(
+					"IO profile input %s path is not canonical",
+					name,
+				)
+			}
+			if pathContains(canonicalOutput, canonicalInput) {
+				return nil, fmt.Errorf(
+					"IO profile input %s is inside the trial output tree",
+					name,
+				)
+			}
+			digest, hashErr := FileSHA256(input.Path)
+			if hashErr != nil {
+				return nil, fmt.Errorf("IO profile input %s: %w", name, hashErr)
+			}
+			if digest != input.SHA256 {
+				return nil, fmt.Errorf("IO profile input %s digest mismatch", name)
+			}
+		case "not-applicable":
+		}
+	}
+	return digests, nil
+}
+
+// DeclaredArtifactDigests derives the exact externally checksummed subset from
+// the complete resolved-profile input declaration. It does not read files.
+func (p IOProfileResolution) DeclaredArtifactDigests() (
+	map[string]string,
+	error,
+) {
+	for _, name := range ioProfileRequiredInputs {
+		if _, ok := p.Inputs[name]; !ok {
+			return nil, fmt.Errorf("IO profile lacks %s applicability", name)
+		}
+	}
+	digests := make(map[string]string)
+	for name, input := range p.Inputs {
+		if name == "" {
+			return nil, errors.New("IO profile contains an unnamed input")
+		}
+		if err := input.validateDeclaration(name); err != nil {
+			return nil, err
+		}
+		if input.Disposition != "artifact" {
+			continue
+		}
+		if prior, exists := digests[input.Path]; exists && prior != input.SHA256 {
+			return nil, fmt.Errorf(
+				"IO profile inputs collide at %s",
+				input.Path,
+			)
+		}
+		digests[input.Path] = input.SHA256
+	}
+	return digests, nil
+}
+
+func canonicalPathWithMissingSuffix(path string) (string, error) {
+	existing := path
+	suffix := ""
+	for {
+		_, err := os.Lstat(existing)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return "", errors.New("path has no existing canonical ancestor")
+		}
+		suffix = filepath.Join(filepath.Base(existing), suffix)
+		existing = parent
+	}
+	resolved, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, suffix), nil
+}
+
+func pathContains(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && (relative == "." || relative != ".." &&
+		!strings.HasPrefix(relative, ".."+string(filepath.Separator)))
 }
 
 // IOProfileNodeSettings retains effective settings that otherwise disappear
@@ -2879,14 +3006,11 @@ func (i IOProfileInput) validate(
 	name string,
 	declaredInputs map[string]string,
 ) error {
+	if err := i.validateDeclaration(name); err != nil {
+		return err
+	}
 	switch i.Disposition {
 	case "artifact":
-		if !filepath.IsAbs(i.Path) || i.SHA256 == "" || i.Reason != "" {
-			return fmt.Errorf(
-				"IO profile input %s lacks an absolute artifact identity",
-				name,
-			)
-		}
 		if declaredInputs[i.Path] != i.SHA256 {
 			return fmt.Errorf(
 				"IO profile input %s is not a declared process input",
@@ -2899,6 +3023,21 @@ func (i IOProfileInput) validate(
 		}
 		if digest != i.SHA256 {
 			return fmt.Errorf("IO profile input %s digest mismatch", name)
+		}
+	case "not-applicable":
+	}
+	return nil
+}
+
+func (i IOProfileInput) validateDeclaration(name string) error {
+	switch i.Disposition {
+	case "artifact":
+		if !filepath.IsAbs(i.Path) || filepath.Clean(i.Path) != i.Path ||
+			i.SHA256 == "" || i.Reason != "" {
+			return fmt.Errorf(
+				"IO profile input %s lacks an absolute canonical artifact identity",
+				name,
+			)
 		}
 	case "not-applicable":
 		if i.Path != "" || i.SHA256 != "" || i.Reason == "" {

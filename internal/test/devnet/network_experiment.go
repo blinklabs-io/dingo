@@ -125,7 +125,9 @@ func BindManagedReferenceTracerPortLease(
 		)
 	}
 	if p.referenceTracerPortLease != nil {
-		return errors.New("managed reference tracer port lease is already bound")
+		return errors.New(
+			"managed reference tracer port lease is already bound",
+		)
 	}
 	if err := lease.validate(p.ArtifactDirectory, *p.ReferenceTracer); err != nil {
 		return err
@@ -528,6 +530,57 @@ func (p NetworkExperiment) Validate() error {
 			); err != nil {
 				return err
 			}
+			profileInputs, err := p.IOProfile.DeclaredArtifactDigests()
+			if err != nil {
+				return err
+			}
+			for _, node := range p.Nodes {
+				if node.Mode != "managed" {
+					continue
+				}
+				if err := requireIOProfileInputSubset(
+					"managed node "+node.Process.Name,
+					node.Process.InputFiles,
+					profileInputs,
+				); err != nil {
+					return err
+				}
+			}
+			if p.IOProfile.Scenario == "fixed-loaded" {
+				if p.Generator == nil {
+					return errors.New(
+						"fixed-loaded IO profile lacks a generator process",
+					)
+				}
+				if err := requireIOProfileInputSubset(
+					"fixed-loaded generator",
+					p.Generator.Process.InputFiles,
+					profileInputs,
+				); err != nil {
+					return err
+				}
+			}
+			if p.ReferenceTracer != nil {
+				if len(p.ReferenceTracer.ProfileInputs) != len(profileInputs) {
+					return errors.New(
+						"managed tracer profile inputs differ from the complete IO profile subset",
+					)
+				}
+				if err := requireIOProfileInputSubset(
+					"managed tracer profile declaration",
+					p.ReferenceTracer.ProfileInputs,
+					profileInputs,
+				); err != nil {
+					return err
+				}
+				if err := requireIOProfileInputSubset(
+					"managed tracer process",
+					p.ReferenceTracer.Process.InputFiles,
+					profileInputs,
+				); err != nil {
+					return err
+				}
+			}
 			if err := validateIOProfileProcessSettings(p.IOProfile, p.Nodes); err != nil {
 				return err
 			}
@@ -587,6 +640,23 @@ func (p NetworkExperiment) Validate() error {
 	return p.validateActions()
 }
 
+func requireIOProfileInputSubset(
+	owner string,
+	inputs map[string]string,
+	profileInputs map[string]string,
+) error {
+	for path, digest := range profileInputs {
+		if inputs[path] != digest {
+			return fmt.Errorf(
+				"%s lacks exact IO profile input %s",
+				owner,
+				path,
+			)
+		}
+	}
+	return nil
+}
+
 func (p NetworkExperiment) validateManagedReferenceTracer() error {
 	wantsForwarding := p.IOProfile != nil &&
 		p.IOProfile.ReferenceNode.TraceForwarding
@@ -626,15 +696,29 @@ func (p NetworkExperiment) validateManagedReferenceTracer() error {
 		}
 		return nil
 	}
-	if p.ReferenceTracer == nil || p.IOProfile.Tracer == nil ||
-		p.Generator == nil {
+	if p.ReferenceTracer == nil || p.IOProfile.Tracer == nil {
 		return errors.New(
-			"resolved profile forwarding requires a managed reference tracer and generator-driven workload",
+			"resolved profile forwarding requires a managed reference tracer",
 		)
 	}
-	if p.IOProfile.Scenario != "fixed-loaded" {
+	generatorForwarding := false
+	switch p.IOProfile.Scenario {
+	case "fixed-loaded":
+		if p.Workload != "reference" || p.Generator == nil {
+			return errors.New(
+				"fixed-loaded trace forwarding requires a managed reference workload and generator",
+			)
+		}
+		generatorForwarding = true
+	case "idle":
+		if p.Workload != "idle" || p.Generator != nil {
+			return errors.New(
+				"idle trace forwarding requires an idle workload without a generator",
+			)
+		}
+	default:
 		return errors.New(
-			"managed reference tracer supports only generator-driven fixed-loaded profiles",
+			"managed reference tracer supports only fixed-loaded and idle profiles",
 		)
 	}
 	plan := *p.ReferenceTracer
@@ -653,7 +737,10 @@ func (p NetworkExperiment) validateManagedReferenceTracer() error {
 		)
 	}
 	socket := filepath.Join(plan.Process.Directory, "tracer.socket")
-	wantLogs := []string{"TxGenerator"}
+	wantLogs := make([]string, 0, len(p.Nodes)+1)
+	if generatorForwarding {
+		wantLogs = append(wantLogs, "TxGenerator")
+	}
 	for _, node := range p.Nodes {
 		if !node.Endpoint.IsReference {
 			continue
@@ -673,15 +760,17 @@ func (p NetworkExperiment) validateManagedReferenceTracer() error {
 			)
 		}
 	}
-	if !containsExactArgumentPair(
-		p.Generator.Process.Arguments,
-		"--cardano-tracer",
-		socket,
-	) || p.Generator.TracerSocket != socket ||
-		declaresShortOrEqualTracerArgument(p.Generator.Process.Arguments) {
-		return errors.New(
-			"reference generator forwarding is not bound to the managed tracer",
-		)
+	if generatorForwarding {
+		if !containsExactArgumentPair(
+			p.Generator.Process.Arguments,
+			"--cardano-tracer",
+			socket,
+		) || p.Generator.TracerSocket != socket ||
+			declaresShortOrEqualTracerArgument(p.Generator.Process.Arguments) {
+			return errors.New(
+				"reference generator forwarding is not bound to the managed tracer",
+			)
+		}
 	}
 	slices.Sort(wantLogs)
 	gotLogs := slices.Clone(plan.ExpectedLogDirectories)

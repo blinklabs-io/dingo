@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -718,8 +719,34 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		BarkURL:           "http://127.0.0.1:5199",
 		SnapshotDirectory: "/trial/snapshots",
 	}}
+	profileDigests, err := plan.IOProfile.DeclaredArtifactDigests()
+	require.NoError(t, err)
+	for i := range plan.Nodes {
+		inputs := maps.Clone(plan.Nodes[i].Process.InputFiles)
+		if inputs == nil {
+			inputs = make(map[string]string)
+		}
+		for inputPath, inputDigest := range profileDigests {
+			inputs[inputPath] = inputDigest
+		}
+		plan.Nodes[i].Process.InputFiles = inputs
+	}
+	for inputPath, inputDigest := range profileDigests {
+		plan.Generator.Process.InputFiles[inputPath] = inputDigest
+	}
 
 	require.NoError(t, plan.Validate())
+
+	candidate := plan
+	generator := *plan.Generator
+	generator.Process.InputFiles = maps.Clone(plan.Generator.Process.InputFiles)
+	delete(generator.Process.InputFiles, topologyPath)
+	candidate.Generator = &generator
+	require.ErrorContains(
+		t,
+		candidate.Validate(),
+		"fixed-loaded generator lacks exact IO profile input",
+	)
 }
 
 func TestManagedReferenceTracerBindsForwardedProcessOwners(t *testing.T) {
@@ -733,6 +760,7 @@ func TestManagedReferenceTracerBindsForwardedProcessOwners(t *testing.T) {
 	socket := filepath.Join(tracerDirectory, "tracer.socket")
 	plan := NetworkExperiment{
 		NetworkMagic: 42,
+		Workload:     "reference",
 		IOProfile: &experiment.IOProfileResolution{
 			Name: "forwarded-live-profile", Scenario: "fixed-loaded",
 			Tracer: &experiment.IOProfileTracer{},
@@ -786,10 +814,25 @@ func TestManagedReferenceTracerBindsForwardedProcessOwners(t *testing.T) {
 	idleProfile := *plan.IOProfile
 	idleProfile.Scenario = "idle"
 	idle.IOProfile = &idleProfile
+	idle.Workload = "idle"
+	idle.Generator = nil
+	idleTracer := *plan.ReferenceTracer
+	idleTracer.ExpectedLogDirectories = []string{"reference-0"}
+	idle.ReferenceTracer = &idleTracer
+	require.NoError(t, idle.validateManagedReferenceTracer())
+
+	idle.Generator = plan.Generator
 	require.ErrorContains(
 		t,
 		idle.validateManagedReferenceTracer(),
-		"generator-driven fixed-loaded",
+		"without a generator",
+	)
+	idle.Generator = nil
+	idle.Workload = "reference"
+	require.ErrorContains(
+		t,
+		idle.validateManagedReferenceTracer(),
+		"idle workload",
 	)
 
 	missingForwardingConfig := plan

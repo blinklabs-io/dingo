@@ -586,6 +586,24 @@ func (p liveDevnetBenchmark) dingoNativeObservation(
 	return false, nil
 }
 
+func mergeLiveInputDigests(
+	destination map[string]string,
+	source map[string]string,
+) error {
+	for path, digest := range source {
+		if path == "" || digest == "" {
+			return errors.New("live process input lacks an exact artifact identity")
+		}
+		if _, exists := destination[path]; exists {
+			return fmt.Errorf("live process input collision at %s", path)
+		}
+	}
+	for path, digest := range source {
+		destination[path] = digest
+	}
+	return nil
+}
+
 func prepareLiveDevnet(
 	ctx context.Context,
 	p liveDevnetBenchmark,
@@ -599,6 +617,13 @@ func prepareLiveDevnet(
 	p, err = p.applyIOProfile()
 	if err != nil {
 		return trial, err
+	}
+	externalInputs := map[string]string{}
+	if p.IOProfile != nil {
+		externalInputs, err = p.IOProfile.PreflightExternalInputs(p.Directory)
+		if err != nil {
+			return trial, err
+		}
 	}
 	producer, err := liveProducerConfiguration(p.Producer)
 	if err != nil {
@@ -647,19 +672,43 @@ func prepareLiveDevnet(
 	); err != nil {
 		return trial, err
 	}
-	target, err := nodes.generatorTarget(p.GeneratorTarget)
-	if err != nil {
-		return trial, err
+	if p.IOProfile != nil {
+		if err = p.IOProfile.Validate(
+			p.MeasurementNS,
+			nodes.eligibleNames(),
+			externalInputs,
+		); err != nil {
+			return trial, err
+		}
 	}
-	destinations, err := nodes.generatorDestinations(p.IOProfile, target)
-	if err != nil {
-		return trial, err
-	}
-	valueWorkload, expectedOutcomes, err := p.valueWorkloadParameters(
-		nodes.eligibleNames(),
-	)
-	if err != nil {
-		return trial, err
+	idleProfile := p.IOProfile != nil && p.IOProfile.Scenario == "idle"
+	var target liveBenchmarkNode
+	var destinations []liveBenchmarkNode
+	var valueWorkload experiment.ValueWorkloadEvidence
+	var expectedOutcomes map[string]devnet.OutcomeExpectation
+	if idleProfile {
+		expectedOutcomes = make(
+			map[string]devnet.OutcomeExpectation,
+			len(nodes.eligibleNames()),
+		)
+		for _, name := range nodes.eligibleNames() {
+			expectedOutcomes[name] = devnet.OutcomeExpectation{}
+		}
+	} else {
+		target, err = nodes.generatorTarget(p.GeneratorTarget)
+		if err != nil {
+			return trial, err
+		}
+		destinations, err = nodes.generatorDestinations(p.IOProfile, target)
+		if err != nil {
+			return trial, err
+		}
+		valueWorkload, expectedOutcomes, err = p.valueWorkloadParameters(
+			nodes.eligibleNames(),
+		)
+		if err != nil {
+			return trial, err
+		}
 	}
 	nativeObservation, err := p.dingoNativeObservation(
 		expectedOutcomes,
@@ -676,15 +725,14 @@ func prepareLiveDevnet(
 			return trial, err
 		}
 	}
-	if p.Workers <= 0 || p.TransactionCount == 0 ||
+	invalidWorkload := !idleProfile && (p.TransactionCount == 0 ||
 		p.TransactionCount > math.MaxInt64 ||
-		math.IsNaN(
-			p.TransactionsPerSecond,
-		) ||
+		math.IsNaN(p.TransactionsPerSecond) ||
 		math.IsInf(p.TransactionsPerSecond, 0) ||
-		p.TransactionsPerSecond <= 0 {
+		p.TransactionsPerSecond <= 0)
+	if p.Workers <= 0 || invalidWorkload {
 		return trial, errors.New(
-			"live trial requires explicit matched workers, workload count, positive rate and target",
+			"live trial requires explicit matched workers and any declared workload requires a positive bounded count and rate",
 		)
 	}
 	if p.MempoolSampling != nil {
@@ -708,7 +756,10 @@ func prepareLiveDevnet(
 		p.StabilityBlocks == 0 {
 		return trial, errors.New("incomplete live trial")
 	}
-	binaries := []liveBenchmarkBinary{p.Reference, p.Generator, p.CLI}
+	binaries := []liveBenchmarkBinary{p.Reference, p.CLI}
+	if !idleProfile {
+		binaries = append(binaries, p.Generator)
+	}
 	if nodes.countImplementation("dingo") != 0 {
 		binaries = append(binaries, p.Dingo)
 	}
@@ -881,15 +932,26 @@ func prepareLiveDevnet(
 				"-RTS",
 			)
 		}
+		tracerInputs := make(map[string]string)
+		if err = mergeLiveInputDigests(tracerInputs, map[string]string{
+			tracerConfig: configDigest,
+		}); err != nil {
+			return trial, err
+		}
+		if err = mergeLiveInputDigests(tracerInputs, map[string]string{
+			p.TracerMetricsHelp.Path: p.TracerMetricsHelp.SHA256,
+		}); err != nil {
+			return trial, err
+		}
+		if err = mergeLiveInputDigests(tracerInputs, externalInputs); err != nil {
+			return trial, err
+		}
 		tracerProcess := experiment.ProcessSpec{
 			Name: "reference-tracer", Generation: 1,
 			Executable: p.Tracer.Path, SHA256: p.Tracer.SHA256,
 			Arguments: arguments, Directory: tracerDirectory,
 			StateDirectory: tracerDirectory,
-			InputFiles: map[string]string{
-				tracerConfig:             configDigest,
-				p.TracerMetricsHelp.Path: p.TracerMetricsHelp.SHA256,
-			},
+			InputFiles:     tracerInputs,
 		}
 		tracerPlan = &devnet.ManagedReferenceTracerPlan{
 			Profile: p.IOProfile.Name, Process: tracerProcess,
@@ -902,6 +964,7 @@ func prepareLiveDevnet(
 			NetworkMagic: 42, TraceForwarding: true,
 			Tracer: *p.IOProfile.Tracer, EKGPort: tracerPortLease.EKGPort,
 			PrometheusPort: tracerPortLease.PrometheusPort,
+			ProfileInputs:  externalInputs,
 		}
 		if p.IOProfile.Tracer.Timeseries {
 			tracerPlan.TimeseriesPort = tracerPortLease.TimeseriesPort
@@ -1010,42 +1073,51 @@ func prepareLiveDevnet(
 	); err != nil {
 		return trial, err
 	}
-	address, err := os.ReadFile(filepath.Join(p.Directory, "faucet.addr"))
-	if err != nil {
-		return trial, err
-	}
-	var input string
-	var amount string
-	for _, u := range utxos {
-		if u.Output.Address().String() == strings.TrimSpace(string(address)) {
-			input = fmt.Sprintf("%s#%d", u.Id.Id().String(), u.Id.Index())
-			amount = u.Output.Amount().String()
+	var scriptPath string
+	if !idleProfile {
+		address, readErr := os.ReadFile(
+			filepath.Join(p.Directory, "faucet.addr"),
+		)
+		if readErr != nil {
+			return trial, readErr
 		}
-	}
-	if input == "" {
-		return trial, errors.New("generated benchmark faucet is not funded")
-	}
-	var lovelace json.Number = json.Number(amount)
-	valueWorkload.FundingInput = input
-	valueWorkload.FundingLovelace = amount
-	valueWorkload.FundingWallet = "funds"
-	valueWorkload.BenchmarkWallet = "benchmark-inputs"
-	valueWorkload.DestinationWallet = "done"
-	script, err := liveGeneratorScript(
-		target,
-		destinations,
-		artifact,
-		cardanoDir,
-		input,
-		lovelace,
-		valueWorkload,
-	)
-	if err != nil {
-		return trial, err
-	}
-	scriptPath := filepath.Join(p.Directory, "generator.json")
-	if err = writeJSON(scriptPath, script); err != nil {
-		return trial, err
+		var input string
+		var amount string
+		for _, u := range utxos {
+			if u.Output.Address().
+				String() ==
+				strings.TrimSpace(
+					string(address),
+				) {
+				input = fmt.Sprintf("%s#%d", u.Id.Id().String(), u.Id.Index())
+				amount = u.Output.Amount().String()
+			}
+		}
+		if input == "" {
+			return trial, errors.New("generated benchmark faucet is not funded")
+		}
+		var lovelace json.Number = json.Number(amount)
+		valueWorkload.FundingInput = input
+		valueWorkload.FundingLovelace = amount
+		valueWorkload.FundingWallet = "funds"
+		valueWorkload.BenchmarkWallet = "benchmark-inputs"
+		valueWorkload.DestinationWallet = "done"
+		script, scriptErr := liveGeneratorScript(
+			target,
+			destinations,
+			artifact,
+			cardanoDir,
+			input,
+			lovelace,
+			valueWorkload,
+		)
+		if scriptErr != nil {
+			return trial, scriptErr
+		}
+		scriptPath = filepath.Join(p.Directory, "generator.json")
+		if err = writeJSON(scriptPath, script); err != nil {
+			return trial, err
+		}
 	}
 	inputs := make(map[string]string)
 	if err = filepath.WalkDir(p.Directory, func(path string, entry os.DirEntry, walkErr error) error {
@@ -1064,16 +1136,21 @@ func prepareLiveDevnet(
 	}); err != nil {
 		return trial, err
 	}
-	valueWorkload.GeneratorScriptSHA256 = inputs[scriptPath]
-	scriptRaw, err := os.ReadFile(scriptPath)
-	if err != nil {
+	if err = mergeLiveInputDigests(inputs, externalInputs); err != nil {
 		return trial, err
 	}
-	if err = experiment.VerifyValueWorkloadScript(
-		scriptRaw,
-		valueWorkload,
-	); err != nil {
-		return trial, err
+	if !idleProfile {
+		valueWorkload.GeneratorScriptSHA256 = inputs[scriptPath]
+		scriptRaw, readErr := os.ReadFile(scriptPath)
+		if readErr != nil {
+			return trial, readErr
+		}
+		if err = experiment.VerifyValueWorkloadScript(
+			scriptRaw,
+			valueWorkload,
+		); err != nil {
+			return trial, err
+		}
 	}
 	process := func(name string, binary liveBenchmarkBinary, args []string, state string) experiment.ProcessSpec {
 		return experiment.ProcessSpec{
@@ -1092,44 +1169,23 @@ func prepareLiveDevnet(
 			InputFiles:     inputs,
 		}
 	}
-	generator := process(
-		"tx-generator",
-		p.Generator,
-		[]string{"json", scriptPath},
-		cardanoDir,
-	)
-	if traceForwarding {
-		generator.Arguments = append(
-			generator.Arguments,
-			"--cardano-tracer",
-			tracerSocket,
+	var generator *experiment.GeneratorPlan
+	if !idleProfile {
+		generatorProcess := process(
+			"tx-generator",
+			p.Generator,
+			[]string{"json", scriptPath},
+			cardanoDir,
 		)
-	}
-	trial = devnet.NetworkExperiment{
-		Version:                   1,
-		ID:                        "live-devnet",
-		ArtifactDirectory:         artifact,
-		NetworkMagic:              42,
-		MeasurementNS:             p.MeasurementNS,
-		ReadinessNS:               p.ReadinessNS,
-		DrainNS:                   p.DrainNS,
-		HostCachePolicy:           "uncontrolled",
-		RequireUTC:                p.RequireUTC,
-		ClockUncertaintyNS:        p.ClockUncertaintyNS,
-		StabilityBlocks:           p.StabilityBlocks,
-		BodyQueueCapacity:         4096,
-		MinimumNewBlocks:          1,
-		MinimumEpochTransitions:   p.MinimumEpochTransitions,
-		Actions:                   p.Actions,
-		Termination:               p.Termination,
-		MinimumInitialUTxOEntries: uint64(len(utxos)),
-		GeneratedStakeDelegators:  stakeDelegators,
-		Workload:                  "reference",
-		IOProfile:                 p.IOProfile,
-		IOAnalysis:                p.IOAnalysis,
-		ReferenceTracer:           tracerPlan,
-		Generator: &experiment.GeneratorPlan{
-			Process:  generator,
+		if traceForwarding {
+			generatorProcess.Arguments = append(
+				generatorProcess.Arguments,
+				"--cardano-tracer",
+				tracerSocket,
+			)
+		}
+		generator = &experiment.GeneratorPlan{
+			Process:  generatorProcess,
 			Target:   target.Name,
 			Endpoint: "127.0.0.1:" + strconv.Itoa(target.Port),
 			Destinations: func() []experiment.GeneratorDestination {
@@ -1152,7 +1208,36 @@ func prepareLiveDevnet(
 			MinimumPulls:   p.TransactionCount,
 			ValueWorkload:  &valueWorkload,
 			TracerSocket:   tracerSocket,
-		},
+		}
+	}
+	workload := "reference"
+	if idleProfile {
+		workload = "idle"
+	}
+	trial = devnet.NetworkExperiment{
+		Version:                   1,
+		ID:                        "live-devnet",
+		ArtifactDirectory:         artifact,
+		NetworkMagic:              42,
+		MeasurementNS:             p.MeasurementNS,
+		ReadinessNS:               p.ReadinessNS,
+		DrainNS:                   p.DrainNS,
+		HostCachePolicy:           "uncontrolled",
+		RequireUTC:                p.RequireUTC,
+		ClockUncertaintyNS:        p.ClockUncertaintyNS,
+		StabilityBlocks:           p.StabilityBlocks,
+		BodyQueueCapacity:         4096,
+		MinimumNewBlocks:          1,
+		MinimumEpochTransitions:   p.MinimumEpochTransitions,
+		Actions:                   p.Actions,
+		Termination:               p.Termination,
+		MinimumInitialUTxOEntries: uint64(len(utxos)),
+		GeneratedStakeDelegators:  stakeDelegators,
+		Workload:                  workload,
+		IOProfile:                 p.IOProfile,
+		IOAnalysis:                p.IOAnalysis,
+		ReferenceTracer:           tracerPlan,
+		Generator:                 generator,
 	}
 	if p.PrelaunchGenerator {
 		trial.GeneratorPrelaunch = &devnet.GeneratorPrelaunch{
@@ -1258,7 +1343,9 @@ func prepareLiveDevnet(
 				Path: filepath.Join(artifact, node.Name+".rts.eventlog"),
 			}
 			experimentNode.ReferenceTxConfiguration = &experiment.ReferenceTxConfiguration{
-				Path: path, JSON: raw, TraceForwarding: traceForwarding,
+				Path:            path,
+				JSON:            raw,
+				TraceForwarding: traceForwarding,
 			}
 		}
 		if node.Implementation == "dingo" {
@@ -1271,10 +1358,12 @@ func prepareLiveDevnet(
 		trial.Nodes = append(trial.Nodes, experimentNode)
 	}
 	if traceForwarding {
-		tracerPlan.ExpectedLogDirectories = append(
-			tracerPlan.ExpectedLogDirectories,
-			"TxGenerator",
-		)
+		if generator != nil {
+			tracerPlan.ExpectedLogDirectories = append(
+				tracerPlan.ExpectedLogDirectories,
+				"TxGenerator",
+			)
+		}
 		if err = devnet.BindManagedReferenceTracerPortLease(
 			&trial,
 			tracerPortLease,
@@ -2253,90 +2342,113 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 			"IO Plutus profile is unsupported by the live value generator",
 		)
 	}
+	usesGenerator := profile.Scenario != "idle"
+	if profile.Scenario != "" && profile.Scenario != "fixed-loaded" &&
+		profile.Scenario != "idle" {
+		return p, errors.New(
+			"IO profile scenario is unsupported by the live preparer",
+		)
+	}
+	if !usesGenerator {
+		if profile.Generator != (experiment.IOProfileGenerator{}) ||
+			p.GeneratorTarget != "" || p.TransactionCount != 0 ||
+			p.TransactionsPerSecond != 0 || p.TransactionFeeLovelace != nil ||
+			p.MinimumUTxOLovelace != 0 || p.InputsPerTx != nil ||
+			p.OutputsPerTx != nil || p.AddTxSize != nil ||
+			p.TransactionTTL != nil || p.InitCooldownSeconds != nil ||
+			p.ExpectedOutcomes != nil || p.PrelaunchGenerator {
+			return p, errors.New(
+				"idle IO profile cannot declare a generator workload",
+			)
+		}
+	}
 	generator := profile.Generator
-	if generator.TransactionCount == 0 || generator.TransactionCount > math.MaxInt ||
+	if usesGenerator && (generator.TransactionCount == 0 ||
+		generator.TransactionCount > math.MaxInt ||
 		generator.InputsPerTx == 0 || generator.InputsPerTx > math.MaxInt ||
 		generator.OutputsPerTx == 0 ||
 		generator.OutputsPerTx > math.MaxInt ||
 		generator.FeeLovelace == 0 ||
 		generator.MinimumUTxOLovelace == 0 ||
 		generator.AddTxSize > math.MaxInt ||
-		generator.TTL == 0 {
+		generator.TTL == 0) {
 		return p, errors.New(
 			"IO profile generator workload cannot be executed by the live value generator",
 		)
 	}
-	rate, ok := new(big.Rat).SetString(generator.TransactionsPerSecond)
-	if !ok || rate.Sign() <= 0 {
-		return p, errors.New("IO profile generator rate is invalid")
-	}
-	rateValue, _ := rate.Float64()
-	rateText := strconv.FormatFloat(rateValue, 'g', -1, 64)
-	rateRoundTrip, ok := new(big.Rat).SetString(rateText)
-	if !ok || rateRoundTrip.Cmp(rate) != 0 {
-		return p, errors.New(
-			"IO profile generator rate cannot be represented by the live value generator",
-		)
-	}
-	if p.TransactionsPerSecond != 0 {
-		declared, valid := new(big.Rat).SetString(strconv.FormatFloat(
-			p.TransactionsPerSecond,
-			'g',
-			-1,
-			64,
-		))
-		if !valid || declared.Cmp(rate) != 0 {
+	if usesGenerator {
+		rate, ok := new(big.Rat).SetString(generator.TransactionsPerSecond)
+		if !ok || rate.Sign() <= 0 {
+			return p, errors.New("IO profile generator rate is invalid")
+		}
+		rateValue, _ := rate.Float64()
+		rateText := strconv.FormatFloat(rateValue, 'g', -1, 64)
+		rateRoundTrip, ok := new(big.Rat).SetString(rateText)
+		if !ok || rateRoundTrip.Cmp(rate) != 0 {
 			return p, errors.New(
-				"live generator rate differs from the IO profile",
+				"IO profile generator rate cannot be represented by the live value generator",
 			)
 		}
+		if p.TransactionsPerSecond != 0 {
+			declared, valid := new(big.Rat).SetString(strconv.FormatFloat(
+				p.TransactionsPerSecond,
+				'g',
+				-1,
+				64,
+			))
+			if !valid || declared.Cmp(rate) != 0 {
+				return p, errors.New(
+					"live generator rate differs from the IO profile",
+				)
+			}
+		}
+		if p.TransactionCount != 0 &&
+			p.TransactionCount != generator.TransactionCount {
+			return p, errors.New(
+				"live generator transaction count differs from the IO profile",
+			)
+		}
+		if p.TransactionFeeLovelace != nil &&
+			*p.TransactionFeeLovelace != generator.FeeLovelace {
+			return p, errors.New(
+				"live generator transaction fee differs from the IO profile",
+			)
+		}
+		if p.MinimumUTxOLovelace != 0 &&
+			p.MinimumUTxOLovelace != generator.MinimumUTxOLovelace {
+			return p, errors.New(
+				"live generator minimum UTxO differs from the IO profile",
+			)
+		}
+		if p.InputsPerTx != nil && *p.InputsPerTx != generator.InputsPerTx {
+			return p, errors.New(
+				"live generator input count differs from the IO profile",
+			)
+		}
+		if p.OutputsPerTx != nil && *p.OutputsPerTx != generator.OutputsPerTx {
+			return p, errors.New(
+				"live generator output count differs from the IO profile",
+			)
+		}
+		if p.AddTxSize != nil && *p.AddTxSize != generator.AddTxSize {
+			return p, errors.New(
+				"live generator transaction padding differs from the IO profile",
+			)
+		}
+		if p.TransactionTTL != nil && *p.TransactionTTL != generator.TTL {
+			return p, errors.New(
+				"live generator transaction TTL differs from the IO profile",
+			)
+		}
+		p.TransactionsPerSecond = rateValue
+		p.TransactionCount = generator.TransactionCount
+		p.TransactionFeeLovelace = &generator.FeeLovelace
+		p.MinimumUTxOLovelace = generator.MinimumUTxOLovelace
+		p.InputsPerTx = &generator.InputsPerTx
+		p.OutputsPerTx = &generator.OutputsPerTx
+		p.AddTxSize = &generator.AddTxSize
+		p.TransactionTTL = &generator.TTL
 	}
-	if p.TransactionCount != 0 &&
-		p.TransactionCount != generator.TransactionCount {
-		return p, errors.New(
-			"live generator transaction count differs from the IO profile",
-		)
-	}
-	if p.TransactionFeeLovelace != nil &&
-		*p.TransactionFeeLovelace != generator.FeeLovelace {
-		return p, errors.New(
-			"live generator transaction fee differs from the IO profile",
-		)
-	}
-	if p.MinimumUTxOLovelace != 0 &&
-		p.MinimumUTxOLovelace != generator.MinimumUTxOLovelace {
-		return p, errors.New(
-			"live generator minimum UTxO differs from the IO profile",
-		)
-	}
-	if p.InputsPerTx != nil && *p.InputsPerTx != generator.InputsPerTx {
-		return p, errors.New(
-			"live generator input count differs from the IO profile",
-		)
-	}
-	if p.OutputsPerTx != nil && *p.OutputsPerTx != generator.OutputsPerTx {
-		return p, errors.New(
-			"live generator output count differs from the IO profile",
-		)
-	}
-	if p.AddTxSize != nil && *p.AddTxSize != generator.AddTxSize {
-		return p, errors.New(
-			"live generator transaction padding differs from the IO profile",
-		)
-	}
-	if p.TransactionTTL != nil && *p.TransactionTTL != generator.TTL {
-		return p, errors.New(
-			"live generator transaction TTL differs from the IO profile",
-		)
-	}
-	p.TransactionsPerSecond = rateValue
-	p.TransactionCount = generator.TransactionCount
-	p.TransactionFeeLovelace = &generator.FeeLovelace
-	p.MinimumUTxOLovelace = generator.MinimumUTxOLovelace
-	p.InputsPerTx = &generator.InputsPerTx
-	p.OutputsPerTx = &generator.OutputsPerTx
-	p.AddTxSize = &generator.AddTxSize
-	p.TransactionTTL = &generator.TTL
 	if profile.Genesis.SlotDurationNS <= 0 ||
 		profile.Genesis.EpochLength == 0 ||
 		profile.Genesis.SecurityParameter == 0 ||
@@ -2344,8 +2456,8 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		profile.Genesis.StakeDelegators == 0 ||
 		profile.Genesis.StakeDelegators > math.MaxInt64 ||
 		profile.Genesis.DReps > math.MaxInt64 ||
-		profile.Lifecycle.GeneratorEpochs == 0 ||
-		profile.Lifecycle.GeneratorDurationNS <= 0 ||
+		(usesGenerator && (profile.Lifecycle.GeneratorEpochs == 0 ||
+			profile.Lifecycle.GeneratorDurationNS <= 0)) ||
 		profile.Lifecycle.InitCooldownNS < 0 {
 		return p, errors.New(
 			"IO profile geometry or lifecycle cannot be executed by the live preparer",
@@ -2436,13 +2548,17 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		}
 	}
 	p.ActiveSlotsCoefficient = &coefficientValue
-	if p.MeasurementNS != 0 &&
-		p.MeasurementNS != profile.Lifecycle.GeneratorDurationNS {
+	measurementNS := profile.MeasurementNS
+	if measurementNS == 0 && profile.Scenario == "" {
+		measurementNS = profile.Lifecycle.GeneratorDurationNS
+	}
+	if measurementNS <= 0 || p.MeasurementNS != 0 &&
+		p.MeasurementNS != measurementNS {
 		return p, errors.New(
 			"live measurement duration differs from the IO profile",
 		)
 	}
-	p.MeasurementNS = profile.Lifecycle.GeneratorDurationNS
+	p.MeasurementNS = measurementNS
 	if p.StuffedUTxO != 0 && p.StuffedUTxO != profile.Genesis.UTxO {
 		return p, errors.New("live UTxO population differs from the IO profile")
 	}
@@ -2454,6 +2570,9 @@ func (p liveDevnetBenchmark) applyIOProfile() (liveDevnetBenchmark, error) {
 		)
 	}
 	p.StakeDelegators = &profile.Genesis.StakeDelegators
+	if !usesGenerator {
+		return p, nil
+	}
 	cooldown := float64(profile.Lifecycle.InitCooldownNS) / float64(time.Second)
 	if math.IsNaN(cooldown) || math.IsInf(cooldown, 0) ||
 		int64(math.Round(cooldown*float64(time.Second))) !=

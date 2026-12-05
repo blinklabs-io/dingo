@@ -72,8 +72,10 @@ caches are explicitly uncontrolled; fresh databases do not imply cold host cache
   sampling stay enabled, while an ineligible verifier receives no declared
   measurement samplers.
 - `directory`: a new absolute directory owned by this trial.
-- `dingo`, `reference`, `generator`, `cli`: objects with absolute executable
-  `path` and its hexadecimal `sha256`.
+- `dingo`, `reference`, `cli`: objects with absolute executable `path` and its
+  hexadecimal `sha256`. A fixed-loaded profile also requires `generator`; an
+  idle profile leaves that binary declaration empty because it starts no
+  generator process.
 - Positive `measurement_ns`, `readiness_ns`, `drain_ns`, and `stability_blocks`.
 - `stuffed_utxo`: the reference CLI's explicit additional genesis UTxO count.
   Zero produces the small network; larger values create real additional ledger
@@ -94,8 +96,13 @@ reference registry. It records the registry revision, registered family,
 resolved duration, exact node/pool composition and artifact revisions. Every
 resolved profile, genesis, protocol-parameter, topology, dataset, generator,
 filter, snapshot-policy and node-configuration input is either a checksummed
-process input or has an explicit non-applicability reason. Cloud profiles also
-retain the checksummed resolved deployment selection: keep-running behavior,
+process input or has an explicit non-applicability reason. A live preparer
+resolves and hashes the complete external input set before it creates its output
+tree or starts the reference CLI. Canonical input paths must remain outside
+that tree, and the retained digest map is bound unchanged to every managed
+node, applicable generator and tracer process independently; a union across
+owners is not sufficient. Cloud profiles also retain
+the checksummed resolved deployment selection: keep-running behavior,
 nullable per-role minimum storage, AWS instance types and public routing,
 Nomad class, namespace and SSH log selection, ordered nullable per-role host
 volumes and per-role core, memory and maximum-memory limits. Omitted deployment
@@ -113,17 +120,17 @@ relabeling them as shared Dingo settings. These fields and
 resolved-profile artifact; `EnableP2P` must be true. The separate tracer
 service contract retains the resolved `ekg`, `withresources` and `timeseries`
 booleans exactly. All three fields are required. The forwarding-enabled
-`fixed-loaded` live value-generator composition additionally requires
-checksummed `cardano-tracer`, metrics-help and rendered configuration inputs.
-The controller starts that tracer before any node, binds each reference node
-and the generator to its exact Unix socket, and stops and seals it only after
-the generator and nodes stop. The resolved resource and timeseries toggles
-control the tracer RTS/configuration fields; the EKG toggle remains recorded
-independently while the pinned Workbench service endpoint is present.
-Generator forwarding is additive to the detailed stdout stream, so setup,
-offer and summary evidence continues to be captured live while the forwarded
-log tree is retained with exact process owners. Idle profiles have no generator
-and remain rejected until their separate forwarding composition is managed.
+`fixed-loaded` and `idle` live compositions additionally require checksummed
+`cardano-tracer`, metrics-help and rendered configuration inputs. The controller
+starts that tracer before any node, binds each reference node to its exact Unix
+socket, and stops and seals it only after the nodes stop. The resolved resource
+and timeseries toggles control the tracer RTS/configuration fields; the EKG
+toggle remains recorded independently while the pinned Workbench service
+endpoint is present. A fixed-loaded generator also binds the socket. Its
+forwarding is additive to the detailed stdout stream, so setup, offer and
+summary evidence continues to be captured live. Idle profiles have no generator
+process or owner. Both compositions retain the forwarded log tree with only the
+exact process owners that connected to it.
 The ordered standalone workload contract likewise retains each
 workload name, normalized parameter object, nullable pre-generator entrypoint,
 producer entrypoint and the `before_nodes` and `wait_pools` lifecycle toggles.
@@ -153,9 +160,9 @@ Explorer, remote-region and torus artifacts are validated without being claimed
 as locally executable.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
 `profilesScalingCloud`, including latency, voting and cgroup scenarios, remain
-in scope. Idle profile inputs have a represented resolution contract, but their
-trace-forwarding requirement still lacks a managed live process, so resolution
-does not claim execution support. The 32 deployment-only applicable cloud
+in scope. The two idle profiles run their pinned fixed measurement window with
+the managed reference-node and tracer composition and no transaction generator.
+The 32 deployment-only applicable cloud
 profiles have represented pinned deployment inputs, but remote-region, torus
 and explorer execution remain unsupported and resolution does not claim live
 execution. The nine latency, voting and cgroup profiles have represented
