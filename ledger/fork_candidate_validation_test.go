@@ -337,13 +337,12 @@ func TestForkCandidateInstallDiscardsSupersededBatchBlocks(t *testing.T) {
 	fixture := newForkCandidateFixture(t, 432000)
 	ls := fixture.ls
 	ls.chainsyncBlockfetchMutex.Lock()
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
 	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(BlockfetchEvent{
 		ConnectionId: fixture.connId,
 		Point:        ocommon.NewPoint(99, bytes.Repeat([]byte{0x31}, 32)),
 	})
-	ls.blockfetchRollbackGeneration.Add(1)
+	ls.chainRollbackGeneration.Add(1)
 	ls.chainsyncBlockfetchMutex.Unlock()
 
 	_, err := ls.installForkCandidate(&forkCandidate{}, nil)

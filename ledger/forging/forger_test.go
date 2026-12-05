@@ -1239,23 +1239,10 @@ func TestForgeProceedsWhenPrimaryTipIsUninitialised(t *testing.T) {
 	)
 }
 
-// TestForgeCountsLeaderSlotLostToUnappliedRival pins the counter on the one
-// refusal this gate adds that runs BEFORE leader selection: the primary chain
-// tip already holds a block at the current slot while the ledger has not
-// applied it. That path returns before checkLeaderSafe, so a slot this node
-// was scheduled to lead moves about_to_lead and nothing else -- no
-// node_is_leader, no not_leader, no could_not_forge.
-//
-// It matters because one real-world event splits across two paths purely on
-// pipeline timing. A rival block at our leader slot that the ledger HAS
-// applied reaches the contested-slot branch above and moves both
-// slotBattlesTotal and could_not_forge; the same rival still unapplied lands
-// here. Without this counter a dashboard sees the lost block in the first case
-// and not in the second.
-//
-// The count is taken from isScheduledLeaderSlot, which this path already
-// consults to pick the log level, so the counter moves on exactly the slots
-// the WARN marks and never on an ordinary slot.
+// TestForgeCountsLeaderSlotLostToUnappliedRival covers an unapplied rival
+// when no safe alternative can be built. The gate runs before leadership
+// verification in that case, so the cached schedule determines whether the
+// refusal is counted as a lost leader slot.
 func TestForgeCountsLeaderSlotLostToUnappliedRival(t *testing.T) {
 	const leaderSlot = uint64(200)
 	for _, tc := range []struct {
@@ -1320,6 +1307,10 @@ func TestForgeCountsLeaderSlotLostToUnappliedRival(t *testing.T) {
 				"forge skip: primary chain tip already has a block at this slot",
 			)
 			require.Contains(t, logs.String(), tc.wantLevel)
+			require.Contains(
+				t, logs.String(),
+				`"detail":"safe_alternative_context_unavailable"`,
+			)
 			require.Equal(
 				t,
 				tc.wantCount,
@@ -2182,9 +2173,8 @@ func TestForgeReadsUpstreamSyncTipOncePerCycle(t *testing.T) {
 }
 
 // TestForgeDoesNotCountOurOwnUnappliedBlockAsLostLeaderSlot pins the
-// discriminator on the unapplied-tip refusal. The refusal itself is right for
-// every block at the primary chain tip -- forging again for that slot would
-// equivocate -- but only a RIVAL block there cost this node a leader slot.
+// ownership check on the unapplied primary chain tip. An own block must
+// prevent a second signature without being counted as a missed leader slot.
 // Our own just-forged block reaches the same branch while the ledger has not
 // applied it yet, and it is at a scheduled leader slot by construction: the
 // node was elected there, which is why it forged. Counting that as
@@ -2286,9 +2276,8 @@ func TestForgeDoesNotCountOurOwnUnappliedBlockAsLostLeaderSlot(t *testing.T) {
 				forger.checkAndForgeProduction(context.Background()),
 			)
 
-			// The refusal is unconditional either way: a second
-			// block for a slot the chain already has one for is
-			// never forged, whoever produced the first.
+			// Each case already used this slot, according to the
+			// tracker or fence. It cannot produce a second signature.
 			require.Zero(t, builder.calls)
 			require.Zero(t, broadcaster.calls)
 

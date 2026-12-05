@@ -1638,9 +1638,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, errors.New(
 				"invalid databaseLifecycle.snapshotCloudDestination: must be a URI like s3://bucket/prefix or gcs://bucket/prefix",
 			))
-		} else if !snapshotCloudSchemeSupported(u.Scheme) {
+		} else if !snapshotCloudSchemeSupported(u.Scheme) && u.Scheme != c.Plugins.Storage.Backup.Provider {
 			errs = append(errs, fmt.Errorf(
-				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (s3/gcs require -tags dingo_extra_plugins)",
+				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 				u.Scheme,
 			))
 		}

@@ -32,6 +32,9 @@ import (
 //go:embed testplugin.go.txt
 var testPluginSource string
 
+//go:embed backupplugin.go.txt
+var backupPluginSource string
+
 // Capability is the contract the test plugin implements by default.
 const Capability = "example.widget/v0"
 
@@ -41,6 +44,17 @@ const Capability = "example.widget/v0"
 // -capability, -exit-at-start and -ignore-term. Checking the health service
 // "crash" makes it exit with status 7.
 func Build(t *testing.T) string {
+	t.Helper()
+	return build(t, testPluginSource)
+}
+
+// BuildBackup compiles a file-backed test server against the SDK contract.
+func BuildBackup(t *testing.T) string {
+	t.Helper()
+	return build(t, backupPluginSource)
+}
+
+func build(t *testing.T, source string) string {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
 	require.True(t, ok)
@@ -58,7 +72,7 @@ func Build(t *testing.T) string {
 	files := map[string]string{
 		filepath.Join(pluginDir, "go.mod"): "module testplugin\n\ngo " +
 			goVersion + "\n",
-		filepath.Join(pluginDir, "main.go"): testPluginSource,
+		filepath.Join(pluginDir, "main.go"): source,
 		filepath.Join(dir, "go.work"): "go " + goVersion + "\n\nuse (\n\t\"" +
 			filepath.ToSlash(sdkDir) + "\"\n\t./tp\n)\n",
 	}
