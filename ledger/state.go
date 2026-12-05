@@ -1906,6 +1906,12 @@ type LedgerState struct {
 	// true when the request's own terminal event released it, false when a
 	// teardown did and its terminal event is still to come.
 	blockfetchUnboundReleases map[chan struct{}]bool
+	// blockfetchPrefetchDispatching holds the entries of pre-queued requests
+	// whose dispatch is outside chainsyncBlockfetchMutex. Such a request is
+	// outstanding with the peer yet owned by no batch, so a teardown that
+	// finds no active request must leave its entry in place (see
+	// releaseBlockfetchRequestLocked).
+	blockfetchPrefetchDispatching map[chan struct{}]struct{}
 	// blockfetchReleasedRequestIds holds, per connection key, requests a
 	// teardown released while they were still outstanding with the peer.
 	// Each is removed when its own terminal event arrives, which then
