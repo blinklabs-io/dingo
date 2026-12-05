@@ -19,13 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -274,73 +275,128 @@ func servedTestConnId(port int) ouroboros.ConnectionId {
 	}
 }
 
+func newServedActivityTestGovernor(
+	t *testing.T,
+	ids ...ouroboros.ConnectionId,
+) *peergov.PeerGovernor {
+	t.Helper()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	manager := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, manager.Stop(ctx))
+	})
+	governor := peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
+		EventBus: bus, ConnManager: manager,
+	})
+	require.NoError(t, governor.Start(t.Context()))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, governor.Stop(ctx))
+	})
+	for _, id := range ids {
+		conn := newLeiosFetchConversationWithAddrs(t, id.LocalAddr, id.RemoteAddr)
+		require.True(t, manager.AddConnection(conn, true, id.RemoteAddr.String()))
+		bus.Publish(
+			connmanager.InboundConnectionEventType,
+			event.NewEvent(connmanager.InboundConnectionEventType, connmanager.InboundConnectionEvent{
+				ConnectionId: conn.Id(), LocalAddr: id.LocalAddr, RemoteAddr: id.RemoteAddr,
+			}),
+		)
+	}
+	require.Eventually(t, func() bool {
+		peers := governor.GetPeers()
+		if len(peers) != len(ids) {
+			return false
+		}
+		for _, peer := range peers {
+			if peer.Connection == nil {
+				return false
+			}
+		}
+		return true
+	}, time.Second, time.Millisecond, "peer governor did not register the connections")
+	return governor
+}
+
+func servedActivityAt(t *testing.T, o *Ouroboros, id ouroboros.ConnectionId) time.Time {
+	t.Helper()
+	for _, peer := range o.peerGov.GetPeers() {
+		if peer.Connection != nil && peer.Connection.Id == id {
+			return peer.LastServedActivity
+		}
+	}
+	t.Fatalf("peer governor no longer tracks %s", id.String())
+	return time.Time{}
+}
+
 func TestRecordServedActivityIsThrottledPerConnection(t *testing.T) {
 	t.Parallel()
-	var reports atomic.Int64
-	o := &Ouroboros{servedActivityHook: func(ouroboros.ConnectionId) {
-		reports.Add(1)
-	}}
 	a, b := servedTestConnId(40001), servedTestConnId(40002)
-	for range 1000 {
+	o := &Ouroboros{peerGov: newServedActivityTestGovernor(t, a, b)}
+	synctest.Test(t, func(t *testing.T) {
 		o.recordServedActivity(a)
-	}
-	assert.Equal(t, int64(1), reports.Load(),
-		"a burst on one connection reports once")
-	o.recordServedActivity(b)
-	assert.Equal(t, int64(2), reports.Load(),
-		"a different connection reports independently")
-	o.forgetServedActivity(a)
-	o.recordServedActivity(a)
-	assert.Equal(t, int64(3), reports.Load(),
-		"closing a connection clears its throttle state")
+		first := servedActivityAt(t, o, a)
+		require.Equal(t, time.Now(), first)
+		time.Sleep(time.Millisecond)
+		for range 1000 {
+			o.recordServedActivity(a)
+		}
+		assert.Equal(t, first, servedActivityAt(t, o, a),
+			"a burst on one connection reports once")
+		o.recordServedActivity(b)
+		assert.Equal(t, time.Now(), servedActivityAt(t, o, b),
+			"a different connection reports independently")
+		o.forgetServedActivity(a)
+		o.recordServedActivity(a)
+		assert.Equal(t, time.Now(), servedActivityAt(t, o, a),
+			"closing a connection clears its throttle state")
+	})
 }
 
 func TestKeepaliveServerPingRecordsServedActivity(t *testing.T) {
 	t.Parallel()
-	var reports atomic.Int64
-	o := &Ouroboros{servedActivityHook: func(ouroboros.ConnectionId) {
-		reports.Add(1)
-	}}
+	id := servedTestConnId(40003)
+	o := &Ouroboros{peerGov: newServedActivityTestGovernor(t, id)}
 	cfg := okeepalive.NewConfig(o.keepaliveConnOpts()...)
 	require.NotNil(t, cfg.OnKeepAliveReceived)
-	cfg.OnKeepAliveReceived(servedTestConnId(40003), 1)
-	assert.Equal(t, int64(1), reports.Load())
+	require.True(t, servedActivityAt(t, o, id).IsZero())
+	cfg.OnKeepAliveReceived(id, 1)
+	assert.False(t, servedActivityAt(t, o, id).IsZero())
 }
 
 func TestRecordServedActivitySkipsNonTCPConnections(t *testing.T) {
 	t.Parallel()
-	var reports atomic.Int64
-	o := &Ouroboros{servedActivityHook: func(ouroboros.ConnectionId) {
-		reports.Add(1)
-	}}
 	unixConn := ouroboros.ConnectionId{
 		LocalAddr:  &net.UnixAddr{Name: "/run/dingo.socket", Net: "unix"},
-		RemoteAddr: &net.UnixAddr{Name: "@", Net: "unix"},
+		RemoteAddr: &net.UnixAddr{Name: "192.0.2.7:40000", Net: "unix"},
 	}
+	o := &Ouroboros{peerGov: newServedActivityTestGovernor(t, unixConn)}
 	for range 100 {
 		o.recordServedActivity(unixConn)
 	}
-	assert.Equal(t, int64(0), reports.Load(),
+	assert.True(t, servedActivityAt(t, o, unixConn).IsZero(),
 		"node-to-client unix connections are not reported to the governor")
 }
 
 func TestRecordServedActivityReportsAgainAfterInterval(t *testing.T) {
 	t.Parallel()
-	var reports atomic.Int64
-	o := &Ouroboros{
-		servedActivityHook: func(ouroboros.ConnectionId) {
-			reports.Add(1)
-		},
-		servedActivityInterval: 20 * time.Millisecond,
-	}
 	connId := servedTestConnId(40004)
-	o.recordServedActivity(connId)
-	o.recordServedActivity(connId)
-	require.Equal(t, int64(1), reports.Load(),
-		"a second call inside the interval is throttled")
-	require.Eventually(t, func() bool {
+	o := &Ouroboros{peerGov: newServedActivityTestGovernor(t, connId)}
+	synctest.Test(t, func(t *testing.T) {
 		o.recordServedActivity(connId)
-		return reports.Load() == 2
-	}, 2*time.Second, 5*time.Millisecond,
-		"the throttle must re-arm once the interval has passed")
+		first := servedActivityAt(t, o, connId)
+		require.Equal(t, time.Now(), first)
+		time.Sleep(servedActivityReportInterval - time.Nanosecond)
+		o.recordServedActivity(connId)
+		require.Equal(t, first, servedActivityAt(t, o, connId),
+			"a second call inside the interval is throttled")
+		time.Sleep(time.Nanosecond)
+		o.recordServedActivity(connId)
+		require.Equal(t, time.Now(), servedActivityAt(t, o, connId),
+			"the throttle must re-arm once the interval has passed")
+	})
 }

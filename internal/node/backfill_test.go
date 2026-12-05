@@ -64,8 +64,16 @@ var indexerConsensus sync.Map
 // and the deferred indexes are kept in, over an in-memory ledger database.
 func newIndexerTestDB(t *testing.T) *database.Database {
 	t.Helper()
+	return newIndexerTestDBWithOptions(t, dbtest.IndexerOptions{})
+}
+
+func newIndexerTestDBWithOptions(
+	t *testing.T,
+	opts dbtest.IndexerOptions,
+) *database.Database {
+	t.Helper()
 	consensus := newTestDB(t)
-	db, err := dbtest.NewIndexerDatabase(t, consensus, dbtest.IndexerOptions{})
+	db, err := dbtest.NewIndexerDatabase(t, consensus, opts)
 	require.NoError(t, err)
 	indexerConsensus.Store(db, consensus)
 	// testing keeps a finished test's cleanups reachable until the run

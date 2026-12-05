@@ -138,17 +138,12 @@ func servedActivityKeyFor(
 // load and an atomic compare-and-swap; it never takes the governor lock
 // between reports.
 func (o *Ouroboros) recordServedActivity(connId connection.ConnectionId) {
-	report := o.reportServedActivity
 	key, ok := servedActivityKeyFor(connId)
 	if !ok {
 		// Not TCP: a node-to-client unix-socket connection sharing these
 		// server handlers. The governor tracks no peer for it, and reporting
 		// unthrottled would take the governor lock per served header.
 		return
-	}
-	interval := servedActivityReportInterval
-	if o.servedActivityInterval > 0 {
-		interval = o.servedActivityInterval
 	}
 	// +1 so a stored value is never 0, which marks "never reported".
 	now := int64(time.Since(servedActivityClockBase)) + 1
@@ -158,19 +153,11 @@ func (o *Ouroboros) recordServedActivity(connId connection.ConnectionId) {
 	}
 	last := v.(*atomic.Int64)
 	prev := last.Load()
-	if prev != 0 && now-prev < int64(interval) {
+	if prev != 0 && now-prev < int64(servedActivityReportInterval) {
 		return
 	}
 	if !last.CompareAndSwap(prev, now) {
 		return // a concurrent caller is reporting
-	}
-	report(connId)
-}
-
-func (o *Ouroboros) reportServedActivity(connId connection.ConnectionId) {
-	if o.servedActivityHook != nil {
-		o.servedActivityHook(connId)
-		return
 	}
 	if o.peerGov != nil {
 		o.peerGov.RecordServedActivityByConnId(connId)

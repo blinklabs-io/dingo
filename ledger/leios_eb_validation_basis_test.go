@@ -109,7 +109,7 @@ func leiosBasisCertifier(
 }
 
 func leiosBasisSetTip(ls *LedgerState, block gledger.Block) {
-	ls.SetTipForTesting(ochainsync.Tip{
+	setTestLedgerTip(ls, ochainsync.Tip{
 		Point: ocommon.Point{
 			Slot: block.SlotNumber(),
 			Hash: block.Hash().Bytes(),

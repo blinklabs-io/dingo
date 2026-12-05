@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -187,6 +188,29 @@ func TestDatabaseSourceGetProposalDepositRefunds(t *testing.T) {
 	}
 }
 
+// DingoDB reads the same tables through SQL; the two sources must agree on
+// the same committed state, so it runs over the same real schema.
+func TestDingoDBGetProposalDepositRefundsMatchesDatabaseSource(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDatabaseSourceDB(t)
+	registered, _ := seedEpoch677Refunds(t, db)
+	var raw *sql.DB = sourceSQLDB(t, db).db
+	dingo := &DingoDB{db: raw, dialect: "sqlite"}
+
+	got, err := dingo.GetProposalDepositRefunds(context.Background(), 678)
+	require.NoError(t, err)
+	requireOnlyRefunds(t, got.Refunds, registered)
+
+	for _, epoch := range []uint64{677, 679} {
+		got, err = dingo.GetProposalDepositRefunds(
+			context.Background(), epoch,
+		)
+		require.NoError(t, err)
+		require.Empty(t, got.Refunds, "epoch %d", epoch)
+	}
+}
+
 // compareRefundEpoch runs the per-account comparison for Koios reporting
 // epoch 677 against reference rows, using the real committed state.
 func compareRefundEpoch(
@@ -195,7 +219,7 @@ func compareRefundEpoch(
 	koios []KoiosAccountRewards,
 ) []CheckMismatch {
 	t.Helper()
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	require.NoError(t, cache.CommitAccountRewardsForEpoch(
@@ -337,9 +361,11 @@ func TestProposalDepositRefundsExcludeSoftDeletedProposals(t *testing.T) {
 	require.NoError(t, err)
 	source, err := NewDatabaseSource(db)
 	require.NoError(t, err)
+	dingo := &DingoDB{db: raw, dialect: "sqlite"}
 
 	for name, src := range map[string]RewardParitySource{
 		"database source": source,
+		"dingo db":        dingo,
 	} {
 		got, err := src.GetProposalDepositRefunds(context.Background(), 678)
 		require.NoError(t, err, name)
@@ -416,8 +442,10 @@ func TestProposalDepositRefundsSkipLegacyWithdrawalToReturnAccount(
 
 	source, err := NewDatabaseSource(db)
 	require.NoError(t, err)
+	dingo := &DingoDB{db: sourceSQLDB(t, db).db, dialect: "sqlite"}
 	for name, src := range map[string]RewardParitySource{
 		"database source": source,
+		"dingo db":        dingo,
 	} {
 		got, err := src.GetProposalDepositRefunds(context.Background(), 678)
 		require.NoError(t, err, name)
@@ -449,7 +477,7 @@ func TestCompareEpochAccountsLogsRefundCredentialSource(t *testing.T) {
 	db := newTestDatabaseSourceDB(t)
 	inner, err := NewDatabaseSource(db)
 	require.NoError(t, err)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	require.NoError(t, cache.CommitAccountRewardsForEpoch(
@@ -529,8 +557,10 @@ func TestProposalDepositRefundsPendingUntilRefundEpochBegins(t *testing.T) {
 			db, _ := refundPendingState(t, tc.tipSlot, tc.withRefundEpoch)
 			source, err := NewDatabaseSource(db)
 			require.NoError(t, err)
+			dingo := &DingoDB{db: sourceSQLDB(t, db).db, dialect: "sqlite"}
 			for name, src := range map[string]RewardParitySource{
 				"database source": source,
+				"dingo db":        dingo,
 			} {
 				got, err := src.GetProposalDepositRefunds(
 					context.Background(), 678,
@@ -560,10 +590,12 @@ func TestCompareEpochAccountsRefundPendingIsIndependent(t *testing.T) {
 			db, registered := refundPendingState(t, tc.tipSlot, true)
 			source, err := NewDatabaseSource(db)
 			require.NoError(t, err)
+			dingo := &DingoDB{db: sourceSQLDB(t, db).db, dialect: "sqlite"}
 			for name, src := range map[string]RewardParitySource{
 				"database source": source,
+				"dingo db":        dingo,
 			} {
-				cache, err := openTestCache(
+				cache, err := OpenCache(
 					filepath.Join(t.TempDir(), "cache.db"), nil,
 				)
 				require.NoError(t, err)

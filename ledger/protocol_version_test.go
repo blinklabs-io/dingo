@@ -745,10 +745,9 @@ func TestEvaluateProtocolVersionBump_RollbackRecountsFromSurvivingChain(
 	require.Equal(t, uint64(1), known.KnownEpoch)
 }
 
-// An empty prefix counts every block up to the tip, but a predecessor that
-// cannot be read counts nothing: the tip's block number would then include
-// blocks before the slot and could report a transition early.
-func TestBlocksAppliedFromSlot(t *testing.T) {
+// An empty prefix counts every block up to the tip. A failed predecessor
+// lookup returns an error so a caller cannot mistake it for a short count.
+func TestCountBlocksFromSlot(t *testing.T) {
 	t.Parallel()
 
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
@@ -765,11 +764,15 @@ func TestBlocksAppliedFromSlot(t *testing.T) {
 	}
 	fxAttachLedgerDB(t, ls)
 
-	assert.Equal(t, uint64(2), ls.blocksAppliedFromSlot(t.Context(), 40))
+	count, err := ls.countBlocksFromSlot(t.Context(), ls.currentTip, 40)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), count)
+	count, err = ls.countBlocksFromSlot(t.Context(), ls.currentTip, 30)
+	require.NoError(t, err)
 	assert.Equal(
 		t,
 		uint64(3),
-		ls.blocksAppliedFromSlot(t.Context(), 30),
+		count,
 		"with no block before the slot every block up to the tip counts",
 	)
 
@@ -779,11 +782,9 @@ func TestBlocksAppliedFromSlot(t *testing.T) {
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		return database.BlockDeleteTxn(txn, first)
 	}))
-	assert.Zero(
-		t,
-		ls.blocksAppliedFromSlot(t.Context(), 40),
-		"a predecessor that cannot be read must count nothing",
-	)
+	count, err = ls.countBlocksFromSlot(t.Context(), ls.currentTip, 40)
+	assert.Error(t, err)
+	assert.Zero(t, count)
 }
 
 // Upstream counts only blocks of the current epoch, so an epoch shorter than

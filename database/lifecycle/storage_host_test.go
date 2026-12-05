@@ -28,7 +28,7 @@ import (
 
 // newTestStorageHost builds a plugin host with just the badger/sqlite
 // providers registered, mirroring internal/test/dbtest's identical
-// registration -- lifecycle.Restore/RestoreValidated take a host as an
+// registration -- lifecycle.RestoreValidated takes a host as an
 // explicit parameter rather than building one themselves (composition
 // code's job in production; a test's job here), so every test calling
 // them directly needs one of its own.

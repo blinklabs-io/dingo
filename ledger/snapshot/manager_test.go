@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
-	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -523,76 +522,57 @@ func testHandleEpochTransitionPersistsRewardStateInputs(
 	})
 
 	poolHash := []byte("poolR_12345678901234567890AB")
-	seedPoolAndDelegations(t, db, poolHash, []struct {
+	owner := []byte("reward_staking_key_123456789")
+	rewardAccount := []byte("reward_account_1234567890123")
+	require.Len(t, rewardAccount, 28)
+	pool := &models.Pool{
+		PoolKeyHash: poolHash,
+		VrfKeyHash:  make([]byte, 32),
+		Pledge:      1_000_000,
+		Cost:        340_000_000,
+		Margin:      &types.Rat{Rat: big.NewRat(1, 100)},
+	}
+	require.NoError(t, db.ImportPool(t.Context(), nil, pool, &models.PoolRegistration{
+		PoolKeyHash:                poolHash,
+		VrfKeyHash:                 pool.VrfKeyHash,
+		AddedSlot:                  50,
+		Pledge:                     pool.Pledge,
+		Cost:                       pool.Cost,
+		Margin:                     pool.Margin,
+		RewardAccount:              rewardAccount,
+		RewardAccountCredentialTag: 1,
+		Owners:                     []models.PoolRegistrationOwner{{KeyHash: owner}},
+	}))
+	seedDelegatedOutputs(t, db, poolHash, []struct {
 		stakingKey  []byte
 		utxoAmounts []types.Uint64
 	}{
 		{
-			stakingKey:  []byte("reward_staking_key_123456789"),
+			stakingKey:  owner,
 			utxoAmounts: []types.Uint64{50_000_000},
 		},
 	}, 50)
-	raw := snapshotSQLDB(t, db)
-	var poolID uint
-	require.NoError(t, raw.QueryRow(
-		"SELECT id FROM pool WHERE pool_key_hash = ?",
-		poolHash,
-	).Scan(&poolID))
-	var registrationID uint
-	require.NoError(t, raw.QueryRow(`
-SELECT id FROM pool_registration
-WHERE pool_id = ? AND added_slot = ?`,
-		poolID, 50,
-	).Scan(&registrationID))
-	rewardAccount := []byte("reward_account_1234567890123")
-	require.Len(t, rewardAccount, 28)
-	_, err := raw.Exec(`
-UPDATE pool_registration
-SET reward_account = ?, reward_account_credential_tag = 1
-WHERE id = ?`,
-		rewardAccount, registrationID,
-	)
-	require.NoError(t, err)
-	_, err = raw.Exec(`
-INSERT INTO pool_registration_owner (
-    pool_registration_id, pool_id, key_hash
-) VALUES (?, ?, ?)`,
-		registrationID,
-		poolID,
-		[]byte("reward_staking_key_123456789"),
-	)
-	require.NoError(t, err)
 	// Reward balance is part of the historical Mark stake and therefore of
 	// owner stake as well.
 	require.NoError(t, db.AddAccountRewardByCredential(
 		context.Background(),
 		0,
-		[]byte("reward_staking_key_123456789"),
+		owner,
 		7_000_000,
 		600,
 		nil,
 		nil,
 	))
-	result, err := raw.Exec(`
-INSERT INTO pool_registration (
-    pool_id, pool_key_hash, added_slot, pledge, cost, margin,
-    reward_account, reward_account_credential_tag
-) VALUES (?, ?, 750, '2000000', '500000000', '1/10', ?, 1)`,
-		poolID, poolHash, rewardAccount,
-	)
-	require.NoError(t, err)
-	updatedRegistrationID, err := result.LastInsertId()
-	require.NoError(t, err)
-	_, err = raw.Exec(`
-INSERT INTO pool_registration_owner (
-    pool_registration_id, pool_id, key_hash
-) VALUES (?, ?, ?)`,
-		updatedRegistrationID,
-		poolID,
-		[]byte("reward_staking_key_123456789"),
-	)
-	require.NoError(t, err)
-	dbtest.RefreshPoolCurrentState(t, raw)
+	require.NoError(t, db.ImportPool(t.Context(), nil, pool, &models.PoolRegistration{
+		PoolKeyHash:                poolHash,
+		AddedSlot:                  750,
+		Pledge:                     2_000_000,
+		Cost:                       500_000_000,
+		Margin:                     &types.Rat{Rat: big.NewRat(1, 10)},
+		RewardAccount:              rewardAccount,
+		RewardAccountCredentialTag: 1,
+		Owners:                     []models.PoolRegistrationOwner{{KeyHash: owner}},
+	}))
 	for _, row := range []models.PoolOpCertSequence{
 		{PoolKeyHash: poolHash, Slot: 600, Sequence: 1},
 		{

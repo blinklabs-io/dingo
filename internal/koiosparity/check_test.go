@@ -31,9 +31,341 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCheckAlignsRewardScheduleEpochsEndToEnd checks the relationship between
-// the snapshot and reward epochs through CheckEpoch. For Koios reporting
-// epoch K=10 it seeds:
+// newTestDingoDataDir creates an empty-but-valid Dingo metadata.sqlite (WAL
+// mode, schema migrated) and returns its containing directory, suitable for
+// CheckConfig.DingoDB.DataDir. OpenDingoDB always opens read-only, so the
+// journal mode must already be WAL before Check's read-only connection
+// attaches — mirroring how a live Dingo node's own writable connection would
+// have left it.
+func newTestDingoDataDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	gdb := openTestSQLDB(t, dir, false)
+	require.NoError(t, gdb.Close())
+	return dir
+}
+
+// seedFreshStatus caches a Koios epoch_info row and a persisted
+// CheckEpochStatus whose LastCheckedAt is newer than the epoch's FetchedAt —
+// i.e. "fresh" per GetEpochsNeedingCheck, so Check will not select it for
+// re-checking.
+func seedFreshStatus(
+	t *testing.T,
+	cache *Cache,
+	network string,
+	epoch uint64,
+	status string,
+) {
+	t.Helper()
+	fetchedAt := time.Now().Add(-time.Hour).UTC()
+	require.NoError(t, cache.CommitEpochData(KoiosEpochInfo{
+		Network:      network,
+		Epoch:        epoch,
+		ActiveStake:  "100",
+		EpochEndTime: fetchedAt,
+		FetchedAt:    fetchedAt,
+	}, nil, nil))
+	require.NoError(t, cache.UpsertCheckEpochStatus(CheckEpochStatus{
+		Network:       network,
+		Epoch:         epoch,
+		LastCheckedAt: fetchedAt.Add(time.Minute), // after FetchedAt: not stale
+		Status:        status,
+		MismatchCount: 1,
+	}))
+}
+
+// TestCheckSurfacesPersistedFailWhenNothingNeedsRechecking guards against the
+// false-success bug where a fresh cached FAIL (its reference row hasn't
+// changed since the last check, so GetEpochsNeedingCheck returns nothing)
+// produced an empty CheckResult — silently dropping the persisted failure
+// because nothing was freshly (re)checked this run.
+func TestCheckSurfacesPersistedFailWhenNothingNeedsRechecking(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := OpenCache(cachePath, nil)
+	require.NoError(t, err)
+	defer cache.Close() //nolint:errcheck
+
+	seedFreshStatus(t, cache, "preview", 100, StatusFail)
+
+	result, err := Check(context.Background(), CheckConfig{
+		Network: "preview",
+		DingoDB: DingoDBConfig{
+			Plugin:  "sqlite",
+			DataDir: newTestDingoDataDir(t),
+		},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		0,
+		result.EpochsChecked,
+		"nothing should have needed rechecking",
+	)
+	require.Equal(
+		t,
+		[]uint64{100},
+		result.FailEpochs,
+		"a persisted FAIL must surface even though no epoch was freshly checked",
+	)
+	require.Empty(t, result.ErrorEpochs)
+}
+
+// TestCheckSurfacesPersistedErrorWhenNothingNeedsRechecking is the ERROR-status
+// counterpart to TestCheckSurfacesPersistedFailWhenNothingNeedsRechecking.
+func TestCheckSurfacesPersistedErrorWhenNothingNeedsRechecking(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := OpenCache(cachePath, nil)
+	require.NoError(t, err)
+	defer cache.Close() //nolint:errcheck
+
+	seedFreshStatus(t, cache, "preview", 200, StatusError)
+
+	result, err := Check(context.Background(), CheckConfig{
+		Network: "preview",
+		DingoDB: DingoDBConfig{
+			Plugin:  "sqlite",
+			DataDir: newTestDingoDataDir(t),
+		},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.Equal(t, 0, result.EpochsChecked)
+	require.Equal(
+		t,
+		[]uint64{200},
+		result.ErrorEpochs,
+		"a persisted ERROR must surface even though no epoch was freshly checked",
+	)
+	require.Empty(t, result.FailEpochs)
+}
+
+// TestCheckReselectsPoolOnlyEpochMissingAccountCoverage is the regression
+// test for the account-coverage-blind epoch-selection bug found in the
+// per-account phase: an epoch fetched/checked before per-account parity existed
+// (pool-level Koios data cached, a fresh persisted PASS, and no
+// koios_account_coverage row at all — the realistic pre-account-parity upgrade
+// path for a Dingo deployment that already ran koios-parity) must be reselected
+// by GetEpochsNeedingCheck/Check once AccountsEnabled is turned on, purely
+// because its account coverage is missing — not left at its stale pool-only
+// PASS forever just because nothing about its pool/aggregate data changed.
+//
+// Before the fix, GetEpochsNeedingCheck ignored koios_account_coverage
+// entirely: this epoch's koios_epoch_info.fetched_at never changes and its
+// check_epoch_status.last_checked_at is already newer, so it would never be
+// reselected and compareEpochAccounts would never run for it — the persisted
+// PASS would be reported forever with zero account-level validation ever
+// attempted.
+func TestCheckReselectsPoolOnlyEpochMissingAccountCoverage(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := OpenCache(cachePath, nil)
+	require.NoError(t, err)
+	defer cache.Close() //nolint:errcheck
+
+	const network = "preview"
+	const epoch = uint64(50)
+	fetchedAt := time.Now().Add(-time.Hour).UTC()
+
+	// Seed a complete pool-level cache (epoch_info + totals, matching a real
+	// pre-account-parity fetchEpoch commit) and a fresh persisted PASS —
+	// deliberately with NO koios_account_coverage row, simulating an epoch that
+	// was fetched/checked before the per-account fetch/check phases existed.
+	require.NoError(t, cache.CommitEpochData(KoiosEpochInfo{
+		Network:      network,
+		Epoch:        epoch,
+		ActiveStake:  "100",
+		EpochEndTime: fetchedAt,
+		FetchedAt:    fetchedAt,
+	}, nil, &KoiosTotals{
+		Treasury:  "1",
+		Reserves:  "1",
+		Fees:      "1",
+		Reward:    "1",
+		FetchedAt: fetchedAt,
+	}))
+	require.NoError(t, cache.UpsertCheckEpochStatus(CheckEpochStatus{
+		Network: network,
+		Epoch:   epoch,
+		LastCheckedAt: fetchedAt.Add(
+			time.Minute,
+		), // fresh relative to fetched_at
+		Status: StatusPass,
+	}))
+
+	// Sanity check: pool-only mode (AccountsEnabled=false, the library
+	// default) must NOT change behavior — this is the existing,
+	// already-correct case the fix must not regress.
+	needingPoolOnly, err := cache.GetEpochsNeedingCheck(network, false)
+	require.NoError(t, err)
+	require.Empty(
+		t,
+		needingPoolOnly,
+		"pool-only mode must not reselect a fresh persisted PASS",
+	)
+
+	// This is the actual bug: with accounts enabled, the epoch must be
+	// reselected purely because koios_account_coverage is absent, even though
+	// nothing about its pool data or check status changed.
+	needingWithAccounts, err := cache.GetEpochsNeedingCheck(network, true)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]uint64{epoch},
+		needingWithAccounts,
+		"an epoch with no account coverage row must be reselected when accounts are enabled",
+	)
+
+	// Running Check end-to-end must actually invoke compareEpochAccounts for
+	// this epoch (via GetEpochsNeedingCheck's selection above) rather than
+	// silently leaving the stale PASS untouched. It has no account coverage
+	// fetched yet, so it must surface a real acct_coverage_incomplete ERROR —
+	// proof the account comparison phase actually ran — rather than reporting
+	// the old PASS forever.
+	result, err := Check(context.Background(), CheckConfig{
+		Network: network,
+		DingoDB: DingoDBConfig{
+			Plugin:  "sqlite",
+			DataDir: newTestDingoDataDir(t),
+		},
+		CachePath:       cachePath,
+		AccountsEnabled: true,
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		1,
+		result.EpochsChecked,
+		"the epoch must actually be (re)checked, not silently skipped",
+	)
+	require.Equal(t, []uint64{epoch}, result.ErrorEpochs)
+	require.Empty(t, result.FailEpochs)
+
+	mismatches, err := cache.GetMismatches(network, epoch, "")
+	require.NoError(t, err)
+	var sawAcctCoverageIncomplete bool
+	for _, m := range mismatches {
+		if m.Category == CategoryAcctCoverageIncomplete {
+			sawAcctCoverageIncomplete = true
+		}
+	}
+	require.True(
+		t,
+		sawAcctCoverageIncomplete,
+		"a real acct_coverage_incomplete mismatch must be recorded — proof the account phase actually ran, not a silently-preserved stale PASS",
+	)
+
+	statuses, err := cache.GetStatusSummary(network)
+	require.NoError(t, err)
+	require.Len(t, statuses, 1)
+	require.Equal(
+		t,
+		StatusError,
+		statuses[0].Status,
+		"the stale pool-only PASS must be overwritten by a real account-aware result",
+	)
+}
+
+// TestCheckScopesPersistedOutcomeToFromThroughEpoch covers the 'check'
+// subcommand's --from-epoch/--through-epoch scoping: a persisted FAIL outside
+// the requested range must not fail the run, but one inside it must — the
+// same effective-status computation Check performs must respect the caller's
+// requested scope, not just the whole network's cache.
+func TestCheckScopesPersistedOutcomeToFromThroughEpoch(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := OpenCache(cachePath, nil)
+	require.NoError(t, err)
+	defer cache.Close() //nolint:errcheck
+
+	seedFreshStatus(
+		t,
+		cache,
+		"preview",
+		100,
+		StatusFail,
+	) // outside requested scope below
+	seedFreshStatus(
+		t,
+		cache,
+		"preview",
+		300,
+		StatusFail,
+	) // inside requested scope below
+
+	dingoDir := newTestDingoDataDir(t)
+
+	result, err := Check(context.Background(), CheckConfig{
+		Network:      "preview",
+		DingoDB:      DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath:    cachePath,
+		FromEpoch:    250,
+		ThroughEpoch: 350,
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]uint64{300},
+		result.FailEpochs,
+		"only the persisted FAIL within [FromEpoch, ThroughEpoch] should surface",
+	)
+}
+
+// TestCheckAllReturnsZeroEpochsCheckedForUnfetchedEpoch documents the
+// invariant `explain --live` relies on to detect a mistyped or out-of-range
+// --epoch: with All:true and FromEpoch==ThroughEpoch==epoch, an epoch that
+// was never fetched is simply absent from GetAllFetchedEpochs, so
+// EpochsChecked stays 0 — as opposed to some other "nothing to do" reason
+// that would also need distinguishing.
+func TestCheckAllReturnsZeroEpochsCheckedForUnfetchedEpoch(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := OpenCache(cachePath, nil)
+	require.NoError(t, err)
+	defer cache.Close() //nolint:errcheck
+
+	// Only epoch 100 is fetched; 999 never appears in the cache.
+	seedFreshStatus(t, cache, "preview", 100, StatusPass)
+
+	result, err := Check(context.Background(), CheckConfig{
+		Network: "preview",
+		DingoDB: DingoDBConfig{
+			Plugin:  "sqlite",
+			DataDir: newTestDingoDataDir(t),
+		},
+		CachePath:    cachePath,
+		All:          true,
+		FromEpoch:    999,
+		ThroughEpoch: 999,
+	}, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	require.Equal(t, 0, result.EpochsChecked, "epoch 999 was never fetched")
+}
+
+// newTestDingoDB creates an empty, WAL-mode, schema-migrated Dingo
+// metadata.sqlite (matching newTestDingoDataDir) but returns a writable SQL
+// handle to it too, so a test can seed reward_pool_input/reward_pool_output/
+// epoch_summary rows directly before Check opens its own read-only
+// connection against the same file.
+func newTestDingoDB(t *testing.T) (dataDir string, gdb *testDB) {
+	t.Helper()
+	dir := t.TempDir()
+	return dir, openTestSQLDB(t, dir, true)
+}
+
+// TestCheckAlignsRewardScheduleEpochsEndToEnd is an end-to-end boundary test
+// for the check.go/dingo_db.go epoch-alignment fix, built from Dingo's real
+// snapshot/reward lifecycle layout rather than two same-epoch structs with
+// equal fields (see koiosStakeEpoch/koiosParamEpoch's doc comments and
+// TestGetPoolEpochDataMapAlignsRewardScheduleEpochs in dingo_db_test.go for
+// the field-by-field derivation). For Koios reporting epoch K=10 it seeds:
 //
 //   - epoch_summary at epoch 9 (K-1): the mark stake distribution Praos used
 //     as epoch 10's active-stake basis.
@@ -49,7 +381,7 @@ import (
 //
 // The cached Koios reference row for epoch 10 is built to match this real
 // data exactly, so a fully correct field-level epoch mapping is the only way
-// CheckEpoch reports PASS.
+// Check reports PASS.
 func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	t.Parallel()
 
@@ -59,7 +391,7 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 
 	// Decoy at the naive "same epoch as Koios" (10): wrong in every field.
 	badBlocks := uint64(999)
@@ -120,7 +452,7 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -156,9 +488,15 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 	))
 	seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status)
+	require.Equal(t, 1, result.EpochsChecked)
+	require.Empty(t, result.FailEpochs)
+	require.Empty(t, result.ErrorEpochs)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -176,14 +514,14 @@ func TestCheckAlignsRewardScheduleEpochsEndToEnd(t *testing.T) {
 // same epoch. CompareEpochTotals must not silently skip comparison whenever
 // koiosTotals is nil -- doing so would let an epoch like this report a
 // clean PASS despite treasury/reserves/fees never actually being validated.
-// This confirms CheckEpoch surfaces it as ERROR instead.
+// This confirms Check surfaces it as ERROR instead.
 func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 	t.Parallel()
 
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 
 	// Stake epoch (9 = K-1): total_active_stake matches Koios exactly so this
 	// path alone contributes no mismatches.
@@ -212,9 +550,10 @@ func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 		Fees:     types.Uint64(300),
 	}).Error)
 
-	// Seed matching protocol parameters to isolate the missing /totals row.
-	// TestCheckEpochDetectsMissingKoiosEpochParamsOnUpgradedCache covers
-	// a cache missing /epoch_params.
+	// Protocol parameters are seeded on both sides so the ONE mismatch this
+	// test asserts on stays the missing /totals row. The equivalent
+	// upgraded-cache case for /epoch_params has its own test:
+	// TestCheckDetectsMissingKoiosEpochParamsOnUpgradedCache.
 	seedDingoBabbageProtocolParams(t, gdb, koiosEpoch)
 
 	sqlDB, err := gdb.DB()
@@ -222,12 +561,13 @@ func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
 	fetchedAt := time.Now().Add(-time.Hour).UTC()
-	// A nil totals row models an older cache that lacks /totals for this epoch.
+	// totals is deliberately nil here — simulating a cache that has never
+	// fetched /totals for this epoch (pre-upgrade cache, or --skip-fetch).
 	require.NoError(t, cache.CommitEpochData(
 		KoiosEpochInfo{
 			Network:      network,
@@ -241,9 +581,20 @@ func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 	))
 	seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "a missing Koios /totals reference row must surface as ERROR, not a silent PASS")
+	require.Equal(t, 1, result.EpochsChecked)
+	require.Empty(t, result.FailEpochs)
+	require.Equal(
+		t,
+		[]uint64{koiosEpoch},
+		result.ErrorEpochs,
+		"a missing Koios /totals reference row must surface as ERROR, not a silent PASS",
+	)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -255,25 +606,6 @@ func TestCheckDetectsMissingKoiosTotalsOnUpgradedCache(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, statuses, 1)
 	require.Equal(t, StatusError, statuses[0].Status)
-}
-
-func runCheckEpochFromPath(
-	t *testing.T,
-	cachePath string,
-	source RewardParitySource,
-	network string,
-	epoch uint64,
-	accountsEnabled bool,
-	graceHours int,
-) (*EpochCompareResult, error) {
-	t.Helper()
-	cache, err := OpenCache(cachePath, slog.New(slog.DiscardHandler))
-	require.NoError(t, err)
-	defer cache.Close() //nolint:errcheck
-	return CheckEpoch(
-		context.Background(), cache, source, network, epoch, graceHours,
-		accountsEnabled, slog.New(slog.DiscardHandler),
-	)
 }
 
 // TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure guards
@@ -292,7 +624,7 @@ func TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure(
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            9,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -314,7 +646,7 @@ func TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -351,10 +683,16 @@ func TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure(
 	_, err = cache.db.Exec("DROP TABLE koios_totals")
 	require.NoError(t, err)
 
+	dingoSource, err := OpenDingoDB(
+		DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+	)
+	require.NoError(t, err)
+	defer dingoSource.Close() //nolint:errcheck
+
 	_, err = CheckEpoch(
 		context.Background(),
 		cache,
-		dingoDir,
+		dingoSource,
 		network,
 		koiosEpoch,
 		0,
@@ -375,7 +713,7 @@ func TestCheckEpochPreservesPriorMismatchEvidenceOnLaterReadFailure(
 }
 
 // TestCheckAccountsCoverageIncompleteIsError proves that enabling
-// accountsEnabled without ever having run a successful account
+// CheckConfig.AccountsEnabled without ever having run a successful account
 // fetch (no koios_account_coverage row for the epoch) surfaces as ERROR
 // (CategoryAcctCoverageIncomplete), never a silent PASS — the coverage gate
 // compareEpochAccounts must consult before treating koios_account_rewards as
@@ -386,7 +724,7 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            9,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -397,7 +735,7 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -410,9 +748,15 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 		FetchedAt:    fetchedAt,
 	}, nil, &KoiosTotals{Network: network, Epoch: koiosEpoch, FetchedAt: fetchedAt}))
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:         network,
+		DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath:       cachePath,
+		AccountsEnabled: true,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status)
+	require.Equal(t, []uint64{koiosEpoch}, result.ErrorEpochs)
+	require.Empty(t, result.FailEpochs)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -430,7 +774,7 @@ func TestCheckAccountsCoverageIncompleteIsError(t *testing.T) {
 // query failure (e.g. a corrupted cache) the same as "no account fetch has
 // been attempted yet" (sql.ErrNoRows). Replacing the table with one missing
 // the "requested_count" column produces a real, non-ErrNoRows error from
-// GetAccountCoverage's own SELECT — unlike a dropped table (which CheckEpoch's own
+// GetAccountCoverage's own SELECT — unlike a dropped table (which Check's own
 // OpenCache call would silently recreate via "CREATE TABLE IF NOT EXISTS",
 // a no-op once a table of that name already exists — the same reason
 // TestAccountRewardsAdditiveColumnMigration builds its pre-migration table
@@ -450,7 +794,7 @@ func TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage(
 	const network = "preview"
 	const koiosEpoch = uint64(10)
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            9,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -461,7 +805,7 @@ func TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -488,9 +832,15 @@ func TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage(
 		complete INTEGER NOT NULL DEFAULT 0, fetched_at DATETIME NOT NULL)`)
 	require.NoError(t, err)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:         network,
+		DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath:       cachePath,
+		AccountsEnabled: true,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status)
+	require.Equal(t, []uint64{koiosEpoch}, result.ErrorEpochs)
+	require.Empty(t, result.FailEpochs)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -512,7 +862,7 @@ func TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage(
 // TestCheckAccountsEndToEndExactMatchAndMismatch is an end-to-end per-account
 // parity test: with account coverage marked complete, an exact-match account
 // produces no mismatch and a 1-lovelace-off account produces a value_mismatch —
-// proving the full path from accountsEnabled through checkEpoch's
+// proving the full path from CheckConfig.AccountsEnabled through checkEpoch's
 // coverage gate, StakeAddressFromCredential resolution, and
 // CompareAccountEpoch.
 func TestCheckAccountsEndToEndExactMatchAndMismatch(t *testing.T) {
@@ -522,7 +872,7 @@ func TestCheckAccountsEndToEndExactMatchAndMismatch(t *testing.T) {
 	const koiosEpoch = uint64(10)
 	const stakeEpoch = uint64(9) // K-1, per koiosStakeEpoch
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -561,7 +911,7 @@ func TestCheckAccountsEndToEndExactMatchAndMismatch(t *testing.T) {
 	require.NoError(t, err)
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -599,9 +949,15 @@ func TestCheckAccountsEndToEndExactMatchAndMismatch(t *testing.T) {
 		),
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:         network,
+		DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath:       cachePath,
+		AccountsEnabled: true,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusFail, result.Status)
+	require.Equal(t, []uint64{koiosEpoch}, result.FailEpochs)
+	require.Empty(t, result.ErrorEpochs)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -630,7 +986,8 @@ func TestCompareEpochAccountsSkipsWithheldAndAggregatesSharedAccounts(t *testing
 	const koiosEpoch = uint64(100)
 	const stakeEpoch = uint64(99)
 
-	dingo, gdb := openTestDatabaseSource(t)
+	dingo, gdb := openTestDingoDB(t)
+	defer dingo.Close() //nolint:errcheck
 
 	stakingKey := testPoolKeyHash(t, 0x41)
 	poolOne := testPoolKeyHash(t, 0x01)
@@ -659,7 +1016,7 @@ func TestCompareEpochAccountsSkipsWithheldAndAggregatesSharedAccounts(t *testing
 		require.NoError(t, gdb.Create(row).Error)
 	}
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -703,17 +1060,36 @@ func TestCompareEpochAccountsSkipsWithheldAndAggregatesSharedAccounts(t *testing
 	}
 }
 
+func TestEffectiveCheckOutcome(t *testing.T) {
+	t.Parallel()
+
+	statuses := []CheckEpochStatus{
+		{Epoch: 1, Status: StatusPass},
+		{Epoch: 2, Status: StatusFail},
+		{Epoch: 3, Status: StatusError},
+		{Epoch: 4, Status: StatusFail},
+	}
+
+	all := EffectiveCheckOutcome(statuses, 0, 0)
+	require.Equal(t, []uint64{2, 4}, all.FailEpochs)
+	require.Equal(t, []uint64{3}, all.ErrorEpochs)
+
+	bounded := EffectiveCheckOutcome(statuses, 2, 3)
+	require.Equal(t, []uint64{2}, bounded.FailEpochs)
+	require.Equal(t, []uint64{3}, bounded.ErrorEpochs)
+}
+
 // seedPoolPresenceFixture builds the shared Koios-epoch-K fixture for the two
 // pool-presence tests below: one established pool that matches Koios exactly
 // at every field, plus a second pool seeded only where the caller asks for it.
-// It returns the Dingo source and cache path ready for CheckEpoch.
+// It returns the Dingo data dir and cache path ready for Check.
 func seedPoolPresenceFixture(
 	t *testing.T,
 	network string,
 	koiosEpoch uint64,
 	secondPoolStakeEpochRow bool,
 	secondPoolHash []byte,
-) (source *DatabaseSource, cachePath string) {
+) (dingoDir, cachePath string) {
 	t.Helper()
 	stakeEpoch := koiosEpoch - 1
 	paramEpoch := koiosEpoch + 1
@@ -722,7 +1098,7 @@ func seedPoolPresenceFixture(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	source, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 
 	// Established pool: complete rows at both epochs.
 	require.NoError(t, gdb.Create(&models.EpochSummary{
@@ -788,7 +1164,7 @@ func seedPoolPresenceFixture(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath = filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -824,7 +1200,7 @@ func seedPoolPresenceFixture(
 		},
 	))
 	seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)
-	return source, cachePath
+	return dingoDir, cachePath
 }
 
 // TestCheckIgnoresParamEpochOnlyPoolForPresence covers a pool that registered
@@ -848,11 +1224,15 @@ func TestCheckIgnoresParamEpochOnlyPoolForPresence(t *testing.T) {
 		t, network, koiosEpoch, false, newPoolHash,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status)
+	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -881,10 +1261,14 @@ func TestCheckFlagsStakeEpochPoolMissingFromKoios(t *testing.T) {
 		t, network, koiosEpoch, true, newPoolHash,
 	)
 
-	_, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	_, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -921,7 +1305,7 @@ func TestCheckUnpublishedKoiosPoolHistoryIsReferenceLag(t *testing.T) {
 		t, network, koiosEpoch, true, secondPool,
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	fetchedAt := time.Now().Add(-time.Hour).UTC()
 	require.NoError(t, cache.CommitEpochData(
@@ -944,11 +1328,16 @@ func TestCheckUnpublishedKoiosPoolHistoryIsReferenceLag(t *testing.T) {
 	))
 	require.NoError(t, cache.Close())
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 24)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:    network,
+		DingoDB:    DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath:  cachePath,
+		GraceHours: 24,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "%+v", result.Mismatches)
+	require.Empty(t, result.FailEpochs)
 
-	cache, err = openTestCache(cachePath, nil)
+	cache, err = OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -989,11 +1378,20 @@ func TestCheckDepartedPoolDoesNotErrorEpoch(t *testing.T) {
 		t, network, koiosEpoch, false,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status, "a departed pool must not put epoch %d into ERROR", koiosEpoch)
+	require.Empty(
+		t,
+		result.ErrorEpochs,
+		"a departed pool must not put epoch %d into ERROR", koiosEpoch,
+	)
+	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1017,7 +1415,7 @@ func seedDepartureFixture(
 	network string,
 	koiosEpoch uint64,
 	paramEpochPoolInSet bool,
-) (source *DatabaseSource, cachePath string, poolBech32 string) {
+) (dingoDir, cachePath string, poolBech32 string) {
 	t.Helper()
 	return seedDepartureFixtureWithCount(
 		t, network, koiosEpoch, paramEpochPoolInSet, 0,
@@ -1034,7 +1432,7 @@ func seedDepartureFixtureWithCount(
 	koiosEpoch uint64,
 	paramEpochPoolInSet bool,
 	declaredPools uint64,
-) (source *DatabaseSource, cachePath string, poolBech32 string) {
+) (dingoDir, cachePath string, poolBech32 string) {
 	t.Helper()
 	stakeEpoch := koiosEpoch - 1
 	paramEpoch := koiosEpoch + 1
@@ -1043,7 +1441,7 @@ func seedDepartureFixtureWithCount(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	source, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
@@ -1111,7 +1509,7 @@ func seedDepartureFixtureWithCount(
 	require.NoError(t, sqlDB.Close())
 
 	cachePath = filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	fetchedAt := time.Now().Add(-time.Hour).UTC()
 	require.NoError(t, cache.CommitEpochData(
@@ -1145,7 +1543,7 @@ func seedDepartureFixtureWithCount(
 	))
 	seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)
 	require.NoError(t, cache.Close())
-	return source, cachePath, poolBech32
+	return dingoDir, cachePath, poolBech32
 }
 
 // TestCheckDegradedActivePoolStillErrors covers the degraded-active-pool
@@ -1168,13 +1566,21 @@ func TestCheckDegradedActivePoolStillErrors(t *testing.T) {
 
 	dingoDir, cachePath, _ := seedDepartureFixture(t, network, koiosEpoch, true)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "a pool still in the K+1 pool set with no reward-input row is "+
-		"missing input, not a departure",
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"a pool still in the K+1 pool set with no reward-input row is "+
+			"missing input, not a departure",
 	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1201,9 +1607,18 @@ func TestCheckMissingRewardBundleStillErrors(t *testing.T) {
 	// reward_pool_input row while all of them remain in the pool set.
 	dingoDir, cachePath, _ := seedDepartureFixture(t, network, koiosEpoch, true)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "a skipped reward-input bundle must not read as every pool departing")
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"a skipped reward-input bundle must not read as every pool departing",
+	)
 }
 
 // TestCheckIncompleteParamEpochPoolSetStillErrors is the completeness case: a
@@ -1228,11 +1643,20 @@ func TestCheckIncompleteParamEpochPoolSetStillErrors(t *testing.T) {
 		t, network, koiosEpoch, false, 2,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "an incomplete K+1 pool set must not let absence read as departure")
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"an incomplete K+1 pool set must not let absence read as departure",
+	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1265,11 +1689,20 @@ func TestCheckDepartedPoolSurvivesSnapshotRetentionPrune(t *testing.T) {
 	)
 	pruneParamEpochSnapshots(t, dingoDir, koiosEpoch+1)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status, "pruned snapshots must not turn a departure into an ERROR")
+	require.Empty(
+		t,
+		result.ErrorEpochs,
+		"pruned snapshots must not turn a departure into an ERROR",
+	)
+	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1295,11 +1728,15 @@ func TestCheckIncompleteRewardInputSetStillErrorsAfterPrune(t *testing.T) {
 	)
 	pruneParamEpochSnapshots(t, dingoDir, koiosEpoch+1)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status)
+	require.Contains(t, result.ErrorEpochs, koiosEpoch)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1308,44 +1745,42 @@ func TestCheckIncompleteRewardInputSetStillErrorsAfterPrune(t *testing.T) {
 	require.Equal(t, CategoryDBMissing, mismatches[0].Category)
 }
 
-func rawDatabaseSourceSQL(t *testing.T, source *DatabaseSource) *sql.DB {
-	t.Helper()
-	db, err := sourceSQLDB(t, source.db).DB()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	return db
-}
-
 // pruneParamEpochSnapshots reproduces what snapshot retention leaves behind at
 // paramEpoch: the mark pool_stake_snapshot rows are gone, and the durable
 // reward_pool_input row for the pool that stayed in the set remains. The
 // subject pool of the departure fixture deliberately gets no row.
 func pruneParamEpochSnapshots(
 	t *testing.T,
-	source *DatabaseSource,
+	dingoDir string,
 	paramEpoch uint64,
 ) {
 	t.Helper()
-	db := rawDatabaseSourceSQL(t, source)
-	_, err := db.Exec(
+	path := filepath.Join(dingoDir, "metadata.sqlite")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(OFF)")
+	require.NoError(t, err)
+	defer db.Close() //nolint:errcheck
+	_, err = db.Exec(
 		`DELETE FROM pool_stake_snapshot WHERE epoch = ?`,
 		paramEpoch,
 	)
 	require.NoError(t, err)
 	_, err = db.Exec(`
 INSERT INTO reward_pool_input (
-    pool_key_hash, epoch, blocks_produced, total_blocks_in_epoch,
-    pledge, delegated_stake, cost, delegator_count, captured_slot,
-    boundary_slot
-) VALUES (?, ?, ?, ?, '0', '0', '0', 0, 0, 0)`,
+    pool_key_hash, epoch, blocks_produced, total_blocks_in_epoch
+) VALUES (?, ?, ?, ?)`,
 		testPoolKeyHash(t, 0x0a),
 		paramEpoch,
 		3,
 		100,
 	)
 	require.NoError(t, err)
-	// Assert the fixture row is present with its block count; otherwise the
-	// departure tests could pass without the parameter-epoch input.
+	// The omitted columns are either nullable (margin, reward_account),
+	// auto-generated (id), or NOT NULL with a default (pledge,
+	// delegated_stake, owner_stake, cost, delegator_count,
+	// reward_account_credential_tag, captured_slot, boundary_slot), so the
+	// partial insert above is a complete row. Asserted rather than assumed — a
+	// fixture that silently wrote nothing would make the departure tests pass
+	// for the wrong reason.
 	var rows, params int
 	require.NoError(t, db.QueryRow(
 		`SELECT COUNT(*), COUNT(blocks_produced) FROM reward_pool_input
@@ -1370,19 +1805,25 @@ INSERT INTO reward_pool_input (
 // tracking.
 func seedRewardSnapshotForZeroStakeProof(
 	t *testing.T,
-	source *DatabaseSource,
+	dingoDir string,
 	paramEpoch uint64,
 	totalPoolCount uint64,
 	excludedKnown bool,
 	excludedActiveStake uint64,
 ) {
 	t.Helper()
-	db := rawDatabaseSourceSQL(t, source)
+	path := filepath.Join(dingoDir, "metadata.sqlite")
+	db, err := sql.Open(
+		"sqlite",
+		"file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(OFF)",
+	)
+	require.NoError(t, err)
+	defer db.Close() //nolint:errcheck
 	var excluded any
 	if excludedKnown {
 		excluded = strconv.FormatUint(excludedActiveStake, 10)
 	}
-	_, err := db.Exec(`
+	_, err = db.Exec(`
 INSERT INTO reward_snapshot (
     epoch, snapshot_type, total_active_stake, total_pool_count,
     total_delegators, captured_slot, boundary_slot, protocol_version,
@@ -1428,9 +1869,18 @@ func TestCheckZeroStakePoolNotDBMissingWhenSnapshotPruned(t *testing.T) {
 		t, dingoDir, koiosEpoch+1, 1, true, 0,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status, "a zero-stake pool proven complete via reward_snapshot must not ERROR")
+	require.Empty(
+		t,
+		result.ErrorEpochs,
+		"a zero-stake pool proven complete via reward_snapshot must not ERROR",
+	)
+	require.Empty(t, result.FailEpochs)
 
 	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
@@ -1469,9 +1919,18 @@ func TestCheckZeroStakeProofDoesNotMaskDegradedPoolExclusion(t *testing.T) {
 		t, dingoDir, koiosEpoch+1, 1, true, 900_000,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "a nonzero ExcludedActiveStake must keep the strict classification")
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"a nonzero ExcludedActiveStake must keep the strict classification",
+	)
 
 	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
@@ -1501,9 +1960,18 @@ func TestCheckZeroStakeProofDoesNotMaskUnknownExclusion(t *testing.T) {
 		t, dingoDir, koiosEpoch+1, 1, false, 0,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "an unknown ExcludedActiveStake must keep the strict classification")
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"an unknown ExcludedActiveStake must keep the strict classification",
+	)
 
 	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
@@ -1533,9 +2001,18 @@ func TestCheckZeroStakeProofRequiresMatchingSnapshotCount(t *testing.T) {
 		t, dingoDir, koiosEpoch+1, 2, true, 0,
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "a reward_snapshot count above the row count must not prove completeness")
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"a reward_snapshot count above the row count must not prove completeness",
+	)
 
 	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
@@ -1566,7 +2043,7 @@ func TestCheckAccountRewardsPendingWiring(t *testing.T) {
 
 	run := func(t *testing.T, tipSlot uint64) []CheckMismatch {
 		t.Helper()
-		dingoDir, gdb := openTestDatabaseSource(t)
+		dingoDir, gdb := newTestDingoDB(t)
 		poolHash := testPoolKeyHash(t, 0x03)
 		stakingKey := testPoolKeyHash(t, 0x42)
 
@@ -1601,7 +2078,6 @@ func TestCheckAccountRewardsPendingWiring(t *testing.T) {
 			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
 			[]byte{0x01}, tipSlot, 1,
 		).Error)
-		setSourceTip(t, dingoDir.db, []byte{0x01}, tipSlot)
 
 		sqlDB, err := gdb.DB()
 		require.NoError(t, err)
@@ -1612,7 +2088,7 @@ func TestCheckAccountRewardsPendingWiring(t *testing.T) {
 		require.NoError(t, err)
 
 		cachePath := filepath.Join(t.TempDir(), "cache.db")
-		cache, err := openTestCache(cachePath, nil)
+		cache, err := OpenCache(cachePath, nil)
 		require.NoError(t, err)
 		defer cache.Close() //nolint:errcheck
 
@@ -1642,7 +2118,15 @@ func TestCheckAccountRewardsPendingWiring(t *testing.T) {
 			fetchedAt,
 		))
 
-		_, err = runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+		_, err = Check(context.Background(), CheckConfig{
+			Network:         network,
+			DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+			CachePath:       cachePath,
+			AccountsEnabled: true,
+			// No grace window, so the wall-clock path cannot be what
+			// downgrades the mismatch.
+			GraceHours: 0,
+		}, slog.New(slog.DiscardHandler))
 		require.NoError(t, err)
 
 		all, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -1698,7 +2182,7 @@ func TestCheckUncreditedDingoRowStillFailsAgainstKoios(t *testing.T) {
 	const koiosEpoch = uint64(10)
 	const stakeEpoch = koiosEpoch - 1
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -1724,7 +2208,7 @@ func TestCheckUncreditedDingoRowStillFailsAgainstKoios(t *testing.T) {
 	require.NoError(t, err)
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1756,9 +2240,15 @@ func TestCheckUncreditedDingoRowStillFailsAgainstKoios(t *testing.T) {
 		fetchedAt,
 	))
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:         network,
+		DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath:       cachePath,
+		AccountsEnabled: true,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusFail, result.Status, "a Koios row Dingo cannot account for must still fail the epoch")
+	require.Equal(t, []uint64{koiosEpoch}, result.FailEpochs,
+		"a Koios row Dingo cannot account for must still fail the epoch")
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -1800,7 +2290,7 @@ func TestCheckAccountDecodeErrorReachesOutput(t *testing.T) {
 		{"uncredited row", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dingoDir, gdb := openTestDatabaseSource(t)
+			dingoDir, gdb := newTestDingoDB(t)
 			require.NoError(t, gdb.Create(&models.EpochSummary{
 				Epoch:            stakeEpoch,
 				TotalActiveStake: types.Uint64(5_000_000),
@@ -1821,7 +2311,7 @@ func TestCheckAccountDecodeErrorReachesOutput(t *testing.T) {
 			require.NoError(t, sqlDB.Close())
 
 			cachePath := filepath.Join(t.TempDir(), "cache.db")
-			cache, err := openTestCache(cachePath, nil)
+			cache, err := OpenCache(cachePath, nil)
 			require.NoError(t, err)
 			defer cache.Close() //nolint:errcheck
 
@@ -1841,9 +2331,18 @@ func TestCheckAccountDecodeErrorReachesOutput(t *testing.T) {
 				network, koiosEpoch, nil, 0, true, fetchedAt,
 			))
 
-			result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+			result, err := Check(context.Background(), CheckConfig{
+				Network: network,
+				DingoDB: DingoDBConfig{
+					Plugin:  "sqlite",
+					DataDir: dingoDir,
+				},
+				CachePath:       cachePath,
+				AccountsEnabled: true,
+			}, slog.New(slog.DiscardHandler))
 			require.NoError(t, err)
-			require.Equal(t, StatusError, result.Status, "an undecodable credential is a database error, not a pass")
+			require.Equal(t, []uint64{koiosEpoch}, result.ErrorEpochs,
+				"an undecodable credential is a database error, not a pass")
 
 			mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 			require.NoError(t, err)
@@ -1871,7 +2370,7 @@ func TestCheckAccountPoolDecodeErrorIsNotAnAddressError(t *testing.T) {
 	const koiosEpoch = uint64(10)
 	const stakeEpoch = koiosEpoch - 1
 
-	dingoDir, gdb := openTestDatabaseSource(t)
+	dingoDir, gdb := newTestDingoDB(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -1896,7 +2395,7 @@ func TestCheckAccountPoolDecodeErrorIsNotAnAddressError(t *testing.T) {
 	require.NoError(t, sqlDB.Close())
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -1916,9 +2415,18 @@ func TestCheckAccountPoolDecodeErrorIsNotAnAddressError(t *testing.T) {
 		network, koiosEpoch, nil, 0, true, fetchedAt,
 	))
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, true, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network: network,
+		DingoDB: DingoDBConfig{
+			Plugin:  "sqlite",
+			DataDir: dingoDir,
+		},
+		CachePath:       cachePath,
+		AccountsEnabled: true,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "an undecodable pool hash is a database error, not a pass")
+	require.Equal(t, []uint64{koiosEpoch}, result.ErrorEpochs,
+		"an undecodable pool hash is a database error, not a pass")
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -1950,13 +2458,16 @@ const departureBoundarySlot = uint64(1_000)
 // departureBoundarySlot for the history to be visible at the boundary.
 func seedPoolCertificateHistory(
 	t *testing.T,
-	source *DatabaseSource,
+	dingoDir string,
 	poolHash []byte,
 	regSlots []uint64,
 	retirements map[uint64]uint64, // added_slot -> effective epoch
 ) {
 	t.Helper()
-	db := rawDatabaseSourceSQL(t, source)
+	path := filepath.Join(dingoDir, "metadata.sqlite")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(OFF)")
+	require.NoError(t, err)
+	defer db.Close() //nolint:errcheck
 
 	res, err := db.Exec(`INSERT INTO pool (pool_key_hash) VALUES (?)`, poolHash)
 	require.NoError(t, err)
@@ -2015,11 +2526,20 @@ func TestCheckRetiredPoolIsDepartedWithoutAnyPoolSetEvidence(t *testing.T) {
 		map[uint64]uint64{200: koiosEpoch},
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status, "an uncancelled retirement must classify the pool as departed")
+	require.Empty(
+		t,
+		result.ErrorEpochs,
+		"an uncancelled retirement must classify the pool as departed",
+	)
+	require.Empty(t, result.FailEpochs)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2054,11 +2574,19 @@ func TestCheckRetiredPoolStaysDepartedInLaterEpochs(t *testing.T) {
 		map[uint64]uint64{200: koiosEpoch - 3},
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusPass, result.Status, "a pool that left several epochs ago is still departed")
+	require.Empty(
+		t,
+		result.ErrorEpochs,
+		"a pool that left several epochs ago is still departed",
+	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2094,11 +2622,20 @@ func TestCheckReregisteredPoolStillErrors(t *testing.T) {
 		map[uint64]uint64{200: koiosEpoch},
 	)
 
-	result, err := runCheckEpochFromPath(t, cachePath, dingoDir, network, koiosEpoch, false, 0)
+	result, err := Check(context.Background(), CheckConfig{
+		Network:   network,
+		DingoDB:   DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
+		CachePath: cachePath,
+	}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	require.Equal(t, StatusError, result.Status, "a re-registration cancels the retirement, so the pool is back")
+	require.Contains(
+		t,
+		result.ErrorEpochs,
+		koiosEpoch,
+		"a re-registration cancels the retirement, so the pool is back",
+	)
 
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
@@ -2151,7 +2688,7 @@ func TestCheckEpochSkipsEpochBeforeEarliestAvailableEpoch(t *testing.T) {
 	}
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(cachePath, nil)
+	cache, err := OpenCache(cachePath, nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -2241,7 +2778,7 @@ func TestCheckEpochResultNamesOnlyThePhasesItRan(t *testing.T) {
 	require.NoError(t, err)
 	seedDingoBabbageProtocolParams(t, sqlDB, koiosEpoch)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	seedKoiosBabbageProtocolParams(t, cache, network, koiosEpoch)

@@ -101,10 +101,11 @@ type ObserverConfig struct {
 	// exist.
 	Strict bool
 	// AccountsEnabled runs the per-account exact-parity fetch+check
-	// phase (FetchAccountRewardsForEpoch / CompareAccountEpoch) alongside
-	// the existing epoch-aggregate/pool phases, for every epoch this
-	// observer processes. The node's default Koios parity configuration
-	// enables this phase.
+	// phase (fetchAccountRewardsForEpoch / CompareAccountEpoch) alongside
+	// the epoch-aggregate and pool phases for every epoch this observer
+	// processes. Dingo's default configuration enables account parity.
+	// Set this false to keep the observer pool-level-only,
+	// e.g. to bound Koios request volume on a resource-constrained deployment.
 	AccountsEnabled bool
 	// GraceHours is forwarded to CheckEpoch/CompareEpochAggregates: the
 	// window after an epoch closes during which a missing Dingo-side row is
@@ -393,8 +394,8 @@ func (o *Observer) seedBacklog(ctx context.Context) error {
 	}
 
 	// latest is Dingo's own current (most recently started) epoch; only
-	// epochs strictly before it are safely closed — the same
-	// "tipEpoch - 1" bound the live fetch uses.
+	// epochs strictly before it are safely closed — mirrors Fetch's own
+	// "tipEpoch - 1" bound.
 	throughEpoch := latest - 1
 
 	// seedFrom additionally bounds every backlog-seed query below at
@@ -999,7 +1000,7 @@ func (o *Observer) reportNotChecked(
 // fetchIfNeeded/CheckEpoch, not a genuine Koios/tool failure that merely
 // happens to surface as a context error. Mirrors check.go's own
 // shutdown-vs-failure distinction (its ctx.Err() check before consuming
-// errCh). Only ctx.Err() != nil is treated as "shutdown in
+// errCh in Check). Only ctx.Err() != nil is treated as "shutdown in
 // progress" — a context.DeadlineExceeded bubbling up from some inner,
 // still-live context (e.g. a per-request Koios timeout) would not also
 // mark the outer ctx done, so it is correctly still treated as a real
@@ -1540,11 +1541,8 @@ func (o *Observer) poolHistoryRefetchDue(epoch uint64) (bool, error) {
 // epoch only if it is not already cached.
 //
 // The pool universe (poolIDs/firstActiveEpochs) is resolved at most once
-// across this call's whole retry loop and reused via FetchEpochWithPools:
-// using an uncached fetch call here would re-run both full
-// /pool_list and /pool_updates scans on every one of cfg.FetchRetryAttempts
-// attempts, needlessly burning rate-limit/quota budget on a Koios backend
-// blip that has nothing to do with the pool universe at all. The resolution
+// across this call's retry loop to keep a pool-history failure from
+// causing another full /pool_list and /pool_updates scan. The resolution
 // itself still participates in the same retry/backoff loop as the per-epoch
 // fetch (rather than being resolved once, unconditionally, before the loop),
 // so a transient failure fetching the pool universe is retried exactly like
@@ -1713,7 +1711,6 @@ func (o *Observer) fetchAccountsIfNeeded(
 			o.cfg.GraceHours,
 			o.cfg.AccountChunkSize,
 			o.cfg.AccountChunkMaxBytes,
-			false,
 			o.cfg.Logger,
 		)
 		if err == nil {

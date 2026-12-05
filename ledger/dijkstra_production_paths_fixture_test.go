@@ -463,7 +463,7 @@ func (f *pathFixture) mempoolAdd(index int) error {
 
 func (f *pathFixture) mempoolAddRaw(txCbor []byte) error {
 	f.t.Helper()
-	pool, err := mempool.NewMempool(mempool.MempoolConfig{
+	pool, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Validator:       f.ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),

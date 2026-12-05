@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	badgerblob "github.com/blinklabs-io/dingo/database/plugin/blob/badger"
+	immplugin "github.com/blinklabs-io/dingo/database/plugin/immutable"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -64,16 +65,165 @@ func newImmutableDB(
 	batch int,
 ) (*database.Database, string) {
 	t.Helper()
+	return newImmutableDBWithPromotionStore(t, batch, nil)
+}
+
+func newImmutableDBWithPromotionStore(
+	t *testing.T,
+	batch int,
+	wrap func(immplugin.ImmutableDB) immplugin.ImmutableDB,
+) (*database.Database, string) {
+	t.Helper()
 	dir := t.TempDir()
-	db, err := dbtest.NewDatabase(t, &database.Config{
-		DataDir: dir,
-		Immutable: database.ImmutableConfig{
-			Enabled: true, ChunkSlots: 4320, CanContainEBB: true,
-			PromoteBatch: batch,
+	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
+		Config: &database.Config{
+			DataDir: dir,
+			Immutable: database.ImmutableConfig{
+				Enabled: true, ChunkSlots: 4320, CanContainEBB: true,
+				PromoteBatch: batch,
+			},
 		},
+		WrapImmutable: wrap,
 	})
 	require.NoError(t, err)
 	return db, dir
+}
+
+type promotionProvider struct {
+	immplugin.ImmutableDB
+	faults *promotionFaults
+}
+
+func (p promotionProvider) Open(
+	geom immutable.Geometry,
+) (immplugin.Store, error) {
+	store, err := p.ImmutableDB.Open(geom)
+	if err != nil {
+		return nil, err
+	}
+	return promotionStore{Store: store, faults: p.faults}, nil
+}
+
+type promotionStore struct {
+	immplugin.Store
+	faults *promotionFaults
+}
+
+func (s promotionStore) Append(
+	block immutable.WriteBlock,
+) (immutable.Location, error) {
+	if err := s.faults.at("append"); err != nil {
+		return immutable.Location{}, err
+	}
+	return s.Store.Append(block)
+}
+
+func (s promotionStore) Sync() error {
+	if err := s.faults.at("sync"); err != nil {
+		return err
+	}
+	return s.Store.Sync()
+}
+
+type promotionFaults struct {
+	step      string
+	remaining int
+	interrupt func() error
+}
+
+func (f *promotionFaults) wrap(
+	provider immplugin.ImmutableDB,
+) immplugin.ImmutableDB {
+	return promotionProvider{ImmutableDB: provider, faults: f}
+}
+
+func (f *promotionFaults) at(step string) error {
+	if f.step != step || f.remaining <= 0 {
+		return nil
+	}
+	f.remaining--
+	if f.remaining != 0 {
+		return nil
+	}
+	return f.interrupt()
+}
+
+// promotionBlobStore wraps the real blob provider under the marker resolver.
+// It unwraps transaction handles before passing them to Badger, which checks
+// the handle's concrete type.
+type promotionBlobStore struct {
+	blob.BlobStore
+	faults *promotionFaults
+}
+
+func (s promotionBlobStore) NewTransaction(write bool) types.Txn {
+	txn := s.BlobStore.NewTransaction(write)
+	if !write || s.faults.remaining <= 0 {
+		return txn
+	}
+	return promotionBlobTxn{Txn: txn, faults: s.faults}
+}
+
+func unwrapPromotionTxn(txn types.Txn) types.Txn {
+	if marked, ok := txn.(promotionBlobTxn); ok {
+		return marked.Txn
+	}
+	return txn
+}
+
+func (s promotionBlobStore) Get(txn types.Txn, key []byte) ([]byte, error) {
+	return s.BlobStore.Get(unwrapPromotionTxn(txn), key)
+}
+
+func (s promotionBlobStore) Set(txn types.Txn, key, value []byte) error {
+	return s.BlobStore.Set(unwrapPromotionTxn(txn), key, value)
+}
+
+func (s promotionBlobStore) GetBlock(
+	txn types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	return s.BlobStore.GetBlock(unwrapPromotionTxn(txn), slot, hash)
+}
+
+func (s promotionBlobStore) RemainingTxnEntries(
+	txn types.Txn,
+	entryBytes int,
+) (int, bool) {
+	return s.BlobStore.(blob.TxnBudget).RemainingTxnEntries(
+		unwrapPromotionTxn(txn),
+		entryBytes,
+	)
+}
+
+type promotionBlobTxn struct {
+	types.Txn
+	faults *promotionFaults
+}
+
+func (t promotionBlobTxn) Commit() error {
+	if err := t.faults.at("commit"); err != nil {
+		return errors.Join(err, t.Txn.Rollback())
+	}
+	if err := t.Txn.Commit(); err != nil {
+		return err
+	}
+	// Model a committed transaction whose caller did not see success. The
+	// promotion has not published its in-memory view in this window.
+	return t.faults.at("state")
+}
+
+func (f *promotionFaults) wrapBlobCommit(db *database.Database) {
+	if f.step != "commit" && f.step != "state" {
+		return
+	}
+	database.WrapImmutablePromotionBlobForTest(
+		db,
+		func(store blob.BlobStore) blob.BlobStore {
+			return promotionBlobStore{BlobStore: store, faults: f}
+		},
+	)
 }
 
 func seedBlocks(t *testing.T, db *database.Database, blocks []models.Block) {
@@ -382,19 +532,13 @@ func TestPromotionResumesAfterInterruptionAtEveryStep(t *testing.T) {
 	} {
 		t.Run(tc.step, func(t *testing.T) {
 			t.Parallel()
-			db, dir := newImmutableDB(t, 10)
+			faults := &promotionFaults{
+				step: tc.step, remaining: tc.occurrence,
+				interrupt: func() error { return errInterrupted },
+			}
+			db, dir := newImmutableDBWithPromotionStore(t, 10, faults.wrap)
 			seedBlocks(t, db, blocks)
-			calls := 0
-			database.SetImmutablePromoteFault(db, func(step string) error {
-				if step != tc.step {
-					return nil
-				}
-				calls++
-				if calls == tc.occurrence {
-					return errInterrupted
-				}
-				return nil
-			})
+			faults.wrapBlobCommit(db)
 			_, err := db.PromoteThrough(context.Background(), total)
 			require.ErrorIs(t, err, errInterrupted)
 			require.NoError(t, dbtest.CloseDatabase(db))
@@ -586,21 +730,19 @@ func TestPromoteThroughRetriesInProcessAfterFailedStep(t *testing.T) {
 	for _, step := range []string{"append", "sync", "commit", "state"} {
 		t.Run(step, func(t *testing.T) {
 			t.Parallel()
-			db, _ := newImmutableDB(t, 10)
-			seedBlocks(t, db, blocks)
 			errInjected := errors.New("injected")
-			fired := false
-			database.SetImmutablePromoteFault(db, func(s string) error {
-				// Fail the second batch, after the first has committed.
-				if s == step && !fired && func() bool {
-					st, _ := db.ImmutableState()
-					return st.TipIndex >= 10 || step == "state"
-				}() {
-					fired = true
-					return errInjected
-				}
-				return nil
-			})
+			// Fail the second batch, after the first has committed.
+			occurrence := 2
+			if step == "append" {
+				occurrence = 15
+			}
+			faults := &promotionFaults{
+				step: step, remaining: occurrence,
+				interrupt: func() error { return errInjected },
+			}
+			db, _ := newImmutableDBWithPromotionStore(t, 10, faults.wrap)
+			seedBlocks(t, db, blocks)
+			faults.wrapBlobCommit(db)
 			_, err := db.PromoteThrough(context.Background(), 30)
 			require.ErrorIs(t, err, errInjected)
 			res, err := db.PromoteThrough(context.Background(), 30)
@@ -656,22 +798,19 @@ func TestRawBlobStoreWalksWrappersAboveTheMarkerStore(t *testing.T) {
 func TestPromotionRefusesBlockDeletedAfterItWasRead(t *testing.T) {
 	t.Parallel()
 	blocks := fixtureModels(t, 10)
-	db, _ := newImmutableDB(t, 0)
+	faults := &promotionFaults{step: "sync", remaining: 1}
+	db, _ := newImmutableDBWithPromotionStore(t, 0, faults.wrap)
 	seedBlocks(t, db, blocks)
 	victim := blocks[3]
-	fired := false
-	database.SetImmutablePromoteFault(db, func(step string) error {
-		if step != "sync" || fired {
-			return nil
-		}
-		fired = true
+	faults.interrupt = func() error {
 		raw := database.RawBlobStoreForTest(db.Blob())
 		txn := raw.NewTransaction(true)
+		defer txn.Rollback() //nolint:errcheck
 		if err := raw.Delete(txn, types.BlockBlobKey(victim.Slot, victim.Hash)); err != nil {
 			return err
 		}
 		return txn.Commit()
-	})
+	}
 	_, err := db.PromoteThrough(context.Background(), 10)
 	require.ErrorIs(t, err, database.ErrPromotionRaced)
 
@@ -697,18 +836,15 @@ func TestCloseReleasesTheChunkWriter(t *testing.T) {
 func TestPromotionRefusesBlockRewrittenAfterItWasRead(t *testing.T) {
 	t.Parallel()
 	blocks := fixtureModels(t, 10)
-	db, _ := newImmutableDB(t, 0)
+	faults := &promotionFaults{step: "sync", remaining: 1}
+	db, _ := newImmutableDBWithPromotionStore(t, 0, faults.wrap)
 	seedBlocks(t, db, blocks)
 	victim := blocks[3]
 	other := append(append([]byte(nil), victim.Cbor...), 0x00)
-	fired := false
-	database.SetImmutablePromoteFault(db, func(step string) error {
-		if step != "sync" || fired {
-			return nil
-		}
-		fired = true
+	faults.interrupt = func() error {
 		raw := database.RawBlobStoreForTest(db.Blob())
 		txn := raw.NewTransaction(true)
+		defer txn.Rollback() //nolint:errcheck
 		if err := raw.SetBlock(
 			txn, victim.Slot, victim.Hash, other, victim.ID, victim.Type,
 			victim.Number, victim.PrevHash,
@@ -716,7 +852,7 @@ func TestPromotionRefusesBlockRewrittenAfterItWasRead(t *testing.T) {
 			return err
 		}
 		return txn.Commit()
-	})
+	}
 	_, err := db.PromoteThrough(context.Background(), 10)
 	require.ErrorIs(t, err, database.ErrPromotionRaced)
 	raw := database.RawBlobStoreForTest(db.Blob())
@@ -890,24 +1026,23 @@ func TestBlockDeleteRefusesBlockPromotedBeforeTipMoves(t *testing.T) {
 	blocks := fixtureModels(t, 3)
 	db, _ := newImmutableDB(t, 0)
 	seedBlocks(t, db, blocks)
-	var deleteErr error
-	ran := false
-	database.SetImmutablePromoteFault(db, func(step string) error {
-		if step != "state" || ran {
-			return nil
-		}
-		ran = true
-		_, below := db.ImmutableFloorIndex()
-		require.False(t, below, "the in-memory tip has not moved yet")
-		txn := db.BlockBlobTxn()
-		defer txn.Rollback() //nolint:errcheck
-		deleteErr = database.BlockDeleteTxn(txn, blocks[2])
-		return nil
-	})
+	before, ok := db.ImmutableState()
+	require.True(t, ok)
 	_, err := db.PromoteThrough(context.Background(), 3)
 	require.NoError(t, err)
-	require.True(t, ran)
-	require.ErrorIs(t, deleteErr, database.ErrRollbackBelowImmutableTip)
+	require.True(t, types.IsImmutableMarker(rawBodyValue(t, db, blocks[2])))
+
+	// Hold the in-memory view at the previous batch while leaving the real
+	// committed markers and floor in Badger, as seen by a concurrent delete.
+	database.SetImmutableStateViewForTest(db, before)
+	_, hasFloor := db.ImmutableFloorIndex()
+	require.False(t, hasFloor)
+	txn := db.BlockBlobTxn()
+	defer txn.Rollback() //nolint:errcheck
+	require.ErrorIs(
+		t, database.BlockDeleteTxn(txn, blocks[2]),
+		database.ErrRollbackBelowImmutableTip,
+	)
 }
 
 // A database written before the ImmutableDB may hold blocks whose bodies a

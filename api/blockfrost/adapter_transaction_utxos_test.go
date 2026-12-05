@@ -126,8 +126,7 @@ func markUtxosTestSpent(
 // names none.
 func TestNodeAdapterTransactionUTXOsConsumedByTx(t *testing.T) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	tx := &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{
 			TxInputs: conway.NewConwayTransactionInputSet(
@@ -165,8 +164,7 @@ func TestNodeAdapterTransactionUTXOsCollateralReturnConsumedByTxIsNull(
 	t *testing.T,
 ) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	collateralReturn := utxosTestOutput(3_000_000)
 	tx := &conway.ConwayTransaction{
 		Body: conway.ConwayTransactionBody{
@@ -285,8 +283,7 @@ func TestTransactionInputInfoReferenceFalse(t *testing.T) {
 // outputs, as Preview transaction 5d438cce...a71b's index 3 is.
 func TestNodeAdapterTransactionUTXOsValidCollateralReturn(t *testing.T) {
 	t.Parallel()
-	adapter, raw, _ := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, _ := newSlotTimeDBBackedAdapter(t)
 	address, err := lcommon.NewAddress(
 		"addr_test1qq969yp0wz6qw9kcfh3ansqamsvm29x337dkjyf3nfefqrtwu22xqq55v3vnm4fu69p4qf0zu4s57c97qcgyc495wt4smkcg42",
 	)

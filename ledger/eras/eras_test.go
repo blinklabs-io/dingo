@@ -112,7 +112,8 @@ func TestIsCompatibleEra(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			result := eras.IsCompatibleEra(
+			result := eras.IsCompatibleEraIn(
+				eras.Eras,
 				tc.txEraId,
 				tc.ledgerEra,
 			)
@@ -120,7 +121,7 @@ func TestIsCompatibleEra(t *testing.T) {
 				t,
 				tc.compatible,
 				result,
-				"IsCompatibleEra(%d, %d)",
+				"IsCompatibleEraIn(%d, %d)",
 				tc.txEraId,
 				tc.ledgerEra,
 			)
@@ -141,7 +142,8 @@ func TestIsCompatibleEra_AllAdjacentPairs(t *testing.T) {
 				// Previous era TX in current era ledger
 				assert.True(
 					t,
-					eras.IsCompatibleEra(
+					eras.IsCompatibleEraIn(
+						eras.Eras,
 						prevEra.Id,
 						currEra.Id,
 					),
@@ -152,7 +154,8 @@ func TestIsCompatibleEra_AllAdjacentPairs(t *testing.T) {
 				// Current era TX in current era ledger
 				assert.True(
 					t,
-					eras.IsCompatibleEra(
+					eras.IsCompatibleEraIn(
+						eras.Eras,
 						currEra.Id,
 						currEra.Id,
 					),
@@ -164,7 +167,8 @@ func TestIsCompatibleEra_AllAdjacentPairs(t *testing.T) {
 				// (future era - not compatible)
 				assert.False(
 					t,
-					eras.IsCompatibleEra(
+					eras.IsCompatibleEraIn(
+						eras.Eras,
 						currEra.Id,
 						prevEra.Id,
 					),

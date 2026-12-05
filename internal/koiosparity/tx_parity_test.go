@@ -32,6 +32,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -344,7 +345,7 @@ func TestCheckEpochComparesTransactionSample(t *testing.T) {
 	base, err := NewDatabaseSource(db)
 	require.NoError(t, err)
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -392,7 +393,7 @@ func TestCheckEpochComparesTransactionSample(t *testing.T) {
 func TestCacheTxInfoRoundTripsReferenceInputs(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	require.NoError(t, cache.UpsertTxInfos(
@@ -691,7 +692,7 @@ func TestObserverFetchSkipsPerOutputSampleReads(t *testing.T) {
 func TestCacheTxInfoIgnoresRowsWithoutReferenceInputs(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	require.NoError(t, cache.UpsertTxInfos(
@@ -1061,8 +1062,7 @@ func (s *pendingHistoryStub) GetEpochTransactionHashes(
 // does while the IndexerDB trails the closed epoch: no result, no fatal stop,
 // and a retry on the ERROR schedule, from the fetch and from the check.
 func TestObserverDefersAnEpochWhoseHistoryIsPending(t *testing.T) {
-	// Not t.Parallel: swaps the package-level transactionHistoryWait seam.
-	setTransactionHistoryWait(t, time.Millisecond, 0)
+	t.Parallel()
 
 	srv := newFakeKoiosServer(t, map[uint64]*fakeEpochRef{
 		5: {activeStake: "1000000", treasury: "10", reserves: "20", fees: "30"},
@@ -1087,44 +1087,45 @@ func TestObserverDefersAnEpochWhoseHistoryIsPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
-	ctx := context.Background()
+	cacheHistoryTestReference(t, o, 5)
 
-	err = o.fetchTransactionsIfNeeded(ctx, 5)
-	require.ErrorIs(t, err, ErrTransactionHistoryPending,
-		"a swallowed error would let the check run without the sample")
-	_, err = checkEpochTransactions(
-		ctx, o.cache, source, "preview", 5, time.Now(),
-	)
-	require.ErrorIs(t, err, ErrTransactionHistoryPending,
-		"a recorded dingo_db_error would stop strict validation")
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		err := o.fetchTransactionsIfNeeded(ctx, 5)
+		require.ErrorIs(t, err, ErrTransactionHistoryPending,
+			"a swallowed error would let the check run without the sample")
+		_, err = checkEpochTransactions(
+			ctx, o.cache, source, "preview", 5, time.Now(),
+		)
+		require.ErrorIs(t, err, ErrTransactionHistoryPending,
+			"a recorded dingo_db_error would stop strict validation")
 
-	o.processEpoch(ctx, 5)
-	o.processAccountEpoch(ctx, 5)
-	require.Equal(t, int32(0), fatal.Load())
-	require.Equal(t, int32(0), results.Load())
-	o.mu.Lock()
-	_, retried := o.retry[5]
-	_, accountsRetried := o.retryAccounts[5]
-	o.mu.Unlock()
-	require.True(t, retried)
-	require.True(t, accountsRetried)
+		o.processEpoch(ctx, 5)
+		o.processAccountEpoch(ctx, 5)
+		require.Equal(t, int32(0), fatal.Load())
+		require.Equal(t, int32(0), results.Load())
+		o.mu.Lock()
+		_, retried := o.retry[5]
+		_, accountsRetried := o.retryAccounts[5]
+		o.mu.Unlock()
+		require.True(t, retried)
+		require.True(t, accountsRetried)
 
-	require.False(t, o.deferForHistory(5, false, errors.New("other")))
+		require.False(t, o.deferForHistory(5, false, errors.New("other")))
 
-	// The epoch is sampled once the history covers it.
-	source.ready.Store(true)
-	require.NoError(t, o.fetchTransactionsIfNeeded(ctx, 5))
+		// The epoch is sampled once the history covers it.
+		source.ready.Store(true)
+		require.NoError(t, o.fetchTransactionsIfNeeded(ctx, 5))
+	})
 }
 
-// setTransactionHistoryWait shortens the bounded wait for the IndexerDB to
-// reach a sampled epoch.
-func setTransactionHistoryWait(t *testing.T, poll, wait time.Duration) {
+// Cache the HTTP-backed reference before entering the fake clock bubble.
+// The observer still has to read the transaction history from its source.
+func cacheHistoryTestReference(t *testing.T, observer *Observer, epoch uint64) {
 	t.Helper()
-	prevPoll, prevWait := transactionHistoryPoll, transactionHistoryWait
-	transactionHistoryPoll, transactionHistoryWait = poll, wait
-	t.Cleanup(func() {
-		transactionHistoryPoll, transactionHistoryWait = prevPoll, prevWait
-	})
+	ctx := context.Background()
+	require.NoError(t, observer.fetchPoolsIfNeeded(ctx, epoch))
+	require.NoError(t, observer.fetchParamsIfNeeded(ctx, epoch))
 }
 
 // laggingHistoryStub reports the history pending for its first few reads, as
@@ -1156,8 +1157,7 @@ func (s *laggingHistoryStub) GetEpochTransactionHashes(
 // epoch into an ERROR retry: the fetch and the check wait for it and the
 // epoch is compared at once.
 func TestObserverWaitsForHistoryThatCatchesUp(t *testing.T) {
-	// Not t.Parallel: swaps the package-level transactionHistoryWait seam.
-	setTransactionHistoryWait(t, time.Millisecond, time.Minute)
+	t.Parallel()
 	srv := newFakeKoiosServer(t, map[uint64]*fakeEpochRef{
 		5: {activeStake: "1000000", treasury: "10", reserves: "20", fees: "30"},
 	})
@@ -1182,10 +1182,13 @@ func TestObserverWaitsForHistoryThatCatchesUp(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = o.Stop(context.Background()) })
+	cacheHistoryTestReference(t, o, 5)
 
-	o.processEpoch(context.Background(), 5)
-	require.Equal(t, int32(1), results.Load(),
-		"the epoch must be compared once the history catches up, not deferred")
-	require.LessOrEqual(t, source.pending.Load(), int32(0),
-		"the check must have waited out the lag")
+	synctest.Test(t, func(t *testing.T) {
+		o.processEpoch(context.Background(), 5)
+		require.Equal(t, int32(1), results.Load(),
+			"the epoch must be compared once the history catches up, not deferred")
+		require.LessOrEqual(t, source.pending.Load(), int32(0),
+			"the check must have waited out the lag")
+	})
 }

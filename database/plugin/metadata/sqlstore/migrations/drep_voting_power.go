@@ -59,17 +59,6 @@ func DRepVotingPowerRebuildSQL(dialect string) []string {
 	return []string{"DELETE FROM drep_voting_power", d.backfill()}
 }
 
-// DRepVotingPowerSumSQL returns the query that sums every row of
-// drep_voting_power from account and reward_live_stake: drep_type, drep,
-// power, missing.
-func DRepVotingPowerSumSQL(dialect string) string {
-	d := drepPowerDialects[dialect]
-	if d == nil {
-		return ""
-	}
-	return d.sum()
-}
-
 // drepPowerDialect renders the rebuild SQL for one backend.
 //
 // An account contributes to the (drep_type, drep) row it delegates to while it

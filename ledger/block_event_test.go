@@ -292,13 +292,7 @@ func TestRollbackWaitsForCommittedApplyPublication(t *testing.T) {
 
 	commitReached := make(chan struct{})
 	allowPublish := make(chan struct{})
-	var releaseOnce sync.Once
-	var commitOnce sync.Once
-	releasePublish := func() { releaseOnce.Do(func() { close(allowPublish) }) }
-	ls.beforeTransactionApplyPublish = func() {
-		commitOnce.Do(func() { close(commitReached) })
-		<-allowPublish
-	}
+	releasePublish := sync.OnceFunc(func() { close(allowPublish) })
 
 	delta := newTransactionEventTestDelta(t, 7, 0)
 	defer delta.Release()
@@ -320,6 +314,12 @@ func TestRollbackWaitsForCommittedApplyPublication(t *testing.T) {
 			fixture.currentTip.Point,
 			"",
 			func(txn ledgerdb.Txn) error {
+				// The transaction dispatches callbacks in registration order.
+				// Park the durable apply before the delta's publication runs.
+				txn.AfterCommit(func() {
+					close(commitReached)
+					<-allowPublish
+				})
 				return delta.apply(context.Background(), ls, txn)
 			},
 		)
@@ -679,22 +679,33 @@ func TestRejectedRollbackEmitsNoUndoEvents(t *testing.T) {
 	)
 }
 
-// TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock covers issue
-// review: reconciliationUndoBlocks used to build its list from the
-// ledgerTip snapshotted at the very top of reconcilePrimaryChainTipWithLedgerTip,
-// with no lock held between that snapshot and the later,
-// transactionEventMutex-guarded resolution. A concurrent
-// submitBlockApplyDBTxn commit landing in that window advances the ledger's
-// applied tip and writes a new block_nonce row that the stale snapshot's
-// upper bound would never see -- yet the primary chain extends together
-// with that same apply, so the rewind still removes the new block, with no
-// undo ever published for it. beforeReconciliationUndoSnapshot forces
-// exactly that interleaving deterministically.
+type observingReconciliationNonceDB struct {
+	ledgerdb.LedgerDB
+	afterRead func(endSlot uint64)
+}
+
+func (db observingReconciliationNonceDB) GetBlockNoncesInSlotRange(
+	startSlot, endSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.BlockNonce, error) {
+	nonces, err := db.LedgerDB.GetBlockNoncesInSlotRange(
+		startSlot, endSlot, txn,
+	)
+	if err == nil {
+		db.afterRead(endSlot)
+	}
+	return nonces, err
+}
+
+// TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock starts an apply
+// while reconciliation is searching for a common ancestor at the old tip.
+// The later undo snapshot must include the block committed in that window.
 func TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock(t *testing.T) {
 	t.Parallel()
 
 	fixture := newChainsyncRollbackFixture(t)
 	ls := fixture.ls
+	ctx := t.Context()
 
 	bus := newTestEventBus(t, nil)
 	t.Cleanup(bus.Stop)
@@ -714,11 +725,11 @@ func TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock(t *testing.T) {
 	forkHash := testHashBytes("reconcile-undo-race-fork")
 	require.NoError(
 		t,
-		ls.chain.Rollback(context.Background(), fixture.ancestorTip.Point),
+		ls.chain.Rollback(ctx, fixture.ancestorTip.Point),
 	)
 	require.NoError(
 		t,
-		ls.chain.AddRawBlocks(context.Background(), []chain.RawBlock{
+		ls.chain.AddRawBlocks(ctx, []chain.RawBlock{
 			{
 				Slot:        fixture.currentTip.Point.Slot + 5,
 				Hash:        forkHash,
@@ -730,12 +741,37 @@ func TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock(t *testing.T) {
 		}),
 	)
 
-	// Force a concurrent block-apply commit into the window between the
-	// reconciler's ledgerTip snapshot and its later undo-block
-	// resolution: extend the primary chain past forkHash and advance
-	// the ledger's own applied tip to it, exactly what
-	// submitBlockApplyDBTxn's commit would do had it genuinely raced
-	// this call.
+	// The nonce lookup uses the reconciler's initial tip as its upper bound.
+	// Pause after that read has completed, before the undo snapshot is taken.
+	ancestorRead := make(chan struct{})
+	allowUndo := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(allowUndo) })
+	pause := sync.OnceFunc(func() {
+		close(ancestorRead)
+		<-allowUndo
+	})
+	ls.ldb = observingReconciliationNonceDB{
+		LedgerDB: ls.ledgerDB(),
+		afterRead: func(endSlot uint64) {
+			if endSlot == fixture.currentTip.Point.Slot {
+				pause()
+			}
+		},
+	}
+	var wg sync.WaitGroup
+	joinBeforeFixtureClose(t, &wg, resume)
+	reconcileDone := make(chan error, 1)
+	wg.Go(func() {
+		reconcileDone <- ls.reconcilePrimaryChainTipWithLedgerTip(ctx)
+	})
+	select {
+	case <-ancestorRead:
+	case err := <-reconcileDone:
+		t.Fatalf("reconciliation returned before reading ancestor nonces: %v", err)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("reconciliation did not read ancestor nonces")
+	}
+
 	raceHash := testHashBytes("reconcile-undo-race-applied")
 	raceTip := ochainsync.Tip{
 		Point: ocommon.NewPoint(
@@ -745,49 +781,51 @@ func TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock(t *testing.T) {
 		BlockNumber: fixture.currentTip.BlockNumber + 2,
 	}
 	raceNonce := []byte("nonce-race-applied")
-	ls.beforeReconciliationUndoSnapshot = func() {
-		require.NoError(
-			t,
-			ls.chain.AddRawBlocks(context.Background(), []chain.RawBlock{
-				{
-					Slot:        raceTip.Point.Slot,
-					Hash:        raceTip.Point.Hash,
-					BlockNumber: raceTip.BlockNumber,
-					Type:        1,
-					PrevHash:    forkHash,
-					Cbor:        []byte{0x80},
-				},
-			}),
-		)
-		require.NoError(t, seedBlockNonce(t, ls.db,
-			raceTip.Point.Hash,
-			raceTip.Point.Slot,
-			raceNonce,
-			false,
-			nil,
-		))
-		ls.Lock()
-		ls.currentTip = raceTip
-		ls.currentTipBlockNonce = append([]byte(nil), raceNonce...)
-		ls.Unlock()
-	}
+	require.NoError(t, ls.chain.AddRawBlocks(ctx, []chain.RawBlock{{
+		Slot:        raceTip.Point.Slot,
+		Hash:        raceTip.Point.Hash,
+		BlockNumber: raceTip.BlockNumber,
+		Type:        1,
+		PrevHash:    forkHash,
+		Cbor:        []byte{0x80},
+	}}))
+	require.NoError(t, ls.submitBlockApplyDBTxn(
+		ctx, fixture.currentTip, raceTip.Point, "", func(txn ledgerdb.Txn) error {
+			ls.stageBlockNonces(txn, []models.BlockNonce{{
+				Hash: raceTip.Point.Hash, Slot: raceTip.Point.Slot, Nonce: raceNonce,
+			}}, 0)
+			if err := ls.ledgerDB().SetTip(raceTip, txn); err != nil {
+				return err
+			}
+			ls.stageUtxoSet(txn, &raceTip.Point)
+			return nil
+		},
+	))
+	ls.Lock()
+	ls.currentTip = raceTip
+	ls.currentTipBlockNonce = slices.Clone(raceNonce)
+	ls.publishCommittedSnapshotsLocked()
+	ls.Unlock()
+	durableTip, err := ls.db.GetTip(nil)
+	require.NoError(t, err)
+	require.Equal(t, raceTip, durableTip)
+	storedNonce, err := ls.blockNonce(raceTip.Point, nil)
+	require.NoError(t, err)
+	require.Equal(t, raceNonce, storedNonce)
+	resume()
+	require.NoError(t, testutil.RequireReceive(
+		t, reconcileDone, testutil.AsyncWait, "reconciliation after block apply",
+	))
 
-	require.NoError(
-		t,
-		ls.reconcilePrimaryChainTipWithLedgerTip(context.Background()),
-	)
-
-	// Both the originally-applied block and the one applied during the
-	// race must have been considered for undo: each is unresolvable
-	// through readBlocksAboveSlot's old (blob-scan) path but resolvable as
-	// a decode failure here, so seeing both decode errors is proof both
-	// were included, in newest-first order.
+	// The applied blocks carry stub CBOR, so each included undo produces a
+	// decode error. Both applied points must appear, newest first.
 	first := testutil.RequireReceive(
 		t, errCh, testutil.AsyncWait,
 		"undo-event decode error for the race-applied block",
 	)
 	firstEvt, ok := first.Data.(LedgerErrorEvent)
 	require.True(t, ok, "unexpected payload %T", first.Data)
+	require.Equal(t, "rollback_tx_undo_decode", firstEvt.Operation)
 	require.Equal(t, raceTip.Point.Slot, firstEvt.Point.Slot)
 	require.Equal(t, raceTip.Point.Hash, firstEvt.Point.Hash)
 
@@ -797,6 +835,7 @@ func TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock(t *testing.T) {
 	)
 	secondEvt, ok := second.Data.(LedgerErrorEvent)
 	require.True(t, ok, "unexpected payload %T", second.Data)
+	require.Equal(t, "rollback_tx_undo_decode", secondEvt.Operation)
 	require.Equal(t, fixture.currentTip.Point.Slot, secondEvt.Point.Slot)
 	require.Equal(t, fixture.currentTip.Point.Hash, secondEvt.Point.Hash)
 
@@ -805,6 +844,10 @@ func TestReconciliationUndoBlocksCoversConcurrentlyAppliedBlock(t *testing.T) {
 		"expected exactly two undo decode errors",
 	)
 	require.Equal(t, fixture.ancestorTip, ls.currentTip)
+	require.Equal(t, fixture.ancestorTip, ls.chain.Tip())
+	durableTip, err = ls.db.GetTip(nil)
+	require.NoError(t, err)
+	require.Equal(t, fixture.ancestorTip, durableTip)
 }
 
 // TestReconcilePrimaryChainTipWithLedgerTipEmitsUndoEventsBeforeTruncating
@@ -1118,13 +1161,7 @@ func TestReconcileKeepsIntentWhenMetadataRollbackFailsAfterChainRewind(
 	)
 
 	injected := errors.New("injected metadata truncation failure")
-	ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point,
-		uint64,
-		ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, injected
-	}
+	observeLedgerTruncation(ls, func() error { return injected })
 	err := ls.reconcilePrimaryChainTipWithLedgerTip(context.Background())
 	require.ErrorIs(t, err, injected)
 	require.Equal(t, fixture.ancestorTip, ls.chain.Tip())

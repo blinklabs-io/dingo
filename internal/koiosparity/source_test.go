@@ -75,22 +75,15 @@ func setSourceTip(
 	}, nil))
 }
 
-func testPoolKeyHash(t *testing.T, b byte) []byte {
-	t.Helper()
-	h := make([]byte, 28)
-	h[0] = b
-	return h
-}
-
-func openTestDatabaseSource(t *testing.T) (*DatabaseSource, *testDB) {
-	t.Helper()
-	db := newTestDatabaseSourceDB(t)
-	source, err := NewDatabaseSource(db)
-	require.NoError(t, err)
-	return source, sourceSQLDB(t, db)
-}
-
-// sourceSQLDB opens the test database's SQLite handle to seed source rows.
+// sourceSQLDB reaches into the metadata store's underlying SQLite file so
+// the test can seed rows directly via raw SQL, mirroring
+// ledger/snapshot/calculator_test.go's snapshotSQLDB helper. With the
+// metadata store rewrite to sqlc-generated sqlstore, the metadata store
+// no longer exposes an ORM handle, so this reaches through
+// dbtest.RawSQLiteMetadata instead and wraps it in the same testDB seeding
+// helper dingo_db_test.go uses. The name is kept (rather than renamed to
+// sourceSQLDB) to minimize churn in call sites that still read naturally as
+// "the test's handle for seeding the source's DB".
 func sourceSQLDB(t *testing.T, db *database.Database) *testDB {
 	t.Helper()
 	raw, err := dbtest.RawSQLiteMetadata(t, db)
@@ -196,8 +189,8 @@ func TestDatabaseSourceGetEpochDataRewardAdaPotsAbsent(t *testing.T) {
 	require.Empty(t, data.Treasury)
 }
 
-// TestDatabaseSourceGetPoolEpochDataMap pins GetPoolEpochDataMap semantics:
-// DelegatedStake/DelegatorCount/FixedCost/
+// TestDatabaseSourceGetPoolEpochDataMap mirrors DingoDB's own
+// GetPoolEpochDataMap semantics: DelegatedStake/DelegatorCount/FixedCost/
 // Margin come from stakeEpoch, BlocksProduced from paramEpoch, and
 // MemberRewardTotal from stakeEpoch's reward_pool_output -- each field
 // group's *Present flag reflects only whether its own row existed.
@@ -257,8 +250,11 @@ func TestDatabaseSourceGetPoolEpochDataMap(t *testing.T) {
 // TestDatabaseSourceGetPoolEpochDataMapPartialPresence covers the case where
 // only stakeEpoch's RewardPoolInput row exists for a pool (no paramEpoch row,
 // no RewardPoolOutput row yet) -- e.g. a pool captured at the stake snapshot
-// whose reward_pool_output hasn't been computed yet. Each field group's
-// *Present flag tracks the row that supplies that group.
+// whose reward_pool_output hasn't been computed and written yet. Per
+// dingo_db.go's doc comment (~lines 89-134) and the fallback stub-
+// construction logic in source.go (~lines 211-241), each field group's
+// *Present flag must reflect only whether its own row actually exists, not
+// whether any row exists for the pool at all.
 func TestDatabaseSourceGetPoolEpochDataMapPartialPresence(t *testing.T) {
 	t.Parallel()
 
@@ -376,8 +372,15 @@ func TestDatabaseSourceCoreModePruningTiming(t *testing.T) {
 	require.Empty(t, accounts)
 }
 
-// TestDatabaseSourceGetPoolEpochDataMapTracksChangingPoolParams pins the
-// field-to-epoch mapping used by the in-process observer.
+// TestDatabaseSourceGetPoolEpochDataMapTracksChangingPoolParams is the
+// in-process counterpart of dingo_db_test.go's
+// TestGetPoolEpochDataMapTracksChangingPoolParams. Both implementations of
+// RewardParitySource must resolve the same field-to-epoch mapping, and only
+// this one runs inside the node — DingoDB reads SQL directly.
+//
+// The two drifted once: the param-epoch fix landed in DingoDB while
+// DatabaseSource kept reading Margin/FixedCost from the param epoch, so the
+// unit tests passed while a live preview replay still failed at epoch 13.
 func TestDatabaseSourceGetPoolEpochDataMapTracksChangingPoolParams(
 	t *testing.T,
 ) {
@@ -447,8 +450,11 @@ func TestDatabaseSourceGetPoolEpochDataMapTracksChangingPoolParams(
 	)
 }
 
-// TestDatabaseSourceReportsRewardsPendingForMissingRow pins the missing-row
-// grace guard for the observer's database source.
+// TestDatabaseSourceReportsRewardsPendingForMissingRow is the DatabaseSource
+// half of the missing-row grace guard. DingoDB has its own case for this in
+// dingo_db_test.go, and the two derive the applying boundary differently -- one
+// through GetEpoch, the other through raw SQL -- so a divergence between them
+// would otherwise go unnoticed.
 //
 // A reward_pool_output row for a stake epoch is not written until well after
 // that epoch closes, so an observer near the tip asks about epochs Dingo has
@@ -650,15 +656,36 @@ INSERT INTO pool_retirement (
 	}
 }
 
-// TestDatabaseSourceGetPoolsRetiredByEpoch checks the retirement query against
-// an explicit expected set. The fixture covers the `<=` comparison, the
-// `added_slot < boundarySlot` visibility cut, the cancellation guard, both
-// directions of the same-slot block_index and cert_index tie-breaks,
-// latest_ret's own cert_index ordering, and the synthetic_ret key that ranks a
-// reconcile retirement (`certificate_id = 0`) ahead of certificate-backed
-// rows in its own slot and exempts it from cancellation. Neutralising any one
-// of these rules fails the test.
-func TestDatabaseSourceGetPoolsRetiredByEpoch(t *testing.T) {
+// TestGetPoolsRetiredByEpochImplementationsAgree runs both RewardParitySource
+// implementations against one physical metadata.sqlite on the real migrated
+// schema: DatabaseSource through MetadataStore.GetPoolKeyHashesRetiredByEpoch,
+// and DingoDB through its own copy of that SQL on a read-only connection to
+// the same file.
+//
+// Two things are asserted, and both are needed. Equality between the
+// implementations is what pins them against drift — nothing else in the tree
+// requires DingoDB's hand-written SQL to keep matching the store query, and
+// the end-to-end checks exercise only DingoDB while
+// TestDatabaseSourceGetPoolsRetiredByEpoch exercises only the store. Equality
+// against an explicit expected set is what stops two identically-broken
+// implementations from agreeing with each other and passing.
+//
+// The fixture is built so that every clause of the predicate is load-bearing
+// for at least one pool: the `<=` comparison, the `added_slot < boundarySlot`
+// visibility cut, the cancellation guard, both directions of the same-slot
+// block_index and cert_index tie-breaks, latest_ret's own cert_index ordering,
+// and the synthetic_ret key that ranks a reconcile retirement
+// (`certificate_id = 0`) ahead of certificate-backed rows in its own slot and
+// exempts it from cancellation. Neutralising any one of them in either
+// implementation fails this test.
+//
+// The reconcile pools matter because the two implementations diverged on
+// exactly them: DingoDB carried synthetic_ret while the store query did not,
+// so a node bootstrapped from a ledger-state snapshot — where ImportPool and
+// RetirePools write a registration and a certificate_id = 0 retirement in one
+// slot — would have DingoDB and the in-process observer classify
+// the same pool differently.
+func TestGetPoolsRetiredByEpochImplementationsAgree(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -814,18 +841,44 @@ func TestDatabaseSourceGetPoolsRetiredByEpoch(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	dingoDB, err := OpenDingoDB(DingoDBConfig{Plugin: "sqlite", DataDir: dir})
+	require.NoError(t, err)
+	defer dingoDB.Close() //nolint:errcheck
+	fromDingoDB, err := dingoDB.GetPoolsRetiredByEpoch(
+		context.Background(),
+		queryEpoch,
+		boundarySlot,
+	)
+	require.NoError(t, err)
+
 	require.Equal(
 		t,
 		want,
 		fromStore,
 		"DatabaseSource/MetadataStore resolved the wrong departure set",
 	)
+	require.Equal(
+		t,
+		want,
+		fromDingoDB,
+		"DingoDB resolved the wrong departure set",
+	)
+	require.Equal(
+		t,
+		fromStore,
+		fromDingoDB,
+		"the two RewardParitySource implementations must not drift",
+	)
 }
 
-// TestDatabaseSourceGetRewardSnapshot pins the zero-stake completeness
-// summary, including known-zero vs. unknown (NULL, pre-tracking) exclusion
-// and the absent-row case.
-func TestDatabaseSourceGetRewardSnapshot(t *testing.T) {
+// TestGetRewardSnapshotImplementationsAgree is
+// TestGetPoolsRetiredByEpochImplementationsAgree's counterpart for the
+// zero-stake completeness proof: DatabaseSource (the live in-process observer's
+// path, node_koiosparity.go's NewDatabaseSource) and DingoDB (the SQL
+// implementation) must read the same reward_snapshot row identically, including the
+// known-zero vs. unknown (NULL, pre-tracking) ExcludedActiveStake
+// distinction and the absent-row case.
+func TestGetRewardSnapshotImplementationsAgree(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -860,6 +913,10 @@ func TestDatabaseSourceGetRewardSnapshot(t *testing.T) {
 
 	source, err := NewDatabaseSource(db)
 	require.NoError(t, err)
+	dingoDB, err := OpenDingoDB(DingoDBConfig{Plugin: "sqlite", DataDir: dir})
+	require.NoError(t, err)
+	defer dingoDB.Close() //nolint:errcheck
+
 	cases := []struct {
 		name  string
 		epoch uint64
@@ -896,6 +953,12 @@ func TestDatabaseSourceGetRewardSnapshot(t *testing.T) {
 			)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, fromStore, "DatabaseSource")
+
+			fromDingoDB, err := dingoDB.GetRewardSnapshot(
+				context.Background(), tc.epoch,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, fromDingoDB, "DingoDB")
 		})
 	}
 }
@@ -917,13 +980,17 @@ func TestDatabaseSourceGetEarliestAvailableEpochNoBoundary(t *testing.T) {
 	require.Zero(t, epoch)
 }
 
-// TestDatabaseSourceGetEarliestAvailableEpoch pins the Mithril bootstrap
-// boundary behavior.
+// TestGetEarliestAvailableEpochImplementationsAgree pins both
+// RewardParitySource implementations to one answer for the Mithril bootstrap
+// boundary, against one physical metadata.sqlite on the real migrated schema.
 // DatabaseSource resolves the boundary slot through Database.GetEpochBySlot,
 // whose query is bounded at both ends (`start_slot <= ?` and
 // `? < start_slot + length_in_slots`), so a slot no epoch row covers resolves
-// to nothing.
-func TestDatabaseSourceGetEarliestAvailableEpoch(t *testing.T) {
+// to nothing. DingoDB carries its own copy of that SQL on a separate
+// connection, and nothing else in the tree requires the copy to keep matching
+// — the same drift TestGetPoolsRetiredByEpochImplementationsAgree exists to
+// catch, on the query a Mithril-bootstrapped node's bound is derived from.
+func TestGetEarliestAvailableEpochImplementationsAgree(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -955,8 +1022,15 @@ func TestDatabaseSourceGetEarliestAvailableEpoch(t *testing.T) {
 			wantOK:        false,
 		},
 		{
-			// A boundary row that exists but is empty is malformed, not
-			// absent: the comparison floor must fail closed.
+			// A sync_state row that exists and holds nothing is a
+			// malformed boundary, not the absence of one. Returning
+			// ok = false here would switch the bound off on exactly the
+			// node whose boundary could not be confirmed, leaving
+			// seedBacklog and checkEpoch as unbounded as they were before
+			// this method existed. Both implementations must fail closed,
+			// and both reach that verdict through different code: the
+			// store source through Database.MithrilTrustBoundarySlotStrict,
+			// DingoDB through its own sql.ErrNoRows check on the raw row.
 			name:          "boundary recorded with an empty value",
 			lengthInSlots: 432_000,
 			boundarySlot:  "",
@@ -982,6 +1056,13 @@ func TestDatabaseSourceGetEarliestAvailableEpoch(t *testing.T) {
 				tc.boundarySlot,
 				nil,
 			))
+			// DingoDB reads the boundary row an IndexerDB records for
+			// itself; this one store stands in for both databases.
+			require.NoError(t, db.Metadata().SetSyncState(
+				"mithril_ledger_slot",
+				tc.boundarySlot,
+				nil,
+			))
 
 			source, err := NewDatabaseSource(db)
 			require.NoError(t, err)
@@ -989,14 +1070,45 @@ func TestDatabaseSourceGetEarliestAvailableEpoch(t *testing.T) {
 				context.Background(),
 			)
 
+			dingoDB, err := OpenDingoDB(
+				DingoDBConfig{Plugin: "sqlite", DataDir: dir},
+			)
+			require.NoError(t, err)
+			defer dingoDB.Close() //nolint:errcheck
+			cliEpoch, cliOK, cliErr := dingoDB.GetEarliestAvailableEpoch(
+				context.Background(),
+			)
+
 			if tc.wantErr != "" {
 				require.ErrorContains(t, storeErr, tc.wantErr)
+				require.ErrorContains(
+					t,
+					cliErr,
+					tc.wantErr,
+					"DingoDB must fail closed on the same boundary the "+
+						"in-process source fails closed on",
+				)
 			} else {
 				require.NoError(t, storeErr)
+				require.NoError(t, cliErr)
 			}
 
 			require.Equal(t, tc.wantEpoch, storeEpoch)
 			require.Equal(t, tc.wantOK, storeOK)
+			require.Equal(
+				t,
+				tc.wantEpoch,
+				cliEpoch,
+				"DingoDB must resolve the boundary epoch the same way the "+
+					"in-process source does",
+			)
+			require.Equal(
+				t,
+				tc.wantOK,
+				cliOK,
+				"DingoDB must resolve the boundary epoch the same way the "+
+					"in-process source does",
+			)
 		})
 	}
 }

@@ -41,64 +41,6 @@ type PaginationParams struct {
 	Order string
 }
 
-// ParsePagination parses pagination query parameters and
-// applies defaults and bounds clamping.
-func ParsePagination(r *http.Request) (PaginationParams, error) {
-	// Defined params with default values
-	params := PaginationParams{
-		Count: DefaultPaginationCount,
-		Page:  DefaultPaginationPage,
-		Order: PaginationOrderAsc,
-	}
-
-	// Parse params value from the request query
-	query := r.URL.Query()
-	if countParam := query.Get("count"); countParam != "" {
-		count, err := strconv.Atoi(countParam)
-		if err != nil {
-			return PaginationParams{},
-				ErrInvalidPaginationParameters
-		}
-		params.Count = count
-	}
-
-	if pageParam := query.Get("page"); pageParam != "" {
-		page, err := strconv.Atoi(pageParam)
-		if err != nil {
-			return PaginationParams{},
-				ErrInvalidPaginationParameters
-		}
-		params.Page = page
-	}
-
-	if orderParam := query.Get("order"); orderParam != "" {
-		convertedOrder := strings.ToLower(orderParam)
-		switch convertedOrder {
-		case PaginationOrderAsc, PaginationOrderDesc:
-			params.Order = convertedOrder
-		default:
-			return PaginationParams{},
-				ErrInvalidPaginationParameters
-		}
-	}
-
-	// Bounds clamping
-	if params.Count < 1 {
-		params.Count = 1
-	}
-	if params.Count > MaxPaginationCount {
-		params.Count = MaxPaginationCount
-	}
-	if params.Page < 1 {
-		params.Page = 1
-	}
-	if params.Page > MaxPaginationPage {
-		params.Page = MaxPaginationPage
-	}
-
-	return params, nil
-}
-
 // MaxPaginationPage mirrors the hosted Blockfrost fastify schema bound
 // for the page parameter.
 const MaxPaginationPage = 21474836

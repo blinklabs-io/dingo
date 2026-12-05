@@ -1068,30 +1068,6 @@ func minFeeRule(
 	}
 }
 
-// ValidateTxExUnits checks that total execution units
-// do not exceed the protocol parameter per-transaction
-// limits.
-func ValidateTxExUnits(
-	totalExUnits lcommon.ExUnits,
-	maxTxExUnits lcommon.ExUnits,
-) error {
-	if totalExUnits.Memory > maxTxExUnits.Memory {
-		return fmt.Errorf(
-			"transaction memory %d exceeds maximum %d",
-			totalExUnits.Memory,
-			maxTxExUnits.Memory,
-		)
-	}
-	if totalExUnits.Steps > maxTxExUnits.Steps {
-		return fmt.Errorf(
-			"transaction steps %d exceeds maximum %d",
-			totalExUnits.Steps,
-			maxTxExUnits.Steps,
-		)
-	}
-	return nil
-}
-
 func normalizeScriptDataHashCbor(
 	tx lcommon.Transaction,
 ) (lcommon.Transaction, error) {

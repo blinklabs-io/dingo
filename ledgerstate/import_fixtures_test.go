@@ -19,6 +19,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"testing"
 
@@ -98,6 +99,19 @@ func snapshotConfig(
 			return 1, importTestEpochLength, nil
 		},
 	}
+}
+
+func loadDevnetLedgerSnapshot(t testing.TB) *RawLedgerState {
+	t.Helper()
+
+	file, err := os.Open(testdataLedgerSnapshot)
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := ReadSnapshotFile(file)
+	require.NoError(t, err)
+	state, err := ParseSnapshotBytes(data)
+	require.NoError(t, err)
+	return state
 }
 
 func openFixtureSet(t *testing.T) *utxoset.Set {

@@ -330,6 +330,8 @@ A rollback changes a chain lineage, not just a height. The ledger identifies
 the surviving point, serializes against in-flight application, restores state
 and invalidates work derived from the discarded branch. A fresh iterator must
 resume from the surviving applied point rather than continue a stale read.
+The ledger publishes the restored tip and its evolving nonce together,
+reconstructing a pruned target nonce from a checkpoint before publication.
 
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
@@ -669,7 +671,7 @@ Configuration-field precedence and certificate loading are specified in
 - [Genesis synchronization](GENESIS_SYNC.md): synchronization policy and
   operator configuration.
 - [Koios parity](internal/koiosparity/README.md): epoch alignment and the
-  fields compared with Koios.
+  validation coverage matrix.
 - [Node parity](internal/nodeparity/README.md): running the live comparison
   tests against a reference node or Koios.
 - [MCP design](docs/mcp/architecture.md): the MCP adapter's internal structure.

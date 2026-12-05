@@ -68,20 +68,6 @@ func collectionExpiry(expiryEpoch uint64) (string, string) {
 	return inner, outer
 }
 
-// CollectionArgs returns the bind order shared by batch and by-type queries:
-// inner expiry, inner collection, outer expiry, outer collection.
-func CollectionArgs(values any, expiryEpoch uint64) []any {
-	args := make([]any, 0, 4)
-	if expiryEpoch > 0 {
-		args = append(args, expiryEpoch)
-	}
-	args = append(args, values)
-	if expiryEpoch > 0 {
-		args = append(args, expiryEpoch)
-	}
-	return append(args, values)
-}
-
 // VotingPowerBatchSQL builds the aggregate credential voting-power query.
 func VotingPowerBatchSQL(dialectName string, expiryEpoch uint64) string {
 	dialect := sqlDialect(dialectName)

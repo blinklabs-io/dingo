@@ -29,10 +29,10 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 )
 
-// CheckEpoch compares the Koios reference cache against the node's committed
-// DatabaseSource for exactly one epoch and persists the result. The observer
-// uses this after an epoch boundary or rollback to validate current state.
-// The caller owns both the cache and source for the duration of the check.
+// CheckEpoch compares the Koios reference cache against the source for exactly
+// one epoch and persists the verdict. The epoch observer uses it to re-check a
+// rollback-driven replay against Dingo's corrected committed state regardless
+// of whether the cached Koios reference and prior verdict are still fresh.
 func CheckEpoch(
 	ctx context.Context,
 	cache *Cache,
@@ -46,9 +46,8 @@ func CheckEpoch(
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	// CheckEpoch is a public entry point (used directly by Observer) that
-	// never constructs a KoiosClient, so it needs its own validateKoiosNetwork call rather than
-	// relying on a caller upstream to have already checked network.
+	// The reference already resides in the cache, so this path validates the
+	// network directly before it compares and persists any result.
 	if err := validateKoiosNetwork(network); err != nil {
 		return nil, err
 	}
@@ -107,9 +106,7 @@ func preStakingThroughEpoch(network string) uint64 {
 // just-closed epoch, or something is genuinely wrong upstream, and is a real
 // error.
 //
-// Exported so internal/nodeparity draws the boundary from the same source
-// the fetch and check phases already use, rather than hardcoding an epoch
-// number that would silently diverge if the derivation ever changed.
+// The observer and the node parity checks share this boundary.
 func IsPreStakingEpoch(network string, epoch uint64) bool {
 	return epoch <= preStakingThroughEpoch(network)
 }
@@ -147,7 +144,7 @@ func koiosStakeEpoch(
 	network string,
 	koiosEpoch uint64,
 ) (epoch uint64, ok bool) {
-	if koiosEpoch <= preStakingThroughEpoch(network) {
+	if IsPreStakingEpoch(network, koiosEpoch) {
 		return 0, false
 	}
 	return koiosEpoch - 1, true
@@ -1235,10 +1232,10 @@ func compareEpochAccounts(
 // rows, and all three were reported as acct_only_dingo against three stake
 // addresses Koios knows only as "not registered".
 //
-// Per-account comparison includes leader rewards credited to the pool's
-// reward account. Dingo's member_reward_total also counts unspendable member
-// rewards, so the member comparison sums only the spendable rows
-// (addSpendableMemberRewards).
+// The filter is on crediting, not on reward type. A leader reward is credited
+// to the pool's reward account and Koios reports it, so it belongs in the
+// comparison — unlike addSpendableMemberRewards, which additionally filters to
+// member rows because it is summing a pool's member reward total specifically.
 //
 // Every row is decoded, credited or not, and a credential that cannot be
 // decoded is returned as an error for the caller to report. The narrowing is
@@ -1361,7 +1358,7 @@ func accountLifecycleMismatches(
 	// Dingo actually computed a reward output for at this specific stake
 	// epoch — not from koios_account_checked's persisted "requested
 	// universe". That set unions in Koios's own all-time historical account
-	// list (BuildAccountAddressUniverse), resolved once per run and
+	// list (BuildAccountAddressUniverse), resolved once per Fetch run and
 	// reused across every epoch, so it stays essentially static regardless
 	// of whether an account is genuinely active/delegated in any given
 	// epoch: diffing against it would make this report reflect almost
@@ -1622,8 +1619,8 @@ func historyPending(err error) bool {
 // waits for the IndexerDB to index the epoch it reads. At an epoch boundary
 // the IndexerDB usually trails the ledger by seconds to minutes; waiting here
 // keeps the epoch's other checks from being deferred and reported as an error
-// on every boundary. Tests shorten them.
-var (
+// on every boundary.
+const (
 	transactionHistoryPoll = 5 * time.Second
 	transactionHistoryWait = 10 * time.Minute
 )

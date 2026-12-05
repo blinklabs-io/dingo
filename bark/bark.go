@@ -70,10 +70,6 @@ type Bark struct {
 	archiveSlots chan struct{}
 	// archiveBudget rations the storage lookups FetchBlock performs.
 	archiveBudget *archiveBudget
-	// beforePreflight is a test hook, nil in production, called at the start
-	// of startServer so a test can hold Start inside its TLS/listen
-	// preflight while another goroutine races it.
-	beforePreflight func()
 }
 
 // lifecycleMutex keeps preflight and publication atomic while allowing Stop
@@ -514,9 +510,6 @@ func unencryptedHTTP2Protocols() *http.Protocols {
 // certificate errors surface before returning, then serves in a
 // background goroutine. The caller must hold b.mu.
 func (b *Bark) startServer(server *http.Server) error {
-	if b.beforePreflight != nil {
-		b.beforePreflight()
-	}
 	if (b.config.TlsCertFilePath != "") != (b.config.TlsKeyFilePath != "") {
 		return errors.New(
 			"failed to start bark gRPC server: both tls cert and key must be specified",

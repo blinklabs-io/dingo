@@ -85,9 +85,6 @@ func (ls *LedgerState) TachysDistribution(
 	if err != nil {
 		return nil, err
 	}
-	if ls.tachysStakeReadHook != nil {
-		ls.tachysStakeReadHook()
-	}
 	totalStake, err := view.GetTotalActiveStake(snapshotEpoch)
 	if err != nil {
 		return nil, err
@@ -112,9 +109,6 @@ func (ls *LedgerState) TachysDistribution(
 			"release Tachys distribution transaction: %w",
 			err,
 		)
-	}
-	if ls.tachysDistributionLoadedHook != nil {
-		ls.tachysDistributionLoadedHook()
 	}
 	current := ls.loadConsensusSnapshot()
 	if current == nil ||

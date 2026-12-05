@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
@@ -131,6 +132,13 @@ func (d *recordingQueryDB) UtxosByAddressBoundedPage(
 	return models.UtxoAddressPage{}, nil
 }
 
+func (d *recordingQueryDB) UtxoByRefIncludingSpent(
+	context.Context, []byte, uint32,
+) (*models.Utxo, error) {
+	d.refs++
+	return nil, database.ErrUtxoNotFound
+}
+
 func (d *recordingQueryDB) Tip() (ochainsync.Tip, error) { return d.tip, d.tipErr }
 
 func (d *recordingQueryDB) Ready(kind indexerdb.Kind) (bool, error) {
@@ -182,6 +190,14 @@ func (s stubQueryDatabase) UtxosByAddressBoundedPage(
 			context.Context, *models.UtxoWithOrderingQuery, int, int64,
 		) (models.UtxoAddressPage, error)
 	}).UtxosByAddressBoundedPage(ctx, q, maxCandidates, maxBytes)
+}
+
+// UtxoByRefIncludingSpent finds nothing: the ledger stub, which input
+// resolution asks first, holds every output these tests know.
+func (stubQueryDatabase) UtxoByRefIncludingSpent(
+	context.Context, []byte, uint32,
+) (*models.Utxo, error) {
+	return nil, database.ErrUtxoNotFound
 }
 
 func (s stubQueryDatabase) Tip() (ochainsync.Tip, error) {

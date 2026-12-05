@@ -857,26 +857,6 @@ func AggregatorURLForNetwork(network string) (string, error) {
 	return cfg.AggregatorURL, nil
 }
 
-// GenesisVerificationKeyURLForNetwork returns the default Mithril genesis
-// verification key URL for the given network.
-func GenesisVerificationKeyURLForNetwork(network string) (string, error) {
-	cfg, err := NetworkConfigForNetwork(network)
-	if err != nil {
-		return "", err
-	}
-	return cfg.GenesisVerificationKeyURL, nil
-}
-
-// AncillaryVerificationKeyURLForNetwork returns the default Mithril ancillary
-// verification key URL for the given network.
-func AncillaryVerificationKeyURLForNetwork(network string) (string, error) {
-	cfg, err := NetworkConfigForNetwork(network)
-	if err != nil {
-		return "", err
-	}
-	return cfg.AncillaryVerificationKeyURL, nil
-}
-
 // Client is an HTTP client for the Mithril aggregator REST API.
 type Client struct {
 	aggregatorURL     string
@@ -895,18 +875,6 @@ type ClientOption func(*Client)
 func WithAllowInsecureHTTP() ClientOption {
 	return func(c *Client) {
 		c.allowInsecureHTTP = true
-	}
-}
-
-// WithHTTPClient sets a custom *http.Client for the Mithril client. Unless
-// WithAllowInsecureHTTP is also set, its redirect policy is wrapped and its
-// *http.Transport is cloned with proxy, custom-dialer, and private-address
-// bypasses removed. Other RoundTripper implementations are rejected at use.
-func WithHTTPClient(hc *http.Client) ClientOption {
-	return func(c *Client) {
-		if hc != nil {
-			c.httpClient = hc
-		}
 	}
 }
 
@@ -1122,16 +1090,6 @@ func (c *Client) GetCardanoStakeDistribution(
 		)
 	}
 	return &ret, nil
-}
-
-// GetCertificate retrieves a certificate by its hash.
-// Corresponds to GET /certificate/{hash}.
-func (c *Client) GetCertificate(
-	ctx context.Context,
-	hash string,
-) (*Certificate, error) {
-	cert, _, err := c.getCertificateWithLimit(ctx, hash, maxCertificateBytes)
-	return cert, err
 }
 
 // getCertificateWithLimit fetches a certificate, failing once its body

@@ -56,7 +56,7 @@ func TestRecomputeSyntheticV2CostModelMarkerAfterTruncate_UndoesClearWhenRollbac
 		t,
 		db.SetSyncState(SyntheticV2CostModelSyncKey, "false", nil),
 	)
-	require.NoError(t, SetSyntheticV2CostModelClearedEpoch(db, nil, 5))
+	require.NoError(t, db.SetSyncState(SyntheticV2CostModelClearedEpochSyncKey, "5", nil))
 
 	// Roll back to slot 250 (epoch 2) -- before the confirming epoch.
 	require.NoError(
@@ -94,7 +94,7 @@ func TestRecomputeSyntheticV2CostModelMarkerAfterTruncate_KeepsClearWhenRollback
 		t,
 		db.SetSyncState(SyntheticV2CostModelSyncKey, "false", nil),
 	)
-	require.NoError(t, SetSyntheticV2CostModelClearedEpoch(db, nil, 5))
+	require.NoError(t, db.SetSyncState(SyntheticV2CostModelClearedEpochSyncKey, "5", nil))
 
 	// Roll back to slot 650 (epoch 6) -- at/after the confirming epoch.
 	require.NoError(

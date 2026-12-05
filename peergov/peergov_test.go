@@ -33,6 +33,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
@@ -1867,11 +1868,7 @@ func TestPeerGovernor_DenyPeer_CaseInsensitive(t *testing.T) {
 func TestPeerGovernor_DenyPeer_MatchesActiveConnectionRemoteAddress(
 	t *testing.T,
 ) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(context.Context, string) ([]net.IP, error) {
-		return nil, errors.New("lookup failed")
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t)
 
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -1958,11 +1955,7 @@ func TestPeerGovernor_AddPeer_Denied(t *testing.T) {
 }
 
 func TestPeerGovernor_AddPeer_DedupesHostnameAfterDNSFailure(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(context.Context, string) ([]net.IP, error) {
-		return nil, errors.New("lookup failed")
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t)
 
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -1981,22 +1974,17 @@ func TestPeerGovernor_AddPeer_DedupesHostnameAfterDNSFailure(t *testing.T) {
 }
 
 func TestPeerGovernor_DenyPeer_BlocksHostnameAfterDNSFailure(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	dns := usePeerDNS(t)
 
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		DenyDuration: time.Hour,
 	})
 
-	lookupIPAddr = func(context.Context, string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("44.0.0.1")}, nil
-	}
+	dns.setAddresses("relay.example.com", net.ParseIP("44.0.0.1"))
 	pg.DenyPeer("relay.example.com:3001", 0)
 
-	lookupIPAddr = func(context.Context, string) ([]net.IP, error) {
-		return nil, errors.New("lookup failed")
-	}
+	dns.setAddresses("relay.example.com")
 	err := pg.AddPeer("relay.example.com:3001", PeerSourceP2PGossip)
 
 	require.NoError(t, err)
@@ -2004,29 +1992,22 @@ func TestPeerGovernor_DenyPeer_BlocksHostnameAfterDNSFailure(t *testing.T) {
 	assert.True(t, pg.IsDenied("relay.example.com:3001"))
 }
 
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestPeerGovernor_ResolveAddressBoundsDNSFailure(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
-	lookupCalled := false
-	lookupIPAddr = func(ctx context.Context, host string) ([]net.IP, error) {
-		lookupCalled = true
-		assert.Equal(t, "Relay.Example.Com", host)
-		deadline, ok := ctx.Deadline()
-		require.True(t, ok, "ordinary hostname lookup must carry a deadline")
-		remaining := time.Until(deadline)
-		require.Positive(t, remaining)
-		require.LessOrEqual(t, remaining, dialDNSResolveTimeout)
-		return nil, errors.New("lookup failed")
-	}
-	pg := NewPeerGovernor(PeerGovernorConfig{
-		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		pg := newDialSpreadGovernor()
+		requirePeerDNSDeadline(t, func() string {
+			return pg.resolveAddress("Relay.Example.Com:3001")
+		}, "relay.example.com:3001")
 	})
 
-	normalized := pg.resolveAddress("Relay.Example.Com:3001")
-
-	require.True(t, lookupCalled)
-	assert.Equal(t, "relay.example.com:3001", normalized)
+	dns := usePeerDNS(t)
+	pg := newDialSpreadGovernor()
+	assert.Equal(t, "relay.example.com:3001",
+		pg.resolveAddress("Relay.Example.Com:3001"))
+	dns.mu.Lock()
+	defer dns.mu.Unlock()
+	question := peerDNSQuestion{"Relay.Example.Com", dnsmessage.TypeA}
+	assert.Equal(t, 1, dns.questions[question])
 }
 
 func TestPeerGovernor_TestPeer_DeniesOnFailure(t *testing.T) {
@@ -2123,7 +2104,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_Disabled(t *testing.T) {
 	})
 
 	// Should not add any peers when disabled
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	assert.Len(t, pg.peers, 0)
 }
@@ -2143,7 +2124,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_SlotNotReached(t *testing.T) {
 	})
 
 	// Should not add any peers when slot threshold not reached
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	assert.Len(t, pg.peers, 0)
 }
@@ -2168,7 +2149,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_Success(t *testing.T) {
 		},
 	})
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	// Should have added 3 peers
 	assert.Len(t, pg.peers, 3)
@@ -2201,7 +2182,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_Deduplication(t *testing.T) {
 		},
 	})
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	// Should have only 1 peer due to deduplication
 	assert.Len(t, pg.peers, 1)
@@ -2226,7 +2207,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_RefreshInterval(t *testing.T) {
 	})
 
 	// First discovery should work
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 1)
 
 	// Update mock to return different relays
@@ -2238,14 +2219,14 @@ func TestPeerGovernor_DiscoverLedgerPeers_RefreshInterval(t *testing.T) {
 	}
 
 	// Second discovery should be skipped due to refresh interval
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 1) // Still only 1 peer
 
 	// Force refresh by setting last refresh time to the past
 	pg.lastLedgerPeerRefresh.Store(time.Now().Add(-2 * time.Hour).UnixNano())
 
 	// Now discovery should add the new peer
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 2)
 }
 
@@ -2271,7 +2252,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_ExistingPeersNotDuplicated(
 	assert.Len(t, pg.peers, 1)
 
 	// Ledger discovery should not add duplicate
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 1)
 
 	// Verify original source is preserved
@@ -2298,7 +2279,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_DeniedPeersSkipped(t *testing.T) {
 	pg.DenyPeer("relay.example.com:3001", 0)
 
 	// Ledger discovery should skip denied peer
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 0)
 }
 
@@ -2315,7 +2296,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_Error(t *testing.T) {
 	})
 
 	// Should not panic and should not add any peers when error occurs
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 0)
 }
 
@@ -2338,7 +2319,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_ErrorAllowsRetry(t *testing.T) {
 	})
 
 	// First call fails
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 0)
 
 	// Fix the provider (simulate transient error recovery)
@@ -2349,7 +2330,7 @@ func TestPeerGovernor_DiscoverLedgerPeers_ErrorAllowsRetry(t *testing.T) {
 
 	// Second call should succeed immediately (not wait for refresh interval)
 	// because the timestamp was reset on error
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 1)
 }
 
@@ -2694,65 +2675,6 @@ func TestPeerGovernor_PeerSourcePriority(t *testing.T) {
 	)
 }
 
-func TestPeerGovernor_CountPeersBySourceAndState(t *testing.T) {
-	t.Parallel()
-
-	pg := NewPeerGovernor(PeerGovernorConfig{
-		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-	})
-
-	// Add peers of different sources and states
-	pg.peers = []*Peer{
-		{
-			Address: "gossip1:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateCold,
-		},
-		{
-			Address: "gossip2:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateWarm,
-		},
-		{
-			Address: "gossip3:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "ledger1:3001",
-			Source:  PeerSourceP2PLedger,
-			State:   PeerStateCold,
-		},
-		{
-			Address: "ledger2:3001",
-			Source:  PeerSourceP2PLedger,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "local1:3001",
-			Source:  PeerSourceTopologyLocalRoot,
-			State:   PeerStateHot,
-		},
-	}
-
-	counts := pg.countPeersBySourceAndState()
-
-	// Check gossip counts
-	assert.Equal(t, 1, counts[PeerSourceP2PGossip].Cold)
-	assert.Equal(t, 1, counts[PeerSourceP2PGossip].Warm)
-	assert.Equal(t, 1, counts[PeerSourceP2PGossip].Hot)
-
-	// Check ledger counts
-	assert.Equal(t, 1, counts[PeerSourceP2PLedger].Cold)
-	assert.Equal(t, 0, counts[PeerSourceP2PLedger].Warm)
-	assert.Equal(t, 1, counts[PeerSourceP2PLedger].Hot)
-
-	// Check local root counts
-	assert.Equal(t, 0, counts[PeerSourceTopologyLocalRoot].Cold)
-	assert.Equal(t, 0, counts[PeerSourceTopologyLocalRoot].Warm)
-	assert.Equal(t, 1, counts[PeerSourceTopologyLocalRoot].Hot)
-}
-
 func TestPeerGovernor_GetSourceCategory(t *testing.T) {
 	t.Parallel()
 
@@ -2951,101 +2873,6 @@ func TestPeerGovernor_EnforcePerSourceQuotas(t *testing.T) {
 		"should have 2 hot gossip peers",
 	)
 	assert.Equal(t, 1, hotByCategory["ledger"], "should have 1 hot ledger peer")
-}
-
-func TestPeerGovernor_RedistributeUnusedSlots(t *testing.T) {
-	t.Parallel()
-
-	pg := NewPeerGovernor(PeerGovernorConfig{
-		Logger: slog.New(
-			slog.NewJSONHandler(io.Discard, nil),
-		),
-		ActivePeersTopologyQuota: 3,
-		ActivePeersGossipQuota:   12,
-		ActivePeersLedgerQuota:   5,
-	})
-
-	// Scenario: topology has 1 hot peer (2 unused), gossip has 10 (2 unused), ledger has 3 (2 unused)
-	pg.peers = []*Peer{
-		{
-			Address: "local1:3001",
-			Source:  PeerSourceTopologyLocalRoot,
-			State:   PeerStateHot,
-		},
-		// 10 gossip peers
-		{
-			Address: "gossip1:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip2:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip3:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip4:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip5:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip6:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip7:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip8:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip9:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "gossip10:3001",
-			Source:  PeerSourceP2PGossip,
-			State:   PeerStateHot,
-		},
-		// 3 ledger peers
-		{
-			Address: "ledger1:3001",
-			Source:  PeerSourceP2PLedger,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "ledger2:3001",
-			Source:  PeerSourceP2PLedger,
-			State:   PeerStateHot,
-		},
-		{
-			Address: "ledger3:3001",
-			Source:  PeerSourceP2PLedger,
-			State:   PeerStateHot,
-		},
-	}
-
-	extraSlots := pg.redistributeUnusedSlots()
-
-	// Gossip can borrow from topology (2) + ledger (2) = 4
-	// But remaining after gossip borrows 4 is 0
-	assert.Equal(t, 4, extraSlots["gossip"])
 }
 
 func TestPeerGovernor_LoadTopologyConfig_ValencyStored(t *testing.T) {
@@ -4218,7 +4045,9 @@ func TestPeerGovernor_PromoteWarmNonRootPeers_RespectsScoreThreshold(
 		}, // Below threshold
 	}
 
-	pg.promoteWarmNonRootPeers(3) // Try to promote all 3
+	pg.mu.Lock()
+	pg.promoteWarmNonRootPeersLocked(3)
+	pg.mu.Unlock()
 
 	// Only gossip1 should be promoted (above threshold)
 	promotedCount := 0
@@ -4273,7 +4102,9 @@ func TestPeerGovernor_PromoteFromWarmPublicRoots_RespectsScoreThreshold(
 		}
 	}
 
-	pg.promoteFromWarmPublicRoots(warmPublicRoots, 2)
+	pg.mu.Lock()
+	pg.promoteFromWarmPublicRootsLocked(warmPublicRoots, 2)
+	pg.mu.Unlock()
 
 	// Only public1 should be promoted
 	promotedCount := 0
@@ -4766,7 +4597,9 @@ func TestPeerGovernor_ValencyAwarePromotion_PrefersUnderValencyGroups(
 		}
 	}
 
-	pg.promoteFromWarmPublicRoots(warmPublicRoots, 2)
+	pg.mu.Lock()
+	pg.promoteFromWarmPublicRootsLocked(warmPublicRoots, 2)
+	pg.mu.Unlock()
 
 	// Group1 peers should be promoted first (under valency)
 	var group1Hot, group2Hot int
@@ -7889,10 +7722,10 @@ func TestAddLedgerPeer_RejectsNonRoutable(t *testing.T) {
 	})
 
 	// Private IPs from ledger discovery should be rejected
-	added := pg.addLedgerPeer("10.0.0.1:3001")
+	added := pg.addLedgerPeerContext(t.Context(), "10.0.0.1:3001", 0, false, "")
 	assert.False(t, added)
 
-	added = pg.addLedgerPeer("127.0.0.1:3001")
+	added = pg.addLedgerPeerContext(t.Context(), "127.0.0.1:3001", 0, false, "")
 	assert.False(t, added)
 
 	assert.Empty(t, pg.GetPeers())
@@ -7906,7 +7739,7 @@ func TestAddLedgerPeer_AcceptsRoutable(t *testing.T) {
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 
-	added := pg.addLedgerPeer("44.0.0.1:3001")
+	added := pg.addLedgerPeerContext(t.Context(), "44.0.0.1:3001", 0, false, "")
 	assert.True(t, added)
 	assert.Len(t, pg.GetPeers(), 1)
 	_, retained := pg.ledgerKnownAddrs["44.0.0.1:3001"]

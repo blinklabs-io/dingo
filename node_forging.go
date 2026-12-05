@@ -105,10 +105,8 @@ func (n *Node) setEquivocationSelfPoolID(creds *forging.PoolCredentials) {
 // against: the node's current slot, or fallbackSlot when no ledger state is
 // wired or the slot clock cannot answer. Production block-producer startup
 // always has ledger state -- validateBlockProducerStartup requires it before
-// the agent path can run -- so the fallback exists for the same reason
-// blockProducerContext's does: a test driving
-// validateBlockProducerStartupAtSlot against a bare &Node{config} validates
-// against the slot it passed in.
+// the agent path can run. The caller's slot is also available if the
+// ledger clock cannot answer.
 func (n *Node) agentInstallSlot(fallbackSlot uint64) uint64 {
 	if n.ledgerState == nil {
 		return fallbackSlot
@@ -167,19 +165,6 @@ func agentMaterialFromPushedKey(
 			ColdVKey:    pk.OpCert.ColdVKey,
 		},
 	}
-}
-
-// blockProducerContext returns n.ctx, or context.Background() when it is
-// nil. Production nodes always have n.ctx set by Run() before block-producer
-// startup runs; the fallback exists only so a test that exercises
-// validateBlockProducerStartupAtSlot directly against a bare &Node{config}
-// (the established pattern in node_forging_test.go) does not have to
-// construct a full node lifecycle just to dial a KES agent.
-func (n *Node) blockProducerContext() context.Context {
-	if n.ctx != nil {
-		return n.ctx
-	}
-	return context.Background()
 }
 
 // ReloadBlockProducerCredentials re-reads the VRF, KES and operational
@@ -1082,9 +1067,6 @@ func (b *blockBroadcaster) AddBlock(ctx context.Context,
 // snapshot rotation semantics as other ledger queries.
 type stakeDistributionAdapter struct {
 	ledgerState *ledger.LedgerState
-	// afterPoolStakeReadFn is a test-only hook for coordinating a concurrent
-	// snapshot recapture after the transaction has read the numerator.
-	afterPoolStakeReadFn func()
 }
 
 func (a *stakeDistributionAdapter) getStakeDistribution(
@@ -1156,12 +1138,6 @@ func (a *stakeDistributionAdapter) GetPoolAndTotalActiveStake(
 			poolKey,
 			err,
 		)
-	}
-	// Test-only synchronization seam. The view is pinned, so a concurrent
-	// recapture can commit before the denominator read without changing what
-	// the view sees.
-	if a.afterPoolStakeReadFn != nil {
-		a.afterPoolStakeReadFn()
 	}
 	totalActiveStake, err = view.GetTotalActiveStake(epoch)
 	if err != nil {

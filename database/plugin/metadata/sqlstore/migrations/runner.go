@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/sqlitebulk"
 )
 
 const sqlitePragmaRestoreTimeout = 5 * time.Second
@@ -135,16 +137,22 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		"target_migrations", len(r.Registry),
 	)
 
-	for _, migration := range r.Registry {
-		migrationState, exists := states[migration.Version]
-		if exists && migrationState.phase == PhaseComplete {
-			continue
+	applyPending := func() error {
+		for _, migration := range r.Registry {
+			migrationState, exists := states[migration.Version]
+			if exists && migrationState.phase == PhaseComplete {
+				continue
+			}
+			if err := r.runMigration(ctx, conn, migration, migrationState, exists); err != nil {
+				return err
+			}
 		}
-		if err := r.runMigration(ctx, conn, migration, migrationState, exists); err != nil {
-			return err
-		}
+		return nil
 	}
-	return nil
+	if r.Dialect == "sqlite" && completed < len(r.Registry) {
+		return sqlitebulk.Run(ctx, conn, applyPending)
+	}
+	return applyPending()
 }
 
 func (r *Runner) runMigration(

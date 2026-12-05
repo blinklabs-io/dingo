@@ -298,7 +298,7 @@ func TestVerifyBlockHeaderStatelessCryptoRejectsTamperedByronSignature(
 	ls := &LedgerState{
 		config: LedgerStateConfig{CardanoNodeConfig: nodeConfig},
 	}
-	_, err = ls.verifyBlockHeaderStatelessCrypto(block, false)
+	_, _, err = ls.verifyBlockHeaderStatelessCryptoWithCache(t.Context(), block, false)
 	require.ErrorContains(t, err, "byron PBFT header verification failed")
 	require.ErrorContains(t, err, "signature")
 }

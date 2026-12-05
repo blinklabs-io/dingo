@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -39,55 +38,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func seedKoiosSource(t *testing.T, cache *Cache, network, baseURL string) {
-	t.Helper()
-	_, err := cache.RecordKoiosSource(network, baseURL, time.Now().UTC())
-	require.NoError(t, err)
-}
-
-// lifecycleTestSource keeps DatabaseSource's reads while leaving the
-// retention-window policy out of tests focused on lifecycle comparison.
-type lifecycleTestSource struct{ RewardParitySource }
-
-type rewardOutputErrorSource struct{ RewardParitySource }
-
-func (rewardOutputErrorSource) GetRewardAccountOutputs(
-	context.Context,
-	uint64,
-) ([]*models.RewardAccountOutput, error) {
-	return nil, errors.New("reward output read failed")
-}
-
-const validEpochInfoTmpl = `[{"epoch_no":%s,"era":"conway","out_sum":"100","fees":"10",` +
-	`"tx_count":1,"blk_count":1,"start_time":1000,"end_time":2000,` +
-	`"first_block_time":1000,"last_block_time":1999,"active_stake":"12345",` +
-	`"total_rewards":"100","avg_blk_reward":"1"}]`
-
-const validTotalsTmpl = `[{"epoch_no":%s,"treasury":"1","reserves":"1","fees":"1","reward":"1"}]`
-
-var validEpochParamsTmpl = previewBabbageEpochParamsTmpl
-
-func TestIsPreStakingEpochIsPerNetwork(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		network string
-		epoch   uint64
-		want    bool
-	}{
-		{"preview", 1, true},
-		{"preview", 2, false},
-		{"preprod", 5, true},
-		{"preprod", 6, false},
-		{"mainnet", 209, true},
-		{"mainnet", 210, false},
-		{"sanchonet", 1, true},
-		{"sanchonet", 2, false},
-	} {
-		require.Equal(t, tc.want, IsPreStakingEpoch(tc.network, tc.epoch),
-			"%s epoch %d", tc.network, tc.epoch)
-	}
-}
-
 // TestAccountLifecycleMismatchesReportsZeroReward proves
 // zero-reward-confirmed reporting: an address Koios answered for with no
 // reward rows is reported via CategoryAcctZeroReward — a dimension
@@ -100,7 +50,7 @@ func TestIsPreStakingEpochIsPerNetwork(t *testing.T) {
 func TestAccountLifecycleMismatchesReportsZeroReward(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -136,20 +86,20 @@ func TestAccountLifecycleMismatchesReportsZeroReward(t *testing.T) {
 // the epoch-over-epoch universe diff: an address present in the current
 // stake epoch's Dingo-committed reward_account_output rows but not the
 // previous stake epoch's is newly registered; the reverse is deregistered.
-// Uses a DatabaseSource fixture with retention-window reporting hidden so
-// the test exercises the lifecycle diff independently of a node's pruning
-// boundary.
+// Uses a real DingoDB (sqlite fixture), not a hand-rolled fake, per this
+// package's existing RewardParitySource test convention
+// (dingo_db_test.go/fetch_accounts_test.go).
 func TestAccountLifecycleMismatchesReportsNewlyRegisteredAndDeregistered(
 	t *testing.T,
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
-	dingo, gdb := openTestDatabaseSource(t)
-	lifecycleSource := lifecycleTestSource{RewardParitySource: dingo}
+	dingo, gdb := openTestDingoDB(t)
+	defer dingo.Close() //nolint:errcheck
 
 	addrOldKey := testPoolKeyHash(t, 0x01)
 	addrBothKey := testPoolKeyHash(t, 0x02)
@@ -183,7 +133,7 @@ func TestAccountLifecycleMismatchesReportsNewlyRegisteredAndDeregistered(
 
 	now := time.Now()
 	mismatches := accountLifecycleMismatches(
-		ctx, cache, lifecycleSource, "preview", 500, 499, currentOutputs, now,
+		ctx, cache, dingo, "preview", 500, 499, currentOutputs, now,
 	)
 
 	wantNewAddr, err := StakeAddressFromCredential(
@@ -231,7 +181,7 @@ func TestAccountLifecycleMismatchesReportsNewlyRegisteredAndDeregistered(
 func TestAccountLifecycleMismatchesZeroRewardRowCountIsBounded(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -276,7 +226,7 @@ func TestAccountLifecycleMismatchesStakeEpochZeroSkipsLifecycleReport(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -293,19 +243,25 @@ func TestAccountLifecycleMismatchesStakeEpochZeroSkipsLifecycleReport(
 func TestAccountLifecycleMismatchesPropagatesDingoErrorAsDBError(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
-	dingo, _ := openTestDatabaseSource(t)
-	lifecycleSource := rewardOutputErrorSource{
-		lifecycleTestSource{RewardParitySource: dingo},
-	}
+	dingo, gdb := openTestDingoDB(t)
+	defer dingo.Close() //nolint:errcheck
+
+	// Simulate a genuine Dingo DB failure (not "no rows") by closing the
+	// underlying connection before it's queried — mirrors
+	// TestCheckAccountsCoverageDBErrorIsNotConflatedWithIncompleteCoverage's
+	// established technique for this exact distinction.
+	sqlDB, err := gdb.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB.Close())
 
 	mismatches := accountLifecycleMismatches(
 		context.Background(),
 		cache,
-		lifecycleSource,
+		dingo,
 		"preview",
 		500,
 		499,
@@ -327,12 +283,12 @@ func TestAccountLifecycleMismatchesReportsMalformedPreviousRowAsDBError(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
-	dingo, gdb := openTestDatabaseSource(t)
-	lifecycleSource := lifecycleTestSource{RewardParitySource: dingo}
+	dingo, gdb := openTestDingoDB(t)
+	defer dingo.Close() //nolint:errcheck
 
 	goodKey := testPoolKeyHash(t, 0x10)
 	badKey := testPoolKeyHash(t, 0x11)
@@ -354,7 +310,7 @@ func TestAccountLifecycleMismatchesReportsMalformedPreviousRowAsDBError(
 
 	ctx := context.Background()
 	mismatches := accountLifecycleMismatches(
-		ctx, cache, lifecycleSource, "preview", 500, 499, nil, time.Now(),
+		ctx, cache, dingo, "preview", 500, 499, nil, time.Now(),
 	)
 
 	var sawDecodeError bool
@@ -385,12 +341,12 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffWhenCurrentRowsFailToDecode
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
-	dingo, gdb := openTestDatabaseSource(t)
-	lifecycleSource := lifecycleTestSource{RewardParitySource: dingo}
+	dingo, gdb := openTestDingoDB(t)
+	defer dingo.Close() //nolint:errcheck
 
 	goodKey := testPoolKeyHash(t, 0x20)
 	badKey := testPoolKeyHash(t, 0x21)
@@ -435,7 +391,7 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffWhenCurrentRowsFailToDecode
 
 	now := time.Now()
 	mismatches := accountLifecycleMismatches(
-		ctx, cache, lifecycleSource, "preview", 500, 499, currentOutputs, now,
+		ctx, cache, dingo, "preview", 500, 499, currentOutputs, now,
 	)
 
 	for _, m := range mismatches {
@@ -470,7 +426,7 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffForPrunableSource(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -515,7 +471,7 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffForPrunableSource(
 func TestAccountLifecycleMismatchesPropagatesCacheErrorAsDBError(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -610,7 +566,7 @@ func TestResolveKoiosAccountUniverseCachedReusesCrawlAcrossEpochs(
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a", "stake_test1b")
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -633,6 +589,12 @@ func TestResolveKoiosAccountUniverseCachedReusesCrawlAcrossEpochs(
 	assert.Equal(t, first, second)
 	assert.Equal(t, int32(1), calls.Load(),
 		"a cached crawl covering the epoch must not be re-fetched")
+
+	// Control: the uncached resolver the observer used to call directly does
+	// crawl again, so the counter above is measuring what it claims to.
+	_, err = ResolveKoiosAccountUniverse(context.Background(), koios)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), calls.Load())
 }
 
 // TestResolveKoiosAccountUniverseCachedRefreshesForNewerEpoch is the other
@@ -646,7 +608,7 @@ func TestResolveKoiosAccountUniverseCachedRefreshesForNewerEpoch(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a")
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -674,7 +636,7 @@ func TestResolveKoiosAccountUniverseCachedRefreshesForNewerEpoch(t *testing.T) {
 func TestAccountUniverseCacheRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -726,7 +688,7 @@ func TestResolveKoiosAccountUniverseCachedWithEmptyCrawl(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls)
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -753,7 +715,7 @@ func TestResolveKoiosAccountUniverseCachedRefusesUnboundedReuse(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a")
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	logger := slog.New(slog.DiscardHandler)
@@ -784,7 +746,7 @@ func TestAccountUniverseStateBackfilledOnUpgrade(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 
 	fetchedAt := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
@@ -797,7 +759,7 @@ func TestAccountUniverseStateBackfilledOnUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cache.Close())
 
-	reopened, err := openTestCache(path, nil)
+	reopened, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer reopened.Close() //nolint:errcheck
 
@@ -950,7 +912,19 @@ func TestAccountComparisonRejectsUnsupportedNetwork(t *testing.T) {
 	t.Parallel()
 
 	cachePath := filepath.Join(t.TempDir(), "cache.db")
-	_, err := CheckEpoch(
+	_, err := Fetch(
+		context.Background(),
+		FetchConfig{Network: "sanchonet", CachePath: cachePath},
+		slog.New(slog.DiscardHandler),
+	)
+	require.ErrorContains(t, err, "unsupported network \"sanchonet\"")
+	_, err = Check(
+		context.Background(),
+		CheckConfig{Network: "sanchonet", CachePath: cachePath},
+		slog.New(slog.DiscardHandler),
+	)
+	require.ErrorContains(t, err, "unsupported network \"sanchonet\"")
+	_, err = CheckEpoch(
 		context.Background(), nil, nil, "sanchonet", 300, 0, true, nil,
 	)
 	require.ErrorContains(t, err, "unsupported network \"sanchonet\"")
@@ -1315,7 +1289,7 @@ func TestCreditedAccountRewardsCarriesPoolID(t *testing.T) {
 
 func newSourceTestCache(t *testing.T) *Cache {
 	t.Helper()
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	return cache
@@ -1721,7 +1695,7 @@ func TestRecordKoiosSourceUnchangedMakesNoRequest(t *testing.T) {
 // start refusing writes to a cache someone else stamped.
 func TestUnclaimedCacheStillWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	owner, err := openTestCache(path, nil)
+	owner, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer owner.Close() //nolint:errcheck
 	_, err = owner.RecordKoiosSource(
@@ -1729,7 +1703,7 @@ func TestUnclaimedCacheStillWrites(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	bystander, err := openTestCache(path, nil)
+	bystander, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer bystander.Close() //nolint:errcheck
 	assert.NoError(t, bystander.CommitAccountRewardsForEpoch(
@@ -1773,7 +1747,7 @@ func TestPreviousInferredDistinguishesAttributionFromRecord(t *testing.T) {
 // computed against — the same mixing, one layer up.
 func TestPinnedSourceRefusesCheckWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	owner, err := openTestCache(path, nil)
+	owner, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer owner.Close() //nolint:errcheck
 	_, err = owner.RecordKoiosSource(
@@ -1782,7 +1756,7 @@ func TestPinnedSourceRefusesCheckWrites(t *testing.T) {
 	require.NoError(t, err)
 
 	// A checker pins whatever is recorded; it has no client to name a source.
-	checker, err := openTestCache(path, nil)
+	checker, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer checker.Close() //nolint:errcheck
 	require.NoError(t, checker.PinRecordedSource("preview"))
@@ -1830,7 +1804,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 		second = "https://second.example/api/v1"
 	)
 	path := filepath.Join(t.TempDir(), "cache.db")
-	owner, err := openTestCache(path, nil)
+	owner, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer owner.Close() //nolint:errcheck
 	_, err = owner.RecordKoiosSource("preview", first, time.Now().UTC())
@@ -1840,7 +1814,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 		LastCheckedAt: time.Now().UTC(), Status: StatusPass,
 	}
 
-	run, err := openTestCache(path, nil)
+	run, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer run.Close() //nolint:errcheck
 	pinned, recorded, err := run.PinKoiosSource("preview", first)
@@ -1854,7 +1828,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 	assert.Error(t, run.UpsertCheckEpochStatus(status),
 		"a re-point after the pin must fail the run's writes")
 
-	late, err := openTestCache(path, nil)
+	late, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer late.Close() //nolint:errcheck
 	pinned, recorded, err = late.PinKoiosSource("preview", first)
@@ -1871,7 +1845,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 // through if an unstamped cache pins nothing at all.
 func TestPinnedUnstampedCacheWritesUntilItIsStamped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	checker, err := openTestCache(path, nil)
+	checker, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer checker.Close() //nolint:errcheck
 	require.NoError(t, checker.PinRecordedSource("preview"))
@@ -1885,7 +1859,7 @@ func TestPinnedUnstampedCacheWritesUntilItIsStamped(t *testing.T) {
 
 	// Another process records the public root explicitly: same oracle, so the
 	// attribution still matches and the check carries on.
-	stamper, err := openTestCache(path, nil)
+	stamper, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer stamper.Close() //nolint:errcheck
 	_, err = stamper.RecordKoiosSource(
@@ -2035,7 +2009,7 @@ func TestRefusedWriteLeavesNoRows(t *testing.T) {
 	now := time.Now().UTC()
 	writes := gatedCacheWrites(network, now)
 
-	first, err := openTestCache(path, nil)
+	first, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer first.Close() //nolint:errcheck
 	_, err = first.RecordKoiosSource(
@@ -2054,7 +2028,7 @@ func TestRefusedWriteLeavesNoRows(t *testing.T) {
 	}
 
 	// A second process re-points the cache, discarding those rows.
-	second, err := openTestCache(path, nil)
+	second, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer second.Close() //nolint:errcheck
 	_, err = second.RecordKoiosSource(
@@ -2810,9 +2784,35 @@ func TestAccountRewardsPendingFold(t *testing.T) {
 	}
 }
 
-// TestDatabaseSourcePropagatesApplyingEpochLookupError prevents a failed E+3
-// lookup from being treated as evidence that rewards are pending: the error
-// must surface instead of reading as a missing applying epoch.
+// TestDingoDBPropagatesApplyingEpochLookupError prevents a failed E+3 lookup
+// from being treated as evidence that rewards are pending. The pending flag is
+// only valid for a missing epoch row; a database failure must reach the caller.
+func TestDingoDBPropagatesApplyingEpochLookupError(t *testing.T) {
+	t.Parallel()
+
+	db, gdb := openTestDingoDB(t)
+	pool := testPoolKeyHash(t, 0x41)
+	require.NoError(t, gdb.Exec(
+		`INSERT INTO reward_pool_input (pool_key_hash, epoch, delegated_stake, delegator_count)
+		 VALUES (?, ?, ?, ?)`,
+		pool,
+		9,
+		"1000",
+		1,
+	).Error)
+	require.NoError(t, gdb.Exec(
+		`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
+		[]byte{0x01}, 100, 1,
+	).Error)
+	require.NoError(t, gdb.Exec(`DROP TABLE epoch`).Error)
+
+	_, err := db.GetPoolEpochDataMap(context.Background(), 9, 10)
+	require.ErrorContains(t, err, "epoch lookup")
+}
+
+// TestDatabaseSourcePropagatesApplyingEpochLookupError covers the same
+// contract through the in-process source. Both RewardParitySource
+// implementations must fail closed when their E+3 lookup cannot run.
 func TestDatabaseSourcePropagatesApplyingEpochLookupError(t *testing.T) {
 	t.Parallel()
 
@@ -2837,13 +2837,34 @@ func TestDatabaseSourcePropagatesApplyingEpochLookupError(t *testing.T) {
 func TestMissingApplyingEpochIsThePendingCase(t *testing.T) {
 	t.Parallel()
 
-	t.Run("database source", func(t *testing.T) {
-		db := newTestDatabaseSourceDB(t)
-		source, err := NewDatabaseSource(db)
-		require.NoError(t, err)
-		gdb := sourceSQLDB(t, db)
+	t.Run("standalone source", func(t *testing.T) {
+		db, gdb := openTestDingoDB(t)
 		pool := testPoolKeyHash(t, 0x43)
-		require.NoError(t, gdb.Create(&models.RewardPoolInput{
+		require.NoError(t, gdb.Exec(
+			`INSERT INTO reward_pool_input (pool_key_hash, epoch, delegated_stake, delegator_count)
+			 VALUES (?, ?, ?, ?)`,
+			pool,
+			9,
+			"1000",
+			1,
+		).Error)
+		require.NoError(t, gdb.Exec(
+			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
+			[]byte{0x01}, 100, 1,
+		).Error)
+
+		m, err := db.GetPoolEpochDataMap(context.Background(), 9, 10)
+		require.NoError(t, err)
+		data, ok := m[hex.EncodeToString(pool)]
+		require.True(t, ok)
+		require.True(t, data.RewardsPending)
+	})
+
+	t.Run("in-process source", func(t *testing.T) {
+		db := newTestDatabaseSourceDB(t)
+		sqlDB := sourceSQLDB(t, db)
+		pool := testPoolKeyHash(t, 0x44)
+		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
 			PoolKeyHash:    pool,
 			Epoch:          9,
 			DelegatedStake: types.Uint64(1000),
@@ -2851,6 +2872,8 @@ func TestMissingApplyingEpochIsThePendingCase(t *testing.T) {
 		}).Error)
 		setSourceTip(t, db, []byte{0x01}, 100)
 
+		source, err := NewDatabaseSource(db)
+		require.NoError(t, err)
 		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
 		require.NoError(t, err)
 		data, ok := m[hex.EncodeToString(pool)]
@@ -2862,20 +2885,38 @@ func TestMissingApplyingEpochIsThePendingCase(t *testing.T) {
 func TestPositiveSlotWithoutTipHashIsNotPending(t *testing.T) {
 	t.Parallel()
 
-	t.Run("database source", func(t *testing.T) {
-		db := newTestDatabaseSourceDB(t)
-		source, err := NewDatabaseSource(db)
-		require.NoError(t, err)
-		gdb := sourceSQLDB(t, db)
+	t.Run("standalone source", func(t *testing.T) {
+		db, gdb := openTestDingoDB(t)
 		pool := testPoolKeyHash(t, 0x45)
-		require.NoError(t, gdb.Create(&models.RewardPoolInput{
-			PoolKeyHash:    pool,
-			Epoch:          9,
-			DelegatedStake: types.Uint64(1000),
-			DelegatorCount: 1,
+		require.NoError(t, gdb.Exec(
+			`INSERT INTO reward_pool_input (pool_key_hash, epoch, delegated_stake, delegator_count)
+			 VALUES (?, ?, ?, ?)`,
+			pool,
+			9,
+			"1000",
+			1,
+		).Error)
+		require.NoError(t, gdb.Exec(
+			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
+			[]byte{}, 100, 1,
+		).Error)
+
+		m, err := db.GetPoolEpochDataMap(context.Background(), 9, 10)
+		require.NoError(t, err)
+		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
+	})
+
+	t.Run("in-process source", func(t *testing.T) {
+		db := newTestDatabaseSourceDB(t)
+		sqlDB := sourceSQLDB(t, db)
+		pool := testPoolKeyHash(t, 0x46)
+		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
+			PoolKeyHash: pool, Epoch: 9, DelegatedStake: types.Uint64(1000), DelegatorCount: 1,
 		}).Error)
 		setSourceTip(t, db, []byte{}, 100)
 
+		source, err := NewDatabaseSource(db)
+		require.NoError(t, err)
 		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
 		require.NoError(t, err)
 		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
@@ -2885,19 +2926,36 @@ func TestPositiveSlotWithoutTipHashIsNotPending(t *testing.T) {
 func TestZeroSlotWithTipHashIsNotPending(t *testing.T) {
 	t.Parallel()
 
-	t.Run("database source", func(t *testing.T) {
-		db := newTestDatabaseSourceDB(t)
-		source, err := NewDatabaseSource(db)
-		require.NoError(t, err)
-		gdb := sourceSQLDB(t, db)
+	t.Run("standalone source", func(t *testing.T) {
+		db, gdb := openTestDingoDB(t)
 		pool := testPoolKeyHash(t, 0x47)
-		require.NoError(t, gdb.Create(&models.RewardPoolInput{
-			PoolKeyHash:    pool,
-			Epoch:          9,
-			DelegatedStake: types.Uint64(1000),
-			DelegatorCount: 1,
+		require.NoError(t, gdb.Exec(
+			`INSERT INTO reward_pool_input (pool_key_hash, epoch, delegated_stake, delegator_count)
+			 VALUES (?, ?, ?, ?)`,
+			pool,
+			9,
+			"1000",
+			1,
+		).Error)
+		require.NoError(t, gdb.Exec(
+			`INSERT INTO tip (hash, slot, block_number) VALUES (?, ?, ?)`,
+			[]byte{0x01}, 0, 1,
+		).Error)
+		m, err := db.GetPoolEpochDataMap(context.Background(), 9, 10)
+		require.NoError(t, err)
+		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
+	})
+
+	t.Run("in-process source", func(t *testing.T) {
+		db := newTestDatabaseSourceDB(t)
+		sqlDB := sourceSQLDB(t, db)
+		pool := testPoolKeyHash(t, 0x48)
+		require.NoError(t, sqlDB.Create(&models.RewardPoolInput{
+			PoolKeyHash: pool, Epoch: 9, DelegatedStake: types.Uint64(1000), DelegatorCount: 1,
 		}).Error)
 		setSourceTip(t, db, []byte{0x01}, 0)
+		source, err := NewDatabaseSource(db)
+		require.NoError(t, err)
 		m, err := source.GetPoolEpochDataMap(context.Background(), 9, 10)
 		require.NoError(t, err)
 		require.False(t, m[hex.EncodeToString(pool)].RewardsPending)
@@ -3126,7 +3184,7 @@ func testSchema(includePools bool) []string {
 		`CREATE TABLE reward_ada_pots (id INTEGER PRIMARY KEY AUTOINCREMENT, epoch INTEGER NOT NULL UNIQUE, treasury TEXT NOT NULL, reserves TEXT NOT NULL, fees TEXT NOT NULL, rewards TEXT NOT NULL, captured_slot INTEGER NOT NULL DEFAULT 0)`,
 		// reward_account_output is created unconditionally (not gated behind
 		// includePools) — it's a cheap CREATE TABLE and is independent of the
-		// per-pool reward tables; TestDatabaseSourceGetRewardAccountOutputs seeds no
+		// per-pool reward tables; TestDingoDBGetRewardAccountOutputs seeds no
 		// pool rows at all, so gating this behind includePools would force
 		// that test to opt into unrelated schema it doesn't use.
 		// epoch and pparams mirror Dingo's real metadata schema (column
@@ -3136,13 +3194,13 @@ func testSchema(includePools bool) []string {
 		`CREATE TABLE epoch (nonce BLOB, evolving_nonce BLOB, candidate_nonce BLOB, last_epoch_block_nonce BLOB, id INTEGER PRIMARY KEY AUTOINCREMENT, epoch_id INTEGER, start_slot INTEGER, era_id INTEGER, slot_length INTEGER, length_in_slots INTEGER)`,
 		`CREATE UNIQUE INDEX idx_epoch_epoch_id ON epoch(epoch_id)`,
 		`CREATE TABLE pparams (cbor BLOB, id INTEGER PRIMARY KEY AUTOINCREMENT, added_slot INTEGER, epoch INTEGER, era_id INTEGER)`,
-		// sync_state backs DatabaseSource.GetEarliestAvailableEpoch's read of the
+		// sync_state backs DingoDB.GetEarliestAvailableEpoch's read of the
 		// mithril_ledger_slot boundary -- created
 		// unconditionally like epoch/pparams above, since a check run reads
 		// it regardless of whether the test seeds a boundary row.
 		`CREATE TABLE sync_state (sync_key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 		`CREATE TABLE reward_account_output (staking_key BLOB NOT NULL, pool_key_hash BLOB NOT NULL, reward_type TEXT NOT NULL, id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, credential_tag INTEGER NOT NULL DEFAULT 0, amount TEXT NOT NULL, spendable BOOLEAN NOT NULL, guarded BOOLEAN NOT NULL DEFAULT FALSE, captured_slot INTEGER NOT NULL, boundary_slot INTEGER NOT NULL, UNIQUE (epoch, credential_tag, staking_key, pool_key_hash, reward_type))`,
-		// The pool certificate tables back DatabaseSource.GetPoolsRetiredByEpoch.
+		// The pool certificate tables back DingoDB.GetPoolsRetiredByEpoch.
 		// Created unconditionally for the same reason as
 		// reward_account_output: they are cheap, independent of the reward
 		// tables, and a checkEpoch run reads them for every epoch whether
@@ -3151,7 +3209,7 @@ func testSchema(includePools bool) []string {
 		`CREATE TABLE pool_registration (id INTEGER PRIMARY KEY AUTOINCREMENT, pool_id INTEGER NOT NULL, pool_key_hash BLOB NOT NULL, certificate_id INTEGER, added_slot INTEGER NOT NULL)`,
 		`CREATE TABLE pool_retirement (id INTEGER PRIMARY KEY AUTOINCREMENT, pool_id INTEGER NOT NULL, pool_key_hash BLOB NOT NULL, certificate_id INTEGER, epoch INTEGER NOT NULL, added_slot INTEGER NOT NULL)`,
 		// The proposal and reward-credit journal tables back
-		// DatabaseSource.GetProposalDepositRefunds, which every per-account
+		// DingoDB.GetProposalDepositRefunds, which every per-account
 		// comparison reads. Only the columns that read names are modeled.
 		`CREATE TABLE governance_proposal (id INTEGER PRIMARY KEY AUTOINCREMENT, tx_hash BLOB NOT NULL, action_index INTEGER NOT NULL DEFAULT 0, action_type INTEGER NOT NULL DEFAULT 0, gov_action_cbor BLOB, deposit TEXT, return_address BLOB, enacted_epoch INTEGER, enacted_slot INTEGER, ratified_epoch INTEGER, deleted_slot INTEGER)`,
 		`CREATE TABLE governance_proposal_drop (proposal_id INTEGER PRIMARY KEY, dropped_epoch INTEGER, dropped_slot INTEGER)`,

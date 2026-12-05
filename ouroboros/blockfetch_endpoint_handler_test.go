@@ -97,7 +97,7 @@ func TestBlockfetchServerRequestRangeRejectsInvalidEnd(t *testing.T) {
 			start := point(0)
 			validEnd := point(0)
 			invalidEnd := test.end(blocks)
-			ledgerState.SetTipForTesting(ochainsync.Tip{
+			publishTestAppliedTip(t, ledgerState, ochainsync.Tip{
 				Point:       validEnd,
 				BlockNumber: blocks[0].BlockNumber(),
 			})

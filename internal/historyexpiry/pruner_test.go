@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
@@ -285,8 +286,8 @@ func TestPrunerResumesFromDurableCursorAfterRestart(t *testing.T) {
 		"a newly eligible block above the cursor must be expired")
 }
 
-// A block whose expiry fails must stay inside the next round's range even
-// when later blocks succeed.
+// A failed block stays in the next round's scan even after earlier blocks
+// expire.
 func TestPrunerCursorDoesNotPassFailedBlock(t *testing.T) {
 	t.Parallel()
 	db := newTestDB(t)
@@ -295,12 +296,11 @@ func TestPrunerCursorDoesNotPassFailedBlock(t *testing.T) {
 	insertTestBlock(t, db, 3, 0x03)
 
 	p := newTestPruner(db, 10, 5)
-	realExpire := p.expire
-	p.expire = func(ctx context.Context, b *database.BlobBlockResult) error {
-		if b.Slot == 2 {
-			return errors.New("injected")
+	p.config.BeforeExpire = func(_ context.Context, slot uint64, _ []byte) error {
+		if slot == 2 {
+			return errors.New("indexer still needs the block")
 		}
-		return realExpire(ctx, b)
+		return nil
 	}
 	p.prune(context.Background())
 	assert.False(t, blockIsExpired(t, db, 2, failing))
@@ -555,6 +555,22 @@ func TestPrunerDropsHeldBlockThatIsGone(t *testing.T) {
 		"blocks after the missing one still expire")
 }
 
+type rejectHeldBlocksStore struct {
+	blob.BlobStore
+	reject bool
+	writes int
+}
+
+func (s *rejectHeldBlocksStore) Set(txn types.Txn, key, value []byte) error {
+	if string(key) == types.ChainStateKeyPrefix+database.HistoryExpiryHeldKey {
+		s.writes++
+		if s.reject {
+			return errors.New("held block write refused")
+		}
+	}
+	return s.BlobStore.Set(txn, key, value)
+}
+
 // A failed write of the held blocks leaves the cursor where it was, so the
 // blocks that were not recorded stay inside the next round's scan instead of
 // being passed and never rechecked.
@@ -563,8 +579,13 @@ func TestPrunerKeepsCursorWhenHeldBlocksAreNotSaved(t *testing.T) {
 	db := newTestDB(t)
 	heldHash := insertTestBlock(t, db, 8, 0x08)
 	insertTestBlock(t, db, 9, 0x09)
-	var failWrites atomic.Bool
-	failWrites.Store(true)
+	store := &rejectHeldBlocksStore{BlobStore: db.Blob(), reject: true}
+	_, drain := db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := db.SetBlobStore(store.BlobStore)
+		drain()
+	})
 	pruner := NewPruner(PrunerConfig{
 		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
 		DB:          db,
@@ -573,21 +594,18 @@ func TestPrunerKeepsCursorWhenHeldBlocksAreNotSaved(t *testing.T) {
 			return slot == 8, nil
 		},
 	})
-	realPersist := pruner.persistHeld
-	pruner.persistHeld = func(held []database.HeldBlock) error {
-		if failWrites.Load() {
-			return errors.New("injected")
-		}
-		return realPersist(held)
-	}
-
-	pruner.prune(context.Background())
+	pruner.prune(t.Context())
+	require.Equal(t, 1, store.writes)
+	held, err := db.HistoryExpiryHeld()
+	require.NoError(t, err)
+	require.Empty(t, held)
 	assert.Zero(t, pruner.loadCursor(),
 		"the cursor passed a block that was never recorded as held")
 
-	failWrites.Store(false)
-	pruner.prune(context.Background())
-	held, err := db.HistoryExpiryHeld()
+	store.reject = false
+	pruner.prune(t.Context())
+	require.Equal(t, 2, store.writes)
+	held, err = db.HistoryExpiryHeld()
 	require.NoError(t, err)
 	require.Len(t, held, 1, "the block is recorded once the write succeeds")
 	assert.False(t, blockIsExpired(t, db, 8, heldHash))

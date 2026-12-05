@@ -263,7 +263,7 @@ func newLedgerLagFixtureWith(
 			m = pool.Mempool
 		}
 	} else {
-		m, err = NewMempool(cfg)
+		m, err = newTestFIFOMempool(cfg)
 	}
 	require.NoError(t, err)
 	t.Cleanup(func() {

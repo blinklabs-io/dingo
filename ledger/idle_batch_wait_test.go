@@ -20,12 +20,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -39,42 +38,39 @@ import (
 // new header admission and a fetch round trip. The pass must apply what it
 // gathered instead of spending the coalescing wait.
 //
-// The retry interval is minutes, so a pass that enters the wait is still
-// asleep when the receive deadline expires.
+// The reader must publish the block without advancing the retry clock.
 func TestLedgerReadChainIteratorAppliesWhenNoQueuedHeaderCanExtendBatch(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level gatherCoalesce* seams.
-	shrinkGatherCoalesceRetryInterval(t, 10*time.Minute, 10)
+	t.Parallel()
 
-	block, point := buildDecodableTestBlock(t, 10, 1)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{
-		ctx:    ctx,
-		script: []*chain.ChainIteratorResult{{Point: point, Block: block}},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		block, point := buildDecodableTestBlock(t, 10, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{
+			ctx:    ctx,
+			script: []*chain.ChainIteratorResult{{Point: point, Block: block}},
+		}
 
-	ls := &LedgerState{
-		chain:  &chain.Chain{},
-		config: LedgerStateConfig{Logger: testLogger()},
-	}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
-	require.Zero(t, ls.chain.HeaderCount())
+		ls := &LedgerState{
+			chain:  newHeaderQueueChain(t),
+			config: LedgerStateConfig{Logger: testLogger()},
+		}
+		ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		require.Zero(t, ls.chain.HeaderCount())
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		resultCh := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
+
+		result := receiveGatherResult(t, resultCh, "a pass with no queued header entered the coalescing wait")
+
+		require.NoError(t, result.err)
+		require.Len(t, result.blocks, 1)
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, 10*time.Second,
-		"a pass with no queued header left waited for blocks that cannot "+
-			"arrive instead of applying the block it gathered",
-	)
-	require.NoError(t, result.err)
-	require.Len(t, result.blocks, 1)
-	close(result.done)
 }
 
 // TestLedgerReadChainIteratorCoalescesWhileHeadersRemainQueued is the other
@@ -83,65 +79,60 @@ func TestLedgerReadChainIteratorAppliesWhenNoQueuedHeaderCanExtendBatch(
 func TestLedgerReadChainIteratorCoalescesWhileHeadersRemainQueued(
 	t *testing.T,
 ) {
-	// Not t.Parallel: swaps the package-level gatherCoalesce* seams.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 100)
+	t.Parallel()
 
-	block1, point1 := buildDecodableTestBlock(t, 10, 1)
-	block2, point2 := buildDecodableTestBlock(t, 20, 2)
-	block3, point3 := buildDecodableTestBlock(t, 30, 3)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	iter := &scriptedGapLedgerReadIterator{
-		ctx: ctx,
-		script: []*chain.ChainIteratorResult{
-			{Point: point1, Block: block1},
-			nil, nil,
-			{Point: point2, Block: block2},
-			nil,
-			{Point: point3, Block: block3},
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		block1, point1 := buildDecodableTestBlock(t, 10, 1)
+		block2, point2 := buildDecodableTestBlock(t, 20, 2)
+		block3, point3 := buildDecodableTestBlock(t, 30, 3)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		iter := &scriptedGapLedgerReadIterator{
+			ctx: ctx,
+			script: []*chain.ChainIteratorResult{
+				{Point: point1, Block: block1},
+				nil, nil,
+				{Point: point2, Block: block2},
+				nil,
+				{Point: point3, Block: block3},
+			},
+		}
 
-	testChain := &chain.Chain{}
-	require.NoError(t, testChain.AddBlockHeader(context.Background(),
-		mockHeader{
-			hash:        lcommon.NewBlake2b256([]byte("queued")),
-			prevHash:    lcommon.NewBlake2b256(nil),
-			blockNumber: 1,
-			slot:        40,
-		}))
-	ls := &LedgerState{
-		chain:  testChain,
-		config: LedgerStateConfig{Logger: testLogger()},
-	}
-	ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
+		testChain := newHeaderQueueChain(t)
+		require.NoError(t, testChain.AddBlockHeader(context.Background(),
+			mockHeader{
+				hash:        lcommon.NewBlake2b256([]byte("queued")),
+				prevHash:    lcommon.NewBlake2b256(nil),
+				blockNumber: 1,
+				slot:        40,
+			}))
+		ls := &LedgerState{
+			chain:  testChain,
+			config: LedgerStateConfig{Logger: testLogger()},
+		}
+		ls.advanceUpstreamTipSlot(farUpstreamTipSlot)
 
-	resultCh := make(chan readChainResult, 1)
-	runReaderUntilCleanup(t, cancel, func() {
-		ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		resultCh := make(chan readChainResult, 1)
+		start := time.Now()
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, resultCh)
+		})
+
+		result := receiveGatherResultAt(
+			t, resultCh, start, gatherCoalesceGapWait+3*gatherCoalesceRetryInterval,
+			"authorized bodies did not coalesce",
+		)
+
+		require.NoError(t, result.err)
+		require.Len(t, result.blocks, 3,
+			"gaps must still coalesce while a queued header can extend the batch")
+		close(result.done)
 	})
-
-	result := testutil.RequireReceive(
-		t, resultCh, testutil.AsyncWait,
-		"reader never delivered a batch",
-	)
-	require.NoError(t, result.err)
-	require.Len(t, result.blocks, 3,
-		"gaps must still coalesce while a queued header can extend the batch")
-	close(result.done)
 }
 
-type idleFlushTimer struct {
-	delay    time.Duration
-	callback func()
-}
-
-type idleFlushHarness struct {
+type queuedFlushHarness struct {
 	ls       *LedgerState
 	conn     ouroboros.ConnectionId
-	clock    atomic.Int64
-	base     time.Time
-	timers   chan idleFlushTimer
 	requests chan queuedFlushTestRequest
 	prevHash lcommon.Blake2b256
 	next     uint64
@@ -149,23 +140,21 @@ type idleFlushHarness struct {
 	last     ocommon.Point
 }
 
-func newIdleFlushHarness(t *testing.T) *idleFlushHarness {
+func newQueuedFlushHarness(t *testing.T) *queuedFlushHarness {
 	t.Helper()
-	h := &idleFlushHarness{
+	h := &queuedFlushHarness{
 		conn: ouroboros.ConnectionId{
 			LocalAddr:  &net.TCPAddr{Port: 6000},
 			RemoteAddr: &net.TCPAddr{Port: 3001},
 		},
-		base:     time.Unix(1_000_000, 0),
-		timers:   make(chan idleFlushTimer, 16),
 		requests: make(chan queuedFlushTestRequest, 4),
 		prevHash: lcommon.NewBlake2b256(nil),
 		next:     1,
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	h.ls = &LedgerState{
 		ctx:   ctx,
-		chain: &chain.Chain{},
+		chain: newHeaderQueueChain(t),
 		config: LedgerStateConfig{
 			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
@@ -179,15 +168,6 @@ func newIdleFlushHarness(t *testing.T) *idleFlushHarness {
 				return 1, nil
 			},
 		},
-	}
-	h.ls.queuedBlockfetchNow = func() time.Time {
-		return h.base.Add(time.Duration(h.clock.Load()))
-	}
-	h.ls.queuedBlockfetchSchedule = func(
-		delay time.Duration, callback func(),
-	) func() {
-		h.timers <- idleFlushTimer{delay: delay, callback: callback}
-		return func() {}
 	}
 	t.Cleanup(func() {
 		h.ls.closed.Store(true)
@@ -203,13 +183,19 @@ func newIdleFlushHarness(t *testing.T) *idleFlushHarness {
 	return h
 }
 
-func (h *idleFlushHarness) at(offset time.Duration) {
-	h.clock.Store(int64(offset))
+func (h *queuedFlushHarness) pendingFlush() (*queuedBlockfetchFlush, *time.Timer) {
+	h.ls.queuedBlockfetchFlushMu.Lock()
+	defer h.ls.queuedBlockfetchFlushMu.Unlock()
+	flush := h.ls.queuedBlockfetchFlush
+	if flush == nil {
+		return nil, nil
+	}
+	return flush, flush.timer
 }
 
 // admit delivers the next header far behind the peer tip, so it queues below
 // the batch threshold and arms the accumulation flush.
-func (h *idleFlushHarness) admit(t *testing.T) {
+func (h *queuedFlushHarness) admit(t *testing.T) {
 	t.Helper()
 	i := h.next
 	h.next++
@@ -232,73 +218,60 @@ func (h *idleFlushHarness) admit(t *testing.T) {
 	h.last, h.prevHash = point, hash
 }
 
-func (h *idleFlushHarness) fire(t *testing.T, timer idleFlushTimer) {
-	t.Helper()
-	timer.callback()
-	h.ls.blockfetchContinuationWG.Wait()
-}
-
-// TestQueuedBlockfetchFlushFiresOnQuietHeaderInflow covers a queue that stops
-// growing: one header admitted with nothing in flight and no further header
-// behind it. The flush must not hold that header for the full maximum wait.
+// TestQueuedBlockfetchFlushFiresOnQuietHeaderInflow covers a single header
+// whose queue stops growing. The idle deadline must start its request.
 func TestQueuedBlockfetchFlushFiresOnQuietHeaderInflow(t *testing.T) {
 	t.Parallel()
-	h := newIdleFlushHarness(t)
-	h.at(0)
-	h.admit(t)
-	require.Equal(t, 1, h.ls.chain.HeaderCount())
-	timer := testutil.RequireReceive(t, h.timers, time.Second,
-		"header admission must arm the accumulation flush")
-	require.Less(t, timer.delay, queuedBlockfetchMaxWait,
-		"a single quiet header must not wait out the full maximum")
 
-	h.at(timer.delay)
-	h.fire(t, timer)
-	request := testutil.RequireReceive(t, h.requests, time.Second,
-		"a queue with no header inflow must fetch once the stream is idle")
-	require.Equal(t, h.conn, request.conn)
-	require.Equal(t, h.first, request.start)
-	require.Equal(t, h.first, request.end)
-	require.Empty(t, h.timers)
+	synctest.Test(t, func(t *testing.T) {
+		h := newQueuedFlushHarness(t)
+		h.admit(t)
+		require.Equal(t, 1, h.ls.chain.HeaderCount())
+
+		time.Sleep(queuedBlockfetchIdleWait - time.Nanosecond)
+		synctest.Wait()
+		require.Empty(t, h.requests, "the idle interval has not elapsed")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Len(t, h.requests, 1, "the idle deadline must start the request")
+		request := <-h.requests
+		require.Equal(t, h.conn, request.conn)
+		require.Equal(t, h.first, request.start)
+		require.Equal(t, h.first, request.end)
+		pending, _ := h.pendingFlush()
+		require.Nil(t, pending)
+	})
 }
 
-// TestQueuedBlockfetchFlushKeepsAccumulatingSteadyInflow keeps the batching
-// the flush exists for: while headers keep arriving the queue is not flushed
-// at the idle interval, and the first deadline still bounds the whole
-// accumulation however steady the stream.
+// TestQueuedBlockfetchFlushKeepsAccumulatingSteadyInflow covers a queue
+// growing faster than the idle interval. It still flushes at the first
+// header's maximum deadline.
 func TestQueuedBlockfetchFlushKeepsAccumulatingSteadyInflow(t *testing.T) {
 	t.Parallel()
-	h := newIdleFlushHarness(t)
-	h.at(0)
-	h.admit(t)
-	timer := testutil.RequireReceive(t, h.timers, time.Second,
-		"header admission must arm the accumulation flush")
 
-	step := queuedBlockfetchIdleWait / 2
-	due := timer.delay
-	nextHeader := step
-	for {
-		for nextHeader < due {
-			h.at(nextHeader)
+	synctest.Test(t, func(t *testing.T) {
+		h := newQueuedFlushHarness(t)
+		start := time.Now()
+		h.admit(t)
+		step := queuedBlockfetchIdleWait / 2
+		for elapsed := step; elapsed < queuedBlockfetchMaxWait; elapsed += step {
+			time.Sleep(step)
+			synctest.Wait()
+			require.Empty(t, h.requests, "a growing queue is still accumulating")
 			h.admit(t)
-			nextHeader += step
 		}
-		h.at(due)
-		h.fire(t, timer)
-		if due >= queuedBlockfetchMaxWait {
-			break
-		}
-		require.Empty(t, h.requests,
-			"a growing queue must keep accumulating past the idle interval")
-		timer = testutil.RequireReceive(t, h.timers, time.Second,
-			"an early wake on a growing queue must re-arm the flush")
-		due += timer.delay
-		require.LessOrEqual(t, due, queuedBlockfetchMaxWait,
-			"re-arming must never push past the first deadline")
-	}
-	request := testutil.RequireReceive(t, h.requests, time.Second,
-		"a steady stream must still fetch at the first deadline")
-	require.Equal(t, h.first, request.start)
-	require.Equal(t, h.last, request.end)
-	require.Empty(t, h.timers)
+
+		time.Sleep(queuedBlockfetchMaxWait - time.Since(start) - time.Nanosecond)
+		synctest.Wait()
+		require.Empty(t, h.requests, "the first maximum deadline is still pending")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Len(t, h.requests, 1, "the first deadline must start the request")
+		request := <-h.requests
+		require.Equal(t, h.conn, request.conn)
+		require.Equal(t, h.first, request.start)
+		require.Equal(t, h.last, request.end)
+		pending, _ := h.pendingFlush()
+		require.Nil(t, pending)
+	})
 }

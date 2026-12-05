@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/kesagent"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -28,8 +29,7 @@ import (
 )
 
 // twoPoolSignNode is a node forging for two pools, each signing through its
-// own KES agent in sign mode. Every reload builds a fakeSignClient through
-// first's factory, whichever pool it is for.
+// own remote KES agent in sign mode.
 type twoPoolSignNode struct {
 	first, second *signModeReloadNode
 	pp            *poolProducer
@@ -40,17 +40,18 @@ func newTwoPoolSignNode(t *testing.T) *twoPoolSignNode {
 	first := newSignModeReloadNode(t, 1)
 	second := newSignModeReloadNode(t, 1)
 	first.config.promRegistry = prometheus.NewRegistry()
-	pool := func(s *signModeReloadNode, socket string) BlockProducerPool {
+	pool := func(s *signModeReloadNode) BlockProducerPool {
 		return BlockProducerPool{
 			ShelleyVRFKey:                 s.config.shelleyVRFKey,
 			ShelleyOperationalCertificate: s.opcertPath,
-			ShelleyKESAgentSocket:         socket,
+			ShelleyKESAgentAddress:        s.config.shelleyKESAgentAddress,
+			ShelleyKESAgentPlaintext:      true,
 			ShelleyKESAgentMode:           kesagent.ModeSign,
 		}
 	}
 	first.config.blockProducerPools = []BlockProducerPool{
-		pool(first, "/run/kes-agent-a.sock"),
-		pool(second, "/run/kes-agent-b.sock"),
+		pool(first),
+		pool(second),
 	}
 	pp := &poolProducer{
 		index:          1,
@@ -60,6 +61,7 @@ func newTwoPoolSignNode(t *testing.T) *twoPoolSignNode {
 		kesAgentClient: second.initial,
 	}
 	first.multiPool.producers = []*poolProducer{pp}
+	t.Cleanup(func() { pp.keySource(first.Node).closeKESAgentClient() })
 	return &twoPoolSignNode{first: first, second: second, pp: pp}
 }
 
@@ -97,7 +99,8 @@ func TestReloadReportsUnchangedOnlyWhenEveryPoolIsUnchanged(t *testing.T) {
 		n.first.reloadEveryPool(0, true, noLedgerCheck, false),
 		errCredentialsUnchanged,
 	)
-	require.Empty(t, n.first.builtClients())
+	n.first.requireNoReloadAdmission(t)
+	n.second.requireNoReloadAdmission(t)
 }
 
 // startLoops gives the node a ledger for the reload clock and starts its
@@ -187,7 +190,9 @@ func TestRestartedReloadLoopsServeRebuiltPools(t *testing.T) {
 	n.first.multiPool.mu.Lock()
 	n.first.multiPool.producers = []*poolProducer{rebuilt}
 	n.first.multiPool.mu.Unlock()
+	t.Cleanup(func() { rebuilt.keySource(n.first.Node).closeKESAgentClient() })
 	n.first.startKeyReloadLoops(n.first.credentialWatchBaseline())
+	t.Cleanup(n.first.stopKeyReloadLoops)
 
 	offer := rebuilt.keySource(n.first.Node).onNewerOpCert
 	require.NotNil(t, offer, "the rebuilt pool has no newer opcert hook")
@@ -231,6 +236,8 @@ func TestKeyWatchCoversEveryPool(t *testing.T) {
 func TestKeyWatchRunsWhileAnyPoolCanReload(t *testing.T) {
 	t.Parallel()
 	n := newTwoPoolSignNode(t)
+	n.first.config.blockProducerPools[0].ShelleyKESAgentAddress = ""
+	n.first.config.blockProducerPools[0].ShelleyKESAgentSocket = "/run/kes-agent-a.sock"
 	n.first.config.blockProducerPools[0].ShelleyKESAgentMode = kesagent.ModeServeKey
 	n.first.config.shelleyKeyWatchInterval = time.Millisecond
 	n.startLoops(t)
@@ -253,6 +260,8 @@ func TestKeyWatchRunsWhileAnyPoolCanReload(t *testing.T) {
 func newServeKeyAndSignPoolNode(t *testing.T) *twoPoolSignNode {
 	t.Helper()
 	n := newTwoPoolSignNode(t)
+	n.first.config.blockProducerPools[0].ShelleyKESAgentAddress = ""
+	n.first.config.blockProducerPools[0].ShelleyKESAgentSocket = "/run/kes-agent-a.sock"
 	n.first.config.blockProducerPools[0].ShelleyKESAgentMode = kesagent.ModeServeKey
 	return n
 }
@@ -349,23 +358,15 @@ func TestAgentSignReloadOfAnotherPoolContactsTheAgentOutsideTheLifecycleGates(
 				t,
 				&start,
 			).ledgerState
-			gateFree := false
-			n.first.onPrepare = func() {
-				if n.first.liveLifecycleMu.TryLock() {
-					gateFree = true
-					n.first.liveLifecycleMu.Unlock()
-				}
-			}
+			gate := n.second.agent.observeGate(n.first.Node)
 
 			require.NoError(t, tc.reload(t, n))
 
 			n.second.requireLiveCounter(t, 2)
 			n.first.requireLiveCounter(t, 1)
-			built := n.first.builtClients()
-			require.Len(t, built, 1)
-			require.Same(t, built[0], n.pp.kesAgentClient)
+			n.second.requireInstalledClient(t, n.pp.kesAgentClient, 1)
 			require.Same(t, n.first.initial, n.first.kesAgentClient)
-			require.True(t, gateFree,
+			require.True(t, dingotestutil.RequireReceive(t, gate, time.Second, "gate state during admission"),
 				"the agent must be checked before the lifecycle gates are taken")
 		})
 	}
@@ -412,8 +413,8 @@ func TestAgentSignReloadRefusesAnotherPoolsChangedVRFKey(t *testing.T) {
 			require.ErrorContains(t, err, "pool "+n.pp.poolID)
 			require.ErrorContains(t, err, "VRF key file no longer matches")
 			require.NotErrorIs(t, err, errCredentialsUnchanged)
-			require.Empty(t, n.first.builtClients(),
-				"a VRF change must be refused before the agent is contacted")
+			n.first.requireNoReloadAdmission(t)
+			n.second.requireNoReloadAdmission(t)
 			n.second.requireLiveCounter(t, 1)
 			n.first.requireLiveCounter(t, 1)
 			require.Same(t, n.second.initial, n.pp.kesAgentClient)

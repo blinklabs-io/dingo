@@ -411,7 +411,6 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		txn,
 		levels,
 		offsets,
-		ls.afterEndorserOffsetBatch,
 	); err != nil {
 		return 0, 0, &leiosEndorserBlockStorageError{
 			err: fmt.Errorf("store endorser block offsets: %w", err),
@@ -622,9 +621,6 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			})
 		} else {
 			txn.AfterCommit(func() {
-				if ls.beforeTransactionApplyPublish != nil {
-					ls.beforeTransactionApplyPublish()
-				}
 				for _, event := range applyEvents {
 					ls.publishTransactionEvent(ctx, event)
 				}
@@ -2268,9 +2264,6 @@ func (ls *LedgerState) publishUntickedClosureAfterCommit(
 		}
 		ls.untickedClosure = nil
 		ls.Unlock()
-		if ls.beforeTransactionApplyPublish != nil {
-			ls.beforeTransactionApplyPublish()
-		}
 		for _, evt := range pending.events {
 			ls.publishTransactionEventOnly(ctx, evt)
 		}

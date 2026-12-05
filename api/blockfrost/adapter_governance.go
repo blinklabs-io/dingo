@@ -375,7 +375,7 @@ func (a *NodeAdapter) GovernanceProposal(
 		RatifiedEpoch:          proposal.RatifiedEpoch,
 		EnactedEpoch:           proposal.EnactedEpoch,
 		DroppedEpoch:           proposal.DroppedEpoch,
-		ExpiredEpoch:           proposal.ExpiredEpoch,
+		ExpiredEpoch:           proposal.LedgerExpiredEpoch(),
 		// db-sync, which Blockfrost reads, records the ledger's
 		// gasExpiresAfter plus one.
 		Expiration: proposal.ExpiresEpoch + 1,
@@ -472,8 +472,10 @@ func (a *NodeAdapter) GovernanceProposalWithdrawals(
 }
 
 // GovernanceProposalMetadata returns the off-chain document behind a
-// proposal's anchor. It reports models.ErrGovernanceProposalNotFound when
-// the document has not been fetched.
+// proposal's anchor. A failed fetch, including one whose document did not
+// match the anchor hash, returns a nil error with Error set and no content,
+// so callers check Error. It reports models.ErrGovernanceProposalNotFound
+// when the document is pending or was never fetched.
 func (a *NodeAdapter) GovernanceProposalMetadata(
 	ctx context.Context,
 	ref GovActionRef,
@@ -498,6 +500,21 @@ func (a *NodeAdapter) GovernanceProposalMetadata(
 			"get proposal metadata: %w", err,
 		)
 	}
+	ret := GovernanceProposalMetadataInfo{
+		ID:        summary.ID,
+		TxHash:    summary.TxHash,
+		CertIndex: summary.CertIndex,
+		URL:       proposal.AnchorURL,
+		Hash:      hex.EncodeToString(proposal.AnchorHash),
+	}
+	// A fetch that failed is reported, as Blockfrost does, with null content
+	// and the error object; only a document never fetched is not found.
+	if doc != nil && doc.Status == models.OffchainMetadataStatusFailed {
+		ret.Error = offchainFetchError(
+			"Voting Anchor", proposal.AnchorURL, proposal.AnchorHash, doc,
+		)
+		return ret, nil
+	}
 	if doc == nil ||
 		doc.Status != models.OffchainMetadataStatusFetched ||
 		len(doc.Content) == 0 {
@@ -506,14 +523,8 @@ func (a *NodeAdapter) GovernanceProposalMetadata(
 			ref.TxHash, ref.Index, models.ErrGovernanceProposalNotFound,
 		)
 	}
-	ret := GovernanceProposalMetadataInfo{
-		ID:        summary.ID,
-		TxHash:    summary.TxHash,
-		CertIndex: summary.CertIndex,
-		URL:       proposal.AnchorURL,
-		Hash:      hex.EncodeToString(proposal.AnchorHash),
-		Bytes:     "\\x" + hex.EncodeToString(doc.Content),
-	}
+	encoded := "\\x" + hex.EncodeToString(doc.Content)
+	ret.Bytes = &encoded
 	if json.Valid(doc.Content) {
 		ret.JSONMetadata = json.RawMessage(doc.Content)
 	}
@@ -540,9 +551,6 @@ func (a *NodeAdapter) loadSlotBlock(
 	ctx context.Context,
 	slot uint64,
 ) (*slotBlock, error) {
-	if a.slotBlocks != nil {
-		return a.slotBlocks(ctx, slot)
-	}
 	stored, err := database.BlockBySlot(ctx, a.db(), slot)
 	if err != nil {
 		if errors.Is(err, models.ErrBlockNotFound) {
