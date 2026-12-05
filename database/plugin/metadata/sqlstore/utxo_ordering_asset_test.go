@@ -115,8 +115,9 @@ func TestUtxoOrderingAnyAssetFilterDrivesFromAsset(t *testing.T) {
 }
 
 // A name searched under every policy resolves to its identities through
-// idx_asset_identity_name and drives from their holdings, and a search for any
-// native asset drives from the live holdings: neither reads every live UTxO.
+// idx_asset_identity_name and drives from their holdings rather than reading
+// every live UTxO. A search for any native asset reads the creation order
+// instead (TestUtxoOrderingUnselectivePageReadsCreationOrder).
 func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
@@ -141,10 +142,6 @@ func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
 			},
 			want: []string{"idx_asset_identity_name", "SEARCH h USING"},
 		},
-		"any asset": {
-			patterns: []models.UtxoAssetPattern{{}},
-			want:     []string{"h"},
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			query := &models.UtxoWithOrderingQuery{
@@ -165,6 +162,52 @@ func TestUtxoOrderingAssetWithoutPolicyDrivesFromAsset(t *testing.T) {
 				t, plan, "SEARCH utxo USING INTEGER PRIMARY KEY", plan,
 			)
 		})
+	}
+}
+
+// A page of every live output, or of every output holding any native asset,
+// has nothing selective to drive from, so it must read the stored creation
+// position in order and stop at the limit. Driving from the holdings, or
+// sorting by the producer's position, reads every holder or every live output
+// before the first row.
+func TestUtxoOrderingUnselectivePageReadsCreationOrder(t *testing.T) {
+	skipPlanTestUnderRace(t)
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	seedStakeRefLookupUtxos(t, store, 2_000, 256)
+	seedOrderingAssets(t, store)
+
+	for name, anyAsset := range map[string][]models.UtxoAssetPattern{
+		"every output":      nil,
+		"any asset":         {{}},
+		"any asset or name": {{Name: []byte("two")}, {}},
+	} {
+		for _, after := range []*models.UtxoOrderingCursor{
+			nil, {Slot: 1_000, TxId: []byte{1}},
+		} {
+			t.Run(fmt.Sprintf("%s after=%v", name, after != nil), func(t *testing.T) {
+				query := &models.UtxoWithOrderingQuery{
+					MatchAllAddresses: true,
+					AnyAsset:          anyAsset,
+					After:             after,
+					Limit:             10,
+				}
+				from, predicate, args, err := utxoOrderingClauses(
+					query, utxoOrderingCrossJoin("sqlite", query),
+				)
+				require.NoError(t, err)
+				statement, args := utxoOrderingStatement(
+					query, from, predicate, args, int64(1),
+				)
+				plan := queryPlan(t, store.writeDB, statement, args...)
+				require.Contains(t, plan, "idx_utxo_created_position", plan)
+				require.NotContains(t, plan, "TEMP B-TREE", plan)
+				require.NotContains(t, plan, "SCAN h", plan)
+				if after != nil {
+					require.Contains(t, plan, "(created_slot>?)", plan)
+				}
+			})
+		}
 	}
 }
 
