@@ -169,8 +169,7 @@ func TestNodeAdapterTransactionRedeemersOrderAndVoteScriptHash(
 	t *testing.T,
 ) {
 	t.Parallel()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 	policies := [][]byte{
 		bytes.Repeat([]byte{0xc1}, lcommon.AddressHashSize),
 		bytes.Repeat([]byte{0xc3}, lcommon.AddressHashSize),
