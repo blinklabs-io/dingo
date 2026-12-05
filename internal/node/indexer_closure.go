@@ -212,7 +212,9 @@ func (b *Backfill) indexClosure(
 	if err := b.db.FlushBatch(closureAcc, txn); err != nil {
 		return fmt.Errorf("flushing endorser rows: %w", err)
 	}
-	return nil
+	// The ledger records an applied closure's donation at the certifying
+	// block, in the epoch it applies the closure in.
+	return b.recordDonation(selected, point.Slot, epochId, txn)
 }
 
 // closureTransactionsToApply returns the indexes of the closure's
