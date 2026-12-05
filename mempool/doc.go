@@ -34,6 +34,18 @@
 // outside their validity interval relative to the current tip are rejected
 // at submission time rather than held until expiry.
 //
+// # Revalidation
+//
+// Every chain update revalidates the whole pool against one ledger snapshot,
+// dropping transactions that are confirmed, spend consumed inputs, or have
+// left their validity interval. The chain announces a block before the ledger
+// applies it, so that revalidation can overlap the application and find its
+// snapshot superseded. It is then retried as soon as the ledger publishes the
+// new state, through TxValidationSettledProvider, rather than after the
+// failure cooldown, so a transaction an update invalidates leaves the pool
+// (with a remove event) before the next block. Other revalidation failures
+// wait out the cooldown, during which chain updates do not rebuild.
+//
 // # Eviction and watermarks
 //
 // FIFO uses a two-level watermark scheme:

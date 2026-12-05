@@ -217,6 +217,19 @@ type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
 }
 
+// TxValidationSettledProvider optionally reports when a validation session
+// that found the ledger state moving can become current again. A chain update
+// is announced before the ledger applies its block, so the revalidation it
+// starts often overlaps that application and cannot commit; the pool retries
+// it when the returned channel closes instead of after the failure cooldown.
+// The channel must close on the next ledger state publication or finished
+// validation transition, and a caller obtains it before the attempt whose
+// staleness it waits out. LedgerState implements this interface; without it
+// such a revalidation is retried after the cooldown or the next chain update.
+type TxValidationSettledProvider interface {
+	TxValidationSettledChan() <-chan struct{}
+}
+
 // TxValidationSessionProvider optionally pins a batch of validations to one
 // coherent ledger snapshot. LedgerState implements this interface; lightweight
 // validators used by tests and alternate embeddings may continue to implement
@@ -1519,6 +1532,7 @@ func (m *Mempool) processChainEvents(
 		m.done,
 		chainUpdateChan,
 		30*time.Second,
+		m.txValidationSettledChan,
 		func(evt event.Event) {
 			m.noteChainUpdateContext(ctx, evt)
 			m.refreshCapacity()
@@ -1545,6 +1559,17 @@ func (m *Mempool) processChainEvents(
 			)
 		},
 	)
+}
+
+// txValidationSettledChan returns the validator's TxValidationSettledChan,
+// or nil when it has none. The validator is read per attempt, like the
+// rebuild reads it, not once when the worker starts.
+func (m *Mempool) txValidationSettledChan() <-chan struct{} {
+	provider, ok := m.validator.(TxValidationSettledProvider)
+	if !ok {
+		return nil
+	}
+	return provider.TxValidationSettledChan()
 }
 
 // noteChainUpdateContext records transactions confirmed by added blocks and
@@ -1761,6 +1786,7 @@ func runChainUpdateWorker(
 	done <-chan struct{},
 	chainUpdateChan <-chan event.Event,
 	revalidationInterval time.Duration,
+	settled func() <-chan struct{},
 	onUpdate func(event.Event),
 	rebuild func() error,
 	onError func(error),
@@ -1768,6 +1794,9 @@ func runChainUpdateWorker(
 	lastValidationTime := time.Now()
 	var retryTimer *time.Timer
 	var retryTimerChan <-chan time.Time
+	// settledChan is set while a rebuild that found the ledger mid-transition
+	// waits for the ledger to settle. A chain update still rebuilds at once.
+	var settledChan <-chan struct{}
 	defer func() {
 		if retryTimer != nil {
 			retryTimer.Stop()
@@ -1796,15 +1825,35 @@ func runChainUpdateWorker(
 		case <-retryTimerChan:
 			retryTimer = nil
 			retryTimerChan = nil
+		case <-settledChan:
 		case <-done:
 			return
 		case <-ctx.Done():
 			return
 		}
+		settledChan = nil
+		// Obtained before the attempt, so a ledger publication during it
+		// closes the channel the retry waits on and cannot be missed.
+		var settle <-chan struct{}
+		if settled != nil {
+			settle = settled()
+		}
 		if err := rebuild(); err != nil {
 			onError(err)
-			retryTimer = time.NewTimer(revalidationInterval)
-			retryTimerChan = retryTimer.C
+			// A rebuild superseded by the ledger's own application of the
+			// update is not a fault: it is retried when the ledger settles,
+			// so the update's verdicts (an expired validity interval, say)
+			// are not held back by the failure cooldown, during which every
+			// later chain update would also be skipped. Each retry needs a
+			// further publication, so a busy ledger cannot make it spin.
+			if settle != nil &&
+				(errors.Is(err, errValidationSnapshotChanged) ||
+					errors.Is(err, ErrPendingStateMoved)) {
+				settledChan = settle
+			} else {
+				retryTimer = time.NewTimer(revalidationInterval)
+				retryTimerChan = retryTimer.C
+			}
 		}
 		lastValidationTime = time.Now()
 	}
