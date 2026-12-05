@@ -24,6 +24,64 @@ import (
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
+// dijkstraHeaderWithIdentity preserves the concrete Dijkstra header through
+// DijkstraHeader while selecting the block identity used by an older prototype
+// chain. Embedding supplies the complete common.BlockHeader implementation.
+type dijkstraHeaderWithIdentity struct {
+	*gdijkstra.DijkstraBlockHeader
+	hash lcommon.Blake2b256
+}
+
+func (h *dijkstraHeaderWithIdentity) Hash() lcommon.Blake2b256 {
+	return h.hash
+}
+
+func (h *dijkstraHeaderWithIdentity) DijkstraHeader() *gdijkstra.DijkstraBlockHeader {
+	if h == nil {
+		return nil
+	}
+	return h.DijkstraBlockHeader
+}
+
+type dijkstraHeaderProvider interface {
+	DijkstraHeader() *gdijkstra.DijkstraBlockHeader
+}
+
+func underlyingDijkstraHeader(
+	header lcommon.BlockHeader,
+) (*gdijkstra.DijkstraBlockHeader, bool) {
+	switch h := header.(type) {
+	case *gdijkstra.DijkstraBlockHeader:
+		return h, h != nil
+	case dijkstraHeaderProvider:
+		ret := h.DijkstraHeader()
+		return ret, ret != nil
+	default:
+		return nil, false
+	}
+}
+
+func dijkstraHeaderWithHashEncoding(
+	header *gdijkstra.DijkstraBlockHeader,
+	encoding lcommon.DijkstraHeaderHashEncoding,
+) lcommon.BlockHeader {
+	if header == nil || encoding != lcommon.DijkstraHeaderHashFullCbor {
+		return header
+	}
+	return &dijkstraHeaderWithIdentity{
+		DijkstraBlockHeader: header,
+		hash:                header.LegacyHash(),
+	}
+}
+
+func (o *Ouroboros) dijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	if state, ok := any(o.ledgerState).(lcommon.DijkstraHeaderHashEncodingState); ok &&
+		state != nil {
+		return state.DijkstraHeaderHashEncoding()
+	}
+	return lcommon.DijkstraHeaderHashBodyAndSignature
+}
+
 // guardedDecode runs decode over raw under safedecode.Guard, so a decoder
 // panic on peer-supplied bytes becomes an error wrapping
 // safedecode.ErrDecodePanic and leaves by the decode-failure route the caller

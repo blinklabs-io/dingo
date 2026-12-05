@@ -47,10 +47,14 @@ const (
 // full-CBOR legacy identity used by earlier prototype chains.
 type leiosExtendedConwayBlock struct {
 	*conway.ConwayBlock
-	header *dijkstra.DijkstraBlockHeader
+	header       *dijkstra.DijkstraBlockHeader
+	hashEncoding common.DijkstraHeaderHashEncoding
 }
 
 func (b *leiosExtendedConwayBlock) Hash() common.Blake2b256 {
+	if b.hashEncoding == common.DijkstraHeaderHashFullCbor {
+		return b.header.LegacyHash()
+	}
 	return b.header.Hash()
 }
 
@@ -62,6 +66,12 @@ func (b *leiosExtendedConwayBlock) Header() common.BlockHeader {
 	return b.header
 }
 
+// UnderlyingConwayBlock exposes the reconstructed Conway body to ledger rules
+// while the wrapper retains the Dijkstra header and network-selected identity.
+func (b *leiosExtendedConwayBlock) UnderlyingConwayBlock() *conway.ConwayBlock {
+	return b.ConwayBlock
+}
+
 // DecodeConwayBlock decodes a Conway block, transparently accepting the
 // Musashi/Leios prototype header extension. The respun Musashi network
 // (network magic 164) tags its early chain as Conway (NtN block type 7) but its
@@ -70,14 +80,20 @@ func (b *leiosExtendedConwayBlock) Header() common.BlockHeader {
 // decoder rejects. Standard Conway blocks decode via gouroboros unchanged; only
 // a strict-decode failure triggers the Leios-extended reconstruct, so real
 // Conway networks (mainnet/preprod/preview) pay no cost and are unaffected.
-func DecodeConwayBlock(raw []byte) (ledger.Block, error) {
-	return DecodeConwayPeerBlock(raw)
+func DecodeConwayBlock(
+	raw []byte,
+	hashEncoding ...common.DijkstraHeaderHashEncoding,
+) (ledger.Block, error) {
+	return DecodeConwayPeerBlock(raw, hashEncoding...)
 }
 
 // DecodeConwayPeerBlock decodes a Conway peer block, including the explicit
 // Musashi Leios header extension, without reinterpreting legacy Dijkstra
 // layouts stored inside a Conway envelope.
-func DecodeConwayPeerBlock(raw []byte) (ledger.Block, error) {
+func DecodeConwayPeerBlock(
+	raw []byte,
+	hashEncoding ...common.DijkstraHeaderHashEncoding,
+) (ledger.Block, error) {
 	block, err := ledger.NewBlockFromCbor(ledger.BlockTypeConway, raw)
 	if err == nil {
 		return block, nil
@@ -85,7 +101,10 @@ func DecodeConwayPeerBlock(raw []byte) (ledger.Block, error) {
 	if !hasConwayLeiosExtendedHeader(raw) {
 		return nil, err
 	}
-	if extBlock, extErr := decodeLeiosExtendedConwayBlock(raw); extErr == nil {
+	if extBlock, extErr := decodeLeiosExtendedConwayBlock(
+		raw,
+		dijkstraHeaderHashEncoding(hashEncoding),
+	); extErr == nil {
 		return extBlock, nil
 	} else {
 		return nil, fmt.Errorf("%w; Leios extension decode: %w", err, extErr)
@@ -145,7 +164,10 @@ func hasDijkstraLeiosShape(raw []byte) bool {
 // Field 7 (block_body_hash) lies within the preserved first 10 fields, so
 // gouroboros' body-hash validation still holds against the untouched body
 // components.
-func decodeLeiosExtendedConwayBlock(raw []byte) (ledger.Block, error) {
+func decodeLeiosExtendedConwayBlock(
+	raw []byte,
+	hashEncoding common.DijkstraHeaderHashEncoding,
+) (ledger.Block, error) {
 	var components []cbor.RawMessage
 	consumed, err := cbor.Decode(raw, &components)
 	if err != nil {
@@ -231,7 +253,17 @@ func decodeLeiosExtendedConwayBlock(raw []byte) (ledger.Block, error) {
 	block.BlockHeader.Body.SetCbor([]byte(headerParts[0]))
 	block.SetCbor(raw)
 	return &leiosExtendedConwayBlock{
-		ConwayBlock: block,
-		header:      dijkstraHeader,
+		ConwayBlock:  block,
+		header:       dijkstraHeader,
+		hashEncoding: hashEncoding,
 	}, nil
+}
+
+func dijkstraHeaderHashEncoding(
+	encodings []common.DijkstraHeaderHashEncoding,
+) common.DijkstraHeaderHashEncoding {
+	if len(encodings) > 0 {
+		return encodings[0]
+	}
+	return common.DijkstraHeaderHashBodyAndSignature
 }

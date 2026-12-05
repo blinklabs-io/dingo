@@ -19,7 +19,6 @@ import (
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // errDijkstraHeaderWithoutLeios rejects a Dijkstra header whose body has
@@ -40,7 +39,7 @@ func (o *Ouroboros) requiresLeiosDijkstraHeader() bool {
 // requireLeiosHeaderExtension returns errDijkstraHeaderWithoutLeios when
 // header is a Dijkstra header decoded from a ten-field body.
 func requireLeiosHeaderExtension(header gledger.BlockHeader) error {
-	h, ok := header.(*gdijkstra.DijkstraBlockHeader)
+	h, ok := underlyingDijkstraHeader(header)
 	if ok && h != nil && len(h.LeiosHeaderExtension) == 0 {
 		return errDijkstraHeaderWithoutLeios
 	}

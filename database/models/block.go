@@ -82,7 +82,13 @@ func decodeBlockCbor(
 	// through the Leios-aware decoder. Stored blocks can also retain the early
 	// Musashi Dijkstra layout while carrying Conway's wire type.
 	if blockType == ledger.BlockTypeConway {
-		block, err := DecodeConwayBlock(blockCbor)
+		hashEncoding := common.DijkstraHeaderHashBodyAndSignature
+		if len(config) > 0 {
+			hashEncoding = common.DijkstraHeaderHashEncodingFor(
+				config[0].LedgerState,
+			)
+		}
+		block, err := DecodeConwayBlock(blockCbor, hashEncoding)
 		if err == nil {
 			return block, nil
 		}

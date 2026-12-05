@@ -94,6 +94,17 @@ func TestDecodeConwayBlockLeiosExtendedHeader(t *testing.T) {
 	assert.Equal(t, hdr.LegacyHash(), legacy.LegacyHash())
 	assert.NotEqual(t, block.Hash(), legacy.LegacyHash())
 	assert.Equal(t, hdr.Hash(), block.Header().Hash())
+	legacyBlock, err := DecodeConwayBlock(
+		extendedRaw,
+		common.DijkstraHeaderHashFullCbor,
+	)
+	require.NoError(t, err)
+	assert.Equal(
+		t,
+		hdr.LegacyHash(),
+		legacyBlock.Hash(),
+		"historical chains must retain the full-CBOR header identity",
+	)
 
 	assert.Equal(t, uint64(42), block.SlotNumber())
 	assert.Equal(t, uint64(7), block.BlockNumber())

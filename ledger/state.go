@@ -1290,6 +1290,16 @@ type LedgerStateConfig struct {
 	BlockfetchLowWatermarkEnabled bool
 }
 
+// DijkstraHeaderHashEncoding returns the immutable block identity selected for
+// this chain to protocol consumers that decode headers before ledger views are
+// acquired.
+func (ls *LedgerState) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	if ls == nil {
+		return lcommon.DijkstraHeaderHashBodyAndSignature
+	}
+	return ls.config.DijkstraHeaderHashEncoding
+}
+
 // EndorserBlockProviderFunc returns the complete set of standalone
 // transaction CBORs of the Leios endorser block identified by (ebHash,
 // ebSlot), when exactly that occurrence has been fetched and fully cached;
