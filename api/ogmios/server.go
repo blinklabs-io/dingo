@@ -35,6 +35,8 @@ type Server struct {
 	tls        apiconfig.EffectiveTLS
 	origins    []string
 	newSession func() session
+	// heartbeat is the WebSocket ping interval; zero selects the default.
+	heartbeat time.Duration
 }
 
 // Start binds the API socket and starts serving on the listener.
@@ -50,6 +52,7 @@ func (s *Server) Start(ctx context.Context) error {
 		cancel:     cancel,
 		drained:    make(chan struct{}),
 		newSession: s.newSession,
+		heartbeat:  s.heartbeat,
 	}
 	transport.handler = httpcors.Handler(
 		http.HandlerFunc(transport.serve),
@@ -87,6 +90,7 @@ type transport struct {
 	handler    http.Handler
 	cancel     context.CancelFunc
 	newSession func() session
+	heartbeat  time.Duration
 
 	mu      sync.Mutex
 	active  int
@@ -111,7 +115,8 @@ func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
 	case http.MethodOptions:
 		w.WriteHeader(http.StatusOK)
 	default:
-		w.WriteHeader(http.StatusNotAcceptable)
+		w.Header().Set("Allow", "GET, POST, OPTIONS")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 

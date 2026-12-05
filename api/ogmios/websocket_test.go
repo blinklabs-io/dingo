@@ -258,6 +258,15 @@ func startTestServer(
 	newSession func() session,
 ) (*Server, string) {
 	t.Helper()
+	return startTestServerWithHeartbeat(t, newSession, 0)
+}
+
+func startTestServerWithHeartbeat(
+	t *testing.T,
+	newSession func() session,
+	heartbeat time.Duration,
+) (*Server, string) {
+	t.Helper()
 	var address string
 	listener := apilistener.NewWithListenerFactory(
 		"Ogmios API", nil, func(network, addr string) (net.Listener, error) {
@@ -273,6 +282,7 @@ func startTestServer(
 		address:    "127.0.0.1:0",
 		origins:    []string{"*"},
 		newSession: newSession,
+		heartbeat:  heartbeat,
 	}
 	require.NoError(t, server.Start(t.Context()))
 	t.Cleanup(func() {
@@ -312,5 +322,36 @@ func requireClosed(t *testing.T, ctx context.Context, ch <-chan struct{}) {
 	case <-ch:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func TestUnresponsiveWebSocketPeerIsDropped(t *testing.T) {
+	t.Parallel()
+	released := make(chan struct{})
+	_, url := startTestServerWithHeartbeat(t, func() session {
+		return session{release: func() { close(released) }}
+	}, 50*time.Millisecond)
+	// The client never reads, so it never answers pings.
+	dialWebSocket(t, url)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	requireClosed(t, ctx, released)
+}
+
+func TestResponsiveWebSocketPeerSurvivesHeartbeats(t *testing.T) {
+	t.Parallel()
+	released := make(chan struct{})
+	_, url := startTestServerWithHeartbeat(t, func() session {
+		return session{release: func() { close(released) }}
+	}, 50*time.Millisecond)
+	conn := dialWebSocket(t, url)
+	// Reading lets the client answer each ping with a pong.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(600*time.Millisecond)))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err)
+	select {
+	case <-released:
+		t.Fatal("responsive peer was dropped")
+	default:
 	}
 }

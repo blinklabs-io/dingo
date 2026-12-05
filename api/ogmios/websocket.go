@@ -23,6 +23,13 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// defaultHeartbeat is the ping interval. A peer that answers nothing for
+// missedHeartbeats intervals is treated as disconnected.
+const (
+	defaultHeartbeat = 30 * time.Second
+	missedHeartbeats = 3
+)
+
 func (t *transport) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	if !t.admit() {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -54,6 +61,17 @@ func (t *transport) runWebSocket(
 	if s.release != nil {
 		defer s.release()
 	}
+	heartbeat := t.heartbeat
+	if heartbeat <= 0 {
+		heartbeat = defaultHeartbeat
+	}
+	// Any frame from the peer, including a pong, extends the deadline, so a
+	// silently dead connection fails the read and releases the session.
+	readWait := missedHeartbeats * heartbeat
+	_ = conn.SetReadDeadline(time.Now().Add(readWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readWait))
+	})
 
 	// Keep the socket reader running while a protocol request is waiting. The
 	// reader can observe client disconnects and cancel the in-flight request.
@@ -68,13 +86,14 @@ func (t *transport) runWebSocket(
 			if err != nil {
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(readWait))
 			inbox.push(body)
 		}
 	}()
 	pingDone := make(chan struct{})
 	go func() {
 		defer close(pingDone)
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(heartbeat)
 		defer ticker.Stop()
 		for {
 			select {

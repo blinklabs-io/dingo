@@ -31,6 +31,7 @@ func TestOgmiosProviderConfiguration(t *testing.T) {
 	require.Zero(t, APIPluginPort(defaults.API.Ogmios))
 
 	resetGlobalConfig()
+	t.Cleanup(resetGlobalConfig)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("DINGO_PLUGINS_API_OGMIOS_PROVIDER", "environment")
 	t.Setenv("DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT", "1337")

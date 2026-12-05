@@ -137,3 +137,13 @@ func TestHTTPRequestsHaveSeparateSessions(t *testing.T) {
 	}
 	require.Equal(t, 2, released)
 }
+
+func TestUnsupportedHTTPMethodListsAllowedMethods(t *testing.T) {
+	t.Parallel()
+	transport := &transport{}
+	request := httptest.NewRequest(http.MethodPut, "/", nil)
+	response := httptest.NewRecorder()
+	transport.serve(response, request)
+	require.Equal(t, http.StatusMethodNotAllowed, response.Code)
+	require.Equal(t, "GET, POST, OPTIONS", response.Header().Get("Allow"))
+}

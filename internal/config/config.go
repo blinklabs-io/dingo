@@ -2085,7 +2085,7 @@ type APIPluginsConfig struct {
 // not API-specific (the relay/NtN listener uses it too) and remains the
 // fallback for an explicitly empty Blockfrost or MCP provider host,
 // debugBindAddr controls the separate pprof listener, and corsAllowedOrigins
-// already applies uniformly to all four API providers, so
+// already applies uniformly to every API provider, so
 // duplicating the shared settings here would add another source of truth.
 type APIConfig struct {
 	TLS apiconfig.TLSPolicy `yaml:"tls"`
