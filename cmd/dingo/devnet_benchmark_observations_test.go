@@ -17,7 +17,9 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -508,23 +510,23 @@ func TestLiveGenesisPopulationVerificationUsesMaterializedStake(t *testing.T) {
 	}
 	require.NoError(
 		t,
-		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 3, 1, 2),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 3, 1, 1, 2),
 	)
 	require.ErrorContains(
 		t,
-		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 1, 3, 1, 2),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 1, 3, 1, 1, 2),
 		"materialized 2 pools",
 	)
 	require.ErrorContains(
 		t,
-		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 2, 2, 2),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 2, 2, 1, 2),
 		"materialized 3 stake delegators",
 	)
 
 	genesis.Staking.Stake[stakeC] = strings.Repeat("c", 56)
 	require.ErrorContains(
 		t,
-		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 3, 1, 2),
+		verifyLiveGenesisPopulations(genesis, conwayGenesis, 5, 2, 3, 1, 1, 2),
 		"unknown pool",
 	)
 }
@@ -549,12 +551,12 @@ func TestLiveGenesisPopulationVerificationFailsClosed(t *testing.T) {
 	}
 	requireGenesisPopulationError(
 		t,
-		verifyLiveGenesisPopulations(genesis, valid, 2, 1, 1, 1, 1),
+		verifyLiveGenesisPopulations(genesis, valid, 2, 1, 1, 1, 1, 1),
 		"materialized 2 UTxOs, want 3",
 	)
 	requireGenesisPopulationError(
 		t,
-		verifyLiveGenesisPopulations(genesis, valid, 3, 1, 1, 1, 2),
+		verifyLiveGenesisPopulations(genesis, valid, 3, 1, 1, 1, 1, 2),
 		"materialized 1 DReps, want 2",
 	)
 
@@ -562,7 +564,7 @@ func TestLiveGenesisPopulationVerificationFailsClosed(t *testing.T) {
 	missing.Delegs = conway.ConwayGenesisDelegs{}
 	requireGenesisPopulationError(
 		t,
-		verifyLiveGenesisPopulations(genesis, missing, 3, 1, 1, 1, 1),
+		verifyLiveGenesisPopulations(genesis, missing, 3, 1, 1, 1, 1, 1),
 		"materialized 0 DRep delegations, want 1",
 	)
 
@@ -572,7 +574,7 @@ func TestLiveGenesisPopulationVerificationFailsClosed(t *testing.T) {
 	}
 	requireGenesisPopulationError(
 		t,
-		verifyLiveGenesisPopulations(genesis, unknownStake, 3, 1, 1, 1, 1),
+		verifyLiveGenesisPopulations(genesis, unknownStake, 3, 1, 1, 1, 1, 1),
 		"unknown stake credential",
 	)
 
@@ -584,14 +586,83 @@ func TestLiveGenesisPopulationVerificationFailsClosed(t *testing.T) {
 	}
 	requireGenesisPopulationError(
 		t,
-		verifyLiveGenesisPopulations(genesis, unknownDRep, 3, 1, 1, 1, 1),
+		verifyLiveGenesisPopulations(genesis, unknownDRep, 3, 1, 1, 1, 1, 1),
 		"unknown DRep",
 	)
 
 	noDReps := conway.ConwayGenesis{}
 	require.NoError(
 		t,
-		verifyLiveGenesisPopulations(genesis, noDReps, 3, 1, 1, 1, 0),
+		verifyLiveGenesisPopulations(genesis, noDReps, 3, 1, 1, 1, 1, 0),
+	)
+}
+
+func TestLiveGenesisEconomicsPinsEveryPoolBalance(t *testing.T) {
+	t.Parallel()
+	poolA := strings.Repeat("a", 56)
+	poolB := strings.Repeat("b", 56)
+	stakeA := bytes.Repeat([]byte{0x31}, common.AddressHashSize)
+	stakeB := bytes.Repeat([]byte{0x32}, common.AddressHashSize)
+	poolAddress := func(payment byte, stake []byte) string {
+		t.Helper()
+		address, err := common.NewAddressFromParts(
+			common.AddressTypeKeyKey,
+			common.AddressNetworkTestnet,
+			bytes.Repeat([]byte{payment}, common.AddressHashSize),
+			stake,
+		)
+		require.NoError(t, err)
+		raw, err := address.Bytes()
+		require.NoError(t, err)
+		return hex.EncodeToString(raw)
+	}
+	fundsAddress := func(payment byte) string {
+		t.Helper()
+		address, err := common.NewAddressFromParts(
+			common.AddressTypeKeyNone,
+			common.AddressNetworkTestnet,
+			bytes.Repeat([]byte{payment}, common.AddressHashSize),
+			nil,
+		)
+		require.NoError(t, err)
+		raw, err := address.Bytes()
+		require.NoError(t, err)
+		return hex.EncodeToString(raw)
+	}
+	addressA := poolAddress(0x21, stakeA)
+	addressB := poolAddress(0x22, stakeB)
+	genesis := shelley.ShelleyGenesis{
+		MaxLovelaceSupply: 210,
+		InitialFunds: map[string]uint64{
+			addressA:           100,
+			addressB:           100,
+			fundsAddress(0x23): 10,
+		},
+		Staking: shelley.GenesisStaking{
+			Pools: map[string]common.PoolRegistrationCertificate{
+				poolA: {},
+				poolB: {},
+			},
+			Stake: map[string]string{
+				hex.EncodeToString(stakeA): poolA,
+				hex.EncodeToString(stakeB): poolB,
+			},
+		},
+	}
+	want := experiment.IOProfileGenesis{
+		PerPoolBalance:  100,
+		DelegatedSupply: 200,
+		FundsBalance:    10,
+		TotalSupply:     210,
+	}
+	require.NoError(t, verifyLiveGenesisEconomics(genesis, want))
+
+	genesis.InitialFunds[addressA] = 99
+	genesis.InitialFunds[addressB] = 101
+	require.ErrorContains(
+		t,
+		verifyLiveGenesisEconomics(genesis, want),
+		"has balance",
 	)
 }
 

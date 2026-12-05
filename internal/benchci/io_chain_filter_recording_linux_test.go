@@ -206,7 +206,10 @@ func ioRecordingProfile(
 		"genesis": map[string]any{
 			"slot_duration": 20, "epoch_length": 21600,
 			"active_slots_coeff": 0.025, "parameter_k": 3,
-			"utxo": 0, "dreps": 0,
+			"utxo_keys": 1, "per_pool_balance": 1_000_000_000_000_000,
+			"pool_coin":     1_000_000_000_000_000,
+			"funds_balance": 10_000_000_000_000,
+			"utxo":          0, "dreps": 0,
 		},
 		"generator": map[string]any{
 			"epochs": 1, "init_cooldown": 0, "tps": 15,
@@ -227,6 +230,8 @@ func ioRecordingProfile(
 		},
 		"derived": map[string]any{
 			"delegators_effective": 1, "utxo_stuffed": 0,
+			"supply_delegated":      2_000_000_000_000_000,
+			"supply_total":          2_010_000_000_000_000,
 			"genesis_future_offset": 0, "generator_duration": 3,
 			"shutdown_time": nil,
 		},
@@ -281,6 +286,10 @@ func ioRecordingProfile(
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: 20_000_000_000, EpochLength: 21600,
 			ActiveSlotsCoefficient: "1/40", SecurityParameter: 3,
+			UTxOKeys: 1, PerPoolBalance: 1_000_000_000_000_000,
+			DelegatedSupply: 2_000_000_000_000_000,
+			FundsBalance:    10_000_000_000_000,
+			TotalSupply:     2_010_000_000_000_000,
 			StakeDelegators: 1,
 		},
 		Topology: topology,

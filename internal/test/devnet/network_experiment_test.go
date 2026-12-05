@@ -745,7 +745,10 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		"genesis": map[string]any{
 			"slot_duration": 1, "epoch_length": 600,
 			"active_slots_coeff": 0.05, "parameter_k": 3,
-			"utxo": 0, "dreps": 0,
+			"utxo_keys": 1, "per_pool_balance": 1_000_000_000_000_000,
+			"pool_coin":     1_000_000_000_000_000,
+			"funds_balance": 10_000_000_000_000,
+			"utxo":          0, "dreps": 0,
 		},
 		"generator": generatorArtifact,
 		"tracer": map[string]any{
@@ -761,6 +764,8 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		},
 		"derived": map[string]any{
 			"delegators_effective": 1, "utxo_stuffed": 0,
+			"supply_delegated":      1_000_000_000_000_000,
+			"supply_total":          1_010_000_000_000_000,
 			"genesis_future_offset": 0,
 			"generator_duration":    plan.MeasurementNS / int64(time.Second),
 			"shutdown_time":         nil,
@@ -818,6 +823,10 @@ func TestNetworkExperimentAcceptsPinnedIOAnalysis(t *testing.T) {
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: 1_000_000_000, EpochLength: 600,
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 3,
+			UTxOKeys: 1, PerPoolBalance: 1_000_000_000_000_000,
+			DelegatedSupply: 1_000_000_000_000_000,
+			FundsBalance:    10_000_000_000_000,
+			TotalSupply:     1_010_000_000_000_000,
 			StakeDelegators: 1,
 		},
 		Lifecycle: experiment.IOProfileLifecycle{

@@ -1106,8 +1106,10 @@ func prepareLiveDevnet(
 		return trial, err
 	}
 	wantDReps := uint64(0)
+	wantUTxOKeys := uint64(1)
 	if p.IOProfile != nil {
 		wantDReps = p.IOProfile.Genesis.DReps
+		wantUTxOKeys = p.IOProfile.Genesis.UTxOKeys
 	}
 	if err = verifyLiveGenesisPopulations(
 		genesis,
@@ -1116,9 +1118,18 @@ func prepareLiveDevnet(
 		producer.Pools,
 		stakeDelegators,
 		p.StuffedUTxO,
+		wantUTxOKeys,
 		wantDReps,
 	); err != nil {
 		return trial, err
+	}
+	if p.IOProfile != nil {
+		if err = verifyLiveGenesisEconomics(
+			genesis,
+			p.IOProfile.Genesis,
+		); err != nil {
+			return trial, err
+		}
 	}
 	var scriptPath string
 	var generatorMode string
@@ -2329,19 +2340,27 @@ func referenceGenesisArguments(
 	stakeDelegators uint64,
 ) []string {
 	stakeDelegatorsFlag := "--stake-delegators"
+	genesisKeys := uint64(1)
+	utxoKeys := uint64(1)
+	totalSupply := uint64(45_000_000_000_000_000)
+	delegatedSupply := uint64(22_500_000_000_000_000)
 	if p.IOProfile != nil {
 		stakeDelegatorsFlag = "--transient-stake-delegators"
+		genesisKeys = p.IOProfile.Genesis.GenesisKeys
+		utxoKeys = p.IOProfile.Genesis.UTxOKeys
+		totalSupply = p.IOProfile.Genesis.TotalSupply
+		delegatedSupply = p.IOProfile.Genesis.DelegatedSupply
 	}
 	args := []string{
 		"latest", "genesis", "create-testnet-data",
 		"--spec-shelley", specPath,
-		"--genesis-keys", "1",
+		"--genesis-keys", strconv.FormatUint(genesisKeys, 10),
 		"--pools", strconv.Itoa(producer.Pools),
 		stakeDelegatorsFlag, strconv.FormatUint(stakeDelegators, 10),
 		"--stuffed-utxo", strconv.FormatUint(p.StuffedUTxO, 10),
-		"--utxo-keys", "1",
-		"--total-supply", "45000000000000000",
-		"--delegated-supply", "22500000000000000",
+		"--utxo-keys", strconv.FormatUint(utxoKeys, 10),
+		"--total-supply", strconv.FormatUint(totalSupply, 10),
+		"--delegated-supply", strconv.FormatUint(delegatedSupply, 10),
 		"--testnet-magic", "42",
 		"--start-time", start.Format(time.RFC3339Nano),
 		"--out-dir", filepath.Join(p.Directory, "cardano"),
@@ -2363,13 +2382,14 @@ func verifyLiveGenesisPopulations(
 	wantPools int,
 	wantStakeDelegators uint64,
 	wantStuffedUTxOs uint64,
+	wantUTxOKeys uint64,
 	wantDReps uint64,
 ) error {
 	if wantStuffedUTxOs > math.MaxUint64-wantStakeDelegators ||
-		wantStuffedUTxOs+wantStakeDelegators == math.MaxUint64 {
+		wantUTxOKeys > math.MaxUint64-wantStuffedUTxOs-wantStakeDelegators {
 		return errors.New("declared genesis UTxO population overflows")
 	}
-	wantUTxOs := wantStuffedUTxOs + wantStakeDelegators + 1
+	wantUTxOs := wantStuffedUTxOs + wantStakeDelegators + wantUTxOKeys
 	if gotUTxOs != wantUTxOs {
 		return fmt.Errorf(
 			"generated genesis materialized %d UTxOs, want %d",
@@ -2484,6 +2504,95 @@ func verifyLiveGenesisPopulations(
 					credential,
 				)
 			}
+		}
+	}
+	return nil
+}
+
+func verifyLiveGenesisEconomics(
+	genesis shelley.ShelleyGenesis,
+	want experiment.IOProfileGenesis,
+) error {
+	if genesis.MaxLovelaceSupply != want.TotalSupply {
+		return fmt.Errorf(
+			"generated genesis total supply is %d, want %d",
+			genesis.MaxLovelaceSupply,
+			want.TotalSupply,
+		)
+	}
+	if uint64(len(genesis.GenDelegs)) != want.GenesisKeys {
+		return fmt.Errorf(
+			"generated genesis materialized %d genesis keys, want %d",
+			len(genesis.GenDelegs),
+			want.GenesisKeys,
+		)
+	}
+	poolBalances := make(map[string]uint64, len(genesis.Staking.Pools))
+	var total, delegated, funds uint64
+	for encoded, amount := range genesis.InitialFunds {
+		if amount > math.MaxUint64-total {
+			return errors.New("generated genesis initial funds overflow")
+		}
+		total += amount
+		raw, err := hex.DecodeString(encoded)
+		if err != nil {
+			return fmt.Errorf("decoding generated genesis address: %w", err)
+		}
+		address, err := common.NewAddressFromBytes(raw)
+		if err != nil {
+			return fmt.Errorf("decoding generated genesis address: %w", err)
+		}
+		credential, ok := address.StakeCredential()
+		if !ok {
+			if amount > math.MaxUint64-funds {
+				return errors.New("generated genesis funds balance overflows")
+			}
+			funds += amount
+			continue
+		}
+		if credential.CredType != common.CredentialTypeAddrKeyHash {
+			return errors.New(
+				"generated genesis contains a non-key stake credential",
+			)
+		}
+		stake := hex.EncodeToString(credential.Credential[:])
+		pool, ok := genesis.Staking.Stake[stake]
+		if !ok {
+			return fmt.Errorf(
+				"generated genesis funds unknown stake credential %s",
+				stake,
+			)
+		}
+		if amount > math.MaxUint64-delegated ||
+			amount > math.MaxUint64-poolBalances[pool] {
+			return errors.New("generated genesis delegated balance overflows")
+		}
+		delegated += amount
+		poolBalances[pool] += amount
+	}
+	if total != want.TotalSupply || delegated != want.DelegatedSupply ||
+		funds != want.FundsBalance {
+		return fmt.Errorf(
+			"generated genesis balances are total=%d delegated=%d funds=%d, want total=%d delegated=%d funds=%d",
+			total,
+			delegated,
+			funds,
+			want.TotalSupply,
+			want.DelegatedSupply,
+			want.FundsBalance,
+		)
+	}
+	if len(poolBalances) != len(genesis.Staking.Pools) {
+		return errors.New("generated genesis lacks a funded initial pool")
+	}
+	for pool := range genesis.Staking.Pools {
+		if poolBalances[pool] != want.PerPoolBalance {
+			return fmt.Errorf(
+				"generated genesis pool %s has balance %d, want %d",
+				pool,
+				poolBalances[pool],
+				want.PerPoolBalance,
+			)
 		}
 	}
 	return nil

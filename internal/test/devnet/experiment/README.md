@@ -156,9 +156,10 @@ multi-pool-host profile, `ci-test-dense10`, remains in scope: topology
 validation retains all ten pool identities on its one host, and Dingo binds
 their generated credentials through its multi-pool producer configuration. The
 pinned reference service path still accepts one credential triplet and rejects
-this dense shape before launch. Dense credential provisioning alone does not
-make the profile executable: its genesis supply and observer-adoption contract
-must also be reproduced exactly.
+this dense shape before launch. Dingo reproduces the resolved genesis economics,
+but the profile's block-target lifecycle still needs an interrupted-generator
+contract. Its nine-observer minimum-adoption filter is also unsatisfiable for
+the pinned one-process topology and remains fail-closed.
 Explorer, remote-region and torus artifacts are validated without being claimed
 as locally executable.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and
@@ -294,9 +295,12 @@ profile.
 The managed live preparer uses the resolved profile as its execution input. It
 applies the exact slot duration, epoch length, active-slot coefficient and
 security parameter to the generated Shelley specification; supplies the
-resolved stuffed UTxO, stake-delegator and DRep populations to the reference
-genesis command; and uses the resolved future offset, generator duration and
-initial cooldown. The generator cooldown controls generator start only; it is
+resolved genesis-key, UTxO-key, stuffed UTxO, stake-delegator and DRep
+populations together with the exact total and delegated supplies to the
+reference genesis command; and uses the resolved future offset, generator
+duration and initial cooldown. The generated Shelley state must reproduce the
+total supply, nondelegated funds balance and equal per-pool delegated balance.
+The generator cooldown controls generator start only; it is
 not a transaction-submission startup setting. The preparer also binds the
 resolved transaction count, offered rate, input/output counts, fee and padding
 together with the pinned service's minimum UTxO and generator TTL. Duplicate

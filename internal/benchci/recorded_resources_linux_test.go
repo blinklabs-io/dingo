@@ -618,10 +618,13 @@ func chainSyncProfileFixture(
 		"genesis": map[string]any{
 			"slot_duration": 1, "epoch_length": 432_000,
 			"active_slots_coeff": 0.05, "parameter_k": 2_160,
-			"utxo": 0, "dreps": 0,
+			"utxo_keys": 1, "per_pool_balance": 0, "pool_coin": 0,
+			"funds_balance": 10_000_000_000_000,
+			"utxo":          0, "dreps": 0,
 		},
 		"derived": map[string]any{
 			"delegators_effective": 0, "utxo_stuffed": 0,
+			"supply_delegated": 0, "supply_total": 10_000_000_000_000,
 			"genesis_future_offset": 40,
 			"shutdown_time":         reference.ShutdownOnSlotSynced,
 		},
@@ -673,6 +676,8 @@ func chainSyncProfileFixture(
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: int64(time.Second), EpochLength: 432_000,
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 2_160,
+			UTxOKeys: 1, FundsBalance: 10_000_000_000_000,
+			TotalSupply:    10_000_000_000_000,
 			FutureOffsetNS: int64(40 * time.Second),
 		},
 		Topology: experiment.IOProfileTopology{

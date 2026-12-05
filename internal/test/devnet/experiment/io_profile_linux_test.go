@@ -18,6 +18,7 @@ package experiment
 
 import (
 	"encoding/json"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -60,12 +61,18 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			"epoch_length":600,
 			"active_slots_coeff":0.050,
 			"parameter_k":3,
+			"utxo_keys":1,
+			"per_pool_balance":1000000000000000,
+			"pool_coin":1000000000000000,
+			"funds_balance":10000000000000,
 			"utxo":4000000,
 			"dreps":1000
 		},
 		"derived":{
 			"delegators_effective":1000000,
 			"utxo_stuffed":4000000,
+			"supply_delegated":1e+15,
+			"supply_total":1010000000000000,
 			"genesis_future_offset":100.25,
 			"generator_duration":60,
 			"shutdown_time":60
@@ -119,6 +126,12 @@ func ioProfileFixture(t *testing.T) (IOProfileResolution, map[string]string) {
 			EpochLength:            600,
 			ActiveSlotsCoefficient: "1/20",
 			SecurityParameter:      3,
+			GenesisKeys:            0,
+			UTxOKeys:               1,
+			PerPoolBalance:         1_000_000_000_000_000,
+			DelegatedSupply:        1_000_000_000_000_000,
+			FundsBalance:           10_000_000_000_000,
+			TotalSupply:            1_010_000_000_000_000,
 			UTxO:                   4_000_000,
 			StakeDelegators:        1_000_000,
 			DReps:                  1_000,
@@ -229,10 +242,13 @@ func ioChainSyncProfileFixture(
 		"genesis": map[string]any{
 			"slot_duration": 1, "epoch_length": 432_000,
 			"active_slots_coeff": 0.05, "parameter_k": 2_160,
-			"utxo": 0, "dreps": 0,
+			"utxo_keys": 1, "per_pool_balance": 0, "pool_coin": 0,
+			"funds_balance": 10_000_000_000_000,
+			"utxo":          0, "dreps": 0,
 		},
 		"derived": map[string]any{
 			"delegators_effective": 0, "utxo_stuffed": 0,
+			"supply_delegated": 0, "supply_total": 10_000_000_000_000,
 			"genesis_future_offset": 40,
 			"shutdown_time":         reference.ShutdownOnSlotSynced,
 		},
@@ -279,6 +295,8 @@ func ioChainSyncProfileFixture(
 		Genesis: IOProfileGenesis{
 			SlotDurationNS: int64(time.Second), EpochLength: 432_000,
 			ActiveSlotsCoefficient: "1/20", SecurityParameter: 2_160,
+			UTxOKeys: 1, FundsBalance: 10_000_000_000_000,
+			TotalSupply:    10_000_000_000_000,
 			FutureOffsetNS: int64(40 * time.Second),
 		},
 		Topology: IOProfileTopology{
@@ -1161,6 +1179,11 @@ func idleIOProfileFixture(
 		EpochLength:            test.epochLength,
 		ActiveSlotsCoefficient: test.activeSlotsCoefficient,
 		SecurityParameter:      test.securityParameter,
+		UTxOKeys:               1,
+		PerPoolBalance:         1_000_000_000_000_000,
+		DelegatedSupply:        6_000_000_000_000_000,
+		FundsBalance:           10_000_000_000_000,
+		TotalSupply:            6_010_000_000_000_000,
 		StakeDelegators:        6,
 		FutureOffsetNS:         test.futureOffsetNS,
 	}
@@ -1233,6 +1256,8 @@ func idleIOProfileFixture(
 			derived := document["derived"].(map[string]any)
 			derived["delegators_effective"] = 6
 			derived["utxo_stuffed"] = 0
+			derived["supply_delegated"] = 6_000_000_000_000_000
+			derived["supply_total"] = 6_010_000_000_000_000
 			derived["genesis_future_offset"] = test.futureOffsetNS / int64(
 				time.Second,
 			)
@@ -1330,6 +1355,11 @@ func cloudIOProfileFixture(
 		EpochLength:            600,
 		ActiveSlotsCoefficient: "1/20",
 		SecurityParameter:      3,
+		UTxOKeys:               1,
+		PerPoolBalance:         1_000_000_000_000_000,
+		DelegatedSupply:        52_000_000_000_000_000,
+		FundsBalance:           10_000_000_000_000,
+		TotalSupply:            52_010_000_000_000_000,
 		StakeDelegators:        52,
 		FutureOffsetNS:         40 * int64(time.Second),
 	}
@@ -1390,6 +1420,8 @@ func cloudIOProfileFixture(
 			derived := document["derived"].(map[string]any)
 			derived["delegators_effective"] = 52
 			derived["utxo_stuffed"] = 0
+			derived["supply_delegated"] = 52_000_000_000_000_000
+			derived["supply_total"] = 52_010_000_000_000_000
 			derived["genesis_future_offset"] = 40
 			derived["generator_duration"] = 600
 			derived["shutdown_time"] = nil
@@ -3580,6 +3612,12 @@ func TestIOProfileResolutionPinsResolvedGenesisGeometry(t *testing.T) {
 		"epoch length":           func(g *IOProfileGenesis) { g.EpochLength++ },
 		"active slots":           func(g *IOProfileGenesis) { g.ActiveSlotsCoefficient = "1/10" },
 		"security parameter":     func(g *IOProfileGenesis) { g.SecurityParameter++ },
+		"genesis keys":           func(g *IOProfileGenesis) { g.GenesisKeys++ },
+		"UTxO keys":              func(g *IOProfileGenesis) { g.UTxOKeys++ },
+		"per-pool balance":       func(g *IOProfileGenesis) { g.PerPoolBalance++ },
+		"delegated supply":       func(g *IOProfileGenesis) { g.DelegatedSupply++ },
+		"funds balance":          func(g *IOProfileGenesis) { g.FundsBalance++ },
+		"total supply":           func(g *IOProfileGenesis) { g.TotalSupply++ },
 		"UTxO population":        func(g *IOProfileGenesis) { g.UTxO++ },
 		"delegator population":   func(g *IOProfileGenesis) { g.StakeDelegators++ },
 		"DRep population":        func(g *IOProfileGenesis) { g.DReps++ },
@@ -3610,6 +3648,26 @@ func TestIOProfileResolutionRejectsMalformedResolvedProfile(t *testing.T) {
 		},
 		"UTxO disagreement": func(profile map[string]any) {
 			profile["derived"].(map[string]any)["utxo_stuffed"] = 3_999_999
+		},
+		"fractional delegated supply": func(profile map[string]any) {
+			profile["derived"].(map[string]any)["supply_delegated"] = 1.5
+		},
+		"delegated supply disagreement": func(profile map[string]any) {
+			profile["derived"].(map[string]any)["supply_delegated"] = 2
+		},
+		"total supply disagreement": func(profile map[string]any) {
+			profile["derived"].(map[string]any)["supply_total"] = 2
+		},
+		"pool coin disagreement": func(profile map[string]any) {
+			profile["genesis"].(map[string]any)["pool_coin"] = 2
+		},
+		"missing funds balance": func(profile map[string]any) {
+			delete(profile["genesis"].(map[string]any), "funds_balance")
+		},
+		"delegated supply overflow": func(profile map[string]any) {
+			profile["composition"].(map[string]any)["n_pools"] = 2
+			profile["genesis"].(map[string]any)["per_pool_balance"] = uint64(math.MaxUint64)
+			profile["genesis"].(map[string]any)["pool_coin"] = uint64(math.MaxUint64)
 		},
 		"inexact nanoseconds": func(profile map[string]any) {
 			profile["genesis"].(map[string]any)["slot_duration"] = 0.0000000001

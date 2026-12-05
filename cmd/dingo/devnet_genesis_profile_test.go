@@ -235,6 +235,12 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 			EpochLength:            1200,
 			ActiveSlotsCoefficient: "1/20",
 			SecurityParameter:      7,
+			GenesisKeys:            0,
+			UTxOKeys:               1,
+			PerPoolBalance:         1_000_000_000_000_000,
+			DelegatedSupply:        10_000_000_000_000_000,
+			FundsBalance:           10_000_000_000_000,
+			TotalSupply:            10_010_000_000_000_000,
 			UTxO:                   400,
 			StakeDelegators:        300,
 			DReps:                  200,
@@ -284,7 +290,7 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	require.NoError(t, err)
 	args := referenceGenesisArguments(
 		plan,
-		liveProducerProfile{Pools: 1},
+		liveProducerProfile{Pools: 10},
 		plan.genesisStart(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)),
 		"/trial/shelley-spec.json",
 		*plan.StakeDelegators,
@@ -302,6 +308,10 @@ func TestLiveIOProfileDrivesGenesisAndLifecycleInputs(t *testing.T) {
 	require.Equal(t, "300", flagValue("--transient-stake-delegators"))
 	require.Equal(t, "400", flagValue("--stuffed-utxo"))
 	require.Equal(t, "200", flagValue("--transient-drep-keys"))
+	require.Equal(t, "0", flagValue("--genesis-keys"))
+	require.Equal(t, "1", flagValue("--utxo-keys"))
+	require.Equal(t, "10000000000000000", flagValue("--delegated-supply"))
+	require.Equal(t, "10010000000000000", flagValue("--total-supply"))
 	require.Equal(
 		t,
 		"2026-01-02T03:05:45.25Z",

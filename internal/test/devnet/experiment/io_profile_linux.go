@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1043,6 +1042,12 @@ type IOProfileGenesis struct {
 	EpochLength            uint64 `json:"epoch_length"`
 	ActiveSlotsCoefficient string `json:"active_slots_coefficient"`
 	SecurityParameter      uint64 `json:"security_parameter"`
+	GenesisKeys            uint64 `json:"genesis_keys"`
+	UTxOKeys               uint64 `json:"utxo_keys"`
+	PerPoolBalance         uint64 `json:"per_pool_balance"`
+	DelegatedSupply        uint64 `json:"delegated_supply"`
+	FundsBalance           uint64 `json:"funds_balance"`
+	TotalSupply            uint64 `json:"total_supply"`
 	UTxO                   uint64 `json:"utxo"`
 	StakeDelegators        uint64 `json:"stake_delegators"`
 	DReps                  uint64 `json:"dreps"`
@@ -1754,6 +1759,10 @@ type ioResolvedProfile struct {
 		EpochLength       json.Number `json:"epoch_length"`
 		ActiveSlotsCoeff  json.Number `json:"active_slots_coeff"`
 		SecurityParameter json.Number `json:"parameter_k"`
+		UTxOKeys          json.Number `json:"utxo_keys"`
+		PerPoolBalance    json.Number `json:"per_pool_balance"`
+		PoolCoin          json.Number `json:"pool_coin"`
+		FundsBalance      json.Number `json:"funds_balance"`
 		UTxO              json.Number `json:"utxo"`
 		DReps             json.Number `json:"dreps"`
 		Shelley           struct {
@@ -1796,6 +1805,8 @@ type ioResolvedProfile struct {
 	Derived struct {
 		StakeDelegators   json.Number  `json:"delegators_effective"`
 		UTxOStuffed       json.Number  `json:"utxo_stuffed"`
+		DelegatedSupply   json.Number  `json:"supply_delegated"`
+		TotalSupply       json.Number  `json:"supply_total"`
 		FutureOffset      json.Number  `json:"genesis_future_offset"`
 		GeneratorDuration json.Number  `json:"generator_duration"`
 		ShutdownTime      *json.Number `json:"shutdown_time"`
@@ -3374,6 +3385,20 @@ func (p ioResolvedProfile) genesisGeometry() (IOProfileGenesis, error) {
 			p.Genesis.SecurityParameter,
 			&result.SecurityParameter,
 		},
+		{"genesis-key population", p.Composition.BFTHosts, &result.GenesisKeys},
+		{"UTxO-key population", p.Genesis.UTxOKeys, &result.UTxOKeys},
+		{
+			"per-pool balance",
+			p.Genesis.PerPoolBalance,
+			&result.PerPoolBalance,
+		},
+		{
+			"delegated supply",
+			p.Derived.DelegatedSupply,
+			&result.DelegatedSupply,
+		},
+		{"funds balance", p.Genesis.FundsBalance, &result.FundsBalance},
+		{"total supply", p.Derived.TotalSupply, &result.TotalSupply},
 		{"UTxO population", p.Genesis.UTxO, &result.UTxO},
 		{
 			"stake-delegator population",
@@ -3383,17 +3408,43 @@ func (p ioResolvedProfile) genesisGeometry() (IOProfileGenesis, error) {
 		{"DRep population", p.Genesis.DReps, &result.DReps},
 	}
 	for _, value := range values {
-		*value.out, err = strconv.ParseUint(string(value.raw), 10, 64)
+		*value.out, err = ioUint64(value.name, value.raw)
 		if err != nil {
-			return result, fmt.Errorf(
-				"resolved IO %s is not an unsigned integer",
-				value.name,
-			)
+			return result, err
 		}
 	}
-	stuffed, err := strconv.ParseUint(string(p.Derived.UTxOStuffed), 10, 64)
+	stuffed, err := ioUint64("stuffed UTxO population", p.Derived.UTxOStuffed)
 	if err != nil || stuffed != result.UTxO {
 		return result, errors.New("resolved IO UTxO populations disagree")
+	}
+	poolCoin, err := ioUint64("pool coin", p.Genesis.PoolCoin)
+	if err != nil {
+		return result, err
+	}
+	if poolCoin != result.PerPoolBalance {
+		return result, errors.New(
+			"resolved IO pool coin differs from the per-pool balance",
+		)
+	}
+	pools, err := ioUint64("pool population", p.Composition.Pools)
+	if err != nil {
+		return result, err
+	}
+	if pools != 0 && result.PerPoolBalance > math.MaxUint64/pools {
+		return result, errors.New("resolved IO delegated supply overflows")
+	}
+	if pools*result.PerPoolBalance != result.DelegatedSupply {
+		return result, errors.New(
+			"resolved IO delegated supply differs from the pool population",
+		)
+	}
+	if result.DelegatedSupply > math.MaxUint64-result.FundsBalance {
+		return result, errors.New("resolved IO total supply overflows")
+	}
+	if result.DelegatedSupply+result.FundsBalance != result.TotalSupply {
+		return result, errors.New(
+			"resolved IO total supply differs from its component balances",
+		)
 	}
 	coefficient, ok := new(
 		big.Rat,
@@ -3519,11 +3570,12 @@ func (p ioResolvedProfile) nodeTermination() (IOProfileLifecycle, error) {
 }
 
 func ioUint64(name string, value json.Number) (uint64, error) {
-	result, err := strconv.ParseUint(string(value), 10, 64)
-	if err != nil {
+	result, ok := new(big.Rat).SetString(string(value))
+	if !ok || result.Sign() < 0 || !result.IsInt() ||
+		!result.Num().IsUint64() {
 		return 0, fmt.Errorf("resolved IO %s is not an unsigned integer", name)
 	}
-	return result, nil
+	return result.Num().Uint64(), nil
 }
 
 func ioOptionalUint64(

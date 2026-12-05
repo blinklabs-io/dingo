@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,6 +35,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/test/devnet"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -431,10 +433,18 @@ func liveIdlePreparationProfile(
 			"slot_duration":      float64(test.slotDurationNS) / float64(time.Second),
 			"epoch_length":       test.epochLength,
 			"active_slots_coeff": coefficient,
-			"parameter_k":        test.securityParameter, "utxo": 0, "dreps": 0,
+			"parameter_k":        test.securityParameter,
+			"utxo_keys":          1,
+			"per_pool_balance":   1_000_000_000_000_000,
+			"pool_coin":          1_000_000_000_000_000,
+			"funds_balance":      10_000_000_000_000,
+			"utxo":               0,
+			"dreps":              0,
 		},
 		"derived": map[string]any{
 			"delegators_effective": 6, "utxo_stuffed": 0,
+			"supply_delegated":      6_000_000_000_000_000,
+			"supply_total":          6_010_000_000_000_000,
 			"genesis_future_offset": test.futureOffsetNS / int64(time.Second),
 			"generator_duration":    test.measurementNS / int64(time.Second),
 			"shutdown_time":         nil,
@@ -515,8 +525,14 @@ func liveIdlePreparationProfile(
 		Genesis: experiment.IOProfileGenesis{
 			SlotDurationNS: test.slotDurationNS, EpochLength: test.epochLength,
 			ActiveSlotsCoefficient: test.activeSlotsCoefficient,
-			SecurityParameter:      test.securityParameter, StakeDelegators: 6,
-			FutureOffsetNS: test.futureOffsetNS,
+			SecurityParameter:      test.securityParameter,
+			UTxOKeys:               1,
+			PerPoolBalance:         1_000_000_000_000_000,
+			DelegatedSupply:        6_000_000_000_000_000,
+			FundsBalance:           10_000_000_000_000,
+			TotalSupply:            6_010_000_000_000_000,
+			StakeDelegators:        6,
+			FutureOffsetNS:         test.futureOffsetNS,
 		},
 		Topology: experiment.IOProfileTopology{
 			Locations: []string{"loopback"}, Kind: "uni-circle", Hosts: 6,
@@ -565,11 +581,8 @@ func liveIdlePreparationBinary(
 	require.NoError(t, err)
 	shelleyGenesis["activeSlotsCoeff"] = 1 / denominator
 	shelleyGenesis["securityParam"] = test.securityParameter
-	initialFunds := make(map[string]any, 7)
-	for i := 1; i <= 7; i++ {
-		initialFunds["60"+strings.Repeat(fmt.Sprintf("%02x", i), 28)] = 1_000_000_000
-	}
-	shelleyGenesis["initialFunds"] = initialFunds
+	shelleyGenesis["maxLovelaceSupply"] = 6_010_000_000_000_000
+	shelleyGenesis["genDelegs"] = map[string]any{}
 	staking := shelleyGenesis["staking"].(map[string]any)
 	basePools := staking["pools"].(map[string]any)
 	var basePool map[string]any
@@ -578,9 +591,11 @@ func liveIdlePreparationBinary(
 	}
 	pools := make(map[string]any, 6)
 	stakes := make(map[string]any, 6)
+	initialFunds := make(map[string]any, 7)
 	for i := 1; i <= 6; i++ {
 		poolHash := strings.Repeat(fmt.Sprintf("%02x", 0x10+i), 28)
-		stakeHash := strings.Repeat(fmt.Sprintf("%02x", 0x20+i), 28)
+		stakeHashBytes := bytes.Repeat([]byte{byte(0x20 + i)}, common.AddressHashSize)
+		stakeHash := hex.EncodeToString(stakeHashBytes)
 		poolRaw, err := json.Marshal(basePool)
 		require.NoError(t, err)
 		var pool map[string]any
@@ -591,12 +606,33 @@ func liveIdlePreparationBinary(
 		}
 		pools[poolHash] = pool
 		stakes[stakeHash] = poolHash
+		address, err := common.NewAddressFromParts(
+			common.AddressTypeKeyKey,
+			common.AddressNetworkTestnet,
+			bytes.Repeat([]byte{byte(0x30 + i)}, common.AddressHashSize),
+			stakeHashBytes,
+		)
+		require.NoError(t, err)
+		addressBytes, err := address.Bytes()
+		require.NoError(t, err)
+		initialFunds[hex.EncodeToString(addressBytes)] = 1_000_000_000_000_000
 		poolDirectory := filepath.Join(template, "pools-keys", "pool"+strconv.Itoa(i))
 		require.NoError(t, os.MkdirAll(poolDirectory, 0o700))
 		for _, key := range []string{"kes.skey", "vrf.skey", "opcert.cert"} {
 			require.NoError(t, os.WriteFile(filepath.Join(poolDirectory, key), []byte(key+"\n"), 0o600))
 		}
 	}
+	fundsAddress, err := common.NewAddressFromParts(
+		common.AddressTypeKeyNone,
+		common.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x40}, common.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	fundsAddressBytes, err := fundsAddress.Bytes()
+	require.NoError(t, err)
+	initialFunds[hex.EncodeToString(fundsAddressBytes)] = 10_000_000_000_000
+	shelleyGenesis["initialFunds"] = initialFunds
 	staking["pools"] = pools
 	staking["stake"] = stakes
 	shelleyRaw, err = json.MarshalIndent(shelleyGenesis, "", "  ")
