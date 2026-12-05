@@ -970,13 +970,81 @@ func (lv *LedgerView) PoolCurrentState(
 	return currentReg, status.RetirementEpoch, nil
 }
 
+// PoolPendingParameters returns the pool parameters registered for the pool
+// but not yet in effect, or nil when there are none, satisfying gouroboros'
+// optional common.PendingPoolParametersState capability.
+//
+// The pending parameters are the pool's newest registration in chain order,
+// made after the epoch began on top of the epoch-effective registration that
+// PoolCurrentState reports: a re-registration of a registered pool takes
+// effect at the next epoch boundary, as the POOL rule's psFutureStakePoolParams
+// insert does, and the local state query reports the same row as the future
+// parameters. The Dijkstra needed-witness rule (poolOwnersWitnessRequired in
+// cardano-ledger's Dijkstra UTxO module) compares a re-registration with these
+// parameters, or with the current ones when none are pending, to exempt the
+// owners from witnessing a BLS-key-only update. Without this capability
+// gouroboros fails closed and requires the owners for every re-registration.
+func (lv *LedgerView) PoolPendingParameters(
+	pkh lcommon.PoolKeyHash,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	status, err := lv.ledgerDB().GetPoolStatus(pkh, lv.txn)
+	if err != nil {
+		return nil, lv.storageFault("get pool status: %w", err)
+	}
+	if !status.Active {
+		return nil, nil
+	}
+	effective, err := lv.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		[]lcommon.PoolKeyHash{pkh},
+		lv.epochStartSlot,
+		lv.committeeEpoch,
+		math.MaxInt64,
+		lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"get epoch-effective pool registration: %w", err,
+		)
+	}
+	if len(effective) == 0 {
+		return nil, nil
+	}
+	// GetPool reads the state this transaction sees, staged certificates
+	// included; an as-of-slot read refuses while the block holds staged
+	// changes.
+	pool, err := lv.ledgerDB().GetPool(
+		lv.EvaluationContext(), pkh, true, lv.txn,
+	)
+	if err != nil {
+		return nil, lv.storageFault("get latest pool registration: %w", err)
+	}
+	if pool == nil {
+		return nil, nil
+	}
+	latest, _, _, ok := latestPoolRegistration(pool)
+	if !ok ||
+		sameRegistrationRow(latest, &effective[0]) ||
+		latest.AddedSlot < lv.epochStartSlot {
+		return nil, nil
+	}
+	pending, err := poolRegistrationCertificate(
+		&models.Pool{PoolKeyHash: pkh[:]}, latest,
+	)
+	if err != nil {
+		return nil, lv.storageFault(
+			"decode stored pending pool registration: %w", err,
+		)
+	}
+	return pending, nil
+}
+
 // latestPoolRegistration selects the pool's most recent registration row,
-// returning its slot, certificate ID, and stable registration index alongside
-// it.
+// returning its slot and certificate ID alongside it.
 func latestPoolRegistration(
 	pool *models.Pool,
-) (reg *models.PoolRegistration, slot uint64, certID uint, registrationIndex uint, ok bool) {
+) (reg *models.PoolRegistration, slot uint64, certID uint, ok bool) {
 	var latestIdx int
+	var registrationIndex uint
 	for i, candidate := range pool.Registration {
 		// Use CertificateID for deterministic disambiguation when slots are equal
 		if candidate.AddedSlot > slot ||
@@ -990,9 +1058,9 @@ func latestPoolRegistration(
 		}
 	}
 	if len(pool.Registration) == 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, false
 	}
-	return &pool.Registration[latestIdx], slot, certID, registrationIndex, true
+	return &pool.Registration[latestIdx], slot, certID, true
 }
 
 // PoolLatestEvents returns a pool's latest registration and the target epoch
@@ -1001,7 +1069,7 @@ func latestPoolRegistration(
 // CertificateID), not the largest epoch: a later retirement replaces the
 // prior schedule even when it moves the target earlier.
 func PoolLatestEvents(pool *models.Pool) (*models.PoolRegistration, *uint64) {
-	latest, regSlot, regCertID, _, hasReg := latestPoolRegistration(pool)
+	latest, regSlot, regCertID, hasReg := latestPoolRegistration(pool)
 	var pending *uint64
 	var retIdx int
 	var retSlot uint64
