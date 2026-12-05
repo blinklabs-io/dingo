@@ -633,6 +633,9 @@ func (lv *LedgerView) DijkstraBlsProofDomain() lcommon.DijkstraBlsProofDomain {
 }
 
 func (lv *LedgerView) NetworkId() uint {
+	if lv.ls.config.CardanoNodeConfig == nil {
+		return 0
+	}
 	genesis := lv.ls.config.CardanoNodeConfig.ShelleyGenesis()
 	if genesis == nil {
 		// no config, definitely not mainnet
@@ -959,7 +962,7 @@ func (lv *LedgerView) PoolCurrentState(
 		)
 	}
 	if len(regs) > 0 {
-		currentReg, err = poolRegistrationCertificate(
+		currentReg, err = lv.poolStateCertificate(
 			&models.Pool{PoolKeyHash: regs[0].PoolKeyHash}, &regs[0],
 		)
 		if err != nil {
@@ -1035,7 +1038,7 @@ func (lv *LedgerView) PoolPendingParameters(
 		latest.AddedSlot < lv.epochStartSlot {
 		return nil, nil
 	}
-	pending, err := poolRegistrationCertificate(
+	pending, err := lv.poolStateCertificate(
 		&models.Pool{PoolKeyHash: pkh[:]}, latest,
 	)
 	if err != nil {
@@ -1044,6 +1047,29 @@ func (lv *LedgerView) PoolPendingParameters(
 		)
 	}
 	return pending, nil
+}
+
+// poolStateCertificate rebuilds a registration row as the pool parameters
+// the ledger state holds, which name the reward account by its credential:
+// the stored credential type is restored, as poolRegistrationCertificate
+// keeps only the hash and gouroboros' owner-witness rule compares both. The
+// row keeps no network id; every accepted registration names the node's
+// network, which the POOL rule checks.
+func (lv *LedgerView) poolStateCertificate(
+	pool *models.Pool,
+	reg *models.PoolRegistration,
+) (*lcommon.PoolRegistrationCertificate, error) {
+	cert, err := poolRegistrationCertificate(pool, reg)
+	if err != nil {
+		return nil, err
+	}
+	if err := cert.SetRewardAccountCredential(lcommon.Credential{
+		CredType:   uint(reg.RewardAccountCredentialTag),
+		Credential: lcommon.CredentialHash(cert.RewardAccount),
+	}, lv.NetworkId()); err != nil {
+		return nil, fmt.Errorf("pool reward account credential: %w", err)
+	}
+	return cert, nil
 }
 
 // samePoolRelays reports whether a and b list the same relays in the same
