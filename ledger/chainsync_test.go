@@ -21510,8 +21510,6 @@ func TestDeferredHeaderMarkerDoesNotPersistUnparseableSource(t *testing.T) {
 // A marker rewritten because its point was re-deferred during the stale delete
 // keeps the supplying peer's address.
 func TestDeferredMarkerRestoreKeepsSource(t *testing.T) {
-	t.Parallel()
-
 	tb := createTestBlock(t, [32]byte{50}, 0, tamperNone)
 	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
 	connId := testRecycleConnId()
