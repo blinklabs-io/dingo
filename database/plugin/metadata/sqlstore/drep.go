@@ -1463,7 +1463,10 @@ listed AS (
                                LIMIT 1), 0)
            END retirement_epoch,
            FALSE unregistered,
-           NULL predefined
+           -- A typed NULL: Postgres resolves the UNION's column types
+           -- branch by branch, and two bare NULLs become text, which the
+           -- predefined rows' integer drep_type cannot follow.
+           CASE WHEN FALSE THEN drep.credential_tag END predefined
     FROM drep
     LEFT JOIN first_seen
       ON first_seen.cred = drep.credential
@@ -1476,7 +1479,8 @@ listed AS (
      AND last_dereg.tag = drep.credential_tag
     UNION ALL
     SELECT '', first_seen.cred, NULL, 0, first_seen.slot, first_seen.tag,
-           0, 0, TRUE, first_seen.slot, 0, 0, 0, TRUE, NULL
+           0, 0, TRUE, first_seen.slot, 0, 0, 0, TRUE,
+           CASE WHEN FALSE THEN first_seen.tag END
     FROM first_seen
     WHERE NOT EXISTS (
         SELECT 1 FROM drep
