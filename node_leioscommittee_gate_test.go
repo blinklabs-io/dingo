@@ -27,9 +27,8 @@ import (
 )
 
 // TestLedgerStateConfigLeiosCommitteeOnlyForMusashi pins the gate on the
-// GetLeiosCommittee local state query. Released nodes do not support it, so a
-// node that is not the Leios prototype must keep answering it as unsupported
-// whatever its era or run mode.
+// GetLeiosCommittee local state query. A node that is not the Leios prototype
+// must keep answering it as unsupported whatever its era or run mode.
 func TestLedgerStateConfigLeiosCommitteeOnlyForMusashi(t *testing.T) {
 	t.Parallel()
 

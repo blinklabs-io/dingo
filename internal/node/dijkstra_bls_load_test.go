@@ -35,10 +35,29 @@ func TestLoadWithDBSelectsDijkstraBlsProofDomain(t *testing.T) {
 	var captured ledger.LedgerStateConfig
 	newLedgerStateForLoad = func(c ledger.LedgerStateConfig) (*ledger.LedgerState, error) { captured = c; return nil, stop }
 	for _, tc := range []struct {
-		network string
-		want    lcommon.DijkstraBlsProofDomain
+		network     string
+		proofDomain lcommon.DijkstraBlsProofDomain
+		keyEncoding lcommon.DijkstraBlsKeyEncoding
+		headerHash  lcommon.DijkstraHeaderHashEncoding
 	}{
-		{"dijkstra", lcommon.DijkstraBlsProofDomainLegacySig}, {"musashi", lcommon.DijkstraBlsProofDomainPop}, {"preview", lcommon.DijkstraBlsProofDomainPop},
+		{
+			"dijkstra",
+			lcommon.DijkstraBlsProofDomainLegacySig,
+			lcommon.DijkstraBlsKeyEncodingCompressed,
+			lcommon.DijkstraHeaderHashFullCbor,
+		},
+		{
+			"musashi",
+			lcommon.DijkstraBlsProofDomainPop,
+			lcommon.DijkstraBlsKeyEncodingUncompressed,
+			lcommon.DijkstraHeaderHashBodyAndSignature,
+		},
+		{
+			"preview",
+			lcommon.DijkstraBlsProofDomainPop,
+			lcommon.DijkstraBlsKeyEncodingUncompressed,
+			lcommon.DijkstraHeaderHashBodyAndSignature,
+		},
 	} {
 		t.Run(tc.network, func(t *testing.T) {
 			// LoadWithDB drops deferred indexes before it reaches the seam, so
@@ -52,8 +71,26 @@ func TestLoadWithDBSelectsDijkstraBlsProofDomain(t *testing.T) {
 				db,
 			)
 			require.ErrorIs(t, err, stop)
-			require.Equal(t, tc.want, captured.DijkstraBlsProofDomain)
-			require.True(t, captured.EnableDijkstra, "load must know the same implemented eras as serve")
+			require.Equal(
+				t,
+				tc.proofDomain,
+				captured.DijkstraBlsProofDomain,
+			)
+			require.Equal(
+				t,
+				tc.keyEncoding,
+				captured.DijkstraBlsKeyEncoding,
+			)
+			require.Equal(
+				t,
+				tc.headerHash,
+				captured.DijkstraHeaderHashEncoding,
+			)
+			require.True(
+				t,
+				captured.EnableDijkstra,
+				"load must know the same implemented eras as serve",
+			)
 		})
 	}
 }

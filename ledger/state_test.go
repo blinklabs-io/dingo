@@ -5444,7 +5444,7 @@ func TestLedgerProcessBlockRejectsCertRBWhenParentCannotBeResolved(
 					),
 				},
 			},
-			LeiosHeaderExtension: []cbor.RawMessage{certified},
+			LeiosHeaderExtension: []cbor.RawMessage{certified, {0xf6}},
 		},
 	}
 	ls := &LedgerState{

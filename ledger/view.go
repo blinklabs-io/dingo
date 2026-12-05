@@ -630,12 +630,28 @@ var _ eras.ByronProtocolParametersProvider = (*LedgerView)(nil)
 // which is exactly why it has to be a compile error here.
 var _ lcommon.StakeCredentialDepositState = (*LedgerView)(nil)
 
-var _ lcommon.DijkstraBlsProofDomainState = (*LedgerView)(nil)
+var (
+	_ lcommon.DijkstraBlsProofDomainState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraBlsKeyEncodingState     = (*LedgerView)(nil)
+	_ lcommon.DijkstraHeaderHashEncodingState = (*LedgerView)(nil)
+)
 
 // DijkstraBlsProofDomain returns the immutable pool-proof policy shared by
 // block application, mempool validation, and transaction evaluation.
 func (lv *LedgerView) DijkstraBlsProofDomain() lcommon.DijkstraBlsProofDomain {
 	return lv.ls.config.DijkstraBlsProofDomain
+}
+
+// DijkstraBlsKeyEncoding returns the immutable pool-key encoding shared by
+// block application, mempool validation, and transaction evaluation.
+func (lv *LedgerView) DijkstraBlsKeyEncoding() lcommon.DijkstraBlsKeyEncoding {
+	return lv.ls.config.DijkstraBlsKeyEncoding
+}
+
+// DijkstraHeaderHashEncoding returns the immutable header identity used by
+// header validation and predecessor-link checks.
+func (lv *LedgerView) DijkstraHeaderHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	return lv.ls.config.DijkstraHeaderHashEncoding
 }
 
 func (lv *LedgerView) NetworkId() uint {
