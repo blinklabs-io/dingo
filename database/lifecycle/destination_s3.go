@@ -143,7 +143,7 @@ func (d *s3Destination) uploadAuthenticatedSnapshot(
 	// API right alongside this package's initial real-cloud test coverage.
 	uploader := manager.NewUploader(d.client) //nolint:staticcheck
 	if err := forEachSnapshotUploadFile(
-		ctx, root, files, snapshotUploadWorkers,
+		ctx, root, files,
 		func(ctx context.Context, file snapshotUploadFile, f *os.File) error {
 			key := d.objectKey(file.name)
 			_, uploadErr := uploader.Upload( //nolint:staticcheck

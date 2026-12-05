@@ -46,6 +46,7 @@ const (
 	CapabilityStorageBlob      Capability = "storage.blob/v0"
 	CapabilityStorageMetadata  Capability = "storage.metadata/v0"
 	CapabilityStorageImmutable Capability = "storage.immutable/v0"
+	CapabilityStorageBackup    Capability = "storage.backup/v0"
 	CapabilityConsensus        Capability = "consensus/v0"
 	CapabilityMempool          Capability = "mempool/v0"
 	CapabilityAPIBlockfrost    Capability = "api.blockfrost/v0"
@@ -60,6 +61,7 @@ var allCapabilities = []Capability{
 	CapabilityStorageBlob,
 	CapabilityStorageMetadata,
 	CapabilityStorageImmutable,
+	CapabilityStorageBackup,
 	CapabilityConsensus,
 	CapabilityMempool,
 	CapabilityAPIBlockfrost,
