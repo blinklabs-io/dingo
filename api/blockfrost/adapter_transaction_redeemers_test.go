@@ -163,9 +163,8 @@ SELECT ?, id, 1700, 476468, 0, ? FROM "transaction" WHERE hash = ?`,
 }
 
 // Blockfrost lists a transaction's redeemers by index, ties in db-sync's
-// insertion order (tag), and reports no script for a vote or propose
-// redeemer because db-sync stores none for them, even when the proposal
-// names a guardrail script.
+// insertion order (tag). A vote redeemer names the voting DRep's script and a
+// propose redeemer the guardrail script, which db-sync leaves empty.
 func TestNodeAdapterTransactionRedeemersOrderAndGovernanceScriptHash(
 	t *testing.T,
 ) {
@@ -252,8 +251,8 @@ SELECT ?, id, 1700, 476468, ?, ? FROM "transaction" WHERE hash = ?`,
 	}
 	require.Equal(t, []row{
 		{"mint", 0, hex.EncodeToString(policies[0])},
-		{"vote", 0, ""},
-		{"propose", 0, ""},
+		{"vote", 0, hex.EncodeToString(bytes.Repeat([]byte{0xc5}, lcommon.AddressHashSize))},
+		{"propose", 0, hex.EncodeToString(bytes.Repeat([]byte{0xc9}, lcommon.AddressHashSize))},
 		{"mint", 1, hex.EncodeToString(policies[1])},
 	}, rows)
 }
