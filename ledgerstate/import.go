@@ -317,8 +317,10 @@ type ParsedPool struct {
 	MetadataUrl                string
 	MetadataHash               []byte // 32 bytes
 	// MetadataPresent reports whether the pool params carry metadata, which
-	// the ledger allows with an empty URL and an empty hash.
-	MetadataPresent bool
+	// the ledger allows with an empty URL and an empty hash. It is nil when
+	// the source shape has no metadata field, as the compact PoolDistr and
+	// UTxO-HD snapshot shapes do not, so the presence is not known.
+	MetadataPresent *bool
 	Deposit         uint64
 	// RetiringEpoch is the epoch this pool is scheduled to retire at, from
 	// the PState `retiring` map, or nil when no retirement is pending. The
@@ -1618,7 +1620,11 @@ func poolImportModels(
 		)
 	}
 
-	metadataPresent := pool.MetadataPresent
+	var metadataPresent *bool
+	if pool.MetadataPresent != nil {
+		present := *pool.MetadataPresent
+		metadataPresent = &present
+	}
 	relays := make([]models.PoolRegistrationRelay, 0, len(pool.Relays))
 	for _, r := range pool.Relays {
 		relayType := int(r.Type)
@@ -1662,7 +1668,7 @@ func poolImportModels(
 		Relays:                    relays,
 		MetadataUrl:               pool.MetadataUrl,
 		MetadataHash:              pool.MetadataHash,
-		MetadataPresent:           &metadataPresent,
+		MetadataPresent:           metadataPresent,
 	}
 
 	return model, reg

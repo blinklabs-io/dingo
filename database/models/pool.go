@@ -19,6 +19,7 @@ import (
 	"net"
 
 	"github.com/blinklabs-io/dingo/database/types"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 var ErrPoolNotFound = errors.New("pool not found")
@@ -168,7 +169,9 @@ type PoolRegistrationRelay struct {
 }
 
 // HasMetadata reports whether the registration carried pool metadata. Rows
-// written before the presence migration count metadata with a URL or a hash.
+// written before the presence migration count metadata with a URL or a hash;
+// for such a row with neither, whose presence MetadataPresenceKnown reports
+// as unknown, it reports none.
 func (r *PoolRegistration) HasMetadata() bool {
 	if r.MetadataPresent != nil {
 		return *r.MetadataPresent
@@ -176,13 +179,52 @@ func (r *PoolRegistration) HasMetadata() bool {
 	return r.MetadataUrl != "" || len(r.MetadataHash) > 0
 }
 
+// MetadataPresenceKnown reports whether the stored row establishes whether
+// the registration carried pool metadata. A row written before the presence
+// migration with an empty URL and an empty hash does not: the certificate may
+// have had no metadata or metadata with both empty, which the ledger allows
+// (conway.cddl pool_metadata = [url, bytes], url = text .size (0 .. 128)).
+// Such a row with a URL or a hash had metadata, as only present metadata was
+// stored.
+func (r *PoolRegistration) MetadataPresenceKnown() bool {
+	return r.MetadataPresent != nil ||
+		r.MetadataUrl != "" || len(r.MetadataHash) > 0
+}
+
+// PresenceKnown reports whether the stored row establishes both the
+// metadata presence and every relay's port presence, so that the parameters
+// rebuilt from it are the registered ones.
+func (r *PoolRegistration) PresenceKnown() bool {
+	if !r.MetadataPresenceKnown() {
+		return false
+	}
+	for i := range r.Relays {
+		if !r.Relays[i].PortPresenceKnown() {
+			return false
+		}
+	}
+	return true
+}
+
 // HasPort reports whether the relay carried a port. Rows written before the
-// presence migration count a non-zero port.
+// presence migration count a non-zero port; for such a row with port 0, whose
+// presence PortPresenceKnown may report as unknown, it reports none.
 func (r *PoolRegistrationRelay) HasPort() bool {
 	if r.PortPresent != nil {
 		return *r.PortPresent
 	}
 	return r.Port != 0
+}
+
+// PortPresenceKnown reports whether the stored row establishes whether the
+// relay carried a port. A row written before the presence migration with
+// port 0 does not, as 0 is a valid port (conway.cddl port = uint .le 65535
+// inside port / nil), unless its stored type is a multi-host name relay,
+// which never carries a port (multi_host_name = (2, dns_name)).
+func (r *PoolRegistrationRelay) PortPresenceKnown() bool {
+	return r.PortPresent != nil || r.Port != 0 ||
+		(r.Type != nil &&
+			*r.Type == int(lcommon.PoolRelayTypeMultiHostName))
 }
 
 // PoolRetiringRow is one pending-retirement entry returned by

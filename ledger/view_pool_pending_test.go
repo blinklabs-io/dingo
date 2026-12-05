@@ -26,6 +26,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -620,6 +621,95 @@ func TestDijkstraPoolParametersKeepEmptyMetadata(t *testing.T) {
 				assert.True(t, lcommon.PoolOwnersWitnessRequired(
 					lv, blsOnlyPoolReregistrationSlot, switched,
 				), "switching between empty and no metadata needs the owner witness")
+			})
+		}
+	}
+}
+
+// legacyPoolRegistration is cert stored as a row written before the presence
+// migration: the relay port and metadata presence flags are NULL.
+func legacyPoolRegistration(
+	t *testing.T,
+	cert *lcommon.PoolRegistrationCertificate,
+	slot uint64,
+) *models.PoolRegistration {
+	t.Helper()
+	reg, err := models.PoolRegistrationFromCertificate(cert, slot)
+	require.NoError(t, err)
+	reg.MetadataPresent = nil
+	for i := range reg.Relays {
+		reg.Relays[i].PortPresent = nil
+	}
+	return &reg
+}
+
+// TestDijkstraPoolParametersLegacyRowNeedsOwnerWitness pins that a
+// re-registration compared with parameters from a row written before the
+// presence migration needs the owner witnesses when that row cannot tell a
+// relay port 0 from no port, or empty metadata from none: the rebuilt
+// parameters may differ from the registered ones, so the BLS-only exemption
+// cannot be established. A legacy row whose presence the stored values do
+// establish keeps the exemption.
+func TestDijkstraPoolParametersLegacyRowNeedsOwnerWitness(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		set      func(*lcommon.PoolRegistrationCertificate)
+		required bool
+	}{
+		"metadata-empty-or-absent": {
+			set: func(c *lcommon.PoolRegistrationCertificate) {
+				c.PoolMetadata = nil
+			},
+			required: true,
+		},
+		"port-zero-or-absent": {
+			set: func(c *lcommon.PoolRegistrationCertificate) {
+				c.Relays[0].Port = nil
+			},
+			required: true,
+		},
+		"known-from-values": {
+			set: func(c *lcommon.PoolRegistrationCertificate) {
+				c.Relays = append(c.Relays, lcommon.PoolRelay{
+					Type:     lcommon.PoolRelayTypeMultiHostName,
+					Hostname: c.Relays[0].Hostname,
+				})
+			},
+			required: false,
+		},
+	}
+	for name, tc := range cases {
+		for _, pending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pending=%t", name, pending), func(t *testing.T) {
+				t.Parallel()
+				lv, db := newPoolPendingTestView(t)
+				cert := blsOnlyPoolRegistration(t, 1_000_000_000)
+				tc.set(cert)
+				pool := &models.Pool{PoolKeyHash: cert.Operator[:]}
+				if pending {
+					require.NoError(t, fxImportPool(
+						t, db, t.Context(), nil, pool,
+						legacyPoolRegistration(
+							t, blsOnlyPoolRegistration(t, 1_000_000_000), 10,
+						),
+					))
+					fxReregisterPool(t, db, legacyPoolRegistration(t, cert, 50))
+				} else {
+					require.NoError(t, fxImportPool(
+						t, db, t.Context(), nil, pool,
+						legacyPoolRegistration(t, cert, 10),
+					))
+				}
+				lv.epochStartSlot = 30
+
+				current, _, err := lv.PoolCurrentState(cert.Operator)
+				require.NoError(t, err)
+				require.NotNil(t, current, "the pool stays registered")
+				assert.Equal(t, tc.required, lcommon.PoolOwnersWitnessRequired(
+					lv, blsOnlyPoolReregistrationSlot, cert,
+				))
+				assert.NoError(t, lv.storageErr,
+					"unknown presence is not a storage fault")
 			})
 		}
 	}

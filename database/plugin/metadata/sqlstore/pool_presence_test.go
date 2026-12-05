@@ -106,6 +106,23 @@ func TestPoolRegistrationKeepsRelayPortAndMetadataPresence(t *testing.T) {
 					require.NoError(t, err)
 					require.Len(t, regs, 1)
 					check(regs[0])
+					// GetPoolRegistrations rebuilds the certificate the
+					// ledger reads, so it has to state the same port,
+					// relay constructor and metadata the certificate did.
+					certs, err := store.GetPoolRegistrations(pkh, nil)
+					require.NoError(t, err)
+					require.Len(t, certs, 1)
+					require.Len(t, certs[0].Relays, 1)
+					relay := certs[0].Relays[0]
+					require.Equal(t, lcommon.PoolRelayTypeSingleHostName, relay.Type)
+					require.Equal(t, port, relay.Port)
+					require.NotNil(t, relay.Hostname)
+					require.Equal(t, hostname, *relay.Hostname)
+					require.Equal(t, metadata != nil, certs[0].PoolMetadata != nil)
+					if certs[0].PoolMetadata != nil {
+						require.Empty(t, certs[0].PoolMetadata.Url)
+						require.Empty(t, certs[0].PoolMetadata.Hash)
+					}
 				})
 			}
 		}
@@ -124,7 +141,7 @@ func TestPoolRegistrationReadsLegacyRowsWithoutPresence(t *testing.T) {
 	)
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(
-		`INSERT INTO pool_registration (id,pool_id,pool_key_hash,certificate_id,added_slot,registration_index,metadata_url,metadata_hash) VALUES (1,1,?,0,10,0,'',X'')`,
+		`INSERT INTO pool_registration (id,pool_id,pool_key_hash,certificate_id,added_slot,registration_index,vrf_key_hash,reward_account,margin,metadata_url,metadata_hash) VALUES (1,1,?,0,10,0,zeroblob(32),zeroblob(28),'1/2','',X'')`,
 		pkh.Bytes(),
 	)
 	require.NoError(t, err)
@@ -141,8 +158,55 @@ func TestPoolRegistrationReadsLegacyRowsWithoutPresence(t *testing.T) {
 	require.Nil(t, reg.MetadataPresent)
 	require.False(t, reg.HasMetadata())
 	require.Len(t, reg.Relays, 2)
-	require.Nil(t, reg.Relays[0].PortPresent)
-	require.True(t, reg.Relays[0].HasPort())
-	require.Nil(t, reg.Relays[1].PortPresent)
-	require.False(t, reg.Relays[1].HasPort())
+	// The single-registration relay loader has no ORDER BY, so match the
+	// relays by port rather than by position.
+	seenWithPort, seenWithoutPort := false, false
+	for _, relay := range reg.Relays {
+		require.Nil(t, relay.PortPresent)
+		switch relay.Port {
+		case 3001:
+			require.True(t, relay.HasPort())
+			seenWithPort = true
+		case 0:
+			require.False(t, relay.HasPort())
+			seenWithoutPort = true
+		default:
+			require.Failf(t, "unexpected relay port", "got %d", relay.Port)
+		}
+	}
+	require.True(t, seenWithPort)
+	require.True(t, seenWithoutPort)
+
+	// GetPoolRegistrations rebuilds the certificate from the same inference:
+	// no metadata for an empty URL and hash, the stored relay types, and a
+	// port only where it is non-zero.
+	certs, err := store.GetPoolRegistrations(pkh, nil)
+	require.NoError(t, err)
+	require.Len(t, certs, 1)
+	require.Nil(t, certs[0].PoolMetadata)
+	require.Len(t, certs[0].Relays, 2)
+	for _, relay := range certs[0].Relays {
+		switch relay.Type {
+		case lcommon.PoolRelayTypeSingleHostName:
+			require.NotNil(t, relay.Port)
+			require.Equal(t, uint32(3001), *relay.Port)
+		case lcommon.PoolRelayTypeMultiHostName:
+			require.Nil(t, relay.Port)
+		default:
+			require.Failf(t, "unexpected relay type", "got %d", relay.Type)
+		}
+	}
+
+	// A legacy row with a hash and an empty URL had metadata, as only
+	// present metadata was stored, and the ledger allows an empty URL.
+	_, err = store.writeDB.Exec(
+		`UPDATE pool_registration SET metadata_hash = X'01' WHERE id = 1`,
+	)
+	require.NoError(t, err)
+	certs, err = store.GetPoolRegistrations(pkh, nil)
+	require.NoError(t, err)
+	require.Len(t, certs, 1)
+	require.NotNil(t, certs[0].PoolMetadata)
+	require.Empty(t, certs[0].PoolMetadata.Url)
+	require.Equal(t, []byte{0x01}, []byte(certs[0].PoolMetadata.Hash))
 }

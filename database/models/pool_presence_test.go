@@ -64,3 +64,37 @@ func TestPoolRegistrationPresenceInferredForLegacyRows(t *testing.T) {
 	require.True(t, (&PoolRegistration{MetadataUrl: "u"}).HasMetadata())
 	require.True(t, (&PoolRegistration{MetadataHash: []byte{1}}).HasMetadata())
 }
+
+// TestPoolRegistrationPresenceKnown pins which rows establish the presence:
+// a flag, a non-empty metadata URL or hash, a non-zero port, or a multi-host
+// name relay, which never carries a port. A legacy row with empty metadata
+// values or a port-0 address or single-host name relay does not.
+func TestPoolRegistrationPresenceKnown(t *testing.T) {
+	t.Parallel()
+	absent := false
+	require.False(t, (&PoolRegistration{}).MetadataPresenceKnown())
+	require.True(t, (&PoolRegistration{MetadataPresent: &absent}).MetadataPresenceKnown())
+	require.True(t, (&PoolRegistration{MetadataUrl: "u"}).MetadataPresenceKnown())
+	require.True(t, (&PoolRegistration{MetadataHash: []byte{1}}).MetadataPresenceKnown())
+
+	addr, single, multi := int(lcommon.PoolRelayTypeSingleHostAddress),
+		int(lcommon.PoolRelayTypeSingleHostName),
+		int(lcommon.PoolRelayTypeMultiHostName)
+	require.False(t, (&PoolRegistrationRelay{}).PortPresenceKnown())
+	require.False(t, (&PoolRegistrationRelay{Type: &addr}).PortPresenceKnown())
+	require.False(t, (&PoolRegistrationRelay{Type: &single}).PortPresenceKnown())
+	require.True(t, (&PoolRegistrationRelay{Type: &multi}).PortPresenceKnown())
+	require.True(t, (&PoolRegistrationRelay{Port: 3001}).PortPresenceKnown())
+	require.True(t, (&PoolRegistrationRelay{PortPresent: &absent}).PortPresenceKnown())
+
+	known := PoolRegistration{
+		MetadataPresent: &absent,
+		Relays:          []PoolRegistrationRelay{{Port: 3001}, {Type: &multi}},
+	}
+	require.True(t, known.PresenceKnown())
+	known.Relays = append(known.Relays, PoolRegistrationRelay{Type: &single})
+	require.False(t, known.PresenceKnown())
+	require.False(t, (&PoolRegistration{
+		Relays: []PoolRegistrationRelay{{Port: 3001}},
+	}).PresenceKnown())
+}

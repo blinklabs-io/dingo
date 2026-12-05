@@ -98,3 +98,56 @@ func TestImportedPoolKeepsRelayPortAndMetadataPresence(t *testing.T) {
 		})
 	}
 }
+
+// TestImportedPoolWithoutMetadataFieldLeavesPresenceUnknown pins that a pool
+// parsed from a shape with no metadata field, the compact PoolDistr entry and
+// the UTxO-HD snapshot pool params, is imported with the metadata presence
+// unknown rather than recorded as absent, while pool params whose metadata
+// field is null record it as absent.
+func TestImportedPoolWithoutMetadataFieldLeavesPresenceUnknown(t *testing.T) {
+	t.Parallel()
+	poolHash := bytes.Repeat([]byte{0x11}, 28)
+	encodeFields := func(fields ...any) [][]byte {
+		t.Helper()
+		out := make([][]byte, 0, len(fields))
+		for _, f := range fields {
+			b, err := cbor.Encode(f)
+			require.NoError(t, err)
+			out = append(out, b)
+		}
+		return out
+	}
+	vrf := bytes.Repeat([]byte{0x22}, 32)
+
+	distr, err := cbor.Encode([]any{
+		uint64(1), uint64(2), uint64(3), uint64(4), vrf,
+	})
+	require.NoError(t, err)
+	compact, err := parsePoolDistrEntry(poolHash, distr)
+	require.NoError(t, err)
+
+	snapshot, err := parseSnapshotPoolParams(poolHash, encodeFields(
+		uint64(0), uint64(0), []any{}, uint64(0), vrf,
+		uint64(500_000_000), uint64(340_000_000), []uint64{1, 20},
+		uint64(0),
+		[]any{uint64(0), bytes.Repeat([]byte{0x33}, 28)},
+	))
+	require.NoError(t, err)
+
+	var nullMetadata ParsedPool
+	data, err := cbor.Encode(nil)
+	require.NoError(t, err)
+	require.NoError(t, parsePoolMetadata(data, &nullMetadata))
+
+	for name, pool := range map[string]*ParsedPool{
+		"compact":  compact,
+		"snapshot": snapshot,
+	} {
+		_, reg := poolImportModels(*pool, 100)
+		require.Nil(t, reg.MetadataPresent, name)
+		require.False(t, reg.HasMetadata(), name)
+	}
+	_, reg := poolImportModels(nullMetadata, 100)
+	require.NotNil(t, reg.MetadataPresent)
+	require.False(t, *reg.MetadataPresent)
+}

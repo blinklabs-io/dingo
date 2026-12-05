@@ -1004,6 +1004,9 @@ func (lv *LedgerView) PoolCurrentState(
 // parameters, or with the current ones when none are pending, to exempt the
 // owners from witnessing a BLS-key-only update. Without this capability
 // gouroboros fails closed and requires the owners for every re-registration.
+// It also fails closed, with an error that is not a storage fault, when the
+// parameters the rule would compare with come from a row whose relay port or
+// metadata presence is unknown (models.PoolRegistration.PresenceKnown).
 func (lv *LedgerView) PoolPendingParameters(
 	pkh lcommon.PoolKeyHash,
 ) (*lcommon.PoolRegistrationCertificate, error) {
@@ -1052,7 +1055,14 @@ func (lv *LedgerView) PoolPendingParameters(
 		(sameRegistrationRow(latest, &effective[0]) &&
 			samePoolRelays(latest.Relays, effective[0].Relays)) ||
 		latest.AddedSlot < lv.epochStartSlot {
+		// The rule compares the certificate with the current parameters.
+		if !effective[0].PresenceKnown() {
+			return nil, poolPresenceUnknownError(pkh)
+		}
 		return nil, nil
+	}
+	if !latest.PresenceKnown() {
+		return nil, poolPresenceUnknownError(pkh)
 	}
 	pending, err := lv.poolStateCertificate(
 		&models.Pool{PoolKeyHash: pkh[:]}, latest,
@@ -1063,6 +1073,20 @@ func (lv *LedgerView) PoolPendingParameters(
 		)
 	}
 	return pending, nil
+}
+
+// poolPresenceUnknownError reports that the parameters the owner-witness
+// rule would compare with come from a row written before the presence
+// migration that cannot tell a relay port 0 from no port, or metadata with an
+// empty URL and an empty hash from none. The rebuilt parameters may then
+// differ from the registered ones, so the comparison cannot be established
+// from stored data. It is not a storage fault: gouroboros' rule treats any
+// error as requiring the owner witnesses, which is the safe verdict.
+func poolPresenceUnknownError(pkh lcommon.PoolKeyHash) error {
+	return fmt.Errorf(
+		"pool %x: stored parameters do not record relay port or metadata presence",
+		pkh[:],
+	)
 }
 
 // poolStateCertificate rebuilds a registration row as the pool parameters

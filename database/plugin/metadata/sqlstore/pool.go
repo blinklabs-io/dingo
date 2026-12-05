@@ -3465,7 +3465,9 @@ func (s *Store) GetPoolRegistrations(
 			}
 			certificate.Relays = append(certificate.Relays, converted)
 		}
-		if registration.MetadataUrl != "" {
+		// The ledger allows metadata with an empty URL and an empty hash, so
+		// the stored presence flag, not the values, tells it from none.
+		if registration.HasMetadata() {
 			certificate.PoolMetadata = &lcommon.PoolMetadata{
 				Url:  registration.MetadataUrl,
 				Hash: lcommon.PoolMetadataHash(registration.MetadataHash),
@@ -4041,7 +4043,12 @@ func ledgerPoolRelay(
 	relay models.PoolRegistrationRelay,
 ) (lcommon.PoolRelay, error) {
 	ret := lcommon.PoolRelay{}
-	if relay.Port != 0 {
+	if relay.Type != nil {
+		ret.Type = *relay.Type
+	}
+	// The ledger's port may be 0, so the stored presence flag, not the
+	// value, tells a port 0 from none.
+	if relay.HasPort() {
 		if relay.Port > math.MaxUint32 {
 			return ret, fmt.Errorf(
 				"pool relay port out of range: %d",
@@ -4050,25 +4057,26 @@ func ledgerPoolRelay(
 		}
 		port := uint32(relay.Port)
 		ret.Port = &port
-		if relay.Hostname != "" {
-			hostname := relay.Hostname
-			ret.Type = lcommon.PoolRelayTypeSingleHostName
-			ret.Hostname = &hostname
-		} else {
-			ret.Type = lcommon.PoolRelayTypeSingleHostAddress
-			ret.Ipv4 = relay.Ipv4
-			ret.Ipv6 = relay.Ipv6
-		}
-		return ret, nil
 	}
-	if relay.Ipv4 != nil || relay.Ipv6 != nil {
+	// A name relay always carries its hostname, which the ledger allows to
+	// be empty; a row without the relay type infers a name relay from a
+	// non-empty hostname.
+	nameRelay := relay.Type != nil &&
+		(*relay.Type == lcommon.PoolRelayTypeSingleHostName ||
+			*relay.Type == lcommon.PoolRelayTypeMultiHostName)
+	if nameRelay || relay.Hostname != "" {
+		if relay.Type == nil {
+			ret.Type = lcommon.PoolRelayTypeSingleHostName
+			if !relay.HasPort() {
+				ret.Type = lcommon.PoolRelayTypeMultiHostName
+			}
+		}
+		hostname := relay.Hostname
+		ret.Hostname = &hostname
+	} else if relay.Ipv4 != nil || relay.Ipv6 != nil {
 		ret.Type = lcommon.PoolRelayTypeSingleHostAddress
 		ret.Ipv4 = relay.Ipv4
 		ret.Ipv6 = relay.Ipv6
-	} else if relay.Hostname != "" {
-		hostname := relay.Hostname
-		ret.Type = lcommon.PoolRelayTypeMultiHostName
-		ret.Hostname = &hostname
 	}
 	return ret, nil
 }
