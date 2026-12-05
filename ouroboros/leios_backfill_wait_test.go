@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,12 +24,22 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	oleiosfetch "github.com/blinklabs-io/gouroboros/protocol/leiosfetch"
 	"github.com/stretchr/testify/require"
 )
 
-// leiosWaitTestHold is how long the competing fetch holds the connection
-// guard. It only has to be long enough to observe that the caller waited.
-const leiosWaitTestHold = 300 * time.Millisecond
+// guardWaitContext calls onWait when its Done channel is read. lockUntil reads
+// it only after finding the guard held, so the call marks the point where the
+// fetch is waiting.
+type guardWaitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (c guardWaitContext) Done() <-chan struct{} {
+	c.onWait()
+	return c.Context.Done()
+}
 
 // cacheCompleteLeiosEndorserBlock seeds point as a complete, slot-verified
 // endorser block with no transactions, so a fetch that obtains the guard
@@ -74,27 +85,43 @@ func TestFetchEndorserBlockRequiredWaitsForBusyConnection(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	point := ocommon.NewPoint(300, []byte{3, 0})
 	cacheCompleteLeiosEndorserBlock(o, point)
-	released := holdLeiosFetchGuard(t, o, peers[0].Id(), leiosWaitTestHold)
+	g := o.leiosFetchGuardFor(peers[0].Id())
+	g.mu.Lock()
+	// The holder releases the guard only once the fetch is waiting for it.
+	waited := false
+	release := sync.OnceFunc(func() {
+		waited = true
+		g.mu.Unlock()
+	})
+	fetch := func(
+		ctx context.Context,
+		connId ouroboros.ConnectionId,
+		client *oleiosfetch.Client,
+		point ocommon.Point,
+		deadline time.Time,
+	) error {
+		if leiosFetchWaitsForGuard(ctx) {
+			ctx = guardWaitContext{Context: ctx, onWait: release}
+		}
+		return o.fetchEndorserBlockOnConn(ctx, connId, client, point, deadline)
+	}
 
 	ctx, cancel := context.WithTimeout(
 		ledger.WithRequiredEndorserBlockFetch(t.Context()),
 		30*time.Second,
 	)
 	defer cancel()
-	start := time.Now()
 	err := o.fetchEndorserBlockWithCandidates(
 		ctx,
 		point.Slot,
 		point.Hash,
 		[]ouroboros.ConnectionId{peers[0].Id()},
 		cm.GetConnectionById,
-		o.fetchEndorserBlockOnConn,
+		fetch,
 	)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, time.Since(start), leiosWaitTestHold,
+	require.True(t, waited,
 		"the required fetch must have waited for the guard")
-	testutil.RequireReceive(t, released, time.Second, "holder released")
-	g := o.leiosFetchGuardFor(peers[0].Id())
 	require.True(t, g.mu.TryLock(), "the waiter must release the guard")
 	g.mu.Unlock()
 	require.Zero(t, g.consecutiveFailures.Load(),
