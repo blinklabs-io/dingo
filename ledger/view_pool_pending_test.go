@@ -377,3 +377,83 @@ func TestDijkstraPoolPendingParametersSameSlotRelayChange(t *testing.T) {
 	require.ErrorAs(t, err, &missing)
 	assert.Equal(t, registered.PoolOwners[0], lcommon.AddrKeyHash(missing.Signer))
 }
+
+// scriptRewardPoolRegistration is blsOnlyPoolRegistration paying its rewards
+// to a script credential with the same hash, decoded from its CBOR as a
+// certificate in a block is.
+func scriptRewardPoolRegistration(
+	t *testing.T,
+	pledge uint64,
+) *lcommon.PoolRegistrationCertificate {
+	t.Helper()
+	cert := blsOnlyPoolRegistration(t, pledge)
+	require.NoError(t, cert.SetRewardAccountCredential(lcommon.Credential{
+		CredType:   lcommon.CredentialTypeScriptHash,
+		Credential: lcommon.CredentialHash(cert.RewardAccount),
+	}, 0))
+	data, err := cbor.Encode(cert)
+	require.NoError(t, err)
+	var decoded lcommon.PoolRegistrationCertificate
+	_, err = cbor.Decode(data, &decoded)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		uint(lcommon.CredentialTypeScriptHash),
+		decoded.RewardAccountCredential().CredType,
+	)
+	return &decoded
+}
+
+// TestDijkstraPoolParametersKeepScriptRewardCredential pins that the current
+// and pending parameters keep a script reward credential. The BLS-only
+// certificate pays a key credential with the same hash, so its parameters
+// differ and the owner must witness it.
+func TestDijkstraPoolParametersKeepScriptRewardCredential(t *testing.T) {
+	t.Parallel()
+	requireOwnerWitness := func(t *testing.T, lv *LedgerView) {
+		t.Helper()
+		tx := decodeBlsOnlyPoolReregistrationTx(t)
+		err := gdijkstra.UtxoValidateRequiredVKeyWitnesses(
+			tx, blsOnlyPoolReregistrationSlot, lv, nil,
+		)
+		var missing lcommon.MissingRequiredVKeyWitnessForSignerError
+		require.ErrorAs(t, err, &missing)
+	}
+	t.Run("current", func(t *testing.T) {
+		t.Parallel()
+		lv, db := newPoolPendingTestView(t)
+		registered := scriptRewardPoolRegistration(t, 1_000_000_000)
+		applyPoolRegistrationTx(t, db, 10, 0x01, registered)
+		lv.epochStartSlot = 30
+
+		current, _, err := lv.PoolCurrentState(registered.Operator)
+		require.NoError(t, err)
+		require.NotNil(t, current)
+		assert.Equal(
+			t,
+			registered.RewardAccountCredential(),
+			current.RewardAccountCredential(),
+		)
+		require.Nil(t, poolPendingParameters(t, lv, registered.Operator))
+		requireOwnerWitness(t, lv)
+	})
+	t.Run("pending", func(t *testing.T) {
+		t.Parallel()
+		lv, db := newPoolPendingTestView(t)
+		applyPoolRegistrationTx(
+			t, db, 10, 0x01, blsOnlyPoolRegistration(t, 1_000_000_000),
+		)
+		reReg := scriptRewardPoolRegistration(t, 1_000_000_000)
+		applyPoolRegistrationTx(t, db, 50, 0x02, reReg)
+		lv.epochStartSlot = 30
+
+		pending := poolPendingParameters(t, lv, reReg.Operator)
+		require.NotNil(t, pending)
+		assert.Equal(
+			t,
+			reReg.RewardAccountCredential(),
+			pending.RewardAccountCredential(),
+		)
+		requireOwnerWitness(t, lv)
+	})
+}
