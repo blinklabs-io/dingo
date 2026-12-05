@@ -1,0 +1,2 @@
+-- The backfill removes address_transaction rows that only a reference input
+-- wrote; the indexer no longer records reference inputs as address history.

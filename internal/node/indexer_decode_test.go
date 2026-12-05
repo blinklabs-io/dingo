@@ -16,19 +16,19 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
-	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,6 +50,19 @@ func decodeTestBlocks(t *testing.T, n int) []models.Block {
 	return blocks
 }
 
+// indexPrepared prepares blocks and indexes them as one batch, as the writer
+// does.
+func indexPrepared(
+	ctx context.Context,
+	bf *Backfill,
+	txn *database.Txn,
+	blocks []models.Block,
+) error {
+	batch := bf.Prepare(ctx, blocks)
+	defer batch.Close()
+	return bf.IndexBlocks(ctx, txn, batch, blocks)
+}
+
 func indexDecodeTestBlocks(
 	ctx context.Context,
 	db *database.Database,
@@ -58,50 +71,83 @@ func indexDecodeTestBlocks(
 ) error {
 	return db.Transaction(context.Background(), true).Do(
 		func(txn *database.Txn) error {
-			return bf.IndexBlocks(ctx, txn, blocks)
+			return indexPrepared(ctx, bf, txn, blocks)
 		},
 	)
 }
 
-// Offsets depend only on the block bytes, so a later block's offsets are
-// computed while the writer is still on an earlier one. Serial decoding
-// never reaches the second call while the first is in flight.
+// decodeWorkerGate pauses the first real worker at its context check just
+// after claiming a block. The writer uses the original context.
+type decodeWorkerGate struct {
+	context.Context
+	entered chan struct{}
+	resume  chan struct{}
+	claimed atomic.Bool
+}
+
+func newDecodeWorkerGate(ctx context.Context) *decodeWorkerGate {
+	return &decodeWorkerGate{
+		Context: ctx,
+		entered: make(chan struct{}),
+		resume:  make(chan struct{}),
+	}
+}
+
+func (g *decodeWorkerGate) Err() error {
+	if g.claimed.CompareAndSwap(false, true) {
+		close(g.entered)
+		<-g.resume
+	}
+	return g.Context.Err()
+}
+
+func decodeSignalReady(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 func TestIndexBlocksDecodesAheadOfWriter(t *testing.T) {
-	t.Parallel()
+	// Two native decode workers need four processors. GOMAXPROCS is
+	// process-wide, so this test runs serially.
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	blocks := decodeTestBlocks(t, 4)
 	db := newIndexerTestDB(t)
 	bf := NewBackfill(db, nil, slog.Default())
 	bf.SetDelegatorInactivityEnabled(false)
-	bf.decodeWorkers = 2
-	secondEntered := make(chan struct{})
-	var once sync.Once
-	var firstTimedOut atomic.Bool
-	bf.computeOffsets = func(
-		slot uint64,
-		hash, blockCbor []byte,
-		block gledger.Block,
-	) (*database.BlockIngestionResult, error) {
-		switch slot {
-		case blocks[0].Slot:
-			select {
-			case <-secondEntered:
-			case <-time.After(10 * time.Second):
-				firstTimedOut.Store(true)
-			}
-		case blocks[1].Slot:
-			once.Do(func() { close(secondEntered) })
-		}
-		return database.NewBlockIndexer(slot, hash).ComputeOffsets(
-			blockCbor, block,
-		)
-	}
-	require.NoError(
-		t, indexDecodeTestBlocks(t.Context(), db, bf, blocks),
-	)
-	require.False(
-		t, firstTimedOut.Load(),
-		"block 1 offsets were not computed while block 0 was in flight",
-	)
+	synctest.Test(t, func(t *testing.T) {
+		gate := newDecodeWorkerGate(t.Context())
+		batch := bf.Prepare(gate, blocks)
+		dec, ok := batch.(*blockDecoder)
+		require.True(t, ok)
+		defer dec.Close()
+		unblock := sync.OnceFunc(func() { close(gate.resume) })
+		defer unblock()
+		testutil.RequireReceive(t, gate.entered, time.Second, "a worker claimed a block")
+		synctest.Wait()
+
+		// With two workers, the parked claim is among the first two
+		// blocks. The other worker must be able to publish a later block
+		// while the writer still cannot pass the parked claim.
+		require.False(t, decodeSignalReady(dec.out[0].ready) && decodeSignalReady(dec.out[1].ready),
+			"the gate must still hold an earlier block")
+		require.True(t, decodeSignalReady(dec.out[2].ready),
+			"a second worker must decode ahead of the held block")
+		require.NoError(t, dec.out[2].offsetsErr)
+		require.NotNil(t, dec.out[2].offsets)
+		require.NotEmpty(t, dec.out[2].offsets.TxOffsets)
+		unblock()
+
+		require.NoError(t, db.Transaction(context.Background(), true).Do(
+			func(txn *database.Txn) error {
+				return bf.IndexBlocks(t.Context(), txn, batch, blocks)
+			},
+		))
+	})
 }
 
 // A block that fails to decode fails the call at that block, as the serial
@@ -125,86 +171,157 @@ func TestIndexBlocksReportsDecodeErrorAtItsBlock(t *testing.T) {
 	)
 }
 
-// A cancelled context ends the call with the context's error and leaves no
-// decode worker running behind it.
+// Cancellation must abort the writer and Close must join an already-claimed
+// worker before returning to the caller.
 func TestIndexBlocksCancellationStopsDecodeWorkers(t *testing.T) {
 	t.Parallel()
 	blocks := decodeTestBlocks(t, 4)
 	db := newIndexerTestDB(t)
 	bf := NewBackfill(db, nil, slog.Default())
 	bf.SetDelegatorInactivityEnabled(false)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var calls atomic.Int64
-	bf.computeOffsets = func(
-		slot uint64,
-		hash, blockCbor []byte,
-		block gledger.Block,
-	) (*database.BlockIngestionResult, error) {
-		calls.Add(1)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gate := newDecodeWorkerGate(ctx)
+		dec := bf.decodeBlocks(gate, blocks, defaultDecodeBytes)
+		defer dec.Close()
+		unblock := sync.OnceFunc(func() { close(gate.resume) })
+		defer unblock()
+		testutil.RequireReceive(t, gate.entered, time.Second, "a worker claimed a block")
 		cancel()
-		return database.NewBlockIndexer(slot, hash).ComputeOffsets(
-			blockCbor, block,
-		)
-	}
-	err := indexDecodeTestBlocks(ctx, db, bf, blocks)
-	require.Error(t, err)
-	require.True(t, errors.Is(err, context.Canceled), "got %v", err)
-	atReturn := calls.Load()
-	runtime.Gosched()
-	require.Equal(t, atReturn, calls.Load(), "worker ran after return")
+		require.ErrorIs(t, db.Transaction(context.Background(), true).Do(
+			func(txn *database.Txn) error {
+				return bf.IndexBlocks(ctx, txn, dec, blocks)
+			},
+		), context.Canceled)
+
+		closed := make(chan struct{})
+		go func() {
+			dec.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		require.False(t, decodeSignalReady(closed),
+			"Close returned before the claimed worker could finish")
+		unblock()
+		testutil.RequireReceive(t, closed, time.Second, "Close joined the worker")
+
+		var skipped int
+		for _, block := range dec.out {
+			if decodeSignalReady(block.ready) && block.parsed == nil {
+				require.NoError(t, block.err)
+				skipped++
+			}
+		}
+		require.Positive(t, skipped, "the canceled worker must skip decoding")
+	})
 }
 
-// The decode workers stay within decodeWindow blocks of the writer, so a
-// batch never holds more than that many decoded blocks the writer has not
-// reached. Holding block 0's offsets holds the writer at block 0.
+// The decode workers stay within the decode budget of block bytes, and of
+// the rows prepared from them, the writer has not taken, so a batch never
+// holds more decoded blocks than fit in it. The gate holds one worker before
+// its block is decoded, so the budget is the window's block bytes and the
+// rows of every block of it but one. The window is wide enough for those
+// rows to cover the next block, which the workers would claim if the rows
+// held no budget.
 func TestIndexBlocksBoundsDecodeLookahead(t *testing.T) {
-	t.Parallel()
-	const workers = 2
-	window := decodeWindow(workers)
+	// Not t.Parallel: GOMAXPROCS is process-wide.
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	const window = 8
 	blocks := decodeTestBlocks(t, 3*window)
 	db := newIndexerTestDB(t)
 	bf := NewBackfill(db, nil, slog.Default())
 	bf.SetDelegatorInactivityEnabled(false)
-	bf.decodeWorkers = workers
-	release := make(chan struct{})
-	// A failed assertion must not leave block 0's worker blocked.
-	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
-	var calls atomic.Int64
-	bf.computeOffsets = func(
-		slot uint64,
-		hash, blockCbor []byte,
-		block gledger.Block,
-	) (*database.BlockIngestionResult, error) {
-		calls.Add(1)
-		if slot == blocks[0].Slot {
-			<-release
-		}
-		return database.NewBlockIndexer(slot, hash).ComputeOffsets(
-			blockCbor, block,
-		)
+
+	budget := 0
+	for _, blk := range blocks[:window] {
+		budget += len(blk.Cbor)
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- indexDecodeTestBlocks(t.Context(), db, bf, blocks)
-	}()
-	require.Eventually(
-		t, func() bool { return calls.Load() >= int64(window) },
-		10*time.Second, time.Millisecond,
-		"workers did not fill the decode window",
-	)
-	require.Never(
-		t, func() bool { return calls.Load() > int64(window) },
-		300*time.Millisecond, 5*time.Millisecond,
-		"workers decoded past the window while the writer was held",
-	)
-	unblock()
-	require.NoError(t, <-errCh)
-	require.Equal(
-		t, int64(len(blocks)), calls.Load(),
-		"the writer recomputed offsets the workers had computed",
-	)
+	synctest.Test(t, func(t *testing.T) {
+		sizing := bf.decodeBlocks(t.Context(), blocks[:window], budget<<10)
+		prepared := 0
+		for i, blk := range blocks[:window] {
+			decoded, err := sizing.take(t.Context(), blk)
+			require.NoError(t, err)
+			if i > 0 {
+				prepared += decoded.preparedBytes
+			}
+		}
+		sizing.Close()
+		require.GreaterOrEqual(t, prepared, len(blocks[window].Cbor),
+			"the window's prepared rows must cover the next block's bytes")
+		budget += prepared
+
+		gate := newDecodeWorkerGate(t.Context())
+		dec := bf.decodeBlocks(gate, blocks, budget)
+		defer dec.Close()
+		unblock := sync.OnceFunc(func() { close(gate.resume) })
+		defer unblock()
+		testutil.RequireReceive(t, gate.entered, time.Second, "a worker claimed a block")
+		synctest.Wait()
+		dec.mu.Lock()
+		claimed, held := dec.claimed, dec.held
+		dec.mu.Unlock()
+		require.Equal(t, window, claimed, "workers claim only what the budget holds")
+		require.LessOrEqual(t, held, budget, "held bytes stay within the budget")
+		unblock()
+
+		// Keep the same block identities and byte accounting at the
+		// writer. Its raw-body copies are deliberately invalid so any
+		// second decode or raw offset extraction fails while the real
+		// workers still use their original canonical block bytes.
+		writerBlocks := make([]models.Block, len(blocks))
+		copy(writerBlocks, blocks)
+		for i := range writerBlocks {
+			writerBlocks[i].Cbor = make([]byte, len(blocks[i].Cbor))
+			writerBlocks[i].Cbor[0] = 0xff
+		}
+		require.NoError(t, db.Transaction(context.Background(), true).Do(
+			func(txn *database.Txn) error {
+				return bf.IndexBlocks(t.Context(), txn, dec, writerBlocks)
+			},
+		))
+		require.Equal(t, len(blocks), dec.next)
+		dec.mu.Lock()
+		claimed, held = dec.claimed, dec.held
+		dec.mu.Unlock()
+		require.Equal(t, len(blocks), claimed, "every block went through the worker pool")
+		require.Zero(t, held, "writer released the full budget")
+	})
+}
+
+// The identities resolved ahead of a block belong to the call indexing it,
+// whose accumulator keeps them: a call resolves its own blocks and none of
+// the next call's, which resolves them again.
+func TestIdentitiesAheadStopAtTheCallsBlocks(t *testing.T) {
+	t.Parallel()
+	blocks := decodeTestBlocks(t, 4)
+	bf := NewBackfill(nil, nil, slog.Default())
+	dec, ok := bf.Prepare(t.Context(), blocks).(*blockDecoder)
+	require.True(t, ok)
+	defer dec.Close()
+	hashesOf := func(blocks []models.Block) [][]byte {
+		var hashes [][]byte
+		for _, b := range blocks {
+			hashes = append(hashes, b.Hash)
+		}
+		return hashes
+	}
+	for _, call := range [][]models.Block{blocks[:2], blocks[2:]} {
+		end := dec.next + len(call)
+		var got [][]byte
+		for _, blk := range call {
+			if dec.next >= dec.resolved {
+				_, resolved, err := dec.identitiesAhead(t.Context(), end)
+				require.NoError(t, err)
+				got = append(got, resolved...)
+			}
+			_, err := dec.take(t.Context(), blk)
+			require.NoError(t, err)
+		}
+		require.Equal(t, hashesOf(call), got)
+	}
 }
 
 // refreshEpochs keeps its list while the newest stored epoch is unchanged,
@@ -255,4 +372,35 @@ func TestRefreshEpochsFollowsAppendAndRollback(t *testing.T) {
 	refresh()
 	require.Equal(t, []uint64{0, 1, 2}, ids())
 	require.Equal(t, uint64(250), bf.epochs[2].StartSlot)
+}
+
+// The decode workers prepare the rows of every transaction body a block
+// applies, in order, so the writer does not derive them while it holds the
+// write transaction.
+func TestPrepareBuildsTransactionRowsAhead(t *testing.T) {
+	t.Parallel()
+	blocks := decodeTestBlocks(t, 4)
+	db := newIndexerTestDB(t)
+	bf := NewBackfill(db, nil, slog.Default())
+	dec, ok := bf.Prepare(t.Context(), blocks).(*blockDecoder)
+	require.True(t, ok)
+	defer dec.Close()
+	for i, blk := range blocks {
+		decoded, err := dec.take(t.Context(), blk)
+		require.NoError(t, err)
+		require.NoError(t, decoded.err)
+		stored, err := storedTransactions(decoded.txs)
+		require.NoError(t, err)
+		var bodies int
+		for _, st := range stored {
+			bodies += len(st.levels)
+		}
+		require.NotZero(t, bodies)
+		require.Len(t, decoded.prepared, bodies,
+			"block %d: one prepared entry per body", i)
+		for j, p := range decoded.prepared {
+			require.NotNil(t, p, "block %d body %d was not prepared", i, j)
+			require.Positive(t, p.EstimatedSizeBytes())
+		}
+	}
 }

@@ -134,6 +134,8 @@ var logProviderConfigFields = []string{
 	"Plugins.Consensus.Config",
 	"Plugins.Mempool.Config",
 	"Plugins.Storage.Blob.Config",
+	"Plugins.Storage.Backup.Config",
+	"Plugins.Storage.Immutable.Config",
 	"Plugins.Storage.Metadata.Config",
 }
 
@@ -322,6 +324,7 @@ var logPlainConfigFields = []string{
 	"Mithril.Server.Aggregator.K",
 	"Mithril.Server.Aggregator.M",
 	"Mithril.Server.Aggregator.PhiF",
+	"Mithril.Server.Aggregator.StakeDistributionFile",
 	"Mithril.Server.Aggregator.OperatorTokenFile",
 	"Mithril.Server.AncillarySigningKeyFile",
 	"Mithril.Server.KeepSnapshots",
@@ -347,6 +350,8 @@ var logPlainConfigFields = []string{
 	"Plugins.Consensus.Provider",
 	"Plugins.Mempool.Provider",
 	"Plugins.Storage.Blob.Provider",
+	"Plugins.Storage.Backup.Provider",
+	"Plugins.Storage.Immutable.Provider",
 	"Plugins.Storage.Metadata.Provider",
 	"PlannerStatsRefreshEnabled",
 	"PrivateBindAddr",
@@ -456,6 +461,8 @@ var providerConfigPlainKeys = []string{
 	"blockcachesize", "indexcachesize", "valuelogfilesize",
 	"memtablesize", "valuethreshold", "gc", "compression",
 	"compressionlevel", "gcinterval", "gcdiscardratio",
+	// database/plugin/immutable/chunkfile
+	"archivecachemb",
 	// mempool
 	"capacity", "evictionwatermark", "rejectionwatermark",
 	"revalidationdeltacap",

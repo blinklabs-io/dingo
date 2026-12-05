@@ -17,6 +17,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"math/big"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -815,14 +816,14 @@ type UtxoStore interface {
 	GetUtxosAddedAfterSlot(uint64, types.Txn) ([]models.Utxo, error)
 
 	// GetLiveUtxosBySlot returns the references ({TxId, OutputIdx}) of all
-	// live UTxOs (deleted_slot = 0) created at the given slot. Used by the
+	// live (unspent) UTxOs created at the given slot. Used by the
 	// pruner to materialize block-referenced UTxO bytes before deleting the
 	// source block.
 	GetLiveUtxosBySlot(uint64, types.Txn) ([]models.UtxoId, error)
 
 	// GetUtxosBySlot returns the references ({TxId, OutputIdx}) of every
-	// UTxO created at the given slot, including rows soft-marked as spent
-	// (deleted_slot != 0). Used by the pruner in API storage mode to
+	// UTxO created at the given slot, including rows with a spend
+	// row. Used by the pruner in API storage mode to
 	// materialize CBOR bytes for retained spent UTxOs before tombstoning
 	// the source block, since API mode keeps spent rows past the stability
 	// window for historical transaction queries.
@@ -859,6 +860,11 @@ type UtxoStore interface {
 	// GetControlledAmountByCredential returns the sum of live UTxO
 	// amounts controlled by the given stake credential.
 	GetControlledAmountByCredential(uint8, []byte, types.Txn) (uint64, error)
+
+	// HasUtxoByCredential reports whether any retained output, live or
+	// spent, carries the given stake credential tag and hash. It reads only
+	// metadata columns, never output CBOR.
+	HasUtxoByCredential(uint8, []byte, types.Txn) (bool, error)
 
 	// GetLiveUtxoLovelace returns the total lovelace of every live
 	// (unspent) UTxO.
@@ -1253,8 +1259,9 @@ type TransactionStore interface {
 	// CountTransactionsByExactAddress returns the number of applied
 	// transactions with an address_transaction row for the credential pair,
 	// optionally within an inclusive (slot, block index) range, that produce,
-	// spend, return as collateral, consume as collateral or reference an
-	// output whose utxo_address row holds the rendered address. It reads only
+	// spend, return as collateral or consume as collateral an output whose
+	// utxo_address row holds the rendered address; a reference input does
+	// not count. It reads only
 	// utxo_address, so it is complete only in API storage mode once the
 	// UTxO address backfill has finished.
 	CountTransactionsByExactAddress(
@@ -1278,6 +1285,29 @@ type TransactionStore interface {
 		bool, // paymentScript
 		types.Txn,
 	) (int, error)
+
+	// CountTransactionsByPaymentKey returns the number of applied
+	// transactions whose address_transaction rows carry the payment hash,
+	// key or script, within an inclusive (slot, block index) range.
+	CountTransactionsByPaymentKey(
+		[]byte, // paymentKey
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) (int, error)
+
+	// GetTransactionsByPaymentKey returns one page of the transactions
+	// CountTransactionsByPaymentKey counts, each once, ordered by slot,
+	// block index and transaction id.
+	GetTransactionsByPaymentKey(
+		[]byte, // paymentKey
+		int, // limit
+		int, // offset
+		string, // order (asc|desc)
+		*models.AddressTransactionPosition, // from (inclusive, nil = unbounded)
+		*models.AddressTransactionPosition, // to (inclusive, nil = unbounded)
+		types.Txn,
+	) ([]models.Transaction, error)
 
 	// GetAddressesByCredential retrieves distinct address mappings for a stake credential.
 	GetAddressesByCredential(
@@ -2599,15 +2629,8 @@ type MetadataStore interface {
 	GetDelegatedPoolKeyHashes(types.Txn) ([][]byte, error)
 
 	// RebuildRewardLiveStake rebuilds the live reward stake aggregate from
-	// canonical account and live UTxO metadata. Node startup uses it as an
-	// upgrade/repair backstop when RewardLiveStakeNeedsBackfill reports gaps.
+	// canonical account and live UTxO metadata.
 	RebuildRewardLiveStake(uint64, types.Txn) error
-
-	// RewardLiveStakeNeedsBackfill reports whether the reward_live_stake
-	// aggregate needs a RebuildRewardLiveStake pass. It compares calculation
-	// versions, credentials, stake values, registration, and delegation state
-	// with canonical account and live-UTxO metadata.
-	RewardLiveStakeNeedsBackfill(types.Txn) (bool, error)
 
 	// HealRewardLiveStake refreshes the reward_live_stake rows that disagree
 	// with their accounts (missing, without UTxO stake, or registered to
@@ -2803,13 +2826,6 @@ type MetadataStore interface {
 	// the sqlstore implementation for why the import baseline is left alone.
 	ClearDelegationsToRetiredPool([]byte, uint64, types.Txn) error
 
-	// RestoreImportedAccountStates sets active, pool and DRep delegation back
-	// to each account's import baseline recorded at or after the given slot,
-	// leaving reward untouched, and returns the number of rows changed.
-	// Historical API backfill calls it at the Mithril anchor, because replay
-	// runs certificates but not POOLREAP or the PV10 HARDFORK rule.
-	RestoreImportedAccountStates(uint64, types.Txn) (int, error)
-
 	// DeactivateAccounts records the imported snapshot's inactive state for the
 	// given accounts at the supplied slot. Used by Mithril v2 catch-up
 	// reconciliation; credentials that match no row are ignored.
@@ -2905,22 +2921,32 @@ type MetadataStore interface {
 		types.Txn,
 	) (bool, error)
 
+	// PolicyHeld reports whether any retained holding of any asset under the
+	// policy exists, live or spent and not yet pruned. It is AssetHeld for a
+	// whole policy.
+	PolicyHeld(
+		[]byte, // policyID
+		types.Txn,
+	) (bool, error)
+
 	// GetAssetQuantityByPolicyAndName returns the sum of live quantities for
-	// the provided policy ID and asset name across all matching UTxOs.
+	// the provided policy ID and asset name across all matching UTxOs. The
+	// sum is exact and can exceed 64 bits; it is never nil.
 	GetAssetQuantityByPolicyAndName(
 		lcommon.Blake2b224,
 		[]byte, // assetName
 		types.Txn,
-	) (uint64, error)
+	) (*big.Int, error)
 
 	// GetAssetQuantitiesByPolicyAndName returns the sum of live quantities
 	// for each asset, aligned with the input; an asset with no live holding
-	// totals zero. It reads every asset with a bounded number of statements
-	// rather than one per asset.
+	// totals zero. Each sum is exact, can exceed 64 bits, and is never nil.
+	// It reads every asset with a bounded number of statements rather than
+	// one per asset.
 	GetAssetQuantitiesByPolicyAndName(
 		[]models.MintedAsset,
 		types.Txn,
-	) ([]uint64, error)
+	) ([]*big.Int, error)
 
 	// GetAssetMintBurnInfo returns the hash of the earliest transaction that
 	// minted the asset (its initial mint) and the total number of recorded
@@ -3398,6 +3424,12 @@ type MetadataStore interface {
 	// Either excluded state records a reward that never reached the account:
 	// deregistration routes non-spendable value to the unspendable total,
 	// while CIP-0163 expiry leaves guarded value undistributed.
+	//
+	// The history also holds the pool deposit refunds POOLREAP credited to
+	// the account, as RewardTypePoolDepositRefund rows whose PoolKeyHash is
+	// the retired pool and whose Epoch is its retirement epoch. Rows are
+	// ordered by earned epoch (a calculated reward's Epoch plus one, a
+	// refund's Epoch), then leader, member, refund, then pool.
 	GetRewardAccountOutputsByCredential(
 		uint8, // credentialTag
 		[]byte, // stakingKey
@@ -3410,7 +3442,7 @@ type MetadataStore interface {
 	// CountRewardAccountOutputsByCredential retrieves the total count of
 	// reward account output rows for a stake credential tag/hash pair.
 	//
-	// Counts only spendable, unguarded rows, matching
+	// Counts only spendable, unguarded rows and pool deposit refunds, matching
 	// GetRewardAccountOutputsByCredential's filter. The two must agree, or
 	// pagination advertises pages of rewards that were never paid.
 	CountRewardAccountOutputsByCredential(
@@ -3498,11 +3530,6 @@ type MetadataStore interface {
 	// writes use atSlot history so rollback restores the pre-transition links.
 	// Pseudo-DRep delegations are preserved. Returns the cleared account count.
 	ClearDanglingDRepDelegations(atSlot uint64, txn types.Txn) (int, error)
-
-	// ReconcileImportedDRepDelegations rejects dangling forward targets for
-	// authoritative baselines at exactly atSlot, then performs the PV10
-	// dangling-target cleanup and reverse-index reconciliation atomically.
-	ReconcileImportedDRepDelegations(atSlot uint64, txn types.Txn) error
 
 	// DeletePParamsAfterSlot removes protocol parameter records added after
 	// the given slot.
@@ -3666,11 +3693,19 @@ type UtxoSpendStateReader interface {
 	GetUtxoSpendState([]byte, uint32, types.Txn) (*models.UtxoSpendState, error)
 }
 
-// BackfillInputPrefetcher optionally warms metadata pages for the consumed
-// inputs of upcoming historical blocks. The operation is advisory only: it
-// must not mutate state or change the result of the ordered backfill writer.
-type BackfillInputPrefetcher interface {
-	PrefetchBackfillInputs(context.Context, []models.UtxoId) error
+// BatchIdentityResolver optionally resolves, ahead of a batch's
+// transactions, the identity rows of the transactions and blocks it will
+// apply, so the batch writes them with a few multi-row statements instead of
+// one per row. The resolution lasts until the accumulator's SQL transaction
+// ends or rolls back; a transaction or block it did not cover is resolved as
+// it is applied.
+type BatchIdentityResolver interface {
+	ResolveBatchIdentities(
+		accumulator types.MetadataBatchAccumulator,
+		txn types.Txn,
+		transactionHashes [][]byte,
+		blockHashes [][]byte,
+	) error
 }
 
 // LeiosClosureUtxoOverlay optionally batches plain certified-closure UTxO
@@ -3756,16 +3791,20 @@ type RewardStakeInputSetStore interface {
 // epoch-boundary capture, so the capture reads the changes rather than every
 // credential.
 type RewardStakeCaptureStore interface {
-	// BeginRewardStakeCapture starts the capture of epoch and empties the
-	// dirty set. It returns nil when the capture must read every credential.
+	// BeginRewardStakeCapture starts the capture of epoch under the CIP-0163
+	// gate expiryEpoch (zero for off) and empties the dirty set. It returns
+	// nil when the capture must read every credential.
 	BeginRewardStakeCapture(
 		epoch uint64,
+		expiryEpoch uint64,
 		txn types.Txn,
 	) (*models.RewardStakeCaptureBase, error)
 	// GetLiveStakeInputsForCredentials returns the live stake input of each
-	// of refs that is registered and delegated.
+	// of refs that is registered and delegated and that the CIP-0163 gate
+	// expiryEpoch (zero for off) counts.
 	GetLiveStakeInputsForCredentials(
 		refs []models.StakeCredentialRef,
+		expiryEpoch uint64,
 		txn types.Txn,
 	) ([]*models.RewardStakeInput, error)
 	// GetLivePoolDelegators returns the registered credentials whose live row

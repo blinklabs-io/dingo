@@ -17,9 +17,11 @@ package kesagent
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net"
@@ -68,10 +70,11 @@ func newTestCert(t *testing.T, name string) testCert {
 	require.NoError(t, err)
 	parsed, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
+	sum := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
 	return testCert{
 		tls:  tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv},
 		x509: parsed,
-		spki: SPKIFingerprint(parsed.RawSubjectPublicKeyInfo),
+		spki: hex.EncodeToString(sum[:]),
 	}
 }
 

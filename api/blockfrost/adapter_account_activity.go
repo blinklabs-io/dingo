@@ -39,7 +39,7 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountUTXOInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -50,8 +50,9 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	txn := a.db().Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, txn); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, txn,
+	); err != nil {
 		return nil, 0, err
 	}
 
@@ -161,12 +162,13 @@ func (a *NodeAdapter) AccountWithdrawals(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountWithdrawalInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, nil); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, nil,
+	); err != nil {
 		return nil, 0, err
 	}
 
@@ -236,7 +238,7 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	stakeAddress string,
 	params TransactionRangeParams,
 ) ([]AccountTransactionInfo, int, error) {
-	stakeAddr, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -247,8 +249,9 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, nil); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, nil,
+	); err != nil {
 		return nil, 0, err
 	}
 

@@ -273,17 +273,15 @@ func (ls *LedgerState) rewardEpochFeesFor(
 	return 0, ledgerStateUnserved(nodesettings.FamilyRewardBlocksFees)
 }
 
-// rewardEpochOfSlot resolves the epoch containing slot from the published
-// epoch cache, or from the candidate's own cache while txn validates a fork
-// candidate that may open epochs the published one lacks. ok is false before the ledger has published a cache holding
-// any epoch, when there is no epoch to count in; a cache that holds epochs but
-// covers none of slot is an error.
+// rewardEpochOfSlot resolves the epoch containing slot using txn's validation
+// cache when registered and the published cache otherwise. An empty published
+// cache has no epoch to count in. A cache with epochs that do not cover slot
+// returns an error.
 func (ls *LedgerState) rewardEpochOfSlot(
 	txn ledgerdb.Txn,
 	slot uint64,
 ) (epoch models.Epoch, ok bool, err error) {
-	// A fork candidate may open epochs the published cache does not hold yet.
-	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+	if snapshot := ls.validationConsensus(txn); snapshot != nil {
 		epoch, err = epochForSlotInCache(snapshot.epochCache, slot)
 		return epoch, err == nil, err
 	}
@@ -318,7 +316,7 @@ func (ls *LedgerState) stageBlockMinted(
 	}
 	overlay := false
 	pparams := ls.ProtocolParamsForSlot(slot)
-	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+	if snapshot := ls.validationConsensus(txn); snapshot != nil {
 		pparams = snapshot.currentPParams
 	}
 	if pparams != nil {

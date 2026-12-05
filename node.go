@@ -122,20 +122,18 @@ type Node struct {
 	chainMempool           sdkchain.Mempool
 	// chainManagerMu guards chainManager against the lifecycle teardown
 	// and rebuild that run while the chain selector's callbacks read it.
-	chainManagerMu       sync.RWMutex
-	chainManager         *chain.ChainManager
-	db                   *database.Database
-	indexerDB            *database.Database
-	indexerStore         *indexerdb.Store
-	releasingBlocks      atomic.Bool
-	indexerWriter        IndexerWriter
-	indexerWakeSub       event.EventSubscriberId
-	afterIndexerRollback func() error             // test hook; see Truncate
-	afterTruncate        func(*database.Database) // test hook; see Truncate
-	ledgerState          *ledger.LedgerState
-	snapshotMgr          *snapshot.Manager
-	utxoSet              *utxoset.Set
-	utxoSetTempDir       string
+	chainManagerMu  sync.RWMutex
+	chainManager    *chain.ChainManager
+	db              *database.Database
+	indexerDB       *database.Database
+	indexerStore    *indexerdb.Store
+	releasingBlocks atomic.Bool
+	indexerWriter   IndexerWriter
+	indexerWakeSub  event.EventSubscriberId
+	ledgerState     *ledger.LedgerState
+	snapshotMgr     *snapshot.Manager
+	utxoSet         *utxoset.Set
+	utxoSetTempDir  string
 	// availableDiskBytes reports free space on a path's volume for the
 	// ImmutableDB promotion check; nil uses the platform's.
 	availableDiskBytes func(path string) (uint64, error)
@@ -155,9 +153,11 @@ type Node struct {
 	durableCloseProgress time.Duration
 	// finishLedgerReimport completes a re-import whose live set swap
 	// finished, recording its Mithril anchor and clearing its marks.
-	finishLedgerReimport    func(ctx context.Context, point ocommon.Point) error
-	dbLifecycleMgr          *dblifecycle.Manager
-	indexerPlannerStatsMgr  *plannerstats.Manager
+	finishLedgerReimport func(ctx context.Context, point ocommon.Point) error
+	dbLifecycleMgr       *dblifecycle.Manager
+	// indexerPlannerStatsMgr is read by the IndexerDB writer's progress hook
+	// while startup sets it.
+	indexerPlannerStatsMgr  atomic.Pointer[plannerstats.Manager]
 	leiosVoteManager        *leios.VoteManager
 	leiosPipelineManager    *leios.PipelineManager
 	leiosAdaptiveEb         *leios.AdaptiveEbController
@@ -342,10 +342,6 @@ type Node struct {
 	peerDisconnectOrder      []string
 	peerDisconnectWake       chan struct{}
 	peerDisconnectWorkerDone chan struct{}
-	// closePeerConnOverride, when set, replaces looking a disconnected peer's
-	// connection up and closing it, so a test can stand in a connection whose
-	// Close waits for one of its callbacks.
-	closePeerConnOverride func(ouroboros.ConnectionId, string)
 
 	// snapshotMu serializes Snapshot calls against each other and against
 	// a concurrent Restore/Truncate (which closes n.db out from under an
@@ -403,6 +399,11 @@ func New(cfg Config) (*Node, error) {
 	// comment.
 	destinationRegistry := lifecycle.NewDestinationRegistry()
 	lifecycle.RegisterBuiltinDestinations(destinationRegistry)
+	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
+		if err := lifecycle.RegisterExternalDestination(pluginHost, backupSelection.Provider); err != nil {
+			return nil, fmt.Errorf("register backup destination: %w", err)
+		}
+	}
 	n := &Node{
 		config:              cfg,
 		pluginHost:          pluginHost,
@@ -412,7 +413,20 @@ func New(cfg Config) (*Node, error) {
 			requests: make(chan ShutdownRequest, 1),
 		},
 	}
+	// A started external plugin that exits or stops answering ends the node
+	// through the same fatal path as any other component failure, so Run
+	// returns the plugin's error and shutdown stops providers in reverse
+	// order.
+	pluginHost.SetFailureHandler(func(f plugin.Failure) {
+		n.cancelForFatal(fmt.Errorf(
+			"plugin %s/%s failed: %w",
+			f.Capability.Name(), f.Provider, f.Err,
+		))
+	})
 	for capability, selection := range cfg.pluginSelections {
+		if capability == plugin.CapabilityStorageImmutable {
+			selection = n.storageSelections().ImmutableSelection()
+		}
 		// API capabilities are validated against their *merged* config
 		// (shared api.tls defaults folded in) so an invalid
 		// effective TLS policy -- e.g. a partial certificate/key
@@ -931,6 +945,13 @@ var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
 // let revalidation drop their descendants while the ledger lags the chain.
 var _ mempool.AppliedTipProvider = (*ledger.LedgerState)(nil)
 
+// A chain-update revalidation that overlaps the ledger applying the block is
+// retried when the ledger settles, through the same validator by interface
+// assertion; losing the method would hold its verdicts (an expired validity
+// interval among them) back for the failure cooldown and every chain update
+// in it.
+var _ mempool.TxValidationSettledProvider = (*ledger.LedgerState)(nil)
+
 // newChainManager loads a chain manager from the node's database and gives it
 // the network genesis hash. Every manager the node runs on needs that hash:
 // without it a chain rolled back to origin checks only the block number of its
@@ -1077,6 +1098,11 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 	})
+	if err := n.destinationRegistry.ResolveExternal(
+		n.ctx, n.pluginHost, n.config.pluginSelections[plugin.CapabilityStorageBackup],
+	); err != nil {
+		return fmt.Errorf("resolve backup destination: %w", err)
+	}
 	consensusSelection := n.config.consensusPluginSelection()
 	provider, err := plugin.Resolve[nodeconsensus.Provider](
 		n.ctx,
@@ -1702,7 +1728,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return fmt.Errorf("failed to construct ouroboros: %w", err)
 	}
 	closeOuroboros := func() error {
-		closeErr := closeOuroborosInstance(ouro)
+		closeErr := ouro.Close()
 		if errors.Is(closeErr, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
 			leiosPersistenceDrainConfirmed = false
 		}
@@ -2205,9 +2231,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			)
 		}
 		started = append(started, func() {
-			if n.indexerPlannerStatsMgr != nil {
-				_ = n.indexerPlannerStatsMgr.Stop()
-			}
+			_ = n.indexerPlannerStatsMgr.Load().Stop()
 		})
 	}
 

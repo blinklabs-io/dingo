@@ -156,9 +156,6 @@ type Store struct {
 	closed  bool
 	// compress stores each chunk the store completes as an archive.
 	compress bool
-	// syncFile fsyncs one file. Tests replace it to count durability points;
-	// nil means (*os.File).Sync.
-	syncFile func(*os.File) error
 }
 
 // OpenStore opens dir for appending, creating it if needed, and recovers a
@@ -318,7 +315,7 @@ func (s *Store) packCompleted(from, to uint64) error {
 		if archived {
 			continue
 		}
-		if err := packChunk(s.dir, n, s.syncFile); err != nil {
+		if err := packChunk(s.dir, n); err != nil {
 			return err
 		}
 	}
@@ -756,13 +753,7 @@ func (s *Store) syncOpenFiles() error {
 		if f == nil {
 			continue
 		}
-		var err error
-		if s.syncFile != nil {
-			err = s.syncFile(f)
-		} else {
-			err = f.Sync()
-		}
-		if err != nil {
+		if err := f.Sync(); err != nil {
 			return fmt.Errorf("immutable store: sync: %w", err)
 		}
 	}
@@ -843,49 +834,32 @@ func (s *Store) Append(b WriteBlock) (Location, error) {
 	if err != nil {
 		return Location{}, err
 	}
-	if s.chunkFile == nil {
-		// First block ever: chunks below it exist as empty trios so the
-		// directory stays a gapless range from chunk zero.
-		for n := range chunkNo {
-			if err := s.newChunk(n); err != nil {
-				return Location{}, err
-			}
-			if err := s.completeChunk(); err != nil {
-				return Location{}, err
-			}
-		}
-		if err := s.newChunk(chunkNo); err != nil {
+	newStore := s.chunkFile == nil
+	if newStore {
+		// Start at chunk zero so the same advancement path completes any
+		// empty trios between it and the first block.
+		if err := s.newChunk(0); err != nil {
 			return Location{}, err
 		}
+	} else if chunkNo < s.chunkNo || (chunkNo == s.chunkNo && rel < s.nextRel &&
+		s.secSize > 0) {
+		return Location{}, ErrStoreOutOfOrder
+	}
+	from := s.chunkNo
+	for s.chunkNo < chunkNo {
+		if err := s.completeChunk(); err != nil {
+			return Location{}, err
+		}
+		if err := s.newChunk(s.chunkNo + 1); err != nil {
+			return Location{}, err
+		}
+	}
+	if newStore || from < chunkNo {
 		if err := fsyncdir.Sync(s.dir); err != nil {
 			return Location{}, err
 		}
-		if err := s.packCompleted(0, chunkNo); err != nil {
+		if err := s.packCompleted(from, chunkNo); err != nil {
 			return Location{}, err
-		}
-	} else {
-		if chunkNo < s.chunkNo || (chunkNo == s.chunkNo && rel < s.nextRel &&
-			s.secSize > 0) {
-			return Location{}, ErrStoreOutOfOrder
-		}
-		advanced := false
-		from := s.chunkNo
-		for s.chunkNo < chunkNo {
-			if err := s.completeChunk(); err != nil {
-				return Location{}, err
-			}
-			if err := s.newChunk(s.chunkNo + 1); err != nil {
-				return Location{}, err
-			}
-			advanced = true
-		}
-		if advanced {
-			if err := fsyncdir.Sync(s.dir); err != nil {
-				return Location{}, err
-			}
-			if err := s.packCompleted(from, s.chunkNo); err != nil {
-				return Location{}, err
-			}
 		}
 	}
 	if rel < s.nextRel {

@@ -24,8 +24,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 )
 
 // CoreCopyCompleteKey is written after the consensus namespace holds every
@@ -56,10 +54,9 @@ var coreCopyAPITables = []string{
 	"address_transaction_rebuild_source",
 	"asset_holding",
 	"asset_identity",
+	"minted_asset",
 	"redeemer_script",
 	"transaction_metadata_label",
-	"transaction_offset",
-	"utxo_offset",
 }
 
 // coreCopyFixedExclusions are tables a consensus copy never carries: the
@@ -803,72 +800,4 @@ AND column_default LIKE 'nextval(%'`, table)
 		columns = append(columns, column)
 	}
 	return columns, rows.Err()
-}
-
-// CoreCopyPlan describes a consensus copy of the full schema.
-type CoreCopyPlan struct {
-	// Copied lists the copied tables in copy order.
-	Copied []string
-	// DroppedByForeignKey lists tables left behind only because a foreign
-	// key references a table left behind.
-	DroppedByForeignKey []string
-	// CopiedWhole lists copied tables without a single-column primary key,
-	// which are copied in one transaction.
-	CopiedWhole []string
-}
-
-// PlanCoreCopy plans a consensus copy of the full schema, on a temporary
-// in-memory SQLite store migrated to the current version.
-func PlanCoreCopy(ctx context.Context) (CoreCopyPlan, error) {
-	var plan CoreCopyPlan
-	db, err := sql.Open("sqlite", "file:core_copy_plan?mode=memory&cache=shared")
-	if err != nil {
-		return plan, err
-	}
-	defer db.Close()
-	registry, err := migrations.SQLiteRegistry()
-	if err != nil {
-		return plan, err
-	}
-	store, err := New(Config{
-		WriteDB:         db,
-		Dialect:         SQLiteDialect(),
-		Migrations:      registry,
-		MigrationLocker: migrations.NewProcessLocker(),
-	})
-	if err != nil {
-		return plan, err
-	}
-	if err := store.Start(ctx); err != nil {
-		return plan, err
-	}
-	plan.Copied, err = store.coreCopyTables(ctx)
-	if err != nil {
-		return plan, err
-	}
-	all, err := store.schemaTables(ctx)
-	if err != nil {
-		return plan, err
-	}
-	named := map[string]bool{}
-	for _, list := range [][]string{coreCopyFixedExclusions, coreCopyAPITables} {
-		for _, name := range list {
-			named[name] = true
-		}
-	}
-	for _, name := range all {
-		if !named[name] && !slices.Contains(plan.Copied, name) {
-			plan.DroppedByForeignKey = append(plan.DroppedByForeignKey, name)
-		}
-	}
-	for _, name := range plan.Copied {
-		key, err := store.primaryKey(ctx, name)
-		if err != nil {
-			return plan, err
-		}
-		if key == "" {
-			plan.CopiedWhole = append(plan.CopiedWhole, name)
-		}
-	}
-	return plan, nil
 }

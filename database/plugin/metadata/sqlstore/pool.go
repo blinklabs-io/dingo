@@ -2961,7 +2961,7 @@ GROUP BY pool`,
 JOIN utxo
   ON utxo.credential_tag = account.credential_tag
  AND utxo.staking_key = account.staking_key
-WHERE account.active = TRUE AND utxo.deleted_slot = 0
+WHERE account.active = TRUE AND `+liveUtxo+`
   AND account.pool IN (`+bindPlaceholders(len(chunk))+`)`,
 			args...,
 		)
@@ -3697,11 +3697,7 @@ func (s *Store) GetPoolsRetiringAtEpoch(
 // it from the same-slot cancellation clauses it would lose the tie-break to any
 // certificate-backed registration in its own slot, and the pool would be
 // reported as still active. ledgerstate's snapshot import writes exactly that
-// shape — ImportPool followed by RetirePools at one slot — so this is the
-// ordinary bootstrap case, not an edge case. DingoDB.GetPoolsRetiredByEpoch
-// carries the same three elements, and koiosparity's
-// implementations-agree test runs both against one database to pin them
-// against drift.
+// shape during bootstrap when ImportPool and RetirePools run at the same slot.
 func (s *Store) GetPoolKeyHashesRetiredByEpoch(
 	epoch uint64,
 	boundarySlot uint64,

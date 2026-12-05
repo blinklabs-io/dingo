@@ -30,7 +30,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
-	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -128,6 +127,15 @@ func formatHash(val any) string {
 // collateral return included: every output carries its producer's row id in
 // tx_id, which the unique (tx_id, output_idx) index leads with. It binds the
 // transaction's row id.
+// An output with no utxo_spend row is live; these are the same tests
+// sqlstore's liveUtxo fragments state, which this package cannot import.
+const (
+	liveUtxoSQL = "NOT EXISTS (SELECT 1 FROM utxo_spend s " +
+		"WHERE s.utxo_id = utxo.id)"
+	liveHoldingSQL = "NOT EXISTS (SELECT 1 FROM utxo_spend s " +
+		"WHERE s.utxo_id = h.utxo_id)"
+)
+
 const transactionOutputTotalsSQL = `SELECT count(*), coalesce(sum(amount), 0)
 FROM utxo WHERE tx_id = ?`
 
@@ -137,29 +145,6 @@ type utxoAddressLookup func(context.Context, *models.UtxoWithOrderingQuery, int)
 // ledger retains, which it prunes behind a window of recent epochs.
 const retainedWindowNote = " (blocks in the ledger's retained window; " +
 	"older blocks of the epoch are not counted)"
-
-// RegisterCardanoTools registers domain-specific Cardano and db-sync aligned tools.
-// Each call creates its own concurrency budget for get_asset_info, separate
-// from the one RegisterSQLiteTools creates; NewMCPServer shares one budget
-// across both tool sets.
-func RegisterCardanoTools(
-	server *mcp.Server,
-	db *sql.DB,
-	ls *ledger.LedgerState,
-	mp mempool.Service,
-	network string,
-	queryTimeout time.Duration,
-	addressLookups ...utxoAddressLookup,
-) {
-	var reads indexerReads
-	if len(addressLookups) > 0 {
-		reads.addressLookup = addressLookups[0]
-	}
-	registerCardanoTools(
-		server, db, ledgerStateOf(ls), mp, network, queryTimeout,
-		newReadLimits(), reads,
-	)
-}
 
 func registerCardanoTools(
 	server *mcp.Server,
@@ -661,7 +646,7 @@ func registerCardanoTools(
 			defer qRows.Close()
 			queryCols, _ = qRows.Columns()
 		} else if hasCol("payment_key") {
-			// Real Dingo schema with payment_key and optional staking_key / deleted_slot
+			// Real Dingo schema with payment_key and optional staking_key
 			pk, sk, parseErr := parseAddressOrCredential(addr)
 			if parseErr != nil {
 				return &mcp.CallToolResult{
@@ -686,9 +671,7 @@ func registerCardanoTools(
 				args = append(args, sk)
 			}
 
-			if hasCol("deleted_slot") {
-				whereClauses = append(whereClauses, "deleted_slot = 0")
-			}
+			whereClauses = append(whereClauses, liveUtxoSQL)
 
 			orderClause := ""
 			if hasCol("added_slot") {
@@ -1363,7 +1346,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0
+				 WHERE i.policy_id = ? AND i.name = ? AND ` + liveHoldingSQL + `
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{
@@ -1378,7 +1361,7 @@ func registerCardanoTools(
 				 JOIN asset_holding h ON h.asset_id = i.id
 				 JOIN utxo u ON h.utxo_id = u.id
 				 JOIN "transaction" p ON p.id = u.tx_id
-				 WHERE i.policy_id = ? AND h.deleted_slot = 0
+				 WHERE i.policy_id = ? AND ` + liveHoldingSQL + `
 				 ORDER BY u.id DESC, i.name DESC
 				 LIMIT ? OFFSET ?`
 			args = []any{policyBytes, limit, offset}
@@ -1575,7 +1558,7 @@ func registerCardanoTools(
 			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 WHERE i.policy_id = ? AND i.name = ? AND h.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND i.name = ? AND ` + liveHoldingSQL + ` LIMIT ?`
 			circArgs = []any{
 				policyBytes,
 				rawName,
@@ -1585,7 +1568,7 @@ func registerCardanoTools(
 			circQuery = `SELECT h.amount, h.utxo_id
 						 FROM asset_identity i
 						 JOIN asset_holding h ON h.asset_id = i.id
-						 WHERE i.policy_id = ? AND h.deleted_slot = 0 LIMIT ?`
+						 WHERE i.policy_id = ? AND ` + liveHoldingSQL + ` LIMIT ?`
 			circArgs = []any{policyBytes, limits.assetScanLimit()}
 		}
 		if err := func() error {

@@ -95,9 +95,9 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 				WithListeners(ListenerConfig{
 					ListenNetwork: "tcp", ListenAddress: "127.0.0.1:0",
 				}),
-				WithBlockfrostPort(apiPort),
-				WithUtxorpcPort(0),
-				WithMeshPort(0),
+				withBuiltinAPIPort(plugin.CapabilityAPIBlockfrost, apiPort),
+				withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, 0),
+				withBuiltinAPIPort(plugin.CapabilityAPIMesh, 0),
 				WithMidnightConfig(MidnightConfig{Port: 0}),
 				WithPluginSelection(plugin.CapabilityStorageBlob,
 					plugin.Selection{Provider: "badger",

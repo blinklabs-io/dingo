@@ -206,7 +206,7 @@ func TestGetScriptReferenceUtxos(t *testing.T) {
 	// 0x42's holder is spent.
 	_, err := rawDB(t, store, txn).ExecContext(
 		context.Background(),
-		`UPDATE utxo SET deleted_slot = 7 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`,
+		`INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 7 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = 0`,
 		bytes.Repeat([]byte{0x42}, 32),
 	)
 	require.NoError(t, err)
@@ -221,7 +221,7 @@ func TestGetScriptReferenceUtxos(t *testing.T) {
 	require.Equal(t, 1, total)
 
 	_, err = rawDB(t, store, txn).ExecContext(
-		context.Background(), `UPDATE utxo SET deleted_slot = 0`,
+		context.Background(), `DELETE FROM utxo_spend`,
 	)
 	require.NoError(t, err)
 	utxos, err = store.GetScriptReferenceUtxos(script.Hash(), 0, 0, false, txn)
@@ -500,6 +500,9 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 		{0xa1, 10, 2, 0, 1},
 		{0xa1, 10, 2, 0, 0},
 		{0xa2, 10, 3, 0, 0},
+		// Vote and propose redeemers are listed under their script too.
+		{0xa1, 10, 2, 4, 0},
+		{0xa4, 20, 0, 5, 0},
 	} {
 		res, err := testutil.ExecTransactionInsert(db,
 			`INSERT INTO "transaction" (hash, block_hash, slot, block_index, valid, fee) VALUES (?, ?, ?, ?, 1, '0') ON CONFLICT (hash) DO NOTHING`,
@@ -543,16 +546,19 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(
 		t,
-		[]string{"1/0/0", "1/0/1", "1/1/0", "2/0/0", "3/0/0"},
+		[]string{"1/0/0", "1/0/1", "1/1/0", "1/4/0", "2/0/0", "4/5/0", "3/0/0"},
 		order(refs),
 	)
 	refs, err = store.GetScriptRedeemers(hash, 2, 1, true, nil)
 	require.NoError(t, err)
-	require.Equal(t, []string{"2/0/0", "1/1/0"}, order(refs))
-	require.Equal(t, uint64(10), refs[0].Slot)
-	require.Equal(t, uint32(3), refs[0].TxIndex)
+	require.Equal(t, []string{"4/5/0", "2/0/0"}, order(refs))
+	require.Equal(t, uint64(10), refs[1].Slot)
+	require.Equal(t, uint32(3), refs[1].TxIndex)
+	total, err := store.CountScriptRedeemers(hash, nil)
+	require.NoError(t, err)
+	require.Equal(t, 7, total)
 	other := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x82}, 28))
-	total, err := store.CountScriptRedeemers(other, nil)
+	total, err = store.CountScriptRedeemers(other, nil)
 	require.NoError(t, err)
 	require.Zero(t, total)
 	_ = types.StorageModeAPI

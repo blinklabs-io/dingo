@@ -17,12 +17,10 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -36,71 +34,10 @@ import (
 	_ "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite/coinsum"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/database/types"
 	driversqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
-
-type uint64Sum struct {
-	total big.Int
-}
-
-func (s *uint64Sum) Step(
-	_ *driversqlite.FunctionContext,
-	args []driver.Value,
-) error {
-	value, ok := args[0].(string)
-	if !ok {
-		return fmt.Errorf("uint64 sum expects text, got %T", args[0])
-	}
-	var item big.Int
-	if _, ok := item.SetString(value, 10); !ok || item.Sign() < 0 ||
-		item.BitLen() > 64 {
-		return fmt.Errorf("invalid uint64 amount %q", value)
-	}
-	s.total.Add(&s.total, &item)
-	return nil
-}
-
-func (s *uint64Sum) WindowInverse(
-	_ *driversqlite.FunctionContext,
-	args []driver.Value,
-) error {
-	value, ok := args[0].(string)
-	if !ok {
-		return fmt.Errorf("uint64 sum expects text, got %T", args[0])
-	}
-	var item big.Int
-	if _, ok := item.SetString(value, 10); !ok {
-		return fmt.Errorf("invalid uint64 amount %q", value)
-	}
-	s.total.Sub(&s.total, &item)
-	return nil
-}
-
-func (s *uint64Sum) WindowValue(
-	_ *driversqlite.FunctionContext,
-) (driver.Value, error) {
-	if s.total.Sign() < 0 || s.total.BitLen() > 64 {
-		return nil, errors.New("asset holder quantity overflow")
-	}
-	value := s.total.String()
-	return strings.Repeat("0", 20-len(value)) + value, nil
-}
-
-func (*uint64Sum) Final(_ *driversqlite.FunctionContext) {}
-
-func init() {
-	driversqlite.MustRegisterFunction(
-		"dingo_uint64_sum",
-		&driversqlite.FunctionImpl{
-			NArgs:         1,
-			Deterministic: true,
-			MakeAggregate: func(driversqlite.FunctionContext) (driversqlite.AggregateFunction, error) {
-				return &uint64Sum{}, nil
-			},
-		},
-	)
-}
 
 var sharedMemoryDBSequence atomic.Uint64
 
@@ -159,7 +96,7 @@ func sqliteVacuum(
 		)
 	}
 	return func(ctx context.Context) error {
-		return vacuumWith(ctx, writeDB, vacuumChunkPages, nil)
+		return vacuumWith(ctx, writeDB, vacuumChunkPages)
 	}, time.Duration(intervalSeconds) * time.Second, nil // #nosec G115 -- bounded above by maxVacuumIntervalSeconds
 }
 
@@ -168,12 +105,10 @@ func sqliteVacuum(
 // full VACUUM; after that each step releases at most chunkPages pages and
 // returns the write connection to the pool, so queued ledger writes run
 // between steps instead of waiting for the whole file to be rewritten.
-// afterChunk, when set, runs after each step with the connection released.
 func vacuumWith(
 	ctx context.Context,
 	writeDB *sql.DB,
 	chunkPages int,
-	afterChunk func(),
 ) error {
 	const autoVacuumIncremental = 2
 	var mode int
@@ -231,9 +166,6 @@ func vacuumWith(
 		); err != nil {
 			return fmt.Errorf("incremental vacuum: %w", err)
 		}
-		if afterChunk != nil {
-			afterChunk()
-		}
 	}
 }
 
@@ -275,17 +207,93 @@ func vacuumWith(
 // -- the same mechanism that recovers from an explicit rollback or from the
 // Badger-behind-metadata race the Cross-Store Durability Contract documents.
 //
-// threads(4) lets SQLite's sorter use helper threads for the large sorts a
-// CREATE INDEX or a whole-table ORDER BY performs, such as the deferred
-// index rebuild at the end of a backfill; ordinary statements never sort
-// enough to use them.
+// threads(4) lets SQLite use sorter helpers for large sorts in steady-state
+// queries. Schema upgrades and deferred index builds disable helpers on
+// their pinned connection for the duration of the bulk operation.
+//
+// cache_size and mmap_size are absent for the same reason as
+// wal_autocheckpoint: each pool's DSN carries its own sizes once, from
+// sqliteMemoryPragmas.
 const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_pragma=journal_size_limit(67108864)" +
-	"&_pragma=cache_size(-50000)" +
 	"&_pragma=foreign_keys(1)" +
-	"&_pragma=mmap_size(268435456)" +
 	"&_pragma=threads(4)"
+
+// Default SQLite memory sizes in MiB. cache_size is private to each
+// connection, while every connection's memory map shares the OS page cache.
+// The single write connection therefore gets the large page cache, and the
+// read pool relies on the shared map with a modest cache per connection, so
+// the total does not grow with maxConnections. An API store (the IndexerDB
+// when one is configured) takes the replay's writes during catch-up and the
+// API's reads, so it gets a larger write cache and map than a core store.
+// Pages are allocated as they are used, so a small database stays small.
+const (
+	defaultCoreWriteCacheSizeMb uint64 = 128
+	defaultAPIWriteCacheSizeMb  uint64 = 256
+	defaultReadCacheSizeMb      uint64 = 32
+	defaultCoreMmapSizeMb       uint64 = 256
+	defaultAPIMmapSizeMb        uint64 = 1024
+	// maxSQLiteMemorySizeMb bounds each size so its conversion to KiB or
+	// bytes cannot overflow the int64 SQLite takes.
+	maxSQLiteMemorySizeMb uint64 = 1 << 20
+)
+
+// sqliteMemorySizes are a file-backed store's page cache and memory map sizes
+// in MiB.
+type sqliteMemorySizes struct {
+	writeCacheMb uint64
+	readCacheMb  uint64
+	mmapMb       uint64
+}
+
+// resolveSQLiteMemorySizes applies config over the defaults for storageMode.
+// A zero field selects the default.
+func resolveSQLiteMemorySizes(
+	config Config,
+	storageMode string,
+) (sqliteMemorySizes, error) {
+	sizes := sqliteMemorySizes{
+		writeCacheMb: defaultCoreWriteCacheSizeMb,
+		readCacheMb:  defaultReadCacheSizeMb,
+		mmapMb:       defaultCoreMmapSizeMb,
+	}
+	if storageMode == types.StorageModeAPI {
+		sizes.writeCacheMb = defaultAPIWriteCacheSizeMb
+		sizes.mmapMb = defaultAPIMmapSizeMb
+	}
+	for _, field := range []struct {
+		name       string
+		configured uint64
+		resolved   *uint64
+	}{
+		{"writeCacheSizeMb", config.WriteCacheSizeMb, &sizes.writeCacheMb},
+		{"readCacheSizeMb", config.ReadCacheSizeMb, &sizes.readCacheMb},
+		{"mmapSizeMb", config.MmapSizeMb, &sizes.mmapMb},
+	} {
+		if field.configured > maxSQLiteMemorySizeMb {
+			return sqliteMemorySizes{}, fmt.Errorf(
+				"SQLite %s exceeds maximum %d",
+				field.name,
+				maxSQLiteMemorySizeMb,
+			)
+		}
+		if field.configured > 0 {
+			*field.resolved = field.configured
+		}
+	}
+	return sizes, nil
+}
+
+// sqliteMemoryPragmas is the DSN fragment setting one pool's page cache and
+// memory map. A negative cache_size is a size in KiB rather than in pages.
+func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
+	return fmt.Sprintf(
+		"&_pragma=cache_size(-%d)&_pragma=mmap_size(%d)",
+		cacheMb*1024,
+		mmapMb<<20,
+	)
+}
 
 // sqliteWritePragmas is appended to the write pool's DSN only.
 //
@@ -301,11 +309,8 @@ const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 // SQLite's 64 KiB in-memory threshold, which a 32-row UTxO batch spread
 // across the indexes routinely does, and with temp_store=MEMORY the journal is
 // never given a file. The journal is bounded by the pages one statement
-// touches. The same setting keeps sorter, materialised-subquery and
-// index-build temporaries in RAM, so it is applied to the single write
-// connection and not to the read pool, where many concurrent connections
-// could each hold large temporaries. synchronous and journal_mode are not
-// touched, so durability is unchanged.
+// touches. Schema upgrades and deferred index builds temporarily use disk
+// for their journals and sorter runs, then restore the writer's settings.
 const sqliteWritePragmas = "&_pragma=temp_store(MEMORY)" +
 	"&_pragma=wal_autocheckpoint(0)"
 
@@ -656,31 +661,6 @@ func NewSQLStore(
 	return store, err
 }
 
-// BeforeOpenDataDir, when non-nil, is called with the resolved data directory
-// of every file-backed store immediately before the database file is opened.
-// It exists so a test binary can place an already-migrated database in the
-// directory and skip the schema migration, which dominates the cost of opening
-// a store under the race detector. Production code never sets it. It is a plain
-// package variable, so it must be assigned only from a test package's init
-// function, which completes before any goroutine that opens a store starts;
-// that ordering is what excludes a data race with the readers.
-var BeforeOpenDataDir func(dataDir string) error
-
-// BeforeOpenMemoryDB, when non-nil, is called with the freshly opened writer
-// of every in-memory store and that store's storage mode, before migrations
-// run. It exists so a test binary can restore an already-migrated schema into
-// the shared-cache database instead of running every migration. Production
-// code never sets it. Like BeforeOpenDataDir it must be assigned only from a
-// test package's init function.
-var BeforeOpenMemoryDB func(db *sql.DB, storageMode string) error
-
-// LazyHotStatements makes every store this package opens defer preparing its
-// hot statements to first use instead of preparing them in Start. It exists
-// for test binaries that open many short-lived stores; production code never
-// sets it. Like BeforeOpenDataDir it must be assigned only from a test
-// package's init function.
-var LazyHotStatements bool
-
 func openSQLStore(
 	config Config,
 	dependencies metadata.ProviderDependencies,
@@ -707,6 +687,13 @@ func openSQLStoreWithDialect(
 			"SQLite vacuumIntervalSeconds exceeds maximum %d",
 			maxVacuumIntervalSeconds,
 		)
+	}
+	memorySizes, err := resolveSQLiteMemorySizes(
+		config,
+		dependencies.StorageMode,
+	)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	dataDir := dependencies.DataDir
 	if config.DataDir != "" {
@@ -755,17 +742,6 @@ func openSQLStoreWithDialect(
 		readDB = writeDB
 		writeDB.SetMaxOpenConns(maxConnections)
 		writeDB.SetMaxIdleConns(maxConnections)
-		if BeforeOpenMemoryDB != nil {
-			if err := BeforeOpenMemoryDB(
-				writeDB, dependencies.StorageMode,
-			); err != nil {
-				_ = writeDB.Close()
-				return nil, nil, nil, fmt.Errorf(
-					"prepare in-memory SQLite database: %w",
-					err,
-				)
-			}
-		}
 		locker = migrations.NewProcessLocker()
 	} else {
 		if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -773,14 +749,6 @@ func openSQLStoreWithDialect(
 				"create SQLite metadata directory: %w",
 				err,
 			)
-		}
-		if BeforeOpenDataDir != nil {
-			if err := BeforeOpenDataDir(dataDir); err != nil {
-				return nil, nil, nil, fmt.Errorf(
-					"prepare SQLite metadata directory: %w",
-					err,
-				)
-			}
 		}
 		databasePath = filepath.Join(dataDir, "metadata.sqlite")
 		// Build a proper file URI so ?, #, %, and other URI-reserved
@@ -790,10 +758,11 @@ func openSQLStoreWithDialect(
 		writeDB, err = sqlstore.OpenGuardedDB(
 			"sqlite",
 			fmt.Sprintf(
-				"%s?_txlock=immediate%s%s",
+				"%s?_txlock=immediate%s%s%s",
 				databaseURI,
 				sqliteCommonPragmas,
 				sqliteWritePragmas,
+				sqliteMemoryPragmas(memorySizes.writeCacheMb, memorySizes.mmapMb),
 			),
 			"sqlite",
 			dependencies.TracingEnabled,
@@ -805,10 +774,11 @@ func openSQLStoreWithDialect(
 		readDB, err = sqlstore.OpenGuardedDB(
 			"sqlite",
 			fmt.Sprintf(
-				"%s?mode=ro%s%s",
+				"%s?mode=ro%s%s%s",
 				databaseURI,
 				sqliteCommonPragmas,
 				sqliteReadPragmas,
+				sqliteMemoryPragmas(memorySizes.readCacheMb, memorySizes.mmapMb),
 			),
 			"sqlite",
 			dependencies.TracingEnabled,
@@ -854,8 +824,7 @@ func openSQLStoreWithDialect(
 		GenesisStakingEmpty: dependencies.GenesisStakingEmpty,
 		SQLitePath:          databasePath,
 		// modernc prepares eagerly; runtime probing remains on the active Tx.
-		SQLiteOverlayInsertRows: 2047,
-		LazyHotStatements:       LazyHotStatements,
+		SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
 		WriteDB:                 writeDB,
 		ReadDB:                  readDB,
 		Dialect:                 dialect,

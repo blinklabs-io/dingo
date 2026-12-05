@@ -144,45 +144,23 @@ var Manifest = []Index{
 		Where:   "staking_key IS NOT NULL",
 		Notes:   "API stake lookup", Critical: true,
 	},
-	// The spender column's foreign key to transaction(id) needs this index so
-	// that deleting a transaction row does not scan utxo.
-	{
-		Name: "idx_utxo_spent_at_tx_id", Table: "utxo",
-		Columns: []string{"spent_at_tx_id"},
-		Where:   "spent_at_tx_id IS NOT NULL",
-		Notes: "Consumer transaction lookup, rollback repair and " +
-			"foreign key child index", Critical: true,
-	},
 	{
 		Name: "idx_utxo_added_slot", Table: "utxo",
 		Columns: []string{"added_slot"},
 		Notes:   "Rollback range scan", Critical: true,
 	},
+	// The spender column's foreign key to transaction(id) needs this index so
+	// that deleting a transaction row does not scan utxo_spend.
 	{
-		Name: "idx_utxo_deleted_staking_amount", Table: "utxo",
-		Columns: []string{
-			"deleted_slot",
-			"credential_tag",
-			"staking_key",
-			"amount",
-		},
-		// Spent rows only: a live output at deleted_slot = 0 would sit at a
-		// random position, ordered by credential and amount, and every
-		// created and spent output would dirty an unrelated leaf. Nothing
-		// reads the live region through this index.
-		Where: "deleted_slot > 0",
-		// MySQL has no partial indexes. InnoDB appends the primary key to
-		// each secondary entry, so (deleted_slot) alone clusters live rows at
-		// deleted_slot = 0 in id order, which grows, and a spend lands under
-		// the spend slot.
-		MySQLColumns: []string{"deleted_slot"},
-		Notes:        "Rollback un-spend and stake-credential sweep",
-		Critical:     true,
+		Name: "idx_utxo_spend_spender_tx_id", Table: "utxo_spend",
+		Columns: []string{"spender_tx_id"},
+		Notes: "Consumer transaction lookup, rollback and " +
+			"foreign key child index", Critical: true,
 	},
-	// idx_utxo_staking_deleted_amount is deliberately NOT deferred.
+	// idx_utxo_staking_amount is deliberately NOT deferred.
 	// FlushBatch -> refreshRewardLiveStakeAggregates runs a per-credential
-	// live UTxO SUM (WHERE credential_tag = ? AND staking_key = ? AND
-	// deleted_slot = 0) on every API-mode backfill batch. With this index
+	// live UTxO SUM (WHERE credential_tag = ? AND staking_key = ? AND the
+	// output has no spend row) on every API-mode backfill batch. With this index
 	// dropped each of those SUMs is a full scan of the growing utxo table,
 	// making the backfill quadratic: measured on preview, throughput
 	// collapsed from ~1700 to ~4 blocks/sec by 3% progress. The one-shot
@@ -190,9 +168,14 @@ var Manifest = []Index{
 	// missing index (single full scan), but the per-batch incremental
 	// refresh cannot.
 	{
-		Name: "idx_utxo_deleted_payment_script", Table: "utxo",
-		Columns: []string{"deleted_slot", "payment_script", "amount"},
-		Notes:   "Script-locked supply", Critical: true,
+		Name: "idx_utxo_payment_script_amount", Table: "utxo",
+		Columns: []string{"amount"},
+		// Script outputs only, so the exact-address lookups, which bind
+		// payment_script, are never offered an index over it. MySQL has no
+		// partial indexes and keeps the leading column.
+		Where:        "payment_script = TRUE",
+		MySQLColumns: []string{"payment_script", "amount"},
+		Notes:        "Script-locked supply", Critical: true,
 	},
 	{
 		Name: "idx_applied_transaction_block_id", Table: "applied_transaction",
@@ -200,9 +183,9 @@ var Manifest = []Index{
 		Notes:   "Block transaction grouping in block order", Critical: true,
 	},
 	{
-		Name: "idx_asset_holding_asset_deleted", Table: "asset_holding",
-		Columns: []string{"asset_id", "deleted_slot", "utxo_id"},
-		Notes:   "Live holders and history of one asset", Critical: true,
+		Name: "idx_asset_holding_asset_id", Table: "asset_holding",
+		Columns: []string{"asset_id"},
+		Notes:   "Holders and history of one asset", Critical: true,
 	},
 	{
 		Name: "idx_pool_opcert_sequence_pool_sequence", Table: "pool_opcert_sequence",
@@ -253,9 +236,9 @@ var Manifest = []Index{
 		Notes: "Stake-credential address history lookup", Critical: true,
 	},
 	{
-		Name: "idx_addr_tx_payment", Table: "address_transaction",
-		Columns: []string{"payment_key"},
-		Notes:   "Payment-credential address history lookup", Critical: true,
+		Name: "idx_addr_tx_payment_position", Table: "address_transaction",
+		Columns: []string{"payment_key", "slot", "tx_index", "transaction_id"},
+		Notes:   "Payment-credential address history page", Critical: true,
 	},
 	// Keyed by an address or a script hash, which arrive in random order, so
 	// each backfill insert would dirty an unrelated leaf page. None is a
@@ -366,12 +349,11 @@ var Manifest = []Index{
 // catalog lookup each.
 var Retained = []Index{
 	{
-		Name:  "idx_utxo_staking_deleted_amount",
+		Name:  "idx_utxo_staking_amount",
 		Table: "utxo",
 		Columns: []string{
 			"credential_tag",
 			"staking_key",
-			"deleted_slot",
 			"amount",
 		},
 		Where: "staking_key IS NOT NULL",

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -29,12 +30,11 @@ import (
 type standoffFixture struct {
 	cs          *ChainSelector
 	mu          sync.Mutex
-	now         time.Time
 	disconnects []GenesisDensityDisconnect
 }
 
 func newStandoffFixture() *standoffFixture {
-	f := &standoffFixture{now: time.Unix(1_700_000_000, 0)}
+	f := &standoffFixture{}
 	f.cs = NewChainSelector(ChainSelectorConfig{
 		GenesisMode:   true,
 		SecurityParam: loeTestK,
@@ -48,18 +48,13 @@ func newStandoffFixture() *standoffFixture {
 			f.disconnects = append(f.disconnects, d)
 		},
 	})
-	f.cs.nowFn = func() time.Time {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		return f.now
-	}
 	return f
 }
 
 // evaluate runs one evaluation after the Genesis density rate limit.
 func (f *standoffFixture) evaluate() []GenesisDensityDisconnect {
+	time.Sleep(2 * GenesisDensityEvaluationInterval)
 	f.mu.Lock()
-	f.now = f.now.Add(2 * GenesisDensityEvaluationInterval)
 	f.disconnects = nil
 	f.mu.Unlock()
 	f.cs.EvaluateAndSwitch()
@@ -166,26 +161,29 @@ func hold(t *testing.T, cs *ChainSelector, connId ouroboros.ConnectionId) {
 // incumbent, and the sparse one is removed so the limit can move.
 func TestLimitOnEagernessStandoffRemovesSparserFork(t *testing.T) {
 	t.Parallel()
-	f := newStandoffFixture()
-	sparse := newTestConnectionId(1)
-	dense := newTestConnectionId(2)
-	feedStandoff(f.cs, sparse, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, sparse, "s", 11, 16, sparseSlot)
-	f.evaluate()
-	require.Equal(t, sparse, *f.cs.GetBestPeer())
 
-	feedStandoff(f.cs, dense, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, dense, "d", 11, 16, denseSlot)
-	require.Equal(t, uint64(10+loeTestK), f.cs.EagernessLimit().BlockNumber)
-	hold(t, f.cs, sparse)
-	hold(t, f.cs, dense)
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		sparse := newTestConnectionId(1)
+		dense := newTestConnectionId(2)
+		feedStandoff(f.cs, sparse, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, sparse, "s", 11, 16, sparseSlot)
+		f.evaluate()
+		require.Equal(t, sparse, *f.cs.GetBestPeer())
 
-	got := f.evaluate()
-	require.Len(t, got, 1, "the standoff must remove exactly one fork")
-	assert.Equal(t, sparse, got[0].ConnectionId)
-	assert.Equal(t, dense, got[0].DominatingConnectionId)
-	assert.True(t, got[0].EagernessStandoff)
-	assert.Empty(t, f.evaluate(), "the surviving fork is never removed")
+		feedStandoff(f.cs, dense, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, dense, "d", 11, 16, denseSlot)
+		require.Equal(t, uint64(10+loeTestK), f.cs.EagernessLimit().BlockNumber)
+		hold(t, f.cs, sparse)
+		hold(t, f.cs, dense)
+
+		got := f.evaluate()
+		require.Len(t, got, 1, "the standoff must remove exactly one fork")
+		assert.Equal(t, sparse, got[0].ConnectionId)
+		assert.Equal(t, dense, got[0].DominatingConnectionId)
+		assert.True(t, got[0].EagernessStandoff)
+		assert.Empty(t, f.evaluate(), "the surviving fork is never removed")
+	})
 }
 
 // Forks that branch exactly at each peer's session intersection share no
@@ -194,65 +192,74 @@ func TestLimitOnEagernessStandoffRemovesSparserForkAtSessionIntersection(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	sparse := newTestConnectionId(1)
-	dense := newTestConnectionId(2)
-	intersection := standoffTip("c", 10, sharedSlot(10))
-	advertised := standoffTip("adv", 1_000, sharedSlot(1_000))
-	intersectSession(f.cs, sparse, intersection, advertised)
-	intersectSession(f.cs, dense, intersection, advertised)
-	feedStandoffLinked(t, f.cs, sparse, intersection, "s", 16, sparseSlot)
-	f.evaluate()
-	require.Equal(t, sparse, *f.cs.GetBestPeer())
 
-	feedStandoffLinked(t, f.cs, dense, intersection, "d", 16, denseSlot)
-	require.Equal(t, uint64(10+loeTestK), f.cs.EagernessLimit().BlockNumber)
-	hold(t, f.cs, sparse)
-	hold(t, f.cs, dense)
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		sparse := newTestConnectionId(1)
+		dense := newTestConnectionId(2)
+		intersection := standoffTip("c", 10, sharedSlot(10))
+		advertised := standoffTip("adv", 1_000, sharedSlot(1_000))
+		intersectSession(f.cs, sparse, intersection, advertised)
+		intersectSession(f.cs, dense, intersection, advertised)
+		feedStandoffLinked(t, f.cs, sparse, intersection, "s", 16, sparseSlot)
+		f.evaluate()
+		require.Equal(t, sparse, *f.cs.GetBestPeer())
 
-	got := f.evaluate()
-	require.Len(t, got, 1, "the standoff must remove exactly one fork")
-	assert.Equal(t, sparse, got[0].ConnectionId)
-	assert.Equal(t, dense, got[0].DominatingConnectionId)
-	assert.Equal(t, intersection.Point, got[0].Intersection)
+		feedStandoffLinked(t, f.cs, dense, intersection, "d", 16, denseSlot)
+		require.Equal(t, uint64(10+loeTestK), f.cs.EagernessLimit().BlockNumber)
+		hold(t, f.cs, sparse)
+		hold(t, f.cs, dense)
+
+		got := f.evaluate()
+		require.Len(t, got, 1, "the standoff must remove exactly one fork")
+		assert.Equal(t, sparse, got[0].ConnectionId)
+		assert.Equal(t, dense, got[0].DominatingConnectionId)
+		assert.Equal(t, intersection.Point, got[0].Intersection)
+	})
 }
 
 // A fork still streaming below the limit may yet be denser, so the other
 // fork's pause alone decides nothing.
 func TestLimitOnEagernessStandoffWaitsForEveryCandidateToPause(t *testing.T) {
 	t.Parallel()
-	f := newStandoffFixture()
-	sparse := newTestConnectionId(1)
-	dense := newTestConnectionId(2)
-	feedStandoff(f.cs, sparse, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, sparse, "s", 11, 16, sparseSlot)
-	feedStandoff(f.cs, dense, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, dense, "d", 11, 13, denseSlot)
-	advanceStreaming(t, f.cs, dense, "d", 14, denseSlot)
-	hold(t, f.cs, sparse)
 
-	assert.Empty(t, f.evaluate())
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		sparse := newTestConnectionId(1)
+		dense := newTestConnectionId(2)
+		feedStandoff(f.cs, sparse, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, sparse, "s", 11, 16, sparseSlot)
+		feedStandoff(f.cs, dense, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, dense, "d", 11, 13, denseSlot)
+		advanceStreaming(t, f.cs, dense, "d", 14, denseSlot)
+		hold(t, f.cs, sparse)
+
+		assert.Empty(t, f.evaluate())
+	})
 }
 
 // Equal density leaves nothing to decide on but transport, which is the same
 // order the selector uses: the incumbent stays.
 func TestLimitOnEagernessStandoffTieKeepsIncumbent(t *testing.T) {
 	t.Parallel()
-	f := newStandoffFixture()
-	a := newTestConnectionId(1)
-	b := newTestConnectionId(2)
-	feedStandoff(f.cs, a, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, a, "a", 11, 16, sparseSlot)
-	f.evaluate()
-	require.Equal(t, a, *f.cs.GetBestPeer())
-	feedStandoff(f.cs, b, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, b, "b", 11, 16, sparseSlot)
-	hold(t, f.cs, a)
-	hold(t, f.cs, b)
 
-	got := f.evaluate()
-	require.Len(t, got, 1)
-	assert.Equal(t, b, got[0].ConnectionId)
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		a := newTestConnectionId(1)
+		b := newTestConnectionId(2)
+		feedStandoff(f.cs, a, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, a, "a", 11, 16, sparseSlot)
+		f.evaluate()
+		require.Equal(t, a, *f.cs.GetBestPeer())
+		feedStandoff(f.cs, b, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, b, "b", 11, 16, sparseSlot)
+		hold(t, f.cs, a)
+		hold(t, f.cs, b)
+
+		got := f.evaluate()
+		require.Len(t, got, 1)
+		assert.Equal(t, b, got[0].ConnectionId)
+	})
 }
 
 func TestEagernessPausedReflectsHeldStream(t *testing.T) {
@@ -280,34 +287,33 @@ func TestEagernessPausedReflectsHeldStream(t *testing.T) {
 // idle peer is ever aged out: a held one is exempt.
 func TestLimitOnEagernessIdleDeadForkHoldsHonestPeerUntilStale(t *testing.T) {
 	t.Parallel()
-	clock := &atomicClock{}
-	clock.nanos.Store(time.Now().UnixNano())
-	cs := NewChainSelector(ChainSelectorConfig{
-		GenesisMode:        true,
-		SecurityParam:      loeTestK,
-		GenesisWindowSlots: 1000,
-		StaleTipThreshold:  time.Minute,
+
+	synctest.Test(t, func(t *testing.T) {
+		cs := NewChainSelector(ChainSelectorConfig{
+			GenesisMode:        true,
+			SecurityParam:      loeTestK,
+			GenesisWindowSlots: 1000,
+			StaleTipThreshold:  time.Minute,
+		})
+		dead := newTestConnectionId(1)
+		honest := newTestConnectionId(2)
+		feedStandoff(cs, dead, "c", 1, 10, sharedSlot)
+		feedStandoff(cs, dead, "x", 11, 12, sparseSlot)
+		feedStandoff(cs, honest, "c", 1, 10, sharedSlot)
+		feedStandoff(cs, honest, "h", 11, 15, denseSlot)
+		require.Equal(t, uint64(10+loeTestK), cs.EagernessLimit().BlockNumber)
+
+		requireAdmitted(t, awaitAsync(t.Context(), cs, honest, 15))
+		done := awaitAsync(t.Context(), cs, honest, 16)
+		requireStillBlocked(t, done)
+		synctest.Wait()
+		require.True(t, cs.EagernessPaused(honest))
+
+		// The honest peer keeps reporting while held up; the dead one is silent.
+		time.Sleep(2 * time.Minute)
+		cs.UpdatePeerTip(honest, standoffTip("h", 15, denseSlot(15)), nil)
+		requireAdmitted(t, done)
 	})
-	installFakeClock2(cs, clock.Now)
-	dead := newTestConnectionId(1)
-	honest := newTestConnectionId(2)
-	feedStandoff(cs, dead, "c", 1, 10, sharedSlot)
-	feedStandoff(cs, dead, "x", 11, 12, sparseSlot)
-	feedStandoff(cs, honest, "c", 1, 10, sharedSlot)
-	feedStandoff(cs, honest, "h", 11, 15, denseSlot)
-	require.Equal(t, uint64(10+loeTestK), cs.EagernessLimit().BlockNumber)
-
-	requireAdmitted(t, awaitAsync(t.Context(), cs, honest, 15))
-	done := awaitAsync(t.Context(), cs, honest, 16)
-	requireStillBlocked(t, done)
-	require.Eventually(t, func() bool {
-		return cs.EagernessPaused(honest)
-	}, 10*time.Second, time.Millisecond)
-
-	// The honest peer keeps reporting while held up; the dead one is silent.
-	clock.Advance(2 * time.Minute)
-	cs.UpdatePeerTip(honest, standoffTip("h", 15, denseSlot(15)), nil)
-	requireAdmitted(t, done)
 }
 
 // BenchmarkEagernessLimit measures the limit computation that runs under the
@@ -351,71 +357,78 @@ func TestLimitOnEagernessIdleDeadForkIsRemovedWhileKeepaliveTouches(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	f.cs.config.StaleTipThreshold = time.Minute
-	dead := newTestConnectionId(1)
-	honest := newTestConnectionId(2)
-	feedStandoff(f.cs, dead, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, dead, "x", 11, 12, sparseSlot)
-	markIdle(t, f.cs, dead)
-	feedStandoff(f.cs, honest, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, honest, "h", 11, 16, denseSlot)
-	hold(t, f.cs, honest)
 
-	// Keepalive pongs arrive every 50s, inside the 60s staleness threshold.
-	var got []GenesisDensityDisconnect
-	for range 20 {
-		f.mu.Lock()
-		f.now = f.now.Add(50 * time.Second)
-		f.mu.Unlock()
-		f.cs.TouchPeerActivity(dead)
-		got = append(got, f.evaluate()...)
-	}
-	require.Len(t, got, 1, "the idle dead fork must be removed exactly once")
-	assert.Equal(t, dead, got[0].ConnectionId)
-	assert.Equal(t, honest, got[0].DominatingConnectionId)
-	assert.False(t, got[0].EagernessStandoff,
-		"explicit idling is classified by the provable rule")
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		f.cs.config.StaleTipThreshold = time.Minute
+		dead := newTestConnectionId(1)
+		honest := newTestConnectionId(2)
+		feedStandoff(f.cs, dead, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, dead, "x", 11, 12, sparseSlot)
+		markIdle(t, f.cs, dead)
+		feedStandoff(f.cs, honest, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, honest, "h", 11, 16, denseSlot)
+		hold(t, f.cs, honest)
+
+		// Keepalive pongs arrive every 50s, inside the 60s staleness threshold.
+		var got []GenesisDensityDisconnect
+		for range 20 {
+			time.Sleep(50 * time.Second)
+			f.cs.TouchPeerActivity(dead)
+			got = append(got, f.evaluate()...)
+		}
+		require.Len(t, got, 1, "the idle dead fork must be removed exactly once")
+		assert.Equal(t, dead, got[0].ConnectionId)
+		assert.Equal(t, honest, got[0].DominatingConnectionId)
+		assert.False(t, got[0].EagernessStandoff,
+			"explicit idling is classified by the provable rule")
+	})
 }
 
 // A peer whose advertised tip is ahead of what it has delivered is still
 // streaming, not idle, and decides nothing against it.
 func TestLimitOnEagernessStreamingForkIsNotRemovedByHeldPeer(t *testing.T) {
 	t.Parallel()
-	f := newStandoffFixture()
-	slow := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "h", 11, 16, denseSlot)
-	feedStandoff(f.cs, slow, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, slow, "s", 11, 11, sparseSlot)
-	advanceStreaming(t, f.cs, slow, "s", 12, sparseSlot)
-	hold(t, f.cs, held)
 
-	assert.Empty(t, f.evaluate())
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		slow := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "h", 11, 16, denseSlot)
+		feedStandoff(f.cs, slow, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, slow, "s", 11, 11, sparseSlot)
+		advanceStreaming(t, f.cs, slow, "s", 12, sparseSlot)
+		hold(t, f.cs, held)
+
+		assert.Empty(t, f.evaluate())
+	})
 }
 
 // An idle peer with more blocks in the Genesis window than the held one is not
 // removed: the held fork is provably sparser, and it is the one that goes.
 func TestLimitOnEagernessIdleDenserForkIsNotRemovedByHeldPeer(t *testing.T) {
 	t.Parallel()
-	f := newStandoffFixture()
-	idle := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, idle, "d", 11, 14, denseSlot)
-	markIdle(t, f.cs, idle)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "s", 11, 16, func(b uint64) uint64 {
-		return sharedSlot(10) + (b-10)*300
-	})
-	hold(t, f.cs, held)
 
-	got := f.evaluate()
-	require.Len(t, got, 1)
-	assert.Equal(t, held, got[0].ConnectionId)
-	assert.Equal(t, idle, got[0].DominatingConnectionId)
-	assert.False(t, got[0].EagernessStandoff, "removed by the provable rule")
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		idle := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, idle, "d", 11, 14, denseSlot)
+		markIdle(t, f.cs, idle)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "s", 11, 16, func(b uint64) uint64 {
+			return sharedSlot(10) + (b-10)*300
+		})
+		hold(t, f.cs, held)
+
+		got := f.evaluate()
+		require.Len(t, got, 1)
+		assert.Equal(t, held, got[0].ConnectionId)
+		assert.Equal(t, idle, got[0].DominatingConnectionId)
+		assert.False(t, got[0].EagernessStandoff, "removed by the provable rule")
+	})
 }
 
 // A peer that stopped at an older tip on the held peer's own chain is a prefix,
@@ -424,23 +437,24 @@ func TestLimitOnEagernessIdlePrefixDoesNotTriggerForkStandoff(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	f.cs.config.StaleTipThreshold = time.Minute
-	behind := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, behind, "c", 1, 10, sharedSlot)
-	markIdle(t, f.cs, behind)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "h", 11, 16, denseSlot)
-	hold(t, f.cs, held)
 
-	for range 20 {
-		f.mu.Lock()
-		f.now = f.now.Add(50 * time.Second)
-		f.mu.Unlock()
-		f.cs.TouchPeerActivity(behind)
-		assert.Empty(t, f.evaluate())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		f.cs.config.StaleTipThreshold = time.Minute
+		behind := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, behind, "c", 1, 10, sharedSlot)
+		markIdle(t, f.cs, behind)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "h", 11, 16, denseSlot)
+		hold(t, f.cs, held)
+
+		for range 20 {
+			time.Sleep(50 * time.Second)
+			f.cs.TouchPeerActivity(behind)
+			assert.Empty(t, f.evaluate())
+		}
+	})
 }
 
 // A peer behind on the held peer's chain that is still streaming toward its
@@ -449,16 +463,19 @@ func TestLimitOnEagernessStreamingPrefixPeerIsNotRemovedByHeldPeer(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	behind := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, behind, "c", 1, 9, sharedSlot)
-	advanceStreaming(t, f.cs, behind, "c", 10, sharedSlot)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "h", 11, 16, denseSlot)
-	hold(t, f.cs, held)
 
-	assert.Empty(t, f.evaluate())
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		behind := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, behind, "c", 1, 9, sharedSlot)
+		advanceStreaming(t, f.cs, behind, "c", 10, sharedSlot)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "h", 11, 16, denseSlot)
+		hold(t, f.cs, held)
+
+		assert.Empty(t, f.evaluate())
+	})
 }
 
 // The idling rule removes an idle peer only for a rival with at least as many
@@ -470,18 +487,21 @@ func TestLimitOnEagernessIdleDenserForkIsKeptWhenHeldWindowIncomplete(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	idle := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, idle, "d", 11, 18, denseSlot)
-	markIdle(t, f.cs, idle)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "s", 11, 16, sparseSlot)
-	hold(t, f.cs, held)
 
-	assert.Empty(t, f.evaluate(),
-		"the denser idle fork was removed by a sparser held fork")
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		idle := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, idle, "d", 11, 18, denseSlot)
+		markIdle(t, f.cs, idle)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "s", 11, 16, sparseSlot)
+		hold(t, f.cs, held)
+
+		assert.Empty(t, f.evaluate(),
+			"the denser idle fork was removed by a sparser held fork")
+	})
 }
 
 // The same incomplete-window shape with the counts reversed still removes the
@@ -490,24 +510,27 @@ func TestLimitOnEagernessSparserIdleForkIsRemovedWhenHeldWindowIncomplete(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	idle := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, idle, "d", 11, 14, sparseSlot)
-	markIdle(t, f.cs, idle)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "h", 11, 16, sparseSlot)
-	hold(t, f.cs, held)
 
-	got := f.evaluate()
-	require.Len(t, got, 1)
-	assert.Equal(t, idle, got[0].ConnectionId)
-	assert.Equal(t, held, got[0].DominatingConnectionId)
-	assert.False(t, got[0].EagernessStandoff,
-		"explicit idling is classified by the provable rule")
-	assert.Equal(t, uint64(6), got[0].DominatingDensity)
-	assert.Equal(t, uint64(4), got[0].MaxDensity)
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		idle := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, idle, "d", 11, 14, sparseSlot)
+		markIdle(t, f.cs, idle)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "h", 11, 16, sparseSlot)
+		hold(t, f.cs, held)
+
+		got := f.evaluate()
+		require.Len(t, got, 1)
+		assert.Equal(t, idle, got[0].ConnectionId)
+		assert.Equal(t, held, got[0].DominatingConnectionId)
+		assert.False(t, got[0].EagernessStandoff,
+			"explicit idling is classified by the provable rule")
+		assert.Equal(t, uint64(6), got[0].DominatingDensity)
+		assert.Equal(t, uint64(4), got[0].MaxDensity)
+	})
 }
 
 // Equal window counts satisfy "at least as many", so the idle peer goes.
@@ -515,22 +538,25 @@ func TestLimitOnEagernessEquallyDenseIdleForkIsRemovedWhenHeldWindowIncomplete(
 	t *testing.T,
 ) {
 	t.Parallel()
-	f := newStandoffFixture()
-	idle := newTestConnectionId(1)
-	held := newTestConnectionId(2)
-	feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, idle, "d", 11, 16, denseSlot)
-	markIdle(t, f.cs, idle)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "h", 11, 16, sparseSlot)
-	hold(t, f.cs, held)
 
-	got := f.evaluate()
-	require.Len(t, got, 1)
-	assert.Equal(t, idle, got[0].ConnectionId)
-	assert.False(t, got[0].EagernessStandoff,
-		"explicit idling is classified by the provable rule")
-	assert.Equal(t, got[0].DominatingDensity, got[0].MaxDensity)
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		idle := newTestConnectionId(1)
+		held := newTestConnectionId(2)
+		feedStandoff(f.cs, idle, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, idle, "d", 11, 16, denseSlot)
+		markIdle(t, f.cs, idle)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "h", 11, 16, sparseSlot)
+		hold(t, f.cs, held)
+
+		got := f.evaluate()
+		require.Len(t, got, 1)
+		assert.Equal(t, idle, got[0].ConnectionId)
+		assert.False(t, got[0].EagernessStandoff,
+			"explicit idling is classified by the provable rule")
+		assert.Equal(t, got[0].DominatingDensity, got[0].MaxDensity)
+	})
 }
 
 // A connection parked by the catch-up band is waiting for the ledger, not held
@@ -539,30 +565,31 @@ func TestLimitOnEagernessEquallyDenseIdleForkIsRemovedWhenHeldWindowIncomplete(
 // the pause still keeps it from being aged out as stale.
 func TestCatchUpBandPauseDoesNotEnterEagernessStandoff(t *testing.T) {
 	t.Parallel()
-	f := newStandoffFixture()
-	held := newTestConnectionId(1)
-	parked := newTestConnectionId(2)
-	feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, held, "h", 11, 11, denseSlot)
-	feedStandoff(f.cs, parked, "c", 1, 10, sharedSlot)
-	feedStandoff(f.cs, parked, "p", 11, 11, sparseSlot)
-	hold(t, f.cs, held)
-	t.Cleanup(f.cs.pauseCatchUpBand(parked))
 
-	assert.Empty(t, f.evaluate(),
-		"a catch-up band pause is not a standoff at the limit")
-	assert.True(t, f.cs.EagernessPaused(parked),
-		"a parked connection is still exempt from the stall recycler")
+	synctest.Test(t, func(t *testing.T) {
+		f := newStandoffFixture()
+		held := newTestConnectionId(1)
+		parked := newTestConnectionId(2)
+		feedStandoff(f.cs, held, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, held, "h", 11, 11, denseSlot)
+		feedStandoff(f.cs, parked, "c", 1, 10, sharedSlot)
+		feedStandoff(f.cs, parked, "p", 11, 11, sparseSlot)
+		hold(t, f.cs, held)
+		t.Cleanup(f.cs.pauseCatchUpBand(parked))
 
-	f.mu.Lock()
-	f.now = f.now.Add(3 * f.cs.config.StaleTipThreshold)
-	f.mu.Unlock()
-	f.cs.mutex.RLock()
-	stale := f.cs.isPeerTipStale(f.cs.peerTips[parked])
-	f.cs.mutex.RUnlock()
-	assert.False(t, stale,
-		"a parked connection sends no tips, so its silence is not staleness")
-	f.cs.cleanupStalePeers()
-	assert.NotNil(t, f.cs.GetPeerTip(parked),
-		"a parked connection is not removed as very stale")
+		assert.Empty(t, f.evaluate(),
+			"a catch-up band pause is not a standoff at the limit")
+		assert.True(t, f.cs.EagernessPaused(parked),
+			"a parked connection is still exempt from the stall recycler")
+
+		time.Sleep(3 * f.cs.config.StaleTipThreshold)
+		f.cs.mutex.RLock()
+		stale := f.cs.isPeerTipStale(f.cs.peerTips[parked])
+		f.cs.mutex.RUnlock()
+		assert.False(t, stale,
+			"a parked connection sends no tips, so its silence is not staleness")
+		f.cs.cleanupStalePeers()
+		assert.NotNil(t, f.cs.GetPeerTip(parked),
+			"a parked connection is not removed as very stale")
+	})
 }

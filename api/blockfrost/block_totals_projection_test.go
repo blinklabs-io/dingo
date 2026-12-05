@@ -169,7 +169,7 @@ func TestNodeAdapterBlockOutputAndFeesRetainsOutputHistory(t *testing.T) {
 				Outputs: []models.Utxo{{TxId: fill32(40), Amount: 99}},
 			})
 			// Block totals retain produced outputs after they have been spent.
-			_, err := raw.Exec(`UPDATE utxo SET deleted_slot = 100`)
+			_, err := raw.Exec(`INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 100 FROM utxo`)
 			require.NoError(t, err)
 			output, fees, err := adapter.blockOutputAndFees(t.Context(), hash)
 			require.NoError(t, err)

@@ -22,9 +22,11 @@ import (
 	"log/slog"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
@@ -100,7 +102,7 @@ func TestGetUtxoUsesPreparedLiveAndIncludingSpentStatements(t *testing.T) {
 
 	_, err = store.writeDB.ExecContext(
 		t.Context(),
-		"UPDATE utxo SET deleted_slot = 43 WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
+		"INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 43 FROM utxo WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?) AND output_idx = ?",
 		txID,
 		3,
 	)
@@ -440,65 +442,96 @@ func TestRefreshRewardLiveStakeRefsBoundsTxScopedStatementRetention(t *testing.T
 	)
 }
 
-// TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction reproduces,
-// deterministically via txScopedStmtAfterDerive, the eviction race
-// txScopedStmt's own doc comment documents: tx.StmtContext runs with
-// s.txStmtMu released, so a concurrent Commit/Rollback on the same tx can run
-// evictTxStmts in the window between derivation and this call's own insert,
-// which then recreates the just-evicted entry.
-//
-// This only happens when a single tx is driven by more than one goroutine at
-// once -- exactly the misuse txScopedStmt's doc comment explains dingo's real
-// call sites never commit. This test deliberately performs that misuse (calls
-// txScopedStmt and evictTxStmts concurrently against the same tx, forcing the
-// interleaving with the hook rather than relying on scheduler timing) to
-// confirm the mechanism is real, not just asserted -- it does not exercise any
-// path dingo's production code reaches.
+type txStmtPrepareGuard func(string) error
+
+func (g txStmtPrepareGuard) CheckStatement(query string) error {
+	return g(query)
+}
+
+// TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction demonstrates the
+// eviction race when a transaction is used concurrently. The SQLite guard
+// observes StmtContext repreparing on a second connection while database/sql
+// still holds the transaction's read lock. Holding the Store cache lock across
+// commit keeps the derived statement from being cached until after eviction.
 func TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction(t *testing.T) {
-	store := newMigratedSQLiteStore(t)
-	ctx := context.Background()
+	t.Parallel()
 
-	cached, ok := store.lookupCachedStmt(sumCredentialUtxoStakeQuery)
-	require.True(t, ok)
-
-	tx, err := store.writeDB.BeginTx(ctx, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const query = "SELECT 42"
+	preparing := make(chan struct{})
+	resumePrepare := make(chan struct{})
+	prepares := 0
+	guard := txStmtPrepareGuard(func(statement string) error {
+		if statement != query {
+			return nil
+		}
+		prepares++
+		if prepares == 1 {
+			return nil
+		}
+		close(preparing)
+		select {
+		case <-resumePrepare:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	dsn := fmt.Sprintf("file:tx_stmt_eviction_%d?mode=memory&cache=shared", testStoreSequence.Add(1))
+	db, err := OpenGuardedDB("sqlite", dsn, "sqlite", false, guard)
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	db.SetMaxOpenConns(2)
 
-	derivedStarted := make(chan struct{})
-	evictionDone := make(chan struct{})
-	txScopedStmtAfterDerive = func() {
-		close(derivedStarted)
-		<-evictionDone
-	}
-	t.Cleanup(func() { txScopedStmtAfterDerive = nil })
+	cached, err := db.PrepareContext(ctx, query)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cached.Close()) })
+	prior, err := db.PrepareContext(ctx, "SELECT 1")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, prior.Close()) })
+	// Keep the connection used for both initial prepares checked out so the
+	// transaction has to create a second connection and reprepare.
+	first, err := db.Conn(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, first.Close()) })
+
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	store := &Store{}
+	priorDerived := store.txScopedStmt(ctx, tx, prior)
+	var value int
+	require.NoError(t, priorDerived.QueryRowContext(ctx).Scan(&value))
+	require.Equal(t, 1, value)
 
 	deriveDone := make(chan *sql.Stmt, 1)
-	go func() {
-		deriveDone <- store.txScopedStmt(ctx, tx, cached)
+	go func() { deriveDone <- store.txScopedStmt(ctx, tx, cached) }()
+	testutil.RequireReceive(t, preparing, 5*time.Second, "reprepare on the transaction connection")
+	func() {
+		require.True(t, store.txStmtMu.TryLock(), "the driver reprepare must run outside the store cache lock")
+		defer store.txStmtMu.Unlock()
+		close(resumePrepare)
+
+		// Commit waits for StmtContext to finish and closes both statements.
+		require.NoError(t, tx.Commit())
+		require.Equal(t, 2, retainedTxStmtCount(t, tx))
+		_, hasPrior := store.txStmts[tx][prior]
+		require.True(t, hasPrior, "the transaction had a cached statement before eviction")
+		store.evictTxStmtsLocked(tx)
+		_, hasEntry := store.txStmts[tx]
+		require.False(t, hasEntry, "eviction removed the transaction cache")
 	}()
 
-	<-derivedStarted
-	// Simulate sqlTxn.releaseConnection racing in during the gap between
-	// derivation and insertion: commit tx for real, then evict its cache
-	// entry, exactly what releaseConnection does on the real Commit path.
-	require.NoError(t, tx.Commit())
-	store.evictTxStmts(tx)
-	close(evictionDone)
-
-	derived := <-deriveDone
+	derived := testutil.RequireReceive(t, deriveDone, 5*time.Second, "cache insertion resumes after eviction")
 	require.NotNil(t, derived)
+	require.EqualError(t, derived.QueryRowContext(ctx).Scan(&value), "sql: statement is closed")
 
 	store.txStmtMu.Lock()
-	_, leaked := store.txStmts[tx]
+	leaked := store.txStmts[tx]
 	store.txStmtMu.Unlock()
-	require.True(
-		t,
-		leaked,
-		"expected the deliberately forced race to recreate s.txStmts[tx] "+
-			"after eviction -- if this now fails, txScopedStmt's eviction "+
-			"race was fixed and this test (and its doc comment reference) "+
-			"should be updated to match",
-	)
+	require.Len(t, leaked, 1, "the derive recreated the evicted cache entry")
+	require.Same(t, derived, leaked[cached], "the recreated cache entry retains the committed statement")
 }
 
 func TestCacheableForDialect(t *testing.T) {
@@ -562,22 +595,21 @@ func TestCacheableForDialect(t *testing.T) {
 	}
 }
 
-func TestCacheableConsumeUtxosForDialect(t *testing.T) {
+func TestCacheableSpendStatementsForDialect(t *testing.T) {
 	t.Parallel()
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			t.Parallel()
-			require.True(t, cacheableForDialect(dialect, consumeUtxoSQL))
-			for rowCount := 2; rowCount <= utxoSpendBatchSize; rowCount++ {
-				for _, returnStake := range []bool{false, true} {
-					require.Equal(t, dialect == "sqlite",
-						cacheableForDialect(dialect,
-							consumeUtxosBatchQuery(rowCount, returnStake)),
-						"batch size %d, return stake %t", rowCount, returnStake)
-				}
+			for rowCount := 1; rowCount <= utxoInsertBatchSize; rowCount++ {
+				require.True(t, cacheableForDialect(
+					dialect, utxoSpendInsertQuery(rowCount),
+				), "spend insert of %d rows", rowCount)
 			}
-			require.Equal(t, dialect == "sqlite",
-				cacheableForDialect(dialect, consumeUtxoSQLiteReturningSQL))
+			for _, size := range sqliteInListSizes {
+				require.True(t, cacheableForDialect(
+					dialect, utxoSpendLookupQuery(size, dialect == "sqlite"),
+				), "spend lookup of %d hashes", size)
+			}
 		})
 	}
 }
@@ -629,15 +661,14 @@ func TestPrepareHotStatementsSkipsReturningIDQueryOnMySQL(t *testing.T) {
 	)
 
 	for _, query := range []string{
-		consumeUtxoSQLiteReturningSQL,
-		consumeUtxosBatchQuery(2, false),
-		consumeUtxosBatchQuery(2, true),
+		insertUtxoBatchQuery(2),
+		sqliteUtxoSQL.insertResult,
 	} {
 		_, cached := mysqlStore.lookupCachedStmt(query)
 		require.False(
 			t,
 			cached,
-			"SQLite consume query must be uncached on MySQL",
+			"SQLite-only utxo insert query must be uncached on MySQL",
 		)
 	}
 

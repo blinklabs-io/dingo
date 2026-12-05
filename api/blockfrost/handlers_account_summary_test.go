@@ -18,20 +18,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"math"
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
-	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
-	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -150,29 +151,104 @@ func TestNodeAdapterAccountBalanceIncludesRewards(t *testing.T) {
 	require.Equal(t, "10000000", got.ControlledAmount)
 }
 
-// TestAddPoolRewardBalancesAddsDelegatedRewards requires Blockfrost live
-// stake to add each pool's delegated reward balances to its UTxO stake and
-// to leave a pool with none unchanged.
-func TestAddPoolRewardBalancesAddsDelegatedRewards(t *testing.T) {
+// TestNodeAdapterAccountRewardsSumIsLifetimeTotal requires rewards_sum to be
+// every reward credited to the account, withdrawn or not: the withdrawals
+// already taken plus the balance still withdrawable. MIR credits sit in that
+// balance and stay counted, as Blockfrost counts instant rewards in
+// rewards_sum while also reporting them in reserves_sum and treasury_sum.
+func TestNodeAdapterAccountRewardsSumIsLifetimeTotal(t *testing.T) {
 	t.Parallel()
-	_, _, db := newDBBackedAdapter(t)
-	pool := bytes.Repeat([]byte{0xc1}, 28)
-	empty := bytes.Repeat([]byte{0xc2}, 28)
-	for i, reward := range []uint64{4_000_000, 1_000_000} {
-		require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
-			StakingKey: bytes.Repeat([]byte{byte(0xd0 + i)}, 28),
-			Pool:       pool,
-			Active:     true,
-			Reward:     types.Uint64(reward),
-		}))
-	}
-	stakes := map[string]uint64{string(pool): 2_000_000, string(empty): 3_000_000}
+	for _, tc := range []struct {
+		name         string
+		key          byte
+		withdrawals  []uint64
+		reservesMIR  string
+		treasuryMIR  string
+		want         string
+		wantSum      string
+		wantReserves string
+		wantTreasury string
+		wantErr      string
+	}{
+		{
+			name: "withdrawn", key: 0x94,
+			withdrawals: []uint64{1_500_000, 2_500_000},
+			want:        "11000000", wantSum: "4000000",
+			wantReserves: "0", wantTreasury: "0",
+		},
+		{
+			name: "never withdrawn", key: 0x95,
+			want: "7000000", wantSum: "0",
+			wantReserves: "0", wantTreasury: "0",
+		},
+		{
+			name: "MIR credits", key: 0x96,
+			withdrawals: []uint64{1_500_000},
+			reservesMIR: "2000000", treasuryMIR: "1000000",
+			want: "8500000", wantSum: "1500000",
+			wantReserves: "2000000", wantTreasury: "1000000",
+		},
+		{
+			name: "overflow", key: 0x97,
+			withdrawals: []uint64{math.MaxUint64 - 1_000_000},
+			wantErr:     "account rewards sum",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			stakingKey := bytes.Repeat([]byte{tc.key}, 28)
+			require.NoError(t, db.CreateAccount(
+				context.Background(), nil, &models.Account{
+					StakingKey: stakingKey,
+					Reward:     types.Uint64(7_000_000),
+				},
+			))
+			for i, amount := range tc.withdrawals {
+				_, err := raw.Exec(`
+INSERT INTO account_reward_delta (
+    staking_key, credential_tag, tx_hash, amount, added_slot, withdrawal
+) VALUES (?, 0, ?, ?, 10, TRUE)`,
+					stakingKey, bytes.Repeat([]byte{byte(i + 1)}, 32),
+					strconv.FormatUint(amount, 10),
+				)
+				require.NoError(t, err)
+			}
+			for pot, amount := range []string{tc.reservesMIR, tc.treasuryMIR} {
+				if amount == "" {
+					continue
+				}
+				res, err := raw.Exec(`
+INSERT INTO move_instantaneous_rewards (
+    pot, certificate_id, added_slot, other_pot
+) VALUES (?, 0, 10, '0')`, pot)
+				require.NoError(t, err)
+				mirID, err := res.LastInsertId()
+				require.NoError(t, err)
+				_, err = raw.Exec(`
+INSERT INTO move_instantaneous_rewards_reward (
+    credential, credential_tag, amount, mir_id
+) VALUES (?, 0, ?, ?)`, stakingKey, amount, mirID)
+				require.NoError(t, err)
+			}
 
-	require.NoError(t, addPoolRewardBalances(
-		db, [][]byte{pool, empty}, stakes, nil,
-	))
-	require.EqualValues(t, 7_000_000, stakes[string(pool)])
-	require.EqualValues(t, 3_000_000, stakes[string(empty)])
+			got, err := adapter.Account(
+				context.Background(),
+				newRewardHistoryStakeAddress(t, stakingKey),
+			)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "7000000", got.WithdrawableAmount)
+			require.Equal(t, tc.wantSum, got.WithdrawalsSum)
+			require.Equal(t, tc.wantReserves, got.ReservesSum)
+			require.Equal(t, tc.wantTreasury, got.TreasurySum)
+			require.Equal(t, tc.want, got.RewardsSum,
+				"rewards_sum must equal withdrawals_sum + withdrawable_amount")
+		})
+	}
 }
 
 // TestNodeAdapterLiveStakeIncludesRewards requires every Blockfrost live-stake
@@ -186,15 +262,21 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 		cardano.EmbeddedConfigPath("preview"),
 	)
 	require.NoError(t, err)
-	adapter, raw, db := newDBBackedAdapter(t, nodeConfig)
-	seedEpochs(t, adapter, raw, 0, 1)
-	setChainTip(t, adapter, ochainsync.Tip{
-		Point:       ocommon.NewPoint(500, fill32(0x80)),
-		BlockNumber: 5,
-	})
-	adapter.ledgerState.SetCurrentPParamsForTesting(
-		&conway.ConwayProtocolParameters{NOpt: 500},
+	var counted *poolStakeReadCountingStore
+	adapter, raw, db := newDBBackedAdapterWithIndexer(
+		t,
+		dbtest.IndexerOptions{
+			WrapMetadata: func(
+				store metadata.MetadataStore,
+			) metadata.MetadataStore {
+				counted = &poolStakeReadCountingStore{MetadataStore: store}
+				return counted
+			},
+		},
+		nodeConfig,
 	)
+	seedEpochs(t, adapter, raw, 0, 1)
+	startConwayLedgerAtTip(t, adapter, 500, 5)
 
 	pool := bytes.Repeat([]byte{0x81}, lcommon.Blake2b224Size)
 	require.NoError(t, db.Metadata().ImportPool(
@@ -264,4 +346,42 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pools, 1)
 	require.Equal(t, strconv.Itoa(want), pools[0].LiveStake)
+	// Pool detail and PoolsExtended read each pool's live stake from the
+	// maintained pool_live_stake rows; the per-pool reward balance join is
+	// too slow to serve a request. Network's aggregate totals are not
+	// counted here.
+	require.Zero(t, counted.rewardBalanceReads.Load())
+	require.Zero(t, counted.stakeByPoolsReads.Load())
+}
+
+// poolStakeReadCountingStore counts the per-pool stake reads that sum
+// delegator rows instead of reading the maintained pool_live_stake rows.
+type poolStakeReadCountingStore struct {
+	metadata.MetadataStore
+	rewardBalanceReads atomic.Uint64
+	stakeByPoolsReads  atomic.Uint64
+}
+
+func (s *poolStakeReadCountingStore) GetRewardBalanceByPools(
+	poolKeyHashes [][]byte, txn types.Txn,
+) (map[string]uint64, error) {
+	s.rewardBalanceReads.Add(1)
+	return s.MetadataStore.GetRewardBalanceByPools(poolKeyHashes, txn)
+}
+
+func (s *poolStakeReadCountingStore) GetStakeByPools(
+	poolKeyHashes [][]byte, txn types.Txn,
+) (map[string]uint64, map[string]uint64, error) {
+	s.stakeByPoolsReads.Add(1)
+	return s.MetadataStore.GetStakeByPools(poolKeyHashes, txn)
+}
+
+// RebuildAddressTransactionIndex forwards the capability an API-mode database
+// requires of its metadata store, which embedding the interface hides.
+func (s *poolStakeReadCountingStore) RebuildAddressTransactionIndex(
+	ctx context.Context,
+	rebuild func(context.Context, models.Transaction) ([]models.AddressTransaction, error),
+) error {
+	return s.MetadataStore.(metadata.AddressTransactionIndexRebuilder).
+		RebuildAddressTransactionIndex(ctx, rebuild)
 }

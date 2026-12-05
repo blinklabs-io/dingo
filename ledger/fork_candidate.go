@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -40,8 +41,8 @@ import (
 )
 
 // forkCandidate is a preferred peer suffix whose bodies are fetched while the
-// selected primary chain remains untouched. It is guarded by
-// chainsyncBlockfetchMutex.
+// selected primary chain remains untouched. chainsyncBlockfetchMutex guards
+// the candidate until its completed fetch is handed to the worker.
 type forkCandidate struct {
 	connection ouroboros.ConnectionId
 	ancestor   ocommon.Point
@@ -56,6 +57,7 @@ type forkCandidate struct {
 	requestID uint64
 	timer     *time.Timer
 	err       error
+	discarded atomic.Bool
 }
 
 type forkCandidateValidationContextKey struct{}
@@ -230,6 +232,20 @@ func (ls *LedgerState) discardForkCandidateLocked() {
 	ls.forkCandidate = nil
 }
 
+// discardForkCandidateWorkersLocked invalidates completed fetches that are
+// still being validated. A nil connection discards every worker. The caller
+// holds chainsyncMutex and chainsyncBlockfetchMutex.
+func (ls *LedgerState) discardForkCandidateWorkersLocked(
+	connection *ouroboros.ConnectionId,
+) {
+	for candidate := range ls.forkCandidateWorkers {
+		if connection == nil || sameConnectionId(candidate.connection, *connection) {
+			candidate.discarded.Store(true)
+			delete(ls.forkCandidateWorkers, candidate)
+		}
+	}
+}
+
 // handleForkCandidateBlockfetchEventLocked consumes events for the isolated
 // candidate request. A completed suffix is handed to a worker because full
 // ledger validation owns a database writer and must not block the blockfetch
@@ -281,6 +297,8 @@ func (ls *LedgerState) handleForkCandidateBlockfetchEventLocked(
 	return true
 }
 
+// startForkCandidateWorkerLocked hands the completed fetch to validation.
+// The caller holds chainsyncBlockfetchMutex.
 func (ls *LedgerState) startForkCandidateWorkerLocked(
 	candidate *forkCandidate,
 ) {
@@ -294,10 +312,23 @@ func (ls *LedgerState) startForkCandidateWorkerLocked(
 	}
 	ls.blockfetchContinuationWG.Add(1)
 	ls.blockfetchContinuationMu.Unlock()
+	if ls.forkCandidateWorkers == nil {
+		ls.forkCandidateWorkers = make(map[*forkCandidate]struct{})
+	}
+	ls.forkCandidateWorkers[candidate] = struct{}{}
 	go func() {
 		defer ls.blockfetchContinuationWG.Done()
 		ls.finishForkCandidate(candidate)
+		ls.chainsyncBlockfetchMutex.Lock()
+		delete(ls.forkCandidateWorkers, candidate)
+		ls.chainsyncBlockfetchMutex.Unlock()
 	}()
+}
+
+func (ls *LedgerState) forkCandidateUnavailable(candidate *forkCandidate) bool {
+	return candidate.discarded.Load() ||
+		ls.connectionIngestHeld(candidate.connection) ||
+		!ls.isConnectionLive(candidate.connection)
 }
 
 func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
@@ -310,7 +341,8 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 			tracing.End(observation, observationErr)
 		}()
 	}
-	if !ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
+	if candidate.discarded.Load() ||
+		!ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
 		return
 	}
 	blocks := make([]gledger.Block, len(candidate.blocks))
@@ -359,7 +391,8 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	defer pending.flush()
 	ls.chainsyncMutex.Lock()
 	defer ls.chainsyncMutex.Unlock()
-	if !pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
+	if ls.forkCandidateUnavailable(candidate) ||
+		!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
 		return
 	}
 	if err := ls.rollbackChainAndStateDeferredIf(
@@ -367,7 +400,8 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		candidate.ancestor,
 		&pending,
 		func() error {
-			if !pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) ||
+			if ls.forkCandidateUnavailable(candidate) ||
+				!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) ||
 				!ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
 				return errors.New("validated fork candidate is stale")
 			}
@@ -476,18 +510,17 @@ func (ls *LedgerState) installForkCandidate(
 			return nil, err
 		}
 	}
-	supersededRollback := ls.blockfetchBatchRollbackGeneration
 	supersededChain := ls.blockfetchBatchChainGeneration
 	defer func() {
-		ls.blockfetchBatchRollbackGeneration = supersededRollback
 		ls.blockfetchBatchChainGeneration = supersededChain
 	}()
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
-	ls.pendingBlockfetchEvents = append(
-		ls.pendingBlockfetchEvents,
-		candidate.blocks...,
-	)
+	ls.pendingBlockfetchEvents = slices.Grow(ls.pendingBlockfetchEvents, len(candidate.blocks))
+	for _, block := range candidate.blocks {
+		ls.pendingBlockfetchEvents = append(ls.pendingBlockfetchEvents, pendingBlockfetchEvent{
+			BlockfetchEvent: block,
+		})
+	}
 	if err := ls.flushPendingBlockfetchBlocksDeferred(pending); err != nil {
 		return nil, fmt.Errorf("flush validated fork blocks: %w", err)
 	}
@@ -600,7 +633,7 @@ func (ls *LedgerState) validateForkCandidate(
 			candidate.prevEraPParams = prevPParams
 			candidate.syntheticV2CostModelInEffect = synthetic
 			candidate.epochCache = slices.Clone(epochCache)
-			ls.setForkValidationConsensus(txn, &candidate)
+			ls.setValidationConsensus(txn, &candidate)
 		}
 		stageConsensus()
 		for _, block := range blocks {

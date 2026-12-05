@@ -1113,6 +1113,11 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 	var pending pendingPublishes
 	defer pending.flush()
 	pending.drainChain(ls.chain)
+	if err := ls.settlePriorRollbackIntent(
+		ls.lifecycleContext(), &pending,
+	); err != nil {
+		return false, err
+	}
 	// Keep every Undo enqueue and its corresponding chain truncation atomic
 	// with respect to a block-apply commit's AfterCommit Apply publication.
 	ls.chainsyncBlockfetchMutex.Lock()
@@ -1148,12 +1153,10 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 		haveLastStep       bool
 		lastStepSlot       uint64
 		overKRetries       int
+		conflictRetries    int
 		nonConvergingSteps int
 	)
 	for {
-		if ls.beforeWindowedRewindStep != nil {
-			ls.beforeWindowedRewindStep()
-		}
 		tip := ls.chain.Tip()
 		if tip.Point.Slot == point.Slot &&
 			bytes.Equal(tip.Point.Hash, point.Hash) {
@@ -1218,6 +1221,16 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 		}
 		emitted, err := ls.validateAndEmitRollbackUndoEmitted(ls.lifecycleContext(), next)
 		if err != nil {
+			if errors.Is(err, errRollbackIntentConflict) &&
+				conflictRetries < maxWindowedRewindRetries {
+				conflictRetries++
+				if settleErr := ls.settleIntentReleasingRewindLocks(
+					&pending,
+				); settleErr != nil {
+					return committed, stepErr(settleErr)
+				}
+				continue
+			}
 			if errors.Is(err, chain.ErrRollbackExceedsSecurityParam) &&
 				overKRetries < maxWindowedRewindRetries {
 				overKRetries++
@@ -1239,6 +1252,7 @@ func (ls *LedgerState) rollbackPrimaryChainInSecurityParamWindows(
 			return committed, nil
 		}
 		overKRetries = 0
+		conflictRetries = 0
 		// Each committed step must land below the previous one. It will not
 		// when the chain grew by at least the window the step just covered,
 		// and a descent that never gains on its target would otherwise
@@ -1275,20 +1289,15 @@ func (ls *LedgerState) rollbackPrimaryChainWithinSecurityParam(
 	var pending pendingPublishes
 	defer pending.flush()
 	pending.drainChain(ls.chain)
+	if err := ls.settlePriorRollbackIntent(
+		ls.lifecycleContext(), &pending,
+	); err != nil {
+		return false, err
+	}
 	ls.chainsyncBlockfetchMutex.Lock()
 	defer ls.chainsyncBlockfetchMutex.Unlock()
 	ls.transactionEventMutex.Lock()
 	defer ls.transactionEventMutex.Unlock()
-	if err := ls.recoverRollbackIntentLocked(ls.lifecycleContext()); err != nil {
-		return false, fmt.Errorf("complete prior rollback intent: %w", err)
-	}
-	_, _, pendingIntent, err := pendingRollbackIntent(ls.db)
-	if err != nil {
-		return false, fmt.Errorf("check prior rollback intent: %w", err)
-	}
-	if pendingIntent {
-		return false, errors.New("prior rollback intent is still pending")
-	}
 	// Block additions and competing rollbacks cannot move the chain between
 	// the Undo enqueue and the truncation while the mutation barrier is held.
 	var tipBefore ocommon.Point
@@ -2198,13 +2207,15 @@ func (ls *LedgerState) rejectRecoveryAtMithrilBoundary(
 		if err := ls.checkReplayRecoveryRollbackFloor(rewindPoint); err != nil {
 			return err
 		}
-		if err := ls.rewindPrimaryChainForRecovery(rewindPoint); err != nil {
-			return fmt.Errorf(
-				"rewind primary chain to Mithril trust boundary: %w",
-				err,
-			)
-		}
-		return nil
+		return ls.withDestructiveDatabaseTransition(ls.closeCtx(), func() error {
+			if err := ls.rewindPrimaryChainForRecovery(rewindPoint); err != nil {
+				return fmt.Errorf(
+					"rewind primary chain to Mithril trust boundary: %w",
+					err,
+				)
+			}
+			return nil
+		})
 	}); err != nil {
 		return err
 	}

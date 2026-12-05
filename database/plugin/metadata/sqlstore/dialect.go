@@ -243,9 +243,6 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 }
 
 var mysqlForeignKeyIndexes = map[string]map[string]bool{
-	"utxo": {
-		"idx_utxo_spent_at_tx_id": true,
-	},
 	"redeemer":        {"idx_redeemer_transaction_id": true},
 	"key_witness":     {"idx_key_witness_transaction_id": true},
 	"witness_scripts": {"idx_witness_scripts_transaction_id": true},
@@ -414,6 +411,16 @@ const sqliteAnalysisLimit = 1000
 // connection's previous limit, which it can read only from an executor that
 // also queries.
 func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
+	return sqliteBoundedAnalyzeTarget(ctx, exec, "")
+}
+
+// sqliteBoundedAnalyzeTarget is sqliteBoundedAnalyze for one index or table,
+// or for the whole database when target is empty.
+func sqliteBoundedAnalyzeTarget(
+	ctx context.Context,
+	exec Execer,
+	target string,
+) error {
 	previous := 0
 	if q, ok := exec.(interface {
 		QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -429,7 +436,11 @@ func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
 	if _, err := exec.ExecContext(ctx, fmt.Sprintf("PRAGMA analysis_limit = %d", limit)); err != nil {
 		return err
 	}
-	_, err := exec.ExecContext(ctx, "ANALYZE")
+	statement := "ANALYZE"
+	if target != "" {
+		statement += ` "` + strings.ReplaceAll(target, `"`, `""`) + `"`
+	}
+	_, err := exec.ExecContext(ctx, statement)
 	// Restore even when ctx was canceled mid-pass: a limit left behind would
 	// sample every later explicit ANALYZE on this connection.
 	if _, rerr := exec.ExecContext(

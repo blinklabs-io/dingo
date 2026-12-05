@@ -241,8 +241,8 @@ INSERT INTO account (
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`
 INSERT INTO utxo (
-    tx_id, staking_key, credential_tag, deleted_slot, amount, output_idx
-) VALUES (?, ?, 0, 0, '1', 0)`, bytes.Repeat([]byte{0xc1}, 32), lowStake)
+    tx_id, staking_key, credential_tag, amount, output_idx
+) VALUES (?, ?, 0, '1', 0)`, bytes.Repeat([]byte{0xc1}, 32), lowStake)
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`
 INSERT INTO reward_live_stake (

@@ -25,11 +25,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // TestResolveLedgerDialTarget_LockedInIPUnaffectedByRebindAttempt is the core
@@ -42,14 +44,8 @@ import (
 func TestResolveLedgerDialTarget_LockedInIPUnaffectedByRebindAttempt(
 	t *testing.T,
 ) {
-	calls := 0
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		calls++
-		// If this were consulted, it would rebind to an internal address.
-		return []net.IP{net.ParseIP("10.0.0.5")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	// Any lookup would answer with a different address.
+	dns := usePeerDNS(t, net.ParseIP("10.0.0.5"))
 
 	pg := newDialSpreadGovernor()
 	peer := &Peer{
@@ -64,7 +60,7 @@ func TestResolveLedgerDialTarget_LockedInIPUnaffectedByRebindAttempt(
 	assert.Equal(
 		t,
 		0,
-		calls,
+		dns.count(dnsmessage.TypeA, "relay.example.com"),
 		"a locked-in IP must not trigger a fresh DNS lookup",
 	)
 	assert.Equal(t, "44.0.0.7:3001", peer.NormalizedAddress)
@@ -78,13 +74,8 @@ func TestResolveLedgerDialTarget_LockedInIPUnaffectedByRebindAttempt(
 func TestResolveLedgerDialTarget_LocksInResolutionOnFallbackHostname(
 	t *testing.T,
 ) {
-	calls := 0
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		calls++
-		return []net.IP{net.ParseIP("44.0.0.5")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	dns := usePeerDNS(t)
+	dns.setAddresses("relay2.example.com", net.ParseIP("44.0.0.5"))
 
 	pg := newDialSpreadGovernor()
 	peer := &Peer{
@@ -97,19 +88,17 @@ func TestResolveLedgerDialTarget_LocksInResolutionOnFallbackHostname(
 	got, err := pg.resolveLedgerDialTarget(context.Background(), peer)
 	require.NoError(t, err)
 	assert.Equal(t, "44.0.0.5:3001", got)
-	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, dns.count(dnsmessage.TypeA, "relay2.example.com"))
 	assert.Equal(t, "44.0.0.5:3001", peer.NormalizedAddress)
 
 	// Change the resolver to return a different address entirely. A second
 	// call must still return the locked-in result without consulting it.
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		calls++
-		return []net.IP{net.ParseIP("10.9.9.9")}, nil
-	}
+	dns.setAddresses("relay2.example.com", net.ParseIP("10.9.9.9"))
 	got, err = pg.resolveLedgerDialTarget(context.Background(), peer)
 	require.NoError(t, err)
 	assert.Equal(t, "44.0.0.5:3001", got)
-	assert.Equal(t, 1, calls, "resolution must not happen again once locked in")
+	assert.Equal(t, 1, dns.count(dnsmessage.TypeA, "relay2.example.com"),
+		"resolution must not happen again once locked in")
 }
 
 // TestResolveLedgerDialTarget_RejectsUnroutableResolutionAndDoesNotLockIn
@@ -120,11 +109,7 @@ func TestResolveLedgerDialTarget_LocksInResolutionOnFallbackHostname(
 func TestResolveLedgerDialTarget_RejectsUnroutableResolutionAndDoesNotLockIn(
 	t *testing.T,
 ) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("10.1.2.3")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t, net.ParseIP("10.1.2.3"))
 
 	pg := newDialSpreadGovernor()
 	peer := &Peer{
@@ -151,11 +136,7 @@ func TestResolveLedgerDialTarget_RejectsUnroutableResolutionAndDoesNotLockIn(
 func TestResolveLedgerDialTarget_ResolutionFailurePropagatesError(
 	t *testing.T,
 ) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return nil, errors.New("lookup failed")
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t)
 
 	pg := newDialSpreadGovernor()
 	peer := &Peer{
@@ -178,13 +159,7 @@ func TestResolveLedgerDialTarget_ResolutionFailurePropagatesError(
 func TestCreateOutboundConnection_LedgerPeerDialsLockedIPNotRebindTarget(
 	t *testing.T,
 ) {
-	calls := 0
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		calls++
-		return []net.IP{net.ParseIP("44.0.0.9")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	dns := usePeerDNS(t, net.ParseIP("44.0.0.9"))
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	pg := NewPeerGovernor(PeerGovernorConfig{
@@ -241,7 +216,7 @@ func TestCreateOutboundConnection_LedgerPeerDialsLockedIPNotRebindTarget(
 	assert.Equal(
 		t,
 		0,
-		calls,
+		dns.count(dnsmessage.TypeA, "relay.example.com"),
 		"ledger peer with an already-resolved NormalizedAddress must not re-resolve at dial time",
 	)
 }
@@ -283,11 +258,7 @@ func TestCreateOutboundConnection_LedgerPeerFallbackDialsExactRoutabilityChecked
 	const resolvedIP = "44.0.0.77"
 	const resolvedAddr = resolvedIP + ":3001"
 
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP(resolvedIP)}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t, net.ParseIP(resolvedIP))
 
 	logBuf := &safeLogBuffer{}
 	logger := slog.New(slog.NewJSONHandler(
@@ -352,45 +323,35 @@ func TestCreateOutboundConnection_LedgerPeerFallbackDialsExactRoutabilityChecked
 	cancel()
 }
 
-// TestResolveLedgerDialTarget_FallbackPrefersLocallySupportedFamily verifies
-// that a dual-stack relay hostname whose discovery-time resolution failed
-// locks in a record the local host can actually dial. Unlike
-// resolveDialAddress, this resolution never runs again for the peer's
-// lifetime, so pinning to the first (possibly unusable) DNS answer would
-// strand a v4-only host on an IPv6 record forever.
+// A dual-stack relay unresolved at discovery time must lock in an address
+// the node can dial. Future dials reuse the chosen address.
 func TestResolveLedgerDialTarget_FallbackPrefersLocallySupportedFamily(
 	t *testing.T,
 ) {
-	setLocalAddrFamilies(t, true, false) // v4-only host
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		// Keep the DNS reply order stable when neither family has a route.
+		usePeerDNSWithIPv6Delay(t, time.Nanosecond,
+			net.ParseIP("2001:4860:4860::8888"), net.ParseIP("44.0.0.9"))
 
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		// AAAA record ordered first, mirroring real-world DNS answers that
-		// are not sorted by local reachability.
-		return []net.IP{
-			net.ParseIP("2001:4860:4860::8888"),
-			net.ParseIP("44.0.0.9"),
-		}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+		pg := newDialSpreadGovernor()
+		wanted := selectSecondDNSFamily(t, pg, "relay6.example.com")
+		peer := &Peer{
+			Address:           "relay6.example.com:3001",
+			NormalizedAddress: "relay6.example.com:3001",
+			Source:            PeerSourceP2PLedger,
+		}
+		pg.peers = []*Peer{peer}
 
-	pg := newDialSpreadGovernor()
-	peer := &Peer{
-		Address:           "relay6.example.com:3001",
-		NormalizedAddress: "relay6.example.com:3001",
-		Source:            PeerSourceP2PLedger,
-	}
-	pg.peers = []*Peer{peer}
-
-	got, err := pg.resolveLedgerDialTarget(context.Background(), peer)
-	require.NoError(t, err)
-	assert.Equal(
-		t,
-		"44.0.0.9:3001",
-		got,
-		"must lock in the IPv4 record on a v4-only host, not the first (IPv6) DNS answer",
-	)
-	assert.Equal(t, "44.0.0.9:3001", peer.NormalizedAddress)
+		got, err := pg.resolveLedgerDialTarget(context.Background(), peer)
+		require.NoError(t, err)
+		assert.Equal(
+			t,
+			wanted,
+			got,
+			"must lock in the supported address family",
+		)
+		assert.Equal(t, wanted, peer.NormalizedAddress)
+	})
 }
 
 // TestResolveLedgerDialTarget_DoesNotStealNormalizedAddressFromExistingPeer
@@ -405,11 +366,7 @@ func TestResolveLedgerDialTarget_FallbackPrefersLocallySupportedFamily(
 func TestResolveLedgerDialTarget_DoesNotStealNormalizedAddressFromExistingPeer(
 	t *testing.T,
 ) {
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return []net.IP{net.ParseIP("44.0.0.42")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	usePeerDNS(t, net.ParseIP("44.0.0.42"))
 
 	pg := newDialSpreadGovernor()
 	existing := &Peer{
@@ -447,40 +404,31 @@ func TestResolveLedgerDialTarget_DoesNotStealNormalizedAddressFromExistingPeer(
 	assert.Equal(t, "44.0.0.42:3001", existing.NormalizedAddress)
 }
 
-// TestAddLedgerPeerPrefersLocallySupportedFamily verifies the common
-// discovery-time path, not just the resolveLedgerDialTarget fallback: when
-// addLedgerPeer resolves a relay hostname with mixed A/AAAA records, the
-// record it stores in NormalizedAddress must be one the local host can
-// actually dial. Without this, a v4-only host would lock onto whatever
-// record DNS happens to answer first — here an AAAA record — and
-// resolveLedgerDialTarget's fast path would then dial that unreachable
-// family for the peer's entire lifetime, since (unlike resolveDialAddress)
-// nothing ever re-resolves it.
+// Discovery must lock in an address the node can dial even when the
+// resolver returns an address in the other family first.
 func TestAddLedgerPeerPrefersLocallySupportedFamily(t *testing.T) {
-	setLocalAddrFamilies(t, true, false) // v4-only host
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		// Keep the DNS reply order stable when neither family has a route.
+		usePeerDNSWithIPv6Delay(t, time.Nanosecond,
+			net.ParseIP("2001:4860:4860::8888"), net.ParseIP("44.0.0.9"))
 
-	oldLookupIPAddr := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		return []net.IP{
-			net.ParseIP("2001:4860:4860::8888"), // AAAA returned first
-			net.ParseIP("44.0.0.9"),
-		}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+		pg := newDialSpreadGovernor()
+		wanted := selectSecondDNSFamily(t, pg, "relay.example.com")
+		require.True(t, pg.addLedgerPeerContext(
+			t.Context(), "relay.example.com:3001", 0, false, "",
+		))
+		require.Len(t, pg.peers, 1)
+		assert.Equal(
+			t,
+			wanted,
+			pg.peers[0].NormalizedAddress,
+			"must store the supported address family",
+		)
 
-	pg := newDialSpreadGovernor()
-	require.True(t, pg.addLedgerPeer("relay.example.com:3001"))
-	require.Len(t, pg.peers, 1)
-	assert.Equal(
-		t,
-		"44.0.0.9:3001",
-		pg.peers[0].NormalizedAddress,
-		"must store the IPv4 record on a v4-only host, not the first (IPv6) DNS answer",
-	)
-
-	got, err := pg.resolveLedgerDialTarget(t.Context(), pg.peers[0])
-	require.NoError(t, err)
-	assert.Equal(t, "44.0.0.9:3001", got)
+		got, err := pg.resolveLedgerDialTarget(t.Context(), pg.peers[0])
+		require.NoError(t, err)
+		assert.Equal(t, wanted, got)
+	})
 }
 
 // TestAddLedgerPeerContextRejectsCancellationDuringResolution covers the
@@ -489,94 +437,78 @@ func TestAddLedgerPeerPrefersLocallySupportedFamily(t *testing.T) {
 // lookup let a peer be added -- and its reconnect path started -- by a
 // governor that was already shutting down.
 func TestAddLedgerPeerContextRejectsCancellationDuringResolution(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	started := make(chan struct{})
-	lookupIPAddr = func(ctx context.Context, _ string) ([]net.IP, error) {
-		close(started)
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		started := blockPeerDNS(t)
 
-	pg := NewPeerGovernor(PeerGovernorConfig{
-		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		DisableOutbound: true,
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+		pg := NewPeerGovernor(PeerGovernorConfig{
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			DisableOutbound: true,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	added := make(chan bool, 1)
-	go func() {
-		added <- pg.addLedgerPeerContext(
-			ctx,
-			"relay.example.com:3001",
-			0,
-			false,
-			"",
-		)
-	}()
+		added := make(chan bool, 1)
+		go func() {
+			added <- pg.addLedgerPeerContext(
+				ctx,
+				"relay.example.com:3001",
+				0,
+				false,
+				"",
+			)
+		}()
 
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ledger DNS lookup did not start")
-	}
-	cancel()
+		<-started
+		cancel()
+		synctest.Wait()
 
-	select {
-	case got := <-added:
-		require.False(
+		select {
+		case got := <-added:
+			require.False(
+				t,
+				got,
+				"a peer resolved after cancellation must not be added",
+			)
+		default:
+			t.Fatal("addLedgerPeerContext did not return after cancellation")
+		}
+
+		pg.mu.Lock()
+		defer pg.mu.Unlock()
+		require.Empty(t, pg.peers, "no peer may be recorded after cancellation")
+		require.Empty(
 			t,
-			got,
-			"a peer resolved after cancellation must not be added",
+			pg.ledgerKnownAddrs,
+			"no ledger address may be recorded after cancellation",
 		)
-	case <-time.After(5 * time.Second):
-		t.Fatal("addLedgerPeerContext did not return after cancellation")
-	}
-
-	pg.mu.Lock()
-	defer pg.mu.Unlock()
-	require.Empty(t, pg.peers, "no peer may be recorded after cancellation")
-	require.Empty(
-		t,
-		pg.ledgerKnownAddrs,
-		"no ledger address may be recorded after cancellation",
-	)
+	})
 }
 
 func TestResolveLedgerDiscoveryAddressHonorsCancellation(t *testing.T) {
-	oldLookupIPAddr := lookupIPAddr
-	started := make(chan struct{})
-	lookupIPAddr = func(ctx context.Context, _ string) ([]net.IP, error) {
-		close(started)
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	t.Cleanup(func() { lookupIPAddr = oldLookupIPAddr })
+	testPeerDNSWithClock(t, func(t *testing.T) {
+		started := blockPeerDNS(t)
 
-	pg := NewPeerGovernor(PeerGovernorConfig{
-		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		pg := NewPeerGovernor(PeerGovernorConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan string, 1)
+		go func() {
+			result <- pg.resolveLedgerDiscoveryAddress(ctx, "RELAY.EXAMPLE.COM:3001")
+		}()
+
+		<-started
+		cancel()
+		synctest.Wait()
+
+		select {
+		case got := <-result:
+			require.Equal(t, "relay.example.com:3001", got)
+		default:
+			t.Fatal("ledger DNS lookup did not honor cancellation")
+		}
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	result := make(chan string, 1)
-	go func() {
-		result <- pg.resolveLedgerDiscoveryAddress(ctx, "RELAY.EXAMPLE.COM:3001")
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("ledger DNS lookup did not start")
-	}
-	cancel()
-
-	select {
-	case got := <-result:
-		require.Equal(t, "relay.example.com:3001", got)
-	case <-time.After(5 * time.Second):
-		t.Fatal("ledger DNS lookup did not honor cancellation")
-	}
 }
 
 func TestIsResolvableHost(t *testing.T) {
@@ -656,7 +588,7 @@ func TestPoolRelayAddressesKeepsValidHostname(t *testing.T) {
 }
 
 // TestFlattenRelayCandidatesDropsUnresolvableHostname covers the discovery
-// path itself, which is where the address reached addLedgerPeer.
+// path that supplies addresses to ledger peer admission.
 func TestFlattenRelayCandidatesDropsUnresolvableHostname(t *testing.T) {
 	t.Parallel()
 
@@ -695,34 +627,26 @@ func TestPoolRelay_MultiHostAddresses(t *testing.T) {
 	assert.Equal(t, []string{"44.0.0.1:3001"}, literal.Addresses())
 }
 
-func stubSRV(
+func usePeerDNSRecords(
 	t *testing.T,
 	records map[string][]*net.SRV,
 	ips map[string][]net.IP,
-) {
+) *peerDNSFixture {
 	t.Helper()
-	oldSRV, oldIPAddr := lookupSRV, lookupIPAddr
-	t.Cleanup(func() {
-		lookupSRV, lookupIPAddr = oldSRV, oldIPAddr
-	})
-	lookupSRV = func(_ context.Context, host string) ([]*net.SRV, error) {
-		if r, ok := records[host]; ok {
-			return r, nil
-		}
-		return nil, errors.New("no SRV records")
+	dns := usePeerDNS(t)
+	dns.mu.Lock()
+	for host, records := range records {
+		dns.srv[dnsOwner(host)] = records
 	}
-	lookupIPAddr = func(_ context.Context, host string) ([]net.IP, error) {
-		if r, ok := ips[host]; ok {
-			return r, nil
-		}
-		return nil, errors.New("no such host")
+	dns.mu.Unlock()
+	for host, addresses := range ips {
+		dns.setAddresses(host, addresses...)
 	}
+	return dns
 }
 
-// Not t.Parallel: swaps the package-level lookupSRV and lookupIPAddr resolver
-// seams.
 func TestResolveAddress_SRVResolvesTargetAndPort(t *testing.T) {
-	stubSRV(t,
+	usePeerDNSRecords(t,
 		map[string][]*net.SRV{
 			"_cardano._tcp.pool.example.com": {{Target: "relay1.example.com.", Port: 6000}},
 		},
@@ -758,9 +682,8 @@ func TestResolveAddress_SRVResolvesTargetAndPort(t *testing.T) {
 
 }
 
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestResolveAddress_SRVFallbackToARecord(t *testing.T) {
-	stubSRV(
+	usePeerDNSRecords(
 		t,
 		map[string][]*net.SRV{
 			"_cardano._tcp.pool.example.com": {
@@ -786,14 +709,12 @@ func TestResolveAddress_SRVFallbackToARecord(t *testing.T) {
 
 // An SRV target that does not resolve must not end the lookup: the next
 // record, then the hostname's own A/AAAA records, are still tried.
-//
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestResolveAddress_SRVSkipsUnresolvableTarget(t *testing.T) {
-	stubSRV(t,
+	dns := usePeerDNSRecords(t,
 		map[string][]*net.SRV{
 			"_cardano._tcp.pool.example.com": {
 				{Target: "dead.example.com.", Port: 6000},
-				{Target: "alive.example.com.", Port: 6001},
+				{Target: "alive.example.com.", Port: 6001, Priority: 1},
 			},
 		},
 		map[string][]net.IP{
@@ -802,14 +723,13 @@ func TestResolveAddress_SRVSkipsUnresolvableTarget(t *testing.T) {
 	)
 	pg := discardGovernor()
 	assert.Equal(t, "44.0.2.2:6001", pg.resolveAddress("pool.example.com:0"))
+	assert.Equal(t, 1, dns.count(dnsmessage.TypeA, "dead.example.com"))
 }
 
 // CIP-0155: the SRV query name is _cardano._tcp.<ledger name>, so a record
 // published at the bare registered name is not consulted.
-//
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestResolveAddress_SRVIgnoresUnprefixedRecord(t *testing.T) {
-	stubSRV(t,
+	usePeerDNSRecords(t,
 		map[string][]*net.SRV{
 			"pool.example.com": {{Target: "relay1.example.com.", Port: 6000}},
 		},
@@ -830,9 +750,8 @@ func TestResolveAddress_SRVIgnoresUnprefixedRecord(t *testing.T) {
 	)
 }
 
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestResolveAddress_NothingResolvesUsesDefaultPort(t *testing.T) {
-	stubSRV(t, nil, nil)
+	usePeerDNSRecords(t, nil, nil)
 	pg := discardGovernor()
 	assert.Equal(t, "pool.example.com:3001",
 		pg.resolveAddress("Pool.Example.com:0"))
@@ -846,25 +765,17 @@ func TestResolveAddress_NothingResolvesUsesDefaultPort(t *testing.T) {
 	)
 }
 
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestResolveAddress_NormalPortSkipsSRV(t *testing.T) {
-	var srvCalls int
-	stubSRV(t, nil, map[string][]net.IP{
-		"pool.example.com": {net.ParseIP("44.0.9.9")},
-	})
-	lookupSRV = func(context.Context, string) ([]*net.SRV, error) {
-		srvCalls++
-		return nil, errors.New("must not be called")
-	}
+	dns := usePeerDNS(t, net.ParseIP("44.0.9.9"))
 	pg := discardGovernor()
 	assert.Equal(t, "44.0.0.1:3001", pg.resolveAddress("44.0.0.1:3001"))
 	assert.Equal(t, "44.0.9.9:3001", pg.resolveAddress("pool.example.com:3001"))
-	assert.Zero(t, srvCalls)
+	assert.Zero(t, dns.count(dnsmessage.TypeSRV))
+
 }
 
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestDiscoverLedgerPeers_MultiHostRelayUsesSRV(t *testing.T) {
-	stubSRV(t,
+	usePeerDNSRecords(t,
 		map[string][]*net.SRV{
 			"_cardano._tcp.pool.example.com": {{Target: "relay.example.com.", Port: 6000}},
 		},
@@ -878,7 +789,7 @@ func TestDiscoverLedgerPeers_MultiHostRelayUsesSRV(t *testing.T) {
 		}},
 		1,
 	)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Len(t, pg.peers, 1)
 	assert.Equal(t, "44.0.7.7:6000", pg.peers[0].NormalizedAddress)
 	assert.Equal(t, uint64(5_000_000), pg.peers[0].StakeLovelace)
@@ -887,12 +798,10 @@ func TestDiscoverLedgerPeers_MultiHostRelayUsesSRV(t *testing.T) {
 // A MultiHostName hostname that failed to resolve is served from the negative
 // cache on the next round; that path must also return the default port, not
 // the placeholder port 0.
-//
-// Not t.Parallel: swaps the package-level resolver seams.
 func TestResolveLedgerDiscoveryAddress_MultiHostNegativeCacheUsesDefaultPort(
 	t *testing.T,
 ) {
-	stubSRV(t, nil, nil)
+	usePeerDNSRecords(t, nil, nil)
 	pg := discardGovernor()
 	ctx := context.Background()
 	first := pg.resolveLedgerDiscoveryAddress(ctx, "dead.example.com:0")
@@ -901,9 +810,8 @@ func TestResolveLedgerDiscoveryAddress_MultiHostNegativeCacheUsesDefaultPort(
 	assert.Equal(t, "dead.example.com:3001", second)
 }
 
-// Not t.Parallel: swaps resolver seams.
 func TestMultiHostSRVUnusableTargetsFallBackToHostname(t *testing.T) {
-	stubSRV(
+	usePeerDNSRecords(
 		t,
 		map[string][]*net.SRV{
 			"_cardano._tcp.pool.example.com": {{Target: "private.example.com.", Port: 6000}},
@@ -963,21 +871,16 @@ func TestLedgerRediscoveryUpdatesRetainedPeerStake(t *testing.T) {
 	require.True(t, pg.peers[0].StakeKnown)
 }
 
-// Not t.Parallel: swaps the package-level DNS resolver seams.
 func TestLedgerDiscoveryDeduplicatesDNSBeforeAdmission(t *testing.T) {
-	stubSRV(t, nil, nil)
-	lookups := 0
-	lookupIPAddr = func(context.Context, string) ([]net.IP, error) {
-		lookups++
-		return []net.IP{net.ParseIP("127.0.0.1")}, nil
-	}
+	dns := usePeerDNS(t)
+	dns.setAddresses("same.example.com", net.ParseIP("127.0.0.1"))
 	pg := discardGovernor()
 	relays := []PoolRelay{
 		{Hostname: "same.example.com", Port: 3001},
 		{Hostname: "Same.Example.com", Port: 3001},
 	}
 	require.Zero(t, pg.addLedgerRelaysContext(context.Background(), relays, 1))
-	require.Equal(t, 1, lookups)
+	require.Equal(t, 1, dns.count(dnsmessage.TypeA, "same.example.com"))
 }
 
 func TestLedgerDiscoveryOffersOneAddressPerRelayBeforeAlternates(t *testing.T) {

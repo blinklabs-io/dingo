@@ -69,13 +69,30 @@ func newPoolDistr2Ledger(
 }
 
 // seedPoolDistr2Fixture registers a pool with a known VRF hash and gives it
-// stake in the snapshot leader election reads.
+// stake, from one delegator, in the snapshot leader election reads.
 func seedPoolDistr2Fixture(
 	t *testing.T,
 	db *database.Database,
 	poolKeyHash []byte,
 	vrfKeyHash []byte,
 	stake uint64,
+	snapshotEpoch uint64,
+) lcommon.PoolKeyHash {
+	t.Helper()
+	return seedPoolDistr2FixtureDelegators(
+		t, db, poolKeyHash, vrfKeyHash, stake, 1, snapshotEpoch,
+	)
+}
+
+// seedPoolDistr2FixtureDelegators is seedPoolDistr2Fixture with an explicit
+// delegator count on the snapshot row.
+func seedPoolDistr2FixtureDelegators(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash []byte,
+	vrfKeyHash []byte,
+	stake uint64,
+	delegators uint64,
 	snapshotEpoch uint64,
 ) lcommon.PoolKeyHash {
 	t.Helper()
@@ -92,11 +109,12 @@ func seedPoolDistr2Fixture(
 		Cost:        dbtypes.Uint64(1),
 	}))
 	require.NoError(t, fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
-		Epoch:        snapshotEpoch,
-		SnapshotType: snapshotTypeMark,
-		PoolKeyHash:  pkh.Bytes(),
-		TotalStake:   dbtypes.Uint64(stake),
-		CapturedSlot: 1,
+		Epoch:          snapshotEpoch,
+		SnapshotType:   snapshotTypeMark,
+		PoolKeyHash:    pkh.Bytes(),
+		TotalStake:     dbtypes.Uint64(stake),
+		DelegatorCount: delegators,
+		CapturedSlot:   1,
 	}))
 	return pkh
 }
@@ -368,7 +386,7 @@ func TestQueryShelleyPoolDistr2_OmitsPoolWithoutRegistrationRatherThanAborting(
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  orphanPkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(5_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	healthy := make([]byte, 28)
@@ -452,7 +470,7 @@ func TestQueryShelleyPoolDistr2_PrefersRegistrationVrfKey(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(1_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	ls := newPoolDistr2Ledger(t, db)
@@ -521,7 +539,7 @@ func TestQueryShelleyPoolDistr2_VrfKeyMatchesHeaderValidation(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(2_000_000),
-		CapturedSlot: 4_000_100,
+		CapturedSlot: 4_000_100, DelegatorCount: 1,
 	}))
 
 	// The premise: this block passes the validator. Whatever key that took is
@@ -537,7 +555,7 @@ func TestQueryShelleyPoolDistr2_VrfKeyMatchesHeaderValidation(t *testing.T) {
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(2_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	result, err := ls.Query(t.Context(), poolDistr2Query(), QueryPoint{})
@@ -607,7 +625,7 @@ func TestQueryShelleyPoolDistr2_EpochComesFromTheTransactionNotTheSnapshot(
 		SnapshotType: snapshotTypeMark,
 		PoolKeyHash:  pkh.Bytes(),
 		TotalStake:   dbtypes.Uint64(7_000_000),
-		CapturedSlot: 1,
+		CapturedSlot: 1, DelegatorCount: 1,
 	}))
 
 	require.NoError(t, seedDB(t, db).SetEpoch(

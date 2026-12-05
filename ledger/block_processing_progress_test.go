@@ -20,8 +20,31 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/stretchr/testify/require"
 )
+
+type observingBlockSourceTipDB struct {
+	ledgerdb.LedgerDB
+	afterTip func(ochainsync.Tip, ledgerdb.Txn) error
+}
+
+func (db observingBlockSourceTipDB) SetTip(
+	tip ochainsync.Tip,
+	txn ledgerdb.Txn,
+) error {
+	if err := db.LedgerDB.SetTip(tip, txn); err != nil {
+		return err
+	}
+	return db.afterTip(tip, txn)
+}
+
+func observeBlockSourceTipWrites(
+	ls *LedgerState,
+	afterTip func(ochainsync.Tip, ledgerdb.Txn) error,
+) {
+	ls.ldb = observingBlockSourceTipDB{LedgerDB: ls.ledgerDB(), afterTip: afterTip}
+}
 
 func TestBlockProcessingProgressBeforeCommitAndAfterRetry(t *testing.T) {
 	t.Parallel()
@@ -31,39 +54,28 @@ func TestBlockProcessingProgressBeforeCommitAndAfterRetry(t *testing.T) {
 	require.Zero(t, slot)
 	require.False(t, processed)
 	rejected := errors.New("reject batch before commit")
-	calls := 0
+	type progress struct {
+		slot      uint64
+		processed bool
+		tip       ochainsync.Tip
+	}
+	var stages []progress
+	observeBlockSourceTipWrites(ls, func(tip ochainsync.Tip, _ ledgerdb.Txn) error {
+		if !pointMatches(tip.Point, blockPoint(block)) {
+			return nil
+		}
+		slot, processed := ls.BlockProcessingSlot()
+		stages = append(stages, progress{slot, processed, ls.Tip()})
+		if len(stages) < 3 {
+			return rejected
+		}
+		return nil
+	})
 	for attempt := range 3 {
 		results := make(chan readChainResult, 1)
 		results <- readChainResult{blocks: []gledger.Block{block}}
 		close(results)
-		err := ls.processBlocksFromSource(
-			t.Context(),
-			results,
-			blockSourceOptions{
-				beforeCommit: func(_ ledgerdb.Txn, applied []gledger.Block) error {
-					if len(applied) == 0 {
-						return nil
-					}
-					calls++
-					require.Equal(
-						t,
-						block.SlotNumber(),
-						requireProcessedSlot(t, ls),
-						"completed block work must be visible before durable commit",
-					)
-					require.Equal(
-						t,
-						committed,
-						ls.Tip(),
-						"progress must not publish an uncommitted tip",
-					)
-					if attempt < 2 {
-						return rejected
-					}
-					return nil
-				},
-			},
-		)
+		err := ls.processBlocksFromSource(t.Context(), results, blockSourceOptions{})
 		if attempt < 2 {
 			require.ErrorIs(t, err, rejected)
 			require.Equal(t, committed, ls.Tip())
@@ -71,7 +83,16 @@ func TestBlockProcessingProgressBeforeCommitAndAfterRetry(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, block.SlotNumber(), ls.Tip().Point.Slot)
 		}
-		require.Equal(t, attempt+1, calls)
+		require.Len(t, stages, attempt+1)
+		stage := stages[attempt]
+		require.True(t, stage.processed)
+		require.Equal(t, block.SlotNumber(), stage.slot,
+			"completed block work must be visible before durable commit")
+		require.Equal(t, committed, stage.tip,
+			"progress must not publish an uncommitted tip")
+		durable, err := ls.db.GetTip(nil)
+		require.NoError(t, err)
+		require.Equal(t, ls.Tip(), durable)
 		require.Equal(t, block.SlotNumber(), requireProcessedSlot(t, ls),
 			"retrying an already processed slot must not create new progress")
 	}

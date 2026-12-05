@@ -38,8 +38,10 @@ func refsOf(in []badgerutxo.CaptureCredential) []models.StakeCredentialRef {
 	return out
 }
 
-func (c stakeCaptureView) Pools() ([]models.RewardPoolLiveStake, error) {
-	pools, err := c.v.Pools()
+func (c stakeCaptureView) Pools(
+	expiryEpoch uint64,
+) ([]models.RewardPoolLiveStake, error) {
+	pools, err := c.v.Pools(expiryEpoch)
 	if err != nil {
 		return nil, err
 	}
@@ -58,8 +60,15 @@ func (c stakeCaptureView) Pools() ([]models.RewardPoolLiveStake, error) {
 func (c stakeCaptureView) Contribution(
 	tag uint8,
 	key []byte,
-) ([]byte, uint64, bool, error) {
+) ([]byte, uint64, uint64, bool, error) {
 	return c.v.Contribution(tag, key)
+}
+
+func (c stakeCaptureView) AccountsExpiringBetween(
+	lo, hi uint64,
+) ([]models.StakeCredentialRef, error) {
+	refs, err := c.v.AccountsExpiringBetween(lo, hi)
+	return refsOf(refs), err
 }
 
 func (c stakeCaptureView) Record() (ledger.StakeCaptureRecord, bool, error) {
@@ -70,7 +79,7 @@ func (c stakeCaptureView) Record() (ledger.StakeCaptureRecord, bool, error) {
 	return ledger.StakeCaptureRecord{
 		Epoch: r.Epoch, BaseEpoch: r.BaseEpoch, HasBase: r.HasBase,
 		Valid: r.Valid, RollbackSeq: r.RollbackSeq, Cutoff: r.Cutoff,
-		Owners: refsOf(r.Owners),
+		Owners: refsOf(r.Owners), ExpiryEpoch: r.ExpiryEpoch,
 	}, true, nil
 }
 

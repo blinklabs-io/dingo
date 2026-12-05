@@ -62,9 +62,8 @@ type AccountInactivityActivationReader interface {
 
 // failAccountStaging stops the live UTxO set from following the ledger
 // when it cannot apply an account change the metadata store accepted: the
-// two disagree, and startup rebuilds or resumes the set. A fork candidate
-// validation that fails this way rejects the candidate instead: its staging
-// is discarded and must never stop the live set.
+// two disagree, and startup rebuilds or resumes the set. A rollback-only
+// transaction records the failure for its validator and discards its staging.
 func (ls *LedgerState) failAccountStaging(txn ledgerdb.Txn, err error) {
 	if ls.recordValidationFailure(txn, err) {
 		return

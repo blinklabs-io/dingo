@@ -229,19 +229,48 @@ func TestLedgerRollbackAcrossGovernanceBoundariesRestoresEveryTable(
 	t *testing.T,
 ) {
 	t.Parallel()
-	for _, deferred := range []bool{false, true} {
-		name := "ratified at boundary"
-		if deferred {
-			name = "ratification deferred"
+	for _, deferSnapshot := range []bool{false, true} {
+		name := "snapshot at boundary"
+		if deferSnapshot {
+			name = "snapshot deferred"
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s := newGovDiffScenario(t)
-			c := newRollbackCycle(t, s, true, deferred, 1, 4)
+			c := newRollbackCycle(t, s, true, deferSnapshot, 1, 4)
 			results := runBoundaries(t, c, 4)
 			requireChanged(t, results)
 		})
 	}
+}
+
+const (
+	plominHardForkMarker = 0x87
+	plominPayoutMarker   = 0x89
+)
+
+func seedPlominHardForkWithPayout(t *testing.T, s *govDiffScenario) {
+	t.Helper()
+	bootstrap := donationTestConwayPParams(9)
+	bootstrap.MinCommitteeSize = 1
+	bootstrap.CommitteeTermLimit = 100
+	s.pparams = bootstrap
+	s.ls.currentPParams = bootstrap
+	hf := &lcommon.HardForkInitiationGovAction{
+		Type: uint(lcommon.GovActionTypeHardForkInitiation),
+	}
+	hf.ProtocolVersion.Major = 10
+	proposal := s.propose(t, plominHardForkMarker, lcommon.GovActionTypeHardForkInitiation, hf)
+	s.voteAll(t, proposal, true)
+
+	// The payout becomes eligible for RATIFY as soon as the boundary
+	// enacts Plomin and leaves Conway's bootstrap phase.
+	payout := &lcommon.TreasuryWithdrawalGovAction{
+		Type:        uint(lcommon.GovActionTypeTreasuryWithdrawal),
+		Withdrawals: map[*lcommon.Address]uint64{&s.payeeAddr: 1_000},
+	}
+	proposal = s.propose(t, plominPayoutMarker, lcommon.GovActionTypeTreasuryWithdrawal, payout)
+	s.voteAll(t, proposal, true)
 }
 
 // The Plomin hard fork clears a vote delegation to a DRep that is not
@@ -260,28 +289,29 @@ func TestRollbackAcrossPlominHardForkRestoresDRepDelegations(t *testing.T) {
 				t,
 				govDiffScenarioOptions{noProposals: true},
 			)
-			bootstrap := donationTestConwayPParams(9)
-			bootstrap.MinCommitteeSize = 1
-			bootstrap.CommitteeTermLimit = 100
-			s.pparams = bootstrap
-			s.ls.currentPParams = bootstrap
+			seedPlominHardForkWithPayout(t, s)
 			dangling := s.addAccount(
 				t,
 				0xf1,
 				repeatByte(28, 0xf2),
 				hfrLiveYesPool,
 			)
-			hf := &lcommon.HardForkInitiationGovAction{
-				Type: uint(lcommon.GovActionTypeHardForkInitiation),
-			}
-			hf.ProtocolVersion.Major = 10
-			p := s.propose(t, 0x87, lcommon.GovActionTypeHardForkInitiation, hf)
-			s.voteAll(t, p, true)
 			c := newRollbackCycle(t, s, entry.ledger, false, 1, 3)
-			results := runBoundaries(t, c, 3)
-			require.True(t, s.enacted(t, 0x87))
+			first := c.run(t, s.epoch, s.pparams)
+			require.Nil(t, s.proposalByMarker(t, plominPayoutMarker).RatifiedEpoch)
+			jobsBeforeFork := s.ls.ratificationSeq.Load()
+			require.Positive(t, jobsBeforeFork)
+			fork := c.run(t, s.epoch, s.pparams)
+			require.True(t, s.enacted(t, plominHardForkMarker))
 			require.Equal(t, uint(10), pparamsMajor(t, s.pparams))
-			requireChanged(t, results)
+			payout := s.proposalByMarker(t, plominPayoutMarker)
+			require.NotNil(t, payout.RatifiedEpoch)
+			require.Equal(t, fork.epoch.EpochId, *payout.RatifiedEpoch)
+			require.Equal(t, jobsBeforeFork, s.ls.ratificationSeq.Load(),
+				"hard fork and replay must ratify in the boundary transaction")
+			last := c.run(t, s.epoch, s.pparams)
+			require.True(t, s.enacted(t, plominPayoutMarker))
+			requireChanged(t, []cycleResult{first, fork, last})
 			account, err := seedDB(t, s.db).GetAccountByCredential(
 				context.Background(), 0, dangling, true, nil,
 			)
@@ -673,13 +703,14 @@ func TestLedgerRollbackDiscardsUndeliveredRatification(t *testing.T) {
 	c.setTip(t, target)
 	before := dumpComparableTables(t, c.raw)
 
-	held, release := holdRatificationApply(t, s)
+	writer := holdRatificationWrite(t, s.ls)
 	_, _ = s.commitRollover(t, epoch, pparams, func(*LedgerState) {})
+	staleJob := writer.wait(t, s.ls, epoch.EpochId+1)
+	writer.failAndWait(s.ls)
 	c.setTip(t, next)
-	requireHeld(t, held, epoch.EpochId+1)
 	rec, err := loadPendingRatification(s.ls.ledgerDB(), nil)
 	require.NoError(t, err)
-	require.NotNil(t, rec, "the boundary must leave its decision pending")
+	require.Equal(t, &staleJob.record, rec, "the boundary must leave its decision pending")
 	require.Nil(t, s.proposalByMarker(t, 0x71).RatifiedEpoch)
 
 	require.NoError(t, s.ls.rollbackWithBlocksAndIntent(
@@ -693,8 +724,7 @@ func TestLedgerRollbackDiscardsUndeliveredRatification(t *testing.T) {
 	s.ls.ratificationMu.Unlock()
 	require.Nil(t, job, "the rollback must drop the removed boundary's job")
 
-	release()
-	s.ls.ratificationWG.Wait()
+	s.ls.applyRatificationJob(t.Context(), staleJob)
 	s.ls.rewardPrecomputeWG.Wait()
 	require.Empty(t, diffMetadataTables(before, dumpComparableTables(t, c.raw)))
 	require.Nil(t, s.proposalByMarker(t, 0x71).RatifiedEpoch,

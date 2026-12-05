@@ -77,10 +77,6 @@ var ErrNoUsableLedgerState = errors.New("no usable ledger state")
 // this limit.
 const MaxLedgerStateSnapshotBytes int64 = 1 << 30
 
-// ledgerStateSnapshotByteLimit is a test seam for exercising the public read
-// paths without allocating a production-sized buffer.
-var ledgerStateSnapshotByteLimit = MaxLedgerStateSnapshotBytes
-
 // ErrLedgerStateSnapshotTooLarge reports an encoded ledger-state file that
 // exceeds MaxLedgerStateSnapshotBytes.
 var ErrLedgerStateSnapshotTooLarge = errors.New(
@@ -244,8 +240,8 @@ func (s *SnapshotFiles) Close() {
 	}
 }
 
-// openLedgerDirIn is findLedgerDir resolved through root, returning the ledger
-// directory open rather than a name for it, plus that name for messages.
+// openLedgerDirIn opens the ledger directory through root and returns its
+// handle and relative path.
 //
 // Each candidate is opened to decide it, not inspected and then opened. Asking
 // whether "ledger" is a directory and later opening "ledger" are two questions,
@@ -279,6 +275,15 @@ func openLedgerDirIn(root *os.Root) (*os.Root, string, error) {
 	)
 }
 
+// stripLedgerSuffix removes known ledger state file suffixes
+// (.lstate, _snapshot) so the numeric slot can be parsed.
+func stripLedgerSuffix(name string) string {
+	for _, suffix := range []string{".lstate", "_snapshot"} {
+		name = strings.TrimSuffix(name, suffix)
+	}
+	return name
+}
+
 // slotCandidate is one entry in a ledger directory that names a slot, together
 // with what kind of thing it is — a UTxO-HD slot directory or a legacy state
 // file. Both layouts go into one ordered list so that selection is by slot
@@ -289,10 +294,9 @@ type slotCandidate struct {
 	dir  bool
 }
 
-// OpenSnapshotAtOrBefore is FindLedgerStateFileAtOrBefore for an untrusted
-// tree: it searches through an open handle on the extracted snapshot directory
-// and returns the selected files already open, together with the UTxO-HD table
-// belonging to the same state.
+// OpenSnapshotAtOrBefore searches the extracted snapshot directory for the
+// newest ledger state at or before maxSlot and opens it together with its
+// UTxO-HD table, when present.
 //
 // Every component is verified on the way down, so a symlinked ledger
 // directory, slot directory, state file, or table is refused rather than
@@ -566,7 +570,7 @@ func openUTxOHDSnapshot(
 // ReadSnapshotFile reads an already-open ledger-state file from its beginning
 // into one bounded buffer. The caller closes f.
 func ReadSnapshotFile(f *os.File) ([]byte, error) {
-	return readSnapshotFile(f, ledgerStateSnapshotByteLimit)
+	return readSnapshotFile(f, MaxLedgerStateSnapshotBytes)
 }
 
 func readSnapshotFile(f *os.File, maxBytes int64) ([]byte, error) {
@@ -617,27 +621,14 @@ func validateSnapshotSize(size, maxBytes int64) error {
 	return nil
 }
 
-// ParseSnapshotFile parses a ledger state snapshot from an already-open file,
-// so the bytes come from the file the caller opened rather than from a name
-// re-resolved here. The caller closes f.
-func ParseSnapshotFile(f *os.File) (*RawLedgerState, error) {
-	data, err := ReadSnapshotFile(f)
-	if err != nil {
-		return nil, err
-	}
-	return ParseSnapshotBytes(data)
-}
-
 // ParseSnapshotBytes parses a ledger state snapshot the caller already holds.
 //
-// A caller checking a signature over the snapshot needs this rather than
-// ParseSnapshotFile: it has to hash something and parse something, and those
-// have to be the same bytes. Hashing a descriptor and then handing the parser
-// the same descriptor is not the same thing — the parser re-reads, and a write
-// through the file in between is visible to the second read. Reading once and
-// giving both the buffer leaves nothing to change.
+// A caller checking a signature over the snapshot must hash and parse the
+// same bytes. Read the file once with ReadSnapshotFile, verify the buffer,
+// and give that same buffer to the parser. A concurrent write to the file
+// after the read cannot change what this parser receives.
 func ParseSnapshotBytes(data []byte) (*RawLedgerState, error) {
-	return parseSnapshotBytes(data, ledgerStateSnapshotByteLimit)
+	return parseSnapshotBytes(data, MaxLedgerStateSnapshotBytes)
 }
 
 func parseSnapshotBytes(data []byte, maxBytes int64) (*RawLedgerState, error) {

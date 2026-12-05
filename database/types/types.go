@@ -129,7 +129,7 @@ func (u *Uint64) Scan(val any) error {
 
 // NullableHash is a byte slice that serializes to SQL NULL when empty,
 // rather than to an empty blob. It is used for nullable foreign-key columns
-// that reference transaction(hash) (e.g. utxo.spent_at_tx_id) and are unset
+// that reference transaction(hash) (e.g. a spend's spender) and are unset
 // until the UTxO is spent/referenced.
 //
 // Without a custom driver.Valuer, an empty/nil []byte can be bound by some
@@ -385,6 +385,22 @@ type IrreversibleTxn interface {
 // and a caller that rolls back that transaction must call it.
 type MetadataBatchAccumulator interface {
 	Reset()
+}
+
+// PreparedTransactionRows is the row content a metadata store derived from
+// one transaction and its block's CBOR offsets, without reading stored state,
+// ahead of the write transaction that applies it.
+// EstimatedSizeBytes approximates the memory it holds.
+type PreparedTransactionRows interface {
+	EstimatedSizeBytes() int64
+}
+
+// PreparedRowsSetter is implemented by batch accumulators that take the rows
+// prepared for the next transaction they apply. The accumulator uses them
+// only for that transaction, and only where its own derivation would produce
+// the same rows; nil clears them.
+type PreparedRowsSetter interface {
+	SetPreparedRows(PreparedTransactionRows)
 }
 
 // BlockMetadata contains metadata for a block stored in blob.

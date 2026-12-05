@@ -93,8 +93,9 @@ func TestRestoreLocalPayloadCopiesStayBesideTarget(t *testing.T) {
 	}
 	unusableSystemTempDir(t)
 
-	_, err := lifecycle.Restore(
+	_, err := lifecycle.RestoreValidated(
 		context.Background(), newTestStorageHost(t), nil, snapshotDir, target,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)

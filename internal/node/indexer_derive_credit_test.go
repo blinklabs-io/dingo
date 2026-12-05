@@ -84,6 +84,7 @@ type stageOnIndex struct {
 func (s *stageOnIndex) IndexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch indexer.PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	if !s.done {
@@ -92,7 +93,7 @@ func (s *stageOnIndex) IndexBlocks(
 			return err
 		}
 	}
-	return s.Backfill.IndexBlocks(ctx, txn, blocks)
+	return s.Backfill.IndexBlocks(ctx, txn, batch, blocks)
 }
 
 // rewardsOf totals the accounts' reward balances: the stored balance with the
@@ -224,7 +225,7 @@ func TestDerivedRewardsDoNotNeedBlockNonces(t *testing.T) {
 	consensus := chainStoreTemplate.openEquivalence(t)
 	idx, raw := newEquivalenceIndexer(t, consensus)
 	store, bf, d := deriveParts(t, idx)
-	bf.DisableNonceComputation()
+	bf.computeNonces = false
 	// One batch holds every block: the stored tip is that of no batch yet,
 	// so only the blocks indexed in the batch can be the tip at a boundary.
 	w := deriveWriterOver(

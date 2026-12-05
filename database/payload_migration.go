@@ -187,7 +187,7 @@ func (s *slotPayloadSource) FindCarriers(
 	if len(wanted) == 0 {
 		return found, nil, nil
 	}
-	iter, err := s.db.CanonicalBlocksFromIndex(ctx, 0, nil, nil)
+	iter, err := s.db.CanonicalBlocksFromIndex(ctx, 0, nil)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -418,7 +418,7 @@ func TestNetworkMismatchDenialSurvivesTransientExpiryUntilDuration(
 		)
 	}
 
-	if pg.addLedgerPeer(address) {
+	if pg.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal("ledger discovery reported adding a still-denied peer")
 	}
 	pg.mu.Lock()
@@ -429,7 +429,7 @@ func TestNetworkMismatchDenialSurvivesTransientExpiryUntilDuration(
 	}
 
 	restarted := NewPeerGovernor(PeerGovernorConfig{Logger: logger})
-	if !restarted.addLedgerPeer(address) {
+	if !restarted.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal("ledger discovery did not add peer after restart")
 	}
 	restarted.mu.Lock()
@@ -575,7 +575,7 @@ func TestNetworkMismatchDenialAllowsRealRediscoveryAfterExpiry(t *testing.T) {
 	}
 
 	// Still within the bounded duration: rediscovery must be blocked.
-	if pg.addLedgerPeer(address) {
+	if pg.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal(
 			"ledger discovery re-added a peer still within its denial window",
 		)
@@ -592,7 +592,7 @@ func TestNetworkMismatchDenialAllowsRealRediscoveryAfterExpiry(t *testing.T) {
 	// Without any restart, a real peer must now be rediscoverable at the
 	// same address: this is the actual point of making the denial bounded
 	// instead of permanent.
-	if !pg.addLedgerPeer(address) {
+	if !pg.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal(
 			"ledger discovery did not re-add the peer after its denial expired",
 		)
@@ -651,7 +651,7 @@ func TestNetworkMagicMismatchDeniesPeerRemovedDuringHandshake(
 			normalizedDenied,
 		)
 	}
-	if pg.addLedgerPeer(dialAddress) {
+	if pg.addLedgerPeerContext(t.Context(), dialAddress, 0, false, "") {
 		t.Fatal("ledger discovery re-added peer removed during its handshake")
 	}
 }

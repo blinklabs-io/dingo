@@ -86,7 +86,7 @@ func TestLocaltxmonitorServerGetMempoolListsTransactions(t *testing.T) {
 
 	o, _ := newTxSubmissionTestOuroboros(t)
 	installTestLedger(o, newTestLedgerState(t))
-	testLedgerState(t, o).SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, testLedgerState(t, o), ochainsync.Tip{
 		Point: ocommon.NewPoint(77, bytes.Repeat([]byte{7}, 32)),
 	})
 

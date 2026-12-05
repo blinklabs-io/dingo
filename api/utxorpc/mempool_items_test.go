@@ -17,6 +17,7 @@ package utxorpc
 import (
 	"context"
 	"encoding/hex"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/mempool"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/submit"
@@ -288,4 +290,100 @@ func TestConnect_WatchMempool_FieldMaskSelectsItemFields(t *testing.T) {
 	require.Empty(t, item.GetNativeBytes())
 	require.Nil(t, item.GetCardano())
 	cancel()
+}
+
+// pendingOutputMempool holds outputs of pool transactions the ledger has not
+// applied.
+type pendingOutputMempool struct {
+	boundsRecordingMempool
+	pending map[spentOutputRef]gledger.TransactionOutput
+}
+
+func (m *pendingOutputMempool) PendingOutput(
+	txId lcommon.Blake2b256,
+	index uint32,
+) (gledger.TransactionOutput, bool) {
+	out, ok := m.pending[spentOutputRef{id: txId, index: index}]
+	return out, ok
+}
+
+// A pool transaction spending an output of another pool transaction matches
+// an input-side predicate on that output.
+func TestConnect_WatchMempool_ResolvesInputFromPendingParent(t *testing.T) {
+	t.Parallel()
+
+	txHash, txCbor, _ := firstTxInFixtureBlocks(t, 40)
+	txType := mustTxType(t, txCbor)
+	decoded, err := gledger.NewTransactionFromCbor(txType, txCbor)
+	require.NoError(t, err)
+	require.NotEmpty(t, decoded.Consumed())
+	in := decoded.Consumed()[0]
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	mp := &pendingOutputMempool{
+		pending: map[spentOutputRef]gledger.TransactionOutput{
+			{id: in.Id(), index: in.Index()}: &txPatternTestOutput{addr: addrA},
+		},
+	}
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Stop)
+	u := NewUtxorpc(UtxorpcConfig{
+		Logger:      discardLogger(),
+		EventBus:    bus,
+		LedgerState: &spentInputLedgerStub{},
+		Mempool:     mp,
+	})
+	srv := httptest.NewUnstartedServer(testUtxorpcHTTPHandler(u))
+	srv.Config.Protocols = unencryptedHTTP2Protocols()
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	cli := submitconnect.NewSubmitServiceClient(
+		newConnectH2CClient(),
+		srv.URL,
+		connect.WithGRPC(),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stopPublish := make(chan struct{})
+	defer close(stopPublish)
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPublish:
+				return
+			case <-ticker.C:
+				bus.Publish(
+					mempool.AddTransactionEventType,
+					event.NewEvent(
+						mempool.AddTransactionEventType,
+						mempool.AddTransactionEvent{
+							Hash: hex.EncodeToString(txHash),
+							Type: txType,
+							Body: append([]byte(nil), txCbor...),
+						},
+					),
+				)
+			}
+		}
+	}()
+
+	stream, err := cli.WatchMempool(
+		ctx,
+		connect.NewRequest(&submit.WatchMempoolRequest{
+			Predicate: matchSubmit(&cardano.TxPattern{
+				Consumes: &cardano.TxOutputPattern{
+					Address: &cardano.AddressPattern{
+						ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+					},
+				},
+			}),
+		}),
+	)
+	require.NoError(t, err)
+	if !stream.Receive() {
+		t.Fatalf("WatchMempool sent no matching transaction: %v", stream.Err())
+	}
+	require.Equal(t, txHash, stream.Msg().GetTx().GetRef())
 }

@@ -59,17 +59,6 @@ func DRepVotingPowerRebuildSQL(dialect string) []string {
 	return []string{"DELETE FROM drep_voting_power", d.backfill()}
 }
 
-// DRepVotingPowerSumSQL returns the query that sums every row of
-// drep_voting_power from account and reward_live_stake: drep_type, drep,
-// power, missing.
-func DRepVotingPowerSumSQL(dialect string) string {
-	d := drepPowerDialects[dialect]
-	if d == nil {
-		return ""
-	}
-	return d.sum()
-}
-
 // drepPowerDialect renders the rebuild SQL for one backend.
 //
 // An account contributes to the (drep_type, drep) row it delegates to while it
@@ -88,11 +77,9 @@ var drepPowerDialects = map[string]*drepPowerDialect{
 	"mysql":    {name: "mysql", castType: "SIGNED", emptyKey: "''"},
 }
 
-func (d *drepPowerDialect) eligible(a string) string {
-	return fmt.Sprintf(
-		"%[1]s.active = TRUE AND ((%[1]s.drep_type IN (0, 1) AND %[1]s.drep IS NOT NULL) OR %[1]s.drep_type IN (2, 3))",
-		a,
-	)
+// eligible is the predicate an account a contributes to a DRep under.
+func (d *drepPowerDialect) eligible() string {
+	return "a.active = TRUE AND ((a.drep_type IN (0, 1) AND a.drep IS NOT NULL) OR a.drep_type IN (2, 3))"
 }
 
 func (d *drepPowerDialect) key() string {
@@ -118,6 +105,6 @@ LEFT JOIN reward_live_stake r
 WHERE %s
 GROUP BY a.drep_type, %s`,
 		d.key(), d.castType, d.castType, DRepVotingPowerStakeVersion,
-		d.eligible("a"), d.key(),
+		d.eligible(), d.key(),
 	)
 }

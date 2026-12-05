@@ -34,7 +34,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/rewards"
 )
 
-// rewardPrecomputeChunkPools is the default number of pools processed, with
+// rewardPrecomputeChunkPools is the maximum number of pools processed, with
 // their delegators, per chunk transaction. A mainnet pool set (roughly 2,700
 // pools) splits into on the order of dozens of chunks at this size; each
 // chunk's own delegator count then bounds that chunk's cost, rather than the
@@ -70,13 +70,8 @@ func RewardPrecomputeChunkEnd(
 	return end
 }
 
-// RewardPrecomputeChunkSize returns the configured chunk size, or the
-// default. Tests set rewardPrecomputeChunkPoolsOverride to force many small
-// chunks over a small fixture pool set.
+// RewardPrecomputeChunkSize returns the maximum number of pools in a chunk.
 func (e *Engine) RewardPrecomputeChunkSize() int {
-	if override := e.host.PrecomputeChunkPools(); override > 0 {
-		return override
-	}
 	return rewardPrecomputeChunkPools
 }
 
@@ -210,9 +205,8 @@ type StakeRewardPrecomputeRound struct {
 	BoundarySlot uint64
 	Generation   uint64
 
-	// fence is rewardPrecomputeFence at resolve time; a boundary bumps it
-	// before applying rewards, which stops background chunks from writing
-	// outputs the boundary is completing in its own transaction.
+	// Fence is the boundary version sampled before the attempt's first read.
+	// Boundary entry and exit invalidate background chunks from older views.
 	Fence            uint64
 	InputFingerprint string
 
@@ -253,21 +247,26 @@ func (e *Engine) ResolveStakeRewardPrecomputeRound(
 ) (*StakeRewardPrecomputeRound, bool, error) {
 	var round *StakeRewardPrecomputeRound
 	var ok bool
+	version := e.host.RewardInputGuards().version()
 	readTxn := e.ledgerDB().Begin(context.Background(), false)
 	err := e.ledgerDB().Run(readTxn, func(txn ledgerdb.Txn) error {
 		var err error
-		round, ok, err = e.ResolveStakeRewardPrecomputeRoundInTxn(
+		round, ok, err = e.resolveStakeRewardPrecomputeRound(
 			context.Background(),
 			txn,
 			newEpoch,
 			capturedSlot,
 			boundarySlot,
 			true,
+			version,
 		)
 		return err
 	})
 	if err != nil || !ok {
 		return nil, false, err
+	}
+	if round == nil {
+		return nil, false, errors.New("missing stake reward precompute round")
 	}
 	return round, true, nil
 }
@@ -283,6 +282,21 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 	boundarySlot uint64,
 	deferRetry bool,
 ) (*StakeRewardPrecomputeRound, bool, error) {
+	return e.resolveStakeRewardPrecomputeRound(
+		ctx, txn, newEpoch, capturedSlot, boundarySlot, deferRetry,
+		e.host.RewardInputGuards().version(),
+	)
+}
+
+func (e *Engine) resolveStakeRewardPrecomputeRound(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	newEpoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	deferRetry bool,
+	version RewardInputVersion,
+) (*StakeRewardPrecomputeRound, bool, error) {
 	epochs, ok := StakeRewardEpochsForApplication(newEpoch)
 	if !ok || epochs.Bootstrap {
 		return nil, false, nil
@@ -291,9 +305,6 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 	if err != nil || credited {
 		return nil, false, err
 	}
-	guards := e.host.RewardInputGuards()
-	generation := guards.generation()
-	fence := guards.fence()
 	if err := e.EnsureRewardStakeInputsReady(txn, epochs.Snapshot); err != nil {
 		if errors.Is(err, ErrRewardStakeInputsNotReady) {
 			return nil, false, nil
@@ -422,7 +433,7 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 			e.host.DeferStakeRewardPrecompute(
 				newEpoch,
 				prefilterSlot,
-				generation,
+				version.Generation,
 			)
 		}
 		return nil, false, nil
@@ -490,8 +501,8 @@ func (e *Engine) ResolveStakeRewardPrecomputeRoundInTxn(
 		Epochs:         epochs,
 		CapturedSlot:   capturedSlot,
 		BoundarySlot:   boundarySlot,
-		Generation:     generation,
-		Fence:          fence,
+		Generation:     version.Generation,
+		Fence:          version.Fence,
 		Pots:           pots,
 		RewardSnapshot: rewardSnapshot,
 		PoolInputs:     poolInputs,
@@ -630,7 +641,6 @@ func (e *Engine) StakeRewardPrecomputeChunksInTxn(ctx context.Context,
 		if err := saveRewardPrecomputeCursor(ldb, txn, cursor); err != nil {
 			return false, err
 		}
-		e.host.RewardPrecomputeChunkDone(startIndex, len(round.PoolInputs))
 	}
 	return false, nil
 }
@@ -857,7 +867,6 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 			*total -= amount
 		}
 	}
-	e.host.RewardPrecomputeBeforeSave()
 	if err := ldb.SaveRewardPoolOutputs(poolOutputs, txn); err != nil {
 		return 0, fmt.Errorf("save reward pool output chunk: %w", err)
 	}

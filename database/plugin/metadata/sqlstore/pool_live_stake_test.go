@@ -302,45 +302,6 @@ func TestPoolLiveStakeMatchesAccountScan(t *testing.T) {
 	check("rebuild")
 }
 
-// TestPoolLiveStakeRangeRebuildMovesShares rebuilds reward_live_stake in key
-// ranges of one credential, from running totals, over rows whose pools no
-// longer match their accounts, and requires each committed range to leave
-// the per-pool rows equal to the rows.
-func TestPoolLiveStakeRangeRebuildMovesShares(t *testing.T) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	store.rewardLiveStakeBatchSize = 1
-	w := newStakeWorkload(t, store, 6, 2)
-	w.register(6)
-	requirePoolLiveStakeMatchesRows(t, store)
-	_, err := store.writeDB.Exec(
-		`UPDATE account SET pool = ? WHERE pool = ?`, w.pools[1], w.pools[0],
-	)
-	require.NoError(t, err)
-	batches := 0
-	require.NoError(t, store.rebuildRewardLiveStakeInBatches(
-		w.slot,
-		func(fn func(types.Txn) error) error {
-			txn := store.Transaction(context.Background())
-			if err := fn(txn); err != nil {
-				_ = txn.Rollback()
-				return err
-			}
-			return txn.Commit()
-		},
-		func(int64) error {
-			batches++
-			requirePoolLiveStakeMatchesRows(t, store)
-			return nil
-		},
-	))
-	require.Greater(t, batches, 1)
-	_, delegators, err := store.GetPoolLiveStakes(w.pools, nil)
-	require.NoError(t, err)
-	require.EqualValues(t, 6, delegators[string(w.pools[1])])
-	require.Zero(t, delegators[string(w.pools[0])])
-}
-
 // TestActivePoolTotalsReadNoAccounts proves the network totals read the
 // per-pool rows: neither query plan touches account or reward_live_stake.
 func TestActivePoolTotalsReadNoAccounts(t *testing.T) {
@@ -363,9 +324,9 @@ func TestActivePoolTotalsReadNoAccounts(t *testing.T) {
 	}
 }
 
-// TestPoolLiveStakeFollowsImportedAccountWriters proves the account writers
-// that restore an import baseline or deactivate stale accounts move their
-// credentials' shares between pools in the same transaction.
+// TestPoolLiveStakeFollowsImportedAccountWriters proves the account writer
+// that deactivates stale accounts moves their credentials' shares between
+// pools in the same transaction.
 func TestPoolLiveStakeFollowsImportedAccountWriters(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
@@ -377,35 +338,10 @@ func TestPoolLiveStakeFollowsImportedAccountWriters(t *testing.T) {
 	w.register(8)
 	requirePoolLiveStakeMatchesScan(t, store, "register")
 
-	moved, dropped := w.creds[0], w.creds[1]
-	target := w.pools[0]
-	if string(target) == string(moved.pool) {
-		target = w.pools[1]
-	}
-	baseline := w.slot + 1
-	for _, row := range []struct {
-		cred   *stakeWorkloadCred
-		pool   []byte
-		active bool
-	}{{moved, target, true}, {dropped, nil, false}} {
-		_, err := store.writeDB.Exec(`
-INSERT INTO account_import_baseline (
-    credential_tag, staking_key, pool, drep, drep_type, active, added_slot,
-    deposit_amount
-) VALUES (0, ?, ?, NULL, 0, ?, ?, NULL)`,
-			row.cred.stake.Bytes(), row.pool, row.active, baseline,
-		)
-		require.NoError(t, err)
-	}
-	restored, err := store.RestoreImportedAccountStates(baseline, nil)
-	require.NoError(t, err)
-	require.Equal(t, 2, restored)
-	requirePoolLiveStakeMatchesScan(t, store, "restore")
-
 	require.NoError(t, store.DeactivateAccounts(nil, []models.StakeCredentialRef{
 		models.NewStakeCredentialRef(0, w.creds[2].stake.Bytes()),
 		models.NewStakeCredentialRef(0, w.creds[3].stake.Bytes()),
-	}, baseline+1))
+	}, w.slot+2))
 	requirePoolLiveStakeMatchesScan(t, store, "deactivate")
 }
 

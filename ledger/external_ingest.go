@@ -22,7 +22,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -99,9 +98,6 @@ func (ls *LedgerState) acquireChainIngestGate(ctx context.Context) error {
 	case gate <- struct{}{}:
 		return nil
 	default:
-	}
-	if ls.chainIngestGateWait != nil {
-		ls.chainIngestGateWait()
 	}
 	select {
 	case gate <- struct{}{}:
@@ -234,9 +230,6 @@ func (ls *LedgerState) ApplyTrustedBatch(
 			mithrilSlot,
 		)
 	}
-	if ls.afterTrustedBatchGuard != nil {
-		ls.afterTrustedBatchGuard()
-	}
 	defer func() {
 		if !pointMatches(ls.ledgerTipPoint(), before) {
 			e.gen.Add(1)
@@ -275,9 +268,6 @@ func (ls *LedgerState) applyTrustedSplitting(
 		}
 	}
 	rest := blocks[done:]
-	if ls.trustedBatchSplit != nil {
-		ls.trustedBatchSplit(len(rest))
-	}
 	if len(rest) == 1 {
 		return ls.applyTrustedSplitting(ctx, tip, rest)
 	}
@@ -346,12 +336,6 @@ func (ls *LedgerState) applyTrustedSource(
 	return ls.processBlocksFromSource(ctx, source, blockSourceOptions{
 		trusted:   true,
 		chunkSize: len(blocks),
-		beforeCommit: func(_ ledgerdb.Txn, applied []ledger.Block) error {
-			if ls.trustedBatchBeforeCommit != nil {
-				return ls.trustedBatchBeforeCommit(applied)
-			}
-			return nil
-		},
 	})
 }
 

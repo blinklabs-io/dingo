@@ -78,8 +78,8 @@ func TestAwaitingFirstHeaderFalseAfterRollbackOutsideDeliveredHistory(
 ) {
 	t.Parallel()
 
-	pt := NewPeerChainTip(
-		newTestConnectionId(1),
+	pt := &PeerChainTip{ConnectionId: newTestConnectionId(1)}
+	pt.UpdateTip(
 		ochainsync.Tip{
 			Point:       ocommon.Point{Slot: 100, Hash: []byte("observed")},
 			BlockNumber: 10,

@@ -912,7 +912,9 @@ func TestTryRecoverFromTxValidationErrorRejectsReplayBelowMithrilBoundary(
 	ls.shadowBlockReceivedHashes = map[string]struct{}{"stale": {}}
 	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 	ls.chainsyncBlockfetchTimeoutTimer = timer
-	ls.pendingBlockfetchEvents = []BlockfetchEvent{{Point: boundaryTip.Point}}
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(
+		BlockfetchEvent{Point: boundaryTip.Point},
+	)
 	ls.firstBlockReceived = true
 
 	producerTxHash := testHashBytes("mithril-recovery-producer-tx")
@@ -1354,16 +1356,8 @@ func TestAtTipRollbackPreflightExcludesCompetingBlockAdd(t *testing.T) {
 	assert.Equal(t, tip.Point, ls.chain.Tip().Point)
 	next := testRawBlock("at-tip-competing-add", raw[2].Slot+1,
 		raw[2].BlockNumber+1, raw[2].Hash)
-	addReached := make(chan struct{})
-	releaseAdd := make(chan struct{})
+	addStarted := make(chan struct{})
 	addDone := make(chan error, 1)
-	ls.chain.SetBeforeRawBlockMutationBarrierForTesting(func() {
-		close(addReached)
-		<-releaseAdd
-	})
-	t.Cleanup(func() {
-		ls.chain.SetBeforeRawBlockMutationBarrierForTesting(nil)
-	})
 	_, err = ls.chain.RollbackDeferredWithPreflight(
 		context.Background(), target, func() error {
 			if err := ls.validateAndEmitRollbackUndo(
@@ -1372,20 +1366,21 @@ func TestAtTipRollbackPreflightExcludesCompetingBlockAdd(t *testing.T) {
 				return err
 			}
 			go func() {
+				close(addStarted)
 				addDone <- ls.chain.AddRawBlocks(context.Background(),
 					[]chain.RawBlock{next})
 			}()
-			<-addReached
-			held := ls.chain.RawBlockMutationBarrierExcludesAddsForTesting()
-			close(releaseAdd)
-			if !held {
-				return errors.New("Undo and rollback do not share the mutation barrier")
-			}
+			testutil.RequireReceive(t, addStarted, testutil.AsyncWait,
+				"competing raw block add did not start")
+			testutil.RequireNoReceive(t, addDone, 100*time.Millisecond,
+				"raw block add completed while the rollback preflight was active")
 			return nil
 		},
 	)
 	require.NoError(t, err)
-	require.Error(t, <-addDone, "add based on discarded tip must be rejected")
+	require.Error(t, testutil.RequireReceive(t, addDone, testutil.AsyncWait,
+		"competing raw block add did not finish"),
+		"add based on discarded tip must be rejected")
 	assert.Equal(t, target, ls.chain.Tip().Point)
 	undoEvent := testutil.RequireReceive(t, txCh, 2*time.Second,
 		"expected Undo before primary chain truncation")

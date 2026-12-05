@@ -211,14 +211,6 @@ type blockfetchRangeRequester interface {
 	) (uint64, error)
 }
 
-// blockfetchConnClientFunc resolves the live request-range client for a
-// connection. The production value (blockfetchConnClientLive) looks it up
-// through connManager; tests override the Ouroboros field this is stored in
-// to exercise BlockfetchClientRequestRange without a live connection.
-type blockfetchConnClientFunc func(
-	ouroboros.ConnectionId,
-) (blockfetchRangeRequester, error)
-
 func (o *Ouroboros) blockfetchServerConnOpts() []blockfetch.BlockFetchOptionFunc {
 	return []blockfetch.BlockFetchOptionFunc{
 		blockfetch.WithRequestRangeFunc(
@@ -1237,10 +1229,7 @@ func (o *Ouroboros) blockfetchResetNoBlocks(connId ouroboros.ConnectionId) {
 	o.blockFetchMutex.Unlock()
 }
 
-// blockfetchConnClientLive resolves the live blockfetch client for a
-// connection through connManager. This is the production value of the
-// Ouroboros.blockfetchConnClient seam; see blockfetchConnClientFunc.
-func (o *Ouroboros) blockfetchConnClientLive(
+func (o *Ouroboros) blockfetchConnClient(
 	connId ouroboros.ConnectionId,
 ) (blockfetchRangeRequester, error) {
 	if o.connManager == nil {
@@ -1276,10 +1265,23 @@ func (o *Ouroboros) BlockfetchClientRequestRange(
 ) (uint64, error) {
 	client, err := o.blockfetchConnClient(connId)
 	if err != nil {
-		// blockfetchConnClient names the missing manager or connection.
 		return 0, err
 	}
+	return o.dispatchBlockfetchRange(client, connId, start, end)
+}
+
+func (o *Ouroboros) dispatchBlockfetchRange(
+	client blockfetchRangeRequester,
+	connId ouroboros.ConnectionId,
+	start, end ocommon.Point,
+) (uint64, error) {
 	dispatchStart := time.Now()
+	// Zero makes the client charge one default block when the ledger has
+	// no estimate for the range.
+	var expectedBytes uint64
+	if !isNilInterface(o.ledgerState) {
+		expectedBytes = o.ledgerState.BlockfetchRangeExpectedBytes(start, end)
+	}
 	// context.Background() is deliberate: sendRequestRange's internal waits
 	// (admission against the in-flight byte budget, and the queue-append send
 	// token) already select on the connection's own protocol shutdown channel
@@ -1288,11 +1290,9 @@ func (o *Ouroboros) BlockfetchClientRequestRange(
 	requestId, err := client.RequestRange(
 		context.Background(),
 		blockfetch.RangeRequest{
-			Start: start,
-			End:   end,
-			// Zero (no estimate) makes the client charge one default block
-			// for the range; see LedgerState.BlockfetchRangeExpectedBytes.
-			ExpectedBytes: o.blockfetchRangeBytes(start, end),
+			Start:         start,
+			End:           end,
+			ExpectedBytes: expectedBytes,
 		},
 	)
 	if err != nil {

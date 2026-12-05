@@ -101,29 +101,27 @@ func seedPlannerStatsProbeUtxos(t *testing.T, store *Store) {
 SELECT tx_id, MIN(added_slot) FROM utxo GROUP BY tx_id`,
 	)
 	require.NoError(t, err)
-	_, err = store.writeDB.Exec("UPDATE utxo SET deleted_slot = 0")
+	_, err = store.writeDB.Exec("DELETE FROM utxo_spend")
 	require.NoError(t, err)
 }
 
-// statsSensitiveSpendSQL is the row-value form of the batched spend UPDATE,
-// keyed on the producer index. Its plan depends on planner statistics:
-// without them SQLite drives it from a deleted_slot-leading index, with them
-// from idx_utxo_tx_id_output_idx. It is kept here as a fixed probe so these
-// tests keep observing the statistics refresh whatever shape the production
-// query takes.
-const statsSensitiveSpendSQL = `UPDATE utxo
-SET deleted_slot = ?, spent_at_tx_id = ?
-WHERE deleted_slot = 0 AND spent_at_tx_id IS NULL
-  AND (tx_id, output_idx) IN ((?,?),(?,?))
-RETURNING id`
+// statsSensitiveSQL is a lookup of two outputs by producer and index, written
+// as a row-value IN beside a predicate on a credential. Its plan depends on
+// planner statistics: without them SQLite drives it from the credential
+// index, with them from idx_utxo_tx_id_output_idx. It is kept here as a fixed
+// probe so these tests keep observing the statistics refresh whatever shape
+// the production queries take.
+const statsSensitiveSQL = `SELECT id FROM utxo
+WHERE credential_tag = ? AND staking_key IS NOT NULL
+  AND (tx_id, output_idx) IN ((?,?),(?,?))`
 
-// consumeBatchPlan returns the plan statsSensitiveSpendSQL gets on conn.
-func consumeBatchPlan(tb testing.TB, conn *sql.Conn) string {
+// statsSensitivePlan returns the plan statsSensitiveSQL gets on conn.
+func statsSensitivePlan(tb testing.TB, conn *sql.Conn) string {
 	tb.Helper()
 	rows, err := conn.QueryContext(
 		context.Background(),
-		"EXPLAIN QUERY PLAN "+statsSensitiveSpendSQL,
-		int64(1), int64(1), int64(1), 0, int64(2), 1,
+		"EXPLAIN QUERY PLAN "+statsSensitiveSQL,
+		int64(0), int64(1), 0, int64(2), 1,
 	)
 	require.NoError(tb, err)
 	defer func() { require.NoError(tb, rows.Close()) }()
@@ -153,7 +151,7 @@ func poolPlans(tb testing.TB, db *sql.DB, n int) []string {
 		conn, err := db.Conn(context.Background())
 		require.NoError(tb, err)
 		conns = append(conns, conn)
-		plans = append(plans, consumeBatchPlan(tb, conn))
+		plans = append(plans, statsSensitivePlan(tb, conn))
 	}
 	return plans
 }
@@ -197,7 +195,7 @@ func TestOptimizePlannerStatsRefreshesPooledReadConnections(t *testing.T) {
 		require.Contains(
 			t,
 			plan,
-			"idx_utxo_deleted",
+			"idx_utxo_staking_amount",
 			"fixture must show the trap",
 		)
 	}
@@ -220,7 +218,7 @@ func TestOptimizePlannerStatsRefreshesPooledReadConnections(t *testing.T) {
 		require.NotContains(
 			t,
 			plan,
-			"idx_utxo_deleted",
+			"idx_utxo_staking_amount",
 			"read connection %d",
 			i,
 		)
@@ -251,8 +249,8 @@ func TestOptimizePlannerStatsRefreshesAfterUpdateOnlyRun(t *testing.T) {
 	_, err = tx.Exec(
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c " +
 			"WHERE i < 3000) INSERT INTO utxo (tx_id, output_idx, " +
-			"staking_key, credential_tag, added_slot, deleted_slot, amount) " +
-			"SELECT 1000000 + i, i % 4, randomblob(28), 0, i, 0, '1' FROM c",
+			"staking_key, credential_tag, added_slot, amount) " +
+			"SELECT 1000000 + i, i % 4, randomblob(28), 0, i, '1' FROM c",
 	)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -285,7 +283,7 @@ func TestOptimizePlannerStatsReloadsSharedCacheStatistics(t *testing.T) {
 	// Hold two connections so the pool has idle ones carrying old state.
 	stale := poolPlans(t, store.writeDB, 2)
 	for _, plan := range stale {
-		require.Contains(t, plan, "idx_utxo_deleted")
+		require.Contains(t, plan, "idx_utxo_staking_amount")
 	}
 
 	result, err := store.OptimizePlannerStatsContext(
@@ -317,7 +315,7 @@ func TestOptimizePlannerStatsRepreparesHotStatements(t *testing.T) {
 	t.Parallel()
 	store := newFilePlannerStatsStore(t, nil)
 	seedStakeRefLookupUtxos(t, store, 300, 16)
-	query := consumeUtxosBatchQuery(2, false)
+	query := sqliteUtxoSQL.spendInsert(2)
 	before, ok := store.lookupCachedStmt(query)
 	require.True(t, ok, "hot statement must be cached at start")
 
@@ -372,8 +370,8 @@ func TestPreparedStatementReplansAfterOptimizeOnSameConnection(t *testing.T) {
 	ctx := context.Background()
 	stmt, err := store.writeDB.PrepareContext(
 		ctx,
-		"SELECT COUNT(*) FROM utxo WHERE deleted_slot = 0 AND "+
-			"spent_at_tx_id IS NULL AND "+
+		"SELECT COUNT(*) FROM utxo WHERE credential_tag = 0 AND "+
+			"staking_key IS NOT NULL AND "+
 			"(tx_id, output_idx) IN ((?, ?), (?, ?)) AND "+
 			name+" = 1",
 	)
@@ -432,6 +430,10 @@ func TestOptimizePlannerStatsMetrics(t *testing.T) {
 		"result=unchanged,trigger=epoch,":   0,
 		"result=skipped,trigger=epoch,":     1,
 		"result=error,trigger=epoch,":       0,
+		"result=changed,trigger=catchup,":   0,
+		"result=unchanged,trigger=catchup,": 0,
+		"result=skipped,trigger=catchup,":   0,
+		"result=error,trigger=catchup,":     0,
 	}, got)
 }
 
@@ -572,7 +574,7 @@ func TestPlannerStatsRunSeriesExistBeforeAnyRun(t *testing.T) {
 			series = len(family.GetMetric())
 		}
 	}
-	require.Equal(t, 8, series, "2 triggers x 4 results")
+	require.Equal(t, 12, series, "3 triggers x 4 results")
 }
 
 // BenchmarkPlannerStatsResume compares the full ANALYZE a resumed backfill
@@ -588,9 +590,9 @@ func BenchmarkPlannerStatsResume(b *testing.B) {
 		seedStakeRefLookupUtxos(b, store, rows, 4096)
 		require.NoError(b, store.UpdatePlannerStats())
 		_, err := store.writeDB.Exec(`INSERT INTO utxo (tx_id, output_idx,
-  staking_key, credential_tag, added_slot, deleted_slot, amount)
+  staking_key, credential_tag, added_slot, amount)
 SELECT tx_id, output_idx + 4, staking_key, credential_tag,
-  added_slot + ?, deleted_slot, amount FROM utxo`, rows)
+  added_slot + ?, amount FROM utxo`, rows)
 		require.NoError(b, err)
 		return store
 	}
@@ -629,7 +631,8 @@ SELECT tx_id, output_idx + 4, staking_key, credential_tag,
 
 // A resumed backfill runs the incremental optimizer over statistics collected
 // before the interrupted run, after that run grew the tables. The batched
-// spend lookup must plan as it would after a full ANALYZE of the same data.
+// spend lookup, and the statistics-sensitive probe, must plan as they would
+// after a full ANALYZE of the same data.
 func TestResumedPlannerStatsKeepFullAnalyzeSpendPlan(t *testing.T) {
 	skipPlanTestUnderRace(t)
 	t.Parallel()
@@ -639,9 +642,9 @@ func TestResumedPlannerStatsKeepFullAnalyzeSpendPlan(t *testing.T) {
 	// Grow utxo 32x so the resumed statistics describe a much smaller table.
 	for shift := range 5 {
 		_, err := store.writeDB.Exec(`INSERT INTO utxo (tx_id, output_idx,
-  staking_key, credential_tag, added_slot, deleted_slot, amount)
+  staking_key, credential_tag, added_slot, amount)
 SELECT tx_id, output_idx + ?, staking_key, credential_tag,
-  added_slot + ?, deleted_slot, amount FROM utxo`,
+  added_slot + ?, amount FROM utxo`,
 			4<<shift, 3000<<shift)
 		require.NoError(t, err)
 	}
@@ -653,11 +656,36 @@ SELECT tx_id, output_idx + ?, staking_key, credential_tag,
 	require.True(t, result.Supported)
 	require.True(t, result.Changed, "the optimizer must re-analyze utxo")
 	resumed := poolPlans(t, store.writeDB, 1)[0]
+	resumedSpend := spendLookupPlan(t, store)
 
 	require.NoError(t, store.UpdatePlannerStats())
 	full := poolPlans(t, store.writeDB, 1)[0]
 	require.Contains(t, full, "idx_utxo_tx_id_output_idx")
 	require.Equal(t, full, resumed)
+	fullSpend := spendLookupPlan(t, store)
+	require.Contains(t, fullSpend, "idx_utxo_tx_id_output_idx")
+	require.Equal(t, fullSpend, resumedSpend)
+}
+
+// spendLookupPlan returns the plan of the production spend lookup for two
+// stored producers.
+func spendLookupPlan(t *testing.T, store *Store) string {
+	t.Helper()
+	var hashes [][]byte
+	rows, err := store.writeDB.Query(
+		`SELECT hash FROM "transaction" ORDER BY id LIMIT 2`,
+	)
+	require.NoError(t, err)
+	for rows.Next() {
+		var hash []byte
+		require.NoError(t, rows.Scan(&hash))
+		hashes = append(hashes, hash)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.Len(t, hashes, 2)
+	query, args := store.utxoSQL().spendLookup(hashes)
+	return queryPlan(t, store.writeDB, query, args...)
 }
 
 // countingOptimizeDialect returns the SQLite dialect with its planner
@@ -829,4 +857,279 @@ func TestOptimizePlannerStatsEpochPassCountsGrowthFromAShrunkTable(
 	require.False(t, optimize(PlannerStatsTriggerEpoch).Skipped,
 		"growth of a quarter from the lowered size must run the epoch pass")
 	require.Equal(t, int64(2), passes.Load())
+}
+
+// A catch-up pass is gated on growth like an epoch pass: the IndexerDB writer
+// requests one every minute while it catches up, and most of those must cost
+// only the rowid reads. It never runs ANALYZE.
+func TestOptimizePlannerStatsCatchUpPassWaitsForGrowth(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	var passes atomic.Int64
+	store.dialect = countingOptimizeDialect(&passes)
+	ctx := t.Context()
+	optimize := func(trigger string) types.PlannerStatsResult {
+		result, err := store.OptimizePlannerStatsContext(ctx, trigger)
+		require.NoError(t, err)
+		return result
+	}
+	insertGrowthRows(t, store.writeDB, "planner_growth_big", 8000)
+	require.False(t, optimize(PlannerStatsTriggerStartup).Skipped)
+	require.Equal(t, int64(1), passes.Load())
+
+	require.True(t, optimize(PlannerStatsTriggerCatchUp).Skipped,
+		"no growth since the startup pass must skip the catch-up pass")
+
+	insertGrowthRows(t, store.writeDB, "planner_growth_big", 2000)
+	grown := optimize(PlannerStatsTriggerCatchUp)
+	require.False(t, grown.Skipped,
+		"a table grown by a quarter must run the catch-up pass")
+	require.True(t, grown.Changed)
+	require.True(t, optimize(PlannerStatsTriggerCatchUp).Skipped,
+		"the threshold is measured from the latest catch-up pass")
+	require.Equal(t, int64(1), passes.Load(), "a catch-up pass ran ANALYZE")
+
+	require.False(t, optimize(PlannerStatsTriggerEpoch).Skipped,
+		"a catch-up pass must not hold back the next epoch pass")
+	require.Equal(t, int64(2), passes.Load())
+}
+
+// identityLookupPlan returns the plan of the transaction identity lookup the
+// IndexerDB writer runs for every batch.
+func identityLookupPlan(tb testing.TB, db *sql.DB) string {
+	tb.Helper()
+	size := sqliteInListSizes[len(sqliteInListSizes)-1]
+	args := make([]any, size)
+	for i := range args {
+		args[i] = []byte{byte(i)}
+	}
+	rows, err := db.Query(
+		"EXPLAIN QUERY PLAN "+transactionIdentityTable.lookupQuery(size),
+		args...,
+	)
+	require.NoError(tb, err)
+	defer func() { require.NoError(tb, rows.Close()) }()
+	var lines []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(tb, rows.Scan(&id, &parent, &notUsed, &detail))
+		lines = append(lines, detail)
+	}
+	require.NoError(tb, rows.Err())
+	return strings.Join(lines, "\n")
+}
+
+func insertTransactions(tb testing.TB, db *sql.DB, n int) {
+	tb.Helper()
+	_, err := db.Exec(
+		`WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < ?)
+INSERT INTO "transaction" (hash) SELECT randomblob(32) FROM s`,
+		n,
+	)
+	require.NoError(tb, err)
+}
+
+// Statistics taken while the transaction table held a few rows make SQLite
+// scan it for a hash lookup once it holds many. A catch-up pass must bring the
+// lookup back to the hash index on the writer's and the readers' connections
+// without a full ANALYZE.
+func TestOptimizePlannerStatsCatchUpRescalesStaleRowCounts(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertTransactions(t, store.writeDB, 3)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertTransactions(t, store.writeDB, 50_000)
+	require.Contains(
+		t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"fixture must show the stale-statistics scan",
+	)
+
+	var passes atomic.Int64
+	analyze := store.dialect
+	store.dialect = countingOptimizeDialect(&passes)
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	store.dialect = analyze
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.Zero(t, passes.Load(), "a catch-up pass must not run ANALYZE")
+
+	for name, db := range map[string]*sql.DB{
+		"write": store.writeDB, "read": store.readDB,
+	} {
+		plan := identityLookupPlan(t, db)
+		require.Contains(t, plan, "idx_transaction_hash", "%s: %s", name, plan)
+		require.NotContains(t, plan, "SCAN", "%s: %s", name, plan)
+	}
+}
+
+// A catch-up pass commits the rescaled counts before it reloads them. When the
+// reload fails the counts already match the tables, so the next pass must
+// still load them rather than find nothing to change.
+func TestOptimizePlannerStatsCatchUpRetriesAFailedReload(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertTransactions(t, store.writeDB, 3)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertTransactions(t, store.writeDB, 50_000)
+	require.Contains(t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"fixture must show the stale-statistics scan")
+
+	// The state a pass leaves when its reload fails after the commit.
+	sizes, err := store.sqliteTableSizes(ctx)
+	require.NoError(t, err)
+	conn, err := store.writeDB.Conn(ctx)
+	require.NoError(t, err)
+	changed, _, err := sqliteRescaleStat1(ctx, conn, sizes)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, conn.Close())
+	store.plannerStatsMu.Lock()
+	store.plannerStatsReloadDue = true
+	store.plannerStatsMu.Unlock()
+	require.Contains(t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"the writer's connection must not have loaded the committed counts")
+
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.False(t, result.Skipped)
+	require.True(t, result.Changed)
+	plan := identityLookupPlan(t, store.writeDB)
+	require.Contains(t, plan, "idx_transaction_hash", plan)
+	require.NotContains(t, plan, "SCAN", plan)
+}
+
+// The rescale commits before the pass analyzes the entries recorded empty.
+// When that analyze fails, the committed counts still need loading: the next
+// pass finds them matching the tables and must reload them anyway.
+func TestOptimizePlannerStatsCatchUpReloadsAfterAFailedAnalyze(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertTransactions(t, store.writeDB, 3)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertTransactions(t, store.writeDB, 50_000)
+	require.Contains(t, identityLookupPlan(t, store.writeDB), "SCAN",
+		"fixture must show the stale-statistics scan")
+	// A zero-count entry naming no index makes the analyze of the empty
+	// entries fail after the rescale has committed.
+	_, err = store.writeDB.Exec(
+		"INSERT INTO sqlite_stat1 (tbl, idx, stat) " +
+			"VALUES ('transaction', 'idx_absent', '0')",
+	)
+	require.NoError(t, err)
+
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.ErrorContains(t, err, "idx_absent")
+	_, err = store.writeDB.Exec(
+		"DELETE FROM sqlite_stat1 WHERE idx = 'idx_absent'",
+	)
+	require.NoError(t, err)
+
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	for name, db := range map[string]*sql.DB{
+		"write": store.writeDB, "read": store.readDB,
+	} {
+		plan := identityLookupPlan(t, db)
+		require.Contains(t, plan, "idx_transaction_hash", "%s: %s", name, plan)
+		require.NotContains(t, plan, "SCAN", "%s: %s", name, plan)
+	}
+}
+
+// SQLite records a zero count for a partial index that is empty when it is
+// analyzed. Scaling keeps a zero at zero, so a catch-up pass must analyze such
+// an index again once its table has grown, or the planner keeps treating it as
+// empty after it fills.
+func TestOptimizePlannerStatsCatchUpAnalyzesAnIndexRecordedEmpty(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	seedStakeRefLookupUtxos(t, store, 3_000, 256)
+	_, err := store.writeDB.Exec("UPDATE utxo SET staking_key = NULL")
+	require.NoError(t, err)
+	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	stat := func() string {
+		var value string
+		require.NoError(t, store.writeDB.QueryRow(
+			"SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_utxo_staking_amount'",
+		).Scan(&value))
+		return value
+	}
+	require.True(t, strings.HasPrefix(stat(), "0"),
+		"fixture must record the partial index as empty: %s", stat())
+
+	_, err = store.writeDB.Exec(`INSERT INTO utxo
+ (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+SELECT tx_id, output_idx + 100000, randomblob(28), 0, added_slot, amount
+FROM utxo`)
+	require.NoError(t, err)
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	require.False(t, strings.HasPrefix(stat(), "0 "), stat())
+}
+
+func insertAccounts(tb testing.TB, db *sql.DB, n int) {
+	tb.Helper()
+	_, err := db.Exec(
+		`WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < ?)
+INSERT INTO account (staking_key, credential_tag, active)
+SELECT randomblob(28), 0, i % 2 = 0 FROM s`,
+		n,
+	)
+	require.NoError(tb, err)
+}
+
+func accountLookupPlan(tb testing.TB, db *sql.DB) string {
+	tb.Helper()
+	keys := make([][]byte, 500)
+	for i := range keys {
+		keys[i] = []byte{byte(i), byte(i >> 8)}
+	}
+	query, args := accountsByCredentialChunkQuery(0, keys, false)
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+query, args...)
+	require.NoError(tb, err)
+	defer func() { require.NoError(tb, rows.Close()) }()
+	var lines []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(tb, rows.Scan(&id, &parent, &notUsed, &detail))
+		lines = append(lines, detail)
+	}
+	require.NoError(tb, rows.Err())
+	return strings.Join(lines, "\n")
+}
+
+// An average over a column with few distinct values, such as account.active,
+// grows with its table, while an average over a key stays put. A catch-up
+// pass that scaled only the row count left active = TRUE looking as selective
+// as it was at a thousand rows, and every credential lookup scanned the active
+// accounts instead of seeking the credential index.
+func TestOptimizePlannerStatsCatchUpScalesLowCardinalityAverages(t *testing.T) {
+	t.Parallel()
+	store := newFilePlannerStatsStore(t, nil)
+	ctx := t.Context()
+	insertAccounts(t, store.writeDB, 1_000)
+	_, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
+	require.NoError(t, err)
+	insertAccounts(t, store.writeDB, 100_000)
+
+	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	for name, db := range map[string]*sql.DB{
+		"write": store.writeDB, "read": store.readDB,
+	} {
+		plan := accountLookupPlan(t, db)
+		require.Contains(t, plan, "idx_account_credential", "%s: %s", name, plan)
+	}
 }

@@ -30,9 +30,11 @@ import (
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,6 +50,18 @@ func setupTestDB(t testing.TB) *database.Database {
 	require.NoError(t, err, "create database")
 
 	return db
+}
+
+func calculateHistoricalStakeForTest(
+	t *testing.T,
+	calc *Calculator,
+	slot uint64,
+) (*StakeDistribution, error) {
+	t.Helper()
+	ctx := t.Context()
+	txn := calc.db.Begin(ctx, false)
+	defer func() { require.NoError(t, txn.Commit()) }()
+	return calc.CalculateStakeDistributionInTxn(ctx, txn, slot)
 }
 
 func snapshotSQLDB(t *testing.T, db *database.Database) *sql.DB {
@@ -122,7 +136,20 @@ func seedPoolAndDelegationsWithRewardAccount(
 		db.ImportPool(context.Background(), nil, pool, reg),
 		"import pool",
 	)
+	seedDelegatedOutputs(t, db, poolKeyHash, delegations, slot)
+}
 
+func seedDelegatedOutputs(
+	t *testing.T,
+	db *database.Database,
+	poolKeyHash []byte,
+	delegations []struct {
+		stakingKey  []byte
+		utxoAmounts []types.Uint64
+	},
+	slot uint64,
+) {
+	t.Helper()
 	for i, d := range delegations {
 		account := models.Account{
 			StakingKey: d.stakingKey,
@@ -370,8 +397,8 @@ func TestCalculateStakeDistribution_NonZeroStake(t *testing.T) {
 
 	// Calculate stake distribution at slot 1000
 	calc := NewCalculator(dbadapter.New(db), nil)
-	dist, err := calc.CalculateStakeDistribution(context.Background(), 1000)
-	require.NoError(t, err, "CalculateStakeDistribution should not fail")
+	dist, err := calculateHistoricalStakeForTest(t, calc, 1000)
+	require.NoError(t, err)
 
 	// Verify non-zero total stake (the critical assertion)
 	require.NotZero(t, dist.TotalStake,
@@ -563,21 +590,21 @@ func TestCalculateStakeDistribution_UsesHistoricalDelegationAndRegistration(
 
 	calc := NewCalculator(dbadapter.New(db), nil)
 
-	dist, err := calc.CalculateStakeDistribution(context.Background(), 200)
+	dist, err := calculateHistoricalStakeForTest(t, calc, 200)
 	require.NoError(t, err)
 	var poolAKey lcommon.PoolKeyHash
 	copy(poolAKey[:], poolAHash)
 	require.Equal(t, uint64(10000000), dist.PoolStakes[poolAKey])
 	require.Equal(t, uint64(10000000), dist.TotalStake)
 
-	dist, err = calc.CalculateStakeDistribution(context.Background(), 400)
+	dist, err = calculateHistoricalStakeForTest(t, calc, 400)
 	require.NoError(t, err)
 	var poolBKey lcommon.PoolKeyHash
 	copy(poolBKey[:], poolBHash)
 	require.Equal(t, uint64(10000000), dist.PoolStakes[poolBKey])
 	require.Equal(t, uint64(10000000), dist.TotalStake)
 
-	dist, err = calc.CalculateStakeDistribution(context.Background(), 650)
+	dist, err = calculateHistoricalStakeForTest(t, calc, 650)
 	require.NoError(t, err)
 	require.Zero(t, dist.TotalStake)
 	// Both registrations are still active at this slot. The pools remain in
@@ -646,7 +673,7 @@ func TestCalculateStakeDistribution_HistoricalUtxoLiveness(t *testing.T) {
 	var poolKey lcommon.PoolKeyHash
 	copy(poolKey[:], poolHash)
 
-	dist, err := calc.CalculateStakeDistribution(context.Background(), 400)
+	dist, err := calculateHistoricalStakeForTest(t, calc, 400)
 	require.NoError(t, err)
 
 	// At slot 400 the spent-at-500 UTxO is still live, while the
@@ -656,7 +683,7 @@ func TestCalculateStakeDistribution_HistoricalUtxoLiveness(t *testing.T) {
 	require.Equal(t, uint64(15000000), dist.TotalStake,
 		"total stake should use snapshot-slot UTxO liveness")
 
-	dist, err = calc.CalculateStakeDistribution(context.Background(), 1000)
+	dist, err = calculateHistoricalStakeForTest(t, calc, 1000)
 	require.NoError(t, err)
 
 	// At slot 1000 the spent UTxO is gone and the late UTxO is live.
@@ -716,7 +743,7 @@ func TestCalculateStakeDistribution_InactiveAccountsExcluded(t *testing.T) {
 
 	// Calculate stake distribution
 	calc := NewCalculator(dbadapter.New(db), nil)
-	dist, err := calc.CalculateStakeDistribution(context.Background(), 1000)
+	dist, err := calculateHistoricalStakeForTest(t, calc, 1000)
 	require.NoError(t, err)
 
 	var poolKey lcommon.PoolKeyHash
@@ -786,7 +813,7 @@ func TestCalculateStakeDistribution_SpentUtxosExcluded(t *testing.T) {
 	var poolKey lcommon.PoolKeyHash
 	copy(poolKey[:], poolHash)
 
-	dist, err := calc.CalculateStakeDistribution(context.Background(), 1000)
+	dist, err := calculateHistoricalStakeForTest(t, calc, 1000)
 	require.NoError(t, err)
 
 	// Only the live UTxO (5 ADA) should be counted
@@ -809,7 +836,7 @@ func TestCalculateStakeDistribution_EmptyDatabase(t *testing.T) {
 	seedSnapshotEpoch(t, db)
 
 	calc := NewCalculator(dbadapter.New(db), nil)
-	dist, err := calc.CalculateStakeDistribution(context.Background(), 1000)
+	dist, err := calculateHistoricalStakeForTest(t, calc, 1000)
 	require.NoError(t, err)
 
 	require.Zero(t, dist.TotalStake, "empty database should have zero stake")
@@ -1256,7 +1283,7 @@ func runHistoricalBoundaryStakeIncludesUntickedClosure(t *testing.T, collateralR
 	}
 	_, err := raw.Exec(`INSERT INTO leios_transaction_context (transaction_id, slot) SELECT id, 990 FROM "transaction" WHERE hash = ?`, closureHash)
 	require.NoError(t, err)
-	_, err = raw.Exec(`UPDATE utxo SET deleted_slot = 1020, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?) WHERE staking_key = ?`, closureHash, key)
+	_, err = raw.Exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 1020 FROM utxo WHERE staking_key = ?`, closureHash, key)
 	require.NoError(t, err)
 	for i, hash := range [][]byte{closureHash, rankingHash} {
 		var id uint
@@ -1293,25 +1320,23 @@ func TestUntickedPoolRegistrationUsesContextAtBoundary(t *testing.T) {
 	db := setupTestDB(t)
 	seedEpochs(t, db, []models.Epoch{{EpochId: 0, StartSlot: 0, LengthInSlots: 1000}})
 	poolHash := bytes.Repeat([]byte{0x91}, 28)
-	seedPoolAndDelegations(t, db, poolHash, nil, 1020)
-	raw := snapshotSQLDB(t, db)
+	pool := lcommon.PoolKeyHash(poolHash)
 	hash := bytes.Repeat([]byte{0x92}, 32)
-	_, err := testutil.ExecTransactionInsert(raw, `INSERT INTO "transaction" (hash, slot, valid, block_index) VALUES (?, 1020, TRUE, 0)`, hash)
-	require.NoError(t, err)
-	_, err = raw.Exec(`INSERT INTO leios_transaction_context (transaction_id, slot) SELECT id, 990 FROM "transaction" WHERE hash = ?`, hash)
-	require.NoError(t, err)
-	result, err := raw.Exec(`INSERT INTO certs (transaction_id, slot, cert_type, cert_index) SELECT id, 1020, 3, 0 FROM "transaction" WHERE hash = ?`, hash)
-	require.NoError(t, err)
-	certificateID, err := result.LastInsertId()
-	require.NoError(t, err)
-	_, err = raw.Exec(`UPDATE pool_registration SET certificate_id = ? WHERE pool_key_hash = ?`, certificateID, poolHash)
-	require.NoError(t, err)
-	dbtest.RefreshPoolCurrentState(t, raw)
+	tx := mockledger.NewTransactionBuilder().WithCertificates(&lcommon.PoolRegistrationCertificate{
+		CertType: uint(lcommon.CertificateTypePoolRegistration),
+		Operator: pool,
+		Pledge:   1_000_000,
+		Cost:     340_000_000,
+		Margin:   cbor.Rat{Rat: big.NewRat(1, 100)},
+	})
+	tx.WithId(hash)
+	tx.WithValid(true)
+	require.NoError(t, db.Metadata().SetTransactionLeiosClosureInContext(
+		tx, ocommon.NewPoint(1020, hash), 0, map[int]uint64{0: 0}, true, 990, nil, 0,
+	))
 	keys, err := db.Metadata().GetActivePoolKeyHashesAtSlot(999, nil)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{poolHash}, keys)
-	var pool lcommon.PoolKeyHash
-	copy(pool[:], poolHash)
 	registrations, err := db.Metadata().GetPoolRegistrationsEffectiveForEpoch([]lcommon.PoolKeyHash{pool}, 0, 0, 999, nil)
 	require.NoError(t, err)
 	require.Len(t, registrations, 1)

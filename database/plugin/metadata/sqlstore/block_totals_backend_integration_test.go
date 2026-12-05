@@ -67,8 +67,11 @@ VALUES (?,(SELECT id FROM block_identity WHERE hash = ?),?,?,?,?)`),
 			i+1, block, 1, fee, i, valid)
 		require.NoError(t, err)
 		_, err = s.writeDB.ExecContext(t.Context(), s.dialect.Rebind(`
-INSERT INTO utxo (id,tx_id,output_idx,amount,deleted_slot)
-VALUES (?,?,?,?,?)`), i+101, i+1, 0, amount, 100)
+INSERT INTO utxo (id,tx_id,output_idx,amount)
+VALUES (?,?,?,?)`), i+101, i+1, 0, amount)
+		require.NoError(t, err)
+		_, err = s.writeDB.ExecContext(t.Context(), s.dialect.Rebind(`
+INSERT INTO utxo_spend (utxo_id,slot) VALUES (?,?)`), i+101, 100)
 		require.NoError(t, err)
 	}
 	_, err := s.writeDB.ExecContext(t.Context(), s.dialect.Rebind(`
@@ -82,8 +85,9 @@ VALUES (?,?,?,?,?)`), 202, 1, 1, 1, "99")
 	require.NoError(t, err)
 	twiceMax := new(big.Int).Mul(new(big.Int).SetUint64(math.MaxUint64), big.NewInt(2))
 	want := models.BlockTransactionTotals{
-		Output: new(big.Int).Add(new(big.Int).Set(twiceMax), big.NewInt(30)).String(),
-		Fees:   new(big.Int).Add(new(big.Int).Set(twiceMax), big.NewInt(14)).String(),
+		Output:  new(big.Int).Add(new(big.Int).Set(twiceMax), big.NewInt(30)).String(),
+		Fees:    new(big.Int).Add(new(big.Int).Set(twiceMax), big.NewInt(14)).String(),
+		TxCount: 4,
 	}
 	got, err := s.GetBlockTransactionTotals(hash, nil)
 	require.NoError(t, err)

@@ -57,6 +57,7 @@ It requires an output exporter and rejects `OTEL_TRACES_EXPORTER=none`.
 | `ledger.rollback.attempt` | Requested and resolved rollback target, old tip, rollback generation, error and whether the truncation committed. A later reload error cannot erase a committed truncation. |
 | `block.rolled_back` | Actual removed block membership after the ledger truncation commits. |
 | `ledger.view.published` | Atomic ledger-view publication with old/new applied tips, snapshot/context generations, rollback/chain generations, epoch, qualified UTxO cardinality and density window. Same-tip publications remain distinguishable from tip changes. |
+| `block.apply.leios.validate_announcement` | Live endorser-block announcement check during apply preparation. A certifying successor can wait for the body or a pending verdict. Other successors read a cached verdict and leave semantic validation to background work. The block hash and slot identify the announcing ranking block at the applied tip. |
 | `block.applied` | Actual committed chunk membership, full ancestry, common publication timestamp, snapshot generation and batch index/size. Validation-enabled and imported-snapshot coverage are explicit. |
 | `tx.reply` | An NtN body-request procedure and its terminal transport or reply-validation outcome. Requested, returned and validated counts are separate. A failed procedure does not establish ledger invalidity. |
 | `tx.admission.group` | Work handed to admission, identified independently from the reply group. NtN membership is the validated returned subset. Terminal totals account for every member, including cancellation before its first call. NtC and direct groups contain one submission. |
@@ -303,9 +304,9 @@ SQLite, so the steps map as follows:
   stored list before selecting the requested offsets. Dingo normally serves
   cached EBs from memory, so this measures the database reload path.
 - Vote and apply reads load the transaction list.
-- Collecting with the LeiosDB `GarbageCollect` every 10 fetched EBs keeps the stored
-  window near 1000 EBs, up to 9 more between collections. The cutoff never
-  passes an EB whose readers are still running.
+- The benchmark calls LeiosDB `GarbageCollect` every 10 fetched EBs and targets
+  a window of 1,000 EBs. The window can grow by nine between collections and
+  stay larger when an older EB still has active readers.
 
 Dingo manifest references contain the Blake2b-256 hash and serialized size of
 each CBOR transaction, as required by Dingo's Leios fetch validation, so the

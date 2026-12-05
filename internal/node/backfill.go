@@ -15,19 +15,17 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
-	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
-	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/indexer"
 	dledger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
@@ -38,14 +36,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
-
-// BackfillPhase is the phase name used for the historical metadata
-// backfill checkpoint.
-const BackfillPhase = "metadata"
-
-// DefaultBackfillBatchSize controls the maximum block window in one committed
-// backfill transaction.
-const DefaultBackfillBatchSize = 200
 
 // DefaultBackfillBatchRows bounds queued metadata rows. Backfill also applies
 // the limit while a transaction level is staged.
@@ -64,20 +54,13 @@ type backfillBatchByteSizer interface {
 	EstimatedSizeBytes() int64
 }
 
-type backfillBatchLimitSetter interface {
-	SetBackfillBatchLimitCallbacks(
-		func() (int64, int),
-		func(int64),
-	)
-}
-
 // backfillRowBufferFull reports whether the queued metadata rows should be
 // written into the open SQL transaction now. Only the queue counts: rows
 // already written are in the transaction whether they went in one statement
 // or many, so once a transaction is over its byte estimate, flushing after
 // every transaction bounds nothing and only splits the multi-row inserts
 // into per-transaction statements. Committing at the estimate is the
-// caller's decision (backfillTransactionByteLimitReached).
+// caller's decision.
 func backfillRowBufferFull(acc database.BatchAccumulator) bool {
 	if sizer, ok := acc.(backfillBatchSizer); ok &&
 		sizer.Len() >= DefaultBackfillBatchRows {
@@ -87,68 +70,18 @@ func backfillRowBufferFull(acc database.BatchAccumulator) bool {
 	return ok && sizer.EstimatedSizeBytes() >= DefaultBackfillBatchBytes
 }
 
-func backfillTransactionByteLimitReached(
-	flushedBytes int64,
-	acc database.BatchAccumulator,
-) bool {
-	// A partial row flush clears the accumulator but not the SQL transaction.
-	if flushedBytes >= DefaultBackfillBatchBytes {
-		return true
-	}
-	sizer, ok := acc.(backfillBatchByteSizer)
-	if !ok {
-		return false
-	}
-	return sizer.EstimatedSizeBytes() >= DefaultBackfillBatchBytes-flushedBytes
-}
-
-// BackfillProgress is emitted with interval counters during metadata backfill.
-type BackfillProgress struct {
-	Slot            uint64
-	TipSlot         uint64
-	ProcessedBlocks int
-	ProcessedTxs    int
-	BlocksPerSecond float64
-	ProgressPercent float64
-	Stats           dbtypes.BackfillHotPathStats
-}
-
-// Backfill replays stored blocks to populate historical metadata.
-// It is triggered automatically during Mithril sync when
-// storageMode is "api".
+// Backfill is the row indexer of the IndexerDB writer: IndexBlocks replays
+// canonical blocks from genesis into transaction, account, governance and
+// nonce rows.
 type Backfill struct {
 	db           *database.Database
 	nodeCfg      *cardano.CardanoNodeConfig
 	logger       *slog.Logger
 	epochs       []models.Epoch
 	pparamsCache map[uint64]lcommon.ProtocolParameters
-	batchSize    int
 	// batchTxnEstimatedBytes includes encoded blocks and rows already flushed
 	// from the accumulator into the still-open SQL transaction.
 	batchTxnEstimatedBytes int64
-	// freshDatabaseBootstrap records the sync caller's state classification.
-	// Mithril seeds a zero-slot checkpoint before import, so checkpoint
-	// presence alone cannot tell a fresh bootstrap from a resumed backfill.
-	freshDatabaseBootstrap bool
-	// recoveryWindowBlocks overrides backfillCheckpointInterval as the number
-	// of blocks after a (re)start that run consumed-input recovery. Zero uses
-	// the default; tests set it to observe the boundary.
-	recoveryWindowBlocks int
-	// writeCheckpoint persists a checkpoint; tests replace it to inject
-	// failures. Nil uses the metadata store.
-	writeCheckpoint func(*models.BackfillCheckpoint) error
-	// decodeWorkers overrides the number of goroutines IndexBlocks decodes
-	// blocks on. Zero sizes it from GOMAXPROCS; tests set it to observe the
-	// workers independently of the host.
-	decodeWorkers  int
-	computeOffsets func(
-		uint64,
-		[]byte,
-		[]byte,
-		gledger.Block,
-	) (*database.BlockIngestionResult, error)
-	// prefetchInputs is replaced by tests that need to observe read-ahead.
-	prefetchInputs func(context.Context, []models.UtxoId) error
 
 	// Running state tracked across blocks.
 	currentPParams lcommon.ProtocolParameters
@@ -157,35 +90,6 @@ type Backfill struct {
 	runningNonce   []byte
 	computeNonces  bool
 	epochIdx       int // moving index into epochs for O(1) lookup
-
-	// immutableUtxoOffsetsTipSlot is the highest slot for which the Mithril
-	// immutable-copy phase already persisted produced-UTxO offset references.
-	// Blocks at or below this slot have their per-block produced-UTxO blob
-	// writes elided. Zero is a legitimate "no skip" value when explicitly set.
-	immutableUtxoOffsetsTipSlot uint64
-	// immutableUtxoOffsetsTipSet records whether the threshold above was
-	// provided by a caller (true) or should be auto-detected at Run() time
-	// (false). This distinguishes "caller explicitly disabled skipping with
-	// SetImmutableUtxoOffsetsTipSlot(0)" from "caller did not configure the
-	// field; auto-detect from the sync-state key".
-	immutableUtxoOffsetsTipSet bool
-
-	// endSlot optionally bounds historical metadata replay. Mithril imports
-	// use the stable ledger-state anchor here so blocks from the artifact's
-	// volatile suffix are left for the normal validating ledger pipeline.
-	// When unset, Run falls back to the recorded anchor.
-	endSlot    uint64
-	endSlotSet bool
-	// useRunningTotalsFinalization is enabled only by the Mithril API import
-	// path, whose preceding ledger-state import established a complete live
-	// UTxO running total. Ordinary API backfill may start from a database that
-	// never had that invariant, so it retains the authoritative rebuild.
-	useRunningTotalsFinalization bool
-
-	// Counters surfaced in the completion log to make the optimisation
-	// observable.
-	skippedBlocks   uint64
-	skippedUtxoRefs uint64
 
 	// delegatorInactivityEnabled mirrors the operator's CIP-0163
 	// DelegatorInactivityEnabled setting. It gates the CIP-0163
@@ -208,8 +112,6 @@ type Backfill struct {
 	// witness; it is nil outside that call.
 	witnessed *witnessedAccounts
 
-	onProgress func(BackfillProgress)
-
 	// indexPrimed is set once IndexBlocks has rebuilt the running state for
 	// the chain position it continues from; indexBatches counts the batches
 	// written since.
@@ -219,9 +121,10 @@ type Backfill struct {
 	// boundary precedes it.
 	indexChainStart bool
 	// debitWithdrawals makes the replayed withdrawals of IndexBlocks debit
-	// account reward balances; the history backfill leaves it false and keeps
-	// the imported balances.
-	debitWithdrawals bool
+	// account reward balances. Unset, replayed withdrawals leave balances
+	// untouched.
+	debitWithdrawals      bool
+	foldWithdrawalCredits indexer.WithdrawalCreditFolder
 	// indexedTxs counts the transaction bodies applied since IndexBlocks
 	// last reset it.
 	indexedTxs   uint64
@@ -239,9 +142,6 @@ type Backfill struct {
 	resolvePP      lcommon.ProtocolParameters
 	resolveEraId   uint
 	resolveQuorum  int
-	// pparamsAdoptFromEpoch is the first epoch whose recorded pparams row is
-	// kept rather than derived: the epoch before the Mithril anchor's.
-	pparamsAdoptFromEpoch uint64
 }
 
 // NewBackfill creates a new Backfill instance.
@@ -254,7 +154,6 @@ func NewBackfill(
 		db:            db,
 		nodeCfg:       nodeCfg,
 		logger:        logger,
-		batchSize:     DefaultBackfillBatchSize,
 		computeNonces: nodeCfg != nil,
 	}
 }
@@ -269,94 +168,10 @@ func (b *Backfill) SetDelegatorInactivityEnabled(enabled bool) {
 	b.delegatorInactivityEnabled = enabled
 }
 
-// SetFreshDatabaseBootstrap enables the monotonic replay fast path when the
-// caller has classified this run as a bootstrap of an empty database. Resume
-// callers must leave it false so interrupted batches retain consumed-input
-// recovery.
-func (b *Backfill) SetFreshDatabaseBootstrap(enabled bool) {
-	b.freshDatabaseBootstrap = enabled
-}
-
 // SetDelegatorInactivityWindow sets the CIP-0163 inactivity window in epochs
 // IndexBlocks renews witnessed accounts' expirations by.
 func (b *Backfill) SetDelegatorInactivityWindow(epochs uint64) {
 	b.delegatorInactivity = epochs
-}
-
-// SetBatchSize overrides the number of processed blocks accumulated before
-// deferred metadata rows are flushed.
-func (b *Backfill) SetBatchSize(size int) error {
-	if size <= 0 {
-		return fmt.Errorf("backfill batch size must be positive: %d", size)
-	}
-	b.batchSize = size
-	return nil
-}
-
-// DisableNonceComputation skips historical block nonce reconstruction. The
-// backfill otherwise writes one block_nonce row per replayed block, which the
-// Blockfrost epoch and pool block lists read, so only a caller that does not
-// serve those lists should disable it.
-func (b *Backfill) DisableNonceComputation() {
-	b.computeNonces = false
-}
-
-// SetProgressFunc registers a callback for interval backfill counters.
-func (b *Backfill) SetProgressFunc(onProgress func(BackfillProgress)) {
-	b.onProgress = onProgress
-}
-
-// SetImmutableUtxoOffsetsTipSlot informs the backfill that produced-UTxO
-// offset references have already been persisted by the Mithril immutable-copy
-// phase for every block at or below the given slot. The backfill will then
-// elide the redundant blob writes for those blocks. Passing 0 explicitly
-// disables the optimisation (every block will write offsets even when a
-// matching sync-state marker exists). Calls take effect at Run() entry and
-// suppress the auto-detect from the sync-state key. Has no effect if invoked
-// after Run has started.
-func (b *Backfill) SetImmutableUtxoOffsetsTipSlot(slot uint64) {
-	b.immutableUtxoOffsetsTipSlot = slot
-	b.immutableUtxoOffsetsTipSet = true
-}
-
-// SetEndSlot limits backfill to blocks at or below slot. The checkpoint is
-// completed at that boundary; later blocks are intentionally handled by the
-// normal ledger replay path. Without it, Run stops at the recorded Mithril
-// ledger anchor (the mithril_ledger_slot sync-state key) when one exists.
-func (b *Backfill) SetEndSlot(slot uint64) {
-	b.endSlot = slot
-	b.endSlotSet = true
-}
-
-// SetUseRunningTotalsFinalization enables the Mithril-only final aggregate
-// merge. Callers must have populated reward_live_stake from a complete trusted
-// ledger-state UTxO import before running historical backfill.
-func (b *Backfill) SetUseRunningTotalsFinalization(enabled bool) {
-	b.useRunningTotalsFinalization = enabled
-}
-
-// NeedsBackfill checks if there's an incomplete backfill checkpoint.
-func (b *Backfill) NeedsBackfill() (bool, error) {
-	cp, err := b.db.Metadata().GetBackfillCheckpoint(
-		BackfillPhase, nil,
-	)
-	if err != nil {
-		return false, fmt.Errorf(
-			"checking backfill checkpoint: %w", err,
-		)
-	}
-	return cp != nil && !cp.Completed, nil
-}
-
-// loadEpochs loads all epoch boundaries from the database.
-func (b *Backfill) loadEpochs() error {
-	epochs, err := b.db.GetEpochs(nil)
-	if err != nil {
-		return fmt.Errorf("loading epochs: %w", err)
-	}
-	b.epochs = epochs
-	b.pparamsCache = make(map[uint64]lcommon.ProtocolParameters)
-	return nil
 }
 
 func (b *Backfill) initializeFromFirstEpoch() {
@@ -526,24 +341,20 @@ func (b *Backfill) resolveEpochPParams(
 	ep *models.Epoch,
 	txn *database.Txn,
 ) error {
-	// The Mithril import records the parameters of its epoch and the one
-	// before, which include governance-enacted changes derivation cannot
-	// reproduce, and GetPParams prefers the newest row for an epoch, so those
-	// epochs keep the recorded row. Earlier rows can only be ones backfill
-	// derived, possibly by an older build, and are derived again.
-	if ep.EpochId >= b.pparamsAdoptFromEpoch {
-		stored, hasStored, err := b.storedEpochPParams(
-			ep.EpochId, ep.EraId, txn,
-		)
-		if err != nil {
-			return fmt.Errorf("reading stored pparams: %w", err)
-		}
-		if hasStored {
-			b.resolvePP = stored
-			b.resolveEraId = ep.EraId
-			b.pparamsCache[ep.EpochId] = stored
-			return nil
-		}
+	// A row recorded for exactly this epoch, such as one the Mithril import
+	// wrote with governance-enacted changes derivation cannot reproduce, is
+	// kept rather than derived again; GetPParams prefers the newest row.
+	stored, hasStored, err := b.storedEpochPParams(
+		ep.EpochId, ep.EraId, txn,
+	)
+	if err != nil {
+		return fmt.Errorf("reading stored pparams: %w", err)
+	}
+	if hasStored {
+		b.resolvePP = stored
+		b.resolveEraId = ep.EraId
+		b.pparamsCache[ep.EpochId] = stored
+		return nil
 	}
 	if b.resolvePP != nil {
 		sourceEra := eras.GetEraById(b.resolveEraId)
@@ -629,56 +440,6 @@ func (b *Backfill) storedEpochPParams(
 		return nil, false, fmt.Errorf("decoding stored pparams: %w", err)
 	}
 	return pp, true, nil
-}
-
-func (b *Backfill) restoreImportedAccountsAtAnchor(
-	ctx context.Context,
-	anchor uint64,
-) (int, error) {
-	txn := b.db.Transaction(ctx, true)
-	defer txn.Rollback() //nolint:errcheck
-	restored, err := b.restoreImportedAccountsAtAnchorTxn(ctx, txn, anchor)
-	if err != nil {
-		return 0, err
-	}
-	if err := txn.Commit(); err != nil {
-		return 0, err
-	}
-	return restored, nil
-}
-
-// restoreImportedAccountsAtAnchorTxn restores inside txn, which the caller
-// commits.
-func (b *Backfill) restoreImportedAccountsAtAnchorTxn(
-	ctx context.Context,
-	txn *database.Txn,
-	anchor uint64,
-) (int, error) {
-	var protocolMajor uint
-	if b.currentEraId >= conway.EraIdConway {
-		params, ok := b.currentPParams.(lcommon.PoolRuleProtocolParameters)
-		if !ok {
-			return 0, errors.New(
-				"snapshot anchor protocol version is unavailable",
-			)
-		}
-		protocolMajor = params.ProtocolMajorVersion()
-	}
-	restored, err := b.db.RestoreImportedAccountStates(ctx, anchor, txn)
-	if err != nil {
-		return 0, err
-	}
-	if protocolMajor >= lcommon.ProtocolVersionPlomin {
-		// Historical replay lacks the PV10 reverse-set rebuild. Restore both
-		// directions before a later deregistration consumes that index; the
-		// snapshot's forward state must already be authoritative.
-		if err := b.db.ReconcileImportedDRepDelegations(
-			ctx, anchor, txn,
-		); err != nil {
-			return 0, err
-		}
-	}
-	return restored, nil
 }
 
 func (b *Backfill) processEpochBoundary(
@@ -937,714 +698,50 @@ func (b *Backfill) processBlockGovernanceLevel(
 	return nil
 }
 
-// backfillCheckpointInterval is the block count between periodic checkpoint
-// saves. Batches committed since the last save are the only rows a restart can
-// find beyond the recorded progress, so it also bounds consumed-input recovery.
-// That bound holds only because a failed periodic save stops the run.
-const backfillCheckpointInterval = 1000
-
-func (b *Backfill) recoveryWindow() int {
-	if b.recoveryWindowBlocks > 0 {
-		return b.recoveryWindowBlocks
-	}
-	return backfillCheckpointInterval
+// storedTransaction is a transaction of a block with the bodies it applies,
+// in order, and the position its first body is stored at; the others follow
+// it.
+type storedTransaction struct {
+	levels []lcommon.Transaction
+	base   uint64
 }
 
-// Run executes the backfill. Blocks until complete or context
-// cancelled. Safe to call multiple times; uses checkpoints for
-// resume.
-func (b *Backfill) Run(ctx context.Context) error {
-	// legacyProgress marks a checkpoint from a build that recorded progress
-	// without block identity. Its committed rows are not bounded by the
-	// checkpoint interval, so recovery cannot be narrowed for it.
-	var legacyProgress bool
-	cp, err := b.db.Metadata().GetBackfillCheckpoint(
-		BackfillPhase, nil,
-	)
-	if err != nil {
-		return fmt.Errorf("reading backfill checkpoint: %w", err)
-	}
-	if cp != nil {
-		hasIndex := cp.LastIndexID != nil
-		hasHash := len(cp.LastBlockHash) > 0
-		if hasIndex != hasHash {
-			return errors.New(
-				"backfill checkpoint has incomplete block identity",
+// storedTransactions returns the bodies txs apply and their stored
+// positions: each nested body takes a position of its own, so the
+// transactions after it move up.
+func storedTransactions(
+	txs []lcommon.Transaction,
+) ([]storedTransaction, error) {
+	ret := make([]storedTransaction, 0, len(txs))
+	var storageIndexOffset uint64
+	for txIndex, tx := range txs {
+		levels := dledger.TransactionLevelsForApply(tx)
+		childCount := uint64(len(levels)) - 1
+		storageBaseIndex := uint64(txIndex) + storageIndexOffset
+		storageParentIndex := storageBaseIndex + childCount
+		if storageParentIndex > math.MaxUint32 {
+			return nil, fmt.Errorf(
+				"expanded transaction index out of range: %d",
+				storageParentIndex,
 			)
 		}
-		if hasHash && len(cp.LastBlockHash) != 32 {
-			return fmt.Errorf(
-				"backfill checkpoint has invalid block hash length %d",
-				len(cp.LastBlockHash),
-			)
-		}
-		if !hasIndex && !cp.Completed {
-			legacyProgress = true
-		}
-		if !hasIndex && cp.LastSlot > 0 && !cp.Completed {
-			cp.LastSlot = 0
-			cp.TotalSlots = 0
-			cp.LastIndexID = nil
-			cp.LastBlockHash = nil
-			cp.UpdatedAt = time.Now()
-			if err := b.db.Metadata().SetBackfillCheckpoint(cp, nil); err != nil {
-				return fmt.Errorf(
-					"resetting legacy backfill checkpoint: %w", err,
-				)
-			}
-		}
-		if cp.Completed && !hasIndex &&
-			(cp.LastSlot != 0 || cp.TotalSlots != 0) {
-			cp.LastSlot = 0
-			cp.TotalSlots = 0
-			cp.LastIndexID = nil
-			cp.LastBlockHash = nil
-			cp.UpdatedAt = time.Now()
-			if err := b.db.Metadata().SetBackfillCheckpoint(cp, nil); err != nil {
-				return fmt.Errorf(
-					"clearing legacy completed backfill progress: %w", err,
-				)
-			}
-		}
+		storageIndexOffset += childCount
+		ret = append(ret, storedTransaction{
+			levels: levels,
+			base:   storageBaseIndex,
+		})
 	}
-	if cp != nil && cp.Completed {
-		b.logger.Info(
-			"backfill already completed",
-			"component", "backfill",
-		)
-		return nil
-	}
-
-	// Auto-detect the immutable-copy offset tip once unless a caller already
-	// configured it via SetImmutableUtxoOffsetsTipSlot. Explicitly-set
-	// values (including 0) are honored; auto-detect only fills an
-	// unconfigured field. This preserves the documented semantics that
-	// SetImmutableUtxoOffsetsTipSlot(0) disables the optimisation.
-	if !b.immutableUtxoOffsetsTipSet {
-		if slot, ok, tipErr := ImmutableUtxoOffsetsTipSlot(b.db); tipErr != nil {
-			b.logger.Warn(
-				"failed to read immutable UTxO offset tip; "+
-					"backfill will write all offsets",
-				"component", "backfill",
-				"error", tipErr,
-			)
-		} else if ok {
-			b.immutableUtxoOffsetsTipSlot = slot
-			b.logger.Info(
-				"detected immutable UTxO offset tip; "+
-					"redundant blob writes will be skipped below it",
-				"component", "backfill",
-				"immutable_utxo_offsets_tip_slot", slot,
-			)
-		}
-		b.immutableUtxoOffsetsTipSet = true
-	}
-
-	// A cancelled ctx still reaches the nothing-to-backfill return below;
-	// the iteration loop is where cancellation stops real work.
-	tipBlocks, err := database.BlocksRecent(context.WithoutCancel(ctx), b.db, 1)
-	if err != nil {
-		return fmt.Errorf("reading chain tip: %w", err)
-	}
-	if len(tipBlocks) == 0 {
-		b.logger.Info(
-			"no blocks in blob store, nothing to backfill",
-			"component", "backfill",
-		)
-		// A pre-seeded checkpoint (e.g. from `dingo mithril sync`
-		// marking the backfill in-progress before any blocks are
-		// written) would otherwise persist forever, leaving
-		// NeedsBackfill() perpetually true on every subsequent
-		// startup. Mark it complete so the empty-store case is
-		// truly a no-op for resume purposes.
-		if cp != nil && !cp.Completed {
-			cp.Completed = true
-			cp.UpdatedAt = time.Now()
-			if err := b.db.Metadata().SetBackfillCheckpoint(
-				cp, nil,
-			); err != nil {
-				return fmt.Errorf(
-					"completing empty backfill checkpoint: %w",
-					err,
-				)
-			}
-		}
-		return nil
-	}
-	tipSlot := tipBlocks[0].Slot
-	endSlot, endSlotSet := b.endSlot, b.endSlotSet
-	if !endSlotSet {
-		// `dingo serve` resumes an interrupted Mithril API backfill without
-		// an end slot. The blob store also holds the blocks after the ledger
-		// anchor, and ledger replay applies those itself: a historical pass
-		// over them would journal their withdrawals without the debit, and
-		// replay would then skip the debit as already applied.
-		anchor, anchorErr := b.db.ImportedLedgerStateBoundarySlotStrict(nil)
-		if anchorErr != nil {
-			return fmt.Errorf("reading Mithril ledger anchor: %w", anchorErr)
-		}
-		endSlot, endSlotSet = anchor, anchor > 0
-	}
-	tipBoundedByEndSlot := endSlotSet && endSlot < tipSlot
-	if tipBoundedByEndSlot {
-		tipSlot = endSlot
-	}
-
-	// Load epoch boundaries for slot-to-epoch mapping.
-	if err := b.loadEpochs(); err != nil {
-		return fmt.Errorf("loading epoch data: %w", err)
-	}
-
-	// Resolve protocol parameters through the epoch replay starts in. Later
-	// epochs are resolved as replay reaches them, after the proposals of the
-	// epoch before are stored.
-	if endSlotSet {
-		for i := range b.epochs {
-			ep := &b.epochs[i]
-			if endSlot >= ep.StartSlot &&
-				endSlot < ep.StartSlot+uint64(ep.LengthInSlots) {
-				if ep.EpochId > 0 {
-					b.pparamsAdoptFromEpoch = ep.EpochId - 1
-				}
-				break
-			}
-		}
-	}
-	copyIndexID := func(value *uint64) *uint64 {
-		if value == nil {
-			return nil
-		}
-		ret := *value
-		return &ret
-	}
-	var (
-		resumePoint *ocommon.Point
-		resumeIndex uint64
-	)
-	if cp != nil && cp.LastIndexID != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		index := *cp.LastIndexID
-		point, err := b.canonicalCheckpointPoint(ctx, index)
-		if err != nil {
-			return fmt.Errorf(
-				"resolving backfill checkpoint identity at index %d: %w",
-				index, err,
-			)
-		}
-		if point.Slot != cp.LastSlot ||
-			!bytes.Equal(point.Hash, cp.LastBlockHash) {
-			return fmt.Errorf(
-				"backfill checkpoint identity at slot %d does not match canonical block",
-				cp.LastSlot,
-			)
-		}
-		if index == ^uint64(0) {
-			return errors.New("backfill checkpoint index overflows resume position")
-		}
-		if point.Slot == ^uint64(0) {
-			return errors.New("backfill checkpoint slot overflows resume position")
-		}
-		resumePoint = &point
-		resumeIndex = index
-	}
-	var resolveThrough uint64
-	if resumePoint != nil {
-		resolveThrough, _ = b.slotToEpoch(resumePoint.Slot)
-	} else if len(b.epochs) > 0 {
-		resolveThrough = b.epochs[0].EpochId
-	}
-	if err := b.resolvePParamsThrough(ctx, resolveThrough, nil); err != nil {
-		return fmt.Errorf(
-			"resolving protocol parameters: %w", err,
-		)
-	}
-
-	var (
-		startSlot     uint64
-		startIndex    = database.BlockInitialIndex
-		previousBlock *ocommon.Point
-	)
-	now := time.Now()
-	// Mithril pre-seeds a zero-slot checkpoint before importing a fresh
-	// database, so the caller's bootstrap classification is also needed to
-	// distinguish it from a resumed run. The consumed-input recovery
-	// optimization is safe only for this monotonic replay. A batch commits
-	// before its checkpoint is saved, so an interrupted run can leave committed
-	// rows for at most one checkpoint interval beyond the recorded progress.
-	// Those blocks are replayed with recovery; see recoveryWindowBlocks.
-	isFreshStart := cp == nil ||
-		(b.freshDatabaseBootstrap && resumePoint == nil)
-	// The bootstrap classification applies only to the first attempt. A retry,
-	// even before checkpoint progress, must run consumed-input recovery.
-	b.freshDatabaseBootstrap = false
-	if cp == nil {
-		cp = &models.BackfillCheckpoint{
-			Phase:      BackfillPhase,
-			LastSlot:   0,
-			TotalSlots: tipSlot,
-			StartedAt:  now,
-			UpdatedAt:  now,
-		}
-		if err := b.db.Metadata().SetBackfillCheckpoint(
-			cp, nil,
-		); err != nil {
-			return fmt.Errorf(
-				"creating backfill checkpoint: %w", err,
-			)
-		}
-		b.logger.Info(
-			"starting metadata backfill",
-			"component", "backfill",
-			"tip_slot", tipSlot,
-			"batch_size", b.batchSize,
-			"batch_row_limit", DefaultBackfillBatchRows,
-			"batch_byte_limit", DefaultBackfillBatchBytes,
-		)
-		// Fresh start: reset epoch/era tracking to the
-		// first epoch so processEpochBoundary doesn't
-		// misinterpret the first block as an era change.
-		b.initializeFromFirstEpoch()
-	} else {
-		cp.TotalSlots = tipSlot
-		if resumePoint == nil {
-			b.logger.Info(
-				"reinitializing metadata backfill from first block",
-				"component", "backfill",
-				"tip_slot", tipSlot,
-				"restart_from_first_block", true,
-				"batch_size", b.batchSize,
-				"batch_row_limit", DefaultBackfillBatchRows,
-				"batch_byte_limit", DefaultBackfillBatchBytes,
-			)
-			b.initializeFromFirstEpoch()
-		} else {
-			startSlot = resumePoint.Slot + 1
-			startIndex = resumeIndex + 1
-			previousBlock = resumePoint
-			b.logger.Info(
-				"resuming metadata backfill",
-				"component", "backfill",
-				"resume_from_slot", cp.LastSlot,
-				"tip_slot", tipSlot,
-				"batch_size", b.batchSize,
-				"batch_row_limit", DefaultBackfillBatchRows,
-				"batch_byte_limit", DefaultBackfillBatchBytes,
-			)
-			// Recover running nonce from the exact processed point so a
-			// same-slot fork cannot seed resumed nonce computation.
-			b.recoverNonce(*resumePoint)
-
-			// Set epoch tracking to resume point.
-			epochId, eraId := b.slotToEpoch(cp.LastSlot)
-			b.lastEpochId = epochId
-			b.currentEraId = eraId
-			pp := b.getPParams(epochId)
-			if pp != nil {
-				b.currentPParams = pp
-			}
-		}
-	}
-
-	var iteratorEndSlot *uint64
-	if tipBoundedByEndSlot {
-		iteratorEndSlot = &endSlot
-	}
-	it, err := b.db.CanonicalBlocksFromIndex(
-		ctx, startIndex, previousBlock, iteratorEndSlot,
-	)
-	if err != nil {
-		return fmt.Errorf("opening canonical block iterator: %w", err)
-	}
-	defer it.Close()
-	readAhead := b.startBackfillReadAhead(ctx, it.NextRaw)
-	defer readAhead.Close()
-
-	// Keep one accumulator across multiple blocks. Queued rows can be drained
-	// while the SQL transaction remains open; commits happen at complete-block
-	// boundaries.
-	b.batchTxnEstimatedBytes = 0
-	acc := b.db.NewBatchAccumulator()
-	if tracker, ok := acc.(interface{ EnableSizeTracking() }); ok {
-		tracker.EnableSizeTracking()
-	}
-	if limiter, ok := acc.(backfillBatchLimitSetter); ok {
-		limiter.SetBackfillBatchLimitCallbacks(
-			func() (int64, int) {
-				return DefaultBackfillBatchBytes, DefaultBackfillBatchRows
-			},
-			func(bytes int64) {
-				b.batchTxnEstimatedBytes += bytes
-			},
-		)
-	}
-	var batchTxn *database.Txn
-	defer func() {
-		if batchTxn != nil {
-			batchTxn.Release()
-		}
-	}()
-
-	var (
-		processedBlocks int
-		processedTxs    int
-		intervalStats   dbtypes.BackfillHotPathStats
-		// batchBlockCount tracks blocks accumulated since the last flush.
-		batchBlockCount int
-		// committed identity is the latest block durably committed by a batch.
-		committedSlot      = cp.LastSlot
-		committedIndexID   = copyIndexID(cp.LastIndexID)
-		committedBlockHash = append([]byte(nil), cp.LastBlockHash...)
-		lastLogTime        = time.Now()
-		startTime          = time.Now()
-	)
-
-	ensureBatchTxn := func() {
-		if batchTxn == nil {
-			batchTxn = b.db.Transaction(ctx, true)
-		}
-	}
-	rollbackBatch := func() {
-		if batchTxn != nil {
-			_ = batchTxn.Rollback()
-			batchTxn.Release()
-			batchTxn = nil
-		}
-		acc.Reset()
-		batchBlockCount = 0
-		b.batchTxnEstimatedBytes = 0
-	}
-	// flushBatch writes deferred rows, commits the active transaction,
-	// and releases the current batch window.
-	flushBatch := func() error {
-		if batchBlockCount == 0 {
-			return nil
-		}
-		if batchTxn == nil {
-			return errors.New("missing backfill batch transaction")
-		}
-		oldTxn := batchTxn
-		flushStart := time.Now()
-		if err := b.db.FlushBatch(acc, oldTxn); err != nil {
-			return err
-		}
-		// Track deferred metadata batch write cost.
-		intervalStats.FlushBatch += time.Since(flushStart)
-		if err := oldTxn.Commit(); err != nil {
-			return err
-		}
-		oldTxn.Release()
-		committedSlot = cp.LastSlot
-		committedIndexID = copyIndexID(cp.LastIndexID)
-		committedBlockHash = append(
-			committedBlockHash[:0], cp.LastBlockHash...,
-		)
-		acc.Reset()
-		batchTxn = nil
-		batchBlockCount = 0
-		b.batchTxnEstimatedBytes = 0
-		return nil
-	}
-	// saveCommittedCheckpoint avoids advancing resume state past rows
-	// that are still buffered in the current uncommitted batch.
-	saveCommittedCheckpoint := func() {
-		rollbackBatch()
-		currentSlot := cp.LastSlot
-		currentIndexID := cp.LastIndexID
-		currentBlockHash := cp.LastBlockHash
-		cp.LastSlot = committedSlot
-		cp.LastIndexID = copyIndexID(committedIndexID)
-		cp.LastBlockHash = append([]byte(nil), committedBlockHash...)
-		b.saveCheckpoint(cp)
-		cp.LastSlot = currentSlot
-		cp.LastIndexID = currentIndexID
-		cp.LastBlockHash = currentBlockHash
-	}
-
-	for {
-		if err := ctx.Err(); err != nil {
-			// On cancellation, flush the current batch before recording
-			// progress so resume does not skip buffered rows.
-			if fErr := flushBatch(); fErr != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"flushing backfill batch before cancellation: %w",
-					fErr,
-				)
-			}
-			b.saveCheckpoint(cp)
-			return fmt.Errorf("cancelled: %w", err)
-		}
-
-		readResult, ok := <-readAhead.results
-		if !ok {
-			break
-		}
-		if readResult.err != nil {
-			saveCommittedCheckpoint()
-			if readResult.raw == nil {
-				return fmt.Errorf("%s: %w", readResult.errStage, readResult.err)
-			}
-			return fmt.Errorf(
-				"%s at slot %d: %w",
-				readResult.errStage,
-				readResult.raw.Slot,
-				readResult.err,
-			)
-		}
-		blk := readResult.raw
-		parsedBlock := readResult.parsed
-		intervalStats.BlockReadDecode += readResult.readDecode
-		intervalStats.InputPrefetch += readResult.inputPrefetch
-		// A slice length always fits uint64 on supported platforms.
-		intervalStats.PrefetchedInputs += uint64(readResult.prefetchedInputs) //nolint:gosec
-		intervalStats.Blocks++
-		if blk.Slot > tipSlot {
-			saveCommittedCheckpoint()
-			return fmt.Errorf(
-				"canonical block at slot %d exceeds backfill tip slot %d",
-				blk.Slot, tipSlot,
-			)
-		}
-		ensureBatchTxn()
-		// Include the current block while its metadata is accumulated so row
-		// flushes use only the remaining transaction byte budget.
-		b.batchTxnEstimatedBytes += int64(len(blk.Cbor))
-
-		epochId, eraId := b.slotToEpoch(blk.Slot)
-
-		// Capture before processEpochBoundary updates
-		// lastEpochId, so the first block in each epoch
-		// is correctly marked as a nonce checkpoint.
-		isNewEpoch := epochId != b.lastEpochId
-
-		// Detect epoch boundary and update pparams
-		if isNewEpoch {
-			if err := b.resolvePParamsThrough(ctx, epochId, batchTxn); err != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"resolving protocol parameters for epoch %d: %w",
-					epochId, err,
-				)
-			}
-			b.processEpochBoundary(epochId, eraId)
-		}
-
-		var blockTxCount int
-
-		point := ocommon.NewPoint(
-			blk.Slot, blk.Hash,
-		)
-
-		// The block at the end slot is the Mithril anchor, whose
-		// block_nonce row the import seeded from the ledger state and
-		// live sync resumes from, so replay must not rewrite it.
-		if !endSlotSet || blk.Slot < endSlot {
-			if nErr := b.computeBlockNonce(
-				parsedBlock, point, eraId,
-				isNewEpoch, acc, batchTxn,
-			); nErr != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"block nonce at slot %d: %w",
-					blk.Slot, nErr,
-				)
-			}
-		}
-
-		txs := parsedBlock.Transactions()
-		if len(txs) > 0 {
-			txEraId, pp := b.blockEraParams(
-				epochId, eraId, uint(parsedBlock.Era().Id),
-			)
-			offsetStart := time.Now()
-			offsets, oErr := b.computeBlockOffsets(
-				blk.Slot, blk.Hash, blk.Cbor, parsedBlock,
-			)
-			// Track CBOR offset discovery for txs and produced UTxOs.
-			intervalStats.OffsetComputation += time.Since(offsetStart)
-			if oErr != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"computing offsets for block at slot %d: %w",
-					blk.Slot, oErr,
-				)
-			}
-			// Store transaction metadata into the shared batch
-			// instead of committing once per block.
-			if pErr := b.processBlockTxsBatched(
-				ctx, txs, point, epochId, txEraId,
-				pp, offsets, acc, batchTxn,
-				&intervalStats,
-				isFreshStart || (!legacyProgress &&
-					processedBlocks >= b.recoveryWindow()),
-			); pErr != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"processing block at slot %d: %w",
-					blk.Slot, pErr,
-				)
-			}
-			blockTxCount = len(txs)
-		}
-
-		// Common tail: update progress for every block.
-		processedTxs += blockTxCount
-		cp.LastSlot = blk.Slot
-		lastIndexID := blk.Index
-		cp.LastIndexID = &lastIndexID
-		cp.LastBlockHash = append(cp.LastBlockHash[:0], blk.Hash...)
-		processedBlocks++
-		batchBlockCount++
-
-		// Commit after the configured block window or estimated payload limit.
-		if batchBlockCount >= b.batchSize ||
-			backfillTransactionByteLimitReached(
-				b.batchTxnEstimatedBytes, acc,
-			) {
-			if err := flushBatch(); err != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"flushing backfill batch: %w", err,
-				)
-			}
-		}
-
-		if processedBlocks%b.recoveryWindow() == 0 {
-			// Periodic checkpoints must only record durable progress.
-			// Flush any partial batch first so checkpoint safety does
-			// not depend on the configured batch size dividing 1000.
-			if err := flushBatch(); err != nil {
-				saveCommittedCheckpoint()
-				return fmt.Errorf(
-					"flushing backfill batch before checkpoint: %w",
-					err,
-				)
-			}
-			checkpointStart := time.Now()
-			// Continuing past a failed save would let committed rows run
-			// beyond the recovery window of the next restart.
-			if err := b.persistCheckpoint(cp); err != nil {
-				return fmt.Errorf("saving backfill checkpoint: %w", err)
-			}
-			// Track checkpoint writes that make backfill resumable.
-			intervalStats.CheckpointWrites += time.Since(checkpointStart)
-		}
-		b.maybeLogProgress(
-			cp, processedBlocks, processedTxs,
-			tipSlot, startSlot, startTime, &lastLogTime,
-			&intervalStats, false,
-		)
-	}
-
-	// Flush the final partial batch (may be < backfillBatchSize blocks).
-	if err := flushBatch(); err != nil {
-		saveCommittedCheckpoint()
-		return fmt.Errorf("flushing final backfill batch: %w", err)
-	}
-	// Do not start the potentially expensive aggregate rebuild after a caller
-	// has canceled the backfill. Re-check after it returns as well so callers
-	// observe cancellation before the completion checkpoint is persisted.
-	if err := ctx.Err(); err != nil {
-		saveCommittedCheckpoint()
-		return err
-	}
-	// Replay has reached the anchor, where the snapshot is the ledger state.
-	// Restore before the rebuild, which attributes stake from account.pool.
-	if endSlotSet {
-		restored, err := b.restoreImportedAccountsAtAnchor(ctx, endSlot)
-		if err != nil {
-			saveCommittedCheckpoint()
-			return fmt.Errorf(
-				"restoring imported account state after backfill: %w",
-				err,
-			)
-		}
-		if restored > 0 {
-			b.logger.Info(
-				"restored imported account state at backfill anchor",
-				"component", "backfill",
-				"anchor_slot", endSlot,
-				"accounts", restored,
-			)
-		}
-	}
-	var rebuildErr error
-	if b.useRunningTotalsFinalization {
-		// Historical replay keeps the imported running UTxO totals aligned as
-		// it inserts and spends outputs. Merge the final account/delegation
-		// state into those totals instead of scanning every live UTxO again.
-		rebuildErr = b.db.RebuildRewardLiveStakeFromRunningTotals(
-			ctx,
-			tipSlot,
-			nil,
-		)
-	} else {
-		rebuildErr = b.db.RebuildRewardLiveStake(ctx, tipSlot, nil)
-	}
-	if err := rebuildErr; err != nil {
-		saveCommittedCheckpoint()
-		return fmt.Errorf(
-			"rebuilding reward live stake after backfill: %w",
-			err,
-		)
-	}
-	if err := ctx.Err(); err != nil {
-		saveCommittedCheckpoint()
-		return err
-	}
-	b.maybeLogProgress(
-		cp, processedBlocks, processedTxs,
-		tipSlot, startSlot, startTime, &lastLogTime,
-		&intervalStats, true,
-	)
-
-	cp.Completed = true
-	cp.UpdatedAt = time.Now()
-	if err := b.db.Metadata().SetBackfillCheckpoint(
-		cp, nil,
-	); err != nil {
-		return fmt.Errorf(
-			"saving final backfill checkpoint: %w", err,
-		)
-	}
-
-	elapsed := time.Since(startTime)
-	b.logger.Info(
-		"metadata backfill complete",
-		"component", "backfill",
-		"blocks_processed", processedBlocks,
-		"transactions_stored", processedTxs,
-		"elapsed", elapsed.Round(time.Second),
-		"batch_size", b.batchSize,
-		"batch_row_limit", DefaultBackfillBatchRows,
-		"batch_byte_limit", DefaultBackfillBatchBytes,
-		"skipped_utxo_offset_block_writes", b.skippedBlocks,
-		"skipped_utxo_offset_refs", b.skippedUtxoRefs,
-	)
-	return nil
+	return ret, nil
 }
 
-func (b *Backfill) computeBlockOffsets(
-	slot uint64,
-	hash, blockCbor []byte,
-	block gledger.Block,
-) (*database.BlockIngestionResult, error) {
-	if b.computeOffsets != nil {
-		return b.computeOffsets(slot, hash, blockCbor, block)
-	}
-	return database.NewBlockIndexer(slot, hash).ComputeOffsets(
-		blockCbor,
-		block,
-	)
-}
-
-// processBlockTxsBatched stores transactions into an existing database
-// transaction and flushes queued metadata rows as their batch fills.
-func (b *Backfill) processBlockTxsBatched(
+// processPreparedBlockTxs stores transactions into an existing database
+// transaction and flushes queued metadata rows as their batch fills. The rows
+// prepared for each body txs apply, in order, are used when present; nil
+// derives them in the write.
+func (b *Backfill) processPreparedBlockTxs(
 	ctx context.Context,
 	txs []lcommon.Transaction,
+	prepared []*database.PreparedTransaction,
 	point ocommon.Point,
 	epochId uint64,
 	eraId uint,
@@ -1652,46 +749,42 @@ func (b *Backfill) processBlockTxsBatched(
 	offsets *database.BlockIngestionResult,
 	acc database.BatchAccumulator,
 	txn *database.Txn,
-	stats *dbtypes.BackfillHotPathStats,
 	skipInputRecovery bool,
 ) error {
-	opts := database.BatchedTxIngestOpts{
-		SkipProducedUtxoOffsetWrites: b.immutableUtxoOffsetsTipSlot > 0 &&
-			point.Slot <= b.immutableUtxoOffsetsTipSlot,
+	stored, err := storedTransactions(txs)
+	if err != nil {
+		return err
 	}
-	if opts.SkipProducedUtxoOffsetWrites {
-		b.skippedBlocks++
-	}
-	var storageIndexOffset uint64
-	for txIndex, tx := range txs {
-		levels := dledger.TransactionLevelsForApply(tx)
-		childCount := uint64(len(levels)) - 1
-		storageBaseIndex := uint64(txIndex) + storageIndexOffset
+	var body int
+	for txIndex, st := range stored {
+		levels := st.levels
 		b.noteWitnessed(epochId, levels)
-		storageParentIndex := storageBaseIndex + childCount
-		if storageParentIndex > math.MaxUint32 {
-			return fmt.Errorf(
-				"expanded transaction index out of range: %d",
-				storageParentIndex,
-			)
-		}
-		storageIndexOffset += childCount
 		for levelIndex, level := range levels {
-			storageIndex := storageBaseIndex + uint64(levelIndex)
+			storageIndex := st.base + uint64(levelIndex)
+			var preparedLevel *database.PreparedTransaction
+			if body < len(prepared) {
+				preparedLevel = prepared[body]
+			}
+			body++
 			updateEpoch, paramUpdates := level.ProtocolParameterUpdates()
 			protocolMajor := uint64(0)
 			if versioned, ok := pp.(lcommon.PoolRuleProtocolParameters); ok {
 				protocolMajor = uint64(versioned.ProtocolMajorVersion())
 			}
-			if opts.SkipProducedUtxoOffsetWrites {
-				b.skippedUtxoRefs += uint64(len(level.Produced()))
-			}
-			setTxStart := time.Now()
 			b.indexedTxs++
 			if err := b.resetDormancyBeforeCertificates(
 				ctx, level, point, txn,
 			); err != nil {
 				return err
+			}
+			if err := b.prepareWithdrawalDebit(ctx, txn, level); err != nil {
+				return fmt.Errorf(
+					"preparing withdrawal debit at slot %d tx %d body %d: %w",
+					point.Slot,
+					txIndex,
+					levelIndex,
+					err,
+				)
 			}
 			if err := b.db.SetTransactionBatchedWithOpts(
 				ctx,
@@ -1699,13 +792,12 @@ func (b *Backfill) processBlockTxsBatched(
 				updateEpoch, paramUpdates,
 				b.calculateCertDeposits(level, eraId, pp), offsets, acc, txn,
 				database.BatchedTxIngestOpts{
-					SkipProducedUtxoOffsetWrites: opts.SkipProducedUtxoOffsetWrites,
-					SkipConsumedInputRecovery:    skipInputRecovery,
-					Stats:                        stats,
-					SkipWithdrawalWitnessWrite:   !b.delegatorInactivityEnabled,
-					HistoricalBackfill:           true,
-					DebitWithdrawals:             b.debitWithdrawals,
-					ProtocolMajor:                protocolMajor,
+					SkipConsumedInputRecovery:  skipInputRecovery,
+					SkipWithdrawalWitnessWrite: !b.delegatorInactivityEnabled,
+					HistoricalBackfill:         true,
+					DebitWithdrawals:           b.debitWithdrawals,
+					ProtocolMajor:              protocolMajor,
+					Prepared:                   preparedLevel,
 				},
 			); err != nil {
 				return fmt.Errorf(
@@ -1715,9 +807,6 @@ func (b *Backfill) processBlockTxsBatched(
 					txIndex,
 					err,
 				)
-			}
-			if stats != nil {
-				stats.SetTransactionBatched += time.Since(setTxStart)
 			}
 			if err := b.creditDirectDeposits(
 				ctx, level, point.Slot, txn,
@@ -1748,7 +837,6 @@ func (b *Backfill) processBlockTxsBatched(
 				)
 			}
 			if backfillRowBufferFull(acc) {
-				flushStart := time.Now()
 				if sizer, ok := acc.(backfillBatchByteSizer); ok {
 					b.batchTxnEstimatedBytes += sizer.EstimatedSizeBytes()
 				}
@@ -1760,9 +848,6 @@ func (b *Backfill) processBlockTxsBatched(
 						levelIndex,
 						err,
 					)
-				}
-				if stats != nil {
-					stats.FlushBatch += time.Since(flushStart)
 				}
 			}
 		}
@@ -1792,178 +877,4 @@ func (b *Backfill) creditDirectDeposits(
 	return dledger.ApplyDijkstraDirectDeposits(
 		ctx, dbadapter.New(b.db), level, slot, dbadapter.Txn(txn),
 	)
-}
-
-// persistCheckpoint writes the current backfill progress.
-func (b *Backfill) persistCheckpoint(cp *models.BackfillCheckpoint) error {
-	cp.UpdatedAt = time.Now()
-	if b.writeCheckpoint != nil {
-		return b.writeCheckpoint(cp)
-	}
-	return b.db.Metadata().SetBackfillCheckpoint(cp, nil)
-}
-
-// saveCheckpoint persists the current backfill progress on paths that are
-// already returning, where a failed write is only logged.
-func (b *Backfill) saveCheckpoint(cp *models.BackfillCheckpoint) {
-	if err := b.persistCheckpoint(cp); err != nil {
-		b.logger.Warn(
-			"failed to save backfill checkpoint",
-			"component", "backfill",
-			"error", err,
-		)
-	}
-}
-
-// maybeLogProgress logs backfill progress with rate and ETA,
-// throttled to at most once every 10 seconds unless force is true.
-func (b *Backfill) maybeLogProgress(
-	cp *models.BackfillCheckpoint,
-	processedBlocks int,
-	processedTxs int,
-	tipSlot uint64,
-	startSlot uint64,
-	startTime time.Time,
-	lastLogTime *time.Time,
-	stats *dbtypes.BackfillHotPathStats,
-	force bool,
-) {
-	now := time.Now()
-	if !force && now.Sub(*lastLogTime) < 10*time.Second {
-		return
-	}
-	*lastLogTime = now
-
-	elapsed := now.Sub(startTime)
-	blocksPerSec := float64(processedBlocks) / elapsed.Seconds()
-	var pct float64
-	if tipSlot > 0 {
-		pct = float64(cp.LastSlot) / float64(tipSlot) * 100
-	}
-
-	attrs := []any{
-		"component", "backfill",
-		"slot", cp.LastSlot,
-		"blocks", processedBlocks,
-		"transactions", processedTxs,
-		"blocks_per_sec", fmt.Sprintf("%.0f", blocksPerSec),
-		"progress", fmt.Sprintf("%.1f%%", pct),
-	}
-	if stats != nil {
-		attrs = appendBackfillStatsAttrs(attrs, *stats)
-		if b.onProgress != nil {
-			b.onProgress(BackfillProgress{
-				Slot:            cp.LastSlot,
-				TipSlot:         tipSlot,
-				ProcessedBlocks: processedBlocks,
-				ProcessedTxs:    processedTxs,
-				BlocksPerSecond: blocksPerSec,
-				ProgressPercent: pct,
-				Stats:           *stats,
-			})
-		}
-		stats.Reset()
-	}
-
-	slotsProcessed := cp.LastSlot - startSlot
-	if blocksPerSec > 0 && slotsProcessed > 0 &&
-		cp.LastSlot < tipSlot {
-		remainingSlots := float64(tipSlot - cp.LastSlot)
-		remainingBlocks := remainingSlots *
-			float64(processedBlocks) /
-			float64(slotsProcessed)
-		if remainingBlocks > 0 {
-			etaSec := remainingBlocks / blocksPerSec
-			eta := time.Duration(etaSec) * time.Second
-			attrs = append(
-				attrs, "eta", eta.Round(time.Second),
-			)
-		}
-	}
-
-	b.logger.Info("backfill progress", attrs...)
-}
-
-// appendBackfillStatsAttrs adds interval hot-path counters to progress logs.
-func appendBackfillStatsAttrs(
-	attrs []any,
-	stats dbtypes.BackfillHotPathStats,
-) []any {
-	return append(
-		attrs,
-		"interval_blocks",
-		stats.Blocks,
-		"interval_txs",
-		stats.Txs,
-		"interval_utxos",
-		stats.Utxos,
-		"interval_input_refs",
-		stats.InputRefs,
-		"blob_tx_offset_writes",
-		stats.BlobTxOffsetWrites,
-		"blob_utxo_offset_writes",
-		stats.BlobUtxoOffsetWrites,
-		"skipped_utxo_offsets",
-		stats.SkippedUtxoOffsets,
-		"prefetched_inputs",
-		stats.PrefetchedInputs,
-		"address_txs",
-		stats.AddressTxs,
-		"witnesses",
-		stats.Witnesses,
-		"witness_scripts",
-		stats.WitnessScripts,
-		"scripts",
-		stats.Scripts,
-		"plutus_data",
-		stats.PlutusData,
-		"redeemers",
-		stats.Redeemers,
-		"utxo_spends",
-		stats.UtxoSpends,
-		"collateral_returns",
-		stats.CollateralRets,
-		"certificates",
-		stats.Certificates,
-		"metadata_labels",
-		stats.MetadataLabels,
-		"pparam_updates",
-		stats.PParamUpdates,
-		"block_read_decode_ms",
-		stats.BlockReadDecode.Milliseconds(),
-		"input_prefetch_ms",
-		stats.InputPrefetch.Milliseconds(),
-		"offset_compute_ms",
-		stats.OffsetComputation.Milliseconds(),
-		"blob_offset_write_ms",
-		stats.BlobOffsetWrites.Milliseconds(),
-		"set_transaction_batched_ms",
-		stats.SetTransactionBatched.Milliseconds(),
-		"consumed_input_recovery_ms",
-		stats.ConsumedInputRecovery.Milliseconds(),
-		"utxo_address_lookup_ms",
-		stats.UtxoAddressLookup.Milliseconds(),
-		"address_index_ms",
-		stats.AddressIndex.Milliseconds(),
-		"flush_batch_ms",
-		stats.FlushBatch.Milliseconds(),
-		"checkpoint_write_ms",
-		stats.CheckpointWrites.Milliseconds(),
-	)
-}
-
-// canonicalCheckpointPoint resolves the canonical block point stored at index.
-func (b *Backfill) canonicalCheckpointPoint(
-	ctx context.Context,
-	index uint64,
-) (ocommon.Point, error) {
-	var point ocommon.Point
-	err := b.db.BlobTxn(false).Do(func(txn *database.Txn) error {
-		var identityErr error
-		point, identityErr = database.CanonicalBlockIdentityAtIndexTxn(
-			ctx, txn, index,
-		)
-		return identityErr
-	})
-	return point, err
 }

@@ -27,7 +27,7 @@ func TestPostgresUtxoStakingIndexesPartial(t *testing.T) {
 	store := newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema)
 	check := func() {
 		t.Helper()
-		for _, name := range []string{"idx_utxo_staking_key", "idx_utxo_staking_deleted_amount"} {
+		for _, name := range []string{"idx_utxo_staking_key", "idx_utxo_staking_amount"} {
 			var definition string
 			require.NoError(
 				t,
@@ -48,7 +48,7 @@ func TestMySQLUtxoStakingIndexesStayFull(t *testing.T) {
 	store := newIntegrationSQLStore(t, "mysql", dsn, "mysql", database)
 	check := func() {
 		t.Helper()
-		for name, want := range map[string]string{"idx_utxo_staking_key": "staking_key", "idx_utxo_staking_deleted_amount": "credential_tag,staking_key,deleted_slot,amount"} {
+		for name, want := range map[string]string{"idx_utxo_staking_key": "staking_key", "idx_utxo_staking_amount": "credential_tag,staking_key,amount"} {
 			var columns string
 			require.NoError(
 				t,

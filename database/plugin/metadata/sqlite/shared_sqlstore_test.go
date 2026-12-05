@@ -236,6 +236,7 @@ func TestSharedStoreDeferredIndexLifecycle(t *testing.T) {
 		metadata.ProviderDependencies{},
 	)
 	require.NoError(t, err)
+	require.NoError(t, seedMigratedMemory(writeDB, ""))
 	require.NoError(t, store.Start(context.Background()))
 	t.Cleanup(func() {
 		require.NoError(t, store.Close())
@@ -584,8 +585,6 @@ func TestSharedSQLStoreDrepParity(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	_, err = store.RewardLiveStakeNeedsBackfill(nil)
-	require.NoError(t, err)
 	require.NoError(t, store.RebuildRewardLiveStake(88, nil))
 	gotLiveStakeAfterRebuild, err := store.GetLiveStakeInputsForPools(
 		[][]byte{[]byte("pool-a")},
@@ -695,6 +694,7 @@ func newCoreModeSQLStore(t *testing.T) (*sqlstore.Store, *sql.DB) {
 		metadata.ProviderDependencies{StorageMode: types.StorageModeCore},
 	)
 	require.NoError(t, err)
+	require.NoError(t, seedMigratedMemory(writeDB, types.StorageModeCore))
 	require.NoError(t, store.Start(t.Context()))
 	t.Cleanup(func() {
 		// Logged rather than asserted: require calls FailNow, which stops
@@ -870,7 +870,7 @@ func TestTransactionForeignKeyChildColumnsAreIndexed(t *testing.T) {
 	named := []child{
 		{"applied_transaction", "tx_id"},
 		{"utxo", "tx_id"},
-		{"utxo", "spent_at_tx_id"},
+		{"utxo_spend", "spender_tx_id"},
 		{"utxo", "collateral_return_for_tx_id"},
 		{"utxo_reference_edge", "tx_id"},
 		{"utxo_collateral_edge", "tx_id"},
@@ -917,7 +917,7 @@ ORDER BY m.name, fk."from"`)
 	}
 	require.Subset(t, declared(), []child{
 		{"utxo", "tx_id"},
-		{"utxo", "spent_at_tx_id"},
+		{"utxo_spend", "spender_tx_id"},
 		{"utxo", "collateral_return_for_tx_id"},
 		{"applied_transaction", "tx_id"},
 	}, "the schema must declare the utxo foreign keys to transaction(id)")
@@ -1244,10 +1244,11 @@ func newSharedSQLStore(
 		metadata.ProviderDependencies{},
 	)
 	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
 	t.Cleanup(func() {
 		require.NoError(t, store.Close())
 	})
+	require.NoError(t, seedMigratedMemory(writeDB, ""))
+	require.NoError(t, store.Start(t.Context()))
 	return store, writeDB
 }
 
@@ -1271,10 +1272,11 @@ func newSharedSQLStoreWithParameterLimit(
 		smallLimitDialect{Dialect: sqlstore.SQLiteDialect(), limit: limit},
 	)
 	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
 	t.Cleanup(func() {
 		require.NoError(t, store.Close())
 	})
+	require.NoError(t, seedMigratedMemory(writeDB, ""))
+	require.NoError(t, store.Start(t.Context()))
 	return store, writeDB
 }
 
@@ -1721,11 +1723,15 @@ var transactionWitnessCleanupIndexes = map[string]string{
 // newAPIModeSQLStore opens an API-mode store on its own data directory. Only
 // API mode writes the witness tables at all, so it is the only mode where the
 // cleanup deletes run.
-func newAPIModeSQLStore(t *testing.T) (*sqlstore.Store, *sql.DB) {
+func newAPIModeSQLStore(
+	t *testing.T, guard metadata.StatementGuard,
+) (*sqlstore.Store, *sql.DB) {
 	t.Helper()
 	store, writeDB, _, err := openSQLStore(
 		Config{},
-		metadata.ProviderDependencies{StorageMode: types.StorageModeAPI},
+		metadata.ProviderDependencies{
+			StorageMode: types.StorageModeAPI, StatementGuard: guard,
+		},
 	)
 	require.NoError(t, err)
 	require.NoError(t, store.Start(t.Context()))
@@ -1813,12 +1819,49 @@ SELECT hash, id FROM "transaction" WHERE id >= ? AND id < ?`,
 	require.NoError(t, err)
 }
 
-// requireWitnessCleanupIndexed asserts that every witness-table idempotency
-// delete resolves transaction_id through its index, quoting the plan and the
-// caller's stage description when it does not.
-func requireWitnessCleanupIndexed(t *testing.T, db *sql.DB, when string) {
+type witnessCleanupStatements struct {
+	mu      sync.Mutex
+	queries map[string]struct{}
+}
+
+const witnessCleanupStatementPrefix = "-- name: DeleteTransactionWitnessByTransaction :exec\nDELETE FROM "
+
+func (s *witnessCleanupStatements) CheckStatement(query string) error {
+	if strings.HasPrefix(query, witnessCleanupStatementPrefix) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.queries[query] = struct{}{}
+	}
+	return nil
+}
+
+// requireWitnessCleanupIndexed replays a transaction and checks the actual
+// witness deletes against SQLite's query planner.
+func requireWitnessCleanupIndexed(
+	t *testing.T,
+	store *sqlstore.Store,
+	db *sql.DB,
+	cleanup *witnessCleanupStatements,
+	when string,
+) {
 	t.Helper()
-	for _, table := range sqlstore.TransactionWitnessTables() {
+	tx := &mockTransaction{hash: lcommon.Blake2b256{0xf8}, isValid: true}
+	point := ocommon.NewPoint(7, bytes.Repeat([]byte{0xf9}, 32))
+	for range 2 {
+		txn := store.Transaction(t.Context())
+		defer txn.Rollback() //nolint:errcheck
+		require.NoError(t, store.SetTransaction(
+			tx, point, 0, nil, false, txn, 0,
+		))
+		require.NoError(t, txn.Commit())
+	}
+	cleanup.mu.Lock()
+	defer cleanup.mu.Unlock()
+	require.Len(t, cleanup.queries, len(transactionWitnessCleanupIndexes))
+	for query := range cleanup.queries {
+		target := strings.TrimPrefix(query, witnessCleanupStatementPrefix)
+		table, ok := strings.CutSuffix(target, " WHERE transaction_id = ?")
+		require.True(t, ok, "unexpected witness cleanup statement: %q", query)
 		index, ok := transactionWitnessCleanupIndexes[table]
 		require.True(
 			t,
@@ -1831,7 +1874,7 @@ func requireWitnessCleanupIndexed(t *testing.T, db *sql.DB, when string) {
 		plan := queryPlan(
 			t,
 			db,
-			sqlstore.TransactionWitnessCleanupSQL(table),
+			query,
 			1,
 		)
 		// SQLite reports a covering index as "USING COVERING INDEX",
@@ -1924,7 +1967,8 @@ func TestRetainedIndexesRepairPreChangeDeferredCycle(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			store, db := newAPIModeSQLStore(t)
+			cleanup := &witnessCleanupStatements{queries: make(map[string]struct{})}
+			store, db := newAPIModeSQLStore(t, cleanup)
 			seedWitnessRows(t, db, 0, 5)
 			seedPreChangeDeferredCycle(t, db)
 
@@ -1939,7 +1983,7 @@ func TestRetainedIndexesRepairPreChangeDeferredCycle(t *testing.T) {
 					index,
 				)
 			}
-			requireWitnessCleanupIndexed(t, db, "after "+name)
+			requireWitnessCleanupIndexed(t, store, db, cleanup, "after "+name)
 		})
 	}
 }
@@ -1952,7 +1996,7 @@ func TestBuildDeferredIndexesKeepsMarkerUntilRetainedIndexesExist(
 	t *testing.T,
 ) {
 	t.Parallel()
-	store, db := newAPIModeSQLStore(t)
+	store, db := newAPIModeSQLStore(t, nil)
 	seedPreChangeDeferredCycle(t, db)
 
 	pending, err := store.HasDeferredIndexesPending()
@@ -2184,8 +2228,9 @@ func TestSharedSQLStoreTransactionMetadataCollisionIsNullable(t *testing.T) {
 			metadata.ProviderDependencies{StorageMode: types.StorageModeAPI},
 		)
 		require.NoError(t, err)
-		require.NoError(t, store.Start(t.Context()))
 		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		require.NoError(t, seedMigratedMemory(writeDB, types.StorageModeAPI))
+		require.NoError(t, store.Start(t.Context()))
 		return store, writeDB
 	}()
 	archive := testutil.NewPayloadArchive()
@@ -2921,10 +2966,11 @@ func TestSharedSQLStoreStorageModeTransactionParity(t *testing.T) {
 				metadata.ProviderDependencies{StorageMode: mode},
 			)
 			require.NoError(t, err)
-			require.NoError(t, store.Start(t.Context()))
 			t.Cleanup(func() {
 				require.NoError(t, store.Close())
 			})
+			require.NoError(t, seedMigratedMemory(raw, mode))
+			require.NoError(t, store.Start(t.Context()))
 			exercise := func(
 				store *sqlstore.Store,
 				db *sql.DB,
@@ -3476,7 +3522,127 @@ func TestWriteConnectionKeepsTempStoreInMemory(t *testing.T) {
 		return v
 	}
 	require.Equal(t, tempStoreMemory, tempStore(writeDB),
-		"write connection must keep statement journals in memory")
+		"write connection must keep statement journals in memory after startup")
+	require.NoError(t, store.DropDeferredIndexesContext(t.Context()))
+	require.NoError(t, store.BuildDeferredIndexesContext(t.Context()))
+	require.Equal(t, tempStoreMemory, tempStore(writeDB),
+		"write connection must keep statement journals in memory after index rebuild")
 	require.NotEqual(t, tempStoreMemory, tempStore(readDB),
 		"read pool must not hold temporaries in memory")
+}
+
+// cache_size is per connection and the memory map is shared through the OS
+// page cache, so the write connection and every read connection must each
+// carry the sizes resolved for their role and storage mode.
+func TestSQLiteMemoryPragmasReachEachPool(t *testing.T) {
+	t.Parallel()
+	const (
+		kib            = 1024
+		mib            = 1 << 20
+		readPoolConns  = 3
+		cacheSizeQuery = "PRAGMA cache_size"
+		mmapSizeQuery  = "PRAGMA mmap_size"
+	)
+	cases := []struct {
+		name          string
+		config        Config
+		storageMode   string
+		writeCacheKiB int64
+		readCacheKiB  int64
+		mmapBytes     int64
+	}{
+		{
+			name:          "core defaults",
+			storageMode:   types.StorageModeCore,
+			writeCacheKiB: 128 * kib,
+			readCacheKiB:  32 * kib,
+			mmapBytes:     256 * mib,
+		},
+		{
+			name:          "api defaults",
+			storageMode:   types.StorageModeAPI,
+			writeCacheKiB: 256 * kib,
+			readCacheKiB:  32 * kib,
+			mmapBytes:     1024 * mib,
+		},
+		{
+			name: "configured",
+			config: Config{
+				WriteCacheSizeMb: 300,
+				ReadCacheSizeMb:  7,
+				MmapSizeMb:       64,
+			},
+			storageMode:   types.StorageModeAPI,
+			writeCacheKiB: 300 * kib,
+			readCacheKiB:  7 * kib,
+			mmapBytes:     64 * mib,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := tc.config
+			cfg.DataDir = t.TempDir()
+			store, writeDB, readDB, err := openSQLStore(
+				cfg,
+				metadata.ProviderDependencies{
+					StorageMode:    tc.storageMode,
+					MaxConnections: readPoolConns,
+				},
+			)
+			require.NoError(t, err)
+			require.NoError(t, store.Start(t.Context()))
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+			pragma := func(conn *sql.Conn, query string) int64 {
+				t.Helper()
+				var v int64
+				require.NoError(t, conn.QueryRowContext(
+					t.Context(), query,
+				).Scan(&v))
+				return v
+			}
+
+			writeConn, err := writeDB.Conn(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, -tc.writeCacheKiB, pragma(writeConn, cacheSizeQuery),
+				"write connection cache_size")
+			require.Equal(t, tc.mmapBytes, pragma(writeConn, mmapSizeQuery),
+				"write connection mmap_size")
+			require.NoError(t, writeConn.Close())
+
+			// Hold every read connection at once so each is a distinct
+			// connection rather than the same idle one reused.
+			readConns := make([]*sql.Conn, 0, readPoolConns)
+			t.Cleanup(func() {
+				for _, conn := range readConns {
+					_ = conn.Close()
+				}
+			})
+			for range readPoolConns {
+				conn, err := readDB.Conn(t.Context())
+				require.NoError(t, err)
+				readConns = append(readConns, conn)
+			}
+			for i, conn := range readConns {
+				require.Equal(t, -tc.readCacheKiB, pragma(conn, cacheSizeQuery),
+					"read connection %d cache_size", i)
+				require.Equal(t, tc.mmapBytes, pragma(conn, mmapSizeQuery),
+					"read connection %d mmap_size", i)
+			}
+		})
+	}
+}
+
+func TestOpenSQLStoreRejectsOversizedMemorySizes(t *testing.T) {
+	t.Parallel()
+	for _, cfg := range []Config{
+		{WriteCacheSizeMb: maxSQLiteMemorySizeMb + 1},
+		{ReadCacheSizeMb: maxSQLiteMemorySizeMb + 1},
+		{MmapSizeMb: maxSQLiteMemorySizeMb + 1},
+	} {
+		cfg.DataDir = t.TempDir()
+		_, _, _, err := openSQLStore(cfg, metadata.ProviderDependencies{})
+		require.ErrorContains(t, err, "exceeds maximum")
+	}
 }

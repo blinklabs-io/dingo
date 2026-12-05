@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -32,6 +33,10 @@ import (
 // keeps it equal through trackDRepPower, which compares each touched
 // credential's pending amounts before and after; a sweep over outputs with no
 // bounded credential set rebuilds the epochs it touched.
+//
+// drep_expiring_pending_credit splits the part of each row that comes from
+// accounts with a nonzero expiration_epoch by that epoch, and is kept by the
+// same writers, as drep_expiring_power is for drep_voting_power.
 
 type pendingKey struct {
 	epoch int64
@@ -65,21 +70,144 @@ func (s drepPowerOps) castType() string {
 	}
 }
 
+// maxUnfoldedCreditEpochs bounds the epoch list a pending-credit read binds.
+// Unfolded credits sit in the few rounds compaction keeps unfolded, so a
+// longer list means the compaction is behind; the read then names no epoch.
+const maxUnfoldedCreditEpochs = 64
+
+// unfoldedCreditEpochs is the distinct epochs that hold an unfolded credit,
+// or all when there are more than maxUnfoldedCreditEpochs of them.
+type unfoldedCreditEpochs struct {
+	list []any
+	all  bool
+}
+
+// none reports that no epoch holds an unfolded credit.
+func (e unfoldedCreditEpochs) none() bool { return !e.all && len(e.list) == 0 }
+
+// readUnfoldedCreditEpochs finds the distinct epochs holding an unfolded
+// credit by seeking idx_reward_account_output_pending_round for the next
+// epoch above the last, one seek per epoch. The equality form of the flags
+// makes them the index prefix; reading the range instead would visit every
+// unfolded credit.
+func (s drepPowerOps) readUnfoldedCreditEpochs(
+	ctx context.Context,
+	db queryer,
+) (unfoldedCreditEpochs, error) {
+	var out unfoldedCreditEpochs
+	query := s.dialect.Rebind(unfoldedEpochProbeSQL)
+	after := int64(-1)
+	for {
+		next, err := s.nextUnfoldedCreditEpoch(ctx, db, query, after)
+		if err != nil {
+			if missingTable(err) {
+				return out, nil
+			}
+			return out, fmt.Errorf("read unfolded credit epochs: %w", err)
+		}
+		if !next.Valid {
+			return out, nil
+		}
+		if len(out.list) == maxUnfoldedCreditEpochs {
+			return unfoldedCreditEpochs{all: true}, nil
+		}
+		out.list = append(out.list, next.Int64)
+		after = next.Int64
+	}
+}
+
+// unfoldedEpochProbeSQL is the next epoch above a bound that holds an
+// unfolded credit.
+const unfoldedEpochProbeSQL = `SELECT MIN(epoch) FROM reward_account_output
+WHERE spendable = TRUE AND guarded = FALSE AND folded = FALSE AND epoch > ?`
+
+// nextUnfoldedCreditEpoch runs unfoldedEpochProbeSQL through the
+// transaction's statement cache, which prepares it once however many epochs
+// are probed.
+func (s drepPowerOps) nextUnfoldedCreditEpoch(
+	ctx context.Context,
+	db queryer,
+	query string,
+	after int64,
+) (sql.NullInt64, error) {
+	var next sql.NullInt64
+	rows, err := s.store.queryBatch(ctx, db, query, after)
+	if err != nil {
+		return next, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		if err := rows.Scan(&next); err != nil {
+			return next, err
+		}
+	}
+	return next, rows.Err()
+}
+
+// pendingByEpochQuery sums the unfolded credits of the credentials predicate
+// names by round epoch, and returns the query with its arguments. With epochs
+// it also names each epoch that holds an unfolded credit, so
+// idx_reward_account_output_credential_epoch is searched on (credential, epoch)
+// instead of returning each credential's whole history of folded credits to
+// be fetched and discarded.
+//
+// SQLite searches the index on (credential, epoch) only while its statistics
+// count a credential's history as long. Statistics taken early in a sync
+// count a few rows a credential, and SQLite then searches on the credential
+// alone and filters the epoch per row, which reads hundreds of rows a
+// credential by the later epochs. On SQLite the epochs therefore drive an
+// outer loop (CROSS JOIN fixes the order), so each search has an epoch to
+// match, and the index is named so that a pending-round search, which stale
+// statistics also favour, is not chosen in its place.
+func (s drepPowerOps) pendingByEpochQuery(
+	predicate string,
+	predicateArgs []any,
+	epochs []any,
+) (string, []any) {
+	sum := `SELECT credential_tag, staking_key, epoch,
+       SUM(CAST(amount AS ` + s.castType() + `))`
+	group := `
+GROUP BY credential_tag, staking_key, epoch`
+	if len(epochs) > 0 && s.dialect.Name() == "sqlite" {
+		args := make([]any, 0, len(epochs)+len(predicateArgs))
+		args = append(args, epochs...)
+		args = append(args, predicateArgs...)
+		return `WITH unfolded_round(round_epoch) AS (VALUES ` +
+			strings.TrimSuffix(strings.Repeat("(?),", len(epochs)), ",") + `)
+` + sum + `
+FROM unfolded_round CROSS JOIN reward_account_output
+    INDEXED BY idx_reward_account_output_credential_epoch
+WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate + `
+  AND epoch = round_epoch` + group, args
+	}
+	query := sum + `
+FROM reward_account_output
+WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate
+	args := predicateArgs
+	if len(epochs) > 0 {
+		query += ` AND epoch IN (` + bindPlaceholders(len(epochs)) + `)`
+		args = append(args, epochs...)
+	}
+	return query + group, args
+}
+
 // readPendingByEpoch adds the pending credits of refs, which share one
 // credential tag, by round epoch to the accounts of out that contribute.
 func (s drepPowerOps) readPendingByEpoch(
 	ctx context.Context,
 	db queryer,
 	refs []models.StakeCredentialRef,
+	epochs unfoldedCreditEpochs,
 	out map[string]accountPower,
 ) error {
-	predicate, args := credentialRefsPredicate("credential_tag", "staking_key", refs)
-	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-		`SELECT credential_tag, staking_key, epoch,
-       SUM(CAST(amount AS `+s.castType()+`))
-FROM reward_account_output
-WHERE `+predicate+` AND `+credentialUnfoldedRewardCreditPredicate+`
-GROUP BY credential_tag, staking_key, epoch`), args...)
+	if epochs.none() {
+		return nil
+	}
+	predicate, predicateArgs := paddedCredentialRefsPredicate(
+		"credential_tag", "staking_key", refs, s.credentialChunk(),
+	)
+	query, args := s.pendingByEpochQuery(predicate, predicateArgs, epochs.list)
+	rows, err := s.store.queryBatch(ctx, db, s.dialect.Rebind(query), args...)
 	if err != nil {
 		if missingTable(err) {
 			return nil
@@ -110,6 +238,25 @@ GROUP BY credential_tag, staking_key, epoch`), args...)
 // flushDRepPending adds the batch's differences to drep_pending_credit in
 // multi-row upserts and drops the rows that net to zero.
 func (s drepPowerOps) flushDRepPending(
+	ctx context.Context,
+	db queryer,
+	batch drepPendingBatch,
+) error {
+	totals := drepPendingBatch{}
+	expiring := drepPendingBatch{}
+	for key, delta := range batch {
+		totals[pendingKey{epoch: key.epoch, key: key.key.powerRow()}] += delta
+		if key.key.exp > 0 {
+			expiring[key] += delta
+		}
+	}
+	if err := s.flushDRepPendingTotals(ctx, db, totals); err != nil {
+		return err
+	}
+	return s.flushDRepExpiringPending(ctx, db, expiring)
+}
+
+func (s drepPowerOps) flushDRepPendingTotals(
 	ctx context.Context,
 	db queryer,
 	batch drepPendingBatch,
@@ -154,12 +301,65 @@ func (s drepPowerOps) flushDRepPending(
 			return fmt.Errorf("update drep pending credit: %w", err)
 		}
 	}
-	return s.deleteZeroPending(ctx, db, epochs)
+	return s.deleteZeroPending(ctx, db, "drep_pending_credit", epochs)
+}
+
+// flushDRepExpiringPending adds the batch's differences to
+// drep_expiring_pending_credit and drops the rows that net to zero.
+func (s drepPowerOps) flushDRepExpiringPending(
+	ctx context.Context,
+	db queryer,
+	batch drepPendingBatch,
+) error {
+	keys := make([]pendingKey, 0, len(batch))
+	epochs := map[int64]struct{}{}
+	for key, delta := range batch {
+		if delta == 0 {
+			continue
+		}
+		keys = append(keys, key)
+		epochs[key.epoch] = struct{}{}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	const columns = 5
+	rowsPerStatement := max(1, s.dialect.ParameterLimit()/columns)
+	for start := 0; start < len(keys); start += rowsPerStatement {
+		end := min(start+rowsPerStatement, len(keys))
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO drep_expiring_pending_credit " +
+			"(epoch, drep_type, drep, expiration_epoch, amount) VALUES ")
+		args := make([]any, 0, (end-start)*columns)
+		for i, key := range keys[start:end] {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("(?, ?, ?, ?, ?)")
+			args = append(args, key.epoch, key.key.typ, []byte(key.key.drep),
+				key.key.exp, batch[key])
+		}
+		if s.dialect.Name() == "mysql" {
+			sb.WriteString(" AS n ON DUPLICATE KEY UPDATE " +
+				"amount = drep_expiring_pending_credit.amount + n.amount")
+		} else {
+			sb.WriteString(" ON CONFLICT (epoch, drep_type, drep, expiration_epoch) DO UPDATE SET " +
+				"amount = drep_expiring_pending_credit.amount + excluded.amount")
+		}
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(sb.String()), args...); err != nil {
+			if missingTable(err) {
+				return nil
+			}
+			return fmt.Errorf("update drep expiring pending credit: %w", err)
+		}
+	}
+	return s.deleteZeroPending(ctx, db, "drep_expiring_pending_credit", epochs)
 }
 
 func (s drepPowerOps) deleteZeroPending(
 	ctx context.Context,
 	db queryer,
+	table string,
 	epochs map[int64]struct{},
 ) error {
 	if len(epochs) == 0 {
@@ -177,7 +377,7 @@ func (s drepPowerOps) deleteZeroPending(
 			args = append(args, e)
 		}
 		if _, err := db.ExecContext(ctx, s.dialect.Rebind(
-			"DELETE FROM drep_pending_credit WHERE amount = 0 AND epoch IN ("+
+			"DELETE FROM "+table+" WHERE amount = 0 AND epoch IN ("+
 				bindPlaceholders(len(args))+")"), args...); err != nil {
 			return fmt.Errorf("delete empty drep pending credit: %w", err)
 		}
@@ -205,9 +405,11 @@ func (s drepPowerOps) rebuildDRepPendingEpochs(
 		for i, e := range part {
 			args[i] = e
 		}
-		for _, statement := range migrations.DRepPendingCreditRebuildSQL(
-			s.dialect.Name(), len(part),
-		) {
+		statements := append(
+			migrations.DRepPendingCreditRebuildSQL(s.dialect.Name(), len(part)),
+			migrations.DRepExpiringPendingRebuildSQL(s.dialect.Name(), len(part))...,
+		)
+		for _, statement := range statements {
 			if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement), args...); err != nil {
 				if missingTable(err) {
 					return nil
@@ -268,6 +470,20 @@ func (s drepPowerOps) rebuildDRepPendingAll(ctx context.Context, db queryer) err
 				return nil
 			}
 			return fmt.Errorf("rebuild drep pending credit: %w", err)
+		}
+	}
+	return s.rebuildDRepExpiringPendingAll(ctx, db)
+}
+
+// rebuildDRepExpiringPendingAll recomputes every epoch of
+// drep_expiring_pending_credit.
+func (s drepPowerOps) rebuildDRepExpiringPendingAll(ctx context.Context, db queryer) error {
+	for _, statement := range migrations.DRepExpiringPendingRebuildSQL(s.dialect.Name(), 0) {
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(statement)); err != nil {
+			if missingTable(err) {
+				return nil
+			}
+			return fmt.Errorf("rebuild drep expiring pending credit: %w", err)
 		}
 	}
 	return nil

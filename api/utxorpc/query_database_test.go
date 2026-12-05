@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
@@ -131,6 +132,13 @@ func (d *recordingQueryDB) UtxosByAddressBoundedPage(
 	return models.UtxoAddressPage{}, nil
 }
 
+func (d *recordingQueryDB) UtxoByRefIncludingSpent(
+	context.Context, []byte, uint32,
+) (*models.Utxo, error) {
+	d.refs++
+	return nil, database.ErrUtxoNotFound
+}
+
 func (d *recordingQueryDB) Tip() (ochainsync.Tip, error) { return d.tip, d.tipErr }
 
 func (d *recordingQueryDB) Ready(kind indexerdb.Kind) (bool, error) {
@@ -184,6 +192,14 @@ func (s stubQueryDatabase) UtxosByAddressBoundedPage(
 	}).UtxosByAddressBoundedPage(ctx, q, maxCandidates, maxBytes)
 }
 
+// UtxoByRefIncludingSpent finds nothing: the ledger stub, which input
+// resolution asks first, holds every output these tests know.
+func (stubQueryDatabase) UtxoByRefIncludingSpent(
+	context.Context, []byte, uint32,
+) (*models.Utxo, error) {
+	return nil, database.ErrUtxoNotFound
+}
+
 func (s stubQueryDatabase) Tip() (ochainsync.Tip, error) {
 	return s.ls.Tip(), nil
 }
@@ -234,10 +250,11 @@ func TestQueryServiceReadsTheQueryDatabase(t *testing.T) {
 	require.Equal(t, uint64(77), search.Msg.GetLedgerTip().GetSlot())
 	require.Equal(t, uint64(9), search.Msg.GetLedgerTip().GetHeight())
 
-	_, err = srv.ReadUtxos(ctx, connect.NewRequest(&query.ReadUtxosRequest{
+	read, err := srv.ReadUtxos(ctx, connect.NewRequest(&query.ReadUtxosRequest{
 		Keys: []*query.TxoRef{{Hash: hash, Index: 0}},
 	}))
-	require.Error(t, err, "the store holds no such UTxO")
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems(), "the store holds no such UTxO")
 	require.Equal(t, 1, db.refs)
 
 	_, err = srv.ReadTx(
@@ -397,10 +414,17 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
 	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
-	_, err = cli.ReadUtxos(ctx, connect.NewRequest(
+	read, err = cli.ReadUtxos(ctx, connect.NewRequest(
 		&query.ReadUtxosRequest{Keys: []*query.TxoRef{spentRef}},
 	))
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.Empty(t, read.Msg.GetItems())
+	read, err = cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{spentRef, liveRef}},
+	))
+	require.NoError(t, err)
+	require.Len(t, read.Msg.GetItems(), 1)
+	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
 
 	// Paging over an address returns its live outputs in reference order,
 	// each once, and never the spent one.

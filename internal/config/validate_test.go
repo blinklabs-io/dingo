@@ -1361,6 +1361,14 @@ func TestValidateMithrilServer(t *testing.T) {
 			wantErr: "mithril.server.aggregator.genesisSigningKeyFile",
 		},
 		{
+			name: "enabled mithril aggregator needs a stake distribution",
+			modify: func(c *Config) {
+				c.Mithril.Server.Aggregator = validMithrilAggregator()
+				c.Mithril.Server.Aggregator.StakeDistributionFile = ""
+			},
+			wantErr: "mithril.server.aggregator.stakeDistributionFile",
+		},
+		{
 			name: "enabled mithril aggregator permits anonymous requests",
 			modify: func(c *Config) {
 				c.Mithril.Server.Aggregator = validMithrilAggregator()
@@ -1754,6 +1762,7 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 	tests := []struct {
 		name    string
 		dest    string
+		backup  string
 		wantErr string
 	}{
 		{name: "empty is fine, no cloud mirroring configured", dest: ""},
@@ -1766,6 +1775,16 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 			name:    "well-formed gcs URI",
 			dest:    "gcs://bucket/prefix",
 			wantErr: unsupportedCloudSchemeTestError("gcs"),
+		},
+		{
+			name:   "external s3 provider is usable in every build",
+			dest:   "s3://bucket/prefix",
+			backup: "s3",
+		},
+		{
+			name:   "custom external provider scheme",
+			dest:   "backup://bucket/prefix",
+			backup: "backup",
 		},
 		{
 			name:    "typoed scheme",
@@ -1792,6 +1811,7 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := validTestConfig()
 			cfg.DatabaseLifecycle.SnapshotCloudDestination = tt.dest
+			cfg.Plugins.Storage.Backup.Provider = tt.backup
 			if tt.dest != "" {
 				cfg.DatabaseLifecycle.SnapshotTrustKeyFile =
 					"snapshot-trust.key"
@@ -2544,6 +2564,7 @@ func validMithrilAggregator() MithrilAggregatorConfig {
 		M:                     40,
 		PhiF:                  0.5,
 		GenesisSigningKeyFile: "genesis.skey",
+		StakeDistributionFile: "stake.json",
 		OperatorTokenFile:     "operator.token",
 	}
 }

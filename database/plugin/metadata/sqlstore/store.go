@@ -53,7 +53,7 @@ type Config struct {
 	ScratchDir string
 	// SQLiteOverlayInsertRows opts an eager-preparing SQLite provider into
 	// wider overlay INSERTs after transaction-local limit and trigger checks.
-	// Zero retains the dialect's parameter bound; the maximum is 2047 rows.
+	// Zero retains the dialect's parameter bound; the maximum is MaxSQLiteOverlayInsertRows.
 	SQLiteOverlayInsertRows int
 	// LazyHotStatements defers preparing the hot-statement cache from Start
 	// to the first use on the write pool or in each transaction. It is off by
@@ -162,10 +162,6 @@ type Config struct {
 // Store owns the shared database/sql pools. Provider packages own DSN and
 // driver selection; metadata behavior belongs here.
 type Store struct {
-	// spendMu guards spends, the outputs this store inserted that a later
-	// spend can address by row id (see spendCache).
-	spendMu                 sync.Mutex
-	spends                  spendCache
 	sqlitePath              string
 	scratchDir              string
 	sqliteOverlayInsertRows int
@@ -187,26 +183,10 @@ type Store struct {
 	// which applies the default, rather than directly.
 	committeeAuthRetentionSlots uint64
 
-	// rewardLiveStakeBatchSize overrides rewardLiveStakeRebuildBatch when
-	// non-zero. Only tests set it, to drive the rebuild across many batch
-	// boundaries without a production-sized fixture.
-	rewardLiveStakeBatchSize int
-
-	// rewardStateDeleteBatchSize fixes the prune batch at that many rows
-	// when non-zero, in place of the adaptive sizing;
-	// rewardStatePruneInitialRows replaces the 5000-row starting batch size
-	// when non-zero; rewardStatePruneNow replaces time.Now for the hold
-	// measurement; rewardStateDeleteBatchDone runs after each committed
-	// batch. Only tests set them, to drive the prune across batch
-	// boundaries, to stop it between two of them, and to feed the sizing a
-	// scripted clock. rewardStatePruneRows carries each table's learned
-	// batch size from one prune to the next, under rewardStatePruneMu.
-	rewardStateDeleteBatchSize  int
-	rewardStatePruneInitialRows int
-	rewardStatePruneNow         func() time.Time
-	rewardStateDeleteBatchDone  func(rewardStatePruneBatch) error
-	rewardStatePruneMu          sync.Mutex
-	rewardStatePruneRows        map[string]int
+	// rewardStatePruneRows carries each table's learned size across
+	// prunes, under rewardStatePruneMu.
+	rewardStatePruneMu   sync.Mutex
+	rewardStatePruneRows map[string]int
 
 	// committeeAuthImmutableSlot caches the live rollback-safe immutable slot
 	// (tip depth securityParam blocks back), pushed in by
@@ -229,15 +209,6 @@ type Store struct {
 	// history.
 	committeeAuthImmutableSlotMu sync.RWMutex
 	committeeAuthImmutableSlot   committeeAuthImmutableSlotState
-	// Test hook runs after a prune has selected its horizon. Production leaves
-	// it nil.
-	committeeAuthPruneLocked func()
-	// Test hook runs after GetLiveStakeInputsForPools has totalled pending
-	// reward credits and before its pool reads. Production leaves it nil.
-	liveStakePendingTotalsRead func()
-	// Test hook runs after a pool_current_state read has looked up the
-	// stored rows and before its next statement. Production leaves it nil.
-	poolCurrentStatesRead func()
 
 	migrations          []migrations.Migration
 	genesisStakingEmpty bool
@@ -266,10 +237,6 @@ type Store struct {
 	vacuumDone       chan struct{}
 	vacuumState      atomic.Uint32
 
-	// tickDelay returns how long a periodic job waits before its next run.
-	// New sets it to jitteredInterval; tests replace it before Start.
-	tickDelay func(time.Duration) time.Duration
-
 	// checkpoint/checkpointEvery back an independent ticker from
 	// maintenance/maintenanceEvery -- see Config.Checkpoint's doc comment for
 	// why WAL checkpointing needs a much shorter cadence than VACUUM.
@@ -289,6 +256,15 @@ type Store struct {
 	// planner-statistics pass completed, nil before any has. Protected by
 	// plannerStatsMu.
 	plannerStatsSizes map[string]int64
+	// plannerStatsScaledSizes is each table's highest rowid when the last
+	// pass, full or catch-up, recorded statistics for it. Guarded by
+	// plannerStatsMu.
+	plannerStatsScaledSizes map[string]int64
+	// plannerStatsReloadDue is set once a catch-up pass has committed
+	// rescaled or re-analyzed statistics, even if the pass then failed, and
+	// cleared once every connection has loaded them.
+	// Guarded by plannerStatsMu.
+	plannerStatsReloadDue bool
 
 	closeOnce sync.Once
 	closeDone chan struct{}
@@ -346,9 +322,10 @@ func New(config Config) (*Store, error) {
 		return nil, errors.New("sqlstore: dialect is required")
 	}
 	if config.SQLiteOverlayInsertRows < 0 ||
-		config.SQLiteOverlayInsertRows > maxSQLiteOverlayInsertRows {
-		return nil, errors.New(
-			"sqlstore: SQLite overlay insert rows must be between 0 and 2047",
+		config.SQLiteOverlayInsertRows > MaxSQLiteOverlayInsertRows {
+		return nil, fmt.Errorf(
+			"sqlstore: SQLite overlay insert rows must be between 0 and %d",
+			MaxSQLiteOverlayInsertRows,
 		)
 	}
 	if config.SQLiteOverlayInsertRows > 0 && config.Dialect.Name() != "sqlite" {
@@ -403,7 +380,6 @@ func New(config Config) (*Store, error) {
 		migrationLocker:             config.MigrationLocker,
 		genesisStakingEmpty:         config.GenesisStakingEmpty,
 		diskSize:                    config.DiskSize,
-		tickDelay:                   jitteredInterval,
 		maintenance:                 config.Maintenance,
 		maintenanceEvery:            config.MaintenanceInterval,
 		vacuum:                      config.Vacuum,
@@ -464,10 +440,8 @@ func (s *Store) RestoreFrom(ctx context.Context, srcPath string) error {
 	// Like Reset, a restore replaces the on-disk/remote schema and data out
 	// from under any statement prepared before it ran; invalidate the cache
 	// regardless of outcome so a later call always re-prepares against
-	// whatever RestoreFrom actually left behind. The restored rows carry
-	// their own ids, so no remembered spend id still names its output.
+	// whatever RestoreFrom actually left behind.
 	s.closePreparedStatements()
-	s.forgetSpendCache()
 	return err
 }
 
@@ -504,8 +478,6 @@ func (s *Store) Reset(ctx context.Context) error {
 	// whether reset succeeded or failed partway, rather than assume a
 	// partial failure left every cached statement's table intact.
 	s.closePreparedStatements()
-	// The recreated tables restart their id sequences.
-	s.forgetSpendCache()
 	return err
 }
 
@@ -828,7 +800,7 @@ func (s *Store) waitForTick(
 	job string,
 	every time.Duration,
 ) bool {
-	delay := s.tickDelay(every)
+	delay := jitteredInterval(every)
 	for postponed := 1; ; postponed++ {
 		timer := time.NewTimer(delay)
 		select {
@@ -847,7 +819,7 @@ func (s *Store) waitForTick(
 				"postponements", postponed,
 			)
 		}
-		delay = s.tickDelay(min(every, time.Minute))
+		delay = jitteredInterval(min(every, time.Minute))
 	}
 }
 
@@ -1071,7 +1043,7 @@ func (s *Store) dbFromTxn(
 	}
 	db := s.instrumentedQueryer(sqlTransaction.tx)
 	if acc := sqlTransaction.overlayAccumulator; acc != nil &&
-		acc.overlay != nil {
+		(acc.overlay != nil || acc.replay != nil) {
 		db = barrierQueryer{queryer: db, store: s, accumulator: acc}
 	}
 	ctx := sqlTransaction.ctx
@@ -1147,6 +1119,14 @@ func (s *Store) withWriteTransactionContext(
 	if err != nil {
 		return err
 	}
+	return s.runWriteTransaction(ctx, sqlTransaction, fn)
+}
+
+func (s *Store) runWriteTransaction(
+	ctx context.Context,
+	sqlTransaction *sql.Tx,
+	fn func(queryer, context.Context) error,
+) error {
 	sqlTxnState := &sqlTxn{
 		owner: s,
 		tx:    sqlTransaction,
@@ -1300,15 +1280,16 @@ type sqlTxn struct {
 	batchBefore     map[*transactionBatchAccumulator]transactionBatchCheckpoint
 	batchSavepoints map[string]map[*transactionBatchAccumulator]transactionBatchCheckpoint
 	savepointOrder  []string
-	// overlayAccumulator holds the accumulator whose batch UTxO overlay is
-	// active on this transaction; dbFromTxn then hands out a barrierQueryer.
+	// overlayAccumulator holds the accumulator whose batch UTxO overlay or
+	// queued spends are active on this transaction; dbFromTxn then hands out
+	// a barrierQueryer.
 	overlayAccumulator *transactionBatchAccumulator
-	// spends holds the spend-cache entries of outputs this transaction
-	// inserted; Commit publishes them once the commit succeeds.
-	spends map[string]spendCacheEntry
 	// locator names payloads by their position in the block being written;
 	// see SetPayloadLocator.
 	locator types.PayloadLocator
+	// offsets names the CBOR entries the rows are written with; see
+	// SetCborOffsets.
+	offsets types.CborOffsetSource
 }
 
 func (t *sqlTxn) Commit() error {
@@ -1328,10 +1309,7 @@ func (t *sqlTxn) Commit() error {
 	err := t.commitTx()
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
-	} else if t.owner != nil {
-		t.owner.publishSpendEntries(t.spends)
 	}
-	t.spends = nil
 	for accumulator := range t.batchBefore {
 		accumulator.resetStatement()
 	}
@@ -1362,7 +1340,6 @@ func (t *sqlTxn) Rollback() error {
 	t.finished = true
 	defer t.releaseConnection()
 	t.restoreBatches(t.batchBefore)
-	t.spends = nil
 	t.batchBefore = nil
 	t.batchSavepoints = nil
 	t.overlayAccumulator = nil
@@ -1433,8 +1410,6 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
-		// Ids inserted after the savepoint are freed for reuse.
-		t.spends = nil
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {

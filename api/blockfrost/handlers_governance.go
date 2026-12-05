@@ -17,11 +17,11 @@ package blockfrost
 import (
 	"context"
 	"encoding/hex"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
@@ -32,34 +32,75 @@ func writeBadRequest(w http.ResponseWriter, message string) {
 }
 
 // govActionRefFromParts parses the transaction hash and certificate index
-// path form of a governance action reference. On failure it returns the
-// message to answer with: Blockfrost's schema rejects a non-integer
-// cert_index before the handler runs, so that check comes first.
-func govActionRefFromParts(txHash, index string) (GovActionRef, string) {
+// path form of a governance action reference. Blockfrost's schema rejects
+// only a non-integer cert_index, with the message returned here; any other
+// hash or index names no proposal, which found reports as false.
+func govActionRefFromParts(
+	txHash, index string,
+) (ref GovActionRef, found bool, message string) {
 	if _, err := strconv.ParseInt(index, 10, 64); err != nil {
-		return GovActionRef{}, "params/cert_index must be integer"
+		return GovActionRef{}, false, "params/cert_index must be integer"
 	}
-	const invalid = "Invalid transaction hash or certificate index."
 	hash, err := hex.DecodeString(txHash)
 	if err != nil || len(hash) != 32 {
-		return GovActionRef{}, invalid
+		return GovActionRef{}, false, ""
 	}
 	parsed, err := strconv.ParseUint(index, 10, 32)
 	if err != nil {
-		return GovActionRef{}, invalid
+		return GovActionRef{}, false, ""
 	}
-	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, ""
+	return GovActionRef{TxHash: hash, Index: uint32(parsed)}, true, ""
 }
 
-// govActionRefFromID parses a CIP-129 governance action identifier.
+// writeProposalNotFound answers for a proposal that does not exist as
+// Blockfrost does: its vote and withdrawal lists are empty, and the proposal
+// and its other parts are not found.
+func (b *Blockfrost) writeProposalNotFound(
+	w http.ResponseWriter,
+	r *http.Request,
+	part string,
+) {
+	switch part {
+	case "votes", "withdrawals":
+		params, ok := parsePaginationOrWriteError(w, r)
+		if !ok {
+			return
+		}
+		SetPaginationHeaders(w, 0, params)
+		writeJSON(w, http.StatusOK, []struct{}{})
+	default:
+		writeError(
+			w,
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
+		)
+	}
+}
+
+// govActionRefFromID parses a CIP-129 governance action identifier as
+// Blockfrost's validateGovActionId does: the bytes after the 32-byte
+// transaction hash are the certificate index, big-endian, so the minimal
+// encoding of index 0 omits them.
 func govActionRefFromID(id string) (GovActionRef, bool) {
-	var parsed lcommon.GovActionId
-	if err := parsed.UnmarshalText([]byte(id)); err != nil {
+	hrp, data, err := bech32.DecodeNoLimit(id)
+	if err != nil || hrp != "gov_action" {
 		return GovActionRef{}, false
 	}
+	payload, err := bech32.ConvertBits(data, 5, 8, false)
+	if err != nil || len(payload) < 32 {
+		return GovActionRef{}, false
+	}
+	var index uint64
+	for _, b := range payload[32:] {
+		index = index<<8 | uint64(b)
+		if index > math.MaxUint32 {
+			return GovActionRef{}, false
+		}
+	}
 	return GovActionRef{
-		TxHash: append([]byte(nil), parsed.TransactionId[:]...),
-		Index:  parsed.GovActionIdx,
+		TxHash: append([]byte(nil), payload[:32]...),
+		Index:  uint32(index),
 	}, true
 }
 
@@ -103,9 +144,13 @@ func (b *Blockfrost) handleProposalTwoSegments(
 		b.serveProposalPart(w, r, ref, second)
 		return
 	}
-	ref, errMsg := govActionRefFromParts(first, second)
-	if errMsg != "" {
-		writeBadRequest(w, errMsg)
+	ref, found, message := govActionRefFromParts(first, second)
+	if message != "" {
+		writeBadRequest(w, message)
+		return
+	}
+	if !found {
+		b.writeProposalNotFound(w, r, "")
 		return
 	}
 	b.serveProposalPart(w, r, ref, "")
@@ -122,12 +167,20 @@ func (b *Blockfrost) handleProposalThreeSegments(
 		b.handleNotFound(w, r)
 		return
 	}
-	ref, errMsg := govActionRefFromParts(
+	ref, found, message := govActionRefFromParts(
 		r.PathValue("first"),
 		r.PathValue("second"),
 	)
-	if errMsg != "" {
-		writeBadRequest(w, errMsg)
+	if message != "" {
+		writeBadRequest(w, message)
+		return
+	}
+	if !found {
+		b.writeProposalNotFound(w, r, part)
+		return
+	}
+	if part == "metadata" {
+		b.serveProposalMetadata(w, r, ref, false)
 		return
 	}
 	b.serveProposalPart(w, r, ref, part)
@@ -200,13 +253,44 @@ func (b *Blockfrost) serveProposalPart(
 			"failed to retrieve proposal votes",
 		)
 	case "metadata":
-		info, err := b.node.GovernanceProposalMetadata(r.Context(), ref)
-		if err != nil {
-			b.writeHistoryError(w, err, "failed to retrieve proposal metadata")
-			return
-		}
-		writeJSON(w, http.StatusOK, GovernanceProposalMetadataResponse(info))
+		b.serveProposalMetadata(w, r, ref, true)
 	}
+}
+
+// serveProposalMetadata serves a proposal's off-chain document. Only the
+// governance action identifier route reports a failed fetch, as 200 with
+// null content and the error object (proposal_metadata_v2). The transaction
+// hash route's proposal_metadata requires the bytes, so there a failed
+// fetch is not found, as Blockfrost answers it.
+func (b *Blockfrost) serveProposalMetadata(
+	w http.ResponseWriter,
+	r *http.Request,
+	ref GovActionRef,
+	reportFetchError bool,
+) {
+	info, err := b.node.GovernanceProposalMetadata(r.Context(), ref)
+	if err != nil {
+		b.writeHistoryError(w, err, "failed to retrieve proposal metadata")
+		return
+	}
+	if info.Error != nil && !reportFetchError {
+		b.writeProposalNotFound(w, r, "metadata")
+		return
+	}
+	resp := GovernanceProposalMetadataResponse{
+		ID:           info.ID,
+		TxHash:       info.TxHash,
+		CertIndex:    info.CertIndex,
+		URL:          info.URL,
+		Hash:         info.Hash,
+		JSONMetadata: info.JSONMetadata,
+		Bytes:        info.Bytes,
+	}
+	if info.Error != nil {
+		respErr := OffchainFetchErrorResponse(*info.Error)
+		resp.Error = &respErr
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleProposals handles GET /api/v0/governance/proposals.

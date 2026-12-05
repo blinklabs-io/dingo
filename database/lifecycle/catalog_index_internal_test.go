@@ -34,6 +34,48 @@ import (
 
 var catalogTestTrustKey = []byte("catalog-test-trust-root-012345")
 
+// seedCloudSnapshotCatalog installs persisted rows directly so tests can
+// exercise reads and repair with a legacy or corrupted catalog.
+func seedCloudSnapshotCatalog(
+	ctx context.Context, base, cloudDest string, entries []SnapshotEntry,
+) error {
+	if err := lockSnapshotCatalog(ctx); err != nil {
+		return err
+	}
+	defer unlockSnapshotCatalog()
+	return rebuildCloudSnapshotCatalogLocked(ctx, base, cloudDest, entries)
+}
+
+func TestCatalogCloudRowUnderAnotherIDIsReported(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	opts := WithManifestKey(catalogTestTrustKey)
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, opts))
+
+	dir := filepath.Join(t.TempDir(), "older")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, WriteManifest(dir, Manifest{
+		CreatedAt: time.Unix(1, 0).UTC(),
+		Trigger:   TriggerManual,
+	}, opts))
+	older, err := ReadManifest(dir, opts)
+	require.NoError(t, err)
+	const cloudDest = "s3://bucket/snapshots"
+	require.NoError(t, seedCloudSnapshotCatalog(
+		t.Context(), base, cloudDest, []SnapshotEntry{
+			{ID: "newer", Manifest: older},
+			{ID: "older", Manifest: older},
+		},
+	))
+
+	entries, _, err := ListAvailableSnapshotPageContext(
+		t.Context(), base, cloudDest, 10, nil, opts,
+	)
+	require.ErrorIs(t, err, ErrManifestIDMismatch)
+	require.Len(t, entries, 1)
+	require.Equal(t, "older", entries[0].Entry.ID)
+}
+
 // writeCatalogTestSnapshot writes a complete, authenticated snapshot (both
 // payload files plus their digests in the manifest) so MirrorToCloud accepts
 // it as a valid cloud upload.
@@ -145,8 +187,8 @@ func (*catalogRepairDestination) DownloadFiles(context.Context, string, []Downlo
 	return nil
 }
 
-func (d *catalogRepairDestination) ListSnapshots(context.Context, ...ManifestOption) ([]SnapshotEntry, error) {
-	return ListSnapshots(d.dir)
+func (d *catalogRepairDestination) ListSnapshots(ctx context.Context, _ ...ManifestOption) ([]SnapshotEntry, error) {
+	return ListSnapshotsContext(ctx, d.dir)
 }
 func (d *catalogRepairDestination) ListSnapshotCatalog(
 	ctx context.Context,
@@ -180,7 +222,7 @@ func TestSnapshotCatalogRejectsTraversalRowBeforeManifestRead(t *testing.T) {
 		[]byte("outside manifest must not be read"),
 		0o644,
 	))
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 
 	db, err := openSnapshotCatalog(
 		t.Context(), snapshotCatalogPath(base), false,
@@ -195,7 +237,7 @@ func TestSnapshotCatalogRejectsTraversalRowBeforeManifestRead(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	entries, _, err := ListSnapshotPage(base, 10, nil)
+	entries, _, err := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.ErrorIs(t, err, ErrSnapshotCatalogCorrupt)
 	require.Empty(t, entries)
 }
@@ -221,8 +263,8 @@ func TestRemoveSnapshotFinalizesCatalogAfterDeletionStarts(t *testing.T) {
 	require.NoError(t, WriteManifest(newerDir, Manifest{
 		CreatedAt: time.Unix(1_700_000_001, 0).UTC(),
 	}))
-	require.NoError(t, EnsureSnapshotCatalog(base))
-	_, cursor, err := ListSnapshotPage(base, 1, nil)
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
+	_, cursor, err := ListSnapshotPageContext(t.Context(), base, 1, nil)
 	require.NoError(t, err)
 	require.NotNil(t, cursor)
 
@@ -237,9 +279,9 @@ func TestRemoveSnapshotFinalizesCatalogAfterDeletionStarts(t *testing.T) {
 		},
 	))
 	require.NoDirExists(t, newerDir)
-	_, _, err = ListSnapshotPage(base, 1, cursor)
+	_, _, err = ListSnapshotPageContext(t.Context(), base, 1, cursor)
 	require.ErrorIs(t, err, ErrSnapshotCatalogChanged)
-	entries, next, err := ListSnapshotPage(base, 1, nil)
+	entries, next, err := ListSnapshotPageContext(t.Context(), base, 1, nil)
 	require.NoError(t, err)
 	require.Nil(t, next)
 	require.Len(t, entries, 1)
@@ -257,8 +299,8 @@ func TestRemoveSnapshotRepairsCatalogAfterIndexFailure(t *testing.T) {
 			CreatedAt: time.Unix(1_700_000_000+int64(i), 0).UTC(),
 		}))
 	}
-	require.NoError(t, EnsureSnapshotCatalog(base))
-	_, staleCursor, err := ListSnapshotPage(base, 1, nil)
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
+	_, staleCursor, err := ListSnapshotPageContext(t.Context(), base, 1, nil)
 	require.NoError(t, err)
 	require.NotNil(t, staleCursor)
 	require.NoError(t, os.WriteFile(
@@ -271,9 +313,9 @@ func TestRemoveSnapshotRepairsCatalogAfterIndexFailure(t *testing.T) {
 		func() (int64, error) { return repairedGeneration, nil },
 	))
 	require.NoDirExists(t, removedDir)
-	_, _, err = ListSnapshotPage(base, 1, staleCursor)
+	_, _, err = ListSnapshotPageContext(t.Context(), base, 1, staleCursor)
 	require.ErrorIs(t, err, ErrSnapshotCatalogChanged)
-	entries, next, err := ListSnapshotPage(base, 10, nil)
+	entries, next, err := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.NoError(t, err)
 	require.Nil(t, next)
 	require.Len(t, entries, 1)
@@ -401,12 +443,12 @@ func TestEnsureSnapshotCatalogRemovesStaleTargetSidecars(t *testing.T) {
 		))
 	}
 
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	for _, suffix := range []string{"-wal", "-shm"} {
 		require.NoFileExists(t, catalogPath+suffix)
 	}
 
-	entries, next, err := ListSnapshotPage(base, 10, nil)
+	entries, next, err := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.NoError(t, err)
 	require.Empty(t, entries)
 	require.Nil(t, next)
@@ -417,7 +459,7 @@ func TestWriteManifestAcceptsIncompleteCatalogRepair(t *testing.T) {
 	base := t.TempDir()
 	brokenDir := filepath.Join(base, "broken")
 	dir := filepath.Join(base, "complete")
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	require.NoError(t, os.Mkdir(brokenDir, 0o755))
 	require.NoError(t, os.WriteFile(
 		filepath.Join(brokenDir, ManifestFileName), []byte("broken"), 0o600,
@@ -432,7 +474,7 @@ func TestWriteManifestAcceptsIncompleteCatalogRepair(t *testing.T) {
 	}))
 	_, readErr := ReadManifest(dir)
 	require.NoError(t, readErr)
-	entries, _, listErr := ListSnapshotPage(base, 10, nil)
+	entries, _, listErr := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.NoError(t, listErr)
 	require.Len(t, entries, 1)
 	require.Equal(t, "complete", entries[0].ID)
@@ -443,14 +485,14 @@ func TestWriteManifestRepairsRebuildableCatalogUpdateFailure(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "complete")
 	require.NoError(t, os.Mkdir(dir, 0o755))
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	require.NoError(t, os.WriteFile(
 		snapshotCatalogPath(base), []byte("not a sqlite database"), 0o600,
 	))
 	manifest := Manifest{CreatedAt: time.Unix(1_700_000_000, 0).UTC()}
 
 	require.NoError(t, writeManifest(t.Context(), dir, manifest))
-	entries, next, err := ListSnapshotPage(base, 10, nil)
+	entries, next, err := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.NoError(t, err)
 	require.Nil(t, next)
 	require.Len(t, entries, 1)
@@ -486,15 +528,15 @@ func TestListSnapshotPageMissingCatalogDoesNotCreateIt(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
 	catalogPath := snapshotCatalogPath(base)
-	_, _, err := ListSnapshotPage(base, 10, nil)
+	_, _, err := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.Error(t, err)
 	var sqliteErr *driversqlite.Error
 	require.ErrorAs(t, err, &sqliteErr)
 	require.Equal(t, sqlite3.SQLITE_CANTOPEN, sqliteErr.Code()&0xff)
 	require.False(t, snapshotCatalogCanRebuild(err))
 	require.NoFileExists(t, catalogPath)
-	require.NoError(t, EnsureSnapshotCatalog(base))
-	entries, next, err := ListSnapshotPage(base, 10, nil)
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
+	entries, next, err := ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.NoError(t, err)
 	require.Empty(t, entries)
 	require.Nil(t, next)
@@ -509,7 +551,7 @@ func TestAvailableSnapshotPageOrdersAndDeduplicatesCatalogs(t *testing.T) {
 		CreatedAt: time.Unix(20, 0).UTC(),
 		Trigger:   TriggerManual,
 	}))
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 
 	manifestAt := func(second int64) Manifest {
 		dir := t.TempDir()
@@ -521,7 +563,7 @@ func TestAvailableSnapshotPageOrdersAndDeduplicatesCatalogs(t *testing.T) {
 		require.NoError(t, err)
 		return manifest
 	}
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, "s3://bucket/snapshots", []SnapshotEntry{
 			{ID: "cloud-new", Manifest: manifestAt(30)},
 			{ID: "duplicate", Manifest: manifestAt(40)},
@@ -554,7 +596,7 @@ func TestCloudCatalogMutationFailureRepairsFromDurableSource(t *testing.T) {
 	snapshotDir := filepath.Join(base, "snapshot-one")
 	require.NoError(t, os.Mkdir(snapshotDir, 0o755))
 	writeCatalogTestSnapshot(t, snapshotDir)
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 
 	cloudRoot := t.TempDir()
 	registry := NewDestinationRegistry()
@@ -604,7 +646,7 @@ func TestMirrorMarkerWaitsForCatalogRepair(t *testing.T) {
 	snapshotDir := filepath.Join(base, "snapshot-one")
 	require.NoError(t, os.Mkdir(snapshotDir, 0o755))
 	writeCatalogTestSnapshot(t, snapshotDir)
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	require.NoError(t, os.WriteFile(
 		snapshotCatalogPath(base), []byte("not a sqlite database"), 0o600,
 	))
@@ -645,7 +687,7 @@ func TestSnapshotCloudRepairRepopulatesCloudRowsAfterTotalCatalogCorruption(
 		)}, nil
 	})
 	const cloudDest = "catalogrepairwrite://bucket/snapshots"
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	require.NoError(t, RepairSnapshotCatalogContext(
 		t.Context(), base, registry, cloudDest,
 		WithManifestKey(catalogTestTrustKey),
@@ -682,7 +724,7 @@ func TestSnapshotCloudRepairRepopulatesCloudRowsAfterTotalCatalogCorruption(
 
 func TestLocalCatalogRepairRetainsValidatedCloudRows(t *testing.T) {
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	manifest := Manifest{
 		CreatedAt: time.Unix(10, 0).UTC(), Trigger: TriggerManual,
 	}
@@ -690,7 +732,7 @@ func TestLocalCatalogRepairRetainsValidatedCloudRows(t *testing.T) {
 	require.NoError(t, WriteManifest(manifestDir, manifest))
 	manifest, err := ReadManifest(manifestDir)
 	require.NoError(t, err)
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, "test://bucket/snapshots", []SnapshotEntry{{
 			ID: "cloud-only", Manifest: manifest,
 		}},
@@ -719,7 +761,7 @@ func TestLocalCatalogRepairRetainsValidatedCloudRows(t *testing.T) {
 func TestAvailableCatalogExposesOnlyConfiguredCloudSource(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	manifestDir := t.TempDir()
 	require.NoError(t, WriteManifest(manifestDir, Manifest{
 		CreatedAt: time.Unix(10, 0).UTC(), Trigger: TriggerManual,
@@ -727,7 +769,7 @@ func TestAvailableCatalogExposesOnlyConfiguredCloudSource(t *testing.T) {
 	manifest, err := ReadManifest(manifestDir, WithManifestKey(catalogTestTrustKey))
 	require.NoError(t, err)
 	const oldDest = "s3://old-bucket/snapshots"
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, oldDest,
 		[]SnapshotEntry{{ID: "stale", Manifest: manifest}},
 	))
@@ -752,7 +794,7 @@ func TestAvailableCatalogExposesOnlyConfiguredCloudSource(t *testing.T) {
 func TestCloudCatalogPersistsOnlyDigestAndManifest(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base))
 	manifestDir := t.TempDir()
 	require.NoError(t, WriteManifest(manifestDir, Manifest{
 		CreatedAt: time.Unix(10, 0).UTC(), Trigger: TriggerManual,
@@ -760,7 +802,7 @@ func TestCloudCatalogPersistsOnlyDigestAndManifest(t *testing.T) {
 	manifest, err := ReadManifest(manifestDir, WithManifestKey(catalogTestTrustKey))
 	require.NoError(t, err)
 	const cloudDest = "s3://user:secret@bucket/snapshots?token=private#option"
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, cloudDest,
 		[]SnapshotEntry{{ID: "cloud", Manifest: manifest}},
 	))
@@ -811,7 +853,7 @@ func TestRepairSnapshotCatalogPreservesPartialErrorsWithoutPublishingRows(
 	require.NoError(t, os.WriteFile(
 		filepath.Join(broken, ManifestFileName), []byte("broken"), 0o600,
 	))
-	require.ErrorIs(t, EnsureSnapshotCatalog(base), ErrSnapshotCatalogIncomplete)
+	require.ErrorIs(t, EnsureSnapshotCatalogContext(t.Context(), base), ErrSnapshotCatalogIncomplete)
 	manifestDir := t.TempDir()
 	require.NoError(t, WriteManifest(manifestDir, Manifest{
 		CreatedAt: time.Unix(10, 0).UTC(), Trigger: TriggerManual,
@@ -858,7 +900,7 @@ func TestRepairSnapshotCatalogPreservesPartialErrorsWithoutPublishingRows(
 func TestRepairSnapshotCatalogTotalListFailureRetainsStaleRows(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	manifestDir := t.TempDir()
 	require.NoError(t, WriteManifest(manifestDir, Manifest{
 		CreatedAt: time.Unix(10, 0).UTC(), Trigger: TriggerManual,
@@ -866,7 +908,7 @@ func TestRepairSnapshotCatalogTotalListFailureRetainsStaleRows(t *testing.T) {
 	manifest, err := ReadManifest(manifestDir, WithManifestKey(catalogTestTrustKey))
 	require.NoError(t, err)
 	const cloudDest = "failedcatalog://bucket/snapshots"
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, cloudDest,
 		[]SnapshotEntry{{ID: "stale", Manifest: manifest}},
 	))
@@ -891,7 +933,7 @@ func TestRepairSnapshotCatalogTotalListFailureRetainsStaleRows(t *testing.T) {
 func TestCloudCatalogRecoversAfterStartupConstructorFailure(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	cloudRoot := t.TempDir()
 	failConstruction := true
 	registry := NewDestinationRegistry()
@@ -932,7 +974,7 @@ func TestCloudCatalogRecoversAfterStartupConstructorFailure(t *testing.T) {
 func TestCloudReconciliationRepairsCorruptCatalogGeneration(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	db, err := openSnapshotCatalog(t.Context(), snapshotCatalogPath(base), false)
 	require.NoError(t, err)
 	_, err = db.ExecContext(t.Context(), `
@@ -971,7 +1013,7 @@ UPDATE catalog_meta SET generation = 'invalid' WHERE singleton = 1`)
 
 func TestCloudReconciliationDoesNotBlockIncrementalMirror(t *testing.T) {
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	manifestAt := func(id string, second int64) Manifest {
 		dir := filepath.Join(t.TempDir(), id)
 		require.NoError(t, os.Mkdir(dir, 0o700))
@@ -1027,7 +1069,7 @@ func TestCloudReconciliationDoesNotBlockIncrementalMirror(t *testing.T) {
 
 func TestCloudReconciliationConstructsProviderBeforeGate(t *testing.T) {
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	registry := NewDestinationRegistry()
 	registry.Register("constructorgate", func(*url.URL) (CloudDestination, error) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
@@ -1049,7 +1091,7 @@ func TestCloudReconciliationConstructsProviderBeforeGate(t *testing.T) {
 func TestCloudReconciliationDoesNotPublishTruncatedScan(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(base, WithManifestKey(catalogTestTrustKey)))
+	require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), base, WithManifestKey(catalogTestTrustKey)))
 	manifestAt := func(second int64) Manifest {
 		dir := t.TempDir()
 		require.NoError(t, WriteManifest(dir, Manifest{
@@ -1060,7 +1102,7 @@ func TestCloudReconciliationDoesNotPublishTruncatedScan(t *testing.T) {
 		return manifest
 	}
 	const cloudDest = "boundedcatalog://bucket/snapshots"
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, cloudDest,
 		[]SnapshotEntry{{ID: "previous", Manifest: manifestAt(1)}},
 	))
@@ -1099,8 +1141,8 @@ func TestCloudReconciliationDoesNotPublishTruncatedScan(t *testing.T) {
 func TestCloudReconciliationRejectsUnauthenticatedManifest(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, EnsureSnapshotCatalog(
-		base, WithManifestKey(catalogTestTrustKey),
+	require.NoError(t, EnsureSnapshotCatalogContext(
+		t.Context(), base, WithManifestKey(catalogTestTrustKey),
 	))
 	manifestAt := func(key []byte, second int64) Manifest {
 		dir := t.TempDir()
@@ -1112,7 +1154,7 @@ func TestCloudReconciliationRejectsUnauthenticatedManifest(t *testing.T) {
 		return manifest
 	}
 	const cloudDest = "authenticatedcatalog://bucket/snapshots"
-	require.NoError(t, RebuildCloudSnapshotCatalogContext(
+	require.NoError(t, seedCloudSnapshotCatalog(
 		t.Context(), base, cloudDest,
 		[]SnapshotEntry{{ID: "previous", Manifest: manifestAt(catalogTestTrustKey, 1)}},
 	))

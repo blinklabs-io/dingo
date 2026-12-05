@@ -155,6 +155,13 @@ type Service interface {
 	// transactions, the figure capacity and admission limits are measured
 	// against. It reads a maintained counter and does not walk the pool.
 	SizeBytes() int64
+	// PendingOutput returns an output produced by a pool transaction, or by
+	// a confirmed one whose block the ledger has not applied yet, whether or
+	// not another pool transaction spends it.
+	PendingOutput(
+		txId lcommon.Blake2b256,
+		index uint32,
+	) (lcommon.TransactionOutput, bool)
 }
 
 // TxValidator defines the interface for transaction validation needed by mempool.
@@ -208,6 +215,19 @@ type CertifiedClosureProvider interface {
 // releases confirmed transactions' outputs as soon as they leave the pool.
 type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
+}
+
+// TxValidationSettledProvider optionally reports when a validation session
+// that found the ledger state moving can become current again. A chain update
+// is announced before the ledger applies its block, so the revalidation it
+// starts often overlaps that application and cannot commit; the pool retries
+// it when the returned channel closes instead of after the failure cooldown.
+// The channel must close on the next ledger state publication or finished
+// validation transition, and a caller obtains it before the attempt whose
+// staleness it waits out. LedgerState implements this interface; without it
+// such a revalidation is retried after the cooldown or the next chain update.
+type TxValidationSettledProvider interface {
+	TxValidationSettledChan() <-chan struct{}
 }
 
 // TxValidationSessionProvider optionally pins a batch of validations to one
@@ -393,14 +413,16 @@ type revalidationCandidate struct {
 	txByHash     map[string]*MempoolTransaction
 	sizeBytes    int64
 	cborBytes    int64
-	invalid      map[string]*MempoolTransaction
+	// Each entry holds why the transaction was rejected; the drop is logged only
+	// once the commit that removes it succeeds.
+	invalid map[string]error
 }
 
 func newRevalidationCandidate() *revalidationCandidate {
 	return &revalidationCandidate{
 		overlay:  newUtxoOverlay(),
 		txByHash: make(map[string]*MempoolTransaction),
-		invalid:  make(map[string]*MempoolTransaction),
+		invalid:  make(map[string]error),
 	}
 }
 
@@ -424,9 +446,10 @@ func newSettledRevalidationCandidate(
 func (c *revalidationCandidate) reject(
 	at appliedTx,
 	tx *MempoolTransaction,
+	validationErr error,
 ) {
 	if tx != nil {
-		c.invalid[at.hash] = tx
+		c.invalid[at.hash] = validationErr
 	}
 }
 
@@ -988,10 +1011,6 @@ func (e *MempoolFullError) Error() string {
 	)
 }
 
-func NewMempool(config MempoolConfig) (*Mempool, error) {
-	return newMempool(config, ImplementationFIFO)
-}
-
 func newMempool(
 	config MempoolConfig,
 	implementation Implementation,
@@ -1520,6 +1539,7 @@ func (m *Mempool) processChainEvents(
 		m.done,
 		chainUpdateChan,
 		30*time.Second,
+		m.txValidationSettledChan,
 		func(evt event.Event) {
 			m.noteChainUpdateContext(ctx, evt)
 			m.refreshCapacity()
@@ -1531,7 +1551,8 @@ func (m *Mempool) processChainEvents(
 			return m.rebuildAfterChainUpdate(ctx)
 		},
 		func(err error) {
-			if errors.Is(err, errValidationSnapshotChanged) {
+			if errors.Is(err, errValidationSnapshotChanged) ||
+				errors.Is(err, ErrPendingStateMoved) {
 				m.logger.Debug(
 					"mempool overlay rebuild deferred after ledger update",
 					"component", "mempool",
@@ -1546,6 +1567,17 @@ func (m *Mempool) processChainEvents(
 			)
 		},
 	)
+}
+
+// txValidationSettledChan returns the validator's TxValidationSettledChan,
+// or nil when it has none. The validator is read per attempt, like the
+// rebuild reads it, not once when the worker starts.
+func (m *Mempool) txValidationSettledChan() <-chan struct{} {
+	provider, ok := m.validator.(TxValidationSettledProvider)
+	if !ok {
+		return nil
+	}
+	return provider.TxValidationSettledChan()
 }
 
 // noteChainUpdateContext records transactions confirmed by added blocks and
@@ -1762,6 +1794,7 @@ func runChainUpdateWorker(
 	done <-chan struct{},
 	chainUpdateChan <-chan event.Event,
 	revalidationInterval time.Duration,
+	settled func() <-chan struct{},
 	onUpdate func(event.Event),
 	rebuild func() error,
 	onError func(error),
@@ -1769,6 +1802,9 @@ func runChainUpdateWorker(
 	lastValidationTime := time.Now()
 	var retryTimer *time.Timer
 	var retryTimerChan <-chan time.Time
+	// settledChan is set while a rebuild that found the ledger mid-transition
+	// waits for the ledger to settle. A chain update still rebuilds at once.
+	var settledChan <-chan struct{}
 	defer func() {
 		if retryTimer != nil {
 			retryTimer.Stop()
@@ -1797,15 +1833,43 @@ func runChainUpdateWorker(
 		case <-retryTimerChan:
 			retryTimer = nil
 			retryTimerChan = nil
+		case <-settledChan:
+			// A queued chain update rebuilds once the queue drains, so
+			// a retry now would only repeat that work.
+			if len(chainUpdateChan) > 0 {
+				settledChan = nil
+				continue
+			}
 		case <-done:
 			return
 		case <-ctx.Done():
 			return
 		}
+		settledChan = nil
+		// Obtained before the attempt, so a ledger publication during it
+		// closes the channel the retry waits on and cannot be missed.
+		var settle <-chan struct{}
+		if settled != nil {
+			settle = settled()
+		}
 		if err := rebuild(); err != nil {
 			onError(err)
-			retryTimer = time.NewTimer(revalidationInterval)
-			retryTimerChan = retryTimer.C
+			// A rebuild superseded by the ledger's own application of the
+			// update is not a fault: it is retried when the ledger settles,
+			// so the update's verdicts (an expired validity interval, say)
+			// are not held back by the failure cooldown, during which every
+			// later chain update would also be skipped. Each retry waits for
+			// a further publication and gives way to queued chain updates,
+			// so retries run no more often than the ledger publishes and no
+			// more often than chain updates would rebuild.
+			if settle != nil &&
+				(errors.Is(err, errValidationSnapshotChanged) ||
+					errors.Is(err, ErrPendingStateMoved)) {
+				settledChan = settle
+			} else {
+				retryTimer = time.NewTimer(revalidationInterval)
+				retryTimerChan = retryTimer.C
+			}
 		}
 		lastValidationTime = time.Now()
 	}
@@ -2135,6 +2199,14 @@ func (m *Mempool) rebuildOverlayAttempt(
 					m.recordMutationLocked(mempoolMutation{removed: removed})
 				}
 				m.mutationMutex.Unlock()
+				for _, hash := range invalidHashes {
+					m.logger.Warn(
+						"transaction failed re-validation and was dropped from the mempool",
+						"component", "mempool",
+						"tx_hash", hash,
+						"error", candidate.invalid[hash],
+					)
+				}
 				return nil
 			}
 			m.mutationMutex.Unlock()
@@ -2250,7 +2322,7 @@ func (m *Mempool) revalidateAppliedTx(
 	if tx == nil {
 		// There is no transaction body to record in candidate.invalid, but its
 		// created outputs must still invalidate every dependent transaction.
-		candidate.reject(at, nil)
+		candidate.reject(at, nil, nil)
 		m.logger.Warn(
 			"overlay applied transaction is missing from transaction index during re-validation",
 			"component",
@@ -2264,13 +2336,7 @@ func (m *Mempool) revalidateAppliedTx(
 	}
 	tmpTx, err := safedecode.Transaction(at.txType, tx.Cbor)
 	if err != nil {
-		candidate.reject(at, tx)
-		m.logger.Error(
-			"transaction failed decode during re-validation",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
 		return
 	}
 	if err := validate(
@@ -2279,13 +2345,7 @@ func (m *Mempool) revalidateAppliedTx(
 		candidate.overlay.created,
 		candidate.overlay.accounts,
 	); err != nil {
-		candidate.reject(at, tx)
-		m.logger.Warn(
-			"transaction failed re-validation and was dropped from the mempool",
-			"component", "mempool",
-			"tx_hash", at.hash,
-			"error", err,
-		)
+		candidate.reject(at, tx, err)
 		return
 	}
 	candidate.add(at, tx, tmpTx)
@@ -3030,6 +3090,25 @@ func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 		return MempoolTransaction{}, false
 	}
 	return *cloneMempoolTransaction(ret), true
+}
+
+// PendingOutput returns the output txId#index produced by a pool
+// transaction, or by a confirmed one whose block the ledger has not applied
+// yet. The output is returned even when another pool transaction spends it.
+func (m *Mempool) PendingOutput(
+	txId lcommon.Blake2b256,
+	index uint32,
+) (lcommon.TransactionOutput, bool) {
+	m.RLock()
+	defer m.RUnlock()
+	if m.overlay == nil {
+		return nil, false
+	}
+	utxo, ok := m.overlay.created[utxoref.Key{TxId: txId, Index: index}]
+	if !ok || utxo.Output == nil {
+		return nil, false
+	}
+	return utxo.Output, true
 }
 
 func (m *Mempool) Transactions() []MempoolTransaction {

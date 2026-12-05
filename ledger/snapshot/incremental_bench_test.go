@@ -38,24 +38,35 @@ type everyCredential struct{ ledgerdb.LedgerDB }
 // BenchmarkBoundaryCapture times one epoch-boundary capture, SNAP read and
 // persist, over a store of credentials of which a fixed number, and 1%, change
 // each epoch. The incremental capture's cost follows the changes; the full
-// read's follows the credentials.
+// read's follows the credentials. With the CIP-0163 gate on ("gated") the
+// i-th account first expires at epoch i%40, and each epoch renews the cohort
+// that expires, so the gate passes most accounts however long the run is.
 func BenchmarkBoundaryCapture(b *testing.B) {
 	for _, credentials := range []int{10_000, 100_000} {
-		for _, mode := range []string{"incremental", "full"} {
-			b.Run(fmt.Sprintf("%s/credentials=%d", mode, credentials), func(b *testing.B) {
-				benchmarkBoundaryCapture(b, credentials, mode == "full")
-			})
+		for _, gated := range []bool{false, true} {
+			for _, mode := range []string{"incremental", "full"} {
+				name := fmt.Sprintf("%s/credentials=%d", mode, credentials)
+				if gated {
+					name = "gated-" + name
+				}
+				b.Run(name, func(b *testing.B) {
+					benchmarkBoundaryCapture(b, credentials, mode == "full", gated)
+				})
+			}
 		}
 	}
 }
 
-func benchmarkBoundaryCapture(b *testing.B, credentials int, full bool) {
+func benchmarkBoundaryCapture(b *testing.B, credentials int, full, gated bool) {
 	// Not t.Parallel: a benchmark measures wall time and runs alone.
 	db := setupTestDB(b)
 	ctx := context.Background()
 	mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
 	if full {
 		mgr.db = everyCredential{mgr.db}
+	}
+	if gated {
+		require.NoError(b, mgr.SetDelegatorInactivity(true, 20))
 	}
 	pools := make([][]byte, 20)
 	txn := db.Transaction(ctx, true)
@@ -85,9 +96,13 @@ func benchmarkBoundaryCapture(b *testing.B, credentials int, full bool) {
 		return out
 	}
 	for i := range credentials {
-		require.NoError(b, db.CreateAccount(ctx, txn, &models.Account{
+		account := &models.Account{
 			StakingKey: key(i), Pool: pools[i%len(pools)], AddedSlot: 20, Active: true,
-		}))
+		}
+		if gated {
+			account.ExpirationEpoch = uint64(i % 40)
+		}
+		require.NoError(b, db.CreateAccount(ctx, txn, account))
 		require.NoError(b, db.CreateUtxo(ctx, txn, &models.Utxo{
 			TxId: txID(i, 30), StakingKey: key(i), Amount: 2_000_000, AddedSlot: 30,
 		}))
@@ -126,6 +141,18 @@ func benchmarkBoundaryCapture(b *testing.B, credentials int, full bool) {
 						TxId: txID(i, slot), StakingKey: key(i), Amount: 1_000_000,
 						AddedSlot: slot,
 					}))
+				}
+				if gated {
+					// The accounts of one cohort expire each epoch and renew,
+					// so the gate keeps passing most accounts however long
+					// the run is.
+					var renewed []models.StakeCredentialRef
+					for i := int(nextEpoch % 40); i < credentials; i += 40 {
+						renewed = append(renewed, models.NewStakeCredentialRef(0, key(i)))
+					}
+					require.NoError(b, db.RenewAccountExpirations(
+						ctx, renewed, nextEpoch+40, txn,
+					))
 				}
 				require.NoError(b, txn.Commit())
 				b.StartTimer()

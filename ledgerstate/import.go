@@ -443,13 +443,6 @@ type ImportConfig struct {
 	// when Reconcile is set. It is populated by the import phases and consumed
 	// by reconcileStaleLedgerState. Not caller-settable.
 	reconcileKeys *reconcileKeys
-	// afterPhase, when non-nil, is called after each import phase with its
-	// name; an error it returns stops the import there, as a crash would.
-	// Tests use it to stop between phases.
-	afterPhase func(phase string) error
-	// rewardCreditFoldBatchSize overrides how many covered reward credits one
-	// transaction folds. Zero selects defaultRewardCreditFoldBatchSize.
-	rewardCreditFoldBatchSize int
 	// UtxoSet is the live UTxO set, the only copy of it, and is required. It
 	// receives the snapshot's UTxO set: the import writes no utxo rows or
 	// output CBOR to the metadata and blob stores, and reads UTxO stake from
@@ -776,7 +769,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhaseUTxO); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseUTxO); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseUTxO); err != nil {
 		return err
 	}
 	if err := cfg.LedgerDB.Run(nil, func(txn ledgerdb.Txn) error {
@@ -798,7 +791,7 @@ func ImportLedgerState(
 	); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseCertState); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseCertState); err != nil {
 		return err
 	}
 
@@ -815,7 +808,7 @@ func ImportLedgerState(
 	); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseSnapshots); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseSnapshots); err != nil {
 		return err
 	}
 
@@ -826,7 +819,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhasePParams); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhasePParams); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhasePParams); err != nil {
 		return err
 	}
 
@@ -839,7 +832,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhaseGovState); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseGovState); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseGovState); err != nil {
 		return err
 	}
 
@@ -865,7 +858,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhaseTip); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseTip); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseTip); err != nil {
 		return err
 	}
 	// The last write: until it, the set refuses to be opened.
@@ -1124,16 +1117,12 @@ func validateReconcileImportConfig(cfg ImportConfig) error {
 	return nil
 }
 
-// stopAfter ends the import after phase when the LedgerDB set refused one of
-// its writes, or when afterPhase says to.
-func (cfg ImportConfig) stopAfter(phase string) error {
+// checkPhaseWrites reports a write failure retained by the import LedgerDB.
+func (cfg ImportConfig) checkPhaseWrites(phase string) error {
 	if err := cfg.LedgerDB.Err(); err != nil {
 		return fmt.Errorf("writing the %s phase into the LedgerDB set: %w", phase, err)
 	}
-	if cfg.afterPhase == nil {
-		return nil
-	}
-	return cfg.afterPhase(phase)
+	return nil
 }
 
 // setCheckpoint records the phase the import has written when ImportKey is

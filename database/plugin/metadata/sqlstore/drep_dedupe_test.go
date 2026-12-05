@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -89,30 +90,51 @@ func TestDeactivateAccountsRepeatedCredentialKeepsDRepPower(t *testing.T) {
 }
 
 // Reading contributions in chunks of one credential gives the answer of one
-// read of all of them, across credential tags and with absent credentials.
+// read of all of them, including the pool split of the delegators that have an
+// expiration, across credential tags and with absent credentials.
 func TestReadAccountPowersChunksMatchSingleRead(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	drep := []byte("drep-a-credential-28-bytes-aaaa")
+	pool := bytes.Repeat([]byte{0x71}, 28)
 	var refs []models.StakeCredentialRef
 	for n := 1; n <= 6; n++ {
 		tag := uint8(n % 2) //nolint:gosec // 0 or 1
-		refs = append(refs, models.NewStakeCredentialRef(tag, powerKey(n)))
+		ref := models.NewStakeCredentialRef(tag, powerKey(n))
+		refs = append(refs, ref)
 		if n == 6 {
 			continue
 		}
+		slot := uint64(100 + n)
 		require.NoError(t, store.CreateAccount(nil, &models.Account{
-			CredentialTag: tag, StakingKey: powerKey(n), Drep: drep, DrepType: 0,
-			Active: true, Reward: types.Uint64(n),
+			CredentialTag: tag, StakingKey: powerKey(n), Pool: pool,
+			Drep: drep, DrepType: 0, Active: true, Reward: types.Uint64(n),
+			AddedSlot: slot, ExpirationEpoch: uint64(3 + n%2), //nolint:gosec // small
 		}))
+		_, err := store.writeDB.Exec(
+			store.dialect.Rebind(`INSERT INTO stake_registration (staking_key, credential_tag, added_slot) VALUES (?, ?, ?)`),
+			powerKey(n), tag, slot)
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(
+			store.dialect.Rebind(`INSERT INTO stake_delegation (staking_key, credential_tag, pool_key_hash, added_slot) VALUES (?, ?, ?, ?)`),
+			powerKey(n), tag, pool, slot)
+		require.NoError(t, err)
+		require.NoError(t, store.withWriteTransaction(nil,
+			func(db queryer, ctx context.Context) error {
+				return store.refreshRewardLiveStakeAggregateDelta(
+					ctx, db, ref, slot+10, int64(100*n),
+				)
+			}))
 	}
 	ctx := context.Background()
-	whole, err := store.drepPower().readAccountPowers(ctx, store.writeDB, refs)
+	whole, wholeSplits, err := store.drepPower().readAccountPowers(ctx, store.writeDB, refs)
 	require.NoError(t, err)
 	require.Len(t, whole, 5)
-	chunked, err := drepPowerOps{
+	require.NotEmpty(t, wholeSplits, "the pool split must have rows to compare")
+	chunked, chunkedSplits, err := drepPowerOps{
 		dialect: smallLimitDialect{Dialect: store.dialect, limit: 3},
 	}.readAccountPowers(ctx, store.writeDB, refs)
 	require.NoError(t, err)
 	require.Equal(t, whole, chunked)
+	require.Equal(t, wholeSplits, chunkedSplits)
 }

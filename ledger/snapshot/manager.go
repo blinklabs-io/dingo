@@ -850,7 +850,7 @@ func (m *Manager) CaptureEpochBoundarySnapshot(
 		return fmt.Errorf("save mark snapshot: %w", err)
 	}
 	if err := m.finishStakeCapture(
-		txn, evt, expiryEpoch, distribution, deferStakeInputs,
+		txn, evt, distribution, deferStakeInputs,
 	); err != nil {
 		if m.metrics != nil {
 			m.metrics.captureFailureTotal.Inc()
@@ -941,14 +941,16 @@ func (m *Manager) DeferEpochBoundaryCapture(
 	// the boundary commits; the changes the boundary makes after SNAP belong
 	// to the next capture, and the ones before it are read by this one.
 	if capture, ok := m.db.(ledgerdb.RewardStakeCapture); ok {
-		base, err := capture.BeginRewardStakeCapture(evt.NewEpoch, txn)
+		base, err := capture.BeginRewardStakeCapture(
+			evt.NewEpoch, expiryEpoch, txn,
+		)
 		if err != nil {
 			return false, fmt.Errorf("begin stake capture: %w", err)
 		}
-		if base != nil && expiryEpoch == 0 {
+		if base != nil {
 			dist, reason := NewCalculator(m.db, m.logger).incrementalSnapPointInTxn(
 				context.Background(), txn, capture, base,
-				evt.NewEpoch, evt.SnapshotSlot, evt.BoundarySlot,
+				evt.NewEpoch, evt.SnapshotSlot, evt.BoundarySlot, expiryEpoch,
 			)
 			if dist == nil {
 				m.logger.Info(
@@ -1156,8 +1158,7 @@ func (d *DeferredEpochBoundarySnapshot) Write(txn ledgerdb.Txn) error {
 		return fmt.Errorf("save mark snapshot: %w", err)
 	}
 	return d.m.finishStakeCapture(
-		txn, d.prepared.evt, d.m.expiryEpoch(d.prepared.epoch),
-		d.prepared.distribution, deferStakeInputs,
+		txn, d.prepared.evt, d.prepared.distribution, deferStakeInputs,
 	)
 }
 
@@ -1167,10 +1168,38 @@ func (m *Manager) CurrentBoundarySPOStakeRows(
 	evt event.EpochTransitionEvent,
 	incomingEraID uint,
 ) ([]*models.PoolStakeSnapshot, error) {
-	m.lockConfiguration()
+	return m.currentBoundarySPOStakeRows(ctx, txn, evt, incomingEraID, false)
+}
+
+// ValidationBoundarySPOStakeRows is CurrentBoundarySPOStakeRows for a
+// validation-only rollover: it always reconstructs the distribution from txn,
+// and neither reads nor writes the pending boundary or locks the
+// configuration, which a rolled-back validation must not disturb.
+func (m *Manager) ValidationBoundarySPOStakeRows(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	evt event.EpochTransitionEvent,
+	incomingEraID uint,
+) ([]*models.PoolStakeSnapshot, error) {
+	return m.currentBoundarySPOStakeRows(ctx, txn, evt, incomingEraID, true)
+}
+
+func (m *Manager) currentBoundarySPOStakeRows(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	evt event.EpochTransitionEvent,
+	incomingEraID uint,
+	validationOnly bool,
+) ([]*models.PoolStakeSnapshot, error) {
+	if !validationOnly {
+		m.lockConfiguration()
+	}
 	expiryEpoch := m.expiryEpoch(evt.NewEpoch)
 
-	distribution := m.peekBoundaryDistribution(txn, evt, expiryEpoch)
+	var distribution *StakeDistribution
+	if !validationOnly {
+		distribution = m.peekBoundaryDistribution(txn, evt, expiryEpoch)
+	}
 	usedHistorical := distribution == nil
 	if distribution != nil {
 		crossed, err := m.boundaryChangesStakeRules(
@@ -1200,7 +1229,7 @@ func (m *Manager) CurrentBoundarySPOStakeRows(
 			return nil, fmt.Errorf("calculate stake distribution: %w", err)
 		}
 	}
-	if usedHistorical {
+	if usedHistorical && !validationOnly {
 		m.stashIncomingEraDistribution(
 			txn, evt, expiryEpoch, distribution,
 		)

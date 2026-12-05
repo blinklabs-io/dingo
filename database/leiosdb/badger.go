@@ -33,25 +33,6 @@ import (
 // SubdirName is the directory under the data directory that holds the store.
 const SubdirName = "leios"
 
-// Crash points a Hook can interrupt. A hook that returns an error makes the
-// operation stop at that point exactly as a crash would, leaving the records
-// already committed.
-const (
-	// HookPinCopied fires in Pin after the payload is ready in stable storage
-	// and before the pin record is written.
-	HookPinCopied = "pin-copied"
-	// HookPinCopy fires in Pin after each legacy record copy commits, so a test
-	// can interrupt between the manifest and the transactions.
-	HookPinCopy = "pin-copy"
-	// HookPinRecorded fires in Pin after the pin record is committed.
-	HookPinRecorded = "pin-recorded"
-	// HookGCWatermark fires in GarbageCollect after the watermark is
-	// persisted and before the first delete.
-	HookGCWatermark = "gc-watermark"
-	// HookGCBatch fires in GarbageCollect after each committed delete batch.
-	HookGCBatch = "gc-batch"
-)
-
 // gcBatchKeys bounds one garbage-collection delete transaction. Deletes carry
 // no value, so the bound is the transaction entry budget, not memory.
 const gcBatchKeys = 256
@@ -62,9 +43,6 @@ type Options struct {
 	// DataDir is the node data directory; the store lives in DataDir/leios.
 	// An empty DataDir opens an in-memory store.
 	DataDir string
-	// Hook, when set, is called at each crash point (see HookPinCopied).
-	// It exists so tests can interrupt an operation between its commits.
-	Hook func(point string) error
 	// ValueLogFileSize and MemTableSize bound the on-disk store's file
 	// reservation. Zero selects a default.
 	ValueLogFileSize int64
@@ -73,13 +51,11 @@ type Options struct {
 
 // BadgerStore implements Store over a badger blob store.
 type BadgerStore struct {
-	bs   blob.BlobStore
-	hook func(string) error
+	bs blob.BlobStore
 	// mu serializes every write so a partition move, a collection and a
 	// rollback never interleave. Reads take the read side.
 	mu     sync.RWMutex
 	closed bool
-	owns   bool
 }
 
 var _ Store = (*BadgerStore)(nil)
@@ -118,26 +94,13 @@ func Open(opts Options) (*BadgerStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open leios store: %w", err)
 	}
-	return &BadgerStore{bs: bs, hook: opts.Hook, owns: true}, nil
-}
-
-// Wrap builds a store over an existing blob store. The caller keeps ownership
-// of bs; Close does not close it.
-func Wrap(bs blob.BlobStore) *BadgerStore {
-	return &BadgerStore{bs: bs}
+	return &BadgerStore{bs: bs}, nil
 }
 
 // BlobStore returns the underlying key-value store, for lifecycle operations
 // that back it up as a unit.
 func (s *BadgerStore) BlobStore() blob.BlobStore {
 	return s.bs
-}
-
-func (s *BadgerStore) fire(point string) error {
-	if s.hook == nil {
-		return nil
-	}
-	return s.hook(point)
 }
 
 func (s *BadgerStore) update(fn func(txn types.Txn) error) error {
@@ -582,6 +545,32 @@ func (s *BadgerStore) IsPinned(eb Ref) (bool, error) {
 	return pinned, err
 }
 
+// PinCertifier implements Store.
+func (s *BadgerStore) PinCertifier(eb Ref) (Ref, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return Ref{}, false, ErrClosed
+	}
+	var (
+		certifier Ref
+		pinned    bool
+	)
+	err := s.view(func(txn types.Txn) error {
+		val, err := s.get(txn, recordKey(partImmutable, eb, kindPin))
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		pinned = true
+		certifier, err = decodeRef(val)
+		return err
+	})
+	return certifier, pinned, err
+}
+
 // Pin implements Store.
 func (s *BadgerStore) Pin(eb, certifier Ref) (PinResult, error) {
 	if len(eb.Hash) == 0 {
@@ -655,12 +644,6 @@ func (s *BadgerStore) Pin(eb, certifier Ref) (PinResult, error) {
 		}); err != nil {
 			return result, fmt.Errorf("copy %c record: %w", kind, err)
 		}
-		if err := s.fire(HookPinCopy); err != nil {
-			return result, err
-		}
-	}
-	if err := s.fire(HookPinCopied); err != nil {
-		return result, err
 	}
 	_, legacyM := vals[kindManifest]
 	_, legacyT := vals[kindTxs]
@@ -687,9 +670,6 @@ func (s *BadgerStore) Pin(eb, certifier Ref) (PinResult, error) {
 		return s.deleteIfPresent(txn, pendingKey(eb))
 	}); err != nil {
 		return result, fmt.Errorf("record pin: %w", err)
-	}
-	if err := s.fire(HookPinRecorded); err != nil {
-		return result, err
 	}
 	return result, nil
 }
@@ -753,9 +733,6 @@ func (s *BadgerStore) GarbageCollect(
 	if effective == 0 {
 		return 0, nil
 	}
-	if err := s.fire(HookGCWatermark); err != nil {
-		return 0, err
-	}
 	deleted := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -779,9 +756,6 @@ func (s *BadgerStore) GarbageCollect(
 			return deleted, err
 		}
 		deleted += len(keys)
-		if err := s.fire(HookGCBatch); err != nil {
-			return deleted, err
-		}
 	}
 }
 
@@ -1161,8 +1135,5 @@ func (s *BadgerStore) Close() error {
 		return nil
 	}
 	s.closed = true
-	if !s.owns {
-		return nil
-	}
 	return s.bs.Close()
 }

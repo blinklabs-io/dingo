@@ -62,11 +62,6 @@ type Pruner struct {
 	logger      *slog.Logger
 	ledgerState LedgerWindow
 	db          *database.Database
-	// expire is a seam so a test can inject a per-block failure.
-	expire func(context.Context, *database.BlobBlockResult) error
-	// persistHeld is a seam so a test can inject a failed write of the held
-	// blocks.
-	persistHeld func([]database.HeldBlock) error
 
 	wg     sync.WaitGroup
 	cancel context.CancelFunc
@@ -76,15 +71,12 @@ func NewPruner(cfg PrunerConfig) *Pruner {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	p := &Pruner{
+	return &Pruner{
 		config:      cfg,
 		logger:      cfg.Logger,
 		ledgerState: cfg.LedgerState,
 		db:          cfg.DB,
 	}
-	p.expire = p.pruneBlock
-	p.persistHeld = p.db.SetHistoryExpiryHeld
-	return p
 }
 
 func (p *Pruner) pruneBlock(
@@ -184,7 +176,7 @@ func (p *Pruner) recheckHeld(
 			kept = append(kept, block)
 			continue
 		}
-		err = p.expire(ctx, &database.BlobBlockResult{
+		err = p.pruneBlock(ctx, &database.BlobBlockResult{
 			Slot: block.Slot, Hash: block.Hash,
 		})
 		if err == nil ||
@@ -206,7 +198,7 @@ func (p *Pruner) recheckHeld(
 
 // saveHeld records the held blocks and reports whether it did.
 func (p *Pruner) saveHeld(held []database.HeldBlock) bool {
-	if err := p.persistHeld(held); err != nil {
+	if err := p.db.SetHistoryExpiryHeld(held); err != nil {
 		p.logger.Error("history expiry: failed to save held blocks", "error", err)
 		return false
 	}
@@ -350,7 +342,7 @@ func (p *Pruner) prune(ctx context.Context) {
 					continue
 				}
 			}
-			if err := p.expire(ctx, next); err != nil {
+			if err := p.pruneBlock(ctx, next); err != nil {
 				if ctx.Err() != nil {
 					return
 				}

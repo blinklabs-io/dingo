@@ -443,6 +443,12 @@ func TestBetaWatchTxApplyCarriesContainingBlock(t *testing.T) {
 	require.Equal(t, stored.Slot, header.GetSlot())
 	require.Equal(t, stored.Hash, header.GetHash())
 	require.Equal(t, stored.Number, header.GetHeight())
+	require.Equal(
+		t,
+		previewSlotMillis(t, stored.Slot),
+		block.GetCardano().GetTimestamp(),
+		"containing block timestamp",
+	)
 }
 
 // A v1beta submit service builds mempool items with the v1beta-only fields,
