@@ -111,7 +111,6 @@ func newPoolPendingTestView(t *testing.T) (*LedgerView, *database.Database) {
 		},
 	}
 	fxAttachLedgerDB(t, ls)
-	t.Cleanup(func() { _ = dbtest.CloseDatabase(db) })
 	return &LedgerView{ls: ls}, db
 }
 
