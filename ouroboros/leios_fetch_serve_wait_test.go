@@ -207,23 +207,22 @@ func TestLeiosFetchServerWaitsOnlyForRequestedPartialTransactions(
 
 func TestLeiosFetchServingWaitCancelsOnRealPeerDisconnect(t *testing.T) {
 	t.Parallel()
-	o, peer, _ := newPendingLeiosServePeer(t)
-	o.leiosFetchServeTimeoutOverride = time.Hour
-	point, raw := testLeiosEndorserBlockRaw(t, 1)
-	admitPendingManifest(t, o, point, raw)
-	peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
-	waitPendingLeiosServe(t, o)
-	require.NoError(t, peer.peerConn.Close())
-	testutil.WaitForCondition(
-		t,
-		func() bool { return o.leiosFetchServeWaiting.Load() == 0 },
-		5*time.Second,
-		"peer disconnect to cancel pending serve without waiting for its hour deadline",
-	)
-	o.leiosServeWaitersMu.Lock()
-	remaining := len(o.leiosServeWaiters)
-	o.leiosServeWaitersMu.Unlock()
-	require.Zero(t, remaining)
+	synctest.Test(t, func(t *testing.T) {
+		o, peer, _ := newPendingLeiosServePeer(t)
+		point, raw := testLeiosEndorserBlockRaw(t, 1)
+		admitPendingManifest(t, o, point, raw)
+		peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
+		synctest.Wait()
+		require.Equal(t, int32(1), o.leiosFetchServeWaiting.Load())
+		require.NoError(t, peer.peerConn.Close())
+		synctest.Wait()
+		require.Zero(t, o.leiosFetchServeWaiting.Load(),
+			"peer disconnect must release the wait without advancing to its deadline")
+		o.leiosServeWaitersMu.Lock()
+		remaining := len(o.leiosServeWaiters)
+		o.leiosServeWaitersMu.Unlock()
+		require.Zero(t, remaining)
+	})
 }
 
 func TestLeiosFetchServingRejectsReplacedOwnerAndUnannouncedClaim(
@@ -231,7 +230,6 @@ func TestLeiosFetchServingRejectsReplacedOwnerAndUnannouncedClaim(
 ) {
 	t.Parallel()
 	o, _, ctx := newPendingLeiosServePeer(t)
-	o.leiosFetchServeTimeoutOverride = time.Hour
 	point, raw := testLeiosEndorserBlockRaw(t, 1)
 	claim := admitPendingManifest(t, o, point, raw)
 	server := ctx.Server
@@ -277,42 +275,41 @@ func TestLeiosManifestClaimCompletionPreservesNewGeneration(t *testing.T) {
 
 func TestLeiosFetchServingWaitStopsWhenAdmittedFetchFails(t *testing.T) {
 	t.Parallel()
-	o, peer, ctx := newPendingLeiosServePeer(t)
-	o.leiosFetchServeTimeoutOverride = time.Hour
-	point, raw := testLeiosEndorserBlockRaw(t, 1)
-	claim := admitPendingManifest(t, o, point, raw)
-	_, done, closeErr := o.connManager.GetConnectionWithDoneAndError(
-		ctx.ConnectionId,
-	)
-	peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
-	waitPendingLeiosServe(t, o)
-	o.finishLeiosManifestFetch(leiosBlockKey(point.Slot, point.Hash), claim)
-	select {
-	case <-done:
-	case <-time.After(testutil.AsyncWait):
-		t.Fatal("failed admitted fetch did not release server")
-	}
-	require.ErrorIs(t, closeErr(), oleiosfetch.ErrBlockNotFound)
-	require.Zero(t, o.leiosFetchServeWaiting.Load())
+	synctest.Test(t, func(t *testing.T) {
+		o, peer, ctx := newPendingLeiosServePeer(t)
+		point, raw := testLeiosEndorserBlockRaw(t, 1)
+		claim := admitPendingManifest(t, o, point, raw)
+		_, done, closeErr := o.connManager.GetConnectionWithDoneAndError(ctx.ConnectionId)
+		peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
+		synctest.Wait()
+		require.Equal(t, int32(1), o.leiosFetchServeWaiting.Load())
+		o.finishLeiosManifestFetch(leiosBlockKey(point.Slot, point.Hash), claim)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("failed admitted fetch did not release server")
+		}
+		require.ErrorIs(t, closeErr(), oleiosfetch.ErrBlockNotFound)
+		require.Zero(t, o.leiosFetchServeWaiting.Load())
+	})
 }
 
 func TestLeiosFetchServingWaitIsBounded(t *testing.T) {
 	t.Parallel()
-	o, peer, ctx := newPendingLeiosServePeer(t)
-	o.leiosFetchServeTimeoutOverride = 20 * time.Millisecond
-	point, raw := testLeiosEndorserBlockRaw(t, 1)
-	admitPendingManifest(t, o, point, raw)
-	_, done, closeErr := o.connManager.GetConnectionWithDoneAndError(
-		ctx.ConnectionId,
-	)
-	peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
-	select {
-	case <-done:
-	case <-time.After(testutil.AsyncWait):
-		t.Fatal("unfinished fetch exceeded server wait budget")
-	}
-	require.ErrorIs(t, closeErr(), oleiosfetch.ErrBlockNotFound)
-	require.Zero(t, o.leiosFetchServeWaiting.Load())
+	synctest.Test(t, func(t *testing.T) {
+		o, peer, ctx := newPendingLeiosServePeer(t)
+		point, raw := testLeiosEndorserBlockRaw(t, 1)
+		admitPendingManifest(t, o, point, raw)
+		_, done, closeErr := o.connManager.GetConnectionWithDoneAndError(ctx.ConnectionId)
+		start := time.Now()
+		peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
+		testutil.RequireReceive(t, done, leiosFetchServeTimeout+time.Second,
+			"unfinished fetch exceeded server wait budget")
+		require.Equal(t, leiosFetchServeTimeout, time.Since(start))
+		require.ErrorIs(t, closeErr(), oleiosfetch.ErrBlockNotFound)
+		require.Zero(t, o.leiosFetchServeWaiting.Load())
+	})
 }
 
 func TestLeiosFetchServingWaiterLimitRejectsWithoutLeakingReservation(
@@ -338,7 +335,7 @@ func TestLeiosFetchServingDeadlineSurvivesManifestOwnerHandoffs(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		o, peer, ctx := newPendingLeiosServePeer(t)
-		o.leiosFetchServeTimeoutOverride = time.Second
+		const handoffInterval = leiosFetchServeTimeout / 4
 		point, raw := testLeiosEndorserBlockRaw(t, 1)
 		claim := admitPendingManifest(t, o, point, raw)
 		_, done, _ := o.connManager.GetConnectionWithDoneAndError(
@@ -353,14 +350,14 @@ func TestLeiosFetchServingDeadlineSurvivesManifestOwnerHandoffs(t *testing.T) {
 		require.Equal(t, int32(1), o.leiosFetchServeWaiting.Load())
 		key := leiosBlockKey(point.Slot, point.Hash)
 		for range 3 {
-			<-time.After(250 * time.Millisecond)
+			time.Sleep(handoffInterval)
 			next := &leiosManifestFetchClaim{done: make(chan struct{})}
 			o.leiosManifestFetchInProgress.Store(key, next)
 			o.finishLeiosManifestFetch(key, claim)
 			claim = next
 			synctest.Wait()
 		}
-		<-time.After(250 * time.Millisecond)
+		time.Sleep(handoffInterval)
 		synctest.Wait()
 		select {
 		case <-done:
@@ -374,24 +371,28 @@ func TestLeiosFetchServingDeadlineSurvivesManifestOwnerHandoffs(t *testing.T) {
 
 func TestLeiosFetchServingWaitIgnoresOtherConnectionOwnerRelease(t *testing.T) {
 	t.Parallel()
-	o, peer, ctx := newPendingLeiosServePeer(t)
-	o.leiosFetchServeTimeoutOverride = time.Hour
-	point, raw := testLeiosEndorserBlockRaw(t, 1)
-	admitPendingManifest(t, o, point, raw)
-	_, done, _ := o.connManager.GetConnectionWithDoneAndError(ctx.ConnectionId)
-	peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
-	waitPendingLeiosServe(t, o)
-	o.ReleaseLeiosServeWaitersOwner(ctx.ConnectionId, new(ochainsync.Server))
-	require.Equal(t, int32(1), o.leiosFetchServeWaiting.Load())
-	conn := o.connManager.GetConnectionById(ctx.ConnectionId)
-	require.NotNil(t, conn)
-	o.ReleaseLeiosServeWaitersOwner(ctx.ConnectionId, conn.ChainSync().Server)
-	select {
-	case <-done:
-	case <-time.After(testutil.AsyncWait):
-		t.Fatal("actual owner failed to cancel serving wait")
-	}
-	require.Zero(t, o.leiosFetchServeWaiting.Load())
+	synctest.Test(t, func(t *testing.T) {
+		o, peer, ctx := newPendingLeiosServePeer(t)
+		point, raw := testLeiosEndorserBlockRaw(t, 1)
+		admitPendingManifest(t, o, point, raw)
+		_, done, _ := o.connManager.GetConnectionWithDoneAndError(ctx.ConnectionId)
+		peer.send(t, oleiosfetch.ProtocolId, oleiosfetch.NewMsgBlockRequest(point))
+		synctest.Wait()
+		require.Equal(t, int32(1), o.leiosFetchServeWaiting.Load())
+		o.ReleaseLeiosServeWaitersOwner(ctx.ConnectionId, new(ochainsync.Server))
+		synctest.Wait()
+		require.Equal(t, int32(1), o.leiosFetchServeWaiting.Load())
+		conn := o.connManager.GetConnectionById(ctx.ConnectionId)
+		require.NotNil(t, conn)
+		o.ReleaseLeiosServeWaitersOwner(ctx.ConnectionId, conn.ChainSync().Server)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("actual owner failed to cancel serving wait")
+		}
+		require.Zero(t, o.leiosFetchServeWaiting.Load())
+	})
 }
 
 // An owner whose attempt expired still holds the claim until it is handed to
@@ -414,20 +415,23 @@ func TestLeiosPendingServeWorkSpansExpiredAttemptHandoff(t *testing.T) {
 
 func TestLeiosFetchServingWaiterLimitAdmitsBelowLimit(t *testing.T) {
 	t.Parallel()
-	o, _, ctx := newPendingLeiosServePeer(t)
-	o.leiosFetchServeTimeoutOverride = 20 * time.Millisecond
-	point, raw := testLeiosEndorserBlockRaw(t, 1)
-	admitPendingManifest(t, o, point, raw)
-	o.leiosFetchServeWaiting.Store(leiosFetchServeMaxWaiters - 1)
-	start := time.Now()
-	_, err := o.leiosfetchServerBlockRequest(ctx, point)
-	require.ErrorIs(t, err, oleiosfetch.ErrBlockNotFound)
-	require.GreaterOrEqual(t, time.Since(start), 15*time.Millisecond,
-		"a request below the limit must wait instead of being rejected at once")
-	require.Equal(
-		t,
-		int32(leiosFetchServeMaxWaiters-1),
-		o.leiosFetchServeWaiting.Load(),
-	)
-	o.leiosFetchServeWaiting.Store(0)
+	synctest.Test(t, func(t *testing.T) {
+		o, _, ctx := newPendingLeiosServePeer(t)
+		point, raw := testLeiosEndorserBlockRaw(t, 1)
+		admitPendingManifest(t, o, point, raw)
+		o.leiosFetchServeWaiting.Store(leiosFetchServeMaxWaiters - 1)
+		start := time.Now()
+		result := make(chan error, 1)
+		go func() {
+			_, err := o.leiosfetchServerBlockRequest(ctx, point)
+			result <- err
+		}()
+		err := testutil.RequireReceive(t, result, leiosFetchServeTimeout+time.Second,
+			"request below the limit exceeded the server wait budget")
+		require.ErrorIs(t, err, oleiosfetch.ErrBlockNotFound)
+		require.Equal(t, leiosFetchServeTimeout, time.Since(start),
+			"a request below the limit must wait instead of being rejected at once")
+		require.Equal(t, int32(leiosFetchServeMaxWaiters-1), o.leiosFetchServeWaiting.Load())
+		o.leiosFetchServeWaiting.Store(0)
+	})
 }

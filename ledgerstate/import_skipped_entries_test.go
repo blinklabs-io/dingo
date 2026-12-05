@@ -269,10 +269,9 @@ func TestParsePoolRegistrationFieldsRejectMalformedValues(t *testing.T) {
 // partially.
 func TestDevnetSnapshotParsesWithoutSkippedEntries(t *testing.T) {
 	t.Parallel()
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 
-	_, err = ParseSnapShots(state.SnapShotsData)
+	_, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err)
 	_, err = ParseCertState(state.CertStateData)
 	require.NoError(t, err)

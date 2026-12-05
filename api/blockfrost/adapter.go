@@ -165,14 +165,6 @@ type NodeAdapter struct {
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
 	evaluator transactionEvaluator
-	// slotBlocks overrides how a vote's block is loaded. Tests set it to
-	// serve transactions that carry voting procedures without building a
-	// body-hash-valid block; nil reads the block from the chain.
-	slotBlocks func(ctx context.Context, slot uint64) (*slotBlock, error)
-	// slotTime overrides the ledger's slot-to-time conversion. It is nil in
-	// production. The ledger converter needs the epoch cache a running node
-	// builds, which a store-backed test adapter has no way to populate.
-	slotTime func(slot uint64) (time.Time, error)
 	// mempool serves the mempool read endpoints. It is nil when the
 	// submitter does not expose the pool, which those endpoints report as
 	// ErrMempoolUnavailable.
@@ -1580,7 +1572,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	currentEpoch := a.ledgerState.CurrentEpoch()
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// ledger/governance.LoadDRepVotingState uses for ratification (CIP-1694).
+	// ledger/governance uses for ratification (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		ctx,
 		dbadapter.New(db),
@@ -1882,7 +1874,7 @@ func (a *NodeAdapter) DReps(
 		// Fold in any active governance proposal's deposit escrowed to a
 		// return account delegating to a listed DRep (or AlwaysNoConfidence),
 		// matching the deposit-inclusive tally
-		// ledger/governance.LoadDRepVotingState uses for ratification
+		// ledger/governance uses for ratification
 		// (CIP-1694). AlwaysAbstain never gains
 		// deposit power, so typePowers' AlwaysAbstain entry is untouched.
 		depositRefPower, depositNoConfidencePower, depositErr := governance.
@@ -6932,17 +6924,10 @@ func (a *NodeAdapter) protocolParamsForSlotFrom(
 	return pparams, nil
 }
 
-func (a *NodeAdapter) slotToTime(slot uint64) (time.Time, error) {
-	if a.slotTime != nil {
-		return a.slotTime(slot)
-	}
-	return a.ledgerState.SlotToTime(slot)
-}
-
 func (a *NodeAdapter) transactionBlockTime(
 	tx models.Transaction,
 ) (int64, error) {
-	blockTime, err := a.slotToTime(tx.Slot)
+	blockTime, err := a.ledgerState.SlotToTime(tx.Slot)
 	if err != nil {
 		return 0, fmt.Errorf(
 			"convert slot %d to block time for transaction %x: %w",

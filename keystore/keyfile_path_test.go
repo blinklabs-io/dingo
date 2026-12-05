@@ -15,36 +15,33 @@
 package keystore
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestKeyFileLoadersRejectDirectory(t *testing.T) {
+func TestKeyFileReadersRejectDirectory(t *testing.T) {
 	t.Parallel()
 
-	for _, loader := range []func(string) (*loadedKey, error){
-		loadKeyFromFile,
-		loadOpCertFromFile,
+	for _, read := range []func(string) ([]byte, error){
+		ReadSecretKeyFile,
+		ReadRegularKeyFile,
 	} {
-		_, err := loader(t.TempDir())
+		_, err := read(t.TempDir())
 		require.ErrorIs(t, err, ErrNotRegularFile)
 	}
 }
 
-func TestOpCertLoaderRejectsOversizedEnvelope(t *testing.T) {
+func TestReadRegularKeyFileRejectsOversizedEnvelope(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "opcert.cert")
-	content := testOpCertJSON + strings.Repeat(
-		" ",
-		maxKeyFileSize-len(testOpCertJSON)+1,
-	)
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	content := bytes.Repeat([]byte{' '}, maxKeyFileSize+1)
+	require.NoError(t, os.WriteFile(path, content, 0o600))
 
-	_, err := loadOpCertFromFile(path)
+	_, err := ReadRegularKeyFile(path)
 	require.ErrorContains(t, err, "exceeds maximum size")
 }

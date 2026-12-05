@@ -17,7 +17,6 @@ package peergov
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -30,25 +29,8 @@ import (
 	"github.com/blinklabs-io/dingo/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/dns/dnsmessage"
 )
-
-// countingResolver installs a lookupIPAddr stub that counts calls and returns
-// a fixed result, restoring the previous resolver on cleanup.
-func countingResolver(
-	t *testing.T,
-	ips []net.IP,
-	err error,
-) *atomic.Int64 {
-	t.Helper()
-	calls := new(atomic.Int64)
-	old := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		calls.Add(1)
-		return ips, err
-	}
-	t.Cleanup(func() { lookupIPAddr = old })
-	return calls
-}
 
 func discardGovernor() *PeerGovernor {
 	return NewPeerGovernor(PeerGovernorConfig{
@@ -57,16 +39,12 @@ func discardGovernor() *PeerGovernor {
 	})
 }
 
-func nxdomain(host string) error {
-	return errors.New("lookup " + host + ": no such host")
-}
-
 // A relay address that already belongs to a known peer must not be resolved
 // again. Ledger discovery re-offers the full relay set every round, so
 // resolving before the exists check re-resolves every healthy connected peer
 // and every dead hostname on every round.
 func TestAddLedgerPeer_KnownPeerSkipsDNSResolution(t *testing.T) {
-	calls := countingResolver(t, nil, nxdomain("relay.example.com"))
+	dns := usePeerDNS(t)
 	pg := discardGovernor()
 	pg.mu.Lock()
 	pg.peers = append(pg.peers, &Peer{
@@ -77,9 +55,11 @@ func TestAddLedgerPeer_KnownPeerSkipsDNSResolution(t *testing.T) {
 	})
 	pg.mu.Unlock()
 
-	require.False(t, pg.addLedgerPeer("relay.example.com:3001"),
+	require.False(t, pg.addLedgerPeerContext(
+		t.Context(), "relay.example.com:3001", 0, false, "",
+	),
 		"an already-known relay must not be added twice")
-	assert.Equal(t, int64(0), calls.Load(),
+	assert.Equal(t, 0, dns.count(dnsmessage.TypeA, "relay.example.com"),
 		"an already-known ledger relay must not be re-resolved")
 
 	pg.mu.Lock()
@@ -103,7 +83,7 @@ func TestAddLedgerPeer_KnownPeerSkipsDNSResolution(t *testing.T) {
 func TestAddLedgerPeer_KnownPeerMatchedCaseInsensitively(t *testing.T) {
 	// A different IP than the known peer's, so a missed match here is not
 	// rescued by the post-resolution check either.
-	calls := countingResolver(t, []net.IP{net.ParseIP("44.0.0.8")}, nil)
+	dns := usePeerDNS(t, net.ParseIP("44.0.0.8"))
 	pg := discardGovernor()
 	pg.mu.Lock()
 	pg.peers = append(pg.peers, &Peer{
@@ -114,9 +94,11 @@ func TestAddLedgerPeer_KnownPeerMatchedCaseInsensitively(t *testing.T) {
 	})
 	pg.mu.Unlock()
 
-	require.False(t, pg.addLedgerPeer("relay.example.com:3001"),
+	require.False(t, pg.addLedgerPeerContext(
+		t.Context(), "relay.example.com:3001", 0, false, "",
+	),
 		"the same relay under different casing must not be added twice")
-	assert.Equal(t, int64(0), calls.Load(),
+	assert.Equal(t, 0, dns.count(dnsmessage.TypeA, "relay.example.com"),
 		"a case-insensitive match must be decided without DNS")
 
 	pg.mu.Lock()
@@ -139,27 +121,32 @@ func TestAddLedgerPeer_KnownPeerMatchedCaseInsensitively(t *testing.T) {
 // entries for unresolvable hostnames are keyed on the lowercased hostname,
 // which is exactly what the pre-resolution check can compare against.
 func TestAddLedgerPeer_DeniedHostnameSkipsDNSResolution(t *testing.T) {
-	calls := countingResolver(t, nil, nxdomain("dead.example.com"))
+	dns := usePeerDNS(t)
 	pg := discardGovernor()
 	pg.mu.Lock()
 	pg.denyList["dead.example.com:3001"] = time.Now().
 		Add(defaultDenyDuration)
 	pg.mu.Unlock()
 
-	require.False(t, pg.addLedgerPeer("DEAD.example.com:3001"),
+	require.False(t, pg.addLedgerPeerContext(
+		t.Context(), "DEAD.example.com:3001", 0, false, "",
+	),
 		"a denied relay must not be added")
-	assert.Equal(t, int64(0), calls.Load(),
+	assert.Equal(t, 0, dns.count(dnsmessage.TypeA, "dead.example.com"),
 		"a denied ledger relay must not be resolved")
 }
 
 // The negative case for the two above: an unknown, undenied relay must still
 // be resolved and added, so the reordering cannot silently stop discovery.
 func TestAddLedgerPeer_UnknownRelayStillResolves(t *testing.T) {
-	calls := countingResolver(t, []net.IP{net.ParseIP("44.0.0.9")}, nil)
+	dns := usePeerDNS(t)
+	dns.setAddresses("fresh.example.com", net.ParseIP("44.0.0.9"))
 	pg := discardGovernor()
 
-	require.True(t, pg.addLedgerPeer("fresh.example.com:3001"))
-	assert.Equal(t, int64(1), calls.Load(),
+	require.True(t, pg.addLedgerPeerContext(
+		t.Context(), "fresh.example.com:3001", 0, false, "",
+	))
+	assert.Equal(t, 1, dns.count(dnsmessage.TypeA, "fresh.example.com"),
 		"a fresh relay hostname must still be resolved once")
 
 	pg.mu.Lock()
@@ -174,7 +161,7 @@ func TestAddLedgerPeer_UnknownRelayStillResolves(t *testing.T) {
 func TestResolveLedgerDiscoveryAddress_NegativeCacheSuppressesLookups(
 	t *testing.T,
 ) {
-	calls := countingResolver(t, nil, nxdomain("dead.example.com"))
+	dns := usePeerDNS(t)
 	pg := discardGovernor()
 	ctx := context.Background()
 
@@ -185,7 +172,7 @@ func TestResolveLedgerDiscoveryAddress_NegativeCacheSuppressesLookups(
 		"a failed resolution still falls back to the bare hostname")
 	assert.Equal(t, first, second,
 		"a cached failure must return the same fallback address")
-	assert.Equal(t, int64(1), calls.Load(),
+	assert.Equal(t, 1, dns.count(dnsmessage.TypeA, "dead.example.com"),
 		"a cached resolution failure must not be looked up again")
 }
 
@@ -195,32 +182,21 @@ func TestResolveLedgerDiscoveryAddress_NegativeCacheSuppressesLookups(
 func TestResolveLedgerDiscoveryAddress_NegativeCacheExpiresAndRecovers(
 	t *testing.T,
 ) {
-	failing := new(atomic.Bool)
-	failing.Store(true)
-	calls := new(atomic.Int64)
-	old := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, _ string) ([]net.IP, error) {
-		calls.Add(1)
-		if failing.Load() {
-			return nil, nxdomain("flaky.example.com")
-		}
-		return []net.IP{net.ParseIP("44.0.0.4")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = old })
+	dns := usePeerDNS(t)
 
 	pg := discardGovernor()
 	ctx := context.Background()
 	require.Equal(t, "flaky.example.com:3001",
 		pg.resolveLedgerDiscoveryAddress(ctx, "flaky.example.com:3001"))
-	require.Equal(t, int64(1), calls.Load())
+	require.Equal(t, 1, dns.count(dnsmessage.TypeA, "flaky.example.com"))
 
 	pg.negativeDNSMu.Lock()
 	pg.negativeDNS["flaky.example.com"] = time.Now().Add(-time.Second)
 	pg.negativeDNSMu.Unlock()
-	failing.Store(false)
+	dns.setAddresses("flaky.example.com", net.ParseIP("44.0.0.4"))
 
 	got := pg.resolveLedgerDiscoveryAddress(ctx, "flaky.example.com:3001")
-	assert.Equal(t, int64(2), calls.Load(),
+	assert.Equal(t, 2, dns.count(dnsmessage.TypeA, "flaky.example.com"),
 		"an expired negative-cache entry must be re-resolved")
 	assert.Equal(t, "44.0.0.4:3001", got,
 		"a recovered hostname must resolve to its real address")
@@ -235,7 +211,7 @@ func TestResolveLedgerDiscoveryAddress_NegativeCacheExpiresAndRecovers(
 // The cache is bounded in size: pool-published relay hostnames are untrusted
 // input, so an unbounded map would be a memory sink.
 func TestNegativeDNSCacheIsBounded(t *testing.T) {
-	countingResolver(t, nil, errors.New("no such host"))
+	usePeerDNS(t)
 	pg := discardGovernor()
 	ctx := context.Background()
 
@@ -254,7 +230,7 @@ func TestNegativeDNSCacheIsBounded(t *testing.T) {
 // A pool publishing a dead relay hostname is a fact about the chain, not an
 // operator-actionable fault, so it must not be logged at WARN.
 func TestResolveLedgerDiscoveryAddress_FailureNotLoggedAtWarn(t *testing.T) {
-	countingResolver(t, nil, nxdomain("dead.example.com"))
+	usePeerDNS(t)
 
 	var infoBuf bytes.Buffer
 	pgInfo := NewPeerGovernor(PeerGovernorConfig{
@@ -294,14 +270,16 @@ func TestResolveLedgerDiscoveryAddress_FailureNotLoggedAtWarn(t *testing.T) {
 // (both derive their lookup key from peer.Address, which here is the IP,
 // never the hostname).
 func TestAddLedgerPeer_HostnameCandidateCountsPeerAddedByIP(t *testing.T) {
-	countingResolver(t, []net.IP{net.ParseIP("44.0.0.50")}, nil)
+	usePeerDNS(t, net.ParseIP("44.0.0.50"))
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:           slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		LedgerPeerTarget: 1,
 	})
 	require.NoError(t, pg.AddPeer("44.0.0.50:3001", PeerSourceP2PGossip))
 
-	added := pg.addLedgerPeer("relay.example.com:3001")
+	added := pg.addLedgerPeerContext(
+		t.Context(), "relay.example.com:3001", 0, false, "",
+	)
 	require.False(t, added, "existing peer must not be duplicated")
 
 	pg.mu.Lock()
@@ -510,7 +488,7 @@ func TestDiscoverLedgerPeers_BoundedByTarget(t *testing.T) {
 		},
 	})
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	// Should add exactly 5 peers, not all 50
 	assert.Len(t, pg.peers, 5)
@@ -542,7 +520,7 @@ func TestDiscoverLedgerPeers_TargetAlreadySatisfied(t *testing.T) {
 	})
 
 	// First discovery: adds 2 to reach target
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 2)
 	pg.mu.Lock()
 	for _, peer := range pg.peers {
@@ -557,7 +535,7 @@ func TestDiscoverLedgerPeers_TargetAlreadySatisfied(t *testing.T) {
 	)
 
 	// Second discovery: target already satisfied, should not add more
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 2)
 }
 
@@ -584,7 +562,7 @@ func TestDiscoverLedgerPeers_PartialRefill(t *testing.T) {
 	})
 
 	// Fill to target
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Len(t, pg.peers, 3)
 
 	// Simulate peer removal (disconnect/churn)
@@ -600,7 +578,7 @@ func TestDiscoverLedgerPeers_PartialRefill(t *testing.T) {
 	// Discovery should refill: deficit is 3 - 1 = 2.
 	// The kept peer matches exactly one candidate (dedup), and the
 	// other two distinct candidates are added, bringing total to 3.
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	ledgerCount := 0
 	for _, peer := range pg.peers {
@@ -623,7 +601,7 @@ func TestDiscoverLedgerPeers_NegativeTargetDisables(t *testing.T) {
 		LedgerPeerProvider: provider,
 	})
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	// With a negative target, deficit is 0, so no peers should be added.
 	assert.Len(t, pg.peers, 0)
@@ -658,7 +636,7 @@ func TestDiscoverLedgerPeers_PeerCapInteraction(t *testing.T) {
 		},
 	})
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	// Should respect ledger target (15), not the peer cap (200)
 	assert.Len(t, pg.peers, 15)
@@ -814,7 +792,7 @@ func TestDiscoverLedgerPeers_ReconcilesAgainstCurrentRelaySet(t *testing.T) {
 	})
 	require.NoError(t, pg.AddPeer("44.0.0.9:3001", PeerSourceP2PGossip))
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	pg.mu.Lock()
 	_, knownBefore := pg.ledgerKnownAddrs["44.0.0.9:3001"]
 	countBefore := pg.countLedgerPeersLocked()
@@ -832,7 +810,7 @@ func TestDiscoverLedgerPeers_ReconcilesAgainstCurrentRelaySet(t *testing.T) {
 	// gossip-sourced peer at that address stays connected.
 	provider.relays = []PoolRelay{{Hostname: "44.0.0.99", Port: 3001}}
 	pg.lastLedgerPeerRefresh.Store(0) // force past the refresh-interval gate
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	pg.mu.Lock()
 	_, stillKnown := pg.ledgerKnownAddrs["44.0.0.9:3001"]
@@ -882,7 +860,7 @@ func TestDiscoverLedgerPeers_ReconcilesEvenWhenTargetSatisfiedAndNotUrgent(
 	pg.peers[0].Connection = &PeerConnection{IsClient: true}
 	pg.mu.Unlock()
 
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	require.False(t, pg.ledgerPeersUrgent(), "precondition: must not be urgent")
 	require.LessOrEqual(
@@ -901,7 +879,7 @@ func TestDiscoverLedgerPeers_ReconcilesEvenWhenTargetSatisfiedAndNotUrgent(
 	// skip reconciliation entirely.
 	provider.relays = []PoolRelay{{Hostname: "44.0.0.99", Port: 3001}}
 	pg.lastLedgerPeerRefresh.Store(0) // force past the refresh-interval gate
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	pg.mu.Lock()
 	_, stillKnown := pg.ledgerKnownAddrs["44.0.0.9:3001"]
@@ -932,7 +910,7 @@ func TestDiscoverLedgerPeers_ReAssociatesRelistedRelay(t *testing.T) {
 	require.NoError(t, pg.AddPeer("44.0.0.9:3001", PeerSourceP2PGossip))
 
 	// Round 1: relay is listed, gossip peer counts toward the target.
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	pg.mu.Lock()
 	_, knownRound1 := pg.ledgerKnownAddrs["44.0.0.9:3001"]
 	pg.mu.Unlock()
@@ -942,7 +920,7 @@ func TestDiscoverLedgerPeers_ReAssociatesRelistedRelay(t *testing.T) {
 	// is pruned (covered by TestDiscoverLedgerPeers_ReconcilesAgainstCurrentRelaySet).
 	provider.relays = []PoolRelay{{Hostname: "44.0.0.99", Port: 3001}}
 	pg.lastLedgerPeerRefresh.Store(0)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	pg.mu.Lock()
 	_, knownRound2 := pg.ledgerKnownAddrs["44.0.0.9:3001"]
 	pg.mu.Unlock()
@@ -960,7 +938,7 @@ func TestDiscoverLedgerPeers_ReAssociatesRelistedRelay(t *testing.T) {
 		{Hostname: "44.0.0.99", Port: 3001},
 	}
 	pg.lastLedgerPeerRefresh.Store(0)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 
 	pg.mu.Lock()
 	_, knownRound3 := pg.ledgerKnownAddrs["44.0.0.9:3001"]
@@ -1308,20 +1286,23 @@ func TestDiscoverLedgerPeers_RecoveryBelowSlotResetsEmergencyBackoff(
 		"recovery below the slot must reset the emergency backoff")
 }
 
-// Not t.Parallel: replaces the package-level DNS resolver.
 func TestLoadPeerSnapshotExpandsHostnameRecords(t *testing.T) {
-	calls := countingResolver(t, []net.IP{
-		net.ParseIP("44.0.0.1"),
-		net.ParseIP("127.0.0.1"),
-		net.ParseIP("44.0.0.2"),
-		net.ParseIP("44.0.0.2"),
-		net.ParseIP("44.0.0.3"),
-	}, nil)
+	const host = "relay.example.com"
+	dns := usePeerDNS(t, net.ParseIP("44.0.0.1"))
 	pg := discardGovernor()
 	pg.config.LedgerPeerTarget = 4
 	require.NoError(t, pg.AddPeer(
 		"relay.example.com:3001", PeerSourceTopologyBootstrapPeer,
 	))
+	// The bootstrap peer already uses a public endpoint when the snapshot
+	// discovers the expanded DNS answer, independent of system DNS sorting.
+	dns.setAddresses(host,
+		net.ParseIP("44.0.0.1"),
+		net.ParseIP("127.0.0.1"),
+		net.ParseIP("44.0.0.2"),
+		net.ParseIP("44.0.0.2"),
+		net.ParseIP("44.0.0.3"),
+	)
 	snapshot := &topology.PeerSnapshotConfig{
 		BigLedgerPools: []topology.PeerSnapshotLedgerPool{
 			{Relays: []topology.TopologyConfigP2PAccessPoint{
@@ -1334,7 +1315,7 @@ func TestLoadPeerSnapshotExpandsHostnameRecords(t *testing.T) {
 	}
 	require.Equal(t, 2, pg.LoadPeerSnapshot(context.Background(), snapshot))
 	require.Len(t, pg.peers, 3)
-	require.Equal(t, int64(2), calls.Load())
+	require.Equal(t, 2, dns.count(dnsmessage.TypeA))
 	var addresses []string
 	for _, peer := range pg.peers {
 		addresses = append(addresses, peer.NormalizedAddress)
@@ -1352,9 +1333,8 @@ func TestLoadPeerSnapshotExpandsHostnameRecords(t *testing.T) {
 	}
 }
 
-// Not t.Parallel: replaces the package-level DNS resolver.
 func TestLoadPeerSnapshotDeniedHostnameSkipsResolution(t *testing.T) {
-	calls := countingResolver(t, []net.IP{net.ParseIP("44.0.0.1")}, nil)
+	dns := usePeerDNS(t, net.ParseIP("44.0.0.1"))
 	pg := discardGovernor()
 	pg.config.LedgerPeerTarget = 2
 	pg.denyList["relay.example.com:3001"] = time.Now().Add(time.Minute)
@@ -1367,17 +1347,15 @@ func TestLoadPeerSnapshotDeniedHostnameSkipsResolution(t *testing.T) {
 	}
 	require.Zero(t, pg.LoadPeerSnapshot(context.Background(), snapshot))
 	require.Empty(t, pg.peers)
-	require.Zero(t, calls.Load())
+	require.Zero(t, dns.count(dnsmessage.TypeA, "relay.example.com"))
 }
 
-// Not t.Parallel: replaces the package-level DNS resolver.
-//
 // A topology relay whose name could not be resolved when it was admitted is
 // retained under that name. When the same relay later expands from the
 // snapshot into addresses, the retained peer is that relay and must not be
 // joined by one new peer per address.
 func TestLoadPeerSnapshotDoesNotDuplicateUnresolvedTopologyPeer(t *testing.T) {
-	countingResolver(t, nil, nxdomain("relay.example.com"))
+	usePeerDNS(t)
 	pg := discardGovernor()
 	pg.config.LedgerPeerTarget = 4
 	// Mixed case: the retained name and the snapshot's must still match.
@@ -1389,10 +1367,10 @@ func TestLoadPeerSnapshotDoesNotDuplicateUnresolvedTopologyPeer(t *testing.T) {
 		"the unresolved peer is retained under its name")
 
 	// The name resolves by the time the snapshot is loaded.
-	countingResolver(t, []net.IP{
+	usePeerDNS(t,
 		net.ParseIP("44.0.0.1"),
 		net.ParseIP("44.0.0.2"),
-	}, nil)
+	)
 	snapshot := &topology.PeerSnapshotConfig{
 		BigLedgerPools: []topology.PeerSnapshotLedgerPool{
 			{Relays: []topology.TopologyConfigP2PAccessPoint{
@@ -1413,8 +1391,6 @@ func TestLoadPeerSnapshotDoesNotDuplicateUnresolvedTopologyPeer(t *testing.T) {
 		"the retained peer still counts toward the ledger target")
 }
 
-// Not t.Parallel: replaces the package-level DNS resolver.
-//
 // Once bootstrap has exited, a bootstrap peer is no longer dialed, so a
 // snapshot relay it was admitted for needs peers of its own. A topology peer
 // of any other source is still dialed and stays the relay's only peer.
@@ -1428,7 +1404,7 @@ func TestLoadPeerSnapshotUnresolvedPeerAfterBootstrapExit(t *testing.T) {
 		{"local root is still dialed", PeerSourceTopologyLocalRoot, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			countingResolver(t, nil, nxdomain("relay.example.com"))
+			usePeerDNS(t)
 			pg := discardGovernor()
 			pg.config.LedgerPeerTarget = 4
 			require.NoError(t, pg.AddPeer("relay.example.com:3001", tc.source))
@@ -1436,10 +1412,10 @@ func TestLoadPeerSnapshotUnresolvedPeerAfterBootstrapExit(t *testing.T) {
 			pg.bootstrapExited = true
 			pg.mu.Unlock()
 
-			countingResolver(t, []net.IP{
+			usePeerDNS(t,
 				net.ParseIP("44.0.0.1"),
 				net.ParseIP("44.0.0.2"),
-			}, nil)
+			)
 			pg.LoadPeerSnapshot(context.Background(),
 				&topology.PeerSnapshotConfig{
 					BigLedgerPools: []topology.PeerSnapshotLedgerPool{

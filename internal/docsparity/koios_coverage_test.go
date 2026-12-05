@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package koiosparity
+package docsparity_test
 
 // CoverageClass describes how one Koios field participates in epoch/pool
 // parity. A PASS applies only to exact-match and derived-match entries.
@@ -37,13 +37,6 @@ type KoiosFieldCoverage struct {
 	Class      CoverageClass `json:"class"`
 	DingoField string        `json:"dingo_field,omitempty"`
 	Reason     string        `json:"reason"`
-}
-
-// KoiosCoverageMatrix returns the complete field contract for the Koios
-// endpoints consumed by epoch/pool parity. Return a copy so report callers
-// cannot mutate the package contract.
-func KoiosCoverageMatrix() []KoiosFieldCoverage {
-	return append([]KoiosFieldCoverage(nil), koiosCoverageMatrix...)
 }
 
 var koiosCoverageMatrix = []KoiosFieldCoverage{

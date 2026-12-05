@@ -38,14 +38,7 @@ type queuedBlockfetchFlush struct {
 	// last joined the queue. Both are guarded by queuedBlockfetchFlushMu.
 	deadline   time.Time
 	lastHeader time.Time
-	cancel     func()
-}
-
-func (ls *LedgerState) queuedBlockfetchClock() time.Time {
-	if ls.queuedBlockfetchNow != nil {
-		return ls.queuedBlockfetchNow()
-	}
-	return time.Now()
+	timer      *time.Timer
 }
 
 // armQueuedBlockfetchFlush bounds accumulation of an already admitted queue.
@@ -60,7 +53,7 @@ func (ls *LedgerState) armQueuedBlockfetchFlush() {
 	if count == 0 {
 		return
 	}
-	now := ls.queuedBlockfetchClock()
+	now := time.Now()
 	ls.queuedBlockfetchFlushMu.Lock()
 	defer ls.queuedBlockfetchFlushMu.Unlock()
 	if ls.closed.Load() {
@@ -71,7 +64,7 @@ func (ls *LedgerState) armQueuedBlockfetchFlush() {
 			current.lastHeader = now
 			return
 		}
-		current.cancel()
+		current.timer.Stop()
 	}
 	flush := &queuedBlockfetchFlush{
 		head:       head,
@@ -86,14 +79,7 @@ func (ls *LedgerState) scheduleQueuedBlockfetchFlushLocked(
 	flush *queuedBlockfetchFlush,
 	delay time.Duration,
 ) {
-	schedule := ls.queuedBlockfetchSchedule
-	if schedule == nil {
-		schedule = func(delay time.Duration, callback func()) func() {
-			timer := time.AfterFunc(delay, callback)
-			return func() { timer.Stop() }
-		}
-	}
-	flush.cancel = schedule(delay, func() {
+	flush.timer = time.AfterFunc(delay, func() {
 		ls.queuedBlockfetchFlushDue(flush)
 	})
 }
@@ -102,7 +88,7 @@ func (ls *LedgerState) scheduleQueuedBlockfetchFlushLocked(
 // queuedBlockfetchIdleWait or the first deadline has passed, and otherwise
 // re-arms for whichever of the two comes first.
 func (ls *LedgerState) queuedBlockfetchFlushDue(flush *queuedBlockfetchFlush) {
-	now := ls.queuedBlockfetchClock()
+	now := time.Now()
 	ls.queuedBlockfetchFlushMu.Lock()
 	if ls.queuedBlockfetchFlush != flush || ls.closed.Load() {
 		ls.queuedBlockfetchFlushMu.Unlock()
@@ -125,7 +111,7 @@ func (ls *LedgerState) stopQueuedBlockfetchFlush() {
 	ls.queuedBlockfetchFlushMu.Lock()
 	defer ls.queuedBlockfetchFlushMu.Unlock()
 	if flush := ls.queuedBlockfetchFlush; flush != nil {
-		flush.cancel()
+		flush.timer.Stop()
 		ls.queuedBlockfetchFlush = nil
 	}
 }

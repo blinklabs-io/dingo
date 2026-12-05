@@ -148,63 +148,9 @@ type StakeInput struct {
 	Registered    bool
 }
 
-// CalculateStakeDistribution calculates the stake distribution at a given slot.
-// Pool selection and stake totals are both slot-aware. Reward input rows are
-// only available from the live epoch-boundary path, so this public historical
-// query returns pool totals and delegator counts without per-credential inputs.
-func (c *Calculator) CalculateStakeDistribution(
-	ctx context.Context,
-	slot uint64,
-) (dist *StakeDistribution, err error) {
-	// Read-only transaction so the entire calculation observes a
-	// consistent database snapshot.
-	txn := c.db.Begin(ctx, false)
-	defer func() {
-		if commitErr := txn.Commit(); commitErr != nil {
-			if err != nil {
-				// Calculation failed; join cleanup error for diagnostics.
-				c.logger.Warn(
-					"read-only transaction cleanup failed after calculation error",
-					"cleanup_error",
-					commitErr,
-					"calculation_error",
-					err,
-				)
-				err = errors.Join(err, commitErr)
-			} else {
-				// Calculation succeeded but cleanup failed; surface it.
-				c.logger.Warn(
-					"read-only transaction cleanup failed",
-					"error", commitErr,
-				)
-				err = commitErr
-			}
-		}
-	}()
-
-	// Public historical query path: the CIP-0163 inactivity gate is a
-	// consensus concern applied only by the snapshot manager, which supplies a
-	// nonzero expiryEpoch. This query keeps expiryEpoch == 0 (gate off), and
-	// boundarySlot == 0 so it stays a plain "stake at slot" reconstruction with
-	// no epoch-boundary reward semantics.
-	dist, err = c.calculateHistoricalStakeDistributionInTxn(
-		ctx,
-		txn,
-		slot,
-		0,
-		0,
-		0,
-		nil,
-	)
-	return dist, err
-}
-
-// CalculateStakeDistributionInTxn is CalculateStakeDistribution for a caller
-// that already holds an open transaction and needs this calculation to
-// observe the exact same database snapshot as the rest of its own work,
-// rather than whatever is current when a fresh transaction is opened here.
-// Same plain "stake at slot" semantics: no epoch-boundary reward inputs, no
-// CIP-0163 inactivity gate.
+// CalculateStakeDistributionInTxn reconstructs pool totals and delegator
+// counts at slot using the caller's transaction. It reports historical stake
+// without epoch-boundary reward inputs or the CIP-0163 inactivity gate.
 func (c *Calculator) CalculateStakeDistributionInTxn(
 	ctx context.Context,
 	txn ledgerdb.Txn,

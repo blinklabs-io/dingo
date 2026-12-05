@@ -45,9 +45,9 @@ func TestChainsyncAdmissionExpiryReverifiesBeforeStaging(t *testing.T) {
 		},
 	)
 	header := newTestBlockHeader(100, 1, 0xaa)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verifications atomic.Uint64
-	f.o.chainSelectionVerifyHeaderCrypto = func(_ ouroboros.ConnectionId, h gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(_ ouroboros.ConnectionId, h gledger.BlockHeader) (uint64, error) {
 		require.Equal(
 			t,
 			header.Hash(),
@@ -112,7 +112,7 @@ func TestChainsyncAdmissionExpiryRetainsFailureBoundaries(t *testing.T) {
 			f := newPatienceRollForwardFixture(t, true)
 			f.state.SetClientConnId(f.conn)
 			_, ledgerCh := f.o.eventBus.Subscribe(ledger.ChainsyncEventType)
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 			verifications, observations, delivered := 0, 0, 0
 			f.o.config.ChainsyncRecordDeliveredPeerTip = func(chainselection.PeerTipUpdateEvent) { delivered++ }
 			cryptoErr := errors.New("bad KES signature on renewed verdict")
@@ -121,7 +121,7 @@ func TestChainsyncAdmissionExpiryRetainsFailureBoundaries(t *testing.T) {
 			if mode == "cancelled" {
 				f.o.config.ChainsyncHeaderVerificationSettled = func() <-chan struct{} { return make(chan struct{}) }
 			}
-			f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+			testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 				verifications++
 				if verifications > 1 {
 					if mode == "crypto failure" {
@@ -222,7 +222,7 @@ func TestChainsyncAdmissionExpiryRefreshesDeferredRecoveryBaseline(t *testing.T,
 	f.o.config.ChainsyncObservePeerTip = func(chainselection.PeerTipUpdateEvent) chainselection.PeerTipUpdateDisposition {
 		return chainselection.PeerTipUpdateDeferred
 	}
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		return 0, ledger.ErrHeaderAncestryUnavailable
 	}
 	e := ledger.ChainsyncEvent{BlockHeader: newTestBlockHeader(400, 3, 0xb9)}

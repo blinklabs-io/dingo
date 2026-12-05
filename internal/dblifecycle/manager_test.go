@@ -617,7 +617,7 @@ func TestManagerPruningDeletesCloudMirror(t *testing.T) {
 	startupProbeDir := filepath.Join(snapshotDir, startupProbeName)
 	require.NoError(t, os.Mkdir(startupProbeDir, 0o755))
 	writeManagerTestManifest(t, startupProbeDir)
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(snapshotDir))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), snapshotDir))
 
 	m := dblifecycle.NewManager(db, eb, config.DatabaseLifecycleConfig{
 		SnapshotEnabled:          true,
@@ -1767,7 +1767,7 @@ func TestManagerCloudDestinationPrefixIsIncorporatedIntoUploadPath(
 	effectiveCloudDest := lifecycle.EffectiveCloudDestination(
 		baseCloudDest, nodePrefix,
 	)
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(snapshotDir))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), snapshotDir))
 	manualSourceDir := filepath.Join(t.TempDir(), "manual-source")
 	manualCfg := testConfig(manualSourceDir)
 	manualCfg.DatabaseLifecycle.SnapshotCloudDestination = baseCloudDest
@@ -2101,11 +2101,12 @@ func TestManagerSnapshotsCarryTheIndexerDB(t *testing.T) {
 		_, err := os.Stat(manifest)
 		return err == nil
 	}, snapshotWait, 10*time.Millisecond)
-	payload, err := dblifecycle.ReadIndexerPayload(
+	stored, err := lifecycle.ReadManifest(
 		filepath.Join(snapshotDir, "epoch-7"),
 	)
 	require.NoError(t, err, "the payload is written with the snapshot")
-	require.Equal(t, uint64(indexerTipSlot), payload.TipSlot)
+	require.NotEmpty(t, stored.IndexerSHA256)
+	require.Equal(t, uint64(indexerTipSlot), stored.IndexerTipSlot)
 	require.FileExists(t, filepath.Join(
 		snapshotDir, "epoch-7", dblifecycle.IndexerPayloadFileName,
 	))

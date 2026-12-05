@@ -48,6 +48,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/protocol/localstatequery"
+	"github.com/blinklabs-io/gouroboros/protocol/localtxmonitor"
 	csmock "github.com/blinklabs-io/ouroboros-mock/chainsync"
 	mockfixtures "github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/assert"
@@ -1562,11 +1563,21 @@ func (s *genesisFakeServer) serve(t *testing.T, listener net.Listener, magic uin
 					ouroboros.WithServer(true),
 					ouroboros.WithNetworkMagic(magic),
 					ouroboros.WithNodeToNode(false),
+					ouroboros.WithMuxerSegmentReadTimeout(0),
 					ouroboros.WithChainSyncConfig(chainsync.NewConfig(
 						chainsync.WithFindIntersectFunc(s.findIntersect),
 						chainsync.WithRequestNextFunc(s.requestNext),
 					)),
 					ouroboros.WithLocalStateQueryConfig(s.lsqConfig()),
+					// Long queries leave ChainSync idle. Serve the normal
+					// keepalive without answering the separate stalled query.
+					ouroboros.WithLocalTxMonitorConfig(localtxmonitor.NewConfig(
+						localtxmonitor.WithGetMempoolFunc(func(
+							localtxmonitor.CallbackContext,
+						) (uint64, uint32, []localtxmonitor.TxAndEraId, error) {
+							return 1, 1 << 20, nil, nil
+						}),
+					)),
 				)
 				if err != nil {
 					_ = conn.Close()
@@ -2407,7 +2418,12 @@ func newEpochLookupStallServer(
 
 // runUntilEpoch3 runs RunFromGenesis against addr until it reports epochs 2
 // and 3, then cancels it and returns its log.
-func runUntilEpoch3(t *testing.T, addr string, magic uint32) []string {
+func runUntilEpoch3(
+	t *testing.T,
+	addr string,
+	magic uint32,
+	epoch3Wait time.Duration,
+) []string {
 	t.Helper()
 	koiosSrv := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(koiosSrv.Close)
@@ -2428,6 +2444,10 @@ func runUntilEpoch3(t *testing.T, addr string, magic uint32) []string {
 	}()
 
 	for _, want := range []uint64{2, 3} {
+		wait := 30 * time.Second
+		if want == 3 {
+			wait = epoch3Wait
+		}
 		select {
 		case r := <-results:
 			require.Equal(t, want, r.Epoch)
@@ -2436,7 +2456,7 @@ func runUntilEpoch3(t *testing.T, addr string, magic uint32) []string {
 				"RunFromGenesis returned %v before ctx was cancelled; logs: %v",
 				err, logs.all(),
 			)
-		case <-time.After(30 * time.Second):
+		case <-time.After(wait):
 			t.Fatalf(
 				"timed out waiting for epoch %d; logs: %v", want, logs.all(),
 			)
@@ -2463,7 +2483,7 @@ func TestRunFromGenesis_ReconnectsWhenSessionEndsDuringEpochLookup(t *testing.T)
 	server, addr, closeAt := newEpochLookupStallServer(t, magic)
 	server.closeChainSyncAtSlot = &closeAt
 
-	logs := runUntilEpoch3(t, addr, magic)
+	logs := runUntilEpoch3(t, addr, magic, 30*time.Second)
 
 	server.mu.Lock()
 	sessions := server.sessions
@@ -2489,17 +2509,13 @@ func TestRunFromGenesis_ReconnectsWhenSessionEndsDuringEpochLookup(t *testing.T)
 // session is idle with nothing outstanding, so the connection never reports
 // an error: without a bound on the lookup the run made no progress and never
 // reconnected.
-//
-// Not t.Parallel: it shortens the package-level epochLookupTimeout.
 func TestRunFromGenesis_ReconnectsWhenEpochLookupStalls(t *testing.T) {
-	prevTimeout := epochLookupTimeout
-	epochLookupTimeout = 750 * time.Millisecond
-	t.Cleanup(func() { epochLookupTimeout = prevTimeout })
+	t.Parallel()
 
 	const magic = 42
 	server, addr, _ := newEpochLookupStallServer(t, magic)
 
-	logs := runUntilEpoch3(t, addr, magic)
+	logs := runUntilEpoch3(t, addr, magic, epochLookupTimeout+30*time.Second)
 
 	server.mu.Lock()
 	sessions := server.sessions
@@ -2815,12 +2831,8 @@ func errTxNotIndexed(hash string) error {
 // /tx_info first answers without the boundary block's transaction, as Koios
 // does before it has indexed the block, then with it. The epoch's UTxO
 // comparison must run rather than be tainted by a re-baseline.
-//
-// Not t.Parallel: it shortens the package-level txInfoIndexWaits.
 func TestRunFromGenesis_TxInfoIndexLagDoesNotTaintEpoch(t *testing.T) {
-	prevWaits := txInfoIndexWaits
-	txInfoIndexWaits = []time.Duration{time.Millisecond}
-	t.Cleanup(func() { txInfoIndexWaits = prevWaits })
+	t.Parallel()
 
 	const magic = 42
 	server := newGenesisFakeServerWithTransactions(t, 2)
@@ -2879,7 +2891,7 @@ func TestRunFromGenesis_TxInfoIndexLagDoesNotTaintEpoch(t *testing.T) {
 	server.allowStep(t)
 	server.allowStep(t)
 	report := testutil.RequireReceive(
-		t, results, 10*time.Second, "epoch 2 result",
+		t, results, 20*time.Second, "epoch 2 result after the index retry",
 	)
 	assert.True(t, report.UTxOAttempted)
 	assert.NoError(t, report.UTxOErr,

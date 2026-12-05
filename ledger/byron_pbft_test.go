@@ -171,7 +171,7 @@ func TestByronHeaderRejectedWithoutGenesisIssuers(t *testing.T) {
 		verify func(*LedgerState, gledger.Block) error
 	}{
 		{"chainsync header", func(ls *LedgerState, b gledger.Block) error {
-			return ls.verifyBlockHeaderOnlyCrypto(b.Header())
+			return checkStatelessHeader(t.Context(), ls, b.Header())
 		}},
 		{"chain selection header", func(ls *LedgerState, b gledger.Block) error {
 			return ls.ValidateChainSelectionHeaderCrypto(b.Header())
@@ -180,7 +180,9 @@ func TestByronHeaderRejectedWithoutGenesisIssuers(t *testing.T) {
 			return ls.ValidateBlockHeaderCrypto(b.Header())
 		}},
 		{"fetched block", func(ls *LedgerState, b gledger.Block) error {
-			return ls.verifyBlockHeaderCryptoBeforeApply(b)
+			return ls.verifyBlockHeaderCryptoWithEpochAdvance(
+				t.Context(), b, true, true,
+			)
 		}},
 	}
 	inputs := []struct {
@@ -2089,7 +2091,7 @@ func TestValidateChainSelectionHeaderCryptoSkipsByronFirstBlockGate(
 	require.NotContains(t, err.Error(), "epoch-boundary block")
 
 	// The ledger's own header-queue verification keeps the gate.
-	err = ls.verifyBlockHeaderOnlyCrypto(mainHeader)
+	err = checkStatelessHeader(t.Context(), ls, mainHeader)
 	require.ErrorContains(t, err, "epoch-boundary block")
 }
 
@@ -2951,7 +2953,7 @@ func TestValidateByronPBFTHeaderLedgerApplyFirstEbb(t *testing.T) {
 		t.Parallel()
 		ebb := newEbb(genesisHashValue, 0)
 		ls := newLedger(t, ebb)
-		ls.SetTipForTesting(ochainsync.Tip{})
+		setTestLedgerTip(ls, ochainsync.Tip{})
 		require.NoError(
 			t,
 			ls.validateByronPBFTHeaderCrypto(context.Background(), ebb),
@@ -2963,7 +2965,7 @@ func TestValidateByronPBFTHeaderLedgerApplyFirstEbb(t *testing.T) {
 		t.Parallel()
 		ebb := newEbb(lcommon.Blake2b256Hash([]byte("wrong prev hash")), 0)
 		ls := newLedger(t, ebb)
-		ls.SetTipForTesting(ochainsync.Tip{})
+		setTestLedgerTip(ls, ochainsync.Tip{})
 		err := ls.validateByronPBFTHeaderCrypto(context.Background(), ebb)
 		require.ErrorContains(
 			t,
@@ -2977,7 +2979,7 @@ func TestValidateByronPBFTHeaderLedgerApplyFirstEbb(t *testing.T) {
 		t.Parallel()
 		ebb := newEbb(genesisHashValue, 0)
 		ls := newLedger(t, ebb)
-		ls.SetTipForTesting(ochainsync.Tip{
+		setTestLedgerTip(ls, ochainsync.Tip{
 			Point:       ocommon.NewPoint(5, bytes.Repeat([]byte{0xaa}, 32)),
 			BlockNumber: 1,
 		})

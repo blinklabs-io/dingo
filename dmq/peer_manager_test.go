@@ -110,7 +110,6 @@ func managed(
 	cfg.ReconcileInterval = 20 * time.Millisecond
 	cfg.BackoffBase = 10 * time.Millisecond
 	cfg.BackoffMax = 50 * time.Millisecond
-	cfg.ledgerRetry = 10 * time.Millisecond
 	if cfg.dialPlain == nil {
 		cfg.dialPlain = log.plainDial
 	}
@@ -387,10 +386,15 @@ func TestPeerManagerRetriesALedgerLookupThatFails(t *testing.T) {
 	t.Parallel()
 	remote, _ := newListeningStack(t, PeerConfig{})
 	var calls atomic.Int32
+	attempts := make(chan time.Time, 3)
 	m, _, _ := managed(t, PeerConfig{
 		MinPeers: 1,
 		LedgerPeers: func(context.Context) ([]Peer, error) {
-			if calls.Add(1) < 3 {
+			attempt := calls.Add(1)
+			if attempt <= 3 {
+				attempts <- time.Now()
+			}
+			if attempt < 3 {
 				return nil, ErrChainStateUnavailable
 			}
 			return []Peer{{Host: "93.184.216.34", Port: 4001}}, nil
@@ -398,10 +402,15 @@ func TestPeerManagerRetriesALedgerLookupThatFails(t *testing.T) {
 	}, map[string]string{
 		"93.184.216.34:4001": listenPeer(t, remote).Address(),
 	})
-	waitFor(t, "the peer once the ledger answers", func() bool {
-		return m.PeerCount() == 1
-	})
-	assert.GreaterOrEqual(t, calls.Load(), int32(3))
+	require.Eventually(
+		t, func() bool { return m.PeerCount() == 1 },
+		2*ledgerRetry+10*time.Second, 10*time.Millisecond,
+		"the peer connects once the ledger answers",
+	)
+	require.Len(t, attempts, 3)
+	first, second, third := <-attempts, <-attempts, <-attempts
+	require.GreaterOrEqual(t, second.Sub(first), ledgerRetry)
+	require.GreaterOrEqual(t, third.Sub(second), ledgerRetry)
 }
 
 func TestPeerManagerRedialsAPeerThatDrops(t *testing.T) {

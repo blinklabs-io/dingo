@@ -29,14 +29,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRegisterCardanoToolsNilDB(t *testing.T) {
+func TestMCPCardanoToolsWithoutDatabase(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -178,11 +176,10 @@ func TestCardanoToolsFallbacks(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -295,11 +292,10 @@ func TestCardanoToolsTransactionFallback(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

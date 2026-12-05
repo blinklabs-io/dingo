@@ -176,10 +176,11 @@ func TestRestoreRejectsSnapshotCopiedUnderNewerID(t *testing.T) {
 	copyFlatDir(t, older, newer)
 
 	restore := func(from string) error {
-		_, err := lifecycle.Restore(
+		_, err := lifecycle.RestoreValidated(
 			context.Background(), newTestStorageHost(t),
 			testDestinationRegistry, from,
 			filepath.Join(t.TempDir(), "restored"),
+			nil,
 			lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 			lifecycle.WithManifestKey(key),
 		)

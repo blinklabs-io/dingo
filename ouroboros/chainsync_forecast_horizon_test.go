@@ -58,7 +58,7 @@ func newForecastHorizonFixture(
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, recycleCh := bus.Subscribe(ledger.ConnectionRecycleRequestedEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6020", remote)
 	require.True(t, state.AddClientConnId(conn))
 	o := newOuroboros(OuroborosConfig{
@@ -72,7 +72,7 @@ func newForecastHorizonFixture(
 	})
 	o.chainsyncState = state
 	o.eventBus = bus
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
 	return forecastHorizonFixture{
 		o:        o,
 		conn:     conn,
@@ -120,7 +120,7 @@ func TestChainsyncClientRollForwardWithholdsHeaderPastForecastHorizon(
 	t.Parallel()
 
 	f := newForecastHorizonFixture(t, "10.0.0.20:3001")
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		return 0, beyondForecastHorizonErr()
 	}
 
@@ -163,7 +163,7 @@ func TestChainsyncClientRollForwardRewaitsForecastHorizonBeforeObserving(
 		admissions.Add(1)
 		return true, nil
 	}
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		if verifications.Add(1) == 1 {
 			return 0, beyondForecastHorizonErr()
 		}
@@ -410,17 +410,17 @@ func TestChainsyncClientRollForwardResyncsHeaderWithNoForecastWork(
 // It also lets header verification pass, so a header that is not resynced
 // proceeds to chain selection instead of reaching an unset seam.
 func (f forecastHorizonFixture) setLocalTip(tipBlock, k uint64) {
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		return 42, nil
 	}
-	f.o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(f.o, func() (uint64, uint64) {
 		return tipBlock, k
-	}
+	})
 }
 
 // setBestPeer stubs whether chain selection has a best peer.
 func (f forecastHorizonFixture) setBestPeer(present bool) {
-	f.o.chainsyncHasBestPeer = func() bool { return present }
+	f.o.config.ChainsyncHasBestPeer = func() bool { return present }
 }
 
 // peerTipAt is a peer tip at block number blockNumber.

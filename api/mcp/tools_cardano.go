@@ -30,7 +30,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
-	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -146,29 +145,6 @@ type utxoAddressLookup func(context.Context, *models.UtxoWithOrderingQuery, int)
 // ledger retains, which it prunes behind a window of recent epochs.
 const retainedWindowNote = " (blocks in the ledger's retained window; " +
 	"older blocks of the epoch are not counted)"
-
-// RegisterCardanoTools registers domain-specific Cardano and db-sync aligned tools.
-// Each call creates its own concurrency budget for get_asset_info, separate
-// from the one RegisterSQLiteTools creates; NewMCPServer shares one budget
-// across both tool sets.
-func RegisterCardanoTools(
-	server *mcp.Server,
-	db *sql.DB,
-	ls *ledger.LedgerState,
-	mp mempool.Service,
-	network string,
-	queryTimeout time.Duration,
-	addressLookups ...utxoAddressLookup,
-) {
-	var reads indexerReads
-	if len(addressLookups) > 0 {
-		reads.addressLookup = addressLookups[0]
-	}
-	registerCardanoTools(
-		server, db, ledgerStateOf(ls), mp, network, queryTimeout,
-		newReadLimits(), reads,
-	)
-}
 
 func registerCardanoTools(
 	server *mcp.Server,

@@ -97,8 +97,7 @@ func indexDepositTestBlockAt(
 // protocol parameters, so its deposit is zero without reading any.
 func TestNodeAdapterTransactionByronDepositIsZero(t *testing.T) {
 	t.Parallel()
-	adapter, raw, db := newDBBackedAdapter(t)
-	adapter.slotTime = testSlotTime
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 	root, err := mockfixtures.ExtractEmbeddedFixtures(t.TempDir())
 	require.NoError(t, err)
 	fixture, err := mockfixtures.NewFixture(
@@ -190,8 +189,7 @@ func TestNodeAdapterTransactionDepositUsesTheBlockEra(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			adapter, raw, db := newDBBackedAdapter(t)
-			adapter.slotTime = testSlotTime
+			adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 			block, err := mockfixtures.NewBlockBuilder(
 				gledger.GetEraById(uint8(tc.eraID)),
 			).
@@ -239,8 +237,7 @@ func TestNodeAdapterTransactionInvalidTransactionHasNoDeposit(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			adapter, raw, db := newDBBackedAdapter(t)
-			adapter.slotTime = testSlotTime
+			adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 			invalid := depositTestConwayTx(2, certs).(*conway.ConwayTransaction)
 			invalid.TxIsValid = false
 			block, err := mockfixtures.NewBlockBuilder(
@@ -415,8 +412,7 @@ func TestNodeAdapterTransactionPoolDepositFollowsRegistrationState(
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			adapter, raw, db := newDBBackedAdapter(t)
-			adapter.slotTime = testSlotTime
+			adapter, raw, db := newSlotTimeDBBackedAdapter(t)
 			var txs []lcommon.Transaction
 			if tc.earlier != nil {
 				txs = append(txs, depositTestConwayTx(2, tc.earlier))

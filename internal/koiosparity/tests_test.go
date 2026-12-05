@@ -50,7 +50,7 @@ import (
 func TestAccountLifecycleMismatchesReportsZeroReward(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -94,7 +94,7 @@ func TestAccountLifecycleMismatchesReportsNewlyRegisteredAndDeregistered(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -181,7 +181,7 @@ func TestAccountLifecycleMismatchesReportsNewlyRegisteredAndDeregistered(
 func TestAccountLifecycleMismatchesZeroRewardRowCountIsBounded(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -226,7 +226,7 @@ func TestAccountLifecycleMismatchesStakeEpochZeroSkipsLifecycleReport(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -243,7 +243,7 @@ func TestAccountLifecycleMismatchesStakeEpochZeroSkipsLifecycleReport(
 func TestAccountLifecycleMismatchesPropagatesDingoErrorAsDBError(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -283,7 +283,7 @@ func TestAccountLifecycleMismatchesReportsMalformedPreviousRowAsDBError(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -341,7 +341,7 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffWhenCurrentRowsFailToDecode
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -426,7 +426,7 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffForPrunableSource(
 ) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -471,7 +471,7 @@ func TestAccountLifecycleMismatchesSkipsLifecycleDiffForPrunableSource(
 func TestAccountLifecycleMismatchesPropagatesCacheErrorAsDBError(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -566,7 +566,7 @@ func TestResolveKoiosAccountUniverseCachedReusesCrawlAcrossEpochs(
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a", "stake_test1b")
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -608,7 +608,7 @@ func TestResolveKoiosAccountUniverseCachedRefreshesForNewerEpoch(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a")
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -636,7 +636,7 @@ func TestResolveKoiosAccountUniverseCachedRefreshesForNewerEpoch(t *testing.T) {
 func TestAccountUniverseCacheRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -688,7 +688,7 @@ func TestResolveKoiosAccountUniverseCachedWithEmptyCrawl(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls)
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 
@@ -715,7 +715,7 @@ func TestResolveKoiosAccountUniverseCachedRefusesUnboundedReuse(t *testing.T) {
 	var calls atomic.Int32
 	srv := newAccountListServer(t, &calls, "stake_test1a")
 	koios := newUniverseTestClient(srv)
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	defer cache.Close() //nolint:errcheck
 	logger := slog.New(slog.DiscardHandler)
@@ -746,7 +746,7 @@ func TestAccountUniverseStateBackfilledOnUpgrade(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "cache.db")
-	cache, err := openTestCache(path, nil)
+	cache, err := OpenCache(path, nil)
 	require.NoError(t, err)
 
 	fetchedAt := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
@@ -759,7 +759,7 @@ func TestAccountUniverseStateBackfilledOnUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cache.Close())
 
-	reopened, err := openTestCache(path, nil)
+	reopened, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer reopened.Close() //nolint:errcheck
 
@@ -1289,7 +1289,7 @@ func TestCreditedAccountRewardsCarriesPoolID(t *testing.T) {
 
 func newSourceTestCache(t *testing.T) *Cache {
 	t.Helper()
-	cache, err := openTestCache(filepath.Join(t.TempDir(), "cache.db"), nil)
+	cache, err := OpenCache(filepath.Join(t.TempDir(), "cache.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
 	return cache
@@ -1695,7 +1695,7 @@ func TestRecordKoiosSourceUnchangedMakesNoRequest(t *testing.T) {
 // start refusing writes to a cache someone else stamped.
 func TestUnclaimedCacheStillWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	owner, err := openTestCache(path, nil)
+	owner, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer owner.Close() //nolint:errcheck
 	_, err = owner.RecordKoiosSource(
@@ -1703,7 +1703,7 @@ func TestUnclaimedCacheStillWrites(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	bystander, err := openTestCache(path, nil)
+	bystander, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer bystander.Close() //nolint:errcheck
 	assert.NoError(t, bystander.CommitAccountRewardsForEpoch(
@@ -1747,7 +1747,7 @@ func TestPreviousInferredDistinguishesAttributionFromRecord(t *testing.T) {
 // computed against — the same mixing, one layer up.
 func TestPinnedSourceRefusesCheckWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	owner, err := openTestCache(path, nil)
+	owner, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer owner.Close() //nolint:errcheck
 	_, err = owner.RecordKoiosSource(
@@ -1756,7 +1756,7 @@ func TestPinnedSourceRefusesCheckWrites(t *testing.T) {
 	require.NoError(t, err)
 
 	// A checker pins whatever is recorded; it has no client to name a source.
-	checker, err := openTestCache(path, nil)
+	checker, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer checker.Close() //nolint:errcheck
 	require.NoError(t, checker.PinRecordedSource("preview"))
@@ -1804,7 +1804,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 		second = "https://second.example/api/v1"
 	)
 	path := filepath.Join(t.TempDir(), "cache.db")
-	owner, err := openTestCache(path, nil)
+	owner, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer owner.Close() //nolint:errcheck
 	_, err = owner.RecordKoiosSource("preview", first, time.Now().UTC())
@@ -1814,7 +1814,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 		LastCheckedAt: time.Now().UTC(), Status: StatusPass,
 	}
 
-	run, err := openTestCache(path, nil)
+	run, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer run.Close() //nolint:errcheck
 	pinned, recorded, err := run.PinKoiosSource("preview", first)
@@ -1828,7 +1828,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 	assert.Error(t, run.UpsertCheckEpochStatus(status),
 		"a re-point after the pin must fail the run's writes")
 
-	late, err := openTestCache(path, nil)
+	late, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer late.Close() //nolint:errcheck
 	pinned, recorded, err = late.PinKoiosSource("preview", first)
@@ -1845,7 +1845,7 @@ func TestPinKoiosSourcePinsTheSourceItCompared(t *testing.T) {
 // through if an unstamped cache pins nothing at all.
 func TestPinnedUnstampedCacheWritesUntilItIsStamped(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.db")
-	checker, err := openTestCache(path, nil)
+	checker, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer checker.Close() //nolint:errcheck
 	require.NoError(t, checker.PinRecordedSource("preview"))
@@ -1859,7 +1859,7 @@ func TestPinnedUnstampedCacheWritesUntilItIsStamped(t *testing.T) {
 
 	// Another process records the public root explicitly: same oracle, so the
 	// attribution still matches and the check carries on.
-	stamper, err := openTestCache(path, nil)
+	stamper, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer stamper.Close() //nolint:errcheck
 	_, err = stamper.RecordKoiosSource(
@@ -2009,7 +2009,7 @@ func TestRefusedWriteLeavesNoRows(t *testing.T) {
 	now := time.Now().UTC()
 	writes := gatedCacheWrites(network, now)
 
-	first, err := openTestCache(path, nil)
+	first, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer first.Close() //nolint:errcheck
 	_, err = first.RecordKoiosSource(
@@ -2028,7 +2028,7 @@ func TestRefusedWriteLeavesNoRows(t *testing.T) {
 	}
 
 	// A second process re-points the cache, discarding those rows.
-	second, err := openTestCache(path, nil)
+	second, err := OpenCache(path, nil)
 	require.NoError(t, err)
 	defer second.Close() //nolint:errcheck
 	_, err = second.RecordKoiosSource(

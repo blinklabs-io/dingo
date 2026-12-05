@@ -27,13 +27,14 @@ choose no parameters or the wrong era at a boundary.
 
 ## Coverage matrix
 
-A PASS covers only the fields classified below. `coverage.go` owns the
-machine-readable matrix; `internal/docsparity` checks this table against it.
+A PASS covers only the fields classified below.
+[The coverage matrix](../docsparity/koios_coverage_test.go) records the
+classification that `internal/docsparity` checks against this table.
 An unsupported or intentionally incomparable field is not evidence of parity.
 
 | Koios endpoint | Classification | Fields | Dingo mapping / reason |
 |---|---|---|---|
-| `/tip` | derived-match | `epoch_no` | `tip - 1` bounds the safely closed epoch range. |
+| `/tip` | derived-match | `epoch_no` | Probes a changed reference source before replacing cached data. The observer bounds its closed epochs using Dingo's latest epoch. The batch test fixture uses Koios's `tip - 1`. |
 | `/pool_list` | derived-match | `pool_id_bech32` | Decode to pool key hash and compare complete pool membership. |
 | `/pool_updates` | derived-match | `pool_id_bech32`, `active_epoch_no` | Derive each pool's earliest possible history request. These control fetching, not value parity. |
 | `/epoch_info` | exact-match | `epoch_no` | The filtered response must contain exactly the requested reporting epoch K. |
@@ -63,8 +64,8 @@ An unsupported or intentionally incomparable field is not evidence of parity.
 | `/epoch_params` | exact-match | `influence`, `monetary_expand_rate`, `treasury_growth_rate`, `price_mem`, `price_step` | Compared as rationals: Koios publishes `0.0577`/`7.21e-05` where Dingo stores `577/10000`/`721/10000000`. |
 | `/epoch_params` | exact-match | `max_tx_ex_mem`, `max_tx_ex_steps`, `max_block_ex_mem`, `max_block_ex_steps`, `max_val_size`, `collateral_percent`, `max_collateral_inputs` | Exact values against the effective `pparams` row. These gate phase-2 validation, where a divergence is silent until a script transaction fails. |
 | `/epoch_params` | exact-match | `coins_per_utxo_size` | Exact era-native value against the effective `pparams` row: per word in Alonzo and per byte from Babbage onward. |
-| `/epoch_params` | exact-match | `cost_models` | Entry-for-entry equality per Plutus language. Dingo's numeric keys (`0`, `1`) map to Koios's `PlutusV1`/`PlutusV2` names and the positional arrays agree exactly (166 and 175 entries on preview). Findings name the language and first differing entry rather than dumping the array. |
-| `/epoch_params` | unsupported | `decentralisation`, `min_utxo_value`, `extra_entropy` | Pre-Babbage parameters absent from every live era's parameter struct. |
+| `/epoch_params` | exact-match | `cost_models` | Compares positional arrays entry for entry by Plutus language. Findings name the language and first differing entry. A synthetic Dingo-only PlutusV2 model is informational. |
+| `/epoch_params` | unsupported | `decentralisation`, `min_utxo_value`, `extra_entropy` | Legacy parameters omitted from the parity comparison. |
 | `/epoch_params` | unsupported | `nonce`, `block_hash` | Epoch identity, not protocol parameters. |
 | `/epoch_params` | unsupported | `pvt_*`, `pvtpp_security_group`, `dvt_*`, `committee_min_size`, `committee_max_term_length`, `gov_action_lifetime`, `gov_action_deposit`, `drep_deposit`, `drep_activity`, `min_fee_ref_script_cost_per_byte` | Conway governance and reference-script parameters. Real and worth covering, but their cross-side representation is not yet verified against a Conway-era reference chain. |
 

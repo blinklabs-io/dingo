@@ -20,6 +20,10 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
@@ -194,14 +198,30 @@ func TestCurrentProtocolParamsReportsEpochNonce(t *testing.T) {
 
 	// The ledger has entered the epoch but the IndexerDB has no row for it
 	// yet, as right after a rollover: the nonce must come from the ledger.
-	adapter, _, _ := newDBBackedAdapter(t)
-	adapter.ledgerState.SetCurrentPParamsForTesting(
-		&babbage.BabbageProtocolParameters{AdaPerUtxoByte: 4310},
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	fx := newAdapterFixtureWithLedgerConfig(t, dbtest.IndexerOptions{},
+		ledger.LedgerStateConfig{
+			CardanoNodeConfig:     nodeConfig,
+			ManualBlockProcessing: true,
+		},
 	)
 	nonce := bytes.Repeat([]byte{0x1a, 0x3b}, 16)
-	adapter.ledgerState.SetCurrentEpochNonceForTesting(nonce)
+	require.NoError(t, fx.utxoSet.ApplyLedgerChanges(nil, ledger.LedgerChanges{
+		Epochs: []models.Epoch{{
+			EraId:         babbage.EraIdBabbage,
+			LengthInSlots: uint(nodeConfig.ShelleyGenesis().EpochLength),
+			SlotLength:    1_000,
+			Nonce:         nonce,
+		}},
+	}))
+	startAdapterLedgerWithPParams(t, fx.adapter, babbage.EraIdBabbage,
+		&babbage.BabbageProtocolParameters{AdaPerUtxoByte: 4310},
+	)
 
-	info, err := adapter.CurrentProtocolParams()
+	info, err := fx.adapter.CurrentProtocolParams()
 	require.NoError(t, err)
 
 	assert.Equal(t, hex.EncodeToString(nonce), info.Nonce)

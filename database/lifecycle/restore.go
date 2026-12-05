@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"log/slog"
 	"math"
 	"os"
@@ -85,12 +86,6 @@ func checkNoDataDirOverride(pluginKind string, cfg map[string]any) error {
 	)
 }
 
-// syncDir is fsyncdir.Sync by default; a package-level var (not a direct
-// call) so tests can inject a failure and verify RestoreValidated actually
-// surfaces it, instead of silently activating (or reporting success for) a
-// restore whose durability on disk was never confirmed.
-var syncDir = fsyncdir.Sync
-
 // ErrRestoreRollbackPending means restore mutated an external store and its
 // automatic compensation did not complete. The error includes the retained
 // backup directory. A live caller must not reopen or serve the target until
@@ -107,18 +102,35 @@ var ErrRestoreRollbackPending = errors.New("automatic restore rollback failed")
 // so restore's durability does not depend on trusting every plugin's
 // internals, present and future, to already cover it.
 func syncDirTree(root string) error {
-	return filepath.WalkDir(
-		root,
-		func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() {
+	for dir, err := range restoreDirectories(root) {
+		if err != nil {
+			return err
+		}
+		if err := fsyncdir.Sync(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func restoreDirectories(root string) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		err := filepath.WalkDir(
+			root,
+			func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if d.IsDir() && !yield(path, nil) {
+					return fs.SkipAll
+				}
 				return nil
-			}
-			return syncDir(path)
-		},
-	)
+			},
+		)
+		if err != nil {
+			yield("", err)
+		}
+	}
 }
 
 // RestoreStorageConfig carries the caller's configured provider-owned
@@ -288,7 +300,7 @@ func writeRestoreRecoveryMarker(dir, operationID string) error {
 		_ = os.Remove(path)
 		return fmt.Errorf("close restore recovery marker: %w", err)
 	}
-	if err := syncDir(dir); err != nil {
+	if err := fsyncdir.Sync(dir); err != nil {
 		return fmt.Errorf("sync restore recovery marker directory: %w", err)
 	}
 	return nil
@@ -324,7 +336,7 @@ func removeRestoreRecoveryMarkers(dirs []string, operationID string) error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := syncDir(dir); err != nil {
+		if err := fsyncdir.Sync(dir); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -468,76 +480,28 @@ func hasRestoreWorkDirPrefix(name string) bool {
 	return false
 }
 
-// Restore populates targetDataDir (which must not already exist, or must
-// be empty) from the snapshot at snapshotDir, then opens the result with
-// database.New to confirm it passes the same startup consistency checks
-// (CheckNodeSettings) any other dingo startup does,
-// and that its tip matches what the manifest recorded. The opened database
-// is closed again before returning — the caller is responsible for
-// (re)opening it for real use.
+// RestoreValidated populates an absent or empty targetDataDir from a snapshot
+// and confirms the restored database passes startup consistency checks
+// (CheckNodeSettings) and matches the tip recorded in the manifest. It closes
+// the restored database before returning.
 //
-// The actual restore work happens in a sibling staging directory, only
-// atomically renamed into targetDataDir once fully validated — see
-// RestoreValidated's doc comment for why: an interruption (including one
-// the caller's process cannot catch, e.g. a plain, non-signal-handled
-// process kill) leaves targetDataDir completely untouched rather than
-// half-restored.
+// snapshotDir can be a local path or a cloud snapshot URI. A cloud restore
+// downloads the snapshot into a local temporary directory. registry may be
+// nil for local paths.
 //
-// snapshotDir may instead be a cloud destination URI (s3://bucket/prefix
-// or gcs://bucket/prefix; see DestinationRegistry) — Restore downloads it
-// into a local temp directory first, then proceeds exactly as it would
-// for a local snapshotDir. This is also how a snapshot created on one node
-// can be restored onto another, since the two never need to share a
-// filesystem. registry may be nil if snapshotDir is always a local path.
+// When validate is supplied, it runs immediately after resolving the manifest
+// and before examining or modifying targetDataDir. This lets the caller check
+// the manifest against its configured plugins, network, storage mode, and
+// gates, and reuse a single cloud download for validation and restore.
 //
-// host resolves the manifest-recorded blob/metadata plugins against
-// targetDataDir; composition code (node.go, cmd/dingo, internal/dblifecycle,
-// bark) builds and owns it — typically a fresh, single-use host built
-// just for this call via internal/plugins.NewHost, mirroring how
-// internal/plugins.OpenDatabase builds its own scratch host for a
-// temporary open elsewhere. This package never constructs one itself: a
-// domain package under the database import boundary registering
-// providers or owning a plugin host of its own would split provider
-// ownership away from the application's composition root.
+// The caller owns host, typically a fresh host built by the application's
+// composition root for this restore. The host resolves the providers recorded
+// in the manifest. storageConfig carries the configured provider settings.
+// Pass its zero value if there are none to propagate.
 //
-// storageConfig propagates the caller's actual configured provider
-// settings into the plugins this resolves — see RestoreStorageConfig's
-// doc comment. Pass the zero value if the caller has no such
-// configuration to propagate.
-//
-// This is an offline operation: targetDataDir must not be concurrently
-// held open by another *database.Database (e.g. a running node), since it
-// restores the metadata store before starting it (metadata.Restorer) and
-// the blob store immediately after starting it empty (blob.Restorer) —
-// two-phase orchestration that a live store's own Start/Stop lifecycle
-// cannot safely interleave with.
-func Restore(
-	ctx context.Context,
-	host *plugin.Host,
-	registry *DestinationRegistry,
-	snapshotDir string,
-	targetDataDir string,
-	storageConfig RestoreStorageConfig,
-	opts ...ManifestOption,
-) (Manifest, error) {
-	return RestoreValidated(
-		ctx, host, registry, snapshotDir, targetDataDir, nil, storageConfig,
-		opts...,
-	)
-}
-
-// RestoreValidated is Restore, but — when validate is non-nil — calls
-// validate(manifest) immediately after resolving the snapshot's manifest
-// and before targetDataDir is touched in any way (not even the
-// empty/absent check), returning validate's error without doing anything
-// destructive if it fails.
-//
-// This is the hook an offline caller (see internal/dblifecycle.Service.
-// Restore) uses to run Manifest.CheckCompatibility against its own
-// configured plugins/network/storage mode before committing to a
-// restore, without paying for a second cloud download to re-resolve the
-// manifest it already checked: calling PeekManifest and then Restore
-// separately would download a cloud snapshotDir twice.
+// This is an offline operation. The target must not be held open by another
+// database instance. Metadata restore runs before starting its store, while
+// blob restore starts its store empty before importing the snapshot.
 //
 // Interruption safety: every actual restore step (metadata restore, blob
 // restore, validateRestoredDatabase) runs against a sibling staging
@@ -587,37 +551,6 @@ func RestoreValidated(
 		validate,
 		storageConfig,
 		nil,
-		nil,
-		opts...,
-	)
-}
-
-// RestoreValidatedWithStaged is RestoreValidated with a step that adds to the
-// staged data directory before it is renamed into place, so that whatever it
-// installs appears together with the restored stores or not at all. staged
-// receives the staging directory after the restored stores have been
-// validated; an error from it fails the restore with the target untouched.
-func RestoreValidatedWithStaged(
-	ctx context.Context,
-	host *plugin.Host,
-	registry *DestinationRegistry,
-	snapshotDir string,
-	targetDataDir string,
-	validate func(Manifest) error,
-	storageConfig RestoreStorageConfig,
-	staged func(stagingDir string) error,
-	opts ...ManifestOption,
-) (Manifest, error) {
-	return restoreValidated(
-		ctx,
-		host,
-		registry,
-		snapshotDir,
-		targetDataDir,
-		validate,
-		storageConfig,
-		nil,
-		staged,
 		opts...,
 	)
 }
@@ -655,7 +588,6 @@ func RestoreRecoverable(
 		validate,
 		storageConfig,
 		&recovery,
-		nil,
 		opts...,
 	)
 	return manifest, recovery, err
@@ -670,7 +602,6 @@ func restoreValidated(
 	validate func(Manifest) error,
 	storageConfig RestoreStorageConfig,
 	retainRecovery **RestoreRecovery,
-	staged func(stagingDir string) error,
 	opts ...ManifestOption,
 ) (m Manifest, err error) {
 	// Downloads and private payload copies are as large as the snapshot, so
@@ -980,37 +911,7 @@ func restoreValidated(
 		}
 	}
 
-	if staged != nil {
-		if err := staged(stagingDir); err != nil {
-			return Manifest{}, err
-		}
-		if err := staging.checkNamed(); err != nil {
-			return Manifest{}, err
-		}
-	}
-
-	// Durability: fsync every directory in the staged tree before
-	// activating it. Atomic rename only guarantees targetDataDir can never
-	// show a partially-visible directory; it says nothing about whether
-	// the rename itself, or the files it names, survive a power loss --
-	// that requires an explicit fsync of the directory entries involved,
-	// which this and the parent-directory sync below provide.
-	if err := syncDirTree(stagingDir); err != nil {
-		return Manifest{}, fmt.Errorf(
-			"sync restored data directory %q before activating it: %w",
-			stagingDir, err,
-		)
-	}
-	if err := staging.checkNamed(); err != nil {
-		return Manifest{}, err
-	}
-
-	// Every step above is validated against the staging copy. Dispose an
-	// accepted empty target before publishing, matching the prior activation
-	// contract. The staged tree moves through a random quarantine name and is
-	// published with a no-replace rename, so a concurrent destination creator
-	// is preserved and makes activation fail.
-	activated, err = activateRestoreDirs(
+	activated, err = syncAndActivateRestoreDirs(
 		staging,
 		originalTarget,
 		workParent,
@@ -1020,20 +921,63 @@ func restoreValidated(
 	if err != nil {
 		return Manifest{}, err
 	}
+	return manifest, nil
+}
+
+func syncAndActivateRestoreDirs(
+	staging, originalTarget *restoreDir,
+	workParent, targetName, targetDataDir string,
+) (bool, error) {
+	stagingDir := staging.path
+	// Durability: fsync every directory in the staged tree before
+	// activating it. Atomic rename only guarantees targetDataDir can never
+	// show a partially-visible directory; it says nothing about whether
+	// the rename itself, or the files it names, survive a power loss --
+	// that requires an explicit fsync of the directory entries involved,
+	// which this and the parent-directory sync below provide.
+	if err := syncDirTree(stagingDir); err != nil {
+		return false, fmt.Errorf(
+			"sync restored data directory %q before activating it: %w",
+			stagingDir, err,
+		)
+	}
+	if err := staging.checkNamed(); err != nil {
+		return false, err
+	}
+
+	// Every step above is validated against the staging copy. Dispose an
+	// accepted empty target before publishing, matching the prior activation
+	// contract. The staged tree moves through a random quarantine name and is
+	// published with a no-replace rename, so a concurrent destination creator
+	// is preserved and makes activation fail.
+	activated, err := activateRestoreDirs(
+		staging,
+		originalTarget,
+		workParent,
+		targetName,
+		targetDataDir,
+	)
+	if err != nil {
+		return activated, err
+	}
 
 	// The rename above changed the parent directory's own entries
 	// (removing stagingDir's name, adding targetDataDir's); fsync it so
 	// that change itself is durable, not just atomic. Without this, a
 	// power loss right after a successful rename could still lose the
 	// restored database on restart even though the rename was atomic.
-	if err := syncDir(filepath.Dir(targetDataDir)); err != nil {
-		return Manifest{}, fmt.Errorf(
+	return activated, syncActivatedRestoreParent(targetDataDir)
+}
+
+func syncActivatedRestoreParent(targetDataDir string) error {
+	if err := fsyncdir.Sync(filepath.Dir(targetDataDir)); err != nil {
+		return fmt.Errorf(
 			"sync parent directory of %q after activating restore: %w",
 			targetDataDir, err,
 		)
 	}
 
-	return manifest, nil
+	return nil
 }
 
 // PeekManifest resolves snapshotDir (a local path or a cloud destination
@@ -1759,10 +1703,10 @@ func (r *restoreRollback) persist(manifest Manifest) error {
 	if err := os.Rename(tmpName, filepath.Join(r.dir, restoreRecoveryFileName)); err != nil {
 		return fmt.Errorf("activate restore recovery record: %w", err)
 	}
-	if err := syncDir(r.dir); err != nil {
+	if err := fsyncdir.Sync(r.dir); err != nil {
 		return fmt.Errorf("sync restore recovery record directory: %w", err)
 	}
-	if err := syncDir(filepath.Dir(r.dir)); err != nil {
+	if err := fsyncdir.Sync(filepath.Dir(r.dir)); err != nil {
 		return fmt.Errorf("sync restore recovery parent directory: %w", err)
 	}
 	return nil
@@ -1786,7 +1730,7 @@ func (r *restoreRollback) removeDir() error {
 	}
 	var errs []error
 	if r.durable {
-		if err := syncDir(filepath.Dir(r.dir)); err != nil {
+		if err := fsyncdir.Sync(filepath.Dir(r.dir)); err != nil {
 			errs = append(errs, err)
 		}
 		if r.operationID != "" {
@@ -2015,7 +1959,7 @@ func selectBlobNamespace(dir, namespace string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove blob namespace marker: %w", err)
 	}
-	return syncDir(dir)
+	return fsyncdir.Sync(dir)
 }
 
 // prepareMetadataRestore checks the metadata store a snapshot's metadata

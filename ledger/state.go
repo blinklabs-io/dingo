@@ -111,9 +111,8 @@ var snapshotGenerationCounter atomic.Uint64
 // queuedHeadersCanExtendGather).
 // Once the node is at or near the tip, this wait is skipped entirely: a
 // solitary new block at live tip must still commit promptly rather than wait
-// for a batch that will never fill. Vars, not consts, so tests can shrink the
-// interval instead of waiting on real sleeps.
-var (
+// for a batch that will never fill.
+const (
 	gatherCoalesceRetryInterval  = 10 * time.Millisecond
 	gatherCoalesceMaxAttempts    = 500
 	gatherCoalesceMaxGapAttempts = 200
@@ -385,13 +384,7 @@ func (ls *LedgerState) submitDBTxnOperation(
 		}
 		ldb := dbadapter.New(db)
 		//nolint:contextcheck // the transaction is opened with ctx; only a nil txn makes Run open one
-		if err := ldb.Run(ldb.Begin(ctx, readWrite), opFunc); err != nil {
-			return err
-		}
-		if readWrite && ls.afterLedgerWriteCommit != nil {
-			ls.afterLedgerWriteCommit()
-		}
-		return nil
+		return ldb.Run(ldb.Begin(ctx, readWrite), opFunc)
 	})
 }
 
@@ -824,10 +817,7 @@ func (ls *LedgerState) SubmitAsyncDBReadTxn(ctx context.Context,
 // whichever of Shutdown or operationDone observes the closed-and-drained
 // transition first, so no goroutine is ever spawned here.
 //
-// drainTimeout is a parameter rather than a direct read of
-// CloseDBWorkerPoolShutdownTimeout so a test that mutates that var for
-// isolation (see state_test.go) cannot race this call: Close evaluates the
-// argument once, synchronously, before calling Shutdown.
+// The caller supplies the drain timeout for its own shutdown budget.
 func (p *DatabaseWorkerPool) Shutdown(drainTimeout time.Duration) error {
 	p.mu.Lock()
 	if p.closed.Load() {
@@ -1539,6 +1529,17 @@ type tipSnapshot struct {
 	currentTipBlockNonce []byte
 }
 
+type blockDecodePipeline interface {
+	Start(context.Context) error
+	Stop(context.Context) error
+	Submit(context.Context, uint, []byte, ocommon.Tip) error
+	Results() <-chan *pipeline.BlockItem
+	Errors() <-chan error
+	WaitForDrain(context.Context) error
+	PendingCount() int
+	Stats() pipeline.PipelineStats
+}
+
 type LedgerState struct {
 	// A single successful-decode receipt retains only a manifest hash. Count
 	// readers still reload and hash every body before reusing that proof.
@@ -1563,12 +1564,6 @@ type LedgerState struct {
 	// replacement cannot reuse a selector built from abandoned state.
 	tachysMu            sync.Mutex
 	tachysDistributions []tachysDistributionCacheEntry
-	// Test hook called after a Tachys distribution read releases its
-	// transaction and before the consensus context is rechecked.
-	tachysDistributionLoadedHook func()
-	// Test hook called between a Tachys distribution read's pool stake read
-	// and its total active stake read.
-	tachysStakeReadHook func()
 	// snapshotPublished is closed and replaced after every snapshot
 	// publication, so a reader waiting for the ledger to advance can block
 	// until the published state changes instead of polling it.
@@ -1617,11 +1612,6 @@ type LedgerState struct {
 
 	queuedBlockfetchFlushMu sync.Mutex
 	queuedBlockfetchFlush   *queuedBlockfetchFlush
-	// queuedBlockfetchSchedule substitutes only timer delivery in tests.
-	queuedBlockfetchSchedule func(time.Duration, func()) func()
-	// queuedBlockfetchNow substitutes the clock the accumulation flush reads
-	// in tests.
-	queuedBlockfetchNow func() time.Time
 
 	// The fields below are writer-owned working state. Lock-free readers use
 	// consensus and tip snapshots; writers update these fields under Lock and
@@ -1936,26 +1926,6 @@ type LedgerState struct {
 	// close is observed. ChainSync events already queued before the peer was
 	// marked failed must not make it a later range's origin.
 	failedBlockfetchConnIds map[string]ouroboros.ConnectionId
-	// chainsyncCapacityWaitHook is a test seam, nil in production. It runs
-	// each time AwaitChainsyncHeaderCapacity has found the queue at its pause
-	// threshold and is about to wait, the point after which a test may drain
-	// headers and observe the hysteresis rather than the first check.
-	chainsyncCapacityWaitHook func()
-	// headerVerificationEpochLookupHook is a test seam, nil in production. It
-	// runs after each successful epoch lookup in
-	// headerVerificationEpochWithCache, before the snapshot is re-read, so a
-	// test can publish a new snapshot mid-lookup.
-	headerVerificationEpochLookupHook func()
-	// peerForkOpCertCheckedHook is a test seam, nil in production. It runs
-	// after a candidate's opcert counters are checked and before the verdict
-	// is committed or returned, so a test can publish a snapshot mid-check.
-	peerForkOpCertCheckedHook func()
-	// unappliedBlockLimitOverride is a test seam, zero in production. A
-	// positive value replaces queuedChildUnappliedBlockLimit.
-	unappliedBlockLimitOverride int
-	// unappliedChainBlockReadHook is a test seam, nil in production. It runs
-	// for each chain block unappliedChainHeaders reads.
-	unappliedChainBlockReadHook func()
 	// unappliedHeaders holds the last unapplied chain stretch read for a
 	// queued child's opcert check, guarded by unappliedHeadersMutex.
 	unappliedHeadersMutex sync.Mutex
@@ -2168,17 +2138,6 @@ type LedgerState struct {
 	mithrilLedgerSlot    uint64 // blocks at or below this slot are Mithril-verified; skip validation
 	mithrilLedgerHash    []byte // hash for mithrilLedgerSlot, used as a stable chainsync intersect point
 	lastLocalRollbackSeq uint64
-	// rollbackTruncateAfterSlotFunc is a deterministic failure seam for the
-	// rollback recovery tests. Production uses Database.TruncateAfterSlot.
-	rollbackTruncateAfterSlotFunc func(
-		ocommon.Point,
-		uint64,
-		ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error)
-	// boundarySnapshotSeam holds the boundary snapshots in place of the live
-	// UTxO set's rows for the rebuild tests, which drop them to model a
-	// database that holds none. Production leaves it nil.
-	boundarySnapshotSeam governanceBoundarySeam
 	// lastIntersectAnchorFallbackWarn throttles
 	// warnIntersectAnchorFallback. Unix nanoseconds; 0 means never warned.
 	lastIntersectAnchorFallbackWarn atomic.Int64
@@ -2228,24 +2187,13 @@ type LedgerState struct {
 	// ledgerProcessBlocks's retry loop is responsible for making sure only
 	// one attempt's reader goroutine ever submits to it at a time -- see the
 	// loop's doc comment.
-	blockPipeline *pipeline.BlockPipeline
+	blockPipeline blockDecodePipeline
 	// Crypto outcomes are interpreted by our ordered ledger validator, not
 	// an authoritative pipeline's fatal-rejection path.
 	blockPipelineValidation        *pipeline.ValidateStage
 	blockPipelineValidationWorkers int
 	blockPipelineValidationWindow  int
 	blockPipelineValidationMetrics *pipeline.PipelineMetrics
-	// blockPipelineSubmit, when non-nil, replaces blockPipeline.Submit in
-	// decodeReadChainBatchWithError. Test seam: a real Submit fails only on
-	// pipeline shutdown, which also closes Results(), so the drain of an
-	// already-submitted prefix after a Submit error cannot otherwise be
-	// reached.
-	blockPipelineSubmit func(
-		ctx context.Context,
-		blockType uint,
-		rawCbor []byte,
-		tip ocommon.Tip,
-	) error
 	// blockPipelineErrorsDone is closed once drainBlockPipelineErrors (the
 	// goroutine that continuously reads blockPipeline.Errors() for the
 	// pipeline's full lifetime) has returned. Set alongside blockPipeline.
@@ -2331,72 +2279,12 @@ type LedgerState struct {
 	// cancellation" and matches the pre-existing behaviour.
 	publishCtx    context.Context
 	publishCancel context.CancelFunc
-	// beforeTransactionApplyPublish is a test-only sequencing hook. Nil in
-	// production; tests use it to hold the exact post-commit/pre-publication
-	// window without relying on scheduler timing.
-	beforeTransactionApplyPublish func()
-	// afterEndorserOffsetBatch is a test-only crash seam. Nil in production;
-	// it runs after each committed batch of endorser-block offsets, and an
-	// error from it stops the write there.
-	afterEndorserOffsetBatch func() error
-	// afterBlockApplyCommit is a test-only sequencing hook. Nil in
-	// production; it holds the durable-commit-before-snapshot-publication
-	// window in the normal block-apply path.
-	afterBlockApplyCommit func()
-	// beforeEpochRolloverPublish holds the committed rollover before
-	// installing its snapshot. Nil in production.
-	beforeEpochRolloverPublish func()
-
 	// externalIngest pauses the chain-iterator loop so ApplyTrustedBatch can
 	// be the only block-apply writer. See external_ingest.go.
 	externalIngest externalIngestState
 	// networkHold drops Ouroboros client ingest while an external source
 	// catches the chain up. See network_hold.go.
 	networkHold networkHoldState
-	// afterLedgerWriteCommit is a test-only observation hook, nil in
-	// production. submitDBTxnOperation calls it after each read-write
-	// transaction it commits.
-	afterLedgerWriteCommit func()
-	// trustedBatchBeforeCommit is a test-only fault hook, nil in production.
-	// ApplyTrustedBatch calls it inside each block-apply transaction, after
-	// the blocks are stored and before the metadata commits.
-	trustedBatchBeforeCommit func(applied []ledger.Block) error
-	// trustedBatchSplit is a test-only hook, nil in production, called with
-	// the number of blocks left whenever a trusted batch is split.
-	trustedBatchSplit func(remaining int)
-	// afterTrustedBatchGuard is a test-only sequencing hook, nil in
-	// production. ApplyTrustedBatch calls it after its tip guard passes and
-	// before it stores or applies anything.
-	afterTrustedBatchGuard func()
-	// chainIngestGateWait is a test-only sequencing hook, nil in production.
-	// The chain-iterator loop calls it before it waits for a paused gate.
-	chainIngestGateWait func()
-	// beforeReconciliationUndoSnapshot is a test-only sequencing hook, nil
-	// in production. It runs in reconcilePrimaryChainTipWithLedgerTip right
-	// after the ledgerTip snapshot at the top of that function, so a test
-	// can deterministically force a concurrent block-apply commit into the
-	// window between that snapshot and the later, transactionEventMutex-
-	// held undo-block resolution, without relying on scheduler timing.
-	beforeReconciliationUndoSnapshot func()
-
-	// beforeReadResultDoneSignal is a test-only hook called once per
-	// ledgerProcessBlocksFromSource outer-loop pass, immediately before that
-	// pass decides whether to signal the current readChainResult's done
-	// channel (see the cachedNextBatch handling there). Nil in production;
-	// tests use it to deterministically observe, at each pass boundary,
-	// that done has not yet been signalled -- without racing a separate
-	// goroutine against the pipeline's own progress.
-	beforeReadResultDoneSignal func()
-
-	// beforeWindowedRewindStep is a test-only hook, nil in production. It
-	// runs in rollbackPrimaryChainInSecurityParamWindows at the top of every
-	// loop iteration, before that step reads the chain's live tip. A test
-	// can use it to extend the primary chain from inside the step itself,
-	// which makes "the chain grew while a windowed rewind step was in
-	// flight" a guaranteed per-iteration event instead of a race between the
-	// rewind and a separate goroutine that may or may not be scheduled in
-	// time.
-	beforeWindowedRewindStep func()
 
 	// replayMu serializes replayWG.Add with Close's replayWG.Wait to
 	// prevent Add-after-Wait panics from the TOCTOU race between
@@ -2425,31 +2313,11 @@ type LedgerState struct {
 	// bump. A writer holds it from guard through commit so a rollback can
 	// delete any rows it had already started writing.
 	rewardPrecomputeWriteMu sync.Mutex
-	// rewardPrecomputeBoundaryDone reserves the write phase for a boundary
-	// through commit and publication without holding rewardPrecomputeWriteMu.
-	// Read or change it only under rewardPrecomputeWriteMu.
+	// rewardPrecomputeBoundaryDone reserves writes through the boundary
+	// commit and publication. Use rewardPrecomputeWriteMu to access it.
 	rewardPrecomputeBoundaryDone chan struct{}
-	// rewardPrecomputeBeforeSaveHook is a test seam, nil in production. It
-	// runs inside the precompute write transaction after the rollback guard
-	// passes and before the outputs are written.
-	rewardPrecomputeBeforeSaveHook func()
-	// txValidationSessionOpenedHook is a test seam, nil in production. It
-	// runs once a validation session has acquired its database transaction,
-	// before the session checks the snapshot it took earlier is still current.
-	txValidationSessionOpenedHook func()
-	// rewardPrecomputeChunkPoolsOverride forces a smaller chunked-precompute
-	// pool batch than rewardPrecomputeChunkPools; zero (the production
-	// default) means use the package default. Tests use a small override so
-	// a handful of fixture pools still exercise multiple chunks.
-	rewardPrecomputeChunkPoolsOverride int
-	// rewardPrecomputeChunkHook is a test seam, nil in production. It runs
-	// after each non-final chunk commits, with the number of pools processed
-	// so far and the round's total pool count -- e.g. to stop a test's
-	// precompute mid-round and simulate a restart from the persisted cursor.
-	rewardPrecomputeChunkHook func(processed, total int)
-	// rewardPrecomputeFence is bumped under rewardPrecomputeWriteMu on entry
-	// to and exit from a boundary. A precompute attempt spanning either
-	// change stops instead of writing from stale epoch inputs.
+	// rewardPrecomputeFence advances on entry to and exit from a boundary.
+	// A precompute attempt spanning either change must discard its inputs.
 	rewardPrecomputeFence atomic.Uint64
 	// rewardCreditCompactionWG tracks queueRewardCreditCompaction's job;
 	// rewardCreditCompacting and rewardCreditCompactAgain are guarded by
@@ -2457,10 +2325,6 @@ type LedgerState struct {
 	rewardCreditCompactionWG sync.WaitGroup
 	rewardCreditCompacting   bool
 	rewardCreditCompactAgain bool
-	// rewardCreditCompactionHook is a test seam, nil in production. It runs
-	// in the compaction job once the job holds the set open and before it
-	// reads it.
-	rewardCreditCompactionHook func()
 	// ratificationJob is the latest boundary's deferred RATIFY, guarded by
 	// ratificationMu; ratificationWG tracks its goroutine.
 	// deferredBoundarySnapshotHook builds a boundary's mark snapshot after
@@ -2470,13 +2334,7 @@ type LedgerState struct {
 	ratificationJob              *ratificationJob
 	ratificationWG               sync.WaitGroup
 	ratificationSeq              atomic.Uint64
-	// ratificationApplyHook is a test seam, nil in production. It runs in
-	// the ratification job after it decides and before it writes.
-	ratificationApplyHook func(epoch uint64)
-	// ratifyAtBoundary is a test seam: true runs RATIFY in the boundary
-	// transaction, as every boundary did before it was deferred.
-	ratifyAtBoundary  bool
-	validationEnabled bool
+	validationEnabled            bool
 	// Sync progress reporting (Fix 4)
 	syncProgressLastLog  time.Time     // last time we logged sync progress
 	syncProgressLastSlot uint64        // slot at last progress log (for rate calc)
@@ -2565,24 +2423,6 @@ type LedgerState struct {
 	// statelessHeaderVerdicts shares successful stateless header crypto
 	// verdicts across peer connections.
 	statelessHeaderVerdicts statelessHeaderVerdictCache
-	// Test hook called each time stateless header crypto actually runs
-	// instead of being answered from statelessHeaderVerdicts.
-	statelessHeaderCryptoRunHook func()
-	// onPeerForkAncestorStateCheck, when set by a test, observes each
-	// ledger-state verification of a peer fork ancestor.
-	onPeerForkAncestorStateCheck func(slot uint64)
-	// Test hook for fork ancestor lookups.
-	lookupBlockByHash func([]byte) (models.Block, error)
-	// Test hook called after Close releases the blockfetch continuation mutex
-	// and before it waits for continuation workers.
-	blockfetchContinuationSchedulingHook func()
-	// startupRewardPrecomputeHook is test-only observability for the startup
-	// catch-up boundary; it runs after the real queue call.
-	startupRewardPrecomputeHook func()
-	// Test hook replacing the primary-chain membership read the continuation
-	// audit makes. A healthy store never fails that read, so without it the
-	// audit's handling of a failed read cannot be driven from a test.
-	continuationAuditContainsPoint func(ocommon.Point) (bool, error)
 }
 
 // upstreamSyncState is one connection-generation snapshot. Consumers must not
@@ -3021,47 +2861,6 @@ func (ls *LedgerState) loadConsensusAndTipSnapshots() (
 	}
 }
 
-// SetTipForTesting replaces the in-memory tip and publishes a matching
-// snapshot generation. It exists for black-box tests that cannot use the
-// ledger package's white-box snapshot helpers.
-func (ls *LedgerState) SetTipForTesting(tip ochainsync.Tip) {
-	ls.Lock()
-	defer ls.Unlock()
-	ls.currentTip = cloneTip(tip)
-	ls.publishSnapshotsLocked()
-}
-
-// SetCurrentPParamsForTesting replaces the current protocol parameters and
-// publishes a matching snapshot generation. It exists for black-box tests of
-// readers of the current parameters, which are otherwise loaded only by
-// Start.
-func (ls *LedgerState) SetCurrentPParamsForTesting(
-	pparams lcommon.ProtocolParameters,
-) {
-	ls.Lock()
-	defer ls.Unlock()
-	ls.currentPParams = pparams
-	ls.publishSnapshotsLocked()
-}
-
-// SetCurrentEpochNonceForTesting sets the current epoch's nonce and publishes
-// it, for tests that read the current epoch nonce without running a rollover.
-func (ls *LedgerState) SetCurrentEpochNonceForTesting(nonce []byte) {
-	ls.Lock()
-	defer ls.Unlock()
-	ls.currentEpoch.Nonce = slices.Clone(nonce)
-	ls.publishSnapshotsLocked()
-}
-
-// MarkReachedTipForTesting latches the flag a node sets the first time it
-// reaches the stability window, as a live node at its tip has. It exists for
-// black-box tests that drive a started ledger as a live node without an
-// upstream connection: until the flag latches, the chain-iterator loop holds
-// each under-full batch while it waits for more blocks.
-func (ls *LedgerState) MarkReachedTipForTesting() {
-	ls.reachedTip.Store(true)
-}
-
 // ActiveEras returns the eras this ledger can enter, in order. It includes
 // Dijkstra only when the ledger was configured with EnableDijkstra. The slice
 // is a copy; eraList can return the package-level era tables themselves.
@@ -3359,9 +3158,6 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 	// the next epoch-rollover transaction instead of ahead of it.
 	ls.queueStartupRewardPrecompute()
 	ls.queueRewardCreditCompaction(ctx)
-	if ls.startupRewardPrecomputeHook != nil {
-		ls.startupRewardPrecomputeHook()
-	}
 	// Now that both tip and epoch are loaded, classify an indefinite final era
 	// as TransitionImpossible. First honor any TestXHardForkAtEpoch override;
 	// this short-circuits TransitionUnknown/Impossible with a known-in-advance
@@ -3665,13 +3461,8 @@ func (ls *LedgerState) LatestOpCertSequence(
 	)
 }
 
-// CloseDBWorkerPoolShutdownTimeout, CloseProcessBlocksDrainTimeout, and
-// CloseBlockfetchDrainTimeout bound the corresponding waits in Close()
-// below. Exported (not local consts) so tests — including cross-package
-// node-level tests exercising how a caller reacts to Close failing to
-// confirm drain — can shrink them instead of running real multi-second
-// timeouts.
-var (
+const (
+	// CloseDBWorkerPoolShutdownTimeout bounds the wait for workers to drain.
 	CloseDBWorkerPoolShutdownTimeout = 15 * time.Second
 	// A Leios block-processing transaction can include a large endorser
 	// closure and legitimately outlive the short blockfetch waits. Keep this
@@ -3687,8 +3478,6 @@ var (
 	// in-flight decode/validate work before proceeding. See
 	// drainBlockPipelineBeforeRollback's doc comment for what this
 	// protects against and, just as importantly, what it does not.
-	// Exported, like the Close* timeouts above, so tests can shrink it
-	// instead of running a real multi-second wait.
 	BlockPipelineRollbackDrainTimeout = 5 * time.Second
 )
 
@@ -3863,25 +3652,18 @@ func (ls *LedgerState) Close() (retErr error) {
 		}
 	}
 
-	// Synchronize with continuation scheduling before waiting. Close() marks
-	// the ledger closed above; startQueuedBlockfetchFromEventLocked checks that
-	// flag both before and after taking this mutex, so no worker can be added
-	// after this synchronization point. Do not hold the mutex across Wait: the
-	// blockfetch subscriber may need it while completing the request that lets a
-	// worker return.
-	continuationSchedulingDone := make(chan struct{})
-	ls.blockfetchContinuationMu.Lock()
-	close(continuationSchedulingDone)
-	ls.blockfetchContinuationMu.Unlock()
-	if ls.blockfetchContinuationSchedulingHook != nil {
-		ls.blockfetchContinuationSchedulingHook()
-	}
-	<-continuationSchedulingDone
+	// Close marks the ledger closed before taking the scheduling mutex.
+	// startQueuedBlockfetchFromEventLocked rechecks that flag under this
+	// mutex, so the asynchronous join cannot race with another worker
+	// registration. Release the mutex before waiting for the join because
+	// the blockfetch subscriber may need it to unblock a worker.
 	blockfetchContinuationsDone := make(chan struct{})
+	ls.blockfetchContinuationMu.Lock()
 	go func() {
 		ls.blockfetchContinuationWG.Wait()
 		close(blockfetchContinuationsDone)
 	}()
+	ls.blockfetchContinuationMu.Unlock()
 	select {
 	case <-blockfetchContinuationsDone:
 	case <-time.After(CloseBlockfetchDrainTimeout):
@@ -3999,9 +3781,9 @@ func (ls *LedgerState) Close() (retErr error) {
 		ls.config.Logger.Info("shutting down database worker pool")
 		poolStart := time.Now()
 		poolDone := make(chan error, 1)
-		go func(drainTimeout time.Duration) {
-			poolDone <- ls.dbWorkerPool.Shutdown(drainTimeout)
-		}(CloseDBWorkerPoolShutdownTimeout)
+		go func() {
+			poolDone <- ls.dbWorkerPool.Shutdown(CloseDBWorkerPoolShutdownTimeout)
+		}()
 		select {
 		case shutdownErr := <-poolDone:
 			if shutdownErr != nil {
@@ -4823,25 +4605,12 @@ func (ls *LedgerState) truncateLedgerStateInTxn(
 	} else if err := ls.stageUtxoSetRollbackChecked(txn, point); err != nil { //nolint:contextcheck // the change is never applied: the caller discards txn
 		return ochainsync.Tip{}, nil, err
 	}
-	var (
-		newTip   ochainsync.Tip
-		newNonce []byte
-		err      error
+	newTip, newNonce, err := ls.ledgerDB().TruncateAfterSlot(
+		ctx,
+		point,
+		mithrilLedgerSlot,
+		txn,
 	)
-	if ls.rollbackTruncateAfterSlotFunc != nil {
-		newTip, newNonce, err = ls.rollbackTruncateAfterSlotFunc(
-			point,
-			mithrilLedgerSlot,
-			txn,
-		)
-	} else {
-		newTip, newNonce, err = ls.ledgerDB().TruncateAfterSlot(
-			ctx,
-			point,
-			mithrilLedgerSlot,
-			txn,
-		)
-	}
 	if err != nil {
 		return ochainsync.Tip{}, nil, err
 	}
@@ -7697,10 +7466,6 @@ func (ls *LedgerState) decodeReadChainBatchWithError(
 		err       error
 	}
 	submitDone := make(chan submitOutcome, 1)
-	submit := ls.blockPipeline.Submit
-	if ls.blockPipelineSubmit != nil {
-		submit = ls.blockPipelineSubmit
-	}
 	go func() {
 		defer close(submitExited)
 		submitted := 0
@@ -7712,7 +7477,7 @@ func (ls *LedgerState) decodeReadChainBatchWithError(
 			//nolint:contextcheck // deliberately not derived from ctx; see the
 			// doc comment above -- a submission must run to completion once
 			// started, not abort partway through a mere per-attempt cancel.
-			if err := submit(submitCtx, raw.Type, raw.Cbor, tip); err != nil {
+			if err := ls.blockPipeline.Submit(submitCtx, raw.Type, raw.Cbor, tip); err != nil {
 				ls.config.Logger.Error(
 					"failed to submit block to decode pipeline",
 					"error", err,
@@ -8481,9 +8246,6 @@ type blockSourceOptions struct {
 	// ingest moved the tip past ingestGen restarts the pipeline instead.
 	gated     bool
 	ingestGen uint64
-	// beforeCommit runs inside each block-apply transaction after the tip is
-	// staged, with the blocks that transaction applied.
-	beforeCommit func(txn ledgerdb.Txn, applied []ledger.Block) error
 }
 
 // epochAtSlot projects a later slot through the current era's fixed epoch
@@ -9139,9 +8901,6 @@ func (ls *LedgerState) processBlocksFromSource(
 				); err != nil {
 					return err
 				}
-				if ls.beforeEpochRolloverPublish != nil {
-					ls.beforeEpochRolloverPublish()
-				}
 				ls.publishEpochRollover(ctx, eraTransitions, rolloverResult)
 				return nil
 			})
@@ -9775,7 +9534,6 @@ func (ls *LedgerState) processBlocksFromSource(
 					)
 					defer replayWorkers.stop()
 					deltaBatch = NewLedgerDeltaBatch()
-					var appliedBlocks []ledger.Block
 					if trustedReplayOpCertCounters != nil {
 						transactionOpCertCounters = &trustedReplayOpCertCounterCache{
 							committed: trustedReplayOpCertCounters,
@@ -10100,9 +9858,6 @@ func (ls *LedgerState) processBlocksFromSource(
 						if delta != nil {
 							deltaBatch.addDelta(delta)
 						}
-						if opts.beforeCommit != nil {
-							appliedBlocks = append(appliedBlocks, next)
-						}
 						if tracing.Enabled() {
 							tracedBlocks = append(tracedBlocks, next)
 						}
@@ -10229,15 +9984,8 @@ func (ls *LedgerState) processBlocksFromSource(
 						}
 						ls.stageUtxoSet(txn, &pendingTip.Point) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 					}
-					// Header verification must settle before beforeCommit
-					// records this batch as committed.
-					if err := replayWorkers.wait(); err != nil {
-						return err
-					}
-					if opts.beforeCommit != nil {
-						return opts.beforeCommit(txn, appliedBlocks)
-					}
-					return nil
+					// Header verification must settle before the batch commits.
+					return replayWorkers.wait()
 				},
 			)
 			commitElapsed := max(time.Since(submitStart)-bodyElapsed, 0)
@@ -10317,9 +10065,6 @@ func (ls *LedgerState) processBlocksFromSource(
 			transactionOpCertCounters.promote()
 			trustedReplayUtxos = transactionReplayUtxos
 			trimTrustedReplayUtxos(trustedReplayUtxos)
-			if blocksProcessed > 0 && ls.afterBlockApplyCommit != nil {
-				ls.afterBlockApplyCommit()
-			}
 			// Transaction committed successfully - now update in-memory state.
 			// Only update if blocks were actually processed to avoid resetting tip to zero.
 			if blocksProcessed > 0 {
@@ -10374,7 +10119,7 @@ func (ls *LedgerState) processBlocksFromSource(
 				ls.evaluateHardForkInitiationStability(ctx)
 				// Capture tip for logging while holding the lock
 				tipForLog = ls.currentTip
-				checker = ls.config.ForgedBlockChecker
+				checker = ls.loadForgedBlockChecker()
 				publishedAt := ls.publishCommittedSnapshotsLocked()
 				publishedGeneration := ls.snapshotGeneration
 				ls.Unlock()
@@ -10440,9 +10185,6 @@ func (ls *LedgerState) processBlocksFromSource(
 		// result. Only signal the reader goroutine once that remainder is
 		// nil too, so the signal represents the whole original result being
 		// processed, not just the pre-boundary chunk of it.
-		if ls.beforeReadResultDoneSignal != nil {
-			ls.beforeReadResultDoneSignal()
-		}
 		if cachedNextBatch == nil {
 			completeReadResult()
 			releaseGate()
@@ -11854,30 +11596,11 @@ func (ls *LedgerState) votingCountStartSlot(
 	return nextEpochStart - votingWindow, true
 }
 
-// blocksAppliedFromSlot returns how many blocks up to the ledger tip lie at or
-// after slot. Block numbers are contiguous along the chain, so it is the tip's
-// block number less that of the last block before slot. When the chain holds
-// no block before slot it returns the tip's block number, which undercounts by
-// at most the first block. Any other failure, such as a predecessor evicted
-// from a non-persistent chain's cache, counts nothing: the tip's block number
-// would then include blocks before slot and could report a transition early.
-// Both fallbacks can only delay a reported transition, never advance it.
-//
-//nolint:unused // Retained as a test helper for the current ledger tip.
-func (ls *LedgerState) blocksAppliedFromSlot(
-	ctx context.Context,
-	slot uint64,
-) uint64 {
-	count, err := ls.countBlocksFromSlot(ctx, ls.currentTip, slot)
-	if err != nil {
-		return 0
-	}
-	return count
-}
-
-// countBlocksFromSlot is blocksAppliedFromSlot for an explicit tip. It reports
-// a failed lookup instead of counting nothing, for a caller that must not
-// mistake a failure for a short count.
+// countBlocksFromSlot returns how many blocks up to tip lie at or after slot.
+// Block numbers are contiguous, so the count is the difference between the
+// tip and the last block before slot. An empty prefix counts the tip's
+// block number. Any other failed predecessor lookup is returned so the
+// caller can distinguish it from a short count.
 func (ls *LedgerState) countBlocksFromSlot(
 	ctx context.Context,
 	tip ochainsync.Tip,
@@ -12956,9 +12679,6 @@ func (ls *LedgerState) reconcilePrimaryChainTipWithLedgerTipLocked(
 	ls.RLock()
 	ledgerTip := ls.currentTip
 	ls.RUnlock()
-	if ls.beforeReconciliationUndoSnapshot != nil {
-		ls.beforeReconciliationUndoSnapshot()
-	}
 	chainTip := ls.chain.Tip()
 	if chainTip.Point.Slot == ledgerTip.Point.Slot &&
 		bytes.Equal(chainTip.Point.Hash, ledgerTip.Point.Hash) {
@@ -16451,9 +16171,6 @@ func (ls *LedgerState) withResolvingTxValidationSession(ctx context.Context,
 	// leaves the single SQLite writer connection to block application.
 	needsTick := referenceSlot != nil && txValidationSnapshotNeedsTick(snapshot)
 	txn := ls.ledgerDB().Begin(ctx, readWrite || needsTick)
-	if hook := ls.txValidationSessionOpenedHook; hook != nil {
-		hook()
-	}
 	// Validation sessions may stage ledger effects so later transactions see
 	// prior certificate and governance changes, but must never persist them.
 	rollbackValidationSession := errRollbackLedgerValidationSession
@@ -17022,7 +16739,10 @@ func (l *evaluationLimiter) acquire(ctx context.Context) (func(), error) {
 // evaluated ExUnits written into its redeemers, so it does not depend on the
 // placeholder units the submitted transaction carries. A transaction whose
 // witness set has no stored CBOR, or whose redeemers cannot be walked, is
-// sized as submitted.
+// sized as submitted. When a redeemer fails, the returned error wraps an
+// *eras.RedeemerEvaluationError, which callers reach with errors.As; it carries
+// the succeeded redeemers' units, their total, and the fee priced with each
+// failed redeemer's submitted units.
 //
 //nolint:contextcheck // Preserve the public context-free compatibility method.
 func (ls *LedgerState) EvaluateTx(
@@ -17237,7 +16957,6 @@ func (ls *LedgerState) SetForgingEnabled(enabled bool) {
 func (ls *LedgerState) SetForgedBlockChecker(checker ForgedBlockChecker) {
 	ls.Lock()
 	defer ls.Unlock()
-	ls.config.ForgedBlockChecker = checker
 	ls.storeForgedBlockChecker(checker)
 }
 
@@ -17249,7 +16968,6 @@ func (ls *LedgerState) SetSlotBattleRecorder(
 ) {
 	ls.Lock()
 	defer ls.Unlock()
-	ls.config.SlotBattleRecorder = recorder
 	ls.storeSlotBattleRecorder(recorder)
 }
 
@@ -17266,9 +16984,7 @@ func (ls *LedgerState) storeForgedBlockChecker(checker ForgedBlockChecker) {
 func (ls *LedgerState) loadForgedBlockChecker() ForgedBlockChecker {
 	checker := ls.forgedBlockChecker.Load()
 	if checker == nil {
-		// Support direct test fixtures that construct LedgerState without
-		// going through NewLedgerState/SetForgedBlockChecker.
-		return ls.config.ForgedBlockChecker
+		return nil
 	}
 	return checker.checker
 }
@@ -17288,9 +17004,7 @@ func (ls *LedgerState) storeSlotBattleRecorder(
 func (ls *LedgerState) loadSlotBattleRecorder() SlotBattleRecorder {
 	recorder := ls.slotBattleRecorder.Load()
 	if recorder == nil {
-		// Support direct test fixtures that construct LedgerState without
-		// going through NewLedgerState/SetSlotBattleRecorder.
-		return ls.config.SlotBattleRecorder
+		return nil
 	}
 	return recorder.recorder
 }

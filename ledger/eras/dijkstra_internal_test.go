@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,6 @@ import (
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
-	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/blinklabs-io/plutigo/syn"
@@ -379,19 +379,28 @@ func TestValidateTxDijkstraDoesNotTreatPhase1FailureAsPhase2Failure(
 	require.ErrorIs(t, err, phase1Sentinel)
 }
 
+func dijkstraInvalidStartupCost(t *testing.T, version lang.LanguageVersion, model []int64) []int64 {
+	t.Helper()
+	index := slices.Index(lang.GetParamNamesForVersion(version), "cekStartupCost-exBudgetCPU")
+	require.GreaterOrEqual(t, index, 0)
+	require.Less(t, index, len(model))
+	invalid := slices.Clone(model)
+	invalid[index] = -1
+	return invalid
+}
+
+func decodeDijkstraValidityOutcomeTx(t *testing.T, tx *gdijkstra.DijkstraTransaction) *gdijkstra.DijkstraTransaction {
+	t.Helper()
+	raw, err := cbor.Encode(tx)
+	require.NoError(t, err)
+	decoded, err := gdijkstra.NewDijkstraTransactionFromCbor(raw)
+	require.NoError(t, err)
+	return decoded
+}
+
 func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
+	// The minimal guarding transaction isolates phase 2 from UTXO rules.
 	disablePhase1RulesForTest(t)
-	original := pooledDijkstraEvalContext
-	t.Cleanup(func() { pooledDijkstraEvalContext = original })
-	evalErr := errors.New("Dijkstra evaluation context unavailable")
-	pooledDijkstraEvalContext = func(
-		version lang.LanguageVersion,
-		_ uint,
-		_ []int64,
-	) (*cek.EvalContext, error) {
-		require.Equal(t, lang.LanguageVersionV3, version)
-		return nil, evalErr
-	}
 	tx := newDijkstraGuardingValidityOutcomeTx(
 		t,
 		true,
@@ -400,9 +409,11 @@ func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
 		lcommon.ExUnits{Steps: 1, Memory: 1},
 	)
 	pp := dijkstraValidityOutcomePParams(t)
-	pp.CostModels = map[uint][]int64{2: pp.CostModels[2]}
-	err := ValidateTxDijkstra(tx, 0, newMockLedgerState(), pp)
-	require.ErrorIs(t, err, evalErr)
+	pp.CostModels = map[uint][]int64{2: dijkstraInvalidStartupCost(t, lang.LanguageVersionV3, pp.CostModels[2])}
+	err := ValidateTxDijkstra(decodeDijkstraValidityOutcomeTx(t, tx), 0, newMockLedgerState(), pp)
+	require.ErrorContains(t, err, "build Plutus V3 evaluation context")
+	require.ErrorContains(t, err, "cekStartupCost-exBudgetCPU is -1")
+	require.ErrorAs(t, err, new(*localRuleValidationError))
 	require.False(t, IsSemanticRuleValidationError(err))
 }
 
@@ -410,20 +421,8 @@ func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
 // whose needed scripts all use another language, including when an input or
 // reference input merely carries an unexecuted script of the unused language.
 func TestValidateTxDijkstraIgnoresUnusedMalformedCostModel(t *testing.T) {
-	// Not t.Parallel: swaps package-level validation rules and the eval-context seam.
+	// Not parallel because the phase-1 validation rules are replaced.
 	disablePhase1RulesForTest(t)
-	original := pooledDijkstraEvalContext
-	t.Cleanup(func() { pooledDijkstraEvalContext = original })
-	pooledDijkstraEvalContext = func(
-		version lang.LanguageVersion,
-		protoMajor uint,
-		model []int64,
-	) (*cek.EvalContext, error) {
-		if version == lang.LanguageVersionV1 {
-			return nil, errors.New("malformed Plutus V1 cost model")
-		}
-		return original(version, protoMajor, model)
-	}
 	spendIn := shelley.MustNewShelleyTransactionInput(
 		"a228b482a1aae768e4a796380f49e021d9c21f70d3c12cb186b188dedfc0ee11", 0,
 	)
@@ -478,8 +477,8 @@ func TestValidateTxDijkstraIgnoresUnusedMalformedCostModel(t *testing.T) {
 			ls := newMockLedgerState()
 			tc.setup(tx, ls)
 			pp := dijkstraValidityOutcomePParams(t)
-			pp.CostModels[0] = []int64{1, 2, 3}
-			require.NoError(t, ValidateTxDijkstra(tx, 0, ls, pp))
+			pp.CostModels[0] = dijkstraInvalidStartupCost(t, lang.LanguageVersionV1, pp.CostModels[0])
+			require.NoError(t, ValidateTxDijkstra(decodeDijkstraValidityOutcomeTx(t, tx), 0, ls, pp))
 		})
 	}
 }

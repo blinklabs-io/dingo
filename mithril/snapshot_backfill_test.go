@@ -33,6 +33,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/node"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -811,6 +812,42 @@ func TestSnapshotRestoreProgress(t *testing.T) {
 	assert.Equal(t, prev, progress())
 }
 
+type snapshotMarkerStore struct {
+	blob.BlobStore
+	key     string
+	observe func() error
+}
+
+func (s snapshotMarkerStore) Set(txn types.Txn, key, value []byte) error {
+	if err := s.BlobStore.Set(txn, key, value); err != nil {
+		return err
+	}
+	if string(key) == s.key {
+		return s.observe()
+	}
+	return nil
+}
+
+func observeSnapshotMarkerWrite(
+	t *testing.T,
+	db *database.Database,
+	name string,
+	observe func() error,
+) {
+	t.Helper()
+	store := snapshotMarkerStore{
+		BlobStore: db.Blob(),
+		key:       types.ChainStateKeyPrefix + name,
+		observe:   observe,
+	}
+	_, drain := db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := db.SetBlobStore(store.BlobStore)
+		drain()
+	})
+}
+
 // The restore's first three keys are written in one transaction: a failure
 // inside it leaves none, and the database fresh.
 func TestSnapshotBackfillFirstWriteIsAtomic(t *testing.T) {
@@ -819,7 +856,9 @@ func TestSnapshotBackfillFirstWriteIsAtomic(t *testing.T) {
 	db := newSyncModeTestDB(t)
 	cfg := f.config(t, db, 150)
 	crash := errors.New("crash between the first writes")
-	cfg.firstWrite = func(*database.Txn) error { return crash }
+	// Fail once all three marker values have been staged but the actual
+	// blob transaction is still open.
+	observeSnapshotMarkerWrite(t, db, "sync_status", func() error { return crash })
 	_, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.ErrorIs(t, err, crash)
 	requireEmptyDB(t, db)
@@ -896,7 +935,12 @@ func TestSnapshotBackfillKeepsProbesOnDisk(t *testing.T) {
 		mu.Unlock()
 	}
 	afterProbes := -1
-	cfg.afterProbes = func() { afterProbes = chunkFilesUnder(t, downloadDir) }
+	observeSnapshotMarkerWrite(t, db, syncKeyPinnedArtifact, func() error {
+		if afterProbes < 0 {
+			afterProbes = chunkFilesUnder(t, downloadDir)
+		}
+		return nil
+	})
 
 	_, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.NoError(t, err)

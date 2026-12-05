@@ -24,13 +24,7 @@ import (
 // eligible to be reported as not making progress, and how often that report
 // repeats while it stays there. Reporting is driven by a sampler, so the first
 // report lands within one and a half of these -- see handlerProgressTick.
-// Overridden in tests.
-//
-// Each EventBus snapshots it once, in NewEventBus, into
-// handlerProgressInterval. The watchdog is a long-lived background goroutine,
-// so re-reading a package variable on every tick would race any test that
-// overrides it against every bus an earlier test left running.
-var handlerProgressWarnInterval = 30 * time.Second
+const handlerProgressWarnInterval = 30 * time.Second
 
 // handlerProgressTick is how often handlerProgressWatchdog samples handlers,
 // given the interval a handler may be stuck for before it is reported.
@@ -150,7 +144,7 @@ func (e *EventBus) StuckHandlerCount() int {
 	count := 0
 	for _, sub := range e.channelSubscriberSnapshot() {
 		if elapsed, _, running := sub.handlerStuckFor(now); running &&
-			elapsed >= e.handlerProgressInterval {
+			elapsed >= handlerProgressWarnInterval {
 			count++
 		}
 	}
@@ -224,7 +218,7 @@ func (e *EventBus) channelSubscriberSnapshot() []*channelSubscriber {
 // e.stopCh, and this worker must watch the generation it was started under.
 func (e *EventBus) handlerProgressWatchdog(stopCh chan struct{}) {
 	defer e.asyncWg.Done()
-	interval := e.handlerProgressInterval
+	const interval = handlerProgressWarnInterval
 	ticker := time.NewTicker(handlerProgressTick(interval))
 	defer ticker.Stop()
 	for {

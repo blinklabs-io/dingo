@@ -131,7 +131,7 @@ type Ouroboros struct {
 	connManager *connmanager.ConnectionManager
 	peerGov     *peergov.PeerGovernor
 	// peerShareSalt orders the peers offered to a ShareRequest. Its zero
-	// value is ready for use; tests replace its clock and salt source.
+	// value is ready for use.
 	peerShareSalt  peerShareSalter
 	chainsyncState *chainsync.State
 	eventBus       *event.EventBus
@@ -147,14 +147,6 @@ type Ouroboros struct {
 	// (servedActivityKey -> *atomic.Int64 nanoseconds since
 	// servedActivityClockBase of the last report).
 	servedActivityLast sync.Map
-	// servedActivityHook, when non-nil, replaces the peer governor as the
-	// sink for throttled served-activity reports. Test-only seam: the
-	// governor exposes no way to attach a connection to a peer from outside
-	// its package.
-	servedActivityHook func(ouroboros.ConnectionId)
-	// servedActivityInterval overrides servedActivityReportInterval when
-	// non-zero (tests).
-	servedActivityInterval time.Duration
 	// leiosAnnouncementLedger is the narrow synchronous ledger view used by
 	// LeiosNotify. It returns validation facts only; this package owns peer,
 	// publication, and relay semantics.
@@ -164,13 +156,9 @@ type Ouroboros struct {
 	leiosValidationCtx      context.Context
 	leiosValidationCancel   context.CancelFunc
 	leiosValidationSlots    chan struct{}
-	// localTxSubmissionConnDoneFunc replaces the connection manager lookup of
-	// a connection's teardown signal. Test-only seam: the manager can only
-	// register a live connection.
-	localTxSubmissionConnDoneFunc func(ouroboros.ConnectionId) <-chan struct{}
-	leiosValidationWG             sync.WaitGroup
-	leiosValidationMu             sync.Mutex
-	leiosValidationClosed         bool
+	leiosValidationWG       sync.WaitGroup
+	leiosValidationMu       sync.Mutex
+	leiosValidationClosed   bool
 	// leiosValidationDeferred holds the keys of endorser blocks that found
 	// no free validation slot. Guarded by leiosValidationMu; a finishing
 	// attempt schedules them.
@@ -190,12 +178,6 @@ type Ouroboros struct {
 	// fence the ChainSync Jumping driver (chainsync_outbound.go).
 	outboundChainsyncLocks     outboundChainsyncLocks
 	outboundChainsyncLifecycle outboundChainsyncLifecycle
-	// demotionTimeout overrides defaultChainsyncDemotionTimeout in tests.
-	demotionTimeout time.Duration
-	// chainsyncClientStoppedHook, when set by a test, runs after
-	// stopOutboundChainsync has stopped a client, whether it kept or closed
-	// the connection.
-	chainsyncClientStoppedHook func(ouroboros.ConnectionId)
 	// registerer wraps config.PromRegistry and tracks every collector this
 	// instance registers, so Close can hand them all back. See lifecycle.go.
 	registerer *trackingRegisterer
@@ -239,23 +221,6 @@ type Ouroboros struct {
 	// blockfetch_forward.go.
 	blockfetchForward   map[ouroboros.ConnectionId]*blockfetchForwardState
 	blockfetchForwardMu sync.Mutex
-	// blockfetchForwardSpawn and blockfetchForwardBeforePublish are nil in
-	// production. Tests set them to observe forwarder starts and to hold a
-	// forwarder inside its publish.
-	blockfetchForwardSpawn         func(ouroboros.ConnectionId, func(ouroboros.ConnectionId))
-	blockfetchForwardBeforePublish func(ouroboros.ConnectionId, event.Event)
-	// blockfetchForwardMaxBytes and blockfetchForwardMaxEvents override the
-	// per-connection forward queue bounds when positive; tests lower them.
-	// blockfetchForwardClose, when set, replaces blockfetchForwardCloseLive
-	// for a connection whose queue reached a bound; tests set it to observe
-	// the close.
-	blockfetchForwardMaxBytes  int
-	blockfetchForwardMaxEvents int
-	blockfetchForwardClose     func(ouroboros.ConnectionId)
-	// blockfetchConnClient resolves the live request-range client for a
-	// connection. Defaults to blockfetchConnClientLive; tests override it to
-	// exercise BlockfetchClientRequestRange without a live connection.
-	blockfetchConnClient blockfetchConnClientFunc
 	// localstatequeryAcquiredPoints records the pinned point (zero value =
 	// no pin, answer from live state) an NtC client acquired on this
 	// connection's LocalStateQuery session, keyed by ConnectionId so
@@ -274,20 +239,11 @@ type Ouroboros struct {
 	// localstatequeryRequests holds the reads in flight on each connection,
 	// so closing the connection cancels them. Guarded by
 	// localstatequeryAcquireMutex.
-	localstatequeryRequests map[ouroboros.ConnectionId][]*localstatequeryRequest
-	// localstatequeryVerifyHook and localstatequeryVerifiedHook, when set,
-	// run just before Acquire or a reopen verifies its point and just after
-	// the verified view opens. Tests use them to act at those exact moments.
-	localstatequeryVerifyHook   func()
-	localstatequeryVerifiedHook func()
+	localstatequeryRequests     map[ouroboros.ConnectionId][]*localstatequeryRequest
 	localstatequeryAcquireMutex sync.Mutex
 	blockfetchNoBlocksCounts    map[ouroboros.ConnectionId]blockfetchNoBlocksState
 	blockfetchRangeAdmission    *blockfetchRangeAdmission
 	blockfetchLookupSlots       chan struct{}
-	// blockfetchRangeBytes returns the expected wire size of a block range
-	// for RangeRequest.ExpectedBytes, or 0 for no estimate. Defaults to the
-	// ledger's queued-header estimate; tests override it.
-	blockfetchRangeBytes func(start, end ocommon.Point) uint64
 	// ChainSync measurement tracking for peer scoring
 	chainsyncStats map[ouroboros.ConnectionId]*chainsyncPeerStats
 	chainsyncMutex sync.Mutex
@@ -305,9 +261,6 @@ type Ouroboros struct {
 	// decoder runs. Nil derives them from ledgerState. Tests override it
 	// without a LedgerState.
 	decodeLimits func(txType uint) peerDecodeLimits
-	// chainsyncLocalTipBlock returns the local tip's block number and the
-	// security parameter k. Tests override it without a LedgerState.
-	chainsyncLocalTipBlock func() (tipBlock, k uint64)
 	// leiosImmutableSlot returns the slot of the selected chain's immutable
 	// point, k blocks behind the applied tip. found is false while the chain is
 	// too short to have one. It is nil without a ledger, which disables every
@@ -322,9 +275,6 @@ type Ouroboros struct {
 	leiosPinAdvance func(context.Context) error
 	// leiosGCSignal wakes the collection worker when the primary chain moves.
 	leiosGCSignal chan struct{}
-	// chainsyncHasBestPeer reports whether chain selection currently has a
-	// best peer. Nil means none. Tests override it without a node.
-	chainsyncHasBestPeer func() bool
 	// behindTipRecycleAt is when a behind-local-tip recycle was last
 	// requested on any connection; see claimBehindTipRecycle.
 	behindTipRecycleMu sync.Mutex
@@ -334,19 +284,7 @@ type Ouroboros struct {
 	promotedAheadRecycleMu sync.Mutex
 	promotedAheadRecycleAt time.Time
 	// heldTips refreshes held clients' tips. See chainsync_hold.go.
-	heldTips heldTipRefresher
-	// chainSelectionShouldVerifyHeaderCrypto and chainSelectionVerifyHeaderCrypto
-	// gate whether a peer-reported header may influence Genesis chain-selection
-	// density or corroboration before its VRF/KES cryptography (and, once local
-	// state has caught up, leader eligibility) has been checked.
-	// Derived from ledgerState the same way chainsyncHeaderAdmission is, so
-	// tests exercising a single protocol handler can override either seam
-	// directly instead of standing up a full LedgerState.
-	chainSelectionShouldVerifyHeaderCrypto func(point ocommon.Point) bool
-	chainSelectionVerifyHeaderCrypto       func(
-		ouroboros.ConnectionId,
-		gledger.BlockHeader,
-	) (uint64, error)
+	heldTips            heldTipRefresher
 	chainsyncScheduleAt chainsyncScheduleAtFunc
 	// chainsyncHeaderCheckpoint rejects a peer header at a checkpointed
 	// height whose hash differs from the configured checkpoint. It is nil
@@ -384,24 +322,11 @@ type Ouroboros struct {
 	// chainsyncLostCursorReintersects records when each connection was last
 	// re-intersected for a lost cursor, guarded by chainsyncReintersectMu.
 	chainsyncLostCursorReintersects map[ouroboros.ConnectionId]time.Time
-	// observerParkPoll is how often a held observer checks whether it may
-	// take an ingress slot or resume reading.
-	observerParkPoll time.Duration
-	// observerParkedHook runs when an observer's callback starts to be held.
-	// Tests use it to wait for the hold.
-	observerParkedHook func()
-	// chainsyncReintersectReturnedHook runs once an in-place re-intersect has
-	// returned and the re-intersected sync is already running. Tests use it to
-	// hold the resync goroutine while the new cursor streams.
-	chainsyncReintersectReturnedHook func()
-	// chainsyncArrivalNow is an instance-local clock seam for deterministic
-	// arrival-order tests. Production instances use time.Now.
-	chainsyncArrivalNow      func() time.Time
-	futureHeaderResyncMu     sync.Mutex
-	futureHeaderResyncs      map[ouroboros.ConnectionId]*scheduledChainsyncResync
-	futureHeaderResyncCtx    context.Context
-	futureHeaderResyncCancel context.CancelFunc
-	futureHeaderResyncClosed bool
+	futureHeaderResyncMu            sync.Mutex
+	futureHeaderResyncs             map[ouroboros.ConnectionId]*scheduledChainsyncResync
+	futureHeaderResyncCtx           context.Context
+	futureHeaderResyncCancel        context.CancelFunc
+	futureHeaderResyncClosed        bool
 	// deferredRecoveryRecycleAt is when a deferred-header recovery last
 	// re-intersected a connection to each remote address; see
 	// claimDeferredRecoveryRecycle.
@@ -413,22 +338,6 @@ type Ouroboros struct {
 	deferredRecoveryCooldown time.Duration
 	deferredHeaderRecoveryMu sync.Mutex
 	deferredHeaderRecovery   map[ouroboros.ConnectionId]deferredHeaderRecoveryState
-	// chainsyncServerPrevHashFunc replaces the primary-chain lookup of a
-	// block's previous hash in the node-to-client ChainSync waiter. Tests set
-	// it to inject a lookup failure.
-	chainsyncServerPrevHashFunc func(ocommon.Point) ([]byte, error)
-	// chainsyncServerAppliedWaitHook runs when the node-to-client ChainSync
-	// waiter finds the next block ahead of the applied tip and starts waiting
-	// for the ledger. Tests use it to publish the applied tip only once the
-	// waiter has seen the tip behind the block; a tip published earlier is
-	// served directly and never reaches the wait.
-	chainsyncServerAppliedWaitHook func()
-	// chainsyncServerAwaitNextHook runs before the post-AwaitReply iterator
-	// read. Tests use it to synchronize failures with the waiter.
-	chainsyncServerAwaitNextHook func()
-	// chainsyncLocalChainTips returns the hashes of the local block tip and
-	// header-queue tip. Tests override it without a LedgerState.
-	chainsyncLocalChainTips func() (tipHash, headerTipHash []byte)
 	// deferredHeaderIdleRetry records, per connection, the applied tip at
 	// which a deferred header last forced an immediate re-intersection.
 	deferredHeaderIdleRetry map[ouroboros.ConnectionId][]byte
@@ -505,21 +414,10 @@ type Ouroboros struct {
 	leiosFetchGuards     sync.Map // ouroboros.ConnectionId → *leiosFetchGuard
 	leiosTxFetchClaimsMu sync.Mutex
 	leiosTxFetchClaims   map[string]*leiosTxFetchClaim
-	// leiosTxFetchAttemptTimeoutOverride shortens the fixed attempt budget in
-	// tests. Values above the production budget are ignored.
-	leiosTxFetchAttemptTimeoutOverride time.Duration
-	// leiosTxFetchBeforeLaunch is an instance-local test seam for the
-	// owner-selection to worker-launch cancellation boundary.
-	leiosTxFetchBeforeLaunch func()
 	// Manifest offers have their own claim: a pending manifest fetch must not
 	// suppress a transaction offer needed to complete the same occurrence.
 	leiosManifestFetchInProgress sync.Map // leiosBlockKey(point.Slot, point.Hash) → *leiosManifestFetchClaim
 	leiosFetchServeWaiting       atomic.Int32
-	// Instance-local test override; production always uses the fixed serving budget.
-	leiosFetchServeTimeoutOverride time.Duration
-	// leiosFetchClaimPublished is an instance-local test seam used to hold a
-	// claimed manifest before dispatch and expose admission ordering deterministically.
-	leiosFetchClaimPublished func()
 	// Exact-point peer provenance used by historical backfill. Entries share
 	// the endorser-block cache's retention horizon and are owner-bound so a
 	// replacement connection cannot inherit an earlier connection's offer.
@@ -1072,7 +970,6 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		dynamoCorroborationHoldBudget: defaultDynamoCorroborationHoldBudget,
 		catchUpBandWaitTimeout:        catchUpBandWait,
 		eagernessWaitTimeout:          catchUpBandWait,
-		chainsyncArrivalNow:           time.Now,
 		futureHeaderResyncs: make(
 			map[ouroboros.ConnectionId]*scheduledChainsyncResync,
 		),
@@ -1080,7 +977,6 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			map[ouroboros.ConnectionId]deferredHeaderRecoveryState,
 		),
 		chainsyncReintersectTimeout: defaultChainsyncReintersectTimeout,
-		observerParkPoll:            defaultObserverParkPoll,
 		chainsyncReintersecting: make(
 			map[ouroboros.ConnectionId]*chainsyncReintersectRun,
 		),
@@ -1126,21 +1022,13 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		cfg.BlockfetchMaxRangesPerConn,
 		cfg.BlockfetchMaxRangesGlobal,
 	)
-	o.blockfetchConnClient = o.blockfetchConnClientLive
-	o.chainsyncHasBestPeer = cfg.ChainsyncHasBestPeer
 	o.initChainsyncJumping()
-	o.blockfetchRangeBytes = func(ocommon.Point, ocommon.Point) uint64 { return 0 }
 	if !isNilInterface(o.ledgerState) {
 		o.chainLedger = cfg.ChainLedger
-		o.blockfetchRangeBytes = o.ledgerState.BlockfetchRangeExpectedBytes
 		o.chainsyncHeaderBackpressure = o.ledgerState.AwaitChainsyncHeaderCapacity
 		o.chainsyncHeaderAdmission = o.ledgerState.AwaitChainsyncHeaderAdmission
 		o.chainsyncObserverHorizonWait = o.ledgerState.AwaitObserverHeaderHorizon
 		o.chainsyncHeaderSlotTime = o.ledgerState.SlotToTime
-		o.chainsyncLocalTipBlock = func() (uint64, uint64) {
-			k := max(o.ledgerSecurityParam(), 0)
-			return o.ledgerTip().BlockNumber, uint64(k)
-		}
 		o.leiosImmutableSlot = func(
 			ctx context.Context,
 		) (uint64, bool, error) {
@@ -1157,15 +1045,8 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			o.ledgerState.ActiveSlotCoeff(),
 			o.ledgerSlotLength(),
 		)
-		o.chainSelectionShouldVerifyHeaderCrypto = o.ledgerState.ShouldVerifyChainSelectionHeaderCrypto
-		o.chainSelectionVerifyHeaderCrypto = o.ledgerState.ValidatePeerChainSelectionHeaderCryptoWithGeneration
-		o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-			c := o.ledgerState.Chain()
-			if c == nil {
-				return nil, nil
-			}
-			return c.Tip().Point.Hash, c.HeaderTip().Point.Hash
-		}
+	} else {
+		o.ledgerState = nil
 	}
 	// Initialize per-peer TxSubmission rate limiter
 	txRate := cfg.MaxTxSubmissionsPerSecond

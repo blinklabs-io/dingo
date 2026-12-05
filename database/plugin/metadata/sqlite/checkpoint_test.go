@@ -394,10 +394,13 @@ func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 		metadata.ProviderDependencies{},
 	)
 	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
 	t.Cleanup(func() {
 		require.NoError(t, store.Close())
 	})
+	// Run the checkpoint tick under test without a second checkpoint
+	// competing for the same SQLite lock on the store's background ticker.
+	databaseURI := sqliteFileURI(filepath.Join(dataDir, "metadata.sqlite"))
+	require.NoError(t, ensureWALJournalMode(t.Context(), databaseURI))
 	_, err = writeDB.ExecContext(
 		t.Context(),
 		"CREATE TABLE saturated_probe (n INTEGER, payload BLOB)",
@@ -464,7 +467,7 @@ func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 
 	var logs bytes.Buffer
 	tick := checkpointWALRunnerHoldingWriter(
-		sqliteFileURI(filepath.Join(dataDir, "metadata.sqlite")),
+		databaseURI,
 		writeDB,
 		slog.New(slog.NewTextHandler(&logs, nil)),
 	)
@@ -476,11 +479,8 @@ func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 			30*time.Second,
 			"the writer stopped committing",
 		)
-		// A tick may legitimately end busy -- the store's own checkpoint
-		// ticker can run at the same instant, and the runner leaves a busy
-		// attempt to the next tick -- so retry a busy tick before asserting.
-		// Without the hold every TRUNCATE attempt is busy, and the retries
-		// run out.
+		// Retry a busy tick within the same budget. Without the writer
+		// reservation the saturated write pool keeps TRUNCATE busy.
 		var before, after int64
 		var info os.FileInfo
 		for attempt := 0; ; attempt++ {

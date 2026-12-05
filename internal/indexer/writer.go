@@ -162,8 +162,7 @@ type Writer struct {
 	fatal func(error)
 	// failures is called after each Run pass with the number of
 	// consecutive passes that failed with the same error, zero on success.
-	failures   func(int)
-	afterBatch func(indexerdb.Tip) // test seam: called after each committed batch
+	failures func(int)
 	// ahead is the batch being read and prepared while the current one
 	// commits, if any.
 	ahead *readAhead
@@ -541,9 +540,6 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	}
 	w.limit, w.reach = w.grownLimits()
 	w.report(newTip, target)
-	if w.afterBatch != nil {
-		w.afterBatch(newTip)
-	}
 	// Volatile blocks can leave the chain while the batch commits; the next
 	// step's canonical check catches that and rolls back.
 	return false, nil

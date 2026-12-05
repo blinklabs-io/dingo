@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -2652,13 +2653,32 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 	point := leiosApplyTestRankingPoint(0xB2)
 	point.Slot = 1020
 	contextSlot := uint64(990)
-	publications := 0
-	ls.beforeTransactionApplyPublish = func() { publications++ }
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(bus.Stop)
+	ls.config.EventBus = bus
+	subID, published := bus.SubscribeWithBuffer(TransactionEventType, 8)
+	t.Cleanup(func() { bus.Unsubscribe(TransactionEventType, subID) })
+	readPublished := func() []TransactionEvent {
+		t.Helper()
+		// A marker sent on the same ordered lane follows every event
+		// the completed transaction queued.
+		marker := new(byte)
+		require.True(t, bus.PublishOrdered(TransactionEventType, event.NewEvent(TransactionEventType, marker)))
+		var events []TransactionEvent
+		for {
+			got := testutil.RequireReceive(t, published, testutil.AsyncWait, "closure transaction events")
+			if got.Data == marker {
+				return events
+			}
+			require.IsType(t, TransactionEvent{}, got.Data)
+			events = append(events, got.Data.(TransactionEvent))
+		}
+	}
 	require.NoError(t, db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
 		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot)
 		return err
 	}))
-	require.Zero(t, publications, "rollover alone must not publish certifying-block transaction events")
+	require.Empty(t, readPublished(), "rollover alone must not publish certifying-block transaction events")
 	apply := func(txn *database.Txn) error {
 		_, _, _, err := ls.applyEndorserBlock(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure})
 		return err
@@ -2669,11 +2689,14 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 		}
 		return errors.New("injected ranking body failure")
 	}), "injected ranking body failure")
-	require.Zero(t, publications)
+	require.Empty(t, readPublished())
 	require.NoError(t, db.Transaction(t.Context(), true).Do(apply))
-	require.Equal(t, 1, publications, "a retry publishes the closure after the certifying block commits")
+	events := readPublished()
+	require.Len(t, events, 1, "a retry publishes the closure after the certifying block commits")
+	require.True(t, pointMatches(events[0].Point, point))
+	require.False(t, events[0].Rollback)
 	require.NoError(t, db.Transaction(t.Context(), true).Do(apply))
-	require.Equal(t, 1, publications, "replaying the certifier does not publish duplicate closure events")
+	require.Empty(t, readPublished(), "replaying the certifier does not publish duplicate closure events")
 }
 
 func TestRollbackSameTipRemovesUntickedClosure(t *testing.T) {

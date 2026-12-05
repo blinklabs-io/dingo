@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 	driversqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -321,18 +322,8 @@ func readCatalogCloudSource(
 	return source, nil
 }
 
-// EnsureSnapshotCatalog atomically rebuilds the persistent local snapshot
-// index. Callers run it during service initialization, outside request
-// handling. It imports snapshot directories created while the service was not
-// running.
-func EnsureSnapshotCatalog(baseDir string, opts ...ManifestOption) error {
-	return EnsureSnapshotCatalogContext(
-		context.Background(), baseDir, opts...,
-	)
-}
-
 // EnsureSnapshotCatalogContext atomically rebuilds the persistent local
-// snapshot index using ctx for catalog operations.
+// snapshot index. It imports snapshots created while the service was stopped.
 func EnsureSnapshotCatalogContext(
 	ctx context.Context,
 	baseDir string,
@@ -512,7 +503,7 @@ WHERE NOT EXISTS (SELECT 1 FROM snapshots WHERE id = ?)`, row.id,
 	if err := os.Rename(tmpPath, catalogPath); err != nil {
 		return err
 	}
-	if err := syncDir(baseDir); err != nil {
+	if err := fsyncdir.Sync(baseDir); err != nil {
 		return err
 	}
 	if problem := errors.Join(listErr, errors.Join(catalogProblems...)); problem != nil {
@@ -668,23 +659,6 @@ UPDATE available_snapshots SET
 WHERE id = ?`, sec, ns, manifest, id)
 		return err == nil, err
 	})
-}
-
-// RebuildCloudSnapshotCatalogContext replaces the disposable cloud side of
-// the snapshot catalog after a provider compatibility scan at service startup.
-func RebuildCloudSnapshotCatalogContext(
-	ctx context.Context,
-	baseDir string,
-	cloudDest string,
-	entries []SnapshotEntry,
-) error {
-	if err := lockSnapshotCatalog(ctx); err != nil {
-		return err
-	}
-	defer unlockSnapshotCatalog()
-	return rebuildCloudSnapshotCatalogLocked(
-		ctx, baseDir, cloudDest, entries,
-	)
 }
 
 func readSnapshotCatalogGenerationLocked(
@@ -924,12 +898,6 @@ WHERE id = ?`, sec, ns, id)
 	})
 }
 
-// RemoveSnapshot removes a local snapshot directory and its persistent
-// catalog entry.
-func RemoveSnapshot(dir string) error {
-	return RemoveSnapshotContext(context.Background(), dir)
-}
-
 // RemoveSnapshotContext removes a local snapshot directory and its persistent
 // catalog entry, using ctx for catalog operations.
 func RemoveSnapshotContext(ctx context.Context, dir string) error {
@@ -976,20 +944,8 @@ func removeSnapshotContextWithGenerationSource(
 	return nil
 }
 
-// ListSnapshotPage reads at most pageSize+1 index rows and pageSize manifests.
-// Entries preserve ListSnapshots' newest-first ordering.
-func ListSnapshotPage(
-	baseDir string,
-	pageSize int,
-	cursor *SnapshotCatalogCursor,
-	opts ...ManifestOption,
-) (entries []SnapshotEntry, next *SnapshotCatalogCursor, err error) {
-	return ListSnapshotPageContext(
-		context.Background(), baseDir, pageSize, cursor, opts...,
-	)
-}
-
-// ListSnapshotPageContext reads one bounded snapshot catalog page using ctx.
+// ListSnapshotPageContext reads at most pageSize+1 index rows and pageSize
+// manifests. Entries preserve the newest-first ordering of ListSnapshotsContext.
 func ListSnapshotPageContext(
 	ctx context.Context,
 	baseDir string,
