@@ -159,7 +159,8 @@ pinned reference service path still accepts one credential triplet and rejects
 this dense shape before launch. Dingo reproduces the resolved genesis economics,
 but the profile's block-target lifecycle still needs an interrupted-generator
 contract. Its nine-observer minimum-adoption filter is also unsatisfiable for
-the pinned one-process topology and remains fail-closed.
+the pinned one-process topology. Preparation rejects impossible adoption
+thresholds, and runtime analysis retains the same fail-closed rule.
 Explorer, remote-region and torus artifacts are validated without being claimed
 as locally executable.
 `profilesChainsync`, `profilesIdle`, `profilesCloud` and

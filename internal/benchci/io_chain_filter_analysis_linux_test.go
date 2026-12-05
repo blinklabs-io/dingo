@@ -63,6 +63,81 @@ func TestDecodeIOChainFiltersUsesPinnedTaggedSchema(t *testing.T) {
 	require.ErrorContains(t, err, "must contain only tag and contents")
 }
 
+func TestValidateIOChainFilterObserverCapacity(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		filters   string
+		processes int
+		want      string
+	}{
+		"impossible adoption threshold": {
+			filters:   `[{"tag":"CBlock","contents":{"tag":"BMinimumAdoptions","contents":9}}]`,
+			processes: 1,
+			want:      "threshold 9 exceeds 0 possible non-forging observers",
+		},
+		"capacity includes every non-forger": {
+			filters:   `[{"tag":"CBlock","contents":{"tag":"BMinimumAdoptions","contents":2}}]`,
+			processes: 3,
+		},
+		"zero threshold": {
+			filters:   `[{"tag":"CBlock","contents":{"tag":"BMinimumAdoptions","contents":0}}]`,
+			processes: 1,
+		},
+		"other filters": {
+			filters:   `[{"tag":"CBlock","contents":{"tag":"BSizeGEq","contents":1}}]`,
+			processes: 1,
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			profile := ioChainFilterProfile(t, test.filters)
+			err := ValidateIOChainFilterObserverCapacity(
+				profile.Inputs["filters"],
+				test.processes,
+			)
+			if test.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, test.want)
+		})
+	}
+}
+
+func TestValidateIOChainFilterObserverCapacityRetainsInputAttestation(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	input := experiment.IOProfileInput{
+		Disposition: "not-applicable",
+		Reason:      "profile declares no chain filters",
+	}
+	require.NoError(t, ValidateIOChainFilterObserverCapacity(input, 1))
+	input.Reason = ""
+	require.ErrorContains(
+		t,
+		ValidateIOChainFilterObserverCapacity(input, 1),
+		"lacks an explicit reason",
+	)
+
+	profile := ioChainFilterProfile(t, `[]`)
+	input = profile.Inputs["filters"]
+	input.SHA256 = strings.Repeat("0", 64)
+	require.ErrorContains(
+		t,
+		ValidateIOChainFilterObserverCapacity(input, 1),
+		"digest mismatch",
+	)
+	require.ErrorContains(
+		t,
+		ValidateIOChainFilterObserverCapacity(profile.Inputs["filters"], 0),
+		"require an eligible measured process",
+	)
+}
+
 func TestReduceIOChainFiltersBindsProfileInputToRecordedPopulations(
 	t *testing.T,
 ) {

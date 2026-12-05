@@ -19,6 +19,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -979,4 +980,56 @@ func TestLiveIOProfileRejectsContradictoryTermination(t *testing.T) {
 	profile.Lifecycle.ShutdownOnSlotSynced = nil
 	_, err = (liveDevnetBenchmark{IOProfile: profile}).applyIOProfile()
 	require.ErrorContains(t, err, "lacks a selected-chain target")
+}
+
+func TestLiveIOProfileObserverCapacityCountsMeasuredProcesses(t *testing.T) {
+	t.Parallel()
+
+	filterInput := func(t *testing.T, threshold uint64) experiment.IOProfileInput {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "filters.json")
+		raw := []byte(fmt.Sprintf(
+			`[{"tag":"CBlock","contents":{"tag":"BMinimumAdoptions","contents":%d}}]`,
+			threshold,
+		))
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		digest, err := experiment.FileSHA256(path)
+		require.NoError(t, err)
+		return experiment.IOProfileInput{
+			Disposition: "artifact",
+			Path:        path,
+			SHA256:      digest,
+		}
+	}
+	dense := &experiment.IOProfileResolution{Inputs: map[string]experiment.IOProfileInput{
+		"filters": filterInput(t, 9),
+	}}
+	denseNodes := liveBenchmarkNodes{
+		{
+			Name: "dingo", Eligible: true,
+			Pools: []string{
+				"pool1", "pool2", "pool3", "pool4", "pool5",
+				"pool6", "pool7", "pool8", "pool9", "pool10",
+			},
+		},
+		{Name: "reference-verifier"},
+	}
+	require.ErrorContains(
+		t,
+		validateLiveIOProfileObserverCapacity(dense, denseNodes),
+		"threshold 9 exceeds 0 possible non-forging observers",
+	)
+
+	threeHosts := &experiment.IOProfileResolution{Inputs: map[string]experiment.IOProfileInput{
+		"filters": filterInput(t, 2),
+	}}
+	require.NoError(t, validateLiveIOProfileObserverCapacity(
+		threeHosts,
+		liveBenchmarkNodes{
+			{Name: "dingo", Eligible: true},
+			{Name: "dingo-2", Eligible: true},
+			{Name: "dingo-3", Eligible: true},
+			{Name: "reference-verifier"},
+		},
+	))
 }

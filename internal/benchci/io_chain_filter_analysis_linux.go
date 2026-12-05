@@ -121,6 +121,47 @@ func decodeIOChainFilters(raw []byte) ([]IOChainFilter, error) {
 	return filters, nil
 }
 
+// ValidateIOChainFilterObserverCapacity rejects adoption thresholds that the
+// measured process population cannot satisfy. The forging process is not an
+// observer of its own block.
+func ValidateIOChainFilterObserverCapacity(
+	input experiment.IOProfileInput,
+	eligibleProcesses int,
+) error {
+	if eligibleProcesses <= 0 {
+		return errors.New(
+			"IO chain filters require an eligible measured process",
+		)
+	}
+	if input.Disposition == "not-applicable" {
+		if input.Reason == "" || input.Path != "" || input.SHA256 != "" {
+			return errors.New(
+				"IO profile filter non-applicability lacks an explicit reason",
+			)
+		}
+		return nil
+	}
+	raw, err := readIOProfileArtifact("filters", input)
+	if err != nil {
+		return err
+	}
+	filters, err := decodeIOChainFilters(raw)
+	if err != nil {
+		return err
+	}
+	capacity := uint64(eligibleProcesses - 1)
+	for _, filter := range filters {
+		if filter.Kind == IOFilterMinimumAdoptions && filter.Value > capacity {
+			return fmt.Errorf(
+				"IO minimum-adoptions threshold %d exceeds %d possible non-forging observers",
+				filter.Value,
+				capacity,
+			)
+		}
+	}
+	return nil
+}
+
 func decodeIOChainFilter(raw json.RawMessage) (IOChainFilter, error) {
 	outer, err := decodeIOTaggedFilter(raw)
 	if err != nil {

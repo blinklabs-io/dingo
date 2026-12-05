@@ -498,6 +498,19 @@ func validateLiveIOProfileTopology(
 	return nil
 }
 
+func validateLiveIOProfileObserverCapacity(
+	profile *experiment.IOProfileResolution,
+	nodes liveBenchmarkNodes,
+) error {
+	if profile == nil {
+		return nil
+	}
+	return benchci.ValidateIOChainFilterObserverCapacity(
+		profile.Inputs["filters"],
+		len(nodes.eligibleNames()),
+	)
+}
+
 func livePools(pool string) []string {
 	if pool == "" {
 		return nil
@@ -733,6 +746,12 @@ func prepareLiveDevnet(
 			p.MeasurementNS,
 			nodes.eligibleNames(),
 			externalInputs,
+		); err != nil {
+			return trial, err
+		}
+		if err = validateLiveIOProfileObserverCapacity(
+			p.IOProfile,
+			nodes,
 		); err != nil {
 			return trial, err
 		}
