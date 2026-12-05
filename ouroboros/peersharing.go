@@ -46,14 +46,11 @@ const (
 // ShareRequest replies. The same salt is used until peerShareStickyTime has
 // elapsed, so repeated requests inside a window see a stable answer, and a
 // fresh salt then rotates which peers are offered. The zero value is ready
-// for use; now and newSalt are test seams that default to time.Now and
-// crypto/rand.
+// for use.
 type peerShareSalter struct {
 	mu       sync.Mutex
 	salt     [16]byte
 	resaltAt time.Time
-	now      func() time.Time
-	newSalt  func() [16]byte
 }
 
 // current returns the salt for the window containing the present time,
@@ -61,20 +58,11 @@ type peerShareSalter struct {
 func (s *peerShareSalter) current() [16]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now
-	if s.now != nil {
-		now = s.now
-	}
-	t := now()
-	if s.resaltAt.IsZero() || !t.Before(s.resaltAt) {
-		if s.newSalt != nil {
-			s.salt = s.newSalt()
-		} else {
-			// crypto/rand.Read never returns an error and always fills
-			// the buffer.
-			_, _ = rand.Read(s.salt[:])
-		}
-		s.resaltAt = t.Add(peerShareStickyTime)
+	now := time.Now()
+	if s.resaltAt.IsZero() || !now.Before(s.resaltAt) {
+		// crypto/rand.Read fills the buffer and never returns an error.
+		_, _ = rand.Read(s.salt[:])
+		s.resaltAt = now.Add(peerShareStickyTime)
 	}
 	return s.salt
 }

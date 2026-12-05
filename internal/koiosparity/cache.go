@@ -212,9 +212,9 @@ type KoiosAccountRewards struct {
 }
 
 // KoiosAccountCoverage records whether a per-epoch Koios account-reward fetch
-// (FetchAccountRewardsForEpoch) completed successfully across every chunk of
+// (fetchAccountRewardsForEpoch) completed successfully across every chunk of
 // the requested address universe. Complete must only ever be set true when
-// every chunk succeeded — see FetchAccountRewardsForEpoch and
+// every chunk succeeded — see fetchAccountRewardsForEpoch and
 // CommitAccountRewardsForEpoch. checkEpoch's per-account comparison phase
 // consults this before ever treating koios_account_rewards as a complete
 // reference set for the epoch (mirroring how a missing koios_totals row
@@ -228,7 +228,7 @@ type KoiosAccountCoverage struct {
 	Epoch   uint64
 	// RequestedCount is the size of the address universe requested for this
 	// fetch (Dingo's own known addresses unioned with Koios's full
-	// historical account list — see FetchAccountRewardsForEpoch).
+	// historical account list — see fetchAccountRewardsForEpoch).
 	RequestedCount int
 	// FetchedCount is the number of Koios account-reward rows actually
 	// stored (can differ from RequestedCount: most requested addresses have
@@ -380,51 +380,25 @@ type Cache struct {
 //
 // busy_timeout is the one difference. It stays at 5s because the concurrency
 // tests in cache_test.go are built around that bound.
-func cacheDSN(path, synchronous string) string {
+func cacheDSN(path string) string {
 	return path + "?_pragma=journal_mode(WAL)" +
 		"&_pragma=busy_timeout(5000)" +
-		"&_pragma=synchronous(" + synchronous + ")" +
+		"&_pragma=synchronous(NORMAL)" +
 		"&_pragma=wal_autocheckpoint(10000)" +
 		"&_pragma=cache_size(-50000)" +
 		"&_pragma=foreign_keys(1)" +
 		"&_pragma=mmap_size(268435456)"
 }
 
-// CacheOption adjusts how OpenCache opens the database.
-type CacheOption func(*cacheOptions)
-
-type cacheOptions struct {
-	relaxedDurability bool
-}
-
-// WithRelaxedDurability opens the cache with synchronous=OFF, so commits are
-// never flushed to disk. A machine crash can then corrupt the file, so it is
-// only for caches that are discarded with the process, such as tests'.
-func WithRelaxedDurability() CacheOption {
-	return func(o *cacheOptions) { o.relaxedDurability = true }
-}
-
 // OpenCache opens (or creates) the SQLite cache at path, running migrations.
-func OpenCache(
-	path string,
-	logger *slog.Logger,
-	opts ...CacheOption,
-) (*Cache, error) {
+func OpenCache(path string, logger *slog.Logger) (*Cache, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
-	var options cacheOptions
-	for _, opt := range opts {
-		opt(&options)
-	}
-	synchronous := "NORMAL"
-	if options.relaxedDurability {
-		synchronous = "OFF"
-	}
-	db, err := sql.Open("sqlite", cacheDSN(path, synchronous))
+	db, err := sql.Open("sqlite", cacheDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("open cache db: %w", err)
 	}
@@ -973,7 +947,7 @@ func (c *Cache) UpsertTxInfos(
 // uses for pool rows, so a partial account fetch (a crash or cancellation
 // mid-commit) can never leave a half-written epoch that GetAccountCoverage
 // would report as complete. requestedCount is the size of the address
-// universe FetchAccountRewardsForEpoch actually requested Koios reference
+// universe fetchAccountRewardsForEpoch actually requested Koios reference
 // data for; complete must be true only when every chunk of that fetch
 // succeeded — passing complete=false records the attempt (for
 // observability) without ever letting the epoch read as a valid reference
@@ -1160,10 +1134,8 @@ func (e *accountRowsReadError) Unwrap() error {
 // GetAccountReference reads the coverage record for (network, epoch) and,
 // only when that record is complete, the Koios account-reward rows it covers,
 // in one read transaction. Every comparison of an epoch's account scope must
-// take its reference from one such read: separate reads can straddle
-// CommitAccountRewardsForEpoch or MarkAccountCoverageIncomplete, pairing a
-// complete coverage record with another fetch's rows, or letting one
-// comparison run while another sees incomplete coverage and forms no verdict.
+// use the same snapshot. A concurrent CommitAccountRewardsForEpoch can
+// replace both the coverage and the rows.
 //
 // A missing coverage record returns sql.ErrNoRows unwrapped, as
 // GetAccountCoverage does; an incomplete one returns the record and nil rows.
@@ -1192,41 +1164,9 @@ func (c *Cache) GetAccountReference(
 	return coverage, rows, nil
 }
 
-// MarkAccountCoverageIncomplete downgrades an existing koios_account_coverage
-// row for (network, epoch) to complete = false, touching nothing else —
-// not koios_account_rewards, not koios_account_checked/
-// koios_account_fetch_staged_rows. Called when a --force-refresh attempt
-// (fetchAccountRewardsForEpoch's forceRefresh path) fails partway through:
-// because forceRefresh re-dispatches every chunk without pre-invalidating
-// existing checkpoint data (deleting it up front would risk losing valid
-// data before its replacement is confirmed fetched — see that function's
-// doc comment), a partial failure can leave koios_account_checked holding a
-// mix of freshly-refreshed chunks and untouched pre-refresh chunks: two
-// different Koios snapshots that were never actually valid together. The
-// stale complete = true row from the last successful (pre-refresh) commit
-// would otherwise still make compareEpochAccounts trust that mixed state —
-// its coverage.Complete gate is exactly what stops CompareAccountEpoch/
-// accountLifecycleMismatches from reading it once this flips to false, and
-// GetEpochsMissingAccountCoverage's `a.complete = 0` filter picks the epoch
-// back up for a normal (non-force-refresh) fetch attempt to resume and
-// eventually re-commit a fresh, fully consistent complete = true row —
-// no further explicit --force-refresh required. A no-op, not an error, if
-// no coverage row exists yet for this (network, epoch).
-func (c *Cache) MarkAccountCoverageIncomplete(
-	network string,
-	epoch uint64,
-) error {
-	_, err := c.db.Exec(
-		`UPDATE koios_account_coverage SET complete = 0 WHERE network = ? AND epoch = ?`,
-		network,
-		epoch,
-	)
-	return err
-}
-
 // SaveAccountFetchChunkProgress durably records one successfully-fetched
 // chunk's rows and per-address "checked" markers for (network, epoch),
-// atomically — the resumable checkpoint: FetchAccountRewardsForEpoch
+// atomically — the resumable checkpoint: fetchAccountRewardsForEpoch
 // calls this once per chunk as it completes, instead of only accumulating
 // rows in memory, so a killed/restarted process resumes from whichever
 // chunks already committed here rather than redoing the whole epoch.
@@ -1322,7 +1262,7 @@ func (c *Cache) SaveAccountFetchChunkProgress(
 }
 
 // GetDoneAccountChunkHashes returns the set of chunk hashes already
-// checkpointed for (network, epoch) — FetchAccountRewardsForEpoch skips
+// checkpointed for (network, epoch) — fetchAccountRewardsForEpoch skips
 // dispatching a chunk whose hash is present here on resume.
 func (c *Cache) GetDoneAccountChunkHashes(
 	network string,
@@ -1668,8 +1608,7 @@ func (c *Cache) GetAllFetchedEpochs(network string) ([]uint64, error) {
 //
 // The accountsEnabled parameter exists because koios_account_coverage
 // freshness is only ever a meaningful recheck trigger when the caller
-// actually runs the per-account comparison phase (CheckConfig.AccountsEnabled/
-// ObserverConfig.AccountsEnabled) — passing false reproduces the exact
+// actually runs the per-account comparison phase (ObserverConfig.AccountsEnabled) — passing false reproduces the exact
 // pre-account-parity query (pool/aggregate staleness only), so a caller that
 // never enables accounts sees no behavior change and never has an epoch queued
 // for recheck purely because its account coverage happens to be absent (which
@@ -2938,7 +2877,7 @@ func createCacheSchema(db *sql.DB) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_kac_net_epoch ON koios_account_coverage(network, epoch)`,
 
 		// Durable per-chunk checkpoint staging so a killed/restarted
-		// FetchAccountRewardsForEpoch resumes from already-committed chunks
+		// fetchAccountRewardsForEpoch resumes from already-committed chunks
 		// instead of redoing the whole epoch (see fetch_accounts.go). Purely
 		// additive alongside the koios_account_rewards/koios_account_coverage
 		// — CommitAccountRewardsForEpoch's contract and existing tests are

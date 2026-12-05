@@ -68,12 +68,6 @@ func ChainInstanceAttributes(ctx context.Context) []attribute.KeyValue {
 	return chainInstanceAttribute(ctx)
 }
 
-// SetNearTip records near-tip state for tracing work without a node lifecycle
-// context, such as package-level tools and tests.
-func SetNearTip(near bool) {
-	unscopedNearTip.Store(near)
-}
-
 // SetNearTipFor records whether the node represented by ctx is near its
 // upstream tip. Each named node carries independent state in its lifecycle
 // context.
@@ -84,12 +78,6 @@ func SetNearTipFor(ctx context.Context, near bool) {
 		return
 	}
 	unscopedNearTip.Store(near)
-}
-
-// NearTip reports near-tip state for tracing work without a node lifecycle
-// context.
-func NearTip() bool {
-	return unscopedNearTip.Load()
 }
 
 // NearTipFor reports whether the node represented by ctx is near its upstream

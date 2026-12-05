@@ -488,6 +488,21 @@ func slotSessionFixture(t *testing.T) *treasuryRolloverFixture {
 	return fixture
 }
 
+type validationSessionDB struct {
+	ledgerdb.LedgerDB
+	opens     int
+	afterOpen func()
+}
+
+func (d *validationSessionDB) Begin(ctx context.Context, readWrite bool) ledgerdb.Txn {
+	txn := d.LedgerDB.Begin(ctx, readWrite)
+	d.opens++
+	if d.afterOpen != nil {
+		d.afterOpen()
+	}
+	return txn
+}
+
 func runSlotSession(
 	ctx context.Context,
 	ls *LedgerState,
@@ -566,32 +581,22 @@ func TestTxValidationSessionTickRejectsSnapshotSupersededBeforeWriter(
 
 	fixture := slotSessionFixture(t)
 	ls := fixture.ls
-	validationEra := eras.ConwayEraDesc
-	validatorCalls := 0
-	validationEra.ValidateTxFunc = func(
-		lcommon.Transaction,
-		uint64,
-		lcommon.LedgerState,
-		lcommon.ProtocolParameters,
-	) error {
-		validatorCalls++
-		return nil
+	db := &validationSessionDB{
+		LedgerDB: ls.ledgerDB(),
+		afterOpen: func() {
+			ls.publishSnapshotsLocked()
+		},
 	}
-	ls.currentEra = validationEra
-	ls.activeEras = []eras.EraDesc{validationEra}
-	ls.publishSnapshotsLocked()
-	ls.txValidationSessionOpenedHook = func() {
-		ls.publishSnapshotsLocked()
-	}
+	ls.ldb = db
 
 	err := runSlotSession(
 		t.Context(), ls, fixture.currentEpoch.StartSlot+100,
 	)
 	require.ErrorIs(t, err, ErrLeiosValidationParentSuperseded)
-	require.Zero(t, validatorCalls)
+	require.Equal(t, 1, db.opens)
 
 	// The same session without a generation change still ticks.
-	ls.txValidationSessionOpenedHook = nil
+	db.afterOpen = nil
 	require.NoError(t, runSlotSession(
 		t.Context(), ls, fixture.currentEpoch.StartSlot+100,
 	))
@@ -605,8 +610,11 @@ func TestValidateBlockReferenceScriptsMapsSupersededSnapshot(t *testing.T) {
 
 	fixture := slotSessionFixture(t)
 	ls := fixture.ls
-	ls.txValidationSessionOpenedHook = func() {
-		ls.publishSnapshotsLocked()
+	ls.ldb = &validationSessionDB{
+		LedgerDB: ls.ledgerDB(),
+		afterOpen: func() {
+			ls.publishSnapshotsLocked()
+		},
 	}
 	err := ls.ValidateBlockReferenceScripts(
 		t.Context(),

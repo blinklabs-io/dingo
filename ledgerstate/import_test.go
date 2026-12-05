@@ -28,11 +28,13 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -564,8 +566,7 @@ func TestImportSnapShotsSeedsGoBasisWithDowngradedCrossEraHistory(
 		require.NoError(t, dbtest.CloseDatabase(db))
 	})
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.GreaterOrEqual(t, state.Epoch, uint64(2))
 	current, translatedPrevious := distinctConwayPParams(t)
 	state.PParamsData = current
@@ -662,8 +663,7 @@ func TestImportSnapShotsPreservesAuthoritativeRewardBasis(t *testing.T) {
 		require.NoError(t, dbtest.CloseDatabase(db))
 	})
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	cfg := ImportConfig{
 		UtxoSet:  importSetFor(t, db),
 		Database: db,
@@ -804,8 +804,7 @@ func TestImportSnapShotsSeedsRewardInputs(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err, "parsing the fixture snapshot")
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.Tip)
 
 	cfg := ImportConfig{
@@ -896,8 +895,7 @@ func TestImportSnapShotsSeedsAfterEveryPoolImportStage(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.Tip)
 
 	recorder := &messageRecorder{}
@@ -1139,8 +1137,7 @@ func TestImportSnapShotsPreservesBoundaryCaptureProvenance(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.Tip)
 
 	cfg := ImportConfig{
@@ -2465,90 +2462,77 @@ func TestImportPoolsRejectsPastPendingRetirement(t *testing.T) {
 	require.Empty(t, retiring)
 }
 
-// TestIndefiniteUTxOMapPartialCommitIsSafeToRetry verifies that the
-// indefinite-length UTxO map's
-// running entry-count check can only reject entry `limit`+1 after earlier
-// batches have already been streamed to the UTxO callback and committed to
-// the database (there is no header count to check up front, unlike the
-// definite-length path). This is safe rather than a partial-import bug
-// because every UTxO write is an idempotent "insert if absent" upsert: a
-// later re-run over the same data (e.g. after the cap is raised or
-// corrupted data is replaced) reapplies the same rows without duplicating
-// them, converging to exactly one row per UTxO.
-func TestIndefiniteUTxOMapPartialCommitIsSafeToRetry(t *testing.T) {
+// An indefinite map can exceed its running cap after the importer has handed
+// batches to the live set. The set must refuse reads until a retry completes.
+func TestIndefiniteUTxOMapPartialLoadIsSafeToRetry(t *testing.T) {
 	t.Parallel()
 
-	db, err := dbtest.NewReleasedDatabase(t, &database.Config{DataDir: ""})
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, dbtest.CloseDatabase(db))
-	})
-
 	const (
-		// One more entry than the cap below, so the running check
-		// rejects the map -- but only after two full batches were
-		// already committed.
-		//
-		// batchSize is the production utxoBatchSize (10,000) scaled
-		// down. What this proves is that the running check cannot fire
-		// before whole batches have reached the callback, which is a
-		// property of the batch boundary rather than of its size; every
-		// assertion below is unchanged. At the production size the two
-		// committed batches plus the retry put 40,002 UTxO rows through
-		// SQLite under -race, and that one test cost 45.4s of the
-		// ledgerstate package's 49.1s.
 		batchSize    = 10
 		totalEntries = 2*batchSize + 1
 		limit        = 2 * batchSize
-		slot         = uint64(500)
 	)
+	set := openFixtureSet(t)
 	data := buildIndefiniteUTxOMapCbor(t, totalEntries)
-	store := db.Metadata()
+	point := ocommon.NewPoint(500, bytes.Repeat([]byte{0x12}, 32))
 
-	importBatch := func(batch []ParsedUTxO) error {
-		utxos := make([]models.Utxo, 0, len(batch))
-		for i := range batch {
-			utxos = append(utxos, UTxOToModel(&batch[i], slot))
-		}
-		txn := db.MetadataTxn(context.Background(), true)
-		defer txn.Release()
-		if err := store.ImportUtxos(utxos, txn.Metadata()); err != nil {
-			return err
-		}
-		return txn.Commit()
+	// Scale the running cap and batch size down so two batches reach the
+	// production loader before the parser rejects the next entry.
+	var streamed int
+	feed := func(put func([]byte, uint32, []byte) error) error {
+		_, err := parseIndefiniteUTxOMapWithProgressLimit(
+			data,
+			func(batch []ParsedUTxO) error {
+				for _, output := range batch {
+					if err := put(
+						output.TxHash, output.OutputIndex, output.Cbor,
+					); err != nil {
+						return err
+					}
+				}
+				streamed += len(batch)
+				return nil
+			},
+			nil, limit, batchSize,
+		)
+		return err
 	}
-
-	_, err = parseIndefiniteUTxOMapWithProgressLimit(
-		data, importBatch, nil, limit, batchSize,
-	)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "exceeded max entries")
-	require.Contains(t, err.Error(), "duplicate-safe")
-
-	committed, err := store.GetUtxosAddedAfterSlot(slot-1, nil)
+	err := set.LoadUtxoSet(point, feed)
+	require.ErrorContains(t, err, "exceeded max entries")
+	require.ErrorContains(t, err, "duplicate-safe")
+	require.Equal(t, limit, streamed)
+	pending, ok, err := set.ImportPending()
 	require.NoError(t, err)
-	require.Len(
-		t, committed, limit,
-		"the two full batches before the rejected entry "+
-			"should already be committed",
-	)
+	require.True(t, ok)
+	require.Equal(t, point, pending)
+	_, err = set.Count()
+	require.ErrorIs(t, err, badgerutxo.ErrBootstrapIncomplete)
+	var txHash [32]byte
+	_, found, err := set.Get(txHash[:], 0)
+	require.False(t, found)
+	require.ErrorIs(t, err, badgerutxo.ErrBootstrapIncomplete)
 
-	// Simulate a retry (checkpoint-resumed or from scratch) once the
-	// underlying issue is resolved: re-running over a limit that now
-	// covers every entry must converge without duplicating the rows
-	// the first pass already committed.
-	total, err := parseIndefiniteUTxOMapWithProgressLimit(
-		data, importBatch, nil, totalEntries, batchSize,
-	)
+	// Retry the same point through the normal import path with the full
+	// production cap. Outputs read by the set must match the retried map.
+	cfg := ImportConfig{
+		UtxoSet: set,
+		State: &RawLedgerState{
+			UTxOData: data,
+			Tip:      &SnapshotTip{Slot: point.Slot, BlockHash: point.Hash},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	require.NoError(t, loadUtxoSet(t.Context(), cfg, func(ImportProgress) {}))
+	require.NoError(t, set.FinishImport())
+	count, err := set.Count()
 	require.NoError(t, err)
-	require.Equal(t, totalEntries, total)
-
-	final, err := store.GetUtxosAddedAfterSlot(slot-1, nil)
-	require.NoError(t, err)
-	require.Len(
-		t, final, totalEntries,
-		"retry must converge to exactly one row per UTxO, no duplicates",
-	)
+	require.EqualValues(t, totalEntries, count)
+	for i := range uint32(totalEntries) {
+		output, found, err := set.Get(txHash[:], i)
+		require.NoError(t, err)
+		require.True(t, found, "missing retried output %d", i)
+		require.NotEmpty(t, output)
+	}
 }
 
 // TestSynthesizeRetiredScheduledPoolsResolvesVrfKey verifies that a pool
@@ -2906,8 +2890,7 @@ func partialCertStateData(
 func TestImportLedgerStateRejectsMalformedInputBeforePersisting(t *testing.T) {
 	t.Parallel()
 
-	fixture, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	fixture := loadDevnetLedgerSnapshot(t)
 	garbage := cbor.RawMessage{0xff}
 	partialCertState := partialCertStateData(t, fixture)
 	certParts, err := decodeRawArray(fixture.CertStateData)

@@ -16,6 +16,7 @@ package ledger_test
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -23,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 func init() {
@@ -55,6 +57,56 @@ func init() {
 		set := livesettest.OpenLedgerDBAt(t, db, dataDir)
 		return set, func() error { return livesettest.CloseLedgerDB(db) }
 	}
+	ledger.ObserveLiveSetCommitsForTest = func(
+		set ledger.UtxoSetWriter, afterCommit func(),
+	) ledger.UtxoSetWriter {
+		return &observedLedgerSet{Set: set.(*utxoset.Set), afterCommit: afterCommit}
+	}
+	ledger.WithholdBoundaryWritesForTest = func(
+		set ledger.UtxoSetWriter, observe func(models.GovernanceBoundarySnapshot),
+	) (ledger.UtxoSetWriter, func()) {
+		wrapped := &boundaryCaptureSet{Set: set.(*utxoset.Set), observe: observe}
+		wrapped.withhold.Store(true)
+		return wrapped, func() { wrapped.withhold.Store(false) }
+	}
+}
+
+type boundaryCaptureSet struct {
+	*utxoset.Set
+	withhold atomic.Bool
+	observe  func(models.GovernanceBoundarySnapshot)
+}
+
+func (s *boundaryCaptureSet) ApplyLedgerChanges(
+	tip *ocommon.Point, changes ledger.LedgerChanges,
+) error {
+	if !s.withhold.Load() {
+		return s.Set.ApplyLedgerChanges(tip, changes)
+	}
+	snapshots := changes.GovernanceBoundaries
+	changes.GovernanceBoundaries = nil
+	if err := s.Set.ApplyLedgerChanges(tip, changes); err != nil {
+		return err
+	}
+	for _, snapshot := range snapshots {
+		s.observe(snapshot)
+	}
+	return nil
+}
+
+type observedLedgerSet struct {
+	*utxoset.Set
+	afterCommit func()
+}
+
+func (s *observedLedgerSet) ApplyLedgerChanges(
+	tip *ocommon.Point, changes ledger.LedgerChanges,
+) error {
+	if err := s.Set.ApplyLedgerChanges(tip, changes); err != nil {
+		return err
+	}
+	s.afterCommit()
+	return nil
 }
 
 // noDRepSumSet fails the read a DRep power sum makes of the delegators of a

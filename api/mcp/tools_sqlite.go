@@ -51,19 +51,6 @@ type SQLiteTableSchemaParams struct {
 	TableName string `json:"table_name" jsonschema:"Name of the SQLite table to inspect"`
 }
 
-// RegisterSQLiteTools registers the SQLite inspection and querying tools with the MCP server.
-// Each call creates its own concurrency budget, separate from the one
-// RegisterCardanoTools creates; NewMCPServer shares one budget across both
-// tool sets.
-func RegisterSQLiteTools(
-	server *mcp.Server,
-	db *sql.DB,
-	queryTimeout time.Duration,
-	maxRows int,
-) {
-	registerSQLiteTools(server, db, queryTimeout, maxRows, newReadLimits())
-}
-
 func registerSQLiteTools(
 	server *mcp.Server,
 	db *sql.DB,

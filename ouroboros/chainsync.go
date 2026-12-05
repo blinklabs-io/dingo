@@ -332,28 +332,25 @@ func (o *Ouroboros) markDeferredHeaderRecovery(
 	// once the queue owner disconnects and its headers are cleared). Re-intersect
 	// at once instead, but only once per connection and applied tip, so a
 	// peer serving a competing fork cannot turn this into a reconnect loop.
-	idle := false
-	if o.chainsyncLocalChainTips != nil {
-		tipHash, headerTipHash := o.chainsyncLocalChainTips()
-		// The chain already stores this header's block, delivered by a faster
-		// peer, while the ledger is still applying it; that transition is what
-		// deferred verification. Its chain update was published when the block
-		// was stored, before this header arrived, so waiting for one cannot
-		// resolve it, and re-intersecting would replay a block the node holds.
-		// The ledger validates the block on the body path and re-syncs every
-		// peer itself if that fails, so resolve it now as an applied deferral.
-		// Only an undelivered header is resolved here: it is withheld as the
-		// peer rolls forward to it, so the peer's cursor is at point. A late
-		// ledger rejection of a delivered header can arrive after the peer
-		// rolled back or withheld a newer or same-slot fork header, so it
-		// keeps the ordinary recovery below.
-		if !delivered && len(tipHash) > 0 &&
-			bytes.Equal(tipHash, point.Hash) {
-			o.resolveDeferredHeaderRecovery(connId, point, tip, delivered)
-			return
-		}
-		idle = len(tipHash) > 0 && bytes.Equal(tipHash, headerTipHash)
+	tipHash, headerTipHash := o.localChainTipHashes()
+	// The chain already stores this header's block, delivered by a faster
+	// peer, while the ledger is still applying it; that transition is what
+	// deferred verification. Its chain update was published when the block
+	// was stored, before this header arrived, so waiting for one cannot
+	// resolve it, and re-intersecting would replay a block the node holds.
+	// The ledger validates the block on the body path and re-syncs every
+	// peer itself if that fails, so resolve it now as an applied deferral.
+	// Only an undelivered header is resolved here: it is withheld as the
+	// peer rolls forward to it, so the peer's cursor is at point. A late
+	// ledger rejection of a delivered header can arrive after the peer
+	// rolled back or withheld a newer or same-slot fork header, so it
+	// keeps the ordinary recovery below.
+	if !delivered && len(tipHash) > 0 &&
+		bytes.Equal(tipHash, point.Hash) {
+		o.resolveDeferredHeaderRecovery(connId, point, tip, delivered)
+		return
 	}
+	idle := len(tipHash) > 0 && bytes.Equal(tipHash, headerTipHash)
 	// A peer whose tip is below the applied tip serves a chain that cannot be
 	// selected, so verifying its headers later cannot change anything, and a
 	// re-intersection only replays them on a new connection that this bound
@@ -459,13 +456,7 @@ func (o *Ouroboros) recoverWithheldHeaderAncestry(
 	if !o.shouldApplyChainsyncToLedger(connId) {
 		return
 	}
-	var tipHash []byte
-	switch {
-	case o.chainsyncLocalChainTips != nil:
-		tipHash, _ = o.chainsyncLocalChainTips()
-	case o.ledgerState != nil:
-		tipHash = o.ledgerTip().Point.Hash
-	}
+	tipHash, _ := o.localChainTipHashes()
 	if len(tipHash) == 0 {
 		return
 	}
@@ -592,12 +583,10 @@ func (o *Ouroboros) deferredHeaderExtendsLocalChain(
 	header gledger.BlockHeader,
 ) bool {
 	prevHash := header.PrevHash().Bytes()
-	if o.chainsyncLocalChainTips != nil {
-		tipHash, headerTipHash := o.chainsyncLocalChainTips()
-		if (len(tipHash) > 0 && bytes.Equal(prevHash, tipHash)) ||
-			(len(headerTipHash) > 0 && bytes.Equal(prevHash, headerTipHash)) {
-			return true
-		}
+	tipHash, headerTipHash := o.localChainTipHashes()
+	if (len(tipHash) > 0 && bytes.Equal(prevHash, tipHash)) ||
+		(len(headerTipHash) > 0 && bytes.Equal(prevHash, headerTipHash)) {
+		return true
 	}
 	o.acceptedHeaderMu.Lock()
 	accepted := o.acceptedHeaderTips[connId]
@@ -1681,9 +1670,6 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 		// Wait for next block in a separate goroutine so we can
 		// also monitor the connection for errors. This avoids
 		// leaking the monitor goroutine when Next returns first.
-		if o.chainsyncServerAwaitNextHook != nil {
-			o.chainsyncServerAwaitNextHook()
-		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -1700,9 +1686,6 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 	}
 	if nextErr == nil && next != nil && waitForLedger &&
 		o.chainsyncServerAheadOfLedger(next) {
-		if o.chainsyncServerAppliedWaitHook != nil {
-			o.chainsyncServerAppliedWaitHook()
-		}
 		waitCtx, cancel := context.WithCancel(context.Background())
 		applied := make(chan error, 1)
 		go func() {
@@ -1792,30 +1775,15 @@ func (o *Ouroboros) chainsyncServerAppliedParent(
 	if appliedTip.Slot == 0 && len(appliedTip.Hash) == 0 {
 		return false, nil
 	}
-	prevHash, err := o.chainsyncServerPrevHash(appliedTip)
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(prevHash, next.Hash), nil
-}
-
-// chainsyncServerPrevHash returns the previous hash of the block at point on
-// the primary chain.
-func (o *Ouroboros) chainsyncServerPrevHash(
-	point ocommon.Point,
-) ([]byte, error) {
-	if o.chainsyncServerPrevHashFunc != nil {
-		return o.chainsyncServerPrevHashFunc(point)
-	}
 	block, err := o.ledgerState.Chain().BlockByPoint(
 		context.Background(),
-		point,
+		appliedTip,
 		nil,
 	)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	return block.PrevHash, nil
+	return bytes.Equal(block.PrevHash, next.Hash), nil
 }
 
 // closeAbandonedChainsyncServerConn drops the transport when the connection is
@@ -2194,6 +2162,11 @@ func (o *Ouroboros) clearObserverHeaderGapAtAppliedExtension(
 	return o.chainsyncState.ClearClientObserverHeaderGap(connId, session)
 }
 
+func (o *Ouroboros) chainsyncLocalTipBlock() (uint64, uint64) {
+	k := max(o.ledgerSecurityParam(), 0)
+	return o.ledgerTip().BlockNumber, uint64(k)
+}
+
 // chainsyncCursorFarBehindLocalTip reports whether a header with the given
 // block number trails the local tip by more than the security parameter while
 // the peer's advertised tip does not. Only that shape is a stale cursor that
@@ -2212,10 +2185,10 @@ func (o *Ouroboros) chainsyncCursorFarBehindLocalTip(
 	headerBlockNumber uint64,
 	peerTipBlockNumber uint64,
 ) bool {
-	if o.chainsyncLocalTipBlock == nil {
+	if o.chainLedger == nil {
 		return false
 	}
-	if o.chainsyncHasBestPeer != nil && o.chainsyncHasBestPeer() {
+	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil && hasBestPeer() {
 		return false
 	}
 	tipBlock, k := o.chainsyncLocalTipBlock()
@@ -2230,7 +2203,7 @@ func (o *Ouroboros) chainsyncCursorFarBehindLocalTip(
 // predecessor's block number, so one numbered as the tip follows it and is
 // above it. Without a ledger the answer is false.
 func (o *Ouroboros) headerAtOrBelowLocalTip(header gledger.BlockHeader) bool {
-	if o.chainsyncLocalTipBlock == nil {
+	if o.chainLedger == nil {
 		return false
 	}
 	tipBlock, _ := o.chainsyncLocalTipBlock()
@@ -2251,7 +2224,7 @@ func (o *Ouroboros) headerAtOrBelowLocalTip(header gledger.BlockHeader) bool {
 // never be selected. A tip equal to the local tip may still win the tiebreak.
 // Without a ledger the answer is false.
 func (o *Ouroboros) peerTipBelowLocalTip(tip ochainsync.Tip) bool {
-	if o.chainsyncLocalTipBlock == nil {
+	if o.chainLedger == nil {
 		return false
 	}
 	tipBlock, _ := o.chainsyncLocalTipBlock()
@@ -2264,7 +2237,7 @@ func (o *Ouroboros) peerTipBelowLocalTip(tip ochainsync.Tip) bool {
 func (o *Ouroboros) promotedObserverAboveLocalTip(
 	headerBlockNumber uint64,
 ) bool {
-	if o.chainsyncLocalTipBlock == nil {
+	if o.chainLedger == nil {
 		return false
 	}
 	tipBlock, _ := o.chainsyncLocalTipBlock()
@@ -2770,8 +2743,8 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		withheldAncestry := false
 		deferredVerification := false
 		transientVerification := false
-		shouldVerifyHeader := o.chainSelectionShouldVerifyHeaderCrypto != nil &&
-			o.chainSelectionShouldVerifyHeaderCrypto(point)
+		shouldVerifyHeader := o.ledgerState != nil &&
+			o.ledgerState.ShouldVerifyChainSelectionHeaderCrypto(point)
 		deliveryVerified := !shouldVerifyHeader
 		verificationAttempted := false
 		var verificationTipBaseline ochainsync.Tip
@@ -2879,7 +2852,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 					return nil
 				}
 			}
-			verificationGeneration, verifyErr := o.chainSelectionVerifyHeaderCrypto(
+			verificationGeneration, verifyErr := o.ledgerState.ValidatePeerChainSelectionHeaderCryptoWithGeneration(
 				ctx.ConnectionId,
 				v,
 			)
@@ -3466,7 +3439,7 @@ func (o *Ouroboros) verifyHeaderAwaitingLedger(
 		if o.ledgerState != nil {
 			*baseline = o.ledgerTip()
 		}
-		generation, err := o.chainSelectionVerifyHeaderCrypto(
+		generation, err := o.ledgerState.ValidatePeerChainSelectionHeaderCryptoWithGeneration(
 			ctx.ConnectionId,
 			header,
 		)
@@ -3491,14 +3464,19 @@ func (o *Ouroboros) verifyHeaderAwaitingLedger(
 	}
 }
 
+func (o *Ouroboros) localChainTipHashes() (tipHash, headerTipHash []byte) {
+	if o.ledgerState == nil {
+		return nil, nil
+	}
+	c := o.ledgerState.Chain()
+	return c.Tip().Point.Hash, c.HeaderTip().Point.Hash
+}
+
 // chainsyncLedgerIdleAt requires no queued header and no fetched block ahead
 // of the applied tip. A non-transient deferral cannot be resolved by local
 // application in this state; returning it lets cursor recovery obtain work.
 func (o *Ouroboros) chainsyncLedgerIdleAt(applied ochainsync.Tip) bool {
-	if o.chainsyncLocalChainTips == nil {
-		return false
-	}
-	tip, headerTip := o.chainsyncLocalChainTips()
+	tip, headerTip := o.localChainTipHashes()
 	return len(tip) > 0 && bytes.Equal(tip, applied.Point.Hash) &&
 		bytes.Equal(tip, headerTip)
 }
@@ -3839,28 +3817,6 @@ func (o *Ouroboros) shouldApplyChainsyncToLedger(
 	return o.config.ChainsyncApplyEligible(connId)
 }
 
-// isInboundChainsyncClient returns true if the chainsync client for
-// connId was started on an inbound connection. This uses the tracked
-// client's recorded direction instead of connmanager.IsInboundConnection,
-// making it immune to ConnectionId collisions under listen-port reuse.
-// Returns true (treat as inbound) if the client is not tracked.
-//
-//nolint:unused // Retained as a test helper and for future diagnostics.
-func (o *Ouroboros) isInboundChainsyncClient(
-	connId ouroboros.ConnectionId,
-) bool {
-	if o.chainsyncState == nil {
-		return false
-	}
-	outbound, exists := o.chainsyncState.ClientStartedAsOutbound(connId)
-	if !exists {
-		// Unknown client — treat as inbound (conservative: don't
-		// feed untracked connections into the ledger).
-		return true
-	}
-	return !outbound
-}
-
 func (o *Ouroboros) maxTrackedChainsyncClients() int {
 	maxClients := defaultMaxChainsyncClients
 	if o.chainsyncState != nil && o.chainsyncState.MaxClients() > 0 {
@@ -4052,7 +4008,7 @@ func (o *Ouroboros) observerDeliveriesUnused(peerTip ochainsync.Tip) bool {
 		!o.config.ChainsyncObserverDeliveriesUnused() {
 		return false
 	}
-	if o.chainsyncLocalTipBlock == nil {
+	if o.chainLedger == nil {
 		return true
 	}
 	localBlock, k := o.chainsyncLocalTipBlock()
@@ -4094,10 +4050,7 @@ func (o *Ouroboros) holdUnreadObserver(
 	// the bound this header is dropped and the next one is held.
 	bound := time.NewTimer(o.catchUpBandWaitTimeout)
 	defer bound.Stop()
-	if o.observerParkedHook != nil {
-		o.observerParkedHook()
-	}
-	ticker := time.NewTicker(o.observerParkPoll)
+	ticker := time.NewTicker(defaultObserverParkPoll)
 	defer ticker.Stop()
 	for {
 		select {
@@ -4583,9 +4536,6 @@ func (o *Ouroboros) reintersectChainsyncClient(
 	reason string,
 ) {
 	point, err := o.reintersectWithWatchdog(ctx, connId, client)
-	if o.chainsyncReintersectReturnedHook != nil {
-		o.chainsyncReintersectReturnedHook()
-	}
 	for err == nil && o.takeChainsyncReintersectAgain(connId, client) {
 		o.config.Logger.Debug(
 			"chainsync re-intersect absorbed a resync, re-intersecting with fresh points",
@@ -4593,9 +4543,6 @@ func (o *Ouroboros) reintersectChainsyncClient(
 			"reason", reason,
 		)
 		point, err = o.reintersectWithWatchdog(ctx, connId, client)
-		if o.chainsyncReintersectReturnedHook != nil {
-			o.chainsyncReintersectReturnedHook()
-		}
 	}
 	if err == nil {
 		// chainsyncClientIntersectFound has already trimmed the history and
@@ -4866,11 +4813,7 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 	// Record arrival at the raw network callback boundary. Header decoding can
 	// block behind another peer's in-flight decode of the same bytes, so a
 	// timestamp taken by the decoded handler would already include local work.
-	arrivalNow := o.chainsyncArrivalNow
-	if arrivalNow == nil {
-		arrivalNow = time.Now
-	}
-	arrivalTime := arrivalNow()
+	arrivalTime := time.Now()
 	var decodeSpan trace.Span
 	decodeOutcome := o.recordHeaderDecodeCacheOutcome
 	if tracing.Complete() {

@@ -86,7 +86,6 @@ func (cs *ChainSelector) RecordDeliveredPeerTip(update PeerTipUpdateEvent) {
 		}
 		peerTip = &PeerChainTip{
 			ConnectionId: update.ConnectionId,
-			nowFn:        cs.nowFn,
 		}
 		cs.deliveredPeerTips[update.ConnectionId] = peerTip
 	}

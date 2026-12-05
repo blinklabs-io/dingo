@@ -33,9 +33,6 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
-	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
-	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -279,13 +276,7 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 		nodeConfig,
 	)
 	seedEpochs(t, adapter, raw, 0, 1)
-	setChainTip(t, adapter, ochainsync.Tip{
-		Point:       ocommon.NewPoint(500, fill32(0x80)),
-		BlockNumber: 5,
-	})
-	adapter.ledgerState.SetCurrentPParamsForTesting(
-		&conway.ConwayProtocolParameters{NOpt: 500},
-	)
+	startConwayLedgerAtTip(t, adapter, 500, 5)
 
 	pool := bytes.Repeat([]byte{0x81}, lcommon.Blake2b224Size)
 	require.NoError(t, db.Metadata().ImportPool(

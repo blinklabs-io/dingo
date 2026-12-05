@@ -15,9 +15,11 @@
 package ledger
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -359,10 +361,25 @@ func TestPeerForkQueuedChildOpCertCounterFollowsUnappliedChainBlocks(
 	t.Run("lag beyond the limit defers", func(t *testing.T) {
 		t.Parallel()
 		f := laggingLedgerQueuedChildFixture(t, []uint64{5, 6, 6, 7, 7})
-		f.ls.unappliedBlockLimitOverride = 1
-		err := f.ls.ValidatePeerChainSelectionHeaderCrypto(
-			ouroboros.ConnectionId{},
-			f.blocks[4].Header(),
+		previous := f.blocks[2].Hash().Bytes()
+		nonce := bytes.Repeat([]byte{0x51}, 32)
+		var tip gledger.Block
+		for i := range queuedChildUnappliedBlockLimit {
+			number := uint64(4 + i)
+			tip = createTestBlockWithNonceAtSlotsAndBlockNumber(
+				t, [32]byte{122}, nonce, uint64(1000+i*10), uint64(1020+i*10),
+				previous, &number, tamperNone, 7,
+			).block
+			require.NoError(
+				t,
+				f.ls.chain.AddLocalBlock(t.Context(), withBlockCbor(t, tip)),
+			)
+			previous = tip.Hash().Bytes()
+		}
+		_, err := f.ls.unappliedChainHeaders(
+			t.Context(),
+			ancestryTip(tip).Point,
+			ancestryTip(f.blocks[0]).Point,
 		)
 		require.ErrorContains(t, err, "trails the chain tip")
 		require.True(t, IsHeaderVerificationDeferred(err))
@@ -420,8 +437,11 @@ func TestPeerForkQueuedChildOpCertRejectionNeedsCurrentBaseline(t *testing.T) {
 	t.Run("rollback past the applied tip retries", func(t *testing.T) {
 		t.Parallel()
 		f := queuedChildOpCertScenario(t, 4)
-		f.ls.peerForkOpCertCheckedHook = func() {
-			rollBackAppliedTip(t, f, f.blocks[0])
+		f.ls.ldb = observingPeerForkOpCertDB{
+			LedgerDB: f.ls.ledgerDB(),
+			afterRead: func(lcommon.PoolKeyHash, uint64, uint64, bool) {
+				rollBackAppliedTip(t, f, f.blocks[0])
+			},
 		}
 		err := f.ls.validatePeerForkOpCertCounters(
 			t.Context(),
@@ -434,9 +454,12 @@ func TestPeerForkQueuedChildOpCertRejectionNeedsCurrentBaseline(t *testing.T) {
 		t.Parallel()
 		f := queuedChildOpCertScenario(t, 4)
 		published := 0
-		f.ls.peerForkOpCertCheckedHook = func() {
-			published++
-			f.ls.publishSnapshotsLocked()
+		f.ls.ldb = observingPeerForkOpCertDB{
+			LedgerDB: f.ls.ledgerDB(),
+			afterRead: func(lcommon.PoolKeyHash, uint64, uint64, bool) {
+				published++
+				f.ls.publishSnapshotsLocked()
+			},
 		}
 		err := f.ls.validatePeerForkOpCertCounters(
 			t.Context(),
@@ -470,8 +493,11 @@ func TestPeerForkOpCertRejectionNeedsCurrentAncestor(t *testing.T) {
 			nil,
 		),
 	)
-	f.ls.peerForkOpCertCheckedHook = func() {
-		rollBackAppliedTip(t, f, f.blocks[0])
+	f.ls.ldb = observingPeerForkOpCertDB{
+		LedgerDB: f.ls.ledgerDB(),
+		afterRead: func(lcommon.PoolKeyHash, uint64, uint64, bool) {
+			rollBackAppliedTip(t, f, f.blocks[0])
+		},
 	}
 	err := f.ls.ValidatePeerChainSelectionHeaderCrypto(
 		ouroboros.ConnectionId{},
@@ -507,39 +533,50 @@ func TestUnappliedChainHeadersReadsEachBlockOnce(t *testing.T) {
 		}
 		return ret
 	}
+	// deleteStored removes the stored block, so any later read of it fails.
+	deleteStored := func(t *testing.T, f verifiedAncestryFixture, block gledger.Block) {
+		t.Helper()
+		stored, err := f.ls.chain.BlockByHash(t.Context(), block.Hash().Bytes())
+		require.NoError(t, err)
+		txn := f.ls.db.BlobTxn(true)
+		defer txn.Release()
+		require.NoError(t, database.BlockDeleteTxn(txn, stored))
+		require.NoError(t, txn.Commit())
+	}
 	t.Run("reused and trimmed", func(t *testing.T) {
 		t.Parallel()
 		f := laggingLedgerQueuedChildFixture(t, []uint64{5, 6, 6, 7, 7})
-		reads := 0
-		f.ls.unappliedChainBlockReadHook = func() { reads++ }
 		want := hashes([]gledger.BlockHeader{
 			f.blocks[1].Header(), f.blocks[2].Header(),
 		})
 		require.Equal(t, want, hashes(walk(t, f, f.blocks[2], f.blocks[0])))
-		require.Equal(t, 2, reads)
-		require.Equal(t, want, hashes(walk(t, f, f.blocks[2], f.blocks[0])))
-		require.Equal(t, 2, reads, "unchanged tips must not re-read blocks")
+		deleteStored(t, f, f.blocks[1])
+		deleteStored(t, f, f.blocks[2])
+		require.Equal(
+			t,
+			want,
+			hashes(walk(t, f, f.blocks[2], f.blocks[0])),
+			"unchanged tips must not re-read blocks",
+		)
 		require.Equal(
 			t,
 			want[1:],
 			hashes(walk(t, f, f.blocks[2], f.blocks[1])),
+			"an advanced ledger must not re-read blocks",
 		)
-		require.Equal(t, 2, reads, "an advanced ledger must not re-read blocks")
 	})
 	t.Run("extended", func(t *testing.T) {
 		t.Parallel()
 		f := laggingLedgerQueuedChildFixture(t, []uint64{5, 6, 6, 7, 7})
-		reads := 0
-		f.ls.unappliedChainBlockReadHook = func() { reads++ }
 		walk(t, f, f.blocks[1], f.blocks[0])
-		require.Equal(t, 1, reads)
+		deleteStored(t, f, f.blocks[1])
 		require.Equal(
 			t,
 			hashes([]gledger.BlockHeader{
 				f.blocks[1].Header(), f.blocks[2].Header(),
 			}),
 			hashes(walk(t, f, f.blocks[2], f.blocks[0])),
+			"only the new chain block is read",
 		)
-		require.Equal(t, 2, reads, "only the new chain block is read")
 	})
 }

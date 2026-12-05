@@ -764,7 +764,7 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	}
 	utxos := requireUtxoWholeMap(t, result)
 	require.Len(t, utxos, 1)
-	require.Equal(t, 1, ls.AcquiredPointPinCountForTesting(),
+	require.Equal(t, 1, ls.acquiredPointPinCount(),
 		"the detached view must retain its acquired-point pin")
 	_, ok := utxos[olocalstatequery.UtxoId{
 		Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
@@ -786,6 +786,20 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	require.Equal(t, 1, utxoMapLen(t, byTxIn))
 }
 
+func (ls *LedgerState) holdEpochBoundaryJob(
+	epoch uint64,
+) (release func()) {
+	job := &ratificationJob{
+		record:  pendingRatificationRecord{Epoch: epoch},
+		decided: make(chan struct{}),
+		settled: make(chan struct{}),
+	}
+	ls.ratificationMu.Lock()
+	ls.ratificationJob = job
+	ls.ratificationMu.Unlock()
+	return job.settle
+}
+
 // An open that times out waiting for an epoch boundary's job names that stage,
 // the way the snapshot-open stages do, and carries a sentinel a caller can
 // tell apart from a full admission cap.
@@ -796,19 +810,23 @@ func TestAcquireQueryViewBoundaryJobWaitNamesStage(t *testing.T) {
 	require.NoError(t, db.SetTip(ochainsync.Tip{
 		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
 	}, nil))
-	release := ls.HoldEpochBoundaryJobForTesting(163)
+	release := ls.holdEpochBoundaryJob(163)
+	t.Cleanup(release)
 	require.True(t, ls.EpochBoundaryJobPending())
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	_, err := ls.AcquireQueryView(ctx, QueryPoint{})
+	view, err := ls.AcquireQueryView(ctx, QueryPoint{})
 	cancel()
+	if view != nil {
+		view.Close()
+	}
 	require.ErrorIs(t, err, ErrEpochBoundaryJobPending)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "wait for epoch 163 boundary job")
 
 	release()
 	require.False(t, ls.EpochBoundaryJobPending())
-	view, err := ls.AcquireQueryView(t.Context(), QueryPoint{})
+	view, err = ls.AcquireQueryView(t.Context(), QueryPoint{})
 	require.NoError(t, err)
 	view.Close()
 }

@@ -81,19 +81,22 @@ var corsExposeHeaders = []string{
 	"X-Most-Recent-Checkpoint",
 }
 
-func (s *Server) handler() http.Handler {
+func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, prefix := range []string{"", "/v1"} {
 		registerRoutes(mux, prefix, s)
 	}
 	mux.HandleFunc("/", s.handleNotFound)
+	return mux
+}
 
+func (s *Server) handler() http.Handler {
 	gated := apiready.Middleware(
 		s.ready, classifyRoute,
 		func(w http.ResponseWriter, status int, message string) {
 			writeError(w, status, errors.New(message))
 		},
-		mux,
+		s.buildMux(),
 	)
 	limited := http.MaxBytesHandler(s.boundWrites(gated), maxRequestBodyBytes)
 	return httpcors.Handler(limited, httpcors.Config{
@@ -138,24 +141,6 @@ func (w *progressResponseWriter) Write(p []byte) (int, error) {
 		w.logger.Debug("could not bound Kupo response write", "error", err)
 	}
 	return w.ResponseWriter.Write(p)
-}
-
-// RoutePatterns returns every method-and-path pattern the API registers.
-func RoutePatterns() []string {
-	rec := &patternRecorder{}
-	for _, prefix := range []string{"", "/v1"} {
-		registerRoutes(rec, prefix, &Server{})
-	}
-	return rec.patterns
-}
-
-type patternRecorder struct{ patterns []string }
-
-func (r *patternRecorder) HandleFunc(
-	pattern string,
-	_ func(http.ResponseWriter, *http.Request),
-) {
-	r.patterns = append(r.patterns, pattern)
 }
 
 func registerRoutes(mux interface {

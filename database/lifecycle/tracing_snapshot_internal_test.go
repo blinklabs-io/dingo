@@ -18,12 +18,15 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -37,6 +40,24 @@ import (
 type snapshotBoundaryRecorder struct {
 	*tracetest.SpanRecorder
 	atEnd func(sdktrace.ReadOnlySpan)
+}
+
+type closingSnapshotBackup struct {
+	blob.BlobStore
+}
+
+func (s closingSnapshotBackup) Backup(
+	ctx context.Context,
+	dst io.Writer,
+) error {
+	if err := s.BlobStore.(blob.Backuper).Backup(ctx, dst); err != nil {
+		return err
+	}
+	output, ok := dst.(*os.File)
+	if !ok {
+		return fmt.Errorf("expected a local snapshot file, got %T", dst)
+	}
+	return output.Close()
 }
 
 func (r *snapshotBoundaryRecorder) OnEnd(span sdktrace.ReadOnlySpan) {
@@ -59,7 +80,7 @@ func snapshotAttribute(
 }
 
 func TestSnapshotNativeCompletion(t *testing.T) {
-	// Not t.Parallel: replaces the tracer provider, tracing mode and sync seam.
+	// Not t.Parallel: replaces the tracer provider and tracing mode.
 	previous := otel.GetTracerProvider()
 	recorder := &snapshotBoundaryRecorder{
 		SpanRecorder: tracetest.NewSpanRecorder(),
@@ -148,12 +169,12 @@ func TestSnapshotNativeCompletion(t *testing.T) {
 
 	t.Run("durability failure is not completion", func(t *testing.T) {
 		dir = snapshotTestDir(t, "sync-failure")
-		injected := errors.New("snapshot file sync failed")
-		previousSync := syncSnapshotFile
-		syncSnapshotFile = func(*os.File) error { return injected }
-		defer func() { syncSnapshotFile = previousSync }()
+		store := src.db.Blob()
+		src.db.SetBlobStore(closingSnapshotBackup{BlobStore: store})
+		t.Cleanup(func() { src.db.SetBlobStore(store) })
 		_, err := src.snapshot(t.Context(), dir)
-		require.ErrorIs(t, err, injected)
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.ErrorContains(t, err, "sync ")
 		require.Len(t, recorder.Ended(), 3)
 		span := recorder.Ended()[2]
 		require.Equal(
@@ -180,7 +201,7 @@ func TestSnapshotNativeCompletion(t *testing.T) {
 				[]ManifestOption{WithManifestKey(catalogTestTrustKey)},
 				src.opts...)
 			if catalog {
-				require.NoError(t, EnsureSnapshotCatalog(parent, opts...))
+				require.NoError(t, EnsureSnapshotCatalogContext(t.Context(), parent, opts...))
 				require.NoError(t, os.WriteFile(
 					snapshotCatalogPath(
 						parent,

@@ -17,11 +17,22 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
+
+// Renaming a Config field must not silently disable its gate.
+func TestGatedFieldPathsResolveOnConfig(t *testing.T) {
+	for _, path := range gatedFieldPaths {
+		t.Run(path, func(t *testing.T) {
+			field := fieldByPath(reflect.ValueOf(Config{}), path)
+			require.True(t, field.IsValid(), "missing Config field %q", path)
+		})
+	}
+}
 
 // TestLoadConfig_LeavesProvenanceEmpty pins that LoadConfig itself never
 // populates provenance, even though env/YAML values it merges still take

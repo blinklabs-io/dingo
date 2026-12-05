@@ -2465,9 +2465,8 @@ func (a Adapter) PersistTransactionOffsets(
 	txn ledgerdb.Txn,
 	txs []lcommon.Transaction,
 	offsets *database.BlockIngestionResult,
-	afterBatch func() error,
 ) error {
-	return a.db.PersistTransactionOffsets(dbTxn(txn), txs, offsets, afterBatch)
+	return a.db.PersistTransactionOffsets(dbTxn(txn), txs, offsets)
 }
 
 func (a Adapter) SetTransactionWithOpts(

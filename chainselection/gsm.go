@@ -64,14 +64,9 @@ func DefaultHistoricityCutoff(windowSlots uint64) time.Duration {
 	return time.Duration(windowSlots)*time.Second + historicityGrace
 }
 
-func defaultRandomBonus(maxBonus time.Duration) time.Duration {
-	if maxBonus <= 0 {
-		return 0
-	}
-	// A deployment-spreading jitter, not a secret.
-	return time.Duration(
-		rand.Int64N(int64(maxBonus) + 1), //nolint:gosec // G404: jitter only
-	)
+func randomCaughtUpBonus() time.Duration {
+	//nolint:gosec // Jitter staggers re-entry across deployments.
+	return time.Duration(rand.Int64N(int64(CaughtUpBonusMax) + 1))
 }
 
 // HistoricityDisconnect describes a peer that reported itself idle at a tip
@@ -199,7 +194,7 @@ func (cs *ChainSelector) gsmConnectionsLocked() []ouroboros.ConnectionId {
 // reached the selector before the header it was sent at was admitted still
 // counts once that header is promoted.
 func (cs *ChainSelector) gsmSnapshotLocked() gsmSnapshot {
-	snap := gsmSnapshot{now: cs.now(), cutoff: cs.historicityCutoffLocked()}
+	snap := gsmSnapshot{now: time.Now(), cutoff: cs.historicityCutoffLocked()}
 	snap.localTip, snap.localTipKnown = cs.appliedLocalTipLocked()
 	for _, connId := range cs.gsmConnectionsLocked() {
 		peer := gsmPeer{
@@ -502,13 +497,13 @@ func (cs *ChainSelector) reportHistoric(found []HistoricityDisconnect) {
 // bounded and let a later return to Genesis selection start with density,
 // eagerness and corroboration data.
 func (cs *ChainSelector) leaveGenesisLocked(localSlot uint64, peers int) {
-	now := cs.now()
+	now := time.Now()
 	window := cs.genesisWindowSlotsLocked()
 	cs.mode = SelectionModePraos
 	cs.refreshGenesisSelectionSnapshotLocked()
 	cs.lastCorroborationFailedConn = nil
 	cs.praosMinStayUntil = now.Add(cs.maxCaughtUpAge())
-	cs.praosBonus = cs.drawBonus()
+	cs.praosBonus = randomCaughtUpBonus()
 	cs.reentryTip = ocommon.Point{}
 	cs.reentryTipSet = false
 	cs.config.Logger.Info(
@@ -526,15 +521,6 @@ func (cs *ChainSelector) leaveGenesisLocked(localSlot uint64, peers int) {
 	}
 }
 
-func (cs *ChainSelector) drawBonus() time.Duration {
-	draw := cs.config.RandomBonus
-	if draw == nil {
-		draw = defaultRandomBonus
-	}
-	bonus := draw(CaughtUpBonusMax)
-	return min(max(bonus, 0), CaughtUpBonusMax)
-}
-
 func (cs *ChainSelector) tryReenterGenesis() bool {
 	if cs.config.SlotTime == nil {
 		return false
@@ -544,7 +530,7 @@ func (cs *ChainSelector) tryReenterGenesis() bool {
 		cs.mutex.RUnlock()
 		return false
 	}
-	now := cs.now()
+	now := time.Now()
 	tip, known := cs.appliedLocalTipLocked()
 	minStayUntil := cs.praosMinStayUntil
 	bonus := cs.praosBonus

@@ -26,6 +26,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type observingTruncationDB struct {
+	ledgerdb.LedgerDB
+	beforeTruncate func() error
+}
+
+func (d observingTruncationDB) TruncateAfterSlot(
+	ctx context.Context,
+	point ocommon.Point,
+	floor uint64,
+	txn ledgerdb.Txn,
+) (ochainsync.Tip, []byte, error) {
+	if err := d.beforeTruncate(); err != nil {
+		return ochainsync.Tip{}, nil, err
+	}
+	return d.LedgerDB.TruncateAfterSlot(ctx, point, floor, txn)
+}
+
+func observeLedgerTruncation(ls *LedgerState, beforeTruncate func() error) {
+	ls.ldb = observingTruncationDB{
+		LedgerDB:       ls.ledgerDB(),
+		beforeTruncate: beforeTruncate,
+	}
+}
+
 // failLedgerRollbackAfterChainTruncation fails the ledger's own truncation
 // with err, an error the caller would otherwise read as "the rollback was
 // refused and nothing changed". The chain truncation keeps working, so the
@@ -37,11 +61,7 @@ func failLedgerRollbackAfterChainTruncation(
 	err error,
 ) {
 	t.Helper()
-	ls.rollbackTruncateAfterSlotFunc = func(
-		ocommon.Point, uint64, ledgerdb.Txn,
-	) (ochainsync.Tip, []byte, error) {
-		return ochainsync.Tip{}, nil, err
-	}
+	observeLedgerTruncation(ls, func() error { return err })
 }
 
 // TestRollbackChainAndStateDeferredReportsChainTruncationOnLedgerFailure pins

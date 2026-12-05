@@ -287,7 +287,6 @@ func TestPendingRewardRoundRollbackBelowBoundary(t *testing.T) {
 func TestFencedPrecomputeChunkDoesNotWrite(t *testing.T) {
 	t.Parallel()
 	ls, db := seedMultiPoolRewardPrecomputeFixture(t, 7, 4, 7)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
 	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	)

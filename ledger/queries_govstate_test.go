@@ -335,9 +335,6 @@ func recordGovStateBoundaryOf(
 	distribution ...models.DRepStakeDistributionEntry,
 ) {
 	t.Helper()
-	if ls.boundarySnapshotSeam == nil {
-		ls.boundarySnapshotSeam = &memBoundarySnapshots{}
-	}
 	require.NoError(t, ls.saveGovernanceBoundarySnapshot(
 		&models.GovernanceBoundarySnapshot{
 			Epoch:            epoch.EpochId,

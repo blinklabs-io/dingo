@@ -165,14 +165,6 @@ type NodeAdapter struct {
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
 	evaluator transactionEvaluator
-	// slotBlocks overrides how a vote's block is loaded. Tests set it to
-	// serve transactions that carry voting procedures without building a
-	// body-hash-valid block; nil reads the block from the chain.
-	slotBlocks func(ctx context.Context, slot uint64) (*slotBlock, error)
-	// slotTime overrides the ledger's slot-to-time conversion. It is nil in
-	// production. The ledger converter needs the epoch cache a running node
-	// builds, which a store-backed test adapter has no way to populate.
-	slotTime func(slot uint64) (time.Time, error)
 	// mempool serves the mempool read endpoints. It is nil when the
 	// submitter does not expose the pool, which those endpoints report as
 	// ErrMempoolUnavailable.
@@ -1568,7 +1560,7 @@ func (a *NodeAdapter) drepByCredentialTag(
 	currentEpoch := a.ledgerState.CurrentEpoch()
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// ledger/governance.LoadDRepVotingState uses for ratification (CIP-1694).
+	// ledger/governance uses for ratification (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		ctx,
 		dbadapter.New(db),
@@ -1833,7 +1825,7 @@ func (a *NodeAdapter) DReps(
 		// Fold in any active governance proposal's deposit escrowed to a
 		// return account delegating to a listed DRep (or AlwaysNoConfidence),
 		// matching the deposit-inclusive tally
-		// ledger/governance.LoadDRepVotingState uses for ratification
+		// ledger/governance uses for ratification
 		// (CIP-1694). AlwaysAbstain never gains
 		// deposit power, so typePowers' AlwaysAbstain entry is untouched.
 		depositRefPower, depositNoConfidencePower, depositErr := governance.
@@ -2064,8 +2056,23 @@ func offchainFetchError(
 				url,
 			),
 		}
-	case doc.LastHTTPStatus > 0 &&
-		(doc.LastHTTPStatus < 200 || doc.LastHTTPStatus >= 300):
+	case strings.HasPrefix(
+		doc.LastError, models.OffchainFetchErrBadContentTypePrefix,
+	):
+		return &OffchainFetchErrorInfo{
+			Code: "HTTP_RESPONSE_ERROR",
+			Message: fmt.Sprintf(
+				"Error Offchain %s: HTTP Response error from %s: "+
+					"expected JSON, but got : %q",
+				sourceLabel,
+				url,
+				strings.TrimPrefix(
+					doc.LastError,
+					models.OffchainFetchErrBadContentTypePrefix,
+				),
+			),
+		}
+	case doc.LastHTTPStatus > 0 && doc.LastHTTPStatus != http.StatusOK:
 		statusText := http.StatusText(int(doc.LastHTTPStatus))
 		return &OffchainFetchErrorInfo{
 			Code: "HTTP_RESPONSE_ERROR",
@@ -2950,17 +2957,15 @@ func (a *NodeAdapter) AccountRegistrationHistory(ctx context.Context,
 	return ret, total, nil
 }
 
-// blockfrostRewardTypes is the allow-list of reward_account_output.reward_type
-// values (ledger/rewards.RewardType: RewardTypeLeader "leader", RewardTypeMember
-// "member") that dingo produces today, plus "pool_deposit_refund", which
-// dingo does not yet produce but the Blockfrost account_reward_content "type"
-// enum already defines. It is a package-level var, built once rather than
-// per-request.
+// blockfrostRewardTypes is the allow-list of reward types dingo produces:
+// reward_account_output.reward_type values (ledger/rewards.RewardType:
+// RewardTypeLeader "leader", RewardTypeMember "member") and the
+// "pool_deposit_refund" Blockfrost names db-sync's "refund"
+// (models.RewardTypePoolDepositRefund) rows. It is a package-level var,
+// built once rather than per-request.
 //
-// Membership, not translation, is the point: every recognized value already
-// matches its lowercased form verbatim, so this is not a mapping table. Its
-// job is to catch the day dingo starts producing a reward_type outside this
-// closed set — which would silently make the Blockfrost response
+// Its job is to catch the day dingo starts producing a reward_type outside
+// this closed set — which would silently make the Blockfrost response
 // schema-invalid otherwise. AccountRewardHistory logs a warning when a row's
 // type is not in this set and still passes the lowercased value through
 // rather than dropping the row.
@@ -3041,11 +3046,17 @@ func (a *NodeAdapter) AccountRewardHistory(ctx context.Context,
 		// cannot underflow: row.Epoch is a uint64 and this is addition, so a
 		// stored epoch of 0 (or any value) yields a valid earned epoch.
 		earnedEpoch := row.Epoch + 1
+		rewardType := strings.ToLower(row.RewardType)
+		// db-sync records a pool deposit refund as earned and spendable in
+		// the retirement epoch, which is the refund row's Epoch.
+		if row.RewardType == models.RewardTypePoolDepositRefund {
+			earnedEpoch = row.Epoch
+			rewardType = "pool_deposit_refund"
+		}
 		epoch, err := uint64ToInt32(earnedEpoch, "reward epoch")
 		if err != nil {
 			return nil, 0, err
 		}
-		rewardType := strings.ToLower(row.RewardType)
 		if _, ok := blockfrostRewardTypes[rewardType]; !ok {
 			slog.Warn(
 				"account reward history: reward_type outside the Blockfrost account_reward_content enum",
@@ -6861,17 +6872,10 @@ func (a *NodeAdapter) protocolParamsForSlotFrom(
 	return pparams, nil
 }
 
-func (a *NodeAdapter) slotToTime(slot uint64) (time.Time, error) {
-	if a.slotTime != nil {
-		return a.slotTime(slot)
-	}
-	return a.ledgerState.SlotToTime(slot)
-}
-
 func (a *NodeAdapter) transactionBlockTime(
 	tx models.Transaction,
 ) (int64, error) {
-	blockTime, err := a.slotToTime(tx.Slot)
+	blockTime, err := a.ledgerState.SlotToTime(tx.Slot)
 	if err != nil {
 		return 0, fmt.Errorf(
 			"convert slot %d to block time for transaction %x: %w",

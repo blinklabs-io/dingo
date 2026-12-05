@@ -107,6 +107,22 @@ func TestImportWritesEveryFamilyToTheLedgerDB(t *testing.T) {
 
 var errStopped = errors.New("stopped")
 
+type importPhaseWriteFailure struct {
+	ImportLedgerDB
+	remaining int
+}
+
+func (db *importPhaseWriteFailure) Err() error {
+	if err := db.ImportLedgerDB.Err(); err != nil {
+		return err
+	}
+	db.remaining--
+	if db.remaining == 0 {
+		return errStopped
+	}
+	return nil
+}
+
 // TestImportResumesAfterAStopAtEachPhase stops an import after each phase, as
 // a crash there would, and requires the set to refuse to serve the partial
 // state and the same import run again to leave the set row for row as an
@@ -122,7 +138,7 @@ func TestImportResumesAfterAStopAtEachPhase(t *testing.T) {
 		models.ImportPhaseTip,
 	}
 	for _, catchUp := range []bool{false, true} {
-		run := func(t *testing.T, stopAt string) []string {
+		run := func(t *testing.T, stopAfter int) []string {
 			t.Helper()
 			db := newFixtureDB(t)
 			dir := t.TempDir()
@@ -136,16 +152,15 @@ func TestImportResumesAfterAStopAtEachPhase(t *testing.T) {
 				slot = fixtureCatchUpSlot
 			}
 			cfg := richConfig(t, db, slot, !catchUp, catchUp, set)
-			if stopAt != "" {
-				stopped := cfg
-				stopped.afterPhase = func(phase string) error {
-					if phase == stopAt {
-						return errStopped
-					}
-					return nil
+			if stopAfter > 0 {
+				stopped := withImportLedgerDB(cfg)
+				stopped.LedgerDB = &importPhaseWriteFailure{
+					ImportLedgerDB: stopped.LedgerDB,
+					remaining:      stopAfter,
 				}
-				err := importLedgerStateForTest(t.Context(), stopped)
+				err := ImportLedgerState(t.Context(), stopped)
 				require.ErrorIs(t, err, errStopped)
+				require.ErrorContains(t, err, "writing the "+phases[stopAfter-1]+" phase")
 				_, pending, err := set.ImportPending()
 				require.NoError(t, err)
 				require.True(t, pending, "a stopped import stays marked")
@@ -165,11 +180,11 @@ func TestImportResumesAfterAStopAtEachPhase(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			want := run(t, "")
-			for _, phase := range phases {
+			want := run(t, 0)
+			for i, phase := range phases {
 				t.Run(phase, func(t *testing.T) {
 					t.Parallel()
-					require.Equal(t, want, run(t, phase))
+					require.Equal(t, want, run(t, i+1))
 				})
 			}
 		})

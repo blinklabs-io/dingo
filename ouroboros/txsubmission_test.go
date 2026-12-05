@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -897,7 +898,7 @@ func newTxSubmissionTestOuroboros(
 	for _, mutate := range mutateConfig {
 		mutate(&cfg)
 	}
-	m, err := mempool.NewMempool(cfg)
+	m, err := mempool.NewFIFO(cfg)
 	require.NoError(t, err)
 	require.NoError(t, m.Start(t.Context()))
 	t.Cleanup(func() {
@@ -914,7 +915,7 @@ func newTxSubmissionTestOuroboros(
 			Logger: logger,
 		},
 	)
-	setTestMempool(t, o, &mempool.FIFO{Mempool: m})
+	setTestMempool(t, o, m)
 	return o, txsubmissionTestConnId(t)
 }
 
@@ -1349,16 +1350,15 @@ func newTxSubmissionRelayHarnessWithOpts(
 	var (
 		mA           *mempool.Mempool
 		nodeAMempool mempool.Service
-		err          error
 	)
 	if opts.dagA {
 		dag, dagErr := mempool.NewDAG(configA)
 		require.NoError(t, dagErr)
 		mA, nodeAMempool = dag.Mempool, dag
 	} else {
-		mA, err = mempool.NewMempool(configA)
+		fifo, err := mempool.NewFIFO(configA)
 		require.NoError(t, err)
-		nodeAMempool = &mempool.FIFO{Mempool: mA}
+		mA, nodeAMempool = fifo.Mempool, fifo
 	}
 	if opts.batchRequestsA {
 		nodeAMempool = &txsubmissionServiceWithoutHeadroom{
@@ -1378,7 +1378,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 		transientAdmissionA.remaining.Store(opts.pendingStateMovesA)
 		nodeAMempool = transientAdmissionA
 	}
-	mB, err := mempool.NewMempool(mempool.MempoolConfig{
+	mB, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger:          logger,
 		EventBus:        busB,
 		PromRegistry:    prometheus.NewRegistry(),
@@ -1402,7 +1402,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 	setTestMempool(t, nodeA, nodeAMempool)
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
-	nodeBMempool := mempool.Service(&mempool.FIFO{Mempool: mB})
+	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||
 		opts.corruptAllOffers {
 		nodeBMempool = &txsubmissionCorruptingService{
@@ -1544,7 +1544,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 		cmA:                 cmA,
 		cmB:                 cmB,
 		mA:                  mA,
-		mB:                  mB,
+		mB:                  mB.Mempool,
 		busA:                busA,
 		busB:                busB,
 		transientAdmissionA: transientAdmissionA,
@@ -2788,56 +2788,39 @@ func TestTxSubmissionRetainsOfferUntilRateLimitRefills(t *testing.T) {
 	for _, batchRequests := range []bool{false, true} {
 		t.Run(fmt.Sprintf("batched=%t", batchRequests), func(t *testing.T) {
 			t.Parallel()
-			fixtures := txsubmissionTestFixtures(t)[:2]
-			limiter := newTxSubmissionRateLimiter(1, 1)
-			frozen := time.Now()
-			var elapsed atomic.Int64
-			var calls atomic.Int32
-			deniedAfterBackoff := make(chan struct{})
-			// Freeze time through the denied retry so advancing to another offer
-			// cannot recover this transaction when tokens become available.
-			limiter.nowFunc = func() time.Time {
-				now := frozen.Add(time.Duration(elapsed.Load()))
-				if calls.Add(1) == 4 {
-					close(deniedAfterBackoff)
-				}
-				return now
-			}
-			h := newTxSubmissionRelayHarnessWithOpts(
-				t,
-				txSubmissionRelayHarnessOpts{
-					rateLimiterA:   limiter,
-					batchRequestsA: batchRequests,
-				},
-			)
-			defer h.close(t)
-			for _, fixture := range fixtures {
-				require.NoError(
+			synctest.Test(t, func(t *testing.T) {
+				fixtures := txsubmissionTestFixtures(t)[:2]
+				limiter := newTxSubmissionRateLimiter(1, 1)
+				h := newTxSubmissionRelayHarnessWithOpts(
 					t,
-					h.mB.AddTransaction(
-						context.Background(),
-						txsubmissionRelayTestEraId,
-						fixture.body,
-					),
+					txSubmissionRelayHarnessOpts{
+						rateLimiterA:   limiter,
+						batchRequestsA: batchRequests,
+					},
 				)
-			}
-			require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
-			select {
-			case <-deniedAfterBackoff:
-			case <-time.After(5 * time.Second):
-				t.Fatal("second offer never reached its denied retry")
-			}
-			elapsed.Store(int64(10 * time.Second))
-			require.Eventually(
-				t,
-				func() bool {
-					_, ok := h.mA.GetTransaction(fixtures[1].hash)
-					return ok
-				},
-				3*time.Second,
-				10*time.Millisecond,
-				"rate-limited offer must survive until it can be fetched",
-			)
+				defer h.close(t)
+				for _, fixture := range fixtures {
+					require.NoError(
+						t,
+						h.mB.AddTransaction(t.Context(), txsubmissionRelayTestEraId, fixture.body),
+					)
+				}
+				require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+				synctest.Wait()
+				_, received := h.mA.GetTransaction(fixtures[0].hash)
+				require.True(t, received, "the first offer uses the burst token")
+
+				// Even the second attempt happens before the one-second refill.
+				time.Sleep(txsubmissionBackoffDuration(1))
+				synctest.Wait()
+				_, received = h.mA.GetTransaction(fixtures[1].hash)
+				require.False(t, received, "the second offer must wait for its token")
+
+				time.Sleep(time.Second)
+				synctest.Wait()
+				_, received = h.mA.GetTransaction(fixtures[1].hash)
+				require.True(t, received, "the rate-limited offer survives until its body can be fetched")
+			})
 		})
 	}
 }

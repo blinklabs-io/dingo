@@ -174,24 +174,11 @@ func (p poolCurrentPool) effective(
 	return first.id, true, true
 }
 
-// PoolCurrentStateDB is the part of *sql.DB and *sql.Tx the refresh uses.
-type PoolCurrentStateDB interface {
+// poolCurrentStateDB is the part of *sql.DB and *sql.Tx the refresh uses.
+type poolCurrentStateDB interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-// RefreshPoolCurrentState recomputes the stored state of the pools with the
-// given key hashes from their certificate history: the step every store
-// writer runs after it changes that history. A caller that seeds pool
-// certificates, or the keys they are ranked by, with raw SQL on SQLite must
-// run it afterwards, as nothing on the read path repairs the rows.
-func RefreshPoolCurrentState(
-	ctx context.Context,
-	db PoolCurrentStateDB,
-	hashes [][]byte,
-) error {
-	return refreshPoolCurrentState(ctx, db, hashes)
 }
 
 // scanRows runs a query and hands each row to fn. The rows are closed before
@@ -199,7 +186,7 @@ func RefreshPoolCurrentState(
 // connection, which a server driver requires.
 func scanRows(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 	query string,
 	args []any,
 	fn func(*sql.Rows) error,
@@ -222,7 +209,7 @@ func scanRows(
 // does not reach back that far, which keeps every event.
 func poolCurrentHorizonSlot(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 ) (int64, error) {
 	var slot int64
 	err := db.QueryRowContext(ctx, `
@@ -243,7 +230,7 @@ ORDER BY epoch_id DESC LIMIT 1`, poolCurrentHorizonEpochs).Scan(&slot)
 // row at all, ends with no rows.
 func refreshPoolCurrentState(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 	hashes [][]byte,
 ) error {
 	hashes = uniqueHashes(hashes)
@@ -298,7 +285,7 @@ func poolCurrentKept(
 
 func refreshPoolCurrentStateChunk(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 	hashes [][]byte,
 	horizon int64,
 ) error {
@@ -644,12 +631,6 @@ func (s *Store) readSnapshot(txn types.Txn) (types.Txn, func(), error) {
 	return readTxn, func() { _ = readTxn.Rollback() }, nil
 }
 
-func (s *Store) afterPoolCurrentStatesRead() {
-	if s.poolCurrentStatesRead != nil {
-		s.poolCurrentStatesRead()
-	}
-}
-
 // GetPoolRegistrationsEffectiveForEpoch answers from pool_current_state. The
 // stored rows are exact for any epochStartSlot at or after the pool's horizon.
 // A pool whose epochStartSlot precedes its horizon, an epoch more than
@@ -703,7 +684,6 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 			}
 		}
 	}
-	s.afterPoolCurrentStatesRead()
 	ret, err := loadPoolRegistrationsByID(ctx, db, registrationIDs)
 	if err != nil {
 		return nil, err
@@ -785,7 +765,6 @@ func (s *Store) GetPoolRegistrationsAtSlot(
 			}
 		}
 	}
-	s.afterPoolCurrentStatesRead()
 	ret, err := loadPoolRegistrationsByID(ctx, db, registrationIDs)
 	if err != nil {
 		return nil, err
@@ -895,7 +874,6 @@ func (s *Store) GetPoolStatus(
 	}
 	epoch := retirement.epoch
 	status.RetirementEpoch = &epoch
-	s.afterPoolCurrentStatesRead()
 	current, ok, err := currentEpoch(ctx, db)
 	if err != nil {
 		return status, err

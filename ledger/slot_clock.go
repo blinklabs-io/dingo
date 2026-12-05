@@ -64,8 +64,7 @@ func DefaultSlotClockConfig() SlotClockConfig {
 	}
 }
 
-// SlotTimeProvider defines the interface for slot/time conversion
-// This allows testing with mock time
+// SlotTimeProvider defines the interface for slot/time conversion.
 type SlotTimeProvider interface {
 	SlotToTime(slot uint64) (time.Time, error)
 	TimeToSlot(t time.Time) (uint64, error)
@@ -114,13 +113,6 @@ type SlotClock struct {
 	// transition into and out of that state is reported once instead of once
 	// per slot. Only touched by the single run goroutine.
 	behindHorizon bool
-
-	// For testing: allow injection of custom time source
-	nowFunc  func() time.Time
-	waitFunc func(context.Context, time.Duration) error
-	// beforeRunDone is a test hook that runs after a worker releases its
-	// lifecycle state but before it reports completion. It is nil in production.
-	beforeRunDone func()
 }
 
 // NewSlotClock creates a new SlotClock with the given provider and configuration
@@ -138,22 +130,6 @@ func NewSlotClock(
 		provider:    provider,
 		config:      config,
 		subscribers: make([]chan SlotTick, 0),
-		nowFunc:     time.Now,
-		waitFunc:    waitForDuration,
-	}
-}
-
-func waitForDuration(ctx context.Context, delay time.Duration) error {
-	if delay <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
 	}
 }
 
@@ -184,18 +160,22 @@ func (sc *SlotClock) Start(ctx context.Context) {
 // All subscriber channels will be closed, causing any goroutines blocked
 // on receiving from them to exit cleanly.
 func (sc *SlotClock) Stop() {
+	if done := sc.stopGeneration(); done != nil {
+		<-done
+	}
+}
+
+// stopGeneration cancels the active generation and returns its completion
+// channel. Start can replace the generation while Stop waits.
+func (sc *SlotClock) stopGeneration() <-chan struct{} {
 	sc.mu.Lock()
+	defer sc.mu.Unlock()
 	sc.stopped = true
 	if sc.running && sc.cancel != nil {
 		sc.cancel()
 	}
 	sc.closeSubscribersLocked()
-	done := sc.done
-	sc.mu.Unlock()
-
-	if done != nil {
-		<-done
-	}
+	return sc.done
 }
 
 // Subscribe returns a channel that will receive SlotTick notifications.
@@ -245,7 +225,7 @@ func (sc *SlotClock) Unsubscribe(ch <-chan SlotTick) {
 // CurrentSlot returns the current slot number based on wall-clock time.
 // This works regardless of sync state and can be called during catch up or load.
 func (sc *SlotClock) CurrentSlot() (uint64, error) {
-	return sc.provider.TimeToSlot(sc.nowFunc())
+	return sc.provider.TimeToSlot(time.Now())
 }
 
 // CurrentEpoch returns the current epoch based on wall-clock time.
@@ -270,15 +250,20 @@ func (sc *SlotClock) SlotToTime(slot uint64) (time.Time, error) {
 	return sc.provider.SlotToTime(slot)
 }
 
-// waitUntil blocks until target according to the same clock CurrentSlot uses,
-// or until ctx is cancelled. The injected wait function keeps boundary tests
-// deterministic without sleeping.
+// waitUntil blocks until target or until ctx is canceled.
 func (sc *SlotClock) waitUntil(ctx context.Context, target time.Time) error {
-	delay := target.Sub(sc.nowFunc())
+	delay := time.Until(target)
 	if delay <= 0 {
 		return nil
 	}
-	return sc.waitFunc(ctx, delay)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // NextSlotTime returns the time when the next slot will start
@@ -302,7 +287,7 @@ func (sc *SlotClock) TimeUntilNextEpoch() (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	return epochEndTime.Sub(sc.nowFunc()), nil
+	return time.Until(epochEndTime), nil
 }
 
 // TimeUntilSlot returns the duration until the given slot starts.
@@ -312,7 +297,7 @@ func (sc *SlotClock) TimeUntilSlot(slot uint64) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	return slotTime.Sub(sc.nowFunc()), nil
+	return time.Until(slotTime), nil
 }
 
 // IsEpochBoundary returns true if the given slot is the first slot of an epoch.
@@ -376,11 +361,7 @@ func (sc *SlotClock) run(
 			sc.cancel = nil
 			sc.closeSubscribersLocked()
 		}
-		beforeRunDone := sc.beforeRunDone
 		sc.mu.Unlock()
-		if beforeRunDone != nil {
-			beforeRunDone()
-		}
 		close(done)
 	}()
 
@@ -395,7 +376,7 @@ func (sc *SlotClock) run(
 		}
 
 		// Calculate current slot and next slot boundary
-		now := sc.nowFunc()
+		now := time.Now()
 		currentSlot, err := sc.provider.TimeToSlot(now)
 		if err != nil {
 			if errors.Is(err, ErrBeforeGenesis) {
@@ -469,7 +450,7 @@ func (sc *SlotClock) run(
 		}
 
 		// Verify we're at the correct slot (handle clock drift)
-		actualNow := sc.nowFunc()
+		actualNow := time.Now()
 		actualSlot, err := sc.provider.TimeToSlot(actualNow)
 		if err != nil {
 			if errors.Is(err, ErrBeforeGenesis) {

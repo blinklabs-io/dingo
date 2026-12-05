@@ -16,12 +16,15 @@ package eras
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
+	"github.com/blinklabs-io/plutigo/data"
 )
 
 // RedeemerFailure is a redeemer whose script could not be run or did not
@@ -51,12 +54,19 @@ func (f RedeemerFailure) Unwrap() error {
 // RedeemerEvaluationError is returned by an EvaluateTxFunc when one or more
 // redeemers fail. Every redeemer is evaluated even after one fails, so the
 // error lists each failure and carries the execution units of the redeemers
-// that succeeded.
+// that succeeded and the transaction's minimum fee.
 type RedeemerEvaluationError struct {
 	// Failures lists the failed redeemers, ordered by tag then index.
 	Failures []RedeemerFailure
 	// Evaluated holds the execution units of every redeemer that succeeded.
 	Evaluated map[lcommon.RedeemerKey]lcommon.ExUnits
+	// Fee is the minimum fee of the transaction with each succeeded
+	// redeemer's evaluated units written into it and each failed redeemer
+	// keeping the units it was submitted with, as cardano-node prices a
+	// transaction whose redeemers do not all succeed.
+	Fee uint64
+	// ExUnits is the sum of the succeeded redeemers' execution units.
+	ExUnits lcommon.ExUnits
 }
 
 // Error joins the failures' messages.
@@ -109,10 +119,14 @@ func (f *redeemerFailures) addExecuted(
 	return SafeAddExUnits(total, used)
 }
 
-// result returns a *RedeemerEvaluationError when any redeemer failed, with a
-// copy of the succeeded redeemers' units, and nil otherwise.
+// result returns a *RedeemerEvaluationError when any redeemer failed, and nil
+// otherwise. The error carries a copy of the succeeded redeemers' units, their
+// sum, and the fee minFee prices for tx's redeemers as pricedExUnits counts
+// them.
 func (f *redeemerFailures) result(
+	tx lcommon.Transaction,
 	evaluated map[lcommon.RedeemerKey]lcommon.ExUnits,
+	minFee func(lcommon.ExUnits) uint64,
 ) error {
 	if len(f.list) == 0 {
 		return nil
@@ -124,10 +138,56 @@ func (f *redeemerFailures) result(
 			cmp.Compare(a.Key.Index, b.Key.Index),
 		)
 	})
+	var total lcommon.ExUnits
+	for _, units := range evaluated {
+		var err error
+		total, err = SafeAddExUnits(total, units)
+		if err != nil {
+			return fmt.Errorf("aggregate execution units: %w", err)
+		}
+	}
+	priced, err := pricedExUnits(tx, evaluated)
+	if err != nil {
+		return fmt.Errorf("aggregate execution units: %w", err)
+	}
 	return &RedeemerEvaluationError{
 		Failures:  failures,
 		Evaluated: maps.Clone(evaluated),
+		Fee:       minFee(priced),
+		ExUnits:   total,
 	}
+}
+
+// pricedExUnits sums the execution units of every redeemer in tx's witness
+// set, taking a redeemer's evaluated units where it has them and its
+// submitted units otherwise. The ledger prices the units the redeemers carry,
+// and a failed redeemer has no evaluated units to replace its submitted ones,
+// so cardano-node charges those.
+func pricedExUnits(
+	tx lcommon.Transaction,
+	evaluated map[lcommon.RedeemerKey]lcommon.ExUnits,
+) (lcommon.ExUnits, error) {
+	var total lcommon.ExUnits
+	witnesses := tx.Witnesses()
+	if witnesses == nil {
+		return total, nil
+	}
+	redeemers := witnesses.Redeemers()
+	if redeemers == nil {
+		return total, nil
+	}
+	for key, value := range redeemers.Iter() {
+		units, ok := evaluated[key]
+		if !ok {
+			units = value.ExUnits
+		}
+		var err error
+		total, err = SafeAddExUnits(total, units)
+		if err != nil {
+			return lcommon.ExUnits{}, err
+		}
+	}
+	return total, nil
 }
 
 func redeemerTagName(tag lcommon.RedeemerTag) string {
@@ -148,4 +208,94 @@ func redeemerTagName(tag lcommon.RedeemerTag) string {
 		return "guard"
 	}
 	return fmt.Sprintf("tag %d", tag)
+}
+
+// evaluationRedeemer is a witness redeemer and the script purpose it points
+// to, or a nil purpose when it points to nothing.
+type evaluationRedeemer struct {
+	redeemer script.Redeemer
+	purpose  script.ScriptPurpose
+}
+
+// evaluationRedeemers lists the transaction's redeemers in (tag, index)
+// order, the order the shared execution budget is charged in. Each purpose is
+// resolved on its own, so a redeemer that points to nothing is reported
+// against that redeemer while the others still evaluate.
+func evaluationRedeemers(
+	tx lcommon.Transaction,
+	resolvedInputs map[string]lcommon.Utxo,
+	protocolMajor uint,
+) []evaluationRedeemer {
+	witnesses := tx.Witnesses()
+	if witnesses == nil {
+		return nil
+	}
+	redeemers := witnesses.Redeemers()
+	if redeemers == nil {
+		return nil
+	}
+	witnessDatums := make(map[lcommon.Blake2b256]*lcommon.Datum)
+	plutusData := witnesses.PlutusData()
+	for i := range plutusData {
+		witnessDatums[plutusData[i].Hash()] = &plutusData[i]
+	}
+	var assetMint lcommon.MultiAsset[lcommon.MultiAssetTypeMint]
+	if mint := tx.AssetMint(); mint != nil {
+		assetMint = *mint
+	}
+	inputs := script.SortInputs(tx.Inputs())
+	var ret []evaluationRedeemer
+	for key, value := range redeemers.Iter() {
+		purpose, _ := buildConwayScriptPurpose(
+			key,
+			resolvedInputs,
+			inputs,
+			assetMint,
+			tx.Certificates(),
+			tx.Withdrawals(),
+			tx.VotingProcedures(),
+			tx.ProposalProcedures(),
+			witnessDatums,
+			protocolMajor,
+		)
+		ret = append(ret, evaluationRedeemer{
+			redeemer: script.Redeemer{
+				Tag:     key.Tag,
+				Index:   key.Index,
+				Data:    data.NormalizeShared(value.Data.Data),
+				ExUnits: value.ExUnits,
+			},
+			purpose: purpose,
+		})
+	}
+	slices.SortFunc(ret, func(a, b evaluationRedeemer) int {
+		return cmp.Or(
+			cmp.Compare(a.redeemer.Tag, b.redeemer.Tag),
+			cmp.Compare(a.redeemer.Index, b.redeemer.Index),
+		)
+	})
+	return ret
+}
+
+// addUnmatched records a redeemer that points to no script purpose.
+func (f *redeemerFailures) addUnmatched(r script.Redeemer) {
+	f.add(r.Tag, r.Index, script.UnmatchedRedeemerError{
+		RedeemerKey: lcommon.RedeemerKey{Tag: r.Tag, Index: r.Index},
+	})
+}
+
+// addContextError records err against r and returns true when err is a
+// script context construction failure. cardano-node reports one as that
+// redeemer's translation error and charges it no execution units.
+func (f *redeemerFailures) addContextError(
+	r script.Redeemer,
+	err error,
+) bool {
+	if _, ok := errors.AsType[lcommon.ScriptContextConstructionError](
+		err,
+	); !ok {
+		return false
+	}
+	f.add(r.Tag, r.Index, err)
+	return true
 }

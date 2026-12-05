@@ -115,10 +115,6 @@ type LedgerView struct {
 	// outlives a MIR write would answer from stale totals. Never shared
 	// across views.
 	mirPending *mirPendingState
-	// onMIRCertsLoad, when non-nil, is called each time the view reads the
-	// stored MIR certificates. It is a
-	// test hook that makes the one-read-per-view contract observable.
-	onMIRCertsLoad func()
 	// prefetchedUtxos holds the live UTxOs a block's transactions reference,
 	// resolved with one batch query before the first transaction is
 	// validated (see prefetchBlockUtxos). It is owned by block application,
@@ -490,9 +486,6 @@ func isNilPointer(v any) bool {
 // transfers. Rewards without an amount carry no credential credit and are
 // skipped.
 func (lv *LedgerView) loadMIRPending() (*mirPendingState, error) {
-	if lv.onMIRCertsLoad != nil {
-		lv.onMIRCertsLoad()
-	}
 	effects, err := lv.ledgerDB().GetMIRCertsInSlotRange(
 		lv.EvaluationContext(), lv.epochStartSlot, math.MaxInt64, lv.txn,
 	)
@@ -3346,7 +3339,7 @@ func (lv *LedgerView) GetDRepVotingPower(
 	}
 	// Fold in any active governance proposal's deposit escrowed to a return
 	// account delegating to this DRep, matching the deposit-inclusive tally
-	// governance.LoadDRepVotingState uses for ratification and the
+	// governance uses for ratification and the
 	// Blockfrost adapter's DRep voting-power reads (CIP-1694).
 	drepDepositPower, _, err := governance.ActiveProposalDepositDRepPower(
 		lv.EvaluationContext(),
@@ -3377,60 +3370,4 @@ func (lv *LedgerView) GetCommitteeAuthorizedCount() (int, error) {
 		return 0, lv.storageFault("get committee authorized count: %w", err)
 	}
 	return count, nil
-}
-
-// IsCommitteeThresholdMet checks whether a committee vote threshold is met.
-// Returns true if yesVotes / totalActiveMembers >= threshold.
-//
-// Edge cases per CIP-1694:
-//   - If yesVotes or totalActiveMembers is negative, returns false
-//   - If totalActiveMembers is 0, the threshold is trivially met (no committee
-//     means no committee can block)
-//   - If threshold numerator is 0, any vote count satisfies it
-//   - If threshold denominator is 0, this is treated as an error condition
-//     and returns false
-func IsCommitteeThresholdMet(
-	yesVotes int,
-	totalActiveMembers int,
-	thresholdNumerator uint64,
-	thresholdDenominator uint64,
-) bool {
-	// Guard against negative inputs
-	if yesVotes < 0 || totalActiveMembers < 0 {
-		return false
-	}
-
-	// No active committee members means the threshold is trivially met.
-	// Per CIP-1694, if the committee is in a no-confidence state (empty),
-	// committee votes are not required.
-	if totalActiveMembers == 0 {
-		return true
-	}
-
-	// Zero threshold is always satisfied
-	if thresholdNumerator == 0 {
-		return true
-	}
-
-	// Invalid threshold (zero denominator) - treat as not met
-	if thresholdDenominator == 0 {
-		return false
-	}
-
-	// Use cross-multiplication to avoid floating point:
-	// yesVotes / totalActiveMembers >= numerator / denominator
-	// is equivalent to:
-	// yesVotes * denominator >= numerator * totalActiveMembers
-	//
-	// Use math/big.Int to avoid uint64 overflow on large values.
-	lhs := new(big.Int).Mul(
-		big.NewInt(int64(yesVotes)),
-		new(big.Int).SetUint64(thresholdDenominator),
-	)
-	rhs := new(big.Int).Mul(
-		new(big.Int).SetUint64(thresholdNumerator),
-		big.NewInt(int64(totalActiveMembers)),
-	)
-
-	return lhs.Cmp(rhs) >= 0
 }

@@ -90,29 +90,6 @@ func dropIfNeverConnected(source PeerSource) bool {
 	}
 }
 
-// countPeersBySourceAndState returns a map of peer source to peer counts by state.
-// This method must be called with p.mu held.
-// nolint:unused // Exported for tests and future use in Phase 3+ churn timers
-func (p *PeerGovernor) countPeersBySourceAndState() map[PeerSource]PeerCounts {
-	counts := make(map[PeerSource]PeerCounts)
-	for _, peer := range p.peers {
-		if peer == nil {
-			continue
-		}
-		c := counts[peer.Source]
-		switch peer.State {
-		case PeerStateCold:
-			c.Cold++
-		case PeerStateWarm:
-			c.Warm++
-		case PeerStateHot:
-			c.Hot++
-		}
-		counts[peer.Source] = c
-	}
-	return counts
-}
-
 // getSourceCategory maps a peer source to its quota category.
 // Returns "topology", "gossip", "ledger", or "other".
 func (p *PeerGovernor) getSourceCategory(source PeerSource) string {
@@ -575,51 +552,6 @@ func (p *PeerGovernor) inboundSatisfiesTopologyValencyLocked(peer *Peer) bool {
 		}
 	}
 	return reusableInboundHot >= peer.Valency
-}
-
-// redistributeUnusedSlots redistributes unused quota slots to other categories.
-// If a category has fewer peers than its quota, the unused slots can be used
-// by other categories (preference: gossip > ledger > topology).
-// Returns the number of extra slots available for each category.
-// This method must be called with p.mu held.
-// nolint:unused // Exported for tests and future use in Phase 3+ promotion logic
-func (p *PeerGovernor) redistributeUnusedSlots() map[string]int {
-	hotByCategory := p.getHotPeersByCategory()
-
-	// Calculate unused slots per category
-	topologyUnused := max(
-		0,
-		p.config.ActivePeersTopologyQuota-hotByCategory["topology"],
-	)
-	gossipUnused := max(
-		0,
-		p.config.ActivePeersGossipQuota-hotByCategory["gossip"],
-	)
-	ledgerUnused := max(
-		0,
-		p.config.ActivePeersLedgerQuota-hotByCategory["ledger"],
-	)
-
-	totalUnused := topologyUnused + gossipUnused + ledgerUnused
-
-	// Redistribute unused slots
-	// Priority: gossip first, then ledger, then topology
-	extraSlots := make(map[string]int)
-	remaining := totalUnused
-
-	// Gossip can borrow unused slots from topology and ledger
-	gossipCanBorrow := topologyUnused + ledgerUnused
-	extraSlots["gossip"] = min(gossipCanBorrow, remaining)
-	remaining -= extraSlots["gossip"]
-
-	// Ledger can borrow unused slots from topology
-	ledgerCanBorrow := topologyUnused
-	extraSlots["ledger"] = min(ledgerCanBorrow, remaining)
-	_ = remaining // Suppress ineffassign - remaining is used for future topology borrowing
-
-	// Topology generally doesn't borrow from others
-
-	return extraSlots
 }
 
 // demotionTarget returns the target state when demoting a peer from hot,

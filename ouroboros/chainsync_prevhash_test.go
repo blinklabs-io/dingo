@@ -51,7 +51,7 @@ func testRollForwardPublishesParentHash(t *testing.T, boundary bool) {
 	defer bus.Close()
 
 	_, tipCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6013", "10.0.0.12:3001")
 	require.True(t, state.AddClientConnId(conn))
 
